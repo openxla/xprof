@@ -52,12 +52,13 @@ offset allocation during rendering.
 ## 4. Track Reordering
 
 When track reordering is enabled (`Timeline::set_track_reordering_enabled`:
-behind the `enable_track_management` feature flag in the Trace Viewer, and
-always in the Kernel Viewer), hovering a track row reveals a drag handle (three
-stacked lines) at the right edge of the label column. Dragging the handle moves
-the track, together with its subtree, among its siblings. The handle only
-appears on tracks that have a sibling in their section to move around. This
-replaces the earlier drag-and-drop prototype, which rebuilt the groups array.
+controlled by the `enable_track_management` feature flag — enabled by default —
+in the Trace Viewer, and always enabled in the Kernel Viewer), hovering a track
+row reveals a drag handle (three stacked lines) at the right edge of the label
+column. Dragging the handle moves the track, together with its subtree, among
+its siblings. The handle only appears on tracks that have a sibling in their
+section to move around. This replaces the earlier drag-and-drop prototype, which
+rebuilt the groups array.
 
 ### Data structure: a display permutation, not a data rebuild
 

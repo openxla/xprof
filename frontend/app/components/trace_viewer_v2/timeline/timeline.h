@@ -2864,7 +2864,7 @@ class Timeline {
   int64_t last_reported_hovered_bundle_ = -1;
   double hovered_counter_value_ = 0.0;
   bool bookmarks_enabled_ = false;
-  bool track_management_enabled_ = false;
+  bool track_management_enabled_ = true;
   bool timeline_player_enabled_ = false;
   bool minimap_enabled_ = false;
   // See set_event_tooltip_enabled().
@@ -2918,7 +2918,7 @@ class Timeline {
   TimeRange last_fetch_request_range_ = TimeRange::Zero();
 
   // See set_track_reordering_enabled().
-  bool track_reordering_enabled_ = false;
+  bool track_reordering_enabled_ = true;
   // The user-defined order of the tracks.
   TrackOrder track_order_;
   // See set_track_order_changed_callback().

@@ -2228,38 +2228,42 @@ void Timeline::CategorizeGroupsForTrackManagement(
     std::vector<const Group*>& pinned_groups,
     std::vector<const Group*>& all_groups) {
   const int group_count = data.groups.size();
-  hidden_groups.reserve(group_count);
-  pinned_groups.reserve(group_count);
+  if (!hidden_track_names_.empty()) hidden_groups.reserve(group_count);
+  if (!pinned_track_names_.empty()) pinned_groups.reserve(group_count);
   all_groups.reserve(group_count);
 
-  bool current_process_hidden = false;
-  bool current_process_pinned = false;
+  HeaderSection current_section = HeaderSection::kAll;
 
   // Groups are expected in DFS pre-order: each process is immediately followed
   // by its child thread/counter tracks.
   for (const int i : display_order) {
     const Group& group = data.groups[i];
     if (group.nesting_level == kProcessNestingLevel) {
-      current_process_hidden = hidden_track_names_.contains(group.name);
-      current_process_pinned =
-          !current_process_hidden && pinned_track_names_.contains(group.name);
-
-      if (current_process_hidden) {
-        hidden_processes_count_++;
-      } else if (current_process_pinned) {
-        pinned_processes_count_++;
-      } else {
-        all_processes_count_++;
+      current_section = GetProcessSection(group.name);
+      switch (current_section) {
+        case HeaderSection::kHidden:
+          hidden_processes_count_++;
+          break;
+        case HeaderSection::kPinned:
+          pinned_processes_count_++;
+          break;
+        case HeaderSection::kAll:
+          all_processes_count_++;
+          break;
       }
     }
 
-    if (current_process_hidden) {
-      hidden_groups.push_back(&data.groups[i]);
-    } else if (current_process_pinned) {
-      pinned_groups.push_back(&data.groups[i]);
-      group_is_pinned_[i] = true;
-    } else {
-      all_groups.push_back(&data.groups[i]);
+    switch (current_section) {
+      case HeaderSection::kHidden:
+        hidden_groups.push_back(&data.groups[i]);
+        break;
+      case HeaderSection::kPinned:
+        pinned_groups.push_back(&data.groups[i]);
+        group_is_pinned_[i] = true;
+        break;
+      case HeaderSection::kAll:
+        all_groups.push_back(&data.groups[i]);
+        break;
     }
   }
 }
@@ -2302,14 +2306,14 @@ void Timeline::UpdateLevelPositions(const FlameChartTimelineData& data) {
       if (group_ptr->name == kAllHeaderName) {
         current_section = HeaderSection::kAll;
         header_all_offset_ = current_offset;
-        section_collapsed = !header_all_expanded_;
+        section_collapsed = !SectionExpanded(*current_section);
         current_offset += kVirtualHeaderHeight;
         continue;
       }
       if (group_ptr->name == kHiddenHeaderName) {
         current_section = HeaderSection::kHidden;
         header_hidden_offset_ = current_offset;
-        section_collapsed = !header_hidden_expanded_;
+        section_collapsed = !SectionExpanded(*current_section);
         current_offset += HeaderRowHeight(group_ptr);
         // Reset collapsed ancestor tracker between sections
         hidden_nesting_level = std::numeric_limits<int>::max();
@@ -2318,7 +2322,7 @@ void Timeline::UpdateLevelPositions(const FlameChartTimelineData& data) {
       if (group_ptr->name == kPinnedHeaderName) {
         current_section = HeaderSection::kPinned;
         header_pinned_offset_ = current_offset;
-        section_collapsed = !header_pinned_expanded_;
+        section_collapsed = !SectionExpanded(*current_section);
         current_offset += HeaderRowHeight(group_ptr);
         // Reset collapsed ancestor tracker between sections
         hidden_nesting_level = std::numeric_limits<int>::max();
@@ -4389,14 +4393,19 @@ void Timeline::Draw() {
   DrawRulerUI(tick_info, current_timeline_width_);
 
   // Draw "Process" header text in the top-left empty label area of
-  // the ruler row when track management is enabled.
-  if (track_management_enabled_) {
-    // Draw "Process" header text in the top-left empty label area of
-    // the ruler row.
+  // the ruler row when track management is enabled and tracks are present.
+  if (track_management_enabled_ && !timeline_data_.groups.empty()) {
     ImFont* const header_font = traceviewer::fonts::label_medium_strong;
-    // Vertically center "Process" within ruler height
+    // Vertically center "Process" within ruler height.
     const Pixel vertical_offset =
         (kRulerHeight - FontLineHeight(header_font)) * 0.5f;
+    const Pixel clip_right =
+        std::max(ruler_start_screen_pos.x,
+                 ruler_start_screen_pos.x + label_width_ - kSplitterOffset);
+    ImGui::PushClipRect(
+        ruler_start_screen_pos,
+        ImVec2(clip_right, ruler_start_screen_pos.y + kRulerHeight),
+        /*intersect_with_current_clip_rect=*/true);
     DrawSpacedUppercaseText(
         ImGui::GetWindowDrawList(), header_font, kProcessHeaderLabel,
         ImVec2(ruler_start_screen_pos.x + kTrackLabelPaddingLeft +
@@ -4405,6 +4414,7 @@ void Timeline::Draw() {
         WithOpacity(palette_.GetColor(ColorPalette::Key::kForeground)
                         .value_or(kBlackColor),
                     kTrackMutedTextOpacity));
+    ImGui::PopClipRect();
   }
 
   // Now move the cursor below the Ruler to start the Tracks child
@@ -4723,20 +4733,18 @@ bool Timeline::DrawHeaderRow(const Group* group_ptr,
                              const ImVec2& tracks_start_screen_pos,
                              Pixel group_top, Pixel group_bottom) {
   int header_id = kAllHeaderId;
-  bool* expanded = &header_all_expanded_;
   int process_count = all_processes_count_;
   HeaderSection section = HeaderSection::kAll;
   if (group_ptr->name == kHiddenHeaderName) {
     header_id = kHiddenHeaderId;
-    expanded = &header_hidden_expanded_;
     process_count = hidden_processes_count_;
     section = HeaderSection::kHidden;
   } else if (group_ptr->name == kPinnedHeaderName) {
     header_id = kPinnedHeaderId;
-    expanded = &header_pinned_expanded_;
     process_count = pinned_processes_count_;
     section = HeaderSection::kPinned;
   }
+  bool& expanded = SectionExpanded(section);
   ImGui::PushID(header_id);
 
   const ImVec2 row_min(tracks_start_screen_pos.x,
@@ -4766,18 +4774,16 @@ bool Timeline::DrawHeaderRow(const Group* group_ptr,
         "##section_header",
         ImVec2(hit_right - row_min.x, row_max.y - row_min.y));
     ImGui::PopItemFlag();
-    hovered = ImGui::IsItemHovered();
+    hovered = !is_dragging_ && ImGui::IsItemHovered();
   }
   if (toggled) {
-    BeginExpandToggleMotion(header_id, *expanded);
-    *expanded = !*expanded;
+    BeginExpandToggleMotion(header_id, expanded);
+    expanded = !expanded;
     event_clicked_this_frame_ = true;
   }
   // Include the Collapse/Expand All button area so the header row stays
   // highlighted while the pointer moves onto the trailing button.
-  const bool tracks_window_hovered =
-      ImGui::IsWindowHovered(ImGuiHoveredFlags_ChildWindows) && !is_dragging_ &&
-      !is_resizing_label_column_ && !is_dragging_track();
+  const bool tracks_window_hovered = TrackRowsReactToPointer();
   const bool row_hovered =
       hovered || (trailing_width > 0.0f && tracks_window_hovered &&
                   ImGui::IsMouseHoveringRect(
@@ -4806,7 +4812,7 @@ bool Timeline::DrawHeaderRow(const Group* group_ptr,
       draw_list,
       ImVec2(row_min.x + kTrackLabelPaddingLeft + kTrackChevronSlotWidth * 0.5f,
              center_y),
-      ChevronOpenness(header_id, *expanded), hover_emphasis, foreground_color);
+      ChevronOpenness(header_id, expanded), hover_emphasis, foreground_color);
 
   ImFont* const name_font = traceviewer::fonts::label_medium_strong;
   const ImVec2 name_pos(
@@ -4843,7 +4849,7 @@ bool Timeline::DrawHeaderRow(const Group* group_ptr,
     }
     if (btn.clicked) {
       HandleCollapseExpandAllClick(group_ptr, header_id, !state.all_expanded,
-                                   *expanded);
+                                   expanded);
       layout_changed = true;
     }
   }
@@ -4852,6 +4858,25 @@ bool Timeline::DrawHeaderRow(const Group* group_ptr,
   ImGui::PopID();
 
   return layout_changed;
+}
+
+Timeline::HeaderSection Timeline::GetProcessSection(
+    absl::string_view process_name) const {
+  if (hidden_track_names_.contains(process_name)) return HeaderSection::kHidden;
+  if (pinned_track_names_.contains(process_name)) return HeaderSection::kPinned;
+  return HeaderSection::kAll;
+}
+
+bool& Timeline::SectionExpanded(HeaderSection section) {
+  switch (section) {
+    case HeaderSection::kHidden:
+      return header_hidden_expanded_;
+    case HeaderSection::kPinned:
+      return header_pinned_expanded_;
+    case HeaderSection::kAll:
+      return header_all_expanded_;
+  }
+  return header_all_expanded_;
 }
 
 void Timeline::HandleCollapseExpandAllClick(const Group* header_group,
@@ -5085,38 +5110,52 @@ bool Timeline::DrawTrackRow(int group_index, const ImVec2& tracks_start_pos,
     row_clicked = ImGui::InvisibleButton(
         "##track_label", ImVec2(hit_right - row_left, row_height));
     ImGui::PopItemFlag();
-    row_hovered = ImGui::IsItemHovered();
+    row_hovered = !is_dragging_ && ImGui::IsItemHovered();
     row_right_clicked = ImGui::IsItemClicked(ImGuiMouseButton_Right);
     row_hovered_for_tooltip =
-        ImGui::IsItemHovered(ImGuiHoveredFlags_ForTooltip);
+        !is_dragging_ && ImGui::IsItemHovered(ImGuiHoveredFlags_ForTooltip);
   }
   // Include the icon buttons area so the row stays highlighted while the
   // pointer moves onto the pin / hide buttons or the drag handle. Rows do not
   // react to the pointer while a track is dragged over them.
-  const bool tracks_window_hovered =
-      ImGui::IsWindowHovered(ImGuiHoveredFlags_ChildWindows) && !is_dragging_ &&
-      !is_resizing_label_column_ && !is_dragging_track();
+  const bool tracks_window_hovered = TrackRowsReactToPointer();
+  // Pressing and holding one of this row's trailing buttons makes it ImGui's
+  // active item, which causes `IsWindowHovered()` to return false even while
+  // the button itself still renders as hovered. Keep this row's trailing hover
+  // region active so the title stays truncated behind the pressed icon.
+  const ImGuiID active_id = ImGui::GetActiveID();
+  const bool trailing_button_active =
+      trailing_buttons_width > 0.0f && active_id != 0 &&
+      (active_id == ImGui::GetID("##pin") ||
+       active_id == ImGui::GetID("##hide") ||
+       active_id == ImGui::GetID("##reorder_handle")) &&
+      TrackRowsReactToPointer(ImGuiHoveredFlags_AllowWhenBlockedByActiveItem);
+  const Pixel trailing_hover_left = std::max(row_left, hit_right);
   const bool label_area_hovered =
       row_hovered ||
-      (trailing_buttons_width > 0.0f && tracks_window_hovered &&
-       ImGui::IsMouseHoveringRect(ImVec2(hit_right, row_top),
+      (trailing_buttons_width > 0.0f &&
+       (tracks_window_hovered || trailing_button_active) &&
+       label_right > trailing_hover_left &&
+       ImGui::IsMouseHoveringRect(ImVec2(trailing_hover_left, row_top),
                                   ImVec2(label_right, row_bottom)));
   // Whether the pointer is over this track's events on the canvas. The label
   // resizer's hit area (which straddles the splitter) is excluded.
+  const Pixel canvas_left = label_right + kSplitterWidth;
   const bool canvas_row_hovered =
-      !label_area_hovered && tracks_window_hovered &&
-      ImGui::IsMouseHoveringRect(ImVec2(label_right + kSplitterWidth, row_top),
+      !label_area_hovered && tracks_window_hovered && row_right > canvas_left &&
+      ImGui::IsMouseHoveringRect(ImVec2(canvas_left, row_top),
                                  ImVec2(row_right, row_bottom));
   // Evaluate full-row hover before pushing the sidebar clip rect (which clips
   // ImGui::IsMouseHoveringRect to the label column), so hovering the canvas row
   // also reserves space for the revealed icon buttons.
+  const bool row_any_hovered = label_area_hovered || canvas_row_hovered;
   const bool is_drag_source = IsTrackDragSource(group_index);
   const bool trailing_buttons_visible =
       trailing_buttons_width > 0.0f &&
       ((track_management_enabled_ && is_process &&
         (pinned_track_names_.contains(group.name) ||
          hidden_track_names_.contains(group.name))) ||
-       is_drag_source || IsTrackRowHovered(group_index));
+       is_drag_source || row_any_hovered);
 
   if (row_clicked) {
     // Clicking a label must not clear the current event selection.
@@ -5144,8 +5183,8 @@ bool Timeline::DrawTrackRow(int group_index, const ImVec2& tracks_start_pos,
   const Pixel splitter_x = row_left + label_width_;
   const float label_emphasis =
       HoverFade(ImGui::GetID("##label_hover"), label_area_hovered);
-  const float row_emphasis = HoverFade(
-      ImGui::GetID("##row_hover"), label_area_hovered || canvas_row_hovered);
+  const float row_emphasis =
+      HoverFade(ImGui::GetID("##row_hover"), row_any_hovered);
   if (row_emphasis > 0.0f) {
     draw_list->AddRectFilled(
         ImVec2(splitter_x, band_top), ImVec2(row_right, band_bottom),
@@ -5326,7 +5365,7 @@ bool Timeline::DrawTrackRow(int group_index, const ImVec2& tracks_start_pos,
   }
 
   if (DrawTrackManagementButtons(group_index, group, tracks_start_pos,
-                                 first_line_height)) {
+                                 first_line_height, row_any_hovered)) {
     needs_layout_update = true;
   }
   if (IsGroupReorderable(group_index)) {
@@ -5335,7 +5374,7 @@ bool Timeline::DrawTrackRow(int group_index, const ImVec2& tracks_start_pos,
         ImVec2(tracks_start_pos.x + label_width_ - kSplitterOffset -
                    kTrackIconButtonMarginRight - kTrackIconButtonSize,
                tracks_start_pos.y + group_offsets_[group_index]));
-    DrawTrackReorderHandle(group_index, first_line_height);
+    DrawTrackReorderHandle(group_index, first_line_height, row_any_hovered);
   }
 
   ImGui::SetCursorPos(ImVec2(tracks_start_pos.x + label_width_,
@@ -5991,6 +6030,8 @@ void Timeline::ExpandRelatedTracks(int event_index) {
       }
     }
     int current_nesting = timeline_data_.groups[group_index].nesting_level;
+    int process_group_index =
+        current_nesting == kProcessNestingLevel ? group_index : -1;
     for (int i = group_index - 1; i >= 0 && current_nesting > 0; --i) {
       if (timeline_data_.groups[i].nesting_level < current_nesting) {
         if (!timeline_data_.groups[i].expanded) {
@@ -5999,6 +6040,17 @@ void Timeline::ExpandRelatedTracks(int event_index) {
           groups_to_save.push_back(i);
         }
         current_nesting = timeline_data_.groups[i].nesting_level;
+        if (current_nesting == kProcessNestingLevel) {
+          process_group_index = i;
+        }
+      }
+    }
+    if (track_management_enabled_ && process_group_index != -1) {
+      bool& expanded = SectionExpanded(
+          GetProcessSection(timeline_data_.groups[process_group_index].name));
+      if (!expanded) {
+        expanded = true;
+        changed = true;
       }
     }
     if (changed) {
@@ -6305,25 +6357,17 @@ void Timeline::FindNearestEventEdge(Microseconds time, Microseconds threshold,
 
   for (int group_index = 0; group_index < timeline_data_.groups.size();
        ++group_index) {
-    if (group_index >= group_visible_.size() || !group_visible_[group_index]) {
+    if (group_index >= group_visible_.size() || !group_visible_[group_index] ||
+        group_index >= group_offsets_.size() ||
+        group_index >= group_heights_.size()) {
       continue;
     }
 
-    // Determine the bottom edge of this group by finding the next visible group
-    Pixel group_bottom_offset = group_offsets_.back();
-    for (int next_visible_group = group_index + 1;
-         next_visible_group < group_visible_.size(); ++next_visible_group) {
-      if (group_visible_[next_visible_group]) {
-        group_bottom_offset = group_offsets_[next_visible_group];
-        break;
-      }
-    }
-
-    Pixel group_top_y =
+    const Pixel group_top_y =
         tracks_start_screen_pos_.y + group_offsets_[group_index];
-    Pixel group_bottom_y = tracks_start_screen_pos_.y + group_bottom_offset;
+    const Pixel group_bottom_y = group_top_y + group_heights_[group_index];
 
-    bool is_group_hovered =
+    const bool is_group_hovered =
         mouse_pos.y >= group_top_y && mouse_pos.y <= group_bottom_y;
 
     // If we are actively resizing, the mouse might drift vertically out of the
@@ -8343,7 +8387,8 @@ bool Timeline::DrawCloseButton(ImDrawList* draw_list, const ImVec2& button_pos,
 
 bool Timeline::DrawTrackManagementButtons(int group_index, const Group& group,
                                           const ImVec2& tracks_start_pos,
-                                          Pixel centereable_height) {
+                                          Pixel centereable_height,
+                                          bool row_hovered) {
   if (!track_management_enabled_) return false;
   if (group.nesting_level != kProcessNestingLevel) return false;
 
@@ -8374,7 +8419,7 @@ bool Timeline::DrawTrackManagementButtons(int group_index, const Group& group,
   ImGui::SetCursorPos(ImVec2(pin_x, row_y));
   const bool is_pinned = pinned_track_names_.contains(group.name);
   if (DrawPinButton(group_index, centereable_height, is_pinned,
-                    /*hit_offset_x=*/0.0f, effective_hit_width)) {
+                    /*hit_offset_x=*/0.0f, effective_hit_width, row_hovered)) {
     needs_layout_update = true;
     minimap_schedule_dirty_ = true;
     ShowNavigationWarningNotification(
@@ -8387,7 +8432,8 @@ bool Timeline::DrawTrackManagementButtons(int group_index, const Group& group,
   ImGui::SetCursorPos(ImVec2(hide_x, row_y));
   const bool is_track_hidden = hidden_track_names_.contains(group.name);
   if (DrawHideButton(group_index, centereable_height, is_track_hidden,
-                     /*hit_offset_x=*/half_overlap, effective_hit_width)) {
+                     /*hit_offset_x=*/half_overlap, effective_hit_width,
+                     row_hovered)) {
     needs_layout_update = true;
     minimap_schedule_dirty_ = true;
     // The state was toggled inside DrawHideButton, so we should check the
@@ -8404,22 +8450,15 @@ bool Timeline::DrawTrackManagementButtons(int group_index, const Group& group,
   return needs_layout_update;
 }
 
-bool Timeline::IsTrackRowHovered(int group_index) const {
-  // Rows do not react to the pointer while a track is dragged over them.
-  if (is_dragging_track()) return false;
-  const Pixel content_region_avail_width =
-      ImGui::GetWindowWidth() - ImGui::GetStyle().ScrollbarSize;
-  const Pixel row_top =
-      tracks_start_screen_pos_.y + group_offsets_[group_index];
-  return ImGui::IsMouseHoveringRect(
-      ImVec2(tracks_start_screen_pos_.x, row_top),
-      ImVec2(tracks_start_screen_pos_.x + content_region_avail_width,
-             row_top + group_heights_[group_index]));
+bool Timeline::TrackRowsReactToPointer(ImGuiHoveredFlags extra_flags) const {
+  return ImGui::IsWindowHovered(ImGuiHoveredFlags_ChildWindows | extra_flags) &&
+         !is_dragging_ && !is_resizing_label_column_ && !is_dragging_track();
 }
 
 bool Timeline::DrawHideButton(int group_index, Pixel height,
                               bool is_track_hidden, Pixel hit_offset_x,
-                              std::optional<Pixel> hit_width) {
+                              std::optional<Pixel> hit_width,
+                              bool row_hovered) {
   if (height <= 0.0f) return false;
   const Group& group = timeline_data_.groups[group_index];
   const ImU32 foreground_color =
@@ -8439,7 +8478,7 @@ bool Timeline::DrawHideButton(int group_index, Pixel height,
       hidden_track_names_.erase(it);
       toggled = true;
     } else {
-      if (all_processes_count_ > 1) {
+      if (all_processes_count_ + pinned_processes_count_ > 1) {
         // An empty section has no header row to toggle, so "Hidden" starts
         // collapsed when it gets its first process.
         if (hidden_processes_count_ == 0) header_hidden_expanded_ = false;
@@ -8452,7 +8491,7 @@ bool Timeline::DrawHideButton(int group_index, Pixel height,
   }
 
   // The button is only revealed on row hover, unless the track is hidden.
-  if (state.hovered || is_track_hidden || IsTrackRowHovered(group_index)) {
+  if (state.hovered || is_track_hidden || row_hovered) {
     ScopedBodyLargeFont font_scope;
     DrawHideIcon(ImGui::GetWindowDrawList(), state.center.x, state.center.y,
                  kTrackIconButtonSize,
@@ -8464,7 +8503,8 @@ bool Timeline::DrawHideButton(int group_index, Pixel height,
 
 bool Timeline::DrawPinButton(int group_index, Pixel height, bool is_pinned,
                              Pixel hit_offset_x,
-                             std::optional<Pixel> hit_width) {
+                             std::optional<Pixel> hit_width,
+                             bool row_hovered) {
   if (height <= 0.0f) return false;
   const Group& group = timeline_data_.groups[group_index];
   const ImU32 foreground_color =
@@ -8490,7 +8530,7 @@ bool Timeline::DrawPinButton(int group_index, Pixel height, bool is_pinned,
   }
 
   // The button is only revealed on row hover, unless the track is pinned.
-  if (state.hovered || is_pinned || IsTrackRowHovered(group_index)) {
+  if (state.hovered || is_pinned || row_hovered) {
     ScopedBodyLargeFont font_scope;
     DrawPinIcon(ImGui::GetWindowDrawList(), state.center.x, state.center.y,
                 kTrackIconButtonSize,
@@ -9784,6 +9824,9 @@ void Timeline::FindSelectedEvents(const ImRect& selection_rect) {
 
   for (size_t group_index = 0; group_index < timeline_data_.groups.size();
        ++group_index) {
+    if (group_index >= group_visible_.size() || !group_visible_[group_index]) {
+      continue;
+    }
     const auto& group = timeline_data_.groups[group_index];
     // A collapsed group shows a preview instead of its events. A group that
     // cannot be collapsed shows its events whatever its state is.
@@ -10136,6 +10179,14 @@ void Timeline::RemoveBookmark(Microseconds time) {
   }
 }
 
+void Timeline::set_track_management_enabled(bool enabled) {
+  if (track_management_enabled_ == enabled) return;
+  track_management_enabled_ = enabled;
+  // Section headers and track pinning/hiding only apply while track management
+  // is enabled.
+  ApplyTrackOrderChange(/*animate=*/false);
+}
+
 void Timeline::set_track_reordering_enabled(bool enabled) {
   if (track_reordering_enabled_ == enabled) return;
   track_reordering_enabled_ = enabled;
@@ -10200,21 +10251,22 @@ std::vector<int> Timeline::GetCanvasGroupOrder() const {
   std::vector<int> hidden_indices;
   std::vector<int> pinned_indices;
   std::vector<int> all_indices;
-  bool current_process_hidden = false;
-  bool current_process_pinned = false;
+  HeaderSection current_section = HeaderSection::kAll;
   for (const int i : order) {
     const Group& group = timeline_data_.groups[i];
     if (group.nesting_level == kProcessNestingLevel) {
-      current_process_hidden = hidden_track_names_.contains(group.name);
-      current_process_pinned =
-          !current_process_hidden && pinned_track_names_.contains(group.name);
+      current_section = GetProcessSection(group.name);
     }
-    if (current_process_hidden) {
-      hidden_indices.push_back(i);
-    } else if (current_process_pinned) {
-      pinned_indices.push_back(i);
-    } else {
-      all_indices.push_back(i);
+    switch (current_section) {
+      case HeaderSection::kHidden:
+        hidden_indices.push_back(i);
+        break;
+      case HeaderSection::kPinned:
+        pinned_indices.push_back(i);
+        break;
+      case HeaderSection::kAll:
+        all_indices.push_back(i);
+        break;
     }
   }
 
@@ -10270,7 +10322,8 @@ int Timeline::TrailingButtonCount(int group_index) const {
          (IsGroupReorderable(group_index) ? 1 : 0);
 }
 
-void Timeline::DrawTrackReorderHandle(int group_index, Pixel row_height) {
+void Timeline::DrawTrackReorderHandle(int group_index, Pixel row_height,
+                                      bool row_hovered) {
   if (row_height <= 0.0f) return;
   const ImVec2 cursor = ImGui::GetCursorScreenPos();
   const ImVec2 min(std::floor(cursor.x), std::floor(cursor.y));
@@ -10302,7 +10355,7 @@ void Timeline::DrawTrackReorderHandle(int group_index, Pixel row_height) {
 
   // Like the pin and hide buttons, the handle is only revealed on row hover,
   // and it stays visible on the dragged track.
-  if (!is_drag_source && !hovered && !IsTrackRowHovered(group_index)) return;
+  if (!is_drag_source && !hovered && !row_hovered) return;
   ImDrawList* const draw_list = ImGui::GetWindowDrawList();
   const ImU32 foreground_color =
       palette_.GetColor(ColorPalette::Key::kForeground).value_or(kBlackColor);

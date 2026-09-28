@@ -12,10 +12,11 @@
 
 namespace traceviewer {
 
-// Minimal node data used by `TrackOrder` to reason about timeline tracks.
+// Minimal non-owning node data used by `TrackOrder` to reason about timeline
+// tracks. The string backing `name` must outlive the `TrackNode`.
 struct TrackNode {
   int nesting_level = 0;
-  std::string name;
+  absl::string_view name;
 };
 
 // Computes the parent index of each track in DFS pre-order. Returns -1 for

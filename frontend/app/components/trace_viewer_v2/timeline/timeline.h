@@ -1371,9 +1371,10 @@ class Timeline {
   // Returns the (possibly mid-transition) height of each group's row.
   const std::vector<Pixel>& group_heights() const { return group_heights_; }
 
-  void set_track_management_enabled(bool enabled) {
-    track_management_enabled_ = enabled;
-  }
+  // Enables or disables track management (section headers and pin/hide
+  // buttons). Pinned and hidden track sets are preserved and only apply while
+  // track management is enabled.
+  void set_track_management_enabled(bool enabled);
   bool track_management_enabled() const { return track_management_enabled_; }
 
   // Enables reordering tracks by dragging the drag handle (three stacked lines)
@@ -2041,6 +2042,9 @@ class Timeline {
   void set_header_hidden_expanded_for_test(bool expanded) {
     header_hidden_expanded_ = expanded;
   }
+  void set_header_pinned_expanded_for_test(bool expanded) {
+    header_pinned_expanded_ = expanded;
+  }
   uint32_t gpu_flame_instance_color_for_test(size_t index) const {
     return gpu_flame_instances_.at(index).color;
   }
@@ -2128,20 +2132,26 @@ class Timeline {
   void DrawEvent(int group_index, int event_index, const EventRect& rect,
                  ImDrawList* absl_nonnull draw_list);
 
-  // Returns true if the mouse is over any part (label or canvas) of the row.
-  bool IsTrackRowHovered(int group_index) const;
+  // Returns true when track and section header rows should react to pointer
+  // hover: the tracks child window is hovered and no drag or resize is in
+  // progress.
+  bool TrackRowsReactToPointer(
+      ImGuiHoveredFlags extra_flags = ImGuiHoveredFlags_None) const;
   // Draw the pin / hide icon buttons of a process row with the cursor at the
   // top-left of the button, vertically centering them in `height`. Return true
   // if the pinned / hidden state was toggled.
   bool DrawHideButton(int group_index, Pixel height, bool is_track_hidden,
                       Pixel hit_offset_x = 0.0f,
-                      std::optional<Pixel> hit_width = std::nullopt);
+                      std::optional<Pixel> hit_width = std::nullopt,
+                      bool row_hovered = false);
   bool DrawPinButton(int group_index, Pixel height, bool is_pinned,
                      Pixel hit_offset_x = 0.0f,
-                     std::optional<Pixel> hit_width = std::nullopt);
+                     std::optional<Pixel> hit_width = std::nullopt,
+                     bool row_hovered = false);
   bool DrawTrackManagementButtons(int group_index, const Group& group,
                                   const ImVec2& tracks_start_pos,
-                                  Pixel centereable_height);
+                                  Pixel centereable_height,
+                                  bool row_hovered = false);
 
   // Compacts a live overview in place when `is_compacted_` is set and the
   // overview exceeds the uncompacted entry or byte budget.
@@ -2326,6 +2336,13 @@ class Timeline {
                      const ImVec2& tracks_start_screen_pos, Pixel group_top,
                      Pixel group_bottom);
 
+  // Returns the section for `process_name`: `kHidden` if in
+  // `hidden_track_names_`, else `kPinned` if in `pinned_track_names_`, else
+  // `kAll`.
+  HeaderSection GetProcessSection(absl::string_view process_name) const;
+  // Returns a reference to the expanded flag for `section`.
+  bool& SectionExpanded(HeaderSection section);
+
   // Applies a Collapse/Expand All click on `header_group`, setting all
   // expandable process tracks in the section to `target_expanded` and
   // expanding the section header if `target_expanded` is true.
@@ -2492,7 +2509,8 @@ class Timeline {
   int TrailingButtonCount(int group_index) const;
   // Draws the drag handle of a track row, `row_height` tall, with the cursor at
   // its top-left, and starts a drag once the pointer drags it.
-  void DrawTrackReorderHandle(int group_index, Pixel row_height);
+  void DrawTrackReorderHandle(int group_index, Pixel row_height,
+                              bool row_hovered);
   // Starts dragging the track at `group_index` by the handle `handle_id`.
   void BeginTrackDrag(int group_index, ImGuiID handle_id);
   // Advances an in-progress track drag: auto-scrolls, updates and draws the
@@ -3375,7 +3393,7 @@ class Timeline {
   int64_t last_reported_hovered_bundle_ = -1;
   double hovered_counter_value_ = 0.0;
   bool bookmarks_enabled_ = false;
-  bool track_management_enabled_ = false;
+  bool track_management_enabled_ = true;
   bool timeline_player_enabled_ = false;
   bool minimap_enabled_ = false;
   // See set_event_tooltip_enabled().
@@ -3429,7 +3447,7 @@ class Timeline {
   TimeRange last_fetch_request_range_ = TimeRange::Zero();
 
   // See set_track_reordering_enabled().
-  bool track_reordering_enabled_ = false;
+  bool track_reordering_enabled_ = true;
   // The user-defined order of the tracks.
   TrackOrder track_order_;
   // See set_track_order_changed_callback().

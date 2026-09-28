@@ -194,6 +194,9 @@ class MockTimeline : public Timeline {
     return FindFirstVisibleAncestorIndex(start_idx);
   }
   const std::vector<bool>& CallGroupVisible() const { return group_visible(); }
+  const std::vector<const Group*>& GetFlattenedGroups() const {
+    return flattened_groups_;
+  }
 
   void CallDrawEvent(int group_index, int event_index, const EventRect& rect,
                      ImDrawList* absl_nonnull draw_list) {

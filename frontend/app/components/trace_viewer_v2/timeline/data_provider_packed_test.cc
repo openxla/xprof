@@ -757,7 +757,7 @@ TEST_F(DataProviderPackedTest,
   std::vector<std::string> interned_strings = {"", "op"};
   std::vector<CounterEvent> counters;
   // Both processes fit in the viewport when they are expanded.
-  timeline_.set_tracks_window_height_for_test(140.0f);
+  timeline_.set_tracks_window_height_for_test(140.0f + kVirtualHeaderHeight);
 
   data_provider_.BeginIncrementalLoad(timeline_);
   ASSERT_TRUE(data_provider_.PublishPackedProgressiveSnapshot(
@@ -5805,7 +5805,8 @@ TEST_F(DataProviderPackedTest,
     s->add_durations(500'000ULL);
     s->add_name_refs(1);
   }
-  timeline_.set_tracks_window_height_for_test(140.0f);
+  // Reserve 140 px after the "All" section header (kVirtualHeaderHeight).
+  timeline_.set_tracks_window_height_for_test(140.0f + kVirtualHeaderHeight);
 
   data_provider_.ProcessTraceEvents(resp, timeline_);
 
@@ -5840,7 +5841,8 @@ TEST_F(DataProviderPackedTest,
     staged_complete.push_back(owned_tracks.back().get());
   }
   std::vector<CounterEvent> counters;
-  timeline_.set_tracks_window_height_for_test(140.0f);
+  // Reserve 140 px after the "All" section header (kVirtualHeaderHeight).
+  timeline_.set_tracks_window_height_for_test(140.0f + kVirtualHeaderHeight);
 
   data_provider_.BeginIncrementalLoad(timeline_);
   ASSERT_TRUE(data_provider_.PublishPackedProgressiveSnapshot(

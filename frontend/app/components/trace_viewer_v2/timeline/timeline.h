@@ -1025,6 +1025,22 @@ class Timeline {
   const std::string& get_bounds_notification_message_for_test() const {
     return bounds_notification_message_;
   }
+  bool has_pending_undo_action_for_test() const {
+    return pending_undo_action_.has_value();
+  }
+  ImRect get_undo_button_rect_for_test() const {
+    ImRect undo_rect;
+    if (bounds_notification_timer_ > 0.0f && pending_undo_action_.has_value()) {
+      CalculateToastRect(bounds_notification_message_, BoundsToastOffset(),
+                         /*has_undo=*/true, &undo_rect);
+    }
+    return undo_rect;
+  }
+  ImRect get_bounds_toast_rect_for_test() const {
+    if (bounds_notification_timer_ <= 0.0f) return ImRect();
+    return CalculateToastRect(bounds_notification_message_, BoundsToastOffset(),
+                              pending_undo_action_.has_value());
+  }
   bool get_should_restore_scroll_for_test() const {
     return should_restore_scroll_;
   }
@@ -2129,7 +2145,20 @@ class Timeline {
   void EmitViewportChanged(const TimeRange& range);
   // Emits mouse mode changed event to JS side.
   void EmitMouseModeChanged();
+  enum class TrackManagementActionType : uint8_t {
+    kPin,
+    kUnpin,
+    kHide,
+    kUnhide,
+  };
+  struct UndoableTrackAction {
+    TrackManagementActionType type;
+    std::string track_name;
+  };
   void ShowNavigationWarningNotification(absl::string_view message);
+  void ShowTrackManagementNotification(TrackManagementActionType action_type,
+                                       absl::string_view track_name);
+  bool UndoTrackManagementAction();
 
  private:
   // Draws the timeline ruler UI (background, horizontal line, labels, ticks).
@@ -2450,8 +2479,23 @@ class Timeline {
   void CalculateAndEmitMetrics();
   void DrawSelectionRectangle();
 
-  // Draws a notification toast at the bottom of the timeline.
-  void DrawToast(absl::string_view message, float& timer, float base_y_offset);
+  // Returns the vertical offset from the bottom of the viewport for the bounds
+  // notification toast, stacking above the copy toast when both are active.
+  Pixel BoundsToastOffset() const;
+  // Returns the formatted message for the track-name copy notification toast.
+  std::string CopyNotificationMessage() const;
+  // Calculates the screen rectangle of a notification toast and optionally its
+  // "Undo" action button.
+  ImRect CalculateToastRect(absl::string_view message, Pixel base_y_offset,
+                            bool has_undo = false,
+                            ImRect* undo_button_rect = nullptr) const;
+  // Returns true if the mouse cursor is hovering over an active notification
+  // toast.
+  bool IsMouseOverToast() const;
+  // Draws a notification toast at the bottom of the timeline. Returns true if
+  // `has_undo` is true and the user clicked the "Undo" button.
+  bool DrawToast(absl::string_view message, float& timer, Pixel base_y_offset,
+                 bool has_undo = false);
 
   // Draws all the bookmarks as vertical lines.
   void DrawBookmarks(Pixel timeline_width, double px_per_time_unit_val);
@@ -2939,6 +2983,11 @@ class Timeline {
   float bounds_notification_timer_ = 0.0f;
   // The message to show in the bounds notification toast.
   std::string bounds_notification_message_ = "";
+  // Pending track management action that can be undone via the toast snackbar.
+  std::optional<UndoableTrackAction> pending_undo_action_;
+  // Cached per-frame state indicating whether the mouse cursor is over an
+  // active notification toast, suppressing underlying timeline interactions.
+  bool is_mouse_over_toast_ = false;
 
   // Stores the remaining time (in seconds) to display the "Copied!"
   // notification.

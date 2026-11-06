@@ -9,9 +9,19 @@
 
 namespace traceviewer {
 
+class DataProvider;
+class Timeline;
+
 ParsedTraceEvents ParseTraceEvents(
     const emscripten::val& trace_data,
     const emscripten::val& visible_range_from_url);
+
+// Parses JSON trace data and updates the provided `DataProvider` and
+// `Timeline` directly without relying on the global `Application` singleton.
+void ParseAndProcessTraceEvents(const emscripten::val& trace_data,
+                                const emscripten::val& visible_range_from_url,
+                                DataProvider& data_provider,
+                                Timeline& timeline);
 
 // Parses trace data containing search results and updates the timeline.
 void SetSearchResultsInWasm(const emscripten::val& trace_data);

@@ -12,12 +12,6 @@ from xprof.cli.internal import hlo_shape_utils
 from xprof.cli.internal.oss import xprof_client
 from xprof.protobuf import op_profile_pb2
 
-# Relative tolerance, as a fraction of the original program FLOPs, below which
-# leftover XLA cost-model FLOPs count as zero. It absorbs separately totalled
-# backend rows (the Program row and the per-op rows are summed independently
-# and rounded on export), not only float rounding.
-_FLOPS_REL_TOLERANCE = 1e-3
-
 # Per-memory-space columns that the backend uses for the bottleneck operational
 # intensity of each `bound_by` value (convert/op_metrics_to_record.h). Each
 # entry is (bandwidth column in GiB/s, operational intensity column). On GPU,
@@ -435,8 +429,8 @@ def get_roofline_model(
     expressions_by_name: dict[str, str] | None = None
     # Pick the FLOP rate column once from the program row. The backend sums
     # flops_v2 into measured_flop_rate and model_flops_v2 into
-    # model_flop_rate, so mixing the two columns between the program and its
-    # ops makes the subtraction below meaningless.
+    # model_flop_rate, so reading per-op and program FLOPs from the same column
+    # keeps op-level and program-level accounting consistent.
     flop_rate_key = (
         "measured_flop_rate"
         if _safe_float(prog_dict.get("measured_flop_rate")) > 0
@@ -488,8 +482,8 @@ def get_roofline_model(
           or "custom_call" in expr.lower()
           or "custom_call_target" in expr.lower()
       )
-      # Use the same rate column as the program row so that the replaced
-      # FLOPs and the program FLOPs they are subtracted from are comparable.
+      # Use the same rate column as the program row so that per-op FLOPs and
+      # program FLOPs are comparable.
       orig_op_flops = _safe_float(r_dict.get(flop_rate_key)) * (
           self_time_us * 1e3
       )
@@ -500,17 +494,31 @@ def get_roofline_model(
 
       backend_bound_by = str(r_dict.get("bound_by") or "Unknown")
 
-      if is_custom:
-        derived_flops, derived_bytes, provenance = (
+      # Only derive FLOPs for custom calls that have no backend FLOPs. When the
+      # backend already reports non-zero FLOPs (for example from a declared
+      # cost_estimate or a registered custom-call cost model, already
+      # normalized and multiplied by occurrences), preserve those values.
+      if is_custom and orig_op_flops <= 0:
+        per_exec_flops, per_exec_bytes, derived_provenance = (
             hlo_shape_utils.derive_custom_call_flops_and_bytes(
                 expr, op_category, op_name
             )
         )
+        occurrences = _safe_float(r_dict.get("occurrences"))
+        if occurrences <= 0:
+          occurrences = 1.0
         if (
-            provenance == "derived_from_shapes"
-            and derived_flops
-            and derived_flops > 0
+            derived_provenance == "derived_from_shapes"
+            and per_exec_flops
+            and per_exec_flops > 0
         ):
+          provenance = "derived_from_shapes"
+          derived_flops = per_exec_flops * occurrences
+          derived_bytes = (
+              per_exec_bytes * occurrences
+              if per_exec_bytes and per_exec_bytes > 0
+              else None
+          )
           op_flop_rate_gflops = derived_flops / (self_time_us * 1e3)
           if peak_flop_rate > 0:
             op_compute_eff = op_flop_rate_gflops / peak_flop_rate
@@ -533,10 +541,12 @@ def get_roofline_model(
               bound_by_val,
               op_flop_rate_gflops,
               op_intensity,
-              derived_flops / orig_op_flops if orig_op_flops > 0 else None,
+              None,
           )
           if op_roofline_eff > 0:
             op_optimal_flop_rate = op_flop_rate_gflops / op_roofline_eff
+        elif derived_provenance == "xla_cost_model" and not per_exec_flops:
+          provenance = "xla_cost_model"
         else:
           provenance = "opaque_custom_call"
           bound_by_val = "CustomCall (opaque)"
@@ -546,10 +556,6 @@ def get_roofline_model(
           # The op counts 0 FLOPs, so no FLOP-based intensity or rate holds.
           op_bottleneck_intensity = 0.0
           op_optimal_flop_rate = 0.0
-
-      orig_replaced_flops = 0.0
-      if is_custom and (derived_flops or provenance == "opaque_custom_call"):
-        orig_replaced_flops = orig_op_flops
 
       op_records.append({
           "rank": int(_safe_float(r_dict.get("rank"))),
@@ -574,7 +580,6 @@ def get_roofline_model(
           "source_info": cleaned_source,
           "_derived_flops": derived_flops or 0.0,
           "_derived_bytes": derived_bytes or 0.0,
-          "_orig_replaced_flops": orig_replaced_flops,
       })
 
     # Deduplicate operations by (rank, name)
@@ -592,13 +597,9 @@ def get_roofline_model(
     total_derived_bytes = sum(
         op.pop("_derived_bytes", 0.0) for op in unique_op_records
     )
-    total_orig_replaced_flops = sum(
-        op.pop("_orig_replaced_flops", 0.0) for op in unique_op_records
-    )
     for op in op_records:
       op.pop("_derived_flops", None)
       op.pop("_derived_bytes", None)
-      op.pop("_orig_replaced_flops", None)
 
     unique_op_records.sort(key=lambda x: x["total_self_time_ms"], reverse=True)
     top_ops = unique_op_records[:top_n]
@@ -621,47 +622,23 @@ def get_roofline_model(
         )
       if prog_total_time_us > 0:
         prog_time_ns = prog_total_time_us * 1e3
-        orig_prog_flops = _safe_float(prog_dict.get(flop_rate_key)) * (
+        cost_model_flops = _safe_float(prog_dict.get(flop_rate_key)) * (
             prog_time_ns
         )
-        flops_tolerance = _FLOPS_REL_TOLERANCE * orig_prog_flops
-        # The replaced FLOPs come from the same rate column as the program,
-        # so they cannot exceed the program total unless the backend rows
-        # disagree. Do not claim a clean provenance in that case.
-        rates_inconsistent = (
-            total_orig_replaced_flops - orig_prog_flops > flops_tolerance
-        )
-        if rates_inconsistent:
-          logging.warning(
-              "Replaced custom call FLOPs (%g) exceed program FLOPs (%g) from"
-              " column %s for session %s; labelling provenance as mixed.",
-              total_orig_replaced_flops,
-              orig_prog_flops,
-              flop_rate_key,
-              session_id,
-          )
-        # Shape-derived FLOPs replace only the custom calls; every other op
-        # keeps its XLA cost-model FLOPs. Clamp a remainder within tolerance
-        # to 0 before it enters the totals, so "derived_from_shapes" always
-        # pairs with a derived_flops_fraction of 1.0.
-        cost_model_flops = max(0.0, orig_prog_flops - total_orig_replaced_flops)
-        if cost_model_flops <= flops_tolerance:
-          cost_model_flops = 0.0
+        # Shape-derived FLOPs are only added for custom calls whose backend
+        # FLOPs are 0; every other op (including custom calls with non-zero
+        # backend FLOPs) keeps its backend FLOPs unchanged.
         new_prog_flops = cost_model_flops + total_derived_flops
         new_prog_flop_rate = new_prog_flops / prog_time_ns
         derived_flops_fraction = (
             total_derived_flops / new_prog_flops if new_prog_flops > 0 else 0.0
         )
-        if (
-            cost_model_flops > 0
-            or rates_inconsistent
-            or has_opaque_custom_call
-        ):
+        if cost_model_flops > 0 or has_opaque_custom_call:
           prog_flops_provenance = "mixed"
         else:
           prog_flops_provenance = "derived_from_shapes"
         flops_scale = (
-            new_prog_flops / orig_prog_flops if orig_prog_flops > 0 else None
+            new_prog_flops / cost_model_flops if cost_model_flops > 0 else None
         )
 
         prog_compute_eff = (

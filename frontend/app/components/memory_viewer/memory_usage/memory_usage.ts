@@ -7,6 +7,12 @@ interface MemoryUsageBytes {
   unpadded: number;
 }
 
+/** Allocation and free indices for a logical buffer lifetime span. */
+export interface BufferSpan {
+  alloc: number;
+  free: number;
+}
+
 /**
  * Provides calculation of memory usage from xla buffer assignment.
  * @final
@@ -96,6 +102,22 @@ export class MemoryUsage {
     }
   }
 
+  /** Returns the allocation and free indices for a logical buffer ID. */
+  getLogicalBufferSpan(index?: number): BufferSpan {
+    if (index == null) {
+      return {alloc: 0, free: 0};
+    }
+    const lastStep = Math.max(this.heapSizes.length - 1, 0);
+    const span = this.logicalBufferSpans[index];
+    if (!span) {
+      return {alloc: 0, free: lastStep};
+    }
+    return {
+      alloc: span[0],
+      free: span[1] < 0 ? lastStep : span[1],
+    };
+  }
+
   /**
    * Initializes memory usage from precomputed results.
    */
@@ -172,7 +194,7 @@ export class MemoryUsage {
         color: this.nColor++,
         groupName: heapObject.groupName,
         opcode: heapObject.opCode,
-        logicalBufferId: heapObject.logicalBufferId,
+        logicalBufferId: heapObject.logicalBufferId ?? 0,
         sourceInfo: heapObject.sourceInfo,
       });
     }

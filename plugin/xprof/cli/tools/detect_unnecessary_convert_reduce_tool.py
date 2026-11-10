@@ -559,6 +559,12 @@ def detect_unnecessary_convert_reduce(
     ops_data = json.loads(top_ops_json)
     if "error" in ops_data:
       raise ValueError(f"Backend error in top HLO ops: {ops_data['error']}")
+    if ops_data.get("source") == "hlo_stats":
+      raise ValueError(
+          "op_profile is unavailable for this session;"
+          " detect_unnecessary_convert_reduce requires module-qualified"
+          " op_profile records."
+      )
     top_ops = ops_data.get("top_by_time", []) + ops_data.get(
         "top_by_bytes_accessed", []
     )

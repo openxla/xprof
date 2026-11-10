@@ -28,6 +28,15 @@ py_test(
 )
 
 py_test(
+    name = "hlo_graph_db_test",
+    srcs = ["hlo_graph_db_test.py"],
+    deps = [
+        "//plugin/xprof/cli/internal:hlo_graph_db",
+        "@absl_py//absl/testing:absltest",
+    ],
+)
+
+py_test(
     name = "xplane_event_query_test",
     srcs = ["xplane_event_query_test.py"],
     visibility = ["//visibility:public"],
@@ -53,9 +62,10 @@ py_test(
     ],
 )
 
-pytype_strict_contrib_test(
+py_test(
     name = "async_overlap_sql_test",
     srcs = ["async_overlap_sql_test.py"],
+    # type_checking = True,
     deps = [
         "//plugin/xprof/cli/internal:async_overlap",
         "//plugin/xprof/cli/internal:async_overlap_sql",
@@ -65,9 +75,10 @@ pytype_strict_contrib_test(
     ],
 )
 
-pytype_strict_contrib_test(
+py_test(
     name = "events_db_queries_test",
     srcs = ["events_db_queries_test.py"],
+    # type_checking = True,
     deps = [
         "//plugin/xprof/cli/internal:events_db_queries",
         "@absl_py//absl/testing:absltest",
@@ -76,12 +87,13 @@ pytype_strict_contrib_test(
     ],
 )
 
-pytype_strict_contrib_test(
+py_test(
     name = "oss_async_overlap_events_db_test",
     srcs = ["oss_async_overlap_events_db_test.py"],
     data = [
         "//xprof:demo_traces",
     ],
+    # type_checking = True,
     deps = [
         "//plugin/xprof/cli/internal:async_overlap",
         "//plugin/xprof/cli/internal:async_overlap_sql",
@@ -104,6 +116,7 @@ py_test(
         "//plugin/xprof/cli/tools:check_host_boundness_tool",
         "//plugin/xprof/cli/tools:get_utilization_viewer_tool",
         "@absl_py//absl/testing:absltest",
+        "@absl_py//absl/testing:parameterized",
     ],
 )
 
@@ -167,15 +180,17 @@ py_test(
         "//plugin/xprof/cli/internal:decorators",
         "//plugin/xprof/cli/internal/oss:xprof_client",
         "//plugin/xprof/cli/tools:get_top_hlo_ops_tool",
+        "//plugin/xprof/protobuf:hlo_stats_proto_py",
         "//plugin/xprof/protobuf:op_profile_proto_py",
         "@absl_py//absl/testing:absltest",
         "@absl_py//absl/testing:parameterized",
     ],
 )
 
-pytype_strict_contrib_test(
+py_test(
     name = "get_hlo_stats_tool_test",
     srcs = ["get_hlo_stats_tool_test.py"],
+    # type_checking = True,
     visibility = ["//visibility:public"],
     deps = [
         "//plugin/xprof/cli/internal:decorators",
@@ -212,6 +227,7 @@ py_test(
         "//plugin/xprof/cli/internal/oss:xprof_client",
         "//plugin/xprof/cli/tools:get_roofline_model_tool",
         "@absl_py//absl/testing:absltest",
+        "@absl_py//absl/testing:parameterized",
     ],
 )
 
@@ -229,9 +245,10 @@ py_test(
     ],
 )
 
-pytype_strict_contrib_test(
+py_test(
     name = "oss_graph_viewer_tool_test",
     srcs = ["oss_graph_viewer_tool_test.py"],
+    # type_checking = True,
     deps = [
         "//plugin/xprof/cli/internal/oss:xprof_client",
         "//plugin/xprof/cli/tools/oss:get_graph_viewer_tool",
@@ -239,18 +256,32 @@ pytype_strict_contrib_test(
     ],
 )
 
-pytype_strict_contrib_test(
+py_test(
+    name = "oss_llo_parser_test",
+    srcs = ["oss_llo_parser_test.py"],
+    # type_checking = True,
+    deps = [
+        "//plugin/xprof/cli/internal/oss:llo_parser",
+        "@absl_py//absl/testing:absltest",
+        "@absl_py//absl/testing:parameterized",
+        "@tsl//tsl/profiler/protobuf:xplane_proto_py_proto",
+    ],
+)
+
+py_test(
     name = "oss_llo_static_analysis_tool_test",
     srcs = ["oss_llo_static_analysis_tool_test.py"],
+    # type_checking = True,
     deps = [
         "//plugin/xprof/cli/tools/oss:llo_static_analysis_tool",
         "@absl_py//absl/testing:absltest",
     ],
 )
 
-pytype_strict_contrib_test(
+py_test(
     name = "xprof_data_test",
     srcs = ["xprof_data_test.py"],
+    # type_checking = True,
     visibility = ["//visibility:public"],
     deps = [
         "//plugin/xprof/cli/internal:decorators",
@@ -261,15 +292,18 @@ pytype_strict_contrib_test(
     ],
 )
 
-pytype_strict_contrib_test(
+py_test(
     name = "xprof_cli_test",
     srcs = ["xprof_cli_test.py"],
+    # type_checking = True,
     visibility = ["//visibility:public"],
     deps = [
         "//plugin/xprof:server",
         "//plugin/xprof/cli:xprof_cli_lib",
         "//plugin/xprof/cli/internal:trace_selection",
+        "//plugin/xprof/cli/tools:get_hlo_stats_tool",
         "//plugin/xprof/cli/tools:get_kernel_stats_tool",
+        "//plugin/xprof/cli/tools:get_kpi_metrics_tool",
         "//plugin/xprof/cli/tools:install_skills_tool",
         "//plugin/xprof/cli/tools/oss:diff_sessions_tool",
         "@absl_py//absl/testing:absltest",
@@ -312,9 +346,10 @@ py_test(
     ],
 )
 
-pytype_strict_contrib_test(
+py_test(
     name = "oss_xplane_tools_test",
     srcs = ["oss_xplane_tools_test.py"],
+    # type_checking = True,
     deps = [
         "//plugin/xprof/cli/internal:decorators",
         "//plugin/xprof/cli/internal/oss:xplane_tools",
@@ -323,9 +358,10 @@ pytype_strict_contrib_test(
     ],
 )
 
-pytype_strict_contrib_test(
+py_test(
     name = "oss_hlo_tools_test",
     srcs = ["oss_hlo_tools_test.py"],
+    # type_checking = True,
     deps = [
         "//plugin/xprof/cli/internal/oss:hlo_tools",
         "//plugin/xprof/cli/internal/oss:xprof_client",
@@ -334,9 +370,10 @@ pytype_strict_contrib_test(
     ],
 )
 
-pytype_strict_contrib_test(
+py_test(
     name = "oss_detect_tools_test",
     srcs = ["oss_detect_tools_test.py"],
+    # type_checking = True,
     deps = [
         "//plugin/xprof/cli/internal/oss:hlo_tools",
         "//plugin/xprof/cli/tools:detect_layout_mismatch_copies_tool",
@@ -349,9 +386,10 @@ pytype_strict_contrib_test(
     ],
 )
 
-pytype_strict_contrib_test(
+py_test(
     name = "oss_upload_trace_tool_test",
     srcs = ["oss_upload_trace_tool_test.py"],
+    # type_checking = True,
     deps = [
         "//plugin/xprof/cli/internal/oss:xprof_client",
         "//plugin/xprof/cli/tools/oss:upload_trace_tool",
@@ -359,12 +397,13 @@ pytype_strict_contrib_test(
     ],
 )
 
-pytype_strict_contrib_test(
+py_test(
     name = "oss_events_db_tool_test",
     srcs = ["oss_events_db_tool_test.py"],
     data = [
         "//xprof:demo_traces",
     ],
+    # type_checking = True,
     deps = [
         "//plugin/xprof/cli/internal:decorators",
         "//plugin/xprof/cli/internal/oss:xprof_client",
@@ -376,13 +415,28 @@ pytype_strict_contrib_test(
     ],
 )
 
-pytype_strict_contrib_test(
+py_test(
+    name = "kernel_utilization_utils_test",
+    srcs = ["kernel_utilization_utils_test.py"],
+    # type_checking = True,
+    deps = [
+        "//plugin/xprof/cli/internal:kernel_utilization_utils",
+        "@absl_py//absl/testing:absltest",
+        "@absl_py//absl/testing:parameterized",
+    ],
+)
+
+py_test(
     name = "oss_kernel_utilization_tool_test",
     srcs = ["oss_kernel_utilization_tool_test.py"],
+    # type_checking = True,
     deps = [
         "//plugin/xprof/cli/internal:decorators",
+        "//plugin/xprof/cli/internal:kernel_utilization_utils",
+        "//plugin/xprof/cli/internal/oss:kernel_stats_tools",
         "//plugin/xprof/cli/internal/oss:xprof_client",
         "//plugin/xprof/cli/tools/oss:get_kernel_utilization_tool",
+        "//plugin/xprof/convert:raw_to_tool_data",
         "@absl_py//absl/testing:absltest",
         "@absl_py//absl/testing:parameterized",
         "@tsl//tsl/profiler/protobuf:xplane_proto_py_proto",

@@ -29699,6 +29699,58 @@ TEST(TimelineTest,
   timeline.PrepareForFilteredRefetch();
   EXPECT_FALSE(timeline.ShouldIgnoreStaleFilteredRefetch());
 }
+
+TEST_F(MockTimelineImGuiFixture,
+       SetSearchResultsThreadSortIndexPreserves64BitOrder) {
+  timeline_.set_data_time_range({0.0, 1000.0});
+
+  // Push tid 10 (sort index 2^32 + 1 = 4294967297) before tid 20 (sort index
+  // 2). Under 32-bit truncation, 1 < 2 would invert their order.
+  ParsedTraceEvents search_results;
+  TraceEvent meta_high{.ph = Phase::kMetadata,
+                       .pid = 1,
+                       .tid = 10,
+                       .name = std::string(kThreadSortIndex)};
+  meta_high.args.try_emplace(kSortIndex, "4294967297");
+  search_results.flame_events.push_back(meta_high);
+
+  TraceEvent meta_low{.ph = Phase::kMetadata,
+                      .pid = 1,
+                      .tid = 20,
+                      .name = std::string(kThreadSortIndex)};
+  meta_low.args.try_emplace(kSortIndex, "2");
+  search_results.flame_events.push_back(meta_low);
+
+  TraceEvent ev_high;
+  ev_high.ph = Phase::kComplete;
+  ev_high.event_id = 100;
+  ev_high.pid = 1;
+  ev_high.tid = 10;
+  ev_high.name = "target_high";
+  ev_high.ts = 10.0;
+  ev_high.dur = 5.0;
+  search_results.flame_events.push_back(ev_high);
+
+  TraceEvent ev_low;
+  ev_low.ph = Phase::kComplete;
+  ev_low.event_id = 101;
+  ev_low.pid = 1;
+  ev_low.tid = 20;
+  ev_low.name = "target_low";
+  ev_low.ts = 20.0;
+  ev_low.dur = 5.0;
+  search_results.flame_events.push_back(ev_low);
+
+  timeline_.SetSearchQuery("target");
+  timeline_.SetSearchResults(search_results);
+
+  const std::vector<Timeline::SearchResult>& results =
+      timeline_.get_search_results_for_test();
+  ASSERT_EQ(results.size(), 2u);
+  EXPECT_EQ(results[0].tid, 20u);
+  EXPECT_EQ(results[1].tid, 10u);
+}
+
 }  // namespace
 }  // namespace testing
 }  // namespace traceviewer

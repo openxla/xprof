@@ -167,7 +167,7 @@ class TraceViewerVisibility {
 
  private:
   // Identifier for one Trace Viewer row.
-  using RowId = std::pair<uint32_t /*device_id*/, uint32_t /*resource_id*/>;
+  using RowId = std::pair<uint32_t /*device_id*/, uint64_t /*resource_id*/>;
   using CounterRowId = std::pair<uint32_t /*device_id*/, std::string /*name*/>;
 
   // Visibility for one Trace Viewer row.

@@ -10699,15 +10699,22 @@ void Timeline::SetSearchResults(const ParsedTraceEvents& search_results) {
 
   absl::flat_hash_map<ProcessId, uint32_t> process_sort_indices =
       GetProcessSortIndices(search_results);
-  absl::flat_hash_map<std::pair<ProcessId, ThreadId>, uint32_t>
+  absl::flat_hash_map<std::pair<ProcessId, ThreadId>, uint64_t>
       thread_sort_indices;
   for (const TraceEvent& event : search_results.flame_events) {
     if (event.ph == Phase::kMetadata && event.name == kThreadSortIndex) {
       if (const auto it = event.args.find(kSortIndex); it != event.args.end()) {
-        double sort_index_double;
-        if (absl::SimpleAtod(it->second, &sort_index_double)) {
-          thread_sort_indices[{event.pid, event.tid}] =
-              static_cast<uint32_t>(sort_index_double);
+        uint64_t sort_index = 0;
+        if (absl::SimpleAtoi(it->second, &sort_index)) {
+          thread_sort_indices[{event.pid, event.tid}] = sort_index;
+        } else {
+          double sort_index_double;
+          if (absl::SimpleAtod(it->second, &sort_index_double) &&
+              std::isfinite(sort_index_double) && sort_index_double >= 0.0 &&
+              sort_index_double < 18446744073709551616.0) {
+            thread_sort_indices[{event.pid, event.tid}] =
+                static_cast<uint64_t>(sort_index_double);
+          }
         }
       }
     }
@@ -10772,12 +10779,12 @@ void Timeline::SetSearchResults(const ParsedTraceEvents& search_results) {
             }
           }
 
-          uint32_t thread_sort_a = std::numeric_limits<uint32_t>::max();
+          uint64_t thread_sort_a = std::numeric_limits<uint64_t>::max();
           if (const auto it_thread_a = thread_sort_indices.find({a.pid, a.tid});
               it_thread_a != thread_sort_indices.end()) {
             thread_sort_a = it_thread_a->second;
           }
-          uint32_t thread_sort_b = std::numeric_limits<uint32_t>::max();
+          uint64_t thread_sort_b = std::numeric_limits<uint64_t>::max();
           if (const auto it_thread_b = thread_sort_indices.find({b.pid, b.tid});
               it_thread_b != thread_sort_indices.end()) {
             thread_sort_b = it_thread_b->second;

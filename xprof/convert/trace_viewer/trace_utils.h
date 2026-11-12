@@ -36,6 +36,22 @@ inline bool MaybeTpuNonCoreDeviceName(absl::string_view device_name) {
           IsTpuIciRouterDeviceName(device_name));
 }
 
+inline bool IsHostThreadsDeviceName(absl::string_view device_name) {
+  constexpr absl::string_view kDeprecatedHostThreads = "Host Threads";
+  return absl::StrContains(device_name,
+                           ::tsl::profiler::kHostThreadsPlaneName) ||
+         absl::EndsWith(device_name, kDeprecatedHostThreads);
+}
+
+inline bool IsHostCpusDeviceName(absl::string_view device_name) {
+  return absl::EndsWith(device_name, ::tsl::profiler::kHostCpusPlaneName);
+}
+
+inline bool IsGpuDeviceName(absl::string_view device_name) {
+  return absl::StrContains(device_name, ::tsl::profiler::kGpuPlanePrefix) ||
+         absl::StrContainsIgnoreCase(device_name, "nvidia gpu");
+}
+
 static constexpr int kMaxDevicesPerHost = 1000;
 
 }  // namespace profiler

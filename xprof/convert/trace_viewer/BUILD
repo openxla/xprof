@@ -194,16 +194,56 @@ cc_library(
 )
 
 cc_library(
+    name = "trace_filter_matcher",
+    srcs = ["trace_filter_matcher.cc"],
+    hdrs = ["trace_filter_matcher.h"],
+    deps = [
+        "//plugin/xprof/protobuf:trace_events_proto_cc",
+        "//plugin/xprof/protobuf:trace_events_raw_proto_cc",
+        "//plugin/xprof/protobuf:trace_filter_config_proto_cc",
+        "@com_google_absl//absl/algorithm:container",
+        "@com_google_absl//absl/base:core_headers",
+        "@com_google_absl//absl/container:flat_hash_map",
+        "@com_google_absl//absl/container:flat_hash_set",
+        "@com_google_absl//absl/container:inlined_vector",
+        "@com_google_absl//absl/strings:string_view",
+        "@com_google_absl//absl/types:span",
+        "@com_googlesource_code_re2//:re2",
+    ],
+)
+
+cc_test(
+    name = "trace_filter_matcher_test",
+    srcs = ["trace_filter_matcher_test.cc"],
+    deps = [
+        ":trace_filter_matcher",
+        "//plugin/xprof/protobuf:trace_events_proto_cc",
+        "//plugin/xprof/protobuf:trace_events_raw_proto_cc",
+        "//plugin/xprof/protobuf:trace_filter_config_proto_cc",
+        "@com_google_googletest//:gtest_main",
+        "@xla//xla/tsl/util/proto:parse_text_proto",
+    ],
+)
+
+cc_library(
     name = "trace_options",
     srcs = ["trace_options.cc"],
     hdrs = ["trace_options.h"],
     deps = [
         ":trace_events_filter_interface",
         ":trace_events_to_json",
+        ":trace_filter_matcher",
         ":trace_utils",
         "//plugin/xprof/protobuf:trace_filter_config_proto_cc",
+        "@com_google_absl//absl/algorithm:container",
+        "@com_google_absl//absl/container:btree",
         "@com_google_absl//absl/container:flat_hash_set",
+        "@com_google_absl//absl/log",
+        "@com_google_absl//absl/strings",
         "@org_xprof//xprof/convert:tool_options",
+        "@tsl//tsl/platform:protobuf",
+        "@xla//xla/tsl/profiler/utils:trace_utils",
+        "@xla//xla/tsl/profiler/utils:xplane_schema",
     ],
 )
 
@@ -213,10 +253,15 @@ cc_test(
     deps = [
         ":trace_events_filter_interface",
         ":trace_options",
+        "//plugin/xprof/protobuf:trace_events_proto_cc",
+        "//plugin/xprof/protobuf:trace_filter_config_proto_cc",
         "@com_google_absl//absl/container:flat_hash_set",
+        "@com_google_absl//absl/strings:string_view",
         "@com_google_googletest//:gtest",
         "@com_google_googletest//:gtest_main",
         "@org_xprof//xprof/convert:tool_options",
+        "@xla//xla/tsl/profiler/utils:trace_utils",
+        "@xla//xla/tsl/profiler/utils:xplane_schema",
     ],
 )
 

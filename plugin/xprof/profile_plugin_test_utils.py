@@ -96,6 +96,7 @@ class DataRequestOptions:
     host: Host that generated the profile data, e.g., 'localhost'.
     use_saved_result: Whether to use cache.
     full_dma: Whether to show full DMA events.
+    overlay: Whether to show TensorCore overlay tracks.
     resolution: Trace resolution.
     start_time_ms: Start time in milliseconds.
     end_time_ms: End time in milliseconds.
@@ -113,6 +114,7 @@ class DataRequestOptions:
   host: str | None = None
   use_saved_result: bool | None = None
   full_dma: bool | None = None
+  overlay: str | None = None
   resolution: int | None = None
   start_time_ms: int | None = None
   end_time_ms: int | None = None
@@ -146,6 +148,8 @@ def make_data_request(options: DataRequestOptions) -> wrappers.Request:
     req.args['use_saved_result'] = options.use_saved_result
   if options.full_dma is not None:
     req.args['full_dma'] = options.full_dma
+  if options.overlay is not None:
+    req.args['overlay'] = options.overlay
   if options.resolution is not None:
     req.args['resolution'] = options.resolution
   if options.start_time_ms is not None:

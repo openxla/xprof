@@ -97,10 +97,7 @@ function isClientCacheBypassRequested(params: URLSearchParams): boolean {
  * `nocache=true`).
  */
 function isBackendCacheRefreshRequested(params: URLSearchParams): boolean {
-  const useSavedResult = params
-    .get('use_saved_result')
-    ?.trim()
-    .toLowerCase();
+  const useSavedResult = params.get('use_saved_result')?.trim().toLowerCase();
   return useSavedResult === '0' || useSavedResult === 'false';
 }
 
@@ -626,12 +623,25 @@ function createTraceStreamWorker(
         const commitAndPruneOpfsCache = async () => {
           const nowMs = Date.now();
           let committed = false;
+          let metaContended = false;
+          let metaExisted = true;
+          let metaModified = false;
           try {
+            try {
+              await cacheDir.getFileHandle(metaFileName, {create: false});
+            } catch (lookupErr) {
+              if (lookupErr && lookupErr.name === 'NotFoundError') {
+                metaExisted = false;
+              } else {
+                throw lookupErr;
+              }
+            }
             const metaHandle = await cacheDir.getFileHandle(metaFileName, {create: true});
             if (typeof metaHandle.createSyncAccessHandle === 'function') {
               const metaSync = await metaHandle.createSyncAccessHandle();
               try {
                 metaSync.truncate(0);
+                metaModified = true;
                 const metaBytes = new TextEncoder().encode(JSON.stringify({
                   cacheKey,
                   cacheVersion,
@@ -644,12 +654,19 @@ function createTraceStreamWorker(
                 const written = metaSync.write(metaBytes, {at: 0});
                 metaSync.flush();
                 committed = written === metaBytes.byteLength;
+                if (!committed) {
+                  try { metaSync.truncate(0); } catch (_) {}
+                }
+              } catch (metaWriteErr) {
+                try { metaSync.truncate(0); } catch (_) {}
+                throw metaWriteErr;
               } finally {
                 try { metaSync.close(); } catch (_) {}
               }
             }
-          } catch (_) {
+          } catch (err) {
             committed = false;
+            metaContended = Boolean(err && err.name === 'NoModificationAllowedError');
           } finally {
             if (opfsSync) {
               try { opfsSync.close(); } catch (_) {}
@@ -657,6 +674,9 @@ function createTraceStreamWorker(
             }
           }
           if (!committed) {
+            if (cacheDir && metaFileName && !metaContended && (metaModified || !metaExisted)) {
+              try { await cacheDir.removeEntry(metaFileName); } catch (_) {}
+            }
             await cleanupFailedOpfsStage();
             return;
           }

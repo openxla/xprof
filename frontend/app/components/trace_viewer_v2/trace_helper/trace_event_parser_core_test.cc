@@ -1336,6 +1336,31 @@ TEST(TraceEventParserCoreTest,
   EXPECT_TRUE(result.flow_events.empty());
 }
 
+TEST(TraceEventParserCoreTest, ProcessAsyncEventSeriesStripsDurationPhaseBits) {
+  std::vector<std::string> interned = {"", "dma"};
+  xprof::TraceEventSeries series;
+  series.mutable_metadata()->set_process_id(2);
+  series.mutable_metadata()->set_name_ref(1);
+
+  series.add_deltas(1000000ULL);
+  series.add_durations(1ULL << 63);
+  series.add_event_metadata()->set_flow_id(9);
+
+  series.add_deltas(4000000ULL);
+  series.add_durations(1ULL << 61);
+  series.add_event_metadata()->set_flow_id(9);
+
+  ParsedTraceEvents result;
+  ProcessAsyncEventSeries(series, interned, result);
+
+  ASSERT_EQ(result.flame_events.size(), 1u);
+  EXPECT_EQ(result.flame_events[0].ph, Phase::kComplete);
+  EXPECT_TRUE(result.flame_events[0].is_async);
+  EXPECT_EQ(result.flame_events[0].flow_id, 9u);
+  EXPECT_DOUBLE_EQ(result.flame_events[0].ts, 1.0);
+  EXPECT_DOUBLE_EQ(result.flame_events[0].dur, 4.0);
+}
+
 TEST(TraceEventParserCoreTest,
      ProcessAsyncEventsTruncatedNameRefsCleansUpFallbackZeroFlowKey) {
   xprof::TraceDataResponse response;

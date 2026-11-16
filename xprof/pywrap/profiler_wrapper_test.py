@@ -444,6 +444,64 @@ class ProfilerSessionTest(parameterized.TestCase):
     self.assertTrue(success)
     self.assertNotEmpty(data)
 
+  def test_grpc_metrics_unreadable_profile_returns_error_bytes_and_false(self):
+    # Why: raw_to_tool_data relies on the pywrap bridge returning
+    # (error_bytes, False) when grpc_metrics conversion fails.
+    # What: invokes the real wrapper with a missing XPlane file. The message
+    # comes from the converter (an unknown tool gives another one) and must not
+    # contain the path.
+    missing_path = os.path.join(
+        self.create_tempdir().full_path, "missing_host.xplane.pb"
+    )
+    data, success = profiler_wrapper_plugin.xspace_to_tools_data(
+        xspace_paths=[missing_path],
+        tool_name="grpc_metrics",
+    )
+    self.assertFalse(success)
+    self.assertIn(b"XSpace file not found.", data)
+    self.assertNotIn(missing_path.encode(), data)
+
+  def test_grpc_metrics_conversion_and_listing(self):
+    # Why: the other tests mock the wrapper or call the converter directly, so
+    # none of them covers the tool dispatch or the option forwarding.
+    # What: converts a profile with one RPC, and lists its tools with and
+    # without the option.
+    xspace = xplane_pb2.XSpace()
+    plane = xspace.planes.add(name="/host:CPU")
+    plane.stat_metadata[1].id = 1
+    plane.stat_metadata[1].name = "flow"
+    line = plane.lines.add(id=1)
+    for event_id, name, offset_ps in (
+        (1, "Megascale_gRPC:SendRpc", 1_000_000_000),
+        (2, "Megascale_gRPC:SendRpcDone", 3_000_000_000),
+    ):
+      plane.event_metadata[event_id].id = event_id
+      plane.event_metadata[event_id].name = name
+      event = line.events.add(metadata_id=event_id, offset_ps=offset_ps)
+      event.stats.add(metadata_id=1, uint64_value=123)
+    path = os.path.join(self.create_tempdir().full_path, "host0.xplane.pb")
+    with open(path, "wb") as f:
+      f.write(xspace.SerializeToString())
+
+    data, success = profiler_wrapper_plugin.xspace_to_tools_data(
+        xspace_paths=[path], tool_name="grpc_metrics"
+    )
+    self.assertTrue(success)
+    (straggler,) = json.loads(data)["top_stragglers"]
+    self.assertEqual(straggler["chunk_id"], "123")
+    self.assertAlmostEqual(straggler["latency_ms"], 2.0)
+
+    for enable_dcn_analyzer in (True, False):
+      names, success = profiler_wrapper_plugin.xspace_to_tools_data(
+          xspace_paths=[path],
+          tool_name="tool_names",
+          options={"enable_dcn_analyzer": enable_dcn_analyzer},
+      )
+      self.assertTrue(success)
+      self.assertEqual(
+          "grpc_metrics" in names.decode().split(","), enable_dcn_analyzer
+      )
+
   def test_get_dlopen_mode_excludes_rtld_deepbind(self):
     with (
         mock.patch.dict(os.environ, {}, clear=True),

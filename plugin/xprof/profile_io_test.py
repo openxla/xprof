@@ -149,6 +149,36 @@ class LocalFileSystemTest(absltest.TestCase):
     read_data = self.fs.read_json(json_path)
     self.assertEqual(read_data, data)
 
+  def test_read_json_missing_file(self):
+    """Checks that a missing file returns None without a warning or error."""
+    json_path = os.path.join(self.temp_dir.full_path, 'missing.json')
+    with self.assertNoLogs('tensorboard', level='WARNING'):
+      self.assertIsNone(self.fs.read_json(json_path))
+
+  def test_read_json_file_not_found_does_not_check_exists_or_delete(self):
+    """Checks FileNotFoundError short-circuits before exists() and delete."""
+    mock_epath = mock.MagicMock()
+    mock_path = mock_epath.Path.return_value
+    mock_path.open.side_effect = FileNotFoundError('missing')
+    mock_path.exists.return_value = True
+    fs = profile_io.LocalFileSystem(epath_module=mock_epath)
+    with self.assertNoLogs('tensorboard', level='WARNING'):
+      self.assertIsNone(fs.read_json('/some/file.json'))
+    mock_path.exists.assert_not_called()
+    mock_path.unlink.assert_not_called()
+
+  def test_read_json_oserror_when_file_missing(self):
+    """Checks generic OSError falls back to exists() without deleting."""
+    mock_epath = mock.MagicMock()
+    mock_path = mock_epath.Path.return_value
+    mock_path.open.side_effect = OSError('not found')
+    mock_path.exists.return_value = False
+    fs = profile_io.LocalFileSystem(epath_module=mock_epath)
+    with self.assertNoLogs('tensorboard', level='WARNING'):
+      self.assertIsNone(fs.read_json('/some/file.json'))
+    mock_path.exists.assert_called_once()
+    mock_path.unlink.assert_not_called()
+
   def test_read_json_decode_error(self):
     """Checks that decode error triggers deletion and returns None."""
     json_path = os.path.join(self.temp_dir.full_path, 'bad_data.json')
@@ -165,6 +195,15 @@ class LocalFileSystemTest(absltest.TestCase):
     fs = profile_io.LocalFileSystem(epath_module=mock_epath)
     self.assertIsNone(fs.read_json('/some/file.json'))
     mock_path.unlink.assert_called_once()
+
+  def test_read_json_oserror_also_when_checking_the_file(self):
+    """Checks that a file system without access does not raise."""
+    mock_epath = mock.MagicMock()
+    mock_path = mock_epath.Path.return_value
+    mock_path.open.side_effect = OSError('permission denied')
+    mock_path.exists.side_effect = OSError('permission denied')
+    fs = profile_io.LocalFileSystem(epath_module=mock_epath)
+    self.assertIsNone(fs.read_json('/some/file.json'))
 
   def test_write_json_oserror(self):
     """Checks that OSError in write_json is handled without crash."""

@@ -156,6 +156,27 @@ class DcnTracker {
 
 }  // namespace dcn_analysis_internal
 
+// Returns the system topology in the Task Environment plane of `xspace`, or
+// std::nullopt if the profile has none or the last one cannot be parsed.
+std::optional<Topology> GetSystemTopology(const tsl::profiler::XSpace& xspace);
+
+// Returns whether MegaScale per-slice device IDs map 1:1 to global chip IDs
+// (`is_megacore=true`) rather than to 2 logical TensorCores per chip.
+//
+// Returns true whenever the number of TensorCore planes is not
+// `2 * chips_per_host`, without looking at the device stats. This covers chips
+// with one TensorCore, absent or invalid topology bounds, and profiles without
+// TensorCore planes. It also means that a partial capture of a chip with two
+// TensorCores, which has fewer planes, returns true.
+//
+// The plane count alone is not enough when it does match: chips with two
+// TensorCores have one plane per physical TensorCore even in megacore mode. The
+// device stats decide then: any true `kUsesMegaCore` returns true, and if it is
+// present but always false, returns false. Only when `kUsesMegaCore` is absent,
+// `kDevHasMegacore` is used (any true, or absent, returns true).
+bool UsesOneLogicalDevicePerChip(const tsl::profiler::XSpace& xspace,
+                                 const tensorflow::profiler::Topology* topology);
+
 // Convert Hlo Events in XSpace to Dcn Slack analysis.
 DcnSlackAnalysis ConvertXSpaceToDcnSlackAnalysis(
     const tsl::profiler::XSpace& xspace,

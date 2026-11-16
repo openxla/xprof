@@ -16,6 +16,7 @@ limitations under the License.
 
 #include <sys/types.h>
 
+#include <cstddef>
 #include <cstdint>
 #include <limits>
 #include <optional>
@@ -496,6 +497,78 @@ void ProcessDcnTraces(const XPlane& xplane, DcnTracker& dcn_tracker) {
 
 }  // namespace dcn_analysis_internal
 
+std::optional<Topology> GetSystemTopology(const XSpace& xspace) {
+  const XPlane* task_env_plane = tsl::profiler::FindPlaneWithName(
+      xspace, tsl::profiler::kTaskEnvPlaneName);
+  if (task_env_plane == nullptr) return std::nullopt;
+
+  std::optional<Topology> topology;
+  const tsl::profiler::XPlaneVisitor task_env_visitor(task_env_plane);
+  task_env_visitor.ForEachStat([&](const tsl::profiler::XStatVisitor& stat) {
+    if (stat.Name() != "system_topology") return;
+    if (!topology.emplace().ParseFromString(stat.BytesValue())) {
+      topology.reset();
+    }
+  });
+  return topology;
+}
+
+bool UsesOneLogicalDevicePerChip(const XSpace& xspace,
+                                 const Topology* topology) {
+  if (topology == nullptr) {
+    return true;
+  }
+  const TopologyDimension& bounds = topology->chips_per_host_bounds();
+  // Non-positive z is rejected below since rem_yz / bounds.y() >= 1.
+  if (bounds.x() <= 0 || bounds.y() <= 0) {
+    return true;
+  }
+  const std::vector<const XPlane*> tensor_core_planes =
+      tsl::profiler::FindTensorCorePlanes(xspace);
+  const size_t num_tensor_core_planes = tensor_core_planes.size();
+  if (num_tensor_core_planes == 0 || num_tensor_core_planes % 2 != 0) {
+    return true;
+  }
+  const int64_t half_planes = static_cast<int64_t>(num_tensor_core_planes / 2);
+  if (half_planes % bounds.x() != 0) {
+    return true;
+  }
+  const int64_t rem_yz = half_planes / bounds.x();
+  if (rem_yz % bounds.y() != 0 || (rem_yz / bounds.y()) != bounds.z()) {
+    return true;
+  }
+
+  const absl::string_view uses_megacore_name =
+      tsl::profiler::GetStatTypeStr(tsl::profiler::StatType::kUsesMegaCore);
+  const absl::string_view dev_has_megacore_name =
+      tsl::profiler::GetStatTypeStr(tsl::profiler::StatType::kDevHasMegacore);
+  bool saw_uses_megacore = false;
+  bool any_uses_megacore = false;
+  bool saw_dev_has_megacore = false;
+  bool any_dev_has_megacore = false;
+  for (const XPlane* plane : tensor_core_planes) {
+    const tsl::profiler::XPlaneVisitor visitor(plane);
+    visitor.ForEachStat([&](const tsl::profiler::XStatVisitor& stat) {
+      const absl::string_view name = stat.Name();
+      if (name == uses_megacore_name) {
+        saw_uses_megacore = true;
+        if (stat.BoolValue()) {
+          any_uses_megacore = true;
+        }
+      } else if (name == dev_has_megacore_name) {
+        saw_dev_has_megacore = true;
+        if (stat.BoolValue()) {
+          any_dev_has_megacore = true;
+        }
+      }
+    });
+    if (any_uses_megacore) {
+      return true;
+    }
+  }
+  return !saw_uses_megacore && (!saw_dev_has_megacore || any_dev_has_megacore);
+}
+
 DcnSlackAnalysis ConvertXSpaceToDcnSlackAnalysis(const XSpace& xspace,
                                                  const XPlane* dcn_host_plane,
                                                  const Topology* topology,
@@ -504,6 +577,7 @@ DcnSlackAnalysis ConvertXSpaceToDcnSlackAnalysis(const XSpace& xspace,
   if (num_cores == 0) return DcnSlackAnalysis();
   const XPlane* xplane =
       tsl::profiler::FindPlaneWithName(xspace, tsl::profiler::TpuPlaneName(0));
+  if (xplane == nullptr) return DcnSlackAnalysis();
   XPlaneVisitor xplane_visitor = CreateTfXPlaneVisitor(xplane);
   HloProtoMap hlo_proto_map;
   hlo_proto_map.AddHloProtosFromXSpace(xspace);

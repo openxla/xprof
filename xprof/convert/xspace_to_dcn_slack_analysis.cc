@@ -504,6 +504,7 @@ DcnSlackAnalysis ConvertXSpaceToDcnSlackAnalysis(const XSpace& xspace,
   if (num_cores == 0) return DcnSlackAnalysis();
   const XPlane* xplane =
       tsl::profiler::FindPlaneWithName(xspace, tsl::profiler::TpuPlaneName(0));
+  if (xplane == nullptr) return DcnSlackAnalysis();
   XPlaneVisitor xplane_visitor = CreateTfXPlaneVisitor(xplane);
   HloProtoMap hlo_proto_map;
   hlo_proto_map.AddHloProtosFromXSpace(xspace);

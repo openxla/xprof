@@ -3,6 +3,7 @@
 #include <emscripten/bind.h>
 #include <emscripten/em_asm.h>
 #include <emscripten/emscripten.h>
+#include <emscripten/val.h>
 
 #include <array>
 #include <cstddef>
@@ -20,6 +21,7 @@
 #include "absl/strings/string_view.h"
 #include "imgui.h"
 #include "frontend/app/components/trace_viewer_v2/color/colors.h"
+#include "frontend/app/components/trace_viewer_v2/color/op_category_colors.h"
 #include "frontend/app/components/trace_viewer_v2/imgui_webgpu_backend.h"
 #include "frontend/app/components/trace_viewer_v2/timeline/constants.h"
 #include "frontend/app/components/trace_viewer_v2/timeline/timeline.h"
@@ -896,6 +898,66 @@ TEST_F(ApplicationTest, SaveExpandedStatesReplacesMalformedSavedStates) {
 
   EXPECT_THAT(app.LoadExpandedStatesFromLocalStorage().ToMap(),
               UnorderedElementsAre(Pair(tpu, false)));
+}
+
+TEST_F(ApplicationTest,
+       OpCategoryMethodsSafeWhenUninitializedAndFlameInstanceStays20Bytes) {
+  static_assert(sizeof(ImGui_ImplWGPU_FlameInstance) == 20,
+                "FlameInstance must stay 20 bytes");
+  Application& app = Application::Instance();
+  app.Shutdown();
+
+  EXPECT_FALSE(app.IsInitialized());
+  const emscripten::val set_enabled =
+      emscripten::val::module_property("SetOpCategoryColoringEnabled");
+  const emscripten::val set_categories =
+      emscripten::val::module_property("SetOpNameCategories");
+  const emscripten::val get_legend_colors =
+      emscripten::val::module_property("GetOpCategoryLegendColors");
+  ASSERT_FALSE(set_enabled.isUndefined());
+  ASSERT_FALSE(set_categories.isUndefined());
+  ASSERT_FALSE(get_legend_colors.isUndefined());
+
+  // Safe while uninitialized, including non-array and length-mismatch inputs.
+  set_enabled(true);
+  set_categories(emscripten::val::null(), emscripten::val::array());
+  emscripten::val names = emscripten::val::array();
+  names.call<void>("push", std::string("fusion.1"));
+  emscripten::val empty_ids = emscripten::val::array();
+  set_categories(names, empty_ids);
+  emscripten::val ids = emscripten::val::array();
+  ids.call<void>("push", static_cast<int>(OpCategory::kCollectives));
+  set_categories(names, ids);
+
+  EXPECT_TRUE(app.GetPalette().FromPreset("Default").ok());
+  EXPECT_THAT(emscripten::vecFromJSArray<std::string>(get_legend_colors()),
+              ElementsAre("#88b8ee", "#b985ec", "#96e6ae", "#f48372",
+                          "#b0b5ba"));
+  EXPECT_TRUE(app.GetPalette().FromPreset("Dracula").ok());
+  EXPECT_THAT(emscripten::vecFromJSArray<std::string>(get_legend_colors()),
+              ElementsAre("#1d4c80", "#7b4aa9", "#287246", "#8a251b",
+                          "#4c5056"));
+
+  ImGui::CreateContext();
+  ImGui_ImplWGPU_SetHeadlessFlameBatchMode(true);
+  static constexpr std::array<ImGui_ImplWGPU_FlameInstance, 1> kOne{};
+  EXPECT_EQ(ImGui_ImplWGPU_AppendDynamicFlameInstances(kOne.data(), 1), 0u);
+  ImDrawList draw_list(ImGui::GetDrawListSharedData());
+  draw_list._ResetForNewFrame();
+  draw_list.PushClipRectFullScreen();
+  ImGui_ImplWGPU_AddFlameBatch(
+      &draw_list,
+      ImGui_ImplWGPU_FlameBatchParams{
+          .first_instance = 0,
+          .instance_count = 1,
+          .edge_darken_factor = kLightOpCategoryEdgeDarkenFactor,
+          .is_dynamic = true,
+      });
+  EXPECT_EQ(absl::c_count_if(draw_list.CmdBuffer,
+                             [](const ImDrawCmd& cmd) {
+                               return cmd.UserCallback != nullptr;
+                             }),
+            1);
 }
 
 }  // namespace

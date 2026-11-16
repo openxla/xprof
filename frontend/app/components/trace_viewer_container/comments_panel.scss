@@ -222,6 +222,10 @@ button.comments-filter-btn.mat-mdc-button {
   min-width: 0;
 }
 
+button.comments-reanchor-btn.mat-mdc-button {
+  align-self: flex-start;
+}
+
 button.comments-cancel-btn.mat-mdc-button {
   min-width: 0;
   height: 26px;

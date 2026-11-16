@@ -81,6 +81,7 @@ struct EventRect {
   Pixel top = 0.0f;
   Pixel right = 0.0f;
   Pixel bottom = 0.0f;
+  bool right_clipped = false;
 };
 
 struct DeleteButtonLayout {
@@ -2182,6 +2183,7 @@ class Timeline {
     float min_width_px = 1.0f;
     float padding_right_px = 0.5f;
     float alpha_multiplier = 1.0f;
+    float edge_darken_factor = 0.0f;
     bool is_dynamic = false;
   };
   void set_force_gpu_flame_batch_mode_for_test(bool enabled) {
@@ -3499,7 +3501,11 @@ class Timeline {
 
   void ApplyOpCategoryColoringChange();
   internal::EventColorLookup MakeEventColorLookup() const;
-
+  // Returns the 1px internal right-edge RGB darken factor for `group` when
+  // op-category coloring is active on an `XLA Ops` track, or 0.0f when no
+  // edge hairline should be drawn.
+  float OpCategoryEdgeDarkenFactorForGroup(
+      const Group* absl_nullable group) const;
   void RebuildEntryColors(
       ColorRecolorScope scope = ColorRecolorScope::kAllTracks);
   bool ShouldEagerlyBuildMipPyramids() const;

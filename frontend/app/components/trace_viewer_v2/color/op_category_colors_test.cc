@@ -246,5 +246,59 @@ TEST(OpCategoryColorsTest,
   EXPECT_EQ(pinned_palette.GetOpCategoryVersion(), pinned_op_category_version);
 }
 
+TEST(OpCategoryColorsTest, EdgeDarkenFactorMatchesThemeAndPreservesAlpha) {
+  ColorPalette palette = ColorPalette::Default();
+  EXPECT_FLOAT_EQ(palette.GetOpCategoryEdgeDarkenFactor(),
+                  kLightOpCategoryEdgeDarkenFactor);
+  EXPECT_OK(palette.FromPreset("Dracula"));
+  EXPECT_FLOAT_EQ(palette.GetOpCategoryEdgeDarkenFactor(),
+                  kDarkOpCategoryEdgeDarkenFactor);
+
+  // Opposite-polarity presets derive the factor from `op_category_colors_`,
+  // not from `is_dark_background_`.
+  ASSERT_OK(palette.FromPreset("Solarized Light"));
+  EXPECT_FALSE(palette.IsDarkBackground());
+  EXPECT_FLOAT_EQ(palette.GetOpCategoryEdgeDarkenFactor(),
+                  kDarkOpCategoryEdgeDarkenFactor);
+
+  ASSERT_OK(palette.FromPreset("Solarized Dark"));
+  EXPECT_TRUE(palette.IsDarkBackground());
+  EXPECT_FLOAT_EQ(palette.GetOpCategoryEdgeDarkenFactor(),
+                  kLightOpCategoryEdgeDarkenFactor);
+
+  // Non-pinned presets update the factor when background flips polarity.
+  ColorPalette adaptive = ColorPalette::Default();
+  ASSERT_OK(adaptive.SetColor(ColorPalette::Key::kBackground,
+                              RgbToImU32(0x18, 0x1A, 0x20)));
+  EXPECT_FLOAT_EQ(adaptive.GetOpCategoryEdgeDarkenFactor(),
+                  kDarkOpCategoryEdgeDarkenFactor);
+
+  // Pinned explicit `op_category_colors` presets keep their factor when
+  // `SetColor(Key::kBackground, ...)` flips background polarity.
+  ColorPalette::Preset pinned_light = ColorPalette::Preset::Default();
+  pinned_light.op_category_colors = kLightOpCategoryColors;
+  ColorPalette pinned_light_palette(pinned_light);
+  ASSERT_OK(pinned_light_palette.SetColor(ColorPalette::Key::kBackground,
+                                          RgbToImU32(0x18, 0x1A, 0x20)));
+  EXPECT_TRUE(pinned_light_palette.IsDarkBackground());
+  EXPECT_FLOAT_EQ(pinned_light_palette.GetOpCategoryEdgeDarkenFactor(),
+                  kLightOpCategoryEdgeDarkenFactor);
+
+  // Custom dark table falls back to majority base-tone polarity.
+  ColorPalette::Preset custom_dark = ColorPalette::Preset::Default();
+  OpCategoryColorTable bespoke_dark = kDarkOpCategoryColors;
+  bespoke_dark[0][1] = RgbToImU32(0x10, 0x20, 0x30);
+  custom_dark.op_category_colors = bespoke_dark;
+  ColorPalette custom_dark_palette(custom_dark);
+  EXPECT_FALSE(custom_dark_palette.IsDarkBackground());
+  EXPECT_FLOAT_EQ(custom_dark_palette.GetOpCategoryEdgeDarkenFactor(),
+                  kDarkOpCategoryEdgeDarkenFactor);
+
+  const ImU32 input = IM_COL32(100, 200, 50, 128);
+  EXPECT_EQ(DarkenColorRgb(input, 0.5f), IM_COL32(50, 100, 25, 128));
+  EXPECT_EQ(DarkenColorRgb(input, 0.0f), IM_COL32(0, 0, 0, 128));
+  EXPECT_EQ(DarkenColorRgb(input, 1.5f), input);
+}
+
 }  // namespace
 }  // namespace traceviewer

@@ -3011,6 +3011,8 @@ void Timeline::AddGpuFlameBatch(ImDrawList* absl_nullable draw_list,
                                    .min_width_px = batch.min_width_px,
                                    .padding_right_px = batch.padding_right_px,
                                    .alpha_multiplier = batch.alpha_multiplier,
+                                   .edge_darken_factor =
+                                       batch.edge_darken_factor,
                                    .is_dynamic = batch.is_dynamic,
                                });
 #endif
@@ -4282,6 +4284,8 @@ bool Timeline::TryDrawDynamicGpuEventsForLevel(
             .min_width_px = kEventMinimumDrawWidth,
             .padding_right_px = kEventPaddingRight,
             .alpha_multiplier = 1.0f,
+            .edge_darken_factor =
+                OpCategoryEdgeDarkenFactorForGroup(request.group),
             .is_dynamic = true,
         });
   }

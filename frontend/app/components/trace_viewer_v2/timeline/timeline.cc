@@ -4277,6 +4277,14 @@ internal::EventColorLookup Timeline::MakeEventColorLookup() const {
                                     op_category_ctx);
 }
 
+float Timeline::OpCategoryEdgeDarkenFactorForGroup(
+    const Group* absl_nullable group) const {
+  if (!IsOpCategoryColoringActive() || !internal::IsXlaOpsGroup(group)) {
+    return 0.0f;
+  }
+  return palette_.GetOpCategoryEdgeDarkenFactor();
+}
+
 void Timeline::SetOpCategoryColoringEnabled(bool enabled) {
   if (op_category_coloring_enabled_ == enabled) {
     return;
@@ -6572,8 +6580,9 @@ EventRect Timeline::CalculateEventRect(
   // Clip the event rectangle to the visible window bounds.
   const Pixel clipped_left = std::max(left, screen_x_offset);
   const Pixel clipped_right = std::min(right, timeline_right_boundary);
+  const bool right_clipped = right > timeline_right_boundary;
 
-  return {clipped_left, top, clipped_right, bottom};
+  return {clipped_left, top, clipped_right, bottom, right_clipped};
 }
 
 ImVec2 Timeline::CalculateEventTextRect(absl::string_view event_name,
@@ -8332,9 +8341,24 @@ void Timeline::DrawEvent(int group_index, int event_index,
 
       draw_list->AddTriangleFilled(top, left_bottom, right_bottom, color);
     } else {
-      draw_list->AddRectFilled(ImVec2(rect.left, rect.top),
-                               ImVec2(rect.right, rect.bottom), event_color,
-                               corner_rounding, kImDrawFlags);
+      const float edge_darken_factor = OpCategoryEdgeDarkenFactorForGroup(grp);
+      const bool draw_op_category_hairline =
+          edge_darken_factor > 0.0f && !rect.right_clipped &&
+          corner_rounding == 0.0f &&
+          rect.right - rect.left >= kOpCategoryEdgeHairlineMinWidth;
+      if (draw_op_category_hairline) {
+        draw_list->AddRectFilled(ImVec2(rect.left, rect.top),
+                                 ImVec2(rect.right - 1.0f, rect.bottom),
+                                 event_color, corner_rounding, kImDrawFlags);
+        draw_list->AddRectFilled(
+            ImVec2(rect.right - 1.0f, rect.top),
+            ImVec2(rect.right, rect.bottom),
+            DarkenColorRgb(event_color, edge_darken_factor));
+      } else {
+        draw_list->AddRectFilled(ImVec2(rect.left, rect.top),
+                                 ImVec2(rect.right, rect.bottom), event_color,
+                                 corner_rounding, kImDrawFlags);
+      }
     }
     if (is_hovered) {
       hovered_event_index_ = event_index;

@@ -553,7 +553,7 @@ def _trace_paths(source: Any) -> list[str] | None:
     source = str(source)
   if not isinstance(source, str):
     return None
-  if (
+  if not source.startswith("gs://") and (
       os.path.exists(source)
       or source.startswith("/")
       or source.endswith((".xplane.pb", ".xspace.pb"))

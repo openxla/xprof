@@ -1,6 +1,7 @@
 # load("//third_party/bazel_rules/rules_cc/cc:cc_binary.bzl", "cc_binary")
 # load("//third_party/bazel_rules/rules_cc/cc:cc_test.bzl", "cc_test")
-
+load("@rules_python//python:py_library.bzl", "py_library")
+load("@rules_python//python:py_test.bzl", "py_test")
 load("//plugin/xprof/build_utils:pytype.default.bzl", "pytype_library", "pytype_strict_binary", "pytype_strict_contrib_test", "pytype_strict_library")
 
 package(
@@ -53,10 +54,11 @@ cc_test(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "pywrap_events_db_c_api_py",
     srcs = ["pywrap_events_db_c_api.py"],
     data = [":libpywrap_events_db_c_api.so"],
+    type_checking = True,
     visibility = ["//visibility:public"],
     deps = [
         "@pypi//etils",
@@ -64,11 +66,12 @@ pytype_strict_library(
     ],
 )
 
-pytype_strict_contrib_test(
+py_test(
     name = "pywrap_events_db_c_api_test_py",
     srcs = ["pywrap_events_db_c_api_test.py"],
     data = ["test_data/test.xplane.pb"],
     main = "pywrap_events_db_c_api_test.py",
+    type_checking = True,
     deps = [
         ":pywrap_events_db_c_api_py",
         "@absl_py//absl/testing:absltest",

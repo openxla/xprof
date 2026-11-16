@@ -16,9 +16,11 @@ limitations under the License.
 #ifndef XPROF_CONVERT_XPLANE_TO_DCN_COLLECTIVE_STATS_H_
 #define XPROF_CONVERT_XPLANE_TO_DCN_COLLECTIVE_STATS_H_
 
+#include <optional>
 #include <string>
 
 #include "absl/status/statusor.h"
+#include "absl/strings/string_view.h"
 #include "xprof/convert/repository.h"
 #include "plugin/xprof/protobuf/dcn_slack_analysis.pb.h"
 
@@ -40,6 +42,16 @@ bool HasDcnCollectiveStatsInXSpace(const XSpace& xspace);
 // Gets DcnSlackAnalysis proto for a host.
 absl::StatusOr<DcnSlackAnalysis> GetDcnSlackAnalysisByHostName(
     const SessionSnapshot& session_snapshot, std::string hostname);
+
+// Returns whether the cache files of this session hold the dcn collective stats
+// of its hosts. Only checks the cache and never computes the stats.
+bool HasCachedDcnSlackAnalysis(const SessionSnapshot& session_snapshot);
+
+// Reads the DcnSlackAnalysis of the single host `hostname` from the cache.
+// Returns std::nullopt if it is not cached or cannot be read, and for names
+// that do not stand for one host. Never computes the stats.
+std::optional<DcnSlackAnalysis> ReadCachedDcnSlackAnalysis(
+    const SessionSnapshot& session_snapshot, absl::string_view hostname);
 
 }  // namespace profiler
 }  // namespace tensorflow

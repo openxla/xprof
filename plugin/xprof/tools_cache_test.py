@@ -152,6 +152,80 @@ class ToolsCacheTest(absltest.TestCase):
     # Load should work now.
     self.assertEqual(cache.load(), list(_TOOLS_1))
 
+  def test_dcn_lists_do_not_evict_each_other(self):
+    # Servers with and without the DCN Analyzer can share a run directory, so a
+    # save or load of one list must keep the other one.
+    self._create_xplane_file(_XPLANE_FILE_1)
+    self.cache.save(['overview_page'])
+    self.assertIsNone(self.cache.load(include_dcn=True))
+
+    self.cache.save(['overview_page', 'grpc_metrics'], include_dcn=True)
+    for _ in range(2):
+      self.assertEqual(self.cache.load(), ['overview_page'])
+      self.assertEqual(
+          self.cache.load(include_dcn=True), ['overview_page', 'grpc_metrics']
+      )
+
+    self.cache.save(['overview_page'])
+    self.assertEqual(
+        self.cache.load(include_dcn=True), ['overview_page', 'grpc_metrics']
+    )
+
+  def test_dcn_list_saved_first_keeps_default_list_clean(self):
+    # Older servers only read `tools`, so the first save of a run directory must
+    # not put the DCN Analyzer there.
+    self._create_xplane_file(_XPLANE_FILE_1)
+    self.cache.save(['overview_page', 'grpc_metrics'], include_dcn=True)
+
+    with self.cache_file.open('r') as f:
+      cache_data = json.load(f)
+    self.assertEqual(cache_data['version'], 2)
+    self.assertEqual(cache_data['tools'], ['overview_page'])
+    self.assertEqual(self.cache.load(), ['overview_page'])
+
+  def test_dcn_list_of_changed_profile_is_dropped(self):
+    self._create_xplane_file(_XPLANE_FILE_1)
+    self.cache.save(['overview_page', 'grpc_metrics'], include_dcn=True)
+    self._create_xplane_file(_XPLANE_FILE_2)
+
+    self.cache.save(['overview_page'])
+
+    self.assertEqual(self.cache.load(), ['overview_page'])
+    self.assertIsNone(self.cache.load(include_dcn=True))
+
+  def test_save_compares_other_list_with_the_files_it_saves(self):
+    # Why: another process can change the run directory and its cache while this
+    # one saves, and the lists in one cache file must describe the same files.
+    # What: the files are listed once per save, and a list with the DCN Analyzer
+    # that was made from other files is not kept.
+    self._create_xplane_file(_XPLANE_FILE_1)
+    old_files = self.cache._fs.get_xplane_file_states(self.temp_dir)
+    self._create_xplane_file(_XPLANE_FILE_2)
+    self.cache.save(['overview_page', 'grpc_metrics'], include_dcn=True)
+
+    with mock.patch.object(
+        self.cache._fs,
+        'get_xplane_file_states',
+        autospec=True,
+        return_value=old_files,
+    ) as mock_file_states:
+      self.cache.save(['overview_page'])
+
+    mock_file_states.assert_called_once()
+    with self.cache_file.open('r') as f:
+      cached_data = json.load(f)
+    self.assertEqual(cached_data['files'], old_files)
+    self.assertNotIn('tools_with_dcn', cached_data)
+
+  def test_load_cache_of_older_server(self):
+    # Older servers do not write `tools_with_dcn`.
+    self._create_xplane_file(_XPLANE_FILE_1)
+    self.cache.save(_TOOLS_1)
+    with self.cache_file.open('r') as f:
+      self.assertCountEqual(json.load(f), ['version', 'files', 'tools'])
+    self.assertEqual(self.cache.load(), list(_TOOLS_1))
+    self.assertIsNone(self.cache.load(include_dcn=True))
+
 
 class MockGCSPath:
 

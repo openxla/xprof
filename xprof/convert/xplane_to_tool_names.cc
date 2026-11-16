@@ -29,8 +29,10 @@ limitations under the License.
 #include "xla/tsl/profiler/utils/xplane_utils.h"
 #include "xla/tsl/profiler/utils/xplane_visitor.h"
 #include "tsl/profiler/protobuf/xplane.pb.h"
+#include "xprof/convert/grpc_metrics/xspace_extractor.h"
 #include "xprof/convert/kernel_viewer_registry.h"
 #include "xprof/convert/repository.h"
+#include "xprof/convert/tool_options.h"
 #include "xprof/convert/xplane_to_dcn_collective_stats.h"
 #include "xprof/convert/xplane_to_llo.h"
 
@@ -57,6 +59,11 @@ bool HasHloProtoMetadata(const XSpace& xspace) {
 
 absl::StatusOr<std::string> GetAvailableToolNames(
     const SessionSnapshot& session_snapshot) {
+  return GetAvailableToolNames(session_snapshot, ToolOptions());
+}
+
+absl::StatusOr<std::string> GetAvailableToolNames(
+    const SessionSnapshot& session_snapshot, const ToolOptions& options) {
   std::vector<std::string> tools;
   bool is_cloud_vertex_ai = !session_snapshot.HasAccessibleRunDir();
   if (session_snapshot.XSpaceSize() != 0) {
@@ -146,6 +153,13 @@ absl::StatusOr<std::string> GetAvailableToolNames(
 
     if (has_kernel_viewer) {
       tools.push_back("kernel_viewer");
+    }
+
+    // The DCN Analyzer is listed only when it is turned on and host 0 has
+    // gRPC/TCP flow events (matching other O(1) tool discovery checks).
+    if (GetParamWithDefault<bool>(options, kEnableDcnAnalyzerOption, false) &&
+        ::xprof::grpc_metrics::HasGrpcMetricsEvents(*xspace)) {
+      tools.push_back("grpc_metrics");
     }
   }
 

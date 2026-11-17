@@ -26,11 +26,6 @@ import {setActiveHeapObjectAction} from 'org_xprof/frontend/app/store/actions';
 import {ReplaySubject} from 'rxjs';
 import {takeUntil} from 'rxjs/operators';
 
-interface BufferSpan {
-  alloc: number;
-  free: number;
-}
-
 /** A memory viewer component. */
 @Component({
   changeDetection: ChangeDetectionStrategy.Default,
@@ -140,7 +135,9 @@ export class MemoryViewerMain implements OnDestroy, OnChanges {
       setActiveHeapObjectAction({activeHeapObject: heapObject}),
     );
     if (heapObject) {
-      const span = this.getLogicalBufferSpan(heapObject.logicalBufferId);
+      const span = this.usage?.getLogicalBufferSpan(
+        heapObject.logicalBufferId,
+      ) ?? {alloc: 0, free: 0};
       this.activeInfo = {
         size: heapObject.sizeMiB || 0,
         alloc: span.alloc,
@@ -163,25 +160,6 @@ export class MemoryViewerMain implements OnDestroy, OnChanges {
       this.selectedOpName = '';
       this.selectedOpCategory = '';
     }
-  }
-
-  private getLogicalBufferSpan(index?: number): BufferSpan {
-    const bufferSpan: BufferSpan = {alloc: 0, free: 0};
-    if (
-      index &&
-      this.usage &&
-      this.usage.logicalBufferSpans &&
-      this.heapSizes
-    ) {
-      const span = this.usage.logicalBufferSpans[index];
-      if (span) {
-        bufferSpan.alloc = span[0];
-        bufferSpan.free = span[1] < 0 ? this.heapSizes.length - 1 : span[1];
-      } else {
-        bufferSpan.free = this.heapSizes.length - 1;
-      }
-    }
-    return bufferSpan;
   }
 
   // Module Name format: module_name_string(program_id)
@@ -211,6 +189,7 @@ export class MemoryViewerMain implements OnDestroy, OnChanges {
     if (selectedIndexBySize === -1) {
       this.dispatchActiveHeapObject();
     } else {
+      this.selectedIndexBySize = selectedIndexBySize;
       this.dispatchActiveHeapObject(
         this.usage.maxHeapBySize[selectedIndexBySize],
       );
@@ -227,6 +206,7 @@ export class MemoryViewerMain implements OnDestroy, OnChanges {
     if (selectedIndexByPaddingSize === -1) {
       this.dispatchActiveHeapObject();
     } else {
+      this.selectedIndexByPaddingSize = selectedIndexByPaddingSize;
       this.dispatchActiveHeapObject(
         this.maxHeapByPaddingSize[selectedIndexByPaddingSize],
       );
@@ -268,13 +248,19 @@ export class MemoryViewerMain implements OnDestroy, OnChanges {
       const heapObject: HeapObject = {
         logicalBufferId: block.logicalBufferId,
         instructionName: block.instructionName || block.label,
+        tfOpName: block.tfOpName,
+        groupName: block.category,
         shape: block.shapeString,
         sizeMiB: block.size / (1024 * 1024),
         unpaddedSizeMiB: block.unpaddedSize
           ? block.unpaddedSize / (1024 * 1024)
           : 0,
         color: 0,
+        sourceInfo: block.sourceInfo,
       };
+      this.selectedIndex = -1;
+      this.selectedIndexBySize = -1;
+      this.selectedIndexByPaddingSize = -1;
       this.dispatchActiveHeapObject(heapObject);
     }
   }

@@ -66,6 +66,7 @@ import {
   DATA_SERVICE_INTERFACE_TOKEN,
   DataServiceV2Interface,
 } from 'org_xprof/frontend/app/services/data_service_v2/data_service_v2_interface';
+import {SOURCE_CODE_SERVICE_INTERFACE_TOKEN} from 'org_xprof/frontend/app/services/source_code_service/source_code_service_interface';
 import {setCurrentToolStateAction} from 'org_xprof/frontend/app/store/actions';
 import {combineLatest, firstValueFrom, ReplaySubject} from 'rxjs';
 import {takeUntil} from 'rxjs/operators';
@@ -1551,6 +1552,10 @@ export class StaticKernelViewer implements OnInit, AfterViewInit, OnDestroy {
   private readonly dataService: DataServiceV2Interface = inject(
     DATA_SERVICE_INTERFACE_TOKEN,
   );
+  private readonly sourceCodeService = inject(
+    SOURCE_CODE_SERVICE_INTERFACE_TOKEN,
+    {optional: true},
+  );
   private readonly cache = inject(KERNEL_VIEWER_CACHE_TOKEN);
   private readonly ngZone = inject(NgZone);
   private readonly location = inject(Location, {optional: true});
@@ -2911,13 +2916,18 @@ export class StaticKernelViewer implements OnInit, AfterViewInit, OnDestroy {
       ?.setVisibleRange?.(range.startUs, range.endUs);
   }
 
+  /** Whether the interactive source panel is supported in this build. */
+  get isSourceSupported(): boolean {
+    return this.sourceCodeService?.isCodeFetchEnabled() ?? true;
+  }
+
   /** Opens or closes the source panel. */
   toggleSource(): void {
     this.setSourceOpen(!this.isSourceOpen);
   }
 
   setSourceOpen(open: boolean): void {
-    if (this.isSourceOpen === open) {
+    if ((open && !this.isSourceSupported) || this.isSourceOpen === open) {
       return;
     }
     this.isSourceOpen = open;
@@ -4167,7 +4177,11 @@ export class StaticKernelViewer implements OnInit, AfterViewInit, OnDestroy {
       event.preventDefault();
       this.focusSearch();
       this.changeDetectorRef.markForCheck();
-    } else if ((event.key === 'c' || event.key === 'C') && this.selectedEntry) {
+    } else if (
+      (event.key === 'c' || event.key === 'C') &&
+      this.isSourceSupported &&
+      this.selectedEntry
+    ) {
       event.preventDefault();
       this.toggleSource();
       this.changeDetectorRef.markForCheck();

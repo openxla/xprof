@@ -1952,6 +1952,8 @@ export class TraceViewerContainer
     this.rawEventsDataSource.data = data ?? [];
   }
   @Input() customDrawerOpen = false;
+  /** Whether the event details drawer is currently collapsed. */
+  isDrawerCollapsed = false;
   @Input() rightSidePanelOpen = false;
   @Input() rightSidePanelEnabled = false;
   /** Whether to show the one-time onboarding tour for newly enabled features. */
@@ -2038,7 +2040,18 @@ export class TraceViewerContainer
   }
 
   get isDrawerVisible(): boolean {
-    return Boolean(this.selectedEvent) || this.customDrawerOpen;
+    return (
+      (Boolean(this.selectedEvent) && !this.isDrawerCollapsed) ||
+      this.customDrawerOpen
+    );
+  }
+
+  get isCollapsedDrawerBarVisible(): boolean {
+    return (
+      Boolean(this.selectedEvent) &&
+      !this.customDrawerOpen &&
+      this.isDrawerCollapsed
+    );
   }
 
   rawEventsDataSource = new MatTableDataSource<RawEventItem>();
@@ -2641,10 +2654,12 @@ export class TraceViewerContainer
         this.commentAnchorOverride ??
         this.resolveSelectionCommentAnchor(eventAnchor);
       if (currId !== undefined && currId !== prevId) {
+        this.isDrawerCollapsed = false;
         this.isHloTextCollapsed = true;
         this.isStackTraceCollapsed = true;
       }
       if (!this.selectedEvent) {
+        this.isDrawerCollapsed = false;
         this.selectedEventIndex = -1;
         this.selectedEventPresentInTimeline = true;
         this.resolvedOperandNames = undefined;
@@ -3195,9 +3210,32 @@ export class TraceViewerContainer
     if (!isValidSelection) {
       this.eventSelected.emit(null);
     } else {
+      this.expandDrawer();
       this.eventSelected.emit(e.detail);
     }
   };
+
+  /** Collapses the event details drawer while keeping the selected event. */
+  collapseDrawer(): void {
+    if (
+      !this.selectedEvent ||
+      this.customDrawerOpen ||
+      this.isDrawerCollapsed
+    ) {
+      return;
+    }
+    this.isDrawerCollapsed = true;
+    this.updateSplitSizes();
+  }
+
+  /** Expands a previously collapsed event details drawer. */
+  expandDrawer(): void {
+    if (this.customDrawerOpen || !this.isDrawerCollapsed) {
+      return;
+    }
+    this.isDrawerCollapsed = false;
+    this.updateSplitSizes();
+  }
 
   private readonly selectedEventDependenciesEventListener = (e: Event) => {
     if (!isSelectedEventDependenciesEvent(e)) {
@@ -3238,6 +3276,7 @@ export class TraceViewerContainer
           this.commentAnchor = toCommentAnchor(this.selectedEvent);
         }
       }
+      this.expandDrawer();
       this.eventsSelected.emit(e.detail);
       this.cdRef.markForCheck();
     } else if (

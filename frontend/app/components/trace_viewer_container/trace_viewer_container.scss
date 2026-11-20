@@ -93,6 +93,17 @@ $search-bar-height: 56px;
   width: 100%;
   padding: 0 16px 8px 8px;
   box-sizing: border-box;
+
+  &:has(> .collapsed-drawer-bar) {
+    display: flex;
+    flex-direction: column;
+
+    > as-split {
+      flex: 1 1 0;
+      height: auto;
+      min-height: 0;
+    }
+  }
 }
 
 :host ::ng-deep as-split > .as-split-gutter.as-split-gutter.as-split-gutter {
@@ -1306,19 +1317,120 @@ button.overflow-menu-btn.mat-mdc-icon-button {
   }
 }
 
+button.drawer-toggle-btn.mat-mdc-icon-button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  width: 24px;
+  height: 24px;
+  min-width: unset;
+  padding: 0;
+  border-radius: 50%;
+  background-color: var(--mat-sys-primary-container);
+  color: var(--mat-sys-on-surface-variant);
+  transition: background-color 150ms ease;
+
+  ::ng-deep {
+    [class*='mat-mdc-button-persistent-ripple'],
+    [class*='mat-mdc-focus-indicator'],
+    [class*='mat-ripple'],
+    .mat-mdc-button-touch-target {
+      display: none;
+    }
+  }
+
+  &:hover {
+    background-color: var(--mat-sys-secondary-container);
+  }
+
+  &:focus-visible {
+    outline: 2px solid var(--mat-sys-primary);
+    outline-offset: -2px;
+  }
+
+  mat-icon {
+    width: 17px;
+    height: 17px;
+    font-size: 17px;
+    line-height: 1;
+  }
+}
+
+.collapsed-drawer-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-shrink: 0;
+  height: 36px;
+  margin-top: 8px;
+  padding: 0 8px 0 16px;
+  box-sizing: border-box;
+  border-radius: 16px;
+  background-color: var(--mat-sys-surface);
+  cursor: pointer;
+
+  &:hover {
+    background-color: color-mix(
+      in srgb,
+      var(--mat-sys-on-surface) 4%,
+      var(--mat-sys-surface)
+    );
+  }
+
+  .collapsed-drawer-title {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+    margin-right: 8px;
+    overflow: hidden;
+  }
+
+  .collapsed-drawer-label {
+    flex-shrink: 0;
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--mat-sys-on-surface);
+  }
+
+  .collapsed-drawer-name {
+    font-size: 13px;
+    color: var(--mat-sys-on-surface-variant);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+}
+
 .drawer {
+  display: flex;
+  flex-direction: column;
   height: calc(100% - 16px);
   margin-top: 8px;
   margin-bottom: 8px;
   background-color: var(--mat-sys-surface);
   box-sizing: border-box;
-  overflow: auto;
+  overflow: hidden;
   border-radius: 16px;
 
-  .event-detail-table-container {
-    width: 100%;
-    padding: 24px 10px 10px 10px;
+  .drawer-header {
+    display: flex;
+    align-items: center;
+    justify-content: flex-end;
+    flex-shrink: 0;
+    height: 32px;
+    padding: 4px 8px 0;
     box-sizing: border-box;
+  }
+
+  .event-detail-table-container {
+    flex: 1;
+    min-height: 0;
+    width: 100%;
+    padding: 4px 10px 10px 10px;
+    box-sizing: border-box;
+    overflow: auto;
 
     // When the single-event details panel is shown, give this wrapper a
     // definite height. angular-split's host and (horizontal) areas are all
@@ -1328,7 +1440,10 @@ button.overflow-menu-btn.mat-mdc-icon-button {
     // leaving only a tiny scroll. Scoped with :has() so the multi-event table
     // branch keeps its natural, content-driven height.
     &:has(.single-event-details) {
-      height: 100%;
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+      padding-top: 0;
     }
   }
 
@@ -1403,6 +1518,8 @@ button.overflow-menu-btn.mat-mdc-icon-button {
     // drawer in addition to the inner one. Filling the drawer height (with
     // box-sizing folding the padding in, and no bottom margin) makes
     // .split-area-inner the single scroll container for tall content.
+    flex: 1;
+    min-height: 0;
     height: 100%;
     box-sizing: border-box;
     padding: 16px;

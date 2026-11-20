@@ -980,6 +980,8 @@ export class TraceViewerContainer
     this.rawEventsDataSource.data = data ?? [];
   }
   @Input() customDrawerOpen = false;
+  /** Whether the event details drawer is currently collapsed. */
+  isDrawerCollapsed = false;
   @Input() rightSidePanelOpen = false;
   @Input() rightSidePanelEnabled = false;
   /** Tabs of the host. They are shown after the built-in Comments tab. */
@@ -1021,7 +1023,18 @@ export class TraceViewerContainer
   }
 
   get isDrawerVisible(): boolean {
-    return Boolean(this.selectedEvent) || this.customDrawerOpen;
+    return (
+      (Boolean(this.selectedEvent) && !this.isDrawerCollapsed) ||
+      this.customDrawerOpen
+    );
+  }
+
+  get isCollapsedDrawerBarVisible(): boolean {
+    return (
+      Boolean(this.selectedEvent) &&
+      !this.customDrawerOpen &&
+      this.isDrawerCollapsed
+    );
   }
 
   rawEventsDataSource = new MatTableDataSource<RawEventItem>();
@@ -1389,10 +1402,12 @@ export class TraceViewerContainer
       const prevId = getSelectedEventId(changes['selectedEvent'].previousValue);
       const currId = getSelectedEventId(changes['selectedEvent'].currentValue);
       if (currId !== undefined && currId !== prevId) {
+        this.isDrawerCollapsed = false;
         this.isHloTextCollapsed = true;
         this.isStackTraceCollapsed = true;
       }
       if (!this.selectedEvent) {
+        this.isDrawerCollapsed = false;
         this.selectedEventIndex = -1;
         this.selectedEventPresentInTimeline = true;
         this.resolvedOperandNames = undefined;
@@ -1632,9 +1647,32 @@ export class TraceViewerContainer
     if (e.detail.eventIndex === -1) {
       this.eventSelected.emit(null);
     } else {
+      this.expandDrawer();
       this.eventSelected.emit(e.detail);
     }
   };
+
+  /** Collapses the event details drawer while keeping the selected event. */
+  collapseDrawer(): void {
+    if (
+      !this.selectedEvent ||
+      this.customDrawerOpen ||
+      this.isDrawerCollapsed
+    ) {
+      return;
+    }
+    this.isDrawerCollapsed = true;
+    this.updateSplitSizes();
+  }
+
+  /** Expands a previously collapsed event details drawer. */
+  expandDrawer(): void {
+    if (this.customDrawerOpen || !this.isDrawerCollapsed) {
+      return;
+    }
+    this.isDrawerCollapsed = false;
+    this.updateSplitSizes();
+  }
 
   private readonly selectedEventDependenciesEventListener = (e: Event) => {
     if (!isSelectedEventDependenciesEvent(e)) {
@@ -1657,6 +1695,7 @@ export class TraceViewerContainer
 
   private readonly eventsSelectedEventListener = (e: Event) => {
     if (isEventsSelectedEvent(e)) {
+      this.expandDrawer();
       this.eventsSelected.emit(e.detail);
     } else {
       console.warn(

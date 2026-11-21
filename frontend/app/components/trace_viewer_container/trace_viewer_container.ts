@@ -334,6 +334,9 @@ export function getSelectedEventId(
 
 /**
  * The interface for selected event property.
+ *
+ * Uses `declare interface` so property names are preserved across minification
+ * when accessed dynamically by column key.
  */
 export declare interface SelectedEventProperty {
   property?: string;
@@ -343,6 +346,11 @@ export declare interface SelectedEventProperty {
   startUs?: number;
   durationUs?: number;
   occurrences?: number;
+  wallDuration?: number;
+  selfTime?: number;
+  avgWallDuration?: number;
+  minWallDuration?: number;
+  maxWallDuration?: number;
   [key: string]: string | number | undefined;
 }
 
@@ -378,6 +386,40 @@ export const RIGHT_SIDE_PROPERTY_ORDER: Record<string, number> = {
   'Operands': 3,
   'Consumers': 4,
 };
+
+/** Column order for the multi-selection metrics table. */
+export const METRICS_TABLE_COLUMNS: readonly string[] = Object.freeze([
+  'name',
+  'occurrences',
+  'wallDuration',
+  'selfTime',
+  'avgWallDuration',
+  'minWallDuration',
+  'maxWallDuration',
+]);
+
+/**
+ * Computes the overall finite min and max wall durations across `rows` in a
+ * single pass.
+ */
+function computeWallDurationBounds(rows: readonly SelectedEventProperty[]): {
+  min?: number;
+  max?: number;
+} {
+  let min: number | undefined;
+  let max: number | undefined;
+  for (const row of rows) {
+    const rowMin = row.minWallDuration;
+    if (typeof rowMin === 'number' && Number.isFinite(rowMin)) {
+      min = min === undefined ? rowMin : Math.min(min, rowMin);
+    }
+    const rowMax = row.maxWallDuration;
+    if (typeof rowMax === 'number' && Number.isFinite(rowMax)) {
+      max = max === undefined ? rowMax : Math.max(max, rowMax);
+    }
+  }
+  return {min, max};
+}
 
 /**
  * Returns whether a selected event property represents HLO instruction text.
@@ -637,6 +679,10 @@ export class TraceViewerContainer
         return 'Self Time';
       case 'avgWallDuration':
         return 'Avg Wall Duration';
+      case 'minWallDuration':
+        return 'Min Wall Duration';
+      case 'maxWallDuration':
+        return 'Max Wall Duration';
       case 'occurrences':
         return 'Occurrences';
       case 'counter':
@@ -751,14 +797,10 @@ export class TraceViewerContainer
     new MatTableDataSource<SelectedEventProperty>();
   metricsDataSource = new MatTableDataSource<SelectedEventProperty>();
   countersDataSource = new MatTableDataSource<SelectedEventProperty>();
+  protected metricsMinWallDuration?: number;
+  protected metricsMaxWallDuration?: number;
 
-  metricsColumns = [
-    'name',
-    'occurrences',
-    'wallDuration',
-    'selfTime',
-    'avgWallDuration',
-  ];
+  readonly metricsColumns: readonly string[] = METRICS_TABLE_COLUMNS;
   counterColumns = ['counter', 'series', 'time', 'value'];
 
   @Input() set selectedEventProperties(data: SelectedEventProperty[]) {
@@ -768,6 +810,9 @@ export class TraceViewerContainer
     const counters = data.filter((prop) => prop.hasOwnProperty('counter'));
 
     this.metricsDataSource.data = metrics;
+    const {min, max} = computeWallDurationBounds(metrics);
+    this.metricsMinWallDuration = min;
+    this.metricsMaxWallDuration = max;
     this.countersDataSource.data = counters;
 
     this.leftSideProperties = data.filter((prop) => {

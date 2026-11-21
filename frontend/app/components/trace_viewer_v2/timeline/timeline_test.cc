@@ -52,6 +52,7 @@ namespace {
 
 using ::testing::_;
 using ::testing::AllOf;
+using ::testing::AnyOf;
 using ::testing::DoubleEq;
 using ::testing::DoubleNear;
 using ::testing::Each;
@@ -66,6 +67,7 @@ using ::testing::HasSubstr;
 using ::testing::IsEmpty;
 using ::testing::Lt;
 using ::testing::Not;
+using ::testing::Optional;
 using ::testing::Pair;
 using ::testing::Return;
 using ::testing::Test;
@@ -104,7 +106,7 @@ inline void AddEvents(FlameChartTimelineData& data,
 
 // Replaces active multi-event selection indices on `timeline`.
 void SetSelectedEventIndices(Timeline& timeline,
-                             std::initializer_list<int> indices) {
+                             absl::Span<const int> indices) {
   EntryBitset& selected = timeline.selected_event_indices_for_test();
   selected.clear();
   selected.reserve(indices.size());
@@ -18020,11 +18022,506 @@ TEST(TimelineTest, CalculateAndEmitMetricsIncludesEventIndex) {
   EXPECT_THAT(
       json,
       ::testing::HasSubstr(
-          R"({"name":"op_a","eventIndex":0,"startUs":10.0,"durationUs":5.0,"count":2)"));
+          R"({"name":"op_a","eventIndex":0,"startUs":10,"durationUs":5,"count":2)"));
   EXPECT_THAT(
       json,
       ::testing::HasSubstr(
-          R"({"name":"op_b","eventIndex":1,"startUs":20.0,"durationUs":8.0,"count":1)"));
+          R"({"name":"op_b","eventIndex":1,"startUs":20,"durationUs":8,"count":1)"));
+}
+
+// Returns the integer value of `field` on `entry` if present and integral.
+std::optional<int> GetJsonIntField(const nlohmann::json& entry,
+                                   absl::string_view field) {
+  if (!entry.is_object()) {
+    return std::nullopt;
+  }
+  const auto it = entry.find(std::string(field));
+  if (it == entry.end() || !it->is_number_integer()) {
+    return std::nullopt;
+  }
+  return it->get<int>();
+}
+
+// Returns the numeric value of `field` on `entry` if present and numeric.
+std::optional<double> GetJsonDoubleField(const nlohmann::json& entry,
+                                         absl::string_view field) {
+  if (!entry.is_object()) {
+    return std::nullopt;
+  }
+  const auto it = entry.find(std::string(field));
+  if (it == entry.end() || !it->is_number()) {
+    return std::nullopt;
+  }
+  return it->get<double>();
+}
+
+// Captures the `events_selected_data` JSON emitted by
+// `CalculateAndEmitMetrics`.
+std::string EmitSelectedEventsJson(Timeline& timeline) {
+  std::string json;
+  timeline.set_event_callback(
+      [&](absl::string_view type, const EventData& event_data) {
+        if (const auto it = event_data.find("events_selected_data");
+            it != event_data.end()) {
+          json = std::any_cast<std::string>(it->second);
+        }
+      });
+  timeline.CalculateAndEmitMetrics_for_test();
+  timeline.set_event_callback([](absl::string_view, const EventData&) {});
+  return json;
+}
+
+// Parses `json` and indexes its `metrics` array by each entry's `"name"` field.
+// Returns std::nullopt if `json` is invalid, lacks a `metrics` array, or has
+// any entry without a unique string `"name"`.
+std::optional<absl::flat_hash_map<std::string, nlohmann::json>>
+ParseMetricsByName(absl::string_view json) {
+  nlohmann::json parsed =
+      nlohmann::json::parse(json, /*cb=*/nullptr, /*allow_exceptions=*/false);
+  if (parsed.is_discarded() || !parsed.contains("metrics") ||
+      !parsed["metrics"].is_array()) {
+    return std::nullopt;
+  }
+  absl::flat_hash_map<std::string, nlohmann::json> metrics_by_name;
+  for (const nlohmann::json& entry : parsed["metrics"]) {
+    if (!entry.is_object() || !entry.contains("name") ||
+        !entry["name"].is_string()) {
+      return std::nullopt;
+    }
+    const auto [it, inserted] =
+        metrics_by_name.emplace(entry["name"].get<std::string>(), entry);
+    if (!inserted) {
+      return std::nullopt;
+    }
+  }
+  return metrics_by_name;
+}
+
+TEST(TimelineTest, CalculateAndEmitMetricsTracksMinAndMaxWallDuration) {
+  ColorPalette palette = ColorPalette::Default();
+  Timeline timeline(palette);
+  FlameChartTimelineData data;
+  std::vector<int> selected_indices;
+  auto append_event = [&](absl::string_view name, Microseconds wall_us) -> int {
+    const int index = static_cast<int>(data.entry_names.size());
+    data.entry_names.emplace_back(name);
+    data.entry_start_times.push_back(index * 10.0);
+    data.entry_total_times.push_back(wall_us);
+    data.entry_self_times.push_back(wall_us);
+    return index;
+  };
+  auto add_selected_event = [&](absl::string_view name, Microseconds wall_us) {
+    selected_indices.push_back(append_event(name, wall_us));
+  };
+
+  // Unsorted multi-occurrence op whose min (1.5) and max (10.5) occur strictly
+  // in the interior so endpoint-only aggregation regressions are caught.
+  add_selected_event("op_multi_interior", 5.0);
+  add_selected_event("op_multi_interior", 1.5);
+  add_selected_event("op_multi_interior", 10.5);
+  add_selected_event("op_multi_interior", 3.0);
+  // Unselected extreme occurrences sharing an existing op name must not
+  // pollute min, max, or count.
+  append_event("op_multi_interior", 0.1);
+  append_event("op_multi_interior", 999.0);
+
+  add_selected_event("op_multi_desc", 10.5);
+  add_selected_event("op_multi_desc", 5.0);
+  add_selected_event("op_multi_desc", 2.3);
+
+  add_selected_event("op_multi_asc", 1.2);
+  add_selected_event("op_multi_asc", 4.0);
+  add_selected_event("op_multi_asc", 9.8);
+
+  add_selected_event("op_single", 7.4);
+
+  add_selected_event("op_zero", 0.0);
+  add_selected_event("op_zero", 3.6);
+
+  add_selected_event("op_all_zero", 0.0);
+
+  // All-negative durations catch regressions where max defaults to 0 instead
+  // of initializing from the first sample.
+  add_selected_event("op_negative", -10.0);
+  add_selected_event("op_negative", -2.0);
+
+  timeline.SetTimelineData(std::move(data));
+  SetSelectedEventIndices(timeline, selected_indices);
+
+  const std::string json = EmitSelectedEventsJson(timeline);
+  const std::optional<absl::flat_hash_map<std::string, nlohmann::json>>
+      metrics_by_name = ParseMetricsByName(json);
+  ASSERT_TRUE(metrics_by_name.has_value()) << "Invalid metrics JSON: " << json;
+
+  struct ExpectedMetric {
+    absl::string_view name;
+    int count;
+    double wall_time_us;
+    double avg_wall_us;
+    double min_wall_us;
+    double max_wall_us;
+  };
+  const std::array<ExpectedMetric, 7> expected_metrics = {{
+      {"op_multi_interior", 4, 20.0, 5.0, 1.5, 10.5},
+      {"op_multi_desc", 3, 17.8, 17.8 / 3.0, 2.3, 10.5},
+      {"op_multi_asc", 3, 15.0, 5.0, 1.2, 9.8},
+      {"op_single", 1, 7.4, 7.4, 7.4, 7.4},
+      {"op_zero", 2, 3.6, 1.8, 0.0, 3.6},
+      {"op_all_zero", 1, 0.0, 0.0, 0.0, 0.0},
+      {"op_negative", 2, -12.0, -6.0, -10.0, -2.0},
+  }};
+  EXPECT_EQ(metrics_by_name->size(), expected_metrics.size());
+
+  for (const ExpectedMetric& expected : expected_metrics) {
+    SCOPED_TRACE(expected.name);
+    const auto it = metrics_by_name->find(expected.name);
+    EXPECT_NE(it, metrics_by_name->end());
+    if (it == metrics_by_name->end()) {
+      continue;
+    }
+    const nlohmann::json& entry = it->second;
+    EXPECT_THAT(GetJsonIntField(entry, "count"), Optional(Eq(expected.count)));
+    EXPECT_THAT(GetJsonDoubleField(entry, "wallTimeUs"),
+                Optional(DoubleEq(expected.wall_time_us)));
+    EXPECT_THAT(GetJsonDoubleField(entry, "avgWallDurationUs"),
+                Optional(DoubleEq(expected.avg_wall_us)));
+    EXPECT_THAT(GetJsonDoubleField(entry, "minWallDurationUs"),
+                Optional(DoubleEq(expected.min_wall_us)));
+    EXPECT_THAT(GetJsonDoubleField(entry, "maxWallDurationUs"),
+                Optional(DoubleEq(expected.max_wall_us)));
+  }
+}
+
+struct MetricsPrecisionEvent {
+  Microseconds start_us;
+  Microseconds wall_us;
+  Microseconds self_us;
+};
+
+struct MetricsPrecisionCase {
+  std::string test_name;
+  std::vector<MetricsPrecisionEvent> events;
+  double expected_start_us;
+  double expected_duration_us;
+  int expected_count;
+  double expected_wall_time_us;
+  double expected_self_time_us;
+  double expected_avg_wall_us;
+  double expected_min_wall_us;
+  double expected_max_wall_us;
+};
+
+class MetricsPrecisionTest : public TestWithParam<MetricsPrecisionCase> {};
+
+TEST_P(MetricsPrecisionTest, PreservesSubMicrosecondPrecision) {
+  const MetricsPrecisionCase& tc = GetParam();
+  ColorPalette palette = ColorPalette::Default();
+  Timeline timeline(palette);
+  FlameChartTimelineData data;
+  std::vector<int> selected_indices;
+  selected_indices.reserve(tc.events.size());
+  for (const MetricsPrecisionEvent& event : tc.events) {
+    selected_indices.push_back(static_cast<int>(data.entry_names.size()));
+    data.entry_names.emplace_back(tc.test_name);
+    data.entry_start_times.push_back(event.start_us);
+    data.entry_total_times.push_back(event.wall_us);
+    data.entry_self_times.push_back(event.self_us);
+  }
+
+  timeline.SetTimelineData(std::move(data));
+  SetSelectedEventIndices(timeline, selected_indices);
+
+  const std::string json = EmitSelectedEventsJson(timeline);
+  const std::optional<absl::flat_hash_map<std::string, nlohmann::json>>
+      metrics_by_name = ParseMetricsByName(json);
+  ASSERT_TRUE(metrics_by_name.has_value()) << "Invalid metrics JSON: " << json;
+  EXPECT_EQ(metrics_by_name->size(), 1u);
+
+  const auto it = metrics_by_name->find(tc.test_name);
+  ASSERT_NE(it, metrics_by_name->end());
+  const nlohmann::json& entry = it->second;
+
+  const std::optional<int> count = GetJsonIntField(entry, "count");
+  const std::optional<double> wall_time_us =
+      GetJsonDoubleField(entry, "wallTimeUs");
+  const std::optional<double> avg_wall_us =
+      GetJsonDoubleField(entry, "avgWallDurationUs");
+  const std::optional<double> min_wall_us =
+      GetJsonDoubleField(entry, "minWallDurationUs");
+  const std::optional<double> max_wall_us =
+      GetJsonDoubleField(entry, "maxWallDurationUs");
+
+  EXPECT_THAT(GetJsonDoubleField(entry, "startUs"),
+              Optional(Eq(tc.expected_start_us)));
+  EXPECT_THAT(GetJsonDoubleField(entry, "durationUs"),
+              Optional(Eq(tc.expected_duration_us)));
+  EXPECT_THAT(count, Optional(Eq(tc.expected_count)));
+  EXPECT_THAT(wall_time_us, Optional(Eq(tc.expected_wall_time_us)));
+  EXPECT_THAT(GetJsonDoubleField(entry, "selfTimeUs"),
+              Optional(Eq(tc.expected_self_time_us)));
+  EXPECT_THAT(avg_wall_us, Optional(Eq(tc.expected_avg_wall_us)));
+  EXPECT_THAT(min_wall_us, Optional(Eq(tc.expected_min_wall_us)));
+  EXPECT_THAT(max_wall_us, Optional(Eq(tc.expected_max_wall_us)));
+
+  ASSERT_TRUE(count.has_value());
+  ASSERT_GT(*count, 0);
+  ASSERT_TRUE(wall_time_us.has_value());
+  ASSERT_TRUE(avg_wall_us.has_value());
+  ASSERT_TRUE(min_wall_us.has_value());
+  ASSERT_TRUE(max_wall_us.has_value());
+  EXPECT_LE(*min_wall_us, *avg_wall_us);
+  EXPECT_LE(*avg_wall_us, *max_wall_us);
+  ASSERT_LE(*min_wall_us, *max_wall_us);
+  const double clamped_recomputed_avg_us =
+      std::clamp(*wall_time_us / *count, *min_wall_us, *max_wall_us);
+  EXPECT_EQ(*avg_wall_us, clamped_recomputed_avg_us);
+}
+
+// Verifies 0-ULP round-trip for 17-significant-digit doubles that %.16g would
+// truncate (e.g. nextafter(1.0, 2.0) -> 1, nextafter(2.0, 3.0) -> 2).
+MetricsPrecisionCase MakeFullDoubleRoundTripCase() {
+  const double start_and_min_us = std::nextafter(1.0, 2.0);
+  const double max_us = std::nextafter(2.0, 3.0);
+  const double sum_us = start_and_min_us + max_us;
+  return MetricsPrecisionCase{
+      .test_name = "FullDoubleRoundTrip",
+      .events = {{start_and_min_us, start_and_min_us, start_and_min_us},
+                 {max_us, max_us, max_us}},
+      .expected_start_us = start_and_min_us,
+      .expected_duration_us = start_and_min_us,
+      .expected_count = 2,
+      .expected_wall_time_us = sum_us,
+      .expected_self_time_us = sum_us,
+      .expected_avg_wall_us = sum_us / 2.0,
+      .expected_min_wall_us = start_and_min_us,
+      .expected_max_wall_us = max_us,
+  };
+}
+
+// Under %.15g serialization, 4526117625507330 * 2^-52 us rounds to 1.005 while
+// twice that value rounds to 2.00999999999999, yielding recomputed avg < min.
+MetricsPrecisionCase MakeBoundaryDoubleRoundCase() {
+  const double dur_us = std::ldexp(4526117625507330.0, -52);
+  return MetricsPrecisionCase{
+      .test_name = "BoundaryDoubleRound",
+      .events = {{1.0, dur_us, dur_us}, {3.0, dur_us, dur_us}},
+      .expected_start_us = 1.0,
+      .expected_duration_us = dur_us,
+      .expected_count = 2,
+      .expected_wall_time_us = 2.0 * dur_us,
+      .expected_self_time_us = 2.0 * dur_us,
+      .expected_avg_wall_us = dur_us,
+      .expected_min_wall_us = dur_us,
+      .expected_max_wall_us = dur_us,
+  };
+}
+
+// Builds a three-event uniform-duration group whose average remains clamped to
+// `duration_us` even when repeated addition shifts the raw quotient outside
+// `[min, max]`.
+MetricsPrecisionCase MakeUniformClampCase(std::string test_name,
+                                          Microseconds duration_us) {
+  constexpr int kCount = 3;
+  const double sum_us = duration_us + duration_us + duration_us;
+  return MetricsPrecisionCase{
+      .test_name = std::move(test_name),
+      .events = std::vector<MetricsPrecisionEvent>(
+          kCount,
+          MetricsPrecisionEvent{
+              .start_us = 1.0, .wall_us = duration_us, .self_us = duration_us}),
+      .expected_start_us = 1.0,
+      .expected_duration_us = duration_us,
+      .expected_count = kCount,
+      .expected_wall_time_us = sum_us,
+      .expected_self_time_us = sum_us,
+      .expected_avg_wall_us = duration_us,
+      .expected_min_wall_us = duration_us,
+      .expected_max_wall_us = duration_us,
+  };
+}
+
+// Witnesses confirming the raw three-sample quotients drift past `0.1` and
+// `0.7` before clamping.
+static_assert((0.1 + 0.1 + 0.1) / 3.0 > 0.1);
+static_assert((0.7 + 0.7 + 0.7) / 3.0 < 0.7);
+
+INSTANTIATE_TEST_SUITE_P(
+    MetricsPrecisionCases, MetricsPrecisionTest,
+    Values(
+        // Under %.1f serialization, two 1.04 us events would emit
+        // wallTimeUs=2.1 and maxWallDurationUs=1.0, causing Totals avg
+        // (2.1 / 2 = 1.05) > max (1.00).
+        MetricsPrecisionCase{
+            .test_name = "DoubleRoundTenth",
+            .events = {{1.125, 1.04, 0.52}, {2.25, 1.04, 0.52}},
+            .expected_start_us = 1.125,
+            .expected_duration_us = 1.04,
+            .expected_count = 2,
+            .expected_wall_time_us = 2.08,
+            .expected_self_time_us = 1.04,
+            .expected_avg_wall_us = 1.04,
+            .expected_min_wall_us = 1.04,
+            .expected_max_wall_us = 1.04,
+        },
+        // Under %.2f serialization, two 1.004 us events would emit
+        // wallTimeUs=2.01 and maxWallDurationUs=1.00, giving avg
+        // (2.01 / 2 = 1.005 -> 1.01) > 1.00.
+        MetricsPrecisionCase{
+            .test_name = "DoubleRoundHundredth",
+            .events = {{5.005, 1.004, 0.502}, {7.009, 1.004, 0.502}},
+            .expected_start_us = 5.005,
+            .expected_duration_us = 1.004,
+            .expected_count = 2,
+            .expected_wall_time_us = 2.008,
+            .expected_self_time_us = 1.004,
+            .expected_avg_wall_us = 1.004,
+            .expected_min_wall_us = 1.004,
+            .expected_max_wall_us = 1.004,
+        },
+        // Under %.3f serialization, two picosecond-resolution 1.0146 us
+        // (1'014'600 ps) events would emit wallTimeUs=2.029 and
+        // min=max=1.015, giving Totals avg (1.0145 -> 1.01) < min/max (1.02)
+        // and double-rounding 1.0146 to 1.02.
+        MetricsPrecisionCase{
+            .test_name = "PicosecondPrecision",
+            .events = {{9.000125, 1.0146, 0.5073}, {11.00025, 1.0146, 0.5073}},
+            .expected_start_us = 9.000125,
+            .expected_duration_us = 1.0146,
+            .expected_count = 2,
+            .expected_wall_time_us = 2.0292,
+            .expected_self_time_us = 1.0146,
+            .expected_avg_wall_us = 1.0146,
+            .expected_min_wall_us = 1.0146,
+            .expected_max_wall_us = 1.0146,
+        },
+        // Under %.3f serialization, three nanosecond-exact events (1.014,
+        // 1.015, 1.015 us) would emit avgWallDurationUs=1.015 (row 1.02 us)
+        // while Totals renders 3.044 / 3 -> 1.01 us.
+        MetricsPrecisionCase{
+            .test_name = "RepeatingAverage",
+            .events = {{15.001, 1.014, 0.507},
+                       {17.002, 1.015, 0.507},
+                       {19.003, 1.015, 0.508}},
+            .expected_start_us = 15.001,
+            .expected_duration_us = 1.014,
+            .expected_count = 3,
+            .expected_wall_time_us = 1.014 + 1.015 + 1.015,
+            .expected_self_time_us = 0.507 + 0.507 + 0.508,
+            .expected_avg_wall_us = (1.014 + 1.015 + 1.015) / 3.0,
+            .expected_min_wall_us = 1.014,
+            .expected_max_wall_us = 1.015,
+        },
+        // Sub-50 ns events retain nanosecond precision rather than rounding
+        // to 0.0.
+        MetricsPrecisionCase{
+            .test_name = "Sub50Ns",
+            .events = {{12.345, 0.012, 0.007}, {20.567, 0.04, 0.025}},
+            .expected_start_us = 12.345,
+            .expected_duration_us = 0.012,
+            .expected_count = 2,
+            .expected_wall_time_us = 0.012 + 0.04,
+            .expected_self_time_us = 0.007 + 0.025,
+            .expected_avg_wall_us = (0.012 + 0.04) / 2.0,
+            .expected_min_wall_us = 0.012,
+            .expected_max_wall_us = 0.04,
+        },
+        // Sub-100 ns durations (< 1e-4 us) serialize in JSON scientific
+        // notation and round-trip losslessly.
+        MetricsPrecisionCase{
+            .test_name = "ScientificNotation",
+            .events = {{1e-5, 3e-5, 1e-5}, {2e-5, 4e-5, 2e-5}},
+            .expected_start_us = 1e-5,
+            .expected_duration_us = 3e-5,
+            .expected_count = 2,
+            .expected_wall_time_us = 3e-5 + 4e-5,
+            .expected_self_time_us = 1e-5 + 2e-5,
+            .expected_avg_wall_us = (3e-5 + 4e-5) / 2.0,
+            .expected_min_wall_us = 3e-5,
+            .expected_max_wall_us = 4e-5,
+        },
+        // Exact 16-digit epoch timestamps avoid the precision loss of %.15g.
+        MetricsPrecisionCase{
+            .test_name = "LargeEpochTimestamp",
+            .events = {{1700000000123456.0, 2.5, 1.25},
+                       {1700000000123460.0, 3.5, 1.75}},
+            .expected_start_us = 1700000000123456.0,
+            .expected_duration_us = 2.5,
+            .expected_count = 2,
+            .expected_wall_time_us = 6.0,
+            .expected_self_time_us = 3.0,
+            .expected_avg_wall_us = 3.0,
+            .expected_min_wall_us = 2.5,
+            .expected_max_wall_us = 3.5,
+        },
+        MakeBoundaryDoubleRoundCase(), MakeFullDoubleRoundTripCase(),
+        MakeUniformClampCase("ClampAverageUpperBound", 0.1),
+        MakeUniformClampCase("ClampAverageLowerBound", 0.7),
+        // Millisecond-scale repeating average round-trips bit-for-bit.
+        MetricsPrecisionCase{
+            .test_name = "MillisecondRepeatingAverage",
+            .events = {{100.0, 1000.0, 500.0},
+                       {1200.0, 1000.0, 500.0},
+                       {2300.0, 1001.0, 501.0}},
+            .expected_start_us = 100.0,
+            .expected_duration_us = 1000.0,
+            .expected_count = 3,
+            .expected_wall_time_us = 3001.0,
+            .expected_self_time_us = 1501.0,
+            .expected_avg_wall_us = 3001.0 / 3.0,
+            .expected_min_wall_us = 1000.0,
+            .expected_max_wall_us = 1001.0,
+        }),
+    [](const TestParamInfo<MetricsPrecisionCase>& info) {
+      return info.param.test_name;
+    });
+
+TEST(TimelineTest, CalculateAndEmitMetricsHandlesNonFiniteAverage) {
+  constexpr double kNan = std::numeric_limits<double>::quiet_NaN();
+  constexpr double kInf = std::numeric_limits<double>::infinity();
+  constexpr double kMax = std::numeric_limits<double>::max();
+  constexpr double kLowest = std::numeric_limits<double>::lowest();
+  struct NonFiniteCase {
+    absl::string_view name;
+    std::array<Microseconds, 2> wall_durations_us;
+    // `std::nullopt` expects an unclamped `nan` or `-nan` average token.
+    std::optional<absl::string_view> expected_finite_avg_substr;
+  };
+  static constexpr NonFiniteCase kCases[] = {
+      {"FirstEventNan", {kNan, 5.0}, std::nullopt},
+      {"LaterEventNan", {5.0, kNan}, std::nullopt},
+      {"OppositeInfinities", {kInf, -kInf}, std::nullopt},
+      {"PositiveOverflowClampedToMax",
+       {0.5 * kMax, kMax},
+       R"("avgWallDurationUs":1.7976931348623157e+308,)"},
+      {"NegativeOverflowClampedToLowest",
+       {kLowest, kLowest},
+       R"("avgWallDurationUs":-1.7976931348623157e+308,)"},
+  };
+
+  for (const NonFiniteCase& tc : kCases) {
+    SCOPED_TRACE(tc.name);
+    ColorPalette palette = ColorPalette::Default();
+    Timeline timeline(palette);
+    FlameChartTimelineData data;
+    for (const Microseconds wall_us : tc.wall_durations_us) {
+      data.entry_names.emplace_back(tc.name);
+      data.entry_start_times.push_back(1.0);
+      data.entry_total_times.push_back(wall_us);
+      data.entry_self_times.push_back(wall_us);
+    }
+    timeline.SetTimelineData(std::move(data));
+    SetSelectedEventIndices(timeline, {0, 1});
+
+    // Assert directly on the raw payload because `nlohmann::json::parse`
+    // rejects bare `nan`/`inf` tokens.
+    const std::string raw_json = EmitSelectedEventsJson(timeline);
+    if (tc.expected_finite_avg_substr.has_value()) {
+      EXPECT_THAT(raw_json, HasSubstr(*tc.expected_finite_avg_substr));
+    } else {
+      EXPECT_THAT(raw_json, AnyOf(HasSubstr(R"("avgWallDurationUs":nan,)"),
+                                  HasSubstr(R"("avgWallDurationUs":-nan,)")));
+    }
+  }
 }
 
 TEST(TimelineTest, CalculateAndEmitMetricsEscapesSpecialAndNonAsciiNames) {
@@ -18092,6 +18589,10 @@ TEST(TimelineTest, CalculateAndEmitMetricsEscapesSpecialAndNonAsciiNames) {
   EXPECT_DOUBLE_EQ(metrics_by_name["it's"]["selfTimeUs"].get<double>(), 5.0);
   EXPECT_DOUBLE_EQ(metrics_by_name["it's"]["avgWallDurationUs"].get<double>(),
                    4.5);
+  EXPECT_THAT(GetJsonDoubleField(metrics_by_name["it's"], "minWallDurationUs"),
+              Optional(DoubleEq(4.0)));
+  EXPECT_THAT(GetJsonDoubleField(metrics_by_name["it's"], "maxWallDurationUs"),
+              Optional(DoubleEq(5.0)));
 
   ASSERT_TRUE(metrics_by_name.contains("café"));
   EXPECT_EQ(metrics_by_name["café"]["eventIndex"], 1);
@@ -18102,6 +18603,10 @@ TEST(TimelineTest, CalculateAndEmitMetricsEscapesSpecialAndNonAsciiNames) {
   EXPECT_DOUBLE_EQ(metrics_by_name["café"]["selfTimeUs"].get<double>(), 6.0);
   EXPECT_DOUBLE_EQ(metrics_by_name["café"]["avgWallDurationUs"].get<double>(),
                    8.0);
+  EXPECT_THAT(GetJsonDoubleField(metrics_by_name["café"], "minWallDurationUs"),
+              Optional(DoubleEq(8.0)));
+  EXPECT_THAT(GetJsonDoubleField(metrics_by_name["café"], "maxWallDurationUs"),
+              Optional(DoubleEq(8.0)));
 
   ASSERT_TRUE(metrics_by_name.contains(kSpecialOpName));
   EXPECT_EQ(metrics_by_name[kSpecialOpName]["eventIndex"], 3);
@@ -18116,6 +18621,12 @@ TEST(TimelineTest, CalculateAndEmitMetricsEscapesSpecialAndNonAsciiNames) {
                    1.0);
   EXPECT_DOUBLE_EQ(
       metrics_by_name[kSpecialOpName]["avgWallDurationUs"].get<double>(), 2.0);
+  EXPECT_THAT(
+      GetJsonDoubleField(metrics_by_name[kSpecialOpName], "minWallDurationUs"),
+      Optional(DoubleEq(2.0)));
+  EXPECT_THAT(
+      GetJsonDoubleField(metrics_by_name[kSpecialOpName], "maxWallDurationUs"),
+      Optional(DoubleEq(2.0)));
 
   ASSERT_TRUE(parsed.contains("counters"));
   ASSERT_TRUE(parsed["counters"].is_array());
@@ -25800,7 +26311,7 @@ TEST(TimelineTest, CalculateAndEmitMetricsUsesPackedColumnsWhenLegacyEmpty) {
   EXPECT_THAT(
       json,
       HasSubstr(
-          R"({"name":"op_p","eventIndex":0,"startUs":12.5,"durationUs":4.0,"count":1)"));
+          R"({"name":"op_p","eventIndex":0,"startUs":12.5,"durationUs":4,"count":1)"));
 }
 
 TEST(TimelineTest,

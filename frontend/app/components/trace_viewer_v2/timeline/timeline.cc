@@ -11039,6 +11039,8 @@ void Timeline::CalculateAndEmitMetrics() {
         int count = 0;
         Microseconds wall_time = 0;
         Microseconds self_time = 0;
+        Microseconds min_wall_duration = 0;
+        Microseconds max_wall_duration = 0;
       };
 
       absl::flat_hash_map<absl::string_view, Metrics> aggregated_metrics;
@@ -11052,6 +11054,11 @@ void Timeline::CalculateAndEmitMetrics() {
           m.event_index = event_index;
           m.start_us = timeline_data_.EntryStartUs(event_index);
           m.duration_us = wall;
+          m.min_wall_duration = wall;
+          m.max_wall_duration = wall;
+        } else {
+          m.min_wall_duration = std::min(m.min_wall_duration, wall);
+          m.max_wall_duration = std::max(m.max_wall_duration, wall);
         }
         ++m.count;
         m.wall_time += wall;
@@ -11063,12 +11070,26 @@ void Timeline::CalculateAndEmitMetrics() {
       for (const auto& [name, metrics] : aggregated_metrics) {
         if (!first) absl::StrAppend(&metrics_json, ",");
         first = false;
+        const Microseconds raw_avg_wall_duration =
+            metrics.wall_time / metrics.count;
+        // Clamp to [min, max] so 1-ULP floating-point summation rounding cannot
+        // violate min <= avg <= max. Skip clamping when NaN enters the sum so
+        // std::clamp only compares ordered values; overflowed infinities still
+        // clamp into [min, max].
+        const Microseconds avg_wall_duration =
+            std::isnan(raw_avg_wall_duration)
+                ? raw_avg_wall_duration
+                : std::clamp(raw_avg_wall_duration, metrics.min_wall_duration,
+                             metrics.max_wall_duration);
+        // Serialize with full IEEE-754 double precision (%.17g) so the UI
+        // rounds once at display time.
         absl::StrAppendFormat(
             &metrics_json,
-            R"({"name":"%s","eventIndex":%d,"startUs":%.1f,"durationUs":%.1f,"count":%d,"wallTimeUs":%.1f,"selfTimeUs":%.1f,"avgWallDurationUs":%.1f})",
+            R"({"name":"%s","eventIndex":%d,"startUs":%.17g,"durationUs":%.17g,"count":%d,"wallTimeUs":%.17g,"selfTimeUs":%.17g,"avgWallDurationUs":%.17g,"minWallDurationUs":%.17g,"maxWallDurationUs":%.17g})",
             JsonEscapeString(name), metrics.event_index, metrics.start_us,
             metrics.duration_us, metrics.count, metrics.wall_time,
-            metrics.self_time, metrics.wall_time / metrics.count);
+            metrics.self_time, avg_wall_duration, metrics.min_wall_duration,
+            metrics.max_wall_duration);
       }
       absl::StrAppend(&metrics_json, "]");
 

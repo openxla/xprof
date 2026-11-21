@@ -501,7 +501,7 @@
             </div>
 
             <ng-template #metricsTable>
-              <table mat-table matSort class="event-detail-table" [dataSource]="metricsDataSource">
+              <table mat-table matSort class="event-detail-table metrics-table" [dataSource]="metricsDataSource">
                 <ng-container *ngFor="let col of metricsColumns" [matColumnDef]="col">
                   <th mat-header-cell *matHeaderCellDef mat-sort-header style="resize: horizontal; overflow: hidden; padding-right: 16px;">
                     {{ getColumnHeader(col) }}
@@ -522,6 +522,8 @@
                     <ng-container *ngIf="col === 'wallDuration'"><strong>{{ getTotal('wallDuration', metricsDataSource) | number:'1.2-2' }}us</strong></ng-container>
                     <ng-container *ngIf="col === 'selfTime'"><strong>{{ getTotal('selfTime', metricsDataSource) | number:'1.2-2' }}us</strong></ng-container>
                     <ng-container *ngIf="col === 'avgWallDuration'"><strong>{{ (getTotal('wallDuration', metricsDataSource) / (getTotal('occurrences', metricsDataSource) || 1)) | number:'1.2-2' }}us</strong></ng-container>
+                    <ng-container *ngIf="col === 'minWallDuration' && metricsMinWallDuration !== undefined"><strong>{{ metricsMinWallDuration | number:'1.2-2' }}us</strong></ng-container>
+                    <ng-container *ngIf="col === 'maxWallDuration' && metricsMaxWallDuration !== undefined"><strong>{{ metricsMaxWallDuration | number:'1.2-2' }}us</strong></ng-container>
                   </td>
                 </ng-container>
 

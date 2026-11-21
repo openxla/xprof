@@ -42,7 +42,11 @@ function isMetricsItem(item: unknown): item is MetricsItem {
     typeof record['count'] === 'number' &&
     typeof record['wallTimeUs'] === 'number' &&
     typeof record['selfTimeUs'] === 'number' &&
-    typeof record['avgWallDurationUs'] === 'number'
+    typeof record['avgWallDurationUs'] === 'number' &&
+    (record['minWallDurationUs'] === undefined ||
+      typeof record['minWallDurationUs'] === 'number') &&
+    (record['maxWallDurationUs'] === undefined ||
+      typeof record['maxWallDurationUs'] === 'number')
   );
 }
 
@@ -148,24 +152,29 @@ export function parseEventsSelectedData(dataString: string): {
     }
 
     for (const item of metricsData) {
-      const name = item['name'] as string;
       const prop: AggregatedEventProperty = {
-        'property': name,
-        'value': '',
-        'name': name,
-        'occurrences': item['count'] as number,
-        'wallDuration': item['wallTimeUs'] as number,
-        'selfTime': item['selfTimeUs'] as number,
-        'avgWallDuration': item['avgWallDurationUs'] as number,
+        property: item.name,
+        value: '',
+        name: item.name,
+        occurrences: item.count,
+        wallDuration: item.wallTimeUs,
+        selfTime: item.selfTimeUs,
+        avgWallDuration: item.avgWallDurationUs,
       };
-      if (typeof item['eventIndex'] === 'number') {
-        prop.eventIndex = item['eventIndex'];
+      if (item.eventIndex !== undefined) {
+        prop.eventIndex = item.eventIndex;
       }
-      if (typeof item['startUs'] === 'number') {
-        prop.startUs = item['startUs'];
+      if (item.startUs !== undefined) {
+        prop.startUs = item.startUs;
       }
-      if (typeof item['durationUs'] === 'number') {
-        prop.durationUs = item['durationUs'];
+      if (item.durationUs !== undefined) {
+        prop.durationUs = item.durationUs;
+      }
+      if (item.minWallDurationUs !== undefined) {
+        prop.minWallDuration = item.minWallDurationUs;
+      }
+      if (item.maxWallDurationUs !== undefined) {
+        prop.maxWallDuration = item.maxWallDurationUs;
       }
       properties.push(prop);
     }

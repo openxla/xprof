@@ -1363,6 +1363,14 @@ button.overflow-menu-btn.mat-mdc-icon-button {
       background-color: var(--mat-sys-surface-container);
     }
 
+    &.metrics-table {
+      th.mat-mdc-header-cell {
+        padding-top: 4px;
+        padding-bottom: 4px;
+        line-height: 1.3;
+      }
+    }
+
     tr.mat-mdc-header-row {
       height: 30px;
     }

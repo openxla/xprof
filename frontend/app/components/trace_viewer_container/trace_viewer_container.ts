@@ -335,6 +335,9 @@ export function getSelectedEventId(
 
 /**
  * The interface for selected event property.
+ *
+ * Uses `declare interface` so property names are preserved across minification
+ * when accessed dynamically by column key.
  */
 export declare interface SelectedEventProperty {
   property?: string;
@@ -344,6 +347,11 @@ export declare interface SelectedEventProperty {
   startUs?: number;
   durationUs?: number;
   occurrences?: number;
+  wallDuration?: number;
+  selfTime?: number;
+  avgWallDuration?: number;
+  minWallDuration?: number;
+  maxWallDuration?: number;
   [key: string]: string | number | undefined;
 }
 
@@ -379,6 +387,80 @@ export const RIGHT_SIDE_PROPERTY_ORDER: Record<string, number> = {
   'Operands': 3,
   'Consumers': 4,
 };
+
+/** Column order for the multi-selection metrics table. */
+export const METRICS_TABLE_COLUMNS: readonly string[] = Object.freeze([
+  'name',
+  'occurrences',
+  'wallDuration',
+  'selfTime',
+  'avgWallDuration',
+  'minWallDuration',
+  'maxWallDuration',
+]);
+
+/**
+ * Coerces `value` with `Number()` and adds it to `total` unless `NaN`.
+ *
+ * Shared by `getTotal` and `computeWallDurationSummary` so Totals summation
+ * preserves legacy `Number()` coercion (unlike min/max bounds, which require
+ * strict finite numeric values).
+ */
+function addNumericValue(
+  total: number,
+  value: string | number | undefined,
+): number {
+  const numericValue = Number(value);
+  return Number.isNaN(numericValue) ? total : total + numericValue;
+}
+
+/**
+ * Computes the overall Totals average, finite minimum, and finite maximum wall
+ * durations across `rows` in a single pass.
+ *
+ * Sums `wallDuration` and `occurrences` via `addNumericValue` for `getTotal`
+ * parity, while checking `minWallDuration`/`maxWallDuration` strictly with
+ * `typeof === 'number' && Number.isFinite(...)`. Clamps the average to
+ * `[min, max]` only when every row has finite min/max bounds, preventing 1-ULP
+ * floating-point summation drift without distorting averages over partially
+ * bounded rows.
+ */
+function computeWallDurationSummary(rows: readonly SelectedEventProperty[]): {
+  avg: number;
+  min?: number;
+  max?: number;
+} {
+  let totalWallDuration = 0;
+  let totalOccurrences = 0;
+  let min: number | undefined;
+  let max: number | undefined;
+  let allRowsBounded = rows.length > 0;
+
+  for (const row of rows) {
+    totalWallDuration = addNumericValue(totalWallDuration, row.wallDuration);
+    totalOccurrences = addNumericValue(totalOccurrences, row.occurrences);
+
+    const rowMin = row.minWallDuration;
+    const hasFiniteMin = typeof rowMin === 'number' && Number.isFinite(rowMin);
+    if (hasFiniteMin) {
+      min = min === undefined ? rowMin : Math.min(min, rowMin);
+    }
+    const rowMax = row.maxWallDuration;
+    const hasFiniteMax = typeof rowMax === 'number' && Number.isFinite(rowMax);
+    if (hasFiniteMax) {
+      max = max === undefined ? rowMax : Math.max(max, rowMax);
+    }
+    if (!hasFiniteMin || !hasFiniteMax) {
+      allRowsBounded = false;
+    }
+  }
+
+  const rawAvg = totalWallDuration / (totalOccurrences || 1);
+  if (!allRowsBounded || min === undefined || max === undefined) {
+    return {avg: rawAvg, min, max};
+  }
+  return {avg: Math.min(Math.max(rawAvg, min), max), min, max};
+}
 
 /**
  * Returns whether a selected event property represents HLO instruction text.
@@ -669,6 +751,10 @@ export class TraceViewerContainer
         return 'Self Time';
       case 'avgWallDuration':
         return 'Avg Wall Duration';
+      case 'minWallDuration':
+        return 'Min Wall Duration';
+      case 'maxWallDuration':
+        return 'Max Wall Duration';
       case 'occurrences':
         return 'Occurrences';
       case 'counter':
@@ -783,14 +869,11 @@ export class TraceViewerContainer
     new MatTableDataSource<SelectedEventProperty>();
   metricsDataSource = new MatTableDataSource<SelectedEventProperty>();
   countersDataSource = new MatTableDataSource<SelectedEventProperty>();
+  protected metricsAvgWallDuration = 0;
+  protected metricsMinWallDuration?: number;
+  protected metricsMaxWallDuration?: number;
 
-  metricsColumns = [
-    'name',
-    'occurrences',
-    'wallDuration',
-    'selfTime',
-    'avgWallDuration',
-  ];
+  readonly metricsColumns: readonly string[] = METRICS_TABLE_COLUMNS;
   counterColumns = ['counter', 'series', 'time', 'value'];
 
   @Input() set selectedEventProperties(data: SelectedEventProperty[]) {
@@ -800,6 +883,10 @@ export class TraceViewerContainer
     const counters = data.filter((prop) => prop.hasOwnProperty('counter'));
 
     this.metricsDataSource.data = metrics;
+    const {avg, min, max} = computeWallDurationSummary(metrics);
+    this.metricsAvgWallDuration = avg;
+    this.metricsMinWallDuration = min;
+    this.metricsMaxWallDuration = max;
     this.countersDataSource.data = counters;
 
     this.leftSideProperties = data.filter((prop) => {
@@ -1051,10 +1138,10 @@ export class TraceViewerContainer
     dataSource: MatTableDataSource<SelectedEventProperty> = this
       .selectedEventPropertiesDataSource,
   ): number {
-    return dataSource.data
-      .map((t) => Number(t[column]))
-      .filter((n) => !isNaN(n))
-      .reduce((acc, value) => acc + value, 0);
+    return dataSource.data.reduce(
+      (acc, row) => addNumericValue(acc, row[column]),
+      0,
+    );
   }
 
   @ViewChild('tvIframe') tvIframe?: ElementRef<HTMLIFrameElement>;

@@ -4,6 +4,7 @@ from unittest import mock
 from absl.testing import absltest
 from absl.testing import parameterized
 from xprof.cli.internal import decorators
+from xprof.cli.internal import trace_selection
 from xprof.cli.internal.oss import xprof_client
 from xprof.cli.tools import get_overview_tool
 from xprof.protobuf import op_stats_pb2
@@ -1065,11 +1066,13 @@ class GetOverviewToolTest(parameterized.TestCase):
         "25.00",
     )
 
-  def test_get_overview_straggler_step_time_vs_min_tc_idle(self):
-    # Host 0 waits inside a collective on device (30 ms step time, 20 ms idle);
-    # Host 1 is a CPU straggler (12 ms device step time, 2 ms device idle).
-    # XProf's merged overview pairs the slowest core's step time (30.00 ms) with
-    # the minimum-step-duration core's breakdown (tc_idle_ms_average = 2.00 ms).
+  def test_get_overview_straggler_step_time_cross_host_breakdown(self):
+    # Host 0 waits inside a collective on device (30 ms step time: 28 ms
+    # compute, 2 ms idle); Host 1 is a CPU straggler (12 ms device step time:
+    # 10 ms compute, 2 ms idle). XProf's merged overview takes both the step
+    # duration (30.00 ms) and the mutually exclusive TPU breakdown (28.00 ms
+    # TensorCore compute time, tc_idle_ms_average = 2.00 ms) from the slowest
+    # non-SparseCore core on Host 0.
     overview_data = [{
         "p": {
             "steptime_ms_average": "30.00",
@@ -1129,10 +1132,16 @@ class GetOverviewToolTest(parameterized.TestCase):
         ],
         "12.00",
     )
-    self.assertIn(
-        "tc_idle_ms_average use the per-step minimum across all cores",
+    self.assertEqual(
         perf["step_time_warning"],
+        trace_selection.format_step_time_warning(
+            ("steptime_ms_average", "steptime_ms_standard_deviation"),
+            num_hosts=2,
+        ),
     )
+    # PERFORMANCE_SUMMARY_KEYS omits tc_compute_ms_average, so the warning must
+    # not name that unemitted key.
+    self.assertNotIn("tc_compute_ms_average", perf["step_time_warning"])
 
   def test_get_overview_local_single_trace_ignores_job_host_count(self):
     overview_data = [{

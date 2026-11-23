@@ -1263,7 +1263,7 @@ class XProfCliTest(parameterized.TestCase):
     )
 
 
-class MultiTraceSelectionTest(absltest.TestCase):
+class MultiTraceSelectionTest(parameterized.TestCase):
   """Tests capture reporting and host selection for multi-trace runs."""
 
   def setUp(self):
@@ -1574,6 +1574,71 @@ class MultiTraceSelectionTest(absltest.TestCase):
     self.assertEqual(
         trace_selection.add_step_time_scope(dict(capture)), capture
     )
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name='with_host_count',
+          fields=('steptime_ms_average', 'steptime_ms_standard_deviation'),
+          num_hosts=4,
+          expected_substrings=(
+              'per-step maximum across all non-SparseCore cores on all 4 hosts',
+              'Mutually exclusive TPU breakdown fields',
+              (
+                  'single non-SparseCore core with the maximum duration on each'
+                  ' step across all 4 hosts (breaking ties by larger input'
+                  ' wait, then smallest core ID)'
+              ),
+          ),
+          forbidden_substrings=('all hosts', 'tc_compute_ms_average'),
+      ),
+      dict(
+          testcase_name='without_host_count',
+          fields=('steptime_ms_average', 'steptime_ms_standard_deviation'),
+          num_hosts=None,
+          expected_substrings=(
+              'per-step maximum across all non-SparseCore cores on all hosts',
+              'Mutually exclusive TPU breakdown fields',
+              (
+                  'single non-SparseCore core with the maximum duration on each'
+                  ' step across all hosts (breaking ties by larger input wait,'
+                  ' then smallest core ID)'
+              ),
+          ),
+          forbidden_substrings=('tc_compute_ms_average',),
+      ),
+      dict(
+          testcase_name='without_steptime_ms_average',
+          fields=('step_time_ms',),
+          num_hosts=4,
+          expected_substrings=(
+              (
+                  'Step-time field (step_time_ms) takes the per-step maximum'
+                  ' across all non-SparseCore cores on all 4 hosts'
+              ),
+          ),
+          forbidden_substrings=(
+              'Mutually exclusive TPU breakdown fields',
+              'tc_idle_ms_average',
+              'tc_infeed_ms_average',
+              'tc_outfeed_ms_average',
+              'host_transfer_ms_average',
+          ),
+      ),
+  )
+  def test_format_step_time_warning(
+      self,
+      fields: tuple[str, ...],
+      num_hosts: int | None,
+      expected_substrings: tuple[str, ...],
+      forbidden_substrings: tuple[str, ...],
+  ):
+    warning = trace_selection.format_step_time_warning(
+        fields, num_hosts=num_hosts
+    )
+    for expected in expected_substrings:
+      self.assertIn(expected, warning)
+    for forbidden in forbidden_substrings:
+      self.assertNotIn(forbidden, warning)
 
   def test_list_events_warning_says_listed(self):
     out = json.loads(self._tool('list_xplane_events')(str(self.run_dir)))

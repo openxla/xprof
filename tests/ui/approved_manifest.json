@@ -32,15 +32,15 @@
     },
     "compiler.graph_and_multihost_scale:05_goto_v6e-4-training/overview_page": {
       "decision": "INTENTIONAL",
-      "diff_hash": "91032e9de5d3b7e8",
-      "rationale": "Intentional rewording of one inline script comment in static/index.html (runtime.js fallback note); comment text only, 0 pixel or network diff.",
-      "timestamp": "2026-12-13T02:52:11.869761+00:00"
+      "diff_hash": "ed223bb8303264f3",
+      "rationale": "Intentional TPU step-time breakdown update: taking mutually exclusive components from the slowest non-SparseCore core shifts ~0.01 ms/step from TC idle to TC compute (conserving step duration), adjusting the stacked Step-Time Graph boundary path by <=0.01% pixels.",
+      "timestamp": "2026-12-13T17:46:33.772492+00:00"
     },
     "compiler.graph_and_multihost_scale:06_select_host_t1v-n-9bfa07b4-w-0": {
       "decision": "INTENTIONAL",
-      "diff_hash": "23dfa7d78c63446e",
-      "rationale": "Intentional rewording of one inline script comment in static/index.html (runtime.js fallback note); comment text only, 0 pixel or network diff.",
-      "timestamp": "2026-12-13T02:52:11.869761+00:00"
+      "diff_hash": "cff47baa2336b4fc",
+      "rationale": "Intentional TPU step-time breakdown update: taking mutually exclusive components from the slowest non-SparseCore core shifts ~0.01 ms/step from TC idle to TC compute (conserving step duration), adjusting the stacked Step-Time Graph boundary path by <=0.01% pixels.",
+      "timestamp": "2026-12-13T17:46:33.772492+00:00"
     },
     "compiler.graph_and_multihost_scale:07_switch_tool_Trace Viewer": {
       "decision": "INTENTIONAL",
@@ -50,15 +50,15 @@
     },
     "compiler.graph_and_multihost_scale:08_switch_tool_Overview Page": {
       "decision": "INTENTIONAL",
-      "diff_hash": "12273b7e3ec654aa",
-      "rationale": "Intentional rewording of one inline script comment in static/index.html (runtime.js fallback note); comment text only, 0 pixel or network diff.",
-      "timestamp": "2026-12-13T02:52:11.869761+00:00"
+      "diff_hash": "d1f0b865f5e3ebb3",
+      "rationale": "Intentional TPU step-time breakdown update: taking mutually exclusive components from the slowest non-SparseCore core shifts ~0.01 ms/step from TC idle to TC compute (conserving step duration), adjusting the stacked Step-Time Graph boundary path by <=0.01% pixels.",
+      "timestamp": "2026-12-13T17:46:33.772492+00:00"
     },
     "compute.op_profile_and_stats:00_overview_page": {
       "decision": "INTENTIONAL",
-      "diff_hash": "ffbeb7a7847fb645",
-      "rationale": "Intentional rewording of one inline script comment in static/index.html (runtime.js fallback note); comment text only, 0 pixel or network diff.",
-      "timestamp": "2026-12-13T02:52:11.869761+00:00"
+      "diff_hash": "c32b052c5d3ce711",
+      "rationale": "Intentional TPU step-time breakdown update: taking mutually exclusive components from the slowest non-SparseCore core shifts ~0.01 ms/step from TC idle to TC compute (conserving step duration), adjusting the stacked Step-Time Graph boundary path by <=0.01% pixels.",
+      "timestamp": "2026-12-13T17:46:33.772492+00:00"
     },
     "compute.op_profile_and_stats:01_switch_tool_HLO Op Profile": {
       "decision": "INTENTIONAL",
@@ -206,15 +206,15 @@
     },
     "full_spectrum.multimodal_endurance:09_switch_tool_Input Pipeline Analysis": {
       "decision": "INTENTIONAL",
-      "diff_hash": "f274631e0a5ac034",
-      "rationale": "Intentional rewording of one inline script comment in static/index.html (runtime.js fallback note); comment text only, 0 pixel or network diff.",
-      "timestamp": "2026-12-13T02:52:11.869761+00:00"
+      "diff_hash": "0e20964100309b20",
+      "rationale": "Intentional TPU step-time breakdown update: taking mutually exclusive components from the slowest non-SparseCore core shifts ~0.01 ms/step from TC idle to TC compute (conserving step duration), adjusting the stacked Step-Time Graph boundary path by <=0.01% pixels.",
+      "timestamp": "2026-12-13T17:46:33.772492+00:00"
     },
     "full_spectrum.multimodal_endurance:10_goto_v6e-4-training/overview_page": {
       "decision": "INTENTIONAL",
-      "diff_hash": "087a7497fdf22f68",
-      "rationale": "Intentional rewording of one inline script comment in static/index.html (runtime.js fallback note); comment text only, 0 pixel or network diff.",
-      "timestamp": "2026-12-13T02:52:11.869761+00:00"
+      "diff_hash": "26a6ac02ae572f75",
+      "rationale": "Intentional TPU step-time breakdown update: taking mutually exclusive components from the slowest non-SparseCore core shifts ~0.01 ms/step from TC idle to TC compute (conserving step duration), adjusting the stacked Step-Time Graph boundary path by <=0.01% pixels.",
+      "timestamp": "2026-12-13T17:46:33.772492+00:00"
     },
     "memory.cross_hardware_tpu_to_v6e:00_overview_page": {
       "decision": "INTENTIONAL",
@@ -248,9 +248,9 @@
     },
     "memory.cross_hardware_tpu_to_v6e:05_goto_v6e-4-training/overview_page": {
       "decision": "INTENTIONAL",
-      "diff_hash": "7216b87a552356d6",
-      "rationale": "Intentional rewording of one inline script comment in static/index.html (runtime.js fallback note); comment text only, 0 pixel or network diff.",
-      "timestamp": "2026-12-13T02:52:11.869761+00:00"
+      "diff_hash": "54688828e3bb97d2",
+      "rationale": "Intentional TPU step-time breakdown update: taking mutually exclusive components from the slowest non-SparseCore core shifts ~0.01 ms/step from TC idle to TC compute (conserving step duration), adjusting the stacked Step-Time Graph boundary path by <=0.01% pixels.",
+      "timestamp": "2026-12-13T17:46:33.772492+00:00"
     },
     "memory.cross_hardware_tpu_to_v6e:06_switch_tool_Memory Profile": {
       "decision": "INTENTIONAL",
@@ -272,9 +272,9 @@
     },
     "memory.cross_hardware_tpu_to_v6e:09_goto_v6e-4-training/overview_page": {
       "decision": "INTENTIONAL",
-      "diff_hash": "d565e4a218d4524a",
-      "rationale": "Intentional rewording of one inline script comment in static/index.html (runtime.js fallback note); comment text only, 0 pixel or network diff.",
-      "timestamp": "2026-12-13T02:52:11.869761+00:00"
+      "diff_hash": "efd4e5477a2c7615",
+      "rationale": "Intentional TPU step-time breakdown update: taking mutually exclusive components from the slowest non-SparseCore core shifts ~0.01 ms/step from TC idle to TC compute (conserving step duration), adjusting the stacked Step-Time Graph boundary path by <=0.01% pixels.",
+      "timestamp": "2026-12-13T17:46:33.772492+00:00"
     },
     "routing.popstate_resilience_loop:00_overview_page": {
       "decision": "INTENTIONAL",

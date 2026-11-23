@@ -75,12 +75,17 @@ capture. In that case:
 On a multi-host session or a run directory with more than one trace, the
 step-time fields (`steptime_ms_average`, `steptime_ms_standard_deviation`) take
 the per-step maximum across all non-SparseCore cores on all hosts
-(`ComputeStepTimeSummaryInMs`), while TPU per-step breakdown averages such as
-`tc_idle_ms_average` use the per-step minimum across all cores on all hosts
-(`ComputeTpuPerStepDataAcrossCores`). When one host is a CPU straggler and
-another blocks inside a collective on device, the merged summary can pair the
-longest device step duration with the shortest device idle duration and mask
-the straggler.
+(`ComputeStepTimeSummaryInMs`). For each step, the mutually exclusive TPU
+breakdown fields (`ComputeTpuPerStepDataAcrossCores` — TensorCore compute,
+SparseCoreV0 compute/infeed, `tc_infeed_ms_average`, `tc_outfeed_ms_average`,
+`host_transfer_ms_average`, and `tc_idle_ms_average`) are taken from that same
+slowest non-SparseCore core (breaking ties by larger input wait, then smallest
+core ID), so they reflect one core per step and avoid attributing cross-host
+compute skew to idle time, though the slowest core can differ across steps and
+does not represent a cross-host mean. Cross-core summary fields (such as
+`tc_active_ms_average`, max-infeed core metadata, `infeed_percent_*`,
+overlapping all-reduce times, and SparseCore summaries) continue to aggregate
+across cores.
 
 On multi-host runs, `capture` (for local multi-trace directories) and
 `performance_summary` include:

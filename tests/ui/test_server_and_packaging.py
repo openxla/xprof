@@ -1115,7 +1115,7 @@ class _LoggingLocator:
     self.log.append(("filter", matches, (self,), kwargs))
     return matches
 
-  def get_attribute(self, name: str) -> str:
+  def get_attribute(self, name: str) -> str | None:
     del name
     return "mat-drawer-opened"
 
@@ -1141,6 +1141,48 @@ class _LoggingPage:
     return _LoggingLocator(self.log, selector)
 
   frame_locator = locator
+
+
+class _KernelLocator(_LoggingLocator):
+  """Locator double with configurable attributes and text."""
+
+  def __init__(
+      self,
+      log: list[_LogEntry],
+      selector: str,
+      page: "_KernelPage",
+  ):
+    super().__init__(log, selector)
+    self._page = page
+
+  def locator(self, selector: str) -> "_KernelLocator":
+    return _KernelLocator(self.log, f"{self.selector} {selector}", self._page)
+
+  def filter(self, **kwargs: Any) -> "_KernelLocator":
+    matches = _KernelLocator(self.log, self.selector, self._page)
+    self.log.append(("filter", matches, (self,), kwargs))
+    return matches
+
+  def get_attribute(self, name: str) -> str | None:
+    return self._page.lookup("attrs", (self.selector, name), None)
+
+  def inner_text(self) -> str:
+    return self._page.lookup("texts", self.selector, "")
+
+
+class _KernelPage(_LoggingPage):
+  """Page double backed by per-selector lookup tables for kernel viewer."""
+
+  def __init__(self, log: list[_LogEntry], **tables: dict[Any, Any]):
+    super().__init__(log)
+    self._tables = tables
+
+  def locator(self, selector: str) -> _KernelLocator:
+    return _KernelLocator(self.log, selector, self)
+
+  def lookup(self, table: str, key: Any, default: Any) -> Any:
+    value = self._tables.get(table, {}).get(key, default)
+    return value() if callable(value) else value
 
 
 class UiHelpersTest(unittest.TestCase):
@@ -1420,6 +1462,439 @@ class UiHelpersTest(unittest.TestCase):
         }),
         "/explicit/ui_artifacts",
     )
+
+  def _run_kernel_helper(
+      self, helper: Callable[..., None], target: str, **tables: Any
+  ) -> list[str]:
+    self.log.clear()
+    helper(_KernelPage(self.log, **tables), target)
+    return [entry[1].selector for entry in self._calls("click")]
+
+  def _assert_waited_for_kernel_trace_loaded(self, call: _LogEntry) -> None:
+    self.assertEqual(
+        call[1].selector, "static-kernel-viewer trace-viewer-container"
+    )
+    self.assertEqual(call[3]["timeout"], 15000)
+    self.assertRegex("trace-loaded", call[2][0])
+    self.assertNotRegex("not-trace-loaded", call[2][0])
+
+  def _assert_tour_button_clicked(
+      self, clicks: list[str], expected_button: str
+  ) -> None:
+    """Asserts trace/tour open waits, button click, and pointer reset."""
+    tour_root = "static-kernel-viewer kernel-viewer-tour .tour-root"
+    tour_card = f"{tour_root} .tour-card"
+    self.assertEqual(clicks, [expected_button])
+    vis_calls = self._calls("to_be_visible")
+    self.assertEqual(
+        [entry[1].selector for entry in vis_calls],
+        [tour_card, expected_button],
+    )
+    self.assertEqual(vis_calls[0][3]["timeout"], 10000)
+    self.assertEqual([entry[2] for entry in self._calls("move")], [(0, 0)])
+    class_calls = self._calls("to_have_class")
+    self.assertEqual(len(class_calls), 2)
+    self._assert_waited_for_kernel_trace_loaded(class_calls[0])
+    self.assertEqual(class_calls[1][1].selector, tour_root)
+    self.assertEqual(class_calls[1][3]["timeout"], 10000)
+    self.assertRegex("open", class_calls[1][2][0])
+    self.assertNotRegex("not-open", class_calls[1][2][0])
+
+  def test_toggle_kernel_rail_pins_filters_and_groups(self) -> None:
+    """Verifies rail pin, filters panel, and group header state checks."""
+    rail = "static-kernel-viewer nav.kernel-rail"
+    pin_button = f"{rail} button.pin-button"
+    filter_button = f"{rail} button.filter-button"
+    filter_panel = f"{rail} #skv-filter-panel"
+    group_header = f"{rail} button.group-header:visible"
+    pinned_attrs = {(rail, "class"): "expanded pinned"}
+
+    def _check(
+        case: str,
+        target: str,
+        attrs: dict[tuple[str, str], str],
+        expected_clicks: list[str],
+        expected_attribute: tuple[str, str],
+        visible_selectors: tuple[str, ...],
+        *,
+        expected_classes: tuple[str, ...] = ("pinned", "expanded"),
+        excluded_classes: tuple[str, ...] = (),
+        expected_count: tuple[str, int] | None = None,
+    ) -> None:
+      with self.subTest(case=case):
+        clicks = self._run_kernel_helper(
+            ui_helpers.toggle_kernel_rail, target, attrs=attrs
+        )
+        self.assertEqual(clicks, expected_clicks)
+        self.assertEqual(
+            self._calls("to_have_attribute")[-1][2], expected_attribute
+        )
+        self.assertEqual(
+            [entry[1].selector for entry in self._calls("to_be_visible")],
+            list(visible_selectors),
+        )
+        self.assertEqual(
+            [entry[2] for entry in self._calls("move")],
+            [(0, 0)] * len(expected_clicks),
+        )
+        class_calls = self._calls("to_have_class")
+        self._assert_waited_for_kernel_trace_loaded(class_calls[0])
+        for patterns, tokens in (
+            ([entry[2][0] for entry in class_calls[1:]], expected_classes),
+            (
+                [entry[2][0] for entry in self._calls("not_to_have_class")],
+                excluded_classes,
+            ),
+        ):
+          self.assertEqual(len(patterns), len(tokens))
+          for token, pattern in zip(tokens, patterns, strict=True):
+            self.assertRegex(f"a {token} b", pattern)
+            self.assertNotRegex(f"rail-{token}", pattern)
+        if expected_count is not None:
+          count_call = self._calls("to_have_count")[-1]
+          self.assertEqual(
+              (count_call[1].selector, count_call[2][0]), expected_count
+          )
+
+    _check(
+        "pin",
+        "pin",
+        {(rail, "class"): "kernel-rail"},
+        [pin_button],
+        ("aria-pressed", "true"),
+        (rail, pin_button),
+    )
+    _check(
+        "pin_noop",
+        "pin",
+        pinned_attrs,
+        [],
+        ("aria-pressed", "true"),
+        (rail,),
+    )
+    _check(
+        "unpin",
+        "unpin",
+        pinned_attrs,
+        [pin_button],
+        ("aria-pressed", "false"),
+        (rail, pin_button),
+        expected_classes=(),
+        excluded_classes=("pinned",),
+    )
+    _check(
+        "unpin_noop",
+        "unpin",
+        {(rail, "class"): "kernel-rail"},
+        [],
+        ("aria-pressed", "false"),
+        (rail,),
+        expected_classes=(),
+        excluded_classes=("pinned",),
+    )
+    _check(
+        "open_filters_pins_peeking_rail",
+        "filters",
+        {
+            (rail, "class"): "expanded",
+            (filter_button, "aria-expanded"): "false",
+        },
+        [pin_button, filter_button],
+        ("aria-expanded", "true"),
+        (rail, pin_button, filter_button, filter_panel),
+    )
+    _check(
+        "close_filters_when_pinned",
+        "filters",
+        {**pinned_attrs, (filter_button, "aria-expanded"): "true"},
+        [filter_button],
+        ("aria-expanded", "false"),
+        (rail, filter_button),
+        expected_count=(filter_panel, 0),
+    )
+    _check(
+        "collapse_group",
+        "Compute",
+        {**pinned_attrs, (group_header, "aria-expanded"): "true"},
+        [group_header],
+        ("aria-expanded", "false"),
+        (rail, group_header),
+        expected_classes=("pinned", "expanded", "collapsed"),
+    )
+    filters = self._calls("filter")
+    self.assertEqual(filters[0][1].selector, ".group-name")
+    self.assertEqual(filters[0][3]["has_text"], "Compute")
+    self.assertEqual(filters[1][3]["has"].selector, ".group-name")
+    _check(
+        "expand_group",
+        "Compute",
+        {**pinned_attrs, (group_header, "aria-expanded"): "false"},
+        [group_header],
+        ("aria-expanded", "true"),
+        (rail, group_header),
+        excluded_classes=("collapsed",),
+    )
+
+  def test_kernel_rail_dismisses_auto_opened_tour_before_clicking(self) -> None:
+    """Verifies rail helpers wait for trace load and dismiss an open tour."""
+    trace_viewer = "static-kernel-viewer trace-viewer-container"
+    tour_root = "static-kernel-viewer kernel-viewer-tour .tour-root"
+    close_button = f"{tour_root} .tour-card button.close-button"
+    rail = "static-kernel-viewer nav.kernel-rail"
+    pin_button = f"{rail} button.pin-button"
+    kernel_row = f"{rail} button.kernel-row:visible"
+
+    def _read_tour_class(raw_classes: str) -> Callable[[], str]:
+      def _reader() -> str:
+        self.assertTrue(
+            any(
+                entry[0] == "to_have_class"
+                and entry[1].selector == trace_viewer
+                for entry in self.log
+            ),
+            "Expected trace-loaded wait before reading tour_root class.",
+        )
+        return raw_classes
+
+      return _reader
+
+    for helper, target, tour_classes, expected_clicks in (
+        (
+            ui_helpers.toggle_kernel_rail,
+            "pin",
+            "tour-root open",
+            [close_button, pin_button],
+        ),
+        (
+            ui_helpers.toggle_kernel_rail,
+            "pin",
+            "tour-root open closing",
+            [pin_button],
+        ),
+        (
+            ui_helpers.select_kernel_rail_item,
+            "flash_attn",
+            "tour-root open",
+            [close_button, pin_button, kernel_row],
+        ),
+    ):
+      with self.subTest(helper=helper.__name__, tour_classes=tour_classes):
+        clicks = self._run_kernel_helper(
+            helper,
+            target,
+            attrs={(tour_root, "class"): _read_tour_class(tour_classes)},
+        )
+        self.assertEqual(clicks, expected_clicks)
+        self._assert_waited_for_kernel_trace_loaded(
+            self._calls("to_have_class")[0]
+        )
+        closed_calls = self._calls("not_to_have_class")
+        self.assertEqual(
+            [entry[1].selector for entry in closed_calls],
+            [tour_root, tour_root],
+        )
+        self.assertRegex("open", closed_calls[0][2][0])
+        self.assertRegex("closing", closed_calls[1][2][0])
+        self.assertLess(
+            self.log.index(closed_calls[-1]),
+            next(
+                i
+                for i, entry in enumerate(self.log)
+                if entry[0] == "click" and entry[1].selector == pin_button
+            ),
+        )
+
+  def test_select_kernel_rail_item_expands_rail_and_verifies_tab(self) -> None:
+    """Verifies rail item selection pins rail, scopes name, and checks tab."""
+    rail = "static-kernel-viewer nav.kernel-rail"
+    pin_button = f"{rail} button.pin-button"
+    kernel_row = f"{rail} button.kernel-row:visible"
+    clicks = self._run_kernel_helper(
+        ui_helpers.select_kernel_rail_item, "flash_attn"
+    )
+    self.assertEqual(clicks, [pin_button, kernel_row])
+    self.assertEqual(
+        [entry[1].selector for entry in self._calls("to_be_visible")],
+        [rail, pin_button, kernel_row],
+    )
+    self.assertEqual(
+        [entry[2] for entry in self._calls("move")], [(0, 0), (0, 0)]
+    )
+    filters = self._calls("filter")
+    self.assertEqual(filters[0][1].selector, ".kernel-name")
+    self.assertEqual(filters[0][3]["has_text"], "flash_attn")
+    self.assertEqual(filters[1][3]["has"].selector, ".kernel-name")
+    self.assertEqual(
+        self._calls("to_have_attribute")[-1][2], ("aria-current", "true")
+    )
+    self.assertEqual(
+        self._calls("to_contain_text")[-1][2], ("flash_attn",)
+    )
+    class_calls = self._calls("to_have_class")
+    self._assert_waited_for_kernel_trace_loaded(class_calls[0])
+    self._assert_waited_for_kernel_trace_loaded(class_calls[-1])
+    self.assertEqual(self.log[-1], class_calls[-1])
+
+  def test_control_kernel_viewer_tour_start(self) -> None:
+    """Verifies guided tour start, idempotent step-1 check, and restart."""
+    trace_viewer = "static-kernel-viewer trace-viewer-container"
+    tour_root = "static-kernel-viewer kernel-viewer-tour .tour-root"
+    tour_card = f"{tour_root} .tour-card"
+    tour_button = "static-kernel-viewer button.tour-button"
+    step_count = f"{tour_card} .step-count"
+    close_button = f"{tour_card} button.close-button"
+
+    for (
+        classes,
+        current_step,
+        expected_clicks,
+        expected_visible,
+        expected_excluded,
+    ) in (
+        (None, None, [tour_button], [tour_button, tour_card], ("closing",)),
+        ("tour-root open", "1 of 4", [], [tour_card], ("closing",)),
+        (
+            "tour-root open",
+            "2 of 4",
+            [close_button, tour_button],
+            [close_button, tour_button, tour_card],
+            ("open", "closing", "closing"),
+        ),
+        (
+            "tour-root open closing",
+            None,
+            [tour_button],
+            [tour_button, tour_card],
+            ("open", "closing", "closing"),
+        ),
+    ):
+      with self.subTest(start_classes=classes, current_step=current_step):
+        def _read_tour_root_class(
+            raw_classes: str | None = classes,
+        ) -> str | None:
+          self.assertTrue(
+              any(
+                  entry[0] == "to_have_class"
+                  and entry[1].selector == trace_viewer
+                  for entry in self.log
+              ),
+              "Expected trace-loaded wait before reading tour_root class.",
+          )
+          return raw_classes
+
+        attrs = {(tour_root, "class"): _read_tour_root_class}
+        texts = {} if current_step is None else {step_count: current_step}
+        clicks = self._run_kernel_helper(
+            ui_helpers.control_kernel_viewer_tour,
+            "start",
+            attrs=attrs,
+            texts=texts,
+        )
+        self.assertEqual(clicks, expected_clicks)
+        self.assertEqual(
+            [entry[1].selector for entry in self._calls("to_be_visible")],
+            expected_visible,
+        )
+        self.assertEqual(
+            [entry[2] for entry in self._calls("move")],
+            [(0, 0)] * len(expected_clicks),
+        )
+        class_calls = self._calls("to_have_class")
+        self.assertEqual(len(class_calls), 2)
+        self._assert_waited_for_kernel_trace_loaded(class_calls[0])
+        self.assertEqual(class_calls[1][1].selector, tour_root)
+        self.assertRegex("open", class_calls[1][2][0])
+        self.assertNotRegex("not-open", class_calls[1][2][0])
+        not_class_patterns = [
+            entry[2][0] for entry in self._calls("not_to_have_class")
+        ]
+        self.assertEqual(len(not_class_patterns), len(expected_excluded))
+        for token, pattern in zip(
+            expected_excluded, not_class_patterns, strict=True
+        ):
+          self.assertRegex(token, pattern)
+          self.assertNotRegex(f"not-{token}", pattern)
+        start_text = self._calls("to_have_text")[-1]
+        self.assertRegex("1 of 4", start_text[2][0])
+        self.assertNotRegex("2 of 4", start_text[2][0])
+        self.assertEqual(start_text[3]["timeout"], 5000)
+
+  def test_control_kernel_viewer_tour_steps(self) -> None:
+    """Verifies guided tour next/back stepping updates the step counter."""
+    tour_card = "static-kernel-viewer kernel-viewer-tour .tour-root .tour-card"
+    step_count = f"{tour_card} .step-count"
+    for action, button_class, current_text, expected_text in (
+        ("next", "tour-primary", "1 of 4", "2 of 4"),
+        ("back", "back-button", "3 of 4", "2 of 4"),
+    ):
+      with self.subTest(action=action, current_text=current_text):
+        clicks = self._run_kernel_helper(
+            ui_helpers.control_kernel_viewer_tour,
+            action,
+            texts={step_count: current_text},
+        )
+        self._assert_tour_button_clicked(
+            clicks, f"{tour_card} button.{button_class}"
+        )
+        text_call = self._calls("to_have_text")[-1]
+        self.assertRegex(expected_text, text_call[2][0])
+        self.assertEqual(text_call[3]["timeout"], 5000)
+
+  def test_control_kernel_viewer_tour_step_text_fallback(self) -> None:
+    """Verifies non-numeric step counter text falls back to inequality check."""
+    tour_card = "static-kernel-viewer kernel-viewer-tour .tour-root .tour-card"
+    step_count = f"{tour_card} .step-count"
+    clicks = self._run_kernel_helper(
+        ui_helpers.control_kernel_viewer_tour,
+        "next",
+        texts={step_count: "Welcome"},
+    )
+    self._assert_tour_button_clicked(clicks, f"{tour_card} button.tour-primary")
+    self.assertEqual(self._calls("not_to_have_text")[-1][2], ("Welcome",))
+
+  def test_control_kernel_viewer_tour_close(self) -> None:
+    """Verifies closing the tour via final next step or close button."""
+    tour_card = "static-kernel-viewer kernel-viewer-tour .tour-root .tour-card"
+    step_count = f"{tour_card} .step-count"
+    for action, button_class, texts in (
+        ("next", "tour-primary", {step_count: "4 of 4"}),
+        ("close", "close-button", {}),
+    ):
+      with self.subTest(closing_action=action):
+        clicks = self._run_kernel_helper(
+            ui_helpers.control_kernel_viewer_tour, action, texts=texts
+        )
+        self._assert_tour_button_clicked(
+            clicks, f"{tour_card} button.{button_class}"
+        )
+        closed_patterns = [
+            entry[2][0] for entry in self._calls("not_to_have_class")
+        ]
+        self.assertEqual(len(closed_patterns), 2)
+        self.assertRegex("open", closed_patterns[0])
+        self.assertRegex("closing", closed_patterns[1])
+
+  def test_kernel_rail_and_tour_invalid_inputs_and_timeouts(self) -> None:
+    """Verifies rail and tour helpers reject bad args and propagate timeouts."""
+    tour_root = "static-kernel-viewer kernel-viewer-tour .tour-root"
+    step_count = f"{tour_root} .tour-card .step-count"
+    page = _KernelPage(self.log, texts={step_count: "1 of 4"})
+    for helper, invalid_arg, pattern in (
+        (ui_helpers.toggle_kernel_rail, "", "non-empty"),
+        (ui_helpers.select_kernel_rail_item, " ", "non-empty"),
+        (ui_helpers.control_kernel_viewer_tour, "skip", "Unsupported tour"),
+        (ui_helpers.control_kernel_viewer_tour, "back", "first tour step"),
+    ):
+      with self.subTest(helper=helper.__name__, invalid_arg=invalid_arg):
+        with self.assertRaisesRegex(ValueError, pattern):
+          helper(page, invalid_arg)
+
+    timeout_error = AssertionError("Timed out")
+    with mock.patch.object(
+        ui_helpers.sync_api, "expect", create=True, side_effect=timeout_error
+    ):
+      with self.assertRaisesRegex(AssertionError, "Timed out"):
+        ui_helpers.control_kernel_viewer_tour(page, "close")
 
 
 class HarnessInvariantsAndConftestTest(unittest.TestCase):
@@ -2090,6 +2565,57 @@ class HarnessInvariantsAndConftestTest(unittest.TestCase):
       )
       rendering_mod._assert_matches_golden(fake_page, golden_name)
     # pylint: enable=protected-access
+
+  def test_kernel_viewer_action_types_dispatch_and_waypoint_names(self) -> None:
+    """Verifies Static Kernel Viewer ActionTypes dispatch and waypoints."""
+    conftest_mod = self._load_isolated_conftest()
+    catalog_path = (
+        pathlib.Path(__file__).parent / "journeys/diagnostic_journeys.json"
+    )
+    with mock.patch.dict(
+        os.environ, {"XPROF_JOURNEY_CATALOG": str(catalog_path)}
+    ):
+      journeys_mod = self._load_isolated_ui_module(
+          "test_user_journeys.py", conftest_mod
+      )
+    page = object()
+    server_url = "http://127.0.0.1:8000"
+    action_cases = (
+        ("toggle_kernel_rail", "pin"),
+        ("select_kernel_rail_item", "flash_attn"),
+        ("control_kernel_viewer_tour", "start"),
+    )
+    steps = []
+    for action_name, target in action_cases:
+      step = journeys_mod.JourneyStep(
+          journeys_mod.ActionType(action_name), target, "static-kernel-viewer"
+      )
+      steps.append(step)
+      with mock.patch.object(
+          journeys_mod, action_name, autospec=True
+      ) as mock_helper:
+        journeys_mod.dispatch_action(page, server_url, "/logdir", step)
+      mock_helper.assert_called_once_with(page, target)
+
+    scenario = journeys_mod.JourneyScenario(
+        "kernel_viewer.workflow",
+        "kernel-fixture",
+        "kernel_viewer",
+        tuple(steps),
+    )
+    expected_waypoints = ["00_kernel_viewer"] + [
+        f"{index:02d}_{action}_{target}"
+        for index, (action, target) in enumerate(action_cases, start=1)
+    ]
+    self.assertEqual(
+        sxs_diff_engine.waypoint_names(scenario), expected_waypoints
+    )
+
+    unknown_step = journeys_mod.JourneyStep(
+        "unknown_action", "target", "static-kernel-viewer"
+    )
+    with self.assertRaisesRegex(ValueError, "Unsupported journey action type"):
+      journeys_mod.dispatch_action(page, server_url, "/logdir", unknown_step)
 
 
 if __name__ == "__main__":

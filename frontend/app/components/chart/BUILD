@@ -57,6 +57,7 @@ ts_library(
         "table_utils.ts",
     ],
     deps = [
+        "//:node_modules/safevalues",
         "@org_xprof//frontend/app/common/interfaces:chart",
     ],
 )

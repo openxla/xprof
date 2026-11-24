@@ -799,13 +799,33 @@ def _respond_for_request_error(err: _RequestError) -> wrappers.Response:
   return respond(str(err), 'text/plain', code=err.http_status)
 
 
+def _plugin_assets_exceptions() -> tuple[type[Exception], ...]:
+  """Returns filesystem error classes that ListAssets may raise."""
+  exceptions: list[type[Exception]] = [OSError]
+  for tf_module in (tf, getattr(plugin_asset_util, 'tf', None)):
+    op_error = getattr(getattr(tf_module, 'errors', None), 'OpError', None)
+    if (
+        isinstance(op_error, type)
+        and issubclass(op_error, Exception)
+        and op_error not in exceptions
+    ):
+      exceptions.append(op_error)
+  return tuple(exceptions)
+
+
 def _plugin_assets(
     session_dir: str, runs: Sequence[str], plugin_name: str
 ) -> dict[str, Sequence[str]]:
+  """Lists plugin assets per TensorBoard run, skipping unreadable directories."""
   result = {}
+  caught_errors = _plugin_assets_exceptions()
   for run in runs:
     run_path = _tb_run_directory(session_dir, run)
-    assets = plugin_asset_util.ListAssets(run_path, plugin_name)
+    try:
+      assets = plugin_asset_util.ListAssets(run_path, plugin_name)
+    except caught_errors as e:
+      logger.warning('Cannot list plugin assets for %s: %r', run_path, e)
+      assets = []
     result[run] = assets
   return result
 
@@ -2745,6 +2765,7 @@ class ProfilePlugin(base_plugin.TBPlugin):  # pyrefly: ignore[invalid-inheritanc
         return
       effective_logdir = self.logdir
     else:
+      local_logdir = os.path.abspath(local_logdir)
       effective_logdir = local_logdir
 
     # Ensure that we check the root logdir and all subdirectories.

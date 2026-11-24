@@ -4344,5 +4344,79 @@ class RunAndModulePathValidationTest(parameterized.TestCase):
     self.assertEqual(_get_response_data(resp), error_message.encode('utf-8'))
 
 
+class ServerDiscoveryCacheAndParamsTest(parameterized.TestCase):
+  """Tests server run discovery edge cases."""
+
+  def setUp(self):
+    super().setUp()
+    self.logdir = self.create_tempdir().full_path
+    self.multiplexer = plugin_event_multiplexer.EventMultiplexer()
+
+  def test_generate_runs_skips_unreadable_dir_and_keeps_siblings(self):
+    os.makedirs(
+        os.path.join(self.logdir, 'good_team', 'plugins', 'profile', 'run_ok')
+    )
+    os.makedirs(
+        os.path.join(self.logdir, 'bad_team', 'plugins', 'profile', 'run_bad')
+    )
+    plugin = utils.create_profile_plugin(self.logdir, self.multiplexer)
+    original_list_assets = plugin_asset_util.ListAssets
+
+    def flaky_list_assets(run_path, plugin_name):
+      if run_path.endswith('bad_team'):
+        raise PermissionError('Permission denied')
+      return original_list_assets(run_path, plugin_name)
+
+    with mock.patch.object(
+        plugin_asset_util,
+        'ListAssets',
+        side_effect=flaky_list_assets,
+        autospec=True,
+    ):
+      runs = list(plugin.generate_runs())
+
+    self.assertEqual(runs, ['good_team/run_ok'])
+
+  def test_generate_runs_handles_trailing_double_slash_relative_and_file_plugins(
+      self,
+  ):
+    os.makedirs(os.path.join(self.logdir, 'plugins', 'profile', 'root_run'))
+    os.makedirs(
+        os.path.join(self.logdir, 'sub', 'plugins', 'profile', 'nested_run')
+    )
+
+    # Trailing '//' must still discover nested runs via fs.glob.
+    trailing_plugin = utils.create_profile_plugin(
+        self.logdir + '//', self.multiplexer
+    )
+    self.assertCountEqual(
+        list(trailing_plugin.generate_runs()), ['root_run', 'sub/nested_run']
+    )
+
+    # Relative '.' logdir must discover nested runs without ValueError fallback.
+    orig_cwd = os.getcwd()
+    self.addCleanup(os.chdir, orig_cwd)
+    os.chdir(self.logdir)
+    rel_plugin = utils.create_profile_plugin('.', self.multiplexer)
+    with mock.patch.object(
+        type(epath.Path(self.logdir)),
+        'walk',
+        side_effect=AssertionError('unexpected fallback walk'),
+        autospec=True,
+    ):
+      self.assertCountEqual(
+          list(rel_plugin.generate_runs()), ['root_run', 'sub/nested_run']
+      )
+
+    # File-typed 'plugins' must not crash generate_runs().
+    file_plugins_dir = self.create_tempdir().full_path
+    with open(os.path.join(file_plugins_dir, 'plugins'), 'w') as f:
+      f.write('not a dir')
+    file_plugin = utils.create_profile_plugin(
+        file_plugins_dir, self.multiplexer
+    )
+    self.assertEmpty(list(file_plugin.generate_runs()))
+
+
 if __name__ == '__main__':
   absltest.main()

@@ -49,11 +49,12 @@ absl::Status MaybeCacheLloXPlane(const SessionSnapshot& session_snapshot,
                                  const XSpace& xspace);
 
 // Returns the LLO XPlane of `host_name` (the first host of the session if
-// empty): from its cache file, which is written on a best-effort basis on first
-// use, or straight from the XSpace if the session has no accessible run
-// directory. Returns `InvalidArgumentError` if `host_name` is not in
-// `session_snapshot`. The plane has no event metadata if the host has no LLO
-// modules.
+// empty, or the session's hostless XSpace if `host_name` is
+// `kDefaultHostIdentifier` and no explicit `"default"` host exists): from its
+// cache file, which is written on a best-effort basis on first use, or straight
+// from the XSpace if the session has no accessible run directory. Returns
+// `InvalidArgumentError` if `host_name` is not in `session_snapshot`. The plane
+// has no event metadata if the host has no LLO modules.
 absl::StatusOr<XPlane> GetLloXPlaneByHostName(
     const SessionSnapshot& session_snapshot, absl::string_view host_name);
 

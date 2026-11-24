@@ -33,6 +33,20 @@ cc_library(
     ],
 )
 
+cc_test(
+    name = "tpu_generic_utilization_utils_test",
+    srcs = ["tpu_generic_utilization_utils_test.cc"],
+    deps = [
+        ":tpu_counter_util",
+        ":tpu_generic_utilization_utils",
+        "@com_google_absl//absl/container:flat_hash_map",
+        "@com_google_googletest//:gtest",
+        "@com_google_googletest//:gtest_main",
+        "@org_xprof//xprof/utils:tpu_counter_ids_v6e",
+        "@org_xprof//xprof/utils:tpu_counter_ids_v7x",
+    ],
+)
+
 cc_library(
     name = "profile_processor_factory",
     srcs = ["profile_processor_factory.cc"],
@@ -2921,6 +2935,7 @@ cc_library(
         ":repository",
         ":xplane_to_dcn_collective_stats",
         ":xplane_to_llo",
+        ":xplane_to_utilization_viewer",
         "@com_google_absl//absl/log",
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:statusor",
@@ -3601,7 +3616,6 @@ cc_library(
         ":tpu_generic_utilization_utils",
         "@com_github_nlohmann_json//:json",
         "@com_google_absl//absl/container:flat_hash_map",
-        "@com_google_absl//absl/container:flat_hash_set",
         "@com_google_absl//absl/functional:overload",
         "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/strings",
@@ -3609,6 +3623,7 @@ cc_library(
         "@org_xprof//xprof/utils:tpu_counter_ids_v7x",
         "@tsl//tsl/profiler/protobuf:xplane_proto_cc",
         "@xla//xla/tsl/profiler/utils:tf_xplane_visitor",
+        "@xla//xla/tsl/profiler/utils:tpu_xplane_utils",
         "@xla//xla/tsl/profiler/utils:xplane_schema",
         "@xla//xla/tsl/profiler/utils:xplane_visitor",
     ],

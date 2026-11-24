@@ -53,12 +53,14 @@ struct XPlaneToToolsTestCase {
   bool has_dcn_collective_stats;
   bool has_perf_counters;
   std::vector<std::string> expected_tools;
+  std::string_view device_type = "";
 };
 
 SessionSnapshot CreateSessionSnapshot(std::unique_ptr<XSpace> xspace,
                                       bool has_hlo_module,
                                       bool has_dcn_collective_stats,
-                                      bool has_perf_counters) {
+                                      bool has_perf_counters,
+                                      std::string_view device_type = "") {
   std::string test_name =
       ::testing::UnitTest::GetInstance()->current_test_info()->name();
   std::string path = absl::StrCat("ram://", test_name, "/");
@@ -87,6 +89,12 @@ SessionSnapshot CreateSessionSnapshot(std::unique_ptr<XSpace> xspace,
     XPlane* device_plane = xspace->add_planes();
     tsl::profiler::XPlaneBuilder plane_builder(device_plane);
     plane_builder.SetName(tsl::profiler::kTpuPlanePrefix);
+    if (!device_type.empty()) {
+      plane_builder.AddStatValue(
+          *plane_builder.GetOrCreateStatMetadata(tsl::profiler::GetStatTypeStr(
+              tsl::profiler::StatType::kDeviceTypeString)),
+          device_type);
+    }
     tsl::profiler::XLineBuilder line_builder = plane_builder.GetOrCreateLine(0);
     line_builder
         .AddEvent(*plane_builder.GetOrCreateEventMetadata("dummy_event"))
@@ -114,9 +122,10 @@ TEST_P(XPlaneToToolsTest, ToolsList) {
   tsl::profiler::FindOrAddMutablePlaneWithName(xspace.get(),
                                                test_case.plane_name);
 
-  SessionSnapshot sessionSnapshot = CreateSessionSnapshot(
-      std::move(xspace), test_case.has_hlo_module,
-      test_case.has_dcn_collective_stats, test_case.has_perf_counters);
+  SessionSnapshot sessionSnapshot =
+      CreateSessionSnapshot(std::move(xspace), test_case.has_hlo_module,
+                            test_case.has_dcn_collective_stats,
+                            test_case.has_perf_counters, test_case.device_type);
 
   absl::StatusOr<std::string> toolsString =
       GetAvailableToolNames(sessionSnapshot);
@@ -180,7 +189,28 @@ INSTANTIATE_TEST_SUITE_P(
          false,
          false,
          true,
-         {"perf_counters", "utilization_viewer", "kernel_utilization"}},
+         {"perf_counters"}},
+        {"ToolsForUnsupportedTpuV5eWithPerfCounters",
+         tsl::profiler::kTpuPlanePrefix,
+         false,
+         false,
+         true,
+         {"perf_counters"},
+         "TPU v5e"},
+        {"ToolsForTpuV6eWithPerfCounters",
+         tsl::profiler::kTpuPlanePrefix,
+         false,
+         false,
+         true,
+         {"perf_counters", "utilization_viewer", "kernel_utilization"},
+         "TPU v6 Lite"},
+        {"ToolsForTpuV7xWithPerfCounters",
+         tsl::profiler::kTpuPlanePrefix,
+         false,
+         false,
+         true,
+         {"perf_counters", "utilization_viewer", "kernel_utilization"},
+         "TPU v7x"},
     }),
     [](const ::testing::TestParamInfo<XPlaneToToolsTest::ParamType>& info) {
       return info.param.test_name;
@@ -277,6 +307,100 @@ TEST(XPlaneToToolsKernelViewerTest, CachesLloXPlaneForFirstHostOfFileSession) {
   TF_CHECK_OK(ReadBinaryProto(session, StoredDataType::LLO_XPLANE, "host_a",
                               &cached_plane));
   EXPECT_EQ(cached_plane.event_metadata_size(), 1);
+}
+
+void AddTpuCounterPlane(XSpace* xspace, std::string_view plane_name,
+                        std::string_view device_type,
+                        bool add_counter_value_stat,
+                        bool register_unused_counter_metadata = false) {
+  tsl::profiler::XPlaneBuilder plane_builder(xspace->add_planes());
+  plane_builder.SetName(plane_name);
+  if (!device_type.empty()) {
+    plane_builder.AddStatValue(
+        *plane_builder.GetOrCreateStatMetadata(tsl::profiler::GetStatTypeStr(
+            tsl::profiler::StatType::kDeviceTypeString)),
+        device_type);
+  }
+  tsl::profiler::XLineBuilder line_builder = plane_builder.GetOrCreateLine(0);
+  tsl::profiler::XEventBuilder event_builder = line_builder.AddEvent(
+      *plane_builder.GetOrCreateEventMetadata("dummy_event"));
+  if (add_counter_value_stat) {
+    event_builder.AddStatValue(
+        *plane_builder.GetOrCreateStatMetadata(tsl::profiler::GetStatTypeStr(
+            tsl::profiler::StatType::kCounterValue)),
+        123);
+  } else if (register_unused_counter_metadata) {
+    plane_builder.GetOrCreateStatMetadata(
+        tsl::profiler::GetStatTypeStr(tsl::profiler::StatType::kCounterValue));
+    event_builder.AddStatValue(
+        *plane_builder.GetOrCreateStatMetadata("other_stat"), 1);
+  }
+}
+
+TEST(XPlaneToToolsPerfCountersTest,
+     MultiPlaneUnsupportedThenSupportedAdvertisesUtilizationTools) {
+  auto xspace = std::make_unique<XSpace>();
+  AddTpuCounterPlane(xspace.get(),
+                     absl::StrCat(tsl::profiler::kTpuPlanePrefix, "0"),
+                     "TPU v5e", /*add_counter_value_stat=*/true);
+  // Second unsupported plane exercises skipping once has_perf_counters is true.
+  AddTpuCounterPlane(xspace.get(),
+                     absl::StrCat(tsl::profiler::kTpuPlanePrefix, "1"),
+                     "TPU v5e", /*add_counter_value_stat=*/true);
+  AddTpuCounterPlane(xspace.get(),
+                     absl::StrCat(tsl::profiler::kTpuPlanePrefix, "2"),
+                     "TPU v7x", /*add_counter_value_stat=*/true);
+
+  SessionSnapshot session = CreateSessionSnapshot(
+      std::move(xspace), /*has_hlo_module=*/false,
+      /*has_dcn_collective_stats=*/false, /*has_perf_counters=*/false);
+  TF_ASSERT_OK_AND_ASSIGN(std::string tools_str,
+                          GetAvailableToolNames(session));
+  std::vector<std::string> tools = absl::StrSplit(tools_str, ',');
+  EXPECT_THAT(tools, ::testing::Contains("perf_counters"));
+  EXPECT_THAT(tools, ::testing::Contains("utilization_viewer"));
+  EXPECT_THAT(tools, ::testing::Contains("kernel_utilization"));
+}
+
+TEST(XPlaneToToolsPerfCountersTest,
+     SupportedPlaneWithUnusedCounterMetadataAloneHidesCounterTools) {
+  auto xspace = std::make_unique<XSpace>();
+  AddTpuCounterPlane(xspace.get(),
+                     absl::StrCat(tsl::profiler::kTpuPlanePrefix, "0"),
+                     "TPU v7x", /*add_counter_value_stat=*/false,
+                     /*register_unused_counter_metadata=*/true);
+
+  SessionSnapshot session = CreateSessionSnapshot(
+      std::move(xspace), /*has_hlo_module=*/false,
+      /*has_dcn_collective_stats=*/false, /*has_perf_counters=*/false);
+  TF_ASSERT_OK_AND_ASSIGN(std::string tools_str,
+                          GetAvailableToolNames(session));
+  std::vector<std::string> tools = absl::StrSplit(tools_str, ',');
+  EXPECT_THAT(tools, ::testing::Not(::testing::Contains("perf_counters")));
+  EXPECT_THAT(tools, ::testing::Not(::testing::Contains("utilization_viewer")));
+  EXPECT_THAT(tools, ::testing::Not(::testing::Contains("kernel_utilization")));
+}
+
+TEST(XPlaneToToolsPerfCountersTest,
+     SupportedPlaneWithUnusedCounterMetadataDoesNotEnableUtilizationTools) {
+  auto xspace = std::make_unique<XSpace>();
+  AddTpuCounterPlane(xspace.get(),
+                     absl::StrCat(tsl::profiler::kTpuPlanePrefix, "0"),
+                     "TPU v7x", /*add_counter_value_stat=*/false,
+                     /*register_unused_counter_metadata=*/true);
+  AddTpuCounterPlane(xspace.get(),
+                     absl::StrCat(tsl::profiler::kTpuPlanePrefix, "1"),
+                     "TPU v5e", /*add_counter_value_stat=*/true);
+
+  SessionSnapshot session = CreateSessionSnapshot(
+      std::move(xspace), /*has_hlo_module=*/false,
+      /*has_dcn_collective_stats=*/false, /*has_perf_counters=*/false);
+  TF_ASSERT_OK_AND_ASSIGN(std::string tools_str,
+                          GetAvailableToolNames(session));
+  std::vector<std::string> tools = absl::StrSplit(tools_str, ',');
+  EXPECT_THAT(tools, ::testing::Contains("perf_counters"));
+  EXPECT_THAT(tools, ::testing::Not(::testing::Contains("utilization_viewer")));
+  EXPECT_THAT(tools, ::testing::Not(::testing::Contains("kernel_utilization")));
 }
 
 }  // namespace

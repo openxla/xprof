@@ -1,18 +1,29 @@
 import {ChartClass} from 'org_xprof/frontend/app/common/interfaces/chart';
 
-interface FormatDiffInfo {
+/** Configuration for formatting diff percentages and colors on a column range. */
+export interface FormatDiffInfo {
   rangeMin?: number;
   rangeMax?: number;
   hasColor: boolean;
   isLargeBetter: boolean;
 }
 
-interface FormatValueInfo {
+/** Configuration for formatting numeric values on a column range. */
+export interface FormatValueInfo {
   rangeMin?: number;
   rangeMax?: number;
   multiplier: number;
   fixed: number;
   suffix: string;
+}
+
+interface MatchedColumn {
+  oldIndex: number;
+  newIndex: number;
+  diffIndex: number;
+  id: string;
+  label: string;
+  type: string;
 }
 
 const RANGE_MIN = 0;
@@ -83,17 +94,17 @@ export function computeCategoryDiffTable(
 /**
  * Compute the stats difference between two tables. oldTable and newTable
  * need to be DataTable class, and function returns DataView class.
- * Assume the type and label of columns in both tables match, while their
- * row counts can be different.
+ * Columns are aligned by ID+type (falling back to label+type then index+type
+ * for empty-ID columns), dropping mismatched columns; row counts can differ.
  * This function works for both main table and opType aggregation table.
- * @param oldTable Previous data table to be compared.It is used to calculate
+ * @param oldTable Previous data table to be compared. It is used to calculate
  *        the difference from the new data table.
- * @param newTable Data table for current values.The increase or decrease is
+ * @param newTable Data table for current values. The increase or decrease is
  *        displayed based on this value.
- * @param referenceCol Index of the column used for diff rows matching between
- *     the old and new table
+ * @param referenceCol Column index or composite list of column indices used to
+ *     match rows between the old and new table.
  * @param comparisonCol Index of the column whose diff value will be appended as
- *     a new column in the merged table and used for sorting by default
+ *     a new column in the merged table and used for sorting by default.
  * @param addColumnType The type of an additional column at the end for sorting
  *        purpose.
  * @param addColumnLabel The label of an additional column at the end for
@@ -146,145 +157,251 @@ export function computeCategoryDiffTable(
  */
 export function computeDiffTable(
     oldTable: google.visualization.DataTable,
-    newTable: google.visualization.DataTable, referenceCol: number,
+    newTable: google.visualization.DataTable, referenceCol: number|number[],
     comparisonCol: number, addColumnType: string, addColumnLabel: string,
     sortColumns: google.visualization.SortByColumn[], hiddenColumns: number[],
     formatDiffInfo: FormatDiffInfo[],
     formatValueInfo: FormatValueInfo[]): google.visualization.DataView {
-  const colsCount = oldTable.getNumberOfColumns();
+  const matchedColumns = matchColumns(oldTable, newTable);
+  const colsCount = matchedColumns.length;
   const diffTable = new google.visualization.DataTable();
-  // The first column can be rank ('number') or opType ('string').
-  diffTable.addColumn({
-    'type': oldTable.getColumnType(0),
-    'label': oldTable.getColumnLabel(0),
-  });
-  // Adds column label for diffTable. Assume old and new tables
-  // have the same column types.
-  for (let colIndex = 1; colIndex < colsCount; ++colIndex) {
-    diffTable.addColumn({
-      'type': oldTable.getColumnType(colIndex),
-      'label': oldTable.getColumnLabel(colIndex),
-    });
+  if (colsCount === 0) return new google.visualization.DataView(diffTable);
+  for (const col of matchedColumns) {
+    diffTable.addColumn(col.type, col.label, col.id);
   }
   // Add additional column at the end for sorting purpose.
-  diffTable.addColumn({
-    'type': addColumnType,
-    'label': addColumnLabel,
-  });
-  diffTable.addRows(oldTable.getNumberOfRows() + newTable.getNumberOfRows());
+  diffTable.addColumn(addColumnType, addColumnLabel);
+  diffTable.addRows(
+      Math.max(0, oldTable.getNumberOfRows()) +
+      Math.max(0, newTable.getNumberOfRows()));
 
-  // Merge sort and diff the oldTable and newTable based on opName.
+  // Merge sort and diff the oldTable and newTable based on reference columns.
   const numDiffRows = mergeSortTables(
       diffTable, oldTable, newTable, referenceCol, comparisonCol,
-      formatDiffInfo, formatValueInfo);
+      formatDiffInfo, formatValueInfo, matchedColumns);
+
+  const oldColsCount = Math.max(0, oldTable.getNumberOfColumns());
+  const byInputCol = new Map<number, MatchedColumn>();
+  for (const col of matchedColumns) {
+    byInputCol.set(oldColsCount > 0 ? col.oldIndex : col.newIndex, col);
+  }
 
   // Hide the empty rows, and the last column in diffTable.
   const diffView = new google.visualization.DataView(diffTable);
   if (numDiffRows > 0) {
     diffView.setRows(0, numDiffRows - 1);
-    sortColumns.push({column: colsCount, desc: true});
-    diffView.setRows(diffView.getSortedRows(sortColumns));
+    const mappedSort = sortColumns.flatMap((s) => {
+      const m = byInputCol.get(s.column);
+      return m ? [{...s, column: m.diffIndex}] : [];
+    });
+    mappedSort.push({column: colsCount, desc: true});
+    diffView.setRows(diffView.getSortedRows(mappedSort));
   }
 
-  hiddenColumns.push(colsCount);
-  diffView.hideColumns(hiddenColumns);
+  const mappedHidden = hiddenColumns.flatMap((c) => {
+    const m = byInputCol.get(c);
+    return m ? [m.diffIndex] : [];
+  });
+  mappedHidden.push(colsCount);
+  diffView.hideColumns(mappedHidden);
 
   return diffView;
 }
 
 /**
- * The function takes in oldTable and newTable, sort them by referenceCol
- * column, and fill their difference into the generated diffTable.
- * The difference in comparisonCol column is filled in the last column
- * of diffTable, and used for sorting the diffTable afterwards,
+ * Aligns columns between oldTable and newTable using column intersection.
+ * Non-empty IDs match by ID+type; empty IDs fall back to label+type then
+ * index+type. If one table has 0 columns, all columns of the other are kept.
+ */
+function matchColumns(
+    oldTable: google.visualization.DataTable,
+    newTable: google.visualization.DataTable): MatchedColumn[] {
+  const oldColsCount = Math.max(0, oldTable.getNumberOfColumns());
+  const newColsCount = Math.max(0, newTable.getNumberOfColumns());
+  if (oldColsCount === 0 || newColsCount === 0) {
+    const src = oldColsCount > 0 ? oldTable : newTable;
+    const count = Math.max(oldColsCount, newColsCount);
+    const matched: MatchedColumn[] = [];
+    for (let i = 0; i < count; i++) {
+      matched.push({
+        oldIndex: oldColsCount > 0 ? i : -1,
+        newIndex: oldColsCount > 0 ? -1 : i,
+        diffIndex: i,
+        id: src.getColumnId(i) || '',
+        label: src.getColumnLabel(i) || '',
+        type: src.getColumnType(i) || '',
+      });
+    }
+    return matched;
+  }
+
+  const usedNewCols = new Set<number>();
+  const matchedByOldIndex = new Array<number>(oldColsCount).fill(-1);
+  // Pass 1: match by ID+type or non-empty label+type across all columns first
+  // so index fallback cannot steal a column belonging to a later label match.
+  for (let oldIndex = 0; oldIndex < oldColsCount; oldIndex++) {
+    const id = oldTable.getColumnId(oldIndex) || '';
+    const label = oldTable.getColumnLabel(oldIndex) || '';
+    const type = oldTable.getColumnType(oldIndex) || '';
+    for (let j = 0; j < newColsCount; j++) {
+      if (usedNewCols.has(j) || newTable.getColumnType(j) !== type) continue;
+      const newId = newTable.getColumnId(j) || '';
+      if (
+        id
+          ? newId === id
+          : !newId && label && newTable.getColumnLabel(j) === label
+      ) {
+        matchedByOldIndex[oldIndex] = j;
+        usedNewCols.add(j);
+        break;
+      }
+    }
+  }
+  // Pass 2: index+type fallback for remaining unmatched empty-ID columns.
+  for (let oldIndex = 0; oldIndex < oldColsCount; oldIndex++) {
+    if (matchedByOldIndex[oldIndex] !== -1) continue;
+    const id = oldTable.getColumnId(oldIndex) || '';
+    const type = oldTable.getColumnType(oldIndex) || '';
+    if (
+      !id &&
+      oldIndex < newColsCount &&
+      !usedNewCols.has(oldIndex) &&
+      !newTable.getColumnId(oldIndex) &&
+      newTable.getColumnType(oldIndex) === type
+    ) {
+      matchedByOldIndex[oldIndex] = oldIndex;
+      usedNewCols.add(oldIndex);
+    }
+  }
+  const matched: MatchedColumn[] = [];
+  for (let oldIndex = 0; oldIndex < oldColsCount; oldIndex++) {
+    const newIndex = matchedByOldIndex[oldIndex];
+    if (newIndex === -1) continue;
+    matched.push({
+      oldIndex,
+      newIndex,
+      diffIndex: matched.length,
+      id: oldTable.getColumnId(oldIndex) || '',
+      label: oldTable.getColumnLabel(oldIndex) || '',
+      type: oldTable.getColumnType(oldIndex) || '',
+    });
+  }
+  return matched;
+}
+
+function compareReferenceTuples(
+    oldTable: google.visualization.DataTable, oldRow: number,
+    oldRefCols: number[], newTable: google.visualization.DataTable,
+    newRow: number, newRefCols: number[]): number {
+  const len = Math.min(oldRefCols.length, newRefCols.length);
+  for (let i = 0; i < len; i++) {
+    const oldVal = oldTable.getValue(oldRow, oldRefCols[i]);
+    const newVal = newTable.getValue(newRow, newRefCols[i]);
+    if (oldVal === newVal) continue;
+    if (oldVal == null) return -1;
+    if (newVal == null) return 1;
+    return oldVal < newVal ? -1 : 1;
+  }
+  return 0;
+}
+
+function writeDiffRow(
+    diffTable: google.visualization.DataTable, rowIndex: number,
+    columns: MatchedColumn[], oldTable: google.visualization.DataTable,
+    oldRow: number, newTable: google.visualization.DataTable, newRow: number,
+    formatDiffInfo: FormatDiffInfo[], formatValueInfo: FormatValueInfo[]) {
+  const hasOld = oldRow >= 0;
+  const hasNew = newRow >= 0;
+  for (const col of columns) {
+    const inputCol = col.oldIndex >= 0 ? col.oldIndex : col.newIndex;
+    if (inputCol !== 0 && col.type === 'number') {
+      const baseVal = hasOld ? oldTable.getValue(oldRow, col.oldIndex) : 0;
+      const newVal = hasNew ? newTable.getValue(newRow, col.newIndex) : 0;
+      diffTable.setCell(
+          rowIndex, col.diffIndex, baseVal,
+          functions.formatValue(baseVal, inputCol, formatValueInfo) +
+              functions.formatDiff(
+                  newVal - baseVal, baseVal, inputCol, formatDiffInfo,
+                  formatValueInfo));
+    } else {
+      diffTable.setCell(
+          rowIndex, col.diffIndex,
+          hasOld ? oldTable.getValue(oldRow, col.oldIndex) :
+                   newTable.getValue(newRow, col.newIndex));
+    }
+  }
+}
+
+/**
+ * Sorts oldTable and newTable by referenceCol and fills their differences into
+ * diffTable, writing comparisonCol's delta into the trailing sort column.
  */
 function mergeSortTables(
     diffTable: google.visualization.DataTable,
     oldTable: google.visualization.DataTable,
-    newTable: google.visualization.DataTable, referenceCol: number,
+    newTable: google.visualization.DataTable, referenceCol: number|number[],
     comparisonCol: number, formatDiffInfo: FormatDiffInfo[],
-    formatValueInfo: FormatValueInfo[]): number {
-  oldTable.sort({column: referenceCol, desc: false});  // Ascending order.
-  newTable.sort({column: referenceCol, desc: false});  // Ascending order.
-  const oldSize = oldTable.getNumberOfRows();
-  const newSize = newTable.getNumberOfRows();
-  // colsCount is number of columns in the original tables. In diffTable
-  // there is one additional column at the end which is the difference
-  // in self time between two stats.  The column is used solely for
-  // sorting the diffTable and gets hidden before function returns.
-  const colsCount = oldTable.getNumberOfColumns();
-  const largeCharInASCII = '~~~~';
+    formatValueInfo: FormatValueInfo[],
+    matchedColumns?: MatchedColumn[]): number {
+  const columns = matchedColumns ?? matchColumns(oldTable, newTable);
+  const colsCount = columns.length;
+  if (colsCount === 0) return 0;
+
+  const oldColsCount = Math.max(0, oldTable.getNumberOfColumns());
+  const byInputCol = new Map<number, MatchedColumn>();
+  for (const col of columns) {
+    byInputCol.set(oldColsCount > 0 ? col.oldIndex : col.newIndex, col);
+  }
+
+  const refCols = Array.isArray(referenceCol) ? referenceCol : [referenceCol];
+  const oldRefCols: number[] = [];
+  const newRefCols: number[] = [];
+  for (const ref of refCols) {
+    const matched = byInputCol.get(ref);
+    if (matched && matched.oldIndex >= 0) oldRefCols.push(matched.oldIndex);
+    if (matched && matched.newIndex >= 0) newRefCols.push(matched.newIndex);
+  }
+  const hasFullKey = oldRefCols.length === refCols.length &&
+      newRefCols.length === refCols.length;
+
+  const oldSize = Math.max(0, oldTable.getNumberOfRows());
+  const newSize = Math.max(0, newTable.getNumberOfRows());
+  const sortBy = (table: google.visualization.DataTable, cols: number[]) => {
+    if (cols.length === 1) {
+      table.sort({column: cols[0], desc: false});
+    } else if (cols.length > 1) {
+      table.sort(cols.map((column) => ({column, desc: false})));
+    }
+  };
+  if (oldSize > 0) sortBy(oldTable, oldRefCols);
+  if (newSize > 0) sortBy(newTable, newRefCols);
+
+  const compMatched = byInputCol.get(comparisonCol);
+  const oldCompCol = compMatched?.oldIndex ?? -1;
+  const newCompCol = compMatched?.newIndex ?? -1;
+
   let rowIndex = 0;
   for (let oldRow = 0, newRow = 0; oldRow < oldSize || newRow < newSize;
        rowIndex++) {
-    // Assign the largest character in ASCII table for comparison.
-    const oldReferenceValue = (oldRow < oldSize) ?
-        oldTable.getValue(oldRow, referenceCol) :
-        largeCharInASCII;
-    const newReferenceValue = (newRow < newSize) ?
-        newTable.getValue(newRow, referenceCol) :
-        largeCharInASCII;
-    if (oldRow < oldSize && newRow < newSize &&
-        oldReferenceValue === newReferenceValue) {
-      // If reference value is the same, then diff the two stats.
-      for (let colIndex = 0; colIndex < colsCount; colIndex++) {
-        if (colIndex !== 0 && oldTable.getColumnType(colIndex) === 'number') {
-          const baseVal = oldTable.getValue(oldRow, colIndex);
-          const diffVal = newTable.getValue(newRow, colIndex) - baseVal;
-          diffTable.setCell(
-              rowIndex, colIndex, baseVal,
-              functions.formatValue(baseVal, colIndex, formatValueInfo) +
-                  functions.formatDiff(
-                      diffVal, baseVal, colIndex, formatDiffInfo));
-        } else {  // Use oldTable's string values, or rank.
-          diffTable.setCell(
-              rowIndex, colIndex, oldTable.getValue(oldRow, colIndex));
-        }
-      }
-      const diffValue = newTable.getValue(newRow, comparisonCol) -
-          oldTable.getValue(oldRow, comparisonCol);
-      diffTable.setCell(rowIndex, colsCount, diffValue);
-      oldRow++, newRow++;
-    } else if (newRow === newSize || oldReferenceValue < newReferenceValue) {
-      // If only old stats, then assign the diff as negative old stats.
-      for (let colIndex = 0; colIndex < colsCount; colIndex++) {
-        if (colIndex !== 0 && oldTable.getColumnType(colIndex) === 'number') {
-          const baseVal = oldTable.getValue(oldRow, colIndex);
-          const diffVal = -baseVal;
-          diffTable.setCell(
-              rowIndex, colIndex, baseVal,
-              functions.formatValue(baseVal, colIndex, formatValueInfo) +
-                  functions.formatDiff(
-                      diffVal, baseVal, colIndex, formatDiffInfo));
-        } else {  // Use oldTable's string values, or rank.
-          diffTable.setCell(
-              rowIndex, colIndex, oldTable.getValue(oldRow, colIndex));
-        }
-      }
-      const diffValue = -oldTable.getValue(oldRow, comparisonCol);
-      diffTable.setCell(rowIndex, colsCount, diffValue);
-      oldRow++;
-    } else {  // if (oldRow == oldSize || oldReferenceValue > newReferenceValue)
-      // If only new stats, then assign the diff as new stats.
-      for (let colIndex = 0; colIndex < colsCount; colIndex++) {
-        if (colIndex !== 0 && newTable.getColumnType(colIndex) === 'number') {
-          const baseVal = 0;
-          const diffVal = newTable.getValue(newRow, colIndex);
-          diffTable.setCell(
-              rowIndex, colIndex, baseVal,
-              functions.formatValue(baseVal, colIndex, formatValueInfo) +
-                  functions.formatDiff(
-                      diffVal, baseVal, colIndex, formatDiffInfo));
-        } else {  // Use newTable's string values, or rank.
-          diffTable.setCell(
-              rowIndex, colIndex, newTable.getValue(newRow, colIndex));
-        }
-      }
-      const diffValue = newTable.getValue(newRow, comparisonCol);
-      diffTable.setCell(rowIndex, colsCount, diffValue);
-      newRow++;
-    }  // End of if condition comparing opName.
-  }    // End of for loop over all rows.
+    const cmp = oldRow < oldSize && newRow < newSize ?
+        (hasFullKey ?
+             compareReferenceTuples(
+                 oldTable, oldRow, oldRefCols, newTable, newRow, newRefCols) :
+             -1) :
+        (oldRow < oldSize ? -1 : 1);
+    const useOld = cmp <= 0;
+    const useNew = cmp >= 0;
+    writeDiffRow(
+        diffTable, rowIndex, columns, oldTable, useOld ? oldRow : -1, newTable,
+        useNew ? newRow : -1, formatDiffInfo, formatValueInfo);
+    const oldCompVal =
+        useOld && oldCompCol >= 0 ? oldTable.getValue(oldRow, oldCompCol) : 0;
+    const newCompVal =
+        useNew && newCompCol >= 0 ? newTable.getValue(newRow, newCompCol) : 0;
+    diffTable.setCell(rowIndex, colsCount, newCompVal - oldCompVal);
+    if (useOld) oldRow++;
+    if (useNew) newRow++;
+  }
   return rowIndex;
 }
 
@@ -294,10 +411,8 @@ function mergeSortTables(
 function formatValue(
     val: number, col: number, formatValueInfo: FormatValueInfo[]): string {
   for (const info of formatValueInfo) {
-    const rangeMin =
-        info.hasOwnProperty('rangeMin') ? info.rangeMin || 0 : RANGE_MIN;
-    const rangeMax =
-        info.hasOwnProperty('rangeMax') ? info.rangeMax || 0 : RANGE_MAX;
+    const rangeMin = info.rangeMin ?? RANGE_MIN;
+    const rangeMax = info.rangeMax ?? RANGE_MAX;
     if (col >= rangeMin && col <= rangeMax) {
       return (val * info.multiplier).toFixed(info.fixed) + info.suffix;
     }
@@ -310,15 +425,15 @@ function formatValue(
  */
 function formatDiff(
     diffVal: number, baseVal: number, colIndex: number,
-    formatDiffInfo: FormatDiffInfo[]): string {
+    formatDiffInfo: FormatDiffInfo[],
+    formatValueInfo: FormatValueInfo[] = []): string {
   for (const info of formatDiffInfo) {
-    const rangeMin =
-        info.hasOwnProperty('rangeMin') ? info.rangeMin || 0 : RANGE_MIN;
-    const rangeMax =
-        info.hasOwnProperty('rangeMax') ? info.rangeMax || 0 : RANGE_MAX;
+    const rangeMin = info.rangeMin ?? RANGE_MIN;
+    const rangeMax = info.rangeMax ?? RANGE_MAX;
     if (colIndex >= rangeMin && colIndex <= rangeMax) {
       return formatDiffWithColor(
-          diffVal, baseVal, info.hasColor, info.isLargeBetter);
+          diffVal, baseVal, info.hasColor, info.isLargeBetter, colIndex,
+          formatValueInfo);
     }
   }
   return '';
@@ -329,7 +444,8 @@ function formatDiff(
  */
 function formatDiffWithColor(
     dividend: number, divisor: number, hasColor: boolean,
-    isLargeBetter: boolean): string {
+    isLargeBetter: boolean, colIndex = -1,
+    formatValueInfo: FormatValueInfo[] = []): string {
   // If dividend is 0, return 0.
   if (!dividend) return '<font color="grey">(0)</font>';
 
@@ -341,14 +457,17 @@ function formatDiffWithColor(
   }
 
   let str;
-  if (!divisor) {  // If divisor is 0, return the original dividend value.
-    str = '(+' + dividend.toFixed(1) + ')';
+  if (!divisor) {  // If divisor is 0, format the delta using column rules.
+    const formatted = formatValue(
+        Math.abs(dividend), colIndex, formatValueInfo);
+    str = `(${dividend > 0 ? '+' : '-'}${
+        formatted || Math.abs(dividend).toFixed(1)})`;
   } else {
     str = dividend > 0 ? '(+' : '(';
     str += (dividend / divisor * 100).toFixed(0) + '%)';
   }
 
-  return str.fontcolor(color);
+  return `<font color="${color}">${str}</font>`;
 }
 
 /**

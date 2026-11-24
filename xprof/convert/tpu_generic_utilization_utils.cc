@@ -1,6 +1,7 @@
 #include "xprof/convert/tpu_generic_utilization_utils.h"
 
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -28,14 +29,23 @@ constexpr absl::string_view kCycles = "cycles";
 constexpr absl::string_view kBytes = "bytes";
 constexpr absl::string_view kPercent = "percent";
 
-void AddUtilization(const TpuCounterUtil& counters, uint64_t node_id,
-                    absl::string_view metric, double achieved, double peak,
-                    absl::string_view unit, UtilizationCounters* utilization) {
+void AppendUtilization(const TpuCounterUtil& counters, uint64_t node_id,
+                       absl::string_view metric, double achieved, double peak,
+                       absl::string_view unit,
+                       UtilizationCounters* utilization) {
   utilization->host_id = counters.host_id();
   utilization->device_id = counters.device_id();
   utilization->correlation_id = counters.correlation_id();
   utilization->metrics.push_back(UtilizationMetrics{
       node_id, std::string(metric), achieved, peak, std::string(unit)});
+}
+
+void AddUtilization(const TpuCounterUtil& counters, uint64_t node_id,
+                    absl::string_view metric, double achieved, double peak,
+                    absl::string_view unit, UtilizationCounters* utilization) {
+  if (peak <= 0.0 && achieved <= 0.0) return;
+  AppendUtilization(counters, node_id, metric, achieved, peak, unit,
+                    utilization);
 }
 
 }  // namespace
@@ -1181,7 +1191,7 @@ void ComputeTpuGenericBandwidthUtilization(
   }
   // NOLINTEND
   const uint64_t cycles = counters.GetValue(cycle_addr);
-  if (cycles == 0) return;
+  if (cycles == 0 || options.frequency_hz <= 0.0) return;
 
   const double time_s =
       tsl::profiler::CyclesToSeconds(cycles, options.frequency_hz);
@@ -1276,17 +1286,17 @@ void ComputeTpuGenericIciBandwidthUtilization(
   const uint64_t cycles = counters.GetValue(cycle_counter_address);
   if (cycles == 0) return;
 
-  const double time_s =
-      tsl::profiler::CyclesToSeconds(cycles, 1000000000);  // Approximation
+  double peak_ici_bytes = 0.0;
+  if (options.frequency_hz > 0.0 && options.peak_ici_bw_bps > 0.0) {
+    const double time_s =
+        tsl::profiler::CyclesToSeconds(cycles, options.frequency_hz);
+    peak_ici_bytes = options.peak_ici_bw_bps * time_s;
+  }
 
-  const double kPeakIciRdBwBytesPerSecond = 294947368421.0526;
-  const double peak_ici_rd_bytes = kPeakIciRdBwBytesPerSecond * time_s;
-  const double peak_ici_wr_bytes = peak_ici_rd_bytes;
-
-  AddUtilization(counters, 0, "ICI (Read)", ici_rd_bytes, peak_ici_rd_bytes,
-                 kBytes, utilization);
-  AddUtilization(counters, 0, "ICI (Write)", ici_wr_bytes, peak_ici_wr_bytes,
-                 kBytes, utilization);
+  AppendUtilization(counters, 0, "ICI (Read)", ici_rd_bytes, peak_ici_bytes,
+                    kBytes, utilization);
+  AppendUtilization(counters, 0, "ICI (Write)", ici_wr_bytes, peak_ici_bytes,
+                    kBytes, utilization);
 }
 
 }  // namespace xprof

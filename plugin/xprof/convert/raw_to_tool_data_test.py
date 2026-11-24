@@ -17,9 +17,11 @@
 
 import ctypes
 import os
+import types
 from unittest import mock
 
 from absl.testing import absltest
+from absl.testing import parameterized
 
 from xprof.convert import (
     raw_to_tool_data,
@@ -30,7 +32,7 @@ from xprof.protobuf import (
 from xprof.convert import _pywrap_profiler_plugin
 
 
-class RawToToolDataTest(absltest.TestCase):
+class RawToToolDataTest(parameterized.TestCase):
   """Tests for the raw_to_tool_data module."""
 
   def test_using_old_tool_format_maps_to_new_format(self):
@@ -297,7 +299,7 @@ class RawToToolDataTest(absltest.TestCase):
     )
 
   def test_xspace_to_tool_data_graph_viewer_graph_returns_html(self):
-    params = {"graph_viewer_options": {"type": "graph"}}
+    params = {"graph_viewer_options": {"type": "graph", "format": "html"}}
     wrapper_func = mock.MagicMock(return_value=(b"<html>", True))
 
     data, content_type = raw_to_tool_data.xspace_to_tool_data(
@@ -312,7 +314,29 @@ class RawToToolDataTest(absltest.TestCase):
     wrapper_func.assert_called_once_with(
         ["/path/to/xspace"],
         "graph_viewer",
-        {"type": "graph", "use_saved_result": True},
+        {"type": "graph", "format": "html", "use_saved_result": True},
+    )
+
+  def test_xspace_to_tool_data_graph_viewer_graph_dot_returns_plain_text(self):
+    params = {"graph_viewer_options": {"type": "graph", "format": "dot"}}
+    wrapper_func = mock.create_autospec(
+        _pywrap_profiler_plugin.xspace_to_tools_data,
+        return_value=(b"digraph G {}", True),
+    )
+
+    data, content_type = raw_to_tool_data.xspace_to_tool_data(
+        xspace_paths=["/path/to/xspace"],
+        tool="graph_viewer",
+        params=params,
+        xspace_wrapper_func=wrapper_func,
+    )
+
+    self.assertEqual(data, b"digraph G {}")
+    self.assertEqual(content_type, "text/plain")
+    wrapper_func.assert_called_once_with(
+        ["/path/to/xspace"],
+        "graph_viewer",
+        {"type": "graph", "format": "dot", "use_saved_result": True},
     )
 
   def test_xspace_to_tool_data_graph_viewer_unknown_returns_plain_text(self):
@@ -372,6 +396,7 @@ class RawToToolDataTest(absltest.TestCase):
         ["/path/to/xspace"],
         "megascale_stats",
         {
+            "use_saved_result": True,
             "host_name": "host0",
             "perfetto": True,
             "group_tiny_events": False,
@@ -400,6 +425,7 @@ class RawToToolDataTest(absltest.TestCase):
         ["/path/to/xspace"],
         "megascale_stats",
         {
+            "use_saved_result": True,
             "host_name": "host0",
             "perfetto": True,
         },
@@ -421,7 +447,56 @@ class RawToToolDataTest(absltest.TestCase):
     wrapper_func.assert_called_once_with(
         ["/path/to/xspace"],
         "megascale_stats",
-        {"host_name": "missing_host", "perfetto": True},
+        {
+            "use_saved_result": True,
+            "host_name": "missing_host",
+            "perfetto": True,
+        },
+    )
+
+  def test_xspace_to_tool_data_memory_viewer_and_megascale_preserve_use_saved_result(
+      self,
+  ):
+    mv_wrapper = mock.create_autospec(
+        _pywrap_profiler_plugin.xspace_to_tools_data,
+        return_value=(b"{}", True),
+    )
+    raw_to_tool_data.xspace_to_tool_data(
+        xspace_paths=["/path/to/xspace"],
+        tool="memory_viewer",
+        params={"module_name": "m1", "use_saved_result": False},
+        xspace_wrapper_func=mv_wrapper,
+    )
+    mv_wrapper.assert_called_once_with(
+        ["/path/to/xspace"],
+        "memory_viewer",
+        {
+            "use_saved_result": False,
+            "module_name": "m1",
+            "program_id": None,
+            "view_memory_allocation_timeline": False,
+            "memory_space": "",
+        },
+    )
+
+    ms_wrapper = mock.create_autospec(
+        _pywrap_profiler_plugin.xspace_to_tools_data,
+        return_value=(b"{}", True),
+    )
+    raw_to_tool_data.xspace_to_tool_data(
+        xspace_paths=["/path/to/xspace"],
+        tool="megascale_stats",
+        params={"host": "ALL_HOSTS", "use_saved_result": False},
+        xspace_wrapper_func=ms_wrapper,
+    )
+    ms_wrapper.assert_called_once_with(
+        ["/path/to/xspace"],
+        "megascale_stats",
+        {
+            "use_saved_result": False,
+            "host_name": "ALL_HOSTS",
+            "perfetto": False,
+        },
     )
 
   def test_xspace_to_tool_data_kernel_viewer_forwards_request_params(self):
@@ -620,6 +695,16 @@ class RawToToolDataTest(absltest.TestCase):
     self.assertLen(called_paths, 1)
     self.assertTrue(called_paths[0].endswith("test.xplane.riegeli"))
 
+  def test_canonical_tool_name_resolves_aliases_and_passes_through_others(self):
+    for alias, canonical in raw_to_tool_data.TOOL_ALIASES.items():
+      self.assertEqual(raw_to_tool_data.canonical_tool_name(alias), canonical)
+      self.assertEqual(
+          raw_to_tool_data.canonical_tool_name(canonical), canonical
+      )
+    self.assertEqual(
+        raw_to_tool_data.canonical_tool_name("overview_page"), "overview_page"
+    )
+
   def test_xspace_to_tool_data_hlo_op_stats_alias_maps_to_hlo_stats(self):
     """Verifies hlo_op_stats alias dispatches hlo_stats to C++ wrapper."""
     wrapper_func = mock.MagicMock(return_value=('{"rows":[]}', True))
@@ -639,6 +724,134 @@ class RawToToolDataTest(absltest.TestCase):
         {"use_saved_result": True},
     )
 
+  def test_xspace_to_tool_data_hlo_op_profile_alias_forwards_serving_metadata(
+      self,
+  ):
+    wrapper_func = mock.create_autospec(
+        _pywrap_profiler_plugin.xspace_to_tools_data,
+        return_value=('{"byProgram":{}}', True),
+    )
+
+    data, content_type = raw_to_tool_data.xspace_to_tool_data(
+        xspace_paths=["/path/to/xspace"],
+        tool="hlo_op_profile",
+        params={"group_by": "category", "program_serving_metadata": True},
+        xspace_wrapper_func=wrapper_func,
+    )
+
+    self.assertEqual(data, '{"byProgram":{}}')
+    self.assertEqual(content_type, "application/json")
+    wrapper_func.assert_called_once_with(
+        ["/path/to/xspace"],
+        "op_profile",
+        {
+            "use_saved_result": True,
+            "group_by": "category",
+            "program_serving_metadata": True,
+        },
+    )
+
+  @parameterized.named_parameters(
+      ("input_pipeline", "input_pipeline", "input_pipeline_analyzer"),
+      ("tensorflow_stats", "tensorflow_stats", "framework_op_stats"),
+  )
+  def test_xspace_to_tool_data_normalizes_alias(self, alias, canonical):
+    wrapper_func = mock.create_autospec(
+        _pywrap_profiler_plugin.xspace_to_tools_data,
+        return_value=('{"ok":true}', True),
+    )
+
+    data, content_type = raw_to_tool_data.xspace_to_tool_data(
+        xspace_paths=["/path/to/xspace"],
+        tool=alias,
+        params={},
+        xspace_wrapper_func=wrapper_func,
+    )
+
+    self.assertEqual(data, '{"ok":true}')
+    self.assertEqual(content_type, "application/json")
+    wrapper_func.assert_called_once_with(
+        ["/path/to/xspace"], canonical, {"use_saved_result": True}
+    )
+
+  def test_xspace_to_tool_data_normalizes_alias_before_profile_data_dispatch(
+      self,
+  ):
+    fake_profile_data = types.SimpleNamespace(
+        export_profile_data=lambda _: None
+    )
+    with mock.patch.object(
+        raw_to_tool_data,
+        "profile_data_to_tool_data",
+        return_value=("{}", "application/json"),
+        autospec=True,
+    ) as mock_dispatch:
+      raw_to_tool_data.xspace_to_tool_data(
+          xspace_paths=fake_profile_data,
+          tool="hlo_op_profile",
+          params={"program_serving_metadata": True},
+      )
+    mock_dispatch.assert_called_once_with(
+        fake_profile_data, "op_profile", {"program_serving_metadata": True}
+    )
+
+  @parameterized.named_parameters(
+      ("omitted", None, {"use_saved_result": True}),
+      (
+          "bool_true",
+          True,
+          {"use_saved_result": True, "apply_time_scale_multiplier": True},
+      ),
+      (
+          "bool_false",
+          False,
+          {"use_saved_result": True, "apply_time_scale_multiplier": False},
+      ),
+      (
+          "str_true",
+          "true",
+          {"use_saved_result": True, "apply_time_scale_multiplier": True},
+      ),
+      (
+          "str_false",
+          "false",
+          {"use_saved_result": True, "apply_time_scale_multiplier": False},
+      ),
+      (
+          "str_1",
+          "1",
+          {"use_saved_result": True, "apply_time_scale_multiplier": True},
+      ),
+      (
+          "str_0",
+          "0",
+          {"use_saved_result": True, "apply_time_scale_multiplier": False},
+      ),
+  )
+  def test_xspace_to_tool_data_roofline_model_forwards_apply_time_scale(
+      self, raw_param, expected_options
+  ):
+    wrapper_func = mock.create_autospec(
+        _pywrap_profiler_plugin.xspace_to_tools_data,
+        return_value=('{"rows":[]}', True),
+    )
+    params = (
+        {} if raw_param is None else {"apply_time_scale_multiplier": raw_param}
+    )
+
+    data, content_type = raw_to_tool_data.xspace_to_tool_data(
+        xspace_paths=["/path/to/xspace"],
+        tool="roofline_model",
+        params=params,
+        xspace_wrapper_func=wrapper_func,
+    )
+
+    self.assertEqual(data, '{"rows":[]}')
+    self.assertEqual(content_type, "application/json")
+    wrapper_func.assert_called_once_with(
+        ["/path/to/xspace"], "roofline_model", expected_options
+    )
+
   def test_xspace_to_tool_data_perf_counters_forwards_show_zeros(self):
     """Verifies perf_counters forwards show_zeros option when specified."""
     wrapper_func = mock.MagicMock(return_value=('{"rows":[]}', True))
@@ -656,6 +869,59 @@ class RawToToolDataTest(absltest.TestCase):
         ["/path/to/xspace"],
         "perf_counters",
         {"use_saved_result": True, "show_zeros": False},
+    )
+
+  def test_xspace_to_tool_data_inference_profile_forwards_session_and_columns(
+      self,
+  ):
+    wrapper_func = mock.create_autospec(
+        _pywrap_profiler_plugin.xspace_to_tools_data,
+        return_value=('{"rows":[]}', True),
+    )
+
+    data, content_type = raw_to_tool_data.xspace_to_tool_data(
+        xspace_paths=["/path/to/xspace"],
+        tool="inference_profile",
+        params={
+            "session_id": "train/run1",
+            "request_column": "Total Latency",
+            "batch_column": "Batch Latency",
+        },
+        xspace_wrapper_func=wrapper_func,
+    )
+
+    self.assertEqual(data, '{"rows":[]}')
+    self.assertEqual(content_type, "application/json")
+    wrapper_func.assert_called_once_with(
+        ["/path/to/xspace"],
+        "inference_profile",
+        {
+            "use_saved_result": True,
+            "session_id": "train/run1",
+            "request_column": "Total Latency",
+            "batch_column": "Batch Latency",
+        },
+    )
+
+  def test_xspace_to_tool_data_inference_profile_omits_empty_options(self):
+    wrapper_func = mock.create_autospec(
+        _pywrap_profiler_plugin.xspace_to_tools_data,
+        return_value=('{"rows":[]}', True),
+    )
+
+    data, content_type = raw_to_tool_data.xspace_to_tool_data(
+        xspace_paths=["/path/to/xspace"],
+        tool="inference_profile",
+        params={"session_id": "", "request_column": None},
+        xspace_wrapper_func=wrapper_func,
+    )
+
+    self.assertEqual(data, '{"rows":[]}')
+    self.assertEqual(content_type, "application/json")
+    wrapper_func.assert_called_once_with(
+        ["/path/to/xspace"],
+        "inference_profile",
+        {"use_saved_result": True},
     )
 
   def test_pywrap_dlopen_mode_excludes_rtld_deepbind(self):

@@ -1058,6 +1058,15 @@ class Timeline {
   }
   void set_label_width_for_test(Pixel width) {
     label_width_ = width;
+    effective_label_width_ = width;
+  }
+  Pixel stored_label_width_for_test() const { return label_width_; }
+  Pixel current_timeline_width_for_test() const {
+    return current_timeline_width_;
+  }
+  Pixel ClampLabelWidth_for_test(Pixel width,
+                                 Pixel content_region_avail_width) const {
+    return ClampLabelWidth(width, content_region_avail_width);
   }
   bool get_is_resizing_label_column_for_test() const {
     return is_resizing_label_column_;
@@ -1617,7 +1626,7 @@ class Timeline {
   }
   void ClearObservedTrackLevels() { observed_track_levels_.Clear(); }
 
-  Pixel GetLabelWidth() const { return label_width_; }
+  Pixel GetLabelWidth() const { return effective_label_width_; }
 
   void SetVisibleFlowCategory(int category_id) {
     flow_category_filter_ = category_id;
@@ -2586,6 +2595,11 @@ class Timeline {
   // At most kMaxHloDependencyArrowsPerSide are drawn on each side.
   void DrawDependencyArrows(Pixel timeline_width, Pixel timeline_y_start);
 
+  // Clamps a label column width to [kMinLabelWidth, max_label_width] for the
+  // given available width, preserving `width` unchanged when
+  // `content_region_avail_width <= 0`.
+  Pixel ClampLabelWidth(Pixel width, Pixel content_region_avail_width) const;
+
   // Draws a single selected time range.
   // The `show_delete_button` will be false for the currently selected time
   // time range.
@@ -3208,7 +3222,11 @@ class Timeline {
   size_t max_uncompacted_overview_bytes_ = kDefaultMaxUncompactedOverviewBytes;
 
   // TODO - b/444026851: Set the label width based on the real screen width.
+  // User-preferred label column width; preserved across transient viewport
+  // shrinks and clamped when dragged.
   Pixel label_width_ = kDefaultLabelWidth;
+  // Effective label column width actually rendered in the current frame.
+  Pixel effective_label_width_ = kDefaultLabelWidth;
   // The width of the timeline track area in pixels. Calculated in Draw() and
   // cached for use in interaction handlers (Zoom, Pan).
   Pixel current_timeline_width_ = 0.0f;

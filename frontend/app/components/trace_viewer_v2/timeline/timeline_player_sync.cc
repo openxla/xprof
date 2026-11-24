@@ -21,6 +21,7 @@ void Timeline::DrawTimelinePlayerSync() {
       current_play_time_ = visible_range().start();
     }
 
+    bool reached_end = false;
     if (is_playing_) {
       double delta =
           ImGui::GetIO().DeltaTime * play_speed_ * visible_duration * 0.1;
@@ -29,6 +30,7 @@ void Timeline::DrawTimelinePlayerSync() {
       if (current_play_time_ >= visible_range().end()) {
         current_play_time_ = visible_range().end();
         is_playing_ = false;
+        reached_end = true;
       }
       if (redraw_callback_) redraw_callback_();
     }
@@ -46,7 +48,7 @@ void Timeline::DrawTimelinePlayerSync() {
     // Only trigger event listener conditionally to avoid JS spam, but always
     // draw tooltips
     bool should_broadcast =
-        (current_play_time_ != previous_play_time_) ||
+        reached_end || (current_play_time_ != previous_play_time_) ||
         (visible_range().start() != previous_visible_start_) ||
         (visible_duration != previous_visible_duration_);
     previous_play_time_ = current_play_time_;
@@ -56,8 +58,10 @@ void Timeline::DrawTimelinePlayerSync() {
     EventData payload;
     payload["time"] = current_play_time_;
     payload["currentTime"] = current_progress_us;
+    payload["visibleStart"] = static_cast<double>(visible_range().start());
     payload["duration"] = (double)visible_duration;
     payload["isPlaying"] = is_playing_;
+    payload["reachedEnd"] = reached_end;
 
     std::vector<EventData> active_events;
     if (should_broadcast) {

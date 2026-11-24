@@ -15,6 +15,7 @@
 #include "absl/status/status_matchers.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/str_cat.h"
+#include "nlohmann/json.hpp"  // from @com_github_nlohmann_json
 #include "xla/service/hlo.pb.h"
 #include "xla/tsl/platform/env.h"
 #include "xla/tsl/profiler/utils/xplane_builder.h"
@@ -24,6 +25,10 @@
 #include "xprof/convert/kernel_viewer_registry.h"
 #include "xprof/convert/repository.h"
 #include "xprof/convert/tool_options.h"
+#include "xprof/convert/unified_session_snapshot.h"
+#include "plugin/xprof/protobuf/hardware_types.pb.h"
+#include "plugin/xprof/protobuf/op_metrics.pb.h"
+#include "plugin/xprof/protobuf/op_stats.pb.h"
 
 namespace tensorflow {
 namespace profiler {
@@ -208,6 +213,81 @@ TEST(XplaneToToolsDataTest, ToolNamesSucceedsWhenXSpaceHasUnsafeHloModuleName) {
   ASSERT_OK(tsl::Env::Default()->GetChildren(session_dir, &session_children));
   EXPECT_THAT(session_children, UnorderedElementsAre("test_host.xplane.pb",
                                                      "NO_MODULE.hlo_proto.pb"));
+}
+
+TEST(XplaneToToolsDataTest, RooflineModelForwardsApplyTimeScaleMultiplier) {
+  std::string session_dir =
+      file::JoinPath(testing::TempDir(), "roofline_dvfs_tools_data_test");
+  ASSERT_OK(file::CreateDir(session_dir, file::Defaults()));
+  absl::Cleanup delete_dir = [&session_dir] {
+    file::RecursivelyDelete(session_dir, file::Defaults()).IgnoreError();
+  };
+
+  std::string xspace_path = file::JoinPath(session_dir, "test_host.xplane.pb");
+  ASSERT_OK(xprof::WriteBinaryProto(xspace_path, CreateTestXSpace()));
+  ASSERT_OK_AND_ASSIGN(SessionSnapshot session_snapshot,
+                       SessionSnapshot::Create({xspace_path}, std::nullopt));
+
+  OpStats op_stats;
+  op_stats.mutable_run_environment()->set_hardware_type(HardwareType::TPU);
+  op_stats.mutable_run_environment()->set_device_type("TPU v5");
+  op_stats.mutable_run_environment()->set_device_core_count(1);
+  auto* perf_env = op_stats.mutable_perf_env();
+  perf_env->set_peak_tera_flops_per_second(100.0);
+  perf_env->set_has_merged_vmem(true);
+  for (int i = 0; i < 7; ++i) {
+    perf_env->add_peak_bws_giga_bytes_per_second(1000.0);
+  }
+  OpMetricsDb* db = op_stats.mutable_device_op_metrics_db();
+  db->set_total_time_ps(2000000);
+  db->set_total_op_time_ps(2000000);
+  db->set_normalized_total_op_time_ps(1000000);
+  OpMetrics* op = db->add_metrics_db();
+  op->set_name("fusion.1");
+  op->set_category("convolution");
+  op->set_occurrences(1);
+  op->set_time_ps(2000000);
+  op->set_self_time_ps(2000000);
+  op->set_normalized_time_ps(1000000);
+  op->set_flops_v2(100000.0);
+  op->set_bytes_accessed(2048);
+  auto* vmem = op->add_memory_accessed_breakdown();
+  vmem->set_memory_space(PerformanceInfo::MemoryAccessed::VMEM);
+  vmem->set_operation_type(OpMetrics::MemoryAccessed::READ);
+  vmem->set_bytes_accessed(2048);
+
+  ASSERT_OK(WriteBinaryProto(session_snapshot, StoredDataType::OP_STATS,
+                             kAllHostsIdentifier, op_stats));
+
+  ToolOptions options_off = {{"apply_time_scale_multiplier", false}};
+  ToolOptions options_on = {{"apply_time_scale_multiplier", true}};
+  ASSERT_OK_AND_ASSIGN(std::string json_off,
+                       ConvertMultiXSpacesToToolData(
+                           session_snapshot, "roofline_model", options_off));
+  ASSERT_OK_AND_ASSIGN(std::string json_on,
+                       ConvertMultiXSpacesToToolData(
+                           session_snapshot, "roofline_model", options_on));
+
+  EXPECT_NE(json_off, json_on);
+  nlohmann::json table_off = nlohmann::json::parse(json_off)[0];
+  nlohmann::json table_on = nlohmann::json::parse(json_on)[0];
+  auto col_idx = [&](const char* id) {
+    for (int i = 0; i < static_cast<int>(table_on["cols"].size()); ++i) {
+      if (table_on["cols"][i]["id"] == id) return i;
+    }
+    return -1;
+  };
+  int vmem_col = col_idx("vmem_read_bw");
+  int eff_col = col_idx("compute_efficiency");
+  ASSERT_GE(vmem_col, 0);
+  ASSERT_GE(eff_col, 0);
+  EXPECT_GT(table_on["rows"][0]["c"][vmem_col]["v"].get<double>(), 0.0);
+  EXPECT_NEAR(table_on["rows"][0]["c"][vmem_col]["v"].get<double>(),
+              2.0 * table_off["rows"][0]["c"][vmem_col]["v"].get<double>(),
+              1e-6);
+  EXPECT_NEAR(table_on["rows"][0]["c"][eff_col]["v"].get<double>(),
+              2.0 * table_off["rows"][0]["c"][eff_col]["v"].get<double>(),
+              1e-6);
 }
 
 }  // namespace

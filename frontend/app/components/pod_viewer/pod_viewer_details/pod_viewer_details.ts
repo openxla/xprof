@@ -1,4 +1,4 @@
-import {Component, OnDestroy, ChangeDetectionStrategy} from '@angular/core';
+import {ChangeDetectionStrategy, Component, inject, OnDestroy} from '@angular/core';
 import {Store} from '@ngrx/store';
 
 import {AllReduceOpInfo, ChannelInfo, PodStatsRecord} from 'org_xprof/frontend/app/common/interfaces/data_table';
@@ -22,6 +22,7 @@ interface DetailInfo {
 export class PodViewerDetails implements OnDestroy {
   /** Handles on-destroy Subject, used to unsubscribe. */
   private readonly destroyed = new ReplaySubject<void>(1);
+  private readonly store = inject(Store);
 
   info?: AllReduceOpInfo|ChannelInfo|PodStatsRecord;
   name = '';
@@ -30,7 +31,7 @@ export class PodViewerDetails implements OnDestroy {
   replicaGroups = '';
   description = '';
 
-  constructor(private readonly store: Store<{}>) {
+  constructor() {
     this.store.select(getActivePodViewerInfoState)
         .pipe(takeUntil(this.destroyed))
         .subscribe((info: AllReduceOpInfo|ChannelInfo|PodStatsRecord|null) => {
@@ -74,8 +75,7 @@ export class PodViewerDetails implements OnDestroy {
     this.updateSizeAndLatency(info);
     this.details.push({
       title: 'Send Delay',
-      value:
-          utils.bytesToMiB(Number(info.sendDelayUs || '0')).toFixed(2) + ' Us',
+      value: Number(info.sendDelayUs || '0').toFixed(2) + ' Us',
     });
     (info.hloNames || []).forEach(hloName => {
       if (hloName) {
@@ -113,9 +113,11 @@ export class PodViewerDetails implements OnDestroy {
   }
 
   update(info: AllReduceOpInfo|ChannelInfo|PodStatsRecord|null) {
+    this.name = '';
     this.details = [];
     this.hloNames = '';
     this.replicaGroups = '';
+    this.description = '';
     if (!info) {
       this.info = undefined;
       return;

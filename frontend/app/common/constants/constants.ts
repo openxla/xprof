@@ -159,6 +159,39 @@ export function filterUiTools(tools: readonly string[]): string[] {
   return tools.filter((tool) => !NON_UI_TOOLS.has(stripToolSuffix(tool)));
 }
 
+/** Mapping from legacy tool tag aliases to canonical tool names. */
+export const TOOL_TAG_ALIASES: ReadonlyMap<string, string> = new Map([
+  ['kernel_utilization', 'utilization_viewer'],
+  ['hlo_op_stats', 'hlo_stats'],
+  ['input_pipeline', 'input_pipeline_analyzer'],
+  ['hlo_op_profile', 'op_profile'],
+  ['tensorflow_stats', 'framework_op_stats'],
+]);
+
+/** Normalizes legacy tool tag aliases to their canonical names. */
+export function normalizeToolTag(tag: string): string {
+  const cleanTag = stripToolSuffix(tag);
+  const canonical = TOOL_TAG_ALIASES.get(cleanTag);
+  if (!canonical) {
+    return tag;
+  }
+  return tag.endsWith('@') ? `${canonical}@` : canonical;
+}
+
+/** Filters non-UI tools, normalizes aliases, and deduplicates tool tags. */
+export function normalizeUiTools(tools: readonly string[]): string[] {
+  const normalizedTools: string[] = [];
+  const seen = new Set<string>();
+  for (const tool of filterUiTools(tools)) {
+    const normalized = normalizeToolTag(tool);
+    if (!seen.has(normalized)) {
+      seen.add(normalized);
+      normalizedTools.push(normalized);
+    }
+  }
+  return normalizedTools;
+}
+
 /** Canonical categories for grouping XProf tools. */
 export enum ToolCategory {
   CORE = 'Core',
@@ -193,6 +226,7 @@ export const TOOL_CATEGORIES: Record<ToolCategory, readonly string[]> = {
     'hlo_op_stats',
     'hlo_stats',
     'framework_op_stats',
+    'tensorflow_stats',
   ],
   [ToolCategory.HARDWARE]: [
     'memory_profile',
@@ -243,7 +277,6 @@ export const OPEN_KERNEL_VIEWER_LABEL = 'Open Kernel Viewer';
 
 /** Button label for opening Kernel Viewer from Op Details. */
 export const KERNEL_VIEWER_BUTTON_LABEL = '> Kernel Viewer';
-
 /** URL query parameters targeting a kernel or zoom window in Kernel Viewer. */
 export const KERNEL_VIEWER_QUERY_PARAMS = [
   'kernel_name',
@@ -257,3 +290,36 @@ export const KERNEL_VIEWER_QUERY_PARAMS = [
 
 /** SessionStorage key storing serialized URL query parameters. */
 export const SESSION_STORAGE_SEARCH_PARAMS_KEY = 'searchParams';
+
+/** Display label and Material icon metadata for an XProf tool. */
+export interface ToolDisplayInfo {
+  readonly label: string;
+  readonly icon: string;
+}
+
+/** Shared display labels and Material icons for canonical XProf tools. */
+export const TOOL_DISPLAY_INFO: ReadonlyMap<string, ToolDisplayInfo> = new Map([
+  ['overview_page', {label: 'Overview Page', icon: 'home'}],
+  ['trace_viewer', {label: 'Trace Viewer', icon: 'view_object_track'}],
+  ['graph_viewer', {label: 'Graph Viewer', icon: 'graph_2'}],
+  ['kernel_viewer', {label: 'Kernel Viewer', icon: 'code_blocks'}],
+  ['op_profile', {label: 'HLO Op Profile', icon: 'bar_chart'}],
+  ['hlo_stats', {label: 'HLO Op Stats', icon: 'query_stats'}],
+  [
+    'input_pipeline_analyzer',
+    {label: 'Input Pipeline Analysis', icon: 'input'},
+  ],
+  ['framework_op_stats', {label: 'Framework Op Stats', icon: 'pie_chart'}],
+  ['kernel_stats', {label: 'Kernel Stats', icon: 'memory'}],
+  ['memory_profile', {label: 'Memory Profile', icon: 'monitoring'}],
+  ['memory_viewer', {label: 'Memory Viewer', icon: 'overview_key'}],
+  ['roofline_model', {label: 'Roofline Model', icon: 'stacked_line_chart'}],
+  ['pod_viewer', {label: 'Pod Viewer', icon: 'hive'}],
+  ['inference_profile', {label: 'Inference Profile', icon: 'avg_pace'}],
+  ['perf_counters', {label: 'Perf Counters', icon: 'av_timer'}],
+  [
+    'utilization_viewer',
+    {label: 'Utilization Viewer', icon: 'bar_chart_4_bars'},
+  ],
+  ['megascale_stats', {label: 'Megascale Viewer', icon: 'monitoring'}],
+]);

@@ -19,7 +19,6 @@ limitations under the License.
 #include <utility>
 #include <vector>
 
-#include "absl/base/macros.h"
 #include "absl/container/btree_map.h"
 #include "absl/log/check.h"
 #include "absl/strings/str_cat.h"
@@ -157,6 +156,9 @@ nlohmann::json TableCell::GetCellValue() const {
 
 nlohmann::json TableCell::GetCellValueImp(const Value* value) const {
   if (value == nullptr || value->IsNull()) {
+    if (value != nullptr && value->GetType() == kNumberTypeCode) {
+      return nlohmann::json(nullptr);
+    }
     return "";
   }
   const char type_code = value->GetType();
@@ -187,7 +189,7 @@ std::string TableCell::GetCellValueStr() const {
 
 std::string TableCell::GetCellValueStrImp(const Value* value) const {
   if (value == nullptr || value->IsNull()) {
-    return "";
+    return HasFormattedValue() ? GetFormattedValue() : "";
   }
   const char type_code = value->GetType();
   if (type_code == kTextTypeCode) {
@@ -240,6 +242,12 @@ TableRow& TableRow::AddBooleanCell(bool value) {
 TableRow& TableRow::AddFormattedNumberCell(double value,
                                            absl::string_view formatted_value) {
   cells_.push_back(std::make_unique<TableCell>(value, formatted_value));
+  return *this;
+}
+
+TableRow& TableRow::AddNullNumberCell(absl::string_view formatted_value) {
+  cells_.push_back(
+      std::make_unique<TableCell>(new NumberValue(), formatted_value));
   return *this;
 }
 

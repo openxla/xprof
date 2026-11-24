@@ -131,6 +131,31 @@ class TestJsonToCsv(unittest.TestCase):
     expected = '"Value"\n""\n'
     self.assertEqual(result, expected)
 
+  def test_formatted_null_values(self):
+    """Test that null values with a formatted field emit the formatted value."""
+    input_data = {
+        "cols": [
+            {"label": "HostStall"},
+            {"label": "RequiredBandwidth"},
+            {"label": "Unformatted"},
+            {"label": "NullFormatted"},
+        ],
+        "rows": [{
+            "c": [
+                {"v": None, "f": "-"},
+                {"v": None, "f": "Infinity"},
+                {"v": None},
+                {"v": None, "f": None},
+            ]
+        }],
+    }
+    result = csv_writer.json_to_csv_string(input_data)
+    expected = (
+        '"HostStall","RequiredBandwidth","Unformatted","NullFormatted"\n'
+        '"-","Infinity","",""\n'
+    )
+    self.assertEqual(result, expected)
+
   def test_empty_list(self):
     """Test that an empty list returns an empty string."""
     self.assertEqual(csv_writer.json_to_csv_string([]), "")

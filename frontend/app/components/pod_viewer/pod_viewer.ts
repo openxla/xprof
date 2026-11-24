@@ -24,13 +24,11 @@ export class PodViewer extends PodViewerCommon implements OnDestroy {
   private readonly dataService: DataServiceV2Interface = inject(
       DATA_SERVICE_INTERFACE_TOKEN,
   );
+  private readonly route = inject(ActivatedRoute);
 
-  constructor(
-      route: ActivatedRoute,
-      override readonly store: Store<{}>,
-  ) {
-    super(store);
-    combineLatest([route.params, route.queryParams])
+  constructor() {
+    super(inject(Store));
+    combineLatest([this.route.params, this.route.queryParams])
         .pipe(takeUntil(this.destroyed))
         .subscribe(([params, queryParams]) => {
           this.update({
@@ -62,6 +60,7 @@ export class PodViewer extends PodViewerCommon implements OnDestroy {
   ngOnDestroy() {
     // Unsubscribes all pending subscriptions.
     setLoadingState(false, this.store);
+    this.clearActivePodViewerInfo();
     this.destroyed.next();
     this.destroyed.complete();
   }

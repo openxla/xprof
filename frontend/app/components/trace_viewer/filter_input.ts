@@ -118,10 +118,7 @@ export class FilterInput implements AfterViewInit, OnChanges {
 
   autoFilterOptions = new BehaviorSubject<FilterOption[]>(FILTER_FIELDS);
   autoFilterFields = new BehaviorSubject<FilterField[]>(FILTER_FIELDS);
-
-  get autoFilterValues() {
-    return new BehaviorSubject<FilterValue[]>(this.autoFilterOptions.value);
-  }
+  readonly autoFilterValues = new BehaviorSubject<FilterValue[]>([]);
 
   get fieldValueOptions(): {[key: string]: string[]} {
     const valueOptions: {[key: string]: string[]} = {};
@@ -147,8 +144,9 @@ export class FilterInput implements AfterViewInit, OnChanges {
     this.updateFilterOptions(input);
   }
 
-  get allOptionsSelected() {
-    return this.autoFilterValues.value.every((option) => option.checked);
+  get allOptionsSelected(): boolean {
+    const options = this.autoFilterValues.value;
+    return options.length > 0 && options.every((option) => option.checked);
   }
 
   get allOptionsLabel() {
@@ -241,6 +239,7 @@ export class FilterInput implements AfterViewInit, OnChanges {
 
   updateFilterOptions(input = '') {
     let currentOptions: FilterOption[] = [];
+    let currentValues: FilterValue[] = [];
     switch (this.filterStep) {
       case 0:
         const filteredNameOptions = this.validFilterFields.filter(
@@ -265,7 +264,7 @@ export class FilterInput implements AfterViewInit, OnChanges {
           if (filterField && this.multiSelectEnabled(filterField)) {
             const fieldKey = filterFieldKey(filterField);
             const options = this.fieldValueOptions[fieldKey] || [];
-            currentOptions = options
+            currentValues = options
               .map((option) => ({value: option, checked: false}))
               .filter((option) =>
                 option.value.includes(this.currentFilterValue),
@@ -281,6 +280,7 @@ export class FilterInput implements AfterViewInit, OnChanges {
         break;
     }
     this.autoFilterOptions.next(currentOptions);
+    this.autoFilterValues.next(currentValues);
   }
 
   updateCurrentFilterStep() {
@@ -375,19 +375,7 @@ export class FilterInput implements AfterViewInit, OnChanges {
   }
 
   onEscape() {
-    switch (this.filterStep) {
-      case 0:
-        this.reset();
-        break;
-      case 1:
-        this.currentFilterOperator = '';
-        break;
-      case 2:
-        this.currentFilterValue = '';
-        break;
-      default:
-        break;
-    }
+    this.reset();
   }
 
   onInputChange() {

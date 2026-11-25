@@ -28,6 +28,7 @@ import unittest
 from unittest import mock
 
 from PIL import Image
+from PIL import ImageDraw
 
 # pylint: disable=g-import-not-at-top
 if __package__ in (None, ""):
@@ -47,11 +48,19 @@ get_default_manifest_path = sxs_diff_engine.get_default_manifest_path
 sxs_main = sxs_diff_engine.main
 DomDiff = sxs_diff_engine.DomDiff
 NetworkDiff = sxs_diff_engine.NetworkDiff
+StyleTokenDiff = sxs_diff_engine.StyleTokenDiff
 SxsDiffEngine = sxs_diff_engine.SxsDiffEngine
 VisualDiff = sxs_diff_engine.VisualDiff
 WaypointDiff = sxs_diff_engine.WaypointDiff
 generate_sxs_html_report = sxs_report_generator.generate_sxs_html_report
 publish_report_artifact = sxs_report_generator.publish_report_artifact
+
+
+def _encode_png(img: Image.Image) -> bytes:
+  """Encodes a PIL Image into in-memory PNG bytes."""
+  buf = io.BytesIO()
+  img.save(buf, format="PNG")
+  return buf.getvalue()
 
 
 def _create_test_image(
@@ -60,9 +69,7 @@ def _create_test_image(
 ) -> bytes:
   """Creates in-memory PNG bytes of a solid color, RGBA when alpha is given."""
   img = Image.new("RGBA" if len(color) == 4 else "RGB", size, color=color)
-  buf = io.BytesIO()
-  img.save(buf, format="PNG")
-  return buf.getvalue()
+  return _encode_png(img)
 
 
 def _evaluate(
@@ -1441,6 +1448,119 @@ class SxsDiffEngineTest(unittest.TestCase):
     self.assertEqual(verdict_over.visual.diff_ratio, 0.002)
     self.assertEqual(verdict_over.verdict, "CHANGED")
 
+  def test_evaluate_waypoint_enforces_absolute_pixel_budget_on_1280x900(self):
+    """Verifies >50px diffs fail on 1280x900 even when ratio stays <=0.1%."""
+    self.assertEqual(sxs_diff_engine.MAX_VISUAL_DIFF_PIXELS, 50)
+    self.assertEqual(sxs_diff_engine.MAX_VISUAL_DIFF_RATIO, 0.001)
+
+    engine = SxsDiffEngine(approved_manifest_path="")
+    base_img = Image.new("RGB", (1280, 900), (255, 255, 255))
+    base_bytes = _encode_png(base_img)
+
+    # 50 differing pixels on 1280x900 (ratio ~0.000043 <= 0.001) -> SAME.
+    at_cap_img = base_img.copy()
+    ImageDraw.Draw(at_cap_img).line([(0, 0), (49, 0)], fill=(0, 0, 0))
+    at_cap_bytes = _encode_png(at_cap_img)
+
+    verdict_at_cap = _evaluate(engine, base_bytes, at_cap_bytes)
+    self.assertEqual(verdict_at_cap.visual.diff_pixels, 50)
+    self.assertLess(
+        verdict_at_cap.visual.diff_ratio, sxs_diff_engine.MAX_VISUAL_DIFF_RATIO
+    )
+    self.assertEqual(verdict_at_cap.verdict, "SAME")
+
+    # Sub-budget (50px) noise must not perturb diff_hash for a DOM-only diff.
+    dom_only = _evaluate(
+        engine, base_bytes, html_a="<div>A</div>", html_b="<div>B</div>"
+    )
+    dom_with_50px = _evaluate(
+        engine,
+        base_bytes,
+        at_cap_bytes,
+        html_a="<div>A</div>",
+        html_b="<div>B</div>",
+    )
+    self.assertEqual(dom_only.diff_hash, dom_with_50px.diff_hash)
+
+    # 51 differing pixels on 1280x900 (ratio ~0.000044 < 0.001) -> CHANGED.
+    over_cap_img = base_img.copy()
+    ImageDraw.Draw(over_cap_img).line([(0, 0), (50, 0)], fill=(0, 0, 0))
+    over_cap_bytes = _encode_png(over_cap_img)
+
+    verdict_over_cap = _evaluate(engine, base_bytes, over_cap_bytes)
+    self.assertEqual(verdict_over_cap.visual.diff_pixels, 51)
+    self.assertLess(
+        verdict_over_cap.visual.diff_ratio,
+        sxs_diff_engine.MAX_VISUAL_DIFF_RATIO,
+    )
+    self.assertEqual(verdict_over_cap.verdict, "CHANGED")
+
+    # Distinct 51px regressions must hash differently so approving one never
+    # covers another, and the HTML report must render the slider and heatmap.
+    shifted_img = base_img.copy()
+    ImageDraw.Draw(shifted_img).line([(0, 10), (50, 10)], fill=(0, 0, 0))
+    verdict_shifted = _evaluate(engine, base_bytes, _encode_png(shifted_img))
+    self.assertEqual(verdict_shifted.visual.diff_pixels, 51)
+    self.assertNotEqual(verdict_over_cap.diff_hash, verdict_shifted.diff_hash)
+
+    report_html = _render_report([verdict_over_cap])
+    self.assertIn('id="view-slider-wp_0"', report_html)
+    self.assertIn('id="view-heatmap-wp_0"', report_html)
+    self.assertNotIn('id="context-sec-wp_0"', report_html)
+
+  def test_mat_chip_1px_border_color_regression_detected_on_1280x900(self):
+    """Verifies a 1px <mat-chip> border shift fails while AA noise passes."""
+    engine = SxsDiffEngine(approved_manifest_path="")
+    # 64x28 <mat-chip> bounding box has perimeter 2*64 + 2*(28-2) = 180 px,
+    # which is 0.0156% of 1280x900 (well below 0.1% ratio, above 50px cap).
+    chip_box = (100, 100, 163, 127)
+    chip_fill = (248, 249, 250)
+    base_border = (116, 119, 117)  # GM3 --mat-sys-outline (#747775)
+
+    base_img = Image.new("RGB", (1280, 900), (255, 255, 255))
+    ImageDraw.Draw(base_img).rectangle(
+        chip_box, fill=chip_fill, outline=base_border, width=1
+    )
+    base_bytes = _encode_png(base_img)
+
+    # Anti-aliasing jitter within _MIN_CHANNEL_DELTA (delta 9 and delta 10)
+    # across all 180 perimeter pixels stays ignored.
+    for delta in (9, 10):
+      aa_border = (
+          base_border[0] + delta,
+          base_border[1] + delta,
+          base_border[2] + delta,
+      )
+      aa_img = base_img.copy()
+      ImageDraw.Draw(aa_img).rectangle(
+          chip_box, fill=chip_fill, outline=aa_border, width=1
+      )
+      with self.subTest(channel_delta=delta):
+        aa_diff = _evaluate(engine, base_bytes, _encode_png(aa_img))
+        self.assertEqual(aa_diff.visual.diff_pixels, 0)
+        self.assertEqual(aa_diff.verdict, "SAME")
+
+    # Minimal above-floor delta (11 > _MIN_CHANNEL_DELTA) and a realistic GM3
+    # outline-variant shift (#c4c7c5, delta 80) both flag CHANGED.
+    for label, cand_border in (
+        ("above_floor_delta_11", (127, 119, 117)),
+        ("gm3_outline_variant", (196, 199, 197)),
+    ):
+      regressed_img = base_img.copy()
+      ImageDraw.Draw(regressed_img).rectangle(
+          chip_box, fill=chip_fill, outline=cand_border, width=1
+      )
+      with self.subTest(case=label):
+        regressed_diff = _evaluate(
+            engine, base_bytes, _encode_png(regressed_img)
+        )
+        self.assertEqual(regressed_diff.visual.diff_pixels, 180)
+        self.assertLess(
+            regressed_diff.visual.diff_ratio,
+            sxs_diff_engine.MAX_VISUAL_DIFF_RATIO,
+        )
+        self.assertEqual(regressed_diff.verdict, "CHANGED")
+
   def test_resolve_scenario_runs_maps_fixture_goto_and_hosts(self):
     """Verifies run and host resolution across logdir layouts."""
 
@@ -1862,6 +1982,284 @@ class SxsDiffEngineTest(unittest.TestCase):
       empty_html = pathlib.Path(empty_path).read_text(encoding="utf-8")
       self.assertIn("NO WAYPOINTS EVALUATED", empty_html)
       self.assertIn("badge badge-fail", empty_html)
+
+  def test_style_tokens_identical_is_same_and_preserves_diff_hash(self):
+    """Verifies identical tokens report SAME and keep existing diff_hash."""
+    engine = SxsDiffEngine(approved_manifest_path="")
+    img = _create_test_image((120, 120, 120))
+    wp_omitted = engine.evaluate_waypoint(
+        journey_name="triage",
+        waypoint_name="00_overview",
+        img_a=img,
+        img_b=img,
+        html_a="<div>A</div>",
+        html_b="<div>A</div>",
+        requests_a=[],
+        requests_b=[],
+    )
+    wp_same = engine.evaluate_waypoint(
+        journey_name="triage",
+        waypoint_name="00_overview",
+        img_a=img,
+        img_b=img,
+        html_a="<div>A</div>",
+        html_b="<div>A</div>",
+        requests_a=[],
+        requests_b=[],
+        style_tokens_a={
+            "--mat-sys-primary": "#0b57d0",
+            "--mat-sys-surface": "#fff",
+            "--mat-sys-empty": "  ",
+        },
+        style_tokens_b={
+            "--mat-sys-surface": " #fff ",
+            "--mat-sys-primary": "#0b57d0",
+        },
+    )
+
+    self.assertEqual(wp_same.verdict, "SAME")
+    self.assertEqual(wp_same.style_tokens, StyleTokenDiff())
+    self.assertEqual(wp_same.diff_hash, wp_omitted.diff_hash)
+    self.assertNotIn("GM3 Style Token Divergence", _render_report([wp_same]))
+
+  def test_style_tokens_hex_shift_marks_changed_and_invalidates_approval(self):
+    """Verifies a single --mat-sys-* hex shift updates diff_hash and verdict."""
+    img = _create_test_image((120, 120, 120))
+    base_tokens = {
+        "--mat-sys-primary": "#0b57d0",
+        "--mat-sys-surface": "#fff",
+    }
+    shifted_tokens = {
+        "--mat-sys-primary": "#1a73e8",
+        "--mat-sys-surface": "#fff",
+    }
+    shifted_again_tokens = {
+        "--mat-sys-primary": "#174ea6",
+        "--mat-sys-surface": "#fff",
+    }
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+      manifest_path = os.path.join(tmpdir, "approved_manifest.json")
+      unapproved_engine = SxsDiffEngine(approved_manifest_path="")
+
+      # Approve a DOM-only diff minted when style tokens matched.
+      prior_wp = unapproved_engine.evaluate_waypoint(
+          journey_name="triage",
+          waypoint_name="00_overview",
+          img_a=img,
+          img_b=img,
+          html_a="<div>A</div>",
+          html_b="<div>B</div>",
+          requests_a=[],
+          requests_b=[],
+          style_tokens_a=base_tokens,
+          style_tokens_b=base_tokens,
+      )
+      approve_waypoint(
+          "triage",
+          "00_overview",
+          prior_wp.diff_hash,
+          manifest_path=manifest_path,
+      )
+
+      # A single --mat-sys-* hex shift changes diff_hash and invalidates the
+      # prior approval even when pixels, DOM, and network stay identical.
+      engine = SxsDiffEngine(approved_manifest_path=manifest_path)
+      shifted_wp = engine.evaluate_waypoint(
+          journey_name="triage",
+          waypoint_name="00_overview",
+          img_a=img,
+          img_b=img,
+          html_a="<div>A</div>",
+          html_b="<div>B</div>",
+          requests_a=[],
+          requests_b=[],
+          style_tokens_a=base_tokens,
+          style_tokens_b=shifted_tokens,
+      )
+      self.assertEqual(shifted_wp.verdict, "CHANGED")
+      self.assertFalse(shifted_wp.is_approved)
+      self.assertTrue(shifted_wp.style_tokens.has_changes)
+      self.assertEqual(
+          shifted_wp.style_tokens.changed,
+          {"--mat-sys-primary": ("#0b57d0", "#1a73e8")},
+      )
+      self.assertNotEqual(shifted_wp.style_tokens.diff_digest, "")
+      self.assertNotEqual(shifted_wp.diff_hash, prior_wp.diff_hash)
+
+      # Approving the shifted diff_hash marks that exact token shift APPROVED,
+      # while a further hex shift invalidates it again.
+      approve_waypoint(
+          "triage",
+          "00_overview",
+          shifted_wp.diff_hash,
+          manifest_path=manifest_path,
+      )
+      approved_engine = SxsDiffEngine(approved_manifest_path=manifest_path)
+      approved_wp = approved_engine.evaluate_waypoint(
+          journey_name="triage",
+          waypoint_name="00_overview",
+          img_a=img,
+          img_b=img,
+          html_a="<div>A</div>",
+          html_b="<div>B</div>",
+          requests_a=[],
+          requests_b=[],
+          style_tokens_a=base_tokens,
+          style_tokens_b=shifted_tokens,
+      )
+      self.assertEqual(approved_wp.verdict, "APPROVED")
+      self.assertTrue(approved_wp.is_approved)
+
+      regressed_wp = approved_engine.evaluate_waypoint(
+          journey_name="triage",
+          waypoint_name="00_overview",
+          img_a=img,
+          img_b=img,
+          html_a="<div>A</div>",
+          html_b="<div>B</div>",
+          requests_a=[],
+          requests_b=[],
+          style_tokens_a=base_tokens,
+          style_tokens_b=shifted_again_tokens,
+      )
+      self.assertEqual(regressed_wp.verdict, "CHANGED")
+      self.assertNotEqual(regressed_wp.diff_hash, shifted_wp.diff_hash)
+
+  def test_style_tokens_added_and_removed_detected_deterministically(self):
+    """Verifies added and removed tokens produce deterministic diffs/hashes."""
+    engine = SxsDiffEngine(approved_manifest_path="")
+    img = _create_test_image((120, 120, 120))
+    wp_first = engine.evaluate_waypoint(
+        journey_name="triage",
+        waypoint_name="00_overview",
+        img_a=img,
+        img_b=img,
+        html_a="<div>A</div>",
+        html_b="<div>A</div>",
+        requests_a=[],
+        requests_b=[],
+        style_tokens_a={
+            "--mat-sys-outline": "#747775",
+            "--mat-sys-surface": "#fff",
+        },
+        style_tokens_b={
+            "--mat-sys-surface": "#fff",
+            "--mat-sys-outline": "",
+            "--mat-sys-tertiary": "#146c2e",
+        },
+    )
+    wp_repeat = engine.evaluate_waypoint(
+        journey_name="triage",
+        waypoint_name="00_overview",
+        img_a=img,
+        img_b=img,
+        html_a="<div>A</div>",
+        html_b="<div>A</div>",
+        requests_a=[],
+        requests_b=[],
+        style_tokens_a={
+            "--mat-sys-surface": "#fff",
+            "--mat-sys-outline": "#747775",
+        },
+        style_tokens_b={
+            "--mat-sys-tertiary": "#146c2e",
+            "--mat-sys-surface": "#fff",
+        },
+    )
+
+    self.assertEqual(wp_first.verdict, "CHANGED")
+    self.assertEqual(
+        wp_first.style_tokens.added, {"--mat-sys-tertiary": "#146c2e"}
+    )
+    self.assertEqual(
+        wp_first.style_tokens.removed, {"--mat-sys-outline": "#747775"}
+    )
+    self.assertEqual(wp_first.style_tokens.changed, {})
+    self.assertEqual(wp_first.diff_hash, wp_repeat.diff_hash)
+    self.assertEqual(
+        wp_first.style_tokens.diff_digest, wp_repeat.style_tokens.diff_digest
+    )
+
+  def test_sxs_report_renders_style_token_diff_table_and_escapes_html(self):
+    """Verifies changed, added, and removed tokens render safely in HTML."""
+    engine = SxsDiffEngine(approved_manifest_path="")
+    img = _create_test_image((120, 120, 120))
+    wp = engine.evaluate_waypoint(
+        journey_name="triage",
+        waypoint_name="00_overview",
+        img_a=img,
+        img_b=img,
+        html_a="<div>Same</div>",
+        html_b="<div>Same</div>",
+        requests_a=[],
+        requests_b=[],
+        style_tokens_a={
+            "--mat-sys-primary": "#0b57d0",
+            "--mat-sys-outline": "#747775",
+            "--mat-sys-plain-font": "Roboto, sans-serif",
+            "--mat-sys-scrim": "rgba(0, 0, 0, 0.32)",
+            "--mat-sys-accent": "rgb(11 87 208 / 50%)",
+        },
+        style_tokens_b={
+            "--mat-sys-primary": "#1a73e8",
+            "--mat-sys-plain-font": "<script>alert(1)</script>",
+            "--mat-sys-scrim": "rgba(0, 0, 0, 0.5); background: url(x)",
+            "--mat-sys-accent": "rgb(26, 115, 232)",
+            "--mat-sys-tertiary": "#146c2e",
+        },
+    )
+    rendered = _render_report([wp])
+
+    self.assertIn(
+        "GM3 Style Token Divergence (4 changed, 1 added, 1 removed)", rendered
+    )
+    self.assertIn("<code>--mat-sys-primary</code>", rendered)
+    self.assertIn(
+        '<span class="token-swatch" style="background-color: #0b57d0;"></span>'
+        "<code>#0b57d0</code>",
+        rendered,
+    )
+    self.assertIn(
+        '<span class="token-swatch" style="background-color: #1a73e8;"></span>'
+        "<code>#1a73e8</code>",
+        rendered,
+    )
+    self.assertIn(
+        '<span class="token-swatch"'
+        ' style="background-color: rgba(0, 0, 0, 0.32);"></span>'
+        "<code>rgba(0, 0, 0, 0.32)</code>",
+        rendered,
+    )
+    self.assertIn(
+        '<span class="token-swatch"'
+        ' style="background-color: rgb(11 87 208 / 50%);"></span>'
+        "<code>rgb(11 87 208 / 50%)</code>",
+        rendered,
+    )
+    self.assertIn(
+        '<span class="token-swatch"'
+        ' style="background-color: rgb(26, 115, 232);"></span>'
+        "<code>rgb(26, 115, 232)</code>",
+        rendered,
+    )
+    # Malformed or injectable CSS color strings must never receive a swatch.
+    self.assertIn(
+        "<td><code>rgba(0, 0, 0, 0.5); background: url(x)</code></td>",
+        rendered,
+    )
+    self.assertIn("<code>--mat-sys-tertiary</code>", rendered)
+    self.assertIn("<code>--mat-sys-outline</code>", rendered)
+    self.assertIn("&lt;script&gt;alert(1)&lt;/script&gt;", rendered)
+    self.assertNotIn("<script>alert(1)</script>", rendered)
+    self.assertIn(
+        "Rendered Pages (style tokens changed; pixels within noise budget)",
+        rendered,
+    )
+    self.assertIn(
+        "visual, DOM, style token, or network deltas",
+        rendered,
+    )
 
 
 if __name__ == "__main__":

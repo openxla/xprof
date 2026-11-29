@@ -16,6 +16,7 @@ import {Store} from '@ngrx/store';
 import {
   DEFAULT_HOST,
   filterUiTools,
+  getToolBadge,
   HLO_TOOLS,
   KERNEL_VIEWER_QUERY_PARAMS,
   KERNEL_VIEWER_TOOL_NAME,
@@ -699,6 +700,10 @@ export class SideNav implements OnInit, OnDestroy {
       ['utilization_viewer', 'Utilization Viewer'],
     ]);
     return toolsDisplayMap.get(tagName) || tagName;
+  }
+
+  getToolBadge(tag: string): string {
+    return getToolBadge(tag);
   }
 
   async getToolsForSelectedRun() {

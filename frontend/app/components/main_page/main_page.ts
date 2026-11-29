@@ -13,6 +13,7 @@ import {
   ALL_HOSTS,
   CANONICAL_CATEGORY_ORDER,
   filterUiTools,
+  getToolBadge,
   KERNEL_VIEWER_QUERY_PARAMS,
   stripToolSuffix,
   TOOL_CATEGORIES,
@@ -277,6 +278,10 @@ export class MainPage implements OnDestroy {
   getToolLabel(tag: string): string {
     const cleanTag = stripToolSuffix(tag);
     return this.toolsDisplayMap.get(cleanTag) || cleanTag;
+  }
+
+  getToolBadge(tag: string): string {
+    return getToolBadge(tag);
   }
 
   getToolQueryParams(tag: string): Params {

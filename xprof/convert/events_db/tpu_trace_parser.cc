@@ -20,6 +20,7 @@ limitations under the License.
 
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
+#include "absl/strings/match.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
 #include "xla/tsl/platform/statusor.h"
@@ -221,6 +222,21 @@ void PopulateSparseCoreEventRecord(
   }
 }
 
+// Returns true for the lines of SparseCore LLO bundle timelines: the
+// per-bundle "SparseCore SCS/TEC <n> Bundles" lines and the per-processor
+// "SparseCore SCS/TEC <n> Pallas Primitives" lines that merge their bundles.
+bool IsSparseCoreLloTimelineLine(const tsl::profiler::XLineVisitor& line) {
+  if (line.Id() >= TpuComponent::kSparseCoreScsLlo &&
+      line.Id() <= TpuComponent::kSparseCoreTecLloLast) {
+    return true;
+  }
+  const absl::string_view name = line.Name();
+  return absl::StartsWith(name, "SparseCore ") &&
+         (absl::EndsWith(name, " Bundles") ||
+          absl::EndsWith(name, " Pallas Primitives") ||
+          absl::EndsWith(name, " Instructions"));
+}
+
 absl::StatusOr<ParseStatus> ParseTpuSparseCoreTrace(
     const tensorflow::profiler::XPlane& device_trace,
     const FieldIndices& indices, RecordConsumerRef consumer) {
@@ -235,6 +251,9 @@ absl::StatusOr<ParseStatus> ParseTpuSparseCoreTrace(
   ParentEventTracker parent_tracker(kRecordBufferCapacity);
   for (const tensorflow::profiler::XLine& line : device_trace.lines()) {
     const tsl::profiler::XLineVisitor line_visitor(&plane, &line);
+    // The per-bundle LLO lines and the lines derived from them are not part of
+    // the events table.
+    if (IsSparseCoreLloTimelineLine(line_visitor)) continue;
     // XEventContextTracker only moves forward in time, and the ops line and
     // each TEC line start over from the beginning, so each line needs its own.
     tsl::profiler::XEventContextTracker step_context(&plane, step_line);

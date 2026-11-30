@@ -1114,6 +1114,24 @@ class InvariantsTest(unittest.TestCase):
       self.assertTrue((empty_staged / "gpu-training").is_dir())
       self.assertFalse((empty_staged / "multi-host").exists())
 
+  def test_write_kernel_viewer_trace_creates_compact_fixture(self) -> None:
+    """Verifies write_kernel_viewer_trace writes a compact TPU XSpace trace."""
+    xspace_cls, _ = ui_helpers._build_xspace_parser()
+    with tempfile.TemporaryDirectory() as tmp:
+      kernel_trace = pathlib.Path(tmp) / "kernel-viewer" / "node-0.xplane.pb"
+      ui_helpers.write_kernel_viewer_trace(kernel_trace)
+      # Calling again when the parent directory already exists must succeed.
+      ui_helpers.write_kernel_viewer_trace(kernel_trace)
+      raw_bytes = kernel_trace.read_bytes()
+      self.assertGreater(len(raw_bytes), 0)
+      self.assertLess(len(raw_bytes), 32 * 1024)
+
+      kernel_space = xspace_cls.FromString(raw_bytes)
+      kernel_planes = {plane.name: plane for plane in kernel_space.planes}
+      self.assertTrue(
+          {"/host:CPU", "/device:TPU:0"}.issubset(kernel_planes)
+      )
+
 
 _LogEntry = tuple[str, Any, tuple[Any, ...], dict[str, Any]]
 

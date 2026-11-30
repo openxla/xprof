@@ -20,7 +20,6 @@
 #include "absl/container/flat_hash_set.h"
 #include "absl/functional/any_invocable.h"
 #include "absl/functional/function_ref.h"
-#include "absl/numeric/bits.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
 #include "absl/types/span.h"
@@ -32,6 +31,7 @@
 #include "frontend/app/components/trace_viewer_v2/color/counter_colors.h"
 #include "frontend/app/components/trace_viewer_v2/event_data.h"
 #include "frontend/app/components/trace_viewer_v2/timeline/constants.h"
+#include "frontend/app/components/trace_viewer_v2/timeline/packed_timeline_storage.h"
 #include "frontend/app/components/trace_viewer_v2/timeline/time_range.h"
 #include "frontend/app/components/trace_viewer_v2/timeline/timeline_hlo_dependencies.h"
 #include "frontend/app/components/trace_viewer_v2/timeline/track_order.h"
@@ -339,151 +339,6 @@ struct FlowLine {
 
   uint32_t color = traceviewer::kBlackColor;
   tsl::profiler::ContextType category = tsl::profiler::ContextType::kGeneric;
-};
-
-// Group IDs of flame-chart entries, stored as sorted, disjoint, half-open
-// runs of entry indices that share one group ID. An entry index outside
-// every run has no group ID.
-class GroupIdRuns {
- public:
-  struct Run {
-    uint32_t begin = 0;  // First entry index of the run.
-    uint32_t end = 0;    // One past the last entry index of the run.
-    int64_t group_id = 0;
-    friend bool operator==(const Run& a, const Run& b) {
-      return a.begin == b.begin && a.end == b.end && a.group_id == b.group_id;
-    }
-    friend bool operator!=(const Run& a, const Run& b) { return !(a == b); }
-  };
-
-  // Records `group_id` for entry `index`. Indices must strictly increase
-  // across calls; gaps mean "no group ID".
-  void Append(size_t index, int64_t group_id) {
-    if (index >= std::numeric_limits<uint32_t>::max()) {
-      return;
-    }
-    AppendRange(index, index + 1, group_id);
-  }
-
-  // Records `group_id` for the half-open entry range `[begin, end)`. Ranges
-  // must be non-empty (`begin < end`), fit within `uint32_t` indices
-  // (`end <= UINT32_MAX`), and start at or after the end of the previous run.
-  void AppendRange(size_t begin, size_t end, int64_t group_id) {
-    if (begin >= end || end > std::numeric_limits<uint32_t>::max() ||
-        (!runs_.empty() && begin < runs_.back().end)) {
-      return;
-    }
-    const uint32_t b = static_cast<uint32_t>(begin);
-    const uint32_t e = static_cast<uint32_t>(end);
-    if (!runs_.empty() && runs_.back().end == b &&
-        runs_.back().group_id == group_id) {
-      runs_.back().end = e;
-      return;
-    }
-    runs_.push_back({.begin = b, .end = e, .group_id = group_id});
-  }
-
-  // Returns the group ID of entry `index`, or nullopt if it has none.
-  std::optional<int64_t> Find(size_t index) const {
-    const auto it = std::upper_bound(
-        runs_.begin(), runs_.end(), index,
-        [](size_t i, const Run& run) { return i < run.begin; });
-    if (it == runs_.begin()) {
-      return std::nullopt;
-    }
-    const auto prev_it = std::prev(it);
-    if (index >= prev_it->end) {
-      return std::nullopt;
-    }
-    return prev_it->group_id;
-  }
-
-  // Truncates all entries at or after `start_index` in-place.
-  void TruncateFrom(size_t start_index) {
-    if (start_index >= std::numeric_limits<uint32_t>::max()) {
-      return;
-    }
-    const uint32_t cut = static_cast<uint32_t>(start_index);
-    while (!runs_.empty() && runs_.back().begin >= cut) {
-      runs_.pop_back();
-    }
-    if (!runs_.empty() && runs_.back().end > cut) {
-      runs_.back().end = cut;
-    }
-  }
-
-  bool empty() const { return runs_.empty(); }
-  void clear() { runs_.clear(); }
-  void release() { std::vector<Run>().swap(runs_); }
-  size_t AllocatedBytes() const { return runs_.capacity() * sizeof(Run); }
-  absl::Span<const Run> runs() const { return runs_; }
-  friend bool operator==(const GroupIdRuns& a, const GroupIdRuns& b) {
-    return a.runs_ == b.runs_;
-  }
-  friend bool operator!=(const GroupIdRuns& a, const GroupIdRuns& b) {
-    return !(a == b);
-  }
-
- private:
-  std::vector<Run> runs_;
-};
-static_assert(sizeof(GroupIdRuns::Run) == 16);
-
-// Compact bitset of non-negative event indices used for search match
-// highlighting and multi-event selection without per-entry heap allocations.
-class EntryBitset {
- public:
-  void reserve(size_t max_entries) {
-    const size_t needed_words = (max_entries + 63) >> 6;
-    words_.reserve(needed_words);
-  }
-
-  void insert(int index) {
-    if (index < 0) return;
-    const size_t word_idx = static_cast<size_t>(index) >> 6;
-    const uint64_t mask = uint64_t{1} << (static_cast<size_t>(index) & 63);
-    if (word_idx >= words_.size()) {
-      words_.resize(word_idx + 1, 0);
-    }
-    if ((words_[word_idx] & mask) == 0) {
-      words_[word_idx] |= mask;
-      ++size_;
-    }
-  }
-
-  bool contains(int index) const {
-    if (index < 0) return false;
-    const size_t word_idx = static_cast<size_t>(index) >> 6;
-    if (word_idx >= words_.size()) return false;
-    const uint64_t mask = uint64_t{1} << (static_cast<size_t>(index) & 63);
-    return (words_[word_idx] & mask) != 0;
-  }
-
-  template <typename Fn>
-  void ForEachSetBit(Fn&& fn) const {
-    if (size_ == 0) return;
-    for (size_t word_idx = 0; word_idx < words_.size(); ++word_idx) {
-      uint64_t word = words_[word_idx];
-      while (word != 0) {
-        const int bit = absl::countr_zero(word);
-        const int index = static_cast<int>((word_idx << 6) + bit);
-        fn(index);
-        word &= (word - 1);
-      }
-    }
-  }
-
-  void clear() {
-    words_.clear();
-    size_ = 0;
-  }
-
-  bool empty() const { return size_ == 0; }
-  size_t size() const { return size_; }
-
- private:
-  std::vector<uint64_t> words_;
-  size_t size_ = 0;
 };
 
 // Holds all the data required to render a flame chart and counter lines,

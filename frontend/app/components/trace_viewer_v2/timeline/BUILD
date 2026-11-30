@@ -89,6 +89,30 @@ cc_test(
 )
 
 wasm_cc_library(
+    name = "packed_timeline_storage",
+    srcs = ["packed_timeline_storage.cc"],
+    hdrs = ["packed_timeline_storage.h"],
+    deps = [
+        "@com_google_absl//absl/algorithm:container",
+        "@com_google_absl//absl/base:core_headers",
+        "@com_google_absl//absl/log:check",
+        "@com_google_absl//absl/numeric:bits",
+        "@com_google_absl//absl/types:span",
+        "@org_xprof//frontend/app/components/trace_viewer_v2/trace_helper:trace_event",
+    ],
+)
+
+cc_test(
+    name = "packed_timeline_storage_test",
+    srcs = ["packed_timeline_storage_test.cc"],
+    deps = [
+        ":packed_timeline_storage",
+        "@com_google_absl//absl/types:span",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
+wasm_cc_library(
     name = "timeline",
     srcs = [
         "timeline.cc",
@@ -104,6 +128,7 @@ wasm_cc_library(
         ":constants",
         ":draw_helpers",
         ":motion",
+        ":packed_timeline_storage",
         ":time_range",
         ":track_order",
         "@com_google_absl//absl/algorithm:container",
@@ -115,7 +140,6 @@ wasm_cc_library(
         "@com_google_absl//absl/functional:function_ref",
         "@com_google_absl//absl/hash",
         "@com_google_absl//absl/log",
-        "@com_google_absl//absl/numeric:bits",
         "@com_google_absl//absl/strings",
         "@com_google_absl//absl/strings:str_format",
         "@com_google_absl//absl/types:span",
@@ -144,6 +168,7 @@ cc_test(
     deps = [
         ":constants",
         ":draw_helpers",
+        ":packed_timeline_storage",
         ":time_range",
         ":timeline",
         "@com_github_nlohmann_json//:json",

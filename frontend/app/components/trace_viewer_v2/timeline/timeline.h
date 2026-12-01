@@ -15,6 +15,7 @@
 #include <utility>
 #include <vector>
 
+#include "absl/base/attributes.h"
 #include "absl/base/nullability.h"
 #include "absl/container/flat_hash_map.h"
 #include "absl/container/flat_hash_set.h"
@@ -31,7 +32,7 @@
 #include "frontend/app/components/trace_viewer_v2/color/counter_colors.h"
 #include "frontend/app/components/trace_viewer_v2/event_data.h"
 #include "frontend/app/components/trace_viewer_v2/timeline/constants.h"
-#include "frontend/app/components/trace_viewer_v2/timeline/packed_timeline_storage.h"
+#include "frontend/app/components/trace_viewer_v2/timeline/packed_timeline_storage.h"  // IWYU pragma: export
 #include "frontend/app/components/trace_viewer_v2/timeline/time_range.h"
 #include "frontend/app/components/trace_viewer_v2/timeline/timeline_hlo_dependencies.h"
 #include "frontend/app/components/trace_viewer_v2/timeline/track_order.h"
@@ -171,6 +172,10 @@ struct Group {
 
   ProcessId pid = 0;
   ThreadId tid = 0;
+
+  std::vector<uint32_t> local_name_ids;
+  size_t name_offset = 0;
+  bool wide_name_ids = false;
 };
 
 // Maximum cumulative flame-chart level count supported by `uint16_t`
@@ -341,10 +346,110 @@ struct FlowLine {
   tsl::profiler::ContextType category = tsl::profiler::ContextType::kGeneric;
 };
 
+// Zero-allocation read-only view over the event indices belonging to a single
+// timeline level, unifying contiguous level-major `[start_idx, end_idx)` ranges
+// and legacy `level_event_indices` spans behind one interface.
+// On legacy `level_event_indices` layouts, this view holds a non-owning span
+// into the owning `FlameChartTimelineData` and must not outlive it or any
+// reallocation of `level_event_indices`.
+class LevelEventsView {
+ public:
+  LevelEventsView() = default;
+  LevelEventsView(size_t start_idx, size_t end_idx)
+      : start_idx_(start_idx),
+        size_(end_idx > start_idx ? (end_idx - start_idx) : 0),
+        contiguous_(true) {}
+  explicit LevelEventsView(absl::Span<const int> indices)
+      : indices_(indices), size_(indices.size()), contiguous_(false) {}
+
+  size_t size() const { return size_; }
+  bool empty() const { return size_ == 0; }
+  bool is_contiguous() const { return contiguous_; }
+  size_t start_index() const { return start_idx_; }
+  absl::Span<const int> raw_span() const { return indices_; }
+
+  int operator[](size_t pos) const {
+    return contiguous_ ? static_cast<int>(start_idx_ + pos) : indices_[pos];
+  }
+
+  LevelEventsView Subrange(
+      size_t offset, size_t count = std::numeric_limits<size_t>::max()) const {
+    if (offset >= size_) {
+      return LevelEventsView();
+    }
+    const size_t clamped = std::min(count, size_ - offset);
+    if (contiguous_) {
+      return LevelEventsView(start_idx_ + offset,
+                             start_idx_ + offset + clamped);
+    }
+    return LevelEventsView(indices_.subspan(offset, clamped));
+  }
+
+  // Returns the first offset `i` in `[0, size()]` where `pred((*this)[i])` is
+  // false, assuming `pred` partitions `[0, size())` into true followed by
+  // false.
+  template <typename Pred>
+  size_t PartitionPoint(Pred&& pred) const {
+    size_t first = 0;
+    size_t count = size_;
+    while (count > 0) {
+      const size_t step = count >> 1;
+      const size_t mid = first + step;
+      if (pred((*this)[mid])) {
+        first = mid + 1;
+        count -= step + 1;
+      } else {
+        count = step;
+      }
+    }
+    return first;
+  }
+
+ private:
+  absl::Span<const int> indices_;
+  size_t start_idx_ = 0;
+  size_t size_ = 0;
+  bool contiguous_ = true;
+};
+
 // Holds all the data required to render a flame chart and counter lines,
 // including event timing, grouping information, and mappings between levels
 // and events.
 struct FlameChartTimelineData {
+  struct FlowLineRange {
+    uint32_t begin = 0;
+    uint32_t end = 0;
+    friend bool operator==(const FlowLineRange& a, const FlowLineRange& b) {
+      return a.begin == b.begin && a.end == b.end;
+    }
+    friend bool operator!=(const FlowLineRange& a, const FlowLineRange& b) {
+      return !(a == b);
+    }
+  };
+
+  // Compact per-track rule for read-time HLO op and HLO module derivation on
+  // the protobuf ingestion path, avoiding dense or per-event RLE HLO storage.
+  struct HloTrackRule {
+    size_t begin_entry = 0;
+    size_t end_entry = 0;
+    uint32_t default_module_index = 0;
+    uint32_t module_intervals_index = std::numeric_limits<uint32_t>::max();
+    uint32_t op_intervals_index = std::numeric_limits<uint32_t>::max();
+    bool is_xla_ops = false;
+    bool use_module_intervals = false;
+    bool use_op_intervals = false;
+  };
+
+  // Per-level picosecond bounds and event count populated at pack time.
+  struct LevelStats {
+    uint64_t min_start_ps = std::numeric_limits<uint64_t>::max();
+    uint64_t max_end_ps = 0;
+    uint64_t max_dur_ps = 0;
+    uint32_t count = 0;
+    bool non_overlapping = false;
+  };
+  static_assert(sizeof(LevelStats) == 32);
+
   // Global cumulative flame chart row index across all process, counter,
   // thread, and async tracks. Capped at 65,534; events at level < 0 or
   // level >= std::numeric_limits<uint16_t>::max() (65,535) are dropped.
@@ -352,22 +457,32 @@ struct FlameChartTimelineData {
   std::vector<Microseconds> entry_total_times;
   std::vector<Microseconds> entry_self_times;
   std::vector<Microseconds> entry_start_times;
+  std::vector<uint32_t> entry_name_indices;
+  SparseUidColumn non_zero_uids_by_event_index;
+  std::vector<uint32_t> entry_hlo_module_indices;
+  std::vector<uint32_t> entry_hlo_op_indices;
   std::vector<std::string> entry_names;
   std::vector<EventId> entry_event_ids;
-  std::vector<absl::flat_hash_map<std::string, std::string>> entry_args;
   std::vector<Group> groups;
   std::vector<int> level_event_indices;
   std::vector<size_t> level_offsets;
   std::vector<FlowLine> flow_lines;
   // Map from event_id to list of flow ids that connect to this event.
   absl::flat_hash_map<EventId, std::vector<std::string>> flow_ids_by_event_id;
+  // Map from event index to flow id that connects to this event.
+  absl::flat_hash_map<int, uint64_t> flow_ids_by_event_index;
   // Map from flow_id to list of flow lines that belong to this flow.
   absl::flat_hash_map<std::string, std::vector<FlowLine>> flow_lines_by_flow_id;
+  // Contiguous [begin, end) slices into `flow_lines` keyed by numeric flow_id
+  // on the protobuf ingestion path, avoiding duplicate FlowLine copies and
+  // heap-allocated string keys.
+  absl::flat_hash_map<uint64_t, FlowLineRange> flow_line_ranges_by_flow_id;
   // A map from group index to counter data.
   // We use group index instead of PID as the key because a process (PID) can
   // have multiple counter tracks associated with it. The group index uniquely
   // identifies each track within the `groups` vector.
   std::map<int, CounterData> counter_data_by_group_index;
+  // Legacy metadata columns populated by the JSON/legacy DataProvider path.
   static constexpr uint8_t kEntryArgHasUid = 1 << 0;
   static constexpr uint8_t kEntryArgHasGroupId = 1 << 1;
   static constexpr uint8_t kEntryArgHloOpFromName = 1 << 2;
@@ -379,32 +494,364 @@ struct FlameChartTimelineData {
   std::vector<uint8_t> entry_arg_flags;
   std::vector<uint32_t> entry_hlo_module_ids;
   std::vector<std::string> hlo_module_names;
+  std::vector<std::string> interned_string_pool;
+  std::vector<std::string> hlo_module_table;
+  std::vector<std::string> hlo_op_table;
   GroupIdRuns sparse_entry_group_ids;
+  IndexRuns sparse_entry_hlo_module_indices;
+  IndexRuns sparse_entry_hlo_op_indices;
+  std::vector<std::vector<ModuleInterval>> hlo_module_intervals;
+  std::vector<std::vector<ModuleInterval>> hlo_op_intervals;
+  std::vector<HloTrackRule> hlo_track_rules;
+  SparseSelfTimes sparse_self_times;
   absl::flat_hash_map<size_t, absl::flat_hash_map<std::string, std::string>>
       sparse_entry_args;
+  uint32_t dropped_level_cap_events = 0;
+  uint64_t time_origin_ps = 0;
+  PackedUint48Column packed_start_ps_;
+  EscapeCodedPsColumn packed_total_ps_;
+  PagedPodArray<uint16_t> compact_name_u16_;
+  PagedPodArray<uint32_t> compact_name_u32_;
+  std::vector<int32_t> level_to_group_index;
+  std::vector<LevelStats> level_stats;
+  bool all_levels_start_sorted = true;
 
-  // Returns a pointer to the group containing the given level, or nullptr if
-  // the level falls outside all group intervals.
-  const Group* FindGroupForLevel(int level) const {
-    if (level < 0 || groups.empty()) {
-      return nullptr;
-    }
-    auto it = std::upper_bound(
-        groups.begin(), groups.end(), level,
-        [](int lvl, const Group& g) { return lvl < g.start_level; });
-    if (it == groups.begin()) {
-      return nullptr;
-    }
-    const auto& grp = *std::prev(it);
-    if (grp.level_count > 0 && level >= grp.start_level + grp.level_count) {
-      return nullptr;
-    }
-    return &grp;
+  // Reserves capacity for legacy dense columns only (use ReservePacked() for
+  // packed level-major columns).
+  void Reserve(size_t n) {
+    ForEachEntryColumn([n](auto& col) { col.reserve(n); });
   }
+
+  void ReservePacked(size_t n) {
+    packed_start_ps_.Reserve(n);
+    packed_total_ps_.Reserve(n);
+    compact_name_u16_.reserve(n);
+  }
+
+  size_t total_events() const {
+    if (!packed_start_ps_.empty()) {
+      return packed_start_ps_.size();
+    }
+    if (!entry_start_times.empty()) {
+      return entry_start_times.size();
+    }
+    if (!entry_levels.empty()) {
+      return entry_levels.size();
+    }
+    return 0;
+  }
+
+  // Returns the number of events that have both start and total timing values
+  // across the active packed or legacy columns.
+  size_t TimedEventCount() const {
+    if (!packed_start_ps_.empty()) {
+      return std::min(packed_start_ps_.size(), packed_total_ps_.size());
+    }
+    return std::min(entry_start_times.size(), entry_total_times.size());
+  }
+
+  bool HasContiguousLevelOrder() const {
+    return level_event_indices.empty() && !level_offsets.empty() &&
+           level_offsets.back() == total_events();
+  }
+
+  // Returns true if any packed columnar storage array is populated.
+  bool HasPackedColumns() const {
+    return !packed_start_ps_.empty() || !packed_total_ps_.empty() ||
+           !compact_name_u16_.empty() || !compact_name_u32_.empty();
+  }
+
+  uint16_t EntryLevel(size_t index) const {
+    if (index < entry_levels.size()) {
+      return entry_levels[index];
+    }
+    if (!level_event_indices.empty() || level_offsets.empty() ||
+        index >= level_offsets.back()) {
+      return 0;
+    }
+    const std::vector<size_t>::const_iterator it =
+        std::upper_bound(level_offsets.begin(), level_offsets.end(), index);
+    if (it == level_offsets.begin()) {
+      return 0;
+    }
+    return static_cast<uint16_t>(std::distance(level_offsets.begin(), it) - 1);
+  }
+
+  // Returns the level index of entry `index`, or -1 when level metadata is
+  // unavailable or `index` is out of range.
+  int GetEntryLevelSafe(size_t index) const {
+    if (index < entry_levels.size()) {
+      return entry_levels[index];
+    }
+    if (HasContiguousLevelOrder() && index < level_offsets.back()) {
+      return EntryLevel(index);
+    }
+    return -1;
+  }
+
+  uint64_t EntryStartPs(size_t index) const {
+    if (index < packed_start_ps_.size()) {
+      return time_origin_ps + packed_start_ps_.Get(index);
+    }
+    if (index < entry_start_times.size()) {
+      const double t = entry_start_times[index];
+      return t >= 0.0 ? static_cast<uint64_t>(std::llround(t * 1e6)) : 0;
+    }
+    return 0;
+  }
+
+  Microseconds EntryStartUs(size_t index) const {
+    if (index < packed_start_ps_.size()) {
+      return static_cast<double>(EntryStartPs(index)) / 1e6;
+    }
+    if (index < entry_start_times.size()) {
+      return entry_start_times[index];
+    }
+    return 0.0;
+  }
+
+  uint64_t EntryTotalPs(size_t index) const {
+    if (index < packed_total_ps_.size()) {
+      return packed_total_ps_.Get(index);
+    }
+    if (index < entry_total_times.size()) {
+      const double d = entry_total_times[index];
+      return d >= 0.0 ? static_cast<uint64_t>(std::llround(d * 1e6)) : 0;
+    }
+    return 0;
+  }
+
+  Microseconds EntryTotalUs(size_t index) const {
+    if (index < packed_total_ps_.size()) {
+      return static_cast<double>(packed_total_ps_.Get(index)) / 1e6;
+    }
+    if (index < entry_total_times.size()) {
+      return entry_total_times[index];
+    }
+    return 0.0;
+  }
+
+  uint32_t EntryNameId(const Group& group, size_t index) const {
+    if (index < entry_name_indices.size()) {
+      return entry_name_indices[index];
+    }
+    const size_t group_start_event =
+        (group.start_level >= 0 &&
+         static_cast<size_t>(group.start_level) < level_offsets.size())
+            ? level_offsets[static_cast<size_t>(group.start_level)]
+            : 0;
+    if (index < group_start_event) {
+      return 0;
+    }
+    if (group.start_level >= 0 && group.level_count > 0) {
+      const size_t end_level = static_cast<size_t>(group.start_level) +
+                               static_cast<size_t>(group.level_count);
+      if (end_level < level_offsets.size() &&
+          index >= level_offsets[end_level]) {
+        return 0;
+      }
+    }
+    const size_t rel_idx = index - group_start_event;
+    if (group.wide_name_ids) {
+      const size_t pos = group.name_offset + rel_idx;
+      if (pos < compact_name_u32_.size()) {
+        return compact_name_u32_[pos];
+      }
+    } else {
+      const size_t pos = group.name_offset + rel_idx;
+      if (pos < compact_name_u16_.size()) {
+        const uint16_t local_id = compact_name_u16_[pos];
+        if (group.local_name_ids.empty()) {
+          return local_id;
+        }
+        if (local_id < group.local_name_ids.size()) {
+          return group.local_name_ids[local_id];
+        }
+        return 0;
+      }
+    }
+    return 0;
+  }
+
+  uint32_t EntryNameId(size_t index) const {
+    if (index < entry_name_indices.size()) {
+      return entry_name_indices[index];
+    }
+    const bool has_valid_level =
+        index < entry_levels.size() ||
+        (level_event_indices.empty() && !level_offsets.empty() &&
+         index < level_offsets.back());
+    if (has_valid_level) {
+      const Group* const grp = FindGroupForLevel(EntryLevel(index));
+      if (grp != nullptr) {
+        return EntryNameId(*grp, index);
+      }
+    }
+    if (groups.empty() && index < compact_name_u32_.size()) {
+      return compact_name_u32_[index];
+    }
+    return 0;
+  }
+
+  // Returns the name of entry `index` within `group`, avoiding an O(log L)
+  // level binary search on packed traces when the enclosing group is known.
+  absl::string_view GetEntryName(const Group& group, size_t index) const {
+    if (!interned_string_pool.empty()) {
+      const uint32_t name_id = EntryNameId(group, index);
+      if (name_id < interned_string_pool.size()) {
+        return interned_string_pool[name_id];
+      }
+    }
+    if (index < entry_names.size()) {
+      return entry_names[index];
+    }
+    return "";
+  }
+
+  // Returns the name of entry `index`, reading `interned_string_pool` when
+  // populated and falling back to `entry_names`.
+  absl::string_view GetEntryName(size_t index) const {
+    if (!interned_string_pool.empty()) {
+      const uint32_t name_id = EntryNameId(index);
+      if (name_id < interned_string_pool.size()) {
+        return interned_string_pool[name_id];
+      }
+    }
+    if (index < entry_names.size()) {
+      return entry_names[index];
+    }
+    return "";
+  }
+
+  size_t LevelEventCount(int level) const {
+    if (level < 0 || level >= total_levels()) {
+      return 0;
+    }
+    const size_t start = level_offsets[level];
+    const size_t end = level_offsets[level + 1];
+    return end >= start ? (end - start) : 0;
+  }
+
+  std::pair<size_t, size_t> LevelEventRange(int level) const {
+    if (level < 0 || level >= total_levels() ||
+        level + 1 >= static_cast<int>(level_offsets.size())) {
+      return {0, 0};
+    }
+    const size_t start = level_offsets[level];
+    const size_t end = level_offsets[level + 1];
+    return {start, std::max(start, end)};
+  }
+
+  void ShrinkToFit();
+
+  void ReleaseCompactColumns() {
+    packed_start_ps_.release();
+    packed_total_ps_.release();
+    compact_name_u16_.release();
+    compact_name_u32_.release();
+    std::vector<int32_t>().swap(level_to_group_index);
+    for (Group& grp : groups) {
+      std::vector<uint32_t>().swap(grp.local_name_ids);
+    }
+  }
+
+  // Returns the self-time of entry `index`, falling back to `sparse_self_times`
+  // or `EntryTotalUs(index)` when `entry_self_times` is not populated.
+  Microseconds GetEntrySelfTime(size_t index) const {
+    if (index < entry_self_times.size()) {
+      return entry_self_times[index];
+    }
+    if (const std::optional<Microseconds> sparse_self =
+            sparse_self_times.Find(index);
+        sparse_self.has_value()) {
+      return *sparse_self;
+    }
+    return EntryTotalUs(index);
+  }
+
+  // Invokes `fn` on every per-entry dense column vector. Shared column registry
+  // for entry release, compaction, and invariant validation.
+  template <typename Fn>
+  void ForEachEntryColumn(Fn&& fn) {
+    ForEachEntryColumnImpl(*this, std::forward<Fn>(fn));
+  }
+
+  template <typename Fn>
+  void ForEachEntryColumn(Fn&& fn) const {
+    ForEachEntryColumnImpl(*this, std::forward<Fn>(fn));
+  }
+
+  // Invokes `fn` on every event-index-keyed sparse map.
+  // Run tables (`sparse_entry_group_ids`, `sparse_entry_hlo_*_indices`,
+  // `sparse_self_times`) are handled explicitly during release.
+  template <typename Fn>
+  void ForEachSparseEntryMap(Fn&& fn) {
+    ForEachSparseEntryMapImpl(*this, std::forward<Fn>(fn));
+  }
+
+  template <typename Fn>
+  void ForEachSparseEntryMap(Fn&& fn) const {
+    ForEachSparseEntryMapImpl(*this, std::forward<Fn>(fn));
+  }
+
+  // Finds the per-track HLO derivation rule covering `index`, or nullptr.
+  const HloTrackRule* FindHloTrackRule(size_t index) const;
+
+  // Returns the `hlo_op_table` index of entry `index` when backed by
+  // `hlo_op_table` (dense, sparse RLE, or `hlo_op_intervals`), or 0 if none or
+  // if derived from `interned_string_pool` on an `"XLA Ops"` track.
+  uint32_t GetEntryHloOpTableIndex(size_t index) const;
+
+  // Returns the non-zero HLO op index for entry `index`, or 0 if none.
+  // Note: the returned ID belongs to `hlo_op_table` when
+  // `GetEntryHloOpTableIndex` is non-zero, or to `interned_string_pool` when
+  // derived on an `"XLA Ops"` track (both tables reserve index 0 for the empty
+  // string). Callers that only need to test presence should prefer
+  // `HasEntryHloOp(index)`.
+  uint32_t GetEntryHloOpIndex(size_t index) const;
+
+  // Returns true if entry `index` has a non-empty HLO op name.
+  bool HasEntryHloOp(size_t index) const;
+
+  // Returns the HLO module table index of entry `index` (0 if default/none).
+  uint32_t GetEntryHloModuleIndex(size_t index) const;
+
+  // Returns the HLO op name of entry `index` (empty if none).
+  absl::string_view GetEntryHloOp(size_t index) const;
+
+  // Returns the HLO module name of entry `index` (`kHloModuleDefault` when
+  // module index is 0 and HLO module table is populated).
+  absl::string_view GetEntryHloModule(size_t index) const;
 
   int total_levels() const {
     return level_offsets.empty() ? 0
                                  : static_cast<int>(level_offsets.size() - 1);
+  }
+
+  // Rebuilds the flat `level_to_group_index` table in O(G + L) time.
+  void RebuildLevelToGroupIndex();
+
+  // Returns a pointer to the group containing the given level, or nullptr if
+  // the level falls outside all group intervals.
+  const Group* FindGroupForLevel(int level) const {
+    if (level < 0 || groups.empty()) return nullptr;
+    if (static_cast<size_t>(level) < level_to_group_index.size()) {
+      const int32_t idx = level_to_group_index[level];
+      if (idx >= 0 && static_cast<size_t>(idx) < groups.size()) {
+        return &groups[idx];
+      }
+      return nullptr;
+    }
+    // Fallback for empty index or level exceeding precomputed table.
+    const std::vector<Group>::const_iterator it = std::upper_bound(
+        groups.begin(), groups.end(), level,
+        [](int lvl, const Group& g) { return lvl < g.start_level; });
+    if (it == groups.begin()) return nullptr;
+    const Group& grp = *std::prev(it);
+    if (grp.level_count > 0 && level >= grp.start_level + grp.level_count) {
+      return nullptr;
+    }
+    return &grp;
   }
 
   absl::Span<const int> level_events(int level) const {
@@ -420,61 +867,65 @@ struct FlameChartTimelineData {
                                  end - start);
   }
 
-  // Returns the index of the slice on `level` that covers `ts` (start <= ts <=
-  // start + duration), or -1 if `ts` falls in a gap or `level` is out of range.
-  // Abutting slices (slices sharing an endpoint where slice[i].end ==
-  // slice[i+1].start) are permitted; an exact boundary timestamp resolves to
+  LevelEventsView LevelEvents(int level) const ABSL_ATTRIBUTE_LIFETIME_BOUND {
+    if (HasContiguousLevelOrder()) {
+      const auto [start, end] = LevelEventRange(level);
+      return LevelEventsView(start, end);
+    }
+    return LevelEventsView(level_events(level));
+  }
+
+  enum class EndBound { kInclusive, kExclusive };
+
+  // Returns the index of the slice on `level` that covers `ts` (`start <= ts <=
+  // start + duration` for `EndBound::kInclusive`, or `start <= ts < start +
+  // duration` for `EndBound::kExclusive`), or -1 if `ts` falls in a gap or
+  // `level` is out of range. Abutting slices (where `slice[i].end ==
+  // slice[i+1].start`) are permitted; an exact boundary timestamp resolves to
   // the slice starting at that timestamp.
   // Precondition: slices on the given `level` must be sorted by start time
   // and non-overlapping (except for abutting endpoints).
-  int FindEventIndexAt(int level, Microseconds ts) const;
+  int FindEventIndexAt(int level, Microseconds ts,
+                       EndBound end_bound = EndBound::kInclusive) const;
 
   bool HasEntryArgs(size_t index) const {
-    if (index < entry_args.size()) {
-      return true;
-    }
     if (sparse_entry_args.contains(index)) {
       return true;
     }
-    return index < entry_names.size() && index < entry_arg_flags.size() &&
-           index < entry_serials.size() && index < entry_hlo_module_ids.size();
+    return index < entry_name_indices.size() || index < entry_names.size() ||
+           index < packed_start_ps_.size();
   }
 
+  // Visits every effective `(key, value)` display argument for entry `index`
+  // without heap-allocating a map, applying `sparse_entry_args`-over-columnar
+  // precedence and stopping early when `fn` returns false.
+  void ForEachEntryArg(
+      size_t index,
+      absl::FunctionRef<bool(absl::string_view key, absl::string_view value)>
+          fn) const;
+
+  // Reconstructs the display argument map for entry `index` on demand.
   absl::flat_hash_map<std::string, std::string> GetEntryArgs(
-      size_t index) const {
-    if (index < entry_args.size()) {
-      return entry_args[index];
-    }
-    if (auto it = sparse_entry_args.find(index);
-        it != sparse_entry_args.end()) {
-      return it->second;
-    }
-    absl::flat_hash_map<std::string, std::string> args;
-    if (index >= entry_names.size() || index >= entry_arg_flags.size() ||
-        index >= entry_serials.size() || index >= entry_hlo_module_ids.size()) {
-      return args;
-    }
-    const uint8_t flags = entry_arg_flags[index];
-    if ((flags & kEntryArgHasUid) != 0) {
-      args["uid"] = absl::StrCat(entry_serials[index]);
-    }
-    if ((flags & kEntryArgHasGroupId) != 0) {
-      if (const std::optional<int64_t> group_id =
-              sparse_entry_group_ids.Find(index);
-          group_id.has_value()) {
-        args.try_emplace("group_id", absl::StrCat(*group_id));
-      }
-    }
-    if ((flags & kEntryArgHloOpFromName) != 0) {
-      args[std::string(kHloOp)] = entry_names[index];
-    }
-    const uint32_t mod_id = entry_hlo_module_ids[index];
-    if (mod_id == 0 || mod_id > hlo_module_names.size()) {
-      args[std::string(kHloModule)] = std::string(kHloModuleDefault);
-    } else {
-      args[std::string(kHloModule)] = hlo_module_names[mod_id - 1];
-    }
-    return args;
+      size_t index) const;
+
+ private:
+  template <typename Self, typename Fn>
+  static void ForEachEntryColumnImpl(Self& self, Fn&& fn) {
+    fn(self.entry_levels);
+    fn(self.entry_total_times);
+    fn(self.entry_self_times);
+    fn(self.entry_start_times);
+    fn(self.entry_name_indices);
+    fn(self.entry_hlo_module_indices);
+    fn(self.entry_hlo_op_indices);
+    fn(self.entry_names);
+    fn(self.entry_event_ids);
+  }
+
+  template <typename Self, typename Fn>
+  static void ForEachSparseEntryMapImpl(Self& self, Fn&& fn) {
+    fn(self.flow_ids_by_event_index);
+    fn(self.sparse_entry_args);
   }
 };
 
@@ -713,8 +1164,8 @@ class Timeline {
     is_refetch_in_flight_ = false;
     ClearLoadedActiveTracks();
     saved_full_overview_.reset();
-    if (is_compacted_ && timeline_data_.entry_start_times.size() >
-                             max_uncompacted_overview_entries_) {
+    if (is_compacted_ &&
+        timeline_data_.total_events() > max_uncompacted_overview_entries_) {
       CompactTimelineDataToMipOverview();
       UploadGpuFlameInstances();
     }
@@ -776,6 +1227,14 @@ class Timeline {
   int selected_event_index() const { return selected_event_index_; }
   int selected_group_index() const { return selected_group_index_; }
   int selected_counter_index() const { return selected_counter_index_; }
+
+  size_t GetEntryCount() const { return timeline_data_.total_events(); }
+  // Returns the display name of `event_index`, or an empty view if out of
+  // range. `group` is an optional lookup hint that avoids a level-to-group
+  // lookup on packed traces when the caller already holds the enclosing group.
+  absl::string_view GetEventName(int event_index) const;
+  absl::string_view GetEventName(const Group* absl_nullable group,
+                                 int event_index) const;
 
   const std::vector<Pixel>& GetVisibleLevelOffsets() const {
     return visible_level_offsets_;
@@ -1260,6 +1719,28 @@ class Timeline {
       return -1;
     }
   };
+  struct ProcessUtilizationMip {
+    Microseconds min_ts = 0.0;
+    Microseconds bin_width_us = 0.0;
+    std::vector<float> occupied_us_bins;
+  };
+  struct ProcessUtilizationPyramid {
+    int group_index = -1;
+    int start_level = -1;
+    int end_level = -1;
+    ProcessUtilizationMip levels[LevelMipPyramid::kNumMipLevels];
+
+    int SelectMipLevel(Microseconds max_bin_width_us) const {
+      for (int m = LevelMipPyramid::kNumMipLevels - 1; m >= 0; --m) {
+        const ProcessUtilizationMip& mip = levels[m];
+        if (!mip.occupied_us_bins.empty() &&
+            mip.bin_width_us <= max_bin_width_us) {
+          return m;
+        }
+      }
+      return -1;
+    }
+  };
   const std::vector<LevelMipPyramid>& level_mip_pyramids_for_test() const {
     return level_mip_pyramids_;
   }
@@ -1272,6 +1753,9 @@ class Timeline {
   }
   std::vector<std::pair<int, int>>
   process_utilization_pyramid_level_ranges_for_test() const;
+  ImU32 get_event_color_for_test(int event_index) const {
+    return GetEventColor(event_index);
+  }
   void ExpandAllGroupsForTest() {
     for (Group& group : timeline_data_.groups) {
       group.expanded = true;
@@ -1280,6 +1764,24 @@ class Timeline {
   }
   void set_header_hidden_expanded_for_test(bool expanded) {
     header_hidden_expanded_ = expanded;
+  }
+  size_t FindFirstVisibleEventIndexForTest(int global_level,
+                                           LevelEventsView events,
+                                           Microseconds min_end_time,
+                                           bool include_equal) const {
+    return FindFirstVisibleEventIndex(global_level, events, min_end_time,
+                                      include_equal);
+  }
+  Microseconds GetScheduleEndBundleForTest() const {
+    return GetScheduleEndBundle();
+  }
+  void PopulateHoverScheduleDetailsForTest(int group_index, int event_index,
+                                           EventData& event_data) const {
+    PopulateHoverScheduleDetails(group_index, event_index, event_data);
+  }
+  void PopulateSelectedScheduleDetailsForTest(int group_index, int event_index,
+                                              EventData& event_data) const {
+    PopulateSelectedScheduleDetails(group_index, event_index, event_data);
   }
 
  protected:
@@ -1691,7 +2193,8 @@ class Timeline {
                      ImDrawList* absl_nonnull draw_list,
                      ImU32 text_color) const;
   void DrawEventTextOnly(int event_index, const EventRect& rect,
-                         ImDrawList* absl_nonnull draw_list) const;
+                         ImDrawList* absl_nonnull draw_list,
+                         const Group* group = nullptr) const;
 
   void DrawCounterTooltip(int group_index, const CounterData& counter_data,
                           double px_per_time_unit_val, const ImVec2& pos,
@@ -1769,6 +2272,15 @@ class Timeline {
 
   // Updates the search results based on the current search query.
   void RecomputeSearchResults();
+  // Appends a local `SearchResult` for `index` and marks it in
+  // `matching_event_indices_`.
+  void AppendLocalSearchResult(int index, int level, const Group* group,
+                               absl::string_view name);
+  // Scans loaded events matching `search_query_lower_` (hoisting group lookup
+  // per level on contiguous layouts) and appends them via
+  // `AppendLocalSearchResult()`. When `skip_prefix_matches` is true, skips
+  // events already in `matching_event_indices_` or prefix-matched by name.
+  void ScanLocalSearchResults(bool skip_prefix_matches);
 
   // Handles mouse input for creating curtains.
   // Returns true if any interaction occurred.
@@ -1809,18 +2321,19 @@ class Timeline {
 
   void RebuildEntryColors();
   void BuildLevelMipPyramids();
-  // Returns the first iterator in `event_indices` at or after which a rect can
+  // Returns the 0-based offset within `events` at or after which a rect can
   // end at (`include_equal`) or strictly after `min_end_time`, remaining exact
   // even if overlapping rects make end times non-monotonic on `global_level`.
-  absl::Span<const int>::const_iterator FindFirstVisibleEventIterator(
-      int global_level, absl::Span<const int> event_indices,
-      Microseconds min_end_time, bool include_equal) const;
+  size_t FindFirstVisibleEventIndex(int global_level, LevelEventsView events,
+                                    Microseconds min_end_time,
+                                    bool include_equal) const;
   void CompactTimelineDataToMipOverview();
   static void ReleaseEntryMemory(FlameChartTimelineData& d);
   void UploadGpuFlameInstances();
   bool HasGpuFlameInstanceBuffer() const;
   void AddGpuFlameBatch(ImDrawList* draw_list, const GpuFlameBatch& batch);
   ImU32 GetEventColor(int event_index) const;
+  ImU32 GetEventColor(const Group* group, int event_index) const;
 
   void StabilizeCounterTracks(FlameChartTimelineData& data);
 
@@ -1896,28 +2409,6 @@ class Timeline {
       2048, 512, 128};
   std::vector<LevelMipPyramid> level_mip_pyramids_;
 
-  struct ProcessUtilizationMip {
-    Microseconds min_ts = 0.0;
-    Microseconds bin_width_us = 0.0;
-    std::vector<float> occupied_us_bins;
-  };
-  struct ProcessUtilizationPyramid {
-    int group_index = -1;
-    int start_level = -1;
-    int end_level = -1;
-    ProcessUtilizationMip levels[LevelMipPyramid::kNumMipLevels];
-
-    int SelectMipLevel(Microseconds max_bin_width_us) const {
-      for (int m = LevelMipPyramid::kNumMipLevels - 1; m >= 0; --m) {
-        const ProcessUtilizationMip& mip = levels[m];
-        if (!mip.occupied_us_bins.empty() &&
-            mip.bin_width_us <= max_bin_width_us) {
-          return m;
-        }
-      }
-      return -1;
-    }
-  };
   void BuildProcessUtilizationPyramids();
   std::optional<ProcessUtilizationPyramid>
   BuildProcessUtilizationPyramidForRange(int proc_start, int proc_end) const;

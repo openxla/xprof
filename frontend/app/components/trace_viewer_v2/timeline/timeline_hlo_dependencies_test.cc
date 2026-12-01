@@ -47,7 +47,6 @@ inline void AddEvents(FlameChartTimelineData& data,
     data.entry_total_times.push_back(s.dur);
     data.entry_levels.push_back(s.level);
     data.entry_event_ids.push_back(s.id);
-    data.entry_args.push_back({});
   }
 }
 
@@ -1164,6 +1163,243 @@ TEST(TimelineTest,
   EXPECT_EQ(timeline.selected_event_index(), 2);
   EXPECT_EQ(emit_count, 1);
   EXPECT_EQ(emitted_index, 1);
+}
+
+TEST(TimelineTest, SelectedEventDependenciesResolveFromInternedStringPool) {
+  ColorPalette palette = ColorPalette::Default();
+  Timeline timeline(palette);
+  timeline.set_hlo_dependency_arrows_enabled(true);
+
+  FlameChartTimelineData data;
+  data.groups = {MakeThreadGroup("XLA Ops", /*parent_index=*/-1,
+                                 /*start_level=*/0, /*level_count=*/1)};
+  data.interned_string_pool = {"", "operand", "selected", "consumer"};
+  // Include an out-of-range name index (99) to verify safe fallback to "" in
+  // GetEntryName() when entry_names is unpopulated.
+  data.entry_name_indices = {99, 1, 2, 3};
+  data.entry_start_times = {0.0, 20.0, 40.0, 60.0};
+  data.entry_total_times = {5.0, 10.0, 10.0, 10.0};
+  data.entry_levels = {0, 0, 0, 0};
+  data.level_offsets = {0, 4};
+  data.level_event_indices = {0, 1, 2, 3};
+  ASSERT_THAT(data.entry_names, IsEmpty());
+
+  std::vector<std::string> emitted_operands;
+  std::vector<std::string> emitted_consumers;
+  timeline.set_event_callback(
+      [&](absl::string_view type, const EventData& detail) {
+        if (type == kSelectedEventDependencies) {
+          emitted_operands = std::any_cast<std::vector<std::string>>(
+              detail.at(kSelectedEventDependenciesOperands));
+          emitted_consumers = std::any_cast<std::vector<std::string>>(
+              detail.at(kSelectedEventDependenciesConsumers));
+        }
+      });
+
+  timeline.SetTimelineData(std::move(data));
+  timeline.set_selected_event_index_for_test(2);
+  timeline.SetSelectedEventDependencies({"operand"}, {"consumer"});
+
+  EXPECT_THAT(timeline.producer_event_indices(), ElementsAre(1));
+  EXPECT_THAT(timeline.consumer_event_indices(), ElementsAre(3));
+  EXPECT_THAT(emitted_operands, ElementsAre("operand"));
+  EXPECT_THAT(emitted_consumers, ElementsAre("consumer"));
+}
+
+TEST(
+    TimelineTest,
+    LevelMajorSelectedEventDependenciesFindsProducersAndConsumersWithinModule) {
+  ColorPalette palette = ColorPalette::Default();
+  Timeline timeline(palette);
+  timeline.set_hlo_dependency_arrows_enabled(true);
+
+  FlameChartTimelineData data;
+  data.groups = {
+      {.name = "Device 0",
+       .start_level = 0,
+       .nesting_level = 0,
+       .expanded = true,
+       .child_indices = {1, 2},
+       .level_count = 3,
+       .pid = 1},
+      {.name = "XLA Modules",
+       .start_level = 0,
+       .nesting_level = 1,
+       .expanded = true,
+       .parent_index = 0,
+       .level_count = 1,
+       .pid = 1,
+       .tid = 1},
+      {.name = "XLA Ops",
+       .start_level = 1,
+       .nesting_level = 1,
+       .expanded = true,
+       .parent_index = 0,
+       .level_count = 2,
+       .pid = 1,
+       .tid = 2},
+  };
+  data.interned_string_pool = {"",        "mod0",     "mod1",
+                               "operand", "selected", "consumer"};
+  data.time_origin_ps = 0;
+  // Level 0 (XLA Modules): [0, 100) mod0, [200, 300) mod1.
+  // Level 1 (empty XLA Ops level): 0 events.
+  // Level 2 (XLA Ops): operand at 10us, operand at 25us, selected at 40us,
+  // consumer at 60us, consumer at 80us, outside_consumer at 250us.
+  const std::vector<std::pair<uint64_t, uint64_t>> ps_spans = {
+      {0ULL, 100000000ULL},          // 0: mod0 [0, 100] us.
+      {200000000ULL, 100000000ULL},  // 1: mod1 [200, 300] us.
+      {10000000ULL, 5000000ULL},     // 2: operand @ 10 us.
+      {25000000ULL, 5000000ULL},     // 3: operand @ 25 us (closer).
+      {40000000ULL, 5000000ULL},     // 4: selected @ 40 us.
+      {60000000ULL, 5000000ULL},     // 5: consumer @ 60 us (closer).
+      {80000000ULL, 5000000ULL},     // 6: consumer @ 80 us.
+      {250000000ULL, 5000000ULL},    // 7: consumer @ 250 us (outside mod0).
+  };
+  const std::vector<uint32_t> name_ids = {1, 2, 3, 3, 4, 5, 5, 5};
+  for (size_t i = 0; i < ps_spans.size(); ++i) {
+    data.packed_start_ps_.PushBack(ps_spans[i].first);
+    data.packed_total_ps_.PushBack(ps_spans[i].second);
+    data.entry_name_indices.push_back(name_ids[i]);
+  }
+  data.level_offsets = {0, 2, 2, 8};
+  ASSERT_TRUE(data.HasContiguousLevelOrder());
+
+  timeline.SetTimelineData(std::move(data));
+  timeline.set_selected_event_index_for_test(4);
+  timeline.SetSelectedEventDependencies({"operand"}, {"consumer"});
+
+  EXPECT_THAT(timeline.producer_event_indices(), ElementsAre(3));
+  EXPECT_THAT(timeline.consumer_event_indices(), ElementsAre(5));
+}
+
+TEST(TimelineTest, ContiguousPackedModuleRunAndRangeSearchEdgeCases) {
+  // 1. Contiguous packed layout:
+  //    - XLA Modules spans 3 levels: empty level 0, level 1 with a module
+  //      starting strictly after `time` (200us) & a module ending before `time`
+  //      ([0, 20]), and level 2 with the enclosing module [50, 150].
+  //    - XLA Ops has operands before search_range.start() (10us, 49us), an
+  //      operand at exact search_range.start() (50us), selected at 80us, and a
+  //      consumer at 100us.
+  FlameChartTimelineData packed;
+  packed.groups = {
+      {.name = "Device 0",
+       .start_level = 0,
+       .nesting_level = 0,
+       .expanded = true,
+       .child_indices = {1, 2},
+       .level_count = 5,
+       .pid = 1},
+      {.name = "XLA Modules",
+       .start_level = 0,
+       .nesting_level = 1,
+       .expanded = true,
+       .parent_index = 0,
+       .level_count = 4,
+       .pid = 1,
+       .tid = 1},
+      {.name = "XLA Ops",
+       .start_level = 4,
+       .nesting_level = 1,
+       .expanded = true,
+       .parent_index = 0,
+       .level_count = 1,
+       .pid = 1,
+       .tid = 2},
+  };
+  packed.interned_string_pool = {"", "mod", "operand", "selected", "consumer"};
+  const std::vector<std::pair<uint64_t, uint64_t>> spans = {
+      {200'000'000ULL, 10'000'000ULL},  // 0: lvl 1 mod after time.
+      {0ULL, 20'000'000ULL},            // 1: lvl 2 mod ending before time.
+      {50'000'000ULL, 100'000'000ULL},  // 2: lvl 3 enclosing mod [50, 150].
+      {10'000'000ULL, 5'000'000ULL},    // 3: lvl 4 operand < range start.
+      {49'000'000ULL, 1'000'000ULL},    // 4: lvl 4 operand at start - 1.
+      {50'000'000ULL, 5'000'000ULL},    // 5: lvl 4 operand at exact start.
+      {80'000'000ULL, 5'000'000ULL},    // 6: lvl 4 selected.
+      {100'000'000ULL, 5'000'000ULL},   // 7: lvl 4 consumer.
+  };
+  const std::vector<uint32_t> name_ids = {1, 1, 1, 2, 2, 2, 3, 4};
+  for (size_t i = 0; i < spans.size(); ++i) {
+    packed.packed_start_ps_.PushBack(spans[i].first);
+    packed.packed_total_ps_.PushBack(spans[i].second);
+    packed.entry_name_indices.push_back(name_ids[i]);
+  }
+  // Level 0 empty; lvl 1: [0,1); lvl 2: [1,2); lvl 3: [2,3); lvl 4: [3,8).
+  packed.level_offsets = {0, 0, 1, 2, 3, 8};
+  ASSERT_TRUE(packed.HasContiguousLevelOrder());
+
+  const EventDependencies packed_deps = ResolveEventDependencies(
+      packed, /*selected_event_index=*/6, {"operand"}, {"consumer"});
+  EXPECT_THAT(packed_deps.producer_indices, ElementsAre(5));
+  EXPECT_THAT(packed_deps.consumer_indices, ElementsAre(7));
+
+  // 2. Legacy layout: module starting after `time` (no enclosing module) and
+  //    corrupt -1 / OOB indices inside level_event_indices are skipped safely.
+  FlameChartTimelineData legacy;
+  legacy.groups = {
+      {.name = "Device 0",
+       .start_level = 0,
+       .nesting_level = 0,
+       .expanded = true,
+       .child_indices = {1, 2},
+       .level_count = 2,
+       .pid = 1},
+      {.name = "XLA Modules",
+       .start_level = 0,
+       .nesting_level = 1,
+       .expanded = true,
+       .parent_index = 0,
+       .level_count = 1,
+       .pid = 1,
+       .tid = 1},
+      {.name = "XLA Ops",
+       .start_level = 1,
+       .nesting_level = 1,
+       .expanded = true,
+       .parent_index = 0,
+       .level_count = 1,
+       .pid = 1,
+       .tid = 2},
+  };
+  legacy.entry_names = {"late_mod", "operand", "selected", "consumer"};
+  legacy.entry_start_times = {200.0, 10.0, 40.0, 60.0};
+  legacy.entry_total_times = {10.0, 5.0, 5.0, 5.0};
+  legacy.entry_levels = {0, 1, 1, 1};
+  legacy.level_offsets = {0, 1, 6};
+  legacy.level_event_indices = {0, 1, -1, 99, 2, 3};
+
+  const EventDependencies legacy_deps = ResolveEventDependencies(
+      legacy, /*selected_event_index=*/2, {"operand"}, {"consumer"});
+  EXPECT_THAT(legacy_deps.producer_indices, ElementsAre(1));
+  EXPECT_THAT(legacy_deps.consumer_indices, ElementsAre(3));
+}
+
+TEST(ResolveEventDependenciesTest,
+     MissingLevelMetadataReturnsEmptyDependencies) {
+  FlameChartTimelineData data;
+  data.groups = {
+      {.name = "XLA Ops",
+       .start_level = 0,
+       .nesting_level = 1,
+       .expanded = true,
+       .level_count = 1,
+       .pid = 1,
+       .tid = 1},
+  };
+  data.entry_names = {"operand", "selected", "consumer"};
+  data.entry_start_times = {10.0, 40.0, 60.0};
+  data.entry_total_times = {5.0, 5.0, 5.0};
+  // Non-contiguous layout with missing entry_levels: must return empty instead
+  // of aliasing level 0 / group 0.
+  data.level_offsets = {0, 3};
+  data.level_event_indices = {0, 1, 2};
+  ASSERT_TRUE(data.entry_levels.empty());
+  ASSERT_FALSE(data.HasContiguousLevelOrder());
+
+  const EventDependencies deps = ResolveEventDependencies(
+      data, /*selected_event_index=*/1, {"operand"}, {"consumer"});
+  EXPECT_THAT(deps.producer_indices, IsEmpty());
+  EXPECT_THAT(deps.consumer_indices, IsEmpty());
 }
 }  // namespace
 }  // namespace testing

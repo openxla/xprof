@@ -6,7 +6,6 @@
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
-#include <iterator>
 #include <limits>
 #include <optional>
 #include <string>
@@ -48,25 +47,20 @@ std::optional<TimeRange> FindModuleRun(const FlameChartTimelineData& data,
          level < modules.start_level + modules.level_count; ++level) {
       // Events on a level do not overlap, so only the last one that starts at
       // or before `time` can contain it.
-      const absl::Span<const int> events = data.level_events(level);
-      const auto it = std::partition_point(
-          events.begin(), events.end(),
-          [&](int i) { return data.entry_start_times[i] <= time; });
-      if (it == events.begin()) continue;
-      const int event = *std::prev(it);
-      const Microseconds end =
-          data.entry_start_times[event] + data.entry_total_times[event];
-      if (time <= end) return TimeRange(data.entry_start_times[event], end);
+      const int event = data.FindEventIndexAt(level, time);
+      if (event < 0) continue;
+      const Microseconds start = data.EntryStartUs(event);
+      return TimeRange(start, start + data.EntryTotalUs(event));
     }
   }
   return std::nullopt;
 }
 
-// For each of `names`, finds the event with that name in levels
-// [`first_level`, `end_level`) that starts closest to `time`, among the events
-// that start in `search_range` and before `time` if `before` is true, or after
-// it otherwise. Returns the indices of the events found in the order of
-// `names`, without duplicates.
+// For each of `names`, finds the event with that name in `group`'s levels
+// [`group.start_level`, `group.start_level + group.level_count`) that starts
+// closest to `time`, among the events that start in `search_range` and before
+// `time` if `before` is true, or after it otherwise. Returns the indices of the
+// events found in the order of `names`, without duplicates.
 //
 // For example, if the selected `fusion.7` starts at `time`, its operand
 // `fusion.3` resolves to the closer `fusion.3` before it, and its consumer
@@ -79,40 +73,47 @@ std::optional<TimeRange> FindModuleRun(const FlameChartTimelineData& data,
 // events in `search_range` and where `time` splits them, and only events on one
 // side of it are checked.
 std::vector<int> FindClosestEventsByName(const FlameChartTimelineData& data,
-                                         int first_level, int end_level,
+                                         const Group& group,
                                          absl::Span<const std::string> names,
                                          Microseconds time,
                                          const TimeRange& search_range,
                                          bool before) {
-  const std::vector<Microseconds>& starts = data.entry_start_times;
+  const size_t total_events = data.total_events();
+  const int end_level = group.start_level + group.level_count;
   absl::flat_hash_map<absl::string_view, int> closest_by_name;
   for (const std::string& name : names) closest_by_name.try_emplace(name, -1);
-  for (int level = first_level; level < end_level; ++level) {
+  for (int level = group.start_level; level < end_level; ++level) {
     // Events on a level are sorted by start time.
-    const absl::Span<const int> level_events = data.level_events(level);
-    const auto range_begin = std::partition_point(
-        level_events.begin(), level_events.end(),
-        [&](int i) { return starts[i] < search_range.start(); });
-    const auto range_end = std::partition_point(
-        range_begin, level_events.end(),
-        [&](int i) { return starts[i] <= search_range.end(); });
-    const absl::Span<const int> events =
-        level_events.subspan(std::distance(level_events.begin(), range_begin),
-                             std::distance(range_begin, range_end));
-    const size_t split = std::distance(
-        events.begin(),
-        std::partition_point(events.begin(), events.end(), [&](int i) {
-          return before ? starts[i] < time : starts[i] <= time;
-        }));
-    const absl::Span<const int> candidates =
-        before ? events.first(split).last(
-                     std::min(split, kMaxDependencySearchEventsPerLevel))
-               : events.subspan(split, kMaxDependencySearchEventsPerLevel);
-    for (const int event : candidates) {
-      const auto it = closest_by_name.find(data.entry_names[event]);
+    const LevelEventsView level_events = data.LevelEvents(level);
+    if (level_events.empty()) continue;
+    const size_t range_begin = level_events.PartitionPoint(
+        [&](int i) { return data.EntryStartUs(i) < search_range.start(); });
+    const LevelEventsView tail = level_events.Subrange(range_begin);
+    const size_t range_len = tail.PartitionPoint(
+        [&](int i) { return data.EntryStartUs(i) <= search_range.end(); });
+    const LevelEventsView events = tail.Subrange(0, range_len);
+    const size_t split = events.PartitionPoint([&](int i) {
+      return before ? data.EntryStartUs(i) < time
+                    : data.EntryStartUs(i) <= time;
+    });
+    const size_t take = std::min(before ? split : (events.size() - split),
+                                 kMaxDependencySearchEventsPerLevel);
+    const LevelEventsView candidates =
+        before ? events.Subrange(split - take, take)
+               : events.Subrange(split, take);
+    for (size_t k = 0; k < candidates.size(); ++k) {
+      const int event = candidates[k];
+      if (event < 0 || static_cast<size_t>(event) >= total_events) {
+        continue;
+      }
+      const absl::string_view name =
+          data.GetEntryName(group, static_cast<size_t>(event));
+      const absl::flat_hash_map<absl::string_view, int>::iterator it =
+          closest_by_name.find(name);
       if (it != closest_by_name.end() &&
-          (it->second == -1 || std::abs(starts[event] - time) <
-                                   std::abs(starts[it->second] - time))) {
+          (it->second == -1 ||
+           std::abs(data.EntryStartUs(event) - time) <
+               std::abs(data.EntryStartUs(it->second) - time))) {
         it->second = event;
       }
     }
@@ -139,18 +140,17 @@ EventDependencies ResolveEventDependencies(
       .operand_names = std::move(operand_names),
       .consumer_names = std::move(consumer_names)};
   if (selected_event_index < 0 ||
-      selected_event_index >= static_cast<int>(data.entry_levels.size()) ||
-      selected_event_index >= static_cast<int>(data.entry_start_times.size())) {
+      static_cast<size_t>(selected_event_index) >= data.total_events()) {
     return dependencies;
   }
   // Only the track of the selected event is searched, across all of its
   // levels, e.g. the `XLA Ops` line of a TPU. Operands and consumers on other
   // tracks are not found.
-  const Group* group =
-      data.FindGroupForLevel(data.entry_levels[selected_event_index]);
+  const int selected_level = data.GetEntryLevelSafe(selected_event_index);
+  if (selected_level < 0) return dependencies;
+  const Group* const group = data.FindGroupForLevel(selected_level);
   if (group == nullptr) return dependencies;
-  const int end_level = group->start_level + group->level_count;
-  const Microseconds start_time = data.entry_start_times[selected_event_index];
+  const Microseconds start_time = data.EntryStartUs(selected_event_index);
   // Only events in the module run of the selected event are considered, so
   // that a same-named op of another run is not picked when the right one is
   // not loaded.
@@ -160,12 +160,12 @@ EventDependencies ResolveEventDependencies(
       FindModuleRun(data, *group, start_time)
           .value_or(TimeRange(-kInfinity, kInfinity));
   // An op runs after its operands and before its consumers.
-  dependencies.producer_indices = FindClosestEventsByName(
-      data, group->start_level, end_level, dependencies.operand_names,
-      start_time, search_range, /*before=*/true);
-  dependencies.consumer_indices = FindClosestEventsByName(
-      data, group->start_level, end_level, dependencies.consumer_names,
-      start_time, search_range, /*before=*/false);
+  dependencies.producer_indices =
+      FindClosestEventsByName(data, *group, dependencies.operand_names,
+                              start_time, search_range, /*before=*/true);
+  dependencies.consumer_indices =
+      FindClosestEventsByName(data, *group, dependencies.consumer_names,
+                              start_time, search_range, /*before=*/false);
   return dependencies;
 }
 

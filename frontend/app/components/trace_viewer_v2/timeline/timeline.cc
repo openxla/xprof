@@ -23,6 +23,7 @@
 #include "absl/container/flat_hash_set.h"
 #include "absl/container/inlined_vector.h"
 #include "absl/functional/function_ref.h"
+#include "absl/log/check.h"
 #include "absl/log/log.h"
 #include "absl/strings/ascii.h"
 #include "absl/strings/match.h"
@@ -44,6 +45,7 @@
 #include "frontend/app/components/trace_viewer_v2/timeline/constants.h"
 #include "frontend/app/components/trace_viewer_v2/timeline/draw_helpers.h"
 #include "frontend/app/components/trace_viewer_v2/timeline/motion.h"
+#include "frontend/app/components/trace_viewer_v2/timeline/packed_timeline_storage.h"
 #include "frontend/app/components/trace_viewer_v2/timeline/time_range.h"
 #include "frontend/app/components/trace_viewer_v2/timeline/timeline_hlo_dependencies.h"
 #include "frontend/app/components/trace_viewer_v2/timeline/track_order.h"
@@ -67,23 +69,25 @@ struct LevelTimeBounds {
   Microseconds max_end_ts = std::numeric_limits<Microseconds>::lowest();
 };
 
-// Computes true start/end bounds for `indices` and populates `prefix_max_out`
+// Computes true start/end bounds for `level` and populates `prefix_max_out`
 // only when end times are non-monotonic so binary search never skips enclosing
 // rects (clearing and shrinking `prefix_max_out` on monotonic tracks).
 LevelTimeBounds PopulateLevelRawPrefixMaxEnds(
-    absl::Span<const int> indices, absl::Span<const Microseconds> start_times,
-    absl::Span<const Microseconds> total_times,
+    const FlameChartTimelineData& data, int level,
     std::vector<Microseconds>& prefix_max_out) {
   prefix_max_out.clear();
   LevelTimeBounds bounds;
+  const size_t total_events = data.total_events();
+  const LevelEventsView events = data.LevelEvents(level);
+
   bool non_monotonic = false;
-  for (int idx : indices) {
-    if (idx < 0 || static_cast<size_t>(idx) >= start_times.size() ||
-        static_cast<size_t>(idx) >= total_times.size()) {
+  for (size_t i = 0; i < events.size(); ++i) {
+    const int idx = events[i];
+    if (idx < 0 || static_cast<size_t>(idx) >= total_events) {
       continue;
     }
-    const Microseconds s = start_times[idx];
-    const Microseconds e = s + ClampNonNegativeDuration(total_times[idx]);
+    const Microseconds s = data.EntryStartUs(idx);
+    const Microseconds e = s + ClampNonNegativeDuration(data.EntryTotalUs(idx));
     if (s < bounds.min_start_ts) bounds.min_start_ts = s;
     if (!(e >= bounds.max_end_ts)) {
       non_monotonic = true;
@@ -95,15 +99,14 @@ LevelTimeBounds PopulateLevelRawPrefixMaxEnds(
     prefix_max_out.shrink_to_fit();
     return bounds;
   }
-  prefix_max_out.resize(indices.size());
+  prefix_max_out.resize(events.size());
   Microseconds running_max = std::numeric_limits<Microseconds>::lowest();
-  for (size_t i = 0; i < indices.size(); ++i) {
-    const int idx = indices[i];
-    if (idx >= 0 && static_cast<size_t>(idx) < start_times.size() &&
-        static_cast<size_t>(idx) < total_times.size()) {
-      running_max =
-          std::max(running_max, start_times[idx] +
-                                    ClampNonNegativeDuration(total_times[idx]));
+  for (size_t i = 0; i < events.size(); ++i) {
+    const int idx = events[i];
+    if (idx >= 0 && static_cast<size_t>(idx) < total_events) {
+      running_max = std::max(
+          running_max, data.EntryStartUs(idx) +
+                           ClampNonNegativeDuration(data.EntryTotalUs(idx)));
     }
     prefix_max_out[i] = running_max;
   }
@@ -133,52 +136,388 @@ FindFirstVisibleTileIterator(const Timeline::LevelMipLevel& mip,
 
 using FallbackKey = std::tuple<ProcessId, ThreadId, absl::string_view>;
 
-absl::flat_hash_map<FallbackKey, std::vector<int>> BuildFallbackMap(
-    const FlameChartTimelineData& timeline_data) {
-  const int num_loaded = timeline_data.entry_event_ids.size();
-  absl::flat_hash_map<FallbackKey, std::vector<int>> fallback_map;
-  fallback_map.reserve(num_loaded);
-  for (int i = 0; i < num_loaded; ++i) {
-    ProcessId loaded_pid = 0;
-    ThreadId loaded_tid = 0;
-    if (i < timeline_data.entry_levels.size()) {
-      if (const Group* grp =
-              timeline_data.FindGroupForLevel(timeline_data.entry_levels[i])) {
-        loaded_pid = grp->pid;
-        loaded_tid = grp->tid;
+struct FallbackCandidate {
+  Microseconds start_us = 0.0;
+  Microseconds dur_us = 0.0;
+  int index = -1;
+};
+
+struct FallbackMap {
+  bool use_level_binary_search = false;
+  absl::flat_hash_map<std::pair<ProcessId, ThreadId>,
+                      absl::InlinedVector<int, 4>>
+      pid_tid_levels;
+  absl::flat_hash_map<absl::string_view, absl::InlinedVector<uint32_t, 1>>
+      wanted_name_ids;
+  absl::flat_hash_map<FallbackKey, std::vector<FallbackCandidate>> buckets;
+};
+
+// Orders timestamps with a strict weak ordering that places NaN last so
+// std::sort stays well-defined when trace data contains NaN start times.
+bool LessTimestampNaNLast(Microseconds a, Microseconds b) {
+  const bool a_nan = std::isnan(a);
+  const bool b_nan = std::isnan(b);
+  if (a_nan != b_nan) {
+    return b_nan;
+  }
+  if (a_nan) {
+    return false;
+  }
+  return a < b;
+}
+
+EventId GetEventIdFromData(const FlameChartTimelineData& timeline_data,
+                           int event_index) {
+  if (event_index >= 0 &&
+      static_cast<size_t>(event_index) < timeline_data.entry_event_ids.size()) {
+    return timeline_data.entry_event_ids[event_index];
+  }
+  if (event_index >= 0 &&
+      static_cast<size_t>(event_index) < timeline_data.total_events()) {
+    const size_t idx = static_cast<size_t>(event_index);
+    const Microseconds start = timeline_data.EntryStartUs(idx);
+    const Microseconds dur = timeline_data.EntryTotalUs(idx);
+    if (!std::isfinite(start) || !std::isfinite(dur)) {
+      return 0;
+    }
+    return GenerateEventId(timeline_data.GetEntryName(idx), start, dur);
+  }
+  return 0;
+}
+
+// Invokes `fn` for each FlowLine associated with `event_index`, supporting
+// packed numeric flow ranges, numeric-to-string fallback, and legacy
+// `flow_ids_by_event_id`.
+void ForEachFlowLineForEvent(const FlameChartTimelineData& data,
+                             int event_index,
+                             absl::FunctionRef<void(const FlowLine&)> fn) {
+  if (event_index < 0) return;
+  const absl::flat_hash_map<int, uint64_t>::const_iterator it_idx =
+      data.flow_ids_by_event_index.find(event_index);
+  if (it_idx != data.flow_ids_by_event_index.end()) {
+    if (const auto it_range =
+            data.flow_line_ranges_by_flow_id.find(it_idx->second);
+        it_range != data.flow_line_ranges_by_flow_id.end()) {
+      const size_t end = std::min(static_cast<size_t>(it_range->second.end),
+                                  data.flow_lines.size());
+      for (size_t i = it_range->second.begin; i < end; ++i) {
+        fn(data.flow_lines[i]);
+      }
+      return;
+    }
+    if (!data.flow_lines_by_flow_id.empty()) {
+      const absl::AlphaNum flow_id_num(it_idx->second);
+      if (const auto lines_it =
+              data.flow_lines_by_flow_id.find(flow_id_num.Piece());
+          lines_it != data.flow_lines_by_flow_id.end()) {
+        for (const FlowLine& flow : lines_it->second) {
+          fn(flow);
+        }
       }
     }
-    const absl::string_view loaded_name =
-        (i < timeline_data.entry_names.size())
-            ? absl::string_view(timeline_data.entry_names[i])
-            : absl::string_view();
-    fallback_map[FallbackKey(loaded_pid, loaded_tid, loaded_name)].push_back(i);
+    return;
+  }
+  if (data.flow_ids_by_event_id.empty()) {
+    return;
+  }
+  const size_t u_idx = static_cast<size_t>(event_index);
+  if (u_idx >= data.total_events() && u_idx >= data.entry_event_ids.size()) {
+    return;
+  }
+  const EventId event_id = GetEventIdFromData(data, event_index);
+  const auto it_ids = data.flow_ids_by_event_id.find(event_id);
+  if (it_ids == data.flow_ids_by_event_id.end()) {
+    return;
+  }
+  for (const std::string& flow_id : it_ids->second) {
+    const auto lines_it = data.flow_lines_by_flow_id.find(flow_id);
+    if (lines_it == data.flow_lines_by_flow_id.end()) continue;
+    for (const FlowLine& flow : lines_it->second) {
+      fn(flow);
+    }
+  }
+}
+
+absl::flat_hash_set<absl::string_view> CollectUniqueWantedNames(
+    const absl::flat_hash_set<FallbackKey>& wanted_keys) {
+  absl::flat_hash_set<absl::string_view> unique_wanted_names;
+  unique_wanted_names.reserve(wanted_keys.size());
+  for (const auto& [key_pid, key_tid, key_name] : wanted_keys) {
+    unique_wanted_names.insert(key_name);
+  }
+  return unique_wanted_names;
+}
+
+FallbackMap BuildLevelBinarySearchFallbackMap(
+    const FlameChartTimelineData& timeline_data,
+    const absl::flat_hash_set<FallbackKey>& wanted_keys) {
+  FallbackMap fallback_map;
+  fallback_map.use_level_binary_search = true;
+  const absl::flat_hash_set<absl::string_view> unique_wanted_names =
+      CollectUniqueWantedNames(wanted_keys);
+  absl::flat_hash_set<std::pair<ProcessId, ThreadId>> wanted_pid_tids;
+  wanted_pid_tids.reserve(wanted_keys.size());
+  for (const auto& [key_pid, key_tid, key_name] : wanted_keys) {
+    wanted_pid_tids.insert({key_pid, key_tid});
+  }
+  fallback_map.wanted_name_ids.reserve(unique_wanted_names.size());
+  const size_t pool_size = timeline_data.interned_string_pool.size();
+  for (size_t id = 0; id < pool_size; ++id) {
+    const absl::string_view pool_str = timeline_data.interned_string_pool[id];
+    if (unique_wanted_names.contains(pool_str)) {
+      fallback_map.wanted_name_ids[pool_str].push_back(
+          static_cast<uint32_t>(id));
+    }
+  }
+  fallback_map.pid_tid_levels.reserve(wanted_pid_tids.size());
+  const int num_levels = timeline_data.total_levels();
+  for (int level = 0; level < num_levels; ++level) {
+    const Group* const grp = timeline_data.FindGroupForLevel(level);
+    const ProcessId pid = grp != nullptr ? grp->pid : 0;
+    const ThreadId tid = grp != nullptr ? grp->tid : 0;
+    if (wanted_pid_tids.contains({pid, tid})) {
+      fallback_map.pid_tid_levels[{pid, tid}].push_back(level);
+    }
   }
   return fallback_map;
 }
 
-int FindFallbackMatchedIndex(
-    const absl::flat_hash_map<FallbackKey, std::vector<int>>& fallback_map,
-    const FlameChartTimelineData& timeline_data, ProcessId pid, ThreadId tid,
-    absl::string_view name, Microseconds start_time, Microseconds duration) {
-  auto bucket_it = fallback_map.find(FallbackKey(pid, tid, name));
-  if (bucket_it == fallback_map.end()) {
-    return -1;
-  }
-  for (int i : bucket_it->second) {
-    const Microseconds loaded_start =
-        (i < timeline_data.entry_start_times.size())
-            ? timeline_data.entry_start_times[i]
-            : 0.0;
-    const Microseconds loaded_dur = (i < timeline_data.entry_total_times.size())
-                                        ? timeline_data.entry_total_times[i]
-                                        : 0.0;
-    if (std::abs(loaded_start - start_time) < 1.0 &&
-        std::abs(loaded_dur - duration) < 1.0) {
-      return i;
+EntryBitset BuildWantedNameBitset(
+    const FlameChartTimelineData& timeline_data,
+    const absl::flat_hash_set<FallbackKey>& wanted_keys) {
+  const absl::flat_hash_set<absl::string_view> unique_wanted_names =
+      CollectUniqueWantedNames(wanted_keys);
+  const size_t pool_size = timeline_data.interned_string_pool.size();
+  EntryBitset global_wanted_bits;
+  global_wanted_bits.ResizeZeroed(pool_size);
+  for (size_t id = 0; id < pool_size; ++id) {
+    if (unique_wanted_names.contains(timeline_data.interned_string_pool[id])) {
+      global_wanted_bits.InsertReserved(id);
     }
   }
-  return -1;
+  return global_wanted_bits;
+}
+
+void PushFallbackCandidate(FallbackMap& fallback_map,
+                           const FlameChartTimelineData& timeline_data,
+                           const FallbackKey& key, size_t idx) {
+  const Microseconds start_us = timeline_data.EntryStartUs(idx);
+  const Microseconds dur_us = timeline_data.EntryTotalUs(idx);
+  if (!std::isfinite(start_us) || !std::isfinite(dur_us)) {
+    return;
+  }
+  fallback_map.buckets[key].push_back(FallbackCandidate{
+      .start_us = start_us,
+      .dur_us = dur_us,
+      .index = static_cast<int>(idx),
+  });
+}
+
+void SortFallbackBuckets(FallbackMap& map) {
+  for (auto& [key, bucket] : map.buckets) {
+    absl::c_sort(bucket,
+                 [](const FallbackCandidate& a, const FallbackCandidate& b) {
+                   return std::tie(a.start_us, a.index) <
+                          std::tie(b.start_us, b.index);
+                 });
+  }
+}
+
+void BuildLevelOrderedFallbackBuckets(
+    const FlameChartTimelineData& timeline_data,
+    const absl::flat_hash_set<FallbackKey>& wanted_keys,
+    bool use_name_id_bitset, const EntryBitset& global_wanted_bits,
+    FallbackMap& fallback_map) {
+  absl::flat_hash_map<std::pair<ProcessId, ThreadId>,
+                      absl::flat_hash_set<absl::string_view>>
+      wanted_names;
+  wanted_names.reserve(wanted_keys.size());
+  for (const auto& [key_pid, key_tid, key_name] : wanted_keys) {
+    wanted_names[{key_pid, key_tid}].insert(key_name);
+  }
+  const size_t total_events = timeline_data.total_events();
+  const int num_levels = timeline_data.total_levels();
+  for (int level = 0; level < num_levels; ++level) {
+    const Group* const grp = timeline_data.FindGroupForLevel(level);
+    const ProcessId pid = grp != nullptr ? grp->pid : 0;
+    const ThreadId tid = grp != nullptr ? grp->tid : 0;
+    const auto names_it = wanted_names.find({pid, tid});
+    if (names_it == wanted_names.end()) {
+      continue;
+    }
+    const absl::flat_hash_set<absl::string_view>& allowed_names =
+        names_it->second;
+    const LevelEventsView events = timeline_data.LevelEvents(level);
+    for (size_t k = 0; k < events.size(); ++k) {
+      const int i = events[k];
+      if (i < 0 || static_cast<size_t>(i) >= total_events) continue;
+      const size_t idx = static_cast<size_t>(i);
+      absl::string_view name;
+      if (use_name_id_bitset) {
+        const uint32_t glob_id = (grp != nullptr)
+                                     ? timeline_data.EntryNameId(*grp, idx)
+                                     : timeline_data.EntryNameId(idx);
+        if (!global_wanted_bits.ContainsIndex(glob_id)) {
+          continue;
+        }
+        name = timeline_data.interned_string_pool[glob_id];
+      } else {
+        name = (grp != nullptr) ? timeline_data.GetEntryName(*grp, idx)
+                                : timeline_data.GetEntryName(idx);
+      }
+      if (allowed_names.contains(name)) {
+        PushFallbackCandidate(fallback_map, timeline_data,
+                              FallbackKey(pid, tid, name), idx);
+      }
+    }
+  }
+}
+
+FallbackMap BuildFallbackMap(
+    const FlameChartTimelineData& timeline_data,
+    const absl::flat_hash_set<FallbackKey>& wanted_keys) {
+  FallbackMap fallback_map;
+  if (wanted_keys.empty()) {
+    return fallback_map;
+  }
+  const int num_loaded = static_cast<int>(timeline_data.total_events());
+  const int num_levels = timeline_data.total_levels();
+  const bool use_name_id_bitset = !timeline_data.interned_string_pool.empty() &&
+                                  timeline_data.entry_names.empty();
+
+  if (use_name_id_bitset && num_levels > 0 &&
+      timeline_data.HasPackedColumns() &&
+      timeline_data.HasContiguousLevelOrder() &&
+      timeline_data.all_levels_start_sorted) {
+    return BuildLevelBinarySearchFallbackMap(timeline_data, wanted_keys);
+  }
+
+  fallback_map.buckets.reserve(wanted_keys.size());
+  const EntryBitset global_wanted_bits =
+      use_name_id_bitset ? BuildWantedNameBitset(timeline_data, wanted_keys)
+                         : EntryBitset();
+
+  if (num_levels > 0 &&
+      (timeline_data.HasContiguousLevelOrder() ||
+       static_cast<int>(timeline_data.level_event_indices.size()) ==
+           num_loaded)) {
+    BuildLevelOrderedFallbackBuckets(timeline_data, wanted_keys,
+                                     use_name_id_bitset, global_wanted_bits,
+                                     fallback_map);
+    SortFallbackBuckets(fallback_map);
+    return fallback_map;
+  }
+
+  for (int i = 0; i < num_loaded; ++i) {
+    const size_t idx = static_cast<size_t>(i);
+    if (use_name_id_bitset &&
+        !global_wanted_bits.ContainsIndex(timeline_data.EntryNameId(idx))) {
+      continue;
+    }
+    ProcessId loaded_pid = 0;
+    ThreadId loaded_tid = 0;
+    const Group* const grp =
+        timeline_data.FindGroupForLevel(timeline_data.GetEntryLevelSafe(idx));
+    if (grp != nullptr) {
+      loaded_pid = grp->pid;
+      loaded_tid = grp->tid;
+    }
+    const absl::string_view loaded_name =
+        (grp != nullptr) ? timeline_data.GetEntryName(*grp, idx)
+                         : timeline_data.GetEntryName(idx);
+    const FallbackKey key(loaded_pid, loaded_tid, loaded_name);
+    if (wanted_keys.contains(key)) {
+      PushFallbackCandidate(fallback_map, timeline_data, key, idx);
+    }
+  }
+  SortFallbackBuckets(fallback_map);
+  return fallback_map;
+}
+
+int FindFallbackMatchedIndex(const FallbackMap& fallback_map,
+                             const FlameChartTimelineData& timeline_data,
+                             ProcessId pid, ThreadId tid,
+                             absl::string_view name, Microseconds start_time,
+                             Microseconds duration,
+                             absl::string_view target_group_name = "") {
+  if (!std::isfinite(start_time) || !std::isfinite(duration)) {
+    return -1;
+  }
+  if (fallback_map.use_level_binary_search) {
+    const auto name_it = fallback_map.wanted_name_ids.find(name);
+    if (name_it == fallback_map.wanted_name_ids.end()) {
+      return -1;
+    }
+    const auto lvl_it = fallback_map.pid_tid_levels.find({pid, tid});
+    if (lvl_it == fallback_map.pid_tid_levels.end()) {
+      return -1;
+    }
+    const Microseconds min_start = start_time - 1.0;
+    const Microseconds max_start = start_time + 1.0;
+    for (const int level : lvl_it->second) {
+      if (level < 0 || static_cast<size_t>(level + 1) >=
+                           timeline_data.level_offsets.size()) {
+        continue;
+      }
+      const Group* grp = timeline_data.FindGroupForLevel(level);
+      if (!target_group_name.empty() &&
+          (grp == nullptr || grp->name != target_group_name)) {
+        continue;
+      }
+      const LevelEventsView events = timeline_data.LevelEvents(level);
+      const size_t first = events.PartitionPoint([&](int idx) {
+        return timeline_data.EntryStartUs(idx) < min_start;
+      });
+      for (size_t k = first; k < events.size(); ++k) {
+        const size_t idx = static_cast<size_t>(events[k]);
+        const Microseconds s = timeline_data.EntryStartUs(idx);
+        if (s > max_start) {
+          break;
+        }
+        if (!(std::abs(s - start_time) < 1.0 &&
+              std::abs(timeline_data.EntryTotalUs(idx) - duration) < 1.0)) {
+          continue;
+        }
+        const uint32_t glob_id = (grp != nullptr)
+                                     ? timeline_data.EntryNameId(*grp, idx)
+                                     : timeline_data.EntryNameId(idx);
+        if (absl::c_linear_search(name_it->second, glob_id)) {
+          return static_cast<int>(idx);
+        }
+      }
+    }
+    return -1;
+  }
+
+  const auto bucket_it = fallback_map.buckets.find(FallbackKey(pid, tid, name));
+  if (bucket_it == fallback_map.buckets.end()) {
+    return -1;
+  }
+  const std::vector<FallbackCandidate>& bucket = bucket_it->second;
+  const Microseconds min_start = start_time - 1.0;
+  const Microseconds max_start = start_time + 1.0;
+  std::vector<FallbackCandidate>::const_iterator it = absl::c_lower_bound(
+      bucket, min_start, [](const FallbackCandidate& c, Microseconds bound) {
+        return c.start_us < bound;
+      });
+  int best_index = -1;
+  for (; it != bucket.end() && it->start_us <= max_start; ++it) {
+    if (!(std::abs(it->start_us - start_time) < 1.0 &&
+          std::abs(it->dur_us - duration) < 1.0)) {
+      continue;
+    }
+    if (!target_group_name.empty()) {
+      const Group* grp = timeline_data.FindGroupForLevel(
+          timeline_data.GetEntryLevelSafe(static_cast<size_t>(it->index)));
+      if (grp == nullptr || grp->name != target_group_name) {
+        continue;
+      }
+    }
+    if (best_index == -1 || it->index < best_index) {
+      best_index = it->index;
+    }
+  }
+  return best_index;
 }
 
 void ApplySnappingToEdge(Microseconds time, Microseconds threshold,
@@ -644,46 +983,37 @@ bool IsVirtualHeader(const Group* group) {
           group->name == kPinnedHeaderName);
 }
 
-// Returns true if any argument key or value in `args` contains `query`
-// (case-insensitive), ignoring synthetic default HLO module entries.
-bool MatchesArgsMap(const absl::flat_hash_map<std::string, std::string>& args,
-                    absl::string_view query) {
-  for (const auto& [key, value] : args) {
-    if (key == kHloModule && value == kHloModuleDefault) {
-      continue;
-    }
-    if (absl::StrContainsIgnoreCase(key, query) ||
-        absl::StrContainsIgnoreCase(value, query)) {
-      return true;
-    }
-  }
-  return false;
-}
-
-// Returns true if the event at `index` in `data` matches `query` by event name,
-// dense `entry_args`, `sparse_entry_args`, or columnar event args
-// (case-insensitive).
+// Returns true if the event at `index` (with already-fetched `name`) matches
+// `query` by event name or any effective display argument (case-insensitive),
+// ignoring synthetic default HLO module entries.
 bool MatchesSearchQuery(const FlameChartTimelineData& data, int index,
-                        absl::string_view query) {
-  if (index < 0 || index >= data.entry_names.size()) {
+                        absl::string_view query, absl::string_view name) {
+  if (index < 0 || static_cast<size_t>(index) >= data.total_events()) {
     return false;
   }
-  if (absl::StrContainsIgnoreCase(data.entry_names[index], query)) {
+  if (absl::StrContainsIgnoreCase(name, query)) {
     return true;
   }
-  const size_t idx = static_cast<size_t>(index);
-  if (idx < data.entry_args.size()) {
-    return MatchesArgsMap(data.entry_args[idx], query);
-  }
-  if (const auto it = data.sparse_entry_args.find(idx);
-      it != data.sparse_entry_args.end()) {
-    return MatchesArgsMap(it->second, query);
-  }
-  if (data.HasEntryArgs(idx) &&
-      (data.entry_arg_flags[idx] != 0 || data.entry_hlo_module_ids[idx] != 0)) {
-    return MatchesArgsMap(data.GetEntryArgs(idx), query);
-  }
-  return false;
+  bool matched = false;
+  data.ForEachEntryArg(
+      static_cast<size_t>(index),
+      [&](absl::string_view key, absl::string_view value) {
+        if (key == kHloModule && value == kHloModuleDefault) {
+          return true;
+        }
+        if (absl::StrContainsIgnoreCase(key, query) ||
+            absl::StrContainsIgnoreCase(value, query)) {
+          matched = true;
+          return false;
+        }
+        return true;
+      });
+  return matched;
+}
+
+bool IsSearchableFlameEvent(const TraceEvent& event) {
+  return event.ph == Phase::kComplete || event.ph == Phase::kInstant ||
+         event.ph == Phase::kInstantDeprecated;
 }
 
 // Escapes a string for safe inclusion inside a JSON string literal.
@@ -964,10 +1294,27 @@ void RemapTimelineLevelsAfterShift(FlameChartTimelineData& data,
       new_offsets[level] += new_offsets[level - 1];
     }
     data.level_offsets = std::move(new_offsets);
+    if (!data.level_stats.empty()) {
+      std::vector<FlameChartTimelineData::LevelStats> new_stats(
+          new_total_levels);
+      const int old_stats_levels =
+          std::min<int>(old_total_levels, data.level_stats.size());
+      for (int level = 0; level < old_stats_levels; ++level) {
+        const int new_level = level + level_shift[level];
+        if (new_level >= 0 && new_level < new_total_levels) {
+          new_stats[new_level] = data.level_stats[level];
+        }
+      }
+      data.level_stats = std::move(new_stats);
+    }
   } else if (new_total_levels > data.total_levels()) {
     const size_t last_offset =
         data.level_offsets.empty() ? 0 : data.level_offsets.back();
     data.level_offsets.resize(new_total_levels + 1, last_offset);
+    if (!data.level_stats.empty() &&
+        new_total_levels > static_cast<int>(data.level_stats.size())) {
+      data.level_stats.resize(new_total_levels);
+    }
   }
 }
 
@@ -1237,14 +1584,362 @@ void ObservedTrackLevels::RecordGroupLevels(absl::Span<const Group> groups,
   }
 }
 
-int FlameChartTimelineData::FindEventIndexAt(int level, Microseconds ts) const {
-  absl::Span<const int> indices = level_events(level);
-  auto it = std::upper_bound(
-      indices.begin(), indices.end(), ts,
-      [&](Microseconds t, int idx) { return t < entry_start_times[idx]; });
-  if (it == indices.begin()) return -1;
-  const int idx = *std::prev(it);
-  return entry_start_times[idx] + entry_total_times[idx] >= ts ? idx : -1;
+void FlameChartTimelineData::ShrinkToFit() {
+  ForEachEntryColumn([](auto& col) { col.shrink_to_fit(); });
+  level_event_indices.shrink_to_fit();
+  level_offsets.shrink_to_fit();
+  flow_lines.shrink_to_fit();
+  interned_string_pool.shrink_to_fit();
+  hlo_module_table.shrink_to_fit();
+  hlo_op_table.shrink_to_fit();
+  hlo_track_rules.shrink_to_fit();
+  non_zero_uids_by_event_index.shrink_to_fit();
+  sparse_entry_group_ids.shrink_to_fit();
+  sparse_entry_hlo_module_indices.shrink_to_fit();
+  sparse_entry_hlo_op_indices.shrink_to_fit();
+  sparse_self_times.Seal(total_events());
+  packed_start_ps_.shrink_to_fit();
+  packed_total_ps_.shrink_to_fit();
+  compact_name_u16_.shrink_to_fit();
+  compact_name_u32_.shrink_to_fit();
+  level_to_group_index.shrink_to_fit();
+  level_stats.shrink_to_fit();
+  for (Group& grp : groups) {
+    grp.local_name_ids.shrink_to_fit();
+  }
+}
+
+const FlameChartTimelineData::HloTrackRule*
+FlameChartTimelineData::FindHloTrackRule(size_t index) const {
+  if (hlo_track_rules.empty()) return nullptr;
+  const std::vector<HloTrackRule>::const_iterator it = absl::c_upper_bound(
+      hlo_track_rules, index, [](size_t target, const HloTrackRule& r) {
+        return target < r.end_entry;
+      });
+  if (it != hlo_track_rules.end() && index >= it->begin_entry) {
+    return &(*it);
+  }
+  return nullptr;
+}
+
+namespace {
+
+std::optional<uint32_t> FindModuleIntervalIndex(
+    absl::Span<const ModuleInterval> intervals, Microseconds ts) {
+  const absl::Span<const ModuleInterval>::const_iterator it =
+      absl::c_lower_bound(
+          intervals, ts, [](const ModuleInterval& m, Microseconds target_ts) {
+            return m.end <= target_ts;
+          });
+  if (it != intervals.end() && ts >= it->start && ts < it->end) {
+    return it->module_index;
+  }
+  return std::nullopt;
+}
+
+enum class HloOpFallback { kTableOnly, kAllowStringPool };
+
+struct ResolvedHloOp {
+  uint32_t index = 0;
+  bool from_string_pool = false;
+};
+
+ResolvedHloOp ResolveEntryHloOp(const FlameChartTimelineData& data,
+                                size_t index, HloOpFallback fallback) {
+  if (index < data.entry_hlo_op_indices.size()) {
+    return {.index = data.entry_hlo_op_indices[index],
+            .from_string_pool = false};
+  }
+  if (const std::optional<uint32_t> explicit_op =
+          data.sparse_entry_hlo_op_indices.Find(index);
+      explicit_op.has_value()) {
+    return {.index = *explicit_op, .from_string_pool = false};
+  }
+  const FlameChartTimelineData::HloTrackRule* const rule =
+      data.FindHloTrackRule(index);
+  if (rule == nullptr) {
+    return {};
+  }
+  if (rule->use_op_intervals &&
+      rule->op_intervals_index < data.hlo_op_intervals.size() &&
+      (index < data.entry_start_times.size() ||
+       index < data.packed_start_ps_.size())) {
+    if (const std::optional<uint32_t> interval_idx = FindModuleIntervalIndex(
+            data.hlo_op_intervals[rule->op_intervals_index],
+            data.EntryStartUs(index));
+        interval_idx.has_value() && *interval_idx != 0) {
+      return {.index = *interval_idx, .from_string_pool = false};
+    }
+  }
+  if (fallback == HloOpFallback::kAllowStringPool && rule->is_xla_ops &&
+      (index < data.entry_name_indices.size() ||
+       index < data.packed_start_ps_.size())) {
+    return {.index = data.EntryNameId(index), .from_string_pool = true};
+  }
+  return {};
+}
+
+}  // namespace
+
+uint32_t FlameChartTimelineData::GetEntryHloOpTableIndex(size_t index) const {
+  return ResolveEntryHloOp(*this, index, HloOpFallback::kTableOnly).index;
+}
+
+uint32_t FlameChartTimelineData::GetEntryHloOpIndex(size_t index) const {
+  const ResolvedHloOp resolved =
+      ResolveEntryHloOp(*this, index, HloOpFallback::kAllowStringPool);
+  if (resolved.from_string_pool) {
+    DCHECK(interned_string_pool.empty() || interned_string_pool[0].empty());
+  }
+  return resolved.index;
+}
+
+bool FlameChartTimelineData::HasEntryHloOp(size_t index) const {
+  return !GetEntryHloOp(index).empty();
+}
+
+uint32_t FlameChartTimelineData::GetEntryHloModuleIndex(size_t index) const {
+  if (index < entry_hlo_module_indices.size()) {
+    return entry_hlo_module_indices[index];
+  }
+  if (const std::optional<uint32_t> explicit_mod =
+          sparse_entry_hlo_module_indices.Find(index);
+      explicit_mod.has_value()) {
+    return *explicit_mod;
+  }
+  if (const HloTrackRule* rule = FindHloTrackRule(index); rule != nullptr) {
+    uint32_t mod_idx = rule->default_module_index;
+    if (rule->use_module_intervals &&
+        rule->module_intervals_index < hlo_module_intervals.size() &&
+        (index < entry_start_times.size() || index < packed_start_ps_.size())) {
+      if (const std::optional<uint32_t> interval_idx = FindModuleIntervalIndex(
+              hlo_module_intervals[rule->module_intervals_index],
+              EntryStartUs(index));
+          interval_idx.has_value()) {
+        mod_idx = *interval_idx;
+      }
+    }
+    return mod_idx;
+  }
+  return 0;
+}
+
+absl::string_view FlameChartTimelineData::GetEntryHloOp(size_t index) const {
+  const ResolvedHloOp resolved =
+      ResolveEntryHloOp(*this, index, HloOpFallback::kAllowStringPool);
+  if (resolved.from_string_pool) {
+    return resolved.index < interned_string_pool.size()
+               ? absl::string_view(interned_string_pool[resolved.index])
+               : "";
+  }
+  return resolved.index < hlo_op_table.size()
+             ? absl::string_view(hlo_op_table[resolved.index])
+             : "";
+}
+
+absl::string_view FlameChartTimelineData::GetEntryHloModule(
+    size_t index) const {
+  const uint32_t mod_idx = GetEntryHloModuleIndex(index);
+  if (mod_idx < hlo_module_table.size() && !hlo_module_table[mod_idx].empty()) {
+    return hlo_module_table[mod_idx];
+  }
+  return kHloModuleDefault;
+}
+
+void FlameChartTimelineData::RebuildLevelToGroupIndex() {
+  if (groups.empty()) {
+    level_to_group_index.clear();
+    return;
+  }
+  int max_level = total_levels();
+  for (const Group& grp : groups) {
+    if (grp.level_count > 0) {
+      max_level = std::max(max_level, grp.start_level + grp.level_count);
+    } else {
+      max_level = std::max(max_level, grp.start_level + 1);
+    }
+  }
+  level_to_group_index.assign(max_level, -1);
+  for (size_t i = 0; i < groups.size(); ++i) {
+    const Group& grp = groups[i];
+    const int next_start =
+        (i + 1 < groups.size()) ? groups[i + 1].start_level : max_level;
+    const int begin = std::max(0, grp.start_level);
+    int end = std::min(max_level, next_start);
+    if (grp.level_count > 0 && grp.start_level < max_level - grp.level_count) {
+      end = std::min(end, grp.start_level + grp.level_count);
+    }
+    for (int lvl = begin; lvl < end; ++lvl) {
+      level_to_group_index[lvl] = static_cast<int32_t>(i);
+    }
+  }
+}
+
+int FlameChartTimelineData::FindEventIndexAt(int level, Microseconds ts,
+                                             EndBound end_bound) const {
+  const LevelEventsView events = LevelEvents(level);
+  const size_t num_events = total_events();
+  const size_t pos = events.PartitionPoint([this, num_events, ts](int idx) {
+    if (idx < 0 || static_cast<size_t>(idx) >= num_events) return true;
+    return EntryStartUs(idx) <= ts;
+  });
+  if (pos == 0) return -1;
+  const int idx = events[pos - 1];
+  if (idx < 0 || static_cast<size_t>(idx) >= num_events) return -1;
+  const Microseconds start = EntryStartUs(idx);
+  const Microseconds end = start + EntryTotalUs(idx);
+  if (start > ts) return -1;
+  const bool within_end =
+      (end_bound == EndBound::kInclusive) ? (end >= ts) : (end > ts);
+  return within_end ? idx : -1;
+}
+
+void FlameChartTimelineData::ForEachEntryArg(
+    size_t index,
+    absl::FunctionRef<bool(absl::string_view key, absl::string_view value)> fn)
+    const {
+  const auto sparse_it = sparse_entry_args.find(index);
+  const bool has_sparse = (sparse_it != sparse_entry_args.end());
+
+  // Legacy DataProvider columnar arg reconstruction path.
+  if (index < entry_arg_flags.size() && index < entry_names.size() &&
+      index < entry_serials.size() && index < entry_hlo_module_ids.size() &&
+      entry_name_indices.empty() && packed_start_ps_.empty()) {
+    if (has_sparse) {
+      for (const auto& [key, value] : sparse_it->second) {
+        if (!fn(key, value)) {
+          return;
+        }
+      }
+      return;
+    }
+    const uint8_t flags = entry_arg_flags[index];
+    if ((flags & kEntryArgHasUid) != 0) {
+      if (!fn("uid", absl::AlphaNum(entry_serials[index]).Piece())) {
+        return;
+      }
+    }
+    if ((flags & kEntryArgHasGroupId) != 0) {
+      if (const std::optional<int64_t> group_id =
+              sparse_entry_group_ids.Find(index);
+          group_id.has_value()) {
+        if (!fn("group_id", absl::AlphaNum(*group_id).Piece())) {
+          return;
+        }
+      }
+    }
+    if ((flags & kEntryArgHloOpFromName) != 0) {
+      if (!fn(kHloOp, entry_names[index])) {
+        return;
+      }
+    }
+    const uint32_t mod_id = entry_hlo_module_ids[index];
+    const absl::string_view mod_name =
+        (mod_id == 0 || mod_id > hlo_module_names.size())
+            ? kHloModuleDefault
+            : absl::string_view(hlo_module_names[mod_id - 1]);
+    fn(kHloModule, mod_name);
+    return;
+  }
+
+  if (!has_sparse && index >= entry_name_indices.size() &&
+      index >= entry_names.size() && index >= packed_start_ps_.size()) {
+    return;
+  }
+
+  const uint32_t hlo_module_idx = GetEntryHloModuleIndex(index);
+  const bool has_columnar_hlo_module =
+      hlo_module_idx != 0 && hlo_module_idx < hlo_module_table.size() &&
+      !hlo_module_table[hlo_module_idx].empty();
+
+  const bool index_fits_u32 = [&]() {
+    if constexpr (sizeof(size_t) > sizeof(uint32_t)) {
+      return index <=
+             static_cast<size_t>(std::numeric_limits<uint32_t>::max());
+    }
+    return true;
+  }();
+
+  std::optional<uint32_t> cached_uid;
+  bool uid_checked = false;
+  const auto find_uid = [&]() -> const std::optional<uint32_t>& {
+    if (!uid_checked) {
+      uid_checked = true;
+      if (index_fits_u32) {
+        cached_uid = non_zero_uids_by_event_index.Find(
+            static_cast<uint32_t>(index));
+      }
+    }
+    return cached_uid;
+  };
+
+  std::optional<int64_t> cached_group_id;
+  bool group_id_checked = false;
+  const auto find_group_id = [&]() -> const std::optional<int64_t>& {
+    if (!group_id_checked) {
+      group_id_checked = true;
+      cached_group_id = sparse_entry_group_ids.Find(index);
+    }
+    return cached_group_id;
+  };
+
+  if (has_sparse) {
+    for (const auto& [key, value] : sparse_it->second) {
+      if (has_columnar_hlo_module && key == kHloModule) {
+        continue;
+      }
+      if (!fn(key, value)) {
+        return;
+      }
+    }
+    if (entry_name_indices.empty() && packed_start_ps_.empty() &&
+        entry_hlo_module_indices.empty() && entry_hlo_op_indices.empty() &&
+        sparse_entry_hlo_module_indices.empty() &&
+        sparse_entry_hlo_op_indices.empty() && hlo_track_rules.empty() &&
+        !find_uid().has_value() && !find_group_id().has_value()) {
+      return;
+    }
+  }
+
+  if (!has_sparse || !sparse_it->second.contains("uid")) {
+    if (const std::optional<uint32_t> uid = find_uid(); uid.has_value()) {
+      if (!fn("uid", absl::AlphaNum(*uid).Piece())) {
+        return;
+      }
+    }
+  }
+  if (!has_sparse || !sparse_it->second.contains("group_id")) {
+    if (const std::optional<int64_t> group_id = find_group_id();
+        group_id.has_value()) {
+      if (!fn("group_id", absl::AlphaNum(*group_id).Piece())) {
+        return;
+      }
+    }
+  }
+  if (!has_sparse || !sparse_it->second.contains(kHloOp)) {
+    const absl::string_view hlo_op = GetEntryHloOp(index);
+    if (!hlo_op.empty() && !fn(kHloOp, hlo_op)) {
+      return;
+    }
+  }
+  if (has_columnar_hlo_module) {
+    fn(kHloModule, hlo_module_table[hlo_module_idx]);
+  } else if ((!has_sparse || !sparse_it->second.contains(kHloModule)) &&
+             (index < entry_hlo_module_indices.size() ||
+              !sparse_entry_hlo_module_indices.empty() ||
+              !hlo_module_table.empty())) {
+    fn(kHloModule, kHloModuleDefault);
+  }
+}
+
+absl::flat_hash_map<std::string, std::string>
+FlameChartTimelineData::GetEntryArgs(size_t index) const {
+  absl::flat_hash_map<std::string, std::string> args;
+  ForEachEntryArg(index, [&](absl::string_view key, absl::string_view value) {
+    args.emplace(std::string(key), std::string(value));
+    return true;
+  });
+  return args;
 }
 
 Pixel Timeline::CalculateTrackManagementButtonWidth(int button_count) {
@@ -2319,46 +3014,36 @@ void Timeline::UpdateTimelineData(
   EventId selected_event_id = 0;
   ProcessId selected_pid = 0;
   ThreadId selected_tid = 0;
+  std::string selected_group_name;
   std::string selected_name;
   Microseconds selected_start = 0.0;
   Microseconds selected_dur = 0.0;
 
   if (selected_event_index_ >= 0 &&
-      selected_event_index_ <
-          static_cast<int>(timeline_data_.entry_names.size())) {
+      static_cast<size_t>(selected_event_index_) <
+          timeline_data_.total_events()) {
     had_selected_event = true;
     selected_event_id =
-        (selected_event_index_ <
-         static_cast<int>(timeline_data_.entry_event_ids.size()))
-            ? timeline_data_.entry_event_ids[selected_event_index_]
-            : 0;
-    if (selected_event_index_ <
-        static_cast<int>(timeline_data_.entry_levels.size())) {
-      if (const Group* grp = timeline_data_.FindGroupForLevel(
-              timeline_data_.entry_levels[selected_event_index_])) {
+        GetEventIdFromData(timeline_data_, selected_event_index_);
+    const int level = timeline_data_.GetEntryLevelSafe(selected_event_index_);
+    if (level >= 0) {
+      if (const Group* grp = timeline_data_.FindGroupForLevel(level)) {
         selected_pid = grp->pid;
         selected_tid = grp->tid;
+        selected_group_name = grp->name;
       }
     }
-    selected_name = timeline_data_.entry_names[selected_event_index_];
-    selected_start =
-        (selected_event_index_ <
-         static_cast<int>(timeline_data_.entry_start_times.size()))
-            ? timeline_data_.entry_start_times[selected_event_index_]
-            : 0.0;
-    selected_dur = (selected_event_index_ <
-                    static_cast<int>(timeline_data_.entry_total_times.size()))
-                       ? timeline_data_.entry_total_times[selected_event_index_]
-                       : 0.0;
+    selected_name = std::string(GetEventName(selected_event_index_));
+    selected_start = timeline_data_.EntryStartUs(selected_event_index_);
+    selected_dur = timeline_data_.EntryTotalUs(selected_event_index_);
   }
   const bool had_selected_event_dependencies =
       had_selected_event && dependencies_.event_index == selected_event_index_;
 
   if ((stash_full_overview_on_next_update_ || is_full_overview_data_) &&
-      !saved_full_overview_.has_value() &&
-      !timeline_data_.entry_start_times.empty()) {
-    if (is_compacted_ && timeline_data_.entry_start_times.size() >
-                             max_uncompacted_overview_entries_) {
+      !saved_full_overview_.has_value() && timeline_data_.total_events() > 0) {
+    if (is_compacted_ &&
+        timeline_data_.total_events() > max_uncompacted_overview_entries_) {
       CompactTimelineDataToMipOverview();
       UploadGpuFlameInstances();
     }
@@ -2406,6 +3091,7 @@ void Timeline::UpdateTimelineData(
   UpdateLevelPositions(data);
   timeline_data_ = std::move(data);
   counter_track_colors_dirty_ = true;
+  timeline_data_.RebuildLevelToGroupIndex();
   // Resolved event indices do not apply to the new data. The names are
   // resolved again below if the same op stays selected.
   EventDependencies old_dependencies = std::exchange(dependencies_, {});
@@ -2416,7 +3102,8 @@ void Timeline::UpdateTimelineData(
 
   // Reconcile loaded_index for all search results against the new
   // timeline_data_.
-  const int num_loaded = timeline_data_.entry_event_ids.size();
+  const int num_loaded =
+      static_cast<int>(timeline_data_.entry_event_ids.size());
   absl::flat_hash_map<EventId, int> event_id_to_loaded_index;
   if (!search_results_.empty() ||
       (had_selected_event && selected_event_id != 0)) {
@@ -2427,28 +3114,38 @@ void Timeline::UpdateTimelineData(
     }
   }
 
-  std::optional<absl::flat_hash_map<FallbackKey, std::vector<int>>>
-      lazy_loaded_events;
+  std::optional<FallbackMap> lazy_loaded_events;
+  auto ensure_fallback_map = [&]() -> const FallbackMap& {
+    if (!lazy_loaded_events.has_value()) {
+      absl::flat_hash_set<FallbackKey> wanted_keys;
+      wanted_keys.reserve(search_results_.size() +
+                          (had_selected_event ? 1 : 0));
+      for (const SearchResult& res : search_results_) {
+        wanted_keys.emplace(res.pid, res.tid, res.name);
+      }
+      if (had_selected_event) {
+        wanted_keys.emplace(selected_pid, selected_tid, selected_name);
+      }
+      lazy_loaded_events = BuildFallbackMap(timeline_data_, wanted_keys);
+    }
+    return *lazy_loaded_events;
+  };
 
   matching_event_indices_.clear();
   if (!search_results_.empty()) {
-    matching_event_indices_.reserve(
-        std::max(timeline_data_.entry_event_ids.size(),
-                 timeline_data_.entry_names.size()));
+    matching_event_indices_.reserve(GetEntryCount());
   }
   for (SearchResult& result : search_results_) {
     if (const auto it = event_id_to_loaded_index.find(result.event_id);
         it != event_id_to_loaded_index.end()) {
       result.loaded_index = it->second;
     } else {
-      if (!lazy_loaded_events.has_value()) {
-        lazy_loaded_events = BuildFallbackMap(timeline_data_);
-      }
       result.loaded_index = FindFallbackMatchedIndex(
-          *lazy_loaded_events, timeline_data_, result.pid, result.tid,
+          ensure_fallback_map(), timeline_data_, result.pid, result.tid,
           result.name, result.start_time, result.duration);
       if (result.loaded_index != -1) {
-        result.event_id = timeline_data_.entry_event_ids[result.loaded_index];
+        result.event_id =
+            GetEventIdFromData(timeline_data_, result.loaded_index);
       }
     }
     if (result.loaded_index != -1) {
@@ -2459,7 +3156,8 @@ void Timeline::UpdateTimelineData(
   if (pending_navigation_event_id_.has_value()) {
     int matched_index = -1;
     if (current_search_result_index_ >= 0 &&
-        current_search_result_index_ < search_results_.size()) {
+        current_search_result_index_ <
+            static_cast<int>(search_results_.size())) {
       matched_index =
           search_results_.at(current_search_result_index_).loaded_index;
     }
@@ -2469,10 +3167,13 @@ void Timeline::UpdateTimelineData(
       pending_navigation_event_id_.reset();
     }
   } else if (current_search_result_index_ >= 0 &&
-             current_search_result_index_ < search_results_.size()) {
+             current_search_result_index_ <
+                 static_cast<int>(search_results_.size())) {
     const SearchResult& active =
         search_results_.at(current_search_result_index_);
     selected_event_index_ = active.loaded_index;
+  } else if (current_search_result_index_ >= 0) {
+    selected_event_index_ = -1;
   } else if (had_selected_event) {
     // Decouple selection re-indexing without mutating viewport scroll.
     int new_selected_index = -1;
@@ -2482,13 +3183,22 @@ void Timeline::UpdateTimelineData(
         new_selected_index = it->second;
       }
     }
-    if (new_selected_index == -1) {
-      if (!lazy_loaded_events.has_value()) {
-        lazy_loaded_events = BuildFallbackMap(timeline_data_);
+    if (new_selected_index != -1 &&
+        static_cast<size_t>(new_selected_index) <
+            timeline_data_.total_events()) {
+      if (const Group* grp = timeline_data_.FindGroupForLevel(
+              timeline_data_.GetEntryLevelSafe(new_selected_index))) {
+        if (grp->pid != selected_pid || grp->tid != selected_tid ||
+            (!selected_group_name.empty() &&
+             grp->name != selected_group_name)) {
+          new_selected_index = -1;
+        }
       }
+    }
+    if (new_selected_index == -1) {
       new_selected_index = FindFallbackMatchedIndex(
-          *lazy_loaded_events, timeline_data_, selected_pid, selected_tid,
-          selected_name, selected_start, selected_dur);
+          ensure_fallback_map(), timeline_data_, selected_pid, selected_tid,
+          selected_name, selected_start, selected_dur, selected_group_name);
     }
     selected_event_index_ = new_selected_index;
   } else if (current_search_result_index_ < 0) {
@@ -2504,9 +3214,8 @@ void Timeline::UpdateTimelineData(
   // indices refer to the events that are kept.
   if (had_selected_event_dependencies && dependencies_.event_index == -1 &&
       selected_event_index_ >= 0 &&
-      selected_event_index_ <
-          static_cast<int>(timeline_data_.entry_names.size()) &&
-      timeline_data_.entry_names[selected_event_index_] == selected_name) {
+      selected_event_index_ < static_cast<int>(GetEntryCount()) &&
+      GetEventName(selected_event_index_) == selected_name) {
     SetSelectedEventDependencies(std::move(old_dependencies.operand_names),
                                  std::move(old_dependencies.consumer_names));
   } else if (had_selected_event_dependencies && selected_event_index_ == -1) {
@@ -2526,6 +3235,16 @@ void Timeline::UpdateTimelineData(
 void Timeline::RebuildEntryColors() {
   const auto& trace_colors = palette_.GetTraceColors();
   cached_trace_colors_version_ = palette_.GetTraceVersion();
+  if (!timeline_data_.interned_string_pool.empty()) {
+    const size_t n = timeline_data_.interned_string_pool.size();
+    entry_colors_.resize(n);
+    for (size_t i = 0; i < n; ++i) {
+      entry_colors_[i] =
+          GetColorForId(timeline_data_.interned_string_pool[i], trace_colors);
+    }
+    RebuildGroupAccentColors();
+    return;
+  }
   const size_t n = timeline_data_.entry_names.size();
   entry_colors_.resize(n);
   absl::string_view last_name;
@@ -2551,97 +3270,113 @@ void Timeline::RebuildGroupAccentColors() {
   constexpr size_t kMaxSampledEventsPerGroup = 8192;
 
   const size_t group_count = timeline_data_.groups.size();
+  const size_t total_events = timeline_data_.total_events();
   group_accent_colors_.assign(group_count, 0);
-  const auto& total_times = timeline_data_.entry_total_times;
-  absl::InlinedVector<std::pair<ImU32, double>, kMaxColors> color_weights;
+  std::pair<ImU32, double> color_weights[kMaxColors];
+  size_t color_weights_count = 0;
+  auto add_color_weight = [&](ImU32 color, double weight) {
+    for (size_t k = 0; k < color_weights_count; ++k) {
+      if (color_weights[k].first == color) {
+        color_weights[k].second += weight;
+        return;
+      }
+    }
+    if (color_weights_count < kMaxColors) {
+      color_weights[color_weights_count++] = {color, weight};
+    }
+  };
   for (size_t group_index = 0; group_index < group_count; ++group_index) {
     const Group& group = timeline_data_.groups[group_index];
     if (group.type != Group::Type::kFlame ||
         group.nesting_level == kProcessNestingLevel) {
       continue;
     }
-    color_weights.clear();
+    color_weights_count = 0;
     const int start_level = std::max(0, group.start_level);
     const int end_level =
         std::min(GetNextGroupStartLevel(timeline_data_, group_index),
                  timeline_data_.total_levels());
     size_t group_event_count = 0;
     for (int level = start_level; level < end_level; ++level) {
-      group_event_count += timeline_data_.level_events(level).size();
+      group_event_count += timeline_data_.LevelEventCount(level);
     }
     // A single stride across all levels keeps the sample uniform, so levels
     // keep their relative weights.
     const size_t stride =
         std::max<size_t>(1, group_event_count / kMaxSampledEventsPerGroup);
     for (int level = start_level; level < end_level; ++level) {
-      const absl::Span<const int> indices = timeline_data_.level_events(level);
-      for (size_t i = 0; i < indices.size(); i += stride) {
-        const int event_index = indices[i];
+      const LevelEventsView events = timeline_data_.LevelEvents(level);
+      for (size_t i = 0; i < events.size(); i += stride) {
+        const int event_index = events[i];
         if (event_index < 0 ||
-            static_cast<size_t>(event_index) >= entry_colors_.size() ||
-            static_cast<size_t>(event_index) >= total_times.size()) {
+            static_cast<size_t>(event_index) >= total_events) {
           continue;
         }
-        const ImU32 color = entry_colors_[event_index];
+        const ImU32 color = GetEventColor(&group, event_index);
         // Weight by duration so the accent matches the color that covers the
         // most area on the canvas.
-        const double weight = std::max(total_times[event_index], 1e-3);
-        auto it = absl::c_find_if(color_weights, [color](const auto& entry) {
-          return entry.first == color;
-        });
-        if (it != color_weights.end()) {
-          it->second += weight;
-        } else if (color_weights.size() < kMaxColors) {
-          // Trace colors come from a palette of at most `kMaxColors` colors,
-          // so this bound only guards the linear search above.
-          color_weights.push_back({color, weight});
-        }
+        const double weight =
+            std::max(timeline_data_.EntryTotalUs(event_index), 1e-3);
+        add_color_weight(color, weight);
       }
     }
-    if (!color_weights.empty()) {
-      group_accent_colors_[group_index] =
-          absl::c_max_element(color_weights, [](const auto& a, const auto& b) {
-            return a.second < b.second;
-          })->first;
+    if (color_weights_count > 0) {
+      size_t best_idx = 0;
+      for (size_t k = 1; k < color_weights_count; ++k) {
+        if (color_weights[best_idx].second < color_weights[k].second) {
+          best_idx = k;
+        }
+      }
+      group_accent_colors_[group_index] = color_weights[best_idx].first;
     }
   }
 }
 
-absl::Span<const int>::const_iterator Timeline::FindFirstVisibleEventIterator(
-    int global_level, absl::Span<const int> event_indices,
-    Microseconds min_end_time, bool include_equal) const {
+size_t Timeline::FindFirstVisibleEventIndex(int global_level,
+                                            LevelEventsView events,
+                                            Microseconds min_end_time,
+                                            bool include_equal) const {
+  if (events.empty()) return 0;
   if (global_level >= 0 &&
       static_cast<size_t>(global_level) < level_mip_pyramids_.size()) {
-    const auto& prefix_max =
+    const std::vector<Microseconds>& prefix_max =
         level_mip_pyramids_[global_level].raw_prefix_max_ends;
-    if (!prefix_max.empty() && prefix_max.size() == event_indices.size() &&
-        timeline_data_.level_events(global_level).data() ==
-            event_indices.data()) {
-      const auto it = include_equal
-                          ? std::lower_bound(prefix_max.begin(),
-                                             prefix_max.end(), min_end_time)
-                          : std::upper_bound(prefix_max.begin(),
-                                             prefix_max.end(), min_end_time);
-      return event_indices.begin() +
-             static_cast<ptrdiff_t>(it - prefix_max.begin());
+    bool matches_level = false;
+    if (events.is_contiguous()) {
+      if (timeline_data_.HasContiguousLevelOrder()) {
+        const auto [lvl_start, lvl_end] =
+            timeline_data_.LevelEventRange(global_level);
+        matches_level = (events.start_index() == lvl_start &&
+                         lvl_end - lvl_start == events.size());
+      }
+    } else {
+      const absl::Span<const int> level_span =
+          timeline_data_.level_events(global_level);
+      matches_level = (!timeline_data_.HasContiguousLevelOrder() &&
+                       level_span.data() == events.raw_span().data() &&
+                       level_span.size() == events.size());
+    }
+    if (!prefix_max.empty() && prefix_max.size() == events.size() &&
+        matches_level) {
+      const std::vector<Microseconds>::const_iterator it =
+          include_equal
+              ? std::lower_bound(prefix_max.begin(), prefix_max.end(),
+                                 min_end_time)
+              : std::upper_bound(prefix_max.begin(), prefix_max.end(),
+                                 min_end_time);
+      return static_cast<size_t>(it - prefix_max.begin());
     }
   }
-  return std::lower_bound(
-      event_indices.begin(), event_indices.end(), min_end_time,
-      [&](int event_index, Microseconds time) {
-        if (event_index < 0 ||
-            static_cast<size_t>(event_index) >=
-                timeline_data_.entry_start_times.size() ||
-            static_cast<size_t>(event_index) >=
-                timeline_data_.entry_total_times.size()) {
-          return false;
-        }
-        const Microseconds end =
-            timeline_data_.entry_start_times[event_index] +
-            ClampNonNegativeDuration(
-                timeline_data_.entry_total_times[event_index]);
-        return include_equal ? (end < time) : (end <= time);
-      });
+  const size_t total_events = timeline_data_.total_events();
+  return events.PartitionPoint([&](int event_index) {
+    if (event_index < 0 || static_cast<size_t>(event_index) >= total_events) {
+      return false;
+    }
+    const Microseconds end =
+        timeline_data_.EntryStartUs(event_index) +
+        ClampNonNegativeDuration(timeline_data_.EntryTotalUs(event_index));
+    return include_equal ? (end < min_end_time) : (end <= min_end_time);
+  });
 }
 
 void Timeline::BuildLevelMipPyramids() {
@@ -2653,21 +3388,20 @@ void Timeline::BuildLevelMipPyramids() {
     return;
   }
 
-  const auto& start_times = timeline_data_.entry_start_times;
-  const auto& total_times = timeline_data_.entry_total_times;
+  const size_t total_events = timeline_data_.total_events();
 
-  if (!start_times.empty()) {
+  if (total_events > 0) {
     for (int lvl = 0; lvl < num_levels; ++lvl) {
-      const absl::Span<const int> indices = timeline_data_.level_events(lvl);
-      if (indices.empty()) {
+      const LevelEventsView events = timeline_data_.LevelEvents(lvl);
+      if (events.empty()) {
         continue;
       }
       LevelMipPyramid& pyramid = level_mip_pyramids_[lvl];
       const LevelTimeBounds bounds = PopulateLevelRawPrefixMaxEnds(
-          indices, start_times, total_times, pyramid.raw_prefix_max_ends);
+          timeline_data_, lvl, pyramid.raw_prefix_max_ends);
       const Microseconds level_min_ts = bounds.min_start_ts;
 
-      if (indices.size() < kMinEventsForMipPyramid ||
+      if (events.size() < kMinEventsForMipPyramid ||
           level_min_ts == std::numeric_limits<Microseconds>::max()) {
         continue;
       }
@@ -2691,10 +3425,10 @@ void Timeline::BuildLevelMipPyramids() {
       for (int m = 0; m < LevelMipPyramid::kNumMipLevels; ++m) {
         int num_bins = kMipBinCounts[m];
         if (m == LevelMipPyramid::kNumMipLevels - 1 &&
-            static_cast<size_t>(num_bins) >= indices.size()) {
-          num_bins = std::max<int>(32, static_cast<int>(indices.size() / 2));
+            static_cast<size_t>(num_bins) >= events.size()) {
+          num_bins = std::max<int>(32, static_cast<int>(events.size() / 2));
         }
-        if (static_cast<size_t>(num_bins) >= indices.size()) {
+        if (static_cast<size_t>(num_bins) >= events.size()) {
           continue;
         }
         const Microseconds bin_width = span / static_cast<double>(num_bins);
@@ -2708,6 +3442,8 @@ void Timeline::BuildLevelMipPyramids() {
       }
       if (!any_active) continue;
       pyramid.has_pyramid = true;
+
+      const Group* grp = timeline_data_.FindGroupForLevel(lvl);
 
       auto finalize_tile = [&](int m) {
         LevelMipLevel& mip = pyramid.levels[m];
@@ -2723,18 +3459,20 @@ void Timeline::BuildLevelMipPyramids() {
               std::clamp(st.b_sum / st.weight_sum, 0.0, 255.0));
           tile.blended_color = IM_COL32(r, g, b, 255);
         } else if (tile.dominant_event_index >= 0) {
-          tile.blended_color = GetEventColor(tile.dominant_event_index);
+          tile.blended_color = GetEventColor(grp, tile.dominant_event_index);
         }
       };
 
-      for (int idx : indices) {
-        if (idx < 0 || static_cast<size_t>(idx) >= start_times.size()) {
+      for (size_t k = 0; k < events.size(); ++k) {
+        const int idx = events[k];
+        if (idx < 0 || static_cast<size_t>(idx) >= total_events) {
           continue;
         }
-        const Microseconds s = start_times[idx];
-        const Microseconds d = ClampNonNegativeDuration(total_times[idx]);
+        const Microseconds s = timeline_data_.EntryStartUs(idx);
+        const Microseconds d =
+            ClampNonNegativeDuration(timeline_data_.EntryTotalUs(idx));
         const Microseconds e = s + d;
-        const ImU32 c = GetEventColor(idx);
+        const ImU32 c = GetEventColor(grp, idx);
         const double w = std::max(d, 1e-3);
         const double cr =
             static_cast<double>((c >> IM_COL32_R_SHIFT) & 0xFF) * w;
@@ -2773,7 +3511,7 @@ void Timeline::BuildLevelMipPyramids() {
             if (e > prev_end) {
               tile.total_occupied_dur += (e - std::max(s, prev_end));
             }
-            tile.count++;
+            ++tile.count;
             st.weight_sum += w;
             st.r_sum += cr;
             st.g_sum += cg;
@@ -2867,7 +3605,7 @@ void Timeline::BuildLevelMipPyramids() {
             saved_lvl >= static_cast<int>(saved_pyramids.size())) {
           continue;
         }
-        if (!timeline_data_.level_events(cur_lvl).empty() ||
+        if (timeline_data_.LevelEventCount(cur_lvl) > 0 ||
             !saved_pyramids[saved_lvl].has_pyramid) {
           continue;
         }
@@ -2898,10 +3636,8 @@ void Timeline::UploadGpuFlameInstances() {
     return;
   }
 
-  const auto& start_times = timeline_data_.entry_start_times;
-  const auto& total_times = timeline_data_.entry_total_times;
-  const bool include_raw_events =
-      !start_times.empty() && start_times.size() <= 400000;
+  const size_t total_events = timeline_data_.total_events();
+  const bool include_raw_events = total_events > 0 && total_events <= 400000;
 
   size_t total_instances = 0;
   for (int lvl = 0; lvl < num_levels; ++lvl) {
@@ -2910,7 +3646,7 @@ void Timeline::UploadGpuFlameInstances() {
       total_instances += pyr.levels[m].tiles.size();
     }
     if (include_raw_events) {
-      total_instances += timeline_data_.level_events(lvl).size();
+      total_instances += timeline_data_.LevelEventCount(lvl);
     }
   }
   if (total_instances == 0) {
@@ -2920,6 +3656,7 @@ void Timeline::UploadGpuFlameInstances() {
   gpu_flame_instances_.reserve(total_instances);
   for (int lvl = 0; lvl < num_levels; ++lvl) {
     LevelMipPyramid& pyr = level_mip_pyramids_[lvl];
+    const Group* grp = timeline_data_.FindGroupForLevel(lvl);
     for (int m = 0; m < LevelMipPyramid::kNumMipLevels; ++m) {
       LevelMipLevel& mip = pyr.levels[m];
       mip.gpu_instance_offset =
@@ -2936,7 +3673,7 @@ void Timeline::UploadGpuFlameInstances() {
             (tile.blended_color != 0)
                 ? tile.blended_color
                 : (tile.dominant_event_index >= 0
-                       ? GetEventColor(tile.dominant_event_index)
+                       ? GetEventColor(grp, tile.dominant_event_index)
                        : 0u);
         gpu_flame_instances_.push_back(CachedGpuFlameInstance{
             .start_hi = start_hi,
@@ -2948,21 +3685,23 @@ void Timeline::UploadGpuFlameInstances() {
       }
     }
     if (include_raw_events) {
-      const absl::Span<const int> indices = timeline_data_.level_events(lvl);
+      const LevelEventsView events = timeline_data_.LevelEvents(lvl);
       pyr.raw_gpu_instance_offset =
           static_cast<uint32_t>(gpu_flame_instances_.size());
-      for (int idx : indices) {
-        if (idx >= 0 && static_cast<size_t>(idx) < start_times.size()) {
-          const double s = start_times[idx];
+      for (size_t k = 0; k < events.size(); ++k) {
+        const int idx = events[k];
+        if (idx >= 0 && static_cast<size_t>(idx) < total_events) {
+          const double s = timeline_data_.EntryStartUs(idx);
           const float start_hi = static_cast<float>(s);
           const float start_lo =
               static_cast<float>(s - static_cast<double>(start_hi));
-          const double raw_dur = total_times[idx];
+          const double raw_dur = timeline_data_.EntryTotalUs(idx);
           const double e = s + std::max(0.0, raw_dur);
           const float end_hi = static_cast<float>(e);
           const float end_lo =
               static_cast<float>(e - static_cast<double>(end_hi));
-          const uint32_t col = (raw_dur <= 1e-06) ? 0u : GetEventColor(idx);
+          const uint32_t col =
+              (raw_dur <= 1e-06) ? 0u : GetEventColor(grp, idx);
           gpu_flame_instances_.push_back(CachedGpuFlameInstance{
               .start_hi = start_hi,
               .start_lo = start_lo,
@@ -3041,20 +3780,33 @@ void Timeline::AddGpuFlameBatch(ImDrawList* draw_list,
 }
 
 void Timeline::ReleaseEntryMemory(FlameChartTimelineData& d) {
-  decltype(d.entry_start_times)().swap(d.entry_start_times);
-  decltype(d.entry_total_times)().swap(d.entry_total_times);
-  decltype(d.entry_self_times)().swap(d.entry_self_times);
-  decltype(d.entry_levels)().swap(d.entry_levels);
-  decltype(d.entry_names)().swap(d.entry_names);
-  decltype(d.entry_event_ids)().swap(d.entry_event_ids);
+  d.ForEachEntryColumn(
+      [](auto& col) { std::decay_t<decltype(col)>().swap(col); });
   decltype(d.entry_serials)().swap(d.entry_serials);
   decltype(d.entry_arg_flags)().swap(d.entry_arg_flags);
   decltype(d.entry_hlo_module_ids)().swap(d.entry_hlo_module_ids);
-  decltype(d.entry_args)().swap(d.entry_args);
+  decltype(d.hlo_module_names)().swap(d.hlo_module_names);
+  d.ForEachSparseEntryMap([](auto& m) { std::decay_t<decltype(m)>().swap(m); });
+  d.non_zero_uids_by_event_index.release();
+  d.ReleaseCompactColumns();
   d.sparse_entry_group_ids.release();
-  d.sparse_entry_args.clear();
-  decltype(d.level_offsets)().swap(d.level_offsets);
-  decltype(d.level_event_indices)().swap(d.level_event_indices);
+  d.sparse_entry_hlo_module_indices.release();
+  d.sparse_entry_hlo_op_indices.release();
+  std::vector<std::vector<ModuleInterval>>().swap(d.hlo_module_intervals);
+  std::vector<std::vector<ModuleInterval>>().swap(d.hlo_op_intervals);
+  std::vector<FlameChartTimelineData::HloTrackRule>().swap(d.hlo_track_rules);
+  d.sparse_self_times.release();
+  std::vector<int>().swap(d.level_event_indices);
+  std::vector<size_t>().swap(d.level_offsets);
+  std::vector<FlameChartTimelineData::LevelStats>().swap(d.level_stats);
+  std::vector<FlowLine>().swap(d.flow_lines);
+  decltype(d.flow_ids_by_event_id)().swap(d.flow_ids_by_event_id);
+  decltype(d.flow_lines_by_flow_id)().swap(d.flow_lines_by_flow_id);
+  decltype(d.flow_line_ranges_by_flow_id)().swap(d.flow_line_ranges_by_flow_id);
+  decltype(d.counter_data_by_group_index)().swap(d.counter_data_by_group_index);
+  std::vector<std::string>().swap(d.interned_string_pool);
+  std::vector<std::string>().swap(d.hlo_module_table);
+  std::vector<std::string>().swap(d.hlo_op_table);
 }
 
 void Timeline::CompactTimelineDataToMipOverview() {
@@ -3069,12 +3821,19 @@ void Timeline::CompactTimelineDataToMipOverview() {
       return;
     }
   }
-  const size_t old_n = timeline_data_.entry_start_times.size();
+  const size_t old_n = timeline_data_.total_events();
   // Only compact huge traces (>200k events by default) where the raw entry
   // arrays consume hundreds of megabytes of WASM linear memory.
   if (old_n <= max_uncompacted_overview_entries_) {
     is_compacted_ = false;
     window_at_full_resolution_ = true;
+    return;
+  }
+  // Legacy compaction does not yet compact packed or contiguous level-major
+  // columns; retain raw events without clearing upstream compaction flags when
+  // those layouts exceed `max_uncompacted_overview_entries_`.
+  if (timeline_data_.HasContiguousLevelOrder() ||
+      timeline_data_.HasPackedColumns()) {
     return;
   }
 
@@ -3166,17 +3925,13 @@ void Timeline::CompactTimelineDataToMipOverview() {
     vec.swap(out);
   };
 
-  compact_vec(timeline_data_.entry_start_times);
-  compact_vec(timeline_data_.entry_total_times);
-  compact_vec(timeline_data_.entry_self_times);
-  compact_vec(timeline_data_.entry_levels);
-  compact_vec(timeline_data_.entry_names);
-  compact_vec(timeline_data_.entry_event_ids);
+  timeline_data_.ForEachEntryColumn(compact_vec);
   compact_vec(timeline_data_.entry_serials);
   compact_vec(timeline_data_.entry_arg_flags);
   compact_vec(timeline_data_.entry_hlo_module_ids);
-  compact_vec(timeline_data_.entry_args);
-  compact_vec(entry_colors_);
+  if (timeline_data_.interned_string_pool.empty()) {
+    compact_vec(entry_colors_);
+  }
 
   if (!timeline_data_.sparse_entry_group_ids.empty()) {
     GroupIdRuns remapped;
@@ -3189,16 +3944,85 @@ void Timeline::CompactTimelineDataToMipOverview() {
     timeline_data_.sparse_entry_group_ids = std::move(remapped);
   }
 
-  if (!timeline_data_.sparse_entry_args.empty()) {
-    decltype(timeline_data_.sparse_entry_args) new_sparse;
-    for (auto& [old_idx, args_map] : timeline_data_.sparse_entry_args) {
-      if (old_idx < old_n && old_to_new[old_idx] >= 0) {
-        new_sparse[static_cast<size_t>(old_to_new[old_idx])] =
-            std::move(args_map);
+  timeline_data_.ForEachSparseEntryMap([&](auto& sparse_map) {
+    if (sparse_map.empty()) return;
+    using Map = std::decay_t<decltype(sparse_map)>;
+    using Key = typename Map::key_type;
+    Map remapped;
+    for (auto& [old_idx, value] : sparse_map) {
+      if constexpr (std::is_signed_v<Key>) {
+        if (old_idx < 0) continue;
+      }
+      const size_t u_idx = static_cast<size_t>(old_idx);
+      if (u_idx < old_n && old_to_new[u_idx] >= 0) {
+        remapped.try_emplace(static_cast<Key>(old_to_new[u_idx]),
+                             std::move(value));
       }
     }
-    timeline_data_.sparse_entry_args = std::move(new_sparse);
+    sparse_map = std::move(remapped);
+  });
+
+  if (!timeline_data_.non_zero_uids_by_event_index.empty()) {
+    SparseUidColumn remapped_uids;
+    const absl::Span<const uint32_t> old_indices =
+        timeline_data_.non_zero_uids_by_event_index.indices();
+    const absl::Span<const uint32_t> old_uids =
+        timeline_data_.non_zero_uids_by_event_index.uids();
+    for (size_t i = 0; i < old_indices.size(); ++i) {
+      const size_t old_idx = static_cast<size_t>(old_indices[i]);
+      if (old_idx < old_n && old_to_new[old_idx] >= 0) {
+        remapped_uids.Append(static_cast<uint32_t>(old_to_new[old_idx]),
+                             old_uids[i]);
+      }
+    }
+    remapped_uids.shrink_to_fit();
+    timeline_data_.non_zero_uids_by_event_index = std::move(remapped_uids);
   }
+
+  auto remap_index_runs = [&](IndexRuns& runs) {
+    if (runs.empty()) return;
+    IndexRuns remapped;
+    for (const IndexRuns::Run& run : runs.runs()) {
+      const size_t new_begin = kept_before(run.begin);
+      const size_t new_end = kept_before(run.end);
+      remapped.AppendRange(new_begin, new_end, run.value);
+    }
+    runs = std::move(remapped);
+  };
+  remap_index_runs(timeline_data_.sparse_entry_hlo_module_indices);
+  remap_index_runs(timeline_data_.sparse_entry_hlo_op_indices);
+
+  if (!timeline_data_.sparse_self_times.empty()) {
+    SparseSelfTimes remapped_self_times;
+    for (size_t i = 0; i < old_n; ++i) {
+      if (old_to_new[i] < 0) continue;
+      if (const std::optional<uint64_t> self_ps =
+              timeline_data_.sparse_self_times.FindPs(i);
+          self_ps.has_value()) {
+        remapped_self_times.AppendPs(static_cast<size_t>(old_to_new[i]),
+                                     *self_ps);
+      }
+    }
+    remapped_self_times.Seal(new_n);
+    timeline_data_.sparse_self_times = std::move(remapped_self_times);
+  }
+
+  if (!timeline_data_.hlo_track_rules.empty()) {
+    std::vector<FlameChartTimelineData::HloTrackRule> remapped_rules;
+    remapped_rules.reserve(timeline_data_.hlo_track_rules.size());
+    for (FlameChartTimelineData::HloTrackRule rule :
+         timeline_data_.hlo_track_rules) {
+      rule.begin_entry = kept_before(rule.begin_entry);
+      rule.end_entry = kept_before(rule.end_entry);
+      if (rule.begin_entry < rule.end_entry) {
+        remapped_rules.push_back(rule);
+      }
+    }
+    timeline_data_.hlo_track_rules.swap(remapped_rules);
+  }
+
+  std::vector<FlameChartTimelineData::LevelStats>().swap(
+      timeline_data_.level_stats);
 
   std::vector<size_t> new_level_offsets(total_lvls + 1, 0);
   std::vector<int> new_level_event_indices;
@@ -3219,10 +4043,8 @@ void Timeline::CompactTimelineDataToMipOverview() {
     LevelMipPyramid& pyramid = level_mip_pyramids_[lvl];
     if (lvl < static_cast<size_t>(total_lvls) &&
         !pyramid.raw_prefix_max_ends.empty()) {
-      PopulateLevelRawPrefixMaxEnds(
-          timeline_data_.level_events(static_cast<int>(lvl)),
-          timeline_data_.entry_start_times, timeline_data_.entry_total_times,
-          pyramid.raw_prefix_max_ends);
+      PopulateLevelRawPrefixMaxEnds(timeline_data_, static_cast<int>(lvl),
+                                    pyramid.raw_prefix_max_ends);
     }
     for (int m = 0; m < LevelMipPyramid::kNumMipLevels; ++m) {
       for (auto& tile : pyramid.levels[m].tiles) {
@@ -3371,6 +4193,7 @@ bool Timeline::RestoreSavedFullOverview() {
   UpdateLevelPositions(saved_full_overview_->data);
   ReleaseEntryMemory(timeline_data_);
   timeline_data_ = std::move(saved_full_overview_->data);
+  timeline_data_.RebuildLevelToGroupIndex();
   RestoreScrollAnchor(scroll_anchor);
   entry_colors_ = std::move(saved_full_overview_->entry_colors);
   cached_trace_colors_version_ =
@@ -3420,14 +4243,30 @@ bool Timeline::RestoreSavedFullOverview() {
   return true;
 }
 
-ImU32 Timeline::GetEventColor(int event_index) const {
-  if (event_index >= 0 &&
-      static_cast<size_t>(event_index) < entry_colors_.size() &&
-      cached_trace_colors_version_ == palette_.GetTraceVersion()) {
-    return entry_colors_[event_index];
+ImU32 Timeline::GetEventColor(const Group* group, int event_index) const {
+  if (cached_trace_colors_version_ == palette_.GetTraceVersion() &&
+      event_index >= 0) {
+    if (!timeline_data_.interned_string_pool.empty()) {
+      if (static_cast<size_t>(event_index) < timeline_data_.total_events()) {
+        const uint32_t name_idx =
+            (group != nullptr)
+                ? timeline_data_.EntryNameId(*group,
+                                             static_cast<size_t>(event_index))
+                : timeline_data_.EntryNameId(static_cast<size_t>(event_index));
+        if (name_idx < entry_colors_.size()) {
+          return entry_colors_[name_idx];
+        }
+      }
+    } else if (static_cast<size_t>(event_index) < entry_colors_.size()) {
+      return entry_colors_[event_index];
+    }
   }
-  return GetColorForId(timeline_data_.entry_names[event_index],
+  return GetColorForId(GetEventName(group, event_index),
                        palette_.GetTraceColors());
+}
+
+ImU32 Timeline::GetEventColor(int event_index) const {
+  return GetEventColor(nullptr, event_index);
 }
 
 std::vector<std::pair<int, int>>
@@ -3444,7 +4283,7 @@ Timeline::process_utilization_pyramid_level_ranges_for_test() const {
 void Timeline::BuildProcessUtilizationPyramids() {
   process_utilization_pyramids_.clear();
   const int num_levels = timeline_data_.total_levels();
-  if (num_levels == 0 || timeline_data_.entry_start_times.empty()) {
+  if (num_levels == 0 || timeline_data_.total_events() == 0) {
     return;
   }
 
@@ -3474,24 +4313,26 @@ Timeline::BuildProcessUtilizationPyramidForRange(int proc_start,
                                                  int proc_end) const {
   if (proc_end <= proc_start) return std::nullopt;
 
-  const auto& start_times = timeline_data_.entry_start_times;
-  const auto& total_times = timeline_data_.entry_total_times;
+  const size_t total_events = timeline_data_.total_events();
   Microseconds proc_min_ts = std::numeric_limits<Microseconds>::max();
   Microseconds proc_max_ts = std::numeric_limits<Microseconds>::lowest();
   size_t proc_event_count = 0;
 
   for (int lvl = proc_start; lvl < proc_end; ++lvl) {
-    const absl::Span<const int> indices = timeline_data_.level_events(lvl);
-    if (indices.empty()) continue;
-    proc_event_count += indices.size();
-    const int first_idx = indices.front();
-    if (first_idx >= 0 && static_cast<size_t>(first_idx) < start_times.size()) {
-      proc_min_ts = std::min(proc_min_ts, start_times[first_idx]);
+    const LevelEventsView events = timeline_data_.LevelEvents(lvl);
+    if (events.empty()) continue;
+    proc_event_count += events.size();
+    const int first_idx = events[0];
+    if (first_idx >= 0 && static_cast<size_t>(first_idx) < total_events) {
+      proc_min_ts =
+          std::min(proc_min_ts, timeline_data_.EntryStartUs(first_idx));
     }
-    for (int idx : indices) {
-      if (idx >= 0 && static_cast<size_t>(idx) < start_times.size()) {
+    for (size_t k = 0; k < events.size(); ++k) {
+      const int idx = events[k];
+      if (idx >= 0 && static_cast<size_t>(idx) < total_events) {
         proc_max_ts =
-            std::max(proc_max_ts, start_times[idx] + total_times[idx]);
+            std::max(proc_max_ts, timeline_data_.EntryStartUs(idx) +
+                                      timeline_data_.EntryTotalUs(idx));
       }
     }
   }
@@ -3526,15 +4367,16 @@ void Timeline::PopulateProcessUtilizationMipLevel(
   pmip.bin_width_us = bin_w;
   pmip.occupied_us_bins.assign(num_bins, 0.0f);
 
-  const auto& start_times = timeline_data_.entry_start_times;
-  const auto& total_times = timeline_data_.entry_total_times;
+  const size_t total_events = timeline_data_.total_events();
   const double max_bin_idx = static_cast<double>(num_bins - 1);
 
   for (int lvl = proc_start; lvl < proc_end; ++lvl) {
-    for (int idx : timeline_data_.level_events(lvl)) {
-      if (idx < 0 || static_cast<size_t>(idx) >= start_times.size()) continue;
-      const Microseconds s = start_times[idx];
-      const Microseconds d = total_times[idx];
+    const LevelEventsView events = timeline_data_.LevelEvents(lvl);
+    for (size_t k = 0; k < events.size(); ++k) {
+      const int idx = events[k];
+      if (idx < 0 || static_cast<size_t>(idx) >= total_events) continue;
+      const Microseconds s = timeline_data_.EntryStartUs(idx);
+      const Microseconds d = timeline_data_.EntryTotalUs(idx);
       if (d <= 0.0) continue;
       const Microseconds e = s + d;
       const int b0 = static_cast<int>(std::clamp(
@@ -3621,8 +4463,13 @@ void Timeline::ResetForNewDataset() {
 
 void Timeline::Draw() {
   emitted_gpu_flame_batches_.clear();
+  const size_t expected_colors_size =
+      !timeline_data_.interned_string_pool.empty()
+          ? timeline_data_.interned_string_pool.size()
+          : timeline_data_.entry_names.size();
   if (cached_trace_colors_version_ != palette_.GetTraceVersion() ||
-      entry_colors_.size() != timeline_data_.entry_names.size()) {
+      entry_colors_.size() != expected_colors_size ||
+      group_accent_colors_.size() != timeline_data_.groups.size()) {
     RebuildEntryColors();
     BuildLevelMipPyramids();
     UploadGpuFlameInstances();
@@ -4825,30 +5672,40 @@ void Timeline::ConstrainTimeRange(TimeRange& range) const {
   }
 }
 
+absl::string_view Timeline::GetEventName(const Group* absl_nullable group,
+                                         int event_index) const {
+  if (event_index < 0) return "";
+  const size_t idx = static_cast<size_t>(event_index);
+  return (group != nullptr) ? timeline_data_.GetEntryName(*group, idx)
+                            : timeline_data_.GetEntryName(idx);
+}
+
+absl::string_view Timeline::GetEventName(int event_index) const {
+  return GetEventName(nullptr, event_index);
+}
+
 EventData Timeline::CreateBaseEventData(int event_index, bool is_hover) const {
   EventData event_data;
   event_data.try_emplace(kEventSelectedIndex, event_index);
-  if (event_index < 0 || event_index >= timeline_data_.entry_names.size()) {
+  if (event_index < 0 ||
+      static_cast<size_t>(event_index) >= timeline_data_.total_events()) {
     return event_data;
   }
+  const size_t idx = static_cast<size_t>(event_index);
   event_data.try_emplace(kEventSelectedName,
-                         timeline_data_.entry_names[event_index]);
-  if (event_index < timeline_data_.entry_start_times.size()) {
-    const Microseconds start_ts = timeline_data_.entry_start_times[event_index];
-    event_data.try_emplace(kEventSelectedStart, start_ts);
-    event_data.try_emplace(kEventSelectedStartFormatted,
-                           FormatRulerLabel(start_ts, /*tick_interval=*/0.0));
-  }
-  if (event_index < timeline_data_.entry_total_times.size()) {
-    const Microseconds total_ts = timeline_data_.entry_total_times[event_index];
-    event_data.try_emplace(kEventSelectedDuration, total_ts);
-    event_data.try_emplace(kEventSelectedDurationFormatted,
-                           FormatDuration(total_ts, time_axis_unit_));
-  }
-  if (event_index < timeline_data_.entry_levels.size()) {
+                         std::string(GetEventName(event_index)));
+  const Microseconds start_ts = timeline_data_.EntryStartUs(idx);
+  event_data.try_emplace(kEventSelectedStart, start_ts);
+  event_data.try_emplace(kEventSelectedStartFormatted,
+                         FormatRulerLabel(start_ts, /*tick_interval=*/0.0));
+  const Microseconds total_ts = timeline_data_.EntryTotalUs(idx);
+  event_data.try_emplace(kEventSelectedDuration, total_ts);
+  event_data.try_emplace(kEventSelectedDurationFormatted,
+                         FormatDuration(total_ts, time_axis_unit_));
+  const int level = timeline_data_.GetEntryLevelSafe(idx);
+  if (level >= 0) {
     ProcessId pid = 0;
-    if (const Group* grp = timeline_data_.FindGroupForLevel(
-            timeline_data_.entry_levels[event_index])) {
+    if (const Group* grp = timeline_data_.FindGroupForLevel(level)) {
       pid = grp->pid;
       event_data.try_emplace(kEventSelectedTrackName, grp->name);
     }
@@ -4857,7 +5714,8 @@ EventData Timeline::CreateBaseEventData(int event_index, bool is_hover) const {
   if (timeline_data_.HasEntryArgs(event_index)) {
     const absl::flat_hash_map<std::string, std::string> args =
         timeline_data_.GetEntryArgs(event_index);
-    if (const auto it = args.find("uid"); it != args.end()) {
+    if (const auto it = args.find("uid");
+        it != args.end() && it->second != "0") {
       event_data.try_emplace(kEventSelectedUid, it->second);
     }
     if (const auto it = args.find(kHloModule); it != args.end()) {
@@ -4875,45 +5733,40 @@ EventData Timeline::CreateBaseEventData(int event_index, bool is_hover) const {
       event_data.try_emplace(kEventSelectedArgs, std::move(js_args));
     }
   }
-  if (!is_hover && event_index < timeline_data_.entry_event_ids.size()) {
-    auto it = timeline_data_.flow_ids_by_event_id.find(
-        timeline_data_.entry_event_ids[event_index]);
-    if (it != timeline_data_.flow_ids_by_event_id.end()) {
-      auto create_flow_event_detail = [&](int idx) -> EventData {
-        EventData detail;
-        detail.try_emplace(kEventSelectedIndex, idx);
-        if (idx >= 0 && idx < timeline_data_.entry_names.size()) {
-          detail.try_emplace(kEventSelectedName,
-                             timeline_data_.entry_names[idx]);
-        }
-        if (idx >= 0 && idx < timeline_data_.entry_start_times.size()) {
-          const Microseconds start_ts = timeline_data_.entry_start_times[idx];
-          detail.try_emplace(kEventSelectedStart, start_ts);
-          detail.try_emplace(kEventSelectedStartFormatted,
-                             FormatRulerLabel(start_ts, /*tick_interval=*/0.0));
-        }
-        if (idx >= 0 && idx < timeline_data_.entry_total_times.size()) {
-          const Microseconds total_ts = timeline_data_.entry_total_times[idx];
-          detail.try_emplace(kEventSelectedDuration, total_ts);
-          detail.try_emplace(kEventSelectedDurationFormatted,
-                             FormatDuration(total_ts, time_axis_unit_));
-        }
-        if (idx >= 0 && idx < timeline_data_.entry_levels.size()) {
-          ProcessId pid = 0;
-          if (const Group* grp = timeline_data_.FindGroupForLevel(
-                  timeline_data_.entry_levels[idx])) {
-            pid = grp->pid;
-          }
-          detail.try_emplace(kEventSelectedPid, static_cast<double>(pid));
-        }
+  if (!is_hover) {
+    auto create_flow_event_detail = [&](int flow_idx) -> EventData {
+      EventData detail;
+      detail.try_emplace(kEventSelectedIndex, flow_idx);
+      if (flow_idx < 0 ||
+          static_cast<size_t>(flow_idx) >= timeline_data_.total_events()) {
         return detail;
-      };
+      }
+      const size_t u_idx = static_cast<size_t>(flow_idx);
+      detail.try_emplace(kEventSelectedName,
+                         std::string(GetEventName(flow_idx)));
+      const Microseconds flow_start_ts = timeline_data_.EntryStartUs(u_idx);
+      detail.try_emplace(kEventSelectedStart, flow_start_ts);
+      detail.try_emplace(
+          kEventSelectedStartFormatted,
+          FormatRulerLabel(flow_start_ts, /*tick_interval=*/0.0));
+      const Microseconds flow_total_ts = timeline_data_.EntryTotalUs(u_idx);
+      detail.try_emplace(kEventSelectedDuration, flow_total_ts);
+      detail.try_emplace(kEventSelectedDurationFormatted,
+                         FormatDuration(flow_total_ts, time_axis_unit_));
+      const int flow_level = timeline_data_.GetEntryLevelSafe(u_idx);
+      if (flow_level >= 0) {
+        ProcessId pid = 0;
+        if (const Group* grp = timeline_data_.FindGroupForLevel(flow_level)) {
+          pid = grp->pid;
+        }
+        detail.try_emplace(kEventSelectedPid, static_cast<double>(pid));
+      }
+      return detail;
+    };
 
-      std::vector<EventData> inbound, outbound;
-      for (const std::string& flow_id : it->second) {
-        auto lines_it = timeline_data_.flow_lines_by_flow_id.find(flow_id);
-        if (lines_it == timeline_data_.flow_lines_by_flow_id.end()) continue;
-        for (const FlowLine& flow : lines_it->second) {
+    std::vector<EventData> inbound, outbound;
+    ForEachFlowLineForEvent(
+        timeline_data_, event_index, [&](const FlowLine& flow) {
           const int src = timeline_data_.FindEventIndexAt(flow.source_level,
                                                           flow.source_ts);
           const int tgt = timeline_data_.FindEventIndexAt(flow.target_level,
@@ -4923,15 +5776,12 @@ EventData Timeline::CreateBaseEventData(int event_index, bool is_hover) const {
           } else if (tgt == event_index && src >= 0) {
             inbound.push_back(create_flow_event_detail(src));
           }
-        }
-      }
-      if (!inbound.empty()) {
-        event_data.try_emplace(kEventSelectedInboundFlows, std::move(inbound));
-      }
-      if (!outbound.empty()) {
-        event_data.try_emplace(kEventSelectedOutboundFlows,
-                               std::move(outbound));
-      }
+        });
+    if (!inbound.empty()) {
+      event_data.try_emplace(kEventSelectedInboundFlows, std::move(inbound));
+    }
+    if (!outbound.empty()) {
+      event_data.try_emplace(kEventSelectedOutboundFlows, std::move(outbound));
     }
   }
   return event_data;
@@ -4965,7 +5815,7 @@ void Timeline::EmitSelectedEventDependencies() {
     std::vector<std::string> names;
     names.reserve(indices.size());
     for (const int idx : indices) {
-      names.push_back(timeline_data_.entry_names[idx]);
+      names.push_back(std::string(GetEventName(idx)));
     }
     return names;
   };
@@ -5034,8 +5884,7 @@ void Timeline::ShowNavigationWarningNotification(absl::string_view message) {
 
 void Timeline::RevealEvent(int event_index) {
   if (event_index < 0 ||
-      event_index >= timeline_data_.entry_start_times.size() ||
-      event_index >= timeline_data_.entry_total_times.size()) {
+      static_cast<size_t>(event_index) >= timeline_data_.TimedEventCount()) {
     LOG(ERROR) << "Invalid event index: " << event_index;
     return;
   }
@@ -5044,8 +5893,8 @@ void Timeline::RevealEvent(int event_index) {
   event_index_to_scroll_to_ = event_index;
   ExpandRelatedTracks(event_index);
 
-  const Microseconds start = timeline_data_.entry_start_times[event_index];
-  Microseconds event_duration = timeline_data_.entry_total_times[event_index];
+  const Microseconds start = timeline_data_.EntryStartUs(event_index);
+  Microseconds event_duration = timeline_data_.EntryTotalUs(event_index);
   // Marker entries or zero duration events.
   if (std::isnan(event_duration) || event_duration <= 0) {
     event_duration = kMinVisibleEventDuration;
@@ -5084,21 +5933,19 @@ void Timeline::RevealEvent(int index, absl::string_view name,
   // across the JavaScript/WASM boundary (e.g. double precision differences).
   constexpr Microseconds kTimestampToleranceUs = 1.0;
 
-  const size_t n = std::min({timeline_data_.entry_start_times.size(),
-                             timeline_data_.entry_total_times.size(),
-                             timeline_data_.entry_names.size()});
+  const size_t n = timeline_data_.TimedEventCount();
 
   auto matches_identity = [&](size_t i) {
-    if (std::abs(timeline_data_.entry_start_times[i] - start_us) >=
+    if (std::abs(timeline_data_.EntryStartUs(i) - start_us) >=
         kTimestampToleranceUs) {
       return false;
     }
-    const Microseconds entry_dur = timeline_data_.entry_total_times[i];
+    const Microseconds entry_dur = timeline_data_.EntryTotalUs(i);
     const bool durations_match =
         (std::isnan(entry_dur) && std::isnan(duration_us)) ||
         (entry_dur <= 0.0 && duration_us <= 0.0) ||
         std::abs(entry_dur - duration_us) < kTimestampToleranceUs;
-    return durations_match && timeline_data_.entry_names[i] == name;
+    return durations_match && GetEventName(static_cast<int>(i)) == name;
   };
 
   int target_index = -1;
@@ -5123,8 +5970,7 @@ void Timeline::RevealEvent(int index, absl::string_view name,
 
 void Timeline::ZoomEvent(int event_index) {
   if (event_index < 0 ||
-      event_index >= timeline_data_.entry_start_times.size() ||
-      event_index >= timeline_data_.entry_total_times.size()) {
+      static_cast<size_t>(event_index) >= timeline_data_.TimedEventCount()) {
     LOG(ERROR) << "Invalid event index: " << event_index;
     return;
   }
@@ -5133,9 +5979,8 @@ void Timeline::ZoomEvent(int event_index) {
   event_index_to_scroll_to_ = event_index;
   ExpandRelatedTracks(event_index);
 
-  const Microseconds start = timeline_data_.entry_start_times[event_index];
-  const Microseconds event_duration =
-      timeline_data_.entry_total_times[event_index];
+  const Microseconds start = timeline_data_.EntryStartUs(event_index);
+  const Microseconds event_duration = timeline_data_.EntryTotalUs(event_index);
   // When navigating to an event, set the visible duration to 2.5 times the
   // event's duration to provide context around the event. Clamp the
   // duration between 10us and 5s to prevent zooming in too far on
@@ -5154,40 +5999,58 @@ void Timeline::ZoomEvent(int event_index) {
 }
 
 void Timeline::SelectPreviousEvent() {
-  if (timeline_data_.entry_levels.empty() ||
-      timeline_data_.total_levels() == 0 || selected_event_index_ < 0 ||
-      selected_event_index_ >= timeline_data_.entry_levels.size()) {
+  if (timeline_data_.total_levels() == 0 || selected_event_index_ < 0 ||
+      static_cast<size_t>(selected_event_index_) >=
+          timeline_data_.total_events()) {
     return;
   }
 
-  int level = timeline_data_.entry_levels[selected_event_index_];
-  if (level >= timeline_data_.total_levels()) {
+  const int level = timeline_data_.GetEntryLevelSafe(selected_event_index_);
+  if (level < 0 || level >= timeline_data_.total_levels()) {
     return;
   }
 
-  const auto events_on_level = timeline_data_.level_events(level);
-  auto it = std::find(events_on_level.begin(), events_on_level.end(),
-                      selected_event_index_);
+  if (timeline_data_.HasContiguousLevelOrder()) {
+    const size_t lvl_start = timeline_data_.level_offsets[level];
+    if (selected_event_index_ > static_cast<int>(lvl_start)) {
+      RevealEvent(selected_event_index_ - 1);
+    }
+    return;
+  }
+
+  const absl::Span<const int> events_on_level =
+      timeline_data_.level_events(level);
+  const absl::Span<const int>::const_iterator it = std::find(
+      events_on_level.begin(), events_on_level.end(), selected_event_index_);
   if (it != events_on_level.end() && it != events_on_level.begin()) {
     RevealEvent(*(it - 1));
   }
 }
 
 void Timeline::SelectNextEvent() {
-  if (timeline_data_.entry_levels.empty() ||
-      timeline_data_.total_levels() == 0 || selected_event_index_ < 0 ||
-      selected_event_index_ >= timeline_data_.entry_levels.size()) {
+  if (timeline_data_.total_levels() == 0 || selected_event_index_ < 0 ||
+      static_cast<size_t>(selected_event_index_) >=
+          timeline_data_.total_events()) {
     return;
   }
 
-  int level = timeline_data_.entry_levels[selected_event_index_];
-  if (level >= timeline_data_.total_levels()) {
+  const int level = timeline_data_.GetEntryLevelSafe(selected_event_index_);
+  if (level < 0 || level >= timeline_data_.total_levels()) {
     return;
   }
 
-  const auto events_on_level = timeline_data_.level_events(level);
-  auto it = std::find(events_on_level.begin(), events_on_level.end(),
-                      selected_event_index_);
+  if (timeline_data_.HasContiguousLevelOrder()) {
+    const size_t lvl_end = timeline_data_.level_offsets[level + 1];
+    if (static_cast<size_t>(selected_event_index_ + 1) < lvl_end) {
+      RevealEvent(selected_event_index_ + 1);
+    }
+    return;
+  }
+
+  const absl::Span<const int> events_on_level =
+      timeline_data_.level_events(level);
+  const absl::Span<const int>::const_iterator it = std::find(
+      events_on_level.begin(), events_on_level.end(), selected_event_index_);
   if (it != events_on_level.end() && (it + 1) != events_on_level.end()) {
     RevealEvent(*(it + 1));
   }
@@ -5198,16 +6061,14 @@ void Timeline::SelectNextEvent() {
 // (via selected_event_index_). Returns std::nullopt if no event is selected.
 std::optional<TimeRange> Timeline::GetSelectionTimeRange() const {
   if (!selected_event_indices_.empty()) {
-    const size_t num_entries =
-        std::min(timeline_data_.entry_start_times.size(),
-                 timeline_data_.entry_total_times.size());
+    const size_t num_entries = timeline_data_.TimedEventCount();
     Microseconds min_start = std::numeric_limits<Microseconds>::infinity();
     Microseconds max_end = -std::numeric_limits<Microseconds>::infinity();
 
     selected_event_indices_.ForEachSetBit([&](int idx) {
       if (static_cast<size_t>(idx) < num_entries) {
-        const Microseconds start = timeline_data_.entry_start_times[idx];
-        Microseconds duration = timeline_data_.entry_total_times[idx];
+        const Microseconds start = timeline_data_.EntryStartUs(idx);
+        Microseconds duration = timeline_data_.EntryTotalUs(idx);
         if (std::isnan(duration) || duration <= 0) {
           duration = kMinVisibleEventDuration;
         }
@@ -5218,13 +6079,12 @@ std::optional<TimeRange> Timeline::GetSelectionTimeRange() const {
     if (min_start <= max_end) {
       return TimeRange(min_start, max_end);
     }
-  } else if (selected_event_index_ != -1 &&
-             selected_event_index_ < timeline_data_.entry_start_times.size() &&
-             selected_event_index_ < timeline_data_.entry_total_times.size()) {
+  } else if (selected_event_index_ >= 0 &&
+             static_cast<size_t>(selected_event_index_) <
+                 timeline_data_.TimedEventCount()) {
     const Microseconds start =
-        timeline_data_.entry_start_times[selected_event_index_];
-    Microseconds duration =
-        timeline_data_.entry_total_times[selected_event_index_];
+        timeline_data_.EntryStartUs(selected_event_index_);
+    Microseconds duration = timeline_data_.EntryTotalUs(selected_event_index_);
     if (std::isnan(duration) || duration <= 0) {
       duration = kMinVisibleEventDuration;
     }
@@ -5234,7 +6094,10 @@ std::optional<TimeRange> Timeline::GetSelectionTimeRange() const {
 }
 
 void Timeline::ExpandRelatedTracks(int event_index) {
-  int level = timeline_data_.entry_levels[event_index];
+  if (event_index < 0) return;
+  const int level =
+      timeline_data_.GetEntryLevelSafe(static_cast<size_t>(event_index));
+  if (level < 0) return;
   int group_index = -1;
   for (size_t i = 0; i < timeline_data_.groups.size(); ++i) {
     int next_group_start_level = GetNextGroupStartLevel(timeline_data_, i);
@@ -5558,28 +6421,27 @@ void Timeline::FindNearestEventEdge(Microseconds time, Microseconds threshold,
         continue;
       }
 
-      absl::Span<const int> indices = timeline_data_.level_events(level);
-      if (indices.empty()) continue;
+      const LevelEventsView events = timeline_data_.LevelEvents(level);
+      if (events.empty()) continue;
 
-      auto it = FindFirstVisibleEventIterator(level, indices, time - threshold,
-                                              /*include_equal=*/true);
+      const size_t first = FindFirstVisibleEventIndex(
+          level, events, time - threshold, /*include_equal=*/true);
+      const size_t total_events = timeline_data_.total_events();
 
-      for (; it != indices.end(); ++it) {
-        const int event_index = *it;
+      for (size_t k = first; k < events.size(); ++k) {
+        const int event_index = events[k];
         if (event_index < 0 ||
-            event_index >= timeline_data_.entry_start_times.size() ||
-            event_index >= timeline_data_.entry_total_times.size()) {
+            static_cast<size_t>(event_index) >= total_events) {
           continue;
         }
 
-        const Microseconds start =
-            timeline_data_.entry_start_times[event_index];
+        const Microseconds start = timeline_data_.EntryStartUs(event_index);
         if (start > time + threshold) {
           break;
         }
 
-        const Microseconds duration = ClampNonNegativeDuration(
-            timeline_data_.entry_total_times[event_index]);
+        const Microseconds duration =
+            ClampNonNegativeDuration(timeline_data_.EntryTotalUs(event_index));
         if (start + duration < time - threshold) {
           continue;
         }
@@ -5808,12 +6670,13 @@ void Timeline::DrawEventName(absl::string_view event_name,
 }
 
 void Timeline::DrawEventTextOnly(int event_index, const EventRect& rect,
-                                 ImDrawList* absl_nonnull draw_list) const {
+                                 ImDrawList* absl_nonnull draw_list,
+                                 const Group* group) const {
   if (rect.right <= rect.left || event_index < 0 ||
-      static_cast<size_t>(event_index) >= timeline_data_.entry_names.size()) {
+      static_cast<size_t>(event_index) >= timeline_data_.total_events()) {
     return;
   }
-  const ImU32 event_color = GetEventColor(event_index);
+  const ImU32 event_color = GetEventColor(group, event_index);
   const ImU32 on_surface_color =
       palette_.GetColor(ColorPalette::Key::kOnSurface)
           .value_or(kOnSurfaceColor);
@@ -5822,8 +6685,7 @@ void Timeline::DrawEventTextOnly(int event_index, const EventRect& rect,
           .value_or(kInverseOnSurfaceColor);
   const ImU32 text_color = GetTextColorForContrast(
       event_color, on_surface_color, inverse_on_surface_color);
-  DrawEventName(timeline_data_.entry_names[event_index], rect, draw_list,
-                text_color);
+  DrawEventName(GetEventName(group, event_index), rect, draw_list, text_color);
 }
 
 void Timeline::DrawEvent(int group_index, int event_index,
@@ -5833,10 +6695,16 @@ void Timeline::DrawEvent(int group_index, int event_index,
   // TODO: b/453676716 - Add ImGUI test for this function, including condition
   // rect.right > rect.left.
   if (rect.right > rect.left) {
-    const std::string& event_name = timeline_data_.entry_names[event_index];
+    const Group* const grp =
+        (group_index >= 0 &&
+         static_cast<size_t>(group_index) < timeline_data_.groups.size())
+            ? &timeline_data_.groups[group_index]
+            : nullptr;
+    const absl::string_view event_name = GetEventName(grp, event_index);
+    const Microseconds event_duration =
+        timeline_data_.EntryTotalUs(event_index);
 
-    const bool is_instant =
-        timeline_data_.entry_total_times[event_index] <= 1e-06;
+    const bool is_instant = event_duration <= 1e-06;
     bool is_hovered = false;
     // As the shapes for instant events are triangles, we need to check for
     // hover in a different way than regular events.
@@ -5849,16 +6717,16 @@ void Timeline::DrawEvent(int group_index, int event_index,
           ImVec2(rect.left + kInstantEventChevronHalfWidth,
                  rect.top + kInstantEventChevronHeight));
     } else {
-      is_hovered = ImGui::IsMouseHoveringRect(
-          ImVec2(rect.left, rect.top),
-          ImVec2(rect.right + kEventPaddingRight,
-                 rect.bottom + kEventPaddingBottom));
+      is_hovered =
+          ImGui::IsMouseHoveringRect(ImVec2(rect.left, rect.top),
+                                     ImVec2(rect.right + kEventPaddingRight,
+                                            rect.bottom + kEventPaddingBottom));
     }
 
     const Pixel corner_rounding =
         is_hovered ? kHoverCornerRounding : kCornerRounding;
 
-    ImU32 event_color = GetEventColor(event_index);
+    ImU32 event_color = GetEventColor(grp, event_index);
 
     bool matches_search = false;
     if (!search_query_lower_.empty()) {
@@ -5918,10 +6786,8 @@ void Timeline::DrawEvent(int group_index, int event_index,
 
       if (event_tooltip_enabled_) {
         ImGui::SetTooltip(
-            "%s (%s)", event_name.c_str(),
-            FormatDuration(timeline_data_.entry_total_times[event_index],
-                           time_axis_unit_)
-                .c_str());
+            "%.*s (%s)", static_cast<int>(event_name.size()), event_name.data(),
+            FormatDuration(event_duration, time_axis_unit_).c_str());
       }
 
       // ImGui uses 0 to represent the left mouse button, as defined in the
@@ -5941,10 +6807,8 @@ void Timeline::DrawEvent(int group_index, int event_index,
 
           // If shift is held down, select/deselect the time range of the event.
           if (ImGui::GetIO().KeyShift) {
-            const Microseconds start =
-                timeline_data_.entry_start_times[event_index];
-            const Microseconds end =
-                start + timeline_data_.entry_total_times[event_index];
+            const Microseconds start = timeline_data_.EntryStartUs(event_index);
+            const Microseconds end = start + event_duration;
             TimeRange selected_time_range(start, end);
             auto it = absl::c_find(selected_time_ranges_, selected_time_range);
             // Click on the event to select, and click on the same event to
@@ -6023,48 +6887,62 @@ void Timeline::DrawEventsForLevel(int group_index,
     return;
   }
 
-  const Microseconds visible_start_time = PixelToTime(0, px_per_time_unit);
-  const Microseconds visible_end_time = PixelToTime(max.x, px_per_time_unit);
-
-  int global_level = -1;
+  int candidate_level = -1;
   if (group_index >= 0 &&
       static_cast<size_t>(group_index) < timeline_data_.groups.size()) {
     const int candidate =
         timeline_data_.groups[group_index].start_level + level_in_group;
-    if (candidate >= 0 && candidate < timeline_data_.total_levels() &&
-        ((event_indices.empty() &&
-          timeline_data_.level_events(candidate).empty()) ||
-         (timeline_data_.level_events(candidate).data() ==
-              event_indices.data() &&
-          timeline_data_.level_events(candidate).size() ==
-              event_indices.size()))) {
-      global_level = candidate;
+    if (candidate >= 0 && candidate < timeline_data_.total_levels()) {
+      candidate_level = candidate;
     }
+  }
+  const bool is_contiguous =
+      event_indices.empty() && timeline_data_.HasContiguousLevelOrder() &&
+      candidate_level >= 0 &&
+      candidate_level <
+          static_cast<int>(timeline_data_.level_offsets.size()) - 1;
+  int global_level = -1;
+  if (is_contiguous) {
+    global_level = candidate_level;
+  } else if (candidate_level >= 0 &&
+             ((event_indices.empty() &&
+               timeline_data_.level_events(candidate_level).empty()) ||
+              (timeline_data_.level_events(candidate_level).data() ==
+                   event_indices.data() &&
+               timeline_data_.level_events(candidate_level).size() ==
+                   event_indices.size()))) {
+    global_level = candidate_level;
   }
   if (global_level < 0 && !event_indices.empty()) {
     const int sample_idx = event_indices.front();
-    if (sample_idx >= 0 &&
-        static_cast<size_t>(sample_idx) < timeline_data_.entry_levels.size()) {
-      global_level = timeline_data_.entry_levels[sample_idx];
+    if (sample_idx >= 0) {
+      global_level =
+          timeline_data_.GetEntryLevelSafe(static_cast<size_t>(sample_idx));
     }
   }
+  const Group* const grp =
+      (group_index >= 0 &&
+       static_cast<size_t>(group_index) < timeline_data_.groups.size())
+          ? &timeline_data_.groups[group_index]
+          : timeline_data_.FindGroupForLevel(global_level);
 
-  auto first_visible_it = FindFirstVisibleEventIterator(
-      global_level, event_indices, visible_start_time, /*include_equal=*/true);
+  const LevelEventsView events = is_contiguous
+                                     ? timeline_data_.LevelEvents(global_level)
+                                     : LevelEventsView(event_indices);
 
-  auto last_visible_it = std::upper_bound(
-      first_visible_it, event_indices.end(), visible_end_time,
-      [&](Microseconds time, int event_index) {
-        // Defensive bounds check for event_index.
-        if (event_index < 0 ||
-            event_index >= timeline_data_.entry_start_times.size()) {
-          return false;  // Treat out-of-bounds as not starting after 'time'.
-        }
-        return time < timeline_data_.entry_start_times[event_index];
+  const size_t total_events = timeline_data_.total_events();
+  const Microseconds visible_start_time = PixelToTime(0, px_per_time_unit);
+  const Microseconds visible_end_time = PixelToTime(max.x, px_per_time_unit);
+
+  const size_t first_idx = FindFirstVisibleEventIndex(
+      global_level, events, visible_start_time, /*include_equal=*/true);
+  const size_t last_idx =
+      first_idx + events.Subrange(first_idx).PartitionPoint([&](int idx) {
+        return !(idx >= 0 && static_cast<size_t>(idx) < total_events &&
+                 visible_end_time < timeline_data_.EntryStartUs(idx));
       });
 
-  const size_t visible_count =
-      static_cast<size_t>(std::distance(first_visible_it, last_visible_it));
+  const size_t visible_count = last_idx - first_idx;
   if (search_query_lower_.empty() && px_per_time_unit > 0.0) {
     if (global_level >= 0 &&
         static_cast<size_t>(global_level) < level_mip_pyramids_.size() &&
@@ -6073,8 +6951,7 @@ void Timeline::DrawEventsForLevel(int group_index,
          visible_count > kMinVisibleEventsForMipDraw)) {
       const LevelMipPyramid& pyramid = level_mip_pyramids_[global_level];
       const Microseconds us_per_px = 1.0 / px_per_time_unit;
-      int selected_mip =
-          pyramid.SelectMipLevel(kMaxMipBinWidthPx * us_per_px);
+      int selected_mip = pyramid.SelectMipLevel(kMaxMipBinWidthPx * us_per_px);
       if (selected_mip < 0 && pyramid.raw_events_compacted) {
         for (int m = 0; m < LevelMipPyramid::kNumMipLevels; ++m) {
           if (!pyramid.levels[m].tiles.empty()) {
@@ -6113,20 +6990,15 @@ void Timeline::DrawEventsForLevel(int group_index,
                                                   actual_visible_tiles * 2) +
                                          1;
             actual_visible_events = 0;
-            for (auto it = last_visible_it; it != first_visible_it;) {
-              --it;
-              const int idx = *it;
-              if (idx < 0 ||
-                  static_cast<size_t>(idx) >=
-                      timeline_data_.entry_start_times.size() ||
-                  static_cast<size_t>(idx) >=
-                      timeline_data_.entry_total_times.size()) {
+            for (size_t k = last_idx; k > first_idx;) {
+              --k;
+              const int idx = events[k];
+              if (idx < 0 || static_cast<size_t>(idx) >= total_events) {
                 continue;
               }
               const Microseconds end =
-                  timeline_data_.entry_start_times[idx] +
-                  ClampNonNegativeDuration(
-                      timeline_data_.entry_total_times[idx]);
+                  timeline_data_.EntryStartUs(idx) +
+                  ClampNonNegativeDuration(timeline_data_.EntryTotalUs(idx));
               if (end >= visible_start_time &&
                   ++actual_visible_events >= needed_events) {
                 break;
@@ -6171,8 +7043,7 @@ void Timeline::DrawEventsForLevel(int group_index,
                 continue;
               }
               const int dom_idx = it->dominant_event_index;
-              if (dom_idx < 0 || static_cast<size_t>(dom_idx) >=
-                                     timeline_data_.entry_start_times.size()) {
+              if (dom_idx < 0 || static_cast<size_t>(dom_idx) >= total_events) {
                 continue;
               }
               if (row_hovered_y) {
@@ -6192,9 +7063,8 @@ void Timeline::DrawEventsForLevel(int group_index,
                 }
               }
               const Microseconds dom_start =
-                  timeline_data_.entry_start_times[dom_idx];
-              const Microseconds dom_dur =
-                  timeline_data_.entry_total_times[dom_idx];
+                  timeline_data_.EntryStartUs(dom_idx);
+              const Microseconds dom_dur = timeline_data_.EntryTotalUs(dom_idx);
               const Microseconds dom_end = dom_start + dom_dur;
               if (dom_idx != selected_event_index_ &&
                   (dom_end - dom_start) * px_per_time_unit >= kMinTextWidth &&
@@ -6202,23 +7072,18 @@ void Timeline::DrawEventsForLevel(int group_index,
                 const EventRect rect = CalculateEventRect(
                     dom_start, dom_end, pos.x, pos.y, px_per_time_unit,
                     level_in_group, max.x, event_height, padding_bottom);
-                DrawEventTextOnly(dom_idx, rect, draw_list);
+                DrawEventTextOnly(dom_idx, rect, draw_list, grp);
               }
             }
             if (selected_event_index_ >= 0 &&
-                static_cast<size_t>(selected_event_index_) <
-                    timeline_data_.entry_levels.size() &&
-                timeline_data_.entry_levels[selected_event_index_] ==
-                    global_level &&
-                static_cast<size_t>(selected_event_index_) <
-                    timeline_data_.entry_start_times.size() &&
-                static_cast<size_t>(selected_event_index_) <
-                    timeline_data_.entry_total_times.size()) {
+                static_cast<size_t>(selected_event_index_) < total_events &&
+                timeline_data_.GetEntryLevelSafe(selected_event_index_) ==
+                    global_level) {
               const Microseconds sel_start =
-                  timeline_data_.entry_start_times[selected_event_index_];
+                  timeline_data_.EntryStartUs(selected_event_index_);
               const Microseconds sel_end =
                   sel_start +
-                  timeline_data_.entry_total_times[selected_event_index_];
+                  timeline_data_.EntryTotalUs(selected_event_index_);
               if (sel_end >= visible_start_time &&
                   sel_start <= visible_end_time) {
                 EventRect sel_rect = CalculateEventRect(
@@ -6235,9 +7100,9 @@ void Timeline::DrawEventsForLevel(int group_index,
             if (hovered_dom_idx >= 0 &&
                 hovered_dom_idx != selected_event_index_) {
               const Microseconds s =
-                  timeline_data_.entry_start_times[hovered_dom_idx];
+                  timeline_data_.EntryStartUs(hovered_dom_idx);
               const Microseconds e =
-                  s + timeline_data_.entry_total_times[hovered_dom_idx];
+                  s + timeline_data_.EntryTotalUs(hovered_dom_idx);
               EventRect rect = CalculateEventRect(
                   s, e, pos.x, pos.y, px_per_time_unit, level_in_group, max.x,
                   event_height, padding_bottom);
@@ -6257,13 +7122,10 @@ void Timeline::DrawEventsForLevel(int group_index,
               continue;
             }
             const int dom_idx = it->dominant_event_index;
-            if (dom_idx >= 0 &&
-                static_cast<size_t>(dom_idx) <
-                    timeline_data_.entry_start_times.size()) {
+            if (dom_idx >= 0 && static_cast<size_t>(dom_idx) < total_events) {
               const Microseconds dom_start =
-                  timeline_data_.entry_start_times[dom_idx];
-              const Microseconds dom_dur =
-                  timeline_data_.entry_total_times[dom_idx];
+                  timeline_data_.EntryStartUs(dom_idx);
+              const Microseconds dom_dur = timeline_data_.EntryTotalUs(dom_idx);
               const Microseconds dom_end = dom_start + dom_dur;
 
               if (dom_idx != selected_event_index_ &&
@@ -6304,26 +7166,20 @@ void Timeline::DrawEventsForLevel(int group_index,
             const ImU32 color =
                 (it->blended_color != 0)
                     ? it->blended_color
-                    : (dom_idx >= 0 ? GetEventColor(dom_idx) : 0u);
+                    : (dom_idx >= 0 ? GetEventColor(grp, dom_idx) : 0u);
             draw_list->AddRectFilled(ImVec2(left, y_top),
                                      ImVec2(right, y_bottom), color,
                                      kCornerRounding, kImDrawFlags);
           }
 
           if (selected_event_index_ >= 0 &&
-              static_cast<size_t>(selected_event_index_) <
-                  timeline_data_.entry_levels.size() &&
-              timeline_data_.entry_levels[selected_event_index_] ==
-                  global_level &&
-              static_cast<size_t>(selected_event_index_) <
-                  timeline_data_.entry_start_times.size() &&
-              static_cast<size_t>(selected_event_index_) <
-                  timeline_data_.entry_total_times.size()) {
+              static_cast<size_t>(selected_event_index_) < total_events &&
+              timeline_data_.GetEntryLevelSafe(selected_event_index_) ==
+                  global_level) {
             const Microseconds sel_start =
-                timeline_data_.entry_start_times[selected_event_index_];
+                timeline_data_.EntryStartUs(selected_event_index_);
             const Microseconds sel_end =
-                sel_start +
-                timeline_data_.entry_total_times[selected_event_index_];
+                sel_start + timeline_data_.EntryTotalUs(selected_event_index_);
             if (sel_end >= visible_start_time &&
                 sel_start <= visible_end_time) {
               EventRect sel_rect = CalculateEventRect(
@@ -6340,10 +7196,9 @@ void Timeline::DrawEventsForLevel(int group_index,
 
           if (hovered_dom_idx >= 0 &&
               hovered_dom_idx != selected_event_index_) {
-            const Microseconds s =
-                timeline_data_.entry_start_times[hovered_dom_idx];
+            const Microseconds s = timeline_data_.EntryStartUs(hovered_dom_idx);
             const Microseconds e =
-                s + timeline_data_.entry_total_times[hovered_dom_idx];
+                s + timeline_data_.EntryTotalUs(hovered_dom_idx);
             EventRect rect = CalculateEventRect(
                 s, e, pos.x, pos.y, px_per_time_unit, level_in_group, max.x,
                 event_height, padding_bottom);
@@ -6358,23 +7213,22 @@ void Timeline::DrawEventsForLevel(int group_index,
   }
 
   if (search_query_lower_.empty() && visible_count > 0 &&
-      px_per_time_unit > 0.0 && !event_indices.empty() &&
+      px_per_time_unit > 0.0 && !events.empty() &&
       HasGpuFlameInstanceBuffer()) {
     if (global_level >= 0 &&
         static_cast<size_t>(global_level) < level_mip_pyramids_.size()) {
       const LevelMipPyramid& pyramid = level_mip_pyramids_[global_level];
       const absl::Span<const int> full_lvl_events =
           timeline_data_.level_events(global_level);
-      if (pyramid.raw_gpu_instance_offset != UINT32_MAX &&
-          event_indices.data() == full_lvl_events.data() &&
-          event_indices.size() == full_lvl_events.size()) {
+      const bool matches_full_level =
+          is_contiguous || (event_indices.data() == full_lvl_events.data() &&
+                            event_indices.size() == full_lvl_events.size());
+      if (pyramid.raw_gpu_instance_offset != UINT32_MAX && matches_full_level) {
         const Pixel y_top =
             pos.y + level_in_group * (event_height + padding_bottom);
         const Pixel y_bottom = y_top + event_height;
         const uint32_t first_inst =
-            pyramid.raw_gpu_instance_offset +
-            static_cast<uint32_t>(
-                std::distance(event_indices.begin(), first_visible_it));
+            pyramid.raw_gpu_instance_offset + static_cast<uint32_t>(first_idx);
         AddGpuFlameBatch(
             draw_list,
             GpuFlameBatch{
@@ -6394,16 +7248,15 @@ void Timeline::DrawEventsForLevel(int group_index,
         const bool row_hovered_y =
             mouse_pos.y >= y_top && mouse_pos.y <= y_bottom;
         int hovered_idx = -1;
-        for (auto it = first_visible_it; it != last_visible_it; ++it) {
-          const int event_index = *it;
-          if (event_index < 0 || static_cast<size_t>(event_index) >=
-                                     timeline_data_.entry_start_times.size()) {
+        for (size_t k = first_idx; k < last_idx; ++k) {
+          const int event_index = events[k];
+          if (event_index < 0 ||
+              static_cast<size_t>(event_index) >= total_events) {
             continue;
           }
-          const Microseconds start =
-              timeline_data_.entry_start_times[event_index];
+          const Microseconds start = timeline_data_.EntryStartUs(event_index);
           const Microseconds dur = ClampNonNegativeDuration(
-              timeline_data_.entry_total_times[event_index]);
+              timeline_data_.EntryTotalUs(event_index));
           const Microseconds end = start + dur;
           if (end < visible_start_time) {
             continue;
@@ -6430,14 +7283,14 @@ void Timeline::DrawEventsForLevel(int group_index,
             const EventRect rect = CalculateEventRect(
                 start, end, pos.x, pos.y, px_per_time_unit, level_in_group,
                 max.x, event_height, padding_bottom);
-            DrawEventTextOnly(event_index, rect, draw_list);
+            DrawEventTextOnly(event_index, rect, draw_list, grp);
           }
         }
         if (hovered_idx >= 0 && hovered_idx != selected_event_index_) {
-          const Microseconds s = timeline_data_.entry_start_times[hovered_idx];
+          const Microseconds s = timeline_data_.EntryStartUs(hovered_idx);
           const Microseconds e =
               s + ClampNonNegativeDuration(
-                      timeline_data_.entry_total_times[hovered_idx]);
+                      timeline_data_.EntryTotalUs(hovered_idx));
           const EventRect rect = CalculateEventRect(
               s, e, pos.x, pos.y, px_per_time_unit, level_in_group, max.x,
               event_height, padding_bottom);
@@ -6449,17 +7302,15 @@ void Timeline::DrawEventsForLevel(int group_index,
   }
 
   Pixel last_drawn_right = -std::numeric_limits<Pixel>::infinity();
-  for (auto it = first_visible_it; it != last_visible_it; ++it) {
-    int event_index = *it;
-    if (event_index < 0 ||
-        event_index >= timeline_data_.entry_start_times.size() ||
-        event_index >= timeline_data_.entry_total_times.size()) {
+  for (size_t k = first_idx; k < last_idx; ++k) {
+    const int event_index = events[k];
+    if (event_index < 0 || static_cast<size_t>(event_index) >= total_events) {
       // Should not happen if data is well-formed, but good to be safe.
       continue;
     }
-    const Microseconds start = timeline_data_.entry_start_times[event_index];
+    const Microseconds start = timeline_data_.EntryStartUs(event_index);
     const Microseconds dur =
-        ClampNonNegativeDuration(timeline_data_.entry_total_times[event_index]);
+        ClampNonNegativeDuration(timeline_data_.EntryTotalUs(event_index));
     const Microseconds end = start + dur;
     if (end < visible_start_time) {
       continue;
@@ -6467,15 +7318,13 @@ void Timeline::DrawEventsForLevel(int group_index,
 
     const bool is_instant = dur <= 1e-06;
     const bool is_selected = (selected_event_index_ == event_index);
-    const bool matches_search =
-        !search_query_lower_.empty() &&
-        matching_event_indices_.contains(event_index);
+    const bool matches_search = !search_query_lower_.empty() &&
+                                matching_event_indices_.contains(event_index);
 
     if (!is_instant && !is_selected && !matches_search) {
       const Pixel raw_left = TimeToScreenX(start, pos.x, px_per_time_unit);
       const Pixel raw_right = TimeToScreenX(end, pos.x, px_per_time_unit);
-      if (raw_left < last_drawn_right &&
-          raw_right <= last_drawn_right + 0.5f) {
+      if (raw_left < last_drawn_right && raw_right <= last_drawn_right + 0.5f) {
         continue;
       }
     }
@@ -6933,7 +7782,9 @@ void Timeline::DrawFlameGroupPreview(int start_level, int end_level,
   const Microseconds visible_start = visible_range().start();
   const Microseconds visible_end = visible_range().end();
 
+  const size_t total_events = timeline_data_.total_events();
   for (int level = start_level; level < end_level; ++level) {
+    const Group* const grp = timeline_data_.FindGroupForLevel(level);
     if (px_per_time_unit_val > 0.0 && level >= 0 &&
         static_cast<size_t>(level) < level_mip_pyramids_.size()) {
       const LevelMipPyramid& pyramid = level_mip_pyramids_[level];
@@ -6996,7 +7847,7 @@ void Timeline::DrawFlameGroupPreview(int start_level, int end_level,
           }
           ImU32 color = (it->blended_color != 0)
                             ? it->blended_color
-                            : GetEventColor(it->dominant_event_index);
+                            : GetEventColor(grp, it->dominant_event_index);
           color = (color & ~IM_COL32_A_MASK) |
                   (static_cast<ImU32>(kGroupPreviewOpacity * 255.0f)
                    << IM_COL32_A_SHIFT);
@@ -7009,29 +7860,30 @@ void Timeline::DrawFlameGroupPreview(int start_level, int end_level,
       }
     }
 
-    absl::Span<const int> indices = timeline_data_.level_events(level);
-
-    auto it = FindFirstVisibleEventIterator(level, indices, visible_start,
-                                            /*include_equal=*/false);
+    const LevelEventsView events = timeline_data_.LevelEvents(level);
+    const size_t first = FindFirstVisibleEventIndex(
+        level, events, visible_start, /*include_equal=*/false);
 
     if (px_per_time_unit_val > 0.0 && level >= 0 &&
         static_cast<size_t>(level) < level_mip_pyramids_.size() &&
         level_mip_pyramids_[level].raw_gpu_instance_offset != UINT32_MAX &&
         HasGpuFlameInstanceBuffer()) {
-      auto last_it = std::upper_bound(
-          it, indices.end(), visible_end, [&](Microseconds t, int event_idx) {
-            return t < timeline_data_.entry_start_times[event_idx];
+      const size_t last =
+          first + events.Subrange(first).PartitionPoint([&](int event_idx) {
+            return !(event_idx >= 0 &&
+                     static_cast<size_t>(event_idx) < total_events &&
+                     visible_end < timeline_data_.EntryStartUs(event_idx));
           });
-      const uint32_t count = static_cast<uint32_t>(std::distance(it, last_it));
-      if (count > 0) {
+      const uint32_t gpu_count = static_cast<uint32_t>(last - first);
+      if (gpu_count > 0) {
         const uint32_t first_inst =
             level_mip_pyramids_[level].raw_gpu_instance_offset +
-            static_cast<uint32_t>(std::distance(indices.begin(), it));
+            static_cast<uint32_t>(first);
         AddGpuFlameBatch(
             draw_list,
             GpuFlameBatch{
                 .first_instance = first_inst,
-                .instance_count = count,
+                .instance_count = gpu_count,
                 .visible_start_us = visible_start,
                 .px_per_us = static_cast<float>(px_per_time_unit_val),
                 .screen_x_offset = pos.x,
@@ -7047,14 +7899,17 @@ void Timeline::DrawFlameGroupPreview(int start_level, int end_level,
     }
 
     Pixel last_drawn_right = -std::numeric_limits<Pixel>::infinity();
-    for (; it != indices.end(); ++it) {
-      int event_index = *it;
-      const Microseconds start = timeline_data_.entry_start_times[event_index];
+    for (size_t k = first; k < events.size(); ++k) {
+      const int event_index = events[k];
+      if (event_index < 0 || static_cast<size_t>(event_index) >= total_events) {
+        continue;
+      }
+      const Microseconds start = timeline_data_.EntryStartUs(event_index);
       if (start >= visible_end) break;
 
       const Microseconds end =
-          start + ClampNonNegativeDuration(
-                      timeline_data_.entry_total_times[event_index]);
+          start +
+          ClampNonNegativeDuration(timeline_data_.EntryTotalUs(event_index));
       if (end <= visible_start) continue;
 
       Pixel x_start = TimeToScreenX(start, pos.x, px_per_time_unit_val);
@@ -7065,7 +7920,7 @@ void Timeline::DrawFlameGroupPreview(int start_level, int end_level,
       }
 
       // Draw Logic
-      ImU32 color = GetEventColor(event_index);
+      ImU32 color = GetEventColor(grp, event_index);
       // Render with reduced opacity to show density.
       color = (color & ~IM_COL32_A_MASK) |
               (static_cast<ImU32>(kGroupPreviewOpacity * 255.0f)
@@ -7188,17 +8043,21 @@ void Timeline::AccumulateLevelUtilization(int level,
     }
   }
 
-  const absl::Span<const int> indices = timeline_data_.level_events(level);
-  auto it = FindFirstVisibleEventIterator(level, indices, visible_start,
-                                          /*include_equal=*/false);
+  const LevelEventsView events = timeline_data_.LevelEvents(level);
+  const size_t first = FindFirstVisibleEventIndex(level, events, visible_start,
+                                                  /*include_equal=*/false);
 
-  for (; it != indices.end(); ++it) {
-    const int event_index = *it;
-    const Microseconds start = timeline_data_.entry_start_times[event_index];
+  const size_t total_events = timeline_data_.total_events();
+  for (size_t k = first; k < events.size(); ++k) {
+    const int event_index = events[k];
+    if (event_index < 0 || static_cast<size_t>(event_index) >= total_events) {
+      continue;
+    }
+    const Microseconds start = timeline_data_.EntryStartUs(event_index);
     if (start >= visible_end) break;
     const Microseconds end =
         start +
-        ClampNonNegativeDuration(timeline_data_.entry_total_times[event_index]);
+        ClampNonNegativeDuration(timeline_data_.EntryTotalUs(event_index));
     if (end <= visible_start) continue;
 
     // Calculate pixel coordinates relative to the start of the visible range.
@@ -7247,7 +8106,9 @@ void Timeline::DrawUtilizationAreaChart(int group_index, int start_level,
   const ImU32 bar_color =
       palette_.GetColor(ColorPalette::Key::kFlameHeader).value_or(kBlue70);
 
-  if (timeline_data_.entry_start_times.size() <= 64) {
+  // NOMUTANTS(ROR): Small-trace vs coalesced utilization bar rendering
+  // threshold (64); visual coverage equivalent.
+  if (timeline_data_.total_events() <= 64) {
     for (int i = 0; i < num_bins; ++i) {
       if (utilization_bins_[i] > 0.0f) {
         const Pixel h = (utilization_bins_[i] / max_util) * group_height;
@@ -7371,12 +8232,28 @@ void Timeline::SetVisibleFlowCategories(const std::vector<int>& category_ids) {
 }
 
 void Timeline::DrawFlows(Pixel timeline_width, Pixel timeline_y_start) {
+  if (timeline_data_.flow_lines.empty()) {
+    return;
+  }
+  const size_t total_events = timeline_data_.total_events();
+  const bool valid_selected_index =
+      selected_event_index_ >= 0 &&
+      static_cast<size_t>(selected_event_index_) < total_events;
+  const bool has_flow_by_index =
+      selected_event_index_ >= 0 &&
+      timeline_data_.flow_ids_by_event_index.contains(selected_event_index_);
   const bool has_selected_event =
-      selected_event_index_ != -1 &&
-      selected_event_index_ < timeline_data_.entry_event_ids.size();
+      (selected_event_index_ >= 0 &&
+       selected_event_index_ <
+           static_cast<int>(timeline_data_.entry_event_ids.size())) ||
+      has_flow_by_index ||
+      (valid_selected_index &&
+       (timeline_data_.HasPackedColumns() ||
+        (!timeline_data_.flow_ids_by_event_id.empty() &&
+         timeline_data_.flow_ids_by_event_id.contains(
+             GetEventIdFromData(timeline_data_, selected_event_index_)))));
 
-  if ((visible_flow_categories_.empty() && !has_selected_event) ||
-      timeline_data_.flow_lines.empty()) {
+  if (visible_flow_categories_.empty() && !has_selected_event) {
     return;
   }
 
@@ -7404,20 +8281,11 @@ void Timeline::DrawFlows(Pixel timeline_width, Pixel timeline_y_start) {
   }
 
   if (has_selected_event) {
-    EventId selected_event_id =
-        timeline_data_.entry_event_ids[selected_event_index_];
-    auto it_ids = timeline_data_.flow_ids_by_event_id.find(selected_event_id);
-    if (it_ids != timeline_data_.flow_ids_by_event_id.end()) {
-      for (const std::string& flow_id : it_ids->second) {
-        auto it_lines = timeline_data_.flow_lines_by_flow_id.find(flow_id);
-        if (it_lines != timeline_data_.flow_lines_by_flow_id.end()) {
-          for (const auto& flow : it_lines->second) {
-            DrawSingleFlow(flow, timeline_x_start, timeline_width,
-                           timeline_y_start, px_per_time, draw_list);
-          }
-        }
-      }
-    }
+    ForEachFlowLineForEvent(
+        timeline_data_, selected_event_index_, [&](const FlowLine& flow) {
+          DrawSingleFlow(flow, timeline_x_start, timeline_width,
+                         timeline_y_start, px_per_time, draw_list);
+        });
   } else {
     for (const auto& flow : timeline_data_.flow_lines) {
       if (visible_flow_categories_.contains(static_cast<int>(flow.category))) {
@@ -7434,19 +8302,25 @@ void Timeline::DrawDependencyArrow(int from_event, int to_event, ImU32 color,
                                    int slot, Pixel timeline_x_start,
                                    Pixel timeline_y_start, double px_per_time,
                                    ImDrawList* draw_list) {
-  const uint16_t from_level = timeline_data_.entry_levels[from_event];
-  const uint16_t to_level = timeline_data_.entry_levels[to_event];
-  if (from_level >= visible_level_offsets_.size() ||
-      to_level >= visible_level_offsets_.size()) {
+  const size_t total_events = timeline_data_.total_events();
+  if (from_event < 0 || static_cast<size_t>(from_event) >= total_events ||
+      to_event < 0 || static_cast<size_t>(to_event) >= total_events) {
     return;
   }
-  const auto bar_geometry = [&](int event, uint16_t level) {
-    const Microseconds start_time = timeline_data_.entry_start_times[event];
+  const int from_level = timeline_data_.GetEntryLevelSafe(from_event);
+  const int to_level = timeline_data_.GetEntryLevelSafe(to_event);
+  if (from_level < 0 ||
+      static_cast<size_t>(from_level) >= visible_level_offsets_.size() ||
+      to_level < 0 ||
+      static_cast<size_t>(to_level) >= visible_level_offsets_.size()) {
+    return;
+  }
+  const auto bar_geometry = [&](int event, int level) {
+    const Microseconds start_time = timeline_data_.EntryStartUs(event);
     return BarGeometry{
         .left = TimeToScreenX(start_time, timeline_x_start, px_per_time),
-        .right =
-            TimeToScreenX(start_time + timeline_data_.entry_total_times[event],
-                          timeline_x_start, px_per_time),
+        .right = TimeToScreenX(start_time + timeline_data_.EntryTotalUs(event),
+                               timeline_x_start, px_per_time),
         .row_y = timeline_y_start + visible_level_offsets_[level]};
   };
   // Operand arrows arrive at the selected event from above the rows, consumer
@@ -7490,7 +8364,7 @@ void Timeline::DrawDependencyArrows(Pixel timeline_width,
   if (producers.empty() && consumers.empty()) return;
   if (selected_event_index_ < 0 ||
       selected_event_index_ >=
-          static_cast<int>(timeline_data_.entry_levels.size())) {
+          static_cast<int>(timeline_data_.total_events())) {
     return;
   }
   const double px_per_time = px_per_time_unit(timeline_width);
@@ -7941,15 +8815,12 @@ void Timeline::DrawSelectedTimeRanges(Pixel timeline_width,
                           px_per_time_unit_val, /*show_delete_button=*/false);
   }
 
+  const size_t total_events = timeline_data_.total_events();
   if (selected_event_time_range_enabled_ && selected_event_index_ >= 0 &&
-      static_cast<size_t>(selected_event_index_) <
-          timeline_data_.entry_start_times.size() &&
-      static_cast<size_t>(selected_event_index_) <
-          timeline_data_.entry_total_times.size()) {
-    const Microseconds start =
-        timeline_data_.entry_start_times[selected_event_index_];
-    const Microseconds duration =
-        timeline_data_.entry_total_times[selected_event_index_];
+      static_cast<size_t>(selected_event_index_) < total_events) {
+    const size_t idx = static_cast<size_t>(selected_event_index_);
+    const Microseconds start = timeline_data_.EntryStartUs(idx);
+    const Microseconds duration = timeline_data_.EntryTotalUs(idx);
     if (duration > 0.0) {
       const TimeRange event_range(start, start + duration);
       if (absl::c_find(ranges_to_draw, event_range) == ranges_to_draw.end() &&
@@ -8156,13 +9027,16 @@ void Timeline::ProcessPendingScroll() {
   // Check if there is a pending request to scroll to an event.
   if (event_index_to_scroll_to_ < 0 ||
       static_cast<size_t>(event_index_to_scroll_to_) >=
-          timeline_data_.entry_levels.size()) {
+          timeline_data_.total_events()) {
     event_index_to_scroll_to_ = -1;
     return;
   }
 
-  int level = timeline_data_.entry_levels[event_index_to_scroll_to_];
-  if (level < 0 || level >= visible_level_offsets_.size()) return;
+  const int level = timeline_data_.GetEntryLevelSafe(event_index_to_scroll_to_);
+  if (level < 0 ||
+      static_cast<size_t>(level) >= visible_level_offsets_.size()) {
+    return;
+  }
 
   Pixel y_center = visible_level_offsets_[level];
   Pixel y_top = y_center - kEventHeight * 0.5f;
@@ -8794,39 +9668,79 @@ void Timeline::SetSearchQuery(absl::string_view query) {
   RecomputeSearchResults();
 }
 
-void Timeline::RecomputeSearchResults() {
-  const int num_entries = timeline_data_.entry_names.size();
-  matching_event_indices_.reserve(static_cast<size_t>(num_entries));
-  for (int i = 0; i < num_entries; ++i) {
-    if (MatchesSearchQuery(timeline_data_, i, search_query_lower_)) {
-      const std::string& name = timeline_data_.entry_names[i];
-      const EventId event_id = timeline_data_.entry_event_ids[i];
-      const int level = timeline_data_.entry_levels[i];
-      const Microseconds start_time = timeline_data_.entry_start_times[i];
-      const Microseconds total_time = timeline_data_.entry_total_times[i];
-      ProcessId pid = 0;
-      ThreadId tid = 0;
-      if (const Group* group = timeline_data_.FindGroupForLevel(level)) {
-        pid = group->pid;
-        tid = group->tid;
-      }
-      search_results_.push_back(SearchResult{.event_id = event_id,
-                                             .level = level,
-                                             .start_time = start_time,
-                                             .duration = total_time,
-                                             .pid = pid,
-                                             .tid = tid,
-                                             .name = name,
-                                             .loaded_index = i});
-      matching_event_indices_.insert(i);
+void Timeline::AppendLocalSearchResult(int index, int level, const Group* group,
+                                       absl::string_view name) {
+  const EventId event_id = GetEventIdFromData(timeline_data_, index);
+  const Microseconds start_time = timeline_data_.EntryStartUs(index);
+  const Microseconds total_time = timeline_data_.EntryTotalUs(index);
+  const ProcessId pid = (group != nullptr) ? group->pid : 0;
+  const ThreadId tid = (group != nullptr) ? group->tid : 0;
+  search_results_.push_back(SearchResult{.event_id = event_id,
+                                         .level = level,
+                                         .start_time = start_time,
+                                         .duration = total_time,
+                                         .pid = pid,
+                                         .tid = tid,
+                                         .name = std::string(name),
+                                         .loaded_index = index});
+  matching_event_indices_.insert(index);
+}
+
+void Timeline::ScanLocalSearchResults(bool skip_prefix_matches) {
+  auto try_append = [&](int idx, int level, const Group* group) {
+    if (skip_prefix_matches && matching_event_indices_.contains(idx)) {
+      return;
     }
+    const absl::string_view name = GetEventName(group, idx);
+    if (skip_prefix_matches &&
+        absl::StartsWithIgnoreCase(name, search_query_lower_)) {
+      return;
+    }
+    if (!MatchesSearchQuery(timeline_data_, idx, search_query_lower_, name)) {
+      return;
+    }
+    if (level < 0) {
+      level = timeline_data_.GetEntryLevelSafe(idx);
+      group = timeline_data_.FindGroupForLevel(level);
+    }
+    AppendLocalSearchResult(idx, level, group, name);
+  };
+
+  if (timeline_data_.HasContiguousLevelOrder()) {
+    const int num_levels = timeline_data_.total_levels();
+    for (int level = 0; level < num_levels; ++level) {
+      const Group* const group = timeline_data_.FindGroupForLevel(level);
+      const auto [begin, end] = timeline_data_.LevelEventRange(level);
+      for (size_t idx = begin; idx < end; ++idx) {
+        try_append(static_cast<int>(idx), level, group);
+      }
+    }
+    return;
   }
+
+  const int num_entries = GetEntryCount();
+  for (int i = 0; i < num_entries; ++i) {
+    try_append(i, /*level=*/-1, /*group=*/nullptr);
+  }
+}
+
+void Timeline::RecomputeSearchResults() {
+  matching_event_indices_.reserve(static_cast<size_t>(GetEntryCount()));
+  ScanLocalSearchResults(/*skip_prefix_matches=*/false);
 
   // Sort results horizontally by track hierarchy and start time.
   absl::c_sort(search_results_,
                [](const SearchResult& a, const SearchResult& b) {
-                 return std::tie(a.level, a.start_time, a.loaded_index) <
-                        std::tie(b.level, b.start_time, b.loaded_index);
+                 if (a.level != b.level) {
+                   return a.level < b.level;
+                 }
+                 if (LessTimestampNaNLast(a.start_time, b.start_time)) {
+                   return true;
+                 }
+                 if (LessTimestampNaNLast(b.start_time, a.start_time)) {
+                   return false;
+                 }
+                 return a.loaded_index < b.loaded_index;
                });
 
   if (redraw_callback_) redraw_callback_();
@@ -8844,51 +9758,57 @@ void Timeline::SetSearchResults(const ParsedTraceEvents& search_results) {
     return;
   }
 
-  absl::flat_hash_map<EventId, int> event_id_to_loaded_index;
-  absl::flat_hash_map<EventId, int> event_id_to_level;
-  const int num_loaded = timeline_data_.entry_event_ids.size();
-  matching_event_indices_.reserve(
-      std::max(static_cast<size_t>(num_loaded),
-               timeline_data_.entry_names.size()));
-  event_id_to_loaded_index.reserve(num_loaded);
-  event_id_to_level.reserve(num_loaded);
-  for (int i = 0; i < num_loaded; ++i) {
-    const EventId ev_id = timeline_data_.entry_event_ids[i];
-    event_id_to_loaded_index.try_emplace(ev_id, i);
-    const int lvl = (i < timeline_data_.entry_levels.size())
-                        ? timeline_data_.entry_levels[i]
-                        : -1;
-    event_id_to_level.try_emplace(ev_id, lvl);
+  absl::flat_hash_set<EventId> wanted_ids;
+  absl::flat_hash_set<FallbackKey> wanted_keys;
+  if (!search_results.flame_events.empty()) {
+    wanted_ids.reserve(search_results.flame_events.size());
+    wanted_keys.reserve(search_results.flame_events.size());
+    for (const TraceEvent& event : search_results.flame_events) {
+      if (IsSearchableFlameEvent(event)) {
+        wanted_ids.insert(GetEffectiveEventId(event));
+        wanted_keys.insert(std::make_tuple(event.pid, event.tid,
+                                           absl::string_view(event.name)));
+      }
+    }
   }
 
-  std::optional<absl::flat_hash_map<FallbackKey, std::vector<int>>>
-      lazy_loaded_events;
+  absl::flat_hash_map<EventId, int> event_id_to_loaded_index;
+  const int num_entries = GetEntryCount();
+  matching_event_indices_.reserve(static_cast<size_t>(num_entries));
+  if (!wanted_ids.empty() && !timeline_data_.entry_event_ids.empty()) {
+    event_id_to_loaded_index.reserve(wanted_ids.size());
+    for (size_t i = 0; i < timeline_data_.entry_event_ids.size(); ++i) {
+      const EventId ev_id = timeline_data_.entry_event_ids[i];
+      if (wanted_ids.contains(ev_id)) {
+        event_id_to_loaded_index.try_emplace(ev_id, static_cast<int>(i));
+      }
+    }
+  }
+
+  std::optional<FallbackMap> lazy_loaded_events;
 
   for (const TraceEvent& event : search_results.flame_events) {
-    if (event.ph != Phase::kComplete && event.ph != Phase::kInstant &&
-        event.ph != Phase::kInstantDeprecated) {
+    if (!IsSearchableFlameEvent(event)) {
       continue;
     }
     const EventId computed_event_id = GetEffectiveEventId(event);
     int level = -1;
-    if (const auto it = event_id_to_level.find(computed_event_id);
-        it != event_id_to_level.end()) {
-      level = it->second;
-    }
     EventId event_id = computed_event_id;
     int loaded_index = -1;
     if (const auto it = event_id_to_loaded_index.find(computed_event_id);
         it != event_id_to_loaded_index.end()) {
       loaded_index = it->second;
+      level = timeline_data_.GetEntryLevelSafe(loaded_index);
     } else {
       if (!lazy_loaded_events.has_value()) {
-        lazy_loaded_events = BuildFallbackMap(timeline_data_);
+        lazy_loaded_events = BuildFallbackMap(timeline_data_, wanted_keys);
       }
       loaded_index = FindFallbackMatchedIndex(
           *lazy_loaded_events, timeline_data_, event.pid, event.tid, event.name,
           event.ts, event.dur);
       if (loaded_index != -1) {
-        event_id = timeline_data_.entry_event_ids[loaded_index];
+        event_id = GetEventIdFromData(timeline_data_, loaded_index);
+        level = timeline_data_.GetEntryLevelSafe(loaded_index);
       }
     }
 
@@ -8907,48 +9827,7 @@ void Timeline::SetSearchResults(const ParsedTraceEvents& search_results) {
 
   // Merge local loaded events that match by substring or event arguments, which
   // backend prefix search does not return.
-  const int num_entries = timeline_data_.entry_names.size();
-  for (int i = 0; i < num_entries; ++i) {
-    if (matching_event_indices_.contains(i) ||
-        absl::StartsWithIgnoreCase(timeline_data_.entry_names[i],
-                                   search_query_lower_)) {
-      continue;
-    }
-    if (MatchesSearchQuery(timeline_data_, i, search_query_lower_)) {
-      const EventId event_id =
-          (i < static_cast<int>(timeline_data_.entry_event_ids.size()))
-              ? timeline_data_.entry_event_ids[i]
-              : 0;
-      const int level =
-          (i < static_cast<int>(timeline_data_.entry_levels.size()))
-              ? timeline_data_.entry_levels[i]
-              : -1;
-      const Microseconds start_time =
-          (i < static_cast<int>(timeline_data_.entry_start_times.size()))
-              ? timeline_data_.entry_start_times[i]
-              : 0.0;
-      const Microseconds total_time =
-          (i < static_cast<int>(timeline_data_.entry_total_times.size()))
-              ? timeline_data_.entry_total_times[i]
-              : 0.0;
-      ProcessId pid = 0;
-      ThreadId tid = 0;
-      if (const Group* group = timeline_data_.FindGroupForLevel(level)) {
-        pid = group->pid;
-        tid = group->tid;
-      }
-      search_results_.push_back(
-          SearchResult{.event_id = event_id,
-                       .level = level,
-                       .start_time = start_time,
-                       .duration = total_time,
-                       .pid = pid,
-                       .tid = tid,
-                       .name = timeline_data_.entry_names[i],
-                       .loaded_index = i});
-      matching_event_indices_.insert(i);
-    }
-  }
+  ScanLocalSearchResults(/*skip_prefix_matches=*/true);
 
   if (search_results_.empty()) {
     if (redraw_callback_) redraw_callback_();
@@ -9062,7 +9941,7 @@ void Timeline::SetSearchResults(const ParsedTraceEvents& search_results) {
         if (effective_level_a != effective_level_b) {
           return effective_level_a < effective_level_b;
         }
-        return a.start_time < b.start_time;
+        return LessTimestampNaNLast(a.start_time, b.start_time);
       });
 
   if (navigation_active) {
@@ -9112,8 +9991,9 @@ void Timeline::NavigateToPrevSearchResult() {
 }
 
 void Timeline::FindSelectedEvents(const ImRect& selection_rect) {
+  const size_t total_events = timeline_data_.total_events();
   selected_event_indices_.clear();
-  selected_event_indices_.reserve(timeline_data_.entry_start_times.size());
+  selected_event_indices_.reserve(total_events);
   selected_counter_points_.clear();
   selected_event_index_ = -1;
   selected_group_index_ = -1;
@@ -9130,13 +10010,12 @@ void Timeline::FindSelectedEvents(const ImRect& selection_rect) {
     if (!group.expanded) continue;
 
     if (group.type == Group::Type::kFlame) {
-      const int start_level = group.start_level;
+      const int start_level = std::max(0, group.start_level);
       const int end_level =
           std::min(GetNextGroupStartLevel(timeline_data_, group_index),
                    timeline_data_.total_levels());
 
       for (int level = start_level; level < end_level; ++level) {
-        absl::Span<const int> events = timeline_data_.level_events(level);
         const Pixel y_top = tracks_start_screen_pos_.y +
                             visible_level_offsets_[level] - kEventHeight * 0.5f;
         const Pixel y_bottom = y_top + kEventHeight;
@@ -9150,20 +10029,25 @@ void Timeline::FindSelectedEvents(const ImRect& selection_rect) {
         Microseconds selection_end_time =
             PixelToTime(selection_rect.Max.x - screen_x_offset, px_per_time);
 
-        auto it = FindFirstVisibleEventIterator(
+        const LevelEventsView events = timeline_data_.LevelEvents(level);
+        if (events.empty()) continue;
+        const size_t first = FindFirstVisibleEventIndex(
             level, events, selection_start_time, /*include_equal=*/false);
 
-        for (; it != events.end(); ++it) {
-          const int event_index = *it;
-          const Microseconds start =
-              timeline_data_.entry_start_times[event_index];
+        for (size_t k = first; k < events.size(); ++k) {
+          const int event_index = events[k];
+          if (event_index < 0 ||
+              static_cast<size_t>(event_index) >= total_events) {
+            continue;
+          }
+          const Microseconds start = timeline_data_.EntryStartUs(event_index);
           if (start > selection_end_time) {
             break;
           }
 
           const Microseconds end =
               start + ClampNonNegativeDuration(
-                          timeline_data_.entry_total_times[event_index]);
+                          timeline_data_.EntryTotalUs(event_index));
           if (end <= selection_start_time) {
             continue;
           }
@@ -9294,16 +10178,16 @@ void Timeline::CalculateAndEmitMetrics() {
         Microseconds self_time = 0;
       };
 
-      absl::flat_hash_map<std::string, Metrics> aggregated_metrics;
+      absl::flat_hash_map<absl::string_view, Metrics> aggregated_metrics;
 
       selected_event_indices_.ForEachSetBit([&](int event_index) {
-        const std::string& name = timeline_data_.entry_names[event_index];
-        const Microseconds wall = timeline_data_.entry_total_times[event_index];
-        const Microseconds self = timeline_data_.entry_self_times[event_index];
+        const absl::string_view name = GetEventName(event_index);
+        const Microseconds wall = timeline_data_.EntryTotalUs(event_index);
+        const Microseconds self = timeline_data_.GetEntrySelfTime(event_index);
         Metrics& m = aggregated_metrics[name];
         if (m.count == 0) {
           m.event_index = event_index;
-          m.start_us = timeline_data_.entry_start_times[event_index];
+          m.start_us = timeline_data_.EntryStartUs(event_index);
           m.duration_us = wall;
         }
         ++m.count;

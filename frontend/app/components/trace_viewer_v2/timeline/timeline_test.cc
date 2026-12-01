@@ -54,6 +54,7 @@ using ::testing::_;
 using ::testing::AllOf;
 using ::testing::DoubleEq;
 using ::testing::DoubleNear;
+using ::testing::Each;
 using ::testing::ElementsAre;
 using ::testing::ElementsAreArray;
 using ::testing::EndsWith;
@@ -98,7 +99,6 @@ inline void AddEvents(FlameChartTimelineData& data,
     data.entry_total_times.push_back(s.dur);
     data.entry_levels.push_back(s.level);
     data.entry_event_ids.push_back(s.id);
-    data.entry_args.push_back({});
   }
 }
 
@@ -884,7 +884,6 @@ TEST(TimelineTest, CalculateTickInfoUnitlessAlignsToAbsolutePositions) {
   data.entry_levels.push_back(0);
   data.entry_start_times.push_back(105.0);
   data.entry_total_times.push_back(5.0);
-  data.entry_args.push_back({});
   timeline.SetTimelineData(std::move(data));
 
   std::string selected_start_formatted;
@@ -910,7 +909,6 @@ TEST(TimelineTest, EventSelectedPopulatesTrackName) {
   data.entry_levels.push_back(0);
   data.entry_start_times.push_back(100.0);
   data.entry_total_times.push_back(10.0);
-  data.entry_args.push_back({});
   Group group;
   group.name = "Source code";
   group.start_level = 0;
@@ -1639,7 +1637,6 @@ TEST(TimelineTest, ResetForNewDatasetRestoresFreshInstanceState) {
   data.entry_start_times = {0.0, 50.0};
   data.entry_total_times = {10.0, 10.0};
   data.entry_event_ids = {1, 2};
-  data.entry_args = {{}, {}};
   timeline.SetTimelineData(std::move(data));
   timeline.set_data_time_range({0.0, 100.0});
   timeline.set_fetched_data_time_range({0.0, 100.0});
@@ -2446,7 +2443,6 @@ class TimelineImGuiTestFixture : public Test {
       data.entry_total_times.push_back(ev.total_time);
       data.entry_levels.push_back(ev.level);
       data.entry_event_ids.push_back(ev.event_id);
-      data.entry_args.push_back({});
       if (ev.level > max_level) {
         max_level = ev.level;
       }
@@ -3308,7 +3304,6 @@ TEST(TimelineTest, RevealEventAlreadyInView) {
   data.entry_levels.push_back(0);
   data.entry_start_times.push_back(50000.0);
   data.entry_total_times.push_back(10.0);
-  data.entry_args.push_back({});
   timeline.SetTimelineData(std::move(data));
   timeline.set_data_time_range({0.0, 100000.0});
   timeline.SetVisibleRange({10000.0, 60000.0});
@@ -3344,7 +3339,6 @@ TEST(TimelineTest, RevealEventExpandsCollapsedTracks) {
   data.entry_levels.push_back(1);
   data.entry_start_times.push_back(50.0);
   data.entry_total_times.push_back(10.0);
-  data.entry_args.push_back({});
 
   timeline.SetTimelineData(std::move(data));
   timeline.set_data_time_range({0.0, 100.0});
@@ -3476,7 +3470,6 @@ TEST(TimelineTest, RevealEventOutOfView) {
   data.entry_levels.push_back(0);
   data.entry_start_times.push_back(100.0);
   data.entry_total_times.push_back(10.0);
-  data.entry_args.push_back({});
   timeline.SetTimelineData(std::move(data));
   timeline.set_data_time_range({0.0, 20000.0});
   timeline.SetVisibleRange({1000.0, 2000.0});
@@ -3504,7 +3497,6 @@ TEST(TimelineTest, RevealEventOutOfViewRight) {
   data.entry_levels.push_back(0);
   data.entry_start_times.push_back(10000.0);
   data.entry_total_times.push_back(10.0);
-  data.entry_args.push_back({});
   timeline.SetTimelineData(std::move(data));
   timeline.set_data_time_range({0.0, 20000.0});
   timeline.SetVisibleRange({0.0, 5000.0});
@@ -3531,7 +3523,6 @@ TEST(TimelineTest, RevealEventOutToRight) {
   data.entry_levels.push_back(0);
   data.entry_start_times.push_back(10000.0);
   data.entry_total_times.push_back(1000.0);
-  data.entry_args.push_back({});
   timeline.SetTimelineData(std::move(data));
   timeline.set_data_time_range({0.0, 30000.0});
   timeline.SetVisibleRange({0.0, 50.0});
@@ -3559,7 +3550,6 @@ TEST(TimelineTest, RevealEventOutToRightLarge) {
   data.entry_levels.push_back(0);
   data.entry_start_times.push_back(100.0);
   data.entry_total_times.push_back(300000.0);
-  data.entry_args.push_back({});
   timeline.SetTimelineData(std::move(data));
   timeline.set_data_time_range({0.0, 6000000.0});
   timeline.SetVisibleRange({0.0, 50.0});
@@ -3582,7 +3572,6 @@ TEST(TimelineTest, RevealEventTriggersCallback) {
   data.entry_levels.push_back(0);
   data.entry_start_times.push_back(100.0);
   data.entry_total_times.push_back(10.0);
-  data.entry_args.push_back({});
   timeline.SetTimelineData(std::move(data));
 
   bool callback_called = false;
@@ -3625,7 +3614,6 @@ TEST(TimelineTest, RevealEventWithIndexOutOfBounds) {
   Timeline timeline(palette);
   FlameChartTimelineData data;
   data.entry_start_times.push_back(10.0);
-  data.entry_args.push_back({});
   timeline.SetTimelineData(std::move(data));
   TimeRange initial_range(0.0, 50.0);
   timeline.SetVisibleRange(initial_range);
@@ -3642,7 +3630,6 @@ TEST(TimelineTest, RevealEventWithNegativeIndex) {
   Timeline timeline(palette);
   FlameChartTimelineData data;
   data.entry_start_times.push_back(10.0);
-  data.entry_args.push_back({});
   timeline.SetTimelineData(std::move(data));
   TimeRange initial_range(0.0, 50.0);
   timeline.SetVisibleRange(initial_range);
@@ -3673,8 +3660,6 @@ TEST(TimelineTest, RevealEventWithIdentityExactMatch) {
   data.entry_start_times.push_back(200.0);
   data.entry_total_times.push_back(10.0);
   data.entry_total_times.push_back(20.0);
-  data.entry_args.push_back({});
-  data.entry_args.push_back({});
   timeline.SetTimelineData(std::move(data));
   timeline.set_data_time_range({0.0, 500.0});
   timeline.SetVisibleRange({0.0, 500.0});
@@ -3709,9 +3694,6 @@ TEST(TimelineTest, RevealEventWithIdentityStaleIndexRelocates) {
   data.entry_total_times.push_back(10.0);
   data.entry_total_times.push_back(15.0);
   data.entry_total_times.push_back(25.0);
-  data.entry_args.push_back({});
-  data.entry_args.push_back({});
-  data.entry_args.push_back({});
   timeline.SetTimelineData(std::move(data));
   timeline.set_data_time_range({0.0, 500.0});
   timeline.SetVisibleRange({0.0, 500.0});
@@ -3743,8 +3725,6 @@ TEST(TimelineTest, RevealEventWithIdentityWithinTolerance) {
   data.entry_start_times.push_back(200.0);
   data.entry_total_times.push_back(10.0);
   data.entry_total_times.push_back(20.0);
-  data.entry_args.push_back({});
-  data.entry_args.push_back({});
   timeline.SetTimelineData(std::move(data));
   timeline.set_data_time_range({0.0, 500.0});
   timeline.SetVisibleRange({0.0, 500.0});
@@ -3778,7 +3758,6 @@ TEST(TimelineTest, RevealEventWithIdentityNotFound) {
   data.entry_levels.push_back(0);
   data.entry_start_times.push_back(100.0);
   data.entry_total_times.push_back(10.0);
-  data.entry_args.push_back({});
   timeline.SetTimelineData(std::move(data));
   timeline.set_data_time_range({0.0, 500.0});
   timeline.SetVisibleRange({0.0, 500.0});
@@ -3820,7 +3799,6 @@ TEST(TimelineTest, RevealEventWithIdentityOutOfBoundsIndexRelocates) {
   data.entry_levels.push_back(0);
   data.entry_start_times.push_back(100.0);
   data.entry_total_times.push_back(10.0);
-  data.entry_args.push_back({});
   timeline.SetTimelineData(std::move(data));
   timeline.set_data_time_range({0.0, 500.0});
   timeline.SetVisibleRange({0.0, 500.0});
@@ -3864,9 +3842,6 @@ TEST(TimelineTest, RevealEventWithIdentityNaNDuration) {
   data.entry_total_times.push_back(10.0);
   data.entry_total_times.push_back(std::numeric_limits<double>::quiet_NaN());
   data.entry_total_times.push_back(std::numeric_limits<double>::quiet_NaN());
-  data.entry_args.push_back({});
-  data.entry_args.push_back({});
-  data.entry_args.push_back({});
   timeline.SetTimelineData(std::move(data));
   timeline.set_data_time_range({0.0, 500.0});
   timeline.SetVisibleRange({0.0, 500.0});
@@ -3932,9 +3907,6 @@ TEST(TimelineTest, RevealEventWithIdentityZeroDuration) {
   data.entry_total_times.push_back(10.0);
   data.entry_total_times.push_back(0.0);
   data.entry_total_times.push_back(-1.0);
-  data.entry_args.push_back({});
-  data.entry_args.push_back({});
-  data.entry_args.push_back({});
   timeline.SetTimelineData(std::move(data));
   timeline.set_data_time_range({0.0, 500.0});
   timeline.SetVisibleRange({0.0, 500.0});
@@ -4004,8 +3976,6 @@ TEST(TimelineTest, SetSearchQuery) {
   data.entry_total_times.push_back(10.0);
   data.entry_event_ids.push_back(1);
   data.entry_event_ids.push_back(2);
-  data.entry_args.push_back({});
-  data.entry_args.push_back({});
   timeline.SetTimelineData(std::move(data));
   timeline.set_data_time_range({0.0, 1000.0});
   timeline.SetVisibleRange({0.0, 100.0});
@@ -4045,24 +4015,21 @@ TEST(TimelineTest, SetSearchQueryMatchesEntryArgsAndSparseEntryArgs) {
   data.entry_start_times = {100.0, 200.0, 300.0, 400.0};
   data.entry_total_times = {10.0, 10.0, 10.0, 10.0};
   data.entry_event_ids = {1, 2, 3, 4};
-  data.entry_args.push_back(
-      {{"custom_key", "CustomValue_Alpha"}, {"hlo_module", "default"}});
+  data.sparse_entry_args[0] = {{"custom_key", "CustomValue_Alpha"},
+                               {"hlo_module", "default"}};
   data.sparse_entry_args[1] = {
       {"tpu_data",
        "timestamp: 0x0000000000002a10\ntc {\n  sflag {\n    sync_flag_number: "
        "12\n  }\n}\n"},
       {"hlo_module", "default"}};
   data.sparse_entry_args[2] = {{"hlo_module", "default"}};
-  // Event 3 uses the columnar fast path (entry_arg_flags, entry_serials,
-  // sparse_entry_group_ids, entry_hlo_module_ids / hlo_module_names).
-  data.entry_arg_flags = {
-      0, 0, 0,
-      static_cast<uint8_t>(FlameChartTimelineData::kEntryArgHasUid |
-                           FlameChartTimelineData::kEntryArgHasGroupId)};
-  data.entry_serials = {0, 0, 0, 987654};
+  // Event 3 has both sparse_entry_args and columnar args (uid, group ID, and
+  // HLO module).
+  data.sparse_entry_args[3] = {{"custom_tag", "CustomTag_Beta"}};
+  data.non_zero_uids_by_event_index.Append(3, 987654);
   data.sparse_entry_group_ids.Append(3, 4242);
-  data.hlo_module_names = {"jit_train_step_module"};
-  data.entry_hlo_module_ids = {0, 0, 0, 1};
+  data.hlo_module_table = {"", "jit_train_step_module"};
+  data.entry_hlo_module_indices = {0, 0, 0, 1};
   timeline.SetTimelineData(std::move(data));
   timeline.set_data_time_range({0.0, 1000.0});
   timeline.SetVisibleRange({0.0, 100.0});
@@ -4087,7 +4054,14 @@ TEST(TimelineTest, SetSearchQueryMatchesEntryArgsAndSparseEntryArgs) {
   timeline.SetSearchQuery("TPU_DATA");
   EXPECT_EQ(timeline.get_search_results_count(), 1);
 
-  // Match via columnar fast-path args (uid, group_id, and hlo_module).
+  // Match via sparse_entry_args on an event that also has columnar args.
+  timeline.SetSearchQuery("customtag_beta");
+  EXPECT_EQ(timeline.get_search_results_count(), 1);
+  timeline.NavigateToNextSearchResult();
+  EXPECT_EQ(timeline.selected_event_index(), 3);
+
+  // Match via columnar fast-path args (uid, group_id, and hlo_module) even
+  // when sparse_entry_args is also populated for the same event.
   timeline.SetSearchQuery("987654");
   EXPECT_EQ(timeline.get_search_results_count(), 1);
   timeline.NavigateToNextSearchResult();
@@ -4104,6 +4078,59 @@ TEST(TimelineTest, SetSearchQueryMatchesEntryArgsAndSparseEntryArgs) {
 
   // Synthetic default hlo_module should not trigger false matches.
   timeline.SetSearchQuery("default");
+  EXPECT_EQ(timeline.get_search_results_count(), 0);
+}
+
+TEST(TimelineTest, SetSearchQueryMatchesLegacyColumnarEntryArgs) {
+  ColorPalette palette = ColorPalette::Default();
+  Timeline timeline(palette);
+  FlameChartTimelineData data;
+  data.groups.push_back({.name = "Legacy Group",
+                         .start_level = 0,
+                         .nesting_level = kThreadNestingLevel,
+                         .expanded = true,
+                         .pid = 1,
+                         .tid = 10});
+  data.level_offsets = {0, 2};
+  data.level_event_indices = {0, 1};
+  data.entry_names = {"legacy_op_zero", "legacy_op_one"};
+  data.entry_levels = {0, 0};
+  data.entry_start_times = {100.0, 200.0};
+  data.entry_total_times = {10.0, 10.0};
+  data.entry_event_ids = {10, 20};
+  // Legacy DataProvider columnar args (no interned_string_pool / packed cols).
+  data.entry_serials = {0, 654321};
+  data.entry_arg_flags = {
+      0,
+      FlameChartTimelineData::kEntryArgHasUid |
+          FlameChartTimelineData::kEntryArgHasGroupId |
+          FlameChartTimelineData::kEntryArgHloOpFromName,
+  };
+  data.hlo_module_names = {"legacy_jit_module"};
+  data.entry_hlo_module_ids = {0, 1};
+  data.sparse_entry_group_ids.Append(1, 7788);
+
+  timeline.SetTimelineData(std::move(data));
+
+  timeline.SetSearchQuery("654321");
+  EXPECT_EQ(timeline.get_search_results_count(), 1);
+  EXPECT_TRUE(timeline.get_matching_event_indices_for_test().contains(1));
+
+  timeline.SetSearchQuery("7788");
+  EXPECT_EQ(timeline.get_search_results_count(), 1);
+  EXPECT_TRUE(timeline.get_matching_event_indices_for_test().contains(1));
+
+  timeline.SetSearchQuery("legacy_jit_module");
+  EXPECT_EQ(timeline.get_search_results_count(), 1);
+  EXPECT_TRUE(timeline.get_matching_event_indices_for_test().contains(1));
+
+  timeline.SetSearchQuery(kHloOp);
+  EXPECT_EQ(timeline.get_search_results_count(), 1);
+  EXPECT_TRUE(timeline.get_matching_event_indices_for_test().contains(1));
+
+  // Event 0 has mod_id == 0 (synthetic kHloModuleDefault = "default"), which
+  // must not match search.
+  timeline.SetSearchQuery(kHloModuleDefault);
   EXPECT_EQ(timeline.get_search_results_count(), 0);
 }
 
@@ -4227,7 +4254,6 @@ TEST(TimelineTest, SetTimelineData) {
   data.entry_levels.push_back(0);
   data.entry_start_times.push_back(10.0);
   data.entry_total_times.push_back(5.0);
-  data.entry_args.push_back({});
 
   timeline.SetTimelineData(std::move(data));
 
@@ -4333,7 +4359,6 @@ TEST(TimelineTest, ZoomEvent) {
   data.entry_levels.push_back(0);
   data.entry_start_times.push_back(10000.0);
   data.entry_total_times.push_back(1000.0);
-  data.entry_args.push_back({});
   timeline.SetTimelineData(std::move(data));
   timeline.set_data_time_range({0.0, 30000.0});
   timeline.SetVisibleRange({0.0, 50.0});
@@ -4762,7 +4787,6 @@ TEST_F(MockTimelineImGuiFixture,
   data.entry_levels.push_back(0);
   data.entry_start_times.push_back(10.0);
   data.entry_total_times.push_back(0.255);
-  data.entry_args.push_back({});
   timeline_.SetTimelineData(std::move(data));
   timeline_.SetVisibleRange({0.0, 100.0});
 
@@ -4788,7 +4812,6 @@ TEST_F(MockTimelineImGuiFixture, DrawEventNameTextHiddenWhenTooNarrow) {
   data.entry_levels.push_back(0);
   data.entry_start_times.push_back(10.0);
   data.entry_total_times.push_back(0.001);
-  data.entry_args.push_back({});
   timeline_.SetTimelineData(std::move(data));
   timeline_.SetVisibleRange({0.0, 100.0});
 
@@ -4816,7 +4839,6 @@ TEST_F(MockTimelineImGuiFixture,
   data.entry_levels.push_back(0);
   data.entry_start_times.push_back(10.0);
   data.entry_total_times.push_back(0.0);  // Instant event
-  data.entry_args.push_back({});
   timeline_.SetTimelineData(std::move(data));
   timeline_.SetVisibleRange({0.0, 100.0});
 
@@ -4878,7 +4900,6 @@ TEST_F(MockTimelineImGuiFixture,
   data.entry_levels.push_back(0);
   data.entry_start_times.push_back(10.0);
   data.entry_total_times.push_back(0.0);  // Instant event
-  data.entry_args.push_back({});
   timeline_.SetTimelineData(std::move(data));
   timeline_.SetVisibleRange({0.0, 100.0});
 
@@ -4953,21 +4974,18 @@ TEST_F(MockTimelineImGuiFixture,
   data.entry_levels.push_back(0);
   data.entry_start_times.push_back(10.0);
   data.entry_total_times.push_back(5.0);
-  data.entry_args.push_back({});
 
   // Event 1: Visible
   data.entry_names.push_back("event1");
   data.entry_levels.push_back(0);
   data.entry_start_times.push_back(25.0);
   data.entry_total_times.push_back(5.0);
-  data.entry_args.push_back({});
 
   // Event 2: Outside right
   data.entry_names.push_back("event2");
   data.entry_levels.push_back(0);
   data.entry_start_times.push_back(45.0);
   data.entry_total_times.push_back(5.0);
-  data.entry_args.push_back({});
 
   timeline_.SetTimelineData(std::move(data));
   timeline_.SetVisibleRange({20.0, 40.0});
@@ -5042,7 +5060,6 @@ TEST_F(MockTimelineImGuiFixture,
     data.entry_levels.push_back(i);
     data.entry_start_times.push_back(0.0);
     data.entry_total_times.push_back(100.0);
-    data.entry_args.push_back({});
   }
   data.level_offsets.push_back(100);
 
@@ -6142,7 +6159,6 @@ TEST_F(RealTimelineImGuiFixture, ClickEmptyAreaClearsSelectionIndices) {
   data.entry_levels.push_back(0);
   data.entry_start_times.push_back(0.0);
   data.entry_total_times.push_back(100.0);
-  data.entry_args.push_back({});
   timeline_.SetTimelineData(std::move(data));
   timeline_.SetVisibleRange({0.0, 100.0});
 
@@ -6181,7 +6197,6 @@ FlameChartTimelineData GetTestFlowData() {
   data.entry_levels = {0, 0};
   data.entry_start_times = {10.0, 50.0};
   data.entry_total_times = {5.0, 5.0};
-  data.entry_args = {{}, {}};
   FlowLine flow1 = {.source_ts = 12.0,
                     .target_ts = 52.0,
                     .source_level = 0,
@@ -6213,7 +6228,6 @@ TEST_F(RealTimelineImGuiFixture, ClickEmptyAreaDeselectsEvent) {
   data.entry_levels.push_back(0);
   data.entry_start_times.push_back(0.0);
   data.entry_total_times.push_back(100.0);
-  data.entry_args.push_back({});
   timeline_.SetTimelineData(std::move(data));
   timeline_.SetVisibleRange({0.0, 100.0});
 
@@ -6263,7 +6277,6 @@ TEST_F(RealTimelineImGuiFixture, ClickEmptyAreaDeselectsOnlyOnce) {
   data.entry_levels.push_back(0);
   data.entry_start_times.push_back(0.0);
   data.entry_total_times.push_back(100.0);
-  data.entry_args.push_back({});
   timeline_.SetTimelineData(std::move(data));
   timeline_.SetVisibleRange({0.0, 100.0});
 
@@ -6319,7 +6332,6 @@ TEST_F(RealTimelineImGuiFixture, ClickEmptyAreaWhenNoEventSelectedDoesNothing) {
   data.entry_levels.push_back(0);
   data.entry_start_times.push_back(0.0);
   data.entry_total_times.push_back(100.0);
-  data.entry_args.push_back({});
   timeline_.SetTimelineData(std::move(data));
   timeline_.SetVisibleRange({0.0, 100.0});
 
@@ -6352,7 +6364,6 @@ TEST_F(RealTimelineImGuiFixture, ClickEventSelectsEvent) {
   data.entry_levels.push_back(0);
   data.entry_start_times.push_back(0.0);
   data.entry_total_times.push_back(100.0);
-  data.entry_args.push_back({});
   timeline_.SetTimelineData(std::move(data));
   timeline_.SetVisibleRange({0.0, 100.0});
 
@@ -6404,7 +6415,7 @@ TEST_F(RealTimelineImGuiFixture, ClickEventWithArgsSelectsEvent) {
   args["uid"] = "12345";
   args[std::string(kHloModule)] = "test_module";
   args[std::string(kHloOp)] = "test_op";
-  data.entry_args.push_back(args);
+  data.sparse_entry_args[0] = std::move(args);
 
   timeline_.SetTimelineData(std::move(data));
   timeline_.SetVisibleRange({0.0, 100.0});
@@ -6468,7 +6479,6 @@ TEST_F(RealTimelineImGuiFixture, ClickEventSetsSelectionIndices) {
   data.entry_levels.push_back(0);
   data.entry_start_times.push_back(0.0);
   data.entry_total_times.push_back(100.0);
-  data.entry_args.push_back({});
   timeline_.SetTimelineData(std::move(data));
   timeline_.SetVisibleRange({0.0, 100.0});
 
@@ -6498,7 +6508,6 @@ TEST_F(RealTimelineImGuiFixture, ClickOutsideEventDoesNotSelectEvent) {
   data.entry_levels.push_back(0);
   data.entry_start_times.push_back(0.0);
   data.entry_total_times.push_back(100.0);
-  data.entry_args.push_back({});
   timeline_.SetTimelineData(std::move(data));
   timeline_.SetVisibleRange({0.0, 100.0});
 
@@ -6531,7 +6540,6 @@ TEST_F(RealTimelineImGuiFixture,
   data.entry_levels.push_back(0);
   data.entry_start_times.push_back(0.0);
   data.entry_total_times.push_back(100.0);
-  data.entry_args.push_back({});
   timeline_.SetTimelineData(std::move(data));
   timeline_.SetVisibleRange({0.0, 100.0});
 
@@ -6631,7 +6639,6 @@ TEST_F(RealTimelineImGuiFixture, DragOverEventDoesNotSelectEvent) {
   data.entry_levels.push_back(0);
   data.entry_start_times.push_back(0.0);
   data.entry_total_times.push_back(100.0);
-  data.entry_args.push_back({});
   timeline_.SetTimelineData(std::move(data));
   timeline_.SetVisibleRange({0.0, 100.0});
 
@@ -6754,8 +6761,6 @@ TEST_F(RealTimelineImGuiFixture, DrawFlameGroupPreview) {
   data.entry_start_times.push_back(15.0);
   data.entry_total_times.push_back(20.0);
   data.entry_total_times.push_back(10.0);
-  data.entry_args.push_back({});
-  data.entry_args.push_back({});
 
   timeline_.SetTimelineData(std::move(data));
   timeline_.SetVisibleRange({0.0, 100.0});
@@ -7347,7 +7352,6 @@ TEST_F(RealTimelineImGuiFixture, ProcessTrackDoesNotDrawUtilizationAreaChart) {
   data.entry_total_times = {50.0};
   data.entry_names = {"Event 1"};
   data.entry_levels = {0};
-  data.entry_args = {{}};
 
   timeline_.SetTimelineData(data);
   timeline_.SetVisibleRange({0.0, 100.0});
@@ -7666,7 +7670,6 @@ TEST_F(RealTimelineImGuiFixture, RulerHeightAndProcessHeaderAlignment) {
   data.entry_levels.push_back(0);
   data.entry_start_times.push_back(0.0);
   data.entry_total_times.push_back(100.0);
-  data.entry_args.push_back({});
   timeline_.SetTimelineData(std::move(data));
 
   SimulateFrame();
@@ -7877,7 +7880,6 @@ TEST_F(RealTimelineImGuiFixture, HoverInstantEventUsesExpandedHitbox) {
   data.entry_start_times.push_back(100.0);
   data.entry_total_times.push_back(0.000001);  // IS_INSTANT
   data.entry_event_ids.push_back(0);
-  data.entry_args.push_back({});
   timeline_.SetTimelineData(std::move(data));
   timeline_.SetVisibleRange({0.0, 200.0});
 
@@ -7987,7 +7989,6 @@ FlameChartTimelineData SingleFullWidthEvent() {
   data.entry_start_times = {0.0};
   data.entry_total_times = {100.0};
   data.entry_event_ids = {0};
-  data.entry_args = {{}};
   return data;
 }
 
@@ -8247,7 +8248,6 @@ TEST_F(RealTimelineImGuiFixture,
   data.entry_levels = {0, 1, 2, 3, 4};
   data.entry_start_times = {0.0, 10.0, 20.0, 20.0, 20.0};
   data.entry_total_times = {100.0, 50.0, 10.0, 10.0, 10.0};
-  data.entry_args.assign(5, {});
   data.level_offsets = {0, 1, 2, 3, 4, 5};
   data.level_event_indices = {0, 1, 2, 3, 4};
 
@@ -8410,7 +8410,6 @@ TEST_F(RealTimelineImGuiFixture,
   data.entry_levels = {0, 1, 2, 3};
   data.entry_start_times = {0.0, 20.0, 20.0, 20.0};
   data.entry_total_times = {100.0, 10.0, 10.0, 10.0};
-  data.entry_args.assign(4, {});
   data.level_offsets = {0, 1, 2, 3, 4};
   data.level_event_indices = {0, 1, 2, 3};
 
@@ -8499,7 +8498,6 @@ TEST(TimelineTest, SpillsFillsLaneIsExcludedFromCounterRangeInstructionCounts) {
   data.entry_start_times = {20.0, 20.0};
   data.entry_total_times = {1.0, 1.0};
   data.entry_self_times = {1.0, 1.0};
-  data.entry_args.assign(2, {});
   data.level_offsets = {0, 1, 2};
   data.level_event_indices = {0, 1};
 
@@ -8571,14 +8569,12 @@ TEST_F(RealTimelineImGuiFixture, ProcessPendingScrollRevealsBottom) {
   data.entry_levels.push_back(30);
   data.entry_start_times.push_back(100.0);
   data.entry_total_times.push_back(1.0);
-  data.entry_args.push_back({});
 
   // Event 1 is at level 50, increasing content height to avoid clamp
   data.entry_names.push_back("event_dummy");
   data.entry_levels.push_back(50);
   data.entry_start_times.push_back(100.0);
   data.entry_total_times.push_back(1.0);
-  data.entry_args.push_back({});
 
   data.level_offsets.assign(31, 0);
   data.level_offsets.insert(data.level_offsets.end(), 20, 1);
@@ -8634,14 +8630,12 @@ TEST_F(RealTimelineImGuiFixture, ProcessPendingScrollScrollsUp) {
   data.entry_levels.push_back(5);
   data.entry_start_times.push_back(100.0);
   data.entry_total_times.push_back(1.0);
-  data.entry_args.push_back({});
 
   // Event 1 at level 50 to force content size to be larger than scroll target.
   data.entry_names.push_back("event_dummy");
   data.entry_levels.push_back(50);
   data.entry_start_times.push_back(100.0);
   data.entry_total_times.push_back(1.0);
-  data.entry_args.push_back({});
 
   data.level_offsets.assign(6, 0);
   data.level_offsets.insert(data.level_offsets.end(), 45, 1);
@@ -8696,7 +8690,6 @@ TEST_F(RealTimelineImGuiFixture, RevealEventClampsToMinFetchDuration) {
   data.entry_levels.push_back(0);
   data.entry_start_times.push_back(100.0);
   data.entry_total_times.push_back(0.0);
-  data.entry_args.push_back({});
   timeline_.SetTimelineData(std::move(data));
   timeline_.set_data_time_range({0.0, 20000.0});
 
@@ -8721,7 +8714,6 @@ TEST_F(RealTimelineImGuiFixture, RevealEventClampsToMinVisibleWidth) {
   data.entry_levels.push_back(0);
   data.entry_start_times.push_back(100.0);
   data.entry_total_times.push_back(1.0);
-  data.entry_args.push_back({});
   timeline_.SetTimelineData(std::move(data));
   timeline_.set_data_time_range({0.0, 20000.0});
 
@@ -8764,7 +8756,6 @@ TEST_F(RealTimelineImGuiFixture, RevealEventScrollsVertically) {
   data.entry_levels.push_back(100);  // High level to trigger scrolling
   data.entry_start_times.push_back(100.0);
   data.entry_total_times.push_back(1.0);
-  data.entry_args.push_back({});
   data.level_offsets.assign(101, 0);
   data.level_offsets.push_back(1);
   data.level_event_indices = {0};
@@ -8807,7 +8798,6 @@ TEST_F(RealTimelineImGuiFixture,
   data.entry_levels.push_back(100);
   data.entry_start_times.push_back(100.0);
   data.entry_total_times.push_back(1.0);
-  data.entry_args.push_back({});
   data.level_offsets.assign(101, 0);
   data.level_offsets.push_back(1);
   data.level_event_indices = {0};
@@ -8860,7 +8850,6 @@ TEST_F(RealTimelineImGuiFixture, RevealEventSetsVisibleRangeDuration) {
   data.entry_levels.push_back(0);
   data.entry_start_times.push_back(100.0);
   data.entry_total_times.push_back(1.0);
-  data.entry_args.push_back({});
   data.level_offsets = {0, 1};
   data.level_event_indices = {0};
 
@@ -8894,7 +8883,6 @@ TEST_F(RealTimelineImGuiFixture, RevealEventWithNaNDurationSetsMinDuration) {
   data.entry_levels.push_back(0);
   data.entry_start_times.push_back(1000.0);
   data.entry_total_times.push_back(std::numeric_limits<double>::quiet_NaN());
-  data.entry_args.push_back({});
   timeline_.SetTimelineData(std::move(data));
 
   timeline_.SetVisibleRange({0.0, 500.0});
@@ -8919,7 +8907,6 @@ TEST_F(RealTimelineImGuiFixture, RevealEventWithZeroDurationSetsMinDuration) {
   data.entry_levels.push_back(0);
   data.entry_start_times.push_back(1000.0);
   data.entry_total_times.push_back(0.0);
-  data.entry_args.push_back({});
   timeline_.SetTimelineData(std::move(data));
 
   timeline_.SetVisibleRange({0.0, 500.0});
@@ -8945,7 +8932,6 @@ TEST_F(RealTimelineImGuiFixture, SelectionMutualExclusion) {
   data.entry_levels.push_back(0);
   data.entry_start_times.push_back(0.0);
   data.entry_total_times.push_back(100.0);
-  data.entry_args.push_back({});
 
   // Group 1: Counter Events
   data.groups.push_back({.type = Group::Type::kCounter,
@@ -9065,7 +9051,6 @@ TEST_F(RealTimelineImGuiFixture, ShiftClickEventTogglesCurtain) {
   data.entry_levels.push_back(0);
   data.entry_start_times.push_back(10.0);
   data.entry_total_times.push_back(20.0);
-  data.entry_args.push_back({});
   timeline_.SetTimelineData(std::move(data));
   timeline_.SetVisibleRange({0.0, 100.0});
 
@@ -9115,8 +9100,6 @@ TEST_F(RealTimelineImGuiFixture,
   data.entry_start_times.push_back(50.0);
   data.entry_total_times.push_back(20.0);
   data.entry_total_times.push_back(10.0);
-  data.entry_args.push_back({});
-  data.entry_args.push_back({});
   timeline_.SetTimelineData(std::move(data));
   timeline_.SetVisibleRange({0.0, 100.0});
 
@@ -9185,7 +9168,6 @@ TEST_F(RealTimelineImGuiFixture,
   data.entry_levels = {0, 0};
   data.entry_start_times = {10.0, 50.0};
   data.entry_total_times = {20.0, 10.0};
-  data.entry_args = {{}, {}};
   timeline_.SetTimelineData(std::move(data));
   // 165.5us results in 10px/us with 1655px timeline width.
   timeline_.SetVisibleRange({0.0, 165.5});
@@ -9304,7 +9286,6 @@ TEST_F(RealTimelineImGuiFixture, SelectingEventDrawsNoTimeRangeByDefault) {
   data.entry_levels = {0};
   data.entry_start_times = {10.0};
   data.entry_total_times = {20.0};
-  data.entry_args = {{}};
   timeline_.SetTimelineData(std::move(data));
   // 165.5us results in 10px/us with 1655px timeline width.
   timeline_.SetVisibleRange({0.0, 165.5});
@@ -9343,7 +9324,6 @@ TEST_F(
   data.entry_levels = {0};
   data.entry_start_times = {10.0};
   data.entry_total_times = {20.0};
-  data.entry_args = {{}};
   timeline_.SetTimelineData(std::move(data));
   timeline_.SetVisibleRange({0.0, 165.5});
   timeline_.set_data_time_range({0.0, 165.5});
@@ -9636,7 +9616,6 @@ class TimelineMouseModeSelectTestSuite : public TimelineDragSelectionTest {
     data.entry_start_times = {0.0, 0.0};
     data.entry_names = {"event1", "event2"};
     data.entry_event_ids = {1, 2};
-    data.entry_args = {{}, {}};
     data.groups = {
         {Group::Type::kFlame, "group", "", 0, kThreadNestingLevel, true}};
     data.level_offsets = {0, 1, 2};
@@ -10023,7 +10002,6 @@ TEST_F(TimelineDragSelectionTest, SnapsToEventEdgeWhenEnabled) {
   data.entry_start_times = {100.0};  // Event from 100.0 to 200.0
   data.entry_names = {"event1"};
   data.entry_event_ids = {1};
-  data.entry_args = {{}};
   data.groups = {
       {Group::Type::kFlame, "group", "", 0, kThreadNestingLevel, true}};
   data.level_offsets = {0, 1};
@@ -10059,7 +10037,6 @@ TEST_F(TimelineDragSelectionTest, SnapScopingToHoveredGroupSnaps) {
   data.entry_start_times = {100.0, 120.0};
   data.entry_names = {"event1", "event2"};
   data.entry_event_ids = {1, 2};
-  data.entry_args = {{}, {}};
   data.groups = {
       {Group::Type::kFlame, "group1", "", 0, kThreadNestingLevel, true},
       {Group::Type::kFlame, "group2", "", 1, kThreadNestingLevel, true}};
@@ -10099,7 +10076,6 @@ TEST_F(TimelineDragSelectionTest, SnapScopingToHoveredGroupIgnoresOthers) {
   data.entry_start_times = {100.0, 120.0};
   data.entry_names = {"event1", "event2"};
   data.entry_event_ids = {1, 2};
-  data.entry_args = {{}, {}};
   data.groups = {
       {Group::Type::kFlame, "group1", "", 0, kThreadNestingLevel, true},
       {Group::Type::kFlame, "group2", "", 1, kThreadNestingLevel, true}};
@@ -10279,7 +10255,6 @@ TEST_F(TimelineDragSelectionTest, DoesNotSnapOutsideThreshold) {
   data.entry_start_times = {100.0};  // Event from 100.0 to 200.0
   data.entry_names = {"event1"};
   data.entry_event_ids = {1};
-  data.entry_args = {{}};
   data.groups = {
       {Group::Type::kFlame, "group", "", 0, kThreadNestingLevel, true}};
   data.level_offsets = {0, 1};
@@ -10316,7 +10291,6 @@ TEST_F(TimelineDragSelectionTest, SnapSelectsClosestEdge) {
   data.entry_start_times = {100.0, 102.0};
   data.entry_names = {"event1", "event2"};
   data.entry_event_ids = {1, 2};
-  data.entry_args = {{}, {}};
   data.groups = {
       {Group::Type::kFlame, "group", "", 0, kThreadNestingLevel, true}};
   data.level_offsets = {0, 2};
@@ -10355,7 +10329,6 @@ TEST_F(TimelineDragSelectionTest, SnapWithPanDuration) {
   data.entry_start_times = {60.0};  // Event from 60.0 to 70.0
   data.entry_names = {"event1"};
   data.entry_event_ids = {1};
-  data.entry_args = {{}};
   data.groups = {
       {Group::Type::kFlame, "group", "", 0, kThreadNestingLevel, true}};
   data.level_offsets = {0, 1};
@@ -10402,7 +10375,6 @@ TEST_F(TimelineDragSelectionTest, SnapIgnoresEventsWhenCollapsed) {
   data.entry_start_times = {100.0};  // Event from 100.0 to 200.0
   data.entry_names = {"event1"};
   data.entry_event_ids = {1};
-  data.entry_args = {{}};
   // Group is NOT expanded, and has multiple levels so it is expandable.
   data.groups = {
       {Group::Type::kFlame, "group", "", 0, kThreadNestingLevel, false}};
@@ -10441,7 +10413,6 @@ TEST_F(TimelineDragSelectionTest,
   data.entry_start_times = {100.0};  // Event from 100.0 to 200.0
   data.entry_names = {"event1"};
   data.entry_event_ids = {1};
-  data.entry_args = {{}};
   // Group is NOT expanded, and has multiple levels so it is expandable.
   // But it is NOT kFlame!
   data.groups = {
@@ -10482,7 +10453,6 @@ TEST_F(TimelineDragSelectionTest,
   data.entry_start_times = {100.0, 500.0};
   data.entry_names = {"event1", "event2"};
   data.entry_event_ids = {1, 2};
-  data.entry_args = {{}, {}};
 
   // Group 0 has another group after it, but it's not a child (nesting level is
   // not >). Thus, it should NOT be considered as having children, so it should
@@ -10526,7 +10496,6 @@ TEST_F(TimelineDragSelectionTest, SnapIncludesEventsAtExactBottomEdgeOfWindow) {
   data.entry_start_times = {100.0};  // Event from 100.0 to 200.0
   data.entry_names = {"event1"};
   data.entry_event_ids = {1};
-  data.entry_args = {{}};
   // Group is expanded.
   data.groups = {
       {Group::Type::kFlame, "group", "", 0, kThreadNestingLevel, true}};
@@ -10570,7 +10539,6 @@ TEST_F(TimelineDragSelectionTest, SnapIncludesEventsAtExactTopEdgeOfWindow) {
   data.entry_start_times = {100.0};  // Event from 100.0 to 200.0
   data.entry_names = {"event1"};
   data.entry_event_ids = {1};
-  data.entry_args = {{}};
   // Group is expanded.
   data.groups = {{Group::Type::kFlame, "group", "", 0, 0, true}};
   data.level_offsets = {0, 1};
@@ -10611,7 +10579,6 @@ TEST_F(TimelineDragSelectionTest, SnapIgnoresEventsExactlyOnePixelBelowWindow) {
   data.entry_start_times = {100.0};  // Event from 100.0 to 200.0
   data.entry_names = {"event1"};
   data.entry_event_ids = {1};
-  data.entry_args = {{}};
   data.groups = {{Group::Type::kFlame, "group", "", 0, 0, true}};
   data.level_offsets = {0, 1};
   data.level_event_indices = {0};
@@ -10666,7 +10633,6 @@ TEST_F(TimelineDragSelectionTest, SnapIgnoresEventsExactlyOnePixelAboveWindow) {
   data.entry_start_times = {100.0};  // Event from 100.0 to 200.0
   data.entry_names = {"event1"};
   data.entry_event_ids = {1};
-  data.entry_args = {{}};
   data.groups = {{Group::Type::kFlame, "group", "", 0, 0, true}};
   data.level_offsets = {0, 1};
   data.level_event_indices = {0};
@@ -10723,7 +10689,6 @@ TEST_F(TimelineDragSelectionTest, SnapWorksForExpandedTrackWithMultipleLevels) {
   data.entry_start_times = {100.0, 100.0};  // Events at 100.0
   data.entry_names = {"event1", "event2"};
   data.entry_event_ids = {1, 2};
-  data.entry_args = {{}, {}};
   // Group is expanded and has multiple levels.
   data.groups = {{Group::Type::kFlame, "group", "", 0, 0, true}};
   data.level_offsets = {0, 1, 2};
@@ -10757,7 +10722,6 @@ TEST_F(TimelineDragSelectionTest, SnapWorksForNonExpandableCollapsedTrack) {
   data.entry_start_times = {100.0};  // Event at 100.0
   data.entry_names = {"event1"};
   data.entry_event_ids = {1};
-  data.entry_args = {{}};
   // Group is NOT expanded, but it is NOT expandable (only 1 level, no children)
   data.groups = {{Group::Type::kFlame, "group", "", 0, 0, false}};
   data.level_offsets = {0, 1};
@@ -11184,7 +11148,6 @@ TEST_F(TimelineDragSelectionTest,
   data.entry_self_times = {5.0};
   data.entry_names = {"add.1"};
   data.entry_event_ids = {1};
-  data.entry_args = {{}};
   timeline_.SetTimelineData(std::move(data));
 
   bool events_selected_emitted = false;
@@ -11296,7 +11259,6 @@ TEST_F(TimelineImGuiFixture, SelectEvents) {
   data.entry_start_times.push_back(100.0);
   data.entry_total_times.push_back(50.0);
   data.entry_self_times.push_back(50.0);
-  data.entry_args.push_back({});
 
   timeline_.SetTimelineData(std::move(data));
   timeline_.SetVisibleRange({0.0, 1000.0});
@@ -11397,7 +11359,6 @@ TEST_F(TimelineImGuiFixture, ZoomMode) {
   data.entry_start_times.push_back(100.0);
   data.entry_total_times.push_back(900.0);
   data.entry_self_times.push_back(900.0);
-  data.entry_args.push_back({});
   timeline_.SetTimelineData(std::move(data));
   timeline_.set_data_time_range({0.0, 1000.0});
 
@@ -11450,7 +11411,6 @@ TEST_F(TimelineImGuiFixture,
   data.entry_start_times.push_back(100.0);
   data.entry_total_times.push_back(900.0);
   data.entry_self_times.push_back(900.0);
-  data.entry_args.push_back({});
   timeline_.SetTimelineData(std::move(data));
   timeline_.set_data_time_range({0.0, 1000.0});
   timeline_.SetVisibleRange({100.0, 200.0});
@@ -11538,7 +11498,6 @@ TEST_F(TimelineImGuiFixture,
   data.entry_start_times.push_back(100.0);
   data.entry_total_times.push_back(900.0);
   data.entry_self_times.push_back(900.0);
-  data.entry_args.push_back({});
   timeline_.SetTimelineData(std::move(data));
   timeline_.set_data_time_range({0.0, 1000.0});
   timeline_.SetVisibleRange({100.0, 200.0});
@@ -12250,7 +12209,6 @@ TEST_F(RealTimelineImGuiFixture, AccentColorIsDurationWeightedDominantColor) {
   data.entry_start_times = {0.0, 5.0, 10.0};
   data.entry_total_times = {5.0, 5.0, 90.0};
   data.entry_self_times = {5.0, 5.0, 90.0};
-  data.entry_args = {{}, {}, {}};
   data.groups = {
       {Group::Type::kFlame, "Thread", "", 0, kThreadNestingLevel, true}};
   data.level_offsets = {0, 3};
@@ -12436,7 +12394,6 @@ TEST_F(RealTimelineImGuiFixture, AccentColorOfProcessTrackIsFlameHeaderColor) {
   data.entry_start_times = {0.0};
   data.entry_total_times = {10.0};
   data.entry_self_times = {10.0};
-  data.entry_args.push_back({});
   data.groups = {{.type = Group::Type::kFlame,
                   .name = "Process",
                   .start_level = 0,
@@ -12460,7 +12417,6 @@ TEST_F(RealTimelineImGuiFixture, AccentColorOfEmptyFlameTrackIsNeutral) {
   data.entry_start_times = {0.0};
   data.entry_total_times = {10.0};
   data.entry_self_times = {10.0};
-  data.entry_args.push_back({});
   // "Empty Thread" owns level 1, which has no events.
   data.groups = {
       {Group::Type::kFlame, "Thread", "", 0, kThreadNestingLevel, true},
@@ -12670,7 +12626,6 @@ TEST_F(RealTimelineImGuiFixture,
   data.entry_levels.push_back(0);
   data.entry_start_times.push_back(0.0);
   data.entry_total_times.push_back(100.0);
-  data.entry_args.push_back({});
   timeline_.SetTimelineData(std::move(data));
   timeline_.SetVisibleRange({0.0, 100.0});
 
@@ -14722,7 +14677,6 @@ TEST_F(RealTimelineImGuiFixture, SearchQueryRenderingColors) {
   data.entry_total_times.push_back(40.0);
   data.entry_levels.push_back(0);
   data.entry_event_ids.push_back(1001);
-  data.entry_args.push_back({});
 
   // Event 1: other_2 (starts at 60.0, duration 40.0)
   data.entry_names.push_back("other_2");
@@ -14730,7 +14684,6 @@ TEST_F(RealTimelineImGuiFixture, SearchQueryRenderingColors) {
   data.entry_total_times.push_back(40.0);
   data.entry_levels.push_back(0);
   data.entry_event_ids.push_back(1002);
-  data.entry_args.push_back({});
 
   // Event 2: instant_other_1 (starts at 120.0, duration 0.0) - instant,
   // non-matching
@@ -14739,7 +14692,6 @@ TEST_F(RealTimelineImGuiFixture, SearchQueryRenderingColors) {
   data.entry_total_times.push_back(0.0);
   data.entry_levels.push_back(0);
   data.entry_event_ids.push_back(1003);
-  data.entry_args.push_back({});
 
   // Event 3: matching_instant_0 (starts at 140.0, duration 0.0) - instant,
   // matching
@@ -14748,7 +14700,6 @@ TEST_F(RealTimelineImGuiFixture, SearchQueryRenderingColors) {
   data.entry_total_times.push_back(0.0);
   data.entry_levels.push_back(0);
   data.entry_event_ids.push_back(1004);
-  data.entry_args.push_back({});
 
   timeline_.SetTimelineData(std::move(data));
 
@@ -14857,7 +14808,6 @@ TEST_F(MockTimelineImGuiFixture,
   data1.entry_total_times.push_back(50.0);
   data1.entry_levels.push_back(0);
   data1.entry_event_ids.push_back(1001);
-  data1.entry_args.push_back({});
   timeline_.SetTimelineData(std::move(data1));
 
   // 2. Set search query to match "eventA". This populates search_results_ with
@@ -14884,7 +14834,6 @@ TEST_F(MockTimelineImGuiFixture,
   data2.entry_total_times.push_back(50.0);
   data2.entry_levels.push_back(0);
   data2.entry_event_ids.push_back(1002);
-  data2.entry_args.push_back({});
 
   timeline_.SetTimelineData(std::move(data2));
 
@@ -14910,7 +14859,6 @@ TEST_F(MockTimelineImGuiFixture, SetTimelineDataDifferentiatesByDuration) {
   data1.entry_total_times.push_back(50.0);
   data1.entry_levels.push_back(0);
   data1.entry_event_ids.push_back(1001);
-  data1.entry_args.push_back({});
   timeline_.SetTimelineData(std::move(data1));
 
   // 2. Set search results (contains eventA)
@@ -14949,7 +14897,6 @@ TEST_F(MockTimelineImGuiFixture, SetTimelineDataDifferentiatesByDuration) {
   data2.entry_total_times.push_back(100.0);  // Different duration
   data2.entry_levels.push_back(0);
   data2.entry_event_ids.push_back(2001);  // Different ID to force fallback
-  data2.entry_args.push_back({});
 
   // Event 2: Matching duration
   data2.entry_names.push_back("eventA");
@@ -14957,7 +14904,6 @@ TEST_F(MockTimelineImGuiFixture, SetTimelineDataDifferentiatesByDuration) {
   data2.entry_total_times.push_back(50.0);  // Matching duration
   data2.entry_levels.push_back(0);
   data2.entry_event_ids.push_back(2002);  // Different ID to force fallback
-  data2.entry_args.push_back({});
 
   timeline_.SetTimelineData(std::move(data2));
 
@@ -14979,7 +14925,6 @@ TEST_F(MockTimelineImGuiFixture, SetTimelineDataReconcilesSearchActiveIndex) {
   data1.entry_total_times.push_back(50.0);
   data1.entry_levels.push_back(0);
   data1.entry_event_ids.push_back(1001);
-  data1.entry_args.push_back({});
   timeline_.SetTimelineData(std::move(data1));
 
   // 2. Set search results (contains eventA)
@@ -15017,7 +14962,6 @@ TEST_F(MockTimelineImGuiFixture, SetTimelineDataReconcilesSearchActiveIndex) {
   data2.entry_total_times.push_back(10.0);
   data2.entry_levels.push_back(0);
   data2.entry_event_ids.push_back(999);
-  data2.entry_args.push_back({});
 
   // Add the matching event at index 1
   data2.entry_names.push_back("eventA");
@@ -15025,7 +14969,6 @@ TEST_F(MockTimelineImGuiFixture, SetTimelineDataReconcilesSearchActiveIndex) {
   data2.entry_total_times.push_back(50.0);
   data2.entry_levels.push_back(0);
   data2.entry_event_ids.push_back(1001);
-  data2.entry_args.push_back({});
 
   timeline_.SetTimelineData(std::move(data2));
 
@@ -15047,7 +14990,6 @@ TEST_F(MockTimelineImGuiFixture,
   data1.entry_total_times.push_back(50.0);
   data1.entry_levels.push_back(0);
   data1.entry_event_ids.push_back(1001);
-  data1.entry_args.push_back({});
   timeline_.SetTimelineData(std::move(data1));
 
   // 2. Set search results (contains eventA)
@@ -15085,7 +15027,6 @@ TEST_F(MockTimelineImGuiFixture,
   data2.entry_total_times.push_back(10.0);
   data2.entry_levels.push_back(0);
   data2.entry_event_ids.push_back(999);
-  data2.entry_args.push_back({});
 
   timeline_.SetTimelineData(std::move(data2));
 
@@ -15109,7 +15050,6 @@ TEST_F(MockTimelineImGuiFixture,
   data.entry_total_times.push_back(10.0);
   data.entry_levels.push_back(0);
   data.entry_event_ids.push_back(1001);
-  data.entry_args.push_back({});
 
   // Event Y (will be loaded at index 1): start_time = 100.0 (earlier)
   data.entry_names.push_back("eventA");
@@ -15117,7 +15057,6 @@ TEST_F(MockTimelineImGuiFixture,
   data.entry_total_times.push_back(10.0);
   data.entry_levels.push_back(0);
   data.entry_event_ids.push_back(1002);
-  data.entry_args.push_back({});
 
   timeline_.SetTimelineData(std::move(data));
   timeline_.set_data_time_range({0.0, 1000.0});
@@ -15170,14 +15109,12 @@ TEST_F(MockTimelineImGuiFixture, SetSearchResultsPreservesActiveSelectionZoom) {
   data.entry_total_times.push_back(10.0);
   data.entry_levels.push_back(0);
   data.entry_event_ids.push_back(100);
-  data.entry_args.push_back({});
 
   data.entry_names.push_back("evB");
   data.entry_start_times.push_back(200.0);
   data.entry_total_times.push_back(10.0);
   data.entry_levels.push_back(0);
   data.entry_event_ids.push_back(101);
-  data.entry_args.push_back({});
 
   timeline_.SetTimelineData(std::move(data));
   timeline_.set_data_time_range({0.0, 1000.0});
@@ -15236,7 +15173,6 @@ TEST_F(MockTimelineImGuiFixture,
   data.entry_total_times.push_back(10.0);
   data.entry_levels.push_back(0);
   data.entry_event_ids.push_back(100);
-  data.entry_args.push_back({});
 
   timeline_.SetTimelineData(std::move(data));
   timeline_.set_data_time_range({0.0, 1000.0});
@@ -15301,7 +15237,6 @@ TEST_F(MockTimelineImGuiFixture,
   data1.entry_levels.push_back(0);
   data1.entry_start_times.push_back(25.0);
   data1.entry_total_times.push_back(0.0);
-  data1.entry_args.push_back({});
 
   timeline_.SetTimelineData(std::move(data1));
   timeline_.set_data_time_range({0.0, 100.0});
@@ -15333,7 +15268,6 @@ TEST_F(MockTimelineImGuiFixture,
   data2.entry_levels.push_back(0);
   data2.entry_start_times.push_back(25.0);
   data2.entry_total_times.push_back(10.0);
-  data2.entry_args.push_back({});
 
   timeline_.SetTimelineData(std::move(data2));
   timeline_.set_data_time_range({0.0, 100.0});
@@ -15370,14 +15304,12 @@ TEST_F(MockTimelineImGuiFixture, SetSearchQueryClearsPreviousResults) {
   data.entry_total_times.push_back(10.0);
   data.entry_levels.push_back(0);
   data.entry_event_ids.push_back(100);
-  data.entry_args.push_back({});
 
   data.entry_names.push_back("evY2");
   data.entry_start_times.push_back(110.0);
   data.entry_total_times.push_back(10.0);
   data.entry_levels.push_back(0);
   data.entry_event_ids.push_back(101);
-  data.entry_args.push_back({});
 
   // Group X events: evX1 (index 2), evX2 (index 3)
   data.entry_names.push_back("evX1");
@@ -15385,14 +15317,12 @@ TEST_F(MockTimelineImGuiFixture, SetSearchQueryClearsPreviousResults) {
   data.entry_total_times.push_back(10.0);
   data.entry_levels.push_back(0);
   data.entry_event_ids.push_back(102);
-  data.entry_args.push_back({});
 
   data.entry_names.push_back("evX2");
   data.entry_start_times.push_back(210.0);
   data.entry_total_times.push_back(10.0);
   data.entry_levels.push_back(0);
   data.entry_event_ids.push_back(103);
-  data.entry_args.push_back({});
 
   timeline_.SetTimelineData(std::move(data));
 
@@ -15432,7 +15362,6 @@ TEST_F(MockTimelineImGuiFixture,
   data.entry_total_times.push_back(10.0);
   data.entry_levels.push_back(1);
   data.entry_event_ids.push_back(100);
-  data.entry_args.push_back({});
 
   timeline_.SetTimelineData(std::move(data));
   timeline_.set_data_time_range({0.0, 1000.0});
@@ -15500,7 +15429,6 @@ TEST_F(MockTimelineImGuiFixture,
   data.entry_total_times.push_back(10.0);
   data.entry_levels.push_back(0);
   data.entry_event_ids.push_back(100);
-  data.entry_args.push_back({});
 
   // Event A (index 1, event_id 101): pid 1
   data.entry_names.push_back("evA");
@@ -15508,7 +15436,6 @@ TEST_F(MockTimelineImGuiFixture,
   data.entry_total_times.push_back(10.0);
   data.entry_levels.push_back(0);
   data.entry_event_ids.push_back(101);
-  data.entry_args.push_back({});
 
   timeline_.SetTimelineData(std::move(data));
   timeline_.set_data_time_range({0.0, 1000.0});
@@ -17968,7 +17895,6 @@ TEST_F(MockTimelineImGuiFixture, GetEventSelected_EmptyGroups) {
   data.entry_total_times.push_back(50.0);
   data.entry_levels.push_back(0);
   data.entry_event_ids.push_back(1);
-  data.entry_args.push_back({});
   // data.groups is left empty.
 
   timeline_.SetTimelineData(std::move(data));
@@ -18023,7 +17949,6 @@ TEST_F(MockTimelineImGuiFixture,
     data.entry_start_times.push_back(start);
     data.entry_total_times.push_back(dur);
     data.entry_event_ids.push_back(i + 1);
-    data.entry_args.push_back({});
   }
 
   timeline_.SetTimelineData(std::move(data));
@@ -18145,11 +18070,8 @@ TEST(TimelineTest, StaticKernelSelectionPopulatesBundleEventsAndRegionStats) {
   data.entry_start_times = {0.0, 10.0, 10.0, 12.0, 10.0, 14.0, 17.0, 90.0};
   data.entry_total_times = {100.0, 40.0, 1.0, 1.0, 1.0, 2.0, 1.0, 2.0};
   data.entry_self_times = {100.0, 40.0, 1.0, 1.0, 1.0, 2.0, 1.0, 2.0};
-  data.entry_args = {{},
-                     {},
-                     {{"produces", "$v10"}, {"ordinal", "42"}},
-                     {},
-                     {{"produces", "$v11"}}};
+  data.sparse_entry_args[2] = {{"produces", "$v10"}, {"ordinal", "42"}};
+  data.sparse_entry_args[4] = {{"produces", "$v11"}};
   data.level_offsets = {0, 1, 2, 4, 5};
   data.level_event_indices = {0, 1, 2, 3, 4};
 
@@ -18278,7 +18200,6 @@ TEST(TimelineTest, EmitsMinimapUpdatedWhenEventTooltipDisabled) {
   data.entry_start_times = {0.0, 10.0, 10.0, 10.0};
   data.entry_total_times = {100.0, 40.0, 10.0, 5.0};
   data.entry_self_times = {100.0, 40.0, 10.0, 5.0};
-  data.entry_args = {{}, {}, {}, {}};
   data.level_offsets = {0, 1, 2, 3, 4};
   data.level_event_indices = {0, 1, 2, 3};
 
@@ -18396,13 +18317,9 @@ TEST(TimelineTest, MinimapAndSelectionHandleJaxSourceCodeAndPallasPrimitives) {
   data.entry_start_times = {0.0, 0.0, 0.0, 60.0, 10.0, 10.0, 10.0};
   data.entry_total_times = {100.0, 60.0, 100.0, 40.0, 40.0, 10.0, 5.0};
   data.entry_self_times = {100.0, 60.0, 100.0, 40.0, 40.0, 10.0, 5.0};
-  data.entry_args = {{},
-                     {{"source", "attention.py:142"}},
-                     {{"source", "attention.py:188"}},
-                     {{"source", "attention.py:210"}},
-                     {},
-                     {},
-                     {}};
+  data.sparse_entry_args[1] = {{"source", "attention.py:142"}};
+  data.sparse_entry_args[2] = {{"source", "attention.py:188"}};
+  data.sparse_entry_args[3] = {{"source", "attention.py:210"}};
   data.level_offsets = {0, 1, 3, 4, 5, 6, 7};
   data.level_event_indices = {0, 1, 3, 2, 4, 5, 6};
 
@@ -18495,7 +18412,6 @@ TEST(TimelineTest, EmitsMinimapUpdatedWhenMinimapEnabledWithTimeAxisAndSteps) {
   data.entry_start_times = {1000.0, 1000.0, 1100.0};
   data.entry_total_times = {1000.0, 800.0, 500.0};
   data.entry_self_times = {1000.0, 800.0, 500.0};
-  data.entry_args = {{}, {}, {}};
   data.level_offsets = {0, 1, 2, 3};
   data.level_event_indices = {0, 1, 2};
 
@@ -18575,7 +18491,6 @@ FlameChartTimelineData BuildMinimapTestData(
       data.entry_start_times.push_back(start);
       data.entry_total_times.push_back(duration);
       data.entry_self_times.push_back(duration);
-      data.entry_args.push_back({});
     }
     data.level_offsets.push_back(
         static_cast<int>(data.level_event_indices.size()));
@@ -18770,11 +18685,8 @@ TEST(TimelineTest, CompactTimelineDataRemapsSparseIdsAndBitsets) {
   timeline.set_is_compacted(false);
 
   FlameChartTimelineData data = MakeDenseOverviewData(kNumEvents);
-  data.entry_serials.assign(kNumEvents, 0);
-  data.entry_arg_flags.assign(kNumEvents, 0);
-  data.entry_arg_flags[100] = FlameChartTimelineData::kEntryArgHasGroupId;
-  data.entry_arg_flags[101] = FlameChartTimelineData::kEntryArgHasGroupId;
-  data.entry_hlo_module_ids.assign(kNumEvents, 0);
+  data.entry_hlo_op_indices.assign(kNumEvents, 0);
+  data.entry_hlo_module_indices.assign(kNumEvents, 0);
   // Append one trailing event ID beyond entry_start_times (index == old_n) so
   // search-match reconciliation exercises the `idx < old_n` false branch.
   data.entry_event_ids.push_back(9999);
@@ -18920,7 +18832,6 @@ TEST(TimelineTest,
                            .level_count = 1});
     data.level_offsets = {0, static_cast<size_t>(num_events)};
     data.level_event_indices.reserve(num_events);
-    data.entry_args.resize(num_events);
     for (int i = 0; i < num_events; ++i) {
       data.level_event_indices.push_back(i);
       data.entry_names.push_back(absl::StrCat("ev_", i));
@@ -18929,7 +18840,6 @@ TEST(TimelineTest,
       data.entry_total_times.push_back(0.5);
       data.entry_self_times.push_back(0.5);
       data.entry_event_ids.push_back(i + 1);
-      data.entry_args[i]["idx"] = absl::StrCat(i);
     }
     // Include a run reaching `old_n` (covers `kept_before(old_n)`).
     data.sparse_entry_group_ids.Append(0, 10);
@@ -18976,7 +18886,6 @@ TEST(TimelineTest,
   const FlameChartTimelineData& compacted = timeline.timeline_data();
   const size_t new_n = compacted.entry_start_times.size();
   ASSERT_LT(new_n, 2500u);
-  EXPECT_EQ(compacted.entry_args.size(), new_n);
   EXPECT_EQ(compacted.sparse_entry_group_ids.Find(0), 10);
   EXPECT_EQ(compacted.sparse_entry_group_ids.Find(new_n - 1), 20);
   EXPECT_TRUE(compacted.sparse_entry_args.contains(0));
@@ -19225,7 +19134,6 @@ TEST_F(RealTimelineImGuiFixture,
     data.entry_levels.push_back(0);
     data.entry_start_times.push_back(static_cast<double>(i) * 10.0);
     data.entry_total_times.push_back(8.0);
-    data.entry_args.push_back({});
   }
 
   timeline_.set_data_time_range({0.0, 20000.0});
@@ -19325,7 +19233,6 @@ TEST_F(RealTimelineImGuiFixture,
   data.entry_levels = {0, 0};
   data.entry_start_times = {kLongStart, kShortStart};
   data.entry_total_times = {kLongDur, kShortDur};
-  data.entry_args = {{}, {}};
 
   constexpr double kVisibleStart = 303314.26027;
   timeline_.set_data_time_range({0.0, 303400.0});
@@ -20472,7 +20379,6 @@ TEST_F(RealTimelineImGuiFixture,
     overview.entry_start_times.push_back(static_cast<double>(i) * 10.0);
     overview.entry_total_times.push_back(8.0);
     overview.entry_self_times.push_back(8.0);
-    overview.entry_args.push_back({});
   }
   for (int i = 0; i < kEventsPerThread; ++i) {
     overview.level_event_indices.push_back(kEventsPerThread + i);
@@ -20482,7 +20388,6 @@ TEST_F(RealTimelineImGuiFixture,
                                          static_cast<double>(i) * 10.0);
     overview.entry_total_times.push_back(8.0);
     overview.entry_self_times.push_back(8.0);
-    overview.entry_args.push_back({});
   }
 
   timeline_.set_data_time_range({0.0, 12000.0});
@@ -20605,7 +20510,6 @@ TEST(TimelineTest, RevealEventExpandsCollapsedTecTracksAndSubTrack) {
   data.entry_levels.push_back(0);
   data.entry_start_times.push_back(50.0);
   data.entry_total_times.push_back(10.0);
-  data.entry_args.push_back({});
 
   timeline.SetTimelineData(std::move(data));
   timeline.set_data_time_range({0.0, 100.0});
@@ -20786,7 +20690,6 @@ TEST(TimelineTest,
   initial_data.entry_levels = {0, 1, 2, 3};
   initial_data.entry_start_times = {10.0, 20.0, 30.0, 40.0};
   initial_data.entry_total_times = {5.0, 5.0, 5.0, 5.0};
-  initial_data.entry_args.assign(4, {});
 
   timeline.SetTimelineData(std::move(initial_data));
   timeline.set_data_time_range({0.0, 100.0});
@@ -20824,7 +20727,6 @@ TEST(TimelineTest,
   zoomed_data.entry_levels = {0, 1, 2, 3};
   zoomed_data.entry_start_times = {10.0, 20.0, 30.0, 40.0};
   zoomed_data.entry_total_times = {5.0, 5.0, 5.0, 5.0};
-  zoomed_data.entry_args.assign(4, {});
 
   timeline.SetTimelineData(std::move(zoomed_data));
   EXPECT_TRUE(timeline.HasSavedFullOverview());
@@ -20969,7 +20871,6 @@ void AppendDenseLevelEvents(FlameChartTimelineData& data, int level,
     data.entry_total_times.push_back(5.0);
     data.entry_self_times.push_back(5.0);
     data.entry_event_ids.push_back(event_index + 1);
-    data.entry_args.push_back({});
   }
 }
 
@@ -24869,7 +24770,6 @@ TEST_F(RealTimelineImGuiFixture,
     overview.entry_start_times.push_back(static_cast<double>(i) * 10.0);
     overview.entry_total_times.push_back(8.0);
     overview.entry_self_times.push_back(8.0);
-    overview.entry_args.push_back({});
   }
 
   timeline_.set_data_time_range({0.0, 1000.0});
@@ -24943,7 +24843,6 @@ TEST_F(MockTimelineImGuiFixture,
       data.entry_levels = {0, 0, 0, 1, 1};
       data.entry_start_times = {100.0, 200.0, 500.0, 100.0, 300.0};
       data.entry_total_times = {1000.0, 0.0, 20.0, 100.0, 100.0};
-      data.entry_args.resize(5);
     } else {
       data.level_offsets = {0, 1, 3};
       data.level_event_indices = {0, 1, 2};
@@ -24951,7 +24850,6 @@ TEST_F(MockTimelineImGuiFixture,
       data.entry_levels = {0, 1, 1};
       data.entry_start_times = {100.0, 100.0, 300.0};
       data.entry_total_times = {1000.0, 100.0, 100.0};
-      data.entry_args.resize(3);
     }
     return data;
   };
@@ -25037,7 +24935,6 @@ TEST_F(RealTimelineImGuiFixture,
         data.entry_total_times.push_back(20.0);
       }
       data.entry_self_times.push_back(data.entry_total_times.back());
-      data.entry_args.push_back({});
     }
     for (int i = 0; i < kCountPerLevel; ++i) {
       data.level_event_indices.push_back(kCountPerLevel + i);
@@ -25046,7 +24943,6 @@ TEST_F(RealTimelineImGuiFixture,
       data.entry_start_times.push_back(static_cast<double>(i) * 100.0);
       data.entry_total_times.push_back(20.0);
       data.entry_self_times.push_back(20.0);
-      data.entry_args.push_back({});
     }
     return data;
   };
@@ -25194,7 +25090,6 @@ TEST_F(RealTimelineImGuiFixture,
         data.entry_total_times.push_back(20.0);
       }
       data.entry_self_times.push_back(data.entry_total_times.back());
-      data.entry_args.push_back({});
     }
     for (int i = 0; i < kCount; ++i) {
       data.level_event_indices.push_back(kCount + i);
@@ -25204,7 +25099,6 @@ TEST_F(RealTimelineImGuiFixture,
       data.entry_total_times.push_back(
           i == 0 ? std::numeric_limits<Microseconds>::quiet_NaN() : 20.0);
       data.entry_self_times.push_back(data.entry_total_times.back());
-      data.entry_args.push_back({});
     }
     return data;
   };
@@ -25339,7 +25233,6 @@ TEST_F(RealTimelineImGuiFixture,
   schedule_data.entry_total_times = {
       10000.0, std::numeric_limits<Microseconds>::quiet_NaN(), 10.0};
   schedule_data.entry_self_times = schedule_data.entry_total_times;
-  schedule_data.entry_args.resize(3);
   CounterData schedule_counter;
   schedule_counter.timestamps = {0.0, 6050.0, 6060.0};
   schedule_counter.values = {0.0, 1.0, 0.0};
@@ -25388,7 +25281,6 @@ TEST(TimelineCompactionTest,
       data.entry_start_times.push_back(start);
       data.entry_total_times.push_back(dur);
       data.entry_self_times.push_back(dur);
-      data.entry_args.push_back({});
     };
     // Level 0: monotonic disjoint rects (stays monotonic after compaction).
     for (int i = 0; i < kCountPerLevel; ++i) {
@@ -25463,7 +25355,6 @@ TEST_F(TimelineDragSelectionTest,
   data.entry_self_times = {90.0, 10.0, 10.0};
   data.entry_names = {"while.2682", "short_1", "short_2"};
   data.entry_event_ids = {1, 2, 3};
-  data.entry_args = {{}, {}, {}};
   data.groups = {
       {Group::Type::kFlame, "group", "", 0, kThreadNestingLevel, true}};
   data.level_offsets = {0, 3};
@@ -25534,7 +25425,6 @@ TEST_F(
       overview.entry_total_times.push_back(20.0);
     }
     overview.entry_self_times.push_back(overview.entry_total_times.back());
-    overview.entry_args.push_back({});
   }
 
   timeline_.set_data_time_range({0.0, 12000.0});
@@ -25610,7 +25500,6 @@ TEST_F(RealTimelineImGuiFixture,
     data.entry_start_times.push_back(start);
     data.entry_total_times.push_back(dur);
     data.entry_self_times.push_back(dur);
-    data.entry_args.push_back({});
   };
   push_event("while.2682", 0.0, 100000.0);
   for (int i = 0; i < kOffScreenCount; ++i) {
@@ -25636,6 +25525,3550 @@ TEST_F(RealTimelineImGuiFixture,
   EXPECT_EQ(timeline_.emitted_gpu_flame_batches_for_test()[0].first_instance,
             pyramids[0].raw_gpu_instance_offset);
 }
+
+TEST(TimelineTest, CalculateAndEmitMetricsUsesPackedColumnsWhenLegacyEmpty) {
+  ColorPalette palette = ColorPalette::Default();
+  Timeline timeline(palette);
+  FlameChartTimelineData data;
+  data.interned_string_pool = {"", "op_p"};
+  data.compact_name_u32_.push_back(1);
+  data.packed_start_ps_.PushBack(12'500'000ULL);
+  data.packed_total_ps_.PushBack(4'000'000ULL);
+  data.level_offsets = {0, 1};
+  timeline.SetTimelineData(std::move(data));
+
+  SetSelectedEventIndices(timeline, {0});
+
+  std::string json;
+  timeline.set_event_callback(
+      [&](absl::string_view type, const EventData& event_data) {
+        if (const auto it = event_data.find("events_selected_data");
+            it != event_data.end()) {
+          json = std::any_cast<std::string>(it->second);
+        }
+      });
+
+  timeline.CalculateAndEmitMetrics_for_test();
+
+  EXPECT_THAT(
+      json,
+      HasSubstr(
+          R"({"name":"op_p","eventIndex":0,"startUs":12.5,"durationUs":4.0,"count":1)"));
+}
+
+TEST(TimelineTest,
+     DuplicatePidTidWithDifferentGroupNamesDisambiguatesSelectionAndExpansion) {
+  ColorPalette palette = ColorPalette::Default();
+  Timeline timeline(palette);
+
+  auto make_group = [](std::string name, int start_level, bool expanded) {
+    Group g;
+    g.name = std::move(name);
+    g.type = Group::Type::kFlame;
+    g.start_level = start_level;
+    g.level_count = 1;
+    g.nesting_level = kThreadNestingLevel;
+    g.expanded = expanded;
+    g.pid = 1;
+    g.tid = 0;
+    return g;
+  };
+
+  FlameChartTimelineData initial_data;
+  initial_data.entry_names = {"SendPacket", "SendPacket"};
+  initial_data.entry_event_ids = {10, 10};
+  initial_data.entry_start_times = {100.0, 100.0};
+  initial_data.entry_total_times = {25.0, 25.0};
+  initial_data.entry_levels = {0, 1};
+  initial_data.level_offsets = {0, 1, 2};
+  initial_data.level_event_indices = {0, 1};
+  initial_data.groups = {make_group("AsyncCh_A", 0, /*expanded=*/false),
+                         make_group("AsyncCh_B", 1, /*expanded=*/true)};
+  timeline.SetTimelineData(std::move(initial_data));
+
+  timeline.set_selected_event_index_for_test(1);
+
+  FlameChartTimelineData updated_data;
+  updated_data.entry_names = {"SendPacket", "SendPacket"};
+  updated_data.entry_event_ids = {10, 10};
+  updated_data.entry_start_times = {100.0, 100.0};
+  updated_data.entry_total_times = {25.0, 25.0};
+  updated_data.entry_levels = {0, 1};
+  updated_data.level_offsets = {0, 1, 2};
+  updated_data.level_event_indices = {0, 1};
+  updated_data.groups = {make_group("AsyncCh_A", 0, /*expanded=*/false),
+                         make_group("AsyncCh_B", 1, /*expanded=*/true)};
+  timeline.SetTimelineData(std::move(updated_data));
+
+  EXPECT_EQ(timeline.selected_event_index(), 1);
+}
+
+TEST(TimelineTest, FlameChartTimelineDataReserveAndColumnRegistryStayAligned) {
+  FlameChartTimelineData data;
+  data.Reserve(32);
+  EXPECT_GE(data.entry_levels.capacity(), 32u);
+  EXPECT_GE(data.entry_total_times.capacity(), 32u);
+  EXPECT_GE(data.entry_self_times.capacity(), 32u);
+  EXPECT_GE(data.entry_start_times.capacity(), 32u);
+  EXPECT_GE(data.entry_name_indices.capacity(), 32u);
+  EXPECT_GE(data.entry_hlo_module_indices.capacity(), 32u);
+  EXPECT_GE(data.entry_hlo_op_indices.capacity(), 32u);
+  EXPECT_GE(data.entry_names.capacity(), 32u);
+  EXPECT_GE(data.entry_event_ids.capacity(), 32u);
+  EXPECT_EQ(data.packed_start_ps_.reserved_size(), 0u);
+  EXPECT_EQ(data.packed_total_ps_.reserved_size(), 0u);
+  EXPECT_EQ(data.compact_name_u16_.reserved_size(), 0u);
+  EXPECT_EQ(data.packed_start_ps_.capacity(), 0u);
+  EXPECT_EQ(data.packed_total_ps_.capacity(), 0u);
+  EXPECT_EQ(data.compact_name_u16_.capacity(), 0u);
+
+  FlameChartTimelineData packed_data;
+  packed_data.ReservePacked(24);
+  EXPECT_GE(packed_data.packed_start_ps_.reserved_size(), 24u);
+  EXPECT_GE(packed_data.packed_total_ps_.reserved_size(), 24u);
+  EXPECT_GE(packed_data.compact_name_u16_.reserved_size(), 24u);
+  EXPECT_EQ(packed_data.entry_start_times.capacity(), 0u);
+  EXPECT_EQ(packed_data.entry_total_times.capacity(), 0u);
+  EXPECT_EQ(packed_data.entry_levels.capacity(), 0u);
+  packed_data.packed_start_ps_.PushBack(100ULL);
+  packed_data.packed_total_ps_.PushBack(50ULL);
+  packed_data.compact_name_u16_.push_back(1);
+  EXPECT_GE(packed_data.packed_start_ps_.capacity(), 24u);
+  EXPECT_GE(packed_data.packed_total_ps_.capacity(), 24u);
+  EXPECT_GE(packed_data.compact_name_u16_.capacity(), 24u);
+
+  data.entry_levels.push_back(0);
+  data.entry_total_times.push_back(10.0);
+  data.entry_self_times.push_back(10.0);
+  data.entry_start_times.push_back(5.0);
+  data.entry_name_indices.push_back(1);
+  data.entry_hlo_module_indices.push_back(1);
+  data.entry_hlo_op_indices.push_back(1);
+  data.entry_names.push_back("op");
+  data.entry_event_ids.push_back(42);
+
+  int visited_const_columns = 0;
+  const FlameChartTimelineData& const_data = data;
+  const_data.ForEachEntryColumn([&](const auto& col) {
+    ++visited_const_columns;
+    EXPECT_EQ(col.size(), 1u);
+  });
+  EXPECT_EQ(visited_const_columns, 9);
+
+  int visited_dense_columns = 0;
+  data.ForEachEntryColumn([&](auto& col) {
+    ++visited_dense_columns;
+    EXPECT_EQ(col.size(), 1u);
+    col.clear();
+  });
+  EXPECT_EQ(visited_dense_columns, 9);
+  EXPECT_TRUE(data.entry_levels.empty());
+  EXPECT_TRUE(data.entry_name_indices.empty());
+  EXPECT_TRUE(data.entry_names.empty());
+
+  data.non_zero_uids_by_event_index.Append(0, 7);
+  data.flow_ids_by_event_index[0] = 99;
+  data.sparse_entry_group_ids.Append(0, 3);
+  data.sparse_entry_args[0] = {{"a", "b"}};
+
+  int visited_const_sparse = 0;
+  const_data.ForEachSparseEntryMap([&](const auto& m) {
+    ++visited_const_sparse;
+    EXPECT_EQ(m.size(), 1u);
+  });
+  EXPECT_EQ(visited_const_sparse, 2);
+
+  int visited_sparse_maps = 0;
+  data.ForEachSparseEntryMap([&](auto& m) {
+    ++visited_sparse_maps;
+    EXPECT_EQ(m.size(), 1u);
+    m.clear();
+  });
+  EXPECT_EQ(visited_sparse_maps, 2);
+  EXPECT_EQ(data.non_zero_uids_by_event_index.Find(0), 7u);
+  EXPECT_TRUE(data.flow_ids_by_event_index.empty());
+  EXPECT_EQ(data.sparse_entry_group_ids.Find(0), 3);
+  EXPECT_TRUE(data.sparse_entry_args.empty());
+}
+
+TEST(TimelineTest,
+     IndicesOnlyColumnsSupportNameLookupSelectionAndArgsReconstruction) {
+  ColorPalette palette = ColorPalette::Default();
+  Timeline timeline(palette);
+
+  FlameChartTimelineData data;
+  data.interned_string_pool = {"", "fusion.42", "plain_event"};
+  data.hlo_module_table = {"", "jit_step(1)"};
+  data.hlo_op_table = {"", "fusion.42"};
+
+  data.entry_levels = {0, 0};
+  data.entry_start_times = {100.0, 200.0};
+  data.entry_total_times = {50.0, 25.0};
+  data.entry_name_indices = {1, 2};
+  data.entry_hlo_module_indices = {1, 0};
+  data.entry_hlo_op_indices = {1, 0};
+  data.non_zero_uids_by_event_index.Append(0, 1234);
+  data.sparse_entry_group_ids.Append(0, 9);
+  data.level_offsets = {0, 2};
+  data.level_event_indices = {0, 1};
+
+  Group grp;
+  grp.name = "XLA Ops";
+  grp.type = Group::Type::kFlame;
+  grp.start_level = 0;
+  grp.level_count = 1;
+  grp.nesting_level = kThreadNestingLevel;
+  grp.expanded = true;
+  grp.pid = 1;
+  grp.tid = 10;
+  data.groups = {grp};
+
+  ASSERT_TRUE(data.entry_names.empty());
+  ASSERT_TRUE(data.entry_event_ids.empty());
+
+  // GetEntrySelfTime falls back to entry_total_times when entry_self_times is
+  // empty, and returns 0.0 out of bounds.
+  EXPECT_DOUBLE_EQ(data.GetEntrySelfTime(0), 50.0);
+  EXPECT_DOUBLE_EQ(data.GetEntrySelfTime(99), 0.0);
+  EXPECT_EQ(data.GetEntryHloOpTableIndex(99), 0u);
+  EXPECT_EQ(data.GetEntryHloOp(99), "");
+  EXPECT_TRUE(data.GetEntryArgs(99).empty());
+
+  EXPECT_TRUE(data.HasEntryArgs(0));
+  const absl::flat_hash_map<std::string, std::string> args0 =
+      data.GetEntryArgs(0);
+  EXPECT_EQ(args0.at("uid"), "1234");
+  EXPECT_EQ(args0.at("group_id"), "9");
+  EXPECT_EQ(args0.at(std::string(kHloOp)), "fusion.42");
+  EXPECT_EQ(args0.at(std::string(kHloModule)), "jit_step(1)");
+
+  const absl::flat_hash_map<std::string, std::string> args1 =
+      data.GetEntryArgs(1);
+  EXPECT_FALSE(args1.contains("uid"));
+  EXPECT_FALSE(args1.contains(std::string(kHloOp)));
+  EXPECT_EQ(args1.at(std::string(kHloModule)), std::string(kHloModuleDefault));
+
+  timeline.SetTimelineData(std::move(data));
+  EXPECT_EQ(timeline.GetEventName(0), "fusion.42");
+  EXPECT_EQ(timeline.GetEventName(1), "plain_event");
+  EXPECT_EQ(timeline.GetEventName(-1), "");
+  EXPECT_NE(timeline.get_event_color_for_test(0), 0u);
+
+  timeline.SetSearchQuery("fusion");
+  const std::vector<Timeline::SearchResult>& results =
+      timeline.get_search_results_for_test();
+  ASSERT_EQ(results.size(), 1u);
+  EXPECT_EQ(results[0].name, "fusion.42");
+  EXPECT_EQ(results[0].loaded_index, 0);
+  EXPECT_NE(results[0].event_id, 0u);
+
+  // Backend SetSearchResults merges local substring matches on interned names.
+  timeline.SetSearchQuery("event");
+  timeline.SetSearchResults(ParsedTraceEvents{});
+  ASSERT_EQ(timeline.get_search_results_for_test().size(), 1u);
+  EXPECT_EQ(timeline.get_search_results_for_test()[0].name, "plain_event");
+
+  // Exercise RevealEvent(index, name, start, dur) and outbound flow details on
+  // interned-only names (entry_names empty, entry_event_ids populated).
+  FlameChartTimelineData flow_data;
+  flow_data.interned_string_pool = {"", "src_op", "dst_op"};
+  flow_data.entry_levels = {0, 0};
+  flow_data.entry_start_times = {100.0, 200.0};
+  flow_data.entry_total_times = {20.0, 20.0};
+  flow_data.entry_name_indices = {1, 2};
+  flow_data.entry_hlo_op_indices = {99, 0};
+  flow_data.hlo_op_table = {"", "only_one"};
+  EXPECT_EQ(flow_data.GetEntryHloOp(0), "");
+  flow_data.entry_event_ids = {10, 20};
+  flow_data.level_offsets = {0, 2};
+  flow_data.level_event_indices = {0, 1};
+  flow_data.groups = {grp};
+  const FlowLine fl{.source_ts = 100.0,
+                    .target_ts = 200.0,
+                    .source_level = 0,
+                    .target_level = 0};
+  flow_data.flow_lines = {fl};
+  flow_data.flow_ids_by_event_id[10] = {"flow_55"};
+  flow_data.flow_lines_by_flow_id["flow_55"] = {fl};
+  EventData emitted_selected;
+  timeline.set_event_callback(
+      [&](absl::string_view type, const EventData& detail) {
+        if (type == kEventSelected) emitted_selected = detail;
+      });
+  timeline.SetTimelineData(std::move(flow_data));
+  timeline.RevealEvent(/*index=*/1, "src_op", /*start_us=*/100.0,
+                       /*duration_us=*/20.0);
+  EXPECT_EQ(timeline.selected_event_index(), 0);
+  ASSERT_TRUE(emitted_selected.contains(kEventSelectedOutboundFlows));
+
+  // Exercise GetEntryCount() fallback when entry_start_times is empty.
+  Timeline names_only_timeline(palette);
+  FlameChartTimelineData names_only;
+  names_only.interned_string_pool = {"", "only_name"};
+  names_only.entry_levels = {0};
+  names_only.entry_name_indices = {1};
+  names_only_timeline.SetTimelineData(std::move(names_only));
+  EXPECT_EQ(names_only_timeline.GetEntryCount(), 1u);
+}
+
+TEST_F(MockTimelineImGuiFixture,
+       DrawFlameGroupPreviewIgnoresSelectionAndClampsColEndTime) {
+  FlameChartTimelineData data;
+  data.interned_string_pool = {"", "PreviewOp"};
+  data.level_offsets = {0, 10};
+  for (int i = 0; i < 10; ++i) {
+    data.entry_levels.push_back(0);
+    data.entry_start_times.push_back(100.0 + i * 0.05);
+    data.entry_total_times.push_back(0.02);
+    data.entry_name_indices.push_back(1);
+    data.level_event_indices.push_back(i);
+  }
+  Group proc = MakeProcessGroup("CPU", 0, 1, /*expanded=*/true, 1);
+  Group thr = MakeThreadGroup("Thread", 0, 0, 1, /*expanded=*/false, 1, 10);
+  proc.child_indices = {1};
+  proc.has_children = true;
+  data.groups = {proc, thr};
+  timeline_.SetTimelineData(std::move(data));
+  timeline_.set_data_time_range({0.0, 10000.0});
+  timeline_.SetVisibleRange({0.0, 10000.0}, /*animate=*/false);
+  timeline_.set_selected_event_index_for_test(3);
+
+  SimulateFrame();
+  ImGui::Render();
+  const ImDrawData* dd = ImGui::GetDrawData();
+  ASSERT_NE(dd, nullptr);
+  bool found_selected_border = false;
+  for (int n = 0; n < dd->CmdListsCount; ++n) {
+    for (int v = 0; v < dd->CmdLists[n]->VtxBuffer.Size; ++v) {
+      if (dd->CmdLists[n]->VtxBuffer[v].col == kSelectedBorderColor) {
+        found_selected_border = true;
+      }
+    }
+  }
+  EXPECT_FALSE(found_selected_border);
+}
+
+TEST_F(MockTimelineImGuiFixture,
+       DrawCounterTrackAndDrawFlowsImDrawListVerification) {
+  FlameChartTimelineData data;
+  data.interned_string_pool = {"", "FlowSrc", "FlowDst"};
+  data.entry_levels = {0, 0};
+  data.entry_start_times = {100.0, 400.0};
+  data.entry_total_times = {50.0, 50.0};
+  data.entry_name_indices = {1, 2};
+  data.level_offsets = {0, 2};
+  data.level_event_indices = {0, 1};
+  data.flow_ids_by_event_index[0] = 77ULL;
+  const FlowLine flow_line{.source_ts = 150.0,
+                           .target_ts = 400.0,
+                           .source_level = 0,
+                           .target_level = 0,
+                           .color = IM_COL32(255, 0, 0, 255),
+                           .category = tsl::profiler::ContextType::kGeneric};
+  data.flow_lines.push_back(flow_line);
+  data.flow_lines_by_flow_id["77"] = {flow_line};
+  Group thr = MakeThreadGroup("T0", -1, 0, 1, true, 1, 10);
+  Group cnt;
+  cnt.type = Group::Type::kCounter;
+  cnt.name = "Counter0";
+  cnt.start_level = 1;
+  cnt.level_count = 1;
+  cnt.nesting_level = kThreadNestingLevel;
+  cnt.expanded = true;
+  cnt.pid = 1;
+  data.groups = {thr, cnt};
+  data.counter_data_by_group_index[1] = {.timestamps = {100.0, 500.0},
+                                         .values = {10.0, 20.0},
+                                         .min_value = 10.0,
+                                         .max_value = 20.0};
+
+  timeline_.SetTimelineData(std::move(data));
+  timeline_.set_data_time_range({0.0, 1000.0});
+  timeline_.SetVisibleRange({0.0, 1000.0}, /*animate=*/false);
+  const auto has_red_flow_vertex = []() {
+    const ImDrawData* dd = ImGui::GetDrawData();
+    if (dd == nullptr) return false;
+    for (int n = 0; n < dd->CmdListsCount; ++n) {
+      for (int v = 0; v < dd->CmdLists[n]->VtxBuffer.Size; ++v) {
+        if (dd->CmdLists[n]->VtxBuffer[v].col == IM_COL32(255, 0, 0, 255)) {
+          return true;
+        }
+      }
+    }
+    return false;
+  };
+
+  // 1. Category-based flow rendering with no selected event.
+  timeline_.SetVisibleFlowCategories(
+      {static_cast<int>(tsl::profiler::ContextType::kGeneric)});
+  SimulateFrame();
+  ImGui::Render();
+  EXPECT_TRUE(has_red_flow_vertex());
+
+  // 2. Selected-event flow rendering via flow_ids_by_event_index when visible
+  // flow categories are empty.
+  timeline_.SetVisibleFlowCategories({});
+  timeline_.set_selected_event_index_for_test(0);
+  SimulateFrame();
+  ImGui::Render();
+  EXPECT_TRUE(has_red_flow_vertex());
+}
+
+TEST(TimelineTest, ScheduleSyncLookupsAndMinimapUseColumnarInternedNames) {
+  ColorPalette palette = ColorPalette::Default();
+  Timeline timeline(palette);
+  timeline.set_event_tooltip_enabled(false);
+
+  FlameChartTimelineData data;
+  data.groups.push_back({.name = "Regions",
+                         .start_level = 0,
+                         .nesting_level = 1,
+                         .expanded = true});
+  data.groups.push_back(
+      {.name = "MXU", .start_level = 2, .nesting_level = 1, .expanded = true});
+  data.groups.push_back(
+      {.name = "VPU", .start_level = 3, .nesting_level = 1, .expanded = true});
+  data.groups.push_back({.type = Group::Type::kCounter,
+                         .name = "MXU utilization",
+                         .start_level = 4,
+                         .nesting_level = 1,
+                         .expanded = true});
+
+  data.interned_string_pool = {"",         "top_region", "loop.body",
+                               "matmul_a", "matmul_b",   "vadd"};
+  data.entry_name_indices = {1, 2, 3, 4, 5};
+  data.entry_levels = {0, 1, 2, 2, 3};
+  data.entry_start_times = {0.0, 10.0, 10.0, 12.0, 10.0};
+  data.entry_total_times = {100.0, 40.0, 1.0, 1.0, 1.0};
+  data.sparse_entry_args[2] = {{"produces", "$v10"}, {"ordinal", "42"}};
+  data.sparse_entry_args[4] = {{"produces", "$v11"}};
+  data.level_offsets = {0, 1, 2, 4, 5};
+  data.level_event_indices = {0, 1, 2, 3, 4};
+  ASSERT_TRUE(data.entry_names.empty());
+
+  CounterData counter;
+  counter.timestamps = {0.0, 10.0, 50.0};
+  counter.values = {20.0, 85.0, 40.0};
+  counter.min_value = 0.0;
+  counter.max_value = 100.0;
+  data.counter_data_by_group_index[3] = std::move(counter);
+
+  std::vector<EventData> minimap_updates;
+  EventData selected_detail;
+  EventData multi_detail;
+  timeline.set_event_callback(
+      [&](absl::string_view type, const EventData& detail) {
+        if (type == kMinimapUpdated) {
+          minimap_updates.push_back(detail);
+        } else if (type == kEventSelected) {
+          selected_detail = detail;
+        } else if (type == kEventsSelected) {
+          multi_detail = detail;
+        }
+      });
+
+  timeline.SetTimelineData(std::move(data));
+  timeline.set_data_time_range({0.0, 100.0});
+  timeline.SetVisibleRange({0.0, 100.0});
+
+  ASSERT_FALSE(minimap_updates.empty());
+  const EventData& summary = minimap_updates.front();
+  ASSERT_TRUE(summary.contains("regions"));
+  const auto& minimap_regions =
+      std::any_cast<const std::vector<EventData>&>(summary.at("regions"));
+  ASSERT_FALSE(minimap_regions.empty());
+  EXPECT_EQ(std::any_cast<std::string>(minimap_regions[0].at("name")),
+            "top_region");
+  ASSERT_TRUE(summary.contains("bins"));
+  const auto& bins =
+      std::any_cast<const std::vector<EventData>&>(summary.at("bins"));
+  ASSERT_EQ(bins.size(), 160u);
+  EXPECT_EQ(std::any_cast<std::string>(bins[16].at("region")), "loop.body");
+
+  timeline.RevealEvent(2);
+  ASSERT_TRUE(selected_detail.contains("bundleEvents"));
+  const auto& bundle_events = std::any_cast<const std::vector<EventData>&>(
+      selected_detail.at("bundleEvents"));
+  ASSERT_EQ(bundle_events.size(), 2u);
+  EXPECT_EQ(std::any_cast<std::string>(bundle_events[0].at("name")),
+            "matmul_a");
+  EXPECT_EQ(std::any_cast<std::string>(bundle_events[1].at("name")), "vadd");
+  ASSERT_TRUE(selected_detail.contains("regionAncestors"));
+  const auto& instr_ancestors = std::any_cast<const std::vector<EventData>&>(
+      selected_detail.at("regionAncestors"));
+  ASSERT_EQ(instr_ancestors.size(), 2u);
+  EXPECT_EQ(std::any_cast<std::string>(instr_ancestors[0].at("name")),
+            "top_region");
+  EXPECT_EQ(std::any_cast<std::string>(instr_ancestors[1].at("name")),
+            "loop.body");
+
+  timeline.RevealEvent(0);
+  ASSERT_TRUE(selected_detail.contains("childRegions"));
+  const auto& child_regions = std::any_cast<const std::vector<EventData>&>(
+      selected_detail.at("childRegions"));
+  ASSERT_EQ(child_regions.size(), 1u);
+  EXPECT_EQ(std::any_cast<std::string>(child_regions[0].at("name")),
+            "loop.body");
+  ASSERT_TRUE(selected_detail.contains("topInstructions"));
+  const auto& top_instructions = std::any_cast<const std::vector<EventData>&>(
+      selected_detail.at("topInstructions"));
+  ASSERT_EQ(top_instructions.size(), 3u);
+
+  EntryBitset& sel_indices = timeline.selected_event_indices_for_test();
+  sel_indices.clear();
+  sel_indices.ResizeZeroed(5);
+  sel_indices.insert(2);
+  sel_indices.insert(3);
+  sel_indices.insert(4);
+  timeline.CalculateAndEmitMetrics_for_test();
+  ASSERT_TRUE(multi_detail.contains("selectedEvents"));
+  const auto& sel_events = std::any_cast<const std::vector<EventData>&>(
+      multi_detail.at("selectedEvents"));
+  ASSERT_EQ(sel_events.size(), 3u);
+  EXPECT_EQ(std::any_cast<std::string>(sel_events[0].at("name")), "matmul_a");
+
+  sel_indices.clear();
+  timeline.selected_counter_points_for_test() = {{3, 1}, {3, 2}};
+  multi_detail.clear();
+  timeline.CalculateAndEmitMetrics_for_test();
+  ASSERT_TRUE(multi_detail.contains("topInstructions"));
+  const auto& range_top_instr = std::any_cast<const std::vector<EventData>&>(
+      multi_detail.at("topInstructions"));
+  ASSERT_EQ(range_top_instr.size(), 3u);
+  EXPECT_EQ(std::any_cast<int>(multi_detail.at("totalInstructions")), 3);
+}
+
+TEST(TimelineTest, ColumnarGetEntryArgsAndSearchEdgeCases) {
+  // 2. Sparse override with non-empty columnar tables falls through to merge.
+  FlameChartTimelineData sparse_merge;
+  sparse_merge.entry_names = {"fusion.1", "op_sparse"};
+  sparse_merge.sparse_entry_group_ids.Append(0, 7);
+  sparse_merge.sparse_entry_args[1] = {{"custom", "v"}};
+  sparse_merge.entry_hlo_module_indices = {0, 0};
+  EXPECT_EQ(sparse_merge.GetEntryArgs(1).at("custom"), "v");
+  sparse_merge.entry_hlo_module_indices.clear();
+  sparse_merge.entry_hlo_op_indices = {0, 0};
+  EXPECT_EQ(sparse_merge.GetEntryArgs(1).at("custom"), "v");
+  sparse_merge.entry_hlo_op_indices.clear();
+  sparse_merge.non_zero_uids_by_event_index.Append(1, 55);
+  EXPECT_EQ(sparse_merge.GetEntryArgs(1).at("uid"), "55");
+  EXPECT_TRUE(sparse_merge.GetEntryArgs(10).empty());
+
+  // 3. GetEntryHloModule out-of-range mod_idx and columnar MatchesSearchQuery.
+  FlameChartTimelineData columnar;
+  columnar.groups.push_back({.name = "T0",
+                             .start_level = 0,
+                             .nesting_level = kThreadNestingLevel,
+                             .expanded = true,
+                             .level_count = 1});
+  columnar.interned_string_pool = {"", "my_op"};
+  columnar.entry_name_indices = {0, 0, 0, 0};
+  columnar.entry_levels = {0, 0, 0, 0};
+  columnar.entry_start_times = {0.0, 10.0, 20.0, 30.0};
+  columnar.entry_total_times = {5.0, 5.0, 5.0, 5.0};
+  columnar.entry_hlo_module_indices = {99, 0, 0, 1};
+  columnar.hlo_module_table = {"", "mod_alpha"};
+  columnar.entry_hlo_op_indices = {0, 0, 1, 0};
+  columnar.hlo_op_table = {"", "hlo_op_beta"};
+  columnar.sparse_entry_group_ids.Append(1, 321);
+  columnar.level_offsets = {0, 4};
+  columnar.level_event_indices = {0, 1, 2, 3};
+  EXPECT_EQ(columnar.GetEntryHloModule(0), kHloModuleDefault);
+  ColorPalette palette = ColorPalette::Default();
+  Timeline col_timeline(palette);
+  col_timeline.SetTimelineData(std::move(columnar));
+  col_timeline.SetSearchQuery("321");
+  EXPECT_EQ(col_timeline.get_search_results_count(), 1);
+  col_timeline.SetSearchQuery("hlo_op_beta");
+  EXPECT_EQ(col_timeline.get_search_results_count(), 1);
+  col_timeline.SetSearchQuery("mod_alpha");
+  EXPECT_EQ(col_timeline.get_search_results_count(), 1);
+  // Negative/oob GetEventName fallbacks.
+  EXPECT_EQ(col_timeline.GetEventName(-1), "");
+  EXPECT_EQ(col_timeline.GetEventName(99), "");
+}
+
+TEST(TimelineTest, MipPyramidZeroSpanZeroDurationAndSelectMipLevelEdgeCases) {
+  // 1. ProcessUtilizationPyramid::SelectMipLevel across empty and populated
+  // MIP levels.
+  Timeline::ProcessUtilizationPyramid empty_pyr;
+  EXPECT_EQ(empty_pyr.SelectMipLevel(100.0), -1);
+
+  Timeline::ProcessUtilizationPyramid pyr;
+  pyr.levels[0].occupied_us_bins = {1.0f};
+  pyr.levels[0].bin_width_us = 10.0;
+  pyr.levels[1].occupied_us_bins = {2.0f};
+  pyr.levels[1].bin_width_us = 40.0;
+  EXPECT_EQ(pyr.SelectMipLevel(5.0), -1);
+  EXPECT_EQ(pyr.SelectMipLevel(10.0), 0);
+  EXPECT_EQ(pyr.SelectMipLevel(50.0), 1);
+
+  ColorPalette palette = ColorPalette::Default();
+  Timeline timeline(palette);
+
+  // 2. Zero-span level (all events at same timestamp with 0 duration) skips
+  // pyramid build (`span <= 0.0`).
+  auto make_level_data = [](int count, double step, double dur,
+                            bool inject_bad_indices) {
+    FlameChartTimelineData d;
+    d.groups.push_back({.name = "T0",
+                        .start_level = 0,
+                        .nesting_level = kThreadNestingLevel,
+                        .expanded = true,
+                        .level_count = 1});
+    d.interned_string_pool = {"", "ev"};
+    for (int i = 0; i < count; ++i) {
+      d.entry_name_indices.push_back(1);
+      d.entry_levels.push_back(0);
+      d.entry_start_times.push_back(10.0 + i * step);
+      d.entry_total_times.push_back(dur);
+      d.entry_self_times.push_back(dur);
+      d.entry_event_ids.push_back(i + 1);
+      d.level_event_indices.push_back(i);
+      if (inject_bad_indices && i == 10) {
+        d.level_event_indices.push_back(-1);
+        d.level_event_indices.push_back(9999);
+      }
+    }
+    d.level_offsets = {0, d.level_event_indices.size()};
+    return d;
+  };
+
+  timeline.SetTimelineData(make_level_data(/*count=*/100, /*step=*/0.0,
+                                           /*dur=*/0.0,
+                                           /*inject_bad_indices=*/false));
+  ASSERT_EQ(timeline.level_mip_pyramids_for_test().size(), 1u);
+  EXPECT_FALSE(timeline.level_mip_pyramids_for_test()[0].has_pyramid);
+
+  // 3. Zero-duration events across a positive span hit `weight_sum == 0`
+  // dominant color fallback and skip out-of-range indices.
+  timeline.SetTimelineData(make_level_data(/*count=*/300, /*step=*/1.0,
+                                           /*dur=*/0.0,
+                                           /*inject_bad_indices=*/true));
+  ASSERT_EQ(timeline.level_mip_pyramids_for_test().size(), 1u);
+  const Timeline::LevelMipPyramid& built =
+      timeline.level_mip_pyramids_for_test()[0];
+  ASSERT_TRUE(built.has_pyramid);
+  bool checked_tile = false;
+  for (int m = 0; m < Timeline::LevelMipPyramid::kNumMipLevels; ++m) {
+    if (!built.levels[m].tiles.empty()) {
+      const Timeline::LevelMipTile& tile = built.levels[m].tiles.front();
+      EXPECT_EQ(tile.blended_color,
+                timeline.get_event_color_for_test(tile.dominant_event_index));
+      checked_tile = true;
+      break;
+    }
+  }
+  EXPECT_TRUE(checked_tile);
+}
+
+TEST(IndexRunsAndSparseSelfTimesTest,
+     SupportsSparseHloRunsAndSparseSelfTimeBlocks) {
+  FlameChartTimelineData data;
+  data.interned_string_pool = {"", "parent_op", "child_op", "leaf_op"};
+  data.hlo_op_table = {"", "fusion.1", "custom_call.2"};
+  data.hlo_module_table = {"", "main_module(1)"};
+  data.entry_levels = {0, 1, 0};
+  data.entry_start_times = {100.0, 110.0, 200.0};
+  data.entry_total_times = {50.0, 20.0, 30.0};
+  data.entry_name_indices = {1, 2, 3};
+
+  // Sparse HLO runs (index 0 is ignored; adjacent equal indices coalesce).
+  data.sparse_entry_hlo_op_indices.Append(0, 1);
+  data.sparse_entry_hlo_op_indices.Append(1, 1);
+  data.sparse_entry_hlo_op_indices.Append(2, 0);  // Ignored.
+  EXPECT_EQ(data.sparse_entry_hlo_op_indices.runs().size(), 1u);
+  data.sparse_entry_hlo_module_indices.Append(0, 1);
+  data.sparse_entry_hlo_module_indices.Append(1, 1);
+  data.sparse_entry_hlo_module_indices.Append(2, 1);
+  EXPECT_EQ(data.sparse_entry_hlo_module_indices.runs().size(), 1u);
+
+  // Only entry 0 has non-leaf self-time (30.0 < 50.0).
+  data.sparse_self_times.AppendPs(0, 30'000'000ULL);
+
+  EXPECT_EQ(data.GetEntryHloOp(0), "fusion.1");
+  EXPECT_EQ(data.GetEntryHloOp(1), "fusion.1");
+  EXPECT_EQ(data.GetEntryHloOp(2), "");
+  EXPECT_EQ(data.GetEntryHloModule(0), "main_module(1)");
+  EXPECT_EQ(data.GetEntryHloModule(2), "main_module(1)");
+  EXPECT_DOUBLE_EQ(data.GetEntrySelfTime(0), 30.0);
+  EXPECT_DOUBLE_EQ(data.GetEntrySelfTime(1), 20.0);
+  EXPECT_DOUBLE_EQ(data.GetEntrySelfTime(2), 30.0);
+  EXPECT_EQ(data.GetEntryArgs(0).at(std::string(kHloModule)), "main_module(1)");
+}
+
+TEST_F(MockTimelineImGuiFixture,
+       DrawFlowsRendersSelectedEventFlowFromFlowLineRangesByFlowId) {
+  FlameChartTimelineData data;
+  data.interned_string_pool = {"", "FlowSrc", "FlowDst"};
+  data.entry_levels = {0, 0};
+  data.entry_start_times = {100.0, 400.0};
+  data.entry_total_times = {50.0, 50.0};
+  data.entry_name_indices = {1, 2};
+  data.level_offsets = {0, 2};
+  data.level_event_indices = {0, 1};
+  data.flow_ids_by_event_index[0] = 42ULL;
+  data.flow_ids_by_event_index[1] = 42ULL;
+  data.flow_lines.push_back({.source_ts = 150.0,
+                             .target_ts = 400.0,
+                             .source_level = 0,
+                             .target_level = 0,
+                             .color = IM_COL32(0, 255, 0, 255),
+                             .category = tsl::profiler::ContextType::kGeneric});
+  data.flow_line_ranges_by_flow_id[42ULL] = {.begin = 0, .end = 1};
+  data.groups = {MakeThreadGroup("T0", -1, 0, 1, true, 1, 10)};
+
+  timeline_.SetTimelineData(std::move(data));
+  timeline_.set_data_time_range({0.0, 1000.0});
+  timeline_.SetVisibleRange({0.0, 1000.0}, /*animate=*/false);
+  // Visible flow categories empty, but event 0 is selected -> flow 42 must draw
+  // via flow_line_ranges_by_flow_id.
+  timeline_.SetVisibleFlowCategories({});
+  timeline_.set_selected_event_index_for_test(0);
+
+  SimulateFrame();
+  ImGui::Render();
+  const ImDrawData* dd = ImGui::GetDrawData();
+  ASSERT_NE(dd, nullptr);
+  bool found_flow_color = false;
+  for (int n = 0; n < dd->CmdListsCount; ++n) {
+    for (int v = 0; v < dd->CmdLists[n]->VtxBuffer.Size; ++v) {
+      if (dd->CmdLists[n]->VtxBuffer[v].col == IM_COL32(0, 255, 0, 255)) {
+        found_flow_color = true;
+      }
+    }
+  }
+  EXPECT_TRUE(found_flow_color);
+}
+
+TEST(HloTrackRuleAndModuleIntervalTest,
+     ResolvesXlaOpsDefaultModuleAndHalfOpenIntervals) {
+  const ModuleInterval m_a{.start = 10.0, .end = 50.0, .module_index = 1};
+  const ModuleInterval m_b{.start = 50.0, .end = 90.0, .module_index = 2};
+  EXPECT_EQ(m_a, (ModuleInterval{10.0, 50.0, 1}));
+  EXPECT_NE(m_a, m_b);
+
+  FlameChartTimelineData data;
+  data.interned_string_pool = {"", "xla_fusion_op", "src_line_10",
+                               "src_line_20"};
+  data.hlo_op_table = {"", "interval_op_a", "interval_op_b"};
+  data.hlo_module_table = {"", "jit_train(1)", "jit_eval(2)", "fallback_mod"};
+  // Entries 0..1: Track 0 ("XLA Ops", default_module_index = 3, module
+  // intervals [10, 50)->1, [50, 90)->2).
+  // Entries 2..4: Track 1 ("Source code", op intervals [10, 50)->1, [50,
+  // 90)->2). Entry 5: outside all rules.
+  data.entry_levels = {0, 0, 1, 1, 1, 2};
+  data.entry_start_times = {10.0, 90.0, 10.0, 50.0, 90.0, 100.0};
+  data.entry_total_times = {5.0, 5.0, 5.0, 5.0, 5.0, 5.0};
+  data.entry_name_indices = {1, 1, 2, 3, 3, 2};
+
+  data.hlo_module_intervals.push_back({m_a, m_b});
+  data.hlo_op_intervals.push_back({
+      {.start = 10.0, .end = 50.0, .module_index = 1},
+      {.start = 50.0, .end = 90.0, .module_index = 2},
+  });
+  data.hlo_track_rules.push_back({
+      .begin_entry = 0,
+      .end_entry = 2,
+      .default_module_index = 3,
+      .module_intervals_index = 0,
+      .is_xla_ops = true,
+      .use_module_intervals = true,
+  });
+  data.hlo_track_rules.push_back({
+      .begin_entry = 2,
+      .end_entry = 5,
+      .default_module_index = 1,
+      .op_intervals_index = 0,
+      .use_op_intervals = true,
+  });
+
+  ASSERT_NE(data.FindHloTrackRule(0), nullptr);
+  EXPECT_EQ(data.FindHloTrackRule(5), nullptr);
+
+  // Entry 0 (ts=10.0 in [10, 50)): XLA Ops derives op from interned_string_pool
+  // (GetEntryHloOpTableIndex == 0, GetEntryHloOpIndex == 1) and module from
+  // interval m_a.
+  EXPECT_EQ(data.GetEntryHloOpTableIndex(0), 0u);
+  EXPECT_EQ(data.GetEntryHloOpIndex(0), 1u);
+  EXPECT_EQ(data.GetEntryHloOp(0), "xla_fusion_op");
+  EXPECT_EQ(data.GetEntryHloModuleIndex(0), 1u);
+  EXPECT_EQ(data.GetEntryHloModule(0), "jit_train(1)");
+
+  // Entry 1 (ts=90.0 == m_b.end, half-open miss): falls back to
+  // default_module_index (3 -> "fallback_mod").
+  EXPECT_EQ(data.GetEntryHloModuleIndex(1), 3u);
+  EXPECT_EQ(data.GetEntryHloModule(1), "fallback_mod");
+
+  // Entries 2..4: half-open op interval boundaries [10, 50) and [50, 90).
+  EXPECT_EQ(data.GetEntryHloOpIndex(2), 1u);
+  EXPECT_EQ(data.GetEntryHloOp(2), "interval_op_a");
+  EXPECT_EQ(data.GetEntryHloOpIndex(3), 2u);
+  EXPECT_EQ(data.GetEntryHloOp(3), "interval_op_b");
+  EXPECT_EQ(data.GetEntryHloOpIndex(4), 0u);
+  EXPECT_EQ(data.GetEntryHloOp(4), "");
+  EXPECT_EQ(data.GetEntryHloOpIndex(5), 0u);
+  EXPECT_EQ(data.GetEntryHloModuleIndex(5), 0u);
+}
+
+TEST_F(MockTimelineImGuiFixture,
+       BuildFallbackMapPicksLowestIndexAcrossDuplicateBuckets) {
+  auto make_multi_track_data = [](bool swapped_indices) {
+    FlameChartTimelineData d;
+    d.interned_string_pool = {"", "DupKernel", "OtherKernel", "UnmatchedOp"};
+    // Track 0 (pid=1, tid=10, level=0): Unmatched track (skipped via CSR).
+    // Track 1 (pid=2, tid=20, levels 1..2): Contains two "DupKernel" events
+    // with different (ts, dur) and one "OtherKernel" event.
+    if (!swapped_indices) {
+      // Entry 0: Track 0, UnmatchedOp [10, 5]
+      // Entry 1: Track 1, DupKernel [100, 20] (first candidate)
+      // Entry 2: Track 1, DupKernel [300, 45] (second candidate)
+      // Entry 3: Track 1, OtherKernel [500, 15]
+      d.entry_levels = {0, 1, 2, 1};
+      d.entry_start_times = {10.0, 100.0, 300.0, 500.0};
+      d.entry_total_times = {5.0, 20.0, 45.0, 15.0};
+      d.entry_name_indices = {3, 1, 1, 2};
+      d.level_offsets = {0, 1, 3, 4};
+      d.level_event_indices = {0, 1, 3, 2};
+    } else {
+      // Reloaded layout where entry indices shifted and level 2 has lower
+      // event index than level 1 to exercise ascending-index bucket sorting:
+      // Entry 0: Track 0, UnmatchedOp [10, 5]
+      // Entry 1: Track 1 (level 2), DupKernel [100, 20]
+      // Entry 2: Track 1 (level 1), OtherKernel [500, 15]
+      // Entry 3: Track 1 (level 1), DupKernel [300, 45]
+      // Entry 4: Track 1 (level 2), DupKernel [300, 45] (duplicate timestamp;
+      // ascending bucket order picks lowest event index = 3).
+      d.entry_levels = {0, 2, 1, 1, 2};
+      d.entry_start_times = {10.0, 100.0, 500.0, 300.0, 300.0};
+      d.entry_total_times = {5.0, 20.0, 15.0, 45.0, 45.0};
+      d.entry_name_indices = {3, 1, 2, 1, 1};
+      d.level_offsets = {0, 1, 3, 5};
+      d.level_event_indices = {0, 2, 3, 1, 4};
+    }
+    d.groups = {
+        MakeThreadGroup("T_Unmatched", -1, 0, 1, true, 1, 10),
+        MakeThreadGroup("T_Target", -1, 1, 2, true, 2, 20),
+    };
+    return d;
+  };
+
+  // Call site 1: SetTimelineData with active selection (no UIDs, duplicate
+  // (pid, tid, name) bucket where second candidate [300, 45] is selected).
+  timeline_.SetTimelineData(make_multi_track_data(/*swapped_indices=*/false));
+  timeline_.set_selected_event_index_for_test(2);  // DupKernel [300, 45]
+
+  // Also seed backend search results before reload to exercise Call site 2
+  // (SetTimelineData remapping active search_results_ via BuildFallbackMap).
+  timeline_.SetSearchQuery("BackendSeededQuery");
+  ParsedTraceEvents backend_results;
+  backend_results.flame_events = {
+      TraceEvent{.ph = Phase::kComplete,
+                 .event_id = 90001,
+                 .pid = 2,
+                 .tid = 20,
+                 .name = "DupKernel",
+                 .ts = 300.0,
+                 .dur = 45.0},
+      TraceEvent{.ph = Phase::kComplete,
+                 .event_id = 90002,
+                 .pid = 2,
+                 .tid = 20,
+                 .name = "OtherKernel",
+                 .ts = 500.0,
+                 .dur = 15.0},
+  };
+  // Call site 3: SetSearchResults with backend results on initial data.
+  timeline_.SetSearchResults(backend_results);
+  ASSERT_EQ(timeline_.get_search_results_count(), 2);
+  EXPECT_TRUE(timeline_.get_matching_event_indices_for_test().contains(2));
+  EXPECT_TRUE(timeline_.get_matching_event_indices_for_test().contains(3));
+
+  // Reload with shifted indices (exercises Call site 1 + Call site 2).
+  timeline_.SetTimelineData(make_multi_track_data(/*swapped_indices=*/true));
+
+  // Call site 1 verification: DupKernel [300, 45] has candidates at indices
+  // 3 and 4; ascending bucket sort must pick lowest index = 3.
+  EXPECT_EQ(timeline_.selected_event_index(), 3);
+
+  // Call site 2 verification: SetSearchResults sorted OtherKernel (level 1)
+  // before DupKernel (level 2), so remapped[0].loaded_index == 2 and
+  // remapped[1].loaded_index == 3.
+  const std::vector<Timeline::SearchResult>& remapped =
+      timeline_.get_search_results_for_test();
+  ASSERT_EQ(remapped.size(), 2u);
+  EXPECT_EQ(remapped[0].loaded_index, 2);
+  EXPECT_EQ(remapped[1].loaded_index, 3);
+  EXPECT_TRUE(timeline_.get_matching_event_indices_for_test().contains(3));
+  EXPECT_TRUE(timeline_.get_matching_event_indices_for_test().contains(2));
+}
+
+TEST(HloTrackRuleTest, ModuleIntervalAndRuleLookupEdgeCases) {
+  const ModuleInterval base{.start = 10.0, .end = 20.0, .module_index = 1};
+  EXPECT_EQ(base, (ModuleInterval{10.0, 20.0, 1}));
+  EXPECT_NE(base, (ModuleInterval{11.0, 20.0, 1}));
+  EXPECT_NE(base, (ModuleInterval{10.0, 21.0, 1}));
+  EXPECT_NE(base, (ModuleInterval{10.0, 20.0, 2}));
+
+  FlameChartTimelineData data;
+  data.interned_string_pool = {"", "xla_op"};
+  data.hlo_op_table = {"", "op1"};
+  data.hlo_module_table = {"", "mod1"};
+  data.hlo_op_intervals = {{{.start = 10.0, .end = 20.0, .module_index = 1}}};
+  data.hlo_module_intervals = {
+      {{.start = 10.0, .end = 20.0, .module_index = 1}}};
+  data.entry_start_times = {5.0, 20.0, 15.0, 15.0};
+  data.entry_name_indices = {99u, 1u, 1u, 1u};
+  // Rule 0: valid interval indices, covers entries 0..1 (ts=5 < start, ts=20 ==
+  // end), also is_xla_ops so entry 0 hits name_idx OOB and entry 1 hits valid.
+  // Rule 1: OOB op_intervals_index and module_intervals_index, covers entry 2.
+  // Rule 2: covers entry 4 which is >= entry_start_times.size() and
+  // >= entry_name_indices.size().
+  data.hlo_track_rules = {
+      {.begin_entry = 0,
+       .end_entry = 2,
+       .module_intervals_index = 0,
+       .op_intervals_index = 0,
+       .is_xla_ops = true,
+       .use_module_intervals = true,
+       .use_op_intervals = true},
+      {.begin_entry = 2,
+       .end_entry = 3,
+       .default_module_index = 1,
+       .module_intervals_index = 99,
+       .op_intervals_index = 99,
+       .is_xla_ops = false,
+       .use_module_intervals = true,
+       .use_op_intervals = true},
+      {.begin_entry = 4,
+       .end_entry = 5,
+       .module_intervals_index = 0,
+       .op_intervals_index = 0,
+       .is_xla_ops = true,
+       .use_module_intervals = true,
+       .use_op_intervals = true},
+  };
+
+  // Entry 0: ts=5.0 < interval.start, falls back to is_xla_ops with OOB name.
+  EXPECT_EQ(data.GetEntryHloOpTableIndex(0), 0u);
+  EXPECT_EQ(data.GetEntryHloOpIndex(0), 99u);
+  EXPECT_EQ(data.GetEntryHloOp(0), "");
+  EXPECT_EQ(data.GetEntryHloModuleIndex(0), 0u);
+  // Entry 1: ts=20.0 == interval.end (past end), falls back to is_xla_ops.
+  EXPECT_EQ(data.GetEntryHloOpTableIndex(1), 0u);
+  EXPECT_EQ(data.GetEntryHloOp(1), "xla_op");
+  EXPECT_EQ(data.GetEntryHloModuleIndex(1), 0u);
+  // Entry 2: OOB op/module interval index, falls back to default_module_index.
+  EXPECT_EQ(data.GetEntryHloOpTableIndex(2), 0u);
+  EXPECT_EQ(data.GetEntryHloOpIndex(2), 0u);
+  EXPECT_EQ(data.GetEntryHloOp(2), "");
+  EXPECT_EQ(data.GetEntryHloModuleIndex(2), 1u);
+  // Entry 3: no matching rule (FindHloTrackRule == nullptr).
+  EXPECT_EQ(data.GetEntryHloOpTableIndex(3), 0u);
+  EXPECT_EQ(data.GetEntryHloOpIndex(3), 0u);
+  EXPECT_EQ(data.GetEntryHloOp(3), "");
+  EXPECT_EQ(data.GetEntryHloModuleIndex(3), 0u);
+  // Entry 4: rule matches but index >= entry_start_times/entry_name_indices.
+  EXPECT_EQ(data.GetEntryHloOpTableIndex(4), 0u);
+  EXPECT_EQ(data.GetEntryHloOpIndex(4), 0u);
+  EXPECT_EQ(data.GetEntryHloOp(4), "");
+  EXPECT_EQ(data.GetEntryHloModuleIndex(4), 0u);
+
+  // Dense entry_hlo_op_indices with 0 value must not fall back to is_xla_ops.
+  data.entry_hlo_op_indices = {0u};
+  EXPECT_EQ(data.GetEntryHloOpIndex(0), 0u);
+  EXPECT_EQ(data.GetEntryHloOp(0), "");
+}
+
+TEST(TimelineTest, AdaptiveNameIdsWideNames70000) {
+  FlameChartTimelineData data;
+  data.interned_string_pool.resize(75000);
+  for (size_t i = 0; i < 75000; ++i) {
+    data.interned_string_pool[i] = absl::StrCat("op_", i);
+  }
+
+  // Group 0: local names <= 65535, wide_name_ids = false
+  Group narrow_group =
+      MakeThreadGroup("NarrowThread", 0, /*start_level=*/0, /*level_count=*/1,
+                      /*expanded=*/true, /*pid=*/1, /*tid=*/10);
+  narrow_group.wide_name_ids = false;
+  narrow_group.name_offset = 0;
+  narrow_group.local_name_ids = {10, 20, 30};
+
+  // Group 1: wide names > 65535, wide_name_ids = true
+  Group wide_group =
+      MakeThreadGroup("WideThread", 0, /*start_level=*/1, /*level_count=*/1,
+                      /*expanded=*/true, /*pid=*/1, /*tid=*/11);
+  wide_group.wide_name_ids = true;
+  wide_group.name_offset = 0;  // offset in compact_name_u32_
+
+  data.groups = {narrow_group, wide_group};
+  data.level_offsets = {0, 3, 3 + 70000};
+
+  // Group 0 events (indices 0..2)
+  data.compact_name_u16_ = {0, 1, 2};  // local indices map via local_name_ids
+
+  // Group 1 events (indices 3..70002)
+  data.compact_name_u32_.resize(70000);
+  for (size_t i = 0; i < 70000; ++i) {
+    data.compact_name_u32_[i] = static_cast<uint32_t>(i + 100);
+  }
+
+  // Verify EntryNameId for narrow group
+  EXPECT_EQ(data.EntryNameId(0), 10u);
+  EXPECT_EQ(data.EntryNameId(1), 20u);
+  EXPECT_EQ(data.EntryNameId(2), 30u);
+
+  // Verify EntryNameId for wide group at key points
+  EXPECT_EQ(data.EntryNameId(3), 100u);
+  EXPECT_EQ(data.EntryNameId(1003), 1100u);
+  EXPECT_EQ(data.EntryNameId(69999 + 3), 70099u);
+}
+
+TEST_F(RealTimelineImGuiFixture,
+       EmptyEntryLevelsAndLevelEventIndicesOperation) {
+  FlameChartTimelineData data;
+  data.interned_string_pool = {"", "OpA", "OpB"};
+  Group g0 = MakeThreadGroup("Thread0", 0, /*start_level=*/0, /*level_count=*/1,
+                             /*expanded=*/true, /*pid=*/1, /*tid=*/10);
+  Group g1 = MakeThreadGroup("Thread1", 0, /*start_level=*/1, /*level_count=*/1,
+                             /*expanded=*/true, /*pid=*/1, /*tid=*/11);
+  data.groups = {g0, g1};
+  data.level_offsets = {0, 5, 10};
+
+  // 10 events across 2 levels (5 events each)
+  data.time_origin_ps = 0;
+  for (int i = 0; i < 10; ++i) {
+    data.packed_start_ps_.PushBack(static_cast<uint64_t>(i * 10) * 1000000ULL);
+    data.packed_total_ps_.PushBack(8000000ULL);
+    data.entry_start_times.push_back(static_cast<double>(i * 10));
+    data.entry_total_times.push_back(8.0);
+    data.entry_name_indices.push_back((i % 2 == 0) ? 1u : 2u);
+    data.entry_event_ids.push_back(static_cast<uint64_t>(i + 1000));
+  }
+
+  // Crucial check: entry_levels and level_event_indices are completely empty!
+  data.entry_levels.clear();
+  data.level_event_indices.clear();
+  EXPECT_TRUE(data.entry_levels.empty());
+  EXPECT_TRUE(data.level_event_indices.empty());
+  EXPECT_TRUE(data.HasContiguousLevelOrder());
+  EXPECT_EQ(data.total_events(), 10u);
+
+  for (size_t i = 0; i < 5; ++i) {
+    EXPECT_EQ(data.EntryLevel(i), 0u);
+  }
+  for (size_t i = 5; i < 10; ++i) {
+    EXPECT_EQ(data.EntryLevel(i), 1u);
+  }
+  EXPECT_EQ(data.LevelEventCount(0), 5u);
+  EXPECT_EQ(data.LevelEventCount(1), 5u);
+  EXPECT_EQ(data.LevelEventRange(0), (std::pair<size_t, size_t>{0, 5}));
+  EXPECT_EQ(data.LevelEventRange(1), (std::pair<size_t, size_t>{5, 10}));
+
+  // Verify SetTimelineData accepts data with empty entry_levels and
+  // level_event_indices
+  timeline_.SetTimelineData(std::move(data));
+  EXPECT_TRUE(timeline_.timeline_data().entry_levels.empty());
+  EXPECT_TRUE(timeline_.timeline_data().level_event_indices.empty());
+
+  // Verify SetSearchResults operates cleanly without entry_levels
+  timeline_.SetSearchQuery("opa");
+  ParsedTraceEvents search_results;
+  TraceEvent ev;
+  ev.ph = Phase::kComplete;
+  ev.event_id = 1000;
+  ev.name = "OpA";
+  ev.ts = 0.0;
+  ev.dur = 8.0;
+  search_results.flame_events.push_back(ev);
+  timeline_.SetSearchResults(search_results);
+  EXPECT_EQ(timeline_.get_search_results_count(), 1);
+  EXPECT_TRUE(timeline_.get_matching_event_indices_for_test().contains(0));
+}
+
+TEST_F(RealTimelineImGuiFixture,
+       DrawSelectedEventCurtainReadsPackedLevelMajorEventStore) {
+  FlameChartTimelineData data;
+  data.interned_string_pool = {"", "packed_selected_op"};
+  data.groups.push_back(
+      MakeProcessGroup("Process 0", 0, 1, /*expanded=*/true, 1));
+  data.groups.push_back(
+      MakeThreadGroup("Thread 0", 0, 0, 1, /*expanded=*/true, 1, 10));
+  data.groups[0].child_indices = {1};
+  data.groups[0].has_children = true;
+  data.level_offsets = {0, 1};
+  data.packed_start_ps_.PushBack(100000000ULL);  // 100.0 us
+  data.packed_total_ps_.PushBack(250000000ULL);  // 250.0 us
+  data.compact_name_u16_.push_back(1);
+  ASSERT_TRUE(data.entry_start_times.empty());
+  ASSERT_TRUE(data.entry_total_times.empty());
+
+  timeline_.set_data_time_range({0.0, 1000.0});
+  timeline_.SetVisibleRange({0.0, 1000.0});
+  timeline_.SetTimelineData(std::move(data));
+
+  ImGui::NewFrame();
+  timeline_.Draw();
+  ImGui::Render();
+  const int vtx_unselected = ImGui::GetDrawData()->TotalVtxCount;
+
+  timeline_.set_selected_event_index_for_test(0);
+  ASSERT_EQ(timeline_.selected_event_index(), 0);
+  ImGui::NewFrame();
+  timeline_.Draw();
+  ImGui::Render();
+  const int vtx_selected = ImGui::GetDrawData()->TotalVtxCount;
+  EXPECT_GT(vtx_selected, vtx_unselected);
+}
+
+TEST(TimelineTest, ScheduleSyncLongNamesOverWasmSsoThresholdPreserveDetails) {
+  ColorPalette palette = ColorPalette::Default();
+  Timeline timeline(palette);
+  timeline.set_event_tooltip_enabled(false);
+
+  FlameChartTimelineData data;
+  data.groups.push_back({.type = Group::Type::kFlame,
+                         .name = "Regions",
+                         .start_level = 0,
+                         .nesting_level = 1,
+                         .expanded = true,
+                         .level_count = 2});
+  data.groups.push_back({.type = Group::Type::kFlame,
+                         .name = "MXU_Execution_Pipeline_LongName",
+                         .start_level = 2,
+                         .nesting_level = 1,
+                         .expanded = true,
+                         .level_count = 1});
+  data.groups.push_back({.type = Group::Type::kFlame,
+                         .name = "VPU_Execution_Pipeline_LongName",
+                         .start_level = 3,
+                         .nesting_level = 1,
+                         .expanded = true,
+                         .level_count = 1});
+  data.groups.push_back({.type = Group::Type::kFlame,
+                         .name = "Named Scope",
+                         .start_level = 4,
+                         .nesting_level = 1,
+                         .expanded = true,
+                         .level_count = 1});
+  data.groups.push_back({.type = Group::Type::kFlame,
+                         .name = "Pallas Primitives",
+                         .start_level = 5,
+                         .nesting_level = 1,
+                         .expanded = true,
+                         .level_count = 1});
+
+  // All names exceed both 10-byte wasm32 libc++ SSO and 22-byte x86_64 SSO.
+  const std::string kLongRegion =
+      "transformer_decoder_layer_0_attention_block_region";
+  const std::string kLongChildRegion =
+      "flash_attention_qk_matmul_inner_loop_body_region";
+  const std::string kLongMxuInstr =
+      "mxu_bf16_convolution_and_accumulate_instruction_v2";
+  const std::string kLongVpuInstr =
+      "vpu_fp32_softmax_reduction_and_normalize_instruction";
+  const std::string kLongNamedScope =
+      "model/decoder/layer_0/self_attention/qkv_projection_scope";
+  const std::string kLongPallas =
+      "pallas_mosaic_fused_flash_attention_forward_kernel_v4";
+
+  data.interned_string_pool = {"",
+                               kLongRegion,
+                               kLongChildRegion,
+                               kLongMxuInstr,
+                               kLongVpuInstr,
+                               kLongNamedScope,
+                               kLongPallas};
+  data.entry_name_indices = {1, 2, 3, 3, 4, 5, 6};
+  data.entry_levels = {0, 1, 2, 2, 3, 4, 5};
+  data.entry_start_times = {0.0, 10.0, 10.0, 14.0, 10.0, 10.0, 10.0};
+  data.entry_total_times = {100.0, 40.0, 2.0, 2.0, 2.0, 40.0, 40.0};
+  data.level_offsets = {0, 1, 2, 4, 5, 6, 7};
+  data.level_event_indices = {0, 1, 2, 3, 4, 5, 6};
+
+  std::vector<EventData> minimap_updates;
+  EventData selected_detail;
+  EventData multi_detail;
+  timeline.set_event_callback(
+      [&](absl::string_view type, const EventData& detail) {
+        if (type == kMinimapUpdated) {
+          minimap_updates.push_back(detail);
+        } else if (type == kEventSelected) {
+          selected_detail = detail;
+        } else if (type == kEventsSelected) {
+          multi_detail = detail;
+        }
+      });
+
+  timeline.SetTimelineData(std::move(data));
+  timeline.set_data_time_range({0.0, 100.0});
+  timeline.SetVisibleRange({0.0, 100.0});
+
+  ASSERT_FALSE(minimap_updates.empty());
+  const EventData& summary = minimap_updates.front();
+  const auto& bins =
+      std::any_cast<const std::vector<EventData>&>(summary.at("bins"));
+  ASSERT_EQ(bins.size(), 160u);
+  ASSERT_TRUE(bins[16].contains("region"));
+  EXPECT_EQ(std::any_cast<std::string>(bins[16].at("region")),
+            kLongChildRegion);
+  ASSERT_TRUE(bins[16].contains("namedScope"));
+  EXPECT_EQ(std::any_cast<std::string>(bins[16].at("namedScope")),
+            kLongNamedScope);
+  ASSERT_TRUE(bins[16].contains("pallasPrimitive"));
+  EXPECT_EQ(std::any_cast<std::string>(bins[16].at("pallasPrimitive")),
+            kLongPallas);
+
+  timeline.RevealEvent(0);
+  ASSERT_TRUE(selected_detail.contains("topInstructions"));
+  const auto& top_instructions = std::any_cast<const std::vector<EventData>&>(
+      selected_detail.at("topInstructions"));
+  ASSERT_EQ(top_instructions.size(), 2u);
+  EXPECT_EQ(std::any_cast<std::string>(top_instructions[0].at("name")),
+            kLongMxuInstr);
+  EXPECT_EQ(std::any_cast<int>(top_instructions[0].at("count")), 2);
+
+  EntryBitset& sel_indices = timeline.selected_event_indices_for_test();
+  sel_indices.clear();
+  sel_indices.ResizeZeroed(7);
+  sel_indices.insert(2);
+  sel_indices.insert(3);
+  sel_indices.insert(4);
+  timeline.CalculateAndEmitMetrics_for_test();
+  ASSERT_TRUE(multi_detail.contains("topInstructions"));
+  const auto& multi_top = std::any_cast<const std::vector<EventData>&>(
+      multi_detail.at("topInstructions"));
+  ASSERT_EQ(multi_top.size(), 2u);
+  EXPECT_EQ(std::any_cast<std::string>(multi_top[0].at("name")), kLongMxuInstr);
+  EXPECT_EQ(std::any_cast<int>(multi_top[0].at("count")), 2);
+}
+
+TEST_F(MockTimelineImGuiFixture,
+       DrawFlowsHandlesLargeNumericFlowIdFallbackWithoutEventIdMap) {
+  constexpr uint64_t kLargeFlowId = 123456789012345ULL;
+  constexpr ImU32 kFallbackFlowColor = IM_COL32(255, 128, 0, 255);
+
+  FlameChartTimelineData data;
+  data.interned_string_pool = {"", "FlowSrc", "FlowDst"};
+  data.entry_levels = {0, 0};
+  data.entry_start_times = {100.0, 400.0};
+  data.entry_total_times = {50.0, 50.0};
+  data.entry_name_indices = {1, 2};
+  data.level_offsets = {0, 2};
+  data.level_event_indices = {0, 1};
+  // Leave entry_event_ids and flow_ids_by_event_id empty and populate
+  // string-keyed flow_lines_by_flow_id with a 15-digit uint64_t ID.
+  const FlowLine flow_line{.source_ts = 150.0,
+                           .target_ts = 400.0,
+                           .source_level = 0,
+                           .target_level = 0,
+                           .color = kFallbackFlowColor,
+                           .category = tsl::profiler::ContextType::kGeneric};
+  data.flow_lines.push_back(flow_line);
+  data.flow_ids_by_event_index[0] = kLargeFlowId;
+  data.flow_lines_by_flow_id["123456789012345"].push_back(flow_line);
+  data.groups = {MakeThreadGroup("T0", -1, 0, 1, true, 1, 10)};
+
+  timeline_.SetTimelineData(std::move(data));
+  timeline_.set_data_time_range({0.0, 1000.0});
+  timeline_.SetVisibleRange({0.0, 1000.0}, /*animate=*/false);
+  timeline_.SetVisibleFlowCategories({});
+  timeline_.set_selected_event_index_for_test(0);
+
+  SimulateFrame();
+  ImGui::Render();
+  const ImDrawData* dd = ImGui::GetDrawData();
+  ASSERT_NE(dd, nullptr);
+  bool found_flow_color = false;
+  for (int n = 0; n < dd->CmdListsCount; ++n) {
+    for (int v = 0; v < dd->CmdLists[n]->VtxBuffer.Size; ++v) {
+      if (dd->CmdLists[n]->VtxBuffer[v].col == kFallbackFlowColor) {
+        found_flow_color = true;
+      }
+    }
+  }
+  EXPECT_TRUE(found_flow_color);
+}
+
+TEST_F(RealTimelineImGuiFixture,
+       CreateBaseEventDataEmitsInboundAndOutboundFlowsForPackedTraces) {
+  FlameChartTimelineData data;
+  data.interned_string_pool = {"", "producer_op", "consumer_op",
+                               "fallback_target"};
+  data.groups = {MakeThreadGroup("T0", -1, 0, 1, /*expanded=*/true, 1, 10)};
+  data.level_offsets = {0, 3};
+  data.packed_start_ps_.PushBack(100'000'000ULL);  // 100 us
+  data.packed_total_ps_.PushBack(20'000'000ULL);   // 20 us
+  data.compact_name_u16_.push_back(1);
+  data.packed_start_ps_.PushBack(200'000'000ULL);  // 200 us
+  data.packed_total_ps_.PushBack(20'000'000ULL);   // 20 us
+  data.compact_name_u16_.push_back(2);
+  data.packed_start_ps_.PushBack(300'000'000ULL);  // 300 us
+  data.packed_total_ps_.PushBack(20'000'000ULL);   // 20 us
+  data.compact_name_u16_.push_back(3);
+  data.groups[0].local_name_ids = {0, 1, 2, 3};
+  ASSERT_TRUE(data.entry_event_ids.empty());
+
+  // Packed slice lookup via flow_line_ranges_by_flow_id (events 0 -> 1).
+  const FlowLine primary_flow{.source_ts = 100.0,
+                              .target_ts = 200.0,
+                              .source_level = 0,
+                              .target_level = 0};
+  data.flow_lines.push_back(primary_flow);
+  data.flow_ids_by_event_index[0] = 42ULL;
+  data.flow_ids_by_event_index[1] = 42ULL;
+  data.flow_line_ranges_by_flow_id[42ULL] = {.begin = 0, .end = 1};
+
+  // Fallback string-map lookup via std::to_chars (events 1 -> 2).
+  const FlowLine fallback_flow{.source_ts = 200.0,
+                               .target_ts = 300.0,
+                               .source_level = 0,
+                               .target_level = 0};
+  data.flow_lines.push_back(fallback_flow);
+  data.flow_ids_by_event_index[2] = 9876543210ULL;
+  data.flow_lines_by_flow_id["9876543210"].push_back(fallback_flow);
+
+  EventData emitted;
+  timeline_.set_event_callback(
+      [&](absl::string_view type, const EventData& detail) {
+        if (type == kEventSelected) emitted = detail;
+      });
+  timeline_.SetTimelineData(std::move(data));
+
+  // Selecting event 0 emits outbound flow to event 1.
+  emitted.clear();
+  timeline_.RevealEvent(0);
+  ASSERT_TRUE(emitted.contains(kEventSelectedOutboundFlows));
+  const auto& outbound = std::any_cast<const std::vector<EventData>&>(
+      emitted.at(kEventSelectedOutboundFlows));
+  ASSERT_EQ(outbound.size(), 1u);
+  EXPECT_EQ(std::any_cast<std::string>(outbound[0].at(kEventSelectedName)),
+            "consumer_op");
+
+  // Selecting event 1 emits inbound flow from event 0.
+  emitted.clear();
+  timeline_.RevealEvent(1);
+  ASSERT_TRUE(emitted.contains(kEventSelectedInboundFlows));
+  const auto& inbound = std::any_cast<const std::vector<EventData>&>(
+      emitted.at(kEventSelectedInboundFlows));
+  ASSERT_EQ(inbound.size(), 1u);
+  EXPECT_EQ(std::any_cast<std::string>(inbound[0].at(kEventSelectedName)),
+            "producer_op");
+
+  // Selecting event 2 hits std::to_chars fallback into flow_lines_by_flow_id.
+  emitted.clear();
+  timeline_.RevealEvent(2);
+  ASSERT_TRUE(emitted.contains(kEventSelectedInboundFlows));
+  const auto& fb_inbound = std::any_cast<const std::vector<EventData>&>(
+      emitted.at(kEventSelectedInboundFlows));
+  ASSERT_EQ(fb_inbound.size(), 1u);
+  EXPECT_EQ(std::any_cast<std::string>(fb_inbound[0].at(kEventSelectedName)),
+            "consumer_op");
+}
+
+TEST(TimelineTest,
+     PopulateMultiSelectionScheduleDetailsWorksWithoutEntryLevels) {
+  ColorPalette palette = ColorPalette::Default();
+  Timeline timeline(palette);
+  timeline.set_event_tooltip_enabled(false);
+
+  FlameChartTimelineData data;
+  data.interned_string_pool = {"", "vadd.f32", "vmul.f32"};
+  data.groups = {MakeThreadGroup("VALU", -1, 0, 1, /*expanded=*/true, 1, 10)};
+  // Unpacked contiguous-level layout with entry_levels explicitly empty (as
+  // produced by CompactTimelineDataToMipOverview on unpacked traces).
+  data.entry_start_times = {1.0, 5.0};
+  data.entry_total_times = {2.0, 3.0};
+  data.entry_name_indices = {1u, 2u};
+  data.level_offsets = {0, 2};
+  ASSERT_TRUE(data.entry_levels.empty());
+  ASSERT_TRUE(data.HasContiguousLevelOrder());
+
+  EventData multi_detail;
+  timeline.set_event_callback(
+      [&](absl::string_view type, const EventData& detail) {
+        if (type == kEventsSelected) multi_detail = detail;
+      });
+  timeline.SetTimelineData(std::move(data));
+
+  EntryBitset& sel = timeline.selected_event_indices_for_test();
+  sel.clear();
+  sel.ResizeZeroed(2);
+  sel.insert(0);
+  sel.insert(1);
+  timeline.CalculateAndEmitMetrics_for_test();
+
+  ASSERT_TRUE(multi_detail.contains("totalInstructions"));
+  EXPECT_EQ(std::any_cast<int>(multi_detail.at("totalInstructions")), 2);
+  ASSERT_TRUE(multi_detail.contains("selectedEvents"));
+  const auto& sel_events = std::any_cast<const std::vector<EventData>&>(
+      multi_detail.at("selectedEvents"));
+  ASSERT_EQ(sel_events.size(), 2u);
+  EXPECT_EQ(std::any_cast<std::string>(sel_events[0].at(kEventSelectedName)),
+            "vadd.f32");
+  EXPECT_EQ(std::any_cast<std::string>(sel_events[1].at(kEventSelectedName)),
+            "vmul.f32");
+}
+
+TEST(TimelineTest, GetEntryArgsPreservesExplicitSparseHloMetadataOnPacked) {
+  FlameChartTimelineData data;
+  data.interned_string_pool = {"", "packed_op"};
+  data.hlo_module_table = {"", "table_mod(123)"};
+  data.hlo_op_table = {"", "table_op"};
+  data.groups = {MakeThreadGroup("T0", -1, 0, 1, /*expanded=*/true, 1, 10)};
+  data.groups[0].local_name_ids = {0, 1};
+  data.level_offsets = {0, 2};
+  data.packed_start_ps_.PushBack(10'000'000ULL);
+  data.packed_total_ps_.PushBack(5'000'000ULL);
+  data.compact_name_u16_.push_back(1);
+  data.packed_start_ps_.PushBack(20'000'000ULL);
+  data.packed_total_ps_.PushBack(5'000'000ULL);
+  data.compact_name_u16_.push_back(1);
+  data.sparse_entry_hlo_op_indices.Append(0, 1);
+  data.sparse_entry_hlo_module_indices.Append(1, 1);
+  data.sparse_entry_args[0] = {
+      {std::string(kHloModule), "explicit_mod"},
+      {std::string(kHloOp), "explicit_op"},
+  };
+  data.sparse_entry_args[1] = {
+      {std::string(kHloModule), "raw_mod"},
+  };
+
+  // Event 0 has hlo_module_idx == 0: explicit sparse_entry_args["hlo_module"]
+  // and ["hlo_op"] must not be clobbered by "(default)" or table fallback.
+  const absl::flat_hash_map<std::string, std::string> args0 =
+      data.GetEntryArgs(0);
+  EXPECT_EQ(args0.at(std::string(kHloModule)), "explicit_mod");
+  EXPECT_EQ(args0.at(std::string(kHloOp)), "explicit_op");
+  EXPECT_TRUE(data.HasEntryHloOp(0));
+
+  // Event 1 has explicit non-zero hlo_module_idx: decorated hlo_module_table
+  // entry takes precedence over raw undecorated sparse arg.
+  const absl::flat_hash_map<std::string, std::string> args1 =
+      data.GetEntryArgs(1);
+  EXPECT_EQ(args1.at(std::string(kHloModule)), "table_mod(123)");
+}
+
+TEST_F(RealTimelineImGuiFixture,
+       FindEventAtLevelAndTimeReturnsMinusOneOnEmptyLevel) {
+  // 1. FindEventAtLevelAndTime returns -1 on an empty level when
+  // level_event_indices is populated for another level (no O(N) scan).
+  FlameChartTimelineData data;
+  data.entry_names = {"ev_lvl1"};
+  data.entry_levels = {1};
+  data.entry_start_times = {10.0};
+  data.entry_total_times = {20.0};
+  data.level_offsets = {0, 0, 1};  // Level 0 empty, level 1 has event 0.
+  data.level_event_indices = {0};
+  data.groups = {MakeThreadGroup("T0", -1, 0, 2, /*expanded=*/true, 1, 10)};
+  data.ShrinkToFit();
+  timeline_.SetTimelineData(std::move(data));
+  EXPECT_EQ(
+      timeline_.timeline_data().FindEventIndexAt(/*level=*/0, /*ts=*/15.0), -1);
+  EXPECT_EQ(
+      timeline_.timeline_data().FindEventIndexAt(/*level=*/1, /*ts=*/15.0), 0);
+}
+
+TEST_F(RealTimelineImGuiFixture,
+       DrawFlowsSuppressesCategoryFlowsWhenSelectingFlowlessPackedEvent) {
+  FlameChartTimelineData data;
+  data.interned_string_pool = {"", "flowless_op", "other_op"};
+  data.groups = {MakeThreadGroup("T0", -1, 0, 1, /*expanded=*/true, 1, 10)};
+  data.groups[0].local_name_ids = {0, 1, 2};
+  data.level_offsets = {0, 2};
+  data.packed_start_ps_.PushBack(100'000'000ULL);
+  data.packed_total_ps_.PushBack(50'000'000ULL);
+  data.compact_name_u16_.push_back(1);
+  data.packed_start_ps_.PushBack(300'000'000ULL);
+  data.packed_total_ps_.PushBack(50'000'000ULL);
+  data.compact_name_u16_.push_back(2);
+  ASSERT_TRUE(data.entry_event_ids.empty());
+
+  constexpr ImU32 kBackgroundFlowColor = IM_COL32(12, 234, 56, 255);
+  data.flow_lines.push_back(
+      FlowLine{.source_ts = 100.0,
+               .target_ts = 300.0,
+               .source_level = 0,
+               .target_level = 0,
+               .color = kBackgroundFlowColor,
+               .category = tsl::profiler::ContextType::kGeneric});
+
+  timeline_.SetTimelineData(std::move(data));
+  timeline_.set_data_time_range({0.0, 1000.0});
+  timeline_.SetVisibleRange({0.0, 1000.0}, /*animate=*/false);
+  timeline_.SetVisibleFlowCategories(
+      {static_cast<int>(tsl::profiler::ContextType::kGeneric)});
+  timeline_.set_selected_event_index_for_test(0);
+
+  SimulateFrame();
+  ImGui::Render();
+  const ImDrawData* dd = ImGui::GetDrawData();
+  ASSERT_NE(dd, nullptr);
+  bool found_bg_flow = false;
+  for (int n = 0; n < dd->CmdListsCount; ++n) {
+    for (int v = 0; v < dd->CmdLists[n]->VtxBuffer.Size; ++v) {
+      if (dd->CmdLists[n]->VtxBuffer[v].col == kBackgroundFlowColor) {
+        found_bg_flow = true;
+      }
+    }
+  }
+  EXPECT_FALSE(found_bg_flow);
+}
+
+struct TestPackedEvent {
+  int level = 0;
+  uint64_t start_ps = 0;
+  uint64_t total_ps = 0;
+  uint32_t name_id = 1;
+};
+
+FlameChartTimelineData MakePackedContiguousTimelineData(
+    std::vector<std::string> string_pool, std::vector<Group> groups,
+    int num_levels, absl::Span<const TestPackedEvent> events) {
+  FlameChartTimelineData data;
+  data.interned_string_pool = std::move(string_pool);
+  data.groups = std::move(groups);
+  data.level_offsets.assign(static_cast<size_t>(num_levels) + 1, 0);
+  std::vector<std::vector<TestPackedEvent>> by_level(
+      static_cast<size_t>(num_levels));
+  for (const TestPackedEvent& ev : events) {
+    if (ev.level >= 0 && ev.level < num_levels) {
+      by_level[ev.level].push_back(ev);
+    }
+  }
+  for (int lvl = 0; lvl < num_levels; ++lvl) {
+    data.level_offsets[lvl] = data.packed_start_ps_.size();
+    for (const TestPackedEvent& ev : by_level[lvl]) {
+      data.packed_start_ps_.PushBack(ev.start_ps);
+      data.packed_total_ps_.PushBack(ev.total_ps);
+      data.entry_name_indices.push_back(ev.name_id);
+    }
+  }
+  data.level_offsets[num_levels] = data.packed_start_ps_.size();
+  return data;
+}
+
+class TimelineDrawEventsAccessor : public Timeline {
+ public:
+  explicit TimelineDrawEventsAccessor(ColorPalette& palette)
+      : Timeline(palette) {}
+  void CallDrawEventsForLevel(int group_index,
+                              absl::Span<const int> event_indices,
+                              double px_per_time_unit, int level_in_group,
+                              const ImVec2& pos, const ImVec2& max,
+                              Pixel event_height, Pixel padding_bottom) {
+    DrawEventsForLevel(group_index, event_indices, px_per_time_unit,
+                       level_in_group, pos, max, event_height, padding_bottom);
+  }
+};
+
+TEST(TimelineTest, FlameChartTimelineDataPackedAccessorsEdgeCases) {
+  // Default-constructed HloTrackRule & LevelStats.
+  const FlameChartTimelineData::HloTrackRule default_rule;
+  EXPECT_EQ(default_rule.begin_entry, 0u);
+  EXPECT_FALSE(default_rule.is_xla_ops);
+  const FlameChartTimelineData::LevelStats default_stats;
+  EXPECT_EQ(default_stats.count, 0u);
+  EXPECT_FALSE(default_stats.non_overlapping);
+
+  // Packed start/duration escape integration with FlameChartTimelineData
+  // time_origin_ps.
+  FlameChartTimelineData escaped;
+  escaped.time_origin_ps = 5'000'000ULL;  // 5 us base origin.
+  const std::vector<uint64_t> start_values = {
+      0ULL,
+      1'000'000ULL,
+      PackedUint48Column::kEscapeSentinel - 1ULL,
+      PackedUint48Column::kEscapeSentinel,
+      300ULL * 1'000'000'000'000ULL,
+  };
+  const std::vector<uint64_t> dur_values = {
+      0ULL,
+      100ULL,
+      EscapeCodedPsColumn::kEscapeSentinel - 1ULL,
+      EscapeCodedPsColumn::kEscapeSentinel,
+      10'000'000'000'000ULL,
+  };
+  for (size_t i = 0; i < start_values.size(); ++i) {
+    escaped.packed_start_ps_.PushBack(start_values[i]);
+    escaped.packed_total_ps_.PushBack(dur_values[i]);
+  }
+  for (size_t i = 0; i < start_values.size(); ++i) {
+    EXPECT_EQ(escaped.EntryStartPs(i),
+              escaped.time_origin_ps + start_values[i]);
+    EXPECT_DOUBLE_EQ(
+        escaped.EntryStartUs(i),
+        static_cast<double>(escaped.time_origin_ps + start_values[i]) /
+            1'000'000.0);
+    EXPECT_EQ(escaped.EntryTotalPs(i), dur_values[i]);
+    EXPECT_DOUBLE_EQ(escaped.EntryTotalUs(i),
+                     static_cast<double>(dur_values[i]) / 1'000'000.0);
+  }
+
+  // EntryStartPs/Us, EntryTotalPs/Us legacy fallbacks (positive, negative, OOB)
+  // and LevelEventCount/Range (negative, OOB, inverted level_offsets).
+  FlameChartTimelineData legacy;
+  legacy.entry_start_times = {12.5, -3.0};
+  legacy.entry_total_times = {4.25, -1.0};
+  legacy.entry_levels = {0, 0};
+  legacy.entry_names = {"fallback_name"};
+  legacy.interned_string_pool = {""};
+  legacy.entry_name_indices = {99u};  // Out of interned_string_pool bounds.
+  legacy.level_offsets = {5, 2};      // Inverted edge (end < start).
+  EXPECT_EQ(legacy.EntryStartPs(0), 12'500'000ULL);
+  EXPECT_EQ(legacy.EntryStartPs(1), 0ULL);
+  EXPECT_EQ(legacy.EntryStartPs(99), 0ULL);
+  EXPECT_DOUBLE_EQ(legacy.EntryStartUs(0), 12.5);
+  EXPECT_DOUBLE_EQ(legacy.EntryStartUs(99), 0.0);
+  EXPECT_EQ(legacy.EntryTotalPs(0), 4'250'000ULL);
+  EXPECT_EQ(legacy.EntryTotalPs(1), 0ULL);
+  EXPECT_EQ(legacy.EntryTotalPs(99), 0ULL);
+  EXPECT_DOUBLE_EQ(legacy.EntryTotalUs(0), 4.25);
+  EXPECT_DOUBLE_EQ(legacy.EntryTotalUs(99), 0.0);
+  EXPECT_EQ(legacy.GetEntryName(0), "fallback_name");
+  EXPECT_EQ(legacy.GetEntryName(99), "");
+  EXPECT_EQ(legacy.GetEntryLevelSafe(99), -1);
+  EXPECT_EQ(legacy.LevelEventCount(-1), 0u);
+  EXPECT_EQ(legacy.LevelEventCount(99), 0u);
+  EXPECT_EQ(legacy.LevelEventCount(0), 0u);
+  EXPECT_EQ(legacy.LevelEventRange(-1), (std::pair<size_t, size_t>{0, 0}));
+  EXPECT_EQ(legacy.LevelEventRange(99), (std::pair<size_t, size_t>{0, 0}));
+  EXPECT_EQ(legacy.LevelEventRange(0), (std::pair<size_t, size_t>{5, 5}));
+  EXPECT_EQ(legacy.FindGroupForLevel(-1), nullptr);
+  EXPECT_EQ(legacy.FindGroupForLevel(0), nullptr);
+
+  // EntryNameId edge cases: wide_name_ids in-bounds & OOB, group.start_level
+  // >= level_offsets.size(), ungrouped fallback into compact_name_u32_, OOB.
+  FlameChartTimelineData packed;
+  packed.interned_string_pool = {"", "wide_op", "raw_u16_op"};
+  Group wide_grp = MakeThreadGroup("Wide", -1, /*start_level=*/5, 1, true);
+  wide_grp.wide_name_ids = true;
+  wide_grp.name_offset = 0;
+  Group narrow_grp = MakeThreadGroup("Narrow", -1, /*start_level=*/0, 1, true);
+  narrow_grp.wide_name_ids = false;
+  narrow_grp.local_name_ids = {0};  // local_id=2 exceeds local_name_ids.
+  packed.groups = {narrow_grp, wide_grp};
+  packed.level_offsets = {0, 1};
+  packed.packed_start_ps_.PushBack(1'000'000ULL);
+  packed.packed_total_ps_.PushBack(2'000'000ULL);
+  packed.compact_name_u16_.push_back(2);
+  packed.compact_name_u32_.push_back(1);
+  EXPECT_EQ(packed.EntryNameId(wide_grp, 0), 1u);
+  EXPECT_EQ(packed.EntryNameId(wide_grp, 99), 0u);
+  // Non-empty local_name_ids returns 0 when local_id is out of bounds instead
+  // of aliasing an unrelated global string ID.
+  EXPECT_EQ(packed.EntryNameId(narrow_grp, 0), 0u);
+  Group empty_local_grp =
+      MakeThreadGroup("EmptyLocal", -1, /*start_level=*/0, 1, true);
+  EXPECT_EQ(packed.EntryNameId(empty_local_grp, 0), 2u);
+  Group neg_level_grp =
+      MakeThreadGroup("NegLevel", -1, /*start_level=*/-1, 1, true);
+  EXPECT_EQ(packed.EntryNameId(neg_level_grp, 0), 2u);
+  EXPECT_EQ(packed.EntryNameId(narrow_grp, 99), 0u);
+  EXPECT_EQ(packed.EntryNameId(99), 0u);
+
+  // Ungrouped EntryNameId fallback to compact_name_u32_ & HloTrackRule lookup.
+  FlameChartTimelineData ungrouped;
+  ungrouped.interned_string_pool = {"", "xla_op_from_name"};
+  ungrouped.hlo_module_table = {"", "mod_a"};
+  ungrouped.packed_start_ps_.PushBack(10'000'000ULL);
+  ungrouped.packed_total_ps_.PushBack(5'000'000ULL);
+  ungrouped.compact_name_u32_.push_back(1);
+  ungrouped.hlo_track_rules.push_back(FlameChartTimelineData::HloTrackRule{
+      .begin_entry = 0,
+      .end_entry = 1,
+      .default_module_index = 1,
+      .is_xla_ops = true,
+  });
+  EXPECT_EQ(ungrouped.EntryNameId(0), 1u);
+  EXPECT_EQ(ungrouped.EntryNameId(5), 0u);
+  EXPECT_EQ(ungrouped.GetEntryHloOp(0), "xla_op_from_name");
+  EXPECT_EQ(ungrouped.GetEntryHloModule(0), "mod_a");
+  EXPECT_DOUBLE_EQ(ungrouped.GetEntrySelfTime(0), 5.0);
+
+  // ProcessUtilizationPyramid::SelectMipLevel empty, miss, and hit.
+  Timeline::ProcessUtilizationPyramid util_pyr;
+  EXPECT_EQ(util_pyr.SelectMipLevel(10.0), -1);
+  util_pyr.levels[0].bin_width_us = 20.0;
+  util_pyr.levels[0].occupied_us_bins = {1.0f};
+  EXPECT_EQ(util_pyr.SelectMipLevel(10.0), -1);
+  EXPECT_EQ(util_pyr.SelectMipLevel(25.0), 0);
+
+  // HasPackedColumns and TimedEventCount on legacy vs packed mismatched arrays.
+  EXPECT_FALSE(legacy.HasPackedColumns());
+  EXPECT_EQ(legacy.TimedEventCount(), 2u);
+  legacy.entry_start_times.push_back(20.0);
+  EXPECT_EQ(legacy.TimedEventCount(), 2u);
+
+  EXPECT_TRUE(packed.HasPackedColumns());
+  EXPECT_EQ(packed.TimedEventCount(), 1u);
+  packed.packed_start_ps_.PushBack(5'000'000ULL);
+  EXPECT_EQ(packed.TimedEventCount(), 1u);
+}
+
+TEST_F(TimelineDragSelectionTest,
+       FindNearestEventEdgeSnapsPackedContiguousAndRespects2PxThreshold) {
+  // px_per_time_unit is 10.0 in TimelineDragSelectionTest (1000px / 100us).
+  // Level 0: empty.
+  // Level 1:
+  //   - Event 0: [10.0, 15.0] (before drag threshold)
+  //   - Event 1: [99.8, 99.999] (dur = 0.199us -> 1.99px < 2.0px, NOT snapped)
+  //   - Event 2: [100.0, 100.2] (dur = 0.2us -> exact 2.0px >= 2.0px, SNAPPED!)
+  //   - Event 3: [200.0, 210.0] (dur = 10us -> 100px, SNAPPED!)
+  //   - Event 4: [500.0, 510.0] (past time + threshold -> loop break!)
+  FlameChartTimelineData data = MakePackedContiguousTimelineData(
+      {"", "early", "narrow", "exact2px", "wide", "late"},
+      {MakeThreadGroup("T0", -1, /*start_level=*/0, /*level_count=*/2, true)},
+      /*num_levels=*/2,
+      {
+          {.level = 1,
+           .start_ps = 10'000'000ULL,
+           .total_ps = 5'000'000ULL,
+           .name_id = 1},
+          {.level = 1,
+           .start_ps = 99'800'000ULL,
+           .total_ps = 199'000ULL,
+           .name_id = 2},
+          {.level = 1,
+           .start_ps = 100'000'000ULL,
+           .total_ps = 200'000ULL,
+           .name_id = 3},
+          {.level = 1,
+           .start_ps = 200'000'000ULL,
+           .total_ps = 10'000'000ULL,
+           .name_id = 4},
+          {.level = 1,
+           .start_ps = 500'000'000ULL,
+           .total_ps = 10'000'000ULL,
+           .name_id = 5},
+      });
+  ASSERT_TRUE(data.HasContiguousLevelOrder());
+  timeline_.SetTimelineData(std::move(data));
+  SimulateFrame();
+
+  ImGuiIO& io = ImGui::GetIO();
+  // Drag from 99.5us (closer to 99.8us narrow event, which must be ignored
+  // because 1.99px < 2.0px, so it snaps to 100.0us exact 2.0px event instead!)
+  // to 200.5us (snaps to 200.0us wide event).
+  io.MousePos = ImVec2(GetTimelineStartX() + 995.0f, kFirstEventY + 25.0f);
+  io.AddMouseButtonEvent(0, true);
+  SimulateFrame();
+  io.MousePos = ImVec2(GetTimelineStartX() + 2005.0f, kFirstEventY + 25.0f);
+  SimulateFrame();
+  io.AddMouseButtonEvent(0, false);
+  SimulateFrame();
+
+  ASSERT_EQ(timeline_.selected_time_ranges().size(), 1u);
+  EXPECT_DOUBLE_EQ(timeline_.selected_time_ranges()[0].start(), 100.0);
+  EXPECT_DOUBLE_EQ(timeline_.selected_time_ranges()[0].end(), 200.0);
+}
+
+TEST_F(RealTimelineImGuiFixture,
+       TimelinePackedContiguousNavigationUtilAndGuardEdgeCases) {
+  // 1. Packed contiguous SelectNextEvent / SelectPreviousEvent +
+  //    GetSelectionTimeRange + AccumulateLevelUtilizationForTest +
+  //    FindFirstVisibleEventIndex (with non-monotonic raw_prefix_max_ends &
+  //    monotonic binary search) + FindEventIndexAt +
+  //    DrawFlameGroupPreview + DrawUtilizationAreaChart (<=64 and >64 events) +
+  //    DrawDependencyArrow OOB/hidden + ProcessPendingScroll OOB +
+  //    GetEventColor OOB + RebuildGroupAccentColors (>kMaxColors).
+  std::vector<Group> groups;
+  Group proc = MakeProcessGroup("P0", /*start_level=*/0, /*level_count=*/3,
+                                /*expanded=*/false, /*pid=*/1);
+  proc.child_indices = {1};
+  proc.has_children = true;
+  groups.push_back(proc);
+  groups.push_back(MakeThreadGroup("T0", /*parent_index=*/0, /*start_level=*/0,
+                                   /*level_count=*/3, /*expanded=*/true, 1,
+                                   10));
+  // Add >kMaxColors extra groups to exercise accent palette modulo wrap.
+  for (int g = 0; g < 20; ++g) {
+    groups.push_back(MakeThreadGroup(absl::StrCat("Extra", g), -1,
+                                     /*start_level=*/3, /*level_count=*/0,
+                                     false, g + 2, 1));
+  }
+
+  // Level 0: empty.
+  // Level 1: non-monotonic overlapping events (forces raw_prefix_max_ends!).
+  //   0: [0, 50], 1: [10, 20], 2: [60, 80], 3: [150, 170]
+  // Level 2: monotonic events.
+  //   4: [10, 20], 5: [30, 50], 6: [120, 130]
+  FlameChartTimelineData data = MakePackedContiguousTimelineData(
+      {"", "e0", "e1", "e2", "e3", "m0", "m1", "m2"}, groups, /*num_levels=*/3,
+      {
+          {.level = 1,
+           .start_ps = 0ULL,
+           .total_ps = 50'000'000ULL,
+           .name_id = 1},
+          {.level = 1,
+           .start_ps = 10'000'000ULL,
+           .total_ps = 10'000'000ULL,
+           .name_id = 2},
+          {.level = 1,
+           .start_ps = 60'000'000ULL,
+           .total_ps = 20'000'000ULL,
+           .name_id = 3},
+          {.level = 1,
+           .start_ps = 150'000'000ULL,
+           .total_ps = 20'000'000ULL,
+           .name_id = 4},
+          {.level = 2,
+           .start_ps = 10'000'000ULL,
+           .total_ps = 10'000'000ULL,
+           .name_id = 5},
+          {.level = 2,
+           .start_ps = 30'000'000ULL,
+           .total_ps = 20'000'000ULL,
+           .name_id = 6},
+          {.level = 2,
+           .start_ps = 120'000'000ULL,
+           .total_ps = 10'000'000ULL,
+           .name_id = 7},
+      });
+  ASSERT_TRUE(data.HasContiguousLevelOrder());
+  timeline_.set_data_time_range({0.0, 200.0});
+  timeline_.SetVisibleRange({25.0, 100.0}, /*animate=*/false);
+  timeline_.SetTimelineData(std::move(data));
+
+  // Collapsed process draws utilization area chart for total_events() <= 64
+  // AND exercises DrawFlameGroupPreview / FindFirstVisibleEventIndex.
+  SimulateFrame();
+  ImGui::Render();
+
+  // AccumulateLevelUtilizationForTest on empty level (0), non-monotonic level
+  // (1, hits raw_prefix_max_ends + event ending <= visible_start + break >=
+  // visible_end), and monotonic level (2, hits binary search loop).
+  const std::vector<Pixel> bins_empty =
+      timeline_.AccumulateLevelUtilizationForTest(0, 1.0, 75);
+  EXPECT_THAT(bins_empty, ::testing::Each(0.0f));
+  const std::vector<Pixel> bins_nonmono =
+      timeline_.AccumulateLevelUtilizationForTest(1, 1.0, 75);
+  EXPECT_GT(bins_nonmono[0], 0.0f);   // Event 0 [0,50] overlaps visible 25..50.
+  EXPECT_GT(bins_nonmono[40], 0.0f);  // Event 2 [60,80] overlaps visible 65.
+  const std::vector<Pixel> bins_mono =
+      timeline_.AccumulateLevelUtilizationForTest(2, 1.0, 75);
+  EXPECT_GT(bins_mono[10], 0.0f);  // Event 5 [30,50] overlaps visible 35.
+
+  // SelectNextEvent / SelectPreviousEvent on contiguous packed layout (first,
+  // middle, last, and OOB).
+  timeline_.set_selected_event_index_for_test(4);
+  timeline_.SelectPreviousEvent();  // Already at level start -> stays 4.
+  EXPECT_EQ(timeline_.selected_event_index(), 4);
+  timeline_.SelectNextEvent();  // Moves 4 -> 5.
+  EXPECT_EQ(timeline_.selected_event_index(), 5);
+  timeline_.SelectNextEvent();  // Moves 5 -> 6.
+  EXPECT_EQ(timeline_.selected_event_index(), 6);
+  timeline_.SelectNextEvent();  // Already at level end -> stays 6.
+  EXPECT_EQ(timeline_.selected_event_index(), 6);
+  timeline_.SelectPreviousEvent();  // Moves 6 -> 5.
+  EXPECT_EQ(timeline_.selected_event_index(), 5);
+  timeline_.set_selected_event_index_for_test(999);
+  timeline_.SelectNextEvent();
+  timeline_.SelectPreviousEvent();
+  timeline_.RevealEvent(999);  // OOB RevealEvent on packed data.
+
+  // Mark interest range ('m') triggers GetSelectionTimeRange() on packed data.
+  EntryBitset& sel = timeline_.selected_event_indices_for_test();
+  sel.clear();
+  sel.insert(4);
+  sel.insert(5);
+  ImGuiIO& io = ImGui::GetIO();
+  io.AddKeyEvent(ImGuiKey_M, true);
+  SimulateFrame();
+  ImGui::Render();
+  io.AddKeyEvent(ImGuiKey_M, false);
+  ASSERT_EQ(timeline_.selected_time_ranges().size(), 1u);
+  EXPECT_DOUBLE_EQ(timeline_.selected_time_ranges()[0].start(), 10.0);
+  EXPECT_DOUBLE_EQ(timeline_.selected_time_ranges()[0].end(), 50.0);
+
+  // FindEventIndexAt: OOB level, miss between events, hit on packed
+  // contiguous, and non-contiguous corrupt indices.
+  EXPECT_EQ(timeline_.timeline_data().FindEventIndexAt(-1, 10.0), -1);
+  EXPECT_EQ(timeline_.timeline_data().FindEventIndexAt(99, 10.0), -1);
+  EXPECT_EQ(timeline_.timeline_data().FindEventIndexAt(0, 10.0), -1);
+  EXPECT_EQ(timeline_.timeline_data().FindEventIndexAt(2, 25.0), -1);  // Gap.
+  EXPECT_EQ(timeline_.timeline_data().FindEventIndexAt(2, 35.0), 5);
+  EXPECT_NE(timeline_.get_event_color_for_test(999), 0u);  // OOB color guard.
+
+  // DrawEventsForLevel with group_index = -1 and non-empty indices.
+  ColorPalette palette = ColorPalette::Default();
+  TimelineDrawEventsAccessor helper_tl(palette);
+  FlameChartTimelineData mini;
+  mini.entry_start_times = {0.0};
+  mini.entry_total_times = {10.0};
+  mini.entry_names = {"solo"};
+  mini.entry_levels = {0};
+  mini.level_offsets = {0, 1};
+  mini.level_event_indices = {0};
+  helper_tl.SetTimelineData(std::move(mini));
+  helper_tl.SetVisibleRange({0.0, 100.0}, /*animate=*/false);
+  ImGui::NewFrame();
+  ImGui::Begin("DrawEventsForLevelMinusOne");
+  const int solo_idx[] = {0};
+  helper_tl.CallDrawEventsForLevel(-1, solo_idx, 1.0, 0, ImVec2(0, 0),
+                                   ImVec2(100, 20), 16.0f, 2.0f);
+  ImGui::End();
+  ImGui::Render();
+
+  // Collapsed process with >64 events hits DrawUtilizationAreaChart coalescing.
+  std::vector<TestPackedEvent> many_events;
+  many_events.reserve(70);
+  for (int i = 0; i < 70; ++i) {
+    many_events.push_back(
+        {.level = 0,
+         .start_ps = static_cast<uint64_t>(i * 10) * 1'000'000ULL,
+         .total_ps = 5'000'000ULL,
+         .name_id = 1});
+  }
+  Group proc_big = MakeProcessGroup("PBig", 0, 1, /*expanded=*/false, 1);
+  proc_big.child_indices = {1};
+  proc_big.has_children = true;
+  FlameChartTimelineData big_data = MakePackedContiguousTimelineData(
+      {"", "op"},
+      {proc_big, MakeThreadGroup("TBig", 0, 0, 1, /*expanded=*/true, 1, 10)},
+      /*num_levels=*/1, many_events);
+  timeline_.set_data_time_range({0.0, 800.0});
+  timeline_.SetVisibleRange({0.0, 800.0}, /*animate=*/false);
+  timeline_.SetTimelineData(std::move(big_data));
+  SimulateFrame();
+  ImGui::Render();
+
+  // Non-contiguous FindEventIndexAt with corrupt -1 and OOB indices.
+  FlameChartTimelineData corrupt_legacy;
+  corrupt_legacy.entry_start_times = {10.0, 50.0};
+  corrupt_legacy.entry_total_times = {5.0, 5.0};
+  corrupt_legacy.entry_levels = {0, 0};
+  corrupt_legacy.entry_names = {"a", "b"};
+  corrupt_legacy.level_offsets = {0, 3};
+  // Corrupt indices return false in upper_bound comparator, so placing -1 at
+  // the front preserves partition order while exercising both lambda & result
+  // OOB guards.
+  corrupt_legacy.level_event_indices = {-1, 0, 1};
+  EXPECT_EQ(corrupt_legacy.FindEventIndexAt(0, 12.0), 0);
+  EXPECT_EQ(corrupt_legacy.FindEventIndexAt(0, 5.0), -1);
+  EXPECT_EQ(corrupt_legacy.FindEventIndexAt(0, 40.0), -1);
+  corrupt_legacy.level_event_indices = {99, 0, 1};
+  EXPECT_EQ(corrupt_legacy.FindEventIndexAt(0, 5.0), -1);
+}
+
+enum class ScheduleSyncLayout { kLegacy, kPackedContiguous };
+
+class ScheduleSyncLayoutParityTest
+    : public ::testing::TestWithParam<ScheduleSyncLayout> {};
+
+TEST_P(ScheduleSyncLayoutParityTest,
+       SelectedMultiSelectionMinimapAndEdgeCasesMatchAcrossLayouts) {
+  const bool packed = (GetParam() == ScheduleSyncLayout::kPackedContiguous);
+  ColorPalette palette = ColorPalette::Default();
+  Timeline timeline(palette);
+  timeline.set_event_tooltip_enabled(false);
+
+  FlameChartTimelineData data;
+  data.groups = {
+      {.name = "Regions",
+       .start_level = 0,
+       .nesting_level = 1,
+       .expanded = true,
+       .level_count = 2},
+      {.name = "EmptyUnit",
+       .start_level = 2,
+       .nesting_level = 1,
+       .expanded = true,
+       .level_count = 1},
+      {.name = "MXU",
+       .start_level = 3,
+       .nesting_level = 1,
+       .expanded = true,
+       .level_count = 1},
+      {.type = Group::Type::kCounter,
+       .name = "MXU utilization",
+       .start_level = 4,
+       .nesting_level = 1,
+       .expanded = true},
+  };
+  data.interned_string_pool = {"",         "top_region", "child_reg",
+                               "matmul_0", "matmul_1",   "matmul_2"};
+
+  // Level 0 (Regions): 1 top_region [15, 215].
+  // Level 1 (Regions child): 1 pre-region child [2, 4] (exercises
+  //   ForEachLevelEventFrom is_before(mid)==true) + 26 child regions inside
+  //   [20, 124] + 1 child past end [220, 225].
+  // Level 2 (EmptyUnit): 0 events.
+  // Level 3 (MXU): 1 pre-region event [5, 7] + 3 inside events [20, 30, 40] +
+  //   1 past-end event [250, 252].
+  struct RawEv {
+    int level;
+    double start_us;
+    double dur_us;
+    uint32_t name_id;
+  };
+  std::vector<RawEv> raw;
+  raw.push_back({0, 15.0, 200.0, 1});  // idx 0
+  raw.push_back({1, 2.0, 2.0, 2});     // idx 1 (before top_region start)
+  for (int c = 0; c < 26; ++c) {
+    raw.push_back({1, 20.0 + c * 4.0, 2.0, 2});
+  }
+  raw.push_back({1, 220.0, 5.0, 2});  // idx 28 (past top_region end)
+  raw.push_back({3, 5.0, 2.0, 3});    // idx 29 (before top_region start)
+  raw.push_back({3, 20.0, 2.0, 3});   // idx 30
+  raw.push_back({3, 30.0, 2.0, 4});   // idx 31 (middle -> prev=30, next=32)
+  raw.push_back({3, 40.0, 2.0, 5});   // idx 32
+  raw.push_back({3, 250.0, 2.0, 5});  // idx 33 (past top_region end)
+
+  data.level_offsets = {0, 1, 29, 29, 34};
+  for (size_t i = 0; i < raw.size(); ++i) {
+    if (packed) {
+      data.packed_start_ps_.PushBack(
+          static_cast<uint64_t>(raw[i].start_us * 1e6));
+      data.packed_total_ps_.PushBack(
+          static_cast<uint64_t>(raw[i].dur_us * 1e6));
+      data.entry_name_indices.push_back(raw[i].name_id);
+    } else {
+      data.entry_levels.push_back(raw[i].level);
+      data.entry_start_times.push_back(raw[i].start_us);
+      data.entry_total_times.push_back(raw[i].dur_us);
+      data.entry_name_indices.push_back(raw[i].name_id);
+      data.level_event_indices.push_back(static_cast<int>(i));
+    }
+  }
+  data.sparse_entry_args[31] = {{"produces", "$v1"}, {"extra", "val"}};
+  ASSERT_EQ(data.HasContiguousLevelOrder(), packed);
+
+  CounterData counter;
+  counter.timestamps = {0.0, 20.0, 45.0};
+  counter.values = {10.0, 80.0, 40.0};
+  counter.min_value = 0.0;
+  counter.max_value = 100.0;
+  data.counter_data_by_group_index[3] = std::move(counter);
+
+  std::vector<EventData> minimap_updates;
+  EventData selected_detail;
+  EventData multi_detail;
+  timeline.set_event_callback(
+      [&](absl::string_view type, const EventData& detail) {
+        if (type == kMinimapUpdated) {
+          minimap_updates.push_back(detail);
+        } else if (type == kEventSelected) {
+          selected_detail = detail;
+        } else if (type == kEventsSelected) {
+          multi_detail = detail;
+        }
+      });
+
+  timeline.SetTimelineData(std::move(data));
+  timeline.set_data_time_range({0.0, 260.0});
+  timeline.SetVisibleRange({0.0, 260.0}, /*animate=*/false);
+  ASSERT_FALSE(minimap_updates.empty());
+
+  // 1. Select middle MXU instruction (idx 31): prev=30, next=32, bundleEvents.
+  selected_detail.clear();
+  timeline.RevealEvent(31);
+  EXPECT_EQ(std::any_cast<int>(selected_detail.at("prevEventIndex")), 30);
+  EXPECT_EQ(std::any_cast<int>(selected_detail.at("nextEventIndex")), 32);
+  ASSERT_TRUE(selected_detail.contains("bundleEvents"));
+  EXPECT_EQ(std::any_cast<const std::vector<EventData>&>(
+                selected_detail.at("bundleEvents"))
+                .size(),
+            1u);
+
+  // 2. Select scope event (idx 0): caps childRegions at 24 and stops before
+  //    idx 33 (start=250 >= end=215) for topInstructions.
+  selected_detail.clear();
+  timeline.RevealEvent(0);
+  ASSERT_TRUE(selected_detail.contains("childRegions"));
+  EXPECT_EQ(std::any_cast<const std::vector<EventData>&>(
+                selected_detail.at("childRegions"))
+                .size(),
+            24u);
+  EXPECT_EQ(std::any_cast<int>(selected_detail.at("totalInstructions")), 3);
+
+  // 3. Multi-select counter range with 0 directly selected events (hits
+  //    total_instructions == 0 && range_dur > 0.0 on BOTH layouts!).
+  timeline.selected_event_indices_for_test().clear();
+  timeline.selected_counter_points_for_test() = {{3, 1}, {3, 2}};
+  multi_detail.clear();
+  timeline.CalculateAndEmitMetrics_for_test();
+  EXPECT_EQ(std::any_cast<int>(multi_detail.at("totalInstructions")), 3);
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    Layouts, ScheduleSyncLayoutParityTest,
+    ::testing::Values(ScheduleSyncLayout::kLegacy,
+                      ScheduleSyncLayout::kPackedContiguous));
+
+TEST(TimelineTest, ScheduleSyncLegacyCorruptIndicesAndEqualStartTieBreak) {
+  ColorPalette palette = ColorPalette::Default();
+  Timeline timeline(palette);
+  timeline.set_event_tooltip_enabled(false);
+
+  FlameChartTimelineData data;
+  data.groups = {
+      {.name = "Regions",
+       .start_level = 0,
+       .nesting_level = 1,
+       .expanded = true,
+       .level_count = 1},
+      {.name = "MXU",
+       .start_level = 1,
+       .nesting_level = 1,
+       .expanded = true,
+       .level_count = 1},
+      {.type = Group::Type::kCounter,
+       .name = "MXU utilization",
+       .start_level = 2,
+       .nesting_level = 1,
+       .expanded = true},
+  };
+  data.interned_string_pool = {"", "reg", "op_a", "op_b", "op_c"};
+  data.entry_levels = {0, 1, 1, 1};
+  // Region starts at 50.0 (past MXU events at 20..30) and MXU has equal-start
+  // events at 20.0 plus tail corrupt indices so lower_bound, upper_bound,
+  // CountLevelEventsInStartRange (via minimap), and ForEachLevelEventFrom all
+  // probe the corrupt-index guard.
+  data.entry_start_times = {50.0, 20.0, 20.0, 30.0};
+  data.entry_total_times = {45.0, 2.0, 2.0, 2.0};
+  data.entry_name_indices = {1, 2, 3, 4};
+  data.level_offsets = {0, 2, 7};
+  data.level_event_indices = {0, 99, 1, 2, 3, -1, 99};
+  CounterData counter;
+  counter.timestamps = {0.0, 50.0, 100.0};
+  counter.values = {10.0, 50.0, 20.0};
+  counter.min_value = 0.0;
+  counter.max_value = 100.0;
+  data.counter_data_by_group_index[2] = std::move(counter);
+
+  EventData selected_detail;
+  timeline.set_event_callback(
+      [&](absl::string_view type, const EventData& detail) {
+        if (type == kEventSelected) selected_detail = detail;
+      });
+  timeline.SetTimelineData(std::move(data));
+  timeline.set_data_time_range({0.0, 100.0});
+  timeline.SetVisibleRange({0.0, 100.0}, /*animate=*/false);
+
+  // Select second equal-start MXU event (idx 2): prev=1.
+  timeline.RevealEvent(2);
+  EXPECT_EQ(std::any_cast<int>(selected_detail.at("prevEventIndex")), 1);
+
+  // Select region event (idx 0, start=50): exercises ForEachLevelEventFrom
+  // partition_point probing tail corrupt indices safely.
+  selected_detail.clear();
+  timeline.RevealEvent(0);
+  EXPECT_EQ(std::any_cast<int>(selected_detail.at("totalInstructions")), 0);
+}
+
+TEST_F(TimelineMouseModeSelectTestSuite,
+       PackedContiguousBoxSelectAndUtilizationPyramid) {
+  // 300 sorted packed contiguous events on a Process+Thread group:
+  // exercises BuildProcessUtilizationPyramidForRange (>=256 events) and the
+  // FindSelectedEvents contiguous path.
+  Group proc = MakeProcessGroup("P0", /*start_level=*/0, /*level_count=*/2,
+                                /*expanded=*/true, /*pid=*/1);
+  proc.child_indices = {1};
+  proc.has_children = true;
+  Group thr = MakeThreadGroup("T0", /*parent_index=*/0, /*start_level=*/0,
+                              /*level_count=*/2, /*expanded=*/true,
+                              /*pid=*/1, /*tid=*/10);
+  std::vector<TestPackedEvent> evs;
+  evs.reserve(300);
+  for (int i = 0; i < 300; ++i) {
+    evs.push_back({.level = 1,
+                   .start_ps = static_cast<uint64_t>(i * 10) * 1'000'000ULL,
+                   .total_ps = 5'000'000ULL,
+                   .name_id = (i == 50) ? 2u : 1u});
+  }
+  FlameChartTimelineData overview = MakePackedContiguousTimelineData(
+      {"", "filler_op", "target_op"}, {proc, thr}, /*num_levels=*/2, evs);
+  ASSERT_TRUE(overview.HasContiguousLevelOrder());
+  ASSERT_TRUE(overview.all_levels_start_sorted);
+
+  // 1. Box-select across the packed contiguous thread level (with a long
+  //    enclosing event 0 + early event 1 so FindSelectedEvents exercises
+  //    `end <= selection_start_time` and horizontal-bounds continue paths).
+  FlameChartTimelineData box_data = MakePackedContiguousTimelineData(
+      {"", "enclosing", "early_short", "inside_box", "past_box"}, {proc, thr},
+      /*num_levels=*/2,
+      {{.level = 1, .start_ps = 0ULL, .total_ps = 800'000'000ULL, .name_id = 1},
+       {.level = 1,
+        .start_ps = 10'000'000ULL,
+        .total_ps = 5'000'000ULL,
+        .name_id = 2},
+       {.level = 1,
+        .start_ps = 100'000'000ULL,
+        .total_ps = 20'000'000ULL,
+        .name_id = 3},
+       {.level = 1,
+        .start_ps = 600'000'000ULL,
+        .total_ps = 10'000'000ULL,
+        .name_id = 4}});
+  timeline_.set_data_time_range({0.0, 1000.0});
+  timeline_.SetVisibleRange({0.0, 1000.0}, /*animate=*/false);
+  timeline_.SetTimelineData(std::move(box_data));
+  SimulateFrame();
+  ImGuiIO& io = ImGui::GetIO();
+  io.MousePos = ImVec2(GetTimelineStartX() + 50.0f, 45.0f);
+  io.AddMouseButtonEvent(0, true);
+  SimulateFrame();
+  SimulateFrame();
+  io.MousePos = ImVec2(GetTimelineStartX() + 300.0f, 180.0f);
+  SimulateFrame();
+  io.AddMouseButtonEvent(0, false);
+  SimulateFrame();
+  EXPECT_FALSE(timeline_.selected_event_indices_for_test().empty());
+
+  // Now load the 300-event overview for ProcessUtilizationPyramid & fallback.
+  timeline_.set_incremental_fetch_enabled(true);
+  timeline_.set_data_time_range({0.0, 3000.0});
+  timeline_.SetVisibleRange({0.0, 1000.0}, /*animate=*/false);
+  timeline_.SetTimelineData(std::move(overview));
+  timeline_.MarkCurrentDataAsFullOverview();
+}
+
+TEST_F(RealTimelineImGuiFixture,
+       GpuFlameBatchMipPreviewHoverAndPendingScrollOobEdgeCases) {
+  timeline_.set_force_gpu_flame_batch_mode_for_test(true);
+
+  // 4000 packed contiguous events with a long enclosing event at index 0 so
+  // raw_prefix_max_ends is non-empty AND visible_count >
+  // kMinVisibleEventsForMipDraw with dense tiles (exercises MIP
+  // actual_visible_events backward scan, GPU MIP hover/selection, raw GPU
+  // hover, and collapsed GPU FlameGroupPreview).
+  std::vector<TestPackedEvent> evs;
+  evs.reserve(4000);
+  evs.push_back({.level = 0,
+                 .start_ps = 0ULL,
+                 .total_ps = 4'000'000'000ULL,
+                 .name_id = 1});
+  for (int i = 1; i < 4000; ++i) {
+    evs.push_back({.level = 0,
+                   .start_ps = static_cast<uint64_t>(i * 10) * 1'000'000ULL,
+                   .total_ps = 4'000'000ULL,
+                   .name_id = 1});
+  }
+  Group thr = MakeThreadGroup("GpuThr", -1, 0, 1, /*expanded=*/true, 1, 10);
+  FlameChartTimelineData data = MakePackedContiguousTimelineData(
+      {"", "gpu_op"}, {thr}, /*num_levels=*/1, evs);
+
+  timeline_.set_data_time_range({0.0, 40100.0});
+  timeline_.SetVisibleRange({0.0, 40100.0}, /*animate=*/false);
+  timeline_.SetTimelineData(std::move(data));
+  timeline_.set_selected_event_index_for_test(10);
+
+  // 1. Zoomed-out GPU MIP batch with hover & selected event on same level.
+  ImGuiIO& io = ImGui::GetIO();
+  io.MousePos = ImVec2(GetTimelineStartX() + 120.0f, 55.0f);
+  SimulateFrame();
+  ImGui::Render();
+  EXPECT_FALSE(timeline_.emitted_gpu_flame_batches_for_test().empty());
+
+  // 2. Zoomed-in raw GPU batch with mouse hovering over row.
+  timeline_.SetVisibleRange({0.0, 200.0}, /*animate=*/false);
+  io.MousePos = ImVec2(GetTimelineStartX() + 120.0f, 55.0f);
+  SimulateFrame();
+  ImGui::Render();
+
+  // 3. Collapsed multi-level thread group GPU FlameGroupPreview (zoomed in so
+  //    raw GPU preview batch binary search runs!).
+  Group collapsed_thr =
+      MakeThreadGroup("GpuThrC", -1, 0, 2, /*expanded=*/false, 1, 10);
+  FlameChartTimelineData collapsed_data = MakePackedContiguousTimelineData(
+      {"", "gpu_op"}, {collapsed_thr}, /*num_levels=*/2, evs);
+  timeline_.set_data_time_range({0.0, 40100.0});
+  timeline_.SetVisibleRange({0.0, 300.0}, /*animate=*/false);
+  timeline_.SetTimelineData(std::move(collapsed_data));
+  SimulateFrame();
+  ImGui::Render();
+
+
+  // Schedule a pending scroll to event 0, then replace with empty data so
+  // ProcessPendingScroll hits the OOB level guard cleanly.
+  timeline_.RevealEvent(0);
+  timeline_.SetTimelineData(FlameChartTimelineData{});
+  SimulateFrame();
+  ImGui::Render();
+}
+
+TEST(TimelineTest,
+     CompactTimelineDataToMipOverviewSkipsPackedContiguousWithoutLoss) {
+  constexpr size_t kEvents = 128;
+  std::vector<TestPackedEvent> evs;
+  evs.reserve(kEvents);
+  for (size_t i = 0; i < kEvents; ++i) {
+    evs.push_back({.level = 0,
+                   .start_ps = static_cast<uint64_t>(i * 100) * 1'000'000ULL,
+                   .total_ps = 20'000'000ULL,
+                   .name_id = 1});
+  }
+  Group thr = MakeThreadGroup("PackedThr", -1, 0, 1, /*expanded=*/true, 1, 10);
+  FlameChartTimelineData data = MakePackedContiguousTimelineData(
+      {"", "packed_op"}, {thr}, /*num_levels=*/1, evs);
+  ASSERT_TRUE(data.HasContiguousLevelOrder());
+  ASSERT_EQ(data.total_events(), kEvents);
+
+  ColorPalette palette = ColorPalette::Default();
+  Timeline timeline(palette);
+  timeline.set_incremental_fetch_enabled(true);
+  timeline.set_max_uncompacted_overview_entries_for_test(64);
+  timeline.set_is_compacted(true);
+  timeline.set_window_at_full_resolution(false);
+  timeline.SetTimelineData(std::move(data));
+  timeline.MarkCurrentDataAsFullOverview();
+
+  const FlameChartTimelineData& retained = timeline.timeline_data();
+  // Packed/contiguous layouts above `max_uncompacted_overview_entries_` skip
+  // legacy compaction without clearing upstream compaction flags.
+  EXPECT_TRUE(timeline.is_compacted());
+  EXPECT_FALSE(timeline.window_at_full_resolution());
+  EXPECT_TRUE(retained.HasContiguousLevelOrder());
+  EXPECT_EQ(retained.total_events(), kEvents);
+  ASSERT_EQ(retained.level_offsets.size(), 2u);
+  EXPECT_EQ(retained.level_offsets[0], 0u);
+  EXPECT_EQ(retained.level_offsets[1], kEvents);
+  EXPECT_DOUBLE_EQ(retained.EntryStartUs(0), 0.0);
+  EXPECT_DOUBLE_EQ(retained.EntryStartUs(kEvents - 1), 12700.0);
+  EXPECT_EQ(timeline.GetEventName(0), "packed_op");
+  EXPECT_EQ(timeline.GetEventName(static_cast<int>(kEvents - 1)), "packed_op");
+
+  // When `total_events() <= max_uncompacted_overview_entries_`, reloading marks
+  // the overview uncompacted and full-resolution.
+  timeline.set_max_uncompacted_overview_entries_for_test(kEvents);
+  timeline.SetTimelineData(MakePackedContiguousTimelineData(
+      {"", "packed_op"}, {thr}, /*num_levels=*/1, evs));
+  EXPECT_FALSE(timeline.is_compacted());
+  EXPECT_TRUE(timeline.window_at_full_resolution());
+}
+
+TEST(TimelineTest, CompactTimelineDataToMipOverviewRemapsSparseMetadata) {
+  constexpr int kEvents = 128;
+  FlameChartTimelineData data;
+  data.interned_string_pool = {"", "op"};
+  data.hlo_module_table = {"", "mod_first", "mod_last"};
+  data.hlo_op_table = {"", "op_first", "op_last"};
+  data.groups.push_back(
+      MakeThreadGroup("XLA Ops", -1, 0, 1, /*expanded=*/true, 1, 10));
+  data.level_offsets = {0, static_cast<size_t>(kEvents)};
+  for (int i = 0; i < kEvents; ++i) {
+    data.level_event_indices.push_back(i);
+    data.entry_levels.push_back(0);
+    data.entry_start_times.push_back(static_cast<double>(i) * 100.0);
+    data.entry_total_times.push_back(20.0);
+    data.entry_name_indices.push_back(1u);
+  }
+  data.flow_ids_by_event_index[0] = 1001ULL;
+  data.flow_ids_by_event_index[kEvents - 1] = 2002ULL;
+  data.non_zero_uids_by_event_index.Append(0, 77u);
+  data.non_zero_uids_by_event_index.Append(kEvents - 1, 88u);
+  data.sparse_entry_hlo_module_indices.Append(0, 1u);
+  data.sparse_entry_hlo_module_indices.Append(kEvents - 1, 2u);
+  data.sparse_entry_hlo_op_indices.Append(0, 1u);
+  data.sparse_entry_hlo_op_indices.Append(kEvents - 1, 2u);
+  data.sparse_self_times.AppendPs(0, 5'000'000ULL);
+  data.sparse_self_times.AppendPs(kEvents - 1, 9'000'000ULL);
+  data.sparse_self_times.Seal(kEvents);
+  data.hlo_track_rules.push_back(FlameChartTimelineData::HloTrackRule{
+      .begin_entry = 0,
+      .end_entry = static_cast<size_t>(kEvents),
+      .default_module_index = 1u,
+      .is_xla_ops = true,
+  });
+  data.level_stats.push_back(
+      FlameChartTimelineData::LevelStats{.count = kEvents});
+
+  ColorPalette palette = ColorPalette::Default();
+  Timeline timeline(palette);
+  timeline.set_incremental_fetch_enabled(true);
+  timeline.set_max_uncompacted_overview_entries_for_test(64);
+  timeline.set_is_compacted(true);
+  timeline.SetTimelineData(std::move(data));
+
+  ASSERT_TRUE(timeline.is_level_raw_events_compacted_for_test(0));
+  const FlameChartTimelineData& compacted = timeline.timeline_data();
+  const size_t new_n = compacted.total_events();
+  ASSERT_GT(new_n, 1u);
+  ASSERT_LT(new_n, static_cast<size_t>(kEvents));
+  const size_t last = new_n - 1;
+
+  EXPECT_EQ(compacted.flow_ids_by_event_index.at(0), 1001ULL);
+  EXPECT_EQ(compacted.flow_ids_by_event_index.at(static_cast<int>(last)),
+            2002ULL);
+  EXPECT_FALSE(compacted.flow_ids_by_event_index.contains(kEvents - 1));
+  EXPECT_EQ(compacted.non_zero_uids_by_event_index.Find(0), 77u);
+  EXPECT_EQ(
+      compacted.non_zero_uids_by_event_index.Find(static_cast<uint32_t>(last)),
+      88u);
+  EXPECT_EQ(compacted.non_zero_uids_by_event_index.Find(kEvents - 1),
+            std::nullopt);
+  EXPECT_EQ(compacted.GetEntryHloModule(0), "mod_first");
+  EXPECT_EQ(compacted.GetEntryHloModule(last), "mod_last");
+  EXPECT_EQ(compacted.GetEntryHloOp(0), "op_first");
+  EXPECT_EQ(compacted.GetEntryHloOp(last), "op_last");
+  EXPECT_DOUBLE_EQ(compacted.GetEntrySelfTime(0), 5.0);
+  EXPECT_DOUBLE_EQ(compacted.GetEntrySelfTime(last), 9.0);
+  ASSERT_EQ(compacted.hlo_track_rules.size(), 1u);
+  EXPECT_EQ(compacted.hlo_track_rules[0].begin_entry, 0u);
+  EXPECT_EQ(compacted.hlo_track_rules[0].end_entry, new_n);
+  EXPECT_TRUE(compacted.level_stats.empty());
+}
+
+TEST(TimelineTest,
+     EntryLevelAndEntryNameIdPreventNonContiguousAndCrossGroupAliasing) {
+  // 1. Non-contiguous layout missing entry_levels must not binary-search
+  //    level_offsets or alias groups[0].
+  FlameChartTimelineData non_contig;
+  non_contig.interned_string_pool = {"", "g0_op", "g1_op"};
+  Group ng0 = MakeThreadGroup("G0", -1, 0, 1, /*expanded=*/true, 1, 10);
+  ng0.local_name_ids = {0, 1};
+  Group ng1 = MakeThreadGroup("G1", -1, 1, 1, /*expanded=*/true, 1, 11);
+  ng1.local_name_ids = {0, 2};
+  non_contig.groups = {ng0, ng1};
+  non_contig.level_offsets = {0, 1, 2};
+  non_contig.level_event_indices = {1, 0};
+  non_contig.entry_start_times = {10.0, 20.0};
+  non_contig.entry_total_times = {5.0, 5.0};
+  non_contig.compact_name_u16_ = {1, 1};
+  ASSERT_TRUE(non_contig.entry_levels.empty());
+  ASSERT_FALSE(non_contig.HasContiguousLevelOrder());
+  EXPECT_EQ(non_contig.EntryLevel(0), 0u);
+  EXPECT_EQ(non_contig.EntryLevel(1), 0u);
+  EXPECT_EQ(non_contig.GetEntryLevelSafe(0), -1);
+  EXPECT_EQ(non_contig.GetEntryLevelSafe(1), -1);
+  EXPECT_EQ(non_contig.EntryNameId(0), 0u);
+  EXPECT_EQ(non_contig.EntryNameId(1), 0u);
+
+  // 2. Two packed contiguous groups: EntryNameId(Group, index) must reject
+  //    indices before group_start_event or past group end_level, and 1-arg
+  //    EntryNameId(index) must reject out-of-range indices.
+  FlameChartTimelineData packed;
+  packed.interned_string_pool = {"", "g0_a", "g0_b", "g1_a", "g1_b"};
+  Group g0 = MakeThreadGroup("T0", -1, 0, 1, /*expanded=*/true, 1, 10);
+  g0.name_offset = 0;
+  g0.local_name_ids = {1, 2};
+  Group g1 = MakeThreadGroup("T1", -1, 1, 1, /*expanded=*/true, 1, 11);
+  g1.name_offset = 2;
+  g1.local_name_ids = {3, 4};
+  packed.groups = {g0, g1};
+  packed.level_offsets = {0, 2, 4};
+  for (int i = 0; i < 4; ++i) {
+    packed.packed_start_ps_.PushBack(static_cast<uint64_t>(i * 10) *
+                                     1'000'000ULL);
+    packed.packed_total_ps_.PushBack(5'000'000ULL);
+  }
+  packed.compact_name_u16_ = {0, 1, 0, 1};
+  packed.RebuildLevelToGroupIndex();
+
+  EXPECT_EQ(packed.EntryNameId(g0, 0), 1u);
+  EXPECT_EQ(packed.EntryNameId(g0, 1), 2u);
+  EXPECT_EQ(packed.EntryNameId(g0, 2), 0u);  // Past g0's end_level.
+  EXPECT_EQ(packed.EntryNameId(g1, 0), 0u);  // Before g1's group_start_event.
+  EXPECT_EQ(packed.EntryNameId(g1, 2), 3u);
+  EXPECT_EQ(packed.EntryNameId(g1, 3), 4u);
+  EXPECT_EQ(packed.EntryNameId(99), 0u);  // Out of range, must not alias g0.
+  EXPECT_EQ(packed.GetEntryName(g0, 1), "g0_b");
+  EXPECT_EQ(packed.GetEntryName(g1, 2), "g1_a");
+
+  ColorPalette palette = ColorPalette::Default();
+  Timeline timeline(palette);
+  timeline.SetTimelineData(std::move(packed));
+  const Group& tl_g1 = timeline.timeline_data().groups[1];
+  EXPECT_EQ(timeline.GetEventName(&tl_g1, 2), "g1_a");
+  EXPECT_EQ(timeline.GetEventName(&tl_g1, -1), "");
+}
+
+TEST(TimelineTest, FallbackMatchRejectsNaNStartAndDuration) {
+  const double kNaN = std::numeric_limits<double>::quiet_NaN();
+
+  // 1. Packed contiguous level-binary-search path.
+  {
+    ColorPalette palette = ColorPalette::Default();
+    Timeline timeline(palette);
+    Group thr = MakeThreadGroup("T0", -1, 0, 1, /*expanded=*/true, 2, 20);
+    FlameChartTimelineData data = MakePackedContiguousTimelineData(
+        {"", "Kernel"}, {thr}, /*num_levels=*/1,
+        {{.level = 0,
+          .start_ps = 100'000'000ULL,
+          .total_ps = 20'000'000ULL,
+          .name_id = 1}});
+    ASSERT_TRUE(data.HasContiguousLevelOrder());
+    ASSERT_TRUE(data.all_levels_start_sorted);
+    timeline.SetTimelineData(std::move(data));
+    timeline.SetSearchQuery("Kernel");
+    ParsedTraceEvents results;
+    results.flame_events = {
+        TraceEvent{.ph = Phase::kComplete,
+                   .event_id = 1,
+                   .pid = 2,
+                   .tid = 20,
+                   .name = "Kernel",
+                   .ts = kNaN,
+                   .dur = 20.0},
+        TraceEvent{.ph = Phase::kComplete,
+                   .event_id = 2,
+                   .pid = 2,
+                   .tid = 20,
+                   .name = "Kernel",
+                   .ts = 100.0,
+                   .dur = kNaN},
+        TraceEvent{.ph = Phase::kComplete,
+                   .event_id = 3,
+                   .pid = 2,
+                   .tid = 20,
+                   .name = "Kernel",
+                   .ts = 100.0,
+                   .dur = 20.0},
+    };
+    timeline.SetSearchResults(results);
+    const std::vector<Timeline::SearchResult>& mapped =
+        timeline.get_search_results_for_test();
+    ASSERT_EQ(mapped.size(), 3u);
+    int matched_count = 0;
+    for (const Timeline::SearchResult& r : mapped) {
+      if (std::isnan(r.start_time) || std::isnan(r.duration)) {
+        EXPECT_EQ(r.loaded_index, -1);
+      } else {
+        EXPECT_EQ(r.loaded_index, 0);
+        ++matched_count;
+      }
+    }
+    EXPECT_EQ(matched_count, 1);
+  }
+
+  // 2. Legacy bucket path with NaN candidate duration and NaN query duration.
+  {
+    ColorPalette palette = ColorPalette::Default();
+    Timeline timeline(palette);
+    FlameChartTimelineData data;
+    data.groups = {MakeThreadGroup("T0", -1, 0, 1, /*expanded=*/true, 2, 20)};
+    data.entry_names = {"Marker", "FiniteOp"};
+    data.entry_levels = {0, 0};
+    data.entry_start_times = {50.0, 100.0};
+    data.entry_total_times = {kNaN, 20.0};
+    data.level_offsets = {0, 2};
+    data.level_event_indices = {0, 1};
+    timeline.SetTimelineData(std::move(data));
+    timeline.SetSearchQuery("Op");
+    ParsedTraceEvents results;
+    results.flame_events = {
+        TraceEvent{.ph = Phase::kComplete,
+                   .event_id = 10,
+                   .pid = 2,
+                   .tid = 20,
+                   .name = "Marker",
+                   .ts = 50.0,
+                   .dur = 10.0},
+        TraceEvent{.ph = Phase::kComplete,
+                   .event_id = 11,
+                   .pid = 2,
+                   .tid = 20,
+                   .name = "FiniteOp",
+                   .ts = 100.0,
+                   .dur = kNaN},
+        TraceEvent{.ph = Phase::kComplete,
+                   .event_id = 12,
+                   .pid = 2,
+                   .tid = 20,
+                   .name = "FiniteOp",
+                   .ts = 100.0,
+                   .dur = 20.0},
+    };
+    timeline.SetSearchResults(results);
+    const std::vector<Timeline::SearchResult>& mapped =
+        timeline.get_search_results_for_test();
+    ASSERT_EQ(mapped.size(), 3u);
+    int matched_count = 0;
+    for (const Timeline::SearchResult& r : mapped) {
+      if (r.name == "Marker" || std::isnan(r.duration)) {
+        EXPECT_EQ(r.loaded_index, -1);
+      } else {
+        EXPECT_EQ(r.loaded_index, 1);
+        ++matched_count;
+      }
+    }
+    EXPECT_EQ(matched_count, 1);
+  }
+
+  // 3. Legacy bucket path with NaN candidate start_us interleaved between
+  // finite start times (must be filtered before SortFallbackBuckets).
+  {
+    ColorPalette palette = ColorPalette::Default();
+    Timeline timeline(palette);
+    FlameChartTimelineData data;
+    data.groups = {MakeThreadGroup("T0", -1, 0, 1, /*expanded=*/true, 2, 20)};
+    data.entry_names = {"SameOp", "SameOp", "SameOp"};
+    data.entry_levels = {0, 0, 0};
+    data.entry_start_times = {100.0, kNaN, 50.0};
+    data.entry_total_times = {10.0, 10.0, 10.0};
+    data.level_offsets = {0, 3};
+    data.level_event_indices = {0, 1, 2};
+    timeline.SetTimelineData(std::move(data));
+    timeline.SetSearchQuery("SameOp");
+    ParsedTraceEvents results;
+    results.flame_events = {
+        TraceEvent{.ph = Phase::kComplete,
+                   .event_id = 20,
+                   .pid = 2,
+                   .tid = 20,
+                   .name = "SameOp",
+                   .ts = 50.0,
+                   .dur = 10.0},
+        TraceEvent{.ph = Phase::kComplete,
+                   .event_id = 21,
+                   .pid = 2,
+                   .tid = 20,
+                   .name = "SameOp",
+                   .ts = 100.0,
+                   .dur = 10.0},
+    };
+    timeline.SetSearchResults(results);
+    const std::vector<Timeline::SearchResult>& mapped =
+        timeline.get_search_results_for_test();
+    ASSERT_EQ(mapped.size(), 2u);
+    for (const Timeline::SearchResult& r : mapped) {
+      if (r.start_time == 50.0) {
+        EXPECT_EQ(r.loaded_index, 2);
+      } else {
+        EXPECT_DOUBLE_EQ(r.start_time, 100.0);
+        EXPECT_EQ(r.loaded_index, 0);
+      }
+    }
+  }
+}
+
+TEST(TimelineTest,
+     MissingLevelMetadataDoesNotAliasGroupZeroInScheduleOrMetrics) {
+  ColorPalette palette = ColorPalette::Default();
+  Timeline timeline(palette);
+  timeline.set_event_tooltip_enabled(false);
+
+  FlameChartTimelineData data;
+  data.interned_string_pool = {"", "vadd.f32"};
+  data.groups = {MakeThreadGroup("VALU", -1, 0, 1, /*expanded=*/true, 1, 10)};
+  data.packed_start_ps_.PushBack(10'000'000ULL);
+  data.packed_total_ps_.PushBack(5'000'000ULL);
+  data.entry_name_indices = {1u};
+  // Packed layout with empty level 0 and missing entry_levels:
+  // EntryLevel(0) == 0 ("VALU"), whereas GetEntryLevelSafe(0) == -1 (must not
+  // alias group 0 "VALU" in schedule sync or metrics JSON).
+  data.level_offsets = {0, 0};
+  ASSERT_TRUE(data.entry_levels.empty());
+  ASSERT_FALSE(data.HasContiguousLevelOrder());
+
+  EventData multi_detail;
+  timeline.set_event_callback(
+      [&](absl::string_view type, const EventData& detail) {
+        if (type == kEventsSelected) multi_detail = detail;
+      });
+  timeline.SetTimelineData(std::move(data));
+
+  EntryBitset& sel = timeline.selected_event_indices_for_test();
+  sel.clear();
+  sel.ResizeZeroed(1);
+  sel.insert(0);
+  timeline.CalculateAndEmitMetrics_for_test();
+
+  ASSERT_TRUE(multi_detail.contains("totalInstructions"));
+  EXPECT_EQ(std::any_cast<int>(multi_detail.at("totalInstructions")), 0);
+  ASSERT_TRUE(multi_detail.contains("selectedEvents"));
+  const auto& sel_events = std::any_cast<const std::vector<EventData>&>(
+      multi_detail.at("selectedEvents"));
+  ASSERT_EQ(sel_events.size(), 1u);
+  EXPECT_EQ(std::any_cast<std::string>(sel_events[0].at("trackName")), "");
+  ASSERT_TRUE(multi_detail.contains(kEventsSelectedData));
+  EXPECT_THAT(
+      std::any_cast<std::string>(multi_detail.at(kEventsSelectedData)),
+      ::testing::Not(::testing::HasSubstr("\"track\":\"VALU\"")));
+}
+
+TEST(TimelineTest, RawPrefixMaxEndsSkipsLeadingPositiveOutOfBoundsIndex) {
+  ColorPalette palette = ColorPalette::Default();
+  Timeline timeline(palette);
+
+  FlameChartTimelineData data;
+  data.groups = {MakeThreadGroup("T0", -1, 0, 1, /*expanded=*/true, 1, 10)};
+  data.entry_names = {"outer", "inner"};
+  data.entry_levels = {0, 0};
+  // Event 0 ends at 50.0, event 1 ends at 30.0 -> non-monotonic level.
+  data.entry_start_times = {10.0, 20.0};
+  data.entry_total_times = {40.0, 10.0};
+  data.level_offsets = {0, 3};
+  // Leading positive OOB index must stay at `lowest()` rather than being
+  // clamped to 0.0 via out-of-bounds `EntryStartUs`/`EntryTotalUs`.
+  data.level_event_indices = {999, 0, 1};
+
+  timeline.SetTimelineData(std::move(data));
+  const std::vector<Timeline::LevelMipPyramid>& pyramids =
+      timeline.level_mip_pyramids_for_test();
+  ASSERT_EQ(pyramids.size(), 1u);
+  ASSERT_EQ(pyramids[0].raw_prefix_max_ends.size(), 3u);
+  EXPECT_LT(pyramids[0].raw_prefix_max_ends[0], 0.0);
+  EXPECT_DOUBLE_EQ(pyramids[0].raw_prefix_max_ends[1], 50.0);
+  EXPECT_DOUBLE_EQ(pyramids[0].raw_prefix_max_ends[2], 50.0);
+}
+
+TEST_F(RealTimelineImGuiFixture,
+       DrawFlowsResolvesLegacyFlowIdsOnPackedEventsWithoutEntryEventIds) {
+  FlameChartTimelineData data;
+  data.interned_string_pool = {"", "src_op", "dst_op"};
+  data.groups = {MakeThreadGroup("T0", -1, 0, 1, /*expanded=*/true, 1, 10)};
+  data.groups[0].local_name_ids = {0, 1, 2};
+  data.level_offsets = {0, 2};
+  data.packed_start_ps_.PushBack(100'000'000ULL);
+  data.packed_total_ps_.PushBack(50'000'000ULL);
+  data.compact_name_u16_.push_back(1);
+  data.packed_start_ps_.PushBack(300'000'000ULL);
+  data.packed_total_ps_.PushBack(50'000'000ULL);
+  data.compact_name_u16_.push_back(2);
+  ASSERT_TRUE(data.entry_event_ids.empty());
+  ASSERT_TRUE(data.flow_ids_by_event_index.empty());
+
+  constexpr ImU32 kLegacyFlowColor = IM_COL32(210, 45, 180, 255);
+  const FlowLine legacy_flow{
+      .source_ts = 100.0,
+      .target_ts = 300.0,
+      .source_level = 0,
+      .target_level = 0,
+      .color = kLegacyFlowColor,
+      .category = tsl::profiler::ContextType::kGeneric,
+  };
+  data.flow_lines.push_back(legacy_flow);
+  const EventId src_id = GenerateEventId("src_op", 100.0, 50.0);
+  data.flow_ids_by_event_id[src_id] = {"legacy_flow"};
+  data.flow_lines_by_flow_id["legacy_flow"] = {legacy_flow};
+
+  timeline_.SetTimelineData(std::move(data));
+  timeline_.set_data_time_range({0.0, 1000.0});
+  timeline_.SetVisibleRange({0.0, 1000.0}, /*animate=*/false);
+  timeline_.SetVisibleFlowCategories({});
+
+  auto count_legacy_flow_vertices = [&]() {
+    SimulateFrame();
+    ImGui::Render();
+    const ImDrawData* const dd = ImGui::GetDrawData();
+    if (dd == nullptr) return 0;
+    int count = 0;
+    for (int n = 0; n < dd->CmdListsCount; ++n) {
+      for (int v = 0; v < dd->CmdLists[n]->VtxBuffer.Size; ++v) {
+        if (dd->CmdLists[n]->VtxBuffer[v].col == kLegacyFlowColor) {
+          ++count;
+        }
+      }
+    }
+    return count;
+  };
+
+  timeline_.set_selected_event_index_for_test(0);
+  EXPECT_GT(count_legacy_flow_vertices(), 0);
+
+  timeline_.set_selected_event_index_for_test(1);
+  EXPECT_EQ(count_legacy_flow_vertices(), 0);
+}
+
+TEST(TimelineTest,
+     FallbackMatchFallsBackToEntryNamesWhenInternedPoolAndEntryNamesCoexist) {
+  ColorPalette palette = ColorPalette::Default();
+  Timeline timeline(palette);
+
+  FlameChartTimelineData data;
+  data.groups = {MakeThreadGroup("T0", -1, 0, 1, /*expanded=*/true, 2, 20)};
+  // Both `interned_string_pool` and `entry_names` are non-empty, with an OOB
+  // pool sentinel in `entry_name_indices` so `GetEntryName` falls back to
+  // `entry_names`. `BuildFallbackMap` must disable the name-ID bitset fast
+  // path when `entry_names` is non-empty.
+  data.interned_string_pool = {""};
+  data.entry_name_indices = {1u};
+  data.entry_names = {"MixedFallbackOp"};
+  data.entry_levels = {0};
+  data.entry_start_times = {100.0};
+  data.entry_total_times = {20.0};
+  data.level_offsets = {0, 1};
+  data.level_event_indices = {0};
+
+  timeline.SetTimelineData(std::move(data));
+  timeline.SetSearchQuery("Mixed");
+  ParsedTraceEvents results;
+  results.flame_events = {
+      TraceEvent{.ph = Phase::kComplete,
+                 .event_id = 42,
+                 .pid = 2,
+                 .tid = 20,
+                 .name = "MixedFallbackOp",
+                 .ts = 100.0,
+                 .dur = 20.0},
+  };
+  timeline.SetSearchResults(results);
+  const std::vector<Timeline::SearchResult>& mapped =
+      timeline.get_search_results_for_test();
+  ASSERT_EQ(mapped.size(), 1u);
+  EXPECT_EQ(mapped[0].loaded_index, 0);
+}
+
+TEST(TimelineTest, GetEventColorOutOfRangeDoesNotReadInternedPoolByEventIndex) {
+  ColorPalette palette = ColorPalette::Default();
+  ASSERT_TRUE(palette
+                  .SetTraceColors({IM_COL32(10, 20, 30, 255),
+                                   IM_COL32(40, 50, 60, 255),
+                                   IM_COL32(70, 80, 90, 255),
+                                   IM_COL32(100, 110, 120, 255)})
+                  .ok());
+  const ImU32 empty_name_color = GetColorForId("", palette.GetTraceColors());
+
+  // Pick a string whose hash maps to a color different from `""`.
+  std::string distinct_name;
+  for (int i = 0; i < 64; ++i) {
+    const std::string candidate = absl::StrCat("distinct_op_", i);
+    if (GetColorForId(candidate, palette.GetTraceColors()) !=
+        empty_name_color) {
+      distinct_name = candidate;
+      break;
+    }
+  }
+  ASSERT_FALSE(distinct_name.empty());
+
+  FlameChartTimelineData data;
+  data.groups = {MakeThreadGroup("T0", -1, 0, 1, /*expanded=*/true, 1, 10)};
+  data.interned_string_pool = {"", "only_event", distinct_name};
+  data.entry_name_indices = {1u};
+  data.entry_levels = {0};
+  data.entry_start_times = {10.0};
+  data.entry_total_times = {5.0};
+  data.level_event_indices = {0};
+  data.level_offsets = {0, 1};
+
+  Timeline timeline(palette);
+  timeline.SetTimelineData(std::move(data));
+
+  // Event index 2 is >= total_events() (1) but < entry_colors_.size() (3).
+  // It must fall through to empty-name coloring rather than reading
+  // entry_colors_[2] (`distinct_name`).
+  EXPECT_EQ(timeline.get_event_color_for_test(2), empty_name_color);
+  EXPECT_NE(timeline.get_event_color_for_test(2),
+            GetColorForId(distinct_name, palette.GetTraceColors()));
+}
+
+TEST(TimelineTest, MatchesSearchQueryDirectColumnarArgsPrecedenceAndDefaults) {
+  ColorPalette palette = ColorPalette::Default();
+  Timeline timeline(palette);
+
+  FlameChartTimelineData data = MakePackedContiguousTimelineData(
+      {"", "plain_a", "plain_b"},
+      {MakeThreadGroup("XLA Ops", -1, 0, 1, /*expanded=*/true, 1, 10)},
+      /*num_levels=*/1,
+      {
+          {.level = 0,
+           .start_ps = 10'000'000ULL,
+           .total_ps = 5'000'000ULL,
+           .name_id = 1},
+          {.level = 0,
+           .start_ps = 20'000'000ULL,
+           .total_ps = 5'000'000ULL,
+           .name_id = 2},
+      });
+  data.hlo_op_table = {"", "fusion.42", "overridden_op"};
+  data.hlo_module_table = {"", "mod_alpha", std::string(kHloModuleDefault)};
+
+  // Event 0: columnar uid, group_id, hlo_op, and non-default hlo_module.
+  data.non_zero_uids_by_event_index.Append(0, 777123u);
+  data.sparse_entry_group_ids.AppendRange(0, 1, 9911);
+  data.sparse_entry_hlo_op_indices.AppendRange(0, 1, 1);
+  data.sparse_entry_hlo_module_indices.AppendRange(0, 1, 1);
+
+  // Event 1: sparse_entry_args overrides uid/group_id/hlo_op; columnar
+  // hlo_module is `kHloModuleDefault` ("none") which must be ignored.
+  data.non_zero_uids_by_event_index.Append(1, 888456u);
+  data.sparse_entry_group_ids.AppendRange(1, 2, 5544);
+  data.sparse_entry_hlo_op_indices.AppendRange(1, 2, 2);
+  data.sparse_entry_hlo_module_indices.AppendRange(1, 2, 2);
+  data.sparse_entry_args[1] = {
+      {"uid", "custom_uid"},
+      {"group_id", "custom_gid"},
+      {std::string(kHloOp), "custom_op"},
+  };
+
+  timeline.SetTimelineData(std::move(data));
+
+  timeline.SetSearchQuery("777123");
+  EXPECT_EQ(timeline.get_search_results_count(), 1);
+  EXPECT_TRUE(timeline.get_matching_event_indices_for_test().contains(0));
+
+  timeline.SetSearchQuery("9911");
+  EXPECT_EQ(timeline.get_search_results_count(), 1);
+  EXPECT_TRUE(timeline.get_matching_event_indices_for_test().contains(0));
+
+  timeline.SetSearchQuery("fusion.42");
+  EXPECT_EQ(timeline.get_search_results_count(), 1);
+  EXPECT_TRUE(timeline.get_matching_event_indices_for_test().contains(0));
+
+  timeline.SetSearchQuery("mod_alpha");
+  EXPECT_EQ(timeline.get_search_results_count(), 1);
+  EXPECT_TRUE(timeline.get_matching_event_indices_for_test().contains(0));
+
+  // Sparse overrides must shadow columnar uid/group_id/hlo_op values.
+  timeline.SetSearchQuery("888456");
+  EXPECT_EQ(timeline.get_search_results_count(), 0);
+  timeline.SetSearchQuery("5544");
+  EXPECT_EQ(timeline.get_search_results_count(), 0);
+  timeline.SetSearchQuery("overridden_op");
+  EXPECT_EQ(timeline.get_search_results_count(), 0);
+
+  // Sparse override values themselves still match.
+  timeline.SetSearchQuery("custom_op");
+  EXPECT_EQ(timeline.get_search_results_count(), 1);
+  EXPECT_TRUE(timeline.get_matching_event_indices_for_test().contains(1));
+
+  // Default HLO module ("none") must not match.
+  timeline.SetSearchQuery(kHloModuleDefault);
+  EXPECT_EQ(timeline.get_search_results_count(), 0);
+}
+
+TEST(TimelineTest, FindEventIndexAtRespectsEndBound) {
+  FlameChartTimelineData data = MakePackedContiguousTimelineData(
+      {"", "op_a", "op_b"},
+      {MakeThreadGroup("T0", -1, 0, 1, /*expanded=*/true, 1, 10)},
+      /*num_levels=*/1,
+      {
+          {.level = 0,
+           .start_ps = 10'000'000ULL,
+           .total_ps = 5'000'000ULL,
+           .name_id = 1},
+          {.level = 0,
+           .start_ps = 20'000'000ULL,
+           .total_ps = 5'000'000ULL,
+           .name_id = 2},
+      });
+  // Exact end of op_a (15.0 us): closed includes it, half-open excludes it.
+  EXPECT_EQ(
+      data.FindEventIndexAt(0, 15.0,
+                            FlameChartTimelineData::EndBound::kInclusive),
+      0);
+  EXPECT_EQ(
+      data.FindEventIndexAt(0, 15.0,
+                            FlameChartTimelineData::EndBound::kExclusive),
+      -1);
+  // Start of op_b (20.0 us): included in both modes.
+  EXPECT_EQ(
+      data.FindEventIndexAt(0, 20.0,
+                            FlameChartTimelineData::EndBound::kInclusive),
+      1);
+  EXPECT_EQ(
+      data.FindEventIndexAt(0, 20.0,
+                            FlameChartTimelineData::EndBound::kExclusive),
+      1);
+  EXPECT_TRUE(data.HasPackedColumns());
+}
+
+TEST(TimelineTest, EntryNameIdDoesNotAliasWideGroupOnUnownedLevel) {
+  FlameChartTimelineData data;
+  data.interned_string_pool = {"", "wide_group_op"};
+  Group wide_grp =
+      MakeThreadGroup("Wide", -1, /*start_level=*/1, /*level_count=*/1,
+                      /*expanded=*/true, /*pid=*/1, /*tid=*/10);
+  wide_grp.wide_name_ids = true;
+  wide_grp.name_offset = 0;
+  data.groups = {wide_grp};
+  // Event 0 sits on valid level 0 (unowned by any group); event 1 sits on
+  // level 1 owned by `wide_grp`.
+  data.level_offsets = {0, 1, 2};
+  data.packed_start_ps_.PushBack(1'000'000ULL);
+  data.packed_total_ps_.PushBack(2'000'000ULL);
+  data.packed_start_ps_.PushBack(5'000'000ULL);
+  data.packed_total_ps_.PushBack(2'000'000ULL);
+  data.compact_name_u32_.push_back(1);
+  data.RebuildLevelToGroupIndex();
+
+  EXPECT_EQ(data.EntryNameId(0), 0u);
+  EXPECT_EQ(data.GetEntryName(0), "");
+  EXPECT_EQ(data.EntryNameId(1), 1u);
+  EXPECT_EQ(data.GetEntryName(1), "wide_group_op");
+}
+
+TEST(TimelineTest, ForEachEntryArgLegacySparseOobAndSparseFallbackSuppression) {
+  // 1. Legacy DataProvider layout with sparse args emits only sparse args.
+  FlameChartTimelineData legacy;
+  legacy.entry_names = {"legacy_op"};
+  legacy.entry_arg_flags = {FlameChartTimelineData::kEntryArgHasUid |
+                            FlameChartTimelineData::kEntryArgHloOpFromName};
+  legacy.entry_serials = {77};
+  legacy.entry_hlo_module_ids = {1};
+  legacy.hlo_module_names = {"legacy_mod"};
+  legacy.sparse_entry_args[0] = {{"only_sparse", "yes"}};
+  const absl::flat_hash_map<std::string, std::string> legacy_args =
+      legacy.GetEntryArgs(0);
+  EXPECT_THAT(legacy_args,
+              UnorderedElementsAre(Pair("only_sparse", "yes")));
+
+  // 2. Out-of-range non-sparse lookup emits no args even with HLO metadata.
+  FlameChartTimelineData oob;
+  oob.hlo_module_table = {"", "mod_a"};
+  oob.hlo_track_rules.push_back(FlameChartTimelineData::HloTrackRule{
+      .begin_entry = 0, .end_entry = 10, .default_module_index = 1});
+  EXPECT_TRUE(oob.GetEntryArgs(5).empty());
+
+  // 3. Sparse-only entry with empty name/packed columns suppresses synthetic
+  // kHloModuleDefault until columnar uid or group_id metadata is present.
+  FlameChartTimelineData sparse_only;
+  sparse_only.hlo_module_table = {"", "mod_a"};
+  sparse_only.sparse_entry_args[0] = {{"custom", "v0"}};
+  EXPECT_THAT(sparse_only.GetEntryArgs(0),
+              UnorderedElementsAre(Pair("custom", "v0")));
+
+  sparse_only.sparse_entry_args[1] = {{"custom", "v1"}};
+  sparse_only.non_zero_uids_by_event_index.Append(1, 901u);
+  EXPECT_THAT(
+      sparse_only.GetEntryArgs(1),
+      UnorderedElementsAre(Pair("custom", "v1"), Pair("uid", "901"),
+                           Pair(std::string(kHloModule),
+                                std::string(kHloModuleDefault))));
+
+  sparse_only.sparse_entry_args[2] = {{"custom", "v2"}};
+  sparse_only.sparse_entry_group_ids.Append(2, 42);
+  EXPECT_THAT(
+      sparse_only.GetEntryArgs(2),
+      UnorderedElementsAre(Pair("custom", "v2"), Pair("group_id", "42"),
+                           Pair(std::string(kHloModule),
+                                std::string(kHloModuleDefault))));
+}
+
+TEST(TimelineTest, ForEachEntryArgMatchesGetEntryArgsAndStopsEarly) {
+  FlameChartTimelineData data = MakePackedContiguousTimelineData(
+      {"", "plain_op"},
+      {MakeThreadGroup("T0", -1, 0, 1, /*expanded=*/true, 1, 10)},
+      /*num_levels=*/1,
+      {{.level = 0,
+        .start_ps = 10'000'000ULL,
+        .total_ps = 5'000'000ULL,
+        .name_id = 1}});
+  data.hlo_module_table = {"", "columnar_mod"};
+  data.hlo_op_table = {"", "columnar_op"};
+  data.non_zero_uids_by_event_index.Append(0, 12345u);
+  data.sparse_entry_group_ids.Append(0, 6789);
+  data.sparse_entry_hlo_op_indices.Append(0, 1);
+  data.sparse_entry_hlo_module_indices.Append(0, 1);
+  data.sparse_entry_args[0] = {
+      {"custom", "val"},
+      {std::string(kHloModule), "shadowed_sparse_mod"},
+  };
+
+  const absl::flat_hash_map<std::string, std::string> args =
+      data.GetEntryArgs(0);
+  EXPECT_EQ(args.at(std::string(kHloModule)), "columnar_mod");
+  EXPECT_EQ(args.at(std::string(kHloOp)), "columnar_op");
+  EXPECT_EQ(args.at("uid"), "12345");
+  EXPECT_EQ(args.at("group_id"), "6789");
+  EXPECT_EQ(args.at("custom"), "val");
+
+  // Early-stop stops after the very first visited pair.
+  int visited = 0;
+  data.ForEachEntryArg(0, [&](absl::string_view, absl::string_view) {
+    ++visited;
+    return false;
+  });
+  EXPECT_EQ(visited, 1);
+
+  // Shadowed sparse kHloModule must not falsely match search.
+  ColorPalette palette = ColorPalette::Default();
+  Timeline timeline(palette);
+  timeline.SetTimelineData(std::move(data));
+  timeline.SetSearchQuery("shadowed_sparse_mod");
+  EXPECT_EQ(timeline.get_search_results_count(), 0);
+  timeline.SetSearchQuery("columnar_mod");
+  EXPECT_EQ(timeline.get_search_results_count(), 1);
+}
+
+TEST(TimelineTest, SetSearchResultsLocalMergeOnPackedContiguousLevels) {
+  ColorPalette palette = ColorPalette::Default();
+  Timeline timeline(palette);
+  FlameChartTimelineData data = MakePackedContiguousTimelineData(
+      {"", "prefix_hit", "mid_prefix_hit", "arg_only_op"},
+      {MakeThreadGroup("T0", -1, 0, 1, /*expanded=*/true, 7, 70)},
+      /*num_levels=*/1,
+      {
+          {.level = 0,
+           .start_ps = 10'000'000ULL,
+           .total_ps = 5'000'000ULL,
+           .name_id = 1},
+          {.level = 0,
+           .start_ps = 20'000'000ULL,
+           .total_ps = 5'000'000ULL,
+           .name_id = 2},
+          {.level = 0,
+           .start_ps = 30'000'000ULL,
+           .total_ps = 5'000'000ULL,
+           .name_id = 3},
+      });
+  data.hlo_module_table = {"", "prefix_module"};
+  data.sparse_entry_hlo_module_indices.AppendRange(2, 3, 1);
+  ASSERT_TRUE(data.HasContiguousLevelOrder());
+  timeline.SetTimelineData(std::move(data));
+
+  timeline.SetSearchQuery("prefix");
+  EXPECT_EQ(timeline.get_search_results_count(), 3);
+
+  // Backend returns no results; local merge skips prefix-matched event 0
+  // (`prefix_hit`) but merges substring event 1 (`mid_prefix_hit`) and arg
+  // event 2 (`prefix_module`) with hoisted group pid/tid.
+  timeline.SetSearchResults(ParsedTraceEvents{});
+  const std::vector<Timeline::SearchResult>& results =
+      timeline.get_search_results_for_test();
+  ASSERT_EQ(results.size(), 2u);
+  EXPECT_EQ(results[0].loaded_index, 1);
+  EXPECT_EQ(results[0].pid, 7);
+  EXPECT_EQ(results[0].tid, 70);
+  EXPECT_EQ(results[1].loaded_index, 2);
+  EXPECT_EQ(results[1].pid, 7);
+  EXPECT_EQ(results[1].tid, 70);
+}
+
+TEST(TimelineTest, FallbackMatchIgnoresOutOfBoundsLevelEventIndices) {
+  ColorPalette palette = ColorPalette::Default();
+  Timeline timeline(palette);
+
+  FlameChartTimelineData data;
+  data.groups = {MakeThreadGroup("T0", -1, 0, 1, /*expanded=*/true, 3, 30)};
+  data.entry_names = {"real_op"};
+  data.entry_levels = {0};
+  data.entry_start_times = {100.0};
+  data.entry_total_times = {20.0};
+  data.level_offsets = {0, 1};
+  // Corrupt out-of-bounds event index (99 >= total_events() == 1) with size
+  // equal to num_loaded so BuildLevelOrderedFallbackBuckets runs.
+  data.level_event_indices = {99};
+
+  timeline.SetTimelineData(std::move(data));
+  timeline.SetSearchQuery("unnamed");
+  ParsedTraceEvents results;
+  results.flame_events = {
+      TraceEvent{.ph = Phase::kComplete,
+                 .event_id = 55,
+                 .pid = 3,
+                 .tid = 30,
+                 .name = "",
+                 .ts = 0.0,
+                 .dur = 0.0},
+  };
+  timeline.SetSearchResults(results);
+  const std::vector<Timeline::SearchResult>& mapped =
+      timeline.get_search_results_for_test();
+  ASSERT_EQ(mapped.size(), 1u);
+  EXPECT_EQ(mapped[0].loaded_index, -1);
+  EXPECT_FALSE(timeline.get_matching_event_indices_for_test().contains(99));
+}
+
+TEST(TimelineTest,
+     FallbackMatchFallsBackToFlatScanWhenLevelOffsetsEmptyWithIndices) {
+  ColorPalette palette = ColorPalette::Default();
+  Timeline timeline(palette);
+
+  FlameChartTimelineData data;
+  data.entry_names = {"flat_scan_op"};
+  data.entry_levels = {0};
+  data.entry_start_times = {50.0};
+  data.entry_total_times = {10.0};
+  // level_offsets left empty (num_levels == 0) while level_event_indices has
+  // size == num_loaded; BuildFallbackMap must fall back to the flat scan.
+  data.level_event_indices = {0};
+
+  timeline.SetTimelineData(std::move(data));
+  timeline.SetSearchQuery("flat_scan_op");
+  ParsedTraceEvents results;
+  results.flame_events = {
+      TraceEvent{.ph = Phase::kComplete,
+                 .event_id = 77,
+                 .pid = 0,
+                 .tid = 0,
+                 .name = "flat_scan_op",
+                 .ts = 50.0,
+                 .dur = 10.0},
+  };
+  timeline.SetSearchResults(results);
+  const std::vector<Timeline::SearchResult>& mapped =
+      timeline.get_search_results_for_test();
+  ASSERT_EQ(mapped.size(), 1u);
+  EXPECT_EQ(mapped[0].loaded_index, 0);
+}
+
+TEST_F(RealTimelineImGuiFixture,
+       ZoomEventAndGetSelectionTimeRangeRejectUntimedEventIndices) {
+  FlameChartTimelineData data;
+  data.groups = {MakeThreadGroup("T0", -1, 0, 1, /*expanded=*/true, 1, 10)};
+  data.entry_names = {"timed_op", "untimed_op"};
+  data.entry_levels = {0, 0};
+  data.entry_start_times = {10.0, 50.0};
+  // Truncated entry_total_times: only index 0 is timed (TimedEventCount == 1).
+  data.entry_total_times = {5.0};
+  data.level_offsets = {0, 2};
+  data.level_event_indices = {0, 1};
+
+  timeline_.SetTimelineData(std::move(data));
+  timeline_.set_data_time_range({0.0, 100.0});
+  timeline_.SetVisibleRange({0.0, 100.0}, /*animate=*/false);
+
+  timeline_.ZoomEvent(1);
+  EXPECT_EQ(timeline_.selected_event_index(), -1);
+
+  auto press_m = [&]() {
+    ImGuiIO& io = ImGui::GetIO();
+    io.AddKeyEvent(ImGuiKey_M, true);
+    SimulateFrame();
+    ImGui::Render();
+    io.AddKeyEvent(ImGuiKey_M, false);
+    SimulateFrame();
+    ImGui::Render();
+  };
+
+  timeline_.set_selected_event_index_for_test(1);
+  press_m();
+  EXPECT_THAT(timeline_.selected_time_ranges(), IsEmpty());
+
+  timeline_.set_selected_event_index_for_test(-2);
+  press_m();
+  EXPECT_THAT(timeline_.selected_time_ranges(), IsEmpty());
+
+  timeline_.set_selected_event_index_for_test(0);
+  press_m();
+  ASSERT_EQ(timeline_.selected_time_ranges().size(), 1u);
+  EXPECT_DOUBLE_EQ(timeline_.selected_time_ranges()[0].start(), 10.0);
+  EXPECT_DOUBLE_EQ(timeline_.selected_time_ranges()[0].end(), 15.0);
+}
+
+TEST(TimelineTest, LevelEventsViewStartIndexTracksContiguousSubranges) {
+  const LevelEventsView full(10, 15);
+  EXPECT_TRUE(full.is_contiguous());
+  EXPECT_EQ(full.start_index(), 10u);
+  EXPECT_EQ(full.size(), 5u);
+
+  const LevelEventsView sub = full.Subrange(2, 2);
+  EXPECT_TRUE(sub.is_contiguous());
+  EXPECT_EQ(sub.start_index(), 12u);
+  EXPECT_EQ(sub.size(), 2u);
+  EXPECT_EQ(sub[0], 12);
+  EXPECT_EQ(sub[1], 13);
+}
+
+TEST(TimelineTest, ForEachEntryArgDoesNotTruncate64BitIndexIntoUidColumn) {
+  FlameChartTimelineData data;
+  data.entry_names = {"op_0"};
+  data.non_zero_uids_by_event_index.Append(0, 4242u);
+  if constexpr (sizeof(size_t) > sizeof(uint32_t)) {
+    const size_t huge_index = size_t{1} << 32;
+    data.sparse_entry_args[huge_index] = {{"custom", "only"}};
+    const absl::flat_hash_map<std::string, std::string> args =
+        data.GetEntryArgs(huge_index);
+    EXPECT_EQ(args.at("custom"), "only");
+    EXPECT_FALSE(args.contains("uid"));
+  }
+}
+
+TEST(TimelineTest,
+     MultiSelectionScheduleDetailsResolvesFlameGroupPastSharedStartCounter) {
+  ColorPalette palette = ColorPalette::Default();
+  Timeline timeline(palette);
+  timeline.set_event_tooltip_enabled(false);
+
+  FlameChartTimelineData data;
+  Group counter_grp;
+  counter_grp.type = Group::Type::kCounter;
+  counter_grp.name = "Utilization";
+  counter_grp.start_level = 0;
+  counter_grp.level_count = 1;
+  counter_grp.nesting_level = 1;
+  counter_grp.expanded = true;
+  Group valu_grp =
+      MakeThreadGroup("VALU", -1, /*start_level=*/0, /*level_count=*/1, true);
+  data.groups = {counter_grp, valu_grp};
+  data.interned_string_pool = {"", "vadd.f32"};
+  data.packed_start_ps_.PushBack(10'000'000ULL);
+  data.packed_total_ps_.PushBack(5'000'000ULL);
+  data.entry_name_indices = {1u};
+  data.level_offsets = {0, 1};
+
+  EventData emitted;
+  timeline.set_event_callback([&](absl::string_view type, const EventData& d) {
+    if (type == kEventsSelected) emitted = d;
+  });
+  timeline.SetTimelineData(std::move(data));
+
+  EntryBitset& sel = timeline.selected_event_indices_for_test();
+  sel.clear();
+  sel.ResizeZeroed(1);
+  sel.insert(0);
+  timeline.CalculateAndEmitMetrics_for_test();
+
+  ASSERT_TRUE(emitted.contains("totalInstructions"));
+  EXPECT_EQ(std::any_cast<int>(emitted.at("totalInstructions")), 1);
+  ASSERT_TRUE(emitted.contains("selectedEvents"));
+  const std::vector<EventData>& sel_events =
+      std::any_cast<const std::vector<EventData>&>(
+          emitted.at("selectedEvents"));
+  ASSERT_EQ(sel_events.size(), 1u);
+  EXPECT_EQ(std::any_cast<std::string>(sel_events[0].at("trackName")), "VALU");
+  EXPECT_EQ(std::any_cast<std::string>(sel_events[0].at(kEventSelectedName)),
+            "vadd.f32");
+}
+
+TEST(TimelineTest,
+     FindFirstVisibleEventIndexValidatesContiguousLevelOrderAndBounds) {
+  ColorPalette palette = ColorPalette::Default();
+  Timeline timeline(palette);
+
+  // 1. Non-contiguous level_event_indices layout: ends on level 0 are
+  // {50, 20, 10} -> raw_prefix_max_ends = {50, 50, 50}, while contiguous
+  // LevelEventsView(0, 3) iterates {0, 1, 2} with ends {10, 20, 50}.
+  FlameChartTimelineData non_contig;
+  non_contig.groups = {MakeThreadGroup("T0", -1, 0, 1, /*expanded=*/true)};
+  non_contig.entry_names = {"e0", "e1", "e2"};
+  non_contig.entry_levels = {0, 0, 0};
+  non_contig.entry_start_times = {0.0, 15.0, 25.0};
+  non_contig.entry_total_times = {10.0, 5.0, 25.0};
+  non_contig.level_offsets = {0, 3};
+  non_contig.level_event_indices = {2, 1, 0};
+  timeline.SetTimelineData(std::move(non_contig));
+
+  ASSERT_FALSE(timeline.timeline_data().HasContiguousLevelOrder());
+  ASSERT_EQ(timeline.level_mip_pyramids_for_test().size(), 1u);
+  ASSERT_EQ(
+      timeline.level_mip_pyramids_for_test()[0].raw_prefix_max_ends.size(), 3u);
+
+  // Contiguous view must NOT reuse level 0's non-contiguous prefix_max array.
+  EXPECT_EQ(timeline.FindFirstVisibleEventIndexForTest(
+                /*global_level=*/0, LevelEventsView(0, 3),
+                /*min_end_time=*/30.0, /*include_equal=*/false),
+            2u);
+  // True non-contiguous level view DOES reuse raw_prefix_max_ends.
+  EXPECT_EQ(timeline.FindFirstVisibleEventIndexForTest(
+                /*global_level=*/0, timeline.timeline_data().LevelEvents(0),
+                /*min_end_time=*/30.0, /*include_equal=*/false),
+            0u);
+
+  // 2. Contiguous level-major layout with two 3-event levels: level 0 has
+  // non-monotonic ends {50, 20, 10}; level 1 has monotonic ends {10, 20, 50}.
+  FlameChartTimelineData contig;
+  contig.groups = {MakeThreadGroup("T0", -1, 0, 2, /*expanded=*/true)};
+  contig.entry_names = {"l0_0", "l0_1", "l0_2", "l1_0", "l1_1", "l1_2"};
+  contig.entry_start_times = {0.0, 10.0, 5.0, 0.0, 15.0, 25.0};
+  contig.entry_total_times = {50.0, 10.0, 5.0, 10.0, 5.0, 25.0};
+  contig.level_offsets = {0, 3, 6};
+  timeline.SetTimelineData(std::move(contig));
+
+  ASSERT_TRUE(timeline.timeline_data().HasContiguousLevelOrder());
+  ASSERT_EQ(
+      timeline.level_mip_pyramids_for_test()[0].raw_prefix_max_ends.size(), 3u);
+
+  // Full contiguous view for level 0 uses raw_prefix_max_ends -> offset 0.
+  EXPECT_EQ(timeline.FindFirstVisibleEventIndexForTest(
+                /*global_level=*/0, LevelEventsView(0, 3),
+                /*min_end_time=*/30.0, /*include_equal=*/false),
+            0u);
+  // Same-size contiguous view for level 1 passed against level 0 has different
+  // start_index() (3 != 0) and must fall back to PartitionPoint -> offset 2.
+  EXPECT_EQ(timeline.FindFirstVisibleEventIndexForTest(
+                /*global_level=*/0, LevelEventsView(3, 6),
+                /*min_end_time=*/30.0, /*include_equal=*/false),
+            2u);
+  // Shifted subrange on level 1 also falls back to PartitionPoint -> offset 1.
+  EXPECT_EQ(timeline.FindFirstVisibleEventIndexForTest(
+                /*global_level=*/0, LevelEventsView(3, 6).Subrange(1, 2),
+                /*min_end_time=*/30.0, /*include_equal=*/false),
+            1u);
+}
+
+TEST(TimelineTest, RevealEventByIdentityRejectsUntimedEventAndShowsWarning) {
+  ColorPalette palette = ColorPalette::Default();
+  Timeline timeline(palette);
+
+  FlameChartTimelineData data;
+  data.groups = {MakeThreadGroup("T0", -1, 0, 1, /*expanded=*/true, 1, 10)};
+  data.entry_names = {"timed_op", "untimed_op"};
+  data.entry_levels = {0, 0};
+  data.entry_start_times = {10.0, 50.0};
+  // Only event 0 is timed (TimedEventCount() == 1 < total_events() == 2).
+  data.entry_total_times = {5.0};
+  data.level_offsets = {0, 2};
+  data.level_event_indices = {0, 1};
+
+  timeline.SetTimelineData(std::move(data));
+  timeline.set_data_time_range({0.0, 100.0});
+  timeline.SetVisibleRange({0.0, 100.0}, /*animate=*/false);
+
+  timeline.RevealEvent(/*index=*/1, "untimed_op", /*start_us=*/50.0,
+                       /*duration_us=*/0.0);
+  EXPECT_EQ(timeline.selected_event_index(), -1);
+  EXPECT_EQ(timeline.get_bounds_notification_message_for_test(),
+            "Event not found");
+
+  timeline.RevealEvent(/*index=*/0, "timed_op", /*start_us=*/10.0,
+                       /*duration_us=*/5.0);
+  EXPECT_EQ(timeline.selected_event_index(), 0);
+}
+
+TEST(TimelineTest, ScheduleDetailsIgnoreUntimedEventIndices) {
+  ColorPalette palette = ColorPalette::Default();
+  Timeline timeline(palette);
+  timeline.set_event_tooltip_enabled(false);
+
+  FlameChartTimelineData data;
+  data.groups = {MakeThreadGroup("VALU", -1, 0, 1, /*expanded=*/true)};
+  data.entry_names = {"vadd_timed", "vadd_untimed"};
+  data.entry_levels = {0, 0};
+  data.entry_start_times = {10.0, 50.0};
+  // Truncated entry_total_times: TimedEventCount() == 1, total_events() == 2.
+  data.entry_total_times = {5.0};
+  data.level_offsets = {0, 2};
+  data.level_event_indices = {0, 1};
+  timeline.SetTimelineData(std::move(data));
+
+  // GetScheduleEndBundle must ignore untimed index 1 at start=50.0.
+  EXPECT_DOUBLE_EQ(timeline.GetScheduleEndBundleForTest(), 15.0);
+
+  // Hover details for untimed index 1 emit only totalBundles and return early.
+  EventData hover_untimed;
+  timeline.PopulateHoverScheduleDetailsForTest(
+      /*group_index=*/0, /*event_index=*/1, hover_untimed);
+  EXPECT_DOUBLE_EQ(std::any_cast<double>(hover_untimed.at("totalBundles")),
+                   15.0);
+  EXPECT_FALSE(hover_untimed.contains("color"));
+  EXPECT_FALSE(hover_untimed.contains("bundleCounts"));
+
+  // Selected details for untimed index 1 return early with no fields populated.
+  EventData selected_untimed;
+  timeline.PopulateSelectedScheduleDetailsForTest(
+      /*group_index=*/0, /*event_index=*/1, selected_untimed);
+  EXPECT_TRUE(selected_untimed.empty());
+
+  // Selected details for timed index 0 must not expose untimed neighbor 1.
+  EventData selected_timed;
+  timeline.PopulateSelectedScheduleDetailsForTest(
+      /*group_index=*/0, /*event_index=*/0, selected_timed);
+  ASSERT_TRUE(selected_timed.contains("prevEventIndex"));
+  ASSERT_TRUE(selected_timed.contains("nextEventIndex"));
+  EXPECT_EQ(std::any_cast<int>(selected_timed.at("prevEventIndex")), -1);
+  EXPECT_EQ(std::any_cast<int>(selected_timed.at("nextEventIndex")), -1);
+}
+
+TEST_F(RealTimelineImGuiFixture,
+       DrawFlowsResolvesLegacyFlowIdsOnUnpackedEventsWithoutEntryEventIds) {
+  FlameChartTimelineData data;
+  data.groups = {MakeThreadGroup("T0", -1, 0, 1, /*expanded=*/true, 1, 10)};
+  data.entry_names = {"src_op", "dst_op"};
+  data.entry_levels = {0, 0};
+  data.entry_start_times = {100.0, 300.0};
+  data.entry_total_times = {50.0, 50.0};
+  data.level_offsets = {0, 2};
+  data.level_event_indices = {0, 1};
+  ASSERT_FALSE(data.HasPackedColumns());
+  ASSERT_TRUE(data.entry_event_ids.empty());
+  ASSERT_TRUE(data.flow_ids_by_event_index.empty());
+
+  constexpr ImU32 kUnpackedFlowColor = IM_COL32(25, 195, 220, 255);
+  const FlowLine legacy_flow{
+      .source_ts = 100.0,
+      .target_ts = 300.0,
+      .source_level = 0,
+      .target_level = 0,
+      .color = kUnpackedFlowColor,
+      .category = tsl::profiler::ContextType::kGeneric,
+  };
+  data.flow_lines.push_back(legacy_flow);
+  const EventId src_id = GenerateEventId("src_op", 100.0, 50.0);
+  data.flow_ids_by_event_id[src_id] = {"unpacked_flow"};
+  data.flow_lines_by_flow_id["unpacked_flow"] = {legacy_flow};
+
+  timeline_.SetTimelineData(std::move(data));
+  timeline_.set_data_time_range({0.0, 1000.0});
+  timeline_.SetVisibleRange({0.0, 1000.0}, /*animate=*/false);
+  timeline_.SetVisibleFlowCategories({});
+
+  auto count_flow_vertices = [&]() {
+    SimulateFrame();
+    ImGui::Render();
+    const ImDrawData* const dd = ImGui::GetDrawData();
+    if (dd == nullptr) return 0;
+    int count = 0;
+    for (int n = 0; n < dd->CmdListsCount; ++n) {
+      for (int v = 0; v < dd->CmdLists[n]->VtxBuffer.Size; ++v) {
+        if (dd->CmdLists[n]->VtxBuffer[v].col == kUnpackedFlowColor) {
+          ++count;
+        }
+      }
+    }
+    return count;
+  };
+
+  timeline_.set_selected_event_index_for_test(0);
+  EXPECT_GT(count_flow_vertices(), 0);
+}
+
+TEST_F(TimelineMouseModeSelectTestSuite,
+       OutOfRangeLevelEventIndicesIgnoredInPreviewUtilizationAndSelection) {
+  // Valid event 0 is far offscreen at [500, 510]; CorruptPreview spans 2 levels
+  // [0, 2) so collapsing it invokes DrawFlameGroupPreview(), with level 0
+  // holding only corrupt out-of-range indices (-1 and 99) so any unguarded
+  // EntryStartUs() read would fabricate a phantom event at t = 0 inside visible
+  // range [-10, 100]. ValidTrack at level 2 holds valid event 1 at [20, 30] so
+  // box-selection proves FindSelectedEvents ran across both tracks and selected
+  // only event 1.
+  FlameChartTimelineData data;
+  data.groups = {
+      Group{.type = Group::Type::kFlame,
+            .name = "CorruptPreview",
+            .start_level = 0,
+            .nesting_level = 2,
+            .expanded = false},
+      Group{.type = Group::Type::kFlame,
+            .name = "ValidTrack",
+            .start_level = 2,
+            .nesting_level = 2,
+            .expanded = true},
+  };
+  data.entry_names = {"offscreen_op", "valid_op"};
+  data.entry_levels = {0, 2};
+  data.entry_start_times = {500.0, 20.0};
+  data.entry_total_times = {10.0, 10.0};
+  data.level_offsets = {0, 2, 2, 3};
+  data.level_event_indices = {-1, 99, 1};
+
+  timeline_.SetTimelineData(std::move(data));
+  timeline_.set_data_time_range({-10.0, 600.0});
+  timeline_.SetVisibleRange({-10.0, 100.0}, /*animate=*/false);
+
+  // 1. Collapsed preview must not draw phantom rects at t = 0.
+  ImGui::NewFrame();
+  timeline_.Draw();
+  ImGuiWindow* preview_window = nullptr;
+  for (ImGuiWindow* w : ImGui::GetCurrentContext()->Windows) {
+    if (absl::StrContains(w->Name, "TimelineChildPreview_CorruptPreview_0")) {
+      preview_window = w;
+      break;
+    }
+  }
+  ASSERT_NE(preview_window, nullptr);
+  EXPECT_TRUE(preview_window->DrawList->VtxBuffer.empty());
+  ImGui::EndFrame();
+
+  // 2. Utilization accumulation on level 0 must stay all zeros.
+  const std::vector<Pixel> bins =
+      timeline_.AccumulateLevelUtilizationForTest(/*level=*/0,
+                                                  /*px_per_time_unit_val=*/1.0,
+                                                  /*num_bins=*/110);
+  EXPECT_THAT(bins, Each(0.0f));
+
+  // 3. Expanding both groups and box-selecting across t = 0 and [20, 30] must
+  // select only valid event 1 and never insert out-of-range index 99.
+  timeline_.ExpandAllGroupsForTest();
+  SimulateFrame();
+  ImGuiIO& io = ImGui::GetIO();
+  io.MousePos = ImVec2(GetTimelineStartX() + 10.0f, 39.0f);
+  io.AddMouseButtonEvent(0, true);
+  SimulateFrame();
+  SimulateFrame();
+  io.MousePos = ImVec2(GetTimelineStartX() + 900.0f, 250.0f);
+  SimulateFrame();
+  io.AddMouseButtonEvent(0, false);
+  SimulateFrame();
+  EXPECT_EQ(timeline_.selected_event_indices_for_test().size(), 1u);
+  EXPECT_TRUE(timeline_.selected_event_indices_for_test().contains(1));
+  EXPECT_FALSE(timeline_.selected_event_indices_for_test().contains(99));
+}
+
 }  // namespace
 }  // namespace testing
 }  // namespace traceviewer

@@ -6696,7 +6696,6 @@ TEST_F(DataProviderTest,
   data_provider_.ProcessTraceEvents(parsed_events, timeline_);
 
   const FlameChartTimelineData& data = timeline_.timeline_data();
-  EXPECT_THAT(data.entry_args, IsEmpty());
   EXPECT_THAT(data.sparse_entry_args, IsEmpty());
   ASSERT_THAT(data.entry_names, SizeIs(2));
 

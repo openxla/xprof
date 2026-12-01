@@ -5,6 +5,7 @@
 #include <vector>
 
 #include "absl/strings/str_cat.h"
+#include "absl/strings/string_view.h"
 #include "imgui.h"
 
 namespace traceviewer {
@@ -58,37 +59,36 @@ void Timeline::DrawTimelinePlayerSync() {
     payload["duration"] = (double)visible_duration;
     payload["isPlaying"] = is_playing_;
 
-    const int total_levels = timeline_data_.total_levels();
-    std::vector<int> level_to_group(total_levels, -1);
-    for (size_t i = 0; i < timeline_data_.groups.size(); ++i) {
-      for (int l = timeline_data_.groups[i].start_level;
-           l < level_to_group.size(); ++l) {
-        if (l >= 0) level_to_group[l] = i;
-      }
-    }
-
     std::vector<EventData> active_events;
-    for (int level = 0; level < total_levels; ++level) {
-      for (int event_idx : timeline_data_.level_events(level)) {
-        double start = timeline_data_.entry_start_times[event_idx];
-        double duration = timeline_data_.entry_total_times[event_idx];
-        if (current_play_time_ >= start &&
-            current_play_time_ <= start + duration) {
-          int group_index = level_to_group[level];
-          std::string g_name = group_index != -1
-                                   ? timeline_data_.groups[group_index].name
-                                   : "Unknown";
-          if (should_broadcast) {
+    if (should_broadcast) {
+      const int total_levels = timeline_data_.total_levels();
+      const size_t total_events = timeline_data_.total_events();
+      for (int level = 0; level < total_levels; ++level) {
+        const Group* const grp = timeline_data_.FindGroupForLevel(level);
+        const absl::string_view g_name =
+            grp != nullptr ? absl::string_view(grp->name) : "Unknown";
+        const LevelEventsView events = timeline_data_.LevelEvents(level);
+        const size_t first = FindFirstVisibleEventIndex(
+            level, events, current_play_time_, /*include_equal=*/true);
+        for (size_t k = first; k < events.size(); ++k) {
+          const int event_idx = events[k];
+          if (event_idx < 0 || static_cast<size_t>(event_idx) >= total_events) {
+            continue;
+          }
+          const size_t idx = static_cast<size_t>(event_idx);
+          const double start = timeline_data_.EntryStartUs(idx);
+          const double duration = timeline_data_.EntryTotalUs(idx);
+          if (current_play_time_ >= start &&
+              current_play_time_ <= start + duration) {
             EventData ev;
             ev["level"] = level;
-            ev["group"] = g_name;
-            std::string event_name = timeline_data_.entry_names[event_idx];
-            ev["name"] = event_name;
+            ev["group"] = std::string(g_name);
+            ev["name"] = std::string(GetEventName(grp, event_idx));
             ev["duration"] = duration;
-            active_events.push_back(ev);
+            active_events.push_back(std::move(ev));
+          } else if (start > current_play_time_) {
+            break;
           }
-        } else if (start > current_play_time_) {
-          break;
         }
       }
     }

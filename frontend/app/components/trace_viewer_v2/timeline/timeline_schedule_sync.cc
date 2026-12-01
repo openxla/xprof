@@ -41,6 +41,51 @@ bool IsDerivedInstructionLane(absl::string_view group_name) {
   return group_name == "Spills / Fills";
 }
 
+// Counts events on `level` whose start timestamp falls in `[start, end)`.
+int CountLevelEventsInStartRange(const FlameChartTimelineData& data, int level,
+                                 Microseconds start, Microseconds end) {
+  const size_t num_entries = data.TimedEventCount();
+  const LevelEventsView events = data.LevelEvents(level);
+  const size_t first = events.PartitionPoint([&](int idx) {
+    return idx >= 0 && static_cast<size_t>(idx) < num_entries &&
+           data.EntryStartUs(idx) < start;
+  });
+  const size_t count = events.Subrange(first).PartitionPoint([&](int idx) {
+    return idx >= 0 && static_cast<size_t>(idx) < num_entries &&
+           data.EntryStartUs(idx) < end;
+  });
+  return static_cast<int>(count);
+}
+
+// Invokes `fn(int idx)` for each valid event on `level` starting from the first
+// event where `is_before(idx)` is false, stopping early if `fn` returns false.
+template <typename BeforePred, typename Fn>
+void ForEachLevelEventFrom(const FlameChartTimelineData& data, int level,
+                           BeforePred&& is_before, Fn&& fn) {
+  const size_t num_entries = data.TimedEventCount();
+  const LevelEventsView events = data.LevelEvents(level);
+  const size_t first = events.PartitionPoint([&](int idx) {
+    return idx >= 0 && static_cast<size_t>(idx) < num_entries && is_before(idx);
+  });
+  for (size_t i = first; i < events.size(); ++i) {
+    const int idx = events[i];
+    if (idx < 0 || static_cast<size_t>(idx) >= num_entries) continue;
+    if (!fn(idx)) break;
+  }
+}
+
+// Invokes `fn(int idx)` for every valid event on `level` without allocating.
+template <typename Fn>
+void ForEachLevelEvent(const FlameChartTimelineData& data, int level, Fn&& fn) {
+  const size_t num_entries = data.TimedEventCount();
+  const LevelEventsView events = data.LevelEvents(level);
+  for (size_t i = 0; i < events.size(); ++i) {
+    const int idx = events[i];
+    if (idx < 0 || static_cast<size_t>(idx) >= num_entries) continue;
+    fn(idx);
+  }
+}
+
 // Returns true for flame lanes whose events each represent exactly one
 // scheduled instruction and should therefore contribute to per-unit counts.
 bool IsUnitInstructionLane(absl::string_view group_name) {
@@ -118,7 +163,7 @@ struct InstructionSummary {
 };
 
 std::vector<EventData> BuildTopInstructionEventData(
-    absl::flat_hash_map<std::pair<std::string, std::string>,
+    absl::flat_hash_map<std::pair<absl::string_view, absl::string_view>,
                         InstructionSummary>& instruction_map) {
   std::vector<InstructionSummary> sorted_instructions;
   sorted_instructions.reserve(instruction_map.size());
@@ -239,23 +284,23 @@ Microseconds Timeline::GetScheduleEndBundle() const {
   if (end_bundle > 0.0) {
     return end_bundle;
   }
-  const size_t n = std::min(timeline_data_.entry_start_times.size(),
-                            timeline_data_.entry_total_times.size());
+  const size_t n = timeline_data_.TimedEventCount();
   for (size_t i = 0; i < n; ++i) {
-    end_bundle = std::max(end_bundle, timeline_data_.entry_start_times[i] +
-                                          timeline_data_.entry_total_times[i]);
+    end_bundle = std::max(end_bundle, timeline_data_.EntryStartUs(i) +
+                                          timeline_data_.EntryTotalUs(i));
   }
   return end_bundle;
 }
 
 void Timeline::PopulateEventSelectedScheduleDetails(
     int event_index, EventData& event_data) const {
-  if (event_index < 0 ||
-      static_cast<size_t>(event_index) >= timeline_data_.entry_names.size() ||
-      static_cast<size_t>(event_index) >= timeline_data_.entry_levels.size()) {
+  if (event_index < 0 || static_cast<size_t>(event_index) >= GetEntryCount()) {
     return;
   }
-  const int level = timeline_data_.entry_levels[event_index];
+  const int level = timeline_data_.GetEntryLevelSafe(event_index);
+  if (level < 0) {
+    return;
+  }
   int group_index = -1;
   for (size_t i = 0; i < timeline_data_.groups.size(); ++i) {
     const int next_group_start_level =
@@ -335,10 +380,11 @@ void Timeline::PopulateCounterSelectedScheduleDetails(
 
 void Timeline::PopulateEventHoveredScheduleDetails(
     int event_index, EventData& event_data) const {
-  if (event_index >= 0 &&
-      static_cast<size_t>(event_index) < timeline_data_.entry_names.size() &&
-      static_cast<size_t>(event_index) < timeline_data_.entry_levels.size()) {
-    const int level = timeline_data_.entry_levels[event_index];
+  const int level =
+      (event_index >= 0 && static_cast<size_t>(event_index) < GetEntryCount())
+          ? timeline_data_.GetEntryLevelSafe(event_index)
+          : -1;
+  if (level >= 0) {
     int group_index = -1;
     for (size_t i = 0; i < timeline_data_.groups.size(); ++i) {
       const int next_group_start_level =
@@ -385,10 +431,6 @@ void Timeline::PopulateBundleScheduleDetails(Microseconds bundle,
   std::vector<std::string> regions;
   std::vector<EventData> region_ancestors;
   const int total_levels = timeline_data_.total_levels();
-  const size_t num_entries =
-      std::min({timeline_data_.entry_names.size(),
-                timeline_data_.entry_start_times.size(),
-                timeline_data_.entry_total_times.size()});
 
   for (size_t g_idx = 0; g_idx < timeline_data_.groups.size(); ++g_idx) {
     const Group& g = timeline_data_.groups[g_idx];
@@ -401,31 +443,19 @@ void Timeline::PopulateBundleScheduleDetails(Microseconds bundle,
         std::min(GetNextGroupStartLevel(timeline_data_, g_idx), total_levels);
     if (g.name == "Regions") {
       for (int lvl = start_lvl; lvl < end_lvl; ++lvl) {
-        absl::Span<const int> indices = timeline_data_.level_events(lvl);
-        auto it = std::upper_bound(
-            indices.begin(), indices.end(), bundle,
-            [this, num_entries](Microseconds t, int idx) {
-              if (idx < 0 || static_cast<size_t>(idx) >= num_entries) {
-                return false;
-              }
-              return t < timeline_data_.entry_start_times[idx];
-            });
-        if (it != indices.begin()) {
-          const int idx = *std::prev(it);
-          if (idx >= 0 && static_cast<size_t>(idx) < num_entries) {
-            const Microseconds s = timeline_data_.entry_start_times[idx];
-            const Microseconds d = timeline_data_.entry_total_times[idx];
-            if (s <= bundle && s + d > bundle) {
-              regions.push_back(timeline_data_.entry_names[idx]);
-              EventData ancestor;
-              ancestor.try_emplace(kEventSelectedIndex, idx);
-              ancestor.try_emplace(kEventSelectedName,
-                                   timeline_data_.entry_names[idx]);
-              ancestor.try_emplace(kEventSelectedStart, s);
-              ancestor.try_emplace(kEventSelectedDuration, d);
-              region_ancestors.push_back(std::move(ancestor));
-            }
-          }
+        const int idx = timeline_data_.FindEventIndexAt(
+            lvl, bundle, FlameChartTimelineData::EndBound::kExclusive);
+        if (idx >= 0) {
+          const Microseconds s = timeline_data_.EntryStartUs(idx);
+          const Microseconds d = timeline_data_.EntryTotalUs(idx);
+          const std::string region_name(GetEventName(idx));
+          regions.push_back(region_name);
+          EventData ancestor;
+          ancestor.try_emplace(kEventSelectedIndex, idx);
+          ancestor.try_emplace(kEventSelectedName, region_name);
+          ancestor.try_emplace(kEventSelectedStart, s);
+          ancestor.try_emplace(kEventSelectedDuration, d);
+          region_ancestors.push_back(std::move(ancestor));
         }
       }
       continue;
@@ -436,24 +466,9 @@ void Timeline::PopulateBundleScheduleDetails(Microseconds bundle,
 
     int count = 0;
     for (int lvl = start_lvl; lvl < end_lvl; ++lvl) {
-      absl::Span<const int> indices = timeline_data_.level_events(lvl);
-      auto it = std::upper_bound(
-          indices.begin(), indices.end(), bundle,
-          [this, num_entries](Microseconds t, int idx) {
-            if (idx < 0 || static_cast<size_t>(idx) >= num_entries) {
-              return false;
-            }
-            return t < timeline_data_.entry_start_times[idx];
-          });
-      if (it != indices.begin()) {
-        const int idx = *std::prev(it);
-        if (idx >= 0 && static_cast<size_t>(idx) < num_entries) {
-          const Microseconds s = timeline_data_.entry_start_times[idx];
-          const Microseconds e = s + timeline_data_.entry_total_times[idx];
-          if (s <= bundle && e > bundle) {
-            ++count;
-          }
-        }
+      if (timeline_data_.FindEventIndexAt(
+              lvl, bundle, FlameChartTimelineData::EndBound::kExclusive) >= 0) {
+        ++count;
       }
     }
     if (count > 0) {
@@ -498,15 +513,12 @@ void Timeline::PopulateHoverScheduleDetails(int group_index, int event_index,
     event_data.try_emplace("totalBundles", total_bundles);
   }
   if (event_index < 0 ||
-      static_cast<size_t>(event_index) >=
-          timeline_data_.entry_start_times.size() ||
-      static_cast<size_t>(event_index) >=
-          timeline_data_.entry_total_times.size()) {
+      static_cast<size_t>(event_index) >= timeline_data_.TimedEventCount()) {
     return;
   }
 
   const size_t event_idx = static_cast<size_t>(event_index);
-  if (event_idx < timeline_data_.entry_names.size()) {
+  if (event_idx < GetEntryCount()) {
     event_data.try_emplace("color",
                            FormatCssHexColor(GetEventColor(event_index)));
   }
@@ -523,8 +535,8 @@ void Timeline::PopulateHoverScheduleDetails(int group_index, int event_index,
     }
   }
 
-  const Microseconds start = timeline_data_.entry_start_times[event_index];
-  const Microseconds dur = timeline_data_.entry_total_times[event_index];
+  const Microseconds start = timeline_data_.EntryStartUs(event_index);
+  const Microseconds dur = timeline_data_.EntryTotalUs(event_index);
   const Microseconds end = start + dur;
   const Group& hovered_group = timeline_data_.groups[group_index];
 
@@ -534,14 +546,9 @@ void Timeline::PopulateHoverScheduleDetails(int group_index, int event_index,
   }
 
   const int total_levels = timeline_data_.total_levels();
-  const size_t num_entries =
-      std::min({timeline_data_.entry_names.size(),
-                timeline_data_.entry_start_times.size(),
-                timeline_data_.entry_total_times.size()});
+  const int raw_level = timeline_data_.GetEntryLevelSafe(event_index);
   const int event_level =
-      (static_cast<size_t>(event_index) < timeline_data_.entry_levels.size())
-          ? timeline_data_.entry_levels[event_index]
-          : hovered_group.start_level;
+      raw_level >= 0 ? raw_level : hovered_group.start_level;
   const int depth = std::max(0, event_level - hovered_group.start_level);
   event_data.try_emplace("regionDepth", depth);
 
@@ -550,31 +557,19 @@ void Timeline::PopulateHoverScheduleDetails(int group_index, int event_index,
   const int region_start_lvl = std::max(0, hovered_group.start_level);
   const int region_end_lvl = std::min(event_level, total_levels);
   for (int lvl = region_start_lvl; lvl < region_end_lvl; ++lvl) {
-    absl::Span<const int> indices = timeline_data_.level_events(lvl);
-    auto it = std::upper_bound(
-        indices.begin(), indices.end(), start,
-        [this, num_entries](Microseconds t, int idx) {
-          if (idx < 0 || static_cast<size_t>(idx) >= num_entries) {
-            return false;
-          }
-          return t < timeline_data_.entry_start_times[idx];
-        });
-    if (it != indices.begin()) {
-      const int idx = *std::prev(it);
-      if (idx >= 0 && static_cast<size_t>(idx) < num_entries) {
-        const Microseconds s = timeline_data_.entry_start_times[idx];
-        const Microseconds d = timeline_data_.entry_total_times[idx];
-        if (s <= start && s + d > start) {
-          parent_regions.push_back(timeline_data_.entry_names[idx]);
-          EventData ancestor;
-          ancestor.try_emplace(kEventSelectedIndex, idx);
-          ancestor.try_emplace(kEventSelectedName,
-                               timeline_data_.entry_names[idx]);
-          ancestor.try_emplace(kEventSelectedStart, s);
-          ancestor.try_emplace(kEventSelectedDuration, d);
-          region_ancestors.push_back(std::move(ancestor));
-        }
-      }
+    const int idx = timeline_data_.FindEventIndexAt(
+        lvl, start, FlameChartTimelineData::EndBound::kExclusive);
+    if (idx >= 0) {
+      const Microseconds s = timeline_data_.EntryStartUs(idx);
+      const Microseconds d = timeline_data_.EntryTotalUs(idx);
+      const std::string region_name(GetEventName(idx));
+      parent_regions.push_back(region_name);
+      EventData ancestor;
+      ancestor.try_emplace(kEventSelectedIndex, idx);
+      ancestor.try_emplace(kEventSelectedName, region_name);
+      ancestor.try_emplace(kEventSelectedStart, s);
+      ancestor.try_emplace(kEventSelectedDuration, d);
+      region_ancestors.push_back(std::move(ancestor));
     }
   }
   event_data.try_emplace("regions", std::move(parent_regions));
@@ -595,24 +590,7 @@ void Timeline::PopulateHoverScheduleDetails(int group_index, int event_index,
         std::min(GetNextGroupStartLevel(timeline_data_, g_idx), total_levels);
     int count = 0;
     for (int lvl = start_lvl; lvl < end_lvl; ++lvl) {
-      absl::Span<const int> indices = timeline_data_.level_events(lvl);
-      auto first_it = std::lower_bound(
-          indices.begin(), indices.end(), start,
-          [this, num_entries](int idx, Microseconds t) {
-            if (idx < 0 || static_cast<size_t>(idx) >= num_entries) {
-              return false;
-            }
-            return timeline_data_.entry_start_times[idx] < t;
-          });
-      auto last_it = std::lower_bound(
-          first_it, indices.end(), end,
-          [this, num_entries](int idx, Microseconds t) {
-            if (idx < 0 || static_cast<size_t>(idx) >= num_entries) {
-              return false;
-            }
-            return timeline_data_.entry_start_times[idx] < t;
-          });
-      count += static_cast<int>(std::distance(first_it, last_it));
+      count += CountLevelEventsInStartRange(timeline_data_, lvl, start, end);
     }
     if (count > 0) {
       mix_counts.try_emplace(g.name, count);
@@ -628,10 +606,6 @@ void Timeline::PopulateBundleEvents(Microseconds bundle,
                                     EventData& event_data) const {
   std::vector<EventData> bundle_events;
   const int total_levels = timeline_data_.total_levels();
-  const size_t num_entries =
-      std::min({timeline_data_.entry_names.size(),
-                timeline_data_.entry_start_times.size(),
-                timeline_data_.entry_total_times.size()});
 
   for (size_t g_idx = 0; g_idx < timeline_data_.groups.size(); ++g_idx) {
     const Group& g = timeline_data_.groups[g_idx];
@@ -644,51 +618,38 @@ void Timeline::PopulateBundleEvents(Microseconds bundle,
     const int end_lvl =
         std::min(GetNextGroupStartLevel(timeline_data_, g_idx), total_levels);
     for (int lvl = start_lvl; lvl < end_lvl; ++lvl) {
-      absl::Span<const int> indices = timeline_data_.level_events(lvl);
-      auto it = std::upper_bound(
-          indices.begin(), indices.end(), bundle,
-          [this, num_entries](Microseconds t, int idx) {
-            if (idx < 0 || static_cast<size_t>(idx) >= num_entries) {
-              return false;
+      const int idx = timeline_data_.FindEventIndexAt(
+          lvl, bundle, FlameChartTimelineData::EndBound::kExclusive);
+      if (idx >= 0) {
+        const Microseconds s = timeline_data_.EntryStartUs(idx);
+        const Microseconds d = timeline_data_.EntryTotalUs(idx);
+        EventData item;
+        item.try_emplace(kEventSelectedIndex, idx);
+        item.try_emplace(kEventSelectedName, std::string(GetEventName(idx)));
+        item.try_emplace("trackName", g.name);
+        item.try_emplace(kEventSelectedStart, s);
+        item.try_emplace(kEventSelectedDuration, d);
+        item.try_emplace("selected", idx == selected_event_index);
+        if (timeline_data_.HasEntryArgs(static_cast<size_t>(idx))) {
+          const absl::flat_hash_map<std::string, std::string> raw_args =
+              timeline_data_.GetEntryArgs(static_cast<size_t>(idx));
+          for (const char* key : {"produces", "dest", "result"}) {
+            if (const auto arg_it = raw_args.find(key);
+                arg_it != raw_args.end() && !arg_it->second.empty()) {
+              item.try_emplace("produces", arg_it->second);
+              break;
             }
-            return t < timeline_data_.entry_start_times[idx];
-          });
-      if (it != indices.begin()) {
-        const int idx = *std::prev(it);
-        if (idx >= 0 && static_cast<size_t>(idx) < num_entries) {
-          const Microseconds s = timeline_data_.entry_start_times[idx];
-          const Microseconds d = timeline_data_.entry_total_times[idx];
-          if (s <= bundle && s + d > bundle) {
-            EventData item;
-            item.try_emplace(kEventSelectedIndex, idx);
-            item.try_emplace(kEventSelectedName,
-                             timeline_data_.entry_names[idx]);
-            item.try_emplace("trackName", g.name);
-            item.try_emplace(kEventSelectedStart, s);
-            item.try_emplace(kEventSelectedDuration, d);
-            item.try_emplace("selected", idx == selected_event_index);
-            if (timeline_data_.HasEntryArgs(static_cast<size_t>(idx))) {
-              const auto raw_args =
-                  timeline_data_.GetEntryArgs(static_cast<size_t>(idx));
-              for (const char* key : {"produces", "dest", "result"}) {
-                if (auto arg_it = raw_args.find(key);
-                    arg_it != raw_args.end() && !arg_it->second.empty()) {
-                  item.try_emplace("produces", arg_it->second);
-                  break;
-                }
-              }
-              for (const char* key :
-                   {"ordinal", "program_order", "instruction_ordinal"}) {
-                if (auto arg_it = raw_args.find(key);
-                    arg_it != raw_args.end() && !arg_it->second.empty()) {
-                  item.try_emplace("ordinal", arg_it->second);
-                  break;
-                }
-              }
+          }
+          for (const char* key :
+               {"ordinal", "program_order", "instruction_ordinal"}) {
+            if (const auto arg_it = raw_args.find(key);
+                arg_it != raw_args.end() && !arg_it->second.empty()) {
+              item.try_emplace("ordinal", arg_it->second);
+              break;
             }
-            bundle_events.push_back(std::move(item));
           }
         }
+        bundle_events.push_back(std::move(item));
       }
     }
   }
@@ -698,54 +659,63 @@ void Timeline::PopulateBundleEvents(Microseconds bundle,
 void Timeline::PopulateSelectedScheduleDetails(int group_index, int event_index,
                                                EventData& event_data) const {
   if (event_index < 0 ||
-      static_cast<size_t>(event_index) >=
-          timeline_data_.entry_start_times.size() ||
-      static_cast<size_t>(event_index) >=
-          timeline_data_.entry_total_times.size() ||
+      static_cast<size_t>(event_index) >= timeline_data_.TimedEventCount() ||
       group_index < 0 ||
       static_cast<size_t>(group_index) >= timeline_data_.groups.size()) {
     return;
   }
 
   const int total_levels = timeline_data_.total_levels();
-  const size_t num_entries =
-      std::min({timeline_data_.entry_names.size(),
-                timeline_data_.entry_start_times.size(),
-                timeline_data_.entry_total_times.size()});
-  const Microseconds start = timeline_data_.entry_start_times[event_index];
-  const Microseconds dur = timeline_data_.entry_total_times[event_index];
+  const size_t num_entries = timeline_data_.TimedEventCount();
+  const Microseconds start = timeline_data_.EntryStartUs(event_index);
+  const Microseconds dur = timeline_data_.EntryTotalUs(event_index);
   const Microseconds end = start + dur;
   const Group& selected_group = timeline_data_.groups[group_index];
 
-  const int event_level =
-      (static_cast<size_t>(event_index) < timeline_data_.entry_levels.size())
-          ? timeline_data_.entry_levels[event_index]
-          : selected_group.start_level;
+  const int event_level = timeline_data_.GetEntryLevelSafe(event_index);
 
   int prev_event_index = -1;
   int next_event_index = -1;
   if (event_level >= 0 && event_level < total_levels) {
-    absl::Span<const int> level_indices =
-        timeline_data_.level_events(event_level);
-    auto it = std::lower_bound(
-        level_indices.begin(), level_indices.end(), start,
-        [this, num_entries](int idx, Microseconds t) {
-          if (idx < 0 || static_cast<size_t>(idx) >= num_entries) {
-            return false;
-          }
-          return timeline_data_.entry_start_times[idx] < t;
-        });
-    while (it != level_indices.end() && *it != event_index && *it >= 0 &&
-           static_cast<size_t>(*it) < num_entries &&
-           timeline_data_.entry_start_times[*it] <= start) {
-      ++it;
-    }
-    if (it != level_indices.end() && *it == event_index) {
-      if (it != level_indices.begin()) {
-        prev_event_index = *std::prev(it);
+    if (timeline_data_.HasContiguousLevelOrder()) {
+      const auto [level_begin, level_end] =
+          timeline_data_.LevelEventRange(event_level);
+      const size_t timed_end = std::min(level_end, num_entries);
+      const size_t ev = static_cast<size_t>(event_index);
+      if (ev >= level_begin && ev < timed_end) {
+        if (ev > level_begin) {
+          prev_event_index = static_cast<int>(ev - 1);
+        }
+        if (ev + 1 < timed_end) {
+          next_event_index = static_cast<int>(ev + 1);
+        }
       }
-      if (std::next(it) != level_indices.end()) {
-        next_event_index = *std::next(it);
+    } else {
+      const LevelEventsView level_indices =
+          timeline_data_.LevelEvents(event_level);
+      size_t pos = level_indices.PartitionPoint([&](int idx) {
+        return idx >= 0 && static_cast<size_t>(idx) < num_entries &&
+               timeline_data_.EntryStartUs(idx) < start;
+      });
+      while (pos < level_indices.size() && level_indices[pos] != event_index &&
+             level_indices[pos] >= 0 &&
+             static_cast<size_t>(level_indices[pos]) < num_entries &&
+             timeline_data_.EntryStartUs(level_indices[pos]) <= start) {
+        ++pos;
+      }
+      if (pos < level_indices.size() && level_indices[pos] == event_index) {
+        if (pos > 0) {
+          const int prev = level_indices[pos - 1];
+          if (prev >= 0 && static_cast<size_t>(prev) < num_entries) {
+            prev_event_index = prev;
+          }
+        }
+        if (pos + 1 < level_indices.size()) {
+          const int next = level_indices[pos + 1];
+          if (next >= 0 && static_cast<size_t>(next) < num_entries) {
+            next_event_index = next;
+          }
+        }
       }
     }
   }
@@ -761,43 +731,39 @@ void Timeline::PopulateSelectedScheduleDetails(int group_index, int event_index,
   const int group_end_lvl = std::min(
       GetNextGroupStartLevel(timeline_data_, group_index), total_levels);
   const int child_lvl = event_level + 1;
-  if (child_lvl >= selected_group.start_level && child_lvl < group_end_lvl) {
+  if (event_level >= 0 && child_lvl >= selected_group.start_level &&
+      child_lvl < group_end_lvl) {
     std::vector<EventData> child_regions;
     constexpr int kMaxChildRegions = 24;
-    absl::Span<const int> child_indices =
-        timeline_data_.level_events(child_lvl);
-    auto first_it = std::lower_bound(
-        child_indices.begin(), child_indices.end(), start,
-        [this, num_entries](int idx, Microseconds t) {
-          if (idx < 0 || static_cast<size_t>(idx) >= num_entries) {
+    ForEachLevelEventFrom(
+        timeline_data_, child_lvl,
+        [this, start](int idx) {
+          return timeline_data_.EntryStartUs(idx) < start;
+        },
+        [&](int idx) {
+          if (static_cast<int>(child_regions.size()) >= kMaxChildRegions) {
             return false;
           }
-          return timeline_data_.entry_start_times[idx] < t;
+          const Microseconds child_start = timeline_data_.EntryStartUs(idx);
+          if (child_start >= end) return false;
+          const Microseconds child_dur = timeline_data_.EntryTotalUs(idx);
+          EventData child_item;
+          child_item.try_emplace(kEventSelectedIndex, idx);
+          child_item.try_emplace(kEventSelectedName,
+                                 std::string(GetEventName(idx)));
+          child_item.try_emplace(kEventSelectedStart, child_start);
+          child_item.try_emplace(kEventSelectedDuration, child_dur);
+          child_regions.push_back(std::move(child_item));
+          return true;
         });
-    for (auto it = first_it;
-         it != child_indices.end() &&
-         static_cast<int>(child_regions.size()) < kMaxChildRegions;
-         ++it) {
-      const int idx = *it;
-      if (idx < 0 || static_cast<size_t>(idx) >= num_entries) continue;
-      const Microseconds child_start = timeline_data_.entry_start_times[idx];
-      if (child_start >= end) break;
-      const Microseconds child_dur = timeline_data_.entry_total_times[idx];
-      EventData child_item;
-      child_item.try_emplace(kEventSelectedIndex, idx);
-      child_item.try_emplace(kEventSelectedName,
-                             timeline_data_.entry_names[idx]);
-      child_item.try_emplace(kEventSelectedStart, child_start);
-      child_item.try_emplace(kEventSelectedDuration, child_dur);
-      child_regions.push_back(std::move(child_item));
-    }
     if (!child_regions.empty()) {
       event_data.try_emplace("childRegions", std::move(child_regions));
     }
   }
 
   // Aggregate top instructions scheduled inside [start, end).
-  absl::flat_hash_map<std::pair<std::string, std::string>, InstructionSummary>
+  absl::flat_hash_map<std::pair<absl::string_view, absl::string_view>,
+                      InstructionSummary>
       instruction_map;
   int total_instructions = 0;
 
@@ -812,37 +778,26 @@ void Timeline::PopulateSelectedScheduleDetails(int group_index, int event_index,
     const int end_lvl =
         std::min(GetNextGroupStartLevel(timeline_data_, g_idx), total_levels);
     for (int lvl = start_lvl; lvl < end_lvl; ++lvl) {
-      absl::Span<const int> indices = timeline_data_.level_events(lvl);
-      auto first_it = std::lower_bound(
-          indices.begin(), indices.end(), start,
-          [this, num_entries](int idx, Microseconds t) {
-            if (idx < 0 || static_cast<size_t>(idx) >= num_entries) {
-              return false;
+      ForEachLevelEventFrom(
+          timeline_data_, lvl,
+          [this, start](int idx) {
+            return timeline_data_.EntryStartUs(idx) < start;
+          },
+          [&](int idx) {
+            if (timeline_data_.EntryStartUs(idx) >= end) return false;
+            const absl::string_view instr_name = GetEventName(&g, idx);
+            InstructionSummary& summary =
+                instruction_map[{absl::string_view(g.name), instr_name}];
+            if (summary.count == 0) {
+              summary.track_name = g.name;
+              summary.name = std::string(instr_name);
+              summary.first_event_index = idx;
             }
-            return timeline_data_.entry_start_times[idx] < t;
+            ++summary.count;
+            summary.total_bundles += timeline_data_.EntryTotalUs(idx);
+            ++total_instructions;
+            return true;
           });
-      auto last_it = std::lower_bound(
-          first_it, indices.end(), end,
-          [this, num_entries](int idx, Microseconds t) {
-            if (idx < 0 || static_cast<size_t>(idx) >= num_entries) {
-              return false;
-            }
-            return timeline_data_.entry_start_times[idx] < t;
-          });
-      for (auto it = first_it; it != last_it; ++it) {
-        const int idx = *it;
-        if (idx < 0 || static_cast<size_t>(idx) >= num_entries) continue;
-        const std::string& instr_name = timeline_data_.entry_names[idx];
-        auto& summary = instruction_map[{g.name, instr_name}];
-        if (summary.count == 0) {
-          summary.track_name = g.name;
-          summary.name = instr_name;
-          summary.first_event_index = idx;
-        }
-        summary.count++;
-        summary.total_bundles += timeline_data_.entry_total_times[idx];
-        total_instructions++;
-      }
     }
   }
 
@@ -854,17 +809,20 @@ void Timeline::PopulateSelectedScheduleDetails(int group_index, int event_index,
 void Timeline::PopulateMultiSelectionScheduleDetails(
     Microseconds selection_start_us, Microseconds selection_extent_us,
     EventData& event_data) const {
-  const size_t num_entries = std::min({timeline_data_.entry_names.size(),
-                                       timeline_data_.entry_start_times.size(),
-                                       timeline_data_.entry_total_times.size(),
-                                       timeline_data_.entry_levels.size()});
+  const size_t timed_events = timeline_data_.TimedEventCount();
+  const size_t num_entries =
+      (timeline_data_.HasPackedColumns() ||
+       (timeline_data_.entry_levels.empty() &&
+        timeline_data_.HasContiguousLevelOrder()))
+          ? timed_events
+          : std::min(timed_events, timeline_data_.entry_levels.size());
 
   Microseconds min_start = std::numeric_limits<Microseconds>::max();
   Microseconds max_end = 0.0;
   selected_event_indices_.ForEachSetBit([&](int idx) {
     if (static_cast<size_t>(idx) >= num_entries) return;
-    const Microseconds s = timeline_data_.entry_start_times[idx];
-    const Microseconds e = s + timeline_data_.entry_total_times[idx];
+    const Microseconds s = timeline_data_.EntryStartUs(idx);
+    const Microseconds e = s + timeline_data_.EntryTotalUs(idx);
     min_start = std::min(min_start, s);
     max_end = std::max(max_end, e);
   });
@@ -899,33 +857,9 @@ void Timeline::PopulateMultiSelectionScheduleDetails(
     event_data.try_emplace("totalBundles", total_bundles);
   }
 
-  // Precompute level -> group name once (O(G + L)) instead of scanning groups
-  // per selected event.
-  const int total_levels = timeline_data_.total_levels();
-  std::vector<int> level_to_group_index(std::max(0, total_levels), -1);
-  for (size_t i = 0; i < timeline_data_.groups.size(); ++i) {
-    const int start_lvl = std::max(0, timeline_data_.groups[i].start_level);
-    const int end_lvl =
-        std::min(GetNextGroupStartLevel(timeline_data_, i), total_levels);
-    for (int lvl = start_lvl; lvl < end_lvl; ++lvl) {
-      if (level_to_group_index[lvl] == -1) {
-        level_to_group_index[lvl] = static_cast<int>(i);
-      }
-    }
-  }
-  auto find_group_name = [&](int level) -> std::string {
-    if (level >= 0 &&
-        static_cast<size_t>(level) < level_to_group_index.size()) {
-      const int g_idx = level_to_group_index[level];
-      if (g_idx >= 0) {
-        return timeline_data_.groups[g_idx].name;
-      }
-    }
-    return "";
-  };
-
-  absl::flat_hash_map<std::string, int> unit_counts;
-  absl::flat_hash_map<std::pair<std::string, std::string>, InstructionSummary>
+  absl::flat_hash_map<absl::string_view, int> unit_counts;
+  absl::flat_hash_map<std::pair<absl::string_view, absl::string_view>,
+                      InstructionSummary>
       instruction_map;
   std::vector<int> sorted_indices;
   sorted_indices.reserve(selected_event_indices_.size());
@@ -934,28 +868,32 @@ void Timeline::PopulateMultiSelectionScheduleDetails(
   selected_event_indices_.ForEachSetBit([&](int idx) {
     if (static_cast<size_t>(idx) >= num_entries) return;
     sorted_indices.push_back(idx);
-    const std::string track_name =
-        find_group_name(timeline_data_.entry_levels[idx]);
-    if (track_name.empty() || !IsUnitInstructionLane(track_name)) return;
-
-    unit_counts[track_name]++;
-    total_instructions++;
-    const std::string& instr_name = timeline_data_.entry_names[idx];
-    auto& summary = instruction_map[{track_name, instr_name}];
+    const Group* const grp =
+        timeline_data_.FindGroupForLevel(timeline_data_.GetEntryLevelSafe(idx));
+    if (grp == nullptr || grp->name.empty() ||
+        !IsUnitInstructionLane(grp->name)) {
+      return;
+    }
+    const absl::string_view track_name = grp->name;
+    ++unit_counts[track_name];
+    ++total_instructions;
+    const absl::string_view instr_name = GetEventName(grp, idx);
+    InstructionSummary& summary = instruction_map[{track_name, instr_name}];
     if (summary.count == 0) {
-      summary.track_name = track_name;
-      summary.name = instr_name;
+      summary.track_name = std::string(track_name);
+      summary.name = std::string(instr_name);
       summary.first_event_index = idx;
     }
-    summary.count++;
+    ++summary.count;
     summary.total_bundles +=
-        ClampNonNegativeDuration(timeline_data_.entry_total_times[idx]);
+        ClampNonNegativeDuration(timeline_data_.EntryTotalUs(idx));
   });
 
   // When a range is selected across Utilization/Memory counter tracks without
   // directly box-selecting instruction flame tracks, aggregate the schedule
   // instructions executing inside [range_start, range_end).
   if (total_instructions == 0 && range_dur > 0.0) {
+    const int total_levels = timeline_data_.total_levels();
     for (size_t g_idx = 0; g_idx < timeline_data_.groups.size(); ++g_idx) {
       const Group& g = timeline_data_.groups[g_idx];
       if (g.type != Group::Type::kFlame ||
@@ -967,32 +905,33 @@ void Timeline::PopulateMultiSelectionScheduleDetails(
       const int end_lvl =
           std::min(GetNextGroupStartLevel(timeline_data_, g_idx), total_levels);
       for (int lvl = start_lvl; lvl < end_lvl; ++lvl) {
-        absl::Span<const int> indices = timeline_data_.level_events(lvl);
-        auto first_it = FindFirstVisibleEventIterator(lvl, indices, range_start,
-                                                      /*include_equal=*/false);
-        for (auto it = first_it; it != indices.end(); ++it) {
-          const int idx = *it;
+        const LevelEventsView events = timeline_data_.LevelEvents(lvl);
+        const size_t first_offset = FindFirstVisibleEventIndex(
+            lvl, events, range_start, /*include_equal=*/false);
+        for (size_t i = first_offset; i < events.size(); ++i) {
+          const int idx = events[i];
           if (idx < 0 || static_cast<size_t>(idx) >= num_entries) continue;
-          const Microseconds s = timeline_data_.entry_start_times[idx];
+          const Microseconds s = timeline_data_.EntryStartUs(idx);
           if (s >= range_end) break;
           const Microseconds dur =
-              ClampNonNegativeDuration(timeline_data_.entry_total_times[idx]);
+              ClampNonNegativeDuration(timeline_data_.EntryTotalUs(idx));
           if (s + dur <= range_start) {
             continue;
           }
           if (sorted_indices.size() < 100) {
             sorted_indices.push_back(idx);
           }
-          unit_counts[g.name]++;
-          total_instructions++;
-          const std::string& instr_name = timeline_data_.entry_names[idx];
-          auto& summary = instruction_map[{g.name, instr_name}];
+          ++unit_counts[absl::string_view(g.name)];
+          ++total_instructions;
+          const absl::string_view instr_name = GetEventName(&g, idx);
+          InstructionSummary& summary =
+              instruction_map[{absl::string_view(g.name), instr_name}];
           if (summary.count == 0) {
             summary.track_name = g.name;
-            summary.name = instr_name;
+            summary.name = std::string(instr_name);
             summary.first_event_index = idx;
           }
-          summary.count++;
+          ++summary.count;
           summary.total_bundles += dur;
         }
       }
@@ -1001,7 +940,7 @@ void Timeline::PopulateMultiSelectionScheduleDetails(
 
   EventData bundle_counts;
   for (const auto& [unit, count] : unit_counts) {
-    bundle_counts.try_emplace(unit, count);
+    bundle_counts.try_emplace(std::string(unit), count);
   }
   event_data.try_emplace("bundleCounts", std::move(bundle_counts));
   event_data.try_emplace("totalInstructions", total_instructions);
@@ -1009,8 +948,8 @@ void Timeline::PopulateMultiSelectionScheduleDetails(
                          BuildTopInstructionEventData(instruction_map));
 
   std::sort(sorted_indices.begin(), sorted_indices.end(), [this](int a, int b) {
-    const Microseconds sa = timeline_data_.entry_start_times[a];
-    const Microseconds sb = timeline_data_.entry_start_times[b];
+    const Microseconds sa = timeline_data_.EntryStartUs(a);
+    const Microseconds sb = timeline_data_.EntryStartUs(b);
     if (sa != sb) return sa < sb;
     return a < b;
   });
@@ -1020,15 +959,14 @@ void Timeline::PopulateMultiSelectionScheduleDetails(
   selected_events.reserve(ev_limit);
   for (size_t i = 0; i < ev_limit; ++i) {
     const int idx = sorted_indices[i];
+    const Group* const grp =
+        timeline_data_.FindGroupForLevel(timeline_data_.GetEntryLevelSafe(idx));
     EventData item;
     item.try_emplace(kEventSelectedIndex, idx);
-    item.try_emplace(kEventSelectedName, timeline_data_.entry_names[idx]);
-    item.try_emplace("trackName",
-                     find_group_name(timeline_data_.entry_levels[idx]));
-    item.try_emplace(kEventSelectedStart,
-                     timeline_data_.entry_start_times[idx]);
-    item.try_emplace(kEventSelectedDuration,
-                     timeline_data_.entry_total_times[idx]);
+    item.try_emplace(kEventSelectedName, std::string(GetEventName(grp, idx)));
+    item.try_emplace("trackName", grp != nullptr ? grp->name : std::string());
+    item.try_emplace(kEventSelectedStart, timeline_data_.EntryStartUs(idx));
+    item.try_emplace(kEventSelectedDuration, timeline_data_.EntryTotalUs(idx));
     selected_events.push_back(std::move(item));
   }
   event_data.try_emplace("selectedEvents", std::move(selected_events));
@@ -1222,10 +1160,6 @@ void Timeline::PopulateMinimapScheduleSummary(Microseconds data_start,
 
   const Microseconds bin_width = total_span / kNumMinimapBins;
   const int total_levels = timeline_data_.total_levels();
-  const size_t num_entries =
-      std::min({timeline_data_.entry_names.size(),
-                timeline_data_.entry_start_times.size(),
-                timeline_data_.entry_total_times.size()});
 
   std::vector<std::string> unit_names;
   std::vector<int> unit_group_indices;
@@ -1242,7 +1176,7 @@ void Timeline::PopulateMinimapScheduleSummary(Microseconds data_start,
     const int end_lvl =
         std::min(GetNextGroupStartLevel(timeline_data_, g_idx), total_levels);
     for (int lvl = start_lvl; lvl < end_lvl; ++lvl) {
-      if (!timeline_data_.level_events(lvl).empty()) return true;
+      if (timeline_data_.LevelEventCount(lvl) > 0) return true;
     }
     return false;
   };
@@ -1335,15 +1269,14 @@ void Timeline::PopulateMinimapScheduleSummary(Microseconds data_start,
                   start_lvl + kMaxLevelsPerUnitGroup});
     MinimapLaneCell* cells = &unit_cells[u * kNumMinimapLaneCells];
     for (int lvl = start_lvl; lvl < end_lvl; ++lvl) {
-      for (int idx : timeline_data_.level_events(lvl)) {
-        if (idx < 0 || static_cast<size_t>(idx) >= num_entries) continue;
+      ForEachLevelEvent(timeline_data_, lvl, [&](int idx) {
         const Microseconds s =
-            std::max(data_start, timeline_data_.entry_start_times[idx]);
+            std::max(data_start, timeline_data_.EntryStartUs(idx));
         const Microseconds e =
-            std::min(data_end, timeline_data_.entry_start_times[idx] +
-                                   timeline_data_.entry_total_times[idx]);
-        if (e <= s) continue;
-        const ImU32 color = GetEventColor(idx);
+            std::min(data_end, timeline_data_.EntryStartUs(idx) +
+                                   timeline_data_.EntryTotalUs(idx));
+        if (e <= s) return;
+        const ImU32 color = GetEventColor(&g, idx);
         const int c0 =
             std::clamp(static_cast<int>((s - data_start) / lane_cell_width), 0,
                        kNumMinimapLaneCells - 1);
@@ -1367,7 +1300,7 @@ void Timeline::PopulateMinimapScheduleSummary(Microseconds data_start,
             cell.coverage_slots |= static_cast<uint8_t>(1u << k);
           }
         }
-      }
+      });
     }
   }
 
@@ -1389,7 +1322,7 @@ void Timeline::PopulateMinimapScheduleSummary(Microseconds data_start,
   // Also records the scope name active in each hover bin (all levels).
   auto extract_scope_group = [&](int group_index, int max_rows,
                                  bool prefer_innermost,
-                                 std::vector<std::string>& bin_names,
+                                 std::vector<absl::string_view>& bin_names,
                                  std::vector<EventData>& out_markers) {
     if (group_index < 0) return;
     const Group& grp = timeline_data_.groups[group_index];
@@ -1401,12 +1334,12 @@ void Timeline::PopulateMinimapScheduleSummary(Microseconds data_start,
       const int depth = lvl - start_lvl;
       const size_t row_begin = tiles.size();
       bool has_open_tile = false;
-      for (int idx : timeline_data_.level_events(lvl)) {
-        if (idx < 0 || static_cast<size_t>(idx) >= num_entries) continue;
-        const Microseconds s = timeline_data_.entry_start_times[idx];
-        const Microseconds d = timeline_data_.entry_total_times[idx];
+      ForEachLevelEvent(timeline_data_, lvl, [&](int idx) {
+        const Microseconds s = timeline_data_.EntryStartUs(idx);
+        const Microseconds d = timeline_data_.EntryTotalUs(idx);
         const Microseconds e = s + d;
-        if (e <= data_start || s >= data_end || d <= 0.0) continue;
+        if (e <= data_start || s >= data_end || d <= 0.0) return;
+        const absl::string_view evt_name = GetEventName(&grp, idx);
         const int b0 =
             std::clamp(static_cast<int>((std::max(data_start, s) - data_start) /
                                         bin_width),
@@ -1417,11 +1350,11 @@ void Timeline::PopulateMinimapScheduleSummary(Microseconds data_start,
             0, kNumMinimapBins - 1);
         for (int b = b0; b <= b1; ++b) {
           if (prefer_innermost || bin_names[b].empty()) {
-            bin_names[b] = timeline_data_.entry_names[idx];
+            bin_names[b] = evt_name;
           }
         }
-        if (depth >= max_rows) continue;
-        const ImU32 event_color = GetEventColor(idx);
+        if (depth >= max_rows) return;
+        const ImU32 event_color = GetEventColor(&grp, idx);
         const bool is_narrow = d < scope_resolution;
         if (is_narrow && has_open_tile) {
           ScopeTile& open = tiles.back();
@@ -1434,7 +1367,7 @@ void Timeline::PopulateMinimapScheduleSummary(Microseconds data_start,
               open.dominant_duration = d;
               open.event_index = idx;
             }
-            continue;
+            return;
           }
         }
         ScopeTile tile{.event_index = idx,
@@ -1446,7 +1379,7 @@ void Timeline::PopulateMinimapScheduleSummary(Microseconds data_start,
         tile.color.Add(event_color, d);
         tiles.push_back(tile);
         has_open_tile = is_narrow;
-      }
+      });
       // Bound the DOM cost of pathological rows by keeping the widest shapes.
       if (tiles.size() - row_begin > kMaxMinimapMarkersPerRow) {
         const auto row_start = tiles.begin() + row_begin;
@@ -1467,14 +1400,14 @@ void Timeline::PopulateMinimapScheduleSummary(Microseconds data_start,
       EventData reg;
       reg.try_emplace(kEventSelectedIndex, t.event_index);
       reg.try_emplace(kEventSelectedName,
-                      timeline_data_.entry_names[t.event_index]);
+                      std::string(GetEventName(&grp, t.event_index)));
       reg.try_emplace(kEventSelectedStart, t.start_us);
       reg.try_emplace(kEventSelectedDuration, t.end_us - t.start_us);
       reg.try_emplace("depth", t.depth);
       // Single events keep their exact canvas color; merged tiles use the
       // blended color the canvas paints for them.
       const ImU32 color =
-          t.count > 1 ? t.color.Blend() : GetEventColor(t.event_index);
+          t.count > 1 ? t.color.Blend() : GetEventColor(&grp, t.event_index);
       const ImU32 text_color = GetTextColorForContrast(
           color, on_surface_color, inverse_on_surface_color);
       reg.try_emplace("color", FormatCssHexColor(color));
@@ -1502,20 +1435,20 @@ void Timeline::PopulateMinimapScheduleSummary(Microseconds data_start,
                                             ? named_scope_group_index
                                             : framework_scope_group_index;
 
-  std::vector<std::string> bin_region_names(kNumMinimapBins);
+  std::vector<absl::string_view> bin_region_names(kNumMinimapBins);
   std::vector<EventData> regions;
   extract_scope_group(primary_region_group, kMaxMinimapScopeRows,
                       /*prefer_innermost=*/true, bin_region_names, regions);
   int regions_source_group = primary_region_group;
 
-  std::vector<std::string> bin_pallas_names(kNumMinimapBins);
+  std::vector<absl::string_view> bin_pallas_names(kNumMinimapBins);
   std::vector<EventData> pallas_primitives;
   extract_scope_group(primary_pallas_group, kMaxMinimapScopeRows,
                       /*prefer_innermost=*/false, bin_pallas_names,
                       pallas_primitives);
   int pallas_source_group = primary_pallas_group;
 
-  std::vector<std::string> bin_named_scope_names(kNumMinimapBins);
+  std::vector<absl::string_view> bin_named_scope_names(kNumMinimapBins);
   std::vector<EventData> named_scopes;
   extract_scope_group(primary_named_scope_group, kMaxMinimapScopeRows,
                       /*prefer_innermost=*/true, bin_named_scope_names,
@@ -1599,15 +1532,15 @@ void Timeline::PopulateMinimapScheduleSummary(Microseconds data_start,
             : 0.0;
     bin_data.try_emplace("density", density);
     if (!bin_region_names[b].empty()) {
-      bin_data.try_emplace("region", bin_region_names[b]);
+      bin_data.try_emplace("region", std::string(bin_region_names[b]));
     } else if (!bin_named_scope_names[b].empty()) {
-      bin_data.try_emplace("region", bin_named_scope_names[b]);
+      bin_data.try_emplace("region", std::string(bin_named_scope_names[b]));
     }
     if (!bin_pallas_names[b].empty()) {
-      bin_data.try_emplace("pallasPrimitive", bin_pallas_names[b]);
+      bin_data.try_emplace("pallasPrimitive", std::string(bin_pallas_names[b]));
     }
     if (!bin_named_scope_names[b].empty()) {
-      bin_data.try_emplace("namedScope", bin_named_scope_names[b]);
+      bin_data.try_emplace("namedScope", std::string(bin_named_scope_names[b]));
     }
     bins.push_back(std::move(bin_data));
   }

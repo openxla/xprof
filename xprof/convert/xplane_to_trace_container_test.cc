@@ -797,6 +797,117 @@ TEST(XPlaneToTraceContainerTest,
   EXPECT_FALSE(args_by_event["empty_program_id"].contains("program_id"));
 }
 
+TEST(XPlaneToTraceContainerTest, CountersPrefixLinesAreSkipped) {
+  XSpace xspace;
+  CHECK_OK(ParseTextFormatFromString(
+      R"pb(
+        planes {
+          id: 0
+          name: "/device:TPU:0"
+          lines {
+            id: 1
+            name: "XLA Ops"
+            events { metadata_id: 1 offset_ps: 100 duration_ps: 50 }
+          }
+          lines {
+            id: 2
+            name: "counters_0"
+            events { metadata_id: 2 offset_ps: 1000 duration_ps: 0 }
+          }
+          lines {
+            id: 3
+            name: "counters_1"
+            events { metadata_id: 2 offset_ps: 1100 duration_ps: 0 }
+          }
+          lines {
+            id: 4
+            name: "_counters_"
+            events {
+              metadata_id: 3
+              offset_ps: 200
+              stats { metadata_id: 1 uint64_value: 7 }
+            }
+          }
+          event_metadata {
+            key: 1
+            value: { id: 1 name: "fusion" }
+          }
+          event_metadata {
+            key: 2
+            value: { id: 2 name: "PerfCounter_1" }
+          }
+          event_metadata {
+            key: 3
+            value: { id: 3 name: "TC Counter" }
+          }
+          stat_metadata {
+            key: 1
+            value: { id: 1 name: "value" }
+          }
+        }
+      )pb",
+      &xspace));
+
+  auto collect_resource_names = [](const Trace& trace) {
+    std::vector<std::string> names;
+    for (const auto& device_entry : trace.devices()) {
+      for (const auto& resource_entry : device_entry.second.resources()) {
+        names.push_back(resource_entry.second.name());
+      }
+    }
+    return names;
+  };
+
+  TraceEventsContainer container;
+  ConvertXSpaceToTraceEventsContainer("localhost", xspace, &container);
+  EXPECT_THAT(collect_resource_names(container.trace()),
+              UnorderedElementsAre("XLA Ops"));
+  EXPECT_EQ(container.trace().max_timestamp_ps(), 200);
+  std::vector<std::string> legacy_event_names;
+  container.ForAllEvents([&](const TraceEvent& event) {
+    legacy_event_names.push_back(event.name());
+  });
+  EXPECT_THAT(legacy_event_names, UnorderedElementsAre("fusion", "TC Counter"));
+
+  TraceEventLiteContainer lite_container;
+  ConvertXSpaceToLiteTraceEventsContainer("localhost", xspace, &lite_container);
+  EXPECT_THAT(collect_resource_names(lite_container.trace),
+              UnorderedElementsAre("XLA Ops"));
+  EXPECT_EQ(lite_container.trace.max_timestamp_ps(), 200);
+
+  std::vector<std::string> lite_complete_event_names;
+  google::protobuf::Arena arena;
+  absl::flat_hash_map<uint64_t, std::string> local_name_table;
+  for (const auto& [metadata, events] : lite_container.complete_events) {
+    for (const TraceEventLite& lite_event : events) {
+      tsl::profiler::XEventVisitor visitor(
+          metadata.plane_visitor.get(), lite_event.line,
+          &lite_event.line->events(lite_event.event_idx));
+      TraceEvent full_event;
+      ConvertLiteTraceEventToFullTraceEvent(visitor, lite_event, lite_container,
+                                            &local_name_table, &full_event,
+                                            &arena);
+      lite_complete_event_names.push_back(full_event.name());
+    }
+  }
+  EXPECT_THAT(lite_complete_event_names, UnorderedElementsAre("fusion"));
+
+  std::vector<std::string> lite_counter_event_names;
+  for (const auto& [metadata, events] : lite_container.counter_events) {
+    for (const TraceEventLite& lite_event : events) {
+      tsl::profiler::XEventVisitor visitor(
+          metadata.plane_visitor.get(), lite_event.line,
+          &lite_event.line->events(lite_event.event_idx));
+      TraceEvent full_event;
+      ConvertLiteTraceEventToFullTraceEvent(visitor, lite_event, lite_container,
+                                            &local_name_table, &full_event,
+                                            &arena);
+      lite_counter_event_names.push_back(full_event.name());
+    }
+  }
+  EXPECT_THAT(lite_counter_event_names, UnorderedElementsAre("TC Counter"));
+}
+
 }  // namespace
 
 }  // namespace profiler

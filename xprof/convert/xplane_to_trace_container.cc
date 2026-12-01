@@ -306,6 +306,7 @@ void ConvertXPlaneToLiteTraceEventsContainer(
     const auto& line = plane.lines(line_idx);
     if (line.events_size() == 0) continue;
     tsl::profiler::XLineVisitor line_visitor(plane_visitor.get(), &line);
+    if (absl::StartsWith(line_visitor.Name(), "counters_")) continue;
     bool is_counter_line =
         (line_visitor.Name() == tsl::profiler::kCounterEventsLineName);
     uint32_t resource_id = static_cast<uint32_t>(line_visitor.DisplayId());

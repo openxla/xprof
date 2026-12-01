@@ -18,6 +18,7 @@ Public API:
   get_contract: (recommended, hard ceiling) ULP contract for a dtype.
   resolve_canonical_dtype: Normalizes any accepted dtype spelling.
   is_discrete_dtype: True for integer and boolean dtypes.
+  is_integer_array: True for integer arrays, ml_dtypes sub-byte types included.
   get_finfo: finfo for NumPy and ml_dtypes floating types.
   RECOMMENDED_CONTRACT_ULP, MAX_HARD_CEILING_ULP, INTEGER_DTYPES,
   DTYPE_TOLERANCES: The tables behind the functions above.
@@ -309,6 +310,27 @@ def _integer_sign_magnitude(x: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
   return negative, magnitude
 
 
+def is_integer_array(arr: np.ndarray) -> bool:
+  """True for integer arrays, including ml_dtypes int2, int4, uint2 and uint4.
+
+  The ml_dtypes sub-byte integer types do not derive from `np.integer`, but
+  `ml_dtypes.iinfo` knows them.
+
+  Args:
+    arr: The array to check.
+
+  Returns:
+    True if `arr` has an integer dtype.
+  """
+  if np.issubdtype(arr.dtype, np.integer):
+    return True
+  try:
+    ml_dtypes.iinfo(arr.dtype)
+  except (TypeError, ValueError):
+    return False
+  return True
+
+
 def _integer_distance(actual: np.ndarray, expected: np.ndarray) -> np.ndarray:
   """Returns |actual - expected| for integer arrays, saturated at int64 max.
 
@@ -396,7 +418,7 @@ def compute_ulp_distance(
       or expected.dtype == np.bool_
   ):
     return (actual != expected).astype(np.int64)
-  if dtype_str in INTEGER_DTYPES or np.issubdtype(actual.dtype, np.integer):
+  if dtype_str in INTEGER_DTYPES or is_integer_array(actual):
     return _integer_distance(np.asarray(actual), np.asarray(expected))
 
   int_act = _sign_magnitude_to_continuous_int(actual, dtype_str)

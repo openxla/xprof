@@ -8,6 +8,7 @@ from absl.testing import parameterized
 import numpy as np
 
 from xprof.xparity import sqnr
+from xprof.xparity import sqnr_stats
 from xprof.xparity.tests import sqnr_head_to_head as h2h
 from xprof.xparity.tests import sqnr_head_to_head_heldout as heldout
 
@@ -219,6 +220,37 @@ class ReducedRunTest(absltest.TestCase):
     # "derived+keep:<checks>" still means the derived math is the default.
     expected = decision["default"].split("+", 1)[0]
     self.assertEqual(sqnr.SqnrConfig().gate_math, expected, msg=str(decision))
+
+
+class BackendTest(absltest.TestCase):
+
+  def test_numpy_keeps_the_host_array(self):
+    x = np.ones((2, 3), np.float32)
+    self.assertIs(h2h._on_backend(x, sqnr_stats.BACKEND_NUMPY), x)
+
+  def test_jax_puts_the_array_on_a_device(self):
+    x = np.arange(6, dtype=np.float64).reshape(2, 3)
+    got = h2h._on_backend(x, sqnr_stats.BACKEND_JAX)
+    self.assertEqual(sqnr_stats.array_backend(got), sqnr_stats.BACKEND_JAX)
+    self.assertEqual(got.dtype, np.float64)
+    np.testing.assert_array_equal(np.asarray(got), x)
+
+  def test_other_backends_raise(self):
+    for backend in (sqnr_stats.BACKEND_TORCH, "nope"):
+      with self.subTest(backend):
+        with self.assertRaisesRegex(ValueError, "Unsupported backend"):
+          h2h._on_backend(np.ones(2), backend)
+
+
+class WorkersTest(absltest.TestCase):
+
+  def test_spawned_workers_give_the_serial_outcomes(self):
+    cases = h2h.build_corpus(full=False, honest_seeds=1, cheat_seeds=1)[:4]
+    serial = h2h.run_corpus(cases, workers=1)
+    spawned = h2h.run_corpus(cases, workers=2)
+    self.assertNotEmpty(serial)
+    # repr compares NaN fields as equal, and keeps the order.
+    self.assertEqual([repr(o) for o in spawned], [repr(o) for o in serial])
 
 
 if __name__ == "__main__":

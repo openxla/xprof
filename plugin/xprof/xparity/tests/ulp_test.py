@@ -77,6 +77,30 @@ class UlpTest(parameterized.TestCase):
     )
 
   @parameterized.named_parameters(
+      ("int2", ml_dtypes.int2, [1, -2, 0], [-1, 1, 0], [2, 3, 0]),
+      ("uint2", ml_dtypes.uint2, [0, 3, 1], [3, 0, 1], [3, 3, 0]),
+      ("int4", ml_dtypes.int4, [1, -2, 7], [2, 3, 7], [1, 5, 0]),
+      ("uint4", ml_dtypes.uint4, [0, 15, 4], [15, 0, 4], [15, 15, 0]),
+  )
+  def test_sub_byte_integer_distance_is_absolute_difference(
+      self, dtype, actual, expected, want
+  ):
+    a = np.array(actual, dtype=dtype)
+    b = np.array(expected, dtype=dtype)
+    self.assertEqual(ulp.compute_ulp_distance(a, b, "float32").tolist(), want)
+
+  @parameterized.named_parameters(
+      ("int2", ml_dtypes.int2, True),
+      ("uint4", ml_dtypes.uint4, True),
+      ("int32", np.int32, True),
+      ("bool", np.bool_, False),
+      ("float32", np.float32, False),
+      ("bfloat16", ml_dtypes.bfloat16, False),
+  )
+  def test_is_integer_array(self, dtype, want):
+    self.assertEqual(ulp.is_integer_array(np.zeros(2, dtype=dtype)), want)
+
+  @parameterized.named_parameters(
       ("uint8", np.uint8, 255),
       ("uint16", np.uint16, 65535),
       ("uint32", np.uint32, 2**32 - 1),

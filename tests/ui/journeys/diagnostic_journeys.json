@@ -340,6 +340,25 @@
         "expected_selector": "overview-page, overview-viewer"
       }
     ]
+  },
+  {
+    "id": "navigation.new_nav_drawer_states",
+    "fixture": "tpu-training",
+    "initial_tool": "overview_page",
+    "steps": [
+      {
+        "action": "open_new_nav",
+        "target": "tpu-training/overview_page",
+        "expected_selector": "overview-page, overview-viewer",
+        "expected_url_substring": "new_nav=true"
+      },
+      {
+        "action": "toggle_new_nav_drawer",
+        "target": "collapsed",
+        "expected_selector": "overview-page, overview-viewer",
+        "expected_url_substring": "new_nav=true"
+      }
+    ]
   }
 ]
 

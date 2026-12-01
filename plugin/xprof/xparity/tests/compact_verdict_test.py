@@ -37,6 +37,7 @@ _VERDICT_KEYS = {
     "total_batches_count",
     "failures",
     "failures_omitted",
+    "regimes_run",
     "regimes_not_run",
     "regimes_over_tolerance",
     "failure_dumps",

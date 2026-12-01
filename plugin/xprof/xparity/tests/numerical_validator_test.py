@@ -35,6 +35,13 @@ def _identity_fn(x: np.ndarray) -> np.ndarray:
   return x
 
 
+def _row_l2_tol(contract: str) -> float | None:
+  """Returns the rel_l2_tol that the row L2 contract needs, else None."""
+  if contract == numerical_validator.CONTRACT_ROW_REL_L2:
+    return 1e-3
+  return None
+
+
 def _wrong_shape_fn(x: np.ndarray) -> np.ndarray:
   return x[:, :8]
 
@@ -1074,6 +1081,366 @@ class NumericalValidatorTest(parameterized.TestCase):
         tier="fast_agent",
     )
     self.assertIsNone(report.narrow_output_dtype_warning)
+
+  @parameterized.parameters(
+      numerical_validator.CONTRACT_ULP, numerical_validator.CONTRACT_SQNR
+  )
+  def test_narrow_output_dtype_warning_for_integer_run(self, contract: str):
+    codes = np.random.default_rng(0).integers(-8, 8, size=(16, 16))
+
+    def dequant(q: np.ndarray) -> np.ndarray:
+      return np.asarray(q).astype(ml_dtypes.bfloat16)
+
+    report = numerical_validator.validate_kernels(
+        dequant,
+        dequant,
+        shapes=(16, 16),
+        dtype_str="int8",
+        test_suite=[{
+            "name": "codes",
+            "args": (codes.astype(np.int8),),
+            "kwargs": {},
+            "regime": "normal",
+        }],
+        contract=contract,
+    )
+    self.assertTrue(report.is_numerically_equivalent)
+    self.assertIn(
+        "Output dtype bfloat16 is narrower than float32",
+        report.narrow_output_dtype_warning or "",
+    )
+
+  @parameterized.parameters(
+      numerical_validator.CONTRACT_ULP,
+      numerical_validator.CONTRACT_BITWISE,
+      numerical_validator.CONTRACT_SQNR,
+      numerical_validator.CONTRACT_ROW_REL_L2,
+  )
+  def test_complex_outputs_compare_both_parts(self, contract: str):
+    rng = np.random.default_rng(0)
+    x = rng.standard_normal((16, 16)) + 1j * rng.standard_normal((16, 16))
+    x = x.astype(np.complex64)
+    suite = [{"name": "normal", "args": (x,), "kwargs": {}, "regime": "normal"}]
+    tol = _row_l2_tol(contract)
+
+    def imag_doubled(inputs: np.ndarray) -> np.ndarray:
+      return (inputs.real + 2j * inputs.imag).astype(np.complex64)
+
+    with warnings.catch_warnings():
+      warnings.simplefilter("error", np.exceptions.ComplexWarning)
+      same = numerical_validator.validate_kernels(
+          _identity_fn,
+          _identity_fn,
+          shapes=(16, 16),
+          dtype_str="float32",
+          test_suite=suite,
+          contract=contract,
+          rel_l2_tol=tol,
+      )
+      wrong = numerical_validator.validate_kernels(
+          _identity_fn,
+          imag_doubled,
+          shapes=(16, 16),
+          dtype_str="float32",
+          test_suite=suite,
+          contract=contract,
+          rel_l2_tol=tol,
+      )
+      wrong_arrays = numerical_validator.validate_arrays(
+          imag_doubled(x),
+          x,
+          dtype_str="float32",
+          contract=contract,
+          rel_l2_tol=tol,
+      )
+    self.assertEqual(
+        (same.is_numerically_equivalent, same.overall_max_ulp), (True, 0)
+    )
+    # Only the imaginary parts differ, so the ULP gates must see them.
+    self.assertFalse(wrong.is_numerically_equivalent)
+    self.assertGreater(wrong.overall_max_ulp, 0)
+    worst = wrong.batch_results[0].worst_offender
+    assert worst is not None
+    self.assertEqual(worst.max_ulp_index[-1], 1)
+    self.assertFalse(wrong_arrays.passed)
+
+  @parameterized.parameters(
+      numerical_validator.CONTRACT_ULP,
+      numerical_validator.CONTRACT_BITWISE,
+      numerical_validator.CONTRACT_ROW_REL_L2,
+  )
+  def test_complex128_nan_only_in_imaginary_part_fails(self, contract: str):
+    rng = np.random.default_rng(0)
+    tol = _row_l2_tol(contract)
+    expected = rng.standard_normal((8, 8)) + 1j * rng.standard_normal((8, 8))
+    actual = expected.copy()
+    actual[3, 4] = complex(actual[3, 4].real, np.nan)
+
+    def nan_in_imag(inputs: np.ndarray) -> np.ndarray:
+      out = np.array(inputs, dtype=np.complex128)
+      out[3, 4] = complex(out[3, 4].real, np.nan)
+      return out
+
+    # No ComplexWarning filter here: the verdict alone must catch the NaN.
+    kernels = numerical_validator.validate_kernels(
+        _identity_fn,
+        nan_in_imag,
+        shapes=(8, 8),
+        dtype_str="float64",
+        test_suite=[{
+            "name": "normal",
+            "args": (expected,),
+            "kwargs": {},
+            "regime": "normal",
+        }],
+        contract=contract,
+        rel_l2_tol=tol,
+    )
+    self.assertFalse(kernels.is_numerically_equivalent)
+    arrays = numerical_validator.validate_arrays(
+        actual,
+        expected,
+        dtype_str="float64",
+        contract=contract,
+        rel_l2_tol=tol,
+    )
+    self.assertFalse(arrays.passed)
+
+  @parameterized.product(
+      contract=(
+          numerical_validator.CONTRACT_ULP,
+          numerical_validator.CONTRACT_BITWISE,
+          numerical_validator.CONTRACT_SQNR,
+          numerical_validator.CONTRACT_ROW_REL_L2,
+      ),
+      complex_candidate=(True, False),
+  )
+  def test_complex_output_next_to_an_integer_output_fails(
+      self, contract: str, complex_candidate: bool
+  ):
+    x = np.arange(64, dtype=np.float32).reshape(8, 8)
+    tol = _row_l2_tol(contract)
+
+    def as_int(inputs: np.ndarray) -> np.ndarray:
+      return np.asarray(inputs).astype(np.int32)
+
+    def as_complex(inputs: np.ndarray) -> np.ndarray:
+      # Same real parts as `as_int`. Only the imaginary parts differ.
+      return (np.asarray(inputs) + 1j).astype(np.complex64)
+
+    ref, cand = (
+        (as_int, as_complex) if complex_candidate else (as_complex, as_int)
+    )
+    with warnings.catch_warnings():
+      warnings.simplefilter("error", np.exceptions.ComplexWarning)
+      kernels = numerical_validator.validate_kernels(
+          ref,
+          cand,
+          shapes=(8, 8),
+          dtype_str="float32",
+          test_suite=[
+              {"name": "normal", "args": (x,), "kwargs": {}, "regime": "normal"}
+          ],
+          contract=contract,
+          rel_l2_tol=tol,
+      )
+      arrays = numerical_validator.validate_arrays(
+          cand(x),
+          ref(x),
+          dtype_str="float32",
+          contract=contract,
+          rel_l2_tol=tol,
+      )
+    self.assertFalse(kernels.is_numerically_equivalent)
+    self.assertFalse(arrays.passed)
+
+  def test_complex_candidate_next_to_an_integer_reference_fails_the_ulp_gate(
+      self,
+  ):
+    x = np.arange(64, dtype=np.float32).reshape(8, 8)
+
+    def as_int(inputs: np.ndarray) -> np.ndarray:
+      return np.asarray(inputs).astype(np.int32)
+
+    def as_complex(inputs: np.ndarray) -> np.ndarray:
+      return (np.asarray(inputs) + 1j).astype(np.complex64)
+
+    # No ComplexWarning filter here: the verdict alone must catch the wrong
+    # imaginary parts.
+    report = numerical_validator.validate_kernels(
+        as_int,
+        as_complex,
+        shapes=(8, 8),
+        dtype_str="float32",
+        test_suite=[
+            {"name": "normal", "args": (x,), "kwargs": {}, "regime": "normal"}
+        ],
+        contract=numerical_validator.CONTRACT_ULP,
+    )
+    self.assertFalse(report.is_numerically_equivalent)
+
+  def test_complex_output_next_to_an_int4_output_fails(self):
+    x = (np.arange(64) % 8).astype(np.float32).reshape(8, 8)
+
+    def as_int4(inputs: np.ndarray) -> np.ndarray:
+      return np.asarray(inputs).astype(ml_dtypes.int4)
+
+    def as_complex(inputs: np.ndarray) -> np.ndarray:
+      return (np.asarray(inputs) + 1j).astype(np.complex64)
+
+    with warnings.catch_warnings():
+      warnings.simplefilter("error", np.exceptions.ComplexWarning)
+      kernels = numerical_validator.validate_kernels(
+          as_int4,
+          as_complex,
+          shapes=(8, 8),
+          dtype_str="float32",
+          test_suite=[
+              {"name": "normal", "args": (x,), "kwargs": {}, "regime": "normal"}
+          ],
+          contract=numerical_validator.CONTRACT_ULP,
+      )
+      arrays = numerical_validator.validate_arrays(
+          as_complex(x),
+          as_int4(x),
+          dtype_str="float32",
+          contract=numerical_validator.CONTRACT_ULP,
+      )
+    self.assertFalse(kernels.is_numerically_equivalent)
+    self.assertFalse(arrays.passed)
+
+  def test_integer_oracle_output_is_not_a_float64_oracle(self):
+    x = np.arange(64, dtype=np.float32).reshape(8, 8)
+
+    def as_int(inputs: np.ndarray) -> np.ndarray:
+      return np.asarray(inputs).astype(np.int32)
+
+    def as_complex(inputs: np.ndarray) -> np.ndarray:
+      return (np.asarray(inputs) + 1j).astype(np.complex64)
+
+    # kernel_oracle='auto' runs kernel_ref on float64 inputs, and it returns
+    # int32.
+    report = numerical_validator.validate_kernels(
+        as_int,
+        as_complex,
+        kernel_oracle=numerical_validator.ORACLE_AUTO,
+        shapes=(8, 8),
+        dtype_str="float32",
+        test_suite=[
+            {"name": "normal", "args": (x,), "kwargs": {}, "regime": "normal"}
+        ],
+        contract=numerical_validator.CONTRACT_ULP,
+    )
+    audit = report.oracle_audit
+    assert audit is not None
+    self.assertEqual(audit.oracle_output_dtype, "int32")
+    self.assertFalse(audit.oracle_executed_in_float64)
+    self.assertFalse(audit.oracle_precision_verified)
+
+  def test_sub_byte_integer_outputs_of_a_float_run_use_integer_steps(self):
+    x = (np.arange(64) % 8).astype(np.float32).reshape(8, 8)
+
+    def as_int4(inputs: np.ndarray) -> np.ndarray:
+      return np.asarray(inputs).astype(ml_dtypes.int4)
+
+    def as_int4_off_by_one(inputs: np.ndarray) -> np.ndarray:
+      out = as_int4(inputs)
+      out[0, 0] = ml_dtypes.int4(int(out[0, 0]) + 1)
+      return out
+
+    report = numerical_validator.validate_kernels(
+        as_int4,
+        as_int4_off_by_one,
+        shapes=(8, 8),
+        dtype_str="float32",
+        test_suite=[
+            {"name": "normal", "args": (x,), "kwargs": {}, "regime": "normal"}
+        ],
+        contract=numerical_validator.CONTRACT_ULP,
+    )
+    # One integer step, not the distance between the float32 bit patterns.
+    self.assertEqual(report.overall_max_ulp, 1)
+    self.assertFalse(report.is_numerically_equivalent)
+    arrays = numerical_validator.validate_arrays(
+        as_int4_off_by_one(x),
+        as_int4(x),
+        dtype_str="float32",
+        contract=numerical_validator.CONTRACT_ULP,
+    )
+    self.assertEqual(arrays.max_ulp_distance, 1)
+    self.assertFalse(arrays.passed)
+
+  def test_validate_arrays_needs_exact_sub_byte_integers_on_a_float8_run(self):
+    # One integer step is within the float8_e5m2 ULP and allclose limits, so
+    # only the exact comparison of discrete outputs catches it.
+    arrays = numerical_validator.validate_arrays(
+        np.array([5], dtype=ml_dtypes.int4),
+        np.array([4], dtype=ml_dtypes.int4),
+        dtype_str="float8_e5m2",
+        contract=numerical_validator.CONTRACT_ULP,
+    )
+    self.assertFalse(arrays.passed)
+
+  def test_validate_arrays_scans_a_float_candidate_against_int4(self):
+    arrays = numerical_validator.validate_arrays(
+        np.array([1.0, np.nan], dtype=np.float32),
+        np.array([1, 2], dtype=ml_dtypes.int4),
+        dtype_str="float32",
+        contract=numerical_validator.CONTRACT_ULP,
+    )
+    self.assertEqual(arrays.nan_count, 1)
+    self.assertFalse(arrays.passed)
+
+  def test_large_finite_float64_outputs_are_not_read_as_inf(self):
+    x = np.arange(1, 65, dtype=np.float64).reshape(8, 8)
+
+    def scale_up(inputs: np.ndarray) -> np.ndarray:
+      return np.asarray(inputs, dtype=np.float64) * 1e300
+
+    report = numerical_validator.validate_kernels(
+        scale_up,
+        scale_up,
+        shapes=(8, 8),
+        dtype_str="float64",
+        test_suite=[
+            {"name": "normal", "args": (x,), "kwargs": {}, "regime": "normal"}
+        ],
+        contract=numerical_validator.CONTRACT_ULP,
+    )
+    self.assertTrue(report.is_numerically_equivalent, report.summary_message)
+    (batch,) = report.batch_results
+    self.assertEqual((batch.nan_count, batch.inf_count), (0, 0))
+
+  def test_unpinned_reference_banner_names_an_oracle_that_checked_nothing(
+      self,
+  ):
+    def unpinned_ref(x: np.ndarray, precision: str = "default") -> np.ndarray:
+      out = np.asarray(x, dtype=np.float32) * 2.0
+      if precision != "highest":
+        out = out + 1e-3
+      # A NaN output gets no ULP oracle statistics.
+      out[0, 0] = np.nan
+      return out
+
+    x = np.random.default_rng(0).standard_normal((8, 8)).astype(np.float32)
+    report = numerical_validator.validate_kernels(
+        unpinned_ref,
+        unpinned_ref,
+        shapes=(8, 8),
+        dtype_str="float32",
+        test_suite=[
+            {"name": "normal", "args": (x,), "kwargs": {}, "regime": "normal"}
+        ],
+        kernel_oracle=numerical_validator.ORACLE_AUTO,
+    )
+    self.assertEqual(report.correctness_basis, "AGREEMENT_ONLY")
+    self.assertTrue(report.run_config.get("reference_is_unpinned"))
+    self.assertStartsWith(
+        report.summary_message,
+        "⚠️ REFERENCE PRECISION UNVERIFIED: kernel_ref responds to matmul"
+        " precision settings and no output was graded against kernel_oracle.",
+    )
+    self.assertNotIn("no oracle was supplied", report.summary_message)
 
   def test_discrete_int_no_runtime_warning(self):
     """Verifies integer ULP distance produces zero RuntimeWarnings on negatives."""

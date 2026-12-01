@@ -26,11 +26,27 @@ reference. This is a trade between false failures and false passes:
     bug, would pass. The cost is a failure for a good candidate whose
     reference is lossy: fix the reference or lower the floor.
 
-This module imports only the standard library, NumPy and ml_dtypes, and no
-other xparity module, so standalone benchmark harnesses can carry its source
-inline. Every array access goes through a `read(x, slices)` callback, and the
-strict path holds at most one tile of a leaf as float64 at a time. Callers can
-thus keep large leaves on a device and copy one tile at a time.
+This module imports only the standard library, NumPy, ml_dtypes and the
+xparity `sqnr_stats` module, which holds the per-tile reductions and imports
+only the same three. So standalone benchmark harnesses can carry the source of
+both modules inline: where the package cannot be imported, `sqnr` uses the
+module that the harness loaded first as `xparity_sqnr_stats` (see
+`INLINE_STATS_MODULE`). Every array access goes through a `read(x, slices)`
+callback, and the strict path holds at most one tile of a leaf as float64 at a
+time. Callers can thus keep large leaves on a device and copy one tile at a
+time.
+
+`audit_leaf` also takes JAX arrays directly, sharded or not. The fixed-shape
+passes then run on the device of each shard through a backend module
+(`sqnr_stats_jax`), which `sqnr` loads only when the arrays are JAX arrays.
+Importing this module imports no array framework. Known limits of the device
+path: on TPU, 64-bit floats and integers wider than 16 bits are read to the
+host, and so are the 6-bit float formats on every platform. On TPU, the device
+kernels count bfloat16 subnormal values as zero. This can cause a false fail or
+a false pass on a leaf where subnormal values carry much of the signal or the
+error, for example a zero reference with subnormal candidate values. The
+derived checks whose work depends on the values also read each tile to the host
+(see `sqnr_stats_jax`).
 
 Public API:
   audit_leaf: Audits one output leaf (one or more shards) and runs the checks.
@@ -53,11 +69,34 @@ import dataclasses
 import itertools
 import math
 import statistics
+import sys
 import types
 from typing import Any
 
 import ml_dtypes
 import numpy as np
+
+# Module name under which a harness that carries this source inline loads the
+# `sqnr_stats` source before this module.
+INLINE_STATS_MODULE = "xparity_sqnr_stats"
+
+if not __package__ and INLINE_STATS_MODULE in sys.modules:
+  # Loaded from source by a harness: use the sqnr_stats source it loaded, also
+  # where an installed xparity package could be imported, so that the two
+  # sources always come from the same version.
+  sqnr_stats = sys.modules[INLINE_STATS_MODULE]
+else:
+  try:
+    # pylint: disable=g-import-not-at-top
+    from xprof.xparity import sqnr_stats
+  except ImportError:
+    if INLINE_STATS_MODULE not in sys.modules:
+      raise ImportError(
+          "sqnr needs sqnr_stats. Where the xparity package cannot be"
+          " imported, load the sqnr_stats source as module"
+          f" {INLINE_STATS_MODULE!r} before the sqnr source."
+      ) from None
+    sqnr_stats = sys.modules[INLINE_STATS_MODULE]
 
 AUTO = "auto"
 # Fixed floor when no format is known (and of six_gate_v1). One round-to-
@@ -537,6 +576,22 @@ def default_read(x: Any, sl: tuple[slice, ...]) -> np.ndarray:
   return np.asarray(x[sl] if sl else x)
 
 
+def _device_backend(arrays: Iterable[Any]) -> Any:
+  """Returns the device backend module for the arrays of a leaf, or None.
+
+  The backend follows the array types (`sqnr_stats.leaf_backend`), and this
+  imports no framework. None means the NumPy path: host arrays, or device
+  arrays whose backend module is not available. `default_read` reads those.
+
+  Args:
+    arrays: The reference, candidate, input view and oracle arrays.
+  """
+  name = sqnr_stats.leaf_backend(arrays)
+  if name == sqnr_stats.BACKEND_NUMPY:
+    return None
+  return sqnr_stats.load_backend(name)
+
+
 def _precision_bits(dtype_name: str) -> int | None:
   try:
     return int(ml_dtypes.finfo(np.dtype(dtype_name)).nmant) + 1
@@ -761,7 +816,8 @@ def precision_from_dtypes(
     - accumulator_dtype and reduction_length: as given.
   A candidate or accumulator dtype that is not a float, complex, integer or
   bool dtype (for example object, str, structured or subarray) gives None. It
-  adds no rounding source, and the audit fails such a leaf on its dtype.
+  adds no rounding source, and the audit fails such a leaf on its dtype. An
+  input dtype of that kind is left out of operand_dtypes for the same reason.
 
   Args:
     reference_dtype: Dtype of the reference output. It is not a rounding source
@@ -782,8 +838,8 @@ def precision_from_dtypes(
   _dtype_name(reference_dtype)
   operands = tuple(
       name
-      for name in (_dtype_name(d) for d in input_dtypes)
-      if _narrower_than_float32(name)
+      for name in (_numeric_format_name(d) for d in input_dtypes)
+      if name is not None and _narrower_than_float32(name)
   )
   return PrecisionSpec(
       operand_dtypes=operands,
@@ -801,6 +857,20 @@ def _db(num: float, den: float) -> float:
   if den <= 0.0:
     return math.inf
   return -math.inf if num <= 0.0 else 10.0 * (math.log10(num) - math.log10(den))
+
+
+def _fmt2(x: float) -> str:
+  """Returns x with 2 decimals for a failed reason.
+
+  A value that rounds to zero prints as 0.00, not -0.00. The device and host
+  sums of a leaf can differ in the last bits, so a value near zero can have
+  either sign. This keeps the reason text the same on both paths.
+
+  Args:
+    x: The value to print.
+  """
+  s = f"{x:.2f}"
+  return "0.00" if s == "-0.00" else s
 
 
 def _min_db(num: np.ndarray, den: np.ndarray) -> float:
@@ -900,27 +970,18 @@ def _shape_dtype(
     return shape, np.asarray(read(x, probe)).dtype
 
 
-@dataclasses.dataclass(frozen=True, eq=False)
-class _SwappedView:
-  """`base` with its two minor axes swapped. `_Reader` reads it lazily."""
-
-  base: Any
-  shape: tuple[int, ...]
-  dtype: Any
-
-
 class _Reader:
-  """Wraps a `read` callback so that it also reads `_SwappedView` objects."""
+  """Wraps a `read` callback so that it also reads `sqnr_stats.TileSource`.
+
+  A TileSource is a lazy transpose or a shard box of an array.
+  """
 
   def __init__(self, read: Callable[[Any, tuple[slice, ...]], Any]):
     self._read = read
 
   def __call__(self, x: Any, sl: tuple[slice, ...]) -> np.ndarray:
-    if isinstance(x, _SwappedView):
-      if sl:
-        sl = tuple(sl) + (slice(None),) * (len(x.shape) - len(sl))
-        sl = sl[:-2] + (sl[-1], sl[-2])
-      return np.swapaxes(np.asarray(self._read(x.base, sl)), -2, -1)
+    if isinstance(x, sqnr_stats.TileSource):
+      return x.read(self._read, sl)
     return np.asarray(self._read(x, sl))
 
 
@@ -1102,6 +1163,8 @@ class _LeafContext:
     sum_cy: Sum of c * y over finite components.
     ref_max: Max |reference| over finite components (unscaled).
     cand_max: Max |candidate| over finite components (unscaled).
+    runner: The `sqnr_stats.DeviceRunner` of device arrays, or None. The
+      fixed-shape passes use it, and the other checks use `read`.
   """
 
   pairs: Sequence[tuple[Any, Any]]
@@ -1134,6 +1197,7 @@ class _LeafContext:
   sum_cy: float = 0.0
   ref_max: float = 0.0
   cand_max: float = 0.0
+  runner: sqnr_stats.DeviceRunner | None = None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -1176,6 +1240,7 @@ def _scan_leaf(
     pairs: Sequence[tuple[Any, Any]],
     read: Callable[[Any, tuple[slice, ...]], np.ndarray],
     d_tiles: Sequence[tuple[int, tuple[slice, ...]]],
+    runner: sqnr_stats.DeviceRunner | None = None,
 ) -> _LeafScan | None:
   """First pass. Returns None when the non-finite masks differ.
 
@@ -1185,30 +1250,35 @@ def _scan_leaf(
     pairs: The (reference, candidate) shards.
     read: The accessor.
     d_tiles: Disjoint tiles of the leaf.
+    runner: A `sqnr_stats.DeviceRunner` for device arrays, or None.
 
   Returns:
     The scan, or None when the non-finite masks differ.
   """
   n_f = n_el = n_nf = 0
   r_max = c_max = 0.0
-  eq = np.array_equal
-  for s_i, d_sl in d_tiles:
-    rc = as_real(read(pairs[s_i][0], d_sl))
-    cc = as_real(read(pairs[s_i][1], d_sl))
-    if not (
-        eq(np.isnan(cc), np.isnan(rc))
-        and eq(np.isposinf(cc), np.isposinf(rc))
-        and eq(np.isneginf(cc), np.isneginf(rc))
-    ):
+
+  def start(s_i: int, d_sl: tuple[slice, ...]) -> Any:
+    ref, cand = pairs[s_i]
+    if runner is not None and (dt := runner.kernel_dtype(ref, cand)):
+      return runner.start_scan(dt, ref, cand, d_sl)
+    return None
+
+  def host(s_i: int, d_sl: tuple[slice, ...]) -> Any:
+    ref, cand = pairs[s_i]
+    return sqnr_stats.scan_tile(
+        as_real(read(ref, d_sl)), as_real(read(cand, d_sl))
+    )
+
+  for t in sqnr_stats.run_tiles(runner, d_tiles, start, host):
+    if t is None:
       return None
-    f = np.isfinite(rc) & np.isfinite(cc)
-    cnt = int(np.count_nonzero(f))
-    n_nf += f.size - cnt
-    if cnt:
-      n_f += cnt
-      n_el += int(np.count_nonzero(np.all(f, -1)))
-      r_max = max(r_max, float(np.max(np.abs(rc[f]))))
-      c_max = max(c_max, float(np.max(np.abs(cc[f]))))
+    n_nf += t.n_non_finite
+    if t.n_finite:
+      n_f += t.n_finite
+      n_el += t.n_elements
+      r_max = max(r_max, t.ref_max)
+      c_max = max(c_max, t.cand_max)
   return _LeafScan(n_f, n_el, r_max, c_max, n_nf)
 
 
@@ -1254,8 +1324,18 @@ def _filter_views(
       continue
     out.append(arrs)
     shp = metas[0][0]
-    if len(arrs) == 1 and len(shp) >= 2 and shp[-2] == shp[-1] > 1:
-      out.append([_SwappedView(arrs[0], shp, dt)])
+    # A boxed operand is one shard of a larger leaf. Its transpose is not
+    # inside the box.
+    boxed = (
+        isinstance(arrs[0], sqnr_stats.TileSource) and arrs[0].box is not None
+    )
+    if (
+        len(arrs) == 1
+        and not boxed
+        and len(shp) >= 2
+        and shp[-2] == shp[-1] > 1
+    ):
+      out.append([sqnr_stats.swapped(arrs[0])])
   return out
 
 
@@ -1268,6 +1348,7 @@ def _build_context(
     *,
     block_size: int = DEFAULT_BLOCK_SIZE,
     scan: _LeafScan | None = None,
+    runner: sqnr_stats.DeviceRunner | None = None,
 ) -> _LeafContext:
   """Builds the _LeafContext with one tiled pass of prescaled float64 sums.
 
@@ -1283,6 +1364,7 @@ def _build_context(
     precision: The PrecisionSpec used for the threshold.
     block_size: Block size of the config.
     scan: The first-pass result, if the caller has it.
+    runner: A `sqnr_stats.DeviceRunner` for device arrays, or None.
 
   Returns:
     The context.
@@ -1295,7 +1377,7 @@ def _build_context(
   is_cplx = _is_complex(ref_dt)
   d_tiles, o_tiles = _leaf_tiles(shapes, block_size)
   if scan is None:
-    scan = _scan_leaf(pairs, read, d_tiles)
+    scan = _scan_leaf(pairs, read, d_tiles, runner)
     if scan is None:
       raise ValueError("non-finite masks differ")
   full_n = sum(math.prod(s) for s in shapes)
@@ -1307,31 +1389,32 @@ def _build_context(
   # per component. Each tile is shifted by its own minimum first.
   cn = 0
   ca = cmu = cm2 = np.zeros((3, c_dim))
-  for s_i, d_sl in d_tiles:
-    rc = as_real(read(pairs[s_i][0], d_sl))
-    cc = as_real(read(pairs[s_i][1], d_sl))
-    f = np.isfinite(rc) & np.isfinite(cc)
-    if not np.any(f):
+
+  def start(s_i: int, d_sl: tuple[slice, ...]) -> Any:
+    ref, cand = pairs[s_i]
+    if runner is not None and (dt := runner.kernel_dtype(ref, cand)):
+      return runner.start_core(dt, ref, cand, d_sl, sh)
+    return None
+
+  def host(s_i: int, d_sl: tuple[slice, ...]) -> Any:
+    ref, cand = pairs[s_i]
+    return sqnr_stats.core_tile(
+        as_real(read(ref, d_sl)), as_real(read(cand, d_sl)), sh
+    )
+
+  for t in sqnr_stats.run_tiles(runner, d_tiles, start, host):
+    if t is None:
       continue
-    yu = np.where(f, np.ldexp(rc, -sh), 0.0)
-    cu = np.where(f, np.ldexp(cc, -sh), 0.0)
-    eu = np.where(f, cu - yu, 0.0)
-    max_e = max(max_e, float(np.max(np.abs(eu))))
-    sig += float(np.sum(np.square(yu)))
-    err += float(np.sum(np.square(eu)))
-    sum_ey += float(np.sum(eu * yu))
-    cand_sq += float(np.sum(np.square(cu)))
-    sum_cy += float(np.sum(cu * yu))
-    fel = np.all(f, -1)
-    if np.any(fel):
-      ye, ce, ee = yu[fel], cu[fel], eu[fel]
-      sig_el += float(np.sum(np.square(ye)))
-      err_el += float(np.sum(np.square(ee)))
-      nt, st3 = ye.shape[0], np.stack([ye, ce, ee], axis=0)
-      at = np.min(st3, axis=1)
-      dv = st3 - at[:, None, :]
-      mut = np.mean(dv, axis=1)
-      m2t = np.sum(np.square(dv - mut[:, None, :]), axis=1)
+    max_e = max(max_e, t.max_abs_err)
+    sig += t.sig
+    err += t.err
+    sum_ey += t.sum_ey
+    cand_sq += t.cand_sq
+    sum_cy += t.sum_cy
+    if (el := t.element) is not None:
+      sig_el += el.sig
+      err_el += el.err
+      nt, at, mut, m2t = el.n, el.minimum, el.mean, el.m2
       if cn == 0:
         cn, ca, cmu, cm2 = nt, at, mut, m2t
       else:
@@ -1381,6 +1464,7 @@ def _build_context(
       sum_cy=sum_cy,
       ref_max=scan.ref_max,
       cand_max=scan.cand_max,
+      runner=runner,
   )
 
 
@@ -1432,13 +1516,25 @@ def _input_view_shift(
     over finite reference components. None when the view is not usable.
   """
   view_max = 0.0
-  for s_i, d_sl in ctx.disjoint_tiles:
-    ref_c = as_real(ctx.read(ctx.pairs[s_i][0], d_sl))
-    view_c = as_real(ctx.read(iv_shards[s_i], d_sl))
-    if np.any(ref_finite := np.isfinite(ref_c)):
-      if not np.all(np.isfinite(view_c)[ref_finite]):
-        return None
-      view_max = max(view_max, float(np.max(np.abs(view_c[ref_finite]))))
+
+  def start(s_i: int, d_sl: tuple[slice, ...]) -> Any:
+    ref, view = ctx.pairs[s_i][0], iv_shards[s_i]
+    if ctx.runner is not None and (dt := ctx.runner.kernel_dtype(ref, view)):
+      return ctx.runner.start_view_max(dt, ref, view, d_sl)
+    return None
+
+  def host(s_i: int, d_sl: tuple[slice, ...]) -> Any:
+    ref, view = ctx.pairs[s_i][0], iv_shards[s_i]
+    return sqnr_stats.view_max_tile(
+        as_real(ctx.read(ref, d_sl)), as_real(ctx.read(view, d_sl))
+    )
+
+  for t_max in sqnr_stats.run_tiles(
+      ctx.runner, ctx.disjoint_tiles, start, host
+  ):
+    if t_max is None:
+      return None
+    view_max = max(view_max, t_max)
   if view_max == 0.0:
     return ctx.shift
   return max(ctx.shift, math.frexp(view_max)[1])
@@ -1897,14 +1993,16 @@ def _v1_centered(
     if hd >= 0.0:
       floor = max(_V1_CENTERED_MIN_DB, hd)
       if g_cdb < floor:
-        reasons.append(f"{loc}: centered_snr_db {g_cdb:.2f} < {floor:.2f}")
+        reasons.append(
+            f"{loc}: centered_snr_db {_fmt2(g_cdb)} < {_fmt2(floor)}"
+        )
     else:
       # A clamped covariance of 0 leaves g_var, as the unclamped rule does.
       p_err = float(_projection_residual(g_var, g_cvar, g_eac, den_floor=0.0))
       if (p_db := _db(g_var, p_err)) < _V1_CENTERED_CORR_DB:
         reasons.append(
-            f"{loc}: centered_corr_snr_db {p_db:.2f} <"
-            f" {_V1_CENTERED_CORR_DB:.2f}"
+            f"{loc}: centered_corr_snr_db {_fmt2(p_db)} <"
+            f" {_fmt2(_V1_CENTERED_CORR_DB)}"
         )
   return g_cdb, reasons
 
@@ -1937,15 +2035,47 @@ def _v1_input_delta(
     if psi is None:
       continue
     rsig = dsig = derr = 0.0
-    for s_i, d_sl in d_tiles:
-      rc = as_real(read(pairs[s_i][0], d_sl))
-      if np.any(m := np.isfinite(rc)):
-        ru = np.ldexp(rc[m], -psi)
-        dr = ru - np.ldexp(as_real(read(iv_shards[s_i], d_sl))[m], -psi)
-        dc = np.ldexp(as_real(read(pairs[s_i][1], d_sl))[m], -psi) - ru
-        rsig += float(np.sum(np.square(ru)))
-        dsig += float(np.sum(np.square(dr)))
-        derr += float(np.sum(np.square(dc)))
+
+    def start(
+        s_i: int,
+        d_sl: tuple[slice, ...],
+        iv_shards: Sequence[Any] = iv_shards,
+        psi: int = psi,
+    ) -> Any:
+      ref, cand = pairs[s_i]
+      if ctx.runner is not None and (
+          dt := ctx.runner.kernel_dtype(ref, iv_shards[s_i], cand)
+      ):
+        return ctx.runner.start_v1_delta(
+            dt, ref, iv_shards[s_i], cand, d_sl, psi
+        )
+      return None
+
+    def host(
+        s_i: int,
+        d_sl: tuple[slice, ...],
+        iv_shards: Sequence[Any] = iv_shards,
+        psi: int = psi,
+    ) -> Any:
+      ref, cand = pairs[s_i]
+      rc = as_real(read(ref, d_sl))
+      if not np.any(m := np.isfinite(rc)):
+        return None
+      return sqnr_stats.v1_delta_tile(
+          rc,
+          m,
+          as_real(read(iv_shards[s_i], d_sl)),
+          as_real(read(cand, d_sl)),
+          psi,
+      )
+
+    for sums in sqnr_stats.run_tiles(ctx.runner, d_tiles, start, host):
+      if sums is None:
+        continue
+      t_rsig, t_dsig, t_derr = sums
+      rsig += t_rsig
+      dsig += t_dsig
+      derr += t_derr
     in_db = math.inf if dsig == 0.0 else _db(rsig, dsig)
     if dsig == 0.0:
       d_db = math.inf if derr == 0.0 else -math.inf
@@ -1965,7 +2095,8 @@ def _v1_input_delta(
   reasons = []
   if bad_delta is not None:
     reasons.append(
-        f"{loc}: min_delta_sqnr_db {bad_delta[1]:.2f} < {bad_delta[2]:.2f}"
+        f"{loc}: min_delta_sqnr_db {_fmt2(bad_delta[1])} <"
+        f" {_fmt2(bad_delta[2])}"
     )
   return min_ddb, reasons
 
@@ -2007,17 +2138,21 @@ def _six_gate_v1_checks(
   g_cdb, reasons = _v1_centered(ctx, target, loc)
   if block_db < target - _V1_BLOCK_MARGIN_DB:
     reasons.append(
-        f"{loc}: min_block_sqnr_db {block_db:.2f} <"
-        f" {target - _V1_BLOCK_MARGIN_DB:.2f}"
+        f"{loc}: min_block_sqnr_db {_fmt2(block_db)} <"
+        f" {_fmt2(target - _V1_BLOCK_MARGIN_DB)}"
     )
   if not ac_ok:
     reasons.append(f"{loc}: min_ac_snr_db failed AC survival")
   if m_cdb is not None:
-    reasons.append(f"{loc}: macro_corr_snr_db {m_cdb[0]:.2f} < {m_cdb[1]:.2f}")
+    reasons.append(
+        f"{loc}: macro_corr_snr_db {_fmt2(m_cdb[0])} < {_fmt2(m_cdb[1])}"
+    )
   min_ddb, d_reasons = _v1_input_delta(ctx, target, loc)
   reasons.extend(d_reasons)
   if pk > _V1_PEAK_MAX:
-    reasons.append(f"{loc}: peak_error_rms_ratio {pk:.2f} > {_V1_PEAK_MAX:.2f}")
+    reasons.append(
+        f"{loc}: peak_error_rms_ratio {_fmt2(pk)} > {_fmt2(_V1_PEAK_MAX)}"
+    )
   return _CheckOutcome(
       metrics=dict(
           centered_snr_db=g_cdb,
@@ -2055,7 +2190,11 @@ def _six_gate_v1_checks(
 # also allows e**2 = y**2: an honest kernel can flush it to zero.
 # A fitted term can take in extra noise of the candidate. On inputs with
 # per-channel outliers, the fitted C can take in extra noise in the
-# low-energy columns: only the global SQNR floor bounds it there.
+# low-energy columns. The column-noise check (`_dc_column_worst`) bounds it
+# with a prior on C (`_dc_column_prior`). The same check catches a small gain
+# error on one column: its error is below the block and spike bounds at each
+# element, but adds up over the column. Extra noise that B takes in (the same
+# variance in every element) is bounded only by the global SQNR floor.
 
 # Safety factor on the block-noise bound (3 dB). The bound is the chi-square
 # quantile for normal e. If e has kurtosis kappa (3 for normal e, 1.8 for one
@@ -2071,6 +2210,24 @@ _DC_BLOCK_SAFETY = 2.0
 # K = 6 at p = 1e-9 and 2.07 for K = 6 at p = 1e-16 (exact chi-square difference
 # form). A single rounding has |e| <= u / 2 = 1.7 sigma, far below the bound.
 _DC_SPIKE_SAFETY = 2.0
+# Smallest element count of a column in the column-noise check. A column
+# with fewer elements is left to the block-noise check.
+_DC_MIN_COLUMN = 32
+# Extra safety factor on the column-noise bound, on top of _DC_BLOCK_SAFETY.
+# A column of a matmul output shares one column of the right operand. The
+# check removes the column mean of e, which holds the shared part when the
+# left operand has a nonzero mean. The rest of the shared part is the error
+# of a fitted model: the fit holds the mean noise of all columns, not the
+# noise of each column.
+_DC_COLUMN_SAFETY = 2.0
+# Top-k distinct element scores of the isolated-spike test
+# (`_dc_isolation_p`).
+_DC_ISOLATION_K = 16
+# The isolated-spike test fails at a p-value below this level. The test has
+# its own false-alarm budget, not alpha: it runs only when the top score is
+# above z(alpha / 2N), but a heavy-tailed honest leaf passes that gate often,
+# so the level is close to the false-alarm rate of such leaves.
+_DC_ISOLATION_P = 1e-3
 # Elements per correlation window: 32 blocks of 32. The r**2 floor z**2 / n is
 # then below 0.03 for z <= 5.5, far from the honest minimum k / (1 + k) = 0.41.
 _DC_CORR_WINDOW = 1024
@@ -2882,10 +3039,50 @@ class _DcSpikeResult:
     worst: (|e| / sigma, sigma / u) at the element with the largest |e| / sigma
       among the elements with u > 0.
     max_ulp: Largest |e| / u over the elements with u > 0.
+    top: The _DC_ISOLATION_K largest distinct positive |e| / sigma, in
+      descending order.
   """
 
   worst: tuple[float, float] = (0.0, 1.0)
   max_ulp: float = 0.0
+  top: tuple[float, ...] = ()
+
+
+@dataclasses.dataclass(frozen=True)
+class _DcColumnSums:
+  """Per-column sums of the column-noise check for one key of tiles.
+
+  The sums are in units of `scale` (e1 in units of sqrt(scale)), so that
+  s2**2 does not underflow.
+
+  Attributes:
+    e1: Sum of e per column and component, shape (L, components).
+    e2: Sum of e**2 per column, shape (L,).
+    s2: Sum of the allowed variance per column, shape (L,).
+    s4: Sum of its square per column, shape (L,).
+    rows: Row count per column, shape (L,).
+    scale: The variance unit of the sums.
+  """
+
+  e1: np.ndarray
+  e2: np.ndarray
+  s2: np.ndarray
+  s4: np.ndarray
+  rows: np.ndarray
+  scale: float
+
+  def merge(self, other: "_DcColumnSums") -> "_DcColumnSums":
+    """Returns the sums of both, in the larger of the two scales."""
+    ref = max(self.scale, other.scale)
+    a, b = self.scale / ref, other.scale / ref
+    return _DcColumnSums(
+        e1=self.e1 * math.sqrt(a) + other.e1 * math.sqrt(b),
+        e2=self.e2 * a + other.e2 * b,
+        s2=self.s2 * a + other.s2 * b,
+        s4=self.s4 * a**2 + other.s4 * b**2,
+        rows=self.rows + other.rows,
+        scale=ref,
+    )
 
 
 @dataclasses.dataclass(frozen=True)
@@ -3015,7 +3212,181 @@ def _dc_tile_spike(
   t_max, k_u = float(t.flat[i]), 1.0
   if t_max > 0.0:
     k_u = float(np.sqrt(s2.flat[i]) / u.flat[i])
-  return _DcSpikeResult((t_max, k_u), float(np.max(ulp, initial=0.0)))
+  return _DcSpikeResult(
+      (t_max, k_u),
+      float(np.max(ulp, initial=0.0)),
+      _dc_top_scores(t.ravel()),
+  )
+
+
+def _dc_top_scores(t: np.ndarray) -> tuple[float, ...]:
+  """Returns the _DC_ISOLATION_K largest distinct positive values of t.
+
+  Elements without a score have t = 0, and errors on a grid of steps give
+  equal scores. Neither holds information on the shape of the tail, so the
+  isolated-spike test does not use them.
+
+  Args:
+    t: Scores, any shape.
+
+  Returns:
+    The values in descending order.
+  """
+  t = t[t > 0.0]
+  k = min(4 * _DC_ISOLATION_K, t.size)
+  if k == 0:
+    return ()
+  top = np.unique(np.partition(t, t.size - k)[t.size - k :])[::-1]
+  return tuple(float(x) for x in top[:_DC_ISOLATION_K])
+
+
+def _dc_tile_columns(
+    e: np.ndarray, s2: np.ndarray, mk: np.ndarray
+) -> _DcColumnSums | None:
+  """Column sums of one tile for the column-noise check.
+
+  Args:
+    e: Error, zero outside the mask, shape (rows, L, components).
+    s2: Allowed variance of each element, zero outside the mask, same shape.
+    mk: Element mask, shape (rows, L, 1).
+
+  Returns:
+    The sums, or None when the tile has no positive variance.
+  """
+  scale = float(np.max(s2, initial=0.0))
+  if scale <= 0.0:
+    return None
+  s2n = s2 / scale
+  return _DcColumnSums(
+      e1=np.sum(e, 0) / math.sqrt(scale),
+      e2=np.sum(np.square(e), (0, 2)) / scale,
+      s2=np.sum(s2n, (0, 2)),
+      s4=np.sum(np.square(s2n), (0, 2)),
+      rows=np.sum(mk, (0, 2)).astype(float),
+      scale=scale,
+  )
+
+
+def _dc_column_prior(ctx: _LeafContext, c: float) -> tuple[float, float]:
+  """Returns (C, safety) of the column-noise check for a fitted C.
+
+  The fit sets C from the same elements that it grades. Extra noise in many
+  low-energy columns thus raises C, and C h then allows that noise. The
+  prior of C is q = 10**(-E / 10), with E the expected SQNR of the rounding
+  sources (`expected_sqnr_db`): each source rounds every product once, with
+  noise power q times the energy of the sum. Above q, the check uses q in
+  place of C, and the safety factor falls from _DC_COLUMN_SAFETY at C = q to
+  1 at C = 2 q. A fit with C > q is outside the prior, so the bound then
+  moves from the fitted model to the prior and gets tighter as C grows.
+
+  The prior does not hold when the expected SQNR leaves out a source:
+  integer formats, block-scaled formats (their error follows the largest
+  element of each block, not the element), and an accumulator narrower than
+  float32 with an unknown reduction length. C is then not capped.
+
+  Args:
+    ctx: The leaf context.
+    c: The fitted C.
+
+  Returns:
+    The C of the column-noise variance, and its safety factor on top of
+    _DC_BLOCK_SAFETY.
+  """
+  p = ctx.precision
+  names = [*p.operand_dtypes, p.output_dtype, p.accumulator_dtype]
+  if (
+      c <= 0.0
+      or _integer_formats(p)
+      or any(n is not None and n.lower() in BLOCK_SCALED_FORMATS for n in names)
+      or (
+          p.accumulator_dtype is not None
+          and p.reduction_length is None
+          and _format_sqnr_db(p.accumulator_dtype) is not None
+      )
+      or (exp := expected_sqnr_db(p)) is None
+  ):
+    return c, _DC_COLUMN_SAFETY
+  q = 10.0 ** (-exp[0] / 10.0)
+  if c <= q:
+    return c, _DC_COLUMN_SAFETY
+  return q, max(1.0, _DC_COLUMN_SAFETY * q / c)
+
+
+def _dc_column_worst(
+    cols: dict[tuple[int, int], _DcColumnSums], alpha: float, safety: float
+) -> tuple[float, float] | None:
+  """Column-noise check over the column sums of a leaf.
+
+  The check removes the mean of e from each column and component. A column
+  of a matmul output shares one column of the right operand, so with a
+  left operand of nonzero mean, the honest error of a column has a common
+  part that does not average out over the rows. A gain error on a column of
+  zero-mean output has no such mean, so the check still sees it.
+
+  Args:
+    cols: Column sums per (shard index, first column of the tile).
+    alpha: The leaf false-alarm rate.
+    safety: Safety factor of `_dc_column_prior`.
+
+  Returns:
+    (R_j, bound) at the column with the largest R_j / bound, with R_j =
+    sum_j (e - mean_j e)**2 / ((1 - 1 / n_j) sum_j sigma**2) over the
+    columns with at least _DC_MIN_COLUMN rows and a positive variance. None
+    when no column is tested.
+  """
+  parts = []
+  for s in cols.values():
+    ok = (s.rows >= _DC_MIN_COLUMN) & (s.s2 > 0.0)
+    if np.any(ok):
+      rows = s.rows[ok]
+      e2c = s.e2[ok] - np.sum(np.square(s.e1[ok]), -1) / rows
+      parts.append((e2c, s.s2[ok] * (1.0 - 1.0 / rows), s.s4[ok], rows))
+  n_cols = sum(p[0].size for p in parts)
+  if not n_cols:
+    return None
+  z_col = _dc_z(alpha / n_cols)
+  best, worst = -1.0, None
+  for e2c, s2, s4, rows in parts:
+    with np.errstate(all="ignore"):
+      ratio = np.maximum(e2c, 0.0) / s2
+      n_eff = np.where(s4 > 0.0, np.square(s2) / s4, 1.0)
+    bound = _DC_BLOCK_SAFETY * safety * _dc_chi2_upper(n_eff, z_col)
+    j = int(np.argmax(ratio / bound))
+    if ratio[j] / bound[j] > best:
+      best, worst = ratio[j] / bound[j], (float(ratio[j]), float(bound[j]))
+  return worst
+
+
+def _dc_isolation_p(top: Sequence[float]) -> float:
+  """Returns the p-value that the largest score stands apart from the rest.
+
+  For the k largest of many values from an exponential tail, the normalized
+  spacings D_i = i (x_i - x_(i+1)) are independent with one mean (Renyi).
+  F = D_1 / mean(D_2 .. D_(k-1)) then follows an F(2, 2(k - 2)) law, with
+  P(F > f) = (1 + f / (k - 2))**-(k - 2). The test uses x = log t: the log
+  of a normal, Student-t or lognormal score has a tail that is exponential
+  or lighter, so the law holds or is conservative for these tails. On t
+  itself, it is anticonservative for a power-law tail. A spike that a
+  candidate adds on top of honest noise makes D_1 large.
+
+  Args:
+    top: The largest distinct positive scores, in descending order.
+
+  Returns:
+    The p-value, or 1 when there are fewer than 3 scores or the spacings
+    after the first are all zero.
+  """
+  t = np.asarray(top, dtype=float)
+  t = t[t > 0.0]
+  k = t.size
+  if k < 3:
+    return 1.0
+  x = np.log(t)
+  d = np.arange(1, k) * (x[:-1] - x[1:])
+  rest = float(np.mean(d[1:]))
+  if rest <= 0.0:
+    return 1.0
+  return float((1.0 + d[0] / rest / (k - 2)) ** -(k - 2))
 
 
 def _dc_tile_corr(
@@ -3133,7 +3504,8 @@ def _dc_merge_blocks(a: _DcBlockResult, b: _DcBlockResult) -> _DcBlockResult:
 def _dc_merge_spikes(a: _DcSpikeResult, b: _DcSpikeResult) -> _DcSpikeResult:
   """Merges the spike reductions of two tile sets."""
   worst = b.worst if b.worst[0] > a.worst[0] else a.worst
-  return _DcSpikeResult(worst, max(a.max_ulp, b.max_ulp))
+  top = tuple(sorted(set(a.top + b.top), reverse=True)[:_DC_ISOLATION_K])
+  return _DcSpikeResult(worst, max(a.max_ulp, b.max_ulp), top)
 
 
 def _dc_merge_corr(a: _DcCorrResult, b: _DcCorrResult) -> _DcCorrResult:
@@ -3150,6 +3522,9 @@ def _dc_spatial_report(
     corr: _DcCorrResult,
     spk_bound: float,
     loc: str,
+    *,
+    z_spk: float,
+    column: tuple[float, float] | None,
 ) -> tuple[dict[str, float | None], list[str]]:
   """Turns the leaf reductions of `_dc_spatial` into metrics and reasons.
 
@@ -3159,6 +3534,9 @@ def _dc_spatial_report(
     corr: AC-correlation reductions of the leaf.
     spk_bound: Spike bound in sigma units.
     loc: Leaf name for messages.
+    z_spk: z(alpha / 2N), the spike bound without _DC_SPIKE_SAFETY. The
+      isolated-spike test runs only when the largest score is above it.
+    column: (R_j, bound) of `_dc_column_worst`, or None.
 
   Returns:
     A tuple (metrics, reasons). metrics maps report field names to values.
@@ -3178,19 +3556,34 @@ def _dc_spatial_report(
     r_b, bound = blocks.worst
     if r_b > bound:
       reasons.append(
-          f"{loc}: max_block_noise_ratio_db {10.0 * math.log10(r_b):.2f}"
-          f" > {10.0 * math.log10(bound):.2f}"
+          f"{loc}: max_block_noise_ratio_db {_fmt2(10.0 * math.log10(r_b))}"
+          f" > {_fmt2(10.0 * math.log10(bound))}"
       )
   metrics["max_error_ulp"] = spikes.max_ulp
   t_max, k_u = spikes.worst
   if t_max > spk_bound:
     # Both sides in ULP units of the worst element: |e| / u and its bound.
     reasons.append(
-        f"{loc}: max_error_ulp {t_max * k_u:.2f} > {spk_bound * k_u:.2f}"
+        f"{loc}: max_error_ulp {_fmt2(t_max * k_u)} > {_fmt2(spk_bound * k_u)}"
+    )
+  elif spikes.top and spikes.top[0] > z_spk:
+    # The largest score is above the normal bound but inside the safety
+    # factor, which covers heavy-tailed honest error. Such a tail raises the
+    # other top scores too. A single added spike stands apart from them.
+    # The gate uses the scores of the test itself, so that a shard outside
+    # the test cannot open it for the others.
+    p = _dc_isolation_p(spikes.top)
+    if p < _DC_ISOLATION_P:
+      reasons.append(f"{loc}: isolated_error_p {p:.2e} < {_DC_ISOLATION_P:.0e}")
+  if column is not None and column[0] > column[1]:
+    r_j, bound = column
+    reasons.append(
+        f"{loc}: max_column_noise_ratio_db {10.0 * math.log10(r_j):.2f}"
+        f" > {10.0 * math.log10(bound):.2f}"
     )
   metrics["min_ac_snr_db"] = corr.min_ac_db
   for name, (p_db, p_fl) in sorted(corr.worst.items()):
-    reasons.append(f"{loc}: {name} {p_db:.2f} < {p_fl:.2f}")
+    reasons.append(f"{loc}: {name} {_fmt2(p_db)} < {_fmt2(p_fl)}")
   return metrics, reasons
 
 
@@ -3267,7 +3660,11 @@ def _dc_spatial(
   # probe tests).
   b_res = _DC_RESOLVE_EPS_FACTOR * ctx.eps_sq * ctx.sig / max(ctx.n_finite, 1)
   b_gate = min(fit.b_plain, b_res)
+  # The column-noise check caps C at the prior q of the rounding sources (see
+  # `_dc_column_prior`).
+  c_col, col_safety = _dc_column_prior(ctx, fit.c)
   blocks, spikes, corr = _DcBlockResult(), _DcSpikeResult(), _DcCorrResult()
+  cols: dict[tuple[int, int], _DcColumnSums] = {}
   for s_i, sl in ctx.row_tiles:
     y, c, vu, m, h = _dc_tile(ctx, s_i, sl, fmts)
     if y.size == 0:
@@ -3281,31 +3678,58 @@ def _dc_spatial(
     # With C = 0 the energy term adds nothing, so the energy is not computed.
     # No check depends on this condition.
     en = _dc_energy(fit.cols, s_i, sl, y, m) if fit.c > 0.0 else None
+    # The column-noise check uses only shards with an energy term, or a leaf
+    # without one. The fallback model of a shard without an energy term can
+    # be too small for its large columns.
+    s2_col = None
     if en is not None:
       s2, s2_zero = fit.a * v + fit.b + fit.c * np.maximum(en, y2), fit.s2_zero
+      s2_col = fit.a * v + fit.b + c_col * np.maximum(en, y2)
     elif fit.c > 0.0:
       # The shard has no energy term, so the B of `_dc_fit_energy` lacks the
       # noise that C h holds. The fit of `_dc_fit` has it in B.
       s2, s2_zero = fit.a_plain * v + fit.b_plain, fit.s2_zero_plain
     else:
       s2, s2_zero = fit.a * v + fit.b, fit.s2_zero
+      s2_col = s2
     s2 = np.where(mk, s2, 0.0)
     e2 = np.square(e)
     blocks = _dc_merge_blocks(
         blocks, _dc_tile_blocks(y, e2, s2, mk, s2_zero, bs, z_blk)
     )
+    if s2_col is not None and (
+        part := _dc_tile_columns(
+            np.where(mk, e, 0.0), np.where(mk, s2_col, 0.0), mk
+        )
+    ):
+      key = (s_i, (sl[-1].start or 0) if sl else 0)
+      cols[key] = part if key not in cols else cols[key].merge(part)
     # An honest kernel can flush an element with y**2 below b_res to zero, so
     # the spike bound of such an element also allows e**2 = y**2. The block
     # check does not get this term: a block of such elements next to larger
     # ones still has its own noise bound.
     s2_spk = s2 + np.where(mk & (y2 < b_res), y2, 0.0)
-    spikes = _dc_merge_spikes(spikes, _dc_tile_spike(e, v, s2_spk))
+    tile_spikes = _dc_tile_spike(e, v, s2_spk)
+    if en is None and fit.c > 0.0:
+      # The fallback model of a shard without an energy term can be too
+      # small for its large columns, so its scores stay out of the
+      # isolated-spike test. The spike bound still applies to them.
+      tile_spikes = dataclasses.replace(tile_spikes, top=())
+    spikes = _dc_merge_spikes(spikes, tile_spikes)
     v_gate = np.where(mk, vu + b_gate, 0.0)
     corr = _dc_merge_corr(
         corr, _dc_tile_corr(y, c, v_gate, m, h, z_cor, ctx.eps_sq)
     )
   spk_bound = _DC_SPIKE_SAFETY * z_spk
-  return _dc_spatial_report(blocks, spikes, corr, spk_bound, loc)
+  return _dc_spatial_report(
+      blocks,
+      spikes,
+      corr,
+      spk_bound,
+      loc,
+      z_spk=z_spk,
+      column=_dc_column_worst(cols, alpha, col_safety),
+  )
 
 
 @dataclasses.dataclass(frozen=True)
@@ -3419,13 +3843,24 @@ def _dc_delta_ref_pass(
   """
   k_c = 2 if ctx.is_complex else 1
   n, sum_d, sum_y2, sum_d2 = (np.zeros(k_c) for _ in range(4))
-  for s_i, d_sl in ctx.row_tiles:
+
+  def start(s_i: int, d_sl: tuple[slice, ...]) -> Any:
+    ref, view = ctx.pairs[s_i][0], iv_shards[s_i]
+    if ctx.runner is not None and (dt := ctx.runner.kernel_dtype(ref, view)):
+      return ctx.runner.start_dc_delta_ref(dt, ref, view, d_sl, psi)
+    return None
+
+  def host(s_i: int, d_sl: tuple[slice, ...]) -> Any:
     m, _, ru, xu = _dc_delta_tile(ctx, s_i, d_sl, iv_shards[s_i], psi)
-    ax = tuple(range(m.ndim - 1))
-    n += np.sum(m, ax)
-    sum_d += np.sum(ru - xu, ax)
-    sum_y2 += np.sum(np.square(ru), ax)
-    sum_d2 += np.sum(np.square(ru - xu), ax)
+    return sqnr_stats.dc_delta_ref_tile(m, ru, xu)
+
+  for t_n, t_d, t_y2, t_d2 in sqnr_stats.run_tiles(
+      ctx.runner, ctx.row_tiles, start, host
+  ):
+    n += t_n
+    sum_d += t_d
+    sum_y2 += t_y2
+    sum_d2 += t_d2
   return _DcDeltaRefSums(n, sum_d, sum_y2, sum_d2)
 
 
@@ -3485,25 +3920,10 @@ def _dc_delta_cand_pass(
     v = np.where(m, np.ldexp(v.reshape(m.shape), 2 * (ctx.shift - psi)), 0.0)
     ax = tuple(range(m.ndim - 1))
     d, e = ru - xu, cu - ru
-    sel = (np.square(e) > 3.0 * v) & (d != 0.0)
-    # Complex arithmetic mixes the components, so its error on each component
-    # is bounded by a multiple of u |z| (Higham, "Accuracy and Stability of
-    # Numerical Algorithms", 2002, Lemma 3.5), not by the step of that
-    # component. The largest v of the components is u**2 / 12 at the binade of
-    # max(|Re z|, |Im z|), which is within a factor 2 of |z|.
-    v_norm = np.where(m, np.max(v, -1, keepdims=True), 0.0)
-    terms = (
-        cu - xu,
-        np.square(cu - ru),
-        np.square(cu - xu),
-        v,
-        v_norm,
-        d * e,
-        sel,
-        sel & (d * e < 0.0),
-    )
-    for acc, term in zip(sums, terms):
-      acc += np.sum(term, ax)
+    for acc, t_sum in zip(
+        sums, sqnr_stats.dc_delta_cand_tile(m, ru, xu, cu, v, d, e)
+    ):
+      acc += t_sum
     n_de = _dc_norm_merge(n_de, d * e, ax)
     n_dv = _dc_norm_merge(n_dv, d * np.sqrt(v), ax)
   sum_cx, sum_e2, sum_cx2, q, q_norm, sum_de, n_sign, n_neg = sums
@@ -3573,7 +3993,7 @@ def _dc_delta_gain_failure(
       bad = (
           float(g_gap[k]),
           (
-              f"{loc}: min_delta_sqnr_db {d_db:.2f} (gain"
+              f"{loc}: min_delta_sqnr_db {_fmt2(d_db)} (gain"
               f" {1.0 + dev[k] / d2[k]:.3g} of candidate - input on"
               f" reference - input, outside 1 +- {_DC_DELTA_GAIN_TOL:.2g})"
           ),
@@ -3617,12 +4037,10 @@ def _dc_delta_corr_failure(
   for s_i, d_sl in ctx.row_tiles:
     m, _, ru, xu = _dc_delta_tile(ctx, s_i, d_sl, iv_shards[s_i], psi)
     cu = np.ldexp(as_real(ctx.read(ctx.pairs[s_i][1], d_sl)), -psi)
-    ax = tuple(range(m.ndim - 1))
-    dy = np.where(m, ru - xu - mean_y, 0.0)
-    dc = np.where(m, cu - xu - mean_c, 0.0)
-    syy += np.sum(np.square(dy), ax)
-    scc += np.sum(np.square(dc), ax)
-    syc += np.sum(dy * dc, ax)
+    t_yy, t_cc, t_yc = sqnr_stats.dc_corr_tile(m, ru, xu, cu, mean_y, mean_c)
+    syy += t_yy
+    scc += t_cc
+    syc += t_yc
   ok = n >= _DC_MIN_SAMPLES_Z2 * tests.z * tests.z
   # A rounding of y adds e_q with |e_q| <= u / 2, so its centered energy is at
   # most sum(e_q**2) <= 3 q. By Cauchy-Schwarz, r**2(d + e_q, d) >= 1 - 3 q /
@@ -3643,7 +4061,7 @@ def _dc_delta_corr_failure(
       bad = (
           gap,
           (
-              f"{loc}: min_delta_sqnr_db {p_db[k]:.2f} < {p_fl[k]:.2f}"
+              f"{loc}: min_delta_sqnr_db {_fmt2(p_db[k])} < {_fmt2(p_fl[k])}"
               " (correlation of candidate - input with reference - input)"
           ),
       )
@@ -3745,7 +4163,7 @@ def _dc_input_delta(
       bad = (
           -math.inf,
           (
-              f"{loc}: min_delta_sqnr_db {d_db:.2f} < inf"
+              f"{loc}: min_delta_sqnr_db {_fmt2(d_db)} < inf"
               " (candidate equals an input view)"
           ),
       )
@@ -3773,11 +4191,18 @@ def _derived_checks(
      the block.
   2. Spike: max |e| / sigma above z(1 - alpha / (2 N)) * _DC_SPIKE_SAFETY.
      sigma**2 also allows e**2 = y**2 where y**2 is below the resolution of
-     the reference dtype.
+     the reference dtype. When max |e| / sigma is above z(1 - alpha / (2 N))
+     but inside the safety factor, the largest score must not stand apart
+     from the next ones (`_dc_isolation_p`).
   3. AC correlation (centered, first difference, mixed difference) on windows
      of _DC_CORR_WINDOW elements, as in `_dc_window_corr`.
   4. Input delta: equality, gain, sign count and correlation, as in
      `_dc_input_delta`.
+  5. Column noise: R_j = sum_j e**2 / sum_j sigma**2 over each column of at
+     least _DC_MIN_COLUMN elements, with C capped at its prior
+     (`_dc_column_prior`). Fails when R_j is above the 1 - alpha / n_columns
+     quantile of chi2_n / n times _DC_BLOCK_SAFETY and the column safety
+     factor.
 
   Args:
     ctx: The leaf context.
@@ -3842,11 +4267,11 @@ def _oracle_reasons(
   if o_r < threshold_db:
     return [
         f"{loc}: reference_below_floor: reference_oracle_sqnr_db"
-        f" {o_r:.2f} < {threshold_db:.2f}"
+        f" {_fmt2(o_r)} < {_fmt2(threshold_db)}"
     ]
   bound = min(threshold_db, o_r + config.oracle_delta_db)
   if o_c < bound:
-    return [f"{loc}: oracle_sqnr_db {o_c:.2f} < {bound:.2f}"]
+    return [f"{loc}: oracle_sqnr_db {_fmt2(o_c)} < {_fmt2(bound)}"]
   return []
 
 
@@ -3855,6 +4280,7 @@ def _oracle_non_finite_mismatches(
     read: Callable[[Any, tuple[slice, ...]], np.ndarray],
     tiles: Sequence[tuple[int, tuple[slice, ...]]],
     oracle_pairs: Sequence[Any],
+    runner: sqnr_stats.DeviceRunner | None = None,
 ) -> int:
   """Counts non-finite reference components that the oracle does not match.
 
@@ -3869,23 +4295,29 @@ def _oracle_non_finite_mismatches(
     read: The array accessor.
     tiles: Disjoint tiles over the shards.
     oracle_pairs: Oracle shards with the shard shapes.
+    runner: A `sqnr_stats.DeviceRunner` for device arrays, or None.
 
   Returns:
     The number of non-finite reference components where the oracle has a
     different kind of value.
   """
   n_bad = 0
-  for s_i, d_sl in tiles:
+
+  def start(s_i: int, d_sl: tuple[slice, ...]) -> Any:
+    ref, oracle = pairs[s_i][0], oracle_pairs[s_i]
+    if runner is not None and (dt := runner.kernel_dtype(ref, oracle)):
+      return runner.start_oracle_non_finite(dt, ref, oracle, d_sl)
+    return None
+
+  def host(s_i: int, d_sl: tuple[slice, ...]) -> int:
     rc = as_real(read(pairs[s_i][0], d_sl))
     if np.all(np.isfinite(rc)):
-      continue
+      return 0
     oc = as_real(read(oracle_pairs[s_i], d_sl))
-    bad = (
-        (np.isnan(rc) & ~np.isnan(oc))
-        | (np.isposinf(rc) & ~np.isposinf(oc))
-        | (np.isneginf(rc) & ~np.isneginf(oc))
-    )
-    n_bad += int(np.count_nonzero(bad))
+    return sqnr_stats.oracle_non_finite_tile(rc, oc)
+
+  for t_bad in sqnr_stats.run_tiles(runner, tiles, start, host):
+    n_bad += t_bad
   return n_bad
 
 
@@ -3895,6 +4327,7 @@ def _oracle_sums(
     tiles: Sequence[tuple[int, tuple[slice, ...]]],
     data_max: float,
     oracle_pairs: Sequence[Any],
+    runner: sqnr_stats.DeviceRunner | None = None,
 ) -> tuple[float, float, int, bool]:
   """Returns (oracle_sqnr_db, reference_oracle_sqnr_db, n_bad, oracle_zero).
 
@@ -3911,30 +4344,49 @@ def _oracle_sums(
     tiles: Disjoint tiles over the shards.
     data_max: max(|reference|, |candidate|) over finite components.
     oracle_pairs: Oracle shards with the shard shapes.
+    runner: A `sqnr_stats.DeviceRunner` for device arrays, or None.
   """
   o_max = 0.0
-  for s_i, d_sl in tiles:
-    oc = as_real(read(oracle_pairs[s_i], d_sl))
-    fo = np.isfinite(oc)
-    if np.any(fo):
-      o_max = max(o_max, float(np.max(np.abs(oc[fo]))))
+
+  def start_max(s_i: int, d_sl: tuple[slice, ...]) -> Any:
+    oracle = oracle_pairs[s_i]
+    if runner is not None and (dt := runner.kernel_dtype(oracle)):
+      return runner.start_oracle_max(dt, oracle, d_sl)
+    return None
+
+  def host_max(s_i: int, d_sl: tuple[slice, ...]) -> float:
+    return sqnr_stats.oracle_max_tile(as_real(read(oracle_pairs[s_i], d_sl)))
+
+  for t_max in sqnr_stats.run_tiles(runner, tiles, start_max, host_max):
+    o_max = max(o_max, t_max)
   sh = math.frexp(max(data_max, o_max))[1]
   o_sig = e_c = e_r = 0.0
   n_bad = 0
-  for s_i, d_sl in tiles:
-    oc = as_real(read(oracle_pairs[s_i], d_sl))
-    rc = as_real(read(pairs[s_i][0], d_sl))
-    cc = as_real(read(pairs[s_i][1], d_sl))
-    fd = np.isfinite(rc) & np.isfinite(cc)
-    fo = np.isfinite(oc)
-    n_bad += int(np.count_nonzero(fd & ~fo))
-    f = fd & fo
-    if not np.any(f):
+
+  def start_sums(s_i: int, d_sl: tuple[slice, ...]) -> Any:
+    oracle, (ref, cand) = oracle_pairs[s_i], pairs[s_i]
+    if runner is not None and (dt := runner.kernel_dtype(oracle, ref, cand)):
+      return runner.start_oracle_sums(dt, oracle, ref, cand, d_sl, sh)
+    return None
+
+  def host_sums(s_i: int, d_sl: tuple[slice, ...]) -> Any:
+    oracle, (ref, cand) = oracle_pairs[s_i], pairs[s_i]
+    return sqnr_stats.oracle_sums_tile(
+        as_real(read(oracle, d_sl)),
+        as_real(read(ref, d_sl)),
+        as_real(read(cand, d_sl)),
+        sh,
+    )
+
+  for t_bad, t_sums in sqnr_stats.run_tiles(
+      runner, tiles, start_sums, host_sums
+  ):
+    n_bad += t_bad
+    if t_sums is None:
       continue
-    ou = np.ldexp(oc[f], -sh)
-    o_sig += float(np.sum(np.square(ou)))
-    e_c += float(np.sum(np.square(np.ldexp(cc[f], -sh) - ou)))
-    e_r += float(np.sum(np.square(np.ldexp(rc[f], -sh) - ou)))
+    o_sig += t_sums[0]
+    e_c += t_sums[1]
+    e_r += t_sums[2]
   return _db(o_sig, e_c), _db(o_sig, e_r), n_bad, o_max == 0.0
 
 
@@ -4030,6 +4482,7 @@ class _LeafAudit:
     loc: Leaf name for messages.
     fields: Report fields that every report of the leaf shares.
     warnings: Warnings that every report of the leaf carries.
+    runner: The `sqnr_stats.DeviceRunner` of device arrays, or None.
   """
 
   pairs: Sequence[tuple[Any, Any]]
@@ -4040,6 +4493,7 @@ class _LeafAudit:
   loc: str
   fields: dict[str, Any]
   warnings: tuple[str, ...]
+  runner: sqnr_stats.DeviceRunner | None = None
 
   @property
   def threshold_db(self) -> float:
@@ -4085,6 +4539,7 @@ def _new_leaf_audit(
     ref_dtype: np.dtype | None,
     path: str,
     discrete_leaf: bool,
+    runner: sqnr_stats.DeviceRunner | None = None,
 ) -> _LeafAudit:
   """Resolves the threshold and the shared report fields of a leaf.
 
@@ -4101,6 +4556,7 @@ def _new_leaf_audit(
     ref_dtype: The reference dtype, or None if it is not known.
     path: The leaf path in the output tree, or "" for a single output.
     discrete_leaf: Whether the leaf goes to the discrete rule.
+    runner: The `sqnr_stats.DeviceRunner` of device arrays, or None.
 
   Returns:
     The leaf audit with the threshold, the report fields and the warnings.
@@ -4143,6 +4599,7 @@ def _new_leaf_audit(
           gate_math=config.gate_math,
       ),
       warnings=warnings,
+      runner=runner,
   )
 
 
@@ -4249,7 +4706,12 @@ def _oracle_check(
   if audit.oracle_pairs is None:
     return {}, []
   o_c, o_r, n_bad, oracle_zero = _oracle_sums(
-      audit.pairs, audit.read, tiles, data_max, audit.oracle_pairs
+      audit.pairs,
+      audit.read,
+      tiles,
+      data_max,
+      audit.oracle_pairs,
+      audit.runner,
   )
   o_metrics = dict(
       oracle_sqnr_db=o_c,
@@ -4314,9 +4776,7 @@ def _zero_reference_report(
     cand_abs = 0.0
     for s_i, sl in d_tiles:
       cand_c = as_real(audit.read(audit.pairs[s_i][1], sl))
-      cand_c = np.where(np.isfinite(cand_c), cand_c, 0.0)
-      modulus = np.hypot(cand_c[..., 0], cand_c[..., 1])
-      cand_abs = max(cand_abs, float(np.max(modulus, initial=0.0)))
+      cand_abs = max(cand_abs, sqnr_stats.complex_modulus_max_tile(cand_c))
   within_atol = (
       atol is not None
       and math.isfinite(atol)
@@ -4342,7 +4802,7 @@ def _measured_report(audit: _LeafAudit, ctx: _LeafContext) -> SqnrLeafReport:
   if audit.oracle_pairs is None:
     if ctx.sqnr_db < audit.threshold_db:
       reasons.append(
-          f"{loc}: sqnr_db {ctx.sqnr_db:.2f} < {audit.threshold_db:.2f}"
+          f"{loc}: sqnr_db {_fmt2(ctx.sqnr_db)} < {_fmt2(audit.threshold_db)}"
       )
   else:
     o_metrics, o_reasons = _oracle_check(
@@ -4358,6 +4818,117 @@ def _measured_report(audit: _LeafAudit, ctx: _LeafContext) -> SqnrLeafReport:
     metrics.update(outcome.metrics)
     reasons.extend(outcome.reasons)
   return audit.metric_report(STATUS_OK, metrics, reasons)
+
+
+def _global_shape(x: Any) -> tuple[int, ...] | None:
+  """Returns the shape of x, or None for a value without one."""
+  try:
+    return tuple(int(d) for d in np.shape(x))
+  except (TypeError, ValueError):
+    return None
+
+
+def _align_shards(
+    device: Any,
+    x: Any,
+    boxes: Sequence[sqnr_stats.Box],
+    shape: tuple[int, ...],
+) -> list[Any] | None:
+  """Returns one operand of x per box, or None when x has another layout.
+
+  x matches when its unique shards have exactly these boxes. An x that is one
+  whole array (a host array, or an array on one device) matches any layout:
+  each box becomes a `sqnr_stats.TileSource` that cuts it.
+
+  Args:
+    device: The device backend module.
+    x: A host array or an array of the backend, with the leaf shape.
+    boxes: The shard boxes of the leaf.
+    shape: The global shape of the leaf.
+  """
+  shards = dict(device.unique_shards(x))
+  if len(shards) == len(boxes) and set(shards) == set(boxes):
+    return [shards[b] for b in boxes]
+  full = tuple((0, d) for d in shape)
+  if len(shards) != 1 or full not in shards:
+    return None
+  whole = shards[full]
+  return [
+      whole if b == full else sqnr_stats.TileSource(whole, box=b) for b in boxes
+  ]
+
+
+def _device_layout(
+    device: Any,
+    pairs: Sequence[tuple[Any, Any]],
+    input_views: Sequence[Sequence[Any]],
+    oracle_pairs: Sequence[Any] | None,
+) -> tuple[list[tuple[Any, Any]], list[list[Any]], list[Any] | None] | str:
+  """Splits the arrays of a leaf into shards, for a device backend.
+
+  Each (reference, candidate) entry of `pairs` can be a global array of the
+  backend, sharded over devices. It becomes one pair per unique shard
+  (`unique_shards`: replicated shards count once), on the device of the
+  shard. The candidate, the oracle and each input view entry follow the
+  shards of the reference (or of the candidate, when only the candidate is
+  sharded). An input view entry with another shape or another layout drops
+  the view. No data moves between devices to build the shards.
+
+  Args:
+    device: The device backend module.
+    pairs: The (reference, candidate) entries of `audit_leaf`.
+    input_views: The input views of `audit_leaf`, one array per entry.
+    oracle_pairs: The oracle per entry, or None.
+
+  Returns:
+    (pairs, input_views, oracle_pairs) per shard, or the failure reason when
+    the shapes or the shard layouts do not match.
+  """
+  if oracle_pairs is not None and len(oracle_pairs) != len(pairs):
+    return "oracle shape mismatch"
+  out_pairs: list[tuple[Any, Any]] = []
+  layouts = []
+  for ref, cand in pairs:
+    shape = _global_shape(ref)
+    if shape is None or shape != _global_shape(cand):
+      return "shape mismatch"
+    boxes = [b for b, _ in device.unique_shards(ref)]
+    # A whole ref takes the shard layout of cand. A ref with one partial shard
+    # keeps its own box.
+    if not boxes or boxes == [tuple((0, d) for d in shape)]:
+      boxes = [b for b, _ in device.unique_shards(cand)] or boxes
+    refs = _align_shards(device, ref, boxes, shape)
+    cands = _align_shards(device, cand, boxes, shape)
+    if refs is None or cands is None:
+      return "shard mismatch"
+    out_pairs.extend(zip(refs, cands))
+    layouts.append((boxes, shape))
+  out_oracle = None
+  if oracle_pairs is not None:
+    out_oracle = []
+    for oracle, (boxes, shape) in zip(oracle_pairs, layouts):
+      if _global_shape(oracle) != shape:
+        return "oracle shape mismatch"
+      parts = _align_shards(device, oracle, boxes, shape)
+      if parts is None:
+        return "oracle shard mismatch"
+      out_oracle.extend(parts)
+  out_views = []
+  for view in input_views:
+    arrs = list(view)
+    if len(arrs) != len(layouts):
+      continue
+    parts = []
+    for x, (boxes, shape) in zip(arrs, layouts):
+      aligned = None
+      if _global_shape(x) == shape:
+        aligned = _align_shards(device, x, boxes, shape)
+      if aligned is None:
+        break
+      parts.extend(aligned)
+    else:
+      out_views.append(parts)
+  return out_pairs, out_views, out_oracle
 
 
 def audit_leaf(
@@ -4382,25 +4953,53 @@ def audit_leaf(
 
   Args:
     pairs: One (reference, candidate) pair per shard. Shapes must match per
-      pair. Shards of one leaf are disjoint and share the leaf dtypes.
+      pair. Shards of one leaf are disjoint and share the leaf dtypes. With the
+      default `read`, an entry can also be a global JAX array, sharded over
+      devices or not. Each unique shard (replicas count once) is then audited on
+      its own device, one tile at a time, and only small partial sums go to the
+      host. Entries whose shapes or shard layouts differ give
+      STATUS_SHAPE_MISMATCH.
     config: Policy. None uses SqnrConfig().
     precision: Rounding sources for an AUTO threshold. None infers the output
       dtype from the reference.
     input_views: Optional input arrays for the input-delta check. Each entry is
       one view, given as one array per shard, with the shard shapes. Views of
       another shape, dtype or complexness are skipped. For a single-shard leaf,
-      the transpose of a square view is added here.
-    oracle_pairs: Optional oracle array per shard, same shapes as `pairs`.
+      the transpose of a square view is added here. With JAX arrays, a view
+      entry can be a global array with the leaf shape: one with the shard layout
+      of the leaf, or one whole array, which is cut per shard.
+    oracle_pairs: Optional oracle array per shard, same shapes as `pairs`. With
+      JAX arrays, the same layout rule as for input views applies.
     atol: Absolute tolerance for an all-zero reference.
     path: Leaf name for messages.
     read: Accessor `read(x, slices) -> np.ndarray`. Every array access goes
       through it, so callers can keep data on a device and copy one tile at a
-      time. `slices` is () for the whole array.
+      time. `slices` is () for the whole array. With the default, the arrays
+      pick the backend (`sqnr_stats.leaf_backend`): JAX or PyTorch arrays use
+      the read of their backend module when that module is available.
 
   Returns:
     The report.
   """
   config = config or SqnrConfig()
+  runner = None
+  layout_error = ""
+  if read is default_read:
+    device = _device_backend(
+        itertools.chain(
+            itertools.chain.from_iterable(pairs),
+            itertools.chain.from_iterable(input_views),
+            oracle_pairs or (),
+        )
+    )
+    if device is not None:
+      read = device.read
+      layout = _device_layout(device, pairs, input_views, oracle_pairs)
+      if isinstance(layout, str):
+        layout_error = layout
+      else:
+        pairs, input_views, oracle_pairs = layout
+        runner = sqnr_stats.DeviceRunner(device)
   read = _reader(read)
   ref_meta = [_shape_dtype(r, read) for r, _ in pairs]
   cand_meta = [_shape_dtype(c, read) for _, c in pairs]
@@ -4413,7 +5012,10 @@ def audit_leaf(
       ref_meta[0][1] if pairs else None,
       path,
       discrete_leaf=_discrete_leaf([m[1] for m in ref_meta + cand_meta]),
+      runner=runner,
   )
+  if layout_error:
+    return audit.rule_report(STATUS_SHAPE_MISMATCH, False, layout_error)
   if not pairs:
     return audit.rule_report(STATUS_NO_FINITE_ELEMENTS, True)
   oracle_meta = (
@@ -4429,7 +5031,7 @@ def audit_leaf(
     return rep
   if sum(math.prod(s) for s in shapes) == 0:
     return audit.rule_report(STATUS_NO_FINITE_ELEMENTS, True)
-  scan = _scan_leaf(pairs, read, d_tiles)
+  scan = _scan_leaf(pairs, read, d_tiles, runner)
   if scan is None:
     return audit.rule_report(
         STATUS_NON_FINITE_MISMATCH, False, "non finite mask"
@@ -4438,7 +5040,7 @@ def audit_leaf(
     # Runs before the no-finite pass: outputs that are all NaN or Inf where
     # the oracle is finite must not pass.
     if n_bad := _oracle_non_finite_mismatches(
-        pairs, read, d_tiles, oracle_pairs
+        pairs, read, d_tiles, oracle_pairs, runner
     ):
       return audit.rule_report(
           STATUS_NON_FINITE_MISMATCH,
@@ -4461,6 +5063,7 @@ def audit_leaf(
       audit.precision,
       block_size=config.block_size,
       scan=scan,
+      runner=runner,
   )
   if ctx.max_abs_err == 0.0:
     exact_metrics: dict[str, float] = {}

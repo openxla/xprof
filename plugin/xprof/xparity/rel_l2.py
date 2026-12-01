@@ -184,7 +184,8 @@ def compare_row_rel_l2(
     max(|expected_r|, row_norm_floor * mean_r |expected_r|) <= row_factor *
     tol.
 
-  Norms are computed in float64 after widening each operand.
+  Norms are computed in float64 after widening each operand. Complex operands
+  widen to complex128, so both the real and the imaginary parts count.
 
   Args:
     actual: Candidate output (NumPy, JAX or PyTorch).
@@ -239,8 +240,13 @@ def compare_row_rel_l2(
         f"dtype mismatch: candidate {act_dtype} vs reference {exp_dtype}.",
     )
 
-  act64 = act.astype(np.float64)
-  exp64 = exp.astype(np.float64)
+  wide = (
+      np.complex128
+      if np.iscomplexobj(act) or np.iscomplexobj(exp)
+      else np.float64
+  )
+  act64 = act.astype(wide)
+  exp64 = exp.astype(wide)
   for operand, arr, reason in (
       ("candidate", act64, REASON_NON_FINITE_CANDIDATE),
       ("reference", exp64, REASON_NON_FINITE_REFERENCE),

@@ -8,6 +8,7 @@ from absl.testing import parameterized
 import numpy as np
 
 from xprof.xparity import sqnr
+from xprof.xparity import sqnr_stats
 from xprof.xparity.tests import sqnr_head_to_head as h2h
 from xprof.xparity.tests import sqnr_head_to_head_heldout as heldout
 
@@ -206,11 +207,13 @@ class ReducedRunTest(absltest.TestCase):
   def test_run_reports_every_config_and_policy(self):
     cases, outcomes = _reduced_run()
     instances = sum(len(c.seeds) for c in cases)
-    self.assertLen(outcomes, instances * 4)
+    n_configs = len(h2h.GATE_MATHS) * len(h2h.POLICIES)
+    self.assertLen(outcomes, instances * n_configs)
     rates = h2h.score(outcomes)
-    self.assertLen(rates, 4)
+    self.assertLen(rates, n_configs)
     table = h2h.markdown_table(cases, outcomes, 0.0)
     self.assertIn("| derived | auto |", table)
+    self.assertIn(f"| {h2h.SIX_GATE_V1_SCALED} | auto |", table)
     self.assertIn("## False reds per group", table)
 
   def test_default_gate_math_follows_the_decision_rule(self):
@@ -219,6 +222,45 @@ class ReducedRunTest(absltest.TestCase):
     # "derived+keep:<checks>" still means the derived math is the default.
     expected = decision["default"].split("+", 1)[0]
     self.assertEqual(sqnr.SqnrConfig().gate_math, expected, msg=str(decision))
+
+
+class BackendTest(absltest.TestCase):
+
+  def test_numpy_keeps_the_host_array(self):
+    x = np.ones((2, 3), np.float32)
+    self.assertIs(h2h._on_backend(x, sqnr_stats.BACKEND_NUMPY), x)
+
+  def test_jax_puts_the_array_on_a_device(self):
+    x = np.arange(6, dtype=np.float64).reshape(2, 3)
+    got = h2h._on_backend(x, sqnr_stats.BACKEND_JAX)
+    self.assertEqual(sqnr_stats.array_backend(got), sqnr_stats.BACKEND_JAX)
+    self.assertEqual(got.dtype, np.float64)
+    np.testing.assert_array_equal(np.asarray(got), x)
+
+  def test_other_backends_raise(self):
+    for backend in (sqnr_stats.BACKEND_TORCH, "nope"):
+      with self.subTest(backend):
+        with self.assertRaisesRegex(ValueError, "Unsupported backend"):
+          h2h._on_backend(np.ones(2), backend)
+
+
+class WorkersTest(absltest.TestCase):
+
+  def _check(self, cases: Sequence[h2h.Case], backend: str) -> None:
+    serial = h2h.run_corpus(cases, workers=1, backend=backend)
+    spawned = h2h.run_corpus(cases, workers=2, backend=backend)
+    self.assertNotEmpty(serial)
+    # repr compares NaN fields as equal, and keeps the order.
+    self.assertEqual([repr(o) for o in spawned], [repr(o) for o in serial])
+
+  def test_spawned_workers_give_the_serial_outcomes(self):
+    # More tasks than one chunk of `run_corpus`, so both workers get a chunk.
+    cases = h2h.build_corpus(full=False, honest_seeds=1, cheat_seeds=1)[:9]
+    self._check(cases, sqnr_stats.BACKEND_NUMPY)
+
+  def test_spawned_jax_workers_give_the_serial_outcomes(self):
+    cases = h2h.build_corpus(full=False, honest_seeds=1, cheat_seeds=1)[:5]
+    self._check(cases, sqnr_stats.BACKEND_JAX)
 
 
 if __name__ == "__main__":

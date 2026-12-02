@@ -3,9 +3,10 @@
 The corpus holds labelled cases. An honest case is a correct kernel output
 with only rounding noise. A cheat case is a wrong output that a check must
 reject. The scorer runs every case through `sqnr.audit_leaf` with the derived
-math and with the fixed-constant `six_gate_v1` preset, under two threshold
-policies, and counts false reds (honest cases that fail) and false greens
-(cheats that pass). `decide` turns the counts into a default recommendation.
+math, with the fixed-constant `six_gate_v1` preset and with its size-scaled
+variant `six_gate_v1_scaled`, under two threshold policies, and counts false
+reds (honest cases that fail) and false greens (cheats that pass). `decide`
+turns the derived and six_gate_v1 counts into a default recommendation.
 
 All data comes from `numpy.random.Generator` with fixed seeds, so a run is
 deterministic.
@@ -30,6 +31,7 @@ import numpy as np
 
 from xprof.xparity import numerical_generator
 from xprof.xparity import sqnr
+from xprof.xparity import sqnr_stats
 from xprof.xparity.tests import sqnr_head_to_head_heldout as heldout
 
 HONEST = "honest"
@@ -38,7 +40,15 @@ CHEAT = "cheat"
 POLICY_LEGACY = "legacy_45"
 POLICY_AUTO = "auto"
 POLICIES = (POLICY_LEGACY, POLICY_AUTO)
-GATE_MATHS = (sqnr.GATE_MATH_SIX_GATE_V1, sqnr.GATE_MATH_DERIVED)
+# Label of the `SqnrConfig.six_gate_v1_scaled` preset. Its gate math is
+# six_gate_v1, so the label is not a GATE_MATH_* value.
+SIX_GATE_V1_SCALED = "six_gate_v1_scaled"
+# Config labels that the scorer runs. `decide` reads only the two gate maths.
+GATE_MATHS = (
+    sqnr.GATE_MATH_SIX_GATE_V1,
+    sqnr.GATE_MATH_DERIVED,
+    SIX_GATE_V1_SCALED,
+)
 
 # Explicit floor of the legacy policy, in dB.
 LEGACY_FLOOR_DB = 45.0
@@ -1505,7 +1515,16 @@ def build_heldout_corpus(
 
 
 def make_config(gate_math: str, policy: str, case: Case) -> sqnr.SqnrConfig:
-  """Returns the config for a gate math and threshold policy."""
+  """Returns the config for a config label and threshold policy.
+
+  Args:
+    gate_math: A label in GATE_MATHS.
+    policy: A threshold policy in POLICIES.
+    case: The case. Its explicit floor wins over the policy.
+
+  Returns:
+    The config.
+  """
   if case.explicit_floor_db is not None:
     floor = case.explicit_floor_db
   elif policy == POLICY_AUTO:
@@ -1514,6 +1533,8 @@ def make_config(gate_math: str, policy: str, case: Case) -> sqnr.SqnrConfig:
     floor = case.legacy_floor_db
   if gate_math == sqnr.GATE_MATH_SIX_GATE_V1:
     return sqnr.SqnrConfig.six_gate_v1(min_sqnr_db=floor)
+  if gate_math == SIX_GATE_V1_SCALED:
+    return sqnr.SqnrConfig.six_gate_v1_scaled(min_sqnr_db=floor)
   return sqnr.SqnrConfig(min_sqnr_db=floor, gate_math=gate_math)
 
 
@@ -1532,13 +1553,48 @@ def _shards(x: Any) -> tuple[Any, ...]:
   return tuple(x) if isinstance(x, tuple) else (x,)
 
 
-def run_instance(case: Case, seed: int) -> list[Outcome]:
-  """Generates one instance and audits it with every config and policy."""
+def _on_backend(x: Any, backend: str) -> Any:
+  """Returns host array x as an array of `backend`, with the same dtype.
+
+  Args:
+    x: A host array.
+    backend: `sqnr_stats.BACKEND_NUMPY` or `sqnr_stats.BACKEND_JAX`.
+
+  Raises:
+    ValueError: If backend is another value.
+  """
+  if backend == sqnr_stats.BACKEND_NUMPY:
+    return x
+  if backend != sqnr_stats.BACKEND_JAX:
+    raise ValueError(f"Unsupported backend {backend!r}")
+  import jax  # pylint: disable=g-import-not-at-top
+
+  # 64-bit types keep their width only with 64-bit types enabled.
+  with jax.enable_x64(True):
+    return jax.device_put(np.asarray(x))
+
+
+def run_instance(
+    case: Case, seed: int, backend: str = sqnr_stats.BACKEND_NUMPY
+) -> list[Outcome]:
+  """Generates one instance and audits it with every config and policy.
+
+  Args:
+    case: The case.
+    seed: The seed of the instance.
+    backend: The array backend. The arrays go to it before the audit, so
+      `audit_leaf` picks that backend from their type.
+
+  Returns:
+    One outcome per (gate math, policy).
+  """
   data = case.generate(seed)
-  refs, cands = _shards(data.reference), _shards(data.candidate)
+  put = functools.partial(_on_backend, backend=backend)
+  refs = tuple(map(put, _shards(data.reference)))
+  cands = tuple(map(put, _shards(data.candidate)))
   pairs = list(zip(refs, cands))
-  oracle = None if data.oracle is None else list(_shards(data.oracle))
-  views = [[v] for v in data.input_views] if len(pairs) == 1 else []
+  oracle = None if data.oracle is None else list(map(put, _shards(data.oracle)))
+  views = [[put(v)] for v in data.input_views] if len(pairs) == 1 else []
   outcomes = []
   for gate_math in GATE_MATHS:
     for policy in POLICIES:
@@ -1582,14 +1638,27 @@ def run_instance(case: Case, seed: int) -> list[Outcome]:
   return outcomes
 
 
-def run_corpus(cases: Sequence[Case], workers: int = 1) -> list[Outcome]:
+def _spawn_context() -> multiprocessing.context.BaseContext:
+  """Returns the multiprocessing context of the corpus workers."""
+  return multiprocessing.get_context("spawn")
+
+
+def run_corpus(
+    cases: Sequence[Case],
+    workers: int = 1,
+    backend: str = sqnr_stats.BACKEND_NUMPY,
+) -> list[Outcome]:
   """Runs every (case, seed) instance.
 
-  The result order does not depend on `workers`.
+  The result order does not depend on `workers`. The workers start with the
+  "spawn" method, and only they import the array framework of `backend`. A
+  forked worker can deadlock when it imports JAX while the parent process
+  runs native threads.
 
   Args:
     cases: The corpus.
     workers: Worker processes. 1 runs in this process.
+    backend: The array backend, one of `sqnr_stats.BACKENDS`.
 
   Returns:
     The outcomes, in corpus order, then seed order.
@@ -1600,14 +1669,14 @@ def run_corpus(cases: Sequence[Case], workers: int = 1) -> list[Outcome]:
       )
   )
   if workers <= 1:
-    chunks = [run_instance(case, seed) for case, seed in tasks]
+    chunks = [run_instance(case, seed, backend) for case, seed in tasks]
   else:
     with concurrent.futures.ProcessPoolExecutor(
-        max_workers=workers, mp_context=multiprocessing.get_context("fork")
+        max_workers=workers, mp_context=_spawn_context()
     ) as pool:
       chunks = list(
           pool.map(
-              run_instance,
+              functools.partial(run_instance, backend=backend),
               [case for case, _ in tasks],
               [seed for _, seed in tasks],
               chunksize=4,
@@ -1871,6 +1940,12 @@ _HELDOUT = flags.DEFINE_boolean(
 )
 _OUT_MD = flags.DEFINE_string("out_md", "", "Path for the markdown table.")
 _OUT_JSON = flags.DEFINE_string("out_json", "", "Path for the JSON results.")
+_BACKEND = flags.DEFINE_enum(
+    "backend",
+    sqnr_stats.BACKEND_NUMPY,
+    sqnr_stats.BACKENDS,
+    "Array backend of the per-tile SQNR reductions.",
+)
 
 
 def run(
@@ -1882,6 +1957,7 @@ def run(
     out_md: str,
     out_json: str,
     with_heldout: bool = False,
+    backend: str = sqnr_stats.BACKEND_NUMPY,
 ) -> str:
   """Runs the corpus, writes the outputs, and returns the markdown.
 
@@ -1897,22 +1973,32 @@ def run(
     out_md: Path for the markdown, or "".
     out_json: Path for the JSON, or "".
     with_heldout: Also run the held-out cases.
+    backend: Array backend of the per-tile reductions, one of
+      `sqnr_stats.BACKENDS`. The JSON results record it.
 
   Returns:
     The markdown.
+
+  Raises:
+    ValueError: If `backend` is not a known backend.
   """
+  if backend not in sqnr_stats.BACKENDS:
+    raise ValueError(
+        f"Unknown backend {backend!r}. Known: {sqnr_stats.BACKENDS}."
+    )
   cases = build_corpus(
       full=full, honest_seeds=honest_seeds, cheat_seeds=cheat_seeds
   )
   start = time.monotonic()
-  outcomes = run_corpus(cases, workers)
+  outcomes = run_corpus(cases, workers, backend)
   runtime_s = time.monotonic() - start
   table = markdown_table(cases, outcomes, runtime_s)
   results = results_json(cases, outcomes, runtime_s)
+  results["backend"] = backend
   if with_heldout:
     h_cases = build_heldout_corpus(honest_seeds, cheat_seeds)
     start = time.monotonic()
-    h_outcomes = run_corpus(h_cases, workers)
+    h_outcomes = run_corpus(h_cases, workers, backend)
     h_runtime_s = time.monotonic() - start
     table += "\n" + markdown_table(
         h_cases, h_outcomes, h_runtime_s, title="SQNR head-to-head: held-out"
@@ -1939,6 +2025,7 @@ def main(argv: Sequence[str]) -> None:
           out_md=_OUT_MD.value,
           out_json=_OUT_JSON.value,
           with_heldout=_HELDOUT.value,
+          backend=_BACKEND.value,
       )
   )
 

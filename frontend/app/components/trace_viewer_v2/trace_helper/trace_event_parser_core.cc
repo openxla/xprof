@@ -8,14 +8,18 @@
 #include <utility>
 #include <vector>
 
+#include "absl/algorithm/container.h"
 #include "absl/base/no_destructor.h"
+#include "absl/base/nullability.h"
 #include "absl/container/flat_hash_map.h"
 #include "absl/container/flat_hash_set.h"
+#include "absl/functional/function_ref.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
 #include "absl/types/span.h"
 #include "tsl/profiler/lib/context_types.h"
 #include "frontend/app/components/trace_viewer_v2/trace_helper/trace_event.h"
+#include "frontend/app/components/trace_viewer_v2/trace_helper/wire_trace_reader.h"
 #include "plugin/xprof/protobuf/trace_data_response.pb.h"
 
 namespace traceviewer {
@@ -35,7 +39,87 @@ absl::string_view GetInternedString(
              : "";
 }
 
+// Sets `ev.args[key]` when `ref` is positive and resolves to a non-empty
+// interned string.
+void AddHloArgIfNonEmpty(
+    int32_t ref, absl::string_view key,
+    absl::FunctionRef<absl::string_view(uint32_t)> get_interned_string,
+    TraceEvent& ev) {
+  if (ref <= 0) return;
+  if (const absl::string_view value =
+          get_interned_string(static_cast<uint32_t>(ref));
+      !value.empty()) {
+    ev.args[key] = std::string(value);
+  }
+}
+
+// Copies non-empty interned HLO op/module references of `ev_meta` into
+// `ev.args`.
+void AddHloArgs(
+    const xprof::TraceEventMetadata& ev_meta,
+    absl::FunctionRef<absl::string_view(uint32_t)> get_interned_string,
+    TraceEvent& ev) {
+  AddHloArgIfNonEmpty(ev_meta.hlo_op_ref(), kHloOp, get_interned_string, ev);
+  AddHloArgIfNonEmpty(ev_meta.hlo_module_ref(), kHloModule, get_interned_string,
+                      ev);
+}
 }  // namespace
+
+const xprof::TraceEventMetadata* absl_nullable
+SeriesEventMetadataCursor::MetadataAtSparseSlow(int i) {
+  const int32_t target = static_cast<int32_t>(i);
+  // NOMUTANTS(ROR): Linear-vs-binary seek heuristic threshold; both paths land
+  // on the identical cursor index.
+  const bool use_binary_seek =
+      static_cast<int64_t>(
+          series_.event_metadata_indices(sparse_meta_cursor_)) +
+          16LL <
+      static_cast<int64_t>(target);
+  if (use_binary_seek) {
+    const absl::Span<const int32_t> remaining(
+        series_.event_metadata_indices().data() + sparse_meta_cursor_,
+        static_cast<size_t>(sparse_meta_count_ - sparse_meta_cursor_));
+    const int32_t* const found_it = absl::c_lower_bound(remaining, target);
+    sparse_meta_cursor_ =
+        static_cast<int>(found_it - series_.event_metadata_indices().data());
+  } else {
+    while (sparse_meta_cursor_ < sparse_meta_count_ &&
+           series_.event_metadata_indices(sparse_meta_cursor_) < target) {
+      ++sparse_meta_cursor_;
+    }
+  }
+  if (sparse_meta_cursor_ < sparse_meta_count_ &&
+      series_.event_metadata_indices(sparse_meta_cursor_) == target) {
+    return &series_.event_metadata(sparse_meta_cursor_);
+  }
+  return nullptr;
+}
+
+int64_t SeriesEventMetadataCursor::RleGroupIdAtSlow(int i) {
+  const uint64_t target = static_cast<uint64_t>(i);
+  // NOMUTANTS(ROR): target == rle_run_start_ only enters slow path on
+  // zero-length runs where rewinding resolves the same run.
+  const bool needs_rewind = target < rle_run_start_;
+  if (needs_rewind) {
+    rle_run_idx_ = 0;
+    // NOMUTANTS(SBR): Resets fast-path run start cache after rewind; slow path
+    // resolves the identical run.
+    rle_run_start_ = 0;
+    rle_run_end_ = static_cast<uint64_t>(
+        std::max<int32_t>(0, series_.group_id_run_lengths(0)));
+  }
+  while (target >= rle_run_end_ &&
+         rle_run_idx_ + 1 < series_.group_id_run_lengths_size()) {
+    rle_run_start_ = rle_run_end_;
+    ++rle_run_idx_;
+    rle_run_end_ += static_cast<uint64_t>(
+        std::max<int32_t>(0, series_.group_id_run_lengths(rle_run_idx_)));
+  }
+  if (target < rle_run_end_) {
+    return series_.group_id_run_values(rle_run_idx_);
+  }
+  return -1;
+}
 
 Phase ParsePhase(absl::string_view ph_str) {
   if (!ph_str.empty()) {
@@ -181,16 +265,11 @@ void ProcessMetadataEvents(const xprof::TraceDataResponse& response,
 
 namespace {
 
-constexpr uint64_t kDurationPhaseBeginBit = 1ULL << 61;
-constexpr uint64_t kDurationPhaseEndBit = 1ULL << 62;
-constexpr uint64_t kDurationPhaseMask =
-    kDurationPhaseBeginBit | kDurationPhaseEndBit;
-
-template <typename GetInternedStringFn>
 size_t ProcessCompleteEventSeriesSliceImpl(
     const xprof::TraceEventSeries& series,
-    GetInternedStringFn&& get_interned_string, size_t start_idx,
-    size_t max_events, uint64_t& current_ts_ps, ParsedTraceEvents& result,
+    absl::FunctionRef<absl::string_view(uint32_t)> get_interned_string,
+    size_t start_idx, size_t max_events, uint64_t& current_ts_ps,
+    ParsedTraceEvents& result,
     std::optional<std::pair<uint64_t, uint64_t>> filter_range_ps = std::nullopt,
     bool reserve_slice = true) {
   const size_t total = static_cast<size_t>(series.deltas_size());
@@ -207,17 +286,20 @@ size_t ProcessCompleteEventSeriesSliceImpl(
     std::vector<TraceEvent>& events = result.flame_events;
     const size_t needed = events.size() + count;
     if (needed > events.capacity()) {
+      // NOMUTANTS(SBR): Preallocation hint; functionally equivalent without
+      // reserve.
       events.reserve(std::max(needed, 2 * events.capacity()));
     }
   }
 
   const xprof::TraceEventSeriesMetadata& metadata = series.metadata();
+  SeriesEventMetadataCursor meta_cursor(series);
   for (size_t idx = start_idx; idx < end_idx; ++idx) {
     const int i = static_cast<int>(idx);
     current_ts_ps += series.deltas(i);
     const uint64_t raw_dur_ps =
         i < series.durations_size() ? series.durations(i) : 0;
-    const uint64_t dur_ps = raw_dur_ps & ~kDurationPhaseMask;
+    const uint64_t dur_ps = duration_phase::StripPhaseBits(raw_dur_ps);
     if (filter_range_ps.has_value()) {
       if (current_ts_ps > filter_range_ps->second) {
         return total - start_idx;
@@ -230,9 +312,9 @@ size_t ProcessCompleteEventSeriesSliceImpl(
     const uint32_t name_ref =
         i < series.name_refs_size() ? series.name_refs(i) : metadata.name_ref();
     TraceEvent ev;
-    if (raw_dur_ps & kDurationPhaseBeginBit) {
+    if (raw_dur_ps & duration_phase::kDurationPhaseBeginBit) {
       ev.ph = Phase::kDurationBegin;
-    } else if (raw_dur_ps & kDurationPhaseEndBit) {
+    } else if (raw_dur_ps & duration_phase::kDurationPhaseEndBit) {
       ev.ph = Phase::kDurationEnd;
     } else {
       ev.ph = Phase::kComplete;
@@ -243,21 +325,30 @@ size_t ProcessCompleteEventSeriesSliceImpl(
     ev.dur = dur_ps / 1000000.0;
     ev.name = std::string(get_interned_string(name_ref));
 
-    if (i < series.event_metadata_size()) {
-      const xprof::TraceEventMetadata& ev_meta = series.event_metadata(i);
-      if (ev_meta.flow_id() != 0) {
-        ev.flow_id = ev_meta.flow_id();
+    int64_t group_id = meta_cursor.RleGroupIdAt(i);
+    if (const xprof::TraceEventMetadata* ev_meta = meta_cursor.MetadataAt(i);
+        ev_meta != nullptr) {
+      if (ev_meta->flow_id() != 0) {
+        ev.flow_id = ev_meta->flow_id();
         ev.has_flow_id = true;
-        if (ev_meta.flow_category() != 0) {
+        if (ev_meta->flow_category() != 0) {
           ev.category = GetContextTypeFromString(
-              get_interned_string(ev_meta.flow_category()));
+              get_interned_string(ev_meta->flow_category()));
         }
       }
-      ev.serial = ev_meta.serial();
+      ev.serial = ev_meta->serial();
+      AddHloArgs(*ev_meta, get_interned_string, ev);
+      if (group_id < 0 && ev_meta->group_id() != 0) {
+        group_id = ev_meta->group_id();
+      }
     } else {
       ev.serial = 0;
     }
     ev.has_serial = true;
+    if (group_id >= 0) {
+      ev.group_id = group_id;
+      ev.has_group_id = true;
+    }
     ev.event_id = GenerateEventId(ev.name, ev.ts, ev.dur);
 
     // Flows are registered by DataProvider from flame events carrying
@@ -278,6 +369,8 @@ void ProcessCompleteEvents(const xprof::TraceDataResponse& response,
   for (const xprof::TraceEventSeries& series : response.async_events()) {
     total_deltas += series.deltas_size();
   }
+  // NOMUTANTS(SBR): Preallocation hint; functionally equivalent without
+  // reserve.
   result.flame_events.reserve(result.flame_events.size() + total_deltas);
   for (const xprof::TraceEventSeries& series : response.complete_events()) {
     uint64_t current_ts_ps = 0;
@@ -306,10 +399,9 @@ size_t ProcessCompleteEventSeriesSlice(
 
 namespace {
 
-template <typename GetInternedStringFn>
 void ProcessAsyncEventSeriesImpl(
     const xprof::TraceEventSeries& series,
-    GetInternedStringFn&& get_interned_string,
+    absl::FunctionRef<absl::string_view(uint32_t)> get_interned_string,
     absl::flat_hash_map<AsyncEventKey, TraceEvent>& open_async_events,
     absl::flat_hash_set<AsyncEventKey>& inserted_this_call,
     ParsedTraceEvents& result) {
@@ -317,6 +409,7 @@ void ProcessAsyncEventSeriesImpl(
   const absl::string_view series_name =
       get_interned_string(metadata.name_ref());
   const bool has_per_event_name_refs = series.name_refs_size() > 0;
+  SeriesEventMetadataCursor meta_cursor(series);
   uint64_t current_ts_ps = 0;
   for (int i = 0; i < series.deltas_size(); ++i) {
     current_ts_ps += series.deltas(i);
@@ -325,16 +418,18 @@ void ProcessAsyncEventSeriesImpl(
     uint64_t flow_id = 0;
     tsl::profiler::ContextType category = tsl::profiler::ContextType::kGeneric;
     uint64_t serial = 0;
-    int64_t group_id = 0;
-    if (i < series.event_metadata_size()) {
-      const xprof::TraceEventMetadata& ev_meta = series.event_metadata(i);
-      flow_id = ev_meta.flow_id();
-      if (ev_meta.flow_category() != 0) {
+    int64_t group_id = meta_cursor.RleGroupIdAt(i);
+    const xprof::TraceEventMetadata* ev_meta = meta_cursor.MetadataAt(i);
+    if (ev_meta != nullptr) {
+      flow_id = ev_meta->flow_id();
+      if (ev_meta->flow_category() != 0) {
         category = GetContextTypeFromString(
-            get_interned_string(ev_meta.flow_category()));
+            get_interned_string(ev_meta->flow_category()));
       }
-      serial = ev_meta.serial();
-      group_id = ev_meta.group_id();
+      serial = ev_meta->serial();
+      if (group_id < 0 && ev_meta->group_id() != 0) {
+        group_id = ev_meta->group_id();
+      }
     }
 
     const uint32_t name_ref =
@@ -351,7 +446,10 @@ void ProcessAsyncEventSeriesImpl(
     ev.category = category;
     ev.serial = serial;
     ev.has_serial = true;
-    if (group_id != 0) {
+    if (ev_meta != nullptr) {
+      AddHloArgs(*ev_meta, get_interned_string, ev);
+    }
+    if (group_id >= 0) {
       ev.group_id = group_id;
       ev.has_group_id = true;
     }
@@ -392,6 +490,9 @@ void ProcessAsyncEventSeriesImpl(
         begin_ev.ph = Phase::kComplete;
         begin_ev.is_async = true;
         begin_ev.dur = ev.ts - begin_ev.ts;
+        if (begin_ev.serial == 0 && ev.serial != 0) {
+          begin_ev.serial = ev.serial;
+        }
         if (ev.has_group_id && !begin_ev.has_group_id) {
           begin_ev.group_id = ev.group_id;
           begin_ev.has_group_id = true;
@@ -423,6 +524,8 @@ void ProcessAsyncEvents(
   for (const xprof::TraceEventSeries& series : response.async_events()) {
     async_deltas += series.deltas_size();
   }
+  // NOMUTANTS(SBR): Preallocation hint; functionally equivalent without
+  // reserve.
   result.flame_events.reserve(result.flame_events.size() + async_deltas);
   absl::flat_hash_map<AsyncEventKey, TraceEvent> local_async_events;
   auto& async_map = open_async_events ? *open_async_events : local_async_events;
@@ -528,9 +631,12 @@ size_t ProcessOverviewSampledSeriesSlice(
   }
   const size_t end_idx = std::min(total_events, start_idx + max_events);
   const size_t stride = std::clamp<size_t>(total_events / 2048, 2, 32);
+  SeriesEventMetadataCursor meta_cursor(series);
 
   std::vector<uint64_t> local_parent_ends;
   if (active_parent_ends == nullptr) {
+    // NOMUTANTS(SBR): Preallocation hint; functionally equivalent without
+    // reserve.
     local_parent_ends.reserve(16);
   }
   std::vector<uint64_t>& parent_ends =
@@ -545,6 +651,12 @@ size_t ProcessOverviewSampledSeriesSlice(
   uint32_t burst_dom_name_ref = 0;
   uint32_t burst_dom_serial = 0;
   bool burst_has_serial = false;
+  int64_t burst_group_id = -1;
+  int32_t burst_dom_hlo_op_ref = 0;
+  int32_t burst_dom_hlo_module_ref = 0;
+  const auto get_interned = [&](uint32_t ref) -> absl::string_view {
+    return GetInternedString(interned_strings, ref);
+  };
 
   auto flush_burst = [&]() {
     if (!in_burst) return;
@@ -561,6 +673,12 @@ size_t ProcessOverviewSampledSeriesSlice(
     }
     ev.serial = burst_dom_serial;
     ev.has_serial = burst_has_serial;
+    if (burst_group_id >= 0) {
+      ev.group_id = burst_group_id;
+      ev.has_group_id = true;
+    }
+    AddHloArgIfNonEmpty(burst_dom_hlo_op_ref, kHloOp, get_interned, ev);
+    AddHloArgIfNonEmpty(burst_dom_hlo_module_ref, kHloModule, get_interned, ev);
     ev.event_id = GenerateEventId(ev.name, ev.ts, ev.dur);
     result.flame_events.push_back(std::move(ev));
     if (burst_count > 1) {
@@ -576,14 +694,22 @@ size_t ProcessOverviewSampledSeriesSlice(
     const uint64_t start_ps = current_timestamp_ps;
     const uint64_t raw_dur_ps =
         i < series.durations_size() ? series.durations(i) : 0;
-    const uint64_t dur_ps = raw_dur_ps & ~kDurationPhaseMask;
+    const uint64_t dur_ps = duration_phase::StripPhaseBits(raw_dur_ps);
     const uint64_t end_ps = start_ps + dur_ps;
-    const bool is_begin = (raw_dur_ps & kDurationPhaseBeginBit) != 0;
-    const bool is_end = (raw_dur_ps & kDurationPhaseEndBit) != 0;
+    const bool is_begin =
+        (raw_dur_ps & duration_phase::kDurationPhaseBeginBit) != 0;
+    const bool is_end =
+        (raw_dur_ps & duration_phase::kDurationPhaseEndBit) != 0;
+    int64_t group_id = meta_cursor.RleGroupIdAt(i);
+    const xprof::TraceEventMetadata* const ev_meta_ptr =
+        meta_cursor.MetadataAt(i);
     const xprof::TraceEventMetadata& ev_meta =
-        i < series.event_metadata_size()
-            ? series.event_metadata(i)
-            : xprof::TraceEventMetadata::default_instance();
+        ev_meta_ptr != nullptr ? *ev_meta_ptr
+                               : xprof::TraceEventMetadata::default_instance();
+    if (group_id < 0 && ev_meta_ptr != nullptr &&
+        ev_meta_ptr->group_id() != 0) {
+      group_id = ev_meta_ptr->group_id();
+    }
     const bool has_flow = (ev_meta.flow_id() != 0);
 
     bool parent_boundary_crossed = false;
@@ -639,6 +765,13 @@ size_t ProcessOverviewSampledSeriesSlice(
       }
       ev.serial = ev_meta.serial();
       ev.has_serial = true;
+      if (ev_meta_ptr != nullptr) {
+        AddHloArgs(*ev_meta_ptr, get_interned, ev);
+      }
+      if (group_id >= 0) {
+        ev.group_id = group_id;
+        ev.has_group_id = true;
+      }
       ev.event_id = GenerateEventId(ev.name, ev.ts, ev.dur);
       // Flows are registered by DataProvider from flame events carrying
       // `has_flow_id`, so they are not duplicated into `flow_events` here.
@@ -650,12 +783,16 @@ size_t ProcessOverviewSampledSeriesSlice(
                                   ? series.name_refs(i)
                                   : series.metadata().name_ref();
     const uint32_t serial = ev_meta.serial();
+    const int32_t hlo_op_ref = ev_meta.hlo_op_ref();
+    const int32_t hlo_module_ref = ev_meta.hlo_module_ref();
+    const int64_t normalized_group_id = group_id >= 0 ? group_id : -1;
     if (in_burst) {
       const uint64_t gap_ps =
           start_ps > burst_end_ps ? (start_ps - burst_end_ps) : 0ULL;
       const uint64_t max_allowed_gap_ps =
           std::max<uint64_t>(burst_active_dur_ps * 2, 500000ULL);
-      if (burst_count >= stride || gap_ps > max_allowed_gap_ps) {
+      if (burst_count >= stride || gap_ps > max_allowed_gap_ps ||
+          normalized_group_id != burst_group_id) {
         flush_burst();
       }
     }
@@ -669,6 +806,9 @@ size_t ProcessOverviewSampledSeriesSlice(
       burst_dom_name_ref = name_ref;
       burst_dom_serial = serial;
       burst_has_serial = true;
+      burst_group_id = normalized_group_id;
+      burst_dom_hlo_op_ref = hlo_op_ref;
+      burst_dom_hlo_module_ref = hlo_module_ref;
     } else {
       ++burst_count;
       burst_end_ps = std::max(burst_end_ps, end_ps);
@@ -677,6 +817,8 @@ size_t ProcessOverviewSampledSeriesSlice(
         burst_dom_dur_ps = dur_ps;
         burst_dom_name_ref = name_ref;
         burst_dom_serial = serial;
+        burst_dom_hlo_op_ref = hlo_op_ref;
+        burst_dom_hlo_module_ref = hlo_module_ref;
       }
     }
   }

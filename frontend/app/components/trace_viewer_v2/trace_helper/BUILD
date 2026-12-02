@@ -27,6 +27,41 @@ wasm_cc_library(
 )
 
 wasm_cc_library(
+    name = "proto_event_ref",
+    hdrs = ["proto_event_ref.h"],
+    deps = [
+        ":trace_event",
+        "@com_google_absl//absl/strings:string_view",
+        "@tsl//tsl/profiler/lib:context_types",
+    ],
+)
+
+wasm_cc_library(
+    name = "wire_trace_reader",
+    srcs = ["wire_trace_reader.cc"],
+    hdrs = ["wire_trace_reader.h"],
+    deps = [
+        "//plugin/xprof/protobuf:trace_data_response_proto_cc",
+        "@com_google_absl//absl/base:core_headers",
+        "@com_google_absl//absl/base:nullability",
+        "@com_google_absl//absl/numeric:bits",
+        "@com_google_absl//absl/strings:string_view",
+        "@com_google_protobuf//:protobuf",
+    ],
+)
+
+cc_test(
+    name = "wire_trace_reader_test",
+    srcs = ["wire_trace_reader_test.cc"],
+    deps = [
+        ":wire_trace_reader",
+        "//plugin/xprof/protobuf:trace_data_response_proto_cc",
+        "@com_google_absl//absl/strings:string_view",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
+wasm_cc_library(
     name = "trace_event_parser",
     srcs = ["trace_event_parser.cc"],
     hdrs = ["trace_event_parser.h"],
@@ -81,12 +116,23 @@ cc_library(
     name = "trace_event_parser_core",
     srcs = ["trace_event_parser_core.cc"],
     hdrs = ["trace_event_parser_core.h"],
+    copts = select({
+        "@org_xprof//frontend/app/components/trace_viewer_v2:is_emscripten": [
+            "-msimd128",
+        ],
+        "//conditions:default": [],
+    }),
     deps = [
         ":trace_event",
+        ":wire_trace_reader",
         "//plugin/xprof/protobuf:trace_data_response_proto_cc",
+        "@com_google_absl//absl/algorithm:container",
+        "@com_google_absl//absl/base:core_headers",
         "@com_google_absl//absl/base:no_destructor",
+        "@com_google_absl//absl/base:nullability",
         "@com_google_absl//absl/container:flat_hash_map",
         "@com_google_absl//absl/container:flat_hash_set",
+        "@com_google_absl//absl/functional:function_ref",
         "@com_google_absl//absl/strings",
         "@com_google_absl//absl/types:span",
         "@tsl//tsl/profiler/lib:context_types",

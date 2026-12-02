@@ -506,8 +506,16 @@ TEST(TraceEventParserCoreTest, GenerateEventIdTest) {
 }
 
 TEST(TraceEventParserCoreTest, GenerateEventIdExactValues) {
-  // Use dummy value 0ULL to trigger failure and capture exact fingerprint.
-  EXPECT_EQ(GenerateEventId("test_event", 1.0, 2.0), 16168300061312540288ULL);
+  const EventId base = GenerateEventId("test_event", 1.0, 2.0);
+  EXPECT_EQ(base, 16168300061312540288ULL);
+  const EventId diff_name = GenerateEventId("test_event_2", 1.0, 2.0);
+  const EventId diff_ts = GenerateEventId("test_event", 1.5, 2.0);
+  const EventId diff_dur = GenerateEventId("test_event", 1.0, 2.5);
+  EXPECT_NE(base, diff_name);
+  EXPECT_NE(base, diff_ts);
+  EXPECT_NE(base, diff_dur);
+  EXPECT_NE(diff_name, diff_ts);
+  EXPECT_NE(diff_ts, diff_dur);
 }
 
 TEST(TraceEventParserCoreTest, ProcessAsyncEventsWithDurationSetsFlowMetadata) {
@@ -1021,6 +1029,105 @@ TEST(TraceEventParserCoreTest,
 }
 
 TEST(TraceEventParserCoreTest,
+     ProcessCompleteEventsDecodesSparseMetadataRleGroupIdsAndHloRefs) {
+  xprof::TraceDataResponse response;
+  response.add_interned_strings("");           // 0
+  response.add_interned_strings("op_plain");   // 1
+  response.add_interned_strings("op_sparse");  // 2
+  response.add_interned_strings("fusion.1");   // 3
+  response.add_interned_strings("mod(1)");     // 4
+
+  xprof::TraceEventSeries* series = response.add_complete_events();
+  series->mutable_metadata()->set_process_id(1);
+  series->mutable_metadata()->set_thread_id(10);
+  series->add_deltas(1000000);
+  series->add_durations(500000);
+  series->add_name_refs(1);
+
+  series->add_deltas(1000000);
+  series->add_durations(500000);
+  series->add_name_refs(2);
+  series->add_event_metadata_indices(1);
+  xprof::TraceEventMetadata* meta = series->add_event_metadata();
+  meta->set_serial(42);
+  meta->set_hlo_op_ref(3);
+  meta->set_hlo_module_ref(4);
+
+  series->add_group_id_run_values(-1);
+  series->add_group_id_run_lengths(1);
+  series->add_group_id_run_values(7);
+  series->add_group_id_run_lengths(1);
+
+  ParsedTraceEvents result;
+  ProcessCompleteEvents(response, result);
+  ASSERT_EQ(result.flame_events.size(), 2u);
+  EXPECT_FALSE(result.flame_events[0].has_group_id);
+  EXPECT_EQ(result.flame_events[0].serial, 0u);
+  EXPECT_TRUE(result.flame_events[1].has_group_id);
+  EXPECT_EQ(result.flame_events[1].group_id, 7);
+  EXPECT_EQ(result.flame_events[1].serial, 42u);
+  ASSERT_NE(result.flame_events[1].args.find("hlo_op"),
+            result.flame_events[1].args.end());
+  EXPECT_EQ(result.flame_events[1].args.at("hlo_op"), "fusion.1");
+  ASSERT_NE(result.flame_events[1].args.find("hlo_module"),
+            result.flame_events[1].args.end());
+  EXPECT_EQ(result.flame_events[1].args.at("hlo_module"), "mod(1)");
+}
+
+TEST(TraceEventParserCoreTest,
+     ProcessAsyncEventsDecodesSparseMetadataRleGroupIdsAndHloRefs) {
+  xprof::TraceDataResponse response;
+  response.add_interned_strings("");              // 0
+  response.add_interned_strings("async_track");   // 1
+  response.add_interned_strings("all_reduce");    // 2
+  response.add_interned_strings("mod_async(2)");  // 3
+
+  xprof::TraceEventSeries* series = response.add_async_events();
+  series->mutable_metadata()->set_process_id(1);
+  series->mutable_metadata()->set_name_ref(1);
+  // Event 0: pre-paired async event (dur > 0) with sparse HLO refs
+  series->add_deltas(1000000);
+  series->add_durations(500000);
+  series->add_event_metadata_indices(0);
+  xprof::TraceEventMetadata* m0 = series->add_event_metadata();
+  m0->set_serial(11);
+  m0->set_hlo_op_ref(2);
+  m0->set_hlo_module_ref(3);
+  // Event 1 & 2: Begin/End pair (dur == 0) where End supplies serial and HLO
+  series->add_deltas(1000000);
+  series->add_durations(0);
+  series->add_event_metadata_indices(1);
+  xprof::TraceEventMetadata* m1 = series->add_event_metadata();
+  m1->set_flow_id(99);
+  series->add_deltas(500000);
+  series->add_durations(0);
+  series->add_event_metadata_indices(2);
+  xprof::TraceEventMetadata* m2 = series->add_event_metadata();
+  m2->set_flow_id(99);
+  m2->set_serial(22);
+  m2->set_hlo_op_ref(2);
+  m2->set_hlo_module_ref(3);
+
+  series->add_group_id_run_values(5);
+  series->add_group_id_run_lengths(1);
+  series->add_group_id_run_values(8);
+  series->add_group_id_run_lengths(2);
+
+  ParsedTraceEvents result;
+  ProcessAsyncEvents(response, result);
+  ASSERT_EQ(result.flame_events.size(), 2u);
+  EXPECT_EQ(result.flame_events[0].group_id, 5);
+  EXPECT_EQ(result.flame_events[0].serial, 11u);
+  EXPECT_EQ(result.flame_events[0].args.at("hlo_op"), "all_reduce");
+  EXPECT_EQ(result.flame_events[0].args.at("hlo_module"), "mod_async(2)");
+
+  EXPECT_EQ(result.flame_events[1].group_id, 8);
+  EXPECT_EQ(result.flame_events[1].serial, 22u);
+  EXPECT_EQ(result.flame_events[1].args.at("hlo_op"), "all_reduce");
+  EXPECT_EQ(result.flame_events[1].args.at("hlo_module"), "mod_async(2)");
+}
+
+TEST(TraceEventParserCoreTest,
      ProcessCompleteEventSeriesSliceDecodesOpenSpanPhasesAndFiltersRange) {
   constexpr uint64_t kDurationPhaseBeginBit = 1ULL << 61;
   constexpr uint64_t kDurationPhaseEndBit = 1ULL << 62;
@@ -1334,6 +1441,297 @@ TEST(TraceEventParserCoreTest,
           << " us crossed parent end " << parent_end_us << " us";
     }
   }
+}
+
+TEST(TraceEventParserCoreTest,
+     SeriesEventMetadataCursorSupportsSparseJumpIdempotencyAndRleGroupIds) {
+  xprof::TraceEventSeries series;
+  for (int i = 0; i < 100; ++i) series.add_deltas(1000ULL);
+  const auto add_sparse = [&](int idx, uint32_t serial, int32_t hlo_op = 0) {
+    series.add_event_metadata_indices(idx);
+    xprof::TraceEventMetadata* m = series.add_event_metadata();
+    m->set_serial(serial);
+    if (hlo_op != 0) m->set_hlo_op_ref(hlo_op);
+  };
+  // Leading negative sparse index (-1) is skipped; 5 and 80 verify idempotency
+  // and binary-search jumps.
+  add_sparse(-1, 999);
+  add_sparse(5, 11);
+  add_sparse(80, 77, /*hlo_op=*/2);
+
+  for (const std::pair<int64_t, int32_t> run :
+       {std::pair<int64_t, int32_t>{0, 50}, {-1, 25}, {9, 25}}) {
+    series.add_group_id_run_values(run.first);
+    series.add_group_id_run_lengths(run.second);
+  }
+
+  SeriesEventMetadataCursor cursor(series);
+  EXPECT_EQ(cursor.MetadataAt(-1), nullptr);
+  EXPECT_EQ(cursor.RleGroupIdAt(-1), -1);
+  const xprof::TraceEventMetadata* at_5 = cursor.MetadataAt(5);
+  ASSERT_NE(at_5, nullptr);
+  EXPECT_EQ(at_5->serial(), 11u);
+  EXPECT_EQ(cursor.MetadataAt(5), at_5);  // Idempotent non-decreasing lookup.
+  EXPECT_EQ(cursor.MetadataAt(79), nullptr);
+  EXPECT_EQ(cursor.RleGroupIdAt(79), 9);
+  const xprof::TraceEventMetadata* at_80 = cursor.MetadataAt(80);
+  ASSERT_NE(at_80, nullptr);
+  EXPECT_EQ(at_80->serial(), 77u);
+  EXPECT_EQ(at_80->hlo_op_ref(), 2);
+  EXPECT_EQ(cursor.MetadataAt(80), at_80);
+  EXPECT_EQ(cursor.RleGroupIdAt(80), 9);
+}
+
+TEST(TraceEventParserCoreTest,
+     SeriesEventMetadataCursorDenseNegativeRleAndBounds) {
+  xprof::TraceEventSeries sparse_s;
+  for (const std::pair<int, uint32_t> e :
+       {std::pair{5, 101u}, {10, 102u}, {50, 103u}}) {
+    sparse_s.add_event_metadata_indices(e.first);
+    sparse_s.add_event_metadata()->set_serial(e.second);
+  }
+  sparse_s.add_event_metadata_indices(0);  // Extra index beyond metadata count.
+  SeriesEventMetadataCursor sparse_cur(sparse_s);
+  ASSERT_NE(sparse_cur.MetadataAt(5), nullptr);
+  EXPECT_EQ(sparse_cur.MetadataAt(5)->serial(), 101u);
+  EXPECT_EQ(sparse_cur.MetadataAt(40), nullptr);
+  ASSERT_NE(sparse_cur.MetadataAt(50), nullptr);
+  EXPECT_EQ(sparse_cur.MetadataAt(50)->serial(), 103u);
+  EXPECT_EQ(sparse_cur.MetadataAt(51), nullptr);
+
+  xprof::TraceEventSeries dense_s;
+  dense_s.add_event_metadata()->set_serial(101);
+  dense_s.add_event_metadata()->set_serial(202);
+  for (const std::pair<int64_t, int32_t> run :
+       {std::pair<int64_t, int32_t>{99, -1},
+        {11, 0},
+        {7, 2},
+        {88, -5},
+        {13, 1}}) {
+    dense_s.add_group_id_run_values(run.first);
+    dense_s.add_group_id_run_lengths(run.second);
+  }
+  SeriesEventMetadataCursor dense_cur(dense_s);
+  ASSERT_NE(dense_cur.MetadataAt(0), nullptr);
+  EXPECT_EQ(dense_cur.MetadataAt(0)->serial(), 101u);
+  ASSERT_NE(dense_cur.MetadataAt(1), nullptr);
+  EXPECT_EQ(dense_cur.MetadataAt(1)->serial(), 202u);
+  EXPECT_EQ(dense_cur.MetadataAt(2), nullptr);
+  EXPECT_EQ(dense_cur.RleGroupIdAt(0), 7);
+  EXPECT_EQ(dense_cur.RleGroupIdAt(1), 7);
+  EXPECT_EQ(dense_cur.RleGroupIdAt(2), 13);
+  EXPECT_EQ(dense_cur.RleGroupIdAt(3), -1);
+  EXPECT_EQ(dense_cur.RleGroupIdAt(0), 7);  // Rewind across negative run 0.
+
+  xprof::TraceEventSeries mismatch_rle;
+  mismatch_rle.add_group_id_run_values(10);
+  mismatch_rle.add_group_id_run_lengths(2);
+  mismatch_rle.add_group_id_run_lengths(2);
+  EXPECT_EQ(SeriesEventMetadataCursor(mismatch_rle).RleGroupIdAt(0), -1);
+}
+
+TEST(TraceEventParserCoreTest,
+     HloArgsIgnoreZeroNegativeAndOobRefsAndGroupIdPrecedence) {
+  // Non-empty string at index 0 verifies ref == 0 is treated as unset.
+  const std::vector<std::string> interned = {"zero_sentinel", "op", "hlo_op",
+                                             "hlo_mod"};
+  xprof::TraceEventSeries series;
+  series.mutable_metadata()->set_process_id(1);
+  series.mutable_metadata()->set_thread_id(2);
+  series.mutable_metadata()->set_name_ref(1);
+  for (int i = 0; i < 6; ++i) {
+    series.add_deltas(1000ULL);
+    // Give event 4 a larger duration (600) than event 3 (400) so event 4
+    // updates dominant HLO args on the in-burst dominance branch.
+    series.add_durations(i == 3 ? 400ULL : (i == 4 ? 600ULL : 500ULL));
+  }
+  const auto add_m = [&](int idx, int32_t op, int32_t mod, uint64_t gid,
+                         uint64_t flow = 0) {
+    series.add_event_metadata_indices(idx);
+    xprof::TraceEventMetadata* m = series.add_event_metadata();
+    m->set_hlo_op_ref(op);
+    m->set_hlo_module_ref(mod);
+    if (gid != 0) m->set_group_id(gid);
+    if (flow != 0) m->set_flow_id(flow);
+  };
+  add_m(0, 0, 0, 0, /*flow=*/77);
+  add_m(1, -1, -2, 7);
+  add_m(2, 99, 99, 7);
+  add_m(3, 0, 0, 9);
+  add_m(4, 2, 3, 9);
+  add_m(5, 2, 3, 12);
+
+  ParsedTraceEvents overview;
+  uint64_t ts_ps = 0;
+  bool did_coalesce = false;
+  ASSERT_EQ(ProcessOverviewSampledSeriesSlice(series, interned, 0, 6, ts_ps,
+                                              overview, did_coalesce),
+            6u);
+  EXPECT_TRUE(did_coalesce);
+  ASSERT_EQ(overview.flame_events.size(), 4u);
+  EXPECT_FALSE(overview.flame_events[0].args.contains(kHloOp));
+  EXPECT_FALSE(overview.flame_events[0].args.contains(kHloModule));
+  EXPECT_TRUE(overview.flame_events[1].has_group_id);
+  EXPECT_EQ(overview.flame_events[1].group_id, 7);
+  EXPECT_FALSE(overview.flame_events[1].args.contains(kHloOp));
+  EXPECT_FALSE(overview.flame_events[1].args.contains(kHloModule));
+  EXPECT_TRUE(overview.flame_events[2].has_group_id);
+  EXPECT_EQ(overview.flame_events[2].group_id, 9);
+  EXPECT_EQ(overview.flame_events[2].args.at(kHloOp), "hlo_op");
+  EXPECT_EQ(overview.flame_events[2].args.at(kHloModule), "hlo_mod");
+  // Non-coalesced tail event (5) populates HLO args and group_id directly.
+  EXPECT_TRUE(overview.flame_events[3].has_group_id);
+  EXPECT_EQ(overview.flame_events[3].group_id, 12);
+  EXPECT_EQ(overview.flame_events[3].args.at(kHloOp), "hlo_op");
+  EXPECT_EQ(overview.flame_events[3].args.at(kHloModule), "hlo_mod");
+
+  series.add_group_id_run_values(15);
+  series.add_group_id_run_lengths(1);
+  series.add_group_id_run_values(0);
+  series.add_group_id_run_lengths(1);
+  ParsedTraceEvents complete;
+  uint64_t complete_ts_ps = 0;
+  ASSERT_EQ(ProcessCompleteEventSeriesSlice(series, interned, 0, 5,
+                                            complete_ts_ps, complete),
+            5u);
+  ASSERT_EQ(complete.flame_events.size(), 5u);
+  EXPECT_TRUE(complete.flame_events[0].has_flow_id);
+  EXPECT_EQ(complete.flame_events[0].category,
+            tsl::profiler::ContextType::kGeneric);
+  EXPECT_TRUE(complete.flame_events[0].has_group_id);
+  EXPECT_EQ(complete.flame_events[0].group_id, 15);
+  EXPECT_TRUE(complete.flame_events[1].has_group_id);
+  EXPECT_EQ(complete.flame_events[1].group_id, 0);
+  for (size_t i = 0; i < 4; ++i) {
+    EXPECT_FALSE(complete.flame_events[i].args.contains(kHloOp));
+    EXPECT_FALSE(complete.flame_events[i].args.contains(kHloModule));
+  }
+  EXPECT_EQ(complete.flame_events[4].args.at(kHloOp), "hlo_op");
+  EXPECT_EQ(complete.flame_events[4].args.at(kHloModule), "hlo_mod");
+
+  xprof::TraceDataResponse resp;
+  for (const std::string& s : interned) resp.add_interned_strings(s);
+  const auto add_single = [&](xprof::TraceEventSeries* s, uint32_t tid,
+                              uint64_t meta_gid, int64_t rle_gid = -1) {
+    s->mutable_metadata()->set_process_id(1);
+    if (tid != 0) s->mutable_metadata()->set_thread_id(tid);
+    s->mutable_metadata()->set_name_ref(1);
+    s->add_deltas(1000000);
+    s->add_durations(500000);
+    s->add_event_metadata()->set_group_id(meta_gid);
+    if (rle_gid >= 0) {
+      s->add_group_id_run_values(rle_gid);
+      s->add_group_id_run_lengths(1);
+    }
+  };
+  add_single(resp.add_complete_events(), 10, 42);
+  add_single(resp.add_async_events(), 0, 77);
+  add_single(resp.add_async_events(), 0, 99, /*rle_gid=*/0);
+  ParsedTraceEvents parsed;
+  ProcessCompleteEvents(resp, parsed);
+  ProcessAsyncEvents(resp, parsed);
+  ASSERT_EQ(parsed.flame_events.size(), 3u);
+  EXPECT_TRUE(parsed.flame_events[0].has_group_id);
+  EXPECT_EQ(parsed.flame_events[0].group_id, 42);
+  EXPECT_TRUE(parsed.flame_events[1].has_group_id);
+  EXPECT_EQ(parsed.flame_events[1].group_id, 77);
+  EXPECT_TRUE(parsed.flame_events[2].has_group_id);
+  EXPECT_EQ(parsed.flame_events[2].group_id, 0);
+}
+
+TEST(TraceEventParserCoreTest,
+     ProcessOverviewSampledSeriesSliceStepBoundariesAndGapFlush) {
+  const std::vector<std::string> interned = {"", "op", "hlo_op_1", "hlo_mod_1"};
+  xprof::TraceEventSeries series;
+  series.mutable_metadata()->set_process_id(1);
+  series.mutable_metadata()->set_thread_id(2);
+  series.mutable_metadata()->set_name_ref(1);
+
+  // 9 events -> overview stride = 2:
+  // 0: head with RLE group_id=0 (non-coalesced),
+  // 1: RLE group_id=0 overrides meta 99 (burst, must NOT coalesce with 2=-1),
+  // 2: group_id=-1,
+  // 3+4: exact 500,000 ps gap boundary coalesces & keeps event 3's HLO args,
+  // 5+6: 2 ms gap flushes mid-stride,
+  // 7: extra group 9, 8: uncoalesced tail without group_id.
+  const uint64_t deltas[] = {1000ULL, 1000ULL,    1000ULL, 1000ULL, 500600ULL,
+                             1000ULL, 2000000ULL, 1000ULL, 1000ULL};
+  const uint64_t durs[] = {500ULL, 600ULL, 500ULL, 600ULL, 400ULL,
+                           500ULL, 500ULL, 500ULL, 500ULL};
+  for (int i = 0; i < 9; ++i) {
+    series.add_deltas(deltas[i]);
+    series.add_durations(durs[i]);
+  }
+  for (const std::pair<int64_t, int32_t> run :
+       {std::pair<int64_t, int32_t>{0, 2}, {-1, 1}, {9, 5}}) {
+    series.add_group_id_run_values(run.first);
+    series.add_group_id_run_lengths(run.second);
+  }
+  series.add_event_metadata_indices(1);
+  series.add_event_metadata()->set_group_id(99);
+  series.add_event_metadata_indices(3);
+  xprof::TraceEventMetadata* m3 = series.add_event_metadata();
+  m3->set_hlo_op_ref(2);
+  m3->set_hlo_module_ref(3);
+
+  ParsedTraceEvents overview;
+  uint64_t overview_ts_ps = 0;
+  bool did_coalesce = false;
+  ASSERT_EQ(ProcessOverviewSampledSeriesSlice(
+                series, interned, 0, 9, overview_ts_ps, overview, did_coalesce),
+            9u);
+  EXPECT_TRUE(did_coalesce);
+  ASSERT_EQ(overview.flame_events.size(), 7u);
+  EXPECT_TRUE(overview.flame_events[0].has_group_id);
+  EXPECT_EQ(overview.flame_events[0].group_id, 0);
+  EXPECT_TRUE(overview.flame_events[1].has_group_id);
+  EXPECT_EQ(overview.flame_events[1].group_id, 0);
+  EXPECT_DOUBLE_EQ(overview.flame_events[1].dur, 0.0006);
+  EXPECT_FALSE(overview.flame_events[2].has_group_id);
+  EXPECT_TRUE(overview.flame_events[3].has_group_id);
+  EXPECT_EQ(overview.flame_events[3].group_id, 9);
+  EXPECT_DOUBLE_EQ(overview.flame_events[3].dur, 0.501);
+  EXPECT_EQ(overview.flame_events[3].args.at(kHloOp), "hlo_op_1");
+  EXPECT_EQ(overview.flame_events[3].args.at(kHloModule), "hlo_mod_1");
+  EXPECT_DOUBLE_EQ(overview.flame_events[4].dur, 0.0005);
+  EXPECT_DOUBLE_EQ(overview.flame_events[5].dur, 0.0015);
+  EXPECT_FALSE(overview.flame_events[6].has_group_id);
+}
+
+TEST(TraceEventParserCoreTest,
+     ProcessOverviewSampledSeriesSliceStripsDurationPhaseBits) {
+  const std::vector<std::string> interned = {"", "split_op"};
+  xprof::TraceEventSeries series;
+  series.mutable_metadata()->set_process_id(1);
+  series.mutable_metadata()->set_thread_id(2);
+  series.mutable_metadata()->set_name_ref(1);
+  series.add_deltas(1000000ULL);
+  series.add_durations(200000ULL);
+  series.add_deltas(1000000ULL);
+  series.add_durations(500000ULL | (1ULL << 61));
+  series.add_deltas(1000000ULL);
+  series.add_durations(800000ULL | (1ULL << 62));
+  series.add_deltas(1000000ULL);
+  series.add_durations(200000ULL);
+
+  ParsedTraceEvents overview;
+  uint64_t ts_ps = 0;
+  bool did_coalesce = false;
+  ASSERT_EQ(ProcessOverviewSampledSeriesSlice(series, interned, 0, 4, ts_ps,
+                                              overview, did_coalesce),
+            4u);
+  EXPECT_FALSE(did_coalesce);
+  ASSERT_EQ(overview.flame_events.size(), 4u);
+  EXPECT_EQ(overview.flame_events[0].ph, Phase::kComplete);
+  EXPECT_DOUBLE_EQ(overview.flame_events[0].dur, 0.2);
+  EXPECT_EQ(overview.flame_events[1].ph, Phase::kDurationBegin);
+  EXPECT_DOUBLE_EQ(overview.flame_events[1].ts, 2.0);
+  EXPECT_DOUBLE_EQ(overview.flame_events[1].dur, 0.5);
+  EXPECT_EQ(overview.flame_events[2].ph, Phase::kDurationEnd);
+  EXPECT_DOUBLE_EQ(overview.flame_events[2].ts, 3.0);
+  EXPECT_DOUBLE_EQ(overview.flame_events[2].dur, 0.8);
+  EXPECT_EQ(overview.flame_events[3].ph, Phase::kComplete);
+  EXPECT_DOUBLE_EQ(overview.flame_events[3].dur, 0.2);
 }
 }  // namespace
 }  // namespace traceviewer

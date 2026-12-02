@@ -227,6 +227,93 @@ cc_test(
 )
 
 wasm_cc_library(
+    name = "staged_packed_track",
+    srcs = ["staged_packed_track.cc"],
+    hdrs = ["staged_packed_track.h"],
+    deps = [
+        ":timeline",
+        "@com_google_absl//absl/algorithm:container",
+        "@com_google_absl//absl/base:core_headers",
+        "@com_google_absl//absl/base:nullability",
+        "@com_google_absl//absl/container:btree",
+        "@com_google_absl//absl/container:flat_hash_map",
+        "@com_google_absl//absl/container:flat_hash_set",
+        "@com_google_absl//absl/container:inlined_vector",
+        "@com_google_absl//absl/functional:function_ref",
+        "@com_google_absl//absl/log",
+        "@com_google_absl//absl/log:check",
+        "@com_google_absl//absl/memory",
+        "@com_google_absl//absl/numeric:bits",
+        "@com_google_absl//absl/strings:string_view",
+        "@com_google_absl//absl/types:span",
+        "@org_xprof//frontend/app/components/trace_viewer_v2/trace_helper:proto_event_ref",
+        "@org_xprof//frontend/app/components/trace_viewer_v2/trace_helper:trace_event",
+        "@tsl//tsl/profiler/lib:context_types_hdrs",
+    ],
+)
+
+cc_test(
+    name = "staged_packed_track_test",
+    srcs = ["staged_packed_track_test.cc"],
+    deps = [
+        ":constants",
+        ":staged_packed_track",
+        ":timeline",
+        "@com_google_absl//absl/container:btree",
+        "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/strings:string_view",
+        "@com_google_absl//absl/types:span",
+        "@com_google_googletest//:gtest_main",
+        "@org_xprof//frontend/app/components/trace_viewer_v2/trace_helper:proto_event_ref",
+        "@org_xprof//frontend/app/components/trace_viewer_v2/trace_helper:trace_event",
+        "@tsl//tsl/profiler/lib:context_types_hdrs",
+    ],
+)
+
+wasm_cc_library(
+    name = "track_packer",
+    srcs = ["track_packer.cc"],
+    hdrs = ["track_packer.h"],
+    deps = [
+        ":staged_packed_track",
+        ":timeline",
+        "//plugin/xprof/protobuf:trace_data_response_proto_cc",
+        "@com_google_absl//absl/algorithm:container",
+        "@com_google_absl//absl/base:core_headers",
+        "@com_google_absl//absl/base:nullability",
+        "@com_google_absl//absl/functional:function_ref",
+        "@com_google_absl//absl/strings:string_view",
+        "@com_google_absl//absl/types:span",
+        "@com_google_protobuf//:protobuf",
+        "@org_xprof//frontend/app/components/trace_viewer_v2/trace_helper:trace_event",
+        "@org_xprof//frontend/app/components/trace_viewer_v2/trace_helper:trace_event_parser_core",
+        "@org_xprof//frontend/app/components/trace_viewer_v2/trace_helper:wire_trace_reader",
+        "@tsl//tsl/profiler/lib:context_types_hdrs",
+    ],
+)
+
+cc_test(
+    name = "track_packer_test",
+    srcs = ["track_packer_test.cc"],
+    deps = [
+        ":constants",
+        ":staged_packed_track",
+        ":timeline",
+        ":track_packer",
+        "//plugin/xprof/protobuf:trace_data_response_proto_cc",
+        "@com_google_absl//absl/container:btree",
+        "@com_google_absl//absl/functional:function_ref",
+        "@com_google_absl//absl/strings:string_view",
+        "@com_google_absl//absl/types:span",
+        "@com_google_googletest//:gtest_main",
+        "@org_xprof//frontend/app/components/trace_viewer_v2/trace_helper:proto_event_ref",
+        "@org_xprof//frontend/app/components/trace_viewer_v2/trace_helper:trace_event",
+        "@org_xprof//frontend/app/components/trace_viewer_v2/trace_helper:wire_trace_reader",
+        "@tsl//tsl/profiler/lib:context_types_hdrs",
+    ],
+)
+
+wasm_cc_library(
     name = "data_provider",
     srcs = [
         "data_provider.cc",

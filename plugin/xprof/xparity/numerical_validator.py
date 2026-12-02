@@ -981,7 +981,11 @@ def _verify_oracle_precision(
   else:
     ref_finfo = _get_finfo(canonical_dtype)
     f32_eps = float(np.finfo(np.float32).eps)
-    oracle_finfo = _get_finfo(oracle_output_dtype)
+    try:
+      oracle_finfo = _get_finfo(oracle_output_dtype)
+    except (TypeError, ValueError):
+      # An integer or boolean oracle output has no float precision.
+      oracle_finfo = None
     oracle_eps = float(getattr(oracle_finfo, "eps", 1.0))
     oracle_is_high_precision = oracle_eps <= f32_eps
     has_width_margin = (
@@ -1231,8 +1235,25 @@ def _sqnr_applies(out_ref: np.ndarray, out_cand: np.ndarray) -> bool:
   return _has_float_values(out_ref) or _has_float_values(out_cand)
 
 
+def _is_discrete_array(arr: np.ndarray) -> bool:
+  """True for bool and integer arrays, including ml_dtypes int2 and int4."""
+  return arr.dtype == np.bool_ or ulp.is_integer_array(arr)
+
+
 def _complex_parts(arr: np.ndarray) -> np.ndarray:
-  """Returns `arr` as (real, imag) pairs along a new trailing axis of size 2."""
+  """Returns `arr` as (real, imag) pairs along a new trailing axis of size 2.
+
+  An integer or boolean array is first widened to float64, so that its pairs
+  compare with the float pairs of a complex output.
+
+  Args:
+    arr: A complex, real float, integer or boolean array.
+
+  Returns:
+    The (real, imag) pairs of `arr`.
+  """
+  if not _has_float_values(arr):
+    arr = arr.astype(np.float64)
   return np.stack([np.real(arr), np.imag(arr)], axis=-1)
 
 
@@ -1244,7 +1265,7 @@ def _sqnr_ulp_view(
     out_cand: np.ndarray,
     ref_dtype_name: str,
 ) -> tuple[str, bool] | None:
-  """Returns how to measure the diagnostics of a CONTRACT_SQNR float output.
+  """Returns how to measure the diagnostics of a float or complex output.
 
   The run dtype names the inputs. Under CONTRACT_SQNR, an integer or boolean
   run can return float outputs, and any run can return complex outputs. The
@@ -1256,9 +1277,13 @@ def _sqnr_ulp_view(
   figures are in float32 units, which hold every such value exactly. The NaN
   and Inf scan still reads the output values. A float run whose dtype
   `compute_ulp_distance` does not support (for example float8_e8m0fnu) also
-  uses the output dtype and the same float32 rule. Other contracts, and the
-  real float outputs of a run whose float dtype has ULP support, keep the run
-  dtype.
+  uses the output dtype and the same float32 rule. Under the other contracts,
+  a complex output is also read as (real, imag) pairs, with the same dtype
+  rule, so that the ULP gates compare both parts. An integer or boolean output
+  next to a complex output is split too, with a zero imaginary part, and the
+  ULP figures use the part dtype of the complex output. The real float outputs
+  of a run whose float dtype has ULP support keep the run dtype, and so do all
+  real outputs under the other contracts.
 
   Args:
     contract: The comparison contract of the output.
@@ -1273,11 +1298,17 @@ def _sqnr_ulp_view(
     in whose units the ULP figures are measured, and True if complex values
     are split into (real, imag) pairs.
   """
-  if contract != CONTRACT_SQNR:
-    return None
-  if not (_has_float_values(out_ref) and _has_float_values(out_cand)):
-    return None
   split = np.iscomplexobj(out_ref) or np.iscomplexobj(out_cand)
+  if contract != CONTRACT_SQNR and not split:
+    return None
+
+  def has_values(arr: np.ndarray) -> bool:
+    # Next to a complex output, an integer or boolean output is split too, so
+    # that the ULP figures and the NaN and Inf scan see the imaginary part.
+    return _has_float_values(arr) or (split and _is_discrete_array(arr))
+
+  if not (has_values(out_ref) and has_values(out_cand)):
+    return None
   # True for every run dtype outside _ULP_FLOAT_DTYPES: integer, bool, complex,
   # and float formats that compute_ulp_distance does not support.
   unsupported_run = canonical_dtype not in _ULP_FLOAT_DTYPES
@@ -1288,6 +1319,8 @@ def _sqnr_ulp_view(
   elif np.iscomplexobj(out_ref):
     # np.finfo gives the dtype of one part of a complex dtype.
     ulp_dtype = str(np.finfo(out_ref.dtype).dtype)
+  elif not _is_float_array(out_ref) and np.iscomplexobj(out_cand):
+    ulp_dtype = str(np.finfo(out_cand.dtype).dtype)
   else:
     ulp_dtype = ref_dtype_name
   if resolve_canonical_dtype(ulp_dtype) not in _ULP_FLOAT_DTYPES:
@@ -1901,13 +1934,12 @@ def _execute_single_batch(
   is_discrete = (
       dtype_str == "bool"
       or dtype_str in _INTEGER_DTYPES
-      or np.issubdtype(out_cand.dtype, np.integer)
-      or out_cand.dtype == np.bool_
+      or _is_discrete_array(out_cand)
   )
   # The NaN and Inf counts and the ULP figures read `diag_ref` and
   # `diag_cand` in units of `ulp_dtype`. These are the outputs and the run
-  # dtype, except for the CONTRACT_SQNR outputs that `_sqnr_ulp_view`
-  # describes. The oracle statistics still follow the run-level
+  # dtype, except for complex outputs and the CONTRACT_SQNR outputs that
+  # `_sqnr_ulp_view` describes. The oracle statistics still follow the run-level
   # `is_discrete`.
   ulp_view = _sqnr_ulp_view(
       contract, canonical_dtype, is_discrete, out_ref, out_cand, ref_dtype_name
@@ -1918,13 +1950,20 @@ def _execute_single_batch(
   diag_discrete = is_discrete and ulp_view is None
 
   narrow_warning = None
-  if not is_discrete:
+  # Checks the output dtype, not the run dtype: an integer run can return
+  # narrow float outputs too. `as_host_array` widens PyTorch bfloat16 and
+  # float8 outputs to float32, so check the original dtype. Only the dtype is
+  # read, so restore it on an empty array instead of a copy of the output.
+  narrow_ref = _restore_narrow_dtype(
+      np.empty(0, dtype=out_ref.dtype), ref_dtype_name
+  )
+  if _is_float_array(narrow_ref):
     try:
-      ref_finfo = _get_finfo(out_ref.dtype)
+      ref_finfo = _get_finfo(narrow_ref.dtype)
       f32_eps = float(np.finfo(np.float32).eps)
       if hasattr(ref_finfo, "eps") and ref_finfo.eps > f32_eps:
         narrow_warning = (
-            f"Output dtype {out_ref.dtype} is narrower than float32: defects"
+            f"Output dtype {narrow_ref.dtype} is narrower than float32: defects"
             f" smaller than one output ULP ({ref_finfo.eps:.2%} relative) are"
             " destroyed by output quantization and cannot be detected. Re-run"
             " with the kernel emitting float32 to validate internal"
@@ -1938,13 +1977,17 @@ def _execute_single_batch(
   first_non_finite_index: tuple[int, ...] | None = None
   finite_max_ulp: int | None = None
 
+  cand_cmp: np.ndarray | None = None
+  ref_cmp: np.ndarray | None = None
   if not diag_discrete:
-    out_cand_f32 = diag_cand.astype(np.float32)
-    out_ref_f32 = diag_ref.astype(np.float32)
-    cand_nan = np.isnan(out_cand_f32)
-    ref_nan = np.isnan(out_ref_f32)
-    cand_inf = np.isinf(out_cand_f32)
-    ref_inf = np.isinf(out_ref_f32)
+    # As in `validate_arrays`, float64 stays float64: a cast to float32 turns
+    # finite values above about 3.4e38 into Inf.
+    cand_cmp = _as_compare_float(diag_cand)
+    ref_cmp = _as_compare_float(diag_ref)
+    cand_nan = np.isnan(cand_cmp)
+    ref_nan = np.isnan(ref_cmp)
+    cand_inf = np.isinf(cand_cmp)
+    ref_inf = np.isinf(ref_cmp)
     nan_count = int(np.sum(cand_nan | ref_nan))
     inf_count = int(np.sum(cand_inf | ref_inf))
     has_nan_or_inf = bool(nan_count > 0 or inf_count > 0)
@@ -2037,7 +2080,9 @@ def _execute_single_batch(
     oracle_ran = True
     oracle_output_dtype = str(out_oracle.dtype)
     diag_oracle = _complex_parts(out_oracle) if split else out_oracle
-    if diag_oracle.dtype != np.float64:
+    # Check the oracle output itself: `_complex_parts` widens an integer
+    # oracle output to float64.
+    if out_oracle.dtype not in (np.float64, np.complex128):
       oracle_in_float64 = False
 
     ref_oracle_arr = compute_ulp_distance(diag_ref, diag_oracle, ulp_dtype)
@@ -2125,10 +2170,9 @@ def _execute_single_batch(
       )
       dtype_eps, atol_val = _DTYPE_TOLERANCES.get(tol_dtype, (1e-3, 1e-5))
       rtol_val = actual_max_allowed_ulp * dtype_eps
-      cand_f32 = diag_cand.astype(np.float32)
-      ref_f32 = diag_ref.astype(np.float32)
+      assert cand_cmp is not None and ref_cmp is not None
       allclose_passed = bool(
-          np.allclose(cand_f32, ref_f32, rtol=rtol_val, atol=atol_val)
+          np.allclose(cand_cmp, ref_cmp, rtol=rtol_val, atol=atol_val)
       )
 
     if diag_cand.size > 0:
@@ -2236,7 +2280,7 @@ def _execute_single_batch(
       max_ulp = 0
       p99_9 = 0.0
       mean_ulp = 0.0
-      hist = {"<=1_ulp": out_cand.size, "<=2_ulp": out_cand.size, ">2_ulp": 0}
+      hist = {"<=1_ulp": diag_cand.size, "<=2_ulp": diag_cand.size, ">2_ulp": 0}
 
   batch_res = BatchValidationResult(
       batch_name=batch["name"],
@@ -2772,18 +2816,20 @@ def validate_kernels(
       L2 error is at most `rel_l2_tol` and every row (last dimension) is within
       `row_factor * rel_l2_tol`, rows being measured against max(row norm,
       `row_norm_floor` * mean row norm); NaN or Inf, or a dtype mismatch, fails.
-      Use it for kernels whose arithmetic is intentionally lossy (FP8/FP4
-      dequantization, different accumulation order), where a few-ULP gate is too
-      strict. ULP statistics are still reported but do not decide the verdict.
-      CONTRACT_SQNR ("sqnr") passes when every floating-point output meets the
-      SQNR floor of `sqnr_config` and, under a strict policy, the anti-cheat
-      checks; see `sqnr_config`. A discrete output must equal the reference,
-      with the same dtype. Use it for lossy kernels whose error is best stated
-      as a noise ratio in dB. Under CONTRACT_SQNR, the NaN and Inf counts and
-      the ULP figures of a float output of an integer or boolean run use the
-      output dtype. If the ULP code does not support that dtype (for example
-      float8_e8m0fnu), the ULP figures are in float32 units. Complex outputs are
-      read as (real, imag) pairs along a new trailing axis of size 2, so their
+      Complex outputs use |z| norms, so both parts count. Use it for kernels
+      whose arithmetic is intentionally lossy (FP8/FP4 dequantization, different
+      accumulation order), where a few-ULP gate is too strict. ULP statistics
+      are still reported but do not decide the verdict. CONTRACT_SQNR ("sqnr")
+      passes when every floating-point output meets the SQNR floor of
+      `sqnr_config` and, under a strict policy, the anti-cheat checks; see
+      `sqnr_config`. A discrete output must equal the reference, with the same
+      dtype. Use it for lossy kernels whose error is best stated as a noise
+      ratio in dB. Under CONTRACT_SQNR, the NaN and Inf counts and the ULP
+      figures of a float output of an integer or boolean run use the output
+      dtype. If the ULP code does not support that dtype (for example
+      float8_e8m0fnu), the ULP figures are in float32 units. Under every
+      contract, complex outputs are read as (real, imag) pairs along a new
+      trailing axis of size 2, so the ULP gates compare both parts and the
       diagnostic indexes have one more axis. The NaN and Inf counts of a complex
       output count each part, so complex(nan, nan) counts as 2.
     contract_by_leaf: For kernels that return a pytree, overrides `contract` for
@@ -3324,12 +3370,21 @@ def validate_kernels(
   )
 
   if ref_is_unpinned and correctness_basis == "AGREEMENT_ONLY":
+    # The literal state: with kernel_oracle passed, no output was graded
+    # against the oracle (for example every output was integer or
+    # non-finite).
+    if kernel_oracle is None:
+      oracle_note = "no oracle was supplied to check it"
+      remedy = ", or supply kernel_oracle"
+    else:
+      oracle_note = "no output was graded against kernel_oracle"
+      remedy = ""
     ref_unpinned_banner = (
         "⚠️ REFERENCE PRECISION UNVERIFIED: kernel_ref responds to matmul"
-        " precision settings and no oracle was supplied to check it. On TPU"
+        f" precision settings and {oracle_note}. On TPU"
         " an unpinned reference runs at bfloat16 MXU precision — measured"
-        " 15,335x from exact in production code. Pass precision='highest',"
-        " or supply kernel_oracle."
+        " 15,335x from exact in production code. Pass precision='highest'"
+        f"{remedy}."
     )
     summary = f"{ref_unpinned_banner}\n{summary}"
 
@@ -3453,10 +3508,11 @@ def validate_arrays(
       CONTRACT_SQNR, the NaN and Inf counts and the ULP figures of float arrays
       with an integer or boolean `dtype_str` use the array dtype. If the ULP
       code does not support that dtype (for example float8_e8m0fnu), the ULP
-      figures are in float32 units. Complex arrays are read as (real, imag)
-      pairs along a new trailing axis of size 2, so their diagnostic indexes
-      have one more axis. The NaN and Inf counts of a complex array count each
-      part, so complex(nan, nan) counts as 2.
+      figures are in float32 units. Under every contract, complex arrays are
+      read as (real, imag) pairs along a new trailing axis of size 2, so the ULP
+      gates compare both parts and the diagnostic indexes have one more axis.
+      The NaN and Inf counts of a complex array count each part, so complex(nan,
+      nan) counts as 2.
     rel_l2_tol: Whole-output relative L2 tolerance; required by
       CONTRACT_ROW_REL_L2.
     row_factor: Per-row bound as a multiple of `rel_l2_tol`.
@@ -3505,9 +3561,12 @@ def validate_arrays(
         f"Shape mismatch in validate_arrays: {act_np.shape} vs {exp_np.shape}"
     )
 
-  is_discrete = _is_discrete_dtype(canonical)
+  # As in `_execute_single_batch`, a discrete candidate (for example an int4
+  # output of a float run) is compared in integer steps.
+  is_discrete = _is_discrete_dtype(canonical) or _is_discrete_array(act_np)
   # As in `_execute_single_batch`: `_sqnr_ulp_view` gives the dtype and the
-  # arrays of the diagnostics for some CONTRACT_SQNR outputs.
+  # arrays of the diagnostics for complex outputs and some CONTRACT_SQNR
+  # outputs.
   ulp_view = _sqnr_ulp_view(
       contract, canonical, is_discrete, exp_np, act_np, exp_dtype_name
   )
@@ -3525,8 +3584,14 @@ def validate_arrays(
   first_non_finite_index = None
   non_finite_mask = None
   if not diag_discrete:
-    nan_mask = np.isnan(diag_act) | np.isnan(diag_exp)
-    inf_mask = np.isinf(diag_act) | np.isinf(diag_exp)
+    # ml_dtypes registers no isnan or isinf for its sub-byte integer types, so
+    # a discrete side (for example an int4 reference) is widened first.
+    nan_act, nan_exp = (
+        _as_compare_float(a) if _is_discrete_array(a) else a
+        for a in (diag_act, diag_exp)
+    )
+    nan_mask = np.isnan(nan_act) | np.isnan(nan_exp)
+    inf_mask = np.isinf(nan_act) | np.isinf(nan_exp)
     nan_count = int(np.count_nonzero(nan_mask))
     inf_count = int(np.count_nonzero(inf_mask))
     if nan_count or inf_count:

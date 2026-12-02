@@ -310,10 +310,10 @@ def verify_numerical_parity(
     verdict_only: If True, returns a compact single-line JSON verdict instead of
       the full report: the verdict, correctness basis, contract, overall max
       ULP, batch counts, up to 5 failing batches (name, regime, output leaf, max
-      ULP), regimes not run, regimes over `atol`/`rtol`, failure dump paths and
-      the summary verdict line. Under "row_rel_l2" each failure also carries its
-      relative L2 figures and worst row, and `rel_l2` holds the worst figures of
-      the run.
+      ULP), regimes run and not run, regimes over `atol`/`rtol`, failure dump
+      paths and the summary verdict line. Under "row_rel_l2" each failure also
+      carries its relative L2 figures and worst row, and `rel_l2` holds the
+      worst figures of the run.
     rel_l2_tol: Whole-output relative L2 tolerance, required by "row_rel_l2".
     row_factor: Per-row bound as a multiple of `rel_l2_tol` (default 5).
     row_norm_floor: Floor on each row's norm as a fraction of the mean row norm
@@ -464,6 +464,7 @@ def _compact_verdict(payload: _Mapping[str, Any]) -> dict[str, Any]:
       "total_batches_count": payload.get("total_batches_count"),
       "failures": failures[:_VERDICT_MAX_FAILURES],
       "failures_omitted": max(0, len(failures) - _VERDICT_MAX_FAILURES),
+      "regimes_run": coverage.get("regimes_run", []),
       "regimes_not_run": coverage.get("regimes_not_run", []),
       "regimes_over_tolerance": headroom.get("regimes_over_tolerance", []),
       "failure_dumps": payload.get("failure_dumps", []),
@@ -495,6 +496,8 @@ _VERDICT_SQNR_KEYS = (
     "oracle_sqnr_db",
     "threshold_db",
     "threshold_source",
+    "thresholds",
+    "worst_sqnr_leaf",
     "gate_math",
     "failed_reports",
     "warnings",

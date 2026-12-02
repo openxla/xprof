@@ -1,6 +1,7 @@
 """Tests for the whole-output and per-row relative L2 check."""
 
 from collections.abc import Sequence
+import warnings
 
 from absl.testing import absltest
 from absl.testing import parameterized
@@ -142,6 +143,24 @@ class CompareRowRelL2Test(parameterized.TestCase):
     res = rel_l2.compare_row_rel_l2(cand, ref, tol=1.0)
     self.assertFalse(res.passed)
     self.assertEqual(res.reason, rel_l2.REASON_NON_FINITE_REFERENCE)
+
+  def test_complex_outputs_compare_both_parts(self):
+    rng = np.random.default_rng(0)
+    ref = rng.standard_normal((4, 8)) + 1j * rng.standard_normal((4, 8))
+    cand = ref.real + 2j * ref.imag
+    nan_imag = ref.copy()
+    nan_imag[1, 2] = complex(ref[1, 2].real, np.nan)
+    with warnings.catch_warnings():
+      warnings.simplefilter("error", np.exceptions.ComplexWarning)
+      same = rel_l2.compare_row_rel_l2(ref, ref.copy(), tol=1e-3)
+      wrong = rel_l2.compare_row_rel_l2(cand, ref, tol=1e-3)
+      bad = rel_l2.compare_row_rel_l2(nan_imag, ref, tol=1.0)
+    self.assertTrue(same.passed)
+    self.assertEqual(wrong.reason, rel_l2.REASON_WHOLE_OUTPUT)
+    self.assertEqual(
+        (bad.reason, bad.first_non_finite_index),
+        (rel_l2.REASON_NON_FINITE_CANDIDATE, (1, 2)),
+    )
 
   def test_shape_mismatch_is_a_failure_not_an_exception(self):
     ref = _ref()

@@ -20,8 +20,31 @@ pytype_strict_library(
 )
 
 pytype_strict_library(
+    name = "sqnr_stats",
+    srcs = ["sqnr_stats.py"],
+)
+
+# JAX backend of the SQNR tile stats. `:sqnr` loads it at run time for JAX
+# arrays and does not depend on it, so `:sqnr` needs no JAX. `:xparity` and
+# `:xparity_cli_lib` ship it.
+pytype_strict_library(
+    name = "sqnr_stats_jax",
+    srcs = ["sqnr_stats_jax.py"],
+    deps = [":sqnr_stats"],
+)
+
+# Optional PyTorch backend of the SQNR tile stats. `sqnr` loads it only for
+# PyTorch inputs, so `:sqnr` and the wheel do not depend on it.
+pytype_strict_library(
+    name = "sqnr_stats_torch",
+    srcs = ["sqnr_stats_torch.py"],
+    deps = [":sqnr_stats"],
+)
+
+pytype_strict_library(
     name = "sqnr",
     srcs = ["sqnr.py"],
+    deps = [":sqnr_stats"],
 )
 
 pytype_strict_library(
@@ -55,6 +78,8 @@ pytype_strict_library(
         ":numerical_validator",
         ":rel_l2",
         ":sqnr",
+        # `sqnr` loads it at run time for JAX arrays.
+        ":sqnr_stats_jax",  # build_cleaner: keep
         ":ulp",
         ":xparity_tool",
     ],
@@ -64,9 +89,12 @@ pytype_strict_library(
     name = "xparity_cli_lib",
     srcs = ["xparity_cli.py"],
     deps = [
+        # `sqnr` loads it at run time for JAX arrays. This also puts it in the
+        # pip package.
+        ":sqnr_stats_jax",  # build_cleaner: keep
         ":xparity_tool",
-        "@absl_py//absl/flags",
         "@pypi//absl_py",
+        "@absl_py//absl/flags",
         "@pypi//fire",
     ],
 )

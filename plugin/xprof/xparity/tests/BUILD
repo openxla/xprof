@@ -236,6 +236,7 @@ pytype_strict_library(
         ":sqnr_head_to_head_heldout",
         "//plugin/xprof/xparity:numerical_generator",
         "//plugin/xprof/xparity:sqnr",
+        "//plugin/xprof/xparity:sqnr_stats",
         "@absl_py//absl/flags",
         "@pypi//absl_py",
     ],
@@ -259,5 +260,74 @@ pytype_strict_contrib_test(
         "//plugin/xprof/xparity:sqnr",
         "@absl_py//absl/testing:absltest",
         "@absl_py//absl/testing:parameterized",
+    ],
+)
+
+pytype_strict_library(
+    name = "sqnr_baseline_lib",
+    testonly = True,
+    srcs = ["sqnr_baseline.py"],
+    deps = [
+        "//plugin/xprof/xparity:sqnr",
+        "@absl_py//absl/flags",
+        "@pypi//absl_py",
+    ],
+)
+
+pytype_strict_binary(
+    name = "sqnr_baseline",
+    testonly = True,
+    srcs = ["sqnr_baseline.py"],
+    main = "sqnr_baseline.py",
+    deps = [":sqnr_baseline_lib"],
+)
+
+pytype_strict_contrib_test(
+    name = "sqnr_baseline_test",
+    srcs = ["sqnr_baseline_test.py"],
+    deps = [
+        ":sqnr_baseline_lib",
+        "@absl_py//absl/testing:absltest",
+        "@absl_py//absl/testing:flagsaver",
+        "@pypi//absl_py",
+    ],
+)
+
+pytype_strict_library(
+    name = "sqnr_h2h_compare_lib",
+    testonly = True,
+    srcs = ["sqnr_h2h_compare.py"],
+    deps = [
+        "@absl_py//absl/flags",
+        "@pypi//absl_py",
+    ],
+)
+
+pytype_strict_binary(
+    name = "sqnr_h2h_compare",
+    testonly = True,
+    srcs = ["sqnr_h2h_compare.py"],
+    main = "sqnr_h2h_compare.py",
+    deps = [":sqnr_h2h_compare_lib"],
+)
+
+pytype_strict_contrib_test(
+    name = "sqnr_h2h_compare_test",
+    srcs = ["sqnr_h2h_compare_test.py"],
+    deps = [
+        ":sqnr_h2h_compare_lib",
+        "@absl_py//absl/testing:absltest",
+        "@absl_py//absl/testing:flagsaver",
+        "@pypi//absl_py",
+    ],
+)
+
+pytype_strict_contrib_test(
+    name = "sqnr_stats_test",
+    srcs = ["sqnr_stats_test.py"],
+    deps = [
+        "//plugin/xprof/xparity:sqnr",
+        "//plugin/xprof/xparity:sqnr_stats",
+        "@absl_py//absl/testing:absltest",
     ],
 )

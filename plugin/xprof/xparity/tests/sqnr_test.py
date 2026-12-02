@@ -104,13 +104,18 @@ def _gate(
 
 class ModuleTest(absltest.TestCase):
 
-  def test_imports_only_stdlib_numpy_and_ml_dtypes(self):
+  def test_imports_only_stdlib_numpy_ml_dtypes_and_sqnr_stats(self):
     imported = set()
+    package_imports = set()
     for node in ast.walk(ast.parse(inspect.getsource(sqnr))):
       if isinstance(node, ast.Import):
         imported.update(a.name.split(".")[0] for a in node.names)
       elif isinstance(node, ast.ImportFrom):
-        imported.add((node.module or "").split(".")[0])
+        module = node.module or ""
+        if module.endswith(".xparity"):
+          package_imports.update(a.name for a in node.names)
+        else:
+          imported.add(module.split(".")[0])
     self.assertLessEqual(
         imported,
         {
@@ -119,12 +124,14 @@ class ModuleTest(absltest.TestCase):
             "itertools",
             "math",
             "statistics",
+            "sys",
             "types",
             "typing",
             "ml_dtypes",
             "numpy",
         },
     )
+    self.assertEqual(package_imports, {"sqnr_stats"})
 
   def test_block_scaled_formats_is_read_only(self):
     self.assertEqual(sqnr.BLOCK_SCALED_FORMATS["mxfp4"], ("float4_e2m1fn", 32))

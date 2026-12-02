@@ -30,6 +30,7 @@ import numpy as np
 
 from xprof.xparity import numerical_generator
 from xprof.xparity import sqnr
+from xprof.xparity import sqnr_stats
 from xprof.xparity.tests import sqnr_head_to_head_heldout as heldout
 
 HONEST = "honest"
@@ -1871,6 +1872,12 @@ _HELDOUT = flags.DEFINE_boolean(
 )
 _OUT_MD = flags.DEFINE_string("out_md", "", "Path for the markdown table.")
 _OUT_JSON = flags.DEFINE_string("out_json", "", "Path for the JSON results.")
+_BACKEND = flags.DEFINE_enum(
+    "backend",
+    sqnr_stats.BACKEND_NUMPY,
+    sqnr_stats.BACKENDS,
+    "Array backend of the per-tile SQNR reductions.",
+)
 
 
 def run(
@@ -1882,6 +1889,7 @@ def run(
     out_md: str,
     out_json: str,
     with_heldout: bool = False,
+    backend: str = sqnr_stats.BACKEND_NUMPY,
 ) -> str:
   """Runs the corpus, writes the outputs, and returns the markdown.
 
@@ -1897,10 +1905,19 @@ def run(
     out_md: Path for the markdown, or "".
     out_json: Path for the JSON, or "".
     with_heldout: Also run the held-out cases.
+    backend: Array backend of the per-tile reductions, one of
+      `sqnr_stats.BACKENDS`. The JSON results record it.
 
   Returns:
     The markdown.
+
+  Raises:
+    ValueError: If `backend` is not a known backend.
   """
+  if backend not in sqnr_stats.BACKENDS:
+    raise ValueError(
+        f"Unknown backend {backend!r}. Known: {sqnr_stats.BACKENDS}."
+    )
   cases = build_corpus(
       full=full, honest_seeds=honest_seeds, cheat_seeds=cheat_seeds
   )
@@ -1909,6 +1926,7 @@ def run(
   runtime_s = time.monotonic() - start
   table = markdown_table(cases, outcomes, runtime_s)
   results = results_json(cases, outcomes, runtime_s)
+  results["backend"] = backend
   if with_heldout:
     h_cases = build_heldout_corpus(honest_seeds, cheat_seeds)
     start = time.monotonic()
@@ -1939,6 +1957,7 @@ def main(argv: Sequence[str]) -> None:
           out_md=_OUT_MD.value,
           out_json=_OUT_JSON.value,
           with_heldout=_HELDOUT.value,
+          backend=_BACKEND.value,
       )
   )
 

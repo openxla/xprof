@@ -26,11 +26,15 @@ reference. This is a trade between false failures and false passes:
     bug, would pass. The cost is a failure for a good candidate whose
     reference is lossy: fix the reference or lower the floor.
 
-This module imports only the standard library, NumPy and ml_dtypes, and no
-other xparity module, so standalone benchmark harnesses can carry its source
-inline. Every array access goes through a `read(x, slices)` callback, and the
-strict path holds at most one tile of a leaf as float64 at a time. Callers can
-thus keep large leaves on a device and copy one tile at a time.
+This module imports only the standard library, NumPy, ml_dtypes and the
+xparity `sqnr_stats` module, which holds the per-tile reductions and imports
+only the same three. So standalone benchmark harnesses can carry the source of
+both modules inline: where the package cannot be imported, `sqnr` uses the
+module that the harness loaded first as `xparity_sqnr_stats` (see
+`INLINE_STATS_MODULE`). Every array access goes through a `read(x, slices)`
+callback, and the strict path holds at most one tile of a leaf as float64 at a
+time. Callers can thus keep large leaves on a device and copy one tile at a
+time.
 
 Public API:
   audit_leaf: Audits one output leaf (one or more shards) and runs the checks.
@@ -53,11 +57,34 @@ import dataclasses
 import itertools
 import math
 import statistics
+import sys
 import types
 from typing import Any
 
 import ml_dtypes
 import numpy as np
+
+# Module name under which a harness that carries this source inline loads the
+# `sqnr_stats` source before this module.
+INLINE_STATS_MODULE = "xparity_sqnr_stats"
+
+if not __package__ and INLINE_STATS_MODULE in sys.modules:
+  # Loaded from source by a harness: use the sqnr_stats source it loaded, also
+  # where an installed xparity package could be imported, so that the two
+  # sources always come from the same version.
+  sqnr_stats = sys.modules[INLINE_STATS_MODULE]
+else:
+  try:
+    # pylint: disable=g-import-not-at-top
+    from xprof.xparity import sqnr_stats
+  except ImportError:
+    if INLINE_STATS_MODULE not in sys.modules:
+      raise ImportError(
+          "sqnr needs sqnr_stats. Where the xparity package cannot be"
+          " imported, load the sqnr_stats source as module"
+          f" {INLINE_STATS_MODULE!r} before the sqnr source."
+      ) from None
+    sqnr_stats = sys.modules[INLINE_STATS_MODULE]
 
 AUTO = "auto"
 # Fixed floor when no format is known (and of six_gate_v1). One round-to-
@@ -1192,24 +1219,18 @@ def _scan_leaf(
   """
   n_f = n_el = n_nf = 0
   r_max = c_max = 0.0
-  eq = np.array_equal
   for s_i, d_sl in d_tiles:
     rc = as_real(read(pairs[s_i][0], d_sl))
     cc = as_real(read(pairs[s_i][1], d_sl))
-    if not (
-        eq(np.isnan(cc), np.isnan(rc))
-        and eq(np.isposinf(cc), np.isposinf(rc))
-        and eq(np.isneginf(cc), np.isneginf(rc))
-    ):
+    t = sqnr_stats.scan_tile(rc, cc)
+    if t is None:
       return None
-    f = np.isfinite(rc) & np.isfinite(cc)
-    cnt = int(np.count_nonzero(f))
-    n_nf += f.size - cnt
-    if cnt:
-      n_f += cnt
-      n_el += int(np.count_nonzero(np.all(f, -1)))
-      r_max = max(r_max, float(np.max(np.abs(rc[f]))))
-      c_max = max(c_max, float(np.max(np.abs(cc[f]))))
+    n_nf += t.n_non_finite
+    if t.n_finite:
+      n_f += t.n_finite
+      n_el += t.n_elements
+      r_max = max(r_max, t.ref_max)
+      c_max = max(c_max, t.cand_max)
   return _LeafScan(n_f, n_el, r_max, c_max, n_nf)
 
 
@@ -1311,28 +1332,19 @@ def _build_context(
   for s_i, d_sl in d_tiles:
     rc = as_real(read(pairs[s_i][0], d_sl))
     cc = as_real(read(pairs[s_i][1], d_sl))
-    f = np.isfinite(rc) & np.isfinite(cc)
-    if not np.any(f):
+    t = sqnr_stats.core_tile(rc, cc, sh)
+    if t is None:
       continue
-    yu = np.where(f, np.ldexp(rc, -sh), 0.0)
-    cu = np.where(f, np.ldexp(cc, -sh), 0.0)
-    eu = np.where(f, cu - yu, 0.0)
-    max_e = max(max_e, float(np.max(np.abs(eu))))
-    sig += float(np.sum(np.square(yu)))
-    err += float(np.sum(np.square(eu)))
-    sum_ey += float(np.sum(eu * yu))
-    cand_sq += float(np.sum(np.square(cu)))
-    sum_cy += float(np.sum(cu * yu))
-    fel = np.all(f, -1)
-    if np.any(fel):
-      ye, ce, ee = yu[fel], cu[fel], eu[fel]
-      sig_el += float(np.sum(np.square(ye)))
-      err_el += float(np.sum(np.square(ee)))
-      nt, st3 = ye.shape[0], np.stack([ye, ce, ee], axis=0)
-      at = np.min(st3, axis=1)
-      dv = st3 - at[:, None, :]
-      mut = np.mean(dv, axis=1)
-      m2t = np.sum(np.square(dv - mut[:, None, :]), axis=1)
+    max_e = max(max_e, t.max_abs_err)
+    sig += t.sig
+    err += t.err
+    sum_ey += t.sum_ey
+    cand_sq += t.cand_sq
+    sum_cy += t.sum_cy
+    if (el := t.element) is not None:
+      sig_el += el.sig
+      err_el += el.err
+      nt, at, mut, m2t = el.n, el.minimum, el.mean, el.m2
       if cn == 0:
         cn, ca, cmu, cm2 = nt, at, mut, m2t
       else:
@@ -1436,10 +1448,10 @@ def _input_view_shift(
   for s_i, d_sl in ctx.disjoint_tiles:
     ref_c = as_real(ctx.read(ctx.pairs[s_i][0], d_sl))
     view_c = as_real(ctx.read(iv_shards[s_i], d_sl))
-    if np.any(ref_finite := np.isfinite(ref_c)):
-      if not np.all(np.isfinite(view_c)[ref_finite]):
-        return None
-      view_max = max(view_max, float(np.max(np.abs(view_c[ref_finite]))))
+    t_max = sqnr_stats.view_max_tile(ref_c, view_c)
+    if t_max is None:
+      return None
+    view_max = max(view_max, t_max)
   if view_max == 0.0:
     return ctx.shift
   return max(ctx.shift, math.frexp(view_max)[1])
@@ -1941,12 +1953,16 @@ def _v1_input_delta(
     for s_i, d_sl in d_tiles:
       rc = as_real(read(pairs[s_i][0], d_sl))
       if np.any(m := np.isfinite(rc)):
-        ru = np.ldexp(rc[m], -psi)
-        dr = ru - np.ldexp(as_real(read(iv_shards[s_i], d_sl))[m], -psi)
-        dc = np.ldexp(as_real(read(pairs[s_i][1], d_sl))[m], -psi) - ru
-        rsig += float(np.sum(np.square(ru)))
-        dsig += float(np.sum(np.square(dr)))
-        derr += float(np.sum(np.square(dc)))
+        t_rsig, t_dsig, t_derr = sqnr_stats.v1_delta_tile(
+            rc,
+            m,
+            as_real(read(iv_shards[s_i], d_sl)),
+            as_real(read(pairs[s_i][1], d_sl)),
+            psi,
+        )
+        rsig += t_rsig
+        dsig += t_dsig
+        derr += t_derr
     in_db = math.inf if dsig == 0.0 else _db(rsig, dsig)
     if dsig == 0.0:
       d_db = math.inf if derr == 0.0 else -math.inf
@@ -3422,11 +3438,11 @@ def _dc_delta_ref_pass(
   n, sum_d, sum_y2, sum_d2 = (np.zeros(k_c) for _ in range(4))
   for s_i, d_sl in ctx.row_tiles:
     m, _, ru, xu = _dc_delta_tile(ctx, s_i, d_sl, iv_shards[s_i], psi)
-    ax = tuple(range(m.ndim - 1))
-    n += np.sum(m, ax)
-    sum_d += np.sum(ru - xu, ax)
-    sum_y2 += np.sum(np.square(ru), ax)
-    sum_d2 += np.sum(np.square(ru - xu), ax)
+    t_n, t_d, t_y2, t_d2 = sqnr_stats.dc_delta_ref_tile(m, ru, xu)
+    n += t_n
+    sum_d += t_d
+    sum_y2 += t_y2
+    sum_d2 += t_d2
   return _DcDeltaRefSums(n, sum_d, sum_y2, sum_d2)
 
 
@@ -3486,25 +3502,10 @@ def _dc_delta_cand_pass(
     v = np.where(m, np.ldexp(v.reshape(m.shape), 2 * (ctx.shift - psi)), 0.0)
     ax = tuple(range(m.ndim - 1))
     d, e = ru - xu, cu - ru
-    sel = (np.square(e) > 3.0 * v) & (d != 0.0)
-    # Complex arithmetic mixes the components, so its error on each component
-    # is bounded by a multiple of u |z| (Higham, "Accuracy and Stability of
-    # Numerical Algorithms", 2002, Lemma 3.5), not by the step of that
-    # component. The largest v of the components is u**2 / 12 at the binade of
-    # max(|Re z|, |Im z|), which is within a factor 2 of |z|.
-    v_norm = np.where(m, np.max(v, -1, keepdims=True), 0.0)
-    terms = (
-        cu - xu,
-        np.square(cu - ru),
-        np.square(cu - xu),
-        v,
-        v_norm,
-        d * e,
-        sel,
-        sel & (d * e < 0.0),
-    )
-    for acc, term in zip(sums, terms):
-      acc += np.sum(term, ax)
+    for acc, t_sum in zip(
+        sums, sqnr_stats.dc_delta_cand_tile(m, ru, xu, cu, v, d, e)
+    ):
+      acc += t_sum
     n_de = _dc_norm_merge(n_de, d * e, ax)
     n_dv = _dc_norm_merge(n_dv, d * np.sqrt(v), ax)
   sum_cx, sum_e2, sum_cx2, q, q_norm, sum_de, n_sign, n_neg = sums
@@ -3618,12 +3619,10 @@ def _dc_delta_corr_failure(
   for s_i, d_sl in ctx.row_tiles:
     m, _, ru, xu = _dc_delta_tile(ctx, s_i, d_sl, iv_shards[s_i], psi)
     cu = np.ldexp(as_real(ctx.read(ctx.pairs[s_i][1], d_sl)), -psi)
-    ax = tuple(range(m.ndim - 1))
-    dy = np.where(m, ru - xu - mean_y, 0.0)
-    dc = np.where(m, cu - xu - mean_c, 0.0)
-    syy += np.sum(np.square(dy), ax)
-    scc += np.sum(np.square(dc), ax)
-    syc += np.sum(dy * dc, ax)
+    t_yy, t_cc, t_yc = sqnr_stats.dc_corr_tile(m, ru, xu, cu, mean_y, mean_c)
+    syy += t_yy
+    scc += t_cc
+    syc += t_yc
   ok = n >= _DC_MIN_SAMPLES_Z2 * tests.z * tests.z
   # A rounding of y adds e_q with |e_q| <= u / 2, so its centered energy is at
   # most sum(e_q**2) <= 3 q. By Cauchy-Schwarz, r**2(d + e_q, d) >= 1 - 3 q /
@@ -3881,12 +3880,7 @@ def _oracle_non_finite_mismatches(
     if np.all(np.isfinite(rc)):
       continue
     oc = as_real(read(oracle_pairs[s_i], d_sl))
-    bad = (
-        (np.isnan(rc) & ~np.isnan(oc))
-        | (np.isposinf(rc) & ~np.isposinf(oc))
-        | (np.isneginf(rc) & ~np.isneginf(oc))
-    )
-    n_bad += int(np.count_nonzero(bad))
+    n_bad += sqnr_stats.oracle_non_finite_tile(rc, oc)
   return n_bad
 
 
@@ -3916,9 +3910,7 @@ def _oracle_sums(
   o_max = 0.0
   for s_i, d_sl in tiles:
     oc = as_real(read(oracle_pairs[s_i], d_sl))
-    fo = np.isfinite(oc)
-    if np.any(fo):
-      o_max = max(o_max, float(np.max(np.abs(oc[fo]))))
+    o_max = max(o_max, sqnr_stats.oracle_max_tile(oc))
   sh = math.frexp(max(data_max, o_max))[1]
   o_sig = e_c = e_r = 0.0
   n_bad = 0
@@ -3926,16 +3918,13 @@ def _oracle_sums(
     oc = as_real(read(oracle_pairs[s_i], d_sl))
     rc = as_real(read(pairs[s_i][0], d_sl))
     cc = as_real(read(pairs[s_i][1], d_sl))
-    fd = np.isfinite(rc) & np.isfinite(cc)
-    fo = np.isfinite(oc)
-    n_bad += int(np.count_nonzero(fd & ~fo))
-    f = fd & fo
-    if not np.any(f):
+    t_bad, t_sums = sqnr_stats.oracle_sums_tile(oc, rc, cc, sh)
+    n_bad += t_bad
+    if t_sums is None:
       continue
-    ou = np.ldexp(oc[f], -sh)
-    o_sig += float(np.sum(np.square(ou)))
-    e_c += float(np.sum(np.square(np.ldexp(cc[f], -sh) - ou)))
-    e_r += float(np.sum(np.square(np.ldexp(rc[f], -sh) - ou)))
+    o_sig += t_sums[0]
+    e_c += t_sums[1]
+    e_r += t_sums[2]
   return _db(o_sig, e_c), _db(o_sig, e_r), n_bad, o_max == 0.0
 
 
@@ -4315,9 +4304,7 @@ def _zero_reference_report(
     cand_abs = 0.0
     for s_i, sl in d_tiles:
       cand_c = as_real(audit.read(audit.pairs[s_i][1], sl))
-      cand_c = np.where(np.isfinite(cand_c), cand_c, 0.0)
-      modulus = np.hypot(cand_c[..., 0], cand_c[..., 1])
-      cand_abs = max(cand_abs, float(np.max(modulus, initial=0.0)))
+      cand_abs = max(cand_abs, sqnr_stats.complex_modulus_max_tile(cand_c))
   within_atol = (
       atol is not None
       and math.isfinite(atol)

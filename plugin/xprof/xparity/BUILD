@@ -20,8 +20,14 @@ pytype_strict_library(
 )
 
 pytype_strict_library(
+    name = "sqnr_stats",
+    srcs = ["sqnr_stats.py"],
+)
+
+pytype_strict_library(
     name = "sqnr",
     srcs = ["sqnr.py"],
+    deps = [":sqnr_stats"],
 )
 
 pytype_strict_library(

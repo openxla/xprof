@@ -193,6 +193,25 @@ cc_test(
 )
 
 cc_test(
+    name = "timeline_compaction_test",
+    srcs = ["timeline_compaction_test.cc"],
+    deps = [
+        ":constants",
+        ":packed_timeline_storage",
+        ":time_range",
+        ":timeline",
+        "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/types:span",
+        "@com_google_googletest//:gtest_main",
+        "@imgui",
+        "@org_xprof//frontend/app/components/trace_viewer_v2:animation",
+        "@org_xprof//frontend/app/components/trace_viewer_v2:event_data",
+        "@org_xprof//frontend/app/components/trace_viewer_v2/color:colors",
+        "@org_xprof//frontend/app/components/trace_viewer_v2/trace_helper:trace_event",
+    ],
+)
+
+cc_test(
     name = "timeline_hlo_dependencies_test",
     srcs = ["timeline_hlo_dependencies_test.cc"],
     deps = [

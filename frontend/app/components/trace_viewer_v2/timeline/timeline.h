@@ -755,6 +755,15 @@ struct FlameChartTimelineData {
     }
   }
 
+  // Releases all entry-level, sparse, flow, counter, and string-table memory
+  // while preserving `groups` so track hierarchy remains intact.
+  void ReleaseEntryMemory();
+
+  // Returns an approximate upper bound on heap bytes retained across all entry
+  // columns, sparse tables, flows, counters, and string pools. Runs in O(N)
+  // time because it walks heap strings, sparse arg maps, flows, and counters.
+  size_t ApproximateAllocatedBytes() const;
+
   // Returns the self-time of entry `index`, falling back to `sparse_self_times`
   // or `EntryTotalUs(index)` when `entry_self_times` is not populated.
   Microseconds GetEntrySelfTime(size_t index) const {
@@ -968,6 +977,17 @@ class Timeline {
     int loaded_index = -1;
   };
 
+  // Controls whether `MarkCurrentDataAsFullOverview()` attempts
+  // budget-triggered MIP overview compaction when upstream did not pre-compact
+  // the overview.
+  enum class OverviewBudgetCompaction {
+    // Only compact when `is_compacted_` is already set by upstream.
+    kPreCompactedOnly,
+    // Also attempt budget-triggered compaction even when upstream did not
+    // pre-compact the overview (when incremental fetching is enabled).
+    kCompactIfOverBudget,
+  };
+
   // A callback function to handle events from the timeline. The first argument
   // is the event type string. The second argument, EventData, is the payload
   // dispatched as the `detail` of a `CustomEvent` on the `window` object.
@@ -1153,28 +1173,55 @@ class Timeline {
   }
   const TimeRange& data_time_range() const { return data_time_range_; }
 
+  // Releases per-entry columns, sparse maps, CSR buffers, flows, string pools,
+  // entry colors, and MIP pyramids before a new FlameChartTimelineData is built
+  // or committed, while preserving track group metadata and scroll/selection
+  // state across reloads.
+  void ReleaseTimelineEntriesPreservingState();
+
   void SetTimelineData(FlameChartTimelineData data);
-  void UpdateTimelineData(
-      absl::FunctionRef<FlameChartTimelineData()> builder);
+  void UpdateTimelineData(absl::FunctionRef<FlameChartTimelineData()> builder);
   const FlameChartTimelineData& timeline_data() const { return timeline_data_; }
 
-  void MarkCurrentDataAsFullOverview() {
-    is_full_overview_data_ = true;
-    stash_full_overview_on_next_update_ = false;
-    is_refetch_in_flight_ = false;
-    ClearLoadedActiveTracks();
-    saved_full_overview_.reset();
-    if (is_compacted_ &&
-        timeline_data_.total_events() > max_uncompacted_overview_entries_) {
-      CompactTimelineDataToMipOverview();
-      UploadGpuFlameInstances();
-    }
-    overview_fetched_data_time_range_ = fetched_data_time_range_;
-    overview_data_time_range_ = data_time_range_;
-    overview_full_trace_loaded_ = full_trace_loaded_;
-    overview_is_compacted_ = is_compacted_;
-    overview_window_at_full_resolution_ = window_at_full_resolution_;
+  static constexpr size_t kDefaultMaxUncompactedOverviewEntries = 85'000'000;
+  static constexpr size_t kDefaultMaxUncompactedOverviewBytes =
+      1536ULL * 1024 * 1024;
+  // Entry-count cap shared by two bounds: the maximum uncompacted overview
+  // size stashed across filtered refetches, and the live uncompacted cap for
+  // unpacked legacy SoA timelines in EffectiveMaxUncompactedOverviewEntries().
+  static constexpr size_t kMaxUncompactedOverviewStashEntries = 200'000;
+
+  void set_max_uncompacted_overview_entries_for_test(size_t max_entries) {
+    max_uncompacted_overview_entries_ = max_entries;
   }
+  size_t max_uncompacted_overview_entries() const {
+    return max_uncompacted_overview_entries_;
+  }
+  // Returns the effective entry-count budget for skipping overview compaction.
+  // Packed timelines use the full `max_uncompacted_overview_entries_` budget,
+  // while unpacked legacy SoA timelines remain capped at
+  // `kMaxUncompactedOverviewStashEntries`.
+  size_t EffectiveMaxUncompactedOverviewEntries() const {
+    return timeline_data_.packed_start_ps_.empty()
+               ? std::min(max_uncompacted_overview_entries_,
+                          kMaxUncompactedOverviewStashEntries)
+               : max_uncompacted_overview_entries_;
+  }
+  void set_max_uncompacted_overview_bytes_for_test(size_t max_bytes) {
+    max_uncompacted_overview_bytes_ = max_bytes;
+  }
+  size_t max_uncompacted_overview_bytes() const {
+    return max_uncompacted_overview_bytes_;
+  }
+  size_t EstimateRetainedEntryBytes() const;
+
+  // Marks the currently loaded timeline as the full overview. When
+  // `budget_compaction` is `kCompactIfOverBudget` (and incremental fetching is
+  // enabled), attempts budget-triggered MIP overview compaction even if
+  // upstream did not pre-compact the overview.
+  void MarkCurrentDataAsFullOverview(
+      OverviewBudgetCompaction budget_compaction =
+          OverviewBudgetCompaction::kPreCompactedOnly);
   void PrepareForFilteredRefetch() {
     if (is_full_overview_data_ && !saved_full_overview_.has_value()) {
       stash_full_overview_on_next_update_ = true;
@@ -1216,12 +1263,6 @@ class Timeline {
   }
   void set_tracks_window_height_for_test(float height) {
     last_tracks_window_height_ = height;
-  }
-  void set_max_uncompacted_overview_entries_for_test(size_t max_entries) {
-    max_uncompacted_overview_entries_ = max_entries;
-  }
-  size_t max_uncompacted_overview_entries() const {
-    return max_uncompacted_overview_entries_;
   }
 
   int selected_event_index() const { return selected_event_index_; }
@@ -1620,7 +1661,7 @@ class Timeline {
   Pixel last_scroll_y_for_test() const { return last_scroll_y_; }
   void set_last_scroll_y_for_test(Pixel y) { last_scroll_y_ = y; }
   void set_selected_event_index_for_test(int idx) {
-    selected_event_index_ = idx;
+    SetSelectedEventIndex(idx);
   }
   void set_group_visible_for_test(int idx, bool visible) {
     if (idx >= 0 && idx < static_cast<int>(group_visible_.size())) {
@@ -1910,7 +1951,26 @@ class Timeline {
     bool is_async = false;
   };
 
+  struct SavedSelectionState {
+    EventId event_id = 0;
+    ProcessId pid = 0;
+    ThreadId tid = 0;
+    std::string group_name;
+    std::string name;
+    Microseconds start = 0.0;
+    Microseconds dur = 0.0;
+    bool has_dependencies = false;
+    std::vector<std::string> operand_names;
+    std::vector<std::string> consumer_names;
+  };
+
   EntryBitset matching_event_indices_;
+
+  void SetSelectedEventIndex(int index) {
+    selected_event_index_ = index;
+    saved_selection_state_.reset();
+  }
+  void CaptureSelectionStateIfNeeded();
 
   void NavigateToSearchResult(const SearchResult& result);
   // Monotonically expands leaf flame groups in `data` to at least their
@@ -2096,9 +2156,6 @@ class Timeline {
   // counter tracks, or a neutral color for tracks without events.
   ImU32 GetGroupAccentColor(int group_index) const;
 
-  // Recomputes `group_accent_colors_` from the current events and colors.
-  void RebuildGroupAccentColors();
-
   // Returns the theme-adapted colors of a counter track of the static kernel
   // schedule (see GetKernelCounterTrackBaseColor), or nullptr if the track is
   // drawn in the default counter color: on a time axis (the Trace Viewer) and
@@ -2109,6 +2166,23 @@ class Timeline {
   // Recomputes `counter_track_colors_` if the data, the palette or the x-axis
   // unit changed since they were last computed.
   void RebuildCounterTrackColorsIfNeeded();
+
+  // Updates entry, group accent, and MIP tile colors after a palette change
+  // without uploading GPU flame instances or discarding pre-compaction MIP or
+  // utilization pyramids.
+  void RecolorMipAndEntryColorsOnPaletteChange();
+
+  // Recolors `saved_full_overview_` in place if its cached palette version is
+  // stale, marking its cached GPU flame instances dirty for upload on restore.
+  void RecolorSavedFullOverviewIfNeeded();
+
+  // Borrows overview MIP pyramids (and accent colors for unloaded tracks) from
+  // `saved_full_overview_` when track filtering skips non-active flame groups.
+  void BorrowOverviewMipPyramids();
+
+  // Updates entry, group accent, MIP tile, and GPU flame colors after a palette
+  // change without discarding pre-compaction MIP or utilization pyramids.
+  void RefreshMipAndEntryColorsOnPaletteChange();
 
   // Draws a standard track row in the timeline: the row background, the label
   // (chevron, name, subtitle and count chip) and the events.
@@ -2327,8 +2401,58 @@ class Timeline {
   size_t FindFirstVisibleEventIndex(int global_level, LevelEventsView events,
                                     Microseconds min_end_time,
                                     bool include_equal) const;
+  // Returns true if any level in `level_mip_pyramids_` has had its raw events
+  // dropped by MIP overview compaction (or borrowed from an overview).
+  bool HasRawEventsCompactedLevels() const;
+  // Result of evaluating an overview entry-count and retained-byte budget.
+  struct OverviewBudgetCheck {
+    bool exceeds = false;
+    std::optional<size_t> retained_bytes;
+  };
+  OverviewBudgetCheck CheckUncompactedOverviewBudget(
+      size_t entry_budget,
+      std::optional<size_t> precomputed_retained_bytes = std::nullopt) const;
+
+  enum class OverviewCompactionMode {
+    // Compacts during UpdateTimelineData() when `is_compacted_` is already
+    // true; updates live flags on compaction, clears `is_compacted_` / sets
+    // `window_at_full_resolution_` when within budget, and preserves existing
+    // flags if an over-budget overview cannot drop any entries.
+    kLiveOverview,
+    // Compacts during MarkCurrentDataAsFullOverview() once the caller has
+    // verified compaction eligibility; updates live flags if entries are
+    // dropped and preserves existing compaction flags (e.g., upstream
+    // compaction) on no-op.
+    kMarkFullOverview,
+    // Forces compaction before stashing into `saved_full_overview_` without
+    // modifying live `is_compacted_`, `full_trace_loaded_`, or
+    // `window_at_full_resolution_` flags.
+    kStashSnapshot,
+  };
+  // Compacts a live overview in place when `is_compacted_` is set and the
+  // overview exceeds the uncompacted entry or byte budget.
   void CompactTimelineDataToMipOverview();
-  static void ReleaseEntryMemory(FlameChartTimelineData& d);
+  // Shared implementation for `CompactTimelineDataToMipOverview()`,
+  // `MarkCurrentDataAsFullOverview()`, and overview-stash compaction. Non-live
+  // callers (`kMarkFullOverview`, `kStashSnapshot`) must already have verified
+  // `CheckUncompactedOverviewBudget(entry_budget).exceeds`. When provided,
+  // `precomputed_retained_bytes` avoids re-running
+  // `EstimateRetainedEntryBytes()`. Returns true if compaction dropped entries.
+  bool CompactTimelineDataToMipOverviewInternal(
+      size_t entry_budget, OverviewCompactionMode mode,
+      std::optional<size_t> precomputed_retained_bytes = std::nullopt);
+  // Releases or stashes entry memory. Standalone callers keep
+  // `timeline_data_.groups` in place (`preserve_groups = true`) so
+  // `flattened_groups_` stays valid until `UpdateTimelineData()` captures the
+  // scroll anchor; `UpdateTimelineData()` passes `preserve_groups = false` to
+  // move `groups` into `saved_full_overview_` without copying.
+  void ReleaseTimelineEntriesPreservingStateInternal(bool preserve_groups);
+  // Rebinds `search_results_` and `matching_event_indices_` against the current
+  // `timeline_data_`. When `saved_selection` is provided, also resolves and
+  // returns its remapped event index (or -1 if not found).
+  int ReconcileSearchResultsAndSelection(
+      const std::optional<SavedSelectionState>& saved_selection,
+      bool update_result_levels);
   void UploadGpuFlameInstances();
   bool HasGpuFlameInstanceBuffer() const;
   void AddGpuFlameBatch(ImDrawList* draw_list, const GpuFlameBatch& batch);
@@ -2432,10 +2556,12 @@ class Timeline {
   struct SavedFullOverview {
     FlameChartTimelineData data;
     std::vector<ImU32> entry_colors;
+    std::vector<ImU32> group_accent_colors;
     uint64_t cached_trace_colors_version = std::numeric_limits<uint64_t>::max();
     std::vector<LevelMipPyramid> level_mip_pyramids;
     std::vector<ProcessUtilizationPyramid> process_utilization_pyramids;
     std::vector<CachedGpuFlameInstance> gpu_flame_instances;
+    bool gpu_flame_instances_dirty = false;
     TimeRange fetched_data_time_range = TimeRange::Zero();
     TimeRange data_time_range = TimeRange::Zero();
     bool full_trace_loaded = false;
@@ -2443,6 +2569,14 @@ class Timeline {
     bool window_at_full_resolution = false;
   };
   std::optional<SavedFullOverview> saved_full_overview_;
+  // Captured selection identity preserved between a standalone
+  // `ReleaseTimelineEntriesPreservingState()` and the next
+  // `UpdateTimelineData()`. Invariant: every user-driven or reload write to
+  // `selected_event_index_` MUST go through `SetSelectedEventIndex()` so this
+  // cache is cleared and cannot resurrect a stale selection (only release and
+  // compaction index-remapping write `selected_event_index_` directly while
+  // preserving an already-captured state).
+  std::optional<SavedSelectionState> saved_selection_state_;
   bool is_full_overview_data_ = false;
   bool stash_full_overview_on_next_update_ = false;
   TimeRange overview_fetched_data_time_range_ = TimeRange::Zero();
@@ -2453,7 +2587,9 @@ class Timeline {
   Pixel last_tracks_window_height_ = 800.0f;
   bool has_active_track_filter_ = false;
   absl::flat_hash_set<std::pair<ProcessId, ThreadId>> loaded_active_tracks_;
-  size_t max_uncompacted_overview_entries_ = 200000;
+  size_t max_uncompacted_overview_entries_ =
+      kDefaultMaxUncompactedOverviewEntries;
+  size_t max_uncompacted_overview_bytes_ = kDefaultMaxUncompactedOverviewBytes;
 
   // TODO - b/444026851: Set the label width based on the real screen width.
   Pixel label_width_ = kDefaultLabelWidth;

@@ -1591,17 +1591,16 @@ bool FinishIncrementalTraceEvents(DataProvider& data_provider,
         {static_cast<Microseconds>(session.filter_range_ps->first) / 1e6,
          static_cast<Microseconds>(session.filter_range_ps->second) / 1e6});
   }
-  const bool was_compacted =
-      data_provider.was_compacted() || session.overview_pre_compacted ||
-      (is_unfiltered_full_load && timeline.incremental_fetch_enabled() &&
-       timeline.timeline_data().entry_start_times.size() >
-           timeline.max_uncompacted_overview_entries());
-  timeline.set_full_trace_loaded(is_unfiltered_full_load && !was_compacted);
-  timeline.set_is_compacted(was_compacted);
+  const bool upstream_compacted =
+      data_provider.was_compacted() || session.overview_pre_compacted;
+  timeline.set_full_trace_loaded(is_unfiltered_full_load &&
+                                 !upstream_compacted);
+  timeline.set_is_compacted(upstream_compacted);
   timeline.set_window_at_full_resolution(
-      !was_compacted || data_provider.last_load_was_refetch());
+      !upstream_compacted || data_provider.last_load_was_refetch());
   if (is_unfiltered_full_load) {
-    timeline.MarkCurrentDataAsFullOverview();
+    timeline.MarkCurrentDataAsFullOverview(
+        Timeline::OverviewBudgetCompaction::kCompactIfOverBudget);
   }
   const bool full_loaded = timeline.full_trace_loaded();
   if (session.recording_frame_summaries &&

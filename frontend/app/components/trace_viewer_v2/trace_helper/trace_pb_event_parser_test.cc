@@ -2903,4 +2903,184 @@ TEST(TracePbEventParserIncrementalTest,
   }
 }
 
+namespace {
+
+xprof::TraceDataResponse MakeSingleTrackBudgetTestFrame(
+    absl::string_view event_name, absl::string_view thread_name) {
+  xprof::TraceDataResponse frame;
+  frame.add_interned_strings("");
+  frame.add_interned_strings(event_name);
+  xprof::Process* proc = frame.mutable_metadata()->add_processes();
+  proc->set_id(1);
+  proc->set_name("device:TPU:0");
+  xprof::Thread* thread = proc->add_threads();
+  thread->set_id(10);
+  thread->set_name(thread_name);
+  xprof::TraceEventSeries* series = frame.add_complete_events();
+  series->mutable_metadata()->set_process_id(1);
+  series->mutable_metadata()->set_thread_id(10);
+  return frame;
+}
+
+void AppendUniformEvents(xprof::TraceEventSeries& series, int count,
+                         uint64_t delta_ps, uint64_t duration_ps,
+                         std::optional<int> serial_start = std::nullopt) {
+  for (int i = 0; i < count; ++i) {
+    series.add_deltas(delta_ps);
+    series.add_durations(duration_ps);
+    series.add_name_refs(1);
+    if (serial_start.has_value()) {
+      series.add_event_metadata()->set_serial(*serial_start + i);
+    } else {
+      series.add_event_metadata();
+    }
+  }
+}
+
+bool LoadSingleFrameWithByteBudget(
+    absl::string_view compressed, size_t max_overview_bytes,
+    DataProvider& data_provider, Timeline& timeline,
+    std::optional<std::pair<double, double>> filter_range = std::nullopt) {
+  timeline.set_max_uncompacted_overview_bytes_for_test(max_overview_bytes);
+  BeginIncrementalTraceEvents(filter_range, data_provider, timeline);
+  AppendCompressedTraceEventsIncremental(
+      reinterpret_cast<uintptr_t>(compressed.data()), compressed.size());
+  while (StepIncrementalTraceEvents(131072, data_provider, timeline)) {
+  }
+  return FinishIncrementalTraceEvents(data_provider, timeline);
+}
+
+}  // namespace
+
+TEST(TracePbEventParserIncrementalTest,
+     FinishIncrementalTraceEventsCompactsUnpackedOverviewExceedingByteBudget) {
+  IncrementalCacheCleanup cleanup_guard;
+  constexpr int kNumEvents = 300;
+  xprof::TraceDataResponse frame =
+      MakeSingleTrackBudgetTestFrame("well_spaced_op", "Stream 0");
+  AppendUniformEvents(*frame.mutable_complete_events(0), kNumEvents,
+                      /*delta_ps=*/10'000'000'000ULL,
+                      /*duration_ps=*/1'000'000ULL, /*serial_start=*/100);
+  const absl::StatusOr<std::string> compressed =
+      CompressTraceDataResponse(frame);
+  ASSERT_TRUE(compressed.ok());
+
+  ColorPalette palette = ColorPalette::Default();
+  Timeline timeline(palette);
+  DataProvider data_provider;
+  // Keep the default 85M entry limit so only the byte-budget gate triggers
+  // compaction and local trace-store caching on the unpacked SoA overview.
+  EXPECT_FALSE(LoadSingleFrameWithByteBudget(*compressed,
+                                             /*max_overview_bytes=*/1,
+                                             data_provider, timeline));
+  EXPECT_TRUE(timeline.is_compacted());
+  EXPECT_LT(timeline.GetEntryCount(), static_cast<size_t>(kNumEvents));
+  EXPECT_TRUE(HasCachedTraceEventsIncremental());
+}
+
+TEST(TracePbEventParserIncrementalTest,
+     FinishIncrementalTraceEventsUncompactableOverBudgetArmsCacheOnly) {
+  IncrementalCacheCleanup cleanup_guard;
+  // Fewer than kMinEventsForMipPyramid (64) events on the level, so MIP
+  // overview compaction cannot drop any entries even when over byte budget.
+  constexpr int kNumEvents = 30;
+  xprof::TraceDataResponse frame =
+      MakeSingleTrackBudgetTestFrame("small_level_op", "Stream 0");
+  AppendUniformEvents(*frame.mutable_complete_events(0), kNumEvents,
+                      /*delta_ps=*/10'000'000'000ULL,
+                      /*duration_ps=*/1'000'000ULL, /*serial_start=*/100);
+  const absl::StatusOr<std::string> compressed =
+      CompressTraceDataResponse(frame);
+  ASSERT_TRUE(compressed.ok());
+
+  ColorPalette palette = ColorPalette::Default();
+  Timeline timeline(palette);
+  DataProvider data_provider;
+  EXPECT_FALSE(LoadSingleFrameWithByteBudget(*compressed,
+                                             /*max_overview_bytes=*/1,
+                                             data_provider, timeline));
+  EXPECT_FALSE(timeline.full_trace_loaded());
+  EXPECT_FALSE(timeline.is_compacted());
+  EXPECT_TRUE(timeline.window_at_full_resolution());
+  EXPECT_EQ(timeline.GetEntryCount(), static_cast<size_t>(kNumEvents));
+  EXPECT_TRUE(HasCachedTraceEventsIncremental());
+}
+
+TEST(TracePbEventParserIncrementalTest,
+     FinishIncrementalTraceEventsUpstreamCompactedUncompactablePreservesFlag) {
+  IncrementalCacheCleanup cleanup_guard;
+  xprof::TraceDataResponse frame =
+      MakeSingleTrackBudgetTestFrame("tiny_sampled_op", "XLA Ops");
+  frame.set_full_timespan_start_ps(0ULL);
+  frame.set_full_timespan_end_ps(100'000'000'000ULL);
+  // 8999 clustered sub-quantum events plus 1 anchor 100 s later (> 8192 total)
+  // pre-compact into < 64 surviving overview events, setting
+  // session.overview_pre_compacted = true while leaving the level
+  // uncompactable by Timeline MIP compaction.
+  xprof::TraceEventSeries& series = *frame.mutable_complete_events(0);
+  AppendUniformEvents(series, 8999, /*delta_ps=*/1000ULL,
+                      /*duration_ps=*/500ULL);
+  AppendUniformEvents(series, 1, /*delta_ps=*/100'000'000'000ULL,
+                      /*duration_ps=*/500ULL);
+  const absl::StatusOr<std::string> compressed =
+      CompressTraceDataResponse(frame);
+  ASSERT_TRUE(compressed.ok());
+
+  ColorPalette palette = ColorPalette::Default();
+  Timeline timeline(palette);
+  DataProvider data_provider;
+  EXPECT_FALSE(LoadSingleFrameWithByteBudget(*compressed,
+                                             /*max_overview_bytes=*/1,
+                                             data_provider, timeline));
+  EXPECT_FALSE(timeline.full_trace_loaded());
+  EXPECT_TRUE(timeline.is_compacted());
+  EXPECT_FALSE(timeline.window_at_full_resolution());
+  EXPECT_LT(timeline.GetEntryCount(), 64u);
+  EXPECT_TRUE(HasCachedTraceEventsIncremental());
+}
+
+TEST(TracePbEventParserIncrementalTest,
+     FinishIncrementalTraceEventsDataProviderCompactedRefetchKeepsFullWindow) {
+  IncrementalCacheCleanup cleanup_guard;
+  ColorPalette palette = ColorPalette::Default();
+  Timeline timeline(palette);
+  timeline.set_incremental_fetch_enabled(true);
+  DataProvider data_provider;
+
+  // Initial load registers known tracks so the subsequent filtered load is
+  // classified as a refetch (`last_load_was_refetch() == true`).
+  xprof::TraceDataResponse init_frame =
+      MakeSingleTrackBudgetTestFrame("init_op", "Stream 0");
+  AppendUniformEvents(*init_frame.mutable_complete_events(0), 1,
+                      /*delta_ps=*/1'000'000ULL, /*duration_ps=*/5'000'000ULL);
+  const absl::StatusOr<std::string> init_compressed =
+      CompressTraceDataResponse(init_frame);
+  ASSERT_TRUE(init_compressed.ok());
+  EXPECT_TRUE(LoadSingleFrameWithByteBudget(
+      *init_compressed, Timeline::kDefaultMaxUncompactedOverviewBytes,
+      data_provider, timeline));
+
+  // Filtered refetch exceeding DataProvider's per-track cap (262,144 events)
+  // sets `data_provider.was_compacted() == true` while `last_load_was_refetch`
+  // keeps `window_at_full_resolution() == true`.
+  xprof::TraceDataResponse dense_frame =
+      MakeSingleTrackBudgetTestFrame("dense_refetch_op", "Stream 0");
+  AppendUniformEvents(*dense_frame.mutable_complete_events(0),
+                      /*count=*/263000, /*delta_ps=*/10'000ULL,
+                      /*duration_ps=*/5'000ULL);
+  const absl::StatusOr<std::string> dense_compressed =
+      CompressTraceDataResponse(dense_frame);
+  ASSERT_TRUE(dense_compressed.ok());
+
+  timeline.SetVisibleRange({0.0, 1000.0}, /*animate=*/false);
+  EXPECT_FALSE(LoadSingleFrameWithByteBudget(
+      *dense_compressed, Timeline::kDefaultMaxUncompactedOverviewBytes,
+      data_provider, timeline, std::make_pair(0.0, 10000.0)));
+  EXPECT_TRUE(data_provider.was_compacted());
+  EXPECT_TRUE(data_provider.last_load_was_refetch());
+  EXPECT_TRUE(timeline.is_compacted());
+  EXPECT_FALSE(timeline.full_trace_loaded());
+  EXPECT_TRUE(timeline.window_at_full_resolution());
+}
+
 }  // namespace traceviewer

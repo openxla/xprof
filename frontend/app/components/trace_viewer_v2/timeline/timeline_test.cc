@@ -18859,28 +18859,35 @@ TEST(TimelineTest,
   timeline.SetTimelineData(make_data(5000));
 
   // Reveal index 1 (will be dropped once unselected) and attach search results
-  // pointing to both kept (0) and dropped (1) indices, then trigger direct
-  // overview compaction via UpdateTimelineData.
-  timeline.MarkCurrentDataAsFullOverview();
+  // pointing to both kept (0) and dropped (1) indices, then trigger live
+  // overview compaction via MarkCurrentDataAsFullOverview().
   timeline.RevealEvent(1);
   timeline.set_selected_event_index_for_test(-1);
   timeline.set_search_results_for_test(
       {Timeline::SearchResult{.event_id = 1, .loaded_index = 0},
        Timeline::SearchResult{.event_id = 2, .loaded_index = 1}});
   timeline.set_is_compacted(true);
-  int compacted_kept_loaded_index = -2;
-  int compacted_dropped_loaded_index = -2;
+  timeline.MarkCurrentDataAsFullOverview();
+  ASSERT_EQ(timeline.get_search_results_for_test().size(), 2u);
+  EXPECT_EQ(timeline.get_search_results_for_test()[0].loaded_index, 0);
+  EXPECT_EQ(timeline.get_search_results_for_test()[1].loaded_index, -1);
+
+  // Stash into saved_full_overview_ via UpdateTimelineData; during the builder
+  // callback, released entry memory must leave no dangling loaded_index values.
+  timeline.set_stash_full_overview_on_next_update(true);
+  int released_kept_loaded_index = -2;
+  int released_dropped_loaded_index = -2;
   timeline.UpdateTimelineData([&]() {
     if (timeline.get_search_results_for_test().size() == 2u) {
-      compacted_kept_loaded_index =
+      released_kept_loaded_index =
           timeline.get_search_results_for_test()[0].loaded_index;
-      compacted_dropped_loaded_index =
+      released_dropped_loaded_index =
           timeline.get_search_results_for_test()[1].loaded_index;
     }
     return make_data(10);
   });
-  EXPECT_EQ(compacted_kept_loaded_index, 0);
-  EXPECT_EQ(compacted_dropped_loaded_index, -1);
+  EXPECT_EQ(released_kept_loaded_index, -1);
+  EXPECT_EQ(released_dropped_loaded_index, -1);
   ASSERT_TRUE(timeline.RestoreSavedFullOverview());
 
   const FlameChartTimelineData& compacted = timeline.timeline_data();
@@ -18901,14 +18908,16 @@ TEST(TimelineTest,
   timeline.SetTimelineData(make_data(5000));
   EXPECT_EQ(timeline.selected_event_index(), 0);
 
-  timeline.set_is_compacted(false);
-  timeline.set_full_trace_loaded(true);
-  timeline.SetTimelineData(make_data(5000));
-  timeline.RevealEvent(4999);
-  timeline.set_selected_event_index_for_test(-1);
-  timeline.set_is_compacted(true);
-  timeline.SetTimelineData(make_data(200));
-  EXPECT_EQ(timeline.selected_event_index(), -1);
+  Timeline oob_timeline(palette);
+  oob_timeline.set_max_uncompacted_overview_entries_for_test(64);
+  oob_timeline.set_is_compacted(false);
+  oob_timeline.set_full_trace_loaded(true);
+  oob_timeline.SetTimelineData(make_data(5000));
+  oob_timeline.RevealEvent(4999);
+  oob_timeline.set_selected_event_index_for_test(-1);
+  oob_timeline.set_is_compacted(true);
+  oob_timeline.SetTimelineData(make_data(200));
+  EXPECT_EQ(oob_timeline.selected_event_index(), -1);
 }
 
 TEST(TimelineTest,
@@ -20768,6 +20777,7 @@ TEST(TimelineTest, RestoreSavedFullOverviewPropagatesExpandedCounterBounds) {
   timeline.SetTimelineData(std::move(overview_data));
   timeline.set_fetched_data_time_range({0.0, 100.0});
   timeline.MarkCurrentDataAsFullOverview();
+  timeline.PrepareForFilteredRefetch();
 
   // Simulate a zoomed/panned fetch where group indices shifted and wider
   // counter bounds [5.0, 90.0] were discovered for "Counter A".
@@ -27790,7 +27800,7 @@ TEST_F(RealTimelineImGuiFixture,
 }
 
 TEST(TimelineTest,
-     CompactTimelineDataToMipOverviewSkipsPackedContiguousWithoutLoss) {
+     CompactTimelineDataToMipOverviewCompactsPackedContiguousPreservingNames) {
   constexpr size_t kEvents = 128;
   std::vector<TestPackedEvent> evs;
   evs.reserve(kEvents);
@@ -27816,19 +27826,17 @@ TEST(TimelineTest,
   timeline.MarkCurrentDataAsFullOverview();
 
   const FlameChartTimelineData& retained = timeline.timeline_data();
-  // Packed/contiguous layouts above `max_uncompacted_overview_entries_` skip
-  // legacy compaction without clearing upstream compaction flags.
   EXPECT_TRUE(timeline.is_compacted());
   EXPECT_FALSE(timeline.window_at_full_resolution());
   EXPECT_TRUE(retained.HasContiguousLevelOrder());
-  EXPECT_EQ(retained.total_events(), kEvents);
+  EXPECT_LT(retained.total_events(), kEvents);
+  EXPECT_GT(retained.total_events(), 0u);
   ASSERT_EQ(retained.level_offsets.size(), 2u);
   EXPECT_EQ(retained.level_offsets[0], 0u);
-  EXPECT_EQ(retained.level_offsets[1], kEvents);
-  EXPECT_DOUBLE_EQ(retained.EntryStartUs(0), 0.0);
-  EXPECT_DOUBLE_EQ(retained.EntryStartUs(kEvents - 1), 12700.0);
-  EXPECT_EQ(timeline.GetEventName(0), "packed_op");
-  EXPECT_EQ(timeline.GetEventName(static_cast<int>(kEvents - 1)), "packed_op");
+  EXPECT_EQ(retained.level_offsets[1], retained.total_events());
+  for (size_t i = 0; i < retained.total_events(); ++i) {
+    EXPECT_EQ(timeline.GetEventName(static_cast<int>(i)), "packed_op");
+  }
 
   // When `total_events() <= max_uncompacted_overview_entries_`, reloading marks
   // the overview uncompacted and full-resolution.

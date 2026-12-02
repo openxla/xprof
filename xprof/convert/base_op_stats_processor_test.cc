@@ -156,8 +156,6 @@ TEST_F(BaseOpStatsProcessorTest, ProcessSessionCacheMissTest) {
   EXPECT_TRUE(processor.called());
 
   // Cache file should have been generated.
-  std::string cache_path =
-      file::JoinPath(session_dir_, "test_host.op_stats.pb");
   // The identifier 'kAllHostsIdentifier' is usually "test_host" or
   // "all_hosts".
   // Actually wait, let's just check if ANY op_stats.pb is created!

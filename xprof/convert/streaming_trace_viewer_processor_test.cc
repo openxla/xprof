@@ -277,7 +277,7 @@ TEST_F(StreamingTraceViewerProcessorTest, MapCreatesFiles) {
   ToolOptions empty_options;
   StreamingTraceViewerProcessor processor(empty_options);
 
-  TF_ASSERT_OK_AND_ASSIGN(std::string map_output,
+  TF_ASSERT_OK_AND_ASSIGN([[maybe_unused]] std::string map_output,
                           processor.Map(snapshot, "host1", space));
 }
 

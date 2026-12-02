@@ -360,8 +360,6 @@ TEST(DerivedTimelineTest, OnlyDerivedEventsFromAllLines) {
   const std::string kStream1Scope2 = absl::StrCat(kStreamName1, kScopeName2);
   const std::string kStream2Scope1 = absl::StrCat(kStreamName2, kScopeName1);
   const std::string kStream2Scope2 = absl::StrCat(kStreamName2, kScopeName2);
-  const std::string kFramWorkScopeName = "Framework Name Scope";
-  const std::string kFromWorkeOpsName = "Framework Ops";
   // Adding the stream name and scope name to the tf op name to make it unique
   // and easier to identify.
   const std::string kTfOpName1 =

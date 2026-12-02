@@ -98,6 +98,13 @@ def _find_repo_root() -> pathlib.Path | None:
   return None
 
 
+def _clear_server_caches(run_dir: pathlib.Path) -> None:
+  """Removes derived XProf server cache files while keeping `*.xplane.pb`."""
+  for child in run_dir.iterdir():
+    if child.is_file() and not child.name.endswith(".xplane.pb"):
+      child.unlink()
+
+
 class _PluginFlags(dict[str, object]):
   """Flags container supporting both dict and attribute access.
 
@@ -348,6 +355,27 @@ class ServerAndPackagingContractTest(unittest.TestCase):
       with urllib.request.urlopen(req, timeout=5.0) as resp:
         self.assertEqual(resp.status, 200, f"Unexpected status for {route}")
 
+  def _fetch_profile_json(self, endpoint: str, **params: str) -> Any:
+    """Fetches JSON from a profile endpoint and asserts HTTP 200."""
+    self.assertIsNotNone(
+        self.server_url,
+        f"XProf server URL must be available for testing: {self._setup_error}",
+    )
+    assert self.server_url is not None
+    url = (
+        f"{self.server_url.rstrip('/')}/data/plugin/profile/{endpoint}"
+        f"?{urllib.parse.urlencode(params)}"
+    )
+    with urllib.request.urlopen(url, timeout=10.0) as resp:
+      self.assertEqual(resp.status, 200)
+      raw = resp.read()
+      if (
+          raw.startswith(b"\x1f\x8b")
+          or resp.headers.get("Content-Encoding") == "gzip"
+      ):
+        raw = gzip.decompress(raw)
+    return json.loads(raw.decode("utf-8"))
+
   def test_flat_logdir_readiness_and_megascale_conversion(self) -> None:
     """Tests flat-logdir readiness polling and self-contained MegaScale data."""
     self.assertIsNotNone(
@@ -374,15 +402,13 @@ class ServerAndPackagingContractTest(unittest.TestCase):
       self.assertEqual(list(mega_dir.glob("*.dcn_collective_stats.pb")), [])
       self.assertFalse((mega_dir / "cache_version.txt").exists())
 
-      fetch_json = self._fetch_json
-
-      tools = fetch_json(
+      tools = self._fetch_profile_json(
           "run_tools", run="megascale-2host", session_path=str(mega_dir)
       )
       self.assertIn("megascale_stats", tools)
 
       for host in ("ALL_HOSTS", "mega-node-0"):
-        payload = fetch_json(
+        payload = self._fetch_profile_json(
             "data",
             run="megascale-2host",
             tag="megascale_stats",
@@ -391,7 +417,7 @@ class ServerAndPackagingContractTest(unittest.TestCase):
         )
         self.assertIn("all_reduce_dcn_0", json.dumps(payload))
 
-      mem_all_hosts = fetch_json(
+      mem_all_hosts = self._fetch_profile_json(
           "data",
           run="megascale-2host",
           tag="memory_profile",
@@ -399,7 +425,7 @@ class ServerAndPackagingContractTest(unittest.TestCase):
           session_path=str(mega_dir),
       )
       self.assertIsInstance(mem_all_hosts, dict)
-      mem_no_host = fetch_json(
+      mem_no_host = self._fetch_profile_json(
           "data",
           run="megascale-2host",
           tag="memory_profile",
@@ -408,7 +434,7 @@ class ServerAndPackagingContractTest(unittest.TestCase):
       self.assertIsInstance(mem_no_host, dict)
 
       for ov_host in ("stale-host", "mega-node-0"):
-        ov_payload = fetch_json(
+        ov_payload = self._fetch_profile_json(
             "data",
             run="megascale-2host",
             tag="overview_page",
@@ -430,10 +456,8 @@ class ServerAndPackagingContractTest(unittest.TestCase):
       # rather than writing 1-host OpStats into ALL_HOSTS.op_stats_v2.pb.
       for op_profile_params in ({"host": "ALL_HOSTS"}, {}):
         with self.subTest(op_profile_params=op_profile_params):
-          for child in mega_dir.iterdir():
-            if child.is_file() and not child.name.endswith(".xplane.pb"):
-              child.unlink()
-          op_payload = fetch_json(
+          _clear_server_caches(mega_dir)
+          op_payload = self._fetch_profile_json(
               "data",
               run="megascale-2host",
               tag="op_profile",
@@ -442,7 +466,7 @@ class ServerAndPackagingContractTest(unittest.TestCase):
           )
           self.assertIsInstance(op_payload, dict)
           self.assertTrue((mega_dir / "ALL_HOSTS.op_stats_v2.pb").is_file())
-          ov_after_op = fetch_json(
+          ov_after_op = self._fetch_profile_json(
               "data",
               run="megascale-2host",
               tag="overview_page",
@@ -465,10 +489,8 @@ class ServerAndPackagingContractTest(unittest.TestCase):
 
       # Simulate SxS cache clearing (deleting everything except *.xplane.pb)
       # and verify cold recomputation still yields non-empty DcnSlackSummary.
-      for child in mega_dir.iterdir():
-        if child.is_file() and not child.name.endswith(".xplane.pb"):
-          child.unlink()
-      recomputed = fetch_json(
+      _clear_server_caches(mega_dir)
+      recomputed = self._fetch_profile_json(
           "data",
           run="megascale-2host",
           tag="megascale_stats",
@@ -484,13 +506,13 @@ class ServerAndPackagingContractTest(unittest.TestCase):
       ui_helpers.write_megascale_trace(
           tpu_only_mega_dir / "mega-node-0.xplane.pb", tpu_only_base
       )
-      tpu_base_tools = fetch_json(
+      tpu_base_tools = self._fetch_profile_json(
           "run_tools",
           run="megascale-tpu-base",
           session_path=str(tpu_only_mega_dir),
       )
       self.assertIn("megascale_stats", tpu_base_tools)
-      tpu_base_data = fetch_json(
+      tpu_base_data = self._fetch_profile_json(
           "data",
           run="megascale-tpu-base",
           tag="megascale_stats",
@@ -500,7 +522,7 @@ class ServerAndPackagingContractTest(unittest.TestCase):
       self.assertIn("all_reduce_dcn_0", json.dumps(tpu_base_data))
 
       serving_dir = flat_logdir / "tpu-serving"
-      serving_data = fetch_json(
+      serving_data = self._fetch_profile_json(
           "data",
           run="tpu-serving",
           tag="inference_profile",
@@ -538,6 +560,47 @@ class ServerAndPackagingContractTest(unittest.TestCase):
           sorted(p.name for p in run_dir.glob("*.parquet")),
           ["host-0.events.parquet", "host-0.perf_counters.parquet"],
       )
+
+  def test_kernel_viewer_fixture_serves_http_200_list_and_trace(self) -> None:
+    """Verifies WSGI server serves HTTP 200 responses for kernel-viewer runs."""
+    self.assertIsNotNone(
+        self.server_url,
+        f"XProf server URL must be available for testing: {self._setup_error}",
+    )
+    with tempfile.TemporaryDirectory() as tmp:
+      flat_logdir = pathlib.Path(tmp) / "kernel_runs"
+      flat_logdir.mkdir()
+      ui_helpers.stage_synthesized_runs(flat_logdir)
+      self.assertTrue(
+          ui_helpers.is_server_ready(
+              self.server_url, {"kernel-viewer"}, str(flat_logdir)
+          )
+      )
+      kernel_dir = flat_logdir / "kernel-viewer"
+
+      tools = self._fetch_profile_json(
+          "run_tools", run="kernel-viewer", session_path=str(kernel_dir)
+      )
+      overview_payload = self._fetch_profile_json(
+          "data",
+          run="kernel-viewer",
+          tag="overview_page",
+          host="kernel-node-0",
+          session_path=str(kernel_dir),
+      )
+      self.assertIsInstance(overview_payload, list)
+
+      kernel_trace = kernel_dir / "kernel-node-0.xplane.pb"
+      # pylint: disable=protected-access
+      xspace_cls, _ = ui_helpers._build_xspace_parser()
+      # pylint: enable=protected-access
+      has_metadata_plane = any(
+          plane.name == "/host:metadata"
+          for plane in xspace_cls.FromString(kernel_trace.read_bytes()).planes
+      )
+
+      if not has_metadata_plane:
+        self.assertNotIn("kernel_viewer", tools)
 
   def test_no_server_cache_files_checked_into_demo_traces(self) -> None:
     """Verifies no server cache artifact is checked into the demo corpus.
@@ -1066,6 +1129,7 @@ class InvariantsTest(unittest.TestCase):
           "megascale-1host",
           "megascale-2host",
           "empty-memory",
+          "kernel-viewer",
       )
       for run_name in expected_runs:
         traces = sorted((staged / run_name).glob("*.xplane.pb"))
@@ -1113,6 +1177,24 @@ class InvariantsTest(unittest.TestCase):
       ui_helpers.stage_synthesized_runs(empty_staged, repo_root=fake_repo)
       self.assertTrue((empty_staged / "gpu-training").is_dir())
       self.assertFalse((empty_staged / "multi-host").exists())
+
+  def test_write_kernel_viewer_trace_creates_compact_fixture(self) -> None:
+    """Verifies write_kernel_viewer_trace writes a compact TPU XSpace trace."""
+    xspace_cls, _ = ui_helpers._build_xspace_parser()
+    with tempfile.TemporaryDirectory() as tmp:
+      kernel_trace = pathlib.Path(tmp) / "kernel-viewer" / "node-0.xplane.pb"
+      ui_helpers.write_kernel_viewer_trace(kernel_trace)
+      # Calling again when the parent directory already exists must succeed.
+      ui_helpers.write_kernel_viewer_trace(kernel_trace)
+      raw_bytes = kernel_trace.read_bytes()
+      self.assertGreater(len(raw_bytes), 0)
+      self.assertLess(len(raw_bytes), 32 * 1024)
+
+      kernel_space = xspace_cls.FromString(raw_bytes)
+      kernel_planes = {plane.name: plane for plane in kernel_space.planes}
+      self.assertTrue(
+          {"/host:CPU", "/device:TPU:0"}.issubset(kernel_planes)
+      )
 
 
 _LogEntry = tuple[str, Any, tuple[Any, ...], dict[str, Any]]
@@ -1824,6 +1906,9 @@ class HarnessInvariantsAndConftestTest(unittest.TestCase):
       self.assertTrue(linked.is_symlink())
       self.assertEqual(linked.resolve(), trace_file.resolve())
       self.assertTrue((staged_dir / "multi-host").is_dir())
+      self.assertTrue(
+          (staged_dir / "kernel-viewer" / "kernel-node-0.xplane.pb").is_file()
+      )
       resolver = conftest_mod.resolve_run_dir(
           str(src_dir), str(staged_dir), lambda name: f"resolved_{name}"
       )
@@ -1831,10 +1916,49 @@ class HarnessInvariantsAndConftestTest(unittest.TestCase):
           resolver("perf-v4"), ("perf-v4", str(staged_dir / "perf-v4"))
       )
       self.assertEqual(
+          resolver("kernel-viewer"),
+          ("kernel-viewer", str(staged_dir / "kernel-viewer")),
+      )
+      self.assertEqual(
           resolver("demo_run"),
           ("resolved_demo_run", str(src_dir / "resolved_demo_run")),
       )
       synth_gen.close()
+
+      fake_repo = tmp_dir / "repo_for_logdir"
+      ui_helpers.write_empty_memory_trace(
+          fake_repo / "convert" / "test_xplanes" / "gpu_training_2.xplane.pb"
+      )
+      stage_env = {
+          "XPROF_LOGDIR": str(src_dir),
+          "XPROF_REPO_ROOT": str(fake_repo),
+          "XPROF_STAGE_SYNTHETIC_RUNS": "1",
+      }
+      with mock.patch.dict(os.environ, stage_env):
+        logdir_gen = conftest_mod.logdir()
+        self.addCleanup(logdir_gen.close)
+        staged_logdir = pathlib.Path(next(logdir_gen))
+        self.assertTrue(
+            (staged_logdir / "kernel-viewer" / "kernel-node-0.xplane.pb")
+            .is_file()
+        )
+        logdir_gen.close()
+
+      with (
+          mock.patch.dict(os.environ, stage_env),
+          mock.patch.object(
+              ui_helpers,
+              "stage_synthesized_runs",
+              autospec=True,
+              side_effect=lambda staged, repo_root=None: (
+                  staged / "gpu-training"
+              ).mkdir(parents=True, exist_ok=True),
+          ),
+      ):
+        missing_kernel_gen = conftest_mod.logdir()
+        self.addCleanup(missing_kernel_gen.close)
+        with self.assertRaisesRegex(RuntimeError, "kernel-viewer"):
+          next(missing_kernel_gen)
 
       env_repo = tmp_dir / "custom_repo_root"
       env_repo.mkdir()

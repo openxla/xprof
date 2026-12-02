@@ -23,6 +23,7 @@ import json
 import os
 import pathlib
 import re
+import struct
 import sys
 import tempfile
 import threading
@@ -35,6 +36,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from wsgiref import simple_server
+import zlib
 
 # pylint: disable=g-import-not-at-top,g-importing-member
 try:
@@ -597,6 +599,51 @@ class ServerAndPackagingContractTest(unittest.TestCase):
         f"Interfaces are not declared in {build_file}: {missing_declarations}",
     )
 
+  def test_empty_session_dir_returns_empty_runs_and_config(self) -> None:
+    """Verifies empty session dirs return [] on /runs and 200 on /config."""
+    self.assertIsNotNone(
+        self.server_url,
+        f"XProf server URL must be available for testing: {self._setup_error}",
+    )
+    assert self.server_url is not None
+    base = self.server_url.rstrip("/")
+
+    def _fetch_json(url: str) -> tuple[int, Any]:
+      with urllib.request.urlopen(url, timeout=5.0) as resp:
+        raw = resp.read()
+        if (
+            raw.startswith(b"\x1f\x8b")
+            or resp.headers.get("Content-Encoding") == "gzip"
+        ):
+          raw = gzip.decompress(raw)
+        return resp.status, json.loads(raw.decode("utf-8"))
+
+    with (
+        tempfile.TemporaryDirectory(prefix="xprof_empty_a_") as empty_dir_a,
+        tempfile.TemporaryDirectory(prefix="xprof_empty_b_") as empty_dir_b,
+    ):
+      for empty_dir in (empty_dir_a, empty_dir_b):
+        query = urllib.parse.urlencode({"session_path": empty_dir})
+        status, runs_payload = _fetch_json(
+            f"{base}/data/plugin/profile/runs?{query}"
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(runs_payload, [])
+        self.assertEqual(list(pathlib.Path(empty_dir).iterdir()), [])
+
+      config_status, config_payload = _fetch_json(
+          f"{base}/data/plugin/profile/config"
+      )
+      self.assertEqual(config_status, 200)
+      self.assertIsInstance(config_payload, dict)
+      self.assertIn("hideCaptureProfileButton", config_payload)
+
+      shell_url = ui_helpers.build_tool_url(
+          self.server_url, empty_dir_a, "empty", "overview_page"
+      )
+      with urllib.request.urlopen(shell_url, timeout=5.0) as resp:
+        self.assertEqual(resp.status, 200)
+
 
 class InvariantsTest(unittest.TestCase):
   """Tests for generic UI invariants."""
@@ -1102,22 +1149,29 @@ class _LoggedAssertions:
 class _LoggingLocator:
   """Locator double that logs the actions taken on it."""
 
-  def __init__(self, log: list[_LogEntry], selector: str):
+  def __init__(
+      self,
+      log: list[_LogEntry],
+      selector: str,
+      attributes: dict[tuple[str, str], str] | None = None,
+  ):
     self.log = log
     self.selector = selector
     self.first = self
+    self._attributes = attributes or {}
 
   def locator(self, selector: str) -> "_LoggingLocator":
-    return _LoggingLocator(self.log, f"{self.selector} {selector}")
+    return _LoggingLocator(
+        self.log, f"{self.selector} {selector}", self._attributes
+    )
 
   def filter(self, **kwargs: Any) -> "_LoggingLocator":
-    matches = _LoggingLocator(self.log, self.selector)
+    matches = _LoggingLocator(self.log, self.selector, self._attributes)
     self.log.append(("filter", matches, (self,), kwargs))
     return matches
 
   def get_attribute(self, name: str) -> str:
-    del name
-    return "mat-drawer-opened"
+    return self._attributes.get((self.selector, name), "mat-drawer-opened")
 
   def click(self) -> None:
     self.log.append(("click", self, (), {}))
@@ -1132,13 +1186,21 @@ class _LoggingLocator:
 class _LoggingPage:
   """Page double whose locators and mouse write to one log."""
 
-  def __init__(self, log: list[_LogEntry]):
+  def __init__(
+      self,
+      log: list[_LogEntry],
+      attributes: dict[tuple[str, str], str] | None = None,
+  ):
     self.log = log
+    self._attributes = attributes or {}
     self.mouse = mock.Mock()
     self.mouse.move.side_effect = lambda *xy: log.append(("move", None, xy, {}))
 
+  def goto(self, url: str, **kwargs: Any) -> None:
+    self.log.append(("goto", self, (url,), kwargs))
+
   def locator(self, selector: str) -> _LoggingLocator:
-    return _LoggingLocator(self.log, selector)
+    return _LoggingLocator(self.log, selector, self._attributes)
 
   frame_locator = locator
 
@@ -1420,6 +1482,203 @@ class UiHelpersTest(unittest.TestCase):
         }),
         "/explicit/ui_artifacts",
     )
+
+  def test_open_tool_with_new_nav_checks_url_and_expanded_drawer(self) -> None:
+    """Verifies open_tool_with_new_nav navigates with new_nav and checks DOM."""
+    ui_helpers.open_tool_with_new_nav(
+        self.page,
+        "http://127.0.0.1:8791/",
+        "/tmp/logdir/tpu_training",
+        "tpu_training",
+        "overview_page",
+        host="worker-0",
+    )
+
+    (goto_call,) = self._calls("goto")
+    parsed = urllib.parse.urlsplit(goto_call[2][0])
+    self.assertEqual(
+        urllib.parse.parse_qs(parsed.query),
+        {
+            "session_path": ["/tmp/logdir/tpu_training"],
+            "run": ["tpu_training"],
+            "tag": ["overview_page"],
+            "host": ["worker-0"],
+            "new_nav": ["true"],
+        },
+    )
+    self.assertEqual(goto_call[3]["wait_until"], "domcontentloaded")
+
+    tool_url_re, new_nav_re = [
+        entry[2][0] for entry in self._calls("to_have_url")
+    ]
+    self.assertRegex(
+        "http://127.0.0.1:8791/overview_page"
+        "?run=tpu_training&tag=overview_page&new_nav=true",
+        tool_url_re,
+    )
+    self.assertRegex("?run=r&new_nav=true", new_nav_re)
+    self.assertRegex("?new_nav=1&run=r", new_nav_re)
+    self.assertNotRegex("?new_nav=false", new_nav_re)
+    self.assertNotRegex("?other_new_nav=true", new_nav_re)
+
+    visible_selectors = [
+        entry[1].selector for entry in self._calls("to_be_visible")
+    ]
+    self.assertIn(
+        "rack-navigation-drawer rack-navigation-group", visible_selectors
+    )
+    self.assertIn("rack-navigation-drawer", visible_selectors)
+    self.assertIn(
+        "rack-navigation-drawer rack-navigation-group button.group-header",
+        visible_selectors,
+    )
+    (not_collapsed_cls,) = self._calls("not_to_have_class")
+    self.assertEqual(not_collapsed_cls[1].selector, "rack-navigation-drawer")
+    self.assertRegex("foo collapsed bar", not_collapsed_cls[2][0])
+    self.assertNotRegex("uncollapsed", not_collapsed_cls[2][0])
+    (not_collapsed_attr,) = self._calls("not_to_have_attribute")
+    self.assertEqual(not_collapsed_attr[1].selector, "rack-navigation-drawer")
+    self.assertEqual(not_collapsed_attr[2][0], "collapsed")
+    self.assertEqual(
+        [(entry[1].selector, entry[2]) for entry in self._calls("to_have_css")],
+        [
+            ("rack-navigation-drawer", ("width", "240px")),
+            ("mat-sidenav.new-nav-sidenav", ("width", "240px")),
+        ],
+    )
+    (aria_check,) = self._calls("to_have_attribute")
+    self.assertEqual(
+        aria_check[1].selector,
+        "rack-navigation-drawer rack-navigation-group button.group-header",
+    )
+    self.assertEqual(aria_check[2], ("aria-expanded", "true"))
+
+  def test_toggle_new_nav_drawer_switches_and_verifies_states(self) -> None:
+    """Verifies toggling new_nav drawer clicks only on state change."""
+    expanded_page = _LoggingPage(
+        self.log, attributes={("rack-navigation-drawer", "class"): ""}
+    )
+    ui_helpers.toggle_new_nav_drawer(expanded_page, "collapsed")
+    self.assertEqual(
+        [entry[1].selector for entry in self._calls("click")],
+        ["button.sidenav-toggle-button"],
+    )
+    self.assertEqual(len(self._calls("move")), 1)
+    self.assertEqual(
+        [(entry[1].selector, entry[2]) for entry in self._calls("to_have_css")],
+        [
+            ("rack-navigation-drawer", ("width", "64px")),
+            ("mat-sidenav.new-nav-sidenav", ("width", "64px")),
+        ],
+    )
+    (collapsed_cls,) = self._calls("to_have_class")
+    self.assertEqual(collapsed_cls[1].selector, "rack-navigation-drawer")
+    (collapsed_attr,) = self._calls("to_have_attribute")
+    self.assertEqual(collapsed_attr[2][0], "collapsed")
+    (hidden_header,) = self._calls("to_be_hidden")
+    self.assertEqual(
+        hidden_header[1].selector,
+        "rack-navigation-drawer rack-navigation-group button.group-header",
+    )
+
+    # Idempotent: requesting collapsed when already collapsed does not click.
+    self.log.clear()
+    collapsed_page = _LoggingPage(
+        self.log, attributes={("rack-navigation-drawer", "class"): "collapsed"}
+    )
+    ui_helpers.toggle_new_nav_drawer(collapsed_page, "collapsed")
+    self.assertEqual(self._calls("click"), [])
+    self.assertEqual(
+        [(entry[1].selector, entry[2]) for entry in self._calls("to_have_css")],
+        [
+            ("rack-navigation-drawer", ("width", "64px")),
+            ("mat-sidenav.new-nav-sidenav", ("width", "64px")),
+        ],
+    )
+
+    # Expanding from collapsed clicks once and ignores mouse reset errors.
+    self.log.clear()
+    collapsed_page.mouse.move.side_effect = invariants.PlaywrightError(
+        "detached"
+    )
+    ui_helpers.toggle_new_nav_drawer(collapsed_page, "expanded")
+    self.assertEqual(
+        [entry[1].selector for entry in self._calls("click")],
+        ["button.sidenav-toggle-button"],
+    )
+    self.assertEqual(
+        [(entry[1].selector, entry[2]) for entry in self._calls("to_have_css")],
+        [
+            ("rack-navigation-drawer", ("width", "240px")),
+            ("mat-sidenav.new-nav-sidenav", ("width", "240px")),
+        ],
+    )
+    (aria_check,) = self._calls("to_have_attribute")
+    self.assertEqual(aria_check[2], ("aria-expanded", "true"))
+
+    # Empty string and "toggle" flip the current state.
+    self.log.clear()
+    ui_helpers.toggle_new_nav_drawer(expanded_page, "")
+    self.assertEqual(
+        self._calls("to_have_css")[0][2], ("width", "64px")
+    )
+    self.log.clear()
+    ui_helpers.toggle_new_nav_drawer(collapsed_page, "toggle")
+    self.assertEqual(
+        self._calls("to_have_css")[0][2], ("width", "240px")
+    )
+
+    with self.assertRaisesRegex(
+        ValueError, "Unsupported new nav drawer target state"
+    ):
+      ui_helpers.toggle_new_nav_drawer(expanded_page, "minimized")
+
+  def test_open_empty_session_renders_empty_page_cleanly(self) -> None:
+    """Verifies open_empty_session navigates to an empty dir and checks DOM."""
+    with tempfile.TemporaryDirectory() as tmp:
+      returned = ui_helpers.open_empty_session(
+          self.page, "http://127.0.0.1:8791/", empty_dir=tmp, new_nav=True
+      )
+    self.assertEqual(returned, tmp)
+    (goto_call,) = self._calls("goto")
+    parsed = urllib.parse.urlsplit(goto_call[2][0])
+    self.assertEqual(
+        urllib.parse.parse_qs(parsed.query),
+        {
+            "session_path": [pathlib.Path(tmp).as_posix()],
+            "run": ["empty"],
+            "tag": ["overview_page"],
+            "new_nav": ["true"],
+        },
+    )
+    self.assertEqual(
+        [entry[1].selector for entry in self._calls("to_be_visible")],
+        ["empty-page", "empty-page button:has-text('CAPTURE PROFILE')"],
+    )
+    (contain_text,) = self._calls("to_contain_text")
+    self.assertEqual(
+        (contain_text[1].selector, contain_text[2]),
+        ("empty-page", ("No profile data was found.",)),
+    )
+    (progress_count,) = self._calls("to_have_count")
+    self.assertEqual(
+        (progress_count[1].selector, progress_count[2]),
+        ("mat-progress-bar", (0,)),
+    )
+
+    # Default empty_dir allocates a reusable empty directory without new_nav.
+    self.log.clear()
+    default_dir = ui_helpers.open_empty_session(
+        self.page, "http://127.0.0.1:8791"
+    )
+    self.assertTrue(pathlib.Path(default_dir).is_dir())
+    self.assertEqual(list(pathlib.Path(default_dir).iterdir()), [])
+    self.assertEqual(
+        ui_helpers.open_empty_session(self.page, "http://127.0.0.1:8791"),
+        default_dir,
+    )
+    parsed_default = urllib.parse.urlsplit(self._calls("goto")[0][2][0])
+    self.assertNotIn("new_nav", urllib.parse.parse_qs(parsed_default.query))
 
 
 class HarnessInvariantsAndConftestTest(unittest.TestCase):
@@ -2090,6 +2349,710 @@ class HarnessInvariantsAndConftestTest(unittest.TestCase):
       )
       rendering_mod._assert_matches_golden(fake_page, golden_name)
     # pylint: enable=protected-access
+
+  def _load_isolated_user_journeys(
+      self,
+  ) -> tuple[types.ModuleType, types.ModuleType]:
+    """Loads sibling `conftest.py` and `test_user_journeys.py` hermetically."""
+    conftest_mod = self._load_isolated_conftest()
+    journeys_mod = self._load_isolated_ui_module(
+        "test_user_journeys.py", conftest_mod
+    )
+    return conftest_mod, journeys_mod
+
+  def test_dispatch_open_new_nav_and_toggle_drawer(self) -> None:
+    """Verifies OPEN_NEW_NAV and TOGGLE_NEW_NAV_DRAWER ActionType dispatch."""
+    _, journeys_mod = self._load_isolated_user_journeys()
+    action_type = journeys_mod.ActionType
+    journey_step = journeys_mod.JourneyStep
+
+    self.assertEqual(action_type.OPEN_NEW_NAV.value, "open_new_nav")
+    self.assertEqual(
+        action_type.TOGGLE_NEW_NAV_DRAWER.value, "toggle_new_nav_drawer"
+    )
+
+    with tempfile.TemporaryDirectory() as tmp:
+      (pathlib.Path(tmp) / "tpu_training").mkdir()
+      page = mock.MagicMock()
+
+      with (
+          mock.patch.object(
+              journeys_mod, "open_tool_with_new_nav", autospec=True
+          ) as m_nav,
+          mock.patch.object(
+              journeys_mod, "toggle_new_nav_drawer", autospec=True
+          ) as m_toggle,
+          mock.patch.object(
+              journeys_mod, "open_empty_session", autospec=True
+          ) as m_empty,
+          mock.patch.object(
+              journeys_mod, "_wait_for_tool_data", autospec=True
+          ) as m_wait,
+      ):
+        journeys_mod.dispatch_action(
+            page,
+            "http://127.0.0.1:8791",
+            tmp,
+            journey_step(
+                action=action_type.OPEN_NEW_NAV,
+                target="tpu-training/overview_page?host=worker-0",
+                expected_selector="overview-page",
+            ),
+        )
+        m_nav.assert_called_once_with(
+            page,
+            "http://127.0.0.1:8791",
+            os.path.join(tmp, "tpu_training"),
+            "tpu_training",
+            "overview_page",
+            host="worker-0",
+        )
+        m_wait.assert_called_once_with(page, "overview_page")
+
+        journeys_mod.dispatch_action(
+            page,
+            "http://127.0.0.1:8791",
+            tmp,
+            journey_step(
+                action=action_type.OPEN_NEW_NAV,
+                target="empty-session/overview_page",
+                expected_selector="empty-page",
+            ),
+        )
+        m_empty.assert_called_once_with(
+            page, "http://127.0.0.1:8791", new_nav=True
+        )
+
+        for bad_target, pattern in (
+            ("empty-session/hlo_stats", "Unsupported tool"),
+            (
+                "empty-session/overview_page?host=worker-0",
+                "Unsupported query parameter",
+            ),
+            (
+                "empty-session/overview_page?new_nav=false",
+                "Contradictory new_nav",
+            ),
+        ):
+          with self.subTest(bad_open_new_nav_target=bad_target):
+            with self.assertRaisesRegex(ValueError, pattern):
+              journeys_mod.dispatch_action(
+                  page,
+                  "http://127.0.0.1:8791",
+                  tmp,
+                  journey_step(
+                      action=action_type.OPEN_NEW_NAV,
+                      target=bad_target,
+                      expected_selector="empty-page",
+                  ),
+              )
+
+        for target, expected_state in (
+            ("collapsed", "collapsed"),
+            ("", "toggle"),
+        ):
+          with self.subTest(target=target):
+            journeys_mod.dispatch_action(
+                page,
+                "http://127.0.0.1:8791",
+                tmp,
+                journey_step(
+                    action=action_type.TOGGLE_NEW_NAV_DRAWER,
+                    target=target,
+                    expected_selector="overview-page",
+                ),
+            )
+            self.assertEqual(
+                m_toggle.call_args, mock.call(page, expected_state)
+            )
+
+  def test_dispatch_open_empty_session_parsing_and_validation(self) -> None:
+    """Verifies OPEN_EMPTY_SESSION target parsing and validation."""
+    _, journeys_mod = self._load_isolated_user_journeys()
+    action_type = journeys_mod.ActionType
+    journey_step = journeys_mod.JourneyStep
+
+    self.assertEqual(action_type.OPEN_EMPTY_SESSION.value, "open_empty_session")
+    page = mock.MagicMock()
+
+    with tempfile.TemporaryDirectory() as tmp:
+      for target, expected_new_nav in (
+          ("", False),
+          ("empty-session", False),
+          ("?new_nav=true", True),
+          ("empty-session?new_nav=1", True),
+      ):
+        with self.subTest(target=target):
+          with mock.patch.object(
+              journeys_mod, "open_empty_session", autospec=True
+          ) as m_empty:
+            journeys_mod.dispatch_action(
+                page,
+                "http://127.0.0.1:8791",
+                tmp,
+                journey_step(
+                    action=action_type.OPEN_EMPTY_SESSION,
+                    target=target,
+                    expected_selector="empty-page",
+                ),
+            )
+            m_empty.assert_called_once_with(
+                page, "http://127.0.0.1:8791", new_nav=expected_new_nav
+            )
+
+      for bad_empty_target, pattern in (
+          ("tpu-training", "Unsupported empty-session target"),
+          ("?run=evil", "Reserved query parameter"),
+          ("?foo=bar", "Unsupported query parameter"),
+      ):
+        with self.subTest(bad_target=bad_empty_target):
+          with self.assertRaisesRegex(ValueError, pattern):
+            journeys_mod.dispatch_action(
+                page,
+                "http://127.0.0.1:8791",
+                tmp,
+                journey_step(
+                    action=action_type.OPEN_EMPTY_SESSION,
+                    target=bad_empty_target,
+                    expected_selector="empty-page",
+                ),
+            )
+
+  def test_dispatch_goto_query_params_and_empty_session(self) -> None:
+    """Verifies GOTO query parameters, empty-session routing, and validation."""
+    _, journeys_mod = self._load_isolated_user_journeys()
+    action_type = journeys_mod.ActionType
+    journey_step = journeys_mod.JourneyStep
+
+    with tempfile.TemporaryDirectory() as tmp:
+      (pathlib.Path(tmp) / "tpu_training").mkdir()
+      page = mock.MagicMock()
+
+      with (
+          mock.patch.object(
+              journeys_mod, "open_empty_session", autospec=True
+          ) as m_empty,
+          mock.patch.object(
+              journeys_mod, "assert_new_nav_drawer_state", autospec=True
+          ) as m_drawer_state,
+          mock.patch.object(
+              journeys_mod, "_wait_for_tool_data", autospec=True
+          ) as m_wait,
+      ):
+        journeys_mod.dispatch_action(
+            page,
+            "http://127.0.0.1:8791",
+            tmp,
+            journey_step(
+                action=action_type.GOTO,
+                target="tpu-training/overview_page?new_nav=true",
+                expected_selector="overview-page",
+            ),
+        )
+        page.goto.assert_called_once()
+        goto_qs = urllib.parse.parse_qs(
+            urllib.parse.urlsplit(page.goto.call_args.args[0]).query
+        )
+        self.assertEqual(goto_qs["new_nav"], ["true"])
+        self.assertEqual(goto_qs["run"], ["tpu_training"])
+        m_wait.assert_called_once_with(page, "overview_page")
+        m_drawer_state.assert_called_once_with(page, collapsed=False)
+
+        journeys_mod.dispatch_action(
+            page,
+            "http://127.0.0.1:8791",
+            tmp,
+            journey_step(
+                action=action_type.GOTO,
+                target="empty-session/overview_page",
+                expected_selector="empty-page",
+            ),
+        )
+        m_empty.assert_called_once_with(
+            page, "http://127.0.0.1:8791", new_nav=False
+        )
+
+        journeys_mod.dispatch_action(
+            page,
+            "http://127.0.0.1:8791",
+            tmp,
+            journey_step(
+                action=action_type.GOTO,
+                target="empty-session/overview_page?new_nav=1",
+                expected_selector="empty-page",
+            ),
+        )
+        self.assertEqual(
+            m_empty.call_args,
+            mock.call(page, "http://127.0.0.1:8791", new_nav=True),
+        )
+
+        for bad_goto_target, pattern in (
+            ("tpu-training/overview_page?run=evil", "Reserved query parameter"),
+            ("empty-session/hlo_stats", "Unsupported tool"),
+            (
+                "empty-session/overview_page?host=worker-0",
+                "Unsupported query parameter",
+            ),
+            ("empty-session/hlo_stats?host=worker-0", "Unsupported tool"),
+        ):
+          with self.subTest(bad_goto_target=bad_goto_target):
+            with self.assertRaisesRegex(ValueError, pattern):
+              journeys_mod.dispatch_action(
+                  page,
+                  "http://127.0.0.1:8791",
+                  tmp,
+                  journey_step(
+                      action=action_type.GOTO,
+                      target=bad_goto_target,
+                      expected_selector="overview-page",
+                  ),
+              )
+
+  def test_user_journey_state_machine_handles_empty_session_fixture(
+      self,
+  ) -> None:
+    """Verifies state machine mounts empty fixtures and skips chart geometry."""
+    conftest_mod, journeys_mod = self._load_isolated_user_journeys()
+    action_type = journeys_mod.ActionType
+    journey_step = journeys_mod.JourneyStep
+    journey_scenario = journeys_mod.JourneyScenario
+
+    empty_scenario = journey_scenario(
+        id="resilience.empty_and_new_nav",
+        fixture="empty-session",
+        initial_tool="overview_page",
+        steps=(
+            journey_step(
+                action=action_type.OPEN_EMPTY_SESSION,
+                target="",
+                expected_selector="empty-page",
+            ),
+            journey_step(
+                action=action_type.OPEN_NEW_NAV,
+                target="tpu-training/overview_page",
+                expected_selector="overview-page",
+                expected_url_substring="new_nav=true",
+            ),
+        ),
+    )
+
+    with tempfile.TemporaryDirectory() as tmp:
+      (pathlib.Path(tmp) / "tpu_training").mkdir()
+      page = mock.MagicMock()
+      open_tool = mock.MagicMock()
+      browser_errors = mock.create_autospec(
+          conftest_mod.BrowserErrors, instance=True
+      )
+      with (
+          mock.patch.object(
+              journeys_mod, "open_empty_session", autospec=True
+          ) as m_empty,
+          mock.patch.object(
+              journeys_mod, "open_tool_with_new_nav", autospec=True
+          ) as m_nav,
+          mock.patch.object(
+              journeys_mod, "_wait_for_tool_data", autospec=True
+          ) as m_wait,
+          mock.patch.object(
+              journeys_mod, "assert_component_geometry", autospec=True
+          ) as m_geo,
+          mock.patch.object(
+              journeys_mod, "assert_healthy", autospec=True
+          ) as m_healthy,
+      ):
+        journeys_mod.test_user_journey_state_machine(
+            page,
+            "http://127.0.0.1:8791",
+            tmp,
+            open_tool,
+            browser_errors,
+            empty_scenario,
+        )
+      open_tool.assert_not_called()
+      self.assertEqual(
+          m_empty.call_args_list,
+          [
+              mock.call(page, "http://127.0.0.1:8791"),
+              mock.call(page, "http://127.0.0.1:8791", new_nav=False),
+          ],
+      )
+      m_nav.assert_called_once_with(
+          page,
+          "http://127.0.0.1:8791",
+          os.path.join(tmp, "tpu_training"),
+          "tpu_training",
+          "overview_page",
+      )
+      m_wait.assert_called_once_with(page, "overview_page")
+      resolved_nav_step = journey_step(
+          action=action_type.OPEN_NEW_NAV,
+          target="tpu_training/overview_page",
+          expected_selector="overview-page",
+          expected_url_substring="new_nav=true",
+      )
+      m_geo.assert_called_once_with(
+          page, "overview-page", f"step {resolved_nav_step}"
+      )
+      self.assertEqual(
+          m_healthy.call_args_list,
+          [
+              mock.call(
+                  page, context="initial load of resilience.empty_and_new_nav"
+              ),
+              mock.call(
+                  page,
+                  context=f"step 1/2 ({action_type.OPEN_EMPTY_SESSION} -> )",
+                  allowed_overflow_selectors=None,
+              ),
+              mock.call(
+                  page,
+                  context=(
+                      f"step 2/2 ({action_type.OPEN_NEW_NAV} ->"
+                      " tpu_training/overview_page)"
+                  ),
+                  allowed_overflow_selectors=None,
+              ),
+          ],
+      )
+      browser_errors.assert_clean.assert_called_once_with(
+          "Scenario resilience.empty_and_new_nav"
+      )
+
+  def test_journey_sxs_handles_empty_session_fixture(self) -> None:
+    """Verifies SxS runner mounts empty-session fixtures without skipping."""
+    conftest_mod, journeys_mod = self._load_isolated_user_journeys()
+    sxs_mod = self._load_isolated_ui_module("test_journey_sxs.py", conftest_mod)
+    empty_scenario = journeys_mod.JourneyScenario(
+        id="resilience.empty_shell",
+        fixture="empty-session",
+        initial_tool="overview_page",
+        steps=(),
+    )
+
+    fake_page = mock.MagicMock()
+    fake_context = mock.MagicMock()
+    fake_context.new_page.return_value = fake_page
+    fake_browser = mock.MagicMock()
+    fake_browser.new_context.return_value = fake_context
+    fake_capture = journey_capture.WaypointCapture(
+        name="00_overview_page",
+        png_bytes=b"",
+        html="<div>empty</div>",
+        requests=[],
+    )
+
+    with tempfile.TemporaryDirectory() as tmp:
+      with (
+          mock.patch.object(
+              sxs_mod, "open_empty_session", autospec=True
+          ) as m_empty,
+          mock.patch.object(
+              sxs_mod,
+              "capture_waypoint",
+              autospec=True,
+              return_value=fake_capture,
+          ) as m_capture,
+      ):
+        # pylint: disable=protected-access
+        captures = sxs_mod._walk_journey(
+            fake_browser,
+            "http://127.0.0.1:8791",
+            tmp,
+            empty_scenario,
+            ["00_overview_page"],
+        )
+        # pylint: enable=protected-access
+      m_empty.assert_called_once_with(fake_page, "http://127.0.0.1:8791")
+      fake_page.goto.assert_not_called()
+      self.assertEqual(captures, [fake_capture])
+      m_capture.assert_called_once()
+
+      collector: list[sxs_diff_engine.WaypointDiff] = []
+      with (
+          mock.patch.object(
+              sxs_mod,
+              "_walk_journey",
+              autospec=True,
+              return_value=[fake_capture],
+          ) as m_walk,
+          mock.patch.object(sxs_mod.pytest, "skip") as m_skip,
+      ):
+        sxs_mod.test_journey_capture_is_reproducible(
+            fake_browser,
+            "http://127.0.0.1:8791",
+            "http://127.0.0.1:8791",
+            tmp,
+            collector,
+            empty_scenario,
+        )
+      m_skip.assert_not_called()
+      self.assertEqual(
+          m_walk.call_args_list,
+          [
+              mock.call(
+                  fake_browser,
+                  "http://127.0.0.1:8791",
+                  tmp,
+                  empty_scenario,
+                  ["00_overview_page"],
+                  assert_browser_clean=True,
+                  artifact_label="baseline",
+              ),
+              mock.call(
+                  fake_browser,
+                  "http://127.0.0.1:8791",
+                  tmp,
+                  empty_scenario,
+                  ["00_overview_page"],
+                  assert_browser_clean=True,
+                  artifact_label="candidate",
+              ),
+          ],
+      )
+      self.assertEqual(len(collector), 1)
+      self.assertEqual(collector[0].verdict, "SAME")
+
+      missing_scenario = journeys_mod.JourneyScenario(
+          id="missing.fixture",
+          fixture="missing-run",
+          initial_tool="overview_page",
+          steps=(),
+      )
+      with (
+          mock.patch.object(
+              sxs_mod,
+              "make_run_resolver",
+              autospec=True,
+              return_value=lambda name: name,
+          ),
+          mock.patch.object(
+              sxs_mod.pytest, "skip", side_effect=RuntimeError("skipped")
+          ) as m_skip_missing,
+      ):
+        with self.assertRaisesRegex(RuntimeError, "skipped"):
+          sxs_mod.test_journey_capture_is_reproducible(
+              fake_browser,
+              "http://127.0.0.1:8791",
+              "http://127.0.0.1:8791",
+              tmp,
+              [],
+              missing_scenario,
+          )
+      m_skip_missing.assert_called_once()
+
+  def test_diagnostic_journeys_includes_empty_session_shell(self) -> None:
+    """Verifies empty-session SxS journey loads and resolves cleanly."""
+    _, journeys_mod = self._load_isolated_user_journeys()
+    by_id = {s.id: s for s in journeys_mod.JOURNEY_SCENARIOS}
+    self.assertIn("resilience.empty_session_shell", by_id)
+
+    scenario = by_id["resilience.empty_session_shell"]
+    self.assertEqual(scenario.fixture, "empty-session")
+    self.assertEqual(scenario.initial_tool, "overview_page")
+    self.assertEqual(scenario.steps, ())
+    self.assertEqual(
+        sxs_diff_engine.waypoint_names(scenario), ["00_overview_page"]
+    )
+
+    with tempfile.TemporaryDirectory() as tmp:
+      resolved = sxs_diff_engine.resolve_scenario_runs(
+          scenario, sxs_diff_engine.make_run_resolver(tmp), logdir=tmp
+      )
+    self.assertEqual(resolved.fixture, "empty-session")
+    self.assertEqual(resolved.initial_tool, "overview_page")
+    self.assertEqual(resolved.steps, ())
+
+  def test_empty_session_sxs_masks_distinct_temp_paths_with_zero_diffs(
+      self,
+  ) -> None:
+    """Verifies distinct temporary empty-logdir paths produce 0 SxS diffs."""
+    self.assertIn("sidenav .session-path", journey_capture.MASK_SELECTORS)
+    self.assertIn(".version-label", journey_capture.MASK_SELECTORS)
+
+    def _make_png(
+        width: int,
+        height: int,
+        bg_rgba: tuple[int, int, int, int],
+        *,
+        patch_box: tuple[int, int, int, int] | None = None,
+        patch_rgba: tuple[int, int, int, int] = (10, 20, 30, 255),
+    ) -> bytes:
+      def _chunk(tag: bytes, data: bytes) -> bytes:
+        return (
+            struct.pack(">I", len(data))
+            + tag
+            + data
+            + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
+        )
+
+      ihdr = struct.pack(">IIBBBBB", width, height, 8, 6, 0, 0, 0)
+      rows: list[bytes] = []
+      for y in range(height):
+        row = bytearray([0])
+        for x in range(width):
+          in_patch = (
+              patch_box is not None
+              and patch_box[0] <= x < patch_box[2]
+              and patch_box[1] <= y < patch_box[3]
+          )
+          row.extend(patch_rgba if in_patch else bg_rgba)
+        rows.append(bytes(row))
+      return (
+          b"\x89PNG\r\n\x1a\n"
+          + _chunk(b"IHDR", ihdr)
+          + _chunk(b"IDAT", zlib.compress(b"".join(rows)))
+          + _chunk(b"IEND", b"")
+      )
+
+    class _FakeEmptySessionPage:
+      """Minimal Page double capturing NetworkRecorder and HTML sanitization."""
+
+      def __init__(self, origin: str, session_dir: str) -> None:
+        self._origin = origin
+        self._session_dir = session_dir
+        self._handlers: dict[str, list[Callable[[Any], None]]] = {}
+        self.mask_selectors_seen: list[str] | None = None
+
+      def on(self, event: str, handler: Callable[[Any], None]) -> None:
+        self._handlers.setdefault(event, []).append(handler)
+
+      def emit_response(self, path_and_query: str, status: int = 200) -> None:
+        url = f"{self._origin}{path_and_query}"
+        resp = types.SimpleNamespace(
+            request=types.SimpleNamespace(method="GET", url=url),
+            url=url,
+            status=status,
+        )
+        for handler in self._handlers.get("response", []):
+          handler(resp)
+
+      def evaluate(self, script: str, arg: Any = None) -> str:
+        del script
+        if isinstance(arg, list):
+          self.mask_selectors_seen = list(arg)
+        encoded = urllib.parse.quote(self._session_dir, safe="")
+        return (
+            f'<html><body><app data-origin="{self._origin}"'
+            f' data-url="{self._origin}/?session_path={encoded}&run=empty">'
+            "<empty-page><h3>No profile data was found.</h3>"
+            "<capture-profile><button>CAPTURE PROFILE</button>"
+            "</capture-profile></empty-page></app></body></html>"
+        )
+
+    def _capture_side(
+        origin: str, session_dir: str, png_bytes: bytes
+    ) -> tuple[journey_capture.WaypointCapture, _FakeEmptySessionPage]:
+      page = _FakeEmptySessionPage(origin, session_dir)
+      recorder = journey_capture.NetworkRecorder(page)
+      encoded = urllib.parse.quote(session_dir, safe="")
+      page.emit_response(f"/data/plugin/profile/runs?session_path={encoded}")
+      page.emit_response("/data/plugin/profile/config")
+      # pylint: disable=protected-access
+      html = journey_capture._normalized_html(page)
+      # pylint: enable=protected-access
+      return (
+          journey_capture.WaypointCapture(
+              name="00_overview_page",
+              png_bytes=png_bytes,
+              html=html,
+              requests=recorder.drain(),
+          ),
+          page,
+      )
+
+    img_bytes = _make_png(8, 8, (255, 255, 255, 255))
+    baseline, base_page = _capture_side(
+        "http://127.0.0.1:18791",
+        "/tmp/xprof_empty_session_baseline_1111",
+        img_bytes,
+    )
+    candidate, cand_page = _capture_side(
+        "http://127.0.0.1:28791",
+        "/tmp/xprof_empty_session_candidate_2222",
+        img_bytes,
+    )
+
+    self.assertEqual(
+        base_page.mask_selectors_seen, list(journey_capture.MASK_SELECTORS)
+    )
+    self.assertEqual(
+        cand_page.mask_selectors_seen, list(journey_capture.MASK_SELECTORS)
+    )
+    self.assertNotIn("baseline_1111", baseline.html)
+    self.assertNotIn("candidate_2222", candidate.html)
+    self.assertIn("session_path=<masked>", baseline.html)
+    self.assertEqual(
+        baseline.requests,
+        [
+            {
+                "method": "GET",
+                "url": "/data/plugin/profile/runs?session_path=<masked>",
+                "status": 200,
+            },
+            {
+                "method": "GET",
+                "url": "/data/plugin/profile/config",
+                "status": 200,
+            },
+        ],
+    )
+    self.assertEqual(baseline.requests, candidate.requests)
+
+    engine = sxs_diff_engine.SxsDiffEngine(approved_manifest_path="")
+    diff = engine.evaluate_waypoint(
+        journey_name="resilience.empty_session_shell",
+        waypoint_name=baseline.name,
+        img_a=baseline.png_bytes,
+        img_b=candidate.png_bytes,
+        html_a=baseline.html,
+        html_b=candidate.html,
+        requests_a=baseline.requests,
+        requests_b=candidate.requests,
+        mask_boxes_a=baseline.mask_boxes,
+        mask_boxes_b=candidate.mask_boxes,
+    )
+    self.assertEqual(diff.verdict, "SAME")
+    self.assertEqual(diff.visual.diff_pixels, 0)
+    self.assertIsNone(diff.visual.decode_error)
+    self.assertIsNone(diff.visual.mask_error)
+    self.assertFalse(diff.dom.has_changes)
+    self.assertFalse(diff.network.has_changes)
+
+    # Confirm a localized pixel delta is flagged when unmasked and excluded when
+    # covered by a mask box (within SxsDiffEngine's <=50% mask-area limit).
+    patch_box = (0, 0, 2, 2)
+    patched_img_bytes = _make_png(
+        8, 8, (255, 255, 255, 255), patch_box=patch_box
+    )
+    unmasked_diff = engine.evaluate_waypoint(
+        journey_name="resilience.empty_session_shell",
+        waypoint_name=baseline.name,
+        img_a=img_bytes,
+        img_b=patched_img_bytes,
+        html_a=baseline.html,
+        html_b=candidate.html,
+        requests_a=baseline.requests,
+        requests_b=candidate.requests,
+    )
+    self.assertEqual(unmasked_diff.verdict, "CHANGED")
+    self.assertEqual(unmasked_diff.visual.diff_pixels, 4)
+
+    masked_diff = engine.evaluate_waypoint(
+        journey_name="resilience.empty_session_shell",
+        waypoint_name=baseline.name,
+        img_a=img_bytes,
+        img_b=patched_img_bytes,
+        html_a=baseline.html,
+        html_b=candidate.html,
+        requests_a=baseline.requests,
+        requests_b=candidate.requests,
+        mask_boxes_a=(patch_box,),
+        mask_boxes_b=(patch_box,),
+    )
+    self.assertEqual(masked_diff.verdict, "SAME")
+    self.assertEqual(masked_diff.visual.diff_pixels, 0)
+    self.assertIsNone(masked_diff.visual.mask_error)
 
 
 if __name__ == "__main__":

@@ -1610,6 +1610,182 @@ class SxsDiffEngineTest(unittest.TestCase):
         "02_goto_v6e-4-training/overview_page",
     )
 
+  def test_empty_session_fixture_and_query_param_resolution(self):
+    """Verifies empty-session fixtures bypass run errors and keep queries."""
+
+    @dataclasses.dataclass(frozen=True)
+    class _Step:
+      action: str
+      target: str
+      expected_selector: str
+
+    @dataclasses.dataclass(frozen=True)
+    class _Scenario:
+      id: str
+      fixture: str
+      initial_tool: str
+      steps: tuple[_Step, ...]
+
+    for alias in ("empty-session", "empty_session", " EMPTY-SESSION "):
+      self.assertTrue(sxs_diff_engine.is_empty_session_fixture(alias))
+    for non_alias in (
+        "",
+        " ",
+        "empty",
+        " EMPTY ",
+        "tpu-training",
+        "empty-memory",
+        "multi-host",
+    ):
+      self.assertFalse(sxs_diff_engine.is_empty_session_fixture(non_alias))
+
+    self.assertEqual(
+        sxs_diff_engine.split_goto_target(
+            "tpu-training/overview_page?host=worker-0"
+        ),
+        ("tpu-training", "overview_page", "host=worker-0"),
+    )
+    self.assertEqual(
+        sxs_diff_engine.split_goto_target("empty-session/overview_page"),
+        ("empty-session", "overview_page", ""),
+    )
+    self.assertEqual(
+        sxs_diff_engine.split_goto_target("empty-session?new_nav=true"),
+        ("empty-session", None, "new_nav=true"),
+    )
+    self.assertEqual(
+        sxs_diff_engine.split_goto_target("tpu-training/"),
+        ("tpu-training", "", ""),
+    )
+    self.assertEqual(
+        sxs_diff_engine.split_goto_target("tpu-training"),
+        ("tpu-training", None, ""),
+    )
+
+    with tempfile.TemporaryDirectory() as tmp:
+      single_root = pathlib.Path(tmp) / "single"
+      single_run = single_root / "plugins" / "profile" / "tpu_training"
+      single_run.mkdir(parents=True)
+      (single_run / "worker-0.xplane.pb").write_bytes(b"")
+      single_resolver = sxs_diff_engine.make_run_resolver(str(single_root))
+      # Single-run fallback must not rewrite empty-session onto tpu_training.
+      self.assertEqual(single_resolver("empty-session"), "empty-session")
+      self.assertEqual(single_resolver("empty_session"), "empty_session")
+
+      multi_root = pathlib.Path(tmp) / "multi"
+      for run in ("tpu_training", "gpu_profile", "empty"):
+        (multi_root / "plugins" / "profile" / run).mkdir(parents=True)
+      multi_resolver = sxs_diff_engine.make_run_resolver(str(multi_root))
+      self.assertEqual(multi_resolver("empty-session"), "empty-session")
+      # A real run directory named "empty" must stay reachable, while blank
+      # fixtures fail rather than turning into an empty-session sentinel.
+      self.assertEqual(multi_resolver("empty"), "empty")
+      with self.assertRaisesRegex(FileNotFoundError, "Run ''"):
+        multi_resolver("")
+      with self.assertRaisesRegex(FileNotFoundError, "missing_run"):
+        multi_resolver("missing_run")
+
+      empty_root = pathlib.Path(tmp) / "empty_logdir"
+      empty_root.mkdir()
+      empty_resolver = sxs_diff_engine.make_run_resolver(str(empty_root))
+      self.assertEqual(empty_resolver("empty-session"), "empty-session")
+      for missing in ("", "empty", "tpu-training"):
+        with self.assertRaises(FileNotFoundError):
+          empty_resolver(missing)
+
+      missing_root = pathlib.Path(tmp) / "does_not_exist"
+      missing_resolver = sxs_diff_engine.make_run_resolver(str(missing_root))
+      self.assertEqual(missing_resolver("empty-session"), "empty-session")
+      with self.assertRaisesRegex(FileNotFoundError, "tpu-training"):
+        missing_resolver("tpu-training")
+
+      empty_scenario = _Scenario(
+          id="empty.shell",
+          fixture="empty-session",
+          initial_tool="overview_page",
+          steps=(
+              _Step(
+                  action="open_new_nav",
+                  target="tpu-training/overview_page?host=worker-0",
+                  expected_selector="overview-page",
+              ),
+              _Step(
+                  action="goto",
+                  target="tpu-training/hlo_stats?new_nav=true",
+                  expected_selector="hlo-stats",
+              ),
+              _Step(
+                  action="goto",
+                  target="empty-session/overview_page?new_nav=true",
+                  expected_selector="empty-page",
+              ),
+              _Step(
+                  action="open_empty_session",
+                  target="",
+                  expected_selector="empty-page",
+              ),
+              _Step(
+                  action="select_host",
+                  target="declared-host",
+                  expected_selector="empty-page",
+              ),
+          ),
+      )
+      resolved = sxs_diff_engine.resolve_scenario_runs(
+          empty_scenario, single_resolver, logdir=str(single_root)
+      )
+      self.assertEqual(resolved.fixture, "empty-session")
+      self.assertEqual(
+          resolved.steps[0].target, "tpu_training/overview_page?host=worker-0"
+      )
+      self.assertEqual(
+          resolved.steps[1].target, "tpu_training/hlo_stats?new_nav=true"
+      )
+      self.assertEqual(
+          resolved.steps[2].target, "empty-session/overview_page?new_nav=true"
+      )
+      self.assertEqual(resolved.steps[3].target, "")
+      self.assertEqual(resolved.steps[4].target, "declared-host")
+
+  def test_waypoint_names_omits_trailing_underscore_for_empty_target(self):
+    """Verifies steps with empty targets omit a trailing underscore."""
+
+    class _Action(enum.Enum):
+      OPEN_EMPTY_SESSION = "open_empty_session"
+      TOGGLE_NEW_NAV_DRAWER = "toggle_new_nav_drawer"
+
+    @dataclasses.dataclass(frozen=True)
+    class _Step:
+      action: _Action
+      target: str
+
+    @dataclasses.dataclass(frozen=True)
+    class _Scenario:
+      id: str
+      fixture: str
+      initial_tool: str
+      steps: tuple[_Step, ...]
+
+    scenario = _Scenario(
+        id="nav_and_empty",
+        fixture="empty-session",
+        initial_tool="overview_page",
+        steps=(
+            _Step(action=_Action.OPEN_EMPTY_SESSION, target=""),
+            _Step(action=_Action.TOGGLE_NEW_NAV_DRAWER, target="collapsed"),
+            _Step(action=_Action.TOGGLE_NEW_NAV_DRAWER, target=""),
+        ),
+    )
+    self.assertEqual(
+        sxs_diff_engine.waypoint_names(scenario),
+        [
+            "00_overview_page",
+            "01_open_empty_session",
+            "02_toggle_new_nav_drawer_collapsed",
+            "03_toggle_new_nav_drawer",
+        ],
+    )
+
   def test_sanitize_dom_drops_external_scripts_but_keeps_app_bundles(self):
     """External loader scripts are timing noise; app bundles are not."""
     engine = SxsDiffEngine(approved_manifest_path="")

@@ -237,6 +237,7 @@ pytype_strict_library(
         "//plugin/xprof/xparity:numerical_generator",
         "//plugin/xprof/xparity:sqnr",
         "//plugin/xprof/xparity:sqnr_stats",
+        "//plugin/xprof/xparity:sqnr_stats_jax",
         "@absl_py//absl/flags",
         "@pypi//absl_py",
     ],
@@ -258,6 +259,7 @@ pytype_strict_contrib_test(
         ":sqnr_head_to_head_heldout",
         ":sqnr_head_to_head_lib",
         "//plugin/xprof/xparity:sqnr",
+        "//plugin/xprof/xparity:sqnr_stats",
         "@absl_py//absl/testing:absltest",
         "@absl_py//absl/testing:parameterized",
     ],
@@ -319,6 +321,19 @@ pytype_strict_contrib_test(
         "@absl_py//absl/testing:absltest",
         "@absl_py//absl/testing:flagsaver",
         "@pypi//absl_py",
+    ],
+)
+
+pytype_strict_contrib_test(
+    name = "sqnr_stats_jax_test",
+    srcs = ["sqnr_stats_jax_test.py"],
+    shard_count = 4,
+    deps = [
+        "//plugin/xprof/xparity:sqnr",
+        "//plugin/xprof/xparity:sqnr_stats",
+        "//plugin/xprof/xparity:sqnr_stats_jax",
+        "@absl_py//absl/testing:absltest",
+        "@absl_py//absl/testing:parameterized",
     ],
 )
 

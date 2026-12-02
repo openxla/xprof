@@ -104,13 +104,18 @@ def _gate(
 
 class ModuleTest(absltest.TestCase):
 
-  def test_imports_only_stdlib_numpy_and_ml_dtypes(self):
+  def test_imports_only_stdlib_numpy_ml_dtypes_and_sqnr_stats(self):
     imported = set()
+    package_imports = set()
     for node in ast.walk(ast.parse(inspect.getsource(sqnr))):
       if isinstance(node, ast.Import):
         imported.update(a.name.split(".")[0] for a in node.names)
       elif isinstance(node, ast.ImportFrom):
-        imported.add((node.module or "").split(".")[0])
+        module = node.module or ""
+        if module.endswith(".xparity"):
+          package_imports.update(a.name for a in node.names)
+        else:
+          imported.add(module.split(".")[0])
     self.assertLessEqual(
         imported,
         {
@@ -119,12 +124,14 @@ class ModuleTest(absltest.TestCase):
             "itertools",
             "math",
             "statistics",
+            "sys",
             "types",
             "typing",
             "ml_dtypes",
             "numpy",
         },
     )
+    self.assertEqual(package_imports, {"sqnr_stats"})
 
   def test_block_scaled_formats_is_read_only(self):
     self.assertEqual(sqnr.BLOCK_SCALED_FORMATS["mxfp4"], ("float4_e2m1fn", 32))
@@ -1860,6 +1867,172 @@ class SixGateV1CheatTest(parameterized.TestCase):
     for name, cand, ref, inps, expected in cases:
       rep = _gate(cand, ref, min_sqnr_db=44.0, inputs=inps)
       self.assertEqual(rep.passed, expected, msg=f"{name} {rep}")
+
+
+def _scaled(cand: Any, ref: Any, **overrides: Any) -> sqnr.SqnrLeafReport:
+  """Runs the six_gate_v1_scaled preset on one single-shard leaf."""
+  return sqnr.audit_leaf(
+      [(np.asarray(ref), np.asarray(cand))],
+      config=sqnr.SqnrConfig.six_gate_v1_scaled(**overrides),
+  )
+
+
+def _block_reason(rep: sqnr.SqnrLeafReport) -> str:
+  """Returns the min_block_sqnr_db reason of a report."""
+  reasons = [r for r in rep.failed_reasons if "min_block_sqnr_db" in r]
+  assert len(reasons) == 1, rep.failed_reasons
+  return reasons[0]
+
+
+def _one_noisy_block(n: int, block_db: float) -> tuple[np.ndarray, np.ndarray]:
+  """A 1-D float64 leaf of n elements with error only in elements 64:96.
+
+  Args:
+    n: Elements. With n <= 32, the error covers the whole leaf.
+    block_db: SQNR of the noisy block.
+
+  Returns:
+    (reference, candidate).
+  """
+  ref = np.random.default_rng(n).standard_normal(n)
+  cand = ref.copy()
+  sl = slice(0, n) if n <= 32 else slice(64, 96)
+  cand[sl] *= 1.0 + 10.0 ** (-block_db / 20.0)
+  return ref, cand
+
+
+class SixGateV1ScaledTest(parameterized.TestCase):
+  """The size-scaled preset and the config fields it sets."""
+
+  def test_preset_constants(self):
+    cfg = sqnr.SqnrConfig.six_gate_v1_scaled()
+    self.assertEqual(cfg.min_sqnr_db, 44.0)
+    self.assertEqual(cfg.gate_math, sqnr.GATE_MATH_SIX_GATE_V1)
+    self.assertEqual(cfg.block_margin_slope_db, 2.0)
+    self.assertEqual(cfg.block_margin_cap_db, 6.0)
+    self.assertIs(cfg.ulp_tie_slack, True)
+    self.assertIs(cfg.integer_lsb_slack, False)
+    self.assertEqual(cfg.block_size, sqnr.DEFAULT_BLOCK_SIZE)
+    self.assertEqual(
+        sqnr.SqnrConfig.six_gate_v1_scaled(min_sqnr_db=50.0).min_sqnr_db, 50.0
+    )
+
+  @parameterized.named_parameters(
+      ("derived", sqnr.SqnrConfig()),
+      ("six_gate_v1", sqnr.SqnrConfig.six_gate_v1()),
+  )
+  def test_other_presets_keep_the_fixed_block_check(self, cfg):
+    self.assertEqual(
+        (
+            cfg.block_margin_slope_db,
+            cfg.block_margin_cap_db,
+            cfg.ulp_tie_slack,
+            cfg.integer_lsb_slack,
+        ),
+        (0.0, 0.0, False, False),
+    )
+
+  @parameterized.product(
+      field=("block_margin_slope_db", "block_margin_cap_db"),
+      bad=(-1.0, float("nan"), float("inf"), True, "x", None),
+  )
+  def test_rejects_bad_block_margin_term(self, field, bad):
+    with self.assertRaisesRegex(ValueError, field):
+      sqnr.SqnrConfig(**{field: bad})
+
+  @parameterized.product(
+      field=("ulp_tie_slack", "integer_lsb_slack"), bad=(1, "true", None)
+  )
+  def test_rejects_non_bool_slack(self, field, bad):
+    with self.assertRaisesRegex(ValueError, field):
+      sqnr.SqnrConfig(**{field: bad})
+
+  @parameterized.named_parameters(
+      # Floor = 44 - 6 - min(6, 2 log10(max(n / 32, 1))).
+      ("one_block", 32, "38.00"),
+      ("ten_blocks", 320, "36.00"),
+      ("hundred_blocks", 3200, "34.00"),
+      ("thousand_blocks", 32000, "32.00"),
+      ("capped", 320000, "32.00"),
+  )
+  def test_block_floor_follows_leaf_size(self, n, floor):
+    ref, cand = _one_noisy_block(n, 20.0)
+    self.assertEndsWith(_block_reason(_scaled(cand, ref)), f"< {floor}")
+
+  def test_large_leaf_passes_a_block_that_fails_at_a_fixed_margin(self):
+    ref, cand = _one_noisy_block(32000, 35.0)
+    rep = _scaled(cand, ref)
+    self.assertTrue(rep.passed, rep.failed_reasons)
+    self.assertAlmostEqual(_nn(rep.min_block_sqnr_db), 35.0, places=3)
+    self.assertEndsWith(
+        _block_reason(_gate(cand, ref, min_sqnr_db=44.0)), "< 38.00"
+    )
+    small_ref, small_cand = _one_noisy_block(320, 35.0)
+    self.assertEndsWith(
+        _block_reason(_scaled(small_cand, small_ref)), "< 36.00"
+    )
+
+  def _fp16_leaf(self, ulps: int) -> tuple[np.ndarray, np.ndarray]:
+    """A float16 leaf of ones whose row 3 is `ulps` ULP too high."""
+    ref = np.ones((64, 64), np.float16)
+    ref[:, ::2] = np.float16(1.5)
+    cand = ref.copy()
+    cand[3] += np.float16(ulps * 2.0**-10)
+    return ref, cand
+
+  def test_ulp_slack_passes_one_ulp_and_fails_two(self):
+    # float16 eps is 2**-10: the one-ULP SQNR is 60.21 dB. The block floor
+    # at 75 dB is 75 - 10.21 = 64.79 dB, above it, so the slack applies.
+    ref, cand = self._fp16_leaf(1)
+    rep = _scaled(cand, ref, min_sqnr_db=75.0)
+    self.assertTrue(rep.passed, rep.failed_reasons)
+    self.assertLess(_nn(rep.min_block_sqnr_db), 64.79)
+    no_slack = _scaled(cand, ref, min_sqnr_db=75.0, ulp_tie_slack=False)
+    self.assertEndsWith(_block_reason(no_slack), "< 64.79")
+    ref2, cand2 = self._fp16_leaf(2)
+    self.assertEndsWith(
+        _block_reason(_scaled(cand2, ref2, min_sqnr_db=75.0)), "< 64.79"
+    )
+
+  def test_ulp_slack_needs_a_narrow_format_above_the_ulp_floor(self):
+    ref, cand = self._fp16_leaf(1)
+    # A floor of 70 dB gives a block floor of 59.79 dB, below the one-ULP
+    # SQNR: no slack, but the raw block SQNR passes.
+    self.assertTrue(_scaled(cand, ref, min_sqnr_db=70.0).passed)
+    # float32 has 23 mantissa bits, so the slack is off. The block floor of
+    # 155 - 10.21 dB is above the 140.6 dB raw SQNR of the changed row.
+    ref32, cand32 = ref.astype(np.float32), ref.astype(np.float32)
+    cand32[3] = np.nextafter(cand32[3], np.float32(2.0))
+    rep = _scaled(cand32, ref32, min_sqnr_db=155.0)
+    self.assertEndsWith(_block_reason(rep), "< 144.79")
+
+  def _int_leaf(
+      self, flips: int, grid: bool = True
+  ) -> tuple[np.ndarray, np.ndarray]:
+    """Integer values 11..16 with `flips` +1 errors in row 3."""
+    rng = np.random.default_rng(5)
+    ref = rng.integers(11, 17, size=(64, 64)).astype(np.float32)
+    if not grid:
+      ref[60, 60] += np.float32(0.5)
+    cand = ref.copy()
+    cand[3, :flips] += np.float32(1.0)
+    return ref, cand
+
+  def test_lsb_slack_on_an_integer_grid(self):
+    ref, cand = self._int_leaf(4)
+    self.assertFalse(_scaled(cand, ref).passed)
+    self.assertEndsWith(_block_reason(_scaled(cand, ref)), "< 33.79")
+    rep = _scaled(cand, ref, integer_lsb_slack=True)
+    self.assertTrue(rep.passed, rep.failed_reasons)
+
+  def test_lsb_slack_skips_blocks_with_many_changes_and_non_integers(self):
+    # 8 changed elements is max(4, 32 / 4): the block keeps its raw error.
+    ref, cand = self._int_leaf(8)
+    rep = _scaled(cand, ref, integer_lsb_slack=True)
+    self.assertEndsWith(_block_reason(rep), "< 33.79")
+    ref_f, cand_f = self._int_leaf(4, grid=False)
+    rep_f = _scaled(cand_f, ref_f, integer_lsb_slack=True)
+    self.assertEndsWith(_block_reason(rep_f), "< 33.79")
 
 
 if __name__ == "__main__":

@@ -26,11 +26,27 @@ reference. This is a trade between false failures and false passes:
     bug, would pass. The cost is a failure for a good candidate whose
     reference is lossy: fix the reference or lower the floor.
 
-This module imports only the standard library, NumPy and ml_dtypes, and no
-other xparity module, so standalone benchmark harnesses can carry its source
-inline. Every array access goes through a `read(x, slices)` callback, and the
-strict path holds at most one tile of a leaf as float64 at a time. Callers can
-thus keep large leaves on a device and copy one tile at a time.
+This module imports only the standard library, NumPy, ml_dtypes and the
+xparity `sqnr_stats` module, which holds the per-tile reductions and imports
+only the same three. So standalone benchmark harnesses can carry the source of
+both modules inline: where the package cannot be imported, `sqnr` uses the
+module that the harness loaded first as `xparity_sqnr_stats` (see
+`INLINE_STATS_MODULE`). Every array access goes through a `read(x, slices)`
+callback, and the strict path holds at most one tile of a leaf as float64 at a
+time. Callers can thus keep large leaves on a device and copy one tile at a
+time.
+
+`audit_leaf` also takes JAX arrays directly, sharded or not. The fixed-shape
+passes then run on the device of each shard through a backend module
+(`sqnr_stats_jax`), which `sqnr` loads only when the arrays are JAX arrays.
+Importing this module imports no array framework. Known limits of the device
+path: on TPU, 64-bit floats and integers wider than 16 bits are read to the
+host, and so are the 6-bit float formats on every platform. On TPU, the device
+kernels count bfloat16 subnormal values as zero. This can cause a false fail or
+a false pass on a leaf where subnormal values carry much of the signal or the
+error, for example a zero reference with subnormal candidate values. The
+derived checks whose work depends on the values also read each tile to the host
+(see `sqnr_stats_jax`).
 
 Public API:
   audit_leaf: Audits one output leaf (one or more shards) and runs the checks.
@@ -53,11 +69,34 @@ import dataclasses
 import itertools
 import math
 import statistics
+import sys
 import types
 from typing import Any
 
 import ml_dtypes
 import numpy as np
+
+# Module name under which a harness that carries this source inline loads the
+# `sqnr_stats` source before this module.
+INLINE_STATS_MODULE = "xparity_sqnr_stats"
+
+if not __package__ and INLINE_STATS_MODULE in sys.modules:
+  # Loaded from source by a harness: use the sqnr_stats source it loaded, also
+  # where an installed xparity package could be imported, so that the two
+  # sources always come from the same version.
+  sqnr_stats = sys.modules[INLINE_STATS_MODULE]
+else:
+  try:
+    # pylint: disable=g-import-not-at-top
+    from xprof.xparity import sqnr_stats
+  except ImportError:
+    if INLINE_STATS_MODULE not in sys.modules:
+      raise ImportError(
+          "sqnr needs sqnr_stats. Where the xparity package cannot be"
+          " imported, load the sqnr_stats source as module"
+          f" {INLINE_STATS_MODULE!r} before the sqnr source."
+      ) from None
+    sqnr_stats = sys.modules[INLINE_STATS_MODULE]
 
 AUTO = "auto"
 # Fixed floor when no format is known (and of six_gate_v1). One round-to-
@@ -88,6 +127,13 @@ DEFAULT_AUTO_MARGIN_DB = 6.0
 # With an oracle, the candidate can trail the reference by 3 dB: twice the
 # noise power, that is one more rounding as large as the reference error.
 DEFAULT_ORACLE_DELTA_DB = -3.0
+# Constants of the size-scaled six_gate_v1 preset (`six_gate_v1_scaled`). The
+# floor is 1 dB below DEFAULT_MIN_SQNR_DB. The block margin grows by 2 dB per
+# decade of blocks in the leaf, by at most 6 dB, because the lowest of many
+# honest block SQNRs is further below the mean.
+_SCALED_MIN_SQNR_DB = 44.0
+_SCALED_BLOCK_MARGIN_SLOPE_DB = 2.0
+_SCALED_BLOCK_MARGIN_CAP_DB = 6.0
 
 GATE_MATH_DERIVED = "derived"
 GATE_MATH_SIX_GATE_V1 = "six_gate_v1"
@@ -361,6 +407,22 @@ class SqnrConfig:
     auto_margin_db: Margin below the expected SQNR for AUTO.
     oracle_delta_db: Fail when oracle_delta_db is below this value.
     gate_math: GATE_MATH_DERIVED or GATE_MATH_SIX_GATE_V1.
+    block_margin_slope_db: GATE_MATH_SIX_GATE_V1 only. The block floor is
+      threshold_db - 6 dB - min(block_margin_cap_db, block_margin_slope_db *
+      log10(max(n / block_size, 1))) for a leaf of n elements. 0 keeps the fixed
+      6 dB margin. Finite and >= 0.
+    block_margin_cap_db: GATE_MATH_SIX_GATE_V1 only. Most dB that the size term
+      adds to the block margin. Finite and >= 0.
+    ulp_tie_slack: GATE_MATH_SIX_GATE_V1 only. True takes 1.0001 candidate ULP
+      at min(|reference|, |candidate|) off each element error before the block
+      check, when the candidate format has at most 10 mantissa bits and the
+      block floor is above the one-ULP SQNR, -20 log10(eps). The raw block SQNR
+      must then still reach the one-ULP SQNR.
+    integer_lsb_slack: GATE_MATH_SIX_GATE_V1 only. True takes 1.0001 units off
+      each element error before the block check when the leaf is real and every
+      finite reference and candidate value is an integer. A block with at least
+      max(4, block_size / 4) changed elements keeps its raw error. Use it only
+      where an absolute error of 1 is allowed.
   """
 
   min_sqnr_db: float | str = AUTO
@@ -370,6 +432,10 @@ class SqnrConfig:
   auto_margin_db: float = DEFAULT_AUTO_MARGIN_DB
   oracle_delta_db: float = DEFAULT_ORACLE_DELTA_DB
   gate_math: str = GATE_MATH_DERIVED
+  block_margin_slope_db: float = 0.0
+  block_margin_cap_db: float = 0.0
+  ulp_tie_slack: bool = False
+  integer_lsb_slack: bool = False
 
   def __post_init__(self):
     th = self.min_sqnr_db
@@ -411,12 +477,52 @@ class SqnrConfig:
       raise ValueError(
           f"gate_math={self.gate_math!r} not in {sorted(_GATE_MATHS)}."
       )
+    for name in ("block_margin_slope_db", "block_margin_cap_db"):
+      val = getattr(self, name)
+      try:
+        val_f = float(val)
+      except (TypeError, ValueError) as e:
+        raise ValueError(f"{name}={val!r} must be a finite float >= 0.") from e
+      if isinstance(val, bool) or not math.isfinite(val_f) or val_f < 0.0:
+        raise ValueError(f"{name}={val!r} must be a finite float >= 0.")
+    for name in ("ulp_tie_slack", "integer_lsb_slack"):
+      if not isinstance(getattr(self, name), bool):
+        raise ValueError(f"{name}={getattr(self, name)!r} must be a bool.")
 
   @classmethod
   def six_gate_v1(cls, **overrides: Any) -> "SqnrConfig":
     """Returns the fixed-constant six-check preset (45 dB, 6 dB margins)."""
     kwargs: dict[str, Any] = dict(
         min_sqnr_db=DEFAULT_MIN_SQNR_DB, gate_math=GATE_MATH_SIX_GATE_V1
+    )
+    kwargs.update(overrides)
+    return cls(**kwargs)
+
+  @classmethod
+  def six_gate_v1_scaled(cls, **overrides: Any) -> "SqnrConfig":
+    """Returns six_gate_v1 with a size-scaled block margin and ULP slack.
+
+    The constants that differ from `six_gate_v1`:
+      - min_sqnr_db: 44 dB.
+      - Block margin: 6 + min(6, 2 log10(max(n / block_size, 1))) dB for a
+        leaf of n elements. That is 6 dB up to one block, 10 dB at 3200
+        elements and 12 dB from 32000 elements on (block_size 32).
+      - ulp_tie_slack: True.
+    integer_lsb_slack stays False. Set it to True only where an absolute error
+    of 1 is allowed. Every other constant is the six_gate_v1 constant.
+
+    Args:
+      **overrides: Fields that replace the preset values.
+
+    Returns:
+      The config.
+    """
+    kwargs: dict[str, Any] = dict(
+        min_sqnr_db=_SCALED_MIN_SQNR_DB,
+        gate_math=GATE_MATH_SIX_GATE_V1,
+        block_margin_slope_db=_SCALED_BLOCK_MARGIN_SLOPE_DB,
+        block_margin_cap_db=_SCALED_BLOCK_MARGIN_CAP_DB,
+        ulp_tie_slack=True,
     )
     kwargs.update(overrides)
     return cls(**kwargs)
@@ -535,6 +641,22 @@ class SqnrLeafReport:
 def default_read(x: Any, sl: tuple[slice, ...]) -> np.ndarray:
   """Returns x[sl] as a host NumPy array."""
   return np.asarray(x[sl] if sl else x)
+
+
+def _device_backend(arrays: Iterable[Any]) -> Any:
+  """Returns the device backend module for the arrays of a leaf, or None.
+
+  The backend follows the array types (`sqnr_stats.leaf_backend`), and this
+  imports no framework. None means the NumPy path: host arrays, or device
+  arrays whose backend module is not available. `default_read` reads those.
+
+  Args:
+    arrays: The reference, candidate, input view and oracle arrays.
+  """
+  name = sqnr_stats.leaf_backend(arrays)
+  if name == sqnr_stats.BACKEND_NUMPY:
+    return None
+  return sqnr_stats.load_backend(name)
 
 
 def _precision_bits(dtype_name: str) -> int | None:
@@ -804,6 +926,20 @@ def _db(num: float, den: float) -> float:
   return -math.inf if num <= 0.0 else 10.0 * (math.log10(num) - math.log10(den))
 
 
+def _fmt2(x: float) -> str:
+  """Returns x with 2 decimals for a failed reason.
+
+  A value that rounds to zero prints as 0.00, not -0.00. The device and host
+  sums of a leaf can differ in the last bits, so a value near zero can have
+  either sign. This keeps the reason text the same on both paths.
+
+  Args:
+    x: The value to print.
+  """
+  s = f"{x:.2f}"
+  return "0.00" if s == "-0.00" else s
+
+
 def _min_db(num: np.ndarray, den: np.ndarray) -> float:
   """Smallest 10 log10(num / den), with the same edge cases as `_db`."""
   with np.errstate(all="ignore"):
@@ -901,27 +1037,18 @@ def _shape_dtype(
     return shape, np.asarray(read(x, probe)).dtype
 
 
-@dataclasses.dataclass(frozen=True, eq=False)
-class _SwappedView:
-  """`base` with its two minor axes swapped. `_Reader` reads it lazily."""
-
-  base: Any
-  shape: tuple[int, ...]
-  dtype: Any
-
-
 class _Reader:
-  """Wraps a `read` callback so that it also reads `_SwappedView` objects."""
+  """Wraps a `read` callback so that it also reads `sqnr_stats.TileSource`.
+
+  A TileSource is a lazy transpose or a shard box of an array.
+  """
 
   def __init__(self, read: Callable[[Any, tuple[slice, ...]], Any]):
     self._read = read
 
   def __call__(self, x: Any, sl: tuple[slice, ...]) -> np.ndarray:
-    if isinstance(x, _SwappedView):
-      if sl:
-        sl = tuple(sl) + (slice(None),) * (len(x.shape) - len(sl))
-        sl = sl[:-2] + (sl[-1], sl[-2])
-      return np.swapaxes(np.asarray(self._read(x.base, sl)), -2, -1)
+    if isinstance(x, sqnr_stats.TileSource):
+      return x.read(self._read, sl)
     return np.asarray(self._read(x, sl))
 
 
@@ -1103,6 +1230,8 @@ class _LeafContext:
     sum_cy: Sum of c * y over finite components.
     ref_max: Max |reference| over finite components (unscaled).
     cand_max: Max |candidate| over finite components (unscaled).
+    runner: The `sqnr_stats.DeviceRunner` of device arrays, or None. The
+      fixed-shape passes use it, and the other checks use `read`.
   """
 
   pairs: Sequence[tuple[Any, Any]]
@@ -1135,6 +1264,7 @@ class _LeafContext:
   sum_cy: float = 0.0
   ref_max: float = 0.0
   cand_max: float = 0.0
+  runner: sqnr_stats.DeviceRunner | None = None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -1177,6 +1307,7 @@ def _scan_leaf(
     pairs: Sequence[tuple[Any, Any]],
     read: Callable[[Any, tuple[slice, ...]], np.ndarray],
     d_tiles: Sequence[tuple[int, tuple[slice, ...]]],
+    runner: sqnr_stats.DeviceRunner | None = None,
 ) -> _LeafScan | None:
   """First pass. Returns None when the non-finite masks differ.
 
@@ -1186,30 +1317,35 @@ def _scan_leaf(
     pairs: The (reference, candidate) shards.
     read: The accessor.
     d_tiles: Disjoint tiles of the leaf.
+    runner: A `sqnr_stats.DeviceRunner` for device arrays, or None.
 
   Returns:
     The scan, or None when the non-finite masks differ.
   """
   n_f = n_el = n_nf = 0
   r_max = c_max = 0.0
-  eq = np.array_equal
-  for s_i, d_sl in d_tiles:
-    rc = as_real(read(pairs[s_i][0], d_sl))
-    cc = as_real(read(pairs[s_i][1], d_sl))
-    if not (
-        eq(np.isnan(cc), np.isnan(rc))
-        and eq(np.isposinf(cc), np.isposinf(rc))
-        and eq(np.isneginf(cc), np.isneginf(rc))
-    ):
+
+  def start(s_i: int, d_sl: tuple[slice, ...]) -> Any:
+    ref, cand = pairs[s_i]
+    if runner is not None and (dt := runner.kernel_dtype(ref, cand)):
+      return runner.start_scan(dt, ref, cand, d_sl)
+    return None
+
+  def host(s_i: int, d_sl: tuple[slice, ...]) -> Any:
+    ref, cand = pairs[s_i]
+    return sqnr_stats.scan_tile(
+        as_real(read(ref, d_sl)), as_real(read(cand, d_sl))
+    )
+
+  for t in sqnr_stats.run_tiles(runner, d_tiles, start, host):
+    if t is None:
       return None
-    f = np.isfinite(rc) & np.isfinite(cc)
-    cnt = int(np.count_nonzero(f))
-    n_nf += f.size - cnt
-    if cnt:
-      n_f += cnt
-      n_el += int(np.count_nonzero(np.all(f, -1)))
-      r_max = max(r_max, float(np.max(np.abs(rc[f]))))
-      c_max = max(c_max, float(np.max(np.abs(cc[f]))))
+    n_nf += t.n_non_finite
+    if t.n_finite:
+      n_f += t.n_finite
+      n_el += t.n_elements
+      r_max = max(r_max, t.ref_max)
+      c_max = max(c_max, t.cand_max)
   return _LeafScan(n_f, n_el, r_max, c_max, n_nf)
 
 
@@ -1219,14 +1355,15 @@ def _filter_views(
     is_complex: bool,
     full_n: int,
     read: Callable[[Any, tuple[slice, ...]], np.ndarray],
+    whole_leaf: bool = True,
 ) -> list[list[Any]]:
   """Returns the input views that the input-delta checks can use.
 
   A view qualifies when it has one array per shard with the shard shapes, one
   dtype on every shard, a float dtype (or a discrete dtype on a leaf of more
-  than one element), and the leaf complexness. For a single-shard leaf, a
-  qualifying view with equal minor dimensions is followed by its lazy
-  transpose.
+  than one element), and the leaf complexness. For a single-shard leaf that is
+  the whole leaf, a qualifying view with equal minor dimensions is followed by
+  its lazy transpose.
 
   Args:
     input_views: Candidate views, one array per shard each.
@@ -1234,6 +1371,9 @@ def _filter_views(
     is_complex: Leaf complexness.
     full_n: Element count of the leaf.
     read: The accessor.
+    whole_leaf: False when the one shard is a part of a larger leaf, such as the
+      one shard of a sharded leaf that this process has. The transpose of a part
+      is not inside the part, so it gets no transpose.
   """
   out: list[list[Any]] = []
   for view in input_views:
@@ -1255,8 +1395,19 @@ def _filter_views(
       continue
     out.append(arrs)
     shp = metas[0][0]
-    if len(arrs) == 1 and len(shp) >= 2 and shp[-2] == shp[-1] > 1:
-      out.append([_SwappedView(arrs[0], shp, dt)])
+    # A boxed operand is one shard of a larger leaf. Its transpose is not
+    # inside the box.
+    boxed = (
+        isinstance(arrs[0], sqnr_stats.TileSource) and arrs[0].box is not None
+    )
+    if (
+        len(arrs) == 1
+        and whole_leaf
+        and not boxed
+        and len(shp) >= 2
+        and shp[-2] == shp[-1] > 1
+    ):
+      out.append([sqnr_stats.swapped(arrs[0])])
   return out
 
 
@@ -1269,6 +1420,8 @@ def _build_context(
     *,
     block_size: int = DEFAULT_BLOCK_SIZE,
     scan: _LeafScan | None = None,
+    runner: sqnr_stats.DeviceRunner | None = None,
+    whole_leaf: bool = True,
 ) -> _LeafContext:
   """Builds the _LeafContext with one tiled pass of prescaled float64 sums.
 
@@ -1284,6 +1437,9 @@ def _build_context(
     precision: The PrecisionSpec used for the threshold.
     block_size: Block size of the config.
     scan: The first-pass result, if the caller has it.
+    runner: A `sqnr_stats.DeviceRunner` for device arrays, or None.
+    whole_leaf: False when `pairs` hold a part of a larger leaf. See
+      `_filter_views`.
 
   Returns:
     The context.
@@ -1296,7 +1452,7 @@ def _build_context(
   is_cplx = _is_complex(ref_dt)
   d_tiles, o_tiles = _leaf_tiles(shapes, block_size)
   if scan is None:
-    scan = _scan_leaf(pairs, read, d_tiles)
+    scan = _scan_leaf(pairs, read, d_tiles, runner)
     if scan is None:
       raise ValueError("non-finite masks differ")
   full_n = sum(math.prod(s) for s in shapes)
@@ -1308,31 +1464,32 @@ def _build_context(
   # per component. Each tile is shifted by its own minimum first.
   cn = 0
   ca = cmu = cm2 = np.zeros((3, c_dim))
-  for s_i, d_sl in d_tiles:
-    rc = as_real(read(pairs[s_i][0], d_sl))
-    cc = as_real(read(pairs[s_i][1], d_sl))
-    f = np.isfinite(rc) & np.isfinite(cc)
-    if not np.any(f):
+
+  def start(s_i: int, d_sl: tuple[slice, ...]) -> Any:
+    ref, cand = pairs[s_i]
+    if runner is not None and (dt := runner.kernel_dtype(ref, cand)):
+      return runner.start_core(dt, ref, cand, d_sl, sh)
+    return None
+
+  def host(s_i: int, d_sl: tuple[slice, ...]) -> Any:
+    ref, cand = pairs[s_i]
+    return sqnr_stats.core_tile(
+        as_real(read(ref, d_sl)), as_real(read(cand, d_sl)), sh
+    )
+
+  for t in sqnr_stats.run_tiles(runner, d_tiles, start, host):
+    if t is None:
       continue
-    yu = np.where(f, np.ldexp(rc, -sh), 0.0)
-    cu = np.where(f, np.ldexp(cc, -sh), 0.0)
-    eu = np.where(f, cu - yu, 0.0)
-    max_e = max(max_e, float(np.max(np.abs(eu))))
-    sig += float(np.sum(np.square(yu)))
-    err += float(np.sum(np.square(eu)))
-    sum_ey += float(np.sum(eu * yu))
-    cand_sq += float(np.sum(np.square(cu)))
-    sum_cy += float(np.sum(cu * yu))
-    fel = np.all(f, -1)
-    if np.any(fel):
-      ye, ce, ee = yu[fel], cu[fel], eu[fel]
-      sig_el += float(np.sum(np.square(ye)))
-      err_el += float(np.sum(np.square(ee)))
-      nt, st3 = ye.shape[0], np.stack([ye, ce, ee], axis=0)
-      at = np.min(st3, axis=1)
-      dv = st3 - at[:, None, :]
-      mut = np.mean(dv, axis=1)
-      m2t = np.sum(np.square(dv - mut[:, None, :]), axis=1)
+    max_e = max(max_e, t.max_abs_err)
+    sig += t.sig
+    err += t.err
+    sum_ey += t.sum_ey
+    cand_sq += t.cand_sq
+    sum_cy += t.sum_cy
+    if (el := t.element) is not None:
+      sig_el += el.sig
+      err_el += el.err
+      nt, at, mut, m2t = el.n, el.minimum, el.mean, el.m2
       if cn == 0:
         cn, ca, cmu, cm2 = nt, at, mut, m2t
       else:
@@ -1357,7 +1514,9 @@ def _build_context(
       disjoint_tiles=d_tiles,
       overlap_tiles=o_tiles,
       row_tiles=row_tiles,
-      input_views=_filter_views(input_views, shapes, is_cplx, full_n, read),
+      input_views=_filter_views(
+          input_views, shapes, is_cplx, full_n, read, whole_leaf
+      ),
       cand_dtype=cand_dt,
       is_complex=is_cplx,
       eps_sq=0.0 if eps_sq is None else eps_sq,
@@ -1382,6 +1541,7 @@ def _build_context(
       sum_cy=sum_cy,
       ref_max=scan.ref_max,
       cand_max=scan.cand_max,
+      runner=runner,
   )
 
 
@@ -1433,13 +1593,25 @@ def _input_view_shift(
     over finite reference components. None when the view is not usable.
   """
   view_max = 0.0
-  for s_i, d_sl in ctx.disjoint_tiles:
-    ref_c = as_real(ctx.read(ctx.pairs[s_i][0], d_sl))
-    view_c = as_real(ctx.read(iv_shards[s_i], d_sl))
-    if np.any(ref_finite := np.isfinite(ref_c)):
-      if not np.all(np.isfinite(view_c)[ref_finite]):
-        return None
-      view_max = max(view_max, float(np.max(np.abs(view_c[ref_finite]))))
+
+  def start(s_i: int, d_sl: tuple[slice, ...]) -> Any:
+    ref, view = ctx.pairs[s_i][0], iv_shards[s_i]
+    if ctx.runner is not None and (dt := ctx.runner.kernel_dtype(ref, view)):
+      return ctx.runner.start_view_max(dt, ref, view, d_sl)
+    return None
+
+  def host(s_i: int, d_sl: tuple[slice, ...]) -> Any:
+    ref, view = ctx.pairs[s_i][0], iv_shards[s_i]
+    return sqnr_stats.view_max_tile(
+        as_real(ctx.read(ref, d_sl)), as_real(ctx.read(view, d_sl))
+    )
+
+  for t_max in sqnr_stats.run_tiles(
+      ctx.runner, ctx.disjoint_tiles, start, host
+  ):
+    if t_max is None:
+      return None
+    view_max = max(view_max, t_max)
   if view_max == 0.0:
     return ctx.shift
   return max(ctx.shift, math.frexp(view_max)[1])
@@ -1475,6 +1647,99 @@ _V1_DELTA_P_FL_DB = 6.0205999  # Input views must be at least 1 bit from y.
 _V1_DELTA_MAX_DB = 20.0  # Highest input-delta floor.
 _V1_DELTA_MIN_DB = 6.0  # Input-delta floor far from the dtype limit.
 _V1_DELTA_LIMIT_DB = 3.0  # Input-delta floor near the dtype limit.
+# Slack of the block check (config ulp_tie_slack and integer_lsb_slack). An
+# error of one step is a rounding tie, so 1.0001 steps come off each error.
+_V1_SLACK_STEPS = 1.0001
+_V1_SLACK_MAX_MANT_BITS = 10  # ULP slack only for narrow candidate formats.
+_V1_SLACK_ULP_TOL_DB = 1e-3  # Raw block floor: one-ULP SQNR - 1e-3 dB.
+# LSB slack: a block with max(4, block_size / 4) or more changed elements
+# keeps its raw error, because ties do not change that many elements.
+_V1_SLACK_MIN_FLIPS = 4
+_V1_SLACK_FLIP_DIVISOR = 4
+
+
+@dataclasses.dataclass(frozen=True)
+class _V1Slack:
+  """Per-element error slack of the block check.
+
+  Attributes:
+    mant_bits: Mantissa bits of the candidate format for 1-ULP slack, or None
+      for 1-LSB slack on an integer grid.
+    min_ulp: Smallest candidate ULP (unscaled). Used for ULP slack only.
+    ulp1_db: SQNR of a one-ULP error, -20 log10(eps of the candidate). inf for
+      LSB slack.
+    normal_min: Smallest normal candidate value (unscaled). The raw block check
+      of ULP slack gives each block at least block_size * normal_min**2 of
+      signal, so a block in the subnormal range is not graded on 1 ULP.
+  """
+
+  mant_bits: int | None
+  min_ulp: float = 0.0
+  ulp1_db: float = math.inf
+  normal_min: float = 0.0
+
+
+def _v1_block_margin_db(config: SqnrConfig, full_n: int) -> float:
+  """Block margin in dB: 6 dB plus the size term of the config."""
+  if config.block_margin_slope_db == 0.0:
+    return _V1_BLOCK_MARGIN_DB
+  decades = math.log10(max(full_n / float(config.block_size), 1.0))
+  return _V1_BLOCK_MARGIN_DB + min(
+      config.block_margin_cap_db, config.block_margin_slope_db * decades
+  )
+
+
+def _v1_integer_grid(ctx: _LeafContext) -> bool:
+  """True when the leaf is real and every finite value is an integer."""
+  if ctx.is_complex:
+    return False
+  for s_i, d_sl in ctx.disjoint_tiles:
+    for arr in ctx.pairs[s_i]:
+      vals = as_real(ctx.read(arr, d_sl))
+      vals = vals[np.isfinite(vals)]
+      if not np.array_equal(vals, np.trunc(vals)):
+        return False
+  return True
+
+
+def _v1_slack(
+    ctx: _LeafContext, config: SqnrConfig, block_floor_db: float
+) -> _V1Slack | None:
+  """Returns the slack of the block check, or None for no slack."""
+  if config.ulp_tie_slack:
+    try:
+      info = ml_dtypes.finfo(np.dtype(ctx.cand_dtype))
+    except (TypeError, ValueError):
+      info = None
+    if info is not None and (eps := float(info.eps)) > 0.0:
+      bits = max(0, round(-math.log2(eps)))
+      ulp1_db = -20.0 * math.log10(eps)
+      if bits <= _V1_SLACK_MAX_MANT_BITS and block_floor_db > ulp1_db:
+        normal = float(info.smallest_normal)
+        return _V1Slack(bits, normal * eps, ulp1_db, normal)
+  if config.integer_lsb_slack and _v1_integer_grid(ctx):
+    return _V1Slack(None)
+  return None
+
+
+def _v1_excess(
+    ref_u: np.ndarray,
+    cand_u: np.ndarray,
+    err_u: np.ndarray,
+    slack: _V1Slack,
+    shift: int,
+) -> np.ndarray:
+  """|err_u| minus the slack, clamped at 0. All arrays are over 2**shift."""
+  with np.errstate(over="ignore"):
+    if slack.mant_bits is None:
+      step = np.ldexp(_V1_SLACK_STEPS, -shift)
+    else:
+      min_abs = np.minimum(np.abs(ref_u), np.abs(cand_u))
+      floor = np.ldexp(slack.min_ulp, -shift)
+      ulp = np.ldexp(1.0, np.frexp(min_abs)[1] - (slack.mant_bits + 1))
+      step = np.where(min_abs > 0.0, np.maximum(ulp, floor), floor)
+      step = step * _V1_SLACK_STEPS
+  return np.maximum(np.abs(err_u) - step, 0.0)
 
 
 def _v1_win_stats(
@@ -1510,6 +1775,8 @@ class _V1Tile:
     all_finite: True when every element of the tile is finite.
     n_elements: Count of finite elements.
     target_noise: Noise-to-signal energy ratio at target_db.
+    slack_err: |err| minus the block-check slack, 0 at elements that are not
+      finite, or None when the check has no slack.
   """
 
   ref: np.ndarray
@@ -1522,6 +1789,7 @@ class _V1Tile:
   all_finite: bool
   n_elements: int
   target_noise: float
+  slack_err: np.ndarray | None = None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -1535,6 +1803,7 @@ class _V1AxisRows:
     ref_flat: Finite reference elements of all rows, shape (n, components).
     cand_flat: Finite candidate elements, the same shape.
     err_flat: Finite error elements, the same shape.
+    slack_flat: Finite elements of tile.slack_err, the same shape, or None.
   """
 
   ref: np.ndarray
@@ -1543,10 +1812,15 @@ class _V1AxisRows:
   ref_flat: np.ndarray
   cand_flat: np.ndarray
   err_flat: np.ndarray
+  slack_flat: np.ndarray | None = None
 
 
 def _v1_prepare_tile(
-    r_arr: np.ndarray, c_arr: np.ndarray, ctx: _LeafContext, target_db: float
+    r_arr: np.ndarray,
+    c_arr: np.ndarray,
+    ctx: _LeafContext,
+    target_db: float,
+    slack: _V1Slack | None = None,
 ) -> _V1Tile | None:
   """Prescales one tile. Returns None when the tile has no error to check."""
   ref_c, cand_c = as_real(r_arr), as_real(c_arr)
@@ -1562,6 +1836,10 @@ def _v1_prepare_tile(
     return None
   all_finite = bool(np.all(finite_el))
   el_mask = finite_el[..., None]
+  slack_err = None
+  if slack is not None:
+    slack_err = _v1_excess(ref_u, cand_u, err_u, slack, ctx.shift)
+    slack_err = np.where(el_mask, slack_err, 0.0)
   return _V1Tile(
       ref=ref_u if all_finite else np.where(el_mask, ref_u, 0.0),
       cand=cand_u if all_finite else np.where(el_mask, cand_u, 0.0),
@@ -1573,6 +1851,7 @@ def _v1_prepare_tile(
       all_finite=all_finite,
       n_elements=n_el,
       target_noise=10.0 ** (-target_db / 10.0),
+      slack_err=slack_err,
   )
 
 
@@ -1594,7 +1873,19 @@ def _v1_axis_rows(tile: _V1Tile, axis: int) -> _V1AxisRows:
         cand[rows_finite],
         err[rows_finite],
     )
-  return _V1AxisRows(ref, cand, err, ref_flat, cand_flat, err_flat)
+  slack_flat = None
+  if tile.slack_err is not None:
+    slack_rows = np.moveaxis(tile.slack_err, axis, -2).reshape(
+        -1, length, c_dim
+    )
+    slack_flat = (
+        slack_rows.reshape(-1, c_dim)
+        if tile.all_finite
+        else slack_rows[rows_finite]
+    )
+  return _V1AxisRows(
+      ref, cand, err, ref_flat, cand_flat, err_flat, slack_flat=slack_flat
+  )
 
 
 def _v1_is_windowed(n: int, ctx: _LeafContext) -> bool:
@@ -1603,42 +1894,97 @@ def _v1_is_windowed(n: int, ctx: _LeafContext) -> bool:
   return not (n < bs or (n == bs and ctx.full_n <= bs))
 
 
+def _v1_slack_block_err(
+    rows: _V1AxisRows, ctx: _LeafContext, slack: _V1Slack | None
+) -> np.ndarray | None:
+  """Per-block error energy after the slack, or None without slack.
+
+  Args:
+    rows: The tile rows along the axis. The axis must be windowed.
+    ctx: The leaf context.
+    slack: The slack of the block check.
+
+  Returns:
+    One value per block of `_v1_win_stats`, or None when rows has no slack.
+  """
+  if rows.slack_flat is None or slack is None:
+    return None
+  bs = ctx.block_size
+  ex_err = np.sum(np.square(_window_chunks(rows.slack_flat, bs)), (1, 2))
+  if slack.mant_bits is None:
+    # Ties change few elements. A block with many changed elements keeps its
+    # raw error.
+    e_chunks = _window_chunks(rows.err_flat, bs)
+    flips = np.sum(np.max(np.abs(e_chunks), axis=2) > 0.0, axis=1)
+    raw = np.sum(np.square(e_chunks), (1, 2))
+    many = flips >= max(_V1_SLACK_MIN_FLIPS, bs // _V1_SLACK_FLIP_DIVISOR)
+    ex_err = np.where(many, raw, ex_err)
+  return ex_err
+
+
 def _v1_axis_blocks(
-    rows: _V1AxisRows, ctx: _LeafContext, tile: _V1Tile
-) -> tuple[float, float | None]:
+    rows: _V1AxisRows,
+    ctx: _LeafContext,
+    tile: _V1Tile,
+    slack: _V1Slack | None = None,
+) -> tuple[float, float, float | None]:
   """Block SQNR and AC SNR along one axis.
 
   Args:
     rows: The tile rows along the axis.
     ctx: The leaf context.
     tile: The tile.
+    slack: The slack of the block check, or None.
 
   Returns:
-    (min block SQNR, inf when no block has error; min AC SNR over the
-    resolved high-variance blocks, or None when there is none).
+    (min block SQNR, inf when no block has error; the same after the slack,
+    equal to the first without slack; min AC SNR over the resolved
+    high-variance blocks, or None when there is none). With ULP slack, the
+    first value gives each block at least the signal of slack.normal_min.
   """
   ref_flat, err_flat = rows.ref_flat, rows.err_flat
   n, bs = ref_flat.shape[0], ctx.block_size
   floor_msq = _V1_FLOOR_FRACTION * ctx.gmsq
+  raw_msq = floor_msq
+  if slack is not None and slack.mant_bits is not None:
+    with np.errstate(over="ignore"):
+      normal_u = float(np.ldexp(slack.normal_min, -ctx.shift))
+    raw_msq = max(floor_msq, normal_u * normal_u)
   if not _v1_is_windowed(n, ctx):
     # The axis is one short block.
     if n > 0 and (err_e := float(np.sum(np.square(err_flat)))) > 0.0:
-      sig_e = max(float(np.sum(np.square(ref_flat))), n * floor_msq)
-      return _db(sig_e, err_e), None
-    return math.inf, None
+      sig_n = float(np.sum(np.square(ref_flat)))
+      sig_e = max(sig_n, n * floor_msq)
+      raw_db = _db(max(sig_n, n * raw_msq), err_e)
+      if rows.slack_flat is None or slack is None:
+        return raw_db, raw_db, None
+      ex_e = float(np.sum(np.square(rows.slack_flat)))
+      if slack.mant_bits is None:
+        flips = int(np.count_nonzero(np.max(np.abs(err_flat), axis=-1) > 0.0))
+        if flips >= max(_V1_SLACK_MIN_FLIPS, (n + 3) // _V1_SLACK_FLIP_DIVISOR):
+          ex_e = err_e
+      return raw_db, _db(sig_e, ex_e), None
+    return math.inf, math.inf, None
   b_sig, b_err, b_var, b_eac, resolved = _v1_win_stats(
       ref_flat, err_flat, bs, ctx.eps_sq, ctx.gmsq
   )
   block_db = math.inf
   if np.any(active := b_err > 0.0):
-    block_db = _min_db(np.maximum(b_sig[active], bs * floor_msq), b_err[active])
+    block_db = _min_db(np.maximum(b_sig[active], bs * raw_msq), b_err[active])
+  slack_db = block_db
+  if (ex_err := _v1_slack_block_err(rows, ctx, slack)) is not None:
+    slack_db = math.inf
+    if np.any(active):
+      slack_db = _min_db(
+          np.maximum(b_sig[active], bs * floor_msq), ex_err[active]
+      )
   var_floor = min(
       _V1_TNF_FACTOR * tile.target_noise, _V1_REL_EAC_AC * ctx.rel_eac
   )
   resolved = resolved & (b_var > var_floor * np.maximum(b_sig, bs * ctx.gmsq))
   if not np.any(resolved):
-    return block_db, None
-  return block_db, _min_db(b_var[resolved], b_eac[resolved])
+    return block_db, slack_db, None
+  return block_db, slack_db, _min_db(b_var[resolved], b_eac[resolved])
 
 
 def _v1_macro_corr(
@@ -1828,7 +2174,8 @@ def _v1_spatial_tile(
     c_arr: np.ndarray,
     ctx: _LeafContext,
     target_db: float,
-) -> tuple[float, float | None, bool, tuple[float, float] | None, float]:
+    slack: _V1Slack | None = None,
+) -> tuple[float, float, float | None, bool, tuple[float, float] | None, float]:
   """Block, AC, correlation and peak metrics on one overlapping tile.
 
   Args:
@@ -1836,23 +2183,34 @@ def _v1_spatial_tile(
     c_arr: Candidate tile.
     ctx: The leaf context.
     target_db: The global floor.
+    slack: The slack of the block check, or None.
 
   Returns:
-    (min block SQNR, min AC SNR or None, AC survival, worst correlation
-    (value, floor) below its floor or None, peak error / allowed noise RMS).
+    (min block SQNR, min block SQNR after the slack, min AC SNR or None, AC
+    survival, worst correlation (value, floor) below its floor or None, peak
+    error / allowed noise RMS).
   """
-  tile = _v1_prepare_tile(r_arr, c_arr, ctx, target_db)
+  tile = _v1_prepare_tile(r_arr, c_arr, ctx, target_db, slack)
   if tile is None:
-    return math.inf, None, True, None, 0.0
+    return math.inf, math.inf, None, True, None, 0.0
   finite = tile.finite
   axes = [k for k in range(finite.ndim) if finite.shape[k] > 1]
   block_db = math.inf if axes else ctx.sqnr_db
+  slack_db = block_db
+  if not axes and tile.slack_err is not None:
+    slack_db = _db(
+        float(np.sum(np.square(tile.ref))),
+        float(np.sum(np.square(tile.slack_err))),
+    )
   ac_values: list[float] = []
   corrs: list[tuple[float, float]] = []
   for k in axes:
     rows = _v1_axis_rows(tile, k)
-    axis_block_db, axis_ac = _v1_axis_blocks(rows, ctx, tile)
+    axis_block_db, axis_slack_db, axis_ac = _v1_axis_blocks(
+        rows, ctx, tile, slack
+    )
     block_db = min(block_db, axis_block_db)
+    slack_db = min(slack_db, axis_slack_db)
     if axis_ac is not None:
       ac_values.append(axis_ac)
     if _v1_is_windowed(rows.ref_flat.shape[0], ctx):
@@ -1875,7 +2233,7 @@ def _v1_spatial_tile(
   ac_db = min(ac_values) if ac_values else None
   ac_ok = all(val >= _V1_AC_MIN_DB for val in ac_values)
   peak = _v1_peak_ratio(tile, ctx.gmsq, target_db)
-  return block_db, ac_db, ac_ok, _v1_worst_corr(corrs), peak
+  return block_db, slack_db, ac_db, ac_ok, _v1_worst_corr(corrs), peak
 
 
 def _v1_centered(
@@ -1898,14 +2256,16 @@ def _v1_centered(
     if hd >= 0.0:
       floor = max(_V1_CENTERED_MIN_DB, hd)
       if g_cdb < floor:
-        reasons.append(f"{loc}: centered_snr_db {g_cdb:.2f} < {floor:.2f}")
+        reasons.append(
+            f"{loc}: centered_snr_db {_fmt2(g_cdb)} < {_fmt2(floor)}"
+        )
     else:
       # A clamped covariance of 0 leaves g_var, as the unclamped rule does.
       p_err = float(_projection_residual(g_var, g_cvar, g_eac, den_floor=0.0))
       if (p_db := _db(g_var, p_err)) < _V1_CENTERED_CORR_DB:
         reasons.append(
-            f"{loc}: centered_corr_snr_db {p_db:.2f} <"
-            f" {_V1_CENTERED_CORR_DB:.2f}"
+            f"{loc}: centered_corr_snr_db {_fmt2(p_db)} <"
+            f" {_fmt2(_V1_CENTERED_CORR_DB)}"
         )
   return g_cdb, reasons
 
@@ -1938,15 +2298,47 @@ def _v1_input_delta(
     if psi is None:
       continue
     rsig = dsig = derr = 0.0
-    for s_i, d_sl in d_tiles:
-      rc = as_real(read(pairs[s_i][0], d_sl))
-      if np.any(m := np.isfinite(rc)):
-        ru = np.ldexp(rc[m], -psi)
-        dr = ru - np.ldexp(as_real(read(iv_shards[s_i], d_sl))[m], -psi)
-        dc = np.ldexp(as_real(read(pairs[s_i][1], d_sl))[m], -psi) - ru
-        rsig += float(np.sum(np.square(ru)))
-        dsig += float(np.sum(np.square(dr)))
-        derr += float(np.sum(np.square(dc)))
+
+    def start(
+        s_i: int,
+        d_sl: tuple[slice, ...],
+        iv_shards: Sequence[Any] = iv_shards,
+        psi: int = psi,
+    ) -> Any:
+      ref, cand = pairs[s_i]
+      if ctx.runner is not None and (
+          dt := ctx.runner.kernel_dtype(ref, iv_shards[s_i], cand)
+      ):
+        return ctx.runner.start_v1_delta(
+            dt, ref, iv_shards[s_i], cand, d_sl, psi
+        )
+      return None
+
+    def host(
+        s_i: int,
+        d_sl: tuple[slice, ...],
+        iv_shards: Sequence[Any] = iv_shards,
+        psi: int = psi,
+    ) -> Any:
+      ref, cand = pairs[s_i]
+      rc = as_real(read(ref, d_sl))
+      if not np.any(m := np.isfinite(rc)):
+        return None
+      return sqnr_stats.v1_delta_tile(
+          rc,
+          m,
+          as_real(read(iv_shards[s_i], d_sl)),
+          as_real(read(cand, d_sl)),
+          psi,
+      )
+
+    for sums in sqnr_stats.run_tiles(ctx.runner, d_tiles, start, host):
+      if sums is None:
+        continue
+      t_rsig, t_dsig, t_derr = sums
+      rsig += t_rsig
+      dsig += t_dsig
+      derr += t_derr
     in_db = math.inf if dsig == 0.0 else _db(rsig, dsig)
     if dsig == 0.0:
       d_db = math.inf if derr == 0.0 else -math.inf
@@ -1966,7 +2358,8 @@ def _v1_input_delta(
   reasons = []
   if bad_delta is not None:
     reasons.append(
-        f"{loc}: min_delta_sqnr_db {bad_delta[1]:.2f} < {bad_delta[2]:.2f}"
+        f"{loc}: min_delta_sqnr_db {_fmt2(bad_delta[1])} <"
+        f" {_fmt2(bad_delta[2])}"
     )
   return min_ddb, reasons
 
@@ -1981,24 +2374,30 @@ def _six_gate_v1_checks(
 
   Args:
     ctx: The leaf context.
-    config: The policy. Only `block_size` (through ctx) is used.
+    config: The policy. The block check reads block_margin_slope_db,
+      block_margin_cap_db, ulp_tie_slack and integer_lsb_slack. `block_size`
+      comes through ctx.
     loc: Leaf name for messages.
 
   Returns:
     Metrics centered_snr_db, min_block_sqnr_db, min_ac_snr_db,
     min_delta_sqnr_db and peak_error_rms_ratio, and the failed checks.
   """
-  del config  # The preset uses fixed constants.
   target = ctx.threshold_db
-  block_db, ac_db, ac_ok, m_cdb, pk = math.inf, None, True, None, 0.0
+  block_floor = target - _v1_block_margin_db(config, ctx.full_n)
+  slack = _v1_slack(ctx, config, block_floor)
+  block_db, slack_db = math.inf, math.inf
+  ac_db, ac_ok, m_cdb, pk = None, True, None, 0.0
   for s_i, o_sl in ctx.overlap_tiles:
-    tb, tac, tok, tm, tpk = _v1_spatial_tile(
+    tb, tsb, tac, tok, tm, tpk = _v1_spatial_tile(
         ctx.read(ctx.pairs[s_i][0], o_sl),
         ctx.read(ctx.pairs[s_i][1], o_sl),
         ctx,
         target,
+        slack,
     )
     block_db, ac_ok, pk = min(block_db, tb), ac_ok and tok, max(pk, tpk)
+    slack_db = min(slack_db, tsb)
     if tac is not None:
       ac_db = tac if ac_db is None else min(ac_db, tac)
     if tm is not None and (
@@ -2006,19 +2405,29 @@ def _six_gate_v1_checks(
     ):
       m_cdb = tm
   g_cdb, reasons = _v1_centered(ctx, target, loc)
-  if block_db < target - _V1_BLOCK_MARGIN_DB:
+  if slack_db < block_floor:
     reasons.append(
-        f"{loc}: min_block_sqnr_db {block_db:.2f} <"
-        f" {target - _V1_BLOCK_MARGIN_DB:.2f}"
+        f"{loc}: min_block_sqnr_db {_fmt2(slack_db)} < {_fmt2(block_floor)}"
     )
+  elif slack is not None and slack.mant_bits is not None:
+    # The slack must not hide an error of more than one ULP.
+    raw_floor = min(block_floor, slack.ulp1_db - _V1_SLACK_ULP_TOL_DB)
+    if block_db < raw_floor:
+      reasons.append(
+          f"{loc}: min_block_sqnr_db {block_db:.2f} < {raw_floor:.2f}"
+      )
   if not ac_ok:
     reasons.append(f"{loc}: min_ac_snr_db failed AC survival")
   if m_cdb is not None:
-    reasons.append(f"{loc}: macro_corr_snr_db {m_cdb[0]:.2f} < {m_cdb[1]:.2f}")
+    reasons.append(
+        f"{loc}: macro_corr_snr_db {_fmt2(m_cdb[0])} < {_fmt2(m_cdb[1])}"
+    )
   min_ddb, d_reasons = _v1_input_delta(ctx, target, loc)
   reasons.extend(d_reasons)
   if pk > _V1_PEAK_MAX:
-    reasons.append(f"{loc}: peak_error_rms_ratio {pk:.2f} > {_V1_PEAK_MAX:.2f}")
+    reasons.append(
+        f"{loc}: peak_error_rms_ratio {_fmt2(pk)} > {_fmt2(_V1_PEAK_MAX)}"
+    )
   return _CheckOutcome(
       metrics=dict(
           centered_snr_db=g_cdb,
@@ -3179,19 +3588,19 @@ def _dc_spatial_report(
     r_b, bound = blocks.worst
     if r_b > bound:
       reasons.append(
-          f"{loc}: max_block_noise_ratio_db {10.0 * math.log10(r_b):.2f}"
-          f" > {10.0 * math.log10(bound):.2f}"
+          f"{loc}: max_block_noise_ratio_db {_fmt2(10.0 * math.log10(r_b))}"
+          f" > {_fmt2(10.0 * math.log10(bound))}"
       )
   metrics["max_error_ulp"] = spikes.max_ulp
   t_max, k_u = spikes.worst
   if t_max > spk_bound:
     # Both sides in ULP units of the worst element: |e| / u and its bound.
     reasons.append(
-        f"{loc}: max_error_ulp {t_max * k_u:.2f} > {spk_bound * k_u:.2f}"
+        f"{loc}: max_error_ulp {_fmt2(t_max * k_u)} > {_fmt2(spk_bound * k_u)}"
     )
   metrics["min_ac_snr_db"] = corr.min_ac_db
   for name, (p_db, p_fl) in sorted(corr.worst.items()):
-    reasons.append(f"{loc}: {name} {p_db:.2f} < {p_fl:.2f}")
+    reasons.append(f"{loc}: {name} {_fmt2(p_db)} < {_fmt2(p_fl)}")
   return metrics, reasons
 
 
@@ -3420,13 +3829,24 @@ def _dc_delta_ref_pass(
   """
   k_c = 2 if ctx.is_complex else 1
   n, sum_d, sum_y2, sum_d2 = (np.zeros(k_c) for _ in range(4))
-  for s_i, d_sl in ctx.row_tiles:
+
+  def start(s_i: int, d_sl: tuple[slice, ...]) -> Any:
+    ref, view = ctx.pairs[s_i][0], iv_shards[s_i]
+    if ctx.runner is not None and (dt := ctx.runner.kernel_dtype(ref, view)):
+      return ctx.runner.start_dc_delta_ref(dt, ref, view, d_sl, psi)
+    return None
+
+  def host(s_i: int, d_sl: tuple[slice, ...]) -> Any:
     m, _, ru, xu = _dc_delta_tile(ctx, s_i, d_sl, iv_shards[s_i], psi)
-    ax = tuple(range(m.ndim - 1))
-    n += np.sum(m, ax)
-    sum_d += np.sum(ru - xu, ax)
-    sum_y2 += np.sum(np.square(ru), ax)
-    sum_d2 += np.sum(np.square(ru - xu), ax)
+    return sqnr_stats.dc_delta_ref_tile(m, ru, xu)
+
+  for t_n, t_d, t_y2, t_d2 in sqnr_stats.run_tiles(
+      ctx.runner, ctx.row_tiles, start, host
+  ):
+    n += t_n
+    sum_d += t_d
+    sum_y2 += t_y2
+    sum_d2 += t_d2
   return _DcDeltaRefSums(n, sum_d, sum_y2, sum_d2)
 
 
@@ -3486,25 +3906,10 @@ def _dc_delta_cand_pass(
     v = np.where(m, np.ldexp(v.reshape(m.shape), 2 * (ctx.shift - psi)), 0.0)
     ax = tuple(range(m.ndim - 1))
     d, e = ru - xu, cu - ru
-    sel = (np.square(e) > 3.0 * v) & (d != 0.0)
-    # Complex arithmetic mixes the components, so its error on each component
-    # is bounded by a multiple of u |z| (Higham, "Accuracy and Stability of
-    # Numerical Algorithms", 2002, Lemma 3.5), not by the step of that
-    # component. The largest v of the components is u**2 / 12 at the binade of
-    # max(|Re z|, |Im z|), which is within a factor 2 of |z|.
-    v_norm = np.where(m, np.max(v, -1, keepdims=True), 0.0)
-    terms = (
-        cu - xu,
-        np.square(cu - ru),
-        np.square(cu - xu),
-        v,
-        v_norm,
-        d * e,
-        sel,
-        sel & (d * e < 0.0),
-    )
-    for acc, term in zip(sums, terms):
-      acc += np.sum(term, ax)
+    for acc, t_sum in zip(
+        sums, sqnr_stats.dc_delta_cand_tile(m, ru, xu, cu, v, d, e)
+    ):
+      acc += t_sum
     n_de = _dc_norm_merge(n_de, d * e, ax)
     n_dv = _dc_norm_merge(n_dv, d * np.sqrt(v), ax)
   sum_cx, sum_e2, sum_cx2, q, q_norm, sum_de, n_sign, n_neg = sums
@@ -3574,7 +3979,7 @@ def _dc_delta_gain_failure(
       bad = (
           float(g_gap[k]),
           (
-              f"{loc}: min_delta_sqnr_db {d_db:.2f} (gain"
+              f"{loc}: min_delta_sqnr_db {_fmt2(d_db)} (gain"
               f" {1.0 + dev[k] / d2[k]:.3g} of candidate - input on"
               f" reference - input, outside 1 +- {_DC_DELTA_GAIN_TOL:.2g})"
           ),
@@ -3618,12 +4023,10 @@ def _dc_delta_corr_failure(
   for s_i, d_sl in ctx.row_tiles:
     m, _, ru, xu = _dc_delta_tile(ctx, s_i, d_sl, iv_shards[s_i], psi)
     cu = np.ldexp(as_real(ctx.read(ctx.pairs[s_i][1], d_sl)), -psi)
-    ax = tuple(range(m.ndim - 1))
-    dy = np.where(m, ru - xu - mean_y, 0.0)
-    dc = np.where(m, cu - xu - mean_c, 0.0)
-    syy += np.sum(np.square(dy), ax)
-    scc += np.sum(np.square(dc), ax)
-    syc += np.sum(dy * dc, ax)
+    t_yy, t_cc, t_yc = sqnr_stats.dc_corr_tile(m, ru, xu, cu, mean_y, mean_c)
+    syy += t_yy
+    scc += t_cc
+    syc += t_yc
   ok = n >= _DC_MIN_SAMPLES_Z2 * tests.z * tests.z
   # A rounding of y adds e_q with |e_q| <= u / 2, so its centered energy is at
   # most sum(e_q**2) <= 3 q. By Cauchy-Schwarz, r**2(d + e_q, d) >= 1 - 3 q /
@@ -3644,7 +4047,7 @@ def _dc_delta_corr_failure(
       bad = (
           gap,
           (
-              f"{loc}: min_delta_sqnr_db {p_db[k]:.2f} < {p_fl[k]:.2f}"
+              f"{loc}: min_delta_sqnr_db {_fmt2(p_db[k])} < {_fmt2(p_fl[k])}"
               " (correlation of candidate - input with reference - input)"
           ),
       )
@@ -3746,7 +4149,7 @@ def _dc_input_delta(
       bad = (
           -math.inf,
           (
-              f"{loc}: min_delta_sqnr_db {d_db:.2f} < inf"
+              f"{loc}: min_delta_sqnr_db {_fmt2(d_db)} < inf"
               " (candidate equals an input view)"
           ),
       )
@@ -3843,11 +4246,11 @@ def _oracle_reasons(
   if o_r < threshold_db:
     return [
         f"{loc}: reference_below_floor: reference_oracle_sqnr_db"
-        f" {o_r:.2f} < {threshold_db:.2f}"
+        f" {_fmt2(o_r)} < {_fmt2(threshold_db)}"
     ]
   bound = min(threshold_db, o_r + config.oracle_delta_db)
   if o_c < bound:
-    return [f"{loc}: oracle_sqnr_db {o_c:.2f} < {bound:.2f}"]
+    return [f"{loc}: oracle_sqnr_db {_fmt2(o_c)} < {_fmt2(bound)}"]
   return []
 
 
@@ -3856,6 +4259,7 @@ def _oracle_non_finite_mismatches(
     read: Callable[[Any, tuple[slice, ...]], np.ndarray],
     tiles: Sequence[tuple[int, tuple[slice, ...]]],
     oracle_pairs: Sequence[Any],
+    runner: sqnr_stats.DeviceRunner | None = None,
 ) -> int:
   """Counts non-finite reference components that the oracle does not match.
 
@@ -3870,23 +4274,29 @@ def _oracle_non_finite_mismatches(
     read: The array accessor.
     tiles: Disjoint tiles over the shards.
     oracle_pairs: Oracle shards with the shard shapes.
+    runner: A `sqnr_stats.DeviceRunner` for device arrays, or None.
 
   Returns:
     The number of non-finite reference components where the oracle has a
     different kind of value.
   """
   n_bad = 0
-  for s_i, d_sl in tiles:
+
+  def start(s_i: int, d_sl: tuple[slice, ...]) -> Any:
+    ref, oracle = pairs[s_i][0], oracle_pairs[s_i]
+    if runner is not None and (dt := runner.kernel_dtype(ref, oracle)):
+      return runner.start_oracle_non_finite(dt, ref, oracle, d_sl)
+    return None
+
+  def host(s_i: int, d_sl: tuple[slice, ...]) -> int:
     rc = as_real(read(pairs[s_i][0], d_sl))
     if np.all(np.isfinite(rc)):
-      continue
+      return 0
     oc = as_real(read(oracle_pairs[s_i], d_sl))
-    bad = (
-        (np.isnan(rc) & ~np.isnan(oc))
-        | (np.isposinf(rc) & ~np.isposinf(oc))
-        | (np.isneginf(rc) & ~np.isneginf(oc))
-    )
-    n_bad += int(np.count_nonzero(bad))
+    return sqnr_stats.oracle_non_finite_tile(rc, oc)
+
+  for t_bad in sqnr_stats.run_tiles(runner, tiles, start, host):
+    n_bad += t_bad
   return n_bad
 
 
@@ -3896,6 +4306,7 @@ def _oracle_sums(
     tiles: Sequence[tuple[int, tuple[slice, ...]]],
     data_max: float,
     oracle_pairs: Sequence[Any],
+    runner: sqnr_stats.DeviceRunner | None = None,
 ) -> tuple[float, float, int, bool]:
   """Returns (oracle_sqnr_db, reference_oracle_sqnr_db, n_bad, oracle_zero).
 
@@ -3912,30 +4323,49 @@ def _oracle_sums(
     tiles: Disjoint tiles over the shards.
     data_max: max(|reference|, |candidate|) over finite components.
     oracle_pairs: Oracle shards with the shard shapes.
+    runner: A `sqnr_stats.DeviceRunner` for device arrays, or None.
   """
   o_max = 0.0
-  for s_i, d_sl in tiles:
-    oc = as_real(read(oracle_pairs[s_i], d_sl))
-    fo = np.isfinite(oc)
-    if np.any(fo):
-      o_max = max(o_max, float(np.max(np.abs(oc[fo]))))
+
+  def start_max(s_i: int, d_sl: tuple[slice, ...]) -> Any:
+    oracle = oracle_pairs[s_i]
+    if runner is not None and (dt := runner.kernel_dtype(oracle)):
+      return runner.start_oracle_max(dt, oracle, d_sl)
+    return None
+
+  def host_max(s_i: int, d_sl: tuple[slice, ...]) -> float:
+    return sqnr_stats.oracle_max_tile(as_real(read(oracle_pairs[s_i], d_sl)))
+
+  for t_max in sqnr_stats.run_tiles(runner, tiles, start_max, host_max):
+    o_max = max(o_max, t_max)
   sh = math.frexp(max(data_max, o_max))[1]
   o_sig = e_c = e_r = 0.0
   n_bad = 0
-  for s_i, d_sl in tiles:
-    oc = as_real(read(oracle_pairs[s_i], d_sl))
-    rc = as_real(read(pairs[s_i][0], d_sl))
-    cc = as_real(read(pairs[s_i][1], d_sl))
-    fd = np.isfinite(rc) & np.isfinite(cc)
-    fo = np.isfinite(oc)
-    n_bad += int(np.count_nonzero(fd & ~fo))
-    f = fd & fo
-    if not np.any(f):
+
+  def start_sums(s_i: int, d_sl: tuple[slice, ...]) -> Any:
+    oracle, (ref, cand) = oracle_pairs[s_i], pairs[s_i]
+    if runner is not None and (dt := runner.kernel_dtype(oracle, ref, cand)):
+      return runner.start_oracle_sums(dt, oracle, ref, cand, d_sl, sh)
+    return None
+
+  def host_sums(s_i: int, d_sl: tuple[slice, ...]) -> Any:
+    oracle, (ref, cand) = oracle_pairs[s_i], pairs[s_i]
+    return sqnr_stats.oracle_sums_tile(
+        as_real(read(oracle, d_sl)),
+        as_real(read(ref, d_sl)),
+        as_real(read(cand, d_sl)),
+        sh,
+    )
+
+  for t_bad, t_sums in sqnr_stats.run_tiles(
+      runner, tiles, start_sums, host_sums
+  ):
+    n_bad += t_bad
+    if t_sums is None:
       continue
-    ou = np.ldexp(oc[f], -sh)
-    o_sig += float(np.sum(np.square(ou)))
-    e_c += float(np.sum(np.square(np.ldexp(cc[f], -sh) - ou)))
-    e_r += float(np.sum(np.square(np.ldexp(rc[f], -sh) - ou)))
+    o_sig += t_sums[0]
+    e_c += t_sums[1]
+    e_r += t_sums[2]
   return _db(o_sig, e_c), _db(o_sig, e_r), n_bad, o_max == 0.0
 
 
@@ -4031,6 +4461,7 @@ class _LeafAudit:
     loc: Leaf name for messages.
     fields: Report fields that every report of the leaf shares.
     warnings: Warnings that every report of the leaf carries.
+    runner: The `sqnr_stats.DeviceRunner` of device arrays, or None.
   """
 
   pairs: Sequence[tuple[Any, Any]]
@@ -4041,6 +4472,7 @@ class _LeafAudit:
   loc: str
   fields: dict[str, Any]
   warnings: tuple[str, ...]
+  runner: sqnr_stats.DeviceRunner | None = None
 
   @property
   def threshold_db(self) -> float:
@@ -4086,6 +4518,7 @@ def _new_leaf_audit(
     ref_dtype: np.dtype | None,
     path: str,
     discrete_leaf: bool,
+    runner: sqnr_stats.DeviceRunner | None = None,
 ) -> _LeafAudit:
   """Resolves the threshold and the shared report fields of a leaf.
 
@@ -4102,6 +4535,7 @@ def _new_leaf_audit(
     ref_dtype: The reference dtype, or None if it is not known.
     path: The leaf path in the output tree, or "" for a single output.
     discrete_leaf: Whether the leaf goes to the discrete rule.
+    runner: The `sqnr_stats.DeviceRunner` of device arrays, or None.
 
   Returns:
     The leaf audit with the threshold, the report fields and the warnings.
@@ -4144,6 +4578,7 @@ def _new_leaf_audit(
           gate_math=config.gate_math,
       ),
       warnings=warnings,
+      runner=runner,
   )
 
 
@@ -4250,7 +4685,12 @@ def _oracle_check(
   if audit.oracle_pairs is None:
     return {}, []
   o_c, o_r, n_bad, oracle_zero = _oracle_sums(
-      audit.pairs, audit.read, tiles, data_max, audit.oracle_pairs
+      audit.pairs,
+      audit.read,
+      tiles,
+      data_max,
+      audit.oracle_pairs,
+      audit.runner,
   )
   o_metrics = dict(
       oracle_sqnr_db=o_c,
@@ -4315,9 +4755,7 @@ def _zero_reference_report(
     cand_abs = 0.0
     for s_i, sl in d_tiles:
       cand_c = as_real(audit.read(audit.pairs[s_i][1], sl))
-      cand_c = np.where(np.isfinite(cand_c), cand_c, 0.0)
-      modulus = np.hypot(cand_c[..., 0], cand_c[..., 1])
-      cand_abs = max(cand_abs, float(np.max(modulus, initial=0.0)))
+      cand_abs = max(cand_abs, sqnr_stats.complex_modulus_max_tile(cand_c))
   within_atol = (
       atol is not None
       and math.isfinite(atol)
@@ -4343,7 +4781,7 @@ def _measured_report(audit: _LeafAudit, ctx: _LeafContext) -> SqnrLeafReport:
   if audit.oracle_pairs is None:
     if ctx.sqnr_db < audit.threshold_db:
       reasons.append(
-          f"{loc}: sqnr_db {ctx.sqnr_db:.2f} < {audit.threshold_db:.2f}"
+          f"{loc}: sqnr_db {_fmt2(ctx.sqnr_db)} < {_fmt2(audit.threshold_db)}"
       )
   else:
     o_metrics, o_reasons = _oracle_check(
@@ -4359,6 +4797,117 @@ def _measured_report(audit: _LeafAudit, ctx: _LeafContext) -> SqnrLeafReport:
     metrics.update(outcome.metrics)
     reasons.extend(outcome.reasons)
   return audit.metric_report(STATUS_OK, metrics, reasons)
+
+
+def _global_shape(x: Any) -> tuple[int, ...] | None:
+  """Returns the shape of x, or None for a value without one."""
+  try:
+    return tuple(int(d) for d in np.shape(x))
+  except (TypeError, ValueError):
+    return None
+
+
+def _align_shards(
+    device: Any,
+    x: Any,
+    boxes: Sequence[sqnr_stats.Box],
+    shape: tuple[int, ...],
+) -> list[Any] | None:
+  """Returns one operand of x per box, or None when x has another layout.
+
+  x matches when its unique shards have exactly these boxes. An x that is one
+  whole array (a host array, or an array on one device) matches any layout:
+  each box becomes a `sqnr_stats.TileSource` that cuts it.
+
+  Args:
+    device: The device backend module.
+    x: A host array or an array of the backend, with the leaf shape.
+    boxes: The shard boxes of the leaf.
+    shape: The global shape of the leaf.
+  """
+  shards = dict(device.unique_shards(x))
+  if len(shards) == len(boxes) and set(shards) == set(boxes):
+    return [shards[b] for b in boxes]
+  full = tuple((0, d) for d in shape)
+  if len(shards) != 1 or full not in shards:
+    return None
+  whole = shards[full]
+  return [
+      whole if b == full else sqnr_stats.TileSource(whole, box=b) for b in boxes
+  ]
+
+
+def _device_layout(
+    device: Any,
+    pairs: Sequence[tuple[Any, Any]],
+    input_views: Sequence[Sequence[Any]],
+    oracle_pairs: Sequence[Any] | None,
+) -> tuple[list[tuple[Any, Any]], list[list[Any]], list[Any] | None] | str:
+  """Splits the arrays of a leaf into shards, for a device backend.
+
+  Each (reference, candidate) entry of `pairs` can be a global array of the
+  backend, sharded over devices. It becomes one pair per unique shard
+  (`unique_shards`: replicated shards count once), on the device of the
+  shard. The candidate, the oracle and each input view entry follow the
+  shards of the reference (or of the candidate, when only the candidate is
+  sharded). An input view entry with another shape or another layout drops
+  the view. No data moves between devices to build the shards.
+
+  Args:
+    device: The device backend module.
+    pairs: The (reference, candidate) entries of `audit_leaf`.
+    input_views: The input views of `audit_leaf`, one array per entry.
+    oracle_pairs: The oracle per entry, or None.
+
+  Returns:
+    (pairs, input_views, oracle_pairs) per shard, or the failure reason when
+    the shapes or the shard layouts do not match.
+  """
+  if oracle_pairs is not None and len(oracle_pairs) != len(pairs):
+    return "oracle shape mismatch"
+  out_pairs: list[tuple[Any, Any]] = []
+  layouts = []
+  for ref, cand in pairs:
+    shape = _global_shape(ref)
+    if shape is None or shape != _global_shape(cand):
+      return "shape mismatch"
+    boxes = [b for b, _ in device.unique_shards(ref)]
+    # A whole ref takes the shard layout of cand. A ref with one partial shard
+    # keeps its own box.
+    if not boxes or boxes == [tuple((0, d) for d in shape)]:
+      boxes = [b for b, _ in device.unique_shards(cand)] or boxes
+    refs = _align_shards(device, ref, boxes, shape)
+    cands = _align_shards(device, cand, boxes, shape)
+    if refs is None or cands is None:
+      return "shard mismatch"
+    out_pairs.extend(zip(refs, cands))
+    layouts.append((boxes, shape))
+  out_oracle = None
+  if oracle_pairs is not None:
+    out_oracle = []
+    for oracle, (boxes, shape) in zip(oracle_pairs, layouts):
+      if _global_shape(oracle) != shape:
+        return "oracle shape mismatch"
+      parts = _align_shards(device, oracle, boxes, shape)
+      if parts is None:
+        return "oracle shard mismatch"
+      out_oracle.extend(parts)
+  out_views = []
+  for view in input_views:
+    arrs = list(view)
+    if len(arrs) != len(layouts):
+      continue
+    parts = []
+    for x, (boxes, shape) in zip(arrs, layouts):
+      aligned = None
+      if _global_shape(x) == shape:
+        aligned = _align_shards(device, x, boxes, shape)
+      if aligned is None:
+        break
+      parts.extend(aligned)
+    else:
+      out_views.append(parts)
+  return out_pairs, out_views, out_oracle
 
 
 def audit_leaf(
@@ -4383,25 +4932,59 @@ def audit_leaf(
 
   Args:
     pairs: One (reference, candidate) pair per shard. Shapes must match per
-      pair. Shards of one leaf are disjoint and share the leaf dtypes.
+      pair. Shards of one leaf are disjoint and share the leaf dtypes. With the
+      default `read`, an entry can also be a global JAX array, sharded over
+      devices or not. Each unique shard (replicas count once) is then audited on
+      its own device, one tile at a time, and only small partial sums go to the
+      host. Entries whose shapes or shard layouts differ give
+      STATUS_SHAPE_MISMATCH.
     config: Policy. None uses SqnrConfig().
     precision: Rounding sources for an AUTO threshold. None infers the output
       dtype from the reference.
     input_views: Optional input arrays for the input-delta check. Each entry is
       one view, given as one array per shard, with the shard shapes. Views of
       another shape, dtype or complexness are skipped. For a single-shard leaf,
-      the transpose of a square view is added here.
-    oracle_pairs: Optional oracle array per shard, same shapes as `pairs`.
+      the transpose of a square view is added here. With JAX arrays, a view
+      entry can be a global array with the leaf shape: one with the shard layout
+      of the leaf, or one whole array, which is cut per shard.
+    oracle_pairs: Optional oracle array per shard, same shapes as `pairs`. With
+      JAX arrays, the same layout rule as for input views applies.
     atol: Absolute tolerance for an all-zero reference.
     path: Leaf name for messages.
     read: Accessor `read(x, slices) -> np.ndarray`. Every array access goes
       through it, so callers can keep data on a device and copy one tile at a
-      time. `slices` is () for the whole array.
+      time. `slices` is () for the whole array. With the default, the arrays
+      pick the backend (`sqnr_stats.leaf_backend`): JAX or PyTorch arrays use
+      the read of their backend module when that module is available.
 
   Returns:
     The report.
   """
   config = config or SqnrConfig()
+  runner = None
+  layout_error = ""
+  whole_leaf = True
+  if read is default_read:
+    device = _device_backend(
+        itertools.chain(
+            itertools.chain.from_iterable(pairs),
+            itertools.chain.from_iterable(input_views),
+            oracle_pairs or (),
+        )
+    )
+    if device is not None:
+      read = device.read
+      layout = _device_layout(device, pairs, input_views, oracle_pairs)
+      if isinstance(layout, str):
+        layout_error = layout
+      else:
+        # The shards of this process can be a part of the leaf: a raw local
+        # shard or a boxed `sqnr_stats.TileSource` has a smaller shape.
+        whole_leaf = [_global_shape(r) for r, _ in layout[0]] == [
+            _global_shape(r) for r, _ in pairs
+        ]
+        pairs, input_views, oracle_pairs = layout
+        runner = sqnr_stats.DeviceRunner(device)
   read = _reader(read)
   ref_meta = [_shape_dtype(r, read) for r, _ in pairs]
   cand_meta = [_shape_dtype(c, read) for _, c in pairs]
@@ -4414,7 +4997,10 @@ def audit_leaf(
       ref_meta[0][1] if pairs else None,
       path,
       discrete_leaf=_discrete_leaf([m[1] for m in ref_meta + cand_meta]),
+      runner=runner,
   )
+  if layout_error:
+    return audit.rule_report(STATUS_SHAPE_MISMATCH, False, layout_error)
   if not pairs:
     return audit.rule_report(STATUS_NO_FINITE_ELEMENTS, True)
   oracle_meta = (
@@ -4430,7 +5016,7 @@ def audit_leaf(
     return rep
   if sum(math.prod(s) for s in shapes) == 0:
     return audit.rule_report(STATUS_NO_FINITE_ELEMENTS, True)
-  scan = _scan_leaf(pairs, read, d_tiles)
+  scan = _scan_leaf(pairs, read, d_tiles, runner)
   if scan is None:
     return audit.rule_report(
         STATUS_NON_FINITE_MISMATCH, False, "non finite mask"
@@ -4439,7 +5025,7 @@ def audit_leaf(
     # Runs before the no-finite pass: outputs that are all NaN or Inf where
     # the oracle is finite must not pass.
     if n_bad := _oracle_non_finite_mismatches(
-        pairs, read, d_tiles, oracle_pairs
+        pairs, read, d_tiles, oracle_pairs, runner
     ):
       return audit.rule_report(
           STATUS_NON_FINITE_MISMATCH,
@@ -4462,6 +5048,8 @@ def audit_leaf(
       audit.precision,
       block_size=config.block_size,
       scan=scan,
+      runner=runner,
+      whole_leaf=whole_leaf,
   )
   if ctx.max_abs_err == 0.0:
     exact_metrics: dict[str, float] = {}

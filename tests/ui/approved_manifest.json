@@ -206,9 +206,9 @@
     },
     "full_spectrum.multimodal_endurance:09_switch_tool_Input Pipeline Analysis": {
       "decision": "INTENTIONAL",
-      "diff_hash": "f274631e0a5ac034",
-      "rationale": "Intentional rewording of one inline script comment in static/index.html (runtime.js fallback note); comment text only, 0 pixel or network diff.",
-      "timestamp": "2026-12-13T02:52:11.869761+00:00"
+      "diff_hash": "631bc9f91055d036",
+      "rationale": "Intentional Input Pipeline Analysis UI fixes: green summary severity color and next-step text, TPU Host transfer (in ms) step-time chart series and legend, infeed stddev unit corrected from ms to %, and empty host-side chart guard.",
+      "timestamp": "2026-12-19T18:31:00+00:00"
     },
     "full_spectrum.multimodal_endurance:10_goto_v6e-4-training/overview_page": {
       "decision": "INTENTIONAL",
@@ -302,9 +302,9 @@
     },
     "routing.popstate_resilience_loop:04_switch_tool_Input Pipeline Analysis": {
       "decision": "INTENTIONAL",
-      "diff_hash": "8121d90fdcc48d11",
-      "rationale": "Intentional rewording of one inline script comment in static/index.html (runtime.js fallback note); comment text only, 0 pixel or network diff.",
-      "timestamp": "2026-12-13T02:52:11.869761+00:00"
+      "diff_hash": "7ae188cfef3aa1fd",
+      "rationale": "Intentional Input Pipeline Analysis UI fixes: green summary severity color and next-step text, TPU Host transfer (in ms) step-time chart series and legend, infeed stddev unit corrected from ms to %, and empty host-side chart guard.",
+      "timestamp": "2026-12-19T18:31:00+00:00"
     },
     "routing.popstate_resilience_loop:05_go_back_Memory Profile": {
       "decision": "INTENTIONAL",
@@ -326,9 +326,9 @@
     },
     "triage.pipeline_and_hardware_bounds:01_switch_tool_Input Pipeline Analysis": {
       "decision": "INTENTIONAL",
-      "diff_hash": "33f85e15dc206e54",
-      "rationale": "Intentional rewording of one inline script comment in static/index.html (runtime.js fallback note); comment text only, 0 pixel or network diff.",
-      "timestamp": "2026-12-13T02:52:11.869761+00:00"
+      "diff_hash": "6ed17a7f496c8c10",
+      "rationale": "Intentional Input Pipeline Analysis UI fixes: green summary severity color and next-step text, TPU Host transfer (in ms) step-time chart series and legend, infeed stddev unit corrected from ms to %, and empty host-side chart guard.",
+      "timestamp": "2026-12-19T18:31:00+00:00"
     },
     "triage.pipeline_and_hardware_bounds:02_switch_tool_HLO Op Stats": {
       "decision": "INTENTIONAL",

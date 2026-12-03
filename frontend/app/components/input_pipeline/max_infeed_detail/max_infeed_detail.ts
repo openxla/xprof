@@ -40,13 +40,18 @@ export class MaxInfeedDetail implements AfterViewInit, OnChanges {
   }
 
   drawTable() {
-    if (!this.table || !this.maxInfeedCoreTable) {
+    if (!this.table) {
+      return;
+    }
+    if (!this.maxInfeedCoreTable) {
+      this.table.clearChart?.();
       return;
     }
     const dataTable = new google.visualization.DataTable(
       this.maxInfeedCoreTable,
     );
     if (dataTable.getNumberOfColumns() < 1) {
+      this.table.clearChart?.();
       return;
     }
     const options = {

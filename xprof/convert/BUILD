@@ -1622,10 +1622,10 @@ cc_test(
     size = "small",
     srcs = ["op_stats_to_tf_stats_test.cc"],
     deps = [
+        ":data_table_utils",
         ":op_stats_to_tf_stats",
         ":xplane_to_op_stats",
         "//net/proto2/contrib/parse_proto:parse_text_proto",
-        "//plugin/xprof/protobuf:flat_op_metrics_proto_cc",
         "//plugin/xprof/protobuf:op_stats_proto_cc",
         "//plugin/xprof/protobuf:tf_stats_proto_cc",
         "@com_google_absl//absl/strings",

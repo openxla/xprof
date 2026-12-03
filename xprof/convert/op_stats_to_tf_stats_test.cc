@@ -19,6 +19,7 @@ limitations under the License.
 #include <memory>
 #include <string>
 #include <utility>
+#include <vector>
 
 #include "net/proto2/contrib/parse_proto/parse_text_proto.h"
 #include <gtest/gtest.h>
@@ -32,6 +33,7 @@ limitations under the License.
 #include "xla/tsl/profiler/utils/xplane_schema.h"
 #include "xla/tsl/profiler/utils/xplane_test_utils.h"
 #include "tsl/profiler/protobuf/xplane.pb.h"
+#include "xprof/convert/data_table_utils.h"
 #include "xprof/convert/xplane_to_op_stats.h"
 #include "plugin/xprof/protobuf/op_stats.pb.h"
 #include "plugin/xprof/protobuf/tf_stats.pb.h"
@@ -41,6 +43,7 @@ namespace tensorflow {
 namespace profiler {
 namespace {
 
+using ::google::protobuf::contrib::parse_proto::ParseTextProtoOrDie;
 using ::tsl::profiler::StatType;
 using ::tsl::profiler::XEventBuilder;
 using ::tsl::profiler::XLineBuilder;
@@ -347,6 +350,121 @@ TEST(OpStatsToTfStats, FlatOpMetricsDbSupport) {
   const std::string json = TfStatsToDataTableJson(tf_stats);
   EXPECT_NE(json.find("Normalized FLOP Rate (GFLOP/s)"), std::string::npos);
   EXPECT_EQ(json.find("Normalized FLOP Rate (FLOPs/s)"), std::string::npos);
+}
+
+TEST(OpStatsToTfStats, HostOpsKeepGlobalRankAndIndependentCumulativeFraction) {
+  OpStats op_stats = ParseTextProtoOrDie(R"pb(
+    run_environment { device_type: "TPU" }
+    device_op_metrics_db {
+      total_time_ps: 1000000
+      total_op_time_ps: 1000000
+      metrics_db {
+        name: "device_op_1"
+        category: "DeviceCat"
+        occurrences: 1
+        time_ps: 600000
+        self_time_ps: 600000
+      }
+      metrics_db {
+        name: "device_op_2"
+        category: "DeviceCat"
+        occurrences: 1
+        time_ps: 400000
+        self_time_ps: 400000
+      }
+    }
+    host_op_metrics_db {
+      total_time_ps: 500000
+      total_op_time_ps: 500000
+      metrics_db {
+        name: "host_op_1"
+        category: "HostCat"
+        occurrences: 1
+        time_ps: 300000
+        self_time_ps: 300000
+      }
+      metrics_db {
+        name: "host_op_2"
+        category: "HostCat"
+        occurrences: 1
+        time_ps: 200000
+        self_time_ps: 200000
+      }
+    }
+  )pb");
+
+  TfStatsDatabase tf_stats = ConvertOpStatsToTfStats(op_stats);
+  auto verify_table = [](const TfStatsTable& table) {
+    ASSERT_EQ(table.tf_stats_record_size(), 4);
+
+    const TfStatsRecord& dev1 = table.tf_stats_record(0);
+    EXPECT_EQ(dev1.op_name(), "device_op_1");
+    EXPECT_EQ(dev1.rank(), 1);
+    EXPECT_DOUBLE_EQ(dev1.device_total_self_time_as_fraction(), 0.6);
+    EXPECT_DOUBLE_EQ(dev1.device_cumulative_total_self_time_as_fraction(), 0.6);
+    EXPECT_DOUBLE_EQ(dev1.host_total_self_time_as_fraction(), 0.0);
+    EXPECT_DOUBLE_EQ(dev1.host_cumulative_total_self_time_as_fraction(), 0.0);
+
+    const TfStatsRecord& dev2 = table.tf_stats_record(1);
+    EXPECT_EQ(dev2.op_name(), "device_op_2");
+    EXPECT_EQ(dev2.rank(), 2);
+    EXPECT_DOUBLE_EQ(dev2.device_total_self_time_as_fraction(), 0.4);
+    EXPECT_DOUBLE_EQ(dev2.device_cumulative_total_self_time_as_fraction(), 1.0);
+    EXPECT_DOUBLE_EQ(dev2.host_total_self_time_as_fraction(), 0.0);
+    EXPECT_DOUBLE_EQ(dev2.host_cumulative_total_self_time_as_fraction(), 0.0);
+
+    const TfStatsRecord& host1 = table.tf_stats_record(2);
+    EXPECT_EQ(host1.op_name(), "host_op_1");
+    EXPECT_EQ(host1.rank(), 3);
+    EXPECT_DOUBLE_EQ(host1.device_total_self_time_as_fraction(), 0.0);
+    EXPECT_DOUBLE_EQ(host1.device_cumulative_total_self_time_as_fraction(),
+                     0.0);
+    EXPECT_DOUBLE_EQ(host1.host_total_self_time_as_fraction(), 0.6);
+    EXPECT_DOUBLE_EQ(host1.host_cumulative_total_self_time_as_fraction(), 0.6);
+
+    const TfStatsRecord& host2 = table.tf_stats_record(3);
+    EXPECT_EQ(host2.op_name(), "host_op_2");
+    EXPECT_EQ(host2.rank(), 4);
+    EXPECT_DOUBLE_EQ(host2.device_total_self_time_as_fraction(), 0.0);
+    EXPECT_DOUBLE_EQ(host2.device_cumulative_total_self_time_as_fraction(),
+                     0.0);
+    EXPECT_DOUBLE_EQ(host2.host_total_self_time_as_fraction(), 0.4);
+    EXPECT_DOUBLE_EQ(host2.host_cumulative_total_self_time_as_fraction(), 1.0);
+  };
+  verify_table(tf_stats.with_idle());
+  verify_table(tf_stats.without_idle());
+
+  std::unique_ptr<DataTable> data_table =
+      TfStatsToDataTable(tf_stats.with_idle(), tf_stats.device_type());
+  const std::vector<TableColumn>& columns = data_table->GetColumns();
+  ASSERT_GT(columns.size(), 12);
+  EXPECT_EQ(columns[12].id, "Host_cumulative_total_self_time_percent");
+
+  const std::vector<const TableRow*> rows = data_table->GetRows();
+  ASSERT_EQ(rows.size(), 4);
+  auto expect_number_cell = [](const TableCell* cell, double expected) {
+    const auto* num = dynamic_cast<const NumberValue*>(cell->value.get());
+    ASSERT_NE(num, nullptr);
+    EXPECT_DOUBLE_EQ(num->GetValue(), expected);
+  };
+  auto expect_text_cell = [](const TableCell* cell,
+                             absl::string_view expected) {
+    const auto* text = dynamic_cast<const TextValue*>(cell->value.get());
+    ASSERT_NE(text, nullptr);
+    EXPECT_EQ(text->GetValue(), expected);
+  };
+  expect_number_cell(rows[2]->GetCells()[0], 3.0);
+  expect_text_cell(rows[2]->GetCells()[3], "host_op_1");
+  expect_number_cell(rows[2]->GetCells()[11], 0.6);
+  expect_number_cell(rows[2]->GetCells()[12], 0.6);
+  expect_number_cell(rows[3]->GetCells()[0], 4.0);
+  expect_text_cell(rows[3]->GetCells()[3], "host_op_2");
+  expect_number_cell(rows[3]->GetCells()[11], 0.4);
+  expect_number_cell(rows[3]->GetCells()[12], 1.0);
+
+  const std::string json = TfStatsToDataTableJson(tf_stats);
+  EXPECT_NE(json.find("Host_cumulative_total_self_time_percent"),
+            std::string::npos);
 }
 }  // namespace
 }  // namespace profiler

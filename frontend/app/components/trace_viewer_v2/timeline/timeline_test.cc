@@ -837,6 +837,25 @@ TEST(TimelineTest, CalculateTickInfoZoomedIn) {
   EXPECT_DOUBLE_EQ(info.first_tick_time, 1105.0);
 }
 
+TEST(TimelineTest, CalculateTickInfoNonPositiveOrNonFiniteReturnsFinite) {
+  ColorPalette palette = ColorPalette::Default();
+  Timeline timeline(palette);
+  timeline.set_data_time_range({1000.0, 2000.0});
+  timeline.SetVisibleRange({1100.0, 1200.0});
+
+  for (const double invalid_px :
+       {0.0, -5.0, std::numeric_limits<double>::quiet_NaN(),
+        std::numeric_limits<double>::infinity()}) {
+    const Timeline::TickInfo info = timeline.CalculateTickInfo(invalid_px);
+    EXPECT_TRUE(std::isfinite(info.tick_interval));
+    EXPECT_GT(info.tick_interval, 0.0);
+    EXPECT_TRUE(std::isfinite(info.major_tick_dist_px));
+    EXPECT_FLOAT_EQ(info.major_tick_dist_px, 0.0f);
+    EXPECT_TRUE(std::isfinite(info.first_tick_time));
+    EXPECT_DOUBLE_EQ(info.first_tick_time, 1100.0);
+  }
+}
+
 TEST(TimelineTest, CalculateTickInfoUnitlessClampsIntervalToOne) {
   ColorPalette palette = ColorPalette::Default();
   Timeline timeline(palette);
@@ -5737,6 +5756,218 @@ TEST_F(MockTimelineImGuiFixture, PanningDisabledDuringLabelColumnResizing) {
   SimulateFrame();
 }
 
+TEST_F(RealTimelineImGuiFixture,
+       WindowShrinkClampsEffectiveLabelWidthAndRestoresOnWiden) {
+  ImGuiIO& io = ImGui::GetIO();
+  io.DisplaySize = ImVec2(1280.0f, 720.0f);
+  timeline_.set_data_time_range({0.0, 1000.0});
+  timeline_.SetVisibleRange({0.0, 1000.0});
+  timeline_.set_label_width_for_test(880.0f);
+  SimulateFrame();
+  EXPECT_FLOAT_EQ(timeline_.GetLabelWidth(), 880.0f);
+  EXPECT_FLOAT_EQ(timeline_.stored_label_width_for_test(), 880.0f);
+
+  // Shrink below stored width: effective clamps, stored width stays 880.
+  io.DisplaySize = ImVec2(600.0f, 720.0f);
+  SimulateFrame();
+  const Pixel expected_clamped = 600.0f - ImGui::GetStyle().ScrollbarSize -
+                                 kTimelinePaddingRight - kMinTimelineWidth;
+  EXPECT_FLOAT_EQ(timeline_.GetLabelWidth(), expected_clamped);
+  EXPECT_FLOAT_EQ(timeline_.stored_label_width_for_test(), 880.0f);
+  EXPECT_FLOAT_EQ(timeline_.current_timeline_width_for_test(),
+                  kMinTimelineWidth);
+
+  // Clicking/releasing clamped splitter with zero delta preserves stored width.
+  const Pixel handle_x = std::round(timeline_.GetLabelWidth() - 2.0f);
+  const Pixel handle_y = std::round(kRulerHeight + 10.0f);
+  io.AddMousePosEvent(handle_x, handle_y);
+  SimulateFrame();
+  io.AddMouseButtonEvent(0, true);
+  SimulateFrame();
+  EXPECT_TRUE(timeline_.get_is_resizing_label_column_for_test());
+  EXPECT_FLOAT_EQ(timeline_.stored_label_width_for_test(), 880.0f);
+  io.AddMouseButtonEvent(0, false);
+  SimulateFrame();
+  EXPECT_FLOAT_EQ(timeline_.stored_label_width_for_test(), 880.0f);
+
+  // Transient zero-width frame preserves stored width; widen restores it.
+  io.DisplaySize = ImVec2(0.0f, 0.0f);
+  SimulateFrame();
+  EXPECT_FLOAT_EQ(timeline_.stored_label_width_for_test(), 880.0f);
+  io.DisplaySize = ImVec2(1280.0f, 720.0f);
+  SimulateFrame();
+  EXPECT_FLOAT_EQ(timeline_.GetLabelWidth(), 880.0f);
+  EXPECT_FLOAT_EQ(timeline_.stored_label_width_for_test(), 880.0f);
+
+  // Active drag across collapsed available width preserves stored width, then
+  // dragging left once restored updates cleanly from the clamped handle.
+  io.DisplaySize = ImVec2(600.0f, 720.0f);
+  SimulateFrame();
+  io.AddMousePosEvent(handle_x, handle_y);
+  SimulateFrame();
+  io.AddMouseButtonEvent(0, true);
+  SimulateFrame();
+  ASSERT_TRUE(timeline_.get_is_resizing_label_column_for_test());
+  const float saved_min_width = ImGui::GetStyle().WindowMinSize.x;
+  const Pixel scrollbar_width = ImGui::GetStyle().ScrollbarSize;
+  ImGui::GetStyle().WindowMinSize.x = 1.0f;
+  for (const std::pair<Pixel, Pixel>& step :
+       std::initializer_list<std::pair<Pixel, Pixel>>{
+           {scrollbar_width, 10.0f}, {scrollbar_width - 4.0f, 20.0f}}) {
+    io.DisplaySize = ImVec2(step.first, 720.0f);
+    io.AddMousePosEvent(handle_x + step.second, handle_y);
+    SimulateFrame();
+    EXPECT_TRUE(timeline_.get_is_resizing_label_column_for_test());
+    EXPECT_FLOAT_EQ(timeline_.stored_label_width_for_test(), 880.0f);
+  }
+  ImGui::GetStyle().WindowMinSize.x = saved_min_width;
+  io.DisplaySize = ImVec2(600.0f, 720.0f);
+  io.AddMousePosEvent(handle_x, handle_y);
+  SimulateFrame();
+  io.AddMouseButtonEvent(0, false);
+  SimulateFrame();
+  EXPECT_FLOAT_EQ(timeline_.GetLabelWidth(), expected_clamped - 20.0f);
+  EXPECT_FLOAT_EQ(timeline_.stored_label_width_for_test(),
+                  expected_clamped - 20.0f);
+}
+
+TEST_F(RealTimelineImGuiFixture,
+       LabelResizerRightwardDragClampsToMaxLabelWidthAndPreservesMinTimeline) {
+  ImGuiIO& io = ImGui::GetIO();
+  io.DisplaySize = ImVec2(600.0f, 720.0f);
+  timeline_.set_data_time_range({0.0, 1000.0});
+  timeline_.SetVisibleRange({0.0, 1000.0});
+  timeline_.set_label_width_for_test(200.0f);
+  SimulateFrame();
+  const Pixel max_label_width = 600.0f - ImGui::GetStyle().ScrollbarSize -
+                                kTimelinePaddingRight - kMinTimelineWidth;
+  ASSERT_LT(200.0f, max_label_width);
+  EXPECT_FLOAT_EQ(timeline_.GetLabelWidth(), 200.0f);
+  EXPECT_FLOAT_EQ(timeline_.stored_label_width_for_test(), 200.0f);
+
+  // Grab ##LabelResizer and drag rightward well past max_label_width.
+  const Pixel handle_x = std::round(timeline_.GetLabelWidth() - 2.0f);
+  const Pixel handle_y = std::round(kRulerHeight + 10.0f);
+  io.AddMousePosEvent(handle_x, handle_y);
+  SimulateFrame();
+  io.AddMouseButtonEvent(0, true);
+  SimulateFrame();
+  ASSERT_TRUE(timeline_.get_is_resizing_label_column_for_test());
+
+  io.AddMousePosEvent(handle_x + 400.0f, handle_y);
+  SimulateFrame();
+  EXPECT_TRUE(timeline_.get_is_resizing_label_column_for_test());
+  EXPECT_FLOAT_EQ(timeline_.GetLabelWidth(), max_label_width);
+  EXPECT_FLOAT_EQ(timeline_.stored_label_width_for_test(), max_label_width);
+
+  io.AddMouseButtonEvent(0, false);
+  SimulateFrame();
+  EXPECT_FALSE(timeline_.get_is_resizing_label_column_for_test());
+  EXPECT_FLOAT_EQ(timeline_.GetLabelWidth(), max_label_width);
+  EXPECT_FLOAT_EQ(timeline_.stored_label_width_for_test(), max_label_width);
+  EXPECT_FLOAT_EQ(timeline_.current_timeline_width_for_test(),
+                  kMinTimelineWidth);
+}
+
+TEST_F(RealTimelineImGuiFixture,
+       SyncMinimapStateEmitsClampedLabelWidthOnWindowShrink) {
+  ImGuiIO& io = ImGui::GetIO();
+  io.DisplaySize = ImVec2(1280.0f, 720.0f);
+  timeline_.set_minimap_enabled(true);
+  timeline_.set_data_time_range({0.0, 1000.0});
+  timeline_.SetVisibleRange({0.0, 1000.0});
+  timeline_.set_label_width_for_test(880.0f);
+  std::vector<EventData> minimap_updates;
+  timeline_.set_event_callback([&](absl::string_view type, const EventData& d) {
+    if (type == kMinimapUpdated) minimap_updates.push_back(d);
+  });
+  SimulateFrame();
+  ASSERT_FALSE(minimap_updates.empty());
+  EXPECT_FLOAT_EQ(timeline_.GetLabelWidth(), 880.0f);
+  EXPECT_DOUBLE_EQ(
+      std::any_cast<double>(minimap_updates.back().at("labelWidthPx")), 880.0);
+
+  minimap_updates.clear();
+  io.DisplaySize = ImVec2(600.0f, 720.0f);
+  SimulateFrame();
+  const Pixel expected_clamped = 600.0f - ImGui::GetStyle().ScrollbarSize -
+                                 kTimelinePaddingRight - kMinTimelineWidth;
+  EXPECT_FLOAT_EQ(timeline_.GetLabelWidth(), expected_clamped);
+  EXPECT_FLOAT_EQ(timeline_.stored_label_width_for_test(), 880.0f);
+  ASSERT_EQ(minimap_updates.size(), 1u);
+  EXPECT_DOUBLE_EQ(
+      std::any_cast<double>(minimap_updates.back().at("labelWidthPx")),
+      static_cast<double>(expected_clamped));
+
+  minimap_updates.clear();
+  SimulateFrame();
+  EXPECT_TRUE(minimap_updates.empty());
+
+  io.DisplaySize = ImVec2(1280.0f, 720.0f);
+  SimulateFrame();
+  EXPECT_FLOAT_EQ(timeline_.GetLabelWidth(), 880.0f);
+  ASSERT_EQ(minimap_updates.size(), 1u);
+  EXPECT_DOUBLE_EQ(
+      std::any_cast<double>(minimap_updates.back().at("labelWidthPx")), 880.0);
+}
+
+TEST(TimelineTest, ClampLabelWidthRespectsViewportAndZeroWidth) {
+  ColorPalette palette = ColorPalette::Default();
+  Timeline timeline(palette);
+
+  EXPECT_FLOAT_EQ(timeline.ClampLabelWidth_for_test(880.0f, 0.0f), 880.0f);
+  EXPECT_FLOAT_EQ(timeline.ClampLabelWidth_for_test(880.0f, -10.0f), 880.0f);
+  EXPECT_FLOAT_EQ(timeline.ClampLabelWidth_for_test(2.0f, 600.0f),
+                  kMinLabelWidth);
+  EXPECT_FLOAT_EQ(timeline.ClampLabelWidth_for_test(880.0f, 600.0f),
+                  600.0f - kTimelinePaddingRight - kMinTimelineWidth);
+  EXPECT_FLOAT_EQ(timeline.ClampLabelWidth_for_test(250.0f, 1280.0f), 250.0f);
+}
+
+TEST_F(RealTimelineImGuiFixture, DrawSelectedTimeRangeUsesClampedLabelWidth) {
+  ImGuiIO& io = ImGui::GetIO();
+  io.DisplaySize = ImVec2(600.0f, 720.0f);
+  timeline_.set_data_time_range({0.0, 100.0});
+  timeline_.SetVisibleRange({0.0, 100.0});
+  timeline_.set_label_width_for_test(880.0f);
+  timeline_.AddSelectedTimeRange({0.0, 50.0});
+
+  ImGui::NewFrame();
+  timeline_.Draw();
+
+  ImGuiWindow* timeline_window = ImGui::FindWindowByName("Timeline viewer");
+  ASSERT_NE(timeline_window, nullptr);
+  ImGuiWindow* overlay_window = nullptr;
+  for (ImGuiWindow* child : timeline_window->DC.ChildWindows) {
+    if (absl::StrContains(child->Name, "SelectionOverlay")) {
+      overlay_window = child;
+      break;
+    }
+  }
+  ASSERT_NE(overlay_window, nullptr);
+
+  const Pixel clamped_label_width = timeline_.GetLabelWidth();
+  ASSERT_LT(clamped_label_width, 600.0f);
+  const ImU32 expected_top_color =
+      (ColorPalette::Default()
+           .GetColor(ColorPalette::Key::kSelection)
+           .value_or(kSelectedTimeRangeColor) &
+       0x00FFFFFF) |
+      (0x99 << 24);
+  float min_selection_x = std::numeric_limits<float>::max();
+  bool found_selection_rect = false;
+  for (const auto& vtx : overlay_window->DrawList->VtxBuffer) {
+    if (vtx.col == expected_top_color) {
+      min_selection_x = std::min(min_selection_x, vtx.pos.x);
+      found_selection_rect = true;
+    }
+  }
+  ImGui::EndFrame();
+
+  ASSERT_TRUE(found_selection_rect);
+  EXPECT_NEAR(min_selection_x, clamped_label_width, 1.0f);
+}
+
 TEST_F(MockTimelineImGuiFixture, ScrollDownWithDownArrowKey) {
   ImGui::GetIO().AddKeyEvent(ImGuiKey_DownArrow, true);
 
@@ -8709,6 +8940,35 @@ TEST_F(RealTimelineImGuiFixture, RevealEventClampsToMinVisibleWidth) {
   EXPECT_NEAR(timeline_.visible_range().start(), expected_start, 0.001);
 }
 
+TEST_F(RealTimelineImGuiFixture, RevealEventNearEdgesClampsToDataTimeRange) {
+  auto check_clamp = [&](double ev_start, TimeRange data_range,
+                         TimeRange initial_vis, double expect_start,
+                         double expect_end) {
+    FlameChartTimelineData data;
+    data.groups.push_back({.name = "Group 1",
+                           .start_level = 0,
+                           .nesting_level = 0,
+                           .expanded = true});
+    data.level_offsets = {0, 1};
+    data.level_event_indices = {0};
+    data.entry_names = {"ev"};
+    data.entry_levels = {0};
+    data.entry_start_times = {ev_start};
+    data.entry_total_times = {1.0};
+    timeline_.SetTimelineData(std::move(data));
+    timeline_.set_data_time_range(data_range);
+    timeline_.SetVisibleRange(initial_vis);
+    SimulateFrame();
+    ASSERT_GT(timeline_.px_per_time_unit(), 0.0);
+    timeline_.RevealEvent(0);
+    Animation::UpdateAll(1.0f);
+    EXPECT_DOUBLE_EQ(timeline_.visible_range().start(), expect_start);
+    EXPECT_DOUBLE_EQ(timeline_.visible_range().end(), expect_end);
+  };
+  check_clamp(105.0, {100.0, 20000.0}, {2000.0, 3000.0}, 100.0, 1100.0);
+  check_clamp(19995.0, {0.0, 20000.0}, {0.0, 1000.0}, 19000.0, 20000.0);
+}
+
 TEST_F(RealTimelineImGuiFixture, RevealEventInvalidIndexReturnsEarly) {
   FlameChartTimelineData data;
   data.entry_start_times.push_back(100.0);
@@ -8860,6 +9120,7 @@ TEST_F(RealTimelineImGuiFixture, RevealEventWithNaNDurationSetsMinDuration) {
   data.entry_start_times.push_back(1000.0);
   data.entry_total_times.push_back(std::numeric_limits<double>::quiet_NaN());
   timeline_.SetTimelineData(std::move(data));
+  timeline_.set_data_time_range({0.0, 20000.0});
 
   timeline_.SetVisibleRange({0.0, 500.0});
   SimulateFrame();
@@ -8884,6 +9145,7 @@ TEST_F(RealTimelineImGuiFixture, RevealEventWithZeroDurationSetsMinDuration) {
   data.entry_start_times.push_back(1000.0);
   data.entry_total_times.push_back(0.0);
   timeline_.SetTimelineData(std::move(data));
+  timeline_.set_data_time_range({0.0, 20000.0});
 
   timeline_.SetVisibleRange({0.0, 500.0});
   SimulateFrame();
@@ -13345,6 +13607,99 @@ TEST_F(RealTimelineImGuiFixture, CollapseAllHeaderHidesGroups) {
 
   // Verify Process A became hidden
   EXPECT_FALSE(timeline_.group_visible()[0]);
+}
+
+TEST(TimelineTest, RevealAndZoomEventExpandCollapsedTrackManagementSections) {
+  ColorPalette palette = ColorPalette::Default();
+  TestTimeline timeline(palette);
+  int redraws = 0;
+  timeline.set_redraw_callback([&]() { ++redraws; });
+  FlameChartTimelineData data;
+  int level = 0;
+  for (absl::string_view suffix : {"All", "Pinned", "Hidden", "Both"}) {
+    const int proc_idx = static_cast<int>(data.groups.size());
+    data.groups.push_back({.type = Group::Type::kFlame,
+                           .name = absl::StrCat("Process ", suffix),
+                           .start_level = level,
+                           .nesting_level = kProcessNestingLevel,
+                           .expanded = true,
+                           .child_indices = {proc_idx + 1},
+                           .level_count = 1,
+                           .has_children = true});
+    data.groups.push_back({.type = Group::Type::kFlame,
+                           .name = absl::StrCat("Thread ", suffix),
+                           .start_level = level++,
+                           .nesting_level = kThreadNestingLevel,
+                           .expanded = true,
+                           .parent_index = proc_idx,
+                           .level_count = 1});
+  }
+  data.groups.push_back({.type = Group::Type::kFlame,
+                         .name = "Process Direct",
+                         .start_level = level++,
+                         .nesting_level = kProcessNestingLevel,
+                         .expanded = true,
+                         .level_count = 1});
+  data.level_offsets = {0, 1, 2, 3, 4, 5};
+  data.level_event_indices = {0, 1, 2, 3, 4};
+  AddEvents(data, {{"ev_all", 10.0, 5.0, 0, 1},
+                   {"ev_pinned", 20.0, 5.0, 1, 2},
+                   {"ev_hidden", 30.0, 5.0, 2, 3},
+                   {"ev_both", 40.0, 5.0, 3, 4},
+                   {"ev_direct", 50.0, 5.0, 4, 5}});
+  timeline.set_track_management_enabled(true);
+  timeline.SetTimelineData(std::move(data));
+  timeline.set_data_time_range({0.0, 100.0});
+  timeline.SetVisibleRange({0.0, 100.0});
+  timeline.pin_track_for_test("Process Pinned");
+  timeline.HideTrack("Process Hidden");
+  timeline.pin_track_for_test("Process Both");
+  timeline.HideTrack("Process Both");
+  timeline.HideTrack("Process Direct");
+  timeline.set_header_all_expanded_for_test(false);
+  timeline.set_header_pinned_expanded_for_test(false);
+  timeline.set_header_hidden_expanded_for_test(false);
+  timeline.UpdateLevelPositions(timeline.timeline_data());
+  for (int g : {0, 2, 4, 6, 8}) ASSERT_FALSE(timeline.group_visible()[g]);
+
+  redraws = 0;
+  timeline.RevealEvent(0);
+  EXPECT_TRUE(timeline.header_all_expanded_for_test());
+  EXPECT_FALSE(timeline.header_pinned_expanded_for_test());
+  EXPECT_FALSE(timeline.header_hidden_expanded_for_test());
+  EXPECT_TRUE(timeline.group_visible()[0] && timeline.group_visible()[1]);
+  EXPECT_GT(redraws, 0);
+
+  redraws = 0;
+  timeline.ZoomEvent(1);
+  EXPECT_TRUE(timeline.header_pinned_expanded_for_test());
+  EXPECT_FALSE(timeline.header_hidden_expanded_for_test());
+  EXPECT_TRUE(timeline.group_visible()[2] && timeline.group_visible()[3]);
+  EXPECT_GT(redraws, 0);
+
+  redraws = 0;
+  timeline.RevealEvent(2);
+  EXPECT_TRUE(timeline.header_hidden_expanded_for_test());
+  EXPECT_TRUE(timeline.group_visible()[4] && timeline.group_visible()[5]);
+  EXPECT_GT(redraws, 0);
+
+  timeline.set_header_hidden_expanded_for_test(false);
+  timeline.set_header_pinned_expanded_for_test(false);
+  timeline.UpdateLevelPositions(timeline.timeline_data());
+  ASSERT_FALSE(timeline.group_visible()[6]);
+  timeline.ZoomEvent(3);
+  EXPECT_TRUE(timeline.header_hidden_expanded_for_test());
+  EXPECT_FALSE(timeline.header_pinned_expanded_for_test());
+  EXPECT_TRUE(timeline.group_visible()[6] && timeline.group_visible()[7]);
+
+  timeline.set_header_all_expanded_for_test(false);
+  timeline.set_header_hidden_expanded_for_test(false);
+  timeline.UpdateLevelPositions(timeline.timeline_data());
+  ASSERT_FALSE(timeline.group_visible()[8]);
+  timeline.RevealEvent(4);
+  EXPECT_TRUE(timeline.header_hidden_expanded_for_test());
+  EXPECT_FALSE(timeline.header_all_expanded_for_test());
+  EXPECT_TRUE(timeline.group_visible()[8]);
 }
 
 TEST_F(RealTimelineImGuiFixture, ExpandHiddenHeaderShowsHiddenGroups) {

@@ -39,7 +39,14 @@ time.
 `audit_leaf` also takes JAX arrays directly, sharded or not. The fixed-shape
 passes then run on the device of each shard through a backend module
 (`sqnr_stats_jax`), which `sqnr` loads only when the arrays are JAX arrays.
-Importing this module imports no array framework.
+Importing this module imports no array framework. Known limits of the device
+path: on TPU, 64-bit floats and integers wider than 16 bits are read to the
+host, and so are the 6-bit float formats on every platform. On TPU, the device
+kernels count bfloat16 subnormal values as zero. This can cause a false fail or
+a false pass on a leaf where subnormal values carry much of the signal or the
+error, for example a zero reference with subnormal candidate values. The
+derived checks whose work depends on the values also read each tile to the host
+(see `sqnr_stats_jax`).
 
 Public API:
   audit_leaf: Audits one output leaf (one or more shards) and runs the checks.
@@ -852,6 +859,20 @@ def _db(num: float, den: float) -> float:
   return -math.inf if num <= 0.0 else 10.0 * (math.log10(num) - math.log10(den))
 
 
+def _fmt2(x: float) -> str:
+  """Returns x with 2 decimals for a failed reason.
+
+  A value that rounds to zero prints as 0.00, not -0.00. The device and host
+  sums of a leaf can differ in the last bits, so a value near zero can have
+  either sign. This keeps the reason text the same on both paths.
+
+  Args:
+    x: The value to print.
+  """
+  s = f"{x:.2f}"
+  return "0.00" if s == "-0.00" else s
+
+
 def _min_db(num: np.ndarray, den: np.ndarray) -> float:
   """Smallest 10 log10(num / den), with the same edge cases as `_db`."""
   with np.errstate(all="ignore"):
@@ -1236,14 +1257,20 @@ def _scan_leaf(
   """
   n_f = n_el = n_nf = 0
   r_max = c_max = 0.0
-  for s_i, d_sl in d_tiles:
+
+  def start(s_i: int, d_sl: tuple[slice, ...]) -> Any:
     ref, cand = pairs[s_i]
     if runner is not None and (dt := runner.kernel_dtype(ref, cand)):
-      t = runner.scan_tile(dt, ref, cand, d_sl)
-    else:
-      t = sqnr_stats.scan_tile(
-          as_real(read(ref, d_sl)), as_real(read(cand, d_sl))
-      )
+      return runner.start_scan(dt, ref, cand, d_sl)
+    return None
+
+  def host(s_i: int, d_sl: tuple[slice, ...]) -> Any:
+    ref, cand = pairs[s_i]
+    return sqnr_stats.scan_tile(
+        as_real(read(ref, d_sl)), as_real(read(cand, d_sl))
+    )
+
+  for t in sqnr_stats.run_tiles(runner, d_tiles, start, host):
     if t is None:
       return None
     n_nf += t.n_non_finite
@@ -1370,14 +1397,20 @@ def _build_context(
   # per component. Each tile is shifted by its own minimum first.
   cn = 0
   ca = cmu = cm2 = np.zeros((3, c_dim))
-  for s_i, d_sl in d_tiles:
+
+  def start(s_i: int, d_sl: tuple[slice, ...]) -> Any:
     ref, cand = pairs[s_i]
     if runner is not None and (dt := runner.kernel_dtype(ref, cand)):
-      t = runner.core_tile(dt, ref, cand, d_sl, sh)
-    else:
-      t = sqnr_stats.core_tile(
-          as_real(read(ref, d_sl)), as_real(read(cand, d_sl)), sh
-      )
+      return runner.start_core(dt, ref, cand, d_sl, sh)
+    return None
+
+  def host(s_i: int, d_sl: tuple[slice, ...]) -> Any:
+    ref, cand = pairs[s_i]
+    return sqnr_stats.core_tile(
+        as_real(read(ref, d_sl)), as_real(read(cand, d_sl)), sh
+    )
+
+  for t in sqnr_stats.run_tiles(runner, d_tiles, start, host):
     if t is None:
       continue
     max_e = max(max_e, t.max_abs_err)
@@ -1493,14 +1526,22 @@ def _input_view_shift(
     over finite reference components. None when the view is not usable.
   """
   view_max = 0.0
-  for s_i, d_sl in ctx.disjoint_tiles:
+
+  def start(s_i: int, d_sl: tuple[slice, ...]) -> Any:
     ref, view = ctx.pairs[s_i][0], iv_shards[s_i]
     if ctx.runner is not None and (dt := ctx.runner.kernel_dtype(ref, view)):
-      t_max = ctx.runner.view_max_tile(dt, ref, view, d_sl)
-    else:
-      t_max = sqnr_stats.view_max_tile(
-          as_real(ctx.read(ref, d_sl)), as_real(ctx.read(view, d_sl))
-      )
+      return ctx.runner.start_view_max(dt, ref, view, d_sl)
+    return None
+
+  def host(s_i: int, d_sl: tuple[slice, ...]) -> Any:
+    ref, view = ctx.pairs[s_i][0], iv_shards[s_i]
+    return sqnr_stats.view_max_tile(
+        as_real(ctx.read(ref, d_sl)), as_real(ctx.read(view, d_sl))
+    )
+
+  for t_max in sqnr_stats.run_tiles(
+      ctx.runner, ctx.disjoint_tiles, start, host
+  ):
     if t_max is None:
       return None
     view_max = max(view_max, t_max)
@@ -1962,14 +2003,16 @@ def _v1_centered(
     if hd >= 0.0:
       floor = max(_V1_CENTERED_MIN_DB, hd)
       if g_cdb < floor:
-        reasons.append(f"{loc}: centered_snr_db {g_cdb:.2f} < {floor:.2f}")
+        reasons.append(
+            f"{loc}: centered_snr_db {_fmt2(g_cdb)} < {_fmt2(floor)}"
+        )
     else:
       # A clamped covariance of 0 leaves g_var, as the unclamped rule does.
       p_err = float(_projection_residual(g_var, g_cvar, g_eac, den_floor=0.0))
       if (p_db := _db(g_var, p_err)) < _V1_CENTERED_CORR_DB:
         reasons.append(
-            f"{loc}: centered_corr_snr_db {p_db:.2f} <"
-            f" {_V1_CENTERED_CORR_DB:.2f}"
+            f"{loc}: centered_corr_snr_db {_fmt2(p_db)} <"
+            f" {_fmt2(_V1_CENTERED_CORR_DB)}"
         )
   return g_cdb, reasons
 
@@ -2002,28 +2045,44 @@ def _v1_input_delta(
     if psi is None:
       continue
     rsig = dsig = derr = 0.0
-    for s_i, d_sl in d_tiles:
+
+    def start(
+        s_i: int,
+        d_sl: tuple[slice, ...],
+        iv_shards: Sequence[Any] = iv_shards,
+        psi: int = psi,
+    ) -> Any:
       ref, cand = pairs[s_i]
       if ctx.runner is not None and (
           dt := ctx.runner.kernel_dtype(ref, iv_shards[s_i], cand)
       ):
-        sums = ctx.runner.v1_delta_tile(
+        return ctx.runner.start_v1_delta(
             dt, ref, iv_shards[s_i], cand, d_sl, psi
         )
-        if sums is None:
-          continue
-        t_rsig, t_dsig, t_derr = sums
-      else:
-        rc = as_real(read(ref, d_sl))
-        if not np.any(m := np.isfinite(rc)):
-          continue
-        t_rsig, t_dsig, t_derr = sqnr_stats.v1_delta_tile(
-            rc,
-            m,
-            as_real(read(iv_shards[s_i], d_sl)),
-            as_real(read(cand, d_sl)),
-            psi,
-        )
+      return None
+
+    def host(
+        s_i: int,
+        d_sl: tuple[slice, ...],
+        iv_shards: Sequence[Any] = iv_shards,
+        psi: int = psi,
+    ) -> Any:
+      ref, cand = pairs[s_i]
+      rc = as_real(read(ref, d_sl))
+      if not np.any(m := np.isfinite(rc)):
+        return None
+      return sqnr_stats.v1_delta_tile(
+          rc,
+          m,
+          as_real(read(iv_shards[s_i], d_sl)),
+          as_real(read(cand, d_sl)),
+          psi,
+      )
+
+    for sums in sqnr_stats.run_tiles(ctx.runner, d_tiles, start, host):
+      if sums is None:
+        continue
+      t_rsig, t_dsig, t_derr = sums
       rsig += t_rsig
       dsig += t_dsig
       derr += t_derr
@@ -2046,7 +2105,8 @@ def _v1_input_delta(
   reasons = []
   if bad_delta is not None:
     reasons.append(
-        f"{loc}: min_delta_sqnr_db {bad_delta[1]:.2f} < {bad_delta[2]:.2f}"
+        f"{loc}: min_delta_sqnr_db {_fmt2(bad_delta[1])} <"
+        f" {_fmt2(bad_delta[2])}"
     )
   return min_ddb, reasons
 
@@ -2088,17 +2148,21 @@ def _six_gate_v1_checks(
   g_cdb, reasons = _v1_centered(ctx, target, loc)
   if block_db < target - _V1_BLOCK_MARGIN_DB:
     reasons.append(
-        f"{loc}: min_block_sqnr_db {block_db:.2f} <"
-        f" {target - _V1_BLOCK_MARGIN_DB:.2f}"
+        f"{loc}: min_block_sqnr_db {_fmt2(block_db)} <"
+        f" {_fmt2(target - _V1_BLOCK_MARGIN_DB)}"
     )
   if not ac_ok:
     reasons.append(f"{loc}: min_ac_snr_db failed AC survival")
   if m_cdb is not None:
-    reasons.append(f"{loc}: macro_corr_snr_db {m_cdb[0]:.2f} < {m_cdb[1]:.2f}")
+    reasons.append(
+        f"{loc}: macro_corr_snr_db {_fmt2(m_cdb[0])} < {_fmt2(m_cdb[1])}"
+    )
   min_ddb, d_reasons = _v1_input_delta(ctx, target, loc)
   reasons.extend(d_reasons)
   if pk > _V1_PEAK_MAX:
-    reasons.append(f"{loc}: peak_error_rms_ratio {pk:.2f} > {_V1_PEAK_MAX:.2f}")
+    reasons.append(
+        f"{loc}: peak_error_rms_ratio {_fmt2(pk)} > {_fmt2(_V1_PEAK_MAX)}"
+    )
   return _CheckOutcome(
       metrics=dict(
           centered_snr_db=g_cdb,
@@ -3259,19 +3323,19 @@ def _dc_spatial_report(
     r_b, bound = blocks.worst
     if r_b > bound:
       reasons.append(
-          f"{loc}: max_block_noise_ratio_db {10.0 * math.log10(r_b):.2f}"
-          f" > {10.0 * math.log10(bound):.2f}"
+          f"{loc}: max_block_noise_ratio_db {_fmt2(10.0 * math.log10(r_b))}"
+          f" > {_fmt2(10.0 * math.log10(bound))}"
       )
   metrics["max_error_ulp"] = spikes.max_ulp
   t_max, k_u = spikes.worst
   if t_max > spk_bound:
     # Both sides in ULP units of the worst element: |e| / u and its bound.
     reasons.append(
-        f"{loc}: max_error_ulp {t_max * k_u:.2f} > {spk_bound * k_u:.2f}"
+        f"{loc}: max_error_ulp {_fmt2(t_max * k_u)} > {_fmt2(spk_bound * k_u)}"
     )
   metrics["min_ac_snr_db"] = corr.min_ac_db
   for name, (p_db, p_fl) in sorted(corr.worst.items()):
-    reasons.append(f"{loc}: {name} {p_db:.2f} < {p_fl:.2f}")
+    reasons.append(f"{loc}: {name} {_fmt2(p_db)} < {_fmt2(p_fl)}")
   return metrics, reasons
 
 
@@ -3500,15 +3564,20 @@ def _dc_delta_ref_pass(
   """
   k_c = 2 if ctx.is_complex else 1
   n, sum_d, sum_y2, sum_d2 = (np.zeros(k_c) for _ in range(4))
-  for s_i, d_sl in ctx.row_tiles:
+
+  def start(s_i: int, d_sl: tuple[slice, ...]) -> Any:
     ref, view = ctx.pairs[s_i][0], iv_shards[s_i]
     if ctx.runner is not None and (dt := ctx.runner.kernel_dtype(ref, view)):
-      t_n, t_d, t_y2, t_d2 = ctx.runner.dc_delta_ref_tile(
-          dt, ref, view, d_sl, psi
-      )
-    else:
-      m, _, ru, xu = _dc_delta_tile(ctx, s_i, d_sl, view, psi)
-      t_n, t_d, t_y2, t_d2 = sqnr_stats.dc_delta_ref_tile(m, ru, xu)
+      return ctx.runner.start_dc_delta_ref(dt, ref, view, d_sl, psi)
+    return None
+
+  def host(s_i: int, d_sl: tuple[slice, ...]) -> Any:
+    m, _, ru, xu = _dc_delta_tile(ctx, s_i, d_sl, iv_shards[s_i], psi)
+    return sqnr_stats.dc_delta_ref_tile(m, ru, xu)
+
+  for t_n, t_d, t_y2, t_d2 in sqnr_stats.run_tiles(
+      ctx.runner, ctx.row_tiles, start, host
+  ):
     n += t_n
     sum_d += t_d
     sum_y2 += t_y2
@@ -3645,7 +3714,7 @@ def _dc_delta_gain_failure(
       bad = (
           float(g_gap[k]),
           (
-              f"{loc}: min_delta_sqnr_db {d_db:.2f} (gain"
+              f"{loc}: min_delta_sqnr_db {_fmt2(d_db)} (gain"
               f" {1.0 + dev[k] / d2[k]:.3g} of candidate - input on"
               f" reference - input, outside 1 +- {_DC_DELTA_GAIN_TOL:.2g})"
           ),
@@ -3713,7 +3782,7 @@ def _dc_delta_corr_failure(
       bad = (
           gap,
           (
-              f"{loc}: min_delta_sqnr_db {p_db[k]:.2f} < {p_fl[k]:.2f}"
+              f"{loc}: min_delta_sqnr_db {_fmt2(p_db[k])} < {_fmt2(p_fl[k])}"
               " (correlation of candidate - input with reference - input)"
           ),
       )
@@ -3815,7 +3884,7 @@ def _dc_input_delta(
       bad = (
           -math.inf,
           (
-              f"{loc}: min_delta_sqnr_db {d_db:.2f} < inf"
+              f"{loc}: min_delta_sqnr_db {_fmt2(d_db)} < inf"
               " (candidate equals an input view)"
           ),
       )
@@ -3912,11 +3981,11 @@ def _oracle_reasons(
   if o_r < threshold_db:
     return [
         f"{loc}: reference_below_floor: reference_oracle_sqnr_db"
-        f" {o_r:.2f} < {threshold_db:.2f}"
+        f" {_fmt2(o_r)} < {_fmt2(threshold_db)}"
     ]
   bound = min(threshold_db, o_r + config.oracle_delta_db)
   if o_c < bound:
-    return [f"{loc}: oracle_sqnr_db {o_c:.2f} < {bound:.2f}"]
+    return [f"{loc}: oracle_sqnr_db {_fmt2(o_c)} < {_fmt2(bound)}"]
   return []
 
 
@@ -3947,16 +4016,22 @@ def _oracle_non_finite_mismatches(
     different kind of value.
   """
   n_bad = 0
-  for s_i, d_sl in tiles:
+
+  def start(s_i: int, d_sl: tuple[slice, ...]) -> Any:
     ref, oracle = pairs[s_i][0], oracle_pairs[s_i]
     if runner is not None and (dt := runner.kernel_dtype(ref, oracle)):
-      n_bad += runner.oracle_non_finite_tile(dt, ref, oracle, d_sl)
-      continue
-    rc = as_real(read(ref, d_sl))
+      return runner.start_oracle_non_finite(dt, ref, oracle, d_sl)
+    return None
+
+  def host(s_i: int, d_sl: tuple[slice, ...]) -> int:
+    rc = as_real(read(pairs[s_i][0], d_sl))
     if np.all(np.isfinite(rc)):
-      continue
+      return 0
     oc = as_real(read(oracle_pairs[s_i], d_sl))
-    n_bad += sqnr_stats.oracle_non_finite_tile(rc, oc)
+    return sqnr_stats.oracle_non_finite_tile(rc, oc)
+
+  for t_bad in sqnr_stats.run_tiles(runner, tiles, start, host):
+    n_bad += t_bad
   return n_bad
 
 
@@ -3986,27 +4061,40 @@ def _oracle_sums(
     runner: A `sqnr_stats.DeviceRunner` for device arrays, or None.
   """
   o_max = 0.0
-  for s_i, d_sl in tiles:
+
+  def start_max(s_i: int, d_sl: tuple[slice, ...]) -> Any:
     oracle = oracle_pairs[s_i]
     if runner is not None and (dt := runner.kernel_dtype(oracle)):
-      t_max = runner.oracle_max_tile(dt, oracle, d_sl)
-    else:
-      t_max = sqnr_stats.oracle_max_tile(as_real(read(oracle, d_sl)))
+      return runner.start_oracle_max(dt, oracle, d_sl)
+    return None
+
+  def host_max(s_i: int, d_sl: tuple[slice, ...]) -> float:
+    return sqnr_stats.oracle_max_tile(as_real(read(oracle_pairs[s_i], d_sl)))
+
+  for t_max in sqnr_stats.run_tiles(runner, tiles, start_max, host_max):
     o_max = max(o_max, t_max)
   sh = math.frexp(max(data_max, o_max))[1]
   o_sig = e_c = e_r = 0.0
   n_bad = 0
-  for s_i, d_sl in tiles:
+
+  def start_sums(s_i: int, d_sl: tuple[slice, ...]) -> Any:
     oracle, (ref, cand) = oracle_pairs[s_i], pairs[s_i]
     if runner is not None and (dt := runner.kernel_dtype(oracle, ref, cand)):
-      t_bad, t_sums = runner.oracle_sums_tile(dt, oracle, ref, cand, d_sl, sh)
-    else:
-      t_bad, t_sums = sqnr_stats.oracle_sums_tile(
-          as_real(read(oracle, d_sl)),
-          as_real(read(ref, d_sl)),
-          as_real(read(cand, d_sl)),
-          sh,
-      )
+      return runner.start_oracle_sums(dt, oracle, ref, cand, d_sl, sh)
+    return None
+
+  def host_sums(s_i: int, d_sl: tuple[slice, ...]) -> Any:
+    oracle, (ref, cand) = oracle_pairs[s_i], pairs[s_i]
+    return sqnr_stats.oracle_sums_tile(
+        as_real(read(oracle, d_sl)),
+        as_real(read(ref, d_sl)),
+        as_real(read(cand, d_sl)),
+        sh,
+    )
+
+  for t_bad, t_sums in sqnr_stats.run_tiles(
+      runner, tiles, start_sums, host_sums
+  ):
     n_bad += t_bad
     if t_sums is None:
       continue
@@ -4428,7 +4516,7 @@ def _measured_report(audit: _LeafAudit, ctx: _LeafContext) -> SqnrLeafReport:
   if audit.oracle_pairs is None:
     if ctx.sqnr_db < audit.threshold_db:
       reasons.append(
-          f"{loc}: sqnr_db {ctx.sqnr_db:.2f} < {audit.threshold_db:.2f}"
+          f"{loc}: sqnr_db {_fmt2(ctx.sqnr_db)} < {_fmt2(audit.threshold_db)}"
       )
   else:
     o_metrics, o_reasons = _oracle_check(

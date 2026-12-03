@@ -21,6 +21,28 @@ has it (CPU, GPU), with 64-bit types enabled for that call only. On a device
 without float64 (TPU), and for the 6-bit float formats, `compute_dtype`
 returns None and `sqnr` reads those tiles to the host.
 
+Known limits:
+  - On TPU, 64-bit float leaves and leaves of integers wider than 16 bits do
+    not run on the device. `sqnr` reads them to the host tile by tile.
+  - The 6-bit float formats (float6_e2m3fn, float6_e3m2fn) do not run on the
+    device on any platform. `sqnr` reads them to the host tile by tile.
+  - On TPU, the device kernels count bfloat16 subnormal values
+    (|x| < 2**-126) as zero. The TPU flushes them in every operation that
+    reads bfloat16 values, a bitcast included, so the kernels cannot read
+    them from their bits. The checks that read tiles to the host see them.
+    The verdict can move either way. A false pass is possible: a zero
+    reference with subnormal candidate values, or an all-subnormal reference
+    with a wrong subnormal candidate, reads as exact on the device, so the
+    audit passes and the host checks do not run. A leaf of mostly subnormal
+    values can also fail on TPU and pass on the host (a false fail). When
+    normal values well above 2**-126 carry the signal and the error of the
+    leaf, the subnormal energy is too small to change the verdict. Subnormal
+    float32, float16 and 8-bit float values are exact.
+  - The device kernels give the per-tile sums of the fixed-shape passes.
+    The derived checks whose work depends on the values (the spatial,
+    correlation and fit passes) still read each tile to the host. On a large
+    leaf, these host passes take most of the audit time.
+
 This module imports only the standard library, NumPy, ml_dtypes, JAX and the
 xparity `sqnr_stats` module, so standalone benchmark harnesses can carry its
 source inline. Where the xparity package cannot be imported, it uses the

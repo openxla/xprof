@@ -17,6 +17,7 @@ import jax.numpy as jnp
 from jax.sharding import Mesh
 from jax.sharding import NamedSharding
 from jax.sharding import PartitionSpec as P
+import ml_dtypes
 import numpy as np
 
 from xprof.xparity import sqnr
@@ -293,6 +294,62 @@ class ParityTest(parameterized.TestCase):
   def test_low_sqnr_fails(self):
     self._check(*_noisy((256, 128), np.float32, eps=0.5))
 
+  def test_bfloat16_near_zero_reference_reason_text(self):
+    # A bfloat16 reference of values below its subnormal range is almost all
+    # zero. Its centered SNR is near 0 dB, and the device and host sums can
+    # give it opposite signs. The reason must print 0.00 on both paths.
+    rng = _rng(2)
+    ref = (rng.standard_normal((512, 384)) * 1e-41).astype(np.float32)
+    cand = ref * (1.0 + 1e-2 * rng.standard_normal(ref.shape)).astype(
+        np.float32
+    )
+    ref, cand = ref.astype(ml_dtypes.bfloat16), cand.astype(ml_dtypes.bfloat16)
+    want = sqnr.audit_leaf([(ref, cand)], config=sqnr.SqnrConfig.six_gate_v1())
+    got = sqnr.audit_leaf(
+        [(jnp.asarray(ref), jnp.asarray(cand))],
+        config=sqnr.SqnrConfig.six_gate_v1(),
+    )
+    self.assertEqual(got.failed_reasons, want.failed_reasons)
+    self.assertNotEmpty(want.failed_reasons)
+    for reason in want.failed_reasons:
+      self.assertNotIn("-0.00", reason)
+    self._check(ref, cand)
+
+  def test_batched_fetches_give_the_per_tile_results(self):
+    ref, cand = _noisy((1024, 384), np.float32, seed=9)
+    view = ref + np.float32(1e-4) * _rng(10).standard_normal(ref.shape).astype(
+        np.float32
+    )
+    oracle = ref + np.float32(1e-6)
+    real_fetch = sqnr_stats_jax.fetch
+    fetches = []
+
+    def spy(tree: Any) -> Any:
+      fetches.append(len(tree))
+      return real_fetch(tree)
+
+    reports = {}
+    n_fetches = {}
+    for batch in (1, sqnr_stats.FETCH_BATCH):
+      fetches.clear()
+      with (
+          mock.patch.object(sqnr_stats, "FETCH_BATCH", batch),
+          mock.patch.object(
+              sqnr_stats_jax, "fetch", autospec=True, side_effect=spy
+          ),
+      ):
+        reports[batch] = sqnr.audit_leaf(
+            [(jnp.asarray(ref), jnp.asarray(cand))],
+            input_views=[[jnp.asarray(view)]],
+            oracle_pairs=[jnp.asarray(oracle)],
+        ).to_dict()
+      self.assertNotEmpty(fetches)
+      self.assertLessEqual(max(fetches), batch)
+      n_fetches[batch] = len(fetches)
+    self.assertLess(n_fetches[sqnr_stats.FETCH_BATCH], n_fetches[1])
+    # The sums add up in tile order, so the reports are the same bit for bit.
+    self.assertEqual(reports[1], reports[sqnr_stats.FETCH_BATCH])
+
 
 class ShardTest(parameterized.TestCase):
   """Sharded leaves are audited per unique shard on the shard's device."""
@@ -346,6 +403,28 @@ class ShardTest(parameterized.TestCase):
         for got in (sharded, host_views):
           self.assertEqual(got.passed, want.passed)
           self.assertEqual(_diffs(want, got), {})
+
+  def test_candidate_equal_to_an_input_view_has_the_host_reason_text(self):
+    spec = P("a", "b")
+    index = [
+        tuple(slice(a, b) for a, b in box)
+        for box, _ in sqnr_stats_jax.unique_shards(self._put(self.ref, spec))
+    ]
+    want = sqnr.audit_leaf(
+        [(self.ref[i], self.view[i]) for i in index],
+        input_views=[[self.view[i] for i in index]],
+    )
+    got = sqnr.audit_leaf(
+        [(self._put(self.ref, spec), self._put(self.view, spec))],
+        input_views=[[self._put(self.view, spec)]],
+    )
+    self.assertFalse(want.passed)
+    self.assertIn(
+        "(candidate equals an input view)", " ".join(want.failed_reasons)
+    )
+    # The reason text, not only the verdict, is the same on both paths.
+    self.assertEqual(got.failed_reasons, want.failed_reasons)
+    self.assertEqual(_diffs(want, got), {})
 
   def test_replicated_shards_count_once(self):
     ref = self._put(self.ref, P(None, None))

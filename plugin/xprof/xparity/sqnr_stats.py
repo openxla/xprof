@@ -27,7 +27,7 @@ This module imports only the standard library, NumPy and ml_dtypes, so
 standalone benchmark harnesses can carry its source inline next to `sqnr`.
 """
 
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence
 import dataclasses
 import functools
 import importlib
@@ -1483,14 +1483,6 @@ def swapped(x: Any) -> TileSource:
   return TileSource(x, swap=True)
 
 
-def _is_complex_dtype(x: Any) -> bool:
-  """Returns whether x has a complex dtype, without reading x."""
-  try:
-    return np.dtype(x.dtype).kind == "c"
-  except (AttributeError, TypeError):
-    return bool(np.iscomplexobj(x))
-
-
 def _tile_count(shape: Sequence[int], sl: tuple[slice, ...]) -> int:
   """Returns the element count of x[sl] for an array x of this shape."""
   return math.prod(s.stop - s.start for s in full_slices(sl, shape))
@@ -1500,15 +1492,34 @@ def _tile_count(shape: Sequence[int], sl: tuple[slice, ...]) -> int:
 # `DeviceRunner`, so the audits of a process compile each kernel once per
 # dtype and padded tile length.
 _COMPILED: dict[tuple[str, Callable[..., Any], str], Any] = {}
+# Device tiles per fetch in `run_tiles`. A batch holds the small kernel
+# outputs of its tiles on the device until the fetch.
+FETCH_BATCH = 64
+
+
+@dataclasses.dataclass(frozen=True)
+class Pending:
+  """A device tile whose kernel has started and whose outputs are not fetched.
+
+  Attributes:
+    out: The kernel outputs on the device.
+    finish: Turns the fetched outputs into the tile result.
+  """
+
+  out: Any
+  finish: Callable[[Any], Any]
 
 
 class DeviceRunner:
-  """Runs the device kernels of one backend, one tile per call.
+  """Runs the device kernels of one backend.
 
-  Each method takes the kernel dtype from `kernel_dtype`, the operands and
-  the tile slices, and returns what the tile function of the same name
-  returns. `sqnr` calls the tile functions on host tiles instead when
-  `kernel_dtype` is None.
+  Each `_tile` method takes the kernel dtype from `kernel_dtype`, the
+  operands and the tile slices, and returns what the tile function of the
+  same name returns. `sqnr` calls the tile functions on host tiles instead
+  when `kernel_dtype` is None. Each `start_` method takes the same arguments,
+  starts the kernel and returns a `Pending`. `finish` then fetches the
+  outputs of many tiles at once. `run_tiles` uses them, so a pass over a leaf
+  needs one fetch per FETCH_BATCH tiles, not one per tile.
   """
 
   def __init__(self, backend: DeviceBackend):
@@ -1530,11 +1541,26 @@ class DeviceRunner:
     dtypes = []
     for a in arrays:
       dt = getattr(a, "dtype", None)
+      if dt is None:
+        dt = np.asarray(a).dtype
       try:
-        dtypes.append(np.dtype(np.asarray(a).dtype if dt is None else dt))
+        dtypes.append(np.dtype(dt))
       except TypeError:
-        return None
+        dtypes.append(dt)  # A framework dtype: the backend reads it.
     return self.backend.compute_dtype(dtypes, like)
+
+  def _is_complex(self, x: Any) -> bool:
+    """Returns whether operand x is complex, for a host or a device array.
+
+    `ArrayOps` methods take arrays of the backend. In a mixed leaf, x can be
+    a host array or list, so NumPy reads its dtype instead.
+
+    Args:
+      x: The untiled array of one operand.
+    """
+    if array_backend(x) == self.backend.NAME:
+      return self.backend.OPS.is_complex(x)
+    return bool(np.iscomplexobj(x))
 
   def _like(self, arrays: Sequence[Any]) -> Any:
     for a in arrays:
@@ -1542,14 +1568,24 @@ class DeviceRunner:
         return a
     return None
 
-  def _run(
+  def _launch(
       self,
       kernel: Callable[..., Any],
       dtype: str,
       operands: Sequence[TileOperand],
       sl: tuple[slice, ...],
   ) -> tuple[Any, int]:
-    """Returns (fetched kernel outputs, element count) for one tile."""
+    """Starts the kernel on one tile and does not wait for its outputs.
+
+    Args:
+      kernel: The kernel function, before `ArrayOps` and dtype are bound.
+      dtype: The kernel dtype.
+      operands: The operands, in the order of the kernel arguments.
+      sl: The slices of the tile.
+
+    Returns:
+      (kernel outputs on the device, element count of the tile).
+    """
     sources = [_source(op) for op in operands]
     n = _tile_count(sources[0].shape, sl)
     size = padded_size(n)
@@ -1566,15 +1602,98 @@ class DeviceRunner:
       _COMPILED[key] = self.backend.compile(
           functools.partial(kernel, self.backend.OPS, dtype), dtype
       )
-    out = _COMPILED[key](np.int32(n), *tiles)
-    return self.backend.fetch(out), n
+    return _COMPILED[key](np.int32(n), *tiles), n
+
+  def finish(self, pending: Sequence[Pending]) -> list[Any]:
+    """Fetches the outputs of started tiles at once and returns their results.
+
+    Args:
+      pending: Tiles from the `start_` methods.
+
+    Returns:
+      The result of each tile, in the order of `pending`, as the tile method
+      of the same name returns it.
+    """
+    if not pending:
+      return []
+    outs = self.backend.fetch([p.out for p in pending])
+    return [p.finish(out) for p, out in zip(pending, outs)]
+
+  def start_scan(
+      self, dtype: str, r: TileOperand, c: TileOperand, sl: tuple[slice, ...]
+  ) -> Pending:
+    out, n = self._launch(scan_kernel, dtype, (r, c), sl)
+    comps = 2 if self._is_complex(_source(r).array) else 1
+    return Pending(out, lambda res: scan_partials(res, n, comps, dtype))
+
+  def start_core(
+      self,
+      dtype: str,
+      r: TileOperand,
+      c: TileOperand,
+      sl: tuple[slice, ...],
+      shift: int,
+  ) -> Pending:
+    out, _ = self._launch(core_kernel, dtype, (r, c), sl)
+    return Pending(out, lambda res: core_partials(res, shift, dtype))
+
+  def start_view_max(
+      self, dtype: str, r: TileOperand, x: TileOperand, sl: tuple[slice, ...]
+  ) -> Pending:
+    out, _ = self._launch(view_max_kernel, dtype, (r, x), sl)
+    return Pending(out, lambda res: view_max_partials(res, dtype))
+
+  def start_v1_delta(
+      self,
+      dtype: str,
+      r: TileOperand,
+      x: TileOperand,
+      c: TileOperand,
+      sl: tuple[slice, ...],
+      psi: int,
+  ) -> Pending:
+    out, _ = self._launch(v1_delta_kernel, dtype, (r, x, c), sl)
+    return Pending(out, lambda res: v1_delta_partials(res, psi))
+
+  def start_dc_delta_ref(
+      self,
+      dtype: str,
+      r: TileOperand,
+      x: TileOperand,
+      sl: tuple[slice, ...],
+      psi: int,
+  ) -> Pending:
+    out, _ = self._launch(dc_delta_ref_kernel, dtype, (r, x), sl)
+    return Pending(out, lambda res: dc_delta_ref_partials(res, psi))
+
+  def start_oracle_non_finite(
+      self, dtype: str, r: TileOperand, o: TileOperand, sl: tuple[slice, ...]
+  ) -> Pending:
+    out, _ = self._launch(oracle_non_finite_kernel, dtype, (r, o), sl)
+    return Pending(out, int)
+
+  def start_oracle_max(
+      self, dtype: str, o: TileOperand, sl: tuple[slice, ...]
+  ) -> Pending:
+    out, _ = self._launch(oracle_max_kernel, dtype, (o,), sl)
+    return Pending(out, lambda res: _bits_to_float(res, dtype))
+
+  def start_oracle_sums(
+      self,
+      dtype: str,
+      o: TileOperand,
+      r: TileOperand,
+      c: TileOperand,
+      sl: tuple[slice, ...],
+      shift: int,
+  ) -> Pending:
+    out, _ = self._launch(oracle_sums_kernel, dtype, (o, r, c), sl)
+    return Pending(out, lambda res: oracle_sums_partials(res, shift))
 
   def scan_tile(
       self, dtype: str, r: TileOperand, c: TileOperand, sl: tuple[slice, ...]
   ) -> ScanTile | None:
-    out, n = self._run(scan_kernel, dtype, (r, c), sl)
-    comps = 2 if _is_complex_dtype(_source(r).array) else 1
-    return scan_partials(out, n, comps, dtype)
+    return self.finish([self.start_scan(dtype, r, c, sl)])[0]
 
   def core_tile(
       self,
@@ -1584,14 +1703,12 @@ class DeviceRunner:
       sl: tuple[slice, ...],
       shift: int,
   ) -> CoreTile | None:
-    out = self._run(core_kernel, dtype, (r, c), sl)[0]
-    return core_partials(out, shift, dtype)
+    return self.finish([self.start_core(dtype, r, c, sl, shift)])[0]
 
   def view_max_tile(
       self, dtype: str, r: TileOperand, x: TileOperand, sl: tuple[slice, ...]
   ) -> float | None:
-    out = self._run(view_max_kernel, dtype, (r, x), sl)[0]
-    return view_max_partials(out, dtype)
+    return self.finish([self.start_view_max(dtype, r, x, sl)])[0]
 
   def v1_delta_tile(
       self,
@@ -1602,8 +1719,7 @@ class DeviceRunner:
       sl: tuple[slice, ...],
       psi: int,
   ) -> tuple[float, float, float] | None:
-    out = self._run(v1_delta_kernel, dtype, (r, x, c), sl)[0]
-    return v1_delta_partials(out, psi)
+    return self.finish([self.start_v1_delta(dtype, r, x, c, sl, psi)])[0]
 
   def dc_delta_ref_tile(
       self,
@@ -1613,19 +1729,17 @@ class DeviceRunner:
       sl: tuple[slice, ...],
       psi: int,
   ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    out = self._run(dc_delta_ref_kernel, dtype, (r, x), sl)[0]
-    return dc_delta_ref_partials(out, psi)
+    return self.finish([self.start_dc_delta_ref(dtype, r, x, sl, psi)])[0]
 
   def oracle_non_finite_tile(
       self, dtype: str, r: TileOperand, o: TileOperand, sl: tuple[slice, ...]
   ) -> int:
-    return int(self._run(oracle_non_finite_kernel, dtype, (r, o), sl)[0])
+    return self.finish([self.start_oracle_non_finite(dtype, r, o, sl)])[0]
 
   def oracle_max_tile(
       self, dtype: str, o: TileOperand, sl: tuple[slice, ...]
   ) -> float:
-    bits = self._run(oracle_max_kernel, dtype, (o,), sl)[0]
-    return _bits_to_float(bits, dtype)
+    return self.finish([self.start_oracle_max(dtype, o, sl)])[0]
 
   def oracle_sums_tile(
       self,
@@ -1636,5 +1750,36 @@ class DeviceRunner:
       sl: tuple[slice, ...],
       shift: int,
   ) -> tuple[int, tuple[float, float, float] | None]:
-    out = self._run(oracle_sums_kernel, dtype, (o, r, c), sl)[0]
-    return oracle_sums_partials(out, shift)
+    return self.finish([self.start_oracle_sums(dtype, o, r, c, sl, shift)])[0]
+
+
+def run_tiles(
+    runner: DeviceRunner | None,
+    tiles: Sequence[tuple[int, tuple[slice, ...]]],
+    start: Callable[[int, tuple[slice, ...]], Pending | None],
+    host: Callable[[int, tuple[slice, ...]], Any],
+) -> Iterator[Any]:
+  """Yields the result of each tile, in the order of `tiles`.
+
+  Device tiles run in batches of FETCH_BATCH tiles: the kernels of a batch
+  start first, then one fetch copies all their outputs to the host. A host
+  tile is computed when its turn comes, so the host holds one host tile at a
+  time. The caller adds the results in tile order, so the sums do not depend
+  on the batching.
+
+  Args:
+    runner: The device runner, or None when every tile is a host tile.
+    tiles: (shard index, slices) of each tile.
+    start: Starts a device tile. Returns None for a tile of the host.
+    host: Computes a host tile.
+  """
+  if runner is None:
+    for s_i, sl in tiles:
+      yield host(s_i, sl)
+    return
+  for i0 in range(0, len(tiles), FETCH_BATCH):
+    batch = tiles[i0 : i0 + FETCH_BATCH]
+    pending = [start(s_i, sl) for s_i, sl in batch]
+    done = iter(runner.finish([p for p in pending if p is not None]))
+    for (s_i, sl), p in zip(batch, pending):
+      yield host(s_i, sl) if p is None else next(done)

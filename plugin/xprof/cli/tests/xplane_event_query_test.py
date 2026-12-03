@@ -87,6 +87,138 @@ class FilterTest(parameterized.TestCase):
     with self.assertRaises(ValueError):
       q.compile_filter(expr)
 
+  @parameterized.named_parameters(
+      (
+          "huge_positive_exponent",
+          "offset_ps == 1e99999999",
+          "Numeric exponent out of range",
+      ),
+      (
+          "huge_uppercase_exponent",
+          "offset_ps == 1E99999999",
+          "Numeric exponent out of range",
+      ),
+      (
+          "huge_negative_exponent",
+          "offset_ps == 1e-99999999",
+          "Numeric exponent out of range",
+      ),
+      (
+          "exponent_just_above_limit",
+          "offset_ps == 1e31",
+          "Numeric exponent out of range",
+      ),
+      (
+          "exponent_just_below_neg_limit",
+          "offset_ps == 1e-31",
+          "Numeric exponent out of range",
+      ),
+      (
+          "literal_just_above_len_limit",
+          f"offset_ps == {'1' * 65}",
+          "Numeric literal too long",
+      ),
+      (
+          "hundred_digit_literal",
+          f"offset_ps == {'9' * 100}",
+          "Numeric literal too long",
+      ),
+  )
+  def test_numeric_bounds_reject_extreme_literals(
+      self, expr, expected_regex
+  ):
+    with self.assertRaisesRegex(ValueError, expected_regex):
+      q.compile_filter(expr)
+
+  @parameterized.named_parameters(
+      (
+          "offset_eq_match",
+          "offset_ps == 1700000000000000000123",
+          1_700_000_000_000_000_000_123,
+          True,
+      ),
+      (
+          "offset_eq_neighbor_mismatch",
+          "offset_ps == 1700000000000000000123",
+          1_700_000_000_000_000_000_124,
+          False,
+      ),
+      (
+          "offset_lt_true",
+          "offset_ps < 1700000000000000000124",
+          1_700_000_000_000_000_000_123,
+          True,
+      ),
+      (
+          "offset_lt_false_at_equal",
+          "offset_ps < 1700000000000000000124",
+          1_700_000_000_000_000_000_124,
+          False,
+      ),
+      (
+          "offset_ge_false_below",
+          "offset_ps >= 1700000000000000000124",
+          1_700_000_000_000_000_000_123,
+          False,
+      ),
+      (
+          "offset_ge_true_at_equal",
+          "offset_ps >= 1700000000000000000124",
+          1_700_000_000_000_000_000_124,
+          True,
+      ),
+      (
+          "start_ps_eq_neighbor_mismatch",
+          "start_ps == 1700000000000000000123",
+          1_700_000_000_000_000_000_124,
+          False,
+      ),
+      (
+          "end_ps_eq_match",
+          "end_ps == 1700000000000000000173",
+          1_700_000_000_000_000_000_123,
+          True,
+      ),
+      (
+          "end_ps_eq_neighbor_mismatch",
+          "end_ps == 1700000000000000000173",
+          1_700_000_000_000_000_000_124,
+          False,
+      ),
+  )
+  def test_epoch_scale_precision(self, expr, offset_ps, expected):
+    self.assertEqual(
+        q.compile_filter(expr)(_rec(offset_ps=offset_ps, duration_ps=50)),
+        expected,
+    )
+
+  def test_epoch_scale_duration_precision(self):
+    predicate = q.compile_filter("duration_ps == 1700000000000000000123")
+    self.assertTrue(predicate(_rec(duration_ps=1_700_000_000_000_000_000_123)))
+    self.assertFalse(predicate(_rec(duration_ps=1_700_000_000_000_000_000_124)))
+
+  @parameterized.named_parameters(
+      ("us_exact_match", "duration == 1.5us", 1_500_000, True),
+      ("us_off_by_1ps", "duration == 1.5us", 1_500_001, False),
+      ("ns_fractional_exact", "duration_ns == 0.05", 50, True),
+      ("ns_fractional_mismatch", "duration_ns == 0.05", 51, False),
+      ("sub_ps_fraction_eq_false", "duration_ps == 50.5", 50, False),
+      ("sub_ps_fraction_lt_true", "duration_ps < 50.5", 50, True),
+      ("sub_ps_fraction_lt_false", "duration_ps < 50.5", 51, False),
+      ("sub_ps_fraction_gt_true", "duration_ps > 49.5", 50, True),
+      ("seconds_fractional", "duration == 1.5s", 1_500_000_000_000, True),
+      ("max_exponent_bound", "duration_ps < 1e30", 50, True),
+      ("min_exponent_bound", "duration_ps > 1e-30", 50, True),
+      ("max_literal_len_bound", f"duration_ps < {'9' * 64}", 50, True),
+  )
+  def test_fractional_units_and_numeric_bounds(
+      self, expr, duration_ps, expected
+  ):
+    self.assertEqual(
+        q.compile_filter(expr)(_rec(duration_ps=duration_ps)),
+        expected,
+    )
+
 
 class GroupingTest(absltest.TestCase):
 

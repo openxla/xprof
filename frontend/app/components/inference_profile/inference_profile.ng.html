@@ -27,10 +27,16 @@
   <h2 class="section-title">Request level analysis</h2>
   <div class="section-content">
     <!-- Request properties. -->
-    <div class="session_text">
+    <div
+      class="session_text"
+      *ngIf="allRequestProperties[selectedIndex]?.throughput != null && allRequestProperties[selectedIndex]?.throughput !== ''"
+    >
       <b>Request throughput: {{ allRequestProperties[selectedIndex]?.throughput }} requests/sec</b>
     </div>
-    <div class="session_text">
+    <div
+      class="session_text"
+      *ngIf="allRequestProperties[selectedIndex]?.averageLatencyMs != null && allRequestProperties[selectedIndex]?.averageLatencyMs !== ''"
+    >
       <b>Request average Latency: {{ allRequestProperties[selectedIndex]?.averageLatencyMs }} ms</b>
     </div>
 
@@ -50,7 +56,7 @@
       </mat-form-field>
       <!-- TODO(go/progressbar-aria): Replace the aria-label with a better description, e.g. "Fetching user data" -->
       <mat-progress-bar color="primary" mode="indeterminate" *ngIf="loading" aria-label="Loading"></mat-progress-bar>
-      <table *ngIf="!loading" [dataView]="requestView" page="enable" pageSize="1000"></table>
+      <table *ngIf="!loading" [dataView]="requestView" page="enable" [pageSize]="1000"></table>
     </div>
   </div>
 </div>
@@ -60,10 +66,16 @@
   <h2 class="section-title">Batch level analysis</h2>
   <div class="section-content">
     <!-- Batch properties. -->
-    <div class="session_text">
+    <div
+      class="session_text"
+      *ngIf="allBatchProperties[selectedIndex]?.throughput != null && allBatchProperties[selectedIndex]?.throughput !== ''"
+    >
       <b>Batch throughput: {{ allBatchProperties[selectedIndex]?.throughput }} batches/sec</b>
     </div>
-    <div class="session_text">
+    <div
+      class="session_text"
+      *ngIf="allBatchProperties[selectedIndex]?.averageLatencyMs != null && allBatchProperties[selectedIndex]?.averageLatencyMs !== ''"
+    >
       <b>Batch average Latency: {{ allBatchProperties[selectedIndex]?.averageLatencyMs }} ms</b>
     </div>
 
@@ -116,7 +128,7 @@
       </mat-form-field>
       <!-- TODO(go/progressbar-aria): Replace the aria-label with a better description, e.g. "Fetching user data" -->
       <mat-progress-bar color="primary" mode="indeterminate" *ngIf="loading" aria-label="Loading"></mat-progress-bar>
-      <table *ngIf="!loading" [dataView]="batchView" page="enable" pageSize="1000"></table>
+      <table *ngIf="!loading" [dataView]="batchView" page="enable" [pageSize]="1000"></table>
     </div>
   </div>
 </div>
@@ -128,8 +140,7 @@
     <div>
       <!-- TODO(go/progressbar-aria): Replace the aria-label with a better description, e.g. "Fetching user data" -->
       <mat-progress-bar color="primary" mode="indeterminate" *ngIf="loading" aria-label="Loading"></mat-progress-bar>
-      <table *ngIf="!loading" [dataView]="tensorPatternView" page="enable" pageSize="1000"></table>
+      <table *ngIf="!loading" [dataView]="tensorPatternView" page="enable" [pageSize]="1000"></table>
     </div>
   </div>
 </div>
-<table></table>

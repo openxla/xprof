@@ -1772,7 +1772,11 @@ export class StaticKernelViewer implements OnInit, AfterViewInit, OnDestroy {
   }
 
   async onInitializeWasm(): Promise<void> {
-    if (this.isInitializing || this.traceViewerModule !== null) {
+    if (
+      this.isDestroyed ||
+      this.isInitializing ||
+      this.traceViewerModule !== null
+    ) {
       return;
     }
     this.isInitializing = true;
@@ -1828,7 +1832,7 @@ export class StaticKernelViewer implements OnInit, AfterViewInit, OnDestroy {
    * list.
    */
   async loadKernelList(): Promise<void> {
-    if (!this.sessionId) {
+    if (this.isDestroyed || !this.sessionId) {
       return;
     }
     const requestId = ++this.listRequestId;
@@ -1840,15 +1844,25 @@ export class StaticKernelViewer implements OnInit, AfterViewInit, OnDestroy {
     let failed = false;
     try {
       const response = await this.cache.loadList(this.listKey, {
-        fetchList: () =>
-          firstValueFrom(
-            this.dataService.getData(
-              this.sessionId,
-              this.tool,
-              this.host,
-              new Map<string, string>([['request_type', 'list']]),
-            ),
-          ),
+        fetchList: () => {
+          if (this.isDestroyed || requestId !== this.listRequestId) {
+            return Promise.reject(new DOMException('Aborted', 'AbortError'));
+          }
+          return firstValueFrom(
+            this.dataService
+              .getData(
+                this.sessionId,
+                this.tool,
+                this.host,
+                new Map<string, string>([['request_type', 'list']]),
+                // Handle failures via the viewer's own error state so 404s on
+                // unsupported sessions or mid-load redirects do not leave a
+                // global error banner.
+                {ignoreError: true},
+              )
+              .pipe(takeUntil(this.destroyed)),
+          );
+        },
         // The backend lists no kernels when it cannot read the profile, which
         // could be temporary.
         isCacheable: hasKernels,
@@ -1856,6 +1870,9 @@ export class StaticKernelViewer implements OnInit, AfterViewInit, OnDestroy {
       groups = buildKernelGroups(response);
       runEnvironment = parseRunEnvironment(response);
     } catch (error) {
+      if (this.isDestroyed || requestId !== this.listRequestId) {
+        return;
+      }
       console.error('Failed to fetch kernel list:', error);
       failed = true;
     }
@@ -2569,18 +2586,24 @@ export class StaticKernelViewer implements OnInit, AfterViewInit, OnDestroy {
       if (typeof fromRoute === 'string' && fromRoute) {
         return fromRoute;
       }
-      const fromSearch = searchParams?.get(key);
-      if (fromSearch) {
-        return fromSearch;
-      }
       const fromLocation = locationParams?.get(key);
-      return fromLocation ? fromLocation : undefined;
+      if (fromLocation) {
+        return fromLocation;
+      }
+      const fromSearch = searchParams?.get(key);
+      return fromSearch ? fromSearch : undefined;
     };
 
+    const readSession = (read: (key: string) => unknown): string | undefined =>
+      ['run', 'sessionId', 'session_id']
+        .map(read)
+        .find((val): val is string => typeof val === 'string' && Boolean(val));
+
     this.sessionId =
-      params['sessionId'] ??
-      getParam('run') ??
-      getParam('sessionId') ??
+      params['sessionId'] ||
+      readSession((key) => queryParams[key]) ||
+      readSession((key) => locationParams?.get(key)) ||
+      readSession((key) => searchParams?.get(key)) ||
       this.sessionId;
     this.host = getParam('host') ?? DEFAULT_HOST;
     const listKey = `${this.sessionId}|${this.host}`;
@@ -3444,7 +3467,7 @@ export class StaticKernelViewer implements OnInit, AfterViewInit, OnDestroy {
           this.lastReplacedSearch !== newSearch)
       ) {
         this.lastReplacedSearch = newSearch;
-        this.location.replaceState(url.pathname, decodeURIComponent(newSearch));
+        this.location.replaceState(url.pathname, newSearch);
       }
     }
   }

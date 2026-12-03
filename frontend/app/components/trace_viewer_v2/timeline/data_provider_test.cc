@@ -7739,6 +7739,146 @@ TEST_F(DataProviderTest,
 }
 
 TEST_F(DataProviderTest,
+       LateEnclosingParentAfterCompactionUsesCoveredChildDuration) {
+  constexpr int kNumBridgedChildren = 300000;
+  constexpr int kNumDroppedChildPairs = 150000;
+  constexpr absl::string_view kBridgedParentName = "late_bridged_parent";
+  constexpr absl::string_view kDroppedParentName = "late_dropped_parent";
+
+  ParsedTraceEvents batch1;
+  batch1.flame_events.reserve(4 + kNumBridgedChildren +
+                              2 * kNumDroppedChildPairs);
+  batch1.flame_events.push_back(CreateProcessEvent(/*pid=*/1, "host_process"));
+  batch1.flame_events.push_back(
+      CreateThreadEvent(/*pid=*/1, /*tid=*/1, "bridged_thread"));
+  batch1.flame_events.push_back(
+      CreateThreadEvent(/*pid=*/1, /*tid=*/2, "dropped_thread"));
+
+  // Track 1: 300,000 leaf spans (dur = 1.0 us, gap = 1.0 us) that coalesce
+  // across gaps during compaction. True child duration sum is 300,000 us.
+  AppendSpanSeries(batch1.flame_events, /*base_id=*/10, /*pid=*/1, /*tid=*/1,
+                   "bridged_child", kNumBridgedChildren, /*start_ts=*/0.0,
+                   /*step_ts=*/2.0, /*dur=*/1.0);
+
+  // Track 2: 150,000 positive-duration spans (dur = 1.0 us) interleaved with
+  // 150,000 zero-duration spans that block gap coalescing, forcing compaction
+  // to drop positive-duration siblings. True child duration sum is 150,000 us.
+  EventId next_id = 1000000;
+  for (int i = 0; i < kNumDroppedChildPairs; ++i) {
+    const Microseconds ts = static_cast<Microseconds>(i) * 10.0;
+    batch1.flame_events.push_back(MakeSpan(Phase::kComplete, next_id++,
+                                           /*pid=*/1, /*tid=*/2,
+                                           "dropped_child", ts, /*dur=*/1.0));
+    batch1.flame_events.push_back(MakeSpan(Phase::kComplete, next_id++,
+                                           /*pid=*/1, /*tid=*/2, "zero_barrier",
+                                           ts + 5.0, /*dur=*/0.0));
+  }
+
+  ParsedTraceEvents batch2;
+  batch2.flame_events.push_back(MakeSpan(Phase::kComplete, 9000001, /*pid=*/1,
+                                         /*tid=*/1, kBridgedParentName,
+                                         /*ts=*/0.0, /*dur=*/1000000.0));
+  batch2.flame_events.push_back(MakeSpan(Phase::kComplete, 9000002, /*pid=*/1,
+                                         /*tid=*/2, kDroppedParentName,
+                                         /*ts=*/0.0, /*dur=*/2000000.0));
+
+  data_provider_.BeginIncrementalLoad(timeline_);
+  data_provider_.AppendTraceEventsIncremental(std::move(batch1), timeline_);
+  EXPECT_TRUE(data_provider_.was_compacted());
+  data_provider_.MarkFinishingIncrementalLoad();
+  data_provider_.AppendTraceEventsIncremental(std::move(batch2), timeline_);
+  data_provider_.FinishIncrementalLoad();
+
+  const FlameChartTimelineData& data = timeline_.timeline_data();
+  const std::optional<size_t> bridged_parent_idx =
+      FindEntryIndexByName(data, kBridgedParentName);
+  ASSERT_THAT(bridged_parent_idx, Ne(std::nullopt));
+  EXPECT_NEAR(data.entry_self_times[*bridged_parent_idx], 700000.0, 1e-3);
+
+  const std::optional<size_t> dropped_parent_idx =
+      FindEntryIndexByName(data, kDroppedParentName);
+  ASSERT_THAT(dropped_parent_idx, Ne(std::nullopt));
+  EXPECT_NEAR(data.entry_self_times[*dropped_parent_idx], 1850000.0, 1e-3);
+}
+
+TEST_F(DataProviderTest,
+       LateNestedParentsAcrossCompactionRoundsPreserveSelfTime) {
+  constexpr int kChildrenPerBatch = 300000;
+  constexpr absl::string_view kMidParentName = "mid_parent";
+  constexpr absl::string_view kOuterParentName = "outer_parent";
+  constexpr absl::string_view kRestoredOuterName = "restored_outer_parent";
+  constexpr absl::string_view kInsertedMidName = "inserted_mid_parent";
+
+  // Track 1: Compact batch 1 -> late `mid_parent` + second compaction ->
+  // late `outer_parent` enclosing both `mid_parent` and batch 2's leaves.
+  // Track 2: `restored_outer_parent` + 300k compacted children -> late
+  // `inserted_mid_parent` arriving between `restored_outer_parent` and its
+  // compacted children.
+  ParsedTraceEvents batch1;
+  batch1.flame_events.reserve(5 + 2 * kChildrenPerBatch);
+  batch1.flame_events.push_back(CreateProcessEvent(/*pid=*/1, "host_process"));
+  batch1.flame_events.push_back(
+      CreateThreadEvent(/*pid=*/1, /*tid=*/1, "multi_round_thread"));
+  batch1.flame_events.push_back(
+      CreateThreadEvent(/*pid=*/1, /*tid=*/2, "mid_insert_thread"));
+  AppendSpanSeries(batch1.flame_events, /*base_id=*/10, /*pid=*/1, /*tid=*/1,
+                   "batch1_leaf", kChildrenPerBatch, /*start_ts=*/0.0,
+                   /*step_ts=*/2.0, /*dur=*/1.0);
+  batch1.flame_events.push_back(MakeSpan(Phase::kComplete, 1, /*pid=*/1,
+                                         /*tid=*/2, kRestoredOuterName,
+                                         /*ts=*/0.0, /*dur=*/1000000.0));
+  AppendSpanSeries(batch1.flame_events, /*base_id=*/1000000, /*pid=*/1,
+                   /*tid=*/2, "under_outer_leaf", kChildrenPerBatch,
+                   /*start_ts=*/0.0, /*step_ts=*/2.0, /*dur=*/1.0);
+
+  ParsedTraceEvents batch2;
+  batch2.flame_events.reserve(2 + kChildrenPerBatch);
+  batch2.flame_events.push_back(MakeSpan(Phase::kComplete, 8000001, /*pid=*/1,
+                                         /*tid=*/1, kMidParentName, /*ts=*/0.0,
+                                         /*dur=*/600000.0));
+  AppendSpanSeries(batch2.flame_events, /*base_id=*/2000000, /*pid=*/1,
+                   /*tid=*/1, "batch2_leaf", kChildrenPerBatch,
+                   /*start_ts=*/1000000.0, /*step_ts=*/2.0, /*dur=*/1.0);
+  batch2.flame_events.push_back(MakeSpan(Phase::kComplete, 8000002, /*pid=*/1,
+                                         /*tid=*/2, kInsertedMidName,
+                                         /*ts=*/0.0, /*dur=*/600000.0));
+
+  ParsedTraceEvents batch3;
+  batch3.flame_events.push_back(MakeSpan(Phase::kComplete, 9000001, /*pid=*/1,
+                                         /*tid=*/1, kOuterParentName,
+                                         /*ts=*/0.0, /*dur=*/2000000.0));
+
+  data_provider_.BeginIncrementalLoad(timeline_);
+  data_provider_.AppendTraceEventsIncremental(std::move(batch1), timeline_);
+  EXPECT_TRUE(data_provider_.was_compacted());
+  data_provider_.AppendTraceEventsIncremental(std::move(batch2), timeline_);
+  data_provider_.MarkFinishingIncrementalLoad();
+  data_provider_.AppendTraceEventsIncremental(std::move(batch3), timeline_);
+  data_provider_.FinishIncrementalLoad();
+
+  const FlameChartTimelineData& data = timeline_.timeline_data();
+  const std::optional<size_t> mid_idx =
+      FindEntryIndexByName(data, kMidParentName);
+  ASSERT_THAT(mid_idx, Ne(std::nullopt));
+  EXPECT_NEAR(data.entry_self_times[*mid_idx], 300000.0, 1e-3);
+
+  const std::optional<size_t> outer_idx =
+      FindEntryIndexByName(data, kOuterParentName);
+  ASSERT_THAT(outer_idx, Ne(std::nullopt));
+  EXPECT_NEAR(data.entry_self_times[*outer_idx], 1100000.0, 1e-3);
+
+  const std::optional<size_t> inserted_mid_idx =
+      FindEntryIndexByName(data, kInsertedMidName);
+  ASSERT_THAT(inserted_mid_idx, Ne(std::nullopt));
+  EXPECT_NEAR(data.entry_self_times[*inserted_mid_idx], 300000.0, 1e-3);
+
+  const std::optional<size_t> restored_outer_idx =
+      FindEntryIndexByName(data, kRestoredOuterName);
+  ASSERT_THAT(restored_outer_idx, Ne(std::nullopt));
+  EXPECT_NEAR(data.entry_self_times[*restored_outer_idx], 400000.0, 1e-3);
+}
+
+TEST_F(DataProviderTest,
        DisabledIncrementalFetchSkipsCompactionAndRefetchTracksLastLoadFlag) {
   timeline_.set_incremental_fetch_enabled(false);
   constexpr int kNumEvents = 265001;

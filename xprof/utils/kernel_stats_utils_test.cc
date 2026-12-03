@@ -15,6 +15,8 @@ limitations under the License.
 
 #include "xprof/utils/kernel_stats_utils.h"
 
+#include <cstdint>
+#include <limits>
 #include <string>
 
 #include <gmock/gmock.h>
@@ -329,6 +331,72 @@ TEST(KernelStatsUtilsTest, TestInsertOrUpdateKernelReport) {
   InsertOrUpdateKernelReport(kr, krv2, &dst2);
   InsertOrUpdateKernelReport(kr, krv1, &dst2);
   EXPECT_THAT(dst2[kr], FieldsAre(2600, 500, 1200, 3));
+}
+
+TEST(KernelStatsUtilsTest, MissingBlockAndGridDimsDefaultToOne) {
+  KernelReport empty_dims;
+  empty_dims.set_name("kernel_a");
+  empty_dims.set_op_name("op_a");
+
+  KernelReport explicit_ones;
+  explicit_ones.set_name("kernel_a");
+  explicit_ones.set_op_name("op_a");
+  for (int i = 0; i < 3; ++i) {
+    explicit_ones.add_block_dim(1);
+    explicit_ones.add_grid_dim(1);
+  }
+
+  KernelReport partial_dims;
+  partial_dims.set_name("kernel_a");
+  partial_dims.set_op_name("op_a");
+  partial_dims.add_block_dim(32);
+  partial_dims.add_grid_dim(4);
+
+  KernelReport padded_partial;
+  padded_partial.set_name("kernel_a");
+  padded_partial.set_op_name("op_a");
+  padded_partial.add_block_dim(32);
+  padded_partial.add_block_dim(1);
+  padded_partial.add_block_dim(1);
+  padded_partial.add_grid_dim(4);
+  padded_partial.add_grid_dim(1);
+  padded_partial.add_grid_dim(1);
+
+  EXPECT_TRUE(KernelReportEqualToComparator()(empty_dims, explicit_ones));
+  EXPECT_FALSE(KernelReportLessThanComparator()(empty_dims, explicit_ones));
+  EXPECT_FALSE(KernelReportLessThanComparator()(explicit_ones, empty_dims));
+  EXPECT_TRUE(KernelReportEqualToComparator()(partial_dims, padded_partial));
+  EXPECT_TRUE(KernelReportLessThanComparator()(empty_dims, partial_dims));
+
+  KernelReportMap reports;
+  InsertOrUpdateKernelReport(empty_dims, {100, 100, 100, 1}, &reports);
+  InsertOrUpdateKernelReport(explicit_ones, {200, 50, 150, 2}, &reports);
+  InsertOrUpdateKernelReport(partial_dims, {300, 300, 300, 1}, &reports);
+  InsertOrUpdateKernelReport(padded_partial, {300, 100, 200, 3}, &reports);
+
+  KernelStatsDb db;
+  CopyTopKDurationKernelReportsToDb(reports, &db);
+  ASSERT_EQ(db.reports_size(), 2);
+  EXPECT_EQ(db.reports(0).total_duration_ns(), 600);
+  EXPECT_EQ(db.reports(0).occurrences(), 4);
+  EXPECT_EQ(db.reports(1).total_duration_ns(), 300);
+  EXPECT_EQ(db.reports(1).occurrences(), 3);
+}
+
+TEST(KernelStatsUtilsTest, CopyTopKClampsOccurrencesAtUint32Max) {
+  KernelReport report;
+  report.set_name("overflow_kernel");
+  report.set_op_name("op_overflow");
+  KernelReportMap reports;
+  const uint64_t kOverflowOccurrences =
+      static_cast<uint64_t>(std::numeric_limits<uint32_t>::max()) + 42;
+  InsertOrUpdateKernelReport(report, {5000, 1, 10, kOverflowOccurrences},
+                             &reports);
+
+  KernelStatsDb db;
+  CopyTopKDurationKernelReportsToDb(reports, &db);
+  ASSERT_EQ(db.reports_size(), 1);
+  EXPECT_EQ(db.reports(0).occurrences(), std::numeric_limits<uint32_t>::max());
 }
 
 }  // namespace

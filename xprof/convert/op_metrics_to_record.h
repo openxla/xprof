@@ -289,9 +289,10 @@ inline void SetRooflineMetrics(const Metrics& metrics, const PerfEnv& perf_env,
     // access as HBM access.
     hbm_bytes = metrics.bytes_accessed();
   }
-  int64_t device_time_ps = apply_time_scale_factor
-                               ? metrics.normalized_time_ps()
-                               : metrics.time_ps();
+  uint64_t device_time_ps =
+      (apply_time_scale_factor && metrics.normalized_time_ps() > 0)
+          ? metrics.normalized_time_ps()
+          : metrics.time_ps();
   record->set_hbm_bw(tsl::profiler::GibibytesPerSecond(
       hbm_bytes, tsl::profiler::PicoToNano(metrics.time_ps())));
   record->set_cmem_read_bw(tsl::profiler::GibibytesPerSecond(
@@ -331,8 +332,10 @@ inline void SetRooflineMetrics(const Metrics& metrics, const PerfEnv& perf_env,
   double bottleneck_operational_intensity = 0;
   double peak_flops =
       tsl::profiler::TeraToGiga(perf_env.peak_tera_flops_per_second());
-  double flops_utilization =
-      tsl::profiler::SafeDivide(record->measured_flop_rate(), peak_flops);
+  double flops_rate = apply_time_scale_factor
+                          ? GigaFlopsPerSecondPerCoreNormalizedOnDvfs(metrics)
+                          : record->measured_flop_rate();
+  double flops_utilization = tsl::profiler::SafeDivide(flops_rate, peak_flops);
   if (bottleneck_utilization < flops_utilization) {
     bottleneck_resource = kCompute;
     bottleneck_utilization = flops_utilization;

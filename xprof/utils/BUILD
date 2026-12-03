@@ -126,9 +126,19 @@ cc_test(
 
 cc_library(
     name = "html_utils",
+    srcs = ["html_utils.cc"],
     hdrs = ["html_utils.h"],
     deps = [
         "@com_google_absl//absl/strings",
+    ],
+)
+
+cc_test(
+    name = "html_utils_test",
+    srcs = ["html_utils_test.cc"],
+    deps = [
+        ":html_utils",
+        "@com_google_googletest//:gtest_main",
     ],
 )
 

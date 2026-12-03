@@ -1174,6 +1174,7 @@ cc_test(
         ":unified_profile_processor_factory",
         ":unified_roofline_model_processor",
         ":unified_tools_registration",
+        "//plugin/xprof/protobuf:flat_op_metrics_proto_cc",
         "//plugin/xprof/protobuf:hardware_types_proto_cc",
         "//plugin/xprof/protobuf:op_metrics_proto_cc",
         "//plugin/xprof/protobuf:op_stats_proto_cc",
@@ -1283,7 +1284,10 @@ cc_test(
     srcs = ["op_metrics_to_record_test.cc"],
     deps = [
         ":op_metrics_to_record",
+        "//plugin/xprof/protobuf:hardware_types_proto_cc",
         "//plugin/xprof/protobuf:op_metrics_proto_cc",
+        "//plugin/xprof/protobuf:op_stats_proto_cc",
+        "//plugin/xprof/protobuf:roofline_model_proto_cc",
         "@com_google_googletest//:gtest_main",
     ],
 )
@@ -1322,6 +1326,7 @@ cc_library(
     deps = [
         "//plugin/xprof/protobuf:source_info_proto_cc",
         "@com_google_absl//absl/strings",
+        "@org_xprof//xprof/utils:html_utils",
     ],
 )
 
@@ -2215,7 +2220,6 @@ cc_library(
         ":megascale_stats_processor",
         ":memory_profile_processor",
         ":memory_viewer_processor",
-        ":multi_xspace_to_inference_stats",
         ":op_profile_processor",
         ":overview_page_processor",
         ":pod_viewer_processor",
@@ -2271,13 +2275,19 @@ cc_test(
     srcs = ["xplane_to_tools_data_test.cc"],
     deps = [
         ":file_utils",
+        ":inference_stats_processor",
         ":kernel_viewer_registry",
         ":repository",
         ":tool_options",
+        ":unified_session_snapshot",
         ":xplane_to_tools_data",
         "//file/base",
         "//file/base:options_cc",
         "//file/base:path",
+        "//plugin/xprof/protobuf:hardware_types_proto_cc",
+        "//plugin/xprof/protobuf:op_metrics_proto_cc",
+        "//plugin/xprof/protobuf:op_stats_proto_cc",
+        "@com_github_nlohmann_json//:json",
         "@com_google_absl//absl/cleanup",
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:status_matchers",
@@ -3266,6 +3276,7 @@ cc_library(
         "@com_google_absl//absl/algorithm:container",
         "@com_google_absl//absl/log",
         "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/strings",
         "@com_google_absl//absl/strings:str_format",
         "@com_google_absl//absl/strings:string_view",
@@ -3273,11 +3284,9 @@ cc_library(
         "@org_xprof//xprof/utils:event_span",
         "@tsl//tsl/platform:platform_port",
         "@tsl//tsl/profiler/protobuf:xplane_proto_cc",
-        "@xla//xla/tsl/platform:statusor",
         "@xla//xla/tsl/profiler/utils:device_utils",
         "@xla//xla/tsl/profiler/utils:group_events",
         "@xla//xla/tsl/profiler/utils:math_utils",
-        "@xla//xla/tsl/profiler/utils:tf_xplane_visitor",
         "@xla//xla/tsl/profiler/utils:tpu_xplane_utils",
         "@xla//xla/tsl/profiler/utils:xplane_schema",
         "@xla//xla/tsl/profiler/utils:xplane_utils",
@@ -3292,6 +3301,8 @@ cc_test(
         ":inference_stats",
         ":multi_xspace_to_inference_stats",
         ":repository",
+        "//plugin/xprof/protobuf:inference_stats_proto_cc",
+        "@com_github_nlohmann_json//:json",
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/strings",
@@ -3497,11 +3508,25 @@ cc_test(
 
 cc_library(
     name = "url_utils",
-    srcs = [tf_profiler_alias("@org_xprof//xprof/convert/", "url_utils.cc")],
+    srcs = [
+        "url_utils_common.cc",
+        tf_profiler_alias("@org_xprof//xprof/convert/", "url_utils.cc"),
+    ],
     hdrs = ["url_utils.h"],
     visibility = ["//visibility:private"],
     deps = [
         "@com_google_absl//absl/strings",
+        "@com_google_protobuf//:protobuf",
+        "@org_xprof//xprof/utils:html_utils",
+    ],
+)
+
+cc_test(
+    name = "url_utils_test",
+    srcs = [tf_profiler_alias("@org_xprof//xprof/convert/", "url_utils_test.cc")],
+    deps = [
+        ":url_utils",
+        "@com_google_googletest//:gtest_main",
         "@com_google_protobuf//:protobuf",
     ],
 )

@@ -15,6 +15,7 @@ limitations under the License.
 #include "xprof/convert/multi_xspace_to_inference_stats.h"
 
 #include <algorithm>
+#include <cstdint>
 #include <memory>
 #include <string>
 #include <utility>
@@ -23,17 +24,17 @@ limitations under the License.
 #include "absl/algorithm/container.h"
 #include "absl/log/log.h"
 #include "absl/status/status.h"
+#include "absl/status/statusor.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/str_format.h"
 #include "absl/strings/str_join.h"
 #include "absl/strings/string_view.h"
 #include "google/protobuf/arena.h"
+#include "google/protobuf/repeated_field.h"
 #include "google/protobuf/repeated_ptr_field.h"
-#include "xla/tsl/platform/statusor.h"
 #include "xla/tsl/profiler/utils/device_utils.h"
 #include "xla/tsl/profiler/utils/group_events.h"
 #include "xla/tsl/profiler/utils/math_utils.h"
-#include "xla/tsl/profiler/utils/tf_xplane_visitor.h"
 #include "xla/tsl/profiler/utils/tpu_xplane_utils.h"
 #include "xla/tsl/profiler/utils/xplane_schema.h"
 #include "xla/tsl/profiler/utils/xplane_utils.h"
@@ -59,6 +60,20 @@ using ::tensorflow::profiler::DataTable;
 using tsl::profiler::FindMutablePlanesWithPrefix;
 using tsl::profiler::FindMutablePlaneWithName;
 using tsl::profiler::PicoToMilli;
+
+std::string TraceViewerLinkOrNa(
+    absl::string_view session_id, int64_t group_id, int32_t host_id,
+    const google::protobuf::RepeatedField<int64_t>& related_ids) {
+  if (group_id == -1) {
+    return "N/A";
+  }
+  std::string url =
+      GenerateTraceViewerUrl(session_id, group_id, host_id, related_ids);
+  if (url.empty()) {
+    return "N/A";
+  }
+  return Linkify(url, "link");
+}
 
 SampledInferenceStatsProto GetSampledInferenceStatsProto(
     const InferenceStats& inference_stats, absl::string_view request_column,
@@ -256,10 +271,9 @@ void AddRequestDetails(const tensorflow::profiler::RequestDetail& request,
     row->AddNumberCell(PicoToMilli(request.host_postprocessing_ps()));
     row->AddNumberCell(PicoToMilli(request.idle_time_ps()));
   }
-  row->AddTextCell(Linkify(
-      GenerateTraceViewerUrl(session_id, request.request_id(),
-                             request.host_id(), request.related_batch_ids()),
-      "link"));
+  row->AddTextCell(TraceViewerLinkOrNa(session_id, request.request_id(),
+                                       request.host_id(),
+                                       request.related_batch_ids()));
 }
 
 // Convert requests from proto format to data table.
@@ -360,13 +374,8 @@ void AddBatchDetails(const tensorflow::profiler::BatchDetail& batch,
   } else {
     row->AddTextCell(absl::StrJoin(batch.program_ids(), ", "));
   }
-  row->AddTextCell(
-      batch.batch_id() == -1
-          ? "N/A"
-          : Linkify(GenerateTraceViewerUrl(session_id, batch.batch_id(),
-                                           batch.host_id(),
-                                           /*related_ids=*/{}),
-                    "link"));
+  row->AddTextCell(TraceViewerLinkOrNa(session_id, batch.batch_id(),
+                                       batch.host_id(), /*related_ids=*/{}));
 }
 
 // Convert batches from proto format to data table.
@@ -522,7 +531,8 @@ std::unique_ptr<DataTable> GenerateMetaDataTable(
   data_table->AddCustomProperty("hasBatching", has_batching ? "true" : "false");
   has_tensor_pattern =
       !inference_stats.tensor_pattern_db().tensor_pattern().empty();
-  data_table->AddCustomProperty("hasTensorPattern", "false");
+  data_table->AddCustomProperty("hasTensorPattern",
+                                has_tensor_pattern ? "true" : "false");
   data_table->AddColumn(TableColumn("model_name", "string", "Model Name"));
   for (const auto& model_id : sorted_model_ids) {
     TableRow* row = data_table->AddRow();
@@ -542,8 +552,8 @@ void SortModelIds(const InferenceStats& inference_stats,
   absl::c_sort(sorted_model_ids);
 }
 
-std::string InferenceStatsToDataTableJson(
-    const InferenceStats& inference_stats) {
+std::string InferenceStatsToDataTableJson(const InferenceStats& inference_stats,
+                                          absl::string_view session_id) {
   std::vector<std::string> sorted_model_ids;
   SortModelIds(inference_stats, sorted_model_ids);
 
@@ -555,7 +565,7 @@ std::string InferenceStatsToDataTableJson(
   GeneratePerModelInferenceDataTables(
       inference_stats, inference_stats.sampled_inference_stats(),
       sorted_model_ids, per_model_inference_tables, has_batching,
-      has_tensor_pattern, "", true);
+      has_tensor_pattern, session_id, /*is_tpu=*/true);
   std::vector<std::string> data_table_json_vec;
   data_table_json_vec.push_back(meta_table->ToJson());
   for (auto& table : per_model_inference_tables) {

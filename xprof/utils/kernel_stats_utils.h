@@ -53,11 +53,6 @@ struct KernelReportEqualToComparator {
   bool operator()(const KernelReport& lhs, const KernelReport& rhs) const;
 };
 
-// Sorts kernel reports by total duration descendingly.
-// Keeps only the top kernel reports with long kernel duration in the given
-// KernelStatsDb. Kernel reports with shorter kernel duration are dropped.
-void SortAndKeepTopKDurationKernelReportsInDb(KernelStatsDb* kernel_stats_db);
-
 struct KernelReportValue {
   uint64_t total_duration_ns = 0;
   uint64_t min_duration_ns = 0;
@@ -65,8 +60,36 @@ struct KernelReportValue {
   uint64_t occurrences = 0;
 };
 
+// Extracts aggregated timing and occurrence metrics from a KernelReport.
+inline KernelReportValue KernelReportValueFromReport(
+    const KernelReport& report) {
+  KernelReportValue value;
+  value.total_duration_ns = report.total_duration_ns();
+  value.min_duration_ns = report.min_duration_ns();
+  value.max_duration_ns = report.max_duration_ns();
+  value.occurrences = report.occurrences();
+  return value;
+}
+
+// Returns the block dimension at `index`, or 1 if absent (matching
+// ParseKernelLaunchParams defaults). Hashing, equality, and ordering must all
+// use this helper so KernelReportMap invariants hold.
+inline uint32_t KernelBlockDim(const KernelReport& report, int index) {
+  return index >= 0 && index < report.block_dim_size() ? report.block_dim(index)
+                                                       : 1;
+}
+
+// Returns the grid dimension at `index`, or 1 if absent (matching
+// ParseKernelLaunchParams defaults). Hashing, equality, and ordering must all
+// use this helper so KernelReportMap invariants hold.
+inline uint32_t KernelGridDim(const KernelReport& report, int index) {
+  return index >= 0 && index < report.grid_dim_size() ? report.grid_dim(index)
+                                                      : 1;
+}
+
 struct KernelKeyWrap {
   const KernelReport* key;
+
   template <typename H>
   friend H AbslHashValue(H h, KernelKeyWrap wrap) {
     // Kernel reports are grouped by these fields, hence they are used as
@@ -76,12 +99,12 @@ struct KernelKeyWrap {
         std::move(h),
         wrap.key->is_kernel_using_tensor_core(),
         wrap.key->is_op_tensor_core_eligible(),
-        wrap.key->block_dim(0),
-        wrap.key->block_dim(1),
-        wrap.key->block_dim(2),
-        wrap.key->grid_dim(0),
-        wrap.key->grid_dim(1),
-        wrap.key->grid_dim(2),
+        KernelBlockDim(*wrap.key, 0),
+        KernelBlockDim(*wrap.key, 1),
+        KernelBlockDim(*wrap.key, 2),
+        KernelGridDim(*wrap.key, 0),
+        KernelGridDim(*wrap.key, 1),
+        KernelGridDim(*wrap.key, 2),
         wrap.key->registers_per_thread(),
         wrap.key->static_shmem_bytes(),
         wrap.key->dynamic_shmem_bytes(),

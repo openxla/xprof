@@ -912,6 +912,53 @@ class CheckHostBoundnessToolTest(absltest.TestCase):
       self.assertNotEqual(call.kwargs["tool_name"], "trace_viewer.json")
     self.mock_client.get_hosts.assert_not_called()
 
+  def test_not_host_bound_when_utilization_viewer_lacks_mxu_counters(self):
+    low_dc_overview = [
+        {"p": {"device_duty_cycle_percent": "15.0%"}},
+        {"p": {"steptime_ms_average": "100.0"}, "rows": [{}] * 10},
+        {
+            "p": {
+                "device_core_count": "8",
+                "host_count": "1",
+                "device_type": "TPU v5p",
+            }
+        },
+    ]
+    hlo_data = {
+        "byCategory": {
+            "children": [{
+                "name": "matmul",
+                "metrics": {"occurrences": 1, "rawTime": 3000.0},
+            }]
+        }
+    }
+    util_csv_without_mxu = (
+        "Host,Device,Sample,Node,Name,Achieved,Peak,Unit\n"
+        "0,0,0,0,HBM Rd+Wr,5.0,100.0,bytes\n"
+        "0,0,0,0,ICI (Read),5.0,100.0,bytes\n"
+        "0,0,0,0,ICI (Write),5.0,100.0,bytes\n"
+        "0,0,0,0,Scalar Unit,50.0,100.0,instructions\n"
+    )
+    self.mock_client.get_hosts.return_value = []
+    self.mock_client.fetch.side_effect = [
+        ("application/json", json.dumps(low_dc_overview)),
+        ("application/json", json.dumps(hlo_data)),
+        ("application/json", b"{}"),
+        ("text/csv", util_csv_without_mxu.encode("utf-8")),
+    ]
+
+    result = json.loads(
+        check_host_boundness_tool.check_host_boundness("tpu-no-mxu-session")
+    )
+
+    self.assertEqual(result["status"], "NOT_HOST_BOUND")
+    self.assertEqual(result["metrics"]["mxu_idleness_percent"], 0.0)
+    self.assertEqual(
+        result["metrics"]["hbm_bandwidth_utilization_percent"], 5.0
+    )
+    self.assertEqual(result["metrics"]["ici_read_utilization_percent"], 5.0)
+    self.assertEqual(result["metrics"]["ici_write_utilization_percent"], 5.0)
+
 
 if __name__ == "__main__":
   absltest.main()

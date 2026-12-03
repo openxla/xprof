@@ -1613,7 +1613,6 @@ cc_library(
         "@org_xprof//xprof/utils:flat_op_metrics_db_utils",
         "@org_xprof//xprof/utils:kernel_stats_utils",
         "@org_xprof//xprof/utils:op_metrics_db_utils",
-        "@xla//xla/tsl/platform:types",
         "@xla//xla/tsl/profiler/utils:math_utils",
     ],
 )

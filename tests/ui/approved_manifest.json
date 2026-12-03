@@ -86,21 +86,21 @@
     },
     "compute.op_profile_and_stats:05_switch_tool_Framework Op Stats": {
       "decision": "INTENTIONAL",
-      "diff_hash": "027cac490852f404",
-      "rationale": "Intentional rewording of one inline script comment in static/index.html (runtime.js fallback note); comment text only, 0 pixel or network diff.",
-      "timestamp": "2026-12-13T02:52:11.869761+00:00"
+      "diff_hash": "b427784ad40e74cf",
+      "rationale": "Intentional Framework Op Stats Measured Memory BW column header fix from GBytes/Sec to GiB/s matching GibiBytesPerSecondPerCore.",
+      "timestamp": "2026-12-12T08:47:00.000000+00:00"
     },
     "compute.op_profile_and_stats:06_filter_table_rows_dot_general": {
       "decision": "INTENTIONAL",
-      "diff_hash": "34f7f9d516138b41",
-      "rationale": "Intentional rewording of one inline script comment in static/index.html (runtime.js fallback note); comment text only, 0 pixel or network diff.",
-      "timestamp": "2026-12-13T02:52:11.869761+00:00"
+      "diff_hash": "c8e2f6a7fa87e55e",
+      "rationale": "Intentional Framework Op Stats Measured Memory BW column header fix from GBytes/Sec to GiB/s matching GibiBytesPerSecondPerCore.",
+      "timestamp": "2026-12-12T08:47:00.000000+00:00"
     },
     "compute.op_profile_and_stats:07_sort_table_column_#Occurrences": {
       "decision": "INTENTIONAL",
-      "diff_hash": "fb69ab4524ad6b3e",
-      "rationale": "Intentional rewording of one inline script comment in static/index.html (runtime.js fallback note); comment text only, 0 pixel or network diff.",
-      "timestamp": "2026-12-13T02:52:11.869761+00:00"
+      "diff_hash": "29070867236d98e7",
+      "rationale": "Intentional Framework Op Stats Measured Memory BW column header fix from GBytes/Sec to GiB/s matching GibiBytesPerSecondPerCore.",
+      "timestamp": "2026-12-12T08:47:00.000000+00:00"
     },
     "compute.op_profile_and_stats:08_switch_tool_HLO Op Stats": {
       "decision": "INTENTIONAL",

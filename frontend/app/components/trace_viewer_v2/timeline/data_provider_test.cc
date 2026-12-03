@@ -12220,5 +12220,51 @@ TEST_F(DataProviderTest,
   EXPECT_FALSE(refetch_tec_tracks->expanded);
   EXPECT_FALSE(refetch_tec0->expanded);
 }
+
+TEST_F(DataProviderTest,
+       ProcessTraceEventsIgnoresStaleFilteredRefetchWithoutClearingState) {
+  ParsedTraceEvents overview_events;
+  overview_events.full_timespan = {0.0, 100.0};
+  overview_events.flame_events = {
+      CreateProcessEvent(1, "Process 1"),
+      CreateThreadEvent(1, 10, "Thread 10"),
+      CreateCompleteEvent(1, 10, "overview_op", 1000.0, 100.0),
+  };
+  data_provider_.ProcessTraceEvents(overview_events, timeline_);
+  timeline_.InitializeLastFetchRequestRange(timeline_.data_time_range());
+  timeline_.MarkCurrentDataAsFullOverview();
+  timeline_.set_is_incremental_loading(false);
+
+  // Zoom in to start an in-flight refetch, then zoom back out to restore the
+  // overview and latch the stale-refetch guard.
+  timeline_.SetVisibleRange({1000.0, 2000.0});
+  timeline_.MaybeRequestData();
+  timeline_.SetVisibleRange({0.0, 100000.0});
+  timeline_.MaybeRequestData();
+  ASSERT_TRUE(timeline_.ShouldIgnoreStaleFilteredRefetch());
+
+  // Establish active DataProvider incremental state before a stale filtered
+  // ProcessTraceEvents() arrives.
+  data_provider_.BeginIncrementalLoad(timeline_);
+  ASSERT_TRUE(data_provider_.last_load_was_refetch());
+  ASSERT_TRUE(data_provider_.HasPendingRefetchUpdate());
+
+  ParsedTraceEvents stale_filtered;
+  stale_filtered.visible_range_from_url = {1.0, 2.0};
+  stale_filtered.full_timespan = {0.0, 100.0};
+  stale_filtered.flame_events = {
+      CreateCompleteEvent(1, 10, "stale_op", 1500.0, 50.0),
+  };
+  timeline_.set_is_incremental_loading(true);
+  data_provider_.ProcessTraceEvents(stale_filtered, timeline_);
+
+  EXPECT_FALSE(timeline_.is_incremental_loading());
+  EXPECT_TRUE(timeline_.is_showing_full_overview());
+  EXPECT_THAT(timeline_.timeline_data().entry_names,
+              ElementsAre("overview_op"));
+  EXPECT_TRUE(data_provider_.last_load_was_refetch());
+  EXPECT_TRUE(data_provider_.HasPendingRefetchUpdate());
+  data_provider_.FinishIncrementalLoad();
+}
 }  // namespace
 }  // namespace traceviewer

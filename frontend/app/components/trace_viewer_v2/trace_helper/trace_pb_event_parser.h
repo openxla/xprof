@@ -89,9 +89,26 @@ void CancelIncrementalTraceEvents(DataProvider& data_provider,
 void CancelIncrementalTraceEvents();
 #endif
 
+// Aborts an in-flight incremental loading session after a non-abort fetch or
+// parse error, rolling back uncommitted timeline state and recording the failed
+// fetch range to avoid a per-frame retry loop.
+void FailIncrementalTraceEvents(DataProvider& data_provider,
+                                Timeline& timeline);
+#ifdef __EMSCRIPTEN__
+void FailIncrementalTraceEvents();
+#endif
+
+// Clears any active incremental session state and releases the persistent
+// compressed/block cache when switching datasets.
+void ResetIncrementalTraceEvents(DataProvider& data_provider);
+#ifdef __EMSCRIPTEN__
+void ResetIncrementalTraceEvents();
+#endif
+
 // Restores the stashed full-trace overview in O(1) time when zooming back out
 // from a filtered window, avoiding re-decompression and re-parsing.
-bool RestoreFullTraceOverviewIfAvailable(Timeline& timeline);
+bool RestoreFullTraceOverviewIfAvailable(DataProvider& data_provider,
+                                         Timeline& timeline);
 #ifdef __EMSCRIPTEN__
 bool RestoreFullTraceOverviewIfAvailable();
 #endif
@@ -112,8 +129,9 @@ bool HasCachedTraceEventsIncremental();
 // flushed to `timeline`. Remains false when no session is
 // active and across all subsequent sessions (both range-filtered and
 // unfiltered refetches as well as cached-store replays), and resets to false
-// on BeginIncrementalTraceEvents(), FinishIncrementalTraceEvents(), and
-// CancelIncrementalTraceEvents().
+// on BeginIncrementalTraceEvents(), FinishIncrementalTraceEvents(),
+// CancelIncrementalTraceEvents(), FailIncrementalTraceEvents(), and
+// ResetIncrementalTraceEvents().
 bool HasFlushedIncrementalTraceEvents();
 
 void SetMaxCachedPackedBytesForTest(size_t max_bytes);

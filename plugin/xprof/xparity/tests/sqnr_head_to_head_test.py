@@ -235,11 +235,10 @@ class BackendTest(absltest.TestCase):
     self.assertEqual(got.dtype, np.float64)
     np.testing.assert_array_equal(np.asarray(got), x)
 
-  def test_other_backends_raise(self):
-    for backend in (sqnr_stats.BACKEND_TORCH, "nope"):
-      with self.subTest(backend):
-        with self.assertRaisesRegex(ValueError, "Unsupported backend"):
-          h2h._on_backend(np.ones(2), backend)
+  def test_unknown_backend_raises(self):
+    # The PyTorch path is in tests/google/sqnr_stats_torch_test.py.
+    with self.assertRaisesRegex(ValueError, "Unsupported backend"):
+      h2h._on_backend(np.ones(2), "nope")
 
 
 class WorkersTest(absltest.TestCase):

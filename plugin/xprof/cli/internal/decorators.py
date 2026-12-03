@@ -330,23 +330,22 @@ class Cache:
         self._conn = None
 
 
+# Result statuses that are never cached: errors, and timeouts or partial results
+# that a retry with a longer deadline may resolve.
+_UNCACHED_STATUSES = ("ERROR", "INTERNAL_ERROR", "TIMEOUT", "PARTIAL")
+
+
 def _is_error_payload(value: Any) -> bool:
   """Checks if a payload represents an error that should not be cached."""
   if isinstance(value, dict):
-    return "error" in value or value.get("status") in (
-        "ERROR",
-        "INTERNAL_ERROR",
-    )
+    return "error" in value or value.get("status") in _UNCACHED_STATUSES
   if isinstance(value, str):
     val_strip = value.strip()
     if val_strip.startswith("{") and val_strip.endswith("}"):
       try:
         data = json.loads(val_strip)
         if isinstance(data, dict):
-          return "error" in data or data.get("status") in (
-              "ERROR",
-              "INTERNAL_ERROR",
-          )
+          return "error" in data or data.get("status") in _UNCACHED_STATUSES
       except (json.JSONDecodeError, TypeError):
         pass
   return False

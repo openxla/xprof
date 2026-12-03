@@ -23,6 +23,7 @@ py_library(
         "@org_xprof//plugin/xprof/convert:all_libs",
         "@org_xprof//plugin/xprof/protobuf:protos_all_py",
         "@org_xprof//plugin/xprof/standalone:tensorboard_shim",
+        "@org_xprof//xprof/convert/events_db/python:pywrap_events_db_c_api_py",
         "@org_xprof//xprof/pywrap:_pywrap_profiler_plugin",
         "@pypi//etils",
         "@pypi//werkzeug",

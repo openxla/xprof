@@ -1,0 +1,39 @@
+<div class="events-db-container">
+  @if (sessionPath) {
+    <div class="events-db-content" data-test-id="events-db-ready">
+      <header class="section-header">
+        <h2>Events DB</h2>
+        <p class="subtitle">
+          Trace events have been exported to Apache Parquet
+          @if (totalHosts > 0) {
+            <span>({{totalHosts}} {{totalHosts === 1 ? 'host' : 'hosts'}})</span>
+          }.
+        </p>
+      </header>
+
+      <section class="snippet-section">
+        <div class="snippet-header">
+          <h3>Generated Parquet files</h3>
+          @if (canCopy) {
+            <button
+              mat-icon-button
+              type="button"
+              (click)="copyText(sessionPath, 'path')"
+              matTooltip="Copy Parquet path"
+              aria-label="Copy Parquet path"
+              data-test-id="copy-path-button">
+              <mat-icon>{{copiedKey === 'path' ? 'check' : 'content_copy'}}</mat-icon>
+            </button>
+          }
+        </div>
+        <pre class="code-block"><code data-test-id="parquet-path">{{sessionPath}}</code></pre>
+      </section>
+    </div>
+  }
+
+  @if (hasError) {
+    <div class="empty-state" data-test-id="events-db-error">
+      <p>Events DB Parquet export is unavailable for this profile run.</p>
+    </div>
+  }
+</div>

@@ -272,6 +272,169 @@ class GetOverviewToolTest(parameterized.TestCase):
         perf["flop_rate_utilization_relative_to_roofline"], "20.0%"
     )
 
+  def test_get_overview_custom_call_share_matches_case_and_op_profile(self):
+    overview_data = [{
+        "p": {
+            "flop_rate_utilization_relative_to_roofline": "20.0%",
+            "memory_bw_utilization_relative_to_hw_limit": "30.0%",
+            "device_type": "TPU v6 Lite",
+        }
+    }]
+    # Real roofline_model tables do not carry an expression column; expressions
+    # are resolved lazily from op_profile.
+    roofline_raw_data = [{
+        "cols": [
+            {"id": "rank", "type": "number"},
+            {"id": "operation", "type": "string"},
+            {"id": "category", "type": "string"},
+            {"id": "total_self_time_percent", "type": "number"},
+        ],
+        "rows": [
+            {"c": [{"v": 0}, {"v": "Program"}, {"v": "Program"}, {"v": 1.0}]},
+            {
+                "c": [
+                    {"v": 1},
+                    {"v": "%CUSTOM_CALL.2"},
+                    {"v": "other"},
+                    {"v": 0.3},
+                ]
+            },
+            {"c": [{"v": 2}, {"v": "my_kernel"}, {"v": "other"}, {"v": 0.2}]},
+            {
+                "c": [
+                    {"v": 3},
+                    {"v": "fusion.1"},
+                    {"v": "loop fusion"},
+                    {"v": 0.5},
+                ]
+            },
+        ],
+    }]
+    op_profile_data = {
+        "byCategory": {
+            "children": [{
+                "name": "other",
+                "children": [
+                    {
+                        "name": "my_kernel",
+                        "xla": {
+                            "expression": (
+                                "%my_kernel = f32[8] custom-call(f32[8] %p0)"
+                            )
+                        },
+                    },
+                    {
+                        "name": "fusion.1",
+                        "xla": {
+                            "expression": (
+                                "%fusion.1 = f32[8] add(%custom_call_arg, %p0)"
+                            )
+                        },
+                    },
+                ],
+            }]
+        }
+    }
+
+    def fetch_side_effect(tool_name, session_id, **kwargs):
+      del session_id, kwargs
+      if tool_name in ("overview_page", "overview_page.json"):
+        return (81, json.dumps(overview_data).encode("utf-8"))
+      if tool_name in ("roofline_model", "roofline_model.json"):
+        return (
+            "application/json",
+            json.dumps(roofline_raw_data).encode("utf-8"),
+        )
+      if tool_name in ("hlo_op_profile.json", "op_profile"):
+        return (
+            "application/json",
+            json.dumps(op_profile_data).encode("utf-8"),
+        )
+      return (None, None)
+
+    self.mock_client.fetch.side_effect = fetch_side_effect
+    result_json = json.loads(
+        get_overview_tool.get_overview("session_cc2", bypass_cache=True)
+    )
+    perf = result_json["performance_summary"]
+    self.assertEqual(perf["custom_call_share_pct"], 50.0)
+    self.assertIn("custom_call_warning", perf)
+    roofline_and_op_calls = [
+        call
+        for call in self.mock_client.fetch.call_args_list
+        if call.kwargs.get("tool_name")
+        in ("roofline_model.json", "hlo_op_profile.json")
+    ]
+    self.assertLen(roofline_and_op_calls, 2)
+    for call in roofline_and_op_calls:
+      self.assertTrue(call.kwargs.get("bypass_cache"))
+
+  def test_get_overview_skips_op_profile_when_rows_classified_by_category(self):
+    overview_data = [{
+        "p": {
+            "flop_rate_utilization_relative_to_roofline": "20.0%",
+            "memory_bw_utilization_relative_to_hw_limit": "30.0%",
+            "device_type": "TPU v6 Lite",
+        }
+    }]
+    roofline_raw_data = [{
+        "cols": [
+            {"id": "rank", "type": "number"},
+            {"id": "operation", "type": "string"},
+            {"id": "category", "type": "string"},
+            {"id": "total_self_time_percent", "type": "number"},
+        ],
+        "rows": [
+            {"c": [{"v": 0}, {"v": "Program"}, {"v": "Program"}, {"v": 1.0}]},
+            {
+                "c": [
+                    {"v": 1},
+                    {"v": "fusion.1"},
+                    {"v": "loop fusion"},
+                    {"v": 0.7},
+                ]
+            },
+            {
+                "c": [
+                    {"v": 2},
+                    {"v": "conv.1"},
+                    {"v": "convolution"},
+                    {"v": 0.3},
+                ]
+            },
+            {
+                "c": [
+                    {"v": 3},
+                    {"v": "zero_row"},
+                    {"v": "other"},
+                    {"v": 0.0},
+                ]
+            },
+        ],
+    }]
+
+    def fetch_side_effect(tool_name, session_id, **kwargs):
+      del session_id, kwargs
+      if tool_name in ("overview_page", "overview_page.json"):
+        return (81, json.dumps(overview_data).encode("utf-8"))
+      if tool_name in ("roofline_model", "roofline_model.json"):
+        return (
+            "application/json",
+            json.dumps(roofline_raw_data).encode("utf-8"),
+        )
+      raise AssertionError(f"Unexpected tool fetch: {tool_name}")
+
+    self.mock_client.fetch.side_effect = fetch_side_effect
+    result_json = json.loads(get_overview_tool.get_overview("session_no_op"))
+    perf = result_json["performance_summary"]
+    self.assertNotIn("custom_call_share_pct", perf)
+    fetched_tools = [
+        call.kwargs.get("tool_name")
+        for call in self.mock_client.fetch.call_args_list
+    ]
+    self.assertNotIn("hlo_op_profile.json", fetched_tools)
+    self.assertNotIn("op_profile", fetched_tools)
+
   @parameterized.named_parameters(
       dict(testcase_name="both_zero", mxu="0.0%", hbm="0.0%"),
       dict(testcase_name="both_numeric_zero", mxu=0, hbm=0.0),
@@ -1054,6 +1217,223 @@ class GetOverviewToolTest(parameterized.TestCase):
     self.assertEqual(perf_tc_only["active_steptime_ms_average"], "18.00")
     self.assertEqual(perf_tc_only["tc_active_ms_average"], "18.00")
     self.assertNotIn("sc_active_ms_average", perf_tc_only)
+
+
+_OVERVIEW_BYTES = json.dumps(
+    [{"p": {"steptime_ms_average": "12.00", "device_type": "TPU v5"}}]
+).encode("utf-8")
+
+_MULTI_HOST_OVERVIEW_BYTES = json.dumps([{
+    "p": {
+        "steptime_ms_average": "12.00",
+        "device_type": "TPU v5",
+        "host_count": "4",
+    }
+}]).encode("utf-8")
+
+
+# Canonical RPC status codes and the message used by the RPC stand-in.
+_DEADLINE_EXCEEDED_CODE = 4
+_UNAVAILABLE_CODE = 14
+_DEADLINE_EXCEEDED_MESSAGE = "deadline exceeded"
+
+
+class RPCException(Exception):  # pylint: disable=g-bad-exception-name
+  """Stand-in for an RPC library exception, matched by class name."""
+
+  def __init__(self, message: str, canonical_code: int):
+    super().__init__(message)
+    self.application_error = 0
+    self.util_status = mock.Mock(spec_set=["CanonicalCode", "code_int"])
+    self.util_status.CanonicalCode.return_value = canonical_code
+    self.util_status.code_int.return_value = canonical_code
+
+
+class GetOverviewDeadlineTest(absltest.TestCase):
+
+  def setUp(self):
+    super().setUp()
+    self.cache = decorators.Cache(pathlib.Path(self.create_tempdir().full_path))
+    self.enter_context(
+        mock.patch.object(
+            decorators, "get_cache", return_value=self.cache, autospec=True
+        )
+    )
+    self.mock_client = mock.create_autospec(xprof_client.CachedXprofClient)
+    self.mock_client.is_local_session.return_value = False
+    self.enter_context(
+        mock.patch.object(
+            xprof_client,
+            "get_client",
+            return_value=self.mock_client,
+            autospec=True,
+        )
+    )
+
+  def _fetched(self) -> list[tuple[str, object]]:
+    return [
+        (c.kwargs["tool_name"], c.kwargs.get("rpc_deadline_s"))
+        for c in self.mock_client.fetch.call_args_list
+    ]
+
+  def _fetch_with(
+      self,
+      overview_error: Exception | None = None,
+      roofline_error: Exception | None = None,
+      overview_bytes: bytes = _OVERVIEW_BYTES,
+  ):
+    def fetch(tool_name, session_id, **kwargs):
+      del session_id, kwargs
+      if tool_name.startswith("overview_page"):
+        if overview_error is not None:
+          raise overview_error
+        return (81, overview_bytes)
+      if tool_name.startswith("roofline_model") and roofline_error is not None:
+        raise roofline_error
+      return (None, None)
+
+    return fetch
+
+  def test_single_overview_fetch_with_default_deadline(self):
+    self.mock_client.fetch.side_effect = self._fetch_with()
+
+    out = json.loads(get_overview_tool.get_overview("s1"))
+
+    self.assertEqual(out["performance_summary"]["steptime_ms_average"], "12.00")
+    overview_calls = [t for t, _ in self._fetched() if "overview" in t]
+    self.assertEqual(overview_calls, ["overview_page.json"])
+    self.assertTrue(
+        all(
+            d == get_overview_tool.DEFAULT_RPC_DEADLINE_S
+            for _, d in self._fetched()
+        ),
+        self._fetched(),
+    )
+
+  def test_deadline_passed_to_every_fetch(self):
+    self.mock_client.fetch.side_effect = self._fetch_with()
+
+    get_overview_tool.get_overview("s1", rpc_deadline_s=45)
+
+    self.assertNotEmpty(self._fetched())
+    self.assertTrue(all(d == 45 for _, d in self._fetched()), self._fetched())
+
+  def test_deadline_exceeded_returns_timeout_result(self):
+    self.mock_client.fetch.side_effect = self._fetch_with(
+        RPCException(_DEADLINE_EXCEEDED_MESSAGE, _DEADLINE_EXCEEDED_CODE)
+    )
+
+    out = json.loads(get_overview_tool.get_overview("s1", rpc_deadline_s=60))
+
+    self.assertEqual(out["status"], "TIMEOUT")
+    self.assertEqual(out["tool"], "overview_page.json")
+    self.assertEqual(out["deadline_s"], 60)
+    self.assertIn("get_hosts", out["hint"])
+    self.assertIn("--rpc_deadline_s", out["hint"])
+
+  def test_timeout_result_is_not_cached(self):
+    self.mock_client.fetch.side_effect = self._fetch_with(
+        RPCException(_DEADLINE_EXCEEDED_MESSAGE, _DEADLINE_EXCEEDED_CODE)
+    )
+    get_overview_tool.get_overview("s1")
+    self.mock_client.fetch.side_effect = self._fetch_with()
+
+    out = json.loads(get_overview_tool.get_overview("s1"))
+
+    self.assertEqual(out["performance_summary"]["steptime_ms_average"], "12.00")
+    self.assertNotIn("__cached__", out)
+
+  def test_success_cached_across_deadlines(self):
+    self.mock_client.fetch.side_effect = self._fetch_with()
+    get_overview_tool.get_overview("s1", rpc_deadline_s=30)
+    calls = self.mock_client.fetch.call_count
+
+    out = json.loads(get_overview_tool.get_overview("s1", rpc_deadline_s=90))
+
+    self.assertTrue(out["__cached__"])
+    self.assertEqual(self.mock_client.fetch.call_count, calls)
+
+  def test_optional_request_timeout_returns_partial_overview(self):
+    self.mock_client.fetch.side_effect = self._fetch_with(
+        roofline_error=RPCException(
+            _DEADLINE_EXCEEDED_MESSAGE, _DEADLINE_EXCEEDED_CODE
+        ),
+        overview_bytes=_MULTI_HOST_OVERVIEW_BYTES,
+    )
+
+    out = json.loads(get_overview_tool.get_overview("s1", rpc_deadline_s=60))
+
+    self.assertContainsSubset(
+        {
+            "status": "PARTIAL",
+            "timed_out_requests": ["roofline_model.json"],
+            "deadline_s": 60,
+        },
+        out,
+    )
+    self.assertIn("--rpc_deadline_s", out["note"])
+    # The multi-host scope annotation is kept; the per-host fetch is skipped.
+    self.assertEqual(
+        {
+            "steptime_ms_average": out["performance_summary"][
+                "steptime_ms_average"
+            ],
+            "step_time_scope": out["performance_summary"]["step_time_scope"],
+            "host_count": out["run_environment"]["host_count"],
+            "has_per_host_step_time": (
+                "per_host_step_time_ms" in out["performance_summary"]
+            ),
+        },
+        {
+            "steptime_ms_average": "12.00",
+            "step_time_scope": "per_step_max_across_hosts",
+            "host_count": "4",
+            "has_per_host_step_time": False,
+        },
+    )
+    self.assertEqual(
+        [t for t, _ in self._fetched()],
+        ["overview_page.json", "roofline_model.json"],
+    )
+
+  def test_per_host_request_timeout_returns_partial_overview(self):
+    def fetch(tool_name, session_id, **kwargs):
+      del session_id, kwargs
+      if tool_name.startswith("overview_page"):
+        return (81, _MULTI_HOST_OVERVIEW_BYTES)
+      if tool_name.startswith("pod_viewer"):
+        raise RPCException(_DEADLINE_EXCEEDED_MESSAGE, _DEADLINE_EXCEEDED_CODE)
+      return (None, None)
+
+    self.mock_client.fetch.side_effect = fetch
+
+    out = json.loads(get_overview_tool.get_overview("s1"))
+
+    self.assertEqual(out["status"], "PARTIAL")
+    self.assertEqual(out["timed_out_requests"], ["pod_viewer.json"])
+    self.assertEqual(out["performance_summary"]["steptime_ms_average"], "12.00")
+
+  def test_partial_overview_is_not_cached(self):
+    self.mock_client.fetch.side_effect = self._fetch_with(
+        roofline_error=RPCException(
+            _DEADLINE_EXCEEDED_MESSAGE, _DEADLINE_EXCEEDED_CODE
+        )
+    )
+    get_overview_tool.get_overview("s1")
+    self.mock_client.fetch.side_effect = self._fetch_with()
+
+    out = json.loads(get_overview_tool.get_overview("s1"))
+
+    self.assertNotIn("status", out)
+    self.assertNotIn("__cached__", out)
+
+  def test_other_rpc_error_still_raises(self):
+    self.mock_client.fetch.side_effect = self._fetch_with(
+        RPCException("unavailable", _UNAVAILABLE_CODE)
+    )
+
+    with self.assertRaisesRegex(RuntimeError, "unavailable"):
+      get_overview_tool.get_overview("s1")
 
 
 if __name__ == "__main__":

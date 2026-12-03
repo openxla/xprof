@@ -52,6 +52,10 @@ void AssignIfNonEmpty(Record& record, TypedFieldIndex<T> field, U&& value) {
   }
 }
 
+absl::string_view GetHloOpName(const tsl::profiler::XEventVisitor& event) {
+  return event.HasDisplayName() ? event.DisplayName() : event.Name();
+}
+
 bool PopulateTensorCoreEventRecord(
     int64_t line_id, tsl::profiler::XEventContextTracker& step_context,
     tsl::profiler::XEventContextTracker& hlo_module_context,
@@ -74,7 +78,7 @@ bool PopulateTensorCoreEventRecord(
       return true;
     case TpuComponent::kTensorCoreHLO: {
       record[indices.kernel_name] = event.Name();
-      record[indices.hlo_op] = event.DisplayName();
+      record[indices.hlo_op] = GetHloOpName(event);
       std::optional<tsl::profiler::XEventVisitor> step_event =
           step_context.GetContainingEvent(event.GetTimespan());
       std::optional<tsl::profiler::XEventVisitor> hlo_module_event =
@@ -179,8 +183,7 @@ void PopulateSparseCoreEventRecord(
     const tsl::profiler::XEventVisitor& event, const FieldIndices& indices,
     Record& record) {
   auto populate_op_context = [&]() {
-    record[indices.hlo_op] =
-        event.HasDisplayName() ? event.DisplayName() : event.Name();
+    record[indices.hlo_op] = GetHloOpName(event);
     if (auto step_event = step_context.GetContainingEvent(event.GetTimespan());
         step_event.has_value()) {
       record[indices.step] = absl::StrCat("step:", step_event->Name());

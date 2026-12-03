@@ -1,11 +1,72 @@
-import {Injectable} from '@angular/core';
+import {inject, Injectable} from '@angular/core';
 import {Store} from '@ngrx/store';
 import {ProfilerConfig} from 'org_xprof/frontend/app/common/interfaces/capture_profile';
 import {getProfilerConfig} from 'org_xprof/frontend/app/store/selectors';
-import {Observable, of, throwError} from 'rxjs';
-import {map} from 'rxjs/operators';
+import {EMPTY, Observable, of, throwError} from 'rxjs';
+import {filter, map, switchMap, take} from 'rxjs/operators';
 
-import {Address, Content, SourceCodeServiceInterface} from './source_code_service_interface';
+import {
+  Address,
+  Content,
+  SourceCodeServiceInterface,
+} from './source_code_service_interface';
+
+const CODE_SEARCH_HOSTS: ReadonlySet<string> = new Set([
+  'cs.opensource.google',
+]);
+
+/**
+ * Parses and validates an HTTP(S) source path prefix, returning the normalized
+ * base URL (with trailing slashes stripped) and lowercased hostname, or
+ * `undefined` when the prefix is empty or not an HTTP(S) URL.
+ */
+function parseHttpPrefix(
+  pathPrefix: string | null | undefined,
+): {base: string; hostname: string} | undefined {
+  const trimmedPrefix = pathPrefix?.trim();
+  if (!trimmedPrefix) {
+    return undefined;
+  }
+  let parsedUrl: URL;
+  try {
+    parsedUrl = new URL(trimmedPrefix);
+  } catch {
+    return undefined;
+  }
+  if (parsedUrl.protocol !== 'http:' && parsedUrl.protocol !== 'https:') {
+    return undefined;
+  }
+  return {
+    base: trimmedPrefix.replace(/\/+$/, ''),
+    hostname: parsedUrl.hostname.toLowerCase(),
+  };
+}
+
+/**
+ * Formats a source link URL from an HTTP(S) prefix, file path, and optional
+ * line number, normalizing slashes only at the join boundary. Returns
+ * `undefined` for empty or non-HTTP(S) prefixes.
+ */
+function buildSourceUrl(
+  pathPrefix: string,
+  fileName: string,
+  lineNumber: number,
+): string | undefined {
+  const prefix = parseHttpPrefix(pathPrefix);
+  if (!prefix) {
+    return undefined;
+  }
+  const cleanFile = fileName.trim().replace(/^\/+/, '');
+  if (!cleanFile) {
+    return undefined;
+  }
+  let url = `${prefix.base}/${cleanFile}`;
+  if (Number.isFinite(lineNumber) && lineNumber >= 1) {
+    const line = Math.floor(lineNumber);
+    url += CODE_SEARCH_HOSTS.has(prefix.hostname) ? `;l=${line}` : `#L${line}`;
+  }
+  return url;
+}
 
 /**
  * A service for loading source code for Xprof.
@@ -14,29 +75,51 @@ import {Address, Content, SourceCodeServiceInterface} from './source_code_servic
  */
 @Injectable()
 export class SourceCodeService implements SourceCodeServiceInterface {
-  constructor(private readonly store: Store) {}
+  private readonly store = inject(Store);
 
   loadContent(sessionId: string, addr: Address): Observable<Content> {
     return throwError(() => new Error('Not implemented'));
   }
 
   codeSearchLink(
-      sessionId: string, fileName: string, lineNumber: number,
-      pathPrefix = ''): Observable<string> {
+    sessionId: string,
+    fileName: string,
+    lineNumber: number,
+    pathPrefix = '',
+  ): Observable<string> {
     if (!fileName) {
       return throwError(() => new Error('File name is empty'));
     }
-    if (!pathPrefix) {
-      return throwError(() => new Error('Path prefix is empty'));
+    if (pathPrefix.trim()) {
+      const url = buildSourceUrl(pathPrefix, fileName, lineNumber);
+      return url ? of(url) : EMPTY;
     }
-    return of(`${pathPrefix}/${fileName}`);
+    return this.store.select(getProfilerConfig).pipe(
+      filter(
+        (config): config is ProfilerConfig =>
+          config !== null && config !== undefined,
+      ),
+      take(1),
+      switchMap((config) => {
+        const url = buildSourceUrl(
+          config.srcPathPrefix ?? '',
+          fileName,
+          lineNumber,
+        );
+        return url ? of(url) : EMPTY;
+      }),
+    );
   }
 
   isAvailable(): Observable<boolean> {
-    return this.store.select(getProfilerConfig)
-        .pipe(
-            map((config: ProfilerConfig) => !!config?.srcPathPrefix),
-        );
+    return this.store
+      .select(getProfilerConfig)
+      .pipe(
+        map(
+          (config: ProfilerConfig | null | undefined) =>
+            parseHttpPrefix(config?.srcPathPrefix) !== undefined,
+        ),
+      );
   }
 
   isCodeFetchEnabled(): boolean {

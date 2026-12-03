@@ -1275,6 +1275,20 @@ export class KernelMinimap implements AfterViewInit, OnDestroy {
   isDragging = false;
   dragMode?: DragMode;
 
+  /** Whether a lens pan drag has crossed the movement threshold. */
+  get isPanDragActive(): boolean {
+    return (
+      this.isDragging &&
+      this.dragMode === 'pan' &&
+      this.dragMaxDistancePx >= BRUSH_DRAG_THRESHOLD_PX
+    );
+  }
+
+  /** Whether a drag gesture is visually active (lens pans wait for the threshold). */
+  get isDragActive(): boolean {
+    return this.isDragging && (this.dragMode !== 'pan' || this.isPanDragActive);
+  }
+
   private dataStartUs = 0;
   private dataEndUs = 0;
   private visibleStartUs = 0;
@@ -1299,6 +1313,8 @@ export class KernelMinimap implements AfterViewInit, OnDestroy {
   private cachedTicks: readonly MinimapRulerTick[] = [];
 
   private dragStartClientX = 0;
+  private dragStartClientY = 0;
+  private dragMaxDistancePx = 0;
   private dragTrackLeftPx = 0;
   private dragTrackWidthPx = 1;
   private dragInitialStartUs = 0;
@@ -1484,10 +1500,11 @@ export class KernelMinimap implements AfterViewInit, OnDestroy {
   }
 
   onTrackMouseMove(event: MouseEvent): void {
-    if (this.isDragging || !this.state) {
+    const state = this.state;
+    if (this.isDragging || !state) {
       return;
     }
-    this.updateHoverInfo(event.clientX, event.clientY);
+    this.updateHoverInfo(state, event.clientX, event.clientY);
   }
 
   onTrackMouseLeave(): void {
@@ -1662,11 +1679,15 @@ export class KernelMinimap implements AfterViewInit, OnDestroy {
     this.dragTrackLeftPx = rect?.left ?? 0;
     this.dragTrackWidthPx = Math.max(1, rect?.width ?? 1);
     this.dragStartClientX = event.clientX;
+    this.dragStartClientY = event.clientY;
+    this.dragMaxDistancePx = 0;
     this.dragInitialStartUs = this.visibleStartUs;
     this.dragInitialEndUs = this.visibleEndUs;
     this.isDragging = true;
     this.dragMode = mode;
-    this.hoverInfo = undefined;
+    if (mode !== 'pan') {
+      this.hoverInfo = undefined;
+    }
 
     this.ngZone.runOutsideAngular(() => {
       window.addEventListener('mousemove', this.windowMouseMoveListener);
@@ -1684,10 +1705,18 @@ export class KernelMinimap implements AfterViewInit, OnDestroy {
       return;
     }
     const deltaPx = event.clientX - this.dragStartClientX;
+    const deltaYPx = event.clientY - this.dragStartClientY;
+    this.dragMaxDistancePx = Math.max(
+      this.dragMaxDistancePx,
+      Math.hypot(deltaPx, deltaYPx),
+    );
     const deltaBundles = (deltaPx / this.dragTrackWidthPx) * totalDuration;
     const minSpan = Math.min(this.getMinVisibleSpan(), totalDuration);
 
     if (this.dragMode === 'pan') {
+      if (this.dragMaxDistancePx < BRUSH_DRAG_THRESHOLD_PX) {
+        return;
+      }
       const span = this.dragInitialEndUs - this.dragInitialStartUs;
       const clampedShift = clamp(
         deltaBundles,
@@ -1695,6 +1724,7 @@ export class KernelMinimap implements AfterViewInit, OnDestroy {
         this.dataEndUs - this.dragInitialEndUs,
       );
       this.ngZone.run(() => {
+        this.hoverInfo = undefined;
         this.applyAndEmitVisibleRange(
           this.dragInitialStartUs + clampedShift,
           this.dragInitialStartUs + clampedShift + span,
@@ -1743,11 +1773,32 @@ export class KernelMinimap implements AfterViewInit, OnDestroy {
       return;
     }
     const mode = this.dragMode;
-    const deltaPx = Math.abs(event.clientX - this.dragStartClientX);
+    const startClientX = this.dragStartClientX;
+    const startClientY = this.dragStartClientY;
+    const deltaPx = Math.abs(event.clientX - startClientX);
+    const totalDistancePx = Math.max(
+      this.dragMaxDistancePx,
+      Math.hypot(event.clientX - startClientX, event.clientY - startClientY),
+    );
     this.stopDragging();
 
     this.ngZone.run(() => {
-      if (mode === 'scrub' && deltaPx < BRUSH_DRAG_THRESHOLD_PX) {
+      if (mode === 'pan' && totalDistancePx < BRUSH_DRAG_THRESHOLD_PX) {
+        const state = this.state;
+        const rect = this.trackElement?.nativeElement.getBoundingClientRect();
+        if (state && rect && rect.width > 0) {
+          const leftPercent =
+            clamp((startClientX - rect.left) / rect.width, 0, 1) * 100;
+          const scopeHit = this.findScopeMarker(
+            state,
+            leftPercent,
+            startClientY - rect.top,
+          );
+          if (scopeHit) {
+            this.selectEvent.emit(scopeHit.marker.eventIndex);
+          }
+        }
+      } else if (mode === 'scrub' && deltaPx < BRUSH_DRAG_THRESHOLD_PX) {
         // Clicking outside the lens centers the current viewport window at the
         // clicked bundle.
         const clickedBundle = this.clientXToBundle(event.clientX);
@@ -1772,6 +1823,7 @@ export class KernelMinimap implements AfterViewInit, OnDestroy {
   private stopDragging(): void {
     this.isDragging = false;
     this.dragMode = undefined;
+    this.dragMaxDistancePx = 0;
     window.removeEventListener('mousemove', this.windowMouseMoveListener);
     window.removeEventListener('mouseup', this.windowMouseUpListener);
   }
@@ -1785,7 +1837,11 @@ export class KernelMinimap implements AfterViewInit, OnDestroy {
     return this.dataStartUs + ratio * (this.dataEndUs - this.dataStartUs);
   }
 
-  private updateHoverInfo(clientX: number, clientY: number): void {
+  private updateHoverInfo(
+    state: KernelMinimapState,
+    clientX: number,
+    clientY: number,
+  ): void {
     const rect = this.trackElement?.nativeElement.getBoundingClientRect();
     const totalDuration = this.dataEndUs - this.dataStartUs;
     if (!rect || !(rect.width > 0) || !(totalDuration > 0)) {
@@ -1832,7 +1888,7 @@ export class KernelMinimap implements AfterViewInit, OnDestroy {
       bundleLabel: this.isTimeAxis
         ? formatMinimapTimeUs(hoveredUs - this.dataStartUs)
         : BUNDLE_FORMAT.format(bundle),
-      ...this.findHoverTarget(leftPercent, clientY - rect.top),
+      ...this.findHoverTarget(state, leftPercent, clientY - rect.top),
       unit: bin?.unit ? chip(bin.unit.label, bin.unit.color) : undefined,
       secondaryUnit: bin?.secondaryUnit
         ? chip(`+${bin.secondaryUnit.label}`, bin.secondaryUnit.color)
@@ -1847,20 +1903,14 @@ export class KernelMinimap implements AfterViewInit, OnDestroy {
   }
 
   /**
-   * Resolves the scope marker or activity lane under the pointer, using the
-   * same geometry the template renders so it also works under the lens.
+   * Resolves the scope marker under `(leftPercent, offsetY)`, using the same
+   * geometry the template renders so hits work even when covered by the lens.
    */
-  private findHoverTarget(
+  private findScopeMarker(
+    state: KernelMinimapState,
     leftPercent: number,
     offsetY: number,
-  ): Pick<
-    MinimapHoverInfo,
-    'trackName' | 'target' | 'targetDetail' | 'markerKey'
-  > {
-    const state = this.state;
-    if (!state) {
-      return {};
-    }
+  ): {section: MinimapScopeSection; marker: MinimapRegionMarker} | undefined {
     for (const section of state.scopeSections) {
       if (
         offsetY < section.topPx ||
@@ -1893,9 +1943,26 @@ export class KernelMinimap implements AfterViewInit, OnDestroy {
           bestDistance = distance;
         }
       }
-      if (!best) {
-        return {};
-      }
+      return best ? {section, marker: best} : undefined;
+    }
+    return undefined;
+  }
+
+  /**
+   * Resolves the scope marker or activity lane under the pointer, using the
+   * same geometry the template renders so it also works under the lens.
+   */
+  private findHoverTarget(
+    state: KernelMinimapState,
+    leftPercent: number,
+    offsetY: number,
+  ): Pick<
+    MinimapHoverInfo,
+    'trackName' | 'target' | 'targetDetail' | 'markerKey'
+  > {
+    const scopeHit = this.findScopeMarker(state, leftPercent, offsetY);
+    if (scopeHit) {
+      const {section, marker: best} = scopeHit;
       const unitSuffix = state.isTimeAxis ? '' : ' bundles';
       return {
         trackName: section.trackName,

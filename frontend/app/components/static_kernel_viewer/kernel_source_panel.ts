@@ -31,7 +31,6 @@ import {
 } from 'org_xprof/frontend/app/components/static_kernel_viewer/kernel_source_lines';
 import {
   describeSourceVersion,
-  escapeHtml,
   fileGutters,
   findSourceFile,
   findSourceLine,
@@ -47,7 +46,6 @@ import {
   type SourceLineStats,
   type SourceLocation,
   splitPath,
-  stripMarkup,
   toDepotPath,
 } from 'org_xprof/frontend/app/components/static_kernel_viewer/kernel_source_model';
 import {
@@ -154,10 +152,10 @@ interface UnattributedRow {
 /** Content of a source file, as the code view needs it. */
 interface FileContent {
   readonly state: 'loading' | 'ready' | 'error' | 'unavailable';
-  /** Syntax highlighted lines, for the plain list. */
-  readonly html: readonly string[];
-  /** Plain lines, for the editor. */
+  /** Plain lines of the file. */
   readonly text: readonly string[];
+  /** File name for syntax highlighting language detection. */
+  readonly fileName?: string;
   /** Why the file could not be loaded. */
   readonly message?: string;
 }
@@ -288,7 +286,7 @@ const LANGUAGE_BADGES: ReadonlyMap<string, string> = new Map([
   ['js', 'JS'],
 ]);
 
-const LOADING_CONTENT: FileContent = {state: 'loading', html: [], text: []};
+const LOADING_CONTENT: FileContent = {state: 'loading', text: []};
 
 const DEFAULT_OPTIONS: SourceViewOptions = {
   theme: 'vs',
@@ -336,9 +334,9 @@ function readOptions(): SourceViewOptions {
   } catch {
     // Starts over from the defaults if the stored options are malformed.
   }
-  const flag = (key: SourceViewToggle): boolean => {
+  const flag = (key: SourceViewToggle, fallback: boolean): boolean => {
     const value = stored[key];
-    return typeof value === 'boolean' ? value : DEFAULT_OPTIONS[key];
+    return typeof value === 'boolean' ? value : fallback;
   };
   const storedTheme = readStorage(THEME_STORAGE_KEY);
   return {
@@ -348,9 +346,9 @@ function readOptions(): SourceViewOptions {
     fontSize:
       TEXT_SIZES.find((size) => size.fontSize === stored['fontSize'])
         ?.fontSize ?? DEFAULT_OPTIONS.fontSize,
-    minimap: flag('minimap'),
-    wordWrap: flag('wordWrap'),
-    stickyScroll: flag('stickyScroll'),
+    minimap: flag('minimap', DEFAULT_OPTIONS.minimap),
+    wordWrap: flag('wordWrap', DEFAULT_OPTIONS.wordWrap),
+    stickyScroll: flag('stickyScroll', DEFAULT_OPTIONS.stickyScroll),
   };
 }
 
@@ -642,16 +640,36 @@ export class KernelSourcePanel {
   /** Content of the shown file, for the editor. */
   protected readonly text = computed(() => this.content().text.join('\n'));
 
+  /**
+   * Lazily syntax-highlighted HTML lines for the plain list view, or
+   * `undefined` when Monaco is shown, syntax highlighting is unavailable, or
+   * highlighting fails.
+   */
+  private readonly highlightedLines = computed<readonly string[] | undefined>(
+    () => {
+      if (this.showsEditor()) {
+        return undefined;
+      }
+      const content = this.content();
+      if (content.state !== 'ready' || content.text.length === 0) {
+        return undefined;
+      }
+      return undefined;
+    },
+  );
+
   /** Rows of the plain list of the code. */
   protected readonly codeRows = computed<readonly SourceLinesRow[]>(() => {
     const gutters = this.gutters();
     const file = this.file();
-    return this.content().html.map((html, index) => {
+    const text = this.content().text;
+    const html = this.highlightedLines();
+    return text.map((lineText, index) => {
       const line = index + 1;
       const gutter = gutters.get(line);
       return {
         line,
-        html,
+        ...(html !== undefined ? {html: html[index]} : {text: lineText}),
         ...(gutter
           ? {gutter, instructions: findSourceLine(file, line)?.instructions}
           : {}),
@@ -665,7 +683,6 @@ export class KernelSourcePanel {
       const gutters = this.gutters();
       return (this.file()?.lines ?? []).map((stats) => ({
         line: stats.line,
-        html: '',
         gutter: gutters.get(stats.line),
         primitives: stats.primitives,
         instructions: stats.instructions,
@@ -1005,12 +1022,7 @@ export class KernelSourcePanel {
     file.text().then(
       (text) => {
         const next = new Map(this.localFiles());
-        next.set(
-          path,
-          this.highlightText(
-            text,
-          ),
-        );
+        next.set(path, this.parseLocalText(text, file.name));
         this.localFiles.set(next);
       },
       () => {
@@ -1207,7 +1219,19 @@ export class KernelSourcePanel {
 
   protected toggleOption(option: SourceViewToggle): void {
     const options = this.options();
-    this.updateOptions({...options, [option]: !options[option]});
+    switch (option) {
+      case 'minimap':
+        this.updateOptions({...options, minimap: !options.minimap});
+        break;
+      case 'wordWrap':
+        this.updateOptions({...options, wordWrap: !options.wordWrap});
+        break;
+      case 'stickyScroll':
+        this.updateOptions({...options, stickyScroll: !options.stickyScroll});
+        break;
+      default:
+        break;
+    }
   }
 
   /** Formats the share of the schedule of a file, for the file menu. */
@@ -1427,24 +1451,22 @@ export class KernelSourcePanel {
     }
     const service = this.sourceCodeService;
     if (!service?.isCodeFetchEnabled()) {
-      this.setContent(path, {state: 'unavailable', html: [], text: []});
+      this.setContent(path, {state: 'unavailable', text: []});
       return;
     }
     this.setContent(path, LOADING_CONTENT);
     const address = new Address(toDepotPath(path), 1, 0, MAX_FILE_LINES);
     const subscription = service.loadContent(sessionId, address).subscribe({
       next: (content) => {
-        const html = [...content.lines];
         this.setContent(path, {
           state: 'ready',
-          html,
-          text: html.map(stripMarkup),
+          text: [...content.lines],
+          fileName: toDepotPath(path),
         });
       },
       error: (error: unknown) => {
         this.setContent(path, {
           state: 'error',
-          html: [],
           text: [],
           message: describeLoadError(error, path),
         });
@@ -1453,16 +1475,13 @@ export class KernelSourcePanel {
     this.subscriptions.set(path, subscription);
   }
 
-  private highlightText(
-    text: string,
-  ): FileContent {
+  private parseLocalText(text: string, fileName: string): FileContent {
     const normalized = text.replace(/\r\n?/g, '\n');
     const lines = normalized.split('\n');
-    if (lines[lines.length - 1] === '') {
+    if (lines.length > 1 && lines[lines.length - 1] === '') {
       lines.pop();
     }
-    const html = lines.map(escapeHtml);
-    return {state: 'ready', html, text: lines};
+    return {state: 'ready', text: lines, fileName};
   }
 
   private updateCodeSearchLink(
@@ -1472,9 +1491,9 @@ export class KernelSourcePanel {
   ): void {
     this.linkSubscription?.unsubscribe();
     this.linkSubscription = undefined;
+    this.codeSearchUrl.set(undefined);
     const service = this.sourceCodeService;
     if (!service || !sessionId || !path) {
-      this.codeSearchUrl.set(undefined);
       return;
     }
     this.linkSubscription = service

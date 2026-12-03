@@ -140,8 +140,9 @@ populated for a given event, its value in that row is `NULL`.
 
 ### Operation, HLO & Source Attribution Columns
 
--   `hlo_op` (`VARCHAR`): XLA HLO operation name (`DisplayName` on TPU
-    `"XLA Ops"` or innermost HLO op on GPU).
+-   `hlo_op` (`VARCHAR`): XLA HLO operation name (`DisplayName`, falling back to
+    the raw `XEvent` `Name` when no display name is set, on TPU `"XLA Ops"`,
+    `"Sparse Core Ops"`, and `"TEC 0"`..`"TEC 15"`, or innermost HLO op on GPU).
 -   `hlo_module` (`VARCHAR`): HLO module name (formatted as
     `<module_name>(<program_id>)`).
 -   `hlo_fingerprint` (`UBIGINT`): 64-bit fingerprint of the HLO instruction's
@@ -267,7 +268,7 @@ xprof query_events_db <logdir> --query="
     SUM(memory_accessed) AS total_bytes
   FROM Events
   WHERE category = 'XLA Ops'
-    AND source_line IS NOT NULL
+    AND source_line != ''
   GROUP BY hlo_op, source_line
   ORDER BY total_time_us DESC
   LIMIT 10
@@ -291,10 +292,12 @@ xprof query_events_db <logdir> --query="
     `GROUP BY device, step` (or filter to a single core such as
     `WHERE device = 'TPU:0'`) when computing step spans or per-core counts.
 3.  **Unset Fields Can Be `NULL` or `''`**: Fields that are never set on an
-    event are SQL `NULL`, but some fields are written as an empty string
-    (`''`). For example, `hlo_op` on TPU `XLA Ops` rows is `''` when the op has
-    no display name. Filter with `WHERE <column> != ''`, which also drops
-    `NULL`, and use `NULLIF(<column>, '')` before `COALESCE`.
+    event are SQL `NULL`, but some fields are written as an empty string (`''`)
+    when populated from empty event metadata or stats (for example,
+    `tf_op_name`, `source_line`, or `hlo_op` when both `DisplayName` and raw
+    `Name` are empty or in older cached databases). Filter with
+    `WHERE <column> != ''`, which also drops `NULL`, and use
+    `NULLIF(<column>, '')` before `COALESCE`.
 4.  **Multi-Worker Directories**: If `create_events_db` or `query_events_db`
     raises `NotImplementedError: Multiple (N) trace files found`, pass one of
     the listed `.xplane.pb` file paths directly as the first argument.
@@ -305,11 +308,12 @@ xprof query_events_db <logdir> --query="
     (`xprof events_db_top_ops --order_by=inclusive`), but do not add it up over
     ops that nest inside each other, such as a `while` loop and the ops in its
     body.
-6.  **Use `COALESCE(NULLIF(hlo_op, ''), kernel_name)` as the Op Name**:
-    `hlo_op` can be `''` (see item 3), and `COALESCE(hlo_op, kernel_name)` then
-    returns `''`. SparseCore ops are on `category = 'Sparse Core Ops'` (the
-    sequencer) and on `category = 'TEC 0'`..`'TEC 15'` (the tile execution
-    cores). Both set `hlo_op`, `hlo_module` and `step`.
+6.  **Use `COALESCE(NULLIF(hlo_op, ''), kernel_name)` as the Op Name**: `hlo_op`
+    can be `NULL` (for example, on GPU `XLA Ops` rows) or `''` (see item 3), and
+    `COALESCE(hlo_op, kernel_name)` returns `''` when `hlo_op` is empty.
+    SparseCore ops are on `category = 'Sparse Core Ops'` (the sequencer) and on
+    `category = 'TEC 0'`..`'TEC 15'` (the tile execution cores). Both set
+    `hlo_op`, `hlo_module` and `step`.
 7.  **Async Op Overlap**: Do not hand-write start/done pairing SQL. Pairing by
     op family (`all-gather`) instead of by instruction (`all-gather.3`), or
     numbering starts and dones independently, silently mispairs windows. Run

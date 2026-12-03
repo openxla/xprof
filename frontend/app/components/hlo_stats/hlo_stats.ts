@@ -63,6 +63,67 @@ const CORE_TYPE_ID = 'core_type';
 const SPARSE_CORE_VALUE = 'SparseCore';
 const VDD_ENERGY_ID = 'vdd_energy';
 
+const BASELINE_DEFAULT_VISIBLE_COLUMN_IDS = new Set([
+  `${TOTAL_TIME_ID}_baseline`,
+  `${SELF_TIME_ID}_baseline`,
+  `${MEASURED_FLOP_RATE_ID}_baseline`,
+  `${OCCURRENCES_ID}_baseline`,
+  `${AVG_TIME_ID}_baseline`,
+]);
+
+const DEFAULT_VISIBLE_COLUMN_IDS = new Set([
+  AVG_TIME_ID,
+  OCCURRENCES_ID,
+  OP_CATEGORY_ID,
+  OP_EXPRESSION_ID,
+  OP_NAME_ID,
+  PROGRAM_ID,
+  RANK_ID,
+  SOURCE_INFO_ID,
+  TF_OP_NAME_ID,
+  TOTAL_TIME_ID,
+  VDD_ENERGY_ID,
+  ...BASELINE_DEFAULT_VISIBLE_COLUMN_IDS,
+]);
+
+interface TableColumn {
+  id: string;
+  index: number;
+  label: string;
+}
+
+/**
+ * Reconciles selected visible column IDs when the HLO stats schema updates
+ * (for example, switching between normal and diff modes):
+ * 1. Uses `defaultIds` on initial load or when no columns are selected.
+ * 2. Keeps currently selected IDs that still exist in `nextIds`, falling back
+ *    to `defaultIds` if none survive.
+ * 3. Appends newly available default baseline columns when entering diff mode.
+ */
+function reconcileVisibleColumnIds(
+  currentIds: readonly string[],
+  previousIds: ReadonlySet<string>,
+  nextIds: readonly string[],
+  defaultIds: readonly string[],
+): string[] {
+  if (currentIds.length === 0 || previousIds.size === 0) {
+    return [...defaultIds];
+  }
+  const nextIdSet = new Set(nextIds);
+  const keptIds = currentIds.filter((id) => nextIdSet.has(id));
+  if (keptIds.length === 0) {
+    return [...defaultIds];
+  }
+  const selectedSet = new Set(keptIds);
+  const newlyAddedBaselineIds = nextIds.filter(
+    (id) =>
+      BASELINE_DEFAULT_VISIBLE_COLUMN_IDS.has(id) &&
+      !previousIds.has(id) &&
+      !selectedSet.has(id),
+  );
+  return [...keptIds, ...newlyAddedBaselineIds];
+}
+
 /** A Hlo Stats component. */
 @Component({
   changeDetection: ChangeDetectionStrategy.Default,
@@ -158,8 +219,8 @@ export class HloStats extends Dashboard implements OnDestroy {
     },
   };
   showChartSection = true;
-  tableColumnsControl = new FormControl<number[]>([]);
-  tableColumns: Array<{index: number; label: string}> = [];
+  tableColumnsControl = new FormControl<string[]>([]);
+  tableColumns: TableColumn[] = [];
   hasSparseCoreData = false;
 
   // We add a listener to `chart` and manipulate multiple elements of
@@ -223,9 +284,11 @@ export class HloStats extends Dashboard implements OnDestroy {
         }
       });
     this.store.dispatch(setCurrentToolStateAction({currentTool: this.tool}));
-    this.tableColumnsControl.valueChanges.subscribe((newValue) => {
-      this.updateTableColumns(newValue || []);
-    });
+    this.tableColumnsControl.valueChanges
+      .pipe(takeUntil(this.destroyed))
+      .subscribe((newValue) => {
+        this.updateTableColumns(newValue || []);
+      });
 
     // We don't need the source code service to be persistently available.
     // We temporarily use the service to check if it is available and show
@@ -424,47 +487,53 @@ export class HloStats extends Dashboard implements OnDestroy {
     );
 
     const newCols = [...activeCols];
-    const baselineTotalTimeColIndex = totalTimeCol !== -1 ? newCols.length : -1;
-    if (totalTimeCol !== -1) {
-      newCols.push({
+    const baselineColumnSpecs = [
+      {
+        activeCol: totalTimeCol,
         id: `${TOTAL_TIME_ID}_baseline`,
-        label: 'Baseline Total Time (ms)',
-        type: 'number',
-      });
-    }
-    const baselineSelfTimeColIndex = selfTimeCol !== -1 ? newCols.length : -1;
-    if (selfTimeCol !== -1) {
-      newCols.push({
+        fallbackLabel: 'Total time (us)',
+      },
+      {
+        activeCol: selfTimeCol,
         id: `${SELF_TIME_ID}_baseline`,
-        label: 'Baseline Duration (ms)',
-        type: 'number',
-      });
-    }
-    const baselineFlopRateColIndex = flopRateCol !== -1 ? newCols.length : -1;
-    if (flopRateCol !== -1) {
-      newCols.push({
+        fallbackLabel: 'Total self time (us)',
+      },
+      {
+        activeCol: flopRateCol,
         id: `${MEASURED_FLOP_RATE_ID}_baseline`,
-        label: 'Baseline Measured GFLOP/s',
-        type: 'number',
-      });
-    }
-    const baselineOccurrencesColIndex =
-      occurrencesCol !== -1 ? newCols.length : -1;
-    if (occurrencesCol !== -1) {
-      newCols.push({
+        fallbackLabel: 'Model GFLOP/s',
+      },
+      {
+        activeCol: occurrencesCol,
         id: `${OCCURRENCES_ID}_baseline`,
-        label: 'Baseline Occurrences',
-        type: 'number',
-      });
-    }
-    const baselineAvgTimeColIndex = avgTimeCol !== -1 ? newCols.length : -1;
-    if (avgTimeCol !== -1) {
-      newCols.push({
+        fallbackLabel: '#Occurrences',
+      },
+      {
+        activeCol: avgTimeCol,
         id: `${AVG_TIME_ID}_baseline`,
-        label: 'Baseline Average Time (ms)',
+        fallbackLabel: 'Avg. time (us)',
+      },
+    ];
+    const baselineColIndices = new Map<string, number>();
+    for (const {activeCol, id, fallbackLabel} of baselineColumnSpecs) {
+      if (activeCol === -1) continue;
+      baselineColIndices.set(id, newCols.length);
+      newCols.push({
+        id,
+        label: `Baseline ${activeCols[activeCol].label || fallbackLabel}`,
         type: 'number',
       });
     }
+    const baselineTotalTimeColIndex =
+      baselineColIndices.get(`${TOTAL_TIME_ID}_baseline`) ?? -1;
+    const baselineSelfTimeColIndex =
+      baselineColIndices.get(`${SELF_TIME_ID}_baseline`) ?? -1;
+    const baselineFlopRateColIndex =
+      baselineColIndices.get(`${MEASURED_FLOP_RATE_ID}_baseline`) ?? -1;
+    const baselineOccurrencesColIndex =
+      baselineColIndices.get(`${OCCURRENCES_ID}_baseline`) ?? -1;
+    const baselineAvgTimeColIndex =
+      baselineColIndices.get(`${AVG_TIME_ID}_baseline`) ?? -1;
 
     const getBaselineCellValue = (
       row: google.visualization.DataObjectRow | null | undefined,
@@ -806,50 +875,57 @@ export class HloStats extends Dashboard implements OnDestroy {
   }
 
   processTableColumns(dataTable: google.visualization.DataTable) {
-    this.tableColumns = [];
+    const previousColumnIds = new Set(this.tableColumns.map((col) => col.id));
+    const nextTableColumns: TableColumn[] = [];
+    const defaultVisibleIds: string[] = [];
     const numColumns = dataTable.getNumberOfColumns();
-    const defaultVisibleColumns = [];
-    const defaultVisibleColumnIds = new Set([
-      AVG_TIME_ID,
-      OCCURRENCES_ID,
-      OP_CATEGORY_ID,
-      OP_EXPRESSION_ID,
-      OP_NAME_ID,
-      PROGRAM_ID,
-      RANK_ID,
-      SOURCE_INFO_ID,
-      TF_OP_NAME_ID,
-      TOTAL_TIME_ID,
-      VDD_ENERGY_ID,
-      `${TOTAL_TIME_ID}_baseline`,
-      `${SELF_TIME_ID}_baseline`,
-      `${MEASURED_FLOP_RATE_ID}_baseline`,
-      `${OCCURRENCES_ID}_baseline`,
-      `${AVG_TIME_ID}_baseline`,
-    ]);
     for (let i = 0; i < numColumns; i++) {
-      const colId = dataTable.getColumnId(i);
+      const colId = dataTable.getColumnId(i) || String(i);
       if (colId === CORE_TYPE_ID) continue;
-      this.tableColumns.push({
+      nextTableColumns.push({
+        id: colId,
         index: i,
         label: dataTable.getColumnLabel(i),
       });
-      if (defaultVisibleColumnIds.has(colId)) {
-        defaultVisibleColumns.push(i);
+      if (DEFAULT_VISIBLE_COLUMN_IDS.has(colId)) {
+        defaultVisibleIds.push(colId);
       }
     }
-    if (this.tableColumnsControl?.value?.length === 0) {
-      this.tableColumnsControl.setValue(defaultVisibleColumns);
-    }
+    this.tableColumns = nextTableColumns;
+
+    const nextSelectedIds = reconcileVisibleColumnIds(
+      this.tableColumnsControl.value ?? [],
+      previousColumnIds,
+      nextTableColumns.map((col) => col.id),
+      defaultVisibleIds,
+    );
+    this.tableColumnsControl.setValue(nextSelectedIds, {emitEvent: false});
+    this.applyVisibleColumns(nextSelectedIds, /* notify= */ false);
   }
 
-  updateTableColumns(newValue: number[]) {
+  updateTableColumns(newValue: string[]) {
     if (newValue.length === 0 || !this.dataTable) return;
+    this.applyVisibleColumns(newValue, /* notify= */ true);
+  }
 
+  private applyVisibleColumns(selectedIds: string[], notify: boolean) {
+    if (!this.dataTable) return;
+
+    const selectedIdSet = new Set(selectedIds);
+    const numColumns = this.dataTable.getNumberOfColumns();
     const coreTypeIdx = this.dataTable.getColumnIndex(CORE_TYPE_ID);
     const rankIdx = this.dataTable.getColumnIndex(RANK_ID);
 
-    const visibleColumns = newValue.filter((index) => index !== coreTypeIdx);
+    const visibleColumns = this.tableColumns
+      .filter(
+        (col) =>
+          selectedIdSet.has(col.id) &&
+          col.index >= 0 &&
+          col.index < numColumns &&
+          col.index !== coreTypeIdx,
+      )
+      .map((col) => col.index);
+
     this.dataInfoForTable.dataProvider.setVisibleColumns(visibleColumns);
 
     const sparseCoreVisibleColumns = visibleColumns.filter(
@@ -859,8 +935,10 @@ export class HloStats extends Dashboard implements OnDestroy {
       sparseCoreVisibleColumns,
     );
 
-    this.dataInfoForTable.dataProvider.notifyCharts();
-    this.dataInfoForSparseCoreTable.dataProvider.notifyCharts();
+    if (notify) {
+      this.dataInfoForTable.dataProvider.notifyCharts();
+      this.dataInfoForSparseCoreTable.dataProvider.notifyCharts();
+    }
   }
 
   override parseData(data: SimpleDataTable | null) {

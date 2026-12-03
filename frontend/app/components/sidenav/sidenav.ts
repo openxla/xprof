@@ -282,8 +282,6 @@ export class SideNav implements OnInit, OnDestroy {
     this.currentRun$ = this.store
       .select(getCurrentRun)
       .pipe(takeUntil(this.destroyed));
-    // TODO(b/241842487): stream is not updated when the state change, should
-    // trigger subscribe reactively
     this.runToolsMap$.subscribe((runTools: RunToolsMap) => {
       this.runToolsMap = runTools;
       this.runs = Object.keys(this.runToolsMap);

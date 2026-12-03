@@ -306,9 +306,6 @@
       <div class="prop-value-cell">
         <span class="prop-value">{{ pos.formattedPercent }}</span>
         <span class="prop-secondary">of {{ pos.totalBundles }} bundles</span>
-        <span class="inline-pos-track" aria-hidden="true">
-          <span class="inline-pos-fill" [style.width.%]="pos.percent"></span>
-        </span>
       </div>
     </div>
   </ng-template>
@@ -441,36 +438,6 @@
                 <span *ngIf="cd.peakBundleLabel" class="prop-secondary"
                   >· {{ cd.peakBundleLabel }}</span
                 >
-              </div>
-            </div>
-
-            <div
-              class="prop-row"
-              [matTooltip]="counterOpRangeTooltip(c, cd)"
-              matTooltipPosition="above"
-            >
-              <span class="prop-label">Op range</span>
-              <div class="prop-value-cell counter-range-cell">
-                <span
-                  class="comparison-gauge-track"
-                  [attr.data-swatch-family]="c.headerSwatchFamily"
-                  aria-hidden="true"
-                >
-                  <span
-                    class="comparison-gauge-fill"
-                    [style.width.%]="cd.currentPercentOfPeak"
-                  ></span>
-                  <span
-                    *ngIf="cd.meanPercentOfPeak !== undefined"
-                    class="comparison-mean-marker"
-                    [style.left.%]="cd.meanPercentOfPeak"
-                    [matTooltip]="counterOpMeanMarkerTooltip(cd)"
-                    matTooltipPosition="above"
-                  ></span>
-                </span>
-                <span *ngIf="cd.formattedMin && cd.formattedPeak" class="prop-secondary">
-                  {{ cd.formattedMin }} – {{ cd.formattedPeak }}
-                </span>
               </div>
             </div>
 

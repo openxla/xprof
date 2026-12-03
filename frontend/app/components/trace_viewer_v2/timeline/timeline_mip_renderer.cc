@@ -3406,7 +3406,7 @@ void Timeline::DrawMipSelectedAndHoveredOverlays(
 }
 
 Timeline::MipRowGeometry Timeline::ComputeMipRowGeometry(
-    const MipTileDrawRequest& request) {
+    const MipTileDrawRequest& request) const {
   const Pixel y_top =
       request.pos.y +
       request.level_in_group * (request.event_height + request.padding_bottom);
@@ -3416,7 +3416,8 @@ Timeline::MipRowGeometry Timeline::ComputeMipRowGeometry(
       .y_top = y_top,
       .y_bottom = y_bottom,
       .mouse_pos = mouse_pos,
-      .row_hovered_y = mouse_pos.y >= y_top &&
+      .row_hovered_y = !IsOverlayCloseButtonCapturingInput() &&
+                       mouse_pos.y >= y_top &&
                        mouse_pos.y < y_bottom + request.padding_bottom,
   };
 }
@@ -3989,7 +3990,8 @@ Timeline::DynamicGpuHoveredEvent Timeline::CollectDynamicGpuLevelInstances(
   const bool can_gallop = CanGallopLevel(request.global_level, request.events);
 
   const ImVec2 mouse_pos = ImGui::GetMousePos();
-  const bool row_hovered_y = mouse_pos.y >= y_top && mouse_pos.y <= y_bottom;
+  const bool row_hovered_y = !IsOverlayCloseButtonCapturingInput() &&
+                             mouse_pos.y >= y_top && mouse_pos.y <= y_bottom;
   HoveredTileState hovered;
   size_t hovered_overlay_insert_index = 0;
 

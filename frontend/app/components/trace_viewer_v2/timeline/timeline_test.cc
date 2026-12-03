@@ -728,6 +728,25 @@ TEST(TimelineTest, CalculateTickInfoZoomedIn) {
   EXPECT_DOUBLE_EQ(info.first_tick_time, 1105.0);
 }
 
+TEST(TimelineTest, CalculateTickInfoNonPositiveOrNonFiniteReturnsFinite) {
+  ColorPalette palette = ColorPalette::Default();
+  Timeline timeline(palette);
+  timeline.set_data_time_range({1000.0, 2000.0});
+  timeline.SetVisibleRange({1100.0, 1200.0});
+
+  for (const double invalid_px :
+       {0.0, -5.0, std::numeric_limits<double>::quiet_NaN(),
+        std::numeric_limits<double>::infinity()}) {
+    const Timeline::TickInfo info = timeline.CalculateTickInfo(invalid_px);
+    EXPECT_TRUE(std::isfinite(info.tick_interval));
+    EXPECT_GT(info.tick_interval, 0.0);
+    EXPECT_TRUE(std::isfinite(info.major_tick_dist_px));
+    EXPECT_FLOAT_EQ(info.major_tick_dist_px, 0.0f);
+    EXPECT_TRUE(std::isfinite(info.first_tick_time));
+    EXPECT_DOUBLE_EQ(info.first_tick_time, 1100.0);
+  }
+}
+
 TEST(TimelineTest, CalculateTickInfoUnitlessClampsIntervalToOne) {
   ColorPalette palette = ColorPalette::Default();
   Timeline timeline(palette);
@@ -5616,6 +5635,321 @@ TEST_F(MockTimelineImGuiFixture, PanningDisabledDuringLabelColumnResizing) {
   SimulateFrame();
 }
 
+TEST_F(RealTimelineImGuiFixture,
+       WindowShrinkClampsEffectiveLabelWidthAndRestoresOnWiden) {
+  ImGuiIO& io = ImGui::GetIO();
+  io.DisplaySize = ImVec2(1280.0f, 720.0f);
+  timeline_.set_data_time_range({0.0, 1000.0});
+  timeline_.SetVisibleRange({0.0, 1000.0});
+  timeline_.set_label_width_for_test(880.0f);
+  SimulateFrame();
+  EXPECT_FLOAT_EQ(timeline_.GetLabelWidth(), 880.0f);
+  EXPECT_FLOAT_EQ(timeline_.stored_label_width_for_test(), 880.0f);
+
+  // Shrink below stored width: effective clamps, stored width stays 880.
+  io.DisplaySize = ImVec2(600.0f, 720.0f);
+  SimulateFrame();
+  const Pixel expected_clamped = 600.0f - ImGui::GetStyle().ScrollbarSize -
+                                 kTimelinePaddingRight - kMinTimelineWidth;
+  EXPECT_FLOAT_EQ(timeline_.GetLabelWidth(), expected_clamped);
+  EXPECT_FLOAT_EQ(timeline_.stored_label_width_for_test(), 880.0f);
+  EXPECT_FLOAT_EQ(timeline_.current_timeline_width_for_test(),
+                  kMinTimelineWidth);
+
+  // Clicking/releasing clamped splitter with zero delta preserves stored width.
+  const Pixel handle_x = std::round(timeline_.GetLabelWidth() - 2.0f);
+  const Pixel handle_y = std::round(kRulerHeight + 10.0f);
+  io.AddMousePosEvent(handle_x, handle_y);
+  SimulateFrame();
+  io.AddMouseButtonEvent(0, true);
+  SimulateFrame();
+  EXPECT_TRUE(timeline_.get_is_resizing_label_column_for_test());
+  EXPECT_FLOAT_EQ(timeline_.stored_label_width_for_test(), 880.0f);
+  io.AddMouseButtonEvent(0, false);
+  SimulateFrame();
+  EXPECT_FLOAT_EQ(timeline_.stored_label_width_for_test(), 880.0f);
+
+  // Transient zero-width frame preserves stored width; widen restores it.
+  io.DisplaySize = ImVec2(0.0f, 0.0f);
+  SimulateFrame();
+  EXPECT_FLOAT_EQ(timeline_.stored_label_width_for_test(), 880.0f);
+  io.DisplaySize = ImVec2(1280.0f, 720.0f);
+  SimulateFrame();
+  EXPECT_FLOAT_EQ(timeline_.GetLabelWidth(), 880.0f);
+  EXPECT_FLOAT_EQ(timeline_.stored_label_width_for_test(), 880.0f);
+
+  // Active drag across collapsed available width preserves stored width, then
+  // dragging left once restored updates cleanly from the clamped handle.
+  io.DisplaySize = ImVec2(600.0f, 720.0f);
+  SimulateFrame();
+  io.AddMousePosEvent(handle_x, handle_y);
+  SimulateFrame();
+  io.AddMouseButtonEvent(0, true);
+  SimulateFrame();
+  ASSERT_TRUE(timeline_.get_is_resizing_label_column_for_test());
+  const float saved_min_width = ImGui::GetStyle().WindowMinSize.x;
+  const Pixel scrollbar_width = ImGui::GetStyle().ScrollbarSize;
+  ImGui::GetStyle().WindowMinSize.x = 1.0f;
+  for (const std::pair<Pixel, Pixel>& step :
+       std::initializer_list<std::pair<Pixel, Pixel>>{
+           {scrollbar_width, 10.0f}, {scrollbar_width - 4.0f, 20.0f}}) {
+    io.DisplaySize = ImVec2(step.first, 720.0f);
+    io.AddMousePosEvent(handle_x + step.second, handle_y);
+    SimulateFrame();
+    EXPECT_TRUE(timeline_.get_is_resizing_label_column_for_test());
+    EXPECT_FLOAT_EQ(timeline_.stored_label_width_for_test(), 880.0f);
+  }
+  ImGui::GetStyle().WindowMinSize.x = saved_min_width;
+  io.DisplaySize = ImVec2(600.0f, 720.0f);
+  io.AddMousePosEvent(handle_x, handle_y);
+  SimulateFrame();
+  EXPECT_FLOAT_EQ(timeline_.GetLabelWidth(), expected_clamped - 20.0f);
+  io.AddMouseButtonEvent(0, false);
+  SimulateFrame();
+  EXPECT_FLOAT_EQ(timeline_.GetLabelWidth(), expected_clamped - 20.0f);
+  EXPECT_FLOAT_EQ(timeline_.stored_label_width_for_test(),
+                  expected_clamped - 20.0f);
+}
+
+TEST_F(RealTimelineImGuiFixture,
+       LabelResizerRightwardDragClampsToMaxLabelWidthAndPreservesMinTimeline) {
+  ImGuiIO& io = ImGui::GetIO();
+  io.DisplaySize = ImVec2(600.0f, 720.0f);
+  timeline_.set_data_time_range({0.0, 1000.0});
+  timeline_.SetVisibleRange({0.0, 1000.0});
+  timeline_.set_label_width_for_test(200.0f);
+  SimulateFrame();
+  const Pixel max_label_width = 600.0f - ImGui::GetStyle().ScrollbarSize -
+                                kTimelinePaddingRight - kMinTimelineWidth;
+  ASSERT_LT(200.0f, max_label_width);
+  EXPECT_FLOAT_EQ(timeline_.GetLabelWidth(), 200.0f);
+  EXPECT_FLOAT_EQ(timeline_.stored_label_width_for_test(), 200.0f);
+
+  // Grab ##LabelResizer and drag rightward well past max_label_width.
+  const Pixel handle_x = std::round(timeline_.GetLabelWidth() - 2.0f);
+  const Pixel handle_y = std::round(kRulerHeight + 10.0f);
+  io.AddMousePosEvent(handle_x, handle_y);
+  SimulateFrame();
+  io.AddMouseButtonEvent(0, true);
+  SimulateFrame();
+  ASSERT_TRUE(timeline_.get_is_resizing_label_column_for_test());
+
+  io.AddMousePosEvent(handle_x + 400.0f, handle_y);
+  SimulateFrame();
+  EXPECT_TRUE(timeline_.get_is_resizing_label_column_for_test());
+  EXPECT_FLOAT_EQ(timeline_.GetLabelWidth(), max_label_width);
+  EXPECT_FLOAT_EQ(timeline_.stored_label_width_for_test(), max_label_width);
+
+  io.AddMouseButtonEvent(0, false);
+  SimulateFrame();
+  EXPECT_FALSE(timeline_.get_is_resizing_label_column_for_test());
+  EXPECT_FLOAT_EQ(timeline_.GetLabelWidth(), max_label_width);
+  EXPECT_FLOAT_EQ(timeline_.stored_label_width_for_test(), max_label_width);
+  EXPECT_FLOAT_EQ(timeline_.current_timeline_width_for_test(),
+                  kMinTimelineWidth);
+}
+
+TEST_F(RealTimelineImGuiFixture,
+       SyncMinimapStateEmitsClampedLabelWidthOnWindowShrink) {
+  ImGuiIO& io = ImGui::GetIO();
+  io.DisplaySize = ImVec2(1280.0f, 720.0f);
+  timeline_.set_minimap_enabled(true);
+  timeline_.set_data_time_range({0.0, 1000.0});
+  timeline_.SetVisibleRange({0.0, 1000.0});
+  timeline_.set_label_width_for_test(880.0f);
+  std::vector<EventData> minimap_updates;
+  timeline_.set_event_callback([&](absl::string_view type, const EventData& d) {
+    if (type == kMinimapUpdated) minimap_updates.push_back(d);
+  });
+  SimulateFrame();
+  ASSERT_FALSE(minimap_updates.empty());
+  EXPECT_FLOAT_EQ(timeline_.GetLabelWidth(), 880.0f);
+  EXPECT_DOUBLE_EQ(
+      std::any_cast<double>(minimap_updates.back().at("labelWidthPx")), 880.0);
+
+  minimap_updates.clear();
+  io.DisplaySize = ImVec2(600.0f, 720.0f);
+  SimulateFrame();
+  const Pixel expected_clamped = 600.0f - ImGui::GetStyle().ScrollbarSize -
+                                 kTimelinePaddingRight - kMinTimelineWidth;
+  EXPECT_FLOAT_EQ(timeline_.GetLabelWidth(), expected_clamped);
+  EXPECT_FLOAT_EQ(timeline_.stored_label_width_for_test(), 880.0f);
+  ASSERT_EQ(minimap_updates.size(), 1u);
+  EXPECT_DOUBLE_EQ(
+      std::any_cast<double>(minimap_updates.back().at("labelWidthPx")),
+      static_cast<double>(expected_clamped));
+
+  minimap_updates.clear();
+  SimulateFrame();
+  EXPECT_TRUE(minimap_updates.empty());
+
+  io.DisplaySize = ImVec2(1280.0f, 720.0f);
+  SimulateFrame();
+  EXPECT_FLOAT_EQ(timeline_.GetLabelWidth(), 880.0f);
+  ASSERT_EQ(minimap_updates.size(), 1u);
+  EXPECT_DOUBLE_EQ(
+      std::any_cast<double>(minimap_updates.back().at("labelWidthPx")), 880.0);
+}
+
+TEST(TimelineTest, ClampLabelWidthRespectsViewportAndZeroWidth) {
+  ColorPalette palette = ColorPalette::Default();
+  Timeline timeline(palette);
+
+  EXPECT_FLOAT_EQ(timeline.ClampLabelWidth_for_test(880.0f, 0.0f), 880.0f);
+  EXPECT_FLOAT_EQ(timeline.ClampLabelWidth_for_test(880.0f, -10.0f), 880.0f);
+  EXPECT_FLOAT_EQ(timeline.ClampLabelWidth_for_test(2.0f, 600.0f),
+                  kMinLabelWidth);
+  EXPECT_FLOAT_EQ(timeline.ClampLabelWidth_for_test(880.0f, 600.0f),
+                  600.0f - kTimelinePaddingRight - kMinTimelineWidth);
+  EXPECT_FLOAT_EQ(timeline.ClampLabelWidth_for_test(250.0f, 1280.0f), 250.0f);
+}
+
+TEST_F(RealTimelineImGuiFixture, DrawSelectedTimeRangeUsesClampedLabelWidth) {
+  ImGuiIO& io = ImGui::GetIO();
+  io.DisplaySize = ImVec2(600.0f, 720.0f);
+  timeline_.set_data_time_range({0.0, 100.0});
+  timeline_.SetVisibleRange({0.0, 100.0});
+  timeline_.set_label_width_for_test(880.0f);
+  timeline_.AddSelectedTimeRange({0.0, 50.0});
+
+  ImGui::NewFrame();
+  timeline_.Draw();
+
+  ImGuiWindow* timeline_window = ImGui::FindWindowByName("Timeline viewer");
+  ASSERT_NE(timeline_window, nullptr);
+  ImGuiWindow* overlay_window = nullptr;
+  for (ImGuiWindow* child : timeline_window->DC.ChildWindows) {
+    if (absl::StrContains(child->Name, "SelectionOverlay")) {
+      overlay_window = child;
+      break;
+    }
+  }
+  ASSERT_NE(overlay_window, nullptr);
+
+  const Pixel clamped_label_width = timeline_.GetLabelWidth();
+  ASSERT_LT(clamped_label_width, 600.0f);
+  const ImU32 expected_top_color =
+      (ColorPalette::Default()
+           .GetColor(ColorPalette::Key::kSelection)
+           .value_or(kSelectedTimeRangeColor) &
+       0x00FFFFFF) |
+      (0x99 << 24);
+  float min_selection_x = std::numeric_limits<float>::max();
+  bool found_selection_rect = false;
+  for (const auto& vtx : overlay_window->DrawList->VtxBuffer) {
+    if (vtx.col == expected_top_color) {
+      min_selection_x = std::min(min_selection_x, vtx.pos.x);
+      found_selection_rect = true;
+    }
+  }
+  ImGui::EndFrame();
+
+  ASSERT_TRUE(found_selection_rect);
+  EXPECT_NEAR(min_selection_x, clamped_label_width, 1.0f);
+}
+
+TEST_F(RealTimelineImGuiFixture,
+       DrawVerticalGridLinesUsesViewportOffsetAndClampedLabelWidth) {
+  constexpr Pixel kViewportOffsetX = 40.0f;
+  ImGuiIO& io = ImGui::GetIO();
+  io.DisplaySize = ImVec2(600.0f, 720.0f);
+  timeline_.set_show_grid(true);
+  timeline_.set_data_time_range({0.0, 100.0});
+  timeline_.SetVisibleRange({0.0, 100.0});
+  timeline_.set_label_width_for_test(880.0f);
+
+  ImGui::NewFrame();
+  ImGuiViewport* const viewport = ImGui::GetMainViewport();
+  viewport->Pos.x = kViewportOffsetX;
+  timeline_.Draw();
+
+  ImGuiWindow* const timeline_window =
+      ImGui::FindWindowByName("Timeline viewer");
+  ASSERT_NE(timeline_window, nullptr);
+  ImGuiWindow* tracks_window = nullptr;
+  for (ImGuiWindow* child : timeline_window->DC.ChildWindows) {
+    if (absl::StrContains(child->Name, "Tracks")) {
+      tracks_window = child;
+      break;
+    }
+  }
+  ASSERT_NE(tracks_window, nullptr);
+  ASSERT_FLOAT_EQ(tracks_window->Pos.x, kViewportOffsetX);
+
+  const Pixel clamped_label_width = timeline_.GetLabelWidth();
+  ASSERT_LT(clamped_label_width, 600.0f);
+  const ImU32 grid_color = ColorPalette::Default()
+                               .GetColor(ColorPalette::Key::kMidtone)
+                               .value_or(kTraceVerticalLineColor);
+  float min_grid_x = std::numeric_limits<float>::max();
+  bool found_grid_line = false;
+  for (const ImDrawVert& vtx : tracks_window->DrawList->VtxBuffer) {
+    if (vtx.col == grid_color && vtx.pos.y >= viewport->Size.y - 2.0f) {
+      min_grid_x = std::min(min_grid_x, vtx.pos.x);
+      found_grid_line = true;
+    }
+  }
+  viewport->Pos.x = 0.0f;
+  ImGui::EndFrame();
+
+  ASSERT_TRUE(found_grid_line);
+  // Anti-aliased `AddLine` expands the quad by 1px around the stroke center,
+  // which can land 1 ULP past 1.0f depending on floating-point rounding.
+  EXPECT_NEAR(min_grid_x, kViewportOffsetX + clamped_label_width, 2.0f);
+}
+
+TEST_F(RealTimelineImGuiFixture,
+       DrawDependencyArrowsClipsForegroundDrawListToClampedLabelWidth) {
+  ImGuiIO& io = ImGui::GetIO();
+  io.DisplaySize = ImVec2(600.0f, 720.0f);
+  timeline_.set_hlo_dependency_arrows_enabled(true);
+  FlameChartTimelineData data;
+  data.groups = {{.type = Group::Type::kFlame,
+                  .name = "XLA Ops",
+                  .start_level = 0,
+                  .nesting_level = kThreadNestingLevel,
+                  .expanded = true,
+                  .level_count = 1}};
+  data.level_offsets = {0, 2};
+  data.level_event_indices = {0, 1};
+  AddEvents(data,
+            {{"producer", 10.0, 10.0, 0, 1}, {"selected", 60.0, 10.0, 0, 2}});
+  timeline_.SetTimelineData(std::move(data));
+  timeline_.set_data_time_range({0.0, 100.0});
+  timeline_.SetVisibleRange({0.0, 100.0});
+  timeline_.set_label_width_for_test(880.0f);
+  timeline_.set_selected_event_index_for_test(1);
+  timeline_.SetSelectedEventDependencies({"producer"}, {});
+  ASSERT_EQ(timeline_.producer_event_indices().size(), 1u);
+
+  ImGui::NewFrame();
+  timeline_.Draw();
+
+  const Pixel clamped_label_width = timeline_.GetLabelWidth();
+  ASSERT_LT(clamped_label_width, 600.0f);
+  const ImU32 producer_color =
+      ColorPalette::Default()
+          .GetColor(ColorPalette::Key::kHloProducerArrow)
+          .value_or(kHloProducerArrowColor);
+  const ImDrawList* const fg_draw_list =
+      ImGui::GetForegroundDrawList(ImGui::GetMainViewport());
+  ASSERT_NE(fg_draw_list, nullptr);
+  bool found_arrow_cmd = false;
+  for (const ImDrawCmd& cmd : fg_draw_list->CmdBuffer) {
+    for (unsigned int i = 0; i < cmd.ElemCount; ++i) {
+      const ImDrawIdx idx = fg_draw_list->IdxBuffer[cmd.IdxOffset + i];
+      if (fg_draw_list->VtxBuffer[cmd.VtxOffset + idx].col == producer_color) {
+        found_arrow_cmd = true;
+        EXPECT_NEAR(cmd.ClipRect.x, clamped_label_width, 1.0f);
+        break;
+      }
+    }
+  }
+  ImGui::EndFrame();
+
+  EXPECT_TRUE(found_arrow_cmd);
+}
+
 TEST_F(MockTimelineImGuiFixture, ScrollDownWithDownArrowKey) {
   ImGui::GetIO().AddKeyEvent(ImGuiKey_DownArrow, true);
 
@@ -8588,6 +8922,35 @@ TEST_F(RealTimelineImGuiFixture, RevealEventClampsToMinVisibleWidth) {
   EXPECT_NEAR(timeline_.visible_range().start(), expected_start, 0.001);
 }
 
+TEST_F(RealTimelineImGuiFixture, RevealEventNearEdgesClampsToDataTimeRange) {
+  auto check_clamp = [&](double ev_start, TimeRange data_range,
+                         TimeRange initial_vis, double expect_start,
+                         double expect_end) {
+    FlameChartTimelineData data;
+    data.groups.push_back({.name = "Group 1",
+                           .start_level = 0,
+                           .nesting_level = 0,
+                           .expanded = true});
+    data.level_offsets = {0, 1};
+    data.level_event_indices = {0};
+    data.entry_names = {"ev"};
+    data.entry_levels = {0};
+    data.entry_start_times = {ev_start};
+    data.entry_total_times = {1.0};
+    timeline_.SetTimelineData(std::move(data));
+    timeline_.set_data_time_range(data_range);
+    timeline_.SetVisibleRange(initial_vis);
+    SimulateFrame();
+    ASSERT_GT(timeline_.px_per_time_unit(), 0.0);
+    timeline_.RevealEvent(0);
+    Animation::UpdateAll(1.0f);
+    EXPECT_DOUBLE_EQ(timeline_.visible_range().start(), expect_start);
+    EXPECT_DOUBLE_EQ(timeline_.visible_range().end(), expect_end);
+  };
+  check_clamp(105.0, {100.0, 20000.0}, {2000.0, 3000.0}, 100.0, 1100.0);
+  check_clamp(19995.0, {0.0, 20000.0}, {0.0, 1000.0}, 19000.0, 20000.0);
+}
+
 TEST_F(RealTimelineImGuiFixture, RevealEventInvalidIndexReturnsEarly) {
   FlameChartTimelineData data;
   data.entry_start_times.push_back(100.0);
@@ -8739,6 +9102,7 @@ TEST_F(RealTimelineImGuiFixture, RevealEventWithNaNDurationSetsMinDuration) {
   data.entry_start_times.push_back(1000.0);
   data.entry_total_times.push_back(std::numeric_limits<double>::quiet_NaN());
   timeline_.SetTimelineData(std::move(data));
+  timeline_.set_data_time_range({0.0, 20000.0});
 
   timeline_.SetVisibleRange({0.0, 500.0});
   SimulateFrame();
@@ -8763,6 +9127,7 @@ TEST_F(RealTimelineImGuiFixture, RevealEventWithZeroDurationSetsMinDuration) {
   data.entry_start_times.push_back(1000.0);
   data.entry_total_times.push_back(0.0);
   timeline_.SetTimelineData(std::move(data));
+  timeline_.set_data_time_range({0.0, 20000.0});
 
   timeline_.SetVisibleRange({0.0, 500.0});
   SimulateFrame();
@@ -9330,6 +9695,712 @@ TEST_F(TimelineDragSelectionTest, ClickCloseButtonRemovesSelectedTimeRange) {
   ImGui::GetIO().MousePos = ImVec2(0.0f, 0.0f);
   SimulateFrame();
   EXPECT_EQ(ImGui::GetMouseCursor(), ImGuiMouseCursor_Arrow);
+}
+
+bool HasDrawListColor(const ImDrawList* draw_list, ImU32 color,
+                      Pixel max_y = std::numeric_limits<Pixel>::infinity()) {
+  if (draw_list == nullptr) return false;
+  for (const ImDrawVert& vtx : draw_list->VtxBuffer) {
+    if (vtx.col == color && vtx.pos.y < max_y) return true;
+  }
+  return false;
+}
+
+ImVec2 RangeCloseButtonCenter(const Timeline& timeline, Microseconds start,
+                              Microseconds end) {
+  const double px_per_time = timeline.px_per_time_unit();
+  const Pixel timeline_x = timeline.GetLabelWidth();
+  const Pixel start_x =
+      std::max<Pixel>(timeline_x, timeline_x + start * px_per_time);
+  const Pixel end_x = timeline_x + end * px_per_time - kEventPaddingRight;
+  const std::string text = FormatDuration(end - start, TimeAxisUnit::kTime);
+  const ImVec2 text_size = ImGui::CalcTextSize(text.c_str());
+  const Pixel text_y = kRulerHeight + kSelectedTimeRangeTextTopPadding;
+  const Pixel center_x = (end_x - start_x > text_size.x)
+                             ? start_x +
+                                   (end_x - start_x + text_size.x) / 2.0f +
+                                   kCloseButtonPadding + kCloseButtonSize / 2.0f
+                             : (start_x + end_x) / 2.0f;
+  return ImVec2(std::round(center_x), std::round(text_y + text_size.y / 2.0f));
+}
+
+ImVec2 BookmarkCloseButtonCenter(const Timeline& timeline, Microseconds time) {
+  const double px_per_time = timeline.px_per_time_unit();
+  const Microseconds tick_interval =
+      timeline.CalculateTickInfo(px_per_time).tick_interval;
+  const std::string label = timeline.FormatRulerLabel(time, tick_interval);
+  ImGui::PushFont(fonts::label_small);
+  const ImVec2 label_size = ImGui::CalcTextSize(label.c_str());
+  ImGui::PopFont();
+  const Pixel x = timeline.GetLabelWidth() + time * px_per_time;
+  return ImVec2(std::round(x + kBookmarkLabelPadding + label_size.x +
+                           kBookmarkLabelPadding + kCloseButtonSize / 2.0f),
+                std::round(kBookmarkLabelPadding + kCloseButtonSize / 2.0f));
+}
+
+FlameChartTimelineData MakeSingleThreadData(
+    std::initializer_list<EventSpec> events) {
+  FlameChartTimelineData data;
+  data.groups = {{.type = Group::Type::kFlame,
+                  .name = "Thread 0",
+                  .start_level = 0,
+                  .nesting_level = kThreadNestingLevel,
+                  .expanded = true,
+                  .level_count = 1}};
+  data.level_offsets = {0, events.size()};
+  for (size_t i = 0; i < events.size(); ++i) {
+    data.level_event_indices.push_back(static_cast<int>(i));
+  }
+  AddEvents(data, events);
+  return data;
+}
+
+TEST_F(RealTimelineImGuiFixture,
+       ClickCloseButtonOverProcessHeaderDoesNotCollapseProcess) {
+  FlameChartTimelineData data;
+  data.groups = {
+      {.type = Group::Type::kFlame,
+       .name = "Process 0",
+       .start_level = 0,
+       .nesting_level = kProcessNestingLevel,
+       .expanded = true,
+       .child_indices = {1},
+       .level_count = 1,
+       .has_children = true},
+      {.type = Group::Type::kFlame,
+       .name = "Thread 0",
+       .start_level = 0,
+       .nesting_level = kThreadNestingLevel,
+       .expanded = true,
+       .parent_index = 0,
+       .level_count = 1},
+  };
+  data.level_offsets = {0, 1};
+  data.level_event_indices = {0};
+  AddEvents(data, {{"op0", 10.0, 20.0, 0, 1}});
+  timeline_.SetTimelineData(std::move(data));
+  timeline_.set_data_time_range({0.0, 165.5});
+  timeline_.SetVisibleRange({0.0, 165.5});
+  timeline_.AddSelectedTimeRange({5.0, 25.0});
+  SimulateFrame();
+  ASSERT_EQ(timeline_.selected_time_ranges().size(), 1);
+  ASSERT_TRUE(timeline_.timeline_data().groups[0].expanded);
+  int redraw_count = 0;
+  timeline_.set_redraw_callback([&]() { ++redraw_count; });
+  ImGuiIO& io = ImGui::GetIO();
+  io.MousePos = RangeCloseButtonCenter(timeline_, 5.0, 25.0);
+  SimulateFrame();
+  EXPECT_EQ(ImGui::GetMouseCursor(), ImGuiMouseCursor_Hand);
+  redraw_count = 0;
+  io.AddMouseButtonEvent(0, true);
+  SimulateFrame();
+  EXPECT_EQ(redraw_count, 1);
+  io.AddMouseButtonEvent(0, false);
+  SimulateFrame();
+  EXPECT_TRUE(timeline_.selected_time_ranges().empty());
+  EXPECT_TRUE(timeline_.timeline_data().groups[0].expanded);
+}
+
+TEST_F(RealTimelineImGuiFixture,
+       ClickCloseButtonOverEmptySpaceDoesNotDeselectOrClearMultiSelection) {
+  timeline_.SetTimelineData(MakeSingleThreadData({{"op0", 100.0, 20.0, 0, 1}}));
+  timeline_.set_data_time_range({0.0, 165.5});
+  timeline_.SetVisibleRange({0.0, 165.5});
+  int deselect_callbacks = 0;
+  timeline_.set_event_callback([&](absl::string_view type, const EventData& d) {
+    if (type == kEventSelected &&
+        std::any_cast<int>(d.at(kEventSelectedIndex)) == -1) {
+      ++deselect_callbacks;
+    }
+  });
+  auto click_pos = [&](ImVec2 pos) {
+    ImGuiIO& io = ImGui::GetIO();
+    io.MousePos = pos;
+    SimulateFrame();
+    io.AddMouseButtonEvent(0, true);
+    SimulateFrame();
+    io.AddMouseButtonEvent(0, false);
+    SimulateFrame();
+  };
+  timeline_.RevealEvent(0);
+  timeline_.AddSelectedTimeRange({5.0, 25.0});
+  SimulateFrame();
+  ASSERT_EQ(timeline_.selected_event_index(), 0);
+  const ImVec2 button_center = RangeCloseButtonCenter(timeline_, 5.0, 25.0);
+  click_pos(button_center);
+  EXPECT_TRUE(timeline_.selected_time_ranges().empty());
+  EXPECT_EQ(timeline_.selected_event_index(), 0);
+  EXPECT_EQ(deselect_callbacks, 0);
+
+  timeline_.set_mouse_mode(MouseMode::kSelect);
+  SetSelectedEventIndices(timeline_, {0});
+  timeline_.AddSelectedTimeRange({5.0, 25.0});
+  SimulateFrame();
+  ASSERT_EQ(timeline_.selected_event_indices_for_test().size(), 1u);
+  click_pos(button_center);
+  EXPECT_TRUE(timeline_.selected_time_ranges().empty());
+  EXPECT_TRUE(timeline_.selected_event_indices_for_test().contains(0));
+}
+
+TEST_F(RealTimelineImGuiFixture,
+       RulerPressReleasedOverCloseButtonDoesNotDeselectOrClearMultiSelection) {
+  timeline_.SetTimelineData(MakeSingleThreadData({{"op0", 100.0, 20.0, 0, 1}}));
+  timeline_.set_data_time_range({0.0, 165.5});
+  timeline_.SetVisibleRange({0.0, 165.5});
+  int deselect_callbacks = 0;
+  timeline_.set_event_callback([&](absl::string_view type, const EventData& d) {
+    if (type == kEventSelected &&
+        std::any_cast<int>(d.at(kEventSelectedIndex)) == -1) {
+      ++deselect_callbacks;
+    }
+  });
+  auto press_ruler_and_release_on = [&](ImVec2 release_pos) {
+    ImGuiIO& io = ImGui::GetIO();
+    io.AddMousePosEvent(release_pos.x, kRulerHeight * 0.5f);
+    SimulateFrame();
+    io.AddMouseButtonEvent(0, true);
+    SimulateFrame();
+    io.AddMousePosEvent(release_pos.x, release_pos.y);
+    SimulateFrame();
+    EXPECT_NE(ImGui::GetMouseCursor(), ImGuiMouseCursor_Hand);
+    EXPECT_FALSE(HasDrawListColor(GetSelectionOverlayDrawList(),
+                                  kCloseButtonHoverColor));
+    io.AddMouseButtonEvent(0, false);
+    SimulateFrame();
+  };
+
+  timeline_.RevealEvent(0);
+  timeline_.AddSelectedTimeRange({5.0, 25.0});
+  SimulateFrame();
+  ASSERT_EQ(timeline_.selected_event_index(), 0);
+  const ImVec2 button_center = RangeCloseButtonCenter(timeline_, 5.0, 25.0);
+
+  press_ruler_and_release_on(button_center);
+  EXPECT_EQ(timeline_.selected_time_ranges().size(), 1u);
+  EXPECT_EQ(timeline_.selected_event_index(), 0);
+  EXPECT_EQ(deselect_callbacks, 0);
+
+  timeline_.set_mouse_mode(MouseMode::kSelect);
+  SetSelectedEventIndices(timeline_, {0});
+  SimulateFrame();
+  ASSERT_EQ(timeline_.selected_event_indices_for_test().size(), 1u);
+
+  press_ruler_and_release_on(button_center);
+  EXPECT_EQ(timeline_.selected_time_ranges().size(), 1u);
+  EXPECT_EQ(timeline_.selected_event_index(), 0);
+  EXPECT_TRUE(timeline_.selected_event_indices_for_test().contains(0));
+  EXPECT_EQ(deselect_callbacks, 0);
+
+  // Normal empty-space click inside "Tracks" still deselects both selections.
+  ImGuiIO& io = ImGui::GetIO();
+  io.AddMousePosEvent(timeline_.GetLabelWidth() + 300.0f,
+                      kRulerHeight + 100.0f);
+  SimulateFrame();
+  io.AddMouseButtonEvent(0, true);
+  SimulateFrame();
+  io.AddMouseButtonEvent(0, false);
+  SimulateFrame();
+  EXPECT_EQ(timeline_.selected_event_index(), -1);
+  EXPECT_TRUE(timeline_.selected_event_indices_for_test().empty());
+  EXPECT_EQ(deselect_callbacks, 1);
+}
+
+TEST_F(RealTimelineImGuiFixture,
+       ClickCloseButtonOverSliceDoesNotStealSelectionOrResizeNarrowRange) {
+  timeline_.SetTimelineData(MakeSingleThreadData(
+      {{"underlying_op", 5.0, 30.0, 0, 1}, {"selected_op", 80.0, 20.0, 0, 2}}));
+  timeline_.set_data_time_range({0.0, 165.5});
+  timeline_.SetVisibleRange({0.0, 165.5});
+  timeline_.RevealEvent(1);
+  timeline_.AddSelectedTimeRange({10.0, 10.4});
+  SimulateFrame();
+  ASSERT_EQ(timeline_.selected_event_index(), 1);
+  ImGuiIO& io = ImGui::GetIO();
+  io.MousePos = RangeCloseButtonCenter(timeline_, 10.0, 10.4);
+  SimulateFrame();
+  EXPECT_EQ(ImGui::GetMouseCursor(), ImGuiMouseCursor_Hand);
+  EXPECT_FALSE(HasDrawListColor(GetSelectionOverlayDrawList(),
+                                kSelectedTimeRangeResizeColor));
+  io.AddMouseButtonEvent(0, true);
+  SimulateFrame();
+  EXPECT_FALSE(timeline_.has_time_range_resizing_state_for_test());
+  EXPECT_TRUE(timeline_.selected_time_ranges().empty());
+  io.AddMouseButtonEvent(0, false);
+  SimulateFrame();
+  EXPECT_FALSE(timeline_.has_time_range_resizing_state_for_test());
+  EXPECT_EQ(timeline_.selected_event_index(), 1);
+}
+
+TEST_F(RealTimelineImGuiFixture,
+       ClickBookmarkCloseButtonRemovesBookmarkWithoutLeakingSelection) {
+  timeline_.SetTimelineData(MakeSingleThreadData({{"op0", 80.0, 20.0, 0, 1}}));
+  timeline_.set_data_time_range({0.0, 165.5});
+  timeline_.SetVisibleRange({0.0, 165.5});
+  timeline_.set_bookmarks_enabled(true);
+  timeline_.AddBookmark(20.0);
+  timeline_.AddBookmark(60.0);
+  timeline_.AddSelectedTimeRange({5.0, 155.0});
+  timeline_.RevealEvent(0);
+  SimulateFrame();
+  ASSERT_EQ(timeline_.bookmarks().size(), 2u);
+  ASSERT_EQ(timeline_.selected_event_index(), 0);
+  const ImVec2 first_bookmark_btn = BookmarkCloseButtonCenter(timeline_, 20.0);
+  const ImVec2 second_bookmark_btn = BookmarkCloseButtonCenter(timeline_, 60.0);
+  const ImVec2 range_btn = RangeCloseButtonCenter(timeline_, 5.0, 155.0);
+  const Pixel first_bookmark_x =
+      timeline_.GetLabelWidth() + 20.0 * timeline_.px_per_time_unit();
+  const ImDrawList* fg_draw_list =
+      ImGui::GetForegroundDrawList(ImGui::GetMainViewport());
+  ASSERT_NE(fg_draw_list, nullptr);
+  bool has_bookmark_label = false;
+  for (const ImDrawVert& vtx : fg_draw_list->VtxBuffer) {
+    if (vtx.col == kBookmarkColor &&
+        vtx.pos.x >= first_bookmark_x + kBookmarkLabelPadding &&
+        vtx.pos.x < first_bookmark_btn.x) {
+      has_bookmark_label = true;
+      break;
+    }
+  }
+  EXPECT_TRUE(has_bookmark_label);
+  ImGuiIO& io = ImGui::GetIO();
+  io.AddMousePosEvent(first_bookmark_btn.x, first_bookmark_btn.y);
+  SimulateFrame();
+  io.AddMouseButtonEvent(0, true);
+  SimulateFrame();
+  EXPECT_EQ(timeline_.bookmarks().size(), 1u);
+
+  // Dragging into "Tracks" and releasing while mouse is held after clicking
+  // bookmark (X) must keep the active selection intact.
+  io.AddMousePosEvent(timeline_.GetLabelWidth() + 300.0f,
+                      kRulerHeight + 100.0f);
+  SimulateFrame();
+  io.AddMouseButtonEvent(0, false);
+  SimulateFrame();
+  EXPECT_EQ(timeline_.selected_event_index(), 0);
+
+  // Clicking the second bookmark (X) and dragging over another close (X)
+  // suppresses close-button hover through the release frame.
+  io.AddMousePosEvent(second_bookmark_btn.x, second_bookmark_btn.y);
+  SimulateFrame();
+  io.AddMouseButtonEvent(0, true);
+  SimulateFrame();
+  EXPECT_TRUE(timeline_.bookmarks().empty());
+  io.AddMousePosEvent(range_btn.x, range_btn.y);
+  SimulateFrame();
+  EXPECT_NE(ImGui::GetMouseCursor(), ImGuiMouseCursor_Hand);
+  EXPECT_FALSE(
+      HasDrawListColor(GetSelectionOverlayDrawList(), kCloseButtonHoverColor));
+  io.AddMouseButtonEvent(0, false);
+  SimulateFrame();
+  EXPECT_NE(ImGui::GetMouseCursor(), ImGuiMouseCursor_Hand);
+  EXPECT_FALSE(
+      HasDrawListColor(GetSelectionOverlayDrawList(), kCloseButtonHoverColor));
+  EXPECT_EQ(timeline_.selected_time_ranges().size(), 1u);
+  EXPECT_EQ(timeline_.selected_event_index(), 0);
+}
+
+TEST_F(RealTimelineImGuiFixture,
+       BookmarkCloseButtonUsesLabelSmallFontAndRestoresFont) {
+  ImGuiIO& io = ImGui::GetIO();
+  ImFontConfig cfg;
+  cfg.SizePixels = 26.0f;
+  ImFont* const large_font = io.Fonts->AddFontDefault(&cfg);
+  ASSERT_NE(large_font, nullptr);
+  io.Fonts->Build();
+
+  struct ScopedLabelSmallFont {
+    ImFont* saved;
+    explicit ScopedLabelSmallFont(ImFont* font) : saved(fonts::label_small) {
+      fonts::label_small = font;
+    }
+    ~ScopedLabelSmallFont() { fonts::label_small = saved; }
+  };
+  ScopedLabelSmallFont scoped_font(large_font);
+
+  timeline_.SetTimelineData(MakeSingleThreadData({{"op0", 80.0, 20.0, 0, 1}}));
+  timeline_.set_data_time_range({0.0, 165.5});
+  timeline_.SetVisibleRange({0.0, 165.5});
+  timeline_.set_bookmarks_enabled(true);
+  timeline_.AddBookmark(20.0);
+
+  ImGui::NewFrame();
+  ImFont* const default_font = ImGui::GetFont();
+  ASSERT_NE(default_font, large_font);
+  timeline_.Draw();
+  EXPECT_EQ(ImGui::GetFont(), default_font);
+  ImGui::EndFrame();
+
+  const ImVec2 btn = BookmarkCloseButtonCenter(timeline_, 20.0);
+  io.AddMousePosEvent(btn.x, btn.y);
+  ImGui::NewFrame();
+  timeline_.Draw();
+  EXPECT_EQ(ImGui::GetFont(), default_font);
+  ImGui::EndFrame();
+
+  io.AddMouseButtonEvent(0, true);
+  ImGui::NewFrame();
+  timeline_.Draw();
+  EXPECT_EQ(ImGui::GetFont(), default_font);
+  ImGui::EndFrame();
+  EXPECT_TRUE(timeline_.bookmarks().empty());
+
+  io.AddMouseButtonEvent(0, false);
+  SimulateFrame();
+}
+
+TEST_F(RealTimelineImGuiFixture, CloseButtonHoverSuppressedDuringCanvasPan) {
+  timeline_.SetTimelineData(MakeSingleThreadData({{"op0", 80.0, 20.0, 0, 1}}));
+  timeline_.set_data_time_range({0.0, 165.5});
+  timeline_.SetVisibleRange({0.0, 165.5});
+  timeline_.AddSelectedTimeRange({5.0, 155.0});
+  timeline_.set_bookmarks_enabled(true);
+  timeline_.AddBookmark(20.0);
+  SimulateFrame();
+  ImGuiIO& io = ImGui::GetIO();
+  auto fg_dl = []() {
+    return ImGui::GetForegroundDrawList(ImGui::GetMainViewport());
+  };
+  const ImVec2 range_btn = RangeCloseButtonCenter(timeline_, 5.0, 155.0);
+  const ImVec2 bookmark_btn = BookmarkCloseButtonCenter(timeline_, 20.0);
+  io.AddMousePosEvent(range_btn.x, range_btn.y);
+  SimulateFrame();
+  EXPECT_EQ(ImGui::GetMouseCursor(), ImGuiMouseCursor_Hand);
+  EXPECT_TRUE(
+      HasDrawListColor(GetSelectionOverlayDrawList(), kCloseButtonHoverColor));
+  io.AddMousePosEvent(bookmark_btn.x, bookmark_btn.y);
+  SimulateFrame();
+  EXPECT_EQ(ImGui::GetMouseCursor(), ImGuiMouseCursor_Hand);
+  EXPECT_TRUE(HasDrawListColor(fg_dl(), kCloseButtonHoverColor));
+
+  // Active canvas pan (`is_dragging_`) suppresses close-button hover and
+  // cursor overrides over both selected-range and bookmark close (X).
+  io.AddMousePosEvent(timeline_.GetLabelWidth() + 300.0f,
+                      kRulerHeight + 100.0f);
+  SimulateFrame();
+  io.AddMouseButtonEvent(0, true);
+  SimulateFrame();
+  io.AddMousePosEvent(range_btn.x, range_btn.y);
+  SimulateFrame();
+  EXPECT_EQ(ImGui::GetMouseCursor(), ImGuiMouseCursor_ResizeAll);
+  EXPECT_FALSE(
+      HasDrawListColor(GetSelectionOverlayDrawList(), kCloseButtonHoverColor));
+  // Releasing canvas pan over range (X) must also keep hover suppressed on the
+  // mouse-release frame (when ImGui clears ActiveId before is_dragging_
+  // resets).
+  io.AddMouseButtonEvent(0, false);
+  SimulateFrame();
+  EXPECT_NE(ImGui::GetMouseCursor(), ImGuiMouseCursor_Hand);
+  EXPECT_FALSE(
+      HasDrawListColor(GetSelectionOverlayDrawList(), kCloseButtonHoverColor));
+
+  // Repeat canvas pan release over bookmark (X).
+  io.AddMousePosEvent(timeline_.GetLabelWidth() + 300.0f,
+                      kRulerHeight + 100.0f);
+  SimulateFrame();
+  io.AddMouseButtonEvent(0, true);
+  SimulateFrame();
+  io.AddMousePosEvent(bookmark_btn.x, bookmark_btn.y);
+  SimulateFrame();
+  EXPECT_NE(ImGui::GetMouseCursor(), ImGuiMouseCursor_Hand);
+  EXPECT_FALSE(HasDrawListColor(fg_dl(), kCloseButtonHoverColor));
+  io.AddMouseButtonEvent(0, false);
+  SimulateFrame();
+  EXPECT_NE(ImGui::GetMouseCursor(), ImGuiMouseCursor_Hand);
+  EXPECT_FALSE(HasDrawListColor(fg_dl(), kCloseButtonHoverColor));
+  EXPECT_EQ(timeline_.selected_time_ranges().size(), 1u);
+  EXPECT_EQ(timeline_.bookmarks().size(), 1u);
+}
+
+TEST_F(RealTimelineImGuiFixture,
+       CloseButtonHoverSuppressedDuringSplitterResize) {
+  timeline_.SetTimelineData(MakeSingleThreadData({{"op0", 80.0, 20.0, 0, 1}}));
+  timeline_.set_data_time_range({0.0, 165.5});
+  timeline_.SetVisibleRange({0.0, 165.5});
+  timeline_.AddSelectedTimeRange({5.0, 155.0});
+  timeline_.set_bookmarks_enabled(true);
+  timeline_.AddBookmark(20.0);
+  ImGuiIO& io = ImGui::GetIO();
+  const Pixel max_label_width = io.DisplaySize.x -
+                                ImGui::GetStyle().ScrollbarSize -
+                                kTimelinePaddingRight - kMinTimelineWidth;
+  timeline_.set_label_width_for_test(max_label_width);
+  SimulateFrame();
+
+  const ImVec2 clamped_range_btn =
+      RangeCloseButtonCenter(timeline_, 5.0, 155.0);
+  io.AddMousePosEvent(max_label_width - 2.0f, kRulerHeight + 10.0f);
+  SimulateFrame();
+  io.AddMouseButtonEvent(0, true);
+  SimulateFrame();
+  ASSERT_TRUE(timeline_.get_is_resizing_label_column_for_test());
+  io.AddMousePosEvent(clamped_range_btn.x, clamped_range_btn.y);
+  SimulateFrame();
+  EXPECT_TRUE(timeline_.get_is_resizing_label_column_for_test());
+  EXPECT_EQ(ImGui::GetMouseCursor(), ImGuiMouseCursor_ResizeEW);
+  EXPECT_FALSE(
+      HasDrawListColor(GetSelectionOverlayDrawList(), kCloseButtonHoverColor));
+  io.AddMouseButtonEvent(0, false);
+  SimulateFrame();
+  EXPECT_NE(ImGui::GetMouseCursor(), ImGuiMouseCursor_Hand);
+  EXPECT_FALSE(
+      HasDrawListColor(GetSelectionOverlayDrawList(), kCloseButtonHoverColor));
+
+  for (const ImVec2& btn :
+       {BookmarkCloseButtonCenter(timeline_, 20.0), clamped_range_btn}) {
+    io.AddMousePosEvent(btn.x, btn.y);
+    SimulateFrame();
+    io.AddMouseButtonEvent(0, true);
+    SimulateFrame();
+    io.AddMouseButtonEvent(0, false);
+    SimulateFrame();
+  }
+  EXPECT_TRUE(timeline_.bookmarks().empty());
+  EXPECT_TRUE(timeline_.selected_time_ranges().empty());
+}
+
+TEST_F(RealTimelineImGuiFixture,
+       LeftClippedCloseButtonSuppressesLabelSplitterHoverAndResize) {
+  timeline_.SetTimelineData(MakeSingleThreadData({{"op0", 80.0, 20.0, 0, 1}}));
+  timeline_.set_data_time_range({0.0, 165.5});
+  timeline_.SetVisibleRange({0.0, 165.5});
+  timeline_.set_label_width_for_test(kDefaultLabelWidth);
+  timeline_.AddSelectedTimeRange({-5.0, 0.2});
+  SimulateFrame();
+
+  struct SplitterFrameState {
+    bool resizing = false;
+    bool tooltip_shown = false;
+    ImGuiMouseCursor cursor = ImGuiMouseCursor_None;
+    bool close_hovered = false;
+    bool splitter_hovered = false;
+    bool splitter_active = false;
+  };
+  auto sample_frame = [&]() {
+    ImGui::NewFrame();
+    timeline_.Draw();
+    const ImDrawList* const overlay = GetSelectionOverlayDrawList();
+    const SplitterFrameState state{
+        .resizing = timeline_.get_is_resizing_label_column_for_test(),
+        .tooltip_shown = IsTooltipShown(),
+        .cursor = ImGui::GetMouseCursor(),
+        .close_hovered = HasDrawListColor(overlay, kCloseButtonHoverColor),
+        .splitter_hovered =
+            HasDrawListColor(overlay, kSplitterHoverColor, kRulerHeight),
+        .splitter_active = HasDrawListColor(overlay, kSplitterActiveColor),
+    };
+    ImGui::EndFrame();
+    return state;
+  };
+
+  ImGuiIO& io = ImGui::GetIO();
+  const ImVec2 overlap_btn = RangeCloseButtonCenter(timeline_, -5.0, 0.2);
+  const Pixel splitter_x = std::round(kDefaultLabelWidth - 2.0f);
+
+  // Hovering the overlapping close (X) suppresses splitter hover and tooltip.
+  io.AddMousePosEvent(splitter_x, overlap_btn.y);
+  const SplitterFrameState hover_state = sample_frame();
+  EXPECT_FALSE(hover_state.resizing);
+  EXPECT_FALSE(hover_state.tooltip_shown);
+  EXPECT_EQ(hover_state.cursor, ImGuiMouseCursor_Hand);
+  EXPECT_TRUE(hover_state.close_hovered);
+  EXPECT_FALSE(hover_state.splitter_hovered);
+  EXPECT_FALSE(hover_state.splitter_active);
+
+  // Pressing deletes the range without starting a splitter drag.
+  io.AddMouseButtonEvent(0, true);
+  SimulateFrame();
+  EXPECT_TRUE(timeline_.selected_time_ranges().empty());
+  EXPECT_FALSE(timeline_.get_is_resizing_label_column_for_test());
+  io.AddMousePosEvent(splitter_x + 40.0f, overlap_btn.y);
+  SimulateFrame();
+  EXPECT_FALSE(timeline_.get_is_resizing_label_column_for_test());
+  EXPECT_FLOAT_EQ(timeline_.stored_label_width_for_test(), kDefaultLabelWidth);
+  EXPECT_FLOAT_EQ(timeline_.GetLabelWidth(), kDefaultLabelWidth);
+
+  // Returning to the splitter while latched keeps it suppressed.
+  io.AddMousePosEvent(splitter_x, overlap_btn.y);
+  const SplitterFrameState latched_state = sample_frame();
+  EXPECT_FALSE(latched_state.resizing);
+  EXPECT_FALSE(latched_state.tooltip_shown);
+  EXPECT_NE(latched_state.cursor, ImGuiMouseCursor_ResizeEW);
+  EXPECT_FALSE(latched_state.splitter_hovered);
+  EXPECT_FALSE(latched_state.splitter_active);
+
+  // Releasing over the splitter also keeps it suppressed on the release frame.
+  io.AddMouseButtonEvent(0, false);
+  const SplitterFrameState release_state = sample_frame();
+  EXPECT_FALSE(release_state.resizing);
+  EXPECT_FALSE(release_state.tooltip_shown);
+  EXPECT_NE(release_state.cursor, ImGuiMouseCursor_ResizeEW);
+  EXPECT_FALSE(release_state.splitter_hovered);
+  EXPECT_FALSE(release_state.splitter_active);
+  EXPECT_FLOAT_EQ(timeline_.stored_label_width_for_test(), kDefaultLabelWidth);
+  EXPECT_FLOAT_EQ(timeline_.GetLabelWidth(), kDefaultLabelWidth);
+
+  // Once released, hovering the unobstructed splitter restores its tooltip.
+  const SplitterFrameState restored_state = sample_frame();
+  EXPECT_TRUE(restored_state.tooltip_shown);
+  EXPECT_EQ(restored_state.cursor, ImGuiMouseCursor_ResizeEW);
+}
+
+TEST_F(RealTimelineImGuiFixture,
+       OverlappingCloseButtonsHighlightAndDeleteOnlyTopmostMatch) {
+  timeline_.SetTimelineData(MakeSingleThreadData({{"op0", 80.0, 20.0, 0, 1}}));
+  timeline_.set_data_time_range({0.0, 165.5});
+  timeline_.SetVisibleRange({0.0, 165.5});
+  auto count_hover_verts = [](const ImDrawList* draw_list) {
+    int count = 0;
+    if (draw_list == nullptr) return count;
+    for (const ImDrawVert& vtx : draw_list->VtxBuffer) {
+      if (vtx.col == kCloseButtonHoverColor) ++count;
+    }
+    return count;
+  };
+
+  timeline_.AddSelectedTimeRange({5.0, 45.0});
+  SimulateFrame();
+  const ImVec2 btn = RangeCloseButtonCenter(timeline_, 5.0, 45.0);
+  ImGuiIO& io = ImGui::GetIO();
+  io.AddMousePosEvent(btn.x, btn.y);
+  SimulateFrame();
+  const int single_hover_verts =
+      count_hover_verts(GetSelectionOverlayDrawList());
+  ASSERT_GT(single_hover_verts, 0);
+
+  // Add a second range whose close (X) sits at the exact same position.
+  timeline_.AddSelectedTimeRange({5.0, 45.0});
+  SimulateFrame();
+  // Only the single topmost (X) should render with hover highlight.
+  EXPECT_EQ(count_hover_verts(GetSelectionOverlayDrawList()),
+            single_hover_verts);
+  EXPECT_EQ(ImGui::GetMouseCursor(), ImGuiMouseCursor_Hand);
+
+  // Clicking deletes only one range (the topmost match) and keeps close-button
+  // hover suppressed on the mouse-release frame over the remaining stacked (X).
+  io.AddMouseButtonEvent(0, true);
+  SimulateFrame();
+  io.AddMouseButtonEvent(0, false);
+  SimulateFrame();
+  EXPECT_EQ(timeline_.selected_time_ranges().size(), 1u);
+  EXPECT_FALSE(
+      HasDrawListColor(GetSelectionOverlayDrawList(), kCloseButtonHoverColor));
+  EXPECT_NE(ImGui::GetMouseCursor(), ImGuiMouseCursor_Hand);
+}
+
+TEST_F(RealTimelineImGuiFixture,
+       HoveringSelectedTimeRangeEdgesHighlightsEdgeAndSetsResizeCursor) {
+  timeline_.SetTimelineData(MakeSingleThreadData({{"op0", 80.0, 20.0, 0, 1}}));
+  timeline_.set_data_time_range({0.0, 165.5});
+  timeline_.SetVisibleRange({0.0, 165.5});
+  timeline_.AddSelectedTimeRange({20.0, 80.0});
+  SimulateFrame();
+
+  const Pixel timeline_x_start = timeline_.GetLabelWidth();
+  const double px_per_time = timeline_.px_per_time_unit();
+  const Pixel start_x =
+      timeline_x_start + static_cast<Pixel>(20.0 * px_per_time);
+  const Pixel end_x = timeline_x_start +
+                      static_cast<Pixel>(80.0 * px_per_time) -
+                      kEventPaddingRight;
+  const Pixel hover_y = kRulerHeight + 100.0f;
+  const Pixel outside_margin = kSelectionEdgeThreshold + 5.0f;
+
+  ImGuiIO& io = ImGui::GetIO();
+  for (const Pixel edge_x : {start_x, end_x}) {
+    io.AddMousePosEvent(edge_x, hover_y);
+    SimulateFrame();
+    EXPECT_EQ(ImGui::GetMouseCursor(), ImGuiMouseCursor_ResizeEW);
+    EXPECT_TRUE(HasDrawListColor(GetSelectionOverlayDrawList(),
+                                 kSelectedTimeRangeResizeColor));
+
+    for (const Pixel miss_x :
+         {edge_x - outside_margin, edge_x + outside_margin}) {
+      io.AddMousePosEvent(miss_x, hover_y);
+      SimulateFrame();
+      EXPECT_NE(ImGui::GetMouseCursor(), ImGuiMouseCursor_ResizeEW);
+      EXPECT_FALSE(HasDrawListColor(GetSelectionOverlayDrawList(),
+                                    kSelectedTimeRangeResizeColor));
+    }
+  }
+
+  // Active box-selection drag suppresses edge hover highlight and resize
+  // cursor even when the pointer crosses start and end edges.
+  timeline_.set_mouse_mode(MouseMode::kSelect);
+  io.AddMousePosEvent(timeline_x_start + 5.0f, hover_y);
+  SimulateFrame();
+  io.AddMouseButtonEvent(0, true);
+  SimulateFrame();
+  for (const Pixel edge_x : {start_x, end_x}) {
+    io.AddMousePosEvent(edge_x, hover_y);
+    SimulateFrame();
+    EXPECT_NE(ImGui::GetMouseCursor(), ImGuiMouseCursor_ResizeEW);
+    EXPECT_FALSE(HasDrawListColor(GetSelectionOverlayDrawList(),
+                                  kSelectedTimeRangeResizeColor));
+  }
+  io.AddMouseButtonEvent(0, false);
+  SimulateFrame();
+}
+
+TEST_F(RealTimelineImGuiFixture,
+       DisabledBookmarksIgnoreHoverAndClickAtFormerCloseButton) {
+  timeline_.SetTimelineData(MakeSingleThreadData({{"op0", 80.0, 20.0, 0, 1}}));
+  timeline_.set_data_time_range({0.0, 165.5});
+  timeline_.SetVisibleRange({0.0, 165.5});
+  timeline_.set_bookmarks_enabled(true);
+  timeline_.AddBookmark(20.0);
+  SimulateFrame();
+  ASSERT_EQ(timeline_.bookmarks().size(), 1u);
+  const ImVec2 btn = BookmarkCloseButtonCenter(timeline_, 20.0);
+
+  timeline_.set_bookmarks_enabled(false);
+  ImGuiIO& io = ImGui::GetIO();
+  io.AddMousePosEvent(btn.x, btn.y);
+  SimulateFrame();
+  EXPECT_NE(ImGui::GetMouseCursor(), ImGuiMouseCursor_Hand);
+  EXPECT_FALSE(
+      HasDrawListColor(ImGui::GetForegroundDrawList(ImGui::GetMainViewport()),
+                       kCloseButtonHoverColor));
+
+  io.AddMouseButtonEvent(0, true);
+  SimulateFrame();
+  io.AddMouseButtonEvent(0, false);
+  SimulateFrame();
+  EXPECT_EQ(timeline_.bookmarks().size(), 1u);
+  EXPECT_NE(ImGui::GetMouseCursor(), ImGuiMouseCursor_Hand);
+}
+
+TEST_F(RealTimelineImGuiFixture,
+       ResetForNewDatasetClearsInProgressCloseButtonLatch) {
+  timeline_.SetTimelineData(MakeSingleThreadData({{"op0", 80.0, 20.0, 0, 1}}));
+  timeline_.set_data_time_range({0.0, 165.5});
+  timeline_.SetVisibleRange({0.0, 165.5});
+  timeline_.AddSelectedTimeRange({5.0, 45.0});
+  SimulateFrame();
+  const ImVec2 btn = RangeCloseButtonCenter(timeline_, 5.0, 45.0);
+
+  // Press (X) and keep mouse button down so `close_button_click_in_progress_`
+  // remains latched across ResetForNewDataset().
+  ImGuiIO& io = ImGui::GetIO();
+  io.AddMousePosEvent(btn.x, btn.y);
+  SimulateFrame();
+  io.AddMouseButtonEvent(0, true);
+  SimulateFrame();
+  ASSERT_TRUE(timeline_.selected_time_ranges().empty());
+
+  timeline_.ResetForNewDataset();
+  timeline_.SetTimelineData(MakeSingleThreadData({{"op0", 80.0, 20.0, 0, 1}}));
+  timeline_.set_data_time_range({0.0, 165.5});
+  timeline_.SetVisibleRange({0.0, 165.5});
+  timeline_.AddSelectedTimeRange({5.0, 45.0});
+
+  // Releasing clears ImGui's window-move ActiveId in NewFrame(), so the new
+  // range's (X) is immediately hoverable only if ResetForNewDataset() cleared
+  // `close_button_click_in_progress_`.
+  io.AddMouseButtonEvent(0, false);
+  SimulateFrame();
+  EXPECT_EQ(ImGui::GetMouseCursor(), ImGuiMouseCursor_Hand);
+  EXPECT_TRUE(
+      HasDrawListColor(GetSelectionOverlayDrawList(), kCloseButtonHoverColor));
 }
 
 TEST_F(TimelineDragSelectionTest, ClickingTextDoesNotRemoveSelectedTimeRange) {
@@ -13508,6 +14579,142 @@ TEST_F(RealTimelineImGuiFixture, CollapseAllHeaderHidesGroups) {
 
   // Verify Process A became hidden
   EXPECT_FALSE(timeline_.group_visible()[0]);
+}
+
+TEST(TimelineTest, RevealAndZoomEventExpandCollapsedTrackManagementSections) {
+  ColorPalette palette = ColorPalette::Default();
+  TestTimeline timeline(palette);
+  int redraws = 0;
+  timeline.set_redraw_callback([&]() { ++redraws; });
+  FlameChartTimelineData data;
+  int level = 0;
+  for (absl::string_view suffix : {"All", "Pinned", "Hidden", "Both"}) {
+    const int proc_idx = static_cast<int>(data.groups.size());
+    data.groups.push_back({.type = Group::Type::kFlame,
+                           .name = absl::StrCat("Process ", suffix),
+                           .start_level = level,
+                           .nesting_level = kProcessNestingLevel,
+                           .expanded = true,
+                           .child_indices = {proc_idx + 1},
+                           .level_count = 1,
+                           .has_children = true});
+    data.groups.push_back({.type = Group::Type::kFlame,
+                           .name = absl::StrCat("Thread ", suffix),
+                           .start_level = level++,
+                           .nesting_level = kThreadNestingLevel,
+                           .expanded = true,
+                           .parent_index = proc_idx,
+                           .level_count = 1});
+  }
+  data.groups.push_back({.type = Group::Type::kFlame,
+                         .name = "Process Direct",
+                         .start_level = level++,
+                         .nesting_level = kProcessNestingLevel,
+                         .expanded = true,
+                         .level_count = 1});
+  data.level_offsets = {0, 1, 2, 3, 4, 5};
+  data.level_event_indices = {0, 1, 2, 3, 4};
+  AddEvents(data, {{"ev_all", 10.0, 5.0, 0, 1},
+                   {"ev_pinned", 20.0, 5.0, 1, 2},
+                   {"ev_hidden", 30.0, 5.0, 2, 3},
+                   {"ev_both", 40.0, 5.0, 3, 4},
+                   {"ev_direct", 50.0, 5.0, 4, 5}});
+  timeline.set_track_management_enabled(true);
+  timeline.SetTimelineData(std::move(data));
+  timeline.set_data_time_range({0.0, 100.0});
+  timeline.SetVisibleRange({0.0, 100.0});
+  timeline.pin_track_for_test("Process Pinned");
+  timeline.HideTrack("Process Hidden");
+  timeline.pin_track_for_test("Process Both");
+  timeline.HideTrack("Process Both");
+  timeline.HideTrack("Process Direct");
+  timeline.set_header_all_expanded_for_test(false);
+  timeline.set_header_pinned_expanded_for_test(false);
+  timeline.set_header_hidden_expanded_for_test(false);
+  timeline.UpdateLevelPositions(timeline.timeline_data());
+  for (int g : {0, 2, 4, 6, 8}) ASSERT_FALSE(timeline.group_visible()[g]);
+
+  redraws = 0;
+  timeline.RevealEvent(0);
+  EXPECT_TRUE(timeline.header_all_expanded_for_test());
+  EXPECT_FALSE(timeline.header_pinned_expanded_for_test());
+  EXPECT_FALSE(timeline.header_hidden_expanded_for_test());
+  EXPECT_TRUE(timeline.group_visible()[0] && timeline.group_visible()[1]);
+  EXPECT_GT(redraws, 0);
+
+  redraws = 0;
+  timeline.ZoomEvent(1);
+  EXPECT_TRUE(timeline.header_pinned_expanded_for_test());
+  EXPECT_FALSE(timeline.header_hidden_expanded_for_test());
+  EXPECT_TRUE(timeline.group_visible()[2] && timeline.group_visible()[3]);
+  EXPECT_GT(redraws, 0);
+
+  redraws = 0;
+  timeline.RevealEvent(2);
+  EXPECT_TRUE(timeline.header_hidden_expanded_for_test());
+  EXPECT_TRUE(timeline.group_visible()[4] && timeline.group_visible()[5]);
+  EXPECT_GT(redraws, 0);
+
+  timeline.set_header_hidden_expanded_for_test(false);
+  timeline.set_header_pinned_expanded_for_test(false);
+  timeline.UpdateLevelPositions(timeline.timeline_data());
+  ASSERT_FALSE(timeline.group_visible()[6]);
+  timeline.ZoomEvent(3);
+  EXPECT_TRUE(timeline.header_hidden_expanded_for_test());
+  EXPECT_FALSE(timeline.header_pinned_expanded_for_test());
+  EXPECT_TRUE(timeline.group_visible()[6] && timeline.group_visible()[7]);
+
+  timeline.set_header_all_expanded_for_test(false);
+  timeline.set_header_hidden_expanded_for_test(false);
+  timeline.UpdateLevelPositions(timeline.timeline_data());
+  ASSERT_FALSE(timeline.group_visible()[8]);
+  timeline.RevealEvent(4);
+  EXPECT_TRUE(timeline.header_hidden_expanded_for_test());
+  EXPECT_FALSE(timeline.header_all_expanded_for_test());
+  EXPECT_TRUE(timeline.group_visible()[8]);
+}
+
+TEST(TimelineTest,
+     ExpandRelatedTracksIgnoresNonProcessAncestorsForSectionSelection) {
+  ColorPalette palette = ColorPalette::Default();
+  TestTimeline timeline(palette);
+  FlameChartTimelineData data;
+  // `kProcessNestingLevel` is 1, so nest a sub-track (3) under a thread (2)
+  // with no process ancestor and mark the thread name hidden.
+  data.groups = {
+      {.type = Group::Type::kFlame,
+       .name = "Orphan Thread",
+       .start_level = 0,
+       .nesting_level = kThreadNestingLevel,
+       .expanded = true,
+       .child_indices = {1},
+       .level_count = 1,
+       .has_children = true},
+      {.type = Group::Type::kFlame,
+       .name = "Orphan Subtrack",
+       .start_level = 0,
+       .nesting_level = kSubTrackNestingLevel,
+       .expanded = true,
+       .parent_index = 0,
+       .level_count = 1},
+  };
+  data.level_offsets = {0, 1};
+  data.level_event_indices = {0};
+  AddEvents(data, {{"ev_orphan", 10.0, 5.0, 0, 1}});
+  timeline.set_track_management_enabled(true);
+  timeline.SetTimelineData(std::move(data));
+  timeline.set_data_time_range({0.0, 100.0});
+  timeline.SetVisibleRange({0.0, 100.0});
+  timeline.HideTrack("Orphan Thread");
+  timeline.set_header_all_expanded_for_test(false);
+  timeline.set_header_hidden_expanded_for_test(false);
+  timeline.UpdateLevelPositions(timeline.timeline_data());
+  ASSERT_FALSE(timeline.group_visible()[1]);
+
+  timeline.RevealEvent(0);
+  EXPECT_TRUE(timeline.header_all_expanded_for_test());
+  EXPECT_FALSE(timeline.header_hidden_expanded_for_test());
+  EXPECT_TRUE(timeline.group_visible()[1]);
 }
 
 TEST_F(RealTimelineImGuiFixture, ExpandHiddenHeaderShowsHiddenGroups) {
@@ -20000,6 +21207,300 @@ TEST_F(TrackReorderTest, DragProcessAboveAnotherMovesItWithItsThreads) {
   // The rows are laid out in the new order.
   EXPECT_LT(RowCenterY(3), RowCenterY(0));
   EXPECT_LT(RowCenterY(5), RowCenterY(0));
+}
+
+TEST_F(TrackReorderTest, CloseButtonHoverSuppressedDuringTrackDrag) {
+  Load(TwoProcessesData());
+  timeline_.set_data_time_range({0.0, 165.5});
+  timeline_.SetVisibleRange({0.0, 165.5});
+  timeline_.AddSelectedTimeRange({5.0, 25.0});
+  timeline_.set_bookmarks_enabled(true);
+  timeline_.AddBookmark(50.0);
+  SimulateFrame();
+
+  const ImVec2 range_btn = RangeCloseButtonCenter(timeline_, 5.0, 25.0);
+  const ImVec2 bookmark_btn = BookmarkCloseButtonCenter(timeline_, 50.0);
+
+  PressHandleAndDragTo(3, range_btn.x, range_btn.y);
+  ASSERT_TRUE(timeline_.is_dragging_track());
+  EXPECT_EQ(ImGui::GetMouseCursor(), ImGuiMouseCursor_ResizeNS);
+  EXPECT_FALSE(
+      HasDrawListColor(GetSelectionOverlayDrawList(), kCloseButtonHoverColor));
+
+  MovePointer(bookmark_btn.x, bookmark_btn.y);
+  ASSERT_TRUE(timeline_.is_dragging_track());
+  EXPECT_EQ(ImGui::GetMouseCursor(), ImGuiMouseCursor_ResizeNS);
+  EXPECT_FALSE(
+      HasDrawListColor(ImGui::GetForegroundDrawList(ImGui::GetMainViewport()),
+                       kCloseButtonHoverColor));
+
+  ReleaseMouse();
+  EXPECT_NE(ImGui::GetMouseCursor(), ImGuiMouseCursor_Hand);
+  EXPECT_FALSE(
+      HasDrawListColor(ImGui::GetForegroundDrawList(ImGui::GetMainViewport()),
+                       kCloseButtonHoverColor));
+  EXPECT_EQ(timeline_.selected_time_ranges().size(), 1u);
+  EXPECT_EQ(timeline_.bookmarks().size(), 1u);
+
+  // Also verify release-frame hover suppression over selected time range (X).
+  PressHandleAndDragTo(3, range_btn.x, range_btn.y);
+  ASSERT_TRUE(timeline_.is_dragging_track());
+  ReleaseMouse();
+  EXPECT_NE(ImGui::GetMouseCursor(), ImGuiMouseCursor_Hand);
+  EXPECT_FALSE(
+      HasDrawListColor(GetSelectionOverlayDrawList(), kCloseButtonHoverColor));
+  EXPECT_EQ(timeline_.selected_time_ranges().size(), 1u);
+}
+
+ImGuiWindow* FindTracksChildWindow() {
+  for (ImGuiWindow* w : ImGui::GetCurrentContext()->Windows) {
+    if (absl::StrContains(w->Name, "Tracks")) return w;
+  }
+  return nullptr;
+}
+
+int DrawAndCountTracksVertices(Timeline& timeline) {
+  ImGui::NewFrame();
+  timeline.Draw();
+  ImGuiWindow* const w = FindTracksChildWindow();
+  const int count = w != nullptr ? w->DrawList->VtxBuffer.Size : -1;
+  ImGui::EndFrame();
+  return count;
+}
+
+int DrawAndCountTracksVerticesNear(Timeline& timeline, Pixel x, Pixel y) {
+  ImGui::NewFrame();
+  timeline.Draw();
+  int count = 0;
+  if (ImGuiWindow* const w = FindTracksChildWindow(); w != nullptr) {
+    for (const ImDrawVert& v : w->DrawList->VtxBuffer) {
+      if (std::abs(v.pos.x - x) <= 10.0f && std::abs(v.pos.y - y) <= 10.0f) {
+        ++count;
+      }
+    }
+  }
+  ImGui::EndFrame();
+  return count;
+}
+
+struct SidebarHoverProbe {
+  ImGuiMouseCursor cursor = ImGuiMouseCursor_None;
+  bool tooltip_shown = false;
+  int tracks_vtx_count = -1;
+};
+
+SidebarHoverProbe MoveAndProbeSidebar(Timeline& timeline, Pixel x, Pixel y) {
+  ImGui::GetIO().AddMousePosEvent(x, y);
+  ImGui::NewFrame();
+  timeline.Draw();
+  ImGuiWindow* const w = FindTracksChildWindow();
+  const SidebarHoverProbe probe{
+      .cursor = ImGui::GetMouseCursor(),
+      .tooltip_shown = IsTooltipShown(),
+      .tracks_vtx_count = w != nullptr ? w->DrawList->VtxBuffer.Size : -1,
+  };
+  ImGui::EndFrame();
+  return probe;
+}
+
+// Returns the end time of a narrow left-clipped range starting at -5.0 whose
+// close (X) sits just across the right edge of the sidebar.
+Microseconds NarrowOverlapRangeEnd(const Timeline& timeline) {
+  const Pixel lw = timeline.GetLabelWidth();
+  const double one_ulp =
+      static_cast<double>(std::nextafter(lw, lw + 1.0f) - lw) * 1.1;
+  return (kEventPaddingRight + one_ulp) / timeline.px_per_time_unit();
+}
+
+struct ScopedDisplaySize {
+  ImVec2 saved;
+  explicit ScopedDisplaySize(ImVec2 size) : saved(ImGui::GetIO().DisplaySize) {
+    ImGui::GetIO().DisplaySize = size;
+  }
+  ~ScopedDisplaySize() { ImGui::GetIO().DisplaySize = saved; }
+};
+
+TEST_F(TrackReorderTest, OverlayCloseButtonSuppressesReorderRowHoverAndHandle) {
+  timeline_.set_animations_enabled(false);
+  Load(TwoProcessesData());
+  timeline_.set_data_time_range({0.0, 165.5});
+  timeline_.SetVisibleRange({0.0, 165.5});
+  timeline_.AddSelectedTimeRange({5.0, 25.0});
+  SimulateFrame();
+
+  const Pixel p1_y = RowCenterY(0);
+  const Pixel handle_x = HandleX();
+  ImGuiIO& io = ImGui::GetIO();
+  io.AddMousePosEvent(timeline_.GetLabelWidth() + 200.0f, p1_y);
+  ASSERT_GT(DrawAndCountTracksVerticesNear(timeline_, handle_x, p1_y), 0);
+
+  const ImVec2 range_btn = RangeCloseButtonCenter(timeline_, 5.0, 25.0);
+  io.AddMousePosEvent(range_btn.x, range_btn.y);
+  EXPECT_EQ(DrawAndCountTracksVerticesNear(timeline_, handle_x, p1_y), 0);
+  EXPECT_EQ(ImGui::GetMouseCursor(), ImGuiMouseCursor_Hand);
+}
+
+TEST_F(TrackReorderTest, OverlayCloseButtonOverReorderHandleSuppressesDrag) {
+  timeline_.set_animations_enabled(false);
+  Load(TwoProcessesData());
+  timeline_.set_data_time_range({0.0, 165.5});
+  timeline_.SetVisibleRange({0.0, 165.5});
+  SimulateFrame();
+
+  const Pixel p1_y = RowCenterY(0);
+  const Pixel handle_x = HandleX();
+  ImGuiIO& io = ImGui::GetIO();
+  io.AddMousePosEvent(0.0f, 0.0f);
+  const int reorder_base_vtx = DrawAndCountTracksVertices(timeline_);
+
+  const Microseconds end = NarrowOverlapRangeEnd(timeline_);
+  timeline_.AddSelectedTimeRange({-5.0, end});
+  SimulateFrame();
+  const ImVec2 overlap_btn = RangeCloseButtonCenter(timeline_, -5.0, end);
+  const Pixel overlap_x = timeline_.GetLabelWidth() - 7.0f;
+
+  io.AddMousePosEvent(overlap_x, overlap_btn.y);
+  EXPECT_EQ(DrawAndCountTracksVerticesNear(timeline_, handle_x, p1_y), 0);
+  EXPECT_EQ(ImGui::GetMouseCursor(), ImGuiMouseCursor_Hand);
+  EXPECT_FALSE(IsTooltipShown());
+
+  io.AddMouseButtonEvent(ImGuiMouseButton_Left, true);
+  SimulateFrame();
+  EXPECT_TRUE(timeline_.selected_time_ranges().empty());
+  const SidebarHoverProbe drag_probe =
+      MoveAndProbeSidebar(timeline_, handle_x, RowCenterY(3));
+  EXPECT_FALSE(timeline_.is_dragging_track());
+  EXPECT_NE(drag_probe.cursor, ImGuiMouseCursor_ResizeNS);
+  EXPECT_FALSE(drag_probe.tooltip_shown);
+  EXPECT_EQ(drag_probe.tracks_vtx_count, reorder_base_vtx);
+  ReleaseMouse();
+  EXPECT_THAT(DisplayedNames(),
+              ElementsAre("P1", "t1", "t2", "P2", "u1", "u2"));
+}
+
+TEST_F(TrackReorderTest,
+       OverlayCloseButtonSuppressesCollapseExpandAllHeaderButton) {
+  timeline_.set_animations_enabled(false);
+  timeline_.set_track_reordering_enabled(false);
+  timeline_.set_track_management_enabled(true);
+  timeline_.SetTimelineData(TwoProcessesData());
+  timeline_.set_data_time_range({0.0, 165.5});
+  timeline_.SetVisibleRange({0.0, 165.5});
+  // Only the "All" header draws ##collapse_expand_all; scroll it under (X).
+  ASSERT_EQ(timeline_.header_all_index_for_test(), 2u);
+  const ScopedDisplaySize display_size(ImVec2(1000.0f, 140.0f));
+  SimulateFrame();
+  ImGuiWindow* const tracks = FindTracksChildWindow();
+  ASSERT_NE(tracks, nullptr);
+  tracks->Scroll.y = timeline_.get_header_all_offset_for_test();
+  ImGuiIO& io = ImGui::GetIO();
+  io.AddMousePosEvent(0.0f, 0.0f);
+  SimulateFrame();
+  const int hdr_base_vtx = DrawAndCountTracksVertices(timeline_);
+
+  const Microseconds end = NarrowOverlapRangeEnd(timeline_);
+  timeline_.AddSelectedTimeRange({-5.0, end});
+  SimulateFrame();
+  const ImVec2 header_btn = RangeCloseButtonCenter(timeline_, -5.0, end);
+  const Pixel overlap_x = timeline_.GetLabelWidth() - 7.0f;
+  const Pixel right_btn_x = HideButtonCenterX(timeline_.GetLabelWidth());
+
+  io.AddMousePosEvent(overlap_x, header_btn.y);
+  EXPECT_EQ(DrawAndCountTracksVertices(timeline_), hdr_base_vtx);
+  EXPECT_EQ(ImGui::GetMouseCursor(), ImGuiMouseCursor_Hand);
+
+  io.AddMouseButtonEvent(ImGuiMouseButton_Left, true);
+  SimulateFrame();
+  EXPECT_TRUE(timeline_.selected_time_ranges().empty());
+  EXPECT_TRUE(timeline_.timeline_data().groups[0].expanded);
+  EXPECT_TRUE(timeline_.header_all_expanded_for_test());
+
+  const SidebarHoverProbe button_probe =
+      MoveAndProbeSidebar(timeline_, right_btn_x, header_btn.y);
+  EXPECT_NE(button_probe.cursor, ImGuiMouseCursor_Hand);
+  EXPECT_FALSE(button_probe.tooltip_shown);
+  EXPECT_EQ(button_probe.tracks_vtx_count, hdr_base_vtx);
+
+  const SidebarHoverProbe label_probe =
+      MoveAndProbeSidebar(timeline_, 50.0f, header_btn.y);
+  EXPECT_NE(label_probe.cursor, ImGuiMouseCursor_Hand);
+  EXPECT_FALSE(label_probe.tooltip_shown);
+  EXPECT_EQ(label_probe.tracks_vtx_count, hdr_base_vtx);
+  ReleaseMouse();
+}
+
+TEST_F(TrackReorderTest,
+       OverlayCloseButtonSuppressesScrolledTrackHideAndPinButtons) {
+  timeline_.set_animations_enabled(false);
+  timeline_.set_track_reordering_enabled(false);
+  timeline_.set_track_management_enabled(true);
+  timeline_.SetTimelineData(TwoProcessesData());
+  timeline_.set_data_time_range({0.0, 165.5});
+  timeline_.SetVisibleRange({0.0, 165.5});
+  const ScopedDisplaySize display_size(ImVec2(1000.0f, 140.0f));
+  SimulateFrame();
+  ImGuiWindow* const tracks = FindTracksChildWindow();
+  ASSERT_NE(tracks, nullptr);
+
+  const Microseconds end = NarrowOverlapRangeEnd(timeline_);
+  const Pixel close_btn_y = RangeCloseButtonCenter(timeline_, -5.0, end).y;
+  tracks->Scroll.y = RowCenterY(0) - close_btn_y;
+  timeline_.AddSelectedTimeRange({-5.0, end});
+  SimulateFrame();
+
+  const Pixel label_width = timeline_.GetLabelWidth();
+  MovePointer(label_width - 7.0f, close_btn_y);
+  ImGui::GetIO().AddMouseButtonEvent(ImGuiMouseButton_Left, true);
+  SimulateFrame();
+  EXPECT_TRUE(timeline_.selected_time_ranges().empty());
+  EXPECT_TRUE(timeline_.group_visible()[0]);
+
+  const SidebarHoverProbe hide_probe = MoveAndProbeSidebar(
+      timeline_, HideButtonCenterX(label_width), close_btn_y);
+  EXPECT_NE(hide_probe.cursor, ImGuiMouseCursor_Hand);
+  EXPECT_FALSE(hide_probe.tooltip_shown);
+
+  const SidebarHoverProbe pin_probe = MoveAndProbeSidebar(
+      timeline_, PinButtonCenterX(label_width), close_btn_y);
+  EXPECT_NE(pin_probe.cursor, ImGuiMouseCursor_Hand);
+  EXPECT_FALSE(pin_probe.tooltip_shown);
+
+  ReleaseMouse();
+  EXPECT_TRUE(timeline_.group_visible()[0]);
+}
+
+TEST_F(TrackReorderTest,
+       UnobstructedCollapseExpandAllPressRendersPressedLayer) {
+  timeline_.set_animations_enabled(false);
+  timeline_.set_track_reordering_enabled(false);
+  timeline_.set_track_management_enabled(true);
+  timeline_.SetTimelineData(TwoProcessesData());
+  timeline_.set_data_time_range({0.0, 165.5});
+  timeline_.SetVisibleRange({0.0, 165.5});
+  ASSERT_EQ(timeline_.header_all_index_for_test(), 2u);
+  const ScopedDisplaySize display_size(ImVec2(1000.0f, 140.0f));
+  SimulateFrame();
+  ImGuiWindow* const tracks = FindTracksChildWindow();
+  ASSERT_NE(tracks, nullptr);
+  tracks->Scroll.y = timeline_.get_header_all_offset_for_test();
+  SimulateFrame();
+
+  const Pixel right_btn_x = HideButtonCenterX(timeline_.GetLabelWidth());
+  const Pixel header_y =
+      RangeCloseButtonCenter(timeline_, -5.0, NarrowOverlapRangeEnd(timeline_))
+          .y;
+  const ImU32 foreground_color =
+      color_palette_.GetColor(ColorPalette::Key::kForeground)
+          .value_or(kBlackColor);
+  const ImU32 pressed_color =
+      WithOpacityForTest(foreground_color, kIconButtonPressedOpacity);
+
+  MovePointer(right_btn_x, header_y);
+  EXPECT_FALSE(HasDrawListColor(tracks->DrawList, pressed_color));
+  ImGui::GetIO().AddMouseButtonEvent(ImGuiMouseButton_Left, true);
+  SimulateFrame();
+  EXPECT_TRUE(HasDrawListColor(tracks->DrawList, pressed_color));
+  ReleaseMouse();
 }
 
 TEST_F(TrackReorderTest, DragThreadBelowItsSibling) {

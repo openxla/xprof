@@ -22,6 +22,21 @@ const XNOR = (a: boolean, b: boolean): boolean => {
 };
 
 /**
+ * Returns true if any cell filter references a column outside [0, numCols).
+ */
+export function hasInvalidCellFilter(
+  filters: readonly google.visualization.DataTableCellFilter[] | undefined,
+  numCols: number,
+): boolean {
+  if (!filters || filters.length === 0) {
+    return false;
+  }
+  return filters.some(
+    (filter) => filter.column < 0 || filter.column >= numCols,
+  );
+}
+
+/**
  * Return the diffed pie-chart table based on category.
  */
 export function computeCategoryDiffTable(

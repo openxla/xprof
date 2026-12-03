@@ -1,6 +1,6 @@
 import {ChartDataProvider, CustomChartDataProcessor, DataTableOrDataView} from 'org_xprof/frontend/app/common/interfaces/chart';
 
-import {computeGroupView} from './table_utils';
+import {computeGroupView, hasInvalidCellFilter} from './table_utils';
 
 /** A category table data processor. */
 export class CategoryTableDataProcessor implements CustomChartDataProcessor {
@@ -19,8 +19,20 @@ export class CategoryTableDataProcessor implements CustomChartDataProcessor {
       return null;
     }
 
+    if (this.gColumn < 0 || this.vColumn < 0) {
+      return null;
+    }
+
+    const numCols = dataTable.getNumberOfColumns();
+    if (
+      numCols <= Math.max(this.gColumn, this.vColumn) ||
+      hasInvalidCellFilter(this.filters, numCols)
+    ) {
+      return null;
+    }
+
     return computeGroupView(
-        dataTable, this.filters, this.gColumn, this.vColumn,
+        dataTable, this.filters || [], this.gColumn, this.vColumn,
         this.showSingleCategory);
   }
 }

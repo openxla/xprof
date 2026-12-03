@@ -350,6 +350,8 @@ TEST(OpStatsToTfStats, FlatOpMetricsDbSupport) {
   const std::string json = TfStatsToDataTableJson(tf_stats);
   EXPECT_NE(json.find("Normalized FLOP Rate (GFLOP/s)"), std::string::npos);
   EXPECT_EQ(json.find("Normalized FLOP Rate (FLOPs/s)"), std::string::npos);
+  EXPECT_NE(json.find("Measured Memory BW (GiB/s)"), std::string::npos);
+  EXPECT_EQ(json.find("GBytes/Sec"), std::string::npos);
 }
 
 TEST(OpStatsToTfStats, HostOpsKeepGlobalRankAndIndependentCumulativeFraction) {

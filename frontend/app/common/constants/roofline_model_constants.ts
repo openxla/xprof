@@ -201,6 +201,23 @@ export const DEVICE_INFO = [
 ];
 
 /**
+ * Device info metrics scaled by `time_scale_multiplier` under DVFS.
+ *
+ * On-chip compute (`peak_flop_rate`) and VMEM/CMEM bandwidths scale linearly
+ * with the TensorCore clock, so VMEM/CMEM ridge points stay constant. Off-chip
+ * HBM bandwidth does not scale with core clock, so `hbm_ridge_point` scales
+ * while `peak_hbm_bw` remains fixed.
+ */
+export const DVFS_SCALED_DEVICE_INFO_IDS: ReadonlySet<string> = new Set([
+  'peak_flop_rate',
+  'peak_vmem_read_bw',
+  'peak_vmem_write_bw',
+  'peak_cmem_read_bw',
+  'peak_cmem_write_bw',
+  'hbm_ridge_point',
+]);
+
+/**
  * numeric data display formatting config
  *  might be feasible to be passed through api response data
  */

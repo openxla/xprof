@@ -1,4 +1,5 @@
 import {
+  AfterViewInit,
   ChangeDetectionStrategy,
   Component,
   ElementRef,
@@ -7,6 +8,7 @@ import {
   Input,
   NgZone,
   OnChanges,
+  OnDestroy,
   OnInit,
   Output,
   Renderer2,
@@ -39,7 +41,7 @@ type ColumnIdxArr = Array<number | google.visualization.ColumnSpec>;
 })
 export class OperationLevelAnalysis
   extends Dashboard
-  implements OnInit, OnChanges
+  implements AfterViewInit, OnInit, OnChanges, OnDestroy
 {
   private readonly zone = inject(NgZone);
   /** The roofline model data, original dataset */
@@ -88,6 +90,8 @@ export class OperationLevelAnalysis
   @ViewChild('table', {read: ElementRef, static: false})
   chartElementRef: ElementRef | undefined = undefined;
   private readonly renderer: Renderer2 = inject(Renderer2);
+  private unlistenSourceInfoClick?: () => void;
+  private viewInitialized = false;
   sourceFileAndLineNumber = '';
   stackTrace = '';
   showStackTrace = false;
@@ -100,29 +104,51 @@ export class OperationLevelAnalysis
     this.update();
   }
 
+  ngAfterViewInit() {
+    this.viewInitialized = true;
+    if (this.sourceCodeServiceIsAvailable) {
+      this.addSourceInfoClickListener();
+    }
+  }
+
+  ngOnDestroy() {
+    this.viewInitialized = false;
+    this.removeSourceInfoClickListener();
+  }
+
+  private removeSourceInfoClickListener() {
+    this.unlistenSourceInfoClick?.();
+    this.unlistenSourceInfoClick = undefined;
+  }
+
   private addSourceInfoClickListener() {
-    const chart = this.tableRef?.table;
-    const chartElement = this.chartElementRef?.nativeElement;
-    if (!chart || !chartElement) {
-      // TODO: b/429036372 - Using setTimeout to detect change is inefficient.
-      setTimeout(() => {
-        this.addSourceInfoClickListener();
-      }, 100);
+    if (
+      !this.viewInitialized ||
+      !this.sourceCodeServiceIsAvailable ||
+      this.unlistenSourceInfoClick
+    ) {
       return;
     }
-    google.visualization.events.addListener(chart, 'ready', () => {
-      this.renderer.listen(chartElement, 'click', (event: Event) => {
+    const chartElement = this.chartElementRef?.nativeElement;
+    if (!chartElement) {
+      return;
+    }
+    this.unlistenSourceInfoClick = this.renderer.listen(
+      chartElement,
+      'click',
+      (event: Event) => {
         const target = event.target;
-        if (target instanceof HTMLElement) {
-          if (target.classList.contains('source-info-cell')) {
-            this.zone.run(() => {
-              this.sourceFileAndLineNumber = target.textContent || '';
-              this.stackTrace = target.getAttribute('title') || '';
-            });
-          }
+        if (
+          target instanceof HTMLElement &&
+          target.classList.contains('source-info-cell')
+        ) {
+          this.zone.run(() => {
+            this.sourceFileAndLineNumber = target.textContent || '';
+            this.stackTrace = target.getAttribute('title') || '';
+          });
         }
-      });
-    });
+      },
+    );
   }
 
   toggleShowStackTrace() {
@@ -130,13 +156,31 @@ export class OperationLevelAnalysis
   }
 
   ngOnChanges(changes: SimpleChanges) {
-    if (
-      changes['sourceCodeServiceIsAvailable'] &&
-      this.sourceCodeServiceIsAvailable
-    ) {
-      this.addSourceInfoClickListener();
+    if (changes['sourceCodeServiceIsAvailable']) {
+      if (this.sourceCodeServiceIsAvailable) {
+        this.addSourceInfoClickListener();
+      } else {
+        this.removeSourceInfoClickListener();
+      }
     }
     this.update();
+  }
+
+  private clearScatterChart() {
+    this.scatterChartDataProvider.parseData(null);
+    this.scatterChartDataProvider.getChart()?.clearChart();
+  }
+
+  override resetDashboard() {
+    super.resetDashboard();
+    this.dataView = undefined;
+    this.tableRef?.table?.clearChart?.();
+    this.sourceFileAndLineNumber = '';
+    this.stackTrace = '';
+    this.pieChartDataProvider.parseData(null);
+    this.pieChartDataProvider.getChart()?.clearChart();
+    this.dataInfoCategoryPieChart.customChartDataProcessor = undefined;
+    this.clearScatterChart();
   }
 
   update() {
@@ -148,6 +192,7 @@ export class OperationLevelAnalysis
   override parseData() {
     // base data already preprocessed in parent component
     if (!this.rooflineModelData) {
+      this.resetDashboard();
       return;
     }
 
@@ -168,6 +213,8 @@ export class OperationLevelAnalysis
         JSON.parse(this.rooflineSeriesData.toJSON()) as SimpleDataTable,
       );
       this.updateAndDrawScatterChart();
+    } else {
+      this.clearScatterChart();
     }
   }
 

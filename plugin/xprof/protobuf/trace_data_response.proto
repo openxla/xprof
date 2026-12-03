@@ -55,11 +55,66 @@ message TraceEventSeries {
   repeated int32 group_id_run_lengths = 8;
 }
 
+// Loading priority tier for Hierarchical Trace Viewer progressive track
+// loading. Concrete plane and line classification rules are defined in C++
+// converter code rather than in this schema.
+enum TrackTier {
+  TRACK_TIER_UNSPECIFIED = 0;
+  // Highest-priority summary and overview tracks loaded upfront.
+  TRACK_TIER_T0 = 1;
+  // Primary detail tracks (e.g. prefetched or loaded on group/stage focus).
+  TRACK_TIER_T1 = 2;
+  // Secondary or high-volume tracks loaded only on explicit request.
+  TRACK_TIER_T2 = 3;
+}
+
+// Per-thread hints for Hierarchical Trace Viewer layout and on-demand loading.
+message HtvThreadHints {
+  TrackTier tier = 1;
+  // UI presentation hint indicating that this host thread should display a
+  // `Pinned` badge and sort above unpinned background threads within its host
+  // group. Does not alter `tier` (converters must set `tier` explicitly).
+  bool pinned = 2;
+  // True when event payloads on this track were deferred during build, leaving
+  // a header-only track entry in metadata for on-demand loading.
+  bool events_deferred = 3;
+  // Optional thread-pool base key when `htv=track_groups` is enabled.
+  string group_key = 4;
+  // Total raw events observed on this track when `events_deferred` is true.
+  int64 total_event_count = 5;
+}
+
+// Associates a logical workload role or stage group (e.g. an MPMD stage) with
+// its sorted global_core_id values.
+message HtvRoleDevices {
+  string role = 1;
+  repeated int32 device_ids = 2;
+}
+
+// Per-process hints emitted per host and joined in Trace Viewer V2 WASM.
+message HtvProcessHints {
+  // Global TensorCore IDs (`core_details.global_core_id`) on TPU processes.
+  repeated int32 device_ids = 1;
+  // Logical role-to-device mappings (e.g. MPMD stage groups) emitted on
+  // `/device:CUSTOM:Macro Stages`.
+  repeated HtvRoleDevices role_devices = 2;
+  // Host session bounds (`Task Environment` plane) in picoseconds for computing
+  // cross-host `[min profile_stop, max profile_stop]` collection overhead.
+  optional uint64 profile_start_ps = 3;
+  optional uint64 profile_stop_ps = 4;
+  // True on a cluster overview process so the UI pins it sticky at the top
+  // of the timeline.
+  bool pinned = 5;
+}
+
 // Describes a thread that appears in the trace.
 message Thread {
   string name = 1;
   uint32 id = 2;
   optional uint32 sort_index = 3;
+  // Per-thread hints for Hierarchical Trace Viewer. Populated only when the
+  // feature is enabled. Currently experimental for RL Traces.
+  optional HtvThreadHints htv_hints = 4;
 }
 
 // Describes a process that appears in the trace.
@@ -68,6 +123,9 @@ message Process {
   uint32 id = 2;
   optional uint32 sort_index = 3;
   repeated Thread threads = 4;
+  // Per-process hints for Hierarchical Trace Viewer. Populated only when the
+  // feature is enabled. Currently experimental for RL Traces.
+  optional HtvProcessHints htv_hints = 5;
 }
 
 // Contains all metadata relating to the processes and threads in the trace.

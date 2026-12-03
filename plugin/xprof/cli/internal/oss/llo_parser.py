@@ -23,9 +23,16 @@ _LLO_LINE_NAMES = {
 }
 _MXU_PATTERN = re.compile(r"^MXU.* Instructions$")
 _TPU_DEVICE_PATTERN = re.compile(r"device:TPU:\d+")
+# The profiler writes the source location of an LLO instruction under the
+# "source" stat. "source_info" is still read for captures that used that name.
+_SOURCE_STAT_NAMES = ("source", "source_info")
+# An optionally signed decimal integer, and the range of an SQLite INTEGER.
+_DECIMAL_INT_PATTERN = re.compile(r"[+-]?[0-9]+")
+_INT64_MIN = -(1 << 63)
+_INT64_MAX = (1 << 63) - 1
 _TARGET_STAT_NAMES = frozenset({
     "details",
-    "source_info",
+    *_SOURCE_STAT_NAMES,
     "llo_scopes",
     "pallas_primitive",
     "source_call_stack",
@@ -90,6 +97,53 @@ def _parse_int_stat(val: str | None) -> int | None:
       return int(float(val))
     except ValueError:
       return None
+
+
+def _parse_ordinal_stat(val: str | None) -> int | None:
+  """Converts an `instruction_ordinal` stat to int.
+
+  The profiler writes the ordinal as `%<n>`, the way LLO text names an
+  instruction. After one leading `%` is removed, only an optional sign and
+  decimal digits are accepted, in the range of an SQLite INTEGER.
+
+  Args:
+    val: The stat value, such as `%12` or `12`. None if the stat is missing.
+
+  Returns:
+    The ordinal, or None if `val` is None, is not a decimal integer after one
+    leading `%` is removed, or is outside the signed 64-bit range.
+  """
+  if val is None:
+    return None
+  text = val.removeprefix("%")
+  # A signed 64-bit integer has at most 19 digits. The length check also keeps
+  # `int()` away from strings longer than its digit limit.
+  if not _DECIMAL_INT_PATTERN.fullmatch(text) or len(text.lstrip("+-")) > 19:
+    return None
+  ordinal = int(text)
+  if not _INT64_MIN <= ordinal <= _INT64_MAX:
+    return None
+  return ordinal
+
+
+def _first_stat(
+    names: tuple[str, ...], *stat_dicts: dict[str, str]
+) -> str | None:
+  """Returns the first value of `names` found in `stat_dicts`.
+
+  Args:
+    names: The stat names, in order of preference.
+    *stat_dicts: Stat values by name, in order of preference. Each dict is
+      searched for every name before the next dict is searched.
+
+  Returns:
+    The value, or None if no dict has any of the names.
+  """
+  for stats in stat_dicts:
+    for name in names:
+      if name in stats:
+        return stats[name]
+  return None
 
 
 def parse_and_load_llo_events(
@@ -179,9 +233,9 @@ def parse_and_load_llo_events(
         if details is None:
           details = metadata_stats_dict.get("details")
 
-        source_info = event_stats_dict.get("source_info")
-        if source_info is None:
-          source_info = metadata_stats_dict.get("source_info")
+        source_info = _first_stat(
+            _SOURCE_STAT_NAMES, event_stats_dict, metadata_stats_dict
+        )
 
         llo_scopes = event_stats_dict.get("llo_scopes")
         if llo_scopes is None:
@@ -205,7 +259,7 @@ def parse_and_load_llo_events(
           instruction_ordinal_str = metadata_stats_dict.get(
               "instruction_ordinal"
           )
-        instruction_ordinal = _parse_int_stat(instruction_ordinal_str)
+        instruction_ordinal = _parse_ordinal_stat(instruction_ordinal_str)
 
         unit_id_str = event_stats_dict.get("unit_id")
         if unit_id_str is None:

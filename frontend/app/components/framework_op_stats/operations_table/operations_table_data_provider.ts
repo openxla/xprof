@@ -8,6 +8,10 @@ import {DefaultDataProvider} from 'org_xprof/frontend/app/components/chart/defau
 import {computeDiffTable} from 'org_xprof/frontend/app/components/chart/table_utils';
 
 const MINIMUM_ROWS = 20;
+const DEVICE_SOURCE_COLUMNS = [2, 4, 7, 9];
+const HOST_SOURCE_COLUMNS = [2, 4, 7, 11];
+const MAX_DEVICE_SOURCE_COLUMN = Math.max(...DEVICE_SOURCE_COLUMNS);
+const MAX_HOST_SOURCE_COLUMN = Math.max(...HOST_SOURCE_COLUMNS);
 
 /** A operations table data provider. */
 export class OperationsTableDataProvider extends DefaultDataProvider {
@@ -60,12 +64,16 @@ export class OperationsTableDataProvider extends DefaultDataProvider {
 
     let dataView: google.visualization.DataView|null = null;
 
-    if (!this.hasDiff || !this.diffTable) {
+    const diffTable = this.diffTable;
+    const oldDataView =
+      this.hasDiff && diffTable
+        ? this.makeDataView(diffTable, this.opExecutor)
+        : null;
+    if (!oldDataView) {
       dataView = this.makeDataView(this.dataTable, this.opExecutor);
     } else {
-      const oldDataView = this.makeDataView(this.diffTable, this.opExecutor);
       const newDataView = this.makeDataView(this.dataTable, this.opExecutor);
-      if (!oldDataView || !newDataView) {
+      if (!newDataView) {
         return null;
       }
       const formatDiffInfo = [
@@ -152,7 +160,11 @@ export class OperationsTableDataProvider extends DefaultDataProvider {
 
   makeDataViewForDevice(srcTable: google.visualization.DataTable):
       google.visualization.DataView|null {
-    if (!srcTable || this.opExecutor !== OpExecutor.DEVICE) {
+    if (
+      !srcTable ||
+      this.opExecutor !== OpExecutor.DEVICE ||
+      srcTable.getNumberOfColumns() <= MAX_DEVICE_SOURCE_COLUMN
+    ) {
       return null;
     }
 
@@ -168,12 +180,7 @@ export class OperationsTableDataProvider extends DefaultDataProvider {
      * column 2: self_time
      * column 3: self_time_on_device
      */
-    dataView.setColumns([
-      2,
-      4,
-      7,
-      9,
-    ]);
+    dataView.setColumns(DEVICE_SOURCE_COLUMNS);
 
     /**
      * column 0: type
@@ -228,7 +235,11 @@ export class OperationsTableDataProvider extends DefaultDataProvider {
 
   makeDataViewForHost(srcTable: google.visualization.DataTable):
       google.visualization.DataView|null {
-    if (!srcTable || this.opExecutor !== OpExecutor.HOST) {
+    if (
+      !srcTable ||
+      this.opExecutor !== OpExecutor.HOST ||
+      srcTable.getNumberOfColumns() <= MAX_HOST_SOURCE_COLUMN
+    ) {
       return null;
     }
 
@@ -244,7 +255,7 @@ export class OperationsTableDataProvider extends DefaultDataProvider {
      * column 2: self_time
      * column 3: self_time_on_host
      */
-    dataView.setColumns([2, 4, 7, 11]);
+    dataView.setColumns(HOST_SOURCE_COLUMNS);
 
     /**
      * column 0: type

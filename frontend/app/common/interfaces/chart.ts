@@ -73,7 +73,7 @@ export interface ChartDataProvider {
   getChart(): ChartClass | null;
   getDataTable(): google.visualization.DataTable | null;
   getOptions(): ChartOptions | null;
-  setUpdateEventListener(callback: Function): void;
+  setUpdateEventListener(callback: Function): () => void;
   setVisibleColumns(visibleColumns: number[]): void;
   notifyCharts(): void;
   // Parses data that arrived before Google Charts loaded, then redraws charts.

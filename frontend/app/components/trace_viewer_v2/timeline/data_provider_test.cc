@@ -7739,6 +7739,278 @@ TEST_F(DataProviderTest,
 }
 
 TEST_F(DataProviderTest,
+       LateEnclosingParentAfterCompactionUsesCoveredChildDuration) {
+  constexpr int kNumBridgedChildren = 300000;
+  constexpr absl::string_view kBridgedParentName = "late_bridged_parent";
+
+  ParsedTraceEvents batch1 = CreateSingleTrackBatch(
+      /*pid=*/1, /*tid=*/1, "bridged_thread", kNumBridgedChildren + 5);
+
+  // 300,000 leaf spans (dur = 1.0 us, gap = 1.0 us) coalesce across gaps during
+  // compaction. True child duration sum is 300,000 us.
+  AppendSpanSeries(batch1.flame_events, /*base_id=*/10, /*pid=*/1, /*tid=*/1,
+                   "bridged_child", kNumBridgedChildren, /*start_ts=*/0.0,
+                   /*step_ts=*/2.0, /*dur=*/1.0);
+
+  ParsedTraceEvents batch2;
+  batch2.flame_events.push_back(MakeSpan(Phase::kComplete, 9000001, /*pid=*/1,
+                                         /*tid=*/1, kBridgedParentName,
+                                         /*ts=*/0.0, /*dur=*/1000000.0));
+
+  data_provider_.BeginIncrementalLoad(timeline_);
+  data_provider_.AppendTraceEventsIncremental(std::move(batch1), timeline_);
+  EXPECT_TRUE(data_provider_.was_compacted());
+  data_provider_.MarkFinishingIncrementalLoad();
+  data_provider_.AppendTraceEventsIncremental(std::move(batch2), timeline_);
+  data_provider_.FinishIncrementalLoad();
+
+  const FlameChartTimelineData& data = timeline_.timeline_data();
+  const std::optional<size_t> bridged_parent_idx =
+      FindEntryIndexByName(data, kBridgedParentName);
+  ASSERT_THAT(bridged_parent_idx, Ne(std::nullopt));
+  EXPECT_NEAR(data.entry_self_times[*bridged_parent_idx], 700000.0, 1e-3);
+}
+
+TEST_F(DataProviderTest,
+       NarrowLateParentAfterCompactionDoesNotDeductDroppedSiblings) {
+  // Use the same bucket geometry as
+  // `CompactionStopsCoalescingAtZeroDurAndIntraSubBucketGaps` so the two
+  // isolated buckets below receive `sub_bucket_count == 1` (`bucket_width` ~
+  // 1000 us, `max_coalesce_gap` ~ 500 us) while dropping unmerged siblings.
+  constexpr int kSparseOnePerBucketEvents = 125000;
+  constexpr int kDenseExcessEvents = 140000;
+  constexpr int kTailEvents = 2048;
+
+  ParsedTraceEvents batch1 = CreateSingleTrackBatch(
+      /*pid=*/1, /*tid=*/1, "narrow_parent_thread",
+      20 + kSparseOnePerBucketEvents + kDenseExcessEvents + kTailEvents);
+
+  EventId next_id = 1;
+  auto add_span = [&](ParsedTraceEvents& batch, absl::string_view name,
+                      Microseconds ts, Microseconds dur) {
+    batch.flame_events.push_back(
+        MakeSpan(Phase::kComplete, next_id++, /*pid=*/1, /*tid=*/1, name, ts,
+                 dur));
+  };
+
+  // Bucket 0: `zero_burst_a` (10 us) and `zero_burst_best` (50 us) coalesce
+  // across a 5 us gap into `[10, 75]` (`total_time == 65`, `covered_dur ==
+  // 60`), while `zero_barrier` stops coalescing before `zero_dropped_sibling`
+  // (`40 us`, dropped).
+  add_span(batch1, "zero_burst_a", 10.0, 10.0);
+  add_span(batch1, "zero_burst_best", 25.0, 50.0);
+  add_span(batch1, "zero_barrier", 80.0, 0.0);
+  add_span(batch1, "zero_dropped_sibling", 90.0, 40.0);
+
+  // Bucket 10: `gap_burst_best` (50 us) and `gap_burst_b` (20 us) coalesce
+  // across a 5 us gap into `[10100, 10175]` (`total_time == 75`, `covered_dur
+  // == 70`), while `gap_dropped_sibling` (`45 us`) sits past a 725 us gap
+  // (`> max_coalesce_gap`) and is dropped.
+  add_span(batch1, "gap_burst_best", 10100.0, 50.0);
+  add_span(batch1, "gap_burst_b", 10155.0, 20.0);
+  add_span(batch1, "gap_dropped_sibling", 10900.0, 45.0);
+
+  for (int i = 0; i < kSparseOnePerBucketEvents; ++i) {
+    add_span(batch1, "sparse_filler", 100000.0 + i * 1000.0, 1.0);
+  }
+  for (int i = 0; i < kDenseExcessEvents; ++i) {
+    add_span(batch1, "dense_filler", 129000000.0 + i * 0.1, 0.05);
+  }
+  for (int i = 0; i < kTailEvents; ++i) {
+    add_span(batch1, "tail_filler", 130000000.0 + i * 1.0, 0.5);
+  }
+
+  // Narrow late parents enclose only each kept burst, not the dropped siblings.
+  ParsedTraceEvents batch2;
+  add_span(batch2, "narrow_zero_parent", 5.0, 80.0);
+  add_span(batch2, "narrow_gap_parent", 10090.0, 100.0);
+
+  data_provider_.BeginIncrementalLoad(timeline_);
+  data_provider_.AppendTraceEventsIncremental(std::move(batch1), timeline_);
+  EXPECT_TRUE(data_provider_.was_compacted());
+  data_provider_.MarkFinishingIncrementalLoad();
+  data_provider_.AppendTraceEventsIncremental(std::move(batch2), timeline_);
+  data_provider_.FinishIncrementalLoad();
+
+  const FlameChartTimelineData& data = timeline_.timeline_data();
+  EXPECT_EQ(FindEntryIndexByName(data, "zero_dropped_sibling"), std::nullopt);
+  EXPECT_EQ(FindEntryIndexByName(data, "gap_dropped_sibling"), std::nullopt);
+
+  const std::optional<size_t> zero_burst_idx =
+      FindEntryIndexByName(data, "zero_burst_best");
+  ASSERT_THAT(zero_burst_idx, Ne(std::nullopt));
+  EXPECT_DOUBLE_EQ(data.entry_start_times[*zero_burst_idx], 10.0);
+  EXPECT_DOUBLE_EQ(data.entry_total_times[*zero_burst_idx], 65.0);
+
+  const std::optional<size_t> gap_burst_idx =
+      FindEntryIndexByName(data, "gap_burst_best");
+  ASSERT_THAT(gap_burst_idx, Ne(std::nullopt));
+  EXPECT_DOUBLE_EQ(data.entry_start_times[*gap_burst_idx], 10100.0);
+  EXPECT_DOUBLE_EQ(data.entry_total_times[*gap_burst_idx], 75.0);
+
+  const std::optional<size_t> narrow_zero_parent_idx =
+      FindEntryIndexByName(data, "narrow_zero_parent");
+  ASSERT_THAT(narrow_zero_parent_idx, Ne(std::nullopt));
+  EXPECT_NEAR(data.entry_self_times[*narrow_zero_parent_idx], 20.0, 1e-3);
+
+  const std::optional<size_t> narrow_gap_parent_idx =
+      FindEntryIndexByName(data, "narrow_gap_parent");
+  ASSERT_THAT(narrow_gap_parent_idx, Ne(std::nullopt));
+  EXPECT_NEAR(data.entry_self_times[*narrow_gap_parent_idx], 30.0, 1e-3);
+}
+
+TEST_F(DataProviderTest,
+       LateNestedParentsAcrossCompactionRoundsPreserveSelfTime) {
+  constexpr int kChildrenPerBatch = 300000;
+  constexpr absl::string_view kMidParentName = "mid_parent";
+  constexpr absl::string_view kOuterParentName = "outer_parent";
+  constexpr absl::string_view kRestoredOuterName = "restored_outer_parent";
+  constexpr absl::string_view kInsertedMidName = "inserted_mid_parent";
+
+  // Track 1: Compact batch 1 -> late `mid_parent` + second compaction ->
+  // late `outer_parent` enclosing both `mid_parent` and batch 2's leaves.
+  // Track 2: `restored_outer_parent` + 300k compacted children -> late
+  // `inserted_mid_parent` arriving between `restored_outer_parent` and its
+  // compacted children.
+  ParsedTraceEvents batch1;
+  batch1.flame_events.reserve(5 + 2 * kChildrenPerBatch);
+  batch1.flame_events.push_back(CreateProcessEvent(/*pid=*/1, "host_process"));
+  batch1.flame_events.push_back(
+      CreateThreadEvent(/*pid=*/1, /*tid=*/1, "multi_round_thread"));
+  batch1.flame_events.push_back(
+      CreateThreadEvent(/*pid=*/1, /*tid=*/2, "mid_insert_thread"));
+  AppendSpanSeries(batch1.flame_events, /*base_id=*/10, /*pid=*/1, /*tid=*/1,
+                   "batch1_leaf", kChildrenPerBatch, /*start_ts=*/0.0,
+                   /*step_ts=*/2.0, /*dur=*/1.0);
+  batch1.flame_events.push_back(MakeSpan(Phase::kComplete, 1, /*pid=*/1,
+                                         /*tid=*/2, kRestoredOuterName,
+                                         /*ts=*/0.0, /*dur=*/1000000.0));
+  AppendSpanSeries(batch1.flame_events, /*base_id=*/1000000, /*pid=*/1,
+                   /*tid=*/2, "under_outer_leaf", kChildrenPerBatch,
+                   /*start_ts=*/0.0, /*step_ts=*/2.0, /*dur=*/1.0);
+
+  ParsedTraceEvents batch2;
+  batch2.flame_events.reserve(2 + kChildrenPerBatch);
+  batch2.flame_events.push_back(MakeSpan(Phase::kComplete, 8000001, /*pid=*/1,
+                                         /*tid=*/1, kMidParentName, /*ts=*/0.0,
+                                         /*dur=*/600000.0));
+  AppendSpanSeries(batch2.flame_events, /*base_id=*/2000000, /*pid=*/1,
+                   /*tid=*/1, "batch2_leaf", kChildrenPerBatch,
+                   /*start_ts=*/1000000.0, /*step_ts=*/2.0, /*dur=*/1.0);
+  batch2.flame_events.push_back(MakeSpan(Phase::kComplete, 8000002, /*pid=*/1,
+                                         /*tid=*/2, kInsertedMidName,
+                                         /*ts=*/0.0, /*dur=*/600000.0));
+
+  ParsedTraceEvents batch3;
+  batch3.flame_events.push_back(MakeSpan(Phase::kComplete, 9000001, /*pid=*/1,
+                                         /*tid=*/1, kOuterParentName,
+                                         /*ts=*/0.0, /*dur=*/2000000.0));
+
+  data_provider_.BeginIncrementalLoad(timeline_);
+  data_provider_.AppendTraceEventsIncremental(std::move(batch1), timeline_);
+  EXPECT_TRUE(data_provider_.was_compacted());
+  data_provider_.AppendTraceEventsIncremental(std::move(batch2), timeline_);
+  data_provider_.MarkFinishingIncrementalLoad();
+  data_provider_.AppendTraceEventsIncremental(std::move(batch3), timeline_);
+  data_provider_.FinishIncrementalLoad();
+
+  const FlameChartTimelineData& data = timeline_.timeline_data();
+  const std::optional<size_t> mid_idx =
+      FindEntryIndexByName(data, kMidParentName);
+  ASSERT_THAT(mid_idx, Ne(std::nullopt));
+  EXPECT_NEAR(data.entry_self_times[*mid_idx], 300000.0, 1e-3);
+
+  const std::optional<size_t> outer_idx =
+      FindEntryIndexByName(data, kOuterParentName);
+  ASSERT_THAT(outer_idx, Ne(std::nullopt));
+  EXPECT_NEAR(data.entry_self_times[*outer_idx], 1100000.0, 1e-3);
+
+  const std::optional<size_t> inserted_mid_idx =
+      FindEntryIndexByName(data, kInsertedMidName);
+  ASSERT_THAT(inserted_mid_idx, Ne(std::nullopt));
+  EXPECT_NEAR(data.entry_self_times[*inserted_mid_idx], 300000.0, 1e-3);
+
+  const std::optional<size_t> restored_outer_idx =
+      FindEntryIndexByName(data, kRestoredOuterName);
+  ASSERT_THAT(restored_outer_idx, Ne(std::nullopt));
+  EXPECT_NEAR(data.entry_self_times[*restored_outer_idx], 400000.0, 1e-3);
+}
+
+TEST_F(DataProviderTest,
+       StitchAfterCompactionPreservesCoveredDurOnClosedRowProxy) {
+  constexpr int kNumLevel2Leaves = 300000;
+  constexpr int kNumTailLeaves = 2050;
+  constexpr absl::string_view kOpenSpanName = "open_root";
+  constexpr absl::string_view kCarrierName = "carrier";
+  constexpr absl::string_view kLateMidName = "late_mid_parent";
+  constexpr absl::string_view kLateOuterName = "late_outer_parent";
+
+  // Batch 1 triggers compaction with:
+  // - Row 0: `open_root` (still open, dur = 750,000 us).
+  // - Row 1: closed `carrier` [0, 600,010) plus 2,050 uncompacted tail leaves
+  //   at [700,000, 704,099) so all 300,000 Row-2 leaves fall in the compacted
+  //   head (including Row 2's rightmost entry, which coalesces across 1 us
+  //   gaps).
+  // - Row 2: 300,000 leaves (dur = 1.0 us, step = 2.0 us; total dur = 300,000).
+  ParsedTraceEvents batch1 = CreateSingleTrackBatch(
+      /*pid=*/1, /*tid=*/1, "stitch_proxy_thread",
+      kNumLevel2Leaves + kNumTailLeaves + 5);
+  batch1.flame_events.push_back(MakeSpan(Phase::kDurationBegin, 1, /*pid=*/1,
+                                         /*tid=*/1, kOpenSpanName, /*ts=*/0.0,
+                                         /*dur=*/750000.0));
+  batch1.flame_events.push_back(MakeSpan(Phase::kComplete, 2, /*pid=*/1,
+                                         /*tid=*/1, kCarrierName, /*ts=*/0.0,
+                                         /*dur=*/600010.0));
+  AppendSpanSeries(batch1.flame_events, /*base_id=*/10, /*pid=*/1, /*tid=*/1,
+                   "row2_leaf", kNumLevel2Leaves, /*start_ts=*/0.0,
+                   /*step_ts=*/2.0, /*dur=*/1.0);
+  AppendSpanSeries(batch1.flame_events, /*base_id=*/500000, /*pid=*/1,
+                   /*tid=*/1, "row1_tail", kNumTailLeaves,
+                   /*start_ts=*/700000.0, /*step_ts=*/2.0, /*dur=*/1.0);
+
+  // Batch 2 closes and extends `open_root` to 1,000,000 us and adds an event
+  // overlapping Row 2's coalesced rightmost entry [..., 599,999.0), exercising
+  // `StitchOpenSpansInCachedTrack` on both an extended open span and a closed
+  // rightmost-entry row proxy.
+  ParsedTraceEvents batch2;
+  batch2.flame_events.push_back(MakeSpan(Phase::kDurationEnd, 1, /*pid=*/1,
+                                         /*tid=*/1, kOpenSpanName, /*ts=*/0.0,
+                                         /*dur=*/1000000.0));
+  batch2.flame_events.push_back(MakeSpan(Phase::kComplete, 9000001, /*pid=*/1,
+                                         /*tid=*/1, "stitch_overlap",
+                                         /*ts=*/599998.5, /*dur=*/0.1));
+
+  // Batch 3 adds `late_mid_parent` enclosing all Row-2 leaves and
+  // `late_outer_parent` enclosing `open_root`.
+  ParsedTraceEvents batch3;
+  batch3.flame_events.push_back(MakeSpan(Phase::kComplete, 9000002, /*pid=*/1,
+                                         /*tid=*/1, kLateMidName, /*ts=*/0.0,
+                                         /*dur=*/600000.0));
+  batch3.flame_events.push_back(MakeSpan(Phase::kComplete, 9000003, /*pid=*/1,
+                                         /*tid=*/1, kLateOuterName, /*ts=*/0.0,
+                                         /*dur=*/1200000.0));
+
+  data_provider_.BeginIncrementalLoad(timeline_);
+  data_provider_.AppendTraceEventsIncremental(std::move(batch1), timeline_);
+  EXPECT_TRUE(data_provider_.was_compacted());
+  data_provider_.AppendTraceEventsIncremental(std::move(batch2), timeline_);
+  data_provider_.MarkFinishingIncrementalLoad();
+  data_provider_.AppendTraceEventsIncremental(std::move(batch3), timeline_);
+  data_provider_.FinishIncrementalLoad();
+
+  const FlameChartTimelineData& data = timeline_.timeline_data();
+  const std::optional<size_t> late_mid_idx =
+      FindEntryIndexByName(data, kLateMidName);
+  ASSERT_THAT(late_mid_idx, Ne(std::nullopt));
+  EXPECT_NEAR(data.entry_self_times[*late_mid_idx], 300000.0, 1e-3);
+
+  const std::optional<size_t> late_outer_idx =
+      FindEntryIndexByName(data, kLateOuterName);
+  ASSERT_THAT(late_outer_idx, Ne(std::nullopt));
+  EXPECT_NEAR(data.entry_self_times[*late_outer_idx], 200000.0, 1e-3);
+}
+
+TEST_F(DataProviderTest,
        DisabledIncrementalFetchSkipsCompactionAndRefetchTracksLastLoadFlag) {
   timeline_.set_incremental_fetch_enabled(false);
   constexpr int kNumEvents = 265001;

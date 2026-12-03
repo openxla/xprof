@@ -4030,6 +4030,11 @@ void DataProvider::FinishIncrementalLoad() { incremental_state_.reset(); }
 // This function is independent of Emscripten types.
 void DataProvider::ProcessTraceEvents(const ParsedTraceEvents& parsed_events,
                                       Timeline& timeline) {
+  if (parsed_events.visible_range_from_url.has_value() &&
+      timeline.ShouldIgnoreStaleFilteredRefetch()) {
+    timeline.set_is_incremental_loading(false);
+    return;
+  }
   incremental_state_.reset();
   timeline.set_initial_auto_visible_range(std::nullopt);
   was_compacted_ = false;

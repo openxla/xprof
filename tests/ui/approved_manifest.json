@@ -86,21 +86,21 @@
     },
     "compute.op_profile_and_stats:05_switch_tool_Framework Op Stats": {
       "decision": "INTENTIONAL",
-      "diff_hash": "0ed216630b2730d6",
-      "rationale": "Intentional Angular 18 to Angular 20 LTS and Angular Material 20 upgrade: expected framework DOM class/attribute updates (ng-star-inserted removal, CSS mat-drawer-transition, --mat-progress-spinner-* custom properties), minor MDC typography rendering adjustments (<0.15% pixels), and Graph Viewer switch request deduplication.",
-      "timestamp": "2026-11-20T00:38:39.947670+00:00"
+      "diff_hash": "e2b158a561cc6c9e",
+      "rationale": "Intentional Framework Op Stats Measured Memory BW column header fix from GBytes/Sec to GiB/s matching GibiBytesPerSecondPerCore.",
+      "timestamp": "2026-12-08T07:36:00.000000+00:00"
     },
     "compute.op_profile_and_stats:06_filter_table_rows_dot_general": {
       "decision": "INTENTIONAL",
-      "diff_hash": "d82722948de403b0",
-      "rationale": "Intentional Angular 18 to Angular 20 LTS and Angular Material 20 upgrade: expected framework DOM class/attribute updates (ng-star-inserted removal, CSS mat-drawer-transition, --mat-progress-spinner-* custom properties), minor MDC typography rendering adjustments (<0.15% pixels), and Graph Viewer switch request deduplication.",
-      "timestamp": "2026-11-20T00:38:39.947670+00:00"
+      "diff_hash": "c8e78dad0456a393",
+      "rationale": "Intentional Framework Op Stats Measured Memory BW column header fix from GBytes/Sec to GiB/s matching GibiBytesPerSecondPerCore.",
+      "timestamp": "2026-12-08T07:36:00.000000+00:00"
     },
     "compute.op_profile_and_stats:07_sort_table_column_#Occurrences": {
       "decision": "INTENTIONAL",
-      "diff_hash": "eee070f649367ec3",
-      "rationale": "Intentional Angular 18 to Angular 20 LTS and Angular Material 20 upgrade: expected framework DOM class/attribute updates (ng-star-inserted removal, CSS mat-drawer-transition, --mat-progress-spinner-* custom properties), minor MDC typography rendering adjustments (<0.15% pixels), and Graph Viewer switch request deduplication.",
-      "timestamp": "2026-11-20T00:38:39.947670+00:00"
+      "diff_hash": "db592b2c9a830497",
+      "rationale": "Intentional Framework Op Stats Measured Memory BW column header fix from GBytes/Sec to GiB/s matching GibiBytesPerSecondPerCore.",
+      "timestamp": "2026-12-08T07:36:00.000000+00:00"
     },
     "compute.op_profile_and_stats:08_switch_tool_HLO Op Stats": {
       "decision": "INTENTIONAL",

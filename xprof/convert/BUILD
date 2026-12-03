@@ -2067,7 +2067,6 @@ cc_library(
         ":op_metrics_db_combiner",
         ":xplane_to_tf_functions",
         "//plugin/xprof/protobuf:diagnostics_proto_cc",
-        "//plugin/xprof/protobuf:flat_op_metrics_proto_cc",
         "//plugin/xprof/protobuf:hardware_types_proto_cc",
         "//plugin/xprof/protobuf:kernel_stats_proto_cc",
         "//plugin/xprof/protobuf:op_metrics_proto_cc",
@@ -2082,7 +2081,6 @@ cc_library(
         "@org_xprof//xprof/utils:kernel_stats_utils",
         "@org_xprof//xprof/utils:step_intersection",
         "@xla//xla/tsl/platform:logging",
-        "@xla//xla/tsl/platform:types",
     ],
 )
 
@@ -2091,7 +2089,6 @@ cc_test(
     srcs = ["op_stats_combiner_test.cc"],
     deps = [
         ":op_stats_combiner",
-        "//plugin/xprof/protobuf:flat_op_metrics_proto_cc",
         "//plugin/xprof/protobuf:hardware_types_proto_cc",
         "//plugin/xprof/protobuf:op_stats_proto_cc",
         "//plugin/xprof/protobuf:power_metrics_proto_cc",

@@ -34,6 +34,7 @@ namespace {
 
 using ::testing::AllOf;
 using ::testing::Contains;
+using ::testing::DoubleNear;
 using ::testing::ElementsAre;
 using ::testing::Eq;
 using ::testing::Field;
@@ -44,6 +45,7 @@ using ::testing::Lt;
 using ::testing::Ne;
 using ::testing::Not;
 using ::testing::Pair;
+using ::testing::Pointwise;
 using ::testing::SizeIs;
 using ::testing::UnorderedElementsAre;
 
@@ -6778,7 +6780,8 @@ TraceEvent MakeSpan(Phase ph, EventId event_id, ProcessId pid, ThreadId tid,
 }
 
 void ExpectTimelineDataMatches(const FlameChartTimelineData& actual,
-                               const FlameChartTimelineData& expected) {
+                               const FlameChartTimelineData& expected,
+                               Microseconds self_time_tolerance = 0.0) {
   ASSERT_EQ(actual.groups.size(), expected.groups.size());
   for (size_t i = 0; i < actual.groups.size(); ++i) {
     EXPECT_EQ(actual.groups[i].name, expected.groups[i].name);
@@ -6789,7 +6792,13 @@ void ExpectTimelineDataMatches(const FlameChartTimelineData& actual,
   EXPECT_EQ(actual.entry_names, expected.entry_names);
   EXPECT_EQ(actual.entry_start_times, expected.entry_start_times);
   EXPECT_EQ(actual.entry_total_times, expected.entry_total_times);
-  EXPECT_EQ(actual.entry_self_times, expected.entry_self_times);
+  if (self_time_tolerance > 0.0) {
+    EXPECT_THAT(
+        actual.entry_self_times,
+        Pointwise(DoubleNear(self_time_tolerance), expected.entry_self_times));
+  } else {
+    EXPECT_EQ(actual.entry_self_times, expected.entry_self_times);
+  }
   EXPECT_EQ(actual.entry_levels, expected.entry_levels);
   EXPECT_EQ(actual.entry_event_ids, expected.entry_event_ids);
   EXPECT_EQ(actual.level_offsets, expected.level_offsets);
@@ -7349,6 +7358,136 @@ TEST_F(
   EXPECT_FALSE(data_provider_.was_compacted());
   EXPECT_THAT(timeline_.timeline_data().entry_names, SizeIs(70001));
   data_provider_.FinishIncrementalLoad();
+}
+
+TEST_F(DataProviderTest,
+       IncrementalLoadStitchesFrameworkNameScopeAndOpsAcrossBatches) {
+  // Single-pass baseline on "/device:TPU:0" with "XLA Modules", multi-level
+  // "Framework Name Scope" (including 1 ns tie-break shrink and +1 ps
+  // duplicate-name nested scope disambiguation), "Framework Ops", and "XLA
+  // Ops".
+  ParsedTraceEvents single_pass;
+  single_pass.flame_events = {
+      CreateProcessEvent(1, "host:0 /device:TPU:0"),
+      CreateSortIndexMetadataEvent(kProcessSortIndex, 1, 0, "1"),
+      CreateThreadEvent(1, 1, "XLA Modules"),
+      CreateSortIndexMetadataEvent(kThreadSortIndex, 1, 1, "1"),
+      MakeSpan(Phase::kComplete, 7003, 1, 1, "jit_train_step(1)", 10.0, 290.0),
+
+      CreateThreadEvent(1, 2, "Framework Name Scope"),
+      CreateSortIndexMetadataEvent(kThreadSortIndex, 1, 2, "2"),
+      MakeSpan(Phase::kComplete, 8003, 1, 2, "jit(train_step)", 10.0, 290.0),
+      MakeSpan(Phase::kComplete, 8013, 1, 2, "call_exported", 10.0, 289.999),
+      MakeSpan(Phase::kComplete, 8023, 1, 2, "jit(train_step)", 10.000001,
+               289.998999),
+      MakeSpan(Phase::kComplete, 8033, 1, 2, "while", 20.0, 240.0),
+      MakeSpan(Phase::kComplete, 8041, 1, 2, "layer_0", 20.0, 70.0),
+      MakeSpan(Phase::kComplete, 8043, 1, 2, "layer_1", 110.0, 150.0),
+
+      CreateThreadEvent(1, 3, "Framework Ops"),
+      CreateSortIndexMetadataEvent(kThreadSortIndex, 1, 3, "3"),
+      MakeSpan(Phase::kComplete, 8101, 1, 3, "MatMul", 20.0, 70.0),
+      MakeSpan(Phase::kComplete, 8103, 1, 3, "While", 110.0, 150.0),
+      MakeSpan(Phase::kComplete, 8104, 1, 3, "AddV2", 265.0, 20.0),
+
+      CreateThreadEvent(1, 4, "XLA Ops"),
+      CreateSortIndexMetadataEvent(kThreadSortIndex, 1, 4, "4"),
+      MakeSpan(Phase::kComplete, 9003, 1, 4, "while.10", 20.0, 240.0),
+      MakeSpan(Phase::kComplete, 9101, 1, 4, "fusion.1", 20.0, 70.0),
+      MakeSpan(Phase::kComplete, 9102, 1, 4, "fusion.2", 110.0, 70.0),
+      MakeSpan(Phase::kComplete, 9103, 1, 4, "fusion.3", 190.0, 70.0),
+  };
+
+  Timeline single_timeline(palette_);
+  DataProvider single_provider;
+  single_provider.ProcessTraceEvents(single_pass, single_timeline);
+
+  // Batch 1 ([10.0, 100.0]): outer scopes and while.10 emit kDurationBegin
+  // preview rects aligned with DerivedLineCoalescer::EmitLevels; layer_0,
+  // MatMul, and fusion.1 complete in Batch 1.
+  ParsedTraceEvents batch1;
+  batch1.flame_events = {
+      CreateProcessEvent(1, "host:0 /device:TPU:0"),
+      CreateSortIndexMetadataEvent(kProcessSortIndex, 1, 0, "1"),
+      CreateThreadEvent(1, 1, "XLA Modules"),
+      CreateSortIndexMetadataEvent(kThreadSortIndex, 1, 1, "1"),
+      MakeSpan(Phase::kDurationBegin, 7001, 1, 1, "jit_train_step(1)", 10.0,
+               90.0),
+
+      CreateThreadEvent(1, 2, "Framework Name Scope"),
+      CreateSortIndexMetadataEvent(kThreadSortIndex, 1, 2, "2"),
+      MakeSpan(Phase::kDurationBegin, 8001, 1, 2, "jit(train_step)", 10.0,
+               90.0),
+      MakeSpan(Phase::kDurationBegin, 8011, 1, 2, "call_exported", 10.0,
+               89.999),
+      MakeSpan(Phase::kDurationBegin, 8021, 1, 2, "jit(train_step)", 10.000001,
+               89.998999),
+      MakeSpan(Phase::kDurationBegin, 8031, 1, 2, "while", 20.0, 79.999),
+      MakeSpan(Phase::kComplete, 8041, 1, 2, "layer_0", 20.0, 70.0),
+
+      CreateThreadEvent(1, 3, "Framework Ops"),
+      CreateSortIndexMetadataEvent(kThreadSortIndex, 1, 3, "3"),
+      MakeSpan(Phase::kComplete, 8101, 1, 3, "MatMul", 20.0, 70.0),
+
+      CreateThreadEvent(1, 4, "XLA Ops"),
+      CreateSortIndexMetadataEvent(kThreadSortIndex, 1, 4, "4"),
+      MakeSpan(Phase::kDurationBegin, 9001, 1, 4, "while.10", 20.0, 80.0),
+      MakeSpan(Phase::kComplete, 9101, 1, 4, "fusion.1", 20.0, 70.0),
+  };
+
+  // Batch 2 ([100.0, 200.0]): extends outer scope and while.10 rects; opens
+  // layer_1 and While as kDurationBegin previews up to the Pass 2 watermark;
+  // completes fusion.2.
+  ParsedTraceEvents batch2;
+  batch2.flame_events = {
+      MakeSpan(Phase::kDurationBegin, 7002, 1, 1, "jit_train_step(1)", 10.0,
+               190.0),
+      MakeSpan(Phase::kDurationBegin, 8002, 1, 2, "jit(train_step)", 10.0,
+               190.0),
+      MakeSpan(Phase::kDurationBegin, 8012, 1, 2, "call_exported", 10.0,
+               189.999),
+      MakeSpan(Phase::kDurationBegin, 8022, 1, 2, "jit(train_step)", 10.000001,
+               189.998999),
+      MakeSpan(Phase::kDurationBegin, 8032, 1, 2, "while", 20.0, 179.999),
+      MakeSpan(Phase::kDurationBegin, 8042, 1, 2, "layer_1", 110.0, 89.999),
+      MakeSpan(Phase::kDurationBegin, 8102, 1, 3, "While", 110.0, 90.0),
+      MakeSpan(Phase::kDurationBegin, 9002, 1, 4, "while.10", 20.0, 180.0),
+      MakeSpan(Phase::kComplete, 9102, 1, 4, "fusion.2", 110.0, 70.0),
+  };
+
+  // Batch 3 ([200.0, 300.0]): closes all open rects via kDurationEnd and adds
+  // AddV2 + fusion.3.
+  ParsedTraceEvents batch3;
+  batch3.flame_events = {
+      MakeSpan(Phase::kDurationEnd, 7003, 1, 1, "jit_train_step(1)", 10.0,
+               290.0),
+      MakeSpan(Phase::kDurationEnd, 8003, 1, 2, "jit(train_step)", 10.0, 290.0),
+      MakeSpan(Phase::kDurationEnd, 8013, 1, 2, "call_exported", 10.0, 289.999),
+      MakeSpan(Phase::kDurationEnd, 8023, 1, 2, "jit(train_step)", 10.000001,
+               289.998999),
+      MakeSpan(Phase::kDurationEnd, 8033, 1, 2, "while", 20.0, 240.0),
+      MakeSpan(Phase::kDurationEnd, 8043, 1, 2, "layer_1", 110.0, 150.0),
+      MakeSpan(Phase::kDurationEnd, 8103, 1, 3, "While", 110.0, 150.0),
+      MakeSpan(Phase::kComplete, 8104, 1, 3, "AddV2", 265.0, 20.0),
+      MakeSpan(Phase::kDurationEnd, 9003, 1, 4, "while.10", 20.0, 240.0),
+      MakeSpan(Phase::kComplete, 9103, 1, 4, "fusion.3", 190.0, 70.0),
+  };
+
+  data_provider_.BeginIncrementalLoad(timeline_);
+  data_provider_.AppendTraceEventsIncremental(std::move(batch1), timeline_);
+  EXPECT_THAT(timeline_.timeline_data().entry_names, SizeIs(9));
+
+  data_provider_.AppendTraceEventsIncremental(std::move(batch2), timeline_);
+  // Existing 6 open rects stretch in place; only layer_1, While, and fusion.2
+  // are newly added -> 12 entries.
+  EXPECT_THAT(timeline_.timeline_data().entry_names, SizeIs(12));
+
+  data_provider_.AppendTraceEventsIncremental(std::move(batch3), timeline_);
+  data_provider_.FinishIncrementalLoad();
+
+  ExpectTimelineDataMatches(timeline_.timeline_data(),
+                            single_timeline.timeline_data(),
+                            /*self_time_tolerance=*/1e-9);
 }
 
 TEST_F(DataProviderTest,

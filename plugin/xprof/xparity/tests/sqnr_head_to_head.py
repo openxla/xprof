@@ -1618,6 +1618,11 @@ def run_instance(
   return outcomes
 
 
+def _spawn_context() -> multiprocessing.context.BaseContext:
+  """Returns the multiprocessing context of the corpus workers."""
+  return multiprocessing.get_context("spawn")
+
+
 def run_corpus(
     cases: Sequence[Case],
     workers: int = 1,
@@ -1625,8 +1630,10 @@ def run_corpus(
 ) -> list[Outcome]:
   """Runs every (case, seed) instance.
 
-  The result order does not depend on `workers`. The workers are forked, and
-  only they import the array framework of `backend`.
+  The result order does not depend on `workers`. The workers start with the
+  "spawn" method, and only they import the array framework of `backend`. A
+  forked worker can deadlock when it imports JAX while the parent process
+  runs native threads.
 
   Args:
     cases: The corpus.
@@ -1645,7 +1652,7 @@ def run_corpus(
     chunks = [run_instance(case, seed, backend) for case, seed in tasks]
   else:
     with concurrent.futures.ProcessPoolExecutor(
-        max_workers=workers, mp_context=multiprocessing.get_context("fork")
+        max_workers=workers, mp_context=_spawn_context()
     ) as pool:
       chunks = list(
           pool.map(

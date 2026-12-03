@@ -242,5 +242,24 @@ class BackendTest(absltest.TestCase):
           h2h._on_backend(np.ones(2), backend)
 
 
+class WorkersTest(absltest.TestCase):
+
+  def _check(self, cases: Sequence[h2h.Case], backend: str) -> None:
+    serial = h2h.run_corpus(cases, workers=1, backend=backend)
+    spawned = h2h.run_corpus(cases, workers=2, backend=backend)
+    self.assertNotEmpty(serial)
+    # repr compares NaN fields as equal, and keeps the order.
+    self.assertEqual([repr(o) for o in spawned], [repr(o) for o in serial])
+
+  def test_spawned_workers_give_the_serial_outcomes(self):
+    # More tasks than one chunk of `run_corpus`, so both workers get a chunk.
+    cases = h2h.build_corpus(full=False, honest_seeds=1, cheat_seeds=1)[:9]
+    self._check(cases, sqnr_stats.BACKEND_NUMPY)
+
+  def test_spawned_jax_workers_give_the_serial_outcomes(self):
+    cases = h2h.build_corpus(full=False, honest_seeds=1, cheat_seeds=1)[:5]
+    self._check(cases, sqnr_stats.BACKEND_JAX)
+
+
 if __name__ == "__main__":
   absltest.main()

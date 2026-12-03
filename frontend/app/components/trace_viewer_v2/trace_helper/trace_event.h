@@ -120,6 +120,23 @@ enum class CounterUnit {
   kBytes = 2,
 };
 
+// Wire-format string names for CounterUnit values.
+inline constexpr absl::string_view kCounterUnitFraction = "fraction";
+inline constexpr absl::string_view kCounterUnitBytes = "bytes";
+
+// Converts a CounterUnit enum to its wire string name, or empty for kNone.
+constexpr absl::string_view CounterUnitToString(CounterUnit unit) {
+  switch (unit) {
+    case CounterUnit::kFraction:
+      return kCounterUnitFraction;
+    case CounterUnit::kBytes:
+      return kCounterUnitBytes;
+    case CounterUnit::kNone:
+      return "";
+  }
+  return "";
+}
+
 struct CounterEvent {
   ProcessId pid = 0;
   std::string name;

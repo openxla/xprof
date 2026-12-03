@@ -1058,6 +1058,35 @@ std::string JsonEscapeString(absl::string_view input) {
   return escaped;
 }
 
+// Populates counter selection details in `event_data` when event tooltips are
+// enabled, mirroring `PopulateCounterSelectedScheduleDetails` for schedule
+// mode.
+void PopulateCounterSelectedTooltipDetails(const std::string& track_name,
+                                           const CounterData& data,
+                                           size_t index, double value,
+                                           std::string formatted_start,
+                                           TimeAxisUnit time_axis_unit,
+                                           EventData& event_data) {
+  const Microseconds sample_ts = data.timestamps[index];
+  event_data.try_emplace(kEventSelectedTrackName, track_name);
+  event_data.try_emplace(kEventSelectedTrackType, std::string("counter"));
+  event_data.try_emplace(kEventSelectedStart, sample_ts);
+  event_data.try_emplace(kEventSelectedStartFormatted,
+                         std::move(formatted_start));
+  event_data.try_emplace(kEventSelectedDuration, 0.0);
+  event_data.try_emplace(kEventSelectedDurationFormatted,
+                         FormatDuration(0.0, time_axis_unit));
+  event_data.try_emplace(kEventSelectedCounterValue, value);
+  if (!data.event_stats.empty()) {
+    event_data.try_emplace(kEventSelectedCounterSeries, data.event_stats);
+  }
+  const absl::string_view counter_unit = CounterUnitToString(data.unit);
+  if (!counter_unit.empty()) {
+    event_data.try_emplace(kEventSelectedCounterUnit,
+                           std::string(counter_unit));
+  }
+}
+
 // RAII helper to temporarily apply fonts::body_large if loaded.
 class ScopedBodyLargeFont {
  public:
@@ -8257,7 +8286,12 @@ void Timeline::DrawCounterTooltip(int group_index, const CounterData& data,
           // selected.
           event_data.try_emplace(kEventSelectedIndex, -1);
           event_data.try_emplace(kEventSelectedName, name);
-          if (!event_tooltip_enabled_) {
+          if (event_tooltip_enabled_) {
+            PopulateCounterSelectedTooltipDetails(
+                name, data, index, val,
+                FormatRulerLabel(data.timestamps[index], /*tick_interval=*/0.0),
+                time_axis_unit_, event_data);
+          } else {
             PopulateCounterSelectedScheduleDetails(
                 group_index, index, static_cast<Microseconds>(clicked_bundle),
                 event_data);
@@ -11080,14 +11114,26 @@ void Timeline::CalculateAndEmitMetrics() {
     std::string counters_json = "[";
     bool first = true;
     for (const auto& [group_index, point_index] : selected_counter_points_) {
+      if (group_index < 0 ||
+          static_cast<size_t>(group_index) >= timeline_data_.groups.size()) {
+        continue;
+      }
       const auto& group = timeline_data_.groups[group_index];
       const auto it =
           timeline_data_.counter_data_by_group_index.find(group_index);
       if (it == timeline_data_.counter_data_by_group_index.end()) continue;
       const auto& counter_data = it->second;
+      if (point_index < 0 ||
+          static_cast<size_t>(point_index) >= counter_data.timestamps.size() ||
+          static_cast<size_t>(point_index) >= counter_data.values.size()) {
+        continue;
+      }
 
-      Microseconds ts = counter_data.timestamps[point_index];
-      double val = counter_data.values[point_index];
+      const Microseconds ts = counter_data.timestamps[point_index];
+      const double val = counter_data.values[point_index];
+      if (!std::isfinite(ts) || !std::isfinite(val)) {
+        continue;
+      }
 
       if (!first) absl::StrAppend(&counters_json, ",");
       first = false;

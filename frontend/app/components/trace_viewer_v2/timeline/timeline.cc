@@ -11859,14 +11859,26 @@ void Timeline::CalculateAndEmitMetrics() {
     std::string counters_json = "[";
     bool first = true;
     for (const auto& [group_index, point_index] : selected_counter_points_) {
+      if (group_index < 0 ||
+          static_cast<size_t>(group_index) >= timeline_data_.groups.size()) {
+        continue;
+      }
       const auto& group = timeline_data_.groups[group_index];
       const auto it =
           timeline_data_.counter_data_by_group_index.find(group_index);
       if (it == timeline_data_.counter_data_by_group_index.end()) continue;
       const auto& counter_data = it->second;
+      if (point_index < 0 ||
+          static_cast<size_t>(point_index) >= counter_data.timestamps.size() ||
+          static_cast<size_t>(point_index) >= counter_data.values.size()) {
+        continue;
+      }
 
-      Microseconds ts = counter_data.timestamps[point_index];
-      double val = counter_data.values[point_index];
+      const Microseconds ts = counter_data.timestamps[point_index];
+      const double val = counter_data.values[point_index];
+      if (!std::isfinite(ts) || !std::isfinite(val)) {
+        continue;
+      }
 
       if (!first) absl::StrAppend(&counters_json, ",");
       first = false;

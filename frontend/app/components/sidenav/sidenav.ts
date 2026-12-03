@@ -27,6 +27,8 @@ import {
 import {NavigationEvent} from 'org_xprof/frontend/app/common/interfaces/navigation_event';
 import {RunToolsMap} from 'org_xprof/frontend/app/common/interfaces/tool';
 import {
+  cleanParentHash,
+  getParentLocationParams,
   getSessionIdFromParams,
   resolveHostFromParams,
 } from 'org_xprof/frontend/app/common/utils/utils';
@@ -55,26 +57,6 @@ function normalizeRouteParamValue(
     return value;
   }
   return key === 'hosts' ? value.join(',') : (value[value.length - 1] ?? '');
-}
-
-/** Extracts query parameters from window.parent location search. */
-export function getParentLocationParams(): Map<string, string> {
-  const parentParams = new Map<string, string>();
-  try {
-    if (window.parent?.location?.search) {
-      const urlParams = new URLSearchParams(window.parent.location.search);
-      for (const [key, value] of urlParams) {
-        parentParams.set(key, value);
-      }
-      const parentHosts = urlParams.getAll('hosts');
-      if (parentHosts.length > 0) {
-        parentParams.set('hosts', parentHosts.join(','));
-      }
-    }
-  } catch {
-    // In case window.parent access is blocked by cross-origin iframe security
-  }
-  return parentParams;
 }
 
 /** Interface for normalized navigation parameters. */
@@ -1137,6 +1119,7 @@ export class SideNav implements OnInit, OnDestroy {
       const queryParams: {
         [key: string]: string | string[] | boolean | undefined;
       } = {...navigationEvent, ...extraQueryParams};
+      delete queryParams['firstLoad'];
       // A standalone route has no sidebar tool, so record the route itself.
       if (STANDALONE_NON_SIDENAV_ROUTES.includes(this.selectedTagInternal)) {
         queryParams['tag'] = this.selectedTagInternal;
@@ -1155,10 +1138,11 @@ export class SideNav implements OnInit, OnDestroy {
 
       // Get current path to avoid changing the base URL
       const pathname = window.parent?.location?.pathname ?? '';
+      const hash = cleanParentHash(window.parent?.location?.hash ?? '');
 
       // Use the custom serialization helper
       const queryString = serializeQueryParams(queryParams);
-      const url = pathname + queryString;
+      const url = pathname + queryString + hash;
 
       if (replace) {
         window.parent?.history?.replaceState({}, '', url);

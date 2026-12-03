@@ -23,6 +23,7 @@ limitations under the License.
 #include <utility>
 #include <vector>
 
+#include "absl/base/nullability.h"
 #include "absl/container/flat_hash_set.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
@@ -276,6 +277,19 @@ absl::Status SessionSnapshot::ClearCacheFiles() const {
   }
 
   return absl::OkStatus();
+}
+
+absl::StatusOr<XSpace* absl_nonnull> GetSanitizedXSpace(
+    const xprof::XprofSessionSnapshot& session_snapshot, size_t index,
+    google::protobuf::Arena* absl_nonnull arena) {
+  absl::StatusOr<XSpace* absl_nonnull> xspace =
+      session_snapshot.GetXSpace(index, arena);
+  if (!xspace.ok()) {
+    return xprof::SanitizeFilesystemStatus(xspace.status(),
+                                           "XSpace file not found.",
+                                           "Failed to read XSpace file.");
+  }
+  return xspace;
 }
 
 }  // namespace profiler

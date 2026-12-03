@@ -30,6 +30,21 @@ absl::Status ReadBinaryProto(absl::string_view fname,
 absl::Status WriteBinaryProto(absl::string_view fname,
                               const tsl::protobuf::MessageLite& proto);
 
+// Returns true if `name` is a single safe filename component without path
+// traversal, separators, Windows drive prefixes, or NUL bytes.
+bool IsSafeFilenameComponent(absl::string_view name);
+
+// Logs the underlying filesystem error server-side and returns a sanitized
+// status that preserves `status.code()` without disclosing server directory
+// paths to callers. Returns `status` unchanged if it is OK.
+absl::Status SanitizeFilesystemStatus(const absl::Status& status,
+                                      absl::string_view not_found_message,
+                                      absl::string_view generic_message);
+
+// Convenience overload that uses `generic_message` for all non-OK statuses.
+absl::Status SanitizeFilesystemStatus(const absl::Status& status,
+                                      absl::string_view generic_message);
+
 }  // namespace xprof
 
 #endif  // THIRD_PARTY_XPROF_CONVERT_FILE_UTILS_H_

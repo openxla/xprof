@@ -22,6 +22,7 @@ limitations under the License.
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 #include "absl/status/status.h"
+#include "absl/status/status_matchers.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
 #include "xla/tsl/lib/core/status_test_util.h"
@@ -155,6 +156,91 @@ TEST(FileUtilsTest, ConcurrentLocalWriteAndReadBinaryProtoAndRollback) {
   for (const std::string& child : children) {
     EXPECT_EQ(child.find(".tmp."), std::string::npos) << child;
   }
+}
+
+TEST(FileUtilsTest, IsSafeFilenameComponentValidatesSegments) {
+  const std::vector<std::string> valid_names = {
+      "jit_add(3326385976583000095)",
+      "host-0.prod",
+      "..leading_dots",
+      "run_2026-11-20_09:00:00",
+      "9:00:00",
+      "1:jit_add",
+      "::main",
+  };
+  for (const std::string& name : valid_names) {
+    SCOPED_TRACE(name);
+    EXPECT_TRUE(IsSafeFilenameComponent(name));
+  }
+
+  const std::vector<std::string> invalid_names = {
+      "",   ".",  "..", "../victim", "sub/mod", "sub\\mod",
+      "C:", "c:", "z:", "C:mod",     "c:mod",   std::string("mod\0evil", 8),
+  };
+  for (const std::string& name : invalid_names) {
+    SCOPED_TRACE(name);
+    EXPECT_FALSE(IsSafeFilenameComponent(name));
+  }
+}
+
+TEST(FileUtilsTest, SanitizeFilesystemStatusPreservesCodeAndOmitsPaths) {
+  using ::absl_testing::IsOk;
+  using ::absl_testing::StatusIs;
+  using ::testing::AllOf;
+  using ::testing::HasSubstr;
+  using ::testing::Not;
+
+  EXPECT_THAT(
+      SanitizeFilesystemStatus(absl::OkStatus(), "Not found.", "Read failed."),
+      IsOk());
+
+  EXPECT_THAT(SanitizeFilesystemStatus(
+                  absl::NotFoundError("/secret/run_dir/mod.pb: No such file"),
+                  "Proto file not found.", "Failed to read proto."),
+              StatusIs(absl::StatusCode::kNotFound,
+                       AllOf(Eq("Proto file not found."),
+                             Not(HasSubstr("/secret/run_dir")))));
+
+  EXPECT_THAT(SanitizeFilesystemStatus(
+                  absl::DataLossError("Can't parse /secret/run_dir/mod.pb"),
+                  "Proto file not found.", "Failed to read proto."),
+              StatusIs(absl::StatusCode::kDataLoss,
+                       AllOf(Eq("Failed to read proto."),
+                             Not(HasSubstr("/secret/run_dir")))));
+
+  EXPECT_THAT(
+      SanitizeFilesystemStatus(
+          absl::PermissionDeniedError("/secret/run_dir: permission denied"),
+          "Proto file not found.", "Failed to read proto."),
+      StatusIs(absl::StatusCode::kPermissionDenied,
+               AllOf(Eq("Failed to read proto."),
+                     Not(HasSubstr("/secret/run_dir")))));
+}
+
+TEST(FileUtilsTest, SanitizeFilesystemStatusSingleMessageOverload) {
+  using ::absl_testing::IsOk;
+  using ::absl_testing::StatusIs;
+  using ::testing::AllOf;
+  using ::testing::HasSubstr;
+  using ::testing::Not;
+
+  EXPECT_THAT(SanitizeFilesystemStatus(absl::OkStatus(), "Write failed."),
+              IsOk());
+
+  EXPECT_THAT(SanitizeFilesystemStatus(
+                  absl::NotFoundError("/secret/run_dir/out.pb: No such file"),
+                  "Failed to write proto."),
+              StatusIs(absl::StatusCode::kNotFound,
+                       AllOf(Eq("Failed to write proto."),
+                             Not(HasSubstr("/secret/run_dir")))));
+
+  EXPECT_THAT(
+      SanitizeFilesystemStatus(
+          absl::PermissionDeniedError("/secret/run_dir: permission denied"),
+          "Failed to write proto."),
+      StatusIs(absl::StatusCode::kPermissionDenied,
+               AllOf(Eq("Failed to write proto."),
+                     Not(HasSubstr("/secret/run_dir")))));
 }
 
 }  // namespace

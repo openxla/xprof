@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <optional>
 #include <string>
+#include <vector>
 
 #include "file/base/filesystem.h"
 #include "file/base/options.h"
@@ -14,6 +15,9 @@
 #include "absl/status/status_matchers.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/str_cat.h"
+#include "xla/service/hlo.pb.h"
+#include "xla/tsl/platform/env.h"
+#include "xla/tsl/profiler/utils/xplane_builder.h"
 #include "xla/tsl/profiler/utils/xplane_schema.h"
 #include "tsl/profiler/protobuf/xplane.pb.h"
 #include "xprof/convert/file_utils.h"
@@ -156,6 +160,54 @@ TEST(XplaneToToolsDataTest, KernelViewerDispatch) {
   EXPECT_THAT(ConvertMultiXSpacesToToolData(*session_snapshot, "kernel_viewer",
                                             options),
               IsOkAndHolds("test_host:copy.1"));
+}
+
+TEST(XplaneToToolsDataTest, ToolNamesSucceedsWhenXSpaceHasUnsafeHloModuleName) {
+  using ::testing::AllOf;
+  using ::testing::ElementsAre;
+  using ::testing::UnorderedElementsAre;
+
+  std::string base_dir = file::JoinPath(
+      testing::TempDir(), "tool_names_unsafe_hlo_module_name_test");
+  std::string session_dir = file::JoinPath(base_dir, "run");
+  ASSERT_OK(file::RecursivelyCreateDir(session_dir, file::Defaults()));
+  absl::Cleanup delete_dir = [&base_dir] {
+    file::RecursivelyDelete(base_dir, file::Defaults()).IgnoreError();
+  };
+
+  XSpace space = CreateTestXSpace();
+  XPlane* metadata_plane = space.add_planes();
+  metadata_plane->set_name(tsl::profiler::kMetadataPlaneName);
+  tsl::profiler::XPlaneBuilder metadata_builder(metadata_plane);
+  const XStatMetadata* hlo_stat_meta = metadata_builder.GetOrCreateStatMetadata(
+      tsl::profiler::GetStatTypeStr(tsl::profiler::StatType::kHloProto));
+  xla::HloProto hlo_proto;
+  hlo_proto.mutable_hlo_module()->set_name("../escaped_module");
+  XEventMetadata* event_meta =
+      metadata_builder.GetOrCreateEventMetadata("escaped_mod");
+  XStat* stat = event_meta->add_stats();
+  stat->set_metadata_id(hlo_stat_meta->id());
+  stat->set_bytes_value(hlo_proto.SerializeAsString());
+
+  std::string xspace_path = file::JoinPath(session_dir, "test_host.xplane.pb");
+  ASSERT_OK(xprof::WriteBinaryProto(xspace_path, space));
+  absl::StatusOr<SessionSnapshot> session_snapshot =
+      SessionSnapshot::Create({xspace_path}, std::nullopt);
+  ASSERT_OK(session_snapshot);
+
+  EXPECT_THAT(
+      ConvertMultiXSpacesToToolData(*session_snapshot, "tool_names", {}),
+      IsOkAndHolds(
+          AllOf(HasSubstr("overview_page"), HasSubstr("trace_viewer@"))));
+
+  std::vector<std::string> base_children;
+  ASSERT_OK(tsl::Env::Default()->GetChildren(base_dir, &base_children));
+  EXPECT_THAT(base_children, ElementsAre("run"));
+
+  std::vector<std::string> session_children;
+  ASSERT_OK(tsl::Env::Default()->GetChildren(session_dir, &session_children));
+  EXPECT_THAT(session_children, UnorderedElementsAre("test_host.xplane.pb",
+                                                     "NO_MODULE.hlo_proto.pb"));
 }
 
 }  // namespace

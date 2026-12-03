@@ -25,7 +25,6 @@ py_library(
         "@org_xprof//plugin/xprof/standalone:tensorboard_shim",
         "@org_xprof//xprof/pywrap:_pywrap_profiler_plugin",
         "@pypi//etils",
-        "@pypi//six",
         "@pypi//werkzeug",
     ],
 )

@@ -22,7 +22,11 @@ limitations under the License.
 #include <utility>
 #include <vector>
 
+#include <gmock/gmock.h>
 #include <gtest/gtest.h>
+#include "absl/cleanup/cleanup.h"
+#include "absl/status/status.h"
+#include "absl/status/status_matchers.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
@@ -37,8 +41,11 @@ limitations under the License.
 #include "xla/tsl/profiler/utils/xplane_builder.h"
 #include "xla/tsl/profiler/utils/xplane_schema.h"
 #include "xla/tsl/profiler/utils/xplane_utils.h"
+#include "tsl/platform/path.h"
 #include "tsl/profiler/protobuf/xplane.pb.h"
+#include "xprof/convert/file_utils.h"
 #include "xprof/convert/repository.h"
+#include "xprof/convert/unified_session_snapshot.h"
 #include "plugin/xprof/protobuf/dcn_slack_analysis.pb.h"
 #include "plugin/xprof/protobuf/topology.pb.h"
 
@@ -344,6 +351,273 @@ ENTRY main {
   ASSERT_EQ(analysis.dcn_slack_summary_size(), 1);
   EXPECT_EQ(analysis.dcn_slack_summary(0).host_events_count(), 1);
   EXPECT_EQ(analysis.dcn_slack_summary(0).recv_duration_us(), 1);
+}
+
+TEST(ConvertXplaneToDcnCollectiveStats,
+     GetDcnSlackAnalysisByHostNameRejectsInvalidAndUnknownHostNames) {
+  using absl_testing::IsOk;
+  using absl_testing::StatusIs;
+
+  SessionSnapshot session_snapshot =
+      CreateSessionSnapshot(/*create_cache_file=*/true,
+                            /*has_dcn_collective_stats=*/true);
+
+  const std::vector<std::string> invalid_hostnames = {
+      "",
+      ".",
+      "..",
+      "../victim",
+      "sub/host",
+      "sub\\host",
+      "C:host",
+      std::string("host\0evil", 9),
+      "unknown_host",
+  };
+  for (const std::string& bad_host : invalid_hostnames) {
+    SCOPED_TRACE(bad_host);
+    EXPECT_THAT(GetDcnSlackAnalysisByHostName(session_snapshot, bad_host),
+                StatusIs(absl::StatusCode::kInvalidArgument));
+  }
+
+  EXPECT_THAT(
+      GetDcnSlackAnalysisByHostName(session_snapshot, kAllHostsIdentifier),
+      IsOk());
+  EXPECT_THAT(GetDcnSlackAnalysisByHostName(session_snapshot, "hostname"),
+              IsOk());
+}
+
+std::string GetIsolatedTestDir() {
+  return tsl::io::JoinPath(
+      testing::TempDir(),
+      ::testing::UnitTest::GetInstance()->current_test_info()->name());
+}
+
+void CleanupTestDir(const std::string& dir) {
+  int64_t undeleted_files = 0;
+  int64_t undeleted_dirs = 0;
+  tsl::Env::Default()
+      ->DeleteRecursively(dir, &undeleted_files, &undeleted_dirs)
+      .IgnoreError();
+}
+
+TEST(ConvertXplaneToDcnCollectiveStats,
+     GetDcnSlackAnalysisByHostNameSanitizesCorruptAndMissingHostCacheErrors) {
+  using ::absl_testing::StatusIs;
+  using ::testing::AllOf;
+  using ::testing::HasSubstr;
+  using ::testing::Not;
+
+  std::string base_dir = GetIsolatedTestDir();
+  absl::Cleanup delete_dir = [&base_dir] { CleanupTestDir(base_dir); };
+  std::string run_dir = tsl::io::JoinPath(base_dir, "run");
+  TF_ASSERT_OK(tsl::Env::Default()->RecursivelyCreateDir(run_dir));
+
+  std::string xplane_path = tsl::io::JoinPath(run_dir, "hostname.xplane.pb");
+  TF_ASSERT_OK(xprof::WriteBinaryProto(xplane_path, XSpace()));
+  TF_ASSERT_OK(xprof::WriteBinaryProto(
+      tsl::io::JoinPath(run_dir, "ALL_HOSTS.dcn_collective_stats.pb"),
+      CreateDcnSlackAnalysisProto()));
+  TF_ASSERT_OK(tsl::WriteStringToFile(
+      tsl::Env::Default(),
+      tsl::io::JoinPath(run_dir, "hostname.dcn_collective_stats.pb"),
+      "not a valid binary proto"));
+
+  TF_ASSERT_OK_AND_ASSIGN(
+      SessionSnapshot session_snapshot,
+      SessionSnapshot::Create({xplane_path}, /*xspaces=*/std::nullopt));
+
+  EXPECT_THAT(
+      GetDcnSlackAnalysisByHostName(session_snapshot, "hostname"),
+      StatusIs(absl::StatusCode::kDataLoss,
+               AllOf(HasSubstr("Failed to read DCN collective stats for host "
+                               "hostname."),
+                     Not(HasSubstr(session_snapshot.GetSessionRunDir())))));
+
+  TF_ASSERT_OK(tsl::Env::Default()->DeleteFile(
+      tsl::io::JoinPath(run_dir, "hostname.dcn_collective_stats.pb")));
+  EXPECT_THAT(
+      GetDcnSlackAnalysisByHostName(session_snapshot, "hostname"),
+      StatusIs(
+          absl::StatusCode::kNotFound,
+          AllOf(HasSubstr("DCN collective stats for host hostname not found."),
+                Not(HasSubstr(session_snapshot.GetSessionRunDir())))));
+}
+
+TEST(ConvertXplaneToDcnCollectiveStats,
+     ConvertMultiXSpaceToDcnCollectiveStatsSanitizesDirectoryAndXSpaceErrors) {
+  using ::absl_testing::StatusIs;
+  using ::testing::AllOf;
+  using ::testing::AnyOf;
+  using ::testing::HasSubstr;
+  using ::testing::Not;
+
+  std::string base_dir = GetIsolatedTestDir();
+  absl::Cleanup delete_dir = [&base_dir] { CleanupTestDir(base_dir); };
+  TF_ASSERT_OK(tsl::Env::Default()->RecursivelyCreateDir(base_dir));
+
+  // Missing run directory sanitizes NotFound (at directory listing or XSpace
+  // open depending on filesystem implementation) without exposing run_dir.
+  std::string missing_dir = tsl::io::JoinPath(base_dir, "missing_run");
+  TF_ASSERT_OK_AND_ASSIGN(
+      SessionSnapshot missing_snapshot,
+      SessionSnapshot::Create(
+          {tsl::io::JoinPath(missing_dir, "hostname.xplane.pb")},
+          /*xspaces=*/std::nullopt));
+  EXPECT_THAT(
+      ConvertMultiXSpaceToDcnCollectiveStats(missing_snapshot),
+      StatusIs(absl::StatusCode::kNotFound,
+               AllOf(AnyOf(HasSubstr("DCN collective stats directory not "
+                                     "found."),
+                           HasSubstr("XSpace file not found.")),
+                     Not(HasSubstr(missing_snapshot.GetSessionRunDir())))));
+
+  // Non-directory run path sanitizes non-NotFound errors without exposing
+  // run_dir.
+  std::string file_as_dir = tsl::io::JoinPath(base_dir, "not_a_dir");
+  TF_ASSERT_OK(
+      tsl::WriteStringToFile(tsl::Env::Default(), file_as_dir, "file"));
+  TF_ASSERT_OK_AND_ASSIGN(
+      SessionSnapshot file_dir_snapshot,
+      SessionSnapshot::Create(
+          {tsl::io::JoinPath(file_as_dir, "hostname.xplane.pb")},
+          /*xspaces=*/std::nullopt));
+  EXPECT_THAT(
+      ConvertMultiXSpaceToDcnCollectiveStats(file_dir_snapshot),
+      StatusIs(
+          AllOf(Not(absl::StatusCode::kOk), Not(absl::StatusCode::kNotFound)),
+          AllOf(AnyOf(HasSubstr("Failed to list DCN collective stats "
+                                "directory."),
+                      HasSubstr("Failed to read XSpace file.")),
+                Not(HasSubstr(file_dir_snapshot.GetSessionRunDir())))));
+
+  // Missing XSpace file in existing dir sanitizes GetXSpace NotFound.
+  std::string empty_dir = tsl::io::JoinPath(base_dir, "empty_run");
+  TF_ASSERT_OK(tsl::Env::Default()->RecursivelyCreateDir(empty_dir));
+  TF_ASSERT_OK_AND_ASSIGN(
+      SessionSnapshot missing_xspace_snapshot,
+      SessionSnapshot::Create(
+          {tsl::io::JoinPath(empty_dir, "hostname.xplane.pb")},
+          /*xspaces=*/std::nullopt));
+  EXPECT_THAT(
+      ConvertMultiXSpaceToDcnCollectiveStats(missing_xspace_snapshot),
+      StatusIs(
+          absl::StatusCode::kNotFound,
+          AllOf(HasSubstr("XSpace file not found."),
+                Not(HasSubstr(missing_xspace_snapshot.GetSessionRunDir())))));
+
+  // Corrupt XSpace file sanitizes GetXSpace kDataLoss.
+  std::string corrupt_dir = tsl::io::JoinPath(base_dir, "corrupt_xspace_run");
+  TF_ASSERT_OK(tsl::Env::Default()->RecursivelyCreateDir(corrupt_dir));
+  std::string corrupt_xplane_path =
+      tsl::io::JoinPath(corrupt_dir, "hostname.xplane.pb");
+  TF_ASSERT_OK(tsl::WriteStringToFile(tsl::Env::Default(), corrupt_xplane_path,
+                                      "not a valid xspace"));
+  TF_ASSERT_OK_AND_ASSIGN(
+      SessionSnapshot corrupt_xspace_snapshot,
+      SessionSnapshot::Create({corrupt_xplane_path}, /*xspaces=*/std::nullopt));
+  EXPECT_THAT(
+      ConvertMultiXSpaceToDcnCollectiveStats(corrupt_xspace_snapshot),
+      StatusIs(
+          absl::StatusCode::kDataLoss,
+          AllOf(HasSubstr("Failed to read XSpace file."),
+                Not(HasSubstr(corrupt_xspace_snapshot.GetSessionRunDir())))));
+}
+
+TEST(ConvertXplaneToDcnCollectiveStats,
+     ConvertMultiXSpaceToDcnCollectiveStatsSanitizesWriteErrors) {
+  using ::absl_testing::StatusIs;
+  using ::testing::AllOf;
+  using ::testing::HasSubstr;
+  using ::testing::Not;
+
+  std::string base_dir = GetIsolatedTestDir();
+  absl::Cleanup delete_dir = [&base_dir] { CleanupTestDir(base_dir); };
+  std::string run_dir = tsl::io::JoinPath(base_dir, "write_error_run");
+  TF_ASSERT_OK(tsl::Env::Default()->RecursivelyCreateDir(run_dir));
+
+  XSpace xspace;
+  XPlane* xplane =
+      tsl::profiler::FindOrAddMutablePlaneWithName(&xspace, "/host:CPU");
+  tsl::profiler::XPlaneBuilder xplane_builder(xplane);
+  xplane_builder.GetOrCreateEventMetadata("MegaScale:");
+
+  std::string xplane_path = tsl::io::JoinPath(run_dir, "hostname.xplane.pb");
+  TF_ASSERT_OK(xprof::WriteBinaryProto(xplane_path, xspace));
+
+  // Occupy the host cache path with a non-empty directory so WriteBinaryProto
+  // fails during atomic rename without exposing run_dir.
+  std::string dir_collision =
+      tsl::io::JoinPath(run_dir, "hostname.dcn_collective_stats.pb");
+  TF_ASSERT_OK(tsl::Env::Default()->RecursivelyCreateDir(dir_collision));
+  TF_ASSERT_OK(tsl::WriteStringToFile(
+      tsl::Env::Default(), tsl::io::JoinPath(dir_collision, "keep.txt"),
+      "occupied"));
+
+  TF_ASSERT_OK_AND_ASSIGN(
+      SessionSnapshot session_snapshot,
+      SessionSnapshot::Create({xplane_path}, /*xspaces=*/std::nullopt));
+  EXPECT_THAT(
+      ConvertMultiXSpaceToDcnCollectiveStats(session_snapshot),
+      StatusIs(Not(absl::StatusCode::kOk),
+               AllOf(HasSubstr("Failed to write DCN collective stats file."),
+                     Not(HasSubstr(session_snapshot.GetSessionRunDir())))));
+}
+
+TEST(ConvertXplaneToDcnCollectiveStats,
+     HasDcnCollectiveStatsInMultiXSpaceSanitizesFilesystemErrors) {
+  using ::absl_testing::StatusIs;
+  using ::testing::AllOf;
+  using ::testing::AnyOf;
+  using ::testing::HasSubstr;
+  using ::testing::Not;
+
+  std::string base_dir = GetIsolatedTestDir();
+  absl::Cleanup delete_dir = [&base_dir] { CleanupTestDir(base_dir); };
+  TF_ASSERT_OK(tsl::Env::Default()->RecursivelyCreateDir(base_dir));
+
+  std::string missing_dir = tsl::io::JoinPath(base_dir, "missing_run");
+  TF_ASSERT_OK_AND_ASSIGN(
+      SessionSnapshot missing_snapshot,
+      SessionSnapshot::Create(
+          {tsl::io::JoinPath(missing_dir, "hostname.xplane.pb")},
+          /*xspaces=*/std::nullopt));
+  EXPECT_THAT(
+      HasDcnCollectiveStatsInMultiXSpace(missing_snapshot),
+      StatusIs(absl::StatusCode::kNotFound,
+               AllOf(AnyOf(HasSubstr("DCN collective stats directory not "
+                                     "found."),
+                           HasSubstr("XSpace file not found.")),
+                     Not(HasSubstr(missing_snapshot.GetSessionRunDir())))));
+
+  std::string empty_dir = tsl::io::JoinPath(base_dir, "empty_run");
+  TF_ASSERT_OK(tsl::Env::Default()->RecursivelyCreateDir(empty_dir));
+  TF_ASSERT_OK_AND_ASSIGN(
+      SessionSnapshot missing_xspace_snapshot,
+      SessionSnapshot::Create(
+          {tsl::io::JoinPath(empty_dir, "hostname.xplane.pb")},
+          /*xspaces=*/std::nullopt));
+  EXPECT_THAT(
+      HasDcnCollectiveStatsInMultiXSpace(missing_xspace_snapshot),
+      StatusIs(
+          absl::StatusCode::kNotFound,
+          AllOf(HasSubstr("XSpace file not found."),
+                Not(HasSubstr(missing_xspace_snapshot.GetSessionRunDir())))));
+
+  std::string corrupt_dir = tsl::io::JoinPath(base_dir, "corrupt_xspace_run");
+  TF_ASSERT_OK(tsl::Env::Default()->RecursivelyCreateDir(corrupt_dir));
+  std::string corrupt_xplane_path =
+      tsl::io::JoinPath(corrupt_dir, "hostname.xplane.pb");
+  TF_ASSERT_OK(tsl::WriteStringToFile(tsl::Env::Default(), corrupt_xplane_path,
+                                      "not a valid xspace"));
+  TF_ASSERT_OK_AND_ASSIGN(
+      SessionSnapshot corrupt_xspace_snapshot,
+      SessionSnapshot::Create({corrupt_xplane_path}, /*xspaces=*/std::nullopt));
+  EXPECT_THAT(
+      HasDcnCollectiveStatsInMultiXSpace(corrupt_xspace_snapshot),
+      StatusIs(
+          absl::StatusCode::kDataLoss,
+          AllOf(HasSubstr("Failed to read XSpace file."),
+                Not(HasSubstr(corrupt_xspace_snapshot.GetSessionRunDir())))));
 }
 
 }  // namespace

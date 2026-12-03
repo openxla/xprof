@@ -19,8 +19,10 @@ limitations under the License.
 #include <string>
 #include <vector>
 
+#include "absl/log/log.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
+#include "absl/strings/escaping.h"
 #include "absl/strings/match.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
@@ -47,6 +49,30 @@ using tsl::profiler::ProfilerJoinPath;
 constexpr char kNoModuleIdentifier[] = "NO_MODULE";
 constexpr char kHloProtoSuffix[] = ".hlo_proto.pb";
 
+absl::Status WriteHloProtoFile(const SessionSnapshot& session_snapshot,
+                               absl::string_view module_name,
+                               const xla::HloProto& hlo_proto) {
+  std::string file_name =
+      ProfilerJoinPath(session_snapshot.GetSessionRunDir(),
+                       absl::StrCat(module_name, kHloProtoSuffix));
+  return xprof::SanitizeFilesystemStatus(
+      xprof::WriteBinaryProto(file_name, hlo_proto),
+      "Failed to write HLO proto file.");
+}
+
+absl::StatusOr<std::vector<std::string>> GetHloProtoDirFiles(
+    const SessionSnapshot& session_snapshot) {
+  std::vector<std::string> files;
+  absl::Status status = tsl::Env::Default()->GetChildren(
+      std::string(session_snapshot.GetSessionRunDir()), &files);
+  if (!status.ok()) {
+    return xprof::SanitizeFilesystemStatus(
+        status, "HLO proto directory not found.",
+        "Failed to list HLO proto directory.");
+  }
+  return files;
+}
+
 // Extracts and deduplicates the HLO protos from all the XSpaces.
 // Stores the HLO protos as files in the same directory as the xspace files.
 absl::StatusOr<bool> GetHloProtoFromMultiXSpaceAndSaveToFile(
@@ -55,35 +81,44 @@ absl::StatusOr<bool> GetHloProtoFromMultiXSpaceAndSaveToFile(
   HloProtoMap hlo_proto_map;
   for (int i = 0; i < session_snapshot.XSpaceSize(); i++) {
     google::protobuf::Arena arena;
-    TF_ASSIGN_OR_RETURN(XSpace* xspace, session_snapshot.GetXSpace(i, &arena));
+    TF_ASSIGN_OR_RETURN(XSpace * xspace,
+                        GetSanitizedXSpace(session_snapshot, i, &arena));
     hlo_proto_map.AddHloProtosFromXSpace(*xspace);
   }
 
   std::vector<absl::string_view> module_list = hlo_proto_map.GetModuleList();
-  // Write an empty identifier if there is no HLO module.
-  if (module_list.empty()) {
-    std::string file_name =
-        ProfilerJoinPath(session_snapshot.GetSessionRunDir(),
-                         absl::StrCat(kNoModuleIdentifier, kHloProtoSuffix));
+  // Skip unsafe module names so untrusted XSpace metadata cannot write outside
+  // the session run directory, while preserving valid sibling HLO modules and
+  // non-HLO tools.
+  std::vector<absl::string_view> safe_module_list;
+  safe_module_list.reserve(module_list.size());
+  for (const absl::string_view module_name : module_list) {
+    if (!xprof::IsSafeFilenameComponent(module_name)) {
+      LOG(WARNING) << "Skipping unsafe HLO module name during export: "
+                   << absl::CEscape(module_name);
+      continue;
+    }
+    safe_module_list.push_back(module_name);
+  }
+
+  // Write an empty identifier if there is no valid HLO module.
+  if (safe_module_list.empty()) {
     xla::HloProto empty_hlo;
     TF_RETURN_IF_ERROR(
-        xprof::WriteBinaryProto(file_name, empty_hlo));
+        WriteHloProtoFile(session_snapshot, kNoModuleIdentifier, empty_hlo));
     // The profile does not have HLO proto.
     return false;
   }
 
   // Save HLO protos to session run directory.
-  for (const absl::string_view module_name : module_list) {
-    absl::StatusOr<const xla::HloProto*> hlo_proto_or =
+  for (const absl::string_view module_name : safe_module_list) {
+    absl::StatusOr<const xla::HloProto*> hlo_proto =
         hlo_proto_map.GetHloProtoByModuleName(module_name);
-    if (!hlo_proto_or.ok()) {
-      return absl::InternalError(hlo_proto_or.status().message());
+    if (!hlo_proto.ok()) {
+      return absl::InternalError(hlo_proto.status().message());
     }
-    std::string file_name =
-        ProfilerJoinPath(session_snapshot.GetSessionRunDir(),
-                         absl::StrCat(module_name, kHloProtoSuffix));
-    TF_RETURN_IF_ERROR(xprof::WriteBinaryProto(
-        file_name, *hlo_proto_or.value()));
+    TF_RETURN_IF_ERROR(
+        WriteHloProtoFile(session_snapshot, module_name, **hlo_proto));
   }
 
   // The profile has HLO proto.
@@ -94,19 +129,30 @@ absl::StatusOr<bool> GetHloProtoFromMultiXSpaceAndSaveToFile(
 
 absl::StatusOr<xla::HloProto> GetHloProtoByModuleName(
     const SessionSnapshot& session_snapshot, absl::string_view module_name) {
+  if (!xprof::IsSafeFilenameComponent(module_name)) {
+    return absl::InvalidArgumentError("Invalid HLO module name.");
+  }
   std::string file_name =
       ProfilerJoinPath(session_snapshot.GetSessionRunDir(),
                        absl::StrCat(module_name, kHloProtoSuffix));
   xla::HloProto hlo_proto;
-  TF_RETURN_IF_ERROR(xprof::ReadBinaryProto(file_name, &hlo_proto));
+  absl::Status status = xprof::ReadBinaryProto(file_name, &hlo_proto);
+  if (!status.ok()) {
+    // Keep the `.hlo_proto.pb` suffix only on NotFound so CLI callers can
+    // classify missing HLO protos without misclassifying read/parse failures.
+    return xprof::SanitizeFilesystemStatus(
+        status,
+        absl::StrCat("HLO proto file ", module_name, kHloProtoSuffix,
+                     " not found."),
+        absl::StrCat("Failed to read HLO proto for module ", module_name, "."));
+  }
   return hlo_proto;
 }
 
 absl::StatusOr<xla::HloProto> GetHloProtoByNodeName(
     const SessionSnapshot& session_snapshot, absl::string_view node_name) {
-  std::vector<std::string> files;
-  TF_RETURN_IF_ERROR(tsl::Env::Default()->GetChildren(
-      std::string(session_snapshot.GetSessionRunDir()), &files));
+  TF_ASSIGN_OR_RETURN(std::vector<std::string> files,
+                      GetHloProtoDirFiles(session_snapshot));
 
   for (absl::string_view module_name : files) {
     if (!absl::ConsumeSuffix(&module_name, kHloProtoSuffix)) {
@@ -127,16 +173,14 @@ absl::StatusOr<xla::HloProto> GetHloProtoByNodeName(
       }
     }
   }
-  return absl::NotFoundError(
-      absl::StrCat("HLO proto file containing node name ", node_name,
-                   " not found in ", session_snapshot.GetSessionRunDir()));
+  return absl::NotFoundError(absl::StrCat(
+      "HLO proto file containing node name ", node_name, " not found."));
 }
 
 absl::StatusOr<xla::HloProto> GetHloProtoByProgramId(
     const SessionSnapshot& session_snapshot, absl::string_view program_id_str) {
-  std::vector<std::string> files;
-  TF_RETURN_IF_ERROR(tsl::Env::Default()->GetChildren(
-      std::string(session_snapshot.GetSessionRunDir()), &files));
+  TF_ASSIGN_OR_RETURN(std::vector<std::string> files,
+                      GetHloProtoDirFiles(session_snapshot));
 
   std::string target_module_name = "";
 
@@ -157,7 +201,7 @@ absl::StatusOr<xla::HloProto> GetHloProtoByProgramId(
   if (target_module_name.empty()) {
     return absl::NotFoundError(
         absl::StrCat("HLO proto file containing program ID ", program_id_str,
-                     " not found in ", session_snapshot.GetSessionRunDir()));
+                     " not found."));
   }
 
   return GetHloProtoByModuleName(session_snapshot, target_module_name);
@@ -185,9 +229,8 @@ absl::StatusOr<bool> ConvertMultiXSpaceToHloProto(
   // Gets all the files in session run directory.
   // TODO(profiler): Move this glob to SessionSnapshot and build a map from file
   // type to file paths.
-  std::vector<std::string> results;
-  TF_RETURN_IF_ERROR(tsl::Env::Default()->GetChildren(
-      std::string(session_snapshot.GetSessionRunDir()), &results));
+  TF_ASSIGN_OR_RETURN(std::vector<std::string> results,
+                      GetHloProtoDirFiles(session_snapshot));
 
   // If the profiler finds a filename with hlo proto suffix, this means HLO
   // proto was already generated previously.

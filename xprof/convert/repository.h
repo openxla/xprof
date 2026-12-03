@@ -23,6 +23,7 @@ limitations under the License.
 #include <utility>
 #include <vector>
 
+#include "absl/base/attributes.h"
 #include "absl/base/nullability.h"
 #include "absl/container/flat_hash_map.h"
 #include "absl/status/status.h"
@@ -166,6 +167,17 @@ class SessionSnapshot : public xprof::XprofSessionSnapshot {
   // of using pre-loaded XSpaces.
   mutable std::optional<std::vector<std::unique_ptr<XSpace>>> xspaces_;
 };
+
+// Loads the `index`-th XSpace from `session_snapshot` into `arena` and
+// sanitizes all non-OK statuses after logging the underlying details
+// server-side so callers do not receive raw paths. The returned `XSpace` is
+// owned by `arena` when loaded from storage, or by `session_snapshot` when
+// preloaded.
+absl::StatusOr<XSpace* absl_nonnull> GetSanitizedXSpace(
+    const xprof::XprofSessionSnapshot& session_snapshot
+        ABSL_ATTRIBUTE_LIFETIME_BOUND,
+    size_t index,
+    google::protobuf::Arena* absl_nonnull arena ABSL_ATTRIBUTE_LIFETIME_BOUND);
 
 // Returns the path of the host data file for a given data type and host.
 inline absl::StatusOr<std::string> GetHostDataFilePath(

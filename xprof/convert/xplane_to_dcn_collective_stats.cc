@@ -19,18 +19,22 @@ limitations under the License.
 #include <utility>
 
 #include "absl/algorithm/container.h"
+#include "absl/status/status.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/match.h"
+#include "absl/strings/str_cat.h"
+#include "absl/strings/string_view.h"
 #include "google/protobuf/arena.h"
 #include "xla/tsl/platform/errors.h"
 #include "xla/tsl/platform/statusor.h"
-#include "xla/tsl/platform/types.h"
 #include "xla/tsl/profiler/utils/xplane_schema.h"
 #include "xla/tsl/profiler/utils/xplane_utils.h"
 #include "xla/tsl/profiler/utils/xplane_visitor.h"
 #include "tsl/profiler/protobuf/xplane.pb.h"
 #include "xprof/convert/dcn_slack_analysis_combiner.h"
+#include "xprof/convert/file_utils.h"
 #include "xprof/convert/repository.h"
+#include "xprof/convert/unified_session_snapshot.h"
 #include "xprof/convert/xspace_to_dcn_slack_analysis.h"
 #include "plugin/xprof/protobuf/dcn_slack_analysis.pb.h"
 #include "plugin/xprof/protobuf/topology.pb.h"
@@ -40,21 +44,41 @@ namespace profiler {
 
 namespace {
 
+absl::StatusOr<std::pair<bool, std::string>> HasDcnCollectiveStatsCacheFile(
+    const SessionSnapshot& session_snapshot) {
+  absl::StatusOr<std::pair<bool, std::string>> has_cache_file =
+      session_snapshot.HasCacheFile(StoredDataType::DCN_COLLECTIVE_STATS);
+  if (!has_cache_file.ok()) {
+    return xprof::SanitizeFilesystemStatus(
+        has_cache_file.status(), "DCN collective stats directory not found.",
+        "Failed to list DCN collective stats directory.");
+  }
+  return has_cache_file;
+}
+
+absl::Status WriteDcnCollectiveStatsProto(
+    const SessionSnapshot& session_snapshot, absl::string_view hostname,
+    const DcnSlackAnalysis& dcn_slack_analysis) {
+  return xprof::SanitizeFilesystemStatus(
+      WriteBinaryProto(session_snapshot, StoredDataType::DCN_COLLECTIVE_STATS,
+                       hostname, dcn_slack_analysis),
+      "Failed to write DCN collective stats file.");
+}
+
 absl::StatusOr<bool> GetDcnCollectiveStatsFromMultiXSpaceAndSaveToFile(
     const SessionSnapshot& session_snapshot) {
   DcnSlackAnalysisCombiner combiner;
   for (int idx = 0; idx < session_snapshot.XSpaceSize(); idx++) {
     std::string hostname = session_snapshot.GetHostname(idx);
     google::protobuf::Arena arena;
-    TF_ASSIGN_OR_RETURN(XSpace* xspace,
-                        session_snapshot.GetXSpace(idx, &arena));
+    TF_ASSIGN_OR_RETURN(XSpace * xspace,
+                        GetSanitizedXSpace(session_snapshot, idx, &arena));
 
     // The profile does not have dcn collective stats.
     if (!HasDcnCollectiveStatsInXSpace(*xspace)) {
       DcnSlackAnalysis dcnSlackAnalysis;
-      TF_RETURN_IF_ERROR(WriteBinaryProto(session_snapshot,
-                                          StoredDataType::DCN_COLLECTIVE_STATS,
-                                          kNoHostIdentifier, dcnSlackAnalysis));
+      TF_RETURN_IF_ERROR(WriteDcnCollectiveStatsProto(
+          session_snapshot, kNoHostIdentifier, dcnSlackAnalysis));
       return false;
     }
 
@@ -83,17 +107,15 @@ absl::StatusOr<bool> GetDcnCollectiveStatsFromMultiXSpaceAndSaveToFile(
     DcnSlackAnalysis dcnSlackAnalysis =
         ConvertXSpaceToDcnSlackAnalysis(*xspace, dcn_host_plane, topology_ptr);
 
-    TF_RETURN_IF_ERROR(WriteBinaryProto(session_snapshot,
-                                        StoredDataType::DCN_COLLECTIVE_STATS,
-                                        hostname, dcnSlackAnalysis));
+    TF_RETURN_IF_ERROR(WriteDcnCollectiveStatsProto(session_snapshot, hostname,
+                                                    dcnSlackAnalysis));
 
     combiner.Combine(dcnSlackAnalysis);
   }
 
   DcnSlackAnalysis dcnSlackAnalysis = combiner.Finalize();
-  TF_RETURN_IF_ERROR(WriteBinaryProto(session_snapshot,
-                                      StoredDataType::DCN_COLLECTIVE_STATS,
-                                      kAllHostsIdentifier, dcnSlackAnalysis));
+  TF_RETURN_IF_ERROR(WriteDcnCollectiveStatsProto(
+      session_snapshot, kAllHostsIdentifier, dcnSlackAnalysis));
 
   // The profile has dcn collective stats.
   return true;
@@ -125,16 +147,16 @@ bool HasDcnCollectiveStatsInXSpace(const XSpace& xspace) {
 absl::StatusOr<bool> HasDcnCollectiveStatsInMultiXSpace(
     const SessionSnapshot& session_snapshot) {
   std::pair<bool, std::string> hasCacheFile;
-  TF_ASSIGN_OR_RETURN(hasCacheFile, session_snapshot.HasCacheFile(
-                                        StoredDataType::DCN_COLLECTIVE_STATS));
+  TF_ASSIGN_OR_RETURN(hasCacheFile,
+                      HasDcnCollectiveStatsCacheFile(session_snapshot));
 
   // Cache file not present, check if trace contains dcn collective stats.
   if (!hasCacheFile.first) {
     for (int idx = 0; idx < session_snapshot.XSpaceSize(); idx++) {
       [[maybe_unused]] std::string hostname = session_snapshot.GetHostname(idx);
       google::protobuf::Arena arena;
-      TF_ASSIGN_OR_RETURN(XSpace* xspace,
-                          session_snapshot.GetXSpace(idx, &arena));
+      TF_ASSIGN_OR_RETURN(XSpace * xspace,
+                          GetSanitizedXSpace(session_snapshot, idx, &arena));
 
       if (HasDcnCollectiveStatsInXSpace(*xspace)) {
         return true;
@@ -157,8 +179,8 @@ absl::StatusOr<bool> HasDcnCollectiveStatsInMultiXSpace(
 absl::StatusOr<bool> ConvertMultiXSpaceToDcnCollectiveStats(
     const SessionSnapshot& session_snapshot) {
   std::pair<bool, std::string> hasCacheFile;
-  TF_ASSIGN_OR_RETURN(hasCacheFile, session_snapshot.HasCacheFile(
-                                        StoredDataType::DCN_COLLECTIVE_STATS));
+  TF_ASSIGN_OR_RETURN(hasCacheFile,
+                      HasDcnCollectiveStatsCacheFile(session_snapshot));
 
   // Cache file not present, generate dcn collective stats.
   if (!hasCacheFile.first) {
@@ -178,17 +200,30 @@ absl::StatusOr<bool> ConvertMultiXSpaceToDcnCollectiveStats(
 
 absl::StatusOr<DcnSlackAnalysis> GetDcnSlackAnalysisByHostName(
     const SessionSnapshot& session_snapshot, const std::string hostname) {
-  TF_ASSIGN_OR_RETURN(bool hasDcnCollectiveStats,
+  if (!xprof::IsSafeFilenameComponent(hostname) ||
+      (hostname != kAllHostsIdentifier &&
+       !session_snapshot.HasHost(hostname))) {
+    return absl::InvalidArgumentError("Invalid hostname.");
+  }
+  TF_ASSIGN_OR_RETURN(bool has_dcn_collective_stats,
                       ConvertMultiXSpaceToDcnCollectiveStats(session_snapshot));
 
-  DcnSlackAnalysis dcnSlackAnalysis;
-  if (hasDcnCollectiveStats) {
-    TF_RETURN_IF_ERROR(ReadBinaryProto(session_snapshot,
-                                       StoredDataType::DCN_COLLECTIVE_STATS,
-                                       hostname, &dcnSlackAnalysis));
+  DcnSlackAnalysis dcn_slack_analysis;
+  if (has_dcn_collective_stats) {
+    absl::Status status =
+        ReadBinaryProto(session_snapshot, StoredDataType::DCN_COLLECTIVE_STATS,
+                        hostname, &dcn_slack_analysis);
+    if (!status.ok()) {
+      return xprof::SanitizeFilesystemStatus(
+          status,
+          absl::StrCat("DCN collective stats for host ", hostname,
+                       " not found."),
+          absl::StrCat("Failed to read DCN collective stats for host ",
+                       hostname, "."));
+    }
   }
 
-  return dcnSlackAnalysis;
+  return dcn_slack_analysis;
 }
 
 }  // namespace profiler

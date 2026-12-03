@@ -28,6 +28,7 @@ import gzip
 import inspect
 import json
 import logging
+import ntpath
 import os
 import shutil
 import tempfile
@@ -1305,6 +1306,7 @@ class ProfilePluginTest(absltest.TestCase):
     iterator.__iter__.return_value = iter(blobs)
     iterator.prefixes = set()
     mock_client.list_blobs.return_value = iterator
+    self.plugin.logdir = 'gs://bucket'
     self.plugin._run_to_profile_run_dir['gcs_run'] = 'gs://bucket/run1'
 
     hosts = self.plugin.host_impl('gcs_run', 'trace_viewer@')
@@ -1324,6 +1326,7 @@ class ProfilePluginTest(absltest.TestCase):
     iterator.__iter__.return_value = iter(blobs)
     iterator.prefixes = set()
     mock_client.list_blobs.return_value = iterator
+    self.plugin.logdir = 'gs://bucket'
     self.plugin._run_to_profile_run_dir['gcs_run'] = 'gs://bucket/run1'
     with mock.patch.object(
         convert, 'xspace_to_tool_names', return_value={'overview_page'}
@@ -2429,6 +2432,22 @@ class GenerateCacheImplTest(parameterized.TestCase):
     self.assertEqual(response.status_code, 400)
     self.assertIn(b'No valid XPlane tools', _get_response_data(response))
 
+  def test_generate_cache_maps_run_not_found_to_404(self):
+    session_path = self.create_tempdir().full_path
+    epath.Path(session_path, 'host1.xplane.pb').touch()
+    self.mock_run_tools_imp.side_effect = profile_plugin.RunNotFoundError(
+        'Run not found'
+    )
+    request = wrappers.Request.from_values(
+        method='POST', query_string=f'session_path={session_path}'
+    )
+
+    response = self.plugin._generate_cache_impl(request)
+
+    self.assertEqual(response.status_code, 404)
+    self.assertEqual(_get_response_data(response), b'Run not found')
+    self.mock_submit.assert_not_called()
+
   def test_generate_cache_fails_on_thread_pool_error(self):
     session_path = self.create_tempdir().full_path
     epath.Path(session_path, 'host1.xplane.pb').touch()
@@ -2881,6 +2900,1099 @@ class CaptureRouteAndToolNormalizationTest(absltest.TestCase):
     pc_req.args['show_zeros'] = '0'
     plugin.data_impl(pc_req)
     self.assertIs(mock_xspace.call_args.args[2]['show_zeros'], False)
+
+
+class _FakeFs:
+  """Minimal fsspec-like filesystem fake for generate_runs() tests."""
+
+  def __init__(self, glob_paths):
+    self._glob_paths = tuple(glob_paths)
+    self.glob_patterns = []
+
+  def glob(self, pattern):
+    self.glob_patterns.append(pattern)
+    return list(self._glob_paths)
+
+  def isdir(self, path):
+    del path
+    return True
+
+
+class RunAndModulePathValidationTest(parameterized.TestCase):
+
+  def _patch_remote_gcs_fs(
+      self, gcs_logdir, relative_plugin_dirs, existing_paths, list_assets_fn
+  ):
+    logdir_path = epath.Path(gcs_logdir)
+    glob_prefix = str(logdir_path)
+    if '://' in glob_prefix:
+      glob_prefix = glob_prefix.split('://', 1)[1]
+    existing_epaths = {epath.Path(path) for path in existing_paths}
+    fake_fs = _FakeFs(
+        [f'{glob_prefix}/{rel_dir}' for rel_dir in relative_plugin_dirs]
+    )
+    self.enter_context(
+        mock.patch.object(
+            type(logdir_path),
+            'is_dir',
+            autospec=True,
+            side_effect=lambda path: path in existing_epaths,
+        )
+    )
+    self.enter_context(
+        mock.patch.object(
+            profile_plugin.etils.epath.backend.fsspec_backend,
+            'fs',
+            autospec=True,
+            return_value=fake_fs,
+        )
+    )
+    self.enter_context(
+        mock.patch.object(
+            profile_plugin.plugin_asset_util,
+            'ListAssets',
+            autospec=True,
+            side_effect=list_assets_fn,
+        )
+    )
+    return fake_fs
+
+  def _create_all_route_clients(self, plugin):
+    return (
+        (
+            'run_tools',
+            werkzeug_test.Client(plugin.run_tools_route, wrappers.Response),
+            {},
+        ),
+        (
+            'hosts',
+            werkzeug_test.Client(plugin.hosts_route, wrappers.Response),
+            {'tag': 'overview_page'},
+        ),
+        (
+            'module_list',
+            werkzeug_test.Client(
+                plugin.hlo_module_list_route, wrappers.Response
+            ),
+            {},
+        ),
+        (
+            'data',
+            werkzeug_test.Client(plugin.data_route, wrappers.Response),
+            {'tag': 'overview_page'},
+        ),
+        (
+            'data_csv',
+            werkzeug_test.Client(plugin.data_csv_route, wrappers.Response),
+            {'tag': 'overview_page'},
+        ),
+    )
+
+  def _write_xplane(self, directory, filename='host0.xplane.pb'):
+    os.makedirs(directory, exist_ok=True)
+    with open(os.path.join(directory, filename), 'wb') as f:
+      f.write(b'xplane')
+
+  def test_run_dir_rejects_invalid_run_parameters(self):
+    base_dir = self.create_tempdir().full_path
+    logdir = os.path.join(base_dir, 'logs')
+    outside = os.path.join(base_dir, 'outside')
+    outside_run = os.path.join(base_dir, 'plugins', 'profile', 'outside_run')
+    os.makedirs(logdir)
+    self._write_xplane(os.path.join(outside, 'plugins', 'profile', 'r1'))
+    self._write_xplane(outside_run)
+
+    plugin = utils.create_profile_plugin(logdir)
+    invalid_runs = (
+        '..',
+        '.',
+        '../outside_run',
+        'a/../b',
+        '/etc/probe',
+        '//etc/probe',
+        f'{outside}/r1',
+        'a\\b',
+        'run\x00evil',
+        'gs://bucket/r1',
+        'file:///etc',
+        'C:',
+        'C:evil',
+        'C:/evil',
+        'a//b',
+    )
+
+    for bad_run in invalid_runs:
+      with self.subTest(bad_run=bad_run):
+        with self.assertRaisesRegex(
+            profile_plugin.InvalidParameterError, 'Invalid "run" parameter'
+        ):
+          plugin._run_dir(bad_run)
+        self._assert_all_routes_return_status(
+            plugin,
+            {'run': bad_run},
+            400,
+            expected_body_substr=b'Invalid "run" parameter',
+        )
+
+    for external_dir in (
+        os.path.join(outside, 'plugins', 'profile', 'r1'),
+        outside_run,
+    ):
+      self.assertFalse(
+          os.path.exists(
+              os.path.join(external_dir, profile_plugin.CACHE_VERSION_FILE)
+          )
+      )
+      self.assertFalse(
+          os.path.exists(
+              os.path.join(
+                  external_dir, profile_plugin.ToolsCache.CACHE_FILE_NAME
+              )
+          )
+      )
+
+  def _setup_symlink_escape_fixture(self):
+    base_dir = self.create_tempdir().full_path
+    logdir = os.path.join(base_dir, 'logs')
+    outside = os.path.join(base_dir, 'outside')
+    outside_run_dir = os.path.join(outside, 'secret_run')
+    outside_tb_dir = os.path.join(outside, 'secret_tb')
+    self._write_xplane(outside_run_dir)
+    self._write_xplane(os.path.join(outside_tb_dir, 'plugins', 'profile', 'r1'))
+
+    plugin_dir = os.path.join(logdir, 'plugins', 'profile')
+    valid_run_dir = os.path.join(plugin_dir, 'valid_run')
+    os.makedirs(valid_run_dir)
+    os.symlink(
+        os.path.join(outside_run_dir, 'host0.xplane.pb'),
+        os.path.join(valid_run_dir, 'host0.xplane.pb'),
+    )
+    os.symlink(outside_run_dir, os.path.join(plugin_dir, 'symlink_run'))
+    os.symlink(
+        os.path.join(outside, 'missing_run'),
+        os.path.join(plugin_dir, 'dangling_run'),
+    )
+    os.symlink(outside_tb_dir, os.path.join(logdir, 'tb_sub'))
+    return logdir, valid_run_dir, outside_run_dir
+
+  def _assert_all_routes_return_status(
+      self,
+      plugin,
+      query_params,
+      expected_status,
+      *,
+      expected_body=None,
+      expected_body_substr=None,
+      forbidden_body_substr=None,
+  ):
+    for route_name, client, extra_query in self._create_all_route_clients(
+        plugin
+    ):
+      with self.subTest(route=route_name):
+        resp = client.get('/', query_string={**query_params, **extra_query})
+        self.assertEqual(resp.status_code, expected_status)
+        body = _get_response_data(resp)
+        if expected_body is not None:
+          self.assertEqual(body, expected_body)
+        if expected_body_substr is not None:
+          self.assertIn(expected_body_substr, body)
+        if forbidden_body_substr is not None:
+          self.assertNotIn(forbidden_body_substr, body)
+
+  def test_generate_runs_skips_symlink_escapes_and_allows_symlinked_files(self):
+    logdir, _, _ = self._setup_symlink_escape_fixture()
+    plugin = utils.create_profile_plugin(logdir)
+
+    self.assertEqual(list(plugin.generate_runs()), ['valid_run'])
+
+    hosts_client = werkzeug_test.Client(plugin.hosts_route, wrappers.Response)
+    valid_resp = hosts_client.get(
+        '/', query_string={'run': 'valid_run', 'tag': 'overview_page'}
+    )
+    self.assertEqual(valid_resp.status_code, 200)
+    self.assertEqual(
+        json.loads(_get_response_data(valid_resp)), [{'hostname': 'host0'}]
+    )
+
+  @parameterized.named_parameters(
+      ('symlink_run', 'symlink_run'),
+      ('dangling_run', 'dangling_run'),
+      ('symlink_tb_subdir', 'tb_sub/r1'),
+  )
+  def test_run_dir_rejects_symlink_escapes(self, escaped_run):
+    logdir, _, _ = self._setup_symlink_escape_fixture()
+    plugin = utils.create_profile_plugin(logdir)
+
+    with self.assertRaisesRegex(
+        profile_plugin.InvalidParameterError, 'Invalid "run" parameter'
+    ):
+      plugin._run_dir(escaped_run)
+    self._assert_all_routes_return_status(
+        plugin,
+        {'run': escaped_run},
+        400,
+        expected_body_substr=b'Invalid "run" parameter',
+    )
+
+  def test_run_dir_rejects_symlinked_plugin_directory(self):
+    base_dir = self.create_tempdir().full_path
+    outside_profile_dir = os.path.join(base_dir, 'outside', 'secret_profile')
+    self._write_xplane(os.path.join(outside_profile_dir, 'r1'))
+    logdir = os.path.join(base_dir, 'logs_symlink_profile')
+    os.makedirs(os.path.join(logdir, 'plugins'))
+    os.symlink(outside_profile_dir, os.path.join(logdir, 'plugins', 'profile'))
+
+    plugin = utils.create_profile_plugin(logdir)
+    self.assertEmpty(list(plugin.generate_runs()))
+    with self.assertRaisesRegex(
+        profile_plugin.InvalidParameterError, 'Invalid "run" parameter'
+    ):
+      plugin._run_dir('r1')
+    self._assert_all_routes_return_status(
+        plugin,
+        {'run': 'r1'},
+        400,
+        expected_body_substr=b'Invalid "run" parameter',
+    )
+
+  def test_run_dir_rejects_post_cache_symlink_swap(self):
+    logdir, valid_run_dir, outside_run_dir = (
+        self._setup_symlink_escape_fixture()
+    )
+    plugin = utils.create_profile_plugin(logdir)
+
+    self.assertEqual(list(plugin.generate_runs()), ['valid_run'])
+    self.assertIn('valid_run', plugin._run_to_profile_run_dir)
+
+    shutil.rmtree(valid_run_dir)
+    os.symlink(outside_run_dir, valid_run_dir)
+    with self.assertRaisesRegex(
+        profile_plugin.InvalidParameterError, 'Invalid "run" parameter'
+    ):
+      plugin._run_dir('valid_run')
+    self._assert_all_routes_return_status(
+        plugin,
+        {'run': 'valid_run'},
+        400,
+        expected_body_substr=b'Invalid "run" parameter',
+    )
+
+  @parameterized.named_parameters(
+      ('gcs_uri', 'gs://other-bucket/r1'),
+      ('file_localhost', 'file://localhost/etc'),
+      ('file_outside_local', 'file:///tmp/other'),
+  )
+  def test_run_dir_rejects_cached_uri_under_local_logdir(self, cached_uri):
+    logdir = self.create_tempdir().full_path
+    plugin = utils.create_profile_plugin(logdir)
+    plugin._run_to_profile_run_dir['cached_run'] = cached_uri
+
+    with self.assertRaisesRegex(
+        profile_plugin.InvalidParameterError, 'Invalid "run" parameter'
+    ):
+      plugin._run_dir('cached_run')
+
+  @parameterized.named_parameters(
+      ('file_uri', 'file:///tmp/other'),
+      ('file_localhost', 'file://localhost/etc'),
+      ('local_path', '/tmp/other'),
+  )
+  def test_run_dir_rejects_unsafe_cached_entries_without_logdir(
+      self, cached_path
+  ):
+    plugin = utils.create_profile_plugin(
+        '', plugin_event_multiplexer.EventMultiplexer()
+    )
+    plugin._run_to_profile_run_dir['cached_run'] = cached_path
+
+    with self.assertRaisesRegex(
+        profile_plugin.InvalidParameterError, 'Invalid "run" parameter'
+    ):
+      plugin._run_dir('cached_run')
+
+  def test_run_dir_allows_cached_remote_uri_without_logdir(self):
+    plugin = utils.create_profile_plugin(
+        '', plugin_event_multiplexer.EventMultiplexer()
+    )
+    plugin._run_to_profile_run_dir['gcs_run'] = 'gs://bucket/run1'
+    self.assertEqual(plugin._run_dir('gcs_run'), 'gs://bucket/run1')
+
+  def test_file_uri_logdir_normalizes_and_enforces_symlink_containment(self):
+    logdir, valid_run_dir, _ = self._setup_symlink_escape_fixture()
+    plugin = utils.create_profile_plugin(
+        f'file://{logdir}', plugin_event_multiplexer.EventMultiplexer()
+    )
+
+    self.assertEqual(list(plugin.generate_runs()), ['valid_run'])
+    self.assertEqual(plugin._run_dir('valid_run'), valid_run_dir)
+
+    plugin._run_to_profile_run_dir.clear()
+    self.assertEqual(plugin._run_dir('valid_run'), valid_run_dir)
+    with self.assertRaisesRegex(
+        profile_plugin.InvalidParameterError, 'Invalid "run" parameter'
+    ):
+      plugin._run_dir('symlink_run')
+    self._assert_all_routes_return_status(
+        plugin,
+        {'run': 'symlink_run'},
+        400,
+        expected_body_substr=b'Invalid "run" parameter',
+    )
+
+  @parameterized.named_parameters(
+      ('remote_host', 'file://evilhost/path'),
+      ('localhost_host', 'file://localhost/tmp/logs'),
+      ('unc_authority', 'file:////server/share'),
+      ('backslash', 'file:///tmp/logs\\bad'),
+      ('nul_byte', 'file:///tmp/logs\x00bad'),
+  )
+  def test_invalid_file_uri_logdir_rejected(self, bad_logdir):
+    plugin = utils.create_profile_plugin(
+        bad_logdir, plugin_event_multiplexer.EventMultiplexer()
+    )
+
+    self.assertEmpty(list(plugin.generate_runs()))
+    with self.assertRaisesRegex(
+        profile_plugin.InvalidParameterError, 'Invalid "run" parameter'
+    ):
+      plugin._run_dir('r1')
+
+  def test_run_dir_accepts_valid_run_names(self):
+    logdir = self.create_tempdir().full_path
+    valid_runs = (
+        'r1',
+        'train/r1',
+        'new_job/tensorboard/r1',
+        'run_2026-11-20_09:00:00',
+        '9:00:00',
+        'run_v1.0',
+        'run with spaces',
+        '..leading_dots',
+    )
+    expected_dirs = {}
+    for run_name in valid_runs:
+      parts = run_name.split('/')
+      tb_dir = os.path.join(logdir, *parts[:-1]) if len(parts) > 1 else logdir
+      run_dir = os.path.join(tb_dir, 'plugins', 'profile', parts[-1])
+      self._write_xplane(run_dir)
+      expected_dirs[run_name] = run_dir
+
+    plugin = utils.create_profile_plugin(logdir)
+    for run_name, expected_dir in expected_dirs.items():
+      with self.subTest(valid_run=run_name):
+        self.assertEqual(plugin._run_dir(run_name), expected_dir)
+    self.assertEqual(plugin._run_dir('r1/'), expected_dirs['r1'])
+
+  @parameterized.named_parameters(
+      ('root_missing', 'missing_run'),
+      ('existing_subdir_missing_run', 'existing_sub/missing_run'),
+      ('missing_subdir_missing_run', 'missing_sub/missing_run'),
+  )
+  def test_run_dir_missing_run_returns_404_without_oracle(self, missing_run):
+    logdir = self.create_tempdir().full_path
+    os.makedirs(os.path.join(logdir, 'existing_sub'))
+    plugin = utils.create_profile_plugin(logdir)
+
+    with self.assertRaisesRegex(
+        profile_plugin.RunNotFoundError, '^Run not found$'
+    ) as exc_ctx:
+      plugin._run_dir(missing_run)
+    self.assertIsInstance(exc_ctx.exception, FileNotFoundError)
+    self.assertIsInstance(exc_ctx.exception, RuntimeError)
+    self._assert_all_routes_return_status(
+        plugin,
+        {'run': missing_run},
+        404,
+        expected_body=b'Run not found',
+        forbidden_body_substr=logdir.encode('utf-8'),
+    )
+
+  @parameterized.named_parameters(
+      ('session_path', 'session_path'),
+      ('run_path', 'run_path'),
+  )
+  def test_run_dir_missing_run_in_request_run_map_returns_404(
+      self, query_param
+  ):
+    logdir = self.create_tempdir().full_path
+    run_root = self.create_tempdir().full_path
+    session_dir = os.path.join(run_root, 'session_a')
+    self._write_xplane(session_dir)
+    param_val = session_dir if query_param == 'session_path' else run_root
+
+    plugin = utils.create_profile_plugin(logdir)
+    req = wrappers.Request.from_values(
+        query_string={'run': 'other_run', query_param: param_val}
+    )
+    with self.assertRaisesRegex(
+        profile_plugin.RunNotFoundError, '^Run not found$'
+    ) as exc_ctx:
+      plugin._run_dir('other_run', req)
+    self.assertIsInstance(exc_ctx.exception, FileNotFoundError)
+    self.assertIsInstance(exc_ctx.exception, RuntimeError)
+    self.assertNotIn(param_val, str(exc_ctx.exception))
+    self._assert_all_routes_return_status(
+        plugin,
+        {'run': 'other_run', query_param: param_val},
+        404,
+        expected_body=b'Run not found',
+        forbidden_body_substr=param_val.encode('utf-8'),
+    )
+
+  @parameterized.named_parameters(
+      ('standard_gcs', 'gs://my-bucket/logs'),
+      ('repeated_slash_gcs', 'gs://my-bucket//logs'),
+  )
+  def test_gcs_generate_runs_round_trip_with_real_epath(self, gcs_logdir):
+    def fake_list_assets(run_path, plugin_name):
+      del plugin_name
+      if run_path == gcs_logdir:
+        return ['r1', '../escaped']
+      if run_path == f'{gcs_logdir}/train':
+        return ['r2']
+      return []
+
+    self._patch_remote_gcs_fs(
+        gcs_logdir,
+        ['plugins/profile', 'train/plugins/profile'],
+        {
+            gcs_logdir,
+            f'{gcs_logdir}/plugins/profile/r1',
+            f'{gcs_logdir}/train',
+            f'{gcs_logdir}/train/plugins/profile/r2',
+        },
+        fake_list_assets,
+    )
+    plugin = utils.create_profile_plugin(
+        gcs_logdir, plugin_event_multiplexer.EventMultiplexer()
+    )
+    self.assertCountEqual(list(plugin.generate_runs()), ['r1', 'train/r2'])
+    self.assertEqual(
+        plugin._run_to_profile_run_dir['r1'],
+        f'{gcs_logdir}/plugins/profile/r1',
+    )
+    self.assertEqual(
+        plugin._run_to_profile_run_dir['train/r2'],
+        f'{gcs_logdir}/train/plugins/profile/r2',
+    )
+    # Cached round-trip from generate_runs() -> _run_dir() must succeed.
+    self.assertEqual(plugin._run_dir('r1'), f'{gcs_logdir}/plugins/profile/r1')
+    self.assertEqual(
+        plugin._run_dir('train/r2'),
+        f'{gcs_logdir}/train/plugins/profile/r2',
+    )
+    # Collapsed-slash cached URI under a repeated-slash root is also valid.
+    plugin._run_to_profile_run_dir['collapsed'] = (
+        'gs://my-bucket/logs/plugins/profile/r1'
+    )
+    self.assertEqual(
+        plugin._run_dir('collapsed'),
+        'gs://my-bucket/logs/plugins/profile/r1',
+    )
+    # Uncached resolution must also succeed with real epath.Path.
+    plugin._run_to_profile_run_dir.clear()
+    self.assertEqual(plugin._run_dir('r1'), f'{gcs_logdir}/plugins/profile/r1')
+    self.assertEqual(
+        plugin._run_dir('train/r2'),
+        f'{gcs_logdir}/train/plugins/profile/r2',
+    )
+    with self.assertRaisesRegex(
+        profile_plugin.RunNotFoundError, '^Run not found$'
+    ):
+      plugin._run_dir('missing_run')
+
+  @parameterized.named_parameters(
+      ('standard_root', 'gs://my-bucket/logs', 'gs://my-bucket/logs'),
+      ('trailing_slash_root', 'gs://my-bucket/logs/', 'gs://my-bucket/logs'),
+      (
+          'multiple_trailing_slashes_root',
+          'gs://my-bucket/logs//',
+          'gs://my-bucket/logs',
+      ),
+      ('repeated_slash_root', 'gs://my-bucket//logs', 'gs://my-bucket//logs'),
+      (
+          'repeated_and_trailing_slash_root',
+          'gs://my-bucket//logs/',
+          'gs://my-bucket//logs',
+      ),
+      (
+          'repeated_and_multiple_trailing_slashes_root',
+          'gs://my-bucket//logs//',
+          'gs://my-bucket//logs',
+      ),
+  )
+  def test_gcs_cache_hit_and_cache_miss_produce_identical_uris(
+      self, gcs_logdir, expected_prefix
+  ):
+    def fake_list_assets(run_path, plugin_name):
+      del plugin_name
+      if run_path == gcs_logdir:
+        return ['r1']
+      if run_path == f'{expected_prefix}/train/sub':
+        return ['r2']
+      return []
+
+    self._patch_remote_gcs_fs(
+        gcs_logdir,
+        ['plugins/profile', 'train/sub/plugins/profile'],
+        {
+            gcs_logdir,
+            f'{expected_prefix}/plugins/profile/r1',
+            f'{expected_prefix}/train/sub',
+            f'{expected_prefix}/train/sub/plugins/profile/r2',
+        },
+        fake_list_assets,
+    )
+    plugin = utils.create_profile_plugin(
+        gcs_logdir, plugin_event_multiplexer.EventMultiplexer()
+    )
+    self.assertCountEqual(list(plugin.generate_runs()), ['r1', 'train/sub/r2'])
+
+    expected_uris = {
+        'r1': f'{expected_prefix}/plugins/profile/r1',
+        'train/sub/r2': f'{expected_prefix}/train/sub/plugins/profile/r2',
+    }
+    cached_uris = {
+        run_name: plugin._run_dir(run_name) for run_name in expected_uris
+    }
+    plugin._run_to_profile_run_dir.clear()
+    for run_name, expected_uri in expected_uris.items():
+      with self.subTest(run_name=run_name):
+        self.assertEqual(cached_uris[run_name], expected_uri)
+        self.assertEqual(plugin._run_dir(run_name), cached_uris[run_name])
+
+  @parameterized.named_parameters(
+      ('standard_gcs', 'gs://my-bucket/logs'),
+      ('repeated_slash_gcs', 'gs://my-bucket//logs'),
+  )
+  def test_gcs_logdir_prevents_local_and_cross_bucket_pivots(self, gcs_logdir):
+    plugin = utils.create_profile_plugin(
+        gcs_logdir, plugin_event_multiplexer.EventMultiplexer()
+    )
+    path_cls = type(epath.Path(gcs_logdir))
+    with mock.patch.object(
+        path_cls, 'is_dir', autospec=True, return_value=True
+    ) as mock_is_dir:
+      for bad_run in (
+          '/tmp/outside',
+          '/tmp/outside/r1',
+          '../other_logs/r1',
+          'file:///tmp/outside',
+      ):
+        with self.subTest(bad_run=bad_run):
+          with self.assertRaisesRegex(
+              profile_plugin.InvalidParameterError, 'Invalid "run" parameter'
+          ):
+            plugin._run_dir(bad_run)
+      mock_is_dir.assert_not_called()
+
+    # Cached entries outside the GCS logdir must also be rejected.
+    plugin._run_to_profile_run_dir['outside_gcs'] = 'gs://other-bucket/r1'
+    plugin._run_to_profile_run_dir['scheme_pivot'] = (
+        's3://my-bucket/logs/plugins/profile/r1'
+    )
+    plugin._run_to_profile_run_dir['local_pivot'] = '/tmp/outside'
+    plugin._run_to_profile_run_dir['file_pivot'] = 'file:///tmp/outside'
+    for key in ('outside_gcs', 'scheme_pivot', 'local_pivot', 'file_pivot'):
+      with self.subTest(cached_key=key):
+        with self.assertRaisesRegex(
+            profile_plugin.InvalidParameterError, 'Invalid "run" parameter'
+        ):
+          plugin._run_dir(key)
+
+  def test_module_name_validation_rejects_invalid_names(self):
+    logdir = self.create_tempdir().full_path
+    self._write_xplane(os.path.join(logdir, 'plugins', 'profile', 'r1'))
+    mock_xspace_to_tool_data = mock.create_autospec(
+        convert.xspace_to_tool_data,
+        return_value=('{"ok": true}', 'application/json'),
+    )
+    plugin = utils.create_profile_plugin(
+        logdir,
+        xspace_to_tool_data_fn=mock_xspace_to_tool_data,
+    )
+    data_client = werkzeug_test.Client(plugin.data_route, wrappers.Response)
+    data_csv_client = werkzeug_test.Client(
+        plugin.data_csv_route, wrappers.Response
+    )
+
+    invalid_modules = (
+        '../victim',
+        'a/b',
+        'a\\b',
+        '..',
+        '.',
+        'mod\x00bad',
+        'C:',
+        'C:victim',
+    )
+    with mock.patch.object(
+        plugin, '_run_dir', wraps=plugin._run_dir, autospec=True
+    ) as spy_run_dir:
+      for bad_module in invalid_modules:
+        with self.subTest(bad_module=bad_module):
+          req = wrappers.Request.from_values(
+              query_string={
+                  'run': 'r1',
+                  'tag': 'graph_viewer',
+                  'module_name': bad_module,
+              }
+          )
+          with self.assertRaisesRegex(
+              profile_plugin.InvalidParameterError,
+              'Invalid "module_name" parameter',
+          ):
+            plugin._get_graph_viewer_options(req)
+          with self.assertRaisesRegex(
+              profile_plugin.InvalidParameterError,
+              'Invalid "module_name" parameter',
+          ):
+            plugin.data_impl(req)
+          for tool in ('graph_viewer', 'memory_viewer'):
+            for route_name, client in (
+                ('data', data_client),
+                ('data_csv', data_csv_client),
+            ):
+              with self.subTest(route=route_name, tool=tool):
+                resp = client.get(
+                    '/',
+                    query_string={
+                        'run': 'r1',
+                        'tag': tool,
+                        'module_name': bad_module,
+                    },
+                )
+                self.assertEqual(resp.status_code, 400)
+                self.assertIn(
+                    b'Invalid "module_name" parameter', _get_response_data(resp)
+                )
+      spy_run_dir.assert_not_called()
+      mock_xspace_to_tool_data.assert_not_called()
+
+  @parameterized.named_parameters(
+      ('jit_with_parens', 'jit_add(3326385976583000095)'),
+      ('dotted_module', 'pjit__step.1(42)'),
+      ('hyphenated_module', 'my-module_v1(0)'),
+      ('numeric_colon_prefix', '1:jit_add'),
+      ('timestamp_colon', '9:00:00'),
+      ('leading_double_colon', '::main'),
+      ('empty_string', ''),
+      ('omitted', None),
+  )
+  def test_module_name_validation_accepts_valid_names(self, valid_module):
+    logdir = self.create_tempdir().full_path
+    self._write_xplane(os.path.join(logdir, 'plugins', 'profile', 'r1'))
+    mock_xspace_to_tool_data = mock.create_autospec(
+        convert.xspace_to_tool_data,
+        return_value=('{"ok": true}', 'application/json'),
+    )
+    plugin = utils.create_profile_plugin(
+        logdir,
+        xspace_to_tool_data_fn=mock_xspace_to_tool_data,
+    )
+    query = {'run': 'r1', 'tag': 'graph_viewer'}
+    if valid_module is not None:
+      query['module_name'] = valid_module
+    req = wrappers.Request.from_values(query_string=query)
+    opts = plugin._get_graph_viewer_options(req)
+    self.assertEqual(opts['module_name'], valid_module)
+    data, content_type, _ = plugin.data_impl(req)
+    self.assertEqual(data, '{"ok": true}')
+    self.assertEqual(content_type, 'application/json')
+    mock_xspace_to_tool_data.assert_called_once()
+    self.assertEqual(
+        mock_xspace_to_tool_data.call_args.args[2]['module_name'],
+        valid_module,
+    )
+
+  def test_generate_runs_round_trips_nested_local_runs(self):
+    logdir = self.create_tempdir().full_path
+    nested_run_dir = os.path.join(
+        logdir, 'new_job', 'tensorboard', 'plugins', 'profile', 'r1'
+    )
+    self._write_xplane(nested_run_dir)
+    plugin = utils.create_profile_plugin(logdir)
+
+    discovered = list(plugin.generate_runs())
+    self.assertEqual(discovered, ['new_job/tensorboard/r1'])
+    self.assertEqual(
+        profile_plugin._validate_run_name(discovered[0]),
+        ('new_job', 'tensorboard', 'r1'),
+    )
+    self.assertEqual(plugin._run_dir(discovered[0]), nested_run_dir)
+    plugin._run_to_profile_run_dir.clear()
+    self.assertEqual(plugin._run_dir(discovered[0]), nested_run_dir)
+
+  def test_generate_runs_normalizes_local_windows_sep_to_posix(self):
+    win_logdir = self.create_tempdir().full_path
+    # Create a literal backslash directory on POSIX so relative_to() emits a
+    # Windows-style tb_run name while remaining a valid local directory.
+    win_tb_dir = os.path.join(win_logdir, 'new_job\\tensorboard')
+    win_plugin_dir = os.path.join(win_tb_dir, 'plugins', 'profile')
+    win_run_dir = os.path.join(win_plugin_dir, 'r2')
+    self._write_xplane(win_run_dir)
+    win_plugin = utils.create_profile_plugin(win_logdir)
+    with (
+        mock.patch.object(profile_plugin.os, 'sep', '\\'),
+        mock.patch.object(
+            profile_plugin.etils.epath.backend.fsspec_backend,
+            'fs',
+            autospec=True,
+            return_value=_FakeFs([win_plugin_dir]),
+        ),
+        mock.patch.object(
+            profile_plugin.plugin_asset_util,
+            'ListAssets',
+            autospec=True,
+            side_effect=lambda run_path, plugin_name: (
+                ['r2'] if run_path == win_tb_dir else []
+            ),
+        ),
+    ):
+      win_discovered = list(win_plugin.generate_runs())
+      self.assertEqual(win_discovered, ['new_job/tensorboard/r2'])
+      self.assertEqual(
+          profile_plugin._validate_run_name(win_discovered[0]),
+          ('new_job', 'tensorboard', 'r2'),
+      )
+      # Verifies the cached mapping populated by generate_runs().
+      self.assertEqual(win_plugin._run_dir(win_discovered[0]), win_run_dir)
+
+  def test_generate_runs_skips_invalid_list_assets_entries(self):
+    logdir = self.create_tempdir().full_path
+    valid_run_dir = os.path.join(logdir, 'plugins', 'profile', 'valid_run')
+    nested_valid_dir = os.path.join(
+        logdir, 'train', 'plugins', 'profile', 'nested_valid'
+    )
+    self._write_xplane(valid_run_dir)
+    self._write_xplane(nested_valid_dir)
+    self._write_xplane(os.path.join(logdir, 'plugins', 'profile', 'a', 'b'))
+    self._write_xplane(os.path.join(logdir, 'plugins', 'escape'))
+
+    invalid_entries = ['', '/', '.', '..', 'C:evil', '../escape', 'a/b']
+
+    def fake_list_assets(run_path, plugin_name):
+      del plugin_name
+      if run_path == logdir:
+        return [*invalid_entries, 'valid_run']
+      if run_path == os.path.join(logdir, 'train'):
+        return [*invalid_entries, 'nested_valid']
+      return []
+
+    plugin = utils.create_profile_plugin(logdir)
+    with mock.patch.object(
+        profile_plugin.plugin_asset_util,
+        'ListAssets',
+        autospec=True,
+        side_effect=fake_list_assets,
+    ):
+      discovered = list(plugin.generate_runs())
+
+    self.assertCountEqual(discovered, ['valid_run', 'train/nested_valid'])
+    self.assertDictEqual(
+        plugin._run_to_profile_run_dir,
+        {
+            'valid_run': valid_run_dir,
+            'train/nested_valid': nested_valid_dir,
+        },
+    )
+    self.assertEqual(plugin._run_dir('valid_run'), valid_run_dir)
+    self.assertEqual(plugin._run_dir('train/nested_valid'), nested_valid_dir)
+
+  def test_generate_runs_skips_unsafe_tb_run_without_listing_assets(self):
+    gcs_logdir = 'gs://my-bucket/logs'
+    seen_run_paths = []
+
+    def fake_gcs_list_assets(run_path, plugin_name):
+      del plugin_name
+      seen_run_paths.append(run_path)
+      if run_path == f'{gcs_logdir}/train':
+        return ['nested_valid']
+      return []
+
+    self._patch_remote_gcs_fs(
+        gcs_logdir,
+        ['C:bad_tb/plugins/profile', 'train/plugins/profile'],
+        {
+            gcs_logdir,
+            f'{gcs_logdir}/C:bad_tb/plugins/profile/r1',
+            f'{gcs_logdir}/train/plugins/profile/nested_valid',
+        },
+        fake_gcs_list_assets,
+    )
+    gcs_plugin = utils.create_profile_plugin(
+        gcs_logdir, plugin_event_multiplexer.EventMultiplexer()
+    )
+    self.assertEqual(list(gcs_plugin.generate_runs()), ['train/nested_valid'])
+    self.assertNotIn(f'{gcs_logdir}/C:bad_tb', seen_run_paths)
+    self.assertCountEqual(seen_run_paths, [gcs_logdir, f'{gcs_logdir}/train'])
+    self.assertDictEqual(
+        gcs_plugin._run_to_profile_run_dir,
+        {
+            'train/nested_valid': (
+                f'{gcs_logdir}/train/plugins/profile/nested_valid'
+            ),
+        },
+    )
+
+  @parameterized.named_parameters(
+      ('root_run', 'gs://my-bucket/logs', '.', 'gs://my-bucket/logs'),
+      (
+          'trailing_slash_root',
+          'gs://my-bucket/logs/',
+          'train',
+          'gs://my-bucket/logs/train',
+      ),
+      (
+          'repeated_slash_nested_windows_sep',
+          'gs://my-bucket//logs',
+          'new_job\\tensorboard',
+          'gs://my-bucket//logs/new_job/tensorboard',
+      ),
+  )
+  def test_tb_run_directory_normalizes_remote_uris_with_windows_sep(
+      self, session_dir, run, expected
+  ):
+    with (
+        mock.patch.object(profile_plugin.os, 'sep', '\\'),
+        mock.patch.object(profile_plugin.os.path, 'join', ntpath.join),
+    ):
+      self.assertEqual(
+          profile_plugin._tb_run_directory(session_dir, run), expected
+      )
+
+  def test_plugin_assets_uses_posix_slashes_for_remote_uris_with_windows_sep(
+      self,
+  ):
+    gcs_logdir = 'gs://my-bucket/logs'
+    seen_run_paths = []
+
+    def fake_list_assets(run_path, plugin_name):
+      del plugin_name
+      seen_run_paths.append(run_path)
+      if run_path == f'{gcs_logdir}/new_job/tensorboard':
+        return ['r2']
+      return []
+
+    with (
+        mock.patch.object(profile_plugin.os, 'sep', '\\'),
+        mock.patch.object(profile_plugin.os.path, 'join', ntpath.join),
+        mock.patch.object(
+            profile_plugin.plugin_asset_util,
+            'ListAssets',
+            autospec=True,
+            side_effect=fake_list_assets,
+        ),
+    ):
+      assets = profile_plugin._plugin_assets(
+          gcs_logdir,
+          ['.', 'new_job\\tensorboard'],
+          profile_plugin.PLUGIN_NAME,
+      )
+
+    self.assertEqual(
+        seen_run_paths,
+        [gcs_logdir, f'{gcs_logdir}/new_job/tensorboard'],
+    )
+    self.assertEqual(assets, {'.': [], 'new_job\\tensorboard': ['r2']})
+
+  def test_generate_runs_normalizes_remote_uri_with_windows_sep(self):
+    # Capture both join functions before patching os.path.join to avoid
+    # recursion on Windows where os.path is ntpath; scope nt_join to '://'
+    # URIs so internal epath path handling on POSIX stays unaffected.
+    nt_join = ntpath.join
+    real_join = os.path.join
+    gcs_logdir = 'gs://my-bucket/logs'
+    generated_seen_paths = []
+
+    def windows_uri_join(first, *rest):
+      if '://' in str(first):
+        return nt_join(first, *rest)
+      return real_join(first, *rest)
+
+    def fake_generate_list_assets(run_path, plugin_name):
+      del plugin_name
+      generated_seen_paths.append(run_path)
+      if run_path == f'{gcs_logdir}/new_job/tensorboard':
+        return ['r2']
+      return []
+
+    fake_fs = self._patch_remote_gcs_fs(
+        gcs_logdir,
+        ['new_job\\tensorboard/plugins/profile'],
+        {
+            gcs_logdir,
+            f'{gcs_logdir}/new_job/tensorboard/plugins/profile/r2',
+        },
+        fake_generate_list_assets,
+    )
+    plugin = utils.create_profile_plugin(
+        gcs_logdir, plugin_event_multiplexer.EventMultiplexer()
+    )
+    with (
+        mock.patch.object(profile_plugin.os, 'sep', '\\'),
+        mock.patch.object(profile_plugin.os.path, 'join', windows_uri_join),
+    ):
+      self.assertEqual(list(plugin.generate_runs()), ['new_job/tensorboard/r2'])
+
+    self.assertEqual(
+        fake_fs.glob_patterns,
+        [f'{gcs_logdir}/**/{profile_plugin.PLUGIN_NAME}'],
+    )
+    self.assertCountEqual(
+        generated_seen_paths,
+        [gcs_logdir, f'{gcs_logdir}/new_job/tensorboard'],
+    )
+    self.assertEqual(
+        plugin._run_to_profile_run_dir['new_job/tensorboard/r2'],
+        f'{gcs_logdir}/new_job/tensorboard/plugins/profile/r2',
+    )
+
+  def test_generate_cache_returns_400_for_invalid_session_path_run_name(self):
+    base_dir = self.create_tempdir().full_path
+    session_dir = os.path.join(base_dir, 't:20261130')
+    self._write_xplane(session_dir)
+    plugin = utils.create_profile_plugin(
+        self.create_tempdir().full_path,
+        plugin_event_multiplexer.EventMultiplexer(),
+    )
+    client = werkzeug_test.Client(
+        plugin.generate_cache_route, wrappers.Response
+    )
+
+    response = client.post('/', query_string={'session_path': session_dir})
+
+    self.assertEqual(response.status_code, 400)
+    self.assertIn(b'Invalid "run" parameter', _get_response_data(response))
+
+  def test_generate_cache_returns_404_when_run_not_found(self):
+    session_dir = self.create_tempdir().full_path
+    self._write_xplane(session_dir)
+    plugin = utils.create_profile_plugin(
+        self.create_tempdir().full_path,
+        plugin_event_multiplexer.EventMultiplexer(),
+    )
+    client = werkzeug_test.Client(
+        plugin.generate_cache_route, wrappers.Response
+    )
+    with mock.patch.object(
+        plugin,
+        'run_tools_imp',
+        autospec=True,
+        side_effect=profile_plugin.RunNotFoundError('Run not found'),
+    ):
+      response = client.post('/', query_string={'session_path': session_dir})
+
+    self.assertEqual(response.status_code, 404)
+    self.assertEqual(_get_response_data(response), b'Run not found')
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name='data_route',
+          route_fn=lambda p: p.data_route,
+          expected_log_prefix='Failed to read profile data',
+      ),
+      dict(
+          testcase_name='data_csv_route',
+          route_fn=lambda p: p.data_csv_route,
+          expected_log_prefix='CSV conversion error',
+      ),
+  )
+  def test_data_routes_sanitize_ioerror_and_log_server_side(
+      self, route_fn, expected_log_prefix
+  ):
+    logdir = self.create_tempdir().full_path
+    run_dir = os.path.join(logdir, 'plugins', 'profile', 'r1')
+    self._write_xplane(run_dir)
+    plugin = utils.create_profile_plugin(logdir)
+    client = werkzeug_test.Client(route_fn(plugin), wrappers.Response)
+
+    with (
+        mock.patch.object(
+            plugin,
+            '_get_xplane_basenames',
+            autospec=True,
+            side_effect=PermissionError('Permission denied'),
+        ),
+        self.assertLogs(profile_plugin.logger, level='ERROR') as log_ctx,
+    ):
+      resp = client.get('/', query_string={'run': 'r1', 'tag': 'overview_page'})
+
+    self.assertEqual(resp.status_code, 500)
+    self.assertEqual(resp.mimetype, 'text/plain')
+    body = _get_response_data(resp)
+    self.assertEqual(body, b'Failed to read profile data.')
+    self.assertNotIn(logdir.encode('utf-8'), body)
+    self.assertNotIn(run_dir.encode('utf-8'), body)
+    self.assertNotIn(b'Cannot read asset directory', body)
+    logged = '\n'.join(log_ctx.output)
+    self.assertIn(expected_log_prefix, logged)
+    self.assertIn('Cannot read asset directory', logged)
+    self.assertIn(run_dir, logged)
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name='data_route_value_error',
+          route_fn=lambda p: p.data_route,
+          error_cls=ValueError,
+          error_message='Invalid module option',
+          expected_status=500,
+      ),
+      dict(
+          testcase_name='data_csv_route_value_error',
+          route_fn=lambda p: p.data_csv_route,
+          error_cls=ValueError,
+          error_message='Invalid module option',
+          expected_status=500,
+      ),
+      dict(
+          testcase_name='data_route_timeout_error',
+          route_fn=lambda p: p.data_route,
+          error_cls=TimeoutError,
+          error_message='Conversion timed out',
+          expected_status=500,
+      ),
+      dict(
+          testcase_name='data_csv_route_timeout_error',
+          route_fn=lambda p: p.data_csv_route,
+          error_cls=TimeoutError,
+          error_message='Conversion timed out',
+          expected_status=500,
+      ),
+      dict(
+          testcase_name='data_route_file_not_found_error',
+          route_fn=lambda p: p.data_route,
+          error_cls=FileNotFoundError,
+          error_message='Missing HLO file',
+          expected_status=404,
+      ),
+      dict(
+          testcase_name='data_csv_route_file_not_found_error',
+          route_fn=lambda p: p.data_csv_route,
+          error_cls=FileNotFoundError,
+          error_message='Missing HLO file',
+          expected_status=404,
+      ),
+  )
+  def test_data_routes_preserve_non_ioerror_exception_precedence(
+      self, route_fn, error_cls, error_message, expected_status
+  ):
+    logdir = self.create_tempdir().full_path
+    self._write_xplane(os.path.join(logdir, 'plugins', 'profile', 'r1'))
+    mock_xspace_to_tool_data = mock.create_autospec(
+        convert.xspace_to_tool_data,
+        side_effect=error_cls(error_message),
+    )
+    plugin = utils.create_profile_plugin(
+        logdir, xspace_to_tool_data_fn=mock_xspace_to_tool_data
+    )
+    client = werkzeug_test.Client(route_fn(plugin), wrappers.Response)
+
+    resp = client.get('/', query_string={'run': 'r1', 'tag': 'overview_page'})
+
+    self.assertEqual(resp.status_code, expected_status)
+    self.assertEqual(resp.mimetype, 'text/plain')
+    self.assertEqual(_get_response_data(resp), error_message.encode('utf-8'))
 
 
 if __name__ == '__main__':

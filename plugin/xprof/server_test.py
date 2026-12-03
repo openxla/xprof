@@ -3,13 +3,16 @@
 import contextlib
 import gzip
 import io
+import json
 import os
 from unittest import mock
+import urllib.parse
 
 from absl.testing import parameterized
 from etils import epath
 
 from absl.testing import absltest
+from xprof import profile_plugin
 from xprof import server
 
 
@@ -1660,6 +1663,108 @@ class MakeWsgiAppTest(parameterized.TestCase):
         ),
         (['403 Forbidden'], b'Forbidden'),
     )
+
+  _WSGI_RUN_ROUTES = (
+      ('/data/plugin/profile/run_tools', {}),
+      ('/data/plugin/profile/hosts', {'tag': 'overview_page'}),
+      ('/data/plugin/profile/module_list', {}),
+      ('/data/plugin/profile/data', {'tag': 'overview_page'}),
+      ('/data/plugin/profile/data_csv', {'tag': 'overview_page'}),
+  )
+
+  def _setup_wsgi_app_fixture(self):
+    base_dir = self.create_tempdir().full_path
+    logdir = os.path.join(base_dir, 'logs')
+    outside_dir = os.path.join(base_dir, 'outside')
+    valid_run_dir = os.path.join(logdir, 'plugins', 'profile', 'r1')
+    outside_run_dir = os.path.join(outside_dir, 'plugins', 'profile', 'r1')
+    os.makedirs(valid_run_dir)
+    os.makedirs(outside_run_dir)
+    with open(os.path.join(valid_run_dir, 'host0.xplane.pb'), 'wb') as f:
+      f.write(b'xplane')
+    with open(os.path.join(outside_run_dir, 'host0.xplane.pb'), 'wb') as f:
+      f.write(b'xplane')
+
+    plugin = server.ProfilePluginLoader().load(
+        server.TBContext(
+            logdir, server.DataProvider(logdir), server.TBContext.Flags(False)
+        )
+    )
+    return server.make_wsgi_app(plugin), outside_dir, outside_run_dir
+
+  def _send_wsgi_get(self, app, path, params):
+    statuses = []
+    environ = {
+        'REQUEST_METHOD': 'GET',
+        'PATH_INFO': path,
+        'QUERY_STRING': urllib.parse.urlencode(params),
+        'HTTP_HOST': 'localhost:8791',
+        'HTTP_SEC_FETCH_SITE': 'same-origin',
+    }
+    raw_body = b''.join(
+        app(
+            environ,
+            lambda status, headers, exc_info=None: statuses.append(status),
+        )
+    )
+    try:
+      body = gzip.decompress(raw_body)
+    except OSError:
+      body = raw_body
+    return statuses, body
+
+  def test_wsgi_app_blocks_run_traversal_and_external_writes(self):
+    app, outside_dir, outside_run_dir = self._setup_wsgi_app_fixture()
+    for bad_run in ('../outside/r1', f'{outside_dir}/r1'):
+      for route, extra in self._WSGI_RUN_ROUTES:
+        with self.subTest(bad_run=bad_run, route=route):
+          statuses, body = self._send_wsgi_get(
+              app, route, {'run': bad_run, **extra}
+          )
+          self.assertEqual(statuses, ['400 BAD REQUEST'])
+          self.assertIn(b'Invalid "run" parameter', body)
+
+    self.assertFalse(
+        os.path.exists(
+            os.path.join(outside_run_dir, profile_plugin.CACHE_VERSION_FILE)
+        )
+    )
+    self.assertFalse(
+        os.path.exists(
+            os.path.join(
+                outside_run_dir, profile_plugin.ToolsCache.CACHE_FILE_NAME
+            )
+        )
+    )
+
+  def test_wsgi_app_returns_404_for_missing_run_without_oracle(self):
+    app, _, _ = self._setup_wsgi_app_fixture()
+    for route, extra in self._WSGI_RUN_ROUTES:
+      with self.subTest(route=route):
+        statuses, body = self._send_wsgi_get(
+            app, route, {'run': 'missing_run', **extra}
+        )
+        self.assertEqual(statuses, ['404 NOT FOUND'])
+        self.assertEqual(body, b'Run not found')
+
+  def test_wsgi_app_blocks_module_name_traversal(self):
+    app, _, _ = self._setup_wsgi_app_fixture()
+    for route in ('/data/plugin/profile/data', '/data/plugin/profile/data_csv'):
+      for tool in ('graph_viewer', 'memory_viewer'):
+        with self.subTest(route=route, tool=tool):
+          statuses, body = self._send_wsgi_get(
+              app, route, {'run': 'r1', 'tag': tool, 'module_name': '../victim'}
+          )
+          self.assertEqual(statuses, ['400 BAD REQUEST'])
+          self.assertIn(b'Invalid "module_name" parameter', body)
+
+  def test_wsgi_app_serves_valid_run_hosts(self):
+    app, _, _ = self._setup_wsgi_app_fixture()
+    statuses, body = self._send_wsgi_get(
+        app, '/data/plugin/profile/hosts', {'run': 'r1', 'tag': 'overview_page'}
+    )
+    self.assertEqual(statuses, ['200 OK'])
+    self.assertEqual(json.loads(body), [{'hostname': 'host0'}])
 
 
 if __name__ == '__main__':

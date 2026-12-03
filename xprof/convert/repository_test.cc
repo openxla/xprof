@@ -24,6 +24,8 @@ limitations under the License.
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 #include "absl/status/status.h"
+#include "absl/status/status_matchers.h"
+#include "absl/status/statusor.h"
 #include "google/protobuf/arena.h"
 #include "riegeli/bytes/string_writer.h"
 #include "riegeli/records/record_writer.h"
@@ -244,6 +246,86 @@ TEST(Repository, GetXSpaceFromRiegeli) {
   EXPECT_THAT(xspace_or.value()->planes(1).name(), Eq("plane2"));
 
   TF_CHECK_OK(tsl::Env::Default()->DeleteFile(xplane_path));
+}
+
+TEST(Repository, GetSanitizedXSpaceLoadsValidFile) {
+  using ::absl_testing::IsOk;
+  using ::testing::ElementsAre;
+
+  tsl::Env* env = tsl::Env::Default();
+  std::string run_dir =
+      tsl::io::JoinPath(::testing::TempDir(), "sanitized_xspace_valid");
+  ASSERT_THAT(env->RecursivelyCreateDir(run_dir), IsOk());
+
+  std::string valid_path = tsl::io::JoinPath(run_dir, "host0.xplane.pb");
+  XSpace expected_space;
+  expected_space.add_hostnames("host0");
+  ASSERT_THAT(tsl::WriteBinaryProto(env, valid_path, expected_space), IsOk());
+
+  absl::StatusOr<SessionSnapshot> snapshot =
+      SessionSnapshot::Create({valid_path}, /*xspaces=*/std::nullopt);
+  ASSERT_THAT(snapshot, IsOk());
+
+  google::protobuf::Arena arena;
+  absl::StatusOr<XSpace*> loaded =
+      GetSanitizedXSpace(*snapshot, /*index=*/0, &arena);
+  ASSERT_THAT(loaded, IsOk());
+  ASSERT_NE(*loaded, nullptr);
+  EXPECT_THAT((*loaded)->hostnames(), ElementsAre("host0"));
+}
+
+TEST(Repository, GetSanitizedXSpaceSanitizesNotFoundError) {
+  using ::absl_testing::IsOk;
+  using ::absl_testing::StatusIs;
+  using ::testing::AllOf;
+  using ::testing::HasSubstr;
+  using ::testing::Not;
+
+  tsl::Env* env = tsl::Env::Default();
+  std::string secret_dir =
+      tsl::io::JoinPath(::testing::TempDir(), "secret_xspace_not_found");
+  ASSERT_THAT(env->RecursivelyCreateDir(secret_dir), IsOk());
+
+  std::string missing_path = tsl::io::JoinPath(secret_dir, "missing.xplane.pb");
+  env->DeleteFile(missing_path).IgnoreError();
+
+  absl::StatusOr<SessionSnapshot> snapshot =
+      SessionSnapshot::Create({missing_path}, /*xspaces=*/std::nullopt);
+  ASSERT_THAT(snapshot, IsOk());
+
+  google::protobuf::Arena arena;
+  EXPECT_THAT(
+      GetSanitizedXSpace(*snapshot, /*index=*/0, &arena),
+      StatusIs(absl::StatusCode::kNotFound, AllOf(Eq("XSpace file not found."),
+                                                  Not(HasSubstr(secret_dir)))));
+}
+
+TEST(Repository, GetSanitizedXSpaceSanitizesCorruptFileError) {
+  using ::absl_testing::IsOk;
+  using ::absl_testing::StatusIs;
+  using ::testing::AllOf;
+  using ::testing::HasSubstr;
+  using ::testing::Not;
+
+  tsl::Env* env = tsl::Env::Default();
+  std::string secret_dir =
+      tsl::io::JoinPath(::testing::TempDir(), "secret_xspace_corrupt");
+  ASSERT_THAT(env->RecursivelyCreateDir(secret_dir), IsOk());
+
+  std::string corrupt_path = tsl::io::JoinPath(secret_dir, "corrupt.xplane.pb");
+  ASSERT_THAT(
+      tsl::WriteStringToFile(env, corrupt_path, "not a valid binary proto"),
+      IsOk());
+
+  absl::StatusOr<SessionSnapshot> snapshot =
+      SessionSnapshot::Create({corrupt_path}, /*xspaces=*/std::nullopt);
+  ASSERT_THAT(snapshot, IsOk());
+
+  google::protobuf::Arena arena;
+  EXPECT_THAT(GetSanitizedXSpace(*snapshot, /*index=*/0, &arena),
+              StatusIs(absl::StatusCode::kDataLoss,
+                       AllOf(Eq("Failed to read XSpace file."),
+                             Not(HasSubstr(secret_dir)))));
 }
 
 }  // namespace

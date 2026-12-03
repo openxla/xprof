@@ -27,6 +27,7 @@ limitations under the License.
 #include "absl/log/log.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
+#include "absl/strings/ascii.h"
 #include "absl/strings/match.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
@@ -203,6 +204,43 @@ absl::Status WriteBinaryProto(absl::string_view fname,
     return rename_status;
   }
   return absl::OkStatus();
+}
+
+// Keep in sync with _is_safe_filename_component in profile_plugin.py.
+bool IsSafeFilenameComponent(absl::string_view name) {
+  if (name.empty() || name == "." || name == "..") {
+    return false;
+  }
+  if (name.size() >= 2 &&
+      absl::ascii_isalpha(static_cast<unsigned char>(name[0])) &&
+      name[1] == ':') {
+    return false;
+  }
+  for (const char ch : name) {
+    if (ch == '/' || ch == '\\' || ch == '\0') {
+      return false;
+    }
+  }
+  return true;
+}
+
+absl::Status SanitizeFilesystemStatus(const absl::Status& status,
+                                      absl::string_view not_found_message,
+                                      absl::string_view generic_message) {
+  if (status.ok()) {
+    return status;
+  }
+  if (absl::IsNotFound(status)) {
+    VLOG(1) << not_found_message << " Detail: " << status;
+    return absl::NotFoundError(not_found_message);
+  }
+  LOG(WARNING) << generic_message << " Detail: " << status;
+  return absl::Status(status.code(), generic_message);
+}
+
+absl::Status SanitizeFilesystemStatus(const absl::Status& status,
+                                      absl::string_view generic_message) {
+  return SanitizeFilesystemStatus(status, generic_message, generic_message);
 }
 
 }  // namespace xprof

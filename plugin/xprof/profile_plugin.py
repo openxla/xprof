@@ -32,12 +32,11 @@ import sys
 import tempfile
 import threading
 import time
-from typing import Any, TextIO, TypedDict
+from typing import Any, ClassVar, TextIO, TypedDict
 import urllib.parse
 
 from etils import epath
 import etils.epath.backend
-import six
 from werkzeug import wrappers
 
 from xprof import profile_io
@@ -150,6 +149,338 @@ def _is_safe_path_segment(value: str) -> bool:
       '.',
       '..',
   )
+
+
+_INVALID_RUN_ERROR = 'Invalid "run" parameter'
+_INVALID_MODULE_NAME_ERROR = 'Invalid "module_name" parameter'
+_RUN_NOT_FOUND_ERROR = 'Run not found'
+_PROFILE_DATA_READ_ERROR = 'Failed to read profile data.'
+_MULTI_SLASH_RE = re.compile(r'/+')
+
+
+class _RequestError(Exception):
+  """Base exception for client request errors mapped to HTTP status codes.
+
+  Attributes:
+    http_status: HTTP status code returned by route handlers for this error.
+  """
+
+  http_status: ClassVar[int]
+
+
+class InvalidParameterError(_RequestError, ValueError):
+  """A request query parameter is invalid or unsafe."""
+
+  http_status: ClassVar[int] = 400
+
+
+class RunNotFoundError(_RequestError, FileNotFoundError, RuntimeError):
+  """A requested profile run directory does not exist.
+
+  Route handlers map this error to HTTP 404 via `_RequestError.http_status`.
+  Inherits from FileNotFoundError and RuntimeError for backwards compatibility
+  with callers and downstream code that catch either exception on unknown runs.
+  """
+
+  http_status: ClassVar[int] = 404
+
+
+def _parse_uri(path: str) -> tuple[str, str] | None:
+  """Splits a URI into (lowercase_scheme, rest) if syntactically well-formed.
+
+  Args:
+    path: Candidate URI string.
+
+  Returns:
+    A `(scheme, rest)` tuple with `scheme` lowercased, or None if `path` lacks
+    a valid scheme separator or contains NUL bytes, backslashes, or slashes in
+    the scheme.
+  """
+  if '://' not in path or '\x00' in path or '\\' in path:
+    return None
+  scheme, rest = path.split('://', 1)
+  if not scheme or '/' in scheme:
+    return None
+  return scheme.lower(), rest
+
+
+def _to_local_path(path: str) -> str | None:
+  """Returns a local filesystem path for local paths and file:/// URIs.
+
+  Args:
+    path: Local filesystem path or URI string.
+
+  Returns:
+    The local filesystem path, or None if `path` is empty, contains NUL bytes,
+    uses a remote URI scheme, has a non-empty file:// authority (such as
+    file://evilhost/path), or is a UNC-style file://// path.
+  """
+  if not path or '\x00' in path:
+    return None
+  if '://' not in path:
+    return path
+  parsed = _parse_uri(path)
+  if parsed is None:
+    return None
+  scheme, rest = parsed
+  if scheme != 'file' or not rest.startswith('/') or rest.startswith('//'):
+    return None
+  return rest
+
+
+def _parse_remote_uri(path: str) -> tuple[str, str] | None:
+  """Parses a non-file URI into (lowercase_scheme, normalized_rest).
+
+  Args:
+    path: Candidate remote URI string.
+
+  Returns:
+    A `(scheme, normalized_rest)` tuple with trailing slashes stripped from the
+    remainder, or None if `path` is not a valid non-file URI or has an empty
+    or slash-prefixed authority/path.
+  """
+  parsed = _parse_uri(path)
+  if parsed is None:
+    return None
+  scheme, rest = parsed
+  if scheme == 'file':
+    return None
+  normalized = rest.rstrip('/')
+  if not normalized or normalized.startswith('/'):
+    return None
+  return scheme, normalized
+
+
+def _parse_valid_remote_uri_root(path: str) -> tuple[str, str] | None:
+  """Parses a remote URI root and rejects traversal segments ('.', '..').
+
+  Args:
+    path: Candidate remote URI root directory string.
+
+  Returns:
+    A `(scheme, norm_root)` tuple, or None if `path` is not a valid remote URI
+    or contains '.' or '..' path segments.
+  """
+  parsed = _parse_remote_uri(path)
+  if parsed is None:
+    return None
+  scheme, norm_root = parsed
+  if any(seg in ('.', '..') for seg in norm_root.split('/')):
+    return None
+  return scheme, norm_root
+
+
+def _is_safe_remote_uri_path(path: str) -> bool:
+  """Checks whether a path is a non-file URI without traversal segments.
+
+  Args:
+    path: Candidate remote URI path.
+
+  Returns:
+    True if `path` is a valid remote URI containing no empty, '.', or '..'
+    segments; False otherwise.
+  """
+  parsed = _parse_remote_uri(path)
+  if parsed is None:
+    return False
+  _, normalized = parsed
+  return all(seg not in ('', '.', '..') for seg in normalized.split('/'))
+
+
+def _is_within_uri_root(
+    target: str, root: str, *, allow_equal: bool = False
+) -> bool:
+  """Returns True if remote URI target is lexically contained within root.
+
+  Allows benign repeated slashes in the configured root (e.g.
+  gs://bucket//logs) and targets matching either the exact or collapsed-slash
+  root prefix, while rejecting traversal segments in the root and any empty
+  or traversal segments in the relative suffix.
+
+  Args:
+    target: Candidate remote URI path to validate.
+    root: Configured remote URI root directory.
+    allow_equal: Whether target equal to root is permitted.
+  """
+  parsed_target = _parse_remote_uri(target)
+  parsed_root = _parse_valid_remote_uri_root(root)
+  if parsed_target is None or parsed_root is None:
+    return False
+  target_scheme, norm_target = parsed_target
+  root_scheme, norm_root = parsed_root
+  if target_scheme != root_scheme:
+    return False
+  collapsed_root = _MULTI_SLASH_RE.sub('/', norm_root)
+  prefixes = (
+      (norm_root,)
+      if collapsed_root == norm_root
+      else (norm_root, collapsed_root)
+  )
+  for prefix in prefixes:
+    if allow_equal and norm_target == prefix:
+      return True
+    if norm_target.startswith(prefix + '/'):
+      rel_suffix = norm_target[len(prefix) + 1 :]
+      if rel_suffix and all(
+          seg not in ('', '.', '..') for seg in rel_suffix.split('/')
+      ):
+        return True
+  return False
+
+
+def _is_within_local_root(
+    target: str, root: str, *, allow_equal: bool = False
+) -> bool:
+  """Returns True if target resolves within root after resolving symlinks."""
+  if not target or not root:
+    return False
+  real_root = os.path.realpath(root)
+  real_target = os.path.realpath(target)
+  try:
+    if os.path.commonpath([real_root, real_target]) != real_root:
+      return False
+  except ValueError:
+    return False
+  return allow_equal or real_target != real_root
+
+
+def _is_within_root(
+    target: str, root: str, *, allow_equal: bool = False
+) -> bool:
+  """Returns True if target is within root (local, file:///, or remote URI)."""
+  local_root = _to_local_path(root)
+  if local_root is not None:
+    local_target = _to_local_path(target)
+    if local_target is None:
+      return False
+    return _is_within_local_root(
+        local_target, local_root, allow_equal=allow_equal
+    )
+  return _is_within_uri_root(target, root, allow_equal=allow_equal)
+
+
+# Keep in sync with IsSafeFilenameComponent in file_utils.cc.
+def _is_safe_filename_component(value: str) -> bool:
+  """Returns True if value is a single safe filename component.
+
+  Unlike _is_safe_path_segment (which uses a strict allowlist regex for
+  generated filenames), this permits characters such as spaces, parentheses, and
+  non-drive colons that appear in valid HLO module names and timestamped run
+  names while rejecting path separators, NUL bytes, traversal dots, and drive
+  prefixes.
+
+  Args:
+    value: Candidate filename or path component string.
+  """
+  if (
+      not value
+      or value in ('.', '..')
+      or '/' in value
+      or '\\' in value
+      or '\x00' in value
+  ):
+    return False
+  return not (
+      len(value) >= 2
+      and value[0].isascii()
+      and value[0].isalpha()
+      and value[1] == ':'
+  )
+
+
+def _split_safe_relative_segments(path: str) -> tuple[str, ...] | None:
+  """Splits a POSIX relative path into validated safe filename components.
+
+  Args:
+    path: Relative path string using POSIX '/' separators.
+
+  Returns:
+    A tuple of validated segments, or None if `path` is empty, starts or ends
+    with '/', contains empty segments (so `scheme://` forms are rejected), or
+    has any unsafe segment.
+  """
+  segments = tuple(path.split('/'))
+  if not all(_is_safe_filename_component(segment) for segment in segments):
+    return None
+  return segments
+
+
+def _validate_run_name(run: str) -> tuple[str, ...]:
+  """Validates a frontend run name and returns its non-empty path segments.
+
+  Args:
+    run: Frontend run name using POSIX '/' separators.
+
+  Returns:
+    A tuple of validated non-empty path segments.
+
+  Raises:
+    InvalidParameterError: If `run` is empty, starts with '/', contains empty
+      segments (so `scheme://` forms are rejected), or has any unsafe path
+      segment.
+  """
+  segments = _split_safe_relative_segments(run.removesuffix('/'))
+  if segments is None:
+    raise InvalidParameterError(_INVALID_RUN_ERROR)
+  return segments
+
+
+def _normalize_tb_run_name(tb_run: str) -> str | None:
+  """Normalizes a discovered TensorBoard run name to POSIX '/' separators.
+
+  Args:
+    tb_run: Relative TensorBoard run path (e.g. '.', 'train', or 'a/b').
+
+  Returns:
+    '.' for the root run, a validated POSIX '/'-separated run name, or None if
+    `tb_run` is empty, starts or ends with '/', contains empty segments (so
+    `scheme://` forms are rejected), or has any unsafe path segment.
+  """
+  if tb_run == '.':
+    return '.'
+  segments = _split_safe_relative_segments(tb_run.replace(os.sep, '/'))
+  if segments is None:
+    return None
+  return '/'.join(segments)
+
+
+def _join_logdir_path(base: str, *parts: str) -> str:
+  """Joins path segments onto a local logdir path or remote URI.
+
+  Args:
+    base: Local filesystem directory path or remote URI prefix.
+    *parts: Relative path segments to append to `base`.
+
+  Returns:
+    The joined path using POSIX '/' separators when `base` is a remote URI, or
+    `os.path.join(base, *parts)` for local paths.
+  """
+  if not parts:
+    return base
+  if _parse_remote_uri(base) is not None:
+    normalized_parts = [part.replace(os.sep, '/') for part in parts]
+    return '/'.join([base.rstrip('/'), *normalized_parts])
+  return os.path.join(base, *parts)
+
+
+def _get_validated_module_name(request: wrappers.Request) -> str | None:
+  """Extracts and validates the optional module_name query parameter.
+
+  Args:
+    request: Incoming Werkzeug HTTP request.
+
+  Returns:
+    The validated `module_name` query parameter string, or None if omitted.
+
+  Raises:
+    InvalidParameterError: If `module_name` is non-empty and not a safe
+      filename component.
+  """
+  module_name = request.args.get('module_name')
+  if module_name and not _is_safe_filename_component(module_name):
+    raise InvalidParameterError(_INVALID_MODULE_NAME_ERROR)
+  return module_name
+
 
 HostMetadata = TypedDict('HostMetadata', {'hostname': str})
 
@@ -458,6 +789,11 @@ def respond(
   )
 
 
+def _respond_for_request_error(err: _RequestError) -> wrappers.Response:
+  """Maps request validation and lookup errors to HTTP error responses."""
+  return respond(str(err), 'text/plain', code=err.http_status)
+
+
 def _plugin_assets(
     session_dir: str, runs: Sequence[str], plugin_name: str
 ) -> dict[str, Sequence[str]]:
@@ -486,7 +822,18 @@ def _tb_run_directory(session_dir: str, run: str) -> str:
     The TensorBoard run directory path, e.g. my/session_dir or
     my/session_dir/train.
   """
-  return session_dir if run == '.' else os.path.join(session_dir, run)
+  return session_dir if run == '.' else _join_logdir_path(session_dir, run)
+
+
+def _remote_plugin_dir(tb_run_directory: str) -> str:
+  """Returns the normalized POSIX plugin directory URI for a remote run dir."""
+  return (
+      plugin_asset_util.PluginDirectory(
+          tb_run_directory.rstrip('/'), PLUGIN_NAME
+      )
+      .replace('\\', '/')
+      .rstrip('/')
+  )
 
 
 def hosts_from_xplane_filenames(
@@ -1242,6 +1589,56 @@ class ProfilePlugin(base_plugin.TBPlugin):  # pyrefly: ignore[invalid-inheritanc
       session_dir_by_run_name = fs.get_session_paths(run_path_arg)
     return session_dir_by_run_name
 
+  def _resolve_local_run_dir(
+      self,
+      local_logdir: str,
+      tb_run_segments: tuple[str, ...],
+      profile_run_name: str,
+  ) -> str:
+    """Resolves and validates a run directory under a local logdir root."""
+    tb_run_name = '.' if not tb_run_segments else os.path.join(*tb_run_segments)
+    tb_run_directory = _tb_run_directory(local_logdir, tb_run_name)
+    if not _is_within_local_root(
+        tb_run_directory, local_logdir, allow_equal=True
+    ):
+      raise InvalidParameterError(_INVALID_RUN_ERROR)
+    if not self._epath.Path(tb_run_directory).is_dir():
+      raise RunNotFoundError(_RUN_NOT_FOUND_ERROR)
+    plugin_directory = plugin_asset_util.PluginDirectory(
+        tb_run_directory, PLUGIN_NAME
+    )
+    if not _is_within_local_root(
+        plugin_directory, local_logdir, allow_equal=False
+    ):
+      raise InvalidParameterError(_INVALID_RUN_ERROR)
+    profile_run_dir = os.path.join(plugin_directory, profile_run_name)
+    if not _is_within_local_root(
+        profile_run_dir, local_logdir, allow_equal=False
+    ):
+      raise InvalidParameterError(_INVALID_RUN_ERROR)
+    if not self._epath.Path(profile_run_dir).is_dir():
+      raise RunNotFoundError(_RUN_NOT_FOUND_ERROR)
+    return profile_run_dir
+
+  def _resolve_uri_run_dir(
+      self,
+      tb_run_segments: tuple[str, ...],
+      profile_run_name: str,
+  ) -> str:
+    """Resolves and validates a run directory under a remote URI logdir root."""
+    tb_run_directory = _join_logdir_path(self.logdir, *tb_run_segments)
+    if not _is_within_uri_root(tb_run_directory, self.logdir, allow_equal=True):
+      raise InvalidParameterError(_INVALID_RUN_ERROR)
+    if not self._epath.Path(tb_run_directory).is_dir():
+      raise RunNotFoundError(_RUN_NOT_FOUND_ERROR)
+    plugin_directory = _remote_plugin_dir(tb_run_directory)
+    profile_run_dir = _join_logdir_path(plugin_directory, profile_run_name)
+    if not _is_within_uri_root(profile_run_dir, self.logdir, allow_equal=False):
+      raise InvalidParameterError(_INVALID_RUN_ERROR)
+    if not self._epath.Path(profile_run_dir).is_dir():
+      raise RunNotFoundError(_RUN_NOT_FOUND_ERROR)
+    return profile_run_dir
+
   def _run_dir(
       self, run: str | None, request: wrappers.Request | None = None
   ) -> str | None:
@@ -1266,40 +1663,43 @@ class ProfilePlugin(base_plugin.TBPlugin):  # pyrefly: ignore[invalid-inheritanc
       or None if run is empty or None.
 
     Raises:
-      ValueError: If the run is not found in the run map.
-      RuntimeError: If the run directory is not found.
+      InvalidParameterError: If the run name is unsafe or resolves outside
+        logdir.
+      RunNotFoundError: If the run is not found in the run map or logdir.
     """
     if not run:
       return None
+    segments = _validate_run_name(run)
     session_dir_by_run_name = self._session_dir_by_run_name_from_request(
         request
     )
+    # Dynamic session_path/run_path is not confined to self.logdir by design.
     if session_dir_by_run_name is not None:
       if run in session_dir_by_run_name:
         return session_dir_by_run_name[run]
-      else:
-        raise ValueError(
-            f'Run {run} not found in run map: {session_dir_by_run_name}'
-        )
+      raise RunNotFoundError(_RUN_NOT_FOUND_ERROR)
 
     with self._run_dir_cache_lock:
-      if run in self._run_to_profile_run_dir:
-        return self._run_to_profile_run_dir[run]
+      cached_run_dir = self._run_to_profile_run_dir.get(run)
+    if cached_run_dir is not None:
+      if self.logdir:
+        if not _is_within_root(cached_run_dir, self.logdir, allow_equal=False):
+          raise InvalidParameterError(_INVALID_RUN_ERROR)
+      elif not _is_safe_remote_uri_path(cached_run_dir):
+        raise InvalidParameterError(_INVALID_RUN_ERROR)
+      local_cached = _to_local_path(cached_run_dir)
+      return local_cached if local_cached is not None else cached_run_dir
 
     if not self.logdir:
-      raise RuntimeError(
-          'No matching run directory for run %s. Logdir is empty.' % run
+      raise RunNotFoundError(_RUN_NOT_FOUND_ERROR)
+
+    tb_run_segments, profile_run_name = segments[:-1], segments[-1]
+    local_logdir = _to_local_path(self.logdir)
+    if local_logdir is not None:
+      return self._resolve_local_run_dir(
+          local_logdir, tb_run_segments, profile_run_name
       )
-    tb_run_name, profile_run_name = os.path.split(run.rstrip(os.sep))
-    if not tb_run_name:
-      tb_run_name = '.'
-    tb_run_directory = _tb_run_directory(self.logdir, tb_run_name)
-    if not self._epath.Path(tb_run_directory).is_dir():
-      raise RuntimeError('No matching run directory for run %s' % run)
-    plugin_directory = plugin_asset_util.PluginDirectory(
-        tb_run_directory, PLUGIN_NAME
-    )
-    return os.path.join(plugin_directory, profile_run_name)
+    return self._resolve_uri_run_dir(tb_run_segments, profile_run_name)
 
   def runs_imp(self, request: wrappers.Request | None = None) -> list[str]:
     """Returns a list all runs for the profile plugin.
@@ -1317,13 +1717,24 @@ class ProfilePlugin(base_plugin.TBPlugin):  # pyrefly: ignore[invalid-inheritanc
       runs = self.generate_runs()
     return sorted(runs, reverse=True)
 
+  def _respond_for_run_route(
+      self, fn: Callable[[], Any], content_type: str
+  ) -> wrappers.Response:
+    """Invokes a run-scoped route handler and maps validation/lookup errors."""
+    try:
+      result = fn()
+    except _RequestError as e:
+      return _respond_for_request_error(e)
+    return respond(result, content_type)
+
   @wrappers.Request.application  # pyrefly: ignore[bad-argument-type]
   def run_tools_route(self, request: wrappers.Request) -> wrappers.Response:
     run = request.args.get('run')
     if not run:
       return respond('Missing "run" parameter', 'text/plain', code=400)
-    run_tools = self.run_tools_imp(run, request)
-    return respond(run_tools, 'application/json')
+    return self._respond_for_run_route(
+        lambda: self.run_tools_imp(run, request), 'application/json'
+    )
 
   def run_tools_imp(
       self, run, request: wrappers.Request | None = None
@@ -1399,8 +1810,9 @@ class ProfilePlugin(base_plugin.TBPlugin):  # pyrefly: ignore[invalid-inheritanc
     if not run:
       return respond('Missing "run" parameter', 'text/plain', code=400)
     tool = request.args.get('tag')
-    hosts = self.host_impl(run, tool, request)
-    return respond(hosts, 'application/json')
+    return self._respond_for_run_route(
+        lambda: self.host_impl(run, tool, request), 'application/json'
+    )
 
   @wrappers.Request.application  # pyrefly: ignore[bad-argument-type]
   def hlo_module_list_route(
@@ -1408,8 +1820,9 @@ class ProfilePlugin(base_plugin.TBPlugin):  # pyrefly: ignore[invalid-inheritanc
   ) -> wrappers.Response:
     if not request.args.get('run'):
       return respond('Missing "run" parameter', 'text/plain', code=400)
-    module_names_str = self.hlo_module_list_impl(request)
-    return respond(module_names_str, 'text/plain')
+    return self._respond_for_run_route(
+        lambda: self.hlo_module_list_impl(request), 'text/plain'
+    )
 
   def _get_valid_hosts(
       self,
@@ -1533,6 +1946,9 @@ class ProfilePlugin(base_plugin.TBPlugin):  # pyrefly: ignore[invalid-inheritanc
         run or host is invalid.
 
     Raises:
+      InvalidParameterError: If a request parameter such as run or module_name
+        is unsafe or resolves outside logdir.
+      RunNotFoundError: If the requested run directory does not exist.
       FileNotFoundError: If a required xplane file for the specified host(s)
         is not found.
       IOError: If there is an error reading asset directories.
@@ -1559,7 +1975,7 @@ class ProfilePlugin(base_plugin.TBPlugin):  # pyrefly: ignore[invalid-inheritanc
 
     hosts_param = request.args.get('hosts')
     host = request.args.get('host')
-    module_name = request.args.get('module_name')
+    module_name = _get_validated_module_name(request)
     program_id = request.args.get('program_id')
     tqx = request.args.get('tqx')
     perfetto = _get_bool_arg(request.args, 'perfetto', False)
@@ -1757,17 +2173,24 @@ class ProfilePlugin(base_plugin.TBPlugin):  # pyrefly: ignore[invalid-inheritanc
       if data is None:
         return respond('No Data', 'text/plain', code=404)
       return respond(data, content_type, content_encoding=content_encoding)  # pyrefly: ignore[bad-argument-type]
-    # Data fetch error handler
+    # Data fetch error handler.
+    # Catch 4xx exceptions before 500 handlers because InvalidParameterError
+    # inherits from ValueError.
+    except _RequestError as e:
+      return _respond_for_request_error(e)
+    except (KeyError, FileNotFoundError) as e:
+      return respond(str(e), 'text/plain', code=404)
     except TimeoutError as e:
       return respond(str(e), 'text/plain', code=500)
     except AttributeError as e:
       return respond(str(e), 'text/plain', code=500)
     except ValueError as e:
       return respond(str(e), 'text/plain', code=500)
-    except (KeyError, FileNotFoundError) as e:
-      return respond(str(e), 'text/plain', code=404)
-    except IOError as e:
-      return respond(str(e), 'text/plain', code=500)
+    # Catch IOError after FileNotFoundError and TimeoutError (both are OSError
+    # subclasses) so server filesystem paths are not disclosed in 500 responses.
+    except IOError:
+      logger.exception('Failed to read profile data')
+      return respond(_PROFILE_DATA_READ_ERROR, 'text/plain', code=500)
 
   @wrappers.Request.application  # pyrefly: ignore[bad-argument-type]
   def data_csv_route(self, request: wrappers.Request) -> wrappers.Response:
@@ -1799,16 +2222,25 @@ class ProfilePlugin(base_plugin.TBPlugin):  # pyrefly: ignore[invalid-inheritanc
           },
       )
 
+    # Catch 4xx exceptions before 500 handlers because InvalidParameterError
+    # inherits from ValueError.
+    except _RequestError as e:
+      return _respond_for_request_error(e)
+    except (KeyError, FileNotFoundError) as e:
+      return respond(str(e), 'text/plain', code=404)
     except (
         TimeoutError,
         AttributeError,
         ValueError,
-        FileNotFoundError,
-        IOError,
         TypeError,
     ) as e:
       logger.exception('CSV conversion error')
       return respond(str(e), 'text/plain', code=500)
+    # Catch IOError after FileNotFoundError and TimeoutError (both are OSError
+    # subclasses) so server filesystem paths are not disclosed in 500 responses.
+    except IOError:
+      logger.exception('CSV conversion error')
+      return respond(_PROFILE_DATA_READ_ERROR, 'text/plain', code=500)
 
   @wrappers.Request.application  # pyrefly: ignore[bad-argument-type]
   def capture_route(self, request: wrappers.Request) -> wrappers.Response:
@@ -1983,7 +2415,7 @@ class ProfilePlugin(base_plugin.TBPlugin):  # pyrefly: ignore[invalid-inheritanc
       self, request: wrappers.Request
   ) -> dict[str, Any]:
     node_name = request.args.get('node_name')
-    module_name = request.args.get('module_name')
+    module_name = _get_validated_module_name(request)
     graph_width_str = request.args.get('graph_width') or ''
     graph_width = int(graph_width_str) if graph_width_str.isdigit() else 3
     show_metadata = int(request.args.get('show_metadata') == 'true')
@@ -2052,6 +2484,13 @@ class ProfilePlugin(base_plugin.TBPlugin):  # pyrefly: ignore[invalid-inheritanc
     """
     if not self.logdir:
       return
+    local_logdir = _to_local_path(self.logdir)
+    if local_logdir is None:
+      if _parse_valid_remote_uri_root(self.logdir) is None:
+        return
+      effective_logdir = self.logdir
+    else:
+      effective_logdir = local_logdir
 
     # Ensure that we check the root logdir and all subdirectories.
     # Note that we check if logdir is a directory to handle case where
@@ -2060,7 +2499,7 @@ class ProfilePlugin(base_plugin.TBPlugin):  # pyrefly: ignore[invalid-inheritanc
     #
     # This change still enforce the requirement that the subdirectories must
     # end with plugins/profile directory, as enforced by TensorBoard.
-    logdir_path = self._epath.Path(self.logdir)
+    logdir_path = self._epath.Path(effective_logdir)
     schemeless_logdir = str(logdir_path)
     if '://' in schemeless_logdir:
       schemeless_logdir = schemeless_logdir.split('://', 1)[1]
@@ -2068,8 +2507,10 @@ class ProfilePlugin(base_plugin.TBPlugin):  # pyrefly: ignore[invalid-inheritanc
 
     if logdir_path.is_dir():
       try:
-        fs = etils.epath.backend.fsspec_backend.fs(self.logdir)
-        for path_str in fs.glob(os.path.join(self.logdir, '**', PLUGIN_NAME)):
+        fs = etils.epath.backend.fsspec_backend.fs(effective_logdir)
+        for path_str in fs.glob(
+            _join_logdir_path(effective_logdir, '**', PLUGIN_NAME)
+        ):
           path = self._epath.Path(path_str)
           if fs.isdir(path) and path.parent.name == TB_NAME:
             tb_run_dir = path.parent.parent
@@ -2082,25 +2523,63 @@ class ProfilePlugin(base_plugin.TBPlugin):  # pyrefly: ignore[invalid-inheritanc
             tb_run_dir = cur_dir.parent.parent
             tb_run = tb_run_dir.relative_to(logdir_path)
             tb_runs.add(str(tb_run))
-    tb_run_names_to_dirs = {
-        run: _tb_run_directory(self.logdir, run) for run in tb_runs
-    }
+    tb_run_entries = {}
+    for run in tb_runs:
+      normalized_tb_run_name = _normalize_tb_run_name(run)
+      if normalized_tb_run_name is None:
+        continue
+      tb_run_dir = _tb_run_directory(effective_logdir, run)
+      # Remote URI traversal is already blocked by _parse_valid_remote_uri_root
+      # and _normalize_tb_run_name; local logdirs additionally require symlink
+      # containment checks before ListAssets.
+      if local_logdir is not None and not (
+          _is_within_local_root(tb_run_dir, local_logdir, allow_equal=True)
+          and _is_within_local_root(
+              plugin_asset_util.PluginDirectory(tb_run_dir, PLUGIN_NAME),
+              local_logdir,
+              allow_equal=False,
+          )
+      ):
+        continue
+      tb_run_entries[run] = (normalized_tb_run_name, tb_run_dir)
     plugin_assets = _plugin_assets(
-        self.logdir, list(tb_run_names_to_dirs), PLUGIN_NAME
+        effective_logdir, list(tb_run_entries), PLUGIN_NAME
     )
     visited_runs = set()
-    for tb_run_name, profile_runs in six.iteritems(plugin_assets):
-      tb_run_dir = tb_run_names_to_dirs[tb_run_name]
-      tb_plugin_dir = plugin_asset_util.PluginDirectory(tb_run_dir, PLUGIN_NAME)
+    for raw_tb_run, profile_runs in plugin_assets.items():
+      normalized_tb_run_name, tb_run_dir = tb_run_entries[raw_tb_run]
+      if local_logdir is None:
+        tb_plugin_dir = _remote_plugin_dir(tb_run_dir)
+      else:
+        tb_plugin_dir = plugin_asset_util.PluginDirectory(
+            tb_run_dir, PLUGIN_NAME
+        )
 
       for profile_run in profile_runs:
         # Remove trailing separator; some filesystem implementations emit this.
-        profile_run = profile_run.rstrip(os.sep)
-        if tb_run_name == '.':
+        profile_run = profile_run.rstrip(
+            '/' if local_logdir is None else os.sep
+        )
+        if not _is_safe_filename_component(profile_run):
+          continue
+        if normalized_tb_run_name == '.':
           frontend_run = profile_run
         else:
-          frontend_run = str(self._epath.Path(tb_run_name) / profile_run)
-        profile_run_dir = str(self._epath.Path(tb_plugin_dir) / profile_run)
+          frontend_run = f'{normalized_tb_run_name}/{profile_run}'
+        if local_logdir is not None:
+          profile_run_dir = str(self._epath.Path(tb_plugin_dir) / profile_run)
+          if not _is_within_local_root(
+              profile_run_dir, local_logdir, allow_equal=False
+          ):
+            continue
+        else:
+          # Avoid str(epath.Path(...)) for remote URIs, which rewrites scheme
+          # prefixes in some environments and collapses repeated slashes.
+          profile_run_dir = _join_logdir_path(tb_plugin_dir, profile_run)
+          if not _is_within_uri_root(
+              profile_run_dir, self.logdir, allow_equal=False
+          ):
+            continue
         if self._epath.Path(profile_run_dir).is_dir():
           with self._run_dir_cache_lock:
             self._run_to_profile_run_dir[frontend_run] = profile_run_dir
@@ -2253,7 +2732,10 @@ class ProfilePlugin(base_plugin.TBPlugin):  # pyrefly: ignore[invalid-inheritanc
         'Querying available tools for run %s via run_tools_imp.',
         run_name,
     )
-    available_run_tools = set(self.run_tools_imp(run_name, request))
+    try:
+      available_run_tools = set(self.run_tools_imp(run_name, request))
+    except _RequestError as e:
+      return _respond_for_request_error(e)
     logger.info(
         'Discovered tools for cache generation: %s for run %s',
         available_run_tools,

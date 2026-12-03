@@ -12,11 +12,13 @@ import {Store} from '@ngrx/store';
 import {
   ALL_HOSTS,
   CANONICAL_CATEGORY_ORDER,
-  filterUiTools,
   getToolBadge,
   KERNEL_VIEWER_QUERY_PARAMS,
+  normalizeToolTag,
+  normalizeUiTools,
   stripToolSuffix,
   TOOL_CATEGORIES,
+  TOOL_DISPLAY_INFO,
   ToolCategory,
 } from 'org_xprof/frontend/app/common/constants/constants';
 import {Diagnostics} from 'org_xprof/frontend/app/common/interfaces/diagnostics';
@@ -110,47 +112,6 @@ export class MainPage implements OnDestroy {
   collapsedCategories = new Set<string>();
   pinnedTools = new Set<string>();
 
-  private readonly toolIconMap: {[key: string]: string} = {
-    'overview_page': 'home',
-    'trace_viewer': 'view_object_track',
-    'trace_viewer@': 'view_object_track',
-    'graph_viewer': 'graph_2',
-    'kernel_viewer': 'code_blocks',
-    'op_profile': 'bar_chart',
-    'hlo_stats': 'query_stats',
-    'input_pipeline_analyzer': 'input',
-    'kernel_stats': 'memory',
-    'memory_profile': 'monitoring',
-    'memory_viewer': 'overview_key',
-    'roofline_model': 'stacked_line_chart',
-    'pod_viewer': 'hive',
-    'framework_op_stats': 'pie_chart',
-    'inference_profile': 'avg_pace',
-    'perf_counters': 'av_timer',
-    'utilization_viewer': 'bar_chart_4_bars',
-    'megascale_stats': 'monitoring',
-  };
-
-  private readonly toolsDisplayMap = new Map<string, string>([
-    ['overview_page', 'Overview Page'],
-    ['framework_op_stats', 'Framework Op Stats'],
-    ['input_pipeline_analyzer', 'Input Pipeline Analysis'],
-    ['memory_profile', 'Memory Profile'],
-    ['pod_viewer', 'Pod Viewer'],
-    ['op_profile', 'HLO Op Profile'],
-    ['memory_viewer', 'Memory Viewer'],
-    ['graph_viewer', 'Graph Viewer'],
-    ['kernel_viewer', 'Kernel Viewer'],
-    ['hlo_stats', 'HLO Op Stats'],
-    ['inference_profile', 'Inference Profile'],
-    ['roofline_model', 'Roofline Model'],
-    ['kernel_stats', 'Kernel Stats'],
-    ['trace_viewer', 'Trace Viewer'],
-    ['megascale_stats', 'Megascale Viewer'],
-    ['perf_counters', 'Perf Counters'],
-    ['utilization_viewer', 'Utilization Viewer'],
-  ]);
-
   constructor() {
     this.loadNavPreferences();
     const searchParams = new URLSearchParams(window.location.search);
@@ -228,7 +189,7 @@ export class MainPage implements OnDestroy {
   }
 
   get activeTool(): string {
-    return this.currentTag || 'overview_page';
+    return normalizeToolTag(this.currentTag || 'overview_page');
   }
 
   get availableTools(): string[] {
@@ -236,7 +197,7 @@ export class MainPage implements OnDestroy {
   }
 
   getCategorizedTools(): CategorizedTools[] {
-    const activeTools = filterUiTools(this.availableTools).filter(
+    const activeTools = normalizeUiTools(this.availableTools).filter(
       (tag) => tag !== 'empty',
     );
     const groupsMap = new Map<ToolCategory, string[]>();
@@ -276,8 +237,10 @@ export class MainPage implements OnDestroy {
    * uppercase word initials when the tool has no mapped icon.
    */
   getToolIcon(tag: string): string {
-    if (this.toolIconMap[tag]) {
-      return this.toolIconMap[tag];
+    const cleanTag = normalizeToolTag(stripToolSuffix(tag));
+    const mappedIcon = TOOL_DISPLAY_INFO.get(cleanTag)?.icon;
+    if (mappedIcon) {
+      return mappedIcon;
     }
     const label = this.getToolLabel(tag);
     // Build up to 3 uppercase initials from space-, hyphen-, or underscore-
@@ -292,8 +255,8 @@ export class MainPage implements OnDestroy {
   }
 
   getToolLabel(tag: string): string {
-    const cleanTag = stripToolSuffix(tag);
-    return this.toolsDisplayMap.get(cleanTag) || cleanTag;
+    const cleanTag = normalizeToolTag(stripToolSuffix(tag));
+    return TOOL_DISPLAY_INFO.get(cleanTag)?.label || cleanTag;
   }
 
   getToolBadge(tag: string): string {
@@ -317,7 +280,8 @@ export class MainPage implements OnDestroy {
         }
       }
     }
-    const cleanTag = stripToolSuffix(tag);
+    const normalizedTag = normalizeToolTag(tag);
+    const cleanTag = stripToolSuffix(normalizedTag);
     const host = queryParams['host'];
     if (
       (host === ALL_HOSTS && !ALL_HOSTS_SUPPORTED_TOOLS.has(cleanTag)) ||
@@ -331,7 +295,7 @@ export class MainPage implements OnDestroy {
       delete queryParams['hosts'];
     }
     queryParams['run'] = this.currentRun;
-    queryParams['tag'] = tag;
+    queryParams['tag'] = normalizedTag;
     if (this.isNewNavEnabled) {
       queryParams['new_nav'] = 'true';
     }
@@ -414,12 +378,12 @@ export class MainPage implements OnDestroy {
   }
 
   isToolPinned(tag: string): boolean {
-    const cleanTag = tag && tag.endsWith('@') ? tag.slice(0, -1) : tag || '';
+    const cleanTag = normalizeToolTag(stripToolSuffix(tag));
     return this.pinnedTools.has(cleanTag);
   }
 
   onToolPinnedChange(tag: string, pinned: boolean) {
-    const cleanTag = tag && tag.endsWith('@') ? tag.slice(0, -1) : tag || '';
+    const cleanTag = normalizeToolTag(stripToolSuffix(tag));
     if (pinned) {
       this.pinnedTools.add(cleanTag);
     } else {
@@ -440,7 +404,11 @@ export class MainPage implements OnDestroy {
       }
       const pinnedJson = window.localStorage.getItem('xprof_pinned_tools');
       if (pinnedJson) {
-        this.pinnedTools = new Set((JSON.parse(pinnedJson) as string[]) || []);
+        this.pinnedTools = new Set(
+          ((JSON.parse(pinnedJson) as string[]) || []).map((tag) =>
+            normalizeToolTag(stripToolSuffix(tag)),
+          ),
+        );
       }
     } catch {
       // Ignore JSON parse errors.

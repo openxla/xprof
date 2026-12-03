@@ -3976,7 +3976,9 @@ def _six_gate_v1_fa_checks(
 # with a prior on C (`_dc_column_prior`). The same check catches a small gain
 # error on one column: its error is below the block and spike bounds at each
 # element, but adds up over the column. Extra noise that B takes in (the same
-# variance in every element) is bounded only by the global SQNR floor.
+# variance in every element) raises the block and spike bounds of every
+# element, so it can hide a local error. The checks cap B by the noise budget
+# of the rounding sources (`_dc_flat_cap`).
 
 # Safety factor on the block-noise bound (3 dB). The bound is the chi-square
 # quantile for normal e. If e has kurtosis kappa (3 for normal e, 1.8 for one
@@ -4082,6 +4084,18 @@ _DC_FIT_ITERATIONS = 5
 # Floor of the fit variance relative to its largest bin. 1e-12 caps the
 # weight ratio at 1e24, so the weighted sums stay finite in float64.
 _DC_FIT_REL_FLOOR = 1e-12
+# Share of the noise power that the global floor allows, as the smallest flat
+# noise budget of `_dc_flat_cap`. Under AUTO the floor is 6 dB below the
+# expected SQNR, so a quarter of its noise power is the expected rounding
+# noise. An explicit floor below the expected SQNR (the caller allows more
+# sources) widens the budget by the same rule.
+_DC_FLAT_FLOOR_SHARE = 0.25
+# Smallest B that `_dc_flat_cap` allows, as a share of the budget q P. The
+# rounding part A mean(v) of one honest rounding is about q P (the
+# expected SQNR follows the same rounding model), so q P - A mean(v) is near 0
+# and leaves no room for small honest noise that does not scale with v. A
+# quarter of the budget adds at most 1 dB to the variance of such a leaf.
+_DC_FLAT_MIN_SHARE = 0.25
 
 # A rounding format: (nmant, minexp, emax, block), see `_dc_formats`.
 _DcFormat = tuple[int, int, int, int]
@@ -4527,8 +4541,10 @@ def _dc_bounded_lsq3(g: np.ndarray, r: np.ndarray) -> np.ndarray:
 
 def _dc_fit(
     ctx: _LeafContext, fmts: Sequence[_DcFormat]
-) -> tuple[float, float, float, int, list[np.ndarray | None]]:
-  """Fits E[e**2] = A v + B. Returns (A, B, v_min, block count, cols).
+) -> tuple[
+    float, float, float, tuple[float, float], int, list[np.ndarray | None]
+]:
+  """Fits E[e**2] = A v + B. Returns (A, B, v_min, means, blocks, cols).
 
   The fit is weighted least squares with weights 1 / (A v + B)**2, the inverse
   variance of e**2 for normal e, so that a few large elements do not set A.
@@ -4541,13 +4557,16 @@ def _dc_fit(
     fmts: The output of `_dc_formats`.
 
   Returns:
-    A tuple (A, B, v_min, block count, cols). v_min is the smallest mean v of
+    A tuple (A, B, v_min, means, block count, cols). means is (mean v, mean
+    y**2) over the elements of the fit bins (v > 0). v_min is the smallest
+    mean v of
     a fit bin. When no bin has v > 0 (for example a reference of zeros), it is
     the variance of the finest subnormal step, from `_dc_subnormal_var`. cols
     holds the column means of y**2 per shard, from `_DcColEnergy`.
   """
   # Bin 0 holds v = 0. Bin k > 0 holds frexp exponent k - _DC_BIN_OFFSET.
-  sums = np.zeros((5, 2 * _DC_BIN_OFFSET))  # n, v, v**2, e**2, e**2 v
+  # n, v, v**2, e**2, e**2 v, y**2
+  sums = np.zeros((6, 2 * _DC_BIN_OFFSET))
   n_blocks = 0
   cols = _DcColEnergy(ctx)
   for s_i, sl in ctx.row_tiles:
@@ -4562,7 +4581,7 @@ def _dc_fit(
     v, e2 = v.ravel()[mk], np.square(c - y).ravel()[mk]
     k = np.where(v > 0.0, np.frexp(v)[1] + _DC_BIN_OFFSET, 0)
     k = np.clip(k, 0, 2 * _DC_BIN_OFFSET - 1)
-    for row, w in enumerate((None, v, v * v, e2, e2 * v)):
+    for row, w in enumerate((None, v, v * v, e2, e2 * v, y2.ravel()[mk])):
       sums[row] += np.bincount(k, w, minlength=2 * _DC_BIN_OFFSET)
     n_blocks += y.shape[0] * (-(-y.shape[1] // ctx.block_size))
   # Bin 0 (reference zeros) stays out of the fit. It holds no information on
@@ -4577,10 +4596,11 @@ def _dc_fit(
         _DC_MIN_A,
         0.0,
         _dc_subnormal_var(ctx, fmts),
+        (0.0, 0.0),
         n_blocks,
         cols.means(),
     )
-  n_k, v_k, v2_k, e_k, ev_k = sums[:, fit_bins]
+  n_k, v_k, v2_k, e_k, ev_k, y2_k = sums[:, fit_bins]
   v_min = float(np.min(v_k / n_k))
   # Start from A = 1 and B = mean(e**2). Then a single large element that is
   # exact in the output format (e = 0, large v) gets a small weight from the
@@ -4620,7 +4640,83 @@ def _dc_fit(
       b_fit = float(np.sum(w * np.maximum(e_k - _DC_MIN_A * v_k, 0.0)) / sw)
     elif b_fit < 0.0:
       a_fit, b_fit = max(_DC_MIN_A, float(swev / swv2)), 0.0
-  return a_fit, b_fit, v_min, n_blocks, cols.means()
+  n_fit = float(np.sum(n_k))
+  means = (float(np.sum(v_k)) / n_fit, float(np.sum(y2_k)) / n_fit)
+  return a_fit, b_fit, v_min, means, n_blocks, cols.means()
+
+
+def _dc_partial_noise_model(precision: PrecisionSpec) -> bool:
+  """Returns True when the expected SQNR of `precision` leaves out a source.
+
+  This is so for integer formats, block-scaled formats (their error follows
+  the largest element of each block, not the element), and an accumulator
+  narrower than float32 with an unknown reduction length. The format-based
+  bounds of the derived checks (`_dc_flat_cap`, `_dc_column_prior`) then do
+  not hold.
+
+  Args:
+    precision: The rounding sources of the leaf.
+  """
+  names = [
+      *precision.operand_dtypes,
+      precision.output_dtype,
+      precision.accumulator_dtype,
+  ]
+  return bool(
+      _integer_formats(precision)
+      or any(n is not None and n.lower() in BLOCK_SCALED_FORMATS for n in names)
+      or (
+          precision.accumulator_dtype is not None
+          and precision.reduction_length is None
+          and _format_sqnr_db(precision.accumulator_dtype) is not None
+      )
+  )
+
+
+def _dc_flat_cap(
+    precision: PrecisionSpec,
+    threshold_db: float,
+    a: float,
+    b: float,
+    means: tuple[float, float],
+) -> float:
+  """Returns the fitted B, capped by the noise budget of the rounding sources.
+
+  B is the variance that every element gets on top of its rounding variance.
+  The fit sets B from the error of the candidate, so a candidate that adds
+  flat noise up to the global floor raises B, and with it the block and spike
+  bounds of every element. A local error then passes under the flat noise.
+  The cap bounds the flat part of the fitted model, A mean(v) + B, by the
+  budget q P, and keeps at least _DC_FLAT_MIN_SHARE of the budget for B. P is
+  the mean y**2 and mean(v) the mean v of the fit elements (v > 0), so zero
+  padding does not change the cap. q is the larger of 10**(-E / 10), with E
+  the expected SQNR of the rounding sources (`expected_sqnr_db`), and
+  _DC_FLAT_FLOOR_SHARE times the noise power that the global floor allows.
+  The energy term C h stays free: it holds the noise of high-energy rows and
+  columns, which a flat budget does not model.
+
+  The cap does not apply when the expected SQNR leaves out a source
+  (`_dc_partial_noise_model`).
+
+  Args:
+    precision: The rounding sources of the leaf.
+    threshold_db: The global floor.
+    a: The fitted A.
+    b: The fitted B.
+    means: (mean v, mean y**2) of the fit elements, from `_dc_fit`.
+
+  Returns:
+    min(B, max(q P - A mean(v), _DC_FLAT_MIN_SHARE q P)), or B when the cap
+    does not apply.
+  """
+  if b <= 0.0 or _dc_partial_noise_model(precision):
+    return b
+  q = _DC_FLAT_FLOOR_SHARE * 10.0 ** (-threshold_db / 10.0)
+  if (exp := expected_sqnr_db(precision)) is not None:
+    q = max(q, 10.0 ** (-exp[0] / 10.0))
+  v_mean, y2_mean = means
+  budget = q * y2_mean
+  return min(b, max(budget - a * v_mean, _DC_FLAT_MIN_SHARE * budget))
 
 
 def _dc_window_corr(
@@ -5246,10 +5342,8 @@ def _dc_column_prior(precision: PrecisionSpec, c: float) -> tuple[float, float]:
 
   The prior does not hold when the expected SQNR leaves out a source: a spec
   without operand dtypes (the caller gives only the output format, and the
-  kernel can round its inputs to a narrower one), integer formats,
-  block-scaled formats (their error follows the largest element of each
-  block, not the element), and an accumulator narrower than float32 with an
-  unknown reduction length. C is then not capped.
+  kernel can round its inputs to a narrower one), or one of the cases of
+  `_dc_partial_noise_model`. C is then not capped.
 
   Args:
     precision: The rounding sources of the leaf.
@@ -5259,21 +5353,10 @@ def _dc_column_prior(precision: PrecisionSpec, c: float) -> tuple[float, float]:
     The C of the column-noise variance, and its safety factor on top of
     _DC_BLOCK_SAFETY.
   """
-  names = [
-      *precision.operand_dtypes,
-      precision.output_dtype,
-      precision.accumulator_dtype,
-  ]
   if (
       c <= 0.0
       or not precision.operand_dtypes
-      or _integer_formats(precision)
-      or any(n is not None and n.lower() in BLOCK_SCALED_FORMATS for n in names)
-      or (
-          precision.accumulator_dtype is not None
-          and precision.reduction_length is None
-          and _format_sqnr_db(precision.accumulator_dtype) is not None
-      )
+      or _dc_partial_noise_model(precision)
       or (exp := expected_sqnr_db(precision)) is None
   ):
     return c, _DC_COLUMN_SAFETY
@@ -6641,13 +6724,16 @@ def _derived_checks(
     centered_snr_db and min_delta_sqnr_db, and the failed checks.
   """
   fmts = _dc_formats(ctx)
-  a_fit, b_fit, v_min, n_blocks, cols = _dc_fit(ctx, fmts)
+  a_fit, b_fit, v_min, means, n_blocks, cols = _dc_fit(ctx, fmts)
   # A block of reference zeros has sigma**2 = B, which is 0 when the other
   # elements show no noise beyond their rounding. Its error is then graded
   # against the smallest honest rounding variance of the leaf.
   a_plain, b_plain, c_fit = a_fit, b_fit, 0.0
   if any(col is not None for col in cols):
     a_fit, b_fit, c_fit = _dc_fit_energy(ctx, fmts, (a_fit, b_fit), cols)
+  # The B of `_dc_fit` stays free: the correlation gate and the shards
+  # without an energy term use it, and they do not grade single elements.
+  b_fit = _dc_flat_cap(ctx.precision, ctx.threshold_db, a_fit, b_fit, means)
   fit = _DcFit(
       a=a_fit,
       b=b_fit,

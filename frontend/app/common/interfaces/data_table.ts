@@ -34,8 +34,7 @@ declare interface GeneralProperty {
 // which is the contract between XProf FE and BE (API implementation also has p
 // as optional)
 // We partially extends the gviz interface to enable that
-export interface SimpleDataTable
-  extends Partial<google.visualization.DataObject> {}
+export interface SimpleDataTable extends Partial<google.visualization.DataObject> {}
 
 /* tslint:disable enforce-name-casing */
 /** The base interface for properties of meta host-op table. */
@@ -101,8 +100,7 @@ export declare interface RecommendationResult extends SimpleDataTable {
 }
 
 /** The base interface for a normalized accelerator performance. */
-export declare interface NormalizedAcceleratorPerformance
-  extends SimpleDataTable {
+export declare interface NormalizedAcceleratorPerformance extends SimpleDataTable {
   p?: Record<string, string> /* Normalized accelerator performance property */;
 }
 
@@ -447,9 +445,3 @@ export declare interface InferenceProfileData extends SimpleDataTable {
 export type InferenceProfileTable =
   | InferenceProfileMetadata
   | InferenceProfileData;
-/**
- * The following comment is used to pin this file to prettier version 3.6.2
- * Please do not remove this comment block and ensure it remains at the end of the file.
- * See go/prettier_upgrade_pinning for more details.
- */
-// g3-format-v_3_6_2

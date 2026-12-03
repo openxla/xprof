@@ -33,14 +33,20 @@ import {
   map,
   switchMap,
   takeUntil,
+  withLatestFrom,
 } from 'rxjs/operators';
 
 import {
   API_PREFIX,
+  LLO_DEBUG_TAG,
   PLUGIN_NAME,
 } from 'org_xprof/frontend/app/common/constants/constants';
 import {HostMetadata} from 'org_xprof/frontend/app/common/interfaces/hosts';
 import {NavigationEvent} from 'org_xprof/frontend/app/common/interfaces/navigation_event';
+import {
+  escapeHtml,
+  getKernelViewerLink,
+} from 'org_xprof/frontend/app/common/utils/utils';
 import {
   type EntrySelectedEventDetail,
   type EventsSelectedEventDetail,
@@ -78,11 +84,16 @@ import {
 } from 'org_xprof/frontend/app/components/trace_viewer_v2/trace_helper/event_args_keys';
 import {DataServiceV2} from 'org_xprof/frontend/app/services/data_service_v2/data_service_v2';
 import {SOURCE_CODE_SERVICE_INTERFACE_TOKEN} from 'org_xprof/frontend/app/services/source_code_service/source_code_service_interface';
-import {getHostsState} from 'org_xprof/frontend/app/store/selectors';
+import {
+  getCurrentRun,
+  getHostsState,
+  getTagsState,
+} from 'org_xprof/frontend/app/store/selectors';
 import {
   COLOR_PALETTE_PROMPTED_STORAGE_KEY,
   COLOR_PALETTE_STORAGE_KEY,
   COLOR_PALETTES,
+  CUSTOM_CALL_HLO_CATEGORY,
   CUSTOM_COLORS_STORAGE_KEY,
   CUSTOM_PALETTE_NAME,
   DEFAULT_PALETTE,
@@ -97,6 +108,7 @@ import {
   getConnectedStepGroupLinkText,
   getSingleStepGroupLinkText,
   HLO_OP_STATS_TOOL_NAME,
+  KERNEL_VIEWER_TOOL_NAME,
   NAV_KEYBOARD_ACCELERATION_STORAGE_KEY,
   NAV_KEYBOARD_ZOOM_SPEED_STORAGE_KEY,
   NAV_PAN_SPEED_STORAGE_KEY,
@@ -268,6 +280,7 @@ export class TraceViewer implements OnInit, AfterViewInit, OnDestroy {
   pathPrefix = '';
   sourceCodeServiceIsAvailable = false;
   hostList: string[] = [];
+  private tags: string[] = [];
   enableFastMode = extractFastModeFromQueryParams({
     searchParams: this.dataService.getSearchParams?.(),
   });
@@ -630,6 +643,35 @@ export class TraceViewer implements OnInit, AfterViewInit, OnDestroy {
         this.update(this.navigationEvent);
       });
 
+    this.store
+      .select(getTagsState)
+      .pipe(
+        withLatestFrom(this.store.select(getCurrentRun)),
+        takeUntil(this.destroyed),
+      )
+      .subscribe(([tags, currentRun]: [string[], string]) => {
+        const hadLloDebugTag = this.hasLloDebugTag;
+        this.tags = tags ?? [];
+        this.createKernelViewerLink();
+        // Tags can arrive after the legacy viewer's URL is set; update only
+        // when `llo_debug` flips for the active run so unrelated tag updates
+        // or in-flight run switches do not reload a stale viewer.
+        const isCurrentRun =
+          !currentRun || currentRun === this.navigationEvent.run;
+        if (
+          !this.useTraceViewerV2 &&
+          this.hasLloDebugTag !== hadLloDebugTag &&
+          isCurrentRun &&
+          this.url &&
+          this.url !== 'about:blank'
+        ) {
+          this.url = this.url.replace(
+            /([?&]llo_debug=)(true|false)/,
+            `$1${this.hasLloDebugTag}`,
+          );
+        }
+      });
+
     // Event listeners are handled by TraceViewerContainer.
     // WASM initialization is triggered via the child component's
     // (initializeWasm) output event once the canvas element is fully
@@ -873,7 +915,9 @@ export class TraceViewer implements OnInit, AfterViewInit, OnDestroy {
         isStreaming
       }&is_oss=true&trace_data_url=${encodeURIComponent(
         traceDataUrl,
-      )}&source_code_service=${this.sourceCodeServiceIsAvailable}`;
+      )}&source_code_service=${
+        this.sourceCodeServiceIsAvailable
+      }&llo_debug=${this.hasLloDebugTag}`;
     }
   }
 
@@ -1386,6 +1430,10 @@ export class TraceViewer implements OnInit, AfterViewInit, OnDestroy {
     this.createCrossToolLinks();
     this.maybeFetchAdjacentNodes();
   }
+  private get hasLloDebugTag(): boolean {
+    return this.tags.includes(LLO_DEBUG_TAG);
+  }
+
   /**
    * Creates a cross-tool link `<div>` containing an anchor to the given
    * tool.
@@ -1401,13 +1449,22 @@ export class TraceViewer implements OnInit, AfterViewInit, OnDestroy {
       sessionId: this.sessionId || this.navigationEvent.run || '',
       params,
     });
-    if (!toolLinkHref) {
-      return `<div>${toolLabel}: Error creating link</div>`;
+    return this.formatCrossToolLinkHtml(toolLabel, toolLinkHref, text);
+  }
+
+  private formatCrossToolLinkHtml(
+    toolLabel: string,
+    url: string,
+    text: string,
+  ): string {
+    const escapedLabel = escapeHtml(toolLabel);
+    if (!url) {
+      return `<div>${escapedLabel}: Error creating link</div>`;
     }
-    const escapedText = text.replace(/"/g, '&quot;');
-    return `<div>${toolLabel}: <a href="${
-      toolLinkHref
-    }" target="_blank" rel="noopener noreferrer" title="${escapedText}">${text}</a></div>`;
+    const escapedText = escapeHtml(text);
+    return `<div>${escapedLabel}: <a href="${escapeHtml(
+      url,
+    )}" target="_blank" rel="noopener noreferrer" title="${escapedText}">${escapedText}</a></div>`;
   }
 
   private isSourceCodeTrack(): boolean {
@@ -1431,6 +1488,7 @@ export class TraceViewer implements OnInit, AfterViewInit, OnDestroy {
     this.createRooflineModelLink();
     this.createGraphViewerLink();
     this.createHloOpStatsLink();
+    this.createKernelViewerLink();
     this.createStepGroupLink();
   }
 
@@ -1553,6 +1611,52 @@ export class TraceViewer implements OnInit, AfterViewInit, OnDestroy {
       HLO_OP_STATS_TOOL_NAME[1],
       {'hlo_op_name': hloOp},
       `See HLO op stats for ${hloOp}`,
+    );
+  }
+
+  /**
+   * Links custom call XLA ops, e.g. Pallas kernels, to their static schedule in
+   * the Kernel Viewer when the session has kernel debug info (`llo_debug` tag).
+   */
+  private createKernelViewerLink() {
+    if (!this.selectedEvent?.args) {
+      return;
+    }
+    if (!this.hasLloDebugTag) {
+      this.selectedEvent.kernelViewerLinkHtml = undefined;
+      return;
+    }
+    const args = this.selectedEvent.args as Record<string, string>;
+    if (args['hlo_category'] !== CUSTOM_CALL_HLO_CATEGORY) {
+      return;
+    }
+    const hloOp =
+      args[HLO_OP] || (this.isSourceCodeTrack() ? '' : this.selectedEvent.name);
+    if (!hloOp) {
+      return;
+    }
+    const pid = this.selectedEvent.pid;
+    const host =
+      (pid !== undefined ? this.pidToHostMap.get(pid) : '') ||
+      this.filterSelectedHosts[0] ||
+      this.getCurrentHost();
+    const resolvedHloModule = resolveHloModule(
+      this.selectedEvent.hloModule,
+      args,
+    );
+    const {url, tooltip} = getKernelViewerLink({
+      sessionId: this.sessionId || this.navigationEvent.run || '',
+      dataService: this.dataService,
+      kernelName: hloOp,
+      hloModule: isInvalidHloModule(resolvedHloModule)
+        ? undefined
+        : resolvedHloModule,
+      host,
+    });
+    this.selectedEvent.kernelViewerLinkHtml = this.formatCrossToolLinkHtml(
+      KERNEL_VIEWER_TOOL_NAME[1],
+      url,
+      tooltip,
     );
   }
 

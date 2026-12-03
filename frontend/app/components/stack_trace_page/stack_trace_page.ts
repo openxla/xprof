@@ -1,7 +1,14 @@
-import {Component, inject, Injector, OnDestroy, ChangeDetectionStrategy} from '@angular/core';
+import {
+  ChangeDetectionStrategy,
+  Component,
+  inject,
+  Injector,
+  OnDestroy,
+} from '@angular/core';
 import {ActivatedRoute, Params} from '@angular/router';
 import {
   createSessionIdResolver,
+  extractProgramIdFromHloModuleName,
   getSessionIdFromParams,
 } from 'org_xprof/frontend/app/common/utils/utils';
 import {SOURCE_CODE_SERVICE_INTERFACE_TOKEN} from 'org_xprof/frontend/app/services/source_code_service/source_code_service_interface';
@@ -21,7 +28,8 @@ import {takeUntil} from 'rxjs/operators';
  * various IR text mapping.
  */
 @Component({
-  changeDetection: ChangeDetectionStrategy.Default,standalone: false,
+  changeDetection: ChangeDetectionStrategy.Default,
+  standalone: false,
   selector: 'stack-trace-page',
   templateUrl: './stack_trace_page.ng.html',
   styleUrls: ['./stack_trace_page.scss'],
@@ -51,25 +59,25 @@ export class StackTracePage implements OnDestroy {
     // We temporarily use the service to check if it is available and show
     // UI accordingly.
     const sourceCodeService = this.injector.get(
-        SOURCE_CODE_SERVICE_INTERFACE_TOKEN,
-        null,
+      SOURCE_CODE_SERVICE_INTERFACE_TOKEN,
+      null,
     );
-    sourceCodeService?.isAvailable()
-        .pipe(takeUntil(this.destroyed))
-        .subscribe((isAvailable) => {
-          this.sourceCodeServiceIsAvailable = isAvailable;
-        });
+    sourceCodeService
+      ?.isAvailable()
+      .pipe(takeUntil(this.destroyed))
+      .subscribe((isAvailable) => {
+        this.sourceCodeServiceIsAvailable = isAvailable;
+      });
     const resolveSessionId = createSessionIdResolver(this.sessionIdKey);
     combineLatest([
       this.route.params ?? of({}),
       this.route.queryParams ?? of({}),
     ])
-        .pipe(takeUntil(this.destroyed))
-        .subscribe(([params, queryParams]) => {
-          this.sessionId =
-              resolveSessionId(params, queryParams, this.sessionId);
-          this.processQueryParams(queryParams);
-        });
+      .pipe(takeUntil(this.destroyed))
+      .subscribe(([params, queryParams]) => {
+        this.sessionId = resolveSessionId(params, queryParams, this.sessionId);
+        this.processQueryParams(queryParams);
+      });
   }
 
   processQueryParams(params: Params) {
@@ -77,11 +85,13 @@ export class StackTracePage implements OnDestroy {
     this.hloOp = params[this.hloOpKey] || '';
     this.sourceFileAndLineNumber = params[this.sourceKey] || '';
     this.stackTrace = params[this.stackTraceKey] || '';
-    const regex = /\((.*?)\)/;
-    const programIdMatch = this.hloModule.match(regex);
-    this.programId = programIdMatch ? programIdMatch[1] : '';
+    this.programId = extractProgramIdFromHloModuleName(this.hloModule);
     this.sessionId = getSessionIdFromParams(
-        undefined, params, this.sessionId, this.sessionIdKey);
+      undefined,
+      params,
+      this.sessionId,
+      this.sessionIdKey,
+    );
     this.opCategory = params[this.opCategoryKey] || '';
   }
 

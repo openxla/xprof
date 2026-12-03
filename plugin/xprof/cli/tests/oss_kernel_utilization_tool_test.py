@@ -1,12 +1,16 @@
 import json
+import re
 from typing import Any
 from unittest import mock
 
 from absl.testing import absltest
 from absl.testing import parameterized
 from xprof.cli.internal import decorators
+from xprof.cli.internal import kernel_utilization_utils
+from xprof.cli.internal.oss import kernel_stats_tools
 from xprof.cli.internal.oss import xprof_client
 from xprof.cli.tools.oss import get_kernel_utilization_tool
+from xprof.convert import raw_to_tool_data
 
 try:
   from tensorflow.tsl.profiler.protobuf import xplane_pb2  # pylint: disable=g-direct-tensorflow-import,g-import-not-at-top
@@ -275,7 +279,7 @@ class OssKernelUtilizationToolTest(parameterized.TestCase):
       )
 
   @mock.patch.object(
-      get_kernel_utilization_tool.kernel_stats_tools,
+      kernel_stats_tools,
       "get_kernel_stats",
       autospec=True,
       spec_set=True,
@@ -344,7 +348,7 @@ class OssKernelUtilizationToolTest(parameterized.TestCase):
       dict(testcase_name="device_filter", device=3, expected_device="TPU:3"),
   )
   @mock.patch.object(
-      get_kernel_utilization_tool.kernel_stats_tools,
+      kernel_stats_tools,
       "get_kernel_stats",
       autospec=True,
       spec_set=True,
@@ -401,121 +405,101 @@ class OssKernelUtilizationToolTest(parameterized.TestCase):
     self.assertEqual(second_fetch_kwargs["duration_us"], "50.0")
 
   @mock.patch.object(
-      get_kernel_utilization_tool.kernel_stats_tools,
+      kernel_stats_tools,
       "get_kernel_stats",
       autospec=True,
       spec_set=True,
   )
-  def test_get_kernel_utilization_all_zero_raises_runtime_error(
-      self, mock_get_kernel_stats
+  @mock.patch.object(
+      get_kernel_utilization_tool,
+      "_load_local_trace_files",
+      autospec=True,
+      return_value=([b"trace_bytes"], ["/tmp/mock.xplane.pb"]),
+  )
+  @mock.patch.object(
+      kernel_utilization_utils,
+      "fetch_utilization_dict",
+      autospec=True,
+  )
+  def test_mode2_reuses_loaded_trace_bytes_across_per_kernel_recomputes(
+      self, mock_fetch_dict, mock_load_files, mock_get_kernel_stats
   ):
-    zero_response = json.dumps({
+    mixed = {
         "status": "SUCCESS",
         "devices": [{
             "device_id": 0,
-            "device_type": "TPU v7x",
-            "kernels": [{
-                "kernel_name": "matmul_optimized.1",
-                "duration_us": 0.0,
-                "mxu_utilization": 0.0,
-                "other_metrics": {},
-            }],
+            "kernels": [
+                {"kernel_name": "k1", "duration_us": 0.0},
+                {"kernel_name": "k2", "duration_us": 0.0},
+            ],
         }],
-    })
-    self.mock_client.fetch.return_value = (
-        None,
-        zero_response.encode("utf-8"),
+    }
+    p1 = {
+        "status": "SUCCESS",
+        "devices": [{
+            "device_id": 0,
+            "kernels": [{"kernel_name": "k1", "duration_us": 10.0}],
+        }],
+    }
+    p2 = {
+        "status": "SUCCESS",
+        "devices": [{
+            "device_id": 0,
+            "kernels": [{"kernel_name": "k2", "duration_us": 20.0}],
+        }],
+    }
+    mock_fetch_dict.side_effect = [mixed, p1, p2]
+    mock_get_kernel_stats.return_value = json.dumps([
+        {"kernel_name": "k1", "avg_duration_us": 10.0},
+        {"kernel_name": "k2", "avg_duration_us": 20.0},
+    ])
+
+    result = get_kernel_utilization_tool.get_kernel_utilization(
+        session_id="/tmp/mock.xplane.pb",
+        output_format="dict",
+        bypass_cache=True,
     )
-    mock_get_kernel_stats.return_value = json.dumps(
-        {"info": "No kernel stats found for session session_all_zero"}
+    assert isinstance(result, dict)
+    self.assertEqual(
+        [k["duration_us"] for k in result["devices"][0]["kernels"]],
+        [10.0, 20.0],
+    )
+    mock_load_files.assert_called_once_with("/tmp/mock.xplane.pb")
+    mock_get_kernel_stats.assert_called_once_with(
+        b"trace_bytes",
+        kernel_name=None,
+        limit=0,
+        device_to_use=None,
+        bypass_cache=True,
+    )
+    self.assertEqual(mock_fetch_dict.call_count, 3)
+    for call in mock_fetch_dict.call_args_list:
+      self.assertEqual(
+          call.kwargs["loaded_files"],
+          ([b"trace_bytes"], ["/tmp/mock.xplane.pb"]),
+      )
+
+  def test_mode2_no_data_from_directory_names_the_directory(self):
+    temp_dir = self.create_tempdir()
+    temp_dir.create_file("a.xplane.pb", content=b"a")
+    temp_dir.create_file("b.xplane.pb", content=b"b")
+    self.enter_context(
+        mock.patch.object(
+            raw_to_tool_data,
+            "xspace_to_tools_data_from_byte_string",
+            autospec=True,
+            return_value=(b"", None),
+        )
     )
 
     with self.assertRaisesRegex(
-        RuntimeError, "Hardware counter duration is 0.0 us"
+        RuntimeError,
+        re.escape(f"from file {temp_dir.full_path!r}: no data returned"),
     ):
       get_kernel_utilization_tool.get_kernel_utilization(
-          session_id="session_all_zero",
+          session_id=temp_dir.full_path,
           bypass_cache=True,
       )
-
-  def test_get_kernel_utilization_clamps_metrics(self):
-    unclamped_response = json.dumps({
-        "status": "SUCCESS",
-        "devices": [{
-            "device_id": 0,
-            "device_type": "TPU v6e",
-            "kernels": [{
-                "kernel_name": "run_pallas.1",
-                "duration_us": 5809.5,
-                "mxu_utilization": 150.0,
-                "other_metrics": {
-                    "Avg XLU Busy": {
-                        "utilization_percent": 3021.66,
-                    },
-                    "No MXU Busy": 343327.68,
-                    "No XLU Busy": 9999.0,
-                    "Raw Counter Ratio": 250.0,
-                },
-            }],
-        }],
-    })
-    self.mock_client.fetch.return_value = (
-        None,
-        unclamped_response.encode("utf-8"),
-    )
-    result = get_kernel_utilization_tool.get_kernel_utilization(
-        session_id="session_unclamped",
-        output_format="dict",
-        bypass_cache=True,
-    )
-    self.assertIsInstance(result, dict)
-    assert isinstance(result, dict)
-    kernel = result["devices"][0]["kernels"][0]
-    self.assertEqual(kernel["mxu_utilization"], 100.0)
-    self.assertEqual(
-        kernel["other_metrics"]["Avg XLU Busy"]["utilization_percent"], 100.0
-    )
-    self.assertEqual(kernel["other_metrics"]["No MXU Busy"], 0.0)
-    self.assertEqual(kernel["other_metrics"]["No XLU Busy"], 0.0)
-    self.assertEqual(kernel["other_metrics"]["Raw Counter Ratio"], 100.0)
-
-  def test_get_kernel_utilization_normalizes_idle_complements(self):
-    response = json.dumps({
-        "status": "SUCCESS",
-        "devices": [{
-            "device_id": 0,
-            "device_type": "TPU v7x",
-            "kernels": [{
-                "kernel_name": "matmul_optimized.1",
-                "duration_us": 88.445,
-                "mxu_utilization": 39.0,
-                "other_metrics": {
-                    "Avg XLU Busy": 10.0,
-                    "No MXU Busy": 343327.68,
-                    "No XLU Busy": 5000.0,
-                },
-            }],
-        }],
-    })
-    self.mock_client.fetch.return_value = (
-        None,
-        response.encode("utf-8"),
-    )
-    result = get_kernel_utilization_tool.get_kernel_utilization(
-        session_id="session_complements",
-        output_format="dict",
-        bypass_cache=True,
-    )
-    self.assertIsInstance(result, dict)
-    assert isinstance(result, dict)
-    kernel = result["devices"][0]["kernels"][0]
-    self.assertAlmostEqual(kernel["mxu_utilization"], 39.0, places=2)
-    self.assertAlmostEqual(
-        kernel["other_metrics"]["No MXU Busy"], 61.0, places=2
-    )
-    self.assertAlmostEqual(
-        kernel["other_metrics"]["No XLU Busy"], 90.0, places=2
-    )
 
 
 if __name__ == "__main__":

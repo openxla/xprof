@@ -266,6 +266,8 @@ def _populate_roofline_fallback(
     client: xprof_client.CachedXprofClient,
     session_id: str,
     performance_summary: dict[str, Any],
+    *,
+    bypass_cache: bool = False,
 ) -> None:
   """Plumbs roofline metrics into performance_summary if missing or 0.0%."""
   flop_roofline = performance_summary.get(
@@ -289,11 +291,13 @@ def _populate_roofline_fallback(
     result = client.fetch(
         tool_name="roofline_model.json",
         session_id=session_id,
+        bypass_cache=bypass_cache,
     )
     if not result or (isinstance(result, tuple) and not result[1]):
       result = client.fetch(
           tool_name="roofline_model",
           session_id=session_id,
+          bypass_cache=bypass_cache,
       )
     if isinstance(result, tuple) and len(result) == 2:
       _, data = result
@@ -316,9 +320,14 @@ def _populate_roofline_fallback(
     if not rows:
       return
 
-    row_cells = rows[0].get("c", [])
-    vals = [c.get("v") if isinstance(c, dict) else c for c in row_cells]
-    prog_dict = dict(zip(cols, vals))
+    def _extract_row(row: dict[str, Any]) -> dict[str, Any]:
+      vals = [
+          cell.get("v") if isinstance(cell, dict) else cell
+          for cell in row.get("c", [])
+      ]
+      return dict(zip(cols, vals))
+
+    prog_dict = _extract_row(rows[0])
 
     def safe_float(val: Any) -> float | None:
       if val is None:
@@ -364,40 +373,17 @@ def _populate_roofline_fallback(
           operational_intensity, 4
       )
 
-    custom_call_share_pct = 0.0
-    prog_cells = rows[0].get("c", []) if rows else []
-    prog_vals = [
-        cell.get("v") if isinstance(cell, dict) else cell for cell in prog_cells
-    ]
-    prog_dict = dict(zip(cols, prog_vals))
     prog_total = safe_float(prog_dict.get("total_self_time_percent"))
-    percent_scale = (
-        100.0 if (prog_total is None or prog_total <= 1.0 + 1e-6) else 1.0
+    custom_call_share_pct = (
+        get_roofline_model_tool.compute_custom_call_share_pct(
+            rows[1:],
+            row_to_dict=_extract_row,
+            prog_total=prog_total,
+            session_id=session_id,
+            client=client,
+            bypass_cache=bypass_cache,
+        )
     )
-    seen_custom_call_keys = set()
-    for row in rows[1:]:
-      row_cells = row.get("c", [])
-      row_vals = [
-          cell.get("v") if isinstance(cell, dict) else cell
-          for cell in row_cells
-      ]
-      row_dict = dict(zip(cols, row_vals))
-      op_name = str(row_dict.get("operation") or row_dict.get("hlo_name", ""))
-      op_category = str(
-          row_dict.get("category") or row_dict.get("hlo_category", "")
-      )
-      op_key = (int(safe_float(row_dict.get("rank")) or 0), op_name)
-      if op_key in seen_custom_call_keys:
-        continue
-      if op_name.startswith("custom-call") or op_category.lower() in (
-          "custom-call",
-          "custom_call",
-      ):
-        seen_custom_call_keys.add(op_key)
-        val = safe_float(row_dict.get("total_self_time_percent"))
-        if val is not None:
-          custom_call_share_pct += val * percent_scale
-    custom_call_share_pct = min(round(custom_call_share_pct, 2), 100.0)
     if custom_call_share_pct >= 10.0:
       performance_summary["custom_call_share_pct"] = custom_call_share_pct
       performance_summary["custom_call_warning"] = (
@@ -781,7 +767,9 @@ def get_overview(
         hardware_unavailable=all_p_dict.get(_HARDWARE_UNAVAILABLE_KEY),
         device_type=all_p_dict.get("device_type"),
     )
-    _populate_roofline_fallback(client, session_id, performance_summary)
+    _populate_roofline_fallback(
+        client, session_id, performance_summary, bypass_cache=bypass_cache
+    )
 
     # Extract Run Environment
     run_environment = {}

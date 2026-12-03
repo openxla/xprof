@@ -36,6 +36,11 @@ callback, and the strict path holds at most one tile of a leaf as float64 at a
 time. Callers can thus keep large leaves on a device and copy one tile at a
 time.
 
+`audit_leaf` also takes JAX arrays directly, sharded or not. The fixed-shape
+passes then run on the device of each shard through a backend module
+(`sqnr_stats_jax`), which `sqnr` loads only when the arrays are JAX arrays.
+Importing this module imports no array framework.
+
 Public API:
   audit_leaf: Audits one output leaf (one or more shards) and runs the checks.
   compute_sqnr: Core SQNR metrics of one array pair, without the checks.
@@ -944,27 +949,18 @@ def _shape_dtype(
     return shape, np.asarray(read(x, probe)).dtype
 
 
-@dataclasses.dataclass(frozen=True, eq=False)
-class _SwappedView:
-  """`base` with its two minor axes swapped. `_Reader` reads it lazily."""
-
-  base: Any
-  shape: tuple[int, ...]
-  dtype: Any
-
-
 class _Reader:
-  """Wraps a `read` callback so that it also reads `_SwappedView` objects."""
+  """Wraps a `read` callback so that it also reads `sqnr_stats.TileSource`.
+
+  A TileSource is a lazy transpose or a shard box of an array.
+  """
 
   def __init__(self, read: Callable[[Any, tuple[slice, ...]], Any]):
     self._read = read
 
   def __call__(self, x: Any, sl: tuple[slice, ...]) -> np.ndarray:
-    if isinstance(x, _SwappedView):
-      if sl:
-        sl = tuple(sl) + (slice(None),) * (len(x.shape) - len(sl))
-        sl = sl[:-2] + (sl[-1], sl[-2])
-      return np.swapaxes(np.asarray(self._read(x.base, sl)), -2, -1)
+    if isinstance(x, sqnr_stats.TileSource):
+      return x.read(self._read, sl)
     return np.asarray(self._read(x, sl))
 
 
@@ -1146,6 +1142,8 @@ class _LeafContext:
     sum_cy: Sum of c * y over finite components.
     ref_max: Max |reference| over finite components (unscaled).
     cand_max: Max |candidate| over finite components (unscaled).
+    runner: The `sqnr_stats.DeviceRunner` of device arrays, or None. The
+      fixed-shape passes use it, and the other checks use `read`.
   """
 
   pairs: Sequence[tuple[Any, Any]]
@@ -1178,6 +1176,7 @@ class _LeafContext:
   sum_cy: float = 0.0
   ref_max: float = 0.0
   cand_max: float = 0.0
+  runner: sqnr_stats.DeviceRunner | None = None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -1220,6 +1219,7 @@ def _scan_leaf(
     pairs: Sequence[tuple[Any, Any]],
     read: Callable[[Any, tuple[slice, ...]], np.ndarray],
     d_tiles: Sequence[tuple[int, tuple[slice, ...]]],
+    runner: sqnr_stats.DeviceRunner | None = None,
 ) -> _LeafScan | None:
   """First pass. Returns None when the non-finite masks differ.
 
@@ -1229,6 +1229,7 @@ def _scan_leaf(
     pairs: The (reference, candidate) shards.
     read: The accessor.
     d_tiles: Disjoint tiles of the leaf.
+    runner: A `sqnr_stats.DeviceRunner` for device arrays, or None.
 
   Returns:
     The scan, or None when the non-finite masks differ.
@@ -1236,9 +1237,13 @@ def _scan_leaf(
   n_f = n_el = n_nf = 0
   r_max = c_max = 0.0
   for s_i, d_sl in d_tiles:
-    rc = as_real(read(pairs[s_i][0], d_sl))
-    cc = as_real(read(pairs[s_i][1], d_sl))
-    t = sqnr_stats.scan_tile(rc, cc)
+    ref, cand = pairs[s_i]
+    if runner is not None and (dt := runner.kernel_dtype(ref, cand)):
+      t = runner.scan_tile(dt, ref, cand, d_sl)
+    else:
+      t = sqnr_stats.scan_tile(
+          as_real(read(ref, d_sl)), as_real(read(cand, d_sl))
+      )
     if t is None:
       return None
     n_nf += t.n_non_finite
@@ -1256,14 +1261,15 @@ def _filter_views(
     is_complex: bool,
     full_n: int,
     read: Callable[[Any, tuple[slice, ...]], np.ndarray],
+    whole_leaf: bool = True,
 ) -> list[list[Any]]:
   """Returns the input views that the input-delta checks can use.
 
   A view qualifies when it has one array per shard with the shard shapes, one
   dtype on every shard, a float dtype (or a discrete dtype on a leaf of more
-  than one element), and the leaf complexness. For a single-shard leaf, a
-  qualifying view with equal minor dimensions is followed by its lazy
-  transpose.
+  than one element), and the leaf complexness. For a single-shard leaf that is
+  the whole leaf, a qualifying view with equal minor dimensions is followed by
+  its lazy transpose.
 
   Args:
     input_views: Candidate views, one array per shard each.
@@ -1271,6 +1277,9 @@ def _filter_views(
     is_complex: Leaf complexness.
     full_n: Element count of the leaf.
     read: The accessor.
+    whole_leaf: False when the one shard is a part of a larger leaf, such as the
+      one shard of a sharded leaf that this process has. The transpose of a part
+      is not inside the part, so it gets no transpose.
   """
   out: list[list[Any]] = []
   for view in input_views:
@@ -1292,8 +1301,19 @@ def _filter_views(
       continue
     out.append(arrs)
     shp = metas[0][0]
-    if len(arrs) == 1 and len(shp) >= 2 and shp[-2] == shp[-1] > 1:
-      out.append([_SwappedView(arrs[0], shp, dt)])
+    # A boxed operand is one shard of a larger leaf. Its transpose is not
+    # inside the box.
+    boxed = (
+        isinstance(arrs[0], sqnr_stats.TileSource) and arrs[0].box is not None
+    )
+    if (
+        len(arrs) == 1
+        and whole_leaf
+        and not boxed
+        and len(shp) >= 2
+        and shp[-2] == shp[-1] > 1
+    ):
+      out.append([sqnr_stats.swapped(arrs[0])])
   return out
 
 
@@ -1306,6 +1326,8 @@ def _build_context(
     *,
     block_size: int = DEFAULT_BLOCK_SIZE,
     scan: _LeafScan | None = None,
+    runner: sqnr_stats.DeviceRunner | None = None,
+    whole_leaf: bool = True,
 ) -> _LeafContext:
   """Builds the _LeafContext with one tiled pass of prescaled float64 sums.
 
@@ -1321,6 +1343,9 @@ def _build_context(
     precision: The PrecisionSpec used for the threshold.
     block_size: Block size of the config.
     scan: The first-pass result, if the caller has it.
+    runner: A `sqnr_stats.DeviceRunner` for device arrays, or None.
+    whole_leaf: False when `pairs` hold a part of a larger leaf. See
+      `_filter_views`.
 
   Returns:
     The context.
@@ -1333,7 +1358,7 @@ def _build_context(
   is_cplx = _is_complex(ref_dt)
   d_tiles, o_tiles = _leaf_tiles(shapes, block_size)
   if scan is None:
-    scan = _scan_leaf(pairs, read, d_tiles)
+    scan = _scan_leaf(pairs, read, d_tiles, runner)
     if scan is None:
       raise ValueError("non-finite masks differ")
   full_n = sum(math.prod(s) for s in shapes)
@@ -1346,9 +1371,13 @@ def _build_context(
   cn = 0
   ca = cmu = cm2 = np.zeros((3, c_dim))
   for s_i, d_sl in d_tiles:
-    rc = as_real(read(pairs[s_i][0], d_sl))
-    cc = as_real(read(pairs[s_i][1], d_sl))
-    t = sqnr_stats.core_tile(rc, cc, sh)
+    ref, cand = pairs[s_i]
+    if runner is not None and (dt := runner.kernel_dtype(ref, cand)):
+      t = runner.core_tile(dt, ref, cand, d_sl, sh)
+    else:
+      t = sqnr_stats.core_tile(
+          as_real(read(ref, d_sl)), as_real(read(cand, d_sl)), sh
+      )
     if t is None:
       continue
     max_e = max(max_e, t.max_abs_err)
@@ -1385,7 +1414,9 @@ def _build_context(
       disjoint_tiles=d_tiles,
       overlap_tiles=o_tiles,
       row_tiles=row_tiles,
-      input_views=_filter_views(input_views, shapes, is_cplx, full_n, read),
+      input_views=_filter_views(
+          input_views, shapes, is_cplx, full_n, read, whole_leaf
+      ),
       cand_dtype=cand_dt,
       is_complex=is_cplx,
       eps_sq=0.0 if eps_sq is None else eps_sq,
@@ -1410,6 +1441,7 @@ def _build_context(
       sum_cy=sum_cy,
       ref_max=scan.ref_max,
       cand_max=scan.cand_max,
+      runner=runner,
   )
 
 
@@ -1462,9 +1494,13 @@ def _input_view_shift(
   """
   view_max = 0.0
   for s_i, d_sl in ctx.disjoint_tiles:
-    ref_c = as_real(ctx.read(ctx.pairs[s_i][0], d_sl))
-    view_c = as_real(ctx.read(iv_shards[s_i], d_sl))
-    t_max = sqnr_stats.view_max_tile(ref_c, view_c)
+    ref, view = ctx.pairs[s_i][0], iv_shards[s_i]
+    if ctx.runner is not None and (dt := ctx.runner.kernel_dtype(ref, view)):
+      t_max = ctx.runner.view_max_tile(dt, ref, view, d_sl)
+    else:
+      t_max = sqnr_stats.view_max_tile(
+          as_real(ctx.read(ref, d_sl)), as_real(ctx.read(view, d_sl))
+      )
     if t_max is None:
       return None
     view_max = max(view_max, t_max)
@@ -1967,18 +2003,30 @@ def _v1_input_delta(
       continue
     rsig = dsig = derr = 0.0
     for s_i, d_sl in d_tiles:
-      rc = as_real(read(pairs[s_i][0], d_sl))
-      if np.any(m := np.isfinite(rc)):
+      ref, cand = pairs[s_i]
+      if ctx.runner is not None and (
+          dt := ctx.runner.kernel_dtype(ref, iv_shards[s_i], cand)
+      ):
+        sums = ctx.runner.v1_delta_tile(
+            dt, ref, iv_shards[s_i], cand, d_sl, psi
+        )
+        if sums is None:
+          continue
+        t_rsig, t_dsig, t_derr = sums
+      else:
+        rc = as_real(read(ref, d_sl))
+        if not np.any(m := np.isfinite(rc)):
+          continue
         t_rsig, t_dsig, t_derr = sqnr_stats.v1_delta_tile(
             rc,
             m,
             as_real(read(iv_shards[s_i], d_sl)),
-            as_real(read(pairs[s_i][1], d_sl)),
+            as_real(read(cand, d_sl)),
             psi,
         )
-        rsig += t_rsig
-        dsig += t_dsig
-        derr += t_derr
+      rsig += t_rsig
+      dsig += t_dsig
+      derr += t_derr
     in_db = math.inf if dsig == 0.0 else _db(rsig, dsig)
     if dsig == 0.0:
       d_db = math.inf if derr == 0.0 else -math.inf
@@ -3453,8 +3501,14 @@ def _dc_delta_ref_pass(
   k_c = 2 if ctx.is_complex else 1
   n, sum_d, sum_y2, sum_d2 = (np.zeros(k_c) for _ in range(4))
   for s_i, d_sl in ctx.row_tiles:
-    m, _, ru, xu = _dc_delta_tile(ctx, s_i, d_sl, iv_shards[s_i], psi)
-    t_n, t_d, t_y2, t_d2 = sqnr_stats.dc_delta_ref_tile(m, ru, xu)
+    ref, view = ctx.pairs[s_i][0], iv_shards[s_i]
+    if ctx.runner is not None and (dt := ctx.runner.kernel_dtype(ref, view)):
+      t_n, t_d, t_y2, t_d2 = ctx.runner.dc_delta_ref_tile(
+          dt, ref, view, d_sl, psi
+      )
+    else:
+      m, _, ru, xu = _dc_delta_tile(ctx, s_i, d_sl, view, psi)
+      t_n, t_d, t_y2, t_d2 = sqnr_stats.dc_delta_ref_tile(m, ru, xu)
     n += t_n
     sum_d += t_d
     sum_y2 += t_y2
@@ -3871,6 +3925,7 @@ def _oracle_non_finite_mismatches(
     read: Callable[[Any, tuple[slice, ...]], np.ndarray],
     tiles: Sequence[tuple[int, tuple[slice, ...]]],
     oracle_pairs: Sequence[Any],
+    runner: sqnr_stats.DeviceRunner | None = None,
 ) -> int:
   """Counts non-finite reference components that the oracle does not match.
 
@@ -3885,6 +3940,7 @@ def _oracle_non_finite_mismatches(
     read: The array accessor.
     tiles: Disjoint tiles over the shards.
     oracle_pairs: Oracle shards with the shard shapes.
+    runner: A `sqnr_stats.DeviceRunner` for device arrays, or None.
 
   Returns:
     The number of non-finite reference components where the oracle has a
@@ -3892,7 +3948,11 @@ def _oracle_non_finite_mismatches(
   """
   n_bad = 0
   for s_i, d_sl in tiles:
-    rc = as_real(read(pairs[s_i][0], d_sl))
+    ref, oracle = pairs[s_i][0], oracle_pairs[s_i]
+    if runner is not None and (dt := runner.kernel_dtype(ref, oracle)):
+      n_bad += runner.oracle_non_finite_tile(dt, ref, oracle, d_sl)
+      continue
+    rc = as_real(read(ref, d_sl))
     if np.all(np.isfinite(rc)):
       continue
     oc = as_real(read(oracle_pairs[s_i], d_sl))
@@ -3906,6 +3966,7 @@ def _oracle_sums(
     tiles: Sequence[tuple[int, tuple[slice, ...]]],
     data_max: float,
     oracle_pairs: Sequence[Any],
+    runner: sqnr_stats.DeviceRunner | None = None,
 ) -> tuple[float, float, int, bool]:
   """Returns (oracle_sqnr_db, reference_oracle_sqnr_db, n_bad, oracle_zero).
 
@@ -3922,19 +3983,30 @@ def _oracle_sums(
     tiles: Disjoint tiles over the shards.
     data_max: max(|reference|, |candidate|) over finite components.
     oracle_pairs: Oracle shards with the shard shapes.
+    runner: A `sqnr_stats.DeviceRunner` for device arrays, or None.
   """
   o_max = 0.0
   for s_i, d_sl in tiles:
-    oc = as_real(read(oracle_pairs[s_i], d_sl))
-    o_max = max(o_max, sqnr_stats.oracle_max_tile(oc))
+    oracle = oracle_pairs[s_i]
+    if runner is not None and (dt := runner.kernel_dtype(oracle)):
+      t_max = runner.oracle_max_tile(dt, oracle, d_sl)
+    else:
+      t_max = sqnr_stats.oracle_max_tile(as_real(read(oracle, d_sl)))
+    o_max = max(o_max, t_max)
   sh = math.frexp(max(data_max, o_max))[1]
   o_sig = e_c = e_r = 0.0
   n_bad = 0
   for s_i, d_sl in tiles:
-    oc = as_real(read(oracle_pairs[s_i], d_sl))
-    rc = as_real(read(pairs[s_i][0], d_sl))
-    cc = as_real(read(pairs[s_i][1], d_sl))
-    t_bad, t_sums = sqnr_stats.oracle_sums_tile(oc, rc, cc, sh)
+    oracle, (ref, cand) = oracle_pairs[s_i], pairs[s_i]
+    if runner is not None and (dt := runner.kernel_dtype(oracle, ref, cand)):
+      t_bad, t_sums = runner.oracle_sums_tile(dt, oracle, ref, cand, d_sl, sh)
+    else:
+      t_bad, t_sums = sqnr_stats.oracle_sums_tile(
+          as_real(read(oracle, d_sl)),
+          as_real(read(ref, d_sl)),
+          as_real(read(cand, d_sl)),
+          sh,
+      )
     n_bad += t_bad
     if t_sums is None:
       continue
@@ -4036,6 +4108,7 @@ class _LeafAudit:
     loc: Leaf name for messages.
     fields: Report fields that every report of the leaf shares.
     warnings: Warnings that every report of the leaf carries.
+    runner: The `sqnr_stats.DeviceRunner` of device arrays, or None.
   """
 
   pairs: Sequence[tuple[Any, Any]]
@@ -4046,6 +4119,7 @@ class _LeafAudit:
   loc: str
   fields: dict[str, Any]
   warnings: tuple[str, ...]
+  runner: sqnr_stats.DeviceRunner | None = None
 
   @property
   def threshold_db(self) -> float:
@@ -4091,6 +4165,7 @@ def _new_leaf_audit(
     ref_dtype: np.dtype | None,
     path: str,
     discrete_leaf: bool,
+    runner: sqnr_stats.DeviceRunner | None = None,
 ) -> _LeafAudit:
   """Resolves the threshold and the shared report fields of a leaf.
 
@@ -4107,6 +4182,7 @@ def _new_leaf_audit(
     ref_dtype: The reference dtype, or None if it is not known.
     path: The leaf path in the output tree, or "" for a single output.
     discrete_leaf: Whether the leaf goes to the discrete rule.
+    runner: The `sqnr_stats.DeviceRunner` of device arrays, or None.
 
   Returns:
     The leaf audit with the threshold, the report fields and the warnings.
@@ -4149,6 +4225,7 @@ def _new_leaf_audit(
           gate_math=config.gate_math,
       ),
       warnings=warnings,
+      runner=runner,
   )
 
 
@@ -4255,7 +4332,12 @@ def _oracle_check(
   if audit.oracle_pairs is None:
     return {}, []
   o_c, o_r, n_bad, oracle_zero = _oracle_sums(
-      audit.pairs, audit.read, tiles, data_max, audit.oracle_pairs
+      audit.pairs,
+      audit.read,
+      tiles,
+      data_max,
+      audit.oracle_pairs,
+      audit.runner,
   )
   o_metrics = dict(
       oracle_sqnr_db=o_c,
@@ -4364,6 +4446,117 @@ def _measured_report(audit: _LeafAudit, ctx: _LeafContext) -> SqnrLeafReport:
   return audit.metric_report(STATUS_OK, metrics, reasons)
 
 
+def _global_shape(x: Any) -> tuple[int, ...] | None:
+  """Returns the shape of x, or None for a value without one."""
+  try:
+    return tuple(int(d) for d in np.shape(x))
+  except (TypeError, ValueError):
+    return None
+
+
+def _align_shards(
+    device: Any,
+    x: Any,
+    boxes: Sequence[sqnr_stats.Box],
+    shape: tuple[int, ...],
+) -> list[Any] | None:
+  """Returns one operand of x per box, or None when x has another layout.
+
+  x matches when its unique shards have exactly these boxes. An x that is one
+  whole array (a host array, or an array on one device) matches any layout:
+  each box becomes a `sqnr_stats.TileSource` that cuts it.
+
+  Args:
+    device: The device backend module.
+    x: A host array or an array of the backend, with the leaf shape.
+    boxes: The shard boxes of the leaf.
+    shape: The global shape of the leaf.
+  """
+  shards = dict(device.unique_shards(x))
+  if len(shards) == len(boxes) and set(shards) == set(boxes):
+    return [shards[b] for b in boxes]
+  full = tuple((0, d) for d in shape)
+  if len(shards) != 1 or full not in shards:
+    return None
+  whole = shards[full]
+  return [
+      whole if b == full else sqnr_stats.TileSource(whole, box=b) for b in boxes
+  ]
+
+
+def _device_layout(
+    device: Any,
+    pairs: Sequence[tuple[Any, Any]],
+    input_views: Sequence[Sequence[Any]],
+    oracle_pairs: Sequence[Any] | None,
+) -> tuple[list[tuple[Any, Any]], list[list[Any]], list[Any] | None] | str:
+  """Splits the arrays of a leaf into shards, for a device backend.
+
+  Each (reference, candidate) entry of `pairs` can be a global array of the
+  backend, sharded over devices. It becomes one pair per unique shard
+  (`unique_shards`: replicated shards count once), on the device of the
+  shard. The candidate, the oracle and each input view entry follow the
+  shards of the reference (or of the candidate, when only the candidate is
+  sharded). An input view entry with another shape or another layout drops
+  the view. No data moves between devices to build the shards.
+
+  Args:
+    device: The device backend module.
+    pairs: The (reference, candidate) entries of `audit_leaf`.
+    input_views: The input views of `audit_leaf`, one array per entry.
+    oracle_pairs: The oracle per entry, or None.
+
+  Returns:
+    (pairs, input_views, oracle_pairs) per shard, or the failure reason when
+    the shapes or the shard layouts do not match.
+  """
+  if oracle_pairs is not None and len(oracle_pairs) != len(pairs):
+    return "oracle shape mismatch"
+  out_pairs: list[tuple[Any, Any]] = []
+  layouts = []
+  for ref, cand in pairs:
+    shape = _global_shape(ref)
+    if shape is None or shape != _global_shape(cand):
+      return "shape mismatch"
+    boxes = [b for b, _ in device.unique_shards(ref)]
+    # A whole ref takes the shard layout of cand. A ref with one partial shard
+    # keeps its own box.
+    if not boxes or boxes == [tuple((0, d) for d in shape)]:
+      boxes = [b for b, _ in device.unique_shards(cand)] or boxes
+    refs = _align_shards(device, ref, boxes, shape)
+    cands = _align_shards(device, cand, boxes, shape)
+    if refs is None or cands is None:
+      return "shard mismatch"
+    out_pairs.extend(zip(refs, cands))
+    layouts.append((boxes, shape))
+  out_oracle = None
+  if oracle_pairs is not None:
+    out_oracle = []
+    for oracle, (boxes, shape) in zip(oracle_pairs, layouts):
+      if _global_shape(oracle) != shape:
+        return "oracle shape mismatch"
+      parts = _align_shards(device, oracle, boxes, shape)
+      if parts is None:
+        return "oracle shard mismatch"
+      out_oracle.extend(parts)
+  out_views = []
+  for view in input_views:
+    arrs = list(view)
+    if len(arrs) != len(layouts):
+      continue
+    parts = []
+    for x, (boxes, shape) in zip(arrs, layouts):
+      aligned = None
+      if _global_shape(x) == shape:
+        aligned = _align_shards(device, x, boxes, shape)
+      if aligned is None:
+        break
+      parts.extend(aligned)
+    else:
+      out_views.append(parts)
+  return out_pairs, out_views, out_oracle
+
+
 def audit_leaf(
     pairs: Sequence[tuple[Any, Any]],
     *,
@@ -4386,15 +4579,23 @@ def audit_leaf(
 
   Args:
     pairs: One (reference, candidate) pair per shard. Shapes must match per
-      pair. Shards of one leaf are disjoint and share the leaf dtypes.
+      pair. Shards of one leaf are disjoint and share the leaf dtypes. With the
+      default `read`, an entry can also be a global JAX array, sharded over
+      devices or not. Each unique shard (replicas count once) is then audited on
+      its own device, one tile at a time, and only small partial sums go to the
+      host. Entries whose shapes or shard layouts differ give
+      STATUS_SHAPE_MISMATCH.
     config: Policy. None uses SqnrConfig().
     precision: Rounding sources for an AUTO threshold. None infers the output
       dtype from the reference.
     input_views: Optional input arrays for the input-delta check. Each entry is
       one view, given as one array per shard, with the shard shapes. Views of
       another shape, dtype or complexness are skipped. For a single-shard leaf,
-      the transpose of a square view is added here.
-    oracle_pairs: Optional oracle array per shard, same shapes as `pairs`.
+      the transpose of a square view is added here. With JAX arrays, a view
+      entry can be a global array with the leaf shape: one with the shard layout
+      of the leaf, or one whole array, which is cut per shard.
+    oracle_pairs: Optional oracle array per shard, same shapes as `pairs`. With
+      JAX arrays, the same layout rule as for input views applies.
     atol: Absolute tolerance for an all-zero reference.
     path: Leaf name for messages.
     read: Accessor `read(x, slices) -> np.ndarray`. Every array access goes
@@ -4407,6 +4608,9 @@ def audit_leaf(
     The report.
   """
   config = config or SqnrConfig()
+  runner = None
+  layout_error = ""
+  whole_leaf = True
   if read is default_read:
     device = _device_backend(
         itertools.chain(
@@ -4417,6 +4621,17 @@ def audit_leaf(
     )
     if device is not None:
       read = device.read
+      layout = _device_layout(device, pairs, input_views, oracle_pairs)
+      if isinstance(layout, str):
+        layout_error = layout
+      else:
+        # The shards of this process can be a part of the leaf: a raw local
+        # shard or a boxed `sqnr_stats.TileSource` has a smaller shape.
+        whole_leaf = [_global_shape(r) for r, _ in layout[0]] == [
+            _global_shape(r) for r, _ in pairs
+        ]
+        pairs, input_views, oracle_pairs = layout
+        runner = sqnr_stats.DeviceRunner(device)
   read = _reader(read)
   ref_meta = [_shape_dtype(r, read) for r, _ in pairs]
   cand_meta = [_shape_dtype(c, read) for _, c in pairs]
@@ -4429,7 +4644,10 @@ def audit_leaf(
       ref_meta[0][1] if pairs else None,
       path,
       discrete_leaf=_discrete_leaf([m[1] for m in ref_meta + cand_meta]),
+      runner=runner,
   )
+  if layout_error:
+    return audit.rule_report(STATUS_SHAPE_MISMATCH, False, layout_error)
   if not pairs:
     return audit.rule_report(STATUS_NO_FINITE_ELEMENTS, True)
   oracle_meta = (
@@ -4445,7 +4663,7 @@ def audit_leaf(
     return rep
   if sum(math.prod(s) for s in shapes) == 0:
     return audit.rule_report(STATUS_NO_FINITE_ELEMENTS, True)
-  scan = _scan_leaf(pairs, read, d_tiles)
+  scan = _scan_leaf(pairs, read, d_tiles, runner)
   if scan is None:
     return audit.rule_report(
         STATUS_NON_FINITE_MISMATCH, False, "non finite mask"
@@ -4454,7 +4672,7 @@ def audit_leaf(
     # Runs before the no-finite pass: outputs that are all NaN or Inf where
     # the oracle is finite must not pass.
     if n_bad := _oracle_non_finite_mismatches(
-        pairs, read, d_tiles, oracle_pairs
+        pairs, read, d_tiles, oracle_pairs, runner
     ):
       return audit.rule_report(
           STATUS_NON_FINITE_MISMATCH,
@@ -4477,6 +4695,8 @@ def audit_leaf(
       audit.precision,
       block_size=config.block_size,
       scan=scan,
+      runner=runner,
+      whole_leaf=whole_leaf,
   )
   if ctx.max_abs_err == 0.0:
     exact_metrics: dict[str, float] = {}

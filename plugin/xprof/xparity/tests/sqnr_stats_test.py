@@ -81,8 +81,11 @@ class ModuleTest(absltest.TestCase):
   def test_sqnr_uses_the_package_module(self):
     self.assertIs(sqnr.sqnr_stats, sqnr_stats)
 
-  def test_numpy_is_the_only_backend(self):
-    self.assertEqual(sqnr_stats.BACKENDS, (sqnr_stats.BACKEND_NUMPY,))
+  def test_backends(self):
+    self.assertEqual(
+        sqnr_stats.BACKENDS,
+        (sqnr_stats.BACKEND_NUMPY, sqnr_stats.BACKEND_JAX),
+    )
 
   def test_numpy_ops_follow_the_protocol(self):
     protocol_names = {
@@ -329,6 +332,14 @@ class DispatchTest(absltest.TestCase):
     backend = types.ModuleType("fake_backend")
     device_read = mock.Mock(side_effect=_host_read)
     setattr(backend, "read", device_read)
+    setattr(backend, "NAME", sqnr_stats.BACKEND_TORCH)
+    # Whole arrays, and no kernel dtype: the tiles go to the host.
+    setattr(
+        backend,
+        "unique_shards",
+        lambda x: [(tuple((0, d) for d in x.shape), x)],
+    )
+    setattr(backend, "compute_dtype", lambda dtypes, like: None)
     with (
         mock.patch.dict(sys.modules, {"torch": _fake_torch()}),
         mock.patch.object(

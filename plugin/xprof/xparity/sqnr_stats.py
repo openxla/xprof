@@ -28,7 +28,10 @@ standalone benchmark harnesses can carry its source inline next to `sqnr`.
 """
 
 from collections.abc import Callable, Iterable, Sequence
+import dataclasses
+import functools
 import importlib
+import math
 import sys
 import types
 from typing import Any, NamedTuple, Protocol
@@ -39,7 +42,7 @@ BACKEND_NUMPY = "numpy"
 BACKEND_JAX = "jax"
 BACKEND_TORCH = "torch"
 # Backends that `sqnr` and its tools can run.
-BACKENDS = (BACKEND_NUMPY,)
+BACKENDS = (BACKEND_NUMPY, BACKEND_JAX)
 # Device backend name -> (module name in this package, inline module name).
 BACKEND_MODULES = types.MappingProxyType({
     BACKEND_JAX: ("sqnr_stats_jax", "xparity_sqnr_stats_jax"),
@@ -160,19 +163,62 @@ class ArrayOps(Protocol):
     """Returns the arrays stacked on a new axis."""
     ...
 
+  def abs_bits(self, x: Any) -> Any:
+    """Returns the bits of |x| as a non-negative integer array.
+
+    The integers have the width of the dtype of x and sort like |x|, subnormal
+    numbers included, so a maximum over them does not depend on how the
+    device treats subnormal numbers. `from_bits` converts them back.
+
+    Args:
+      x: A float32 or float64 array.
+    """
+    ...
+
+  def signbit(self, x: Any) -> Any:
+    """Returns True where the sign bit of x is set, for -0.0 and subnormals too.
+
+    Args:
+      x: A float array.
+    """
+    ...
+
+  def arange(self, n: int) -> Any:
+    """Returns the int32 array 0, 1, ..., n - 1."""
+    ...
+
+  def is_complex(self, x: Any) -> bool:
+    """Returns whether x has a complex dtype, as a Python bool."""
+    ...
+
+  def from_bits(self, x: Any, dtype: str) -> Any:
+    """Returns the integer array x read as floats of dtype, bit for bit.
+
+    Args:
+      x: A 32-bit integer array for "float32", or a 64-bit integer array for
+        "float64".
+      dtype: "float32" or "float64".
+    """
+    ...
+
+
+# A box is the (start, stop) pair of each axis of a shard in its global array.
+Box = tuple[tuple[int, int], ...]
+
 
 class DeviceBackend(Protocol):
   """What a device backend module gives `sqnr`.
 
   `sqnr_stats_jax` and `sqnr_stats_torch` are such modules. The reduction
-  math stays in this module, written once against `ArrayOps`. A device
-  backend moves the data and compiles that math:
+  math stays in this module, written once against `ArrayOps` (the functions
+  that end in `_kernel`). A device backend moves the data and compiles that
+  math:
     1. `unique_shards` splits a global array into the shards to audit.
-    2. `tile` cuts one tile out of a shard on its device and pads it to a
-       fixed shape, so a compiled tile function sees few shapes.
-    3. `compile` turns a tile function into a device function, and `fetch`
-       copies its small outputs to the host, where `sqnr` adds them in
-       float64.
+    2. `tile` cuts one tile out of a shard on its device, flattens it and pads
+       it to a power-of-two length, so a compiled kernel sees few shapes. The
+       kernels get the count of elements that are not padding.
+    3. `compile` turns a kernel into a device function, and `fetch` copies its
+       small outputs to the host, where `sqnr` adds them in float64.
     4. `read` copies one tile to the host, for the checks whose work depends
        on the values. They stay on the host.
 
@@ -184,39 +230,67 @@ class DeviceBackend(Protocol):
   NAME: str
   OPS: ArrayOps
 
-  def compute_dtype(self, dtype: Any) -> str:
-    """Returns "float32" or "float64", the dtype of the tile math for a leaf.
+  def compute_dtype(self, dtypes: Sequence[Any], like: Any) -> str | None:
+    """Returns the dtype of the kernel math for arrays of these dtypes.
 
-    A device without float64 (TPU) uses "float32" with
-    `ArrayOps.compensated_sum`. A device with float64 can use "float64" for
-    64-bit leaves, so that their values do not round.
+    "float32" covers the 8-bit, 16-bit and 32-bit float formats and the
+    integers of 16 bits or less without rounding. Other dtypes need "float64".
+    A device without float64 (TPU) returns None for them, and `sqnr` then
+    reads those tiles to the host.
 
     Args:
-      dtype: The dtype of the leaf arrays.
+      dtypes: The dtypes of the kernel operands.
+      like: An array on the device that runs the kernel.
     """
     ...
 
-  def unique_shards(self, x: Any) -> Sequence[tuple[tuple[slice, ...], Any]]:
-    """Returns (global index, local array) for each shard of x.
+  def unique_shards(self, x: Any) -> Sequence[tuple[Box, Any]]:
+    """Returns (box, local array) for each shard of x that this process has.
 
-    Replicated shards with the same index come once. An array on one device
-    is one shard with the full index.
+    Replicated shards with the same box come once, in the order of the first
+    one. A host array or an array on one device is one shard with the full
+    box. No data moves between devices.
 
     Args:
-      x: A global array of the backend.
+      x: A host array or a global array of the backend.
     """
     ...
 
-  def tile(self, x: Any, sl: tuple[slice, ...], shape: Sequence[int]) -> Any:
-    """Returns x[sl] on the device of x, padded with zeros to shape."""
+  def tile(
+      self,
+      x: Any,
+      sl: tuple[slice, ...],
+      size: int,
+      dtype: str,
+      *,
+      swap: bool = False,
+      like: Any = None,
+  ) -> Any:
+    """Returns x[sl] flattened, converted and padded with zeros to `size`.
+
+    Args:
+      x: A host array or an array on one device.
+      sl: The tile slices. () is the whole array.
+      size: The padded length.
+      dtype: The kernel dtype. A complex x becomes the complex dtype of the same
+        precision.
+      swap: Read the tile of x with its two minor axes swapped. sl then gives
+        the slices of the swapped array.
+      like: The result goes to the device of this array. A host array or None
+        means the device of x, or the default device for a host x.
+    """
     ...
 
-  def valid(self, extent: Sequence[int], shape: Sequence[int]) -> Any:
-    """Returns a bool array of shape, True where each index < extent."""
-    ...
+  def compile(self, fn: Callable[..., Any], dtype: str) -> Callable[..., Any]:
+    """Returns fn compiled for the device, for operands of the kernel dtype.
 
-  def compile(self, fn: Callable[..., Any]) -> Callable[..., Any]:
-    """Returns fn compiled for the device. Python float arguments stay data."""
+    The compiled function takes the tiles and the valid count n. A change of
+    n or of the tile values must not compile it again.
+
+    Args:
+      fn: A kernel with `ArrayOps` and dtype bound.
+      dtype: The kernel dtype.
+    """
     ...
 
   def fetch(self, tree: Any) -> Any:
@@ -305,8 +379,29 @@ class NumpyOps:
   def stack(self, xs: Sequence[Any], axis: int) -> Any:
     return np.stack(xs, axis=axis)
 
+  def abs_bits(self, x: Any) -> Any:
+    x = np.asarray(x)
+    uint = _UINT_OF_SIZE[x.dtype.itemsize]
+    return x.view(uint) & uint(np.iinfo(uint).max >> 1)
+
+  def signbit(self, x: Any) -> Any:
+    return np.signbit(x)
+
+  def arange(self, n: int) -> Any:
+    return np.arange(n, dtype=np.int32)
+
+  def is_complex(self, x: Any) -> bool:
+    return bool(np.iscomplexobj(x))
+
+  def from_bits(self, x: Any, dtype: str) -> Any:
+    return np.asarray(x).view(dtype)
+
 
 NUMPY_OPS: ArrayOps = NumpyOps()
+
+_UINT_OF_SIZE = types.MappingProxyType(
+    {2: np.uint16, 4: np.uint32, 8: np.uint64}
+)
 
 # (step, count) of `pow2_factors` per float dtype. Each factor 2**k with
 # |k| <= step is a normal number of the dtype, and step * count is larger
@@ -792,3 +887,754 @@ def complex_modulus_max_tile(cand_c: np.ndarray) -> float:
   cand_c = np.where(np.isfinite(cand_c), cand_c, 0.0)
   modulus = np.hypot(cand_c[..., 0], cand_c[..., 1])
   return float(np.max(modulus, initial=0.0))
+
+
+# --- Device kernels ---------------------------------------------------------
+#
+# A function that ends in `_kernel` computes the partials of one tile on a
+# device, written against `ArrayOps`. Its tiles are flat arrays of a padded
+# length (`padded_size`), and n gives the count of real elements. The kernels
+# use masks and `where`, never boolean indexing, so their shapes do not depend
+# on the data. A function that ends in `_partials` converts the fetched
+# outputs on the host, in float64, to the result of the tile function of the
+# same name above.
+#
+# The kernels compute in float32 ("float32" kernel dtype) or float64. A float32
+# kernel does not round the values of the 8-bit, 16-bit and 32-bit formats,
+# but it can lose sum bits, and a device can treat subnormal numbers as zero.
+# So a kernel:
+#   1. reads maxima, counts and exact-equality tests from the bits of the
+#      values (`ArrayOps.abs_bits`), so they are exact, subnormals included;
+#   2. scales the tile by 2**-k, with k the exponent of its largest masked
+#      magnitude, in exact power-of-two steps that also read subnormal inputs
+#      from their bits (`_unit`);
+#   3. scales each summed quantity again by the exponent of its own largest
+#      magnitude, so its squares stay in the normal range;
+#   4. sums with `ArrayOps.compensated_sum`, and returns the exponents, which
+#      the host applies in float64.
+# Only magnitudes about 2**-126 below the largest one of a tile can drop out.
+
+# Kernel dtype -> (mantissa bits, exponent bias, integer dtype of its bits).
+_KERNEL_FLOATS = types.MappingProxyType({
+    "float32": (23, 127, "int32"),
+    "float64": (52, 1023, "int64"),
+})
+# Smallest padded tile length. Larger tiles pad to the next power of two, so
+# a kernel compiles for few lengths.
+MIN_TILE_SIZE = 256
+
+
+def padded_size(n: int) -> int:
+  """Returns the padded tile length for n elements."""
+  return max(MIN_TILE_SIZE, 1 << max(n - 1, 0).bit_length())
+
+
+def _components(ops: ArrayOps, x: Any, dtype: str) -> Any:
+  """Returns a flat tile as (size, components) in dtype, like `sqnr.as_real`."""
+  if ops.is_complex(x):
+    return ops.stack(
+        [ops.astype(ops.real(x), dtype), ops.astype(ops.imag(x), dtype)], -1
+    )
+  return ops.reshape(ops.astype(x, dtype), (-1, 1))
+
+
+def _valid(ops: ArrayOps, n: Any, size: int) -> Any:
+  """Returns the (size, 1) mask of the first n elements."""
+  return ops.reshape(ops.arange(size) < n, (-1, 1))
+
+
+def _pow2(ops: ArrayOps, e: Any, dtype: str) -> Any:
+  """Returns 2.0**e for an int32 array e in the normal range, from its bits."""
+  nmant, bias, ibits = _KERNEL_FLOATS[dtype]
+  return ops.from_bits(ops.astype(e + bias, ibits) << nmant, dtype)
+
+
+def _exponent(ops: ArrayOps, bits: Any, dtype: str) -> Any:
+  """Returns the int32 frexp exponent of the magnitude with these abs bits.
+
+  Subnormal magnitudes are included. Zero gives 0.
+
+  Args:
+    ops: The array operations.
+    bits: `ArrayOps.abs_bits` of an array of dtype.
+    dtype: The kernel dtype.
+  """
+  nmant, bias, _ = _KERNEL_FLOATS[dtype]
+  field = ops.astype(bits >> nmant, "int32")
+  mant = bits & ((1 << nmant) - 1)
+  # A subnormal is mant * 2**(1 - bias - nmant). The float of mant is exact
+  # and normal, and its exponent field gives the bit length of mant.
+  lead = ops.astype(ops.abs_bits(ops.astype(mant, dtype)) >> nmant, "int32")
+  sub = lead - 2 * bias + 2 - nmant
+  return ops.where(field > 0, field - bias + 1, ops.where(mant > 0, sub, 0))
+
+
+def _unit(ops: ArrayOps, x: Any, k: Any, dtype: str) -> Any:
+  """Returns x * 2**-k, exact where the result is a normal number.
+
+  k is a frexp exponent of dtype. A subnormal x is read from its bits, so a
+  device that treats subnormal inputs as zero gives the same result.
+
+  Args:
+    ops: The array operations.
+    x: An array of dtype.
+    k: An int32 scalar array, or an int32 array per component.
+    dtype: The kernel dtype.
+  """
+  nmant, bias, _ = _KERNEL_FLOATS[dtype]
+  half = k >> 1
+  normal = x * _pow2(ops, -half, dtype) * _pow2(ops, half - k, dtype)
+  bits = ops.abs_bits(x)
+  mant = bits & ((1 << nmant) - 1)
+  e = (1 - bias - nmant) - k
+  # Results below the normal range are 0, as on a device that flushes them.
+  ok = e + nmant >= 1 - bias
+  e = ops.where(ok, e, 0)
+  h = e >> 1
+  sub = (
+      ops.astype(mant, dtype) * _pow2(ops, h, dtype) * _pow2(ops, e - h, dtype)
+  )
+  sub = ops.where(ok, sub, 0.0)
+  sub = ops.where(ops.signbit(x), -sub, sub)
+  return ops.where((bits >> nmant) == 0, sub, normal)
+
+
+def _max_bits(ops: ArrayOps, x: Any, mask: Any, axis: Any = None) -> Any:
+  """Returns the largest `abs_bits` of x over mask, 0 where mask is empty."""
+  return ops.max(ops.where(mask, ops.abs_bits(x), 0), axis)
+
+
+def _tile_exponent(
+    ops: ArrayOps, dtype: str, mask: Any, *xs: Any, axis: Any = None
+) -> Any:
+  """Returns the exponent of the largest masked magnitude of all xs.
+
+  Args:
+    ops: The array operations.
+    dtype: The kernel dtype.
+    mask: The elements to read.
+    *xs: Arrays of dtype, of the shape of mask.
+    axis: The axes of the maximum. None gives one exponent for the tile, and 0
+      gives one exponent per component of a (size, components) tile.
+  """
+  bits = _max_bits(ops, xs[0], mask, axis)
+  for x in xs[1:]:
+    bits = ops.maximum(bits, _max_bits(ops, x, mask, axis))
+  return _exponent(ops, bits, dtype)
+
+
+def _units(
+    ops: ArrayOps, dtype: str, mask: Any, *xs: Any, axis: Any = None
+) -> tuple[Any, list[Any]]:
+  """Returns (k, [x * 2**-k where mask else 0 for each x]) with a shared k.
+
+  Args:
+    ops: The array operations.
+    dtype: The kernel dtype.
+    mask: The elements to read.
+    *xs: Arrays of dtype, of the shape of mask.
+    axis: The axes of the exponent, as in `_tile_exponent`.
+  """
+  k = _tile_exponent(ops, dtype, mask, *xs, axis=axis)
+  return k, [ops.where(mask, _unit(ops, x, k, dtype), 0.0) for x in xs]
+
+
+def _rescaled(
+    ops: ArrayOps, dtype: str, u: Any, mask: Any, axis: Any = None
+) -> tuple[Any, Any]:
+  """Returns (u * 2**-j where mask else 0, j), j the exponent of max |u|.
+
+  Args:
+    ops: The array operations.
+    dtype: The kernel dtype.
+    u: An array of dtype, of the shape of mask.
+    mask: The elements to read.
+    axis: The axes of the exponent, as in `_tile_exponent`.
+  """
+  j = _tile_exponent(ops, dtype, mask, u, axis=axis)
+  return ops.where(mask, _unit(ops, u, j, dtype), 0.0), j
+
+
+def _sum_sq(ops: ArrayOps, u: Any, axis: Any = None) -> tuple[Any, Any]:
+  return ops.compensated_sum(u * u, axis)
+
+
+def _bits_differ(ops: ArrayOps, a: Any, b: Any) -> Any:
+  """Returns True where a != b, from the bits. 0.0 equals -0.0."""
+  a_bits, b_bits = ops.abs_bits(a), ops.abs_bits(b)
+  return (a_bits != b_bits) | (
+      (ops.signbit(a) != ops.signbit(b)) & (a_bits > 0)
+  )
+
+
+def _bits_to_float(bits: Any, dtype: str) -> float:
+  """Returns the float of a fetched `ArrayOps.abs_bits` scalar."""
+  ibits = _KERNEL_FLOATS[dtype][2]
+  return float(np.asarray(bits).astype(ibits).view(dtype))
+
+
+def _host_sum(pair: Sequence[Any], exp2: Any) -> Any:
+  """Returns (hi + lo) * 2**exp2 in float64 from a fetched compensated sum."""
+  hi, lo = pair
+  total = np.asarray(hi, np.float64) + np.asarray(lo, np.float64)
+  return np.ldexp(total, np.asarray(exp2).astype(np.int32))
+
+
+def scan_kernel(ops: ArrayOps, dtype: str, n: Any, r: Any, c: Any) -> Any:
+  """Device form of `scan_tile`, for `scan_partials`."""
+  valid = _valid(ops, n, r.shape[0])
+  r, c = _components(ops, r, dtype), _components(ops, c, dtype)
+  inf = float("inf")
+  mismatch = (
+      (ops.isnan(r) != ops.isnan(c))
+      | ((r == inf) != (c == inf))
+      | ((r == -inf) != (c == -inf))
+  )
+  f = valid & ops.isfinite(r) & ops.isfinite(c)
+  return (
+      ops.sum(valid & mismatch),
+      ops.sum(f),
+      ops.sum(ops.all(f, -1)),
+      _max_bits(ops, r, f),
+      _max_bits(ops, c, f),
+  )
+
+
+def scan_partials(
+    out: Sequence[Any], n: int, components: int, dtype: str
+) -> ScanTile | None:
+  """Returns the `scan_tile` result from the outputs of `scan_kernel`.
+
+  Args:
+    out: The fetched kernel outputs.
+    n: The count of elements of the tile.
+    components: 2 for a complex tile, else 1.
+    dtype: The kernel dtype.
+  """
+  n_mismatch, n_f, n_el, r_bits, c_bits = out
+  if int(n_mismatch):
+    return None
+  n_f, size = int(n_f), n * components
+  if not n_f:
+    return ScanTile(0, 0, size, 0.0, 0.0)
+  return ScanTile(
+      n_finite=n_f,
+      n_elements=int(n_el),
+      n_non_finite=size - n_f,
+      ref_max=_bits_to_float(r_bits, dtype),
+      cand_max=_bits_to_float(c_bits, dtype),
+  )
+
+
+def core_kernel(ops: ArrayOps, dtype: str, n: Any, r: Any, c: Any) -> Any:
+  """Device form of `core_tile`, for `core_partials`."""
+  valid = _valid(ops, n, r.shape[0])
+  r, c = _components(ops, r, dtype), _components(ops, c, dtype)
+  f = valid & ops.isfinite(r) & ops.isfinite(c)
+  k, (y, cu) = _units(ops, dtype, f, r, c)
+  e = cu - y
+  ys, ky = _rescaled(ops, dtype, y, f)
+  cs, kc = _rescaled(ops, dtype, cu, f)
+  es, ke = _rescaled(ops, dtype, e, f)
+  # Per-component (n, minimum, mean, m2) of (y, c, e) over the elements whose
+  # components are all finite. The kernel centers with its float mean mu, and
+  # `core_partials` corrects m2 to the exact mean.
+  fel = ops.reshape(ops.all(f, -1), (-1, 1))
+  m3 = ops.reshape(fel, (1, -1, 1))
+  st = ops.stack([y, cu, e], 0)
+  n_el = ops.sum(fel)
+  minimum = ops.min(ops.where(m3, st, 2.0), 1)
+  dv = ops.where(m3, st - ops.reshape(minimum, (3, 1, -1)), 0.0)
+  s1 = ops.compensated_sum(dv, 1)
+  mu = (s1[0] + s1[1]) / ops.astype(ops.maximum(n_el, 1), dtype)
+  dd = dv - ops.reshape(mu, (3, 1, -1))
+  scaled = [_rescaled(ops, dtype, dd[i], fel) for i in range(3)]
+  dds = ops.stack([s for s, _ in scaled], 0)
+  kd = ops.stack([j for _, j in scaled], 0)
+  ys_el, ky_el, es_el, ke_el = ys, ky, es, ke
+  if r.shape[-1] > 1:
+    # A complex element with one non-finite component is in f but not in fel.
+    # Its finite component can set ky and ke far above the elements in fel,
+    # and their float squares then flush to 0. Rescale over fel instead.
+    ys_el, ky_el = _rescaled(ops, dtype, y, fel)
+    es_el, ke_el = _rescaled(ops, dtype, e, fel)
+  return (
+      ops.sum(f),
+      k,
+      ops.sum(f & _bits_differ(ops, r, c)),
+      _max_bits(ops, e, f),
+      (ky, kc, ke),
+      _sum_sq(ops, ys),
+      _sum_sq(ops, es),
+      ops.compensated_sum(es * ys),
+      _sum_sq(ops, cs),
+      ops.compensated_sum(cs * ys),
+      n_el,
+      (ky_el, ke_el),
+      _sum_sq(ops, ops.where(fel, ys_el, 0.0)),
+      _sum_sq(ops, ops.where(fel, es_el, 0.0)),
+      minimum,
+      s1,
+      mu,
+      kd,
+      _sum_sq(ops, dds, 1),
+  )
+
+
+def core_partials(
+    out: Sequence[Any], shift: int, dtype: str
+) -> CoreTile | None:
+  """Returns the `core_tile` result from the outputs of `core_kernel`.
+
+  Args:
+    out: The fetched kernel outputs.
+    shift: The prescale exponent of the leaf.
+    dtype: The kernel dtype.
+  """
+  (n_f, k, n_diff, e_bits, (ky, kc, ke), sig, err, ey, csq, cy, n_el,
+   (ky_el, ke_el), sig_el, err_el, minimum, s1, mu, kd,
+   s2) = out  # pyformat: disable
+  if not int(n_f):
+    return None
+  base = int(k) - shift
+  ky, kc, ke = int(ky), int(kc), int(ke)
+  max_e = 0.0
+  if int(n_diff):
+    # A difference below the range of the scaled tile is still not 0.
+    max_e = max(
+        float(np.ldexp(_bits_to_float(e_bits, dtype), base)),
+        float(np.finfo(np.float64).smallest_subnormal),
+    )
+  element = None
+  if n_el := int(n_el):
+    mean = _host_sum(s1, 0) / float(n_el)
+    m2 = _host_sum(s2, 2 * np.asarray(kd)[:, None])
+    m2 = np.maximum(m2 - n_el * np.square(mean - np.asarray(mu, np.float64)), 0)
+    element = ElementTile(
+        sig=float(_host_sum(sig_el, 2 * (base + int(ky_el)))),
+        err=float(_host_sum(err_el, 2 * (base + int(ke_el)))),
+        n=n_el,
+        minimum=np.ldexp(np.asarray(minimum, np.float64), base),
+        mean=np.ldexp(mean, base),
+        m2=np.ldexp(m2, 2 * base),
+    )
+  return CoreTile(
+      max_abs_err=max_e,
+      sig=float(_host_sum(sig, 2 * (base + ky))),
+      err=float(_host_sum(err, 2 * (base + ke))),
+      sum_ey=float(_host_sum(ey, 2 * base + ke + ky)),
+      cand_sq=float(_host_sum(csq, 2 * (base + kc))),
+      sum_cy=float(_host_sum(cy, 2 * base + kc + ky)),
+      element=element,
+  )
+
+
+def view_max_kernel(ops: ArrayOps, dtype: str, n: Any, r: Any, x: Any) -> Any:
+  """Device form of `view_max_tile`, for `view_max_partials`."""
+  valid = _valid(ops, n, r.shape[0])
+  r, x = _components(ops, r, dtype), _components(ops, x, dtype)
+  rf = valid & ops.isfinite(r)
+  return ops.sum(rf), ops.sum(rf & ~ops.isfinite(x)), _max_bits(ops, x, rf)
+
+
+def view_max_partials(out: Sequence[Any], dtype: str) -> float | None:
+  """Returns the `view_max_tile` result from `view_max_kernel` outputs."""
+  n_rf, n_bad, bits = out
+  if not int(n_rf):
+    return 0.0
+  if int(n_bad):
+    return None
+  return _bits_to_float(bits, dtype)
+
+
+def v1_delta_kernel(
+    ops: ArrayOps, dtype: str, n: Any, r: Any, x: Any, c: Any
+) -> Any:
+  """Device form of `v1_delta_tile`, for `v1_delta_partials`."""
+  valid = _valid(ops, n, r.shape[0])
+  r, x, c = (_components(ops, a, dtype) for a in (r, x, c))
+  m = valid & ops.isfinite(r)
+  k, (y, xu, cu) = _units(ops, dtype, m, r, x, c)
+  ys, ky = _rescaled(ops, dtype, y, m)
+  drs, kr = _rescaled(ops, dtype, y - xu, m)
+  dcs, kc = _rescaled(ops, dtype, cu - y, m)
+  return (
+      ops.sum(m),
+      k,
+      (ky, kr, kc),
+      _sum_sq(ops, ys),
+      _sum_sq(ops, drs),
+      _sum_sq(ops, dcs),
+  )
+
+
+def v1_delta_partials(
+    out: Sequence[Any], psi: int
+) -> tuple[float, float, float] | None:
+  """Returns `v1_delta_tile` sums, or None for a tile without a finite y."""
+  n_m, k, (ky, kr, kc), rsig, dsig, derr = out
+  if not int(n_m):
+    return None
+  base = int(k) - psi
+  return (
+      float(_host_sum(rsig, 2 * (base + int(ky)))),
+      float(_host_sum(dsig, 2 * (base + int(kr)))),
+      float(_host_sum(derr, 2 * (base + int(kc)))),
+  )
+
+
+def dc_delta_ref_kernel(
+    ops: ArrayOps, dtype: str, n: Any, r: Any, x: Any
+) -> Any:
+  """Device form of `dc_delta_ref_tile`, for `dc_delta_ref_partials`."""
+  valid = _valid(ops, n, r.shape[0])
+  r, x = _components(ops, r, dtype), _components(ops, x, dtype)
+  m = valid & ops.isfinite(r)
+  # The sums are per component, so each component gets its own exponents. A
+  # shared exponent would scale a small imaginary part of a complex tile
+  # below the normal range, and its squares would flush to 0.
+  k, (y, xu) = _units(ops, dtype, m, r, x, axis=0)
+  # d = y - x as d_hi + d_lo without rounding (TwoSum), so that sum(d) keeps
+  # the bits that the float64 host sum keeps.
+  d_hi = y - xu
+  bb = d_hi - y
+  d_lo = (y - (d_hi - bb)) + (-xu - bb)
+  ys, ky = _rescaled(ops, dtype, y, m, axis=0)
+  ds, kd = _rescaled(ops, dtype, d_hi, m, axis=0)
+  dl = ops.where(m, _unit(ops, d_lo, kd, dtype), 0.0)
+  return (
+      ops.sum(m, 0),
+      k,
+      (ky, kd),
+      ops.compensated_sum(ds, 0),
+      ops.compensated_sum(dl, 0),
+      _sum_sq(ops, ys, 0),
+      _sum_sq(ops, ds, 0),
+  )
+
+
+def dc_delta_ref_partials(
+    out: Sequence[Any], psi: int
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+  """Returns the `dc_delta_ref_tile` sums from `dc_delta_ref_kernel`."""
+  cnt, k, (ky, kd), sd_hi, sd_lo, sy2, sd2 = out
+  # The exponents are per component.
+  base = np.asarray(k, np.int64) - psi
+  ky, kd = np.asarray(ky, np.int64), np.asarray(kd, np.int64)
+  return (
+      np.asarray(cnt, np.float64),
+      _host_sum(sd_hi, base + kd) + _host_sum(sd_lo, base + kd),
+      _host_sum(sy2, 2 * (base + ky)),
+      _host_sum(sd2, 2 * (base + kd)),
+  )
+
+
+def oracle_non_finite_kernel(
+    ops: ArrayOps, dtype: str, n: Any, r: Any, o: Any
+) -> Any:
+  """Device form of `oracle_non_finite_tile`. Returns the count."""
+  valid = _valid(ops, n, r.shape[0])
+  r, o = _components(ops, r, dtype), _components(ops, o, dtype)
+  inf = float("inf")
+  bad = (
+      (ops.isnan(r) & ~ops.isnan(o))
+      | ((r == inf) & (o != inf))
+      | ((r == -inf) & (o != -inf))
+  )
+  return ops.sum(valid & bad)
+
+
+def oracle_max_kernel(ops: ArrayOps, dtype: str, n: Any, o: Any) -> Any:
+  """Device form of `oracle_max_tile`. Returns the bits of the maximum."""
+  valid = _valid(ops, n, o.shape[0])
+  o = _components(ops, o, dtype)
+  return _max_bits(ops, o, valid & ops.isfinite(o))
+
+
+def oracle_sums_kernel(
+    ops: ArrayOps, dtype: str, n: Any, o: Any, r: Any, c: Any
+) -> Any:
+  """Device form of `oracle_sums_tile`, for `oracle_sums_partials`."""
+  valid = _valid(ops, n, o.shape[0])
+  o, r, c = (_components(ops, a, dtype) for a in (o, r, c))
+  fd = valid & ops.isfinite(r) & ops.isfinite(c)
+  fo = ops.isfinite(o)
+  f = fd & fo
+  k, (ou, yu, cu) = _units(ops, dtype, f, o, r, c)
+  os_, ko = _rescaled(ops, dtype, ou, f)
+  dcs, kc = _rescaled(ops, dtype, cu - ou, f)
+  drs, kr = _rescaled(ops, dtype, yu - ou, f)
+  return (
+      ops.sum(fd & ~fo),
+      ops.sum(f),
+      k,
+      (ko, kc, kr),
+      _sum_sq(ops, os_),
+      _sum_sq(ops, dcs),
+      _sum_sq(ops, drs),
+  )
+
+
+def oracle_sums_partials(
+    out: Sequence[Any], shift: int
+) -> tuple[int, tuple[float, float, float] | None]:
+  """Returns the `oracle_sums_tile` result from `oracle_sums_kernel`."""
+  n_bad, n_f, k, (ko, kc, kr), o_sig, e_c, e_r = out
+  if not int(n_f):
+    return int(n_bad), None
+  base = int(k) - shift
+  return int(n_bad), (
+      float(_host_sum(o_sig, 2 * (base + int(ko)))),
+      float(_host_sum(e_c, 2 * (base + int(kc)))),
+      float(_host_sum(e_r, 2 * (base + int(kr)))),
+  )
+
+
+@dataclasses.dataclass(frozen=True, eq=False)
+class TileSource:
+  """An array operand that is swapped or cut before its tiles are read.
+
+  The operand is `array` with its two minor axes swapped when `swap` is True,
+  then cut to `box` when `box` is not None. Tile slices are relative to that.
+  Both the host path (`read`) and `DeviceRunner` take it.
+
+  Attributes:
+    array: A host array or an array of a device backend.
+    swap: Swap the two minor axes of `array`.
+    box: The (start, stop) pair of each axis of the part to use, in the
+      coordinates of the swapped array, or None for all of it.
+  """
+
+  array: Any
+  swap: bool = False
+  box: Box | None = None
+
+  @property
+  def shape(self) -> tuple[int, ...]:
+    """The shape of the operand."""
+    if self.box is not None:
+      return tuple(b - a for a, b in self.box)
+    shape = tuple(int(d) for d in self.array.shape)
+    if self.swap:
+      shape = shape[:-2] + (shape[-1], shape[-2])
+    return shape
+
+  @property
+  def dtype(self) -> Any:
+    """The dtype of `array`."""
+    return self.array.dtype
+
+  def array_slices(self, sl: tuple[slice, ...]) -> tuple[slice, ...]:
+    """Returns the slices of the swapped `array` for the tile slices sl."""
+    if self.box is None:
+      return sl
+    full = full_slices(sl, self.shape)
+    return tuple(
+        slice(a + s.start, a + s.stop) for s, (a, _) in zip(full, self.box)
+    )
+
+  def read(
+      self, read: Callable[[Any, tuple[slice, ...]], Any], sl: tuple[slice, ...]
+  ) -> np.ndarray:
+    """Returns the tile sl of the operand on the host.
+
+    Args:
+      read: The accessor of `array`, `read(x, slices) -> array`.
+      sl: The tile slices. () is the whole operand.
+    """
+    sl = self.array_slices(sl)
+    if not self.swap:
+      return np.asarray(read(self.array, sl))
+    if sl:
+      sl = tuple(sl) + (slice(None),) * (len(self.array.shape) - len(sl))
+      sl = sl[:-2] + (sl[-1], sl[-2])
+    return np.swapaxes(np.asarray(read(self.array, sl)), -2, -1)
+
+
+def full_slices(
+    sl: tuple[slice, ...], shape: Sequence[int]
+) -> tuple[slice, ...]:
+  """Returns sl with one slice per axis, each with explicit start and stop."""
+  sl = tuple(sl) + (slice(None),) * (len(shape) - len(sl))
+  out = []
+  for s, d in zip(sl, shape):
+    start, stop, _ = s.indices(d)
+    out.append(slice(start, max(start, stop)))
+  return tuple(out)
+
+
+# An operand of `DeviceRunner`: an array of any backend, or a `TileSource`.
+TileOperand = Any
+
+
+def _source(op: TileOperand) -> TileSource:
+  return op if isinstance(op, TileSource) else TileSource(op)
+
+
+def swapped(x: Any) -> TileSource:
+  """Returns x with its two minor axes swapped, as a lazy operand.
+
+  Args:
+    x: An array, or a `TileSource` whose box (if any) is symmetric in the two
+      minor axes, for example the whole of a square array.
+  """
+  if isinstance(x, TileSource):
+    return TileSource(x.array, not x.swap, x.box)
+  return TileSource(x, swap=True)
+
+
+def _is_complex_dtype(x: Any) -> bool:
+  """Returns whether x has a complex dtype, without reading x."""
+  try:
+    return np.dtype(x.dtype).kind == "c"
+  except (AttributeError, TypeError):
+    return bool(np.iscomplexobj(x))
+
+
+def _tile_count(shape: Sequence[int], sl: tuple[slice, ...]) -> int:
+  """Returns the element count of x[sl] for an array x of this shape."""
+  return math.prod(s.stop - s.start for s in full_slices(sl, shape))
+
+
+# (backend name, kernel, kernel dtype) -> compiled kernel. It outlives one
+# `DeviceRunner`, so the audits of a process compile each kernel once per
+# dtype and padded tile length.
+_COMPILED: dict[tuple[str, Callable[..., Any], str], Any] = {}
+
+
+class DeviceRunner:
+  """Runs the device kernels of one backend, one tile per call.
+
+  Each method takes the kernel dtype from `kernel_dtype`, the operands and
+  the tile slices, and returns what the tile function of the same name
+  returns. `sqnr` calls the tile functions on host tiles instead when
+  `kernel_dtype` is None.
+  """
+
+  def __init__(self, backend: DeviceBackend):
+    self.backend = backend
+
+  def kernel_dtype(self, *operands: TileOperand) -> str | None:
+    """Returns the kernel dtype for these operands, or None for the host.
+
+    It is None when no operand is an array of the backend: a pass over host
+    arrays only stays on the host.
+
+    Args:
+      *operands: The operands of one tile pass.
+    """
+    arrays = [_source(op).array for op in operands]
+    like = self._like(arrays)
+    if like is None:
+      return None
+    dtypes = []
+    for a in arrays:
+      dt = getattr(a, "dtype", None)
+      try:
+        dtypes.append(np.dtype(np.asarray(a).dtype if dt is None else dt))
+      except TypeError:
+        return None
+    return self.backend.compute_dtype(dtypes, like)
+
+  def _like(self, arrays: Sequence[Any]) -> Any:
+    for a in arrays:
+      if array_backend(a) == self.backend.NAME:
+        return a
+    return None
+
+  def _run(
+      self,
+      kernel: Callable[..., Any],
+      dtype: str,
+      operands: Sequence[TileOperand],
+      sl: tuple[slice, ...],
+  ) -> tuple[Any, int]:
+    """Returns (fetched kernel outputs, element count) for one tile."""
+    sources = [_source(op) for op in operands]
+    n = _tile_count(sources[0].shape, sl)
+    size = padded_size(n)
+    like = self._like([src.array for src in sources])
+    tiles = [
+        self.backend.tile(
+            src.array, src.array_slices(sl), size, dtype, swap=src.swap,
+            like=like,
+        )
+        for src in sources
+    ]  # pyformat: disable
+    key = (self.backend.NAME, kernel, dtype)
+    if key not in _COMPILED:
+      _COMPILED[key] = self.backend.compile(
+          functools.partial(kernel, self.backend.OPS, dtype), dtype
+      )
+    out = _COMPILED[key](np.int32(n), *tiles)
+    return self.backend.fetch(out), n
+
+  def scan_tile(
+      self, dtype: str, r: TileOperand, c: TileOperand, sl: tuple[slice, ...]
+  ) -> ScanTile | None:
+    out, n = self._run(scan_kernel, dtype, (r, c), sl)
+    comps = 2 if _is_complex_dtype(_source(r).array) else 1
+    return scan_partials(out, n, comps, dtype)
+
+  def core_tile(
+      self,
+      dtype: str,
+      r: TileOperand,
+      c: TileOperand,
+      sl: tuple[slice, ...],
+      shift: int,
+  ) -> CoreTile | None:
+    out = self._run(core_kernel, dtype, (r, c), sl)[0]
+    return core_partials(out, shift, dtype)
+
+  def view_max_tile(
+      self, dtype: str, r: TileOperand, x: TileOperand, sl: tuple[slice, ...]
+  ) -> float | None:
+    out = self._run(view_max_kernel, dtype, (r, x), sl)[0]
+    return view_max_partials(out, dtype)
+
+  def v1_delta_tile(
+      self,
+      dtype: str,
+      r: TileOperand,
+      x: TileOperand,
+      c: TileOperand,
+      sl: tuple[slice, ...],
+      psi: int,
+  ) -> tuple[float, float, float] | None:
+    out = self._run(v1_delta_kernel, dtype, (r, x, c), sl)[0]
+    return v1_delta_partials(out, psi)
+
+  def dc_delta_ref_tile(
+      self,
+      dtype: str,
+      r: TileOperand,
+      x: TileOperand,
+      sl: tuple[slice, ...],
+      psi: int,
+  ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    out = self._run(dc_delta_ref_kernel, dtype, (r, x), sl)[0]
+    return dc_delta_ref_partials(out, psi)
+
+  def oracle_non_finite_tile(
+      self, dtype: str, r: TileOperand, o: TileOperand, sl: tuple[slice, ...]
+  ) -> int:
+    return int(self._run(oracle_non_finite_kernel, dtype, (r, o), sl)[0])
+
+  def oracle_max_tile(
+      self, dtype: str, o: TileOperand, sl: tuple[slice, ...]
+  ) -> float:
+    bits = self._run(oracle_max_kernel, dtype, (o,), sl)[0]
+    return _bits_to_float(bits, dtype)
+
+  def oracle_sums_tile(
+      self,
+      dtype: str,
+      o: TileOperand,
+      r: TileOperand,
+      c: TileOperand,
+      sl: tuple[slice, ...],
+      shift: int,
+  ) -> tuple[int, tuple[float, float, float] | None]:
+    out = self._run(oracle_sums_kernel, dtype, (o, r, c), sl)[0]
+    return oracle_sums_partials(out, shift)

@@ -1,0 +1,34 @@
+<nav class="rsp-rail" aria-label="Right Side Panel Switcher">
+  @for (tab of tabs; track tab.id) {
+    <button
+      type="button"
+      mat-icon-button
+      class="rsp-rail-btn"
+      [class.active]="activeTab === tab.id"
+      [attr.aria-pressed]="activeTab === tab.id"
+      (click)="onSelectTab(tab.id)"
+      [matTooltip]="tab.label"
+      matTooltipPosition="left"
+      [attr.aria-label]="tab.label">
+      <mat-icon aria-hidden="true">{{tab.icon}}</mat-icon>
+      @if (tab.badgeCount && tab.badgeCount > 0) {
+        <span [class]="'rsp-rail-badge tone-' + (tab.badgeTone || 'info')">
+          {{tab.badgeCount}}
+        </span>
+      }
+    </button>
+  }
+  <div class="rsp-rail-spacer"></div>
+  <div class="rsp-rail-divider"></div>
+  <button
+    type="button"
+    mat-icon-button
+    class="rsp-rail-collapse"
+    (click)="onToggleCollapse()"
+    [attr.aria-expanded]="activeTab !== null"
+    [matTooltip]="activeTab !== null ? 'Hide side panel' : 'Show side panel'"
+    matTooltipPosition="left"
+    aria-label="Toggle right side panel">
+    <mat-icon aria-hidden="true" [class.collapsed]="activeTab === null">chevron_right</mat-icon>
+  </button>
+</nav>

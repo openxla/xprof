@@ -1,3 +1,6 @@
+load("@rules_python//python:py_binary.bzl", "py_binary")
+load("@rules_python//python:py_library.bzl", "py_library")
+load("@rules_python//python:py_test.bzl", "py_test")
 load("//plugin/xprof/build_utils:pytype.default.bzl", "pytype_library", "pytype_strict_binary", "pytype_strict_contrib_test", "pytype_strict_library")
 
 package(
@@ -6,9 +9,10 @@ package(
     licenses = ["notice"],
 )
 
-pytype_strict_library(
+py_library(
     name = "xspace_to_parquet_lib",
     srcs = ["xspace_to_parquet.py"],
+    # type_checking = True,
     deps = [
         "//third_party/py/absl:app",
         "@absl_py//absl/flags",
@@ -17,17 +21,19 @@ pytype_strict_library(
     ],
 )
 
-pytype_strict_binary(
+py_binary(
     name = "xspace_to_parquet",
     srcs = ["xspace_to_parquet.py"],
+    # type_checking = True,
     deps = [
         ":xspace_to_parquet_lib",
     ],
 )
 
-pytype_strict_contrib_test(
+py_test(
     name = "xspace_to_parquet_test",
     srcs = ["xspace_to_parquet_test.py"],
+    # type_checking = True,
     deps = [
         ":xspace_to_parquet_lib",
         "//third_party/py/absl:app",
@@ -39,9 +45,10 @@ pytype_strict_contrib_test(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "count_zero_self_time_events_lib",
     srcs = ["count_zero_self_time_events.py"],
+    # type_checking = True,
     deps = [
         "//third_party/py/absl:app",
         "@org_xprof//xprof/convert/events_db/python:events_db",
@@ -49,18 +56,20 @@ pytype_strict_library(
     ],
 )
 
-pytype_strict_binary(
+py_binary(
     name = "count_zero_self_time_events",
     srcs = ["count_zero_self_time_events.py"],
+    # type_checking = True,
     deps = [
         ":count_zero_self_time_events_lib",
     ],
 )
 
-pytype_strict_contrib_test(
+py_test(
     name = "count_zero_self_time_events_test",
     srcs = ["count_zero_self_time_events_test.py"],
     data = ["@org_xprof//xprof/convert/events_db/examples/test_data:test.xplane.pb"],
+    # type_checking = True,
     deps = [
         ":count_zero_self_time_events_lib",
         "//third_party/py/absl:app",
@@ -72,9 +81,10 @@ pytype_strict_contrib_test(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "zero_self_time_ratio_lib",
     srcs = ["zero_self_time_ratio.py"],
+    # type_checking = True,
     deps = [
         "//third_party/py/absl:app",
         "@org_xprof//xprof/convert/events_db/python:events_db",
@@ -82,18 +92,20 @@ pytype_strict_library(
     ],
 )
 
-pytype_strict_binary(
+py_binary(
     name = "zero_self_time_ratio",
     srcs = ["zero_self_time_ratio.py"],
+    # type_checking = True,
     deps = [
         ":zero_self_time_ratio_lib",
     ],
 )
 
-pytype_strict_contrib_test(
+py_test(
     name = "zero_self_time_ratio_test",
     srcs = ["zero_self_time_ratio_test.py"],
     data = ["@org_xprof//xprof/convert/events_db/examples/test_data:test.xplane.pb"],
+    # type_checking = True,
     deps = [
         ":zero_self_time_ratio_lib",
         "//third_party/py/absl:app",

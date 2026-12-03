@@ -56,6 +56,10 @@ import {
     '[attr.empty]': 'isEmpty() ? "" : null',
     '[class.drawer-collapsed]': 'isDrawerCollapsed()',
     '[attr.drawer-collapsed]': 'isDrawerCollapsed() ? "" : null',
+    '[class.first-visible]': 'isFirstVisible()',
+    '[attr.first-visible]': 'isFirstVisible() ? "" : null',
+    '[class.standalone]': 'isStandalone',
+    '[attr.standalone]': 'isStandalone ? "" : null',
   },
   template: `
     <button
@@ -93,6 +97,7 @@ export class RackNavigationGroup {
   readonly items = contentChildren(RackNavigationItem);
 
   private readonly parentDrawer = inject(NAV_DRAWER_CONTEXT, {optional: true});
+  protected readonly isStandalone = !this.parentDrawer;
 
   readonly isDrawerCollapsed = computed(
     () => this.drawerCollapsed() || (this.parentDrawer?.collapsed() ?? false),
@@ -104,6 +109,10 @@ export class RackNavigationGroup {
     const hasPinned = this.items().some((item) => item.pinned());
     return !hasPinned;
   });
+
+  readonly isFirstVisible = computed(
+    () => this.parentDrawer?.firstVisibleGroup() === this,
+  );
 
   toggleExpand() {
     const next = !this.expanded();

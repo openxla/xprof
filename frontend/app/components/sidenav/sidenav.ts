@@ -15,14 +15,16 @@ import {
 import {Store} from '@ngrx/store';
 import {
   DEFAULT_HOST,
-  filterUiTools,
   getToolBadge,
   HLO_TOOLS,
   KERNEL_VIEWER_QUERY_PARAMS,
   KERNEL_VIEWER_TOOL_NAME,
   LLO_DEBUG_TAG,
+  normalizeToolTag,
+  normalizeUiTools,
   SESSION_STORAGE_SEARCH_PARAMS_KEY,
   stripToolSuffix,
+  TOOL_DISPLAY_INFO,
 } from 'org_xprof/frontend/app/common/constants/constants';
 import {NavigationEvent} from 'org_xprof/frontend/app/common/interfaces/navigation_event';
 import {RunToolsMap} from 'org_xprof/frontend/app/common/interfaces/tool';
@@ -91,15 +93,6 @@ export interface NavigationParamsRecord {
   moduleName: string;
 }
 
-const TOOL_TAG_ALIASES: Record<string, string> = {
-  'kernel_utilization': 'utilization_viewer',
-  'hlo_op_stats': 'hlo_stats',
-};
-
-function normalizeToolTag(tag: string): string {
-  return TOOL_TAG_ALIASES[tag] ?? tag;
-}
-
 /** Normalizes navigation parameters and aliases. */
 export function parseNavigationParams(
   params: ReadonlyMap<string, string | string[]>,
@@ -158,13 +151,16 @@ const STANDALONE_NON_SIDENAV_ROUTES = [
 const SIDENAV_TOOL_ROUTES = new Set([
   'overview_page',
   'input_pipeline_analyzer',
+  'input_pipeline',
   'kernel_stats',
   'kernel_viewer',
   'memory_profile',
   'memory_viewer',
   'op_profile',
+  'hlo_op_profile',
   'pod_viewer',
   'framework_op_stats',
+  'tensorflow_stats',
   'trace_viewer',
   'trace_viewer@',
   'utilization_viewer',
@@ -675,31 +671,8 @@ export class SideNav implements OnInit, OnDestroy {
   }
 
   getDisplayTagName(tag: string): string {
-    const tagName =
-      tag && tag.length && tag[tag.length - 1] === '@'
-        ? tag.slice(0, -1)
-        : tag || '';
-
-    const toolsDisplayMap = new Map([
-      ['overview_page', 'Overview Page'],
-      ['framework_op_stats', 'Framework Op Stats'],
-      ['input_pipeline_analyzer', 'Input Pipeline Analysis'],
-      ['memory_profile', 'Memory Profile'],
-      ['pod_viewer', 'Pod Viewer'],
-      ['op_profile', 'HLO Op Profile'],
-      ['memory_viewer', 'Memory Viewer'],
-      ['graph_viewer', 'Graph Viewer'],
-      ['kernel_viewer', 'Kernel Viewer'],
-      ['hlo_stats', 'HLO Op Stats'],
-      ['inference_profile', 'Inference Profile'],
-      ['roofline_model', 'Roofline Model'],
-      ['kernel_stats', 'Kernel Stats'],
-      ['trace_viewer', 'Trace Viewer'],
-      ['megascale_stats', 'Megascale Viewer'],
-      ['perf_counters', 'Perf Counters'],
-      ['utilization_viewer', 'Utilization Viewer'],
-    ]);
-    return toolsDisplayMap.get(tagName) || tagName;
+    const tagName = normalizeToolTag(stripToolSuffix(tag));
+    return TOOL_DISPLAY_INFO.get(tagName)?.label || tagName;
   }
 
   getToolBadge(tag: string): string {
@@ -712,7 +685,7 @@ export class SideNav implements OnInit, OnDestroy {
         .getRunTools(this.selectedRun)
         .pipe(takeUntil(this.destroyed), defaultIfEmpty([])),
     );
-    const tools = filterUiTools(rawTools || []);
+    const tools = normalizeUiTools(rawTools || []);
 
     this.store.dispatch(
       updateRunToolsMapAction({
@@ -737,7 +710,7 @@ export class SideNav implements OnInit, OnDestroy {
       return;
     }
     this.store.dispatch(setCurrentRunAction({currentRun: run}));
-    const tools = filterUiTools(this.runToolsMap[run] || []);
+    const tools = normalizeUiTools(this.runToolsMap[run] || []);
     if (tools.length > 0) {
       this.tags = tools;
       return;
@@ -764,7 +737,7 @@ export class SideNav implements OnInit, OnDestroy {
           .getRunTools(run)
           .pipe(takeUntil(this.destroyed), defaultIfEmpty([])),
       );
-      const tools = filterUiTools(rawTools || []);
+      const tools = normalizeUiTools(rawTools || []);
       // Keep an empty result out of the cache so a later visit can refetch.
       if (!tools.length) {
         return;
@@ -866,9 +839,11 @@ export class SideNav implements OnInit, OnDestroy {
   }
 
   async updateTags() {
-    this.tags = filterUiTools(this.runToolsMap[this.selectedRun] || []);
+    this.tags = normalizeUiTools(this.runToolsMap[this.selectedRun] || []);
     if (!this.tags.length) {
-      this.tags = ((await this.getToolsForSelectedRun()) || []) as string[];
+      this.tags = normalizeUiTools(
+        ((await this.getToolsForSelectedRun()) || []) as string[],
+      );
     }
     // A profile offers the Kernel Viewer only if it has kernel schedules, which
     // the cross-tool links to the Kernel Viewer check through this tag.

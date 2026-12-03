@@ -1,10 +1,20 @@
 import {CommonModule} from '@angular/common';
-import {NgModule} from '@angular/core';
+import {inject, NgModule} from '@angular/core';
 import {MatIconModule} from '@angular/material/icon';
 import {MatProgressBarModule} from '@angular/material/progress-bar';
 import {MatSidenavModule} from '@angular/material/sidenav';
 import {MatToolbarModule} from '@angular/material/toolbar';
-import {RouterModule, Routes} from '@angular/router';
+import {
+  Params,
+  RedirectFunction,
+  Router,
+  RouterModule,
+  Routes,
+} from '@angular/router';
+import {
+  normalizeToolTag,
+  stripToolSuffix,
+} from 'org_xprof/frontend/app/common/constants/constants';
 import {DiagnosticsViewModule} from 'org_xprof/frontend/app/components/diagnostics_view/diagnostics_view_module';
 import {EmptyPage} from 'org_xprof/frontend/app/components/empty_page/empty_page';
 import {EmptyPageModule} from 'org_xprof/frontend/app/components/empty_page/empty_page_module';
@@ -61,19 +71,60 @@ import {UtilizationViewerModule} from 'org_xprof/frontend/app/components/utiliza
 
 import {MainPage} from './main_page';
 
+function extractTagParam(tagParam: unknown): string {
+  if (Array.isArray(tagParam)) {
+    return String(tagParam[tagParam.length - 1] ?? '').trim();
+  }
+  return tagParam != null ? String(tagParam).trim() : '';
+}
+
+function redirectToCanonicalTool(canonicalTool: string): RedirectFunction {
+  return ({queryParams, fragment}) => {
+    const rawTag = extractTagParam(queryParams['tag']);
+    const normalizedTag = rawTag ? normalizeToolTag(rawTag) : '';
+    const nextTag =
+      stripToolSuffix(normalizedTag) === canonicalTool
+        ? normalizedTag
+        : canonicalTool;
+    const nextQueryParams: Params = {
+      ...queryParams,
+      'tag': nextTag,
+    };
+    return inject(Router).createUrlTree([`/${canonicalTool}`], {
+      queryParams: nextQueryParams,
+      fragment: fragment ?? undefined,
+    });
+  };
+}
+
 /** The list of all routes available in the application. */
 export const routes: Routes = [
   {path: 'empty', component: EmptyPage},
   {path: 'overview_page', component: OverviewPage},
   {path: 'input_pipeline_analyzer', component: InputPipeline},
+  {
+    path: 'input_pipeline',
+    redirectTo: redirectToCanonicalTool('input_pipeline_analyzer'),
+    pathMatch: 'full',
+  },
   {path: 'kernel_stats', component: KernelStatsAdapter},
   {path: 'kernel_viewer', component: StaticKernelViewer},
   {path: 'kernel_viewer/:sessionId', component: StaticKernelViewer},
   {path: 'memory_profile', component: MemoryProfile},
   {path: 'memory_viewer', component: MemoryViewer},
   {path: 'op_profile', component: OpProfile},
+  {
+    path: 'hlo_op_profile',
+    redirectTo: redirectToCanonicalTool('op_profile'),
+    pathMatch: 'full',
+  },
   {path: 'pod_viewer', component: PodViewer},
   {path: 'framework_op_stats', component: FrameworkOpStatsAdapter},
+  {
+    path: 'tensorflow_stats',
+    redirectTo: redirectToCanonicalTool('framework_op_stats'),
+    pathMatch: 'full',
+  },
   {path: 'trace_viewer', component: TraceViewer},
   {path: 'trace_viewer@', component: TraceViewer},
   {path: 'utilization_viewer', component: UtilizationViewer},
@@ -85,6 +136,11 @@ export const routes: Routes = [
   {path: 'perf_counters', component: PerfCounters},
   {path: 'inference_profile', component: InferenceProfile},
   {path: 'hlo_stats', component: HloStats},
+  {
+    path: 'hlo_op_stats',
+    redirectTo: redirectToCanonicalTool('hlo_stats'),
+    pathMatch: 'full',
+  },
   {path: 'roofline_model', component: RooflineModel},
   {path: 'roofline_model/:sessionId', component: RooflineModel},
   {path: 'stack_trace_page', component: StackTracePage},

@@ -564,6 +564,22 @@ def default_read(x: Any, sl: tuple[slice, ...]) -> np.ndarray:
   return np.asarray(x[sl] if sl else x)
 
 
+def _device_backend(arrays: Iterable[Any]) -> Any:
+  """Returns the device backend module for the arrays of a leaf, or None.
+
+  The backend follows the array types (`sqnr_stats.leaf_backend`), and this
+  imports no framework. None means the NumPy path: host arrays, or device
+  arrays whose backend module is not available. `default_read` reads those.
+
+  Args:
+    arrays: The reference, candidate, input view and oracle arrays.
+  """
+  name = sqnr_stats.leaf_backend(arrays)
+  if name == sqnr_stats.BACKEND_NUMPY:
+    return None
+  return sqnr_stats.load_backend(name)
+
+
 def _precision_bits(dtype_name: str) -> int | None:
   try:
     return int(ml_dtypes.finfo(np.dtype(dtype_name)).nmant) + 1
@@ -4383,12 +4399,24 @@ def audit_leaf(
     path: Leaf name for messages.
     read: Accessor `read(x, slices) -> np.ndarray`. Every array access goes
       through it, so callers can keep data on a device and copy one tile at a
-      time. `slices` is () for the whole array.
+      time. `slices` is () for the whole array. With the default, the arrays
+      pick the backend (`sqnr_stats.leaf_backend`): JAX or PyTorch arrays use
+      the read of their backend module when that module is available.
 
   Returns:
     The report.
   """
   config = config or SqnrConfig()
+  if read is default_read:
+    device = _device_backend(
+        itertools.chain(
+            itertools.chain.from_iterable(pairs),
+            itertools.chain.from_iterable(input_views),
+            oracle_pairs or (),
+        )
+    )
+    if device is not None:
+      read = device.read
   read = _reader(read)
   ref_meta = [_shape_dtype(r, read) for r, _ in pairs]
   cand_meta = [_shape_dtype(c, read) for _, c in pairs]

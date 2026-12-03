@@ -329,5 +329,6 @@ pytype_strict_contrib_test(
         "//plugin/xprof/xparity:sqnr",
         "//plugin/xprof/xparity:sqnr_stats",
         "@absl_py//absl/testing:absltest",
+        "@absl_py//absl/testing:parameterized",
     ],
 )

@@ -2,14 +2,16 @@
 
 import ast
 import builtins
+import importlib
 import importlib.util
 import inspect
 import sys
 import types
-from typing import Any
+from typing import Any, cast
 from unittest import mock
 
 from absl.testing import absltest
+from absl.testing import parameterized
 import numpy as np
 
 from xprof.xparity import sqnr
@@ -81,6 +83,288 @@ class ModuleTest(absltest.TestCase):
 
   def test_numpy_is_the_only_backend(self):
     self.assertEqual(sqnr_stats.BACKENDS, (sqnr_stats.BACKEND_NUMPY,))
+
+  def test_numpy_ops_follow_the_protocol(self):
+    protocol_names = {
+        name for name in vars(sqnr_stats.ArrayOps) if not name.startswith("_")
+    }
+    self.assertContainsSubset(protocol_names, set(dir(sqnr_stats.NUMPY_OPS)))
+
+
+class ShimTest(parameterized.TestCase):
+
+  @parameterized.parameters("float32", "float64")
+  def test_frexp_exponent_matches_numpy(self, dtype: str):
+    fi = np.finfo(dtype)
+    special = np.array(
+        [
+            0.0,
+            -0.0,
+            np.inf,
+            -np.inf,
+            np.nan,
+            fi.smallest_subnormal,
+            3 * fi.smallest_subnormal,
+            fi.smallest_normal,
+            2.0**-100,
+            2.0**-101,
+            0.5,
+            1.0,
+            -3.5,
+            fi.max,
+        ],
+        dtype,
+    )
+    rng = np.random.default_rng(0)
+    low = -150 if dtype == "float32" else -1075
+    spread = rng.standard_normal(4096) * np.exp2(rng.integers(low, 120, 4096))
+    x = np.concatenate([special, spread.astype(dtype)])
+    ops = mock.Mock(wraps=sqnr_stats.NUMPY_OPS)
+    got = sqnr_stats.frexp_exponent(ops, x)
+    self.assertEqual(got.dtype, np.int32)
+    np.testing.assert_array_equal(got, np.frexp(x)[1])
+    # The shim reads the exponent of an array of the dtype of x.
+    (safe,), _ = ops.frexp_exponent.call_args
+    self.assertEqual(safe.dtype, np.dtype(dtype))
+
+  def test_frexp_exponent_is_zero_where_a_device_flushes_subnormals(self):
+
+    class FlushOps(sqnr_stats.NumpyOps):
+      """NumPy ops that flush subnormal results to zero, like some devices."""
+
+      def where(self, cond: Any, x: Any, y: Any) -> Any:
+        out = np.where(cond, x, y)
+        if not np.issubdtype(out.dtype, np.floating):
+          return out
+        tiny = np.finfo(out.dtype).smallest_normal
+        return np.where(np.abs(out) < tiny, np.zeros_like(out), out)
+
+    fi = np.finfo(np.float32)
+    x = np.array([fi.smallest_subnormal, -fi.smallest_normal, 1.0], np.float32)
+    got = sqnr_stats.frexp_exponent(FlushOps(), x)
+    np.testing.assert_array_equal(got, [0, -125, 1])
+
+  @parameterized.product(
+      dtype=("float32", "float64"), n=(-1100, -149, -20, 0, 20, 200, 1100)
+  )
+  def test_scale_by_pow2_factors_matches_ldexp(self, dtype: str, n: int):
+    fi = np.finfo(dtype)
+    rng = np.random.default_rng(1)
+    x = (
+        rng.standard_normal(4096) * np.exp2(rng.integers(-60, 60, 4096))
+    ).astype(dtype)
+    factors = sqnr_stats.pow2_factors(n, dtype)
+    with np.errstate(over="ignore"):
+      got = sqnr_stats.scale_by(x, [np.dtype(dtype).type(f) for f in factors])
+      want = np.ldexp(x.astype(np.float64), n)
+    self.assertEqual(got.dtype, np.dtype(dtype))
+    normal = (np.abs(want) >= fi.smallest_normal) & (np.abs(want) <= fi.max)
+    np.testing.assert_array_equal(got[normal], want[normal])
+    self.assertTrue(np.all(np.isinf(got[np.abs(want) > fi.max])))
+
+  def test_pow2_factor_count_does_not_depend_on_n(self):
+    counts = {len(sqnr_stats.pow2_factors(n, "float32")) for n in (-500, 0, 9)}
+    self.assertLen(counts, 1)
+
+  def test_pow2_factors_rejects_other_dtypes(self):
+    with self.assertRaisesRegex(ValueError, "float16"):
+      sqnr_stats.pow2_factors(1, "float16")
+
+  def test_compensated_sum_of_numpy_has_zero_low_part(self):
+    hi, lo = sqnr_stats.NUMPY_OPS.compensated_sum(
+        np.arange(6.0).reshape(2, 3), 1
+    )
+    np.testing.assert_array_equal(hi, [3.0, 12.0])
+    np.testing.assert_array_equal(lo, [0.0, 0.0])
+
+  def test_pad_to(self):
+    got = sqnr_stats.NUMPY_OPS.pad_to(np.ones((2, 3)), (4, 5))
+    self.assertEqual(got.shape, (4, 5))
+    self.assertEqual(float(np.sum(got)), 6.0)
+
+  def test_pad_to_keeps_an_array_of_the_target_shape(self):
+    x = np.ones((2, 3))
+    self.assertIs(sqnr_stats.NUMPY_OPS.pad_to(x, (2, 3)), x)
+    scalar = np.float32(2.0)
+    self.assertEqual(sqnr_stats.NUMPY_OPS.pad_to(scalar, ()).shape, ())
+
+  def test_pad_to_rejects_a_rank_mismatch(self):
+    for shape in ((4,), (4, 5, 6)):
+      with self.subTest(shape):
+        with self.assertRaisesRegex(ValueError, "rank mismatch"):
+          sqnr_stats.NUMPY_OPS.pad_to(np.ones((2, 3)), shape)
+
+
+class _FakeTensor:
+  """A device array that holds host data. `_fake_torch` makes it a tensor."""
+
+  def __init__(self, data: Any = 0.0):
+    self._data = np.asarray(data)
+
+  @property
+  def shape(self) -> tuple[int, ...]:
+    return self._data.shape
+
+  @property
+  def dtype(self) -> np.dtype:
+    return self._data.dtype
+
+  def __getitem__(self, sl: Any) -> "_FakeTensor":
+    return _FakeTensor(self._data[sl])
+
+  def __array__(self, dtype: Any = None, copy: Any = None) -> np.ndarray:
+    del copy  # Unused: np.asarray copies as needed.
+    return np.asarray(self._data, dtype)
+
+
+def _fake_torch() -> types.ModuleType:
+  """Returns a `torch` module whose Tensor type is `_FakeTensor`."""
+  torch = types.ModuleType("torch")
+  setattr(torch, "Tensor", _FakeTensor)
+  return torch
+
+
+def _host_read(x: Any, sl: tuple[slice, ...]) -> np.ndarray:
+  """A read with the behavior of `sqnr.default_read`."""
+  return np.asarray(x[sl] if sl else x)
+
+
+class DispatchTest(absltest.TestCase):
+
+  def test_host_values_use_numpy(self):
+    for value in (np.ones(3), np.float32(1.0), 2.0, [1.0, 2.0]):
+      with self.subTest(type(value).__name__):
+        self.assertEqual(
+            sqnr_stats.array_backend(value), sqnr_stats.BACKEND_NUMPY
+        )
+
+  def test_torch_tensor_type_comes_from_sys_modules(self):
+    with mock.patch.dict(sys.modules):
+      sys.modules.pop("torch", None)
+      self.assertEqual(
+          sqnr_stats.array_backend(_FakeTensor()), sqnr_stats.BACKEND_NUMPY
+      )
+      # The None sentinel blocks an import.
+      sys.modules["torch"] = cast(types.ModuleType, None)
+      self.assertEqual(
+          sqnr_stats.array_backend(_FakeTensor()), sqnr_stats.BACKEND_NUMPY
+      )
+      sys.modules["torch"] = types.ModuleType("torch")
+      self.assertEqual(
+          sqnr_stats.array_backend(_FakeTensor()), sqnr_stats.BACKEND_NUMPY
+      )
+      sys.modules["torch"] = _fake_torch()
+      self.assertEqual(
+          sqnr_stats.array_backend(_FakeTensor()), sqnr_stats.BACKEND_TORCH
+      )
+
+      class SubTensor(_FakeTensor):
+        pass
+
+      self.assertEqual(
+          sqnr_stats.array_backend(SubTensor()), sqnr_stats.BACKEND_TORCH
+      )
+
+  def test_jax_array_type_comes_from_sys_modules(self):
+    fake_jax = types.ModuleType("jax")
+
+    class FakeArray:
+      pass
+
+    setattr(fake_jax, "Array", FakeArray)
+    with mock.patch.dict(sys.modules, {"jax": fake_jax}):
+      self.assertEqual(
+          sqnr_stats.array_backend(FakeArray()), sqnr_stats.BACKEND_JAX
+      )
+
+  def test_leaf_backend(self):
+    with mock.patch.dict(sys.modules, {"torch": _fake_torch()}):
+      self.assertEqual(
+          sqnr_stats.leaf_backend([np.ones(1), _FakeTensor()]),
+          sqnr_stats.BACKEND_TORCH,
+      )
+      self.assertEqual(
+          sqnr_stats.leaf_backend([np.ones(1), 1.0]), sqnr_stats.BACKEND_NUMPY
+      )
+
+  def test_load_backend(self):
+    self.assertIs(sqnr_stats.load_backend(sqnr_stats.BACKEND_NUMPY), sqnr_stats)
+    with self.assertRaisesRegex(ValueError, "nope"):
+      sqnr_stats.load_backend("nope")
+
+  def test_load_backend_finds_the_inline_module(self):
+    inline = types.ModuleType("inline_backend")
+    _, inline_name = sqnr_stats.BACKEND_MODULES[sqnr_stats.BACKEND_TORCH]
+    with mock.patch.dict(sys.modules, {inline_name: inline}):
+      with mock.patch.object(
+          sqnr_stats.importlib,
+          "import_module",
+          autospec=True,
+          side_effect=ImportError,
+      ):
+        self.assertIs(sqnr_stats.load_backend(sqnr_stats.BACKEND_TORCH), inline)
+
+  def _leaf(self) -> tuple[np.ndarray, np.ndarray]:
+    rng = np.random.default_rng(5)
+    ref = rng.standard_normal((32, 48)).astype(np.float32)
+    cand = (ref + 1e-3 * rng.standard_normal(ref.shape)).astype(np.float32)
+    return ref, cand
+
+  def test_audit_leaf_without_backend_module_reads_like_numpy(self):
+    ref, cand = self._leaf()
+    want = sqnr.audit_leaf([(ref, cand)]).to_dict()
+    with (
+        mock.patch.dict(sys.modules, {"torch": _fake_torch()}),
+        mock.patch.object(
+            sqnr_stats, "load_backend", autospec=True, return_value=None
+        ) as load,
+    ):
+      got = sqnr.audit_leaf([(_FakeTensor(ref), _FakeTensor(cand))]).to_dict()
+    load.assert_called_once_with(sqnr_stats.BACKEND_TORCH)
+    self.assertEqual(got, want)
+
+  def test_audit_leaf_reads_device_arrays_with_the_backend_read(self):
+    ref, cand = self._leaf()
+    want = sqnr.audit_leaf([(ref, cand)]).to_dict()
+    backend = types.ModuleType("fake_backend")
+    device_read = mock.Mock(side_effect=_host_read)
+    setattr(backend, "read", device_read)
+    with (
+        mock.patch.dict(sys.modules, {"torch": _fake_torch()}),
+        mock.patch.object(
+            sqnr_stats, "load_backend", autospec=True, return_value=backend
+        ),
+    ):
+      got = sqnr.audit_leaf([(_FakeTensor(ref), _FakeTensor(cand))]).to_dict()
+    self.assertTrue(device_read.called)
+    self.assertEqual(got, want)
+
+  def test_audit_leaf_keeps_an_explicit_read(self):
+    ref, cand = self._leaf()
+    want = sqnr.audit_leaf([(ref, cand)]).to_dict()
+    read = mock.Mock(side_effect=_host_read)
+    with (
+        mock.patch.dict(sys.modules, {"torch": _fake_torch()}),
+        mock.patch.object(sqnr_stats, "load_backend", autospec=True) as load,
+    ):
+      got = sqnr.audit_leaf(
+          [(_FakeTensor(ref), _FakeTensor(cand))], read=read
+      ).to_dict()
+    load.assert_not_called()
+    self.assertTrue(read.called)
+    self.assertEqual(got, want)
+
+  def test_importing_xparity_sqnr_imports_no_framework(self):
+    frameworks = ("jax", "jaxlib", "torch")
+    fresh = (sqnr.__name__, sqnr_stats.__name__)
+    package = sys.modules[sqnr.__name__.rpartition(".")[0]]
+    with mock.patch.dict(sys.modules), mock.patch.dict(vars(package)):
+      for name in list(sys.modules):
+        if name.split(".")[0] in frameworks or name in fresh:
+          del sys.modules[name]
+      importlib.import_module(sqnr.__name__)
+      loaded = sorted(m for m in frameworks if m in sys.modules)
+    self.assertEqual(loaded, [])
 
 
 class InlineLoadTest(absltest.TestCase):

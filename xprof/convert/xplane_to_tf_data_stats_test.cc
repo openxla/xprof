@@ -418,6 +418,87 @@ TEST(XPlaneToTfDataStatsTest, MapAndBatch) {
       )pb"));
 }
 
+TEST(XPlaneToTfDataStatsTest, ZeroDurationRootIteratorFallsBackToRootMetadata) {
+  XPlane host_plane;
+  XPlaneBuilder host_plane_builder(&host_plane);
+  XLineBuilder thread = host_plane_builder.GetOrCreateLine(0);
+  CreateXEvent(&host_plane_builder, &thread, "Iterator::Batch", 0, 0,
+               {{StatType::kStepId, 123}});
+
+  CombinedTfDataStats combined_tf_data_stats;
+  CombinedTfDataStatsBuilder builder(&combined_tf_data_stats);
+  builder.Add("host1", &host_plane);
+  builder.Finalize();
+
+  ASSERT_EQ(combined_tf_data_stats.bottleneck_analysis_size(), 1);
+  EXPECT_EQ(combined_tf_data_stats.bottleneck_analysis(0).iterator_name(),
+            "Batch");
+  EXPECT_EQ(combined_tf_data_stats.bottleneck_analysis(0).max_latency_ps(), 0);
+  EXPECT_FALSE(combined_tf_data_stats.is_input_bound());
+}
+
+TEST(XPlaneToTfDataStatsTest,
+     FullyOverlappedChildWithoutStepIdPreservesParentBottleneck) {
+  XPlane host_plane;
+  XPlaneBuilder host_plane_builder(&host_plane);
+  XLineBuilder thread = host_plane_builder.GetOrCreateLine(0);
+  CreateXEvent(&host_plane_builder, &thread, "Iterator::Map", 0, 100000000,
+               {{StatType::kStepId, 123}});
+  CreateXEvent(&host_plane_builder, &thread, "Iterator::Map::Range", 0,
+               100000000);
+
+  CombinedTfDataStats combined_tf_data_stats;
+  CombinedTfDataStatsBuilder builder(&combined_tf_data_stats);
+  builder.Add("host1", &host_plane);
+  builder.Finalize();
+
+  ASSERT_EQ(combined_tf_data_stats.bottleneck_analysis_size(), 1);
+  EXPECT_EQ(combined_tf_data_stats.bottleneck_analysis(0).iterator_name(),
+            "Map");
+  EXPECT_EQ(combined_tf_data_stats.bottleneck_analysis(0).max_latency_ps(),
+            100000000);
+  EXPECT_EQ(
+      combined_tf_data_stats.bottleneck_analysis(0).iterator_latency_ps(),
+      100000000);
+  EXPECT_TRUE(combined_tf_data_stats.is_input_bound());
+}
+
+TEST(XPlaneToTfDataStatsTest, MissingAllIteratorMetadataDoesNotAbort) {
+  CombinedTfDataStats combined_tf_data_stats;
+  TfDataStats& host_stats =
+      (*combined_tf_data_stats.mutable_tf_data_stats())["host1"];
+  InputPipelineStats& pipeline_stats =
+      (*host_stats.mutable_input_pipelines())[123];
+  pipeline_stats.mutable_metadata()->set_id(123);
+  pipeline_stats.mutable_metadata()->set_type(InputPipelineMetadata::HOST);
+  pipeline_stats.mutable_metadata()->set_name("Host:0");
+  pipeline_stats.set_max_latency_ps(100000000);
+  InputPipelineStat* stat = pipeline_stats.add_stats();
+  stat->set_bottleneck_iterator_id(456);
+  stat->set_bottleneck_iterator_latency_ps(100000000);
+
+  CombinedTfDataStatsBuilder builder(&combined_tf_data_stats);
+  builder.Finalize();
+
+  EXPECT_TRUE(combined_tf_data_stats.bottleneck_analysis().empty());
+}
+
+TEST(XPlaneToTfDataStatsTest, EmptyPipelineStatsDoesNotAbort) {
+  CombinedTfDataStats combined_tf_data_stats;
+  TfDataStats& host_stats =
+      (*combined_tf_data_stats.mutable_tf_data_stats())["host1"];
+  InputPipelineStats& pipeline_stats =
+      (*host_stats.mutable_input_pipelines())[1];
+  pipeline_stats.mutable_metadata()->set_id(1);
+  pipeline_stats.mutable_metadata()->set_type(InputPipelineMetadata::HOST);
+  pipeline_stats.mutable_metadata()->set_name("Host:0");
+
+  CombinedTfDataStatsBuilder builder(&combined_tf_data_stats);
+  builder.Finalize();
+
+  EXPECT_TRUE(combined_tf_data_stats.bottleneck_analysis().empty());
+}
+
 }  // namespace
 }  // namespace profiler
 }  // namespace tensorflow

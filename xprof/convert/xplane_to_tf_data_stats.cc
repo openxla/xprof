@@ -160,13 +160,15 @@ void SetInputPipelineMetadata(int64_t id, int64_t name_id,
   }
 }
 
-void ProcessIteratorEvent(const tsl::profiler::EventNode& iterator_event,
+// Adds `iterator_event` and its tf.data children to `input_pipeline_stat`.
+// Returns false if the event is skipped (no step ID or nesting past 100).
+bool ProcessIteratorEvent(const tsl::profiler::EventNode& iterator_event,
                           InputPipelineStat* input_pipeline_stat,
                           bool is_blocking, int level = 0) {
-  if (level > 100) return;
+  if (level > 100) return false;
   const XEventVisitor& visitor = iterator_event.GetEventVisitor();
   auto iterator_id_stat = visitor.GetStat(StatType::kStepId);
-  if (!iterator_id_stat.has_value()) return;
+  if (!iterator_id_stat.has_value()) return false;
   int64_t iterator_id = iterator_id_stat->IntValue();
   auto result = input_pipeline_stat->mutable_iterator_stats()->insert(
       {iterator_id, IteratorStat()});
@@ -185,15 +187,17 @@ void ProcessIteratorEvent(const tsl::profiler::EventNode& iterator_event,
         tsl::profiler::Category::kTfData) {
       int64_t overlap_duration_ps =
           self_time_span.OverlappedDurationPs(child_visitor.GetTimespan());
-      ProcessIteratorEvent(*child, input_pipeline_stat,
-                           is_blocking && overlap_duration_ps, level + 1);
-      // Note: Assume no overlap between child events.
-      self_time_ps -= overlap_duration_ps;
+      if (ProcessIteratorEvent(*child, input_pipeline_stat,
+                               is_blocking && overlap_duration_ps, level + 1)) {
+        // Note: Assume no overlap between child events.
+        self_time_ps -= overlap_duration_ps;
+      }
     }
   }
   iterator_stat.set_self_time_ps(iterator_stat.self_time_ps() + self_time_ps);
   iterator_stat.set_is_blocking(iterator_stat.is_blocking() || is_blocking);
   iterator_stat.set_num_calls(iterator_stat.num_calls() + 1);
+  return true;
 }
 
 void SetBottleneckIteratorId(InputPipelineStat* input_pipeline_stat) {
@@ -300,12 +304,23 @@ void SetBottleneckAnalysis(CombinedTfDataStats* combined_tf_data_stats) {
         // Ignore device input pipelines.
         continue;
       }
+      if (input_pipeline_stats.stats().empty()) {
+        continue;
+      }
       // Choose the slowest execution trace of the input pipeline.
       // `input_pipeline_stats.stats` is already sorted so choose the first one.
       const InputPipelineStat& input_pipeline_stat =
           input_pipeline_stats.stats(0);
-      const IteratorMetadata& metadata = tf_data_stats.iterator_metadata().at(
+      auto metadata_it = tf_data_stats.iterator_metadata().find(
           input_pipeline_stat.bottleneck_iterator_id());
+      if (metadata_it == tf_data_stats.iterator_metadata().end()) {
+        metadata_it =
+            tf_data_stats.iterator_metadata().find(id_and_stats.first);
+        if (metadata_it == tf_data_stats.iterator_metadata().end()) {
+          continue;
+        }
+      }
+      const IteratorMetadata& metadata = metadata_it->second;
       slow_input_pipelines.emplace_back(
           host_name, input_pipeline_stats.metadata().name(),
           input_pipeline_stats.max_latency_ps(), metadata.name(),

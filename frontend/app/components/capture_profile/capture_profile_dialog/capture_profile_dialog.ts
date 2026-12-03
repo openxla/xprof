@@ -1,6 +1,29 @@
-import {Component, ChangeDetectionStrategy} from '@angular/core';
+import {
+  ChangeDetectionStrategy,
+  ChangeDetectorRef,
+  Component,
+  ElementRef,
+  inject,
+  ViewChild,
+} from '@angular/core';
 import {MatDialogRef} from '@angular/material/dialog';
+import type {MatInput} from '@angular/material/input';
 import {parseFiniteNumber} from 'org_xprof/frontend/app/common/utils/utils';
+
+const MAX_INT32 = 2147483647;
+const MAX_NUM_RETRY = MAX_INT32 - 1;
+
+function isValidOptionalIntegerInRange(
+  value: unknown,
+  min: number,
+  max: number,
+): boolean {
+  if (value == null || (typeof value === 'string' && value.trim() === '')) {
+    return true;
+  }
+  const num = parseFiniteNumber(value, Number.NaN);
+  return Number.isInteger(num) && num >= min && num <= max;
+}
 
 /** A capture profile dialog component. */
 @Component({
@@ -10,6 +33,25 @@ import {parseFiniteNumber} from 'org_xprof/frontend/app/common/utils/utils';
   styleUrls: ['./capture_profile_dialog.scss']
 })
 export class CaptureProfileDialog {
+  @ViewChild('durationInput') durationInput?: ElementRef<HTMLInputElement>;
+  @ViewChild('numRetryInput') numRetryInput?: ElementRef<HTMLInputElement>;
+  @ViewChild('delayInput') delayInput?: ElementRef<HTMLInputElement>;
+
+  private readonly cdr = inject(ChangeDetectorRef);
+  private readonly dialogRef = inject(MatDialogRef<CaptureProfileDialog>);
+
+  readonly maxInt32 = MAX_INT32;
+  readonly maxNumRetry = MAX_NUM_RETRY;
+  readonly durationErrorStateMatcher: MatInput['errorStateMatcher'] = {
+    isErrorState: () => !this.isDurationValid(),
+  };
+  readonly numRetryErrorStateMatcher: MatInput['errorStateMatcher'] = {
+    isErrorState: () => !this.isNumRetryValid(),
+  };
+  readonly delayErrorStateMatcher: MatInput['errorStateMatcher'] = {
+    isErrorState: () => !this.isDelayValid(),
+  };
+
   captureButtonLabel = 'Capture';
   closeButtonLabel = 'Close';
   serviceAddr = '';
@@ -27,9 +69,6 @@ export class CaptureProfileDialog {
   delay = 0;
   extraOptions: Array<{key: string, value: string}> = [];
 
-  constructor(private readonly dialogRef:
-                  MatDialogRef<CaptureProfileDialog>) {}
-
   addressTypeChanged(value: string) {
     this.isTpuName = value === 'tpu';
   }
@@ -38,7 +77,49 @@ export class CaptureProfileDialog {
     this.serviceAddr = value.trim();
   }
 
+  private hasBadInput(input?: ElementRef<HTMLInputElement>): boolean {
+    return Boolean(input?.nativeElement?.validity?.badInput);
+  }
+
+  onNumericInput() {
+    this.cdr.markForCheck();
+  }
+
+  isDurationValid(): boolean {
+    return (
+      !this.hasBadInput(this.durationInput) &&
+      isValidOptionalIntegerInRange(this.duration, 1, MAX_INT32)
+    );
+  }
+
+  isNumRetryValid(): boolean {
+    return (
+      !this.hasBadInput(this.numRetryInput) &&
+      isValidOptionalIntegerInRange(this.numRetry, 0, MAX_NUM_RETRY)
+    );
+  }
+
+  isDelayValid(): boolean {
+    return (
+      !this.hasBadInput(this.delayInput) &&
+      isValidOptionalIntegerInRange(this.delay, 0, MAX_INT32)
+    );
+  }
+
+  areNumericFieldsValid(): boolean {
+    return (
+      this.isDurationValid() && this.isNumRetryValid() && this.isDelayValid()
+    );
+  }
+
+  isFormValid(): boolean {
+    return Boolean(this.serviceAddr.trim()) && this.areNumericFieldsValid();
+  }
+
   captureProfile() {
+    if (!this.areNumericFieldsValid()) {
+      return;
+    }
     const options: {[key: string]: string|number|boolean} = {
       'serviceAddr': this.serviceAddr,
       'isTpuName': this.isTpuName,

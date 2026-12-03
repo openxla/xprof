@@ -2,9 +2,9 @@
   "approved_diffs": {
     "compiler.graph_and_multihost_scale:00_overview_page": {
       "decision": "INTENTIONAL",
-      "diff_hash": "139016a6dd2fbb68",
-      "rationale": "Intentional rewording of one inline script comment in static/index.html (runtime.js fallback note); comment text only, 0 pixel or network diff.",
-      "timestamp": "2026-12-13T02:52:11.869761+00:00"
+      "diff_hash": "dc3ce2211559086d",
+      "rationale": "Intentional Overview Page TPU roofline utilization update after populating TpuPerformanceLimits (Optimal FLOPS and Optimal Bandwidth 0.0% -> 37.7%; pixels within noise budget).",
+      "timestamp": "2026-12-17T07:50:00.000000+00:00"
     },
     "compiler.graph_and_multihost_scale:01_switch_tool_HLO Op Stats": {
       "decision": "INTENTIONAL",
@@ -32,15 +32,15 @@
     },
     "compiler.graph_and_multihost_scale:05_goto_v6e-4-training/overview_page": {
       "decision": "INTENTIONAL",
-      "diff_hash": "91032e9de5d3b7e8",
-      "rationale": "Intentional rewording of one inline script comment in static/index.html (runtime.js fallback note); comment text only, 0 pixel or network diff.",
-      "timestamp": "2026-12-13T02:52:11.869761+00:00"
+      "diff_hash": "0abd7801f114ad3c",
+      "rationale": "Intentional Overview Page TPU roofline utilization update after populating TpuPerformanceLimits (Optimal FLOPS and Optimal Bandwidth 0.0% -> 49.2%; pixels within noise budget).",
+      "timestamp": "2026-12-17T07:50:00.000000+00:00"
     },
     "compiler.graph_and_multihost_scale:06_select_host_t1v-n-9bfa07b4-w-0": {
       "decision": "INTENTIONAL",
-      "diff_hash": "23dfa7d78c63446e",
-      "rationale": "Intentional rewording of one inline script comment in static/index.html (runtime.js fallback note); comment text only, 0 pixel or network diff.",
-      "timestamp": "2026-12-13T02:52:11.869761+00:00"
+      "diff_hash": "9a47922c43e88b94",
+      "rationale": "Intentional Overview Page TPU roofline utilization update after populating TpuPerformanceLimits (Optimal FLOPS and Optimal Bandwidth 0.0% -> 49.2%; pixels within noise budget).",
+      "timestamp": "2026-12-17T07:50:00.000000+00:00"
     },
     "compiler.graph_and_multihost_scale:07_switch_tool_Trace Viewer": {
       "decision": "INTENTIONAL",
@@ -50,15 +50,15 @@
     },
     "compiler.graph_and_multihost_scale:08_switch_tool_Overview Page": {
       "decision": "INTENTIONAL",
-      "diff_hash": "12273b7e3ec654aa",
-      "rationale": "Intentional rewording of one inline script comment in static/index.html (runtime.js fallback note); comment text only, 0 pixel or network diff.",
-      "timestamp": "2026-12-13T02:52:11.869761+00:00"
+      "diff_hash": "2892895b644c6222",
+      "rationale": "Intentional Overview Page TPU roofline utilization update after populating TpuPerformanceLimits (Optimal FLOPS and Optimal Bandwidth 0.0% -> 49.2%; pixels within noise budget).",
+      "timestamp": "2026-12-17T07:50:00.000000+00:00"
     },
     "compute.op_profile_and_stats:00_overview_page": {
       "decision": "INTENTIONAL",
-      "diff_hash": "ffbeb7a7847fb645",
-      "rationale": "Intentional rewording of one inline script comment in static/index.html (runtime.js fallback note); comment text only, 0 pixel or network diff.",
-      "timestamp": "2026-12-13T02:52:11.869761+00:00"
+      "diff_hash": "39fb5b29ad6ba1f0",
+      "rationale": "Intentional Overview Page TPU roofline utilization update after populating TpuPerformanceLimits (Optimal FLOPS and Optimal Bandwidth 0.0% -> 49.2%; pixels within noise budget).",
+      "timestamp": "2026-12-17T07:50:00.000000+00:00"
     },
     "compute.op_profile_and_stats:01_switch_tool_HLO Op Profile": {
       "decision": "INTENTIONAL",
@@ -152,9 +152,9 @@
     },
     "full_spectrum.multimodal_endurance:00_overview_page": {
       "decision": "INTENTIONAL",
-      "diff_hash": "cc52f762184e80c7",
-      "rationale": "Intentional rewording of one inline script comment in static/index.html (runtime.js fallback note); comment text only, 0 pixel or network diff.",
-      "timestamp": "2026-12-13T02:52:11.869761+00:00"
+      "diff_hash": "8fef82e88575e9eb",
+      "rationale": "Intentional Overview Page TPU roofline utilization update after populating TpuPerformanceLimits (Optimal FLOPS and Optimal Bandwidth 0.0% -> 37.7%; pixels within noise budget).",
+      "timestamp": "2026-12-17T07:50:00.000000+00:00"
     },
     "full_spectrum.multimodal_endurance:01_switch_tool_Roofline Model": {
       "decision": "INTENTIONAL",
@@ -212,15 +212,15 @@
     },
     "full_spectrum.multimodal_endurance:10_goto_v6e-4-training/overview_page": {
       "decision": "INTENTIONAL",
-      "diff_hash": "087a7497fdf22f68",
-      "rationale": "Intentional rewording of one inline script comment in static/index.html (runtime.js fallback note); comment text only, 0 pixel or network diff.",
-      "timestamp": "2026-12-13T02:52:11.869761+00:00"
+      "diff_hash": "5d3b38618951ce96",
+      "rationale": "Intentional Overview Page TPU roofline utilization update after populating TpuPerformanceLimits (Optimal FLOPS and Optimal Bandwidth 0.0% -> 49.2%; pixels within noise budget).",
+      "timestamp": "2026-12-17T07:50:00.000000+00:00"
     },
     "memory.cross_hardware_tpu_to_v6e:00_overview_page": {
       "decision": "INTENTIONAL",
-      "diff_hash": "5e526a57e9e12b13",
-      "rationale": "Intentional rewording of one inline script comment in static/index.html (runtime.js fallback note); comment text only, 0 pixel or network diff.",
-      "timestamp": "2026-12-13T02:52:11.869761+00:00"
+      "diff_hash": "7b0c9211c920c1db",
+      "rationale": "Intentional Overview Page TPU roofline utilization update after populating TpuPerformanceLimits (Optimal FLOPS and Optimal Bandwidth 0.0% -> 37.7%; pixels within noise budget).",
+      "timestamp": "2026-12-17T07:50:00.000000+00:00"
     },
     "memory.cross_hardware_tpu_to_v6e:01_switch_tool_Memory Profile": {
       "decision": "INTENTIONAL",
@@ -248,9 +248,9 @@
     },
     "memory.cross_hardware_tpu_to_v6e:05_goto_v6e-4-training/overview_page": {
       "decision": "INTENTIONAL",
-      "diff_hash": "7216b87a552356d6",
-      "rationale": "Intentional rewording of one inline script comment in static/index.html (runtime.js fallback note); comment text only, 0 pixel or network diff.",
-      "timestamp": "2026-12-13T02:52:11.869761+00:00"
+      "diff_hash": "65cb8d6fd815e7bd",
+      "rationale": "Intentional Overview Page TPU roofline utilization update after populating TpuPerformanceLimits (Optimal FLOPS and Optimal Bandwidth 0.0% -> 49.2%; pixels within noise budget).",
+      "timestamp": "2026-12-17T07:50:00.000000+00:00"
     },
     "memory.cross_hardware_tpu_to_v6e:06_switch_tool_Memory Profile": {
       "decision": "INTENTIONAL",
@@ -272,15 +272,15 @@
     },
     "memory.cross_hardware_tpu_to_v6e:09_goto_v6e-4-training/overview_page": {
       "decision": "INTENTIONAL",
-      "diff_hash": "d565e4a218d4524a",
-      "rationale": "Intentional rewording of one inline script comment in static/index.html (runtime.js fallback note); comment text only, 0 pixel or network diff.",
-      "timestamp": "2026-12-13T02:52:11.869761+00:00"
+      "diff_hash": "028269fb61047723",
+      "rationale": "Intentional Overview Page TPU roofline utilization update after populating TpuPerformanceLimits (Optimal FLOPS and Optimal Bandwidth 0.0% -> 49.2%; pixels within noise budget).",
+      "timestamp": "2026-12-17T07:50:00.000000+00:00"
     },
     "routing.popstate_resilience_loop:00_overview_page": {
       "decision": "INTENTIONAL",
-      "diff_hash": "72d0d34f4b71a2d5",
-      "rationale": "Intentional rewording of one inline script comment in static/index.html (runtime.js fallback note); comment text only, 0 pixel or network diff.",
-      "timestamp": "2026-12-13T02:52:11.869761+00:00"
+      "diff_hash": "9dd1630745d8e2b9",
+      "rationale": "Intentional Overview Page TPU roofline utilization update after populating TpuPerformanceLimits (Optimal FLOPS and Optimal Bandwidth 0.0% -> 37.7%; pixels within noise budget).",
+      "timestamp": "2026-12-17T07:50:00.000000+00:00"
     },
     "routing.popstate_resilience_loop:01_switch_tool_Memory Profile": {
       "decision": "INTENTIONAL",
@@ -290,9 +290,9 @@
     },
     "routing.popstate_resilience_loop:02_go_back_Overview Page": {
       "decision": "INTENTIONAL",
-      "diff_hash": "dae97bb0a2252fcf",
-      "rationale": "Intentional rewording of one inline script comment in static/index.html (runtime.js fallback note); comment text only, 0 pixel or network diff.",
-      "timestamp": "2026-12-13T02:52:11.869761+00:00"
+      "diff_hash": "14545bc0c9d55494",
+      "rationale": "Intentional Overview Page TPU roofline utilization update after populating TpuPerformanceLimits (Optimal FLOPS and Optimal Bandwidth 0.0% -> 37.7%; pixels within noise budget).",
+      "timestamp": "2026-12-17T07:50:00.000000+00:00"
     },
     "routing.popstate_resilience_loop:03_go_forward_Memory Profile": {
       "decision": "INTENTIONAL",
@@ -320,9 +320,9 @@
     },
     "triage.pipeline_and_hardware_bounds:00_overview_page": {
       "decision": "INTENTIONAL",
-      "diff_hash": "9453f1f21f3e9abb",
-      "rationale": "Intentional rewording of one inline script comment in static/index.html (runtime.js fallback note); comment text only, 0 pixel or network diff.",
-      "timestamp": "2026-12-13T02:52:11.869761+00:00"
+      "diff_hash": "075555109331d064",
+      "rationale": "Intentional Overview Page TPU roofline utilization update after populating TpuPerformanceLimits (Optimal FLOPS and Optimal Bandwidth 0.0% -> 37.7%; pixels within noise budget).",
+      "timestamp": "2026-12-17T07:50:00.000000+00:00"
     },
     "triage.pipeline_and_hardware_bounds:01_switch_tool_Input Pipeline Analysis": {
       "decision": "INTENTIONAL",

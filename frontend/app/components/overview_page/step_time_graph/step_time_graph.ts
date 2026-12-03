@@ -55,25 +55,43 @@ export class StepTimeGraph implements AfterViewInit, OnChanges {
   }
 
   drawChart() {
-    if (!this.chartRef) {
+    if (!this.chartRef || !this.chart) {
       return;
     }
 
-    const newWidth =
-        Math.min(MAX_CHART_WIDTH, this.chartRef.nativeElement.offsetWidth);
-
-    if (!this.chart || !this.inputPipelineAnalysis || this.width === newWidth) {
+    const analysis = this.inputPipelineAnalysis;
+    const columnsIds = (analysis?.p?.['step_time_graph_column_ids'] || '')
+      .split(',')
+      .map((id: string) => id.trim())
+      .filter(Boolean);
+    const hasValidData =
+      Boolean(analysis?.rows?.length) &&
+      columnsIds.length > 0 &&
+      Boolean(
+        analysis?.cols?.some(
+          (col) => col.id !== undefined && columnsIds.includes(col.id),
+        ),
+      );
+    if (!analysis || !hasValidData) {
+      this.width = 0;
+      this.chart.clearChart?.();
       return;
     }
 
-    const dataTable =
-        new google.visualization.DataTable(this.inputPipelineAnalysis);
-    const columnsIds =
-        dataTable.getTableProperty('step_time_graph_column_ids').split(',');
+    const newWidth = Math.min(
+      MAX_CHART_WIDTH,
+      this.chartRef.nativeElement.offsetWidth,
+    );
+    if (this.width === newWidth) {
+      return;
+    }
+    this.width = newWidth;
+
+    const dataTable = new google.visualization.DataTable(analysis);
     let colors = this.columnColors;
     this.height = 300;
-    this.inputPipelineAnalysis.p = this.inputPipelineAnalysis.p || {};
-    if ((this.inputPipelineAnalysis.p['hardware_type'] || 'TPU') !== 'TPU') {
+    analysis.p = analysis.p || {};
+    if ((analysis.p['hardware_type'] || 'TPU') !== 'TPU') {
       colors = COLORS_FOR_GPU;
       this.height = 400;
     }

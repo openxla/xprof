@@ -230,10 +230,10 @@ export class TopologyGraph implements OnChanges, OnDestroy {
     for (let i = 0; i < len; i++) {
       const srcId = channelInfo.srcCoreIds[i] || 0;
       const dstId = channelInfo.dstCoreIds[i] || 0;
-      const srcNodeInfo =
-          this.getNodePosition(Math.floor(srcId / 2), srcId & 1);
-      const dstNodeInfo =
-          this.getNodePosition(Math.floor(dstId / 2), dstId & 1);
+      const srcNodeInfo = this.getNodePosition(
+          Math.floor(srcId / this.nodesPerChip), srcId % this.nodesPerChip);
+      const dstNodeInfo = this.getNodePosition(
+          Math.floor(dstId / this.nodesPerChip), dstId % this.nodesPerChip);
 
       this.arrows.push({
         x: dstNodeInfo.x + BORDER_WIDTH + (NODE_WIDTH / 2),
@@ -295,6 +295,10 @@ export class TopologyGraph implements OnChanges, OnDestroy {
 
     if (!this.topology) return;
 
+    const chipContentWidth =
+        (BORDER_WIDTH + NODE_WIDTH) * this.nodesPerChip + BORDER_WIDTH;
+    const chipWidth = CHIP_PADDING + chipContentWidth + CHIP_PADDING;
+    const chipCenterOffset = CHIP_PADDING + Math.floor(chipContentWidth / 2);
     let xOffset =
         CONTAINER_MARGIN + LABEL_PADDING + LABEL_WIDTH + LABEL_PADDING;
     let yOffset = CONTAINER_MARGIN + LABEL_PADDING + LABEL_HEIGHT / 2;
@@ -302,13 +306,12 @@ export class TopologyGraph implements OnChanges, OnDestroy {
       if (i % this.hostXStride === 0) {
         xOffset += HOST_PADDING + BORDER_WIDTH + HOST_MARGIN;
       }
-      xOffset += CHIP_PADDING + BORDER_WIDTH + NODE_WIDTH;
       this.labels.push({
         id: i.toString(),
-        x: xOffset,
+        x: xOffset + chipCenterOffset,
         y: yOffset,
       });
-      xOffset += BORDER_WIDTH + NODE_WIDTH + BORDER_WIDTH + CHIP_PADDING;
+      xOffset += chipWidth;
       if (i % this.hostXStride === this.hostXStride - 1) {
         xOffset += HOST_MARGIN + BORDER_WIDTH + HOST_PADDING;
       }

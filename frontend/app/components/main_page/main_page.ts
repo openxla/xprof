@@ -47,6 +47,7 @@ export interface CategorizedTools {
 const TRANSIENT_TOOL_QUERY_PARAMS: ReadonlySet<string> = new Set([
   'opName',
   'node_name',
+  'hlo_op_name',
   'program_id',
   'programId',
   'moduleName',

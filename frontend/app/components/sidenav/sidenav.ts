@@ -192,6 +192,8 @@ const KERNEL_ZOOM_QUERY_PARAMS: ReadonlySet<string> = new Set([
   'view_end',
 ]);
 
+const PROGRAM_ID_QUERY_PARAMS = ['program_id', 'programId'] as const;
+
 /**
  * Resolves Kernel Viewer query parameters from Angular route parameters
  * (`routeParams`, updated by in-app SPA navigations) and outer host-window URL
@@ -229,6 +231,49 @@ export function resolveKernelViewerParams(
   return resolved;
 }
 
+type InitialParentFallbackState = 'initial' | 'pending_empty_route' | 'settled';
+
+/**
+ * Resolves the `hlo_op_name` query parameter for `hlo_stats` (including its
+ * `hlo_op_stats` alias and suffixed tags) from Angular route parameters and,
+ * when `allowParentFallback` is true, outer host-window URL parameters
+ * (`parentParams`).
+ *
+ * An explicit route value (including `''`) always wins over `parentParams` so
+ * clearing the filter is never overwritten by a stale parent URL.
+ */
+export function resolveHloOpNameParam(
+  tag: string,
+  routeParams: ReadonlyMap<string, string>,
+  parentParams: ReadonlyMap<string, string>,
+  {allowParentFallback}: {allowParentFallback: boolean},
+): string {
+  if (normalizeToolTag(stripToolSuffix(tag)) !== 'hlo_stats') {
+    return '';
+  }
+  const routeHloOpName = routeParams.get('hlo_op_name');
+  if (routeHloOpName !== undefined) {
+    return routeHloOpName;
+  }
+  return allowParentFallback ? (parentParams.get('hlo_op_name') ?? '') : '';
+}
+
+function resolveProgramIdParam(
+  routeParams: ReadonlyMap<string, string>,
+  parentParams: ReadonlyMap<string, string>,
+  {allowParentFallback}: {allowParentFallback: boolean},
+): string {
+  const routeProgramId =
+    routeParams.get('program_id') ?? routeParams.get('programId');
+  if (routeProgramId !== undefined) {
+    return routeProgramId;
+  }
+  if (!allowParentFallback) {
+    return '';
+  }
+  return parentParams.get('program_id') ?? parentParams.get('programId') ?? '';
+}
+
 /** A side navigation component. */
 @Component({
   changeDetection: ChangeDetectionStrategy.Eager,
@@ -264,6 +309,35 @@ export class SideNav implements OnInit, OnDestroy {
   hideCaptureProfileButton = false;
   enableTabNameLabel = false;
   private hasNavigated = false;
+  // Unlike hasNavigated (reset on standalone routes), monotonically tracks the
+  // initial navigation lifecycle for parentParams fallback and sessionStorage
+  // syncing:
+  // - 'initial': before the first handled navigation.
+  // - 'pending_empty_route': initial navigation started from an empty route
+  //   snapshot (e.g., an embedded iframe's /index.html) and awaits
+  //   navigateTools().
+  // - 'settled': navigateTools(), a non-empty route snapshot, a
+  //   storage-clearing hlo_op_name sync, or a navigation reset (standalone
+  //   route, run switch, missing-tool fallback, or tool switch) has run.
+  //
+  // Shared by three consumers in navigateWithUrl():
+  // 1. hlo_op_name parent fallback: allowed only in 'initial' or (on empty
+  //    route snapshots) 'pending_empty_route', because hlo_op_name-only
+  //    updates hit the duplicate-navigation guard and skip updateUrlHistory(),
+  //    and standalone routes leave window.parent.location unchanged, so later
+  //    empty-route navigations would otherwise restore a stale parent value.
+  // 2. program_id parent fallback: allowed in 'initial' or on any
+  //    isEmptyRouteSnapshot (even once 'settled'), because program_id changes
+  //    are checked by the duplicate-navigation guard and host-driven updates
+  //    (such as embedded graph_viewer module switches) pass new program_id
+  //    values via parentParams with an empty Angular route snapshot, while
+  //    later non-empty route links omitting program_id must ignore stale
+  //    parent values.
+  // 3. shouldSyncStoredParams: preserves initial sessionStorage entries for
+  //    both hlo_op_name and program_id during an empty, tagless pre-navigation
+  //    ngOnInit snapshot (while 'initial'), and syncs/clears once past
+  //    'initial' or when routeParams or tag is present.
+  private initialParentFallbackState: InitialParentFallbackState = 'initial';
   /** Tools fetched for standalone runs, kept when the run map resets. */
   private readonly standaloneRunTools = new Map<string, string[]>();
   /** Standalone runs whose tools are being fetched. */
@@ -422,6 +496,8 @@ export class SideNav implements OnInit, OnDestroy {
     const standaloneRoute = this.getStandaloneNonSidenavRoute(url);
     if (standaloneRoute) {
       this.clearKernelViewerNavigationParams();
+      this.clearHloOpNameNavigationParam();
+      this.initialParentFallbackState = 'settled';
       const rawUrl =
         url ??
         (this.router.url || this.router.routerState?.snapshot?.url || '');
@@ -476,7 +552,8 @@ export class SideNav implements OnInit, OnDestroy {
     const route = parseNavigationParams(routeParams);
 
     const run = route.run || parent.run;
-    const tag = route.tag || this.getSidenavToolFromPath(url) || parent.tag;
+    const pathTag = this.getSidenavToolFromPath(url);
+    const tag = route.tag || pathTag || parent.tag;
     const host = route.host || parent.host;
     const hostsParam = route.hosts || parent.hosts;
     const sessionPath = route.sessionPath || parent.sessionPath;
@@ -485,12 +562,20 @@ export class SideNav implements OnInit, OnDestroy {
     const label = route.label || parent.label;
     const opName = route.opName || parent.opName;
     const moduleName = route.moduleName || parent.moduleName;
-    const programId =
-      routeParams.get('program_id') ||
-      routeParams.get('programId') ||
-      parentParams.get('program_id') ||
-      parentParams.get('programId') ||
-      '';
+    const isEmptyRouteSnapshot = routeParams.size === 0 && !pathTag;
+    // Ignore stale parent program_id on later non-empty route navigations
+    // (such as cross-tool router links omitting program_id), while keeping
+    // parent fallback on initial load and parent-driven empty snapshots.
+    const programId = resolveProgramIdParam(routeParams, parentParams, {
+      allowParentFallback:
+        this.initialParentFallbackState === 'initial' || isEmptyRouteSnapshot,
+    });
+    const hloOpName = resolveHloOpNameParam(tag, routeParams, parentParams, {
+      allowParentFallback:
+        this.initialParentFallbackState === 'initial' ||
+        (this.initialParentFallbackState === 'pending_empty_route' &&
+          isEmptyRouteSnapshot),
+    });
     const memorySpace =
       routeParams.get('memory_space') ??
       routeParams.get('memorySpace') ??
@@ -512,6 +597,33 @@ export class SideNav implements OnInit, OnDestroy {
       ? this.selectedHostsInternal.join(',') === hostsParam
       : this.selectedHostInternal === host ||
         (this.hasNavigated && this.selectedHost === host);
+
+    // Sync hlo_op_name before the duplicate-navigation guard so
+    // hlo_op_name-only history updates stay reflected in later host switches
+    // and sessionStorage without triggering an extra /hosts fetch or a
+    // premature replaceState via DataServiceV2.setSearchParams().
+    // Preserve initial sessionStorage params on an empty pre-navigation
+    // ngOnInit snapshot until NavigationEnd resolves the route or tag.
+    const shouldSyncStoredParams =
+      this.initialParentFallbackState !== 'initial' ||
+      routeParams.size > 0 ||
+      Boolean(tag);
+    this.syncHloOpNameNavigationParam(hloOpName, {
+      clearStorage: shouldSyncStoredParams,
+    });
+    // Sync stored program_id/programId before the duplicate-navigation guard so
+    // setBaseSessionId() and empty follow-up NavigationEnd events never retain
+    // stale storage, while keeping navigationParams['program_id'] intact for
+    // the guard comparison.
+    if (shouldSyncStoredParams) {
+      this.syncStoredProgramIdParam(programId);
+    }
+    // Settle explicitly once a non-empty route arrives or stored hlo_op_name
+    // is cleared, keeping 'pending_empty_route' only while an initial
+    // empty-route load retains a parent hlo_op_name (or awaits a tag).
+    if (!isEmptyRouteSnapshot || (shouldSyncStoredParams && !hloOpName)) {
+      this.initialParentFallbackState = 'settled';
+    }
 
     // Guard to prevent infinite navigation loops on identical route params.
     // In Angular 18, navigating to the same route triggers NavigationEnd because
@@ -548,6 +660,9 @@ export class SideNav implements OnInit, OnDestroy {
       return;
     }
     this.hasNavigated = true;
+    if (this.initialParentFallbackState === 'initial') {
+      this.initialParentFallbackState = 'pending_empty_route';
+    }
     this.store.dispatch(setErrorMessageStateAction({errorMessage: ''}));
     this.navigationParams['firstLoad'] = true;
     if (opName) {
@@ -852,6 +967,8 @@ export class SideNav implements OnInit, OnDestroy {
     this.store.dispatch(setErrorMessageStateAction({errorMessage: ''}));
     if (this.selectedRunInternal !== run) {
       delete this.navigationParams['memory_space'];
+      this.clearHloOpNameNavigationParam();
+      this.initialParentFallbackState = 'settled';
     }
     this.clearKernelViewerNavigationParams();
     this.selectedRunInternal = run;
@@ -890,16 +1007,10 @@ export class SideNav implements OnInit, OnDestroy {
       )
     ) {
       this.selectedTagInternal = this.tags[0];
-      this.selectedModuleInternal = '';
-      delete this.navigationParams['opName'];
-      delete this.navigationParams['program_id'];
-      delete this.navigationParams['moduleName'];
-      delete this.navigationParams['memory_space'];
-      if (
-        stripToolSuffix(this.selectedTagInternal) !== KERNEL_VIEWER_TOOL_NAME
-      ) {
-        this.clearKernelViewerNavigationParams();
-      }
+      this.resetToolNavigationParams({
+        clearKernelViewer:
+          stripToolSuffix(this.selectedTagInternal) !== KERNEL_VIEWER_TOOL_NAME,
+      });
     }
     this.afterUpdateTag();
   }
@@ -915,12 +1026,7 @@ export class SideNav implements OnInit, OnDestroy {
 
     // Reset module and op selection when tool changes
     if (previousSelectedTag !== tag) {
-      this.selectedModuleInternal = '';
-      delete this.navigationParams['opName'];
-      delete this.navigationParams['program_id'];
-      delete this.navigationParams['moduleName'];
-      delete this.navigationParams['memory_space'];
-      this.clearKernelViewerNavigationParams();
+      this.resetToolNavigationParams();
     }
 
     this.selectedHostsInternal = [];
@@ -945,6 +1051,26 @@ export class SideNav implements OnInit, OnDestroy {
     this.updateHosts();
   }
 
+  private resetToolNavigationParams(
+    {clearKernelViewer = true}: {clearKernelViewer?: boolean} = {},
+  ): void {
+    this.selectedModuleInternal = '';
+    delete this.navigationParams['opName'];
+    delete this.navigationParams['program_id'];
+    delete this.navigationParams['hlo_op_name'];
+    delete this.navigationParams['moduleName'];
+    delete this.navigationParams['memory_space'];
+    this.initialParentFallbackState = 'settled';
+    const keysToDelete: string[] = [...PROGRAM_ID_QUERY_PARAMS, 'hlo_op_name'];
+    if (clearKernelViewer) {
+      for (const key of KERNEL_VIEWER_QUERY_PARAMS) {
+        delete this.navigationParams[key];
+      }
+      keysToDelete.push(...KERNEL_VIEWER_QUERY_PARAMS);
+    }
+    this.updateStoredSearchParams({keysToDelete});
+  }
+
   private clearKernelViewerNavigationParams(
     preserveKeys: ReadonlySet<string> = new Set(),
   ): void {
@@ -953,23 +1079,75 @@ export class SideNav implements OnInit, OnDestroy {
         delete this.navigationParams[key];
       }
     }
-    this.clearKernelViewerSearchParams(preserveKeys);
+    this.updateStoredSearchParams({
+      keysToDelete: KERNEL_VIEWER_QUERY_PARAMS,
+      preserveKeys,
+    });
   }
 
-  private clearKernelViewerSearchParams(
-    preserveKeys: ReadonlySet<string> = new Set(),
+  private syncHloOpNameNavigationParam(
+    hloOpName: string,
+    {clearStorage}: {clearStorage: boolean},
   ): void {
+    if (hloOpName) {
+      this.navigationParams['hlo_op_name'] = hloOpName;
+      this.updateStoredSearchParams({
+        entriesToSet: [['hlo_op_name', hloOpName]],
+      });
+    } else {
+      this.clearHloOpNameNavigationParam({clearStorage});
+    }
+  }
+
+  private clearHloOpNameNavigationParam(
+    {clearStorage = true}: {clearStorage?: boolean} = {},
+  ): void {
+    delete this.navigationParams['hlo_op_name'];
+    if (clearStorage) {
+      this.updateStoredSearchParams({keysToDelete: ['hlo_op_name']});
+    }
+  }
+
+  private syncStoredProgramIdParam(programId: string): void {
+    if (programId) {
+      this.updateStoredSearchParams({
+        entriesToSet: [['program_id', programId]],
+        keysToDelete: ['programId'],
+      });
+    } else {
+      this.updateStoredSearchParams({keysToDelete: PROGRAM_ID_QUERY_PARAMS});
+    }
+  }
+
+  private updateStoredSearchParams({
+    entriesToSet = [],
+    keysToDelete = [],
+    preserveKeys,
+  }: {
+    entriesToSet?: ReadonlyArray<readonly [string, string]>;
+    keysToDelete?: readonly string[];
+    preserveKeys?: ReadonlySet<string>;
+  }): void {
     try {
-      const stored = window.sessionStorage?.getItem(
-        SESSION_STORAGE_SEARCH_PARAMS_KEY,
-      );
-      if (!stored) {
+      const storage = window.sessionStorage;
+      if (!storage) {
         return;
       }
-      const searchParams = new URLSearchParams(stored);
+      const stored = storage.getItem(SESSION_STORAGE_SEARCH_PARAMS_KEY);
+      if (!stored && entriesToSet.length === 0) {
+        return;
+      }
+      const searchParams = new URLSearchParams(stored ?? '');
       let changed = false;
-      for (const key of KERNEL_VIEWER_QUERY_PARAMS) {
-        if (!preserveKeys.has(key) && searchParams.has(key)) {
+      for (const [key, value] of entriesToSet) {
+        const existingValues = searchParams.getAll(key);
+        if (existingValues.length !== 1 || existingValues[0] !== value) {
+          searchParams.set(key, value);
+          changed = true;
+        }
+      }
+      for (const key of keysToDelete) {
+        if (!preserveKeys?.has(key) && searchParams.has(key)) {
           searchParams.delete(key);
           changed = true;
         }
@@ -979,12 +1157,9 @@ export class SideNav implements OnInit, OnDestroy {
       }
       const serialized = searchParams.toString();
       if (serialized) {
-        window.sessionStorage.setItem(
-          SESSION_STORAGE_SEARCH_PARAMS_KEY,
-          serialized,
-        );
+        storage.setItem(SESSION_STORAGE_SEARCH_PARAMS_KEY, serialized);
       } else {
-        window.sessionStorage.removeItem(SESSION_STORAGE_SEARCH_PARAMS_KEY);
+        storage.removeItem(SESSION_STORAGE_SEARCH_PARAMS_KEY);
       }
     } catch {
       // Ignore storage access errors in restricted iframe environments.
@@ -1219,6 +1394,7 @@ export class SideNav implements OnInit, OnDestroy {
       });
     }
     delete this.navigationParams['firstLoad'];
+    this.initialParentFallbackState = 'settled';
     this.updateTitle();
   }
 

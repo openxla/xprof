@@ -8,9 +8,9 @@
     },
     "compiler.graph_and_multihost_scale:01_switch_tool_HLO Op Stats": {
       "decision": "INTENTIONAL",
-      "diff_hash": "718b7fc82e52d6de",
-      "rationale": "Intentional Angular 22.3.4 and Angular Material 22.3.4 upgrade diff: additional empty template comment anchors (<!---->) in DOM structure (+1/-1 lines); 0 pixel or network diff.",
-      "timestamp": "2026-12-22T08:15:26.119125+00:00"
+      "diff_hash": "af3fd1411f30d15a",
+      "rationale": "Intentional HLO Op Stats .row flex-wrap change: with the sidenav collapsed at 1280x900, the four 450 px pie-chart cards wrap into a 2x2 grid so the Replica Groups chart is visible instead of clipped, and the lower chart and filter rows wrap below (157,537 px, 13.6751% of 1,152,000 px); 0 DOM or network diff.",
+      "timestamp": "2026-12-28T19:03:00+00:00"
     },
     "compiler.graph_and_multihost_scale:02_switch_tool_Graph Viewer": {
       "decision": "INTENTIONAL",
@@ -104,15 +104,15 @@
     },
     "compute.op_profile_and_stats:08_switch_tool_HLO Op Stats": {
       "decision": "INTENTIONAL",
-      "diff_hash": "7386dc76c079c776",
-      "rationale": "Intentional Angular 22.3.4 and Angular Material 22.3.4 upgrade diff: additional empty template comment anchors (<!---->) in DOM structure (+1/-1 lines); 0 pixel or network diff.",
-      "timestamp": "2026-12-22T08:15:26.142434+00:00"
+      "diff_hash": "3cefe991f611a930",
+      "rationale": "Intentional HLO Op Stats .row flex-wrap change: with the sidenav collapsed at 1280x900, the four 450 px pie-chart cards wrap into a 2x2 grid so the Replica Groups chart is visible instead of clipped, and the lower chart and filter rows wrap below (154,024 px, 13.3701% of 1,152,000 px); 0 DOM or network diff.",
+      "timestamp": "2026-12-28T19:03:00+00:00"
     },
     "compute.op_profile_and_stats:09_filter_table_rows_all-gather": {
       "decision": "INTENTIONAL",
-      "diff_hash": "8cdd26b31e722e8b",
-      "rationale": "Intentional Angular 22.3.4 and Angular Material 22.3.4 upgrade diff: additional empty template comment anchors (<!---->) in DOM structure (+1/-1 lines); 0 pixel or network diff.",
-      "timestamp": "2026-12-22T08:15:26.144072+00:00"
+      "diff_hash": "8a07889e408e09e8",
+      "rationale": "Intentional HLO Op Stats .row flex-wrap change: wrapped pie charts, FLOP-rate chart, and Framework op name filter eliminate right-edge clipping at 1280x900 and shift the scroll position when focusing the HLO op text filter (182,616 px, 15.8521% of 1,152,000 px); 0 DOM or network diff.",
+      "timestamp": "2026-12-28T19:03:00+00:00"
     },
     "compute.op_profile_and_stats:10_switch_tool_Roofline Model": {
       "decision": "INTENTIONAL",
@@ -122,21 +122,21 @@
     },
     "distributed.host_retention_and_trace:00_hlo_stats": {
       "decision": "INTENTIONAL",
-      "diff_hash": "4bb1ad7acea6ce5a",
-      "rationale": "Intentional Angular 22.3.4 and Angular Material 22.3.4 upgrade diff: additional empty template comment anchors (<!---->) in DOM structure (+1/-1 lines); 0 pixel or network diff.",
-      "timestamp": "2026-12-22T08:15:26.158019+00:00"
+      "diff_hash": "a2a84b316bcb3ce9",
+      "rationale": "Intentional HLO Op Stats .row flex-wrap change: with the sidenav open at 1280x900, the 450 px pie-chart cards wrap into a single column instead of clipping charts and filters past the right edge (101,745 px, 8.8320% of 1,152,000 px); 0 DOM or network diff.",
+      "timestamp": "2026-12-28T19:03:00+00:00"
     },
     "distributed.host_retention_and_trace:01_select_host_worker-1": {
       "decision": "INTENTIONAL",
-      "diff_hash": "44e22b95905bb75e",
-      "rationale": "Intentional Angular 22.3.4 and Angular Material 22.3.4 upgrade diff: additional empty template comment anchors (<!---->) in DOM structure (+1/-1 lines); 0 pixel or network diff.",
-      "timestamp": "2026-12-22T08:15:26.159487+00:00"
+      "diff_hash": "90ac5ca863ac4c73",
+      "rationale": "Intentional HLO Op Stats .row flex-wrap change: with the sidenav collapsed at 1280x900, the four 450 px pie-chart cards wrap into a 2x2 grid so the Replica Groups chart is visible instead of clipped, and the lower chart and filter rows wrap below (157,537 px, 13.6751% of 1,152,000 px); 0 DOM or network diff.",
+      "timestamp": "2026-12-28T19:03:00+00:00"
     },
     "distributed.host_retention_and_trace:02_sort_table_column_#Occurrences": {
       "decision": "INTENTIONAL",
-      "diff_hash": "eaaffc6921ef807d",
-      "rationale": "Intentional Angular 22.3.4 and Angular Material 22.3.4 upgrade diff: additional empty template comment anchors (<!---->) in DOM structure (+1/-1 lines); 0 pixel or network diff.",
-      "timestamp": "2026-12-22T08:15:26.161179+00:00"
+      "diff_hash": "0c80d32bb99ffe13",
+      "rationale": "Intentional HLO Op Stats .row flex-wrap change: the FLOP-rate chart and Framework op name filter wrap onto new lines without right-edge clipping above the identically sorted table at 1280x900 (49,931 px, 4.3343% of 1,152,000 px); 0 DOM or network diff.",
+      "timestamp": "2026-12-28T19:03:00+00:00"
     },
     "distributed.host_retention_and_trace:03_switch_tool_Trace Viewer": {
       "decision": "INTENTIONAL",
@@ -146,9 +146,9 @@
     },
     "distributed.host_retention_and_trace:04_go_back_HLO Op Stats": {
       "decision": "INTENTIONAL",
-      "diff_hash": "1a7f9b70ff61144f",
-      "rationale": "Intentional Angular 22.3.4 and Angular Material 22.3.4 upgrade diff: additional empty template comment anchors (<!---->) and absent transient mat-drawer-animating class on the candidate sidenav (+1/-1 lines); 0 pixel or network diff.",
-      "timestamp": "2026-12-22T08:15:26.164331+00:00"
+      "diff_hash": "9409a904bbfdedb4",
+      "rationale": "Intentional HLO Op Stats .row flex-wrap change: with the sidenav open at 1280x900, the 450 px pie-chart cards wrap into a single column instead of clipping charts and filters past the right edge (101,745 px, 8.8320% of 1,152,000 px); 0 DOM or network diff.",
+      "timestamp": "2026-12-28T19:03:00+00:00"
     },
     "full_spectrum.multimodal_endurance:00_overview_page": {
       "decision": "INTENTIONAL",
@@ -176,15 +176,15 @@
     },
     "full_spectrum.multimodal_endurance:04_switch_tool_HLO Op Stats": {
       "decision": "INTENTIONAL",
-      "diff_hash": "25f243e11c538fa6",
-      "rationale": "Intentional Angular 22.3.4 and Angular Material 22.3.4 upgrade diff: additional empty template comment anchors (<!---->) in DOM structure (+1/-1 lines); 0 pixel or network diff.",
-      "timestamp": "2026-12-22T08:15:26.172658+00:00"
+      "diff_hash": "58431dace14ca96d",
+      "rationale": "Intentional HLO Op Stats .row flex-wrap change: with the sidenav collapsed at 1280x900, the four 450 px pie-chart cards wrap into a 2x2 grid so the Replica Groups chart is visible instead of clipped, and the lower chart and filter rows wrap below (157,537 px, 13.6751% of 1,152,000 px); 0 DOM or network diff.",
+      "timestamp": "2026-12-28T19:03:00+00:00"
     },
     "full_spectrum.multimodal_endurance:05_goto_v6e-4-training/hlo_stats": {
       "decision": "INTENTIONAL",
-      "diff_hash": "e124d2a99aeb3e0a",
-      "rationale": "Intentional Angular 22.3.4 and Angular Material 22.3.4 upgrade diff: additional empty template comment anchors (<!---->) in DOM structure (+1/-1 lines); 0 pixel or network diff.",
-      "timestamp": "2026-12-22T08:15:26.174456+00:00"
+      "diff_hash": "6b8d6349b01e07a3",
+      "rationale": "Intentional HLO Op Stats .row flex-wrap change: with the sidenav open at 1280x900, the 450 px pie-chart cards wrap into a single column instead of clipping charts and filters past the right edge (102,860 px, 8.9288% of 1,152,000 px); 0 DOM or network diff.",
+      "timestamp": "2026-12-28T19:03:00+00:00"
     },
     "full_spectrum.multimodal_endurance:06_switch_tool_Graph Viewer": {
       "decision": "INTENTIONAL",
@@ -332,21 +332,21 @@
     },
     "triage.pipeline_and_hardware_bounds:02_switch_tool_HLO Op Stats": {
       "decision": "INTENTIONAL",
-      "diff_hash": "96792ac4f3e48322",
-      "rationale": "Intentional Angular 22.3.4 and Angular Material 22.3.4 upgrade diff: additional empty template comment anchors (<!---->) in DOM structure (+1/-1 lines); 0 pixel or network diff.",
-      "timestamp": "2026-12-22T08:15:26.086285+00:00"
+      "diff_hash": "cc82e8161cf11264",
+      "rationale": "Intentional HLO Op Stats .row flex-wrap change: with the sidenav collapsed at 1280x900, the four 450 px pie-chart cards wrap into a 2x2 grid so the Replica Groups chart is visible instead of clipped, and the lower chart and filter rows wrap below (157,537 px, 13.6751% of 1,152,000 px); 0 DOM or network diff.",
+      "timestamp": "2026-12-28T19:03:00+00:00"
     },
     "triage.pipeline_and_hardware_bounds:03_select_category_filter_convolution fusion": {
       "decision": "INTENTIONAL",
-      "diff_hash": "c40ee6b524e73335",
-      "rationale": "Intentional Angular 22.3.4 and Angular Material 22.3.4 upgrade diff: additional empty template comment anchors (<!---->) in DOM structure (+1/-1 lines); 0 pixel or network diff.",
-      "timestamp": "2026-12-22T08:15:26.087605+00:00"
+      "diff_hash": "c182120f5958ab7d",
+      "rationale": "Intentional HLO Op Stats .row flex-wrap change: wrapped FLOP-rate chart and Framework op name filter eliminate right-edge clipping at 1280x900 and shift the scroll position when selecting the category filter (184,187 px, 15.9885% of 1,152,000 px); 0 DOM or network diff.",
+      "timestamp": "2026-12-28T19:03:00+00:00"
     },
     "triage.pipeline_and_hardware_bounds:04_sort_table_column_#Occurrences": {
       "decision": "INTENTIONAL",
-      "diff_hash": "36b62a76e195d53b",
-      "rationale": "Intentional Angular 22.3.4 and Angular Material 22.3.4 upgrade diff: additional empty template comment anchors (<!---->) in DOM structure (+1/-1 lines); 0 pixel or network diff.",
-      "timestamp": "2026-12-22T08:15:26.089122+00:00"
+      "diff_hash": "32e05eb61d888f9b",
+      "rationale": "Intentional HLO Op Stats .row flex-wrap change: wrapped FLOP-rate chart and Framework op name filter eliminate right-edge clipping and shift the vertical offset above the identically sorted table at 1280x900 (153,221 px, 13.3004% of 1,152,000 px); 0 DOM or network diff.",
+      "timestamp": "2026-12-28T19:03:00+00:00"
     },
     "triage.pipeline_and_hardware_bounds:05_switch_tool_Op Profile": {
       "decision": "INTENTIONAL",

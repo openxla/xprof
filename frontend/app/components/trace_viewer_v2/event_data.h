@@ -44,6 +44,13 @@ inline constexpr absl::string_view kEventSelectedInboundFlows = "inboundFlows";
 inline constexpr absl::string_view kEventSelectedOutboundFlows =
     "outboundFlows";
 
+// Counter selection detail keys emitted in kEventSelected / kEventHovered.
+inline constexpr absl::string_view kEventSelectedTrackType = "trackType";
+inline constexpr absl::string_view kEventSelectedCounterValue = "counterValue";
+inline constexpr absl::string_view kEventSelectedCounterSeries =
+    "counterSeries";
+inline constexpr absl::string_view kEventSelectedCounterUnit = "counterUnit";
+
 // Constants for fetch data event.
 inline constexpr absl::string_view kFetchData = "fetch_data";
 

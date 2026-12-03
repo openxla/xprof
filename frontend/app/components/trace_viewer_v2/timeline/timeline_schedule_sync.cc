@@ -345,13 +345,14 @@ void Timeline::PopulateCounterSelectedScheduleDetails(
       (clicked_bundle >= step_start_bundle && clicked_bundle < step_end_bundle)
           ? std::floor(clicked_bundle)
           : step_start_bundle;
-  event_data.try_emplace("trackName", name);
-  event_data.try_emplace("trackType", std::string("counter"));
+  event_data.try_emplace(kEventSelectedTrackName, name);
+  event_data.try_emplace(kEventSelectedTrackType, std::string("counter"));
   event_data.try_emplace("color",
                          FormatCssHexColor(GetGroupAccentColor(group_index)));
   event_data.try_emplace(kEventSelectedStart, bundle);
   event_data.try_emplace(kEventSelectedDuration, 1.0);
-  event_data.try_emplace("counterValue", data.values[counter_index]);
+  event_data.try_emplace(kEventSelectedCounterValue,
+                         data.values[counter_index]);
   event_data.try_emplace("stepStartBundle", step_start_bundle);
   event_data.try_emplace("stepEndBundle",
                          std::max(step_start_bundle + 1.0, step_end_bundle));
@@ -405,15 +406,16 @@ void Timeline::PopulateEventHoveredScheduleDetails(
                  static_cast<int>(timeline_data_.groups.size()) &&
              hovered_bundle_ >= 0) {
     const Group& group = timeline_data_.groups[hovered_group_index_];
-    event_data.try_emplace("trackName", group.name);
-    event_data.try_emplace("trackType", group.type == Group::Type::kCounter
-                                            ? std::string("counter")
-                                            : std::string("process"));
+    event_data.try_emplace(kEventSelectedTrackName, group.name);
+    event_data.try_emplace(kEventSelectedTrackType,
+                           group.type == Group::Type::kCounter
+                               ? std::string("counter")
+                               : std::string("process"));
     event_data.try_emplace(kEventSelectedName, group.name);
     event_data.try_emplace(kEventSelectedStart,
                            static_cast<double>(hovered_bundle_));
     event_data.try_emplace(kEventSelectedDuration, 1.0);
-    event_data.try_emplace("counterValue", hovered_counter_value_);
+    event_data.try_emplace(kEventSelectedCounterValue, hovered_counter_value_);
     event_data.try_emplace(
         "color", FormatCssHexColor(GetGroupAccentColor(hovered_group_index_)));
     const Microseconds total_bundles = GetScheduleEndBundle();

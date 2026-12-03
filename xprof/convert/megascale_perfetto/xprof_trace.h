@@ -1,8 +1,10 @@
 #ifndef THIRD_PARTY_XPROF_CONVERT_MEGASCALE_PERFETTO_XPROF_TRACE_H_
 #define THIRD_PARTY_XPROF_CONVERT_MEGASCALE_PERFETTO_XPROF_TRACE_H_
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <string>
 #include <variant>
 #include <vector>
@@ -86,6 +88,16 @@ struct Event {
   int64_t run_id = -1;
   std::vector<Flow> flows;
 };
+
+// Computes `event.timestamp_ps + max(0, event.duration_ps)`, saturating at
+// `INT64_MAX` to avoid signed integer overflow.
+inline int64_t SaturatingEndTimePs(const Event& event) {
+  const int64_t duration_ps = std::max<int64_t>(0, event.duration_ps);
+  if (event.timestamp_ps > std::numeric_limits<int64_t>::max() - duration_ps) {
+    return std::numeric_limits<int64_t>::max();
+  }
+  return event.timestamp_ps + duration_ps;
+}
 
 struct Track {
   std::string name;

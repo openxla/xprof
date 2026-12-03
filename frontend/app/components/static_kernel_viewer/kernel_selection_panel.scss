@@ -171,19 +171,7 @@
 .rack-tab-label-wrapper {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
   min-width: 0;
-}
-
-.event-color-swatch {
-  box-sizing: border-box;
-  width: 10px;
-  height: 10px;
-  border-radius: var(--radius-xs);
-  background: var(--swatch-color, var(--mat-sys-primary));
-  border: 1px solid
-    color-mix(in srgb, var(--mat-sys-on-surface) 16%, transparent);
-  flex-shrink: 0;
 }
 
 .event-name {

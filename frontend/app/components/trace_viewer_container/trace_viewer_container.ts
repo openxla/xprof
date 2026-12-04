@@ -30,7 +30,8 @@ import {MatInputModule} from '@angular/material/input';
 import {MatMenuModule} from '@angular/material/menu';
 import {MatProgressBarModule} from '@angular/material/progress-bar';
 import {MatProgressSpinnerModule} from '@angular/material/progress-spinner';
-import {MatSort, MatSortModule} from '@angular/material/sort';
+import {MatSidenavModule} from '@angular/material/sidenav';
+import {MatSort, MatSortModule, Sort} from '@angular/material/sort';
 import {MatTableDataSource, MatTableModule} from '@angular/material/table';
 import {MatTabsModule} from '@angular/material/tabs';
 import {
@@ -66,6 +67,10 @@ import {
   formatHloArgsForJsonTree,
   prettyPrintHloStackTrace,
 } from './hlo_pretty_printer';
+import {
+  RightSidePanelRail,
+  type RightSidePanelTab,
+} from './right_side_panel_rail';
 // Imported outside copybara strip block so formatTimeUs is available in OSS builds.
 import {formatTimeUs, splitTimeUs} from './trace_viewer_utils';
 
@@ -91,6 +96,7 @@ export {
   buildHloMiniGraph,
   parseAdjacentNodeInfo,
   parseMiniGraphAdjacentNodes,
+  RightSidePanelRail,
   SELECTED_EVENT_DEPENDENCIES_EVENT_NAME,
 };
 export type {
@@ -101,9 +107,12 @@ export type {
   HloMiniGraphInput,
   HloMiniGraphNode,
   HloMiniGraphNodeRole,
+  RightSidePanelTab,
   SelectedEventDependenciesDetail,
   ValidatedMiniGraphAdjacentNodes,
 };
+
+const UNSORTED: Readonly<Sort> = {active: '', direction: ''};
 
 const DEPRECATED_STORAGE_KEYS = ['trace_viewer_timing_prompted'];
 
@@ -209,6 +218,18 @@ export declare interface EntrySelectedEventDetail {
   outboundFlows?: FlowEventDetail[];
 }
 
+/**
+ * Detail fields attached to an `eventselected` payload when a user clicks a
+ * single sample on a counter track (`eventIndex === -1`,
+ * `trackType === 'counter'`).
+ */
+export declare interface CounterSelectedEventDetail extends EntrySelectedEventDetail {
+  trackType: 'counter';
+  counterValue?: number;
+  counterSeries?: string;
+  counterUnit?: string;
+}
+
 // Type guard for the 'EntrySelected' custom event.
 function isEntrySelectedEvent(
   event: Event,
@@ -223,6 +244,79 @@ function isEntrySelectedEvent(
   );
 }
 
+
+/**
+ * Selected event fields populated from a counter sample click.
+ *
+ * Declared so JSCompiler preserves property names when assigned to or spread
+ * into dictionary-typed `SelectedEvent` objects.
+ */
+export declare interface CounterSelectedEvent {
+  eventIndex?: number;
+  name: string;
+  ts: number;
+  startUs?: number;
+  startUsFormatted?: string;
+  trackName?: string;
+  trackType: 'counter';
+  counterValue?: number;
+  counterSeries?: string;
+  counterUnit?: string;
+  [key: string]: unknown;
+}
+
+/**
+ * Returns true when an `eventselected` detail represents a counter sample
+ * click rather than a flame slice or empty-canvas deselection.
+ */
+export function isCounterSelectedEventDetail(
+  detail: EntrySelectedEventDetail,
+): detail is CounterSelectedEventDetail {
+  return (detail as CounterSelectedEventDetail).trackType === 'counter';
+}
+
+/**
+ * Builds the base `SelectedEvent` payload for a selected counter sample.
+ */
+export function buildCounterSelectedEvent(
+  detail: CounterSelectedEventDetail,
+): CounterSelectedEvent {
+  return {
+    eventIndex: detail.eventIndex,
+    name: detail.name,
+    ts: detail.startUs,
+    startUs: detail.startUs,
+    startUsFormatted: detail.startUsFormatted,
+    trackName: detail.trackName ?? detail.name,
+    trackType: 'counter',
+    counterValue: detail.counterValue,
+    counterSeries: detail.counterSeries,
+    counterUnit: detail.counterUnit,
+  };
+}
+
+/** Builds the JSON tree object for a selected counter sample. */
+function buildCounterEventJson(event: SelectedEvent): Record<string, unknown> {
+  const json: Record<string, unknown> = {
+    'name': event.name,
+  };
+  if (event.counterSeries) {
+    json['series'] = event.counterSeries;
+  }
+  if (typeof event.startUs === 'number' && Number.isFinite(event.startUs)) {
+    const {value, unit} = splitTimeUs(event.startUs);
+    json[`ts (${unit})`] = value;
+  } else if (event.startUsFormatted) {
+    json['time'] = event.startUsFormatted;
+  }
+  if (event.counterValue !== undefined) {
+    json['value'] = event.counterValue;
+  }
+  if (event.counterUnit) {
+    json['unit'] = event.counterUnit;
+  }
+  return json;
+}
 
 /**
  * The interface for a selected event.
@@ -251,6 +345,10 @@ export interface SelectedEvent {
   ph?: string;
   uid?: string;
   trackName?: string;
+  trackType?: 'counter';
+  counterValue?: number;
+  counterSeries?: string;
+  counterUnit?: string;
   source?: string;
   inboundFlows?: FlowEventDetail[];
   outboundFlows?: FlowEventDetail[];
@@ -268,6 +366,9 @@ export function getSelectedEventId(
 ): string | undefined {
   if (!event) {
     return undefined;
+  }
+  if (event.trackType === 'counter') {
+    return `counter:${event.name}:${event.startUs ?? ''}:${event.counterValue ?? ''}`;
   }
   if (event.eventIndex !== undefined || event.uid !== undefined) {
     return `${event.eventIndex ?? ''}:${event.uid ?? ''}`;
@@ -447,11 +548,13 @@ declare interface TfTraceViewer {
     MatInputModule,
     MatMenuModule,
     MatProgressSpinnerModule,
+    MatSidenavModule,
     MatSortModule,
     MatTableModule,
     MatTabsModule,
     MatTooltipModule,
     NgxJsonViewerModule,
+    RightSidePanelRail,
   ],
 })
 export class TraceViewerContainer
@@ -875,6 +978,19 @@ export class TraceViewerContainer
     this.rawEventsDataSource.data = data ?? [];
   }
   @Input() customDrawerOpen = false;
+  @Input() rightSidePanelOpen = false;
+  @Input() rightSidePanelEnabled = false;
+  @Input() rightSidePanelTabs: readonly RightSidePanelTab[] = [];
+  @Input() activeRightSidePanelTab: string | null = null;
+  @Output()
+  readonly activeRightSidePanelTabChange = new EventEmitter<string | null>();
+
+  get isRightSidePanelOpen(): boolean {
+    return (
+      this.rightSidePanelOpen ||
+      (this.rightSidePanelEnabled && this.activeRightSidePanelTab !== null)
+    );
+  }
 
   get isDrawerVisible(): boolean {
     return Boolean(this.selectedEvent) || this.customDrawerOpen;
@@ -925,13 +1041,35 @@ export class TraceViewerContainer
   @ViewChild('resetViewBtn') resetViewBtn?: ElementRef<HTMLButtonElement>;
   @ViewChild('zoomToSelectionBtn')
   zoomToSelectionBtn?: ElementRef<HTMLButtonElement>;
-  @ViewChild(MatSort) set sort(matSort: MatSort | undefined) {
-    if (matSort) {
-      this.selectedEventPropertiesDataSource.sort = matSort;
-      this.metricsDataSource.sort = matSort;
-      this.countersDataSource.sort = matSort;
-      this.rawEventsDataSource.sort = matSort;
+  metricsSortState: Readonly<Sort> = UNSORTED;
+  countersSortState: Readonly<Sort> = UNSORTED;
+
+  onMetricsSortChange(sort: Sort): void {
+    this.metricsSortState = sort;
+  }
+
+  onCountersSortChange(sort: Sort): void {
+    this.countersSortState = sort;
+  }
+
+  private bindSort<T>(
+    dataSource: MatTableDataSource<T>,
+    matSort?: MatSort,
+  ): void {
+    const nextSort = matSort ?? null;
+    if (dataSource.sort !== nextSort) {
+      dataSource.sort = nextSort;
     }
+  }
+
+  @ViewChild('metricsSort')
+  set metricsSort(matSort: MatSort | undefined) {
+    this.bindSort(this.metricsDataSource, matSort);
+  }
+
+  @ViewChild('countersSort')
+  set countersSort(matSort: MatSort | undefined) {
+    this.bindSort(this.countersDataSource, matSort);
   }
 
   /**
@@ -1198,6 +1336,8 @@ export class TraceViewerContainer
         this.selectedEventPresentInTimeline = true;
         this.resolvedOperandNames = undefined;
         this.resolvedConsumerNames = undefined;
+        this.metricsSortState = UNSORTED;
+        this.countersSortState = UNSORTED;
       }
       this.selectedEventJson = this.buildSelectedEventJson();
       this.updateMiniGraph();
@@ -1222,6 +1362,9 @@ export class TraceViewerContainer
     const event = this.selectedEvent;
     if (!event) {
       return undefined;
+    }
+    if (event.trackType === 'counter') {
+      return buildCounterEventJson(event);
     }
     if (event.rawEvent) {
       const json: Record<string, unknown> = {};
@@ -1429,8 +1572,9 @@ export class TraceViewerContainer
     this.resolvedOperandNames = undefined;
     this.resolvedConsumerNames = undefined;
     this.updateSearchResultCountText();
+    const isCounter = isCounterSelectedEventDetail(e.detail);
     this.hasSelectedEvent = e.detail.eventIndex !== -1;
-    if (e.detail.eventIndex === -1) {
+    if (e.detail.eventIndex === -1 && !isCounter) {
       this.eventSelected.emit(null);
     } else {
       this.eventSelected.emit(e.detail);

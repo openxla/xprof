@@ -48,8 +48,10 @@ import {
   getKernelViewerLink,
 } from 'org_xprof/frontend/app/common/utils/utils';
 import {
+  buildCounterSelectedEvent,
   type EntrySelectedEventDetail,
   type EventsSelectedEventDetail,
+  isCounterSelectedEventDetail,
   type SelectedEvent,
   type SelectedEventProperty,
   TraceViewerContainer,
@@ -1152,6 +1154,12 @@ export class TraceViewer implements OnInit, AfterViewInit, OnDestroy {
     this.selectionStartFormat = undefined;
     this.selectionExtentFormat = undefined;
     this.eventDetailColumns = [...DEFAULT_EVENT_DETAIL_COLUMNS];
+
+    if (isCounterSelectedEventDetail(event)) {
+      this.selectedEvent = buildCounterSelectedEvent(event);
+      this.selectedEventProperties = [];
+      return;
+    }
 
     const {
       name,

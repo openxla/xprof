@@ -269,10 +269,15 @@ export function isLoadingStatusUpdateEvent(
   );
 }
 
+let lastDispatchedLoadingStatus: TraceViewerV2LoadingStatus | undefined;
+
 function dispatchLoadingStatus(
   status: TraceViewerV2LoadingStatus,
   options?: Omit<LoadingStatusUpdateEventDetail, 'status'>,
 ): void {
+  // Record before dispatching so re-entrant listeners (such as a retry,
+  // resetDataset(), or shutdownTraceViewerV2()) are not overwritten on return.
+  lastDispatchedLoadingStatus = status;
   window.dispatchEvent(
     new CustomEvent<LoadingStatusUpdateEventDetail>(
       LOADING_STATUS_UPDATE_EVENT_NAME,
@@ -468,7 +473,7 @@ declare global {
     dataSize: number,
     timeRangeFromUrl: [number, number] | undefined,
     normalizeTimestamps: boolean,
-  ): void;
+  ): boolean;
   getAllFlowCategories(): Array<{id: number; name: string}>;
   setCompressedSearchResultsInWasm(data: Uint8Array): void;
   setSearchResultsInWasm(data: TraceData): void;
@@ -723,6 +728,47 @@ let activeWasmIncrementalSessionId = 0;
 let activeLoadAbortController: AbortController | null = null;
 let activeRefetchAbortController: AbortController | null = null;
 let activeSearchAbortController: AbortController | null = null;
+let activeResizeObserver: ResizeObserver | null = null;
+let pendingResizeRafId: number | null = null;
+
+function cleanupResizeObserver(): void {
+  if (activeResizeObserver) {
+    activeResizeObserver.disconnect();
+    activeResizeObserver = null;
+  }
+  if (pendingResizeRafId !== null) {
+    cancelAnimationFrame(pendingResizeRafId);
+    pendingResizeRafId = null;
+  }
+}
+
+function isActiveCanvasModule(module: TraceViewerV2Module): boolean {
+  return module === activeWasmModule && Boolean(module.canvas);
+}
+
+function scheduleCanvasResize(module: TraceViewerV2Module): void {
+  if (!isActiveCanvasModule(module)) {
+    return;
+  }
+  if (pendingResizeRafId !== null) {
+    cancelAnimationFrame(pendingResizeRafId);
+  }
+  pendingResizeRafId = requestAnimationFrame(() => {
+    if (!isActiveCanvasModule(module)) {
+      return;
+    }
+    pendingResizeRafId = null;
+    // We use clientWidth/clientHeight to get the logical (CSS) pixel size
+    // of the canvas element.
+    const width = module.canvas.clientWidth;
+    const height = module.canvas.clientHeight;
+    if (width === 0 || height === 0) {
+      return;
+    }
+    const dpr = window.devicePixelRatio;
+    module.application.instance().resize(dpr, width, height);
+  });
+}
 
 /**
  * Tracks an event listener attached to a target so `shutdownTraceViewerV2` can
@@ -796,12 +842,14 @@ export function shutdownTraceViewerV2() {
   ++activeWasmIncrementalSessionId;
   const moduleToShutdown = activeWasmModule;
   activeWasmModule = null;
+  lastDispatchedLoadingStatus = undefined;
   const loadController = activeLoadAbortController;
   const refetchController = activeRefetchAbortController;
   const searchController = activeSearchAbortController;
   activeLoadAbortController = null;
   activeRefetchAbortController = null;
   activeSearchAbortController = null;
+  cleanupResizeObserver();
   clearCachedFullTrace();
   for (const {target, type, listener} of registeredEventListeners) {
     target.removeEventListener(type, listener);
@@ -838,9 +886,15 @@ export interface GPUDeviceWithLost extends GPUDevice {
 /**
  * Monitors a WebGPU device for disconnection and dispatches an error status event when lost.
  */
-export function monitorDeviceLost(device: GPUDeviceWithLost): void {
+export function monitorDeviceLost(
+  device: GPUDeviceWithLost,
+  shouldIgnore?: () => boolean,
+): void {
   void device.lost
     .then((info) => {
+      if (shouldIgnore?.()) {
+        return;
+      }
       const msg = `WebGPU device was lost: ${
         info?.message ?? 'unknown'
       }. Please reload the page.`;
@@ -849,7 +903,9 @@ export function monitorDeviceLost(device: GPUDeviceWithLost): void {
     .catch(() => {});
 }
 
-async function getWebGpuDevice(): Promise<GPUDevice> {
+async function getWebGpuDevice(
+  shouldIgnoreDeviceLost?: () => boolean,
+): Promise<GPUDevice> {
   const gpu = navigator.gpu;
   if (!gpu) {
     throw new Error(
@@ -868,7 +924,7 @@ async function getWebGpuDevice(): Promise<GPUDevice> {
       'WebGPU cannot be initialized: failed to get WebGPU device. Please ensure hardware acceleration is enabled.',
     );
   }
-  monitorDeviceLost(device as GPUDeviceWithLost);
+  monitorDeviceLost(device as GPUDeviceWithLost, shouldIgnoreDeviceLost);
   return device;
 }
 
@@ -903,7 +959,7 @@ function getWasmGlueScriptQuery(): string {
 async function loadAndStartWasm(
   canvas: HTMLCanvasElement,
   device: GPUDevice,
-): Promise<TraceViewerV2Module> {
+): Promise<TraceViewerV2Module | null> {
   // The glue code and the WASM binary must come from the same build, otherwise
   // the initialization fails with `ASM_CONSTS[code] is not a function`. Fetch
   // the binary with the same query (e.g. a cache-busting version) as the glue
@@ -925,6 +981,10 @@ async function loadAndStartWasm(
 
   performance.mark('wasmLoadEnd');
   performance.measure('wasmModuleLoadTime', 'wasmLoadStart', 'wasmLoadEnd');
+
+  if (!canvas.isConnected) {
+    return null;
+  }
 
   traceviewerModule.preinitializedWebGPUDevice = device;
 
@@ -968,25 +1028,65 @@ async function ensureWasmModuleIsLoaded(): Promise<void> {
 
 async function initGpuAndStartWasmApp(
   options?: TraceViewerV2Options,
-): Promise<TraceViewerV2Module> {
-  await ensureWasmModuleIsLoaded();
-  const canvas = document.querySelector('#canvas') as HTMLCanvasElement;
+): Promise<TraceViewerV2Module | null> {
+  const canvas = document.querySelector<HTMLCanvasElement>('#canvas');
   if (!canvas) {
-    throw new Error('Could not find canvas element with id="canvas"');
+    throw new Error('Could not find canvas element with id="canvas".');
+  }
+  await ensureWasmModuleIsLoaded();
+  if (!canvas.isConnected) {
+    return null;
   }
   if (options?.offscreen) {
     canvas.dataset['offscreen'] = 'true';
   }
-  const device = await getWebGpuDevice();
-  if (!canvas.dataset['offscreen']) {
-    configureCanvas(canvas, device);
+  let startupAborted = false;
+  const device = await getWebGpuDevice(
+    () => startupAborted || !canvas.isConnected,
+  );
+  const abortWithDeviceCleanup = (): void => {
+    startupAborted = true;
+    device.destroy?.();
+  };
+  if (!canvas.isConnected) {
+    abortWithDeviceCleanup();
+    return null;
   }
-  return loadAndStartWasm(canvas, device);
+  try {
+    if (!canvas.dataset['offscreen']) {
+      configureCanvas(canvas, device);
+    }
+    const module = await loadAndStartWasm(canvas, device);
+    if (!module) {
+      abortWithDeviceCleanup();
+    }
+    return module;
+  } catch (error) {
+    abortWithDeviceCleanup();
+    throw error;
+  }
 }
 
-/** Handle tracking whether an in-flight local file upload has been cancelled. */
+/** Handle tracking an in-flight local file upload and its commit hooks. */
 interface FileUploadHandle {
   readonly isCancelled: () => boolean;
+  /**
+   * Runs after an uploaded JSON file is parsed and validated, right before
+   * handing it to WASM. Returns `false` if the upload is no longer active.
+   */
+  readonly prepareJsonIngest?: () => boolean;
+  /**
+   * Runs right before handing an uploaded Perfetto file to WASM. Aborts any
+   * in-flight refetch and cancels its incremental session without resetting
+   * the active dataset so corrupt uploads preserve the active trace. Returns
+   * `false` if the upload is no longer active.
+   */
+  readonly preparePerfettoIngest?: () => boolean;
+  /**
+   * Runs after an uploaded Perfetto file has been parsed and ingested by WASM.
+   * Returns `false` if the upload is no longer active.
+   */
+  readonly finalizePerfettoIngest?: () => boolean;
 }
 
 /** Lifecycle hooks invoked around processing an uploaded trace file. */
@@ -1125,7 +1225,7 @@ function processPerfettoTrace(
     }
     traceviewerModule.HEAPU8.set(data, dataPtr);
 
-    traceviewerModule.processPerfettoTraceEvents(
+    const parsed = traceviewerModule.processPerfettoTraceEvents(
       dataPtr,
       data.length,
       undefined,
@@ -1133,6 +1233,9 @@ function processPerfettoTrace(
     );
     if (parsingErrorMessage !== undefined) {
       throw new Error(parsingErrorMessage);
+    }
+    if (parsed === false) {
+      throw new Error('Failed to parse Perfetto trace');
     }
   } finally {
     window.removeEventListener(TRACE_PARSING_ERROR_EVENT_NAME, onParsingError);
@@ -1158,10 +1261,7 @@ function isJsonContent(data: Uint8Array, fileName: string): boolean {
   return false;
 }
 
-function processJsonTrace(
-  data: Uint8Array,
-  traceviewerModule: TraceViewerV2Module,
-): void {
+function parseJsonTrace(data: Uint8Array): TraceData {
   const decoder = new TextDecoder('utf-8');
   const fileContent = decoder.decode(data);
   const jsonData = JSON.parse(fileContent) as unknown;
@@ -1170,7 +1270,7 @@ function processJsonTrace(
     throw new Error('File does not contain valid trace events.');
   }
 
-  traceviewerModule.processTraceEvents(jsonData, undefined);
+  return jsonData;
 }
 
 /**
@@ -1220,12 +1320,30 @@ async function processUploadedFile(
       uint8Array = decompressed;
     }
 
-    traceviewerModule.application.instance().restoreSavedTrackOrder?.();
     try {
       if (isPerfettoTrace(uint8Array, file.name)) {
+        if (uploadHandle.preparePerfettoIngest?.() === false) {
+          return;
+        }
         processPerfettoTrace(uint8Array, traceviewerModule);
+        if (
+          uploadHandle.finalizePerfettoIngest !== undefined
+            ? !uploadHandle.finalizePerfettoIngest()
+            : uploadHandle.isCancelled()
+        ) {
+          return;
+        }
+        traceviewerModule.application.instance().restoreSavedTrackOrder?.();
       } else {
-        processJsonTrace(uint8Array, traceviewerModule);
+        const jsonData = parseJsonTrace(uint8Array);
+        if (uploadHandle.prepareJsonIngest?.() === false) {
+          return;
+        }
+        traceviewerModule.application.instance().restoreSavedTrackOrder?.();
+        if (uploadHandle.isCancelled()) {
+          return;
+        }
+        traceviewerModule.processTraceEvents(jsonData, undefined);
       }
     } catch (error) {
       if (uploadHandle.isCancelled()) {
@@ -2494,12 +2612,16 @@ export async function traceViewerV2Main(
     options?.createStreamWorker;
   let fullTraceLoaded = false;
   let activeLoadId = 0;
+  let activeUploadId = 0;
   let activeRefetchId = 0;
   let activeSearchId = 0;
   let hasLoadedDataset = false;
 
   try {
     traceviewerModule = await initGpuAndStartWasmApp(options);
+    if (!traceviewerModule) {
+      return null;
+    }
     traceviewerModule.getFeatureFlag = window.getFeatureFlag;
     activeWasmModule = traceviewerModule;
   } catch (e) {
@@ -2511,13 +2633,15 @@ export async function traceViewerV2Main(
     return null;
   }
 
+  const initializedModule = traceviewerModule;
+
   // Advances `activeWasmIncrementalSessionId` to disable any superseded async
   // loop's delayed `settleIncrementalIfCurrent()`, so active WASM incremental
   // buffers must be cancelled synchronously when
   // `hadActiveRequest || forceCancelIncremental`. Synchronous `AbortSignal`
   // listeners run during `.abort()` and may shut down, replace, or start a new
   // load/reset on this module, so `isActive` checks both module liveness and
-  // `clearLoadId === activeLoadId` afterward.
+  // the clear/upload generation id afterward.
   //
   // When `preserveCachedTrace` is provided, in-flight requests are aborted
   // while keeping the cached full-session trace intact and updating the active
@@ -2525,11 +2649,13 @@ export async function traceViewerV2Main(
   const cancelAndClearLoaderState = ({
     forceCancelIncremental = false,
     preserveCachedTrace,
+    cancelIncremental = true,
   }: {
     readonly forceCancelIncremental?: boolean;
     readonly preserveCachedTrace?: PreservedCachedTraceState;
+    readonly cancelIncremental?: boolean;
   } = {}): {readonly isActive: boolean; readonly hadActiveRequest: boolean} => {
-    if (traceviewerModule !== activeWasmModule) {
+    if (initializedModule !== activeWasmModule) {
       return {isActive: false, hadActiveRequest: false};
     }
     const loadController = activeLoadAbortController;
@@ -2540,8 +2666,9 @@ export async function traceViewerV2Main(
     activeLoadAbortController = null;
     activeRefetchAbortController = null;
     activeSearchAbortController = null;
-    const clearLoadId = ++activeLoadId;
+    ++activeLoadId;
     ++activeRefetchId;
+    const clearUploadId = ++activeUploadId;
     ++activeWasmIncrementalSessionId;
     currentDataUrl = preserveCachedTrace ? preserveCachedTrace.url : null;
     currentDataUrlHadExplicitTimeFilter = preserveCachedTrace
@@ -2559,11 +2686,31 @@ export async function traceViewerV2Main(
     refetchController?.abort();
     searchController?.abort();
     const isActive =
-      traceviewerModule === activeWasmModule && clearLoadId === activeLoadId;
-    if ((hadActiveRequest || forceCancelIncremental) && isActive) {
-      traceviewerModule.cancelIncrementalTraceEvents?.();
+      initializedModule === activeWasmModule &&
+      clearUploadId === activeUploadId;
+    if (
+      cancelIncremental &&
+      (hadActiveRequest || forceCancelIncremental) &&
+      isActive
+    ) {
+      initializedModule.cancelIncrementalTraceEvents?.();
     }
     return {isActive, hadActiveRequest};
+  };
+
+  const cancelInFlightRefetch = (isStillActive: () => boolean): void => {
+    const refetchController = activeRefetchAbortController;
+    if (refetchController === null) {
+      return;
+    }
+    const refetchId = ++activeRefetchId;
+    activeRefetchAbortController = null;
+    refetchController.abort();
+    if (isStillActive() && refetchId === activeRefetchId) {
+      ++activeWasmIncrementalSessionId;
+      initializedModule.cancelIncrementalTraceEvents?.();
+      dispatchLoadingStatus(TraceViewerV2LoadingStatus.IDLE);
+    }
   };
 
   /**
@@ -2587,56 +2734,153 @@ export async function traceViewerV2Main(
       getCanonicalTraceCacheKey(request.urlObj, request.fastMode);
     const hasCachedTraceData =
       fullTraceLoaded ||
-      traceviewerModule.hasCachedTraceEventsIncremental?.() === true ||
+      initializedModule.hasCachedTraceEventsIncremental?.() === true ||
       cachedFullTraceFrames !== null;
     return matchesLoadedSession && hasCachedTraceData;
   };
 
-  setupFileInputHandler(traceviewerModule, {
+  let hostIncrementalFetchEnabled = true;
+  let disabledIncrementalFetchForUpload = false;
+  const rawSetIncrementalFetchEnabled =
+    initializedModule.SetIncrementalFetchEnabled;
+  if (typeof rawSetIncrementalFetchEnabled === 'function') {
+    initializedModule.SetIncrementalFetchEnabled = (enabled: boolean): void => {
+      hostIncrementalFetchEnabled = enabled;
+      disabledIncrementalFetchForUpload = false;
+      rawSetIncrementalFetchEnabled.call(initializedModule, enabled);
+    };
+  }
+
+  const disableIncrementalFetchForUpload = (): void => {
+    if (
+      typeof rawSetIncrementalFetchEnabled === 'function' &&
+      hostIncrementalFetchEnabled
+    ) {
+      rawSetIncrementalFetchEnabled.call(initializedModule, false);
+      disabledIncrementalFetchForUpload = true;
+    }
+  };
+
+  const restoreIncrementalFetchIfDisabledForUpload = (): void => {
+    if (disabledIncrementalFetchForUpload) {
+      disabledIncrementalFetchForUpload = false;
+      rawSetIncrementalFetchEnabled?.call(initializedModule, true);
+    }
+  };
+
+  setupFileInputHandler(initializedModule, {
     beginUpload: () => {
-      const {isActive, hadActiveRequest} = cancelAndClearLoaderState();
-      if (!isActive) {
+      if (initializedModule !== activeWasmModule) {
         return {isCancelled: () => true};
       }
-      const uploadLoadId = ++activeLoadId;
-      if (hasLoadedDataset) {
-        traceviewerModule.resetIncrementalTraceEvents?.();
-        traceviewerModule.ResetDataset?.();
-        hasLoadedDataset = false;
+      let loaderStateCleared = false;
+      let uploadId = ++activeUploadId;
+
+      const isUploadCancelled = (): boolean =>
+        uploadId !== activeUploadId || initializedModule !== activeWasmModule;
+
+      const clearLoaderStateForUpload = (
+        resetDataset: boolean,
+        cancelIncremental = true,
+      ): boolean => {
+        if (!loaderStateCleared) {
+          const {isActive, hadActiveRequest} = cancelAndClearLoaderState({
+            cancelIncremental,
+          });
+          if (!isActive) {
+            return false;
+          }
+          uploadId = ++activeUploadId;
+          loaderStateCleared = true;
+          if (resetDataset && hasLoadedDataset) {
+            initializedModule.resetIncrementalTraceEvents?.();
+            initializedModule.ResetDataset?.();
+            hasLoadedDataset = false;
+          }
+          if (hadActiveRequest) {
+            dispatchLoadingStatus(TraceViewerV2LoadingStatus.IDLE);
+          }
+        }
+        return !isUploadCancelled();
+      };
+
+      // If an initial load is in flight, abort it and reset partial dataset
+      // state immediately so stale responses cannot overwrite the upload. If
+      // only a refetch is in flight, abort it without clearing the active
+      // dataset or session URL; in both the refetch and idle cases, defer
+      // clearing until the file parses cleanly so a corrupt upload preserves
+      // the active trace and session URL.
+      if (activeLoadAbortController !== null) {
+        if (!clearLoaderStateForUpload(/* resetDataset= */ true)) {
+          return {isCancelled: () => true};
+        }
+      } else if (activeRefetchAbortController !== null) {
+        cancelInFlightRefetch(() => !isUploadCancelled());
+        if (isUploadCancelled()) {
+          return {isCancelled: () => true};
+        }
       }
-      if (hadActiveRequest) {
-        dispatchLoadingStatus(TraceViewerV2LoadingStatus.IDLE);
-      }
+
       return {
-        isCancelled: () =>
-          uploadLoadId !== activeLoadId ||
-          traceviewerModule !== activeWasmModule,
+        isCancelled: isUploadCancelled,
+        prepareJsonIngest: () => {
+          if (
+            isUploadCancelled() ||
+            !clearLoaderStateForUpload(/* resetDataset= */ true)
+          ) {
+            return false;
+          }
+          disableIncrementalFetchForUpload();
+          return true;
+        },
+        preparePerfettoIngest: () => {
+          if (isUploadCancelled()) {
+            return false;
+          }
+          cancelInFlightRefetch(() => !isUploadCancelled());
+          return !isUploadCancelled();
+        },
+        finalizePerfettoIngest: () => {
+          if (
+            isUploadCancelled() ||
+            !clearLoaderStateForUpload(
+              /* resetDataset= */ false,
+              /* cancelIncremental= */ false,
+            )
+          ) {
+            return false;
+          }
+          initializedModule.resetIncrementalTraceEvents?.();
+          disableIncrementalFetchForUpload();
+          return true;
+        },
       };
     },
     onFileProcessed: () => {
+      const uploadId = activeUploadId;
+      fullTraceLoaded = true;
       hasLoadedDataset = true;
+      if (
+        lastDispatchedLoadingStatus === TraceViewerV2LoadingStatus.ERROR &&
+        !dispatchStatusAndCheckActive(
+          TraceViewerV2LoadingStatus.IDLE,
+          () =>
+            uploadId !== activeUploadId ||
+            initializedModule !== activeWasmModule,
+        )
+      ) {
+        return;
+      }
       options?.onFileUploadedToXprof?.();
     },
   });
 
   const resizeObserver = new ResizeObserver(() => {
-    if (traceviewerModule?.canvas) {
-      requestAnimationFrame(() => {
-        // We use clientWidth/clientHeight to get the logical (CSS) pixel size
-        // of the canvas element.
-        const width = traceviewerModule.canvas.clientWidth;
-        const height = traceviewerModule.canvas.clientHeight;
-        if (width === 0 || height === 0) {
-          return;
-        }
-        const dpr = window.devicePixelRatio;
-        traceviewerModule.application.instance().resize(dpr, width, height);
-      });
-    }
+    scheduleCanvasResize(initializedModule);
   });
-  resizeObserver.observe(traceviewerModule.canvas);
-  // Track the resize observer to disconnect it on shutdown if needed. For now
-  // it's tied to the canvas element.
+  cleanupResizeObserver();
+  activeResizeObserver = resizeObserver;
+  resizeObserver.observe(initializedModule.canvas);
 
   // Add a method to the module to load data from a URL
   traceviewerModule.loadTraceData = (
@@ -2679,6 +2923,7 @@ export async function traceViewerV2Main(
     const streamWorkerFactory =
       loadOptions?.createStreamWorker ?? options?.createStreamWorker;
     currentStreamWorkerFactory = streamWorkerFactory;
+    restoreIncrementalFetchIfDisabledForUpload();
     if (hasLoadedDataset) {
       traceviewerModule.resetIncrementalTraceEvents?.();
       traceviewerModule.ResetDataset?.();
@@ -2886,6 +3131,7 @@ export async function traceViewerV2Main(
     if (!cancelAndClearLoaderState({forceCancelIncremental: true}).isActive) {
       return;
     }
+    restoreIncrementalFetchIfDisabledForUpload();
     hasLoadedDataset = false;
     traceviewerModule.resetIncrementalTraceEvents?.();
     traceviewerModule.ResetDataset?.();
@@ -2893,22 +3139,14 @@ export async function traceViewerV2Main(
   };
 
   registerWindowListener(CANCEL_FETCH_DATA_EVENT_NAME, () => {
-    const loadId = activeLoadId;
-    const refetchId = ++activeRefetchId;
-    const refetchController = activeRefetchAbortController;
-    const hadInFlightRefetch = refetchController !== null;
-    activeRefetchAbortController = null;
-    refetchController?.abort();
-    if (
-      hadInFlightRefetch &&
-      traceviewerModule === activeWasmModule &&
-      loadId === activeLoadId &&
-      refetchId === activeRefetchId
-    ) {
-      ++activeWasmIncrementalSessionId;
-      traceviewerModule.cancelIncrementalTraceEvents?.();
-      dispatchLoadingStatus(TraceViewerV2LoadingStatus.IDLE);
+    if (activeRefetchAbortController === null) {
+      ++activeRefetchId;
+      return;
     }
+    const loadId = activeLoadId;
+    cancelInFlightRefetch(
+      () => initializedModule === activeWasmModule && loadId === activeLoadId,
+    );
   });
 
   registerWindowListener(FETCH_DATA_EVENT_NAME, (event: Event) => {

@@ -145,6 +145,7 @@ export const PRIMARY_TOOL_ENDPOINTS = new Set([
  * Backend data tags exposed by run_tools that do not have standalone UI pages.
  */
 export const NON_UI_TOOLS: ReadonlySet<string> = new Set([
+  'events_db',
   'kernel_utilization',
   'smart_suggestion',
 ]);

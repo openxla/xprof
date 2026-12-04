@@ -78,8 +78,8 @@ void ConvertSparseCoreDeviceTraceXPlaneToFlatOpMetricsDb(
                 FlatOpMetrics op_metrics =
                     XEventsFlatOpMetricsDbBuilder::FromXEvent(parent.event);
                 op_metrics.set_time_ps(parent.device_timespan.duration_ps());
-                op_metrics.set_self_time_ps(op_metrics.time_ps() -
-                                            parent.children_duration_ps);
+                op_metrics.set_self_time_ps(SubtractOrZero(
+                    op_metrics.time_ps(), parent.children_duration_ps));
                 op_metrics.set_core_type(FlatOpMetrics_TpuCoreType_SPARSE_CORE);
                 op_metrics.set_op_id(parent.op_id);
                 op_metrics.set_parent_op_id(parent.parent_op_id);
@@ -217,8 +217,8 @@ FlatOpMetricsDb ConvertTensorCoreDeviceTraceXPlaneToFlatOpMetricsDb(
         FlatOpMetrics op_metrics =
             XEventsFlatOpMetricsDbBuilder::FromXEvent(parent.event);
         op_metrics.set_time_ps(parent.device_timespan.duration_ps());
-        op_metrics.set_self_time_ps(op_metrics.time_ps() -
-                                    parent.children_duration_ps);
+        op_metrics.set_self_time_ps(
+            SubtractOrZero(op_metrics.time_ps(), parent.children_duration_ps));
         op_metrics.set_op_id(parent.op_id);
         op_metrics.set_parent_op_id(parent.parent_op_id);
         std::optional<tsl::profiler::XStatVisitor> time_scale_multiplier_stat =
@@ -298,9 +298,8 @@ FlatOpMetricsDb ConvertTensorCoreDeviceTraceXPlaneToFlatOpMetricsDb(
     sparse_core_metrics_builder.Combine(sc_db);
   }
 
-  uint64_t duration_ps = last_op_timestamp_ps > first_op_timestamp_ps
-                             ? last_op_timestamp_ps - first_op_timestamp_ps
-                             : 0;
+  uint64_t duration_ps =
+      SubtractOrZero(last_op_timestamp_ps, first_op_timestamp_ps);
   FlatOpMetricsDb tc_db = builder.Finalize(duration_ps);
   for (auto& op_instance : *sparse_core_metrics_db.mutable_op_instances()) {
     tc_db.add_op_instances()->Swap(&op_instance);
@@ -319,17 +318,12 @@ struct HLOTracker {
   uint64_t duration = 0;
   double vdd_energy_j = 0.0;
   uint64_t program_id = 0;
-  uint64_t group_id = 0;
-  bool is_eager;
+  std::optional<int64_t> group_id;
+  bool is_eager = false;
   const HloInstructionWrapper* hlo_instruction = nullptr;
   std::string hlo_op_name;
 
-  void Reset() {
-    duration = program_id = group_id = 0;
-    vdd_energy_j = 0.0;
-    hlo_op_name.clear();
-    hlo_instruction = nullptr;
-  }
+  void Reset() { *this = HLOTracker{}; }
 };
 
 void AggregateHloFunc(HLOTracker& current,
@@ -384,6 +378,7 @@ FlatOpMetricsDb ConvertDeviceTraceXPlaneToFlatOpMetricsDb(
             hlo_module_map, stats.program_id, stats.hlo_op_names.back());
         if (hlo_instruction != nullptr) {
           if (stats.hlo_op_names.back() != current.hlo_op_name ||
+              !stats.group_id.has_value() ||
               stats.group_id != current.group_id) {
             AggregateHloFunc(current, builder);
           }
@@ -398,9 +393,7 @@ FlatOpMetricsDb ConvertDeviceTraceXPlaneToFlatOpMetricsDb(
               });
           current.is_eager = stats.is_eager;
           current.program_id = *stats.program_id;
-          if (stats.group_id.has_value()) {
-            current.group_id = *stats.group_id;
-          }
+          current.group_id = stats.group_id;
         }
       } else if (stats.IsTfOp()) {
         AggregateHloFunc(current, builder);

@@ -17,6 +17,7 @@ limitations under the License.
 
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -24,8 +25,10 @@ limitations under the License.
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 #include "absl/container/flat_hash_map.h"
+#include "xla/service/hlo.pb.h"
 #include "xla/tsl/profiler/utils/xplane_builder.h"
 #include "xla/tsl/profiler/utils/xplane_schema.h"
+#include "xla/xla_data.pb.h"
 #include "tsl/profiler/protobuf/xplane.pb.h"
 #include "xprof/convert/xplane_to_op_metrics_db.h"
 #include "plugin/xprof/protobuf/flat_op_metrics.pb.h"
@@ -654,6 +657,182 @@ TEST_F(XPlaneToFlatOpMetricsDbTest, GpuEquivalenceTest) {
   EXPECT_EQ(legacy_db.metrics_db_size(), new_db.op_instances_size());
   EXPECT_EQ(legacy_db.total_op_time_ps(), new_db.total_op_time_ps());
   EXPECT_EQ(legacy_db.total_time_ps(), new_db.total_time_ps());
+}
+
+TEST_F(XPlaneToFlatOpMetricsDbTest,
+       OverlappingChildrenDoNotUnderflowSparseCoreSelfTime) {
+  XLineBuilder module_line = plane_builder_->GetOrCreateLine(1);
+  module_line.SetName(tsl::profiler::kSparseCoreModuleLineName);
+  XLineBuilder op_line = plane_builder_->GetOrCreateLine(2);
+  op_line.SetName(tsl::profiler::kSparseCoreOpLineName);
+
+  AddModuleEvent(module_line, "Module1", 1000, 500, 0, 123);
+  AddHloOpEvent(op_line, "sc_parent", 1000, 100, 1, 1);
+  AddHloOpEvent(op_line, "sc_child_a", 1000, 80, 1, 2);
+  AddHloOpEvent(op_line, "sc_child_b", 1020, 80, 1, 3);
+
+  absl::flat_hash_map<std::pair<uint64_t, uint64_t>, FlatOpMetricsDb>
+      sparse_core_metrics_map;
+  ConvertSparseCoreDeviceTraceXPlaneToFlatOpMetricsDb(*xplane_,
+                                                      sparse_core_metrics_map);
+  ASSERT_THAT(sparse_core_metrics_map, SizeIs(1));
+  const FlatOpMetricsDb& db = sparse_core_metrics_map.begin()->second;
+  bool found_parent = false;
+  for (const FlatOpMetrics& op : db.op_instances()) {
+    if (op.hlo_name() == "sc_parent") {
+      found_parent = true;
+      EXPECT_EQ(op.self_time_ps(), 0);
+      EXPECT_EQ(op.time_ps(), 100000);
+    }
+  }
+  EXPECT_TRUE(found_parent);
+}
+
+TEST_F(XPlaneToFlatOpMetricsDbTest,
+       OverlappingChildrenDoNotUnderflowTensorCoreSelfTime) {
+  XLineBuilder op_line = plane_builder_->GetOrCreateLine(1);
+  op_line.SetName(tsl::profiler::kXlaOpLineName);
+
+  AddHloOpEvent(op_line, "tc_parent", 1000, 100, 1, 1);
+  AddHloOpEvent(op_line, "tc_child_a", 1000, 80, 1, 2);
+  AddHloOpEvent(op_line, "tc_child_b", 1020, 80, 1, 3);
+
+  absl::flat_hash_map<std::pair<uint64_t, uint64_t>, FlatOpMetricsDb>
+      sparse_core_metrics_map;
+  FlatOpMetricsDb db = ConvertTensorCoreDeviceTraceXPlaneToFlatOpMetricsDb(
+      *xplane_, sparse_core_metrics_map);
+  bool found_parent = false;
+  for (const FlatOpMetrics& op : db.op_instances()) {
+    if (op.hlo_name() == "tc_parent") {
+      found_parent = true;
+      EXPECT_EQ(op.self_time_ps(), 0);
+      EXPECT_EQ(op.time_ps(), 100000);
+    }
+  }
+  EXPECT_TRUE(found_parent);
+}
+
+TEST_F(XPlaneToFlatOpMetricsDbTest,
+       GpuGroupIdZeroCoalescesAndStaysSeparateFromUngrouped) {
+  xla::HloProto hlo_proto;
+  auto* mod = hlo_proto.mutable_hlo_module();
+  mod->set_name("TestModule");
+  mod->set_entry_computation_name("entry");
+  mod->set_entry_computation_id(1);
+  auto* ps = mod->mutable_host_program_shape();
+  auto* p_shape = ps->add_parameters();
+  p_shape->set_element_type(xla::F32);
+  ps->add_parameter_names("p0");
+  ps->mutable_result()->set_element_type(xla::F32);
+  auto* comp = mod->add_computations();
+  *comp->mutable_program_shape() = *ps;
+  comp->set_name("entry");
+  comp->set_id(1);
+  comp->set_root_id(2);
+  auto* p0 = comp->add_instructions();
+  p0->set_name("p0");
+  p0->set_opcode("parameter");
+  p0->set_id(1);
+  p0->set_parameter_number(0);
+  p0->mutable_shape()->set_element_type(xla::F32);
+  auto* instr = comp->add_instructions();
+  instr->set_name("add.1");
+  instr->set_opcode("add");
+  instr->set_id(2);
+  instr->add_operand_ids(1);
+  instr->add_operand_ids(1);
+  instr->mutable_shape()->set_element_type(xla::F32);
+  HloModuleMap hlo_module_map;
+  AddHloProto(hlo_module_map, /*program_id=*/1, hlo_proto);
+
+  auto add_gpu_event = [](XPlaneBuilder& builder, XLineBuilder& stream,
+                          int64_t start_ns, int64_t duration_ns,
+                          std::optional<int64_t> group_id) {
+    XEventBuilder ev =
+        stream.AddEvent(*builder.GetOrCreateEventMetadata("add.1"));
+    ev.SetTimestampNs(start_ns);
+    ev.SetDurationNs(duration_ns);
+    ev.AddStatValue(
+        *builder.GetOrCreateStatMetadata(GetStatTypeStr(StatType::kHloOp)),
+        "add.1");
+    ev.AddStatValue(
+        *builder.GetOrCreateStatMetadata(GetStatTypeStr(StatType::kProgramId)),
+        uint64_t{1});
+    if (group_id.has_value()) {
+      ev.AddStatValue(
+          *builder.GetOrCreateStatMetadata(GetStatTypeStr(StatType::kGroupId)),
+          *group_id);
+    }
+  };
+
+  // Case 1: Two consecutive ungrouped events stay separate (2 occurrences).
+  {
+    XPlane plane;
+    XPlaneBuilder builder(&plane);
+    builder.SetName("/device:GPU:0");
+    XLineBuilder stream = builder.GetOrCreateLine(1);
+    stream.SetName("Stream #1");
+    add_gpu_event(builder, stream, 100, 10, std::nullopt);
+    add_gpu_event(builder, stream, 110, 15, std::nullopt);
+
+    FlatOpMetricsDb db =
+        ConvertDeviceTraceXPlaneToFlatOpMetricsDb(plane, hlo_module_map);
+    bool found_op = false;
+    for (const FlatOpMetrics& op : db.op_instances()) {
+      if (op.hlo_name() == "add.1") {
+        found_op = true;
+        EXPECT_EQ(op.occurrences(), 2);
+        EXPECT_EQ(op.time_ps(), 25000);
+      }
+    }
+    EXPECT_TRUE(found_op);
+  }
+
+  // Case 2: An ungrouped event followed by group_id=0 stays separate (2).
+  {
+    XPlane plane;
+    XPlaneBuilder builder(&plane);
+    builder.SetName("/device:GPU:0");
+    XLineBuilder stream = builder.GetOrCreateLine(1);
+    stream.SetName("Stream #1");
+    add_gpu_event(builder, stream, 100, 10, std::nullopt);
+    add_gpu_event(builder, stream, 110, 20, /*group_id=*/0);
+
+    FlatOpMetricsDb db =
+        ConvertDeviceTraceXPlaneToFlatOpMetricsDb(plane, hlo_module_map);
+    bool found_op = false;
+    for (const FlatOpMetrics& op : db.op_instances()) {
+      if (op.hlo_name() == "add.1") {
+        found_op = true;
+        EXPECT_EQ(op.occurrences(), 2);
+        EXPECT_EQ(op.time_ps(), 30000);
+      }
+    }
+    EXPECT_TRUE(found_op);
+  }
+
+  // Case 3: Two consecutive group_id=0 events coalesce into 1 occurrence.
+  {
+    XPlane plane;
+    XPlaneBuilder builder(&plane);
+    builder.SetName("/device:GPU:0");
+    XLineBuilder stream = builder.GetOrCreateLine(1);
+    stream.SetName("Stream #1");
+    add_gpu_event(builder, stream, 100, 10, /*group_id=*/0);
+    add_gpu_event(builder, stream, 110, 20, /*group_id=*/0);
+
+    FlatOpMetricsDb db =
+        ConvertDeviceTraceXPlaneToFlatOpMetricsDb(plane, hlo_module_map);
+    bool found_op = false;
+    for (const FlatOpMetrics& op : db.op_instances()) {
+      if (op.hlo_name() == "add.1") {
+        found_op = true;
+        EXPECT_EQ(op.occurrences(), 1);
+        EXPECT_EQ(op.time_ps(), 30000);
+      }
+    }
+    EXPECT_TRUE(found_op);
+  }
 }
 
 }  // namespace

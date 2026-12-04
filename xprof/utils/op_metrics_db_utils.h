@@ -127,6 +127,13 @@ OpMetrics FromXEvent(const tsl::profiler::XEventVisitor& xevent);
 XEventsOpMetricsDbBuilder::OpKey GetOpKeyFromXEvent(
     const tsl::profiler::XEventVisitor& event);
 
+// Returns `minuend - subtrahend`, or 0 if `subtrahend >= minuend`, to avoid
+// unsigned underflow (for example, when overlapping child durations exceed a
+// parent's duration or when no events were observed).
+inline uint64_t SubtractOrZero(uint64_t minuend, uint64_t subtrahend) {
+  return minuend > subtrahend ? minuend - subtrahend : 0;
+}
+
 // Sets the total time for OpMetricsDb, ensuring idle time is not negative.
 inline void SetTotalTimePs(OpMetricsDb& db, uint64_t total_time_ps) {
   db.set_total_time_ps(std::max(db.total_op_time_ps(), total_time_ps));

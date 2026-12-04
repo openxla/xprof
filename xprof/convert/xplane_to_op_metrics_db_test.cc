@@ -31,7 +31,6 @@ limitations under the License.
 #include "absl/types/span.h"
 #include "xla/hlo/ir/hlo_module.h"
 #include "xla/hlo/parser/hlo_parser.h"
-#include "xla/tsl/platform/types.h"
 #include "xla/tsl/profiler/utils/math_utils.h"
 #include "xla/tsl/profiler/utils/xplane_builder.h"
 #include "xla/tsl/profiler/utils/xplane_schema.h"
@@ -863,6 +862,245 @@ TEST(ConvertXPlaneToOpMetricsDb, DeviceOpMetricsDbWithPerformanceInfo) {
 
   OpMetrics idle = op_metrics.metrics_db().at(1);
   EXPECT_EQ(idle.name(), "IDLE");
+}
+
+TEST(ConvertXPlaneToOpMetricsDb,
+     EmptyTensorCorePlaneDoesNotUnderflowTotalTime) {
+  XPlane xplane;
+  absl::flat_hash_map<std::pair<uint64_t, uint64_t>, OpMetricsDb>
+      sparse_core_metrics_map;
+  OpMetricsDb op_metrics = ConvertTensorCoreDeviceTraceXPlaneToOpMetricsDb(
+      xplane, sparse_core_metrics_map);
+  EXPECT_EQ(op_metrics.total_time_ps(), 0);
+}
+
+TEST(ConvertXPlaneToOpMetricsDb,
+     OverlappingChildrenDoNotUnderflowTensorCoreSelfTime) {
+  XPlane xplane;
+  XPlaneBuilder plane(&xplane);
+  XLineBuilder line = plane.GetOrCreateLine(0);
+  line.SetName(tsl::profiler::kXlaOpLineName);
+  auto* program_id_meta = plane.GetOrCreateStatMetadata(
+      tsl::profiler::GetStatTypeStr(StatType::kProgramId));
+  auto* symbol_id_meta = plane.GetOrCreateStatMetadata(
+      tsl::profiler::GetStatTypeStr(StatType::kSymbolId));
+  auto add_op_event = [&](absl::string_view name, int64_t offset_ps,
+                          int64_t duration_ps, uint64_t symbol_id) {
+    XEventMetadata* meta = plane.GetOrCreateEventMetadata(name);
+    auto* prog_stat = meta->add_stats();
+    prog_stat->set_metadata_id(program_id_meta->id());
+    prog_stat->set_uint64_value(1);
+    auto* sym_stat = meta->add_stats();
+    sym_stat->set_metadata_id(symbol_id_meta->id());
+    sym_stat->set_uint64_value(symbol_id);
+    XEventBuilder event = line.AddEvent(*meta);
+    event.SetOffsetPs(offset_ps);
+    event.SetDurationPs(duration_ps);
+  };
+  add_op_event("parent", /*offset_ps=*/0, /*duration_ps=*/100, /*symbol_id=*/1);
+  add_op_event("child_a", /*offset_ps=*/0, /*duration_ps=*/80, /*symbol_id=*/2);
+  add_op_event("child_b", /*offset_ps=*/20, /*duration_ps=*/80,
+               /*symbol_id=*/3);
+  absl::flat_hash_map<std::pair<uint64_t, uint64_t>, OpMetricsDb>
+      sparse_core_metrics_map;
+  OpMetricsDb db = ConvertTensorCoreDeviceTraceXPlaneToOpMetricsDb(
+      xplane, sparse_core_metrics_map);
+  bool found_parent = false;
+  for (const OpMetrics& op : db.metrics_db()) {
+    if (op.name() == "parent") {
+      found_parent = true;
+      EXPECT_EQ(op.self_time_ps(), 0);
+      EXPECT_EQ(op.time_ps(), 100);
+    }
+  }
+  EXPECT_TRUE(found_parent);
+}
+
+TEST(ConvertXPlaneToOpMetricsDb,
+     OverlappingChildrenDoNotUnderflowSparseCoreSelfTime) {
+  XSpace xspace;
+  XPlane* xplane = xspace.add_planes();
+  XPlaneBuilder device_plane(xplane);
+  XLineBuilder module_line = device_plane.GetOrCreateLine(0);
+  module_line.SetName(tsl::profiler::kSparseCoreModuleLineName);
+  XLineBuilder op_line = device_plane.GetOrCreateLine(1);
+  op_line.SetName(tsl::profiler::kSparseCoreOpLineName);
+
+  XEventBuilder module_event = AddXlaTpuEvent(
+      TpuEvent{
+          .type = TpuEvent::EventType::kModule,
+          .name = "Main",
+          .start_timestamp_ns = 1000,
+          .duration_ns = 500,
+          .occurrences = 1,
+          .self_duration = 500,
+          .module_id = 1,
+          .program_id = 1,
+          .symbol_id = 10,
+      },
+      absl::Span<const std::pair<absl::string_view, uint64_t>>(), &device_plane,
+      &module_line);
+  module_event.AddStatValue(*device_plane.GetOrCreateStatMetadata(
+                                GetStatTypeStr(StatType::kDeviceOffsetPs)),
+                            int64_t{1000000});
+  module_event.AddStatValue(*device_plane.GetOrCreateStatMetadata(
+                                GetStatTypeStr(StatType::kDeviceDurationPs)),
+                            int64_t{500000});
+  module_event.AddStatValue(*device_plane.GetOrCreateStatMetadata(
+                                GetStatTypeStr(StatType::kOffloadCoreId)),
+                            0);
+  module_event.AddStatValue(*device_plane.GetOrCreateStatMetadata(
+                                GetStatTypeStr(StatType::kTcOffloadStartId)),
+                            123);
+
+  auto add_sc_op = [&](absl::string_view name, int64_t start_ns,
+                       int64_t duration_ns, int64_t symbol_id) {
+    XEventBuilder ev = AddXlaTpuEvent(
+        TpuEvent{
+            .type = TpuEvent::EventType::kHloOp,
+            .name = name,
+            .category = "XlaFusionOp",
+            .start_timestamp_ns = start_ns,
+            .duration_ns = duration_ns,
+            .occurrences = 1,
+            .self_duration = duration_ns,
+            .module_id = 1,
+            .program_id = 1,
+            .symbol_id = symbol_id,
+        },
+        absl::Span<const std::pair<absl::string_view, int64_t>>(),
+        &device_plane, &op_line);
+    ev.AddStatValue(*device_plane.GetOrCreateStatMetadata(
+                        GetStatTypeStr(StatType::kDeviceOffsetPs)),
+                    start_ns * 1000);
+    ev.AddStatValue(*device_plane.GetOrCreateStatMetadata(
+                        GetStatTypeStr(StatType::kDeviceDurationPs)),
+                    duration_ns * 1000);
+  };
+  add_sc_op("sc_parent", /*start_ns=*/1000, /*duration_ns=*/100,
+            /*symbol_id=*/1);
+  add_sc_op("sc_child_a", /*start_ns=*/1000, /*duration_ns=*/80,
+            /*symbol_id=*/2);
+  add_sc_op("sc_child_b", /*start_ns=*/1020, /*duration_ns=*/80,
+            /*symbol_id=*/3);
+
+  absl::flat_hash_map<std::pair<uint64_t, uint64_t>, OpMetricsDb>
+      sparse_core_metrics_map;
+  ConvertSparseCoreDeviceTraceXPlaneToOpMetricsDb(*xplane,
+                                                  sparse_core_metrics_map);
+  ASSERT_EQ(sparse_core_metrics_map.size(), 1);
+  const OpMetricsDb& db = sparse_core_metrics_map.begin()->second;
+  bool found_parent = false;
+  for (const OpMetrics& op : db.metrics_db()) {
+    if (op.name() == "sc_parent") {
+      found_parent = true;
+      EXPECT_EQ(op.self_time_ps(), 0);
+      EXPECT_EQ(op.time_ps(), 100000);
+    }
+  }
+  EXPECT_TRUE(found_parent);
+}
+
+TEST(ConvertXPlaneToOpMetricsDb,
+     GpuGroupIdZeroCoalescesAndStaysSeparateFromUngrouped) {
+  std::string hlo_string = R"(
+    HloModule TestModule
+
+    ENTRY test {
+      p0 = f32[100,100]{1,0} parameter(0)
+      ROOT custom-call.1 = (f32[100,100]{1,0}) custom-call(p0),
+      custom_call_target="triton_kernel_call_ffi"
+    }
+  )";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<xla::HloModule> hlo_module,
+                       xla::ParseAndReturnUnverifiedModule(hlo_string));
+  HloModuleMap hlo_module_map;
+  hlo_module_map.try_emplace(
+      /*program_id=*/1,
+      HloModuleWrapper(std::move(hlo_module),
+                       tensorflow::profiler::CreateXprofGpuCostAnalysis()));
+
+  // Ungrouped events must flush individually so each preserves its own flops
+  // (100 + 200 + 500 + 700 = 1500) while staying separate from group_id=0.
+  {
+    XSpace xspace;
+    XPlane* xplane =
+        tsl::profiler::GetOrCreateGpuXPlane(&xspace, /*device_ordinal=*/0);
+    XPlaneBuilder device_plane(xplane);
+    XLineBuilder stream1 = device_plane.GetOrCreateLine(/*line_id=*/10);
+
+    tsl::profiler::CreateXEvent(&device_plane, &stream1, "custom-call.1",
+                                /*offset_ps=*/100, /*duration_ps=*/10,
+                                {{StatType::kHloOp, "xla::op::custom-call.1"},
+                                 {StatType::kProgramId, 1},
+                                 {StatType::kFlops, int64_t{100}}});
+    tsl::profiler::CreateXEvent(&device_plane, &stream1, "custom-call.1",
+                                /*offset_ps=*/110, /*duration_ps=*/15,
+                                {{StatType::kHloOp, "xla::op::custom-call.1"},
+                                 {StatType::kProgramId, 1},
+                                 {StatType::kFlops, int64_t{200}}});
+    tsl::profiler::CreateXEvent(&device_plane, &stream1, "custom-call.1",
+                                /*offset_ps=*/125, /*duration_ps=*/20,
+                                {{StatType::kHloOp, "xla::op::custom-call.1"},
+                                 {StatType::kProgramId, 1},
+                                 {StatType::kGroupId, int64_t{0}},
+                                 {StatType::kFlops, int64_t{500}}});
+    tsl::profiler::CreateXEvent(&device_plane, &stream1, "custom-call.1",
+                                /*offset_ps=*/145, /*duration_ps=*/25,
+                                {{StatType::kHloOp, "xla::op::custom-call.1"},
+                                 {StatType::kProgramId, 1},
+                                 {StatType::kFlops, int64_t{700}}});
+
+    OpMetricsDb db =
+        ConvertDeviceTraceXPlaneToOpMetricsDb(*xplane, hlo_module_map);
+    bool found_op = false;
+    for (const OpMetrics& op : db.metrics_db()) {
+      if (op.name() == "custom-call.1") {
+        found_op = true;
+        EXPECT_EQ(op.occurrences(), 4);
+        EXPECT_EQ(op.time_ps(), 70);
+        EXPECT_EQ(op.flops(), 1500);
+      }
+    }
+    EXPECT_TRUE(found_op);
+  }
+
+  // Consecutive group_id=0 events coalesce into a single EnterOp batch.
+  {
+    XSpace xspace;
+    XPlane* xplane =
+        tsl::profiler::GetOrCreateGpuXPlane(&xspace, /*device_ordinal=*/0);
+    XPlaneBuilder device_plane(xplane);
+    XLineBuilder stream1 = device_plane.GetOrCreateLine(/*line_id=*/10);
+
+    tsl::profiler::CreateXEvent(&device_plane, &stream1, "custom-call.1",
+                                /*offset_ps=*/100, /*duration_ps=*/10,
+                                {{StatType::kHloOp, "xla::op::custom-call.1"},
+                                 {StatType::kProgramId, 1},
+                                 {StatType::kGroupId, int64_t{0}},
+                                 {StatType::kFlops, int64_t{100}}});
+    tsl::profiler::CreateXEvent(&device_plane, &stream1, "custom-call.1",
+                                /*offset_ps=*/110, /*duration_ps=*/15,
+                                {{StatType::kHloOp, "xla::op::custom-call.1"},
+                                 {StatType::kProgramId, 1},
+                                 {StatType::kGroupId, int64_t{0}},
+                                 {StatType::kFlops, int64_t{200}}});
+
+    OpMetricsDb db =
+        ConvertDeviceTraceXPlaneToOpMetricsDb(*xplane, hlo_module_map);
+    bool found_op = false;
+    for (const OpMetrics& op : db.metrics_db()) {
+      if (op.name() == "custom-call.1") {
+        found_op = true;
+        EXPECT_EQ(op.occurrences(), 2);
+        EXPECT_EQ(op.time_ps(), 25);
+        // Merged ops assume identical per-occurrence FLOPs, so the converter
+        // multiplies the last event's FLOPs (200) by 2 occurrences (not 300).
+        EXPECT_EQ(op.flops(), 400);
+      }
+    }
+    EXPECT_TRUE(found_op);
+  }
 }
 
 }  // namespace

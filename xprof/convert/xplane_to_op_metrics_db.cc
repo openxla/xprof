@@ -60,22 +60,15 @@ struct HLOTracker {
   uint64_t duration = 0;
   double vdd_energy_j = 0.0;
   uint64_t program_id = 0;
-  uint64_t group_id = 0;
-  bool is_eager;
+  std::optional<int64_t> group_id;
+  bool is_eager = false;
   const HloInstructionWrapper* hlo_instruction = nullptr;
   std::string hlo_op_name;
   uint64_t flops = 0;
   uint64_t bytes_accessed = 0;
   uint64_t occurrences = 0;
 
-  void Reset() {
-    duration = program_id = group_id = 0;
-    vdd_energy_j = 0.0;
-    hlo_op_name.clear();
-    hlo_instruction = nullptr;
-    flops = bytes_accessed = 0;
-    occurrences = 0;
-  }
+  void Reset() { *this = HLOTracker{}; }
 };
 
 // Type of a TensorFlow Op activity, which is either beginning or ending an Op.
@@ -311,8 +304,8 @@ OpMetricsDb ConvertTensorCoreDeviceTraceXPlaneToOpMetricsDb(
       [&](const ParentReference& parent) {
         OpMetrics op_metrics = FromXEvent(parent.event);
         op_metrics.set_time_ps(parent.device_timespan.duration_ps());
-        op_metrics.set_self_time_ps(op_metrics.time_ps() -
-                                    parent.children_duration_ps);
+        op_metrics.set_self_time_ps(
+            SubtractOrZero(op_metrics.time_ps(), parent.children_duration_ps));
         std::optional<tsl::profiler::XStatVisitor> time_scale_multiplier_stat =
             parent.event.GetStat(StatType::kTimeScaleMultiplier);
         double factor = time_scale_multiplier_stat.has_value()
@@ -366,7 +359,8 @@ OpMetricsDb ConvertTensorCoreDeviceTraceXPlaneToOpMetricsDb(
     event_stack.Flush();
   });
 
-  return builder.Finalize(last_op_timestamp_ps - first_op_timestamp_ps);
+  return builder.Finalize(
+      SubtractOrZero(last_op_timestamp_ps, first_op_timestamp_ps));
 }
 
 void ConvertSparseCoreDeviceTraceXPlaneToOpMetricsDb(
@@ -391,8 +385,8 @@ void ConvertSparseCoreDeviceTraceXPlaneToOpMetricsDb(
               [builder = builder](const ParentReference& parent) {
                 OpMetrics op_metrics = FromXEvent(parent.event);
                 op_metrics.set_time_ps(parent.device_timespan.duration_ps());
-                op_metrics.set_self_time_ps(op_metrics.time_ps() -
-                                            parent.children_duration_ps);
+                op_metrics.set_self_time_ps(SubtractOrZero(
+                    op_metrics.time_ps(), parent.children_duration_ps));
                 op_metrics.set_core_type(OpMetrics_TpuCoreType_SPARSE_CORE);
                 XEventsOpMetricsDbBuilder::OpKey key =
                     GetOpKeyFromXEvent(parent.event);
@@ -534,6 +528,7 @@ OpMetricsDb ConvertDeviceTraceXPlaneToOpMetricsDb(
             hlo_module_map, stats.program_id, stats.hlo_op_names.back());
         if (hlo_instruction != nullptr) {
           if (stats.hlo_op_names.back() != current.hlo_op_name ||
+              !stats.group_id.has_value() ||
               stats.group_id != current.group_id) {
             AggregateHloFunc(current, device_op_metrics_db_builder);
           }
@@ -541,9 +536,7 @@ OpMetricsDb ConvertDeviceTraceXPlaneToOpMetricsDb(
             current.hlo_instruction = hlo_instruction;
             current.hlo_op_name = stats.hlo_op_names.back();
             current.program_id = *stats.program_id;
-            if (stats.group_id.has_value()) {
-              current.group_id = *stats.group_id;
-            }
+            current.group_id = stats.group_id;
             current.is_eager = stats.is_eager;
           }
           current.occurrences++;

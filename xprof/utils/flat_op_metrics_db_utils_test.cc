@@ -989,6 +989,82 @@ TEST(FinalizeSortedTest, HandlesOrphanNodes) {
   EXPECT_EQ(db.total_op_time_ps(), 500);
 }
 
+TEST_F(XEventsFlatOpMetricsDbBuilderTest,
+       FinalizeSortedPreservesOpsWithoutExplicitOpId) {
+  XPlane plane = CreateTestXPlane();
+  XPlaneBuilder plane_builder(&plane);
+  XLineBuilder line_builder = plane_builder.GetOrCreateLine(0);
+
+  CreateXEvent(plane_builder, line_builder, "op1", 1000, 500, 1, 1);
+  CreateXEvent(plane_builder, line_builder, "op2", 2000, 300, 1, 2);
+
+  XPlaneVisitor plane_visitor(&plane, {}, {tsl::profiler::FindStatType});
+  XEventVisitor ev1(&plane_visitor, &plane.lines(0), &plane.lines(0).events(0));
+  XEventVisitor ev2(&plane_visitor, &plane.lines(0), &plane.lines(0).events(1));
+
+  builder_->AddOpMetric(ev1);
+  builder_->AddOpMetric(ev2);
+  FlatOpMetricsDb db = builder_->FinalizeSorted();
+
+  ASSERT_EQ(db.op_instances_size(), 2);
+  std::string names[] = {db.op_instances(0).hlo_name(),
+                         db.op_instances(1).hlo_name()};
+  EXPECT_TRUE((names[0] == "op1" && names[1] == "op2") ||
+              (names[0] == "op2" && names[1] == "op1"));
+  EXPECT_EQ(db.total_op_time_ps(), 800);
+}
+
+TEST_F(XEventsFlatOpMetricsDbBuilderTest,
+       FinalizeSortedPreservesDuplicateNamesWithoutOpId) {
+  FlatOpMetrics first;
+  first.set_hlo_name("dup_op");
+  first.set_self_time_ps(500);
+  first.set_time_ps(500);
+  first.set_normalized_time_ps(1000);
+  FlatOpMetrics second;
+  second.set_hlo_name("dup_op");
+  second.set_self_time_ps(300);
+  second.set_time_ps(300);
+  second.set_normalized_time_ps(600);
+
+  builder_->AddOpMetric(first, {/*program_id=*/1, /*symbol_id=*/1});
+  builder_->AddOpMetric(second, {/*program_id=*/1, /*symbol_id=*/2});
+  FlatOpMetricsDb db = builder_->FinalizeSorted();
+
+  ASSERT_EQ(db.op_instances_size(), 2);
+  EXPECT_EQ(db.op_instances(0).hlo_name(), "dup_op");
+  EXPECT_EQ(db.op_instances(1).hlo_name(), "dup_op");
+  EXPECT_EQ(db.total_op_time_ps(), 800);
+  EXPECT_EQ(db.normalized_total_op_time_ps(), 1600);
+}
+
+TEST_F(XEventsFlatOpMetricsDbBuilderTest,
+       AddOpMetricFromXEventSkipsMissingKeysAndRootSymbol) {
+  XPlane plane = CreateTestXPlane();
+  XPlaneBuilder plane_builder(&plane);
+  XLineBuilder line_builder = plane_builder.GetOrCreateLine(0);
+
+  // Event with neither program_id nor symbol_id.
+  XEventMetadata* no_key_meta =
+      plane_builder.GetOrCreateEventMetadata("no_key");
+  XEventBuilder ev_no_key = line_builder.AddEvent(*no_key_meta);
+  ev_no_key.SetOffsetPs(100);
+  ev_no_key.SetDurationPs(50);
+
+  // Event with kRootSymbolId (0).
+  CreateXEvent(plane_builder, line_builder, "root_op", 200, 50,
+               /*program_id=*/1, /*symbol_id=*/0);
+
+  XPlaneVisitor plane_visitor(&plane, {}, {tsl::profiler::FindStatType});
+  XEventVisitor v0(&plane_visitor, &plane.lines(0), &plane.lines(0).events(0));
+  XEventVisitor v1(&plane_visitor, &plane.lines(0), &plane.lines(0).events(1));
+
+  builder_->AddOpMetric(v0);
+  builder_->AddOpMetric(v1);
+  FlatOpMetricsDb db = builder_->Finalize();
+  EXPECT_EQ(db.op_instances_size(), 0);
+}
+
 TEST(FlatOpMetricsDbTest, IdleTimeRatio) {
   constexpr double kMaxError = 1E-10;
 
@@ -1037,6 +1113,36 @@ TEST(FlatOpMetricsDbUtilsTest, IsIdleOp) {
   non_idle.set_category("dense");
   non_idle.set_hlo_name("op_a");
   EXPECT_FALSE(IsIdleOp(non_idle));
+}
+
+TEST_F(XEventsFlatOpMetricsDbBuilderTest,
+       FinalizeSortedHandlesCollidingParentOpIdWithoutDuplicateChildren) {
+  FlatOpMetrics parent_a;
+  parent_a.set_op_id(42);
+  parent_a.set_hlo_name("dup_parent_a");
+  parent_a.set_self_time_ps(100);
+  parent_a.set_occurrences(1);
+
+  FlatOpMetrics parent_b;
+  parent_b.set_op_id(42);
+  parent_b.set_hlo_name("dup_parent_b");
+  parent_b.set_self_time_ps(200);
+  parent_b.set_occurrences(1);
+
+  FlatOpMetrics child;
+  child.set_op_id(99);
+  child.set_parent_op_id(42);
+  child.set_hlo_name("child_of_42");
+  child.set_self_time_ps(50);
+  child.set_occurrences(1);
+
+  builder_->AddOpMetric(parent_a, {1, 1});
+  builder_->AddOpMetric(parent_b, {2, 1});
+  builder_->AddOpMetric(child, {1, 2});
+
+  FlatOpMetricsDb db = builder_->FinalizeSorted();
+  ASSERT_EQ(db.op_instances_size(), 3);
+  EXPECT_EQ(db.total_op_time_ps(), 350);
 }
 
 }  // namespace

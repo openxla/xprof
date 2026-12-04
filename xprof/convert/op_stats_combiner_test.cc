@@ -359,6 +359,145 @@ TEST(PerformanceCounterResultTest, ParsesBytesWrittenWithOldSchema) {
       0.0);
 }
 
+TEST(CombineAllOpStatsTest, CombinePowerMetricsZeroHostnamesDoesNotProduceNaN) {
+  OpStats dst_op_stats, src_op_stats_1, src_op_stats_2;
+  auto* m1 = src_op_stats_1.mutable_run_environment()
+                 ->mutable_power_metrics()
+                 ->add_power_component_metrics();
+  m1->set_component_name("HBM");
+  m1->set_max_power(100);
+  m1->set_avg_power(50);
+  auto* m2 = src_op_stats_2.mutable_run_environment()
+                 ->mutable_power_metrics()
+                 ->add_power_component_metrics();
+  m2->set_component_name("HBM");
+  m2->set_max_power(120);
+  m2->set_avg_power(60);
+
+  StepDatabaseResult dummy_step_db_result;
+  absl::flat_hash_map<uint32_t, const StepDatabaseResult*> result = {
+      {0, &dummy_step_db_result}, {1, &dummy_step_db_result}};
+  CombineAllOpStats({OpStatsInfo(&src_op_stats_1, TPU, 0),
+                     OpStatsInfo(&src_op_stats_2, TPU, 1)},
+                    StepIntersection(1, result), &dst_op_stats);
+  const auto& pm = dst_op_stats.run_environment().power_metrics();
+  ASSERT_EQ(pm.power_component_metrics_size(), 1);
+  EXPECT_EQ(pm.power_component_metrics(0).max_power(), 120);
+  EXPECT_DOUBLE_EQ(pm.power_component_metrics(0).avg_power(), 55.0);
+}
+
+TEST(CombineAllOpStatsTest, CombinePowerMetricsThreeZeroAndMixedHostnames) {
+  auto make_stats = [](const std::vector<std::string>& hosts, double max_p,
+                       double avg_p) {
+    OpStats stats;
+    for (const std::string& h : hosts) {
+      stats.mutable_run_environment()->mutable_hostnames()->insert({h, true});
+    }
+    auto* m = stats.mutable_run_environment()
+                  ->mutable_power_metrics()
+                  ->add_power_component_metrics();
+    m->set_component_name("HBM");
+    m->set_max_power(max_p);
+    m->set_avg_power(avg_p);
+    return stats;
+  };
+
+  // Three hosts with empty hostnames average equally: (30 + 60 + 90) / 3 = 60.
+  {
+    OpStats s1 = make_stats({}, 100, 30);
+    OpStats s2 = make_stats({}, 110, 60);
+    OpStats s3 = make_stats({}, 120, 90);
+    OpStats dst;
+    StepDatabaseResult dummy_step_db;
+    absl::flat_hash_map<uint32_t, const StepDatabaseResult*> result = {
+        {0, &dummy_step_db}, {1, &dummy_step_db}, {2, &dummy_step_db}};
+    CombineAllOpStats({OpStatsInfo(&s1, TPU, 0), OpStatsInfo(&s2, TPU, 1),
+                       OpStatsInfo(&s3, TPU, 2)},
+                      StepIntersection(1, result), &dst);
+    const auto& pm = dst.run_environment().power_metrics();
+    ASSERT_EQ(pm.power_component_metrics_size(), 1);
+    EXPECT_DOUBLE_EQ(pm.power_component_metrics(0).max_power(), 120.0);
+    EXPECT_DOUBLE_EQ(pm.power_component_metrics(0).avg_power(), 60.0);
+  }
+
+  // Mixed: 2-host entry (avg 100) + 0-hostname entry (weight 1, avg 40) -> 80,
+  // regardless of input order.
+  {
+    OpStats populated = make_stats({"h1", "h2"}, 150, 100);
+    OpStats empty_hosts = make_stats({}, 90, 40);
+    StepDatabaseResult dummy_step_db;
+    absl::flat_hash_map<uint32_t, const StepDatabaseResult*> result = {
+        {0, &dummy_step_db}, {1, &dummy_step_db}};
+    OpStats dst_ab, dst_ba;
+    CombineAllOpStats(
+        {OpStatsInfo(&populated, TPU, 0), OpStatsInfo(&empty_hosts, TPU, 1)},
+        StepIntersection(1, result), &dst_ab);
+    CombineAllOpStats(
+        {OpStatsInfo(&empty_hosts, TPU, 0), OpStatsInfo(&populated, TPU, 1)},
+        StepIntersection(1, result), &dst_ba);
+    EXPECT_DOUBLE_EQ(dst_ab.run_environment()
+                         .power_metrics()
+                         .power_component_metrics(0)
+                         .avg_power(),
+                     80.0);
+    EXPECT_DOUBLE_EQ(dst_ba.run_environment()
+                         .power_metrics()
+                         .power_component_metrics(0)
+                         .avg_power(),
+                     80.0);
+  }
+}
+
+TEST(CombineAllOpStatsTest, CombinePowerMetricsPreservesAuxiliaryFields) {
+  OpStats s1, s2, dst;
+  s1.mutable_run_environment()->mutable_hostnames()->insert({"h1", true});
+  auto* m1 = s1.mutable_run_environment()
+                 ->mutable_power_metrics()
+                 ->add_power_component_metrics();
+  m1->set_component_name("HBM");
+  m1->set_max_power(100.0);
+  m1->set_avg_power(50.0);
+  m1->set_timescale_us(0);
+  m1->set_sample_count(10);
+  m1->set_max_moving_avg_power_100us(95.0);
+  m1->set_max_moving_avg_power_1ms(80.0);
+  m1->set_max_moving_avg_power_10ms(70.0);
+  m1->set_max_moving_avg_power_1s(60.0);
+
+  s2.mutable_run_environment()->mutable_hostnames()->insert({"h2", true});
+  auto* m2 = s2.mutable_run_environment()
+                 ->mutable_power_metrics()
+                 ->add_power_component_metrics();
+  m2->set_component_name("HBM");
+  m2->set_max_power(120.0);
+  m2->set_avg_power(70.0);
+  m2->set_timescale_us(1000);
+  m2->set_sample_count(25);
+  m2->set_max_moving_avg_power_100us(90.0);
+  m2->set_max_moving_avg_power_1ms(85.0);
+  m2->set_max_moving_avg_power_10ms(75.0);
+  m2->set_max_moving_avg_power_1s(55.0);
+
+  StepDatabaseResult dummy_step_db;
+  absl::flat_hash_map<uint32_t, const StepDatabaseResult*> result = {
+      {0, &dummy_step_db}, {1, &dummy_step_db}};
+  CombineAllOpStats({OpStatsInfo(&s1, TPU, 0), OpStatsInfo(&s2, TPU, 1)},
+                    StepIntersection(1, result), &dst);
+
+  const auto& pm = dst.run_environment().power_metrics();
+  ASSERT_EQ(pm.power_component_metrics_size(), 1);
+  const auto& merged = pm.power_component_metrics(0);
+  EXPECT_EQ(merged.component_name(), "HBM");
+  EXPECT_DOUBLE_EQ(merged.max_power(), 120.0);
+  EXPECT_DOUBLE_EQ(merged.avg_power(), 60.0);
+  EXPECT_EQ(merged.timescale_us(), 1000);
+  EXPECT_EQ(merged.sample_count(), 35);
+  EXPECT_DOUBLE_EQ(merged.max_moving_avg_power_100us(), 95.0);
+  EXPECT_DOUBLE_EQ(merged.max_moving_avg_power_1ms(), 85.0);
+  EXPECT_DOUBLE_EQ(merged.max_moving_avg_power_10ms(), 75.0);
+  EXPECT_DOUBLE_EQ(merged.max_moving_avg_power_1s(), 60.0);
+}
+
 }  // namespace
 }  // namespace profiler
 }  // namespace tensorflow

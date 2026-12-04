@@ -1,11 +1,13 @@
 """Tool to fetch hardware performance counters from XProf."""
 
+from collections.abc import Mapping, Sequence
 import json
 import re
 from typing import Any
 
 from xprof.cli.internal import decorators
 from xprof.cli.internal.oss import xprof_client
+tpu_stall_groups = None
 
 
 _UINT64_MAX = 0xFFFFFFFFFFFFFFFF
@@ -111,6 +113,8 @@ def get_perf_counters(
     non_zero_only: bool = True,
     limit: int = 50,
     bypass_cache: bool = False,
+    *,
+    stall_groups: bool = False,
 ) -> str:
   """Fetches hardware performance counters from XProf with filtering.
 
@@ -130,10 +134,17 @@ def get_perf_counters(
       the uninitialized all-ones hardware sentinel (0xffffffffffffffff).
     limit: Maximum number of counter rows to return (default: 50).
     bypass_cache: Whether to bypass cache and recompute metrics.
+    stall_groups: If True, adds a `stall_groups` section with the percent of
+      TensorCore cycles in each issue and stall group. It uses the rows that
+      match `hosts`, `chip_id` and `kernel_filter`, and ignores the other
+      filters and `limit`. Builds and captures without support get an
+      `UNAVAILABLE` section with the reason. If False (default), the output is
+      unchanged.
 
   Returns:
     A JSON string containing `status`, `summary` statistics, and bounded
-    `counters` rows sorted descending by integer counter value.
+    `counters` rows sorted descending by integer counter value. With
+    `stall_groups`, it also contains the `stall_groups` section.
   """
   client = xprof_client.get_client()
   fetch_kwargs: dict[str, Any] = {
@@ -192,21 +203,63 @@ def get_perf_counters(
   bounded = filtered[: max(0, int(limit))] if limit >= 0 else filtered
 
   status = "OK" if total_rows > 0 else "NO_PERF_COUNTERS"
-  return json.dumps(
-      {
-          "status": status,
-          "summary": {
-              "total_rows": total_rows,
-              "non_zero_rows": non_zero_rows,
-              "sentinel_all_ones_rows": sentinel_rows,
-              "matched_rows": len(filtered),
-              "returned_rows": len(bounded),
-              "unique_kernels": unique_kernels,
-              "unique_counters": unique_counters,
-              "hosts": unique_hosts,
-              "chips": unique_chips,
-          },
-          "counters": bounded,
+  response: dict[str, Any] = {
+      "status": status,
+      "summary": {
+          "total_rows": total_rows,
+          "non_zero_rows": non_zero_rows,
+          "sentinel_all_ones_rows": sentinel_rows,
+          "matched_rows": len(filtered),
+          "returned_rows": len(bounded),
+          "unique_kernels": unique_kernels,
+          "unique_counters": unique_counters,
+          "hosts": unique_hosts,
+          "chips": unique_chips,
       },
-      indent=2,
-  )
+      "counters": bounded,
+  }
+  if stall_groups:
+    response["stall_groups"] = _stall_groups_section(
+        rows, chip_id=chip_id, kernel_filter=kernel_filter
+    )
+  return json.dumps(response, indent=2)
+
+
+def _stall_groups_section(
+    rows: Sequence[Mapping[str, Any]],
+    *,
+    chip_id: int | None,
+    kernel_filter: str | None,
+) -> dict[str, Any]:
+  """Computes the opt-in `stall_groups` section from the parsed rows.
+
+  Args:
+    rows: All parsed counter rows.
+    chip_id: The chip ID to keep, or None to keep all chips.
+    kernel_filter: A regex or substring for the Kernel names to keep, or None to
+      keep all kernels.
+
+  Returns:
+    The section. It is an `UNAVAILABLE` section when this build has no
+    support, or when no row matches `chip_id` and `kernel_filter`.
+  """
+  # The open-source build replaces the `tpu_stall_groups` import with None.
+  if tpu_stall_groups is None:
+    return {
+        "status": "UNAVAILABLE",
+        "reason": "STALL_GROUPS_UNSUPPORTED_IN_BUILD",
+        "message": "Stall groups are not supported in this build.",
+    }
+  selected = [
+      r
+      for r in rows
+      if (chip_id is None or r["chip"] == int(chip_id))
+      and _matches_filter(r["kernel"], kernel_filter)
+  ]
+  if rows and not selected:
+    return {
+        "status": "UNAVAILABLE",
+        "reason": "NO_ROWS_MATCH_FILTERS",
+        "message": "No counter rows match `chip_id` and `kernel_filter`.",
+    }
+  return tpu_stall_groups.compute_stall_groups(selected)

@@ -122,6 +122,54 @@ class GetPerfCountersToolTest(parameterized.TestCase):
     self.assertEqual(res["summary"]["matched_rows"], 2)
     self.assertLen(res["counters"], 2)
 
+  def test_default_output_is_unchanged_without_stall_groups(self):
+    self.mock_client.fetch.return_value = (81, self._make_datatable_json())
+    raw = get_perf_counters_tool.get_perf_counters("session_1", limit=1)
+    expected = {
+        "status": "OK",
+        "summary": {
+            "total_rows": 3,
+            "non_zero_rows": 2,
+            "sentinel_all_ones_rows": 0,
+            "matched_rows": 2,
+            "returned_rows": 1,
+            "unique_kernels": 2,
+            "unique_counters": 3,
+            "hosts": ["host0", "host1"],
+            "chips": [0, 1],
+        },
+        "counters": [{
+            "host": "host1",
+            "chip": 1,
+            "kernel": "fusion.2",
+            "sample": 2,
+            "counter": "hbm_read_bytes",
+            "value": 8192,
+            "value_hex": "0x2000",
+            "description": "HBM read bytes",
+            "set": "TPU_CMN_SET",
+        }],
+    }
+    self.assertEqual(raw, json.dumps(expected, indent=2))
+    self.assertEqual(
+        get_perf_counters_tool.get_perf_counters(
+            "session_1", limit=1, stall_groups=False
+        ),
+        raw,
+    )
+
+  def test_stall_groups_section_is_opt_in(self):
+    self.mock_client.fetch.return_value = (81, self._make_datatable_json())
+    raw = get_perf_counters_tool.get_perf_counters(
+        "session_1", limit=1, stall_groups=True
+    )
+    res = json.loads(raw)
+    expected_reason = "STALL_GROUPS_UNSUPPORTED_IN_BUILD"
+    self.assertEqual(res["status"], "OK")
+    self.assertLen(res["counters"], 1)
+    self.assertEqual(res["stall_groups"]["status"], "UNAVAILABLE")
+    self.assertEqual(res["stall_groups"]["reason"], expected_reason)
+
   def test_get_perf_counters_prefers_formatted_hex_and_filters_sentinels(self):
     table = {
         "cols": [

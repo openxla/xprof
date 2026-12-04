@@ -92,7 +92,8 @@ absl::StatusOr<SessionSnapshot> SessionSnapshot::Create(
     }
     for (size_t i = 0; i < xspace_paths.size(); ++i) {
       auto host_name = GetHostnameByPath(xspace_paths.at(i));
-      if (xspaces->at(i)->hostnames_size() > 0 && !host_name.empty()) {
+      if (xspaces->at(i)->hostnames_size() > 0 && !host_name.empty() &&
+          !IsHostlessXSpaceBasename(tsl::io::Basename(xspace_paths.at(i)))) {
         if (!absl::StrContains(host_name, xspaces->at(i)->hostnames(0))) {
           return absl::InvalidArgumentError(absl::StrCat(
               "The hostname of xspace path and preloaded xpace don't match at "
@@ -157,7 +158,10 @@ absl::StatusOr<XSpace*> SessionSnapshot::GetXSpace(size_t index,
 
   // Return the XSpace proto from file.
   const std::string& path = xspace_paths_.at(index);
-  if (absl::EndsWith(path, ".xplane.riegeli")) {
+  absl::string_view basename = tsl::io::Basename(path);
+  if (absl::EndsWith(basename, ".xplane.riegeli") ||
+      (IsHostlessXSpaceBasename(basename) &&
+       absl::EndsWith(basename, ".riegeli"))) {
     return GetXSpaceFromRiegeli(path, arena);
   }
 
@@ -180,6 +184,17 @@ absl::StatusOr<XSpace*> SessionSnapshot::GetXSpaceByName(
 
 std::string SessionSnapshot::GetHostname(size_t index) const {
   return GetHostnameByPath(xspace_paths_.at(index));
+}
+
+std::string SessionSnapshot::ResolveHostName(absl::string_view hostname) const {
+  if (hostname == kDefaultHostIdentifier && !HasHost(hostname)) {
+    for (size_t i = 0; i < xspace_paths_.size(); ++i) {
+      if (IsHostlessXSpaceBasename(tsl::io::Basename(xspace_paths_[i]))) {
+        return GetHostname(i);
+      }
+    }
+  }
+  return std::string(hostname);
 }
 
 std::optional<std::string> SessionSnapshot::GetFilePath(

@@ -65,6 +65,7 @@ absl::Status MegascaleStatsProcessor::ProcessSession(
     return absl::InvalidArgumentError(
         "Cannot find host_name from options for megascale_stats tool.");
   }
+  hostname = session_snapshot.ResolveHostName(*hostname);
 
   if (GetParam<bool>(options, "perfetto").value_or(false)) {
     google::protobuf::Arena arena;

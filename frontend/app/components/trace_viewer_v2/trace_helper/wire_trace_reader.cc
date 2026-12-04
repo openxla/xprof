@@ -6,10 +6,12 @@
 #include <cstring>
 #include <limits>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "absl/base/nullability.h"
 #include "absl/base/optimization.h"
+#include "absl/memory/memory.h"
 #include "absl/numeric/bits.h"
 #include "absl/strings/string_view.h"
 #include "google/protobuf/arena.h"
@@ -338,6 +340,232 @@ bool SplitSerializedTraceDataResponse(
       non_complete_wire_out.append(
           reinterpret_cast<const char*>(record_start),
           static_cast<size_t>(cursor.ptr - record_start));
+    }
+  }
+  return true;
+}
+
+IncrementalWireSplitter::IncrementalWireSplitter(
+    std::string& non_complete_wire,
+    std::vector<OwnedWireSliceBuffer>& field1_buffers,
+    std::vector<OwnedWireSliceBuffer>& field3_buffers,
+    size_t max_total_decompressed_bytes, size_t max_slice_count)
+    : non_complete_wire_(non_complete_wire),
+      field1_buffers_(field1_buffers),
+      field3_buffers_(field3_buffers),
+      max_total_decompressed_bytes_(max_total_decompressed_bytes),
+      max_slice_count_(max_slice_count) {}
+
+IncrementalWireSplitter::VarintStatus
+IncrementalWireSplitter::ConsumeVarintByte(uint8_t byte, uint64_t& value_out) {
+  if (varint_len_ == 9 && byte > 1) {
+    return VarintStatus::kOverflow;
+  }
+  varint_buf_[varint_len_++] = byte;
+  if ((byte & 0x80) != 0) {
+    return VarintStatus::kIncomplete;
+  }
+  uint64_t val = 0;
+  int shift = 0;
+  for (int i = 0; i < varint_len_; ++i) {
+    val |= static_cast<uint64_t>(varint_buf_[i] & 0x7F) << shift;
+    shift += 7;
+  }
+  value_out = val;
+  return VarintStatus::kComplete;
+}
+
+void IncrementalWireSplitter::FlushVarintToNonComplete() {
+  non_complete_wire_.append(reinterpret_cast<const char*>(varint_buf_.data()),
+                            varint_len_);
+  varint_len_ = 0;
+}
+
+bool IncrementalWireSplitter::OnChunk(absl::string_view chunk) {
+  if (chunk.size() > max_total_decompressed_bytes_ - total_received_bytes_) {
+    return false;
+  }
+  total_received_bytes_ += chunk.size();
+  const uint8_t* ptr = reinterpret_cast<const uint8_t*>(chunk.data());
+  const uint8_t* const end = ptr + chunk.size();
+
+  while (ptr < end) {
+    switch (state_) {
+      case State::kReadTag: {
+        uint64_t val = 0;
+        const VarintStatus status = ConsumeVarintByte(*ptr++, val);
+        if (status == VarintStatus::kOverflow) {
+          return false;
+        }
+        if (status == VarintStatus::kIncomplete) {
+          break;
+        }
+        if (val > std::numeric_limits<uint32_t>::max()) {
+          return false;
+        }
+        const uint32_t tag = static_cast<uint32_t>(val);
+        const uint32_t field_num = tag >> 3;
+        const uint32_t wire_type = tag & 7;
+        if (field_num == 0 || wire_type == 3 || wire_type == 4 ||
+            wire_type >= 6) {
+          return false;
+        }
+
+        if (field_num == 1 || field_num == 3) {
+          if (wire_type != 2) {
+            return false;
+          }
+          active_slice_buffers_ =
+              (field_num == 1) ? &field1_buffers_ : &field3_buffers_;
+          varint_len_ = 0;
+          state_ = State::kReadSlicedFieldLength;
+        } else {
+          FlushVarintToNonComplete();
+          if (wire_type == 0) {
+            state_ = State::kReadNonField1Varint;
+          } else if (wire_type == 1) {
+            fixed_bytes_remaining_ = 8;
+            state_ = State::kReadNonField1Fixed;
+          } else if (wire_type == 2) {
+            state_ = State::kReadNonField1Length;
+          } else {
+            // wire_type == 5 (3, 4, 6, 7 rejected above).
+            fixed_bytes_remaining_ = 4;
+            state_ = State::kReadNonField1Fixed;
+          }
+        }
+        break;
+      }
+
+      case State::kReadSlicedFieldLength: {
+        uint64_t val = 0;
+        const VarintStatus status = ConsumeVarintByte(*ptr++, val);
+        if (status == VarintStatus::kOverflow) {
+          return false;
+        }
+        if (status == VarintStatus::kIncomplete) {
+          break;
+        }
+        if (val > static_cast<uint64_t>(RemainingBudget(ptr, end))) {
+          return false;
+        }
+        if (field1_buffers_.size() + field3_buffers_.size() >=
+            max_slice_count_) {
+          return false;
+        }
+        const size_t len = static_cast<size_t>(val);
+        varint_len_ = 0;
+        sliced_payload_len_ = len;
+        sliced_payload_pos_ = 0;
+        if (len == 0) {
+          active_slice_buffers_->emplace_back();
+          state_ = State::kReadTag;
+        } else if (len <= kMaxEagerSliceAllocBytes) {
+          using_large_slice_staging_ = false;
+          active_slice_buffers_->emplace_back();
+          OwnedWireSliceBuffer::RawByteBuffer& buf =
+              std::get<OwnedWireSliceBuffer::RawByteBuffer>(
+                  active_slice_buffers_->back().storage);
+          buf.size = len;
+          buf.data = absl::make_unique_for_overwrite<char[]>(len);
+          state_ = State::kReadSlicedFieldPayload;
+        } else {
+          // Avoid eagerly allocating up to 2 GiB from an untrusted length
+          // varint before payload bytes arrive; grow staging incrementally
+          // as decompressed bytes stream in.
+          using_large_slice_staging_ = true;
+          large_slice_staging_.clear();
+          state_ = State::kReadSlicedFieldPayload;
+        }
+        break;
+      }
+
+      case State::kReadSlicedFieldPayload: {
+        const size_t available = static_cast<size_t>(end - ptr);
+        const size_t needed = sliced_payload_len_ - sliced_payload_pos_;
+        const size_t to_copy = std::min(available, needed);
+        if (using_large_slice_staging_) {
+          large_slice_staging_.append(reinterpret_cast<const char*>(ptr),
+                                      to_copy);
+        } else {
+          OwnedWireSliceBuffer::RawByteBuffer& buf =
+              std::get<OwnedWireSliceBuffer::RawByteBuffer>(
+                  active_slice_buffers_->back().storage);
+          std::memcpy(buf.data.get() + sliced_payload_pos_, ptr, to_copy);
+        }
+        ptr += to_copy;
+        sliced_payload_pos_ += to_copy;
+        if (sliced_payload_pos_ == sliced_payload_len_) {
+          if (using_large_slice_staging_) {
+            OwnedWireSliceBuffer slice_buf;
+            slice_buf.storage.emplace<std::string>(
+                std::move(large_slice_staging_));
+            active_slice_buffers_->push_back(std::move(slice_buf));
+            large_slice_staging_.clear();
+            using_large_slice_staging_ = false;
+          }
+          state_ = State::kReadTag;
+        }
+        break;
+      }
+
+      case State::kReadNonField1Varint: {
+        uint64_t unused_val = 0;
+        const VarintStatus status = ConsumeVarintByte(*ptr++, unused_val);
+        if (status == VarintStatus::kOverflow) {
+          return false;
+        }
+        if (status == VarintStatus::kComplete) {
+          FlushVarintToNonComplete();
+          state_ = State::kReadTag;
+        }
+        break;
+      }
+
+      case State::kReadNonField1Fixed: {
+        const size_t available = static_cast<size_t>(end - ptr);
+        const size_t to_copy = std::min(available, fixed_bytes_remaining_);
+        non_complete_wire_.append(reinterpret_cast<const char*>(ptr), to_copy);
+        ptr += to_copy;
+        fixed_bytes_remaining_ -= to_copy;
+        if (fixed_bytes_remaining_ == 0) {
+          state_ = State::kReadTag;
+        }
+        break;
+      }
+
+      case State::kReadNonField1Length: {
+        uint64_t val = 0;
+        const VarintStatus status = ConsumeVarintByte(*ptr++, val);
+        if (status == VarintStatus::kOverflow) {
+          return false;
+        }
+        if (status == VarintStatus::kIncomplete) {
+          break;
+        }
+        if (val > static_cast<uint64_t>(RemainingBudget(ptr, end))) {
+          return false;
+        }
+        FlushVarintToNonComplete();
+        non_field1_payload_len_ = static_cast<size_t>(val);
+        non_field1_payload_pos_ = 0;
+        state_ = (non_field1_payload_len_ == 0) ? State::kReadTag
+                                                : State::kReadNonField1Payload;
+        break;
+      }
+
+      default: {  // State::kReadNonField1Payload
+        const size_t available = static_cast<size_t>(end - ptr);
+        const size_t needed = non_field1_payload_len_ - non_field1_payload_pos_;
+        const size_t to_copy = std::min(available, needed);
+        non_complete_wire_.append(reinterpret_cast<const char*>(ptr), to_copy);
+        ptr += to_copy;
+        non_field1_payload_pos_ += to_copy;
+        if (non_field1_payload_pos_ == non_field1_payload_len_) {
+          state_ = State::kReadTag;
+        }
+        break;
+      }
     }
   }
   return true;

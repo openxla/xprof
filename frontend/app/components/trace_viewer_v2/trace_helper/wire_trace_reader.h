@@ -1,10 +1,13 @@
 #ifndef THIRD_PARTY_XPROF_FRONTEND_APP_COMPONENTS_TRACE_VIEWER_V2_TRACE_HELPER_WIRE_TRACE_READER_H_
 #define THIRD_PARTY_XPROF_FRONTEND_APP_COMPONENTS_TRACE_VIEWER_V2_TRACE_HELPER_WIRE_TRACE_READER_H_
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <memory>
 #include <string>
+#include <variant>
 #include <vector>
 
 #include "absl/base/attributes.h"
@@ -184,6 +187,112 @@ bool SplitSerializedTraceDataResponse(
     std::string& non_complete_wire_out,
     std::vector<absl::string_view>* absl_nullable async_event_slices_out =
         nullptr);
+
+// Owns a split protobuf wire slice, storing small slices in an uninitialized
+// exact-size buffer and moving incrementally grown large (> 1 MiB) slices
+// directly from `std::string` without a second allocation or `memcpy`.
+struct OwnedWireSliceBuffer {
+  struct RawByteBuffer {
+    std::unique_ptr<char[]> data;
+    size_t size = 0;
+
+    absl::string_view view() const ABSL_ATTRIBUTE_LIFETIME_BOUND {
+      return absl::string_view(data.get(), size);
+    }
+  };
+
+  std::variant<RawByteBuffer, std::string> storage;
+
+  absl::string_view view() const ABSL_ATTRIBUTE_LIFETIME_BOUND {
+    if (const RawByteBuffer* raw = std::get_if<RawByteBuffer>(&storage);
+        raw != nullptr) {
+      return raw->view();
+    }
+    return std::get<std::string>(storage);
+  }
+
+  void Reset() {
+    if (std::string* str = std::get_if<std::string>(&storage); str != nullptr) {
+      std::string().swap(*str);
+    }
+    storage.emplace<RawByteBuffer>();
+  }
+};
+
+// Incremental streaming protobuf wire splitter that extracts Field 1
+// (`complete_events`) and Field 3 (`async_events`) payloads into individual
+// `OwnedWireSliceBuffer` instances while appending remaining wire records
+// (fields 2, 4..8) into `non_complete_wire`. Enforces explicit caps on total
+// decompressed bytes and wire slice counts, and grows slices > 1 MiB
+// incrementally rather than allocating from untrusted length varints.
+class IncrementalWireSplitter {
+ public:
+  static constexpr size_t kMaxTotalDecompressedBytes = size_t{2} << 30;
+  static constexpr size_t kMaxWireSlices = size_t{1} << 20;
+
+  IncrementalWireSplitter(
+      std::string& non_complete_wire ABSL_ATTRIBUTE_LIFETIME_BOUND,
+      std::vector<OwnedWireSliceBuffer>& field1_buffers
+          ABSL_ATTRIBUTE_LIFETIME_BOUND,
+      std::vector<OwnedWireSliceBuffer>& field3_buffers
+          ABSL_ATTRIBUTE_LIFETIME_BOUND,
+      size_t max_total_decompressed_bytes = kMaxTotalDecompressedBytes,
+      size_t max_slice_count = kMaxWireSlices);
+
+  bool OnChunk(absl::string_view chunk);
+  bool Finish() const { return state_ == State::kReadTag && varint_len_ == 0; }
+  size_t total_received_bytes() const { return total_received_bytes_; }
+
+ private:
+  enum class State : uint8_t {
+    kReadTag,
+    kReadSlicedFieldLength,
+    kReadSlicedFieldPayload,
+    kReadNonField1Varint,
+    kReadNonField1Fixed,
+    kReadNonField1Length,
+    kReadNonField1Payload,
+  };
+
+  enum class VarintStatus : uint8_t {
+    kIncomplete,
+    kComplete,
+    kOverflow,
+  };
+
+  static constexpr size_t kMaxEagerSliceAllocBytes = size_t{1} << 20;
+
+  size_t RemainingBudget(const uint8_t* ptr, const uint8_t* end) const {
+    return (max_total_decompressed_bytes_ - total_received_bytes_) +
+           static_cast<size_t>(end - ptr);
+  }
+  VarintStatus ConsumeVarintByte(uint8_t byte, uint64_t& value_out);
+  void FlushVarintToNonComplete();
+
+  std::string& non_complete_wire_;
+  std::vector<OwnedWireSliceBuffer>& field1_buffers_;
+  std::vector<OwnedWireSliceBuffer>& field3_buffers_;
+  std::vector<OwnedWireSliceBuffer>* absl_nullable active_slice_buffers_ =
+      nullptr;
+
+  State state_ = State::kReadTag;
+  bool using_large_slice_staging_ = false;
+  size_t max_total_decompressed_bytes_ = kMaxTotalDecompressedBytes;
+  size_t max_slice_count_ = kMaxWireSlices;
+  size_t total_received_bytes_ = 0;
+  std::string large_slice_staging_;
+
+  std::array<uint8_t, 10> varint_buf_{};
+  int varint_len_ = 0;
+
+  size_t fixed_bytes_remaining_ = 0;
+
+  size_t sliced_payload_len_ = 0;
+  size_t sliced_payload_pos_ = 0;
+
+  size_t non_field1_payload_len_ = 0;
+  size_t non_field1_payload_pos_ = 0;
+};
 
 // Validates a serialized xprof::TraceEventSeries wire slice and populates
 // `out` with zero-copy byte spans and element counts.

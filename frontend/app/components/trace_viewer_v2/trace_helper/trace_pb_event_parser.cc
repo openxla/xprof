@@ -29,6 +29,7 @@
 #include "absl/time/clock.h"
 #include "absl/time/time.h"
 #include "absl/types/span.h"
+#include "tsl/profiler/lib/context_types.h"
 #include "xprof/convert/trace_viewer/delta_series/zstd_compression.h"
 #ifdef __EMSCRIPTEN__
 #include "frontend/app/components/trace_viewer_v2/application.h"
@@ -37,8 +38,10 @@
 #include "frontend/app/components/trace_viewer_v2/timeline/data_provider.h"
 #include "frontend/app/components/trace_viewer_v2/timeline/time_range.h"
 #include "frontend/app/components/trace_viewer_v2/timeline/timeline.h"
+#include "frontend/app/components/trace_viewer_v2/trace_helper/packed_xchn_ingestor.h"
 #include "frontend/app/components/trace_viewer_v2/trace_helper/trace_event.h"
 #include "frontend/app/components/trace_viewer_v2/trace_helper/trace_event_parser_core.h"
+#include "frontend/app/components/trace_viewer_v2/trace_helper/wire_trace_reader.h"
 #include "plugin/xprof/protobuf/trace_data_response.pb.h"
 
 namespace traceviewer {
@@ -125,14 +128,7 @@ void DispatchResponseDetails(const xprof::TraceDataResponse& response,
 #endif
 }
 
-struct FrameSummary {
-  uint64_t min_start_ps = std::numeric_limits<uint64_t>::max();
-  uint64_t max_end_ps = 0;
-  // True once bounds have been recorded from complete or closing split
-  // (`kDurationEnd`) events in this frame.
-  bool has_non_split_bounds = false;
-  bool always_process = false;
-};
+using FrameSummary = XchnFrameSummary;
 
 constexpr size_t kCachedBlockEvents = 4096;
 constexpr size_t kMaxCachedPackedBytes = 512ULL * 1024 * 1024;
@@ -279,6 +275,10 @@ struct IncrementalParserSession {
   tensorflow::profiler::ZstdDecompressorContext zstd_decompressor{
       /*initial_capacity=*/0};
 
+  // Zero-DOM Packed XCHN incremental ingestor.
+  PackedXchnIngestor packed_xchn;
+  absl::flat_hash_map<AsyncEventKey, TraceEvent> unpacked_open_async_events;
+
   absl::Time StepNow() const {
     return step_now_fn ? step_now_fn() : absl::Now();
   }
@@ -311,6 +311,9 @@ struct IncrementalParserSession {
     replay_parent_ends_by_track.clear();
     recording_frame_summaries = false;
     ClearActiveFrame();
+    packed_xchn.Reset();
+    absl::flat_hash_map<AsyncEventKey, TraceEvent>().swap(
+        unpacked_open_async_events);
     visible_range_from_url = std::nullopt;
     filter_range_ps = std::nullopt;
     active_track_filter = std::nullopt;
@@ -341,6 +344,7 @@ struct IncrementalParserSession {
     cached_complete_blocks.clear();
     cached_frame_interned_strings.clear();
     zstd_decompressor.ReleaseBuffer();
+    packed_xchn.ReleaseZstdBuffer();
   }
 
   void ResetCurrentPidCursors() {
@@ -1215,7 +1219,7 @@ bool UnmarshalProcessSliceBounded(IncrementalParserSession& session,
       const size_t before_flame = batch.flame_events.size();
       const size_t before_flow = batch.flow_events.size();
       ProcessAsyncEventSeries(response.async_events(idx), interned_strings,
-                              batch);
+                              batch, &session.unpacked_open_async_events);
       if (session.recording_frame_summaries && session.can_build_trace_store) {
         session.building_async_flame_events.insert(
             session.building_async_flame_events.end(),
@@ -1307,6 +1311,15 @@ void BeginIncrementalTraceEvents(
       session.full_timespan = session.cached_full_timespan;
     }
   }
+  if (!session.filter_range_ps.has_value() &&
+      !session.using_cached_trace_store &&
+      timeline.max_uncompacted_overview_entries() > 200'000) {
+    session.can_build_trace_store = false;
+    session.packed_xchn.Begin(
+        session.is_initial_load, session.recording_frame_summaries,
+        session.visible_range_from_url, session.full_timespan,
+        session.mpmd_pipeline_view);
+  }
   if (session.filter_range_ps.has_value()) {
     // Snapshot the committed state before mutating active tracks below so a
     // cancelled refetch can roll it back.
@@ -1364,7 +1377,9 @@ bool HasCachedTraceEventsIncremental() {
 }
 
 bool HasFlushedIncrementalTraceEvents() {
-  return GetIncrementalSession().frames_flushed > 0;
+  const IncrementalParserSession& session = GetIncrementalSession();
+  return session.packed_xchn.active() ? session.packed_xchn.frames_flushed() > 0
+                                      : session.frames_flushed > 0;
 }
 
 void SetMaxCachedPackedBytesForTest(size_t max_bytes) {
@@ -1381,7 +1396,9 @@ void SetIncrementalStepClockForTest(
 }
 
 size_t GetZstdDecompressorCapacityForTest() {
-  return GetIncrementalSession().zstd_decompressor.capacity();
+  const IncrementalParserSession& session = GetIncrementalSession();
+  return std::max(session.zstd_decompressor.capacity(),
+                  session.packed_xchn.zstd_capacity());
 }
 
 bool ShouldEnqueueCompressedFrameIncremental() {
@@ -1414,18 +1431,17 @@ void AppendCompressedTraceEventsIncremental(uintptr_t data_ptr,
     return;
   }
   const char* bytes = reinterpret_cast<const char*>(data_ptr);
-  if (absl::StartsWith(absl::string_view(bytes, data_size),
-                       tensorflow::profiler::kXChunkMagic)) {
+  const absl::string_view payload(bytes, data_size);
+  if (session.packed_xchn.active()) {
+    session.packed_xchn.AppendPayload(payload,
+                                      session.next_enqueued_frame_index);
+    return;
+  }
+  if (absl::StartsWith(payload, tensorflow::profiler::kXChunkMagic)) {
     size_t offset = tensorflow::profiler::kXChunkMagic.size();
     while (offset + 4 <= data_size) {
       const uint32_t frame_len =
-          static_cast<uint32_t>(static_cast<uint8_t>(bytes[offset])) |
-          (static_cast<uint32_t>(static_cast<uint8_t>(bytes[offset + 1]))
-           << 8) |
-          (static_cast<uint32_t>(static_cast<uint8_t>(bytes[offset + 2]))
-           << 16) |
-          (static_cast<uint32_t>(static_cast<uint8_t>(bytes[offset + 3]))
-           << 24);
+          ReadUint32LE(reinterpret_cast<const uint8_t*>(bytes + offset));
       offset += 4;
       if (frame_len == 0 || frame_len > data_size - offset) {
         break;
@@ -1456,6 +1472,15 @@ bool StepIncrementalTraceEvents(size_t max_events_per_step,
       timeline.ShouldIgnoreStaleFilteredRefetch()) {
     CancelIncrementalTraceEvents(data_provider, timeline);
     return false;
+  }
+  if (session.packed_xchn.active()) {
+    return session.packed_xchn.Step(
+        max_events_per_step, session.step_time_budget, enforce_time_budget,
+        [&]() { return session.StepNow(); },
+        [&](const xprof::TraceDataResponse& hdr) {
+          DispatchResponseDetails(hdr, session.mpmd_pipeline_view);
+        },
+        data_provider, timeline);
   }
   ParsedTraceEvents batch;
   size_t events_unmarshaled = 0;
@@ -1787,6 +1812,31 @@ bool FinishIncrementalTraceEvents(DataProvider& data_provider,
   if (abort_if_inactive_or_stale()) {
     return timeline.full_trace_loaded();
   }
+  if (session.packed_xchn.active()) {
+    PackedXchnIngestor::FinishResult res = session.packed_xchn.Finish(
+        [&]() { return session.StepNow(); },
+        [&](const xprof::TraceDataResponse& hdr) {
+          DispatchResponseDetails(hdr, session.mpmd_pipeline_view);
+        },
+        data_provider, timeline);
+    const std::vector<std::string>& committed_pool =
+        timeline.timeline_data().interned_string_pool;
+    const size_t copy_count =
+        std::min(res.cumulative_interned_strings_count, committed_pool.size());
+    if (session.recording_frame_summaries && copy_count > 0) {
+      session.cached_cumulative_interned_strings.assign(
+          committed_pool.begin(), committed_pool.begin() + copy_count);
+      session.cached_frame_summaries = std::move(res.frame_summaries);
+      session.cached_full_timespan = res.full_timespan;
+      session.cached_mpmd_pipeline_view = res.mpmd_pipeline_view;
+      session.has_cached_trace_store = false;
+    }
+    data_provider.FinishIncrementalLoad();
+    session.Reset();
+    timeline.set_is_incremental_loading(false);
+    timeline.RequestRedraw();
+    return res.full_trace_loaded;
+  }
   session.in_finish_drain = true;
   // NOMUTANTS(AOR): Drain batch-size hint; loop terminates identically for any
   // positive step size.
@@ -1923,6 +1973,7 @@ void ParseAndProcessCompressedTraceEvents(
 
   const bool is_initial_load =
       (timeline.last_fetch_request_range() == TimeRange::Zero());
+  GetIncrementalSession().Reset();
   GetIncrementalSession().ClearPersistentCache();
 
   const SavedCompactionFlags saved_flags = SaveCompactionFlags(timeline);

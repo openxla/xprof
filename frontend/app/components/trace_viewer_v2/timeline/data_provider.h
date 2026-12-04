@@ -50,6 +50,10 @@ class DataProvider {
   // Returns process mappings (pid -> hostname).
   absl::flat_hash_map<ProcessId, std::string> GetProcessMappings() const;
 
+  // Returns process names (pid -> full process name), applying the same
+  // filtering as GetProcessMappings().
+  absl::flat_hash_map<ProcessId, std::string> GetProcessNames() const;
+
   // Processes vectors of TraceEvent structs.
   void ProcessTraceEvents(const ParsedTraceEvents& parsed_events,
                           Timeline& timeline);

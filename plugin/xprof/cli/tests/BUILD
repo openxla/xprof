@@ -269,6 +269,7 @@ pytype_strict_contrib_test(
         "//plugin/xprof:server",
         "//plugin/xprof/cli:xprof_cli_lib",
         "//plugin/xprof/cli/internal:trace_selection",
+        "//plugin/xprof/cli/tools:get_hlo_stats_tool",
         "//plugin/xprof/cli/tools:get_kernel_stats_tool",
         "//plugin/xprof/cli/tools:install_skills_tool",
         "//plugin/xprof/cli/tools/oss:diff_sessions_tool",

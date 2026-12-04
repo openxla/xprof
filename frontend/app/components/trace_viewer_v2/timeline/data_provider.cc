@@ -113,6 +113,10 @@ struct CachedThreadTrack {
   // tid, in which case `tid` is used instead. `entry_tids` only materializes
   // (matching the size of events) when a different `tid` is encountered.
   std::vector<ThreadId> entry_tids;
+  // `entry_covered_durs` stays empty until compaction runs, when it records the
+  // total original span duration represented by each surviving entry so
+  // later-arriving enclosing spans deduct accurate child durations.
+  std::vector<Microseconds> entry_covered_durs;
   std::vector<Microseconds> prefix_max_end_times;
 
   struct OpenSpan {
@@ -135,6 +139,10 @@ struct CachedThreadTrack {
   bool empty() const { return entries.entry_start_times.empty(); }
   ThreadId tid_at(size_t i) const {
     return entry_tids.empty() ? tid : entry_tids[i];
+  }
+  Microseconds covered_dur_at(size_t i) const {
+    return entry_covered_durs.empty() ? entries.entry_total_times[i]
+                                      : entry_covered_durs[i];
   }
 };
 
@@ -853,6 +861,7 @@ void AppendEventToTimelineData(
 struct RestoredEntryMeta {
   Microseconds self_time = 0.0;
   int relative_level = 0;
+  Microseconds covered_dur = 0.0;
 };
 using RestoredMetaMap =
     absl::flat_hash_map<const TraceEvent*, RestoredEntryMeta>;
@@ -889,7 +898,8 @@ void PopulateThreadTrackEvents(
     std::vector<Microseconds>* proxy_self_times_out = nullptr,
     ProcessId* emitted_pid_out = nullptr,
     std::vector<ThreadId>* emitted_tids_out = nullptr,
-    const RestoredMetaMap* restored_meta = nullptr) {
+    const RestoredMetaMap* restored_meta = nullptr,
+    std::vector<Microseconds>* emitted_covered_durs_out = nullptr) {
   if (events.empty()) return;
 
   const size_t num_proxies = proxy_fixed_levels.size();
@@ -1019,10 +1029,12 @@ void PopulateThreadTrackEvents(
           // Keep proxy `self_times` unclamped so `StitchOpenSpansInCachedTrack`
           // recovers exact child durations even when `p_ev->dur == 0.0`.
           if (i >= num_proxies) {
+            const Microseconds child_dur =
+                meta != nullptr ? meta->covered_dur : ev->dur;
             if (p_idx < num_proxies) {
-              self_times[p_idx] -= ev->dur;
+              self_times[p_idx] -= child_dur;
             } else {
-              self_times[p_idx] = std::max(0.0, self_times[p_idx] - ev->dur);
+              self_times[p_idx] = std::max(0.0, self_times[p_idx] - child_dur);
             }
           }
           if (has_restored_meta && meta == nullptr) {
@@ -1112,6 +1124,10 @@ void PopulateThreadTrackEvents(
   if (emitted_tids_out != nullptr) {
     emitted_tids_out->reserve(emitted_tids_out->size() + emit_count);
   }
+  if (emitted_covered_durs_out != nullptr) {
+    emitted_covered_durs_out->reserve(emitted_covered_durs_out->size() +
+                                      emit_count);
+  }
 
   size_t module_cursor = 0;
   Microseconds last_module_lookup_ts =
@@ -1127,6 +1143,12 @@ void PopulateThreadTrackEvents(
     if (data.entry_start_times.size() > prev_size) {
       if (emitted_tids_out != nullptr) {
         emitted_tids_out->push_back(sorted_events[i]->tid);
+      }
+      if (emitted_covered_durs_out != nullptr) {
+        const RestoredEntryMeta* meta =
+            has_restored_meta ? entry_meta[i] : nullptr;
+        emitted_covered_durs_out->push_back(
+            meta != nullptr ? meta->covered_dur : sorted_events[i]->dur);
       }
       if (open_spans_out != nullptr &&
           sorted_events[i]->ph == Phase::kDurationBegin) {
@@ -1161,13 +1183,17 @@ void AppendToCachedThreadTrack(
   const size_t base_idx = cached.size();
   int max_relative_level = cached.max_relative_level;
   const size_t open_spans_base = cached.open_spans.size();
+  const bool track_covered_durs =
+      !cached.entry_covered_durs.empty() ||
+      (restored_meta != nullptr && !restored_meta->empty());
   ProcessId emitted_pid = 0;
   std::vector<ThreadId> emitted_tids;
-  PopulateThreadTrackEvents(events, /*start_level=*/0, max_relative_level,
-                            cached.entries, cached.bounds, trace_info,
-                            thread_group_name, &cached.open_spans,
-                            proxy_fixed_levels, proxy_self_times_out,
-                            &emitted_pid, &emitted_tids, restored_meta);
+  std::vector<Microseconds> emitted_covered_durs;
+  PopulateThreadTrackEvents(
+      events, /*start_level=*/0, max_relative_level, cached.entries,
+      cached.bounds, trace_info, thread_group_name, &cached.open_spans,
+      proxy_fixed_levels, proxy_self_times_out, &emitted_pid, &emitted_tids,
+      restored_meta, track_covered_durs ? &emitted_covered_durs : nullptr);
   const size_t new_size = cached.size();
   if (new_size == base_idx) return;
 
@@ -1191,6 +1217,26 @@ void AppendToCachedThreadTrack(
   if (has_per_entry_tids) {
     cached.entry_tids.insert(cached.entry_tids.end(), emitted_tids.begin(),
                              emitted_tids.end());
+  }
+  if (track_covered_durs) {
+    if (cached.entry_covered_durs.empty()) {
+      if (base_idx == 0) {
+        cached.entry_covered_durs = std::move(emitted_covered_durs);
+      } else {
+        cached.entry_covered_durs.reserve(new_size);
+        cached.entry_covered_durs.assign(
+            cached.entries.entry_total_times.begin(),
+            cached.entries.entry_total_times.begin() +
+                static_cast<ptrdiff_t>(base_idx));
+        cached.entry_covered_durs.insert(cached.entry_covered_durs.end(),
+                                         emitted_covered_durs.begin(),
+                                         emitted_covered_durs.end());
+      }
+    } else {
+      cached.entry_covered_durs.insert(cached.entry_covered_durs.end(),
+                                       emitted_covered_durs.begin(),
+                                       emitted_covered_durs.end());
+    }
   }
 
   cached.entry_name_ids.reserve(new_size);
@@ -1249,6 +1295,9 @@ void ResizeCachedTrackArrays(CachedThreadTrack& cached, size_t new_size,
   ResizeVector(cached.entry_name_ids, new_size, shrink);
   if (!cached.entry_tids.empty()) {
     ResizeVector(cached.entry_tids, new_size, shrink);
+  }
+  if (!cached.entry_covered_durs.empty()) {
+    ResizeVector(cached.entry_covered_durs, new_size, shrink);
   }
   ResizeVector(cached.prefix_max_end_times, new_size, shrink);
 }
@@ -1610,6 +1659,9 @@ void SelectAndCoalesceLevelSpans(
     std::vector<uint8_t>& keep,
     std::vector<GroupIdRelocation>& group_id_relocations) {
   FlameChartTimelineData& entries = cached.entries;
+  if (cached.entry_covered_durs.empty()) {
+    cached.entry_covered_durs = entries.entry_total_times;
+  }
   const Microseconds min_ts = entries.entry_start_times[level_vec.front()];
   const Microseconds max_start_ts = entries.entry_start_times[level_vec.back()];
   const Microseconds bucket_width =
@@ -1660,9 +1712,14 @@ void SelectAndCoalesceLevelSpans(
           b_start + static_cast<size_t>(
                         (static_cast<uint64_t>(s + 1) * bucket_event_count) /
                         sub_bucket_count);
+      Microseconds covered_dur = 0.0;
+      for (size_t p = sub_start; p < sub_end; ++p) {
+        covered_dur += cached.entry_covered_durs[level_vec[p]];
+      }
       const int kept_idx = CoalesceBurstInSubBucket(
           cached, level_vec, sub_start, sub_end, max_coalesce_gap,
           kept_by_level, group_id_relocations);
+      cached.entry_covered_durs[kept_idx] = covered_dur;
       keep[kept_idx] = 1;
     }
   }
@@ -1811,6 +1868,9 @@ bool CompactCachedThreadTrackIfNeeded(
       entries.entry_total_times[out_idx] = entries.entry_total_times[i];
       entries.entry_self_times[out_idx] = entries.entry_self_times[i];
       entries.entry_levels[out_idx] = entries.entry_levels[i];
+      if (!cached.entry_covered_durs.empty()) {
+        cached.entry_covered_durs[out_idx] = cached.entry_covered_durs[i];
+      }
       CopyCachedTrackEntryMetadata(cached, i, out_idx);
     }
     running_max = std::max(running_max, entries.entry_start_times[out_idx] +
@@ -2210,6 +2270,9 @@ void StitchOpenSpansInCachedTrack(
       }
     } else {
       e.entry_total_times[os.entry_idx] = full_dur;
+      if (!cached.entry_covered_durs.empty()) {
+        cached.entry_covered_durs[os.entry_idx] = full_dur;
+      }
       e.entry_event_ids[os.entry_idx] = full_event_id;
       cached.bounds.max = std::max(cached.bounds.max, new_end_ts);
       if (!cached.prefix_max_end_times.empty()) {
@@ -2308,6 +2371,9 @@ void StitchOpenSpansInCachedTrack(
     const Microseconds delta_total_time =
         info.full_dur - e.entry_total_times[info.entry_idx];
     e.entry_total_times[info.entry_idx] = info.full_dur;
+    if (!cached.entry_covered_durs.empty()) {
+      cached.entry_covered_durs[info.entry_idx] = info.full_dur;
+    }
     const Microseconds signed_self_time = e.entry_self_times[info.entry_idx] -
                                           info.unapplied_children_dur +
                                           delta_total_time - chunk_children_dur;
@@ -2399,7 +2465,8 @@ bool UpdateCachedTrackIncremental(
     for (size_t i = split_idx; i < cached.size(); ++i) {
       saved_meta.push_back(
           {cached.entries.entry_self_times[i],
-           static_cast<int>(cached.entries.entry_levels[i])});
+           static_cast<int>(cached.entries.entry_levels[i]),
+           cached.covered_dur_at(i)});
     }
   }
   const std::vector<TraceEvent> restored =

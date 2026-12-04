@@ -124,12 +124,15 @@ class ScopedUncachedWave {
 
 }  // namespace
 
-absl::StatusOr<std::pair<std::string, bool>> SessionSnapshotToToolsData(
+absl::StatusOr<ToolDataResult> SessionSnapshotToToolsDataWithStatus(
     const absl::StatusOr<SessionSnapshot>& status_or_session_snapshot,
     const std::string& tool_name, const ToolOptions& tool_options) {
   if (!status_or_session_snapshot.ok()) {
     LOG(ERROR) << status_or_session_snapshot.status().message();
-    return std::make_pair("", false);
+    return ToolDataResult{
+        /*data=*/"",
+        /*status_code=*/status_or_session_snapshot.status().code(),
+    };
   }
 
   absl::string_view session_run_dir =
@@ -204,10 +207,15 @@ absl::StatusOr<std::pair<std::string, bool>> SessionSnapshotToToolsData(
 
   if (!status_or_tool_data.ok()) {
     LOG(ERROR) << status_or_tool_data.status().message();
-    return std::make_pair(std::string(status_or_tool_data.status().message()),
-                          false);
+    return ToolDataResult{
+        /*data=*/std::string(status_or_tool_data.status().message()),
+        /*status_code=*/status_or_tool_data.status().code(),
+    };
   }
-  return std::make_pair(status_or_tool_data.value(), true);
+  return ToolDataResult{
+      /*data=*/std::move(status_or_tool_data).value(),
+      /*status_code=*/absl::StatusCode::kOk,
+  };
 }
 
 absl::Status Monitor(const char* service_addr, int duration_ms,
@@ -281,16 +289,27 @@ void StartGrpcServer(int port, int max_concurrent_requests,
   });
 }
 
+absl::StatusOr<ToolDataResult> XSpaceToToolsDataWithStatus(
+    std::vector<std::string> xspace_paths, const std::string& tool_name,
+    const ToolOptions& tool_options) {
+  absl::StatusOr<SessionSnapshot> session_snapshot = SessionSnapshot::Create(
+      std::move(xspace_paths), /*xspaces=*/std::nullopt);
+  return SessionSnapshotToToolsDataWithStatus(session_snapshot, tool_name,
+                                              tool_options);
+}
+
 absl::StatusOr<std::pair<std::string, bool>> XSpaceToToolsData(
     std::vector<std::string> xspace_paths, const std::string& tool_name,
     const ToolOptions& tool_options) {
-  auto status_or_session_snapshot = SessionSnapshot::Create(
-      std::move(xspace_paths), /*xspaces=*/std::nullopt);
-  return SessionSnapshotToToolsData(status_or_session_snapshot, tool_name,
-                                    tool_options);
+  absl::StatusOr<ToolDataResult> result = XSpaceToToolsDataWithStatus(
+      std::move(xspace_paths), tool_name, tool_options);
+  if (!result.ok()) {
+    return result.status();
+  }
+  return std::make_pair(std::move(result->data), result->ok());
 }
 
-absl::StatusOr<std::pair<std::string, bool>> XSpaceToToolsDataFromByteString(
+absl::StatusOr<ToolDataResult> XSpaceToToolsDataFromByteStringWithStatus(
     std::vector<std::string> xspace_strings,
     std::vector<std::string> xspace_paths, const std::string& tool_name,
     const ToolOptions& tool_options) {
@@ -300,7 +319,10 @@ absl::StatusOr<std::pair<std::string, bool>> XSpaceToToolsDataFromByteString(
   for (const auto& xspace_string : xspace_strings) {
     auto xspace = std::make_unique<XSpace>();
     if (!xspace->ParseFromString(xspace_string)) {
-      return std::make_pair("", false);
+      return ToolDataResult{
+          /*data=*/"",
+          /*status_code=*/absl::StatusCode::kInvalidArgument,
+      };
     }
 
     for (int i = 0; i < xspace->hostnames_size(); ++i) {
@@ -311,10 +333,24 @@ absl::StatusOr<std::pair<std::string, bool>> XSpaceToToolsDataFromByteString(
     xspaces.push_back(std::move(xspace));
   }
 
-  auto status_or_session_snapshot =
+  absl::StatusOr<SessionSnapshot> session_snapshot =
       SessionSnapshot::Create(std::move(xspace_paths), std::move(xspaces));
-  return SessionSnapshotToToolsData(status_or_session_snapshot, tool_name,
-                                    tool_options);
+  return SessionSnapshotToToolsDataWithStatus(session_snapshot, tool_name,
+                                              tool_options);
+}
+
+absl::StatusOr<std::pair<std::string, bool>> XSpaceToToolsDataFromByteString(
+    std::vector<std::string> xspace_strings,
+    std::vector<std::string> xspace_paths, const std::string& tool_name,
+    const ToolOptions& tool_options) {
+  absl::StatusOr<ToolDataResult> result =
+      XSpaceToToolsDataFromByteStringWithStatus(std::move(xspace_strings),
+                                                std::move(xspace_paths),
+                                                tool_name, tool_options);
+  if (!result.ok()) {
+    return result.status();
+  }
+  return std::make_pair(std::move(result->data), result->ok());
 }
 
 }  // namespace pywrap

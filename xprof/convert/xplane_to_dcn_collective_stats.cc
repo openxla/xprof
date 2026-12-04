@@ -44,6 +44,14 @@ namespace profiler {
 
 namespace {
 
+// Allows safe non-empty filename components and empty hostnames when the
+// session snapshot contains a hostless XPlane file.
+bool IsSafeOrHostlessHostname(const SessionSnapshot& session_snapshot,
+                              absl::string_view hostname) {
+  return (hostname.empty() && session_snapshot.HasHost("")) ||
+         xprof::IsSafeFilenameComponent(hostname);
+}
+
 absl::StatusOr<std::pair<bool, std::string>> HasDcnCollectiveStatsCacheFile(
     const SessionSnapshot& session_snapshot) {
   absl::StatusOr<std::pair<bool, std::string>> has_cache_file =
@@ -200,7 +208,7 @@ absl::StatusOr<bool> ConvertMultiXSpaceToDcnCollectiveStats(
 
 absl::StatusOr<DcnSlackAnalysis> GetDcnSlackAnalysisByHostName(
     const SessionSnapshot& session_snapshot, const std::string hostname) {
-  if (!xprof::IsSafeFilenameComponent(hostname) ||
+  if (!IsSafeOrHostlessHostname(session_snapshot, hostname) ||
       (hostname != kAllHostsIdentifier &&
        !session_snapshot.HasHost(hostname))) {
     return absl::InvalidArgumentError("Invalid hostname.");

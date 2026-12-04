@@ -14,13 +14,19 @@
 # ==============================================================================
 """Utility functions for plugin assets."""
 
+import logging
 import os
+import posixpath
+import re
 import urllib.parse
 import fsspec
+
+logger = logging.getLogger("tensorboard.plugins.profile")
 
 _PLUGINS_DIR = "plugins"
 # In the future, if S3 support is needed, "s3://" can be added here.
 _PROTOCOL_PREFIXES = ("gs://",)
+_MULTI_SLASH_RE = re.compile(r"/+")
 
 
 def _get_protocol_from_parsed_url_scheme(scheme: str) -> str:
@@ -56,36 +62,68 @@ def PluginDirectory(logdir, plugin_name):  # pylint: disable=invalid-name
 def walk_with_fsspec(top):
   """Mimics os.walk using fsspec."""
   try:
-    parsed_url = urllib.parse.urlparse(top)
-    protocol = parsed_url.scheme or "file"
-    fs = fsspec.filesystem(protocol)
-
-    # Use a queue for breadth-first traversal
-    queue = [top]
-
-    while queue:
-      current_dir = queue.pop(0)
-      dirnames = []
-      filenames = []
-
-      try:
-        items = fs.listdir(current_dir)
-      except FileNotFoundError:
-        continue  # skip if the directory is not found.
-
-      for item in items:
-        full_path = os.path.join(current_dir, item["name"])
-        if item["type"] == "directory":
-          dirnames.append(item["name"])
-          queue.append(full_path)
-        else:
-          filenames.append(item["name"])
-
-      yield (current_dir, dirnames, filenames)
-
+    fs = get_fs_protocol(top)
+    if not fs.isdir(top):
+      return
   except OSError as e:
-    print(f"An error occurred: {e}")
+    logger.warning("Error walking %s: %s", top, e)
     return
+
+  visited = set()
+  stack = [top]
+  while stack:
+    current_dir = stack.pop()
+    norm_current = _normalize_path_for_comparison(current_dir) or "/"
+    if norm_current in visited:
+      continue
+    visited.add(norm_current)
+
+    try:
+      # Walk one level at a time because AbstractFileSystem.walk drops on_error
+      # on recursive calls.
+      entry = next(
+          fs.walk(current_dir, maxdepth=1, detail=True, on_error="raise"),
+          None,
+      )
+    except OSError as e:
+      logger.warning("Error walking %s: %s", current_dir, e)
+      continue
+    if entry is None:
+      continue
+
+    dirpath, dir_infos, file_infos = entry
+    norm_dirpath = _normalize_path_for_comparison(dirpath) or "/"
+    if norm_dirpath != norm_current and norm_dirpath in visited:
+      continue
+    visited.add(norm_dirpath)
+
+    child_dirs = {}
+    for name, info in dir_infos.items():
+      raw_child_path = str(info.get("name", ""))
+      if not raw_child_path or info.get("islink"):
+        continue
+      child_path = _normalize_path_for_comparison(raw_child_path) or "/"
+      reconstructed_child = _reconstruct_path(top, raw_child_path)
+      norm_reconstructed = (
+          _normalize_path_for_comparison(reconstructed_child) or "/"
+      )
+      if child_path in visited or norm_reconstructed in visited:
+        continue
+      child_dirs[name] = reconstructed_child
+
+    dirnames = list(child_dirs.keys())
+    filenames = [
+        name
+        for name, info in file_infos.items()
+        if name
+        and not info.get("islink")
+        and info.get("type", "file") == "file"
+    ]
+    yield (_reconstruct_path(top, dirpath), dirnames, filenames)
+    # Honor in-place caller pruning of dirnames and preserve DFS order.
+    for name in reversed(dirnames):
+      if name in child_dirs:
+        stack.append(child_dirs[name])
 
 
 def _reconstruct_path(base_path: str, item_path: str) -> str:
@@ -104,28 +142,51 @@ def _reconstruct_path(base_path: str, item_path: str) -> str:
     The item path, with the protocol prepended if necessary.
   """
   prefix = next((p for p in _PROTOCOL_PREFIXES if base_path.startswith(p)), "")
-  return prefix + item_path
+  if prefix and not item_path.startswith(prefix):
+    return prefix + item_path
+  return item_path
+
+
+def _normalize_path_for_comparison(path: str) -> str:
+  """Collapses repeated slashes after any URI scheme and strips trailing ones."""
+  text = str(path).replace("\\", "/")
+  scheme_sep = text.find("://")
+  if scheme_sep != -1:
+    scheme = text[: scheme_sep + 3]
+    remainder = _MULTI_SLASH_RE.sub("/", text[scheme_sep + 3 :])
+    return (scheme + remainder).rstrip("/")
+  return _MULTI_SLASH_RE.sub("/", text).rstrip("/")
 
 
 def iterate_directory_with_fsspec(plugin_dir):
   """Replaces upath.UPath(plugin_dir).iterdir() with fsspec."""
   try:
     fs = get_fs_protocol(plugin_dir)
+    if not fs.isdir(plugin_dir):
+      return
+    normalized_plugin_dir = _normalize_path_for_comparison(plugin_dir)
     for item in fs.listdir(plugin_dir):
-      yield _reconstruct_path(plugin_dir, item["name"])
+      item_name = item["name"] if isinstance(item, dict) else item
+      reconstructed = _reconstruct_path(plugin_dir, item_name)
+      if _normalize_path_for_comparison(reconstructed) == normalized_plugin_dir:
+        continue
+      yield reconstructed
   except FileNotFoundError:
-    # Handle cases where the directory doesn't exist.
-    print(f"Directory not found: {plugin_dir}")
+    logger.debug("Directory not found: %s", plugin_dir)
+    return
+  except OSError as e:
+    logger.warning("Cannot read directory %s: %s", plugin_dir, e)
     return
 
 
 def ListAssets(logdir, plugin_name):  # pylint: disable=invalid-name
+  """Lists asset names available for the given plugin under logdir."""
   plugin_dir = PluginDirectory(logdir, plugin_name)
-  try:
-    # Strip trailing slashes, which listdir() includes for some filesystems.
-    return [
-        x.rstrip("/")[len(plugin_dir) + 1 :]
-        for x in iterate_directory_with_fsspec(plugin_dir)
-    ]
-  except FileNotFoundError:
-    return []
+  # Strip trailing slashes, which listdir() includes for some filesystems.
+  assets = []
+  for path in iterate_directory_with_fsspec(plugin_dir):
+    normalized = path.replace("\\", "/").rstrip("/")
+    name = posixpath.basename(normalized)
+    if name:
+      assets.append(name)
+  return assets

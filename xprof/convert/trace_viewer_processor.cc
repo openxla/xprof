@@ -19,11 +19,11 @@ limitations under the License.
 
 #include "absl/log/log.h"
 #include "absl/status/status.h"
+#include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
 #include "absl/time/clock.h"
 #include "absl/time/time.h"
 #include "google/protobuf/arena.h"
-#include "xla/tsl/platform/errors.h"
 #include "xla/tsl/platform/statusor.h"
 #include "xla/tsl/profiler/convert/xplane_to_trace_events.h"
 #include "tsl/profiler/protobuf/xplane.pb.h"
@@ -31,8 +31,8 @@ limitations under the License.
 #include "xprof/convert/profile_processor_factory.h"
 #include "xprof/convert/repository.h"
 #include "xprof/convert/tool_options.h"
-#include "xprof/convert/xplane_to_trace_container.h"
 #include "xprof/convert/trace_viewer/delta_series/trace_data_to_compressed_delta_series_proto.h"
+#include "xprof/convert/xplane_to_trace_container.h"
 
 namespace xprof {
 
@@ -54,7 +54,8 @@ absl::Status TraceViewerProcessor::ProcessSession(
   }
 
   google::protobuf::Arena arena;
-  TF_ASSIGN_OR_RETURN(XSpace * xspace, session_snapshot.GetXSpace(0, &arena));
+  TF_ASSIGN_OR_RETURN(XSpace * xspace, tensorflow::profiler::GetSanitizedXSpace(
+                                           session_snapshot, 0, &arena));
   PreprocessSingleHostXSpace(xspace, /*step_grouping=*/true,
                              /*derived_timeline=*/true);
   LOG(INFO) << "PreprocessSingleHostXSpace done. Duration: "

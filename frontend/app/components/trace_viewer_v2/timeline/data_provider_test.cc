@@ -10473,7 +10473,7 @@ TEST_F(DataProviderTest,
   timeline_.set_incremental_fetch_enabled(false);
   data_provider_.BeginIncrementalLoad(timeline_);
 
-  // First flush ingests > 250,000 events (activating the 250 ms cooldown).
+  // First flush ingests > 250,000 events (activating the 500 ms cooldown).
   ParsedTraceEvents batch1;
   batch1.flame_events.reserve(250010);
   batch1.flame_events.push_back(CreateProcessEvent(1, "device:TPU:0"));
@@ -10485,8 +10485,8 @@ TEST_F(DataProviderTest,
   ASSERT_TRUE(data_provider_.AppendTraceEventsIncremental(std::move(batch1),
                                                           timeline_));
 
-  // Add a new process + > 200,000 events within 100 ms (< 250 ms): suppressed.
-  fake_now += absl::Milliseconds(100);
+  // Add a new process + > 200,000 events within 250 ms (< 500 ms): suppressed.
+  fake_now += absl::Milliseconds(250);
   ParsedTraceEvents batch2;
   batch2.flame_events.reserve(200010);
   batch2.flame_events.push_back(CreateProcessEvent(2, "device:TPU:1"));
@@ -10499,8 +10499,8 @@ TEST_F(DataProviderTest,
                                                            timeline_));
   EXPECT_TRUE(data_provider_.HasPendingRefetchUpdate());
 
-  // Advance past 250 ms from the initial flush: now flushes cleanly.
-  fake_now += absl::Milliseconds(200);
+  // Advance past 500 ms from the initial flush: now flushes cleanly.
+  fake_now += absl::Milliseconds(300);
   EXPECT_TRUE(data_provider_.AppendTraceEventsIncremental(
       ParsedTraceEvents{}, timeline_,
       DataProvider::TimelineFlushMode::kAutoFlush));
@@ -12219,6 +12219,61 @@ TEST_F(DataProviderTest,
   EXPECT_TRUE(refetch_async_shared->expanded);
   EXPECT_FALSE(refetch_tec_tracks->expanded);
   EXPECT_FALSE(refetch_tec0->expanded);
+}
+
+TEST_F(DataProviderTest,
+       AppendTraceEventsIncrementalDefersFlushOnGlobalCompactionStep) {
+  absl::Time fake_now = absl::UnixEpoch() + absl::Seconds(100);
+  data_provider_.SetNowFnForTest([&fake_now]() { return fake_now; });
+  timeline_.set_incremental_fetch_enabled(true);
+  data_provider_.BeginIncrementalLoad(timeline_);
+
+  // First flush seeds > 250,000 events across 5 processes (below the 600,000
+  // global compaction threshold and per-track compaction threshold).
+  ParsedTraceEvents batch1;
+  batch1.flame_events.reserve(260020);
+  for (int p = 1; p <= 5; ++p) {
+    batch1.flame_events.push_back(
+        CreateProcessEvent(p, absl::StrCat("device:TPU:", p)));
+    batch1.flame_events.push_back(CreateThreadEvent(p, 1, "XLA Ops"));
+    for (int i = 0; i < 52000; ++i) {
+      batch1.flame_events.push_back(MakeSpan(Phase::kComplete, p * 100000 + i,
+                                             p, 1, "op_init", i * 2.0, 1.0));
+    }
+  }
+  ASSERT_TRUE(data_provider_.AppendTraceEventsIncremental(std::move(batch1),
+                                                          timeline_));
+  ASSERT_FALSE(data_provider_.was_compacted());
+
+  // Advance well past the 500 ms flush cooldown and ingest 360,000 more events
+  // across 6 new processes so global compaction triggers (> 600,000 events).
+  // Even though cooldown and process-delta criteria are met, the flush must be
+  // deferred so compaction and full-canvas rebuild do not stack in one step.
+  fake_now += absl::Seconds(2);
+  ParsedTraceEvents batch2;
+  batch2.flame_events.reserve(360020);
+  for (int p = 6; p <= 11; ++p) {
+    batch2.flame_events.push_back(
+        CreateProcessEvent(p, absl::StrCat("device:TPU:", p)));
+    batch2.flame_events.push_back(CreateThreadEvent(p, 1, "XLA Ops"));
+    for (int i = 0; i < 60000; ++i) {
+      batch2.flame_events.push_back(MakeSpan(Phase::kComplete, p * 100000 + i,
+                                             p, 1, "op_more", i * 2.0, 1.0));
+    }
+  }
+  EXPECT_FALSE(data_provider_.AppendTraceEventsIncremental(
+      std::move(batch2), timeline_,
+      DataProvider::TimelineFlushMode::kAutoFlush));
+  EXPECT_TRUE(data_provider_.was_compacted());
+  EXPECT_TRUE(data_provider_.HasPendingRefetchUpdate());
+  EXPECT_TRUE(data_provider_.WouldFlushTimelineNow(timeline_));
+
+  // The subsequent non-compacting step flushes the compacted timeline cleanly.
+  EXPECT_TRUE(data_provider_.AppendTraceEventsIncremental(
+      ParsedTraceEvents{}, timeline_,
+      DataProvider::TimelineFlushMode::kAutoFlush));
+  EXPECT_FALSE(data_provider_.HasPendingRefetchUpdate());
+  data_provider_.FinishIncrementalLoad();
 }
 }  // namespace
 }  // namespace traceviewer

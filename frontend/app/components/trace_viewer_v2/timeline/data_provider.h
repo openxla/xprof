@@ -74,6 +74,10 @@ class DataProvider {
   // Returns true if a refetch is still waiting to flush its timeline update.
   bool HasPendingRefetchUpdate() const;
 
+  // Returns true if an immediate auto-flush would pass mid-stream throttling
+  // checks (cooldown, event delta, and no active viewport animation).
+  bool WouldFlushTimelineNow(const Timeline& timeline) const;
+
   // Clears persistent session metadata and track registries, preserving
   // host-configured default expansion settings. Call
   // `Timeline::ResetForNewDataset()` separately when switching datasets on a

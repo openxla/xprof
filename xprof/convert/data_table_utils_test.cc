@@ -20,6 +20,7 @@ limitations under the License.
 #include <vector>
 
 #include <gtest/gtest.h>
+#include "absl/container/btree_map.h"
 #include "absl/time/time.h"
 #include "nlohmann/json_fwd.hpp"  // from @com_github_nlohmann_json
 #include "nlohmann/json.hpp"
@@ -210,6 +211,40 @@ TEST(TableRowAddCellsTest, AddFormattedDateCell) {
             1678886400);
   EXPECT_TRUE(cells[0]->HasFormattedValue());
   EXPECT_EQ(cells[0]->GetFormattedValue(), "2023-03-15");
+}
+
+TEST(TableRowAddCellsTest, AddNullNumberCell) {
+  DataTable data_table;
+  data_table.AddColumn(TableColumn("metric", "number", "Metric"));
+  data_table.AddRow()->AddNullNumberCell("-");
+
+  std::vector<const TableRow*> rows = data_table.GetRows();
+  ASSERT_EQ(rows.size(), 1);
+  std::vector<const TableCell*> cells = rows[0]->GetCells();
+  ASSERT_EQ(cells.size(), 1);
+  EXPECT_EQ(cells[0]->value->GetType(), kNumberTypeCode);
+  EXPECT_TRUE(cells[0]->value->IsNull());
+  EXPECT_TRUE(cells[0]->GetCellValue().is_null());
+  EXPECT_EQ(cells[0]->GetCellValueStr(), "-");
+  EXPECT_TRUE(cells[0]->HasFormattedValue());
+  EXPECT_EQ(cells[0]->GetFormattedValue(), "-");
+
+  TableCell unformatted_null(new NumberValue(),
+                             absl::btree_map<std::string, std::string>{});
+  EXPECT_FALSE(unformatted_null.HasFormattedValue());
+  EXPECT_EQ(unformatted_null.GetCellValueStr(), "");
+
+  TableCell unformatted_null_text(new TextValue(),
+                                  absl::btree_map<std::string, std::string>{});
+  EXPECT_TRUE(unformatted_null_text.value->IsNull());
+  EXPECT_EQ(unformatted_null_text.GetCellValue(), "");
+  EXPECT_EQ(unformatted_null_text.GetCellValueStr(), "");
+
+  const nlohmann::json parsed_json = nlohmann::json::parse(data_table.ToJson());
+  ASSERT_EQ(parsed_json["rows"].size(), 1);
+  const nlohmann::json& cell_json = parsed_json["rows"][0]["c"][0];
+  EXPECT_TRUE(cell_json["v"].is_null());
+  EXPECT_EQ(cell_json["f"], "-");
 }
 
 }  // namespace

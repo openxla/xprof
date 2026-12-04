@@ -1,5 +1,6 @@
 <div class="section-container">
   <div class="row">
+    @if (dataTable) {
       <category-filter [dataTable]="dataTable" column="Kernel" (changed)="updateFilters($event)">
       </category-filter>
       <category-filter [dataTable]="dataTable" column="Chip" (changed)="updateFilters($event)">
@@ -16,6 +17,7 @@
       </category-filter>
       <string-filter [dataTable]="dataTable" column="Counter" (changed)="updateFilters($event)">
       </string-filter>
+    }
     <mat-checkbox
       [(ngModel)]="showZeroValues"
       (change)="update()"
@@ -25,4 +27,6 @@
   </div>
 </div>
 
-<table [dataView]="dataView" [showRowNumber]="true" [pageSizeOptions]="pageSizeOptions"></table>
+@if (dataView) {
+  <table [dataView]="dataView" [showRowNumber]="true" [pageSizeOptions]="pageSizeOptions"></table>
+}

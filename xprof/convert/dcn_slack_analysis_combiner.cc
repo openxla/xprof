@@ -46,8 +46,10 @@ void DcnSlackAnalysisCombiner::Combine(const DcnSlackAnalysis& slack_analysis) {
                                  slack.send_duration_us() * occurrences);
     summary.set_recv_duration_us(summary.recv_duration_us() +
                                  slack.recv_duration_us() * occurrences);
-    summary.set_host_stall_us(summary.host_stall_us() +
-                              slack.host_stall_us() * occurrences);
+    summary.set_host_stall_us(
+        summary.host_stall_us() +
+        slack.host_stall_us() *
+            static_cast<int64_t>(slack.host_events_count()));
     summary.set_occurrences(summary.occurrences() + slack.occurrences());
     summary.set_bytes_transmitted_over_network(
         slack.bytes_transmitted_over_network());
@@ -55,7 +57,7 @@ void DcnSlackAnalysisCombiner::Combine(const DcnSlackAnalysis& slack_analysis) {
     summary.set_send_op_name(slack.send_op_name());
     summary.set_transfer_type(slack.transfer_type());
     summary.set_host_events_count(summary.host_events_count() +
-                                  slack.host_events_count() * occurrences);
+                                  slack.host_events_count());
   }
 }
 
@@ -81,7 +83,7 @@ DcnSlackAnalysis DcnSlackAnalysisCombiner::Finalize() {
     slack->set_recv_duration_us(
         SafeDivide(summary.recv_duration_us(), summary.occurrences()));
     slack->set_host_stall_us(
-        SafeDivide(summary.host_stall_us(), summary.occurrences()));
+        SafeDivide(summary.host_stall_us(), summary.host_events_count()));
     slack->set_occurrences(summary.occurrences());
     slack->set_bytes_transmitted_over_network(
         summary.bytes_transmitted_over_network());

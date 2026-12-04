@@ -101,20 +101,31 @@ export class PerfCounters extends Dashboard implements OnDestroy {
       });
   }
 
+  private resetTable() {
+    this.resetDashboard();
+    this.dataView = undefined;
+  }
+
   override parseData(data: SimpleDataTable | null) {
     if (!data) {
       this.pendingData = null;
-      this.dataTable = undefined;
-      this.dataView = undefined;
+      this.deviceType = '';
+      this.resetTable();
       return;
     }
     if (!this.ensureChartPackagesLoaded(data)) return;
 
     const dataTable = new google.visualization.DataTable(data);
 
-    this.deviceType = dataTable.getTableProperty('device_type');
+    this.deviceType = dataTable.getTableProperty('device_type') ?? '';
 
     const counterColumnIndex = dataTable.getColumnIndex('Counter');
+    const valueColumnIndex = dataTable.getColumnIndex('Value (Hex)');
+    if (counterColumnIndex === -1 || valueColumnIndex === -1) {
+      this.resetTable();
+      return;
+    }
+
     // Show 'Description' values as tooltips over the 'Counter' values.
     const descriptionColumnIndex = dataTable.getColumnIndex('Description');
     if (descriptionColumnIndex !== -1) {
@@ -128,7 +139,6 @@ export class PerfCounters extends Dashboard implements OnDestroy {
     }
 
     // Visible columns
-    const valueColumnIndex = dataTable.getColumnIndex('Value (Hex)');
     this.columns = [
       counterColumnIndex,
       {sourceColumn: valueColumnIndex, label: 'Value (Dec)'},

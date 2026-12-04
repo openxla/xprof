@@ -2135,14 +2135,15 @@ cc_library(
     }),
     deps = [
         ":data_table_utils",
-        ":repository",
         ":tool_options",
         ":unified_session_snapshot",
         "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/strings:str_format",
         "@com_google_protobuf//:protobuf",
         "@tsl//tsl/profiler/protobuf:xplane_proto_cc",
         "@xla//xla/tsl/profiler/utils:tf_xplane_visitor",
+        "@xla//xla/tsl/profiler/utils:trace_utils",
         "@xla//xla/tsl/profiler/utils:xplane_schema",
         "@xla//xla/tsl/profiler/utils:xplane_visitor",
     ] + select({
@@ -2160,6 +2161,8 @@ cc_test(
         ":repository",
         ":tool_options",
         ":xplane_to_perf_counters",
+        "@com_github_nlohmann_json//:json",
+        "@com_google_absl//absl/container:flat_hash_map",
         "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/strings",
         "@com_google_googletest//:gtest_main",
@@ -3017,6 +3020,18 @@ cc_library(
     ],
 )
 
+cc_test(
+    name = "process_megascale_dcn_test",
+    srcs = ["process_megascale_dcn_test.cc"],
+    deps = [
+        ":data_table_utils",
+        ":process_megascale_dcn",
+        "//plugin/xprof/protobuf:dcn_slack_analysis_proto_cc",
+        "@com_github_nlohmann_json//:json",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
 cc_library(
     name = "xspace_to_dcn_slack_analysis",
     srcs = ["xspace_to_dcn_slack_analysis.cc"],
@@ -3081,6 +3096,7 @@ cc_library(
         "@tsl//tsl/profiler/protobuf:xplane_proto_cc",
         "@xla//xla/tsl/platform:errors",
         "@xla//xla/tsl/platform:statusor",
+        "@xla//xla/tsl/profiler/utils:tpu_xplane_utils",
         "@xla//xla/tsl/profiler/utils:xplane_schema",
         "@xla//xla/tsl/profiler/utils:xplane_utils",
         "@xla//xla/tsl/profiler/utils:xplane_visitor",
@@ -3460,7 +3476,6 @@ cc_library(
     hdrs = ["data_table_utils.h"],
     deps = [
         "@com_github_nlohmann_json//:json",
-        "@com_google_absl//absl/base:core_headers",
         "@com_google_absl//absl/container:btree",
         "@com_google_absl//absl/log:check",
         "@com_google_absl//absl/strings",
@@ -3489,6 +3504,7 @@ cc_test(
     deps = [
         ":data_table_utils",
         "@com_github_nlohmann_json//:json",
+        "@com_google_absl//absl/container:btree",
         "@com_google_absl//absl/time",
         "@com_google_googletest//:gtest",
         "@com_google_googletest//:gtest_main",

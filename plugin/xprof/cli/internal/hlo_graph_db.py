@@ -774,8 +774,15 @@ class HloGraphDb:
       for cc in called_tuple:
         self.comp_callers.setdefault(cc, []).append(rec.id)
 
-  def _ensure_all_indexed(self) -> None:
-    """Indexes all remaining unindexed computations on demand."""
+  def ensure_all_indexed(self) -> None:
+    """Indexes all computations that are not indexed yet.
+
+    `from_text` and `from_proto` index only the entry computation. They index
+    the other computations when a lookup needs them. Call this method before
+    you read the public maps (for example `comp_instr_ids` or `id_to_instr`)
+    when you need all computations of the module in them. Calls after the
+    first one have no effect.
+    """
     while self._unindexed_comp_map:
       c_name, comp = self._unindexed_comp_map.popitem()
       self._index_proto_computation(comp, comp_name=c_name)
@@ -874,7 +881,7 @@ class HloGraphDb:
     if isinstance(identifier, int):
       if identifier in self.id_to_instr:
         return identifier
-      self._ensure_all_indexed()
+      self.ensure_all_indexed()
       return identifier if identifier in self.id_to_instr else None
 
     clean = identifier.strip()
@@ -1265,7 +1272,7 @@ class HloGraphDb:
       self, source: str, target: str, max_depth: int = 50
   ) -> dict[str, Any]:
     """Finds a directed or undirected shortest path between ops."""
-    self._ensure_all_indexed()
+    self.ensure_all_indexed()
     src_id = self.resolve_node_id(source)
     dst_id = self.resolve_node_id(target)
     if src_id is None or dst_id is None:
@@ -1663,7 +1670,7 @@ class HloGraphDb:
       return self._sqlite_conn
 
     # Unconditionally index all computations for SQLite queries.
-    self._ensure_all_indexed()
+    self.ensure_all_indexed()
 
     conn = sqlite3.connect(":memory:")
     conn.row_factory = sqlite3.Row

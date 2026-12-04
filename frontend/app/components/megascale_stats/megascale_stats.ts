@@ -12,7 +12,10 @@ import {SimpleDataTable} from 'org_xprof/frontend/app/common/interfaces/data_tab
 import {Diagnostics} from 'org_xprof/frontend/app/common/interfaces/diagnostics';
 import {HostMetadata} from 'org_xprof/frontend/app/common/interfaces/hosts';
 import {
+  createSessionIdResolver,
+  getSessionIdFromParams,
   parseDiagnosticsDataTable,
+  resolveHostFromParams,
   setLoadingState,
 } from 'org_xprof/frontend/app/common/utils/utils';
 import {TABLE_OPTIONS} from 'org_xprof/frontend/app/components/chart/chart_options';
@@ -24,7 +27,7 @@ import {
 } from 'org_xprof/frontend/app/services/data_service_v2/data_service_v2_interface';
 import {setCurrentToolStateAction} from 'org_xprof/frontend/app/store/actions';
 import {getHostsState} from 'org_xprof/frontend/app/store/selectors';
-import {combineLatest, ReplaySubject} from 'rxjs';
+import {combineLatest, ReplaySubject, Subscription} from 'rxjs';
 import {takeUntil} from 'rxjs/operators';
 
 const MEGASCALE_STATS_INDEX = 0;
@@ -42,6 +45,7 @@ export class MegascaleStats extends Dashboard implements OnDestroy {
   tool = 'megascale_stats';
   /** Handles on-destroy Subject, used to unsubscribe. */
   private readonly destroyed = new ReplaySubject<void>(1);
+  private dataSubscription?: Subscription;
   private readonly throbber = new Throbber(this.tool);
   private readonly dataService: DataServiceV2Interface = inject(
     DATA_SERVICE_INTERFACE_TOKEN,
@@ -51,7 +55,7 @@ export class MegascaleStats extends Dashboard implements OnDestroy {
   host = '';
   hostList: string[] = [];
 
-  diagnostics: Diagnostics = {info: [], warnings: [], errors: []};
+  diagnostics: Diagnostics = parseDiagnosticsDataTable(null);
 
   isExpanded = false;
 
@@ -71,11 +75,13 @@ export class MegascaleStats extends Dashboard implements OnDestroy {
 
   constructor() {
     super();
+    const resolveSessionId = createSessionIdResolver();
     combineLatest([this.route.params, this.route.queryParams])
       .pipe(takeUntil(this.destroyed))
       .subscribe(([params, queryParams]) => {
-        this.sessionId = params['sessionId'] || this.sessionId;
-        this.processQueryParams(queryParams);
+        const prevSessionId = this.sessionId;
+        this.sessionId = resolveSessionId(params, queryParams, this.sessionId);
+        this.processQueryParams(queryParams, prevSessionId);
         this.update();
       });
     this.store.dispatch(setCurrentToolStateAction({currentTool: this.tool}));
@@ -95,45 +101,42 @@ export class MegascaleStats extends Dashboard implements OnDestroy {
       });
   }
 
-  processQueryParams(params: Params) {
-    this.sessionId = params['run'] || params['sessionId'] || this.sessionId;
+  processQueryParams(params: Params, prevSessionId = this.sessionId) {
+    this.sessionId = getSessionIdFromParams(undefined, params, this.sessionId);
     this.tool = params['tag'] || this.tool;
-    this.host = params['host'] || this.host;
+    this.host = resolveHostFromParams(
+      params,
+      prevSessionId,
+      this.sessionId,
+      this.host,
+    );
   }
 
   update() {
     if (!this.isExpanded) {
+      this.cancelInFlightRequest();
       return;
     }
 
+    this.dataSubscription?.unsubscribe();
     setLoadingState(true, this.store, 'Loading Megascale Stats data');
 
     this.throbber.start();
 
-    this.dataService
+    this.dataSubscription = this.dataService
       .getData(this.sessionId, this.tool, this.host)
       .pipe(takeUntil(this.destroyed))
-      .subscribe((data) => {
-        this.throbber.stop();
-        setLoadingState(false, this.store);
-
-        if (data) {
-          const d = data as SimpleDataTable[] | null;
-          if (d) {
-            if (d.hasOwnProperty(DIAGNOSTICS_INDEX)) {
-              this.diagnostics = parseDiagnosticsDataTable(
-                d[DIAGNOSTICS_INDEX],
-              );
-            }
-            if (d.hasOwnProperty(MEGASCALE_STATS_INDEX)) {
-              this.parseData(d[MEGASCALE_STATS_INDEX]);
-              this.dataInfo = {
-                ...this.dataInfo,
-                data: d[MEGASCALE_STATS_INDEX],
-              };
-            }
-          }
-        }
+      .subscribe({
+        next: (data) => {
+          this.throbber.stop();
+          setLoadingState(false, this.store);
+          this.applyData(data as SimpleDataTable[] | null);
+        },
+        error: () => {
+          this.throbber.setActive(false);
+          setLoadingState(false, this.store);
+          this.clearData();
+        },
       });
   }
 
@@ -151,6 +154,15 @@ export class MegascaleStats extends Dashboard implements OnDestroy {
 
   onPanelClosed() {
     this.isExpanded = false;
+    this.cancelInFlightRequest();
+  }
+
+  private cancelInFlightRequest(): void {
+    if (this.dataSubscription && !this.dataSubscription.closed) {
+      this.dataSubscription.unsubscribe();
+      this.throbber.setActive(false);
+      setLoadingState(false, this.store);
+    }
   }
 
   openPerfetto() {
@@ -173,9 +185,47 @@ export class MegascaleStats extends Dashboard implements OnDestroy {
 
   ngOnDestroy() {
     // Unsubscribes all pending subscriptions.
+    this.throbber.setActive(false);
     setLoadingState(false, this.store);
     this.pendingData = null;
     this.destroyed.next();
     this.destroyed.complete();
+  }
+
+  private applyData(data: SimpleDataTable[] | null): void {
+    if (!data || data.length === 0) {
+      this.clearData();
+      return;
+    }
+
+    this.diagnostics = parseDiagnosticsDataTable(
+      data[DIAGNOSTICS_INDEX] ?? null,
+    );
+
+    if (data[MEGASCALE_STATS_INDEX] != null) {
+      this.parseData(data[MEGASCALE_STATS_INDEX]);
+      this.dataInfo = {
+        ...this.dataInfo,
+        data: data[MEGASCALE_STATS_INDEX],
+      };
+    } else {
+      this.clearTableData();
+    }
+  }
+
+  private clearTableData(): void {
+    this.filters.clear();
+    this.parseData(null);
+    this.dataInfo = {
+      ...this.dataInfo,
+      data: null,
+      dataProvider: new DefaultDataProvider(),
+      filters: [],
+    };
+  }
+
+  private clearData(): void {
+    this.diagnostics = parseDiagnosticsDataTable(null);
+    this.clearTableData();
   }
 }

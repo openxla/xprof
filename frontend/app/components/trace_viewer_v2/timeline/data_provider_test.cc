@@ -317,6 +317,79 @@ TEST_F(DataProviderTest, GetProcessMappingsSplitsSpaceTokens) {
   EXPECT_EQ(map.at(2), "hostNameB");
 }
 
+TEST_F(DataProviderTest, GetProcessNamesReturnsFullNamesAndResets) {
+  const std::vector<TraceEvent> events = {
+      CreateMetadataEvent(std::string(kProcessName), 1, 0,
+                          "hostNameA /device:TPU:0"),
+      CreateMetadataEvent(std::string(kProcessName), 2, 0, "hostNameB")};
+
+  data_provider_.ProcessTraceEvents({events, {}}, timeline_);
+
+  const absl::flat_hash_map<ProcessId, std::string> names =
+      data_provider_.GetProcessNames();
+  EXPECT_EQ(names.size(), 2);
+  EXPECT_EQ(names.at(1), "hostNameA /device:TPU:0");
+  EXPECT_EQ(names.at(2), "hostNameB");
+
+  data_provider_.Reset();
+  EXPECT_TRUE(data_provider_.GetProcessNames().empty());
+}
+
+TEST_F(DataProviderTest,
+       GetProcessNamesTrimsAndExcludesEmptyAndSyntheticNames) {
+  const std::vector<TraceEvent> events = {
+      CreateMetadataEvent(std::string(kProcessName), 1, 0,
+                          "hostNameA /device:TPU:0"),
+      CreateMetadataEvent(std::string(kProcessName), 2, 0, "hostNameB"),
+      CreateMetadataEvent(std::string(kProcessName), 3, 0, "Host CPUs"),
+      CreateMetadataEvent(std::string(kProcessName), 4, 0,
+                          std::string(kAsyncXlaOps)),
+      CreateMetadataEvent(std::string(kProcessName), 5, 0, "Async Workers"),
+      CreateMetadataEvent(std::string(kProcessName), 6, 0, "  async workers  "),
+      CreateMetadataEvent(std::string(kProcessName), 7, 0,
+                          std::string(kDataMotionLayersUtilization)),
+      CreateMetadataEvent(std::string(kProcessName), 8, 0, "/device:TPU:0"),
+      CreateMetadataEvent(std::string(kProcessName), 9, 0, "/host:CPU"),
+      CreateMetadataEvent(std::string(kProcessName), 10, 0, "/device:GPU:0"),
+      CreateMetadataEvent(std::string(kProcessName), 11, 0, " /device:TPU:1 "),
+      CreateMetadataEvent(std::string(kProcessName), 12, 0, ""),
+      CreateMetadataEvent(std::string(kProcessName), 13, 0, "   \t  "),
+  };
+
+  data_provider_.ProcessTraceEvents({events, {}}, timeline_);
+
+  EXPECT_THAT(
+      data_provider_.GetProcessNames(),
+      UnorderedElementsAre(Pair(1, "hostNameA /device:TPU:0"),
+                           Pair(2, "hostNameB"), Pair(3, "Host CPUs"),
+                           Pair(8, "/device:TPU:0"), Pair(9, "/host:CPU"),
+                           Pair(10, "/device:GPU:0"),
+                           Pair(11, "/device:TPU:1")));
+}
+
+TEST_F(DataProviderTest,
+       GetProcessMappingsExcludesSyntheticDeviceOnlyAndLeadingSpaceNames) {
+  const std::vector<TraceEvent> events = {
+      CreateMetadataEvent(std::string(kProcessName), 1, 0,
+                          "hostNameA /device:TPU:0"),
+      CreateMetadataEvent(std::string(kProcessName), 2, 0, "hostNameB"),
+      CreateMetadataEvent(std::string(kProcessName), 3, 0, "Host CPUs"),
+      CreateMetadataEvent(std::string(kProcessName), 4, 0,
+                          std::string(kAsyncXlaOps)),
+      CreateMetadataEvent(std::string(kProcessName), 5, 0, "Async Workers"),
+      CreateMetadataEvent(std::string(kProcessName), 6, 0,
+                          std::string(kDataMotionLayersUtilization)),
+      CreateMetadataEvent(std::string(kProcessName), 7, 0, "/device:TPU:0"),
+      CreateMetadataEvent(std::string(kProcessName), 8, 0, " /device:TPU:1"),
+  };
+
+  data_provider_.ProcessTraceEvents({events, {}}, timeline_);
+
+  EXPECT_THAT(data_provider_.GetProcessMappings(),
+              UnorderedElementsAre(Pair(1, "hostNameA"), Pair(2, "hostNameB"),
+                                   Pair(3, "Host")));
+}
+
 TEST_F(DataProviderTest, ProcessMetadataEventsWithEmptyName) {
   const std::vector<TraceEvent> events = {
       CreateMetadataEvent(std::string(kProcessName), 1, 0, ""),

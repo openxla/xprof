@@ -11,6 +11,7 @@
 #include <tuple>
 #include <utility>
 
+#include "absl/container/flat_hash_map.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
 #include "tsl/profiler/lib/context_types.h"
@@ -488,6 +489,20 @@ emscripten::val GetAllFlowCategories() {
   return categories;
 }
 
+namespace {
+
+emscripten::val ProcessMapToJsObject(
+    const absl::flat_hash_map<traceviewer::ProcessId, std::string>&
+        pid_to_name) {
+  emscripten::val dict = emscripten::val::object();
+  for (const auto& [pid, name] : pid_to_name) {
+    dict.set(static_cast<double>(pid), name);
+  }
+  return dict;
+}
+
+}  // namespace
+
 EMSCRIPTEN_BINDINGS(trace_event_parser) {
   // Bind std::vector<std::string>
   emscripten::register_vector<std::string>("StringVector");
@@ -504,16 +519,16 @@ EMSCRIPTEN_BINDINGS(trace_event_parser) {
       .function("getFlowCategories",
                 &traceviewer::DataProvider::GetFlowCategories)
       .function("reset", &traceviewer::DataProvider::Reset)
-      .function(
-          "getProcessMappings",
-          emscripten::optional_override(
-              [](const traceviewer::DataProvider& dp) {
-                emscripten::val dict = emscripten::val::object();
-                for (const auto& [pid, host_part] : dp.GetProcessMappings()) {
-                  dict.set(static_cast<double>(pid), host_part);
-                }
-                return dict;
-              }));
+      .function("getProcessMappings",
+                emscripten::optional_override(
+                    [](const traceviewer::DataProvider& dp) {
+                      return ProcessMapToJsObject(dp.GetProcessMappings());
+                    }))
+      .function("getProcessNames",
+                emscripten::optional_override(
+                    [](const traceviewer::DataProvider& dp) {
+                      return ProcessMapToJsObject(dp.GetProcessNames());
+                    }));
 
   emscripten::function(
       "processTraceEvents",

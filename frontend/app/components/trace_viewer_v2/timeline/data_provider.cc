@@ -24,6 +24,7 @@
 #include "absl/container/flat_hash_map.h"
 #include "absl/container/flat_hash_set.h"
 #include "absl/log/log.h"
+#include "absl/strings/ascii.h"
 #include "absl/strings/match.h"
 #include "absl/strings/numbers.h"
 #include "absl/strings/str_cat.h"
@@ -5629,13 +5630,23 @@ const std::vector<int>& DataProvider::GetFlowCategories() const {
   return present_flow_categories_;
 }
 
+namespace {
+
+// Returns true if `process_name` is a synthetic/internal trace entry that
+// should be excluded from process filter lookups.
+bool IsSyntheticProcessName(absl::string_view process_name) {
+  return absl::EqualsIgnoreCase(process_name, kAsyncXlaOps) ||
+         absl::EqualsIgnoreCase(process_name, kDataMotionLayersUtilization) ||
+         absl::StartsWithIgnoreCase(process_name, "Async ");
+}
+
+}  // namespace
+
 absl::flat_hash_map<ProcessId, std::string> DataProvider::GetProcessMappings()
     const {
   absl::flat_hash_map<ProcessId, std::string> map;
   for (const auto& [pid, process_name] : process_names_) {
-    if (absl::EqualsIgnoreCase(process_name, kAsyncXlaOps) ||
-        absl::EqualsIgnoreCase(process_name, kDataMotionLayersUtilization) ||
-        absl::StartsWithIgnoreCase(process_name, "Async ")) {
+    if (IsSyntheticProcessName(process_name)) {
       continue;
     }
     std::string host_part = process_name.substr(0, process_name.find(' '));
@@ -5644,6 +5655,20 @@ absl::flat_hash_map<ProcessId, std::string> DataProvider::GetProcessMappings()
     }
   }
   return map;
+}
+
+absl::flat_hash_map<ProcessId, std::string> DataProvider::GetProcessNames()
+    const {
+  absl::flat_hash_map<ProcessId, std::string> names;
+  for (const auto& [pid, process_name] : process_names_) {
+    const absl::string_view trimmed_name =
+        absl::StripAsciiWhitespace(process_name);
+    if (trimmed_name.empty() || IsSyntheticProcessName(trimmed_name)) {
+      continue;
+    }
+    names[pid] = std::string(trimmed_name);
+  }
+  return names;
 }
 
 namespace internal {

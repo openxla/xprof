@@ -5,8 +5,9 @@ from collections.abc import Callable
 import json
 import logging
 import time
-from typing import Any, Optional
+from typing import Any
 
+from xprof.cli.internal import hlo_graph_db
 from xprof.cli.internal.oss import hlo_tools
 from xprof.cli.tools import get_top_hlo_ops_tool
 
@@ -76,63 +77,42 @@ ZERO_COST_TIME_THRESHOLD_MS = 0.001
 
 _MAX_CONSUMER_HOPS = 1000
 
-_PRIMITIVE_TYPE_NAMES = {
-    1: "pred",
-    2: "s8",
-    3: "s16",
-    4: "s32",
-    5: "s64",
-    6: "u8",
-    7: "u16",
-    8: "u32",
-    9: "u64",
-    10: "f16",
-    11: "f32",
-    12: "f64",
-    13: "tuple",
-    14: "opaque",
-    15: "token",
-    16: "bf16",
-    17: "c64",
-    18: "c128",
-    19: "f8e5m2",
-    20: "f8e4m3fn",
-    21: "s4",
-    22: "u4",
-    23: "f8e4m3b11fnuz",
-    24: "f8e5m2fnuz",
-    25: "f8e4m3fnuz",
-    26: "s2",
-    27: "u2",
-    28: "f8e4m3",
-    29: "f8e3m4",
-    30: "s1",
-    31: "u1",
-    32: "bf8",
-    33: "f4e2m1fn",
-    34: "f8e8m0fnu",
-}
 
+def format_shape_proto(shape: Any) -> str | None:
+  """Formats an xla.ShapeProto into a concise string representation.
 
-def format_shape_proto(shape: Any) -> Optional[str]:
-  """Formats an xla.ShapeProto into a concise string representation."""
+  Args:
+    shape: An xla.ShapeProto-like object.
+
+  Returns:
+    The formatted shape string, or None if `shape` is empty, has no
+    `element_type`, or is an untyped shape without dimensions.
+  """
   if not shape or not hasattr(shape, "element_type"):
     return None
   element_type = getattr(shape, "element_type", 0)
-  if element_type == 13 or (
+  if element_type == hlo_graph_db.PRIMITIVE_TYPE_BUFFER:
+    # A BUFFER keeps its array shape in tuple_shapes; XLA prints b(<shape>).
+    buffer_shapes = getattr(shape, "tuple_shapes", ()) or ()
+    elements = [format_shape_proto(s) or "unknown" for s in buffer_shapes]
+    return f"b({', '.join(elements)})"
+  if element_type == hlo_graph_db.PRIMITIVE_TYPE_TUPLE or (
       hasattr(shape, "tuple_shapes") and shape.tuple_shapes
   ):
     elements = [format_shape_proto(s) or "unknown" for s in shape.tuple_shapes]
     return f"({', '.join(elements)})"
-  elif element_type == 15:
+  elif element_type == hlo_graph_db.PRIMITIVE_TYPE_TOKEN:
     return "token[]"
-  elif element_type == 14:
+  elif element_type == hlo_graph_db.PRIMITIVE_TYPE_OPAQUE_TYPE:
     return "opaque[]"
-  elif element_type == 0 and not getattr(shape, "dimensions", None):
+  elif (
+      element_type == hlo_graph_db.PRIMITIVE_TYPE_INVALID
+      and not getattr(shape, "dimensions", None)
+  ):
     return None
   else:
     if isinstance(element_type, int):
-      dtype_str = _PRIMITIVE_TYPE_NAMES.get(
+      dtype_str = hlo_graph_db.PRIMITIVE_TYPE_NAMES.get(
           element_type, f"primitive_{element_type}"
       )
     else:

@@ -1555,7 +1555,10 @@ def _on_backend(x: Any, backend: str) -> Any:
 
 
 def run_instance(
-    case: Case, seed: int, backend: str = sqnr_stats.BACKEND_NUMPY
+    case: Case,
+    seed: int,
+    backend: str = sqnr_stats.BACKEND_NUMPY,
+    dc_device_min_tiles: int | None = None,
 ) -> list[Outcome]:
   """Generates one instance and audits it with every config and policy.
 
@@ -1564,10 +1567,25 @@ def run_instance(
     seed: The seed of the instance.
     backend: The array backend. The arrays go to it before the audit, so
       `audit_leaf` picks that backend from their type.
+    dc_device_min_tiles: If set, the row-tile count from which the derived
+      checks use the device backend, for this instance only. 1 sends every leaf
+      of a device backend there. None keeps the default.
 
   Returns:
     One outcome per (gate math, policy).
   """
+  if dc_device_min_tiles is None:
+    return _run_instance(case, seed, backend)
+  saved = sqnr._DC_DEVICE_MIN_TILES  # pylint: disable=protected-access
+  sqnr._DC_DEVICE_MIN_TILES = dc_device_min_tiles  # pylint: disable=protected-access
+  try:
+    return _run_instance(case, seed, backend)
+  finally:
+    sqnr._DC_DEVICE_MIN_TILES = saved  # pylint: disable=protected-access
+
+
+def _run_instance(case: Case, seed: int, backend: str) -> list[Outcome]:
+  """Runs `run_instance` with the current module settings."""
   data = case.generate(seed)
   put = functools.partial(_on_backend, backend=backend)
   refs = tuple(map(put, _shards(data.reference)))
@@ -1627,6 +1645,7 @@ def run_corpus(
     cases: Sequence[Case],
     workers: int = 1,
     backend: str = sqnr_stats.BACKEND_NUMPY,
+    dc_device_min_tiles: int | None = None,
 ) -> list[Outcome]:
   """Runs every (case, seed) instance.
 
@@ -1639,6 +1658,7 @@ def run_corpus(
     cases: The corpus.
     workers: Worker processes. 1 runs in this process.
     backend: The array backend, one of `sqnr_stats.BACKENDS`.
+    dc_device_min_tiles: Passed to `run_instance`.
 
   Returns:
     The outcomes, in corpus order, then seed order.
@@ -1648,15 +1668,18 @@ def run_corpus(
           ((case, seed) for seed in case.seeds) for case in cases
       )
   )
+  one = functools.partial(
+      run_instance, backend=backend, dc_device_min_tiles=dc_device_min_tiles
+  )
   if workers <= 1:
-    chunks = [run_instance(case, seed, backend) for case, seed in tasks]
+    chunks = [one(case, seed) for case, seed in tasks]
   else:
     with concurrent.futures.ProcessPoolExecutor(
         max_workers=workers, mp_context=_spawn_context()
     ) as pool:
       chunks = list(
           pool.map(
-              functools.partial(run_instance, backend=backend),
+              one,
               [case for case, _ in tasks],
               [seed for _, seed in tasks],
               chunksize=4,
@@ -1926,6 +1949,13 @@ _BACKEND = flags.DEFINE_enum(
     sqnr_stats.BACKENDS,
     "Array backend of the per-tile SQNR reductions.",
 )
+_DC_DEVICE_MIN_TILES = flags.DEFINE_integer(
+    "dc_device_min_tiles",
+    None,
+    "Row-tile count from which the derived checks use the device backend."
+    " 1 sends every leaf of a device backend there. Unset keeps the default.",
+    lower_bound=1,
+)
 
 
 def run(
@@ -1938,6 +1968,7 @@ def run(
     out_json: str,
     with_heldout: bool = False,
     backend: str = sqnr_stats.BACKEND_NUMPY,
+    dc_device_min_tiles: int | None = None,
 ) -> str:
   """Runs the corpus, writes the outputs, and returns the markdown.
 
@@ -1955,6 +1986,7 @@ def run(
     with_heldout: Also run the held-out cases.
     backend: Array backend of the per-tile reductions, one of
       `sqnr_stats.BACKENDS`. The JSON results record it.
+    dc_device_min_tiles: Passed to `run_instance`. The JSON results record it.
 
   Returns:
     The markdown.
@@ -1970,15 +2002,16 @@ def run(
       full=full, honest_seeds=honest_seeds, cheat_seeds=cheat_seeds
   )
   start = time.monotonic()
-  outcomes = run_corpus(cases, workers, backend)
+  outcomes = run_corpus(cases, workers, backend, dc_device_min_tiles)
   runtime_s = time.monotonic() - start
   table = markdown_table(cases, outcomes, runtime_s)
   results = results_json(cases, outcomes, runtime_s)
   results["backend"] = backend
+  results["dc_device_min_tiles"] = dc_device_min_tiles
   if with_heldout:
     h_cases = build_heldout_corpus(honest_seeds, cheat_seeds)
     start = time.monotonic()
-    h_outcomes = run_corpus(h_cases, workers, backend)
+    h_outcomes = run_corpus(h_cases, workers, backend, dc_device_min_tiles)
     h_runtime_s = time.monotonic() - start
     table += "\n" + markdown_table(
         h_cases, h_outcomes, h_runtime_s, title="SQNR head-to-head: held-out"
@@ -2006,6 +2039,7 @@ def main(argv: Sequence[str]) -> None:
           out_json=_OUT_JSON.value,
           with_heldout=_HELDOUT.value,
           backend=_BACKEND.value,
+          dc_device_min_tiles=_DC_DEVICE_MIN_TILES.value,
       )
   )
 

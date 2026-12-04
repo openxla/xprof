@@ -35,6 +35,8 @@ using ::testing::Each;
 using ::testing::ElementsAre;
 using ::testing::Eq;
 using ::testing::Field;
+using ::testing::Matcher;
+using ::testing::Property;
 using ::testing::Test;
 
 template <typename T>
@@ -294,6 +296,7 @@ void ConfigureCompactionBudget(Timeline& timeline, size_t max_entries = 16,
 
 class TestTimeline : public Timeline {
  public:
+  using Timeline::CompactTimelineDataToMipOverview;
   using Timeline::GetGroupTop;
   using Timeline::Timeline;
 };
@@ -3095,6 +3098,422 @@ TEST_F(TimelineCompactionImGuiFixture,
   }
 }
 
+constexpr int kFullFidelityDenseEvents = 300;
+
+struct OverviewFlags {
+  bool is_compacted = false;
+  bool full_trace_loaded = false;
+  bool window_at_full_resolution = false;
+};
+
+constexpr OverviewFlags kPartialOverview = {};
+constexpr OverviewFlags kCompactedOverview = {.is_compacted = true};
+constexpr OverviewFlags kFullResOverview = {
+    .full_trace_loaded = true,
+    .window_at_full_resolution = true,
+};
+
+void SetOverviewFlags(Timeline& timeline, const OverviewFlags& flags) {
+  timeline.set_is_compacted(flags.is_compacted);
+  timeline.set_full_trace_loaded(flags.full_trace_loaded);
+  timeline.set_window_at_full_resolution(flags.window_at_full_resolution);
+}
+
+Matcher<const Timeline&> HasOverviewFlags(const OverviewFlags& flags) {
+  return AllOf(
+      Property("is_compacted", &Timeline::is_compacted, flags.is_compacted),
+      Property("full_trace_loaded", &Timeline::full_trace_loaded,
+               flags.full_trace_loaded),
+      Property("window_at_full_resolution",
+               &Timeline::window_at_full_resolution,
+               flags.window_at_full_resolution));
+}
+
+FlameChartTimelineData MakeContiguousUnpackedData(
+    int count = kFullFidelityDenseEvents) {
+  return MakeSingleLevelUnpackedData(
+      {.count = count, .duration = 5.0, .contiguous = true});
+}
+
+FlameChartTimelineData MakeSingleLevelPackedData(int count) {
+  const size_t event_count = static_cast<size_t>(count);
+  FlameChartTimelineData data;
+  data.interned_string_pool = {"", "DenseOp"};
+  data.ReservePacked(event_count);
+  AppendPackedTimestamps(data, event_count, /*start_offset_ps=*/0ULL,
+                         /*step_ps=*/10'000'000ULL,
+                         /*duration_ps=*/5'000'000ULL);
+  data.compact_name_u16_.resize(event_count);
+  data.level_offsets = {0, event_count};
+  Group group = MakeThreadGroup("T0", -1, 0, 1, /*expanded=*/true, 1, 10);
+  group.local_name_ids = {1};
+  data.groups = {std::move(group)};
+  return data;
+}
+
+TEST_F(TimelineCompactionImGuiFixture,
+       FullFidelityModeBudgetBoundariesAndFormatCaps) {
+  static_assert(Timeline::kMaxFullFidelityEvents == 85'000'000);
+  static_assert(Timeline::kDefaultMaxUncompactedOverviewEntries ==
+                Timeline::kMaxFullFidelityEvents);
+  EXPECT_TRUE(Timeline::CanUseFullFidelityForEventCount(0));
+  EXPECT_TRUE(Timeline::CanUseFullFidelityForEventCount(
+      Timeline::kMaxFullFidelityEvents));
+  EXPECT_FALSE(Timeline::CanUseFullFidelityForEventCount(
+      Timeline::kMaxFullFidelityEvents + 1));
+  EXPECT_FALSE(timeline_.full_fidelity_mode());
+  EXPECT_FALSE(timeline_.HasFullFidelityStoreWithinBudget());
+
+  timeline_.set_full_fidelity_mode(true);
+  EXPECT_TRUE(timeline_.full_fidelity_mode());
+  EXPECT_FALSE(timeline_.HasFullFidelityStoreWithinBudget());
+
+  timeline_.SetTimelineData(MakeSingleLevelPackedData(1));
+  EXPECT_TRUE(timeline_.HasFullFidelityStoreWithinBudget());
+
+  // Unpacked legacy SoA stores are capped at
+  // kMaxUncompactedOverviewStashEntries, while packed stores use the higher
+  // kMaxFullFidelityEvents budget.
+  const int unpacked_cap =
+      static_cast<int>(Timeline::kMaxUncompactedOverviewStashEntries);
+  const int over_unpacked_cap = unpacked_cap + 1;
+  timeline_.SetTimelineData(MakeSingleLevelPackedData(over_unpacked_cap));
+  EXPECT_TRUE(timeline_.full_fidelity_mode());
+  EXPECT_TRUE(timeline_.HasFullFidelityStoreWithinBudget());
+
+  timeline_.SetTimelineData(MakeContiguousUnpackedData(unpacked_cap));
+  EXPECT_TRUE(timeline_.full_fidelity_mode());
+  EXPECT_TRUE(timeline_.HasFullFidelityStoreWithinBudget());
+
+  timeline_.set_incremental_fetch_enabled(false);
+  timeline_.SetTimelineData(MakeContiguousUnpackedData(over_unpacked_cap));
+  EXPECT_FALSE(timeline_.full_fidelity_mode());
+  EXPECT_TRUE(timeline_.incremental_fetch_enabled());
+  EXPECT_THAT(timeline_, HasOverviewFlags(kCompactedOverview));
+  EXPECT_LT(timeline_.timeline_data().total_events(),
+            static_cast<size_t>(over_unpacked_cap));
+
+  // Unpacked stores also honor a lowered unified entry-count cap.
+  timeline_.ResetForNewDataset();
+  timeline_.set_max_uncompacted_overview_entries_for_test(16);
+  timeline_.set_full_fidelity_mode(true);
+  timeline_.SetTimelineData(MakeContiguousUnpackedData(16));
+  EXPECT_TRUE(timeline_.full_fidelity_mode());
+  EXPECT_TRUE(timeline_.HasFullFidelityStoreWithinBudget());
+  const size_t exact_bytes = timeline_.EstimateRetainedEntryBytes();
+  ASSERT_GT(exact_bytes, 1u);
+  timeline_.set_max_uncompacted_overview_bytes_for_test(exact_bytes);
+  EXPECT_TRUE(timeline_.HasFullFidelityStoreWithinBudget());
+  timeline_.set_max_uncompacted_overview_bytes_for_test(exact_bytes - 1);
+  EXPECT_FALSE(timeline_.HasFullFidelityStoreWithinBudget());
+  timeline_.set_max_uncompacted_overview_bytes_for_test(
+      Timeline::kDefaultMaxUncompactedOverviewBytes);
+  timeline_.SetTimelineData(MakeContiguousUnpackedData(17));
+  EXPECT_FALSE(timeline_.full_fidelity_mode());
+  EXPECT_FALSE(timeline_.HasFullFidelityStoreWithinBudget());
+}
+
+TEST_F(TimelineCompactionImGuiFixture,
+       FullFidelityModeBudgetSkipsCompactionAndOversizedStash) {
+  constexpr OverviewFlags kWindowFullRes = {.window_at_full_resolution = true};
+  timeline_.set_incremental_fetch_enabled(true);
+  timeline_.set_full_fidelity_mode(true);
+  SetOverviewFlags(timeline_, kCompactedOverview);
+  timeline_.SetTimelineData(MakeContiguousUnpackedData());
+
+  // Tentative is_compacted hint clears on in-budget live load without
+  // prematurely setting full_trace_loaded until MarkCurrentDataAsFullOverview.
+  EXPECT_EQ(timeline_.timeline_data().total_events(),
+            static_cast<size_t>(kFullFidelityDenseEvents));
+  EXPECT_THAT(timeline_, HasOverviewFlags(kWindowFullRes));
+  EXPECT_TRUE(timeline_.HasFullFidelityStoreWithinBudget());
+  EXPECT_GT(timeline_.gpu_flame_instances_count_for_test(), 0u);
+
+  // Direct compaction call clears tentative is_compacted without setting
+  // full_trace_loaded.
+  SetOverviewFlags(timeline_, kCompactedOverview);
+  timeline_.CompactTimelineDataToMipOverview();
+  EXPECT_THAT(timeline_, HasOverviewFlags(kWindowFullRes));
+  EXPECT_EQ(timeline_.timeline_data().total_events(),
+            static_cast<size_t>(kFullFidelityDenseEvents));
+
+  // Uncompacted overview promotes full_trace_loaded and window_at_full_res.
+  SetOverviewFlags(timeline_, kPartialOverview);
+  timeline_.MarkCurrentDataAsFullOverview(
+      Timeline::OverviewBudgetCompaction::kCompactIfOverBudget);
+  EXPECT_THAT(timeline_, HasOverviewFlags(kFullResOverview));
+  EXPECT_EQ(timeline_.timeline_data().total_events(),
+            static_cast<size_t>(kFullFidelityDenseEvents));
+
+  // Upstream-compacted overview (is_compacted == true without MIP-compacted
+  // levels) must report out of full-fidelity budget and not be promoted.
+  SetOverviewFlags(timeline_, kCompactedOverview);
+  EXPECT_FALSE(timeline_.HasFullFidelityStoreWithinBudget());
+  timeline_.MarkCurrentDataAsFullOverview(
+      Timeline::OverviewBudgetCompaction::kCompactIfOverBudget);
+  EXPECT_THAT(timeline_, HasOverviewFlags(kCompactedOverview));
+
+  // Uncompacted packed store above the 200k stash cap stays uncompacted and
+  // skips oversized stashing while releasing GPU instances.
+  const int over_stash_cap =
+      static_cast<int>(Timeline::kMaxUncompactedOverviewStashEntries) + 1;
+  SetOverviewFlags(timeline_, kPartialOverview);
+  timeline_.SetTimelineData(MakeSingleLevelPackedData(over_stash_cap));
+  timeline_.MarkCurrentDataAsFullOverview(
+      Timeline::OverviewBudgetCompaction::kCompactIfOverBudget);
+  EXPECT_THAT(timeline_, HasOverviewFlags(kFullResOverview));
+  EXPECT_TRUE(timeline_.HasFullFidelityStoreWithinBudget());
+  timeline_.PrepareForFilteredRefetch();
+  timeline_.ReleaseTimelineEntriesPreservingState();
+  EXPECT_FALSE(timeline_.HasSavedFullOverview());
+  EXPECT_EQ(timeline_.gpu_flame_instances_count_for_test(), 0u);
+
+  // Upstream-compacted packed store above the 200k stash cap can still be
+  // MIP-compacted and stashed even when full_fidelity_mode is enabled.
+  SetOverviewFlags(timeline_, kPartialOverview);
+  timeline_.SetTimelineData(MakeSingleLevelPackedData(over_stash_cap));
+  SetOverviewFlags(timeline_, kCompactedOverview);
+  timeline_.MarkCurrentDataAsFullOverview(
+      Timeline::OverviewBudgetCompaction::kCompactIfOverBudget);
+  ASSERT_THAT(timeline_, HasOverviewFlags(kCompactedOverview));
+  timeline_.PrepareForFilteredRefetch();
+  timeline_.ReleaseTimelineEntriesPreservingState();
+  EXPECT_TRUE(timeline_.HasSavedFullOverview());
+
+  // Already MIP-compacted overview reports out of full-fidelity budget and
+  // remains stashable when full_fidelity_mode is toggled on afterward.
+  timeline_.ResetForNewDataset();
+  timeline_.set_incremental_fetch_enabled(true);
+  timeline_.set_full_fidelity_mode(false);
+  timeline_.set_max_uncompacted_overview_entries_for_test(16);
+  SetOverviewFlags(timeline_, kCompactedOverview);
+  timeline_.SetTimelineData(MakeContiguousUnpackedData());
+  ASSERT_LT(timeline_.timeline_data().total_events(),
+            static_cast<size_t>(kFullFidelityDenseEvents));
+  timeline_.MarkCurrentDataAsFullOverview();
+  timeline_.set_max_uncompacted_overview_entries_for_test(
+      Timeline::kDefaultMaxUncompactedOverviewEntries);
+  timeline_.set_full_fidelity_mode(true);
+  EXPECT_FALSE(timeline_.HasFullFidelityStoreWithinBudget());
+  timeline_.set_max_uncompacted_overview_bytes_for_test(1);
+  timeline_.PrepareForFilteredRefetch();
+  timeline_.ReleaseTimelineEntriesPreservingState();
+  EXPECT_TRUE(timeline_.HasSavedFullOverview());
+}
+
+TEST_F(TimelineCompactionImGuiFixture,
+       FullFidelityModeGuardsPartialLoadsDisabledFetchAndCompactedLevels) {
+  timeline_.set_full_fidelity_mode(true);
+
+  // Partial URL range / mid-stream incremental flush (is_compacted == false)
+  // must not be promoted to full_trace_loaded.
+  timeline_.set_incremental_fetch_enabled(true);
+  SetOverviewFlags(timeline_, kPartialOverview);
+  timeline_.SetTimelineData(MakeContiguousUnpackedData());
+  EXPECT_THAT(timeline_, HasOverviewFlags(kPartialOverview));
+
+  // Disabled incremental fetch leaves compaction and overview flags untouched.
+  timeline_.set_incremental_fetch_enabled(false);
+  SetOverviewFlags(timeline_, kCompactedOverview);
+  timeline_.CompactTimelineDataToMipOverview();
+  EXPECT_THAT(timeline_, HasOverviewFlags(kCompactedOverview));
+
+  timeline_.set_full_fidelity_mode(false);
+  SetOverviewFlags(timeline_, kFullResOverview);
+  timeline_.MarkCurrentDataAsFullOverview(
+      Timeline::OverviewBudgetCompaction::kCompactIfOverBudget);
+  EXPECT_THAT(timeline_, HasOverviewFlags(kFullResOverview));
+
+  // Auto-downgrade followed by caller resetting full-res flags (for example,
+  // when upstream did not compact) must still enforce compacted overview flags.
+  timeline_.set_max_uncompacted_overview_entries_for_test(16);
+  timeline_.set_incremental_fetch_enabled(false);
+  timeline_.set_full_fidelity_mode(true);
+  SetOverviewFlags(timeline_, kFullResOverview);
+  timeline_.SetTimelineData(MakeContiguousUnpackedData());
+  ASSERT_FALSE(timeline_.full_fidelity_mode());
+  ASSERT_LT(timeline_.timeline_data().total_events(),
+            static_cast<size_t>(kFullFidelityDenseEvents));
+  SetOverviewFlags(timeline_, kFullResOverview);
+  timeline_.MarkCurrentDataAsFullOverview(
+      Timeline::OverviewBudgetCompaction::kCompactIfOverBudget);
+  EXPECT_THAT(timeline_, HasOverviewFlags(kCompactedOverview));
+
+  // Re-enabling full_fidelity_mode on already-compacted MIP levels must keep
+  // HasFullFidelityStoreWithinBudget false and preserve compacted flags.
+  timeline_.set_max_uncompacted_overview_entries_for_test(
+      Timeline::kDefaultMaxUncompactedOverviewEntries);
+  timeline_.set_full_fidelity_mode(true);
+  EXPECT_FALSE(timeline_.HasFullFidelityStoreWithinBudget());
+  timeline_.CompactTimelineDataToMipOverview();
+  EXPECT_THAT(timeline_, HasOverviewFlags(kCompactedOverview));
+
+  SetOverviewFlags(timeline_, kFullResOverview);
+  EXPECT_FALSE(timeline_.HasFullFidelityStoreWithinBudget());
+  timeline_.MarkCurrentDataAsFullOverview(
+      Timeline::OverviewBudgetCompaction::kCompactIfOverBudget);
+  EXPECT_THAT(timeline_, HasOverviewFlags(kCompactedOverview));
+}
+
+TEST_F(TimelineCompactionImGuiFixture,
+       FullFidelityModeOverBudgetDowngradeAndResetContract) {
+  struct DowngradeCase {
+    absl::string_view name;
+    size_t budget = 2;
+    size_t byte_budget = Timeline::kDefaultMaxUncompactedOverviewBytes;
+    int event_count = 3;
+    bool initial_full_fidelity = true;
+    bool set_nonzero_visible_range = false;
+    bool start_refetch = false;
+    bool expect_full_fidelity = false;
+    bool expect_incremental_fetch = true;
+    OverviewFlags expect_flags = kCompactedOverview;
+    bool expect_within_budget = false;
+    bool expect_compacted_events = false;
+  };
+  static constexpr DowngradeCase kCases[] = {
+      {.name = "disabled_leaves_flags_untouched",
+       .initial_full_fidelity = false,
+       .expect_incremental_fetch = false,
+       .expect_flags = kFullResOverview},
+      {.name = "exact_budget_keeps_full_fidelity",
+       .event_count = 2,
+       .expect_full_fidelity = true,
+       .expect_incremental_fetch = false,
+       .expect_flags = kFullResOverview,
+       .expect_within_budget = true},
+      {.name = "over_budget_short_level_downgrades_all_flags"},
+      {.name = "over_budget_nonzero_visible_range_compacts",
+       .budget = 16,
+       .event_count = kFullFidelityDenseEvents,
+       .set_nonzero_visible_range = true,
+       .expect_compacted_events = true},
+      {.name = "over_budget_during_refetch_preserves_window_flags",
+       .start_refetch = true,
+       .expect_flags = kFullResOverview},
+      {.name = "over_byte_budget_compacts",
+       .budget = 1000,
+       .byte_budget = 1,
+       .event_count = kFullFidelityDenseEvents,
+       .expect_compacted_events = true},
+      {.name = "over_byte_budget_during_refetch_preserves_window_flags",
+       .budget = 1000,
+       .byte_budget = 1,
+       .start_refetch = true,
+       .expect_flags = kFullResOverview},
+  };
+
+  for (const DowngradeCase& test_case : kCases) {
+    SCOPED_TRACE(test_case.name);
+    timeline_.ResetForNewDataset();
+    if (test_case.start_refetch) {
+      timeline_.set_full_fidelity_mode(false);
+      timeline_.set_incremental_fetch_enabled(true);
+      timeline_.set_data_time_range({0.0, 10'000'000.0});
+      timeline_.set_fetched_data_time_range({0.0, 2'000'000.0});
+      timeline_.set_is_incremental_loading(false);
+      SetOverviewFlags(timeline_, kPartialOverview);
+      timeline_.SetVisibleRange({9'000'000.0, 10'000'000.0});
+      timeline_.MaybeRequestData();
+      ASSERT_TRUE(timeline_.is_incremental_loading());
+    } else if (test_case.set_nonzero_visible_range) {
+      timeline_.SetVisibleRange({0.0, 500.0});
+    }
+    timeline_.set_max_uncompacted_overview_entries_for_test(test_case.budget);
+    timeline_.set_max_uncompacted_overview_bytes_for_test(
+        test_case.byte_budget);
+    timeline_.set_incremental_fetch_enabled(false);
+    timeline_.set_full_fidelity_mode(test_case.initial_full_fidelity);
+    SetOverviewFlags(timeline_, kFullResOverview);
+    timeline_.SetTimelineData(MakeSingleLevelPackedData(test_case.event_count));
+
+    EXPECT_EQ(timeline_.full_fidelity_mode(), test_case.expect_full_fidelity);
+    EXPECT_EQ(timeline_.HasFullFidelityStoreWithinBudget(),
+              test_case.expect_within_budget);
+    EXPECT_EQ(timeline_.incremental_fetch_enabled(),
+              test_case.expect_incremental_fetch);
+    EXPECT_THAT(timeline_, HasOverviewFlags(test_case.expect_flags));
+    if (test_case.expect_compacted_events) {
+      EXPECT_LT(timeline_.timeline_data().total_events(),
+                static_cast<size_t>(test_case.event_count));
+    }
+  }
+
+  // Re-enabling full_fidelity_mode on an already-loaded over-budget store still
+  // reports out of budget, and ResetForNewDataset preserves the current value.
+  timeline_.set_full_fidelity_mode(true);
+  EXPECT_FALSE(timeline_.HasFullFidelityStoreWithinBudget());
+  timeline_.ResetForNewDataset();
+  EXPECT_TRUE(timeline_.full_fidelity_mode());
+  timeline_.set_full_fidelity_mode(false);
+  timeline_.ResetForNewDataset();
+  EXPECT_FALSE(timeline_.full_fidelity_mode());
+}
+
+TEST_F(TimelineCompactionImGuiFixture,
+       FullFidelityModeRestoreSavedFullOverviewMatchesAcrossPaths) {
+  auto load_and_prepare = [&](bool is_compacted, bool stash_overview) {
+    timeline_.ResetForNewDataset();
+    timeline_.set_incremental_fetch_enabled(true);
+    timeline_.set_full_fidelity_mode(false);
+    timeline_.SetTimelineData(MakeSingleLevelPackedData(2));
+    SetOverviewFlags(timeline_, {.is_compacted = is_compacted});
+    timeline_.MarkCurrentDataAsFullOverview();
+    timeline_.PrepareForFilteredRefetch();
+    if (stash_overview) {
+      timeline_.SetTimelineData(FlameChartTimelineData{});
+    }
+  };
+
+  // Both stashed restore and in-place refetch cancel promote uncompacted
+  // overviews when full_fidelity_mode is enabled before restore, and leave
+  // flags unpromoted when disabled.
+  for (const bool stash_overview : {false, true}) {
+    SCOPED_TRACE(stash_overview ? "stashed" : "in_place");
+    load_and_prepare(/*is_compacted=*/false, stash_overview);
+    ASSERT_EQ(timeline_.HasSavedFullOverview(), stash_overview);
+    ASSERT_TRUE(timeline_.RestoreSavedFullOverview());
+    EXPECT_THAT(timeline_, HasOverviewFlags(kPartialOverview));
+
+    load_and_prepare(/*is_compacted=*/false, stash_overview);
+    ASSERT_EQ(timeline_.HasSavedFullOverview(), stash_overview);
+    timeline_.set_full_fidelity_mode(true);
+    ASSERT_TRUE(timeline_.RestoreSavedFullOverview());
+    EXPECT_TRUE(timeline_.HasFullFidelityStoreWithinBudget());
+    EXPECT_THAT(timeline_, HasOverviewFlags(kFullResOverview));
+
+    // Subsequent in-place restore with full_fidelity_mode disabled retains the
+    // promoted overview_*_ flags.
+    timeline_.set_full_fidelity_mode(false);
+    ASSERT_TRUE(timeline_.RestoreSavedFullOverview());
+    EXPECT_THAT(timeline_, HasOverviewFlags(kFullResOverview));
+
+    // Compacted overview must not be promoted on restore.
+    load_and_prepare(/*is_compacted=*/true, stash_overview);
+    ASSERT_EQ(timeline_.HasSavedFullOverview(), stash_overview);
+    timeline_.set_full_fidelity_mode(true);
+    ASSERT_TRUE(timeline_.RestoreSavedFullOverview());
+    EXPECT_THAT(timeline_, HasOverviewFlags(kCompactedOverview));
+  }
+
+  // Marking a MIP-compacted overview enforces compacted flags so subsequent
+  // in-place cancel restores kCompactedOverview instead of promoting.
+  timeline_.ResetForNewDataset();
+  timeline_.set_incremental_fetch_enabled(true);
+  timeline_.set_full_fidelity_mode(false);
+  timeline_.set_max_uncompacted_overview_entries_for_test(16);
+  timeline_.set_is_compacted(true);
+  timeline_.SetTimelineData(MakeContiguousUnpackedData());
+  ASSERT_LT(timeline_.timeline_data().total_events(),
+            static_cast<size_t>(kFullFidelityDenseEvents));
+  SetOverviewFlags(timeline_, kPartialOverview);
+  timeline_.MarkCurrentDataAsFullOverview();
+  ASSERT_THAT(timeline_, HasOverviewFlags(kCompactedOverview));
+  timeline_.PrepareForFilteredRefetch();
+  timeline_.set_full_fidelity_mode(true);
+  ASSERT_TRUE(timeline_.RestoreSavedFullOverview());
+  EXPECT_THAT(timeline_, HasOverviewFlags(kCompactedOverview));
+}
 }  // namespace
 }  // namespace testing
 }  // namespace traceviewer

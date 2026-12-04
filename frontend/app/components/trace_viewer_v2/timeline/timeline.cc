@@ -3306,6 +3306,21 @@ void Timeline::UpdateTimelineData(
   counter_track_colors_dirty_ = true;
   timeline_data_.RebuildLevelToGroupIndex();
   RebuildEntryColors();
+  std::optional<size_t> precomputed_retained_bytes;
+  if (full_fidelity_mode_) {
+    const OverviewBudgetCheck budget = CheckUncompactedOverviewBudget(
+        EffectiveMaxUncompactedOverviewEntries());
+    precomputed_retained_bytes = budget.retained_bytes;
+    if (budget.exceeds) {
+      full_fidelity_mode_ = false;
+      incremental_fetch_enabled_ = true;
+      if (!is_refetch_in_flight_) {
+        is_compacted_ = true;
+        full_trace_loaded_ = false;
+        window_at_full_resolution_ = false;
+      }
+    }
+  }
   BuildLevelMipPyramids();
 
   RestoreScrollAnchor(scroll_anchor);
@@ -3346,7 +3361,7 @@ void Timeline::UpdateTimelineData(
     SetSelectedEventIndex(-1);
   }
 
-  CompactTimelineDataToMipOverview();
+  CompactTimelineDataToMipOverview(precomputed_retained_bytes);
   UploadGpuFlameInstances();
 
   // Resolves the dependencies again if the same op is still selected, unless a
@@ -4617,6 +4632,16 @@ Timeline::OverviewBudgetCheck Timeline::CheckUncompactedOverviewBudget(
   };
 }
 
+bool Timeline::HasFullFidelityStoreWithinBudget() const {
+  if (!full_fidelity_mode_ || is_compacted_ ||
+      timeline_data_.total_events() == 0 || HasRawEventsCompactedLevels()) {
+    return false;
+  }
+  return !CheckUncompactedOverviewBudget(
+              EffectiveMaxUncompactedOverviewEntries())
+              .exceeds;
+}
+
 void Timeline::MarkCurrentDataAsFullOverview(
     OverviewBudgetCompaction budget_compaction) {
   is_full_overview_data_ = true;
@@ -4626,8 +4651,15 @@ void Timeline::MarkCurrentDataAsFullOverview(
   saved_full_overview_.reset();
   const bool compact_over_budget =
       (budget_compaction == OverviewBudgetCompaction::kCompactIfOverBudget);
-  if (incremental_fetch_enabled_ && (is_compacted_ || compact_over_budget) &&
-      !HasRawEventsCompactedLevels()) {
+  if (HasRawEventsCompactedLevels()) {
+    is_compacted_ = true;
+    full_trace_loaded_ = false;
+    window_at_full_resolution_ = false;
+  } else if (HasFullFidelityStoreWithinBudget()) {
+    full_trace_loaded_ = true;
+    window_at_full_resolution_ = true;
+  } else if (incremental_fetch_enabled_ &&
+             (is_compacted_ || compact_over_budget)) {
     const size_t entry_budget = EffectiveMaxUncompactedOverviewEntries();
     const OverviewBudgetCheck budget =
         CheckUncompactedOverviewBudget(entry_budget);
@@ -4650,10 +4682,11 @@ void Timeline::MarkCurrentDataAsFullOverview(
   overview_window_at_full_resolution_ = window_at_full_resolution_;
 }
 
-void Timeline::CompactTimelineDataToMipOverview() {
+void Timeline::CompactTimelineDataToMipOverview(
+    std::optional<size_t> precomputed_retained_bytes) {
   CompactTimelineDataToMipOverviewInternal(
       EffectiveMaxUncompactedOverviewEntries(),
-      OverviewCompactionMode::kLiveOverview);
+      OverviewCompactionMode::kLiveOverview, precomputed_retained_bytes);
 }
 
 bool Timeline::CompactTimelineDataToMipOverviewInternal(
@@ -4788,12 +4821,21 @@ void Timeline::RemapSavedOverviewPyramids(absl::Span<const int> level_shift) {
 bool Timeline::RestoreSavedFullOverview() {
   const bool had_in_flight_refetch =
       is_refetch_in_flight_ || stash_full_overview_on_next_update_;
+  const auto promote_full_fidelity_flags = [&]() {
+    if (HasFullFidelityStoreWithinBudget()) {
+      full_trace_loaded_ = true;
+      window_at_full_resolution_ = true;
+      overview_full_trace_loaded_ = true;
+      overview_window_at_full_resolution_ = true;
+    }
+  };
   if (!saved_full_overview_.has_value()) {
     if (is_full_overview_data_) {
       stash_full_overview_on_next_update_ = false;
       full_trace_loaded_ = overview_full_trace_loaded_;
       is_compacted_ = overview_is_compacted_;
       window_at_full_resolution_ = overview_window_at_full_resolution_;
+      promote_full_fidelity_flags();
       ClearLoadedActiveTracks();
       InitializeLastFetchRequestRange(data_time_range_);
       set_is_incremental_loading(false);
@@ -4862,6 +4904,7 @@ bool Timeline::RestoreSavedFullOverview() {
   full_trace_loaded_ = saved_full_overview_->full_trace_loaded;
   is_compacted_ = saved_full_overview_->is_compacted;
   window_at_full_resolution_ = saved_full_overview_->window_at_full_resolution;
+  promote_full_fidelity_flags();
   overview_fetched_data_time_range_ = fetched_data_time_range_;
   overview_data_time_range_ = data_time_range_;
   overview_full_trace_loaded_ = full_trace_loaded_;

@@ -1101,6 +1101,14 @@ class Timeline {
     }
   }
 
+  // Maximum event count budget for full-fidelity (resolution 0) residence in
+  // the 4 GiB wasm32 address space while reserving 1 GiB of post-load headroom.
+  static constexpr size_t kMaxFullFidelityEvents = 85'000'000;
+
+  static constexpr bool CanUseFullFidelityForEventCount(uint64_t total_events) {
+    return total_events <= kMaxFullFidelityEvents;
+  }
+
   // Sets the search query to highlight events matching the query.
   // The search is case-insensitive.
   void SetSearchQuery(absl::string_view query);
@@ -1186,7 +1194,8 @@ class Timeline {
   void UpdateTimelineData(absl::FunctionRef<FlameChartTimelineData()> builder);
   const FlameChartTimelineData& timeline_data() const { return timeline_data_; }
 
-  static constexpr size_t kDefaultMaxUncompactedOverviewEntries = 85'000'000;
+  static constexpr size_t kDefaultMaxUncompactedOverviewEntries =
+      kMaxFullFidelityEvents;
   static constexpr size_t kDefaultMaxUncompactedOverviewBytes =
       1536ULL * 1024 * 1024;
   // Entry-count cap shared by two bounds: the maximum uncompacted overview
@@ -1510,6 +1519,24 @@ class Timeline {
     incremental_fetch_enabled_ = enabled;
   }
   bool incremental_fetch_enabled() const { return incremental_fetch_enabled_; }
+
+  // Keeps non-empty, uncompacted traces within the uncompacted overview entry
+  // and retained-byte budgets (`EffectiveMaxUncompactedOverviewEntries()` and
+  // `max_uncompacted_overview_bytes_`) at full resolution across overview loads
+  // and restores. If `UpdateTimelineData()` exceeds either budget, this flag
+  // automatically clears and forces `incremental_fetch_enabled_` to true (so
+  // range-less hosts that disable incremental fetch should not enable
+  // full-fidelity mode).
+  // `ResetForNewDataset()` preserves the current value without restoring after
+  // auto-downgrade; callers switching datasets must re-apply it per load.
+  void set_full_fidelity_mode(bool enabled) { full_fidelity_mode_ = enabled; }
+  bool full_fidelity_mode() const { return full_fidelity_mode_; }
+  // Returns true when full-fidelity mode has a non-empty, uncompacted store
+  // (`!is_compacted_` and no MIP-compacted levels) that fits within both
+  // entry-count and retained-byte overview budgets. Evaluates
+  // `EstimateRetainedEntryBytes()` only when uncompacted and entry count is in
+  // budget, so avoid calling unconditionally inside per-frame loops.
+  bool HasFullFidelityStoreWithinBudget() const;
 
   // Returns the timeline to its pre-first-load state (data, ranges, selection,
   // search, bookmarks, scroll) so a different dataset can be loaded. Host
@@ -1897,6 +1924,11 @@ class Timeline {
   bool DrawTrackManagementButtons(int group_index, const Group& group,
                                   const ImVec2& tracks_start_pos,
                                   Pixel centereable_height);
+
+  // Compacts a live overview in place when `is_compacted_` is set and the
+  // overview exceeds the uncompacted entry or byte budget.
+  void CompactTimelineDataToMipOverview(
+      std::optional<size_t> precomputed_retained_bytes = std::nullopt);
 
  private:
   // --- Track reordering ----------------------------------------------------
@@ -2432,9 +2464,6 @@ class Timeline {
     // `window_at_full_resolution_` flags.
     kStashSnapshot,
   };
-  // Compacts a live overview in place when `is_compacted_` is set and the
-  // overview exceeds the uncompacted entry or byte budget.
-  void CompactTimelineDataToMipOverview();
   // Shared implementation for `CompactTimelineDataToMipOverview()`,
   // `MarkCurrentDataAsFullOverview()`, and overview-stash compaction. Non-live
   // callers (`kMarkFullOverview`, `kStashSnapshot`) must already have verified
@@ -2804,6 +2833,7 @@ class Timeline {
   bool window_at_full_resolution_ = false;
 
   bool incremental_fetch_enabled_ = true;
+  bool full_fidelity_mode_ = false;
 
   // Stores the last requested data range to prevent redundant refetches when
   // the returned data is empty or sparse (and thus fetched_data_time_range_

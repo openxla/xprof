@@ -100,6 +100,12 @@ struct CachedThreadTrack {
   // tid, in which case `tid` is used instead. `entry_tids` only materializes
   // (matching the size of events) when a different `tid` is encountered.
   std::vector<ThreadId> entry_tids;
+  // `entry_covered_durs` stays empty until compaction runs, when it records the
+  // total original span duration of the burst members merged into each
+  // surviving entry (`<= entry_total_times[i]`), so later-arriving enclosing
+  // spans deduct accurate child durations without over-deducting bridged gaps
+  // or unmerged dropped siblings outside the merged burst.
+  std::vector<Microseconds> entry_covered_durs;
   std::vector<Microseconds> prefix_max_end_times;
 
   struct OpenSpan {
@@ -122,6 +128,10 @@ struct CachedThreadTrack {
   bool empty() const { return entries.entry_start_times.empty(); }
   ThreadId tid_at(size_t i) const {
     return entry_tids.empty() ? tid : entry_tids[i];
+  }
+  Microseconds covered_dur_at(size_t i) const {
+    return entry_covered_durs.empty() ? entries.entry_total_times[i]
+                                      : entry_covered_durs[i];
   }
 };
 
@@ -840,6 +850,7 @@ void AppendEventToTimelineData(
 struct RestoredEntryMeta {
   Microseconds self_time = 0.0;
   int relative_level = 0;
+  Microseconds covered_dur = 0.0;
 };
 using RestoredMetaMap =
     absl::flat_hash_map<const TraceEvent*, RestoredEntryMeta>;
@@ -876,7 +887,8 @@ void PopulateThreadTrackEvents(
     std::vector<Microseconds>* proxy_self_times_out = nullptr,
     ProcessId* emitted_pid_out = nullptr,
     std::vector<ThreadId>* emitted_tids_out = nullptr,
-    const RestoredMetaMap* restored_meta = nullptr) {
+    const RestoredMetaMap* restored_meta = nullptr,
+    std::vector<Microseconds>* emitted_covered_durs_out = nullptr) {
   if (events.empty()) return;
 
   const size_t num_proxies = proxy_fixed_levels.size();
@@ -1006,10 +1018,12 @@ void PopulateThreadTrackEvents(
           // Keep proxy `self_times` unclamped so `StitchOpenSpansInCachedTrack`
           // recovers exact child durations even when `p_ev->dur == 0.0`.
           if (i >= num_proxies) {
+            const Microseconds child_dur =
+                meta != nullptr ? meta->covered_dur : ev->dur;
             if (p_idx < num_proxies) {
-              self_times[p_idx] -= ev->dur;
+              self_times[p_idx] -= child_dur;
             } else {
-              self_times[p_idx] = std::max(0.0, self_times[p_idx] - ev->dur);
+              self_times[p_idx] = std::max(0.0, self_times[p_idx] - child_dur);
             }
           }
           if (has_restored_meta && meta == nullptr) {
@@ -1099,6 +1113,10 @@ void PopulateThreadTrackEvents(
   if (emitted_tids_out != nullptr) {
     emitted_tids_out->reserve(emitted_tids_out->size() + emit_count);
   }
+  if (emitted_covered_durs_out != nullptr) {
+    emitted_covered_durs_out->reserve(emitted_covered_durs_out->size() +
+                                      emit_count);
+  }
 
   size_t module_cursor = 0;
   Microseconds last_module_lookup_ts =
@@ -1114,6 +1132,12 @@ void PopulateThreadTrackEvents(
     if (data.entry_start_times.size() > prev_size) {
       if (emitted_tids_out != nullptr) {
         emitted_tids_out->push_back(sorted_events[i]->tid);
+      }
+      if (emitted_covered_durs_out != nullptr) {
+        const RestoredEntryMeta* meta =
+            has_restored_meta ? entry_meta[i] : nullptr;
+        emitted_covered_durs_out->push_back(
+            meta != nullptr ? meta->covered_dur : sorted_events[i]->dur);
       }
       if (open_spans_out != nullptr &&
           sorted_events[i]->ph == Phase::kDurationBegin) {
@@ -1148,13 +1172,17 @@ void AppendToCachedThreadTrack(
   const size_t base_idx = cached.size();
   int max_relative_level = cached.max_relative_level;
   const size_t open_spans_base = cached.open_spans.size();
+  const bool track_covered_durs =
+      !cached.entry_covered_durs.empty() ||
+      (restored_meta != nullptr && !restored_meta->empty());
   ProcessId emitted_pid = 0;
   std::vector<ThreadId> emitted_tids;
-  PopulateThreadTrackEvents(events, /*start_level=*/0, max_relative_level,
-                            cached.entries, cached.bounds, trace_info,
-                            thread_group_name, &cached.open_spans,
-                            proxy_fixed_levels, proxy_self_times_out,
-                            &emitted_pid, &emitted_tids, restored_meta);
+  std::vector<Microseconds> emitted_covered_durs;
+  PopulateThreadTrackEvents(
+      events, /*start_level=*/0, max_relative_level, cached.entries,
+      cached.bounds, trace_info, thread_group_name, &cached.open_spans,
+      proxy_fixed_levels, proxy_self_times_out, &emitted_pid, &emitted_tids,
+      restored_meta, track_covered_durs ? &emitted_covered_durs : nullptr);
   const size_t new_size = cached.size();
   if (new_size == base_idx) return;
 
@@ -1178,6 +1206,24 @@ void AppendToCachedThreadTrack(
   if (has_per_entry_tids) {
     cached.entry_tids.insert(cached.entry_tids.end(), emitted_tids.begin(),
                              emitted_tids.end());
+  }
+  if (track_covered_durs) {
+    if (cached.entry_covered_durs.empty() && base_idx == 0) {
+      cached.entry_covered_durs = std::move(emitted_covered_durs);
+    } else {
+      if (cached.entry_covered_durs.empty()) {
+        // Materializes covered durations for earlier entries, which equal their
+        // total times until compaction runs.
+        cached.entry_covered_durs.reserve(new_size);
+        cached.entry_covered_durs.assign(
+            cached.entries.entry_total_times.begin(),
+            cached.entries.entry_total_times.begin() +
+                static_cast<ptrdiff_t>(base_idx));
+      }
+      cached.entry_covered_durs.insert(cached.entry_covered_durs.end(),
+                                       emitted_covered_durs.begin(),
+                                       emitted_covered_durs.end());
+    }
   }
 
   cached.entry_name_ids.reserve(new_size);
@@ -1237,6 +1283,9 @@ void ResizeCachedTrackArrays(CachedThreadTrack& cached, size_t new_size,
   if (!cached.entry_tids.empty()) {
     ResizeVector(cached.entry_tids, new_size, shrink);
   }
+  if (!cached.entry_covered_durs.empty()) {
+    ResizeVector(cached.entry_covered_durs, new_size, shrink);
+  }
   ResizeVector(cached.prefix_max_end_times, new_size, shrink);
 }
 
@@ -1289,28 +1338,35 @@ void RelocateSparseEntryMetadata(FlameChartTimelineData& entries,
 }
 
 struct SortedLevelSpans {
+  struct SpanBounds {
+    Microseconds start = 0.0;
+    Microseconds end = 0.0;
+    // Start and end of the span in `0..i` with the maximum end timestamp.
+    Microseconds max_end_start = 0.0;
+    Microseconds max_end = 0.0;
+  };
   // Entry indices sorted by `entry_start_times` ascending (ties broken by
   // `entry_total_times` descending).
   std::vector<int> indices;
-  // Parallel to `indices`: entry index among `indices[0..i]` with the maximum
-  // end timestamp (`entry_start_times + entry_total_times`).
-  std::vector<int> prefix_max_end_indices;
+  // Parallel to `indices`: precomputed start/end and prefix max-end bounds so
+  // monotonic cursor sweeps avoid indirection through `entries`.
+  std::vector<SpanBounds> bounds;
 };
 
-void RebuildPrefixMaxEndIndices(const FlameChartTimelineData& entries,
-                                SortedLevelSpans& spans) {
-  spans.prefix_max_end_indices.resize(spans.indices.size());
+void RebuildSortedLevelBounds(const FlameChartTimelineData& entries,
+                              SortedLevelSpans& spans) {
+  spans.bounds.resize(spans.indices.size());
   Microseconds max_end = std::numeric_limits<Microseconds>::lowest();
-  int max_idx = -1;
+  Microseconds max_end_start = 0.0;
   for (size_t i = 0; i < spans.indices.size(); ++i) {
     const int idx = spans.indices[i];
-    const Microseconds end =
-        entries.entry_start_times[idx] + entries.entry_total_times[idx];
-    if (max_idx < 0 || end >= max_end) {
+    const Microseconds start = entries.entry_start_times[idx];
+    const Microseconds end = start + entries.entry_total_times[idx];
+    if (i == 0 || end >= max_end) {
       max_end = end;
-      max_idx = idx;
+      max_end_start = start;
     }
-    spans.prefix_max_end_indices[i] = max_idx;
+    spans.bounds[i] = {start, end, max_end_start, max_end};
   }
 }
 
@@ -1356,33 +1412,6 @@ BuildPreCompactionStartMaxEnds(const FlameChartTimelineData& entries,
   return out;
 }
 
-bool IsEnclosedByStartMaxEnds(
-    absl::Span<const std::pair<Microseconds, Microseconds>> start_max_ends,
-    Microseconds start, Microseconds end) {
-  auto it = absl::c_upper_bound(
-      start_max_ends, start,
-      [](Microseconds ts, const std::pair<Microseconds, Microseconds>& p) {
-        return ts < p.first;
-      });
-  if (it == start_max_ends.begin()) return false;
-  return EndCoversSpan(std::prev(it)->second, start, end);
-}
-
-bool IsEnclosedByKeptSpans(const FlameChartTimelineData& entries,
-                           const SortedLevelSpans& kept, Microseconds start,
-                           Microseconds end) {
-  auto it =
-      absl::c_upper_bound(kept.indices, start, [&](Microseconds ts, int idx) {
-        return ts < entries.entry_start_times[idx];
-      });
-  if (it == kept.indices.begin()) return false;
-  const size_t pos = static_cast<size_t>(it - kept.indices.begin() - 1);
-  const int max_idx = kept.prefix_max_end_indices[pos];
-  const Microseconds max_end =
-      entries.entry_start_times[max_idx] + entries.entry_total_times[max_idx];
-  return EndCoversSpan(max_end, start, end);
-}
-
 struct CoalesceBounds {
   Microseconds min_ts = std::numeric_limits<Microseconds>::lowest();
   Microseconds max_ts = std::numeric_limits<Microseconds>::max();
@@ -1390,23 +1419,24 @@ struct CoalesceBounds {
 
 // Computes the `[min_ts, max_ts]` interval within which a span
 // `[best_start, best_end]` (`best_end > best_start`) may coalesce without
-// crossing any kept ancestor or same-level span in `kept_by_level`.
+// crossing any kept ancestor or same-level span in `kept_by_level`. Advances
+// `kept_cursors[lvl_idx]` monotonically to the first kept span with
+// `start > best_start`.
 //
-// Preconditions: `kept_by_level` is non-empty; `0 .. kept_by_level.size() - 2`
-// are ancestor levels and `kept_by_level.back()` is the current level, with
-// each `SortedLevelSpans` sorted by `entry_start_times` ascending and paired
-// with running `prefix_max_end_indices`.
+// Preconditions: `kept_by_level` is non-empty and
+// `kept_cursors.size() == kept_by_level.size()`; `0 .. kept_by_level.size() -
+// 2` are ancestor levels and `kept_by_level.back()` is the current level, with
+// each `SortedLevelSpans::bounds` sorted by `start` ascending; successive calls
+// sharing `kept_cursors` pass non-decreasing `best_start`.
 CoalesceBounds ComputeCoalesceBounds(
-    const FlameChartTimelineData& entries,
     absl::Span<const SortedLevelSpans> kept_by_level, Microseconds best_start,
-    Microseconds best_end) {
+    Microseconds best_end, absl::Span<size_t> kept_cursors) {
   CoalesceBounds bounds;
   for (size_t lvl_idx = 0; lvl_idx < kept_by_level.size(); ++lvl_idx) {
-    const SortedLevelSpans& kept = kept_by_level[lvl_idx];
+    const std::vector<SortedLevelSpans::SpanBounds>& kept_bounds =
+        kept_by_level[lvl_idx].bounds;
     const bool is_ancestor_level = (lvl_idx + 1 < kept_by_level.size());
-    auto apply_prev_span = [&](int prev_idx) {
-      const Microseconds p_start = entries.entry_start_times[prev_idx];
-      const Microseconds p_end = p_start + entries.entry_total_times[prev_idx];
+    auto apply_prev_span = [&](Microseconds p_start, Microseconds p_end) {
       if (is_ancestor_level && EndCoversSpan(p_end, best_start, best_end)) {
         bounds.min_ts = std::max(bounds.min_ts, p_start);
         bounds.max_ts = std::min(bounds.max_ts, p_end);
@@ -1414,22 +1444,21 @@ CoalesceBounds ComputeCoalesceBounds(
         bounds.min_ts = std::max(bounds.min_ts, std::min(p_end, best_start));
       }
     };
-    auto it = absl::c_upper_bound(kept.indices, best_start,
-                                  [&](Microseconds ts, int idx) {
-                                    return ts < entries.entry_start_times[idx];
-                                  });
-    if (it != kept.indices.begin()) {
-      const size_t pos = static_cast<size_t>(it - kept.indices.begin() - 1);
-      const int prev_idx = kept.indices[pos];
-      apply_prev_span(prev_idx);
-      const int max_end_idx = kept.prefix_max_end_indices[pos];
-      if (max_end_idx != prev_idx) {
-        apply_prev_span(max_end_idx);
+    size_t& cursor = kept_cursors[lvl_idx];
+    while (cursor < kept_bounds.size() &&
+           kept_bounds[cursor].start <= best_start) {
+      ++cursor;
+    }
+    if (cursor > 0) {
+      const SortedLevelSpans::SpanBounds& prev = kept_bounds[cursor - 1];
+      apply_prev_span(prev.start, prev.end);
+      if (prev.max_end != prev.end || prev.max_end_start != prev.start) {
+        apply_prev_span(prev.max_end_start, prev.max_end);
       }
     }
-    if (it != kept.indices.end()) {
-      bounds.max_ts = std::min(
-          bounds.max_ts, std::max(entries.entry_start_times[*it], best_end));
+    if (cursor < kept_bounds.size()) {
+      bounds.max_ts = std::min(bounds.max_ts,
+                               std::max(kept_bounds[cursor].start, best_end));
     }
   }
   return bounds;
@@ -1493,13 +1522,20 @@ GroupIdRuns RemapGroupIdRunsAfterCompaction(
 
 // Selects the longest-duration span in `[sub_start, sub_end)` (`sub_start <
 // sub_end`) and coalesces contiguous positive-duration spans around it into one
-// envelope bounded by `kept_by_level` and `max_coalesce_gap`. Appends any
-// deferred `sparse_entry_group_ids` relocation to `group_id_relocations` and
-// returns the kept entry index in `cached.entries`.
+// envelope bounded by `kept_by_level` and `max_coalesce_gap`. Updates the kept
+// entry's `entry_total_times`, `entry_self_times`, and `entry_covered_durs`
+// (summing `entry_covered_durs` across only the merged burst members), appends
+// any deferred `sparse_entry_group_ids` relocation to `group_id_relocations`,
+// and returns the kept entry index in `cached.entries`.
+//
+// Preconditions: `cached.entry_covered_durs.size() == cached.size()` and
+// `kept_cursors.size() == kept_by_level.size()` (advanced monotonically across
+// sub-buckets in ascending `entry_start_times` order).
 int CoalesceBurstInSubBucket(
     CachedThreadTrack& cached, absl::Span<const int> level_vec,
     size_t sub_start, size_t sub_end, Microseconds max_coalesce_gap,
     absl::Span<const SortedLevelSpans> kept_by_level,
+    absl::Span<size_t> kept_cursors,
     std::vector<GroupIdRelocation>& group_id_relocations) {
   FlameChartTimelineData& entries = cached.entries;
   auto child_time_of = [&](int idx) {
@@ -1526,10 +1562,11 @@ int CoalesceBurstInSubBucket(
   const Microseconds best_start = entries.entry_start_times[best_idx];
   const Microseconds best_end = best_start + best_dur;
   const CoalesceBounds bounds =
-      ComputeCoalesceBounds(entries, kept_by_level, best_start, best_end);
+      ComputeCoalesceBounds(kept_by_level, best_start, best_end, kept_cursors);
   Microseconds burst_start = best_start;
   Microseconds burst_end = best_end;
   Microseconds child_time = child_time_of(best_idx);
+  Microseconds covered_dur = cached.entry_covered_durs[best_idx];
   size_t first_pos = best_pos;
   for (size_t pos = best_pos; pos > sub_start; --pos) {
     const int cand = level_vec[pos - 1];
@@ -1541,6 +1578,7 @@ int CoalesceBurstInSubBucket(
     }
     burst_start = c_start;
     child_time += child_time_of(cand);
+    covered_dur += cached.entry_covered_durs[cand];
     first_pos = pos - 1;
   }
   for (size_t pos = best_pos + 1; pos < sub_end; ++pos) {
@@ -1554,6 +1592,7 @@ int CoalesceBurstInSubBucket(
     }
     burst_end = std::min(c_end, bounds.max_ts);
     child_time += child_time_of(cand);
+    covered_dur += cached.entry_covered_durs[cand];
   }
   Microseconds max_end = bounds.max_ts;
   if (sub_end < level_vec.size()) {
@@ -1582,15 +1621,18 @@ int CoalesceBurstInSubBucket(
   entries.entry_total_times[kept_idx] = coalesced_dur;
   entries.entry_self_times[kept_idx] =
       std::max<Microseconds>(0.0, coalesced_dur - child_time);
+  cached.entry_covered_durs[kept_idx] = std::min(covered_dur, coalesced_dur);
   return kept_idx;
 }
 
 // Distributes `level_budget` across non-empty time regions of `level_vec` so
-// idle gaps do not waste budget, and marks one coalesced representative span
-// per sub-bucket in `keep`.
+// idle gaps do not waste budget, coalesces each sub-bucket's representative
+// span in-place (updating its timing and `entry_covered_durs` columns), and
+// marks each surviving representative in `keep`.
 //
-// Preconditions: `level_vec` is sorted by `entry_start_times` ascending and
-// `1 <= level_budget < level_vec.size()`.
+// Preconditions: `level_vec` is sorted by `entry_start_times` ascending,
+// `1 <= level_budget < level_vec.size()`, and
+// `cached.entry_covered_durs.size() == cached.size()`.
 void SelectAndCoalesceLevelSpans(
     CachedThreadTrack& cached, absl::Span<const int> level_vec,
     size_t level_budget, absl::Span<const SortedLevelSpans> kept_by_level,
@@ -1628,6 +1670,7 @@ void SelectAndCoalesceLevelSpans(
   // Cumulative Bresenham rounding allocates `extra_budget` proportionally to
   // each bucket's excess events so sub-bucket counts sum to `level_budget`.
   size_t cum_excess = 0;
+  std::vector<size_t> kept_cursors(kept_by_level.size(), 0);
   for (const auto& [b_start, b_end] : bucket_ranges) {
     const size_t bucket_event_count = b_end - b_start;
     const size_t next_cum_excess = cum_excess + (bucket_event_count - 1);
@@ -1649,7 +1692,7 @@ void SelectAndCoalesceLevelSpans(
                         sub_bucket_count);
       const int kept_idx = CoalesceBurstInSubBucket(
           cached, level_vec, sub_start, sub_end, max_coalesce_gap,
-          kept_by_level, group_id_relocations);
+          kept_by_level, absl::MakeSpan(kept_cursors), group_id_relocations);
       keep[kept_idx] = 1;
     }
   }
@@ -1729,7 +1772,7 @@ bool CompactCachedThreadTrackIfNeeded(
     if (!absl::c_is_sorted(kept_spans.indices, cmp_idx)) {
       absl::c_stable_sort(kept_spans.indices, cmp_idx);
     }
-    RebuildPrefixMaxEndIndices(entries, kept_spans);
+    RebuildSortedLevelBounds(entries, kept_spans);
     if (!absl::c_is_sorted(level_vec, cmp_idx)) {
       absl::c_stable_sort(level_vec, cmp_idx);
     }
@@ -1741,18 +1784,38 @@ bool CompactCachedThreadTrackIfNeeded(
     if (lvl > 0 && !level_vec.empty()) {
       // Drop unkept child spans whose enclosing `lvl - 1` parent was dropped,
       // while preserving staggered spans never enclosed by a `lvl - 1` span.
+      // `level_vec`, `pre_parent_spans`, and `parent_kept_bounds` are all
+      // sorted by start time ascending, so monotonic cursors match
+      // `upper_bound` without per-span binary searches.
       const size_t prev_unkept = level_vec.size();
-      const SortedLevelSpans& parent_kept = kept_by_level[lvl - 1];
-      level_vec.erase(
-          std::remove_if(
-              level_vec.begin(), level_vec.end(),
-              [&](int idx) {
-                const Microseconds s = entries.entry_start_times[idx];
-                const Microseconds e = s + entries.entry_total_times[idx];
-                return IsEnclosedByStartMaxEnds(pre_parent_spans, s, e) &&
-                       !IsEnclosedByKeptSpans(entries, parent_kept, s, e);
-              }),
-          level_vec.end());
+      const std::vector<SortedLevelSpans::SpanBounds>& parent_kept_bounds =
+          kept_by_level[lvl - 1].bounds;
+      size_t pre_pos = 0;
+      size_t kept_pos = 0;
+      size_t write_pos = 0;
+      for (const int idx : level_vec) {
+        const Microseconds s = entries.entry_start_times[idx];
+        const Microseconds e = s + entries.entry_total_times[idx];
+        while (pre_pos < pre_parent_spans.size() &&
+               pre_parent_spans[pre_pos].first <= s) {
+          ++pre_pos;
+        }
+        const bool enclosed_pre =
+            pre_pos > 0 &&
+            EndCoversSpan(pre_parent_spans[pre_pos - 1].second, s, e);
+        if (enclosed_pre) {
+          while (kept_pos < parent_kept_bounds.size() &&
+                 parent_kept_bounds[kept_pos].start <= s) {
+            ++kept_pos;
+          }
+          const bool enclosed_kept =
+              kept_pos > 0 &&
+              EndCoversSpan(parent_kept_bounds[kept_pos - 1].max_end, s, e);
+          if (!enclosed_kept) continue;
+        }
+        level_vec[write_pos++] = idx;
+      }
+      level_vec.resize(write_pos);
       remaining_unkept -=
           std::min(remaining_unkept, prev_unkept - level_vec.size());
     }
@@ -1772,6 +1835,9 @@ bool CompactCachedThreadTrackIfNeeded(
     if (level_vec.size() <= level_budget) {
       for (const int idx : level_vec) keep[idx] = 1;
     } else {
+      if (cached.entry_covered_durs.empty()) {
+        cached.entry_covered_durs = entries.entry_total_times;
+      }
       SelectAndCoalesceLevelSpans(
           cached, level_vec, level_budget,
           absl::MakeConstSpan(kept_by_level).subspan(0, lvl + 1), keep,
@@ -1782,7 +1848,7 @@ bool CompactCachedThreadTrackIfNeeded(
         if (keep[idx]) kept_spans.indices.push_back(idx);
       }
       absl::c_stable_sort(kept_spans.indices, cmp_idx);
-      RebuildPrefixMaxEndIndices(entries, kept_spans);
+      RebuildSortedLevelBounds(entries, kept_spans);
     }
   }
 
@@ -1798,6 +1864,9 @@ bool CompactCachedThreadTrackIfNeeded(
       entries.entry_total_times[out_idx] = entries.entry_total_times[i];
       entries.entry_self_times[out_idx] = entries.entry_self_times[i];
       entries.entry_levels[out_idx] = entries.entry_levels[i];
+      if (!cached.entry_covered_durs.empty()) {
+        cached.entry_covered_durs[out_idx] = cached.entry_covered_durs[i];
+      }
       CopyCachedTrackEntryMetadata(cached, i, out_idx);
     }
     running_max = std::max(running_max, entries.entry_start_times[out_idx] +
@@ -2197,6 +2266,9 @@ void StitchOpenSpansInCachedTrack(
       }
     } else {
       e.entry_total_times[os.entry_idx] = full_dur;
+      if (!cached.entry_covered_durs.empty()) {
+        cached.entry_covered_durs[os.entry_idx] = full_dur;
+      }
       e.entry_event_ids[os.entry_idx] = full_event_id;
       cached.bounds.max = std::max(cached.bounds.max, new_end_ts);
       if (!cached.prefix_max_end_times.empty()) {
@@ -2295,6 +2367,9 @@ void StitchOpenSpansInCachedTrack(
     const Microseconds delta_total_time =
         info.full_dur - e.entry_total_times[info.entry_idx];
     e.entry_total_times[info.entry_idx] = info.full_dur;
+    if (!cached.entry_covered_durs.empty()) {
+      cached.entry_covered_durs[info.entry_idx] += delta_total_time;
+    }
     const Microseconds signed_self_time = e.entry_self_times[info.entry_idx] -
                                           info.unapplied_children_dur +
                                           delta_total_time - chunk_children_dur;
@@ -2386,7 +2461,8 @@ bool UpdateCachedTrackIncremental(
     for (size_t i = split_idx; i < cached.size(); ++i) {
       saved_meta.push_back(
           {cached.entries.entry_self_times[i],
-           static_cast<int>(cached.entries.entry_levels[i])});
+           static_cast<int>(cached.entries.entry_levels[i]),
+           cached.covered_dur_at(i)});
     }
   }
   const std::vector<TraceEvent> restored =

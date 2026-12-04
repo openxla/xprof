@@ -76,6 +76,14 @@ using ::tsl::profiler::XLineBuilder;
 using ::tsl::profiler::XPlaneBuilder;
 using ::tsl::profiler::XStatsBuilder;
 
+TEST(ConvertXPlaneToOpStats, MakePerfEnvGuardsZeroAndEmptyBandwidth) {
+  EXPECT_EQ(MakePerfEnv(/*peak_tera_flops_per_second=*/100.0, {0.0})
+                .ridge_point(),
+            0.0);
+  EXPECT_EQ(MakePerfEnv(/*peak_tera_flops_per_second=*/100.0, {}).ridge_point(),
+            0.0);
+}
+
 TEST(ConvertXPlaneToOpStats, GpuPerfEnv) {
   auto space = std::make_unique<XSpace>();
   constexpr double kMaxError = 0.01;

@@ -30,7 +30,7 @@ import {MatMenuModule} from '@angular/material/menu';
 import {MatProgressBarModule} from '@angular/material/progress-bar';
 import {MatProgressSpinnerModule} from '@angular/material/progress-spinner';
 import {MatSidenavModule} from '@angular/material/sidenav';
-import {MatSort, MatSortModule} from '@angular/material/sort';
+import {MatSort, MatSortModule, Sort} from '@angular/material/sort';
 import {MatTableDataSource, MatTableModule} from '@angular/material/table';
 import {MatTabsModule} from '@angular/material/tabs';
 import {
@@ -171,6 +171,8 @@ export type {
   SelectedEventDependenciesDetail,
   ValidatedMiniGraphAdjacentNodes,
 };
+
+const UNSORTED: Readonly<Sort> = {active: '', direction: ''};
 
 const DEPRECATED_STORAGE_KEYS = [
   'trace_viewer_timing_prompted',
@@ -2054,13 +2056,35 @@ export class TraceViewerContainer
   @ViewChild('resetViewBtn') resetViewBtn?: ElementRef<HTMLButtonElement>;
   @ViewChild('zoomToSelectionBtn')
   zoomToSelectionBtn?: ElementRef<HTMLButtonElement>;
-  @ViewChild(MatSort) set sort(matSort: MatSort | undefined) {
-    if (matSort) {
-      this.selectedEventPropertiesDataSource.sort = matSort;
-      this.metricsDataSource.sort = matSort;
-      this.countersDataSource.sort = matSort;
-      this.rawEventsDataSource.sort = matSort;
+  metricsSortState: Readonly<Sort> = UNSORTED;
+  countersSortState: Readonly<Sort> = UNSORTED;
+
+  onMetricsSortChange(sort: Sort): void {
+    this.metricsSortState = sort;
+  }
+
+  onCountersSortChange(sort: Sort): void {
+    this.countersSortState = sort;
+  }
+
+  private bindSort<T>(
+    dataSource: MatTableDataSource<T>,
+    matSort?: MatSort,
+  ): void {
+    const nextSort = matSort ?? null;
+    if (dataSource.sort !== nextSort) {
+      dataSource.sort = nextSort;
     }
+  }
+
+  @ViewChild('metricsSort')
+  set metricsSort(matSort: MatSort | undefined) {
+    this.bindSort(this.metricsDataSource, matSort);
+  }
+
+  @ViewChild('countersSort')
+  set countersSort(matSort: MatSort | undefined) {
+    this.bindSort(this.countersDataSource, matSort);
   }
 
   /**
@@ -2617,6 +2641,8 @@ export class TraceViewerContainer
         this.selectedEventPresentInTimeline = true;
         this.resolvedOperandNames = undefined;
         this.resolvedConsumerNames = undefined;
+        this.metricsSortState = UNSORTED;
+        this.countersSortState = UNSORTED;
       }
       this.selectedEventJson = this.buildSelectedEventJson();
       this.updateMiniGraph();

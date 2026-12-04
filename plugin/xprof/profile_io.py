@@ -18,7 +18,6 @@ import abc
 from collections.abc import Mapping
 from collections.abc import Sequence
 import functools
-import itertools
 import json
 import logging
 import os
@@ -27,6 +26,16 @@ from typing import Any
 from etils import epath
 
 logger = logging.getLogger('tensorboard.plugins.profile')
+
+_XPLANE_EXTENSIONS = ('xplane.pb', 'xplane.riegeli')
+
+
+def is_xplane_filename(basename: str) -> bool:
+  """Returns True if basename is a named or hostless XPlane filename."""
+  return any(
+      basename == ext or basename.endswith(f'.{ext}')
+      for ext in _XPLANE_EXTENSIONS
+  )
 
 
 try:
@@ -147,10 +156,8 @@ class GcsFileSystem(ProfileFileSystem):
     try:
       blobs, _, _ = _list_gcs_dir(self._storage_client, dir_path)
       for blob in blobs:
-        if not (
-            blob.name.endswith('.xplane.pb')
-            or blob.name.endswith('.xplane.riegeli')
-        ):
+        basename = os.path.basename(blob.name)
+        if not is_xplane_filename(basename):
           continue
         md5_hash = blob.md5_hash
         if not isinstance(md5_hash, str):
@@ -161,7 +168,7 @@ class GcsFileSystem(ProfileFileSystem):
               blob.name,
           )
           return None
-        file_identifiers[os.path.basename(blob.name)] = md5_hash
+        file_identifiers[basename] = md5_hash
       return file_identifiers
     except Exception as e:  # pylint: disable=broad-except
       logger.warning(
@@ -173,10 +180,9 @@ class GcsFileSystem(ProfileFileSystem):
     try:
       blobs, _, _ = _list_gcs_dir(self._storage_client, dir_path)
       return [
-          os.path.basename(blob.name)
+          basename
           for blob in blobs
-          if blob.name.endswith('.xplane.pb')
-          or blob.name.endswith('.xplane.riegeli')
+          if is_xplane_filename(basename := os.path.basename(blob.name))
       ]
     except Exception as e:  # pylint: disable=broad-except
       logger.warning(
@@ -188,9 +194,7 @@ class GcsFileSystem(ProfileFileSystem):
     try:
       blobs, _, _ = _list_gcs_dir(self._storage_client, dir_path)
       return any(
-          blob.name.endswith('.xplane.pb')
-          or blob.name.endswith('.xplane.riegeli')
-          for blob in blobs
+          is_xplane_filename(os.path.basename(blob.name)) for blob in blobs
       )
     except Exception as e:  # pylint: disable=broad-except
       logger.warning(
@@ -318,21 +322,21 @@ class LocalFileSystem(ProfileFileSystem):
     path = self._epath.Path(dir_path)
     file_identifiers = {}
     try:
-      for xplane_file in itertools.chain(
-          path.glob('*.xplane.pb'), path.glob('*.xplane.riegeli')
-      ):
-        file_id = _get_local_file_identifier(str(xplane_file))
+      for entry in path.iterdir():
+        if not is_xplane_filename(entry.name):
+          continue
+        file_id = _get_local_file_identifier(str(entry))
         if file_id is None:
           logger.warning(
               'Could not get identifier for %s, cache will be invalidated.',
-              xplane_file,
+              entry,
           )
           return None
-        file_identifiers[xplane_file.name] = file_id
+        file_identifiers[entry.name] = file_id
       return file_identifiers
     except OSError as e:
       logger.warning(
-          'Could not glob files in %s: %r',
+          'Could not list files in %s: %r',
           dir_path,
           e,
           exc_info=True,
@@ -342,12 +346,7 @@ class LocalFileSystem(ProfileFileSystem):
   def get_xplane_basenames(self, dir_path: str) -> list[str]:
     path = self._epath.Path(dir_path)
     try:
-      return [
-          f.name
-          for f in itertools.chain(
-              path.glob('*.xplane.pb'), path.glob('*.xplane.riegeli')
-          )
-      ]
+      return [f.name for f in path.iterdir() if is_xplane_filename(f.name)]
     except OSError as e:
       logger.warning(
           'Cannot read asset directory: %s, OpError %s',
@@ -360,7 +359,7 @@ class LocalFileSystem(ProfileFileSystem):
   def dir_has_xplane_files(self, dir_path: str) -> bool:
     path = self._epath.Path(dir_path)
     try:
-      return any(path.glob('*.xplane.pb')) or any(path.glob('*.xplane.riegeli'))
+      return any(is_xplane_filename(f.name) for f in path.iterdir())
     except OSError:
       return False
 

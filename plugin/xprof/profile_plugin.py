@@ -35,6 +35,7 @@ import sys
 import tempfile
 import threading
 import time
+import types
 from typing import Any, ClassVar, TextIO, TypedDict
 import urllib.parse
 
@@ -117,6 +118,104 @@ TOOLS = {
 }
 
 ALL_HOSTS = 'ALL_HOSTS'
+# Frontend sentinel for an unspecified host; also reused as the synthetic host
+# name for hostless XPlane files (mirroring C++ kDefaultHostIdentifier).
+# Because both roles share this string, kernel_viewer treats 'default' as
+# unspecified and cannot select a hostless file in mixed named+hostless runs.
+DEFAULT_HOST = 'default'
+
+_MAX_CACHE_VERSION_BYTES = 256
+_DEFAULT_TRACE_VIEWER_RESOLUTION = 8000
+_DEFAULT_GRAPH_WIDTH = 3
+_OPTIONAL_BOOL_ARGS = (
+    'program_serving_metadata',
+    'group_tiny_events',
+    'apply_time_scale_multiplier',
+    'refresh_suggestion',
+    'show_zeros',
+)
+
+
+_PEP440_VERSION_RE = re.compile(
+    r'^(?:(?P<epoch>[0-9]+)!)?'
+    r'(?P<release>[0-9]+(?:\.[0-9]+)*)'
+    r'(?:(?P<pre_type>a|b|rc)(?P<pre_num>[0-9]+))?'
+    r'(?:\.post(?P<post_num>[0-9]+))?'
+    r'(?:\.dev(?P<dev_num>[0-9]+))?'
+    r'(?:\+(?P<local>[A-Za-z0-9]+(?:[._-][A-Za-z0-9]+)*))?$',
+    re.IGNORECASE,
+)
+_PRE_RELEASE_RANK = types.MappingProxyType({'a': 1, 'b': 2, 'rc': 3})
+
+
+def _parse_version(
+    version_str: str,
+) -> (
+    tuple[
+        int,
+        tuple[int, ...],
+        tuple[int, int],
+        tuple[int, int],
+        tuple[int, int],
+        tuple[tuple[int, int, str], ...],
+    ]
+    | None
+):
+  """Parses a PEP 440 version string into an orderable comparison key."""
+  match = _PEP440_VERSION_RE.fullmatch(version_str)
+  if not match:
+    return None
+  epoch = int(match.group('epoch') or 0)
+  release_parts = [int(p) for p in match.group('release').split('.')]
+  while release_parts and release_parts[-1] == 0:
+    release_parts.pop()
+  pre_type = match.group('pre_type')
+  pre_num = match.group('pre_num')
+  post_num = match.group('post_num')
+  dev_num = match.group('dev_num')
+  if pre_type is None and post_num is None and dev_num is not None:
+    pre = (0, 0)
+  elif pre_type is not None and pre_num is not None:
+    pre = (_PRE_RELEASE_RANK[pre_type.lower()], int(pre_num))
+  else:
+    pre = (4, 0)
+  post = (1, int(post_num)) if post_num is not None else (0, 0)
+  dev = (0, int(dev_num)) if dev_num is not None else (1, 0)
+  local_part = match.group('local')
+  local_segments: list[tuple[int, int, str]] = []
+  if local_part is not None:
+    for seg in re.split(r'[._-]', local_part):
+      if seg.isascii() and seg.isdigit():
+        local_segments.append((1, int(seg), ''))
+      else:
+        local_segments.append((0, 0, seg.lower()))
+  return (epoch, tuple(release_parts), pre, post, dev, tuple(local_segments))
+
+
+def _is_cache_version_stale(cached_version: str, current_version: str) -> bool:
+  """Returns True if cached_version is missing, invalid, or older than current.
+
+  Newer cached versions (`cached_version > current_version`) are treated as
+  non-stale so older replicas sharing a session directory during a rolling
+  update do not clear or downgrade `cache_version.txt` written by newer
+  replicas.
+
+  Args:
+    cached_version: Version string read from `cache_version.txt`.
+    current_version: Running plugin version string.
+  """
+  cached = cached_version.strip()
+  current = current_version.strip()
+  if not cached or not current:
+    return True
+  if cached == current:
+    return False
+  cached_key = _parse_version(cached)
+  current_key = _parse_version(current)
+  if cached_key is None or current_key is None:
+    return True
+  return cached_key < current_key
+
 
 _INT32_MIN = -(2**31)
 _INT32_MAX = 2**31 - 1
@@ -467,21 +566,13 @@ def _join_logdir_path(base: str, *parts: str) -> str:
   return os.path.join(base, *parts)
 
 
-def _get_validated_module_name(request: wrappers.Request) -> str | None:
-  """Extracts and validates the optional module_name query parameter.
-
-  Args:
-    request: Incoming Werkzeug HTTP request.
-
-  Returns:
-    The validated `module_name` query parameter string, or None if omitted.
-
-  Raises:
-    InvalidParameterError: If `module_name` is non-empty and not a safe
-      filename component.
-  """
-  module_name = request.args.get('module_name')
-  if module_name and not _is_safe_filename_component(module_name):
+def _validate_module_name(module_name: Any) -> str | None:
+  """Validates an optional module_name parameter."""
+  if module_name is None:
+    return None
+  if not isinstance(module_name, str) or (
+      module_name and not _is_safe_filename_component(module_name)
+  ):
     raise InvalidParameterError(_INVALID_MODULE_NAME_ERROR)
   return module_name
 
@@ -507,7 +598,7 @@ _FILENAME_RE = re.compile(
 )
 
 
-# Tools that can be generated from xplane end with ^.
+# Tools that can be generated from xplane.
 XPLANE_TOOLS = [
     'trace_viewer',  # non-streaming before TF 2.13
     'trace_viewer@',  # streaming since TF 2.14
@@ -622,20 +713,62 @@ def _parse_filename(filename: str) -> tuple[str | None, str | None]:
   return m.group(1), _EXTENSION_TO_TOOL[m.group(2)]
 
 
-def _get_hosts(filenames: Sequence[str]) -> set[str]:
+def _is_xplane_pb_basename(basename: str) -> bool:
+  """Returns True if `basename` is a named or hostless binary XPlane file."""
+  return basename == 'xplane.pb' or basename.endswith('.xplane.pb')
+
+
+def _map_xplane_files_by_host(
+    filenames: Sequence[str],
+) -> tuple[dict[str, str], bool]:
+  """Maps hostnames to XPlane basenames, falling back to DEFAULT_HOST.
+
+  Hostless XPlane files (e.g., 'xplane.pb', '.xplane.pb', 'xplane.riegeli')
+  are assigned to DEFAULT_HOST unless an explicit 'default.xplane.*' file is
+  present.
+
+  Args:
+    filenames: A sequence of basenames in a run directory.
+
+  Returns:
+    A tuple (files_by_host, has_synthetic_default) where has_synthetic_default
+    is True if DEFAULT_HOST was assigned from a hostless XPlane file.
+  """
+  files_by_host: dict[str, str] = {}
+  hostless_basenames: list[str] = []
+  for basename in filenames:
+    host, tool = _parse_filename(basename)
+    if tool != 'xplane':
+      continue
+    if host:
+      files_by_host[host] = basename
+    else:
+      hostless_basenames.append(basename)
+  has_synthetic_default = False
+  if hostless_basenames and DEFAULT_HOST not in files_by_host:
+    files_by_host[DEFAULT_HOST] = min(hostless_basenames)
+    has_synthetic_default = True
+  return files_by_host, has_synthetic_default
+
+
+def _get_hosts(
+    filenames: Sequence[str], *, include_hostless_default: bool = False
+) -> set[str]:
   """Parses a sequence of filenames and returns the set of hosts.
 
   Args:
     filenames: A sequence of filenames (just basenames, no directory).
+    include_hostless_default: If True, include DEFAULT_HOST when hostless XPlane
+      files are present and no explicit 'default' host exists.
 
   Returns:
     A set of host names encoded in the filenames.
   """
-  hosts = set()
-  for name in filenames:
-    host, _ = _parse_filename(name)
-    if host:
-      hosts.add(host)
+  hosts = {host for name in filenames if (host := _parse_filename(name)[0])}
+  if include_hostless_default:
+    _, has_synthetic_default = _map_xplane_files_by_host(filenames)
+    if has_synthetic_default:
+      hosts.add(DEFAULT_HOST)
   return hosts
 
 
@@ -658,7 +791,7 @@ def _get_tools(filenames: Sequence[str], profile_run_dir: str) -> set[str]:
   for name in filenames:
     host, tool = _parse_filename(name)
     if tool == 'xplane':
-      xplane_files.append((host is None, host or '', name))
+      xplane_files.append((not host, host or '', name))
       continue
     elif tool == 'hlo_proto':
       continue
@@ -799,13 +932,33 @@ def _respond_for_request_error(err: _RequestError) -> wrappers.Response:
   return respond(str(err), 'text/plain', code=err.http_status)
 
 
+def _plugin_assets_exceptions() -> tuple[type[Exception], ...]:
+  """Returns filesystem error classes that ListAssets may raise."""
+  exceptions: list[type[Exception]] = [OSError]
+  for tf_module in (tf, getattr(plugin_asset_util, 'tf', None)):
+    op_error = getattr(getattr(tf_module, 'errors', None), 'OpError', None)
+    if (
+        isinstance(op_error, type)
+        and issubclass(op_error, Exception)
+        and op_error not in exceptions
+    ):
+      exceptions.append(op_error)
+  return tuple(exceptions)
+
+
 def _plugin_assets(
     session_dir: str, runs: Sequence[str], plugin_name: str
 ) -> dict[str, Sequence[str]]:
+  """Lists plugin assets per TensorBoard run, skipping unreadable directories."""
   result = {}
+  caught_errors = _plugin_assets_exceptions()
   for run in runs:
     run_path = _tb_run_directory(session_dir, run)
-    assets = plugin_asset_util.ListAssets(run_path, plugin_name)
+    try:
+      assets = plugin_asset_util.ListAssets(run_path, plugin_name)
+    except caught_errors as e:
+      logger.warning('Cannot list plugin assets for %s: %r', run_path, e)
+      assets = []
     result[run] = assets
   return result
 
@@ -842,18 +995,27 @@ def _remote_plugin_dir(tb_run_directory: str) -> str:
 
 
 def hosts_from_xplane_filenames(
-    filenames: Sequence[str], tool: str
+    filenames: Sequence[str],
+    tool: str,
+    *,
+    include_hostless_default: bool = False,
 ) -> Sequence[str]:
   """Converts a sequence of filenames to a list of host names given a tool.
 
   Args:
     filenames: A sequence of filenames.
     tool: A string representing the profiling tool.
+    include_hostless_default: If True, expose hostless XPlane files under
+      DEFAULT_HOST. Kept False by default for callers that expect an empty list
+      so they fall back to ALL_HOSTS.
 
   Returns:
     A list of hostnames.
   """
-  hosts = _get_hosts(filenames)
+  tool = convert.canonical_tool_name(tool)
+  hosts = _get_hosts(
+      filenames, include_hostless_default=include_hostless_default
+  )
   if len(hosts) > 1:
     if tool in XPLANE_TOOLS_ALL_HOSTS_ONLY:
       hosts = [ALL_HOSTS]
@@ -875,10 +1037,12 @@ def _get_bool_arg(
   Returns:
     The boolean value of the argument.
   """
-  arg_str = args.get(arg_name)
-  if arg_str is None:
+  arg_val = args.get(arg_name)
+  if arg_val is None:
     return default
-  return arg_str.lower() == 'true'
+  if isinstance(arg_val, bool):
+    return arg_val
+  return convert.parse_bool_option(str(arg_val))
 
 
 def _convert_xspace_to_parquet(input_path: str, output_path: str) -> None:
@@ -965,6 +1129,165 @@ class _EventsDbSession:
   session_path: str
   session_root: str
   total_hosts: int
+
+
+def _parse_graph_width(raw_value: Any) -> int:
+  """Parses a non-negative 32-bit ASCII graph_width, defaulting to 3."""
+  if raw_value is None:
+    return _DEFAULT_GRAPH_WIDTH
+  width_str = str(raw_value)
+  if (
+      not width_str
+      or len(width_str) > len(str(_INT32_MAX))
+      or not (width_str.isascii() and width_str.isdigit())
+  ):
+    return _DEFAULT_GRAPH_WIDTH
+  width = int(width_str)
+  if width > _INT32_MAX:
+    return _DEFAULT_GRAPH_WIDTH
+  return width
+
+
+def _build_graph_viewer_options(args: Mapping[str, Any]) -> dict[str, Any]:
+  """Extracts validated graph_viewer options from request arguments."""
+  node_name = args.get('node_name')
+  module_name = _validate_module_name(args.get('module_name'))
+  graph_width = _parse_graph_width(args.get('graph_width'))
+  show_metadata = int(_get_bool_arg(args, 'show_metadata', False))
+  merge_fusion = int(_get_bool_arg(args, 'merge_fusion', False))
+  program_id = args.get('program_id')
+  return {
+      'node_name': node_name,
+      'module_name': module_name,
+      'program_id': program_id,
+      'graph_width': graph_width,
+      'show_metadata': show_metadata,
+      'merge_fusion': merge_fusion,
+      'format': args.get('format'),
+      'type': args.get('type'),
+  }
+
+
+def _build_trace_viewer_options(args: Mapping[str, Any]) -> dict[str, Any]:
+  """Extracts trace_viewer options from request arguments."""
+  options: dict[str, Any] = {
+      'resolution': args.get('resolution', _DEFAULT_TRACE_VIEWER_RESOLUTION),
+      'full_dma': _get_bool_arg(args, 'full_dma', False),
+  }
+  for key in (
+      'start_time_ms',
+      'end_time_ms',
+      'duration_ms',
+      'unique_id',
+      'search_prefix',
+  ):
+    if args.get(key) is not None:
+      options[key] = args.get(key)
+  event_name = args.get('event_name')
+  format_arg = args.get('format')
+  if event_name is not None:
+    options['event_name'] = event_name
+    # For event selection (fetching event details), do not use the
+    # compressed protobuf path; use the regular JSON path instead.
+    options['format'] = 'json'
+  elif format_arg is not None:
+    options['format'] = format_arg
+  if args.get('search_metadata') is not None:
+    options['search_metadata'] = _get_bool_arg(args, 'search_metadata', False)
+  return options
+
+
+def _populate_xplane_host_params(
+    params: dict[str, Any],
+    tool: str,
+    selected_hosts: Sequence[str],
+    host: str | None,
+    perfetto: bool,
+) -> None:
+  """Populates tool-specific host parameters for XPlane conversions."""
+  params['hosts'] = list(selected_hosts)
+  if tool == 'kernel_viewer' and selected_hosts:
+    params['host'] = selected_hosts[0]
+  if tool == 'megascale_stats':
+    # MegascaleStatsProcessor requires a non-empty host_name option: a
+    # concrete host name for Perfetto trace generation, or ALL_HOSTS when
+    # aggregating DCN slack analysis across all hosts.
+    if perfetto and (host == ALL_HOSTS or not host) and selected_hosts:
+      params['host'] = selected_hosts[0]
+    elif not perfetto and not host:
+      params['host'] = ALL_HOSTS
+
+
+def _build_base_tool_params(args: Mapping[str, Any]) -> dict[str, Any]:
+  """Builds allowlisted, normalized base parameters shared across routes."""
+  graph_viewer_options = _build_graph_viewer_options(args)
+  # Host param is used by HLO tools to identify the module.
+  base_params: dict[str, Any] = {
+      'graph_viewer_options': graph_viewer_options,
+      'tqx': args.get('tqx'),
+      'perfetto': _get_bool_arg(args, 'perfetto', False),
+      'host': args.get('host'),
+      'module_name': graph_viewer_options['module_name'],
+      'program_id': args.get('program_id'),
+      'memory_space': args.get('memory_space', '0'),
+  }
+  if args.get('group_by'):
+    base_params['group_by'] = args.get('group_by')
+  for arg_name in _OPTIONAL_BOOL_ARGS:
+    if args.get(arg_name) is not None:
+      base_params[arg_name] = _get_bool_arg(args, arg_name, False)
+  return base_params
+
+
+def _populate_tool_specific_params(
+    tool_params: dict[str, Any],
+    raw_args: Mapping[str, Any],
+    tool: str,
+    run_name: str | None,
+) -> None:
+  """Populates tool-specific parameters shared by /data and /generate_cache."""
+  if tool == 'kernel_viewer':
+    for arg in ('request_type', 'kernel_name', 'hlo_module'):
+      tool_params[arg] = raw_args.get(arg, '')
+  elif tool == 'inference_profile':
+    if run_name:
+      tool_params['session_id'] = run_name
+    for arg in ('request_column', 'batch_column'):
+      if raw_args.get(arg):
+        tool_params[arg] = raw_args.get(arg)
+  elif tool == 'memory_viewer':
+    if _get_bool_arg(raw_args, 'view_memory_allocation_timeline', False):
+      tool_params['view_memory_allocation_timeline'] = True
+  elif tool in ('trace_viewer', 'trace_viewer@'):
+    tool_params['trace_viewer_options'] = _build_trace_viewer_options(raw_args)
+
+
+def _build_tool_params(
+    base_params: Mapping[str, Any],
+    raw_args: Mapping[str, Any],
+    tool: str,
+    run_name: str | None,
+    selected_hosts: Sequence[str],
+    *,
+    use_saved_result: bool,
+) -> dict[str, Any]:
+  """Builds full tool-specific parameters shared by /data and /generate_cache."""
+  tool_params = dict(base_params)
+  tool_params['use_saved_result'] = use_saved_result
+  _populate_xplane_host_params(
+      tool_params,
+      tool,
+      selected_hosts,
+      base_params.get('host'),
+      bool(base_params.get('perfetto', False)),
+  )
+  _populate_tool_specific_params(
+      tool_params,
+      raw_args,
+      tool,
+      run_name,
+  )
+  return tool_params
 
 
 def _generate_csv_filename(request: wrappers.Request) -> str:
@@ -1918,7 +2241,9 @@ class ProfilePlugin(base_plugin.TBPlugin):  # pyrefly: ignore[invalid-inheritanc
     return [
         {'hostname': host}
         for host in hosts_from_xplane_filenames(
-            self._get_xplane_basenames(run_dir), tool
+            self._get_xplane_basenames(run_dir),
+            tool,
+            include_hostless_default=True,
         )
     ]
 
@@ -1992,6 +2317,7 @@ class ProfilePlugin(base_plugin.TBPlugin):  # pyrefly: ignore[invalid-inheritanc
       hosts_param: str | None,
       host: str | None,
       perfetto: bool = False,
+      xplane_basenames: Sequence[str] | None = None,
   ) -> tuple[Sequence[str], Sequence[epath.Path]]:
     """Retrieves and validates the hosts and asset paths for a run and tool.
 
@@ -2003,11 +2329,14 @@ class ProfilePlugin(base_plugin.TBPlugin):  # pyrefly: ignore[invalid-inheritanc
         unspecified.
       host: The single host parameter, or None if unspecified.
       perfetto: Whether the request is for a Perfetto trace.
+      xplane_basenames: Optional pre-listed XPlane basenames in run_dir.
 
     Returns:
       A tuple containing (selected_hosts, asset_paths).
 
     Raises:
+      InvalidParameterError: If `hosts_param` lists more entries than the
+        available hosts in the run.
       FileNotFoundError: If a required xplane file for the specified host(s)
         is not found.
       IOError: If there is an error reading asset directories.
@@ -2018,13 +2347,15 @@ class ProfilePlugin(base_plugin.TBPlugin):  # pyrefly: ignore[invalid-inheritanc
 
     # Find all available xplane files for the run and map them by host.
     try:
-      xplane_basenames = self._get_xplane_basenames(run_dir)
-      for basename in xplane_basenames:
-        host_name, _ = _parse_filename(basename)
-        if host_name:
-          all_xplane_files[host_name] = self._epath.Path(
-              os.path.join(run_dir, basename)
-          )
+      if xplane_basenames is None:
+        xplane_basenames = self._get_xplane_basenames(run_dir)
+      files_by_host, synthetic_default = _map_xplane_files_by_host(
+          xplane_basenames
+      )
+      for host_name, basename in sorted(files_by_host.items()):
+        all_xplane_files[host_name] = self._epath.Path(
+            os.path.join(run_dir, basename)
+        )
     except OSError as e:
       logger.warning('Cannot read asset directory: %s, OpError %r', run_dir, e)
       raise IOError(
@@ -2036,10 +2367,15 @@ class ProfilePlugin(base_plugin.TBPlugin):  # pyrefly: ignore[invalid-inheritanc
           'No xplane file found for run: %s, tool: %s' % (run, tool)
       )
 
+    # 'default' is both the frontend "unspecified host" sentinel and the
+    # synthetic name for hostless XPlane files. Treat it as unspecified for
+    # kernel_viewer so mixed named+hostless runs prefer a named host
+    # (consequently, kernel_viewer cannot select the hostless file in mixed
+    # runs).
     if (
         tool == 'kernel_viewer'
-        and host == 'default'
-        and host not in all_xplane_files
+        and host == DEFAULT_HOST
+        and (host not in all_xplane_files or synthetic_default)
     ):
       host = ''
 
@@ -2047,7 +2383,13 @@ class ProfilePlugin(base_plugin.TBPlugin):  # pyrefly: ignore[invalid-inheritanc
       selected_hosts = list(all_xplane_files.keys())
       asset_paths = list(all_xplane_files.values())
     elif hosts_param and self._does_tool_support_multi_hosts_processing(tool):
-      selected_hosts = hosts_param.split(',')
+      raw_hosts = hosts_param.split(',')
+      if len(raw_hosts) > len(all_xplane_files):
+        raise InvalidParameterError(
+            'Too many hosts requested (%d); at most %d available in run: %s'
+            % (len(raw_hosts), len(all_xplane_files), run)
+        )
+      selected_hosts = list(dict.fromkeys(raw_hosts))
       for selected_host in selected_hosts:
         if selected_host in all_xplane_files:
           asset_paths.append(all_xplane_files[selected_host])
@@ -2064,7 +2406,14 @@ class ProfilePlugin(base_plugin.TBPlugin):  # pyrefly: ignore[invalid-inheritanc
       if tool in XPLANE_TOOLS_SINGLE_HOST_ONLY or (
           tool == 'megascale_stats' and perfetto
       ):
-        default_host = min(all_xplane_files.keys())
+        named_hosts = [
+            h
+            for h in all_xplane_files
+            if not (synthetic_default and h == DEFAULT_HOST)
+        ]
+        default_host = (
+            min(named_hosts) if named_hosts else min(all_xplane_files.keys())
+        )
         selected_hosts = [default_host]
         asset_paths = [all_xplane_files[default_host]]
       else:
@@ -2081,14 +2430,35 @@ class ProfilePlugin(base_plugin.TBPlugin):  # pyrefly: ignore[invalid-inheritanc
 
     return selected_hosts, asset_paths
 
+  def _is_cache_stale(self, run_dir: str) -> bool:
+    """Returns True if cache_version.txt is missing, unreadable, or stale."""
+    try:
+      with self._epath.Path(
+          _join_logdir_path(run_dir, CACHE_VERSION_FILE)
+      ).open('r') as f:
+        cache_version = f.read(_MAX_CACHE_VERSION_BYTES + 1)
+      if len(cache_version) > _MAX_CACHE_VERSION_BYTES:
+        logger.warning(
+            'Cache version file exceeds %d bytes, invalidating cache.',
+            _MAX_CACHE_VERSION_BYTES,
+        )
+        return True
+      return _is_cache_version_stale(cache_version, self._version.__version__)
+    except FileNotFoundError:
+      logger.info('Cache version file not found, invalidating cache.')
+      return True
+    except (*_plugin_assets_exceptions(), ValueError):
+      logger.warning('Cannot read cache version file', exc_info=True)
+      return True
+
   def _write_cache_version_file(self, run_dir: str) -> None:
     """Writes the current version to the cache version file."""
     try:
-      with self._epath.Path(os.path.join(run_dir, CACHE_VERSION_FILE)).open(
-          'w'
-      ) as f:
+      with self._epath.Path(
+          _join_logdir_path(run_dir, CACHE_VERSION_FILE)
+      ).open('w') as f:
         f.write(self._version.__version__)
-    except OSError:
+    except _plugin_assets_exceptions():
       logger.warning(
           'Cannot write cache version file to %s', run_dir, exc_info=True
       )
@@ -2120,20 +2490,15 @@ class ProfilePlugin(base_plugin.TBPlugin):  # pyrefly: ignore[invalid-inheritanc
 
   def _has_valid_cache_version(self, directory: str) -> bool:
     """Returns True if `directory` contains an up-to-date cache version file."""
-    try:
-      with self._epath.Path(os.path.join(directory, CACHE_VERSION_FILE)).open(
-          'r'
-      ) as f:
-        return f.read().strip() >= self._version.__version__
-    except FileNotFoundError:
-      logger.info('Cache version file not found, invalidating cache.')
-      return False
-    except OSError:
-      logger.warning('Cannot read cache version file', exc_info=True)
-      return False
+    return not self._is_cache_stale(directory)
 
   def _events_db_data_impl(
-      self, *, run_dir: str, run: str, use_saved_result: bool
+      self,
+      *,
+      run_dir: str,
+      run: str,
+      use_saved_result: bool,
+      write_session_version: bool = True,
   ) -> _EventsDbSession:
     """Generates or reuses per-host Events DB Parquet files for a run.
 
@@ -2148,6 +2513,9 @@ class ProfilePlugin(base_plugin.TBPlugin):  # pyrefly: ignore[invalid-inheritanc
       run: The frontend run name, used in error messages.
       use_saved_result: Whether existing Parquet files may be reused. They are
         reused only if the cache version in the output directory is current.
+      write_session_version: Whether to update `cache_version.txt` when
+        `output_dir` resolves to `run_dir` itself. Fallback temporary cache
+        directories are always stamped regardless of this flag.
 
     Returns:
       The location of the Parquet files.
@@ -2158,13 +2526,16 @@ class ProfilePlugin(base_plugin.TBPlugin):  # pyrefly: ignore[invalid-inheritanc
       ValueError: If converting a host's XSpace to Parquet fails, or a host
         name would place its Parquet file outside the output directory.
     """
-    xplane_paths = {}
-    for basename in self._get_xplane_basenames(run_dir):
-      host_name, _ = _parse_filename(basename)
-      if host_name and basename.endswith('.xplane.pb'):
-        xplane_paths[host_name] = self._epath.Path(
-            _join_logdir_path(run_dir, basename)
-        )
+    pb_basenames = [
+        basename
+        for basename in self._get_xplane_basenames(run_dir)
+        if _is_xplane_pb_basename(basename)
+    ]
+    files_by_host, _ = _map_xplane_files_by_host(pb_basenames)
+    xplane_paths = {
+        host_name: self._epath.Path(_join_logdir_path(run_dir, basename))
+        for host_name, basename in files_by_host.items()
+    }
     if not xplane_paths:
       raise FileNotFoundError(f'No .xplane.pb file found for run: {run}')
 
@@ -2184,7 +2555,12 @@ class ProfilePlugin(base_plugin.TBPlugin):  # pyrefly: ignore[invalid-inheritanc
       _write_events_parquet(host_name, xplane_path, parquet_path)
       wrote_any = True
 
-    if wrote_any or not cache_valid:
+    is_session_dir = '://' not in run_dir and output_dir == os.path.abspath(
+        run_dir
+    )
+    if (wrote_any or not cache_valid) and (
+        write_session_version or not is_session_dir
+    ):
       self._write_cache_version_file(output_dir)
 
     return _EventsDbSession(
@@ -2217,6 +2593,10 @@ class ProfilePlugin(base_plugin.TBPlugin):  # pyrefly: ignore[invalid-inheritanc
     """
     run = request.args.get('run')
     tool = request.args.get('tag')
+    content_type = 'application/json'
+    if not tool:
+      return None, content_type, None
+    tool = convert.canonical_tool_name(tool)
 
     if tool == 'perf_counters' and request.args.get('names_only') == '1':
       device_type = request.args.get('device_type')
@@ -2233,18 +2613,15 @@ class ProfilePlugin(base_plugin.TBPlugin):  # pyrefly: ignore[invalid-inheritanc
         names = []
       return json.dumps(names), 'application/json', None
 
+    base_params = _build_base_tool_params(request.args)
     hosts_param = request.args.get('hosts')
-    host = request.args.get('host')
-    module_name = _get_validated_module_name(request)
-    program_id = request.args.get('program_id')
-    tqx = request.args.get('tqx')
-    perfetto = _get_bool_arg(request.args, 'perfetto', False)
+    host = base_params['host']
+    perfetto = base_params['perfetto']
     use_saved_result = _get_bool_arg(request.args, 'use_saved_result', True)
-    full_dma = _get_bool_arg(request.args, 'full_dma', False)
     run_dir = self._run_dir(run, request)
     if not run_dir:
       logger.warning('Cannot find asset directory for: %s', run)
-      return None, 'application/json', None
+      return None, content_type, None
 
     if tool == 'events_db':
       session = self._events_db_data_impl(
@@ -2252,99 +2629,27 @@ class ProfilePlugin(base_plugin.TBPlugin):  # pyrefly: ignore[invalid-inheritanc
       )
       return json.dumps(dataclasses.asdict(session)), 'application/json', None
 
-    # Check if the cache file exists and if the cache file version is less
-    # than the current plugin version, clear the cache.
-    if not self._has_valid_cache_version(run_dir):
+    # Check if the cache file exists and is not older than the current plugin
+    # version; otherwise clear the cache.
+    if use_saved_result and self._is_cache_stale(run_dir):
       use_saved_result = False
-
-    graph_viewer_options = self._get_graph_viewer_options(request)
-    # Host param is used by HLO tools to identify the module.
-    params = {
-        'graph_viewer_options': graph_viewer_options,
-        'tqx': tqx,
-        'perfetto': perfetto,
-        'host': host,
-        'module_name': module_name,
-        'program_id': program_id,
-        'use_saved_result': use_saved_result,
-    }
-    if request.args.get('group_by'):
-      params['group_by'] = request.args.get('group_by')
-    if request.args.get('program_serving_metadata') is not None:
-      params['program_serving_metadata'] = _get_bool_arg(
-          request.args, 'program_serving_metadata', False
-      )
-    if request.args.get('group_tiny_events') is not None:
-      params['group_tiny_events'] = _get_bool_arg(
-          request.args, 'group_tiny_events', True
-      )
-    if request.args.get('refresh_suggestion'):
-      params['refresh_suggestion'] = request.args.get('refresh_suggestion')
-    show_zeros = request.args.get('show_zeros')
-    if show_zeros is not None:
-      params['show_zeros'] = show_zeros.lower() in ('true', '1')
-    if tool == 'hlo_op_stats':
-      tool = 'hlo_stats'
-    if tool == 'kernel_viewer':
-      for arg in ('request_type', 'kernel_name', 'hlo_module'):
-        params[arg] = request.args.get(arg, '')
-    content_type = 'application/json'
 
     if tool not in TOOLS and not use_xplane(tool):
       return None, content_type, None
-    if tool == 'memory_viewer' and request.args.get(
-        'view_memory_allocation_timeline'
-    ):
-      params['view_memory_allocation_timeline'] = True
-
-    params['memory_space'] = request.args.get('memory_space', '0')
-
-    if tool in ('trace_viewer', 'trace_viewer@'):
-      options = {}
-      options['resolution'] = request.args.get('resolution', 8000)
-      options['full_dma'] = full_dma
-      if request.args.get('start_time_ms') is not None:
-        options['start_time_ms'] = request.args.get('start_time_ms')
-      if request.args.get('end_time_ms') is not None:
-        options['end_time_ms'] = request.args.get('end_time_ms')
-      event_name = request.args.get('event_name')
-      format_arg = request.args.get('format')
-      if event_name is not None:
-        options['event_name'] = event_name
-        # For event selection (fetching event details), do not use the
-        # compressed protobuf path; use the regular JSON path instead.
-        options['format'] = 'json'
-      elif format_arg is not None:
-        options['format'] = format_arg
-      if request.args.get('duration_ms') is not None:
-        options['duration_ms'] = request.args.get('duration_ms')
-      if request.args.get('unique_id') is not None:
-        options['unique_id'] = request.args.get('unique_id')
-      if request.args.get('search_prefix') is not None:
-        options['search_prefix'] = request.args.get('search_prefix')
-      if request.args.get('search_metadata') is not None:
-        # Retrigger presubmits (second attempt).
-        options['search_metadata'] = _get_bool_arg(
-            request.args, 'search_metadata', False
-        )
-      params['trace_viewer_options'] = options
 
     _, content_encoding = None, None
     if use_xplane(tool):
       selected_hosts, asset_paths = self._get_valid_hosts(
           run_dir, run, tool, hosts_param, host, perfetto=perfetto
       )
-      if tool == 'kernel_viewer' and selected_hosts:
-        params['host'] = selected_hosts[0]
-      params['hosts'] = selected_hosts
-      if tool == 'megascale_stats':
-        # MegascaleStatsProcessor requires a non-empty host_name option: a
-        # concrete host name for Perfetto trace generation, or ALL_HOSTS when
-        # aggregating DCN slack analysis across all hosts.
-        if perfetto and (host == ALL_HOSTS or not host):
-          params['host'] = selected_hosts[0]
-        elif not perfetto and not host:
-          params['host'] = ALL_HOSTS
+      params = _build_tool_params(
+          base_params,
+          request.args,
+          tool,
+          run,
+          selected_hosts,
+          use_saved_result=use_saved_result,
+      )
       try:
         data, content_type = self._xspace_to_tool_data(
             asset_paths,
@@ -2363,8 +2668,9 @@ class ProfilePlugin(base_plugin.TBPlugin):  # pyrefly: ignore[invalid-inheritanc
         logger.warning('XPlane convert to tool data failed as %r', e)
         raise
 
-      # Write cache version file if use_saved_result is False.
-      if not use_saved_result:
+      # Write cache version file if use_saved_result is False and conversion
+      # produced data.
+      if not use_saved_result and data is not None:
         self._write_cache_version_file(run_dir)
 
       return data, content_type, content_encoding
@@ -2669,23 +2975,8 @@ class ProfilePlugin(base_plugin.TBPlugin):  # pyrefly: ignore[invalid-inheritanc
   def _get_graph_viewer_options(
       self, request: wrappers.Request
   ) -> dict[str, Any]:
-    node_name = request.args.get('node_name')
-    module_name = _get_validated_module_name(request)
-    graph_width_str = request.args.get('graph_width') or ''
-    graph_width = int(graph_width_str) if graph_width_str.isdigit() else 3
-    show_metadata = int(request.args.get('show_metadata') == 'true')
-    merge_fusion = int(request.args.get('merge_fusion') == 'true')
-    program_id = request.args.get('program_id')
-    return {
-        'node_name': node_name,
-        'module_name': module_name,
-        'program_id': program_id,
-        'graph_width': graph_width,
-        'show_metadata': show_metadata,
-        'merge_fusion': merge_fusion,
-        'format': request.args.get('format'),
-        'type': request.args.get('type'),
-    }
+    # Kept for ProfilePlugin subclasses that override data_impl.
+    return _build_graph_viewer_options(request.args)
 
   def generate_runs(self) -> Iterator[str]:
     """Generator for a list of runs.
@@ -2745,6 +3036,7 @@ class ProfilePlugin(base_plugin.TBPlugin):  # pyrefly: ignore[invalid-inheritanc
         return
       effective_logdir = self.logdir
     else:
+      local_logdir = os.path.abspath(local_logdir)
       effective_logdir = local_logdir
 
     # Ensure that we check the root logdir and all subdirectories.
@@ -2898,14 +3190,14 @@ class ProfilePlugin(base_plugin.TBPlugin):  # pyrefly: ignore[invalid-inheritanc
         'pod_viewer',
         'framework_op_stats',
         'tensorflow_stats',  # Legacy name for framework_op_stats
-        'hlo_op_stats',
-        'hlo_stats',  # Legacy name for hlo_op_stats
+        'hlo_op_stats',  # Alternate name for hlo_stats
+        'hlo_stats',
         'inference_profile',
         'megascale_stats',
     ]
     tools = _get_tools(filenames, profile_run_dir)
     # The Events DB converter reads binary XSpace protos, not Riegeli files.
-    if any(name.endswith('.xplane.pb') for name in filenames):
+    if any(_is_xplane_pb_basename(name) for name in filenames):
       tools.add('events_db')
     else:
       # `_get_tools` lists every XPlane tool when `profile_run_dir` is empty.
@@ -2960,17 +3252,15 @@ class ProfilePlugin(base_plugin.TBPlugin):  # pyrefly: ignore[invalid-inheritanc
       return respond('Missing "session_path" parameter', 'text/plain', code=400)
 
     try:
-      path = self._epath.Path(session_path)
       xplane_basenames = self._get_xplane_basenames(session_path)
-      asset_paths = sorted(
-          str(path / basename) for basename in xplane_basenames
-      )
-      if not asset_paths:
+      if not xplane_basenames:
         return respond(
             'No XPlane files found in session_path', 'text/plain', code=404
         )
       logger.info(
-          'Found %d *.xplane.pb files in %s.', len(asset_paths), session_path
+          'Found %d *.xplane.pb files in %s.',
+          len(xplane_basenames),
+          session_path,
       )
     except OSError as e:
       logger.exception('Error listing files in session_path: %s', session_path)
@@ -2995,6 +3285,7 @@ class ProfilePlugin(base_plugin.TBPlugin):  # pyrefly: ignore[invalid-inheritanc
         run_name,
     )
     try:
+      base_tool_params = _build_base_tool_params(params)
       available_run_tools = set(self.run_tools_imp(run_name, request))
     except _RequestError as e:
       return _respond_for_request_error(e)
@@ -3005,14 +3296,15 @@ class ProfilePlugin(base_plugin.TBPlugin):  # pyrefly: ignore[invalid-inheritanc
     )
 
     tools_str = params.get('tools')
-    requested_tools = (
-        set(t.strip() for t in tools_str.split(',') if t.strip())
-        if tools_str
-        else set(DEFAULT_CACHE_TOOLS)
-    )
     if tools_str:
+      requested_tools = {
+          convert.canonical_tool_name(stripped)
+          for t in tools_str.split(',')
+          if (stripped := t.strip())
+      }
       logger.info('Request tools for cache generation: %s', requested_tools)
     else:
+      requested_tools = set(DEFAULT_CACHE_TOOLS)
       logger.info(
           'No tools specified in request, using default tools: %s',
           DEFAULT_CACHE_TOOLS,
@@ -3047,6 +3339,28 @@ class ProfilePlugin(base_plugin.TBPlugin):  # pyrefly: ignore[invalid-inheritanc
           code=400,
       )
 
+    hosts_param = params.get('hosts')
+    host_param = params.get('host')
+    perfetto = base_tool_params['perfetto']
+    validated_hosts_by_tool: dict[
+        str, tuple[Sequence[str], Sequence[epath.Path]]
+    ] = {}
+    for tool in sorted(filtered_tools):
+      try:
+        validated_hosts_by_tool[tool] = self._get_valid_hosts(
+            session_path,
+            run_name,
+            tool,
+            hosts_param,
+            host_param,
+            perfetto=perfetto,
+            xplane_basenames=xplane_basenames,
+        )
+      except _RequestError as e:
+        return _respond_for_request_error(e)
+      except FileNotFoundError as e:
+        return respond(str(e), 'text/plain', code=404)
+
     logger.info(
         'Filtered tools for cache generation: %s for session %s',
         filtered_tools,
@@ -3060,10 +3374,12 @@ class ProfilePlugin(base_plugin.TBPlugin):  # pyrefly: ignore[invalid-inheritanc
       )
       self._cache_generation_pool.submit(
           self._generate_cache_task,
-          asset_paths=asset_paths,
-          tool_list=sorted(list(filtered_tools)),
+          tool_list=sorted(filtered_tools, key=lambda t: (t == 'events_db', t)),
           params=params,
+          base_tool_params=base_tool_params,
           session_path=session_path,
+          run_name=run_name,
+          hosts_by_tool=validated_hosts_by_tool,
       )
     except RuntimeError as e:
       logger.exception(
@@ -3081,48 +3397,94 @@ class ProfilePlugin(base_plugin.TBPlugin):  # pyrefly: ignore[invalid-inheritanc
   def _generate_cache_task(
       self,
       *,
-      asset_paths: Sequence[str],
       tool_list: Sequence[str],
       params: Mapping[str, Any],
+      base_tool_params: Mapping[str, Any],
       session_path: str,
+      run_name: str,
+      hosts_by_tool: Mapping[str, tuple[Sequence[str], Sequence[epath.Path]]],
   ) -> None:
     """Generates and caches tool data from XPlane files in a background thread.
 
     Args:
-      asset_paths: A list of paths to the XPlane files.
-      tool_list: A list of tool names for which to generate cache.
+      tool_list: A list of canonical tool names for which to generate cache.
       params: Additional parameters from the request.
+      base_tool_params: Pre-validated, normalized base tool parameters from
+        `_generate_cache_impl`.
       session_path: The path to the session directory.
+      run_name: Authoritative frontend run name from `_generate_cache_impl`.
+      hosts_by_tool: Pre-validated mapping from tool name to `(selected_hosts,
+        asset_paths)` computed by `_generate_cache_impl`.
     """
     start_time = time.time()
+    ordered_tools = [t for t in tool_list if t != 'events_db'] + [
+        t for t in tool_list if t == 'events_db'
+    ]
+    has_non_events_db = any(t != 'events_db' for t in ordered_tools)
     logger.info(
-        'Background cache generation task started for tools: %s', tool_list
+        'Background cache generation task started for tools: %s', ordered_tools
     )
+    requested_use_saved = _get_bool_arg(params, 'use_saved_result', True)
+    try:
+      clear_pending = not requested_use_saved or self._is_cache_stale(
+          session_path
+      )
+    except Exception:  # pylint: disable=broad-except
+      logger.exception(
+          'Unexpected error checking cache staleness for session %s;'
+          ' invalidating cache.',
+          session_path,
+      )
+      clear_pending = True
+    stamped_session_path = False
 
-    filenames = [os.path.basename(p) for p in asset_paths]
-
-    base_tool_params = dict(params)
-
-    for tool in tool_list:
+    for tool in ordered_tools:
       try:
         logger.info('Generating cache for tool %s...', tool)
         if tool == 'events_db':
-          self._events_db_data_impl(
+          session = self._events_db_data_impl(
               run_dir=session_path,
-              run=session_path,
-              use_saved_result=_get_bool_arg(params, 'use_saved_result', True),
+              run=run_name or session_path,
+              use_saved_result=requested_use_saved and not stamped_session_path,
+              write_session_version=not (has_non_events_db and clear_pending),
+          )
+          logger.info(
+              'Successfully generated cache for tool %s for %d files.',
+              tool,
+              session.total_hosts,
           )
         else:
-          tool_params = base_tool_params.copy()
-          tool_params['hosts'] = hosts_from_xplane_filenames(filenames, tool)
-          self._xspace_to_tool_data(
-              [self._epath.Path(p) for p in asset_paths], tool, tool_params
+          selected_hosts, tool_asset_paths = hosts_by_tool[tool]
+          tool_params = _build_tool_params(
+              base_tool_params,
+              params,
+              tool,
+              run_name,
+              selected_hosts,
+              use_saved_result=not clear_pending,
           )
-        logger.info(
-            'Successfully generated cache for tool %s for %d files.',
-            tool,
-            len(asset_paths),
-        )
+
+          data, _ = self._xspace_to_tool_data(
+              tool_asset_paths, tool, tool_params
+          )
+          if data is None:
+            logger.warning(
+                'Background cache generation returned no data for tool %s in'
+                ' session %s.',
+                tool,
+                session_path,
+            )
+          else:
+            if clear_pending:
+              logger.info('Writing cache version file to %s', session_path)
+              self._write_cache_version_file(session_path)
+              clear_pending = False
+              stamped_session_path = True
+            logger.info(
+                'Successfully generated cache for tool %s for %d files.',
+                tool,
+                len(tool_asset_paths),
+            )
       # Catch all exceptions to prevent the background thread from crashing.
       # This ensures that even if one tool fails to generate, other tools
       # can still be processed. The error is logged for debugging.
@@ -3140,19 +3502,10 @@ class ProfilePlugin(base_plugin.TBPlugin):  # pyrefly: ignore[invalid-inheritanc
             session_path,
         )
 
-    # Write the cache version file only after the tools ran, so Events DB
-    # checks the previous version and regenerates stale Parquet files.
-    # `_events_db_data_impl` stamps its output directory itself, which is
-    # `session_path` for local writable runs, so skip the write when Events DB
-    # is the only tool.
-    if any(tool != 'events_db' for tool in tool_list):
-      logger.info('Writing cache version file to %s', session_path)
-      self._write_cache_version_file(session_path)
-
     total_duration_s = time.time() - start_time
     logger.info(
         'Completed cache generation for session %s in %.3fs for tools: %s',
         session_path,
         total_duration_s,
-        tool_list,
+        ordered_tools,
     )

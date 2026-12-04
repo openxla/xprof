@@ -33,6 +33,7 @@ import os
 import shutil
 import stat
 import tempfile
+import types
 from unittest import mock
 
 from absl.testing import absltest
@@ -53,6 +54,7 @@ from xprof.convert import raw_to_tool_data as convert
 from xprof.protobuf import trace_events_pb2
 from xprof.standalone.tensorboard_shim import plugin_asset_util
 from xprof.standalone.tensorboard_shim import plugin_event_multiplexer
+from xprof.convert import _pywrap_profiler_plugin
 
 RUN_TO_TOOLS = {
     'foo': ['trace_viewer', 'trace_viewer@'],
@@ -326,6 +328,53 @@ class EventsDbPluginTest(parameterized.TestCase):
 
     self.assertNotIn('events_db', tools)
 
+  @parameterized.named_parameters(
+      ('BareXplanePb', 'xplane.pb'),
+      ('DotXplanePb', '.xplane.pb'),
+  )
+  def testHostlessXplanePb_discoveredAndConvertedAsDefaultHost(self, filename):
+    plugin_logdir = plugin_asset_util.PluginDirectory(
+        self.logdir, profile_plugin.ProfilePlugin.plugin_name
+    )
+    hostless_dir = os.path.join(plugin_logdir, 'hostless_run')
+    os.makedirs(hostless_dir)
+    epath.Path(hostless_dir, filename).write_bytes(b'xplane')
+    epath.Path(hostless_dir, 'xplane.riegeli').write_bytes(b'riegeli')
+
+    tools = self.plugin.run_tools_imp(
+        'hostless_run',
+        self._make_request('/run_tools', 'run=hostless_run'),
+    )
+    self.assertIn('events_db', tools)
+
+    data, _, _ = self.plugin.data_impl(
+        self._make_request('/data', 'run=hostless_run&tag=events_db')
+    )
+    self.assertEqual(json.loads(data)['total_hosts'], 1)
+    self.assertEqual(
+        self._parquet_files(hostless_dir), ['default.events.parquet']
+    )
+    self.mock_convert.assert_called_once_with(
+        os.path.join(hostless_dir, filename), mock.ANY
+    )
+
+  def testHostlessXplanePb_explicitDefaultHostTakesPrecedence(self):
+    plugin_logdir = plugin_asset_util.PluginDirectory(
+        self.logdir, profile_plugin.ProfilePlugin.plugin_name
+    )
+    mixed_dir = os.path.join(plugin_logdir, 'mixed_default_run')
+    os.makedirs(mixed_dir)
+    epath.Path(mixed_dir, 'default.xplane.pb').write_bytes(b'explicit')
+    epath.Path(mixed_dir, 'xplane.pb').write_bytes(b'hostless')
+
+    self.plugin.data_impl(
+        self._make_request('/data', 'run=mixed_default_run&tag=events_db')
+    )
+
+    self.mock_convert.assert_called_once_with(
+        os.path.join(mixed_dir, 'default.xplane.pb'), mock.ANY
+    )
+
   def testGenerateCacheTask_regeneratesParquetFilesWithOutdatedCacheVersion(
       self,
   ):
@@ -336,13 +385,20 @@ class EventsDbPluginTest(parameterized.TestCase):
     self.mock_convert.reset_mock()
 
     self.plugin._generate_cache_task(
-        asset_paths=[
-            os.path.join(self.run_dir, f'{host}.xplane.pb')
-            for host in ('host0', 'host1')
-        ],
         tool_list=['events_db'],
         params={},
+        base_tool_params=profile_plugin._build_base_tool_params({}),
         session_path=self.run_dir,
+        run_name='xplane_run',
+        hosts_by_tool={
+            'events_db': (
+                [profile_plugin.ALL_HOSTS],
+                [
+                    epath.Path(self.run_dir, f'{host}.xplane.pb')
+                    for host in ('host0', 'host1')
+                ],
+            )
+        },
     )
 
     self.assertEqual(self.mock_convert.call_count, 2)
@@ -595,7 +651,7 @@ class ProfilePluginTest(absltest.TestCase):
     expected_hosts_abc = [{'hostname': 'host1'}, {'hostname': 'host2'}]
     expected_all_hosts_only = [{'hostname': 'ALL_HOSTS'}]
     hosts_q = self.plugin.host_impl('qux', 'framework_op_stats')
-    self.assertEmpty(hosts_q)
+    self.assertListEqual([{'hostname': 'default'}], hosts_q)
     hosts_abc_tf_stats = self.plugin.host_impl('abc', 'framework_op_stats')
     self.assertListEqual(
         expected_all_hosts_only + expected_hosts_abc, hosts_abc_tf_stats
@@ -1408,6 +1464,68 @@ class ProfilePluginTest(absltest.TestCase):
     args, _ = mock_xspace_to_tool_data.call_args
     self.assertLen(args[0], 1)
     self.assertTrue(str(args[0][0]).endswith('default.xplane.pb'))
+    self.assertEqual(args[2]['host'], 'default')
+    self.assertEqual(args[2]['hosts'], ['default'])
+
+  def test_data_impl_kernel_viewer_mixed_named_and_hostless_prefers_named_host(
+      self,
+  ):
+    mock_xspace_to_tool_data = self.enter_context(
+        mock.patch.object(convert, 'xspace_to_tool_data', autospec=True)
+    )
+    plugin_logdir = plugin_asset_util.PluginDirectory(
+        self.logdir, profile_plugin.ProfilePlugin.plugin_name
+    )
+    mixed_dir = os.path.join(plugin_logdir, 'mixed_hostless_run')
+    os.makedirs(mixed_dir)
+    for filename in ('.xplane.pb', 'z_host.xplane.pb'):
+      with open(os.path.join(mixed_dir, filename), 'wb') as f:
+        f.write(b'xplane')
+    hostless_only_dir = os.path.join(plugin_logdir, 'hostless_only_run')
+    os.makedirs(hostless_only_dir)
+    with open(os.path.join(hostless_only_dir, '.xplane.pb'), 'wb') as f:
+      f.write(b'xplane')
+    self.multiplexer.AddRunsFromDirectory(self.logdir)
+    self.multiplexer.Reload()
+    mock_xspace_to_tool_data.return_value = ('{}', 'application/json')
+    plugin = utils.create_profile_plugin(
+        self.logdir,
+        self.multiplexer,
+        xspace_to_tool_data_fn=mock_xspace_to_tool_data,
+    )
+
+    for sentinel_host in ('default', '', None):
+      mock_xspace_to_tool_data.reset_mock()
+      req = utils.make_data_request(
+          utils.DataRequestOptions(
+              run='mixed_hostless_run',
+              tool='kernel_viewer',
+          )
+      )
+      if sentinel_host is not None:
+        req.args['host'] = sentinel_host
+      plugin.data_impl(req)
+      mock_xspace_to_tool_data.assert_called_once()
+      args, _ = mock_xspace_to_tool_data.call_args
+      self.assertLen(args[0], 1)
+      self.assertTrue(str(args[0][0]).endswith('z_host.xplane.pb'))
+      self.assertEqual(args[2]['host'], 'z_host')
+      self.assertEqual(args[2]['hosts'], ['z_host'])
+
+    # Hostless-only runs still resolve sentinel `default` to the synthetic host.
+    mock_xspace_to_tool_data.reset_mock()
+    hostless_req = utils.make_data_request(
+        utils.DataRequestOptions(
+            run='hostless_only_run',
+            tool='kernel_viewer',
+            host='default',
+        )
+    )
+    plugin.data_impl(hostless_req)
+    mock_xspace_to_tool_data.assert_called_once()
+    args, _ = mock_xspace_to_tool_data.call_args
+    self.assertLen(args[0], 1)
+    self.assertTrue(str(args[0][0]).endswith('.xplane.pb'))
     self.assertEqual(args[2]['host'], 'default')
     self.assertEqual(args[2]['hosts'], ['default'])
 
@@ -2464,20 +2582,21 @@ class GenerateCacheTaskTest(absltest.TestCase):
 
   def test_generate_cache_task_generates_cache(self):
     session_path = self.create_tempdir().full_path
-    asset_paths = [
-        os.path.join(session_path, 'host1.xplane.pb'),
-    ]
-    epath.Path(asset_paths[0]).touch()
+    host1_path = epath.Path(session_path, 'host1.xplane.pb')
+    host1_path.touch()
     tool_list = ['overview_page', 'trace_viewer@']
     params = {'session_path': session_path}
+    hosts_by_tool = {tool: (['host1'], [host1_path]) for tool in tool_list}
     self.mock_xspace_to_tool_data.return_value = ('data', 'application/json')
 
     with self.assertLogs(profile_plugin.logger, level='INFO') as cm:
       self.plugin._generate_cache_task(
-          asset_paths=asset_paths,
           tool_list=tool_list,
           params=params,
+          base_tool_params=profile_plugin._build_base_tool_params(params),
           session_path=session_path,
+          run_name='test_run',
+          hosts_by_tool=hosts_by_tool,
       )
 
     self.mock_write_cache_version_file.assert_called_once_with(
@@ -2508,12 +2627,11 @@ class GenerateCacheTaskTest(absltest.TestCase):
 
   def test_generate_cache_task_continues_on_tool_error(self):
     session_path = self.create_tempdir().full_path
-    asset_paths = [
-        os.path.join(session_path, 'host1.xplane.pb'),
-    ]
-    epath.Path(asset_paths[0]).touch()
+    host1_path = epath.Path(session_path, 'host1.xplane.pb')
+    host1_path.touch()
     tool_list = ['overview_page', 'trace_viewer@']
     params = {'session_path': session_path}
+    hosts_by_tool = {tool: (['host1'], [host1_path]) for tool in tool_list}
     # Simulate an error for the first tool, 'overview_page'
     self.mock_xspace_to_tool_data.side_effect = [
         ValueError('Failed to generate overview'),
@@ -2521,10 +2639,12 @@ class GenerateCacheTaskTest(absltest.TestCase):
     ]
 
     self.plugin._generate_cache_task(
-        asset_paths=asset_paths,
         tool_list=tool_list,
         params=params,
+        base_tool_params=profile_plugin._build_base_tool_params(params),
         session_path=session_path,
+        run_name='test_run',
+        hosts_by_tool=hosts_by_tool,
     )
 
     self.mock_write_cache_version_file.assert_called_once_with(
@@ -2543,11 +2663,12 @@ class GenerateCacheTaskTest(absltest.TestCase):
   def test_generate_cache_task_generates_events_db_parquet_files(self):
     session_path = self.create_tempdir().full_path
     asset_paths = [
-        os.path.join(session_path, f'{host}.xplane.pb')
+        epath.Path(session_path, f'{host}.xplane.pb')
         for host in ('host1', 'host2')
     ]
     for asset_path in asset_paths:
-      epath.Path(asset_path).touch()
+      asset_path.touch()
+    params = {'session_path': session_path}
 
     with mock.patch.object(
         profile_plugin,
@@ -2556,16 +2677,524 @@ class GenerateCacheTaskTest(absltest.TestCase):
         side_effect=_write_fake_parquet,
     ):
       self.plugin._generate_cache_task(
-          asset_paths=asset_paths,
           tool_list=['events_db'],
-          params={'session_path': session_path},
+          params=params,
+          base_tool_params=profile_plugin._build_base_tool_params(params),
           session_path=session_path,
+          run_name='test_run',
+          hosts_by_tool={
+              'events_db': ([profile_plugin.ALL_HOSTS], asset_paths)
+          },
       )
 
     self.mock_xspace_to_tool_data.assert_not_called()
     self.assertCountEqual(
         [p.name for p in epath.Path(session_path).glob('*.events.parquet')],
         ['host1.events.parquet', 'host2.events.parquet'],
+    )
+    self.mock_write_cache_version_file.assert_called_once_with(
+        self.plugin, os.path.abspath(session_path)
+    )
+
+  def test_generate_cache_task_runs_xspace_before_events_db_on_stale_session(
+      self,
+  ):
+    session_path = self.create_tempdir().full_path
+    host1_path = epath.Path(session_path, 'host1.xplane.pb')
+    host1_path.touch()
+    parquet_path = epath.Path(session_path, 'host1.events.parquet')
+    parquet_path.write_bytes(b'stale')
+    cache_version_file = epath.Path(
+        session_path, profile_plugin.CACHE_VERSION_FILE
+    )
+    cache_version_file.write_text('2.9.0')
+
+    events = []
+
+    def fake_xspace(_, tool, tool_params):
+      events.append((f'xspace:{tool}', tool_params['use_saved_result']))
+      return 'ok', 'application/json'
+
+    def fake_write(plugin_self, run_dir):
+      del plugin_self
+      events.append(('write_version', os.path.abspath(run_dir)))
+      epath.Path(run_dir, profile_plugin.CACHE_VERSION_FILE).write_text(
+          version.__version__
+      )
+
+    def fake_parquet(input_path, output_path):
+      events.append(('events_db', os.path.basename(input_path)))
+      _write_fake_parquet(input_path, output_path)
+
+    self.mock_xspace_to_tool_data.side_effect = fake_xspace
+    self.mock_write_cache_version_file.side_effect = fake_write
+    params = {'session_path': session_path}
+
+    with mock.patch.object(
+        profile_plugin,
+        '_convert_xspace_to_parquet',
+        autospec=True,
+        side_effect=fake_parquet,
+    ):
+      self.plugin._generate_cache_task(
+          tool_list=['events_db', 'overview_page'],
+          params=params,
+          base_tool_params=profile_plugin._build_base_tool_params(params),
+          session_path=session_path,
+          run_name='test_run',
+          hosts_by_tool={
+              'events_db': ([profile_plugin.ALL_HOSTS], [host1_path]),
+              'overview_page': (['host1'], [host1_path]),
+          },
+      )
+
+    self.assertEqual(
+        events[:3],
+        [
+            ('xspace:overview_page', False),
+            ('write_version', os.path.abspath(session_path)),
+            ('events_db', 'host1.xplane.pb'),
+        ],
+    )
+    self.assertEqual(parquet_path.read_bytes(), b'parquet')
+    self.assertEqual(cache_version_file.read_text(), version.__version__)
+
+  def test_generate_cache_task_events_db_skips_session_stamp_on_xspace_failure(
+      self,
+  ):
+    for failure_case, side_effect in (
+        ('returns_none', lambda *_: (None, 'application/json')),
+        ('raises_error', ValueError('conversion failed')),
+    ):
+      with self.subTest(failure_case=failure_case):
+        session_path = self.create_tempdir().full_path
+        host1_path = epath.Path(session_path, 'host1.xplane.pb')
+        host1_path.touch()
+        parquet_path = epath.Path(session_path, 'host1.events.parquet')
+        parquet_path.write_bytes(b'stale')
+        cache_version_file = epath.Path(
+            session_path, profile_plugin.CACHE_VERSION_FILE
+        )
+        cache_version_file.write_text('2.9.0')
+
+        self.mock_xspace_to_tool_data.reset_mock()
+        self.mock_write_cache_version_file.reset_mock()
+        self.mock_xspace_to_tool_data.side_effect = side_effect
+        params = {'session_path': session_path}
+
+        with mock.patch.object(
+            profile_plugin,
+            '_convert_xspace_to_parquet',
+            autospec=True,
+            side_effect=_write_fake_parquet,
+        ):
+          self.plugin._generate_cache_task(
+              tool_list=['events_db', 'overview_page'],
+              params=params,
+              base_tool_params=profile_plugin._build_base_tool_params(params),
+              session_path=session_path,
+              run_name='test_run',
+              hosts_by_tool={
+                  'events_db': ([profile_plugin.ALL_HOSTS], [host1_path]),
+                  'overview_page': (['host1'], [host1_path]),
+              },
+          )
+
+        self.mock_xspace_to_tool_data.assert_called_once()
+        self.assertIs(
+            self.mock_xspace_to_tool_data.call_args.args[2][
+                'use_saved_result'
+            ],
+            False,
+        )
+        self.assertEqual(parquet_path.read_bytes(), b'parquet')
+        self.mock_write_cache_version_file.assert_not_called()
+        self.assertEqual(cache_version_file.read_text(), '2.9.0')
+
+  def test_generate_cache_task_events_db_stamps_fallback_dir_on_xspace_failure(
+      self,
+  ):
+    session_path = self.create_tempdir().full_path
+    fallback_dir = os.path.abspath(self.create_tempdir().full_path)
+    host1_path = epath.Path(session_path, 'host1.xplane.pb')
+    host1_path.touch()
+    epath.Path(session_path, profile_plugin.CACHE_VERSION_FILE).write_text(
+        '2.9.0'
+    )
+    self.mock_xspace_to_tool_data.return_value = (None, 'application/json')
+    params = {'session_path': session_path}
+
+    with mock.patch.object(
+        self.plugin,
+        '_resolve_events_db_output_dir',
+        return_value=fallback_dir,
+        autospec=True,
+    ), mock.patch.object(
+        profile_plugin,
+        '_convert_xspace_to_parquet',
+        autospec=True,
+        side_effect=_write_fake_parquet,
+    ):
+      self.plugin._generate_cache_task(
+          tool_list=['events_db', 'overview_page'],
+          params=params,
+          base_tool_params=profile_plugin._build_base_tool_params(params),
+          session_path=session_path,
+          run_name='test_run',
+          hosts_by_tool={
+              'events_db': ([profile_plugin.ALL_HOSTS], [host1_path]),
+              'overview_page': (['host1'], [host1_path]),
+          },
+      )
+
+    self.mock_write_cache_version_file.assert_called_once_with(
+        self.plugin, fallback_dir
+    )
+
+  def test_generate_cache_task_clears_stale_cache_and_skips_stamp_on_failure(
+      self,
+  ):
+    session_path = self.create_tempdir().full_path
+    host1_path = epath.Path(session_path, 'host1.xplane.pb')
+    host1_path.touch()
+    cache_version_file = epath.Path(
+        session_path, profile_plugin.CACHE_VERSION_FILE
+    )
+    cache_version_file.write_text('2.9.0')
+    params = {'session_path': session_path}
+    base_tool_params = profile_plugin._build_base_tool_params(params)
+    hosts_by_tool = {
+        'overview_page': (['host1'], [host1_path]),
+        'trace_viewer@': (['host1'], [host1_path]),
+    }
+
+    # If all tools return None, warn, do not claim success, and do not stamp.
+    self.mock_xspace_to_tool_data.return_value = (None, 'application/json')
+    with self.assertLogs(profile_plugin.logger, level='INFO') as cm:
+      self.plugin._generate_cache_task(
+          tool_list=['overview_page', 'trace_viewer@'],
+          params=params,
+          base_tool_params=base_tool_params,
+          session_path=session_path,
+          run_name='test_run',
+          hosts_by_tool=hosts_by_tool,
+      )
+    self.mock_write_cache_version_file.assert_not_called()
+    self.assertTrue(
+        any('returned no data' in log and 'WARNING' in log for log in cm.output)
+    )
+    self.assertFalse(
+        any('Successfully generated cache' in log for log in cm.output)
+    )
+    for call in self.mock_xspace_to_tool_data.call_args_list:
+      self.assertIs(call.args[2]['use_saved_result'], False)
+
+    # Once a tool succeeds, clear happens once, subsequent tools reuse cache,
+    # and cache_version.txt is stamped after generation.
+    self.mock_xspace_to_tool_data.reset_mock()
+    self.mock_xspace_to_tool_data.return_value = ('ok', 'application/json')
+    self.plugin._generate_cache_task(
+        tool_list=['overview_page', 'trace_viewer@'],
+        params=params,
+        base_tool_params=base_tool_params,
+        session_path=session_path,
+        run_name='test_run',
+        hosts_by_tool=hosts_by_tool,
+    )
+    self.assertEqual(self.mock_xspace_to_tool_data.call_count, 2)
+    self.assertIs(
+        self.mock_xspace_to_tool_data.call_args_list[0].args[2][
+            'use_saved_result'
+        ],
+        False,
+    )
+    self.assertIs(
+        self.mock_xspace_to_tool_data.call_args_list[1].args[2][
+            'use_saved_result'
+        ],
+        True,
+    )
+    self.mock_write_cache_version_file.assert_called_once_with(
+        self.plugin, session_path
+    )
+
+    # Matching cache_version.txt reuses saved results without rewriting stamp.
+    self.mock_xspace_to_tool_data.reset_mock()
+    self.mock_write_cache_version_file.reset_mock()
+    cache_version_file.write_text(version.__version__)
+    self.plugin._generate_cache_task(
+        tool_list=['overview_page'],
+        params=params,
+        base_tool_params=base_tool_params,
+        session_path=session_path,
+        run_name='test_run',
+        hosts_by_tool=hosts_by_tool,
+    )
+    self.assertIs(
+        self.mock_xspace_to_tool_data.call_args.args[2]['use_saved_result'],
+        True,
+    )
+    self.mock_write_cache_version_file.assert_not_called()
+
+  def test_generate_cache_task_use_saved_result_false_clears_fresh_cache(self):
+    session_path = self.create_tempdir().full_path
+    host1_path = epath.Path(session_path, 'host1.xplane.pb')
+    host1_path.touch()
+    cache_version_file = epath.Path(
+        session_path, profile_plugin.CACHE_VERSION_FILE
+    )
+    cache_version_file.write_text(version.__version__)
+    self.mock_xspace_to_tool_data.return_value = ('ok', 'application/json')
+    tool_list = ['overview_page', 'trace_viewer@']
+    params = {'session_path': session_path, 'use_saved_result': 'false'}
+
+    self.plugin._generate_cache_task(
+        tool_list=tool_list,
+        params=params,
+        base_tool_params=profile_plugin._build_base_tool_params(params),
+        session_path=session_path,
+        run_name='test_run',
+        hosts_by_tool={tool: (['host1'], [host1_path]) for tool in tool_list},
+    )
+
+    self.assertEqual(self.mock_xspace_to_tool_data.call_count, 2)
+    self.assertIs(
+        self.mock_xspace_to_tool_data.call_args_list[0].args[2][
+            'use_saved_result'
+        ],
+        False,
+    )
+    self.assertIs(
+        self.mock_xspace_to_tool_data.call_args_list[1].args[2][
+            'use_saved_result'
+        ],
+        True,
+    )
+    self.mock_write_cache_version_file.assert_called_once_with(
+        self.plugin, session_path
+    )
+
+  def test_generate_cache_task_stamps_immediately_after_first_clear(self):
+    session_path = self.create_tempdir().full_path
+    host1_path = epath.Path(session_path, 'host1.xplane.pb')
+    host1_path.touch()
+    epath.Path(session_path, profile_plugin.CACHE_VERSION_FILE).write_text(
+        '2.9.0'
+    )
+
+    events = []
+
+    def fake_xspace(_, tool, tool_params):
+      events.append((f'tool:{tool}', tool_params['use_saved_result']))
+      return 'ok', 'application/json'
+
+    def fake_write(plugin_self, run_dir):
+      del plugin_self, run_dir
+      events.append(('write_version', None))
+
+    self.mock_xspace_to_tool_data.side_effect = fake_xspace
+    self.mock_write_cache_version_file.side_effect = fake_write
+    tool_list = ['overview_page', 'trace_viewer@']
+    params = {'session_path': session_path}
+
+    self.plugin._generate_cache_task(
+        tool_list=tool_list,
+        params=params,
+        base_tool_params=profile_plugin._build_base_tool_params(params),
+        session_path=session_path,
+        run_name='test_run',
+        hosts_by_tool={tool: (['host1'], [host1_path]) for tool in tool_list},
+    )
+
+    self.assertEqual(
+        events,
+        [
+            ('tool:overview_page', False),
+            ('write_version', None),
+            ('tool:trace_viewer@', True),
+        ],
+    )
+
+  def test_generate_cache_task_use_saved_result_false_skips_stale_read(self):
+    session_path = self.create_tempdir().full_path
+    host1_path = epath.Path(session_path, 'host1.xplane.pb')
+    host1_path.touch()
+    self.mock_xspace_to_tool_data.return_value = ('ok', 'application/json')
+    params = {'session_path': session_path, 'use_saved_result': 'false'}
+
+    with mock.patch.object(
+        self.plugin, '_is_cache_stale', autospec=True
+    ) as mock_is_stale:
+      self.plugin._generate_cache_task(
+          tool_list=['overview_page'],
+          params=params,
+          base_tool_params=profile_plugin._build_base_tool_params(params),
+          session_path=session_path,
+          run_name='test_run',
+          hosts_by_tool={'overview_page': (['host1'], [host1_path])},
+      )
+
+    mock_is_stale.assert_not_called()
+    self.assertIs(
+        self.mock_xspace_to_tool_data.call_args.args[2]['use_saved_result'],
+        False,
+    )
+
+  def test_generate_cache_task_allowlists_and_normalizes_params(self):
+    session_path = self.create_tempdir().full_path
+    host1_path = epath.Path(session_path, 'host1.xplane.pb')
+    host1_path.touch()
+    epath.Path(session_path, profile_plugin.CACHE_VERSION_FILE).write_text(
+        version.__version__
+    )
+    self.mock_xspace_to_tool_data.return_value = ('ok', 'application/json')
+    tool_list = [
+        'trace_viewer@',
+        'graph_viewer',
+        'memory_viewer',
+        'kernel_utilization',
+    ]
+    params = {
+        'session_path': session_path,
+        'tools': 'trace_viewer@,graph_viewer',
+        'unexpected_param': 'ignored',
+        'resolution': '4000',
+        'full_dma': 'true',
+        'graph_width': '5',
+        'view_memory_allocation_timeline': 'false',
+        'show_zeros': 'false',
+        'group_tiny_events': '0',
+    }
+
+    self.plugin._generate_cache_task(
+        tool_list=tool_list,
+        params=params,
+        base_tool_params=profile_plugin._build_base_tool_params(params),
+        session_path=session_path,
+        run_name='test_run',
+        hosts_by_tool={tool: (['host1'], [host1_path]) for tool in tool_list},
+    )
+
+    calls_by_tool = {
+        call.args[1]: call.args[2]
+        for call in self.mock_xspace_to_tool_data.call_args_list
+    }
+    self.assertEqual(
+        calls_by_tool['trace_viewer@']['trace_viewer_options'],
+        {'resolution': '4000', 'full_dma': True},
+    )
+    self.assertEqual(
+        calls_by_tool['graph_viewer']['graph_viewer_options']['graph_width'],
+        5,
+    )
+    self.assertNotIn(
+        'view_memory_allocation_timeline', calls_by_tool['memory_viewer']
+    )
+    ku_params = calls_by_tool['kernel_utilization']
+    self.assertNotIn('session_path', ku_params)
+    self.assertNotIn('tools', ku_params)
+    self.assertNotIn('unexpected_param', ku_params)
+    self.assertIs(ku_params['show_zeros'], False)
+    self.assertIs(ku_params['group_tiny_events'], False)
+
+  def test_generate_cache_task_accepts_numeric_bool_strings(self):
+    session_path = self.create_tempdir().full_path
+    host1_path = epath.Path(session_path, 'host1.xplane.pb')
+    host1_path.touch()
+    epath.Path(session_path, profile_plugin.CACHE_VERSION_FILE).write_text(
+        version.__version__
+    )
+    self.mock_xspace_to_tool_data.return_value = (
+        b'perfetto',
+        'application/octet-stream',
+    )
+    params = {
+        'session_path': session_path,
+        'use_saved_result': '1',
+        'perfetto': '1',
+    }
+
+    self.plugin._generate_cache_task(
+        tool_list=['megascale_stats'],
+        params=params,
+        base_tool_params=profile_plugin._build_base_tool_params(params),
+        session_path=session_path,
+        run_name='test_run',
+        hosts_by_tool={'megascale_stats': (['host1'], [host1_path])},
+    )
+
+    _, _, tool_params = self.mock_xspace_to_tool_data.call_args.args
+    self.assertIs(tool_params['use_saved_result'], True)
+    self.assertIs(tool_params['perfetto'], True)
+    self.mock_write_cache_version_file.assert_not_called()
+
+  def test_generate_cache_task_preserves_newer_cache_during_rolling_update(
+      self,
+  ):
+    session_path = self.create_tempdir().full_path
+    host1_path = epath.Path(session_path, 'host1.xplane.pb')
+    host1_path.touch()
+    cache_version_path = epath.Path(
+        session_path, profile_plugin.CACHE_VERSION_FILE
+    )
+    cache_version_path.write_text('2.25.0')
+    self.mock_xspace_to_tool_data.return_value = ('{}', 'application/json')
+    params = {'session_path': session_path}
+    older_plugin = utils.create_profile_plugin(
+        self.logdir,
+        self.multiplexer,
+        xspace_to_tool_data_fn=self.mock_xspace_to_tool_data,
+        version_module=types.SimpleNamespace(__version__='2.24.2'),
+    )
+
+    older_plugin._generate_cache_task(
+        tool_list=['overview_page'],
+        params=params,
+        base_tool_params=profile_plugin._build_base_tool_params(params),
+        session_path=session_path,
+        run_name='test_run',
+        hosts_by_tool={'overview_page': (['host1'], [host1_path])},
+    )
+
+    _, _, tool_params = self.mock_xspace_to_tool_data.call_args.args
+    self.assertIs(tool_params['use_saved_result'], True)
+    self.mock_write_cache_version_file.assert_not_called()
+    self.assertEqual(cache_version_path.read_text(), '2.25.0')
+
+  def test_generate_cache_task_logs_and_continues_on_staleness_check_error(
+      self,
+  ):
+    session_path = self.create_tempdir().full_path
+    host1_path = epath.Path(session_path, 'host1.xplane.pb')
+    host1_path.touch()
+    self.mock_xspace_to_tool_data.return_value = ('{}', 'application/json')
+    params = {'session_path': session_path}
+
+    with (
+        mock.patch.object(
+            self.plugin,
+            '_is_cache_stale',
+            side_effect=RuntimeError('transient backend error'),
+            autospec=True,
+        ),
+        self.assertLogs(profile_plugin.logger, level='ERROR') as logs,
+    ):
+      self.plugin._generate_cache_task(
+          tool_list=['overview_page'],
+          params=params,
+          base_tool_params=profile_plugin._build_base_tool_params(params),
+          session_path=session_path,
+          run_name='test_run',
+          hosts_by_tool={'overview_page': (['host1'], [host1_path])},
+      )
+
+    self.assertIn(
+        'Unexpected error checking cache staleness', '\n'.join(logs.output)
+    )
+    _, _, tool_params = self.mock_xspace_to_tool_data.call_args.args
+    self.assertIs(tool_params['use_saved_result'], False)
+    self.mock_write_cache_version_file.assert_called_once_with(
+        self.plugin, session_path
     )
 
 
@@ -2900,6 +3529,12 @@ class GenerateCacheImplTest(parameterized.TestCase):
           ],
           expected_submitted_tools=['overview_page'],
       ),
+      dict(
+          testcase_name='tool_aliases_are_normalized',
+          tools_param='input_pipeline,hlo_op_profile',
+          available_tools=['input_pipeline_analyzer', 'op_profile'],
+          expected_submitted_tools=['input_pipeline_analyzer', 'op_profile'],
+      ),
   )
   def test_generate_cache_impl_submits_correct_tools(
       self,
@@ -2924,6 +3559,258 @@ class GenerateCacheImplTest(parameterized.TestCase):
     _, kwargs = self.mock_submit.call_args
     self.assertEqual(kwargs['session_path'], session_path)
     self.assertCountEqual(kwargs['tool_list'], expected_submitted_tools)
+
+  def test_generate_cache_impl_orders_events_db_after_other_tools(self):
+    session_path = self.create_tempdir().full_path
+    epath.Path(session_path, 'host1.xplane.pb').touch()
+    self.mock_run_tools_imp.return_value = [
+        'events_db',
+        'framework_op_stats',
+        'overview_page',
+    ]
+    request = wrappers.Request.from_values(
+        method='POST',
+        query_string=(
+            f'session_path={session_path}'
+            '&tools=events_db,framework_op_stats,overview_page'
+        ),
+    )
+
+    response = self.plugin._generate_cache_impl(request)
+
+    self.assertEqual(response.status_code, 202)
+    self.mock_submit.assert_called_once()
+    _, kwargs = self.mock_submit.call_args
+    self.assertEqual(
+        kwargs['tool_list'],
+        ['framework_op_stats', 'overview_page', 'events_db'],
+    )
+
+  def test_generate_cache_rejects_unsafe_module_name(self):
+    session_path = self.create_tempdir().full_path
+    epath.Path(session_path, 'host1.xplane.pb').touch()
+    request = wrappers.Request.from_values(
+        method='POST',
+        query_string=f'session_path={session_path}&module_name=../secret',
+    )
+
+    response = self.plugin._generate_cache_impl(request)
+
+    self.assertEqual(response.status_code, 400)
+    self.mock_submit.assert_not_called()
+
+  @parameterized.named_parameters(
+      ('unknown_host', 'host=missing_host'),
+      ('unknown_hosts_entry', 'hosts=host1,missing_host'),
+      (
+          'single_host_tool_ignores_hosts_and_validates_host',
+          'tools=memory_profile&hosts=host1&host=missing_host',
+      ),
+  )
+  def test_generate_cache_rejects_unknown_host_with_404(self, host_query):
+    session_path = self.create_tempdir().full_path
+    epath.Path(session_path, 'host1.xplane.pb').touch()
+    epath.Path(session_path, 'host2.xplane.pb').touch()
+    self.mock_run_tools_imp.return_value = [
+        'overview_page',
+        'trace_viewer@',
+        'memory_profile',
+    ]
+    request = wrappers.Request.from_values(
+        method='POST',
+        query_string=f'session_path={session_path}&{host_query}',
+    )
+
+    response = self.plugin._generate_cache_impl(request)
+
+    self.assertEqual(response.status_code, 404)
+    self.assertIn(b'missing_host', _get_response_data(response))
+    self.mock_submit.assert_not_called()
+
+  def test_generate_cache_rejects_too_many_hosts_with_400(self):
+    session_path = self.create_tempdir().full_path
+    epath.Path(session_path, 'host1.xplane.pb').touch()
+    request = wrappers.Request.from_values(
+        method='POST',
+        query_string=f'session_path={session_path}&hosts=host1,host1',
+    )
+
+    response = self.plugin._generate_cache_impl(request)
+
+    self.assertEqual(response.status_code, 400)
+    self.mock_submit.assert_not_called()
+
+  @parameterized.named_parameters(
+      ('valid_host', 'host=host1', ['overview_page', 'trace_viewer@']),
+      (
+          'all_hosts',
+          f'host={profile_plugin.ALL_HOSTS}',
+          ['overview_page', 'trace_viewer@'],
+      ),
+      ('valid_hosts_list', 'hosts=host1', ['overview_page', 'trace_viewer@']),
+      (
+          'kernel_viewer_default_sentinel',
+          'tools=kernel_viewer&host=default',
+          ['kernel_viewer'],
+      ),
+      (
+          'all_hosts_only_tool_ignores_stale_host',
+          'tools=overview_page&host=stale_host',
+          ['overview_page'],
+      ),
+  )
+  def test_generate_cache_accepts_valid_host_parameters(
+      self, host_query, available_tools
+  ):
+    session_path = self.create_tempdir().full_path
+    epath.Path(session_path, 'host1.xplane.pb').touch()
+    self.mock_run_tools_imp.return_value = available_tools
+    request = wrappers.Request.from_values(
+        method='POST',
+        query_string=f'session_path={session_path}&{host_query}',
+    )
+
+    response = self.plugin._generate_cache_impl(request)
+
+    self.assertEqual(response.status_code, 202)
+    self.mock_submit.assert_called_once()
+
+  def test_generate_cache_reuses_run_name_and_validated_hosts(self):
+    session_path = self.create_tempdir().full_path
+    epath.Path(session_path, 'host1.xplane.pb').touch()
+    self.mock_runs_imp.return_value = ['authoritative_run_name']
+    self.mock_run_tools_imp.return_value = ['inference_profile']
+    self.mock_xspace_to_tool_data.return_value = ('{}', 'application/json')
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+      self.plugin._cache_generation_pool = pool
+      with mock.patch.object(
+          self.plugin, '_get_valid_hosts', wraps=self.plugin._get_valid_hosts
+      ) as spy_valid_hosts:
+        request = wrappers.Request.from_values(
+            method='POST',
+            query_string=f'session_path={session_path}&tools=inference_profile',
+        )
+        response = self.plugin._generate_cache_impl(request)
+        self.assertEqual(response.status_code, 202)
+        pool.shutdown(wait=True)
+
+    spy_valid_hosts.assert_called_once()
+    self.mock_xspace_to_tool_data.assert_called_once()
+    tool_params = self.mock_xspace_to_tool_data.call_args.args[2]
+    self.assertEqual(tool_params['session_id'], 'authoritative_run_name')
+
+  def test_generate_cache_multihost_routing_and_options(self):
+    session_path = self.create_tempdir().full_path
+    host1_path = os.path.join(session_path, 'host1.xplane.pb')
+    host2_path = os.path.join(session_path, 'host2.xplane.pb')
+    epath.Path(host1_path).touch()
+    epath.Path(host2_path).touch()
+    tools = [
+        'memory_profile',
+        'trace_viewer',
+        'kernel_utilization',
+        'utilization_viewer',
+        'trace_viewer@',
+        'megascale_stats',
+    ]
+    self.mock_run_tools_imp.return_value = tools
+    self.mock_xspace_to_tool_data.return_value = ('data', 'application/json')
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+      self.plugin._cache_generation_pool = pool
+      request = wrappers.Request.from_values(
+          method='POST',
+          query_string=f'session_path={session_path}&tools={",".join(tools)}',
+      )
+      response = self.plugin._generate_cache_impl(request)
+      self.assertEqual(response.status_code, 202)
+      pool.shutdown(wait=True)
+
+    calls_by_tool = {
+        call.args[1]: (call.args[0], call.args[2])
+        for call in self.mock_xspace_to_tool_data.call_args_list
+    }
+    for single_host_tool in (
+        'memory_profile',
+        'trace_viewer',
+        'kernel_utilization',
+        'utilization_viewer',
+    ):
+      paths, tool_params = calls_by_tool[single_host_tool]
+      self.assertEqual([str(p) for p in paths], [host1_path])
+      self.assertEqual(tool_params['hosts'], ['host1'])
+
+    tv_paths, tv_params = calls_by_tool['trace_viewer@']
+    self.assertEqual([str(p) for p in tv_paths], [host1_path, host2_path])
+    self.assertEqual(tv_params['hosts'], ['host1', 'host2'])
+    self.assertEqual(
+        tv_params['trace_viewer_options'],
+        {'resolution': 8000, 'full_dma': False},
+    )
+
+    ms_paths, ms_params = calls_by_tool['megascale_stats']
+    self.assertEqual([str(p) for p in ms_paths], [host1_path, host2_path])
+    self.assertEqual(ms_params['hosts'], ['host1', 'host2'])
+    self.assertEqual(ms_params['host'], profile_plugin.ALL_HOSTS)
+    self.assertIs(ms_params['perfetto'], False)
+
+  def test_generate_cache_megascale_perfetto_selects_first_sorted_host(self):
+    session_path = self.create_tempdir().full_path
+    host1_path = os.path.join(session_path, 'host1.xplane.pb')
+    host2_path = os.path.join(session_path, 'host2.xplane.pb')
+    epath.Path(host1_path).touch()
+    epath.Path(host2_path).touch()
+    self.mock_run_tools_imp.return_value = ['megascale_stats']
+    self.mock_xspace_to_tool_data.return_value = (
+        b'perfetto',
+        'application/octet-stream',
+    )
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+      self.plugin._cache_generation_pool = pool
+      request = wrappers.Request.from_values(
+          method='POST',
+          query_string=(
+              f'session_path={session_path}&tools=megascale_stats&perfetto=true'
+          ),
+      )
+      response = self.plugin._generate_cache_impl(request)
+      self.assertEqual(response.status_code, 202)
+      pool.shutdown(wait=True)
+
+    paths, tool_name, tool_params = self.mock_xspace_to_tool_data.call_args.args
+    self.assertEqual(tool_name, 'megascale_stats')
+    self.assertEqual([str(p) for p in paths], [host1_path])
+    self.assertEqual(tool_params['hosts'], ['host1'])
+    self.assertEqual(tool_params['host'], 'host1')
+    self.assertIs(tool_params['perfetto'], True)
+
+  def test_generate_cache_deduplicates_repeated_hosts(self):
+    session_path = self.create_tempdir().full_path
+    host1_path = os.path.join(session_path, 'host1.xplane.pb')
+    host2_path = os.path.join(session_path, 'host2.xplane.pb')
+    epath.Path(host1_path).touch()
+    epath.Path(host2_path).touch()
+    self.mock_run_tools_imp.return_value = ['trace_viewer@']
+    self.mock_xspace_to_tool_data.return_value = ('ok', 'application/json')
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+      self.plugin._cache_generation_pool = pool
+      request = wrappers.Request.from_values(
+          method='POST',
+          query_string=(
+              f'session_path={session_path}'
+              '&tools=trace_viewer@&hosts=host1,host1'
+          ),
+      )
+      response = self.plugin._generate_cache_impl(request)
+      self.assertEqual(response.status_code, 202)
+      pool.shutdown(wait=True)
+
+    paths, _, tool_params = self.mock_xspace_to_tool_data.call_args.args
+    self.assertEqual([str(p) for p in paths], [host1_path])
+    self.assertEqual(tool_params['hosts'], ['host1'])
 
   def test_generate_cache_e2e_execution_and_completion_logging(self):
     session_path = self.create_tempdir().full_path
@@ -4342,6 +5229,823 @@ class RunAndModulePathValidationTest(parameterized.TestCase):
     self.assertEqual(resp.status_code, expected_status)
     self.assertEqual(resp.mimetype, 'text/plain')
     self.assertEqual(_get_response_data(resp), error_message.encode('utf-8'))
+
+
+class ServerDiscoveryCacheAndParamsTest(parameterized.TestCase):
+  """Tests server run discovery edge cases."""
+
+  def setUp(self):
+    super().setUp()
+    self.logdir = self.create_tempdir().full_path
+    self.multiplexer = plugin_event_multiplexer.EventMultiplexer()
+
+  @parameterized.named_parameters(
+      ('older_major', '1.0.0', '2.24.2', False, '2.24.2'),
+      ('single_digit_minor_3', '2.3.0', '2.24.2', False, '2.24.2'),
+      ('single_digit_minor_9', '2.9.0', '2.24.2', False, '2.24.2'),
+      ('nightly_to_release', '2.24.2a20261001', '2.24.2', False, '2.24.2'),
+      ('double_digit_patch_from_2', '2.24.2', '2.24.10', False, '2.24.10'),
+      ('double_digit_patch_from_9', '2.24.9', '2.24.10', False, '2.24.10'),
+      (
+          'nightly_to_post',
+          '2.25.2a20261120',
+          '2.25.2a20261120.post1',
+          False,
+          '2.25.2a20261120.post1',
+      ),
+      ('rolling_update_newer_minor', '2.25.0', '2.24.2', True, '2.25.0'),
+      ('rolling_update_newer_patch', '2.24.10', '2.24.2', True, '2.24.10'),
+      (
+          'rolling_update_newer_nightly',
+          '2.25.2a20261120',
+          '2.24.2',
+          True,
+          '2.25.2a20261120',
+      ),
+      (
+          'rolling_update_nightly_seeing_release',
+          '2.24.2',
+          '2.24.2a20261001',
+          True,
+          '2.24.2',
+      ),
+      (
+          'rolling_update_newer_post',
+          '2.24.2.post1',
+          '2.24.2',
+          True,
+          '2.24.2.post1',
+      ),
+      ('corrupt_string', 'corrupt', '2.24.2', False, '2.24.2'),
+      (
+          'unparseable_non_matching',
+          'custom-v1',
+          'custom-v2',
+          False,
+          'custom-v2',
+      ),
+      ('unparseable_matching', 'custom-v1', 'custom-v1', True, 'custom-v1'),
+      ('unparseable_unicode_digit', '2.24.²', '2.24.2', False, '2.24.2'),
+      ('empty_string', '', '2.24.2', False, '2.24.2'),
+      ('empty_both', '', '', False, ''),
+      ('whitespace_only', '   \n', '2.24.2', False, '2.24.2'),
+      ('exact_release_match', '2.24.2', '2.24.2', True, '2.24.2'),
+      ('trailing_zero_short_to_long', '2.24', '2.24.0', True, '2.24'),
+      ('trailing_zero_long_to_short', '2.24.0', '2.24', True, '2.24.0'),
+      ('all_zero_release_equivalent', '0.0', '0', True, '0.0'),
+      ('epoch_0_to_epoch_1', '2.0.0', '1!1.0.0', False, '1!1.0.0'),
+      ('epoch_1_newer_than_epoch_0', '1!1.0.0', '2.0.0', True, '1!1.0.0'),
+      ('implicit_epoch_0_equals_explicit_0', '2.0.0', '0!2.0.0', True, '2.0.0'),
+      (
+          'dev_to_dev_numeric',
+          '2.24.2.dev2',
+          '2.24.2.dev10',
+          False,
+          '2.24.2.dev10',
+      ),
+      ('dev_to_alpha', '2.24.2.dev1', '2.24.2a1', False, '2.24.2a1'),
+      ('dev_to_release', '2.24.2.dev1', '2.24.2', False, '2.24.2'),
+      (
+          'dev_to_alpha_dev',
+          '2.24.2.dev2',
+          '2.24.2a1.dev1',
+          False,
+          '2.24.2a1.dev1',
+      ),
+      ('alpha_dev_to_alpha', '2.24.2a1.dev1', '2.24.2a1', False, '2.24.2a1'),
+      (
+          'release_to_post_dev',
+          '2.24.2',
+          '2.24.2.post1.dev1',
+          False,
+          '2.24.2.post1.dev1',
+      ),
+      (
+          'post_dev_to_post',
+          '2.24.2.post1.dev1',
+          '2.24.2.post1',
+          False,
+          '2.24.2.post1',
+      ),
+      ('alpha_to_beta', '2.24.2a1', '2.24.2b1', False, '2.24.2b1'),
+      ('beta_to_rc', '2.24.2b1', '2.24.2rc1', False, '2.24.2rc1'),
+      ('rc_to_release', '2.24.2rc1', '2.24.2', False, '2.24.2'),
+      (
+          'uppercase_prerelease_equivalent',
+          '2.24.2RC1',
+          '2.24.2rc1',
+          True,
+          '2.24.2RC1',
+      ),
+      ('release_to_local', '2.24.2', '2.24.2+a', False, '2.24.2+a'),
+      ('local_newer_than_release', '2.24.2+a', '2.24.2', True, '2.24.2+a'),
+      (
+          'local_case_insensitive_match',
+          '2.24.2+Build.1',
+          '2.24.2+build.1',
+          True,
+          '2.24.2+Build.1',
+      ),
+      (
+          'local_version_match',
+          '2.24.3+local',
+          '2.24.3+local',
+          True,
+          '2.24.3+local',
+      ),
+      (
+          'local_numeric_2_vs_10_stale',
+          '2.24.2+2',
+          '2.24.2+10',
+          False,
+          '2.24.2+10',
+      ),
+      (
+          'local_numeric_10_vs_2_rolling_update',
+          '2.24.2+10',
+          '2.24.2+2',
+          True,
+          '2.24.2+10',
+      ),
+      (
+          'local_string_vs_int_stale',
+          '2.24.2+a',
+          '2.24.2+1',
+          False,
+          '2.24.2+1',
+      ),
+      (
+          'local_int_vs_string_rolling_update',
+          '2.24.2+1',
+          '2.24.2+a',
+          True,
+          '2.24.2+1',
+      ),
+      (
+          'local_separator_dot_vs_hyphen_equivalent',
+          '2.24.2+build.1',
+          '2.24.2+build-1',
+          True,
+          '2.24.2+build.1',
+      ),
+      (
+          'local_separator_hyphen_vs_dot_equivalent',
+          '2.24.2+build-1',
+          '2.24.2+build.1',
+          True,
+          '2.24.2+build-1',
+      ),
+      (
+          'local_malformed_trailing_dot',
+          '2.24.2+.',
+          '2.24.2',
+          False,
+          '2.24.2',
+      ),
+      (
+          'local_malformed_double_separator',
+          '2.24.2+1..2',
+          '2.24.2',
+          False,
+          '2.24.2',
+      ),
+      (
+          'local_malformed_empty',
+          '2.24.2+',
+          '2.24.2',
+          False,
+          '2.24.2',
+      ),
+      ('two_segment_match', '2.24', '2.24', True, '2.24'),
+      (
+          'exact_nightly_match',
+          '2.25.2a20261120',
+          '2.25.2a20261120',
+          True,
+          '2.25.2a20261120',
+      ),
+      (
+          'exact_nightly_post_match',
+          '2.25.2a20261120.post1',
+          '2.25.2a20261120.post1',
+          True,
+          '2.25.2a20261120.post1',
+      ),
+      ('release_with_newline', '2.24.2\n', '2.24.2', True, '2.24.2\n'),
+  )
+  def test_data_impl_cache_version_staleness(
+      self,
+      cached_version,
+      current_version,
+      expected_use_saved_result,
+      expected_written_version,
+  ):
+    run_dir = epath.Path(self.logdir, 'plugins', 'profile', 'ver_run')
+    run_dir.mkdir(parents=True)
+    (run_dir / 'host1.xplane.pb').write_bytes(b'xplane')
+    cache_version_path = run_dir / profile_plugin.CACHE_VERSION_FILE
+    cache_version_path.write_text(cached_version)
+
+    mock_xspace = mock.create_autospec(
+        convert.xspace_to_tool_data, return_value=('{}', 'application/json')
+    )
+    fake_version = types.SimpleNamespace(__version__=current_version)
+    plugin = utils.create_profile_plugin(
+        self.logdir,
+        self.multiplexer,
+        xspace_to_tool_data_fn=mock_xspace,
+        version_module=fake_version,
+    )
+
+    plugin.data_impl(
+        utils.make_data_request(
+            utils.DataRequestOptions(
+                run='ver_run', tool='overview_page', host='host1'
+            )
+        )
+    )
+
+    mock_xspace.assert_called_once()
+    self.assertIs(
+        mock_xspace.call_args.args[2]['use_saved_result'],
+        expected_use_saved_result,
+    )
+    self.assertEqual(cache_version_path.read_text(), expected_written_version)
+
+  @parameterized.named_parameters(
+      ('bool_true', True, 3),
+      ('non_ascii_digit', '²', 3),
+      ('oversized_digits', '9' * 5000, 3),
+      ('int32_max', str(profile_plugin._INT32_MAX), profile_plugin._INT32_MAX),
+      ('int32_overflow', str(2**31), 3),
+      ('valid_width', '12', 12),
+  )
+  def test_build_graph_viewer_options_validates_graph_width(
+      self, raw_width, expected_width
+  ):
+    options = profile_plugin._build_graph_viewer_options(
+        {'graph_width': raw_width}
+    )
+    self.assertEqual(options['graph_width'], expected_width)
+
+  @parameterized.named_parameters(
+      ('int_one', 1, 1),
+      ('str_one', '1', 1),
+      ('str_title_true', 'True', 1),
+      ('bool_true', True, 1),
+      ('str_false', 'false', 0),
+      ('int_zero', 0, 0),
+  )
+  def test_build_graph_viewer_options_parses_bool_flags(
+      self, raw_flag, expected
+  ):
+    options = profile_plugin._build_graph_viewer_options(
+        {'show_metadata': raw_flag, 'merge_fusion': raw_flag}
+    )
+    self.assertEqual(options['show_metadata'], expected)
+    self.assertEqual(options['merge_fusion'], expected)
+
+  @parameterized.named_parameters(
+      ('non_utf8_bytes', b'\xff\xfe\x80'),
+      ('oversized_file', b'2.24.2' + b' ' * 512),
+  )
+  def test_data_impl_corrupt_or_oversized_cache_version_is_stale(
+      self, raw_bytes
+  ):
+    run_dir = epath.Path(self.logdir, 'plugins', 'profile', 'corrupt_ver_run')
+    run_dir.mkdir(parents=True)
+    (run_dir / 'host1.xplane.pb').write_bytes(b'xplane')
+    cache_version_path = run_dir / profile_plugin.CACHE_VERSION_FILE
+    cache_version_path.write_bytes(raw_bytes)
+
+    mock_xspace = mock.create_autospec(
+        convert.xspace_to_tool_data, return_value=('{}', 'application/json')
+    )
+    plugin = utils.create_profile_plugin(
+        self.logdir,
+        self.multiplexer,
+        xspace_to_tool_data_fn=mock_xspace,
+        version_module=types.SimpleNamespace(__version__='2.24.2'),
+    )
+
+    plugin.data_impl(
+        utils.make_data_request(
+            utils.DataRequestOptions(
+                run='corrupt_ver_run', tool='overview_page', host='host1'
+            )
+        )
+    )
+
+    mock_xspace.assert_called_once()
+    self.assertIs(mock_xspace.call_args.args[2]['use_saved_result'], False)
+    self.assertEqual(cache_version_path.read_text(), '2.24.2')
+
+  def test_is_cache_stale_catches_tf_op_error_from_epath(self):
+    class FakeOpError(Exception):
+      pass
+
+    fake_path = mock.create_autospec(epath.Path, instance=True)
+    fake_path.open.side_effect = FakeOpError('gs unavailable')
+    fake_epath = types.SimpleNamespace(Path=lambda _: fake_path)
+    plugin = utils.create_profile_plugin(
+        self.logdir, self.multiplexer, epath_module=fake_epath
+    )
+
+    with (
+        mock.patch.object(
+            profile_plugin,
+            '_plugin_assets_exceptions',
+            return_value=(OSError, FakeOpError),
+            autospec=True,
+        ),
+        self.assertLogs(profile_plugin.logger, level='WARNING') as logs,
+    ):
+      self.assertTrue(plugin._is_cache_stale('gs://bucket/run'))
+
+    self.assertIn('Cannot read cache version file', '\n'.join(logs.output))
+
+  def test_cache_version_file_helpers_join_remote_uris_with_posix_slash(self):
+    seen_paths = []
+    fake_file = mock.MagicMock()
+    fake_file.__enter__.return_value = fake_file
+    fake_file.read.return_value = '2.24.2'
+    fake_path = mock.create_autospec(epath.Path, instance=True)
+    fake_path.open.return_value = fake_file
+
+    def record_path(path):
+      seen_paths.append(path)
+      return fake_path
+
+    plugin = utils.create_profile_plugin(
+        self.logdir,
+        self.multiplexer,
+        epath_module=types.SimpleNamespace(Path=record_path),
+        version_module=types.SimpleNamespace(__version__='2.24.2'),
+    )
+
+    self.assertFalse(plugin._is_cache_stale('gs://bucket/run/'))
+    plugin._write_cache_version_file('gs://bucket/run/')
+    self.assertEqual(
+        seen_paths,
+        [
+            'gs://bucket/run/cache_version.txt',
+            'gs://bucket/run/cache_version.txt',
+        ],
+    )
+
+  def test_data_impl_does_not_stamp_cache_version_when_data_is_none(self):
+    run_dir = epath.Path(self.logdir, 'plugins', 'profile', 'none_run')
+    run_dir.mkdir(parents=True)
+    (run_dir / 'host1.xplane.pb').write_bytes(b'xplane')
+    cache_version_path = run_dir / profile_plugin.CACHE_VERSION_FILE
+    cache_version_path.write_text('2.9.0')
+
+    mock_xspace = mock.create_autospec(
+        convert.xspace_to_tool_data, return_value=(None, 'application/json')
+    )
+    plugin = utils.create_profile_plugin(
+        self.logdir,
+        self.multiplexer,
+        xspace_to_tool_data_fn=mock_xspace,
+        version_module=types.SimpleNamespace(__version__='2.24.2'),
+    )
+
+    data, _, _ = plugin.data_impl(
+        utils.make_data_request(
+            utils.DataRequestOptions(
+                run='none_run', tool='overview_page', host='host1'
+            )
+        )
+    )
+
+    self.assertIsNone(data)
+    self.assertEqual(cache_version_path.read_text(), '2.9.0')
+
+  @parameterized.named_parameters(
+      ('true_str', 'true', False, True),
+      ('one_str', '1', False, True),
+      ('false_str', 'false', True, False),
+      ('zero_str', '0', True, False),
+      ('bool_true', True, False, True),
+      ('bool_false', False, True, False),
+      ('missing_uses_default', None, True, True),
+  )
+  def test_get_bool_arg(self, raw_value, default, expected):
+    args = {} if raw_value is None else {'flag': raw_value}
+    self.assertIs(profile_plugin._get_bool_arg(args, 'flag', default), expected)
+
+  @parameterized.named_parameters(
+      ('memory_viewer', 'memory_viewer'),
+      ('megascale_stats', 'megascale_stats'),
+  )
+  def test_data_impl_stale_cache_forwards_use_saved_result_false_to_wrapper(
+      self, tool
+  ):
+    run_dir = epath.Path(self.logdir, 'plugins', 'profile', 'stale_run')
+    run_dir.mkdir(parents=True)
+    (run_dir / 'host1.xplane.pb').write_bytes(b'xplane')
+    (run_dir / profile_plugin.CACHE_VERSION_FILE).write_text('2.9.0')
+
+    mock_wrapper = mock.create_autospec(
+        _pywrap_profiler_plugin.xspace_to_tools_data,
+        return_value=(b'{}', True),
+    )
+    plugin = utils.create_profile_plugin(
+        self.logdir,
+        self.multiplexer,
+        xspace_to_tool_data_fn=lambda paths, t, params: (
+            convert.xspace_to_tool_data(
+                paths, t, params, xspace_wrapper_func=mock_wrapper
+            )
+        ),
+        version_module=types.SimpleNamespace(__version__='2.24.2'),
+    )
+
+    plugin.data_impl(
+        utils.make_data_request(
+            utils.DataRequestOptions(run='stale_run', tool=tool, host='host1')
+        )
+    )
+
+    mock_wrapper.assert_called_once()
+    self.assertIs(mock_wrapper.call_args.args[2]['use_saved_result'], False)
+
+  def test_generate_runs_skips_unreadable_dir_and_keeps_siblings(self):
+    os.makedirs(
+        os.path.join(self.logdir, 'good_team', 'plugins', 'profile', 'run_ok')
+    )
+    os.makedirs(
+        os.path.join(self.logdir, 'bad_team', 'plugins', 'profile', 'run_bad')
+    )
+    plugin = utils.create_profile_plugin(self.logdir, self.multiplexer)
+    original_list_assets = plugin_asset_util.ListAssets
+
+    def flaky_list_assets(run_path, plugin_name):
+      if run_path.endswith('bad_team'):
+        raise PermissionError('Permission denied')
+      return original_list_assets(run_path, plugin_name)
+
+    with mock.patch.object(
+        plugin_asset_util,
+        'ListAssets',
+        side_effect=flaky_list_assets,
+        autospec=True,
+    ):
+      runs = list(plugin.generate_runs())
+
+    self.assertEqual(runs, ['good_team/run_ok'])
+
+  def test_generate_runs_handles_trailing_double_slash_relative_and_file_plugins(
+      self,
+  ):
+    os.makedirs(os.path.join(self.logdir, 'plugins', 'profile', 'root_run'))
+    os.makedirs(
+        os.path.join(self.logdir, 'sub', 'plugins', 'profile', 'nested_run')
+    )
+
+    # Trailing '//' must still discover nested runs via fs.glob.
+    trailing_plugin = utils.create_profile_plugin(
+        self.logdir + '//', self.multiplexer
+    )
+    self.assertCountEqual(
+        list(trailing_plugin.generate_runs()), ['root_run', 'sub/nested_run']
+    )
+
+    # Relative '.' logdir must discover nested runs without ValueError fallback.
+    orig_cwd = os.getcwd()
+    self.addCleanup(os.chdir, orig_cwd)
+    os.chdir(self.logdir)
+    rel_plugin = utils.create_profile_plugin('.', self.multiplexer)
+    with mock.patch.object(
+        type(epath.Path(self.logdir)),
+        'walk',
+        side_effect=AssertionError('unexpected fallback walk'),
+        autospec=True,
+    ):
+      self.assertCountEqual(
+          list(rel_plugin.generate_runs()), ['root_run', 'sub/nested_run']
+      )
+
+    # File-typed 'plugins' must not crash generate_runs().
+    file_plugins_dir = self.create_tempdir().full_path
+    with open(os.path.join(file_plugins_dir, 'plugins'), 'w') as f:
+      f.write('not a dir')
+    file_plugin = utils.create_profile_plugin(
+        file_plugins_dir, self.multiplexer
+    )
+    self.assertEmpty(list(file_plugin.generate_runs()))
+
+  @parameterized.named_parameters(
+      ('bare_pb', 'xplane.pb'),
+      ('dot_pb', '.xplane.pb'),
+      ('bare_riegeli', 'xplane.riegeli'),
+      ('dot_riegeli', '.xplane.riegeli'),
+  )
+  def test_hostless_xplane_files_supported_end_to_end(self, filename):
+    session_dir = epath.Path(self.create_tempdir().full_path, 'hostless_run')
+    session_dir.mkdir()
+    (session_dir / filename).write_bytes(b'xplane')
+    mock_xspace = mock.create_autospec(
+        convert.xspace_to_tool_data,
+        return_value=('{"ok":true}', 'application/json'),
+    )
+    plugin = utils.create_profile_plugin(
+        self.logdir, self.multiplexer, xspace_to_tool_data_fn=mock_xspace
+    )
+
+    runs_req = utils.make_data_request(
+        utils.DataRequestOptions(session_path=str(session_dir))
+    )
+    self.assertEqual(plugin.runs_imp(runs_req), ['hostless_run'])
+
+    hosts = plugin.host_impl('hostless_run', 'overview_page', runs_req)
+    self.assertEqual(hosts, [{'hostname': 'default'}])
+
+    for requested_host in ('default', None):
+      mock_xspace.reset_mock()
+      data_req = utils.make_data_request(
+          utils.DataRequestOptions(
+              run='hostless_run',
+              tool='overview_page',
+              host=requested_host,
+              session_path=str(session_dir),
+          )
+      )
+      data, content_type, _ = plugin.data_impl(data_req)
+      self.assertEqual(data, '{"ok":true}')
+      self.assertEqual(content_type, 'application/json')
+      paths, _, params = mock_xspace.call_args.args
+      self.assertEqual([str(p) for p in paths], [str(session_dir / filename)])
+      self.assertEqual(params['hosts'], ['default'])
+
+  def test_explicit_default_xplane_takes_precedence_over_hostless(self):
+    session_dir = epath.Path(self.create_tempdir().full_path, 'collision_run')
+    session_dir.mkdir()
+    (session_dir / 'default.xplane.pb').write_bytes(b'explicit')
+    (session_dir / 'xplane.pb').write_bytes(b'hostless')
+    mock_xspace = mock.create_autospec(
+        convert.xspace_to_tool_data, return_value=('{}', 'application/json')
+    )
+    plugin = utils.create_profile_plugin(
+        self.logdir, self.multiplexer, xspace_to_tool_data_fn=mock_xspace
+    )
+
+    req = utils.make_data_request(
+        utils.DataRequestOptions(
+            run='collision_run',
+            tool='overview_page',
+            host='default',
+            session_path=str(session_dir),
+        )
+    )
+    plugin.data_impl(req)
+    paths, _, params = mock_xspace.call_args.args
+    self.assertEqual(
+        [str(p) for p in paths], [str(session_dir / 'default.xplane.pb')]
+    )
+    self.assertEqual(params['hosts'], ['default'])
+
+  def test_hosts_from_xplane_filenames_hostless_opt_in_default(self):
+    self.assertEqual(
+        profile_plugin.hosts_from_xplane_filenames(
+            ['.xplane.pb'], 'overview_page'
+        ),
+        [],
+    )
+    self.assertEqual(
+        profile_plugin.hosts_from_xplane_filenames(
+            ['.xplane.pb'], 'overview_page', include_hostless_default=True
+        ),
+        ['default'],
+    )
+    self.assertEqual(
+        profile_plugin.hosts_from_xplane_filenames(
+            ['host1.hlo_proto.pb'], 'graph_viewer'
+        ),
+        ['host1'],
+    )
+
+  def test_single_host_tool_prefers_named_host_over_synthetic_but_keeps_explicit_default(
+      self,
+  ):
+    mock_xspace = mock.create_autospec(
+        convert.xspace_to_tool_data, return_value=('{}', 'application/json')
+    )
+    plugin = utils.create_profile_plugin(
+        self.logdir, self.multiplexer, xspace_to_tool_data_fn=mock_xspace
+    )
+
+    # Mixed hostless + named ('z_host' > 'default'): prefer named 'z_host'.
+    synth_dir = epath.Path(self.create_tempdir().full_path, 'synth_mixed')
+    synth_dir.mkdir()
+    (synth_dir / 'xplane.pb').write_bytes(b'hostless')
+    (synth_dir / 'z_host.xplane.pb').write_bytes(b'named')
+    plugin.data_impl(
+        utils.make_data_request(
+            utils.DataRequestOptions(
+                run='synth_mixed',
+                tool='memory_profile',
+                session_path=str(synth_dir),
+            )
+        )
+    )
+    self.assertEqual(mock_xspace.call_args.args[2]['hosts'], ['z_host'])
+
+    # Explicit 'default.xplane.pb' + 'z_host.xplane.pb': keep 'default'.
+    mock_xspace.reset_mock()
+    explicit_dir = epath.Path(self.create_tempdir().full_path, 'explicit_mixed')
+    explicit_dir.mkdir()
+    (explicit_dir / 'default.xplane.pb').write_bytes(b'explicit')
+    (explicit_dir / 'z_host.xplane.pb').write_bytes(b'named')
+    plugin.data_impl(
+        utils.make_data_request(
+            utils.DataRequestOptions(
+                run='explicit_mixed',
+                tool='memory_profile',
+                session_path=str(explicit_dir),
+            )
+        )
+    )
+    self.assertEqual(mock_xspace.call_args.args[2]['hosts'], ['default'])
+
+  def test_get_tools_sorts_mixed_hostless_xplane_variants_without_type_error(
+      self,
+  ):
+    with mock.patch.object(
+        convert,
+        'xspace_to_tool_names',
+        return_value=['overview_page'],
+        autospec=True,
+    ) as mock_tool_names:
+      tools = profile_plugin._get_tools(
+          ['xplane.pb', '.xplane.pb', 'host0.xplane.pb'], '/tmp/run'
+      )
+    self.assertEqual(tools, {'overview_page'})
+    mock_tool_names.assert_called_once_with([
+        '/tmp/run/host0.xplane.pb',
+        '/tmp/run/.xplane.pb',
+        '/tmp/run/xplane.pb',
+    ])
+
+  def test_data_csv_route_returns_404_on_missing_xplane_file(self):
+    os.makedirs(os.path.join(self.logdir, 'plugins', 'profile', 'empty_run'))
+    plugin = utils.create_profile_plugin(self.logdir, self.multiplexer)
+    client = werkzeug_test.Client(plugin.data_csv_route, wrappers.Response)
+    response = client.get('?run=empty_run&tag=overview_page')
+    self.assertEqual(response.status_code, 404)
+
+  @parameterized.named_parameters(
+      ('hlo_op_profile', 'hlo_op_profile', 'op_profile'),
+      ('input_pipeline', 'input_pipeline', 'input_pipeline_analyzer'),
+      ('tensorflow_stats', 'tensorflow_stats', 'framework_op_stats'),
+      ('hlo_op_stats', 'hlo_op_stats', 'hlo_stats'),
+  )
+  def test_data_impl_normalizes_tool_aliases(self, alias_tool, canonical_tool):
+    run_dir = epath.Path(self.logdir, 'plugins', 'profile', 'alias_run')
+    run_dir.mkdir(parents=True)
+    (run_dir / 'host1.xplane.pb').write_bytes(b'xplane')
+    mock_xspace = mock.create_autospec(
+        convert.xspace_to_tool_data,
+        return_value=('{}', 'application/json'),
+    )
+    plugin = utils.create_profile_plugin(
+        self.logdir, self.multiplexer, xspace_to_tool_data_fn=mock_xspace
+    )
+
+    req = utils.make_data_request(
+        utils.DataRequestOptions(run='alias_run', tool=alias_tool, host='host1')
+    )
+    data, content_type, _ = plugin.data_impl(req)
+
+    self.assertEqual(data, '{}')
+    self.assertEqual(content_type, 'application/json')
+    mock_xspace.assert_called_once()
+    self.assertEqual(mock_xspace.call_args.args[1], canonical_tool)
+
+  @parameterized.named_parameters(
+      ('missing_tag', {'run': 'alias_run'}),
+      ('empty_tag', {'run': 'alias_run', 'tag': ''}),
+  )
+  def test_data_impl_missing_or_empty_tag_returns_early(self, query_string):
+    plugin = utils.create_profile_plugin(self.logdir, self.multiplexer)
+    req = wrappers.Request.from_values(query_string=query_string)
+    with mock.patch.object(
+        plugin, '_run_dir', wraps=plugin._run_dir, autospec=True
+    ) as spy_run_dir:
+      data, content_type, encoding = plugin.data_impl(req)
+
+    self.assertIsNone(data)
+    self.assertEqual(content_type, 'application/json')
+    self.assertIsNone(encoding)
+    spy_run_dir.assert_not_called()
+
+  def test_hosts_from_xplane_filenames_handles_aliases(self):
+    filenames = ['host1.xplane.pb', 'host2.xplane.pb']
+    self.assertEqual(
+        profile_plugin.hosts_from_xplane_filenames(filenames, 'input_pipeline'),
+        ['ALL_HOSTS', 'host1', 'host2'],
+    )
+    self.assertEqual(
+        profile_plugin.hosts_from_xplane_filenames(
+            filenames, 'tensorflow_stats'
+        ),
+        ['ALL_HOSTS', 'host1', 'host2'],
+    )
+
+  @parameterized.named_parameters(
+      ('true_str', 'true', True),
+      ('one_str', '1', True),
+      ('false_str', 'false', False),
+      ('zero_str', '0', False),
+      ('omitted', None, None),
+  )
+  def test_data_impl_forwards_apply_time_scale_multiplier(
+      self, raw_arg, expected_value
+  ):
+    run_dir = epath.Path(self.logdir, 'plugins', 'profile', 'roofline_run')
+    run_dir.mkdir(parents=True)
+    (run_dir / 'host1.xplane.pb').write_bytes(b'xplane')
+    mock_xspace = mock.create_autospec(
+        convert.xspace_to_tool_data, return_value=('{}', 'application/json')
+    )
+    plugin = utils.create_profile_plugin(
+        self.logdir, self.multiplexer, xspace_to_tool_data_fn=mock_xspace
+    )
+
+    req = utils.make_data_request(
+        utils.DataRequestOptions(
+            run='roofline_run', tool='roofline_model', host='host1'
+        )
+    )
+    if raw_arg is not None:
+      req.args['apply_time_scale_multiplier'] = raw_arg
+    plugin.data_impl(req)
+
+    mock_xspace.assert_called_once()
+    params = mock_xspace.call_args.args[2]
+    self.assertNotIn('session_id', params)
+    self.assertIs(params.get('apply_time_scale_multiplier'), expected_value)
+
+  @parameterized.named_parameters(
+      ('one_is_true', '1', True),
+      ('zero_is_false', '0', False),
+      ('true_is_true', 'true', True),
+      ('false_is_false', 'false', False),
+  )
+  def test_data_impl_boolean_args_parse_consistently(
+      self, raw_arg, expected_value
+  ):
+    run_dir = epath.Path(self.logdir, 'plugins', 'profile', 'bool_args_run')
+    run_dir.mkdir(parents=True)
+    (run_dir / 'host1.xplane.pb').write_bytes(b'xplane')
+    mock_xspace = mock.create_autospec(
+        convert.xspace_to_tool_data, return_value=('{}', 'application/json')
+    )
+    plugin = utils.create_profile_plugin(
+        self.logdir, self.multiplexer, xspace_to_tool_data_fn=mock_xspace
+    )
+
+    req = utils.make_data_request(
+        utils.DataRequestOptions(
+            run='bool_args_run', tool='roofline_model', host='host1'
+        )
+    )
+    req.args['program_serving_metadata'] = raw_arg
+    req.args['show_zeros'] = raw_arg
+    plugin.data_impl(req)
+
+    mock_xspace.assert_called_once()
+    params = mock_xspace.call_args.args[2]
+    self.assertIs(params['program_serving_metadata'], expected_value)
+    self.assertIs(params['show_zeros'], expected_value)
+
+  def test_data_impl_forwards_inference_profile_session_and_columns(self):
+    run_dir = epath.Path(self.logdir, 'plugins', 'profile', 'inference_run')
+    run_dir.mkdir(parents=True)
+    (run_dir / 'host1.xplane.pb').write_bytes(b'xplane')
+    mock_xspace = mock.create_autospec(
+        convert.xspace_to_tool_data, return_value=('{}', 'application/json')
+    )
+    plugin = utils.create_profile_plugin(
+        self.logdir, self.multiplexer, xspace_to_tool_data_fn=mock_xspace
+    )
+
+    req = utils.make_data_request(
+        utils.DataRequestOptions(
+            run='inference_run', tool='inference_profile', host='host1'
+        )
+    )
+    req.args['request_column'] = 'Total Latency'
+    req.args['batch_column'] = 'Batch Latency'
+    data, content_type, _ = plugin.data_impl(req)
+
+    self.assertEqual(data, '{}')
+    self.assertEqual(content_type, 'application/json')
+    mock_xspace.assert_called_once()
+    params = mock_xspace.call_args.args[2]
+    self.assertEqual(params['session_id'], 'inference_run')
+    self.assertEqual(params['request_column'], 'Total Latency')
+    self.assertEqual(params['batch_column'], 'Batch Latency')
 
 
 if __name__ == '__main__':

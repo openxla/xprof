@@ -1,5 +1,7 @@
 #include "frontend/app/components/trace_viewer_v2/trace_helper/perfetto_proto_parser.h"
 
+#include <emscripten/val.h>
+
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -456,6 +458,68 @@ TEST(PerfettoEventParserTest, TimestampNormalization) {
   ASSERT_NE(slice_event_small_ts, nullptr);
   EXPECT_EQ(slice_event_small_ts->ts, 1.0);  // Not normalized
   EXPECT_EQ(slice_event_small_ts->dur, 2.0);
+}
+
+class ScopedParsingErrorCapture {
+ public:
+  ScopedParsingErrorCapture() : window_(emscripten::val::global("window")) {
+    window_.call<void>("eval", std::string(R"(
+      window.testParsingErrors = [];
+      window.testParsingErrorListener = (e) => {
+        window.testParsingErrors.push(e.detail && e.detail.message);
+      };
+      window.addEventListener('trace_parsing_error',
+                              window.testParsingErrorListener);
+    )"));
+  }
+
+  ~ScopedParsingErrorCapture() {
+    window_.call<void>("eval", std::string(R"(
+      window.removeEventListener('trace_parsing_error',
+                                 window.testParsingErrorListener);
+      delete window.testParsingErrorListener;
+      delete window.testParsingErrors;
+    )"));
+  }
+
+  emscripten::val errors() const { return window_["testParsingErrors"]; }
+
+ private:
+  emscripten::val window_;
+};
+
+TEST(PerfettoEventParserTest,
+     ParseAndProcessReturnsFalseAndDispatchesErrorOnInvalidTrace) {
+  ScopedParsingErrorCapture capture;
+
+  std::string invalid_trace = "invalid trace";
+  EXPECT_FALSE(ParseAndProcessPerfettoTraceEvents(
+      reinterpret_cast<uintptr_t>(invalid_trace.data()), invalid_trace.size(),
+      emscripten::val::undefined(), /*normalize_timestamps=*/true));
+
+  emscripten::val errors = capture.errors();
+  ASSERT_EQ(errors["length"].as<int>(), 1);
+  EXPECT_EQ(errors[0].as<std::string>(), "Failed to parse Perfetto trace");
+}
+
+TEST(PerfettoEventParserTest,
+     ParseAndProcessReturnsFalseWhenApplicationUninitialized) {
+  ScopedParsingErrorCapture capture;
+
+  xprof::traceviewer::protos::Trace trace;
+  BuildTraceWithTimestamp(trace, 1000, 3000);
+  std::string serialized_trace;
+  ASSERT_TRUE(trace.SerializeToString(&serialized_trace));
+
+  EXPECT_FALSE(ParseAndProcessPerfettoTraceEvents(
+      reinterpret_cast<uintptr_t>(serialized_trace.data()),
+      serialized_trace.size(), emscripten::val::undefined(),
+      /*normalize_timestamps=*/true));
+
+  emscripten::val errors = capture.errors();
+  ASSERT_EQ(errors["length"].as<int>(), 1);
+  EXPECT_EQ(errors[0].as<std::string>(),
+            "Application is not initialized when parsing Perfetto trace");
 }
 
 }  // namespace

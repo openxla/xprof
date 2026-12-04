@@ -262,7 +262,7 @@ ParsedTraceEvents ParsePerfettoTraceEvents(const void* data, size_t size,
   return parsed_events;
 }
 
-void ParseAndProcessPerfettoTraceEvents(
+bool ParseAndProcessPerfettoTraceEvents(
     uintptr_t data_ptr, size_t data_size,
     const emscripten::val& visible_range_from_url, bool normalize_timestamps) {
   ParsedTraceEvents parsed_events = ParsePerfettoTraceEvents(
@@ -273,7 +273,7 @@ void ParseAndProcessPerfettoTraceEvents(
     event_data.try_emplace("message",
                            std::string("Failed to parse Perfetto trace"));
     EventManager::Instance().DispatchEvent("trace_parsing_error", event_data);
-    return;
+    return false;
   }
   if (!Application::Instance().IsInitialized()) {
     EventData event_data;
@@ -282,13 +282,18 @@ void ParseAndProcessPerfettoTraceEvents(
         std::string("Application is not initialized when parsing Perfetto "
                     "trace"));
     EventManager::Instance().DispatchEvent("trace_parsing_error", event_data);
-    return;
+    return false;
   }
 
-  Application::Instance().data_provider().ProcessTraceEvents(
-      parsed_events, Application::Instance().timeline());
+  Application::Instance().ResetDataset();
 
   Timeline& timeline = Application::Instance().timeline();
+  timeline.set_full_trace_loaded(true);
+  timeline.set_is_compacted(false);
+  timeline.set_window_at_full_resolution(true);
+  Application::Instance().data_provider().ProcessTraceEvents(parsed_events,
+                                                             timeline);
+
   if (!visible_range_from_url.isNull() &&
       !visible_range_from_url.isUndefined() &&
       visible_range_from_url["length"].as<int>() == 2) {
@@ -303,10 +308,11 @@ void ParseAndProcessPerfettoTraceEvents(
 
   timeline.set_is_incremental_loading(false);
   Application::Instance().RequestRedraw();
+  return true;
 }
 
 EMSCRIPTEN_BINDINGS(perfetto_proto_parser) {
-  emscripten::function<void, uintptr_t, size_t, const emscripten::val&, bool>(
+  emscripten::function<bool, uintptr_t, size_t, const emscripten::val&, bool>(
       "processPerfettoTraceEvents",
       &traceviewer::ParseAndProcessPerfettoTraceEvents);
 }

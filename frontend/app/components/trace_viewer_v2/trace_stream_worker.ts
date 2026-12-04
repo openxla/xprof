@@ -16,6 +16,19 @@ export type TraceStreamWorkerFactory = (
 ) => Worker;
 
 /**
+ * Version stamped into OPFS trace cache metadata so browsers discard cached
+ * streams written by other versions. Cached entries whose stored version
+ * differs from the current one, including entries written without a version,
+ * are refetched and reclaimed.
+ *
+ * Manually bump this version whenever backend stream processing or converter
+ * output, data correctness fixes, wire/proto schema, or OPFS
+ * `.meta.json`/`.xchn` storage layout changes should invalidate previously
+ * cached `.xchn` streams.
+ */
+export const TRACE_CACHE_VERSION = 1;
+
+/**
  * Request message sent from the main thread to the dedicated trace-streaming
  * Web Worker to initiate streaming (and optional OPFS caching) for a compressed
  * trace payload.
@@ -32,6 +45,12 @@ declare interface WorkerTraceRequest {
   bypassCache: boolean;
   /** When true, stages and commits the completed full-session stream to OPFS. */
   persistCache: boolean;
+  /**
+   * Cache version; OPFS entries stamped with a different (or missing) version
+   * are ignored on read, reclaimed before staging a new persisted cache entry,
+   * and excluded from LRU retention.
+   */
+  cacheVersion: number;
 }
 
 /**
@@ -226,6 +245,7 @@ function createTraceStreamWorker(
         const cacheKey = (data && data.cacheKey) || '';
         const bypassCache = Boolean(data && data.bypassCache);
         const persistCache = Boolean(data && data.persistCache);
+        const cacheVersion = Number((data && data.cacheVersion) || 0);
 
         const hashCacheKey = (key) => {
           let h1 = 0x811c9dc5;
@@ -290,7 +310,8 @@ function createTraceStreamWorker(
           return '';
         };
 
-        // Replay completed full-session stream from OPFS if cached for cacheKey.
+        // Replay completed full-session stream from OPFS if cached for cacheKey
+        // with the current cache version.
         if (opfsRoot && metaFileName && !bypassCache) {
           let postedAnyFrame = false;
           try {
@@ -306,6 +327,7 @@ function createTraceStreamWorker(
                 meta &&
                 meta.complete === true &&
                 meta.cacheKey === cacheKey &&
+                meta.cacheVersion === cacheVersion &&
                 typeof meta.dataFile === 'string' &&
                 meta.dataFile.length > 0 &&
                 Number.isInteger(meta.totalBytes) &&
@@ -413,18 +435,195 @@ function createTraceStreamWorker(
           self.postMessage({type: 'frame', buffer: frameBuffer}, [frameBuffer]);
         };
 
-        const finalizeOpfsCache = async () => {
-          if (opfsSync) {
-            try {
-              opfsSync.flush();
-            } catch (_) {
-              opfsWriteOk = false;
+        // Serialize OPFS metadata updates and pruning across tabs via Web
+        // Locks, falling back to direct execution when unavailable.
+        const withOpfsMetaLock = (fn) =>
+          self.navigator && self.navigator.locks && typeof self.navigator.locks.request === 'function'
+            ? self.navigator.locks.request('xprof_trace_cache_meta', fn)
+            : fn();
+
+        const getValidDataFile = (meta) =>
+          meta && typeof meta.dataFile === 'string' && meta.dataFile.length > 0
+            ? meta.dataFile
+            : '';
+
+        const listOpfsEntries = async (dir) => {
+          const entries = [];
+          for await (const entryName of dir.keys()) {
+            entries.push(entryName);
+          }
+          return entries;
+        };
+
+        const readOpfsMetaEntry = async (dir, entryName) => {
+          try {
+            const handle = await dir.getFileHandle(entryName, {create: false});
+            const text = await readMetaHandleText(handle);
+            if (!text) return null;
+            const parsed = JSON.parse(text);
+            return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+              ? parsed
+              : null;
+          } catch (_) {
+            return null;
+          }
+        };
+
+        const tryRemoveOpfsEntry = async (dir, entryName) => {
+          try {
+            await dir.removeEntry(entryName);
+            return true;
+          } catch (removeErr) {
+            return Boolean(removeErr && removeErr.name === 'NotFoundError');
+          }
+        };
+
+        // Removes a stale .meta.json and its .xchn data file data-first,
+        // re-verifying metadata before deletion so concurrent upgrades are
+        // never clobbered. Returns {removed, preserved} for post-commit sweeps.
+        const tryRemoveOpfsEntryPair = async (dir, metaFile, dataFile, protectedFiles) => {
+          const removed = [];
+          const preserved = [];
+          let dataLocked = false;
+          if (dataFile && (!protectedFiles || !protectedFiles.has(dataFile))) {
+            if (await tryRemoveOpfsEntry(dir, dataFile)) {
+              removed.push(dataFile);
+            } else {
+              dataLocked = true;
+              preserved.push(dataFile);
             }
           }
-          if (!cacheDir || !opfsWriteOk || !metaFileName || !stageFileName || stagedFrames.length === 0) {
-            await cleanupFailedOpfsStage();
-            return;
+          const latest = await readOpfsMetaEntry(dir, metaFile);
+          const latestDataFile = getValidDataFile(latest);
+          if (
+            dataLocked ||
+            !latest ||
+            latest.cacheVersion === cacheVersion ||
+            latestDataFile !== dataFile
+          ) {
+            preserved.push(metaFile);
+            if (latestDataFile) preserved.push(latestDataFile);
+            return {removed, preserved};
           }
+          if (await tryRemoveOpfsEntry(dir, metaFile)) {
+            removed.push(metaFile);
+          } else {
+            preserved.push(metaFile);
+            const updatedDataFile = getValidDataFile(await readOpfsMetaEntry(dir, metaFile));
+            if (updatedDataFile) preserved.push(updatedDataFile);
+          }
+          return {removed, preserved};
+        };
+
+        // Reclaim stale-version/unversioned entries before staging to avoid
+        // QuotaExceededError deadlocks while preserving 0-byte commits, locked
+        // stale pairs, concurrent upgrades, and unreferenced in-flight .xchn.
+        const reclaimStaleOpfsEntries = async (dir) => {
+          if (typeof dir.keys !== 'function') return;
+          try {
+            await withOpfsMetaLock(async () => {
+              for (const entryName of await listOpfsEntries(dir)) {
+                if (!entryName.endsWith('.meta.json')) continue;
+                const parsed = await readOpfsMetaEntry(dir, entryName);
+                if (!parsed || parsed.cacheVersion === cacheVersion) continue;
+                await tryRemoveOpfsEntryPair(dir, entryName, getValidDataFile(parsed));
+              }
+            });
+          } catch (_) {}
+        };
+
+        const pruneOpfsCache = async (nowMs) => {
+          if (typeof cacheDir.keys !== 'function') return;
+          try {
+            const allEntries = await listOpfsEntries(cacheDir);
+            const metaInfos = [];
+            const staleEntries = [];
+            const keepSet = new Set([metaFileName, stageFileName]);
+            for (const entryName of allEntries) {
+              if (!entryName.endsWith('.meta.json')) continue;
+              if (entryName === metaFileName) {
+                metaInfos.push({metaFile: entryName, dataFile: stageFileName, savedAt: nowMs});
+                continue;
+              }
+              const parsed = await readOpfsMetaEntry(cacheDir, entryName);
+              if (!parsed) {
+                // Preserve concurrent 0-byte or locked commits.
+                keepSet.add(entryName);
+                continue;
+              }
+              const dataFile = getValidDataFile(parsed);
+              if (parsed.cacheVersion !== cacheVersion) {
+                staleEntries.push({metaFile: entryName, dataFile});
+              } else if (dataFile) {
+                metaInfos.push({
+                  metaFile: entryName,
+                  dataFile,
+                  savedAt: typeof parsed.savedAt === 'number' ? parsed.savedAt : 0,
+                });
+              }
+            }
+            metaInfos.sort((a, b) => b.savedAt - a.savedAt);
+            const maxCachedTraces = 2;
+            // Record each LRU-evicted entry's dataFile so the live re-scan
+            // can distinguish untouched evictions from concurrent refreshes.
+            const evictedDataByMeta = new Map();
+            for (let i = 0; i < metaInfos.length; i++) {
+              if (i < maxCachedTraces) {
+                keepSet.add(metaInfos[i].metaFile);
+                keepSet.add(metaInfos[i].dataFile);
+              } else {
+                evictedDataByMeta.set(metaInfos[i].metaFile, metaInfos[i].dataFile);
+              }
+            }
+            const alreadyRemoved = new Set();
+            for (const stale of staleEntries) {
+              const {removed, preserved} = await tryRemoveOpfsEntryPair(
+                cacheDir, stale.metaFile, stale.dataFile, keepSet);
+              for (const name of removed) alreadyRemoved.add(name);
+              for (const name of preserved) keepSet.add(name);
+            }
+            const initialEntries = new Set(allEntries);
+            const willBeSwept = (entryName) =>
+              initialEntries.has(entryName) &&
+              !keepSet.has(entryName) &&
+              !alreadyRemoved.has(entryName);
+            // Re-scan live metadata before sweeping allEntries so concurrent
+            // lockless/legacy-peer commits or refreshes keep their .xchn files.
+            for (const liveName of await listOpfsEntries(cacheDir)) {
+              if (!liveName.endsWith('.meta.json')) continue;
+              const liveMeta = await readOpfsMetaEntry(cacheDir, liveName);
+              if (!liveMeta) {
+                // Preserve transiently 0-byte or locked metadata mid-commit.
+                keepSet.add(liveName);
+                continue;
+              }
+              const liveDataFile = getValidDataFile(liveMeta);
+              if (!liveDataFile) continue;
+              if (!willBeSwept(liveName)) {
+                // Preserve any surviving metadata's data file regardless of
+                // cacheVersion so the sweep never leaves dangling legacy or
+                // newer-release metadata.
+                keepSet.add(liveDataFile);
+                continue;
+              }
+              if (
+                liveMeta.cacheVersion !== cacheVersion ||
+                evictedDataByMeta.get(liveName) === liveDataFile
+              ) {
+                continue;
+              }
+              keepSet.add(liveName);
+              keepSet.add(liveDataFile);
+            }
+            for (const entryName of allEntries) {
+              if (willBeSwept(entryName)) {
+                try { await cacheDir.removeEntry(entryName); } catch (_) {}
+              }
+            }
+          } catch (_) {}
+        };
+
+        const commitAndPruneOpfsCache = async () => {
           const nowMs = Date.now();
           let committed = false;
           try {
@@ -435,6 +634,7 @@ function createTraceStreamWorker(
                 metaSync.truncate(0);
                 const metaBytes = new TextEncoder().encode(JSON.stringify({
                   cacheKey,
+                  cacheVersion,
                   complete: true,
                   dataFile: stageFileName,
                   savedAt: nowMs,
@@ -460,46 +660,25 @@ function createTraceStreamWorker(
             await cleanupFailedOpfsStage();
             return;
           }
-          if (typeof cacheDir.keys === 'function') {
+          await pruneOpfsCache(nowMs);
+        };
+
+        const finalizeOpfsCache = async () => {
+          if (opfsSync) {
             try {
-              const allEntries = [];
-              for await (const entryName of cacheDir.keys()) {
-                allEntries.push(entryName);
-              }
-              const metaInfos = [];
-              for (const entryName of allEntries) {
-                if (!entryName.endsWith('.meta.json')) continue;
-                if (entryName === metaFileName) {
-                  metaInfos.push({metaFile: entryName, dataFile: stageFileName, savedAt: nowMs});
-                  continue;
-                }
-                try {
-                  const otherHandle = await cacheDir.getFileHandle(entryName, {create: false});
-                  const otherText = await readMetaHandleText(otherHandle);
-                  const parsed = otherText ? JSON.parse(otherText) : null;
-                  if (parsed && typeof parsed.dataFile === 'string') {
-                    metaInfos.push({
-                      metaFile: entryName,
-                      dataFile: parsed.dataFile,
-                      savedAt: typeof parsed.savedAt === 'number' ? parsed.savedAt : 0,
-                    });
-                  } else {
-                    try { await cacheDir.removeEntry(entryName); } catch (_) {}
-                  }
-                } catch (_) {}
-              }
-              metaInfos.sort((a, b) => b.savedAt - a.savedAt);
-              const keepSet = new Set([metaFileName, stageFileName]);
-              for (let i = 0; i < Math.min(2, metaInfos.length); i++) {
-                keepSet.add(metaInfos[i].metaFile);
-                keepSet.add(metaInfos[i].dataFile);
-              }
-              for (const entryName of allEntries) {
-                if (!keepSet.has(entryName)) {
-                  try { await cacheDir.removeEntry(entryName); } catch (_) {}
-                }
-              }
-            } catch (_) {}
+              opfsSync.flush();
+            } catch (_) {
+              opfsWriteOk = false;
+            }
+          }
+          if (!cacheDir || !opfsWriteOk || !metaFileName || !stageFileName || stagedFrames.length === 0) {
+            await cleanupFailedOpfsStage();
+            return;
+          }
+          try {
+            await withOpfsMetaLock(commitAndPruneOpfsCache);
+          } catch (_) {
+            await cleanupFailedOpfsStage();
           }
         };
 
@@ -523,6 +702,7 @@ function createTraceStreamWorker(
                 typeof opfsRoot.getDirectoryHandle === 'function'
                   ? await opfsRoot.getDirectoryHandle('xprof_trace_cache', {create: true})
                   : opfsRoot;
+              await reclaimStaleOpfsEntries(cacheDir);
               stageFileName =
                 'trace_' +
                 keyHash +
@@ -893,6 +1073,7 @@ export async function streamCompressedTraceFrames({
       cacheKey,
       bypassCache,
       persistCache,
+      cacheVersion: TRACE_CACHE_VERSION,
     };
     worker.postMessage(request);
   });

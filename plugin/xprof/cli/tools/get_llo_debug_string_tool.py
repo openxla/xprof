@@ -53,7 +53,7 @@ def get_llo_debug_string(
       )
 
     session_str = str(session_id)
-    if (
+    if not session_str.startswith("gs://") and (
         os.path.exists(session_str)
         or session_str.startswith(("/", ".", "\\"))
         or session_str.endswith((".xplane.pb", ".xspace.pb"))

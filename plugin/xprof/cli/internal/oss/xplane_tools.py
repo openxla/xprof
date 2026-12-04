@@ -123,7 +123,7 @@ def iter_planes(source: Any) -> Iterator[Any]:
   # Handle string inputs.
   if isinstance(source, str):
     # If it's a local path (file or directory).
-    if (
+    if not source.startswith("gs://") and (
         os.path.exists(source)
         or source.startswith("/")
         or source.endswith((".xplane.pb", ".xspace.pb"))
@@ -133,22 +133,25 @@ def iter_planes(source: Any) -> Iterator[Any]:
       if os.path.isdir(source):
         xplane_paths = xprof_client.get_client().get_xspace_paths(source)
         for path in xplane_paths:
-          with open(path, "rb") as f:
-            pd = profiler.ProfileData.from_serialized_xspace(f.read())
+          pd = profiler.ProfileData.from_serialized_xspace(
+              xprof_client.read_trace_bytes(path)
+          )
           yield from pd.planes
       elif os.path.isfile(source):
-        with open(source, "rb") as f:
-          pd = profiler.ProfileData.from_serialized_xspace(f.read())
+        pd = profiler.ProfileData.from_serialized_xspace(
+            xprof_client.read_trace_bytes(source)
+        )
         yield from pd.planes
       return
 
-    # Otherwise, treat as session_id and fetch from XProf server.
+    # Otherwise, treat as session_id or gs:// URI and resolve via client.
     client = xprof_client.get_client()
     xspace_paths = client.get_xspace_paths(source)
 
     for path in xspace_paths:
-      with open(path, "rb") as f:
-        pd = profiler.ProfileData.from_serialized_xspace(f.read())
+      pd = profiler.ProfileData.from_serialized_xspace(
+          xprof_client.read_trace_bytes(path)
+      )
       yield from pd.planes
     return
 
@@ -624,18 +627,25 @@ def iter_timeline_events(
   del bypass_cache
   sources: list[tuple[str, Any]] = []
   if isinstance(session_id, (str, os.PathLike)):
-    trace = pathlib.Path(session_id)
-    if trace.is_file() and (
+    session_str = str(session_id)
+    is_single_file = (
+        xprof_client.profile_io.is_gcs_path(session_str)
+        and session_str.rstrip("/").endswith((".xplane.pb", ".xspace.pb"))
+    ) or pathlib.Path(session_str).is_file()
+    if is_single_file and (
         not host
         or host
-        in (xprof_client.trace_stem(trace), xprof_client.trace_host_name(trace))
+        in (
+            xprof_client.trace_stem(session_str),
+            xprof_client.trace_host_name(session_str),
+        )
     ):
       # The CLI may already have resolved `--host` to this file and passed its
       # `get_hosts` name, which sibling traces can share.
-      paths = [str(trace)]
+      paths = [session_str]
     else:
       paths = xprof_client.get_client().select_paths(
-          str(session_id), host=host or None
+          session_str, host=host or None
       )
     sources.extend(zip(xprof_client.trace_labels(paths), paths))
   elif host:

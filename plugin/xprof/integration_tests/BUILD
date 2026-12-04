@@ -1,3 +1,6 @@
+# Description:
+#  Integration test package
+load("@rules_python//python:py_library.bzl", "py_library")
 load("//plugin/xprof/build_utils:pytype.default.bzl", "pytype_strict_library")
 
 visibility = ["//plugin:internal"]
@@ -7,16 +10,18 @@ package(
     licenses = ["notice"],  # Apache 2.0
 )
 
-pytype_strict_library(
+py_library(
     name = "tf_mnist",
     srcs = ["tf_mnist.py"],
+    type_checking = True,
     visibility = visibility,
     deps = [],
 )
 
-pytype_strict_library(
+py_library(
     name = "tf_profiler_session",
     srcs = ["tf_profiler_session.py"],
+    type_checking = True,
     visibility = visibility,
     deps = [],
 )

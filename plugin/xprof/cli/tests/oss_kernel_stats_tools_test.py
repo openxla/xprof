@@ -1767,6 +1767,38 @@ class OssKernelStatsToolsTest(unittest.TestCase):
       )
     self.assertNotIn("Occupancy", md)
 
+  def test_get_kernel_stats_single_gcs_file(self):
+    mock_event = mock.MagicMock(
+        name="matmul_gcs", duration_ns=2_000_000, stats=[]
+    )
+    mock_event.name = "matmul_gcs"
+    mock_line = mock.MagicMock(name="XLA Ops", events=[mock_event])
+    mock_line.name = "XLA Ops"
+    mock_plane = mock.MagicMock(name="/device:TPU:0", lines=[mock_line])
+    mock_plane.name = "/device:TPU:0"
+
+    fake_client = mock.MagicMock()
+    fake_client.get_xspace_paths.return_value = [
+        "gs://my-bucket/run/host0.xplane.pb"
+    ]
+    with (
+        mock.patch.object(xprof_client, "get_client", return_value=fake_client),
+        mock.patch.object(
+            xplane_tools, "iter_planes", return_value=[mock_plane]
+        ) as mock_iter,
+    ):
+      records = json.loads(
+          kernel_stats_tools.get_kernel_stats(
+              "gs://my-bucket/run/host0.xplane.pb"
+          )
+      )
+    self.assertEqual(len(records), 1)
+    self.assertEqual(records[0]["kernel_name"], "matmul_gcs")
+    fake_client.get_xspace_paths.assert_called_once_with(
+        "gs://my-bucket/run/host0.xplane.pb"
+    )
+    mock_iter.assert_called_once_with("gs://my-bucket/run/host0.xplane.pb")
+
 
 if __name__ == "__main__":
   unittest.main()

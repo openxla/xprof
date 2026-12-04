@@ -501,6 +501,70 @@ class InspectCaptureTest(absltest.TestCase):
               self._timeline(tmpdir), [(name, name) for name in names]
           )
 
+  def test_iter_planes_gcs_file_and_directory(self):
+    fake_client = mock.MagicMock()
+    fake_client.get_xspace_paths.side_effect = lambda src: (
+        [src]
+        if src.endswith(".xplane.pb")
+        else [f"{src}/host0.xplane.pb", f"{src}/host1.xplane.pb"]
+    )
+    with (
+        mock.patch.object(
+            xplane_tools.xprof_client, "get_client", return_value=fake_client
+        ),
+        mock.patch.object(
+            xplane_tools.xprof_client,
+            "read_trace_bytes",
+            side_effect=lambda p: p.rsplit("/", 1)[-1].encode(),
+        ),
+        mock.patch.object(
+            xplane_tools.profiler.ProfileData,
+            "from_serialized_xspace",
+            side_effect=self._fake_named_from_serialized,
+        ),
+    ):
+      single = list(
+          xplane_tools.iter_planes("gs://my-bucket/run/host0.xplane.pb")
+      )
+      multi = list(xplane_tools.iter_planes("gs://my-bucket/run"))
+    self.assertEqual(
+        [p.lines[0].events[0].name for p in single], ["host0.xplane.pb"]
+    )
+    self.assertEqual(
+        [p.lines[0].events[0].name for p in multi],
+        ["host0.xplane.pb", "host1.xplane.pb"],
+    )
+
+  def test_iter_timeline_events_single_gcs_file_with_shared_host_name(self):
+    fake_client = mock.MagicMock()
+    fake_client.select_paths.side_effect = AssertionError(
+        "select_paths should not be called for a single gs:// trace file"
+    )
+    fake_plane = _FakePlane(
+        "/device:TPU:0",
+        lines=[
+            _FakeLine(
+                "Async XLA Ops",
+                events=[_FakeEvent("copy-start.1", start_ns=5, duration_ns=2)],
+            )
+        ],
+    )
+    with (
+        mock.patch.object(
+            xplane_tools.xprof_client, "get_client", return_value=fake_client
+        ),
+        mock.patch.object(
+            xplane_tools, "iter_planes", return_value=[fake_plane]
+        ) as mock_iter_planes,
+    ):
+      events = xplane_tools.iter_timeline_events(
+          "gs://my-bucket/run/a.h0.xplane.pb", host="h0"
+      )
+    self.assertEqual([(e.host, e.name) for e in events], [("", "copy-start.1")])
+    mock_iter_planes.assert_called_once_with(
+        "gs://my-bucket/run/a.h0.xplane.pb"
+    )
+
 
 if __name__ == "__main__":
   absltest.main()

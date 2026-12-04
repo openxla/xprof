@@ -214,6 +214,7 @@ pytype_strict_library(
     srcs = ["detect_layout_mismatch_copies_tool.py"],
     deps = [
         ":get_top_hlo_ops_tool",
+        "//plugin/xprof/cli/internal:hlo_graph_db",
         "//plugin/xprof/cli/internal/oss:hlo_tools",
     ],
 )
@@ -232,6 +233,7 @@ pytype_strict_library(
     srcs = ["detect_unfused_updates_tool.py"],
     deps = [
         ":get_top_hlo_ops_tool",
+        "//plugin/xprof/cli/internal:hlo_graph_db",
         "//plugin/xprof/cli/internal/oss:hlo_tools",
     ],
 )

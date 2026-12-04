@@ -27,6 +27,7 @@ DTYPE_BYTES: dict[str, int | float] = {
     "f8e4m3fnuz": 1,
     "f8e5m2": 1,
     "f8e5m2fnuz": 1,
+    "f8e5m3fnu": 1,
     "bf16": 2,
     "f16": 2,
     "s16": 2,

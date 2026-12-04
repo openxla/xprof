@@ -34,6 +34,7 @@ limitations under the License.
 #include "xla/tsl/platform/env.h"
 #include "xla/tsl/platform/errors.h"
 #include "xla/tsl/profiler/utils/math_utils.h"
+#include "xprof/convert/file_utils.h"
 #include "xprof/convert/tool_options.h"
 #include "xprof/convert/trace_viewer/trace_events_filter_interface.h"
 #include "xprof/convert/trace_viewer/trace_options.h"
@@ -410,20 +411,25 @@ absl::Status LoadTraceEventsContainer(
     if (!lookup_key.ok()) {
       return lookup_key.status();
     }
-    TF_RETURN_IF_ERROR(trace_container->ReadFullEventFromLevelDbTable(
-        file_paths.trace_events_metadata_file_path,
-        file_paths.trace_events_file_path, trace_option.event_name,
-        lookup_key->start_ps, lookup_key->duration_ps, lookup_key->unique_id));
+    TF_RETURN_IF_ERROR(xprof::SanitizeFilesystemStatus(
+        trace_container->ReadFullEventFromLevelDbTable(
+            file_paths.trace_events_metadata_file_path,
+            file_paths.trace_events_file_path, trace_option.event_name,
+            lookup_key->start_ps, lookup_key->duration_ps,
+            lookup_key->unique_id),
+        "Trace data not found.", "Failed to read trace data."));
   } else if (!trace_option.search_prefix.empty()) {  // Search Events Request
     if (tsl::Env::Default()
             ->FileExists(file_paths.trace_events_prefix_trie_file_path)
             .ok()) {
       std::unique_ptr<TraceEventsFilterInterface> trace_events_filter =
           CreateTraceEventsFilterFromTraceOptions(profiler_trace_options);
-      TF_RETURN_IF_ERROR(trace_container->SearchInLevelDbTable(
-          file_paths, trace_option.search_prefix,
-          std::move(trace_events_filter),
-          {.search_metadata = trace_option.search_metadata}));
+      TF_RETURN_IF_ERROR(xprof::SanitizeFilesystemStatus(
+          trace_container->SearchInLevelDbTable(
+              file_paths, trace_option.search_prefix,
+              std::move(trace_events_filter),
+              {.search_metadata = trace_option.search_metadata}),
+          "Trace data not found.", "Failed to search trace data."));
     }
   } else {
     absl::StatusOr<TraceViewerVisibility::Window> window =
@@ -437,9 +443,11 @@ absl::Status LoadTraceEventsContainer(
     constexpr int64_t kDisableStreamingThreshold = 500000;
     std::unique_ptr<TraceEventsFilterInterface> trace_events_filter =
         CreateTraceEventsFilterFromTraceOptions(profiler_trace_options);
-    TF_RETURN_IF_ERROR(trace_container->LoadFromLevelDbTable(
-        file_paths, std::move(trace_events_filter),
-        std::move(visibility_filter), kDisableStreamingThreshold));
+    TF_RETURN_IF_ERROR(xprof::SanitizeFilesystemStatus(
+        trace_container->LoadFromLevelDbTable(
+            file_paths, std::move(trace_events_filter),
+            std::move(visibility_filter), kDisableStreamingThreshold),
+        "Trace data not found.", "Failed to load trace data."));
   }
   return absl::OkStatus();
 }

@@ -15,12 +15,8 @@ limitations under the License.
 
 #include "xprof/convert/xplane_to_tools_data.h"
 
-#include <cstdint>
-#include <memory>
-#include <optional>
 #include <string>
 
-#include "absl/container/flat_hash_map.h"
 #include "absl/log/log.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
@@ -30,12 +26,9 @@ limitations under the License.
 #include "absl/time/time.h"
 #include "google/protobuf/arena.h"
 #include "xla/service/hlo.pb.h"
-#include "xla/tsl/platform/env.h"
 #include "xla/tsl/platform/errors.h"
-#include "xla/tsl/platform/file_system.h"
 #include "xla/tsl/platform/statusor.h"
 #include "xla/tsl/profiler/convert/xplane_to_trace_events.h"
-#include "xla/tsl/profiler/utils/xplane_visitor.h"
 #include "tsl/profiler/protobuf/xplane.pb.h"
 #include "xprof/convert/framework_op_stats_processor.h"
 #include "xprof/convert/hlo_stats_processor.h"
@@ -43,30 +36,27 @@ limitations under the License.
 #include "xprof/convert/input_pipeline_processor.h"
 #include "xprof/convert/kernel_stats_processor.h"
 #include "xprof/convert/kernel_viewer_registry.h"
+#include "xprof/convert/megascale_stats_processor.h"
 #include "xprof/convert/multi_xspace_to_inference_stats.h"
 #include "xprof/convert/op_profile_processor.h"
 #include "xprof/convert/overview_page_processor.h"
 #include "xprof/convert/pod_viewer_processor.h"
 #include "xprof/convert/preprocess_single_host_xplane.h"
-#include "xprof/convert/process_megascale_dcn.h"
 #include "xprof/convert/repository.h"
 #include "xprof/convert/roofline_model_processor.h"
 #include "xprof/convert/smart_suggestion_processor.h"
+#include "xprof/convert/streaming_trace_viewer_processor.h"
 #include "xprof/convert/tool_options.h"
 #include "xprof/convert/trace_view_options.h"
-#include "xprof/convert/trace_viewer/lite_trace_events.h"
 #include "xprof/convert/trace_viewer/trace_events.h"
 #include "xprof/convert/trace_viewer/trace_events_to_json.h"
 #include "xprof/convert/trace_viewer/trace_options.h"
-#include "xprof/convert/unified_session_snapshot.h"
-#include "xprof/convert/xplane_to_dcn_collective_stats.h"
 #include "xprof/convert/xplane_to_hlo.h"
 #include "xprof/convert/xplane_to_memory_profile.h"
 #include "xprof/convert/xplane_to_perf_counters.h"
 #include "xprof/convert/xplane_to_tool_names.h"
 #include "xprof/convert/xplane_to_trace_container.h"
 #include "xprof/convert/xplane_to_utilization_viewer.h"
-#include "plugin/xprof/protobuf/dcn_slack_analysis.pb.h"
 #include "plugin/xprof/protobuf/hardware_types.pb.h"
 #include "plugin/xprof/protobuf/inference_stats.pb.h"
 #include "plugin/xprof/protobuf/input_pipeline.pb.h"
@@ -81,99 +71,68 @@ namespace profiler {
 
 namespace {
 
-absl::StatusOr<std::string> ConvertXSpaceToTraceEvents(
-    const SessionSnapshot& session_snapshot, const absl::string_view tool_name,
-    const ToolOptions& options) {
+absl::Status ValidateSingleTraceXSpace(
+    const SessionSnapshot& session_snapshot) {
   if (session_snapshot.XSpaceSize() != 1) {
     return absl::InvalidArgumentError(
         absl::StrCat("Trace events tool expects only 1 XSpace path but gets ",
                      session_snapshot.XSpaceSize()));
   }
+  return absl::OkStatus();
+}
 
-  google::protobuf::Arena arena;
-  TF_ASSIGN_OR_RETURN(XSpace* xspace, session_snapshot.GetXSpace(0, &arena));
-  PreprocessSingleHostXSpace(xspace, /*step_grouping=*/true,
-                             /*derived_timeline=*/true);
+absl::StatusOr<std::string> ConvertXSpaceToStreamingTraceEvents(
+    const SessionSnapshot& session_snapshot,
+    const TraceViewOption& trace_option, const ToolOptions& options) {
+  tensorflow::profiler::TraceOptions profiler_trace_options =
+      TraceOptionsFromToolOptions(options);
+  TF_ASSIGN_OR_RETURN(
+      TraceEventsLevelDbFilePaths file_paths,
+      xprof::EnsureTraceEventsSstablesForHost(session_snapshot,
+                                              /*host_index=*/0));
+  TraceEventsContainer trace_container;
+  TF_RETURN_IF_ERROR(LoadTraceEventsContainer(
+      file_paths, trace_option, profiler_trace_options, &trace_container));
+  JsonTraceOptions json_trace_options;
+  tensorflow::profiler::TraceDeviceType device_type =
+      tensorflow::profiler::TraceDeviceType::kUnknownDevice;
+  if (IsTpuTrace(trace_container.trace())) {
+    device_type = TraceDeviceType::kTpu;
+  }
+  json_trace_options.details =
+      TraceOptionsToDetails(device_type, profiler_trace_options);
+  json_trace_options.mpmd_pipeline_view =
+      profiler_trace_options.mpmd_pipeline_view;
+  json_trace_options.mpmd_single_device_per_stage =
+      profiler_trace_options.mpmd_single_device_per_stage;
   std::string content;
+  IOBufferAdapter adapter(&content);
+  TraceEventsToJson<IOBufferAdapter, TraceEventsContainer, RawData>(
+      json_trace_options, trace_container, &adapter);
+  return content;
+}
+
+absl::StatusOr<std::string> ConvertXSpaceToTraceEvents(
+    const SessionSnapshot& session_snapshot, const absl::string_view tool_name,
+    const ToolOptions& options) {
   if (tool_name == "trace_viewer") {
+    TF_RETURN_IF_ERROR(ValidateSingleTraceXSpace(session_snapshot));
+    google::protobuf::Arena arena;
+    TF_ASSIGN_OR_RETURN(
+        XSpace * xspace,
+        GetSanitizedXSpace(session_snapshot, /*index=*/0, &arena));
+    PreprocessSingleHostXSpace(xspace, /*step_grouping=*/true,
+                               /*derived_timeline=*/true);
+    std::string content;
     tsl::profiler::ConvertXSpaceToTraceEventsString(*xspace, &content);
     return content;
-  } else {  // streaming trace viewer.
-    TF_ASSIGN_OR_RETURN(TraceViewOption trace_option,
-                        GetTraceViewOption(options));
-    tensorflow::profiler::TraceOptions profiler_trace_options =
-        TraceOptionsFromToolOptions(options);
-    std::string host_name = session_snapshot.GetHostname(0);
-    std::optional<std::string> trace_events_sstable_path =
-        session_snapshot.MakeHostDataFilePath(StoredDataType::TRACE_LEVELDB,
-                                              host_name);
-    std::optional<std::string> trace_events_metadata_sstable_path =
-        session_snapshot.MakeHostDataFilePath(
-            StoredDataType::TRACE_EVENTS_METADATA_LEVELDB, host_name);
-    std::optional<std::string> trace_events_prefix_trie_sstable_path =
-        session_snapshot.MakeHostDataFilePath(
-            StoredDataType::TRACE_EVENTS_PREFIX_TRIE_LEVELDB, host_name);
-    if (!trace_events_sstable_path || !trace_events_metadata_sstable_path ||
-        !trace_events_prefix_trie_sstable_path) {
-      return absl::UnimplementedError(
-          "streaming trace viewer hasn't been supported in Cloud AI");
-    }
-    if (!tsl::Env::Default()->FileExists(*trace_events_sstable_path).ok()) {
-      TraceEventLiteContainer lite_container;
-      ConvertXSpaceToLiteTraceEventsContainer(host_name, *xspace,
-                                              &lite_container);
-      std::unique_ptr<tsl::WritableFile> trace_events_file;
-      TF_RETURN_IF_ERROR(tsl::Env::Default()->NewWritableFile(
-          *trace_events_sstable_path, &trace_events_file));
-      std::unique_ptr<tsl::WritableFile> trace_events_metadata_file;
-      TF_RETURN_IF_ERROR(tsl::Env::Default()->NewWritableFile(
-          *trace_events_metadata_sstable_path, &trace_events_metadata_file));
-      std::unique_ptr<tsl::WritableFile> trace_events_prefix_trie_file;
-      TF_RETURN_IF_ERROR(tsl::Env::Default()->NewWritableFile(
-          *trace_events_prefix_trie_sstable_path,
-          &trace_events_prefix_trie_file));
-      auto converter_fn =
-          [&](const tsl::profiler::XEventVisitor& event_visitor,
-              const tensorflow::profiler::TraceEventLite& lite_event,
-              absl::flat_hash_map<uint64_t, std::string>* local_name_table,
-              tensorflow::profiler::TraceEvent* full_event,
-              google::protobuf::Arena* arena) -> absl::Status {
-        ConvertLiteTraceEventToFullTraceEvent(event_visitor, lite_event,
-                                              lite_container, local_name_table,
-                                              full_event, arena);
-        return absl::OkStatus();
-      };
-      TF_RETURN_IF_ERROR(StoreLiteEventsAsLevelDbTables(
-          &lite_container, converter_fn, trace_events_file,
-          trace_events_metadata_file, trace_events_prefix_trie_file));
-    }
-    TraceEventsLevelDbFilePaths file_paths;
-    file_paths.trace_events_file_path = *trace_events_sstable_path;
-    file_paths.trace_events_metadata_file_path =
-        *trace_events_metadata_sstable_path;
-    file_paths.trace_events_prefix_trie_file_path =
-        *trace_events_prefix_trie_sstable_path;
-    TraceEventsContainer trace_container;
-    TF_RETURN_IF_ERROR(LoadTraceEventsContainer(
-        file_paths, trace_option, profiler_trace_options, &trace_container));
-    JsonTraceOptions json_trace_options;
-
-    tensorflow::profiler::TraceDeviceType device_type =
-        tensorflow::profiler::TraceDeviceType::kUnknownDevice;
-    if (IsTpuTrace(trace_container.trace())) {
-      device_type = TraceDeviceType::kTpu;
-    }
-    json_trace_options.details =
-        TraceOptionsToDetails(device_type, profiler_trace_options);
-    json_trace_options.mpmd_pipeline_view =
-        profiler_trace_options.mpmd_pipeline_view;
-    json_trace_options.mpmd_single_device_per_stage =
-        profiler_trace_options.mpmd_single_device_per_stage;
-    IOBufferAdapter adapter(&content);
-    TraceEventsToJson<IOBufferAdapter, TraceEventsContainer, RawData>(
-        json_trace_options, trace_container, &adapter);
-    return content;
   }
+
+  TF_ASSIGN_OR_RETURN(TraceViewOption trace_option,
+                      GetTraceViewOption(options));
+  TF_RETURN_IF_ERROR(ValidateSingleTraceXSpace(session_snapshot));
+  return ConvertXSpaceToStreamingTraceEvents(session_snapshot, trace_option,
+                                             options);
 }
 
 // TODO(b/442320796) - Remove this once ProfileProcessor is the default.
@@ -215,7 +174,8 @@ absl::StatusOr<std::string> ConvertXSpaceToMemoryProfile(
 
   std::string json_output;
   google::protobuf::Arena arena;
-  TF_ASSIGN_OR_RETURN(XSpace* xspace, session_snapshot.GetXSpace(0, &arena));
+  TF_ASSIGN_OR_RETURN(XSpace * xspace, GetSanitizedXSpace(session_snapshot,
+                                                          /*index=*/0, &arena));
   PreprocessSingleHostXSpace(xspace, /*step_grouping=*/true,
                              /*derived_timeline=*/false);
   TF_RETURN_IF_ERROR(ConvertXSpaceToMemoryProfileJson(*xspace, &json_output));
@@ -259,7 +219,8 @@ absl::StatusOr<std::string> PreprocessXSpace(
   }
 
   google::protobuf::Arena arena;
-  TF_ASSIGN_OR_RETURN(XSpace* xspace, session_snapshot.GetXSpace(0, &arena));
+  TF_ASSIGN_OR_RETURN(XSpace * xspace, GetSanitizedXSpace(session_snapshot,
+                                                          /*index=*/0, &arena));
   PreprocessSingleHostXSpace(xspace, /*step_grouping=*/true,
                              /*derived_timeline=*/true);
   return xspace->SerializeAsString();
@@ -267,20 +228,9 @@ absl::StatusOr<std::string> PreprocessXSpace(
 
 absl::StatusOr<std::string> ConvertDcnCollectiveStatsToToolData(
     const SessionSnapshot& session_snapshot, const ToolOptions& options) {
-  // <options> must provide a host_name field.
-  std::optional<std::string> hostname =
-      GetParam<std::string>(options, "host_name");
-  if (!hostname.has_value() || hostname->empty()) {
-    return absl::InvalidArgumentError(
-        "Cannot find host_name from options for megascale_stats tool.");
-  }
-
-  // Load DcnSlackAnalysis for a host.
-  TF_ASSIGN_OR_RETURN(
-      DcnSlackAnalysis dcnSlackAnalysis,
-      GetDcnSlackAnalysisByHostName(session_snapshot, hostname.value()));
-
-  return GenerateMegaScaleJson(dcnSlackAnalysis);
+  xprof::MegascaleStatsProcessor processor(options);
+  TF_RETURN_IF_ERROR(processor.ProcessSession(session_snapshot, options));
+  return processor.GetData();
 }
 
 absl::StatusOr<std::string> ConvertMultiXSpacesToInferenceStats(

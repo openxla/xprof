@@ -2200,6 +2200,35 @@ Timeline::EventCallback RecordFetchWindows(std::vector<TimeRange>& fetches) {
   };
 }
 
+TEST(TimelineTest,
+     MaybeRequestDataSuppressesPostLoadRefetchAtInitialAutoViewport) {
+  ColorPalette palette = ColorPalette::Default();
+  Timeline timeline(palette);
+  timeline.set_data_time_range({0.0, 12000000.0});
+  timeline.set_fetched_data_time_range({0.0, 12000000.0});
+  timeline.InitializeLastFetchRequestRange({0.0, 12000000.0});
+  timeline.SetVisibleRange({0.0, 3000000.0}, /*animate=*/false);
+  timeline.set_initial_auto_visible_range(TimeRange{0.0, 3000000.0});
+  timeline.set_is_compacted(true);
+  timeline.set_window_at_full_resolution(false);
+  timeline.MarkCurrentDataAsFullOverview();
+  timeline.set_is_incremental_loading(false);
+
+  std::vector<TimeRange> fetches;
+  timeline.set_event_callback(RecordFetchWindows(fetches));
+
+  // Unmodified auto-capped initial 3 s viewport must not trigger an unprompted
+  // post-load refetch.
+  timeline.MaybeRequestData();
+  EXPECT_TRUE(fetches.empty());
+
+  // Once the user zooms or pans, the guard clears and normal refetch runs.
+  timeline.SetVisibleRange({500000.0, 1500000.0}, /*animate=*/false);
+  timeline.MaybeRequestData();
+  ASSERT_EQ(fetches.size(), 1u);
+  EXPECT_EQ(fetches.back(), TimeRange(0.0, 3000000.0));
+}
+
 // Zooming into sub-nanosecond events (e.g. LLO instruction traces) must keep
 // refetching. The backend returns a fixed number of resolution bins per fetch,
 // so each >kRefetchZoomRatio zoom-in has to request a window of

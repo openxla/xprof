@@ -67,6 +67,18 @@ constexpr size_t kMaxGlobalCachedEvents = 600000;
 constexpr size_t kTargetGlobalCachedEvents = 350000;
 constexpr size_t kGlobalTailKeepEvents = 512;
 constexpr size_t kMaxIncrementalFlowEvents = 16384;
+// Cap the initial auto-anchored streaming viewport to 3 s while still
+// reserving the full trace span in `data_time_range`, so long traces stream
+// remaining events off-screen without view jumping.
+constexpr Microseconds kMaxInitialIncrementalViewportUs = 3'000'000.0;
+
+TimeRange CapInitialIncrementalViewport(const TimeRange& full_range) {
+  if (full_range.duration() <= kMaxInitialIncrementalViewportUs) {
+    return full_range;
+  }
+  return {full_range.start(),
+          full_range.start() + kMaxInitialIncrementalViewportUs};
+}
 
 // Resets timeline data and range state for an empty trace load while
 // preserving user bookmarks, search results, selected time ranges, and
@@ -76,6 +88,7 @@ void ClearTimelineForEmptyTrace(Timeline& timeline) {
   timeline.ClearObservedTrackLevels();
   timeline.SetTimelineData({});
   timeline.set_fetched_data_time_range(TimeRange::Zero());
+  timeline.set_initial_auto_visible_range(std::nullopt);
   timeline.SetVisibleRange(TimeRange::Zero());
 }
 
@@ -3317,6 +3330,16 @@ void UpdateFlowCategories(const absl::btree_map<int, int>& flow_category_counts,
   }
 }
 
+TimeRange ComputeConstrainedUrlVisibleRange(
+    const Timeline& timeline,
+    const std::pair<Milliseconds, Milliseconds>& visible_range_from_url) {
+  const Microseconds start_us = MillisToMicros(visible_range_from_url.first);
+  const Microseconds end_us = MillisToMicros(visible_range_from_url.second);
+  TimeRange range{std::min(start_us, end_us), std::max(start_us, end_us)};
+  timeline.ConstrainTimeRange(range);
+  return range;
+}
+
 void UpdateTimelineTimeRanges(
     Timeline& timeline, const TimeBounds& bounds, bool has_known_tracks,
     const std::optional<std::pair<Milliseconds, Milliseconds>>&
@@ -3341,15 +3364,9 @@ void UpdateTimelineTimeRanges(
     // TODO: b/460265076 - Change the logic here for visible range after
     // we decided how to handle the visible range in url.
     if (visible_range_from_url.has_value()) {
-      const Microseconds start_us =
-          MillisToMicros(visible_range_from_url->first);
-      const Microseconds end_us =
-          MillisToMicros(visible_range_from_url->second);
-
       if (timeline.visible_range() == TimeRange::Zero()) {
-        TimeRange range{std::min(start_us, end_us), std::max(start_us, end_us)};
-        timeline.ConstrainTimeRange(range);
-        timeline.SetVisibleRange(range);
+        timeline.SetVisibleRange(ComputeConstrainedUrlVisibleRange(
+            timeline, *visible_range_from_url));
       }
     } else if (!skip_default_visible_range &&
                timeline.visible_range() == TimeRange::Zero()) {
@@ -3383,6 +3400,7 @@ struct DataProvider::IncrementalState {
   bool is_finishing = false;
   bool emitted_timeline_data = false;
   bool has_unflushed_updates = false;
+  bool has_deferred_auto_viewport_update = false;
   bool was_compacted = false;
   bool allow_compaction = true;
   TraceInformation trace_info;
@@ -3719,48 +3737,80 @@ struct DataProvider::IncrementalState {
         !is_refetch && !visible_range_from_url.has_value() &&
         has_valid_bounds && full_timespan.has_value() &&
         full_timespan->second > full_timespan->first;
+    const bool manage_initial_auto_viewport =
+        !is_refetch && !visible_range_from_url.has_value() && has_valid_bounds;
 
     UpdateTimelineTimeRanges(
         timeline, effective_bounds, has_known_tracks, visible_range_from_url,
         full_timespan,
-        /*skip_default_visible_range=*/has_valid_full_timespan);
+        /*skip_default_visible_range=*/manage_initial_auto_viewport);
 
     const bool is_auto_viewport_unmodified =
         timeline.visible_range() == last_auto_visible_range &&
         timeline.visible_range_target() == last_auto_visible_range;
-    if (has_valid_full_timespan) {
-      // Lock the initial streaming viewport to full_timespan on Frame 0 so
-      // already-rendered rects do not rescale horizontally on subsequent
-      // flushes as later frames fill in from left to right.
-      const Microseconds full_start_us = MillisToMicros(full_timespan->first);
-      const Microseconds full_end_us = MillisToMicros(full_timespan->second);
-      const TimeRange anchored_range{
-          std::min(full_start_us, effective_bounds.min),
-          std::max(full_end_us, effective_bounds.max)};
-      timeline.set_data_time_range(anchored_range);
+    auto should_rescale_auto_viewport = [&](const TimeRange& target_range) {
+      const Microseconds old_dur = last_auto_visible_range.duration();
+      const Microseconds new_dur = target_range.duration();
+      if (is_finishing) {
+        if (old_dur <= 0.0) return true;
+        // Skip final-frame rescaling when exact observed bounds stay within
+        // 2% of the Frame 0 anchored viewport to avoid end-of-stream jitter.
+        constexpr double kFinishTolerance = 0.02;
+        const Microseconds tolerance = old_dur * kFinishTolerance;
+        return std::abs(target_range.start() -
+                        last_auto_visible_range.start()) >= tolerance ||
+               std::abs(target_range.end() - last_auto_visible_range.end()) >=
+                   tolerance ||
+               std::abs(new_dur - old_dur) >= tolerance;
+      }
+      return old_dur < 1000000.0 || new_dur > old_dur * 1.15;
+    };
+    if (manage_initial_auto_viewport) {
+      // Reserve the full session span in `data_time_range` from Frame 0, while
+      // capping the initial auto-anchored viewport to 3 s so longer traces
+      // stream off-screen without rescaling already-rendered rects.
+      TimeRange full_range{effective_bounds.min, effective_bounds.max};
+      if (has_valid_full_timespan) {
+        const Microseconds full_start_us = MillisToMicros(full_timespan->first);
+        const Microseconds full_end_us = MillisToMicros(full_timespan->second);
+        full_range = {std::min(full_start_us, effective_bounds.min),
+                      std::max(full_end_us, effective_bounds.max)};
+        timeline.set_data_time_range(full_range);
+      }
+      const TimeRange target_visible_range =
+          CapInitialIncrementalViewport(full_range);
+      const bool is_capped =
+          target_visible_range.duration() < full_range.duration();
+      has_deferred_auto_viewport_update = false;
       if (was_visible_zero) {
-        timeline.SetVisibleRange(anchored_range, /*animate=*/false);
+        timeline.SetVisibleRange(target_visible_range, /*animate=*/false);
         last_auto_visible_range = timeline.visible_range();
       } else if (is_auto_viewport_unmodified &&
-                 anchored_range != last_auto_visible_range) {
-        const Microseconds old_dur = last_auto_visible_range.duration();
-        const Microseconds new_dur = anchored_range.duration();
-        if (is_finishing || old_dur < 1000000.0 || new_dur > old_dur * 1.15) {
-          timeline.SetVisibleRange(anchored_range, /*animate=*/false);
+                 target_visible_range != last_auto_visible_range) {
+        if (should_rescale_auto_viewport(target_visible_range)) {
+          timeline.SetVisibleRange(target_visible_range, /*animate=*/false);
           last_auto_visible_range = timeline.visible_range();
+        } else {
+          has_deferred_auto_viewport_update = !is_finishing;
         }
       }
+      if (was_visible_zero || is_auto_viewport_unmodified) {
+        timeline.set_initial_auto_visible_range(
+            is_capped ? std::make_optional(last_auto_visible_range)
+                      : std::nullopt);
+      }
     } else if (has_valid_bounds) {
+      has_deferred_auto_viewport_update = false;
       if (was_visible_zero) {
         last_auto_visible_range = timeline.visible_range();
-      } else if (!visible_range_from_url.has_value() &&
+      } else if (!is_refetch && visible_range_from_url.has_value() &&
                  is_auto_viewport_unmodified) {
-        const TimeRange candidate_range{effective_bounds.min,
-                                        effective_bounds.max};
-        const Microseconds old_dur = last_auto_visible_range.duration();
-        const Microseconds new_dur = candidate_range.duration();
-        if (is_finishing || old_dur < 1000000.0 || new_dur > old_dur * 1.15) {
-          timeline.SetVisibleRange(candidate_range, /*animate=*/false);
+        // Re-apply the URL viewport as data_time_range expands in case an
+        // early frame without an upfront full-session span clamped a deeplink.
+        const TimeRange desired = ComputeConstrainedUrlVisibleRange(
+            timeline, *visible_range_from_url);
+        if (desired != last_auto_visible_range) {
+          timeline.SetVisibleRange(desired, /*animate=*/false);
           last_auto_visible_range = timeline.visible_range();
         }
       }
@@ -3867,6 +3917,7 @@ void DataProvider::BeginIncrementalLoad(Timeline& timeline) {
   incremental_state_->allow_compaction = timeline.incremental_fetch_enabled();
   if (!incremental_state_->is_refetch) {
     timeline.ClearSavedFullOverview();
+    timeline.set_initial_auto_visible_range(std::nullopt);
   }
   incremental_state_->initial_data_time_range = timeline.data_time_range();
   incremental_state_->CopyMetadataFromProvider(*this);
@@ -3889,9 +3940,12 @@ void DataProvider::MarkFinishingIncrementalLoad() {
 }
 
 bool DataProvider::HasPendingRefetchUpdate() const {
-  return incremental_state_ && (incremental_state_->has_unflushed_updates ||
-                                (incremental_state_->is_refetch &&
-                                 !incremental_state_->emitted_timeline_data));
+  return incremental_state_ &&
+         (incremental_state_->has_unflushed_updates ||
+          (incremental_state_->is_finishing &&
+           incremental_state_->has_deferred_auto_viewport_update) ||
+          (incremental_state_->is_refetch &&
+           !incremental_state_->emitted_timeline_data));
 }
 
 bool DataProvider::AppendTraceEventsIncremental(ParsedTraceEvents parsed_events,
@@ -3921,6 +3975,12 @@ bool DataProvider::AppendTraceEventsIncremental(ParsedTraceEvents parsed_events,
     state.has_any_events = true;
     state.has_unflushed_updates = true;
     state.total_ingested_events += batch_events;
+  }
+  if (state.is_finishing && !state.has_unflushed_updates &&
+      state.emitted_timeline_data) {
+    state.UpdateTimeRanges(timeline, state.observed_time_bounds,
+                           HasKnownTracks());
+    return true;
   }
 
   IncrementalState::EventBatch batch =
@@ -3971,6 +4031,7 @@ void DataProvider::FinishIncrementalLoad() { incremental_state_.reset(); }
 void DataProvider::ProcessTraceEvents(const ParsedTraceEvents& parsed_events,
                                       Timeline& timeline) {
   incremental_state_.reset();
+  timeline.set_initial_auto_visible_range(std::nullopt);
   was_compacted_ = false;
   last_load_was_refetch_ = false;
   timeline.set_mpmd_pipeline_view_enabled(parsed_events.mpmd_pipeline_view);

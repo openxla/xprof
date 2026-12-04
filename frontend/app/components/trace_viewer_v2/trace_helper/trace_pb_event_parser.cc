@@ -263,6 +263,7 @@ struct IncrementalParserSession {
   std::optional<absl::flat_hash_set<std::pair<ProcessId, ThreadId>>>
       active_track_filter;
   std::optional<std::pair<Milliseconds, Milliseconds>> full_timespan;
+  bool has_pending_full_timespan_update = false;
   bool is_initial_load = true;
   bool mpmd_pipeline_view = false;
   bool appended_any_batch = false;
@@ -312,6 +313,7 @@ struct IncrementalParserSession {
     filter_range_ps = std::nullopt;
     active_track_filter = std::nullopt;
     full_timespan = std::nullopt;
+    has_pending_full_timespan_update = false;
     is_initial_load = true;
     mpmd_pipeline_view = false;
     appended_any_batch = false;
@@ -848,7 +850,11 @@ bool ActivateNextCompressedFrame(IncrementalParserSession& session,
       const Milliseconds start_ms = response->full_timespan_start_ps() / 1e9;
       const Milliseconds end_ms = response->full_timespan_end_ps() / 1e9;
       if (start_ms <= end_ms) {
-        session.full_timespan = std::make_pair(start_ms, end_ms);
+        const auto new_span = std::make_pair(start_ms, end_ms);
+        if (session.full_timespan != new_span) {
+          session.full_timespan = new_span;
+          session.has_pending_full_timespan_update = true;
+        }
       }
     }
 
@@ -1426,6 +1432,7 @@ bool StepIncrementalTraceEvents(size_t max_events_per_step,
     if (any_processed) {
       batch.mpmd_pipeline_view = session.mpmd_pipeline_view;
       batch.full_timespan = session.full_timespan;
+      session.has_pending_full_timespan_update = false;
       batch.visible_range_from_url = session.visible_range_from_url;
       data_provider.AppendTraceEventsIncremental(
           std::move(batch), timeline, TimelineFlushMode::kDeferFlush);
@@ -1505,6 +1512,7 @@ bool StepIncrementalTraceEvents(size_t max_events_per_step,
          session.pending_compressed_frames.empty());
     batch.mpmd_pipeline_view = session.mpmd_pipeline_view;
     batch.full_timespan = session.full_timespan;
+    session.has_pending_full_timespan_update = false;
     batch.visible_range_from_url = session.visible_range_from_url;
     const bool flushed = data_provider.AppendTraceEventsIncremental(
         std::move(batch), timeline,
@@ -1574,10 +1582,12 @@ bool FinishIncrementalTraceEvents(DataProvider& data_provider,
     return timeline.full_trace_loaded();
   }
   data_provider.MarkFinishingIncrementalLoad();
-  if (!session.appended_any_batch || data_provider.HasPendingRefetchUpdate()) {
+  if (!session.appended_any_batch || data_provider.HasPendingRefetchUpdate() ||
+      session.has_pending_full_timespan_update) {
     ParsedTraceEvents empty_batch;
     empty_batch.mpmd_pipeline_view = session.mpmd_pipeline_view;
     empty_batch.full_timespan = session.full_timespan;
+    session.has_pending_full_timespan_update = false;
     empty_batch.visible_range_from_url = session.visible_range_from_url;
     data_provider.AppendTraceEventsIncremental(std::move(empty_batch), timeline,
                                                TimelineFlushMode::kAutoFlush);

@@ -3083,4 +3083,96 @@ TEST(TracePbEventParserIncrementalTest,
   EXPECT_TRUE(timeline.window_at_full_resolution());
 }
 
+TEST(TracePbEventParserIncrementalTest,
+     FinishAppliesHeaderOnlyFinalFullTimespanUpdate) {
+  IncrementalCacheCleanup cleanup_guard;
+  auto make_frame0 = [](uint64_t hint_end_ps) {
+    xprof::TraceDataResponse frame0;
+    frame0.set_full_timespan_start_ps(0ULL);
+    frame0.set_full_timespan_end_ps(hint_end_ps);
+    frame0.add_interned_strings("");
+    frame0.add_interned_strings("op_0");
+    auto* proc = frame0.mutable_metadata()->add_processes();
+    proc->set_id(1);
+    proc->set_name("device:TPU:0");
+    auto* thread = proc->add_threads();
+    thread->set_id(1);
+    thread->set_name("XLA Ops");
+    auto* series = frame0.add_complete_events();
+    series->mutable_metadata()->set_process_id(1);
+    series->mutable_metadata()->set_thread_id(1);
+    series->add_name_refs(1);
+    series->add_deltas(30'000'000'000ULL);     // 30 ms
+    series->add_durations(65'000'000'000ULL);  // 65 ms -> end 95 ms
+    series->add_event_metadata();
+    return frame0;
+  };
+
+  // Long trace (> 3 s): data_time_range tracks the full 12 s hint and updates
+  // to exact [30 ms, 10 s] on the header-only final frame, while visible_range
+  // stays capped at [0, 3 s] without jumping.
+  {
+    xprof::TraceDataResponse final_header;
+    final_header.set_full_timespan_start_ps(30'000'000'000ULL);
+    final_header.set_full_timespan_end_ps(10'000'000'000'000ULL);
+    const absl::StatusOr<std::string> compressed0 =
+        CompressTraceDataResponse(make_frame0(12'000'000'000'000ULL));
+    const absl::StatusOr<std::string> compressed_final =
+        CompressTraceDataResponse(final_header);
+    ASSERT_TRUE(compressed0.ok());
+    ASSERT_TRUE(compressed_final.ok());
+
+    ColorPalette palette = ColorPalette::Default();
+    Timeline timeline(palette);
+    DataProvider data_provider;
+    BeginIncrementalTraceEvents(std::nullopt, data_provider, timeline);
+    AppendCompressedTraceEventsIncremental(
+        reinterpret_cast<uintptr_t>(compressed0->data()), compressed0->size());
+    while (StepIncrementalTraceEvents(1000, data_provider, timeline,
+                                      /*enforce_time_budget=*/false)) {
+    }
+    EXPECT_EQ(timeline.data_time_range(), TimeRange(0.0, 12'000'000.0));
+    EXPECT_EQ(timeline.visible_range(), TimeRange(0.0, 3'000'000.0));
+
+    AppendCompressedTraceEventsIncremental(
+        reinterpret_cast<uintptr_t>(compressed_final->data()),
+        compressed_final->size());
+    FinishIncrementalTraceEvents(data_provider, timeline);
+    EXPECT_EQ(timeline.data_time_range(), TimeRange(30'000.0, 10'000'000.0));
+    EXPECT_EQ(timeline.visible_range(), TimeRange(0.0, 3'000'000.0));
+  }
+
+  // Short trace (<= 3 s): header-only final frame updates both data_time_range
+  // and visible_range when the difference exceeds the 2% finish tolerance.
+  {
+    xprof::TraceDataResponse final_header;
+    final_header.set_full_timespan_start_ps(30'000'000'000ULL);
+    final_header.set_full_timespan_end_ps(2'000'000'000'000ULL);
+    const absl::StatusOr<std::string> compressed0 =
+        CompressTraceDataResponse(make_frame0(2'500'000'000'000ULL));
+    const absl::StatusOr<std::string> compressed_final =
+        CompressTraceDataResponse(final_header);
+    ASSERT_TRUE(compressed0.ok());
+    ASSERT_TRUE(compressed_final.ok());
+
+    ColorPalette palette = ColorPalette::Default();
+    Timeline timeline(palette);
+    DataProvider data_provider;
+    BeginIncrementalTraceEvents(std::nullopt, data_provider, timeline);
+    AppendCompressedTraceEventsIncremental(
+        reinterpret_cast<uintptr_t>(compressed0->data()), compressed0->size());
+    while (StepIncrementalTraceEvents(1000, data_provider, timeline,
+                                      /*enforce_time_budget=*/false)) {
+    }
+    EXPECT_EQ(timeline.data_time_range(), TimeRange(0.0, 2'500'000.0));
+    EXPECT_EQ(timeline.visible_range(), TimeRange(0.0, 2'500'000.0));
+
+    AppendCompressedTraceEventsIncremental(
+        reinterpret_cast<uintptr_t>(compressed_final->data()),
+        compressed_final->size());
+    FinishIncrementalTraceEvents(data_provider, timeline);
+    EXPECT_EQ(timeline.data_time_range(), TimeRange(30'000.0, 2'000'000.0));
+    EXPECT_EQ(timeline.visible_range(), TimeRange(30'000.0, 2'000'000.0));
+  }
+}
 }  // namespace traceviewer

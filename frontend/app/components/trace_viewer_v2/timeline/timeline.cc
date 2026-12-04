@@ -5116,6 +5116,7 @@ void Timeline::ResetForNewDataset() {
   fetched_data_time_range_ = TimeRange::Zero();
   data_time_range_ = TimeRange::Zero();
   last_fetch_request_range_ = TimeRange::Zero();
+  initial_auto_visible_range_.reset();
   SetVisibleRange(TimeRange::Zero());
 }
 
@@ -10268,6 +10269,16 @@ void Timeline::MaybeRequestData() {
 
   // Hosts whose backend always returns the full dataset opt out entirely.
   if (!incremental_fetch_enabled_) return;
+
+  // Keep the full overview intact while the viewport stays at its auto-capped
+  // initial streaming window so long traces do not trigger an unprompted
+  // refetch immediately after initial load completes.
+  if (initial_auto_visible_range_.has_value()) {
+    if (current_visible == *initial_auto_visible_range_) {
+      return;
+    }
+    initial_auto_visible_range_.reset();
+  }
 
   // We have several ranges of interest for incremental loading:
   //

@@ -10068,6 +10068,214 @@ TEST_F(DataProviderTest,
 }
 
 TEST_F(DataProviderTest,
+       AppendTraceEventsIncrementalCapsInitialViewportToThreeSeconds) {
+  // Long trace (> 3 s): reserve the full session span in data_time_range on
+  // Frame 0 while capping the initial auto-anchored viewport to [start, +3 s]
+  // so remaining events stream off-screen without view jumping.
+  {
+    Timeline tl(palette_);
+    DataProvider dp;
+    dp.BeginIncrementalLoad(tl);
+
+    ParsedTraceEvents b1;
+    b1.full_timespan = std::make_pair(0.0, 13108.5);  // 13.11 s hint
+    b1.flame_events = {
+        CreateProcessEvent(1, "device:TPU:0"),
+        CreateThreadEvent(1, 1, "XLA Ops"),
+        MakeSpan(Phase::kComplete, 1, 1, 1, "op_early", 29400.0, 65000.0),
+    };
+    ASSERT_TRUE(dp.AppendTraceEventsIncremental(std::move(b1), tl));
+    EXPECT_EQ(tl.data_time_range(), TimeRange(0.0, 13108500.0));
+    EXPECT_EQ(tl.visible_range(), TimeRange(0.0, 3000000.0));
+
+    // Events streaming past 3 s keep processing behind the scenes with zero
+    // viewport jump.
+    ParsedTraceEvents b2;
+    b2.full_timespan = std::make_pair(0.0, 13108.5);
+    b2.flame_events = {
+        MakeSpan(Phase::kComplete, 2, 1, 1, "op_late", 9500000.0, 500000.0),
+    };
+    ASSERT_TRUE(dp.AppendTraceEventsIncremental(std::move(b2), tl));
+    EXPECT_EQ(tl.data_time_range(), TimeRange(0.0, 13108500.0));
+    EXPECT_EQ(tl.visible_range(), TimeRange(0.0, 3000000.0));
+
+    // Final exact bounds narrow from 13.11 s to [29.4 ms, 11.94 s]; start
+    // shifts by <2% of 3 s, so data_time_range updates with zero viewport jump.
+    ParsedTraceEvents b3;
+    b3.full_timespan = std::make_pair(29.4, 11936.3);
+    dp.MarkFinishingIncrementalLoad();
+    ASSERT_TRUE(dp.AppendTraceEventsIncremental(std::move(b3), tl));
+    EXPECT_EQ(tl.data_time_range(), TimeRange(29400.0, 11936300.0));
+    EXPECT_EQ(tl.visible_range(), TimeRange(0.0, 3000000.0));
+    dp.FinishIncrementalLoad();
+  }
+
+  // Fallback without upfront full_timespan also caps at 3 s once observed
+  // bounds exceed 3 s.
+  {
+    Timeline tl(palette_);
+    DataProvider dp;
+    dp.BeginIncrementalLoad(tl);
+
+    ParsedTraceEvents b1;
+    b1.flame_events = {
+        CreateProcessEvent(1, "device:TPU:0"),
+        CreateThreadEvent(1, 1, "XLA Ops"),
+        MakeSpan(Phase::kComplete, 1, 1, 1, "op_1", 100000.0, 5000000.0),
+    };
+    ASSERT_TRUE(dp.AppendTraceEventsIncremental(std::move(b1), tl));
+    EXPECT_EQ(tl.data_time_range(), TimeRange(100000.0, 5100000.0));
+    EXPECT_EQ(tl.visible_range(), TimeRange(100000.0, 3100000.0));
+    dp.FinishIncrementalLoad();
+  }
+
+  // Explicit URL view_start/view_end (> 3 s) bypasses the 3 s auto-cap.
+  {
+    Timeline tl(palette_);
+    DataProvider dp;
+    dp.BeginIncrementalLoad(tl);
+
+    ParsedTraceEvents b1;
+    b1.full_timespan = std::make_pair(0.0, 20000.0);
+    b1.visible_range_from_url = std::make_pair(5000.0, 11000.0);
+    b1.flame_events = {
+        CreateProcessEvent(1, "device:TPU:0"),
+        CreateThreadEvent(1, 1, "XLA Ops"),
+        MakeSpan(Phase::kComplete, 1, 1, 1, "op_1", 10000.0, 50000.0),
+    };
+    ASSERT_TRUE(dp.AppendTraceEventsIncremental(std::move(b1), tl));
+    EXPECT_EQ(tl.data_time_range(), TimeRange(0.0, 20000000.0));
+    EXPECT_EQ(tl.visible_range(), TimeRange(5000000.0, 11000000.0));
+    dp.FinishIncrementalLoad();
+  }
+}
+
+TEST_F(DataProviderTest,
+       AppendTraceEventsIncrementalSkipsSmallFinalRescaleWithinTolerance) {
+  // Case 1: Final exact span differs by <2% from the Frame 0 hint -> update
+  // data_time_range but skip rescaling visible_range to avoid end-of-stream
+  // jitter.
+  {
+    Timeline tl(palette_);
+    DataProvider dp;
+    dp.BeginIncrementalLoad(tl);
+    ParsedTraceEvents b1;
+    b1.full_timespan = std::make_pair(0.0, 2000.0);  // 2 s hint (<= 3 s)
+    b1.flame_events = {
+        CreateProcessEvent(1, "device:TPU:0"),
+        CreateThreadEvent(1, 1, "XLA Ops"),
+        MakeSpan(Phase::kComplete, 1, 1, 1, "op_1", 10000.0, 65000.0),
+    };
+    ASSERT_TRUE(dp.AppendTraceEventsIncremental(std::move(b1), tl));
+    ASSERT_EQ(tl.visible_range(), TimeRange(0.0, 2000000.0));
+
+    ParsedTraceEvents b2;
+    b2.full_timespan = std::make_pair(10.0, 1990.0);  // ~1% narrower
+    dp.MarkFinishingIncrementalLoad();
+    ASSERT_TRUE(dp.AppendTraceEventsIncremental(std::move(b2), tl));
+    EXPECT_EQ(tl.data_time_range(), TimeRange(10000.0, 1990000.0));
+    EXPECT_EQ(tl.visible_range(), TimeRange(0.0, 2000000.0));
+    dp.FinishIncrementalLoad();
+  }
+
+  // Case 2: Mid-stream delta (7%, suppressed by 15% hysteresis) is >=2%, so
+  // finishing flags a pending update and snaps visible_range cleanly.
+  {
+    Timeline tl(palette_);
+    DataProvider dp;
+    dp.BeginIncrementalLoad(tl);
+    ParsedTraceEvents b1;
+    b1.full_timespan = std::make_pair(0.0, 2000.0);
+    b1.flame_events = {
+        CreateProcessEvent(1, "device:TPU:0"),
+        CreateThreadEvent(1, 1, "XLA Ops"),
+        MakeSpan(Phase::kComplete, 1, 1, 1, "op_1", 0.0, 500000.0),
+    };
+    ASSERT_TRUE(dp.AppendTraceEventsIncremental(std::move(b1), tl));
+    ASSERT_EQ(tl.visible_range(), TimeRange(0.0, 2000000.0));
+
+    ParsedTraceEvents b2;
+    b2.full_timespan = std::make_pair(0.0, 2140.0);  // +7%
+    b2.flame_events = {
+        MakeSpan(Phase::kComplete, 2, 1, 1, "op_2", 2000000.0, 140000.0),
+    };
+    ASSERT_TRUE(dp.AppendTraceEventsIncremental(std::move(b2), tl));
+    EXPECT_EQ(tl.visible_range(), TimeRange(0.0, 2000000.0));
+    EXPECT_FALSE(dp.HasPendingRefetchUpdate());
+
+    dp.MarkFinishingIncrementalLoad();
+    EXPECT_TRUE(dp.HasPendingRefetchUpdate());
+    ParsedTraceEvents finish_empty;
+    finish_empty.full_timespan = std::make_pair(0.0, 2140.0);
+    ASSERT_TRUE(dp.AppendTraceEventsIncremental(std::move(finish_empty), tl));
+    EXPECT_EQ(tl.visible_range(), TimeRange(0.0, 2140000.0));
+    EXPECT_EQ(tl.data_time_range(), TimeRange(0.0, 2140000.0));
+    dp.FinishIncrementalLoad();
+  }
+}
+
+TEST_F(DataProviderTest,
+       AppendTraceEventsIncrementalReappliesUrlVisibleRangeAsBoundsExpand) {
+  // Partial Frame 0 bounds initially clamp a zoomed-in URL range; later frames
+  // expanding full_timespan restore the exact deeplink unless the user moves
+  // the viewport manually.
+  {
+    Timeline tl(palette_);
+    DataProvider dp;
+    dp.BeginIncrementalLoad(tl);
+    ParsedTraceEvents b1;
+    b1.full_timespan = std::make_pair(0.0, 541.7);
+    b1.visible_range_from_url = std::make_pair(17560.0, 17620.0);
+    b1.flame_events = {
+        CreateProcessEvent(1, "device:TPU:0"),
+        CreateThreadEvent(1, 1, "XLA Ops"),
+        MakeSpan(Phase::kComplete, 1, 1, 1, "op_1", 1000.0, 50000.0),
+    };
+    ASSERT_TRUE(dp.AppendTraceEventsIncremental(std::move(b1), tl));
+    EXPECT_DOUBLE_EQ(tl.visible_range().start(), 481700.0);
+    EXPECT_DOUBLE_EQ(tl.visible_range().end(), 541700.0);
+
+    ParsedTraceEvents b2;
+    b2.full_timespan = std::make_pair(0.0, 31737.0);
+    b2.visible_range_from_url = std::make_pair(17560.0, 17620.0);
+    b2.flame_events = {
+        MakeSpan(Phase::kComplete, 2, 1, 1, "op_2", 17570000.0, 10000.0),
+    };
+    ASSERT_TRUE(dp.AppendTraceEventsIncremental(std::move(b2), tl));
+    EXPECT_EQ(tl.visible_range(), TimeRange(17560000.0, 17620000.0));
+    dp.FinishIncrementalLoad();
+  }
+
+  // Manual user zoom/pan mid-stream prevents overwriting the viewport.
+  {
+    Timeline tl(palette_);
+    DataProvider dp;
+    dp.BeginIncrementalLoad(tl);
+    ParsedTraceEvents b1;
+    b1.full_timespan = std::make_pair(0.0, 541.7);
+    b1.visible_range_from_url = std::make_pair(17560.0, 17620.0);
+    b1.flame_events = {
+        CreateProcessEvent(1, "device:TPU:0"),
+        CreateThreadEvent(1, 1, "XLA Ops"),
+        MakeSpan(Phase::kComplete, 1, 1, 1, "op_1", 1000.0, 50000.0),
+    };
+    ASSERT_TRUE(dp.AppendTraceEventsIncremental(std::move(b1), tl));
+    tl.SetVisibleRange({100000.0, 200000.0}, /*animate=*/false);
+
+    ParsedTraceEvents b2;
+    b2.full_timespan = std::make_pair(0.0, 31737.0);
+    b2.visible_range_from_url = std::make_pair(17560.0, 17620.0);
+    b2.flame_events = {
+        MakeSpan(Phase::kComplete, 2, 1, 1, "op_2", 17570000.0, 10000.0),
+    };
+    dp.MarkFinishingIncrementalLoad();
+    ASSERT_TRUE(dp.AppendTraceEventsIncremental(std::move(b2), tl));
+    EXPECT_EQ(tl.visible_range(), TimeRange(100000.0, 200000.0));
+    dp.FinishIncrementalLoad();
+  }
+}
+
+TEST_F(DataProviderTest,
        AppendTraceEventsIncrementalPreservesInFlightAnimatedZoomOnFinish) {
   // Case 1: with valid full_timespan.
   {

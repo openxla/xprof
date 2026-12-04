@@ -1173,12 +1173,15 @@ class Timeline {
   }
   const TimeRange& data_time_range() const { return data_time_range_; }
 
+  void set_initial_auto_visible_range(std::optional<TimeRange> range) {
+    initial_auto_visible_range_ = range;
+  }
+
   // Releases per-entry columns, sparse maps, CSR buffers, flows, string pools,
   // entry colors, and MIP pyramids before a new FlameChartTimelineData is built
   // or committed, while preserving track group metadata and scroll/selection
   // state across reloads.
   void ReleaseTimelineEntriesPreservingState();
-
   void SetTimelineData(FlameChartTimelineData data);
   void UpdateTimelineData(absl::FunctionRef<FlameChartTimelineData()> builder);
   const FlameChartTimelineData& timeline_data() const { return timeline_data_; }
@@ -2693,6 +2696,10 @@ class Timeline {
   // of the trace is loaded. This is used as the boundaries for constraining
   // panning and zooming.
   TimeRange data_time_range_ = TimeRange::Zero();
+  // Auto-capped initial streaming viewport (at most 3 s of a longer trace).
+  // While unchanged, suppresses unprompted post-load refetches on the overview;
+  // cleared once the viewport moves or a new dataset loads.
+  std::optional<TimeRange> initial_auto_visible_range_;
 
   // The index of the group of the currently selected event (flame or counter),
   // or -1 if no event is selected.

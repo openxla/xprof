@@ -569,6 +569,405 @@ class CheckHostBoundnessToolTest(absltest.TestCase):
     self.assertEqual(m_time, 300.0)
     self.assertEqual(i_time, 500.0)
 
+    # Fusion node with zero-rawTime fused sub-instruction children must count
+    # the fusion parent's own rawTime instead of dropping it.
+    fusion_tree = {
+        "children": [{
+            "name": "fusion.1",
+            "xla": {"category": "loop fusion"},
+            "metrics": {"occurrences": 4, "rawTime": 2500.0},
+            "children": [
+                {
+                    "name": "add.1",
+                    "metrics": {"occurrences": 1, "rawTime": 0.0},
+                },
+                {
+                    "name": "multiply.1",
+                    "metrics": {"occurrences": 1, "rawTime": 0.0},
+                },
+            ],
+        }]
+    }
+    fc_time, fm_time, fi_time = (
+        check_host_boundness_tool._traverse_and_sum_hlo_times(fusion_tree)
+    )
+    self.assertEqual(fc_time, 2500.0)
+    self.assertEqual(fm_time, 0.0)
+    self.assertEqual(fi_time, 0.0)
+
+  def test_traverse_and_sum_hlo_times_grouping_and_malformed_nodes(self):
+    # A grouping node with positive-time children counts only the children.
+    grouping_tree = {
+        "name": "dot.1 and its duplicate(s)",
+        "metrics": {"occurrences": 2, "rawTime": 1500.0},
+        "children": [
+            {"name": "dot.1", "metrics": {"occurrences": 1, "rawTime": 1000.0}},
+            {"name": "dot.2", "metrics": {"occurrences": 1, "rawTime": 500.0}},
+        ],
+    }
+    self.assertEqual(
+        check_host_boundness_tool._traverse_and_sum_hlo_times(grouping_tree),
+        (1500.0, 0.0, 0.0),
+    )
+
+    # Children with positive raw time but zero occurrences mark the parent as
+    # a grouping node, so the parent's raw time is not counted as a leaf.
+    zero_occurrence_children_tree = {
+        "name": "group",
+        "metrics": {"occurrences": 2, "rawTime": 1000.0},
+        "children": [
+            {"name": "op.1", "metrics": {"occurrences": 0, "rawTime": 600.0}},
+            {"name": "op.2", "metrics": {"occurrences": 0, "rawTime": 400.0}},
+        ],
+    }
+    self.assertEqual(
+        check_host_boundness_tool._traverse_and_sum_hlo_times(
+            zero_occurrence_children_tree
+        ),
+        (0.0, 0.0, 0.0),
+    )
+
+    # Null occurrences are treated as zero instead of raising a TypeError.
+    null_occurrences_node = {
+        "name": "fusion.3",
+        "metrics": {"occurrences": None, "rawTime": 100.0},
+    }
+    self.assertEqual(
+        check_host_boundness_tool._traverse_and_sum_hlo_times(
+            null_occurrences_node
+        ),
+        (0.0, 0.0, 0.0),
+    )
+
+    # Snake_case `raw_time` is read like camelCase `rawTime`.
+    snake_case_node = {
+        "name": "copy.1",
+        "metrics": {"occurrences": 1, "raw_time": 700.0},
+    }
+    self.assertEqual(
+        check_host_boundness_tool._traverse_and_sum_hlo_times(snake_case_node),
+        (0.0, 700.0, 0.0),
+    )
+
+  def test_traverse_and_sum_hlo_times_tc_op_with_timed_sparsecore_child(self):
+    tc_with_sc_tree = {
+        "name": "by_category",
+        "metrics": {"occurrences": 1, "rawTime": 1000.0},
+        "children": [{
+            "name": "tc_op.1",
+            "xla": {"category": "convolution"},
+            "metrics": {"occurrences": 1, "rawTime": 1000.0},
+            "children": [{
+                "name": "sc_op.1",
+                "xla": {"category": "gather"},
+                "metrics": {"occurrences": 1, "rawTime": 500.0},
+            }],
+        }],
+    }
+    self.assertEqual(
+        check_host_boundness_tool._traverse_and_sum_hlo_times(tc_with_sc_tree),
+        (1000.0, 0.0, 0.0),
+    )
+
+  def test_traverse_and_sum_hlo_times_duplicate_wrapper_with_xla_recurses(self):
+    dedup_wrapper_tree = {
+        "name": "dot.1 and its duplicate(s)",
+        "xla": {"category": "convolution"},
+        "metrics": {"occurrences": 3, "rawTime": 2000.0},
+        "children": [
+            {
+                "name": "dot.1",
+                "xla": {"category": "convolution"},
+                "metrics": {"occurrences": 1, "rawTime": 1000.0},
+                "children": [{
+                    "name": "sc_offload.1",
+                    "xla": {"category": "gather"},
+                    "metrics": {"occurrences": 1, "rawTime": 400.0},
+                }],
+            },
+            {
+                "name": "dot.2",
+                "xla": {"category": "convolution"},
+                "metrics": {"occurrences": 1, "rawTime": 500.0},
+            },
+        ],
+    }
+    self.assertEqual(
+        check_host_boundness_tool._traverse_and_sum_hlo_times(
+            dedup_wrapper_tree
+        ),
+        (1500.0, 0.0, 0.0),
+    )
+
+  def test_has_idle_op_time_edge_cases(self):
+    self.assertFalse(
+        check_host_boundness_tool._has_idle_op_time({"children": "invalid"})
+    )
+    self.assertFalse(
+        check_host_boundness_tool._has_idle_op_time({
+            "children": [
+                "not-a-dict",
+                {"name": "IDLE", "metrics": None},
+                {"name": "IDLE", "metrics": {"occurrences": 0, "rawTime": 0.0}},
+            ]
+        })
+    )
+    self.assertTrue(
+        check_host_boundness_tool._has_idle_op_time({
+            "children": [{
+                "name": "other",
+                "xla": {"category": "IDLE"},
+                "metrics": {"occurrences": 0, "rawTime": 100.0},
+            }]
+        })
+    )
+    self.assertTrue(
+        check_host_boundness_tool._has_idle_op_time({
+            "children": [{
+                "name": "IDLE",
+                "metrics": {"occurrences": 0, "raw_time": 100.0},
+            }]
+        })
+    )
+
+  def test_gpu_malformed_hlo_profile_is_unknown_not_host_bound(self):
+    overview = [
+        {"p": {"device_duty_cycle_percent": "N/A"}},
+        {"p": {"steptime_ms_average": "100.0"}, "rows": [{}] * 10},
+        {
+            "p": {
+                "device_core_count": "8",
+                "host_count": "1",
+                "device_type": "Nvidia GPU (Hopper)",
+            }
+        },
+    ]
+    hlo_data = {
+        "byCategory": {
+            "children": [{
+                "name": "fusion",
+                "metrics": {"occurrences": "malformed", "rawTime": 1.0e12},
+            }]
+        }
+    }
+    self.mock_client.fetch.side_effect = [
+        ("application/json", json.dumps(overview)),
+        ("application/json", json.dumps(hlo_data)),
+    ]
+
+    result = json.loads(
+        check_host_boundness_tool.check_host_boundness("gpu-session")
+    )
+
+    self.assertEqual(result["status"], "UNKNOWN")
+    self.assertIn("HLO op telemetry is missing", result["reasons"][0])
+    self.assertEqual(self.mock_client.fetch.call_count, 2)
+    self.mock_client.get_hosts.assert_not_called()
+
+  def test_gpu_empty_by_category_is_unknown(self):
+    overview = [
+        {"p": {"device_duty_cycle_percent": "N/A"}},
+        {"p": {"steptime_ms_average": "100.0"}, "rows": [{}] * 10},
+        {
+            "p": {
+                "device_core_count": "8",
+                "host_count": "1",
+                "device_type": "Nvidia GPU (Hopper)",
+            }
+        },
+    ]
+    hlo_data = {
+        "byCategory": {
+            "name": "by_category",
+            "metrics": {"rawTime": 0},
+            "children": [],
+        }
+    }
+    self.mock_client.fetch.side_effect = [
+        ("application/json", json.dumps(overview)),
+        ("application/json", json.dumps(hlo_data)),
+    ]
+
+    result = json.loads(
+        check_host_boundness_tool.check_host_boundness("gpu-empty-hlo")
+    )
+
+    self.assertEqual(result["status"], "UNKNOWN")
+    self.assertIn("HLO op telemetry is missing", result["reasons"][0])
+    self.assertEqual(self.mock_client.fetch.call_count, 2)
+    self.mock_client.get_hosts.assert_not_called()
+
+  def test_gpu_100_percent_idle_by_category_with_idle_child_is_host_bound(self):
+    overview = [
+        {"p": {"device_duty_cycle_percent": "N/A"}},
+        {"p": {"steptime_ms_average": "100.0"}, "rows": [{}] * 10},
+        {
+            "p": {
+                "device_core_count": "8",
+                "host_count": "1",
+                "device_type": "Nvidia GPU (Hopper)",
+            }
+        },
+    ]
+    hlo_data = {
+        "byCategory": {
+            "name": "by_category",
+            "metrics": {"rawTime": 8.0e12},
+            "children": [{
+                "name": "IDLE",
+                "xla": {"category": "IDLE"},
+                "metrics": {"occurrences": 0, "rawTime": 8.0e12},
+            }],
+        }
+    }
+    self.mock_client.get_hosts.return_value = []
+    self.mock_client.fetch.side_effect = [
+        ("application/json", json.dumps(overview)),
+        ("application/json", json.dumps(hlo_data)),
+        ("application/json", b"{}"),
+    ]
+
+    result = json.loads(
+        check_host_boundness_tool.check_host_boundness("gpu-idle-session")
+    )
+
+    self.assertEqual(result["status"], "HOST_BOUND")
+    self.assertEqual(result["metrics"]["idle_time_ratio_percent"], 100.0)
+    self.assertEqual(result["metrics"]["scaled_compute_time_ms"], 0.0)
+    self.assertEqual(result["metrics"]["scaled_hbm_time_ms"], 0.0)
+    self.assertEqual(result["metrics"]["scaled_ici_time_ms"], 0.0)
+
+  def test_gpu_zero_occurrence_non_idle_child_is_unknown(self):
+    overview = [
+        {"p": {"device_duty_cycle_percent": "N/A"}},
+        {"p": {"steptime_ms_average": "100.0"}, "rows": [{}] * 10},
+        {
+            "p": {
+                "device_core_count": "8",
+                "host_count": "1",
+                "device_type": "Nvidia GPU (Hopper)",
+            }
+        },
+    ]
+    hlo_data = {
+        "byCategory": {
+            "name": "by_category",
+            "metrics": {"rawTime": 8.0e12},
+            "children": [{
+                "name": "matmul",
+                "xla": {"category": "convolution"},
+                "metrics": {"occurrences": 0, "rawTime": 8.0e12},
+            }],
+        }
+    }
+    self.mock_client.fetch.side_effect = [
+        ("application/json", json.dumps(overview)),
+        ("application/json", json.dumps(hlo_data)),
+    ]
+
+    result = json.loads(
+        check_host_boundness_tool.check_host_boundness("gpu-malformed-zero-occ")
+    )
+
+    self.assertEqual(result["status"], "UNKNOWN")
+    self.assertIn("HLO op telemetry is missing", result["reasons"][0])
+    self.assertEqual(self.mock_client.fetch.call_count, 2)
+    self.mock_client.get_hosts.assert_not_called()
+
+  def test_tpu_missing_hlo_with_low_duty_cycle_is_unknown(self):
+    low_dc_overview = [
+        {"p": {"device_duty_cycle_percent": "50.0%"}},
+        {"p": {"steptime_ms_average": "100.0"}, "rows": [{}] * 10},
+        {
+            "p": {
+                "device_core_count": "8",
+                "host_count": "1",
+                "device_type": "TPU v5p",
+            }
+        },
+    ]
+    hlo_data = {
+        "byCategory": {
+            "name": "by_category",
+            "metrics": {"rawTime": 0},
+            "children": [],
+        }
+    }
+    self.mock_client.fetch.side_effect = [
+        ("application/json", json.dumps(low_dc_overview)),
+        ("application/json", json.dumps(hlo_data)),
+    ]
+
+    with mock.patch.object(
+        get_utilization_viewer_tool,
+        "get_utilization_viewer",
+        autospec=True,
+        return_value=json.dumps({
+            "idleness_percent": 90.0,
+            "hbm_bandwidth_utilization_percent": 10.0,
+            "ici_read_utilization_percent": 5.0,
+            "ici_write_utilization_percent": 5.0,
+        }),
+    ):
+      result = json.loads(
+          check_host_boundness_tool.check_host_boundness("tpu-low-dc-no-hlo")
+      )
+
+    self.assertEqual(result["status"], "UNKNOWN")
+    self.assertEqual(result["metrics"]["tpu_duty_cycle_percent"], 50.0)
+    self.assertIn("HLO op telemetry is missing", result["reasons"][0])
+    self.assertEqual(self.mock_client.fetch.call_count, 2)
+    self.mock_client.get_hosts.assert_not_called()
+
+  def test_tpu_100_percent_idle_by_category_with_idle_child_is_host_bound(self):
+    overview = [
+        {"p": {"device_duty_cycle_percent": "0.0%"}},
+        {"p": {"steptime_ms_average": "100.0"}, "rows": [{}] * 10},
+        {
+            "p": {
+                "device_core_count": "8",
+                "host_count": "1",
+                "device_type": "TPU v5p",
+            }
+        },
+    ]
+    hlo_data = {
+        "byCategory": {
+            "name": "by_category",
+            "metrics": {"rawTime": 8.0e12},
+            "children": [{
+                "name": "IDLE",
+                "xla": {"category": "IDLE"},
+                "metrics": {"occurrences": 0, "rawTime": 8.0e12},
+            }],
+        }
+    }
+    self.mock_client.get_hosts.return_value = []
+    self.mock_client.fetch.side_effect = [
+        ("application/json", json.dumps(overview)),
+        ("application/json", json.dumps(hlo_data)),
+        ("application/json", b"{}"),
+    ]
+
+    with mock.patch.object(
+        get_utilization_viewer_tool,
+        "get_utilization_viewer",
+        autospec=True,
+        return_value=json.dumps({
+            "idleness_percent": 99.0,
+            "hbm_bandwidth_utilization_percent": 2.0,
+            "ici_read_utilization_percent": 1.0,
+            "ici_write_utilization_percent": 1.0,
+        }),
+    ):
+      result = json.loads(
+          check_host_boundness_tool.check_host_boundness("tpu-idle-session")
+      )
+
+    self.assertEqual(result["status"], "HOST_BOUND")
+    self.assertEqual(result["metrics"]["idle_time_ratio_percent"], 100.0)
+    self.assertEqual(result["metrics"]["equivalent_idle_chips"], 8.0)
+
   def test_dict_overview_format_success(self):
     dict_overview = {
         "performance_summary": {

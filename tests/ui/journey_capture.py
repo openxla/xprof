@@ -22,6 +22,7 @@ normalized before it reaches the engine.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 import dataclasses
 import importlib
 import logging
@@ -132,6 +133,7 @@ class WaypointCapture:
   stabilized: bool = True
   unsettled_reasons: tuple[str, ...] = ()
   mask_boxes: tuple[tuple[int, int, int, int], ...] = ()
+  style_tokens: dict[str, str] = dataclasses.field(default_factory=dict)
 
 
 def _relative_url(url: str) -> str:
@@ -800,12 +802,112 @@ _MASK_BOXES_JS = """(selectors) => {
 }"""
 
 
+_STYLE_TOKEN_PREFIX = "--mat-sys-"
+
+# Reads resolved `--mat-sys-*` CSS custom properties from the document body (or
+# documentElement when body is absent). Discovers property names via CSS Typed
+# OM (computedStyleMap), inline and computed style declarations, and live
+# stylesheets so custom properties are found reliably across Chromium versions,
+# then resolves each via getComputedStyle() so `var(...)` aliases resolve to
+# concrete values while honoring `body` overrides and `initial` resets.
+_STYLE_TOKENS_JS = """() => {
+  const prefix = '--mat-sys-';
+  const names = new Set();
+  const root = document.documentElement;
+  const body = document.body;
+  const targets = [root, body].filter(Boolean);
+
+  const collectFromStyle = (style) => {
+    if (!style) return;
+    for (let i = 0; i < style.length; i++) {
+      const prop = style[i];
+      if (typeof prop === 'string' && prop.startsWith(prefix)) {
+        names.add(prop);
+      }
+    }
+  };
+
+  for (const el of targets) {
+    if (typeof el.computedStyleMap === 'function') {
+      try {
+        for (const [prop] of el.computedStyleMap()) {
+          if (typeof prop === 'string' && prop.startsWith(prefix)) {
+            names.add(prop);
+          }
+        }
+      } catch (e) {}
+    }
+    collectFromStyle(el.style);
+    collectFromStyle(getComputedStyle(el));
+  }
+
+  const visitedSheets = new Set();
+  const walkRules = (rules) => {
+    if (!rules) return;
+    for (const rule of rules) {
+      if (rule.style) collectFromStyle(rule.style);
+      if (rule.cssRules) walkRules(rule.cssRules);
+      if (rule.styleSheet && !visitedSheets.has(rule.styleSheet)) {
+        visitedSheets.add(rule.styleSheet);
+        try {
+          walkRules(rule.styleSheet.cssRules);
+        } catch (e) {}
+      }
+    }
+  };
+
+  const sheets = [
+    ...Array.from(document.styleSheets || []),
+    ...Array.from(document.adoptedStyleSheets || []),
+  ];
+  for (const sheet of sheets) {
+    if (visitedSheets.has(sheet)) continue;
+    visitedSheets.add(sheet);
+    try {
+      walkRules(sheet.cssRules);
+    } catch (e) {}
+  }
+
+  const activeStyle = body
+      ? getComputedStyle(body)
+      : (root ? getComputedStyle(root) : null);
+  const tokens = {};
+  for (const name of Array.from(names).sort()) {
+    const val = activeStyle ? activeStyle.getPropertyValue(name).trim() : '';
+    if (val) {
+      tokens[name] = val;
+    }
+  }
+  return tokens;
+}"""
+
+
+def capture_style_tokens(page: Any) -> dict[str, str]:
+  """Captures resolved `--mat-sys-*` CSS custom properties sorted by key."""
+  try:
+    raw = page.evaluate(_STYLE_TOKENS_JS)
+  except _PlaywrightError as err:
+    logging.debug("Could not capture GM3 style tokens: %r", err)
+    return {}
+  if not isinstance(raw, Mapping):
+    return {}
+  tokens: dict[str, str] = {}
+  for key, value in raw.items():
+    if not isinstance(key, str) or not isinstance(value, str):
+      continue
+    name = key.strip()
+    cleaned = value.strip()
+    if name.startswith(_STYLE_TOKEN_PREFIX) and cleaned:
+      tokens[name] = cleaned
+  return dict(sorted(tokens.items()))
+
+
 def capture_waypoint(
     page: Any,
     recorder: NetworkRecorder,
     name: str,
 ) -> WaypointCapture:
-  """Captures a settled waypoint's visual, DOM, geometry, and network state.
+  """Captures a settled waypoint's visual, DOM, style, and network state.
 
   Args:
     page: Playwright page positioned at the waypoint.
@@ -971,6 +1073,8 @@ def capture_waypoint(
   except _PlaywrightError:
     pass
 
+  style_tokens = capture_style_tokens(page)
+
   png_bytes = page.screenshot(
       full_page=True,
       animations="disabled",
@@ -985,4 +1089,5 @@ def capture_waypoint(
       stabilized=not unsettled,
       unsettled_reasons=tuple(unsettled),
       mask_boxes=mask_boxes,
+      style_tokens=style_tokens,
   )

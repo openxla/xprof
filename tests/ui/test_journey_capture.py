@@ -647,6 +647,11 @@ class JourneyCaptureTest(unittest.TestCase):
                 "<html>settled</html>",
                 "<html>settled</html>",  # dom quiescence
                 [[10, 20, 110, 44], [0, 860, 120, 890]],  # mask_boxes
+                {
+                    "--mat-sys-surface": " #ffffff ",
+                    "--mat-sys-primary": "#0b57d0",
+                    "--mdc-unrelated": "#000000",
+                },  # style_tokens
             ],
             default_result="<html>settled</html>",
         )
@@ -675,6 +680,58 @@ class JourneyCaptureTest(unittest.TestCase):
     self.assertNotIn("mask_color", screenshot_calls[0])
     self.assertTrue(wp.stabilized)
     self.assertEqual(wp.mask_boxes, ((10, 20, 110, 44), (0, 860, 120, 890)))
+    self.assertEqual(
+        wp.style_tokens,
+        {
+            "--mat-sys-primary": "#0b57d0",
+            "--mat-sys-surface": "#ffffff",
+        },
+    )
+    self.assertEqual(
+        list(wp.style_tokens.keys()),
+        ["--mat-sys-primary", "--mat-sys-surface"],
+    )
+
+  def test_waypoint_capture_defaults_style_tokens_to_empty_dict(self):
+    """Verifies WaypointCapture remains backward-compatible without tokens."""
+    wp = journey_capture.WaypointCapture(
+        name="00_overview_page",
+        png_bytes=b"",
+        html="<html/>",
+        requests=[],
+    )
+    self.assertEqual(wp.style_tokens, {})
+
+  def test_capture_style_tokens_filters_sorts_and_handles_edge_cases(self):
+    """Verifies capture_style_tokens filters, trims, sorts, and falls back."""
+    page = _FakePage(
+        evaluate_results=[
+            {
+                " --mat-sys-surface ": "  #fff  ",
+                "--mat-sys-outline": "#747775",
+                "--mat-sys-empty": "   ",
+                "--other-token": "#123456",
+                "--mat-sys-non-str": 42,
+            },
+            "not-a-mapping",
+            journey_capture._PlaywrightError("context destroyed"),
+        ]
+    )
+
+    tokens = journey_capture.capture_style_tokens(page)
+    self.assertEqual(
+        tokens,
+        {
+            "--mat-sys-outline": "#747775",
+            "--mat-sys-surface": "#fff",
+        },
+    )
+    self.assertEqual(
+        list(tokens.keys()),
+        ["--mat-sys-outline", "--mat-sys-surface"],
+    )
+    self.assertEqual(journey_capture.capture_style_tokens(page), {})
+    self.assertEqual(journey_capture.capture_style_tokens(page), {})
 
 
 if __name__ == "__main__":

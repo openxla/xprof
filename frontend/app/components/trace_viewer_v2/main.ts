@@ -430,6 +430,8 @@ declare global {
   stepIncrementalTraceEvents?(maxEventsPerStep: number): boolean;
   finishIncrementalTraceEvents?(): boolean | void;
   cancelIncrementalTraceEvents?(): void;
+  failIncrementalTraceEvents?(): void;
+  resetIncrementalTraceEvents?(): void;
   restoreFullTraceOverviewIfAvailable?(): boolean;
   /**
    * Passes Perfetto trace events from a memory buffer in the WASM heap.
@@ -1306,9 +1308,13 @@ function propagateBrowserTraceOptions(urlObj: URL): void {
   }
 }
 
-// Fetches JSON data from the given URL. The `response.json()` method returns
-// `any`, so this function returns `unknown`. Validation of the data structure
-// (e.g., using `isTraceData`) is expected to be done by the caller.
+/**
+ * Fetches JSON data from the given URL. The `response.json()` method returns
+ * `any`, so this function returns `unknown`. Validation of the data structure
+ * (e.g., using `isTraceData`) is expected to be done by the caller. When no
+ * custom `fetchData` is provided, forwards `abortSignal` to `fetch` so session
+ * switches or cancellations immediately abort an in-flight download.
+ */
 async function loadJsonDataInternal(
   url: string,
   fetchData?: TraceDataFetcher,
@@ -1369,6 +1375,30 @@ function isFetchDataEvent(
   );
 }
 
+function hasValidFetchRange(detail: FetchDataEventDetail): boolean {
+  return (
+    Number.isFinite(detail.start_time_ms) &&
+    Number.isFinite(detail.end_time_ms) &&
+    detail.end_time_ms > detail.start_time_ms
+  );
+}
+
+type RefetchSettlementMode = 'cancel' | 'fail';
+
+function settleRefetchSession(
+  traceviewerModule: TraceViewerV2Module,
+  mode: RefetchSettlementMode,
+): void {
+  if (
+    mode === 'fail' &&
+    typeof traceviewerModule.failIncrementalTraceEvents === 'function'
+  ) {
+    traceviewerModule.failIncrementalTraceEvents();
+  } else {
+    traceviewerModule.cancelIncrementalTraceEvents?.();
+  }
+}
+
 const INCREMENTAL_EVENTS_PER_STEP = 131072;
 
 // Minimum byte size for a compressed frame to carry track events; smaller frames
@@ -1416,6 +1446,7 @@ async function fetchAndProcessCompressedTraceDataIncremental({
   urlObj,
   traceviewerModule,
   isAbortRequested,
+  isSuperseded = () => false,
   abortSignal,
   timeRange,
   isRefetch = false,
@@ -1426,6 +1457,7 @@ async function fetchAndProcessCompressedTraceDataIncremental({
   urlObj: URL;
   traceviewerModule: IncrementalTraceViewerModule;
   isAbortRequested: () => boolean;
+  isSuperseded?: () => boolean;
   abortSignal?: AbortSignal;
   timeRange?: [number, number];
   isRefetch?: boolean;
@@ -1450,15 +1482,16 @@ async function fetchAndProcessCompressedTraceDataIncremental({
   const isAborted = () =>
     isAbortRequested() || localAbortController.signal.aborted;
 
-  const cancelIncrementalIfCurrent = () => {
+  const settleIncrementalIfCurrent = (mode: RefetchSettlementMode) => {
     if (
       !settledIncrementalSession &&
       traceviewerModule === activeWasmModule &&
       sessionId === activeWasmIncrementalSessionId &&
+      !isSuperseded() &&
       (startedIncrementalSession || isRefetch)
     ) {
       settledIncrementalSession = true;
-      traceviewerModule.cancelIncrementalTraceEvents?.();
+      settleRefetchSession(traceviewerModule, mode);
     }
   };
 
@@ -1486,10 +1519,7 @@ async function fetchAndProcessCompressedTraceDataIncremental({
       effectiveTimeRange.length === 2
     ) {
       const requestedDurationMs = effectiveTimeRange[1] - effectiveTimeRange[0];
-      const minWindowMs =
-        requestedDurationMs > 0
-          ? Math.min(100, requestedDurationMs * (ZOOM_RATIO - 1))
-          : 0;
+      const minWindowMs = Math.min(100, requestedDurationMs * (ZOOM_RATIO - 1));
       if (requestedDurationMs < minWindowMs) {
         const mid = 0.5 * (effectiveTimeRange[0] + effectiveTimeRange[1]);
         const halfWindow = 0.5 * minWindowMs;
@@ -1509,21 +1539,7 @@ async function fetchAndProcessCompressedTraceDataIncremental({
     if (isRefetch) {
       await yieldBetweenSlices();
       if (isAborted()) {
-        cancelIncrementalIfCurrent();
-        return false;
-      }
-    }
-
-    if (
-      isRefetch &&
-      effectiveTimeRange === undefined &&
-      typeof traceviewerModule.restoreFullTraceOverviewIfAvailable ===
-        'function'
-    ) {
-      performance.mark('traceProcessStart');
-      sessionId = ++activeWasmIncrementalSessionId;
-      if (traceviewerModule.restoreFullTraceOverviewIfAvailable()) {
-        settledIncrementalSession = true;
+        settleIncrementalIfCurrent('cancel');
         return false;
       }
     }
@@ -1542,11 +1558,11 @@ async function fetchAndProcessCompressedTraceDataIncremental({
         await yieldToBrowserForNextSlice();
       }
       if (isAborted()) {
-        cancelIncrementalIfCurrent();
+        settleIncrementalIfCurrent('cancel');
         return false;
       }
-      settledIncrementalSession = true;
       const fullLoaded = traceviewerModule.finishIncrementalTraceEvents();
+      settledIncrementalSession = true;
       return typeof fullLoaded === 'boolean' ? fullLoaded : false;
     }
 
@@ -1600,7 +1616,7 @@ async function fetchAndProcessCompressedTraceDataIncremental({
           isAborted,
         )
       ) {
-        cancelIncrementalIfCurrent();
+        settleIncrementalIfCurrent('cancel');
         return false;
       }
       streamPromise = streamCompressedTraceFrames({
@@ -1661,7 +1677,7 @@ async function fetchAndProcessCompressedTraceDataIncremental({
       throw initialStreamErr;
     }
     if (isAborted()) {
-      cancelIncrementalIfCurrent();
+      settleIncrementalIfCurrent('cancel');
       return false;
     }
 
@@ -1673,7 +1689,7 @@ async function fetchAndProcessCompressedTraceDataIncremental({
     }
 
     if (isAborted()) {
-      cancelIncrementalIfCurrent();
+      settleIncrementalIfCurrent('cancel');
       return false;
     }
 
@@ -1800,11 +1816,11 @@ async function fetchAndProcessCompressedTraceDataIncremental({
       }
     }
     if (isAborted()) {
-      cancelIncrementalIfCurrent();
+      settleIncrementalIfCurrent('cancel');
       return false;
     }
-    settledIncrementalSession = true;
     const fullLoaded = traceviewerModule.finishIncrementalTraceEvents();
+    settledIncrementalSession = true;
     if (
       !isRefetch &&
       typeof traceviewerModule.hasCachedTraceEventsIncremental === 'function' &&
@@ -1815,8 +1831,10 @@ async function fetchAndProcessCompressedTraceDataIncremental({
     }
     return typeof fullLoaded === 'boolean' ? fullLoaded : !isRefetch;
   } catch (e) {
+    const mode: RefetchSettlementMode =
+      !isRefetch || isAborted() || isAbortError(e) ? 'cancel' : 'fail';
     localAbortController.abort();
-    cancelIncrementalIfCurrent();
+    settleIncrementalIfCurrent(mode);
     throw e;
   } finally {
     if (abortSignal) {
@@ -1848,6 +1866,7 @@ async function fetchAndProcessTraceData({
   urlObj,
   traceviewerModule,
   isAbortRequested,
+  isSuperseded = () => false,
   abortSignal,
   timeRange,
   isRefetch = false,
@@ -1861,6 +1880,7 @@ async function fetchAndProcessTraceData({
   urlObj: URL;
   traceviewerModule: TraceViewerV2Module;
   isAbortRequested: () => boolean;
+  isSuperseded?: () => boolean;
   abortSignal?: AbortSignal;
   timeRange?: [number, number];
   isRefetch?: boolean;
@@ -1900,6 +1920,20 @@ async function fetchAndProcessTraceData({
     updateUrlWithResolution(urlObj, traceviewerModule.canvas);
   }
 
+  let incrementalPipelineUsed = false;
+  const settleNonIncrementalRefetchIfCurrent = (
+    mode: RefetchSettlementMode,
+    superseded = isSuperseded(),
+  ) => {
+    if (
+      isRefetch &&
+      !incrementalPipelineUsed &&
+      !superseded &&
+      traceviewerModule === activeWasmModule
+    ) {
+      settleRefetchSession(traceviewerModule, mode);
+    }
+  };
   try {
     if (
       urlObj.pathname.endsWith('.pb') ||
@@ -1925,10 +1959,12 @@ async function fetchAndProcessTraceData({
         }
       }
       if (useIncrementalPipeline) {
+        incrementalPipelineUsed = true;
         const fullLoaded = await fetchAndProcessCompressedTraceDataIncremental({
           urlObj,
           traceviewerModule,
           isAbortRequested,
+          isSuperseded,
           abortSignal,
           timeRange,
           isRefetch,
@@ -2007,6 +2043,7 @@ async function fetchAndProcessTraceData({
 
       if (!isTraceData(jsonData)) {
         console.error('File does not contain valid trace events.');
+        settleNonIncrementalRefetchIfCurrent('fail');
         dispatchTerminalStatus(TraceViewerV2LoadingStatus.IDLE, {
           preserveDataUrl: true,
         });
@@ -2057,7 +2094,11 @@ async function fetchAndProcessTraceData({
     });
     return true;
   } catch (e) {
-    if (isAbortRequested()) {
+    const superseded = isSuperseded();
+    const mode: RefetchSettlementMode =
+      isAbortRequested() || isAbortError(e) ? 'cancel' : 'fail';
+    settleNonIncrementalRefetchIfCurrent(mode, superseded);
+    if (isAbortRequested() || superseded) {
       return false;
     }
     if (isAbortError(e)) {
@@ -2117,13 +2158,16 @@ async function handleFetchDataEvent({
     String(detail.end_time_ms),
   );
 
+  const isSuperseded = () =>
+    initialDataUrl !== getCurrentDataUrl() || isRefetchSuperseded();
   await fetchAndProcessTraceData({
     urlObj,
     traceviewerModule,
     isAbortRequested: () =>
-      initialDataUrl !== getCurrentDataUrl() ||
-      traceviewerModule !== activeWasmModule ||
-      isRefetchSuperseded(),
+      abortSignal.aborted ||
+      isSuperseded() ||
+      traceviewerModule !== activeWasmModule,
+    isSuperseded,
     abortSignal,
     timeRange: [detail.start_time_ms, detail.end_time_ms],
     isRefetch: true,
@@ -2214,7 +2258,7 @@ export async function traceViewerV2Main(
   }
 
   // Advances `activeWasmIncrementalSessionId` to disable any superseded async
-  // loop's delayed `cancelIncrementalIfCurrent()`, so active WASM incremental
+  // loop's delayed `settleIncrementalIfCurrent()`, so active WASM incremental
   // buffers must be cancelled synchronously when
   // `hadActiveRequest || forceCancelIncremental`. Synchronous `AbortSignal`
   // listeners run during `.abort()` and may shut down, replace, or start a new
@@ -2237,6 +2281,7 @@ export async function traceViewerV2Main(
     activeRefetchAbortController = null;
     activeSearchAbortController = null;
     const clearLoadId = ++activeLoadId;
+    ++activeRefetchId;
     ++activeWasmIncrementalSessionId;
     currentDataUrl = null;
     currentLoadingPromise = null;
@@ -2262,6 +2307,7 @@ export async function traceViewerV2Main(
       }
       const uploadLoadId = ++activeLoadId;
       if (hasLoadedDataset) {
+        traceviewerModule.resetIncrementalTraceEvents?.();
         traceviewerModule.ResetDataset?.();
         hasLoadedDataset = false;
       }
@@ -2300,18 +2346,18 @@ export async function traceViewerV2Main(
   // it's tied to the canvas element.
 
   // Add a method to the module to load data from a URL
-  traceviewerModule.loadTraceData = async (
+  traceviewerModule.loadTraceData = (
     url: string,
     loadOptions?: LoadTraceDataOptions,
-  ) => {
+  ): Promise<void> => {
     if (traceviewerModule !== activeWasmModule) {
-      return;
+      return Promise.resolve();
     }
     if (url === currentDataUrl && currentLoadingPromise) {
       return currentLoadingPromise;
     }
     if (!cancelAndClearLoaderState().isActive) {
-      return;
+      return Promise.resolve();
     }
     const loadId = ++activeLoadId;
     const loadAbortController = new AbortController();
@@ -2321,12 +2367,15 @@ export async function traceViewerV2Main(
       loadOptions?.createStreamWorker ?? options?.createStreamWorker;
     currentStreamWorkerFactory = streamWorkerFactory;
     if (hasLoadedDataset) {
+      traceviewerModule.resetIncrementalTraceEvents?.();
       traceviewerModule.ResetDataset?.();
     }
     hasLoadedDataset = true;
 
     let settled = false;
     let completed = false;
+    const isLoadSuperseded = () =>
+      loadId !== activeLoadId || url !== currentDataUrl;
     const settleActiveLoad = ({
       preserveDataUrl,
     }: {
@@ -2407,8 +2456,9 @@ export async function traceViewerV2Main(
           traceviewerModule,
           isAbortRequested: () =>
             loadAbortController.signal.aborted ||
-            loadId !== activeLoadId ||
+            isLoadSuperseded() ||
             traceviewerModule !== activeWasmModule,
+          isSuperseded: isLoadSuperseded,
           abortSignal: loadAbortController.signal,
           timeRange: timeRangeFromUrl,
           fastMode,
@@ -2515,6 +2565,7 @@ export async function traceViewerV2Main(
       return;
     }
     hasLoadedDataset = false;
+    traceviewerModule.resetIncrementalTraceEvents?.();
     traceviewerModule.ResetDataset?.();
     dispatchLoadingStatus(TraceViewerV2LoadingStatus.IDLE);
   };
@@ -2541,6 +2592,7 @@ export async function traceViewerV2Main(
   registerWindowListener(FETCH_DATA_EVENT_NAME, (event: Event) => {
     if (
       !isFetchDataEvent(event) ||
+      !hasValidFetchRange(event.detail) ||
       fullTraceLoaded ||
       activeLoadAbortController !== null
     ) {
@@ -2575,7 +2627,7 @@ export async function traceViewerV2Main(
       event,
       getCurrentDataUrl: () => currentDataUrl,
       traceviewerModule,
-      isRefetchSuperseded: () => refetchAbortController.signal.aborted,
+      isRefetchSuperseded: () => refetchId !== activeRefetchId,
       abortSignal: refetchAbortController.signal,
       createStreamWorker: currentStreamWorkerFactory,
       clearActiveRefetch,

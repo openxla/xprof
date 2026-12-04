@@ -162,6 +162,8 @@ elif duty_cycle > 50.0 and (not hlo_data_available or not is_pure_idle_high):
     status = "UNKNOWN"  # High duty cycle reported, but missing HLO telemetry
   else:
     status = "NOT_HOST_BOUND"
+elif not hlo_data_available:
+  status = "UNKNOWN"  # Missing HLO telemetry
 else:
   status = "NOT_HOST_BOUND"
 ```

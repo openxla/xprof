@@ -9,51 +9,18 @@ import time
 import types
 from typing import Any, Callable, TypedDict
 
+from xprof.cli.internal import hlo_graph_db
 from xprof.cli.internal.oss import hlo_tools
 from xprof.cli.tools import (
     get_top_hlo_ops_tool,
 )
 
-_PRIMITIVE_TYPE_NAMES = {
-    0: "PRIMITIVE_TYPE_INVALID",
-    1: "PRED",
-    30: "S1",
-    26: "S2",
-    21: "S4",
-    2: "S8",
-    3: "S16",
-    4: "S32",
-    5: "S64",
-    31: "U1",
-    27: "U2",
-    22: "U4",
-    6: "U8",
-    7: "U16",
-    8: "U32",
-    9: "U64",
-    10: "F16",
-    11: "F32",
-    16: "BF16",
-    12: "F64",
-    19: "F8E5M2",
-    28: "F8E4M3",
-    20: "F8E4M3FN",
-    23: "F8E4M3B11FNUZ",
-    29: "F8E3M4",
-    24: "F8E5M2FNUZ",
-    25: "F8E4M3FNUZ",
-    32: "F4E2M1FN",
-    33: "F8E8M0FNU",
-    35: "F6E3M2FN",
-    36: "F6E2M3FN",
-    15: "C64",
-    18: "C128",
-    13: "TUPLE",
-    14: "OPAQUE_TYPE",
-    17: "TOKEN",
-    34: "BUFFER",
-}
-_PRIMITIVE_TYPE_VALUES = {v: k for k, v in _PRIMITIVE_TYPE_NAMES.items()}
+_PRIMITIVE_TYPE_VALUES: types.MappingProxyType[str, int] = (
+    types.MappingProxyType({
+        name.upper(): enum_val
+        for enum_val, name in hlo_graph_db.PRIMITIVE_TYPE_NAMES.items()
+    })
+)
 
 
 class UpstreamProducer(TypedDict):
@@ -129,14 +96,19 @@ def format_shape(shape_proto: Any) -> str:
   if not shape_proto:
     return "unknown"
 
+  if shape_proto.element_type == hlo_graph_db.PRIMITIVE_TYPE_BUFFER:
+    buffer_shapes = getattr(shape_proto, "tuple_shapes", None) or ()
+    parts = [format_shape(s) for s in buffer_shapes]
+    return f"b({', '.join(parts)})"
+
   if shape_proto.tuple_shapes:
     parts = [format_shape(s) for s in shape_proto.tuple_shapes]
     return f"({', '.join(parts)})"
 
   try:
-    element_type_str = _PRIMITIVE_TYPE_NAMES.get(
+    element_type_str = hlo_graph_db.PRIMITIVE_TYPE_NAMES.get(
         shape_proto.element_type, str(shape_proto.element_type)
-    ).lower()
+    )
   except Exception:  # pylint: disable=broad-exception-caught
     element_type_str = str(shape_proto.element_type)
 
@@ -177,6 +149,7 @@ _PRIMITIVE_TYPE_SPECS = (
     ("F8E4M3FNUZ", 8),
     ("F8E3M4", 8),
     ("F8E8M0FNU", 8),
+    ("F8E5M3FNU", 8),
     ("S4", 4),
     ("U4", 4),
     ("F4E2M1FN", 4),
@@ -334,7 +307,9 @@ def get_tpu_lane_size(
     bit_width = 4096 // LANE_SIZE_BY_PRIMITIVE_TYPE[element_type]
   else:
     try:
-      name = _PRIMITIVE_TYPE_NAMES.get(element_type, str(element_type))
+      name = hlo_graph_db.PRIMITIVE_TYPE_NAMES.get(
+          element_type, str(element_type)
+      )
       bit_width = _parse_bit_width_from_name(name)
     except Exception:  # pylint: disable=broad-exception-caught
       pass

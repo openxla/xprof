@@ -31,13 +31,28 @@ confirmed the trace carries LLO data.
     ```
 
 2.  Pick a module with `--hlo_op=<substring>`. It matches the HLO instruction
-    name or the kernel name; the first match wins. Without `--hlo_op` the first
-    module is used.
+    name or the kernel name, and the report covers the first module that
+    matches. Without `--hlo_op`, every module matches.
 
     ```bash
     xprof get_llo_static_analysis <trace_or_dir> --mode=bundle_util \
         --hlo_op=custom-call.3
     ```
+
+    When more than one module matches, `data` also has `matched_module_count`,
+    `selected_module_key` (`<hlo_module_id>:<hlo_instruction_name>`) and
+    `module_selection_hint`. `hlo_instruction_name` in `data` names the module
+    that the report covers. Every mode except `list_ops` returns it, also when
+    only one module matches. A substring can match other kernels
+    (`custom-call.1` also matches `custom-call.12`), so check
+    `hlo_instruction_name` before you attribute the numbers.
+
+    To get another module, rerun with a more specific `--hlo_op`. Sometimes no
+    part of the HLO name can select the module, for example when
+    `custom-call.12` comes before `custom-call.1`. Then try a part of the
+    module's `kernel_name` (from `get_llo_analysis`), because `--hlo_op` also
+    matches kernel names. If no value selects the module, name the module that
+    the report covers, and say that the filter cannot select the other one.
 
 3.  Read `data` from the JSON payload. `get_llo_dump_analysis` is an alias that
     takes the same arguments.
@@ -59,6 +74,14 @@ confirmed the trace carries LLO data.
 `bdi_stalls` reports the compiler's raw single-letter interlock codes
 (`O`, `R`, `A`, `H`, `F`, `B`) as they appear in the schedule; do not invent
 descriptions for them.
+
+In `region_tree`, a loop or predicated region node spans its present
+subregions, from the lowest `start_bundleno` to the highest `limit_bundleno`.
+A node with no subregion has `start_bundleno` and `limit_bundleno` of -1.
+
+In `bundle_util`, `util_pct` counts only units that have slots in the bundle
+(a nonzero `<unit>_avail`). A unit with no slots adds neither its used nor its
+available count, so `util_pct` never exceeds 100.
 
 ## Status values
 

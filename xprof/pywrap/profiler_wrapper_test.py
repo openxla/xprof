@@ -442,6 +442,59 @@ class ProfilerSessionTest(parameterized.TestCase):
     self.assertTrue(success)
     self.assertNotEmpty(data)
 
+  @parameterized.named_parameters(
+      ("xplane_pb", "xplane.pb"),
+      ("dot_xplane_pb", ".xplane.pb"),
+  )
+  def test_megascale_stats_default_host_sentinel_on_hostless_xplane(
+      self, filename
+  ):
+    session_dir = self.create_tempdir().full_path
+    xspace = xplane_pb2.XSpace()
+    plane = xspace.planes.add(name="/host:CPU")
+    plane.event_metadata[1].name = "MegaScale:test"
+    path = os.path.join(session_dir, filename)
+    with open(path, "wb") as f:
+      f.write(xspace.SerializeToString())
+
+    perfetto_data, perfetto_ok = profiler_wrapper_plugin.xspace_to_tools_data(
+        xspace_paths=[path],
+        tool_name="megascale_stats",
+        options={"host_name": "default", "perfetto": True},
+    )
+    self.assertTrue(perfetto_ok, msg=perfetto_data)
+    self.assertNotEmpty(perfetto_data)
+
+    json_data, json_ok = profiler_wrapper_plugin.xspace_to_tools_data(
+        xspace_paths=[path],
+        tool_name="megascale_stats",
+        options={"host_name": "default"},
+    )
+    self.assertTrue(json_ok, msg=json_data)
+    self.assertNotEmpty(json_data)
+
+  def test_megascale_stats_prefers_literal_default_host(self):
+    session_dir = self.create_tempdir().full_path
+    hostless_path = os.path.join(session_dir, ".xplane.pb")
+    with open(hostless_path, "wb") as f:
+      f.write(b"\xff\xff\xff\xff")
+    alpha_path = os.path.join(session_dir, "alpha.xplane.pb")
+    with open(alpha_path, "wb") as f:
+      f.write(b"\xff\xff\xff\xff")
+    default_path = os.path.join(session_dir, "default.xplane.pb")
+    xspace = xplane_pb2.XSpace()
+    xspace.planes.add(name="/host:CPU")
+    with open(default_path, "wb") as f:
+      f.write(xspace.SerializeToString())
+
+    perfetto_data, perfetto_ok = profiler_wrapper_plugin.xspace_to_tools_data(
+        xspace_paths=[hostless_path, alpha_path, default_path],
+        tool_name="megascale_stats",
+        options={"host_name": "default", "perfetto": True},
+    )
+    self.assertTrue(perfetto_ok, msg=perfetto_data)
+    self.assertNotEmpty(perfetto_data)
+
   def test_get_dlopen_mode_excludes_rtld_deepbind(self):
     with (
         mock.patch.dict(os.environ, {}, clear=True),

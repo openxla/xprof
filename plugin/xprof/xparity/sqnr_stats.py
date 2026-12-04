@@ -163,6 +163,14 @@ class ArrayOps(Protocol):
     """Returns the arrays stacked on a new axis."""
     ...
 
+  def concatenate(self, xs: Sequence[Any], axis: int) -> Any:
+    """Returns the arrays joined along an existing axis."""
+    ...
+
+  def swapaxes(self, x: Any, axis1: int, axis2: int) -> Any:
+    """Returns x with two axes swapped."""
+    ...
+
   def abs_bits(self, x: Any) -> Any:
     """Returns the bits of |x| as a non-negative integer array.
 
@@ -378,6 +386,12 @@ class NumpyOps:
 
   def stack(self, xs: Sequence[Any], axis: int) -> Any:
     return np.stack(xs, axis=axis)
+
+  def concatenate(self, xs: Sequence[Any], axis: int) -> Any:
+    return np.concatenate(xs, axis=axis)
+
+  def swapaxes(self, x: Any, axis1: int, axis2: int) -> Any:
+    return np.swapaxes(x, axis1, axis2)
 
   def abs_bits(self, x: Any) -> Any:
     x = np.asarray(x)
@@ -1390,6 +1404,658 @@ def oracle_sums_partials(
   )
 
 
+# --- Window correlation of the derived checks --------------------------------
+#
+# `dc_window_corr_kernel` gives the window sums of the AC-correlation check of
+# `sqnr._dc_tile_corr` for one row tile. Its shapes depend on the tile layout
+# (rows, length, plane), so the layout is a static argument of the kernel.
+# The tile is read in the same layout as `sqnr._dc_tile`: (rows, length,
+# components), with the rows of the (plane, length) planes of the tile one
+# after the other.
+
+# ArrayOps methods that the window kernel needs beyond the other kernels. A
+# backend without them takes the host path (`DeviceRunner.supports`).
+DC_WINDOW_CORR_OPS = ("concatenate", "swapaxes")
+# Exponent of the elements that `sqnr._dc_var` gives no binade: far below
+# every float exponent, and 4 times it still fits in int32.
+_DC_LOW_EXPONENT = -(1 << 20)
+# The window kernel needs each nonzero |x| of a tile at or above
+# 2**(k - _DC_UNIT_RANGE), with k the frexp exponent of the largest one. The
+# differences of the scaled values are then normal float32 numbers. A tile
+# outside this range goes to the host.
+_DC_UNIT_RANGE = 100
+# Rows per transform of the two flat outputs of `dc_window_corr_kernel`, each
+# row of shape (windows, components). See `_dc_window_sums` for the order.
+# One output per dtype keeps the kernel at two device buffers per tile: many
+# small buffers make the dispatch, the fetch and the free of each tile slow.
+_DC_FLOAT_SUMS = 32
+_DC_INT_SUMS = 8
+# The relative rounding bound of the float32 terms of the residual sum of
+# `dc_window_corr_partials`: 2 eps of float32. The terms have one rounding
+# per product and compensated sums, so their error is below eps32 times their
+# size.
+_DC_RSS_ROUND_EPS = 2.0 * float(np.finfo(np.float32).eps)
+# The float32 error e = c - y of the kernel drops a rounding remainder when c
+# and y are far apart (for example an offset). A tile whose remainder energy
+# is above this value squared times the error sum that the window SNR uses
+# (rss where the error-sum form applies, else sum(de**2)) goes to the host,
+# which computes e in float64. By the Sterbenz lemma the remainder is 0 when
+# c / y is in [1/2, 2].
+_DC_LOST_ERROR_EPS = float(np.finfo(np.float32).eps)
+# The diff and plaquette transforms take float32 differences of e, which round
+# even when e is exact, and can then drop the AC error (for example an
+# alternating column offset). A tile goes to the host when the remainder
+# energy of these differences is above _DC_DIFF_LOST_TOL times the error sum
+# that the window SNR uses, plus _DC_DIFF_ROUND_FLOOR * eps32**2 times the
+# centered sum of e**2. Honest rounding gives a remainder energy of about
+# eps32**2 / 6 times that sum, far below the floor, and a value inside the
+# bound changes the error sum by less than about 2**-9 of its size or of the
+# float32 rounding of e.
+_DC_DIFF_LOST_TOL = 2.0**-20
+_DC_DIFF_ROUND_FLOOR = 256.0
+
+
+class DcWindowSums(NamedTuple):
+  """The window sums of one correlation transform of a tile.
+
+  The sums are float64, in the prescaled units of `sqnr` (2**-shift), with one
+  row per window and one column per component. dy, dc and de are the values
+  of the transformed reference, candidate and error e = c - y, centered on
+  the window.
+
+  Attributes:
+    kind: "centered", "diff" or "plaquette".
+    terms: The count of elements that enter one transformed value (1, 2 or 4).
+    cnt: Sample count of each window, shape (windows,).
+    syy: sum(dy**2).
+    scc: sum(dc**2).
+    syc: sum(dy dc).
+    see: sum(de**2).
+    sey: sum(de dy). The gain sum(de (dc + dy)) = scc - syy is 2 sey + see,
+      without the cancellation of scc - syy.
+    srr: The residual sum of squares of de regressed on dy, see - sey**2 / syy,
+      without the cancellation of that difference. It is 1 - r**2 times syy (1 +
+      b) when the error is mostly a gain.
+    q: Window sum of the rounding variance u**2 / 12 of `sqnr._dc_var`
+      (uncapped), summed over the elements that enter each transformed value.
+    y2: The same sum for y**2.
+  """
+
+  kind: str
+  terms: int
+  cnt: np.ndarray
+  syy: np.ndarray
+  scc: np.ndarray
+  syc: np.ndarray
+  see: np.ndarray
+  sey: np.ndarray
+  srr: np.ndarray
+  q: np.ndarray
+  y2: np.ndarray
+
+
+def dc_tile_layout(shape: Sequence[int]) -> tuple[int, int, int]:
+  """Returns (rows, length, plane) of a row tile of this shape.
+
+  The layout is that of `sqnr._dc_tile`: length is the last axis, plane is
+  axis -2 (1 for a leaf with fewer than two axes), and rows covers every axis
+  but the last.
+
+  Args:
+    shape: The tile shape, without a component axis.
+  """
+  if not shape:
+    return 1, 1, 1
+  if len(shape) == 1:
+    return 1, int(shape[0]), 1
+  return math.prod(shape[:-1]), int(shape[-1]), int(shape[-2])
+
+
+def dc_window_transforms(rows: int, length: int) -> list[tuple[str, int]]:
+  """Returns (kind, terms) of each correlation transform of a tile layout.
+
+  The order is the order of `sqnr._dc_transforms`: centered, first difference,
+  centered and first difference on the transposed tile, then the mixed
+  difference.
+
+  Args:
+    rows: Rows of the tile.
+    length: Row length.
+  """
+  out = [("centered", 1)]
+  if length >= 2:
+    out.append(("diff", 2))
+  if rows >= 2:
+    out += [("centered", 1), ("diff", 2)]
+    if length >= 2:
+      out.append(("plaquette", 4))
+  return out
+
+
+def _scale_pow2(ops: ArrayOps, x: Any, j: Any, dtype: str) -> Any:
+  """Returns x * 2**-j for normal x. Results below the normal range can be 0."""
+  half = j >> 1
+  return x * _pow2(ops, -half, dtype) * _pow2(ops, half - j, dtype)
+
+
+def _windows(ops: ArrayOps, a: Any, w: int) -> Any:
+  """`sqnr._window_chunks` for a static length: windows of w on axis 0.
+
+  Args:
+    ops: The array operations.
+    a: An array with the window axis first.
+    w: The window length.
+
+  Returns:
+    Shape (windows, w) + a.shape[1:], or a[None] when a.shape[0] <= w. The
+    last window overlaps the one before it.
+  """
+  n = a.shape[0]
+  if n <= w:
+    return a[None]
+  nf = (n // w) * w
+  out = ops.reshape(a[:nf], (-1, w) + tuple(a.shape[1:]))
+  if nf == n:
+    return out
+  return ops.concatenate([out, a[n - w :][None]], 0)
+
+
+def _dc_rounding_exponent(
+    ops: ArrayOps,
+    bits: Any,
+    e: Any,
+    fmts: Sequence[tuple[int, int, int, int]],
+    dtype: str,
+) -> Any:
+  """Returns ex of `sqnr._dc_var` (uncapped) before the prescale.
+
+  v = 2**(2 (ex - shift)) / 12 is the rounding variance of each component,
+  with shift the prescale exponent.
+
+  Args:
+    ops: The array operations.
+    bits: `ArrayOps.abs_bits` of the raw reference, 0 outside the mask, shape
+      (rows, length, components).
+    e: The frexp exponent of the same values.
+    fmts: (nmant, minexp, emax, block) of each rounding format.
+    dtype: The kernel dtype.
+  """
+  rows, length = bits.shape[0], bits.shape[1]
+  low = _DC_LOW_EXPONENT
+  e_y = ops.where(bits > 0, e - 1, low)
+  ex = e_y * 0 + low
+  for nmant, minexp, emax, blk in fmts:
+    if not blk:
+      ex = ops.maximum(ex, ops.maximum(e_y, minexp) - nmant)
+      continue
+    nb = -(-length // blk)
+    a_el = ops.pad_to(ops.max(bits, -1), (rows, nb * blk))
+    amax = ops.max(ops.reshape(a_el, (rows, nb, blk)), -1)
+    e_amax = ops.where(amax > 0, _exponent(ops, amax, dtype) - 1 - emax, low)
+    zeros = ops.reshape(ops.arange(nb * blk) * 0, (1, nb, blk))
+    e_s = ops.reshape(ops.reshape(e_amax, (rows, nb, 1)) + zeros, (rows, -1))
+    e_s = ops.reshape(e_s[:, :length], (rows, length, 1))
+    # The top binade of a block saturates, so its step counts double.
+    top = ops.astype(e_y >= e_s + emax, "int32")
+    ex = ops.maximum(ex, ops.maximum(e_y, e_s + minexp) - nmant + top)
+  return ex
+
+
+def _dc_window_sums(
+    ops: ArrayOps,
+    dtype: str,
+    ty: Any,
+    tc: Any,
+    te: Any,
+    te_lo: Any,
+    te_dlo: Any,
+    v_terms: Sequence[Any],
+    y_terms: Sequence[Any],
+    tm: Any,
+    window: int,
+) -> tuple[Any, ...]:
+  """Returns the window sums of one transform, for `dc_window_corr_partials`.
+
+  The result is (floats, ints), two flat arrays of _DC_FLOAT_SUMS and
+  _DC_INT_SUMS rows of shape (windows, components): the compensated sums of
+  y, c and e, their float means, the compensated sums of dy dy, dc dc, dy dc,
+  de de and de dy, the slope gam, the compensated sums of res res and res dy,
+  q, y2, the centered remainder of e and the centered remainder of the
+  differences of e (floats), then the count and the exponents of dy, dc, de,
+  q, y2 and the two remainders (ints).
+
+  Each summed quantity is scaled by the exponent of its largest magnitude in
+  the window, so a window of small values keeps its bits. The kernel centers
+  with its float mean mu, and the host corrects the sums to the exact mean.
+
+  Args:
+    ops: The array operations.
+    dtype: The kernel dtype.
+    ty: The transformed scaled reference, shape core + (components,).
+    tc: The transformed scaled candidate, same shape.
+    te: The transformed scaled error, same shape.
+    te_lo: The same transform of the rounding remainder of e (TwoSum), same
+      shape.
+    te_dlo: The rounding remainder of the float32 differences that form te from
+      e (TwoSum), same shape. 0 for the centered transforms.
+    v_terms: The exponents 2 (ex - k) of the rounding variance of each element
+      that enters a transformed value, each of the shape of ty.
+    y_terms: The scaled reference values that enter a transformed value.
+    tm: The mask of the transformed values, shape core.
+    window: The window length.
+  """
+  kc = ty.shape[-1]
+
+  def win(t: Any) -> Any:
+    return _windows(ops, ops.reshape(t, (-1, kc)), window)
+
+  mw = _windows(ops, ops.reshape(tm, (-1,)), window)
+  n_w, w = mw.shape[0], mw.shape[1]
+  mk = ops.reshape(mw, (n_w, w, 1))
+  cnt = ops.sum(mw, 1)
+  den = ops.reshape(ops.astype(ops.maximum(cnt, 1), dtype), (n_w, 1))
+
+  def centered(t: Any) -> tuple[Any, ...]:
+    tw = ops.where(mk, win(t), 0.0)
+    s = ops.compensated_sum(tw, 1)
+    mu = (s[0] + s[1]) / den
+    d = ops.where(mk, tw - ops.reshape(mu, (n_w, 1, kc)), 0.0)
+    j = _tile_exponent(ops, dtype, mk, d, axis=1)
+    ds = ops.where(mk, _scale_pow2(ops, d, ops.reshape(j, (n_w, 1, kc)), dtype),
+                   0.0)  # pyformat: disable
+    return s, mu, j, ds
+
+  s_y, mu_y, j_y, dys = centered(ty)
+  s_c, mu_c, j_c, dcs = centered(tc)
+  s_e, mu_e, j_e, des = centered(te)
+  _, _, j_lo, dlos = centered(te_lo)
+  _, _, j_dl, ddls = centered(te_dlo)
+  syy, sey = _sum_sq(ops, dys, 1), ops.compensated_sum(des * dys, 1)
+  # The residual of de regressed on dy, in the frame of de. A gain error
+  # (c = (1 + g) y plus rounding) leaves only the rounding in it, so its sum
+  # of squares keeps the bits that see - sey**2 / syy loses.
+  syy_f, sey_f = syy[0] + syy[1], sey[0] + sey[1]
+  gam = ops.where(syy_f > 0, sey_f / ops.maximum(syy_f, 1e-30), 0.0)
+  res = ops.where(mk, des - ops.reshape(gam, (n_w, 1, kc)) * dys, 0.0)
+  # The rounding variance in the frame of the largest one of the window. A
+  # term 2**-126 below it adds nothing to the float32 sum, so it is 0.
+  evw = [win(t) for t in v_terms]
+  e_max = evw[0]
+  for t in evw[1:]:
+    e_max = ops.maximum(e_max, t)
+  j_q = ops.max(ops.where(mk, e_max, _DC_LOW_EXPONENT), 1)
+  jq = ops.reshape(j_q, (n_w, 1, kc))
+  q = 0.0
+  for t in evw:
+    d = t - jq
+    d_ok = ops.where(d > 0, 0, ops.where(d < -126, -126, d))
+    q = q + ops.where(d >= -126, _pow2(ops, d_ok, dtype), 0.0)
+  q = ops.where(mk, q, 0.0)
+  yw = [win(t) for t in y_terms]
+  j_r = _tile_exponent(ops, dtype, mk, *yw, axis=1)
+  jr = ops.reshape(j_r, (n_w, 1, kc))
+  y2 = 0.0
+  for t in yw:
+    u = ops.where(mk, _scale_pow2(ops, t, jr, dtype), 0.0)
+    y2 = y2 + u * u
+  floats = [*s_y, *s_c, *s_e, mu_y, mu_c, mu_e, *syy]
+  floats += [*_sum_sq(ops, dcs, 1), *ops.compensated_sum(dcs * dys, 1)]
+  floats += [*_sum_sq(ops, des, 1), *sey, gam, *_sum_sq(ops, res, 1)]
+  floats += [*ops.compensated_sum(res * dys, 1), *ops.compensated_sum(q, 1)]
+  floats += [*ops.compensated_sum(y2, 1), *_sum_sq(ops, dlos, 1)]
+  floats += [*_sum_sq(ops, ddls, 1)]
+  cnt_k = ops.reshape(ops.astype(cnt, "int32"), (n_w, 1)) + j_y * 0
+  ints = [cnt_k, j_y, j_c, j_e, j_q, j_r, j_lo, j_dl]
+  # `_dc_unpack` reads the rows at fixed offsets.
+  if len(floats) != _DC_FLOAT_SUMS or len(ints) != _DC_INT_SUMS:
+    raise AssertionError(
+        f"window sums pack {len(floats)} float and {len(ints)} int rows,"
+        f" not {_DC_FLOAT_SUMS} and {_DC_INT_SUMS}"
+    )
+  return (
+      ops.reshape(ops.stack([ops.astype(f, dtype) for f in floats], 0), (-1,)),
+      ops.reshape(ops.stack([ops.astype(i, "int32") for i in ints], 0), (-1,)),
+  )
+
+
+def _dc_two_diff(a: Any, b: Any) -> tuple[Any, Any]:
+  """Returns a - b as (hi, lo) without rounding (TwoSum)."""
+  hi = a - b
+  bb = hi - a
+  return hi, (a - (hi - bb)) + (-b - bb)
+
+
+def _dc_diff(t: Any) -> Any:
+  """Returns the first difference of t along axis 1."""
+  return t[:, 1:] - t[:, :-1]
+
+
+def _dc_mixed(t: Any) -> Any:
+  """Returns the 2-D mixed difference of t on axes 0 and 1."""
+  # Two first differences, then their difference: each step subtracts values
+  # of about the same size, so a smooth tile keeps its bits.
+  return (t[1:, 1:] - t[1:, :-1]) - (t[:-1, 1:] - t[:-1, :-1])
+
+
+def _dc_pair(t: Any) -> list[Any]:
+  """Returns the two terms of `_dc_diff`."""
+  return [t[:, 1:], t[:, :-1]]
+
+
+def _dc_corners(t: Any) -> list[Any]:
+  """Returns the four terms of `_dc_mixed`."""
+  return [t[1:, 1:], t[1:, :-1], t[:-1, 1:], t[:-1, :-1]]
+
+
+def dc_window_corr_kernel(
+    ops: ArrayOps,
+    dtype: str,
+    n: Any,
+    r: Any,
+    c: Any,
+    *,
+    rows: int,
+    length: int,
+    plane: int,
+    fmts: tuple[tuple[int, int, int, int], ...],
+    window: int,
+) -> Any:
+  """Device form of the window sums of `sqnr._dc_tile_corr`.
+
+  Args:
+    ops: The array operations.
+    dtype: The kernel dtype.
+    n: The element count of the tile, rows * length.
+    r: The flat reference tile.
+    c: The flat candidate tile.
+    rows: Rows of the tile layout (`dc_tile_layout`).
+    length: Row length.
+    plane: Rows per plane.
+    fmts: (nmant, minexp, emax, block) of each rounding format, as
+      `sqnr._dc_formats` gives them.
+    window: The window length.
+
+  Returns:
+    (floats, ints), two flat arrays. ints starts with the count of values
+    outside the range and the scale exponent k of each component. Then come
+    the outputs of `_dc_window_sums` for each transform of
+    `dc_window_transforms`. `_dc_unpack` splits them.
+  """
+  del n  # Unused: the layout gives the count.
+  size = rows * length
+  r = _components(ops, r, dtype)[:size]
+  c = _components(ops, c, dtype)[:size]
+  kc = r.shape[-1]
+  r = ops.reshape(r, (rows, length, kc))
+  c = ops.reshape(c, (rows, length, kc))
+  m = ops.all(ops.isfinite(r) & ops.isfinite(c), -1)
+  mk = ops.reshape(m, (rows, length, 1))
+  r_bits = ops.where(mk, ops.abs_bits(r), 0)
+  c_bits = ops.where(mk, ops.abs_bits(c), 0)
+  # One scale per component, so a small component keeps its range.
+  k = _exponent(
+      ops,
+      ops.maximum(ops.max(r_bits, (0, 1)), ops.max(c_bits, (0, 1))),
+      dtype,
+  )
+  e_r = _exponent(ops, r_bits, dtype)
+  e_c = _exponent(ops, c_bits, dtype)
+  lim = k - (_DC_UNIT_RANGE - 1)
+  bad = ops.sum(((r_bits > 0) & (e_r < lim)) | ((c_bits > 0) & (e_c < lim)))
+  y = ops.where(mk, _unit(ops, r, k, dtype), 0.0)
+  cu = ops.where(mk, _unit(ops, c, k, dtype), 0.0)
+  # e = cu - y as e + e_lo without rounding (TwoSum). The host checks that the
+  # remainder e_lo is negligible next to the window sums (see
+  # `dc_window_corr_partials`).
+  e = cu - y
+  bb = e - cu
+  e_lo = ops.where(mk, (cu - (e - bb)) + (-y - bb), 0.0)
+  ev = 2 * (_dc_rounding_exponent(ops, r_bits, e_r, fmts, dtype) - k)
+  specs = [(y, cu, e, e_lo, 0.0 * e, [ev], [y], m)]
+  # The differences of e are the same values as _dc_diff(e) and _dc_mixed(e),
+  # with their rounding remainders for the host check.
+  ed, ed_lo = _dc_two_diff(e[:, 1:], e[:, :-1])
+  if length >= 2:
+    specs.append((
+        _dc_diff(y),
+        _dc_diff(cu),
+        ed,
+        _dc_diff(e_lo),
+        ed_lo,
+        _dc_pair(ev),
+        _dc_pair(y),
+        m[:, 1:] & m[:, :-1],
+    ))
+  if rows >= 2:
+    # same_plane[i] is True when rows i and i + 1 are in the same plane.
+    same_plane = (ops.arange(rows - 1) + 1) % plane != 0
+    yt, ct, et, lt, evt = (ops.swapaxes(t, 0, 1) for t in (y, cu, e, e_lo, ev))
+    mt = ops.swapaxes(m, 0, 1)
+    specs.append((yt, ct, et, lt, 0.0 * et, [evt], [yt], mt))
+    edt, edt_lo = _dc_two_diff(et[:, 1:], et[:, :-1])
+    specs.append((
+        _dc_diff(yt),
+        _dc_diff(ct),
+        edt,
+        _dc_diff(lt),
+        edt_lo,
+        _dc_pair(evt),
+        _dc_pair(yt),
+        mt[:, 1:] & mt[:, :-1] & same_plane,
+    ))
+    if length >= 2:
+      m4 = m[1:, 1:] & m[1:, :-1] & m[:-1, 1:] & m[:-1, :-1]
+      em, em_lo = _dc_two_diff(ed[1:], ed[:-1])
+      specs.append((
+          _dc_mixed(y),
+          _dc_mixed(cu),
+          em,
+          _dc_mixed(e_lo),
+          em_lo + (ed_lo[1:] - ed_lo[:-1]),
+          _dc_corners(ev),
+          _dc_corners(y),
+          m4 & ops.reshape(same_plane, (-1, 1)),
+      ))
+  sums = [
+      _dc_window_sums(ops, dtype, ty, tc, te, tl, td, v_t, y_t, tm, window)
+      for ty, tc, te, tl, td, v_t, y_t, tm in specs
+  ]
+  head = [ops.reshape(ops.astype(bad, "int32"), (1,)), ops.astype(k, "int32")]
+  return (
+      ops.concatenate([f for f, _ in sums], 0),
+      ops.concatenate(head + [i for _, i in sums], 0),
+  )
+
+
+def _dc_window_count(n: int, window: int) -> int:
+  """Returns the window count of `_windows` for n values."""
+  return 1 if n <= window else -(-n // window)
+
+
+def _dc_transform_sizes(rows: int, length: int) -> list[int]:
+  """Returns the value count of each transform of `dc_window_transforms`."""
+  out = [rows * length]
+  if length >= 2:
+    out.append(rows * (length - 1))
+  if rows >= 2:
+    out += [rows * length, length * (rows - 1)]
+    if length >= 2:
+      out.append((rows - 1) * (length - 1))
+  return out
+
+
+def _dc_unpack(
+    out: Sequence[Any], rows: int, length: int, window: int
+) -> tuple[bool, np.ndarray, list[tuple[Any, ...]]]:
+  """Splits the two flat outputs of `dc_window_corr_kernel`.
+
+  Args:
+    out: The fetched (floats, ints) of the kernel.
+    rows: Rows of the tile layout.
+    length: Row length.
+    window: The window length.
+
+  Returns:
+    (a value is outside the range, k, the sums of each transform in the
+    order that `_dc_window_sums` gives them).
+  """
+  floats = np.asarray(out[0])
+  ints = np.asarray(out[1])
+  sizes = _dc_transform_sizes(rows, length)
+  counts = [_dc_window_count(n, window) for n in sizes]
+  kc = (ints.shape[0] - 1) // (1 + _DC_INT_SUMS * sum(counts))
+  bad, k = bool(ints[0]), ints[1 : 1 + kc]
+  f0, i0 = 0, 1 + kc
+  parts = []
+  for n_w in counts:
+    size = n_w * kc
+    f = floats[f0 : f0 + _DC_FLOAT_SUMS * size].reshape(-1, n_w, kc)
+    i = ints[i0 : i0 + _DC_INT_SUMS * size].reshape(-1, n_w, kc)
+    f0 += _DC_FLOAT_SUMS * size
+    i0 += _DC_INT_SUMS * size
+    parts.append((
+        i[0, :, 0],
+        (_dc_rows(f, 0), _dc_rows(f, 2), _dc_rows(f, 4)),
+        (f[6], f[7], f[8]),
+        (i[1], i[2], i[3]),
+        _dc_rows(f, 9),
+        _dc_rows(f, 11),
+        _dc_rows(f, 13),
+        _dc_rows(f, 15),
+        _dc_rows(f, 17),
+        f[19],
+        _dc_rows(f, 20),
+        _dc_rows(f, 22),
+        i[4],
+        _dc_rows(f, 24),
+        i[5],
+        _dc_rows(f, 26),
+        i[6],
+        _dc_rows(f, 28),
+        i[7],
+        _dc_rows(f, 30),
+    ))
+  return bad, k, parts
+
+
+def _dc_rows(f: np.ndarray, j: int) -> tuple[np.ndarray, np.ndarray]:
+  """Returns the compensated sum (hi, lo) in rows j and j + 1 of f."""
+  return f[j], f[j + 1]
+
+
+def dc_window_corr_partials(
+    out: Sequence[Any], shift: int, rows: int, length: int, window: int
+) -> list[DcWindowSums] | None:
+  """Returns the window sums from `dc_window_corr_kernel` on the host.
+
+  Args:
+    out: The fetched kernel outputs.
+    shift: The prescale exponent of the leaf.
+    rows: Rows of the tile layout.
+    length: Row length.
+    window: The window length.
+
+  Returns:
+    One `DcWindowSums` per transform of `dc_window_transforms`, or None when a
+    value of the tile is outside the range of the kernel. The host then
+    computes the tile.
+  """
+  bad, k, parts = _dc_unpack(out, rows, length, window)
+  if bad:
+    return None
+  base = k.astype(np.int64) - shift
+  result = []
+  for (kind, terms), part in zip(
+      dc_window_transforms(rows, length), parts, strict=True
+  ):
+    (cnt, sums, mus, exps, syy, scc, syc, see, sey, gam, srr, sry, j_q, q,
+     j_r, y2, j_lo, slo, j_dl, sdl) = part  # pyformat: disable
+    n = np.asarray(cnt, np.float64)
+    nn = np.maximum(n, 1.0)[:, None]
+    # The offset of the exact window mean from the float mean mu of the
+    # kernel, per transformed quantity (y, c, e).
+    dmy, dmc, dme = (
+        _host_sum(s, 0) / nn - np.asarray(mu, np.float64)
+        for s, mu in zip(sums, mus)
+    )
+    j_y, j_c, j_e = (np.asarray(j, np.int64) for j in exps)
+    n2 = n[:, None]
+    # The residual r = de - slope dy of the kernel, centered on the exact
+    # means (see `_centered_sum`). The float32 slope is not the exact one, so
+    # the part of r along dy is taken out: rss = srr - sry**2 / syy.
+    slope = np.ldexp(np.asarray(gam, np.float64), j_e - j_y)
+    dmr = dme - slope * dmy
+    s_yy = _host_sum(syy, 2 * j_y) - n2 * dmy * dmy
+    h_rr = _host_sum(srr, 2 * j_e)
+    s_rr = h_rr - n2 * dmr * dmr
+    s_ry = _host_sum(sry, j_e + j_y) - n2 * dmr * dmy
+    with np.errstate(all="ignore"):
+      proj = np.where(s_yy > 0, np.square(s_ry) / s_yy, 0.0)
+      rss = s_rr - proj
+    # The float32 terms of rss carry a rounding error up to about eps32 times
+    # their size. An rss inside that bound is rounding noise of a residual
+    # that is 0 (an exact gain error), as the host computes it, so it is 0.
+    noise = _DC_RSS_ROUND_EPS * (np.abs(h_rr) + n2 * dmr * dmr + proj)
+    rss = np.where(np.abs(rss) <= noise, 0.0, rss)
+    # The float32 e = c - y of the kernel lost its remainder. When that
+    # remainder is not negligible next to the error sum that the window SNR
+    # uses (rss for see <= syy / 4, see otherwise, as `sqnr._dc_corr_see_db`),
+    # the host computes the tile in float64.
+    lost = _host_sum(slo, 2 * np.asarray(j_lo, np.int64))
+    s_ee = _host_sum(see, 2 * j_e) - n2 * dme * dme
+    with np.errstate(all="ignore"):
+      use_rss = (s_yy > 0) & (s_ee <= 0.25 * s_yy)
+      target = np.where(use_rss, np.maximum(rss, 0.0), np.maximum(s_ee, 0.0))
+      if not np.all(lost <= np.square(_DC_LOST_ERROR_EPS) * target):
+        return None
+      lost_d = _host_sum(sdl, 2 * np.asarray(j_dl, np.int64))
+      floor = _DC_DIFF_ROUND_FLOOR * np.square(_DC_LOST_ERROR_EPS)
+      bound = _DC_DIFF_LOST_TOL * target + floor * np.maximum(s_ee, 0.0)
+      if not np.all(lost_d <= bound):
+        return None
+    result.append(
+        DcWindowSums(
+            kind=kind,
+            terms=terms,
+            cnt=n,
+            syy=np.maximum(_centered_sum(syy, 2 * j_y, n2, dmy, dmy, base), 0),
+            scc=np.maximum(_centered_sum(scc, 2 * j_c, n2, dmc, dmc, base), 0),
+            syc=_centered_sum(syc, j_y + j_c, n2, dmy, dmc, base),
+            see=np.maximum(_centered_sum(see, 2 * j_e, n2, dme, dme, base), 0),
+            sey=_centered_sum(sey, j_y + j_e, n2, dmy, dme, base),
+            srr=np.maximum(np.ldexp(rss, 2 * base), 0),
+            q=_host_sum(q, np.asarray(j_q, np.int64) + 2 * base) / 12.0,
+            y2=_host_sum(y2, 2 * (np.asarray(j_r, np.int64) + base)),
+        )
+    )
+  return result
+
+
+def _centered_sum(
+    pair: Sequence[Any],
+    exp2: Any,
+    n: np.ndarray,
+    d1: np.ndarray,
+    d2: np.ndarray,
+    base: np.ndarray,
+) -> np.ndarray:
+  """Returns a centered window sum in the prescaled units, in float64.
+
+  The kernel sums (x - mu) (z - nu) with its float means mu and nu. With the
+  exact means mx and mz, sum (x - mx) (z - mz) = sum (x - mu) (z - nu) - n (mx
+  - mu) (mz - nu).
+
+  Args:
+    pair: The fetched compensated sum, in the frame 2**exp2 of the unit tile.
+    exp2: The frame exponent.
+    n: The sample count of each window, shape (windows, 1).
+    d1: mx - mu in the units of the unit tile.
+    d2: mz - nu in the same units.
+    base: The exponent of the unit tile in the prescaled units.
+  """
+  return np.ldexp(_host_sum(pair, exp2) - n * d1 * d2, 2 * base)
+
+
 @dataclasses.dataclass(frozen=True, eq=False)
 class TileSource:
   """An array operand that is swapped or cut before its tiles are read.
@@ -1488,10 +2154,12 @@ def _tile_count(shape: Sequence[int], sl: tuple[slice, ...]) -> int:
   return math.prod(s.stop - s.start for s in full_slices(sl, shape))
 
 
-# (backend name, kernel, kernel dtype) -> compiled kernel. It outlives one
-# `DeviceRunner`, so the audits of a process compile each kernel once per
-# dtype and padded tile length.
-_COMPILED: dict[tuple[str, Callable[..., Any], str], Any] = {}
+# (backend name, kernel, kernel dtype, static kernel arguments) -> compiled
+# kernel. It outlives one `DeviceRunner`, so the audits of a process compile
+# each kernel once per dtype, static arguments and padded tile length.
+_COMPILED: dict[
+    tuple[str, Callable[..., Any], str, tuple[tuple[str, Any], ...]], Any
+] = {}
 # Device tiles per fetch in `run_tiles`. A batch holds the small kernel
 # outputs of its tiles on the device until the fetch.
 FETCH_BATCH = 64
@@ -1574,6 +2242,7 @@ class DeviceRunner:
       dtype: str,
       operands: Sequence[TileOperand],
       sl: tuple[slice, ...],
+      statics: tuple[tuple[str, Any], ...] = (),
   ) -> tuple[Any, int]:
     """Starts the kernel on one tile and does not wait for its outputs.
 
@@ -1582,6 +2251,8 @@ class DeviceRunner:
       dtype: The kernel dtype.
       operands: The operands, in the order of the kernel arguments.
       sl: The slices of the tile.
+      statics: (name, value) of the keyword arguments that set the shapes of the
+        kernel. Each set of values compiles once.
 
     Returns:
       (kernel outputs on the device, element count of the tile).
@@ -1597,12 +2268,23 @@ class DeviceRunner:
         )
         for src in sources
     ]  # pyformat: disable
-    key = (self.backend.NAME, kernel, dtype)
+    key = (self.backend.NAME, kernel, dtype, statics)
     if key not in _COMPILED:
       _COMPILED[key] = self.backend.compile(
-          functools.partial(kernel, self.backend.OPS, dtype), dtype
+          functools.partial(kernel, self.backend.OPS, dtype, **dict(statics)),
+          dtype,
       )
     return _COMPILED[key](np.int32(n), *tiles), n
+
+  def supports(self, *names: str) -> bool:
+    """Returns whether the `ArrayOps` of the backend have these methods."""
+    return all(callable(getattr(self.backend.OPS, n, None)) for n in names)
+
+  def tile_shape(
+      self, op: TileOperand, sl: tuple[slice, ...]
+  ) -> tuple[int, ...]:
+    """Returns the shape of the tile sl of an operand."""
+    return tuple(s.stop - s.start for s in full_slices(sl, _source(op).shape))
 
   def finish(self, pending: Sequence[Pending]) -> list[Any]:
     """Fetches the outputs of started tiles at once and returns their results.
@@ -1689,6 +2371,44 @@ class DeviceRunner:
   ) -> Pending:
     out, _ = self._launch(oracle_sums_kernel, dtype, (o, r, c), sl)
     return Pending(out, lambda res: oracle_sums_partials(res, shift))
+
+  def start_dc_window_corr(
+      self,
+      dtype: str,
+      r: TileOperand,
+      c: TileOperand,
+      sl: tuple[slice, ...],
+      shift: int,
+      fmts: Sequence[tuple[int, int, int, int]],
+      window: int,
+  ) -> Pending:
+    """Starts `dc_window_corr_kernel` on a row tile with at least one element.
+
+    Args:
+      dtype: The kernel dtype.
+      r: The reference.
+      c: The candidate.
+      sl: The tile slices.
+      shift: The prescale exponent of the leaf.
+      fmts: (nmant, minexp, emax, block) of each rounding format.
+      window: The window length.
+
+    Returns:
+      The tile, whose result is that of `dc_window_corr_partials`.
+    """
+    rows, length, plane = dc_tile_layout(self.tile_shape(r, sl))
+    statics = (
+        ("rows", rows),
+        ("length", length),
+        ("plane", plane),
+        ("fmts", tuple(tuple(int(v) for v in f) for f in fmts)),
+        ("window", int(window)),
+    )
+    out, _ = self._launch(dc_window_corr_kernel, dtype, (r, c), sl, statics)
+    return Pending(
+        out,
+        lambda res: dc_window_corr_partials(res, shift, rows, length, window),
+    )
 
   def scan_tile(
       self, dtype: str, r: TileOperand, c: TileOperand, sl: tuple[slice, ...]

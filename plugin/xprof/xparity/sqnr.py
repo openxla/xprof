@@ -64,6 +64,7 @@ Public API:
   AUTO, DEFAULT_*, GATE_MATH_*, THRESHOLD_SOURCE_*: Option values.
 """
 
+import collections
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 import dataclasses
 import itertools
@@ -178,11 +179,13 @@ MIN_MERGED_KEYS = (
     "oracle_delta_db",
     "si_snr_db",
     "cosine_similarity",
+    "isolated_error_p",
 )
 MAX_MERGED_KEYS = (
     "peak_error_rms_ratio",
     "max_block_noise_ratio_db",
     "max_error_ulp",
+    "max_column_noise_ratio_db",
 )
 REPORT_ONLY_KEYS = ("best_fit_scale",)
 METRIC_KEYS = MIN_MERGED_KEYS + MAX_MERGED_KEYS + REPORT_ONLY_KEYS
@@ -528,6 +531,10 @@ class SqnrLeafReport:
     peak_error_rms_ratio: Peak element error over the allowed noise RMS.
     max_block_noise_ratio_db: Worst block noise ratio (derived checks).
     max_error_ulp: Largest error in ULP (derived checks).
+    max_column_noise_ratio_db: Noise ratio of the worst column (derived checks).
+      None when no column is tested.
+    isolated_error_p: p-value of the isolated-spike test (derived checks). None
+      when the test does not run.
     oracle_sqnr_db: S(c, o).
     reference_oracle_sqnr_db: S(y, o).
     oracle_delta_db: oracle_sqnr_db - reference_oracle_sqnr_db.
@@ -553,6 +560,8 @@ class SqnrLeafReport:
   peak_error_rms_ratio: float | None = None
   max_block_noise_ratio_db: float | None = None
   max_error_ulp: float | None = None
+  max_column_noise_ratio_db: float | None = None
+  isolated_error_p: float | None = None
   oracle_sqnr_db: float | None = None
   reference_oracle_sqnr_db: float | None = None
   oracle_delta_db: float | None = None
@@ -2200,7 +2209,11 @@ def _six_gate_v1_checks(
 # also allows e**2 = y**2: an honest kernel can flush it to zero.
 # A fitted term can take in extra noise of the candidate. On inputs with
 # per-channel outliers, the fitted C can take in extra noise in the
-# low-energy columns: only the global SQNR floor bounds it there.
+# low-energy columns. The column-noise check (`_dc_column_worst`) bounds it
+# with a prior on C (`_dc_column_prior`). The same check catches a small gain
+# error on one column: its error is below the block and spike bounds at each
+# element, but adds up over the column. Extra noise that B takes in (the same
+# variance in every element) is bounded only by the global SQNR floor.
 
 # Safety factor on the block-noise bound (3 dB). The bound is the chi-square
 # quantile for normal e. If e has kurtosis kappa (3 for normal e, 1.8 for one
@@ -2216,6 +2229,24 @@ _DC_BLOCK_SAFETY = 2.0
 # K = 6 at p = 1e-9 and 2.07 for K = 6 at p = 1e-16 (exact chi-square difference
 # form). A single rounding has |e| <= u / 2 = 1.7 sigma, far below the bound.
 _DC_SPIKE_SAFETY = 2.0
+# Smallest element count of a column in the column-noise check. A column
+# with fewer elements is left to the block-noise check.
+_DC_MIN_COLUMN = 32
+# Extra safety factor on the column-noise bound, on top of _DC_BLOCK_SAFETY.
+# A column of a matmul output shares one column of the right operand. The
+# check removes the column mean of e, which holds the shared part when the
+# left operand has a nonzero mean. The rest of the shared part is the error
+# of a fitted model: the fit holds the mean noise of all columns, not the
+# noise of each column.
+_DC_COLUMN_SAFETY = 2.0
+# Top-k distinct element scores of the isolated-spike test
+# (`_dc_isolation_p`).
+_DC_ISOLATION_K = 16
+# The isolated-spike test fails at a p-value below this level. The test has
+# its own false-alarm budget, not alpha: it runs only when the top score is
+# above z(alpha / 2N), but a heavy-tailed honest leaf passes that gate often,
+# so the level is close to the false-alarm rate of such leaves.
+_DC_ISOLATION_P = 1e-3
 # Elements per correlation window: 32 blocks of 32. The r**2 floor z**2 / n is
 # then below 0.03 for z <= 5.5, far from the honest minimum k / (1 + k) = 0.41.
 _DC_CORR_WINDOW = 1024
@@ -2228,6 +2259,10 @@ _DC_CORR_WINDOW = 1024
 # skipped window with a significantly negative correlation on the centered
 # transform is still tested (see `_dc_window_corr`).
 _DC_CORR_GATE = 1.0 / math.sqrt(2.0)
+# The window correlation uses the error sums up to see / syy = 1/4. Then
+# sqrt(scc) >= sqrt(syy) - sqrt(see) gives scc / syy >= 1/4, so the
+# denominator of `_dc_corr_see_db` has no cancellation.
+_DC_CORR_SEE_MAX_A = 0.25
 # A window needs at least 4 z**2 samples, so that the r**2 floor z**2 / n is
 # at most 1/4, below the honest minimum k / (1 + k) = 0.41.
 _DC_MIN_SAMPLES_Z2 = 4.0
@@ -2252,6 +2287,10 @@ _DC_DELTA_TESTS = 3
 # Correlation transforms per window position: centered and first difference
 # in two orientations, and the 2-D mixed difference.
 _DC_TRANSFORMS = 5
+# Smallest count of row tiles for which `_dc_spatial` computes the window
+# sums of the correlation check on a device. The kernel compiles once per
+# row-tile shape, which costs more than the host pass of a small leaf.
+_DC_DEVICE_MIN_TILES: int = 16
 # Floor on the fitted A. One round-to-nearest into the candidate format has
 # E[e**2] = u**2 / 12, so A = 1 is the prior for one honest rounding. The fit
 # can go far below it when most errors are 0. This is the case when the
@@ -2855,9 +2894,60 @@ def _dc_window_corr(
   syy = np.sum(np.square(dy), 1)
   scc = np.sum(np.square(dc), 1)
   syc = np.sum(dy * dc, 1)
-  see = np.sum(np.square(dc - dy), 1)
+  # c - y keeps every bit of an error that is exact in the inputs (a constant
+  # offset gives de = 0). It rounds at the scale of its window mean me, so a
+  # mean far above the window AC can absorb the AC error: fl(c - y) is then
+  # constant. Such windows use dc - dy, centered again, whose rounding is at
+  # the scale of the AC.
+  ew = np.where(mk, _window_chunks(c - y, _DC_CORR_WINDOW), 0.0)
+  me = np.sum(ew, 1, keepdims=True) / den
+  de = np.where(mk, ew - me, 0.0)
+  del ew
+  big_mean = cnt[:, None] * np.square(me[:, 0, :]) > syy + scc
+  if np.any(big_mean):
+    d = dc - dy
+    d = np.where(mk, d - np.sum(d, 1, keepdims=True) / den, 0.0)
+    de = np.where(big_mean[:, None, :], d, de)
+  see = np.sum(np.square(de), 1)
+  g = np.sum(de * (dc + dy), 1)
   q = _window_sum(v)
   res = _DC_RESOLVE_EPS_FACTOR * eps_sq * _window_sum(y2)
+  return _dc_window_gate(tr.name, cnt, syy, scc, syc, see, g, q, res, z)
+
+
+def _dc_window_gate(
+    name: str,
+    cnt: np.ndarray,
+    syy: np.ndarray,
+    scc: np.ndarray,
+    syc: np.ndarray,
+    see: np.ndarray,
+    g: np.ndarray,
+    q: np.ndarray,
+    res: np.ndarray,
+    z: float,
+    rss: np.ndarray | None = None,
+) -> tuple[np.ndarray, np.ndarray]:
+  """The window gates and the correlation SNR of `_dc_window_corr`.
+
+  Args:
+    name: Report field name of the transform.
+    cnt: Sample count of each window, shape (windows,).
+    syy: Centered sum of squares of the reference, shape (windows, components).
+    scc: The same for the candidate.
+    syc: Centered cross sum.
+    see: Centered sum of squares of the error e = c - y.
+    g: Centered sum of e (y + c).
+    q: Window sum of the gate variance.
+    res: Resolution of the reference dtype on the window.
+    z: Normal score of the per-window false-alarm rate.
+    rss: see - sey**2 / syy, with sey the centered sum of e y, from a sum that
+      avoids the cancellation of that difference, or None to compute it from see
+      and g. See `_dc_corr_see_db`.
+
+  Returns:
+    (p_db, p_fl) as `_dc_window_corr` returns them.
+  """
   ok = (cnt >= _DC_MIN_SAMPLES_Z2 * z * z)[:, None]
   ok = ok & (syy > _DC_CORR_GATE * q) & (syy > res)
   # On the centered transform, a window with r < -z / sqrt(n) is tested even
@@ -2879,10 +2969,66 @@ def _dc_window_corr(
         * np.sqrt(syy)
         * np.sqrt(scc)
     )
-  neg &= tr.name == "centered_corr_snr_db"
+  neg &= name == "centered_corr_snr_db"
   ok &= (syy >= _DC_CORR_GATE * see) | neg
-  p_db, p_fl = _dc_corr_db(syy, scc, syc, cnt[:, None], z)
+  p_db, p_fl = _dc_corr_see_db(syy, scc, syc, see, g, cnt[:, None], z, rss)
   return np.where(ok, p_db, np.nan), np.where(ok, p_fl, np.nan)
+
+
+def _dc_corr_see_db(
+    syy: np.ndarray,
+    scc: np.ndarray,
+    syc: np.ndarray,
+    see: np.ndarray,
+    g: np.ndarray,
+    n: np.ndarray,
+    z: float,
+    rss: np.ndarray | None = None,
+) -> tuple[np.ndarray, np.ndarray]:
+  """Correlation SNR from the error sums, and its floor at the alpha level.
+
+  With a = see / syy and b = g / syy, the centered sums of the candidate are
+  scc = syy (1 + b) and syc = syy (1 + (b - a) / 2), so
+
+    1 - r**2 = (a - (b - a)**2 / 4) / (1 + b).
+
+  For a <= _DC_CORR_SEE_MAX_A, each term is accurate relative to its own
+  size and 1 + b >= 1 / 4, so 1 - r**2 keeps its relative accuracy when it is
+  far below the rounding of r**2. The direct form
+  1 - (syc / sqrt(syy scc))**2 loses it there: in float64 its result is
+  rounding noise above about 120 dB. For a larger a, the candidate can have
+  little AC of its own (scc << syy), and then 1 + b is the difference of two
+  nearly equal values. The direct form is used there: its error is small
+  next to 1 - r**2, which is not small unless the error is mostly a gain.
+
+  Args:
+    syy: Centered sum of squares of the reference part.
+    scc: Centered sum of squares of the candidate part, same shape.
+    syc: Centered cross sum, same shape.
+    see: Centered sum of squares of the error e = c - y, same shape.
+    g: Centered sum of e (y + c), that is scc - syy, same shape.
+    n: Sample count. Broadcasts against syy.
+    z: Normal score of the false-alarm rate.
+    rss: The residual sum of squares of e regressed on y, see - sey**2 / syy
+      (sey = (g - see) / 2), or None to compute it here. Then a - (b - a)**2 / 4
+      = rss / syy. Sums with float32 terms lose the relative accuracy of that
+      difference for an error that is mostly a gain, so they pass a residual sum
+      that does not take a difference.
+
+  Returns:
+    (p_db, p_fl), each with the shape of syy, as in `_dc_corr_db`.
+  """
+  p_direct, p_fl = _dc_corr_db(syy, scc, syc, n, z)
+  with np.errstate(all="ignore"):
+    a = see / syy
+    b = g / syy
+    if rss is None:
+      one_minus_r2 = (a - np.square(b - a) / 4.0) / (1.0 + b)
+    else:
+      one_minus_r2 = rss / syy / (1.0 + b)
+    p_see = -10.0 * np.log10(np.minimum(np.maximum(one_minus_r2, 0.0), 1.0))
+  use_see = (syy > 0.0) & (a <= _DC_CORR_SEE_MAX_A) & (syc > 0.0)
+  return np.where(use_see, p_see, p_direct), p_fl
 
 
 def _dc_corr_db(
@@ -3027,10 +3173,72 @@ class _DcSpikeResult:
     worst: (|e| / sigma, sigma / u) at the element with the largest |e| / sigma
       among the elements with u > 0.
     max_ulp: Largest |e| / u over the elements with u > 0.
+    top: (|e| / sigma, |e| / u) of the _DC_ISOLATION_K largest positive |e| /
+      sigma, one per distinct |e| / u, in descending order of |e| / sigma. See
+      `_dc_top_scores`.
   """
 
   worst: tuple[float, float] = (0.0, 1.0)
   max_ulp: float = 0.0
+  top: tuple[tuple[float, float], ...] = ()
+
+
+@dataclasses.dataclass(frozen=True)
+class _DcColumnSums:
+  """Per-column sums of the column-noise check for one key of tiles.
+
+  Each column has its own variance unit `scale`, the largest s2 or e**2 of
+  the column. The sums are in that unit (the mean in units of sqrt(scale)).
+  Thus a quiet column next to a large one keeps its s2**2 sums, and no sum
+  overflows. A column without error and variance has scale 0 and zero sums.
+
+  Attributes:
+    n: Element count per column, shape (L,).
+    mean: Mean of e per column and component, shape (L, components).
+    m2: Sum of (e - mean)**2 per column, over its components, shape (L,).
+    s2: Sum of the allowed variance per column, shape (L,).
+    s4: Sum of its square per column, shape (L,).
+    scale: The variance unit of each column, shape (L,).
+  """
+
+  n: np.ndarray
+  mean: np.ndarray
+  m2: np.ndarray
+  s2: np.ndarray
+  s4: np.ndarray
+  scale: np.ndarray
+
+  def merge(self, other: "_DcColumnSums") -> "_DcColumnSums":
+    """Returns the sums of both, in the larger unit of each column.
+
+    The centered sums merge with the pairwise update of Chan et al., as in
+    `_build_context`, so a column mean far above the noise does not cancel.
+
+    Args:
+      other: The sums of the same columns over other rows.
+    """
+    ref = np.maximum(self.scale, other.scale)
+    pos = ref > 0.0
+    # A wide key has as many columns as a tile has elements, so each step
+    # keeps few column-sized temporaries.
+    a = np.divide(self.scale, ref, out=np.zeros_like(ref), where=pos)
+    b = np.divide(other.scale, ref, out=np.zeros_like(ref), where=pos)
+    n = self.n + other.n
+    w = other.n / np.maximum(n, 1.0)
+    mean = self.mean * np.sqrt(a)[:, None]
+    d = other.mean * np.sqrt(b)[:, None]
+    d -= mean
+    mean += d * w[:, None]
+    w *= self.n
+    m2 = self.m2 * a
+    m2 += other.m2 * b
+    m2 += np.sum(np.square(d, out=d), -1) * w
+    del d, w
+    s2 = self.s2 * a
+    s2 += other.s2 * b
+    s4 = self.s4 * np.square(a)
+    s4 += other.s4 * np.square(b)
+    return _DcColumnSums(n=n, mean=mean, m2=m2, s2=s2, s4=s4, scale=ref)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -3160,7 +3368,208 @@ def _dc_tile_spike(
   t_max, k_u = float(t.flat[i]), 1.0
   if t_max > 0.0:
     k_u = float(np.sqrt(s2.flat[i]) / u.flat[i])
-  return _DcSpikeResult((t_max, k_u), float(np.max(ulp, initial=0.0)))
+  return _DcSpikeResult(
+      (t_max, k_u),
+      float(np.max(ulp, initial=0.0)),
+      _dc_top_scores(t.ravel(), ulp.ravel()),
+  )
+
+
+def _dc_top_scores(
+    t: np.ndarray, ulp: np.ndarray
+) -> tuple[tuple[float, float], ...]:
+  """Returns (t, ulp) of the largest scores, one per distinct ulp.
+
+  Elements without a score have t = 0. Errors on a grid of steps have equal
+  ulp = |e| / u, but their scores t = |e| / sigma differ slightly when sigma
+  is not proportional to u (B > 0 or C > 0). Neither holds information on
+  the shape of the tail, so the isolated-spike test keeps only the largest
+  score of each distinct ulp. A continuous tail has distinct ulp values and
+  keeps all its scores.
+
+  Args:
+    t: Scores, any shape.
+    ulp: |e| / u of the same elements, same shape.
+
+  Returns:
+    Up to _DC_ISOLATION_K pairs (t, ulp), in descending order of t.
+  """
+  keep = (t > 0.0) & np.isfinite(ulp)
+  t, ulp = t[keep], ulp[keep]
+  m = 4 * _DC_ISOLATION_K
+  while True:
+    m = min(m, t.size)
+    if m == 0:
+      return ()
+    idx = np.argpartition(t, t.size - m)[t.size - m :]
+    idx = idx[np.argsort(-t[idx], kind="stable")]
+    # The first index of each ulp in descending t holds its largest score.
+    _, first = np.unique(ulp[idx], return_index=True)
+    idx = idx[np.sort(first)]
+    if idx.size >= _DC_ISOLATION_K or m == t.size:
+      break
+    # Grid ties fill the m largest scores. Read more of them.
+    m *= 4
+  return tuple((float(t[i]), float(ulp[i])) for i in idx[:_DC_ISOLATION_K])
+
+
+def _dc_tile_columns(
+    e: np.ndarray, s2: np.ndarray, mk: np.ndarray
+) -> _DcColumnSums:
+  """Column sums of one tile for the column-noise check.
+
+  Args:
+    e: Error, zero outside the mask, shape (rows, L, components).
+    s2: Allowed variance of each element, zero outside the mask, same shape.
+    mk: Element mask, shape (rows, L, 1).
+
+  Returns:
+    The sums. A column without variance keeps its count and its error, so
+    the sums of a leaf do not depend on its row tiles.
+  """
+  # e and s2 are divided by the unit before they are squared, so a quiet
+  # column does not underflow. The unit is at least the largest e**2 of the
+  # column, so no normalized value is above 1. A wide tile has as many
+  # columns as elements, so the steps below work in place on one
+  # tile-sized array at a time.
+  scale = np.maximum(np.max(s2, (0, 2)), np.max(np.square(e), (0, 2)))
+  safe = np.where(scale > 0.0, scale, 1.0)
+  n = np.sum(mk, (0, 2), dtype=float)
+  en = e / np.sqrt(safe)[:, None]
+  mean = np.sum(en, 0) / np.maximum(n, 1.0)[:, None]
+  en -= mean
+  en *= mk
+  m2 = np.sum(np.square(en, out=en), (0, 2))
+  del en
+  s2n = s2 / safe[:, None]
+  s2_sum = np.sum(s2n, (0, 2))
+  s4 = np.sum(np.square(s2n, out=s2n), (0, 2))
+  return _DcColumnSums(n=n, mean=mean, m2=m2, s2=s2_sum, s4=s4, scale=scale)
+
+
+def _dc_column_prior(p: PrecisionSpec, c: float) -> tuple[float, float]:
+  """Returns (C, safety) of the column-noise check for a fitted C.
+
+  The fit sets C from the same elements that it grades. Extra noise in many
+  low-energy columns thus raises C, and C h then allows that noise. The
+  prior of C is q = 10**(-E / 10), with E the expected SQNR of the rounding
+  sources (`expected_sqnr_db`): each source rounds every product once, with
+  noise power q times the energy of the sum. Above q, the check uses q in
+  place of C, and the safety factor falls from _DC_COLUMN_SAFETY at C = q to
+  1 at C = 2 q. A fit with C > q is outside the prior, so the bound then
+  moves from the fitted model to the prior and gets tighter as C grows.
+
+  The prior does not hold when the expected SQNR leaves out a source: a spec
+  without operand dtypes (the caller gives only the output format, and the
+  kernel can round its inputs to a narrower one), integer formats,
+  block-scaled formats (their error follows the largest element of each
+  block, not the element), and an accumulator narrower than float32 with an
+  unknown reduction length. C is then not capped.
+
+  Args:
+    p: The rounding sources of the leaf.
+    c: The fitted C.
+
+  Returns:
+    The C of the column-noise variance, and its safety factor on top of
+    _DC_BLOCK_SAFETY.
+  """
+  names = [*p.operand_dtypes, p.output_dtype, p.accumulator_dtype]
+  if (
+      c <= 0.0
+      or not p.operand_dtypes
+      or _integer_formats(p)
+      or any(n is not None and n.lower() in BLOCK_SCALED_FORMATS for n in names)
+      or (
+          p.accumulator_dtype is not None
+          and p.reduction_length is None
+          and _format_sqnr_db(p.accumulator_dtype) is not None
+      )
+      or (exp := expected_sqnr_db(p)) is None
+  ):
+    return c, _DC_COLUMN_SAFETY
+  q = 10.0 ** (-exp[0] / 10.0)
+  if c <= q:
+    return c, _DC_COLUMN_SAFETY
+  return q, max(1.0, _DC_COLUMN_SAFETY * q / c)
+
+
+def _dc_column_worst(
+    cols: dict[tuple[int, int], _DcColumnSums], alpha: float, safety: float
+) -> tuple[float, float] | None:
+  """Column-noise check over the column sums of a leaf.
+
+  The check removes the mean of e from each column and component. A column
+  of a matmul output shares one column of the right operand, so with a
+  left operand of nonzero mean, the honest error of a column has a common
+  part that does not average out over the rows. A gain error on a column of
+  zero-mean output has no such mean, so the check still sees it.
+
+  Args:
+    cols: Column sums per (shard index, first column of the tile).
+    alpha: The leaf false-alarm rate.
+    safety: Safety factor of `_dc_column_prior`.
+
+  Returns:
+    (R_j, bound) at the column with the largest R_j / bound, with R_j =
+    sum_j (e - mean_j e)**2 / ((1 - 1 / n_j) sum_j sigma**2) over the
+    columns with at least _DC_MIN_COLUMN elements and a positive variance.
+    None when no column is tested.
+  """
+  parts = []
+  for s in cols.values():
+    ok = (s.n >= _DC_MIN_COLUMN) & (s.s2 > 0.0)
+    if np.any(ok):
+      parts.append((s.m2[ok], s.s2[ok] * (1.0 - 1.0 / s.n[ok]), s.s4[ok]))
+  n_cols = sum(p[0].size for p in parts)
+  if not n_cols:
+    return None
+  z_col = _dc_z(alpha / n_cols)
+  best, worst = -1.0, None
+  for m2, s2, s4 in parts:
+    with np.errstate(all="ignore"):
+      ratio = m2 / s2
+      n_eff = np.where(s4 > 0.0, np.square(s2) / s4, 1.0)
+    # A ratio that is not finite fails, so that it cannot hide the other
+    # columns from the argmax.
+    ratio = np.where(np.isnan(ratio), np.inf, ratio)
+    bound = _DC_BLOCK_SAFETY * safety * _dc_chi2_upper(n_eff, z_col)
+    j = int(np.argmax(ratio / bound))
+    if ratio[j] / bound[j] > best:
+      best, worst = ratio[j] / bound[j], (float(ratio[j]), float(bound[j]))
+  return worst
+
+
+def _dc_isolation_p(top: Sequence[float]) -> float:
+  """Returns the p-value that the largest score stands apart from the rest.
+
+  For the k largest of many values from an exponential tail, the normalized
+  spacings D_i = i (x_i - x_(i+1)) are independent with one mean (Renyi).
+  F = D_1 / mean(D_2 .. D_(k-1)) then follows an F(2, 2(k - 2)) law, with
+  P(F > f) = (1 + f / (k - 2))**-(k - 2). The test uses x = log t: the log
+  of a normal, Student-t or lognormal score has a tail that is exponential
+  or lighter, so the law holds or is conservative for these tails. On t
+  itself, it is anticonservative for a power-law tail. A spike that a
+  candidate adds on top of honest noise makes D_1 large.
+
+  Args:
+    top: The largest distinct positive scores, in descending order.
+
+  Returns:
+    The p-value, or 1 when there are fewer than 3 scores or the spacings
+    after the first are all zero.
+  """
+  t = np.asarray(top, dtype=float)
+  t = t[t > 0.0]
+  k = t.size
+  if k < 3:
+    return 1.0
+  x = np.log(t)
+  d = np.arange(1, k) * (x[:-1] - x[1:])
+  rest = float(np.mean(d[1:]))
+  if rest <= 0.0:
+    return 1.0
+  return float((1.0 + d[0] / rest / (k - 2)) ** -(k - 2))
 
 
 def _dc_tile_corr(
@@ -3235,6 +3644,130 @@ def _dc_tile_corr(
   return _DcCorrResult(min_ac, worst)
 
 
+# Report field name of each kind of `sqnr_stats.DcWindowSums`.
+_DC_CORR_NAMES = types.MappingProxyType({
+    "centered": "centered_corr_snr_db",
+    "diff": "diff_corr_snr_db",
+    "plaquette": "plaquette_corr_snr_db",
+})
+
+
+def _dc_corr_from_sums(
+    parts: Sequence[sqnr_stats.DcWindowSums],
+    b_gate: float,
+    z_cor: float,
+    eps_sq: float,
+) -> _DcCorrResult:
+  """`_dc_tile_corr` of one tile from the window sums of a device kernel.
+
+  Args:
+    parts: The window sums of each transform, from
+      `sqnr_stats.dc_window_corr_partials`.
+    b_gate: The noise floor b that `_dc_spatial` adds to the gate variance of
+      each element.
+    z_cor: Normal score of the per-window false-alarm rate.
+    eps_sq: finfo(reference dtype).eps ** 2.
+
+  Returns:
+    The reductions of the tile.
+  """
+  min_ac = None
+  worst: dict[str, tuple[float, float]] = {}
+  for p in parts:
+    name = _DC_CORR_NAMES[p.kind]
+    cnt = p.cnt[:, None]
+    p_db, p_fl = _dc_window_gate(
+        name,
+        p.cnt,
+        p.syy,
+        p.scc,
+        p.syc,
+        p.see,
+        2.0 * p.sey + p.see,
+        p.q + p.terms * b_gate * cnt,
+        _DC_RESOLVE_EPS_FACTOR * eps_sq * p.y2,
+        z_cor,
+        rss=p.srr,
+    )
+    if np.all(np.isnan(p_db)):
+      continue
+    min_ac = _min_or_none(min_ac, float(np.nanmin(p_db)))
+    _dc_keep_worst_gap(worst, name, p_db, p_fl)
+  return _DcCorrResult(min_ac, worst)
+
+
+def _dc_corr_device_pass(
+    ctx: _LeafContext,
+    fmts: Sequence[_DcFormat],
+    b_gate: float,
+    z_cor: float,
+) -> _DcCorrResult | None:
+  """The AC-correlation check of `_dc_spatial` with the window sums on a device.
+
+  The device path runs only for a leaf of device arrays with at least
+  _DC_DEVICE_MIN_TILES row tiles of one layout and the float32 kernel dtype,
+  on a backend whose `ArrayOps` have the methods that the kernel needs. A tile
+  of a layout with fewer tiles, and a tile whose values are outside the range
+  of the kernel, are computed on the host.
+
+  Args:
+    ctx: The leaf context.
+    fmts: The output of `_dc_formats`.
+    b_gate: The noise floor of the correlation gate, per element.
+    z_cor: Normal score of the per-window false-alarm rate.
+
+  Returns:
+    The reductions of the leaf, or None when the leaf takes the host path.
+  """
+  runner = ctx.runner
+  if (
+      runner is None
+      or len(ctx.row_tiles) < _DC_DEVICE_MIN_TILES
+      or not runner.supports(*sqnr_stats.DC_WINDOW_CORR_OPS)
+      or any(runner.kernel_dtype(r, c) != "float32" for r, c in ctx.pairs)
+  ):
+    return None
+  # The kernel compiles once per tile layout. A layout with few tiles, such
+  # as the last tile of a shard, is computed on the host.
+  counts = collections.Counter(
+      sqnr_stats.dc_tile_layout(runner.tile_shape(ctx.pairs[s_i][0], sl))
+      for s_i, sl in ctx.row_tiles
+  )
+  layouts = {
+      layout
+      for layout, count in counts.items()
+      if count >= _DC_DEVICE_MIN_TILES and math.prod(layout) > 0
+  }
+  if not layouts:
+    return None
+
+  def start(s_i: int, sl: tuple[slice, ...]) -> Any:
+    ref, cand = ctx.pairs[s_i]
+    if sqnr_stats.dc_tile_layout(runner.tile_shape(ref, sl)) not in layouts:
+      return None
+    return runner.start_dc_window_corr(
+        "float32", ref, cand, sl, ctx.shift, fmts, _DC_CORR_WINDOW
+    )
+
+  def host(s_i: int, sl: tuple[slice, ...]) -> _DcCorrResult:
+    y, c, vu, m, h = _dc_tile(ctx, s_i, sl, fmts)
+    if y.size == 0:
+      return _DcCorrResult()
+    v_gate = np.where(m[..., None], vu + b_gate, 0.0)
+    return _dc_tile_corr(y, c, v_gate, m, h, z_cor, ctx.eps_sq)
+
+  corr = _DcCorrResult()
+  results = sqnr_stats.run_tiles(runner, ctx.row_tiles, start, host)
+  for (s_i, sl), res in zip(ctx.row_tiles, results, strict=True):
+    if res is None:
+      # A value outside the range of the kernel.
+      res = host(s_i, sl)
+    elif not isinstance(res, _DcCorrResult):
+      res = _dc_corr_from_sums(res, b_gate, z_cor, ctx.eps_sq)
+    corr = _dc_merge_corr(corr, res)
+  return corr
+
+
 def _dc_keep_worst_gap(
     worst: dict[str, tuple[float, float]],
     name: str,
@@ -3278,7 +3811,13 @@ def _dc_merge_blocks(a: _DcBlockResult, b: _DcBlockResult) -> _DcBlockResult:
 def _dc_merge_spikes(a: _DcSpikeResult, b: _DcSpikeResult) -> _DcSpikeResult:
   """Merges the spike reductions of two tile sets."""
   worst = b.worst if b.worst[0] > a.worst[0] else a.worst
-  return _DcSpikeResult(worst, max(a.max_ulp, b.max_ulp))
+  best: dict[float, float] = {}
+  for t, ulp in a.top + b.top:
+    best[ulp] = max(best.get(ulp, 0.0), t)
+  top = sorted(((t, ulp) for ulp, t in best.items()), reverse=True)
+  return _DcSpikeResult(
+      worst, max(a.max_ulp, b.max_ulp), tuple(top[:_DC_ISOLATION_K])
+  )
 
 
 def _dc_merge_corr(a: _DcCorrResult, b: _DcCorrResult) -> _DcCorrResult:
@@ -3295,6 +3834,9 @@ def _dc_spatial_report(
     corr: _DcCorrResult,
     spk_bound: float,
     loc: str,
+    *,
+    z_spk: float,
+    column: tuple[float, float] | None,
 ) -> tuple[dict[str, float | None], list[str]]:
   """Turns the leaf reductions of `_dc_spatial` into metrics and reasons.
 
@@ -3304,6 +3846,9 @@ def _dc_spatial_report(
     corr: AC-correlation reductions of the leaf.
     spk_bound: Spike bound in sigma units.
     loc: Leaf name for messages.
+    z_spk: z(alpha / 2N), the spike bound without _DC_SPIKE_SAFETY. The
+      isolated-spike test runs only when the largest score is above it.
+    column: (R_j, bound) of `_dc_column_worst`, or None.
 
   Returns:
     A tuple (metrics, reasons). metrics maps report field names to values.
@@ -3333,6 +3878,25 @@ def _dc_spatial_report(
     reasons.append(
         f"{loc}: max_error_ulp {_fmt2(t_max * k_u)} > {_fmt2(spk_bound * k_u)}"
     )
+  elif spikes.top and spikes.top[0][0] > z_spk:
+    # The largest score is above the normal bound but inside the safety
+    # factor, which covers heavy-tailed honest error. Such a tail raises the
+    # other top scores too. A single added spike stands apart from them.
+    # The gate uses the scores of the test itself, so that a shard outside
+    # the test cannot open it for the others.
+    p = _dc_isolation_p(sorted({t for t, _ in spikes.top}, reverse=True))
+    metrics["isolated_error_p"] = p
+    if p < _DC_ISOLATION_P:
+      reasons.append(f"{loc}: isolated_error_p {p:.2e} < {_DC_ISOLATION_P:.0e}")
+  if column is not None:
+    r_j, bound = column
+    r_db = 10.0 * math.log10(max(r_j, 1e-300))
+    metrics["max_column_noise_ratio_db"] = r_db
+    if r_j > bound:
+      reasons.append(
+          f"{loc}: max_column_noise_ratio_db {_fmt2(r_db)}"
+          f" > {_fmt2(10.0 * math.log10(bound))}"
+      )
   metrics["min_ac_snr_db"] = corr.min_ac_db
   for name, (p_db, p_fl) in sorted(corr.worst.items()):
     reasons.append(f"{loc}: {name} {_fmt2(p_db)} < {_fmt2(p_fl)}")
@@ -3374,10 +3938,11 @@ def _dc_spatial(
     n_blocks: int,
     loc: str,
 ) -> tuple[dict[str, float | None], list[str]]:
-  """Block noise, spike and AC correlation over the row tiles.
+  """Block noise, spike, column noise and AC correlation over the row tiles.
 
-  Each tile is read once and reduced by the three checks before the next one
-  is read, so the memory use is O(tile) and does not grow with the leaf.
+  Each tile is read once and reduced by the checks before the next one is
+  read. The memory use is O(tile), plus O(columns) column sums for each
+  shard with at least _DC_MIN_COLUMN rows. It does not grow with the rows.
 
   Args:
     ctx: The leaf context.
@@ -3412,7 +3977,22 @@ def _dc_spatial(
   # probe tests).
   b_res = _DC_RESOLVE_EPS_FACTOR * ctx.eps_sq * ctx.sig / max(ctx.n_finite, 1)
   b_gate = min(fit.b_plain, b_res)
+  # The column-noise check caps C at the prior q of the rounding sources (see
+  # `_dc_column_prior`).
+  c_col, col_safety = _dc_column_prior(ctx.precision, fit.c)
+  # A shard with fewer rows than _DC_MIN_COLUMN has no tested column, so it
+  # keeps no column sums. Thus a 1-D or shallow shard does not hold sums for
+  # each of its many columns.
+  col_shards = {
+      s_i
+      for s_i, (ref, _) in enumerate(ctx.pairs)
+      if math.prod(_shape_dtype(ref, ctx.read)[0][:-1]) >= _DC_MIN_COLUMN
+  }
   blocks, spikes, corr = _DcBlockResult(), _DcSpikeResult(), _DcCorrResult()
+  cols: dict[tuple[int, int], _DcColumnSums] = {}
+  corr_on_device = _dc_corr_device_pass(ctx, fmts, b_gate, z_cor)
+  if corr_on_device is not None:
+    corr = corr_on_device
   for s_i, sl in ctx.row_tiles:
     y, c, vu, m, h = _dc_tile(ctx, s_i, sl, fmts)
     if y.size == 0:
@@ -3426,31 +4006,65 @@ def _dc_spatial(
     # With C = 0 the energy term adds nothing, so the energy is not computed.
     # No check depends on this condition.
     en = _dc_energy(fit.cols, s_i, sl, y, m) if fit.c > 0.0 else None
+    # A shard without an energy term in a leaf with C > 0 uses a fallback
+    # model, which can be too small for its large columns. Its tiles stay out
+    # of the column-noise check and the isolated-spike test. The spike bound
+    # still applies to them.
+    uses_fallback = en is None and fit.c > 0.0
+    s2_col = None
     if en is not None:
       s2, s2_zero = fit.a * v + fit.b + fit.c * np.maximum(en, y2), fit.s2_zero
-    elif fit.c > 0.0:
+      s2_col = fit.a * v + fit.b + c_col * np.maximum(en, y2)
+    elif uses_fallback:
       # The shard has no energy term, so the B of `_dc_fit_energy` lacks the
       # noise that C h holds. The fit of `_dc_fit` has it in B.
       s2, s2_zero = fit.a_plain * v + fit.b_plain, fit.s2_zero_plain
     else:
       s2, s2_zero = fit.a * v + fit.b, fit.s2_zero
+      s2_col = s2
     s2 = np.where(mk, s2, 0.0)
     e2 = np.square(e)
     blocks = _dc_merge_blocks(
         blocks, _dc_tile_blocks(y, e2, s2, mk, s2_zero, bs, z_blk)
     )
+    if s2_col is not None and s_i in col_shards:
+      part = _dc_tile_columns(
+          np.where(mk, e, 0.0), np.where(mk, s2_col, 0.0), mk
+      )
+      key = (s_i, (sl[-1].start or 0) if sl else 0)
+      cols[key] = part if key not in cols else cols[key].merge(part)
+      # The sums of a wide tile are as large as the tile. Free them before
+      # the other checks of the tile run.
+      del part
     # An honest kernel can flush an element with y**2 below b_res to zero, so
     # the spike bound of such an element also allows e**2 = y**2. The block
     # check does not get this term: a block of such elements next to larger
     # ones still has its own noise bound.
     s2_spk = s2 + np.where(mk & (y2 < b_res), y2, 0.0)
-    spikes = _dc_merge_spikes(spikes, _dc_tile_spike(e, v, s2_spk))
+    tile_spikes = _dc_tile_spike(e, v, s2_spk)
+    if uses_fallback:
+      tile_spikes = dataclasses.replace(tile_spikes, top=())
+    spikes = _dc_merge_spikes(spikes, tile_spikes)
+    if corr_on_device is not None:
+      continue
+    # The correlation pass holds the window arrays of each transform. Free
+    # the arrays of the other checks first, so that the peak memory per tile
+    # does not grow.
+    del e, e2, en, s2, s2_col, s2_spk, v, y2
     v_gate = np.where(mk, vu + b_gate, 0.0)
     corr = _dc_merge_corr(
         corr, _dc_tile_corr(y, c, v_gate, m, h, z_cor, ctx.eps_sq)
     )
   spk_bound = _DC_SPIKE_SAFETY * z_spk
-  return _dc_spatial_report(blocks, spikes, corr, spk_bound, loc)
+  return _dc_spatial_report(
+      blocks,
+      spikes,
+      corr,
+      spk_bound,
+      loc,
+      z_spk=z_spk,
+      column=_dc_column_worst(cols, alpha, col_safety),
+  )
 
 
 @dataclasses.dataclass(frozen=True)
@@ -3912,11 +4526,18 @@ def _derived_checks(
      the block.
   2. Spike: max |e| / sigma above z(1 - alpha / (2 N)) * _DC_SPIKE_SAFETY.
      sigma**2 also allows e**2 = y**2 where y**2 is below the resolution of
-     the reference dtype.
+     the reference dtype. When max |e| / sigma is above z(1 - alpha / (2 N))
+     but inside the safety factor, the largest score must not stand apart
+     from the next ones (`_dc_isolation_p`).
   3. AC correlation (centered, first difference, mixed difference) on windows
      of _DC_CORR_WINDOW elements, as in `_dc_window_corr`.
   4. Input delta: equality, gain, sign count and correlation, as in
      `_dc_input_delta`.
+  5. Column noise: R_j = sum_j e**2 / sum_j sigma**2 over each column of at
+     least _DC_MIN_COLUMN elements, with C capped at its prior
+     (`_dc_column_prior`). Fails when R_j is above the 1 - alpha / n_columns
+     quantile of chi2_n / n times _DC_BLOCK_SAFETY and the column safety
+     factor.
 
   Args:
     ctx: The leaf context.
@@ -3925,8 +4546,8 @@ def _derived_checks(
 
   Returns:
     Metrics max_block_noise_ratio_db, min_block_sqnr_db, max_error_ulp,
-    min_ac_snr_db, centered_snr_db and min_delta_sqnr_db, and the failed
-    checks.
+    max_column_noise_ratio_db, isolated_error_p, min_ac_snr_db,
+    centered_snr_db and min_delta_sqnr_db, and the failed checks.
   """
   fmts = _dc_formats(ctx)
   a_fit, b_fit, v_min, n_blocks, cols = _dc_fit(ctx, fmts)

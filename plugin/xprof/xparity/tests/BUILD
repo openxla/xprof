@@ -327,6 +327,7 @@ pytype_strict_contrib_test(
 pytype_strict_contrib_test(
     name = "sqnr_stats_jax_test",
     srcs = ["sqnr_stats_jax_test.py"],
+    shard_count = 4,
     deps = [
         "//plugin/xprof/xparity:sqnr",
         "//plugin/xprof/xparity:sqnr_stats",

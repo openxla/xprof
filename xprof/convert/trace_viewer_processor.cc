@@ -54,7 +54,8 @@ absl::Status TraceViewerProcessor::ProcessSession(
   }
 
   google::protobuf::Arena arena;
-  TF_ASSIGN_OR_RETURN(XSpace * xspace, session_snapshot.GetXSpace(0, &arena));
+  TF_ASSIGN_OR_RETURN(XSpace * xspace, tensorflow::profiler::GetSanitizedXSpace(
+                                           session_snapshot, 0, &arena));
   PreprocessSingleHostXSpace(xspace, /*step_grouping=*/true,
                              /*derived_timeline=*/true);
   LOG(INFO) << "PreprocessSingleHostXSpace done. Duration: "

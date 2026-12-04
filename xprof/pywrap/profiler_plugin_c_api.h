@@ -49,6 +49,16 @@ EXPORT_C char* XSpaceToToolsData(
     const int* option_types, int num_options, char** result_data,
     size_t* result_data_size, bool* success);
 
+// Same as XSpaceToToolsData, and when `status_code` is non-NULL writes the
+// canonical absl::StatusCode integer (0 = kOk, 3 = kInvalidArgument,
+// 5 = kNotFound, etc.) to `*status_code`.
+EXPORT_C char* XSpaceToToolsDataWithStatus(
+    const char** xspace_paths, size_t num_xspace_paths, const char* tool_name,
+    const char** option_keys, const char** option_string_vals,
+    const int* option_int_vals, const bool* option_bool_vals,
+    const int* option_types, int num_options, char** result_data,
+    size_t* result_data_size, bool* success, int* status_code);
+
 EXPORT_C char* XSpaceToToolsDataFromByteString(
     const char** xspace_strings, const size_t* xspace_string_sizes,
     const char** xspace_paths, size_t num_xspaces, const char* tool_name,
@@ -56,6 +66,16 @@ EXPORT_C char* XSpaceToToolsDataFromByteString(
     const int* option_int_vals, const bool* option_bool_vals,
     const int* option_types, int num_options, char** result_data,
     size_t* result_data_size, bool* success);
+
+// Same as XSpaceToToolsDataFromByteString, and when `status_code` is non-NULL
+// writes the canonical absl::StatusCode integer to `*status_code`.
+EXPORT_C char* XSpaceToToolsDataFromByteStringWithStatus(
+    const char** xspace_strings, const size_t* xspace_string_sizes,
+    const char** xspace_paths, size_t num_xspaces, const char* tool_name,
+    const char** option_keys, const char** option_string_vals,
+    const int* option_int_vals, const bool* option_bool_vals,
+    const int* option_types, int num_options, char** result_data,
+    size_t* result_data_size, bool* success, int* status_code);
 
 // Starts the process-wide gRPC worker server on the first call; subsequent
 // calls are no-ops. Passing NULL or "" for `logdir` leaves root selection to

@@ -51,6 +51,44 @@ char* StatusToCError(const absl::Status& status) {
   return strdup(status.ToString().c_str());
 }
 
+char* StatusToCErrorWithCode(const absl::Status& status, int* status_code) {
+  if (status_code != nullptr) {
+    *status_code = static_cast<int>(status.code());
+  }
+  return StatusToCError(status);
+}
+
+char* PopulateToolDataCOutputs(const xprof::pywrap::ToolDataResult& result,
+                               char** result_data, size_t* result_data_size,
+                               bool* success, int* status_code) {
+  if (result_data != nullptr) {
+    if (!result.data.empty()) {
+      // Allocate with malloc since caller frees via FreeString, and strdup
+      // cannot handle binary payloads containing null bytes.
+      *result_data = static_cast<char*>(malloc(result.data.size()));
+      if (*result_data == nullptr) {
+        return StatusToCErrorWithCode(
+            absl::ResourceExhaustedError(
+                "Failed to allocate memory for result_data"),
+            status_code);
+      }
+      memcpy(*result_data, result.data.data(), result.data.size());
+    } else {
+      *result_data = nullptr;
+    }
+  }
+  if (result_data_size != nullptr) {
+    *result_data_size = result.data.size();
+  }
+  if (success != nullptr) {
+    *success = result.ok();
+  }
+  if (status_code != nullptr) {
+    *status_code = static_cast<int>(result.status_code);
+  }
+  return nullptr;
+}
+
 }  // namespace
 
 extern "C" {
@@ -146,22 +184,27 @@ EXPORT_C char* GetSnapshot(const char* service_addr, const char* logdir) {
   return StatusToCError(status);
 }
 
-EXPORT_C char* XSpaceToToolsData(
+EXPORT_C char* XSpaceToToolsDataWithStatus(
     const char** xspace_paths, size_t num_xspace_paths, const char* tool_name,
     const char** option_keys, const char** option_string_vals,
     const int* option_int_vals, const bool* option_bool_vals,
     const int* option_types, int num_options, char** result_data,
-    size_t* result_data_size, bool* success) {
-  if (result_data) *result_data = nullptr;
-  if (result_data_size) *result_data_size = 0;
-  if (success) *success = false;
+    size_t* result_data_size, bool* success, int* status_code) {
+  if (result_data != nullptr) *result_data = nullptr;
+  if (result_data_size != nullptr) *result_data_size = 0;
+  if (success != nullptr) *success = false;
+  if (status_code != nullptr) {
+    *status_code = static_cast<int>(absl::StatusCode::kOk);
+  }
   if (tool_name == nullptr) {
-    return StatusToCError(
-        absl::InvalidArgumentError("tool_name must be non-NULL"));
+    return StatusToCErrorWithCode(
+        absl::InvalidArgumentError("tool_name must be non-NULL"), status_code);
   }
   if (num_xspace_paths > 0 && xspace_paths == nullptr) {
-    return StatusToCError(absl::InvalidArgumentError(
-        "xspace_paths must be non-NULL if num_xspace_paths > 0"));
+    return StatusToCErrorWithCode(
+        absl::InvalidArgumentError(
+            "xspace_paths must be non-NULL if num_xspace_paths > 0"),
+        status_code);
   }
 
   std::vector<std::string> paths;
@@ -172,65 +215,63 @@ EXPORT_C char* XSpaceToToolsData(
     }
   }
 
-  auto tool_options_or =
+  absl::StatusOr<ToolOptions> tool_options =
       ToolOptionsFromCArrays(option_keys, option_string_vals, option_int_vals,
                              option_bool_vals, option_types, num_options);
-  if (!tool_options_or.ok()) {
-    return StatusToCError(tool_options_or.status());
+  if (!tool_options.ok()) {
+    return StatusToCErrorWithCode(tool_options.status(), status_code);
   }
-  ToolOptions tool_options = std::move(*tool_options_or);
 
-  absl::StatusOr<std::pair<std::string, bool>> result =
-      xprof::pywrap::XSpaceToToolsData(std::move(paths), tool_name,
-                                       tool_options);
+  absl::StatusOr<xprof::pywrap::ToolDataResult> result =
+      xprof::pywrap::XSpaceToToolsDataWithStatus(std::move(paths), tool_name,
+                                                 *tool_options);
 
   if (!result.ok()) {
-    return StatusToCError(result.status());
+    return StatusToCErrorWithCode(result.status(), status_code);
   }
 
-  if (result_data) {
-    if (!result->first.empty()) {
-      // We allocate with malloc since we expect caller to free, but strdup
-      // does not support binary data (it stops at null termination).
-      *result_data = (char*)malloc(result->first.size());
-      if (!*result_data) {
-        return StatusToCError(absl::ResourceExhaustedError(
-            "Failed to allocate memory for result_data"));
-      }
-      memcpy(*result_data, result->first.data(), result->first.size());
-    } else {
-      *result_data = nullptr;
-    }
-  }
-  if (result_data_size) {
-    *result_data_size = result->first.size();
-  }
-  if (success) {
-    *success = result->second;
-  }
-  return nullptr;
+  return PopulateToolDataCOutputs(*result, result_data, result_data_size,
+                                  success, status_code);
 }
 
-EXPORT_C char* XSpaceToToolsDataFromByteString(
+EXPORT_C char* XSpaceToToolsData(
+    const char** xspace_paths, size_t num_xspace_paths, const char* tool_name,
+    const char** option_keys, const char** option_string_vals,
+    const int* option_int_vals, const bool* option_bool_vals,
+    const int* option_types, int num_options, char** result_data,
+    size_t* result_data_size, bool* success) {
+  return XSpaceToToolsDataWithStatus(
+      xspace_paths, num_xspace_paths, tool_name, option_keys,
+      option_string_vals, option_int_vals, option_bool_vals, option_types,
+      num_options, result_data, result_data_size, success,
+      /*status_code=*/nullptr);
+}
+
+EXPORT_C char* XSpaceToToolsDataFromByteStringWithStatus(
     const char** xspace_strings, const size_t* xspace_string_sizes,
     const char** xspace_paths, size_t num_xspaces, const char* tool_name,
     const char** option_keys, const char** option_string_vals,
     const int* option_int_vals, const bool* option_bool_vals,
     const int* option_types, int num_options, char** result_data,
-    size_t* result_data_size, bool* success) {
-  if (result_data) *result_data = nullptr;
-  if (result_data_size) *result_data_size = 0;
-  if (success) *success = false;
+    size_t* result_data_size, bool* success, int* status_code) {
+  if (result_data != nullptr) *result_data = nullptr;
+  if (result_data_size != nullptr) *result_data_size = 0;
+  if (success != nullptr) *success = false;
+  if (status_code != nullptr) {
+    *status_code = static_cast<int>(absl::StatusCode::kOk);
+  }
   if (tool_name == nullptr) {
-    return StatusToCError(
-        absl::InvalidArgumentError("tool_name must be non-NULL"));
+    return StatusToCErrorWithCode(
+        absl::InvalidArgumentError("tool_name must be non-NULL"), status_code);
   }
   if (num_xspaces > 0 &&
       (xspace_strings == nullptr || xspace_string_sizes == nullptr ||
        xspace_paths == nullptr)) {
-    return StatusToCError(absl::InvalidArgumentError(
-        "xspace_strings, xspace_string_sizes, and xspace_paths must be "
-        "non-NULL if num_xspaces > 0"));
+    return StatusToCErrorWithCode(
+        absl::InvalidArgumentError(
+            "xspace_strings, xspace_string_sizes, and xspace_paths must be "
+            "non-NULL if num_xspaces > 0"),
+        status_code);
   }
 
   std::vector<std::string> strings;
@@ -251,41 +292,37 @@ EXPORT_C char* XSpaceToToolsDataFromByteString(
     }
   }
 
-  auto tool_options_or =
+  absl::StatusOr<ToolOptions> tool_options =
       ToolOptionsFromCArrays(option_keys, option_string_vals, option_int_vals,
                              option_bool_vals, option_types, num_options);
-  if (!tool_options_or.ok()) {
-    return StatusToCError(tool_options_or.status());
+  if (!tool_options.ok()) {
+    return StatusToCErrorWithCode(tool_options.status(), status_code);
   }
-  ToolOptions tool_options = std::move(*tool_options_or);
 
-  absl::StatusOr<std::pair<std::string, bool>> result =
-      xprof::pywrap::XSpaceToToolsDataFromByteString(
-          std::move(strings), std::move(paths), tool_name, tool_options);
+  absl::StatusOr<xprof::pywrap::ToolDataResult> result =
+      xprof::pywrap::XSpaceToToolsDataFromByteStringWithStatus(
+          std::move(strings), std::move(paths), tool_name, *tool_options);
 
   if (!result.ok()) {
-    return StatusToCError(result.status());
+    return StatusToCErrorWithCode(result.status(), status_code);
   }
 
-  if (result_data) {
-    if (!result->first.empty()) {
-      *result_data = (char*)malloc(result->first.size());
-      if (!*result_data) {
-        return StatusToCError(absl::ResourceExhaustedError(
-            "Failed to allocate memory for result_data"));
-      }
-      memcpy(*result_data, result->first.data(), result->first.size());
-    } else {
-      *result_data = nullptr;
-    }
-  }
-  if (result_data_size) {
-    *result_data_size = result->first.size();
-  }
-  if (success) {
-    *success = result->second;
-  }
-  return nullptr;
+  return PopulateToolDataCOutputs(*result, result_data, result_data_size,
+                                  success, status_code);
+}
+
+EXPORT_C char* XSpaceToToolsDataFromByteString(
+    const char** xspace_strings, const size_t* xspace_string_sizes,
+    const char** xspace_paths, size_t num_xspaces, const char* tool_name,
+    const char** option_keys, const char** option_string_vals,
+    const int* option_int_vals, const bool* option_bool_vals,
+    const int* option_types, int num_options, char** result_data,
+    size_t* result_data_size, bool* success) {
+  return XSpaceToToolsDataFromByteStringWithStatus(
+      xspace_strings, xspace_string_sizes, xspace_paths, num_xspaces, tool_name,
+      option_keys, option_string_vals, option_int_vals, option_bool_vals,
+      option_types, num_options, result_data, result_data_size, success,
+      /*status_code=*/nullptr);
 }
 
 EXPORT_C void StartGrpcServer(int port, int max_concurrent_requests,

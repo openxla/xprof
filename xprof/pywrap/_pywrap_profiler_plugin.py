@@ -19,6 +19,28 @@ class OptionType(enum.IntEnum):
   STRING = 2
 
 
+class StatusCode(enum.IntEnum):
+  """Canonical absl::StatusCode integer values returned by the C API."""
+
+  OK = 0
+  CANCELLED = 1
+  UNKNOWN = 2
+  INVALID_ARGUMENT = 3
+  DEADLINE_EXCEEDED = 4
+  NOT_FOUND = 5
+  ALREADY_EXISTS = 6
+  PERMISSION_DENIED = 7
+  RESOURCE_EXHAUSTED = 8
+  FAILED_PRECONDITION = 9
+  ABORTED = 10
+  OUT_OF_RANGE = 11
+  UNIMPLEMENTED = 12
+  INTERNAL = 13
+  UNAVAILABLE = 14
+  DATA_LOSS = 15
+  UNAUTHENTICATED = 16
+
+
 @dataclasses.dataclass
 class PackedOptions:
   """Packed options for the C API.
@@ -83,10 +105,27 @@ _lib.FreeString.argtypes = [ctypes.c_void_p]
 _lib.FreeString.restype = None
 
 
-def _check_error(err_ptr: int | None) -> None:
+class ToolDataError(RuntimeError):
+  """C API error raised with a canonical absl::StatusCode.
+
+  Attributes:
+    status_code: Canonical `StatusCode` integer returned by the C API.
+  """
+
+  def __init__(self, message: str, status_code: int) -> None:
+    """Initializes the error with its message and canonical status code."""
+    super().__init__(message)
+    self.status_code = status_code
+
+
+def _check_error(err_ptr: int | None, status_code: int | None = None) -> None:
   if err_ptr:
-    err_msg = ctypes.string_at(err_ptr).decode("utf-8")
-    _lib.FreeString(err_ptr)
+    try:
+      err_msg = ctypes.string_at(err_ptr).decode("utf-8", errors="replace")
+    finally:
+      _lib.FreeString(err_ptr)
+    if status_code is not None:
+      raise ToolDataError(err_msg, status_code)
     raise RuntimeError(err_msg)
 
 
@@ -340,7 +379,7 @@ _lib.XSpaceToToolsData.restype = ctypes.c_void_p
 
 
 def xspace_to_tools_data(
-    xspace_paths: Sequence[os.PathLike[str]],
+    xspace_paths: Sequence[os.PathLike[str] | str],
     tool_name: str,
     options: Mapping[str, Any] | None = None,
 ) -> tuple[bytes, bool]:
@@ -356,6 +395,40 @@ def xspace_to_tools_data(
     tools data as bytes, and success_flag is True if the conversion was
     successful.
   """
+  data, success, _ = xspace_to_tools_data_with_status(
+      xspace_paths, tool_name, options
+  )
+  return data, success
+
+
+_lib.XSpaceToToolsDataWithStatus.argtypes = [
+    *_lib.XSpaceToToolsData.argtypes,
+    ctypes.POINTER(ctypes.c_int),
+]
+_lib.XSpaceToToolsDataWithStatus.restype = ctypes.c_void_p
+
+
+def xspace_to_tools_data_with_status(
+    xspace_paths: Sequence[os.PathLike[str] | str],
+    tool_name: str,
+    options: Mapping[str, Any] | None = None,
+) -> tuple[bytes, bool, int]:
+  """Converts XSpaces to tools data and returns the canonical status code.
+
+  Args:
+    xspace_paths: List of XSpace paths.
+    tool_name: Name of the tool.
+    options: Dictionary of options.
+
+  Returns:
+    A tuple of (result_bytes, success_flag, status_code), where status_code is
+    an absl::StatusCode integer matching `StatusCode`.
+
+  Raises:
+    ToolDataError: If the C API returns a non-NULL error string (for example,
+      invalid arguments, cache-clear failure, or allocation failure). The
+      exception's `status_code` attribute holds the canonical `StatusCode`.
+  """
   packed = _pack_options(options or {})
 
   c_paths = (ctypes.c_char_p * len(xspace_paths))()
@@ -366,8 +439,9 @@ def xspace_to_tools_data(
   result_ptr = ctypes.c_void_p()
   result_size = ctypes.c_size_t(0)
   success = ctypes.c_bool(False)
+  status_code = ctypes.c_int(int(StatusCode.OK))
 
-  err = _lib.XSpaceToToolsData(
+  err = _lib.XSpaceToToolsDataWithStatus(
       c_paths,
       len(xspace_paths),
       _encode_optional_str(tool_name),
@@ -380,18 +454,21 @@ def xspace_to_tools_data(
       ctypes.byref(result_ptr),
       ctypes.byref(result_size),
       ctypes.byref(success),
+      ctypes.byref(status_code),
   )
-  _check_error(err)
   # Keep Python objects alive until the C API call completes.
   _ = packed.keep_alive
   _ = paths_keep_alive
+  _check_error(err, status_code.value)
 
   if not result_ptr:
-    return b"", success.value
+    return b"", success.value, status_code.value
 
-  res_bytes = ctypes.string_at(result_ptr, result_size.value)
-  _lib.FreeString(result_ptr)
-  return (res_bytes, success.value)
+  try:
+    res_bytes = ctypes.string_at(result_ptr, result_size.value)
+  finally:
+    _lib.FreeString(result_ptr)
+  return (res_bytes, success.value, status_code.value)
 
 
 _lib.XSpaceToToolsDataFromByteString.argtypes = [
@@ -430,6 +507,42 @@ def xspace_to_tools_data_from_byte_string(
   Returns:
     A tuple of (result_bytes, success_flag).
   """
+  data, success, _ = xspace_to_tools_data_from_byte_string_with_status(
+      xspace_strings, filenames_list, tool_name, options
+  )
+  return data, success
+
+
+_lib.XSpaceToToolsDataFromByteStringWithStatus.argtypes = [
+    *_lib.XSpaceToToolsDataFromByteString.argtypes,
+    ctypes.POINTER(ctypes.c_int),
+]
+_lib.XSpaceToToolsDataFromByteStringWithStatus.restype = ctypes.c_void_p
+
+
+def xspace_to_tools_data_from_byte_string_with_status(
+    xspace_strings: Sequence[bytes],
+    filenames_list: Sequence[str],
+    tool_name: str,
+    options: Mapping[str, Any] | None = None,
+) -> tuple[bytes, bool, int]:
+  """Converts XSpace byte strings to tools data and returns the status code.
+
+  Args:
+    xspace_strings: List of XSpace byte strings.
+    filenames_list: List of corresponding filenames.
+    tool_name: Name of the tool.
+    options: Dictionary of options.
+
+  Returns:
+    A tuple of (result_bytes, success_flag, status_code), where status_code is
+    an absl::StatusCode integer matching `StatusCode`.
+
+  Raises:
+    ValueError: If `xspace_strings` and `filenames_list` have different lengths.
+    ToolDataError: If the C API returns a non-NULL error string. The
+      exception's `status_code` attribute holds the canonical `StatusCode`.
+  """
   packed = _pack_options(options or {})
 
   num_xspaces = len(xspace_strings)
@@ -451,8 +564,9 @@ def xspace_to_tools_data_from_byte_string(
   result_ptr = ctypes.c_void_p()
   result_size = ctypes.c_size_t(0)
   success = ctypes.c_bool(False)
+  status_code = ctypes.c_int(int(StatusCode.OK))
 
-  err = _lib.XSpaceToToolsDataFromByteString(
+  err = _lib.XSpaceToToolsDataFromByteStringWithStatus(
       c_strings,
       c_sizes,
       c_paths,
@@ -467,18 +581,21 @@ def xspace_to_tools_data_from_byte_string(
       ctypes.byref(result_ptr),
       ctypes.byref(result_size),
       ctypes.byref(success),
+      ctypes.byref(status_code),
   )
-  _check_error(err)
   # Keep Python objects alive until the C API call completes.
   _ = packed.keep_alive
   _ = paths_keep_alive
+  _check_error(err, status_code.value)
 
   if not result_ptr:
-    return b"", success.value
+    return b"", success.value, status_code.value
 
-  res_bytes = ctypes.string_at(result_ptr, result_size.value)
-  _lib.FreeString(result_ptr)
-  return (res_bytes, success.value)
+  try:
+    res_bytes = ctypes.string_at(result_ptr, result_size.value)
+  finally:
+    _lib.FreeString(result_ptr)
+  return (res_bytes, success.value, status_code.value)
 
 
 _lib.StartGrpcServer.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_char_p]

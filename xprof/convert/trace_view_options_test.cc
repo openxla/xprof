@@ -868,6 +868,22 @@ INSTANTIATE_TEST_SUITE_P(
       return info.param.test_name;
     });
 
+TEST(LoadTraceEventsContainerTest, SanitizesMissingLevelDbPaths) {
+  TraceEventsLevelDbFilePaths missing_paths;
+  missing_paths.trace_events_file_path = "/secret/logdir/run_1/host0.SSTABLE";
+  missing_paths.trace_events_metadata_file_path =
+      "/secret/logdir/run_1/host0.metadata.SSTABLE";
+  missing_paths.trace_events_prefix_trie_file_path =
+      "/secret/logdir/run_1/host0.trie.SSTABLE";
+
+  TraceEventsContainer loaded;
+  absl::Status status = LoadTraceEventsContainer(
+      missing_paths, TraceViewOption(), TraceOptions(), &loaded);
+  EXPECT_FALSE(status.ok());
+  EXPECT_THAT(status.message(), testing::Not(HasSubstr("/secret/logdir")));
+  EXPECT_THAT(status.message(), testing::Not(HasSubstr("host0.SSTABLE")));
+}
+
 }  // namespace
 }  // namespace profiler
 }  // namespace tensorflow

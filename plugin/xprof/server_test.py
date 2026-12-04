@@ -43,6 +43,18 @@ class ServerTest(parameterized.TestCase):
 
   @parameterized.named_parameters(
       ('gcs', 'gs://bucket/log', 'gs://bucket/log'),
+      ('gcs_trailing_slash', 'gs://bucket/log/', 'gs://bucket/log'),
+      (
+          'gcs_multiple_trailing_slashes',
+          'gs://bucket/log///',
+          'gs://bucket/log',
+      ),
+      (
+          'gcs_preserves_interior_empty_segment',
+          'gs://bucket//prefix/',
+          'gs://bucket//prefix',
+      ),
+      ('gcs_bucket_only_trailing_slash', 'gs://bucket/', 'gs://bucket'),
       ('absolute', '/tmp/log', '/tmp/log'),
       ('home', '~/log', os.path.expanduser('~/log')),
       ('relative', 'relative/path', os.path.abspath('relative/path')),
@@ -1220,10 +1232,48 @@ class MakeWsgiAppTest(parameterized.TestCase):
         headers_dict.get('Vary'),
         'Origin, Sec-Fetch-Site, Sec-Fetch-Mode, Sec-Fetch-Dest',
     )
+    self.assertNotIn('Content-Encoding', headers_dict)
     if extra_environ.get('REQUEST_METHOD') == 'HEAD':
       self.assertEqual(body, b'')
     else:
-      self.assertEqual(gzip.decompress(body), b'<html>index</html>')
+      self.assertEqual(body, b'<html>index</html>')
+
+  def test_real_plugin_gzips_large_body_only_when_accept_encoding_allows_gzip(
+      self,
+  ):
+    plugin = server.ProfilePluginLoader().load(
+        server.TBContext(None, mock.MagicMock(), server.TBContext.Flags(False))
+    )
+    large_html = b'<html>' + b'x' * 512 + b'</html>'
+    with mock.patch.object(
+        plugin, '_read_static_file_impl', return_value=large_html
+    ):
+      app = server.make_wsgi_app(plugin)
+      statuses = []
+      captured_headers = []
+      body = b''.join(
+          app(
+              {
+                  'PATH_INFO': '/',
+                  'QUERY_STRING': '',
+                  'REQUEST_METHOD': 'GET',
+                  'HTTP_ACCEPT_ENCODING': 'gzip, deflate',
+              },
+              lambda status, headers, exc_info=None: (
+                  statuses.append(status),
+                  captured_headers.extend(headers),
+              ),
+          )
+      )
+    headers_dict = dict(captured_headers)
+    self.assertEqual(statuses, ['200 OK'])
+    self.assertEqual(headers_dict.get('Content-Encoding'), 'gzip')
+    self.assertEqual(
+        headers_dict.get('Vary'),
+        'Origin, Sec-Fetch-Site, Sec-Fetch-Mode, Sec-Fetch-Dest,'
+        ' Accept-Encoding',
+    )
+    self.assertEqual(gzip.decompress(body), large_html)
 
   @parameterized.named_parameters(
       (

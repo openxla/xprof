@@ -14,8 +14,10 @@
 
 #include "absl/base/no_destructor.h"
 #include "absl/container/flat_hash_map.h"
+#include "absl/functional/function_ref.h"
 #include "absl/log/log.h"
 #include "absl/status/status.h"
+#include "absl/status/statusor.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
 #include "absl/strings/strip.h"
@@ -27,11 +29,11 @@
 #include "xla/tsl/platform/errors.h"
 #include "xla/tsl/platform/file_system.h"
 #include "xla/tsl/platform/statusor.h"
-
 #include "xla/tsl/profiler/utils/xplane_visitor.h"
 #include "tsl/platform/cpu_info.h"
 #include "tsl/platform/path.h"
 #include "tsl/profiler/protobuf/xplane.pb.h"
+#include "xprof/convert/file_utils.h"
 #include "xprof/convert/preprocess_single_host_xplane.h"
 #include "xprof/convert/profile_processor_factory.h"
 #include "xprof/convert/repository.h"
@@ -157,6 +159,16 @@ absl::Status WriteLiteEventsAtomically(
   trace_events_metadata_file.reset();
   trace_events_prefix_trie_file.reset();
 
+  // Delete any stale primary .SSTABLE sentinel before publishing new auxiliary
+  // tables so lock-free readers checking HasCompleteTraceSstables cannot
+  // observe a stale primary table alongside newly published metadata/trie
+  // tables during partial-table regeneration.
+  if (absl::Status s = env->DeleteFile(std::string(trace_events_sstable_path));
+      !s.ok() && !absl::IsNotFound(s)) {
+    cleanup_tmp();
+    return s;
+  }
+
   // Publish auxiliary tables before the primary .SSTABLE sentinel path so
   // lock-free FileExists(trace_events_sstable_path) readers only observe a
   // complete, closed set of all three LevelDB tables. If a later rename fails,
@@ -194,11 +206,41 @@ absl::Status WriteLiteEventsAtomically(
   return absl::OkStatus();
 }
 
+absl::StatusOr<TraceEventsLevelDbFilePaths> ResolveTraceEventsLevelDbFilePaths(
+    const SessionSnapshot& session_snapshot, absl::string_view hostname) {
+  std::optional<std::string> trace_events_sstable_path =
+      session_snapshot.MakeHostDataFilePath(
+          tensorflow::profiler::StoredDataType::TRACE_LEVELDB, hostname);
+  std::optional<std::string> trace_events_metadata_sstable_path =
+      session_snapshot.MakeHostDataFilePath(
+          tensorflow::profiler::StoredDataType::TRACE_EVENTS_METADATA_LEVELDB,
+          hostname);
+  std::optional<std::string> trace_events_prefix_trie_sstable_path =
+      session_snapshot.MakeHostDataFilePath(
+          tensorflow::profiler::StoredDataType::
+              TRACE_EVENTS_PREFIX_TRIE_LEVELDB,
+          hostname);
+  if (!trace_events_sstable_path || !trace_events_metadata_sstable_path ||
+      !trace_events_prefix_trie_sstable_path) {
+    return absl::UnimplementedError(
+        "streaming trace viewer hasn't been supported in Cloud AI");
+  }
+  TraceEventsLevelDbFilePaths file_paths;
+  file_paths.trace_events_file_path = std::move(*trace_events_sstable_path);
+  file_paths.trace_events_metadata_file_path =
+      std::move(*trace_events_metadata_sstable_path);
+  file_paths.trace_events_prefix_trie_file_path =
+      std::move(*trace_events_prefix_trie_sstable_path);
+  return file_paths;
+}
+
+}  // namespace
+
 absl::Status EnsureTraceEventsSstables(
     absl::string_view host_name, absl::string_view trace_events_sstable_path,
     absl::string_view trace_events_metadata_sstable_path,
     absl::string_view trace_events_prefix_trie_sstable_path,
-    const std::function<absl::StatusOr<const XSpace*>(google::protobuf::Arena* arena)>&
+    absl::FunctionRef<absl::StatusOr<const XSpace*>(google::protobuf::Arena* arena)>
         load_preprocessed_xspace) {
   if (HasCompleteTraceSstables(tsl::Env::Default(), trace_events_sstable_path,
                                trace_events_metadata_sstable_path,
@@ -214,13 +256,49 @@ absl::Status EnsureTraceEventsSstables(
   }
   google::protobuf::Arena arena;
   TF_ASSIGN_OR_RETURN(const XSpace* xspace, load_preprocessed_xspace(&arena));
-  return WriteLiteEventsAtomically(
-      host_name, *xspace, trace_events_sstable_path,
-      trace_events_metadata_sstable_path,
-      trace_events_prefix_trie_sstable_path);
+  if (xspace == nullptr) {
+    return absl::InternalError("Loaded XSpace must not be null.");
+  }
+  return SanitizeFilesystemStatus(
+      WriteLiteEventsAtomically(host_name, *xspace, trace_events_sstable_path,
+                                trace_events_metadata_sstable_path,
+                                trace_events_prefix_trie_sstable_path),
+      "Failed to write trace cache files.");
 }
 
-}  // namespace
+absl::StatusOr<TraceEventsLevelDbFilePaths> EnsureTraceEventsSstablesForHost(
+    const SessionSnapshot& session_snapshot, int host_index) {
+  if (host_index < 0 ||
+      static_cast<size_t>(host_index) >= session_snapshot.XSpaceSize()) {
+    return absl::InvalidArgumentError(absl::StrCat(
+        "Host index ", host_index, " out of range for session with ",
+        session_snapshot.XSpaceSize(), " hosts."));
+  }
+  std::string host_name = session_snapshot.GetHostname(host_index);
+  TF_ASSIGN_OR_RETURN(
+      TraceEventsLevelDbFilePaths file_paths,
+      ResolveTraceEventsLevelDbFilePaths(session_snapshot, host_name));
+  absl::string_view session_id = session_snapshot.GetSessionRunDir();
+  TF_RETURN_IF_ERROR(EnsureTraceEventsSstables(
+      host_name, file_paths.trace_events_file_path,
+      file_paths.trace_events_metadata_file_path,
+      file_paths.trace_events_prefix_trie_file_path,
+      [&](google::protobuf::Arena* arena) -> absl::StatusOr<const XSpace*> {
+        absl::Time preprocess_start_time = absl::Now();
+        LOG(INFO) << "Preprocessing XSpace for host " << host_index
+                  << " session_id: " << session_id;
+        TF_ASSIGN_OR_RETURN(XSpace * xspace,
+                            tensorflow::profiler::GetSanitizedXSpace(
+                                session_snapshot, host_index, arena));
+        PreprocessSingleHostXSpace(xspace, /*step_grouping=*/true,
+                                   /*derived_timeline=*/true);
+        LOG(INFO) << "Preprocessing done for host " << host_index
+                  << ". Duration: " << absl::Now() - preprocess_start_time
+                  << " session_id: " << session_id;
+        return xspace;
+      }));
+  return file_paths;
+}
 
 absl::Status StreamingTraceViewerProcessor::ProcessSession(
     const SessionSnapshot& session_snapshot, const ToolOptions& options) {
@@ -238,50 +316,8 @@ absl::Status StreamingTraceViewerProcessor::ProcessSession(
 
   // TODO: b/452217676 - Optimize this to process hosts in parallel.
   for (int i = 0; i < session_snapshot.XSpaceSize(); ++i) {
-    std::string host_name = session_snapshot.GetHostname(i);
-    std::optional<std::string> trace_events_sstable_path =
-        session_snapshot.MakeHostDataFilePath(
-            tensorflow::profiler::StoredDataType::TRACE_LEVELDB, host_name);
-    std::optional<std::string> trace_events_metadata_sstable_path =
-        session_snapshot.MakeHostDataFilePath(
-            tensorflow::profiler::StoredDataType::TRACE_EVENTS_METADATA_LEVELDB,
-            host_name);
-    std::optional<std::string> trace_events_prefix_trie_sstable_path =
-        session_snapshot.MakeHostDataFilePath(
-            tensorflow::profiler::StoredDataType::
-                TRACE_EVENTS_PREFIX_TRIE_LEVELDB,
-            host_name);
-
-    if (!trace_events_sstable_path || !trace_events_metadata_sstable_path ||
-        !trace_events_prefix_trie_sstable_path) {
-      return absl::UnimplementedError(
-          "streaming trace viewer hasn't been supported in Cloud AI");
-    }
-
-    TF_RETURN_IF_ERROR(EnsureTraceEventsSstables(
-        host_name, *trace_events_sstable_path,
-        *trace_events_metadata_sstable_path,
-        *trace_events_prefix_trie_sstable_path,
-        [&](google::protobuf::Arena* arena) -> absl::StatusOr<const XSpace*> {
-          absl::Time preprocess_start_time = absl::Now();
-          LOG(INFO) << "Preprocessing XSpace for host " << i
-                    << " session_id: " << session_id;
-          TF_ASSIGN_OR_RETURN(XSpace * xspace,
-                              session_snapshot.GetXSpace(i, arena));
-          PreprocessSingleHostXSpace(xspace, /*step_grouping=*/true,
-                                     /*derived_timeline=*/true);
-          LOG(INFO) << "Preprocessing done for host " << i
-                    << ". Duration: " << absl::Now() - preprocess_start_time
-                    << " session_id: " << session_id;
-          return xspace;
-        }));
-
-    TraceEventsLevelDbFilePaths file_paths;
-    file_paths.trace_events_file_path = *trace_events_sstable_path;
-    file_paths.trace_events_metadata_file_path =
-        *trace_events_metadata_sstable_path;
-    file_paths.trace_events_prefix_trie_file_path =
-        *trace_events_prefix_trie_sstable_path;
+    TF_ASSIGN_OR_RETURN(TraceEventsLevelDbFilePaths file_paths,
+                        EnsureTraceEventsSstablesForHost(session_snapshot, i));
 
     TraceEventsContainer trace_container;
     absl::Time load_start_time = absl::Now();
@@ -312,69 +348,23 @@ absl::StatusOr<std::string> StreamingTraceViewerProcessor::Map(
   TF_ASSIGN_OR_RETURN(
       SessionSnapshot session_snapshot,
       SessionSnapshot::Create(xspace_paths, /*xspaces=*/std::nullopt));
-  // get xspace from session snapshot
-  std::string hostname = session_snapshot.GetHostname(0);
-
-  std::optional<std::string> trace_events_sstable_path =
-      session_snapshot.MakeHostDataFilePath(
-          tensorflow::profiler::StoredDataType::TRACE_LEVELDB, hostname);
-  std::optional<std::string> trace_events_metadata_sstable_path =
-      session_snapshot.MakeHostDataFilePath(
-          tensorflow::profiler::StoredDataType::TRACE_EVENTS_METADATA_LEVELDB,
-          hostname);
-  std::optional<std::string> trace_events_prefix_trie_sstable_path =
-      session_snapshot.MakeHostDataFilePath(
-          tensorflow::profiler::StoredDataType::
-              TRACE_EVENTS_PREFIX_TRIE_LEVELDB,
-          hostname);
-
-  if (!trace_events_sstable_path.has_value() ||
-      !trace_events_metadata_sstable_path.has_value() ||
-      !trace_events_prefix_trie_sstable_path.has_value()) {
-    return absl::UnimplementedError(
-        "streaming trace viewer hasn't been supported in Cloud AI");
-  }
-
-  TF_RETURN_IF_ERROR(EnsureTraceEventsSstables(
-      hostname, *trace_events_sstable_path, *trace_events_metadata_sstable_path,
-      *trace_events_prefix_trie_sstable_path,
-      [&](google::protobuf::Arena* arena) -> absl::StatusOr<const XSpace*> {
-        TF_ASSIGN_OR_RETURN(XSpace * xspace,
-                            session_snapshot.GetXSpace(0, arena));
-        tensorflow::profiler::PreprocessSingleHostXSpace(
-            xspace, /*step_grouping=*/true, /*derived_timeline=*/true);
-        return xspace;
-      }));
-
-  return *trace_events_sstable_path;
+  TF_ASSIGN_OR_RETURN(
+      TraceEventsLevelDbFilePaths file_paths,
+      EnsureTraceEventsSstablesForHost(session_snapshot, /*host_index=*/0));
+  return file_paths.trace_events_file_path;
 }
 
 absl::StatusOr<std::string> StreamingTraceViewerProcessor::Map(
     const SessionSnapshot& session_snapshot, const std::string& hostname,
     const XSpace& xspace) {
-  std::optional<std::string> trace_events_sstable_path =
-      session_snapshot.MakeHostDataFilePath(
-          tensorflow::profiler::StoredDataType::TRACE_LEVELDB, hostname);
-  std::optional<std::string> trace_events_metadata_sstable_path =
-      session_snapshot.MakeHostDataFilePath(
-          tensorflow::profiler::StoredDataType::TRACE_EVENTS_METADATA_LEVELDB,
-          hostname);
-  std::optional<std::string> trace_events_prefix_trie_sstable_path =
-      session_snapshot.MakeHostDataFilePath(
-          tensorflow::profiler::StoredDataType::
-              TRACE_EVENTS_PREFIX_TRIE_LEVELDB,
-          hostname);
-
-  if (!trace_events_sstable_path.has_value() ||
-      !trace_events_metadata_sstable_path.has_value() ||
-      !trace_events_prefix_trie_sstable_path.has_value()) {
-    return absl::UnimplementedError(
-        "streaming trace viewer hasn't been supported in Cloud AI");
-  }
+  TF_ASSIGN_OR_RETURN(
+      TraceEventsLevelDbFilePaths file_paths,
+      ResolveTraceEventsLevelDbFilePaths(session_snapshot, hostname));
 
   TF_RETURN_IF_ERROR(EnsureTraceEventsSstables(
-      hostname, *trace_events_sstable_path, *trace_events_metadata_sstable_path,
-      *trace_events_prefix_trie_sstable_path,
+      hostname, file_paths.trace_events_file_path,
+      file_paths.trace_events_metadata_file_path,
+      file_paths.trace_events_prefix_trie_file_path,
       [&](google::protobuf::Arena* arena) -> absl::StatusOr<const XSpace*> {
         XSpace* temp_xspace = google::protobuf::Arena::Create<XSpace>(arena);
         *temp_xspace = xspace;
@@ -382,7 +372,7 @@ absl::StatusOr<std::string> StreamingTraceViewerProcessor::Map(
             temp_xspace, /*step_grouping=*/true, /*derived_timeline=*/true);
         return temp_xspace;
       }));
-  return *trace_events_sstable_path;
+  return file_paths.trace_events_file_path;
 }
 
 namespace {
@@ -408,15 +398,17 @@ absl::StatusOr<TraceEventsContainer> LoadTraceContainerForHost(
       hostname);
   if (!metadata_path.has_value() ||
       !tsl::Env::Default()->FileExists(*metadata_path).ok()) {
+    LOG(WARNING) << "Could not find metadata file for host: " << hostname
+                 << ", path: " << metadata_path.value_or("");
     return absl::InternalError(
-        absl::StrCat("Could not find metadata file for host: ", hostname,
-                     ", path: ", metadata_path.value_or("")));
+        absl::StrCat("Could not find metadata file for host: ", hostname));
   }
   if (!trie_path.has_value() ||
       !tsl::Env::Default()->FileExists(*trie_path).ok()) {
+    LOG(WARNING) << "Could not find trie file for host: " << hostname
+                 << ", path: " << trie_path.value_or("");
     return absl::InternalError(
-        absl::StrCat("Could not find trie file for host: ", hostname,
-                     ", path: ", trie_path.value_or("")));
+        absl::StrCat("Could not find trie file for host: ", hostname));
   }
   file_paths.trace_events_metadata_file_path = *metadata_path;
   file_paths.trace_events_prefix_trie_file_path = *trie_path;

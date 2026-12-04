@@ -18,7 +18,14 @@
 import csv
 import io
 import json
-from typing import List, Optional, Any
+import re
+from typing import Any, List, Optional
+
+_HEX_STRING_RE = re.compile(r"^0[xX][0-9a-fA-F]+$")
+
+
+class InvalidCsvDataError(ValueError):
+  """Profile JSON payload is not tabular or table_index is invalid."""
 
 
 def json_to_csv(
@@ -87,53 +94,133 @@ def json_to_csv(
   return csv_buffer.getvalue()
 
 
-def json_to_csv_string(json_data: Any) -> str:
-  """Converts profile JSON to CSV using strict quoting to handle stack traces."""
-  # 1. Handle Byte Strings
-  if isinstance(json_data, (bytes, bytearray)):
-    json_data = json_data.decode("utf-8")
+def _column_header(col: Any) -> str:
+  """Extracts a column header label from a GViz DataTable column dict."""
+  if not isinstance(col, dict):
+    return ""
+  label = col.get("label")
+  if label is not None:
+    return str(label)
+  col_id = col.get("id")
+  return "" if col_id is None else str(col_id)
 
-  # 2. Parse JSON
+
+def _format_cell_value(cell: Any) -> str:
+  """Extracts a CSV cell string, preserving exact hex formatted values."""
+  if not isinstance(cell, dict):
+    return ""
+  formatted = cell.get("f")
+  if isinstance(formatted, str) and _HEX_STRING_RE.fullmatch(formatted):
+    return formatted
+  val = cell.get("v")
+  if val is not None:
+    return str(val)
+  if formatted is not None:
+    return str(formatted)
+  return ""
+
+
+def _select_table(data: Any, table_index: int) -> dict[str, Any] | None:
+  """Selects and validates a single GViz DataTable from parsed JSON data.
+
+  Args:
+    data: Parsed JSON payload (a single table dict or a list of table dicts).
+    table_index: Zero-based table index to select.
+
+  Returns:
+    The selected DataTable dict containing a `cols` list, or None if `data` is
+    an empty list and `table_index` is 0.
+
+  Raises:
+    InvalidCsvDataError: If `table_index` is invalid/out of range or the
+      selected entry is not a DataTable dict with a `cols` list.
+  """
+  if (
+      isinstance(table_index, bool)
+      or not isinstance(table_index, int)
+      or table_index < 0
+  ):
+    raise InvalidCsvDataError(
+        f"Invalid table_index: {table_index!r}. Must be a non-negative integer."
+    )
+
+  if isinstance(data, list):
+    if not data:
+      if table_index == 0:
+        return None
+      raise InvalidCsvDataError(
+          f"table_index {table_index} out of range for empty table list"
+      )
+    if table_index >= len(data):
+      raise InvalidCsvDataError(
+          f"table_index {table_index} out of range "
+          f"(available tables: 0..{len(data) - 1})"
+      )
+    data = data[table_index]
+  elif isinstance(data, dict) and table_index != 0:
+    raise InvalidCsvDataError(
+        f"table_index {table_index} out of range (only 1 table available)"
+    )
+
+  if not isinstance(data, dict) or not isinstance(data.get("cols"), list):
+    raise InvalidCsvDataError(
+        "Data format not suitable for CSV (missing 'cols')"
+    )
+  return data
+
+
+def json_to_csv_string(json_data: Any, table_index: int = 0) -> str:
+  """Converts profile JSON to CSV using strict quoting to handle stack traces.
+
+  Args:
+    json_data: Profile DataTable JSON (bytes, str, dict, or list of dicts).
+    table_index: Zero-based index selecting a table when `json_data` is a list
+      of tables. Defaults to 0.
+
+  Returns:
+    A CSV-formatted string with all fields quoted.
+
+  Raises:
+    InvalidCsvDataError: If `table_index` is invalid/out of range or the
+      payload is not a tabular GViz DataTable.
+    ValueError: If `json_data` contains invalid UTF-8 bytes or malformed JSON.
+  """
+  if isinstance(json_data, (bytes, bytearray)):
+    try:
+      json_data = json_data.decode("utf-8")
+    except UnicodeDecodeError as e:
+      raise ValueError(f"Invalid UTF-8 bytes: {e}") from e
+
   try:
     data = json.loads(json_data) if isinstance(json_data, str) else json_data
   except json.JSONDecodeError as e:
     raise ValueError(f"Invalid JSON string: {e}") from e
 
-  # 3. Handle list structure (Take first element)
-  if isinstance(data, list):
-    if not data: return ""
-    data = data[0]
-
-  if not isinstance(data, dict) or "cols" not in data:
-    raise ValueError("Data format not suitable for CSV (missing 'cols')")
+  table = _select_table(data, table_index)
+  if table is None:
+    return ""
 
   csv_buffer = io.StringIO()
   writer = csv.writer(
       csv_buffer,
       delimiter=",",
       quoting=csv.QUOTE_ALL,
-      lineterminator="\n"
+      lineterminator="\n",
   )
 
-  # 4. Write Headers
-  headers = [col.get("label", col.get("id", "")) for col in data["cols"]]
+  headers = [_column_header(col) for col in table["cols"]]
   writer.writerow(headers)
 
-  # 5. Write Rows
-  for row in data.get("rows", []):
-    cells = row.get("c", [])
-    row_values = []
-    for cell in cells:
-      if isinstance(cell, dict):
-        val = cell.get("v")
-        if val is None:
-          row_values.append("")
-        else:
-          row_values.append(str(val))
-      else:
-        row_values.append("")
-
-    if row_values:
-      writer.writerow(row_values)
+  rows = table.get("rows")
+  if isinstance(rows, list):
+    for row in rows:
+      if not isinstance(row, dict):
+        continue
+      cells = row.get("c")
+      if not isinstance(cells, list):
+        continue
+      row_values = [_format_cell_value(cell) for cell in cells]
+      if row_values:
+        writer.writerow(row_values)
 
   return csv_buffer.getvalue()

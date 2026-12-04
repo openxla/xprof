@@ -326,6 +326,53 @@ class EventsDbPluginTest(parameterized.TestCase):
 
     self.assertNotIn('events_db', tools)
 
+  @parameterized.named_parameters(
+      ('BareXplanePb', 'xplane.pb'),
+      ('DotXplanePb', '.xplane.pb'),
+  )
+  def testHostlessXplanePb_discoveredAndConvertedAsDefaultHost(self, filename):
+    plugin_logdir = plugin_asset_util.PluginDirectory(
+        self.logdir, profile_plugin.ProfilePlugin.plugin_name
+    )
+    hostless_dir = os.path.join(plugin_logdir, 'hostless_run')
+    os.makedirs(hostless_dir)
+    epath.Path(hostless_dir, filename).write_bytes(b'xplane')
+    epath.Path(hostless_dir, 'xplane.riegeli').write_bytes(b'riegeli')
+
+    tools = self.plugin.run_tools_imp(
+        'hostless_run',
+        self._make_request('/run_tools', 'run=hostless_run'),
+    )
+    self.assertIn('events_db', tools)
+
+    data, _, _ = self.plugin.data_impl(
+        self._make_request('/data', 'run=hostless_run&tag=events_db')
+    )
+    self.assertEqual(json.loads(data)['total_hosts'], 1)
+    self.assertEqual(
+        self._parquet_files(hostless_dir), ['default.events.parquet']
+    )
+    self.mock_convert.assert_called_once_with(
+        os.path.join(hostless_dir, filename), mock.ANY
+    )
+
+  def testHostlessXplanePb_explicitDefaultHostTakesPrecedence(self):
+    plugin_logdir = plugin_asset_util.PluginDirectory(
+        self.logdir, profile_plugin.ProfilePlugin.plugin_name
+    )
+    mixed_dir = os.path.join(plugin_logdir, 'mixed_default_run')
+    os.makedirs(mixed_dir)
+    epath.Path(mixed_dir, 'default.xplane.pb').write_bytes(b'explicit')
+    epath.Path(mixed_dir, 'xplane.pb').write_bytes(b'hostless')
+
+    self.plugin.data_impl(
+        self._make_request('/data', 'run=mixed_default_run&tag=events_db')
+    )
+
+    self.mock_convert.assert_called_once_with(
+        os.path.join(mixed_dir, 'default.xplane.pb'), mock.ANY
+    )
+
   def testGenerateCacheTask_regeneratesParquetFilesWithOutdatedCacheVersion(
       self,
   ):
@@ -595,7 +642,7 @@ class ProfilePluginTest(absltest.TestCase):
     expected_hosts_abc = [{'hostname': 'host1'}, {'hostname': 'host2'}]
     expected_all_hosts_only = [{'hostname': 'ALL_HOSTS'}]
     hosts_q = self.plugin.host_impl('qux', 'framework_op_stats')
-    self.assertEmpty(hosts_q)
+    self.assertListEqual([{'hostname': 'default'}], hosts_q)
     hosts_abc_tf_stats = self.plugin.host_impl('abc', 'framework_op_stats')
     self.assertListEqual(
         expected_all_hosts_only + expected_hosts_abc, hosts_abc_tf_stats
@@ -1408,6 +1455,68 @@ class ProfilePluginTest(absltest.TestCase):
     args, _ = mock_xspace_to_tool_data.call_args
     self.assertLen(args[0], 1)
     self.assertTrue(str(args[0][0]).endswith('default.xplane.pb'))
+    self.assertEqual(args[2]['host'], 'default')
+    self.assertEqual(args[2]['hosts'], ['default'])
+
+  def test_data_impl_kernel_viewer_mixed_named_and_hostless_prefers_named_host(
+      self,
+  ):
+    mock_xspace_to_tool_data = self.enter_context(
+        mock.patch.object(convert, 'xspace_to_tool_data', autospec=True)
+    )
+    plugin_logdir = plugin_asset_util.PluginDirectory(
+        self.logdir, profile_plugin.ProfilePlugin.plugin_name
+    )
+    mixed_dir = os.path.join(plugin_logdir, 'mixed_hostless_run')
+    os.makedirs(mixed_dir)
+    for filename in ('.xplane.pb', 'z_host.xplane.pb'):
+      with open(os.path.join(mixed_dir, filename), 'wb') as f:
+        f.write(b'xplane')
+    hostless_only_dir = os.path.join(plugin_logdir, 'hostless_only_run')
+    os.makedirs(hostless_only_dir)
+    with open(os.path.join(hostless_only_dir, '.xplane.pb'), 'wb') as f:
+      f.write(b'xplane')
+    self.multiplexer.AddRunsFromDirectory(self.logdir)
+    self.multiplexer.Reload()
+    mock_xspace_to_tool_data.return_value = ('{}', 'application/json')
+    plugin = utils.create_profile_plugin(
+        self.logdir,
+        self.multiplexer,
+        xspace_to_tool_data_fn=mock_xspace_to_tool_data,
+    )
+
+    for sentinel_host in ('default', '', None):
+      mock_xspace_to_tool_data.reset_mock()
+      req = utils.make_data_request(
+          utils.DataRequestOptions(
+              run='mixed_hostless_run',
+              tool='kernel_viewer',
+          )
+      )
+      if sentinel_host is not None:
+        req.args['host'] = sentinel_host
+      plugin.data_impl(req)
+      mock_xspace_to_tool_data.assert_called_once()
+      args, _ = mock_xspace_to_tool_data.call_args
+      self.assertLen(args[0], 1)
+      self.assertTrue(str(args[0][0]).endswith('z_host.xplane.pb'))
+      self.assertEqual(args[2]['host'], 'z_host')
+      self.assertEqual(args[2]['hosts'], ['z_host'])
+
+    # Hostless-only runs still resolve sentinel `default` to the synthetic host.
+    mock_xspace_to_tool_data.reset_mock()
+    hostless_req = utils.make_data_request(
+        utils.DataRequestOptions(
+            run='hostless_only_run',
+            tool='kernel_viewer',
+            host='default',
+        )
+    )
+    plugin.data_impl(hostless_req)
+    mock_xspace_to_tool_data.assert_called_once()
+    args, _ = mock_xspace_to_tool_data.call_args
+    self.assertLen(args[0], 1)
+    self.assertTrue(str(args[0][0]).endswith('.xplane.pb'))
     self.assertEqual(args[2]['host'], 'default')
     self.assertEqual(args[2]['hosts'], ['default'])
 
@@ -2900,6 +3009,12 @@ class GenerateCacheImplTest(parameterized.TestCase):
           ],
           expected_submitted_tools=['overview_page'],
       ),
+      dict(
+          testcase_name='tool_aliases_are_normalized',
+          tools_param='input_pipeline,hlo_op_profile',
+          available_tools=['input_pipeline_analyzer', 'op_profile'],
+          expected_submitted_tools=['input_pipeline_analyzer', 'op_profile'],
+      ),
   )
   def test_generate_cache_impl_submits_correct_tools(
       self,
@@ -4342,6 +4457,392 @@ class RunAndModulePathValidationTest(parameterized.TestCase):
     self.assertEqual(resp.status_code, expected_status)
     self.assertEqual(resp.mimetype, 'text/plain')
     self.assertEqual(_get_response_data(resp), error_message.encode('utf-8'))
+
+
+class ServerDiscoveryCacheAndParamsTest(parameterized.TestCase):
+  """Tests server run discovery edge cases."""
+
+  def setUp(self):
+    super().setUp()
+    self.logdir = self.create_tempdir().full_path
+    self.multiplexer = plugin_event_multiplexer.EventMultiplexer()
+
+  def test_generate_runs_skips_unreadable_dir_and_keeps_siblings(self):
+    os.makedirs(
+        os.path.join(self.logdir, 'good_team', 'plugins', 'profile', 'run_ok')
+    )
+    os.makedirs(
+        os.path.join(self.logdir, 'bad_team', 'plugins', 'profile', 'run_bad')
+    )
+    plugin = utils.create_profile_plugin(self.logdir, self.multiplexer)
+    original_list_assets = plugin_asset_util.ListAssets
+
+    def flaky_list_assets(run_path, plugin_name):
+      if run_path.endswith('bad_team'):
+        raise PermissionError('Permission denied')
+      return original_list_assets(run_path, plugin_name)
+
+    with mock.patch.object(
+        plugin_asset_util,
+        'ListAssets',
+        side_effect=flaky_list_assets,
+        autospec=True,
+    ):
+      runs = list(plugin.generate_runs())
+
+    self.assertEqual(runs, ['good_team/run_ok'])
+
+  def test_generate_runs_handles_trailing_double_slash_relative_and_file_plugins(
+      self,
+  ):
+    os.makedirs(os.path.join(self.logdir, 'plugins', 'profile', 'root_run'))
+    os.makedirs(
+        os.path.join(self.logdir, 'sub', 'plugins', 'profile', 'nested_run')
+    )
+
+    # Trailing '//' must still discover nested runs via fs.glob.
+    trailing_plugin = utils.create_profile_plugin(
+        self.logdir + '//', self.multiplexer
+    )
+    self.assertCountEqual(
+        list(trailing_plugin.generate_runs()), ['root_run', 'sub/nested_run']
+    )
+
+    # Relative '.' logdir must discover nested runs without ValueError fallback.
+    orig_cwd = os.getcwd()
+    self.addCleanup(os.chdir, orig_cwd)
+    os.chdir(self.logdir)
+    rel_plugin = utils.create_profile_plugin('.', self.multiplexer)
+    with mock.patch.object(
+        type(epath.Path(self.logdir)),
+        'walk',
+        side_effect=AssertionError('unexpected fallback walk'),
+        autospec=True,
+    ):
+      self.assertCountEqual(
+          list(rel_plugin.generate_runs()), ['root_run', 'sub/nested_run']
+      )
+
+    # File-typed 'plugins' must not crash generate_runs().
+    file_plugins_dir = self.create_tempdir().full_path
+    with open(os.path.join(file_plugins_dir, 'plugins'), 'w') as f:
+      f.write('not a dir')
+    file_plugin = utils.create_profile_plugin(
+        file_plugins_dir, self.multiplexer
+    )
+    self.assertEmpty(list(file_plugin.generate_runs()))
+
+  @parameterized.named_parameters(
+      ('bare_pb', 'xplane.pb'),
+      ('dot_pb', '.xplane.pb'),
+      ('bare_riegeli', 'xplane.riegeli'),
+      ('dot_riegeli', '.xplane.riegeli'),
+  )
+  def test_hostless_xplane_files_supported_end_to_end(self, filename):
+    session_dir = epath.Path(self.create_tempdir().full_path, 'hostless_run')
+    session_dir.mkdir()
+    (session_dir / filename).write_bytes(b'xplane')
+    mock_xspace = mock.create_autospec(
+        convert.xspace_to_tool_data,
+        return_value=('{"ok":true}', 'application/json'),
+    )
+    plugin = utils.create_profile_plugin(
+        self.logdir, self.multiplexer, xspace_to_tool_data_fn=mock_xspace
+    )
+
+    runs_req = utils.make_data_request(
+        utils.DataRequestOptions(session_path=str(session_dir))
+    )
+    self.assertEqual(plugin.runs_imp(runs_req), ['hostless_run'])
+
+    hosts = plugin.host_impl('hostless_run', 'overview_page', runs_req)
+    self.assertEqual(hosts, [{'hostname': 'default'}])
+
+    for requested_host in ('default', None):
+      mock_xspace.reset_mock()
+      data_req = utils.make_data_request(
+          utils.DataRequestOptions(
+              run='hostless_run',
+              tool='overview_page',
+              host=requested_host,
+              session_path=str(session_dir),
+          )
+      )
+      data, content_type, _ = plugin.data_impl(data_req)
+      self.assertEqual(data, '{"ok":true}')
+      self.assertEqual(content_type, 'application/json')
+      paths, _, params = mock_xspace.call_args.args
+      self.assertEqual([str(p) for p in paths], [str(session_dir / filename)])
+      self.assertEqual(params['hosts'], ['default'])
+
+  def test_explicit_default_xplane_takes_precedence_over_hostless(self):
+    session_dir = epath.Path(self.create_tempdir().full_path, 'collision_run')
+    session_dir.mkdir()
+    (session_dir / 'default.xplane.pb').write_bytes(b'explicit')
+    (session_dir / 'xplane.pb').write_bytes(b'hostless')
+    mock_xspace = mock.create_autospec(
+        convert.xspace_to_tool_data, return_value=('{}', 'application/json')
+    )
+    plugin = utils.create_profile_plugin(
+        self.logdir, self.multiplexer, xspace_to_tool_data_fn=mock_xspace
+    )
+
+    req = utils.make_data_request(
+        utils.DataRequestOptions(
+            run='collision_run',
+            tool='overview_page',
+            host='default',
+            session_path=str(session_dir),
+        )
+    )
+    plugin.data_impl(req)
+    paths, _, params = mock_xspace.call_args.args
+    self.assertEqual(
+        [str(p) for p in paths], [str(session_dir / 'default.xplane.pb')]
+    )
+    self.assertEqual(params['hosts'], ['default'])
+
+  def test_hosts_from_xplane_filenames_hostless_opt_in_default(self):
+    self.assertEqual(
+        profile_plugin.hosts_from_xplane_filenames(
+            ['.xplane.pb'], 'overview_page'
+        ),
+        [],
+    )
+    self.assertEqual(
+        profile_plugin.hosts_from_xplane_filenames(
+            ['.xplane.pb'], 'overview_page', include_hostless_default=True
+        ),
+        ['default'],
+    )
+    self.assertEqual(
+        profile_plugin.hosts_from_xplane_filenames(
+            ['host1.hlo_proto.pb'], 'graph_viewer'
+        ),
+        ['host1'],
+    )
+
+  def test_single_host_tool_prefers_named_host_over_synthetic_but_keeps_explicit_default(
+      self,
+  ):
+    mock_xspace = mock.create_autospec(
+        convert.xspace_to_tool_data, return_value=('{}', 'application/json')
+    )
+    plugin = utils.create_profile_plugin(
+        self.logdir, self.multiplexer, xspace_to_tool_data_fn=mock_xspace
+    )
+
+    # Mixed hostless + named ('z_host' > 'default'): prefer named 'z_host'.
+    synth_dir = epath.Path(self.create_tempdir().full_path, 'synth_mixed')
+    synth_dir.mkdir()
+    (synth_dir / 'xplane.pb').write_bytes(b'hostless')
+    (synth_dir / 'z_host.xplane.pb').write_bytes(b'named')
+    plugin.data_impl(
+        utils.make_data_request(
+            utils.DataRequestOptions(
+                run='synth_mixed',
+                tool='memory_profile',
+                session_path=str(synth_dir),
+            )
+        )
+    )
+    self.assertEqual(mock_xspace.call_args.args[2]['hosts'], ['z_host'])
+
+    # Explicit 'default.xplane.pb' + 'z_host.xplane.pb': keep 'default'.
+    mock_xspace.reset_mock()
+    explicit_dir = epath.Path(self.create_tempdir().full_path, 'explicit_mixed')
+    explicit_dir.mkdir()
+    (explicit_dir / 'default.xplane.pb').write_bytes(b'explicit')
+    (explicit_dir / 'z_host.xplane.pb').write_bytes(b'named')
+    plugin.data_impl(
+        utils.make_data_request(
+            utils.DataRequestOptions(
+                run='explicit_mixed',
+                tool='memory_profile',
+                session_path=str(explicit_dir),
+            )
+        )
+    )
+    self.assertEqual(mock_xspace.call_args.args[2]['hosts'], ['default'])
+
+  def test_get_tools_sorts_mixed_hostless_xplane_variants_without_type_error(
+      self,
+  ):
+    with mock.patch.object(
+        convert,
+        'xspace_to_tool_names',
+        return_value=['overview_page'],
+        autospec=True,
+    ) as mock_tool_names:
+      tools = profile_plugin._get_tools(
+          ['xplane.pb', '.xplane.pb', 'host0.xplane.pb'], '/tmp/run'
+      )
+    self.assertEqual(tools, {'overview_page'})
+    mock_tool_names.assert_called_once_with([
+        '/tmp/run/host0.xplane.pb',
+        '/tmp/run/.xplane.pb',
+        '/tmp/run/xplane.pb',
+    ])
+
+  def test_data_csv_route_returns_404_on_missing_xplane_file(self):
+    os.makedirs(os.path.join(self.logdir, 'plugins', 'profile', 'empty_run'))
+    plugin = utils.create_profile_plugin(self.logdir, self.multiplexer)
+    client = werkzeug_test.Client(plugin.data_csv_route, wrappers.Response)
+    response = client.get('?run=empty_run&tag=overview_page')
+    self.assertEqual(response.status_code, 404)
+
+  @parameterized.named_parameters(
+      ('hlo_op_profile', 'hlo_op_profile', 'op_profile'),
+      ('input_pipeline', 'input_pipeline', 'input_pipeline_analyzer'),
+      ('tensorflow_stats', 'tensorflow_stats', 'framework_op_stats'),
+      ('hlo_op_stats', 'hlo_op_stats', 'hlo_stats'),
+  )
+  def test_data_impl_normalizes_tool_aliases(self, alias_tool, canonical_tool):
+    run_dir = epath.Path(self.logdir, 'plugins', 'profile', 'alias_run')
+    run_dir.mkdir(parents=True)
+    (run_dir / 'host1.xplane.pb').write_bytes(b'xplane')
+    mock_xspace = mock.create_autospec(
+        convert.xspace_to_tool_data,
+        return_value=('{}', 'application/json'),
+    )
+    plugin = utils.create_profile_plugin(
+        self.logdir, self.multiplexer, xspace_to_tool_data_fn=mock_xspace
+    )
+
+    req = utils.make_data_request(
+        utils.DataRequestOptions(run='alias_run', tool=alias_tool, host='host1')
+    )
+    data, content_type, _ = plugin.data_impl(req)
+
+    self.assertEqual(data, '{}')
+    self.assertEqual(content_type, 'application/json')
+    mock_xspace.assert_called_once()
+    self.assertEqual(mock_xspace.call_args.args[1], canonical_tool)
+
+  @parameterized.named_parameters(
+      ('missing_tag', {'run': 'alias_run'}),
+      ('empty_tag', {'run': 'alias_run', 'tag': ''}),
+  )
+  def test_data_impl_missing_or_empty_tag_returns_early(self, query_string):
+    plugin = utils.create_profile_plugin(self.logdir, self.multiplexer)
+    req = wrappers.Request.from_values(query_string=query_string)
+    with mock.patch.object(
+        plugin, '_run_dir', wraps=plugin._run_dir, autospec=True
+    ) as spy_run_dir:
+      data, content_type, encoding = plugin.data_impl(req)
+
+    self.assertIsNone(data)
+    self.assertEqual(content_type, 'application/json')
+    self.assertIsNone(encoding)
+    spy_run_dir.assert_not_called()
+
+  def test_hosts_from_xplane_filenames_handles_aliases(self):
+    filenames = ['host1.xplane.pb', 'host2.xplane.pb']
+    self.assertEqual(
+        profile_plugin.hosts_from_xplane_filenames(filenames, 'input_pipeline'),
+        ['ALL_HOSTS', 'host1', 'host2'],
+    )
+    self.assertEqual(
+        profile_plugin.hosts_from_xplane_filenames(
+            filenames, 'tensorflow_stats'
+        ),
+        ['ALL_HOSTS', 'host1', 'host2'],
+    )
+
+  @parameterized.named_parameters(
+      ('true_str', 'true', True),
+      ('one_str', '1', True),
+      ('false_str', 'false', False),
+      ('zero_str', '0', False),
+      ('omitted', None, None),
+  )
+  def test_data_impl_forwards_apply_time_scale_multiplier(
+      self, raw_arg, expected_value
+  ):
+    run_dir = epath.Path(self.logdir, 'plugins', 'profile', 'roofline_run')
+    run_dir.mkdir(parents=True)
+    (run_dir / 'host1.xplane.pb').write_bytes(b'xplane')
+    mock_xspace = mock.create_autospec(
+        convert.xspace_to_tool_data, return_value=('{}', 'application/json')
+    )
+    plugin = utils.create_profile_plugin(
+        self.logdir, self.multiplexer, xspace_to_tool_data_fn=mock_xspace
+    )
+
+    req = utils.make_data_request(
+        utils.DataRequestOptions(
+            run='roofline_run', tool='roofline_model', host='host1'
+        )
+    )
+    if raw_arg is not None:
+      req.args['apply_time_scale_multiplier'] = raw_arg
+    plugin.data_impl(req)
+
+    mock_xspace.assert_called_once()
+    params = mock_xspace.call_args.args[2]
+    self.assertNotIn('session_id', params)
+    self.assertIs(params.get('apply_time_scale_multiplier'), expected_value)
+
+  @parameterized.named_parameters(
+      ('one_is_true', '1', True),
+      ('zero_is_false', '0', False),
+      ('true_is_true', 'true', True),
+      ('false_is_false', 'false', False),
+  )
+  def test_data_impl_boolean_args_parse_consistently(
+      self, raw_arg, expected_value
+  ):
+    run_dir = epath.Path(self.logdir, 'plugins', 'profile', 'bool_args_run')
+    run_dir.mkdir(parents=True)
+    (run_dir / 'host1.xplane.pb').write_bytes(b'xplane')
+    mock_xspace = mock.create_autospec(
+        convert.xspace_to_tool_data, return_value=('{}', 'application/json')
+    )
+    plugin = utils.create_profile_plugin(
+        self.logdir, self.multiplexer, xspace_to_tool_data_fn=mock_xspace
+    )
+
+    req = utils.make_data_request(
+        utils.DataRequestOptions(
+            run='bool_args_run', tool='roofline_model', host='host1'
+        )
+    )
+    req.args['program_serving_metadata'] = raw_arg
+    req.args['show_zeros'] = raw_arg
+    plugin.data_impl(req)
+
+    mock_xspace.assert_called_once()
+    params = mock_xspace.call_args.args[2]
+    self.assertIs(params['program_serving_metadata'], expected_value)
+    self.assertIs(params['show_zeros'], expected_value)
+
+  def test_data_impl_forwards_inference_profile_session_and_columns(self):
+    run_dir = epath.Path(self.logdir, 'plugins', 'profile', 'inference_run')
+    run_dir.mkdir(parents=True)
+    (run_dir / 'host1.xplane.pb').write_bytes(b'xplane')
+    mock_xspace = mock.create_autospec(
+        convert.xspace_to_tool_data, return_value=('{}', 'application/json')
+    )
+    plugin = utils.create_profile_plugin(
+        self.logdir, self.multiplexer, xspace_to_tool_data_fn=mock_xspace
+    )
+
+    req = utils.make_data_request(
+        utils.DataRequestOptions(
+            run='inference_run', tool='inference_profile', host='host1'
+        )
+    )
+    req.args['request_column'] = 'Total Latency'
+    req.args['batch_column'] = 'Batch Latency'
+    data, content_type, _ = plugin.data_impl(req)
+
+    self.assertEqual(data, '{}')
+    self.assertEqual(content_type, 'application/json')
+    mock_xspace.assert_called_once()
+    params = mock_xspace.call_args.args[2]
+    self.assertEqual(params['session_id'], 'inference_run')
+    self.assertEqual(params['request_column'], 'Total Latency')
+    self.assertEqual(params['batch_column'], 'Batch Latency')
 
 
 if __name__ == '__main__':

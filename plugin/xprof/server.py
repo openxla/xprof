@@ -589,7 +589,7 @@ def get_abs_path(logdir: str) -> str:
   This function correctly handles both Google Cloud Storage (GCS) paths and
   local filesystem paths.
 
-  - GCS paths (e.g., "gs://bucket/log") are returned as is.
+  - GCS paths (e.g., "gs://bucket/log/") have trailing slashes stripped.
   - Local filesystem paths (e.g., "~/logs", "log", ".") are made absolute.
 
   Args:
@@ -599,7 +599,8 @@ def get_abs_path(logdir: str) -> str:
       The corresponding absolute path as a string.
   """
   if logdir.startswith("gs://"):
-    return logdir
+    rest = logdir.removeprefix("gs://").rstrip("/")
+    return f"gs://{rest}"
 
   return str(epath.Path(logdir).expanduser().resolve())
 

@@ -1102,16 +1102,24 @@ class _LoggedAssertions:
 class _LoggingLocator:
   """Locator double that logs the actions taken on it."""
 
-  def __init__(self, log: list[_LogEntry], selector: str):
+  def __init__(
+      self,
+      log: list[_LogEntry],
+      selector: str,
+      counts: dict[str, int] | None = None,
+  ):
     self.log = log
     self.selector = selector
+    self._counts = counts or {}
     self.first = self
 
   def locator(self, selector: str) -> "_LoggingLocator":
-    return _LoggingLocator(self.log, f"{self.selector} {selector}")
+    return _LoggingLocator(
+        self.log, f"{self.selector} {selector}", counts=self._counts
+    )
 
   def filter(self, **kwargs: Any) -> "_LoggingLocator":
-    matches = _LoggingLocator(self.log, self.selector)
+    matches = _LoggingLocator(self.log, self.selector, counts=self._counts)
     self.log.append(("filter", matches, (self,), kwargs))
     return matches
 
@@ -1119,26 +1127,40 @@ class _LoggingLocator:
     del name
     return "mat-drawer-opened"
 
+  def count(self) -> int:
+    return self._counts.get(self.selector, 0)
+
   def click(self) -> None:
     self.log.append(("click", self, (), {}))
 
   def fill(self, value: str) -> None:
     self.log.append(("fill", self, (value,), {}))
 
+  def press(self, key: str) -> None:
+    self.log.append(("press", self, (key,), {}))
+
   def blur(self) -> None:
     self.log.append(("blur", self, (), {}))
+
+  def evaluate(self, expression: str, *args: Any) -> None:
+    self.log.append(("evaluate", self, (expression, *args), {}))
 
 
 class _LoggingPage:
   """Page double whose locators and mouse write to one log."""
 
-  def __init__(self, log: list[_LogEntry]):
+  def __init__(
+      self,
+      log: list[_LogEntry],
+      counts: dict[str, int] | None = None,
+  ):
     self.log = log
+    self._counts = counts or {}
     self.mouse = mock.Mock()
     self.mouse.move.side_effect = lambda *xy: log.append(("move", None, xy, {}))
 
   def locator(self, selector: str) -> _LoggingLocator:
-    return _LoggingLocator(self.log, selector)
+    return _LoggingLocator(self.log, selector, counts=self._counts)
 
   frame_locator = locator
 
@@ -1376,6 +1398,308 @@ class UiHelpersTest(unittest.TestCase):
     self.assertRegex("header-cell sort-ascending", sorted_class)
     self.assertRegex("header-cell sort-descending", sorted_class)
     self.assertNotRegex("header-cell", sorted_class)
+
+  def test_search_trace_viewer_events_checks_positive_matches(self) -> None:
+    """Verifies Trace Viewer search requires non-zero results and next btn."""
+    ui_helpers.search_trace_viewer_events(self.page, "  fusion  ")
+
+    self.assertEqual(
+        self._actions(),
+        [
+            "to_be_visible",
+            "fill",
+            "to_have_value",
+            "to_be_visible",
+            "to_have_text",
+            "to_be_enabled",
+            "move",
+        ],
+    )
+    (fill_call,) = self._calls("fill")
+    self.assertEqual(
+        fill_call[1].selector,
+        "trace-viewer-container"
+        " input[aria-label='Search trace events']:visible",
+    )
+    self.assertEqual(fill_call[2], ("fusion",))
+    (value_check,) = self._calls("to_have_value")
+    self.assertEqual(value_check[2], ("fusion",))
+    (count_check,) = self._calls("to_have_text")
+    self.assertEqual(
+        count_check[1].selector,
+        "trace-viewer-container .search-result-count:visible",
+    )
+    count_pattern = count_check[2][0]
+    self.assertRegex("1 result", count_pattern)
+    self.assertRegex("7 results", count_pattern)
+    self.assertRegex("1 of 1", count_pattern)
+    self.assertRegex("128 of 128", count_pattern)
+    self.assertNotRegex("", count_pattern)
+    self.assertNotRegex("No results", count_pattern)
+    self.assertNotRegex("0 results", count_pattern)
+    self.assertNotRegex("0 of 0", count_pattern)
+    (next_enabled,) = self._calls("to_be_enabled")
+    self.assertEqual(
+        next_enabled[1].selector,
+        "trace-viewer-container"
+        " button[aria-label='Next search result']:visible",
+    )
+    with self.assertRaisesRegex(ValueError, "non-empty"):
+      ui_helpers.search_trace_viewer_events(self.page, "   ")
+
+  def test_add_trace_viewer_filter_canonicalizes_and_checks_chip(self) -> None:
+    """Verifies filter entry submission, chip shortening, and panel reset."""
+    ui_helpers.add_trace_viewer_filter(self.page, "event:~fusion")
+
+    self.assertEqual(
+        self._actions(),
+        [
+            "to_be_visible",
+            "to_be_visible",
+            "click",
+            "to_be_visible",
+            "fill",
+            "press",
+            "to_be_visible",
+            "to_be_visible",
+            "to_have_count",
+            "move",
+        ],
+    )
+    (fill_call,) = self._calls("fill")
+    self.assertEqual(fill_call[2], ("event_name:~fusion",))
+    (press_call,) = self._calls("press")
+    self.assertEqual(press_call[2], ("Enter",))
+    (chip_filter,) = self._calls("filter")
+    self.assertEqual(chip_filter[3], {"has_text": "event~fusion"})
+    (closed_options,) = self._calls("to_have_count")
+    self.assertEqual(
+        (closed_options[1].selector, closed_options[2]), ("mat-option", (0,))
+    )
+
+    for expr, expected_fill, expected_chip in (
+        (
+            "event_name:~convolution_fusion",
+            "event_name:~convolution_fusion",
+            "event~convoluti...",
+        ),
+        (
+            "event_duration(ms):>=1.5",
+            "event_duration:>=1.5",
+            "event_duration(...",
+        ),
+        ("host:~foo::bar", "host:~foo::bar", "host~foo::bar"),
+    ):
+      with self.subTest(expr=expr):
+        self.log.clear()
+        ui_helpers.add_trace_viewer_filter(self.page, expr)
+        (fill_entry,) = self._calls("fill")
+        self.assertEqual(fill_entry[2], (expected_fill,))
+        (chip_entry,) = self._calls("filter")
+        self.assertEqual(chip_entry[3], {"has_text": expected_chip})
+
+    for bad_expr in ("", "event", "event:", "event:~   ", ":~fusion"):
+      with self.subTest(bad_expr=bad_expr):
+        with self.assertRaisesRegex(ValueError, "Invalid Trace Viewer filter"):
+          ui_helpers.add_trace_viewer_filter(self.page, bad_expr)
+
+  def test_select_trace_viewer_event_advances_and_verifies_drawer(self) -> None:
+    """Verifies selecting an event navigates to a match and opens the drawer."""
+    ui_helpers.select_trace_viewer_event(self.page, "convolution")
+
+    clicks = [entry[1].selector for entry in self._calls("click")]
+    self.assertEqual(
+        clicks,
+        [(
+            "trace-viewer-container"
+            " button[aria-label='Next search result']:visible"
+        )],
+    )
+    text_checks = self._calls("to_have_text")
+    self.assertEqual(len(text_checks), 2)
+    indexed_pattern = text_checks[1][2][0]
+    self.assertRegex("1 of 3", indexed_pattern)
+    self.assertNotRegex("3 results", indexed_pattern)
+    self.assertNotRegex("No results", indexed_pattern)
+    visible_selectors = [
+        entry[1].selector for entry in self._calls("to_be_visible")
+    ]
+    self.assertIn("trace-viewer-container .drawer:visible", visible_selectors)
+    (drawer_text,) = self._calls("to_contain_text")
+    self.assertEqual(
+        drawer_text[1].selector,
+        "trace-viewer-container .drawer:visible .event-detail-table-container",
+    )
+    self.assertRegex("CONVOLUTION_FUSION", drawer_text[2][0])
+
+  def test_trace_viewer_settings_opens_switches_tabs_and_closes(self) -> None:
+    """Verifies Settings dialog opens when closed, switches tabs, and closes."""
+    ui_helpers.open_trace_viewer_settings_tab(self.page, "General")
+    self.assertEqual(
+        [entry[1].selector for entry in self._calls("click")],
+        [
+            "button[aria-label='Settings']:visible",
+            (
+                ".settings-dialog-container:visible .settings-sidebar"
+                " button.settings-nav-item"
+                ":has(.settings-nav-label:text-is('General'))"
+            ),
+        ],
+    )
+    (active_check,) = self._calls("to_have_class")
+    self.assertRegex("settings-nav-item active", active_check[2][0])
+    self.assertNotRegex("settings-nav-item inactive", active_check[2][0])
+    (section_check,) = self._calls("to_contain_text")
+    self.assertEqual(section_check[2], ("Navigation Speed",))
+
+    open_log: list[_LogEntry] = []
+    open_page = _LoggingPage(
+        open_log, counts={".settings-dialog-container:visible": 1}
+    )
+    for tab_arg, expected_label, expected_section in (
+        ("Color", "Color settings", "Select Color Palette"),
+        ("Feature Flags", "Feature flags", "Experimental Feature Flags"),
+    ):
+      with self.subTest(tab_arg=tab_arg):
+        self.log.clear()
+        open_log.clear()
+        ui_helpers.open_trace_viewer_settings_tab(open_page, tab_arg)
+        open_clicks = [e[1].selector for e in open_log if e[0] == "click"]
+        self.assertEqual(
+            open_clicks,
+            [(
+                ".settings-dialog-container:visible .settings-sidebar"
+                " button.settings-nav-item"
+                f":has(.settings-nav-label:text-is('{expected_label}'))"
+            )],
+        )
+        (title_check,) = self._calls("to_contain_text")
+        self.assertEqual(title_check[2], (expected_section,))
+
+    self.log.clear()
+    ui_helpers.close_trace_viewer_settings(self.page)
+    self.assertEqual(
+        self._actions(),
+        [
+            "to_be_visible",
+            "to_be_visible",
+            "click",
+            "to_have_count",
+            "move",
+        ],
+    )
+    (cancel_filter,) = self._calls("filter")
+    cancel_re = cancel_filter[3]["has_text"]
+    self.assertRegex(" Cancel ", cancel_re)
+    self.assertNotRegex("Cancel all", cancel_re)
+    (dismissed,) = self._calls("to_have_count")
+    self.assertEqual(
+        (dismissed[1].selector, dismissed[2]),
+        (".settings-dialog-container", (0,)),
+    )
+
+    with self.assertRaisesRegex(ValueError, "Unsupported Trace Viewer"):
+      ui_helpers.open_trace_viewer_settings_tab(self.page, "Unknown")
+
+  def test_trace_viewer_v2_dialogs_open_and_close(self) -> None:
+    """Verifies Help and Customization v2 dialogs check visibility transitions."""
+    ui_helpers.open_trace_viewer_v2_dialog(self.page, "help")
+    self.assertEqual(
+        self._actions(),
+        [
+            "not_to_be_visible",
+            "to_be_visible",
+            "click",
+            "to_be_visible",
+            "to_contain_text",
+            "to_be_visible",
+            "move",
+        ],
+    )
+    (help_title,) = self._calls("to_contain_text")
+    self.assertEqual(help_title[2], ("Keyboard shortcuts",))
+
+    self.log.clear()
+    ui_helpers.close_trace_viewer_dialog(self.page, "help")
+    self.assertEqual(
+        self._actions(),
+        [
+            "to_be_visible",
+            "to_be_visible",
+            "click",
+            "not_to_be_visible",
+            "move",
+        ],
+    )
+    (help_close_click,) = self._calls("click")
+    self.assertIn(
+        "md-icon-button[aria-label='Close dialog']",
+        help_close_click[1].selector,
+    )
+
+    self.log.clear()
+    ui_helpers.open_trace_viewer_v2_dialog(self.page, "customization")
+    self.assertEqual(
+        self._actions(),
+        [
+            "to_be_attached",
+            "not_to_be_visible",
+            "evaluate",
+            "to_be_visible",
+            "to_contain_text",
+            "move",
+        ],
+    )
+    (eval_call,) = self._calls("evaluate")
+    self.assertIn("localStorage.setItem", eval_call[2][0])
+    self.assertIn("openDialog", eval_call[2][0])
+    self.assertEqual(eval_call[2][1], "xprof_ff_enable_customization")
+    (pref_title,) = self._calls("to_contain_text")
+    self.assertEqual(pref_title[2], ("Navigation Speed",))
+
+    self.log.clear()
+    ui_helpers.close_trace_viewer_dialog(self.page, "customization")
+    self.assertEqual(
+        self._actions(),
+        [
+            "to_be_visible",
+            "to_be_visible",
+            "click",
+            "not_to_be_visible",
+            "evaluate",
+            "move",
+        ],
+    )
+    (close_filter,) = self._calls("filter")
+    self.assertRegex(" Close ", close_filter[3]["has_text"])
+    self.assertNotRegex("Close all", close_filter[3]["has_text"])
+    (restore_call,) = self._calls("evaluate")
+    self.assertEqual(
+        restore_call[1].selector,
+        "trace-viewer-container trace-viewer-customization-panel",
+    )
+    self.assertIn("localStorage.removeItem", restore_call[2][0])
+    self.assertIn("el.enabled", restore_call[2][0])
+    self.assertEqual(
+        restore_call[2][1],
+        {
+            "flagKey": "xprof_ff_enable_customization",
+            "flagName": "enable_customization",
+        },
+    )
+
+    self.log.clear()
+    ui_helpers.close_trace_viewer_dialog(self.page, "settings")
+    (settings_dismissed,) = self._calls("to_have_count")
+    self.assertEqual(
+        (settings_dismissed[1].selector, settings_dismissed[2]),
+        (".settings-dialog-container", (0,)),
+    )
+
+    with self.assertRaisesRegex(ValueError, "Unsupported Trace Viewer v2"):
+      ui_helpers.open_trace_viewer_v2_dialog(self.page, "invalid")
+    with self.assertRaisesRegex(ValueError, "Unsupported Trace Viewer dialog"):
+      ui_helpers.close_trace_viewer_dialog(self.page, "invalid")
 
   def test_resolve_server_logdir_strips_plugins_profile_suffix(self) -> None:
     """Verifies server logdir resolves to the parent of plugins/profile."""
@@ -1958,6 +2282,23 @@ class HarnessInvariantsAndConftestTest(unittest.TestCase):
         network=empty_net,
         diff_hash="h",
     )
+    style_wp = sxs_diff_engine.WaypointDiff(
+        journey_name="j",
+        waypoint_name="00_overview",
+        visual=sxs_diff_engine.VisualDiff(
+            diff_ratio=0.0,
+            total_pixels=100,
+            diff_pixels=0,
+        ),
+        dom=empty_dom,
+        network=empty_net,
+        diff_hash="h",
+        style_tokens=sxs_diff_engine.StyleTokenDiff(
+            has_changes=True,
+            changed={"--mat-sys-primary": ("#0b57d0", "#1a73e8")},
+            diff_digest="abc",
+        ),
+    )
     # pylint: disable=protected-access
     self.assertIn(
         "mask: Mask covers >50% of page", sxs_mod._describe_divergence(mask_wp)
@@ -1966,6 +2307,17 @@ class HarnessInvariantsAndConftestTest(unittest.TestCase):
         "decode: cannot identify image file",
         sxs_mod._describe_divergence(decode_wp),
     )
+    self.assertIn(
+        "style_tokens: 1 changed (--mat-sys-primary)",
+        sxs_mod._describe_divergence(style_wp),
+    )
+    ab_banner = sxs_mod._format_failure_banner(
+        "j", ["00_overview -> style_tokens: 1 changed"], is_ab_comparison=True
+    )
+    self.assertIn(
+        "VISUAL / DOM / STYLE TOKEN / NETWORK DIFF DETECTED", ab_banner
+    )
+    self.assertIn("style token table", ab_banner)
     # pylint: enable=protected-access
 
   def test_new_nav_multihost_memory_profile_and_overview_host_resolution(
@@ -2042,6 +2394,116 @@ class HarnessInvariantsAndConftestTest(unittest.TestCase):
             },
         ],
     )
+
+  def test_user_journeys_dispatch_action_trace_viewer_and_goto_params(
+      self,
+  ) -> None:
+    """Verifies Trace Viewer ActionType dispatch and GOTO query parameters."""
+    conftest_mod = self._load_isolated_conftest()
+    journeys_mod = self._load_isolated_ui_module(
+        "test_user_journeys.py", conftest_mod
+    )
+    action_type = journeys_mod.ActionType
+    journey_step = journeys_mod.JourneyStep
+    fake_page = mock.MagicMock()
+
+    dispatch_cases = (
+        (
+            action_type.SEARCH_TRACE_VIEWER,
+            "fusion",
+            "search_trace_viewer_events",
+        ),
+        (
+            action_type.ADD_TRACE_VIEWER_FILTER,
+            "event_name:~fusion",
+            "add_trace_viewer_filter",
+        ),
+        (
+            action_type.SELECT_TRACE_VIEWER_EVENT,
+            "fusion",
+            "select_trace_viewer_event",
+        ),
+        (
+            action_type.OPEN_TRACE_VIEWER_SETTINGS_TAB,
+            "Color",
+            "open_trace_viewer_settings_tab",
+        ),
+        (
+            action_type.OPEN_TRACE_VIEWER_V2_DIALOG,
+            "help",
+            "open_trace_viewer_v2_dialog",
+        ),
+        (
+            action_type.CLOSE_TRACE_VIEWER_DIALOG,
+            "settings",
+            "close_trace_viewer_dialog",
+        ),
+    )
+    for action, target, helper_name in dispatch_cases:
+      with self.subTest(action=action.value, target=target):
+        with mock.patch.object(
+            journeys_mod, helper_name, autospec=True
+        ) as mock_helper:
+          step = journey_step(
+              action=action, target=target, expected_selector="trace-viewer"
+          )
+          journeys_mod.dispatch_action(
+              fake_page, "http://127.0.0.1:8791", "/tmp/logdir", step
+          )
+        mock_helper.assert_called_once_with(fake_page, target)
+
+    goto_step = journey_step(
+        action=action_type.GOTO,
+        target="tpu-training/trace_viewer?use_trace_viewer_v2=true",
+        expected_selector="trace-viewer-container canvas#canvas",
+    )
+    with (
+        mock.patch.object(
+            journeys_mod,
+            "_resolve_run_name",
+            autospec=True,
+            return_value="tpu-training",
+        ),
+        mock.patch.object(
+            journeys_mod, "_wait_for_tool_data", autospec=True
+        ) as mock_wait,
+    ):
+      journeys_mod.dispatch_action(
+          fake_page, "http://127.0.0.1:8791", "/tmp/logdir", goto_step
+      )
+    fake_page.goto.assert_called_once()
+    goto_url = fake_page.goto.call_args.args[0]
+    parsed_query = urllib.parse.parse_qs(urllib.parse.urlsplit(goto_url).query)
+    self.assertEqual(
+        parsed_query,
+        {
+            "session_path": ["/tmp/logdir/tpu-training"],
+            "run": ["tpu-training"],
+            "tag": ["trace_viewer"],
+            "use_trace_viewer_v2": ["true"],
+        },
+    )
+    mock_wait.assert_called_once_with(fake_page, "trace_viewer")
+
+    bad_goto_step = journey_step(
+        action=action_type.GOTO,
+        target="tpu-training/trace_viewer?tag=overview_page",
+        expected_selector="trace-viewer",
+    )
+    with self.assertRaisesRegex(ValueError, "reserved params"):
+      journeys_mod.dispatch_action(
+          fake_page, "http://127.0.0.1:8791", "/tmp/logdir", bad_goto_step
+      )
+
+    unknown_step = journey_step(
+        action="unknown_action",  # type: ignore[arg-type]
+        target="x",
+        expected_selector="body",
+    )
+    with self.assertRaisesRegex(ValueError, "Unsupported journey action"):
+      journeys_mod.dispatch_action(
+          fake_page, "http://127.0.0.1:8791", "/tmp/logdir", unknown_step
+      )
 
 
 if __name__ == "__main__":

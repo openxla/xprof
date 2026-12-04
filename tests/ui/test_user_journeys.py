@@ -21,6 +21,7 @@ import json
 import os
 import pathlib
 import re
+import urllib.parse
 
 from playwright.sync_api import expect
 from playwright.sync_api import Page
@@ -31,18 +32,24 @@ from tests.ui.invariants import KNOWN_UNWRAPPED_ROW_SELECTORS
 from tests.ui.journey_capture import settled_tool_url_pattern
 from tests.ui.sxs_diff_engine import make_run_resolver
 from tests.ui.sxs_diff_engine import resolve_scenario_runs
+from tests.ui.ui_helpers import add_trace_viewer_filter
 from tests.ui.ui_helpers import assert_component_geometry
 from tests.ui.ui_helpers import assert_healthy
 from tests.ui.ui_helpers import build_tool_url
+from tests.ui.ui_helpers import close_trace_viewer_dialog
 from tests.ui.ui_helpers import expand_op_profile_row
 from tests.ui.ui_helpers import filter_table_rows
+from tests.ui.ui_helpers import open_trace_viewer_settings_tab
+from tests.ui.ui_helpers import open_trace_viewer_v2_dialog
 from tests.ui.ui_helpers import plot_graph_node
+from tests.ui.ui_helpers import search_trace_viewer_events
 from tests.ui.ui_helpers import select_category_filter
 from tests.ui.ui_helpers import select_host
 from tests.ui.ui_helpers import select_memory_id
 from tests.ui.ui_helpers import select_module
 from tests.ui.ui_helpers import select_op_profile_group_by
 from tests.ui.ui_helpers import select_session
+from tests.ui.ui_helpers import select_trace_viewer_event
 from tests.ui.ui_helpers import sort_table_column
 from tests.ui.ui_helpers import step_history
 from tests.ui.ui_helpers import switch_tool
@@ -64,11 +71,22 @@ class ActionType(str, enum.Enum):
   SELECT_CATEGORY_FILTER = "select_category_filter"
   FILTER_TABLE_ROWS = "filter_table_rows"
   SORT_TABLE_COLUMN = "sort_table_column"
+  SEARCH_TRACE_VIEWER = "search_trace_viewer"
+  ADD_TRACE_VIEWER_FILTER = "add_trace_viewer_filter"
+  SELECT_TRACE_VIEWER_EVENT = "select_trace_viewer_event"
+  OPEN_TRACE_VIEWER_SETTINGS_TAB = "open_trace_viewer_settings_tab"
+  OPEN_TRACE_VIEWER_V2_DIALOG = "open_trace_viewer_v2_dialog"
+  CLOSE_TRACE_VIEWER_DIALOG = "close_trace_viewer_dialog"
   GO_BACK = "go_back"
   GO_FORWARD = "go_forward"
 
 
-DEFAULT_CATALOG_DIR = pathlib.Path(__file__).resolve().parent / "journeys"
+_LOCAL_CATALOG_DIR = pathlib.Path(__file__).absolute().parent / "journeys"
+DEFAULT_CATALOG_DIR = (
+    _LOCAL_CATALOG_DIR
+    if _LOCAL_CATALOG_DIR.is_dir()
+    else pathlib.Path(__file__).resolve().parent / "journeys"
+)
 DEFAULT_CATALOG_FILE = "diagnostic_journeys.json"
 
 
@@ -208,15 +226,38 @@ def dispatch_action(
       filter_table_rows(page, step.target)
     case ActionType.SORT_TABLE_COLUMN:
       sort_table_column(page, step.target)
+    case ActionType.SEARCH_TRACE_VIEWER:
+      search_trace_viewer_events(page, step.target)
+    case ActionType.ADD_TRACE_VIEWER_FILTER:
+      add_trace_viewer_filter(page, step.target)
+    case ActionType.SELECT_TRACE_VIEWER_EVENT:
+      select_trace_viewer_event(page, step.target)
+    case ActionType.OPEN_TRACE_VIEWER_SETTINGS_TAB:
+      open_trace_viewer_settings_tab(page, step.target)
+    case ActionType.OPEN_TRACE_VIEWER_V2_DIALOG:
+      open_trace_viewer_v2_dialog(page, step.target)
+    case ActionType.CLOSE_TRACE_VIEWER_DIALOG:
+      close_trace_viewer_dialog(page, step.target)
     case ActionType.GO_BACK | ActionType.GO_FORWARD:
       step_history(page, step.target, step.action == ActionType.GO_FORWARD)
       _wait_for_tool_data(page, step.target)
     case ActionType.GOTO:
       parts = step.target.split("/", 1)
       run_name = _resolve_run_name(logdir, parts[0])
-      tag = parts[1] if len(parts) > 1 else "overview_page"
+      raw_tag = parts[1] if len(parts) > 1 else "overview_page"
+      tag, _, query_string = raw_tag.partition("?")
+      tag = tag or "overview_page"
+      extra_params = dict(urllib.parse.parse_qsl(query_string))
+      reserved = {"session_path", "run", "tag"} & extra_params.keys()
+      if reserved:
+        raise ValueError(
+            "GOTO target query cannot override reserved params:"
+            f" {sorted(reserved)}"
+        )
       dest_path = os.path.join(logdir, run_name)
-      dest_url = build_tool_url(server_url, dest_path, run_name, tag)
+      dest_url = build_tool_url(
+          server_url, dest_path, run_name, tag, **extra_params
+      )
       page.goto(dest_url, wait_until="domcontentloaded")
       _wait_for_tool_data(page, tag)
     case _:

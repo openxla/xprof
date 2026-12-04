@@ -28,6 +28,7 @@ import os
 import pathlib
 import re
 import shutil
+import types
 from typing import Any
 import urllib.error
 import urllib.parse
@@ -496,6 +497,426 @@ def sort_table_column(page: sync_api.Page, column_name: str) -> None:
   header.click()
   sync_api.expect(header).to_have_class(sorted_class, timeout=5000)
   page.mouse.move(0, 0)
+
+
+_TRACE_FILTER_CHIP_MAX_LEN = 15
+_TRACE_FILTER_EXPR_RE = re.compile(
+    r"^\s*([^:\s]+)\s*:\s*(<=|>=|=|<|>|~)\s*(\S.*?)\s*$"
+)
+_TRACE_FILTER_FIELD_ALIASES = types.MappingProxyType({
+    "host": ("host", "host"),
+    "process": ("process", "process"),
+    "thread": ("thread", "thread"),
+    "event": ("event_name", "event"),
+    "event_name": ("event_name", "event"),
+    "start(ms)": ("start_time_ms", "start(ms)"),
+    "start_time_ms": ("start_time_ms", "start(ms)"),
+    "end(ms)": ("end_time_ms", "end(ms)"),
+    "end_time_ms": ("end_time_ms", "end(ms)"),
+    "event_duration(ms)": ("event_duration", "event_duration(ms)"),
+    "event_duration": ("event_duration", "event_duration(ms)"),
+})
+_TRACE_SEARCH_RESULT_RE = re.compile(
+    r"\b[1-9]\d*\s+(?:results?|of\s+[1-9]\d*)\b"
+)
+_TRACE_SEARCH_INDEXED_RE = re.compile(r"\b[1-9]\d*\s+of\s+[1-9]\d*\b")
+_ACTIVE_CLASS_RE = re.compile(r"\bactive\b")
+_CANCEL_TEXT_RE = re.compile(r"^\s*Cancel\s*$")
+_CLOSE_TEXT_RE = re.compile(r"^\s*Close\s*$")
+_TRACE_SETTINGS_TABS = types.MappingProxyType({
+    "general": ("General", "Navigation Speed"),
+    "color": ("Color settings", "Select Color Palette"),
+    "color settings": ("Color settings", "Select Color Palette"),
+    "feature flags": ("Feature flags", "Experimental Feature Flags"),
+    "flags": ("Feature flags", "Experimental Feature Flags"),
+})
+_TRACE_V2_DIALOG_ALIASES = types.MappingProxyType({
+    "help": "help",
+    "shortcuts": "help",
+    "keyboard shortcuts": "help",
+    "customization": "customization",
+    "customization panel": "customization",
+    "preferences": "customization",
+})
+_CUSTOMIZATION_FLAG_NAME = "enable_customization"
+_CUSTOMIZATION_FLAG_STORAGE_KEY = f"xprof_ff_{_CUSTOMIZATION_FLAG_NAME}"
+_OPEN_CUSTOMIZATION_PANEL_JS = """
+async (el, flagKey) => {
+  if (typeof el.openDialog !== 'function') {
+    throw new Error(
+      'trace-viewer-customization-panel.openDialog is unavailable'
+    );
+  }
+  const prev = window.localStorage.getItem(flagKey);
+  el.__xprofPrevCustomizationFlag = prev;
+  window.localStorage.setItem(flagKey, 'true');
+  try {
+    await el.openDialog();
+  } catch (err) {
+    if (prev === null) {
+      window.localStorage.removeItem(flagKey);
+    } else {
+      window.localStorage.setItem(flagKey, prev);
+    }
+    delete el.__xprofPrevCustomizationFlag;
+    throw err;
+  }
+}
+"""
+_RESTORE_CUSTOMIZATION_FLAG_JS = """
+async (el, {flagKey, flagName}) => {
+  if (!Object.prototype.hasOwnProperty.call(
+      el, '__xprofPrevCustomizationFlag')) {
+    return;
+  }
+  const prev = el.__xprofPrevCustomizationFlag;
+  delete el.__xprofPrevCustomizationFlag;
+  if (prev === null) {
+    window.localStorage.removeItem(flagKey);
+  } else {
+    window.localStorage.setItem(flagKey, prev);
+  }
+  el.enabled = typeof window.getFeatureFlag === 'function'
+    ? Boolean(window.getFeatureFlag(flagName))
+    : prev === 'true';
+  if (el.updateComplete) {
+    await el.updateComplete;
+  }
+}
+"""
+
+
+def _reset_mouse(page: sync_api.Page, context: str) -> None:
+  """Moves the pointer away from interactive controls to clear hover states."""
+  try:
+    page.mouse.move(0, 0)
+  except invariants.PlaywrightError as err:
+    logging.debug("Ignored mouse reset error %s: %s", context, err)
+
+
+def _parse_trace_viewer_filter(filter_expression: str) -> tuple[str, str]:
+  """Parses `<field>:<op><value>` into canonical input and expected chip text.
+
+  Args:
+    filter_expression: Filter expression such as `event_name:~fusion` or
+      `process:~TPU`.
+
+  Returns:
+    A `(canonical_input, expected_chip_text)` tuple matching `FilterInput` and
+    `FilterChips.getFilterShortenString`.
+
+  Raises:
+    ValueError: If `filter_expression` is missing a field, operator, or value.
+  """
+  match = _TRACE_FILTER_EXPR_RE.match(filter_expression)
+  if match is None:
+    raise ValueError(
+        f"Invalid Trace Viewer filter expression {filter_expression!r};"
+        " expected '<field>:<op><value>' (e.g. 'event_name:~fusion')."
+    )
+  raw_field, operator, value = match.groups()
+  field_key, display_name = _TRACE_FILTER_FIELD_ALIASES.get(
+      raw_field.lower(), (raw_field, raw_field)
+  )
+  canonical_input = f"{field_key}:{operator}{value}"
+  full_label = f"{display_name}{operator}{value}"
+  if len(full_label) > _TRACE_FILTER_CHIP_MAX_LEN:
+    expected_chip_text = f"{full_label[:_TRACE_FILTER_CHIP_MAX_LEN]}..."
+  else:
+    expected_chip_text = full_label
+  return canonical_input, expected_chip_text
+
+
+def search_trace_viewer_events(page: sync_api.Page, query: str) -> None:
+  """Searches Trace Viewer events and verifies positive match results.
+
+  Args:
+    page: Playwright page showing Trace Viewer v2.
+    query: Non-empty search text matching at least one event in the trace.
+
+  Raises:
+    ValueError: If `query` is blank.
+  """
+  normalized_query = query.strip()
+  if not normalized_query:
+    raise ValueError("Trace Viewer search query must be non-empty.")
+  search_input = page.locator(
+      "trace-viewer-container input[aria-label='Search trace events']:visible"
+  ).first
+  sync_api.expect(search_input).to_be_visible(timeout=20000)
+  search_input.fill(normalized_query)
+  sync_api.expect(search_input).to_have_value(normalized_query, timeout=5000)
+  result_count = page.locator(
+      "trace-viewer-container .search-result-count:visible"
+  ).first
+  sync_api.expect(result_count).to_be_visible(timeout=10000)
+  sync_api.expect(result_count).to_have_text(
+      _TRACE_SEARCH_RESULT_RE, timeout=10000
+  )
+  next_btn = page.locator(
+      "trace-viewer-container button[aria-label='Next search result']:visible"
+  ).first
+  sync_api.expect(next_btn).to_be_enabled(timeout=5000)
+  _reset_mouse(page, "after Trace Viewer search")
+
+
+def add_trace_viewer_filter(
+    page: sync_api.Page, filter_expression: str
+) -> None:
+  """Applies a Trace Viewer filter bar entry and verifies its active chip.
+
+  Args:
+    page: Playwright page showing Trace Viewer.
+    filter_expression: Filter expression in `<field>:<op><value>` syntax (for
+      example `event_name:~fusion` or `process:~TPU`).
+
+  Raises:
+    ValueError: If `filter_expression` cannot be parsed.
+  """
+  canonical_input, expected_chip_text = _parse_trace_viewer_filter(
+      filter_expression
+  )
+  filter_bar = page.locator("#filter-bar:visible").first
+  sync_api.expect(filter_bar).to_be_visible(timeout=20000)
+  add_btn = filter_bar.locator("button.add-filter-button")
+  sync_api.expect(add_btn).to_be_visible(timeout=10000)
+  add_btn.click()
+  filter_input = filter_bar.locator(
+      "input.filter-input[aria-label='Add filter']"
+  )
+  sync_api.expect(filter_input).to_be_visible(timeout=5000)
+  filter_input.fill(canonical_input)
+  filter_input.press("Enter")
+  chip = (
+      filter_bar.locator("filter-chips mat-chip-row.filter-chip:visible")
+      .filter(has_text=expected_chip_text)
+      .first
+  )
+  sync_api.expect(chip).to_be_visible(timeout=10000)
+  sync_api.expect(add_btn).to_be_visible(timeout=5000)
+  sync_api.expect(page.locator("mat-option")).to_have_count(0, timeout=5000)
+  _reset_mouse(page, "after Trace Viewer filter add")
+
+
+def select_trace_viewer_event(page: sync_api.Page, event_query: str) -> None:
+  """Selects a matching Trace Viewer event and verifies the details drawer.
+
+  Uses Trace Viewer's event search and next-match navigation so event selection
+  is deterministic without depending on canvas pixel coordinates.
+
+  Args:
+    page: Playwright page showing Trace Viewer v2.
+    event_query: Non-empty search text identifying the target event.
+
+  Raises:
+    ValueError: If `event_query` is blank.
+  """
+  normalized_query = event_query.strip()
+  search_trace_viewer_events(page, normalized_query)
+  next_btn = page.locator(
+      "trace-viewer-container button[aria-label='Next search result']:visible"
+  ).first
+  next_btn.click()
+  result_count = page.locator(
+      "trace-viewer-container .search-result-count:visible"
+  ).first
+  sync_api.expect(result_count).to_have_text(
+      _TRACE_SEARCH_INDEXED_RE, timeout=10000
+  )
+  drawer = page.locator("trace-viewer-container .drawer:visible").first
+  sync_api.expect(drawer).to_be_visible(timeout=10000)
+  sync_api.expect(
+      drawer.locator(".event-detail-table-container")
+  ).to_contain_text(
+      re.compile(re.escape(normalized_query), re.IGNORECASE), timeout=10000
+  )
+  _reset_mouse(page, "after Trace Viewer event selection")
+
+
+def open_trace_viewer_settings_tab(
+    page: sync_api.Page, tab_name: str = "General"
+) -> None:
+  """Opens Trace Viewer Settings (if closed) and activates `tab_name`.
+
+  Args:
+    page: Playwright page showing Trace Viewer v2.
+    tab_name: Target settings tab (`General`, `Color`, `Color settings`,
+      `Feature Flags`, or `Flags`, matched case-insensitively).
+
+  Raises:
+    ValueError: If `tab_name` is not a supported Settings tab.
+  """
+  tab_entry = _TRACE_SETTINGS_TABS.get(tab_name.strip().lower())
+  if tab_entry is None:
+    raise ValueError(
+        f"Unsupported Trace Viewer settings tab {tab_name!r}; expected one of:"
+        " General, Color, Feature Flags."
+    )
+  nav_label, section_title = tab_entry
+  dialog = page.locator(".settings-dialog-container:visible").first
+  if page.locator(".settings-dialog-container:visible").count() == 0:
+    settings_btn = page.locator("button[aria-label='Settings']:visible").first
+    sync_api.expect(settings_btn).to_be_visible(timeout=20000)
+    settings_btn.click()
+  sync_api.expect(dialog).to_be_visible(timeout=5000)
+  tab_btn = dialog.locator(
+      ".settings-sidebar button.settings-nav-item"
+      f":has(.settings-nav-label:text-is('{nav_label}'))"
+  ).first
+  sync_api.expect(tab_btn).to_be_visible(timeout=5000)
+  tab_btn.click()
+  sync_api.expect(tab_btn).to_have_class(_ACTIVE_CLASS_RE, timeout=5000)
+  sync_api.expect(
+      dialog.locator(".settings-tab-pane .settings-section-title")
+  ).to_contain_text(section_title, timeout=5000)
+  _reset_mouse(page, "after Trace Viewer settings tab switch")
+
+
+def close_trace_viewer_settings(page: sync_api.Page) -> None:
+  """Closes the open Trace Viewer Settings dialog and verifies dismissal."""
+  dialog = page.locator(".settings-dialog-container:visible").first
+  sync_api.expect(dialog).to_be_visible(timeout=5000)
+  cancel_btn = (
+      dialog.locator(".settings-dialog-footer .settings-actions button")
+      .filter(has_text=_CANCEL_TEXT_RE)
+      .first
+  )
+  sync_api.expect(cancel_btn).to_be_visible(timeout=5000)
+  cancel_btn.click()
+  sync_api.expect(page.locator(".settings-dialog-container")).to_have_count(
+      0, timeout=5000
+  )
+  _reset_mouse(page, "after Trace Viewer settings close")
+
+
+def open_trace_viewer_help_dialog(page: sync_api.Page) -> None:
+  """Opens Trace Viewer v2's Help / Keyboard Shortcuts dialog."""
+  dialog = page.locator(
+      "trace-viewer-help-dialog md-dialog[aria-label='Keyboard Shortcuts']"
+  ).first
+  sync_api.expect(dialog).not_to_be_visible(timeout=5000)
+  trigger_btn = page.locator(
+      "trace-viewer-container button[aria-label='Keyboard shortcuts']:visible,"
+      " trace-viewer-container button[aria-label='Help']:visible"
+  ).first
+  sync_api.expect(trigger_btn).to_be_visible(timeout=20000)
+  trigger_btn.click()
+  sync_api.expect(dialog).to_be_visible(timeout=5000)
+  sync_api.expect(dialog.locator(".dialog-title")).to_contain_text(
+      "Keyboard shortcuts", timeout=5000
+  )
+  sync_api.expect(
+      dialog.locator("table.shortcuts-table tbody tr").first
+  ).to_be_visible(timeout=5000)
+  _reset_mouse(page, "after Trace Viewer help dialog open")
+
+
+def close_trace_viewer_help_dialog(page: sync_api.Page) -> None:
+  """Closes Trace Viewer v2's Help / Keyboard Shortcuts dialog."""
+  dialog = page.locator(
+      "trace-viewer-help-dialog md-dialog[aria-label='Keyboard Shortcuts']"
+  ).first
+  sync_api.expect(dialog).to_be_visible(timeout=5000)
+  close_btn = dialog.locator("md-icon-button[aria-label='Close dialog']").first
+  sync_api.expect(close_btn).to_be_visible(timeout=5000)
+  close_btn.click()
+  sync_api.expect(dialog).not_to_be_visible(timeout=5000)
+  _reset_mouse(page, "after Trace Viewer help dialog close")
+
+
+def open_trace_viewer_customization_panel(page: sync_api.Page) -> None:
+  """Opens Trace Viewer v2's customization panel and verifies its dialog."""
+  panel = page.locator(
+      "trace-viewer-container trace-viewer-customization-panel"
+  ).first
+  sync_api.expect(panel).to_be_attached(timeout=20000)
+  dialog = panel.locator("md-dialog[aria-label='Preferences']").first
+  sync_api.expect(dialog).not_to_be_visible(timeout=5000)
+  # Enable the feature flag in localStorage before calling openDialog();
+  # otherwise TraceViewerCustomizationPanel's 500ms polling interval resets
+  # `enabled` back to false and unmounts the open <md-dialog>.
+  panel.evaluate(
+      _OPEN_CUSTOMIZATION_PANEL_JS, _CUSTOMIZATION_FLAG_STORAGE_KEY
+  )
+  sync_api.expect(dialog).to_be_visible(timeout=5000)
+  sync_api.expect(dialog.locator(".section-title")).to_contain_text(
+      "Navigation Speed", timeout=5000
+  )
+  _reset_mouse(page, "after Trace Viewer customization panel open")
+
+
+def close_trace_viewer_customization_panel(page: sync_api.Page) -> None:
+  """Closes Trace Viewer v2's customization panel and verifies dismissal."""
+  panel = page.locator(
+      "trace-viewer-container trace-viewer-customization-panel"
+  ).first
+  dialog = panel.locator("md-dialog[aria-label='Preferences']").first
+  sync_api.expect(dialog).to_be_visible(timeout=5000)
+  close_btn = (
+      dialog.locator("md-filled-button").filter(has_text=_CLOSE_TEXT_RE).first
+  )
+  sync_api.expect(close_btn).to_be_visible(timeout=5000)
+  close_btn.click()
+  sync_api.expect(dialog).not_to_be_visible(timeout=5000)
+  panel.evaluate(
+      _RESTORE_CUSTOMIZATION_FLAG_JS,
+      {
+          "flagKey": _CUSTOMIZATION_FLAG_STORAGE_KEY,
+          "flagName": _CUSTOMIZATION_FLAG_NAME,
+      },
+  )
+  _reset_mouse(page, "after Trace Viewer customization panel close")
+
+
+def open_trace_viewer_v2_dialog(page: sync_api.Page, dialog_name: str) -> None:
+  """Opens a Trace Viewer v2 dialog (`help` or `customization`).
+
+  Args:
+    page: Playwright page showing Trace Viewer v2.
+    dialog_name: Dialog identifier (`help`, `shortcuts`, `keyboard shortcuts`,
+      `customization`, `customization panel`, or `preferences`).
+
+  Raises:
+    ValueError: If `dialog_name` is unrecognized.
+  """
+  canonical = _TRACE_V2_DIALOG_ALIASES.get(dialog_name.strip().lower())
+  if canonical == "help":
+    open_trace_viewer_help_dialog(page)
+  elif canonical == "customization":
+    open_trace_viewer_customization_panel(page)
+  else:
+    raise ValueError(
+        f"Unsupported Trace Viewer v2 dialog {dialog_name!r}; expected 'help'"
+        " or 'customization'."
+    )
+
+
+def close_trace_viewer_dialog(page: sync_api.Page, dialog_name: str) -> None:
+  """Closes a Trace Viewer dialog (`settings`, `help`, or `customization`).
+
+  Args:
+    page: Playwright page showing an open Trace Viewer dialog.
+    dialog_name: Dialog identifier (`settings`, `help`, `shortcuts`,
+      `keyboard shortcuts`, `customization`, `customization panel`, or
+      `preferences`).
+
+  Raises:
+    ValueError: If `dialog_name` is unrecognized.
+  """
+  normalized = dialog_name.strip().lower()
+  if normalized == "settings":
+    close_trace_viewer_settings(page)
+    return
+  canonical = _TRACE_V2_DIALOG_ALIASES.get(normalized)
+  if canonical == "help":
+    close_trace_viewer_help_dialog(page)
+  elif canonical == "customization":
+    close_trace_viewer_customization_panel(page)
+  else:
+    raise ValueError(
+        f"Unsupported Trace Viewer dialog {dialog_name!r}; expected"
+        " 'settings', 'help', or 'customization'."
+    )
 
 
 _XPLANE_FILE_DESCRIPTOR_TEXTPROTO = """

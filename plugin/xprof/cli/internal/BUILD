@@ -1,23 +1,27 @@
+load("@rules_python//python:py_library.bzl", "py_library")
 load("//plugin/xprof/build_utils:pytype.default.bzl", "pytype_library", "pytype_strict_binary", "pytype_strict_contrib_test", "pytype_strict_library")
 
 package(default_visibility = [
     "//plugin/xprof:__subpackages__",
 ])
 
-pytype_strict_library(
+py_library(
     name = "hlo_shape_utils",
     srcs = ["hlo_shape_utils.py"],
+    type_checking = True,
 )
 
-pytype_strict_library(
+py_library(
     name = "hlo_graph_db",
     srcs = ["hlo_graph_db.py"],
+    type_checking = True,
     deps = [":hlo_shape_utils"],
 )
 
-pytype_strict_library(
+py_library(
     name = "xprof_data",
     srcs = ["xprof_data.py"],
+    type_checking = True,
     deps = [
         ":decorators",
         ":hlo_shape_utils",
@@ -27,35 +31,41 @@ pytype_strict_library(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "decorators",
     srcs = ["decorators.py"],
+    type_checking = True,
     deps = ["@absl_py//absl/logging"],
 )
 
-pytype_strict_library(
+py_library(
     name = "trace_selection",
     srcs = ["trace_selection.py"],
+    type_checking = True,
     deps = ["@pypi//fire"],
 )
 
-pytype_strict_library(
+py_library(
     name = "xplane_event_query",
     srcs = ["xplane_event_query.py"],
+    type_checking = True,
 )
 
-pytype_strict_library(
+py_library(
     name = "async_overlap",
     srcs = ["async_overlap.py"],
+    type_checking = True,
 )
 
-pytype_strict_library(
+py_library(
     name = "async_overlap_sql",
     srcs = ["async_overlap_sql.py"],
+    type_checking = True,
     deps = [":async_overlap"],
 )
 
-pytype_strict_library(
+py_library(
     name = "events_db_queries",
     srcs = ["events_db_queries.py"],
+    type_checking = True,
 )

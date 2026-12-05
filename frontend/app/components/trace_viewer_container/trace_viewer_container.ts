@@ -30,6 +30,7 @@ import {MatInputModule} from '@angular/material/input';
 import {MatMenuModule} from '@angular/material/menu';
 import {MatProgressBarModule} from '@angular/material/progress-bar';
 import {MatProgressSpinnerModule} from '@angular/material/progress-spinner';
+import {MatSidenavModule} from '@angular/material/sidenav';
 import {MatSort, MatSortModule} from '@angular/material/sort';
 import {MatTableDataSource, MatTableModule} from '@angular/material/table';
 import {MatTabsModule} from '@angular/material/tabs';
@@ -447,6 +448,7 @@ declare interface TfTraceViewer {
     MatInputModule,
     MatMenuModule,
     MatProgressSpinnerModule,
+    MatSidenavModule,
     MatSortModule,
     MatTableModule,
     MatTabsModule,
@@ -875,6 +877,7 @@ export class TraceViewerContainer
     this.rawEventsDataSource.data = data ?? [];
   }
   @Input() customDrawerOpen = false;
+  @Input() rightSidePanelOpen = false;
 
   get isDrawerVisible(): boolean {
     return Boolean(this.selectedEvent) || this.customDrawerOpen;

@@ -162,14 +162,38 @@ export class MemoryUsage {
             [value.start || 0, value.limit || 0];
       }
     }
-    for (const heapObject of preprocess.maxHeap || []) {
+    const maxHeapObjects = preprocess.maxHeap || [];
+    const usedColors = new Set<number>();
+    for (const heapObject of maxHeapObjects) {
+      const numbered = heapObject.numbered;
+      if (typeof numbered === 'number' && Number.isInteger(numbered) &&
+          numbered >= 0) {
+        usedColors.add(numbered);
+      }
+    }
+    for (const heapObject of maxHeapObjects) {
+      // Prefer the backend-assigned color index when it is a valid
+      // non-negative integer; otherwise allocate the next unused index that
+      // does not collide with any numbered object.
+      const numbered = heapObject.numbered;
+      let color: number;
+      if (typeof numbered === 'number' && Number.isInteger(numbered) &&
+          numbered >= 0) {
+        color = numbered;
+      } else {
+        while (usedColors.has(this.nColor)) {
+          this.nColor++;
+        }
+        color = this.nColor;
+        usedColors.add(color);
+      }
       this.maxHeap.push({
         instructionName: heapObject.instructionName,
         shape: heapObject.shapeString,
         tfOpName: heapObject.tfOpName,
         sizeMiB: heapObject.logicalBufferSizeMib,
         unpaddedSizeMiB: heapObject.unpaddedShapeMib,
-        color: this.nColor++,
+        color,
         groupName: heapObject.groupName,
         opcode: heapObject.opCode,
         logicalBufferId: heapObject.logicalBufferId,

@@ -1,8 +1,12 @@
 import {AfterViewInit, Component, DestroyRef, ElementRef, HostListener, inject, Input, OnChanges, SimpleChanges, ViewChild, ChangeDetectionStrategy} from '@angular/core';
 import {type HloModule, type MemoryProfileProto, MemoryProfileSnapshot} from 'org_xprof/frontend/app/common/interfaces/data_table';
-import {bytesToGiBs, loadGoogleChartPackages, picoToMilli} from 'org_xprof/frontend/app/common/utils/utils';
+import {bytesToGiBs, loadGoogleChartPackages, parseFiniteNumber, picoToMilli} from 'org_xprof/frontend/app/common/utils/utils';
 
 const MAX_CHART_WIDTH = 1500;
+
+function isFiniteNumeric(value: string|number|null|undefined): boolean {
+  return Number.isFinite(parseFiniteNumber(value, NaN));
+}
 
 /** A Memory Timeline Graph view component. */
 @Component({
@@ -137,14 +141,22 @@ export class MemoryTimelineGraph implements AfterViewInit, OnChanges {
     }
 
     if (!snapshots) return;
-    snapshots.sort((a, b) => Number(a.timeOffsetPs) - Number(b.timeOffsetPs));
+    const validSnapshots = snapshots
+        .filter(
+            (s): s is MemoryProfileSnapshot & {
+              aggregationStats:
+                  NonNullable<MemoryProfileSnapshot['aggregationStats']>;
+            } =>
+                Boolean(s.aggregationStats) &&
+                isFiniteNumeric(s.timeOffsetPs))
+        .sort((a, b) => Number(a.timeOffsetPs) - Number(b.timeOffsetPs));
 
     // CPU allocator does not provide the free memory bytes stats, in this case,
     // do not display the free memory line in timeline graph.
     let hasFreeMemoryData = false;
-    for (let i = 0; i < snapshots.length; i++) {
-      const stats = snapshots[i].aggregationStats;
-      if (stats && stats.freeMemoryBytes !== '0') {
+    for (let i = 0; i < validSnapshots.length; i++) {
+      const stats = validSnapshots[i].aggregationStats;
+      if (Number(stats.freeMemoryBytes) > 0) {
         hasFreeMemoryData = true;
         break;
       }
@@ -160,16 +172,13 @@ export class MemoryTimelineGraph implements AfterViewInit, OnChanges {
     }
     dataTable.addColumn('number', 'fragmentation');
 
-    for (let i = 0; i < snapshots.length; i++) {
-      const stats = snapshots[i].aggregationStats;
-      if (!stats || !snapshots[i].timeOffsetPs) {
-        continue;
-      }
+    for (let i = 0; i < validSnapshots.length; i++) {
+      const stats = validSnapshots[i].aggregationStats;
       const row = [
-        picoToMilli(snapshots[i].timeOffsetPs),
+        picoToMilli(validSnapshots[i].timeOffsetPs),
         bytesToGiBs(stats.stackReservedBytes),
         bytesToGiBs(stats.heapAllocatedBytes),
-        this.getMetadataTooltip(snapshots[i])
+        this.getMetadataTooltip(validSnapshots[i])
       ];
       if (hasFreeMemoryData) {
         row.push(bytesToGiBs(stats.freeMemoryBytes));
@@ -252,8 +261,8 @@ export class MemoryTimelineGraph implements AfterViewInit, OnChanges {
     const timestampMs = picoToMilli(snapshot.timeOffsetPs);
     const stats = snapshot.aggregationStats;
     const metadata = snapshot.activityMetadata;
-    if (!stats || !metadata || !metadata.requestedBytes ||
-        !metadata.allocationBytes || !metadata.memoryActivity) {
+    if (!stats || !metadata || !isFiniteNumeric(metadata.allocationBytes) ||
+        !metadata.memoryActivity) {
       return '';
     }
     let requestedSizeGib = bytesToGiBs(metadata.requestedBytes);
@@ -277,8 +286,8 @@ export class MemoryTimelineGraph implements AfterViewInit, OnChanges {
     if (metadata.tfOpName) {
       metadataTooltip += '\ntf_op: ' + metadata.tfOpName;
     }
-    if (metadata.stepId) {
-      metadataTooltip += '\nstep_id: ' + metadata.stepId;
+    if (isFiniteNumeric(metadata.stepId)) {
+      metadataTooltip += '\nstep_id: ' + String(metadata.stepId).trim();
     }
     if (metadata.regionType) {
       metadataTooltip += '\nregion_type: ' + metadata.regionType;

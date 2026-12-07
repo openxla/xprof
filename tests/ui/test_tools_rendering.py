@@ -28,6 +28,8 @@ from playwright.sync_api import Page
 from playwright.sync_api import Route
 import pytest
 
+from tests.ui import sxs_diff_engine
+from tests.ui import ui_helpers
 from tests.ui.conftest import BrowserErrors
 from tests.ui.invariants import check_no_horizontal_overflow
 from tests.ui.ui_helpers import assert_component_geometry
@@ -319,13 +321,125 @@ def test_responsive_viewport_no_horizontal_clipping(
   assert_healthy(page, browser_errors, f"responsive_{viewport_name}_{tag}")
 
 
+_GOLDENS_DIR = pathlib.Path(__file__).parent / "goldens"
+
+_TRACE_VIEWER_V2_OFFSCREEN_INIT_SCRIPT = """
+try {
+  window.localStorage.setItem('use_trace_viewer_v2', 'true');
+  window.localStorage.setItem('trace_viewer_palette_prompted', 'true');
+  window.localStorage.setItem('trace_viewer_timing_prompted_v2', 'true');
+} catch (e) {}
+new MutationObserver(() => {
+  const c = document.getElementById('canvas');
+  if (c && !c.dataset.offscreen) {
+    c.dataset.offscreen = 'true';
+  }
+}).observe(document, {childList: true, subtree: true});
+"""
+
+_CANVAS_DISTINCT_COLORS_JS = """() => {
+  const canvas = document.getElementById('canvas');
+  if (!canvas || canvas.width <= 0 || canvas.height <= 0) return 0;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return 0;
+  const w = canvas.width;
+  const h = canvas.height;
+  const data = ctx.getImageData(0, 0, w, h).data;
+  const colors = new Set();
+  const stepX = Math.max(1, Math.floor(w / 32));
+  const stepY = Math.max(1, Math.floor(h / 24));
+  for (let y = 0; y < h; y += stepY) {
+    for (let x = 0; x < w; x += stepX) {
+      const i = (y * w + x) * 4;
+      if (data[i + 3] > 0) {
+        colors.add((data[i] << 16) | (data[i + 1] << 8) | data[i + 2]);
+      }
+    }
+  }
+  return colors.size;
+}"""
+
+
+_WAIT_FOR_WEBGPU_QUIET_JS = """([quietMs, timeoutMs]) => new Promise(
+    (resolve, reject) => {
+  const deadline = performance.now() + timeoutMs;
+  let quietStart = performance.now();
+  window.__traceViewerV2FrameRendered = false;
+  function tick() {
+    const now = performance.now();
+    if (window.__traceViewerV2FrameRendered) {
+      window.__traceViewerV2FrameRendered = false;
+      quietStart = now;
+    }
+    if (now - quietStart >= quietMs) {
+      resolve(true);
+      return;
+    }
+    if (now >= deadline) {
+      reject(new Error(
+          `Trace Viewer V2 WebGPU frames did not settle within ${timeoutMs}ms`
+      ));
+      return;
+    }
+    requestAnimationFrame(tick);
+  }
+  requestAnimationFrame(tick);
+})"""
+
+
+def _wait_for_webgpu_frames_settled(
+    page: Page, quiet_ms: int = 300, timeout_ms: int = 15000
+) -> None:
+  """Waits until no WebGPU frame is rendered for `quiet_ms` over rAF ticks."""
+  page.evaluate(_WAIT_FOR_WEBGPU_QUIET_JS, [quiet_ms, timeout_ms])
+
+
+def _assert_matches_golden(page: Page, golden_name: str) -> None:
+  """Compares a stabilized Trace Viewer screenshot against its golden PNG."""
+  golden_path = _GOLDENS_DIR / golden_name
+  trace_root = page.locator("trace-viewer, trace-viewer-container").first
+  actual_bytes = trace_root.screenshot(
+      animations="disabled",
+      caret="hide",
+      scale="css",
+  )
+  if os.environ.get("XPROF_UPDATE_GOLDENS") == "1":
+    golden_path.parent.mkdir(parents=True, exist_ok=True)
+    golden_path.write_bytes(actual_bytes)
+    return
+  assert golden_path.is_file(), (
+      f"Golden screenshot missing: {golden_path}. Re-run with"
+      " XPROF_UPDATE_GOLDENS=1 to generate it."
+  )
+  expected_bytes = golden_path.read_bytes()
+  diff = sxs_diff_engine.SxsDiffEngine(
+      approved_manifest_path=""
+  ).compute_visual_diff(expected_bytes, actual_bytes)
+  if (
+      diff.dimension_mismatch is not None
+      or diff.diff_ratio > sxs_diff_engine.MAX_VISUAL_DIFF_RATIO
+  ):
+    if out_dir := ui_helpers.resolve_artifacts_dir():
+      out_path = pathlib.Path(out_dir)
+      out_path.mkdir(parents=True, exist_ok=True)
+      (out_path / f"actual_{golden_name}").write_bytes(actual_bytes)
+      if diff.heatmap_png_bytes:
+        (out_path / f"diff_{golden_name}").write_bytes(diff.heatmap_png_bytes)
+    raise AssertionError(
+        f"Visual mismatch against {golden_name}:"
+        f" dimension_mismatch={diff.dimension_mismatch},"
+        f" diff_pixels={diff.diff_pixels}/{diff.total_pixels}"
+        f" ({diff.diff_ratio:.4%})"
+    )
+
+
 def test_trace_viewer_mounts_canvas(
     page: Page,
     server_url: str,
     open_tool: Callable[..., str],
     browser_errors: BrowserErrors,
 ) -> None:
-  """Verifies Trace Viewer V2 starts without errors and shows a canvas."""
+  """Verifies Trace Viewer V2 renders non-blank offscreen WebGPU frames."""
   # V2 needs its script from the server and a WebGPU adapter in the browser.
   # Both are checked before the app loads, so a skip leaves no console errors.
   v2_script = f"{server_url}/data/plugin/profile/trace_viewer_v2.js"
@@ -335,6 +449,8 @@ def test_trace_viewer_mounts_canvas(
   expect(page).to_have_url(v2_script)
   if not page.evaluate("async () => !!(await navigator.gpu?.requestAdapter())"):
     pytest.skip("browser has no WebGPU adapter for Trace Viewer V2")
+  page.set_viewport_size({"width": 1280, "height": 800})
+  page.add_init_script(_TRACE_VIEWER_V2_OFFSCREEN_INIT_SCRIPT)
   open_tool("tpu-training", "trace_viewer", use_trace_viewer_v2="true")
   expect(page).to_have_url(
       re.compile(r"[?&]use_trace_viewer_v2=true(?:[&#]|$)"), timeout=15000
@@ -342,8 +458,44 @@ def test_trace_viewer_mounts_canvas(
 
   canvas = page.locator("canvas#canvas:visible")
   expect(canvas).to_be_visible(timeout=20000)
+  expect(page.locator(".loading-overlay")).to_be_hidden(timeout=30000)
   bbox = canvas.bounding_box()
   assert bbox and bbox["width"] > 0 and bbox["height"] > 0
+
+  page.wait_for_function(
+      f"({_CANVAS_DISTINCT_COLORS_JS})() >= 4", timeout=30000
+  )
+  distinct_colors = page.evaluate(_CANVAS_DISTINCT_COLORS_JS)
+  assert distinct_colors >= 4, (
+      f"Expected rendered Trace Viewer V2 canvas, got {distinct_colors}"
+      " distinct colors"
+  )
+  _wait_for_webgpu_frames_settled(page)
+  _assert_matches_golden(page, "trace_viewer_v2_default.png")
+
+  search_input = page.locator("input[placeholder='Search events']")
+  expect(search_input).to_be_visible(timeout=10000)
+  with page.expect_response(
+      lambda response: "search_prefix=train" in response.url and response.ok,
+      timeout=15000,
+  ):
+    search_input.fill("train")
+  page.evaluate("() => { window.__traceViewerV2FrameRendered = false; }")
+  search_input.press("Enter")
+  page.wait_for_function(
+      "() => window.__traceViewerV2FrameRendered === true", timeout=30000
+  )
+  result_count = page.locator(".search-result-count")
+  expect(result_count).to_have_text(
+      re.compile(r"\d+\s+of\s+\d+"), timeout=10000
+  )
+  expect(page.locator(".incremental-loading")).to_be_hidden(timeout=15000)
+  expect(page.locator(".drawer")).to_contain_text("train", timeout=10000)
+  expect(
+      page.locator(".drawer .cross-tool-links a").first
+  ).to_be_visible(timeout=15000)
+  _wait_for_webgpu_frames_settled(page)
+  _assert_matches_golden(page, "trace_viewer_v2_search.png")
   assert_healthy(page, browser_errors, "trace_viewer_v2")
 
 

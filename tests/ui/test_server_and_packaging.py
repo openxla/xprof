@@ -1596,6 +1596,7 @@ class HarnessInvariantsAndConftestTest(unittest.TestCase):
 
     fake_sync_api.Browser = object
     fake_sync_api.Error = _StubPlaywrightError
+    fake_sync_api.Locator = object
     fake_sync_api.Page = _StubPage
     fake_sync_api.Route = object
     fake_sync_api.expect = mock.MagicMock()
@@ -2042,6 +2043,53 @@ class HarnessInvariantsAndConftestTest(unittest.TestCase):
             },
         ],
     )
+
+    with mock.patch.object(conftest_mod.sys, "platform", "linux"):
+      chromium_opts = conftest_mod.browser_type_launch_args(
+          {
+              "headless": True,
+              "args": ["--existing-flag", "--enable-unsafe-webgpu"],
+          },
+          "chromium",
+      )
+      firefox_opts = conftest_mod.browser_type_launch_args(
+          {"headless": True}, "firefox"
+      )
+    self.assertTrue(chromium_opts["headless"])
+    self.assertIn("--existing-flag", chromium_opts["args"])
+    self.assertEqual(chromium_opts["args"].count("--enable-unsafe-webgpu"), 1)
+    for flag in conftest_mod.CHROMIUM_WEBGPU_ARGS:
+      self.assertIn(flag, chromium_opts["args"])
+    self.assertEqual(firefox_opts, {"headless": True})
+    self.assertIn(
+        ("ImGui_ImplWGPU_", "trace_viewer_v2.js"),
+        conftest_mod.KNOWN_UPSTREAM_BUGS,
+    )
+
+    rendering_mod = self._load_isolated_ui_module(
+        "test_tools_rendering.py", conftest_mod
+    )
+    # pylint: disable=protected-access
+    self.assertIn(
+        "dataset.offscreen = 'true'",
+        rendering_mod._TRACE_VIEWER_V2_OFFSCREEN_INIT_SCRIPT,
+    )
+    self.assertIn("getImageData", rendering_mod._CANVAS_DISTINCT_COLORS_JS)
+    self.assertIn(
+        "requestAnimationFrame", rendering_mod._WAIT_FOR_WEBGPU_QUIET_JS
+    )
+    for golden_name in (
+        "trace_viewer_v2_default.png",
+        "trace_viewer_v2_search.png",
+    ):
+      golden_path = rendering_mod._GOLDENS_DIR / golden_name
+      self.assertTrue(golden_path.is_file())
+      fake_page = mock.MagicMock()
+      fake_page.locator.return_value.first.screenshot.return_value = (
+          golden_path.read_bytes()
+      )
+      rendering_mod._assert_matches_golden(fake_page, golden_name)
+    # pylint: enable=protected-access
 
 
 if __name__ == "__main__":

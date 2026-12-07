@@ -27,6 +27,10 @@ limitations under the License.
 #include "absl/container/btree_set.h"
 #include "absl/container/flat_hash_map.h"
 #include "absl/container/flat_hash_set.h"
+#include "absl/strings/numbers.h"
+#include "absl/strings/str_split.h"
+#include "absl/strings/string_view.h"
+#include "absl/strings/strip.h"
 #include "google/protobuf/map.h"
 #include "xprof/convert/trace_viewer/trace_viewer_color.h"
 #include "plugin/xprof/protobuf/task.pb.h"
@@ -37,8 +41,11 @@ namespace tensorflow {
 namespace profiler {
 namespace {
 
+using ::testing::DoubleEq;
 using ::testing::HasSubstr;
 using ::testing::Not;
+using ::testing::Optional;
+using ::testing::Pair;
 using ::testing::UnorderedElementsAre;
 
 class TestTraceEventsContainer {
@@ -201,6 +208,23 @@ TYPED_TEST(WriteFilteredByVisibilityTypedTest, WriteFilteredByVisibilityTest) {
   EXPECT_EQ(output_str, R"("filteredByVisibility":true,)");
 }
 
+std::optional<std::pair<double, double>> ParseFullTimespan(
+    absl::string_view json_fragment) {
+  if (!absl::ConsumePrefix(&json_fragment, R"("fullTimespan":[)") ||
+      !absl::ConsumeSuffix(&json_fragment, R"(],)")) {
+    return std::nullopt;
+  }
+  std::vector<absl::string_view> parts = absl::StrSplit(json_fragment, ',');
+  if (parts.size() != 2) return std::nullopt;
+  double start_ms = 0.0;
+  double end_ms = 0.0;
+  if (!absl::SimpleAtod(parts[0], &start_ms) ||
+      !absl::SimpleAtod(parts[1], &end_ms)) {
+    return std::nullopt;
+  }
+  return std::make_pair(start_ms, end_ms);
+}
+
 template <typename T>
 class WriteTraceFullTimespanTypedTest : public ::testing::Test {};
 TYPED_TEST_SUITE(WriteTraceFullTimespanTypedTest, IOBufferTypes);
@@ -213,6 +237,33 @@ TYPED_TEST(WriteTraceFullTimespanTypedTest, WriteTraceFullTimespanTest) {
   TypeParam output(&output_str);
   WriteTraceFullTimespan(&trace, &output);
   EXPECT_EQ(output_str, R"("fullTimespan":[1,2],)");
+}
+
+TYPED_TEST(WriteTraceFullTimespanTypedTest, PreservesSubMicrosecondTimestamps) {
+  Trace trace;
+  trace.set_min_timestamp_ps(8515172422ULL);
+  trace.set_max_timestamp_ps(8515182500ULL);
+  std::string output_str;
+  TypeParam output(&output_str);
+  WriteTraceFullTimespan(&trace, &output);
+
+  EXPECT_THAT(ParseFullTimespan(output_str),
+              Optional(Pair(DoubleEq(8.515172422), DoubleEq(8.5151825))))
+      << output_str;
+}
+
+TYPED_TEST(WriteTraceFullTimespanTypedTest,
+           PreservesLargeHighPrecisionTimestamps) {
+  Trace trace;
+  trace.set_min_timestamp_ps(343358062000ULL);
+  trace.set_max_timestamp_ps(144196710181000ULL);
+  std::string output_str;
+  TypeParam output(&output_str);
+  WriteTraceFullTimespan(&trace, &output);
+
+  EXPECT_THAT(ParseFullTimespan(output_str),
+              Optional(Pair(DoubleEq(343.358062), DoubleEq(144196.710181))))
+      << output_str;
 }
 
 template <typename T>

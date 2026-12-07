@@ -1,5 +1,7 @@
 #include "xprof/convert/megascale_perfetto/perfetto_writer.h"
 
+#include <cstdint>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -74,6 +76,71 @@ TEST(PerfettoWriterTest, WriteToStringBasic) {
     }
   }
   EXPECT_TRUE(found);
+}
+
+TEST(PerfettoWriterTest, ClampsNegativeTimestampsToZero) {
+  XprofTrace trace;
+  trace.rx_counter.name = "Outstanding Bytes RX";
+  trace.rx_counter.timestamps_ps = {-1400000000, 600000000};
+  trace.rx_counter.values = {16777216, 0};
+  Track& track = trace.tpu_fragments[0].emplace_back();
+  track.name = "Steps";
+  track.events.push_back({"early_slice", -500001, 1000000});
+  track.events.push_back({"overflow_slice",
+                          std::numeric_limits<int64_t>::max() - 500000,
+                          1000000});
+
+  std::string output;
+  ASSERT_OK(PerfettoWriter::WriteToString(trace, &output,
+                                          /*compressed_output=*/false));
+  perfetto::protos::Trace trace_proto;
+  ASSERT_TRUE(trace_proto.ParseFromString(output));
+
+  std::vector<uint64_t> counter_timestamps;
+  std::vector<uint64_t> slice_timestamps;
+  for (const auto& packet : trace_proto.packet()) {
+    if (!packet.has_track_event()) continue;
+    const perfetto::protos::TrackEvent::Type type = packet.track_event().type();
+    if (type == perfetto::protos::TrackEvent::TYPE_COUNTER) {
+      counter_timestamps.push_back(packet.timestamp());
+    } else if (type == perfetto::protos::TrackEvent::TYPE_SLICE_BEGIN ||
+               type == perfetto::protos::TrackEvent::TYPE_SLICE_END) {
+      slice_timestamps.push_back(packet.timestamp());
+    }
+  }
+  const uint64_t max_ns =
+      static_cast<uint64_t>(std::numeric_limits<int64_t>::max() / 1000);
+  EXPECT_EQ(counter_timestamps, (std::vector<uint64_t>{0, 600000}));
+  EXPECT_EQ(slice_timestamps,
+            (std::vector<uint64_t>{
+                0, 499,
+                static_cast<uint64_t>(
+                    (std::numeric_limits<int64_t>::max() - 500000) / 1000),
+                max_ns}));
+}
+
+TEST(PerfettoWriterTest, ClampsNegativeDurationToInstantEvent) {
+  XprofTrace trace;
+  Track& track = trace.tpu_fragments[0].emplace_back();
+  track.name = "Steps";
+  track.events.push_back({"neg_dur", 2000000, -500000});
+
+  std::string output;
+  ASSERT_OK(PerfettoWriter::WriteToString(trace, &output,
+                                          /*compressed_output=*/false));
+  perfetto::protos::Trace trace_proto;
+  ASSERT_TRUE(trace_proto.ParseFromString(output));
+
+  std::vector<perfetto::protos::TrackEvent::Type> types;
+  std::vector<uint64_t> timestamps;
+  for (const auto& packet : trace_proto.packet()) {
+    if (!packet.has_track_event()) continue;
+    types.push_back(packet.track_event().type());
+    timestamps.push_back(packet.timestamp());
+  }
+  EXPECT_EQ(types, (std::vector<perfetto::protos::TrackEvent::Type>{
+                       perfetto::protos::TrackEvent::TYPE_INSTANT}));
+  EXPECT_EQ(timestamps, (std::vector<uint64_t>{2000}));
 }
 
 }  // namespace

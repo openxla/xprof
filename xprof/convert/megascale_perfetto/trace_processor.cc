@@ -43,6 +43,28 @@ bool IsExemptFromTinyEventGrouping(absl::string_view name) {
 // Helpers
 // -----------------------------------------------------------------------------
 
+// Clamps negative timestamps to 0 so Perfetto tracks never receive negative
+// timestamps.
+int64_t ClampTimestampPs(int64_t timestamp_ps) {
+  return std::max<int64_t>(0, timestamp_ps);
+}
+
+// Computes `end_time_ps - duration * ps_per_unit`, saturating at 0. Comparing
+// against `end_time_ps / ps_per_unit` before multiplying avoids integer
+// overflow when `duration` is huge.
+int64_t SaturatingStartTimePs(int64_t end_time_ps, uint64_t duration,
+                              uint64_t ps_per_unit) {
+  if (end_time_ps <= 0 || ps_per_unit == 0) {
+    return 0;
+  }
+  const uint64_t max_duration =
+      static_cast<uint64_t>(end_time_ps) / ps_per_unit;
+  if (duration > max_duration) {
+    return 0;
+  }
+  return end_time_ps - static_cast<int64_t>(duration * ps_per_unit);
+}
+
 // Returns the string value of an Arg key if it exists and is a StringId.
 bool FindArgString(const Event& event, const XprofTrace& trace,
                    absl::string_view key_str, absl::string_view* out_string) {
@@ -584,14 +606,16 @@ void TraceProcessor::AddGlobalCounters() {
     for (const auto& track : tracks) {
       for (const auto& event : track.events) {
         if (RE2::FullMatch(event.name, *kGraphNameRe)) {
-          int64_t end_time_ps = event.timestamp_ps + event.duration_ps;
-          inflight_collective_count_deltas.push_back({event.timestamp_ps, 1});
+          const int64_t start_time_ps = ClampTimestampPs(event.timestamp_ps);
+          const int64_t end_time_ps =
+              ClampTimestampPs(SaturatingEndTimePs(event));
+          inflight_collective_count_deltas.push_back({start_time_ps, 1});
           inflight_collective_count_deltas.push_back({end_time_ps, -1});
 
           int64_t input_size = 0;
           if (FindArgInt(event, trace_, "input_size", &input_size)) {
             inflight_collective_bytes_deltas.push_back(
-                {event.timestamp_ps, input_size});
+                {start_time_ps, input_size});
             inflight_collective_bytes_deltas.push_back(
                 {end_time_ps, -input_size});
           }
@@ -612,6 +636,12 @@ void TraceProcessor::AddGlobalCounters() {
             continue;
           }
 
+          constexpr uint64_t kPsPerUs = 1000000;
+          const int64_t end_time_ps =
+              ClampTimestampPs(SaturatingEndTimePs(event));
+          const int64_t start_time_ps =
+              SaturatingStartTimePs(end_time_ps, latency_uint, kPsPerUs);
+
           absl::string_view input(buffer_sizes);
           int64_t src, dst, bytes;
           int chunks = 0;
@@ -622,8 +652,6 @@ void TraceProcessor::AddGlobalCounters() {
               continue;
             }
             chunks++;
-            int64_t end_time_ps = event.timestamp_ps + event.duration_ps;
-            int64_t start_time_ps = end_time_ps - (latency_us * 1000000);
 
             rx_deltas.push_back({start_time_ps, bytes});
             rx_deltas.push_back({end_time_ps, -bytes});
@@ -657,6 +685,12 @@ void TraceProcessor::AddGlobalCounters() {
                 << "NetworkSend END missing action_duration_ns";
             continue;
           }
+          if (duration_ns < 0) {
+            LOG_EVERY_N(WARNING, 1000)
+                << "NetworkSend END has negative action_duration_ns: "
+                << duration_ns;
+            continue;
+          }
 
           absl::string_view buffer_sizes;
           if (!FindArgString(event, trace_, "buffer_sizes", &buffer_sizes)) {
@@ -664,6 +698,12 @@ void TraceProcessor::AddGlobalCounters() {
                 << "NetworkSend END missing buffer_sizes";
             continue;
           }
+
+          constexpr uint64_t kPsPerNs = 1000;
+          const int64_t end_time_ps =
+              ClampTimestampPs(SaturatingEndTimePs(event));
+          const int64_t start_time_ps = SaturatingStartTimePs(
+              end_time_ps, static_cast<uint64_t>(duration_ns), kPsPerNs);
 
           absl::string_view input(buffer_sizes);
           int64_t src, dst, bytes;
@@ -675,8 +715,6 @@ void TraceProcessor::AddGlobalCounters() {
               continue;
             }
             chunks++;
-            int64_t end_time_ps = event.timestamp_ps + event.duration_ps;
-            int64_t start_time_ps = end_time_ps - (duration_ns * 1000);
             tx_deltas.push_back({start_time_ps, bytes});
             tx_deltas.push_back({end_time_ps, -bytes});
 

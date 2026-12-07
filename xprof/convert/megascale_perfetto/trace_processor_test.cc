@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <utility>
 #include <vector>
 
@@ -147,6 +148,132 @@ TEST(TraceProcessorTest, AddsNetworkCounters) {
   EXPECT_EQ(trace.rx_bw_counter.values[0], 8);
   EXPECT_EQ(trace.rx_bw_counter.timestamps_ps[1], 3000000);
   EXPECT_EQ(trace.rx_bw_counter.values[1], 0);
+}
+
+TEST(TraceProcessorTest,
+     ClampsEarlyNetworkCounterTimestampsAndSkipsNegativeDuration) {
+  XprofTrace trace;
+  Track& track = trace.megascale_fragments[0].emplace_back();
+  track.name = "rendezvous";
+
+  auto add_event = [&](const char* name, int64_t ts_ps, const char* dur_key,
+                       ArgValue dur_val, const char* buf) {
+    Event ev;
+    ev.name = name;
+    ev.timestamp_ps = ts_ps;
+    ev.duration_ps = 100000000;
+    ev.run_id = 1;
+    ev.args.push_back({trace.string_table.Intern(dur_key), dur_val});
+    ev.args.push_back({trace.string_table.Intern("buffer_sizes"),
+                       trace.string_table.Intern(buf)});
+    track.events.push_back(std::move(ev));
+  };
+  // Early RX/TX transfers ending at 0.6ms with 2.0ms duration (start = -1.4ms).
+  add_event("NetworkReceive END", 500000000, "network_transport_latency_us",
+            uint64_t{2000}, "s100001->200001d|$c0=16777216");
+  add_event("NetworkSend END", 500000000, "action_duration_ns",
+            int64_t{2000000}, "s100001->200001d|$c0=1000000");
+  // Malformed negative action_duration_ns must be ignored.
+  add_event("NetworkSend END", 700000000, "action_duration_ns", int64_t{-500},
+            "s100001->200001d|$c0=500000");
+
+  TraceProcessor processor(&trace);
+  processor.Process();
+
+  EXPECT_EQ(trace.rx_counter.timestamps_ps,
+            (std::vector<int64_t>{0, 600000000}));
+  EXPECT_EQ(trace.rx_counter.values, (std::vector<int64_t>{16777216, 0}));
+  EXPECT_EQ(trace.rx_bw_counter.timestamps_ps,
+            (std::vector<int64_t>{0, 600000000}));
+  ASSERT_EQ(trace.rx_bw_counter.values.size(), 2);
+  EXPECT_GT(trace.rx_bw_counter.values[0], 0.0);
+  EXPECT_NEAR(trace.rx_bw_counter.values[1], 0.0, 1e-9);
+
+  EXPECT_EQ(trace.tx_counter.timestamps_ps,
+            (std::vector<int64_t>{0, 600000000}));
+  EXPECT_EQ(trace.tx_counter.values, (std::vector<int64_t>{1000000, 0}));
+  EXPECT_EQ(trace.tx_bw_counter.timestamps_ps,
+            (std::vector<int64_t>{0, 600000000}));
+  ASSERT_EQ(trace.tx_bw_counter.values.size(), 2);
+  EXPECT_DOUBLE_EQ(trace.tx_bw_counter.values[0], 4.0);
+  EXPECT_NEAR(trace.tx_bw_counter.values[1], 0.0, 1e-9);
+}
+
+TEST(TraceProcessorTest, SaturatesStartTimeBoundaryAndZeroEndTime) {
+  XprofTrace trace;
+  Track& track = trace.megascale_fragments[0].emplace_back();
+  track.name = "rendezvous";
+
+  auto add_send = [&](int64_t ts_ps, int64_t dur_ps, int64_t action_dur_ns,
+                      const char* buf) {
+    Event ev;
+    ev.name = "NetworkSend END";
+    ev.timestamp_ps = ts_ps;
+    ev.duration_ps = dur_ps;
+    ev.run_id = 1;
+    ev.args.push_back(
+        {trace.string_table.Intern("action_duration_ns"), action_dur_ns});
+    ev.args.push_back({trace.string_table.Intern("buffer_sizes"),
+                       trace.string_table.Intern(buf)});
+    track.events.push_back(std::move(ev));
+  };
+  // Event whose end timestamp clamps to 0 exercises the end_time_ps <= 0 path.
+  add_send(/*ts_ps=*/-500000000, /*dur_ps=*/100000000, /*action_dur_ns=*/1000,
+           "s100001->200001d|$c0=256");
+  // Exact max_duration boundary with non-zero remainder:
+  // end_time_ps = 1000500, duration = 1000 == 1000500 / 1000 => start = 500.
+  add_send(/*ts_ps=*/1000500, /*dur_ps=*/0, /*action_dur_ns=*/1000,
+           "s100001->200001d|$c0=512");
+  // One unit past max_duration (1001 > 1000500 / 1000) must saturate at 0
+  // rather than underflowing to -500.
+  add_send(/*ts_ps=*/1000500, /*dur_ps=*/0, /*action_dur_ns=*/1001,
+           "s100001->200001d|$c0=128");
+
+  TraceProcessor processor(&trace);
+  processor.Process();
+
+  EXPECT_EQ(trace.tx_counter.timestamps_ps,
+            (std::vector<int64_t>{0, 500, 1000500}));
+  EXPECT_EQ(trace.tx_counter.values, (std::vector<int64_t>{128, 640, 0}));
+}
+
+TEST(TraceProcessorTest, ClampsInflightCollectiveCountersAndHandlesOverflow) {
+  XprofTrace trace;
+  Track& track = trace.megascale_fragments[0].emplace_back();
+  track.name = "rendezvous";
+
+  auto add_collective = [&](const char* name, int64_t ts_ps, int64_t dur_ps,
+                            int64_t input_size) {
+    Event ev;
+    ev.name = name;
+    ev.timestamp_ps = ts_ps;
+    ev.duration_ps = dur_ps;
+    ev.run_id = 1;
+    ev.args.push_back(
+        {trace.string_table.Intern("input_size"), int64_t{input_size}});
+    track.events.push_back(std::move(ev));
+  };
+  // Negative start, positive end: clamps start to 0, keeps end at 2000000.
+  add_collective("device_0_gid_rendezvous_0", -1000000, 3000000, 2048);
+  // Event ending before 0: both start and end collapse to 0 cleanly.
+  add_collective("device_0_gid_rendezvous_1", -5000000, 1000000, 4096);
+  // Overflowing end timestamp saturates at INT64_MAX without signed overflow.
+  constexpr int64_t kNearMax = std::numeric_limits<int64_t>::max() - 1000;
+  add_collective("device_0_gid_rendezvous_2", kNearMax, 5000, 512);
+
+  TraceProcessor processor(&trace);
+  processor.Process();
+
+  EXPECT_EQ(trace.inflight_collective_count.timestamps_ps,
+            (std::vector<int64_t>{0, 2000000, kNearMax,
+                                  std::numeric_limits<int64_t>::max()}));
+  EXPECT_EQ(trace.inflight_collective_count.values,
+            (std::vector<int64_t>{1, 0, 1, 0}));
+  EXPECT_EQ(trace.inflight_collective_bytes.timestamps_ps,
+            (std::vector<int64_t>{0, 2000000, kNearMax,
+                                  std::numeric_limits<int64_t>::max()}));
+  EXPECT_EQ(trace.inflight_collective_bytes.values,
+            (std::vector<int64_t>{2048, 0, 512, 0}));
 }
 
 TEST(TraceProcessorTest, AddMegascaleCounters) {

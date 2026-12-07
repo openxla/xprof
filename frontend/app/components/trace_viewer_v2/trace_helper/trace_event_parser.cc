@@ -393,29 +393,35 @@ ParsedTraceEvents ParseTraceEvents(
 }
 
 void ParseAndProcessTraceEvents(const emscripten::val& trace_data,
-                                const emscripten::val& visible_range_from_url) {
-  Timeline& timeline = Application::Instance().timeline();
+                                const emscripten::val& visible_range_from_url,
+                                DataProvider& data_provider,
+                                Timeline& timeline) {
+  const bool has_url_range = !visible_range_from_url.isNull() &&
+                             !visible_range_from_url.isUndefined() &&
+                             visible_range_from_url["length"].as<int>() == 2;
+  if (has_url_range && timeline.ShouldIgnoreStaleFilteredRefetch()) {
+    timeline.set_is_incremental_loading(false);
+    return;
+  }
   const bool is_initial_load =
       (timeline.last_fetch_request_range() == TimeRange::Zero());
   const ParsedTraceEvents parsed_events =
       ParseTraceEvents(trace_data, visible_range_from_url);
-  const bool has_url_range = parsed_events.visible_range_from_url.has_value();
-  const bool is_overview_load =
-      is_initial_load && !has_url_range && timeline.incremental_fetch_enabled();
+  const bool has_parsed_url_range =
+      parsed_events.visible_range_from_url.has_value();
+  const bool is_overview_load = is_initial_load && !has_parsed_url_range &&
+                                timeline.incremental_fetch_enabled();
   timeline.set_full_trace_loaded(!timeline.incremental_fetch_enabled() &&
-                                 !has_url_range);
+                                 !has_parsed_url_range);
   timeline.set_is_compacted(is_overview_load);
   timeline.set_window_at_full_resolution(!is_overview_load);
-  Application::Instance().data_provider().ProcessTraceEvents(parsed_events,
-                                                             timeline);
+  data_provider.ProcessTraceEvents(parsed_events, timeline);
 
   // Set last_fetch_request_range_ on initial load to avoid duplicate fetches.
   // On incremental fetches, MaybeRequestData() has already set
   // last_fetch_request_range_ to the expanded fetch window.
   if (is_initial_load) {
-    if (!visible_range_from_url.isNull() &&
-        !visible_range_from_url.isUndefined() &&
-        visible_range_from_url["length"].as<int>() == 2) {
+    if (has_url_range) {
       Milliseconds start = visible_range_from_url[0].as<Milliseconds>();
       Milliseconds end = visible_range_from_url[1].as<Milliseconds>();
 
@@ -434,7 +440,14 @@ void ParseAndProcessTraceEvents(const emscripten::val& trace_data,
   // Redraw the trace viewer to reflect the loaded data. This is necessary
   // because the trace viewer is not redrawn automatically. So every time new
   // data is processed, we need to redraw the trace viewer.
-  Application::Instance().RequestRedraw();
+  timeline.RequestRedraw();
+}
+
+void ParseAndProcessTraceEvents(const emscripten::val& trace_data,
+                                const emscripten::val& visible_range_from_url) {
+  ParseAndProcessTraceEvents(trace_data, visible_range_from_url,
+                             Application::Instance().data_provider(),
+                             Application::Instance().timeline());
 }
 
 void SetSearchResultsInWasm(const emscripten::val& trace_data) {
@@ -504,8 +517,10 @@ EMSCRIPTEN_BINDINGS(trace_event_parser) {
                 return dict;
               }));
 
-  emscripten::function("processTraceEvents",
-                       &traceviewer::ParseAndProcessTraceEvents);
+  emscripten::function(
+      "processTraceEvents",
+      static_cast<void (*)(const emscripten::val&, const emscripten::val&)>(
+          &traceviewer::ParseAndProcessTraceEvents));
 
   emscripten::function("setSearchResultsInWasm",
                        &traceviewer::SetSearchResultsInWasm);

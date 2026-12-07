@@ -7,17 +7,14 @@ import {
   Injector,
   Input,
   Output,
-  viewChild,
-  ViewChild,
   viewChildren,
 } from '@angular/core';
-import {MatCheckbox} from '@angular/material/checkbox';
-import {MatChipEditedEvent, MatChipRow} from '@angular/material/chips';
-
 import {
   MatAutocomplete,
   MatAutocompleteTrigger,
 } from '@angular/material/autocomplete';
+import {MatCheckbox} from '@angular/material/checkbox';
+import {MatChipEditedEvent, MatChipRow} from '@angular/material/chips';
 import {BehaviorSubject} from 'rxjs';
 import {
   FilterFieldCategory,
@@ -129,18 +126,19 @@ export class FilterChips {
 
   @Output() readonly filterChanged = new EventEmitter<FilterChangeEvent>();
   @Output() readonly filterRemoved = new EventEmitter<FilterRemoveEvent>();
-  @ViewChild('chipValueOptionsAuto') chipValueOptionsAuto!: MatAutocomplete;
-  @ViewChild('optionTrigger') optionTrigger?: MatAutocompleteTrigger;
-  private readonly selectAllCheckbox =
-    viewChild<MatCheckbox>('selectAllCheckbox');
+  private readonly optionTriggers =
+    viewChildren<MatAutocompleteTrigger>('optionTrigger');
+  private readonly selectAllCheckboxes =
+    viewChildren<MatCheckbox>('selectAllCheckbox');
   private readonly chipRows = viewChildren(MatChipRow);
   private readonly injector = inject(Injector);
 
   autoChipValueOptions = new BehaviorSubject<FilterValue[]>([]);
   onEditChipIndex = -1;
 
-  get allOptionsSelected() {
-    return this.autoChipValueOptions.value.every((option) => option.checked);
+  get allOptionsSelected(): boolean {
+    const options = this.autoChipValueOptions.value;
+    return options.length > 0 && options.every((option) => option.checked);
   }
 
   get allOptionsLabel() {
@@ -191,18 +189,21 @@ export class FilterChips {
     e.stopPropagation();
     if (e instanceof KeyboardEvent && e.repeat) return;
     if (!this.toggleChipOptionsPanel(filter, index)) return;
-    afterNextRender(() => this.selectAllCheckbox()?.focus(), {
-      injector: this.injector,
-    });
+    afterNextRender(
+      () => {
+        this.selectAllCheckboxes()[index]?.focus();
+      },
+      {
+        injector: this.injector,
+      },
+    );
   }
 
   getChipOptions(filter: FilterEntry) {
-    const isHost = filter.field.info.category === FilterFieldCategory.HOST;
+    const selectedValues = new Set(filter.value.split(','));
     return this.getChipOptionValues(filter).map((value) => ({
       value,
-      checked: isHost
-        ? filter.value.split(',').includes(value)
-        : filter.value.includes(value),
+      checked: selectedValues.has(value),
     }));
   }
 
@@ -232,13 +233,14 @@ export class FilterChips {
       .filter((option) => option.checked)
       .map((option) => option.value)
       .join(',');
+    const trigger = this.optionTriggers()[this.onEditChipIndex];
     if (this.onEditChipIndex >= 0) {
       this.filterChanged.next({
         value: updatedChipValue,
         index: this.onEditChipIndex,
       });
     }
-    this.optionTrigger?.closePanel();
+    trigger?.closePanel();
     // Reset after closePanel(): its synchronous `closed` emit runs
     // onPanelClosed, which reads onEditChipIndex to restore chip focus.
     this.onEditChipIndex = -1;
@@ -276,13 +278,19 @@ export class FilterChips {
   }
 
   private toggleChipOptionsPanel(filter: FilterEntry, index: number): boolean {
-    const trigger = this.optionTrigger;
+    const trigger = this.optionTriggers()[index];
     if (!trigger) return false;
     if (trigger.panelOpen) {
       // Reset before closePanel() so onPanelClosed skips refocusing the chip.
       this.onEditChipIndex = -1;
       trigger.closePanel();
       return false;
+    }
+    for (const otherTrigger of this.optionTriggers()) {
+      if (otherTrigger.panelOpen) {
+        this.onEditChipIndex = -1;
+        otherTrigger.closePanel();
+      }
     }
     const options = this.getChipOptions(filter);
     if (options.length === 0) return false;

@@ -1,3 +1,5 @@
+load("@rules_python//python:py_binary.bzl", "py_binary")
+load("@rules_python//python:py_library.bzl", "py_library")
 load("//plugin/xprof/build_utils:pytype.default.bzl", "pytype_library", "pytype_strict_binary", "pytype_strict_contrib_test", "pytype_strict_library")
 
 package(default_visibility = [
@@ -5,9 +7,10 @@ package(default_visibility = [
     "@org_xprof//plugin:__subpackages__",
 ])
 
-pytype_strict_library(
+py_library(
     name = "xprof_cli_lib",
     srcs = ["xprof_cli.py"],
+    # type_checking = True,
     deps = [
         "//plugin/xprof:server",
         "//plugin/xprof/cli/internal:decorators",
@@ -51,9 +54,10 @@ pytype_strict_library(
     ],
 )
 
-pytype_strict_binary(
+py_binary(
     name = "xprof_cli",
     srcs = ["xprof_cli.py"],
+    # type_checking = True,
     deps = [
         ":xprof_cli_lib",
         "@absl_py//absl/flags",

@@ -15,14 +15,16 @@ import {
 import {Store} from '@ngrx/store';
 import {
   DEFAULT_HOST,
-  filterUiTools,
   getToolBadge,
   HLO_TOOLS,
   KERNEL_VIEWER_QUERY_PARAMS,
   KERNEL_VIEWER_TOOL_NAME,
   LLO_DEBUG_TAG,
+  normalizeToolTag,
+  normalizeUiTools,
   SESSION_STORAGE_SEARCH_PARAMS_KEY,
   stripToolSuffix,
+  TOOL_DISPLAY_INFO,
 } from 'org_xprof/frontend/app/common/constants/constants';
 import {NavigationEvent} from 'org_xprof/frontend/app/common/interfaces/navigation_event';
 import {RunToolsMap} from 'org_xprof/frontend/app/common/interfaces/tool';
@@ -91,13 +93,16 @@ export interface NavigationParamsRecord {
   moduleName: string;
 }
 
-const TOOL_TAG_ALIASES: Record<string, string> = {
-  'kernel_utilization': 'utilization_viewer',
-  'hlo_op_stats': 'hlo_stats',
-};
-
-function normalizeToolTag(tag: string): string {
-  return TOOL_TAG_ALIASES[tag] ?? tag;
+function tagMatches(validTag: string, targetTag: string): boolean {
+  if (!targetTag) {
+    return false;
+  }
+  if (validTag.startsWith(targetTag)) {
+    return true;
+  }
+  const canonicalValid = normalizeToolTag(stripToolSuffix(validTag));
+  const canonicalTarget = normalizeToolTag(stripToolSuffix(targetTag));
+  return Boolean(canonicalTarget) && canonicalValid.startsWith(canonicalTarget);
 }
 
 /** Normalizes navigation parameters and aliases. */
@@ -158,13 +163,16 @@ const STANDALONE_NON_SIDENAV_ROUTES = [
 const SIDENAV_TOOL_ROUTES = new Set([
   'overview_page',
   'input_pipeline_analyzer',
+  'input_pipeline',
   'kernel_stats',
   'kernel_viewer',
   'memory_profile',
   'memory_viewer',
   'op_profile',
+  'hlo_op_profile',
   'pod_viewer',
   'framework_op_stats',
+  'tensorflow_stats',
   'trace_viewer',
   'trace_viewer@',
   'utilization_viewer',
@@ -263,6 +271,7 @@ export class SideNav implements OnInit, OnDestroy {
   hideCaptureProfileButton = false;
   enableTabNameLabel = false;
   private hasNavigated = false;
+  private hasKernelViewerSessionPath = false;
   /** Tools fetched for standalone runs, kept when the run map resets. */
   private readonly standaloneRunTools = new Map<string, string[]>();
   /** Standalone runs whose tools are being fetched. */
@@ -329,13 +338,10 @@ export class SideNav implements OnInit, OnDestroy {
     if (STANDALONE_NON_SIDENAV_ROUTES.includes(this.selectedTagInternal)) {
       return '';
     }
-    return (
-      this.tags.find((validTag) =>
-        validTag.startsWith(this.selectedTagInternal),
-      ) ||
-      this.tags[0] ||
-      ''
+    const matchedTag = this.tags.find((validTag) =>
+      tagMatches(validTag, this.selectedTagInternal),
     );
+    return normalizeToolTag(matchedTag || this.tags[0] || '');
   }
 
   /**
@@ -359,18 +365,50 @@ export class SideNav implements OnInit, OnDestroy {
       : '';
   }
 
-  private getSidenavToolFromPath(url?: string): string {
+  private getSidenavPathInfo(url?: string): {tool: string; run: string} {
+    const snapshotUrl = this.router.routerState?.snapshot?.url;
     const rawUrl =
-      url ?? (this.router.url || this.router.routerState?.snapshot?.url || '');
+      url ??
+      (this.router.url && this.router.url !== '/'
+        ? this.router.url
+        : snapshotUrl && snapshotUrl !== '/'
+          ? snapshotUrl
+          : window.location.pathname || '');
     let cleanPath = rawUrl.split('?')[0].split('#')[0];
     if (cleanPath.includes('/data/plugin/profile')) {
       cleanPath = cleanPath.split('/data/plugin/profile')[1] || '';
     }
-    const firstSegment = cleanPath.split('/').find(Boolean) || '';
+    const segments = cleanPath.split('/').filter(Boolean);
+    const firstSegment = segments[0] || '';
     if (!SIDENAV_TOOL_ROUTES.has(firstSegment)) {
-      return '';
+      return {tool: '', run: ''};
     }
-    return normalizeToolTag(firstSegment);
+    let pathRun = segments[1] || '';
+    if (pathRun) {
+      try {
+        pathRun = decodeURIComponent(pathRun);
+      } catch {
+        // Keep raw segment if percent-encoding is malformed.
+      }
+    }
+    return {
+      tool: normalizeToolTag(firstSegment),
+      run: pathRun,
+    };
+  }
+
+  private hasKernelViewerSessionPathParam(): boolean {
+    const rootSnapshot = this.router.routerState?.snapshot?.root;
+    const stack: ActivatedRouteSnapshot[] = rootSnapshot ? [rootSnapshot] : [];
+    while (stack.length > 0) {
+      const route = stack.pop();
+      if (!route) continue;
+      if (route.routeConfig?.path === `${KERNEL_VIEWER_TOOL_NAME}/:sessionId`) {
+        return true;
+      }
+      stack.push(...route.children);
+    }
+    return false;
   }
 
   // Getter for valid host given url router or user selection.
@@ -420,6 +458,7 @@ export class SideNav implements OnInit, OnDestroy {
   navigateWithUrl(url?: string) {
     const standaloneRoute = this.getStandaloneNonSidenavRoute(url);
     if (standaloneRoute) {
+      this.hasKernelViewerSessionPath = false;
       this.clearKernelViewerNavigationParams();
       const rawUrl =
         url ??
@@ -474,8 +513,9 @@ export class SideNav implements OnInit, OnDestroy {
     const parent = parseNavigationParams(parentParams);
     const route = parseNavigationParams(routeParams);
 
-    const run = route.run || parent.run;
-    const tag = route.tag || this.getSidenavToolFromPath(url) || parent.tag;
+    const pathInfo = this.getSidenavPathInfo(url);
+    const run = route.run || pathInfo.run || parent.run;
+    const tag = route.tag || pathInfo.tool || parent.tag;
     const host = route.host || parent.host;
     const hostsParam = route.hosts || parent.hosts;
     const sessionPath = route.sessionPath || parent.sessionPath;
@@ -500,6 +540,11 @@ export class SideNav implements OnInit, OnDestroy {
       '';
     const isKernelViewerTarget =
       stripToolSuffix(tag) === KERNEL_VIEWER_TOOL_NAME;
+    const nextHasKernelViewerSessionPath =
+      isKernelViewerTarget &&
+      (pathInfo.tool === KERNEL_VIEWER_TOOL_NAME
+        ? Boolean(pathInfo.run)
+        : this.hasKernelViewerSessionPathParam());
     const kernelViewerParams = isKernelViewerTarget
       ? resolveKernelViewerParams(routeParams, parentParams)
       : new Map<string, string>();
@@ -511,6 +556,14 @@ export class SideNav implements OnInit, OnDestroy {
       ? this.selectedHostsInternal.join(',') === hostsParam
       : this.selectedHostInternal === host ||
         (this.hasNavigated && this.selectedHost === host);
+
+    const isSameTag =
+      normalizeToolTag(this.selectedTagInternal) === tag ||
+      (this.hasNavigated &&
+        (!this.selectedTagInternal ||
+          !this.selectedTag ||
+          tagMatches(this.selectedTag, this.selectedTagInternal)) &&
+        this.selectedTag === tag);
 
     // Guard to prevent infinite navigation loops on identical route params.
     // In Angular 18, navigating to the same route triggers NavigationEnd because
@@ -526,8 +579,7 @@ export class SideNav implements OnInit, OnDestroy {
       (this.selectedRunInternal === run ||
         (this.hasNavigated && this.selectedRun === run)) &&
       !STANDALONE_NON_SIDENAV_ROUTES.includes(this.selectedTagInternal) &&
-      (this.selectedTagInternal === tag ||
-        (this.hasNavigated && this.selectedTag === tag)) &&
+      isSameTag &&
       this.selectedModuleInternal === moduleName &&
       this.runPathInternal === runPath &&
       this.sessionPathInternal === sessionPath &&
@@ -542,11 +594,13 @@ export class SideNav implements OnInit, OnDestroy {
       ) &&
       (this.navigationParams['new_nav'] || '') === normalizedNewNav &&
       (this.dataService.getBaseSessionId() ?? '') === baseSessionId &&
+      this.hasKernelViewerSessionPath === nextHasKernelViewerSessionPath &&
       isHostsEqual
     ) {
       return;
     }
     this.hasNavigated = true;
+    this.hasKernelViewerSessionPath = nextHasKernelViewerSessionPath;
     this.store.dispatch(setErrorMessageStateAction({errorMessage: ''}));
     this.navigationParams['firstLoad'] = true;
     if (opName) {
@@ -675,31 +729,8 @@ export class SideNav implements OnInit, OnDestroy {
   }
 
   getDisplayTagName(tag: string): string {
-    const tagName =
-      tag && tag.length && tag[tag.length - 1] === '@'
-        ? tag.slice(0, -1)
-        : tag || '';
-
-    const toolsDisplayMap = new Map([
-      ['overview_page', 'Overview Page'],
-      ['framework_op_stats', 'Framework Op Stats'],
-      ['input_pipeline_analyzer', 'Input Pipeline Analysis'],
-      ['memory_profile', 'Memory Profile'],
-      ['pod_viewer', 'Pod Viewer'],
-      ['op_profile', 'HLO Op Profile'],
-      ['memory_viewer', 'Memory Viewer'],
-      ['graph_viewer', 'Graph Viewer'],
-      ['kernel_viewer', 'Kernel Viewer'],
-      ['hlo_stats', 'HLO Op Stats'],
-      ['inference_profile', 'Inference Profile'],
-      ['roofline_model', 'Roofline Model'],
-      ['kernel_stats', 'Kernel Stats'],
-      ['trace_viewer', 'Trace Viewer'],
-      ['megascale_stats', 'Megascale Viewer'],
-      ['perf_counters', 'Perf Counters'],
-      ['utilization_viewer', 'Utilization Viewer'],
-    ]);
-    return toolsDisplayMap.get(tagName) || tagName;
+    const tagName = normalizeToolTag(stripToolSuffix(tag));
+    return TOOL_DISPLAY_INFO.get(tagName)?.label || tagName;
   }
 
   getToolBadge(tag: string): string {
@@ -712,7 +743,7 @@ export class SideNav implements OnInit, OnDestroy {
         .getRunTools(this.selectedRun)
         .pipe(takeUntil(this.destroyed), defaultIfEmpty([])),
     );
-    const tools = filterUiTools(rawTools || []);
+    const tools = normalizeUiTools(rawTools || []);
 
     this.store.dispatch(
       updateRunToolsMapAction({
@@ -737,7 +768,7 @@ export class SideNav implements OnInit, OnDestroy {
       return;
     }
     this.store.dispatch(setCurrentRunAction({currentRun: run}));
-    const tools = filterUiTools(this.runToolsMap[run] || []);
+    const tools = normalizeUiTools(this.runToolsMap[run] || []);
     if (tools.length > 0) {
       this.tags = tools;
       return;
@@ -764,7 +795,7 @@ export class SideNav implements OnInit, OnDestroy {
           .getRunTools(run)
           .pipe(takeUntil(this.destroyed), defaultIfEmpty([])),
       );
-      const tools = filterUiTools(rawTools || []);
+      const tools = normalizeUiTools(rawTools || []);
       // Keep an empty result out of the cache so a later visit can refetch.
       if (!tools.length) {
         return;
@@ -866,9 +897,11 @@ export class SideNav implements OnInit, OnDestroy {
   }
 
   async updateTags() {
-    this.tags = filterUiTools(this.runToolsMap[this.selectedRun] || []);
+    this.tags = normalizeUiTools(this.runToolsMap[this.selectedRun] || []);
     if (!this.tags.length) {
-      this.tags = ((await this.getToolsForSelectedRun()) || []) as string[];
+      this.tags = normalizeUiTools(
+        ((await this.getToolsForSelectedRun()) || []) as string[],
+      );
     }
     // A profile offers the Kernel Viewer only if it has kernel schedules, which
     // the cross-tool links to the Kernel Viewer check through this tag.
@@ -884,7 +917,7 @@ export class SideNav implements OnInit, OnDestroy {
       this.tags.length > 0 &&
       !STANDALONE_NON_SIDENAV_ROUTES.includes(this.selectedTagInternal) &&
       !this.tags.some((validTag) =>
-        validTag.startsWith(this.selectedTagInternal),
+        tagMatches(validTag, this.selectedTagInternal),
       )
     ) {
       this.selectedTagInternal = this.tags[0];
@@ -893,26 +926,27 @@ export class SideNav implements OnInit, OnDestroy {
       delete this.navigationParams['program_id'];
       delete this.navigationParams['moduleName'];
       delete this.navigationParams['memory_space'];
-      if (
-        stripToolSuffix(this.selectedTagInternal) !== KERNEL_VIEWER_TOOL_NAME
-      ) {
-        this.clearKernelViewerNavigationParams();
-      }
+    }
+    if (stripToolSuffix(this.selectedTag) !== KERNEL_VIEWER_TOOL_NAME) {
+      this.hasKernelViewerSessionPath = false;
+      this.clearKernelViewerNavigationParams();
     }
     this.afterUpdateTag();
   }
 
   async onTagSelectionChange(tag: string) {
     this.store.dispatch(setErrorMessageStateAction({errorMessage: ''}));
-    const previousSelectedTag = this.selectedTagInternal;
-    this.selectedTagInternal = tag;
+    const normalizedTag = normalizeToolTag(tag);
+    const previousSelectedTag = normalizeToolTag(this.selectedTagInternal);
+    this.selectedTagInternal = normalizedTag;
 
     const isChangingToMultiHost =
       !previousSelectedTag ||
       (this.isMultiHostsEnabled && previousSelectedTag !== this.selectedTag);
 
     // Reset module and op selection when tool changes
-    if (previousSelectedTag !== tag) {
+    if (previousSelectedTag !== normalizedTag) {
+      this.hasKernelViewerSessionPath = false;
       this.selectedModuleInternal = '';
       delete this.navigationParams['opName'];
       delete this.navigationParams['program_id'];
@@ -1211,7 +1245,17 @@ export class SideNav implements OnInit, OnDestroy {
       const queryParams: Params = Array.isArray(navigationEvent.hosts)
         ? {...navigationEvent, 'hosts': navigationEvent.hosts.join(',')}
         : {...navigationEvent};
-      this.router.navigate([this.selectedTag || 'empty'], {
+      const targetTag = this.selectedTag || 'empty';
+      const preserveSessionPath = this.hasNavigated
+        ? this.hasKernelViewerSessionPath
+        : this.hasKernelViewerSessionPathParam();
+      const commands =
+        targetTag === KERNEL_VIEWER_TOOL_NAME &&
+        this.selectedRun &&
+        preserveSessionPath
+          ? [targetTag, this.selectedRun]
+          : [targetTag];
+      this.router.navigate(commands, {
         queryParams,
         replaceUrl,
       });

@@ -11,6 +11,10 @@
 #include <gtest/gtest.h>
 #include "tsl/platform/fingerprint.h"
 #include "tsl/profiler/lib/context_types.h"
+#include "frontend/app/components/trace_viewer_v2/color/colors.h"
+#include "frontend/app/components/trace_viewer_v2/timeline/data_provider.h"
+#include "frontend/app/components/trace_viewer_v2/timeline/time_range.h"
+#include "frontend/app/components/trace_viewer_v2/timeline/timeline.h"
 #include "frontend/app/components/trace_viewer_v2/trace_helper/trace_event.h"
 
 namespace traceviewer {
@@ -870,6 +874,66 @@ TEST(TraceEventParserTest, ParseFlowIdStringCanonicalizationRules) {
 
   EXPECT_NE(ParseFlowIdString("-5"), static_cast<uint64_t>(-5));
   EXPECT_EQ(ParseFlowIdString("-5"), tsl::Fingerprint64("-5"));
+}
+
+TEST(TraceEventParserTest,
+     ParseAndProcessTraceEventsIgnoresStaleFilteredRefetchBeforeMutatingFlags) {
+  ColorPalette palette = ColorPalette::Default();
+  Timeline timeline(palette);
+  timeline.set_incremental_fetch_enabled(true);
+  timeline.set_max_uncompacted_overview_entries_for_test(16);
+  DataProvider data_provider;
+
+  std::string events_json = R"({
+    "fullTimespan": [0.0, 100.0],
+    "traceEvents": [
+      {"ph": "M", "name": "process_name", "pid": 1, "args": {"name": "P1"}},
+      {"ph": "M", "name": "thread_name", "pid": 1, "tid": 10, "args": {"name": "T10"}})";
+  for (int i = 0; i < 80; ++i) {
+    events_json +=
+        R"(,{"ph": "X", "name": "overview_op", "pid": 1, "tid": 10, "ts": )" +
+        std::to_string(1000.0 + i * 100.0) + R"(, "dur": 50.0})";
+  }
+  events_json += "]}";
+  emscripten::val overview_json = ParseJson(events_json);
+  ParseAndProcessTraceEvents(overview_json, emscripten::val::null(),
+                             data_provider, timeline);
+  timeline.MarkCurrentDataAsFullOverview();
+  ASSERT_TRUE(timeline.is_showing_full_overview());
+  ASSERT_TRUE(timeline.is_compacted());
+  ASSERT_FALSE(timeline.window_at_full_resolution());
+  ASSERT_FALSE(timeline.full_trace_loaded());
+  EXPECT_THAT(timeline.timeline_data().entry_names,
+              ::testing::Contains("overview_op"));
+
+  // Zoom in to start an in-flight refetch, then zoom out to restore overview.
+  timeline.SetVisibleRange({1000.0, 2000.0}, /*animate=*/false);
+  timeline.MaybeRequestData();
+  timeline.SetVisibleRange({0.0, 100000.0}, /*animate=*/false);
+  timeline.MaybeRequestData();
+  ASSERT_TRUE(timeline.ShouldIgnoreStaleFilteredRefetch());
+
+  emscripten::val stale_json = ParseJson(R"({
+    "fullTimespan": [0.0, 100.0],
+    "traceEvents": [
+      {"ph": "X", "name": "stale_op", "pid": 1, "tid": 10, "ts": 1500.0, "dur": 50.0}
+    ]
+  })");
+  emscripten::val stale_range = emscripten::val::array();
+  stale_range.set(0, 1.0);
+  stale_range.set(1, 2.0);
+  timeline.set_is_incremental_loading(true);
+  ParseAndProcessTraceEvents(stale_json, stale_range, data_provider, timeline);
+
+  EXPECT_FALSE(timeline.is_incremental_loading());
+  EXPECT_TRUE(timeline.is_showing_full_overview());
+  EXPECT_TRUE(timeline.is_compacted());
+  EXPECT_FALSE(timeline.window_at_full_resolution());
+  EXPECT_FALSE(timeline.full_trace_loaded());
+  EXPECT_THAT(timeline.timeline_data().entry_names,
+              ::testing::Not(::testing::Contains("stale_op")));
+  EXPECT_THAT(timeline.timeline_data().entry_names,
+              ::testing::Contains("overview_op"));
 }
 }  // namespace
 }  // namespace traceviewer

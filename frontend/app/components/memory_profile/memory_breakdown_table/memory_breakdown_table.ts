@@ -1,6 +1,20 @@
-import {Component, DestroyRef, ElementRef, inject, Input, OnChanges, OnInit, SimpleChanges, ViewChild, ChangeDetectionStrategy} from '@angular/core';
+import {
+  ChangeDetectionStrategy,
+  Component,
+  DestroyRef,
+  ElementRef,
+  inject,
+  Input,
+  OnChanges,
+  OnInit,
+  SimpleChanges,
+  ViewChild,
+} from '@angular/core';
 import {type MemoryProfileProto} from 'org_xprof/frontend/app/common/interfaces/data_table';
-import {bytesToGiBs, loadGoogleChartPackages} from 'org_xprof/frontend/app/common/utils/utils';
+import {
+  bytesToGiBs,
+  loadGoogleChartPackages,
+} from 'org_xprof/frontend/app/common/utils/utils';
 
 const DATA_TABLE_OPERATION_INDEX = 0;
 
@@ -36,14 +50,15 @@ export function cleanCellToken(
 
 /** A memory breakdown table view component. */
 @Component({
-  changeDetection: ChangeDetectionStrategy.Default,standalone: false,
+  changeDetection: ChangeDetectionStrategy.Default,
+  standalone: false,
   selector: 'memory-breakdown-table',
   templateUrl: './memory_breakdown_table.ng.html',
-  styleUrls: ['./memory_breakdown_table.scss']
+  styleUrls: ['./memory_breakdown_table.scss'],
 })
 export class MemoryBreakdownTable implements OnChanges, OnInit {
   /** The memory profile proto data. */
-  @Input() memoryProfileData: MemoryProfileProto|null = null;
+  @Input() memoryProfileData: MemoryProfileProto | null = null;
 
   /** The selected memory ID to show memory profile for. */
   @Input() memoryId: string = '';
@@ -51,9 +66,9 @@ export class MemoryBreakdownTable implements OnChanges, OnInit {
   @ViewChild('table', {static: false}) tableRef!: ElementRef;
   private readonly destroyRef = inject(DestroyRef);
 
-  dataTable: google.visualization.DataTable|null = null;
+  dataTable: google.visualization.DataTable | null = null;
   filterOperation: string = '';
-  table: google.visualization.Table|null = null;
+  table: google.visualization.Table | null = null;
 
   ngOnInit() {
     this.loadGoogleChart();
@@ -65,8 +80,19 @@ export class MemoryBreakdownTable implements OnChanges, OnInit {
   }
 
   createDataTable() {
-    if (!this.table || !this.memoryProfileData ||
-        !this.memoryProfileData.memoryProfilePerAllocator || !!this.dataTable) {
+    if (
+      !this.table ||
+      !this.memoryId ||
+      !this.memoryProfileData ||
+      !this.memoryProfileData.memoryProfilePerAllocator ||
+      !!this.dataTable
+    ) {
+      return;
+    }
+
+    const allocatorProfile =
+      this.memoryProfileData.memoryProfilePerAllocator[this.memoryId];
+    if (!allocatorProfile) {
       return;
     }
 
@@ -79,15 +105,9 @@ export class MemoryBreakdownTable implements OnChanges, OnInit {
     this.dataTable.addColumn('string', 'Data type');
     this.dataTable.addColumn('string', 'Shape');
 
-    const snapshots =
-        this.memoryProfileData.memoryProfilePerAllocator[this.memoryId]
-            .memoryProfileSnapshots;
-    const activeAllocations =
-        this.memoryProfileData.memoryProfilePerAllocator[this.memoryId]
-            .activeAllocations;
-    const specialAllocations =
-        this.memoryProfileData.memoryProfilePerAllocator[this.memoryId]
-            .specialAllocations;
+    const snapshots = allocatorProfile.memoryProfileSnapshots;
+    const activeAllocations = allocatorProfile.activeAllocations;
+    const specialAllocations = allocatorProfile.specialAllocations;
     if (!snapshots || !activeAllocations || !specialAllocations) {
       return;
     }
@@ -119,8 +139,9 @@ export class MemoryBreakdownTable implements OnChanges, OnInit {
       ]);
     }
 
-    const decimalPtFormatter =
-        new google.visualization.NumberFormat({fractionDigits: 3});
+    const decimalPtFormatter = new google.visualization.NumberFormat({
+      fractionDigits: 3,
+    });
     decimalPtFormatter.format(this.dataTable, 1); // allocation_size
     decimalPtFormatter.format(this.dataTable, 2); // requested_size
   }
@@ -132,6 +153,7 @@ export class MemoryBreakdownTable implements OnChanges, OnInit {
 
     const dataView = this.getDataView();
     if (!dataView) {
+      this.table.clearChart();
       return;
     }
 
@@ -150,7 +172,7 @@ export class MemoryBreakdownTable implements OnChanges, OnInit {
     this.table.draw(dataView, options as google.visualization.TableOptions);
   }
 
-  getDataView(): google.visualization.DataView|null {
+  getDataView(): google.visualization.DataView | null {
     if (!this.dataTable) {
       this.createDataTable();
     }
@@ -165,21 +187,20 @@ export class MemoryBreakdownTable implements OnChanges, OnInit {
     return dataView;
   }
 
-  getFilteredDataTable(): google.visualization.DataTable|null {
+  getFilteredDataTable(): google.visualization.DataTable | null {
     if (!this.dataTable) {
       return null;
     }
 
-    /* tslint:disable no-any */
-    const filters = [];
+    const filters: google.visualization.DataTableCellFilter[] = [];
     if (this.filterOperation.trim()) {
       const filter = this.filterOperation.trim().toLowerCase();
       filters.push({
-        'column': DATA_TABLE_OPERATION_INDEX,
-        'test': (value: string) => value.toLowerCase().indexOf(filter) >= 0,
-      } as any);
+        column: DATA_TABLE_OPERATION_INDEX,
+        test: (value: unknown) =>
+          value != null && String(value).toLowerCase().includes(filter),
+      });
     }
-    /* tslint:enable */
 
     if (filters.length > 0) {
       const dataView = new google.visualization.DataView(this.dataTable);

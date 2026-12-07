@@ -3274,6 +3274,8 @@ void Timeline::UpdateTimelineData(
   ReleaseTimelineEntriesPreservingStateInternal(/*preserve_groups=*/false);
   flattened_groups_.clear();
   ReleaseContainer(timeline_data_.groups);
+  last_refetch_cancelled_by_overview_restore_ = false;
+  ClearRefetchTrackingState();
 
   std::optional<SavedSelectionState> saved_selection =
       std::move(saved_selection_state_);
@@ -4647,6 +4649,8 @@ void Timeline::MarkCurrentDataAsFullOverview(
   is_full_overview_data_ = true;
   stash_full_overview_on_next_update_ = false;
   is_refetch_in_flight_ = false;
+  last_refetch_cancelled_by_overview_restore_ = false;
+  ClearRefetchTrackingState();
   ClearLoadedActiveTracks();
   saved_full_overview_.reset();
   const bool compact_over_budget =
@@ -4821,6 +4825,8 @@ void Timeline::RemapSavedOverviewPyramids(absl::Span<const int> level_shift) {
 bool Timeline::RestoreSavedFullOverview() {
   const bool had_in_flight_refetch =
       is_refetch_in_flight_ || stash_full_overview_on_next_update_;
+  const bool was_loading_non_overview =
+      is_incremental_loading_ && !is_full_overview_data_;
   const auto promote_full_fidelity_flags = [&]() {
     if (HasFullFidelityStoreWithinBudget()) {
       full_trace_loaded_ = true;
@@ -4839,7 +4845,9 @@ bool Timeline::RestoreSavedFullOverview() {
       ClearLoadedActiveTracks();
       InitializeLastFetchRequestRange(data_time_range_);
       set_is_incremental_loading(false);
-      is_refetch_in_flight_ = false;
+      if (had_in_flight_refetch) {
+        last_refetch_cancelled_by_overview_restore_ = true;
+      }
       if (had_in_flight_refetch && event_callback_) {
         event_callback_(kCancelFetchData, EventData{});
       }
@@ -4913,8 +4921,10 @@ bool Timeline::RestoreSavedFullOverview() {
   saved_full_overview_.reset();
   is_full_overview_data_ = true;
   stash_full_overview_on_next_update_ = false;
-  is_incremental_loading_ = false;
-  is_refetch_in_flight_ = false;
+  set_is_incremental_loading(false);
+  if (had_in_flight_refetch || was_loading_non_overview) {
+    last_refetch_cancelled_by_overview_restore_ = true;
+  }
   should_restore_scroll_ = true;
   const bool had_dependencies =
       dependencies_.event_index >= 0 ||
@@ -4938,6 +4948,8 @@ bool Timeline::RestoreSavedFullOverview() {
   }
   if (data_time_range_.duration() > 0) {
     InitializeLastFetchRequestRange(data_time_range_);
+  } else {
+    ClearRefetchTrackingState();
   }
   if (cached_trace_colors_version_ != palette_.GetTraceVersion()) {
     RefreshMipAndEntryColorsOnPaletteChange();
@@ -4958,6 +4970,26 @@ bool Timeline::RestoreSavedFullOverview() {
   }
   if (redraw_callback_) redraw_callback_();
   return true;
+}
+
+void Timeline::CancelPendingRefetch() {
+  RestorePreRefetchState();
+  last_failed_fetch_.reset();
+  set_is_incremental_loading(false);
+}
+
+void Timeline::FailPendingRefetch() {
+  const bool had_pending_refetch =
+      is_refetch_in_flight_ || pending_refetch_state_.has_value();
+  const TimeRange failed_range = last_fetch_request_range_;
+  RestorePreRefetchState();
+  if (had_pending_refetch) {
+    last_failed_fetch_ = FailedFetchKey{
+        .range = failed_range,
+        .unloaded_visible_tracks = ComputeUnloadedVisibleTracks(),
+    };
+  }
+  set_is_incremental_loading(false);
 }
 
 ImU32 Timeline::GetEventColor(const Group* group, int event_index) const {
@@ -10171,13 +10203,14 @@ TimeRange Timeline::ComputeFetchRange(const TimeRange& visible_range) const {
 
 void Timeline::InitializeLastFetchRequestRange(const TimeRange& visible_range) {
   last_fetch_request_range_ = ComputeFetchRange(visible_range);
+  ClearRefetchTrackingState();
 }
 
-absl::flat_hash_set<std::pair<ProcessId, ThreadId>>
-Timeline::ComputeActiveTracksForFetch(bool include_vertical_margin) const {
-  absl::flat_hash_set<std::pair<ProcessId, ThreadId>> active;
+void Timeline::ForEachActiveTrackForFetch(
+    bool include_vertical_margin,
+    absl::FunctionRef<bool(std::pair<ProcessId, ThreadId>)> on_track) const {
   if (timeline_data_.groups.empty()) {
-    return active;
+    return;
   }
 
   const Pixel win_h = std::max(last_tracks_window_height_, 600.0f);
@@ -10185,15 +10218,17 @@ Timeline::ComputeActiveTracksForFetch(bool include_vertical_margin) const {
   const Pixel min_y = std::max(0.0f, last_scroll_y_ - margin);
   const Pixel max_y = last_scroll_y_ + win_h + margin;
 
-  auto add_group_tracks = [&](size_t group_idx) {
+  bool any_emitted = false;
+  auto visit_group_tracks = [&](size_t group_idx) -> bool {
     const Group& g = timeline_data_.groups[group_idx];
     if (!g.has_children) {
       if ((g.nesting_level == kThreadNestingLevel ||
            g.nesting_level == kSubTrackNestingLevel) &&
           g.type == Group::Type::kFlame) {
-        active.insert({g.pid, g.tid});
+        any_emitted = true;
+        return on_track({g.pid, g.tid});
       }
-      return;
+      return true;
     }
     // When a sub-track container at kThreadNestingLevel (e.g., "TEC Tracks") is
     // collapsed inside an expanded process, its preview row renders across all
@@ -10207,10 +10242,14 @@ Timeline::ComputeActiveTracksForFetch(bool include_vertical_margin) const {
            ++j) {
         const Group& child = timeline_data_.groups[j];
         if (!child.has_children && child.type == Group::Type::kFlame) {
-          active.insert({child.pid, child.tid});
+          any_emitted = true;
+          if (!on_track({child.pid, child.tid})) {
+            return false;
+          }
         }
       }
     }
+    return true;
   };
 
   for (size_t i = 0; i < timeline_data_.groups.size(); ++i) {
@@ -10223,13 +10262,15 @@ Timeline::ComputeActiveTracksForFetch(bool include_vertical_margin) const {
     if (bottom < min_y || top > max_y) {
       continue;
     }
-    add_group_tracks(i);
+    if (!visit_group_tracks(i)) {
+      return;
+    }
   }
 
   // Fallback: if no expanded thread tracks were in the vertical window, include
   // all currently expanded visible process tracks so zoomed-in fetches are
   // never empty when at least one visible process is expanded.
-  if (active.empty()) {
+  if (!any_emitted) {
     absl::flat_hash_set<ProcessId> any_expanded_pids;
     for (size_t i = 0; i < timeline_data_.groups.size(); ++i) {
       if (i < group_visible_.size() && !group_visible_[i]) {
@@ -10245,27 +10286,64 @@ Timeline::ComputeActiveTracksForFetch(bool include_vertical_margin) const {
         continue;
       }
       const Group& g = timeline_data_.groups[i];
-      if (any_expanded_pids.contains(g.pid)) {
-        add_group_tracks(i);
+      if (any_expanded_pids.contains(g.pid) && !visit_group_tracks(i)) {
+        return;
       }
     }
   }
+}
+
+absl::flat_hash_set<std::pair<ProcessId, ThreadId>>
+Timeline::ComputeActiveTracksForFetch(bool include_vertical_margin) const {
+  absl::flat_hash_set<std::pair<ProcessId, ThreadId>> active;
+  ForEachActiveTrackForFetch(include_vertical_margin,
+                             [&active](std::pair<ProcessId, ThreadId> track) {
+                               active.insert(track);
+                               return true;
+                             });
   return active;
 }
 
-bool Timeline::HasUnloadedVisibleExpandedTracks() const {
+bool Timeline::HasUnloadedVisibleTrackNotIn(
+    const absl::flat_hash_set<std::pair<ProcessId, ThreadId>>& ignored) const {
   if (!has_active_track_filter_ || is_full_overview_data_ ||
       timeline_data_.groups.empty()) {
     return false;
   }
-  const auto visible_tracks =
-      ComputeActiveTracksForFetch(/*include_vertical_margin=*/false);
-  for (const auto& track : visible_tracks) {
-    if (!loaded_active_tracks_.contains(track)) {
-      return true;
-    }
+  bool found = false;
+  ForEachActiveTrackForFetch(
+      /*include_vertical_margin=*/false,
+      [&](std::pair<ProcessId, ThreadId> track) {
+        if (!loaded_active_tracks_.contains(track) &&
+            !ignored.contains(track)) {
+          found = true;
+          return false;
+        }
+        return true;
+      });
+  return found;
+}
+
+bool Timeline::HasUnloadedVisibleExpandedTracks() const {
+  return HasUnloadedVisibleTrackNotIn({});
+}
+
+absl::flat_hash_set<std::pair<ProcessId, ThreadId>>
+Timeline::ComputeUnloadedVisibleTracks() const {
+  absl::flat_hash_set<std::pair<ProcessId, ThreadId>> unloaded;
+  if (!has_active_track_filter_ || is_full_overview_data_ ||
+      timeline_data_.groups.empty()) {
+    return unloaded;
   }
-  return false;
+  ForEachActiveTrackForFetch(
+      /*include_vertical_margin=*/false,
+      [&](std::pair<ProcessId, ThreadId> track) {
+        if (!loaded_active_tracks_.contains(track)) {
+          unloaded.insert(track);
+        }
+        return true;
+      });
+  return unloaded;
 }
 
 bool Timeline::IsVisibleRangeSettled() const {
@@ -10299,6 +10377,16 @@ void Timeline::MaybeRequestData() {
       fetch.duration() >= 0.9 * data_time_range_.duration()) {
     RestoreSavedFullOverview();
     return;
+  }
+
+  if (last_failed_fetch_.has_value()) {
+    if (last_failed_fetch_->range != fetch ||
+        HasUnloadedVisibleTrackNotIn(
+            last_failed_fetch_->unloaded_visible_tracks)) {
+      last_failed_fetch_.reset();
+    } else {
+      return;
+    }
   }
 
   // Don't interrupt an initial/external load or refetch if the entire trace is
@@ -10368,6 +10456,8 @@ void Timeline::MaybeRequestData() {
   if (data_time_range_.duration() > 0 &&
       fetch.duration() < 0.9 * data_time_range_.duration()) {
     PrepareForFilteredRefetch();
+  } else {
+    PrepareForUnfilteredRefetch();
   }
 
   EventData event_data;
@@ -11484,6 +11574,38 @@ void Timeline::CancelTrackDrag() {
     ImGui::ClearActiveID();
   }
   track_drag_.reset();
+}
+
+void Timeline::SnapshotPreRefetchState() {
+  if (!pending_refetch_state_.has_value()) {
+    pending_refetch_state_ = PendingRefetchState{
+        .last_fetch_request_range = last_fetch_request_range_,
+        .stash_full_overview_on_next_update =
+            stash_full_overview_on_next_update_,
+        .full_trace_loaded = full_trace_loaded_,
+        .is_compacted = is_compacted_,
+        .window_at_full_resolution = window_at_full_resolution_,
+        .has_active_track_filter = has_active_track_filter_,
+        .loaded_active_tracks = loaded_active_tracks_,
+    };
+  }
+}
+
+void Timeline::RestorePreRefetchState() {
+  if (!pending_refetch_state_.has_value()) {
+    stash_full_overview_on_next_update_ = false;
+    return;
+  }
+  PendingRefetchState& state = *pending_refetch_state_;
+  last_fetch_request_range_ = state.last_fetch_request_range;
+  stash_full_overview_on_next_update_ =
+      state.stash_full_overview_on_next_update;
+  full_trace_loaded_ = state.full_trace_loaded;
+  is_compacted_ = state.is_compacted;
+  window_at_full_resolution_ = state.window_at_full_resolution;
+  has_active_track_filter_ = state.has_active_track_filter;
+  loaded_active_tracks_ = std::move(state.loaded_active_tracks);
+  pending_refetch_state_.reset();
 }
 
 }  // namespace traceviewer

@@ -33,10 +33,11 @@ py_library(
     ],
 )
 
-pytype_library(
+py_library(
     name = "base_plugin",
     srcs = ["base_plugin.py"],
     # strict_deps = False,
+    # type_checking = True,
     deps = [":plugin_event_multiplexer"],
 )
 

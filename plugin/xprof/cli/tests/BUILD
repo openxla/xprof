@@ -415,13 +415,27 @@ py_test(
 )
 
 py_test(
+    name = "kernel_utilization_utils_test",
+    srcs = ["kernel_utilization_utils_test.py"],
+    # type_checking = True,
+    deps = [
+        "//plugin/xprof/cli/internal:kernel_utilization_utils",
+        "@absl_py//absl/testing:absltest",
+        "@absl_py//absl/testing:parameterized",
+    ],
+)
+
+py_test(
     name = "oss_kernel_utilization_tool_test",
     srcs = ["oss_kernel_utilization_tool_test.py"],
     # type_checking = True,
     deps = [
         "//plugin/xprof/cli/internal:decorators",
+        "//plugin/xprof/cli/internal:kernel_utilization_utils",
+        "//plugin/xprof/cli/internal/oss:kernel_stats_tools",
         "//plugin/xprof/cli/internal/oss:xprof_client",
         "//plugin/xprof/cli/tools/oss:get_kernel_utilization_tool",
+        "//plugin/xprof/convert:raw_to_tool_data",
         "@absl_py//absl/testing:absltest",
         "@absl_py//absl/testing:parameterized",
         "@tsl//tsl/profiler/protobuf:xplane_proto_py_proto",

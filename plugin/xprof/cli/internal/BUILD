@@ -69,3 +69,9 @@ py_library(
     srcs = ["events_db_queries.py"],
     # type_checking = True,
 )
+
+py_library(
+    name = "kernel_utilization_utils",
+    srcs = ["kernel_utilization_utils.py"],
+    # type_checking = True,
+)

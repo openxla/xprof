@@ -514,6 +514,48 @@ class XprofDataTest(absltest.TestCase):
     self.assertIn("truncated", res_json)
     self.assertFalse(res_json["truncated"])
 
+  def test_get_hlo_op_profile_fusion_with_custom_call_operand_keeps_cost_model(
+      self,
+  ):
+    profile = op_profile_pb2.Profile(
+        by_category=op_profile_pb2.Node(
+            name="by_category",
+            metrics=op_profile_pb2.Metrics(
+                raw_time=50_000_000_000, occurrences=2, raw_flops=800
+            ),
+            children=[
+                op_profile_pb2.Node(
+                    name="%fusion.1",
+                    xla=op_profile_pb2.Node.XLAInstruction(
+                        category="loop fusion",
+                        expression=(
+                            "%fusion.1 = f32[8] fusion(f32[8] %custom-call.1,"
+                            " f32[8] %p0)"
+                        ),
+                    ),
+                    metrics=op_profile_pb2.Metrics(
+                        raw_time=50_000_000_000,
+                        occurrences=2,
+                        raw_flops=800,
+                        raw_bytes_accessed_array=[128, 256],
+                    ),
+                ),
+            ],
+        )
+    )
+    self.mock_client.fetch.return_value = (None, profile.SerializeToString())
+
+    flat_result = json.loads(
+        xprof_data.get_hlo_op_profile("session_cc_operand", view="flat")
+    )
+
+    self.assertLen(flat_result, 1)
+    op = flat_result[0]
+    self.assertEqual(op["name"], "by_category/%fusion.1")
+    self.assertEqual(op["flops_provenance"], "xla_cost_model")
+    self.assertEqual(op["flops"], 800)
+    self.assertEqual(op["bytes_accessed"], 384)
+
 
 if __name__ == "__main__":
   absltest.main()

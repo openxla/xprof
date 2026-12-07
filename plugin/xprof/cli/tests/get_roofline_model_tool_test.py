@@ -1831,6 +1831,128 @@ class GetRooflineModelToolTest(parameterized.TestCase):
     self.assertNotIn("custom_call_share_pct", parsed)
     mock_fetch.assert_not_called()
 
+  def _run_program_time_session(
+      self,
+      *,
+      prog_total_time_us: float,
+      prog_time_per_core_us: float,
+      op_self_times_us: Sequence[float],
+  ) -> dict[str, Any]:
+    """Runs get_roofline_model on a session with one Program row and its ops.
+
+    Args:
+      prog_total_time_us: Total time of the Program row in microseconds.
+      prog_time_per_core_us: Per-core time of the Program row in microseconds.
+      op_self_times_us: Self time of each fusion op row in microseconds.
+
+    Returns:
+      The parsed JSON response of `get_roofline_model`.
+    """
+    cols = [
+        "step",
+        "rank",
+        "category",
+        "operation",
+        "total_time",
+        "total_self_time",
+        "total_self_time_percent",
+        "total_time_per_core",
+        "bound_by",
+    ]
+    rows = [[
+        "Total",
+        0.0,
+        "Program",
+        "Program",
+        prog_total_time_us,
+        0.0,
+        0.0,
+        prog_time_per_core_us,
+        "HBM",
+    ]]
+    for i, self_time in enumerate(op_self_times_us):
+      rows.append([
+          "Total",
+          float(i + 1),
+          "fusion",
+          f"fusion.{i}",
+          self_time,
+          self_time,
+          self_time / prog_total_time_us,
+          self_time,
+          "HBM",
+      ])
+    raw = [{
+        "cols": [{"id": c} for c in cols],
+        "p": {"peak_flop_rate": "1000", "peak_hbm_bw": "1000"},
+        "rows": [{"c": [{"v": v} for v in row]} for row in rows],
+    }]
+    self.mock_client.fetch.return_value = (
+        "application/json",
+        json.dumps(raw).encode("utf-8"),
+    )
+    return json.loads(get_roofline_model_tool.get_roofline_model("sid"))
+
+  def test_program_time_consistent_has_no_warning(self):
+    parsed = self._run_program_time_session(
+        prog_total_time_us=80e6,
+        prog_time_per_core_us=10e6,
+        op_self_times_us=[30e6, 20e6],
+    )
+
+    self.assertFalse(parsed["program"]["total_time_suspect"])
+    self.assertEqual(parsed["program"]["total_time_per_core_ms"], 10000.0)
+    self.assertNotIn("program_time_warning", parsed)
+
+  @parameterized.named_parameters(
+      dict(
+          # 6.4e12 us over 64 cores is about 27.8 h per core.
+          testcase_name="per_core_longer_than_a_capture",
+          prog_total_time_us=6.4e12,
+          prog_time_per_core_us=6.4e12 / 64,
+          op_self_times_us=[600e6, 500e6],
+          expected_ops_self_time_ms=1_100_000.0,
+          expected_warning="longer than any single capture",
+      ),
+      dict(
+          # 6.4e12 us over 128 cores is about 13.9 h per core, below the
+          # per-core bound, but 1,600x the summed op self time.
+          testcase_name="far_above_op_self_time",
+          prog_total_time_us=6.4e12,
+          prog_time_per_core_us=6.4e12 / 128,
+          op_self_times_us=[2.5e9, 1.5e9],
+          expected_ops_self_time_ms=4_000_000.0,
+          expected_warning="1600x the summed op self",
+      ),
+      dict(
+          testcase_name="below_op_self_time",
+          prog_total_time_us=1000.0,
+          prog_time_per_core_us=1000.0,
+          op_self_times_us=[800.0, 700.0],
+          expected_ops_self_time_ms=1.5,
+          expected_warning="smaller than the summed op self",
+      ),
+  )
+  def test_inconsistent_program_time_is_flagged(
+      self,
+      prog_total_time_us,
+      prog_time_per_core_us,
+      op_self_times_us,
+      expected_ops_self_time_ms,
+      expected_warning,
+  ):
+    parsed = self._run_program_time_session(
+        prog_total_time_us=prog_total_time_us,
+        prog_time_per_core_us=prog_time_per_core_us,
+        op_self_times_us=op_self_times_us,
+    )
+
+    self.assertTrue(parsed["program"]["total_time_suspect"])
+    self.assertEqual(
+        parsed["program"]["ops_self_time_ms"], expected_ops_self_time_ms
+    )
+    self.assertIn(expected_warning, parsed["program_time_warning"])
+
 
 if __name__ == "__main__":
   absltest.main()

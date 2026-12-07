@@ -8,10 +8,26 @@ import traceback
 from typing import Any
 
 from google.protobuf import json_format
+
 from xprof.cli.internal import decorators
 from xprof.cli.internal import hlo_shape_utils
 from xprof.cli.internal.oss import xprof_client
 from xprof.protobuf import op_profile_pb2
+
+# Relative tolerance when checking whether summed op self times exceed the
+# Program row's total time. It absorbs separately totalled and rounded backend
+# rows, not only float rounding.
+_PROGRAM_TIME_REL_TOLERANCE = 1e-3
+
+# Upper bound on the program time of one core in a single profile capture.
+# A Program row above it cannot come from one capture, so every program-level
+# rate and every per-op time share computed from it is unreliable.
+_MAX_PLAUSIBLE_PER_CORE_TIME_MS = 24 * 3600 * 1000.0
+
+# Upper bound on the ratio of program time to the summed self time of all ops.
+# Above it, every op is below 0.1% of the program and the Program row does not
+# describe the ops that were measured.
+_MAX_PROGRAM_TO_OPS_TIME_RATIO = 1000.0
 
 # Per-memory-space columns that the backend uses for the bottleneck operational
 # intensity of each `bound_by` value (convert/op_metrics_to_record.h). Each
@@ -260,6 +276,63 @@ def _strip_html_tags(text: str) -> str:
   return re.sub(r"<[^>]+>", "", text).strip()
 
 
+def _check_program_time(
+    program_metrics: dict[str, Any], op_records: Sequence[Mapping[str, Any]]
+) -> str | None:
+  """Flags a Program row whose total time does not match its ops.
+
+  Sets `program_metrics["total_time_suspect"]` and returns a warning when the
+  per-core program time exceeds `_MAX_PLAUSIBLE_PER_CORE_TIME_MS`, when the
+  program time is more than `_MAX_PROGRAM_TO_OPS_TIME_RATIO` times the summed
+  self time of its ops, or when it is smaller than that sum.
+
+  Args:
+    program_metrics: The program metrics dict; updated in place.
+    op_records: All analyzed op records (with `total_self_time_ms`).
+
+  Returns:
+    A warning string, or None when the program time looks consistent.
+  """
+  total_ms = _safe_float(program_metrics.get("total_time_ms"))
+  per_core_ms = _safe_float(program_metrics.get("total_time_per_core_ms"))
+  ops_self_ms = sum(
+      _safe_float(op.get("total_self_time_ms")) for op in op_records
+  )
+  program_metrics["total_time_suspect"] = False
+  reason = None
+  if per_core_ms > _MAX_PLAUSIBLE_PER_CORE_TIME_MS:
+    reason = (
+        f"program time per core is {per_core_ms / 3.6e6:.1f} h, longer than"
+        " any single capture"
+    )
+  elif (
+      ops_self_ms > 0
+      and total_ms > ops_self_ms * _MAX_PROGRAM_TO_OPS_TIME_RATIO
+  ):
+    reason = (
+        f"program time ({total_ms:.3f} ms) is {total_ms / ops_self_ms:.0f}x"
+        f" the summed op self time ({ops_self_ms:.3f} ms)"
+    )
+  elif total_ms > 0 and ops_self_ms > total_ms * (
+      1.0 + _PROGRAM_TIME_REL_TOLERANCE
+  ):
+    reason = (
+        f"program time ({total_ms:.3f} ms) is smaller than the summed op self"
+        f" time ({ops_self_ms:.3f} ms)"
+    )
+  if reason is None:
+    return None
+  program_metrics["total_time_suspect"] = True
+  program_metrics["ops_self_time_ms"] = round(ops_self_ms, 3)
+  return (
+      f"The backend Program row is inconsistent: {reason}. Program-level"
+      " rates and efficiencies, and each op's total_self_time_percent, are"
+      " computed from this time and are not reliable for this session."
+      " Per-op times, FLOPs and bytes do not depend on it; compare ops by"
+      " total_self_time_ms or use get_hlo_stats."
+  )
+
+
 @decorators.cached(expire=86400)
 def get_roofline_model(
     session_id: str,
@@ -486,6 +559,9 @@ def get_roofline_model(
         ),
         "total_time_ms": round(
             _safe_float(prog_dict.get("total_time")) / 1000.0, 3
+        ),
+        "total_time_per_core_ms": round(
+            _safe_float(prog_dict.get("total_time_per_core")) / 1000.0, 3
         ),
         "flops_provenance": "xla_cost_model",
         "metric_semantics": {
@@ -858,6 +934,9 @@ def get_roofline_model(
         "top_operations": top_ops,
         "total_operations_analyzed": len(unique_op_records),
     }
+    time_warning = _check_program_time(program_metrics, unique_op_records)
+    if time_warning:
+      output["program_time_warning"] = time_warning
     if has_custom_call:
       output["custom_call_share_pct"] = custom_call_share_pct
       output["custom_call_warning"] = format_custom_call_warning(

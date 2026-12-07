@@ -7,11 +7,14 @@ xprof_ng_module(
     srcs = [
         "hlo_mini_graph.ts",
         "hlo_pretty_printer.ts",
+        "right_side_panel_rail.ts",
         "trace_viewer_container.ts",
         "trace_viewer_utils.ts",
     ],
     assets = [
+        ":right_side_panel_rail_css",
         ":trace_viewer_container_css",
+        "right_side_panel_rail.ng.html",
         "trace_viewer_container.ng.html",
     ],
     deps = [
@@ -30,6 +33,7 @@ xprof_ng_module(
         "@org_xprof//frontend/app/common/angular:angular_material_menu",
         "@org_xprof//frontend/app/common/angular:angular_material_progress_bar",
         "@org_xprof//frontend/app/common/angular:angular_material_progress_spinner",
+        "@org_xprof//frontend/app/common/angular:angular_material_sidenav",
         "@org_xprof//frontend/app/common/angular:angular_material_sort",
         "@org_xprof//frontend/app/common/angular:angular_material_table",
         "@org_xprof//frontend/app/common/angular:angular_material_tabs",
@@ -41,6 +45,13 @@ xprof_ng_module(
         "@org_xprof//frontend/app/components/trace_viewer_v2:app_bundle_ts",
         "@org_xprof//frontend/app/pipes",
     ],
+)
+
+sass_binary(
+    name = "right_side_panel_rail_css",
+    src = "right_side_panel_rail.scss",
+    # stack = True,
+    sourcemap = False,
 )
 
 sass_binary(

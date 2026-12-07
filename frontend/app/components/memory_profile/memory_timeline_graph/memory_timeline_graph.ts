@@ -1,19 +1,40 @@
-import {AfterViewInit, Component, DestroyRef, ElementRef, HostListener, inject, Input, OnChanges, SimpleChanges, ViewChild, ChangeDetectionStrategy} from '@angular/core';
-import {type HloModule, type MemoryProfileProto, MemoryProfileSnapshot} from 'org_xprof/frontend/app/common/interfaces/data_table';
-import {bytesToGiBs, loadGoogleChartPackages, picoToMilli} from 'org_xprof/frontend/app/common/utils/utils';
+import {
+  AfterViewInit,
+  ChangeDetectionStrategy,
+  Component,
+  DestroyRef,
+  ElementRef,
+  HostListener,
+  inject,
+  Input,
+  OnChanges,
+  SimpleChanges,
+  ViewChild,
+} from '@angular/core';
+import {
+  type HloModule,
+  type MemoryProfileProto,
+  MemoryProfileSnapshot,
+} from 'org_xprof/frontend/app/common/interfaces/data_table';
+import {
+  bytesToGiBs,
+  loadGoogleChartPackages,
+  picoToMilli,
+} from 'org_xprof/frontend/app/common/utils/utils';
 
 const MAX_CHART_WIDTH = 1500;
 
 /** A Memory Timeline Graph view component. */
 @Component({
-  changeDetection: ChangeDetectionStrategy.Default,standalone: false,
+  changeDetection: ChangeDetectionStrategy.Default,
+  standalone: false,
   selector: 'memory-timeline-graph',
   templateUrl: './memory_timeline_graph.ng.html',
-  styleUrls: ['./memory_timeline_graph.scss']
+  styleUrls: ['./memory_timeline_graph.scss'],
 })
 export class MemoryTimelineGraph implements AfterViewInit, OnChanges {
   /** The memory profile data. */
-  @Input() memoryProfileProto: MemoryProfileProto|null = null;
+  @Input() memoryProfileProto: MemoryProfileProto | null = null;
 
   /** The selected memory ID to show memory profile for. */
   @Input() memoryId = '';
@@ -24,14 +45,13 @@ export class MemoryTimelineGraph implements AfterViewInit, OnChanges {
   title = 'Memory Timeline Graph';
   height = 465;
   width = 0;
-  chart: google.visualization.AreaChart|null = null;
+  chart: google.visualization.AreaChart | null = null;
   minHloStartTimeMs = 0;
   maxHloEndTimeMs = 0;
   allHloModules: HloModule[] = [];
   hloModules: HloModule[] = [];
   timeFilter = '';
-  selectedHloModule: HloModule|null = null;
-  selectedRowIndex = -1;
+  selectedHloModule: HloModule | null = null;
   readonly picoToMilli = picoToMilli;
   sortByStartTimeAscending = true;
   sortByIdAscending = true;
@@ -44,18 +64,18 @@ export class MemoryTimelineGraph implements AfterViewInit, OnChanges {
     this.allHloModules = this.memoryProfileProto?.hloModules || [];
     if (this.allHloModules.length > 0) {
       this.minHloStartTimeMs = Math.min(
-          ...this.allHloModules.map((m) => this.picoToMilli(m.startTimePs)),
+        ...this.allHloModules.map((m) => this.picoToMilli(m.startTimePs)),
       );
       this.maxHloEndTimeMs = Math.max(
-          ...this.allHloModules.map((m) => this.picoToMilli(m.endTimePs)),
+        ...this.allHloModules.map((m) => this.picoToMilli(m.endTimePs)),
       );
     } else {
       this.minHloStartTimeMs = 0;
       this.maxHloEndTimeMs = 0;
     }
     this.hloModules = [...this.allHloModules];
+    this.timeFilter = '';
     this.selectedHloModule = null;
-    this.selectedRowIndex = -1;
     this.sortByStartTimeAscending = true;
     this.sortByIdAscending = true;
     setTimeout(() => {
@@ -65,10 +85,14 @@ export class MemoryTimelineGraph implements AfterViewInit, OnChanges {
   }
 
   applyFilter() {
-    const filterValue = Number(this.timeFilter);
-    if (this.timeFilter === '' || isNaN(filterValue) ||
-        (filterValue < this.minHloStartTimeMs) ||
-        (filterValue > this.maxHloEndTimeMs)) {
+    const trimmedFilter = this.timeFilter.trim();
+    const filterValue = Number(trimmedFilter);
+    if (
+      trimmedFilter === '' ||
+      isNaN(filterValue) ||
+      filterValue < this.minHloStartTimeMs ||
+      filterValue > this.maxHloEndTimeMs
+    ) {
       this.hloModules = [...this.allHloModules];
     } else {
       this.hloModules = this.allHloModules.filter((module) => {
@@ -80,6 +104,13 @@ export class MemoryTimelineGraph implements AfterViewInit, OnChanges {
     this.sortByIdAscending = true;
     this.sortByStartTimeAscending = false;
     this.sortHloModulesByStartTime();
+    if (
+      this.selectedHloModule &&
+      !this.hloModules.includes(this.selectedHloModule)
+    ) {
+      this.selectedHloModule = null;
+      this.drawChart();
+    }
   }
 
   @HostListener('window:resize')
@@ -87,14 +118,8 @@ export class MemoryTimelineGraph implements AfterViewInit, OnChanges {
     this.drawChart();
   }
 
-  selectHloModule(module: HloModule, index: number) {
-    if (index === this.selectedRowIndex) {
-      this.selectedHloModule = null;
-      this.selectedRowIndex = -1;
-    } else {
-      this.selectedHloModule = module;
-      this.selectedRowIndex = index;
-    }
+  selectHloModule(module: HloModule) {
+    this.selectedHloModule = this.selectedHloModule === module ? null : module;
     this.drawChart();
   }
 
@@ -102,7 +127,7 @@ export class MemoryTimelineGraph implements AfterViewInit, OnChanges {
     this.sortByStartTimeAscending = !this.sortByStartTimeAscending;
     this.hloModules.sort((a, b) => {
       const result =
-          (Number(a.startTimePs) || 0) - (Number(b.startTimePs) || 0);
+        (Number(a.startTimePs) || 0) - (Number(b.startTimePs) || 0);
       return this.sortByStartTimeAscending ? result : -result;
     });
   }
@@ -116,27 +141,43 @@ export class MemoryTimelineGraph implements AfterViewInit, OnChanges {
   }
 
   drawChart() {
-    if (!this.chartRef || !this.chart || this.memoryId === '' ||
-        !this.memoryProfileProto ||
-        !this.memoryProfileProto.memoryProfilePerAllocator) {
+    if (
+      !this.chartRef ||
+      !this.chart ||
+      !this.memoryProfileProto ||
+      !this.memoryProfileProto.memoryProfilePerAllocator
+    ) {
       return;
     }
 
-    this.width =
-        Math.min(MAX_CHART_WIDTH, this.chartRef.nativeElement.offsetWidth);
+    if (this.memoryId === '') {
+      this.chart.clearChart();
+      return;
+    }
 
-    let snapshots =
-        this.memoryProfileProto.memoryProfilePerAllocator[this.memoryId]
-            .memoryProfileSnapshots;
+    this.width = Math.min(
+      MAX_CHART_WIDTH,
+      this.chartRef.nativeElement.offsetWidth,
+    );
+
+    const allocatorProfile =
+      this.memoryProfileProto.memoryProfilePerAllocator[this.memoryId];
+    if (!allocatorProfile) {
+      this.chart.clearChart();
+      return;
+    }
+
+    let snapshots = allocatorProfile.memoryProfileSnapshots;
     // If version is set to 1, this means the backend is using the new snapshot
     // sampling algorithm, timeline data is stored in sampledTimelineSnapshots.
     if (this.memoryProfileProto.version === 1) {
-      snapshots =
-          this.memoryProfileProto.memoryProfilePerAllocator[this.memoryId]
-              .sampledTimelineSnapshots;
+      snapshots = allocatorProfile.sampledTimelineSnapshots;
     }
 
-    if (!snapshots) return;
+    if (!snapshots) {
+      this.chart.clearChart();
+      return;
+    }
     snapshots.sort((a, b) => Number(a.timeOffsetPs) - Number(b.timeOffsetPs));
 
     // CPU allocator does not provide the free memory bytes stats, in this case,
@@ -169,7 +210,7 @@ export class MemoryTimelineGraph implements AfterViewInit, OnChanges {
         picoToMilli(snapshots[i].timeOffsetPs),
         bytesToGiBs(stats.stackReservedBytes),
         bytesToGiBs(stats.heapAllocatedBytes),
-        this.getMetadataTooltip(snapshots[i])
+        this.getMetadataTooltip(snapshots[i]),
       ];
       if (hasFreeMemoryData) {
         row.push(bytesToGiBs(stats.freeMemoryBytes));
@@ -178,9 +219,8 @@ export class MemoryTimelineGraph implements AfterViewInit, OnChanges {
       dataTable.addRow(row);
     }
 
-
     const fragmentationProperty = {
-      'targetAxisIndex': 1,  // Using string parameter to prevent renaming.
+      'targetAxisIndex': 1, // Using string parameter to prevent renaming.
       type: 'line',
       lineDashStyle: [4, 4],
     };
@@ -197,7 +237,6 @@ export class MemoryTimelineGraph implements AfterViewInit, OnChanges {
       2: fragmentationProperty,
     };
 
-
     const options = {
       curveType: 'none',
       chartArea: {left: 60, right: 60, width: '100%'},
@@ -205,13 +244,14 @@ export class MemoryTimelineGraph implements AfterViewInit, OnChanges {
         title: 'Timestamp (ms)',
         textStyle: {bold: true},
         viewWindow:
-            (this.selectedHloModule && this.selectedHloModule.startTimePs &&
-             this.selectedHloModule.endTimePs) ?
-            {
-              min: picoToMilli(this.selectedHloModule.startTimePs),
-              max: picoToMilli(this.selectedHloModule.endTimePs),
-            } :
-            {min: null, max: null},
+          this.selectedHloModule &&
+          this.selectedHloModule.startTimePs &&
+          this.selectedHloModule.endTimePs
+            ? {
+                min: picoToMilli(this.selectedHloModule.startTimePs),
+                max: picoToMilli(this.selectedHloModule.endTimePs),
+              }
+            : {min: null, max: null},
       },
       vAxes: {
         0: {
@@ -226,8 +266,9 @@ export class MemoryTimelineGraph implements AfterViewInit, OnChanges {
           textStyle: {bold: true},
         },
       },
-      series: hasFreeMemoryData ? seriesWithFreeMemory :
-                                  seriesWithoutFreeMemory,
+      series: hasFreeMemoryData
+        ? seriesWithFreeMemory
+        : seriesWithoutFreeMemory,
       // tslint:disable-next-line:no-any
       legend: {position: 'top' as any},
       tooltip: {
@@ -238,22 +279,29 @@ export class MemoryTimelineGraph implements AfterViewInit, OnChanges {
       isStacked: true,
       explorer: {
         actions: ['dragToZoom', 'rightClickToReset'],
-        maxZoomIn: .001,
+        maxZoomIn: 0.001,
         maxZoomOut: 10,
       },
     };
     this.chart.draw(
-        dataTable, options as google.visualization.AreaChartOptions);
+      dataTable,
+      options as google.visualization.AreaChartOptions,
+    );
     return dataTable;
   }
 
-  getMetadataTooltip(snapshot: MemoryProfileSnapshot|undefined) {
+  getMetadataTooltip(snapshot: MemoryProfileSnapshot | undefined) {
     if (!snapshot) return '';
     const timestampMs = picoToMilli(snapshot.timeOffsetPs);
     const stats = snapshot.aggregationStats;
     const metadata = snapshot.activityMetadata;
-    if (!stats || !metadata || !metadata.requestedBytes ||
-        !metadata.allocationBytes || !metadata.memoryActivity) {
+    if (
+      !stats ||
+      !metadata ||
+      !metadata.requestedBytes ||
+      !metadata.allocationBytes ||
+      !metadata.memoryActivity
+    ) {
       return '';
     }
     let requestedSizeGib = bytesToGiBs(metadata.requestedBytes);
@@ -262,18 +310,17 @@ export class MemoryTimelineGraph implements AfterViewInit, OnChanges {
       requestedSizeGib = -requestedSizeGib;
       allocationSizeGib = -allocationSizeGib;
     }
-    const memInUseGib =
-        bytesToGiBs(
-            Number(stats.stackReservedBytes) + Number(stats.heapAllocatedBytes))
-            .toFixed(4);
+    const memInUseGib = bytesToGiBs(
+      Number(stats.stackReservedBytes) + Number(stats.heapAllocatedBytes),
+    ).toFixed(4);
     let metadataTooltip = 'timestamp(ms): ' + timestampMs.toFixed(1);
     metadataTooltip += '\nevent: ' + metadata.memoryActivity.toLowerCase();
     if (Number(metadata.requestedBytes) > 0) {
       metadataTooltip +=
-          '\nrequested_size(GiBs): ' + requestedSizeGib.toFixed(4);
+        '\nrequested_size(GiBs): ' + requestedSizeGib.toFixed(4);
     }
     metadataTooltip +=
-        '\nallocation_size(GiBs): ' + allocationSizeGib.toFixed(4);
+      '\nallocation_size(GiBs): ' + allocationSizeGib.toFixed(4);
     if (metadata.tfOpName) {
       metadataTooltip += '\ntf_op: ' + metadata.tfOpName;
     }
@@ -295,8 +342,9 @@ export class MemoryTimelineGraph implements AfterViewInit, OnChanges {
 
   loadGoogleChart() {
     const cancelLoad = loadGoogleChartPackages(['corechart'], () => {
-      this.chart =
-          new google.visualization.AreaChart(this.chartRef.nativeElement);
+      this.chart = new google.visualization.AreaChart(
+        this.chartRef.nativeElement,
+      );
       this.drawChart();
     });
     this.destroyRef.onDestroy(cancelLoad);

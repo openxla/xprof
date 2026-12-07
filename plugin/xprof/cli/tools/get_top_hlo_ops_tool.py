@@ -261,19 +261,8 @@ def get_top_hlo_ops(
       flops_val: float | None = float(metrics.raw_flops)
       provenance = "xla_cost_model"
 
-      category_lower = category.lower()
-      name_lower = name.lower()
       expr_str = node.xla.expression if node.xla.expression else ""
-      expr_lower = expr_str.lower()
-      is_custom = (
-          "custom-call" in category_lower
-          or "custom_call" in category_lower
-          or "custom-call" in name_lower
-          or "custom_call" in name_lower
-          or "custom-call" in expr_lower
-          or "custom_call" in expr_lower
-          or "custom_call_target" in expr_lower
-      )
+      is_custom = hlo_shape_utils.is_custom_call_op(name, category, expr_str)
       if is_custom:
         derived_flops, derived_bytes, prov = (
             hlo_shape_utils.derive_custom_call_flops_and_bytes(

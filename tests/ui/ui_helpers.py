@@ -22,12 +22,14 @@ import functools
 import gzip
 import http
 import importlib
+import itertools
 import json
 import logging
 import os
 import pathlib
 import re
 import shutil
+import types
 from typing import Any
 import urllib.error
 import urllib.parse
@@ -496,6 +498,597 @@ def sort_table_column(page: sync_api.Page, column_name: str) -> None:
   header.click()
   sync_api.expect(header).to_have_class(sorted_class, timeout=5000)
   page.mouse.move(0, 0)
+
+
+_SKV_ROOT_SELECTOR = "static-kernel-viewer"
+_KERNEL_RAIL_SELECTOR = f"{_SKV_ROOT_SELECTOR} nav.kernel-rail"
+_KERNEL_TOUR_ROOT_SELECTOR = (
+    f"{_SKV_ROOT_SELECTOR} kernel-viewer-tour .tour-root"
+)
+_TOUR_ACTION_BUTTON_CLASSES: Mapping[str, str] = types.MappingProxyType({
+    "close": "close-button",
+    "next": "tour-primary",
+    "back": "back-button",
+})
+_NON_WHITESPACE_RE = re.compile(r"\S")
+_COORDINATE_PAIR_RE = re.compile(r"^\s*[+-]?[\d.]+\s*,\s*[+-]?[\d.]+\s*$")
+_SKV_TRACE_LOADED_SELECTOR = (
+    f"{_SKV_ROOT_SELECTOR} trace-viewer-container.trace-loaded"
+)
+_KERNEL_CANVAS_SELECTOR = f"{_SKV_TRACE_LOADED_SELECTOR} canvas#canvas:visible"
+_KERNEL_MINIMAP_SELECTOR = (
+    f"{_SKV_TRACE_LOADED_SELECTOR} kernel-minimap .minimap-bar"
+)
+_TIMELINE_PROBE_POINTS = tuple(
+    itertools.product((0.2, 0.35, 0.5, 0.65, 0.8), (0.35, 0.5, 0.65, 0.8))
+)
+_MINIMAP_EDGE_TOLERANCE_PX = 4.0
+
+
+def _tour_step_pattern(
+    current: int | str = r"(\d+)", total: int | str = r"(\d+)"
+) -> re.Pattern[str]:
+  """Builds a regex matching Static Kernel Viewer's `'N of M'` step text."""
+  return re.compile(rf"^\s*{current}\s+of\s+{total}\s*$")
+
+
+_TOUR_STEP_COUNT_RE = _tour_step_pattern()
+_TOUR_FIRST_STEP_RE = _tour_step_pattern(1, r"\d+")
+
+
+def _css_class_pattern(class_name: str) -> re.Pattern[str]:
+  return re.compile(rf"(?:^|\s){re.escape(class_name)}(?:\s|$)")
+
+
+def _require_non_empty_arg(value: str, helper_name: str) -> str:
+  cleaned = value.strip()
+  if not cleaned:
+    raise ValueError(f"{helper_name} requires a non-empty value.")
+  return cleaned
+
+
+def _click_and_reset_pointer(
+    page: sync_api.Page,
+    locator: sync_api.Locator,
+    *,
+    timeout_ms: int = 5000,
+    wait_visible: bool = True,
+) -> None:
+  if wait_visible:
+    sync_api.expect(locator).to_be_visible(timeout=timeout_ms)
+  locator.click()
+  page.mouse.move(0, 0)
+
+
+def _wait_for_kernel_trace_loaded(page: sync_api.Page) -> None:
+  """Waits until Static Kernel Viewer's active kernel trace finishes loading."""
+  sync_api.expect(
+      page.locator(f"{_SKV_ROOT_SELECTOR} trace-viewer-container")
+  ).to_have_class(_css_class_pattern("trace-loaded"), timeout=15000)
+
+
+def _wait_for_tour_closed(tour_root: sync_api.Locator) -> None:
+  """Waits for the guided tour root to finish closing."""
+  sync_api.expect(tour_root).not_to_have_class(
+      _css_class_pattern("open"), timeout=5000
+  )
+  sync_api.expect(tour_root).not_to_have_class(
+      _css_class_pattern("closing"), timeout=5000
+  )
+
+
+def _dismiss_open_kernel_tour(page: sync_api.Page) -> None:
+  """Waits for trace load and dismisses any open or closing guided tour."""
+  _wait_for_kernel_trace_loaded(page)
+  tour_root = page.locator(_KERNEL_TOUR_ROOT_SELECTOR)
+  root_classes = (tour_root.get_attribute("class") or "").split()
+  if "open" in root_classes and "closing" not in root_classes:
+    _click_and_reset_pointer(
+        page, tour_root.locator(".tour-card button.close-button")
+    )
+    _wait_for_tour_closed(tour_root)
+  elif "closing" in root_classes:
+    _wait_for_tour_closed(tour_root)
+
+
+def _set_kernel_rail_pinned(
+    page: sync_api.Page, *, pinned: bool
+) -> sync_api.Locator:
+  """Ensures Static Kernel Viewer's HLO Ops rail is pinned or unpinned."""
+  _dismiss_open_kernel_tour(page)
+  rail = page.locator(_KERNEL_RAIL_SELECTOR)
+  pin_button = rail.locator("button.pin-button")
+  sync_api.expect(rail).to_be_visible(timeout=15000)
+  is_pinned = "pinned" in (rail.get_attribute("class") or "").split()
+  if is_pinned != pinned:
+    _click_and_reset_pointer(page, pin_button)
+  sync_api.expect(pin_button).to_have_attribute(
+      "aria-pressed", str(pinned).lower(), timeout=5000
+  )
+  if pinned:
+    sync_api.expect(rail).to_have_class(
+        _css_class_pattern("pinned"), timeout=5000
+    )
+    sync_api.expect(rail).to_have_class(
+        _css_class_pattern("expanded"), timeout=5000
+    )
+  else:
+    sync_api.expect(rail).not_to_have_class(
+        _css_class_pattern("pinned"), timeout=5000
+    )
+  return rail
+
+
+def _ensure_kernel_rail_expanded(page: sync_api.Page) -> sync_api.Locator:
+  """Ensures Static Kernel Viewer's HLO Ops rail is visible and pinned open."""
+  return _set_kernel_rail_pinned(page, pinned=True)
+
+
+def _toggle_kernel_rail_disclosure(
+    page: sync_api.Page, rail: sync_api.Locator, target: str
+) -> None:
+  """Toggles the rail filters panel or a named group section."""
+  is_filters = target.lower() == "filters"
+  if is_filters:
+    toggle_button = rail.locator("button.filter-button")
+  else:
+    toggle_button = (
+        rail.locator("button.group-header:visible")
+        .filter(has=page.locator(".group-name").filter(has_text=target))
+        .first
+    )
+  sync_api.expect(toggle_button).to_be_visible(timeout=10000)
+  was_expanded = toggle_button.get_attribute("aria-expanded") == "true"
+  _click_and_reset_pointer(page, toggle_button, wait_visible=False)
+  expected_expanded = str(not was_expanded).lower()
+  sync_api.expect(toggle_button).to_have_attribute(
+      "aria-expanded", expected_expanded, timeout=5000
+  )
+  if is_filters:
+    filter_panel = rail.locator("#skv-filter-panel")
+    if was_expanded:
+      sync_api.expect(filter_panel).to_have_count(0, timeout=5000)
+    else:
+      sync_api.expect(filter_panel).to_be_visible(timeout=5000)
+  elif was_expanded:
+    sync_api.expect(toggle_button).to_have_class(
+        _css_class_pattern("collapsed"), timeout=5000
+    )
+  else:
+    sync_api.expect(toggle_button).not_to_have_class(
+        _css_class_pattern("collapsed"), timeout=5000
+    )
+
+
+def toggle_kernel_rail(page: sync_api.Page, target: str) -> None:
+  """Toggles Static Kernel Viewer's rail pin, filters panel, or group section.
+
+  Args:
+    page: Page showing Static Kernel Viewer.
+    target: One of `'pin'`, `'unpin'`, `'filters'`, or a rail group header
+      label such as `'Compute'`.
+
+  Raises:
+    ValueError: If `target` is blank.
+  """
+  cleaned = _require_non_empty_arg(target, "toggle_kernel_rail")
+  lowered = cleaned.lower()
+  if lowered in ("pin", "unpin"):
+    _set_kernel_rail_pinned(page, pinned=lowered == "pin")
+    return
+  rail = _ensure_kernel_rail_expanded(page)
+  _toggle_kernel_rail_disclosure(page, rail, cleaned)
+
+
+def select_kernel_rail_item(page: sync_api.Page, kernel_name: str) -> None:
+  """Selects an HLO op row in Static Kernel Viewer's rail and checks its tab.
+
+  Args:
+    page: Page showing Static Kernel Viewer.
+    kernel_name: Substring matching the target kernel row and active tab name.
+
+  Raises:
+    ValueError: If `kernel_name` is blank.
+  """
+  cleaned = _require_non_empty_arg(kernel_name, "select_kernel_rail_item")
+  rail = _ensure_kernel_rail_expanded(page)
+  kernel_row = (
+      rail.locator("button.kernel-row:visible")
+      .filter(has=page.locator(".kernel-name").filter(has_text=cleaned))
+      .first
+  )
+  _click_and_reset_pointer(page, kernel_row, timeout_ms=10000)
+  sync_api.expect(kernel_row).to_have_attribute(
+      "aria-current", "true", timeout=10000
+  )
+  active_tab_name = page.locator(
+      f"{_SKV_ROOT_SELECTOR} .kernel-tab.active .tab-name"
+  )
+  sync_api.expect(active_tab_name).to_contain_text(cleaned, timeout=15000)
+  _wait_for_kernel_trace_loaded(page)
+
+
+def _parse_tour_step_count(step_text: str) -> tuple[int, int] | None:
+  """Parses `'N of M'` tour step counter text into `(current, total)`.
+
+  Args:
+    step_text: Raw step counter text from the tour card.
+
+  Returns:
+    A `(current, total)` tuple of integers, or `None` if `step_text` does not
+    match the `'N of M'` format.
+  """
+  match = _TOUR_STEP_COUNT_RE.match(step_text)
+  if match is None:
+    return None
+  return int(match.group(1)), int(match.group(2))
+
+
+def _start_kernel_viewer_tour(
+    page: sync_api.Page,
+    tour_root: sync_api.Locator,
+    tour_card: sync_api.Locator,
+    step_count: sync_api.Locator,
+) -> None:
+  """Opens or restarts the guided tour and waits for step 1."""
+  tour_button = page.locator(f"{_SKV_ROOT_SELECTOR} button.tour-button")
+  root_classes = (tour_root.get_attribute("class") or "").split()
+  should_click = "open" not in root_classes or "closing" in root_classes
+  if "closing" in root_classes:
+    _wait_for_tour_closed(tour_root)
+  elif "open" in root_classes:
+    if not _TOUR_FIRST_STEP_RE.match(step_count.inner_text().strip()):
+      _click_and_reset_pointer(page, tour_card.locator("button.close-button"))
+      _wait_for_tour_closed(tour_root)
+      should_click = True
+  if should_click:
+    _click_and_reset_pointer(page, tour_button, timeout_ms=15000)
+  sync_api.expect(tour_root).to_have_class(
+      _css_class_pattern("open"), timeout=10000
+  )
+  sync_api.expect(tour_root).not_to_have_class(
+      _css_class_pattern("closing"), timeout=10000
+  )
+  sync_api.expect(tour_card).to_be_visible(timeout=10000)
+  sync_api.expect(step_count).to_have_text(_TOUR_FIRST_STEP_RE, timeout=5000)
+
+
+def control_kernel_viewer_tour(page: sync_api.Page, action: str) -> None:
+  """Launches, steps through, or closes the Static Kernel Viewer guided tour.
+
+  Args:
+    page: Page showing Static Kernel Viewer.
+    action: One of `'start'`, `'next'`, `'back'`, or `'close'`.
+
+  Raises:
+    ValueError: If `action` is unsupported or `'back'` is requested at step 1.
+  """
+  cleaned = action.strip().lower()
+  if cleaned != "start" and cleaned not in _TOUR_ACTION_BUTTON_CLASSES:
+    raise ValueError(f"Unsupported tour action {action!r}.")
+
+  _wait_for_kernel_trace_loaded(page)
+  tour_root = page.locator(_KERNEL_TOUR_ROOT_SELECTOR)
+  tour_card = tour_root.locator(".tour-card")
+  step_count = tour_card.locator(".step-count")
+
+  if cleaned == "start":
+    _start_kernel_viewer_tour(page, tour_root, tour_card, step_count)
+    return
+
+  sync_api.expect(tour_root).to_have_class(
+      _css_class_pattern("open"), timeout=10000
+  )
+  sync_api.expect(tour_card).to_be_visible(timeout=10000)
+  step_before = "" if cleaned == "close" else step_count.inner_text().strip()
+  step_info = _parse_tour_step_count(step_before) if step_before else None
+  if cleaned == "back" and step_info is not None and step_info[0] <= 1:
+    raise ValueError("Cannot step back from the first tour step.")
+
+  button_class = _TOUR_ACTION_BUTTON_CLASSES[cleaned]
+  _click_and_reset_pointer(page, tour_card.locator(f"button.{button_class}"))
+
+  is_final_step = (
+      cleaned == "next"
+      and step_info is not None
+      and step_info[0] >= step_info[1]
+  )
+  if cleaned == "close" or is_final_step:
+    _wait_for_tour_closed(tour_root)
+    return
+
+  if step_info is not None:
+    current_step, total_steps = step_info
+    next_step = current_step + 1 if cleaned == "next" else current_step - 1
+    sync_api.expect(step_count).to_have_text(
+        _tour_step_pattern(next_step, total_steps), timeout=5000
+    )
+    return
+  sync_api.expect(step_count).not_to_have_text(step_before, timeout=5000)
+
+
+def _require_bounding_box(
+    locator: sync_api.Locator, label: str
+) -> Mapping[str, float]:
+  """Returns a positive-area bounding box for `locator` or raises."""
+  bbox = _read_bounding_box(locator)
+  if bbox is None or bbox["width"] <= 0 or bbox["height"] <= 0:
+    raise AssertionError(f"{label} bounding box unavailable/collapsed: {bbox}")
+  return bbox
+
+
+def _parse_float_pair(
+    spec: str, separator: str, *, unit_interval: bool = False
+) -> tuple[float, float]:
+  """Parses `'first<separator>second'` into floats, checking `(0, 1)` bounds."""
+  parts = spec.split(separator)
+  if len(parts) != 2:
+    raise ValueError(f"Expected 'a{separator}b', got {spec!r}")
+  try:
+    first = float(parts[0].strip())
+    second = float(parts[1].strip())
+  except ValueError as err:
+    raise ValueError(f"Invalid numbers in {spec!r}") from err
+  if unit_interval and not (0.0 < first < 1.0 and 0.0 < second < 1.0):
+    raise ValueError(f"Coordinates must satisfy 0 < x, y < 1: {spec!r}")
+  return first, second
+
+
+def _point_in_box(
+    bbox: Mapping[str, float], x_fraction: float, y_fraction: float
+) -> tuple[float, float]:
+  return (
+      bbox["x"] + bbox["width"] * x_fraction,
+      bbox["y"] + bbox["height"] * y_fraction,
+  )
+
+
+def _wait_two_animation_frames(page: sync_api.Page) -> None:
+  """Waits two browser animation frames so WASM input redraws settle."""
+  page.evaluate(
+      "() => new Promise((resolve) =>"
+      " requestAnimationFrame(() => requestAnimationFrame(resolve)))"
+  )
+
+
+def _probe_hovered_event_name(page: sync_api.Page) -> str | None:
+  """Waits two animation frames and reads the visible tooltip event name.
+
+  Args:
+    page: Page showing Static Kernel Viewer.
+
+  Returns:
+    The trimmed tooltip event name string, or `None` if no visible tooltip with
+    a non-empty `.name` element is rendered.
+  """
+  return page.evaluate(
+      """(selector) => new Promise((resolve) => {
+        requestAnimationFrame(() => requestAnimationFrame(() => {
+          const host = document.querySelector(selector);
+          if (!host || !host.classList.contains('visible')) {
+            resolve(null);
+            return;
+          }
+          const nameEl = host.querySelector('.tooltip-card .name');
+          const text = nameEl ? (nameEl.textContent || '').trim() : '';
+          resolve(text || null);
+        }));
+      })""",
+      f"{_SKV_ROOT_SELECTOR} kernel-event-tooltip",
+  )
+
+
+def brush_kernel_minimap(page: sync_api.Page, range_spec: str) -> None:
+  """Zooms Static Kernel Viewer's minimap lens or resets zoom to full range.
+
+  Args:
+    page: Page showing Static Kernel Viewer.
+    range_spec: Either `'reset'` / `'fit'` or a normalized `'start:end'` range
+      satisfying `0.0 <= start < end <= 1.0` and `end - start < 0.98`.
+
+  Raises:
+    ValueError: If `range_spec` is blank or specifies an invalid range.
+    AssertionError: If the minimap track, lens, or handle box is collapsed or
+      the brushed lens edges do not settle near the requested range.
+  """
+  cleaned = _require_non_empty_arg(range_spec, "brush_kernel_minimap")
+  target_range: tuple[float, float] | None = None
+  if cleaned.lower() not in ("reset", "fit"):
+    start_fraction, end_fraction = _parse_float_pair(cleaned, ":")
+    if not (
+        0.0 <= start_fraction < end_fraction <= 1.0
+        and end_fraction - start_fraction < 0.98
+    ):
+      raise ValueError(f"Invalid minimap range: {cleaned!r}")
+    target_range = (start_fraction, end_fraction)
+  _dismiss_open_kernel_tour(page)
+  minimap = page.locator(_KERNEL_MINIMAP_SELECTOR)
+  sync_api.expect(minimap).to_be_visible(timeout=15000)
+  lens = minimap.locator(".minimap-lens")
+  fit_button = minimap.locator("button.fit-button")
+  if target_range is None:
+    _click_and_reset_pointer(page, fit_button)
+    sync_api.expect(fit_button).to_have_count(0, timeout=5000)
+    sync_api.expect(lens).to_have_class(
+        _css_class_pattern("at-start"), timeout=5000
+    )
+    sync_api.expect(lens).to_have_class(
+        _css_class_pattern("at-end"), timeout=5000
+    )
+    return
+
+  start_fraction, end_fraction = target_range
+
+  track_box = _require_bounding_box(
+      minimap.locator(".minimap-track"), "minimap track"
+  )
+  lens_box = _require_bounding_box(lens, "minimap lens")
+  left_handle = lens.locator(".lens-handle.left-handle")
+  right_handle = lens.locator(".lens-handle.right-handle")
+  lens_left_x = lens_box["x"]
+  lens_right_x = lens_box["x"] + lens_box["width"]
+  target_left_x = track_box["x"] + track_box["width"] * start_fraction
+  target_right_x = track_box["x"] + track_box["width"] * end_fraction
+  drag_plan = [
+      (left_handle, target_left_x - lens_left_x, "left"),
+      (right_handle, target_right_x - lens_right_x, "right"),
+  ]
+  if target_right_x > lens_right_x:
+    drag_plan.reverse()
+  for handle, delta_x, side in drag_plan:
+    handle_box = _require_bounding_box(handle, f"minimap {side} handle")
+    start_x = handle_box["x"] + handle_box["width"] * 0.5
+    center_y = handle_box["y"] + handle_box["height"] * 0.5
+    page.mouse.move(start_x, center_y)
+    page.mouse.down()
+    page.mouse.move(start_x + delta_x, center_y)
+    page.mouse.up()
+  page.mouse.move(0, 0)
+  sync_api.expect(fit_button).to_be_visible(timeout=5000)
+  sync_api.expect(minimap.locator(".visible-bundles")).to_contain_text(
+      _NON_WHITESPACE_RE, timeout=5000
+  )
+  _wait_two_animation_frames(page)
+  updated_lens_box = _require_bounding_box(lens, "minimap lens")
+  actual_left_x = updated_lens_box["x"]
+  actual_right_x = updated_lens_box["x"] + updated_lens_box["width"]
+  if (
+      abs(actual_left_x - target_left_x) > _MINIMAP_EDGE_TOLERANCE_PX
+      or abs(actual_right_x - target_right_x) > _MINIMAP_EDGE_TOLERANCE_PX
+  ):
+    raise AssertionError(
+        f"Minimap lens edges [{actual_left_x:.1f}, {actual_right_x:.1f}]"
+        f" did not settle within {_MINIMAP_EDGE_TOLERANCE_PX:.1f}px of"
+        f" target [{target_left_x:.1f}, {target_right_x:.1f}] for range"
+        f" {cleaned!r}."
+    )
+
+
+def hover_kernel_event(page: sync_api.Page, target: str) -> None:
+  """Hovers a timeline event or rail row so its tooltip/card stays visible.
+
+  Args:
+    page: Page showing Static Kernel Viewer.
+    target: One of `'rail:<kernel>'`, normalized canvas coordinates `'x,y'`,
+      `'auto'` / `'any'` to probe the timeline canvas, or an event name
+      substring to probe for.
+
+  Raises:
+    ValueError: If `target` is blank or contains out-of-range coordinates.
+    AssertionError: If the timeline canvas bounding box is collapsed.
+  """
+  cleaned = _require_non_empty_arg(target, "hover_kernel_event")
+  if cleaned.lower().startswith("rail:"):
+    kernel_name = _require_non_empty_arg(
+        cleaned[5:], "hover_kernel_event rail target"
+    )
+    rail = _ensure_kernel_rail_expanded(page)
+    kernel_row = (
+        rail.locator("button.kernel-row:visible")
+        .filter(has=page.locator(".kernel-name").filter(has_text=kernel_name))
+        .first
+    )
+    sync_api.expect(kernel_row).to_be_visible(timeout=10000)
+    kernel_row.hover()
+    rail_card = page.locator(f"{_SKV_ROOT_SELECTOR} .kernel-card.from-rail")
+    sync_api.expect(rail_card).to_be_visible(timeout=5000)
+    sync_api.expect(rail_card.locator(".card-kernel")).to_contain_text(
+        kernel_name, timeout=5000
+    )
+    return
+
+  coords = (
+      _parse_float_pair(cleaned, ",", unit_interval=True)
+      if _COORDINATE_PAIR_RE.match(cleaned)
+      else None
+  )
+  _dismiss_open_kernel_tour(page)
+  canvas_box = _require_bounding_box(
+      page.locator(_KERNEL_CANVAS_SELECTOR).first, "kernel canvas"
+  )
+  tooltip = page.locator(f"{_SKV_ROOT_SELECTOR} kernel-event-tooltip")
+  tooltip_card = tooltip.locator(".tooltip-card")
+  event_name = tooltip_card.locator(".name")
+  if coords is not None:
+    page.mouse.move(*_point_in_box(canvas_box, *coords))
+    _wait_two_animation_frames(page)
+    expected_name: str | re.Pattern[str] = _NON_WHITESPACE_RE
+  else:
+    match_any = cleaned.lower() in ("auto", "any")
+    for y_fraction, x_fraction in _TIMELINE_PROBE_POINTS:
+      page.mouse.move(*_point_in_box(canvas_box, x_fraction, y_fraction))
+      hovered_name = _probe_hovered_event_name(page)
+      if hovered_name and (
+          match_any or cleaned.lower() in hovered_name.lower()
+      ):
+        break
+    expected_name = (
+        _NON_WHITESPACE_RE
+        if match_any
+        else re.compile(re.escape(cleaned), re.IGNORECASE)
+    )
+  sync_api.expect(tooltip).to_have_class(
+      _css_class_pattern("visible"), timeout=10000
+  )
+  sync_api.expect(tooltip_card).to_be_visible(timeout=10000)
+  sync_api.expect(event_name).to_contain_text(expected_name, timeout=5000)
+
+
+def select_kernel_event(page: sync_api.Page, target: str) -> None:
+  """Selects a kernel event into the selection panel, or closes the panel.
+
+  Args:
+    page: Page showing Static Kernel Viewer.
+    target: One of `'close'`, `'canvas:x,y'`, `'first'`, or a region name
+      substring (matched against both the minimap region marker `aria-label`
+      and the selection panel `.event-name`).
+
+  Raises:
+    ValueError: If `target` is blank or contains invalid canvas coordinates.
+    AssertionError: If the timeline canvas bounding box is collapsed.
+  """
+  cleaned = _require_non_empty_arg(target, "select_kernel_event")
+  panel = page.locator(
+      f"{_SKV_ROOT_SELECTOR} kernel-selection-panel .selection-panel"
+  )
+  lowered = cleaned.lower()
+  if lowered == "close":
+    sync_api.expect(panel).to_be_visible(timeout=10000)
+    _click_and_reset_pointer(page, panel.locator("button.close-btn"))
+    sync_api.expect(panel).to_have_count(0, timeout=5000)
+    return
+
+  if lowered.startswith("canvas:"):
+    coords = _parse_float_pair(cleaned[7:], ",", unit_interval=True)
+    _dismiss_open_kernel_tour(page)
+    canvas_box = _require_bounding_box(
+        page.locator(_KERNEL_CANVAS_SELECTOR).first, "kernel canvas"
+    )
+    page.mouse.click(*_point_in_box(canvas_box, *coords))
+    _wait_two_animation_frames(page)
+    expected_name: str | re.Pattern[str] = _NON_WHITESPACE_RE
+  else:
+    _dismiss_open_kernel_tour(page)
+    minimap = page.locator(_KERNEL_MINIMAP_SELECTOR)
+    sync_api.expect(minimap).to_be_visible(timeout=15000)
+    if lowered == "first":
+      marker_selector = "button.region-marker:visible"
+      expected_name = _NON_WHITESPACE_RE
+    else:
+      escaped_label = cleaned.replace("\\", "\\\\").replace('"', '\\"')
+      marker_selector = (
+          f'button.region-marker[aria-label*="{escaped_label}"]:visible'
+      )
+      expected_name = cleaned
+    marker = minimap.locator(marker_selector).first
+    sync_api.expect(marker).to_be_visible(timeout=10000)
+    # Dispatch DOM click because .minimap-lens (z-index 4) overlays markers (2).
+    marker.dispatch_event("click")
+  page.mouse.move(0, 0)
+  sync_api.expect(panel).to_be_visible(timeout=10000)
+  sync_api.expect(panel.locator(".event-name")).to_contain_text(
+      expected_name, timeout=5000
+  )
 
 
 _XPLANE_FILE_DESCRIPTOR_TEXTPROTO = """
@@ -1267,9 +1860,44 @@ hlo_module {
 }
 """
 
+_KERNEL_VIEWER_XSPACE_TEXTPROTO = """
+planes {
+  id: 1 name: "/host:CPU"
+  lines {
+    id: 1 name: "MainThread" timestamp_ns: 1000
+    events { metadata_id: 1 offset_ps: 0 duration_ps: 2000000 }
+  }
+  event_metadata { key: 1 value { id: 1 name: "TrainStep" } }
+}
+planes {
+  id: 2 name: "/device:TPU:0"
+  lines {
+    id: 1 name: "XLA Modules" timestamp_ns: 1000
+    events { metadata_id: 1 offset_ps: 1000 duration_ps: 1000000 }
+    events { metadata_id: 2 offset_ps: 1100000 duration_ps: 600000 }
+  }
+  lines {
+    id: 2 name: "XLA Ops" timestamp_ns: 1000
+    events { metadata_id: 3 offset_ps: 2000 duration_ps: 600000 }
+    events { metadata_id: 4 offset_ps: 650000 duration_ps: 300000 }
+    events { metadata_id: 5 offset_ps: 1150000 duration_ps: 500000 }
+  }
+  event_metadata { key: 1 value { id: 1 name: "jit_train_step(101)" } }
+  event_metadata { key: 2 value { id: 2 name: "jit_eval_step(102)" } }
+  event_metadata { key: 3 value { id: 3 name: "flash_attention_fwd" } }
+  event_metadata { key: 4 value { id: 4 name: "layernorm_fusion.1" } }
+  event_metadata { key: 5 value { id: 5 name: "ragged_dot_kernel" } }
+  stat_metadata { key: 1 value { id: 1 name: "device_id" } }
+  stat_metadata { key: 2 value { id: 2 name: "device_type_string" } }
+  stats { metadata_id: 1 int64_value: 0 }
+  stats { metadata_id: 2 str_value: "TPU v6 Lite" }
+}
+"""
+
 SYNTHESIZED_RUNS: frozenset[str] = frozenset({
     "empty-memory",
     "gpu-training",
+    "kernel-viewer",
     "megascale-1host",
     "megascale-2host",
     "multi-host",
@@ -1546,6 +2174,20 @@ def write_megascale_trace(
   path.write_bytes(mega_space.SerializeToString())
 
 
+def write_kernel_viewer_trace(path: pathlib.Path) -> None:
+  """Writes a compact TPU `.xplane.pb` trace for Kernel Viewer fixtures.
+
+  Args:
+    path: Destination `.xplane.pb` file path.
+  """
+  xspace_cls, text_format = _build_xspace_parser()
+  kernel_space = text_format.Parse(
+      _KERNEL_VIEWER_XSPACE_TEXTPROTO, xspace_cls()
+  )
+  path.parent.mkdir(parents=True, exist_ok=True)
+  path.write_bytes(kernel_space.SerializeToString())
+
+
 def stage_synthesized_runs(
     staged_dir: pathlib.Path, repo_root: pathlib.Path | None = None
 ) -> None:
@@ -1628,6 +2270,10 @@ def stage_synthesized_runs(
   if not (staged_dir / "empty-memory").exists():
     write_empty_memory_trace(
         staged_dir / "empty-memory" / "empty-mem-0.xplane.pb"
+    )
+  if not (staged_dir / "kernel-viewer").exists():
+    write_kernel_viewer_trace(
+        staged_dir / "kernel-viewer" / "kernel-node-0.xplane.pb"
     )
 
 

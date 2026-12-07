@@ -98,6 +98,13 @@ def _find_repo_root() -> pathlib.Path | None:
   return None
 
 
+def _clear_server_caches(run_dir: pathlib.Path) -> None:
+  """Removes derived XProf server cache files while keeping `*.xplane.pb`."""
+  for child in run_dir.iterdir():
+    if child.is_file() and not child.name.endswith(".xplane.pb"):
+      child.unlink()
+
+
 class _PluginFlags(dict[str, object]):
   """Flags container supporting both dict and attribute access.
 
@@ -330,6 +337,27 @@ class ServerAndPackagingContractTest(unittest.TestCase):
       with urllib.request.urlopen(req, timeout=5.0) as resp:
         self.assertEqual(resp.status, 200, f"Unexpected status for {route}")
 
+  def _fetch_profile_json(self, endpoint: str, **params: str) -> Any:
+    """Fetches JSON from a profile endpoint and asserts HTTP 200."""
+    self.assertIsNotNone(
+        self.server_url,
+        f"XProf server URL must be available for testing: {self._setup_error}",
+    )
+    assert self.server_url is not None
+    url = (
+        f"{self.server_url.rstrip('/')}/data/plugin/profile/{endpoint}"
+        f"?{urllib.parse.urlencode(params)}"
+    )
+    with urllib.request.urlopen(url, timeout=10.0) as resp:
+      self.assertEqual(resp.status, 200)
+      raw = resp.read()
+      if (
+          raw.startswith(b"\x1f\x8b")
+          or resp.headers.get("Content-Encoding") == "gzip"
+      ):
+        raw = gzip.decompress(raw)
+    return json.loads(raw.decode("utf-8"))
+
   def test_flat_logdir_readiness_and_megascale_conversion(self) -> None:
     """Tests flat-logdir readiness polling and self-contained MegaScale data."""
     self.assertIsNotNone(
@@ -356,26 +384,13 @@ class ServerAndPackagingContractTest(unittest.TestCase):
       self.assertEqual(list(mega_dir.glob("*.dcn_collective_stats.pb")), [])
       self.assertFalse((mega_dir / "cache_version.txt").exists())
 
-      def fetch_json(endpoint: str, **params: str) -> Any:
-        query = urllib.parse.urlencode(params)
-        base = self.server_url.rstrip("/")
-        url = f"{base}/data/plugin/profile/{endpoint}?{query}"
-        with urllib.request.urlopen(url, timeout=10.0) as resp:
-          raw = resp.read()
-          if (
-              raw.startswith(b"\x1f\x8b")
-              or resp.headers.get("Content-Encoding") == "gzip"
-          ):
-            raw = gzip.decompress(raw)
-        return json.loads(raw.decode("utf-8"))
-
-      tools = fetch_json(
+      tools = self._fetch_profile_json(
           "run_tools", run="megascale-2host", session_path=str(mega_dir)
       )
       self.assertIn("megascale_stats", tools)
 
       for host in ("ALL_HOSTS", "mega-node-0"):
-        payload = fetch_json(
+        payload = self._fetch_profile_json(
             "data",
             run="megascale-2host",
             tag="megascale_stats",
@@ -384,7 +399,7 @@ class ServerAndPackagingContractTest(unittest.TestCase):
         )
         self.assertIn("all_reduce_dcn_0", json.dumps(payload))
 
-      mem_all_hosts = fetch_json(
+      mem_all_hosts = self._fetch_profile_json(
           "data",
           run="megascale-2host",
           tag="memory_profile",
@@ -392,7 +407,7 @@ class ServerAndPackagingContractTest(unittest.TestCase):
           session_path=str(mega_dir),
       )
       self.assertIsInstance(mem_all_hosts, dict)
-      mem_no_host = fetch_json(
+      mem_no_host = self._fetch_profile_json(
           "data",
           run="megascale-2host",
           tag="memory_profile",
@@ -401,7 +416,7 @@ class ServerAndPackagingContractTest(unittest.TestCase):
       self.assertIsInstance(mem_no_host, dict)
 
       for ov_host in ("stale-host", "mega-node-0"):
-        ov_payload = fetch_json(
+        ov_payload = self._fetch_profile_json(
             "data",
             run="megascale-2host",
             tag="overview_page",
@@ -423,10 +438,8 @@ class ServerAndPackagingContractTest(unittest.TestCase):
       # rather than writing 1-host OpStats into ALL_HOSTS.op_stats_v2.pb.
       for op_profile_params in ({"host": "ALL_HOSTS"}, {}):
         with self.subTest(op_profile_params=op_profile_params):
-          for child in mega_dir.iterdir():
-            if child.is_file() and not child.name.endswith(".xplane.pb"):
-              child.unlink()
-          op_payload = fetch_json(
+          _clear_server_caches(mega_dir)
+          op_payload = self._fetch_profile_json(
               "data",
               run="megascale-2host",
               tag="op_profile",
@@ -435,7 +448,7 @@ class ServerAndPackagingContractTest(unittest.TestCase):
           )
           self.assertIsInstance(op_payload, dict)
           self.assertTrue((mega_dir / "ALL_HOSTS.op_stats_v2.pb").is_file())
-          ov_after_op = fetch_json(
+          ov_after_op = self._fetch_profile_json(
               "data",
               run="megascale-2host",
               tag="overview_page",
@@ -458,10 +471,8 @@ class ServerAndPackagingContractTest(unittest.TestCase):
 
       # Simulate SxS cache clearing (deleting everything except *.xplane.pb)
       # and verify cold recomputation still yields non-empty DcnSlackSummary.
-      for child in mega_dir.iterdir():
-        if child.is_file() and not child.name.endswith(".xplane.pb"):
-          child.unlink()
-      recomputed = fetch_json(
+      _clear_server_caches(mega_dir)
+      recomputed = self._fetch_profile_json(
           "data",
           run="megascale-2host",
           tag="megascale_stats",
@@ -477,13 +488,13 @@ class ServerAndPackagingContractTest(unittest.TestCase):
       ui_helpers.write_megascale_trace(
           tpu_only_mega_dir / "mega-node-0.xplane.pb", tpu_only_base
       )
-      tpu_base_tools = fetch_json(
+      tpu_base_tools = self._fetch_profile_json(
           "run_tools",
           run="megascale-tpu-base",
           session_path=str(tpu_only_mega_dir),
       )
       self.assertIn("megascale_stats", tpu_base_tools)
-      tpu_base_data = fetch_json(
+      tpu_base_data = self._fetch_profile_json(
           "data",
           run="megascale-tpu-base",
           tag="megascale_stats",
@@ -493,7 +504,7 @@ class ServerAndPackagingContractTest(unittest.TestCase):
       self.assertIn("all_reduce_dcn_0", json.dumps(tpu_base_data))
 
       serving_dir = flat_logdir / "tpu-serving"
-      serving_data = fetch_json(
+      serving_data = self._fetch_profile_json(
           "data",
           run="tpu-serving",
           tag="inference_profile",
@@ -506,6 +517,47 @@ class ServerAndPackagingContractTest(unittest.TestCase):
       self.assertEqual(
           invariants.check_poison_tokens(json.dumps(serving_data)), []
       )
+
+  def test_kernel_viewer_fixture_serves_http_200_list_and_trace(self) -> None:
+    """Verifies WSGI server serves HTTP 200 responses for kernel-viewer runs."""
+    self.assertIsNotNone(
+        self.server_url,
+        f"XProf server URL must be available for testing: {self._setup_error}",
+    )
+    with tempfile.TemporaryDirectory() as tmp:
+      flat_logdir = pathlib.Path(tmp) / "kernel_runs"
+      flat_logdir.mkdir()
+      ui_helpers.stage_synthesized_runs(flat_logdir)
+      self.assertTrue(
+          ui_helpers.is_server_ready(
+              self.server_url, {"kernel-viewer"}, str(flat_logdir)
+          )
+      )
+      kernel_dir = flat_logdir / "kernel-viewer"
+
+      tools = self._fetch_profile_json(
+          "run_tools", run="kernel-viewer", session_path=str(kernel_dir)
+      )
+      overview_payload = self._fetch_profile_json(
+          "data",
+          run="kernel-viewer",
+          tag="overview_page",
+          host="kernel-node-0",
+          session_path=str(kernel_dir),
+      )
+      self.assertIsInstance(overview_payload, list)
+
+      kernel_trace = kernel_dir / "kernel-node-0.xplane.pb"
+      # pylint: disable=protected-access
+      xspace_cls, _ = ui_helpers._build_xspace_parser()
+      # pylint: enable=protected-access
+      has_metadata_plane = any(
+          plane.name == "/host:metadata"
+          for plane in xspace_cls.FromString(kernel_trace.read_bytes()).planes
+      )
+
+      if not has_metadata_plane:
+        self.assertNotIn("kernel_viewer", tools)
 
   def test_no_server_cache_files_checked_into_demo_traces(self) -> None:
     """Verifies no server cache artifact is checked into the demo corpus.
@@ -1034,6 +1086,7 @@ class InvariantsTest(unittest.TestCase):
           "megascale-1host",
           "megascale-2host",
           "empty-memory",
+          "kernel-viewer",
       )
       for run_name in expected_runs:
         traces = sorted((staged / run_name).glob("*.xplane.pb"))
@@ -1082,6 +1135,24 @@ class InvariantsTest(unittest.TestCase):
       self.assertTrue((empty_staged / "gpu-training").is_dir())
       self.assertFalse((empty_staged / "multi-host").exists())
 
+  def test_write_kernel_viewer_trace_creates_compact_fixture(self) -> None:
+    """Verifies write_kernel_viewer_trace writes a compact TPU XSpace trace."""
+    xspace_cls, _ = ui_helpers._build_xspace_parser()
+    with tempfile.TemporaryDirectory() as tmp:
+      kernel_trace = pathlib.Path(tmp) / "kernel-viewer" / "node-0.xplane.pb"
+      ui_helpers.write_kernel_viewer_trace(kernel_trace)
+      # Calling again when the parent directory already exists must succeed.
+      ui_helpers.write_kernel_viewer_trace(kernel_trace)
+      raw_bytes = kernel_trace.read_bytes()
+      self.assertGreater(len(raw_bytes), 0)
+      self.assertLess(len(raw_bytes), 32 * 1024)
+
+      kernel_space = xspace_cls.FromString(raw_bytes)
+      kernel_planes = {plane.name: plane for plane in kernel_space.planes}
+      self.assertTrue(
+          {"/host:CPU", "/device:TPU:0"}.issubset(kernel_planes)
+      )
+
 
 _LogEntry = tuple[str, Any, tuple[Any, ...], dict[str, Any]]
 
@@ -1115,7 +1186,7 @@ class _LoggingLocator:
     self.log.append(("filter", matches, (self,), kwargs))
     return matches
 
-  def get_attribute(self, name: str) -> str:
+  def get_attribute(self, name: str) -> str | None:
     del name
     return "mat-drawer-opened"
 
@@ -1141,6 +1212,66 @@ class _LoggingPage:
     return _LoggingLocator(self.log, selector)
 
   frame_locator = locator
+
+
+class _KernelLocator(_LoggingLocator):
+  """Locator double with configurable attributes, boxes, and text."""
+
+  def __init__(
+      self,
+      log: list[_LogEntry],
+      selector: str,
+      page: "_KernelPage",
+  ):
+    super().__init__(log, selector)
+    self._page = page
+
+  def locator(self, selector: str) -> "_KernelLocator":
+    return _KernelLocator(self.log, f"{self.selector} {selector}", self._page)
+
+  def filter(self, **kwargs: Any) -> "_KernelLocator":
+    matches = _KernelLocator(self.log, self.selector, self._page)
+    self.log.append(("filter", matches, (self,), kwargs))
+    return matches
+
+  def get_attribute(self, name: str) -> str | None:
+    return self._page.lookup("attrs", (self.selector, name), None)
+
+  def bounding_box(self) -> dict[str, float] | None:
+    return self._page.lookup("bboxes", self.selector, None)
+
+  def inner_text(self) -> str:
+    return self._page.lookup("texts", self.selector, "")
+
+  def hover(self) -> None:
+    self.log.append(("hover", self, (), {}))
+
+  def dispatch_event(self, event_type: str) -> None:
+    self.log.append(("dispatch_event", self, (event_type,), {}))
+
+
+class _KernelPage(_LoggingPage):
+  """Page double backed by per-selector lookup tables for kernel viewer."""
+
+  def __init__(self, log: list[_LogEntry], **tables: dict[Any, Any]):
+    super().__init__(log)
+    self._tables = tables
+    self.mouse.down.side_effect = lambda: log.append(("down", None, (), {}))
+    self.mouse.up.side_effect = lambda: log.append(("up", None, (), {}))
+    self.mouse.click.side_effect = lambda *xy: log.append(
+        ("mclick", None, xy, {})
+    )
+
+  def locator(self, selector: str) -> _KernelLocator:
+    return _KernelLocator(self.log, selector, self)
+
+  def evaluate(self, expression: str, arg: Any = None) -> Any:
+    self.log.append(("evaluate", None, (expression, arg), {}))
+    return self.lookup("evals", arg, None)
+
+  def lookup(self, table: str, key: Any, default: Any) -> Any:
+    value = self._tables.get(table, {}).get(key, default)
+    return value() if callable(value) else value
 
 
 class UiHelpersTest(unittest.TestCase):
@@ -1421,6 +1552,736 @@ class UiHelpersTest(unittest.TestCase):
         "/explicit/ui_artifacts",
     )
 
+  def _run_kernel_helper(
+      self, helper: Callable[..., None], target: str, **tables: Any
+  ) -> list[str]:
+    self.log.clear()
+    helper(_KernelPage(self.log, **tables), target)
+    return [entry[1].selector for entry in self._calls("click")]
+
+  def _assert_waited_for_kernel_trace_loaded(self, call: _LogEntry) -> None:
+    self.assertEqual(
+        call[1].selector, "static-kernel-viewer trace-viewer-container"
+    )
+    self.assertEqual(call[3]["timeout"], 15000)
+    self.assertRegex("trace-loaded", call[2][0])
+    self.assertNotRegex("not-trace-loaded", call[2][0])
+
+  def _assert_tour_button_clicked(
+      self, clicks: list[str], expected_button: str
+  ) -> None:
+    """Asserts trace/tour open waits, button click, and pointer reset."""
+    tour_root = "static-kernel-viewer kernel-viewer-tour .tour-root"
+    tour_card = f"{tour_root} .tour-card"
+    self.assertEqual(clicks, [expected_button])
+    vis_calls = self._calls("to_be_visible")
+    self.assertEqual(
+        [entry[1].selector for entry in vis_calls],
+        [tour_card, expected_button],
+    )
+    self.assertEqual(vis_calls[0][3]["timeout"], 10000)
+    self.assertEqual([entry[2] for entry in self._calls("move")], [(0, 0)])
+    class_calls = self._calls("to_have_class")
+    self.assertEqual(len(class_calls), 2)
+    self._assert_waited_for_kernel_trace_loaded(class_calls[0])
+    self.assertEqual(class_calls[1][1].selector, tour_root)
+    self.assertEqual(class_calls[1][3]["timeout"], 10000)
+    self.assertRegex("open", class_calls[1][2][0])
+    self.assertNotRegex("not-open", class_calls[1][2][0])
+
+  def test_toggle_kernel_rail_pins_filters_and_groups(self) -> None:
+    """Verifies rail pin, filters panel, and group header state checks."""
+    rail = "static-kernel-viewer nav.kernel-rail"
+    pin_button = f"{rail} button.pin-button"
+    filter_button = f"{rail} button.filter-button"
+    filter_panel = f"{rail} #skv-filter-panel"
+    group_header = f"{rail} button.group-header:visible"
+    pinned_attrs = {(rail, "class"): "expanded pinned"}
+
+    def _check(
+        case: str,
+        target: str,
+        attrs: dict[tuple[str, str], str],
+        expected_clicks: list[str],
+        expected_attribute: tuple[str, str],
+        visible_selectors: tuple[str, ...],
+        *,
+        expected_classes: tuple[str, ...] = ("pinned", "expanded"),
+        excluded_classes: tuple[str, ...] = (),
+        expected_count: tuple[str, int] | None = None,
+    ) -> None:
+      with self.subTest(case=case):
+        clicks = self._run_kernel_helper(
+            ui_helpers.toggle_kernel_rail, target, attrs=attrs
+        )
+        self.assertEqual(clicks, expected_clicks)
+        self.assertEqual(
+            self._calls("to_have_attribute")[-1][2], expected_attribute
+        )
+        self.assertEqual(
+            [entry[1].selector for entry in self._calls("to_be_visible")],
+            list(visible_selectors),
+        )
+        self.assertEqual(
+            [entry[2] for entry in self._calls("move")],
+            [(0, 0)] * len(expected_clicks),
+        )
+        class_calls = self._calls("to_have_class")
+        self._assert_waited_for_kernel_trace_loaded(class_calls[0])
+        for patterns, tokens in (
+            ([entry[2][0] for entry in class_calls[1:]], expected_classes),
+            (
+                [entry[2][0] for entry in self._calls("not_to_have_class")],
+                excluded_classes,
+            ),
+        ):
+          self.assertEqual(len(patterns), len(tokens))
+          for token, pattern in zip(tokens, patterns, strict=True):
+            self.assertRegex(f"a {token} b", pattern)
+            self.assertNotRegex(f"rail-{token}", pattern)
+        if expected_count is not None:
+          count_call = self._calls("to_have_count")[-1]
+          self.assertEqual(
+              (count_call[1].selector, count_call[2][0]), expected_count
+          )
+
+    _check(
+        "pin",
+        "pin",
+        {(rail, "class"): "kernel-rail"},
+        [pin_button],
+        ("aria-pressed", "true"),
+        (rail, pin_button),
+    )
+    _check(
+        "pin_noop",
+        "pin",
+        pinned_attrs,
+        [],
+        ("aria-pressed", "true"),
+        (rail,),
+    )
+    _check(
+        "unpin",
+        "unpin",
+        pinned_attrs,
+        [pin_button],
+        ("aria-pressed", "false"),
+        (rail, pin_button),
+        expected_classes=(),
+        excluded_classes=("pinned",),
+    )
+    _check(
+        "unpin_noop",
+        "unpin",
+        {(rail, "class"): "kernel-rail"},
+        [],
+        ("aria-pressed", "false"),
+        (rail,),
+        expected_classes=(),
+        excluded_classes=("pinned",),
+    )
+    _check(
+        "open_filters_pins_peeking_rail",
+        "filters",
+        {
+            (rail, "class"): "expanded",
+            (filter_button, "aria-expanded"): "false",
+        },
+        [pin_button, filter_button],
+        ("aria-expanded", "true"),
+        (rail, pin_button, filter_button, filter_panel),
+    )
+    _check(
+        "close_filters_when_pinned",
+        "filters",
+        {**pinned_attrs, (filter_button, "aria-expanded"): "true"},
+        [filter_button],
+        ("aria-expanded", "false"),
+        (rail, filter_button),
+        expected_count=(filter_panel, 0),
+    )
+    _check(
+        "collapse_group",
+        "Compute",
+        {**pinned_attrs, (group_header, "aria-expanded"): "true"},
+        [group_header],
+        ("aria-expanded", "false"),
+        (rail, group_header),
+        expected_classes=("pinned", "expanded", "collapsed"),
+    )
+    filters = self._calls("filter")
+    self.assertEqual(filters[0][1].selector, ".group-name")
+    self.assertEqual(filters[0][3]["has_text"], "Compute")
+    self.assertEqual(filters[1][3]["has"].selector, ".group-name")
+    _check(
+        "expand_group",
+        "Compute",
+        {**pinned_attrs, (group_header, "aria-expanded"): "false"},
+        [group_header],
+        ("aria-expanded", "true"),
+        (rail, group_header),
+        excluded_classes=("collapsed",),
+    )
+
+  def test_kernel_rail_dismisses_auto_opened_tour_before_clicking(self) -> None:
+    """Verifies rail helpers wait for trace load and dismiss an open tour."""
+    trace_viewer = "static-kernel-viewer trace-viewer-container"
+    tour_root = "static-kernel-viewer kernel-viewer-tour .tour-root"
+    close_button = f"{tour_root} .tour-card button.close-button"
+    rail = "static-kernel-viewer nav.kernel-rail"
+    pin_button = f"{rail} button.pin-button"
+    kernel_row = f"{rail} button.kernel-row:visible"
+
+    def _read_tour_class(raw_classes: str) -> Callable[[], str]:
+      def _reader() -> str:
+        self.assertTrue(
+            any(
+                entry[0] == "to_have_class"
+                and entry[1].selector == trace_viewer
+                for entry in self.log
+            ),
+            "Expected trace-loaded wait before reading tour_root class.",
+        )
+        return raw_classes
+
+      return _reader
+
+    for helper, target, tour_classes, expected_clicks in (
+        (
+            ui_helpers.toggle_kernel_rail,
+            "pin",
+            "tour-root open",
+            [close_button, pin_button],
+        ),
+        (
+            ui_helpers.toggle_kernel_rail,
+            "pin",
+            "tour-root open closing",
+            [pin_button],
+        ),
+        (
+            ui_helpers.select_kernel_rail_item,
+            "flash_attn",
+            "tour-root open",
+            [close_button, pin_button, kernel_row],
+        ),
+    ):
+      with self.subTest(helper=helper.__name__, tour_classes=tour_classes):
+        clicks = self._run_kernel_helper(
+            helper,
+            target,
+            attrs={(tour_root, "class"): _read_tour_class(tour_classes)},
+        )
+        self.assertEqual(clicks, expected_clicks)
+        self._assert_waited_for_kernel_trace_loaded(
+            self._calls("to_have_class")[0]
+        )
+        closed_calls = self._calls("not_to_have_class")
+        self.assertEqual(
+            [entry[1].selector for entry in closed_calls],
+            [tour_root, tour_root],
+        )
+        self.assertRegex("open", closed_calls[0][2][0])
+        self.assertRegex("closing", closed_calls[1][2][0])
+        self.assertLess(
+            self.log.index(closed_calls[-1]),
+            next(
+                i
+                for i, entry in enumerate(self.log)
+                if entry[0] == "click" and entry[1].selector == pin_button
+            ),
+        )
+
+  def test_select_kernel_rail_item_expands_rail_and_verifies_tab(self) -> None:
+    """Verifies rail item selection pins rail, scopes name, and checks tab."""
+    rail = "static-kernel-viewer nav.kernel-rail"
+    pin_button = f"{rail} button.pin-button"
+    kernel_row = f"{rail} button.kernel-row:visible"
+    clicks = self._run_kernel_helper(
+        ui_helpers.select_kernel_rail_item, "flash_attn"
+    )
+    self.assertEqual(clicks, [pin_button, kernel_row])
+    self.assertEqual(
+        [entry[1].selector for entry in self._calls("to_be_visible")],
+        [rail, pin_button, kernel_row],
+    )
+    self.assertEqual(
+        [entry[2] for entry in self._calls("move")], [(0, 0), (0, 0)]
+    )
+    filters = self._calls("filter")
+    self.assertEqual(filters[0][1].selector, ".kernel-name")
+    self.assertEqual(filters[0][3]["has_text"], "flash_attn")
+    self.assertEqual(filters[1][3]["has"].selector, ".kernel-name")
+    self.assertEqual(
+        self._calls("to_have_attribute")[-1][2], ("aria-current", "true")
+    )
+    self.assertEqual(
+        self._calls("to_contain_text")[-1][2], ("flash_attn",)
+    )
+    class_calls = self._calls("to_have_class")
+    self._assert_waited_for_kernel_trace_loaded(class_calls[0])
+    self._assert_waited_for_kernel_trace_loaded(class_calls[-1])
+    self.assertEqual(self.log[-1], class_calls[-1])
+
+  def test_control_kernel_viewer_tour_start(self) -> None:
+    """Verifies guided tour start, idempotent step-1 check, and restart."""
+    trace_viewer = "static-kernel-viewer trace-viewer-container"
+    tour_root = "static-kernel-viewer kernel-viewer-tour .tour-root"
+    tour_card = f"{tour_root} .tour-card"
+    tour_button = "static-kernel-viewer button.tour-button"
+    step_count = f"{tour_card} .step-count"
+    close_button = f"{tour_card} button.close-button"
+
+    for (
+        classes,
+        current_step,
+        expected_clicks,
+        expected_visible,
+        expected_excluded,
+    ) in (
+        (None, None, [tour_button], [tour_button, tour_card], ("closing",)),
+        ("tour-root open", "1 of 4", [], [tour_card], ("closing",)),
+        (
+            "tour-root open",
+            "2 of 4",
+            [close_button, tour_button],
+            [close_button, tour_button, tour_card],
+            ("open", "closing", "closing"),
+        ),
+        (
+            "tour-root open closing",
+            None,
+            [tour_button],
+            [tour_button, tour_card],
+            ("open", "closing", "closing"),
+        ),
+    ):
+      with self.subTest(start_classes=classes, current_step=current_step):
+        def _read_tour_root_class(
+            raw_classes: str | None = classes,
+        ) -> str | None:
+          self.assertTrue(
+              any(
+                  entry[0] == "to_have_class"
+                  and entry[1].selector == trace_viewer
+                  for entry in self.log
+              ),
+              "Expected trace-loaded wait before reading tour_root class.",
+          )
+          return raw_classes
+
+        attrs = {(tour_root, "class"): _read_tour_root_class}
+        texts = {} if current_step is None else {step_count: current_step}
+        clicks = self._run_kernel_helper(
+            ui_helpers.control_kernel_viewer_tour,
+            "start",
+            attrs=attrs,
+            texts=texts,
+        )
+        self.assertEqual(clicks, expected_clicks)
+        self.assertEqual(
+            [entry[1].selector for entry in self._calls("to_be_visible")],
+            expected_visible,
+        )
+        self.assertEqual(
+            [entry[2] for entry in self._calls("move")],
+            [(0, 0)] * len(expected_clicks),
+        )
+        class_calls = self._calls("to_have_class")
+        self.assertEqual(len(class_calls), 2)
+        self._assert_waited_for_kernel_trace_loaded(class_calls[0])
+        self.assertEqual(class_calls[1][1].selector, tour_root)
+        self.assertRegex("open", class_calls[1][2][0])
+        self.assertNotRegex("not-open", class_calls[1][2][0])
+        not_class_patterns = [
+            entry[2][0] for entry in self._calls("not_to_have_class")
+        ]
+        self.assertEqual(len(not_class_patterns), len(expected_excluded))
+        for token, pattern in zip(
+            expected_excluded, not_class_patterns, strict=True
+        ):
+          self.assertRegex(token, pattern)
+          self.assertNotRegex(f"not-{token}", pattern)
+        start_text = self._calls("to_have_text")[-1]
+        self.assertRegex("1 of 4", start_text[2][0])
+        self.assertNotRegex("2 of 4", start_text[2][0])
+        self.assertEqual(start_text[3]["timeout"], 5000)
+
+  def test_control_kernel_viewer_tour_steps(self) -> None:
+    """Verifies guided tour next/back stepping updates the step counter."""
+    tour_card = "static-kernel-viewer kernel-viewer-tour .tour-root .tour-card"
+    step_count = f"{tour_card} .step-count"
+    for action, button_class, current_text, expected_text in (
+        ("next", "tour-primary", "1 of 4", "2 of 4"),
+        ("back", "back-button", "3 of 4", "2 of 4"),
+    ):
+      with self.subTest(action=action, current_text=current_text):
+        clicks = self._run_kernel_helper(
+            ui_helpers.control_kernel_viewer_tour,
+            action,
+            texts={step_count: current_text},
+        )
+        self._assert_tour_button_clicked(
+            clicks, f"{tour_card} button.{button_class}"
+        )
+        text_call = self._calls("to_have_text")[-1]
+        self.assertRegex(expected_text, text_call[2][0])
+        self.assertEqual(text_call[3]["timeout"], 5000)
+
+  def test_control_kernel_viewer_tour_step_text_fallback(self) -> None:
+    """Verifies non-numeric step counter text falls back to inequality check."""
+    tour_card = "static-kernel-viewer kernel-viewer-tour .tour-root .tour-card"
+    step_count = f"{tour_card} .step-count"
+    clicks = self._run_kernel_helper(
+        ui_helpers.control_kernel_viewer_tour,
+        "next",
+        texts={step_count: "Welcome"},
+    )
+    self._assert_tour_button_clicked(clicks, f"{tour_card} button.tour-primary")
+    self.assertEqual(self._calls("not_to_have_text")[-1][2], ("Welcome",))
+
+  def test_control_kernel_viewer_tour_close(self) -> None:
+    """Verifies closing the tour via final next step or close button."""
+    tour_card = "static-kernel-viewer kernel-viewer-tour .tour-root .tour-card"
+    step_count = f"{tour_card} .step-count"
+    for action, button_class, texts in (
+        ("next", "tour-primary", {step_count: "4 of 4"}),
+        ("close", "close-button", {}),
+    ):
+      with self.subTest(closing_action=action):
+        clicks = self._run_kernel_helper(
+            ui_helpers.control_kernel_viewer_tour, action, texts=texts
+        )
+        self._assert_tour_button_clicked(
+            clicks, f"{tour_card} button.{button_class}"
+        )
+        closed_patterns = [
+            entry[2][0] for entry in self._calls("not_to_have_class")
+        ]
+        self.assertEqual(len(closed_patterns), 2)
+        self.assertRegex("open", closed_patterns[0])
+        self.assertRegex("closing", closed_patterns[1])
+
+  def test_kernel_rail_and_tour_invalid_inputs_and_timeouts(self) -> None:
+    """Verifies rail and tour helpers reject bad args and propagate timeouts."""
+    tour_root = "static-kernel-viewer kernel-viewer-tour .tour-root"
+    step_count = f"{tour_root} .tour-card .step-count"
+    page = _KernelPage(self.log, texts={step_count: "1 of 4"})
+    for helper, invalid_arg, pattern in (
+        (ui_helpers.toggle_kernel_rail, "", "non-empty"),
+        (ui_helpers.select_kernel_rail_item, " ", "non-empty"),
+        (ui_helpers.control_kernel_viewer_tour, "skip", "Unsupported tour"),
+        (ui_helpers.control_kernel_viewer_tour, "back", "first tour step"),
+    ):
+      with self.subTest(helper=helper.__name__, invalid_arg=invalid_arg):
+        with self.assertRaisesRegex(ValueError, pattern):
+          helper(page, invalid_arg)
+
+    timeout_error = AssertionError("Timed out")
+    with mock.patch.object(
+        ui_helpers.sync_api, "expect", create=True, side_effect=timeout_error
+    ):
+      with self.assertRaisesRegex(AssertionError, "Timed out"):
+        ui_helpers.control_kernel_viewer_tour(page, "close")
+
+  def test_brush_kernel_minimap_drags_non_crossing_and_resets(self) -> None:
+    """Verifies lens-edge delta drags, rightward ordering, and zoom reset."""
+    minimap_bar = (
+        "static-kernel-viewer trace-viewer-container.trace-loaded"
+        " kernel-minimap .minimap-bar"
+    )
+    lens = f"{minimap_bar} .minimap-lens"
+    track = f"{minimap_bar} .minimap-track"
+    left_handle = f"{lens} .lens-handle.left-handle"
+    right_handle = f"{lens} .lens-handle.right-handle"
+    fit_button = f"{minimap_bar} button.fit-button"
+
+    # Inset handles on initial unzoomed lens [100, 600]: drags by lens-edge
+    # deltas (+100, -200) rather than absolute track coords, then checks that
+    # the lens edges settled near [200, 400].
+    unzoomed_lens_boxes = iter((
+        {"x": 100.0, "y": 10.0, "width": 500.0, "height": 20.0},
+        {"x": 200.0, "y": 10.0, "width": 200.0, "height": 20.0},
+    ))
+    unzoomed_boxes = {
+        track: {"x": 100.0, "y": 10.0, "width": 500.0, "height": 20.0},
+        lens: lambda: next(unzoomed_lens_boxes),
+        left_handle: {"x": 98.5, "y": 10.0, "width": 16.0, "height": 20.0},
+        right_handle: {"x": 585.5, "y": 10.0, "width": 16.0, "height": 20.0},
+    }
+    self._run_kernel_helper(
+        ui_helpers.brush_kernel_minimap, "0.2:0.6", bboxes=unzoomed_boxes
+    )
+    self.assertEqual(
+        [entry[2] for entry in self._calls("move")],
+        [(106.5, 20.0), (206.5, 20.0), (593.5, 20.0), (393.5, 20.0), (0, 0)],
+    )
+    self.assertEqual(
+        (len(self._calls("down")), len(self._calls("up"))), (2, 2)
+    )
+    self.assertEqual(
+        [entry[1].selector for entry in self._calls("to_be_visible")],
+        [minimap_bar, track, lens, left_handle, right_handle, fit_button, lens],
+    )
+    brush_evals = self._calls("evaluate")
+    self.assertEqual(len(brush_evals), 1)
+    self.assertIn("requestAnimationFrame", brush_evals[0][2][0])
+    bundles = self._calls("to_contain_text")[-1]
+    self.assertEqual(bundles[1].selector, f"{minimap_bar} .visible-bundles")
+    self.assertRegex("120 bundles", bundles[2][0])
+    self.assertNotRegex("   ", bundles[2][0])
+    self.assertEqual(self._calls("not_to_have_attribute"), [])
+
+    # Overlapping rightward shift [0.0, 0.5] -> [0.49, 0.9]: target_right (550)
+    # exceeds lens_right (350), so right handle moves before left. Also accepts
+    # edges at the 4px tolerance boundary.
+    shifted_lens_boxes = iter((
+        {"x": 100.0, "y": 10.0, "width": 250.0, "height": 20.0},
+        {"x": 349.0, "y": 10.0, "width": 197.0, "height": 20.0},
+    ))
+    shifted_boxes = {
+        track: {"x": 100.0, "y": 10.0, "width": 500.0, "height": 20.0},
+        lens: lambda: next(shifted_lens_boxes),
+        left_handle: {"x": 98.5, "y": 10.0, "width": 16.0, "height": 20.0},
+        right_handle: {"x": 342.0, "y": 10.0, "width": 16.0, "height": 20.0},
+    }
+    self._run_kernel_helper(
+        ui_helpers.brush_kernel_minimap,
+        "0.49:0.9",
+        bboxes=shifted_boxes,
+        attrs={(lens, "aria-valuetext"): "0"},
+    )
+    self.assertEqual(
+        [entry[2] for entry in self._calls("move")][:4],
+        [(350.0, 20.0), (550.0, 20.0), (106.5, 20.0), (351.5, 20.0)],
+    )
+    self.assertEqual(self._calls("not_to_have_attribute"), [])
+
+    # Dismissing an auto-opened tour before brushing keeps raw drags unblocked.
+    tour_root = "static-kernel-viewer kernel-viewer-tour .tour-root"
+    tour_close = f"{tour_root} .tour-card button.close-button"
+    idempotent_boxes = {
+        **unzoomed_boxes,
+        lens: {"x": 200.0, "y": 10.0, "width": 200.0, "height": 20.0},
+    }
+    self.assertEqual(
+        self._run_kernel_helper(
+            ui_helpers.brush_kernel_minimap,
+            "0.2:0.6",
+            bboxes=idempotent_boxes,
+            attrs={
+                (tour_root, "class"): "tour-root open",
+                (lens, "aria-valuetext"): "20-60 of 100 bundles",
+            },
+        ),
+        [tour_close],
+    )
+    self.assertEqual(self._calls("not_to_have_attribute"), [])
+
+    for case, settled_lens in (
+        (
+            "left_drag_swallowed",
+            {"x": 100.0, "y": 10.0, "width": 300.0, "height": 20.0},
+        ),
+        (
+            "right_drag_swallowed",
+            {"x": 200.0, "y": 10.0, "width": 400.0, "height": 20.0},
+        ),
+        (
+            "left_edge_past_tolerance",
+            {"x": 204.5, "y": 10.0, "width": 195.5, "height": 20.0},
+        ),
+        (
+            "right_edge_past_tolerance",
+            {"x": 200.0, "y": 10.0, "width": 204.5, "height": 20.0},
+        ),
+    ):
+      with self.subTest(partial_drag=case):
+        partial_boxes = iter((
+            {"x": 100.0, "y": 10.0, "width": 500.0, "height": 20.0},
+            settled_lens,
+        ))
+        with self.assertRaisesRegex(AssertionError, "Minimap lens edges"):
+          self._run_kernel_helper(
+              ui_helpers.brush_kernel_minimap,
+              "0.2:0.6",
+              bboxes={
+                  **unzoomed_boxes,
+                  lens: lambda boxes=partial_boxes: next(boxes),
+              },
+          )
+
+    self.assertEqual(
+        self._run_kernel_helper(ui_helpers.brush_kernel_minimap, "reset"),
+        [fit_button],
+    )
+    self.assertEqual(
+        [entry[1].selector for entry in self._calls("to_be_visible")],
+        [minimap_bar, fit_button],
+    )
+    count = self._calls("to_have_count")[0]
+    self.assertEqual((count[1].selector, count[2][0]), (fit_button, 0))
+    class_calls = self._calls("to_have_class")
+    self.assertEqual(len(class_calls), 3)
+    self._assert_waited_for_kernel_trace_loaded(class_calls[0])
+    class_patterns = [entry[2][0] for entry in class_calls[1:]]
+    self.assertRegex("minimap-lens at-start at-end", class_patterns[0])
+    self.assertNotRegex("not-at-start", class_patterns[0])
+    self.assertRegex("minimap-lens at-start at-end", class_patterns[1])
+    self.assertNotRegex("not-at-end", class_patterns[1])
+
+  def test_hover_kernel_event_coords_probe_and_rail_card(self) -> None:
+    """Verifies canvas coords, rAF probing, case-insensitivity, and rail."""
+    canvas = (
+        "static-kernel-viewer trace-viewer-container.trace-loaded"
+        " canvas#canvas:visible"
+    )
+    tooltip = "static-kernel-viewer kernel-event-tooltip"
+    canvas_boxes = {
+        canvas: {"x": 100.0, "y": 50.0, "width": 400.0, "height": 200.0}
+    }
+    self._run_kernel_helper(
+        ui_helpers.hover_kernel_event, "0.5,0.4", bboxes=canvas_boxes
+    )
+    self.assertEqual(
+        [entry[2] for entry in self._calls("move")], [(300.0, 130.0)]
+    )
+    coord_evals = self._calls("evaluate")
+    self.assertEqual(len(coord_evals), 1)
+    self.assertIn("requestAnimationFrame", coord_evals[0][2][0])
+    coord_ops = [entry[0] for entry in self.log]
+    tooltip_class = self._calls("to_have_class")[-1]
+    self._assert_waited_for_kernel_trace_loaded(self._calls("to_have_class")[0])
+    self.assertLess(coord_ops.index("move"), coord_ops.index("evaluate"))
+    self.assertLess(coord_ops.index("evaluate"), self.log.index(tooltip_class))
+    self.assertEqual(tooltip_class[1].selector, tooltip)
+    self.assertRegex("visible", tooltip_class[2][0])
+    self.assertNotRegex("not-visible", tooltip_class[2][0])
+    self.assertEqual(
+        [entry[1].selector for entry in self._calls("to_be_visible")],
+        [canvas, f"{tooltip} .tooltip-card"],
+    )
+    self.assertEqual(
+        self._calls("to_contain_text")[-1][1].selector,
+        f"{tooltip} .tooltip-card .name",
+    )
+
+    auto_results = iter((None, "vadd.f32"))
+    self._run_kernel_helper(
+        ui_helpers.hover_kernel_event,
+        "auto",
+        bboxes=canvas_boxes,
+        evals={tooltip: lambda: next(auto_results, None)},
+    )
+    self.assertEqual(len(self._calls("move")), 2)
+    self.assertEqual(len(self._calls("evaluate")), 2)
+    self.assertIn("requestAnimationFrame", self._calls("evaluate")[0][2][0])
+
+    named_results = iter(("vadd.f32", "MatMul.f32"))
+    self._run_kernel_helper(
+        ui_helpers.hover_kernel_event,
+        "matmul",
+        bboxes=canvas_boxes,
+        evals={tooltip: lambda: next(named_results, None)},
+    )
+    self.assertEqual(len(self._calls("move")), 2)
+    self.assertRegex("MatMul.f32", self._calls("to_contain_text")[-1][2][0])
+
+    rail = "static-kernel-viewer nav.kernel-rail"
+    rail_card = "static-kernel-viewer .kernel-card.from-rail"
+    self._run_kernel_helper(
+        ui_helpers.hover_kernel_event,
+        "rail:flash_attn",
+        attrs={(rail, "class"): "expanded pinned"},
+    )
+    self.assertEqual(len(self._calls("hover")), 1)
+    self.assertEqual(self._calls("move"), [])
+    self.assertEqual(self._calls("filter")[0][1].selector, ".kernel-name")
+    self.assertEqual(
+        [entry[1].selector for entry in self._calls("to_be_visible")],
+        [rail, f"{rail} button.kernel-row:visible", rail_card],
+    )
+    self.assertEqual(self._calls("to_contain_text")[-1][2], ("flash_attn",))
+
+  def test_select_kernel_event_marker_canvas_and_close(self) -> None:
+    """Verifies event selection via region markers, canvas click, and close."""
+    canvas = (
+        "static-kernel-viewer trace-viewer-container.trace-loaded"
+        " canvas#canvas:visible"
+    )
+    minimap = (
+        "static-kernel-viewer trace-viewer-container.trace-loaded"
+        " kernel-minimap .minimap-bar"
+    )
+    panel = "static-kernel-viewer kernel-selection-panel .selection-panel"
+    marker = (
+        f'{minimap} button.region-marker[aria-label*="loop.matmul"]:visible'
+    )
+    canvas_boxes = {
+        canvas: {"x": 100.0, "y": 50.0, "width": 400.0, "height": 200.0}
+    }
+
+    def _visible() -> list[str]:
+      return [entry[1].selector for entry in self._calls("to_be_visible")]
+
+    self.assertEqual(
+        self._run_kernel_helper(ui_helpers.select_kernel_event, "loop.matmul"),
+        [],
+    )
+    self.assertEqual(self._calls("dispatch_event")[0][2], ("click",))
+    self.assertEqual(self._calls("evaluate"), [])
+    self.assertEqual([entry[2] for entry in self._calls("move")], [(0, 0)])
+    self.assertEqual(_visible(), [minimap, marker, panel])
+    self.assertEqual(self._calls("to_contain_text")[-1][2], ("loop.matmul",))
+
+    self._run_kernel_helper(ui_helpers.select_kernel_event, "first")
+    first_dispatch = self._calls("dispatch_event")[0]
+    self.assertIn("button.region-marker:visible", first_dispatch[1].selector)
+    self.assertRegex("any_event", self._calls("to_contain_text")[-1][2][0])
+
+    self._run_kernel_helper(
+        ui_helpers.select_kernel_event, "canvas:0.5,0.5", bboxes=canvas_boxes
+    )
+    self.assertEqual(
+        [entry[2] for entry in self._calls("mclick")], [(300.0, 150.0)]
+    )
+    canvas_evals = self._calls("evaluate")
+    self.assertEqual(len(canvas_evals), 1)
+    self.assertIn("requestAnimationFrame", canvas_evals[0][2][0])
+    canvas_ops = [entry[0] for entry in self.log]
+    self.assertLess(canvas_ops.index("mclick"), canvas_ops.index("evaluate"))
+    self.assertLess(canvas_ops.index("evaluate"), canvas_ops.index("move"))
+    self.assertEqual(_visible(), [canvas, panel])
+
+    close_clicks = self._run_kernel_helper(
+        ui_helpers.select_kernel_event, "close"
+    )
+    self.assertEqual(close_clicks, [f"{panel} button.close-btn"])
+    self.assertEqual(self._calls("evaluate"), [])
+    self.assertEqual(_visible(), [panel, f"{panel} button.close-btn"])
+    self.assertEqual([entry[2] for entry in self._calls("move")], [(0, 0)])
+    self.assertEqual(self._calls("to_have_count")[0][2], (0,))
+
+  def test_kernel_minimap_and_event_invalid_inputs_and_collapsed_boxes(
+      self,
+  ) -> None:
+    """Verifies minimap/event helpers reject bad args and collapsed boxes."""
+    page = _KernelPage(self.log)
+    for helper, invalid_arg, pattern in (
+        (ui_helpers.brush_kernel_minimap, "0.5:0.5", "Invalid minimap range"),
+        (ui_helpers.brush_kernel_minimap, "0.0:1.0", "Invalid minimap range"),
+        (ui_helpers.hover_kernel_event, "rail:", "non-empty"),
+        (ui_helpers.hover_kernel_event, "1.5,0.5", "Coordinates"),
+        (ui_helpers.select_kernel_event, "canvas:1.5,0.5", "Coordinates"),
+    ):
+      with self.subTest(helper=helper.__name__, invalid_arg=invalid_arg):
+        with self.assertRaisesRegex(ValueError, pattern):
+          helper(page, invalid_arg)
+
+    with self.assertRaisesRegex(AssertionError, "bounding box"):
+      ui_helpers.brush_kernel_minimap(page, "0.2:0.6")
+
 
 class HarnessInvariantsAndConftestTest(unittest.TestCase):
   """Hermetic unit tests for readiness polling, invariants, and conftest."""
@@ -1572,6 +2433,7 @@ class HarnessInvariantsAndConftestTest(unittest.TestCase):
       self,
       filename: str,
       conftest_mod: types.ModuleType | None = None,
+      journeys_mod: types.ModuleType | None = None,
   ) -> types.ModuleType:
     """Loads a sibling Playwright UI module hermetically with stubbed deps."""
     module_path = pathlib.Path(__file__).with_name(filename)
@@ -1620,9 +2482,22 @@ class HarnessInvariantsAndConftestTest(unittest.TestCase):
     fake_report_mod.generate_sxs_html_report = mock.MagicMock()
     fake_report_mod.publish_report_artifact = mock.MagicMock()
     fake_journeys_mod: Any = types.ModuleType("tests.ui.test_user_journeys")
+    fake_journeys_mod.ActionType = types.SimpleNamespace(
+        HOVER_KERNEL_EVENT="hover_kernel_event",
+        TOGGLE_KERNEL_RAIL="toggle_kernel_rail",
+    )
+    fake_journeys_mod.browser_has_webgpu = mock.MagicMock(return_value=True)
     fake_journeys_mod.dispatch_action = mock.MagicMock()
     fake_journeys_mod.JOURNEY_SCENARIOS = ()
     fake_journeys_mod.JourneyScenario = object
+    fake_journeys_mod.scenario_uses_kernel_viewer = mock.MagicMock(
+        return_value=False
+    )
+    fake_journeys_mod.server_exposes_tool = mock.MagicMock(return_value=True)
+    fake_journeys_mod.wait_for_kernel_viewer_ready = mock.MagicMock()
+    resolved_journeys_mod = (
+        journeys_mod if journeys_mod is not None else fake_journeys_mod
+    )
 
     fake_tests_pkg: Any = types.ModuleType("tests")
     fake_tests_pkg.__path__ = []
@@ -1632,7 +2507,7 @@ class HarnessInvariantsAndConftestTest(unittest.TestCase):
     fake_tests_ui_pkg.journey_capture = journey_capture
     fake_tests_ui_pkg.sxs_diff_engine = sxs_diff_engine
     fake_tests_ui_pkg.sxs_report_generator = fake_report_mod
-    fake_tests_ui_pkg.test_user_journeys = fake_journeys_mod
+    fake_tests_ui_pkg.test_user_journeys = resolved_journeys_mod
     fake_tests_ui_pkg.ui_helpers = ui_helpers
     fake_tests_pkg.ui = fake_tests_ui_pkg
     patched_modules: dict[str, types.ModuleType] = {
@@ -1645,7 +2520,7 @@ class HarnessInvariantsAndConftestTest(unittest.TestCase):
         "tests.ui.journey_capture": journey_capture,
         "tests.ui.sxs_diff_engine": sxs_diff_engine,
         "tests.ui.sxs_report_generator": fake_report_mod,
-        "tests.ui.test_user_journeys": fake_journeys_mod,
+        "tests.ui.test_user_journeys": resolved_journeys_mod,
         "tests.ui.ui_helpers": ui_helpers,
     }
     if conftest_mod is not None:
@@ -1792,6 +2667,9 @@ class HarnessInvariantsAndConftestTest(unittest.TestCase):
       self.assertTrue(linked.is_symlink())
       self.assertEqual(linked.resolve(), trace_file.resolve())
       self.assertTrue((staged_dir / "multi-host").is_dir())
+      self.assertTrue(
+          (staged_dir / "kernel-viewer" / "kernel-node-0.xplane.pb").is_file()
+      )
       resolver = conftest_mod.resolve_run_dir(
           str(src_dir), str(staged_dir), lambda name: f"resolved_{name}"
       )
@@ -1799,10 +2677,49 @@ class HarnessInvariantsAndConftestTest(unittest.TestCase):
           resolver("perf-v4"), ("perf-v4", str(staged_dir / "perf-v4"))
       )
       self.assertEqual(
+          resolver("kernel-viewer"),
+          ("kernel-viewer", str(staged_dir / "kernel-viewer")),
+      )
+      self.assertEqual(
           resolver("demo_run"),
           ("resolved_demo_run", str(src_dir / "resolved_demo_run")),
       )
       synth_gen.close()
+
+      fake_repo = tmp_dir / "repo_for_logdir"
+      ui_helpers.write_empty_memory_trace(
+          fake_repo / "convert" / "test_xplanes" / "gpu_training_2.xplane.pb"
+      )
+      stage_env = {
+          "XPROF_LOGDIR": str(src_dir),
+          "XPROF_REPO_ROOT": str(fake_repo),
+          "XPROF_STAGE_SYNTHETIC_RUNS": "1",
+      }
+      with mock.patch.dict(os.environ, stage_env):
+        logdir_gen = conftest_mod.logdir()
+        self.addCleanup(logdir_gen.close)
+        staged_logdir = pathlib.Path(next(logdir_gen))
+        self.assertTrue(
+            (staged_logdir / "kernel-viewer" / "kernel-node-0.xplane.pb")
+            .is_file()
+        )
+        logdir_gen.close()
+
+      with (
+          mock.patch.dict(os.environ, stage_env),
+          mock.patch.object(
+              ui_helpers,
+              "stage_synthesized_runs",
+              autospec=True,
+              side_effect=lambda staged, repo_root=None: (
+                  staged / "gpu-training"
+              ).mkdir(parents=True, exist_ok=True),
+          ),
+      ):
+        missing_kernel_gen = conftest_mod.logdir()
+        self.addCleanup(missing_kernel_gen.close)
+        with self.assertRaisesRegex(RuntimeError, "kernel-viewer"):
+          next(missing_kernel_gen)
 
       env_repo = tmp_dir / "custom_repo_root"
       env_repo.mkdir()
@@ -2090,6 +3007,407 @@ class HarnessInvariantsAndConftestTest(unittest.TestCase):
       )
       rendering_mod._assert_matches_golden(fake_page, golden_name)
     # pylint: enable=protected-access
+
+  def test_kernel_viewer_action_types_dispatch_and_waypoint_names(self) -> None:
+    """Verifies Static Kernel Viewer ActionTypes dispatch and waypoints."""
+    conftest_mod = self._load_isolated_conftest()
+    catalog_path = (
+        pathlib.Path(__file__).parent / "journeys/diagnostic_journeys.json"
+    )
+    with mock.patch.dict(
+        os.environ, {"XPROF_JOURNEY_CATALOG": str(catalog_path)}
+    ):
+      journeys_mod = self._load_isolated_ui_module(
+          "test_user_journeys.py", conftest_mod
+      )
+    page = object()
+    server_url = "http://127.0.0.1:8000"
+    action_cases = (
+        ("toggle_kernel_rail", "pin"),
+        ("select_kernel_rail_item", "flash_attn"),
+        ("control_kernel_viewer_tour", "start"),
+        ("brush_kernel_minimap", "0.2:0.6"),
+        ("hover_kernel_event", "0.5,0.4"),
+        ("select_kernel_event", "loop.matmul"),
+    )
+    steps = []
+    for action_name, target in action_cases:
+      step = journeys_mod.JourneyStep(
+          journeys_mod.ActionType(action_name), target, "static-kernel-viewer"
+      )
+      steps.append(step)
+      with mock.patch.object(
+          journeys_mod, action_name, autospec=True
+      ) as mock_helper:
+        journeys_mod.dispatch_action(page, server_url, "/logdir", step)
+      mock_helper.assert_called_once_with(page, target)
+
+    scenario = journeys_mod.JourneyScenario(
+        "kernel_viewer.workflow",
+        "kernel-fixture",
+        "kernel_viewer",
+        tuple(steps),
+    )
+    expected_waypoints = ["00_kernel_viewer"] + [
+        f"{index:02d}_{action}_{target}"
+        for index, (action, target) in enumerate(action_cases, start=1)
+    ]
+    self.assertEqual(
+        sxs_diff_engine.waypoint_names(scenario), expected_waypoints
+    )
+
+    unknown_step = journeys_mod.JourneyStep(
+        "unknown_action", "target", "static-kernel-viewer"
+    )
+    with self.assertRaisesRegex(ValueError, "Unsupported journey action type"):
+      journeys_mod.dispatch_action(page, server_url, "/logdir", unknown_step)
+
+    sxs_mod = self._load_isolated_ui_module("test_journey_sxs.py", conftest_mod)
+    sxs_scenario = journeys_mod.JourneyScenario(
+        "kernel_viewer.hover_preserve",
+        "kernel-fixture",
+        "kernel_viewer",
+        (
+            journeys_mod.JourneyStep(
+                journeys_mod.ActionType.HOVER_KERNEL_EVENT,
+                "0.5,0.4",
+                "kernel-event-tooltip",
+            ),
+            journeys_mod.JourneyStep(
+                journeys_mod.ActionType.TOGGLE_KERNEL_RAIL,
+                "pin",
+                "nav.kernel-rail",
+            ),
+        ),
+    )
+    sxs_names = sxs_diff_engine.waypoint_names(sxs_scenario)
+    fake_browser = mock.MagicMock()
+    fake_sxs_page = fake_browser.new_context.return_value.new_page.return_value
+    with (
+        mock.patch.object(
+            sxs_mod, "capture_waypoint", autospec=True
+        ) as mock_capture,
+        mock.patch.object(sys, "stdout", new_callable=io.StringIO),
+    ):
+      # pylint: disable=protected-access
+      sxs_mod._walk_journey(
+          fake_browser, server_url, "/logdir", sxs_scenario, sxs_names
+      )
+      # pylint: enable=protected-access
+    self.assertEqual(
+        mock_capture.call_args_list,
+        [
+            mock.call(fake_sxs_page, mock.ANY, sxs_names[0]),
+            mock.call(
+                fake_sxs_page, mock.ANY, sxs_names[1], reset_pointer=False
+            ),
+            mock.call(
+                fake_sxs_page, mock.ANY, sxs_names[2], reset_pointer=True
+            ),
+        ],
+    )
+
+  def test_static_kernel_viewer_journey_catalog_entry(self) -> None:
+    """Verifies the Static Kernel Viewer journey in diagnostic_journeys.json."""
+    conftest_mod = self._load_isolated_conftest()
+    catalog_path = (
+        pathlib.Path(__file__).parent / "journeys/diagnostic_journeys.json"
+    )
+    with mock.patch.dict(
+        os.environ, {"XPROF_JOURNEY_CATALOG": str(catalog_path)}
+    ):
+      journeys_mod = self._load_isolated_ui_module(
+          "test_user_journeys.py", conftest_mod
+      )
+
+    matching = [
+        scenario
+        for scenario in journeys_mod.JOURNEY_SCENARIOS
+        if scenario.id == "kernel.static_kernel_viewer_workflow"
+    ]
+    self.assertEqual(len(matching), 1)
+    scenario = matching[0]
+    self.assertEqual(scenario.fixture, "kernel-viewer")
+    self.assertIn(scenario.fixture, ui_helpers.SYNTHESIZED_RUNS)
+    self.assertEqual(scenario.initial_tool, "kernel_viewer")
+    self.assertTrue(journeys_mod.scenario_uses_kernel_viewer(scenario))
+    self.assertIsNotNone(
+        journey_capture.settled_tool_url_pattern(scenario.initial_tool).search(
+            "http://127.0.0.1:8000/kernel_viewer"
+            "?run=kernel-viewer&tag=kernel_viewer"
+        )
+    )
+
+    expected_actions = {
+        "control_kernel_viewer_tour",
+        "toggle_kernel_rail",
+        "select_kernel_rail_item",
+        "brush_kernel_minimap",
+        "hover_kernel_event",
+        "select_kernel_event",
+    }
+    actual_actions = {step.action.value for step in scenario.steps}
+    self.assertEqual(actual_actions, expected_actions)
+
+    # Minimap reset must occur while zoomed and before region selection
+    # re-expands the viewport.
+    step_pairs = [(step.action.value, step.target) for step in scenario.steps]
+    self.assertLess(
+        step_pairs.index(("brush_kernel_minimap", "0.25:0.75")),
+        step_pairs.index(("brush_kernel_minimap", "reset")),
+    )
+    self.assertLess(
+        step_pairs.index(("brush_kernel_minimap", "reset")),
+        step_pairs.index(("select_kernel_event", "qk_loop.body")),
+    )
+
+    page = object()
+    for step in scenario.steps:
+      self.assertIn("static-kernel-viewer", step.expected_selector)
+      action_name = step.action.value
+      with mock.patch.object(
+          journeys_mod, action_name, autospec=True
+      ) as mock_helper:
+        journeys_mod.dispatch_action(
+            page, "http://127.0.0.1:8000", "/logdir", step
+        )
+      mock_helper.assert_called_once_with(page, step.target)
+
+    names = sxs_diff_engine.waypoint_names(scenario)
+    self.assertEqual(names[0], "00_kernel_viewer")
+    self.assertEqual(len(names), len(scenario.steps) + 1)
+    self.assertEqual(len(names), len(set(names)))
+
+    with tempfile.TemporaryDirectory() as tmp:
+      staged = pathlib.Path(tmp) / "plugins" / "profile"
+      staged.mkdir(parents=True)
+      ui_helpers.stage_synthesized_runs(staged)
+      resolved = sxs_diff_engine.resolve_scenario_runs(
+          scenario, sxs_diff_engine.make_run_resolver(tmp), logdir=tmp
+      )
+      self.assertEqual(resolved.fixture, "kernel-viewer")
+
+  def test_kernel_viewer_journey_sxs_walk_and_skip_guards(self) -> None:
+    """Verifies SxS reduced motion, hover preservation, and skip guards."""
+    conftest_mod = self._load_isolated_conftest()
+    catalog_path = (
+        pathlib.Path(__file__).parent / "journeys/diagnostic_journeys.json"
+    )
+    with mock.patch.dict(
+        os.environ, {"XPROF_JOURNEY_CATALOG": str(catalog_path)}
+    ):
+      journeys_mod = self._load_isolated_ui_module(
+          "test_user_journeys.py", conftest_mod
+      )
+    sxs_mod = self._load_isolated_ui_module(
+        "test_journey_sxs.py", conftest_mod, journeys_mod=journeys_mod
+    )
+
+    scenario = journeys_mod.JourneyScenario(
+        id="kernel.test",
+        fixture="kernel-viewer",
+        initial_tool="kernel_viewer",
+        steps=(
+            journeys_mod.JourneyStep(
+                journeys_mod.ActionType.TOGGLE_KERNEL_RAIL,
+                "pin",
+                "static-kernel-viewer trace-viewer-container.trace-loaded",
+            ),
+            journeys_mod.JourneyStep(
+                journeys_mod.ActionType.HOVER_KERNEL_EVENT,
+                "auto",
+                "static-kernel-viewer trace-viewer-container.trace-loaded",
+            ),
+        ),
+    )
+    names = sxs_diff_engine.waypoint_names(scenario)
+
+    fake_browser = mock.MagicMock()
+    fake_context = mock.MagicMock()
+    fake_page = mock.MagicMock()
+    fake_browser.new_context.return_value = fake_context
+    fake_context.new_page.return_value = fake_page
+
+    capture_calls: list[tuple[str, bool]] = []
+
+    def _fake_capture(
+        page: Any,
+        recorder: Any,
+        name: str,
+        *,
+        reset_pointer: bool = True,
+    ) -> journey_capture.WaypointCapture:
+      del page, recorder
+      capture_calls.append((name, reset_pointer))
+      return journey_capture.WaypointCapture(
+          name=name,
+          png_bytes=b"",
+          html="",
+          requests=[],
+          stabilized=True,
+          unsettled_reasons=(),
+      )
+
+    with (
+        mock.patch.object(sxs_mod, "dispatch_action", autospec=True),
+        mock.patch.object(
+            sxs_mod, "wait_for_kernel_viewer_ready", autospec=True
+        ) as mock_ready,
+        mock.patch.object(
+            sxs_mod, "capture_waypoint", side_effect=_fake_capture
+        ),
+    ):
+      # pylint: disable=protected-access
+      sxs_mod._walk_journey(
+          fake_browser,
+          "http://127.0.0.1:8000",
+          "/logdir",
+          scenario,
+          names,
+          assert_browser_clean=False,
+      )
+      # pylint: enable=protected-access
+
+    fake_browser.new_context.assert_called_once_with(
+        viewport={"width": 1280, "height": 900},
+        reduced_motion="reduce",
+    )
+    mock_ready.assert_called_once_with(fake_page)
+    self.assertEqual(
+        capture_calls,
+        [
+            ("00_kernel_viewer", True),
+            ("01_toggle_kernel_rail_pin", True),
+            ("02_hover_kernel_event_auto", False),
+        ],
+    )
+
+    # Verify server_exposes_tool queries run_tools with encoded session_path.
+    requested_urls: list[str] = []
+
+    class _FakeResp:
+      """Minimal urllib response double for run_tools requests."""
+
+      def __init__(self, body: bytes, headers: dict[str, str] | None = None):
+        self._body = body
+        self.headers = headers or {}
+
+      def read(self) -> bytes:
+        return self._body
+
+      def __enter__(self) -> "_FakeResp":
+        return self
+
+      def __exit__(self, *args: object) -> None:
+        del args
+
+    def _fake_urlopen(url: str, timeout: int = 0) -> _FakeResp:
+      del timeout
+      requested_urls.append(url)
+      if len(requested_urls) == 1:
+        return _FakeResp(
+            gzip.compress(b'["overview_page", "kernel_viewer"]'),
+            headers={"Content-Encoding": "gzip"},
+        )
+      return _FakeResp(b'["overview_page", "kernel_viewer"]')
+
+    with mock.patch.object(
+        journeys_mod.urllib.request, "urlopen", side_effect=_fake_urlopen
+    ):
+      self.assertTrue(
+          journeys_mod.server_exposes_tool(
+              "http://127.0.0.1:8000/",
+              "kernel-viewer",
+              "/tmp/staged/kernel-viewer",
+              "kernel_viewer",
+          )
+      )
+      self.assertFalse(
+          journeys_mod.server_exposes_tool(
+              "http://127.0.0.1:8000",
+              "kernel-viewer",
+              "/tmp/staged/kernel-viewer",
+              "missing_tool",
+          )
+      )
+    parsed = urllib.parse.urlsplit(requested_urls[0])
+    self.assertEqual(parsed.path, "/data/plugin/profile/run_tools")
+    self.assertEqual(
+        urllib.parse.parse_qs(parsed.query),
+        {
+            "run": ["kernel-viewer"],
+            "session_path": ["/tmp/staged/kernel-viewer"],
+        },
+    )
+
+    # Verify SxS and user-journey tests skip cleanly when tool or WebGPU is
+    # unavailable.
+    class _SkipError(Exception):
+      """Sentinel raised by the stubbed pytest.skip() in unit tests."""
+
+    def _raise_skip(reason: str) -> None:
+      raise _SkipError(reason)
+
+    with tempfile.TemporaryDirectory() as tmp:
+      fixture_dir = pathlib.Path(tmp) / "kernel-viewer"
+      fixture_dir.mkdir()
+      with (
+          mock.patch.object(sxs_mod.pytest, "skip", side_effect=_raise_skip),
+          mock.patch.object(
+              sxs_mod, "server_exposes_tool", return_value=False
+          ),
+      ):
+        with self.assertRaisesRegex(_SkipError, "kernel_viewer"):
+          sxs_mod.test_journey_capture_is_reproducible(
+              fake_browser,
+              "http://127.0.0.1:8000",
+              "http://127.0.0.1:8000",
+              tmp,
+              [],
+              scenario,
+          )
+
+      probe_context = mock.MagicMock()
+      probe_browser = mock.MagicMock()
+      probe_browser.new_context.return_value = probe_context
+      with (
+          mock.patch.object(sxs_mod.pytest, "skip", side_effect=_raise_skip),
+          mock.patch.object(sxs_mod, "server_exposes_tool", return_value=True),
+          mock.patch.object(
+              sxs_mod, "browser_has_webgpu", return_value=False
+          ),
+      ):
+        with self.assertRaisesRegex(_SkipError, "WebGPU"):
+          sxs_mod.test_journey_capture_is_reproducible(
+              probe_browser,
+              "http://127.0.0.1:8000",
+              "http://127.0.0.1:8000",
+              tmp,
+              [],
+              scenario,
+          )
+      probe_context.close.assert_called_once_with()
+
+      with (
+          mock.patch.object(
+              journeys_mod.pytest, "skip", side_effect=_raise_skip
+          ),
+          mock.patch.object(
+              journeys_mod, "server_exposes_tool", return_value=True
+          ),
+          mock.patch.object(
+              journeys_mod, "browser_has_webgpu", return_value=False
+          ),
+      ):
+        with self.assertRaisesRegex(_SkipError, "WebGPU"):
+          journeys_mod.test_user_journey_state_machine(
+              fake_page,
+              "http://127.0.0.1:8000",
+              tmp,
+              mock.MagicMock(),
+              conftest_mod.BrowserErrors(),
+              scenario,
+          )
 
 
 if __name__ == "__main__":

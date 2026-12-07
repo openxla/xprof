@@ -199,9 +199,7 @@ def _try_parse_cost_estimate(
   try:
     est = json.loads(m.group(1))
     if isinstance(est, dict):
-      flops = float(est.get("flops", 0.0) or 0.0) + float(
-          est.get("transcendentals", 0.0) or 0.0
-      )
+      flops = float(est.get("flops", 0.0) or 0.0)
       bytes_acc = float(est.get("bytes_accessed", 0.0) or 0.0)
       if flops > 0.0 or bytes_acc > 0.0:
         return flops, bytes_acc
@@ -232,7 +230,8 @@ def derive_custom_call_flops_and_bytes(
       - 'derived_from_shapes': Successfully derived contraction FLOPs/bytes.
       - 'opaque_custom_call': Operation is a custom call with unresolvable
         FLOPs.
-      - 'xla_cost_model': Standard XLA operation (not a custom call).
+      - 'xla_cost_model': Standard XLA operation, compiler annotation custom
+        call, or custom call with an explicit backend cost_estimate.
   """
   cat_lower = (category or "").lower()
   name_lower = (name or "").lower()

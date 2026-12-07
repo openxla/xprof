@@ -1,0 +1,87 @@
+:host {
+  display: flex;
+  flex-shrink: 0;
+}
+
+.rsp-rail {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  width: 48px;
+  padding: 10px 0 12px;
+  border-left: 1px solid var(--mat-sys-outline-variant, #e0e2e5);
+  background: var(--mat-sys-surface-container-low, #f8f9fa);
+}
+
+button.rsp-rail-btn.mat-mdc-icon-button,
+button.rsp-rail-collapse.mat-mdc-icon-button {
+  --mdc-icon-button-state-layer-size: 36px;
+  --mdc-icon-button-icon-size: 20px;
+  width: 36px;
+  height: 36px;
+  padding: 8px;
+  color: var(--mat-sys-on-surface-variant, #444746);
+
+  mat-icon {
+    width: 20px;
+    height: 20px;
+    font-size: 20px;
+    line-height: 20px;
+  }
+}
+
+button.rsp-rail-btn.mat-mdc-icon-button.active {
+  background: #d3e3fd;
+  color: #041e49;
+
+  &::before {
+    content: '';
+    position: absolute;
+    top: 7px;
+    right: -6px;
+    bottom: 7px;
+    width: 3px;
+    border-radius: 3px 0 0 3px;
+    background: #0b57d0;
+  }
+}
+
+.rsp-rail-badge {
+  position: absolute;
+  top: 1px;
+  right: 1px;
+  box-sizing: border-box;
+  min-width: 15px;
+  height: 15px;
+  padding: 0 3px;
+  border: 1.5px solid #f8f9fa;
+  border-radius: 999px;
+  color: #fff;
+  font-size: 9.5px;
+  font-weight: 700;
+  line-height: 15px;
+  text-align: center;
+
+  &.tone-warn {
+    background: #d93025;
+  }
+
+  &.tone-info {
+    background: #1a73e8;
+  }
+}
+
+.rsp-rail-spacer {
+  flex: 1;
+}
+
+.rsp-rail-divider {
+  width: 24px;
+  height: 1px;
+  background: #dadce0;
+}
+
+.rsp-rail-collapse mat-icon.collapsed {
+  transform: rotate(180deg);
+}

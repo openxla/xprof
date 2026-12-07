@@ -1,4 +1,5 @@
 load("@rules_proto//proto:defs.bzl", "proto_descriptor_set")
+load("@rules_python//python:py_library.bzl", "py_library")
 load("//plugin/xprof/build_utils:pytype.default.bzl", "pytype_library", "pytype_strict_binary", "pytype_strict_contrib_test", "pytype_strict_library")
 
 package(default_visibility = ["//plugin/xprof/cli:__subpackages__"])
@@ -10,11 +11,12 @@ proto_descriptor_set(
     deps = ["@xla//xla/service:hlo_proto"],
 )
 
-pytype_library(
+py_library(
     name = "hlo_tools",
     srcs = ["hlo_tools.py"],
     data = [":hlo_descriptor_set"],
     # strict_deps = False,
+    # type_checking = True,
     deps = [
         ":xprof_client",  # buildcleaner: keep
         "//plugin/xprof/cli/internal:decorators",
@@ -24,10 +26,11 @@ pytype_library(
     ],
 )
 
-pytype_library(
+py_library(
     name = "xplane_tools",
     srcs = ["xplane_tools.py"],
     # strict_deps = False,
+    # type_checking = True,
     deps = [
         ":xprof_client",  # buildcleaner: keep
         "//plugin/xprof:profile_data",  # buildcleaner: keep
@@ -37,10 +40,11 @@ pytype_library(
     ],
 )
 
-pytype_library(
+py_library(
     name = "kernel_stats_tools",
     srcs = ["kernel_stats_tools.py"],
     # strict_deps = False,
+    # type_checking = True,
     deps = [
         ":xplane_tools",
         ":xprof_client",
@@ -49,10 +53,11 @@ pytype_library(
     ],
 )
 
-pytype_library(
+py_library(
     name = "xprof_client",
     srcs = ["xprof_client.py"],
     # strict_deps = False,
+    # type_checking = True,
     visibility = ["//visibility:public"],
     deps = [
         "//plugin/xprof/cli/internal:decorators",
@@ -61,33 +66,37 @@ pytype_library(
     ],
 )
 
-pytype_library(
+py_library(
     name = "smart_suggestion_tools",
     srcs = ["smart_suggestion_tools.py"],
     # strict_deps = False,
+    # type_checking = True,
     deps = [":xprof_client"],  # buildcleaner: keep
 )
 
-pytype_library(
+py_library(
     name = "llo_parser",
     srcs = ["llo_parser.py"],
 )
 
-pytype_library(
+py_library(
     name = "llo_detectors",
     srcs = ["llo_detectors.py"],
 )
 
-pytype_library(
+py_library(
     name = "llo_report_generator",
     srcs = ["llo_report_generator.py"],
     # strict_deps = False,
+    # type_checking = True,
     deps = [":llo_detectors"],
 )
 
-pytype_library(
+py_library(
     name = "events_db_sql",
     srcs = ["events_db_sql.py"],
+    # strict_deps = False,
+    # type_checking = True,
     deps = [
         "//plugin/xprof/cli/tools/oss:events_db_tool",
         "@pypi//duckdb",

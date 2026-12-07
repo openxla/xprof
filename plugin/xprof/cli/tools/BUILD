@@ -233,6 +233,7 @@ py_library(
     # type_checking = True,
     deps = [
         ":get_top_hlo_ops_tool",
+        "//plugin/xprof/cli/internal:hlo_graph_db",
         "//plugin/xprof/cli/internal/oss:hlo_tools",
     ],
 )
@@ -253,6 +254,7 @@ py_library(
     # type_checking = True,
     deps = [
         ":get_top_hlo_ops_tool",
+        "//plugin/xprof/cli/internal:hlo_graph_db",
         "//plugin/xprof/cli/internal/oss:hlo_tools",
     ],
 )

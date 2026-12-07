@@ -20,6 +20,35 @@ class HloShapeUtilsTest(parameterized.TestCase):
         [("bf16", [4, 4096, 2048]), ("bf16", [2048, 4096])],
     )
 
+  def test_parse_and_derive_buffer_output_shape(self):
+    expr = (
+        "%custom-call.1 = b(bf16[4,4096,4096]) custom-call("
+        "bf16[4,4096,2048] %p0, bf16[2048,4096] %p1)"
+    )
+    out_shape, operand_shapes = hlo_shape_utils.parse_hlo_tensor_shapes(expr)
+    self.assertEqual(out_shape, ("bf16", [4, 4096, 4096]))
+    self.assertEqual(
+        operand_shapes,
+        [("bf16", [4, 4096, 2048]), ("bf16", [2048, 4096])],
+    )
+    flops, bytes_acc, provenance = (
+        hlo_shape_utils.derive_custom_call_flops_and_bytes(
+            expr, category="custom-call", name="%custom-call.1"
+        )
+    )
+    self.assertEqual(provenance, "derived_from_shapes")
+    self.assertEqual(flops, float(2 * 4 * 4096 * 4096 * 2048))
+    self.assertEqual(
+        bytes_acc,
+        float(2 * (4 * 4096 * 4096 + 4 * 4096 * 2048 + 2048 * 4096)),
+    )
+
+  def test_parse_empty_buffer_output_shape(self):
+    expr = "%custom-call.2 = b() custom-call(f32[8] %p0)"
+    out_shape, operand_shapes = hlo_shape_utils.parse_hlo_tensor_shapes(expr)
+    self.assertIsNone(out_shape)
+    self.assertEqual(operand_shapes, [("f32", [8])])
+
   def test_derive_custom_call_flops_and_bytes_contraction(self):
     expr = (
         "%custom-call.1 = bf16[4,4096,4096] custom-call("

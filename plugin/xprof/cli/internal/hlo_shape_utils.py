@@ -27,6 +27,7 @@ DTYPE_BYTES: dict[str, int | float] = {
     "f8e4m3fnuz": 1,
     "f8e5m2": 1,
     "f8e5m2fnuz": 1,
+    "f8e5m3fnu": 1,
     "bf16": 2,
     "f16": 2,
     "s16": 2,
@@ -97,12 +98,14 @@ def parse_hlo_tensor_shapes(
   lhs_rhs = expression.split("=", 1)
   rhs = lhs_rhs[1].strip()
 
-  # Split at the '(' that starts the operand list (skipping tuple output shapes
-  # like '(bf16[4,4096,4096], s32[4]) custom-call(...)').
-  if rhs.startswith("("):
+  # Split at the '(' that starts the operand list (skipping tuple and buffer
+  # output shapes like '(bf16[4,4096,4096], s32[4]) custom-call(...)' or
+  # 'b(bf16[4,4096,4096]) custom-call(...)').
+  if rhs.startswith(("(", "b(")):
     depth = 0
     tuple_end = -1
-    for idx, ch in enumerate(rhs):
+    for idx in range(rhs.find("("), len(rhs)):
+      ch = rhs[idx]
       if ch == "(":
         depth += 1
       elif ch == ")":

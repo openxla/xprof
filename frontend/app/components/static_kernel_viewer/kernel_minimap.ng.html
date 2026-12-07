@@ -1,7 +1,7 @@
 <div
   *ngIf="state as s"
   class="minimap-bar"
-  [class.is-dragging]="isDragging"
+  [class.is-dragging]="isDragActive"
   [class.has-pallas]="s.hasPallasPrimitives"
   [class.has-both-scopes]="s.hasBothScopeRows"
   [attr.data-palette]="s.theme.paletteName"
@@ -79,7 +79,7 @@
       #trackElement
       class="minimap-track"
       [style.height.px]="s.layout.trackHeightPx"
-      [class.dragging-pan]="isDragging && dragMode === 'pan'"
+      [class.dragging-pan]="isPanDragActive"
       [class.dragging-resize]="isDragging && (dragMode === 'resize-left' || dragMode === 'resize-right')"
       [class.dragging-scrub]="isDragging && dragMode === 'scrub'"
       (mousedown)="onTrackMouseDown($event)"
@@ -176,7 +176,8 @@
 
       <div
         class="minimap-lens"
-        [class.dragging]="isDragging && dragMode === 'pan'"
+        [class.dragging]="isPanDragActive"
+        [class.over-marker]="!isDragActive && !!hoverInfo?.markerKey"
         [class.at-start]="s.lensLeftPercent <= 0.5"
         [class.at-end]="s.lensLeftPercent + s.lensWidthPercent >= 99.5"
         [style.left.%]="s.lensLeftPercent"

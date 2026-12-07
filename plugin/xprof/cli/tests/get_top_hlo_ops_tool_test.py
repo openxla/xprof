@@ -4,7 +4,9 @@ These tests verify that the tool correctly flattens the HLO OpProfile tree
 and sorts operations by different criteria (Time, FLOPs, Memory).
 """
 
+from collections.abc import Callable
 import json
+from typing import Any
 from unittest import mock
 
 from absl.testing import absltest
@@ -12,7 +14,61 @@ from absl.testing import parameterized
 from xprof.cli.internal import decorators
 from xprof.cli.internal.oss import xprof_client
 from xprof.cli.tools import get_top_hlo_ops_tool
+from xprof.protobuf import hlo_stats_pb2
 from xprof.protobuf import op_profile_pb2
+
+
+def _hlo_stats_bytes() -> bytes:
+  """Returns a serialized HloStatsDatabase with three top-level ops."""
+  db = hlo_stats_pb2.HloStatsDatabase()
+  rows = [
+      # (rank, name, category, self_time_us, flops, parent_op_name)
+      (1, "fusion.53", "loop fusion", 300.0, 10.0, ""),
+      (2, "convolution.1", "convolution", 200.0, 1000.0, ""),
+      (3, "copy.2", "data formatting", 100.0, 50.0, ""),
+      # Nested rows are time on another core and must not be ranked.
+      (0, "sc_op.1", "sparse", 900.0, 9000.0, "fusion.53"),
+  ]
+  for rank, name, category, self_us, flops, parent in rows:
+    record = db.hlo_stats_record.add()
+    record.rank = rank
+    record.hlo_expression = f"%{name} = f32[8] {category}(f32[8] %p0)"
+    record.hlo_category = category
+    record.occurrences = 4
+    record.total_self_time_in_us = self_us
+    record.flops_v2 = flops
+    record.parent_op_name = parent
+  return db.SerializeToString()
+
+
+def _fetch_with(
+    *,
+    op_profile_error: Exception | None = None,
+    op_profile_result: Any = (None, None),
+    hlo_stats_error: Exception | None = None,
+    hlo_stats_bytes: bytes | None = None,
+) -> Callable[..., Any]:
+  """Returns a fake `fetch` that serves op_profile and hlo_stats results.
+
+  Args:
+    op_profile_error: Error raised for op_profile fetches, if set.
+    op_profile_result: Result returned for op_profile fetches.
+    hlo_stats_error: Error raised for hlo_stats fetches, if set.
+    hlo_stats_bytes: Serialized hlo_stats data; defaults to
+      `_hlo_stats_bytes()`.
+  """
+  hlo_stats = _hlo_stats_bytes() if hlo_stats_bytes is None else hlo_stats_bytes
+
+  def _fetch(tool_name, **unused_kwargs):
+    if tool_name == "hlo_stats.json":
+      if hlo_stats_error:
+        raise hlo_stats_error
+      return (None, hlo_stats)
+    if op_profile_error:
+      raise op_profile_error
+    return op_profile_result
+
+  return _fetch
 
 
 class GetTopHloOpsToolTest(parameterized.TestCase):
@@ -473,6 +529,246 @@ class GetTopHloOpsToolTest(parameterized.TestCase):
     self.assertEqual(op["source_file"], "jax/experimental/pallas/ops.py")
     self.assertEqual(op["source_line"], 128)
     self.assertEqual(op["stack_frame"], "run_step -> pallas_call")
+
+  def _fetched_tools(self):
+    return [
+        c.kwargs["tool_name"] for c in self.mock_client.fetch.call_args_list
+    ]
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="rpc_not_found_status",
+          error_factory=lambda: RPCException("op_profile not found", 5),
+      ),
+      dict(
+          testcase_name="rpc_not_found_other_message",
+          error_factory=lambda: RPCException("missing profile data", 5),
+      ),
+      dict(
+          testcase_name="missing_op_profile_message",
+          error_factory=lambda: Exception(
+              "/XprofAnalysisService.GetProfileData : APP_ERROR(5)"
+              " op_profile not found"
+          ),
+      ),
+  )
+  def test_op_profile_not_found_falls_back_to_hlo_stats(self, error_factory):
+    self.mock_client.fetch.side_effect = _fetch_with(
+        op_profile_error=error_factory()
+    )
+
+    result = json.loads(
+        get_top_hlo_ops_tool.get_top_hlo_ops("test_session", limit=2)
+    )
+
+    self.assertContainsSubset(
+        {
+            "source": "hlo_stats",
+            "top_by_bytes_accessed": [],
+            "unavailable_metrics": ["bytes_accessed"],
+            "truncated": True,
+            "total_records": 3,
+            "total_self_time_ms_all_records": 0.6,
+        },
+        result,
+    )
+    self.assertIn("op_profile is unavailable", result["note"])
+    self.assertEqual(
+        {
+            "top_by_time": [
+                (op["name"], op["total_self_time_ms"])
+                for op in result["top_by_time"]
+            ],
+            "top_by_flops": [op["name"] for op in result["top_by_flops"]],
+        },
+        {
+            "top_by_time": [("fusion.53", 0.3), ("convolution.1", 0.2)],
+            "top_by_flops": ["convolution.1", "copy.2"],
+        },
+    )
+    self.assertEqual(self._fetched_tools(), ["op_profile", "hlo_stats.json"])
+
+  def test_empty_op_profile_falls_back_to_hlo_stats_with_filters(self):
+    self.mock_client.fetch.side_effect = _fetch_with()
+
+    result = json.loads(
+        get_top_hlo_ops_tool.get_top_hlo_ops(
+            "test_session",
+            category_filter="Convolution",
+            op_name="%convolution",
+        )
+    )
+
+    self.assertEqual(result["source"], "hlo_stats")
+    self.assertEqual(
+        [op["name"] for op in result["top_by_time"]], ["convolution.1"]
+    )
+    self.assertEqual(
+        self._fetched_tools(),
+        ["op_profile", "hlo_op_profile.json", "hlo_stats.json"],
+    )
+
+  def test_op_profile_available_does_not_use_hlo_stats(self):
+    self.mock_client.fetch.return_value = (
+        None,
+        self._create_fake_profile().SerializeToString(),
+    )
+
+    result = json.loads(get_top_hlo_ops_tool.get_top_hlo_ops("test_session"))
+
+    self.assertNotIn("source", result)
+    self.assertEqual(result["metric_semantics"]["source"], "op_profile")
+    self.assertEqual(self._fetched_tools(), ["op_profile"])
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="rpc_not_found_and_hlo_stats_rpc_error",
+          op_error_factory=lambda: RPCException("op_profile not found", 5),
+          hlo_error_factory=lambda: RPCException("hlo_stats not found", 5),
+          hlo_stats_bytes=None,
+          expected_op_error="op_profile not found",
+          expected_hlo_error="hlo_stats not found",
+      ),
+      dict(
+          testcase_name="message_match_and_empty_hlo_stats",
+          op_error_factory=lambda: Exception(
+              "/XprofAnalysisService.GetProfileData : APP_ERROR(5)"
+              " op_profile not found"
+          ),
+          hlo_error_factory=lambda: None,
+          hlo_stats_bytes=b"",
+          expected_op_error="op_profile not found",
+          expected_hlo_error="No HLO stats records found",
+      ),
+  )
+  def test_op_profile_and_hlo_stats_missing_returns_no_data(
+      self,
+      op_error_factory,
+      hlo_error_factory,
+      hlo_stats_bytes,
+      expected_op_error,
+      expected_hlo_error,
+  ):
+    self.mock_client.fetch.side_effect = _fetch_with(
+        op_profile_error=op_error_factory(),
+        hlo_stats_error=hlo_error_factory(),
+        hlo_stats_bytes=hlo_stats_bytes,
+    )
+
+    result = json.loads(get_top_hlo_ops_tool.get_top_hlo_ops("test_session"))
+
+    self.assertContainsSubset(
+        {
+            "status": "NO_DATA",
+            "top_by_time": [],
+            "top_by_flops": [],
+            "top_by_bytes_accessed": [],
+            "total_matched": 0,
+            "total_records": 0,
+            "returned_records": 0,
+            "total_self_time_ms_all_records": 0.0,
+            "truncated": False,
+        },
+        result,
+    )
+    self.assertRegex(
+        result["error"],
+        f"(?s){expected_op_error}.*hlo_stats fallback also failed.*"
+        f"{expected_hlo_error}",
+    )
+    self.assertEqual(self._fetched_tools(), ["op_profile", "hlo_stats.json"])
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="rpc_deadline_exceeded",
+          error_factory=lambda: RPCException("deadline exceeded", 4),
+          expected_regex="deadline exceeded",
+      ),
+      dict(
+          testcase_name="non_rpc_backend_error",
+          error_factory=lambda: Exception("INTERNAL: backend crashed"),
+          expected_regex="backend crashed",
+      ),
+  )
+  def test_other_op_profile_error_raises_runtime_error_without_fallback(
+      self, error_factory, expected_regex
+  ):
+    self.mock_client.fetch.side_effect = _fetch_with(
+        op_profile_error=error_factory()
+    )
+
+    with self.assertRaisesRegex(RuntimeError, expected_regex):
+      get_top_hlo_ops_tool.get_top_hlo_ops("test_session")
+    self.assertEqual(self._fetched_tools(), ["op_profile"])
+
+  def test_file_not_found_re_raises_without_fallback(self):
+    self.mock_client.fetch.side_effect = _fetch_with(
+        op_profile_error=FileNotFoundError("Path not found: /nonexistent")
+    )
+
+    with self.assertRaisesRegex(FileNotFoundError, "Path not found"):
+      get_top_hlo_ops_tool.get_top_hlo_ops("/nonexistent")
+    self.assertEqual(self._fetched_tools(), ["op_profile"])
+
+  def test_generic_rpc_not_found_and_hlo_stats_error_re_raises_rpc_error(self):
+    self.mock_client.fetch.side_effect = _fetch_with(
+        op_profile_error=RPCException("session not found", 5),
+        hlo_stats_error=RPCException("session not found", 5),
+    )
+
+    with self.assertRaisesRegex(RPCException, "session not found"):
+      get_top_hlo_ops_tool.get_top_hlo_ops("missing_session")
+    self.assertEqual(self._fetched_tools(), ["op_profile", "hlo_stats.json"])
+
+  @parameterized.named_parameters(
+      dict(testcase_name="tuple_empty_bytes", op_profile_result=(0, b"")),
+      dict(testcase_name="tuple_empty_str", op_profile_result=(0, "")),
+      dict(testcase_name="tuple_none", op_profile_result=(0, None)),
+      dict(testcase_name="raw_empty_bytes", op_profile_result=b""),
+  )
+  def test_empty_op_profile_and_failed_hlo_stats_raises_file_not_found(
+      self, op_profile_result
+  ):
+    self.mock_client.fetch.side_effect = _fetch_with(
+        op_profile_result=op_profile_result,
+        hlo_stats_error=RuntimeError("hlo_stats unavailable"),
+    )
+
+    with self.assertRaisesRegex(
+        FileNotFoundError,
+        r"No HLO op_profile found.*The hlo_stats fallback also failed:.*"
+        r"hlo_stats unavailable",
+    ):
+      get_top_hlo_ops_tool.get_top_hlo_ops("empty_session")
+    self.assertEqual(
+        self._fetched_tools(),
+        ["op_profile", "hlo_op_profile.json", "hlo_stats.json"],
+    )
+
+  def test_none_op_profile_and_failed_hlo_stats_raises_runtime_error(self):
+    self.mock_client.fetch.side_effect = _fetch_with(
+        op_profile_result=None,
+        hlo_stats_error=RuntimeError("hlo_stats unavailable"),
+    )
+
+    with self.assertRaisesRegex(
+        RuntimeError,
+        r"Failed to fetch op_profile: None\..*The hlo_stats fallback also"
+        r" failed:.*hlo_stats unavailable",
+    ):
+      get_top_hlo_ops_tool.get_top_hlo_ops("none_session")
+    self.assertEqual(
+        self._fetched_tools(),
+        ["op_profile", "hlo_op_profile.json", "hlo_stats.json"],
+    )
+
+
+class RPCException(Exception):  # pylint: disable=g-bad-exception-name
+  """Stand-in for an RPC library exception, matched by class name."""
+
+  def __init__(self, message: str, application_error: int):
+    super().__init__(message)
+    self.application_error = application_error
 
 
 if __name__ == "__main__":

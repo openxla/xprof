@@ -1241,7 +1241,7 @@ def detect_layout_mismatch_copies(
           recommendation = "".join(recommendation_parts)
 
           self_time_ms = metrics.get("total_self_time_ms", 0.0)
-          bytes_accessed = metrics.get("bytes_accessed", 0)
+          bytes_accessed = metrics.get("bytes_accessed") or 0
 
           bottleneck_entry = BottleneckEntry(
               instruction_name=instr_name_str,
@@ -1275,7 +1275,7 @@ def detect_layout_mismatch_copies(
 
     sort_format_start = time.time()
     inefficient_ops.sort(
-        key=lambda x: (x["total_self_time_ms"], x["bytes_accessed"]),
+        key=lambda x: (x["total_self_time_ms"], x["bytes_accessed"] or 0),
         reverse=True,
     )
 

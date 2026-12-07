@@ -191,6 +191,7 @@ py_library(
     srcs = ["get_top_hlo_ops_tool.py"],
     # type_checking = True,
     deps = [
+        ":get_hlo_stats_tool",
         "//plugin/xprof/cli/internal:decorators",
         "//plugin/xprof/cli/internal:hlo_shape_utils",
         "//plugin/xprof/cli/internal/oss:xprof_client",

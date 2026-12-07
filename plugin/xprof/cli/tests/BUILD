@@ -180,6 +180,7 @@ py_test(
         "//plugin/xprof/cli/internal:decorators",
         "//plugin/xprof/cli/internal/oss:xprof_client",
         "//plugin/xprof/cli/tools:get_top_hlo_ops_tool",
+        "//plugin/xprof/protobuf:hlo_stats_proto_py",
         "//plugin/xprof/protobuf:op_profile_proto_py",
         "@absl_py//absl/testing:absltest",
         "@absl_py//absl/testing:parameterized",

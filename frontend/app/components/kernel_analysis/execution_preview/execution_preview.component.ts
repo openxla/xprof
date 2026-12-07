@@ -15,10 +15,12 @@ import {MatIconModule} from '@angular/material/icon';
 import {MatInputModule} from '@angular/material/input';
 import {MatSelectModule} from '@angular/material/select';
 import {parseFiniteNumber} from 'org_xprof/frontend/app/common/utils/utils';
+import {documentExecCommand} from 'safevalues/dom';
 import {
   DEFAULT_SAMPLING_COUNTER_SIZE_BITS,
   DEFAULT_SAMPLING_INTERVAL_US,
   DEFAULT_SAMPLING_SCALING,
+  filterValidCounterIndices,
   type PeriodicCounterSamplingOptions,
 } from '../data/data_sampling_info';
 import type {TpuGeneration} from '../data/data_tpu_generations';
@@ -46,6 +48,8 @@ const MAX_INT32 = 2147483647;
 export class ExecutionPreviewComponent implements OnDestroy {
   private readonly cdr = inject(ChangeDetectorRef);
   private copyResetTimer?: ReturnType<typeof setTimeout>;
+  private copyRequestId = 0;
+  private isDestroyed = false;
 
   @Input() estimatedPasses = 1;
   @Input() path = '';
@@ -61,12 +65,22 @@ export class ExecutionPreviewComponent implements OnDestroy {
   @Output() readonly pathChange = new EventEmitter<string>();
   @Output() readonly expandedToggle = new EventEmitter<void>();
 
-  copyState: 'Copy' | 'Copied!' = 'Copy';
+  copyState: 'Copy' | 'Copied!' | 'Copy failed' = 'Copy';
+
+  get copyIcon(): string {
+    if (this.copyState === 'Copied!') {
+      return 'check';
+    }
+    if (this.copyState === 'Copy failed') {
+      return 'error_outline';
+    }
+    return 'content_copy';
+  }
 
   private isSamplingInUse(
     options: PeriodicCounterSamplingOptions | null | undefined,
   ): boolean {
-    return !!(options && options.indices && options.indices.length > 0);
+    return filterValidCounterIndices(options?.indices).length > 0;
   }
 
   private formatSamplingOptions(
@@ -101,9 +115,10 @@ export class ExecutionPreviewComponent implements OnDestroy {
       options.counter_size_bits ?? DEFAULT_SAMPLING_COUNTER_SIZE_BITS;
     protoParts.push(`scaling:${scaling}`);
     protoParts.push(`counter_size_bits:${counterSizeBits}`);
-    if (options.indices && options.indices.length > 0) {
+    const validIndices = filterValidCounterIndices(options.indices);
+    if (validIndices.length > 0) {
       protoParts.push(
-        `${options.indices.map((index) => `indices:${index}`).join(' ')}`,
+        `${validIndices.map((index) => `indices:${index}`).join(' ')}`,
       );
     }
     return protoParts.join(' ');
@@ -155,28 +170,79 @@ options.advanced_configuration = ${configStr}`;
     return this.generateOptions();
   }
 
-  async copyCommand() {
+  async copyCommand(): Promise<void> {
     const command = this.generatedCommand;
-    if (!command || !navigator.clipboard?.writeText) return;
-    try {
-      await navigator.clipboard.writeText(command);
-      this.copyState = 'Copied!';
-      this.cdr.markForCheck();
-      if (this.copyResetTimer !== undefined) {
-        clearTimeout(this.copyResetTimer);
+    if (!command) return;
+
+    const requestId = ++this.copyRequestId;
+    let copied = false;
+    if (navigator.clipboard?.writeText) {
+      try {
+        await navigator.clipboard.writeText(command);
+        copied = true;
+      } catch (err) {
+        console.error('Failed to copy command via Clipboard API:', err);
       }
-      this.copyResetTimer = setTimeout(() => {
-        this.copyState = 'Copy';
-        this.cdr.markForCheck();
-      }, 2000);
+    }
+
+    if (this.isDestroyed || requestId !== this.copyRequestId) {
+      return;
+    }
+
+    if (!copied) {
+      copied = this.copyCommandFallback(command);
+    }
+
+    this.setTransientCopyState(copied ? 'Copied!' : 'Copy failed');
+  }
+
+  private copyCommandFallback(command: string): boolean {
+    const textarea = document.createElement('textarea');
+    textarea.value = command;
+    textarea.setAttribute('readonly', '');
+    textarea.style.position = 'fixed';
+    textarea.style.top = '0';
+    textarea.style.left = '0';
+    textarea.style.width = '1px';
+    textarea.style.height = '1px';
+    textarea.style.opacity = '0';
+    textarea.style.pointerEvents = 'none';
+    const activeElement = document.activeElement;
+    document.body.appendChild(textarea);
+    try {
+      textarea.focus({preventScroll: true});
+      textarea.select();
+      textarea.setSelectionRange(0, command.length);
+      return documentExecCommand(document, 'copy');
     } catch (err) {
-      console.error('Failed to copy command:', err);
+      console.error('Failed to copy command via execCommand:', err);
+      return false;
+    } finally {
+      document.body.removeChild(textarea);
+      if (activeElement instanceof HTMLElement) {
+        activeElement.focus({preventScroll: true});
+      }
     }
   }
 
-  ngOnDestroy() {
+  private setTransientCopyState(state: 'Copied!' | 'Copy failed'): void {
+    this.copyState = state;
+    this.cdr.markForCheck();
     if (this.copyResetTimer !== undefined) {
       clearTimeout(this.copyResetTimer);
+    }
+    this.copyResetTimer = setTimeout(() => {
+      this.copyState = 'Copy';
+      this.copyResetTimer = undefined;
+      this.cdr.markForCheck();
+    }, 2000);
+  }
+
+  ngOnDestroy(): void {
+    this.isDestroyed = true;
+    if (this.copyResetTimer !== undefined) {
+      clearTimeout(this.copyResetTimer);
+      this.copyResetTimer = undefined;
     }
   }
 }

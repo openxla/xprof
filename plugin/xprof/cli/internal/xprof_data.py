@@ -490,22 +490,13 @@ def get_hlo_op_profile(
             if category_str == "unknown" and name.startswith("%"):
               category_str = name.lstrip("%").split(".")[0].split("_")[0]
 
-          category_lower = category_str.lower()
-          name_lower = full_name.lower()
           expr_str = (
               node.xla.expression
               if (node.HasField("xla") and node.xla.expression)
               else ""
           )
-          expr_lower = expr_str.lower()
-          is_custom = (
-              "custom-call" in category_lower
-              or "custom_call" in category_lower
-              or "custom-call" in name_lower
-              or "custom_call" in name_lower
-              or "custom-call" in expr_lower
-              or "custom_call" in expr_lower
-              or "custom_call_target" in expr_lower
+          is_custom = hlo_shape_utils.is_custom_call_op(
+              full_name, category_str, expr_str
           )
 
           occurrences = metrics.occurrences if metrics.occurrences > 0 else 1

@@ -77,6 +77,42 @@ TENSOR_SHAPE_RE = re.compile(
 )
 _TENSOR_SHAPE_RE = TENSOR_SHAPE_RE
 
+# Matches the 'ROOT' and '%name =' prefixes of an HLO instruction, e.g.
+# 'ROOT %add.1 ='. Both are optional.
+_HLO_LHS_RE = re.compile(
+    r"\s*(?:ROOT\s+)?(?:%?[\w.\-]+\s*=)?", re.IGNORECASE
+)
+
+
+def _split_at_operand_list(expression: str) -> tuple[str, str]:
+  """Splits an HLO instruction into its header and its operand list.
+
+  Drops a leading 'ROOT' and '%name =' and splits at the '(' that opens the
+  operand list. Parentheses in a leading tuple or buffer output shape, such as
+  '(f32[8], s32[])' or 'b(f32[8])', and inside layout braces, such as
+  '{1,0:T(8,128)}', are skipped.
+
+  Args:
+    expression: The HLO instruction text.
+
+  Returns:
+    A (header, operands) tuple, such as ('f32[8]{0} custom-call',
+    '(f32[8]{0} %p0)'). If there is no operand list, operands is empty.
+  """
+  lhs = _HLO_LHS_RE.match(expression)
+  rhs = (expression[lhs.end() :] if lhs else expression).strip()
+  # A tuple output shape opens with '(' and a buffer output shape with 'b('.
+  shape_paren_idx = 1 if rhs.startswith("b(") else 0
+  depth = 0
+  for idx, ch in enumerate(rhs):
+    if ch == "(" and depth == 0 and idx > shape_paren_idx:
+      return rhs[:idx], rhs[idx:]
+    if ch in "({":
+      depth += 1
+    elif ch in ")}":
+      depth -= 1
+  return rhs, ""
+
 
 def parse_hlo_tensor_shapes(
     expression: str,
@@ -92,36 +128,12 @@ def parse_hlo_tensor_shapes(
     A tuple of (output_shape, operand_shapes), where each shape is a tuple of
     (dtype_str, dims_list). Returns (None, []) if no shapes can be parsed.
   """
-  if not expression or "=" not in expression:
+  if not expression:
     return None, []
 
-  lhs_rhs = expression.split("=", 1)
-  rhs = lhs_rhs[1].strip()
-
-  # Split at the '(' that starts the operand list (skipping tuple and buffer
-  # output shapes like '(bf16[4,4096,4096], s32[4]) custom-call(...)' or
-  # 'b(bf16[4,4096,4096]) custom-call(...)').
-  if rhs.startswith(("(", "b(")):
-    depth = 0
-    tuple_end = -1
-    for idx in range(rhs.find("("), len(rhs)):
-      ch = rhs[idx]
-      if ch == "(":
-        depth += 1
-      elif ch == ")":
-        depth -= 1
-        if depth == 0:
-          tuple_end = idx
-          break
-    paren_idx = rhs.find("(", tuple_end + 1) if tuple_end != -1 else -1
-  else:
-    paren_idx = rhs.find("(")
-
-  if paren_idx == -1:
+  header_part, operands_part = _split_at_operand_list(expression)
+  if not operands_part:
     return None, []
-
-  header_part = rhs[:paren_idx]
-  operands_part = rhs[paren_idx:]
 
   out_matches = _TENSOR_SHAPE_RE.findall(header_part)
   output_shape: tuple[str, list[int]] | None = None
@@ -211,6 +223,37 @@ def _try_parse_cost_estimate(
   return None
 
 
+def is_custom_call_op(
+    op_name: str,
+    op_category: str = "",
+    expr: str = "",
+) -> bool:
+  """Returns True if an op name, category, or expression is a custom call.
+
+  Args:
+    op_name: The HLO operation name (e.g. '%custom-call.1').
+    op_category: The HLO category string (e.g. 'custom-call').
+    expr: The HLO expression string.
+
+  Returns:
+    True when the operation matches a custom-call name, category, or
+    expression opcode/target.
+  """
+  cat_lower = (op_category or "").lower()
+  name_lower = (op_name or "").lower()
+  expr_lower = (expr or "").lower()
+  header_lower, _ = _split_at_operand_list(expr_lower)
+  return (
+      "custom-call" in cat_lower
+      or "custom_call" in cat_lower
+      or "custom-call" in name_lower
+      or "custom_call" in name_lower
+      or "custom-call" in header_lower
+      or "custom_call" in header_lower
+      or "custom_call_target" in expr_lower
+  )
+
+
 def derive_custom_call_flops_and_bytes(
     expression: str,
     category: str = "",
@@ -236,20 +279,10 @@ def derive_custom_call_flops_and_bytes(
       - 'xla_cost_model': Standard XLA operation, compiler annotation custom
         call, or custom call with an explicit backend cost_estimate.
   """
-  cat_lower = (category or "").lower()
+  if not is_custom_call_op(name, category, expression):
+    return None, None, "xla_cost_model"
   name_lower = (name or "").lower()
   expr_lower = (expression or "").lower()
-  is_custom = (
-      "custom-call" in cat_lower
-      or "custom_call" in cat_lower
-      or "custom-call" in name_lower
-      or "custom_call" in name_lower
-      or "custom-call" in expr_lower
-      or "custom_call_target" in expr_lower
-  )
-
-  if not is_custom:
-    return None, None, "xla_cost_model"
 
   target_match = _CUSTOM_CALL_TARGET_RE.search(expression or "")
   target_lower = target_match.group(1).lower() if target_match else ""
@@ -330,9 +363,7 @@ def derive_custom_call_flops_and_bytes(
                   total_bytes += float(elem_bytes * math.prod(dims))
                 return flops, total_bytes, "derived_from_shapes"
 
-  if is_custom:
-    return None, None, "opaque_custom_call"
-  return None, None, "xla_cost_model"
+  return None, None, "opaque_custom_call"
 
 
 def extract_expressions_from_op_profile_node(

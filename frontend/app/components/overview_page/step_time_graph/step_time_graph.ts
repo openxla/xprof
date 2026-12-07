@@ -55,27 +55,27 @@ export class StepTimeGraph implements AfterViewInit, OnChanges {
   }
 
   drawChart() {
-    if (!this.chartRef) {
+    if (!this.chartRef || !this.chart) {
       return;
     }
 
-    const newWidth =
-        Math.min(MAX_CHART_WIDTH, this.chartRef.nativeElement.offsetWidth);
-
-    if (!this.chart || !this.inputPipelineAnalysis || this.width === newWidth) {
+    if (!this.inputPipelineAnalysis) {
+      this.chart.clearChart?.();
       return;
     }
 
-    const dataTable =
-        new google.visualization.DataTable(this.inputPipelineAnalysis);
-    const columnsIds =
-        dataTable.getTableProperty('step_time_graph_column_ids').split(',');
-    let colors = this.columnColors;
-    this.height = 300;
-    this.inputPipelineAnalysis.p = this.inputPipelineAnalysis.p || {};
-    if ((this.inputPipelineAnalysis.p['hardware_type'] || 'TPU') !== 'TPU') {
-      colors = COLORS_FOR_GPU;
-      this.height = 400;
+    const dataTable = new google.visualization.DataTable(
+      this.inputPipelineAnalysis,
+    );
+    const columnsIds = (
+      dataTable.getTableProperty('step_time_graph_column_ids') || ''
+    )
+      .split(',')
+      .map((id: string) => id.trim())
+      .filter(Boolean);
+    if (columnsIds.length === 0 || dataTable.getNumberOfRows() < 1) {
+      this.chart.clearChart?.();
+      return;
     }
 
     let i = 0;
@@ -85,6 +85,28 @@ export class StepTimeGraph implements AfterViewInit, OnChanges {
         continue;
       }
       i++;
+    }
+
+    if (dataTable.getNumberOfColumns() < 1) {
+      this.chart.clearChart?.();
+      return;
+    }
+
+    const newWidth = Math.min(
+      MAX_CHART_WIDTH,
+      this.chartRef.nativeElement.offsetWidth,
+    );
+    if (this.width === newWidth) {
+      return;
+    }
+    this.width = newWidth;
+
+    let colors = this.columnColors;
+    this.height = 300;
+    this.inputPipelineAnalysis.p = this.inputPipelineAnalysis.p || {};
+    if ((this.inputPipelineAnalysis.p['hardware_type'] || 'TPU') !== 'TPU') {
+      colors = COLORS_FOR_GPU;
+      this.height = 400;
     }
 
     clampDataTableNumericValues(dataTable, /* startCol= */ 1);

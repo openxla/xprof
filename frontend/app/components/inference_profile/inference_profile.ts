@@ -2,6 +2,7 @@ import {
   ChangeDetectionStrategy,
   Component,
   inject,
+  NgZone,
   OnDestroy,
 } from '@angular/core';
 import {ActivatedRoute, Params} from '@angular/router';
@@ -15,10 +16,16 @@ import {
   InferenceProfileTable,
 } from 'org_xprof/frontend/app/common/interfaces/data_table';
 import {type Diagnostics} from 'org_xprof/frontend/app/common/interfaces/diagnostics';
-import {setLoadingState} from 'org_xprof/frontend/app/common/utils/utils';
+import {
+  createSessionIdResolver,
+  getSessionIdFromParams,
+  loadGoogleChartPackages,
+  resolveHostFromParams,
+  setLoadingState,
+} from 'org_xprof/frontend/app/common/utils/utils';
 import {DATA_SERVICE_INTERFACE_TOKEN} from 'org_xprof/frontend/app/services/data_service_v2/data_service_v2_interface';
 import {setCurrentToolStateAction} from 'org_xprof/frontend/app/store/actions';
-import {combineLatest, ReplaySubject} from 'rxjs';
+import {combineLatest, ReplaySubject, Subscription} from 'rxjs';
 import {takeUntil} from 'rxjs/operators';
 
 /** An inference profile component. */
@@ -37,9 +44,10 @@ export class InferenceProfile implements OnDestroy {
   private readonly destroyed = new ReplaySubject<void>(1);
   private readonly throbber = new Throbber(this.tool);
   private readonly dataService = inject(DATA_SERVICE_INTERFACE_TOKEN);
-  private pendingData: InferenceProfileTable[] | null = null;
-  private loadCallbackRegistered = false;
-  private isDestroyed = false;
+  private readonly store = inject(Store);
+  private readonly zone = inject(NgZone);
+  private dataSubscription?: Subscription;
+  private cancelChartLoad?: () => void;
 
   // All the model IDs and data.
   hasBatching = false;
@@ -53,7 +61,6 @@ export class InferenceProfile implements OnDestroy {
   allTensorPatternProperties: InferenceProfileDataProperty[] = [];
   // Selected model.
   selectedIndex = 0;
-  isInitialLoad = true;
   loading = true;
   diagnostics: Diagnostics = {
     info: [],
@@ -77,18 +84,23 @@ export class InferenceProfile implements OnDestroy {
   requestPercentileIndex = 0;
   batchPercentileIndex = 0;
 
-  constructor(
-    route: ActivatedRoute,
-    private readonly store: Store<{}>,
-  ) {
+  constructor() {
+    const route = inject(ActivatedRoute);
+    const resolveSessionId = createSessionIdResolver();
     combineLatest([route.params, route.queryParams])
       .pipe(takeUntil(this.destroyed))
       .subscribe(([params, queryParams]) => {
         const oldSessionId = this.sessionId;
         const oldHost = this.host;
-        this.sessionId = params['sessionId'] || this.sessionId;
-        this.processQueryParams(queryParams);
-        if (this.sessionId !== oldSessionId || this.host !== oldHost) {
+        this.sessionId = resolveSessionId(params, queryParams, this.sessionId);
+        this.processQueryParams(queryParams, oldSessionId);
+        if (this.sessionId !== oldSessionId) {
+          this.selectedIndex = 0;
+          this.requestPercentileIndex = 0;
+          this.batchPercentileIndex = 0;
+          this.requestPercentileColumns = [];
+          this.batchPercentileColumns = [];
+        } else if (this.host !== oldHost) {
           this.selectedIndex = 0;
         }
         this.update();
@@ -96,17 +108,27 @@ export class InferenceProfile implements OnDestroy {
     this.store.dispatch(setCurrentToolStateAction({currentTool: this.tool}));
   }
 
-  processQueryParams(queryParams: Params) {
-    this.sessionId =
-      queryParams['run'] || queryParams['sessionId'] || this.sessionId;
+  processQueryParams(queryParams: Params, prevSessionId = this.sessionId) {
+    this.sessionId = getSessionIdFromParams(
+      undefined,
+      queryParams,
+      this.sessionId,
+    );
     this.tool = queryParams['tag'] || this.tool;
-    this.host = queryParams['host'] || this.host;
+    this.host = resolveHostFromParams(
+      queryParams,
+      prevSessionId,
+      this.sessionId,
+      this.host,
+    );
   }
 
   parseMetadata(metadataOrNull: InferenceProfileTable) {
     if (!metadataOrNull) return false;
-    const metadata = (metadataOrNull as InferenceProfileMetadata)
-      .p as InferenceProfileMetadataProperty;
+    const metadata = (metadataOrNull as InferenceProfileMetadata).p as
+      | InferenceProfileMetadataProperty
+      | undefined;
+    if (!metadata) return false;
     this.hasBatching = metadata.hasBatching === 'true';
     this.hasTensorPattern = metadata.hasTensorPattern === 'true';
 
@@ -121,6 +143,11 @@ export class InferenceProfile implements OnDestroy {
       }
     }
     return parseSuccess;
+  }
+
+  private cancelPendingChartLoad() {
+    this.cancelChartLoad?.();
+    this.cancelChartLoad = undefined;
   }
 
   private resetParsedState() {
@@ -147,8 +174,9 @@ export class InferenceProfile implements OnDestroy {
     // batching related metrics.
     // If tensor pattern is recorded, there is one additional table per model
     // for tensor pattern results.
+    // Newer data replaces data that is still waiting for the chart packages.
+    this.cancelPendingChartLoad();
     if (!data || data.length <= 1) {
-      this.pendingData = null;
       this.resetParsedState();
       this.selectedIndex = 0;
       return false;
@@ -157,21 +185,20 @@ export class InferenceProfile implements OnDestroy {
       typeof google === 'undefined' ||
       typeof google.visualization?.DataTable !== 'function'
     ) {
-      this.pendingData = data;
-      if (typeof google !== 'undefined' && google.charts) {
-        google.charts.safeLoad({'packages': ['corechart', 'table']});
-        if (!this.loadCallbackRegistered) {
-          this.loadCallbackRegistered = true;
-          google.charts.setOnLoadCallback(() => {
-            this.loadCallbackRegistered = false;
-            const latest = this.pendingData;
-            this.pendingData = null;
-            if (!this.isDestroyed && latest && this.parseData(latest)) {
+      this.loading = true;
+      this.cancelChartLoad = loadGoogleChartPackages(
+        ['corechart', 'table'],
+        () => {
+          // The chart loader can call back outside the Angular zone.
+          this.zone.run(() => {
+            this.cancelChartLoad = undefined;
+            if (this.parseData(data)) {
               this.updateView();
             }
+            this.loading = false;
           });
-        }
-      }
+        },
+      );
       return false;
     }
     this.resetParsedState();
@@ -274,15 +301,15 @@ export class InferenceProfile implements OnDestroy {
   }
 
   update() {
-    if (this.isInitialLoad) {
-      setLoadingState(true, this.store, 'Loading inference profile data');
-      this.throbber.start();
-    }
+    this.dataSubscription?.unsubscribe();
+    this.cancelPendingChartLoad();
+    this.loading = true;
+    setLoadingState(true, this.store, 'Loading inference profile data');
+    this.throbber.start();
     // Clear the old data from previous update().
-    this.pendingData = null;
     this.resetParsedState();
 
-    this.dataService
+    this.dataSubscription = this.dataService
       .getData(
         this.sessionId,
         this.tool,
@@ -299,22 +326,30 @@ export class InferenceProfile implements OnDestroy {
         ]),
       )
       .pipe(takeUntil(this.destroyed))
-      .subscribe((data) => {
-        if (this.isInitialLoad) {
+      .subscribe({
+        next: (data) => {
           this.throbber.stop();
           setLoadingState(false, this.store);
-          this.isInitialLoad = false;
-        }
-        this.loading = false;
-        if (!this.parseData(data as InferenceProfileTable[])) return;
-        this.updateView();
+          if (this.parseData(data as InferenceProfileTable[])) {
+            this.updateView();
+            this.loading = false;
+          } else if (!this.cancelChartLoad) {
+            this.loading = false;
+          }
+        },
+        error: (err: unknown) => {
+          console.error('Failed to load inference profile data:', err);
+          this.throbber.setActive(false);
+          setLoadingState(false, this.store);
+          this.resetParsedState();
+          this.loading = false;
+        },
       });
   }
 
   ngOnDestroy() {
     // Unsubscribes all pending subscriptions.
-    this.isDestroyed = true;
-    this.pendingData = null;
+    this.cancelPendingChartLoad();
     setLoadingState(false, this.store);
     this.destroyed.next();
     this.destroyed.complete();

@@ -91,6 +91,47 @@ class HloShapeUtilsTest(parameterized.TestCase):
     self.assertEqual(flops, 68719476736.0)
     self.assertEqual(bytes_acc, 184549376.0)
 
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="excludes_transcendentals_from_flops",
+          cost_json=(
+              '{"flops":"17179869184","transcendentals":"33554432",'
+              '"bytes_accessed":"19464192"}'
+          ),
+          expected_flops=17179869184.0,
+          expected_bytes=19464192.0,
+      ),
+      dict(
+          testcase_name="zero_flops_with_bytes_and_transcendentals",
+          cost_json=(
+              '{"flops":"0","transcendentals":"4096","bytes_accessed":"8192"}'
+          ),
+          expected_flops=0.0,
+          expected_bytes=8192.0,
+      ),
+  )
+  def test_derive_cost_estimate_excludes_transcendentals(
+      self,
+      cost_json: str,
+      expected_flops: float,
+      expected_bytes: float,
+  ):
+    expr = (
+        "%attn.1 = bf16[32,1024,128] custom-call(bf16[32,1024,128] %q,"
+        ' bf16[32,1024,128] %k, bf16[32,1024,128] %v),'
+        ' custom_call_target="tpu_custom_call",'
+        ' backend_config={"custom_call_config":'
+        f'{{"cost_estimate":{cost_json}}}}}'
+    )
+    flops, bytes_acc, provenance = (
+        hlo_shape_utils.derive_custom_call_flops_and_bytes(
+            expr, category="custom-call", name="%attn.1"
+        )
+    )
+    self.assertEqual(provenance, "xla_cost_model")
+    self.assertEqual(flops, expected_flops)
+    self.assertEqual(bytes_acc, expected_bytes)
+
 
 if __name__ == "__main__":
   absltest.main()

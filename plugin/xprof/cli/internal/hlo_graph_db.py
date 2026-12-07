@@ -424,6 +424,13 @@ class _TextInstruction:
     self.is_root = is_root
 
 
+def _decode_bytes_or_str(raw: bytes | bytearray | str) -> str:
+  """Decodes UTF-8 bytes into a string, ignoring invalid byte sequences."""
+  if isinstance(raw, (bytes, bytearray)):
+    return raw.decode("utf-8", errors="ignore")
+  return str(raw)
+
+
 # Modes accepted by `HloGraphDb.query`. 'search' and 'filter' share the default
 # instruction search branch; 'hotspots' is an alias of 'critical_path'.
 _VALID_QUERY_MODES = frozenset({
@@ -774,8 +781,15 @@ class HloGraphDb:
       for cc in called_tuple:
         self.comp_callers.setdefault(cc, []).append(rec.id)
 
-  def _ensure_all_indexed(self) -> None:
-    """Indexes all remaining unindexed computations on demand."""
+  def ensure_all_indexed(self) -> None:
+    """Indexes all computations that are not indexed yet.
+
+    `from_text` and `from_proto` index only the entry computation. They index
+    the other computations when a lookup needs them. Call this method before
+    you read the public maps (for example `comp_instr_ids` or `id_to_instr`)
+    when you need all computations of the module in them. Calls after the
+    first one have no effect.
+    """
     while self._unindexed_comp_map:
       c_name, comp = self._unindexed_comp_map.popitem()
       self._index_proto_computation(comp, comp_name=c_name)
@@ -874,7 +888,7 @@ class HloGraphDb:
     if isinstance(identifier, int):
       if identifier in self.id_to_instr:
         return identifier
-      self._ensure_all_indexed()
+      self.ensure_all_indexed()
       return identifier if identifier in self.id_to_instr else None
 
     clean = identifier.strip()
@@ -923,28 +937,32 @@ class HloGraphDb:
 
   def _resolve_backend_config(self, instr: Any) -> str:
     """Extracts backend_config string or payload from an instruction proto."""
+    if hasattr(instr, "HasField"):
+      try:
+        has_payload = bool(instr.HasField("backend_config_payload"))
+      except ValueError:
+        has_payload = False
+      if has_payload:
+        payload = instr.backend_config_payload
+        source = None
+        if hasattr(payload, "WhichOneof"):
+          try:
+            source = payload.WhichOneof("payload_source")
+          except ValueError:
+            source = None
+        if source == "value":
+          return _decode_bytes_or_str(payload.value)
+        if source == "id":
+          if self._hlo_module_proto is None:
+            return ""
+          payloads = getattr(self._hlo_module_proto, "payloads", ())
+          payload_id = int(payload.id)
+          if 0 <= payload_id < len(payloads):
+            return _decode_bytes_or_str(payloads[payload_id])
+          return ""
     backend_cfg = getattr(instr, "backend_config", b"")
     if backend_cfg:
-      if isinstance(backend_cfg, bytes):
-        cfg_str = backend_cfg.decode("utf-8", errors="ignore")
-      else:
-        cfg_str = str(backend_cfg)
-      if cfg_str:
-        return cfg_str
-    payload_id = getattr(instr, "backend_config_payload", None)
-    if payload_id is not None and self._hlo_module_proto is not None:
-      payloads = getattr(self._hlo_module_proto, "payloads", ())
-      try:
-        pid = int(payload_id)
-        if 0 <= pid < len(payloads):
-          p_val = payloads[pid]
-          return (
-              p_val.decode("utf-8", errors="ignore")
-              if isinstance(p_val, bytes)
-              else str(p_val)
-          )
-      except (ValueError, TypeError):
-        pass
+      return _decode_bytes_or_str(backend_cfg)
     return ""
 
   def _resolve_source_location(self, instr: Any) -> tuple[str, int]:
@@ -1265,7 +1283,7 @@ class HloGraphDb:
       self, source: str, target: str, max_depth: int = 50
   ) -> dict[str, Any]:
     """Finds a directed or undirected shortest path between ops."""
-    self._ensure_all_indexed()
+    self.ensure_all_indexed()
     src_id = self.resolve_node_id(source)
     dst_id = self.resolve_node_id(target)
     if src_id is None or dst_id is None:
@@ -1663,7 +1681,7 @@ class HloGraphDb:
       return self._sqlite_conn
 
     # Unconditionally index all computations for SQLite queries.
-    self._ensure_all_indexed()
+    self.ensure_all_indexed()
 
     conn = sqlite3.connect(":memory:")
     conn.row_factory = sqlite3.Row

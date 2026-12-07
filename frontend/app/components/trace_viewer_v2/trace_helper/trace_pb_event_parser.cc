@@ -32,6 +32,7 @@
 #endif
 #include "frontend/app/components/trace_viewer_v2/helper/time_formatter.h"
 #include "frontend/app/components/trace_viewer_v2/timeline/data_provider.h"
+#include "frontend/app/components/trace_viewer_v2/timeline/time_range.h"
 #include "frontend/app/components/trace_viewer_v2/timeline/timeline.h"
 #include "frontend/app/components/trace_viewer_v2/trace_helper/trace_event.h"
 #include "frontend/app/components/trace_viewer_v2/trace_helper/trace_event_parser_core.h"
@@ -265,6 +266,7 @@ struct IncrementalParserSession {
   std::optional<std::pair<Milliseconds, Milliseconds>> full_timespan;
   bool has_pending_full_timespan_update = false;
   bool is_initial_load = true;
+  bool is_active = false;
   bool mpmd_pipeline_view = false;
   bool appended_any_batch = false;
   // Complete, async, and counter events (excluding process/thread metadata)
@@ -315,6 +317,7 @@ struct IncrementalParserSession {
     full_timespan = std::nullopt;
     has_pending_full_timespan_update = false;
     is_initial_load = true;
+    is_active = false;
     mpmd_pipeline_view = false;
     appended_any_batch = false;
     track_events_unmarshaled = 0;
@@ -1160,6 +1163,13 @@ void BeginIncrementalTraceEvents(
     DataProvider& data_provider, Timeline& timeline) {
   IncrementalParserSession& session = GetIncrementalSession();
   session.Reset();
+  if (visible_range_from_url.has_value() &&
+      timeline.ShouldIgnoreStaleFilteredRefetch()) {
+    data_provider.FinishIncrementalLoad();
+    timeline.set_is_incremental_loading(false);
+    return;
+  }
+  session.is_active = true;
   session.is_initial_load = !data_provider.HasKnownTracks() ||
                             (timeline.visible_range() == TimeRange::Zero());
   session.visible_range_from_url = visible_range_from_url;
@@ -1186,6 +1196,9 @@ void BeginIncrementalTraceEvents(
     }
   }
   if (session.filter_range_ps.has_value()) {
+    // Snapshot the committed state before mutating active tracks below so a
+    // cancelled refetch can roll it back.
+    timeline.PrepareForFilteredRefetch();
     absl::flat_hash_set<std::pair<ProcessId, ThreadId>> active_tracks =
         timeline.ComputeActiveTracksForFetch(/*include_vertical_margin=*/true);
     absl::flat_hash_set<ProcessId> active_pids;
@@ -1204,8 +1217,10 @@ void BeginIncrementalTraceEvents(
     } else {
       timeline.ClearLoadedActiveTracks();
     }
-    timeline.PrepareForFilteredRefetch();
   } else {
+    if (!session.is_initial_load) {
+      timeline.PrepareForUnfilteredRefetch();
+    }
     timeline.ClearLoadedActiveTracks();
     timeline.set_stash_full_overview_on_next_update(false);
   }
@@ -1259,6 +1274,9 @@ size_t GetZstdDecompressorCapacityForTest() {
 
 bool ShouldEnqueueCompressedFrameIncremental() {
   IncrementalParserSession& session = GetIncrementalSession();
+  if (!session.is_active) {
+    return false;
+  }
   if (!session.is_initial_load &&
       !session.cached_cumulative_interned_strings.empty()) {
     session.using_cached_cumulative_strings = true;
@@ -1276,6 +1294,9 @@ void AppendCompressedTraceEventsIncremental(uintptr_t data_ptr,
     return;
   }
   IncrementalParserSession& session = GetIncrementalSession();
+  if (!session.is_active) {
+    return;
+  }
   if (session.using_cached_trace_store) {
     ++session.next_enqueued_frame_index;
     return;
@@ -1316,9 +1337,11 @@ bool StepIncrementalTraceEvents(size_t max_events_per_step,
     max_events_per_step = 1;
   }
   IncrementalParserSession& session = GetIncrementalSession();
+  if (!session.is_active) {
+    return false;
+  }
   if (session.filter_range_ps.has_value() &&
-      timeline.is_showing_full_overview() &&
-      !timeline.stash_full_overview_on_next_update()) {
+      timeline.ShouldIgnoreStaleFilteredRefetch()) {
     CancelIncrementalTraceEvents(data_provider, timeline);
     return false;
   }
@@ -1551,7 +1574,7 @@ void CancelIncrementalTraceEvents(DataProvider& data_provider,
                                   Timeline& timeline) {
   data_provider.FinishIncrementalLoad();
   GetIncrementalSession().Reset();
-  timeline.set_is_incremental_loading(false);
+  timeline.CancelPendingRefetch();
 }
 
 #ifdef __EMSCRIPTEN__
@@ -1561,13 +1584,50 @@ void CancelIncrementalTraceEvents() {
 }
 #endif
 
+void FailIncrementalTraceEvents(DataProvider& data_provider,
+                                Timeline& timeline) {
+  data_provider.FinishIncrementalLoad();
+  GetIncrementalSession().Reset();
+  timeline.FailPendingRefetch();
+}
+
+#ifdef __EMSCRIPTEN__
+void FailIncrementalTraceEvents() {
+  FailIncrementalTraceEvents(Application::Instance().data_provider(),
+                             Application::Instance().timeline());
+}
+#endif
+
+void ResetIncrementalTraceEvents(DataProvider& data_provider) {
+  data_provider.FinishIncrementalLoad();
+  IncrementalParserSession& session = GetIncrementalSession();
+  session.Reset();
+  session.ClearPersistentCache();
+}
+
+#ifdef __EMSCRIPTEN__
+void ResetIncrementalTraceEvents() {
+  ResetIncrementalTraceEvents(Application::Instance().data_provider());
+}
+#endif
+
 bool FinishIncrementalTraceEvents(DataProvider& data_provider,
                                   Timeline& timeline) {
   IncrementalParserSession& session = GetIncrementalSession();
-  if (session.filter_range_ps.has_value() &&
-      timeline.is_showing_full_overview() &&
-      !timeline.stash_full_overview_on_next_update()) {
-    CancelIncrementalTraceEvents(data_provider, timeline);
+  auto abort_if_inactive_or_stale = [&]() -> bool {
+    if (!session.is_active) {
+      data_provider.FinishIncrementalLoad();
+      session.Reset();
+      return true;
+    }
+    if (session.filter_range_ps.has_value() &&
+        timeline.ShouldIgnoreStaleFilteredRefetch()) {
+      CancelIncrementalTraceEvents(data_provider, timeline);
+      return true;
+    }
+    return false;
+  };
+  if (abort_if_inactive_or_stale()) {
     return timeline.full_trace_loaded();
   }
   session.in_finish_drain = true;
@@ -1575,10 +1635,7 @@ bool FinishIncrementalTraceEvents(DataProvider& data_provider,
   while (StepIncrementalTraceEvents(kFinishMaxEventsPerStep, data_provider,
                                     timeline)) {
   }
-  if (session.filter_range_ps.has_value() &&
-      timeline.is_showing_full_overview() &&
-      !timeline.stash_full_overview_on_next_update()) {
-    CancelIncrementalTraceEvents(data_provider, timeline);
+  if (abort_if_inactive_or_stale()) {
     return timeline.full_trace_loaded();
   }
   data_provider.MarkFinishingIncrementalLoad();
@@ -1654,8 +1711,10 @@ bool FinishIncrementalTraceEvents() {
 }
 #endif
 
-bool RestoreFullTraceOverviewIfAvailable(Timeline& timeline) {
+bool RestoreFullTraceOverviewIfAvailable(DataProvider& data_provider,
+                                         Timeline& timeline) {
   if (timeline.RestoreSavedFullOverview()) {
+    data_provider.FinishIncrementalLoad();
     GetIncrementalSession().Reset();
     return true;
   }
@@ -1665,6 +1724,7 @@ bool RestoreFullTraceOverviewIfAvailable(Timeline& timeline) {
 #ifdef __EMSCRIPTEN__
 bool RestoreFullTraceOverviewIfAvailable() {
   return RestoreFullTraceOverviewIfAvailable(
+      Application::Instance().data_provider(),
       Application::Instance().timeline());
 }
 #endif
@@ -1673,6 +1733,11 @@ void ParseAndProcessCompressedTraceEvents(
     uintptr_t data_ptr, size_t data_size,
     std::optional<std::pair<Milliseconds, Milliseconds>> visible_range_from_url,
     DataProvider& data_provider, Timeline& timeline) {
+  if (visible_range_from_url.has_value() &&
+      timeline.ShouldIgnoreStaleFilteredRefetch()) {
+    timeline.set_is_incremental_loading(false);
+    return;
+  }
   const bool is_initial_load =
       (timeline.last_fetch_request_range() == TimeRange::Zero());
   GetIncrementalSession().ClearPersistentCache();
@@ -1746,6 +1811,12 @@ EMSCRIPTEN_BINDINGS(trace_pb_event_parser) {
   emscripten::function(
       "cancelIncrementalTraceEvents",
       static_cast<void (*)()>(&traceviewer::CancelIncrementalTraceEvents));
+  emscripten::function(
+      "failIncrementalTraceEvents",
+      static_cast<void (*)()>(&traceviewer::FailIncrementalTraceEvents));
+  emscripten::function(
+      "resetIncrementalTraceEvents",
+      static_cast<void (*)()>(&traceviewer::ResetIncrementalTraceEvents));
   emscripten::function("restoreFullTraceOverviewIfAvailable",
                        static_cast<bool (*)()>(
                            &traceviewer::RestoreFullTraceOverviewIfAvailable));

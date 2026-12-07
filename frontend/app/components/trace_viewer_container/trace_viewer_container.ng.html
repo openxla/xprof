@@ -239,6 +239,25 @@
       </button>
     </mat-menu>
   </div>
+  <div class="main-content-wrapper">
+    <mat-drawer-container
+      class="right-panel-drawer-container"
+      [hasBackdrop]="false">
+      <mat-drawer
+        class="right-panel-drawer"
+        position="end"
+        mode="side"
+        disableClose
+        [autoFocus]="false"
+        [opened]="isRightSidePanelOpen">
+        <div
+          class="right-panel-card"
+          role="complementary"
+          aria-label="Right Side Panel">
+          <ng-content select="[rightSidePanelContent]"></ng-content>
+        </div>
+      </mat-drawer>
+      <mat-drawer-content class="right-panel-drawer-content">
   <div class="main-content-area">
     <as-split direction="vertical" (dragEnd)="onDragEnd($event)">
       <as-split-area [size]="timelineHeightPercent">
@@ -529,6 +548,15 @@
         </div>
       </as-split-area>
     </as-split>
+  </div>
+      </mat-drawer-content>
+    </mat-drawer-container>
+    <right-side-panel-rail
+      *ngIf="rightSidePanelEnabled"
+      [tabs]="rightSidePanelTabs"
+      [activeTab]="activeRightSidePanelTab"
+      (activeTabChange)="activeRightSidePanelTabChange.emit($event)">
+    </right-side-panel-rail>
   </div>
 </div>
 <div [hidden]="useTraceViewerV2" class="trace-viewer-component">

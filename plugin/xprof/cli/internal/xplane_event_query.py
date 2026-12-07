@@ -2,8 +2,10 @@
 
 from collections.abc import Callable, Mapping, Sequence
 import dataclasses
+import fractions
 import re
 import statistics
+import types
 from typing import Any
 
 WINDOW_CONTAINMENT = "containment"
@@ -12,13 +14,16 @@ VALID_WINDOW_SEMANTICS = frozenset({WINDOW_CONTAINMENT, WINDOW_OVERLAP})
 
 VALID_GROUP_BY_FIELDS = frozenset({"event", "plane", "line"})
 
-_UNIT_TO_PS = {
-    "ps": 1.0,
-    "ns": 1_000.0,
-    "us": 1_000_000.0,
-    "ms": 1_000_000_000.0,
-    "s": 1_000_000_000_000.0,
-}
+_UNIT_TO_PS: Mapping[str, int] = types.MappingProxyType({
+    "ps": 1,
+    "ns": 1_000,
+    "us": 1_000_000,
+    "ms": 1_000_000_000,
+    "s": 1_000_000_000_000,
+})
+
+_MAX_NUMERIC_LITERAL_LEN = 64
+_MAX_NUMERIC_EXPONENT = 30
 
 _NUMBER_UNIT_RE = re.compile(
     r"^(?P<num>[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?)"
@@ -190,14 +195,31 @@ def _tokenize(expr: str) -> list[tuple[str, str]]:
   return tokens
 
 
-def _parse_numeric_ps(raw: str, default_scale: float) -> float:
+def _parse_numeric_ps(
+    raw: str, default_scale: int
+) -> int | fractions.Fraction:
+  """Parses a numeric filter literal with optional time unit into exact ps."""
   match = _NUMBER_UNIT_RE.match(raw.strip())
   if not match:
     raise ValueError(f"Expected numeric value in filter, got {raw!r}")
-  num = float(match["num"])
+  number_text = match["num"]
+  if len(number_text) > _MAX_NUMERIC_LITERAL_LEN:
+    raise ValueError(
+        f"Numeric literal too long in filter ({len(number_text)} chars, max"
+        f" {_MAX_NUMERIC_LITERAL_LEN})"
+    )
+  _, _, exponent_text = number_text.lower().partition("e")
+  if exponent_text and abs(int(exponent_text)) > _MAX_NUMERIC_EXPONENT:
+    raise ValueError(
+        f"Numeric exponent out of range in filter (max"
+        f" +/-{_MAX_NUMERIC_EXPONENT}), got {number_text!r}"
+    )
   unit = match["unit"]
   scale = _UNIT_TO_PS[unit] if unit else default_scale
-  return num * scale
+  scaled_ps = fractions.Fraction(number_text) * scale
+  if scaled_ps.denominator == 1:
+    return scaled_ps.numerator
+  return scaled_ps
 
 
 def _build_comparison(
@@ -229,24 +251,25 @@ def _build_comparison(
       return lambda r: not bool(pattern.search(getter(r)))
     raise ValueError(f"Unsupported operator {op!r} for string field {field!r}")
 
-  numeric_scales = {
-      "duration": 1.0,
-      "duration_ps": 1.0,
-      "duration_ns": 1_000.0,
-      "duration_us": 1_000_000.0,
-      "duration_ms": 1_000_000_000.0,
-      "offset_ps": 1.0,
-      "start_ps": 1.0,
-      "end_ps": 1.0,
+  numeric_scales: dict[str, int] = {
+      "duration": 1,
+      "duration_ps": 1,
+      "duration_ns": 1_000,
+      "duration_us": 1_000_000,
+      "duration_ms": 1_000_000_000,
+      "offset_ps": 1,
+      "start_ps": 1,
+      "end_ps": 1,
   }
-  if key in numeric_scales:
-    target_ps = _parse_numeric_ps(raw_val, numeric_scales[key])
+  default_scale = numeric_scales.get(key)
+  if default_scale is not None:
+    target_ps = _parse_numeric_ps(raw_val, default_scale)
     if key.startswith("duration"):
-      num_getter = lambda r: float(r.duration_ps)
+      num_getter = lambda r: r.duration_ps
     elif key in ("offset_ps", "start_ps"):
-      num_getter = lambda r: float(r.offset_ps)
+      num_getter = lambda r: r.offset_ps
     else:
-      num_getter = lambda r: float(r.end_ps)
+      num_getter = lambda r: r.end_ps
 
     if op in ("=", "=="):
       return lambda r: num_getter(r) == target_ps

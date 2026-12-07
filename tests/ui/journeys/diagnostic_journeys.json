@@ -340,6 +340,80 @@
         "expected_selector": "overview-page, overview-viewer"
       }
     ]
+  },
+  {
+    "id": "kernel.static_kernel_viewer_workflow",
+    "fixture": "kernel-viewer",
+    "initial_tool": "kernel_viewer",
+    "steps": [
+      {
+        "action": "control_kernel_viewer_tour",
+        "target": "next",
+        "expected_selector": "static-kernel-viewer trace-viewer-container.trace-loaded"
+      },
+      {
+        "action": "control_kernel_viewer_tour",
+        "target": "close",
+        "expected_selector": "static-kernel-viewer trace-viewer-container.trace-loaded"
+      },
+      {
+        "action": "toggle_kernel_rail",
+        "target": "pin",
+        "expected_selector": "static-kernel-viewer trace-viewer-container.trace-loaded"
+      },
+      {
+        "action": "toggle_kernel_rail",
+        "target": "filters",
+        "expected_selector": "static-kernel-viewer trace-viewer-container.trace-loaded"
+      },
+      {
+        "action": "toggle_kernel_rail",
+        "target": "filters",
+        "expected_selector": "static-kernel-viewer trace-viewer-container.trace-loaded"
+      },
+      {
+        "action": "hover_kernel_event",
+        "target": "rail:layernorm_fusion.1",
+        "expected_selector": "static-kernel-viewer trace-viewer-container.trace-loaded"
+      },
+      {
+        "action": "select_kernel_rail_item",
+        "target": "ragged_dot_kernel",
+        "expected_selector": "static-kernel-viewer trace-viewer-container.trace-loaded",
+        "expected_url_substring": "kernel_name=ragged_dot_kernel"
+      },
+      {
+        "action": "select_kernel_rail_item",
+        "target": "flash_attention_fwd",
+        "expected_selector": "static-kernel-viewer trace-viewer-container.trace-loaded",
+        "expected_url_substring": "kernel_name=flash_attention_fwd"
+      },
+      {
+        "action": "brush_kernel_minimap",
+        "target": "0.25:0.75",
+        "expected_selector": "static-kernel-viewer trace-viewer-container.trace-loaded"
+      },
+      {
+        "action": "hover_kernel_event",
+        "target": "auto",
+        "expected_selector": "static-kernel-viewer trace-viewer-container.trace-loaded"
+      },
+      {
+        "action": "brush_kernel_minimap",
+        "target": "reset",
+        "expected_selector": "static-kernel-viewer trace-viewer-container.trace-loaded"
+      },
+      {
+        "action": "select_kernel_event",
+        "target": "qk_loop.body",
+        "expected_selector": "static-kernel-viewer trace-viewer-container.trace-loaded"
+      },
+      {
+        "action": "select_kernel_event",
+        "target": "close",
+        "expected_selector": "static-kernel-viewer trace-viewer-container.trace-loaded"
+      }
+    ]
   }
 ]
 

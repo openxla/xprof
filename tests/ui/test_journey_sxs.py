@@ -59,11 +59,15 @@ from tests.ui.sxs_diff_engine import waypoint_names
 from tests.ui.sxs_diff_engine import WaypointDiff
 from tests.ui.sxs_report_generator import generate_sxs_html_report
 from tests.ui.sxs_report_generator import publish_report_artifact
+from tests.ui.test_user_journeys import ActionType
 from tests.ui.test_user_journeys import dispatch_action
 from tests.ui.test_user_journeys import JOURNEY_SCENARIOS
 from tests.ui.test_user_journeys import JourneyScenario
+from tests.ui.test_user_journeys import KERNEL_VIEWER_TOOL_NAMES
+from tests.ui.test_user_journeys import skip_if_kernel_viewer_unavailable
 from tests.ui.ui_helpers import build_tool_url
 from tests.ui.ui_helpers import URL_SETTLE_TIMEOUT_MS
+from tests.ui.ui_helpers import wait_for_kernel_trace_loaded
 
 pytestmark = pytest.mark.xdist_group("sxs")
 
@@ -195,7 +199,7 @@ def _walk_journey(
   Returns:
     One capture per waypoint, in visit order.
   """
-  context = browser.new_context(viewport=_VIEWPORT)
+  context = browser.new_context(viewport=_VIEWPORT, reduced_motion="reduce")
   # External webfonts resolve asynchronously and depend on external network
   # egress, introducing font metric differences that cause chart width flapping.
   # Abort external font requests so rendering uses deterministic local fonts.
@@ -247,6 +251,8 @@ def _walk_journey(
           settled_tool_url_pattern(scenario.initial_tool),
           timeout=URL_SETTLE_TIMEOUT_MS,
       )
+      if scenario.initial_tool in KERNEL_VIEWER_TOOL_NAMES:
+        wait_for_kernel_trace_loaded(page, timeout_ms=URL_SETTLE_TIMEOUT_MS)
       init_name = names[0]
       captures.append(capture_waypoint(page, recorder, init_name))
       print(f"  [{scenario.id}] Captured {init_name}", flush=True)
@@ -264,7 +270,14 @@ def _walk_journey(
             page.locator(f":is({step.expected_selector}):visible").first
         ).to_be_visible(timeout=20000)
         step_name = names[idx]
-        captures.append(capture_waypoint(page, recorder, step_name))
+        captures.append(
+            capture_waypoint(
+                page,
+                recorder,
+                step_name,
+                reset_pointer=step.action != ActionType.HOVER_KERNEL_EVENT,
+            )
+        )
         print(f"  [{scenario.id}] Captured {step_name}", flush=True)
 
     if assert_browser_clean:
@@ -399,6 +412,16 @@ def test_journey_capture_is_reproducible(
     pytest.skip(
         f"Fixture '{scenario.fixture}' not present in {synthesized_logdir}"
     )
+
+  skip_if_kernel_viewer_unavailable(
+      (baseline_server_url, server_url),
+      scenario,
+      synthesized_logdir,
+      browser=browser,
+      viewport=_VIEWPORT,
+      webgpu_server_url=server_url,
+      before_probe=lambda: _clear_tools_cache(synthesized_logdir),
+  )
 
   is_ab_comparison = baseline_server_url.rstrip("/") != server_url.rstrip("/")
   _clear_tools_cache(synthesized_logdir)

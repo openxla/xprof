@@ -116,6 +116,7 @@ py_test(
         "//plugin/xprof/cli/tools:check_host_boundness_tool",
         "//plugin/xprof/cli/tools:get_utilization_viewer_tool",
         "@absl_py//absl/testing:absltest",
+        "@absl_py//absl/testing:parameterized",
     ],
 )
 

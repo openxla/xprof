@@ -30,6 +30,7 @@ import {MatInputModule} from '@angular/material/input';
 import {MatMenuModule} from '@angular/material/menu';
 import {MatProgressBarModule} from '@angular/material/progress-bar';
 import {MatProgressSpinnerModule} from '@angular/material/progress-spinner';
+import {MatSidenavModule} from '@angular/material/sidenav';
 import {MatSort, MatSortModule} from '@angular/material/sort';
 import {MatTableDataSource, MatTableModule} from '@angular/material/table';
 import {MatTabsModule} from '@angular/material/tabs';
@@ -66,6 +67,10 @@ import {
   formatHloArgsForJsonTree,
   prettyPrintHloStackTrace,
 } from './hlo_pretty_printer';
+import {
+  RightSidePanelRail,
+  type RightSidePanelTab,
+} from './right_side_panel_rail';
 // Imported outside copybara strip block so formatTimeUs is available in OSS builds.
 import {formatTimeUs, splitTimeUs} from './trace_viewer_utils';
 
@@ -91,6 +96,7 @@ export {
   buildHloMiniGraph,
   parseAdjacentNodeInfo,
   parseMiniGraphAdjacentNodes,
+  RightSidePanelRail,
   SELECTED_EVENT_DEPENDENCIES_EVENT_NAME,
 };
 export type {
@@ -101,6 +107,7 @@ export type {
   HloMiniGraphInput,
   HloMiniGraphNode,
   HloMiniGraphNodeRole,
+  RightSidePanelTab,
   SelectedEventDependenciesDetail,
   ValidatedMiniGraphAdjacentNodes,
 };
@@ -447,11 +454,13 @@ declare interface TfTraceViewer {
     MatInputModule,
     MatMenuModule,
     MatProgressSpinnerModule,
+    MatSidenavModule,
     MatSortModule,
     MatTableModule,
     MatTabsModule,
     MatTooltipModule,
     NgxJsonViewerModule,
+    RightSidePanelRail,
   ],
 })
 export class TraceViewerContainer
@@ -875,6 +884,19 @@ export class TraceViewerContainer
     this.rawEventsDataSource.data = data ?? [];
   }
   @Input() customDrawerOpen = false;
+  @Input() rightSidePanelOpen = false;
+  @Input() rightSidePanelEnabled = false;
+  @Input() rightSidePanelTabs: readonly RightSidePanelTab[] = [];
+  @Input() activeRightSidePanelTab: string | null = null;
+  @Output()
+  readonly activeRightSidePanelTabChange = new EventEmitter<string | null>();
+
+  get isRightSidePanelOpen(): boolean {
+    return (
+      this.rightSidePanelOpen ||
+      (this.rightSidePanelEnabled && this.activeRightSidePanelTab !== null)
+    );
+  }
 
   get isDrawerVisible(): boolean {
     return Boolean(this.selectedEvent) || this.customDrawerOpen;

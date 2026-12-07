@@ -18,6 +18,7 @@ import {NavigationEvent} from 'org_xprof/frontend/app/common/interfaces/navigati
 import {DATA_SERVICE_INTERFACE_TOKEN} from 'org_xprof/frontend/app/services/data_service_v2/data_service_v2_interface';
 import {SOURCE_CODE_SERVICE_INTERFACE_TOKEN} from 'org_xprof/frontend/app/services/source_code_service/source_code_service_interface';
 import {
+  setActiveOpProfileNodeAction,
   setCurrentToolStateAction,
   setOpAnalysisScalingFactorAction,
   setOpProfileRootNodeAction,
@@ -45,6 +46,7 @@ export class OpProfileBase implements OnDestroy, OnInit, OnChanges {
   private readonly destroyed = new ReplaySubject<void>(1);
   private readonly injector = inject(Injector);
   private readonly dataService = inject(DATA_SERVICE_INTERFACE_TOKEN);
+  private readonly store = inject(Store);
   profile: OpProfileProto | null = null;
   rootNode?: Node;
   data = new OpProfileData();
@@ -91,12 +93,10 @@ export class OpProfileBase implements OnDestroy, OnInit, OnChanges {
   update(event: NavigationEvent) {}
   parseData(data: OpProfileProto | null) {
     this.profile = data;
-    this.updateRoot();
-    this.data.update(this.rootNode, this.applyScalingFactor);
-    this.summary = this.dataService.getOpProfileSummary(this.data);
+    this.refreshRootMetrics();
   }
 
-  constructor(private readonly store: Store<{}>) {
+  constructor() {
     this.store.dispatch(
       setCurrentToolStateAction({currentTool: 'hlo_op_profile'}),
     );
@@ -121,20 +121,49 @@ export class OpProfileBase implements OnDestroy, OnInit, OnChanges {
   }
 
   ngOnChanges(changes: SimpleChanges) {
-    if (changes['opProfileData'] && this.opProfileData) {
-      this.parseData(this.opProfileData);
-    } else if (changes['groupBy']) {
-      this.updateRoot();
-      this.data.update(this.rootNode, this.applyScalingFactor);
+    const sessionChanged =
+      Boolean(changes['sessionId']) && !changes['sessionId'].firstChange;
+    if (sessionChanged) {
+      this.resetScalingFactor();
     }
+    if (changes['opProfileData']) {
+      this.parseData(this.opProfileData);
+    } else if (changes['groupBy'] || sessionChanged) {
+      this.refreshRootMetrics();
+    }
+  }
+
+  private resetScalingFactor() {
+    if (this.applyScalingFactor) {
+      this.applyScalingFactor = false;
+      this.store.dispatch(
+        setOpAnalysisScalingFactorAction({applyScalingFactor: false}),
+      );
+    }
+  }
+
+  private refreshRootMetrics() {
+    this.updateRoot();
+    this.data.update(this.rootNode, this.applyScalingFactor);
+    this.summary = this.rootNode
+      ? this.dataService.getOpProfileSummary(this.data)
+      : [];
   }
 
   private updateRoot() {
     if (!this.profile) {
       this.rootNode = undefined;
+      this.deviceType = 'TPU';
+      this.dvfsTimeScaleMultiplier = 1.0;
+      this.resetScalingFactor();
+      this.store.dispatch(setOpProfileRootNodeAction({rootNode: undefined}));
+      this.store.dispatch(
+        setActiveOpProfileNodeAction({activeOpProfileNode: null}),
+      );
       return;
     }
 
+    const prevRootNode = this.rootNode;
     if (this.excludeIdle) {
       if (this.groupBy === 'category') {
         this.rootNode = this.profile.byCategoryExcludeIdle;
@@ -170,7 +199,15 @@ export class OpProfileBase implements OnDestroy, OnInit, OnChanges {
     this.deviceType = this.profile.deviceType || 'TPU';
     this.dvfsTimeScaleMultiplier =
       this.profile.aggDvfsTimeScaleMultiplier || 1.0;
+    if (!this.hasValidTimeScaleMultiplier()) {
+      this.resetScalingFactor();
+    }
     this.store.dispatch(setOpProfileRootNodeAction({rootNode: this.rootNode}));
+    if (!this.rootNode || this.rootNode !== prevRootNode) {
+      this.store.dispatch(
+        setActiveOpProfileNodeAction({activeOpProfileNode: null}),
+      );
+    }
   }
 
   updateChildrenCount(event: Event) {
@@ -187,8 +224,7 @@ export class OpProfileBase implements OnDestroy, OnInit, OnChanges {
 
   updateExcludeIdle() {
     this.excludeIdle = !this.excludeIdle;
-    this.updateRoot();
-    this.data.update(this.rootNode, this.applyScalingFactor);
+    this.refreshRootMetrics();
   }
 
   updateShowStackTrace() {
@@ -211,7 +247,9 @@ export class OpProfileBase implements OnDestroy, OnInit, OnChanges {
       }),
     );
     this.data.update(this.rootNode, this.applyScalingFactor);
-    this.summary = this.dataService.getOpProfileSummary(this.data);
+    this.summary = this.rootNode
+      ? this.dataService.getOpProfileSummary(this.data)
+      : [];
   }
 
   hasValidTimeScaleMultiplier(): boolean {
@@ -223,6 +261,9 @@ export class OpProfileBase implements OnDestroy, OnInit, OnChanges {
   ngOnDestroy() {
     // Unsubscribes all pending subscriptions.
     this.store.dispatch(setOpProfileRootNodeAction({rootNode: undefined}));
+    this.store.dispatch(
+      setOpAnalysisScalingFactorAction({applyScalingFactor: false}),
+    );
     this.destroyed.next();
     this.destroyed.complete();
   }

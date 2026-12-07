@@ -126,10 +126,18 @@ def _find_matching_delimiter(
   return -1
 
 
+# Non-numeric xla_data.proto PrimitiveType values handled specially by shape
+# helpers and downstream HLO tools.
+PRIMITIVE_TYPE_INVALID = 0
+PRIMITIVE_TYPE_TUPLE = 13
+PRIMITIVE_TYPE_OPAQUE_TYPE = 14
+PRIMITIVE_TYPE_TOKEN = 17
+PRIMITIVE_TYPE_BUFFER = 34
+
 # Primitive type integer to XLA string mapping (from xla_data.proto).
-_PRIMITIVE_TYPE_NAMES: types.MappingProxyType[int, str] = (
+PRIMITIVE_TYPE_NAMES: types.MappingProxyType[int, str] = (
     types.MappingProxyType({
-        0: "invalid",
+        PRIMITIVE_TYPE_INVALID: "invalid",
         1: "pred",
         2: "s8",
         3: "s16",
@@ -142,11 +150,11 @@ _PRIMITIVE_TYPE_NAMES: types.MappingProxyType[int, str] = (
         10: "f16",
         11: "f32",
         12: "f64",
-        13: "tuple",
-        14: "opaque_type",
+        PRIMITIVE_TYPE_TUPLE: "tuple",
+        PRIMITIVE_TYPE_OPAQUE_TYPE: "opaque_type",
         15: "c64",
         16: "bf16",
-        17: "token",
+        PRIMITIVE_TYPE_TOKEN: "token",
         18: "c128",
         19: "f8e5m2",
         20: "f8e4m3fn",
@@ -163,10 +171,26 @@ _PRIMITIVE_TYPE_NAMES: types.MappingProxyType[int, str] = (
         31: "u1",
         32: "f4e2m1fn",
         33: "f8e8m0fnu",
-        34: "buffer",
+        PRIMITIVE_TYPE_BUFFER: "buffer",
         35: "f6e3m2fn",
         36: "f6e2m3fn",
+        37: "f8e5m3fnu",
     })
+)
+
+# Non-numeric shape dtypes that carry no element payload bytes.
+_NON_NUMERIC_SHAPE_DTYPES: frozenset[str] = frozenset({
+    "invalid",
+    "opaque",
+    "opaque_type",
+    "token",
+    "buffer",
+})
+
+# Matches tensor and scalar leaf shapes inside compound shapes such as
+# "(bf16[8], f32[])" or "b(bf16[])".
+_COMPOUND_LEAF_SHAPE_RE = re.compile(
+    r"\b([a-z][a-z0-9_]*)\[([0-9,\s]*)\]", re.IGNORECASE
 )
 
 # Known XLA compiler fusion blocker opcodes (layout/type transitions).
@@ -184,21 +208,26 @@ def _shape_proto_metrics(shape_proto: Any) -> tuple[float, int, list[int]]:
   if shape_proto is None:
     return 0.0, 0, []
   elem_type = shape_proto.element_type
-  tuple_shapes = getattr(shape_proto, "tuple_shapes", ())
-  if elem_type == 13 or len(tuple_shapes) > 0:  # TUPLE
+  tuple_shapes = getattr(shape_proto, "tuple_shapes", None) or ()
+  if elem_type == PRIMITIVE_TYPE_TUPLE or len(tuple_shapes) > 0:
     total_bytes = 0.0
     best_elems = 0
     best_dims: list[int] = []
-    for sub in shape_proto.tuple_shapes:
+    for sub in tuple_shapes:
       sub_bytes, sub_elements, sub_dimensions = _shape_proto_metrics(sub)
       total_bytes += sub_bytes
       if (len(sub_dimensions), sub_elements) > (len(best_dims), best_elems):
         best_elems = sub_elements
         best_dims = sub_dimensions
     return total_bytes, best_elems, best_dims
-  if elem_type in (0, 14, 17, 34):  # INVALID, OPAQUE_TYPE, TOKEN, BUFFER
+  if elem_type in (
+      PRIMITIVE_TYPE_INVALID,
+      PRIMITIVE_TYPE_OPAQUE_TYPE,
+      PRIMITIVE_TYPE_TOKEN,
+      PRIMITIVE_TYPE_BUFFER,
+  ):
     return 0.0, 0, []
-  dtype = _PRIMITIVE_TYPE_NAMES.get(elem_type, "f32")
+  dtype = PRIMITIVE_TYPE_NAMES.get(elem_type, "f32")
   elem_bytes = hlo_shape_utils.DTYPE_BYTES.get(dtype, 4)
   raw_dims = shape_proto.dimensions
   if not raw_dims:
@@ -212,11 +241,13 @@ def _shape_str_metrics(shape_str: str) -> tuple[float, int, list[int]]:
   """Returns `(total_leaf_bytes, primary_elements, primary_dims)` for text."""
   if not shape_str or shape_str in ("unknown", "token[]", "()"):
     return 0.0, 0, []
-  if not shape_str.startswith("("):
+  if not shape_str.startswith(("(", "b(")):
     bracket_idx = shape_str.find("[")
     if bracket_idx > 0:
       close_idx = shape_str.find("]", bracket_idx)
       dt = shape_str[:bracket_idx].lower()
+      if dt in _NON_NUMERIC_SHAPE_DTYPES:
+        return 0.0, 0, []
       eb = hlo_shape_utils.DTYPE_BYTES.get(dt, 4)
       dims_part = (
           shape_str[bracket_idx + 1 : close_idx]
@@ -228,16 +259,19 @@ def _shape_str_metrics(shape_str: str) -> tuple[float, int, list[int]]:
       dims = [int(d) for d in dims_part.split(",") if d.strip().isdigit()]
       elems = math.prod(dims) if dims else 1
       return float(eb * elems), elems, dims
-  matches = hlo_shape_utils.TENSOR_SHAPE_RE.findall(shape_str)
+  matches = _COMPOUND_LEAF_SHAPE_RE.findall(shape_str)
   if not matches:
     return 0.0, 0, []
   total_bytes = 0.0
   best_elems = 0
   best_dims: list[int] = []
   for dt, dims_str in matches:
+    dt_lower = dt.lower()
+    if dt_lower in _NON_NUMERIC_SHAPE_DTYPES:
+      continue
     dims = [int(d.strip()) for d in dims_str.split(",") if d.strip().isdigit()]
     elems = math.prod(dims) if dims else 1
-    eb = hlo_shape_utils.DTYPE_BYTES.get(dt.lower(), 4)
+    eb = hlo_shape_utils.DTYPE_BYTES.get(dt_lower, 4)
     total_bytes += float(eb * elems)
     if (len(dims), elems) > (len(best_dims), best_elems):
       best_elems = elems
@@ -250,13 +284,16 @@ def format_shape_proto(shape_proto: Any) -> str:
   if shape_proto is None:
     return "unknown"
   elem_type = getattr(shape_proto, "element_type", 0)
-  tuple_shapes = getattr(shape_proto, "tuple_shapes", ())
-  if elem_type == 13 or len(tuple_shapes) > 0:  # TUPLE
+  tuple_shapes = getattr(shape_proto, "tuple_shapes", None) or ()
+  if elem_type == PRIMITIVE_TYPE_BUFFER:
+    inner = ", ".join(format_shape_proto(s) for s in tuple_shapes)
+    return f"b({inner})"
+  if elem_type == PRIMITIVE_TYPE_TUPLE or len(tuple_shapes) > 0:
     inner = ", ".join(format_shape_proto(s) for s in tuple_shapes)
     return f"({inner})"
-  if elem_type == 17:  # TOKEN
+  if elem_type == PRIMITIVE_TYPE_TOKEN:
     return "token[]"
-  dtype = _PRIMITIVE_TYPE_NAMES.get(elem_type, "f32")
+  dtype = PRIMITIVE_TYPE_NAMES.get(elem_type, "f32")
   dims = getattr(shape_proto, "dimensions", ())
   dims_str = ",".join(str(d) for d in dims)
   layout_str = ""
@@ -294,6 +331,8 @@ def _extract_shape_dtype_layout(shape_str: str) -> tuple[str, str]:
     return "", ""
   if shape_str.startswith("("):
     return "tuple", ""
+  if shape_str.startswith("b("):
+    return "buffer", ""
   bracket_idx = shape_str.find("[")
   dtype = shape_str[:bracket_idx] if bracket_idx > 0 else shape_str
   brace_idx = shape_str.find("{")
@@ -668,8 +707,8 @@ class HloGraphDb:
 
       opcode = "unknown"
       shape_str = "unknown"
-      if rhs.startswith("("):
-        tuple_end = _find_matching_paren(rhs, 0)
+      if rhs.startswith(("(", "b(")):
+        tuple_end = _find_matching_paren(rhs, rhs.find("("))
         paren_idx = rhs.find("(", tuple_end + 1) if tuple_end != -1 else -1
       else:
         bracket_end = (
@@ -774,8 +813,15 @@ class HloGraphDb:
       for cc in called_tuple:
         self.comp_callers.setdefault(cc, []).append(rec.id)
 
-  def _ensure_all_indexed(self) -> None:
-    """Indexes all remaining unindexed computations on demand."""
+  def ensure_all_indexed(self) -> None:
+    """Indexes all computations that are not indexed yet.
+
+    `from_text` and `from_proto` index only the entry computation. They index
+    the other computations when a lookup needs them. Call this method before
+    you read the public maps (for example `comp_instr_ids` or `id_to_instr`)
+    when you need all computations of the module in them. Calls after the
+    first one have no effect.
+    """
     while self._unindexed_comp_map:
       c_name, comp = self._unindexed_comp_map.popitem()
       self._index_proto_computation(comp, comp_name=c_name)
@@ -874,7 +920,7 @@ class HloGraphDb:
     if isinstance(identifier, int):
       if identifier in self.id_to_instr:
         return identifier
-      self._ensure_all_indexed()
+      self.ensure_all_indexed()
       return identifier if identifier in self.id_to_instr else None
 
     clean = identifier.strip()
@@ -1265,7 +1311,7 @@ class HloGraphDb:
       self, source: str, target: str, max_depth: int = 50
   ) -> dict[str, Any]:
     """Finds a directed or undirected shortest path between ops."""
-    self._ensure_all_indexed()
+    self.ensure_all_indexed()
     src_id = self.resolve_node_id(source)
     dst_id = self.resolve_node_id(target)
     if src_id is None or dst_id is None:
@@ -1663,7 +1709,7 @@ class HloGraphDb:
       return self._sqlite_conn
 
     # Unconditionally index all computations for SQLite queries.
-    self._ensure_all_indexed()
+    self.ensure_all_indexed()
 
     conn = sqlite3.connect(":memory:")
     conn.row_factory = sqlite3.Row

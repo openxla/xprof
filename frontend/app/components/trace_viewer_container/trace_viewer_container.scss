@@ -33,6 +33,60 @@ $search-bar-height: 56px;
   }
 }
 
+.main-content-wrapper {
+  display: flex;
+  flex: 1;
+  min-height: 0;
+  min-width: 0;
+  width: 100%;
+}
+
+.right-panel-drawer-container.mat-drawer-container {
+  flex: 1;
+  min-height: 0;
+  min-width: 0;
+  height: 100%;
+  color: inherit;
+  background: transparent;
+}
+
+.right-panel-drawer-content {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  min-height: 0;
+  min-width: 0;
+  overflow: hidden;
+}
+
+.right-panel-drawer,
+.right-panel-drawer.mat-drawer-end {
+  box-sizing: border-box;
+  width: 304px;
+  padding: 0 16px 8px 0;
+  border: none;
+  background: transparent;
+  box-shadow: none;
+  overflow: hidden;
+}
+
+.right-panel-drawer ::ng-deep .mat-drawer-inner-container {
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.right-panel-card {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 0;
+  border: 1px solid var(--mat-sys-outline-variant, #e0e2e5);
+  border-radius: 12px;
+  background: var(--mat-sys-surface, #fff);
+  overflow: hidden;
+}
+
 .main-content-area {
   flex: 1;
   min-height: 0;

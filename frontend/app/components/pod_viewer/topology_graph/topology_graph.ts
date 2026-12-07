@@ -1,4 +1,4 @@
-import {Component, ElementRef, EventEmitter, Input, OnChanges, OnDestroy, Output, ChangeDetectionStrategy} from '@angular/core';
+import {ChangeDetectionStrategy, Component, ElementRef, EventEmitter, inject, Input, OnChanges, OnDestroy, Output} from '@angular/core';
 import {Store} from '@ngrx/store';
 import {KELLY_COLORS} from 'org_xprof/frontend/app/common/constants/constants';
 import {AllReduceOpInfo, ChannelInfo, PodStatsRecord, type PodViewerTopology, StepBreakdownEvent} from 'org_xprof/frontend/app/common/interfaces/data_table';
@@ -21,6 +21,7 @@ interface ElementInfo {
 }
 
 interface Nodes {
+  z: number;
   nodes: ElementInfo[];
 }
 
@@ -76,6 +77,9 @@ export class TopologyGraph implements OnChanges, OnDestroy {
 
   /** Handles on-destroy Subject, used to unsubscribe. */
   private readonly destroyed = new ReplaySubject<void>(1);
+  private readonly elRef = inject(ElementRef);
+  private readonly store = inject(Store);
+  private isReplicaGroupColoring = false;
 
   hosts: ElementInfo[] = [];
   labels: ElementInfo[] = [];
@@ -108,13 +112,12 @@ export class TopologyGraph implements OnChanges, OnDestroy {
   tooltipY = 0;
   info?: AllReduceOpInfo|ChannelInfo|PodStatsRecord;
 
-  constructor(
-      private readonly elRef: ElementRef, private readonly store: Store<{}>) {
+  constructor() {
     this.createColorInfos();
     this.store.select(getActivePodViewerInfoState)
         .pipe(takeUntil(this.destroyed))
         .subscribe((info) => {
-          this.updateReplicaGroupColoring(info as AllReduceOpInfo);
+          this.updateReplicaGroupColoring(info);
         });
   }
 
@@ -230,10 +233,10 @@ export class TopologyGraph implements OnChanges, OnDestroy {
     for (let i = 0; i < len; i++) {
       const srcId = channelInfo.srcCoreIds[i] || 0;
       const dstId = channelInfo.dstCoreIds[i] || 0;
-      const srcNodeInfo =
-          this.getNodePosition(Math.floor(srcId / 2), srcId & 1);
-      const dstNodeInfo =
-          this.getNodePosition(Math.floor(dstId / 2), dstId & 1);
+      const srcNodeInfo = this.getNodePosition(
+          Math.floor(srcId / this.nodesPerChip), srcId % this.nodesPerChip);
+      const dstNodeInfo = this.getNodePosition(
+          Math.floor(dstId / this.nodesPerChip), dstId % this.nodesPerChip);
 
       this.arrows.push({
         x: dstNodeInfo.x + BORDER_WIDTH + (NODE_WIDTH / 2),
@@ -295,6 +298,10 @@ export class TopologyGraph implements OnChanges, OnDestroy {
 
     if (!this.topology) return;
 
+    const chipContentWidth =
+        (BORDER_WIDTH + NODE_WIDTH) * this.nodesPerChip + BORDER_WIDTH;
+    const chipWidth = CHIP_PADDING + chipContentWidth + CHIP_PADDING;
+    const chipCenterOffset = CHIP_PADDING + Math.floor(chipContentWidth / 2);
     let xOffset =
         CONTAINER_MARGIN + LABEL_PADDING + LABEL_WIDTH + LABEL_PADDING;
     let yOffset = CONTAINER_MARGIN + LABEL_PADDING + LABEL_HEIGHT / 2;
@@ -302,13 +309,12 @@ export class TopologyGraph implements OnChanges, OnDestroy {
       if (i % this.hostXStride === 0) {
         xOffset += HOST_PADDING + BORDER_WIDTH + HOST_MARGIN;
       }
-      xOffset += CHIP_PADDING + BORDER_WIDTH + NODE_WIDTH;
       this.labels.push({
         id: i.toString(),
-        x: xOffset,
+        x: xOffset + chipCenterOffset,
         y: yOffset,
       });
-      xOffset += BORDER_WIDTH + NODE_WIDTH + BORDER_WIDTH + CHIP_PADDING;
+      xOffset += chipWidth;
       if (i % this.hostXStride === this.hostXStride - 1) {
         xOffset += HOST_MARGIN + BORDER_WIDTH + HOST_PADDING;
       }
@@ -354,7 +360,8 @@ export class TopologyGraph implements OnChanges, OnDestroy {
 
     if (this.topology.cores && this.topology.cores.length > 0) {
       const numCoresPerChip = this.topology.numCoresPerChip || 1;
-      this.topology.cores.forEach(chip => {
+      const planesByZ = new Map<number, ElementInfo[]>();
+      this.topology.cores.forEach((chip) => {
         for (let i = 0; i < numCoresPerChip; i++) {
           const chipId = chip.globalId || 0;
           const chipx = chip.x || 0;
@@ -365,30 +372,43 @@ export class TopologyGraph implements OnChanges, OnDestroy {
           if (i === 0) {
             nodeInfo.label = chipId.toString();
           }
-          if (this.coreIdToReplicaIdMap &&
-              this.coreIdToReplicaIdMap[chipId] !== undefined) {
+          if (
+            this.coreIdToReplicaIdMap &&
+            this.coreIdToReplicaIdMap[chipId] !== undefined
+          ) {
             nodeInfo.rid = this.coreIdToReplicaIdMap[chipId];
           }
-          if (this.nodes[chipz] === undefined) {
-            this.nodes[chipz] = {nodes: []};
+          let planeNodes = planesByZ.get(chipz);
+          if (!planeNodes) {
+            planeNodes = [];
+            planesByZ.set(chipz, planeNodes);
           }
-          this.nodes[chipz].nodes.push(nodeInfo);
+          planeNodes.push(nodeInfo);
         }
       });
+      this.nodes = Array.from(planesByZ.entries())
+        .sort(([zA], [zB]) => zA - zB)
+        .map(([z, nodes]) => ({z, nodes}));
     } else if (this.podStatsPerCore) {
-      this.nodes[0] = {nodes: []};
-      Object.keys(this.podStatsPerCore).forEach(coreId => {
-        const podStatsRecord = this.podStatsPerCore![coreId];
+      const nodes: ElementInfo[] = [];
+      Object.keys(this.podStatsPerCore).forEach((coreId) => {
+        const podStatsRecord = this.podStatsPerCore?.[coreId];
+        if (!podStatsRecord) {
+          return;
+        }
         const chipId = podStatsRecord.chipId || 0;
         const nodeId = podStatsRecord.nodeId || 0;
         const nodeInfo = this.getNodePosition(chipId, nodeId);
         nodeInfo.id = this.createElementId(chipId, nodeId);
-        if (this.coreIdToReplicaIdMap &&
-            this.coreIdToReplicaIdMap[coreId] !== undefined) {
+        if (
+          this.coreIdToReplicaIdMap &&
+          this.coreIdToReplicaIdMap[coreId] !== undefined
+        ) {
           nodeInfo.rid = this.coreIdToReplicaIdMap[coreId];
         }
-        this.nodes[0].nodes.push(nodeInfo);
+        nodes.push(nodeInfo);
       });
+      this.nodes = [{z: 0, nodes}];
     }
   }
 
@@ -441,11 +461,20 @@ export class TopologyGraph implements OnChanges, OnDestroy {
         CONTAINER_MARGIN;
   }
 
+  private clearNodeColors() {
+    const nodeEls = this.elRef.nativeElement.querySelectorAll('.node');
+    nodeEls.forEach((el: HTMLElement) => {
+      el.style.backgroundColor = '';
+    });
+  }
+
   hideTooltip() {
     this.tooltipText = '';
   }
 
   selectMetric(key: number, label: string) {
+    this.clearNodeColors();
+    this.isReplicaGroupColoring = false;
     if (!label) {
       this.selectedMetric = 0;
       this.selectedMetricLabel = 'Please select a metric';
@@ -590,21 +619,35 @@ export class TopologyGraph implements OnChanges, OnDestroy {
     this.selected.emit(index || 0);
   }
 
-  updateReplicaGroupColoring(info: AllReduceOpInfo) {
-    if (!info || !info.replicaGroups || !info.replicaGroups.length) return;
+  updateReplicaGroupColoring(
+    info: AllReduceOpInfo | ChannelInfo | PodStatsRecord | null,
+  ) {
+    const replicaGroups =
+      info && 'replicaGroups' in info ? info.replicaGroups : undefined;
+    if (!replicaGroups || replicaGroups.length === 0) {
+      if (this.isReplicaGroupColoring) {
+        this.selectMetric(0, '');
+      }
+      return;
+    }
+    this.clearNodeColors();
     // Colors the nodes within the same replica group to the same color.
-    for (let i = 0; i < info.replicaGroups.length; i++) {
-      const group = info.replicaGroups[i].replicaIds;
+    for (let i = 0; i < replicaGroups.length; i++) {
+      const group = replicaGroups[i].replicaIds;
       if (!group) continue;
+      const color = '#' + KELLY_COLORS[i % KELLY_COLORS.length];
       for (let j = 0; j < group.length; j++) {
         const groupEl = this.elRef.nativeElement.querySelectorAll(
-            '[rid="' + group[j] + '"]');
+          '[rid="' + group[j] + '"]',
+        );
         groupEl.forEach((el: HTMLElement) => {
-          el.style.backgroundColor = KELLY_COLORS[i % 20];
+          el.style.backgroundColor = color;
         });
       }
     }
+    this.isReplicaGroupColoring = true;
     this.selectedMetric = 0;
+    this.selectedMetricLabel = 'Color: Replica groups';
   }
 
   update() {

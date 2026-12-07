@@ -287,8 +287,8 @@
         <div [hidden]="!customDrawerOpen" class="custom-drawer-container">
           <ng-content select="[drawerOverlay]"></ng-content>
         </div>
-        <div *ngIf="selectedEvent && !customDrawerOpen" #drawer class="drawer">
-          <div class="event-detail-table-container">
+        <div *ngIf="!hasCustomDrawer && showDetailsDrawer" #drawer class="drawer">
+          <div *ngIf="selectedEvent; else emptyDrawerState" class="event-detail-table-container">
             <div *ngIf="isSingleEventTable()" class="single-event-details">
               <as-split direction="horizontal" style="width: 100%;">
                 <as-split-area [size]="60" class="split-area-left">
@@ -554,6 +554,28 @@
               Selection Extent: {{ selectionExtentFormat }}
             </div>
           </div>
+          <ng-template #emptyDrawerState>
+            <div class="empty-drawer-state">
+              <svg
+                class="empty-drawer-illustration"
+                viewBox="0 0 1024 270"
+                aria-hidden="true"
+                focusable="false">
+                <line x1="0" y1="2.5" x2="1024" y2="2.5" stroke="currentColor" stroke-width="5" />
+                <line x1="0" y1="194" x2="1024" y2="194" stroke="currentColor" stroke-width="5" />
+                <rect x="61" y="24" width="151" height="147" rx="14" fill="#ffcf03" />
+                <rect x="229" y="24" width="533" height="147" rx="14" fill="#60d673" />
+                <path d="M500 24 H749 A14 14 0 0 1 763 38 V96" fill="none" stroke="currentColor" stroke-width="5" stroke-linecap="round" />
+                <path d="M228 100 V157 A14 14 0 0 0 242 171 H490" fill="none" stroke="currentColor" stroke-width="5" stroke-linecap="round" />
+                <rect x="778" y="24" width="29" height="147" rx="14" fill="#ffcf03" />
+                <rect x="823" y="24" width="139" height="147" rx="14" fill="#ff7985" />
+                <text x="496" y="116" text-anchor="middle" fill="#ffffff" font-family="'Roboto Mono', 'DejaVu Sans Mono', 'Liberation Mono', monospace" font-size="56" font-weight="500">event_name</text>
+                <path d="M689 114 L794 201 L745 201 L771 257 L757 264 L728 206 L689 254 Z" class="empty-drawer-cursor" stroke="currentColor" stroke-width="6" stroke-linejoin="round" />
+              </svg>
+              <div class="empty-drawer-title">No event selected</div>
+              <div class="empty-drawer-subtitle">Click on an event bar to see details</div>
+            </div>
+          </ng-template>
         </div>
       </as-split-area>
     </as-split>

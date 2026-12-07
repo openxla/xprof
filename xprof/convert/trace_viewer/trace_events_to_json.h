@@ -720,10 +720,10 @@ void WriteFilteredByVisibility(bool filtered_by_visibility, IOBuffer* output) {
 
 template <typename IOBuffer>
 void WriteTraceFullTimespan(const Trace* trace, IOBuffer* output) {
-  auto start_time_ms = trace->min_timestamp_ps() / 1000000000.0;
-  auto end_time_ms = trace->max_timestamp_ps() / 1000000000.0;
-  output->Append(R"("fullTimespan":[)", start_time_ms, R"(,)", end_time_ms,
-                 R"(],)");
+  const double start_time_ms = trace->min_timestamp_ps() / 1000000000.0;
+  const double end_time_ms = trace->max_timestamp_ps() / 1000000000.0;
+  output->Append(absl::StrFormat(R"("fullTimespan":[%.17g,%.17g],)",
+                                 start_time_ms, end_time_ms));
 }
 
 // Base offset for process sort indices of devices not ranked into an MPMD

@@ -16,6 +16,7 @@ from google.protobuf import message
 from xprof.cli.internal import decorators
 from xprof.cli.internal import hlo_shape_utils
 from xprof.cli.internal.oss import xprof_client
+from xprof.cli.tools import get_hlo_stats_tool
 from xprof.protobuf import op_profile_pb2
 
 DecodeError = message.DecodeError
@@ -25,6 +26,179 @@ _CUSTOM_CALL_TARGET_RE = re.compile(r'custom_call_target="([^"]+)"')
 
 # Text of the XProf server error for a session that has no op profile.
 _MISSING_OP_PROFILE_MESSAGE = "op_profile not found"
+
+_NO_OP_PROFILE_FOUND_MESSAGE = (
+    "No HLO op_profile found in trace. For JAX traces, ensure"
+    " compilation is captured in the trace or pass"
+    " XLA_FLAGS='--xla_dump_to=<path> --xla_dump_hlo_as_proto'."
+)
+
+# Canonical NOT_FOUND status code.
+_NOT_FOUND_CODE = 5
+
+
+def _is_not_found_error(error: BaseException) -> bool:
+  """Returns True if `error` is an RPC NOT_FOUND or missing-op_profile error.
+
+  Matches the server's missing-op_profile message and the RPC NOT_FOUND status
+  code. Does not match `FileNotFoundError`, which indicates a nonexistent local
+  trace path rather than a trace without op_profile data.
+
+  Args:
+    error: Exception raised while fetching op_profile data.
+  """
+  if _MISSING_OP_PROFILE_MESSAGE in str(error):
+    return True
+  if not decorators.is_rpc_exception(error):
+    return False
+  codes = [getattr(error, "application_error", None)]
+  status = getattr(error, "util_status", None)
+  for getter_name in ("CanonicalCode", "code_int"):
+    getter = getattr(status, getter_name, None)
+    if callable(getter):
+      try:
+        codes.append(getter())
+      except (AttributeError, TypeError, ValueError):
+        pass
+  return _NOT_FOUND_CODE in codes
+
+
+def _no_data_response(session_id: str, error: str) -> str:
+  """Builds the NO_DATA JSON payload when neither source has op data."""
+  return json.dumps(
+      {
+          "status": "NO_DATA",
+          "message": f"No HLO op profile found for session {session_id!r}.",
+          "error": error,
+          "top_by_time": [],
+          "top_by_flops": [],
+          "top_by_bytes_accessed": [],
+          "total_matched": 0,
+          **decorators.build_truncation_fields(
+              total_records=0,
+              returned_records=0,
+              total_field="total_self_time_ms_all_records",
+              total_value=0.0,
+          ),
+      },
+      indent=2,
+  )
+
+
+def _is_empty_result(result: Any) -> bool:
+  """Returns True if a fetch result carries no op_profile payload."""
+  return not result or (isinstance(result, tuple) and not result[-1])
+
+
+def _top_ops_from_hlo_stats(
+    session_id: str,
+    *,
+    limit: int,
+    category_filter: str | None,
+    op_name: str | None,
+    bypass_cache: bool,
+) -> str:
+  """Builds the top-ops payload from hlo_stats when op_profile is unavailable.
+
+  Args:
+    session_id: The unique XProf session ID.
+    limit: Number of top operations to return per list; 0 returns all.
+    category_filter: Optional exact (case-insensitive) HLO category filter.
+    op_name: Optional HLO instruction name filter (see `_matches_op_name`).
+    bypass_cache: Whether to bypass cache and recompute metrics.
+
+  Returns:
+    A JSON string with the same top-level keys as the op_profile path, plus
+    `source` and `note`. `top_by_bytes_accessed` is empty because the parsed
+    hlo_stats rows carry no per-op bytes accessed.
+
+  Raises:
+    FileNotFoundError: If hlo_stats has no HLO operations either.
+  """
+  stats = json.loads(
+      get_hlo_stats_tool.get_hlo_stats(
+          session_id, limit=0, include_nested=True, bypass_cache=bypass_cache
+      )
+  )
+  # Nested rows (rank 0 with a parent op) are time on another core; keep only
+  # top-level rows, as get_hlo_stats does by default.
+  records = [
+      r
+      for r in stats.get("records", [])
+      if not (r.get("parent_op_name") and not r.get("rank"))
+  ]
+  if not records:
+    raise FileNotFoundError(stats.get("message") or "hlo_stats has no records")
+
+  target_cat = (category_filter or "").strip().lower()
+  flat_ops = []
+  for r in records:
+    name = r.get("op_name", "")
+    category = r.get("category", "")
+    if target_cat and category.strip().lower() != target_cat:
+      continue
+    if op_name and not _matches_op_name(name, name, name, op_name):
+      continue
+    item = {
+        "name": name,
+        "category": category,
+        "total_self_time_ms": r.get("total_self_time_us", 0.0) / 1000.0,
+        "occurrences": r.get("occurrences", 0),
+        "flops": r.get("flops"),
+        "bytes_accessed": None,
+        "flops_provenance": "hlo_stats",
+    }
+    if r.get("source_file"):
+      item["source_file"] = r["source_file"]
+      item["source_line"] = r.get("source_line", 0)
+    flat_ops.append(item)
+
+  flops_candidates = [
+      op for op in flat_ops if not _is_idle_op(op) and op["flops"] is not None
+  ]
+  n = limit if limit > 0 else len(flat_ops)
+  top_by_time = heapq.nlargest(
+      n, flat_ops, key=lambda x: x["total_self_time_ms"]
+  )
+  top_by_flops = heapq.nlargest(n, flops_candidates, key=lambda x: x["flops"])
+  return json.dumps(
+      {
+          "source": "hlo_stats",
+          "note": (
+              "op_profile is unavailable for this session; ops are ranked"
+              " from hlo_stats instead. top_by_bytes_accessed is empty"
+              " because hlo_stats rows carry no per-op bytes accessed."
+          ),
+          "top_by_time": top_by_time,
+          "top_by_flops": top_by_flops,
+          "top_by_bytes_accessed": [],
+          "total_matched": len(flat_ops),
+          **decorators.build_truncation_fields(
+              total_records=len(flat_ops),
+              returned_records=len(top_by_time),
+              truncated=(
+                  len(top_by_time) < len(flat_ops)
+                  or len(top_by_flops) < len(flops_candidates)
+              ),
+              total_field="total_self_time_ms_all_records",
+              total_value=sum(op["total_self_time_ms"] for op in flat_ops),
+          ),
+          "unavailable_metrics": ["bytes_accessed"],
+          "metric_semantics": {
+              "source": "hlo_stats",
+              "total_self_time_ms": (
+                  "hlo_stats total_self_time_in_us, converted to ms."
+              ),
+              "flops": (
+                  "hlo_stats flops_v2 (bf16-normalized), or the legacy flops"
+                  " field when flops_v2 is absent. Not comparable with"
+                  " op_profile raw_flops."
+              ),
+              "bytes_accessed": "Unavailable in this fallback.",
+          },
+      },
+      indent=2,
+  )
 
 
 def _is_idle_op(op: dict[str, Any]) -> bool:
@@ -107,12 +281,18 @@ def get_top_hlo_ops(
       `returned_records` (length of `top_by_time`) and
       `total_self_time_ms_all_records` describe all matched ops before
       `limit`. Read totals from these fields, not by summing a list. If the
-      session has no op profile, `status` is `NO_DATA`, `error` holds the
-      server error, and the lists are empty.
+      session has no op_profile data, ops are ranked from hlo_stats instead
+      and the result has `"source": "hlo_stats"` and a `note`. If op_profile
+      reports `"op_profile not found"` and hlo_stats also fails or has no
+      records, `status` is `NO_DATA`, `error` holds both errors, and the lists
+      are empty.
 
   Raises:
-      FileNotFoundError: If no HLO op_profile data is found in the trace.
+      FileNotFoundError: If the local trace path does not exist, or if
+        op_profile returns an empty payload and hlo_stats also fails.
       RuntimeError: If fetching or parsing op_profile data fails.
+      Exception: If op_profile raises an RPC NOT_FOUND error that does not
+        indicate a missing op_profile and the hlo_stats fallback also fails.
   """
   client = xprof_client.get_client()
   fetch_kwargs: dict[str, Any] = {
@@ -122,48 +302,59 @@ def get_top_hlo_ops(
   }
   if bypass_cache:
     fetch_kwargs["bypass_cache"] = True
+  op_profile_result = None
+  op_profile_error: Exception | None = None
   try:
     op_profile_result = client.fetch(**fetch_kwargs)
-    if not op_profile_result or (
-        isinstance(op_profile_result, tuple) and not op_profile_result[1]
-    ):
+    if _is_empty_result(op_profile_result):
       fetch_kwargs["tool_name"] = "hlo_op_profile.json"
       op_profile_result = client.fetch(**fetch_kwargs)
   except (FileNotFoundError, ValueError):
     raise
   except Exception as e:  # pylint: disable=broad-exception-caught
-    if _MISSING_OP_PROFILE_MESSAGE in str(e):
-      # Not every session has an op profile. Report its absence as data, like
-      # get_roofline_model does, rather than as a failure.
-      logging.warning("No op profile for session %s: %s", session_id, e)
-      return json.dumps(
-          {
-              "status": "NO_DATA",
-              "message": f"No HLO op profile found for session {session_id!r}.",
-              "error": str(e),
-              "top_by_time": [],
-              "top_by_flops": [],
-              "top_by_bytes_accessed": [],
-              "total_matched": 0,
-              **decorators.build_truncation_fields(
-                  total_records=0,
-                  returned_records=0,
-                  total_field="total_self_time_ms_all_records",
-                  total_value=0.0,
-              ),
-          },
-          indent=2,
+    if _is_not_found_error(e):
+      op_profile_error = e
+    else:
+      logging.exception("Error fetching top HLO ops for session %r", session_id)
+      raise RuntimeError(
+          f"Error fetching top HLO ops for session {session_id!r}: {e!r}"
+      ) from e
+
+  # Without op_profile data, rank ops from hlo_stats. If that fails too and
+  # op_profile specifically reported missing op_profile, return NO_DATA with
+  # both errors; otherwise re-raise the RPC error so nonexistent sessions
+  # surface as PATH_ERROR.
+  hlo_stats_note = ""
+  if op_profile_error is not None or _is_empty_result(op_profile_result):
+    try:
+      return _top_ops_from_hlo_stats(
+          session_id,
+          limit=limit,
+          category_filter=category_filter,
+          op_name=op_name,
+          bypass_cache=bypass_cache,
       )
-    logging.exception("Error fetching top HLO ops for session %s", session_id)
-    raise RuntimeError(
-        f"Error fetching top HLO ops for session {session_id}: {e!r}"
-    ) from e
+    except Exception as e:  # pylint: disable=broad-exception-caught
+      hlo_stats_note = f" The hlo_stats fallback also failed: {e!r}"
+    if op_profile_error is not None:
+      if _MISSING_OP_PROFILE_MESSAGE in str(op_profile_error):
+        op_error_text = str(op_profile_error).rstrip(".")
+        combined_error = f"{op_error_text}.{hlo_stats_note}"
+        logging.warning(
+            "No op profile or hlo_stats for session %r: %s",
+            session_id,
+            combined_error,
+        )
+        return _no_data_response(session_id, combined_error)
+      raise op_profile_error
 
   op_profile = op_profile_pb2.Profile()
 
   # Guard clauses for op_profile_result processing
   if not isinstance(op_profile_result, (tuple, bytes)):
-    raise RuntimeError(f"Failed to fetch op_profile: {op_profile_result}")
+    raise RuntimeError(
+        f"Failed to fetch op_profile: {op_profile_result}.{hlo_stats_note}"
+    )
 
   if isinstance(op_profile_result, tuple):
     if len(op_profile_result) != 2:
@@ -174,11 +365,11 @@ def get_top_hlo_ops(
     if not isinstance(data, bytes):
       if data is None or not data:
         raise FileNotFoundError(
-            "No HLO op_profile found in trace. For JAX traces, ensure"
-            " compilation is captured in the trace or pass"
-            " XLA_FLAGS='--xla_dump_to=<path> --xla_dump_hlo_as_proto'."
+            f"{_NO_OP_PROFILE_FOUND_MESSAGE}{hlo_stats_note}"
         )
       raise RuntimeError(f"Unexpected data type: {type(data)}")
+    if not data:
+      raise FileNotFoundError(f"{_NO_OP_PROFILE_FOUND_MESSAGE}{hlo_stats_note}")
 
     if content_type == 81 or data.strip().startswith(b"{"):
       try:
@@ -195,6 +386,8 @@ def get_top_hlo_ops(
             dict(error=f"Failed to parse binary proto: {e}"), indent=2
         )
   else:  # bytes
+    if not op_profile_result:
+      raise FileNotFoundError(f"{_NO_OP_PROFILE_FOUND_MESSAGE}{hlo_stats_note}")
     try:
       op_profile.ParseFromString(op_profile_result)
     except DecodeError as e:
@@ -261,19 +454,8 @@ def get_top_hlo_ops(
       flops_val: float | None = float(metrics.raw_flops)
       provenance = "xla_cost_model"
 
-      category_lower = category.lower()
-      name_lower = name.lower()
       expr_str = node.xla.expression if node.xla.expression else ""
-      expr_lower = expr_str.lower()
-      is_custom = (
-          "custom-call" in category_lower
-          or "custom_call" in category_lower
-          or "custom-call" in name_lower
-          or "custom_call" in name_lower
-          or "custom-call" in expr_lower
-          or "custom_call" in expr_lower
-          or "custom_call_target" in expr_lower
-      )
+      is_custom = hlo_shape_utils.is_custom_call_op(name, category, expr_str)
       if is_custom:
         derived_flops, derived_bytes, prov = (
             hlo_shape_utils.derive_custom_call_flops_and_bytes(

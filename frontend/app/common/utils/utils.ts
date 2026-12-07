@@ -1009,6 +1009,15 @@ export function stripHloModuleProgramId(moduleName?: string): string {
 }
 
 /**
+ * Extracts the trailing numeric program ID from an HLO module name formatted as
+ * `<name>(<program_id>)`, or returns an empty string if absent.
+ */
+export function extractProgramIdFromHloModuleName(moduleName?: string): string {
+  const match = (moduleName ?? '').trim().match(/\((\d+)\)$/);
+  return match ? match[1] : '';
+}
+
+/**
  * Returns the bare HLO module name of the program with `programId`, from the
  * program nodes of `rootNode` or else from `moduleList`.
  */

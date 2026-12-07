@@ -383,6 +383,15 @@ def detect_unfused_reshapes(
     ops_data = json.loads(top_ops_json)
     if "error" in ops_data:
       raise ValueError(f"Backend error in top HLO ops: {ops_data['error']}")
+    if ops_data.get(
+        "source"
+    ) == "hlo_stats" or "bytes_accessed" in ops_data.get(
+        "unavailable_metrics", []
+    ):
+      raise ValueError(
+          "op_profile is unavailable for this session; detect_unfused_reshapes"
+          " requires per-op bytes_accessed from op_profile."
+      )
     top_by_bytes = ops_data.get("top_by_bytes_accessed", [])
     load_time_s = time.perf_counter() - load_start
 

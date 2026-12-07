@@ -291,6 +291,38 @@ class GetTopHloOpsToolTest(parameterized.TestCase):
     self.assertEqual(op["flops_provenance"], "derived_from_shapes")
     self.assertNotIn("guidance", result)
 
+  def test_get_top_hlo_ops_fusion_with_custom_call_operand_keeps_cost_model(
+      self,
+  ):
+    profile = op_profile_pb2.Profile()
+    root = profile.by_category
+    root.metrics.raw_time = 1_000_000_000
+
+    child = root.children.add()
+    child.name = "%fusion.1"
+    child.metrics.raw_time = 1_000_000_000
+    child.metrics.occurrences = 1
+    child.metrics.raw_flops = 10_000
+    child.metrics.raw_bytes_accessed_array.append(2_048)
+    child.xla.category = "loop fusion"
+    child.xla.expression = (
+        "%fusion.1 = f32[8] fusion(f32[8] %custom-call.1, f32[8] %p0)"
+    )
+
+    self.mock_client.fetch.return_value = (None, profile.SerializeToString())
+
+    result = json.loads(
+        get_top_hlo_ops_tool.get_top_hlo_ops("test_session", limit=5)
+    )
+    self.assertLen(result["top_by_time"], 1)
+    self.assertLen(result["top_by_flops"], 1)
+    self.assertLen(result["top_by_bytes_accessed"], 1)
+    op = result["top_by_time"][0]
+    self.assertEqual(op["flops_provenance"], "xla_cost_model")
+    self.assertEqual(op["flops"], 10_000.0)
+    self.assertEqual(op["bytes_accessed"], 2_048.0)
+    self.assertNotIn("guidance", result)
+
   def test_get_top_hlo_ops_excludes_idle_from_flops_and_bytes(self):
     profile = op_profile_pb2.Profile()
     root = profile.by_category

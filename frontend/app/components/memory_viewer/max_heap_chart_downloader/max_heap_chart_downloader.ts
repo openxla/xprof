@@ -21,26 +21,8 @@ export class MaxHeapChartDownloader {
 
   /** Heap objects to download. */
   heapObjects: HeapObject[] = [];
-  /** Timespan (alloc and free) for logical buffer. */
-  logicalBufferSpans: {[key: number]: number[]} = {};
-  /** Heap size sequence. */
-  heapSizes: number[] = [];
 
   sessionId = '';
-
-  private getLogicalBufferSpan(index?: number): [number, number] {
-    const bufferSpan: [number, number] = [0, 0];
-    if (index) {
-      const span = this.logicalBufferSpans[index];
-      if (span) {
-        bufferSpan[0] = span[0];
-        bufferSpan[1] = span[1] < 0 ? this.heapSizes.length - 1 : span[1];
-      } else {
-        bufferSpan[1] = this.heapSizes.length - 1;
-      }
-    }
-    return bufferSpan;
-  }
 
   async downloadMaxHeapChart() {
     const usage = new MemoryUsage(
@@ -56,8 +38,6 @@ export class MaxHeapChartDownloader {
     }
 
     this.heapObjects = usage.maxHeap || [];
-    this.logicalBufferSpans = usage.logicalBufferSpans || {};
-    this.heapSizes = usage.heapSizes || [];
 
     const moduleName = this.memoryViewerPreprocessResult?.moduleName || '';
     const fileName = moduleName + '.csv';
@@ -74,15 +54,15 @@ export class MaxHeapChartDownloader {
       'AllocationType',
     ]);
     for (const heapObject of this.heapObjects) {
-      const span = this.getLogicalBufferSpan(heapObject.logicalBufferId);
+      const span = usage.getLogicalBufferSpan(heapObject.logicalBufferId);
       data.push([
         heapObject.instructionName || 'UNKNOWN',
         heapObject.unpaddedSizeMiB
           ? heapObject.unpaddedSizeMiB.toString()
           : 'UNKNOWN',
         heapObject.sizeMiB ? heapObject.sizeMiB.toString() : 'UNKNOWN',
-        span[0].toString(),
-        span[1].toString(),
+        span.alloc.toString(),
+        span.free.toString(),
         heapObject.tfOpName || 'UNKNOWN',
         heapObject.opcode || 'UNKNOWN',
         heapObject.shape || 'UNKNOWN',

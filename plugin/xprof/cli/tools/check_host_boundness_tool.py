@@ -1,5 +1,6 @@
 """Tool to check if an XProf session is host-bound using multi-source telemetry."""
 
+from collections.abc import Mapping
 import json
 import logging
 import re
@@ -32,6 +33,16 @@ _TPU_ONLY_METRICS: tuple[str, ...] = (
 # is 600 s). The deadline is short so that the lookup cannot dominate the
 # check; when it times out the check falls back to no barrier time.
 _BARRIER_CORES_RPC_DEADLINE_S: int = 30
+
+_ICI_OP_PATTERNS: tuple[str, ...] = (
+    "all-reduce",
+    "all-gather",
+    "all-to-all",
+    "reduce-scatter",
+    "collective-broadcast",
+    "collective-permute",
+)
+_HBM_OP_PATTERNS: tuple[str, ...] = ("copy-start", "copy", "copy-done")
 
 
 def _parse_json_safely(response: Any) -> dict[str, Any]:
@@ -69,67 +80,118 @@ def _parse_json_safely(response: Any) -> dict[str, Any]:
   return {}
 
 
+def _metric_raw_time(metrics: Any) -> float:
+  """Returns `rawTime` (or snake_case `raw_time`) from metrics, else 0.0."""
+  if not isinstance(metrics, Mapping):
+    return 0.0
+  raw_time = metrics.get("rawTime")
+  if raw_time is None:
+    raw_time = metrics.get("raw_time")
+  return float(raw_time or 0.0)
+
+
+def _is_timed_idle_node(node: Any) -> bool:
+  """Returns whether `node` is an `IDLE` node with positive raw time."""
+  if not isinstance(node, Mapping):
+    return False
+  name = str(node.get("name") or "").upper()
+  xla_info = node.get("xla")
+  xla_cat = (
+      str(xla_info.get("category") or "").upper()
+      if isinstance(xla_info, Mapping)
+      else ""
+  )
+  return (name == "IDLE" or xla_cat == "IDLE") and _metric_raw_time(
+      node.get("metrics")
+  ) > 0
+
+
+def _has_idle_op_time(start_node: Mapping[str, Any]) -> bool:
+  """Returns whether `start_node` or a direct child is a timed `IDLE` node."""
+  if _is_timed_idle_node(start_node):
+    return True
+  children = start_node.get("children", [])
+  if not isinstance(children, list):
+    return False
+  return any(_is_timed_idle_node(child) for child in children)
+
+
+def _classify_op_time(
+    node: Mapping[str, Any], metrics: Any
+) -> tuple[float, float, float]:
+  """Classifies one HLO op node's raw time into (compute, HBM, ICI)."""
+  name = str(node.get("name") or "").lower()
+  raw_xla_info = node.get("xla")
+  xla_info = raw_xla_info if isinstance(raw_xla_info, Mapping) else {}
+  category = str(xla_info.get("category") or "").lower()
+  raw_time = _metric_raw_time(metrics)
+
+  if any(pat in name or pat in category for pat in _ICI_OP_PATTERNS):
+    return 0.0, 0.0, raw_time
+  if any(pat in name or pat in category for pat in _HBM_OP_PATTERNS):
+    return 0.0, raw_time, 0.0
+  return raw_time, 0.0, 0.0
+
+
 def _traverse_and_sum_hlo_times(
     node: Any,
 ) -> tuple[float, float, float]:
-  """Traverses HLO op profile AST to sum compute, HBM, and ICI times in picoseconds.
+  """Sums compute, HBM, and ICI times in picoseconds across an op profile AST.
 
   Args:
-      node: AST node from hlo_op_profile.json.
+    node: AST node from hlo_op_profile.json.
 
   Returns:
-      A tuple of (compute_time_ps, hbm_time_ps, ici_time_ps).
+    A tuple of (compute_time_ps, hbm_time_ps, ici_time_ps).
   """
-  compute_time = 0.0
-  hbm_time = 0.0
-  ici_time = 0.0
-
-  if not isinstance(node, dict):
-    return compute_time, hbm_time, ici_time
+  if not isinstance(node, Mapping):
+    return 0.0, 0.0, 0.0
 
   metrics = node.get("metrics", {})
   occurrences = (
-      metrics.get("occurrences", 0) if isinstance(metrics, dict) else 0
+      int(metrics.get("occurrences") or 0)
+      if isinstance(metrics, Mapping)
+      else 0
   )
+  raw_name = str(node.get("name") or "")
+  xla_info = node.get("xla")
+  # Executable XLA op nodes (leaves, fusions, TensorCore ops with timed
+  # SparseCore children, and IDLE nodes) carry an `xla` mapping and are not
+  # deduplication wrappers. Count only the op's own raw time without descending
+  # into children.
+  if (
+      isinstance(xla_info, Mapping)
+      and xla_info
+      and not raw_name.endswith(" and its duplicate(s)")
+  ):
+    if occurrences > 0:
+      return _classify_op_time(node, metrics)
+    return 0.0, 0.0, 0.0
+
+  compute_time = 0.0
+  hbm_time = 0.0
+  ici_time = 0.0
   children = node.get("children", [])
 
-  if not children and occurrences > 0:
-    name = str(node.get("name", "")).lower()
-    xla_info = node.get("xla", {}) if isinstance(node.get("xla"), dict) else {}
-    category = str(xla_info.get("category", "")).lower()
-    raw_time = (
-        float(metrics.get("rawTime", 0.0) or 0.0)
-        if isinstance(metrics, dict)
-        else 0.0
-    )
-
-    ici_patterns = (
-        "all-reduce",
-        "all-gather",
-        "all-to-all",
-        "reduce-scatter",
-        "collective-broadcast",
-        "collective-permute",
-    )
-    hbm_patterns = ("copy-start", "copy", "copy-done")
-
-    is_ici = any(pat in name or pat in category for pat in ici_patterns)
-    is_hbm = any(pat in name or pat in category for pat in hbm_patterns)
-
-    if is_ici:
-      ici_time += raw_time
-    elif is_hbm:
-      hbm_time += raw_time
-    else:
-      compute_time += raw_time
-
+  # Grouping nodes (root, categories, deduplication wrappers) and synthetic
+  # test trees without `xla` recurse into children; count `node` itself only
+  # when it has no timed children.
+  children_raw_time = 0.0
   if isinstance(children, list):
     for child in children:
-      if isinstance(child, dict):
+      if isinstance(child, Mapping):
+        children_raw_time += _metric_raw_time(child.get("metrics"))
         c_time, m_time, i_time = _traverse_and_sum_hlo_times(child)
         compute_time += c_time
         hbm_time += m_time
         ici_time += i_time
+
+  if (
+      children_raw_time <= 0
+      and (compute_time + hbm_time + ici_time) <= 0
+      and occurrences > 0
+  ):
+    return _classify_op_time(node, metrics)
 
   return compute_time, hbm_time, ici_time
 
@@ -454,10 +516,12 @@ def check_host_boundness(
             else None
         )
         if start_node and isinstance(start_node, dict):
-          hlo_data_available = True
           compute_time_ps, hbm_time_ps, ici_time_ps = (
               _traverse_and_sum_hlo_times(start_node)
           )
+          hlo_data_available = (
+              compute_time_ps + hbm_time_ps + ici_time_ps
+          ) > 0 or _has_idle_op_time(start_node)
           # Convert ps to ms (divide by 1e9 ps/ms) and scale across core count
           scaled_compute_time_ms = (compute_time_ps / 1e9) / core_count
           scaled_hbm_time_ms = (hbm_time_ps / 1e9) / core_count
@@ -605,6 +669,12 @@ def check_host_boundness(
         reasons.append(
             f"TPU duty cycle ({duty_cycle:.1f}%) is high and idle ratio is low."
         )
+    elif not hlo_data_available:
+      status = "UNKNOWN"
+      reasons.append(
+          "HLO op telemetry is missing for this TPU profile. Unable to"
+          " determine if workload is host-bound."
+      )
     else:
       status = "NOT_HOST_BOUND"
       reasons.append(

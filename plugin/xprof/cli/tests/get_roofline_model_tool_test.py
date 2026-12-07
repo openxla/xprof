@@ -1,13 +1,63 @@
+from collections.abc import Iterable, Mapping, Sequence
+import dataclasses
 import json
 from typing import Any
 from unittest import mock
 from absl.testing import absltest
+from absl.testing import parameterized
 from xprof.cli.internal import decorators
 from xprof.cli.internal.oss import xprof_client
 from xprof.cli.tools import get_roofline_model_tool
 
+_OCCURRENCE_SCALING_CASES = (
+    ("single_occurrence", 1.0, 1.0),
+    ("two_occurrences", 2.0, 2.0),
+    ("eight_occurrences", 8.0, 8.0),
+    ("missing_occurrences_defaults_to_one", None, 1.0),
+    ("zero_occurrences_defaults_to_one", 0.0, 1.0),
+)
 
-class GetRooflineModelToolTest(absltest.TestCase):
+
+@dataclasses.dataclass(frozen=True)
+class _MixedCustomCallMetrics:
+  """Expected metrics for the mixed costed/uncosted custom-call fixture.
+
+  Attributes:
+    expected_prog_rate: Expected recomputed program measured FLOP rate
+      (GFLOP/s).
+    expected_prog_oi: Expected recomputed program operational intensity
+      (FLOP/byte).
+    expected_prog_eff: Expected recomputed program compute efficiency ratio.
+    expected_derived_fraction: Expected fraction of program FLOPs derived from
+      shapes.
+    costed_eff: Expected compute efficiency ratio for the backend-costed op.
+    uncosted_eff: Expected compute efficiency ratio for the uncosted op.
+  """
+
+  expected_prog_rate: float
+  expected_prog_oi: float
+  expected_prog_eff: float
+  expected_derived_fraction: float
+  costed_eff: float
+  uncosted_eff: float
+
+
+def _select_fields(
+    mapping: Mapping[str, Any], keys: Iterable[str]
+) -> Mapping[str, Any]:
+  """Returns a subset mapping containing only the keys present in `mapping`.
+
+  Args:
+    mapping: Source mapping to project.
+    keys: Keys to include in the returned mapping.
+
+  Returns:
+    A new mapping with every requested key that exists in `mapping`.
+  """
+  return {key: mapping[key] for key in keys if key in mapping}
+
+
+class GetRooflineModelToolTest(parameterized.TestCase):
 
   def setUp(self):
     super().setUp()
@@ -402,24 +452,31 @@ class GetRooflineModelToolTest(absltest.TestCase):
 
   def _mock_roofline_session(
       self,
-      program_row: dict[str, Any],
-      op_rows: list[dict[str, Any]],
+      program_row: Mapping[str, Any],
+      op_rows: Sequence[Mapping[str, Any]],
+      *,
+      op_profile_children: Sequence[Mapping[str, Any]] | None = None,
   ) -> None:
     """Mocks a session from rows keyed by roofline column id.
 
-    Only custom-call.1 has an op_profile expression. It computes
+    By default, only custom-call.1 has an op_profile expression. It computes
     bf16[4,4096,2048] x bf16[2048,4096], which is 2 * 4 * 4096 * 4096 * 2048
-    = 2**38 shape-derived FLOPs. Any other custom call is opaque.
+    = 2**38 shape-derived FLOPs per execution. Any other custom call is opaque
+    unless listed in op_profile_children.
 
     Args:
       program_row: Program row values by column id. Missing columns are None.
       op_rows: Per-op row values by column id. Missing columns are None.
+      op_profile_children: Optional op_profile child nodes overriding the
+        default custom-call.1 expression. If None, uses a default single
+        custom-call.1 matmul child node.
     """
     cols = [
         "step_id",
         "rank",
         "category",
         "operation",
+        "occurrences",
         "total_time",
         "total_self_time",
         "total_self_time_percent",
@@ -431,16 +488,21 @@ class GetRooflineModelToolTest(absltest.TestCase):
         "hbm_operational_intensity",
         "bottleneck_operational_intensity",
         "bound_by",
+        "roofline_efficiency",
         "compute_efficiency",
         "max_mem_bw_utilization",
         "optimal_flop_rate",
     ]
 
-    def row(values: dict[str, Any]) -> dict[str, Any]:
+    def row(values: Mapping[str, Any]) -> dict[str, Any]:
       return {"c": [{"v": values.get(c)} for c in cols]}
 
-    program = {"step_id": "Total", "rank": 0.0, "category": "Program"}
-    program["operation"] = "Program"
+    program: dict[str, Any] = {
+        "step_id": "Total",
+        "rank": 0.0,
+        "category": "Program",
+        "operation": "Program",
+    }
     program.update(program_row)
     roofline_raw_data = [{
         "cols": [{"id": c} for c in cols],
@@ -454,20 +516,26 @@ class GetRooflineModelToolTest(absltest.TestCase):
             [row(program)] + [row({"step_id": "Total", **op}) for op in op_rows]
         ),
     }]
-    op_profile_json = json.dumps({
-        "by_program": {
-            "name": "main",
-            "children": [{
-                "name": "custom-call.1",
-                "xla": {
-                    "expression": (
-                        "%custom-call.1 = bf16[4,4096,4096] custom-call("
-                        "bf16[4,4096,2048] %p0, bf16[2048,4096] %p1)"
-                    )
-                },
-            }],
+    if op_profile_children is None:
+      children: list[dict[str, Any]] = [{
+          "name": "custom-call.1",
+          "xla": {
+              "expression": (
+                  "%custom-call.1 = bf16[4,4096,4096] custom-call("
+                  "bf16[4,4096,2048] %p0, bf16[2048,4096] %p1)"
+              )
+          },
+      }]
+    else:
+      children = [dict(child) for child in op_profile_children]
+    op_profile_json = json.dumps(
+        {
+            "by_program": {
+                "name": "main",
+                "children": children,
+            }
         }
-    }).encode("utf-8")
+    ).encode("utf-8")
 
     def fake_fetch(tool_name, session_id, bypass_cache=False):
       del session_id, bypass_cache
@@ -492,6 +560,8 @@ class GetRooflineModelToolTest(absltest.TestCase):
       prog_model_flop_rate: float = 0.0,
       custom_call_model_flop_rate: float = 0.0,
       prog_operational_intensity: float = 0.0,
+      custom_call_occurrences: float | None = 1.0,
+      custom_call_time_us: float = 396.32,
   ) -> None:
     """Mocks a session whose only custom call has shape-derived FLOPs.
 
@@ -505,10 +575,14 @@ class GetRooflineModelToolTest(absltest.TestCase):
       custom_call_model_flop_rate: Model FLOP rate of the custom call in
         GFLOP/s.
       prog_operational_intensity: Backend program operational intensity.
+      custom_call_occurrences: Number of occurrences for the custom call row. If
+        None, writes a null (missing) `occurrences` cell in the roofline table
+        to exercise the missing-occurrences fallback.
+      custom_call_time_us: Total self time for the custom call in microseconds.
     """
-    custom_call_time_us = 396.32
     self._mock_roofline_session(
         program_row={
+            "occurrences": 1.0,
             "total_time": prog_total_time_us,
             "total_self_time": prog_total_time_us,
             "total_self_time_percent": 1.0,
@@ -518,6 +592,7 @@ class GetRooflineModelToolTest(absltest.TestCase):
             "hbm_bw": 752.54,
             "operational_intensity": prog_operational_intensity,
             "bound_by": "HBM",
+            "roofline_efficiency": 0.4933,
             "compute_efficiency": 0.0,
             "max_mem_bw_utilization": 0.4933,
         },
@@ -525,27 +600,142 @@ class GetRooflineModelToolTest(absltest.TestCase):
             "rank": 1.0,
             "category": "custom-call",
             "operation": "custom-call.1",
+            "occurrences": custom_call_occurrences,
             "total_time": custom_call_time_us,
             "total_self_time": custom_call_time_us,
-            "total_self_time_percent": (
-                custom_call_time_us / prog_total_time_us
-            ),
+            "total_self_time_percent": custom_call_time_us / prog_total_time_us,
             "measured_flop_rate": custom_call_flop_rate,
             "model_flop_rate": custom_call_model_flop_rate,
             "measured_memory_bw": 77.15,
             "hbm_bw": 77.15,
             "bound_by": "Unknown",
+            "roofline_efficiency": 0.0471,
             "compute_efficiency": 0.0,
             "max_mem_bw_utilization": 0.0471,
         }],
     )
 
-  def _get_program(self, top_n: int = 15) -> dict[str, Any]:
+  def _get_program(self, top_n: int = 15) -> Mapping[str, Any]:
     return json.loads(
         get_roofline_model_tool.get_roofline_model(
             "test_session", top_n=top_n, bypass_cache=True
         )
     )["program"]
+
+  def _run_mixed_costed_and_uncosted_session(
+      self,
+  ) -> tuple[Mapping[str, Any], _MixedCustomCallMetrics]:
+    """Mocks and runs a session mixing costed and uncosted custom calls.
+
+    Returns:
+      A pair of (parsed_roofline_response, expected_metrics).
+    """
+    prog_time_us = 10000.0
+    attn_per_exec_flops = float(4 * 32 * 1024 * 1024 * 128)
+    attn_occ = 2.0
+    attn_time_us = 104.0
+    attn_rate = (attn_per_exec_flops * attn_occ) / (attn_time_us * 1e3)
+    attn_eff = attn_rate / 946700.0
+
+    uncosted_per_exec_flops = float(4 * 8 * 512 * 512 * 64)
+    uncosted_occ = 4.0
+    uncosted_time_us = 20.0
+    uncosted_total_flops = uncosted_per_exec_flops * uncosted_occ
+    uncosted_rate = uncosted_total_flops / (uncosted_time_us * 1e3)
+    uncosted_eff = uncosted_rate / 946700.0
+
+    other_ops_flops = 1e12
+    backend_prog_flops = other_ops_flops + attn_per_exec_flops * attn_occ
+    backend_prog_rate = backend_prog_flops / (prog_time_us * 1e3)
+    prog_mem_bw_gibs = 100.0
+
+    self._mock_roofline_session(
+        program_row={
+            "occurrences": 1.0,
+            "total_time": prog_time_us,
+            "measured_flop_rate": backend_prog_rate,
+            "measured_memory_bw": prog_mem_bw_gibs,
+            "hbm_bw": 80.0,
+            "operational_intensity": (
+                backend_prog_rate / (prog_mem_bw_gibs * 2**30 / 1e9)
+            ),
+            "bound_by": "Compute",
+            "roofline_efficiency": backend_prog_rate / 946700.0,
+            "compute_efficiency": backend_prog_rate / 946700.0,
+            "max_mem_bw_utilization": 80.0 / 1525.5,
+        },
+        op_rows=[
+            {
+                "rank": 1.0,
+                "category": "custom-call",
+                "operation": "flash_attention_costed.1",
+                "occurrences": attn_occ,
+                "total_self_time": attn_time_us,
+                "total_self_time_percent": attn_time_us / prog_time_us,
+                "measured_flop_rate": attn_rate,
+                "operational_intensity": 882.6397,
+                "bottleneck_operational_intensity": 882.6397,
+                "bound_by": "Compute",
+                "roofline_efficiency": attn_eff,
+                "compute_efficiency": attn_eff,
+                "max_mem_bw_utilization": 0.1,
+                "optimal_flop_rate": 946700.0,
+            },
+            {
+                "rank": 2.0,
+                "category": "custom-call",
+                "operation": "flash_attention_uncosted.1",
+                "occurrences": uncosted_occ,
+                "total_self_time": uncosted_time_us,
+                "total_self_time_percent": uncosted_time_us / prog_time_us,
+                "measured_flop_rate": 0.0,
+                "bound_by": "Unknown",
+                "roofline_efficiency": 0.0,
+                "compute_efficiency": 0.0,
+                "max_mem_bw_utilization": 0.02,
+            },
+        ],
+        op_profile_children=[
+            {
+                "name": "flash_attention_costed.1",
+                "xla": {
+                    "expression": (
+                        "%flash_attention_costed.1 = bf16[32,1024,128]"
+                        " custom-call(bf16[32,1024,128] %q,"
+                        " bf16[32,1024,128] %k, bf16[32,1024,128] %v),"
+                        ' custom_call_target="tpu_custom_call"'
+                    )
+                },
+            },
+            {
+                "name": "flash_attention_uncosted.1",
+                "xla": {
+                    "expression": (
+                        "%flash_attention_uncosted.1 = bf16[8,512,64]"
+                        " custom-call(bf16[8,512,64] %q,"
+                        " bf16[8,512,64] %k, bf16[8,512,64] %v),"
+                        ' custom_call_target="tpu_custom_call"'
+                    )
+                },
+            },
+        ],
+    )
+    parsed = json.loads(
+        get_roofline_model_tool.get_roofline_model(
+            "test_session", bypass_cache=True
+        )
+    )
+    expected_new_flops = backend_prog_flops + uncosted_total_flops
+    expected_new_rate = expected_new_flops / (prog_time_us * 1e3)
+    metrics = _MixedCustomCallMetrics(
+        expected_prog_rate=expected_new_rate,
+        expected_prog_oi=expected_new_rate / (prog_mem_bw_gibs * 2**30 / 1e9),
+        expected_prog_eff=expected_new_rate / 946700.0,
+        expected_derived_fraction=uncosted_total_flops / expected_new_flops,
+        costed_eff=attn_eff,
+        uncosted_eff=uncosted_eff,
+    )
+    return parsed, metrics
 
   def test_program_operational_intensity_converts_gibs_to_gb(self):
     # Pick the cost-model remainder so the recomputed program rate is
@@ -598,66 +788,25 @@ class GetRooflineModelToolTest(absltest.TestCase):
         parsed["top_operations"][0]["flops_provenance"], "derived_from_shapes"
     )
 
-  def test_program_flops_provenance_is_derived_when_all_flops_replaced(self):
-    # The custom call carries all of the program's cost-model FLOPs, so
-    # replacing them leaves no cost-model remainder.
+  def test_program_flops_provenance_is_derived_when_backend_flops_are_zero(
+      self,
+  ):
     self._mock_derived_custom_call_session(
         prog_total_time_us=396.32,
-        prog_flop_rate=1234.5,
+        prog_flop_rate=0.0,
         prog_mem_bw_gibs=77.15,
-        custom_call_flop_rate=1234.5,
-    )
-
-    parsed = json.loads(
-        get_roofline_model_tool.get_roofline_model(
-            "test_session", bypass_cache=True
-        )
-    )
-
-    program = parsed["program"]
-    self.assertEqual(program["flops_provenance"], "derived_from_shapes")
-    self.assertEqual(program["derived_flops_fraction"], 1.0)
-
-  def test_cost_model_remainder_just_under_tolerance_is_derived(self):
-    # The remainder is 0.999e-3 of the program FLOPs, inside the 1e-3
-    # tolerance, so it is clamped to 0 before the totals are computed.
-    self._mock_derived_custom_call_session(
-        prog_total_time_us=396.32,
-        prog_flop_rate=1000.0,
-        prog_mem_bw_gibs=77.15,
-        custom_call_flop_rate=1000.0 * (1.0 - 0.999e-3),
+        custom_call_flop_rate=0.0,
     )
 
     program = self._get_program()
 
     self.assertEqual(program["flops_provenance"], "derived_from_shapes")
     self.assertEqual(program["derived_flops_fraction"], 1.0)
-    self.assertAlmostEqual(
-        program["measured_flop_rate_gflops"], 2**38 / 396.32e3, places=2
-    )
-
-  def test_cost_model_remainder_just_over_tolerance_is_mixed(self):
-    self._mock_derived_custom_call_session(
-        prog_total_time_us=396.32,
-        prog_flop_rate=1000.0,
-        prog_mem_bw_gibs=77.15,
-        custom_call_flop_rate=1000.0 * (1.0 - 1.001e-3),
-    )
-
-    program = self._get_program()
-
-    remainder = 1000.0 * 1.001e-3 * 396.32e3
-    self.assertEqual(program["flops_provenance"], "mixed")
-    self.assertAlmostEqual(
-        program["derived_flops_fraction"],
-        2**38 / (2**38 + remainder),
-        places=4,
-    )
 
   def test_replaced_flops_use_program_rate_column(self):
-    # The program has measured FLOPs, so the custom call's replaced FLOPs
-    # must also come from measured_flop_rate (0 here), not from its
-    # model_flop_rate. All program measured FLOPs then belong to other ops.
+    # The program has measured FLOPs, so the custom call is checked against
+    # measured_flop_rate (0 here), not its model_flop_rate. Its shape-derived
+    # FLOPs are added on top of the other ops' measured FLOPs.
     self._mock_derived_custom_call_session(
         prog_total_time_us=396.32,
         prog_flop_rate=1000.0,
@@ -684,12 +833,12 @@ class GetRooflineModelToolTest(absltest.TestCase):
         prog_mem_bw_gibs=77.15,
         custom_call_flop_rate=0.0,
         prog_model_flop_rate=1000.0,
-        custom_call_model_flop_rate=500.0,
+        custom_call_model_flop_rate=0.0,
     )
 
     program = self._get_program()
 
-    cost_model_flops = 500.0 * 396.32e3
+    cost_model_flops = 1000.0 * 396.32e3
     self.assertEqual(program["flops_provenance"], "mixed")
     self.assertAlmostEqual(
         program["derived_flops_fraction"],
@@ -712,6 +861,7 @@ class GetRooflineModelToolTest(absltest.TestCase):
                 "rank": 1.0,
                 "category": "custom-call",
                 "operation": "custom-call.1",
+                "occurrences": 1.0,
                 "total_self_time": 600.0,
                 "total_self_time_percent": 0.6,
                 "bound_by": "Unknown",
@@ -721,6 +871,7 @@ class GetRooflineModelToolTest(absltest.TestCase):
                 "rank": 2.0,
                 "category": "custom-call",
                 "operation": "custom-call.2",
+                "occurrences": 1.0,
                 "total_self_time": 400.0,
                 "total_self_time_percent": 0.4,
                 "bound_by": "Unknown",
@@ -735,38 +886,38 @@ class GetRooflineModelToolTest(absltest.TestCase):
     self.assertTrue(program_top_1["has_opaque_custom_calls"])
     self.assertEqual(program_top_1, program_top_5)
 
-  def test_bottleneck_intensity_recomputed_when_bound_flips_to_hbm(self):
+  def test_bottleneck_intensity_recomputed_for_hbm_bound_program(self):
     prog_time_us = 1000.0
-    # The custom call carries 5e11 of the program's 6e11 cost-model FLOPs;
-    # replacing them with 2**38 shape-derived FLOPs drops compute efficiency
-    # below the 49.33% HBM utilization.
+    # Adding 2**38 shape-derived FLOPs to 1e11 cost-model FLOPs raises compute
+    # efficiency to 39.6%, still below the 49.33% HBM utilization.
     self._mock_roofline_session(
         program_row={
             "total_time": prog_time_us,
-            "measured_flop_rate": 600000.0,
+            "measured_flop_rate": 100000.0,
             "measured_memory_bw": 1011.98,
             "hbm_bw": 752.54,
-            "operational_intensity": 555.0,
-            "hbm_operational_intensity": 745.0,
-            "bottleneck_operational_intensity": 555.0,
-            "bound_by": "Compute",
-            "compute_efficiency": 600000.0 / 946700.0,
+            "operational_intensity": 92.0,
+            "hbm_operational_intensity": 123.7,
+            "bottleneck_operational_intensity": 123.7,
+            "bound_by": "HBM",
+            "compute_efficiency": 100000.0 / 946700.0,
             "max_mem_bw_utilization": 0.4933,
-            "optimal_flop_rate": 946700.0,
+            "optimal_flop_rate": 202716.4,
         },
         op_rows=[{
             "rank": 1.0,
             "category": "custom-call",
             "operation": "custom-call.1",
+            "occurrences": 1.0,
             "total_self_time": 396.32,
             "total_self_time_percent": 0.39632,
-            "measured_flop_rate": 5e11 / 396.32e3,
+            "measured_flop_rate": 0.0,
             "measured_memory_bw": 77.15,
             "hbm_bw": 77.15,
-            "bottleneck_operational_intensity": 123.0,
-            "bound_by": "Compute",
+            "bottleneck_operational_intensity": 0.0,
+            "bound_by": "Unknown",
             "max_mem_bw_utilization": 0.0471,
-            "optimal_flop_rate": 999.0,
+            "optimal_flop_rate": 0.0,
         }],
     )
 
@@ -817,14 +968,14 @@ class GetRooflineModelToolTest(absltest.TestCase):
         prog_total_time_us=1000.0,
         prog_flop_rate=1000.0,
         prog_mem_bw_gibs=0.0,
-        custom_call_flop_rate=500.0,
+        custom_call_flop_rate=0.0,
         prog_operational_intensity=100.0,
     )
 
     program = self._get_program()
 
     orig_flops = 1000.0 * 1000.0e3
-    new_flops = orig_flops - 500.0 * 396.32e3 + 2**38
+    new_flops = orig_flops + 2**38
     self.assertEqual(program["flops_provenance"], "mixed")
     self.assertAlmostEqual(
         program["operational_intensity_flop_per_byte"],
@@ -865,6 +1016,820 @@ class GetRooflineModelToolTest(absltest.TestCase):
 
     self.assertEqual(program["flops_provenance"], "mixed")
     self.assertEqual(program["operational_intensity_flop_per_byte"], 0.0)
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="multi_occurrence_contraction",
+          op_name="grouped_matmul.1",
+          occurrences=3464.0,
+          op_expr=(
+              "%grouped_matmul.1 = bf16[4,4096,4096] custom-call("
+              "bf16[4,4096,2048] %lhs, bf16[2048,4096] %rhs),"
+              ' custom_call_target="tpu_custom_call"'
+          ),
+          prog_measured_rate=2628.58,
+          prog_model_rate=2628.58,
+          op_measured_rate=35541.46,
+          op_model_rate=35541.46,
+          op_compute_eff=0.1502,
+          op_roofline_eff=0.45,
+          op_oi=31.03,
+          op_bound_by="HBM",
+      ),
+      dict(
+          testcase_name="multi_occurrence_attention",
+          op_name="flash_attention_fwd.1",
+          occurrences=2.0,
+          op_expr=(
+              "%flash_attention_fwd.1 = bf16[32,1024,128] custom-call("
+              "bf16[32,1024,128] %q, bf16[32,1024,128] %k,"
+              ' bf16[32,1024,128] %v), custom_call_target="tpu_custom_call"'
+          ),
+          prog_measured_rate=9669.53,
+          prog_model_rate=18145.19,
+          op_measured_rate=331400.0,
+          op_model_rate=331400.0,
+          op_compute_eff=0.3501,
+          op_roofline_eff=0.3501,
+          op_oi=882.6397,
+          op_bound_by="Compute",
+      ),
+      dict(
+          testcase_name="opaque_shapes_with_backend_flops",
+          op_name="custom_norm.1",
+          occurrences=10.0,
+          op_expr=(
+              "%custom_norm.1 = bf16[1024] custom-call(bf16[1024] %x),"
+              ' custom_call_target="tpu_custom_call"'
+          ),
+          prog_measured_rate=5000.0,
+          prog_model_rate=5000.0,
+          op_measured_rate=2000.0,
+          op_model_rate=2000.0,
+          op_compute_eff=0.0021,
+          op_roofline_eff=0.12,
+          op_oi=12.5,
+          op_bound_by="HBM",
+      ),
+      dict(
+          testcase_name="model_flop_rate_column_only",
+          op_name="custom-call.1",
+          occurrences=4.0,
+          op_expr=(
+              "%custom-call.1 = bf16[4,4096,4096] custom-call("
+              "bf16[4,4096,2048] %p0, bf16[2048,4096] %p1)"
+          ),
+          prog_measured_rate=0.0,
+          prog_model_rate=4000.0,
+          op_measured_rate=0.0,
+          op_model_rate=2500.0,
+          op_compute_eff=0.0026,
+          op_roofline_eff=0.25,
+          op_oi=45.0,
+          op_bound_by="HBM",
+      ),
+  )
+  def test_preserves_backend_flops_when_custom_call_has_positive_flops(
+      self,
+      op_name: str,
+      occurrences: float,
+      op_expr: str,
+      prog_measured_rate: float,
+      prog_model_rate: float,
+      op_measured_rate: float,
+      op_model_rate: float,
+      op_compute_eff: float,
+      op_roofline_eff: float,
+      op_oi: float,
+      op_bound_by: str,
+  ):
+    self._mock_roofline_session(
+        program_row={
+            "occurrences": 1.0,
+            "total_time": 10000.0,
+            "total_self_time": 10000.0,
+            "total_self_time_percent": 1.0,
+            "measured_flop_rate": prog_measured_rate,
+            "model_flop_rate": prog_model_rate,
+            "measured_memory_bw": 25.84,
+            "hbm_bw": 12.22,
+            "operational_intensity": 348.4733,
+            "bottleneck_operational_intensity": 348.4733,
+            "bound_by": "Compute",
+            "roofline_efficiency": 0.0094,
+            "compute_efficiency": 0.0094,
+            "max_mem_bw_utilization": 0.0036,
+            "optimal_flop_rate": 946700.0,
+        },
+        op_rows=[{
+            "rank": 1.0,
+            "category": "custom-call",
+            "operation": op_name,
+            "occurrences": occurrences,
+            "total_time": 200.0,
+            "total_self_time": 200.0,
+            "total_self_time_percent": 0.02,
+            "measured_flop_rate": op_measured_rate,
+            "model_flop_rate": op_model_rate,
+            "measured_memory_bw": 100.0,
+            "hbm_bw": 100.0,
+            "operational_intensity": op_oi,
+            "bottleneck_operational_intensity": op_oi,
+            "bound_by": op_bound_by,
+            "roofline_efficiency": op_roofline_eff,
+            "compute_efficiency": op_compute_eff,
+            "max_mem_bw_utilization": 0.0656,
+            "optimal_flop_rate": 500000.0,
+        }],
+        op_profile_children=[{
+            "name": op_name,
+            "xla": {"expression": op_expr},
+        }],
+    )
+
+    parsed = json.loads(
+        get_roofline_model_tool.get_roofline_model(
+            "test_session", bypass_cache=True
+        )
+    )
+    with self.subTest("program"):
+      expected_program = {
+          "flops_provenance": "xla_cost_model",
+          "derived_flops_fraction": 0.0,
+          "has_opaque_custom_calls": False,
+          "operational_intensity_flop_per_byte": 348.4733,
+          "measured_flop_rate_gflops": prog_measured_rate,
+          "compute_efficiency_percent": "0.94%",
+      }
+      self.assertEqual(
+          _select_fields(parsed["program"], expected_program),
+          expected_program,
+      )
+    with self.subTest("program_bound_by_provenance"):
+      self.assertNotIn("bound_by_provenance", parsed["program"])
+    with self.subTest("top_operations"):
+      expected_op = {
+          "flops_provenance": "xla_cost_model",
+          "bound_by": op_bound_by,
+          "operational_intensity_flop_per_byte": op_oi,
+          "compute_efficiency_percent": f"{op_compute_eff * 100.0:.2f}%",
+          "roofline_efficiency_percent": f"{op_roofline_eff * 100.0:.2f}%",
+      }
+      self.assertEqual(
+          [_select_fields(op, expected_op) for op in parsed["top_operations"]],
+          [expected_op],
+      )
+
+  @parameterized.named_parameters(*_OCCURRENCE_SCALING_CASES)
+  def test_scales_program_metrics_by_occurrences_when_backend_flops_zero(
+      self,
+      occurrences: float | None,
+      effective_occurrences: float,
+  ):
+    op_time_us = 1000.0 * effective_occurrences
+    prog_time_us = 2000.0 * effective_occurrences
+    prog_mem_bw_gibs = 500.0
+    self._mock_derived_custom_call_session(
+        prog_total_time_us=prog_time_us,
+        prog_flop_rate=10000.0,
+        prog_mem_bw_gibs=prog_mem_bw_gibs,
+        custom_call_flop_rate=0.0,
+        custom_call_occurrences=occurrences,
+        custom_call_time_us=op_time_us,
+    )
+
+    program = self._get_program()
+    total_derived_flops = float(2**38) * effective_occurrences
+    cost_model_flops = 10000.0 * prog_time_us * 1e3
+    expected_prog_flops = cost_model_flops + total_derived_flops
+    expected_prog_rate = expected_prog_flops / (prog_time_us * 1e3)
+    expected_prog_oi = expected_prog_rate / (prog_mem_bw_gibs * 2**30 / 1e9)
+
+    with self.subTest("flops_provenance"):
+      self.assertEqual(program["flops_provenance"], "mixed")
+    with self.subTest("measured_flop_rate_gflops"):
+      self.assertAlmostEqual(
+          program["measured_flop_rate_gflops"], expected_prog_rate, places=2
+      )
+    with self.subTest("operational_intensity_flop_per_byte"):
+      self.assertAlmostEqual(
+          program["operational_intensity_flop_per_byte"],
+          expected_prog_oi,
+          places=3,
+      )
+    with self.subTest("derived_flops_fraction"):
+      self.assertAlmostEqual(
+          program["derived_flops_fraction"],
+          total_derived_flops / expected_prog_flops,
+          places=4,
+      )
+
+  @parameterized.named_parameters(*_OCCURRENCE_SCALING_CASES)
+  def test_scales_op_metrics_by_occurrences_when_backend_flops_zero(
+      self,
+      occurrences: float | None,
+      effective_occurrences: float,
+  ):
+    op_time_us = 1000.0 * effective_occurrences
+    prog_time_us = 2000.0 * effective_occurrences
+    self._mock_derived_custom_call_session(
+        prog_total_time_us=prog_time_us,
+        prog_flop_rate=10000.0,
+        prog_mem_bw_gibs=500.0,
+        custom_call_flop_rate=0.0,
+        custom_call_occurrences=occurrences,
+        custom_call_time_us=op_time_us,
+    )
+
+    parsed = json.loads(
+        get_roofline_model_tool.get_roofline_model(
+            "test_session", bypass_cache=True
+        )
+    )
+    per_exec_flops = float(2**38)
+    per_exec_bytes = float(
+        2 * (4 * 4096 * 2048 + 2048 * 4096 + 4 * 4096 * 4096)
+    )
+    expected_op_rate = (per_exec_flops * effective_occurrences) / (
+        op_time_us * 1e3
+    )
+    expected_op_eff = expected_op_rate / 946700.0
+
+    with self.subTest("summary"):
+      expected_op = {
+          "flops_provenance": "derived_from_shapes",
+          "compute_efficiency_percent": f"{expected_op_eff * 100.0:.2f}%",
+      }
+      self.assertEqual(
+          [_select_fields(op, expected_op) for op in parsed["top_operations"]],
+          [expected_op],
+      )
+    with self.subTest("operational_intensity_flop_per_byte"):
+      # Operational intensity is FLOPs/bytes so occurrences cancel out.
+      self.assertAlmostEqual(
+          parsed["top_operations"][0]["operational_intensity_flop_per_byte"],
+          per_exec_flops / per_exec_bytes,
+          places=4,
+      )
+
+  def test_scales_derived_bytes_by_occurrences_for_pure_derived_program(self):
+    self._mock_roofline_session(
+        program_row={
+            "occurrences": 1.0,
+            "total_time": 1000.0,
+            "measured_flop_rate": 0.0,
+            "measured_memory_bw": 0.0,
+            "hbm_bw": 0.0,
+            "bound_by": "Unknown",
+            "max_mem_bw_utilization": 0.0,
+        },
+        op_rows=[
+            {
+                "rank": 1.0,
+                "category": "custom-call",
+                "operation": "matmul_small.1",
+                "occurrences": 10.0,
+                "total_self_time": 500.0,
+                "total_self_time_percent": 0.5,
+                "measured_flop_rate": 0.0,
+                "bound_by": "Unknown",
+                "max_mem_bw_utilization": 0.0,
+            },
+            {
+                "rank": 2.0,
+                "category": "custom-call",
+                "operation": "matmul_large.1",
+                "occurrences": 2.0,
+                "total_self_time": 500.0,
+                "total_self_time_percent": 0.5,
+                "measured_flop_rate": 0.0,
+                "bound_by": "Unknown",
+                "max_mem_bw_utilization": 0.0,
+            },
+        ],
+        op_profile_children=[
+            {
+                "name": "matmul_small.1",
+                "xla": {
+                    "expression": (
+                        "%matmul_small.1 = bf16[64,64] custom-call("
+                        "bf16[64,64] %a, bf16[64,64] %b)"
+                    )
+                },
+            },
+            {
+                "name": "matmul_large.1",
+                "xla": {
+                    "expression": (
+                        "%matmul_large.1 = bf16[512,512] custom-call("
+                        "bf16[512,512] %c, bf16[512,512] %d)"
+                    )
+                },
+            },
+        ],
+    )
+
+    program = self._get_program()
+
+    small_flops = 2 * 64 * 64 * 64 * 10
+    small_bytes = 2 * (3 * 64 * 64) * 10
+    large_flops = 2 * 512 * 512 * 512 * 2
+    large_bytes = 2 * (3 * 512 * 512) * 2
+    expected_oi = (small_flops + large_flops) / (small_bytes + large_bytes)
+    self.assertEqual(program["flops_provenance"], "derived_from_shapes")
+    self.assertEqual(program["derived_flops_fraction"], 1.0)
+    self.assertAlmostEqual(
+        program["operational_intensity_flop_per_byte"], expected_oi, places=4
+    )
+
+  def test_annotation_custom_call_not_marked_opaque(self):
+    self._mock_roofline_session(
+        program_row={
+            "occurrences": 1.0,
+            "total_time": 1000.0,
+            "measured_flop_rate": 5000.0,
+            "measured_memory_bw": 100.0,
+            "hbm_bw": 100.0,
+            "operational_intensity": 46.5661,
+            "bound_by": "HBM",
+            "roofline_efficiency": 0.0656,
+            "compute_efficiency": 0.0053,
+            "max_mem_bw_utilization": 0.0656,
+        },
+        op_rows=[{
+            "rank": 1.0,
+            "category": "custom-call",
+            "operation": "sharding_annotation.1",
+            "occurrences": 4.0,
+            "total_self_time": 10.0,
+            "total_self_time_percent": 0.01,
+            "measured_flop_rate": 0.0,
+            "bound_by": "HBM",
+            "max_mem_bw_utilization": 0.01,
+        }],
+        op_profile_children=[{
+            "name": "sharding_annotation.1",
+            "xla": {
+                "expression": (
+                    "%sharding_annotation.1 = bf16[4,128] custom-call("
+                    'bf16[4,128] %p0), custom_call_target="Sharding"'
+                )
+            },
+        }],
+    )
+
+    parsed = json.loads(
+        get_roofline_model_tool.get_roofline_model(
+            "test_session", bypass_cache=True
+        )
+    )
+    with self.subTest("program"):
+      expected_program = {
+          "flops_provenance": "xla_cost_model",
+          "has_opaque_custom_calls": False,
+      }
+      self.assertEqual(
+          _select_fields(parsed["program"], expected_program),
+          expected_program,
+      )
+    with self.subTest("top_operations"):
+      expected_op = {
+          "flops_provenance": "xla_cost_model",
+          "bound_by": "HBM",
+      }
+      self.assertEqual(
+          [_select_fields(op, expected_op) for op in parsed["top_operations"]],
+          [expected_op],
+      )
+
+  def test_mixed_custom_calls_updates_program_metrics(self):
+    parsed, metrics = self._run_mixed_costed_and_uncosted_session()
+    program = parsed["program"]
+
+    with self.subTest("summary"):
+      expected_summary = {
+          "flops_provenance": "mixed",
+          "has_opaque_custom_calls": False,
+          "compute_efficiency_percent": (
+              f"{metrics.expected_prog_eff * 100.0:.2f}%"
+          ),
+      }
+      self.assertEqual(
+          _select_fields(program, expected_summary), expected_summary
+      )
+    with self.subTest("measured_flop_rate_gflops"):
+      self.assertAlmostEqual(
+          program["measured_flop_rate_gflops"],
+          metrics.expected_prog_rate,
+          places=2,
+      )
+    with self.subTest("operational_intensity_flop_per_byte"):
+      self.assertAlmostEqual(
+          program["operational_intensity_flop_per_byte"],
+          metrics.expected_prog_oi,
+          places=3,
+      )
+    with self.subTest("derived_flops_fraction"):
+      self.assertAlmostEqual(
+          program["derived_flops_fraction"],
+          metrics.expected_derived_fraction,
+          places=4,
+      )
+
+  def test_mixed_custom_calls_preserves_costed_and_derives_uncosted_ops(self):
+    parsed, metrics = self._run_mixed_costed_and_uncosted_session()
+    ops_by_name = {op["name"]: op for op in parsed["top_operations"]}
+
+    with self.subTest("operation_names"):
+      self.assertCountEqual(
+          ops_by_name,
+          ["flash_attention_costed.1", "flash_attention_uncosted.1"],
+      )
+    with self.subTest("costed_op"):
+      expected_costed = {
+          "flops_provenance": "xla_cost_model",
+          "compute_efficiency_percent": f"{metrics.costed_eff * 100.0:.2f}%",
+          "operational_intensity_flop_per_byte": 882.6397,
+      }
+      self.assertEqual(
+          _select_fields(
+              ops_by_name.get("flash_attention_costed.1", {}), expected_costed
+          ),
+          expected_costed,
+      )
+    with self.subTest("uncosted_op"):
+      expected_uncosted = {
+          "flops_provenance": "derived_from_shapes",
+          "compute_efficiency_percent": f"{metrics.uncosted_eff * 100.0:.2f}%",
+          "bound_by": "Compute",
+      }
+      self.assertEqual(
+          _select_fields(
+              ops_by_name.get("flash_attention_uncosted.1", {}),
+              expected_uncosted,
+          ),
+          expected_uncosted,
+      )
+
+  def test_zero_backend_flops_with_positive_cost_estimate_is_opaque(self):
+    self._mock_roofline_session(
+        program_row={
+            "occurrences": 1.0,
+            "total_time": 1000.0,
+            "measured_flop_rate": 5000.0,
+            "measured_memory_bw": 100.0,
+            "hbm_bw": 100.0,
+            "operational_intensity": 46.5661,
+            "bound_by": "HBM",
+            "roofline_efficiency": 0.0656,
+            "compute_efficiency": 0.0053,
+            "max_mem_bw_utilization": 0.0656,
+        },
+        op_rows=[{
+            "rank": 1.0,
+            "category": "custom-call",
+            "operation": "kernel_with_est.1",
+            "occurrences": 2.0,
+            "total_self_time": 100.0,
+            "total_self_time_percent": 0.1,
+            "measured_flop_rate": 0.0,
+            "bound_by": "HBM",
+            "max_mem_bw_utilization": 0.05,
+        }],
+        op_profile_children=[{
+            "name": "kernel_with_est.1",
+            "xla": {
+                "expression": (
+                    "%kernel_with_est.1 = bf16[1024] custom-call("
+                    'bf16[1024] %p0), custom_call_target="tpu_custom_call",'
+                    ' backend_config={"custom_call_config":'
+                    '{"cost_estimate":{"flops":"1000000",'
+                    '"bytes_accessed":"4096"}}}'
+                )
+            },
+        }],
+    )
+
+    parsed = json.loads(
+        get_roofline_model_tool.get_roofline_model(
+            "test_session", bypass_cache=True
+        )
+    )
+    self.assertTrue(parsed["program"]["has_opaque_custom_calls"])
+    self.assertEqual(
+        parsed["top_operations"][0]["flops_provenance"], "opaque_custom_call"
+    )
+    self.assertEqual(
+        parsed["top_operations"][0]["bound_by"], "CustomCall (opaque)"
+    )
+
+  def test_program_bound_flips_from_hbm_to_compute_with_derived_flops(self):
+    # Adding 4 occurrences of 2**38 FLOPs over 1000 us raises compute
+    # efficiency above the 49.33% HBM utilization, flipping bound_by to Compute.
+    self._mock_derived_custom_call_session(
+        prog_total_time_us=1000.0,
+        prog_flop_rate=10000.0,
+        prog_mem_bw_gibs=1011.98,
+        custom_call_flop_rate=0.0,
+        custom_call_occurrences=4.0,
+        custom_call_time_us=1000.0,
+    )
+
+    program = self._get_program()
+
+    self.assertEqual(program["bound_by"], "Compute")
+    self.assertEqual(
+        program["bottleneck_operational_intensity_flop_per_byte"],
+        program["operational_intensity_flop_per_byte"],
+    )
+
+  def test_derived_flop_rate_uses_total_time_when_different_from_self_time(
+      self,
+  ):
+    # Backend measured_flop_rate and shape-derived FLOP rates divide by
+    # total_time (1000 us), not total_self_time (400 us).
+    self._mock_roofline_session(
+        program_row={
+            "total_time": 1000.0,
+            "total_self_time": 1000.0,
+            "total_self_time_percent": 1.0,
+            "measured_flop_rate": 0.0,
+            "measured_memory_bw": 100.0,
+            "hbm_bw": 100.0,
+            "bound_by": "HBM",
+            "max_mem_bw_utilization": 0.1,
+        },
+        op_rows=[{
+            "rank": 1.0,
+            "category": "custom-call",
+            "operation": "custom-call.1",
+            "total_time": 1000.0,
+            "total_self_time": 400.0,
+            "total_self_time_percent": 0.4,
+            "measured_flop_rate": 0.0,
+            "measured_memory_bw": 100.0,
+            "hbm_bw": 100.0,
+            "bound_by": "Unknown",
+            "max_mem_bw_utilization": 0.1,
+        }],
+    )
+
+    parsed = json.loads(
+        get_roofline_model_tool.get_roofline_model(
+            "test_session", bypass_cache=True
+        )
+    )
+    program = parsed["program"]
+    op = parsed["top_operations"][0]
+
+    self.assertEqual(program["flops_provenance"], "derived_from_shapes")
+    self.assertEqual(program["derived_flops_fraction"], 1.0)
+    self.assertEqual(op["compute_efficiency_percent"], "29.04%")
+
+  def test_nonzero_backend_flops_preserved_across_self_and_total_time(self):
+    self._mock_roofline_session(
+        program_row={
+            "total_time": 1000.0,
+            "total_self_time": 1000.0,
+            "total_self_time_percent": 1.0,
+            "measured_flop_rate": 500.0,
+            "measured_memory_bw": 100.0,
+            "hbm_bw": 100.0,
+            "bound_by": "HBM",
+            "max_mem_bw_utilization": 0.1,
+        },
+        op_rows=[{
+            "rank": 1.0,
+            "category": "custom-call",
+            "operation": "custom-call.1",
+            "total_time": 1000.0,
+            "total_self_time": 400.0,
+            "total_self_time_percent": 0.4,
+            "measured_flop_rate": 500.0,
+            "measured_memory_bw": 100.0,
+            "hbm_bw": 100.0,
+            "bound_by": "Unknown",
+            "max_mem_bw_utilization": 0.1,
+        }],
+    )
+
+    parsed = json.loads(
+        get_roofline_model_tool.get_roofline_model(
+            "test_session", bypass_cache=True
+        )
+    )
+
+    self.assertEqual(parsed["program"]["flops_provenance"], "xla_cost_model")
+    self.assertEqual(parsed["program"]["derived_flops_fraction"], 0.0)
+    self.assertEqual(
+        parsed["top_operations"][0]["flops_provenance"], "xla_cost_model"
+    )
+
+  def test_negative_total_time_falls_back_to_self_time(self):
+    # A malformed negative total_time must fall back to total_self_time when
+    # deriving custom-call FLOP rates.
+    self._mock_roofline_session(
+        program_row={
+            "total_time": 396.32,
+            "total_self_time": 396.32,
+            "total_self_time_percent": 1.0,
+            "measured_flop_rate": 0.0,
+            "measured_memory_bw": 77.15,
+            "hbm_bw": 77.15,
+            "bound_by": "HBM",
+            "max_mem_bw_utilization": 0.0471,
+        },
+        op_rows=[{
+            "rank": 1.0,
+            "category": "custom-call",
+            "operation": "custom-call.1",
+            "total_time": -5.0,
+            "total_self_time": 396.32,
+            "total_self_time_percent": 1.0,
+            "measured_flop_rate": 0.0,
+            "measured_memory_bw": 77.15,
+            "hbm_bw": 77.15,
+            "bound_by": "Unknown",
+            "max_mem_bw_utilization": 0.0471,
+        }],
+    )
+
+    parsed = json.loads(
+        get_roofline_model_tool.get_roofline_model(
+            "test_session", bypass_cache=True
+        )
+    )
+    program = parsed["program"]
+    op = parsed["top_operations"][0]
+
+    self.assertEqual(program["flops_provenance"], "derived_from_shapes")
+    self.assertEqual(program["derived_flops_fraction"], 1.0)
+    self.assertAlmostEqual(
+        program["measured_flop_rate_gflops"], 2**38 / 396.32e3, places=2
+    )
+    self.assertEqual(op["compute_efficiency_percent"], "73.26%")
+
+  def test_custom_call_share_matches_name_case_and_expression(self):
+    self._mock_roofline_session(
+        program_row={
+            "total_time": 1000.0,
+            "total_self_time": 1000.0,
+            "total_self_time_percent": 1.0,
+            "bound_by": "HBM",
+        },
+        op_rows=[
+            {
+                "rank": 1.0,
+                "category": "other",
+                "operation": "my_flash_attn",
+                "total_time": 300.0,
+                "total_self_time": 300.0,
+                "total_self_time_percent": 0.3,
+                "bound_by": "Unknown",
+            },
+            {
+                "rank": 2.0,
+                "category": "other",
+                "operation": "CUSTOM_CALL.3",
+                "total_time": 200.0,
+                "total_self_time": 200.0,
+                "total_self_time_percent": 0.2,
+                "bound_by": "Unknown",
+            },
+            {
+                "rank": 3.0,
+                "category": "loop fusion",
+                "operation": "fusion.1",
+                "total_time": 500.0,
+                "total_self_time": 500.0,
+                "total_self_time_percent": 0.5,
+                "bound_by": "HBM",
+            },
+        ],
+    )
+    self.enter_context(
+        mock.patch.object(
+            get_roofline_model_tool,
+            "fetch_op_profile_expressions",
+            autospec=True,
+            return_value={
+                "my_flash_attn": (
+                    "%my_flash_attn = f32[8] custom-call(f32[8] %p0)"
+                ),
+            },
+        )
+    )
+
+    parsed = json.loads(
+        get_roofline_model_tool.get_roofline_model(
+            "test_session", bypass_cache=True
+        )
+    )
+
+    self.assertEqual(parsed["custom_call_share_pct"], 50.0)
+    self.assertIn("custom_call_warning", parsed)
+
+  def test_custom_call_share_fetches_op_profile_when_self_time_rows_skipped(
+      self,
+  ):
+    self._mock_roofline_session(
+        program_row={
+            "total_time": 1000.0,
+            "total_self_time": 1000.0,
+            "total_self_time_percent": 1.0,
+            "bound_by": "HBM",
+        },
+        op_rows=[
+            {
+                "rank": 1.0,
+                "category": "other",
+                "operation": "my_flash_attn",
+                "total_time": 0.0,
+                "total_self_time": 0.0,
+                "total_self_time_percent": 0.5,
+                "bound_by": "Unknown",
+            },
+        ],
+    )
+    mock_fetch = self.enter_context(
+        mock.patch.object(
+            get_roofline_model_tool,
+            "fetch_op_profile_expressions",
+            autospec=True,
+            return_value={
+                "my_flash_attn": (
+                    "%my_flash_attn = f32[8] custom-call(f32[8] %p0)"
+                ),
+            },
+        )
+    )
+
+    parsed = json.loads(
+        get_roofline_model_tool.get_roofline_model(
+            "test_session", bypass_cache=True
+        )
+    )
+
+    self.assertEqual(parsed["custom_call_share_pct"], 50.0)
+    mock_fetch.assert_called_once()
+
+  def test_custom_call_share_skips_op_profile_for_known_categories_and_zero_time(
+      self,
+  ):
+    self._mock_roofline_session(
+        program_row={
+            "total_time": 1000.0,
+            "total_self_time": 1000.0,
+            "total_self_time_percent": 1.0,
+            "bound_by": "HBM",
+        },
+        op_rows=[
+            {
+                "rank": 1.0,
+                "category": "loop fusion",
+                "operation": "fusion.1",
+                "total_time": 700.0,
+                "total_self_time": 700.0,
+                "total_self_time_percent": 0.7,
+                "bound_by": "HBM",
+            },
+            {
+                "rank": 2.0,
+                "category": "all-reduce",
+                "operation": "psum.1",
+                "total_time": 300.0,
+                "total_self_time": 300.0,
+                "total_self_time_percent": 0.3,
+                "bound_by": "HBM",
+            },
+            {
+                "rank": 3.0,
+                "category": "other",
+                "operation": "zero_op",
+                "total_time": 0.0,
+                "total_self_time": 0.0,
+                "total_self_time_percent": 0.0,
+                "bound_by": "Unknown",
+            },
+        ],
+    )
+    mock_fetch = self.enter_context(
+        mock.patch.object(
+            get_roofline_model_tool,
+            "fetch_op_profile_expressions",
+            autospec=True,
+            return_value={},
+        )
+    )
+
+    parsed = json.loads(
+        get_roofline_model_tool.get_roofline_model(
+            "test_session", bypass_cache=True
+        )
+    )
+
+    self.assertNotIn("custom_call_share_pct", parsed)
+    mock_fetch.assert_not_called()
 
 
 if __name__ == "__main__":

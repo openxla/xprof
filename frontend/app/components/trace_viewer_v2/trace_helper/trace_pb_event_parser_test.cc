@@ -20,6 +20,7 @@
 #include "absl/time/time.h"
 #include "xprof/convert/trace_viewer/delta_series/zstd_compression.h"
 #include "frontend/app/components/trace_viewer_v2/color/colors.h"
+#include "frontend/app/components/trace_viewer_v2/event_data.h"
 #include "frontend/app/components/trace_viewer_v2/timeline/constants.h"
 #include "frontend/app/components/trace_viewer_v2/timeline/data_provider.h"
 #include "frontend/app/components/trace_viewer_v2/timeline/time_range.h"
@@ -30,6 +31,8 @@ namespace traceviewer {
 namespace {
 
 using ::testing::Contains;
+using ::testing::Each;
+using ::testing::Not;
 
 constexpr uint64_t kDurationPhaseBeginBit = 1ULL << 61;
 constexpr uint64_t kDurationPhaseEndBit = 1ULL << 62;
@@ -1779,7 +1782,8 @@ TEST_F(TracePbEventParserTest,
 
   // Zooming back out restores the stashed full-trace overview in O(1) without
   // re-decompressing or re-parsing frames.
-  EXPECT_TRUE(RestoreFullTraceOverviewIfAvailable(timeline_));
+  EXPECT_TRUE(RestoreFullTraceOverviewIfAvailable(data_provider_, timeline_));
+  EXPECT_FALSE(data_provider_.HasPendingRefetchUpdate());
   ASSERT_EQ(timeline_.timeline_data().entry_names.size(), 3u);
   EXPECT_EQ(timeline_.timeline_data().entry_names[0], "op_early");
   EXPECT_EQ(timeline_.timeline_data().entry_names[1], "op_middle");
@@ -1992,7 +1996,8 @@ TEST_F(TracePbEventParserTest,
   EXPECT_EQ(timeline_.timeline_data().entry_start_times.size(), 500u);
 
   // Zoom out and restore the mip-compacted full overview from memory.
-  EXPECT_TRUE(RestoreFullTraceOverviewIfAvailable(timeline_));
+  EXPECT_TRUE(RestoreFullTraceOverviewIfAvailable(data_provider_, timeline_));
+  EXPECT_FALSE(data_provider_.HasPendingRefetchUpdate());
   EXPECT_TRUE(timeline_.is_showing_full_overview());
   EXPECT_TRUE(timeline_.is_compacted());
   EXPECT_EQ(timeline_.timeline_data().entry_start_times.size(),
@@ -3081,6 +3086,423 @@ TEST(TracePbEventParserIncrementalTest,
   EXPECT_TRUE(timeline.is_compacted());
   EXPECT_FALSE(timeline.full_trace_loaded());
   EXPECT_TRUE(timeline.window_at_full_resolution());
+}
+
+namespace {
+
+xprof::TraceDataResponse MakeTwoThreadTraceResponse() {
+  xprof::TraceDataResponse response;
+  response.set_full_timespan_start_ps(0ULL);
+  response.set_full_timespan_end_ps(10'000'000'000ULL);  // 10 ms
+  response.add_interned_strings("");
+  response.add_interned_strings("op_t10");
+  response.add_interned_strings("op_t11");
+
+  xprof::Process* proc = response.mutable_metadata()->add_processes();
+  proc->set_id(1);
+  proc->set_name("host:0 /device:TPU:0");
+  xprof::Thread* th10 = proc->add_threads();
+  th10->set_id(10);
+  th10->set_name("Thread 10");
+  xprof::Thread* th11 = proc->add_threads();
+  th11->set_id(11);
+  th11->set_name("Thread 11");
+
+  // Emit 80 events on thread 10 (>= kMinEventsForMipPyramid = 64) spanning
+  // [1.0 ms, 1.8 ms) so MIP overview compaction engages realistically.
+  xprof::TraceEventSeries* s10 = response.add_complete_events();
+  s10->mutable_metadata()->set_process_id(1);
+  s10->mutable_metadata()->set_thread_id(10);
+  for (int i = 0; i < 80; ++i) {
+    s10->add_deltas(i == 0 ? 1'000'000'000ULL : 10'000'000ULL);
+    s10->add_durations(5'000'000ULL);
+    s10->add_name_refs(1);
+    s10->add_event_metadata();
+  }
+
+  xprof::TraceEventSeries* s11 = response.add_complete_events();
+  s11->mutable_metadata()->set_process_id(1);
+  s11->mutable_metadata()->set_thread_id(11);
+  s11->add_deltas(2'000'000'000ULL);  // 2 ms
+  s11->add_durations(500'000'000ULL);
+  s11->add_name_refs(2);
+  s11->add_event_metadata();
+  return response;
+}
+
+void LoadCompactedTwoThreadOverview(DataProvider& data_provider,
+                                    Timeline& timeline,
+                                    std::string* compressed_out = nullptr) {
+  timeline.set_incremental_fetch_enabled(true);
+  timeline.set_max_uncompacted_overview_entries_for_test(16);
+
+  const absl::StatusOr<std::string> compressed =
+      CompressTraceDataResponse(MakeTwoThreadTraceResponse());
+  ASSERT_TRUE(compressed.ok());
+
+  BeginIncrementalTraceEvents(std::nullopt, data_provider, timeline);
+  AppendCompressedTraceEventsIncremental(
+      reinterpret_cast<uintptr_t>(compressed->data()), compressed->size());
+  while (StepIncrementalTraceEvents(100, data_provider, timeline)) {
+  }
+  EXPECT_FALSE(FinishIncrementalTraceEvents(data_provider, timeline));
+  ASSERT_TRUE(timeline.is_compacted());
+  ASSERT_FALSE(timeline.full_trace_loaded());
+  ASSERT_FALSE(timeline.window_at_full_resolution());
+  ASSERT_TRUE(HasCachedTraceEventsIncremental());
+  if (compressed_out != nullptr) {
+    *compressed_out = *compressed;
+  }
+}
+
+absl::StatusOr<std::string> MakeCompressedLateFilteredResponse() {
+  xprof::TraceDataResponse late_response;
+  late_response.set_full_timespan_start_ps(0ULL);
+  late_response.set_full_timespan_end_ps(10'000'000'000ULL);
+  late_response.add_interned_strings("");
+  late_response.add_interned_strings("stale_late_op");
+  xprof::Process* late_proc = late_response.mutable_metadata()->add_processes();
+  late_proc->set_id(1);
+  late_proc->set_name("host:0 /device:TPU:0");
+  xprof::Thread* late_thread = late_proc->add_threads();
+  late_thread->set_id(10);
+  late_thread->set_name("Thread 10");
+  xprof::TraceEventSeries* late_series = late_response.add_complete_events();
+  late_series->mutable_metadata()->set_process_id(1);
+  late_series->mutable_metadata()->set_thread_id(10);
+  late_series->add_deltas(2'000'000'000ULL);
+  late_series->add_durations(500'000'000ULL);
+  late_series->add_name_refs(1);
+  late_series->add_event_metadata();
+  return CompressTraceDataResponse(late_response);
+}
+
+}  // namespace
+
+TEST(TracePbEventParserIncrementalTest,
+     CancelIncrementalTraceEventsRestoresTimelinePendingRefetchState) {
+  IncrementalCacheCleanup cleanup_guard;
+  ColorPalette palette = ColorPalette::Default();
+  Timeline timeline(palette);
+  DataProvider data_provider;
+  ASSERT_NO_FATAL_FAILURE(
+      LoadCompactedTwoThreadOverview(data_provider, timeline));
+  const TimeRange initial_range = timeline.last_fetch_request_range();
+
+  BeginIncrementalTraceEvents(std::make_pair(1.0, 2.0), data_provider,
+                              timeline);
+  EXPECT_FALSE(timeline.is_compacted());
+  EXPECT_TRUE(timeline.is_incremental_loading());
+
+  CancelIncrementalTraceEvents(data_provider, timeline);
+
+  EXPECT_TRUE(timeline.is_compacted());
+  EXPECT_FALSE(timeline.full_trace_loaded());
+  EXPECT_FALSE(timeline.window_at_full_resolution());
+  EXPECT_FALSE(timeline.is_incremental_loading());
+  EXPECT_EQ(timeline.last_fetch_request_range(), initial_range);
+  EXPECT_THAT(timeline.timeline_data().entry_names, Contains("op_t10"));
+  EXPECT_THAT(timeline.timeline_data().entry_names, Contains("op_t11"));
+}
+
+TEST(TracePbEventParserIncrementalTest,
+     CancelIncrementalTraceEventsRestoresStateForUnfilteredNonInitialRefetch) {
+  IncrementalCacheCleanup cleanup_guard;
+  ColorPalette palette = ColorPalette::Default();
+  Timeline timeline(palette);
+  DataProvider data_provider;
+  ASSERT_NO_FATAL_FAILURE(
+      LoadCompactedTwoThreadOverview(data_provider, timeline));
+  ASSERT_TRUE(data_provider.HasKnownTracks());
+  ASSERT_NE(timeline.visible_range(), TimeRange::Zero());
+  const TimeRange initial_range = timeline.last_fetch_request_range();
+
+  // Start an unfiltered non-initial refetch (`!is_initial_load` with no URL
+  // filter range) and cancel it before completion.
+  BeginIncrementalTraceEvents(std::nullopt, data_provider, timeline);
+  EXPECT_FALSE(timeline.is_compacted());
+  EXPECT_TRUE(timeline.is_incremental_loading());
+
+  CancelIncrementalTraceEvents(data_provider, timeline);
+
+  EXPECT_TRUE(timeline.is_compacted());
+  EXPECT_FALSE(timeline.full_trace_loaded());
+  EXPECT_FALSE(timeline.window_at_full_resolution());
+  EXPECT_FALSE(timeline.is_incremental_loading());
+  EXPECT_EQ(timeline.last_fetch_request_range(), initial_range);
+}
+
+TEST(TracePbEventParserIncrementalTest,
+     PostCancelIncrementalCallsNoOpAndPreserveCompactedOverviewState) {
+  IncrementalCacheCleanup cleanup_guard;
+  ColorPalette palette = ColorPalette::Default();
+  Timeline timeline(palette);
+  DataProvider data_provider;
+  std::string compressed;
+  ASSERT_NO_FATAL_FAILURE(
+      LoadCompactedTwoThreadOverview(data_provider, timeline, &compressed));
+
+  BeginIncrementalTraceEvents(std::make_pair(1.0, 2.0), data_provider,
+                              timeline);
+  CancelIncrementalTraceEvents(data_provider, timeline);
+
+  EXPECT_FALSE(ShouldEnqueueCompressedFrameIncremental());
+  AppendCompressedTraceEventsIncremental(
+      reinterpret_cast<uintptr_t>(compressed.data()), compressed.size());
+  EXPECT_FALSE(StepIncrementalTraceEvents(100, data_provider, timeline));
+  EXPECT_FALSE(FinishIncrementalTraceEvents(data_provider, timeline));
+  EXPECT_FALSE(timeline.full_trace_loaded());
+  EXPECT_TRUE(timeline.is_compacted());
+  EXPECT_FALSE(timeline.window_at_full_resolution());
+  EXPECT_THAT(timeline.timeline_data().entry_names, Contains("op_t10"));
+  EXPECT_THAT(timeline.timeline_data().entry_names, Contains("op_t11"));
+}
+
+TEST(TracePbEventParserIncrementalTest,
+     StepCancelOnOverviewRestorePreservesCompactedOverviewState) {
+  IncrementalCacheCleanup cleanup_guard;
+  ColorPalette palette = ColorPalette::Default();
+  Timeline timeline(palette);
+  DataProvider data_provider;
+  std::string compressed;
+  ASSERT_NO_FATAL_FAILURE(
+      LoadCompactedTwoThreadOverview(data_provider, timeline, &compressed));
+
+  BeginIncrementalTraceEvents(std::make_pair(1.0, 2.0), data_provider,
+                              timeline);
+  AppendCompressedTraceEventsIncremental(
+      reinterpret_cast<uintptr_t>(compressed.data()), compressed.size());
+  ASSERT_TRUE(timeline.RestoreSavedFullOverview());
+
+  EXPECT_FALSE(StepIncrementalTraceEvents(100, data_provider, timeline));
+  EXPECT_FALSE(ShouldEnqueueCompressedFrameIncremental());
+  EXPECT_FALSE(FinishIncrementalTraceEvents(data_provider, timeline));
+  EXPECT_FALSE(timeline.full_trace_loaded());
+  EXPECT_TRUE(timeline.is_compacted());
+  EXPECT_FALSE(timeline.window_at_full_resolution());
+  EXPECT_THAT(timeline.timeline_data().entry_names, Contains("op_t10"));
+  EXPECT_THAT(timeline.timeline_data().entry_names, Contains("op_t11"));
+}
+
+TEST(TracePbEventParserIncrementalTest,
+     RestoreFullTraceOverviewCancelsActiveSessionEvenWithSyncCallback) {
+  IncrementalCacheCleanup cleanup_guard;
+  ColorPalette palette = ColorPalette::Default();
+  Timeline timeline(palette);
+  DataProvider data_provider;
+  std::string compressed;
+  ASSERT_NO_FATAL_FAILURE(
+      LoadCompactedTwoThreadOverview(data_provider, timeline, &compressed));
+
+  int cancel_events = 0;
+  timeline.set_event_callback(
+      [&](absl::string_view type, const EventData& /*detail*/) {
+        if (type == kCancelFetchData) {
+          ++cancel_events;
+          CancelIncrementalTraceEvents(data_provider, timeline);
+        }
+      });
+  timeline.PrepareForFilteredRefetch();
+  BeginIncrementalTraceEvents(std::make_pair(1.0, 2.0), data_provider,
+                              timeline);
+
+  ASSERT_TRUE(RestoreFullTraceOverviewIfAvailable(data_provider, timeline));
+  EXPECT_EQ(cancel_events, 1);
+  EXPECT_FALSE(data_provider.HasPendingRefetchUpdate());
+  EXPECT_FALSE(ShouldEnqueueCompressedFrameIncremental());
+  AppendCompressedTraceEventsIncremental(
+      reinterpret_cast<uintptr_t>(compressed.data()), compressed.size());
+  EXPECT_FALSE(StepIncrementalTraceEvents(100, data_provider, timeline));
+  EXPECT_FALSE(FinishIncrementalTraceEvents(data_provider, timeline));
+  EXPECT_FALSE(timeline.full_trace_loaded());
+  EXPECT_TRUE(timeline.is_compacted());
+  EXPECT_FALSE(timeline.window_at_full_resolution());
+  EXPECT_THAT(timeline.timeline_data().entry_names, Contains("op_t10"));
+  EXPECT_THAT(timeline.timeline_data().entry_names, Contains("op_t11"));
+}
+
+TEST(TracePbEventParserIncrementalTest,
+     FailIncrementalTraceEventsPreventsRetryLoopUntilViewportChanges) {
+  IncrementalCacheCleanup cleanup_guard;
+  ColorPalette palette = ColorPalette::Default();
+  Timeline timeline(palette);
+  DataProvider data_provider;
+  int fetch_count = 0;
+  timeline.set_event_callback(
+      [&fetch_count](absl::string_view type, const EventData&) {
+        if (type == kFetchData) {
+          ++fetch_count;
+        }
+      });
+  ASSERT_NO_FATAL_FAILURE(
+      LoadCompactedTwoThreadOverview(data_provider, timeline));
+
+  timeline.SetVisibleRange({1000.0, 2500.0}, /*animate=*/false);
+  timeline.MaybeRequestData();
+  ASSERT_EQ(fetch_count, 1);
+
+  BeginIncrementalTraceEvents(std::make_pair(1.0, 2.5), data_provider,
+                              timeline);
+  FailIncrementalTraceEvents(data_provider, timeline);
+  EXPECT_FALSE(timeline.is_incremental_loading());
+  EXPECT_TRUE(timeline.is_compacted());
+
+  // Re-checking at the same failed viewport must not re-emit kFetchData.
+  timeline.MaybeRequestData();
+  EXPECT_EQ(fetch_count, 1);
+
+  // Moving to a different viewport clears the failed-fetch guard and retries.
+  timeline.SetVisibleRange({5000.0, 6500.0}, /*animate=*/false);
+  timeline.MaybeRequestData();
+  EXPECT_EQ(fetch_count, 2);
+}
+
+TEST(TracePbEventParserIncrementalTest,
+     ResetIncrementalTraceEventsClearsSessionAndPersistentCache) {
+  IncrementalCacheCleanup cleanup_guard;
+  ColorPalette palette = ColorPalette::Default();
+  Timeline timeline(palette);
+  DataProvider data_provider;
+  std::string compressed;
+  ASSERT_NO_FATAL_FAILURE(
+      LoadCompactedTwoThreadOverview(data_provider, timeline, &compressed));
+
+  BeginIncrementalTraceEvents(std::make_pair(1.0, 2.0), data_provider,
+                              timeline);
+  AppendCompressedTraceEventsIncremental(
+      reinterpret_cast<uintptr_t>(compressed.data()), compressed.size());
+  ResetIncrementalTraceEvents(data_provider);
+
+  EXPECT_FALSE(HasCachedTraceEventsIncremental());
+  EXPECT_FALSE(HasFlushedIncrementalTraceEvents());
+  EXPECT_FALSE(ShouldEnqueueCompressedFrameIncremental());
+  AppendCompressedTraceEventsIncremental(
+      reinterpret_cast<uintptr_t>(compressed.data()), compressed.size());
+  EXPECT_FALSE(StepIncrementalTraceEvents(100, data_provider, timeline));
+}
+
+TEST(TracePbEventParserIncrementalTest,
+     DirectFilteredIncrementalRefetchSucceedsOnCleanOverview) {
+  IncrementalCacheCleanup cleanup_guard;
+  ColorPalette palette = ColorPalette::Default();
+  Timeline timeline(palette);
+  DataProvider data_provider;
+  ASSERT_NO_FATAL_FAILURE(
+      LoadCompactedTwoThreadOverview(data_provider, timeline));
+
+  BeginIncrementalTraceEvents(std::make_pair(0.5, 1.8), data_provider,
+                              timeline);
+  while (StepIncrementalTraceEvents(100, data_provider, timeline)) {
+  }
+  EXPECT_FALSE(FinishIncrementalTraceEvents(data_provider, timeline));
+  EXPECT_FALSE(timeline.timeline_data().entry_names.empty());
+  EXPECT_THAT(timeline.timeline_data().entry_names, Each("op_t10"));
+}
+
+TEST(TracePbEventParserIncrementalTest,
+     LateNonIncrementalCompressedRefetchIgnoredWithoutClearingCache) {
+  IncrementalCacheCleanup cleanup_guard;
+  ColorPalette palette = ColorPalette::Default();
+  Timeline timeline(palette);
+  DataProvider data_provider;
+  ASSERT_NO_FATAL_FAILURE(
+      LoadCompactedTwoThreadOverview(data_provider, timeline));
+  const absl::StatusOr<std::string> late_compressed =
+      MakeCompressedLateFilteredResponse();
+  ASSERT_TRUE(late_compressed.ok());
+
+  BeginIncrementalTraceEvents(std::make_pair(1.8, 3.0), data_provider,
+                              timeline);
+  ASSERT_TRUE(RestoreFullTraceOverviewIfAvailable(data_provider, timeline));
+  EXPECT_FALSE(data_provider.HasPendingRefetchUpdate());
+
+  ParseAndProcessCompressedTraceEvents(
+      reinterpret_cast<uintptr_t>(late_compressed->data()),
+      late_compressed->size(), std::make_pair(1.8, 3.0), data_provider,
+      timeline);
+  EXPECT_TRUE(HasCachedTraceEventsIncremental());
+  EXPECT_TRUE(timeline.is_compacted());
+  EXPECT_FALSE(timeline.full_trace_loaded());
+  EXPECT_THAT(timeline.timeline_data().entry_names,
+              Not(Contains("stale_late_op")));
+  EXPECT_THAT(timeline.timeline_data().entry_names, Contains("op_t10"));
+  EXPECT_THAT(timeline.timeline_data().entry_names, Contains("op_t11"));
+}
+
+TEST(TracePbEventParserIncrementalTest,
+     LateIncrementalFilteredRefetchIgnoredWithoutClearingCache) {
+  IncrementalCacheCleanup cleanup_guard;
+  ColorPalette palette = ColorPalette::Default();
+  Timeline timeline(palette);
+  DataProvider data_provider;
+  ASSERT_NO_FATAL_FAILURE(
+      LoadCompactedTwoThreadOverview(data_provider, timeline));
+  const absl::StatusOr<std::string> late_compressed =
+      MakeCompressedLateFilteredResponse();
+  ASSERT_TRUE(late_compressed.ok());
+
+  BeginIncrementalTraceEvents(std::make_pair(1.8, 3.0), data_provider,
+                              timeline);
+  ASSERT_TRUE(RestoreFullTraceOverviewIfAvailable(data_provider, timeline));
+  EXPECT_FALSE(data_provider.HasPendingRefetchUpdate());
+
+  BeginIncrementalTraceEvents(std::make_pair(1.8, 3.0), data_provider,
+                              timeline);
+  EXPECT_FALSE(ShouldEnqueueCompressedFrameIncremental());
+  AppendCompressedTraceEventsIncremental(
+      reinterpret_cast<uintptr_t>(late_compressed->data()),
+      late_compressed->size());
+  EXPECT_FALSE(StepIncrementalTraceEvents(100, data_provider, timeline));
+  EXPECT_FALSE(FinishIncrementalTraceEvents(data_provider, timeline));
+  EXPECT_TRUE(HasCachedTraceEventsIncremental());
+  EXPECT_TRUE(timeline.is_compacted());
+  EXPECT_FALSE(timeline.full_trace_loaded());
+  EXPECT_THAT(timeline.timeline_data().entry_names,
+              Not(Contains("stale_late_op")));
+  EXPECT_THAT(timeline.timeline_data().entry_names, Contains("op_t10"));
+  EXPECT_THAT(timeline.timeline_data().entry_names, Contains("op_t11"));
+}
+
+TEST(TracePbEventParserIncrementalTest,
+     StaleFilteredRefetchDoesNotApplyHeaderOnlyFullTimespanOnFinish) {
+  IncrementalCacheCleanup cleanup_guard;
+  ColorPalette palette = ColorPalette::Default();
+  Timeline timeline(palette);
+  DataProvider data_provider;
+  ASSERT_NO_FATAL_FAILURE(
+      LoadCompactedTwoThreadOverview(data_provider, timeline));
+  ASSERT_EQ(timeline.data_time_range(), TimeRange(0.0, 10'000.0));
+
+  // Clear the persistent trace store so the subsequent filtered refetch
+  // processes appended compressed network frames directly.
+  ResetIncrementalTraceEvents(data_provider);
+  ASSERT_FALSE(HasCachedTraceEventsIncremental());
+
+  xprof::TraceDataResponse header_only;
+  header_only.set_full_timespan_start_ps(5'000'000'000ULL);
+  header_only.set_full_timespan_end_ps(50'000'000'000ULL);
+  const absl::StatusOr<std::string> compressed_header =
+      CompressTraceDataResponse(header_only);
+  ASSERT_TRUE(compressed_header.ok());
+
+  BeginIncrementalTraceEvents(std::make_pair(1.0, 2.0), data_provider,
+                              timeline);
+  AppendCompressedTraceEventsIncremental(
+      reinterpret_cast<uintptr_t>(compressed_header->data()),
+      compressed_header->size());
+  EXPECT_FALSE(StepIncrementalTraceEvents(100, data_provider, timeline,
+                                          /*enforce_time_budget=*/false));
+
+  // Restoring the overview latches the stale-refetch guard while the session
+  // still holds a pending header-only full_timespan update.
+  ASSERT_TRUE(timeline.RestoreSavedFullOverview());
+  EXPECT_FALSE(FinishIncrementalTraceEvents(data_provider, timeline));
+  EXPECT_EQ(timeline.data_time_range(), TimeRange(0.0, 10'000.0));
+  EXPECT_TRUE(timeline.is_compacted());
+  EXPECT_FALSE(timeline.full_trace_loaded());
+  EXPECT_FALSE(timeline.window_at_full_resolution());
+  EXPECT_THAT(timeline.timeline_data().entry_names, Contains("op_t10"));
+  EXPECT_THAT(timeline.timeline_data().entry_names, Contains("op_t11"));
 }
 
 TEST(TracePbEventParserIncrementalTest,

@@ -245,6 +245,18 @@ py_test(
 )
 
 py_test(
+    name = "oss_llo_parser_test",
+    srcs = ["oss_llo_parser_test.py"],
+    # type_checking = True,
+    deps = [
+        "//plugin/xprof/cli/internal/oss:llo_parser",
+        "@absl_py//absl/testing:absltest",
+        "@absl_py//absl/testing:parameterized",
+        "@tsl//tsl/profiler/protobuf:xplane_proto_py_proto",
+    ],
+)
+
+py_test(
     name = "oss_llo_static_analysis_tool_test",
     srcs = ["oss_llo_static_analysis_tool_test.py"],
     # type_checking = True,

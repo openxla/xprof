@@ -1219,5 +1219,222 @@ class GetOverviewToolTest(parameterized.TestCase):
     self.assertNotIn("sc_active_ms_average", perf_tc_only)
 
 
+_OVERVIEW_BYTES = json.dumps(
+    [{"p": {"steptime_ms_average": "12.00", "device_type": "TPU v5"}}]
+).encode("utf-8")
+
+_MULTI_HOST_OVERVIEW_BYTES = json.dumps([{
+    "p": {
+        "steptime_ms_average": "12.00",
+        "device_type": "TPU v5",
+        "host_count": "4",
+    }
+}]).encode("utf-8")
+
+
+# Canonical RPC status codes and the message used by the RPC stand-in.
+_DEADLINE_EXCEEDED_CODE = 4
+_UNAVAILABLE_CODE = 14
+_DEADLINE_EXCEEDED_MESSAGE = "deadline exceeded"
+
+
+class RPCException(Exception):  # pylint: disable=g-bad-exception-name
+  """Stand-in for an RPC library exception, matched by class name."""
+
+  def __init__(self, message: str, canonical_code: int):
+    super().__init__(message)
+    self.application_error = 0
+    self.util_status = mock.Mock(spec_set=["CanonicalCode", "code_int"])
+    self.util_status.CanonicalCode.return_value = canonical_code
+    self.util_status.code_int.return_value = canonical_code
+
+
+class GetOverviewDeadlineTest(absltest.TestCase):
+
+  def setUp(self):
+    super().setUp()
+    self.cache = decorators.Cache(pathlib.Path(self.create_tempdir().full_path))
+    self.enter_context(
+        mock.patch.object(
+            decorators, "get_cache", return_value=self.cache, autospec=True
+        )
+    )
+    self.mock_client = mock.create_autospec(xprof_client.CachedXprofClient)
+    self.mock_client.is_local_session.return_value = False
+    self.enter_context(
+        mock.patch.object(
+            xprof_client,
+            "get_client",
+            return_value=self.mock_client,
+            autospec=True,
+        )
+    )
+
+  def _fetched(self) -> list[tuple[str, object]]:
+    return [
+        (c.kwargs["tool_name"], c.kwargs.get("rpc_deadline_s"))
+        for c in self.mock_client.fetch.call_args_list
+    ]
+
+  def _fetch_with(
+      self,
+      overview_error: Exception | None = None,
+      roofline_error: Exception | None = None,
+      overview_bytes: bytes = _OVERVIEW_BYTES,
+  ):
+    def fetch(tool_name, session_id, **kwargs):
+      del session_id, kwargs
+      if tool_name.startswith("overview_page"):
+        if overview_error is not None:
+          raise overview_error
+        return (81, overview_bytes)
+      if tool_name.startswith("roofline_model") and roofline_error is not None:
+        raise roofline_error
+      return (None, None)
+
+    return fetch
+
+  def test_single_overview_fetch_with_default_deadline(self):
+    self.mock_client.fetch.side_effect = self._fetch_with()
+
+    out = json.loads(get_overview_tool.get_overview("s1"))
+
+    self.assertEqual(out["performance_summary"]["steptime_ms_average"], "12.00")
+    overview_calls = [t for t, _ in self._fetched() if "overview" in t]
+    self.assertEqual(overview_calls, ["overview_page.json"])
+    self.assertTrue(
+        all(
+            d == get_overview_tool.DEFAULT_RPC_DEADLINE_S
+            for _, d in self._fetched()
+        ),
+        self._fetched(),
+    )
+
+  def test_deadline_passed_to_every_fetch(self):
+    self.mock_client.fetch.side_effect = self._fetch_with()
+
+    get_overview_tool.get_overview("s1", rpc_deadline_s=45)
+
+    self.assertNotEmpty(self._fetched())
+    self.assertTrue(all(d == 45 for _, d in self._fetched()), self._fetched())
+
+  def test_deadline_exceeded_returns_timeout_result(self):
+    self.mock_client.fetch.side_effect = self._fetch_with(
+        RPCException(_DEADLINE_EXCEEDED_MESSAGE, _DEADLINE_EXCEEDED_CODE)
+    )
+
+    out = json.loads(get_overview_tool.get_overview("s1", rpc_deadline_s=60))
+
+    self.assertEqual(out["status"], "TIMEOUT")
+    self.assertEqual(out["tool"], "overview_page.json")
+    self.assertEqual(out["deadline_s"], 60)
+    self.assertIn("get_hosts", out["hint"])
+    self.assertIn("--rpc_deadline_s", out["hint"])
+
+  def test_timeout_result_is_not_cached(self):
+    self.mock_client.fetch.side_effect = self._fetch_with(
+        RPCException(_DEADLINE_EXCEEDED_MESSAGE, _DEADLINE_EXCEEDED_CODE)
+    )
+    get_overview_tool.get_overview("s1")
+    self.mock_client.fetch.side_effect = self._fetch_with()
+
+    out = json.loads(get_overview_tool.get_overview("s1"))
+
+    self.assertEqual(out["performance_summary"]["steptime_ms_average"], "12.00")
+    self.assertNotIn("__cached__", out)
+
+  def test_success_cached_across_deadlines(self):
+    self.mock_client.fetch.side_effect = self._fetch_with()
+    get_overview_tool.get_overview("s1", rpc_deadline_s=30)
+    calls = self.mock_client.fetch.call_count
+
+    out = json.loads(get_overview_tool.get_overview("s1", rpc_deadline_s=90))
+
+    self.assertTrue(out["__cached__"])
+    self.assertEqual(self.mock_client.fetch.call_count, calls)
+
+  def test_optional_request_timeout_returns_partial_overview(self):
+    self.mock_client.fetch.side_effect = self._fetch_with(
+        roofline_error=RPCException(
+            _DEADLINE_EXCEEDED_MESSAGE, _DEADLINE_EXCEEDED_CODE
+        ),
+        overview_bytes=_MULTI_HOST_OVERVIEW_BYTES,
+    )
+
+    out = json.loads(get_overview_tool.get_overview("s1", rpc_deadline_s=60))
+
+    self.assertContainsSubset(
+        {
+            "status": "PARTIAL",
+            "timed_out_requests": ["roofline_model.json"],
+            "deadline_s": 60,
+        },
+        out,
+    )
+    self.assertIn("--rpc_deadline_s", out["note"])
+    # The multi-host scope annotation is kept; the per-host fetch is skipped.
+    self.assertEqual(
+        {
+            "steptime_ms_average": out["performance_summary"][
+                "steptime_ms_average"
+            ],
+            "step_time_scope": out["performance_summary"]["step_time_scope"],
+            "host_count": out["run_environment"]["host_count"],
+            "has_per_host_step_time": (
+                "per_host_step_time_ms" in out["performance_summary"]
+            ),
+        },
+        {
+            "steptime_ms_average": "12.00",
+            "step_time_scope": "per_step_max_across_hosts",
+            "host_count": "4",
+            "has_per_host_step_time": False,
+        },
+    )
+    self.assertEqual(
+        [t for t, _ in self._fetched()],
+        ["overview_page.json", "roofline_model.json"],
+    )
+
+  def test_per_host_request_timeout_returns_partial_overview(self):
+    def fetch(tool_name, session_id, **kwargs):
+      del session_id, kwargs
+      if tool_name.startswith("overview_page"):
+        return (81, _MULTI_HOST_OVERVIEW_BYTES)
+      if tool_name.startswith("pod_viewer"):
+        raise RPCException(_DEADLINE_EXCEEDED_MESSAGE, _DEADLINE_EXCEEDED_CODE)
+      return (None, None)
+
+    self.mock_client.fetch.side_effect = fetch
+
+    out = json.loads(get_overview_tool.get_overview("s1"))
+
+    self.assertEqual(out["status"], "PARTIAL")
+    self.assertEqual(out["timed_out_requests"], ["pod_viewer.json"])
+    self.assertEqual(out["performance_summary"]["steptime_ms_average"], "12.00")
+
+  def test_partial_overview_is_not_cached(self):
+    self.mock_client.fetch.side_effect = self._fetch_with(
+        roofline_error=RPCException(
+            _DEADLINE_EXCEEDED_MESSAGE, _DEADLINE_EXCEEDED_CODE
+        )
+    )
+    get_overview_tool.get_overview("s1")
+    self.mock_client.fetch.side_effect = self._fetch_with()
+
+    out = json.loads(get_overview_tool.get_overview("s1"))
+
+    self.assertNotIn("status", out)
+    self.assertNotIn("__cached__", out)
+
+  def test_other_rpc_error_still_raises(self):
+    self.mock_client.fetch.side_effect = self._fetch_with(
+        RPCException("unavailable", _UNAVAILABLE_CODE)
+    )
+
+    with self.assertRaisesRegex(RuntimeError, "unavailable"):
+      get_overview_tool.get_overview("s1")
+
+
 if __name__ == "__main__":
   absltest.main()

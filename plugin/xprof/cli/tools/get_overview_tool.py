@@ -1,6 +1,6 @@
 """Tool to fetch overview page data from XProf."""
 
-from collections.abc import Iterable, Mapping, MutableMapping
+from collections.abc import Iterable, Mapping, MutableMapping, MutableSequence
 import json
 import logging
 import math
@@ -262,12 +262,105 @@ def _mark_mxu_unavailable_if_no_counters(
     )
 
 
+# Default per-request deadline, in seconds, for `get_overview` fetches.
+DEFAULT_RPC_DEADLINE_S = 120
+
+# Canonical DEADLINE_EXCEEDED status code.
+_DEADLINE_EXCEEDED_CODE = 4
+
+# Number of largest hosts listed in a TIMEOUT result.
+_TIMEOUT_TOP_HOSTS = 5
+
+
+class _FetchTimeoutError(Exception):
+  """A tool fetch ran past its deadline.
+
+  Attributes:
+    tool_name: Name of the XProf tool whose fetch timed out.
+    deadline_s: Deadline of the fetch, in seconds.
+  """
+
+  def __init__(self, tool_name: str, deadline_s: int):
+    super().__init__(f"{tool_name!r} did not finish within {deadline_s} s")
+    self.tool_name = tool_name
+    self.deadline_s = deadline_s
+
+
+def _is_deadline_exceeded(error: BaseException) -> bool:
+  """Returns True if `error` is an RPC error with status DEADLINE_EXCEEDED."""
+  if isinstance(error, TimeoutError):
+    return True
+  if not decorators.is_rpc_exception(error):
+    return False
+  codes = [getattr(error, "application_error", None)]
+  status = getattr(error, "util_status", None)
+  for getter_name in ("CanonicalCode", "code_int"):
+    getter = getattr(status, getter_name, None)
+    if callable(getter):
+      try:
+        codes.append(getter())
+      except (AttributeError, TypeError, ValueError):
+        pass
+  return _DEADLINE_EXCEEDED_CODE in codes
+
+
+def _fetch(
+    client: xprof_client.CachedXprofClient,
+    tool_name: str,
+    session_id: str,
+    rpc_deadline_s: int,
+    **kwargs: Any,
+) -> Any:
+  """Fetches tool data; raises `_FetchTimeoutError` on a deadline exceeded."""
+  try:
+    return client.fetch(
+        tool_name=tool_name,
+        session_id=session_id,
+        rpc_deadline_s=rpc_deadline_s,
+        **kwargs,
+    )
+  except Exception as e:  # pylint: disable=broad-exception-caught
+    if _is_deadline_exceeded(e):
+      raise _FetchTimeoutError(tool_name, rpc_deadline_s) from e
+    raise
+
+
+def _session_size(session_id: str) -> dict[str, Any] | None:
+  """Returns host count and per-host data sizes for a stored session, if known."""
+  del session_id
+  return None
+
+
+def _timeout_result(session_id: str, error: _FetchTimeoutError) -> str:
+  """Builds the JSON result returned when a fetch exceeds its deadline."""
+  payload: dict[str, Any] = {
+      "status": "TIMEOUT",
+      "tool": error.tool_name,
+      "deadline_s": error.deadline_s,
+      "message": (
+          f"The server did not return {error.tool_name} for session"
+          f" {session_id} within {error.deadline_s} s. Large multi-host"
+          " sessions can take longer than that to process."
+      ),
+      "hint": (
+          "Try `get_hosts` to list the hosts, or `get_hlo_stats` /"
+          " `get_top_hlo_ops`, which read less data. To wait longer, rerun"
+          " with a larger --rpc_deadline_s."
+      ),
+  }
+  session = _session_size(session_id)
+  if session is not None:
+    payload["session"] = session
+  return json.dumps(payload, indent=2)
+
+
 def _populate_roofline_fallback(
     client: xprof_client.CachedXprofClient,
     session_id: str,
     performance_summary: dict[str, Any],
     *,
     bypass_cache: bool = False,
+    rpc_deadline_s: int = DEFAULT_RPC_DEADLINE_S,
 ) -> None:
   """Plumbs roofline metrics into performance_summary if missing or 0.0%."""
   flop_roofline = performance_summary.get(
@@ -288,15 +381,19 @@ def _populate_roofline_fallback(
   )
 
   try:
-    result = client.fetch(
-        tool_name="roofline_model.json",
-        session_id=session_id,
+    result = _fetch(
+        client,
+        "roofline_model.json",
+        session_id,
+        rpc_deadline_s,
         bypass_cache=bypass_cache,
     )
     if not result or (isinstance(result, tuple) and not result[1]):
-      result = client.fetch(
-          tool_name="roofline_model",
-          session_id=session_id,
+      result = _fetch(
+          client,
+          "roofline_model",
+          session_id,
+          rpc_deadline_s,
           bypass_cache=bypass_cache,
       )
     if isinstance(result, tuple) and len(result) == 2:
@@ -530,6 +627,7 @@ def _extract_per_host_step_time_ms(
     session_id: str,
     local_stems: list[str],
     local_paths: list[str] | None = None,
+    rpc_deadline_s: int = DEFAULT_RPC_DEADLINE_S,
 ) -> dict[str, dict[str, str]]:
   """Computes per-host step-time summaries from OpStats or pod_viewer records.
 
@@ -544,6 +642,7 @@ def _extract_per_host_step_time_ms(
     session_id: The XProf session ID.
     local_stems: Trace stems in `SessionSnapshot` merge order for local runs.
     local_paths: Selected local trace file paths for local runs.
+    rpc_deadline_s: Deadline in seconds for each fetch.
 
   Returns:
     Mapping from host or trace stem to per-host `steptime_ms_*` strings, or an
@@ -557,15 +656,9 @@ def _extract_per_host_step_time_ms(
       return from_op_stats
 
   try:
-    result = client.fetch(
-        tool_name="pod_viewer.json",
-        session_id=session_id,
-    )
+    result = _fetch(client, "pod_viewer.json", session_id, rpc_deadline_s)
     if not result or (isinstance(result, tuple) and not result[1]):
-      result = client.fetch(
-          tool_name="pod_viewer",
-          session_id=session_id,
-      )
+      result = _fetch(client, "pod_viewer", session_id, rpc_deadline_s)
     if isinstance(result, tuple) and len(result) == 2:
       _, data = result
     else:
@@ -612,6 +705,8 @@ def _extract_per_host_step_time_ms(
 
     by_group = _accumulate_step_host_maxes(iter_pod_viewer_steps())
     return _format_per_host_summaries(by_group, local_stems)
+  except _FetchTimeoutError:
+    raise
   except (KeyError, ValueError, TypeError, json.JSONDecodeError, OSError):
     logging.exception("Failed to extract per-host step time from pod_viewer")
     return {}
@@ -625,8 +720,21 @@ def _populate_multi_host_step_time(
     session_id: str,
     performance_summary: dict[str, Any],
     run_environment: dict[str, Any],
+    rpc_deadline_s: int = DEFAULT_RPC_DEADLINE_S,
+    timed_out: MutableSequence[str] | None = None,
 ) -> None:
-  """Annotates multi-host step-time scope and per-host step-time breakdown."""
+  """Annotates multi-host step-time scope and per-host step-time breakdown.
+
+  Args:
+    client: The XProf client.
+    session_id: The session ID.
+    performance_summary: Summary dict to annotate in place.
+    run_environment: Run environment of the session.
+    rpc_deadline_s: Deadline in seconds for each fetch.
+    timed_out: Names of requests that already ran past their deadline. If it is
+      not empty, the per-host fetch is skipped; a per-host fetch that times out
+      is appended to it.
+  """
   try:
     host_count = int(run_environment.get("host_count", 1))
   except (ValueError, TypeError):
@@ -659,9 +767,19 @@ def _populate_multi_host_step_time(
       return
     num_hosts = host_count
 
-  per_host = _extract_per_host_step_time_ms(
-      client, session_id, local_stems, local_paths=local_paths
-  )
+  per_host: dict[str, dict[str, str]] = {}
+  if not timed_out:
+    try:
+      per_host = _extract_per_host_step_time_ms(
+          client,
+          session_id,
+          local_stems,
+          local_paths=local_paths,
+          rpc_deadline_s=rpc_deadline_s,
+      )
+    except _FetchTimeoutError as e:
+      if timed_out is not None:
+        timed_out.append(e.tool_name)
   if per_host:
     performance_summary["per_host_step_time_ms"] = per_host
     num_hosts = max(num_hosts, len(per_host))
@@ -682,11 +800,13 @@ def _populate_multi_host_step_time(
   )
 
 
-@decorators.cached(expire=86400)
+@decorators.cached(expire=86400, ignore=("rpc_deadline_s",))
 def get_overview(
     session_id: str,
     include_command: bool = False,
     bypass_cache: bool = False,
+    *,
+    rpc_deadline_s: int = DEFAULT_RPC_DEADLINE_S,
 ) -> str:
   """Gets a comprehensive overview of the XProf session.
 
@@ -697,27 +817,30 @@ def get_overview(
       include_command: Whether to include the full command line in the run
         environment (can be noisy).
       bypass_cache: Whether to bypass cache and recompute metrics.
+      rpc_deadline_s: Deadline in seconds for each request to the server. When
+        the overview request runs past it, the result has `status` `TIMEOUT` and
+        hints at faster tools instead of an error. When an optional roofline or
+        per-host request runs past it, the overview is returned with `status`
+        `PARTIAL` and the `timed_out_requests` listed. TIMEOUT and PARTIAL
+        results are not cached.
 
   Returns:
       A JSON-formatted string containing 'performance_summary',
-      'run_environment', and 'normalized_metrics'.
+      'run_environment', and 'normalized_metrics', or a `TIMEOUT` result.
   """
   session_id = str(session_id)
   client = xprof_client.get_client()
   try:
-    result = client.fetch(
-        tool_name="overview_page",
-        session_id=session_id,
+    # The server routes `overview_page` and `overview_page.json` to the same
+    # processor, so one request is enough.
+    result = _fetch(
+        client,
+        "overview_page.json",
+        session_id,
+        rpc_deadline_s,
         format="json",
         bypass_cache=bypass_cache,
     )
-    if not result or (isinstance(result, tuple) and not result[1]):
-      result = client.fetch(
-          tool_name="overview_page.json",
-          session_id=session_id,
-          format="json",
-          bypass_cache=bypass_cache,
-      )
     if isinstance(result, tuple) and len(result) == 2:
       _, data = result
     else:
@@ -767,9 +890,21 @@ def get_overview(
         hardware_unavailable=all_p_dict.get(_HARDWARE_UNAVAILABLE_KEY),
         device_type=all_p_dict.get("device_type"),
     )
-    _populate_roofline_fallback(
-        client, session_id, performance_summary, bypass_cache=bypass_cache
-    )
+
+    # Roofline and per-host step-time requests only fill in extra fields. If
+    # one runs past the deadline, keep the overview and report what is missing
+    # instead of dropping the whole result.
+    timed_out: list[str] = []
+    try:
+      _populate_roofline_fallback(
+          client,
+          session_id,
+          performance_summary,
+          bypass_cache=bypass_cache,
+          rpc_deadline_s=rpc_deadline_s,
+      )
+    except _FetchTimeoutError as e:
+      timed_out.append(e.tool_name)
 
     # Extract Run Environment
     run_environment = {}
@@ -794,15 +929,34 @@ def get_overview(
         run_environment["xid"] = match.group(1)
 
     _populate_multi_host_step_time(
-        client, session_id, performance_summary, run_environment
+        client,
+        session_id,
+        performance_summary,
+        run_environment,
+        rpc_deadline_s=rpc_deadline_s,
+        timed_out=timed_out,
     )
 
-    output = {
+    output: dict[str, Any] = {
         "performance_summary": performance_summary,
         "run_environment": run_environment,
     }
+    if timed_out:
+      output["status"] = "PARTIAL"
+      output["timed_out_requests"] = timed_out
+      output["deadline_s"] = rpc_deadline_s
+      output["note"] = (
+          f"{', '.join(repr(t) for t in timed_out)} did not finish within"
+          f" {rpc_deadline_s} s,"
+          " so the fields it fills in are missing and later optional requests"
+          " were skipped. Rerun with a larger --rpc_deadline_s for the full"
+          " overview."
+      )
 
     return json.dumps(output, indent=2)
+  except _FetchTimeoutError as e:
+    logging.warning("Overview for session %s timed out: %s", session_id, e)
+    return _timeout_result(session_id, e)
   except (FileNotFoundError, ValueError):
     raise
   except Exception as e:  # pylint: disable=broad-exception-caught

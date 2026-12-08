@@ -305,22 +305,33 @@ export function humanReadableText(
     si?: boolean;
     dp?: number;
     suffix?: string;
+    defaultValueIfNull?: string;
   } = {},
 ): string {
-  const {si = false, dp = 2, suffix = 'B'} = options;
+  const {si = false, dp = 2, suffix = 'B', defaultValueIfNull = '-'} = options;
+  if (!Number.isFinite(num)) {
+    return defaultValueIfNull;
+  }
   const base = si ? 1000 : 1024;
   const units = si
     ? ['', 'K', 'M', 'G', 'T', 'P', 'E', 'Z', 'Y']
     : ['', 'Ki', 'Mi', 'Gi', 'Ti', 'Pi', 'Ei', 'Zi', 'Yi'];
+  const sign = num < 0 ? '-' : '';
+  const absNum = Math.abs(num);
   const i =
-    num === 0 ? 0 : Math.max(0, Math.floor(Math.log(num) / Math.log(base)));
-  // Handle the case if num < 1 (e.g. 0.000123)
+    absNum === 0
+      ? 0
+      : Math.min(
+          units.length - 1,
+          Math.max(0, Math.floor(Math.log(absNum) / Math.log(base))),
+        );
+  // Handle the case if 0 < |num| < 1 (e.g. 0.000123)
   // we should return 1.23e-4 for better readability.
   const n =
-    0 < num && num < 1
-      ? num.toExponential(dp)
-      : Number(num / Math.pow(base, i)).toFixed(dp);
-  return n + ' ' + units[i] + suffix || '';
+    0 < absNum && absNum < 1
+      ? absNum.toExponential(dp)
+      : Number(absNum / Math.pow(base, i)).toFixed(dp);
+  return `${sign}${n} ${units[i]}${suffix}`;
 }
 
 /**
@@ -637,17 +648,28 @@ export function parseDiagnosticsDataTable(
   diagnosticsTable: SimpleDataTable | null,
 ): Diagnostics {
   const diagnostics: Diagnostics = {info: [], warnings: [], errors: []};
-  if (!diagnosticsTable || !diagnosticsTable.rows) return diagnostics;
-  /** Convert data table to string arrays */
-  diagnosticsTable.rows.forEach((row) => {
-    if (String(row.c![0].v!) === 'ERROR') {
-      diagnostics.errors.push(String(row.c![1].v!));
-    } else if (String(row.c![0].v!) === 'WARNING') {
-      diagnostics.warnings.push(String(row.c![1].v!));
-    } else {
-      diagnostics.info.push(String(row.c![1].v!));
+  if (!diagnosticsTable || !Array.isArray(diagnosticsTable.rows)) {
+    return diagnostics;
+  }
+  for (const row of diagnosticsTable.rows) {
+    const cells = row?.c;
+    if (!Array.isArray(cells) || cells.length < 2) {
+      continue;
     }
-  });
+    const message = cells[1]?.v;
+    if (message == null) {
+      continue;
+    }
+    const severity = cells[0]?.v != null ? String(cells[0].v) : '';
+    const text = String(message);
+    if (severity === 'ERROR') {
+      diagnostics.errors.push(text);
+    } else if (severity === 'WARNING') {
+      diagnostics.warnings.push(text);
+    } else {
+      diagnostics.info.push(text);
+    }
+  }
   return diagnostics;
 }
 

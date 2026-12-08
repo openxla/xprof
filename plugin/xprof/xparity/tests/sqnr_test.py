@@ -1638,16 +1638,19 @@ class SixGateV1HonestTest(parameterized.TestCase):
 
   @parameterized.product(
       empty_shape=((0,), (4, 0), (0, 4)),
-      gate_math=(sqnr.GATE_MATH_SIX_GATE_V1, sqnr.GATE_MATH_DERIVED),
+      cfg=(
+          sqnr.SqnrConfig.from_options(preset=sqnr.GATE_MATH_SIX_GATE_V1),
+          sqnr.SqnrConfig.from_options(preset=sqnr.GATE_MATH_DERIVED),
+          sqnr.SqnrConfig.six_gate_v1_scaled(),
+      ),
   )
-  def test_empty_shards_next_to_a_full_shard(self, empty_shape, gate_math):
+  def test_empty_shards_next_to_a_full_shard(self, empty_shape, cfg):
     rng = np.random.default_rng(28)
     full_r = rng.standard_normal((64, 128)).astype(np.float32)
     honest = _bf16(full_r, np.float32)
     biased = full_r + np.float32(0.05)
     empty = np.zeros(empty_shape, np.float32)
     spec = sqnr.PrecisionSpec(output_dtype="bfloat16")
-    cfg = sqnr.SqnrConfig.from_options(preset=gate_math)
     for cand, expected in ((honest, True), (biased, False)):
       for order in (1, -1):
         pairs = [(full_r, cand), (empty, empty.copy())][::order]
@@ -1913,12 +1916,39 @@ class SixGateV1ScaledTest(parameterized.TestCase):
             block_margin_slope_db=2.0,
             block_margin_cap_db=6.0,
             ulp_tie_slack=True,
+            format_aware_checks=True,
         ),
     )
 
   def test_preset_override_replaces_a_constant(self):
     cfg = sqnr.SqnrConfig.six_gate_v1_scaled(min_sqnr_db=50.0)
     self.assertEqual(cfg.min_sqnr_db, 50.0)
+
+  @parameterized.named_parameters(
+      ("none", None, False),
+      ("half", 0.5, False),
+      ("one", 1.0, True),
+      ("inf", float("inf"), False),
+  )
+  def test_atol_sets_integer_lsb_slack(self, atol, expected):
+    cfg = sqnr.SqnrConfig.six_gate_v1_scaled(atol=atol)
+    self.assertIs(cfg.integer_lsb_slack, expected)
+
+  @parameterized.named_parameters(
+      ("small", np.float32(1e-5), False),
+      ("one", np.float64(1.0), True),
+  )
+  def test_numpy_scalar_atol_sets_a_bool(self, atol, expected):
+    cfg = sqnr.SqnrConfig.six_gate_v1_scaled(atol=atol)
+    self.assertIs(cfg.integer_lsb_slack, expected)
+
+  def test_atol_is_keyword_only(self):
+    with self.assertRaisesRegex(TypeError, "positional argument"):
+      sqnr.SqnrConfig.six_gate_v1_scaled(40.0)  # pyrefly: ignore[bad-argument-count]
+
+  def test_integer_lsb_slack_override_wins_over_atol(self):
+    cfg = sqnr.SqnrConfig.six_gate_v1_scaled(atol=1.0, integer_lsb_slack=False)
+    self.assertIs(cfg.integer_lsb_slack, False)
 
   @parameterized.named_parameters(
       ("derived", sqnr.SqnrConfig()),
@@ -1931,8 +1961,9 @@ class SixGateV1ScaledTest(parameterized.TestCase):
             cfg.block_margin_cap_db,
             cfg.ulp_tie_slack,
             cfg.integer_lsb_slack,
+            cfg.format_aware_checks,
         ),
-        (0.0, 0.0, False, False),
+        (0.0, 0.0, False, False, False),
     )
 
   @parameterized.product(
@@ -1952,7 +1983,8 @@ class SixGateV1ScaledTest(parameterized.TestCase):
     )
 
   @parameterized.product(
-      field=("ulp_tie_slack", "integer_lsb_slack"), bad=(1, "true", None)
+      field=("ulp_tie_slack", "integer_lsb_slack", "format_aware_checks"),
+      bad=(1, "true", None),
   )
   def test_rejects_non_bool_slack(self, field, bad):
     with self.assertRaisesRegex(ValueError, field):
@@ -2182,6 +2214,88 @@ class SixGateV1ScaledTest(parameterized.TestCase):
     ref, cand = self._int_leaf(flips, grid=grid)
     rep = _scaled(cand, ref, integer_lsb_slack=True)
     self.assertEndsWith(_block_reason(rep), "< 33.79")
+
+
+class SixGateV1FormatAwareTest(parameterized.TestCase):
+  """The format-aware rules that six_gate_v1_scaled turns on."""
+
+  def test_quiet_block_must_reach_the_quiet_floor(self):
+    # Elements 64:96 hold 0.04 gmsq: a quiet block. Its error is 64% of its
+    # signal (1.94 dB). The block floor at 15 dB and 4096 elements is
+    # 15 - 6 - 2 log10(128) = 4.79 dB, so the quiet floor is 4.79 dB.
+    ref = np.random.default_rng(1).standard_normal(4096)
+    ref[64:96] *= 0.2
+    cand = ref.copy()
+    cand[64:96] *= 0.2
+    rep = _scaled(cand, ref, min_sqnr_db=15.0)
+    self.assertEqual(
+        rep.failed_reasons, ("output: min_block_sqnr_db 1.94 < 4.79",)
+    )
+    self.assertAlmostEqual(_nn(rep.min_block_sqnr_db), 1.94, places=2)
+    fixed = _scaled(cand, ref, min_sqnr_db=15.0, format_aware_checks=False)
+    self.assertNotIn("min_block_sqnr_db", " ".join(fixed.failed_reasons))
+
+  @parameterized.named_parameters(
+      # AC floor: 6 dB from 15 dB on, else max(1.5, min(6, 0.4 T)).
+      ("t10", 10.0, "4.00"),
+      ("t12", 12.0, "4.80"),
+      ("t20", 20.0, "6.00"),
+  )
+  def test_ac_floor_follows_the_global_floor(self, target, floor):
+    ref = np.random.default_rng(2).standard_normal(4096)
+    cand = ref.copy()
+    cand[64:96] += 0.7 * np.random.default_rng(3).standard_normal(32)
+    rep = _scaled(cand, ref, min_sqnr_db=target)
+    self.assertIn(f"output: min_ac_snr_db 1.57 < {floor}", rep.failed_reasons)
+    fixed = _scaled(cand, ref, min_sqnr_db=target, format_aware_checks=False)
+    self.assertIn(
+        "output: min_ac_snr_db failed AC survival", fixed.failed_reasons
+    )
+
+  @parameterized.named_parameters(
+      ("bf16_within_leak", ml_dtypes.bfloat16, 0.7, True),
+      ("bf16_beyond_leak", ml_dtypes.bfloat16, 2.0, False),
+      ("f32_not_wider", np.float32, 0.7, False),
+  )
+  def test_zero_leak_at_zero_reference(self, cand_dtype, ulps, passes):
+    # A float32 reference that is 0 except for two elements. The candidate has
+    # an error of `ulps` x 2**-7 (bfloat16 eps 2**-7) at one zero element.
+    ref = np.zeros(4096, np.float32)
+    ref[100], ref[3000] = 1.0, -1.0
+    cand = ref.copy()
+    cand[500] = ulps * 2.0**-7
+    rep = _scaled(cand.astype(cand_dtype), ref)
+    self.assertEqual(rep.passed, passes, rep.failed_reasons)
+
+  def test_fiber_tiles_cover_axes_that_tiles_split_below_a_block(self):
+    # 2**18 elements per tile: axis 0 of (64, 8192, 64) gets step 1, below
+    # one block, so a fiber run checks it.
+    runs = sqnr._v1fa_tile_runs((64, 8192, 64), 32, 1 << 18)
+    self.assertLen(runs, 2)
+    self.assertIsNone(runs[0][0])
+    self.assertEqual(runs[1][0], (0,))
+    self.assertEqual(
+        sqnr._v1fa_tile_runs((256, 1024), 32, 1 << 18), [(None, [()])]
+    )
+
+  def test_lsb_flip_count_also_applies_with_the_ulp_slack(self):
+    # bfloat16 integers 128..255 have a ULP of 1, so the ULP slack takes each
+    # +1 error off. With atol=1 the leaf is also on the integer grid, and a
+    # block with max(4, 32 // 4) or more changed elements keeps its raw error
+    # under the ULP slack too, the same as the reference. Without
+    # format_aware_checks, the ULP slack alone applies.
+    rng = np.random.default_rng(9)
+    ref32 = rng.integers(128, 256, size=(128, 128)).astype(np.float32)
+    cand32 = ref32.copy()
+    cand32[3, :32] += np.float32(1.0)
+    ref = ref32.astype(ml_dtypes.bfloat16)
+    cand = cand32.astype(ml_dtypes.bfloat16)
+    rep = _scaled(cand, ref, min_sqnr_db=60.0)
+    self.assertTrue(rep.passed, rep.failed_reasons)
+    with_atol = _scaled(cand, ref, min_sqnr_db=60.0, atol=1.0)
+    self.assertEqual(
+        with_atol.failed_reasons, ("output: min_block_sqnr_db 45.65 < 48.58",)
+    )
 
 
 if __name__ == "__main__":

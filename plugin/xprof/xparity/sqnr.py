@@ -64,7 +64,7 @@ Public API:
   AUTO, DEFAULT_*, GATE_MATH_*, THRESHOLD_SOURCE_*: Option values.
 """
 
-from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence, Set
 import dataclasses
 import itertools
 import math
@@ -424,8 +424,15 @@ class SqnrConfig:
       max(4, block_size // 4) changed elements keeps its raw error. An axis of n
       elements that is one short block uses max(4, ceil(n / 4)), the same
       cutoffs as the reference. Use it only where an absolute error of 1 is
-      allowed. When both slacks apply, the ULP slack takes the element errors
-      and integer_lsb_slack is not used.
+      allowed. When both slacks apply, the ULP slack takes the element errors.
+      Without format_aware_checks, integer_lsb_slack is then not used. With
+      format_aware_checks, it also sets the integer-grid rules of that mode, and
+      a block with many changed elements keeps its raw error under the ULP slack
+      too, the same as the reference.
+    format_aware_checks: GATE_MATH_SIX_GATE_V1 only. True replaces the fixed
+      floors of the six checks with floors that follow the reference and
+      candidate formats and the global floor. `_six_gate_v1_fa_checks` lists
+      each rule and its constants. False keeps the fixed six_gate_v1 checks.
   """
 
   min_sqnr_db: float | str = AUTO
@@ -439,6 +446,7 @@ class SqnrConfig:
   block_margin_cap_db: float = dataclasses.field(default=0.0, kw_only=True)
   ulp_tie_slack: bool = dataclasses.field(default=False, kw_only=True)
   integer_lsb_slack: bool = dataclasses.field(default=False, kw_only=True)
+  format_aware_checks: bool = dataclasses.field(default=False, kw_only=True)
 
   def __post_init__(self):
     th = self.min_sqnr_db
@@ -492,7 +500,7 @@ class SqnrConfig:
       if not math.isfinite(val_f) or val_f < 0.0:
         raise ValueError(f"{name}={val!r} must be a finite float >= 0.")
       object.__setattr__(self, name, val_f)
-    for name in ("ulp_tie_slack", "integer_lsb_slack"):
+    for name in ("ulp_tie_slack", "integer_lsb_slack", "format_aware_checks"):
       if not isinstance(getattr(self, name), bool):
         raise ValueError(f"{name}={getattr(self, name)!r} must be a bool.")
 
@@ -506,8 +514,10 @@ class SqnrConfig:
     return cls(**kwargs)
 
   @classmethod
-  def six_gate_v1_scaled(cls, **overrides: Any) -> "SqnrConfig":
-    """Returns six_gate_v1 with a size-scaled block margin and ULP slack.
+  def six_gate_v1_scaled(
+      cls, *, atol: float | None = None, **overrides: Any
+  ) -> "SqnrConfig":
+    """Returns six_gate_v1 with a size-scaled margin and format-aware floors.
 
     The constants that differ from `six_gate_v1`:
       - min_sqnr_db: 44 dB.
@@ -515,12 +525,16 @@ class SqnrConfig:
         leaf of n elements. That is 6 dB up to one block, 10 dB at 3200
         elements and 12 dB from 32000 elements on (block_size 32).
       - ulp_tie_slack: True.
-    integer_lsb_slack stays False. Set it to True only where an absolute error
-    of 1 is allowed. When the ULP slack also applies (a candidate format with
-    at most 10 mantissa bits), the ULP slack takes the element errors. Every
-    other constant is the six_gate_v1 constant.
+      - format_aware_checks: True. `_six_gate_v1_fa_checks` lists its rules
+        and constants.
+    integer_lsb_slack follows `atol`: True when atol is finite and >= 1. Pass
+    the same atol to `audit_leaf`, which uses it for an all-zero reference.
+    When the ULP slack also applies (a candidate format with at most 10
+    mantissa bits), the ULP slack takes the element errors, and the
+    integer-grid flip count still applies (see `integer_lsb_slack`).
 
     Args:
+      atol: Absolute tolerance of the caller, or None.
       **overrides: Fields that replace the preset values.
 
     Returns:
@@ -532,6 +546,10 @@ class SqnrConfig:
         block_margin_slope_db=_SCALED_BLOCK_MARGIN_SLOPE_DB,
         block_margin_cap_db=_SCALED_BLOCK_MARGIN_CAP_DB,
         ulp_tie_slack=True,
+        integer_lsb_slack=bool(
+            atol is not None and math.isfinite(atol) and atol >= 1.0
+        ),
+        format_aware_checks=True,
     )
     kwargs.update(overrides)
     return cls(**kwargs)
@@ -2402,13 +2420,16 @@ def _six_gate_v1_checks(
     ctx: The leaf context.
     config: The policy. The block check reads block_margin_slope_db,
       block_margin_cap_db, ulp_tie_slack and integer_lsb_slack. `block_size`
-      comes through ctx.
+      comes through ctx. With format_aware_checks, `_six_gate_v1_fa_checks` runs
+      in place of these checks.
     loc: Leaf name for messages.
 
   Returns:
     Metrics centered_snr_db, min_block_sqnr_db, min_ac_snr_db,
     min_delta_sqnr_db and peak_error_rms_ratio, and the failed checks.
   """
+  if config.format_aware_checks:
+    return _six_gate_v1_fa_checks(ctx, config, loc)
   target = ctx.threshold_db
   block_floor = target - _v1_block_margin_db(config, ctx.full_n)
   slack = _v1_slack(ctx, config, block_floor)
@@ -2461,6 +2482,1457 @@ def _six_gate_v1_checks(
           min_ac_snr_db=ac_db,
           min_delta_sqnr_db=min_ddb,
           peak_error_rms_ratio=pk,
+      ),
+      reasons=tuple(reasons),
+  )
+
+
+# Format-aware rules of the six checks (config.format_aware_checks). The
+# floors follow the reference format r, the candidate format c and the global
+# floor T. eps_r and eps_c are the format epsilons.
+_V1FA_TILE_ELEMENTS = 1 << 18  # Elements per spatial tile.
+_V1FA_DB_PER_BIT = 10.0 * math.log10(2.0)
+# Resolve deadzones (dz16, dz32) as multiples of eps_r**2, by the byte width of
+# one real component of r. A 1-byte format keeps small deadzones, so that the
+# window and slice checks stay active on float8 references.
+_V1FA_DEADZONES = types.MappingProxyType({1: (1e-4, 2e-4), 2: (4.0, 16.0)})
+_V1FA_DEADZONES_WIDE = (16.0, 32.0)
+# AC floor: 6 dB for T >= 15 dB, else max(1.5, min(6, 0.4 T)) dB.
+_V1FA_AC_KNEE_DB = 15.0
+_V1FA_AC_SLOPE = 0.4
+_V1FA_AC_MIN_DB = 1.5
+_V1FA_FLOOR_FRACTION = 0.5  # Block signal floor: 0.5 gmsq per element.
+_V1FA_QUIET_FRACTION = 0.01  # A quiet block has 0.01 to 0.5 gmsq per element.
+_V1FA_QUIET_DB = 6.0  # Quiet block floor: min(block floor, 6 dB).
+_V1FA_CENTERED_TNF = 1e-3  # Centered gate: variance > 1e-3 T_noise gmsq.
+_V1FA_CORR_DB = 0.5  # Correlation floor of blocks, slices, parts, centered.
+_V1FA_MACRO_MIN_NONZERO = 16  # A macro window needs 16 nonzero errors.
+# Quantized-oracle floors: with c wider in eps than r, a correlation floor
+# becomes min(cap, scale * q), where q is the correlation SNR of r cast to c.
+# Blocks and macro windows use scale 0.4 and check only q >= 0.5 dB (blocks)
+# or q >= 0.3 dB (macro). The centered and plaquette floors use scale 0.5,
+# and drop the check for q < 0.2 dB.
+_V1FA_QUANT_SCALE = 0.4
+_V1FA_QUANT_BLOCK_MIN_DB = 0.5
+_V1FA_QUANT_MACRO_MIN_DB = 0.3
+_V1FA_QUANT_WHOLE_SCALE = 0.5
+_V1FA_QUANT_WHOLE_MIN_DB = 0.2
+# Low-AC blocks: resolved, AC variance between the correlation and the AC
+# thresholds, AC error >= 0.85 x AC variance, block_size >= 16 and at least
+# max(8, 3 block_size / 4) nonzero errors.
+_V1FA_LOW_AC_EAC = 0.85
+_V1FA_LOW_AC_MIN_BLOCK = 16
+_V1FA_LOW_AC_MIN_NONZERO = 8
+# Window and correlation thresholds, as fractions of the block energy:
+# AC: max(4 T_noise, 16 eps_c**2 / bs, 2/3 eps_c**2 when c is wider).
+# Correlation: max(0.5 T_noise, min(2 T_noise, 1.5 rel_eac), 16 eps_c**2 / bs,
+# 2/3 eps_c**2 when c is wider). On an integer grid both are >= 16 LSB**2.
+_V1FA_RTN_EPS_SQ = 2.0 / 3.0
+_V1FA_BLOCK_EPS_SQ = 16.0
+_V1FA_LSB_AC_SQ = 16.0
+_V1FA_BC_LOW_TNF = 0.5
+_V1FA_BC_HIGH_TNF = 2.0
+_V1FA_BC_REL = 1.5
+# Window statistics: a window whose one-pass variance is below 1e-8 of its
+# energy (or whose energy is below 1e-290) switches every window to the
+# shifted two-pass form.
+_V1FA_FLAT_REL = 1e-8
+_V1FA_TINY = 1e-290
+_V1FA_CORR_VC_REL = 1e-24  # Projection: ignore |c|**2 below 1e-24 |y|**2.
+_V1FA_SLICE_MIN_ELEMENTS = 32  # Slices need >= 32 elements each.
+# Zero leak: with c wider than r and at most 10 mantissa bits in c, an error
+# of up to 0.75 eps_c is slack at a zero reference element when the leaf RMS
+# is below 4 eps_c (narrow reductions of exact cancellations).
+_V1FA_ZERO_LEAK_EPS = 0.75
+_V1FA_ZERO_LEAK_RMS_EPS = 4.0
+# Input delta: views with 1 bit <= in_db < max_in. max_in comes from
+# max(dz16, 0.25 eps_c**2 when c is wider). With slack and T - in_db below
+# the AC floor, the update must reach T - in_db, and keep a correlation of
+# 0.5 dB when its energy is above 0.25 x its error.
+_V1FA_DELTA_EPS_SQ = 0.25
+_V1FA_DELTA_CORR_RATIO = 0.25
+
+
+def _v1fa_ldexp(val: float, shift: int) -> float:
+  """val * 2**shift: inf above the float64 range, 0.0 far below it."""
+  if val == 0.0:
+    return 0.0
+  mant, exp = math.frexp(val)
+  exp += shift
+  if exp > 1024:
+    return math.inf
+  return 0.0 if exp < -1075 else math.ldexp(mant, exp)
+
+
+def _v1fa_db(num: float, den: float) -> float:
+  """10 log10(num / den) in the log2 form, with the edge cases of `_db`."""
+  if den <= 0.0:
+    return math.inf
+  if num <= 0.0:
+    return -math.inf
+  return _V1FA_DB_PER_BIT * (math.log2(num) - math.log2(den))
+
+
+def _v1fa_ratio_db(num: np.ndarray, den: np.ndarray) -> np.ndarray:
+  """Elementwise `_v1fa_db`."""
+  with np.errstate(all="ignore"):
+    vals = _V1FA_DB_PER_BIT * (
+        np.log2(np.where((den > 0.0) & (num > 0.0), num, 1.0))
+        - np.log2(np.where(den > 0.0, den, 1.0))
+    )
+  return np.where(den > 0.0, np.where(num > 0.0, vals, -math.inf), math.inf)
+
+
+def _v1fa_min_db(num: np.ndarray, den: np.ndarray) -> float:
+  if num.size == 0:
+    return math.inf
+  return float(np.min(_v1fa_ratio_db(num, den)))
+
+
+def _v1fa_corr_db(
+    var_r: np.ndarray, var_c: np.ndarray, err: np.ndarray
+) -> np.ndarray:
+  """Elementwise correlation SNR of y with its projection on c, in dB.
+
+  Args:
+    var_r: |y|**2 (centered or not).
+    var_c: |c|**2, the same way.
+    err: |c - y|**2, the same way.
+
+  Returns:
+    10 log10(|y|**2 / residual). The residual is |y|**2 - <y, c>**2 / |c|**2,
+    clamped at 0, and |y|**2 where |c|**2 <= 1e-24 |y|**2.
+  """
+  cov = np.maximum(0.5 * (var_r + var_c - err), 0.0)
+  pos = (var_c > 0.0) & (var_c > _V1FA_CORR_VC_REL * var_r)
+  with np.errstate(all="ignore"):
+    red = np.maximum(
+        var_r - np.square(cov / np.sqrt(np.where(pos, var_c, 1.0))), 0.0
+    )
+  return _v1fa_ratio_db(var_r, np.where(pos, red, var_r))
+
+
+def _v1fa_corr_scalar_db(var_r: float, var_c: float, err: float) -> float:
+  """Scalar `_v1fa_corr_db`. A projection at or above |y| leaves 0."""
+  if not var_r > 0.0:
+    return math.inf
+  cov = max(0.0, 0.5 * (var_r + var_c - err))
+  if var_c > 0.0 and var_c > _V1FA_CORR_VC_REL * var_r:
+    proj = cov / math.sqrt(var_c)
+    resid = 0.0 if proj >= math.sqrt(var_r) else max(0.0, var_r - proj * proj)
+  else:
+    resid = var_r
+  return _v1fa_db(var_r, resid)
+
+
+def _v1fa_shifted_var(chunks: np.ndarray) -> np.ndarray:
+  """Two-pass centered energy per window, after a shift by the window min."""
+  d = chunks - np.min(chunks, axis=1, keepdims=True)
+  return np.sum(np.square(d - np.mean(d, axis=1, keepdims=True)), (1, 2))
+
+
+def _v1fa_nonzero(chunks: np.ndarray) -> np.ndarray:
+  """Count of elements with a nonzero component, per window."""
+  return np.sum(np.max(np.abs(chunks), axis=2) > 0.0, axis=1)
+
+
+def _v1fa_win_stats(
+    y: np.ndarray, e: np.ndarray, w: int, dz32: float, gmsq: float
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+  """Per-window signal, error, AC variance, AC error and resolved mask.
+
+  The AC sums use the one-pass form with a 1 / w mean. When one window is
+  flat in that form, every window uses the shifted two-pass form. A window
+  is resolved when its AC variance is above dz32 max(sig, w gmsq) (and above
+  1e-26 of its shifted energy in the two-pass form) and its AC error is > 0.
+
+  Args:
+    y: Reference elements, shape (n, components).
+    e: Error elements, the same shape.
+    w: Window length.
+    dz32: The second resolve deadzone.
+    gmsq: Mean squared element magnitude of the leaf.
+
+  Returns:
+    (signal, error, AC variance, AC error, resolved mask), one entry per
+    window.
+  """
+  yc, ec = _window_chunks(y, w), _window_chunks(e, w)
+  inv_w = 1.0 / float(w)
+  sig = np.sum(np.square(yc), (1, 2))
+  err = np.sum(np.square(ec), (1, 2))
+  eac = np.maximum(err - np.sum(np.square(np.sum(ec, 1)), -1) * inv_w, 0.0)
+  flat_e = (eac <= _V1FA_FLAT_REL * err) | (err < _V1FA_TINY)
+  if np.any((err > 0.0) & flat_e):
+    eac = _v1fa_shifted_var(ec)
+  var = np.maximum(sig - np.sum(np.square(np.sum(yc, 1)), -1) * inv_w, 0.0)
+  floor = dz32 * np.maximum(sig, w * gmsq)
+  flat_y = (var <= _V1FA_FLAT_REL * sig) | (sig < _V1FA_TINY)
+  if np.any((sig > 0.0) & flat_y):
+    d = yc - np.min(yc, axis=1, keepdims=True)
+    var = np.sum(np.square(d - np.mean(d, axis=1, keepdims=True)), (1, 2))
+    floor = np.maximum(floor, _V1_RESOLVE_REL * np.sum(np.square(d), (1, 2)))
+  return sig, err, var, eac, (var > floor) & (eac > 0.0)
+
+
+def _v1fa_worst(
+    vals: np.ndarray, floors: np.ndarray
+) -> tuple[float, float] | None:
+  """The (value, floor) pair furthest below its floor, or None."""
+  bad = vals < floors
+  if not np.any(bad):
+    return None
+  i = int(np.argmin(vals[bad] - floors[bad]))
+  return float(vals[bad][i]), float(floors[bad][i])
+
+
+def _v1fa_format(dt: Any) -> tuple[float, int, float]:
+  """(eps, mantissa bits, smallest normal * eps) of a float or complex dtype."""
+  info = ml_dtypes.finfo(np.dtype(dt))
+  eps = float(info.eps)
+  return eps, max(0, round(-math.log2(eps))), float(info.smallest_normal) * eps
+
+
+@dataclasses.dataclass(frozen=True)
+class _V1FaLeaf:
+  """Per-leaf constants of the format-aware rules.
+
+  Attributes:
+    target_db: The global floor T.
+    block_floor_db: T minus the block margin.
+    ac_floor_db: The AC floor.
+    dz16: First resolve deadzone (slices, plaquettes, parts, centered).
+    dz32: Second resolve deadzone (windows).
+    c_eps: Epsilon of the candidate format.
+    c_bits: Mantissa bits of the candidate format.
+    c_min_ulp: Smallest candidate ULP (unscaled).
+    wider: True when eps_c > eps_r.
+    cand_dtype: The candidate dtype.
+    ulp: True when the block check takes 1-ULP slack.
+    ulp1_db: SQNR of a one-ULP error, -20 log10(eps_c).
+    int_grid: True when the block check takes 1-LSB slack.
+  """
+
+  target_db: float
+  block_floor_db: float
+  ac_floor_db: float
+  dz16: float
+  dz32: float
+  c_eps: float
+  c_bits: int
+  c_min_ulp: float
+  wider: bool
+  cand_dtype: Any
+  ulp: bool
+  ulp1_db: float
+  int_grid: bool
+
+
+def _v1fa_leaf(ctx: _LeafContext, config: SqnrConfig) -> _V1FaLeaf:
+  """Returns the per-leaf constants of the format-aware rules."""
+  target = ctx.threshold_db
+  ref_dt = np.dtype(_shape_dtype(ctx.pairs[0][0], ctx.read)[1])
+  c_eps, c_bits, c_min_ulp = _v1fa_format(ctx.cand_dtype)
+  width = ref_dt.itemsize // (2 if _is_complex(ref_dt) else 1)
+  dz = _V1FA_DEADZONES.get(width, _V1FA_DEADZONES_WIDE)
+  block_floor = target - _v1_block_margin_db(config, ctx.full_n)
+  ulp1_db = -20.0 * math.log10(c_eps) if c_eps > 0.0 else math.inf
+  if target >= _V1FA_AC_KNEE_DB:
+    ac_floor = _V1_AC_MIN_DB
+  else:
+    ac_floor = max(_V1FA_AC_MIN_DB, min(_V1_AC_MIN_DB, _V1FA_AC_SLOPE * target))
+  return _V1FaLeaf(
+      target_db=target,
+      block_floor_db=block_floor,
+      ac_floor_db=ac_floor,
+      dz16=dz[0] * ctx.eps_sq,
+      dz32=dz[1] * ctx.eps_sq,
+      c_eps=c_eps,
+      c_bits=c_bits,
+      c_min_ulp=c_min_ulp,
+      wider=c_eps * c_eps > ctx.eps_sq,
+      cand_dtype=ctx.cand_dtype,
+      ulp=config.ulp_tie_slack
+      and c_bits <= _V1_SLACK_MAX_MANT_BITS
+      and block_floor > ulp1_db,
+      ulp1_db=ulp1_db,
+      int_grid=config.integer_lsb_slack
+      and not ctx.is_complex
+      and _v1_integer_grid(ctx),
+  )
+
+
+class _V1FaAcc:
+  """Worst AC SNR, AC survival and worst correlation over the tiles."""
+
+  def __init__(self, ac_floor_db: float):
+    self.ac_floor_db = ac_floor_db
+    self.ac_db: float | None = None
+    self.ac_ok = True
+    self.corr: tuple[float, float] | None = None
+
+  def add_ac(self, val: float) -> None:
+    self.ac_db = val if self.ac_db is None else min(self.ac_db, val)
+    self.ac_ok = self.ac_ok and val >= self.ac_floor_db
+
+  def add_corr(self, val: float, floor: float) -> None:
+    if val < floor and (
+        self.corr is None or (val - floor) < (self.corr[0] - self.corr[1])
+    ):
+      self.corr = (val, floor)
+
+
+class _V1FaTile:
+  """Scaled data of one tile, 0 at elements that are not finite.
+
+  Attributes:
+    ref: Reference over 2**shift, shape tile + (components,).
+    cand: Candidate, the same way.
+    err: cand - ref.
+    slack: |err| after the slack, or |err| without slack.
+    has_slack: True when slack differs from |err| by rule.
+    finite: Finite element mask, or None when every element is finite.
+    n_elements: Count of finite elements.
+    leaf: The per-leaf constants.
+  """
+
+  def __init__(
+      self,
+      *,
+      r_arr: np.ndarray,
+      ref: np.ndarray,
+      cand: np.ndarray,
+      err: np.ndarray,
+      slack: np.ndarray,
+      has_slack: bool,
+      finite: np.ndarray | None,
+      n_elements: int,
+      leaf: _V1FaLeaf,
+      shift: int,
+  ):
+    self.ref, self.cand, self.err, self.slack = ref, cand, err, slack
+    self.has_slack, self.finite, self.n_elements = has_slack, finite, n_elements
+    self.leaf, self._r_arr, self._shift = leaf, r_arr, shift
+    self._quant: tuple[np.ndarray, np.ndarray] | None = None
+
+  def quant(self) -> tuple[np.ndarray, np.ndarray]:
+    """(reference cast to the candidate dtype and scaled, its finite mask)."""
+    if self._quant is None:
+      with np.errstate(all="ignore"):
+        q = as_real(np.asarray(self._r_arr).astype(self.leaf.cand_dtype))
+        ok = np.all(np.isfinite(q), -1)
+        if self.finite is not None:
+          ok &= self.finite
+        self._quant = (
+            np.where(ok[..., None], np.ldexp(q, -self._shift), 0.0),
+            ok,
+        )
+    return self._quant
+
+  def rows_mask(self, axis: int) -> np.ndarray | None:
+    if self.finite is None:
+      return None
+    return np.moveaxis(self.finite, axis, -1).reshape(
+        -1, self.finite.shape[axis]
+    )
+
+  def flat(
+      self, t: np.ndarray, axis: int, mask: np.ndarray | None
+  ) -> np.ndarray:
+    """Finite elements of t as rows along `axis`, shape (n, ...)."""
+    length = t.shape[axis]
+    if t.ndim == self.ref.ndim:
+      rows = np.moveaxis(t, axis, -2).reshape(-1, length, t.shape[-1])
+      return rows.reshape(-1, t.shape[-1]) if mask is None else rows[mask]
+    rows = np.moveaxis(t, axis, -1).reshape(-1, length)
+    return rows.reshape(-1) if mask is None else rows[mask]
+
+
+def _v1fa_prepare(
+    r_arr: np.ndarray,
+    c_arr: np.ndarray,
+    ctx: _LeafContext,
+    leaf: _V1FaLeaf,
+    with_peak: bool,
+) -> tuple[_V1FaTile | None, float]:
+  """Scales one tile and takes the slack.
+
+  Args:
+    r_arr: Reference tile.
+    c_arr: Candidate tile.
+    ctx: The leaf context.
+    leaf: The per-leaf constants.
+    with_peak: True to measure the peak ratio on the slack error.
+
+  Returns:
+    (tile, peak ratio). The tile is None when no finite element has an error.
+  """
+  rc, cc = as_real(r_arr), as_real(c_arr)
+  fin = np.isfinite(rc) & np.isfinite(cc)
+  all_f = bool(np.all(fin))
+  # An empty shard has no element to check.
+  if not fin.size or (not all_f and not np.any(fin)):
+    return None, 0.0
+  sh = ctx.shift
+  with np.errstate(all="ignore"):
+    ref_u, cand_u = np.ldexp(rc, -sh), np.ldexp(cc, -sh)
+  if not all_f:
+    ref_u, cand_u = np.where(fin, ref_u, 0.0), np.where(fin, cand_u, 0.0)
+  err_u = cand_u - ref_u
+  if float(np.max(np.abs(err_u))) == 0.0:
+    return None, 0.0
+  has_slack = leaf.ulp or leaf.int_grid
+  if leaf.ulp:
+    slack = _v1_excess(
+        ref_u,
+        cand_u,
+        err_u,
+        _V1Slack(mant_bits=leaf.c_bits, min_ulp=leaf.c_min_ulp),
+        sh,
+    )
+  elif leaf.int_grid:
+    slack = _v1_excess(ref_u, cand_u, err_u, _V1Slack(mant_bits=None), sh)
+  else:
+    slack = np.abs(err_u)
+  leak = (
+      _V1FA_ZERO_LEAK_EPS * leaf.c_eps
+      if leaf.wider and leaf.c_bits <= _V1_SLACK_MAX_MANT_BITS
+      else 0.0
+  )
+  if leak > 0.0 and math.sqrt(max(ctx.gmsq, 0.0)) < (
+      _V1FA_ZERO_LEAK_RMS_EPS * leaf.c_eps
+  ):
+    leaked = np.maximum(np.abs(err_u) - leak, 0.0)
+    slack = np.where((ref_u == 0.0) & (leaked < slack), leaked, slack)
+    has_slack = True
+  peak = (
+      _v1fa_peak(ref_u, slack, ctx.gmsq, leaf.target_db) if with_peak else 0.0
+  )
+  if all_f:
+    return (
+        _V1FaTile(
+            r_arr=r_arr,
+            ref=ref_u,
+            cand=cand_u,
+            err=err_u,
+            slack=slack,
+            has_slack=has_slack,
+            finite=None,
+            n_elements=math.prod(ref_u.shape[:-1]),
+            leaf=leaf,
+            shift=sh,
+        ),
+        peak,
+    )
+  fel = np.all(fin, -1)
+  if (n_el := int(np.count_nonzero(fel))) == 0:
+    return None, peak
+  m = fel[..., None]
+  return (
+      _V1FaTile(
+          r_arr=r_arr,
+          ref=np.where(m, ref_u, 0.0),
+          cand=np.where(m, cand_u, 0.0),
+          err=np.where(m, err_u, 0.0),
+          slack=np.where(m, slack, 0.0),
+          has_slack=has_slack,
+          finite=fel,
+          n_elements=n_el,
+          leaf=leaf,
+          shift=sh,
+      ),
+      peak,
+  )
+
+
+def _v1fa_peak(
+    ref_u: np.ndarray, slack: np.ndarray, gmsq: float, target_db: float
+) -> float:
+  """Peak slack error over max(|y|, RMS), as a multiple of the allowed RMS."""
+  if ref_u.shape[-1] == 1:
+    e_mag, y_mag = slack[..., 0], np.abs(ref_u[..., 0])
+  else:
+    e_mag = np.hypot(slack[..., 0], slack[..., 1])
+    y_mag = np.hypot(ref_u[..., 0], ref_u[..., 1])
+  if not float(np.max(e_mag)) > 0.0:
+    return 0.0
+  if gmsq <= 0.0 and float(np.max(y_mag)) == 0.0:
+    return math.inf
+  denom = np.maximum(y_mag, math.sqrt(gmsq) if gmsq > 0.0 else 0.0)
+  with np.errstate(all="ignore"):
+    ratio = np.where(
+        e_mag > 0.0, np.where(denom > 0.0, e_mag / denom, math.inf), 0.0
+    )
+  max_rel = float(np.max(ratio))
+  lp = (
+      math.log10(max_rel) + target_db / 20.0
+      if math.isfinite(max_rel)
+      else math.inf
+  )
+  return 0.0 if lp < -300.0 else (math.inf if lp > 300.0 else 10.0**lp)
+
+
+@dataclasses.dataclass(frozen=True)
+class _V1FaFloors:
+  """Per-leaf floors of the format-aware rules (see the constants above).
+
+  Energies are over 2**(2 shift), per element unless stated.
+
+  Attributes:
+    fmsq: Block signal floor, _V1FA_FLOOR_FRACTION x gmsq.
+    dmsq: Signal below which a macro window is dead.
+    tnf: Noise-to-signal energy ratio at the global floor.
+    min_ulp_sq: Squared smallest candidate ULP when c is wider in eps than r,
+      else 0.
+    sub_sig: Raw-check signal floor of one block with ULP slack, block_size x
+      the squared smallest normal candidate value, else 0.
+    lsb_ac: Lowest AC threshold of a block on the integer grid, else 0.
+    bc_f: Block correlation threshold, as a fraction of the block signal.
+    ng_f: Block AC threshold, as a fraction of the block signal.
+  """
+
+  fmsq: float
+  dmsq: float
+  tnf: float
+  min_ulp_sq: float
+  sub_sig: float
+  lsb_ac: float
+  bc_f: float
+  ng_f: float
+
+
+def _v1fa_floors(ctx: _LeafContext, leaf: _V1FaLeaf) -> _V1FaFloors:
+  """Returns the per-leaf floors."""
+  bs, gmsq = ctx.block_size, ctx.gmsq
+  tnf = 10.0 ** (-leaf.target_db / 10.0)
+  c_eps_sq = leaf.c_eps * leaf.c_eps
+  min_ulp_u = _v1fa_ldexp(leaf.c_min_ulp, -ctx.shift)
+  sn_u = min_ulp_u / leaf.c_eps if leaf.ulp and leaf.c_eps > 0.0 else 0.0
+  lsb_u = _v1fa_ldexp(1.0, -ctx.shift) if leaf.int_grid else 0.0
+  rtn = _V1FA_RTN_EPS_SQ * c_eps_sq if leaf.wider else 0.0
+  blk_eps = _V1FA_BLOCK_EPS_SQ * c_eps_sq / float(bs)
+  return _V1FaFloors(
+      fmsq=_V1FA_FLOOR_FRACTION * gmsq,
+      dmsq=_V1_DEAD_FRACTION * gmsq,
+      tnf=tnf,
+      min_ulp_sq=min_ulp_u * min_ulp_u if leaf.wider else 0.0,
+      sub_sig=bs * (sn_u * sn_u),
+      lsb_ac=_V1FA_LSB_AC_SQ * (lsb_u * lsb_u) if leaf.int_grid else 0.0,
+      bc_f=max(
+          _V1FA_BC_LOW_TNF * tnf,
+          min(_V1FA_BC_HIGH_TNF * tnf, _V1FA_BC_REL * ctx.rel_eac),
+          blk_eps,
+          rtn,
+      ),
+      ng_f=max(_V1_TNF_FACTOR * tnf, blk_eps, rtn),
+  )
+
+
+def _v1fa_quant_floors(
+    tile: _V1FaTile,
+    axis: int,
+    mask: np.ndarray | None,
+    w: int,
+    sel: np.ndarray,
+    *,
+    y_win: np.ndarray,
+    y_var: np.ndarray,
+    min_db: float,
+    cap_db: float,
+) -> tuple[np.ndarray, np.ndarray]:
+  """Quantized-oracle floors of the selected windows along one axis.
+
+  Args:
+    tile: The tile.
+    axis: The axis.
+    mask: The finite row mask of the axis, or None.
+    w: Window length.
+    sel: Selected windows.
+    y_win: Reference windows of the selection.
+    y_var: Shifted variance of y_win.
+    min_db: Windows with a quantized correlation below this are not checked.
+    cap_db: Highest floor.
+
+  Returns:
+    (checked mask over the selection, floor per window of the selection).
+  """
+  q, ok = tile.quant()
+  q_win = _window_chunks(tile.flat(q, axis, mask), w)[sel]
+  ok_win = np.all(_window_chunks(tile.flat(ok, axis, mask), w), axis=1)[sel]
+  qv = _v1fa_corr_db(
+      y_var, _v1fa_shifted_var(q_win), _v1fa_shifted_var(q_win - y_win)
+  )
+  return ok_win & (qv >= min_db), np.minimum(_V1FA_QUANT_SCALE * qv, cap_db)
+
+
+def _v1fa_window_corr(
+    tile: _V1FaTile,
+    axis: int,
+    mask: np.ndarray | None,
+    w: int,
+    sel: np.ndarray,
+    *,
+    rows: tuple[np.ndarray, np.ndarray],
+    floor_db: float,
+    quant_min_db: float,
+    acc: _V1FaAcc,
+) -> None:
+  """Correlation check of the selected windows along one axis.
+
+  Args:
+    tile: The tile.
+    axis: The axis of the windows.
+    mask: The finite row mask of the axis, or None.
+    w: Window length.
+    sel: Mask over the windows of `rows` that are checked.
+    rows: (reference, error) rows along the axis, shape (n, components).
+    floor_db: Correlation floor of a window.
+    quant_min_db: When the candidate format is wider in eps, windows whose
+      quantized-oracle correlation is below this are not checked.
+    acc: Collects the worst correlation. Updated in place.
+  """
+  y_win = _window_chunks(rows[0], w)[sel]
+  y_var = _v1fa_shifted_var(y_win)
+  c_win = _window_chunks(tile.flat(tile.cand, axis, mask), w)[sel]
+  corr = _v1fa_corr_db(
+      y_var,
+      _v1fa_shifted_var(c_win),
+      _v1fa_shifted_var(_window_chunks(rows[1], w)[sel]),
+  )
+  if not float(np.min(corr)) < floor_db:
+    return
+  if not tile.leaf.wider:
+    acc.add_corr(float(np.min(corr)), floor_db)
+    return
+  chk, floors = _v1fa_quant_floors(
+      tile,
+      axis,
+      mask,
+      w,
+      sel,
+      y_win=y_win,
+      y_var=y_var,
+      min_db=quant_min_db,
+      cap_db=floor_db,
+  )
+  if np.any(chk) and (worst := _v1fa_worst(corr[chk], floors[chk])):
+    acc.add_corr(*worst)
+
+
+def _v1fa_short_axis(
+    rows: tuple[np.ndarray, np.ndarray],
+    ex: np.ndarray,
+    *,
+    has_slack: bool,
+    ctx: _LeafContext,
+    leaf: _V1FaLeaf,
+    fl: _V1FaFloors,
+) -> tuple[float, float, float]:
+  """Block SQNRs of an axis that is one short block.
+
+  Args:
+    rows: (reference, error) rows along the axis, shape (n, components).
+    ex: Error rows after the slack, the same shape. Read only with has_slack.
+    has_slack: True when ex differs from |error| by rule.
+    ctx: The leaf context.
+    leaf: The per-leaf constants.
+    fl: The per-leaf floors.
+
+  Returns:
+    (raw block SQNR, block SQNR after the slack, quiet block SQNR). Each one
+    is inf when the axis has no error.
+  """
+  y, e = rows
+  bs, gmsq, n = ctx.block_size, ctx.gmsq, y.shape[0]
+  raw = eff = quiet = math.inf
+  if n > 0 and (err_t := float(np.sum(np.square(e)))) > 0.0:
+    sig_n = float(np.sum(np.square(y)))
+    sig_b = max(sig_n, n * fl.fmsq)
+    raw = _v1fa_db(max(sig_b, fl.sub_sig * (n / float(bs))), err_t)
+    ex_t = float(np.sum(np.square(ex))) if has_slack else err_t
+    if leaf.int_grid and int(
+        np.count_nonzero(np.max(np.abs(e), -1) > 0.0)
+    ) >= max(
+        _V1_SLACK_MIN_FLIPS,
+        (n + _V1_SLACK_FLIP_DIVISOR - 1) // _V1_SLACK_FLIP_DIVISOR,
+    ):
+      ex_t = max(ex_t, err_t)
+    eff = _v1fa_db(sig_b, ex_t)
+    if n * _V1FA_QUIET_FRACTION * gmsq < sig_n < n * fl.fmsq:
+      quiet = _v1fa_db(sig_n, ex_t)
+  return raw, eff, quiet
+
+
+def _v1fa_low_ac_corr(
+    tile: _V1FaTile,
+    axis: int,
+    mask: np.ndarray | None,
+    rows: tuple[np.ndarray, np.ndarray],
+    low: np.ndarray,
+    *,
+    ctx: _LeafContext,
+    acc: _V1FaAcc,
+) -> None:
+  """Correlation check of the low-AC blocks along one axis.
+
+  Args:
+    tile: The tile.
+    axis: The axis of the blocks.
+    mask: The finite row mask of the axis, or None.
+    rows: (reference, error) rows along the axis, shape (n, components).
+    low: Mask over the blocks that are resolved but below the AC threshold.
+    ctx: The leaf context.
+    acc: Collects the worst correlation. Updated in place.
+  """
+  bs = ctx.block_size
+  if bs < _V1FA_LOW_AC_MIN_BLOCK or not np.any(low):
+    return
+  low = low & (
+      _v1fa_nonzero(_window_chunks(rows[1], bs))
+      >= max(_V1FA_LOW_AC_MIN_NONZERO, (3 * bs) // 4)
+  )
+  if np.any(low):
+    _v1fa_window_corr(
+        tile,
+        axis,
+        mask,
+        bs,
+        low,
+        rows=rows,
+        floor_db=_V1FA_CORR_DB,
+        quant_min_db=_V1FA_QUANT_BLOCK_MIN_DB,
+        acc=acc,
+    )
+
+
+def _v1fa_windowed_axis(
+    tile: _V1FaTile,
+    axis: int,
+    mask: np.ndarray | None,
+    rows: tuple[np.ndarray, np.ndarray],
+    ex: np.ndarray,
+    *,
+    ctx: _LeafContext,
+    leaf: _V1FaLeaf,
+    fl: _V1FaFloors,
+    acc: _V1FaAcc,
+) -> tuple[float, float, float]:
+  """Block, AC and low-AC checks of an axis that is split into blocks.
+
+  Args:
+    tile: The tile.
+    axis: The axis of the blocks.
+    mask: The finite row mask of the axis, or None.
+    rows: (reference, error) rows along the axis, shape (n, components).
+    ex: Error rows after the slack, the same shape. Read only with
+      tile.has_slack.
+    ctx: The leaf context.
+    leaf: The per-leaf constants.
+    fl: The per-leaf floors.
+    acc: Collects the AC and correlation results. Updated in place.
+
+  Returns:
+    (raw block SQNR, block SQNR after the slack, quiet block SQNR).
+  """
+  y, e = rows
+  bs, gmsq = ctx.block_size, ctx.gmsq
+  b_sig, b_err, b_var, b_eac, res = _v1fa_win_stats(y, e, bs, leaf.dz32, gmsq)
+  ex_err = (
+      np.sum(np.square(_window_chunks(ex, bs)), (1, 2))
+      if tile.has_slack
+      else b_err
+  )
+  if leaf.int_grid:
+    many = _v1fa_nonzero(_window_chunks(e, bs)) >= max(
+        _V1_SLACK_MIN_FLIPS, bs // _V1_SLACK_FLIP_DIVISOR
+    )
+    ex_err = np.where(many, b_err, ex_err)
+  b_num = np.maximum(b_sig, bs * fl.fmsq)
+  r_num = np.maximum(b_num, fl.sub_sig) if fl.sub_sig > 0.0 else b_num
+  raw = _v1fa_min_db(r_num, b_err)
+  eff = _v1fa_min_db(b_num, ex_err)
+  is_quiet = (b_sig > _V1FA_QUIET_FRACTION * bs * gmsq) & (b_sig < bs * fl.fmsq)
+  quiet = _v1fa_min_db(b_sig, np.where(is_quiet, ex_err, 0.0))
+  b_base = np.maximum(b_sig, bs * gmsq)
+  ac_th, bc_th = fl.ng_f * b_base, fl.bc_f * b_base
+  if fl.lsb_ac > 0.0:
+    ac_th, bc_th = np.maximum(ac_th, fl.lsb_ac), np.maximum(bc_th, fl.lsb_ac)
+  res_ac = res & (b_var > ac_th)
+  ac_min = _v1fa_min_db(b_var, np.where(res_ac, b_eac, 0.0))
+  if math.isfinite(ac_min) or ac_min == -math.inf:
+    acc.add_ac(ac_min)
+  low = res & ~res_ac & (b_var > bc_th) & (b_eac >= _V1FA_LOW_AC_EAC * b_var)
+  _v1fa_low_ac_corr(tile, axis, mask, rows, low, ctx=ctx, acc=acc)
+  return raw, eff, quiet
+
+
+def _v1fa_macro_corr(
+    tile: _V1FaTile,
+    axis: int,
+    mask: np.ndarray | None,
+    rows: tuple[np.ndarray, np.ndarray],
+    *,
+    ctx: _LeafContext,
+    leaf: _V1FaLeaf,
+    fl: _V1FaFloors,
+    acc: _V1FaAcc,
+) -> None:
+  """Correlation check of the live macro windows along one axis.
+
+  Args:
+    tile: The tile.
+    axis: The axis of the windows.
+    mask: The finite row mask of the axis, or None.
+    rows: (reference, error) rows along the axis, shape (n, components).
+    ctx: The leaf context.
+    leaf: The per-leaf constants.
+    fl: The per-leaf floors.
+    acc: Collects the worst correlation. Updated in place.
+  """
+  if tile.n_elements < _V1_MACRO_WINDOW:
+    return
+  y, e = rows
+  mw, gmsq = _V1_MACRO_WINDOW, ctx.gmsq
+  m_sig, _, m_var, _, m_res = _v1fa_win_stats(y, e, mw, leaf.dz32, gmsq)
+  m_th = max(
+      min(_V1_TNF_FACTOR * fl.tnf, _V1_REL_EAC_LOW * ctx.rel_eac),
+      _V1FA_CENTERED_TNF * fl.tnf,
+  ) * np.maximum(m_sig, mw * gmsq)
+  live = m_res & (m_sig > mw * fl.dmsq) & (m_var > m_th)
+  if not np.any(live):
+    return
+  live = live & (
+      _v1fa_nonzero(_window_chunks(e, mw)) >= _V1FA_MACRO_MIN_NONZERO
+  )
+  if np.any(live):
+    _v1fa_window_corr(
+        tile,
+        axis,
+        mask,
+        mw,
+        live,
+        rows=rows,
+        floor_db=_V1_MACRO_CORR_DB,
+        quant_min_db=_V1FA_QUANT_MACRO_MIN_DB,
+        acc=acc,
+    )
+
+
+def _v1fa_axis(
+    tile: _V1FaTile,
+    axis: int,
+    ctx: _LeafContext,
+    leaf: _V1FaLeaf,
+    fl: _V1FaFloors,
+    acc: _V1FaAcc,
+) -> tuple[float, float, float]:
+  """Block, AC, low-AC and macro checks along one axis.
+
+  Args:
+    tile: The tile.
+    axis: The axis of the windows.
+    ctx: The leaf context.
+    leaf: The per-leaf constants.
+    fl: The per-leaf floors.
+    acc: Collects the AC and correlation results. Updated in place.
+
+  Returns:
+    (raw block SQNR, block SQNR after the slack, quiet block SQNR).
+  """
+  mask = tile.rows_mask(axis)
+  y = tile.flat(tile.ref, axis, mask)
+  e = tile.flat(tile.err, axis, mask)
+  ex = tile.flat(tile.slack, axis, mask) if tile.has_slack else e
+  if _v1_is_windowed(y.shape[0], ctx):
+    out = _v1fa_windowed_axis(
+        tile, axis, mask, (y, e), ex, ctx=ctx, leaf=leaf, fl=fl, acc=acc
+    )
+  else:
+    out = _v1fa_short_axis(
+        (y, e), ex, has_slack=tile.has_slack, ctx=ctx, leaf=leaf, fl=fl
+    )
+  _v1fa_macro_corr(tile, axis, mask, (y, e), ctx=ctx, leaf=leaf, fl=fl, acc=acc)
+  return out
+
+
+def _v1fa_slices(
+    tile: _V1FaTile,
+    axis: int,
+    ctx: _LeafContext,
+    leaf: _V1FaLeaf,
+    fl: _V1FaFloors,
+    acc: _V1FaAcc,
+) -> None:
+  """Loud slices get an AC SNR, quiet live slices a correlation SNR.
+
+  A slice is the part of the tile at one index of `axis`.
+
+  Args:
+    tile: The tile.
+    axis: The axis of the slices.
+    ctx: The leaf context.
+    leaf: The per-leaf constants.
+    fl: The per-leaf floors.
+    acc: Collects the AC and correlation results. Updated in place.
+  """
+  length = tile.ref.shape[axis]
+  selem = tile.n_elements // length
+  if selem < _V1FA_SLICE_MIN_ELEMENTS:
+    return
+  gmsq, rel = ctx.gmsq, ctx.rel_eac
+  dims = tuple(a for a in range(tile.ref.ndim) if a != axis)
+  s_sig = np.sum(np.square(tile.ref), axis=dims)
+  s_err = np.sum(np.square(tile.err), axis=dims)
+  q_fl = max(_V1_SLICE_REL, math.sqrt(_V1_SLICE_MIN_SAMPLES / selem)) * rel
+  live_fl = max(max(leaf.dz16, q_fl, _V1_SLICE_ABS) * gmsq, fl.min_ulp_sq)
+  live = (s_err > 0.0) & (s_sig > selem * live_fl)
+  loud = live & (s_sig > selem * _V1_TNF_FACTOR * max(fl.tnf, rel) * gmsq)
+  s_ac = _v1fa_min_db(s_sig, np.where(loud, s_err, 0.0))
+  if math.isfinite(s_ac) or s_ac == -math.inf:
+    acc.add_ac(s_ac)
+  if np.any(quiet := live & ~loud):
+    s_cand = np.sum(np.square(tile.cand), axis=dims)
+    corr = _v1fa_corr_db(s_sig[quiet], s_cand[quiet], s_err[quiet])
+    acc.add_corr(float(np.min(corr)), _V1FA_CORR_DB)
+
+
+def _v1fa_mix(t: np.ndarray) -> np.ndarray:
+  """2D mixed second difference over axes 1 and 2."""
+  return (t[:, 1:, 1:] - t[:, 1:, :-1]) - (t[:, :-1, 1:] - t[:, :-1, :-1])
+
+
+def _v1fa_plaquette_sum(t: np.ndarray, sel: np.ndarray | None) -> float:
+  """Quarter of the squared 2D second differences of t, over sel or all."""
+  vals = np.square(_v1fa_mix(t))
+  if sel is not None:
+    vals = np.where(sel[..., None], vals, 0.0)
+  return 0.25 * float(np.sum(vals))
+
+
+def _v1fa_plaquette(
+    tile: _V1FaTile,
+    axes: Sequence[int],
+    ctx: _LeafContext,
+    leaf: _V1FaLeaf,
+    fl: _V1FaFloors,
+    acc: _V1FaAcc,
+) -> None:
+  """2D second differences over the two minor axes: AC or correlation.
+
+  Args:
+    tile: The tile.
+    axes: The axes of the tile with more than one element. The last two are
+      used.
+    ctx: The leaf context.
+    leaf: The per-leaf constants.
+    fl: The per-leaf floors.
+    acc: Collects the AC and correlation results. Updated in place.
+  """
+  ndim, c_dim = tile.ref.ndim - 1, tile.ref.shape[-1]
+  ax0, ax1 = axes[-2], axes[-1]
+  h, w = tile.ref.shape[ax0], tile.ref.shape[ax1]
+  perm = [a for a in range(ndim) if a not in (ax0, ax1)] + [ax0, ax1]
+
+  def to2(t: np.ndarray) -> np.ndarray:
+    if t.ndim == ndim:
+      return np.transpose(t, perm).reshape(-1, h, w)
+    return np.transpose(t, perm + [ndim]).reshape(-1, h, w, c_dim)
+
+  def quads(ok: np.ndarray) -> np.ndarray:
+    ok2 = to2(ok)
+    return ok2[:, :-1, :-1] & ok2[:, 1:, :-1] & ok2[:, :-1, 1:] & ok2[:, 1:, 1:]
+
+  y2, e2 = to2(tile.ref), to2(tile.err)
+  quad = None if tile.finite is None else quads(tile.finite)
+  if quad is not None and not np.any(quad):
+    return
+  p_var = _v1fa_plaquette_sum(y2, quad)
+  p_err = _v1fa_plaquette_sum(e2, quad)
+  ys = np.sum(np.square(y2), -1)
+  q_ys = ys[:, :-1, :-1] + ys[:, 1:, :-1] + ys[:, :-1, 1:] + ys[:, 1:, 1:]
+  y00 = y2[:, :-1, :-1]
+  d01 = np.square(y00 - y2[:, 1:, :-1]) + np.square(y00 - y2[:, :-1, 1:])
+  if quad is None:
+    p_sig = 0.25 * float(np.sum(q_ys))
+    p_dev = 0.5 * float(np.sum(d01))
+  else:
+    p_sig = 0.25 * float(np.sum(np.where(quad, q_ys, 0.0)))
+    p_dev = 0.5 * float(np.sum(np.where(quad[..., None], d01, 0.0)))
+  rel = ctx.rel_eac
+  if not (
+      p_err > 0.0 and p_var > max(leaf.dz16 * p_sig, _V1_RESOLVE_REL * p_dev)
+  ):
+    return
+  if p_var > _V1_TNF_FACTOR * max(fl.tnf, rel) * p_sig:
+    acc.add_ac(_v1fa_db(p_var, p_err))
+  elif p_var > _V1_REL_EAC_LOW * rel * p_sig and p_dev > (
+      _V1_PLAQ_DIFF_RATIO * p_var
+  ):
+    p_corr = _v1fa_corr_scalar_db(
+        p_var, _v1fa_plaquette_sum(to2(tile.cand), quad), p_err
+    )
+    floor = _V1FA_CORR_DB
+    if p_corr < _V1FA_CORR_DB and leaf.wider:
+      q, ok = tile.quant()
+      q_quad = quads(ok)
+      floor = 0.0
+      if np.any(q_quad):
+        q2 = to2(q)
+        q_corr = _v1fa_corr_scalar_db(
+            _v1fa_plaquette_sum(y2, q_quad),
+            _v1fa_plaquette_sum(q2, q_quad),
+            _v1fa_plaquette_sum(q2 - y2, q_quad),
+        )
+        floor = _v1fa_quant_whole_floor(q_corr)
+    if floor > 0.0:
+      acc.add_corr(p_corr, floor)
+
+
+def _v1fa_quant_whole_floor(q_db: float) -> float:
+  """Floor of a whole-tile or whole-leaf correlation from its quantized one."""
+  if q_db < _V1FA_QUANT_WHOLE_MIN_DB:
+    return 0.0
+  return min(_V1FA_CORR_DB, _V1FA_QUANT_WHOLE_SCALE * q_db)
+
+
+def _v1fa_complex_parts(
+    tile: _V1FaTile,
+    ctx: _LeafContext,
+    leaf: _V1FaLeaf,
+    fl: _V1FaFloors,
+    acc: _V1FaAcc,
+) -> None:
+  """Real and imaginary parts one by one: AC when loud, else correlation.
+
+  Args:
+    tile: A complex tile, components (real, imaginary).
+    ctx: The leaf context.
+    leaf: The per-leaf constants.
+    fl: The per-leaf floors.
+    acc: Collects the AC and correlation results. Updated in place.
+  """
+  sig_el = float(np.sum(np.square(tile.ref)))
+  rel = ctx.rel_eac
+  part_fl = max(
+      max(leaf.dz16, _V1_COMPLEX_REL * rel, _V1_COMPLEX_ABS) * sig_el,
+      tile.n_elements * fl.min_ulp_sq,
+  )
+  dims = tuple(range(tile.ref.ndim - 1))
+  p_sig = np.sum(np.square(tile.ref), axis=dims)
+  p_cand = np.sum(np.square(tile.cand), axis=dims)
+  p_err = np.sum(np.square(tile.err), axis=dims)
+  for part in (0, 1):
+    s, c, e = float(p_sig[part]), float(p_cand[part]), float(p_err[part])
+    if e > 0.0 and s > part_fl:
+      if s > _V1_TNF_FACTOR * max(fl.tnf, rel) * sig_el:
+        acc.add_ac(_v1fa_db(s, e))
+      else:
+        acc.add_corr(_v1fa_corr_scalar_db(s, c, e), _V1FA_CORR_DB)
+
+
+def _v1fa_tile(
+    r_arr: np.ndarray,
+    c_arr: np.ndarray,
+    ctx: _LeafContext,
+    leaf: _V1FaLeaf,
+    fl: _V1FaFloors,
+    acc: _V1FaAcc,
+    only_axes: tuple[int, ...] | None,
+) -> tuple[float, float, float, float]:
+  """All spatial checks of one tile.
+
+  Args:
+    r_arr: Reference tile.
+    c_arr: Candidate tile.
+    ctx: The leaf context.
+    leaf: The per-leaf constants.
+    fl: The per-leaf floors.
+    acc: Collects the AC and correlation results.
+    only_axes: None for a primary tile. For a fiber tile, the axes that the
+      primary tiles split below one block. A fiber tile runs only the block, AC,
+      low-AC and macro checks on those axes.
+
+  Returns:
+    (raw block SQNR, block SQNR after the slack, quiet block SQNR, peak).
+  """
+  tile, peak = _v1fa_prepare(r_arr, c_arr, ctx, leaf, only_axes is None)
+  inf = math.inf
+  if tile is None:
+    return inf, inf, inf, peak
+  shape_el = tile.ref.shape[:-1]
+  axes = [
+      k
+      for k in (range(len(shape_el)) if only_axes is None else only_axes)
+      if shape_el[k] > 1
+  ]
+  if axes or only_axes is not None:
+    raw = eff = inf
+  else:
+    raw = eff = ctx.sqnr_db
+    if tile.has_slack:
+      # A quiet shard of a multi-shard leaf gets the block signal floor, and
+      # the slack never makes the check stricter than the leaf SQNR.
+      sig_n = max(float(np.sum(np.square(tile.ref))), tile.n_elements * fl.fmsq)
+      eff = max(raw, _v1fa_db(sig_n, float(np.sum(np.square(tile.slack)))))
+  quiet = inf
+  for k in axes:
+    a_raw, a_eff, a_quiet = _v1fa_axis(tile, k, ctx, leaf, fl, acc)
+    raw, eff, quiet = min(raw, a_raw), min(eff, a_eff), min(quiet, a_quiet)
+    if only_axes is None and len(axes) >= 2:
+      _v1fa_slices(tile, k, ctx, leaf, fl, acc)
+  if only_axes is None:
+    if len(axes) >= 2:
+      _v1fa_plaquette(tile, axes, ctx, leaf, fl, acc)
+    if ctx.is_complex:
+      _v1fa_complex_parts(tile, ctx, leaf, fl, acc)
+  return raw, eff, quiet, peak
+
+
+def _v1fa_steps(
+    shape: Sequence[int],
+    order: Sequence[int],
+    *,
+    block: int,
+    tile_elements: int,
+) -> list[int]:
+  """Shrinks the axis steps in `order` until a tile fits tile_elements."""
+  steps = list(shape)
+  for k in order:
+    cur = math.prod(steps)
+    if cur <= tile_elements:
+      break
+    q = max(1, tile_elements // max(cur // max(steps[k], 1), 1))
+    if q < steps[k]:
+      steps[k] = max(block, (q // block) * block) if q >= block else q
+  return steps
+
+
+def _v1fa_slice_plan(
+    shape: Sequence[int],
+    steps: Sequence[int],
+    *,
+    block: int,
+    overlap: Set[int],
+) -> list[tuple[slice, ...]]:
+  """Tiles of `steps`. Axes in `overlap` reach one element back."""
+  per_axis = []
+  for k, (dim, step) in enumerate(zip(shape, steps)):
+    if step >= dim:
+      per_axis.append((slice(None),))
+      continue
+    out = []
+    for i0 in range(0, dim, step):
+      i1 = min(i0 + step, dim)
+      if i1 - i0 < block <= dim and step >= block:
+        out.append(slice(dim - block, i1))
+      else:
+        out.append(slice(max(0, i0 - 1) if k in overlap else i0, i1))
+    per_axis.append(tuple(out))
+  return list(itertools.product(*per_axis))
+
+
+def _v1fa_tile_runs(
+    shape: Sequence[int], block: int, tile_elements: int
+) -> list[tuple[tuple[int, ...] | None, list[tuple[slice, ...]]]]:
+  """Primary tiles, then fiber tiles for axes split below one block.
+
+  The primary plan is the `_tile_slices` plan for tile_elements. An axis of
+  more than one element whose primary step is below min(length, block) is
+  missed. One fiber run shrinks the other axes first (minor axis last) and
+  checks the missed axes that it widens. An axis that run does not widen to
+  min(length, block, tile_elements) gets a run of its own.
+
+  Args:
+    shape: Shard shape.
+    block: Block size.
+    tile_elements: Elements per tile.
+
+  Returns:
+    (only_axes, tiles) runs. only_axes is None for the primary run.
+  """
+  if math.prod(shape) <= tile_elements:
+    return [(None, [()])]
+  ndim = len(shape)
+  tail = sorted(
+      range(max(0, ndim - 2), ndim), key=lambda k: shape[k], reverse=True
+  )
+  steps = _v1fa_steps(
+      shape,
+      list(range(max(0, ndim - 2))) + tail,
+      block=block,
+      tile_elements=tile_elements,
+  )
+  overlap = set([i for i, s in enumerate(steps) if s > 1][-2:])
+  if len(overlap) < 2 and (
+      split := [i for i, (s, d) in enumerate(zip(steps, shape)) if s < d]
+  ):
+    overlap.add(split[-1])
+  runs: list[tuple[tuple[int, ...] | None, list[tuple[slice, ...]]]] = [
+      (None, _v1fa_slice_plan(shape, steps, block=block, overlap=overlap))
+  ]
+  missed = [
+      k
+      for k, (dim, step) in enumerate(zip(shape, steps))
+      if dim > 1 and step < min(dim, block)
+  ]
+  if not missed:
+    return runs
+  others = [k for k in range(ndim - 1, -1, -1) if k not in missed]
+  e_steps = _v1fa_steps(
+      shape, others + missed[::-1], block=block, tile_elements=tile_elements
+  )
+  if widened := tuple(k for k in missed if e_steps[k] > steps[k]):
+    runs.append(
+        (widened, _v1fa_slice_plan(shape, e_steps, block=block, overlap=set()))
+    )
+  for k in missed:
+    if e_steps[k] >= min(shape[k], block, tile_elements) or tile_elements < 2:
+      continue
+    order = [a for a in range(ndim - 1, -1, -1) if a != k] + [k]
+    one = _v1fa_steps(shape, order, block=block, tile_elements=tile_elements)
+    if one[k] > max(steps[k], e_steps[k]):
+      runs.append(
+          ((k,), _v1fa_slice_plan(shape, one, block=block, overlap=set()))
+      )
+  return runs
+
+
+def _v1fa_quant_centered_db(ctx: _LeafContext, leaf: _V1FaLeaf) -> float:
+  """Centered correlation SNR of the reference cast to the candidate dtype.
+
+  Args:
+    ctx: The leaf context.
+    leaf: The per-leaf constants.
+
+  Returns:
+    The SNR in dB, or 0.0 when one finite element or less remains after the
+    cast.
+  """
+  n = 0
+  base = mean = m2 = np.zeros(0)
+  for s_i, d_sl in ctx.disjoint_tiles:
+    r = np.asarray(ctx.read(ctx.pairs[s_i][0], d_sl))
+    with np.errstate(all="ignore"):
+      rc, qc = as_real(r), as_real(r.astype(leaf.cand_dtype))
+    fel = np.all(np.isfinite(rc) & np.isfinite(qc), -1)
+    if not np.any(fel):
+      continue
+    ye = np.ldexp(rc[fel], -ctx.shift)
+    qe = np.ldexp(qc[fel], -ctx.shift)
+    st3 = np.stack([ye, qe, qe - ye], axis=0)
+    nt, at = ye.shape[0], np.min(st3, axis=1)
+    dv = st3 - at[:, None, :]
+    mut = np.mean(dv, axis=1)
+    m2t = np.sum(np.square(dv - mut[:, None, :]), axis=1)
+    if n == 0:
+      n, base, mean, m2 = nt, at, mut, m2t
+    else:
+      nn, dl = n + nt, (at - base) + (mut - mean)
+      mean = mean + dl * (nt / nn)
+      m2 = m2 + m2t + np.square(dl) * (n * nt / nn)
+      n = nn
+  if n <= 1:
+    return 0.0
+  vals = np.sum(m2, axis=-1)
+  return _v1fa_corr_scalar_db(float(vals[0]), float(vals[1]), float(vals[2]))
+
+
+def _v1fa_centered(
+    ctx: _LeafContext, leaf: _V1FaLeaf, loc: str
+) -> tuple[float | None, list[str]]:
+  """Centered SNR and its check. Returns (centered_snr_db, reasons)."""
+  n_el, gmsq, rel = ctx.n_elements, ctx.gmsq, ctx.rel_eac
+  var_r = ctx.centered_sig
+  if n_el <= 1 or not var_r > 0.0:
+    return None, []
+  target = leaf.target_db
+  g_cdb = _v1fa_db(var_r, ctx.centered_err)
+  gv, tnf = var_r / float(n_el), 10.0 ** (-target / 10.0)
+  reasons: list[str] = []
+  if not (
+      gv > max(leaf.dz16, _V1FA_CENTERED_TNF * tnf) * gmsq
+      and (gv > tnf * gmsq or gv > _V1_REL_EAC_LOW * rel * gmsq)
+  ):
+    return g_cdb, reasons
+  hd = target - _v1fa_db(gmsq, gv) if gmsq > gv else target
+  if hd >= leaf.ac_floor_db or (hd > 0.0 and g_cdb < hd):
+    if g_cdb < hd:
+      reasons.append(f"{loc}: centered_snr_db {_fmt2(g_cdb)} < {_fmt2(hd)}")
+  if hd < leaf.ac_floor_db:
+    p_db = _v1fa_corr_scalar_db(var_r, ctx.centered_cand, ctx.centered_err)
+    floor = _V1FA_CORR_DB
+    if p_db < _V1FA_CORR_DB and leaf.wider:
+      floor = _v1fa_quant_whole_floor(_v1fa_quant_centered_db(ctx, leaf))
+    if floor > 0.0 and p_db < floor:
+      reasons.append(
+          f"{loc}: centered_corr_snr_db {_fmt2(p_db)} < {_fmt2(floor)}"
+      )
+  return g_cdb, reasons
+
+
+def _v1fa_input_delta(
+    ctx: _LeafContext, leaf: _V1FaLeaf, loc: str
+) -> tuple[float | None, list[str]]:
+  """Input-delta check. Returns (min_delta_sqnr_db, reasons)."""
+  read, pairs = ctx.read, ctx.pairs
+  target, ac_fl = leaf.target_db, leaf.ac_floor_db
+  d_dz = max(
+      leaf.dz16,
+      _V1FA_DELTA_EPS_SQ * leaf.c_eps * leaf.c_eps if leaf.wider else 0.0,
+  )
+  max_in = math.inf if d_dz <= 0.0 else -_V1FA_DB_PER_BIT * math.log2(d_dz)
+  min_ddb: float | None = None
+  bad: tuple[float, float, float] | None = None
+  need_csig = leaf.ulp or leaf.int_grid
+  for view in ctx.input_views:
+    psi = _input_view_shift(ctx, view)
+    if psi is None:
+      continue
+    rsig = dsig = csig = derr = 0.0
+    for s_i, d_sl in ctx.disjoint_tiles:
+      rc = as_real(read(pairs[s_i][0], d_sl))
+      if not np.any(m := np.isfinite(rc)):
+        continue
+      vc = as_real(read(view[s_i], d_sl))
+      cc = as_real(read(pairs[s_i][1], d_sl))
+      t_rsig, t_dsig, t_derr = sqnr_stats.v1_delta_tile(rc, m, vc, cc, psi)
+      rsig += t_rsig
+      dsig += t_dsig
+      derr += t_derr
+      if need_csig:
+        csig += float(
+            np.sum(np.square(np.ldexp(cc[m], -psi) - np.ldexp(vc[m], -psi)))
+        )
+    in_db = math.inf if dsig == 0.0 else _v1fa_db(rsig, dsig)
+    if dsig == 0.0:
+      d_db = math.inf if derr == 0.0 else -math.inf
+    else:
+      d_db = _v1fa_db(dsig, derr)
+    if not _V1_DELTA_P_FL_DB <= in_db < max_in:
+      continue
+    min_ddb = d_db if min_ddb is None else min(min_ddb, d_db)
+    req = target - in_db
+    if need_csig and req < ac_fl:
+      if req > 0.0 and d_db < req:
+        if bad is None or (d_db - req) < bad[0]:
+          bad = (d_db - req, d_db, req)
+      elif dsig > _V1FA_DELTA_CORR_RATIO * derr:
+        d_corr = _v1fa_corr_scalar_db(dsig, csig, derr)
+        if d_corr < _V1FA_CORR_DB and (
+            bad is None or (d_corr - _V1FA_CORR_DB) < bad[0]
+        ):
+          bad = (d_corr - _V1FA_CORR_DB, d_corr, _V1FA_CORR_DB)
+    else:
+      v_fl = min(
+          _V1_DELTA_MAX_DB,
+          max(ac_fl, req),
+          max(min(_V1_DELTA_LIMIT_DB, ac_fl), max_in - in_db),
+      )
+      if d_db < v_fl and (bad is None or (d_db - v_fl) < bad[0]):
+        bad = (d_db - v_fl, d_db, v_fl)
+  reasons = []
+  if bad is not None:
+    reasons.append(
+        f"{loc}: min_delta_sqnr_db {_fmt2(bad[1])} < {_fmt2(bad[2])}"
+    )
+  return min_ddb, reasons
+
+
+def _six_gate_v1_fa_checks(
+    ctx: _LeafContext, config: SqnrConfig, loc: str
+) -> _CheckOutcome:
+  """The six checks with format-aware floors (config.format_aware_checks).
+
+  The rules that differ from the fixed six_gate_v1 checks:
+    - Resolve deadzones (dz16, dz32) are (1e-4, 2e-4), (4, 16) or (16, 32)
+      eps_r**2 for a 1-byte, 2-byte or wider real component of r.
+    - The AC floor is 6 dB for T >= 15 dB, else max(1.5, min(6, 0.4 T)) dB.
+    - Blocks use a 0.5 gmsq signal floor. A quiet block (0.01 to 0.5 gmsq per
+      element) must reach min(block floor, 6 dB) after the slack. The block
+      metric is min(raw, quiet).
+    - Window AC and correlation thresholds follow eps_c (see
+      `_v1fa_floors`). A resolved block between the two thresholds, with
+      AC error >= 0.85 x AC variance, gets a 0.5 dB correlation check.
+    - Macro windows need 16 nonzero errors and 1e-3 T_noise of variance.
+    - With eps_c > eps_r, every correlation floor is capped by the
+      correlation that the reference cast to c reaches (quantized oracle).
+    - Slices need 32 elements each and use dz16 and the candidate ULP floor.
+      Plaquettes between the loud and quiet bands get a correlation check.
+    - The centered floor is T - 10 log10(gmsq / var) at or above the AC
+      floor. Below it, the centered correlation must reach 0.5 dB.
+    - The input-delta floor uses max(dz16, 0.25 eps_c**2) as the format
+      limit, and the AC floor in place of 6 dB. With slack and T - in_db below
+      the AC floor, the update must reach T - in_db and correlate.
+    - An error of at most 0.75 eps_c at a zero reference element is slack
+      when c is wider with at most 10 mantissa bits and the RMS is below
+      4 eps_c. The peak check uses the error after the slack.
+    - Spatial tiles hold 2**18 elements, with fiber tiles for axes that the
+    tiles split below one block.
+
+  Args:
+    ctx: The leaf context.
+    config: The policy.
+    loc: Leaf name for messages.
+
+  Returns:
+    The metrics and the failed checks, as `_six_gate_v1_checks` returns them.
+  """
+  leaf = _v1fa_leaf(ctx, config)
+  fl = _v1fa_floors(ctx, leaf)
+  acc = _V1FaAcc(leaf.ac_floor_db)
+  raw = eff = quiet = math.inf
+  peak = 0.0
+  for ref, cand in ctx.pairs:
+    shape = _shape_dtype(ref, ctx.read)[0]
+    for only_axes, tiles in _v1fa_tile_runs(
+        shape, ctx.block_size, _V1FA_TILE_ELEMENTS
+    ):
+      for sl in tiles:
+        t_raw, t_eff, t_quiet, t_peak = _v1fa_tile(
+            ctx.read(ref, sl),
+            ctx.read(cand, sl),
+            ctx,
+            leaf,
+            fl,
+            acc,
+            only_axes,
+        )
+        raw, eff = min(raw, t_raw), min(eff, t_eff)
+        quiet, peak = min(quiet, t_quiet), max(peak, t_peak)
+  g_cdb, reasons = _v1fa_centered(ctx, leaf, loc)
+  blk_fl = leaf.block_floor_db
+  if eff < blk_fl:
+    reasons.append(f"{loc}: min_block_sqnr_db {_fmt2(eff)} < {_fmt2(blk_fl)}")
+  elif leaf.ulp and raw < (
+      raw_fl := min(blk_fl, leaf.ulp1_db - _V1_SLACK_ULP_TOL_DB)
+  ):
+    reasons.append(f"{loc}: min_block_sqnr_db {_fmt2(raw)} < {_fmt2(raw_fl)}")
+  elif quiet < (quiet_fl := min(blk_fl, _V1FA_QUIET_DB)):
+    reasons.append(
+        f"{loc}: min_block_sqnr_db {_fmt2(quiet)} < {_fmt2(quiet_fl)}"
+    )
+  if not acc.ac_ok:
+    reasons.append(
+        f"{loc}: min_ac_snr_db {_fmt2(0.0 if acc.ac_db is None else acc.ac_db)}"
+        f" < {_fmt2(leaf.ac_floor_db)}"
+    )
+  if acc.corr is not None:
+    reasons.append(
+        f"{loc}: macro_corr_snr_db {_fmt2(acc.corr[0])} < {_fmt2(acc.corr[1])}"
+    )
+  min_ddb, d_reasons = _v1fa_input_delta(ctx, leaf, loc)
+  reasons.extend(d_reasons)
+  if peak > _V1_PEAK_MAX:
+    reasons.append(
+        f"{loc}: peak_error_rms_ratio {_fmt2(peak)} > {_fmt2(_V1_PEAK_MAX)}"
+    )
+  return _CheckOutcome(
+      metrics=dict(
+          centered_snr_db=g_cdb,
+          min_block_sqnr_db=min(raw, quiet),
+          min_ac_snr_db=acc.ac_db,
+          min_delta_sqnr_db=min_ddb,
+          peak_error_rms_ratio=peak,
       ),
       reasons=tuple(reasons),
   )

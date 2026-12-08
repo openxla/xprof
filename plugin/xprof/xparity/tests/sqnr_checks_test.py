@@ -48,14 +48,14 @@ def _mxfp4_round(x: np.ndarray) -> np.ndarray:
 
 
 def _per_channel_outlier_operands(
-    seed: int, outlier_scale: float = 50.0
+    seed: int, outlier_scale: float = 50.0, rows: int = 256
 ) -> tuple[np.ndarray, np.ndarray]:
-  """Returns x (256, 1024) and w (1024, 512) with 2% outlier columns."""
+  """Returns x (rows, 1024) and w (1024, 512) with 2% outlier columns."""
   x, w = (
       numerical_generator.generate_per_channel_outlier_tensor(
           shape, "float32", outlier_scale=outlier_scale, seed=s
       )
-      for shape, s in (((256, 1024), seed), ((1024, 512), seed + 1))
+      for shape, s in (((rows, 1024), seed), ((1024, 512), seed + 1))
   )
   return np.asarray(x, np.float32), np.asarray(w, np.float32)
 
@@ -761,6 +761,28 @@ class HonestTest(parameterized.TestCase):
       report = _audit(None, None, precision, shards=shards)
       self.assertTrue(report.passed, (seed, report.failed_reasons))
 
+  @parameterized.product(
+      (
+          dict(
+              kernel="float8_e4m3fn_x_float8_e4m3fn", floor=_E4M3_X_E4M3_FLOOR
+          ),
+          dict(kernel="bfloat16_x_float8_e5m2", floor=_BF16_X_E5M2_FLOOR),
+      ),
+      seed=_SEEDS,
+  )
+  def test_fp8_matmul_with_a_bf16_output_and_an_output_only_spec_passes(
+      self, kernel, floor, seed
+  ):
+    # The spec has only the bf16 output, as from `numerical_validator`, and
+    # the caller sets the floor of the fp8 inputs. The expected SQNR of the
+    # spec leaves out the input rounding, so the column check must not cap C
+    # at the prior of the bf16 output.
+    x, w = _per_channel_outlier_operands(seed)
+    ref, cand = _narrow_matmul(kernel, x, w)
+    cand = cand.astype(_BF16).astype(np.float32)
+    report = _audit(ref, cand, _BF16_OUT, min_sqnr_db=floor)
+    self.assertTrue(report.passed, report.failed_reasons)
+
 
 class CheatTest(parameterized.TestCase):
   """Each cheat passes the global SQNR floor. The named check must catch it."""
@@ -1218,13 +1240,233 @@ class CheatTest(parameterized.TestCase):
       report = _audit(ref, cand, precision)
       self.assertFalse(report.passed, seed)
       if column == "big":
-        # A big column holds most of the leaf energy, and the energy term of
-        # the fit sets C from the largest columns. So C takes in a gain error
-        # there, and only the global SQNR floor bounds it: with a 1.02 gain,
-        # seed 2 fails only sqnr_db (46.2 dB against the 46.6 dB floor).
+        # A big column holds most of the leaf energy. A gain error there is
+        # below the block and spike bounds at each element, and the column
+        # check must catch it.
         self.assertNotEmpty(_checks(report), seed)
+        if cheat == "times_1_02":
+          self.assertIn("max_column_noise_ratio_db", _checks(report), seed)
       else:
         self.assertNotEmpty(_checks(report) - {"sqnr_db"}, seed)
+
+  @parameterized.product(gain=(1.01, 1.03), seed=_SEEDS)
+  def test_small_gain_on_the_big_column_is_caught_by_column_noise(
+      self, gain, seed
+  ):
+    x, w = _per_channel_outlier_operands(seed)
+    ref = (x.astype(np.float64) @ w.astype(np.float64)).astype(np.float32)
+    cand, precision = _outlier_matmul("bfloat16_x_bfloat16", x, w)
+    cand[:, int(np.argmax(np.max(np.abs(w), axis=0)))] *= gain
+    report = _audit(ref, cand, precision)
+    self.assertIn("max_column_noise_ratio_db", _checks(report))
+
+  def test_single_spike_inside_the_spike_safety_is_caught_by_isolation(self):
+    # A bf16 x bf16 matmul of normal operands, with 15 times the error RMS of
+    # the leaf added to one element. At 10 times, the leaf passes on seeds 0 to
+    # 5, with p from 0.002 to 0.015. The spike bound has a safety factor for
+    # heavy-tailed honest error. No other element is near the spike, so the
+    # isolated-spike test catches it when it is inside that factor.
+    isolated = 0
+    for seed in _SEEDS:
+      rng = np.random.default_rng(seed)
+      x = rng.standard_normal((512, 256)).astype(np.float32)
+      w = rng.standard_normal((256, 512)).astype(np.float32)
+      ref = (x.astype(np.float64) @ w.astype(np.float64)).astype(np.float32)
+      cand, precision = _outlier_matmul("bfloat16_x_bfloat16", x, w)
+      err = cand.astype(np.float64) - ref
+      i, j = rng.integers(0, 512, 2)
+      sign = 1.0 if err[i, j] >= 0.0 else -1.0
+      cand[i, j] += np.float32(15.0 * np.sqrt(np.mean(np.square(err))) * sign)
+      report = _audit(ref, cand, precision)
+      # On some seeds the spike is above the spike bound. On the others, the
+      # isolated-spike test must catch it.
+      self.assertFalse(report.passed, seed)
+      checks = _checks(report)
+      if "max_error_ulp" not in checks:
+        self.assertIn("isolated_error_p", checks, seed)
+      isolated += "isolated_error_p" in checks
+    self.assertGreater(isolated, 0)
+
+  def test_isolated_score_below_the_normal_bound_is_not_tested(self):
+    # The isolated-spike test runs only above z(alpha / 2N). Below it, a
+    # largest score that stands apart is honest: it has the chance of a normal
+    # tail.
+    top = (5.0, 2.0) + tuple(1.9 - 0.01 * i for i in range(14))
+    self.assertLess(sqnr._dc_isolation_p(top), sqnr._DC_ISOLATION_P)
+    spikes = sqnr._DcSpikeResult(
+        worst=(5.0, 1.0), top=tuple((t, t) for t in top)
+    )
+    _, reasons = sqnr._dc_spatial_report(
+        sqnr._DcBlockResult(),
+        spikes,
+        sqnr._DcCorrResult(),
+        10.0,
+        "out",
+        z_spk=5.5,
+        column=None,
+    )
+    self.assertEmpty(reasons)
+
+  def test_equal_and_zero_scores_give_no_isolation(self):
+    # Errors on a grid of steps give equal scores, and elements without a
+    # score give zeros. Neither shows a tail shape, so neither gives p = 0.
+    self.assertEqual(sqnr._dc_isolation_p((7.0,) + (3.5,) * 15), 1.0)
+    self.assertEqual(sqnr._dc_isolation_p((6.0, 1.0) + (0.0,) * 14), 1.0)
+    t = np.array([0.0, 0.0, 3.0, 3.0, 2.0, 1.0, 3.0])
+    top = sqnr._dc_top_scores(t, t)
+    self.assertEqual(top, ((3.0, 3.0), (2.0, 2.0), (1.0, 1.0)))
+
+  def test_many_tied_top_scores_keep_the_distinct_values_below(self):
+    # More ties than the partition reads must not hide the smaller distinct
+    # scores from the isolated-spike test.
+    t = np.concatenate([[9.0], np.full(100, 4.0), np.arange(1.0, 3.0, 0.1)])
+    t = np.random.default_rng(0).permutation(t)
+    top = sqnr._dc_top_scores(t, t)
+    self.assertLen(top, sqnr._DC_ISOLATION_K)
+    want = sorted(set(t), reverse=True)[:16]
+    self.assertEqual(top, tuple((x, x) for x in want))
+
+  def test_scores_of_one_grid_step_count_once(self):
+    # Errors of 1 ulp with slightly different sigma give slightly different
+    # scores. They are one grid step, so the largest one stands for all.
+    rng = np.random.default_rng(0)
+    t = np.concatenate([[6.9], 3.46 - 1e-3 * rng.random(200)])
+    ulp = np.concatenate([[2.0], np.ones(200)])
+    top = sqnr._dc_top_scores(t, ulp)
+    self.assertEqual(top, ((6.9, 2.0), (float(np.max(t[1:])), 1.0)))
+    a = sqnr._DcSpikeResult(top=((6.9, 2.0), (3.4, 1.0)))
+    b = sqnr._DcSpikeResult(top=((3.45, 1.0), (1.0, 0.5)))
+    merged = sqnr._dc_merge_spikes(a, b)
+    self.assertEqual(merged.top, ((6.9, 2.0), (3.45, 1.0), (1.0, 0.5)))
+
+  @parameterized.parameters(
+      ((64, 256), 1.0, 120),
+      ((64, 256), 0.5, 51),
+      ((1024, 128), 2.0, 1),
+      ((256, 512), 0.5, 121),
+  )
+  def test_one_two_ulp_error_on_a_one_ulp_grid_is_not_isolated(
+      self, shape, noise, seed
+  ):
+    # Both outputs are on the bf16 grid, and an absolute noise moves small
+    # values by 1 ulp, so the fit needs B > 0 and sigma is not proportional to
+    # u. One honest 1-ulp error moved to 2 ulp must not fail the
+    # isolated-spike test. Before the ulp ties counted once, these seeds
+    # failed with p from 1e-34 to 3e-4.
+    rng = np.random.default_rng(seed)
+    exact = rng.standard_normal(shape) * np.exp2(rng.integers(-6, 6, shape))
+    ref = exact.astype(_BF16).astype(np.float32)
+    cand = exact + noise * 2.0**-13 * rng.standard_normal(shape)
+    cand = cand.astype(_BF16).astype(np.float32)
+    with np.errstate(divide="ignore"):
+      u = np.exp2(np.floor(np.log2(np.abs(ref))) - 7)
+    one = np.flatnonzero((ref != 0.0) & (np.abs(cand - ref) == u))
+    i = int(rng.choice(one))
+    cand.flat[i] = ref.flat[i] + 2.0 * (cand.flat[i] - ref.flat[i])
+    with mock.patch.object(
+        sqnr, "_dc_spatial", autospec=True, side_effect=sqnr._dc_spatial
+    ) as spatial:
+      report = _audit(ref, cand, _BF16_OUT)
+    fit = spatial.call_args.args[3]
+    self.assertGreater(fit.b, 0.0)
+    self.assertNotIn("isolated_error_p", _checks(report))
+
+  @parameterized.named_parameters(
+      ("int8", ("int8", "int8"), None, None),
+      ("mxfp4", ("bfloat16", "mxfp4"), None, None),
+      ("bf16_acc_without_k", ("bfloat16", "bfloat16"), "bfloat16", None),
+  )
+  def test_column_prior_is_not_used_without_a_full_noise_model(
+      self, inputs, acc, k
+  ):
+    # The expected SQNR leaves out integer rounding, the block scale of a
+    # block-scaled format, and a narrow accumulator of unknown length. The
+    # column check then keeps the fitted C.
+    precision = sqnr.precision_from_dtypes(
+        "float32",
+        "bfloat16",
+        input_dtypes=inputs,
+        accumulator_dtype=acc,
+        reduction_length=k,
+    )
+    self.assertEqual(
+        sqnr._dc_column_prior(precision, 1.0), (1.0, sqnr._DC_COLUMN_SAFETY)
+    )
+
+  def test_column_prior_is_not_used_for_an_output_only_spec(self):
+    # A spec with only the output format leaves out the input rounding: an
+    # fp8 or int8 kernel can have a bf16 output. The fitted C then stays.
+    self.assertEqual(
+        sqnr._dc_column_prior(_BF16_OUT, 1.0), (1.0, sqnr._DC_COLUMN_SAFETY)
+    )
+
+  def test_column_prior_caps_c_for_float_operands(self):
+    precision = sqnr.precision_from_dtypes(
+        "float32",
+        "float32",
+        input_dtypes=("bfloat16", "bfloat16"),
+        reduction_length=1024,
+    )
+    c, safety = sqnr._dc_column_prior(precision, 1.0)
+    self.assertLess(c, 1e-4)
+    self.assertEqual(safety, 1.0)
+
+  @parameterized.product(
+      kernel=("bfloat16_x_bfloat16", "bfloat16_x_float8_e5m2"), seed=_SEEDS
+  )
+  def test_noise_in_low_energy_columns_is_caught_by_column_noise(
+      self, kernel, seed
+  ):
+    # Ten times the honest error power in each column without an outlier.
+    # The fitted C takes in this noise, because the energy term h is larger
+    # in these columns than the rounding term A v + B. The column check caps
+    # C at the prior of the rounding sources and must catch it.
+    x, w = _per_channel_outlier_operands(seed)
+    ref = (x.astype(np.float64) @ w.astype(np.float64)).astype(np.float32)
+    cand, precision = _outlier_matmul(kernel, x, w)
+    energy = np.mean(np.square(ref, dtype=np.float64), axis=0)
+    low = np.argsort(energy)[: energy.size - energy.size // 50]
+    err = cand[:, low].astype(np.float64) - ref[:, low]
+    sd = np.sqrt(9.0 * np.mean(np.square(err), axis=0))
+    rng = np.random.default_rng(seed)
+    cand[:, low] += (rng.standard_normal(err.shape) * sd).astype(np.float32)
+    report = _audit(ref, cand, precision)
+    self.assertIn("max_column_noise_ratio_db", _checks(report))
+
+  @parameterized.parameters(*_SEEDS)
+  def test_gain_on_a_column_over_two_row_tiles_is_caught_by_column_noise(
+      self, seed
+  ):
+    # 512 rows of 512 columns is two row tiles, so the column sums of both
+    # tiles merge before the check.
+    x, w = _per_channel_outlier_operands(seed, rows=512)
+    ref = (x.astype(np.float64) @ w.astype(np.float64)).astype(np.float32)
+    cand, precision = _outlier_matmul("bfloat16_x_bfloat16", x, w)
+    self.assertGreater(ref.size, sqnr._TILE_ELEMENTS)
+    report = _audit(ref, cand, precision)
+    self.assertTrue(report.passed, report.failed_reasons)
+    cand[:, int(np.argmax(np.max(np.abs(w), axis=0)))] *= 1.02
+    report = _audit(ref, cand, precision)
+    self.assertIn("max_column_noise_ratio_db", _checks(report))
+
+  @parameterized.parameters(*_SEEDS)
+  def test_extra_noise_on_a_quiet_float64_column_is_caught_by_column_noise(
+      self, seed
+  ):
+    # Columns near 1e-100 next to one O(1) column. The sums of s2**2 of a
+    # quiet column underflow in the unit of the large column, so each column
+    # needs its own unit. One error in each block is too few for the block
+    # check.
+    rng = np.random.default_rng(seed)
+    ref = 1e-100 * rng.standard_normal((64, 256))
+    ref[:, 0] = rng.standard_normal(64)
+    err = ref * 2.0**-53 * rng.standard_normal(ref.shape)
+    self.assertTrue(_audit(ref, ref + err).passed)
+    cand = ref + err
+    # 36 times the honest error power in one column.
+    cand[:, 5] += 5.0 * err[:, 5]
+    report = _audit(ref, cand)
+    self.assertIn("max_column_noise_ratio_db", _checks(report))
 
   def test_column_cheats_are_caught_next_to_zero_padded_columns(self):
     # 64 output columns, zero-padded to 2048. The padded columns have no
@@ -1568,7 +1810,7 @@ class MemoryTest(absltest.TestCase):
     # leaf. At 2**23 elements that is about 2.6 bytes per element. Keeping one
     # float64 statistic per 8-element block would add 1 byte per element, and
     # a leaf-sized float64 array would add 8.
-    for shape in ((2048, 4096), (64, 131072), (32, 64, 64, 64)):
+    for shape in ((2048, 4096), (64, 131072), (32, 64, 64, 64), (2**23,)):
       rng = np.random.default_rng(0)
       ref = rng.standard_normal(shape).astype(np.float32)
       cand = ref.astype(_BF16).astype(np.float32)

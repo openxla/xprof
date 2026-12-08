@@ -326,6 +326,15 @@ export const PALETTE_BACKGROUNDS: Record<string, string> = {
 };
 
 /**
+ * Multi-level thread tracks that start collapsed to a single line in Trace
+ * Viewer v2 so deeply nested scope hierarchies do not dominate the initial
+ * viewport or amplify streaming layout shifts.
+ */
+export const DEFAULT_COLLAPSED_TRACK_NAMES: readonly string[] = [
+  'Framework Name Scope',
+];
+
+/**
  * Tab options available in the Settings dialog.
  */
 export enum SettingsTab {

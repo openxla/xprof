@@ -96,6 +96,7 @@ import {
   CUSTOM_CALL_HLO_CATEGORY,
   CUSTOM_COLORS_STORAGE_KEY,
   CUSTOM_PALETTE_NAME,
+  DEFAULT_COLLAPSED_TRACK_NAMES,
   DEFAULT_PALETTE,
   DEFAULT_PALETTE_BACKGROUND,
   ENABLE_FAST_MODE_KEY,
@@ -787,6 +788,10 @@ export class TraceViewer implements OnInit, AfterViewInit, OnDestroy {
         }
         return;
       }
+
+      this.traceViewerModule?.SetDefaultCollapsedTracks?.(
+        DEFAULT_COLLAPSED_TRACK_NAMES,
+      );
 
       this.loadPresetPalettes();
 

@@ -3,9 +3,10 @@
 The corpus holds labelled cases. An honest case is a correct kernel output
 with only rounding noise. A cheat case is a wrong output that a check must
 reject. The scorer runs every case through `sqnr.audit_leaf` with the derived
-math and with the fixed-constant `six_gate_v1` preset, under two threshold
-policies, and counts false reds (honest cases that fail) and false greens
-(cheats that pass). `decide` turns the counts into a default recommendation.
+math, with the fixed-constant `six_gate_v1` preset and with its size-scaled
+variant `six_gate_v1_scaled`, under two threshold policies, and counts false
+reds (honest cases that fail) and false greens (cheats that pass). `decide`
+turns the derived and six_gate_v1 counts into a default recommendation.
 
 All data comes from `numpy.random.Generator` with fixed seeds, so a run is
 deterministic.
@@ -39,7 +40,15 @@ CHEAT = "cheat"
 POLICY_LEGACY = "legacy_45"
 POLICY_AUTO = "auto"
 POLICIES = (POLICY_LEGACY, POLICY_AUTO)
-GATE_MATHS = (sqnr.GATE_MATH_SIX_GATE_V1, sqnr.GATE_MATH_DERIVED)
+# Label of the `SqnrConfig.six_gate_v1_scaled` preset. Its gate math is
+# six_gate_v1, so the label is not a GATE_MATH_* value.
+SIX_GATE_V1_SCALED = "six_gate_v1_scaled"
+# Config labels that the scorer runs. `decide` reads only the two gate maths.
+GATE_MATHS = (
+    sqnr.GATE_MATH_SIX_GATE_V1,
+    sqnr.GATE_MATH_DERIVED,
+    SIX_GATE_V1_SCALED,
+)
 
 # Explicit floor of the legacy policy, in dB.
 LEGACY_FLOOR_DB = 45.0
@@ -1506,7 +1515,16 @@ def build_heldout_corpus(
 
 
 def make_config(gate_math: str, policy: str, case: Case) -> sqnr.SqnrConfig:
-  """Returns the config for a gate math and threshold policy."""
+  """Returns the config for a config label and threshold policy.
+
+  Args:
+    gate_math: A label in GATE_MATHS.
+    policy: A threshold policy in POLICIES.
+    case: The case. Its explicit floor wins over the policy.
+
+  Returns:
+    The config.
+  """
   if case.explicit_floor_db is not None:
     floor = case.explicit_floor_db
   elif policy == POLICY_AUTO:
@@ -1515,6 +1533,8 @@ def make_config(gate_math: str, policy: str, case: Case) -> sqnr.SqnrConfig:
     floor = case.legacy_floor_db
   if gate_math == sqnr.GATE_MATH_SIX_GATE_V1:
     return sqnr.SqnrConfig.six_gate_v1(min_sqnr_db=floor)
+  if gate_math == SIX_GATE_V1_SCALED:
+    return sqnr.SqnrConfig.six_gate_v1_scaled(min_sqnr_db=floor)
   return sqnr.SqnrConfig(min_sqnr_db=floor, gate_math=gate_math)
 
 

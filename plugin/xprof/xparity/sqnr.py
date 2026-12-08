@@ -127,6 +127,13 @@ DEFAULT_AUTO_MARGIN_DB = 6.0
 # With an oracle, the candidate can trail the reference by 3 dB: twice the
 # noise power, that is one more rounding as large as the reference error.
 DEFAULT_ORACLE_DELTA_DB = -3.0
+# Constants of the size-scaled six_gate_v1 preset (`six_gate_v1_scaled`). The
+# floor is 1 dB below DEFAULT_MIN_SQNR_DB. The block margin grows by 2 dB per
+# decade of blocks in the leaf, by at most 6 dB, because the lowest of many
+# honest block SQNRs is further below the mean.
+_SCALED_MIN_SQNR_DB = 44.0
+_SCALED_BLOCK_MARGIN_SLOPE_DB = 2.0
+_SCALED_BLOCK_MARGIN_CAP_DB = 6.0
 
 GATE_MATH_DERIVED = "derived"
 GATE_MATH_SIX_GATE_V1 = "six_gate_v1"
@@ -400,6 +407,25 @@ class SqnrConfig:
     auto_margin_db: Margin below the expected SQNR for AUTO.
     oracle_delta_db: Fail when oracle_delta_db is below this value.
     gate_math: GATE_MATH_DERIVED or GATE_MATH_SIX_GATE_V1.
+    block_margin_slope_db: GATE_MATH_SIX_GATE_V1 only. The block floor is
+      threshold_db - 6 dB - min(block_margin_cap_db, block_margin_slope_db *
+      log10(max(n / block_size, 1))) for a leaf of n elements. 0 keeps the fixed
+      6 dB margin. Finite and >= 0.
+    block_margin_cap_db: GATE_MATH_SIX_GATE_V1 only. Most dB that the size term
+      adds to the block margin. Finite and >= 0.
+    ulp_tie_slack: GATE_MATH_SIX_GATE_V1 only. True takes 1.0001 candidate ULP
+      at min(|reference|, |candidate|) off each element error before the block
+      check, when the candidate format has at most 10 mantissa bits and the
+      block floor is above the one-ULP SQNR, -20 log10(eps). The raw block SQNR
+      must then still reach the one-ULP SQNR.
+    integer_lsb_slack: GATE_MATH_SIX_GATE_V1 only. True takes 1.0001 units off
+      each element error before the block check when the leaf is real and every
+      finite reference and candidate value is an integer. A block with at least
+      max(4, block_size // 4) changed elements keeps its raw error. An axis of n
+      elements that is one short block uses max(4, ceil(n / 4)), the same
+      cutoffs as the reference. Use it only where an absolute error of 1 is
+      allowed. When both slacks apply, the ULP slack takes the element errors
+      and integer_lsb_slack is not used.
   """
 
   min_sqnr_db: float | str = AUTO
@@ -409,6 +435,10 @@ class SqnrConfig:
   auto_margin_db: float = DEFAULT_AUTO_MARGIN_DB
   oracle_delta_db: float = DEFAULT_ORACLE_DELTA_DB
   gate_math: str = GATE_MATH_DERIVED
+  block_margin_slope_db: float = dataclasses.field(default=0.0, kw_only=True)
+  block_margin_cap_db: float = dataclasses.field(default=0.0, kw_only=True)
+  ulp_tie_slack: bool = dataclasses.field(default=False, kw_only=True)
+  integer_lsb_slack: bool = dataclasses.field(default=False, kw_only=True)
 
   def __post_init__(self):
     th = self.min_sqnr_db
@@ -450,12 +480,58 @@ class SqnrConfig:
       raise ValueError(
           f"gate_math={self.gate_math!r} not in {sorted(_GATE_MATHS)}."
       )
+    for name in ("block_margin_slope_db", "block_margin_cap_db"):
+      val = getattr(self, name)
+      # A numeric str passes float() but fails later in the block margin.
+      if isinstance(val, (bool, np.bool_, str, bytes)):
+        raise ValueError(f"{name}={val!r} must be a finite float >= 0.")
+      try:
+        val_f = float(val)
+      except (TypeError, ValueError) as e:
+        raise ValueError(f"{name}={val!r} must be a finite float >= 0.") from e
+      if not math.isfinite(val_f) or val_f < 0.0:
+        raise ValueError(f"{name}={val!r} must be a finite float >= 0.")
+      object.__setattr__(self, name, val_f)
+    for name in ("ulp_tie_slack", "integer_lsb_slack"):
+      if not isinstance(getattr(self, name), bool):
+        raise ValueError(f"{name}={getattr(self, name)!r} must be a bool.")
 
   @classmethod
   def six_gate_v1(cls, **overrides: Any) -> "SqnrConfig":
     """Returns the fixed-constant six-check preset (45 dB, 6 dB margins)."""
     kwargs: dict[str, Any] = dict(
         min_sqnr_db=DEFAULT_MIN_SQNR_DB, gate_math=GATE_MATH_SIX_GATE_V1
+    )
+    kwargs.update(overrides)
+    return cls(**kwargs)
+
+  @classmethod
+  def six_gate_v1_scaled(cls, **overrides: Any) -> "SqnrConfig":
+    """Returns six_gate_v1 with a size-scaled block margin and ULP slack.
+
+    The constants that differ from `six_gate_v1`:
+      - min_sqnr_db: 44 dB.
+      - Block margin: 6 + min(6, 2 log10(max(n / block_size, 1))) dB for a
+        leaf of n elements. That is 6 dB up to one block, 10 dB at 3200
+        elements and 12 dB from 32000 elements on (block_size 32).
+      - ulp_tie_slack: True.
+    integer_lsb_slack stays False. Set it to True only where an absolute error
+    of 1 is allowed. When the ULP slack also applies (a candidate format with
+    at most 10 mantissa bits), the ULP slack takes the element errors. Every
+    other constant is the six_gate_v1 constant.
+
+    Args:
+      **overrides: Fields that replace the preset values.
+
+    Returns:
+      The config.
+    """
+    kwargs: dict[str, Any] = dict(
+        min_sqnr_db=_SCALED_MIN_SQNR_DB,
+        gate_math=GATE_MATH_SIX_GATE_V1,
+        block_margin_slope_db=_SCALED_BLOCK_MARGIN_SLOPE_DB,
+        block_margin_cap_db=_SCALED_BLOCK_MARGIN_CAP_DB,
+        ulp_tie_slack=True,
     )
     kwargs.update(overrides)
     return cls(**kwargs)
@@ -1580,6 +1656,104 @@ _V1_DELTA_P_FL_DB = 6.0205999  # Input views must be at least 1 bit from y.
 _V1_DELTA_MAX_DB = 20.0  # Highest input-delta floor.
 _V1_DELTA_MIN_DB = 6.0  # Input-delta floor far from the dtype limit.
 _V1_DELTA_LIMIT_DB = 3.0  # Input-delta floor near the dtype limit.
+# Slack of the block check (config ulp_tie_slack and integer_lsb_slack). An
+# error of one step is a rounding tie, so 1.0001 steps come off each error.
+_V1_SLACK_STEPS = 1.0001
+_V1_SLACK_MAX_MANT_BITS = 10  # ULP slack only for narrow candidate formats.
+_V1_SLACK_ULP_TOL_DB = 1e-3  # Raw block floor: one-ULP SQNR - 1e-3 dB.
+# LSB slack: a block with max(4, block_size / 4) or more changed elements
+# keeps its raw error, because ties do not change that many elements.
+_V1_SLACK_MIN_FLIPS = 4
+_V1_SLACK_FLIP_DIVISOR = 4
+
+
+@dataclasses.dataclass(frozen=True, kw_only=True)
+class _V1Slack:
+  """Per-element error slack of the block check.
+
+  Attributes:
+    mant_bits: Mantissa bits of the candidate format for 1-ULP slack, or None
+      for 1-LSB slack on an integer grid.
+    min_ulp: Smallest candidate ULP (unscaled). Used for ULP slack only.
+    ulp1_db: SQNR of a one-ULP error, -20 log10(eps of the candidate). inf for
+      LSB slack.
+    normal_min: Smallest normal candidate value (unscaled). The raw block check
+      of ULP slack gives each block at least block_size * normal_min**2 of
+      signal, so a block in the subnormal range is not graded on 1 ULP.
+  """
+
+  mant_bits: int | None
+  min_ulp: float = 0.0
+  ulp1_db: float = math.inf
+  normal_min: float = 0.0
+
+
+def _v1_block_margin_db(config: SqnrConfig, full_n: int) -> float:
+  """Block margin in dB: 6 dB plus the size term of the config."""
+  if config.block_margin_slope_db == 0.0:
+    return _V1_BLOCK_MARGIN_DB
+  decades = math.log10(max(full_n / float(config.block_size), 1.0))
+  return _V1_BLOCK_MARGIN_DB + min(
+      config.block_margin_cap_db, config.block_margin_slope_db * decades
+  )
+
+
+def _v1_integer_grid(ctx: _LeafContext) -> bool:
+  """True when the leaf is real and every finite value is an integer."""
+  if ctx.is_complex:
+    return False
+  for s_i, d_sl in ctx.disjoint_tiles:
+    for arr in ctx.pairs[s_i]:
+      vals = as_real(ctx.read(arr, d_sl))
+      vals = vals[np.isfinite(vals)]
+      if not np.array_equal(vals, np.trunc(vals)):
+        return False
+  return True
+
+
+def _v1_slack(
+    ctx: _LeafContext, config: SqnrConfig, block_floor_db: float
+) -> _V1Slack | None:
+  """Returns the slack of the block check, or None for no slack."""
+  if config.ulp_tie_slack:
+    try:
+      info = ml_dtypes.finfo(np.dtype(ctx.cand_dtype))
+    except (TypeError, ValueError):
+      info = None
+    if info is not None and (eps := float(info.eps)) > 0.0:
+      bits = max(0, round(-math.log2(eps)))
+      ulp1_db = -20.0 * math.log10(eps)
+      if bits <= _V1_SLACK_MAX_MANT_BITS and block_floor_db > ulp1_db:
+        normal = float(info.smallest_normal)
+        return _V1Slack(
+            mant_bits=bits,
+            min_ulp=normal * eps,
+            ulp1_db=ulp1_db,
+            normal_min=normal,
+        )
+  if config.integer_lsb_slack and _v1_integer_grid(ctx):
+    return _V1Slack(mant_bits=None)
+  return None
+
+
+def _v1_excess(
+    ref_u: np.ndarray,
+    cand_u: np.ndarray,
+    err_u: np.ndarray,
+    slack: _V1Slack,
+    shift: int,
+) -> np.ndarray:
+  """|err_u| minus the slack, clamped at 0. All arrays are over 2**shift."""
+  with np.errstate(over="ignore"):
+    if slack.mant_bits is None:
+      step = np.ldexp(_V1_SLACK_STEPS, -shift)
+    else:
+      min_abs = np.minimum(np.abs(ref_u), np.abs(cand_u))
+      floor = np.ldexp(slack.min_ulp, -shift)
+      ulp = np.ldexp(1.0, np.frexp(min_abs)[1] - (slack.mant_bits + 1))
+      step = np.where(min_abs > 0.0, np.maximum(ulp, floor), floor)
+      step = step * _V1_SLACK_STEPS
+  return np.maximum(np.abs(err_u) - step, 0.0)
 
 
 def _v1_win_stats(
@@ -1615,6 +1789,8 @@ class _V1Tile:
     all_finite: True when every element of the tile is finite.
     n_elements: Count of finite elements.
     target_noise: Noise-to-signal energy ratio at target_db.
+    slack_err: |err| minus the block-check slack, 0 at elements that are not
+      finite, or None when the check has no slack.
   """
 
   ref: np.ndarray
@@ -1627,6 +1803,7 @@ class _V1Tile:
   all_finite: bool
   n_elements: int
   target_noise: float
+  slack_err: np.ndarray | None = None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -1640,6 +1817,7 @@ class _V1AxisRows:
     ref_flat: Finite reference elements of all rows, shape (n, components).
     cand_flat: Finite candidate elements, the same shape.
     err_flat: Finite error elements, the same shape.
+    slack_flat: Finite elements of tile.slack_err, the same shape, or None.
   """
 
   ref: np.ndarray
@@ -1648,10 +1826,15 @@ class _V1AxisRows:
   ref_flat: np.ndarray
   cand_flat: np.ndarray
   err_flat: np.ndarray
+  slack_flat: np.ndarray | None = None
 
 
 def _v1_prepare_tile(
-    r_arr: np.ndarray, c_arr: np.ndarray, ctx: _LeafContext, target_db: float
+    r_arr: np.ndarray,
+    c_arr: np.ndarray,
+    ctx: _LeafContext,
+    target_db: float,
+    slack: _V1Slack | None = None,
 ) -> _V1Tile | None:
   """Prescales one tile. Returns None when the tile has no error to check."""
   ref_c, cand_c = as_real(r_arr), as_real(c_arr)
@@ -1667,6 +1850,10 @@ def _v1_prepare_tile(
     return None
   all_finite = bool(np.all(finite_el))
   el_mask = finite_el[..., None]
+  slack_err = None
+  if slack is not None:
+    slack_err = _v1_excess(ref_u, cand_u, err_u, slack, ctx.shift)
+    slack_err = np.where(el_mask, slack_err, 0.0)
   return _V1Tile(
       ref=ref_u if all_finite else np.where(el_mask, ref_u, 0.0),
       cand=cand_u if all_finite else np.where(el_mask, cand_u, 0.0),
@@ -1678,6 +1865,7 @@ def _v1_prepare_tile(
       all_finite=all_finite,
       n_elements=n_el,
       target_noise=10.0 ** (-target_db / 10.0),
+      slack_err=slack_err,
   )
 
 
@@ -1699,7 +1887,19 @@ def _v1_axis_rows(tile: _V1Tile, axis: int) -> _V1AxisRows:
         cand[rows_finite],
         err[rows_finite],
     )
-  return _V1AxisRows(ref, cand, err, ref_flat, cand_flat, err_flat)
+  slack_flat = None
+  if tile.slack_err is not None:
+    slack_rows = np.moveaxis(tile.slack_err, axis, -2).reshape(
+        -1, length, c_dim
+    )
+    slack_flat = (
+        slack_rows.reshape(-1, c_dim)
+        if tile.all_finite
+        else slack_rows[rows_finite]
+    )
+  return _V1AxisRows(
+      ref, cand, err, ref_flat, cand_flat, err_flat, slack_flat=slack_flat
+  )
 
 
 def _v1_is_windowed(n: int, ctx: _LeafContext) -> bool:
@@ -1708,42 +1908,104 @@ def _v1_is_windowed(n: int, ctx: _LeafContext) -> bool:
   return not (n < bs or (n == bs and ctx.full_n <= bs))
 
 
+def _v1_slack_block_err(
+    rows: _V1AxisRows,
+    ctx: _LeafContext,
+    slack: _V1Slack | None,
+    b_err: np.ndarray,
+) -> np.ndarray | None:
+  """Per-block error energy after the slack, or None without slack.
+
+  Args:
+    rows: The tile rows along the axis. The axis must be windowed.
+    ctx: The leaf context.
+    slack: The slack of the block check, or None for no slack.
+    b_err: Raw error energy per block of `_v1_win_stats`.
+
+  Returns:
+    One value per block of `_v1_win_stats`, or None when slack is None or
+    rows has no slack.
+  """
+  if rows.slack_flat is None or slack is None:
+    return None
+  bs = ctx.block_size
+  ex_err = np.sum(np.square(_window_chunks(rows.slack_flat, bs)), (1, 2))
+  if slack.mant_bits is None:
+    # Ties change few elements. A block with many changed elements keeps its
+    # raw error.
+    e_chunks = _window_chunks(rows.err_flat, bs)
+    flips = np.sum(np.max(np.abs(e_chunks), axis=2) > 0.0, axis=1)
+    many = flips >= max(_V1_SLACK_MIN_FLIPS, bs // _V1_SLACK_FLIP_DIVISOR)
+    ex_err = np.where(many, b_err, ex_err)
+  return ex_err
+
+
 def _v1_axis_blocks(
-    rows: _V1AxisRows, ctx: _LeafContext, tile: _V1Tile
-) -> tuple[float, float | None]:
+    rows: _V1AxisRows,
+    ctx: _LeafContext,
+    tile: _V1Tile,
+    slack: _V1Slack | None = None,
+) -> tuple[float, float, float | None]:
   """Block SQNR and AC SNR along one axis.
 
   Args:
     rows: The tile rows along the axis.
     ctx: The leaf context.
     tile: The tile.
+    slack: The slack of the block check, or None.
 
   Returns:
-    (min block SQNR, inf when no block has error; min AC SNR over the
-    resolved high-variance blocks, or None when there is none).
+    (min block SQNR, inf when no block has error; the same after the slack,
+    equal to the first without slack; min AC SNR over the resolved
+    high-variance blocks, or None when there is none). With ULP slack, the
+    first value gives each block at least the signal of slack.normal_min.
   """
   ref_flat, err_flat = rows.ref_flat, rows.err_flat
   n, bs = ref_flat.shape[0], ctx.block_size
   floor_msq = _V1_FLOOR_FRACTION * ctx.gmsq
+  raw_msq = floor_msq
+  if slack is not None and slack.mant_bits is not None:
+    with np.errstate(over="ignore"):
+      normal_u = float(np.ldexp(slack.normal_min, -ctx.shift))
+    raw_msq = max(floor_msq, normal_u * normal_u)
   if not _v1_is_windowed(n, ctx):
     # The axis is one short block.
     if n > 0 and (err_e := float(np.sum(np.square(err_flat)))) > 0.0:
-      sig_e = max(float(np.sum(np.square(ref_flat))), n * floor_msq)
-      return _db(sig_e, err_e), None
-    return math.inf, None
+      sig_n = float(np.sum(np.square(ref_flat)))
+      sig_e = max(sig_n, n * floor_msq)
+      raw_db = _db(max(sig_n, n * raw_msq), err_e)
+      if rows.slack_flat is None or slack is None:
+        return raw_db, raw_db, None
+      ex_e = float(np.sum(np.square(rows.slack_flat)))
+      if slack.mant_bits is None:
+        flips = int(np.count_nonzero(np.max(np.abs(err_flat), axis=-1) > 0.0))
+        if flips >= max(
+            _V1_SLACK_MIN_FLIPS,
+            (n + _V1_SLACK_FLIP_DIVISOR - 1) // _V1_SLACK_FLIP_DIVISOR,
+        ):
+          ex_e = err_e
+      return raw_db, _db(sig_e, ex_e), None
+    return math.inf, math.inf, None
   b_sig, b_err, b_var, b_eac, resolved = _v1_win_stats(
       ref_flat, err_flat, bs, ctx.eps_sq, ctx.gmsq
   )
   block_db = math.inf
   if np.any(active := b_err > 0.0):
-    block_db = _min_db(np.maximum(b_sig[active], bs * floor_msq), b_err[active])
+    block_db = _min_db(np.maximum(b_sig[active], bs * raw_msq), b_err[active])
+  slack_db = block_db
+  if (ex_err := _v1_slack_block_err(rows, ctx, slack, b_err)) is not None:
+    slack_db = math.inf
+    if np.any(active):
+      slack_db = _min_db(
+          np.maximum(b_sig[active], bs * floor_msq), ex_err[active]
+      )
   var_floor = min(
       _V1_TNF_FACTOR * tile.target_noise, _V1_REL_EAC_AC * ctx.rel_eac
   )
   resolved = resolved & (b_var > var_floor * np.maximum(b_sig, bs * ctx.gmsq))
   if not np.any(resolved):
-    return block_db, None
-  return block_db, _min_db(b_var[resolved], b_eac[resolved])
+    return block_db, slack_db, None
+  return block_db, slack_db, _min_db(b_var[resolved], b_eac[resolved])
 
 
 def _v1_macro_corr(
@@ -1933,7 +2195,8 @@ def _v1_spatial_tile(
     c_arr: np.ndarray,
     ctx: _LeafContext,
     target_db: float,
-) -> tuple[float, float | None, bool, tuple[float, float] | None, float]:
+    slack: _V1Slack | None = None,
+) -> tuple[float, float, float | None, bool, tuple[float, float] | None, float]:
   """Block, AC, correlation and peak metrics on one overlapping tile.
 
   Args:
@@ -1941,23 +2204,39 @@ def _v1_spatial_tile(
     c_arr: Candidate tile.
     ctx: The leaf context.
     target_db: The global floor.
+    slack: The slack of the block check, or None.
 
   Returns:
-    (min block SQNR, min AC SNR or None, AC survival, worst correlation
-    (value, floor) below its floor or None, peak error / allowed noise RMS).
+    (min block SQNR, min block SQNR after the slack, min AC SNR or None, AC
+    survival, worst correlation (value, floor) below its floor or None, peak
+    error / allowed noise RMS).
   """
-  tile = _v1_prepare_tile(r_arr, c_arr, ctx, target_db)
+  tile = _v1_prepare_tile(r_arr, c_arr, ctx, target_db, slack)
   if tile is None:
-    return math.inf, None, True, None, 0.0
+    return math.inf, math.inf, None, True, None, 0.0
   finite = tile.finite
   axes = [k for k in range(finite.ndim) if finite.shape[k] > 1]
   block_db = math.inf if axes else ctx.sqnr_db
+  slack_db = block_db
+  if not axes and tile.slack_err is not None:
+    # A quiet shard of a multi-shard leaf gets the block signal floor, and the
+    # slack never makes the check stricter than the leaf SQNR.
+    sig_n = max(
+        float(np.sum(np.square(tile.ref))),
+        tile.n_elements * _V1_FLOOR_FRACTION * ctx.gmsq,
+    )
+    slack_db = max(
+        block_db, _db(sig_n, float(np.sum(np.square(tile.slack_err))))
+    )
   ac_values: list[float] = []
   corrs: list[tuple[float, float]] = []
   for k in axes:
     rows = _v1_axis_rows(tile, k)
-    axis_block_db, axis_ac = _v1_axis_blocks(rows, ctx, tile)
+    axis_block_db, axis_slack_db, axis_ac = _v1_axis_blocks(
+        rows, ctx, tile, slack
+    )
     block_db = min(block_db, axis_block_db)
+    slack_db = min(slack_db, axis_slack_db)
     if axis_ac is not None:
       ac_values.append(axis_ac)
     if _v1_is_windowed(rows.ref_flat.shape[0], ctx):
@@ -1980,7 +2259,7 @@ def _v1_spatial_tile(
   ac_db = min(ac_values) if ac_values else None
   ac_ok = all(val >= _V1_AC_MIN_DB for val in ac_values)
   peak = _v1_peak_ratio(tile, ctx.gmsq, target_db)
-  return block_db, ac_db, ac_ok, _v1_worst_corr(corrs), peak
+  return block_db, slack_db, ac_db, ac_ok, _v1_worst_corr(corrs), peak
 
 
 def _v1_centered(
@@ -2121,24 +2400,30 @@ def _six_gate_v1_checks(
 
   Args:
     ctx: The leaf context.
-    config: The policy. Only `block_size` (through ctx) is used.
+    config: The policy. The block check reads block_margin_slope_db,
+      block_margin_cap_db, ulp_tie_slack and integer_lsb_slack. `block_size`
+      comes through ctx.
     loc: Leaf name for messages.
 
   Returns:
     Metrics centered_snr_db, min_block_sqnr_db, min_ac_snr_db,
     min_delta_sqnr_db and peak_error_rms_ratio, and the failed checks.
   """
-  del config  # The preset uses fixed constants.
   target = ctx.threshold_db
-  block_db, ac_db, ac_ok, m_cdb, pk = math.inf, None, True, None, 0.0
+  block_floor = target - _v1_block_margin_db(config, ctx.full_n)
+  slack = _v1_slack(ctx, config, block_floor)
+  block_db, slack_db = math.inf, math.inf
+  ac_db, ac_ok, m_cdb, pk = None, True, None, 0.0
   for s_i, o_sl in ctx.overlap_tiles:
-    tb, tac, tok, tm, tpk = _v1_spatial_tile(
+    tb, tsb, tac, tok, tm, tpk = _v1_spatial_tile(
         ctx.read(ctx.pairs[s_i][0], o_sl),
         ctx.read(ctx.pairs[s_i][1], o_sl),
         ctx,
         target,
+        slack,
     )
     block_db, ac_ok, pk = min(block_db, tb), ac_ok and tok, max(pk, tpk)
+    slack_db = min(slack_db, tsb)
     if tac is not None:
       ac_db = tac if ac_db is None else min(ac_db, tac)
     if tm is not None and (
@@ -2146,11 +2431,17 @@ def _six_gate_v1_checks(
     ):
       m_cdb = tm
   g_cdb, reasons = _v1_centered(ctx, target, loc)
-  if block_db < target - _V1_BLOCK_MARGIN_DB:
+  if slack_db < block_floor:
     reasons.append(
-        f"{loc}: min_block_sqnr_db {_fmt2(block_db)} <"
-        f" {_fmt2(target - _V1_BLOCK_MARGIN_DB)}"
+        f"{loc}: min_block_sqnr_db {_fmt2(slack_db)} < {_fmt2(block_floor)}"
     )
+  elif slack is not None and slack.mant_bits is not None:
+    # The slack must not hide an error of more than one ULP.
+    raw_floor = min(block_floor, slack.ulp1_db - _V1_SLACK_ULP_TOL_DB)
+    if block_db < raw_floor:
+      reasons.append(
+          f"{loc}: min_block_sqnr_db {_fmt2(block_db)} < {_fmt2(raw_floor)}"
+      )
   if not ac_ok:
     reasons.append(f"{loc}: min_ac_snr_db failed AC survival")
   if m_cdb is not None:

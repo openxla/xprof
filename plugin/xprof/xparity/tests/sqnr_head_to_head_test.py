@@ -207,11 +207,13 @@ class ReducedRunTest(absltest.TestCase):
   def test_run_reports_every_config_and_policy(self):
     cases, outcomes = _reduced_run()
     instances = sum(len(c.seeds) for c in cases)
-    self.assertLen(outcomes, instances * 4)
+    n_configs = len(h2h.GATE_MATHS) * len(h2h.POLICIES)
+    self.assertLen(outcomes, instances * n_configs)
     rates = h2h.score(outcomes)
-    self.assertLen(rates, 4)
+    self.assertLen(rates, n_configs)
     table = h2h.markdown_table(cases, outcomes, 0.0)
     self.assertIn("| derived | auto |", table)
+    self.assertIn(f"| {h2h.SIX_GATE_V1_SCALED} | auto |", table)
     self.assertIn("## False reds per group", table)
 
   def test_default_gate_math_follows_the_decision_rule(self):

@@ -8,6 +8,7 @@ ts_library(
         "memory_usage.ts",
     ],
     deps = [
+        "@org_xprof//frontend/app/common/constants",
         "@org_xprof//frontend/app/common/interfaces",
         "@org_xprof//frontend/app/common/utils",
     ],

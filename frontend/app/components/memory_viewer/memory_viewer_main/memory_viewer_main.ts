@@ -271,6 +271,30 @@ export class MemoryViewerMain implements OnDestroy, OnChanges {
     this.selectedProgramOrderStep = step;
   }
 
+  private resetState() {
+    this.peakInfo = undefined;
+    this.selectedBlock = null;
+    this.selectedProgramOrderStep = null;
+    this.dispatchActiveHeapObject();
+    this.totalBufferAllocationMiB = '';
+    this.peakHeapSizeMiB = '';
+    this.paddingOverhead = '';
+    this.totalArgumentSizeBytes = '';
+    this.hloTempSizeWithoutFragmentationMiB = '';
+    this.hloTempSizeWithFragmentationMiB = '';
+    this.hloTempFragmentation = '';
+    this.maxScopedVmemAllocationMiB = '';
+    this.maxScopedVmemInstructionName = '';
+    this.timelineUrl = '';
+    this.heapSizes = [];
+    this.unpaddedHeapSizes = [];
+    this.hloInstructionNames = [];
+    this.maxHeap = [];
+    this.maxHeapBySize = [];
+    this.maxHeapByPaddingSize = [];
+    this.hasTrace = false;
+  }
+
   update() {
     const searchParams = this.dataService.getSearchParams();
     const sessionPath = searchParams.get('session_path') || undefined;
@@ -284,6 +308,8 @@ export class MemoryViewerMain implements OnDestroy, OnChanges {
       sessionPath,
       runPath,
     );
+    this.resetState();
+    this.diagnostics = this.usage.diagnostics;
     if (this.usage.diagnostics.errors.length > 0) {
       return;
     }

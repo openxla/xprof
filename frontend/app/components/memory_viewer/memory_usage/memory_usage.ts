@@ -1,3 +1,8 @@
+import {
+  API_PREFIX,
+  DATA_API,
+  PLUGIN_NAME,
+} from 'org_xprof/frontend/app/common/constants/constants';
 import {MemoryViewerPreprocessResult} from 'org_xprof/frontend/app/common/interfaces/data_table';
 import {HeapObject} from 'org_xprof/frontend/app/common/interfaces/heap_object';
 import * as utils from 'org_xprof/frontend/app/common/utils/utils';
@@ -11,6 +16,49 @@ interface MemoryUsageBytes {
 export interface BufferSpan {
   alloc: number;
   free: number;
+}
+
+/** Window-like location context used to resolve origin and path prefix safely. */
+export interface WindowLocationContext {
+  readonly location?: {readonly origin?: string; readonly pathname?: string};
+  readonly parent?: {
+    readonly location?: {readonly origin?: string; readonly pathname?: string};
+  };
+}
+
+/**
+ * Returns the parent window origin when accessible, falling back to the
+ * current window origin inside cross-origin or sandboxed iframes.
+ */
+export function getSafeOrigin(win: WindowLocationContext = window): string {
+  try {
+    const parentOrigin = win.parent?.location?.origin;
+    if (parentOrigin && parentOrigin !== 'null') {
+      return parentOrigin;
+    }
+  } catch {
+    // Cross-origin or sandboxed iframe blocks reading window.parent.location.
+  }
+  const currentOrigin = win.location?.origin;
+  return currentOrigin && currentOrigin !== 'null' ? currentOrigin : '';
+}
+
+/** Derives any reverse-proxy path prefix preceding the plugin path. */
+export function getPathPrefix(win: WindowLocationContext = window): string {
+  const pluginPath = API_PREFIX + PLUGIN_NAME;
+  const currentPathname = win.location?.pathname ?? '';
+  if (currentPathname.includes(pluginPath)) {
+    return currentPathname.split(pluginPath)[0];
+  }
+  try {
+    const parentPathname = win.parent?.location?.pathname ?? '';
+    if (parentPathname.includes(pluginPath)) {
+      return parentPathname.split(pluginPath)[0];
+    }
+  } catch {
+    // Cross-origin or sandboxed iframe blocks reading window.parent.location.
+  }
+  return '';
 }
 
 /**
@@ -147,9 +195,7 @@ export class MemoryUsage {
         params.set('run_path', runPath);
       }
 
-      this.timelineUrl =
-          `${window.parent.location.origin}/data/plugin/profile/data?${
-              params.toString()}`;
+      this.timelineUrl = `${getSafeOrigin()}${getPathPrefix()}${DATA_API}?${params.toString()}`;
     }
     this.totalBufferAllocationBytes =
         (preprocess.totalBufferAllocationMib || 0) * 1024 * 1024;

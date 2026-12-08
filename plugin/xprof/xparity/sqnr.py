@@ -185,11 +185,13 @@ MIN_MERGED_KEYS = (
     "oracle_delta_db",
     "si_snr_db",
     "cosine_similarity",
+    "isolated_error_p",
 )
 MAX_MERGED_KEYS = (
     "peak_error_rms_ratio",
     "max_block_noise_ratio_db",
     "max_error_ulp",
+    "max_column_noise_ratio_db",
 )
 REPORT_ONLY_KEYS = ("best_fit_scale",)
 METRIC_KEYS = MIN_MERGED_KEYS + MAX_MERGED_KEYS + REPORT_ONLY_KEYS
@@ -622,6 +624,10 @@ class SqnrLeafReport:
     peak_error_rms_ratio: Peak element error over the allowed noise RMS.
     max_block_noise_ratio_db: Worst block noise ratio (derived checks).
     max_error_ulp: Largest error in ULP (derived checks).
+    max_column_noise_ratio_db: Noise ratio of the worst column (derived checks).
+      None when no column is tested.
+    isolated_error_p: p-value of the isolated-spike test (derived checks). None
+      when the test does not run.
     oracle_sqnr_db: S(c, o).
     reference_oracle_sqnr_db: S(y, o).
     oracle_delta_db: oracle_sqnr_db - reference_oracle_sqnr_db.
@@ -647,6 +653,8 @@ class SqnrLeafReport:
   peak_error_rms_ratio: float | None = None
   max_block_noise_ratio_db: float | None = None
   max_error_ulp: float | None = None
+  max_column_noise_ratio_db: float | None = None
+  isolated_error_p: float | None = None
   oracle_sqnr_db: float | None = None
   reference_oracle_sqnr_db: float | None = None
   oracle_delta_db: float | None = None
@@ -5406,14 +5414,18 @@ def _dc_spatial_report(
     # The gate uses the scores of the test itself, so that a shard outside
     # the test cannot open it for the others.
     p = _dc_isolation_p(sorted({t for t, _ in spikes.top}, reverse=True))
+    metrics["isolated_error_p"] = p
     if p < _DC_ISOLATION_P:
       reasons.append(f"{loc}: isolated_error_p {p:.2e} < {_DC_ISOLATION_P:.0e}")
-  if column is not None and column[0] > column[1]:
+  if column is not None:
     r_j, bound = column
-    reasons.append(
-        f"{loc}: max_column_noise_ratio_db {_fmt2(10.0 * math.log10(r_j))}"
-        f" > {_fmt2(10.0 * math.log10(bound))}"
-    )
+    r_db = 10.0 * math.log10(max(r_j, 1e-300))
+    metrics["max_column_noise_ratio_db"] = r_db
+    if r_j > bound:
+      reasons.append(
+          f"{loc}: max_column_noise_ratio_db {_fmt2(r_db)}"
+          f" > {_fmt2(10.0 * math.log10(bound))}"
+      )
   metrics["min_ac_snr_db"] = corr.min_ac_db
   for name, (p_db, p_fl) in sorted(corr.worst.items()):
     reasons.append(f"{loc}: {name} {_fmt2(p_db)} < {_fmt2(p_fl)}")
@@ -6054,8 +6066,8 @@ def _derived_checks(
 
   Returns:
     Metrics max_block_noise_ratio_db, min_block_sqnr_db, max_error_ulp,
-    min_ac_snr_db, centered_snr_db and min_delta_sqnr_db, and the failed
-    checks.
+    max_column_noise_ratio_db, isolated_error_p, min_ac_snr_db,
+    centered_snr_db and min_delta_sqnr_db, and the failed checks.
   """
   fmts = _dc_formats(ctx)
   a_fit, b_fit, v_min, n_blocks, cols = _dc_fit(ctx, fmts)

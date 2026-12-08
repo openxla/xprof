@@ -676,6 +676,18 @@ class HonestTest(parameterized.TestCase):
     self.assertIsNotNone(report.min_block_sqnr_db)
     self.assertIsNotNone(report.min_ac_snr_db)
     self.assertIsNotNone(report.centered_snr_db)
+    # The leaf has 64 rows, so each column is tested and passes. A rounding
+    # error is at most half a step, so no score reaches the isolated-spike
+    # test.
+    self.assertIsNotNone(report.max_column_noise_ratio_db)
+    self.assertIsNone(report.isolated_error_p)
+
+  def test_column_ratio_is_none_without_a_tested_column(self):
+    # 16 rows are fewer than _DC_MIN_COLUMN, so no column is tested.
+    ref = np.random.default_rng(0).standard_normal((16, 256)).astype(np.float32)
+    report = _audit(ref, ref.astype(_BF16), _BF16_OUT)
+    self.assertTrue(report.passed, report.failed_reasons)
+    self.assertIsNone(report.max_column_noise_ratio_db)
 
   @parameterized.parameters(
       "bfloat16_x_bfloat16",
@@ -1259,6 +1271,11 @@ class CheatTest(parameterized.TestCase):
     cand[:, int(np.argmax(np.max(np.abs(w), axis=0)))] *= gain
     report = _audit(ref, cand, precision)
     self.assertIn("max_column_noise_ratio_db", _checks(report))
+    self.assertIsNotNone(report.max_column_noise_ratio_db)
+    merged = sqnr.merge_reports([report])
+    self.assertEqual(
+        merged["max_column_noise_ratio_db"], report.max_column_noise_ratio_db
+    )
 
   def test_single_spike_inside_the_spike_safety_is_caught_by_isolation(self):
     # A bf16 x bf16 matmul of normal operands, with 15 times the error RMS of
@@ -1284,6 +1301,7 @@ class CheatTest(parameterized.TestCase):
       checks = _checks(report)
       if "max_error_ulp" not in checks:
         self.assertIn("isolated_error_p", checks, seed)
+        self.assertLess(report.isolated_error_p, sqnr._DC_ISOLATION_P, seed)
       isolated += "isolated_error_p" in checks
     self.assertGreater(isolated, 0)
 
@@ -1306,6 +1324,71 @@ class CheatTest(parameterized.TestCase):
         column=None,
     )
     self.assertEmpty(reasons)
+
+  def test_isolated_error_p_is_reported_when_the_test_runs_and_passes(self):
+    # A top score above z_spk with no gap to the next ones: the test runs,
+    # gives p near 1 and passes.
+    top = tuple((6.0 - 0.1 * i, 2.0 - 0.1 * i) for i in range(16))
+    spikes = sqnr._DcSpikeResult(worst=(6.0, 1.0), top=top)
+    metrics, reasons = sqnr._dc_spatial_report(
+        sqnr._DcBlockResult(),
+        spikes,
+        sqnr._DcCorrResult(),
+        10.0,
+        "out",
+        z_spk=5.5,
+        column=None,
+    )
+    self.assertEmpty(reasons)
+    p = metrics["isolated_error_p"]
+    assert p is not None
+    self.assertGreater(p, sqnr._DC_ISOLATION_P)
+    self.assertNotIn("max_column_noise_ratio_db", metrics)
+
+  @parameterized.named_parameters(
+      ("clean_leaf", (), (0.0, 1.0)),
+      ("top_below_z_spk", (5.0, 2.0, 1.9), (5.0, 1.0)),
+      ("above_the_spike_bound", (12.0, 2.0, 1.9), (12.0, 1.0)),
+  )
+  def test_isolated_error_p_is_none_when_the_test_does_not_run(
+      self, top, worst
+  ):
+    spikes = sqnr._DcSpikeResult(worst=worst, top=tuple((t, t) for t in top))
+    metrics, _ = sqnr._dc_spatial_report(
+        sqnr._DcBlockResult(),
+        spikes,
+        sqnr._DcCorrResult(),
+        10.0,
+        "out",
+        z_spk=5.5,
+        column=(0.5, 2.0),
+    )
+    self.assertNotIn("isolated_error_p", metrics)
+    r_db = metrics["max_column_noise_ratio_db"]
+    assert r_db is not None
+    self.assertAlmostEqual(r_db, 10.0 * math.log10(0.5))
+
+  def test_merge_reports_keeps_the_worst_column_ratio_and_isolation_p(self):
+    reports = [
+        {"passed": True, "max_column_noise_ratio_db": 1.5},
+        {"passed": True, "isolated_error_p": 0.2},
+        {
+            "passed": False,
+            "max_column_noise_ratio_db": 4.0,
+            "isolated_error_p": 1e-4,
+        },
+        {
+            "passed": True,
+            "max_column_noise_ratio_db": None,
+            "isolated_error_p": None,
+        },
+    ]
+    merged = sqnr.merge_reports(reports)
+    self.assertEqual(merged["max_column_noise_ratio_db"], 4.0)
+    self.assertEqual(merged["isolated_error_p"], 1e-4)
+    merged = sqnr.merge_reports(reports[3:])
+    self.assertIsNone(merged["max_column_noise_ratio_db"])
+    self.assertIsNone(merged["isolated_error_p"])
 
   def test_equal_and_zero_scores_give_no_isolation(self):
     # Errors on a grid of steps give equal scores, and elements without a

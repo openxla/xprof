@@ -1,5 +1,6 @@
 """Tool to fetch and parse Roofline Model analysis from XProf."""
 
+from collections.abc import Callable, Mapping, Sequence
 import json
 import logging
 import re
@@ -7,16 +8,26 @@ import traceback
 from typing import Any
 
 from google.protobuf import json_format
+
 from xprof.cli.internal import decorators
 from xprof.cli.internal import hlo_shape_utils
 from xprof.cli.internal.oss import xprof_client
 from xprof.protobuf import op_profile_pb2
 
-# Relative tolerance, as a fraction of the original program FLOPs, below which
-# leftover XLA cost-model FLOPs count as zero. It absorbs separately totalled
-# backend rows (the Program row and the per-op rows are summed independently
-# and rounded on export), not only float rounding.
-_FLOPS_REL_TOLERANCE = 1e-3
+# Relative tolerance when checking whether summed op self times exceed the
+# Program row's total time. It absorbs separately totalled and rounded backend
+# rows, not only float rounding.
+_PROGRAM_TIME_REL_TOLERANCE = 1e-3
+
+# Upper bound on the program time of one core in a single profile capture.
+# A Program row above it cannot come from one capture, so every program-level
+# rate and every per-op time share computed from it is unreliable.
+_MAX_PLAUSIBLE_PER_CORE_TIME_MS = 24 * 3600 * 1000.0
+
+# Upper bound on the ratio of program time to the summed self time of all ops.
+# Above it, every op is below 0.1% of the program and the Program row does not
+# describe the ops that were measured.
+_MAX_PROGRAM_TO_OPS_TIME_RATIO = 1000.0
 
 # Per-memory-space columns that the backend uses for the bottleneck operational
 # intensity of each `bound_by` value (convert/op_metrics_to_record.h). Each
@@ -89,10 +100,20 @@ def _recompute_bottleneck_intensity(
   return backend_value
 
 
-def _fetch_op_profile_expressions(
-    session_id: str, client: Any, bypass_cache: bool
+def fetch_op_profile_expressions(
+    session_id: str, client: Any, bypass_cache: bool = False
 ) -> dict[str, str]:
-  """Fetches HLO expression strings from op_profile if available."""
+  """Fetches HLO expression strings from op_profile if available.
+
+  Args:
+    session_id: The session to fetch op_profile for.
+    client: The client for the op_profile fetch.
+    bypass_cache: Whether the op_profile fetch bypasses the cache.
+
+  Returns:
+    HLO expressions keyed by op name, both with and without a leading '%'.
+    Empty if op_profile is missing or cannot be parsed.
+  """
   expressions_by_name: dict[str, str] = {}
   try:
     result = client.fetch(
@@ -132,6 +153,108 @@ def _fetch_op_profile_expressions(
   return expressions_by_name
 
 
+def row_expression(
+    row: Mapping[str, Any],
+    op_name: str,
+    expressions_by_name: Mapping[str, str] | None,
+) -> str:
+  """Returns the HLO expression of a roofline row, or an empty string.
+
+  Args:
+    row: A roofline op row keyed by column ID.
+    op_name: The op name of the row.
+    expressions_by_name: HLO expressions by op name, used when the row has no
+      expression column. None only reads the row's own columns.
+
+  Returns:
+    The row's `expression` or `hlo_expression` column, else the expression
+    for `op_name` (with or without a leading '%'), else an empty string.
+  """
+  expressions = expressions_by_name or {}
+  return str(
+      row.get("expression")
+      or row.get("hlo_expression")
+      or expressions.get(op_name)
+      or expressions.get(op_name.lstrip("%"))
+      or ""
+  )
+
+
+# Categories that do not distinguish custom calls from standard XLA ops, so
+# rows with positive self time in these categories fall back to op_profile
+# expressions for custom-call classification.
+_AMBIGUOUS_CUSTOM_CALL_CATEGORIES = frozenset({
+    "",
+    "other",
+    "unknown",
+    "misc",
+    "miscellaneous",
+})
+
+
+def compute_custom_call_share_pct(
+    rows: Sequence[Any],
+    *,
+    row_to_dict: Callable[[Any], Mapping[str, Any]],
+    prog_total: float | None,
+    session_id: str,
+    client: Any,
+    bypass_cache: bool = False,
+    expressions_by_name: Mapping[str, str] | None = None,
+) -> float:
+  """Computes the percentage of device self-time spent in CustomCall ops.
+
+  Args:
+    rows: Roofline op rows, without the program row.
+    row_to_dict: Converts one row to a dict keyed by column ID.
+    prog_total: The program `total_self_time_percent`. None, or a value up to
+      1.0, means that row values are fractions, so they are scaled by 100.
+    session_id: The session for the op_profile fetch.
+    client: The client for the op_profile fetch.
+    bypass_cache: Whether the op_profile fetch bypasses the cache.
+    expressions_by_name: HLO expressions by op name. If None, op_profile is
+      fetched once, at the first positive-self-time row with an ambiguous
+      category (such as empty or `other`) that needs an expression.
+
+  Returns:
+    The custom-call share in percent, rounded to 2 places, at most 100.
+  """
+  percent_scale = (
+      100.0 if (prog_total is None or prog_total <= 1.0 + 1e-6) else 1.0
+  )
+  custom_call_share_pct = 0.0
+  seen_custom_call_keys: set[tuple[int, str]] = set()
+  for row in rows:
+    row_dict = row_to_dict(row)
+    self_time_pct = _safe_float(row_dict.get("total_self_time_percent"))
+    if self_time_pct <= 0.0:
+      continue
+    op_name = str(row_dict.get("operation") or row_dict.get("hlo_name", ""))
+    op_category = str(
+        row_dict.get("category") or row_dict.get("hlo_category", "")
+    )
+    op_key = (int(_safe_float(row_dict.get("rank"))), op_name)
+    if op_key in seen_custom_call_keys:
+      continue
+    expr = row_expression(row_dict, op_name, None)
+    is_custom = hlo_shape_utils.is_custom_call_op(op_name, op_category, expr)
+    if (
+        not is_custom
+        and not expr
+        and op_category.strip().lower() in _AMBIGUOUS_CUSTOM_CALL_CATEGORIES
+    ):
+      if expressions_by_name is None:
+        expressions_by_name = fetch_op_profile_expressions(
+            session_id, client, bypass_cache
+        )
+      expr = row_expression(row_dict, op_name, expressions_by_name)
+      is_custom = hlo_shape_utils.is_custom_call_op(op_name, op_category, expr)
+    if is_custom:
+      seen_custom_call_keys.add(op_key)
+      custom_call_share_pct += self_time_pct * percent_scale
+  return min(round(custom_call_share_pct, 2), 100.0)
+
+
 def format_custom_call_warning(share_pct: float) -> str:
   """Returns the standard warning string for significant CustomCall self-time."""
   return (
@@ -151,6 +274,63 @@ def _strip_html_tags(text: str) -> str:
   if match:
     return match.group(1).replace("\n", " -> ")
   return re.sub(r"<[^>]+>", "", text).strip()
+
+
+def _check_program_time(
+    program_metrics: dict[str, Any], op_records: Sequence[Mapping[str, Any]]
+) -> str | None:
+  """Flags a Program row whose total time does not match its ops.
+
+  Sets `program_metrics["total_time_suspect"]` and returns a warning when the
+  per-core program time exceeds `_MAX_PLAUSIBLE_PER_CORE_TIME_MS`, when the
+  program time is more than `_MAX_PROGRAM_TO_OPS_TIME_RATIO` times the summed
+  self time of its ops, or when it is smaller than that sum.
+
+  Args:
+    program_metrics: The program metrics dict; updated in place.
+    op_records: All analyzed op records (with `total_self_time_ms`).
+
+  Returns:
+    A warning string, or None when the program time looks consistent.
+  """
+  total_ms = _safe_float(program_metrics.get("total_time_ms"))
+  per_core_ms = _safe_float(program_metrics.get("total_time_per_core_ms"))
+  ops_self_ms = sum(
+      _safe_float(op.get("total_self_time_ms")) for op in op_records
+  )
+  program_metrics["total_time_suspect"] = False
+  reason = None
+  if per_core_ms > _MAX_PLAUSIBLE_PER_CORE_TIME_MS:
+    reason = (
+        f"program time per core is {per_core_ms / 3.6e6:.1f} h, longer than"
+        " any single capture"
+    )
+  elif (
+      ops_self_ms > 0
+      and total_ms > ops_self_ms * _MAX_PROGRAM_TO_OPS_TIME_RATIO
+  ):
+    reason = (
+        f"program time ({total_ms:.3f} ms) is {total_ms / ops_self_ms:.0f}x"
+        f" the summed op self time ({ops_self_ms:.3f} ms)"
+    )
+  elif total_ms > 0 and ops_self_ms > total_ms * (
+      1.0 + _PROGRAM_TIME_REL_TOLERANCE
+  ):
+    reason = (
+        f"program time ({total_ms:.3f} ms) is smaller than the summed op self"
+        f" time ({ops_self_ms:.3f} ms)"
+    )
+  if reason is None:
+    return None
+  program_metrics["total_time_suspect"] = True
+  program_metrics["ops_self_time_ms"] = round(ops_self_ms, 3)
+  return (
+      f"The backend Program row is inconsistent: {reason}. Program-level"
+      " rates and efficiencies, and each op's total_self_time_percent, are"
+      " computed from this time and are not reliable for this session."
+      " Per-op times, FLOPs and bytes do not depend on it; compare ops by"
+      " total_self_time_ms or use get_hlo_stats."
+  )
 
 
 @decorators.cached(expire=86400)
@@ -380,6 +560,9 @@ def get_roofline_model(
         "total_time_ms": round(
             _safe_float(prog_dict.get("total_time")) / 1000.0, 3
         ),
+        "total_time_per_core_ms": round(
+            _safe_float(prog_dict.get("total_time_per_core")) / 1000.0, 3
+        ),
         "flops_provenance": "xla_cost_model",
         "metric_semantics": {
             "measured_memory_bw_gibs": (
@@ -435,8 +618,8 @@ def get_roofline_model(
     expressions_by_name: dict[str, str] | None = None
     # Pick the FLOP rate column once from the program row. The backend sums
     # flops_v2 into measured_flop_rate and model_flops_v2 into
-    # model_flop_rate, so mixing the two columns between the program and its
-    # ops makes the subtraction below meaningless.
+    # model_flop_rate, so reading per-op and program FLOPs from the same column
+    # keeps op-level and program-level accounting consistent.
     flop_rate_key = (
         "measured_flop_rate"
         if _safe_float(prog_dict.get("measured_flop_rate")) > 0
@@ -449,6 +632,10 @@ def get_roofline_model(
       self_time_us = _safe_float(r_dict.get("total_self_time"))
       if self_time_us <= 0:
         continue
+      raw_total_time_us = _safe_float(r_dict.get("total_time"))
+      total_time_us = (
+          raw_total_time_us if raw_total_time_us > 0 else self_time_us
+      )
 
       source_info_raw = r_dict.get("source_info", "")
       cleaned_source = _strip_html_tags(source_info_raw)
@@ -464,34 +651,33 @@ def get_roofline_model(
       derived_flops: float | None = None
       derived_bytes: float | None = None
 
-      if expressions_by_name is None:
-        expressions_by_name = _fetch_op_profile_expressions(
-            session_id, client, bypass_cache
-        )
-      expr = (
-          r_dict.get("expression")
-          or r_dict.get("hlo_expression")
-          or (expressions_by_name.get(op_name) if expressions_by_name else "")
-          or (
-              expressions_by_name.get(op_name.lstrip("%"))
-              if expressions_by_name
-              else ""
+      row_expr = row_expression(r_dict, op_name, None)
+      is_custom = hlo_shape_utils.is_custom_call_op(
+          op_name, op_category, row_expr
+      )
+      needs_expr = not row_expr and (
+          is_custom
+          or str(op_category).strip().lower()
+          in _AMBIGUOUS_CUSTOM_CALL_CATEGORIES
+      )
+      if needs_expr:
+        if expressions_by_name is None:
+          expressions_by_name = fetch_op_profile_expressions(
+              session_id, client, bypass_cache
           )
-          or op_name
-      )
-      is_custom = (
-          op_name.startswith("custom-call")
-          or "custom-call" in op_name.lower()
-          or "custom_call" in op_name.lower()
-          or op_category.lower() in ("custom-call", "custom_call")
-          or "custom-call" in expr.lower()
-          or "custom_call" in expr.lower()
-          or "custom_call_target" in expr.lower()
-      )
-      # Use the same rate column as the program row so that the replaced
-      # FLOPs and the program FLOPs they are subtracted from are comparable.
+        expr = row_expression(r_dict, op_name, expressions_by_name) or op_name
+        if not is_custom:
+          is_custom = hlo_shape_utils.is_custom_call_op(
+              op_name, op_category, expr
+          )
+      else:
+        expr = row_expr or op_name
+      # Use the same rate column as the program row so that per-op FLOPs and
+      # program FLOPs are comparable.
+      # Backend measured/model FLOP rates divide by total_time, not
+      # total_self_time.
       orig_op_flops = _safe_float(r_dict.get(flop_rate_key)) * (
-          self_time_us * 1e3
+          total_time_us * 1e3
       )
       op_bottleneck_intensity = _safe_float(
           r_dict.get("bottleneck_operational_intensity")
@@ -500,18 +686,32 @@ def get_roofline_model(
 
       backend_bound_by = str(r_dict.get("bound_by") or "Unknown")
 
-      if is_custom:
-        derived_flops, derived_bytes, provenance = (
+      # Only derive FLOPs for custom calls that have no backend FLOPs. When the
+      # backend already reports non-zero FLOPs (for example from a declared
+      # cost_estimate or a registered custom-call cost model, already
+      # normalized and multiplied by occurrences), preserve those values.
+      if is_custom and orig_op_flops <= 0:
+        per_exec_flops, per_exec_bytes, derived_provenance = (
             hlo_shape_utils.derive_custom_call_flops_and_bytes(
                 expr, op_category, op_name
             )
         )
+        occurrences = _safe_float(r_dict.get("occurrences"))
+        if occurrences <= 0:
+          occurrences = 1.0
         if (
-            provenance == "derived_from_shapes"
-            and derived_flops
-            and derived_flops > 0
+            derived_provenance == "derived_from_shapes"
+            and per_exec_flops
+            and per_exec_flops > 0
         ):
-          op_flop_rate_gflops = derived_flops / (self_time_us * 1e3)
+          provenance = "derived_from_shapes"
+          derived_flops = per_exec_flops * occurrences
+          derived_bytes = (
+              per_exec_bytes * occurrences
+              if per_exec_bytes and per_exec_bytes > 0
+              else None
+          )
+          op_flop_rate_gflops = derived_flops / (total_time_us * 1e3)
           if peak_flop_rate > 0:
             op_compute_eff = op_flop_rate_gflops / peak_flop_rate
           op_roofline_eff = max(op_compute_eff, op_max_mem_eff)
@@ -533,10 +733,12 @@ def get_roofline_model(
               bound_by_val,
               op_flop_rate_gflops,
               op_intensity,
-              derived_flops / orig_op_flops if orig_op_flops > 0 else None,
+              None,
           )
           if op_roofline_eff > 0:
             op_optimal_flop_rate = op_flop_rate_gflops / op_roofline_eff
+        elif derived_provenance == "xla_cost_model" and not per_exec_flops:
+          provenance = "xla_cost_model"
         else:
           provenance = "opaque_custom_call"
           bound_by_val = "CustomCall (opaque)"
@@ -546,10 +748,6 @@ def get_roofline_model(
           # The op counts 0 FLOPs, so no FLOP-based intensity or rate holds.
           op_bottleneck_intensity = 0.0
           op_optimal_flop_rate = 0.0
-
-      orig_replaced_flops = 0.0
-      if is_custom and (derived_flops or provenance == "opaque_custom_call"):
-        orig_replaced_flops = orig_op_flops
 
       op_records.append({
           "rank": int(_safe_float(r_dict.get("rank"))),
@@ -574,7 +772,6 @@ def get_roofline_model(
           "source_info": cleaned_source,
           "_derived_flops": derived_flops or 0.0,
           "_derived_bytes": derived_bytes or 0.0,
-          "_orig_replaced_flops": orig_replaced_flops,
       })
 
     # Deduplicate operations by (rank, name)
@@ -592,13 +789,9 @@ def get_roofline_model(
     total_derived_bytes = sum(
         op.pop("_derived_bytes", 0.0) for op in unique_op_records
     )
-    total_orig_replaced_flops = sum(
-        op.pop("_orig_replaced_flops", 0.0) for op in unique_op_records
-    )
     for op in op_records:
       op.pop("_derived_flops", None)
       op.pop("_derived_bytes", None)
-      op.pop("_orig_replaced_flops", None)
 
     unique_op_records.sort(key=lambda x: x["total_self_time_ms"], reverse=True)
     top_ops = unique_op_records[:top_n]
@@ -621,47 +814,23 @@ def get_roofline_model(
         )
       if prog_total_time_us > 0:
         prog_time_ns = prog_total_time_us * 1e3
-        orig_prog_flops = _safe_float(prog_dict.get(flop_rate_key)) * (
+        cost_model_flops = _safe_float(prog_dict.get(flop_rate_key)) * (
             prog_time_ns
         )
-        flops_tolerance = _FLOPS_REL_TOLERANCE * orig_prog_flops
-        # The replaced FLOPs come from the same rate column as the program,
-        # so they cannot exceed the program total unless the backend rows
-        # disagree. Do not claim a clean provenance in that case.
-        rates_inconsistent = (
-            total_orig_replaced_flops - orig_prog_flops > flops_tolerance
-        )
-        if rates_inconsistent:
-          logging.warning(
-              "Replaced custom call FLOPs (%g) exceed program FLOPs (%g) from"
-              " column %s for session %s; labelling provenance as mixed.",
-              total_orig_replaced_flops,
-              orig_prog_flops,
-              flop_rate_key,
-              session_id,
-          )
-        # Shape-derived FLOPs replace only the custom calls; every other op
-        # keeps its XLA cost-model FLOPs. Clamp a remainder within tolerance
-        # to 0 before it enters the totals, so "derived_from_shapes" always
-        # pairs with a derived_flops_fraction of 1.0.
-        cost_model_flops = max(0.0, orig_prog_flops - total_orig_replaced_flops)
-        if cost_model_flops <= flops_tolerance:
-          cost_model_flops = 0.0
+        # Shape-derived FLOPs are only added for custom calls whose backend
+        # FLOPs are 0; every other op (including custom calls with non-zero
+        # backend FLOPs) keeps its backend FLOPs unchanged.
         new_prog_flops = cost_model_flops + total_derived_flops
         new_prog_flop_rate = new_prog_flops / prog_time_ns
         derived_flops_fraction = (
             total_derived_flops / new_prog_flops if new_prog_flops > 0 else 0.0
         )
-        if (
-            cost_model_flops > 0
-            or rates_inconsistent
-            or has_opaque_custom_call
-        ):
+        if cost_model_flops > 0 or has_opaque_custom_call:
           prog_flops_provenance = "mixed"
         else:
           prog_flops_provenance = "derived_from_shapes"
         flops_scale = (
-            new_prog_flops / orig_prog_flops if orig_prog_flops > 0 else None
+            new_prog_flops / cost_model_flops if cost_model_flops > 0 else None
         )
 
         prog_compute_eff = (
@@ -742,26 +911,15 @@ def get_roofline_model(
         )
 
     prog_total = _safe_float(prog_dict.get("total_self_time_percent"), 1.0)
-    percent_scale = 100.0 if prog_total <= 1.0 + 1e-6 else 1.0
-    custom_call_share_pct = 0.0
-    seen_custom_call_keys = set()
-    for row in rows[1:]:
-      row_dict = row_to_dict(row.get("c", []))
-      op_name = str(row_dict.get("operation") or row_dict.get("hlo_name", ""))
-      op_category = str(
-          row_dict.get("category") or row_dict.get("hlo_category", "")
-      )
-      op_key = (int(_safe_float(row_dict.get("rank"))), op_name)
-      if op_key in seen_custom_call_keys:
-        continue
-      if op_name.startswith("custom-call") or op_category.lower() in (
-          "custom-call",
-          "custom_call",
-      ):
-        seen_custom_call_keys.add(op_key)
-        val = _safe_float(row_dict.get("total_self_time_percent"))
-        custom_call_share_pct += val * percent_scale
-    custom_call_share_pct = min(round(custom_call_share_pct, 2), 100.0)
+    custom_call_share_pct = compute_custom_call_share_pct(
+        rows[1:],
+        row_to_dict=lambda row: row_to_dict(row.get("c", [])),
+        prog_total=prog_total,
+        session_id=session_id,
+        client=client,
+        bypass_cache=bypass_cache,
+        expressions_by_name=expressions_by_name,
+    )
 
     has_custom_call = has_opaque_custom_call or custom_call_share_pct >= 10.0
     if has_opaque_custom_call and total_derived_flops == 0:
@@ -776,6 +934,9 @@ def get_roofline_model(
         "top_operations": top_ops,
         "total_operations_analyzed": len(unique_op_records),
     }
+    time_warning = _check_program_time(program_metrics, unique_op_records)
+    if time_warning:
+      output["program_time_warning"] = time_warning
     if has_custom_call:
       output["custom_call_share_pct"] = custom_call_share_pct
       output["custom_call_warning"] = format_custom_call_warning(

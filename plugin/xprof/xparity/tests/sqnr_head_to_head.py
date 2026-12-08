@@ -1536,15 +1536,26 @@ def _shards(x: Any) -> tuple[Any, ...]:
 def _on_backend(x: Any, backend: str) -> Any:
   """Returns host array x as an array of `backend`, with the same dtype.
 
+  A dtype that PyTorch does not have (for example int4) stays a host array.
+
   Args:
     x: A host array.
-    backend: `sqnr_stats.BACKEND_NUMPY` or `sqnr_stats.BACKEND_JAX`.
+    backend: One of `sqnr_stats.BACKENDS`.
 
   Raises:
+    ImportError: If the PyTorch backend of `sqnr_stats` is not available.
     ValueError: If backend is another value.
   """
   if backend == sqnr_stats.BACKEND_NUMPY:
     return x
+  if backend == sqnr_stats.BACKEND_TORCH:
+    torch_backend = sqnr_stats.load_backend(backend)
+    if torch_backend is None:
+      raise ImportError("The PyTorch backend of sqnr_stats is not available")
+    try:
+      return torch_backend.from_numpy(np.asarray(x))
+    except TypeError:
+      return x
   if backend != sqnr_stats.BACKEND_JAX:
     raise ValueError(f"Unsupported backend {backend!r}")
   import jax  # pylint: disable=g-import-not-at-top
@@ -1592,7 +1603,8 @@ def run_instance(
         # false red on an honest case, and name it in the checks column.
         report = sqnr.SqnrLeafReport(
             path="",
-            dtype=str(np.asarray(refs[0]).dtype),
+            # The host array: np.asarray fails on some framework dtypes.
+            dtype=str(np.asarray(_shards(data.reference)[0]).dtype),
             status=sqnr.STATUS_ERROR,
             passed=False,
             threshold_db=None,

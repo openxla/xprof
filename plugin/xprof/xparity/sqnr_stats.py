@@ -42,7 +42,7 @@ BACKEND_NUMPY = "numpy"
 BACKEND_JAX = "jax"
 BACKEND_TORCH = "torch"
 # Backends that `sqnr` and its tools can run.
-BACKENDS = (BACKEND_NUMPY, BACKEND_JAX)
+BACKENDS = (BACKEND_NUMPY, BACKEND_JAX, BACKEND_TORCH)
 # Device backend name -> (module name in this package, inline module name).
 BACKEND_MODULES = types.MappingProxyType({
     BACKEND_JAX: ("sqnr_stats_jax", "xparity_sqnr_stats_jax"),
@@ -1151,28 +1151,34 @@ def core_kernel(ops: ArrayOps, dtype: str, n: Any, r: Any, c: Any) -> Any:
   scaled = [_rescaled(ops, dtype, dd[i], fel) for i in range(3)]
   dds = ops.stack([s for s, _ in scaled], 0)
   kd = ops.stack([j for _, j in scaled], 0)
-  ys_el, ky_el, es_el, ke_el = ys, ky, es, ke
+  sig, err = _sum_sq(ops, ys), _sum_sq(ops, es)
+  # A real tile has fel == f, and ys and es are already 0 outside f, so the
+  # element sums equal sig and err. Reuse them: an eager backend does not
+  # remove repeated work the way a compiler does.
+  ky_el, ke_el, sig_el, err_el = ky, ke, sig, err
   if r.shape[-1] > 1:
     # A complex element with one non-finite component is in f but not in fel.
     # Its finite component can set ky and ke far above the elements in fel,
     # and their float squares then flush to 0. Rescale over fel instead.
     ys_el, ky_el = _rescaled(ops, dtype, y, fel)
     es_el, ke_el = _rescaled(ops, dtype, e, fel)
+    # `_rescaled` already sets 0 outside fel.
+    sig_el, err_el = _sum_sq(ops, ys_el), _sum_sq(ops, es_el)
   return (
       ops.sum(f),
       k,
       ops.sum(f & _bits_differ(ops, r, c)),
       _max_bits(ops, e, f),
       (ky, kc, ke),
-      _sum_sq(ops, ys),
-      _sum_sq(ops, es),
+      sig,
+      err,
       ops.compensated_sum(es * ys),
       _sum_sq(ops, cs),
       ops.compensated_sum(cs * ys),
       n_el,
       (ky_el, ke_el),
-      _sum_sq(ops, ops.where(fel, ys_el, 0.0)),
-      _sum_sq(ops, ops.where(fel, es_el, 0.0)),
+      sig_el,
+      err_el,
       minimum,
       s1,
       mu,

@@ -515,6 +515,20 @@ class GetKpiMetricsToolTest(parameterized.TestCase):
     self.assertNotIn("steptime_ms_average", result["step_time_warning"])
     self.assertNotIn("steptime_ms_minimum", result["step_time_warning"])
 
+  def test_get_kpi_metrics_propagates_overview_timeout(self):
+    self.mock_client.fetch.side_effect = TimeoutError("deadline exceeded")
+
+    result = json.loads(get_kpi_metrics_tool.get_kpi_metrics("test_session"))
+
+    self.assertEqual(result["status"], "TIMEOUT")
+    self.assertEqual(result["tool"], "overview_page.json")
+    self.assertIn("hint", result)
+    fetched_tools = [
+        call.kwargs["tool_name"]
+        for call in self.mock_client.fetch.call_args_list
+    ]
+    self.assertEqual(fetched_tools, ["overview_page.json"])
+
 
 if __name__ == "__main__":
   absltest.main()

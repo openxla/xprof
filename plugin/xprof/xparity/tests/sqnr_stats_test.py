@@ -85,7 +85,11 @@ class ModuleTest(absltest.TestCase):
   def test_backends(self):
     self.assertEqual(
         sqnr_stats.BACKENDS,
-        (sqnr_stats.BACKEND_NUMPY, sqnr_stats.BACKEND_JAX),
+        (
+            sqnr_stats.BACKEND_NUMPY,
+            sqnr_stats.BACKEND_JAX,
+            sqnr_stats.BACKEND_TORCH,
+        ),
     )
 
   def test_numpy_ops_follow_the_protocol(self):

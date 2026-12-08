@@ -188,6 +188,18 @@ class DecoratorsTest(unittest.TestCase):
     self.cache.set(error_key, {"error": "Trace file not found"})
     self.assertIs(self.cache.get(error_key), decorators.Cache.UNKNOWN)
 
+  def test_timeout_payload_not_cached(self):
+    """Verifies TIMEOUT results, as dicts or JSON strings, are not cached."""
+    self.cache.set("timeout_dict", {"status": "TIMEOUT", "deadline_s": 60})
+    self.cache.set("timeout_str", '{"status": "TIMEOUT", "deadline_s": 60}')
+    self.assertIs(self.cache.get("timeout_dict"), decorators.Cache.UNKNOWN)
+    self.assertIs(self.cache.get("timeout_str"), decorators.Cache.UNKNOWN)
+
+  def test_partial_payload_not_cached(self):
+    """Verifies PARTIAL results are not cached."""
+    self.cache.set("partial_str", '{"status": "PARTIAL", "deadline_s": 60}')
+    self.assertIs(self.cache.get("partial_str"), decorators.Cache.UNKNOWN)
+
   def test_extract_bypass_cache_positional_and_keyword(self):
     """Verifies bypass_cache is read from either position or keyword."""
     # Signature: (session_id, limit, bypass_cache) -> index 2.

@@ -9,6 +9,7 @@
 #include <limits>
 #include <optional>
 #include <string>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -18,6 +19,7 @@
 #include "absl/container/btree_set.h"
 #include "absl/container/flat_hash_map.h"
 #include "absl/container/flat_hash_set.h"
+#include "absl/functional/function_ref.h"
 #include "absl/log/log.h"
 #include "absl/strings/string_view.h"
 #include "absl/time/time.h"
@@ -30,12 +32,13 @@
 #include "frontend/app/components/trace_viewer_v2/timeline/staged_packed_track.h"
 #include "frontend/app/components/trace_viewer_v2/timeline/time_range.h"
 #include "frontend/app/components/trace_viewer_v2/timeline/timeline.h"
+#include "frontend/app/components/trace_viewer_v2/trace_helper/proto_event_ref.h"
 #include "frontend/app/components/trace_viewer_v2/trace_helper/trace_event.h"
 
 namespace traceviewer {
 
-// Package-private incremental ingestion state. Method definitions live in
-// `data_provider.cc`.
+// Package-private incremental ingestion state shared between `data_provider.cc`
+// and `data_provider_packed.cc`. Method definitions live in `data_provider.cc`.
 struct DataProvider::IncrementalState {
   struct EventBatch {
     absl::flat_hash_map<std::pair<ProcessId, ThreadId>,
@@ -87,12 +90,33 @@ struct DataProvider::IncrementalState {
                               pinned_event_ids = nullptr);
   bool ShouldFlushTimeline(const Timeline& timeline,
                            TimelineFlushMode flush_mode, absl::Time now) const;
+  bool IsDeferredByAnimationOrLargeFlushCooldown(const Timeline& timeline,
+                                                 absl::Time now) const;
+  void MergeUserExpandedStates(const std::vector<Group>& groups);
+  void RecordFlush(Timeline& timeline, const DataProvider& provider,
+                   const TimeBounds& bounds, size_t flushed_events,
+                   size_t flushed_processes);
   void UpdateTimeRanges(Timeline& timeline, const TimeBounds& batch_bounds,
                         bool has_known_tracks);
   void FlushTimeline(Timeline& timeline, DataProvider& provider);
+  void MergeRanges(const std::optional<std::pair<Milliseconds, Milliseconds>>&
+                       incoming_full_timespan,
+                   const std::optional<std::pair<Milliseconds, Milliseconds>>&
+                       incoming_visible_range_from_url);
+  void ResetForEmptyTrace();
 };
 
 namespace internal {
+
+// Minimum elapsed time between consecutive large progressive flushes.
+inline constexpr absl::Duration kLargeFlushCooldownInterval =
+    absl::Milliseconds(250);
+// Event count threshold above which progressive flushes apply cooldown
+// throttling.
+inline constexpr size_t kLargeFlushEventThreshold = 250000;
+
+// Track name used for source-code flame tracks that bind to XLA Ops/Modules.
+inline constexpr absl::string_view kSourceCode = "Source code";
 
 // Base offset for process sort indices of devices not ranked into an MPMD
 // stage. Offsets unranked devices past stage ranks with headroom for PID
@@ -258,13 +282,27 @@ int GetEventFlameChartLevel(const EndpointT& e,
   const int start = level_info.start_level;
   const int end = level_info.end_level;
   const Microseconds ts = GetEndpointTs(e);
+  using CleanEndpointT = std::decay_t<EndpointT>;
+  constexpr bool kIsTraceEventPtr =
+      std::is_same_v<CleanEndpointT, TraceEvent*> ||
+      std::is_same_v<CleanEndpointT, const TraceEvent*>;
+  bool is_async = false;
+  if constexpr (kIsTraceEventPtr) {
+    is_async = e->is_async;
+  }
 
   // Search from deepest level up.
   for (int lvl = end - 1; lvl >= start; --lvl) {
     const Group* grp = data.FindGroupForLevel(lvl);
     if (grp != nullptr) {
-      if (e->is_async ? grp->name != e->name : grp->tid != e->tid) {
-        continue;
+      if constexpr (kIsTraceEventPtr) {
+        if (is_async ? grp->name != e->name : grp->tid != e->tid) {
+          continue;
+        }
+      } else {
+        if (grp->tid != GetEndpointTid(e)) {
+          continue;
+        }
       }
     }
     if (data.FindEventIndexAt(lvl, ts) >= 0) return lvl;
@@ -272,7 +310,7 @@ int GetEventFlameChartLevel(const EndpointT& e,
 
   // If no covering event was found in the sync thread's levels, check if an
   // async track under the same process and thread covers this timestamp.
-  if (!e->is_async) {
+  if (!is_async) {
     const ProcessId pid = GetEndpointPid(e);
     const ThreadId tid = GetEndpointTid(e);
     const auto it_pid = async_track_levels.find(pid);
@@ -309,10 +347,10 @@ inline void PrepareTimelineDataForCommit(FlameChartTimelineData& data) {
   data.ShrinkToFit();
 }
 
-inline void PopulateCounterTrack(
-    ProcessId pid, absl::string_view name,
-    absl::Span<const CounterEvent* const> events, int& current_level,
-    FlameChartTimelineData& data, TimeBounds& bounds, int parent_index = -1) {
+inline void FinalizeCounterTrack(ProcessId pid, absl::string_view name,
+                                 CounterData counter_data, int& current_level,
+                                 FlameChartTimelineData& data,
+                                 TimeBounds& bounds, int parent_index) {
   Group group;
   group.type = Group::Type::kCounter;
   group.name = std::string(name);
@@ -325,6 +363,33 @@ inline void PopulateCounterTrack(
   group.expanded = true;
   group.level_count = 1;
 
+  if (!counter_data.values.empty()) {
+    // Timestamps are sorted, so we can just look at the first and last
+    // elements.
+    bounds.min = std::min(bounds.min, counter_data.timestamps.front());
+    bounds.max = std::max(bounds.max, counter_data.timestamps.back());
+  }
+
+  const int child_index = static_cast<int>(data.groups.size());
+  group.is_empty = counter_data.values.empty();
+  data.groups.push_back(std::move(group));
+
+  if (parent_index != -1) {
+    data.groups[parent_index].child_indices.push_back(child_index);
+  }
+
+  data.counter_data_by_group_index[child_index] = std::move(counter_data);
+
+  // Increment the level by one for the next group. This will be used for binary
+  // search for the visible groups.
+  ++current_level;
+}
+
+inline void PopulateCounterTrack(ProcessId pid, absl::string_view name,
+                                 absl::Span<const CounterEvent* const> events,
+                                 int& current_level,
+                                 FlameChartTimelineData& data,
+                                 TimeBounds& bounds, int parent_index = -1) {
   size_t total_entries = 0;
   // The number of counter events per counter track won't be too large, so
   // it's fine to iterate twice to reserve vector capacity.
@@ -359,26 +424,28 @@ inline void PopulateCounterTrack(
         std::max(counter_data.max_value, event->max_value);
   }
 
-  if (!counter_data.values.empty()) {
-    // Timestamps are sorted, so we can just look at the first and last
-    // elements.
-    bounds.min = std::min(bounds.min, counter_data.timestamps.front());
-    bounds.max = std::max(bounds.max, counter_data.timestamps.back());
+  FinalizeCounterTrack(pid, name, std::move(counter_data), current_level, data,
+                       bounds, parent_index);
+}
+
+// Moves a single owned `CounterEvent` directly into `data` without copying its
+// timestamp/value buffers. Leaves `CounterData` min/max defaults intact when
+// `event.timestamps` is empty.
+inline void PopulateCounterTrack(ProcessId pid, absl::string_view name,
+                                 CounterEvent event, int& current_level,
+                                 FlameChartTimelineData& data,
+                                 TimeBounds& bounds, int parent_index = -1) {
+  CounterData counter_data;
+  counter_data.event_stats = std::move(event.event_stats);
+  counter_data.unit = event.unit;
+  if (!event.timestamps.empty()) {
+    counter_data.timestamps = std::move(event.timestamps);
+    counter_data.values = std::move(event.values);
+    counter_data.min_value = event.min_value;
+    counter_data.max_value = event.max_value;
   }
-
-  int child_index = static_cast<int>(data.groups.size());
-  group.is_empty = counter_data.values.empty();
-  data.groups.push_back(std::move(group));
-
-  if (parent_index != -1) {
-    data.groups[parent_index].child_indices.push_back(child_index);
-  }
-
-  data.counter_data_by_group_index[child_index] = std::move(counter_data);
-
-  // Increment the level by one for the next group. This will be used for binary
-  // search for the visible groups.
-  ++current_level;
+  FinalizeCounterTrack(pid, name, std::move(counter_data), current_level, data,
+                       bounds, parent_index);
 }
 
 template <typename EventT>
@@ -402,10 +469,14 @@ std::vector<ProcessId> GetSortedProcessIds(
   for (const auto& [key, _] : trace_info.thread_names) {
     pid_set.insert(key.first);
   }
-  using FlowItem = typename TraceInformation<EventT>::FlowItem;
-  for (const auto& [_, events] : trace_info.flow_events_by_id) {
-    for (const FlowItem& event : events) {
-      pid_set.insert(GetEndpointPid(event));
+  // ProtoEventRef flows are extracted during per-process track packing after
+  // PID ordering, so only legacy TraceEvent flow maps contribute extra PIDs.
+  if constexpr (!std::is_same_v<EventT, ProtoEventRef>) {
+    using FlowItem = typename TraceInformation<EventT>::FlowItem;
+    for (const auto& [_, events] : trace_info.flow_events_by_id) {
+      for (const FlowItem& event : events) {
+        pid_set.insert(GetEndpointPid(event));
+      }
     }
   }
   for (const auto& [pid, _] : known_threads) {
@@ -444,6 +515,281 @@ std::vector<ProcessId> GetSortedProcessIds(
                                 get_process_name(b), a, b);
   });
   return pids;
+}
+
+inline Microseconds CounterEventFirstTimestamp(const CounterEvent& event) {
+  return event.timestamps.empty() ? std::numeric_limits<Microseconds>::max()
+                                  : event.timestamps.front();
+}
+
+inline void SortCounterEvents(std::vector<const CounterEvent*>& events) {
+  absl::c_stable_sort(events, [](const CounterEvent* a, const CounterEvent* b) {
+    return CounterEventFirstTimestamp(*a) < CounterEventFirstTimestamp(*b);
+  });
+}
+
+inline void SortCounterIndices(std::vector<size_t>& indices,
+                               absl::Span<const CounterEvent> counter_storage) {
+  absl::c_stable_sort(indices, [&](size_t a, size_t b) {
+    return CounterEventFirstTimestamp(counter_storage[a]) <
+           CounterEventFirstTimestamp(counter_storage[b]);
+  });
+}
+
+inline void UpdateFlowCategories(
+    const absl::btree_map<int, int>& flow_category_counts,
+    std::vector<int>& present_flow_categories) {
+  present_flow_categories.clear();
+  for (const auto& [category, _] : flow_category_counts) {
+    present_flow_categories.push_back(category);
+  }
+}
+
+struct ProcessTrackPresence {
+  bool has_thread_tracks = false;
+  bool has_known_counters = false;
+};
+
+template <typename EventT>
+ProcessTrackPresence CheckProcessTrackPresence(
+    ProcessId pid, bool has_sync_events, bool has_async_events,
+    bool has_counter_events, const TraceInformation<EventT>& trace_info,
+    const absl::btree_set<std::pair<ProcessId, ThreadId>>& known_threads,
+    const absl::btree_map<ProcessId, absl::btree_set<std::string>>&
+        known_counters,
+    const absl::btree_map<ProcessId, absl::btree_set<std::string>>&
+        known_async_tracks) {
+  const auto it_thread_names = trace_info.thread_names.lower_bound({pid, 0});
+  const bool has_named_threads =
+      (it_thread_names != trace_info.thread_names.end() &&
+       it_thread_names->first.first == pid);
+  const auto it_known_threads = known_threads.lower_bound({pid, 0});
+  const bool has_known_threads = (it_known_threads != known_threads.end() &&
+                                  it_known_threads->first == pid);
+  const bool has_known_async = known_async_tracks.contains(pid);
+  return ProcessTrackPresence{
+      .has_thread_tracks = has_sync_events || has_named_threads ||
+                           has_known_threads || has_async_events ||
+                           has_known_async,
+      .has_known_counters = has_counter_events || known_counters.contains(pid),
+  };
+}
+
+struct ProcessHeaderGroup {
+  std::string group_name;
+  int start_level = 0;
+  int group_index = 0;
+};
+
+template <typename EventT>
+ProcessHeaderGroup EmitProcessHeaderGroup(
+    ProcessId pid, const TraceInformation<EventT>& trace_info,
+    const ExpandedStateMap& expanded_states, int current_level,
+    FlameChartTimelineData& data) {
+  std::string process_group_name;
+  if (const auto it = trace_info.process_names.find(pid);
+      it != trace_info.process_names.end()) {
+    process_group_name = it->second;
+  } else {
+    process_group_name = GetDefaultProcessName(pid);
+  }
+
+  const bool process_expanded =
+      FindExpandedState(
+          expanded_states,
+          {{kProcessNestingLevel, process_group_name, ""}, /*is_async=*/false})
+          .value_or(trace_info.expand_all_processes_by_default ||
+                    data.groups.empty());
+
+  std::string track_subtitle;
+
+  const size_t separator_pos = process_group_name.find(' ');
+  if (separator_pos != std::string::npos) {
+    track_subtitle = process_group_name.substr(0, separator_pos);
+  }
+
+  const int process_index = static_cast<int>(data.groups.size());
+  data.groups.push_back({.name = process_group_name,
+                         .subtitle = std::move(track_subtitle),
+                         .start_level = current_level,
+                         .nesting_level = kProcessNestingLevel,
+                         .expanded = process_expanded,
+                         .parent_index = -1,
+                         .pid = pid});
+  return ProcessHeaderGroup{.group_name = std::move(process_group_name),
+                            .start_level = current_level,
+                            .group_index = process_index};
+}
+
+inline void FinalizeProcessHeaderGroup(bool is_mpmd,
+                                       const ProcessHeaderGroup& header,
+                                       int current_level,
+                                       FlameChartTimelineData& data) {
+  if (is_mpmd &&
+      data.groups.size() == static_cast<size_t>(header.group_index + 1)) {
+    data.groups.pop_back();
+  } else {
+    data.groups[header.group_index].level_count =
+        current_level - header.start_level;
+    data.groups[header.group_index].has_children =
+        !data.groups[header.group_index].child_indices.empty();
+  }
+}
+
+// Resolves whether the `"TEC Tracks"` container group should start expanded.
+// Checks explicit saved expanded state first; outside an initial streaming
+// load, defaults to expanded only when transitioning from an expanded
+// standalone single sync TEC track present in `tec_tids`.
+template <typename EventT>
+bool ResolveTecGroupExpandedState(
+    const TraceInformation<EventT>& trace_info,
+    const ExpandedStateMap& expanded_states,
+    const ObservedTrackLevels& observed_track_levels,
+    bool is_initial_incremental_load, ProcessId pid,
+    const std::string& process_group_name,
+    absl::Span<const ThreadId> tec_tids) {
+  const ExpandedStateKey tec_group_key{
+      {kThreadNestingLevel, kTecTracksGroupName, process_group_name},
+      /*is_async=*/false};
+  if (const std::optional<bool> explicit_expanded =
+          FindExpandedState(expanded_states, tec_group_key);
+      explicit_expanded.has_value()) {
+    return *explicit_expanded;
+  }
+  if (is_initial_incremental_load) {
+    return false;
+  }
+  return observed_track_levels
+      .FindSingleTecTransitionExpanded(
+          process_group_name, pid, tec_tids, expanded_states,
+          [&](ThreadId tid) {
+            return GetResolvedThreadName(trace_info, pid, tid);
+          })
+      .value_or(false);
+}
+
+// Resolves the expanded state for a sync or async thread track, respecting
+// explicit saved state, default-collapsed track rules, observed multi-level
+// history, and single-to-grouped TEC alternate keys.
+template <typename EventT>
+bool ResolveThreadTrackExpandedState(
+    const TraceInformation<EventT>& trace_info,
+    const ExpandedStateMap& expanded_states,
+    const ObservedTrackLevels& observed_track_levels, ProcessId pid,
+    ThreadId tid, const std::string& thread_group_name,
+    absl::string_view process_group_name, const std::string& parent_group_name,
+    int nesting_level, int current_levels, bool is_async,
+    bool is_tec_subtrack) {
+  const bool is_default_collapsed_track =
+      (nesting_level == kThreadNestingLevel || is_tec_subtrack) &&
+      trace_info.default_collapsed_track_names != nullptr &&
+      trace_info.default_collapsed_track_names->contains(thread_group_name);
+  int effective_level_count = current_levels;
+  if (is_default_collapsed_track && current_levels == 1) {
+    const int observed_levels =
+        is_async ? observed_track_levels.GetForAsyncTrack(process_group_name,
+                                                          thread_group_name)
+                 : observed_track_levels.GetForThreadTrack(
+                       process_group_name, thread_group_name, pid, tid);
+    effective_level_count = std::max(current_levels, observed_levels);
+  }
+  const bool fallback_expanded =
+      !is_default_collapsed_track || effective_level_count == 1;
+  const ExpandedStateKey state_key{
+      {nesting_level, thread_group_name, parent_group_name}, is_async};
+  std::optional<GroupKey> alternate_sync_key;
+  if (!is_async && IsTecTrack(thread_group_name)) {
+    alternate_sync_key =
+        is_tec_subtrack
+            ? MakeThreadGroupKey(process_group_name, thread_group_name)
+            : MakeTecSubTrackKey(process_group_name, thread_group_name);
+  }
+  return FindExpandedState(expanded_states, state_key, alternate_sync_key)
+      .value_or(fallback_expanded);
+}
+
+// Emits collected TEC tracks for `pid`: a single TEC track is emitted directly
+// under `process_index`; two or more are grouped under a `"TEC Tracks"` parent
+// that defaults to collapsed unless transitioning from an expanded standalone
+// single sync TEC track.
+template <typename EventT>
+void EmitTecTracksGroup(
+    const TraceInformation<EventT>& trace_info,
+    const ExpandedStateMap& expanded_states,
+    const ObservedTrackLevels& observed_track_levels,
+    bool is_initial_incremental_load, ProcessId pid,
+    const std::string& process_group_name, int process_index,
+    absl::Span<const ThreadId> tec_tids, int& current_level,
+    FlameChartTimelineData& data,
+    absl::FunctionRef<void(size_t tec_index,
+                           const std::string& parent_group_name,
+                           int parent_index, int nesting_level)>
+        emit_track) {
+  if (tec_tids.empty()) {
+    return;
+  }
+  if (tec_tids.size() == 1) {
+    emit_track(/*tec_index=*/0, process_group_name, process_index,
+               kThreadNestingLevel);
+    return;
+  }
+  const bool tec_group_expanded = ResolveTecGroupExpandedState(
+      trace_info, expanded_states, observed_track_levels,
+      is_initial_incremental_load, pid, process_group_name, tec_tids);
+  const int tec_group_index = static_cast<int>(data.groups.size());
+  const int tec_start_level = current_level;
+  data.groups.push_back({.type = Group::Type::kFlame,
+                         .name = std::string(kTecTracksGroupName),
+                         .start_level = tec_start_level,
+                         .nesting_level = kThreadNestingLevel,
+                         .expanded = tec_group_expanded,
+                         .parent_index = process_index,
+                         .has_children = true,
+                         .pid = pid});
+  data.groups[process_index].child_indices.push_back(tec_group_index);
+
+  const std::string tec_parent_group_name =
+      MakeScopedParentName(process_group_name, kTecTracksGroupName);
+  for (size_t i = 0; i < tec_tids.size(); ++i) {
+    emit_track(i, tec_parent_group_name, tec_group_index,
+               kSubTrackNestingLevel);
+  }
+  data.groups[tec_group_index].level_count = current_level - tec_start_level;
+}
+
+template <typename EventT>
+bool IsUnrankedMpmdProcess(ProcessId pid,
+                           const TraceInformation<EventT>& trace_info) {
+  if (trace_info.process_sort_indices.empty()) {
+    return false;
+  }
+  const auto it_sort = trace_info.process_sort_indices.find(pid);
+  return it_sort == trace_info.process_sort_indices.end() ||
+         it_sort->second >= kMpmdUnrankedSortIndexBase;
+}
+
+// Returns true if an empty sync thread track should be omitted in MPMD mode.
+// Precondition: `trace_info.is_mpmd` is true and the track has no events.
+template <typename EventT>
+bool ShouldSkipEmptyMpmdSyncTrack(
+    ProcessId pid, ThreadId tid, absl::string_view thread_name,
+    absl::string_view resolved_thread_name,
+    absl::string_view process_group_name, bool is_unranked_mpmd_process,
+    const TraceInformation<EventT>& trace_info,
+    const ObservedTrackLevels& observed_track_levels) {
+  if (is_unranked_mpmd_process) {
+    return true;
+  }
+  const auto it_xla_tid = trace_info.xla_modules_tids.find(pid);
+  const bool is_primary_mpmd_track =
+      (thread_name == kXlaModules ||
+       (it_xla_tid != trace_info.xla_modules_tids.end() &&
+        it_xla_tid->second == tid));
+  if (is_primary_mpmd_track) {
+    return false;
+  }
+  return observed_track_levels.GetForThreadTrack(
+             process_group_name, resolved_thread_name, pid, tid) == 0;
 }
 
 // Converts a floating-point picosecond value to `uint64_t`, clamping non-finite

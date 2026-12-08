@@ -6,6 +6,7 @@
 #include <utility>
 #include <vector>
 
+#include <gmock/gmock.h>
 #include <gtest/gtest.h>
 #include "absl/container/flat_hash_map.h"
 #include "tsl/profiler/lib/context_types.h"
@@ -1732,6 +1733,53 @@ TEST(TraceEventParserCoreTest,
   EXPECT_DOUBLE_EQ(overview.flame_events[2].dur, 0.8);
   EXPECT_EQ(overview.flame_events[3].ph, Phase::kComplete);
   EXPECT_DOUBLE_EQ(overview.flame_events[3].dur, 0.2);
+}
+
+TEST(TraceEventParserCoreTest,
+     DecodeCounterEventSeriesNegativeDeltasSortAndTrackPeak) {
+  const std::vector<std::string> interned = {"", "hbm_usage", "bytes"};
+  xprof::TraceEventSeries series;
+  series.mutable_metadata()->set_process_id(3);
+  series.mutable_metadata()->set_name_ref(1);
+  series.mutable_metadata()->set_event_stats_ref(2);
+
+  // Sample 0: 500000 ps (0.5 us) -> 10.0
+  // Sample 1: -300000 ps -> 200000 ps (0.2 us) -> 20.0
+  // Sample 2: -500000 ps -> clamped to 0 ps (0.0 us) -> 30.0
+  // Sample 3: +0 ps -> 0 ps (0.0 us) -> 40.0 (checks stable tie ordering)
+  series.add_deltas(500000ULL);
+  series.add_deltas(static_cast<uint64_t>(-300000LL));
+  series.add_deltas(static_cast<uint64_t>(-500000LL));
+  series.add_deltas(0ULL);
+  series.add_event_metadata()->set_counter_value_double(10.0);
+  series.add_event_metadata()->set_counter_value_double(20.0);
+  series.add_event_metadata()->set_counter_value_uint64(30ULL);
+  series.add_event_metadata()->set_counter_value_double(40.0);
+
+  uint64_t max_end_ps = 100000ULL;
+  CounterEvent ev = DecodeCounterEventSeries(
+      series,
+      [&](uint32_t ref) -> absl::string_view {
+        return ref < interned.size() ? absl::string_view(interned[ref]) : "";
+      },
+      &max_end_ps);
+
+  EXPECT_EQ(ev.pid, 3u);
+  EXPECT_EQ(ev.name, "hbm_usage");
+  EXPECT_EQ(ev.event_stats, "bytes");
+  EXPECT_EQ(max_end_ps, 500000ULL);
+  EXPECT_THAT(ev.timestamps, ::testing::ElementsAre(0.0, 0.0, 0.2, 0.5));
+  EXPECT_THAT(ev.values, ::testing::ElementsAre(30.0, 40.0, 20.0, 10.0));
+  EXPECT_DOUBLE_EQ(ev.min_value, 10.0);
+  EXPECT_DOUBLE_EQ(ev.max_value, 40.0);
+
+  ParsedTraceEvents parsed;
+  ProcessCounterEventSeries(series, interned, parsed);
+  ASSERT_EQ(parsed.counter_events.size(), 1u);
+  EXPECT_THAT(parsed.counter_events[0].timestamps,
+              ::testing::ElementsAre(0.0, 0.0, 0.2, 0.5));
+  EXPECT_THAT(parsed.counter_events[0].values,
+              ::testing::ElementsAre(30.0, 40.0, 20.0, 10.0));
 }
 }  // namespace
 }  // namespace traceviewer

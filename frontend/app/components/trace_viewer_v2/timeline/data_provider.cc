@@ -213,22 +213,34 @@ void UpdateTimelineTimeRanges(
 namespace {
 
 using ::traceviewer::internal::AsyncTrackLevels;
+using ::traceviewer::internal::CheckProcessTrackPresence;
 using ::traceviewer::internal::ClearTimelineForEmptyTrace;
 using ::traceviewer::internal::CompareThreadsForSort;
 using ::traceviewer::internal::CompareTrackMetadata;
-using ::traceviewer::internal::GetDefaultProcessName;
+using ::traceviewer::internal::EmitProcessHeaderGroup;
+using ::traceviewer::internal::EmitTecTracksGroup;
+using ::traceviewer::internal::FinalizeProcessHeaderGroup;
 using ::traceviewer::internal::GetDefaultThreadName;
 using ::traceviewer::internal::GetEventFlameChartLevel;
 using ::traceviewer::internal::GetFlowColorForCategory;
 using ::traceviewer::internal::GetResolvedThreadName;
 using ::traceviewer::internal::GetSortedProcessIds;
 using ::traceviewer::internal::GetTop5FlowCategories;
-using ::traceviewer::internal::kMpmdUnrankedSortIndexBase;
+using ::traceviewer::internal::IsUnrankedMpmdProcess;
+using ::traceviewer::internal::kLargeFlushCooldownInterval;
+using ::traceviewer::internal::kLargeFlushEventThreshold;
+using ::traceviewer::internal::kSourceCode;
 using ::traceviewer::internal::kSyntheticOpenSpanTidBit;
 using ::traceviewer::internal::MergeProcessSortIndices;
 using ::traceviewer::internal::PopulateCounterTrack;
+using ::traceviewer::internal::ProcessHeaderGroup;
+using ::traceviewer::internal::ProcessTrackPresence;
 using ::traceviewer::internal::ResolveThreadName;
+using ::traceviewer::internal::ResolveThreadTrackExpandedState;
+using ::traceviewer::internal::ShouldSkipEmptyMpmdSyncTrack;
+using ::traceviewer::internal::SortCounterEvents;
 using ::traceviewer::internal::ThreadLevelInfo;
+using ::traceviewer::internal::UpdateFlowCategories;
 using ::traceviewer::internal::UpdateTimelineTimeRanges;
 
 constexpr size_t kDefaultMaxTrackEvents = 262144;
@@ -638,7 +650,6 @@ void AppendEventToTimelineData(
     data.sparse_entry_group_ids.Append(entry_idx, event->group_id);
   }
 
-  constexpr absl::string_view kSourceCode = "Source code";
   constexpr absl::string_view kDataMotionNameArg = "Name";
   const absl::string_view hlo_op = GetEventArg(event, kHloOp);
   const absl::string_view hlo_module = GetEventArg(event, kHloModule);
@@ -2524,7 +2535,7 @@ void RefreshCachedTrackHloModules(
     CachedThreadTrack& cached, const TraceInformation<TraceEvent>& trace_info,
     absl::string_view thread_name, Microseconds min_dirty_xla_ts) {
   const bool is_xla_ops_thread = thread_name == kXlaOps;
-  const bool is_source_thread = thread_name == "Source code";
+  const bool is_source_thread = thread_name == kSourceCode;
   const bool is_data_motion_layer = thread_name == kComputeUtilization ||
                                     thread_name == kDataMotionLayersUtilization;
   if (!is_xla_ops_thread && !is_source_thread && !is_data_motion_layer) return;
@@ -2561,7 +2572,7 @@ void RefreshCachedTrackHloOps(CachedThreadTrack& cached,
                               const TraceInformation<TraceEvent>& trace_info,
                               absl::string_view thread_name,
                               Microseconds min_dirty_xla_ops_ts) {
-  if (thread_name != "Source code") return;
+  if (thread_name != kSourceCode) return;
 
   const size_t n = cached.size();
   FlameChartTimelineData& e = cached.entries;
@@ -2708,33 +2719,10 @@ void PopulateThreadTrack(TimelineBuildContext& ctx, ProcessId pid, ThreadId tid,
     }
   }
 
-  const bool is_default_collapsed_track =
-      (nesting_level == kThreadNestingLevel || options.is_tec_subtrack) &&
-      ctx.trace_info.default_collapsed_track_names != nullptr &&
-      ctx.trace_info.default_collapsed_track_names->contains(thread_group_name);
-  int effective_level_count = current_levels;
-  if (is_default_collapsed_track && current_levels == 1) {
-    const int observed_levels =
-        is_async ? ctx.observed_track_levels.GetForAsyncTrack(
-                       process_group_name, thread_group_name)
-                 : ctx.observed_track_levels.GetForThreadTrack(
-                       process_group_name, thread_group_name, pid, tid);
-    effective_level_count = std::max(current_levels, observed_levels);
-  }
-  const bool fallback_expanded =
-      !is_default_collapsed_track || effective_level_count == 1;
-  const ExpandedStateKey state_key{
-      {nesting_level, thread_group_name, parent_group_name}, is_async};
-  std::optional<GroupKey> alternate_sync_key;
-  if (!is_async && IsTecTrack(thread_group_name)) {
-    alternate_sync_key =
-        options.is_tec_subtrack
-            ? MakeThreadGroupKey(process_group_name, thread_group_name)
-            : MakeTecSubTrackKey(process_group_name, thread_group_name);
-  }
-  ctx.data.groups[child_index].expanded =
-      FindExpandedState(ctx.expanded_states, state_key, alternate_sync_key)
-          .value_or(fallback_expanded);
+  ctx.data.groups[child_index].expanded = ResolveThreadTrackExpandedState(
+      ctx.trace_info, ctx.expanded_states, ctx.observed_track_levels, pid, tid,
+      thread_group_name, process_group_name, parent_group_name, nesting_level,
+      current_levels, is_async, options.is_tec_subtrack);
 }
 
 struct ProcessEventGroups {
@@ -2844,39 +2832,6 @@ void PopulateAsyncProcessTracks(
   }
 }
 
-// Resolves whether the `"TEC Tracks"` container group should start expanded.
-// Checks explicit saved expanded state first; outside an initial streaming
-// load, defaults to expanded only when transitioning from an expanded
-// standalone single sync TEC track present in `tec_tracks`.
-bool ResolveTecGroupExpandedState(const TimelineBuildContext& ctx,
-                                  ProcessId pid,
-                                  const std::string& process_group_name,
-                                  absl::Span<const TecTrackEvents> tec_tracks) {
-  const ExpandedStateKey tec_group_key{
-      {kThreadNestingLevel, kTecTracksGroupName, process_group_name},
-      /*is_async=*/false};
-  if (const std::optional<bool> explicit_expanded =
-          FindExpandedState(ctx.expanded_states, tec_group_key);
-      explicit_expanded.has_value()) {
-    return *explicit_expanded;
-  }
-  if (ctx.is_initial_incremental_load) {
-    return false;
-  }
-  std::vector<ThreadId> tec_tids;
-  tec_tids.reserve(tec_tracks.size());
-  for (const TecTrackEvents& track : tec_tracks) {
-    tec_tids.push_back(track.tid);
-  }
-  return ctx.observed_track_levels
-      .FindSingleTecTransitionExpanded(
-          process_group_name, pid, tec_tids, ctx.expanded_states,
-          [&](ThreadId tid) {
-            return GetResolvedThreadName(ctx.trace_info, pid, tid);
-          })
-      .value_or(false);
-}
-
 // Emits the collected TEC tracks for `pid`: a single TEC track is emitted as a
 // regular thread track; two or more are grouped under a `"TEC Tracks"` parent
 // with the children at `kSubTrackNestingLevel`. `"TEC Tracks"` defaults to
@@ -2887,37 +2842,24 @@ void PopulateTecTracks(TimelineBuildContext& ctx, ProcessId pid,
                        const std::string& process_group_name,
                        absl::Span<const TecTrackEvents> tec_tracks,
                        int parent_index) {
-  if (tec_tracks.empty()) {
-    return;
-  }
-
-  if (tec_tracks.size() == 1) {
-    PopulateThreadTrack(ctx, pid, tec_tracks[0].tid, tec_tracks[0].events,
-                        process_group_name, {.parent_index = parent_index});
-    return;
-  }
-
-  const bool tec_group_expanded =
-      ResolveTecGroupExpandedState(ctx, pid, process_group_name, tec_tracks);
-  const int tec_group_index = static_cast<int>(ctx.data.groups.size());
-  const int tec_start_level = ctx.current_level;
-  ctx.data.groups.push_back({.type = Group::Type::kFlame,
-                             .name = kTecTracksGroupName,
-                             .start_level = tec_start_level,
-                             .nesting_level = kThreadNestingLevel,
-                             .expanded = tec_group_expanded,
-                             .parent_index = parent_index,
-                             .has_children = true,
-                             .pid = pid});
-  ctx.data.groups[parent_index].child_indices.push_back(tec_group_index);
-
+  std::vector<ThreadId> tec_tids;
+  // NOMUTANTS(SBR): Preallocation hint; functionally identical without reserve.
+  tec_tids.reserve(tec_tracks.size());
   for (const TecTrackEvents& track : tec_tracks) {
-    PopulateThreadTrack(
-        ctx, pid, track.tid, track.events, process_group_name,
-        {.parent_index = tec_group_index, .is_tec_subtrack = true});
+    tec_tids.push_back(track.tid);
   }
-  ctx.data.groups[tec_group_index].level_count =
-      ctx.current_level - tec_start_level;
+  EmitTecTracksGroup(
+      ctx.trace_info, ctx.expanded_states, ctx.observed_track_levels,
+      ctx.is_initial_incremental_load, pid, process_group_name, parent_index,
+      tec_tids, ctx.current_level, ctx.data,
+      [&](size_t i, const std::string& /*parent_group_name*/,
+          int parent_group_index, int nesting_level) {
+        PopulateThreadTrack(
+            ctx, pid, tec_tracks[i].tid, tec_tracks[i].events,
+            process_group_name,
+            {.parent_index = parent_group_index,
+             .is_tec_subtrack = (nesting_level == kSubTrackNestingLevel)});
+      });
 }
 
 // Populates standard sync thread tracks for a process, sorted according to
@@ -2938,12 +2880,8 @@ void PopulateSyncProcessTracks(
     return CompareThreadsForSort(pid, ctx.trace_info, a, b);
   });
 
-  const auto it_xla_tid = ctx.trace_info.xla_modules_tids.find(pid);
-  const auto it_sort = ctx.trace_info.process_sort_indices.find(pid);
   const bool is_unranked_mpmd_process =
-      !ctx.trace_info.process_sort_indices.empty() &&
-      (it_sort == ctx.trace_info.process_sort_indices.end() ||
-       it_sort->second >= kMpmdUnrankedSortIndexBase);
+      IsUnrankedMpmdProcess(pid, ctx.trace_info);
 
   std::vector<TecTrackEvents> tec_tracks;
   for (const ThreadId tid : sorted_tids) {
@@ -2968,19 +2906,12 @@ void PopulateSyncProcessTracks(
 
     const bool is_tec = IsTecTrack(thread_name);
     if (ctx.trace_info.is_mpmd && events.empty() && !has_cached_events) {
-      if (is_unranked_mpmd_process) {
+      const std::string resolved_name = ResolveThreadName(thread_name, tid);
+      if (ShouldSkipEmptyMpmdSyncTrack(pid, tid, thread_name, resolved_name,
+                                       process_group_name,
+                                       is_unranked_mpmd_process, ctx.trace_info,
+                                       ctx.observed_track_levels)) {
         continue;
-      }
-      const bool is_primary_mpmd_track =
-          (thread_name == kXlaModules ||
-           (it_xla_tid != ctx.trace_info.xla_modules_tids.end() &&
-            it_xla_tid->second == tid));
-      if (!is_primary_mpmd_track) {
-        const std::string resolved_name = ResolveThreadName(thread_name, tid);
-        if (ctx.observed_track_levels.GetForThreadTrack(
-                process_group_name, resolved_name, pid, tid) == 0) {
-          continue;
-        }
       }
     }
 
@@ -3020,94 +2951,44 @@ void PopulateProcessCounterTracks(TimelineBuildContext& ctx, ProcessId pid,
   }
 }
 
-void PopulateProcessTrack(TimelineBuildContext& ctx, ProcessId pid,
-                          bool default_expanded) {
+void PopulateProcessTrack(TimelineBuildContext& ctx, ProcessId pid) {
   const auto it_events = ctx.trace_info.events_by_pid_tid.find(pid);
   const bool has_events = it_events != ctx.trace_info.events_by_pid_tid.end() &&
                           !it_events->second.empty();
+  const ProcessTrackPresence presence = CheckProcessTrackPresence(
+      pid, has_events, /*has_async_events=*/false, /*has_counter_events=*/false,
+      ctx.trace_info, ctx.known_threads, ctx.known_counters,
+      ctx.known_async_tracks);
 
-  // Check if any threads exist for this PID in thread_names.
-  auto it_thread_names = ctx.trace_info.thread_names.lower_bound({pid, 0});
-  const bool has_named_threads =
-      (it_thread_names != ctx.trace_info.thread_names.end() &&
-       it_thread_names->first.first == pid);
-
-  auto it_known_threads = ctx.known_threads.lower_bound({pid, 0});
-  const bool has_known_threads = (it_known_threads != ctx.known_threads.end() &&
-                                  it_known_threads->first == pid);
-
-  const auto it_known_counters = ctx.known_counters.find(pid);
-  const bool has_known_counters = it_known_counters != ctx.known_counters.end();
-
-  const auto it_known_async = ctx.known_async_tracks.find(pid);
-  const bool has_known_async = it_known_async != ctx.known_async_tracks.end();
-
-  const bool has_thread_tracks =
-      has_events || has_named_threads || has_known_threads || has_known_async;
-
-  if (!has_thread_tracks && !has_known_counters) {
+  if (!presence.has_thread_tracks && !presence.has_known_counters) {
     return;
   }
 
-  std::string process_group_name;
-  const auto it_name = ctx.trace_info.process_names.find(pid);
-  if (it_name != ctx.trace_info.process_names.end()) {
-    process_group_name = it_name->second;
-  } else {
-    process_group_name = GetDefaultProcessName(pid);
-  }
-
-  bool expanded =
-      FindExpandedState(
-          ctx.expanded_states,
-          {{kProcessNestingLevel, process_group_name, ""}, /*is_async=*/false})
-          .value_or(default_expanded);
-
-  std::string track_subtitle;
-
-  const size_t separator_pos = process_group_name.find(' ');
-  if (separator_pos != std::string::npos) {
-    track_subtitle = process_group_name.substr(0, separator_pos);
-  }
-
-  int start_level = ctx.current_level;
-  int process_index = static_cast<int>(ctx.data.groups.size());
-  ctx.data.groups.push_back({.name = process_group_name,
-                             .subtitle = std::move(track_subtitle),
-                             .start_level = ctx.current_level,
-                             .nesting_level = kProcessNestingLevel,
-                             .expanded = expanded,
-                             .parent_index = -1,
-                             .pid = pid});
+  const ProcessHeaderGroup header = EmitProcessHeaderGroup(
+      pid, ctx.trace_info, ctx.expanded_states, ctx.current_level, ctx.data);
 
   // 1. Populate counter tracks first.
-  if (has_known_counters) {
-    PopulateProcessCounterTracks(ctx, pid, process_index);
+  if (presence.has_known_counters) {
+    PopulateProcessCounterTracks(ctx, pid, header.group_index);
   }
 
   // 2. Populate thread tracks (standard sync threads first, then named async
   // tracks).
-  if (has_thread_tracks) {
+  if (presence.has_thread_tracks) {
     ProcessEventGroups groups = CollectProcessEventGroups(
         pid, ctx.trace_info, ctx.known_threads, ctx.known_async_tracks);
 
     // 2a. Populate standard sync thread tracks.
-    PopulateSyncProcessTracks(ctx, pid, groups.sync_groups, process_group_name,
-                              process_index);
+    PopulateSyncProcessTracks(ctx, pid, groups.sync_groups, header.group_name,
+                              header.group_index);
 
     // 2b. Populate named async tracks.
-    PopulateAsyncProcessTracks(ctx, pid, groups.async_groups,
-                               process_group_name, process_index);
+    PopulateAsyncProcessTracks(ctx, pid, groups.async_groups, header.group_name,
+                               header.group_index);
   }
 
-  if (ctx.trace_info.is_mpmd && ctx.data.groups.size() == process_index + 1) {
-    ctx.data.groups.pop_back();
-  } else {
-    ctx.data.groups[process_index].level_count =
-        ctx.current_level - start_level;
-    ctx.data.groups[process_index].has_children =
-        !ctx.data.groups[process_index].child_indices.empty();
-  }
+  FinalizeProcessHeaderGroup(ctx.trace_info.is_mpmd, header, ctx.current_level,
+                             ctx.data);
 }
 
 FlameChartTimelineData CreateTimelineData(
@@ -3159,9 +3040,7 @@ FlameChartTimelineData CreateTimelineData(
   };
 
   for (const ProcessId pid : sorted_pids) {
-    const bool default_expanded =
-        trace_info.expand_all_processes_by_default || data.groups.empty();
-    PopulateProcessTrack(ctx, pid, default_expanded);
+    PopulateProcessTrack(ctx, pid);
   }
   const int current_level = ctx.current_level;
 
@@ -3294,24 +3173,6 @@ void SortFlowEvents(std::vector<const TraceEvent*>& events) {
     }
     return std::tie(a->pid, a->tid) < std::tie(b->pid, b->tid);
   });
-}
-
-void SortCounterEvents(std::vector<const CounterEvent*>& events) {
-  absl::c_stable_sort(events, [](const CounterEvent* a, const CounterEvent* b) {
-    const auto get_ts = [](const CounterEvent* e) {
-      return e->timestamps.empty() ? std::numeric_limits<Microseconds>::max()
-                                   : e->timestamps.front();
-    };
-    return get_ts(a) < get_ts(b);
-  });
-}
-
-void UpdateFlowCategories(const absl::btree_map<int, int>& flow_category_counts,
-                          std::vector<int>& present_flow_categories) {
-  present_flow_categories.clear();
-  for (const auto& [category, _] : flow_category_counts) {
-    present_flow_categories.push_back(category);
-  }
 }
 
 }  // namespace
@@ -3652,6 +3513,24 @@ void DataProvider::IncrementalState::UpdateCachedTracks(
   }
 }
 
+bool DataProvider::IncrementalState::IsDeferredByAnimationOrLargeFlushCooldown(
+    const Timeline& timeline, absl::Time now) const {
+  if (!emitted_timeline_data) {
+    return false;
+  }
+  // Defer mid-stream full-canvas rebuilds while a zoom/pan animation is in
+  // flight so pointer interactions stay smooth until the viewport settles.
+  if (timeline.visible_range() != timeline.visible_range_target()) {
+    return true;
+  }
+  // Guard against non-monotonic backward wall-clock steps stalling flushes.
+  const bool within_flush_cooldown =
+      now >= last_flush_time &&
+      (now - last_flush_time) < kLargeFlushCooldownInterval;
+  return last_flushed_events > kLargeFlushEventThreshold &&
+         within_flush_cooldown;
+}
+
 bool DataProvider::IncrementalState::ShouldFlushTimeline(
     const Timeline& timeline, TimelineFlushMode flush_mode,
     absl::Time now) const {
@@ -3659,25 +3538,45 @@ bool DataProvider::IncrementalState::ShouldFlushTimeline(
   if (is_refetch || flush_mode == TimelineFlushMode::kDeferFlush) {
     return false;
   }
-  // Defer mid-stream full-canvas rebuilds while a zoom/pan animation is in
-  // flight so pointer interactions stay smooth until the viewport settles.
-  if (emitted_timeline_data &&
-      timeline.visible_range() != timeline.visible_range_target()) {
+  if (IsDeferredByAnimationOrLargeFlushCooldown(timeline, now)) {
     return false;
   }
   const bool has_new_process =
       trace_info.process_names.size() != last_flushed_processes;
   const size_t min_events_between_flushes = has_new_process ? 200000 : 1500000;
-  constexpr absl::Duration kMinFlushInterval = absl::Milliseconds(250);
-  // Guard against non-monotonic backward wall-clock steps stalling flushes.
-  const bool within_flush_cooldown =
-      now >= last_flush_time && (now - last_flush_time) < kMinFlushInterval;
   const bool should_throttle_flush =
-      emitted_timeline_data && last_flushed_events > 250000 &&
-      ((total_ingested_events - last_flushed_events) <
-           min_events_between_flushes ||
-       within_flush_cooldown);
+      emitted_timeline_data &&
+      last_flushed_events > kLargeFlushEventThreshold &&
+      (total_ingested_events - last_flushed_events) <
+          min_events_between_flushes;
   return !should_throttle_flush;
+}
+
+void DataProvider::IncrementalState::MergeUserExpandedStates(
+    const std::vector<Group>& groups) {
+  for (const auto& [key, expanded] : GetRestoredExpandedStates(groups)) {
+    const auto it_last = last_emitted_expanded_states.find(key);
+    if (it_last == last_emitted_expanded_states.end() ||
+        it_last->second != expanded) {
+      base_expanded_states[key] = expanded;
+    }
+  }
+}
+
+void DataProvider::IncrementalState::RecordFlush(Timeline& timeline,
+                                                 const DataProvider& provider,
+                                                 const TimeBounds& bounds,
+                                                 size_t flushed_events,
+                                                 size_t flushed_processes) {
+  emitted_timeline_data = true;
+  has_unflushed_updates = false;
+  last_flushed_events = flushed_events;
+  last_flushed_processes = flushed_processes;
+  last_flush_time = provider.Now();
+  last_emitted_expanded_states =
+      GetRestoredExpandedStates(timeline.timeline_data().groups);
+
+  UpdateTimeRanges(timeline, bounds, provider.HasKnownTracks());
 }
 
 void DataProvider::IncrementalState::UpdateTimeRanges(
@@ -3786,14 +3685,7 @@ void DataProvider::IncrementalState::UpdateTimeRanges(
 
 void DataProvider::IncrementalState::FlushTimeline(Timeline& timeline,
                                                    DataProvider& provider) {
-  for (const auto& [key, expanded] :
-       GetRestoredExpandedStates(timeline.timeline_data().groups)) {
-    const auto it_last = last_emitted_expanded_states.find(key);
-    if (it_last == last_emitted_expanded_states.end() ||
-        it_last->second != expanded) {
-      base_expanded_states[key] = expanded;
-    }
-  }
+  MergeUserExpandedStates(timeline.timeline_data().groups);
 
   TimeBounds time_bounds;
   const std::vector<ProcessId> sorted_pids = GetSortedProcessIds(
@@ -3823,15 +3715,8 @@ void DataProvider::IncrementalState::FlushTimeline(Timeline& timeline,
     internal::PrepareTimelineDataForCommit(new_timeline_data);
     return new_timeline_data;
   });
-  emitted_timeline_data = true;
-  has_unflushed_updates = false;
-  last_flushed_events = total_ingested_events;
-  last_flushed_processes = trace_info.process_names.size();
-  last_flush_time = provider.Now();
-  last_emitted_expanded_states =
-      GetRestoredExpandedStates(timeline.timeline_data().groups);
-
-  UpdateTimeRanges(timeline, time_bounds, provider.HasKnownTracks());
+  RecordFlush(timeline, provider, time_bounds, total_ingested_events,
+              trace_info.process_names.size());
 }
 
 DataProvider::DataProvider() = default;
@@ -3922,12 +3807,8 @@ bool DataProvider::AppendTraceEventsIncremental(ParsedTraceEvents parsed_events,
   timeline.set_mpmd_pipeline_view_enabled(state.trace_info.is_mpmd);
   timeline.set_time_axis_unit(parsed_events.time_axis_unit);
 
-  if (parsed_events.full_timespan.has_value()) {
-    state.full_timespan = parsed_events.full_timespan;
-  }
-  if (parsed_events.visible_range_from_url.has_value()) {
-    state.visible_range_from_url = parsed_events.visible_range_from_url;
-  }
+  state.MergeRanges(parsed_events.full_timespan,
+                    parsed_events.visible_range_from_url);
 
   const size_t batch_events = parsed_events.flame_events.size() +
                               parsed_events.flow_events.size() +
@@ -3951,10 +3832,7 @@ bool DataProvider::AppendTraceEventsIncremental(ParsedTraceEvents parsed_events,
 
   if (!state.has_any_events && !HasKnownTracks()) {
     ClearTimelineForEmptyTrace(timeline);
-    state.is_refetch = false;
-    state.initial_data_time_range = TimeRange::Zero();
-    state.base_expanded_states.clear();
-    state.last_emitted_expanded_states.clear();
+    state.ResetForEmptyTrace();
     last_load_was_refetch_ = false;
     return false;
   }
@@ -4160,16 +4038,41 @@ void DataProvider::ProcessTraceEvents(const ParsedTraceEvents& parsed_events,
                          parsed_events.full_timespan);
 }
 
-void DataProvider::FinalizeTimelineUpdate(
-    Timeline& timeline, FlameChartTimelineData data, const TimeBounds& bounds,
-    std::optional<std::pair<Milliseconds, Milliseconds>> visible_range_from_url,
-    std::optional<std::pair<Milliseconds, Milliseconds>> full_timespan) {
-  const bool was_initial_overview_load =
-      (timeline.visible_range() == TimeRange::Zero() &&
-       !visible_range_from_url.has_value());
-  internal::PrepareTimelineDataForCommit(data);
-  timeline.SetTimelineData(std::move(data));
+void DataProvider::IncrementalState::MergeRanges(
+    const std::optional<std::pair<Milliseconds, Milliseconds>>&
+        incoming_full_timespan,
+    const std::optional<std::pair<Milliseconds, Milliseconds>>&
+        incoming_visible_range_from_url) {
+  if (incoming_full_timespan.has_value()) {
+    full_timespan = incoming_full_timespan;
+  }
+  if (incoming_visible_range_from_url.has_value()) {
+    visible_range_from_url = incoming_visible_range_from_url;
+  }
+}
 
+void DataProvider::IncrementalState::ResetForEmptyTrace() {
+  is_refetch = false;
+  has_unflushed_updates = false;
+  has_deferred_auto_viewport_update = false;
+  initial_data_time_range = TimeRange::Zero();
+  base_expanded_states.clear();
+  last_emitted_expanded_states.clear();
+}
+
+bool DataProvider::HasVisibleRangeFromUrl(
+    const std::optional<std::pair<Milliseconds, Milliseconds>>&
+        visible_range_from_url) const {
+  return visible_range_from_url.has_value() ||
+         (incremental_state_ != nullptr &&
+          incremental_state_->visible_range_from_url.has_value());
+}
+
+void DataProvider::FinalizeCommittedTimelineRanges(
+    Timeline& timeline, const TimeBounds& bounds,
+    std::optional<std::pair<Milliseconds, Milliseconds>> visible_range_from_url,
+    std::optional<std::pair<Milliseconds, Milliseconds>> full_timespan,
+    bool was_initial_overview_load) const {
   UpdateTimelineTimeRanges(timeline, bounds, HasKnownTracks(),
                            visible_range_from_url, full_timespan);
 
@@ -4180,6 +4083,20 @@ void DataProvider::FinalizeTimelineUpdate(
     timeline.ClearSavedFullOverview();
     timeline.MarkCurrentDataAsFullOverview();
   }
+}
+
+void DataProvider::FinalizeTimelineUpdate(
+    Timeline& timeline, FlameChartTimelineData data, const TimeBounds& bounds,
+    std::optional<std::pair<Milliseconds, Milliseconds>> visible_range_from_url,
+    std::optional<std::pair<Milliseconds, Milliseconds>> full_timespan) {
+  const bool was_initial_overview_load =
+      (timeline.visible_range() == TimeRange::Zero() &&
+       !visible_range_from_url.has_value());
+  internal::PrepareTimelineDataForCommit(data);
+  timeline.SetTimelineData(std::move(data));
+
+  FinalizeCommittedTimelineRanges(timeline, bounds, visible_range_from_url,
+                                  full_timespan, was_initial_overview_load);
 }
 
 void SetCompactionFlagsForLoad(CompactionLoadOptions options,

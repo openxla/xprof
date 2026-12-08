@@ -11,6 +11,7 @@
 #include "absl/algorithm/container.h"
 #include "absl/base/no_destructor.h"
 #include "absl/base/nullability.h"
+#include "absl/base/optimization.h"
 #include "absl/container/flat_hash_map.h"
 #include "absl/container/flat_hash_set.h"
 #include "absl/functional/function_ref.h"
@@ -555,13 +556,11 @@ void ProcessAsyncEventSeries(
       async_map, inserted_this_call, result);
 }
 
-namespace {
-
-template <typename GetInternedStringFn>
-void ProcessCounterEventSeriesImpl(const xprof::TraceEventSeries& series,
-                                   GetInternedStringFn&& get_interned_string,
-                                   ParsedTraceEvents& result) {
-  const auto& metadata = series.metadata();
+CounterEvent DecodeCounterEventSeries(
+    const xprof::TraceEventSeries& series,
+    absl::FunctionRef<absl::string_view(uint32_t)> get_interned_string,
+    uint64_t* absl_nullable max_end_ps_out) {
+  const xprof::TraceEventSeriesMetadata& metadata = series.metadata();
   CounterEvent ev;
   ev.pid = metadata.process_id();
   ev.name = std::string(get_interned_string(metadata.name_ref()));
@@ -569,9 +568,25 @@ void ProcessCounterEventSeriesImpl(const xprof::TraceEventSeries& series,
     ev.event_stats =
         std::string(get_interned_string(metadata.event_stats_ref()));
   }
+
+  const int deltas_count = series.deltas_size();
+  ev.timestamps.reserve(static_cast<size_t>(deltas_count));
+  ev.values.reserve(static_cast<size_t>(deltas_count));
+
   uint64_t current_ts_ps = 0;
-  for (int i = 0; i < series.deltas_size(); ++i) {
-    current_ts_ps += series.deltas(i);
+  uint64_t prev_ts_ps = 0;
+  bool is_sorted = true;
+  for (int i = 0; i < deltas_count; ++i) {
+    current_ts_ps = ApplySignedDeltaPs(current_ts_ps,
+                                       static_cast<int64_t>(series.deltas(i)));
+    if (max_end_ps_out != nullptr) {
+      *max_end_ps_out = std::max(*max_end_ps_out, current_ts_ps);
+    }
+    if (i > 0 && current_ts_ps < prev_ts_ps) {
+      is_sorted = false;
+    }
+    prev_ts_ps = current_ts_ps;
+
     ev.timestamps.push_back(current_ts_ps / 1000000.0);
     double val = 0.0;
     if (i < series.event_metadata_size()) {
@@ -586,35 +601,47 @@ void ProcessCounterEventSeriesImpl(const xprof::TraceEventSeries& series,
     ev.min_value = std::min(ev.min_value, val);
     ev.max_value = std::max(ev.max_value, val);
   }
-  result.counter_events.push_back(std::move(ev));
-}
 
-}  // namespace
+  if (ABSL_PREDICT_FALSE(!is_sorted)) {
+    std::vector<size_t> order(static_cast<size_t>(deltas_count));
+    for (size_t idx = 0; idx < order.size(); ++idx) {
+      order[idx] = idx;
+    }
+    absl::c_stable_sort(order, [&ev](size_t lhs, size_t rhs) {
+      return ev.timestamps[lhs] < ev.timestamps[rhs];
+    });
+    std::vector<Microseconds> sorted_timestamps;
+    std::vector<double> sorted_values;
+    sorted_timestamps.reserve(order.size());
+    sorted_values.reserve(order.size());
+    for (size_t idx : order) {
+      sorted_timestamps.push_back(ev.timestamps[idx]);
+      sorted_values.push_back(ev.values[idx]);
+    }
+    ev.timestamps = std::move(sorted_timestamps);
+    ev.values = std::move(sorted_values);
+  }
+
+  return ev;
+}
 
 void ProcessCounterEvents(const xprof::TraceDataResponse& response,
                           ParsedTraceEvents& result) {
   for (const auto& series : response.counter_events()) {
-    ProcessCounterEventSeriesImpl(
-        series,
-        [&](uint64_t ref) -> absl::string_view {
-          return ref < static_cast<uint64_t>(response.interned_strings_size())
-                     ? response.interned_strings(ref)
-                     : absl::string_view();
-        },
-        result);
+    result.counter_events.push_back(DecodeCounterEventSeries(
+        series, [&](uint32_t ref) -> absl::string_view {
+          return GetInternedString(response, ref);
+        }));
   }
 }
 
 void ProcessCounterEventSeries(const xprof::TraceEventSeries& series,
                                absl::Span<const std::string> interned_strings,
                                ParsedTraceEvents& result) {
-  ProcessCounterEventSeriesImpl(
-      series,
-      [&](uint64_t ref) -> absl::string_view {
-        return ref < interned_strings.size() ? interned_strings[ref]
-                                             : absl::string_view();
-      },
-      result);
+  result.counter_events.push_back(
+      DecodeCounterEventSeries(series, [&](uint32_t ref) -> absl::string_view {
+        return GetInternedString(interned_strings, ref);
+      }));
 }
 
 size_t ProcessOverviewSampledSeriesSlice(

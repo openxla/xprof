@@ -13,6 +13,7 @@
 #include "absl/base/attributes.h"
 #include "absl/base/nullability.h"
 #include "absl/container/flat_hash_map.h"
+#include "absl/functional/function_ref.h"
 #include "absl/strings/string_view.h"
 #include "absl/types/span.h"
 #include "tsl/profiler/lib/context_types.h"
@@ -137,6 +138,16 @@ void ProcessAsyncEvents(const xprof::TraceDataResponse& response,
                         ParsedTraceEvents& result,
                         absl::flat_hash_map<AsyncEventKey, TraceEvent>*
                             open_async_events = nullptr);
+
+// Decodes a counter TraceEventSeries using signed picosecond deltas (clamping
+// underflow to 0). When negative deltas break timestamp order, stably sorts
+// `(timestamp, value)` pairs. If `max_end_ps_out` is non-null, updates
+// `*max_end_ps_out` with the maximum decoded picosecond timestamp across all
+// samples.
+CounterEvent DecodeCounterEventSeries(
+    const xprof::TraceEventSeries& series,
+    absl::FunctionRef<absl::string_view(uint32_t)> get_interned_string,
+    uint64_t* absl_nullable max_end_ps_out = nullptr);
 
 void ProcessCounterEventSeries(const xprof::TraceEventSeries& series,
                                absl::Span<const std::string> interned_strings,

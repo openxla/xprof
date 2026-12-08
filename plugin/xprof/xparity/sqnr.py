@@ -4021,6 +4021,10 @@ _DC_CORR_WINDOW = 1024
 # skipped window with a significantly negative correlation on the centered
 # transform is still tested (see `_dc_window_corr`).
 _DC_CORR_GATE = 1.0 / math.sqrt(2.0)
+# The window correlation uses the error sums up to see / syy = 1/4. Then
+# sqrt(scc) >= sqrt(syy) - sqrt(see) gives scc / syy >= 1/4, so the
+# denominator of `_dc_corr_see_db` has no cancellation.
+_DC_CORR_SEE_MAX_A = 0.25
 # A window needs at least 4 z**2 samples, so that the r**2 floor z**2 / n is
 # at most 1/4, below the honest minimum k / (1 + k) = 0.41.
 _DC_MIN_SAMPLES_Z2 = 4.0
@@ -4648,7 +4652,22 @@ def _dc_window_corr(
   syy = np.sum(np.square(dy), 1)
   scc = np.sum(np.square(dc), 1)
   syc = np.sum(dy * dc, 1)
-  see = np.sum(np.square(dc - dy), 1)
+  # c - y keeps every bit of an error that is exact in the inputs (a constant
+  # offset gives de = 0). It rounds at the scale of its window mean me, so a
+  # mean far above the window AC can absorb the AC error: fl(c - y) is then
+  # constant. Such windows use dc - dy, centered again, whose rounding is at
+  # the scale of the AC.
+  ew = np.where(mk, _window_chunks(c - y, _DC_CORR_WINDOW), 0.0)
+  me = np.sum(ew, 1, keepdims=True) / den
+  de = np.where(mk, ew - me, 0.0)
+  del ew
+  big_mean = cnt[:, None] * np.square(me[:, 0, :]) > syy + scc
+  if np.any(big_mean):
+    d = dc - dy
+    d = np.where(mk, d - np.sum(d, 1, keepdims=True) / den, 0.0)
+    de = np.where(big_mean[:, None, :], d, de)
+  see = np.sum(np.square(de), 1)
+  g = np.sum(de * (dc + dy), 1)
   q = _window_sum(v)
   res = _DC_RESOLVE_EPS_FACTOR * eps_sq * _window_sum(y2)
   ok = (cnt >= _DC_MIN_SAMPLES_Z2 * z * z)[:, None]
@@ -4674,8 +4693,58 @@ def _dc_window_corr(
     )
   neg &= tr.name == "centered_corr_snr_db"
   ok &= (syy >= _DC_CORR_GATE * see) | neg
-  p_db, p_fl = _dc_corr_db(syy, scc, syc, cnt[:, None], z)
+  p_db, p_fl = _dc_corr_see_db(
+      syy=syy, scc=scc, syc=syc, see=see, g=g, n=cnt[:, None], z=z
+  )
   return np.where(ok, p_db, np.nan), np.where(ok, p_fl, np.nan)
+
+
+def _dc_corr_see_db(
+    *,
+    syy: np.ndarray,
+    scc: np.ndarray,
+    syc: np.ndarray,
+    see: np.ndarray,
+    g: np.ndarray,
+    n: np.ndarray,
+    z: float,
+) -> tuple[np.ndarray, np.ndarray]:
+  """Correlation SNR from the error sums, and its floor at the alpha level.
+
+  With a = see / syy and b = g / syy, the centered sums of the candidate are
+  scc = syy (1 + b) and syc = syy (1 + (b - a) / 2), so
+
+    1 - r**2 = (a - (b - a)**2 / 4) / (1 + b).
+
+  For a <= _DC_CORR_SEE_MAX_A, each term is accurate relative to its own
+  size and 1 + b >= 1 / 4, so 1 - r**2 keeps its relative accuracy when it is
+  far below the rounding of r**2. The direct form
+  1 - (syc / sqrt(syy scc))**2 loses it there: in float64 its result is
+  rounding noise above about 120 dB. For a larger a, the candidate can have
+  little AC of its own (scc << syy), and then 1 + b is the difference of two
+  nearly equal values. The direct form is used there: its error is small
+  next to 1 - r**2, which is not small unless the error is mostly a gain.
+
+  Args:
+    syy: Centered sum of squares of the reference part.
+    scc: Centered sum of squares of the candidate part, same shape.
+    syc: Centered cross sum, same shape.
+    see: Centered sum of squares of the error e = c - y, same shape.
+    g: Centered sum of e (y + c), that is scc - syy, same shape.
+    n: Sample count. Broadcasts against syy.
+    z: Normal score of the false-alarm rate.
+
+  Returns:
+    (p_db, p_fl), each with the shape of syy, as in `_dc_corr_db`.
+  """
+  p_direct, p_fl = _dc_corr_db(syy, scc, syc, n, z)
+  with np.errstate(all="ignore"):
+    a = see / syy
+    b = g / syy
+    one_minus_r2 = (a - np.square(b - a) / 4.0) / (1.0 + b)
+    p_see = -10.0 * np.log10(np.minimum(np.maximum(one_minus_r2, 0.0), 1.0))
+  use_see = (syy > 0.0) & (a <= _DC_CORR_SEE_MAX_A) & (syc > 0.0)
+  return np.where(use_see, p_see, p_direct), p_fl
 
 
 def _dc_corr_db(
@@ -5571,6 +5640,10 @@ def _dc_spatial(
     if uses_fallback:
       tile_spikes = dataclasses.replace(tile_spikes, top=())
     spikes = _dc_merge_spikes(spikes, tile_spikes)
+    # The correlation pass holds the window arrays of each transform. Free
+    # the arrays of the other checks first, so that the peak memory per tile
+    # does not grow.
+    del e, e2, en, s2, s2_col, s2_spk, v, y2
     v_gate = np.where(mk, vu + b_gate, 0.0)
     corr = _dc_merge_corr(
         corr, _dc_tile_corr(y, c, v_gate, m, h, z_cor, ctx.eps_sq)

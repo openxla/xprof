@@ -1,5 +1,6 @@
 """Tests for the derived checks of sqnr.py (gate_math="derived")."""
 
+import fractions
 import gc
 import math
 import tracemalloc
@@ -1906,6 +1907,93 @@ class MemoryTest(absltest.TestCase):
         tracemalloc.stop()
       self.assertTrue(report.passed, (shape, report.failed_reasons))
       self.assertLess(peak_bytes / ref.size, 3.5, msg=str(shape))
+
+
+def _corr_window(y: np.ndarray, c: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+  """Returns `_dc_window_corr` of y and c as one centered window."""
+  n = y.shape[0]
+  tr = sqnr._DcTransform(
+      name="centered_corr_snr_db",
+      y=y[:, None],
+      c=c[:, None],
+      v=np.full((n, 1), 1e-300),
+      y2=np.square(y)[:, None],
+      mask=np.ones(n, dtype=bool),
+  )
+  return sqnr._dc_window_corr(tr, z=5.0, eps_sq=1e-300)
+
+
+def _exact_corr_db(y: np.ndarray, c: np.ndarray) -> float:
+  """Returns -10 log10(1 - r**2) of y and c in exact rational arithmetic."""
+  fy = [fractions.Fraction(float(t)) for t in y]
+  fc = [fractions.Fraction(float(t)) for t in c]
+  my, mc = sum(fy) / len(fy), sum(fc) / len(fc)
+  syy = sum((t - my) ** 2 for t in fy)
+  scc = sum((t - mc) ** 2 for t in fc)
+  syc = sum((a - my) * (b - mc) for a, b in zip(fy, fc))
+  # Fraction arithmetic up to the log, so the reference is exact.
+  return -10.0 * math.log10(1 - syc * syc / (syy * scc))
+
+
+class CorrelationFormTest(parameterized.TestCase):
+  """The window correlation SNR of `_dc_window_corr` at high SNR."""
+
+  def test_exact_candidate_gives_infinite_snr(self):
+    y = np.random.default_rng(0).standard_normal(1024)
+    p_db, p_fl = _corr_window(y, y.copy())
+    self.assertEqual(p_db.tolist(), [[math.inf]])
+    self.assertTrue(np.isfinite(p_fl).all())
+    # An exact constant offset on an integer grid: the error is not 0, so the
+    # derived checks run, but the centered error is 0 in every window.
+    ref = np.random.default_rng(1).integers(-100, 100, (64, 256))
+    ref = ref.astype(np.float32)
+    report = _audit(ref, ref + np.float32(2.0**-10), _F32_OUT)
+    self.assertEqual(report.status, sqnr.STATUS_OK)
+    # The report keeps finite metrics only, so an infinite SNR is None.
+    self.assertIsNone(report.min_ac_snr_db)
+
+  @parameterized.parameters(1e-3, 1e-7, 1e-12)
+  def test_matches_exact_arithmetic_at_high_snr(self, rel):
+    rng = np.random.default_rng(2)
+    y = rng.standard_normal(1024)
+    c = y * (1.0 + rel * rng.standard_normal(y.shape))
+    p_db, _ = _corr_window(y, c)
+    exact = _exact_corr_db(y, c)
+    self.assertAlmostEqual(float(p_db[0, 0]), exact, delta=1e-6 * exact)
+
+  @parameterized.parameters(1e-8, 1e-3, 0.3)
+  def test_candidate_with_little_ac_matches_exact_arithmetic(self, scale):
+    # scc is about 1e-16 syy, so 1 + b = (syy + g) / syy cancels in the error
+    # sum form. The window then uses the direct form.
+    rng = np.random.default_rng(3)
+    y = rng.standard_normal(1024)
+    c = scale * (y + rng.standard_normal(y.shape))
+    p_db, _ = _corr_window(y, c)
+    exact = _exact_corr_db(y, c)
+    self.assertAlmostEqual(float(p_db[0, 0]), exact, delta=1e-9 * exact)
+
+  def test_large_mean_error_does_not_absorb_the_ac_error(self):
+    # c - y rounds to 2**53 on every element, so the AC error of c is lost
+    # in it. The sums are exact in float64 and 1 - r**2 = 4/53.
+    y = np.repeat([0.125, -0.375, -1.625, -2.125], 256)
+    c = np.repeat([2.0**53, 2.0**53 - 2.0], 512)
+    p_db, _ = _corr_window(y, c)
+    exact = _exact_corr_db(y, c)
+    self.assertAlmostEqual(exact, -10.0 * math.log10(4.0 / 53.0), places=9)
+    self.assertAlmostEqual(float(p_db[0, 0]), exact, delta=1e-9 * exact)
+
+  def test_small_reference_next_to_a_large_mean_error_fails(self):
+    # |y| is below half an ulp of c, so c - y equals c. The candidate does not
+    # follow the reference AC, and the window must fail.
+    y = np.repeat([2.0**-56, -(2.0**-56)], 512)
+    c = np.full(1024, 0.5)
+    c[0] += 2.0**-53
+    p_db, p_fl = _corr_window(y, c)
+    exact = _exact_corr_db(y, c)
+    # The float64 window mean of c is off by 2**-63, so scc has a relative
+    # error of about 1e-3.
+    self.assertAlmostEqual(float(p_db[0, 0]), exact, delta=1e-2 * exact)
+    self.assertLess(float(p_db[0, 0]), float(p_fl[0, 0]))
 
 
 class AlphaTest(absltest.TestCase):

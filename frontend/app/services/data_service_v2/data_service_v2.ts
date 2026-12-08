@@ -4,7 +4,6 @@ import {inject, Injectable} from '@angular/core';
 import {Store} from '@ngrx/store';
 import {
   ALL_HOSTS,
-  API_PREFIX,
   CAPTURE_PROFILE_API,
   CONFIG_API,
   DATA_API,
@@ -14,7 +13,6 @@ import {
   HLO_MODULE_LIST_API,
   HOSTS_API,
   LOCAL_URL,
-  PLUGIN_NAME,
   RUN_TOOLS_API,
   RUNS_API,
   USE_SAVED_RESULT,
@@ -80,12 +78,11 @@ export class DataServiceV2 implements DataServiceV2Interface {
     }
 
     this.isLocalDevelopment = this.platformLocation.pathname === LOCAL_URL;
-    if (
-      String(this.platformLocation.pathname).includes(API_PREFIX + PLUGIN_NAME)
-    ) {
-      this.pathPrefix = String(this.platformLocation.pathname).split(
-        API_PREFIX + PLUGIN_NAME,
-      )[0];
+    const pluginPrefix = utils.extractPluginPathPrefix(
+      String(this.platformLocation.pathname),
+    );
+    if (pluginPrefix !== null) {
+      this.pathPrefix = pluginPrefix;
     }
   }
 
@@ -309,21 +306,24 @@ export class DataServiceV2 implements DataServiceV2Interface {
       linkParams.set('node_name', opName);
       linkParams.set('run', sessionId);
 
-      const sessionPath = this.getSearchParams().get('session_path');
-      const runPath = this.getSearchParams().get('run_path');
-      const baseSessionId = this.getSearchParams().get('base_session_id');
-      if (sessionPath) {
-        linkParams.set('session_path', sessionPath);
-      }
-      if (runPath) {
-        linkParams.set('run_path', runPath);
-      }
-      if (baseSessionId) {
-        linkParams.set('base_session_id', baseSessionId);
-      }
-      return `${window.parent.location.origin}?${linkParams.toString()}#profile`;
+      this.appendSessionContextParams(linkParams);
+      return this.buildParentToolLink(linkParams);
     }
     return '';
+  }
+
+  private appendSessionContextParams(linkParams: URLSearchParams): void {
+    const searchParams = this.getSearchParams();
+    for (const key of ['session_path', 'run_path', 'base_session_id']) {
+      const value = searchParams.get(key);
+      if (value && !linkParams.has(key)) {
+        linkParams.set(key, value);
+      }
+    }
+  }
+
+  private buildParentToolLink(linkParams: URLSearchParams): string {
+    return `${utils.getParentBaseUrl(this.pathPrefix)}?${linkParams.toString()}#profile`;
   }
 
   meGraphEnabled(): boolean {
@@ -348,16 +348,8 @@ export class DataServiceV2 implements DataServiceV2Interface {
         linkParams.set(key, value);
       }
     }
-    const searchParams = this.getSearchParams();
-    const sessionPath = searchParams.get('session_path');
-    const runPath = searchParams.get('run_path');
-    if (sessionPath) {
-      linkParams.set('session_path', sessionPath);
-    }
-    if (runPath) {
-      linkParams.set('run_path', runPath);
-    }
-    return `${window.parent.location.origin}?${linkParams.toString()}#profile`;
+    this.appendSessionContextParams(linkParams);
+    return this.buildParentToolLink(linkParams);
   }
 
   getGraphTypes(sessionId: string) {
@@ -377,18 +369,7 @@ export class DataServiceV2 implements DataServiceV2Interface {
 
   getGraphVizUri(sessionId: string, params: Map<string, string>): string {
     const searchParams = new URLSearchParams();
-    const sessionPath = this.getSearchParams().get('session_path');
-    const runPath = this.getSearchParams().get('run_path');
-    const baseSessionId = this.getSearchParams().get('base_session_id');
-    if (sessionPath) {
-      searchParams.set('session_path', sessionPath);
-    }
-    if (runPath) {
-      searchParams.set('run_path', runPath);
-    }
-    if (baseSessionId) {
-      searchParams.set('base_session_id', baseSessionId);
-    }
+    this.appendSessionContextParams(searchParams);
     searchParams.set('run', sessionId);
     searchParams.set('tag', 'graph_viewer');
     for (const [key, value] of params.entries()) {
@@ -487,14 +468,8 @@ export class DataServiceV2 implements DataServiceV2Interface {
     if (programId) {
       linkParams.set('program_id', programId);
     }
-    const searchParams = this.getSearchParams();
-    for (const key of ['session_path', 'run_path', 'base_session_id']) {
-      const val = searchParams.get(key);
-      if (val) {
-        linkParams.set(key, val);
-      }
-    }
-    return `${window.parent.location.origin}${this.pathPrefix}${DATA_API}?${linkParams.toString()}#profile`;
+    this.appendSessionContextParams(linkParams);
+    return `${utils.getSafeParentOrigin()}${this.pathPrefix}${DATA_API}?${linkParams.toString()}#profile`;
   }
 
   getCustomCallTextLink(
@@ -601,11 +576,11 @@ export class DataServiceV2 implements DataServiceV2Interface {
     );
   }
   setSearchParams(searchParams: URLSearchParams) {
-    window.sessionStorage.setItem(
-      'searchParams',
-      new URLSearchParams(searchParams).toString(),
-    );
-    const newUrl = window.location.pathname + '?' + searchParams.toString();
+    const queryString = searchParams.toString();
+    window.sessionStorage.setItem('searchParams', queryString);
+    const hash = utils.cleanParentHash(window.location.hash);
+    const query = queryString ? `?${queryString}` : '';
+    const newUrl = `${window.location.pathname}${query}${hash}`;
     window.history.replaceState({}, '', newUrl);
   }
 
@@ -615,6 +590,7 @@ export class DataServiceV2 implements DataServiceV2Interface {
 
   setBaseSessionId(baseSessionId: string) {
     const searchParams = this.getSearchParams();
+    searchParams.delete('diff_base');
     if (baseSessionId) {
       searchParams.set('base_session_id', baseSessionId);
     } else {
@@ -749,20 +725,8 @@ export class DataServiceV2 implements DataServiceV2Interface {
 
   getRooflineModelLink(sessionId: string): string {
     const params = new URLSearchParams();
-    const searchParams = this.getSearchParams();
-    const sessionPath = searchParams.get('session_path');
-    const runPath = searchParams.get('run_path');
-    const host = searchParams.get('host');
-    const baseSessionId = searchParams.get('base_session_id');
-    if (sessionPath) {
-      params.set('session_path', sessionPath);
-    }
-    if (runPath) {
-      params.set('run_path', runPath);
-    }
-    if (baseSessionId) {
-      params.set('base_session_id', baseSessionId);
-    }
+    this.appendSessionContextParams(params);
+    const host = this.getSearchParams().get('host');
     params.set('run', sessionId);
     params.set('tag', 'roofline_model');
     if (host && host !== ALL_HOSTS) {

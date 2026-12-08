@@ -1,9 +1,11 @@
 import {Store} from '@ngrx/store';
 import {
+  API_PREFIX,
   KERNEL_SCHEDULE_TOOLTIP_PREFIX,
   KERNEL_VIEWER_TOOL_NAME,
   LLO_DEBUG_TAG,
   OPEN_KERNEL_VIEWER_LABEL,
+  PLUGIN_NAME,
 } from 'org_xprof/frontend/app/common/constants/constants';
 import {ChartDataInfo} from 'org_xprof/frontend/app/common/interfaces/chart';
 import {
@@ -808,6 +810,74 @@ export function parseFrameworkOpType(provenance?: string): string {
 export function cleanParentHash(rawHash: string): string {
   const cleanHash = rawHash.split('?')[0].split('&')[0];
   return cleanHash && cleanHash !== '#' ? cleanHash : '';
+}
+
+function normalizeOrigin(origin: string | undefined): string {
+  return origin && origin !== 'null' ? origin : '';
+}
+
+/**
+ * Returns `window.parent.location.origin` when accessible, falling back to
+ * `window.location.origin` in cross-origin or sandboxed iframes.
+ */
+export function getSafeParentOrigin(): string {
+  try {
+    const parentOrigin = normalizeOrigin(window.parent?.location?.origin);
+    if (parentOrigin) {
+      return parentOrigin;
+    }
+  } catch {
+    // Fall back to current window origin in cross-origin iframes.
+  }
+  return normalizeOrigin(window.location.origin);
+}
+
+/** Ensures a URL path ends with `'/'`, mapping empty strings to `'/'`. */
+export function ensureTrailingSlash(path: string): string {
+  if (!path) {
+    return '/';
+  }
+  return path.endsWith('/') ? path : `${path}/`;
+}
+
+/**
+ * Extracts the path prefix preceding `API_PREFIX + PLUGIN_NAME` when present,
+ * or returns `null` if `pathname` does not contain the plugin API suffix.
+ */
+export function extractPluginPathPrefix(pathname: string): string | null {
+  const pluginPrefix = API_PREFIX + PLUGIN_NAME;
+  if (!pathname.includes(pluginPrefix)) {
+    return null;
+  }
+  return pathname.split(pluginPrefix)[0];
+}
+
+/**
+ * Returns the base URL (`origin + pathname`) of `window.parent.location` when
+ * embedded in an accessible iframe, falling back to
+ * `window.location.origin + ensureTrailingSlash(fallbackPath)` when standalone
+ * or inside cross-origin / sandboxed iframes.
+ */
+export function getParentBaseUrl(fallbackPath = ''): string {
+  const fallbackBase = `${normalizeOrigin(window.location.origin)}${ensureTrailingSlash(fallbackPath)}`;
+  try {
+    const parent = window.parent;
+    if (!parent || parent === window) {
+      return fallbackBase;
+    }
+    const origin = normalizeOrigin(parent.location?.origin);
+    if (!origin) {
+      return fallbackBase;
+    }
+    const rawPathname = parent.location?.pathname || '/';
+    const pluginPrefix = extractPluginPathPrefix(rawPathname);
+    if (pluginPrefix !== null) {
+      return `${origin}${ensureTrailingSlash(pluginPrefix)}`;
+    }
+    return `${origin}${rawPathname}`;
+  } catch {
+    return fallbackBase;
+  }
 }
 
 /**

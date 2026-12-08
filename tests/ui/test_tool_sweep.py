@@ -24,6 +24,7 @@ from playwright.sync_api import Page
 import pytest
 
 from tests.ui.conftest import BrowserErrors
+from tests.ui.invariants import assert_gm3_light_tokens
 from tests.ui.journey_capture import settled_tool_url_pattern
 from tests.ui.ui_helpers import assert_component_geometry
 from tests.ui.ui_helpers import assert_healthy
@@ -115,7 +116,34 @@ def test_tool_navigation_shell(
   ).to_be_visible()
   expect(sidenav.locator(".item-container:has-text('Tools')")).to_be_visible()
 
+  assert_gm3_light_tokens(page)
   browser_errors.assert_clean()
+
+
+def test_gm3_light_mode_tokens_live_mutation(
+    page: Page,
+    open_tool: Callable[..., str],
+    browser_errors: BrowserErrors,
+) -> None:
+  """Verifies live XProf GM3 Light Mode tokens pass and detect DOM drift."""
+  open_tool("tpu-training", "overview_page")
+  expect(page.locator("mat-toolbar")).to_be_visible(timeout=20000)
+  assert_gm3_light_tokens(page)
+
+  page.evaluate(
+      "() => document.documentElement.style.setProperty("
+      "'--mat-sys-primary', '#ff0000')"
+  )
+  try:
+    with pytest.raises(AssertionError, match="--mat-sys-primary"):
+      assert_gm3_light_tokens(page)
+  finally:
+    page.evaluate(
+        "() => document.documentElement.style.removeProperty("
+        "'--mat-sys-primary')"
+    )
+  assert_gm3_light_tokens(page)
+  browser_errors.assert_clean("gm3_light_mode_tokens_live_mutation")
 
 
 @pytest.mark.parametrize("run,tag,selector", ACTIVE_TOOL_SPECS)

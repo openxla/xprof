@@ -82,3 +82,6 @@ TPU.
 *   **`tpu_watched_sync_flag_number`** (Integer): Watched sync flag number.
 *   **`tpu_watched_sync_flag_mask`** (Integer): Watched sync flag mask.
 *   **`tpu_sc_dma`** (Boolean): Controls TPU SC DMA tracing.
+*   **`tpu_enable_megascale_tracing`** (Boolean): Enables Megascale tracing on
+    TPUs (default `true`). Overridden to `false` when
+    `tpu_circular_buffer_tracing` or `enable_continuous_profiling` is enabled.

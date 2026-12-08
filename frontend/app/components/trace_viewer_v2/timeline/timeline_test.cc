@@ -29368,6 +29368,315 @@ TEST_F(TimelineMouseModeSelectTestSuite,
   EXPECT_FALSE(timeline_.selected_event_indices_for_test().contains(99));
 }
 
+FlameChartTimelineData MakeSingleTrackOverviewData() {
+  FlameChartTimelineData data;
+  data.groups.push_back({
+      .type = Group::Type::kFlame,
+      .name = "overview_track",
+      .expanded = true,
+      .level_count = 1,
+  });
+  SetSingleEventCsrLayout(data);
+  AddEvents(data, {{.name = "overview_op", .start = 100.0, .dur = 50.0}});
+  return data;
+}
+
+void SetupCompactedOverviewTimeline(Timeline& timeline,
+                                    const FlameChartTimelineData& data) {
+  timeline.SetTimelineData(data);
+  timeline.set_data_time_range({0.0, 100000.0});
+  timeline.SetVisibleRange({0.0, 100000.0});
+  timeline.InitializeLastFetchRequestRange({0.0, 100000.0});
+  timeline.set_is_compacted(true);
+  timeline.set_window_at_full_resolution(false);
+  timeline.MarkCurrentDataAsFullOverview();
+  timeline.set_is_incremental_loading(false);
+}
+
+TEST(TimelineTest,
+     CancelPendingRefetchRestoresRangeStashFlagsAndClearsInFlight) {
+  const FlameChartTimelineData data = MakeSingleTrackOverviewData();
+  ColorPalette palette = ColorPalette::Default();
+  Timeline timeline(palette);
+  int fetch_count = 0;
+  timeline.set_event_callback(
+      [&](absl::string_view type, const EventData& /*detail*/) {
+        if (type == kFetchData) {
+          ++fetch_count;
+        }
+      });
+
+  SetupCompactedOverviewTimeline(timeline, data);
+  const TimeRange initial_fetch_range = timeline.last_fetch_request_range();
+
+  // Trigger a zoomed-in refetch and simulate BeginIncrementalTraceEvents
+  // clearing resolution flags before the refetch is cancelled.
+  timeline.SetVisibleRange({1000.0, 2000.0});
+  timeline.MaybeRequestData();
+  EXPECT_EQ(fetch_count, 1);
+  EXPECT_NE(timeline.last_fetch_request_range(), initial_fetch_range);
+  EXPECT_TRUE(timeline.stash_full_overview_on_next_update());
+  EXPECT_TRUE(timeline.is_incremental_loading());
+  timeline.set_is_compacted(false);
+  timeline.set_window_at_full_resolution(true);
+
+  timeline.CancelPendingRefetch();
+  EXPECT_EQ(timeline.last_fetch_request_range(), initial_fetch_range);
+  EXPECT_FALSE(timeline.stash_full_overview_on_next_update());
+  EXPECT_FALSE(timeline.is_incremental_loading());
+  EXPECT_TRUE(timeline.is_compacted());
+  EXPECT_FALSE(timeline.window_at_full_resolution());
+
+  // Because `CancelPendingRefetch()` cleared both `is_incremental_loading_` and
+  // `is_refetch_in_flight_` and rolled back state, the same zoomed-in range can
+  // be requested again cleanly.
+  timeline.MaybeRequestData();
+  EXPECT_EQ(fetch_count, 2);
+}
+
+TEST(TimelineTest,
+     FailPendingRefetchPreventsTightRetryLoopUntilViewportChanges) {
+  const FlameChartTimelineData data = MakeSingleTrackOverviewData();
+  ColorPalette palette = ColorPalette::Default();
+  Timeline timeline(palette);
+  int fetch_count = 0;
+  timeline.set_event_callback(
+      [&](absl::string_view type, const EventData& /*detail*/) {
+        if (type == kFetchData) {
+          ++fetch_count;
+        }
+      });
+
+  SetupCompactedOverviewTimeline(timeline, data);
+  const TimeRange initial_fetch_range = timeline.last_fetch_request_range();
+
+  timeline.SetVisibleRange({1000.0, 2000.0});
+  timeline.MaybeRequestData();
+  ASSERT_EQ(fetch_count, 1);
+
+  timeline.FailPendingRefetch();
+  EXPECT_EQ(timeline.last_fetch_request_range(), initial_fetch_range);
+  EXPECT_FALSE(timeline.is_incremental_loading());
+  EXPECT_FALSE(timeline.stash_full_overview_on_next_update());
+  EXPECT_TRUE(timeline.is_compacted());
+
+  // Repeated frames at the same failing viewport must not spin in a retry loop.
+  timeline.MaybeRequestData();
+  timeline.MaybeRequestData();
+  EXPECT_EQ(fetch_count, 1);
+
+  // Moving to a different viewport clears failed-fetch suppression and retries.
+  timeline.SetVisibleRange({3000.0, 4000.0});
+  timeline.MaybeRequestData();
+  EXPECT_EQ(fetch_count, 2);
+
+  // Returning to the original viewport after moving away also retries cleanly.
+  timeline.CancelPendingRefetch();
+  timeline.SetVisibleRange({1000.0, 2000.0});
+  timeline.MaybeRequestData();
+  EXPECT_EQ(fetch_count, 3);
+}
+
+TEST(TimelineTest,
+     FailPendingRefetchRetriesWhenNewlyVisibleUnloadedTrackAppears) {
+  FlameChartTimelineData data;
+  data.groups = {
+      {.type = Group::Type::kFlame,
+       .name = "Process 1",
+       .start_level = 0,
+       .nesting_level = kProcessNestingLevel,
+       .expanded = true,
+       .has_children = true,
+       .pid = 1},
+      {.type = Group::Type::kFlame,
+       .name = "Thread 10",
+       .start_level = 0,
+       .nesting_level = kThreadNestingLevel,
+       .expanded = true,
+       .parent_index = 0,
+       .level_count = 1,
+       .pid = 1,
+       .tid = 10},
+      {.type = Group::Type::kFlame,
+       .name = "Thread 11",
+       .start_level = 1,
+       .nesting_level = kThreadNestingLevel,
+       .expanded = true,
+       .parent_index = 0,
+       .level_count = 1,
+       .pid = 1,
+       .tid = 11},
+      {.type = Group::Type::kFlame,
+       .name = "Thread 12",
+       .start_level = 2,
+       .nesting_level = kThreadNestingLevel,
+       .expanded = true,
+       .parent_index = 0,
+       .level_count = 1,
+       .pid = 1,
+       .tid = 12},
+  };
+  data.level_offsets = {0, 1, 2, 3};
+  data.level_event_indices = {0, 1, 2};
+  data.entry_names = {"e0", "e1", "e2"};
+  data.entry_levels = {0, 1, 2};
+  data.entry_start_times = {1000.0, 1000.0, 1000.0};
+  data.entry_total_times = {500.0, 500.0, 500.0};
+  data.entry_self_times = {500.0, 500.0, 500.0};
+
+  ColorPalette palette = ColorPalette::Default();
+  Timeline timeline(palette);
+  int fetch_count = 0;
+  timeline.set_event_callback(
+      [&](absl::string_view type, const EventData& /*detail*/) {
+        if (type == kFetchData) {
+          ++fetch_count;
+        }
+      });
+
+  timeline.SetTimelineData(std::move(data));
+  timeline.set_data_time_range({0.0, 100000.0});
+  timeline.SetVisibleRange({1000.0, 2000.0});
+  timeline.InitializeLastFetchRequestRange({1000.0, 2000.0});
+  timeline.set_is_incremental_loading(false);
+  // Thread 10 is loaded, Thread 11 is visible & unloaded, Thread 12 is hidden.
+  timeline.SetLoadedActiveTracks({{1, 10}});
+  timeline.set_group_visible_for_test(3, false);
+  ASSERT_TRUE(timeline.HasUnloadedVisibleExpandedTracks());
+
+  timeline.MaybeRequestData();
+  ASSERT_EQ(fetch_count, 1);
+
+  timeline.FailPendingRefetch();
+  EXPECT_TRUE(timeline.HasUnloadedVisibleExpandedTracks());
+
+  // Same viewport and same unloaded track set: suppressed.
+  timeline.MaybeRequestData();
+  EXPECT_EQ(fetch_count, 1);
+
+  // Expanding/unhiding Thread 12 introduces a newly visible unloaded track, so
+  // the same viewport retries cleanly.
+  timeline.set_group_visible_for_test(3, true);
+  timeline.MaybeRequestData();
+  EXPECT_EQ(fetch_count, 2);
+}
+
+TEST(
+    TimelineTest,
+    FailPendingRefetchWithoutPendingRefetchClearsFlagsWithoutSuppressingFetch) {
+  const FlameChartTimelineData data = MakeSingleTrackOverviewData();
+  ColorPalette palette = ColorPalette::Default();
+  Timeline timeline(palette);
+  int fetch_count = 0;
+  timeline.set_event_callback(
+      [&](absl::string_view type, const EventData& /*detail*/) {
+        if (type == kFetchData) {
+          ++fetch_count;
+        }
+      });
+
+  SetupCompactedOverviewTimeline(timeline, data);
+  timeline.SetVisibleRange({1000.0, 2000.0});
+  timeline.InitializeLastFetchRequestRange({1000.0, 2000.0});
+  timeline.set_stash_full_overview_on_next_update(true);
+  timeline.set_is_incremental_loading(true);
+
+  // With no in-flight refetch or snapshotted pending refetch state,
+  // FailPendingRefetch() must clear stale loading/stash flags without
+  // suppressing a fetch at the same visible range.
+  timeline.FailPendingRefetch();
+  EXPECT_FALSE(timeline.stash_full_overview_on_next_update());
+  EXPECT_FALSE(timeline.is_incremental_loading());
+
+  timeline.MaybeRequestData();
+  EXPECT_EQ(fetch_count, 1);
+}
+
+TEST(TimelineTest, ShouldIgnoreStaleFilteredRefetchIsFalseOnCleanOverview) {
+  const FlameChartTimelineData data = MakeSingleTrackOverviewData();
+  ColorPalette palette = ColorPalette::Default();
+  Timeline timeline(palette);
+  SetupCompactedOverviewTimeline(timeline, data);
+
+  EXPECT_FALSE(timeline.ShouldIgnoreStaleFilteredRefetch());
+}
+
+TEST(
+    TimelineTest,
+    ShouldIgnoreStaleFilteredRefetchLatchesOnOverviewRestoreAndStaysMonotonic) {
+  const FlameChartTimelineData data = MakeSingleTrackOverviewData();
+  ColorPalette palette = ColorPalette::Default();
+  Timeline timeline(palette);
+  int cancel_count = 0;
+  int fetch_count = 0;
+  timeline.set_event_callback(
+      [&](absl::string_view type, const EventData& /*detail*/) {
+        if (type == kFetchData) ++fetch_count;
+        if (type == kCancelFetchData) ++cancel_count;
+      });
+  SetupCompactedOverviewTimeline(timeline, data);
+
+  timeline.SetVisibleRange({1000.0, 2000.0});
+  timeline.MaybeRequestData();
+  ASSERT_EQ(fetch_count, 1);
+  EXPECT_FALSE(timeline.ShouldIgnoreStaleFilteredRefetch());
+
+  timeline.SetVisibleRange({0.0, 100000.0});
+  timeline.MaybeRequestData();
+  EXPECT_EQ(cancel_count, 1);
+  EXPECT_EQ(fetch_count, 1);
+  EXPECT_TRUE(timeline.ShouldIgnoreStaleFilteredRefetch());
+
+  // CancelPendingRefetch() and repeated RestoreSavedFullOverview() keep the
+  // latch monotonic.
+  timeline.CancelPendingRefetch();
+  EXPECT_TRUE(timeline.ShouldIgnoreStaleFilteredRefetch());
+  EXPECT_TRUE(timeline.RestoreSavedFullOverview());
+  EXPECT_TRUE(timeline.ShouldIgnoreStaleFilteredRefetch());
+}
+
+TEST(TimelineTest, ShouldIgnoreStaleFilteredRefetchClearsOnNewFetch) {
+  const FlameChartTimelineData data = MakeSingleTrackOverviewData();
+  ColorPalette palette = ColorPalette::Default();
+  Timeline timeline(palette);
+  int fetch_count = 0;
+  timeline.set_event_callback(
+      [&](absl::string_view type, const EventData& /*detail*/) {
+        if (type == kFetchData) ++fetch_count;
+      });
+  SetupCompactedOverviewTimeline(timeline, data);
+
+  timeline.SetVisibleRange({1000.0, 2000.0});
+  timeline.MaybeRequestData();
+  timeline.SetVisibleRange({0.0, 100000.0});
+  timeline.MaybeRequestData();
+  ASSERT_TRUE(timeline.ShouldIgnoreStaleFilteredRefetch());
+
+  timeline.SetVisibleRange({2000.0, 3000.0});
+  timeline.MaybeRequestData();
+  EXPECT_EQ(fetch_count, 2);
+  EXPECT_FALSE(timeline.ShouldIgnoreStaleFilteredRefetch());
+}
+
+TEST(TimelineTest,
+     ShouldIgnoreStaleFilteredRefetchLatchesAfterStashedFlushAndClears) {
+  const FlameChartTimelineData data = MakeSingleTrackOverviewData();
+  ColorPalette palette = ColorPalette::Default();
+  Timeline timeline(palette);
+  SetupCompactedOverviewTimeline(timeline, data);
+
+  // Stash the overview via a zoomed-in update, then restore overview mid-load.
+  timeline.PrepareForFilteredRefetch();
+  timeline.SetTimelineData(data);
+  ASSERT_TRUE(timeline.HasSavedFullOverview());
+  timeline.set_is_incremental_loading(true);
+  EXPECT_TRUE(timeline.RestoreSavedFullOverview());
+  EXPECT_TRUE(timeline.ShouldIgnoreStaleFilteredRefetch());
+
+  // PrepareForFilteredRefetch() clears the latch for direct callers.
+  timeline.PrepareForFilteredRefetch();
+  EXPECT_FALSE(timeline.ShouldIgnoreStaleFilteredRefetch());
+}
 }  // namespace
 }  // namespace testing
 }  // namespace traceviewer

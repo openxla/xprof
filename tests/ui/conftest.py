@@ -55,6 +55,23 @@ KNOWN_UPSTREAM_BUGS: tuple[tuple[str, str], ...] = (
     ("Logging before InitGoogle()", "trace_viewer_v2.js"),
     ("absl::InitializeLog()", "trace_viewer_v2.js"),
     ("imgui_webgpu_backend.cc", "trace_viewer_v2.js"),
+    ("ImGui_ImplWGPU_", "trace_viewer_v2.js"),
+)
+
+# Chromium flags enabling SwiftShader software WebGPU in headless Linux CI
+# containers so Trace Viewer V2 initializes a WebGPU adapter without physical
+# GPU hardware.
+CHROMIUM_WEBGPU_ARGS: tuple[str, ...] = (
+    "--enable-unsafe-webgpu",
+    "--enable-unsafe-swiftshader",
+    "--use-webgpu-adapter=swiftshader",
+    "--use-angle=swiftshader",
+    "--use-vulkan=swiftshader",
+    "--enable-features=Vulkan",
+    "--disable-gpu-sandbox",
+    "--ignore-gpu-blocklist",
+    "--disable-vulkan-surface",
+    "--disable-gpu-watchdog",
 )
 
 
@@ -220,25 +237,16 @@ def _is_server_ready(
 @pytest.fixture(scope="session")
 def browser_type_launch_args(
     browser_type_launch_args: dict[str, Any],
+    browser_name: str = "chromium",
 ) -> dict[str, Any]:
   """Enables software WebGPU flags on headless Linux Chromium."""
-  if not sys.platform.startswith("linux"):
+  if browser_name != "chromium" or not sys.platform.startswith("linux"):
     return browser_type_launch_args
-  return {
-      **browser_type_launch_args,
-      "args": [
-          *browser_type_launch_args.get("args", ()),
-          "--enable-unsafe-webgpu",
-          "--enable-unsafe-swiftshader",
-          "--use-webgpu-adapter=swiftshader",
-          "--use-angle=swiftshader",
-          "--use-vulkan=swiftshader",
-          "--enable-features=Vulkan",
-          "--ignore-gpu-blocklist",
-          "--disable-vulkan-surface",
-          "--disable-gpu-watchdog",
-      ],
-  }
+  existing_args = list(browser_type_launch_args.get("args", ()))
+  for flag in CHROMIUM_WEBGPU_ARGS:
+    if flag not in existing_args:
+      existing_args.append(flag)
+  return {**browser_type_launch_args, "args": existing_args}
 
 
 @pytest.fixture(scope="session")

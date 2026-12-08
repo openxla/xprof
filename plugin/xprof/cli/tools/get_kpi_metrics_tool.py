@@ -56,6 +56,8 @@ def get_kpi_metrics(session_id: str, *, bypass_cache: bool = False) -> str:
         - peak_hbm_gib: Peak memory usage in GiB.
         - accelerator_info: Dictionary with device_type and device_core_count.
         - error: (Optional) Error message if the operation failed.
+      If `get_overview` times out, returns its `status: "TIMEOUT"` JSON
+      payload directly without issuing further fetches.
   """
   overview_data = {}
   memory_data = {}
@@ -71,6 +73,9 @@ def get_kpi_metrics(session_id: str, *, bypass_cache: bool = False) -> str:
         "Error fetching overview for session %s in get_kpi_metrics", session_id
     )
     raise RuntimeError(f"Error in get_overview: {e}") from e
+
+  if overview_data.get("status") == "TIMEOUT":
+    return overview_json
 
   try:
     memory_json = get_memory_profile_tool.get_memory_profile(

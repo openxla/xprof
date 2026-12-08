@@ -31,6 +31,7 @@ import logging
 import ntpath
 import os
 import shutil
+import stat
 import tempfile
 from unittest import mock
 
@@ -136,6 +137,326 @@ def generate_testdata(logdir):
 def write_empty_event_file(logdir):
   os.makedirs(logdir, exist_ok=True)
   open(os.path.join(logdir, 'events.out.tfevents.profile-empty'), 'a').close()
+
+
+def _write_fake_parquet(input_path: str, output_path: str) -> None:
+  del input_path  # Unused.
+  epath.Path(output_path).write_bytes(b'parquet')
+
+
+class EventsDbPluginTest(parameterized.TestCase):
+
+  def setUp(self):
+    super().setUp()
+    self.logdir = self.create_tempdir().full_path
+    plugin_logdir = plugin_asset_util.PluginDirectory(
+        self.logdir, profile_plugin.ProfilePlugin.plugin_name
+    )
+    self.run_dir = os.path.join(plugin_logdir, 'xplane_run')
+    os.makedirs(self.run_dir, exist_ok=True)
+    for host in ('host0', 'host1'):
+      with open(os.path.join(self.run_dir, f'{host}.xplane.pb'), 'wb') as f:
+        f.write(b'xplane-bytes')
+    self.multiplexer = plugin_event_multiplexer.EventMultiplexer()
+    self.multiplexer.AddRunsFromDirectory(self.logdir)
+    self.plugin = utils.create_profile_plugin(self.logdir, self.multiplexer)
+    self.enter_context(
+        mock.patch.object(
+            convert,
+            'xspace_to_tool_names',
+            autospec=True,
+            return_value=['overview_page', 'trace_viewer@'],
+        )
+    )
+    self.mock_convert = self.enter_context(
+        mock.patch.object(
+            profile_plugin,
+            '_convert_xspace_to_parquet',
+            autospec=True,
+            side_effect=_write_fake_parquet,
+        )
+    )
+
+  def _make_request(self, path: str, query_string: str) -> wrappers.Request:
+    builder = werkzeug_test.EnvironBuilder(
+        path=path, query_string=query_string, method='GET'
+    )
+    return wrappers.Request(builder.get_environ())
+
+  def _events_db_request(self, *extra_args: str) -> wrappers.Request:
+    return self._make_request(
+        '/data', '&'.join(['run=xplane_run', 'tag=events_db', *extra_args])
+    )
+
+  def _make_run_dir_read_only(self) -> None:
+    real_access = os.access
+
+    def fake_access(path: str, mode: int) -> bool:
+      if os.path.abspath(path) == os.path.abspath(self.run_dir) and (
+          mode & os.W_OK
+      ):
+        return False
+      return real_access(path, mode)
+
+    self.enter_context(
+        mock.patch.object(os, 'access', autospec=True, side_effect=fake_access)
+    )
+
+  def _parquet_files(self, directory: str) -> list[str]:
+    return sorted(
+        p.name for p in epath.Path(directory).glob('*.events.parquet')
+    )
+
+  def testRunTools_includesEventsDb(self):
+    tools = self.plugin.run_tools_imp(
+        'xplane_run',
+        self._make_request('/run_tools', 'run=xplane_run'),
+    )
+    self.assertIn('events_db', tools)
+
+  def testRunTools_includesEventsDbWhenOlderVersionCachedToolList(self):
+    request = self._make_request('/run_tools', 'run=xplane_run')
+    # Cache a tool list the way a version without events_db would have.
+    with (
+        mock.patch.object(profile_plugin.ToolsCache, 'CACHE_VERSION', 1),
+        mock.patch.object(
+            profile_plugin.ProfilePlugin,
+            '_get_active_tools',
+            autospec=True,
+            return_value=['overview_page', 'trace_viewer@'],
+        ),
+    ):
+      self.plugin.run_tools_imp('xplane_run', request)
+
+    tools = self.plugin.run_tools_imp('xplane_run', request)
+
+    self.assertIn('events_db', tools)
+
+  def testHostImpl_returnsOnlyAllHosts(self):
+    hosts = self.plugin.host_impl('xplane_run', 'events_db')
+    self.assertEqual(hosts, [{'hostname': profile_plugin.ALL_HOSTS}])
+
+  def testDataImpl_returnsParquetFilesLocation(self):
+    data, content_type, content_encoding = self.plugin.data_impl(
+        self._events_db_request()
+    )
+
+    run_dir = os.path.abspath(self.run_dir)
+    self.assertEqual(
+        (json.loads(data), content_type, content_encoding),
+        (
+            {
+                'session_path': os.path.join(run_dir, '*.events.parquet'),
+                'session_root': run_dir,
+                'total_hosts': 2,
+            },
+            'application/json',
+            None,
+        ),
+    )
+
+  def testDataImpl_writesOneParquetFilePerHost(self):
+    self.plugin.data_impl(self._events_db_request())
+
+    self.assertEqual(
+        self._parquet_files(self.run_dir),
+        ['host0.events.parquet', 'host1.events.parquet'],
+    )
+
+  def testDataImpl_reusesParquetFilesByDefault(self):
+    self.plugin.data_impl(self._events_db_request())
+    self.mock_convert.reset_mock()
+
+    self.plugin.data_impl(self._events_db_request())
+
+    self.mock_convert.assert_not_called()
+
+  def testDataImpl_regeneratesParquetFilesWhenUseSavedResultIsFalse(self):
+    self.plugin.data_impl(self._events_db_request())
+    self.mock_convert.reset_mock()
+
+    self.plugin.data_impl(self._events_db_request('use_saved_result=false'))
+
+    self.assertEqual(self.mock_convert.call_count, 2)
+
+  def testDataImpl_writesToTempDirWhenRunDirIsNotWritable(self):
+    self._make_run_dir_read_only()
+
+    data, _, _ = self.plugin.data_impl(self._events_db_request())
+
+    session_root = json.loads(data)['session_root']
+    self.assertEqual(
+        (self._parquet_files(self.run_dir), self._parquet_files(session_root)),
+        ([], ['host0.events.parquet', 'host1.events.parquet']),
+    )
+
+  def testDataImpl_reusesTempDirParquetFilesWhenRunDirIsNotWritable(self):
+    self._make_run_dir_read_only()
+    self.plugin.data_impl(self._events_db_request())
+    self.mock_convert.reset_mock()
+
+    self.plugin.data_impl(self._events_db_request())
+
+    self.mock_convert.assert_not_called()
+
+  def testDataImpl_raisesValueErrorWhenConversionFails(self):
+    self.mock_convert.side_effect = RuntimeError('corrupt XSpace')
+
+    with self.assertRaisesRegex(ValueError, 'host0.*corrupt XSpace'):
+      self.plugin.data_impl(self._events_db_request())
+
+  def testDataImpl_skipsRiegeliFiles(self):
+    epath.Path(self.run_dir, 'host2.xplane.riegeli').write_bytes(b'riegeli')
+
+    self.plugin.data_impl(self._events_db_request())
+
+    self.assertEqual(
+        self._parquet_files(self.run_dir),
+        ['host0.events.parquet', 'host1.events.parquet'],
+    )
+
+  @parameterized.named_parameters(
+      ('WithRunDir', '/logs/plugins/profile/run'),
+      ('WithoutRunDir', ''),
+  )
+  def testGetActiveTools_excludesEventsDbForRiegeliFiles(self, profile_run_dir):
+    tools = self.plugin._get_active_tools(
+        ['host0.xplane.riegeli'], profile_run_dir
+    )
+
+    self.assertNotIn('events_db', tools)
+
+  def testGenerateCacheTask_regeneratesParquetFilesWithOutdatedCacheVersion(
+      self,
+  ):
+    self.plugin.data_impl(self._events_db_request())
+    epath.Path(self.run_dir, profile_plugin.CACHE_VERSION_FILE).write_text(
+        '0.0.0'
+    )
+    self.mock_convert.reset_mock()
+
+    self.plugin._generate_cache_task(
+        asset_paths=[
+            os.path.join(self.run_dir, f'{host}.xplane.pb')
+            for host in ('host0', 'host1')
+        ],
+        tool_list=['events_db'],
+        params={},
+        session_path=self.run_dir,
+    )
+
+    self.assertEqual(self.mock_convert.call_count, 2)
+
+  def testResolveEventsDbOutputDir_ignoresTrailingSlashOfRemoteRunDir(self):
+    self.assertEqual(
+        self.plugin._resolve_events_db_output_dir('gs://bucket/run1/'),
+        self.plugin._resolve_events_db_output_dir('gs://bucket/run1'),
+    )
+
+  def testWriteEventsParquet_passesGcsPathToConverter(self):
+    xplane_path = epath.Path('gs://bucket/run1/host0.xplane.pb')
+
+    profile_plugin._write_events_parquet(
+        'host0', xplane_path, os.path.join(self.run_dir, 'host0.events.parquet')
+    )
+
+    self.mock_convert.assert_called_once_with(str(xplane_path), mock.ANY)
+
+
+class ConvertXSpaceToParquetTest(absltest.TestCase):
+
+  def test_converts_with_zstd_level_3(self):
+    events_db_api = profile_plugin.pywrap_events_db_c_api
+    mock_xspace_to_parquet = self.enter_context(
+        mock.patch.object(
+            events_db_api, 'xspace_to_parquet', autospec=True, spec_set=True
+        )
+    )
+
+    profile_plugin._convert_xspace_to_parquet(
+        'host0.xplane.pb', 'host0.events.parquet'
+    )
+
+    mock_xspace_to_parquet.assert_called_once_with(
+        input_path='host0.xplane.pb',
+        output_path='host0.events.parquet',
+        options=events_db_api.ParquetExportOptions(
+            compression_type=events_db_api.ArrowCompressionType.ZSTD,
+            compression_level=3,
+        ),
+    )
+
+
+class IsDemoRunDirTest(parameterized.TestCase):
+
+  @parameterized.named_parameters(
+      ('demo_run', '/repo/demo/plugins/profile/run', True),
+      ('relative_demo_run', 'demo/plugins/profile/run', True),
+      ('regular_run', '/logs/plugins/profile/run', False),
+      ('similar_dir_name', '/repo/my_demo/plugins/profile/run', False),
+  )
+  def test_is_demo_run_dir(self, run_dir, expected):
+    self.assertEqual(profile_plugin._is_demo_run_dir(run_dir), expected)
+
+
+@absltest.skipUnless(hasattr(os, 'getuid'), 'Requires user IDs.')
+class UserTempDirTest(parameterized.TestCase):
+
+  def setUp(self):
+    super().setUp()
+    self.temp_root = self.create_tempdir().full_path
+    self.enter_context(
+        mock.patch.object(
+            tempfile,
+            'gettempdir',
+            autospec=True,
+            spec_set=True,
+            return_value=self.temp_root,
+        )
+    )
+    self.user_temp_dir = os.path.join(self.temp_root, f'xprof_{os.getuid()}')
+
+  def test_restricts_existing_directory_to_owner(self):
+    os.mkdir(self.user_temp_dir)
+    os.chmod(self.user_temp_dir, 0o755)
+
+    path = profile_plugin._user_temp_dir()
+
+    self.assertEqual(
+        (os.fspath(path), stat.S_IMODE(os.lstat(path).st_mode)),
+        (self.user_temp_dir, 0o700),
+    )
+
+  def test_raises_when_path_is_symlink(self):
+    target_dir = os.path.join(self.temp_root, 'target')
+    os.mkdir(target_dir)
+    os.symlink(target_dir, self.user_temp_dir)
+
+    with self.assertRaisesRegex(OSError, 'Unsafe XProf temp directory'):
+      profile_plugin._user_temp_dir()
+
+  @parameterized.named_parameters(
+      ('group_writable', 0o770),
+      ('world_writable', 0o707),
+  )
+  def test_raises_when_directory_is_writable_by_others(self, mode):
+    os.mkdir(self.user_temp_dir)
+    os.chmod(self.user_temp_dir, mode)
+
+    with self.assertRaisesRegex(OSError, 'Unsafe XProf temp directory'):
+      profile_plugin._user_temp_dir()
+
+  def test_tools_cache_skips_caching_when_temp_dir_is_unsafe(self):
+    os.mkdir(self.user_temp_dir)
+    os.chmod(self.user_temp_dir, 0o775)
+    run_dir = epath.Path(self.temp_root, 'demo', 'plugins', 'profile', 'run')
+    cache = profile_plugin.ToolsCache(
+        run_dir, profile_io.get_file_system(str(run_dir))
+    )
+
+    cache.save(['overview_page'])
+
+    self.assertIsNone(cache.load())
 
 
 class ProfilePluginTest(absltest.TestCase):
@@ -1148,7 +1469,7 @@ class ProfilePluginTest(absltest.TestCase):
     ):
       tools = plugin.run_tools_imp('multi_host_run')
 
-    self.assertEqual(tools, ['overview_page', 'kernel_viewer'])
+    self.assertEqual(tools, ['overview_page', 'kernel_viewer', 'events_db'])
     mock_xspace_to_tool_names.assert_called_once_with([
         os.path.join(run_dir, 'host.xplane.pb'),
         os.path.join(run_dir, 'host-1.xplane.pb'),
@@ -2218,6 +2539,34 @@ class GenerateCacheTaskTest(absltest.TestCase):
         mock.call(mock.ANY, 'overview_page', mock.ANY),
         mock.call(mock.ANY, 'trace_viewer@', mock.ANY),
     ])
+
+  def test_generate_cache_task_generates_events_db_parquet_files(self):
+    session_path = self.create_tempdir().full_path
+    asset_paths = [
+        os.path.join(session_path, f'{host}.xplane.pb')
+        for host in ('host1', 'host2')
+    ]
+    for asset_path in asset_paths:
+      epath.Path(asset_path).touch()
+
+    with mock.patch.object(
+        profile_plugin,
+        '_convert_xspace_to_parquet',
+        autospec=True,
+        side_effect=_write_fake_parquet,
+    ):
+      self.plugin._generate_cache_task(
+          asset_paths=asset_paths,
+          tool_list=['events_db'],
+          params={'session_path': session_path},
+          session_path=session_path,
+      )
+
+    self.mock_xspace_to_tool_data.assert_not_called()
+    self.assertCountEqual(
+        [p.name for p in epath.Path(session_path).glob('*.events.parquet')],
+        ['host1.events.parquet', 'host2.events.parquet'],
+    )
 
 
 def _get_response_data(response: wrappers.Response) -> bytes:

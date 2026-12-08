@@ -20,6 +20,7 @@ from __future__ import print_function
 
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 import concurrent.futures
+import dataclasses
 import getpass
 import gzip
 import hashlib
@@ -28,6 +29,8 @@ import json
 import logging
 import os
 import re
+import shutil
+import stat
 import sys
 import tempfile
 import threading
@@ -39,6 +42,7 @@ from etils import epath
 import etils.epath.backend
 from werkzeug import wrappers
 
+from xprof.convert.events_db.python import pywrap_events_db_c_api
 from xprof import profile_io
 from xprof import version
 from xprof.convert import counter_extractor
@@ -525,6 +529,7 @@ XPLANE_TOOLS = [
     'kernel_utilization',
     'smart_suggestion',
     'kernel_viewer',
+    'events_db',
 ]
 
 XPLANE_TOOLS_SET = frozenset(XPLANE_TOOLS)
@@ -542,7 +547,7 @@ XPLANE_TOOLS_ALL_HOSTS_SUPPORTED = frozenset([
 
 # XPlane generated tools that only support all host mode.
 XPLANE_TOOLS_ALL_HOSTS_ONLY = frozenset(
-    ['overview_page', 'pod_viewer', 'smart_suggestion']
+    ['events_db', 'overview_page', 'pod_viewer', 'smart_suggestion']
 )
 
 # XPlane /data converters that require a single XSpace and must resolve to a
@@ -876,6 +881,92 @@ def _get_bool_arg(
   return arg_str.lower() == 'true'
 
 
+def _convert_xspace_to_parquet(input_path: str, output_path: str) -> None:
+  """Converts a single XSpace protobuf file to ZSTD-compressed Parquet."""
+  pywrap_events_db_c_api.xspace_to_parquet(
+      input_path=input_path,
+      output_path=output_path,
+      options=pywrap_events_db_c_api.ParquetExportOptions(
+          compression_type=pywrap_events_db_c_api.ArrowCompressionType.ZSTD,
+          compression_level=3,
+      ),
+  )
+
+
+def _write_events_parquet(
+    host_name: str, xplane_path: epath.Path, parquet_path: str
+) -> None:
+  """Converts one host's XSpace file to an Events DB Parquet file.
+
+  The Parquet file is written to a temporary file and then renamed, so a failed
+  conversion never leaves a partial `parquet_path`. The converter reads local
+  and `gs://` files directly, so only files on other remote file systems are
+  first copied to a local temporary file.
+
+  Args:
+    host_name: The host name, used in temporary file names and error messages.
+    xplane_path: The host's `.xplane.pb` file.
+    parquet_path: The local path of the Parquet file to write.
+
+  Raises:
+    OSError: If a file cannot be read or written.
+    ValueError: If converting the XSpace to Parquet fails.
+  """
+  output_dir = os.path.dirname(parquet_path)
+  with tempfile.NamedTemporaryFile(
+      dir=output_dir,
+      prefix=f'.{host_name}.events.parquet.',
+      suffix='.tmp',
+      delete=False,
+  ) as tmp_file:
+    tmp_path = tmp_file.name
+
+  staged_input_path: str | None = None
+  try:
+    input_path = str(xplane_path)
+    if '://' in input_path and not input_path.startswith('gs://'):
+      with tempfile.NamedTemporaryFile(
+          dir=output_dir,
+          prefix=f'.{host_name}.xplane.',
+          suffix='.pb',
+          delete=False,
+      ) as staged_file:
+        staged_input_path = staged_file.name
+        with xplane_path.open('rb') as remote_file:
+          shutil.copyfileobj(remote_file, staged_file)
+      input_path = staged_input_path
+
+    try:
+      _convert_xspace_to_parquet(input_path, tmp_path)
+    except RuntimeError as e:
+      raise ValueError(
+          f'Failed to convert host {host_name} to Events DB Parquet: {e}'
+      ) from e
+    os.replace(tmp_path, parquet_path)
+  finally:
+    if os.path.exists(tmp_path):
+      os.unlink(tmp_path)
+    if staged_input_path is not None and os.path.exists(staged_input_path):
+      os.unlink(staged_input_path)
+
+
+@dataclasses.dataclass(frozen=True)
+class _EventsDbSession:
+  """Location of the Events DB Parquet files generated for a run.
+
+  The fields are serialized as the JSON response of `/data?tag=events_db`.
+
+  Attributes:
+    session_path: A glob matching every host's Parquet file.
+    session_root: The directory containing the Parquet files.
+    total_hosts: The number of hosts, each with one Parquet file.
+  """
+
+  session_path: str
+  session_root: str
+  total_hosts: int
+
+
 def _generate_csv_filename(request: wrappers.Request) -> str:
   """Generates a sanitized filename for the CSV export."""
   tool = request.args.get('tag', 'data')
@@ -892,16 +983,72 @@ def _generate_csv_filename(request: wrappers.Request) -> str:
   return '_'.join(filename_parts) + '.csv'
 
 
+def _is_demo_run_dir(run_dir: str) -> bool:
+  """Returns whether `run_dir` is one of the demo profiles in the repository.
+
+  Files derived from the demo profiles go to `_user_temp_dir()`, so the
+  checked-in demo directories stay unmodified.
+
+  Args:
+    run_dir: The profile run directory.
+
+  Returns:
+    True if `run_dir` is under `demo/plugins/profile`.
+  """
+  return re.search(r'(^|/)demo/plugins/profile(/|$)', run_dir) is not None
+
+
+def _user_temp_dir() -> epath.Path:
+  """Returns the private per-user XProf directory in the system temp directory.
+
+  Creates the directory if needed. Where the OS has user IDs, the directory
+  must be a real directory owned by the current user that only this user can
+  write to, and its permissions are restricted to that user, so other local
+  users cannot read or plant files in it.
+
+  Returns:
+    The path of the directory.
+
+  Raises:
+    OSError: If the directory cannot be created, or the path is a symlink, is
+      owned by another user, or is writable by the group or other users.
+  """
+  user_id = os.getuid() if hasattr(os, 'getuid') else getpass.getuser()
+  path = os.path.join(tempfile.gettempdir(), f'xprof_{user_id}')
+  os.makedirs(path, mode=0o700, exist_ok=True)
+  if hasattr(os, 'getuid'):
+    path_stat = os.lstat(path)
+    if (
+        not stat.S_ISDIR(path_stat.st_mode)
+        or path_stat.st_uid != os.getuid()
+        or path_stat.st_mode & (stat.S_IWGRP | stat.S_IWOTH)
+    ):
+      raise OSError(
+          f'Unsafe XProf temp directory: {path}. Remove it so that XProf can'
+          ' recreate it with owner-only permissions.'
+      )
+    if stat.S_IMODE(path_stat.st_mode) != 0o700:
+      os.chmod(path, 0o700)
+  return epath.Path(path)
+
+
+def _run_dir_cache_key(run_dir: str) -> str:
+  """Returns a short, stable key for `run_dir` to use in temp file names."""
+  return hashlib.sha256(run_dir.encode()).hexdigest()[:16]
+
+
 class ToolsCache:
   """A cache for tool lists based on file content hashes or mtimes.
 
   Attributes:
     CACHE_FILE_NAME: The name of the cache file.
-    CACHE_VERSION: The version of the cache format.
+    CACHE_VERSION: The version of the cache. Bump it when the cache format or
+      the tool detection logic changes, so lists cached by older versions are
+      recomputed.
   """
 
   CACHE_FILE_NAME = '.cached_tools.json'
-  CACHE_VERSION = 1
+  CACHE_VERSION = 2
 
   def __init__(
       self, profile_run_dir: epath.Path, fs: profile_io.ProfileFileSystem
@@ -914,13 +1061,20 @@ class ToolsCache:
     """
     self._profile_run_dir = profile_run_dir
     run_dir_str = str(profile_run_dir)
-    if re.search(r'(^|/)demo/plugins/profile(/|$)', run_dir_str):
-      cache_key = hashlib.sha256(run_dir_str.encode()).hexdigest()[:16]
-      user_id = os.getuid() if hasattr(os, 'getuid') else getpass.getuser()
-      temp_dir = epath.Path(tempfile.gettempdir()) / f'xprof_{user_id}'
-      temp_dir.mkdir(parents=True, exist_ok=True)
-      self._cache_file = temp_dir / f'xprof_{cache_key}_{self.CACHE_FILE_NAME}'
-      self._cache_fs = profile_io.get_file_system(str(self._cache_file))
+    if _is_demo_run_dir(run_dir_str):
+      cache_key = _run_dir_cache_key(run_dir_str)
+      try:
+        temp_dir = _user_temp_dir()
+      except OSError:
+        # The cache only saves time, so list the tools without it.
+        logger.warning('ToolsCache disabled for %s', run_dir_str, exc_info=True)
+        self._cache_file = None
+        self._cache_fs = fs
+      else:
+        self._cache_file = (
+            temp_dir / f'xprof_{cache_key}_{self.CACHE_FILE_NAME}'
+        )
+        self._cache_fs = profile_io.get_file_system(str(self._cache_file))
     else:
       self._cache_file = self._profile_run_dir / self.CACHE_FILE_NAME
       self._cache_fs = fs
@@ -936,6 +1090,8 @@ class ToolsCache:
     Returns:
       A list of tool names if the cache is valid, otherwise None.
     """
+    if self._cache_file is None:
+      return None
     cached_data = self._cache_fs.read_json(str(self._cache_file))
     if cached_data is None:
       return None
@@ -978,6 +1134,8 @@ class ToolsCache:
     Args:
       tools: The list of tool names to cache.
     """
+    if self._cache_file is None:
+      return
     current_files_for_cache = self._fs.get_xplane_file_states(
         str(self._profile_run_dir)
     )
@@ -996,6 +1154,8 @@ class ToolsCache:
 
   def invalidate(self) -> None:
     """Deletes the cache file, forcing regeneration on the next load."""
+    if self._cache_file is None:
+      return
     self._cache_fs.delete_file(str(self._cache_file))
 
 
@@ -1933,6 +2093,106 @@ class ProfilePlugin(base_plugin.TBPlugin):  # pyrefly: ignore[invalid-inheritanc
           'Cannot write cache version file to %s', run_dir, exc_info=True
       )
 
+  def _resolve_events_db_output_dir(self, run_dir: str) -> str:
+    """Returns a writable local directory for Events DB Parquet files."""
+    # Write next to the XPlane files only in a local, writable, non-demo run
+    # directory: the converter writes local files, and the checked-in demo
+    # profiles must stay unmodified.
+    if (
+        '://' not in run_dir
+        and not _is_demo_run_dir(run_dir)
+        and os.path.isdir(run_dir)
+        and os.access(run_dir, os.W_OK)
+    ):
+      return os.path.abspath(run_dir)
+
+    # Normalize the run directory so that equivalent paths, such as a GCS
+    # session with and without a trailing slash, share one cache directory.
+    if '://' in run_dir:
+      normalized_run_dir = run_dir.rstrip('/')
+    else:
+      normalized_run_dir = os.path.abspath(run_dir)
+    fallback_dir = (
+        _user_temp_dir() / 'events_db' / _run_dir_cache_key(normalized_run_dir)
+    )
+    fallback_dir.mkdir(parents=True, exist_ok=True)
+    return os.path.abspath(fallback_dir)
+
+  def _has_valid_cache_version(self, directory: str) -> bool:
+    """Returns True if `directory` contains an up-to-date cache version file."""
+    try:
+      with self._epath.Path(os.path.join(directory, CACHE_VERSION_FILE)).open(
+          'r'
+      ) as f:
+        return f.read().strip() >= self._version.__version__
+    except FileNotFoundError:
+      logger.info('Cache version file not found, invalidating cache.')
+      return False
+    except OSError:
+      logger.warning('Cannot read cache version file', exc_info=True)
+      return False
+
+  def _events_db_data_impl(
+      self, *, run_dir: str, run: str, use_saved_result: bool
+  ) -> _EventsDbSession:
+    """Generates or reuses per-host Events DB Parquet files for a run.
+
+    Converts every host's `.xplane.pb` file in `run_dir` to
+    `<host>.events.parquet`, skipping `.xplane.riegeli` files because the
+    converter reads binary protos only. The files go to `run_dir` when it is a
+    local, writable, non-demo directory, and to a per-user temporary directory
+    otherwise.
+
+    Args:
+      run_dir: The profile run directory containing the `.xplane.pb` files.
+      run: The frontend run name, used in error messages.
+      use_saved_result: Whether existing Parquet files may be reused. They are
+        reused only if the cache version in the output directory is current.
+
+    Returns:
+      The location of the Parquet files.
+
+    Raises:
+      FileNotFoundError: If `run_dir` has no `.xplane.pb` files.
+      OSError: If `run_dir` cannot be read or a Parquet file cannot be written.
+      ValueError: If converting a host's XSpace to Parquet fails, or a host
+        name would place its Parquet file outside the output directory.
+    """
+    xplane_paths = {}
+    for basename in self._get_xplane_basenames(run_dir):
+      host_name, _ = _parse_filename(basename)
+      if host_name and basename.endswith('.xplane.pb'):
+        xplane_paths[host_name] = self._epath.Path(
+            _join_logdir_path(run_dir, basename)
+        )
+    if not xplane_paths:
+      raise FileNotFoundError(f'No .xplane.pb file found for run: {run}')
+
+    output_dir = self._resolve_events_db_output_dir(run_dir)
+    cache_valid = self._has_valid_cache_version(output_dir)
+    use_saved_result = use_saved_result and cache_valid
+
+    wrote_any = False
+    for host_name, xplane_path in sorted(xplane_paths.items()):
+      parquet_path = os.path.abspath(
+          os.path.join(output_dir, f'{host_name}.events.parquet')
+      )
+      if os.path.commonpath([output_dir, parquet_path]) != output_dir:
+        raise ValueError(f'Invalid host name for Events DB output: {host_name}')
+      if use_saved_result and os.path.exists(parquet_path):
+        continue
+      _write_events_parquet(host_name, xplane_path, parquet_path)
+      wrote_any = True
+
+    if wrote_any or not cache_valid:
+      self._write_cache_version_file(output_dir)
+
+    return _EventsDbSession(
+        session_path=os.path.join(output_dir, '*.events.parquet'),
+        session_root=output_dir,
+        total_hosts=len(xplane_paths),
+    )
+
   def data_impl(
       self, request: wrappers.Request
   ) -> tuple[bytes | str | None, str, str | None]:
@@ -1986,20 +2246,15 @@ class ProfilePlugin(base_plugin.TBPlugin):  # pyrefly: ignore[invalid-inheritanc
       logger.warning('Cannot find asset directory for: %s', run)
       return None, 'application/json', None
 
+    if tool == 'events_db':
+      session = self._events_db_data_impl(
+          run_dir=run_dir, run=run or '', use_saved_result=use_saved_result
+      )
+      return json.dumps(dataclasses.asdict(session)), 'application/json', None
+
     # Check if the cache file exists and if the cache file version is less
     # than the current plugin version, clear the cache.
-    try:
-      with self._epath.Path(os.path.join(run_dir, CACHE_VERSION_FILE)).open(
-          'r'
-      ) as f:
-        cache_version = f.read().strip()
-        if cache_version < self._version.__version__:
-          use_saved_result = False
-    except FileNotFoundError:
-      logger.info('Cache version file not found, invalidating cache.')
-      use_saved_result = False
-    except OSError:
-      logger.warning('Cannot read cache version file', exc_info=True)
+    if not self._has_valid_cache_version(run_dir):
       use_saved_result = False
 
     graph_viewer_options = self._get_graph_viewer_options(request)
@@ -2638,6 +2893,7 @@ class ProfilePlugin(base_plugin.TBPlugin):  # pyrefly: ignore[invalid-inheritanc
         'memory_profile',
         'memory_viewer',
         'roofline_model',
+        'events_db',
         'perf_counters',
         'pod_viewer',
         'framework_op_stats',
@@ -2648,6 +2904,12 @@ class ProfilePlugin(base_plugin.TBPlugin):  # pyrefly: ignore[invalid-inheritanc
         'megascale_stats',
     ]
     tools = _get_tools(filenames, profile_run_dir)
+    # The Events DB converter reads binary XSpace protos, not Riegeli files.
+    if any(name.endswith('.xplane.pb') for name in filenames):
+      tools.add('events_db')
+    else:
+      # `_get_tools` lists every XPlane tool when `profile_run_dir` is empty.
+      tools.discard('events_db')
     if 'trace_viewer@' in tools:
       # streaming trace viewer always override normal trace viewer.
       # the trailing '@' is to inform tf-profile-dashboard.html and
@@ -2836,8 +3098,6 @@ class ProfilePlugin(base_plugin.TBPlugin):  # pyrefly: ignore[invalid-inheritanc
     logger.info(
         'Background cache generation task started for tools: %s', tool_list
     )
-    logger.info('Writing cache version file to %s', session_path)
-    self._write_cache_version_file(session_path)
 
     filenames = [os.path.basename(p) for p in asset_paths]
 
@@ -2846,11 +3106,18 @@ class ProfilePlugin(base_plugin.TBPlugin):  # pyrefly: ignore[invalid-inheritanc
     for tool in tool_list:
       try:
         logger.info('Generating cache for tool %s...', tool)
-        tool_params = base_tool_params.copy()
-        tool_params['hosts'] = hosts_from_xplane_filenames(filenames, tool)
-        self._xspace_to_tool_data(
-            [self._epath.Path(p) for p in asset_paths], tool, tool_params
-        )
+        if tool == 'events_db':
+          self._events_db_data_impl(
+              run_dir=session_path,
+              run=session_path,
+              use_saved_result=_get_bool_arg(params, 'use_saved_result', True),
+          )
+        else:
+          tool_params = base_tool_params.copy()
+          tool_params['hosts'] = hosts_from_xplane_filenames(filenames, tool)
+          self._xspace_to_tool_data(
+              [self._epath.Path(p) for p in asset_paths], tool, tool_params
+          )
         logger.info(
             'Successfully generated cache for tool %s for %d files.',
             tool,
@@ -2872,6 +3139,15 @@ class ProfilePlugin(base_plugin.TBPlugin):  # pyrefly: ignore[invalid-inheritanc
             tool,
             session_path,
         )
+
+    # Write the cache version file only after the tools ran, so Events DB
+    # checks the previous version and regenerates stale Parquet files.
+    # `_events_db_data_impl` stamps its output directory itself, which is
+    # `session_path` for local writable runs, so skip the write when Events DB
+    # is the only tool.
+    if any(tool != 'events_db' for tool in tool_list):
+      logger.info('Writing cache version file to %s', session_path)
+      self._write_cache_version_file(session_path)
 
     total_duration_s = time.time() - start_time
     logger.info(

@@ -1,6 +1,8 @@
 #ifndef THIRD_PARTY_XPROF_FRONTEND_APP_COMPONENTS_TRACE_VIEWER_V2_TIMELINE_DATA_PROVIDER_H_
 #define THIRD_PARTY_XPROF_FRONTEND_APP_COMPONENTS_TRACE_VIEWER_V2_TIMELINE_DATA_PROVIDER_H_
 
+#include <cstddef>
+#include <cstdint>
 #include <memory>
 #include <optional>
 #include <string>
@@ -15,6 +17,7 @@
 #include "absl/strings/string_view.h"
 #include "absl/time/time.h"
 #include "absl/types/span.h"
+#include "frontend/app/components/trace_viewer_v2/timeline/staged_packed_track.h"
 #include "frontend/app/components/trace_viewer_v2/timeline/timeline.h"
 #include "frontend/app/components/trace_viewer_v2/trace_helper/trace_event.h"
 
@@ -113,6 +116,14 @@ class DataProvider {
 
   absl::Time Now() const;
 
+  // Post-ingestion hook that updates timeline data and time ranges for
+  // TraceEvent ingestion.
+  void FinalizeTimelineUpdate(
+      Timeline& timeline, FlameChartTimelineData data, const TimeBounds& bounds,
+      std::optional<std::pair<Milliseconds, Milliseconds>>
+          visible_range_from_url,
+      std::optional<std::pair<Milliseconds, Milliseconds>> full_timespan);
+
   std::vector<int> present_flow_categories_;
   absl::flat_hash_map<ProcessId, std::string> process_names_;
   absl::btree_map<std::pair<ProcessId, ThreadId>, std::string> thread_names_;
@@ -120,6 +131,7 @@ class DataProvider {
   absl::flat_hash_map<std::pair<ProcessId, ThreadId>, uint32_t>
       thread_sort_indices_;
   absl::flat_hash_map<ProcessId, ThreadId> xla_modules_tids_;
+  absl::flat_hash_map<ProcessId, ThreadId> xla_ops_tids_;
   absl::btree_set<std::pair<ProcessId, ThreadId>> known_threads_;
   absl::btree_map<ProcessId, absl::btree_set<std::string>> known_async_tracks_;
   absl::flat_hash_set<ProcessId> known_async_processes_;
@@ -132,9 +144,39 @@ class DataProvider {
   NowFn now_fn_;
 };
 
+// Options describing an incoming trace load for `SetCompactionFlagsForLoad`.
+struct CompactionLoadOptions {
+  bool is_initial_load = false;
+  bool has_url_range = false;
+};
+
+// Configures timeline compaction and full-resolution flags for an incoming
+// trace load based on whether it is the initial overview load and whether an
+// explicit URL visible range was supplied.
+void SetCompactionFlagsForLoad(CompactionLoadOptions options,
+                               Timeline& timeline);
+
 namespace internal {
+enum class TrackCacheMode : uint8_t {
+  kDirect,
+  kUseCache,
+};
+
+struct GroupIdRelocationForTesting {
+  uint32_t kept_idx = 0;
+  uint32_t source_idx = 0;
+};
+
 void AppendTraceEventForTesting(const TraceEvent* event, int level,
                                 FlameChartTimelineData& data);
+void AppendThreadTrackForTesting(const std::vector<const TraceEvent*>& events,
+                                 absl::string_view thread_name, int start_level,
+                                 TrackCacheMode cache_mode,
+                                 const std::vector<std::string>& preseed,
+                                 FlameChartTimelineData& data);
+GroupIdRuns RemapGroupIdRunsAfterCompactionForTesting(
+    const GroupIdRuns& existing, absl::Span<const int32_t> old_to_new,
+    size_t new_n, std::vector<GroupIdRelocationForTesting> relocations);
 }  // namespace internal
 
 }  // namespace traceviewer

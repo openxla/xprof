@@ -11,6 +11,7 @@
 #include <optional>
 #include <string>
 #include <utility>
+#include <vector>
 
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
@@ -32,10 +33,20 @@ namespace {
 
 using ::testing::Contains;
 using ::testing::Each;
+using ::testing::Eq;
 using ::testing::Not;
 
 constexpr uint64_t kDurationPhaseBeginBit = 1ULL << 61;
 constexpr uint64_t kDurationPhaseEndBit = 1ULL << 62;
+
+std::vector<std::string> GetEntryNames(const FlameChartTimelineData& data) {
+  std::vector<std::string> names;
+  names.reserve(data.total_events());
+  for (size_t i = 0; i < data.total_events(); ++i) {
+    names.emplace_back(data.GetEntryName(i));
+  }
+  return names;
+}
 struct CompressedTestFrame {
   size_t uncompressed_size = 0;
   std::string compressed;
@@ -190,8 +201,6 @@ absl::Status AppendFramedResponse(std::string& out,
 
 TEST(TracePbEventParserIncrementalTest,
      SkipsCorruptZstdAndInvalidProtobufFrames) {
-  using ::testing::ElementsAre;
-
   IncrementalCacheCleanup cleanup_guard;
 
   // Frame 1: invalid Zstd bytes (triggers !decompressed_view.ok() branch).
@@ -225,8 +234,8 @@ TEST(TracePbEventParserIncrementalTest,
   }
   FinishIncrementalTraceEvents(data_provider, timeline);
 
-  ASSERT_THAT(timeline.timeline_data().entry_names,
-              ElementsAre("valid_after_corrupt"));
+  ASSERT_EQ(timeline.GetEntryCount(), 1u);
+  EXPECT_THAT(timeline.GetEventName(0), Eq("valid_after_corrupt"));
 }
 
 TEST(TracePbEventParserIncrementalTest,
@@ -410,9 +419,9 @@ TEST(TracePbEventParserIncrementalTest,
   while (StepIncrementalTraceEvents(5000, data_provider, timeline)) {
   }
   FinishIncrementalTraceEvents(data_provider, timeline);
-  EXPECT_THAT(timeline.timeline_data().entry_names,
+  EXPECT_THAT(GetEntryNames(timeline.timeline_data()),
               Contains("tec0_op").Times(5));
-  EXPECT_THAT(timeline.timeline_data().entry_names,
+  EXPECT_THAT(GetEntryNames(timeline.timeline_data()),
               Contains("tec1_op").Times(5));
 
   // 2. Expand "TEC Tracks" (via RevealEvent) and perform another zoom-in
@@ -429,9 +438,9 @@ TEST(TracePbEventParserIncrementalTest,
   while (StepIncrementalTraceEvents(5000, data_provider, timeline)) {
   }
   FinishIncrementalTraceEvents(data_provider, timeline);
-  EXPECT_THAT(timeline.timeline_data().entry_names,
+  EXPECT_THAT(GetEntryNames(timeline.timeline_data()),
               Contains("tec0_op").Times(3));
-  EXPECT_THAT(timeline.timeline_data().entry_names,
+  EXPECT_THAT(GetEntryNames(timeline.timeline_data()),
               Contains("tec1_op").Times(3));
 
   cleanup_guard.Clear();
@@ -706,13 +715,14 @@ TEST(TracePbEventParserIncrementalTest,
   }
   EXPECT_FALSE(FinishIncrementalTraceEvents(data_provider, timeline));
   EXPECT_TRUE(timeline.window_at_full_resolution());
-  const size_t wide_count = timeline.timeline_data().entry_names.size();
+  const FlameChartTimelineData& wide_data = timeline.timeline_data();
+  const size_t wide_count = wide_data.total_events();
   EXPECT_GT(wide_count, 10u);
   EXPECT_LT(wide_count, 2000u);
-  EXPECT_TRUE(timeline.timeline_data().flow_lines_by_flow_id.contains("42"));
+  EXPECT_TRUE(wide_data.flow_lines_by_flow_id.contains("42"));
   bool found_wide_parent = false;
-  for (const std::string& name : timeline.timeline_data().entry_names) {
-    if (name == "wide_parent") {
+  for (size_t i = 0; i < wide_count; ++i) {
+    if (wide_data.GetEntryName(i) == "wide_parent") {
       found_wide_parent = true;
       break;
     }
@@ -726,7 +736,7 @@ TEST(TracePbEventParserIncrementalTest,
   while (StepIncrementalTraceEvents(65536, data_provider, timeline)) {
   }
   EXPECT_FALSE(FinishIncrementalTraceEvents(data_provider, timeline));
-  EXPECT_EQ(timeline.timeline_data().entry_names.size(), 2001u);
+  EXPECT_EQ(timeline.timeline_data().total_events(), 2001u);
 }
 
 TEST(TracePbEventParserIncrementalTest,
@@ -789,9 +799,10 @@ TEST(TracePbEventParserIncrementalTest,
   BeginIncrementalTraceEvents(std::make_pair(49.0, 60.0), data_provider,
                               timeline);
   EXPECT_FALSE(FinishIncrementalTraceEvents(data_provider, timeline));
-  ASSERT_EQ(timeline.timeline_data().entry_names.size(), 64u);
-  for (const std::string& name : timeline.timeline_data().entry_names) {
-    EXPECT_EQ(name, "late_op");
+  const FlameChartTimelineData& split_data = timeline.timeline_data();
+  ASSERT_EQ(split_data.total_events(), 64u);
+  for (size_t i = 0; i < split_data.total_events(); ++i) {
+    EXPECT_EQ(split_data.GetEntryName(i), "late_op");
   }
 }
 
@@ -852,8 +863,8 @@ TEST(TracePbEventParserIncrementalTest,
   while (StepIncrementalTraceEvents(131072, data_provider, timeline)) {
   }
   EXPECT_FALSE(FinishIncrementalTraceEvents(data_provider, timeline));
-  EXPECT_GT(timeline.timeline_data().entry_names.size(), 0u);
-  EXPECT_LT(timeline.timeline_data().entry_names.size(), 2000u);
+  EXPECT_GT(timeline.timeline_data().total_events(), 0u);
+  EXPECT_LT(timeline.timeline_data().total_events(), 2000u);
 }
 
 TEST(TracePbEventParserNativeTest,
@@ -928,26 +939,26 @@ TEST(TracePbEventParserNativeTest,
   }
   EXPECT_FALSE(FinishIncrementalTraceEvents(data_provider, timeline));
 
-  const auto& td = timeline.timeline_data();
+  const FlameChartTimelineData& td = timeline.timeline_data();
   int found_a = -1;
   int found_b = -1;
   int found_burst = -1;
-  for (size_t i = 0; i < td.entry_names.size(); ++i) {
-    if (td.entry_names[i] == "isolated_a") found_a = static_cast<int>(i);
-    if (td.entry_names[i] == "isolated_b") found_b = static_cast<int>(i);
-    if (td.entry_names[i] == "burst_op" && td.entry_start_times[i] >= 1999.0 &&
-        td.entry_start_times[i] <= 2001.0) {
+  for (size_t i = 0; i < td.total_events(); ++i) {
+    if (td.GetEntryName(i) == "isolated_a") found_a = static_cast<int>(i);
+    if (td.GetEntryName(i) == "isolated_b") found_b = static_cast<int>(i);
+    if (td.GetEntryName(i) == "burst_op" && td.EntryStartUs(i) >= 1999.0 &&
+        td.EntryStartUs(i) <= 2001.0) {
       found_burst = static_cast<int>(i);
     }
   }
   ASSERT_GE(found_a, 0);
   ASSERT_GE(found_b, 0);
   ASSERT_GE(found_burst, 0);
-  EXPECT_DOUBLE_EQ(td.entry_total_times[found_a], 10.0);
-  EXPECT_DOUBLE_EQ(td.entry_total_times[found_b], 10.0);
+  EXPECT_DOUBLE_EQ(td.EntryTotalUs(found_a), 10.0);
+  EXPECT_DOUBLE_EQ(td.EntryTotalUs(found_b), 10.0);
   EXPECT_EQ(td.GetEntryArgs(found_a).at("uid"), "101");
   EXPECT_EQ(td.GetEntryArgs(found_b).at("uid"), "202");
-  EXPECT_GT(td.entry_total_times[found_burst], 10.0);
+  EXPECT_GT(td.EntryTotalUs(found_burst), 10.0);
   EXPECT_FALSE(td.GetEntryArgs(found_burst).contains("uid"));
 }
 
@@ -1012,13 +1023,13 @@ TEST(TracePbEventParserNativeTest,
   while (StepIncrementalTraceEvents(131072, data_provider, timeline)) {
   }
   EXPECT_FALSE(FinishIncrementalTraceEvents(data_provider, timeline));
-  const auto& narrow_td = timeline.timeline_data();
+  const FlameChartTimelineData& narrow_td = timeline.timeline_data();
   int raw_cluster_count = 0;
-  for (size_t i = 0; i < narrow_td.entry_names.size(); ++i) {
-    if (narrow_td.entry_start_times[i] >= 999.0 &&
-        narrow_td.entry_start_times[i] <= 1100.0) {
+  for (size_t i = 0; i < narrow_td.total_events(); ++i) {
+    if (narrow_td.EntryStartUs(i) >= 999.0 &&
+        narrow_td.EntryStartUs(i) <= 1100.0) {
       ++raw_cluster_count;
-      EXPECT_DOUBLE_EQ(narrow_td.entry_total_times[i], 1.0);
+      EXPECT_DOUBLE_EQ(narrow_td.EntryTotalUs(i), 1.0);
       EXPECT_TRUE(narrow_td.GetEntryArgs(i).contains("uid"));
     }
   }
@@ -1031,13 +1042,12 @@ TEST(TracePbEventParserNativeTest,
   while (StepIncrementalTraceEvents(131072, data_provider, timeline)) {
   }
   EXPECT_FALSE(FinishIncrementalTraceEvents(data_provider, timeline));
-  const auto& wide_td = timeline.timeline_data();
+  const FlameChartTimelineData& wide_td = timeline.timeline_data();
   int wide_cluster_count = 0;
-  for (size_t i = 0; i < wide_td.entry_names.size(); ++i) {
-    if (wide_td.entry_start_times[i] >= 999.0 &&
-        wide_td.entry_start_times[i] <= 1100.0) {
+  for (size_t i = 0; i < wide_td.total_events(); ++i) {
+    if (wide_td.EntryStartUs(i) >= 999.0 && wide_td.EntryStartUs(i) <= 1100.0) {
       ++wide_cluster_count;
-      EXPECT_GT(wide_td.entry_total_times[i], 1.0);
+      EXPECT_GT(wide_td.EntryTotalUs(i), 1.0);
       EXPECT_FALSE(wide_td.GetEntryArgs(i).contains("uid"));
     }
   }
@@ -1119,30 +1129,27 @@ TEST(TracePbEventParserNativeTest,
   }
   EXPECT_FALSE(FinishIncrementalTraceEvents(data_provider, timeline));
 
-  const auto& td = timeline.timeline_data();
+  const FlameChartTimelineData& td = timeline.timeline_data();
   int parent_idx = -1;
   int child_idx = -1;
   int sibling_idx = -1;
-  for (size_t i = 0; i < td.entry_names.size(); ++i) {
-    if (td.entry_names[i] == "short_parent") {
+  for (size_t i = 0; i < td.total_events(); ++i) {
+    if (td.GetEntryName(i) == "short_parent") {
       parent_idx = static_cast<int>(i);
-    } else if (td.entry_start_times[i] >= 109.5 &&
-               td.entry_start_times[i] <= 110.5) {
+    } else if (td.EntryStartUs(i) >= 109.5 && td.EntryStartUs(i) <= 110.5) {
       child_idx = static_cast<int>(i);
-    } else if (td.entry_names[i] == "sibling_after" &&
-               td.entry_start_times[i] >= 200.5 &&
-               td.entry_start_times[i] <= 201.5) {
+    } else if (td.GetEntryName(i) == "sibling_after" &&
+               td.EntryStartUs(i) >= 200.5 && td.EntryStartUs(i) <= 201.5) {
       sibling_idx = static_cast<int>(i);
     }
   }
   ASSERT_GE(parent_idx, 0);
   ASSERT_GE(child_idx, 0);
   ASSERT_GE(sibling_idx, 0);
-  EXPECT_DOUBLE_EQ(td.entry_total_times[parent_idx], 100.0);
-  EXPECT_GT(td.entry_levels[child_idx], td.entry_levels[parent_idx]);
-  EXPECT_LE(td.entry_start_times[child_idx] + td.entry_total_times[child_idx],
-            200.0);
-  EXPECT_EQ(td.entry_levels[sibling_idx], td.entry_levels[parent_idx]);
+  EXPECT_DOUBLE_EQ(td.EntryTotalUs(parent_idx), 100.0);
+  EXPECT_GT(td.EntryLevel(child_idx), td.EntryLevel(parent_idx));
+  EXPECT_LE(td.EntryStartUs(child_idx) + td.EntryTotalUs(child_idx), 200.0);
+  EXPECT_EQ(td.EntryLevel(sibling_idx), td.EntryLevel(parent_idx));
 }
 
 TEST(TracePbEventParserNativeTest,
@@ -1244,39 +1251,36 @@ TEST(TracePbEventParserNativeTest,
   }
   EXPECT_FALSE(FinishIncrementalTraceEvents(data_provider, timeline));
 
-  const auto& td = timeline.timeline_data();
+  const FlameChartTimelineData& td = timeline.timeline_data();
   int block_parent_idx = -1;
   int block_sibling_idx = -1;
   int split_parent_idx = -1;
   int split_child_idx = -1;
   int split_sibling_idx = -1;
-  for (size_t i = 0; i < td.entry_names.size(); ++i) {
-    if (td.entry_names[i] == "cross_block_parent") {
+  for (size_t i = 0; i < td.total_events(); ++i) {
+    if (td.GetEntryName(i) == "cross_block_parent") {
       block_parent_idx = static_cast<int>(i);
-    } else if (td.entry_names[i] == "block_sibling") {
+    } else if (td.GetEntryName(i) == "block_sibling") {
       block_sibling_idx = static_cast<int>(i);
-    } else if (td.entry_names[i] == "split_parent") {
+    } else if (td.GetEntryName(i) == "split_parent") {
       split_parent_idx = static_cast<int>(i);
-    } else if (td.entry_names[i] == "split_child") {
+    } else if (td.GetEntryName(i) == "split_child") {
       split_child_idx = static_cast<int>(i);
-    } else if (td.entry_names[i] == "split_sibling") {
+    } else if (td.GetEntryName(i) == "split_sibling") {
       split_sibling_idx = static_cast<int>(i);
     }
   }
   ASSERT_GE(block_parent_idx, 0);
   ASSERT_GE(block_sibling_idx, 0);
-  EXPECT_EQ(td.entry_levels[block_sibling_idx],
-            td.entry_levels[block_parent_idx]);
-  EXPECT_DOUBLE_EQ(td.entry_start_times[block_sibling_idx], 10000.2);
+  EXPECT_EQ(td.EntryLevel(block_sibling_idx), td.EntryLevel(block_parent_idx));
+  EXPECT_DOUBLE_EQ(td.EntryStartUs(block_sibling_idx), 10000.2);
 
   ASSERT_GE(split_parent_idx, 0);
   ASSERT_GE(split_child_idx, 0);
   ASSERT_GE(split_sibling_idx, 0);
-  EXPECT_GT(td.entry_levels[split_child_idx],
-            td.entry_levels[split_parent_idx]);
-  EXPECT_EQ(td.entry_levels[split_sibling_idx],
-            td.entry_levels[split_parent_idx]);
-  EXPECT_DOUBLE_EQ(td.entry_start_times[split_sibling_idx], 2500.2);
+  EXPECT_GT(td.EntryLevel(split_child_idx), td.EntryLevel(split_parent_idx));
+  EXPECT_EQ(td.EntryLevel(split_sibling_idx), td.EntryLevel(split_parent_idx));
+  EXPECT_DOUBLE_EQ(td.EntryStartUs(split_sibling_idx), 2500.2);
 }
 
 TEST(
@@ -1417,10 +1421,10 @@ TEST(
     EXPECT_FALSE(FinishIncrementalTraceEvents(data_provider, timeline));
 
     const auto& data = timeline.timeline_data();
-    ASSERT_EQ(data.entry_names.size(), 2u);
-    EXPECT_EQ(data.entry_names[0], "while.2682");
-    EXPECT_DOUBLE_EQ(data.entry_total_times[0], 450000.0);
-    EXPECT_EQ(data.entry_names[1], "op_f0");
+    ASSERT_EQ(data.total_events(), 2u);
+    EXPECT_EQ(data.GetEntryName(0), "while.2682");
+    EXPECT_DOUBLE_EQ(data.EntryTotalUs(0), 450000.0);
+    EXPECT_EQ(data.GetEntryName(1), "op_f0");
   }
 }
 
@@ -1606,12 +1610,12 @@ TEST_F(TracePbEventParserTest, IncrementalTraceEventsXchnMultiFrame) {
       reinterpret_cast<uintptr_t>(xchn_payload.data()), xchn_payload.size());
 
   EXPECT_TRUE(StepIncrementalTraceEvents(1, data_provider_, timeline_));
-  EXPECT_EQ(timeline_.timeline_data().entry_names.size(), 1u);
-  EXPECT_EQ(timeline_.timeline_data().entry_names[0], "op_a");
+  EXPECT_EQ(timeline_.timeline_data().total_events(), 1u);
+  EXPECT_EQ(timeline_.timeline_data().GetEntryName(0), "op_a");
 
   EXPECT_FALSE(StepIncrementalTraceEvents(1, data_provider_, timeline_));
-  EXPECT_EQ(timeline_.timeline_data().entry_names.size(), 2u);
-  EXPECT_EQ(timeline_.timeline_data().entry_names[1], "op_b");
+  EXPECT_EQ(timeline_.timeline_data().total_events(), 2u);
+  EXPECT_EQ(timeline_.timeline_data().GetEntryName(1), "op_b");
 
   FinishIncrementalTraceEvents(data_provider_, timeline_);
   EXPECT_EQ(timeline_.data_time_range().duration(), 4000.0);
@@ -1693,22 +1697,22 @@ TEST_F(TracePbEventParserTest,
       reinterpret_cast<uintptr_t>(xchn_payload.data()), xchn_payload.size());
 
   EXPECT_TRUE(StepIncrementalTraceEvents(1, data_provider_, timeline_));
-  ASSERT_EQ(timeline_.timeline_data().entry_names.size(), 2u);
-  EXPECT_DOUBLE_EQ(timeline_.timeline_data().entry_total_times[0], 500.0);
-  EXPECT_DOUBLE_EQ(timeline_.timeline_data().entry_self_times[0], 300.0);
+  ASSERT_EQ(timeline_.timeline_data().total_events(), 2u);
+  EXPECT_DOUBLE_EQ(timeline_.timeline_data().EntryTotalUs(0), 500.0);
+  EXPECT_DOUBLE_EQ(timeline_.timeline_data().GetEntrySelfTime(0), 300.0);
 
   EXPECT_FALSE(StepIncrementalTraceEvents(1, data_provider_, timeline_));
   FinishIncrementalTraceEvents(data_provider_, timeline_);
 
   const auto& data = timeline_.timeline_data();
-  ASSERT_EQ(data.entry_names.size(), 3u);
-  EXPECT_EQ(data.entry_names[0], "while_loop");
-  EXPECT_DOUBLE_EQ(data.entry_start_times[0], 1000.0);
-  EXPECT_DOUBLE_EQ(data.entry_total_times[0], 1500.0);
-  EXPECT_DOUBLE_EQ(data.entry_self_times[0], 1000.0);
-  EXPECT_EQ(data.entry_levels[0], 0);
-  EXPECT_EQ(data.entry_levels[1], 1);
-  EXPECT_EQ(data.entry_levels[2], 1);
+  ASSERT_EQ(data.total_events(), 3u);
+  EXPECT_EQ(data.GetEntryName(0), "while_loop");
+  EXPECT_DOUBLE_EQ(data.EntryStartUs(0), 1000.0);
+  EXPECT_DOUBLE_EQ(data.EntryTotalUs(0), 1500.0);
+  EXPECT_DOUBLE_EQ(data.GetEntrySelfTime(0), 1000.0);
+  EXPECT_EQ(data.EntryLevel(0), 0);
+  EXPECT_EQ(data.EntryLevel(1), 1);
+  EXPECT_EQ(data.EntryLevel(2), 1);
 }
 
 TEST_F(TracePbEventParserTest,
@@ -1754,7 +1758,7 @@ TEST_F(TracePbEventParserTest,
   AppendCompressedTraceEventsIncremental(
       reinterpret_cast<uintptr_t>(compressed.data()), compressed.size());
   EXPECT_TRUE(FinishIncrementalTraceEvents(data_provider_, timeline_));
-  ASSERT_EQ(timeline_.timeline_data().entry_names.size(), 3u);
+  ASSERT_EQ(timeline_.timeline_data().total_events(), 3u);
   EXPECT_DOUBLE_EQ(timeline_.data_time_range().start(), 1000.0);
   EXPECT_DOUBLE_EQ(timeline_.data_time_range().end(), 3200.0);
 
@@ -1769,11 +1773,11 @@ TEST_F(TracePbEventParserTest,
   // Intermediate step during refetch must not replace existing timeline_data
   // until FinishIncrementalTraceEvents completes.
   EXPECT_FALSE(StepIncrementalTraceEvents(1, data_provider_, timeline_));
-  EXPECT_EQ(timeline_.timeline_data().entry_names.size(), 3u);
+  EXPECT_EQ(timeline_.timeline_data().total_events(), 3u);
 
   EXPECT_FALSE(FinishIncrementalTraceEvents(data_provider_, timeline_));
-  ASSERT_EQ(timeline_.timeline_data().entry_names.size(), 1u);
-  EXPECT_EQ(timeline_.timeline_data().entry_names[0], "op_middle");
+  ASSERT_EQ(timeline_.timeline_data().total_events(), 1u);
+  EXPECT_EQ(timeline_.timeline_data().GetEntryName(0), "op_middle");
   EXPECT_DOUBLE_EQ(timeline_.data_time_range().start(), 1000.0);
   EXPECT_DOUBLE_EQ(timeline_.data_time_range().end(), 3200.0);
   EXPECT_TRUE(timeline_.window_at_full_resolution());
@@ -1784,10 +1788,10 @@ TEST_F(TracePbEventParserTest,
   // re-decompressing or re-parsing frames.
   EXPECT_TRUE(RestoreFullTraceOverviewIfAvailable(data_provider_, timeline_));
   EXPECT_FALSE(data_provider_.HasPendingRefetchUpdate());
-  ASSERT_EQ(timeline_.timeline_data().entry_names.size(), 3u);
-  EXPECT_EQ(timeline_.timeline_data().entry_names[0], "op_early");
-  EXPECT_EQ(timeline_.timeline_data().entry_names[1], "op_middle");
-  EXPECT_EQ(timeline_.timeline_data().entry_names[2], "op_late");
+  ASSERT_EQ(timeline_.timeline_data().total_events(), 3u);
+  EXPECT_EQ(timeline_.timeline_data().GetEntryName(0), "op_early");
+  EXPECT_EQ(timeline_.timeline_data().GetEntryName(1), "op_middle");
+  EXPECT_EQ(timeline_.timeline_data().GetEntryName(2), "op_late");
   EXPECT_DOUBLE_EQ(timeline_.last_fetch_request_range().start(), 1000.0);
   EXPECT_DOUBLE_EQ(timeline_.last_fetch_request_range().end(), 3200.0);
 }
@@ -1853,7 +1857,7 @@ TEST_F(TracePbEventParserTest,
   AppendCompressedTraceEventsIncremental(reinterpret_cast<uintptr_t>(c2.data()),
                                          c2.size());
   EXPECT_TRUE(FinishIncrementalTraceEvents(data_provider_, timeline_));
-  ASSERT_EQ(timeline_.timeline_data().entry_names.size(), 3u);
+  ASSERT_EQ(timeline_.timeline_data().total_events(), 3u);
 
   // Zoom refetch for [1900, 2200] ms: Frame 0 ([100, 200] ms) and Frame 2
   // ([5000, 5100] ms) are outside the 500 ms margin around [1900, 2200] ms, so
@@ -1870,8 +1874,8 @@ TEST_F(TracePbEventParserTest,
   EXPECT_FALSE(ShouldEnqueueCompressedFrameIncremental());  // Frame 2 skipped
   EXPECT_FALSE(FinishIncrementalTraceEvents(data_provider_, timeline_));
 
-  ASSERT_EQ(timeline_.timeline_data().entry_names.size(), 1u);
-  EXPECT_EQ(timeline_.timeline_data().entry_names[0], "op1");
+  ASSERT_EQ(timeline_.timeline_data().total_events(), 1u);
+  EXPECT_EQ(timeline_.timeline_data().GetEntryName(0), "op1");
 }
 
 TEST_F(
@@ -2073,9 +2077,9 @@ TEST_F(TracePbEventParserTest,
   BeginIncrementalTraceEvents(zoom_range, data_provider_, timeline_);
   EXPECT_FALSE(FinishIncrementalTraceEvents(data_provider_, timeline_));
 
-  EXPECT_EQ(timeline_.timeline_data().entry_names.size(), 50u);
-  for (const std::string& name : timeline_.timeline_data().entry_names) {
-    EXPECT_EQ(name, "tc_op");
+  EXPECT_EQ(timeline_.timeline_data().total_events(), 50u);
+  for (size_t i = 0; i < timeline_.timeline_data().total_events(); ++i) {
+    EXPECT_EQ(timeline_.timeline_data().GetEntryName(i), "tc_op");
   }
   ASSERT_GE(timeline_.level_mip_pyramids_for_test().size(), 2u);
   // Process 2's level borrowed its MIP pyramid from saved_full_overview_.
@@ -2135,8 +2139,7 @@ TEST_F(TracePbEventParserTest,
   EXPECT_TRUE(timeline_.is_showing_full_overview());
   EXPECT_TRUE(timeline_.is_compacted());
   EXPECT_FALSE(timeline_.is_incremental_loading());
-  const size_t full_overview_count =
-      timeline_.timeline_data().entry_names.size();
+  const size_t full_overview_count = timeline_.timeline_data().total_events();
   EXPECT_GT(full_overview_count, 0u);
 
   // Wire kFetchData to execute the incremental cached refetch synchronously,
@@ -2170,9 +2173,9 @@ TEST_F(TracePbEventParserTest,
   EXPECT_FALSE(timeline_.is_incremental_loading());
   EXPECT_FALSE(timeline_.is_showing_full_overview());
   EXPECT_TRUE(timeline_.HasSavedFullOverview());
-  EXPECT_EQ(timeline_.timeline_data().entry_names.size(), 600u);
-  for (const std::string& name : timeline_.timeline_data().entry_names) {
-    EXPECT_EQ(name, "late_op");
+  EXPECT_EQ(timeline_.timeline_data().total_events(), 600u);
+  for (size_t i = 0; i < timeline_.timeline_data().total_events(); ++i) {
+    EXPECT_EQ(timeline_.timeline_data().GetEntryName(i), "late_op");
   }
 
   // 2. Zoom out to [550 ms, 9950 ms] (9400 ms visible window, 94% of the
@@ -2182,10 +2185,11 @@ TEST_F(TracePbEventParserTest,
   timeline_.MaybeRequestData();
   EXPECT_TRUE(timeline_.is_showing_full_overview());
   EXPECT_FALSE(timeline_.is_incremental_loading());
-  EXPECT_EQ(timeline_.timeline_data().entry_names.size(), full_overview_count);
+  EXPECT_EQ(timeline_.timeline_data().total_events(), full_overview_count);
   bool has_early_op = false;
   bool has_late_op = false;
-  for (const std::string& name : timeline_.timeline_data().entry_names) {
+  for (size_t i = 0; i < timeline_.timeline_data().total_events(); ++i) {
+    const absl::string_view name = timeline_.timeline_data().GetEntryName(i);
     if (name == "early_op") has_early_op = true;
     if (name == "late_op") has_late_op = true;
   }
@@ -2207,7 +2211,7 @@ TEST_F(TracePbEventParserTest,
   // Stale filtered refetch finishes late:
   FinishIncrementalTraceEvents(data_provider_, timeline_);
   EXPECT_TRUE(timeline_.is_showing_full_overview());
-  EXPECT_EQ(timeline_.timeline_data().entry_names.size(), full_overview_count);
+  EXPECT_EQ(timeline_.timeline_data().total_events(), full_overview_count);
 }
 
 TEST_F(TracePbEventParserTest,
@@ -2253,7 +2257,7 @@ TEST_F(TracePbEventParserTest,
   BeginIncrementalTraceEvents(zoom_range, data_provider_, timeline_);
   FinishIncrementalTraceEvents(data_provider_, timeline_);
 
-  EXPECT_EQ(timeline_.timeline_data().entry_names.size(), 50u);
+  EXPECT_EQ(timeline_.timeline_data().total_events(), 50u);
   EXPECT_FALSE(timeline_.HasUnloadedVisibleExpandedTracks());
 }
 
@@ -2521,9 +2525,9 @@ TEST_F(TracePbEventParserTest,
       reinterpret_cast<uintptr_t>(overview_compressed.data()),
       overview_compressed.size(), emscripten::val::undefined(), data_provider_,
       timeline_);
-  ASSERT_EQ(timeline_.timeline_data().entry_names.size(), 2u);
-  EXPECT_EQ(timeline_.timeline_data().entry_names[0], "overview_op_1");
-  EXPECT_EQ(timeline_.timeline_data().entry_names[1], "overview_op_2");
+  ASSERT_EQ(timeline_.GetEntryCount(), 2u);
+  EXPECT_EQ(timeline_.GetEventName(0), "overview_op_1");
+  EXPECT_EQ(timeline_.GetEventName(1), "overview_op_2");
 
   // 2. First zoom-in network refetch for [1.0, 3.0] ms with its own
   // window-specific interned_strings table.
@@ -2538,9 +2542,9 @@ TEST_F(TracePbEventParserTest,
       zoom1_compressed.size());
   EXPECT_FALSE(FinishIncrementalTraceEvents(data_provider_, timeline_));
   EXPECT_FALSE(HasCachedTraceEventsIncremental());
-  ASSERT_EQ(timeline_.timeline_data().entry_names.size(), 2u);
-  EXPECT_EQ(timeline_.timeline_data().entry_names[0], "zoom1_op_a");
-  EXPECT_EQ(timeline_.timeline_data().entry_names[1], "zoom1_op_b");
+  ASSERT_EQ(timeline_.GetEntryCount(), 2u);
+  EXPECT_EQ(timeline_.GetEventName(0), "zoom1_op_a");
+  EXPECT_EQ(timeline_.GetEventName(1), "zoom1_op_b");
 
   // 3. Second zoom-out / pan network refetch for [0.5, 6.0] ms with a fresh
   // window-specific interned_strings table where indices 1 and 2 map to
@@ -2555,9 +2559,9 @@ TEST_F(TracePbEventParserTest,
       reinterpret_cast<uintptr_t>(zoom2_compressed.data()),
       zoom2_compressed.size());
   EXPECT_FALSE(FinishIncrementalTraceEvents(data_provider_, timeline_));
-  ASSERT_EQ(timeline_.timeline_data().entry_names.size(), 2u);
-  EXPECT_EQ(timeline_.timeline_data().entry_names[0], "zoom2_op_x");
-  EXPECT_EQ(timeline_.timeline_data().entry_names[1], "zoom2_op_y");
+  ASSERT_EQ(timeline_.GetEntryCount(), 2u);
+  EXPECT_EQ(timeline_.GetEventName(0), "zoom2_op_x");
+  EXPECT_EQ(timeline_.GetEventName(1), "zoom2_op_y");
 }
 
 TEST_F(TracePbEventParserTest,
@@ -2594,8 +2598,8 @@ TEST_F(TracePbEventParserTest,
       reinterpret_cast<uintptr_t>(c_init.data()), c_init.size());
   EXPECT_TRUE(FinishIncrementalTraceEvents(data_provider_, timeline_));
   EXPECT_FALSE(HasCachedTraceEventsIncremental());
-  ASSERT_EQ(timeline_.timeline_data().entry_names.size(), 1u);
-  EXPECT_EQ(timeline_.timeline_data().entry_names[0], "initial_op");
+  ASSERT_EQ(timeline_.GetEntryCount(), 1u);
+  EXPECT_EQ(timeline_.GetEventName(0), "initial_op");
 
   // Network refetch response with its own interned_strings table where index 1
   // is "refetch_window_op" (enqueued directly without calling
@@ -2627,8 +2631,8 @@ TEST_F(TracePbEventParserTest,
   AppendCompressedTraceEventsIncremental(
       reinterpret_cast<uintptr_t>(c_refetch.data()), c_refetch.size());
   EXPECT_FALSE(FinishIncrementalTraceEvents(data_provider_, timeline_));
-  ASSERT_EQ(timeline_.timeline_data().entry_names.size(), 1u);
-  EXPECT_EQ(timeline_.timeline_data().entry_names[0], "refetch_window_op");
+  ASSERT_EQ(timeline_.GetEntryCount(), 1u);
+  EXPECT_EQ(timeline_.GetEventName(0), "refetch_window_op");
 }
 #endif  // __EMSCRIPTEN__
 
@@ -2734,10 +2738,10 @@ TEST(TracePbEventParserIncrementalTest,
   // Verify no overview child rect crossed the cross-slice parent end time.
   const double parent_end_us = kParentEndPs / 1000000.0;
   const FlameChartTimelineData& overview = timeline.timeline_data();
-  for (size_t i = 0; i < overview.entry_names.size(); ++i) {
-    if (overview.entry_names[i] == "cross_slice_parent") continue;
-    if (overview.entry_start_times[i] < parent_end_us) {
-      EXPECT_LE(overview.entry_start_times[i] + overview.entry_total_times[i],
+  for (size_t i = 0; i < overview.total_events(); ++i) {
+    if (overview.GetEntryName(i) == "cross_slice_parent") continue;
+    if (overview.EntryStartUs(i) < parent_end_us) {
+      EXPECT_LE(overview.EntryStartUs(i) + overview.EntryTotalUs(i),
                 parent_end_us);
     }
   }
@@ -2749,8 +2753,8 @@ TEST(TracePbEventParserIncrementalTest,
   while (StepIncrementalTraceEvents(10000, data_provider, timeline)) {
   }
   FinishIncrementalTraceEvents(data_provider, timeline);
-  EXPECT_THAT(timeline.timeline_data().entry_names, Contains("stream_op"));
-  EXPECT_THAT(timeline.timeline_data().entry_names,
+  EXPECT_THAT(GetEntryNames(timeline.timeline_data()), Contains("stream_op"));
+  EXPECT_THAT(GetEntryNames(timeline.timeline_data()),
               Contains("cross_slice_parent"));
 
   BeginIncrementalTraceEvents(std::make_pair(48.99, 49.01), data_provider,
@@ -2758,14 +2762,14 @@ TEST(TracePbEventParserIncrementalTest,
   while (StepIncrementalTraceEvents(10000, data_provider, timeline)) {
   }
   FinishIncrementalTraceEvents(data_provider, timeline);
-  EXPECT_THAT(timeline.timeline_data().entry_names, Contains("stream_op"));
+  EXPECT_THAT(GetEntryNames(timeline.timeline_data()), Contains("stream_op"));
 
   BeginIncrementalTraceEvents(std::make_pair(399.0, 405.0), data_provider,
                               timeline);
   while (StepIncrementalTraceEvents(10000, data_provider, timeline)) {
   }
   FinishIncrementalTraceEvents(data_provider, timeline);
-  EXPECT_THAT(timeline.timeline_data().entry_names, Contains("late_op"));
+  EXPECT_THAT(GetEntryNames(timeline.timeline_data()), Contains("late_op"));
 }
 
 TEST(TracePbEventParserIncrementalTest,
@@ -2820,21 +2824,21 @@ TEST(TracePbEventParserIncrementalTest,
   // Frame 1 flushes normally (frames_flushed == 1).
   EXPECT_TRUE(StepIncrementalTraceEvents(100, data_provider, timeline));
   EXPECT_TRUE(HasFlushedIncrementalTraceEvents());
-  ASSERT_EQ(timeline.timeline_data().entry_names.size(), 1u);
+  ASSERT_EQ(timeline.timeline_data().total_events(), 1u);
 
   // Start an animated zoom so Frames 2 and 3 defer their flushes.
   timeline.SetVisibleRange({1000.0, 5000.0}, /*animate=*/true);
   ASSERT_NE(timeline.visible_range(), timeline.visible_range_target());
   EXPECT_TRUE(StepIncrementalTraceEvents(100, data_provider, timeline));
   EXPECT_TRUE(StepIncrementalTraceEvents(100, data_provider, timeline));
-  EXPECT_EQ(timeline.timeline_data().entry_names.size(), 1u);
+  EXPECT_EQ(timeline.timeline_data().total_events(), 1u);
 
   // Settle the zoom animation before Frame 4: because deferred flushes did not
   // increment frames_flushed, Frame 4 still auto-flushes (frames_flushed < 3)
   // even if more frames were queued.
   timeline.SetVisibleRange({1000.0, 5000.0}, /*animate=*/false);
   EXPECT_FALSE(StepIncrementalTraceEvents(100, data_provider, timeline));
-  EXPECT_EQ(timeline.timeline_data().entry_names.size(), 4u);
+  EXPECT_EQ(timeline.timeline_data().total_events(), 4u);
   FinishIncrementalTraceEvents(data_provider, timeline);
 }
 
@@ -2890,7 +2894,7 @@ TEST(TracePbEventParserIncrementalTest,
                                       /*enforce_time_budget=*/true)) {
     }
     FinishIncrementalTraceEvents(data_provider, timeline);
-    EXPECT_EQ(timeline.timeline_data().entry_names.size(), 2u);
+    EXPECT_EQ(timeline.timeline_data().total_events(), 2u);
   }
 
   // Untimed step (background tab) drains the entire frame in one step.
@@ -2904,7 +2908,7 @@ TEST(TracePbEventParserIncrementalTest,
     EXPECT_FALSE(StepIncrementalTraceEvents(1000, data_provider, timeline,
                                             /*enforce_time_budget=*/false));
     FinishIncrementalTraceEvents(data_provider, timeline);
-    EXPECT_EQ(timeline.timeline_data().entry_names.size(), 2u);
+    EXPECT_EQ(timeline.timeline_data().total_events(), 2u);
   }
 }
 
@@ -3201,8 +3205,8 @@ TEST(TracePbEventParserIncrementalTest,
   EXPECT_FALSE(timeline.window_at_full_resolution());
   EXPECT_FALSE(timeline.is_incremental_loading());
   EXPECT_EQ(timeline.last_fetch_request_range(), initial_range);
-  EXPECT_THAT(timeline.timeline_data().entry_names, Contains("op_t10"));
-  EXPECT_THAT(timeline.timeline_data().entry_names, Contains("op_t11"));
+  EXPECT_THAT(GetEntryNames(timeline.timeline_data()), Contains("op_t10"));
+  EXPECT_THAT(GetEntryNames(timeline.timeline_data()), Contains("op_t11"));
 }
 
 TEST(TracePbEventParserIncrementalTest,
@@ -3254,8 +3258,8 @@ TEST(TracePbEventParserIncrementalTest,
   EXPECT_FALSE(timeline.full_trace_loaded());
   EXPECT_TRUE(timeline.is_compacted());
   EXPECT_FALSE(timeline.window_at_full_resolution());
-  EXPECT_THAT(timeline.timeline_data().entry_names, Contains("op_t10"));
-  EXPECT_THAT(timeline.timeline_data().entry_names, Contains("op_t11"));
+  EXPECT_THAT(GetEntryNames(timeline.timeline_data()), Contains("op_t10"));
+  EXPECT_THAT(GetEntryNames(timeline.timeline_data()), Contains("op_t11"));
 }
 
 TEST(TracePbEventParserIncrementalTest,
@@ -3280,8 +3284,8 @@ TEST(TracePbEventParserIncrementalTest,
   EXPECT_FALSE(timeline.full_trace_loaded());
   EXPECT_TRUE(timeline.is_compacted());
   EXPECT_FALSE(timeline.window_at_full_resolution());
-  EXPECT_THAT(timeline.timeline_data().entry_names, Contains("op_t10"));
-  EXPECT_THAT(timeline.timeline_data().entry_names, Contains("op_t11"));
+  EXPECT_THAT(GetEntryNames(timeline.timeline_data()), Contains("op_t10"));
+  EXPECT_THAT(GetEntryNames(timeline.timeline_data()), Contains("op_t11"));
 }
 
 TEST(TracePbEventParserIncrementalTest,
@@ -3317,8 +3321,8 @@ TEST(TracePbEventParserIncrementalTest,
   EXPECT_FALSE(timeline.full_trace_loaded());
   EXPECT_TRUE(timeline.is_compacted());
   EXPECT_FALSE(timeline.window_at_full_resolution());
-  EXPECT_THAT(timeline.timeline_data().entry_names, Contains("op_t10"));
-  EXPECT_THAT(timeline.timeline_data().entry_names, Contains("op_t11"));
+  EXPECT_THAT(GetEntryNames(timeline.timeline_data()), Contains("op_t10"));
+  EXPECT_THAT(GetEntryNames(timeline.timeline_data()), Contains("op_t11"));
 }
 
 TEST(TracePbEventParserIncrementalTest,
@@ -3395,8 +3399,10 @@ TEST(TracePbEventParserIncrementalTest,
   while (StepIncrementalTraceEvents(100, data_provider, timeline)) {
   }
   EXPECT_FALSE(FinishIncrementalTraceEvents(data_provider, timeline));
-  EXPECT_FALSE(timeline.timeline_data().entry_names.empty());
-  EXPECT_THAT(timeline.timeline_data().entry_names, Each("op_t10"));
+  const std::vector<std::string> names =
+      GetEntryNames(timeline.timeline_data());
+  EXPECT_FALSE(names.empty());
+  EXPECT_THAT(names, Each("op_t10"));
 }
 
 TEST(TracePbEventParserIncrementalTest,
@@ -3423,10 +3429,10 @@ TEST(TracePbEventParserIncrementalTest,
   EXPECT_TRUE(HasCachedTraceEventsIncremental());
   EXPECT_TRUE(timeline.is_compacted());
   EXPECT_FALSE(timeline.full_trace_loaded());
-  EXPECT_THAT(timeline.timeline_data().entry_names,
+  EXPECT_THAT(GetEntryNames(timeline.timeline_data()),
               Not(Contains("stale_late_op")));
-  EXPECT_THAT(timeline.timeline_data().entry_names, Contains("op_t10"));
-  EXPECT_THAT(timeline.timeline_data().entry_names, Contains("op_t11"));
+  EXPECT_THAT(GetEntryNames(timeline.timeline_data()), Contains("op_t10"));
+  EXPECT_THAT(GetEntryNames(timeline.timeline_data()), Contains("op_t11"));
 }
 
 TEST(TracePbEventParserIncrementalTest,
@@ -3457,10 +3463,10 @@ TEST(TracePbEventParserIncrementalTest,
   EXPECT_TRUE(HasCachedTraceEventsIncremental());
   EXPECT_TRUE(timeline.is_compacted());
   EXPECT_FALSE(timeline.full_trace_loaded());
-  EXPECT_THAT(timeline.timeline_data().entry_names,
+  EXPECT_THAT(GetEntryNames(timeline.timeline_data()),
               Not(Contains("stale_late_op")));
-  EXPECT_THAT(timeline.timeline_data().entry_names, Contains("op_t10"));
-  EXPECT_THAT(timeline.timeline_data().entry_names, Contains("op_t11"));
+  EXPECT_THAT(GetEntryNames(timeline.timeline_data()), Contains("op_t10"));
+  EXPECT_THAT(GetEntryNames(timeline.timeline_data()), Contains("op_t11"));
 }
 
 TEST(TracePbEventParserIncrementalTest,
@@ -3501,8 +3507,8 @@ TEST(TracePbEventParserIncrementalTest,
   EXPECT_TRUE(timeline.is_compacted());
   EXPECT_FALSE(timeline.full_trace_loaded());
   EXPECT_FALSE(timeline.window_at_full_resolution());
-  EXPECT_THAT(timeline.timeline_data().entry_names, Contains("op_t10"));
-  EXPECT_THAT(timeline.timeline_data().entry_names, Contains("op_t11"));
+  EXPECT_THAT(GetEntryNames(timeline.timeline_data()), Contains("op_t10"));
+  EXPECT_THAT(GetEntryNames(timeline.timeline_data()), Contains("op_t11"));
 }
 
 TEST(TracePbEventParserIncrementalTest,

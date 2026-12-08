@@ -2,6 +2,7 @@
 
 #include <emscripten/val.h>
 
+#include <cstddef>
 #include <cstdint>
 #include <limits>
 #include <string>
@@ -26,6 +27,15 @@ using ::testing::Field;
 emscripten::val ParseJson(const std::string& json_str) {
   return emscripten::val::global("JSON").call<emscripten::val>(
       "parse", emscripten::val(json_str));
+}
+
+std::vector<std::string> GetEntryNames(const FlameChartTimelineData& data) {
+  std::vector<std::string> names;
+  names.reserve(data.total_events());
+  for (size_t i = 0; i < data.total_events(); ++i) {
+    names.emplace_back(data.GetEntryName(i));
+  }
+  return names;
 }
 
 TEST(TraceEventParserTest, CompleteEventWithFlowInArray) {
@@ -903,7 +913,7 @@ TEST(TraceEventParserTest,
   ASSERT_TRUE(timeline.is_compacted());
   ASSERT_FALSE(timeline.window_at_full_resolution());
   ASSERT_FALSE(timeline.full_trace_loaded());
-  EXPECT_THAT(timeline.timeline_data().entry_names,
+  EXPECT_THAT(GetEntryNames(timeline.timeline_data()),
               ::testing::Contains("overview_op"));
 
   // Zoom in to start an in-flight refetch, then zoom out to restore overview.
@@ -930,9 +940,9 @@ TEST(TraceEventParserTest,
   EXPECT_TRUE(timeline.is_compacted());
   EXPECT_FALSE(timeline.window_at_full_resolution());
   EXPECT_FALSE(timeline.full_trace_loaded());
-  EXPECT_THAT(timeline.timeline_data().entry_names,
+  EXPECT_THAT(GetEntryNames(timeline.timeline_data()),
               ::testing::Not(::testing::Contains("stale_op")));
-  EXPECT_THAT(timeline.timeline_data().entry_names,
+  EXPECT_THAT(GetEntryNames(timeline.timeline_data()),
               ::testing::Contains("overview_op"));
 }
 }  // namespace

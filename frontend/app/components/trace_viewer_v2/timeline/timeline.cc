@@ -210,35 +210,33 @@ void ForEachFlowLineForEvent(const FlameChartTimelineData& data,
       }
       return;
     }
-    if (!data.flow_lines_by_flow_id.empty()) {
-      const absl::AlphaNum flow_id_num(it_idx->second);
-      if (const auto lines_it =
-              data.flow_lines_by_flow_id.find(flow_id_num.Piece());
-          lines_it != data.flow_lines_by_flow_id.end()) {
-        for (const FlowLine& flow : lines_it->second) {
-          fn(flow);
+  }
+  if (!data.flow_ids_by_event_id.empty()) {
+    const size_t u_idx = static_cast<size_t>(event_index);
+    if (u_idx < data.total_events() || u_idx < data.entry_event_ids.size()) {
+      const EventId event_id = GetEventIdFromData(data, event_index);
+      const auto it_ids = data.flow_ids_by_event_id.find(event_id);
+      if (it_ids != data.flow_ids_by_event_id.end()) {
+        for (const std::string& flow_id : it_ids->second) {
+          const auto lines_it = data.flow_lines_by_flow_id.find(flow_id);
+          if (lines_it == data.flow_lines_by_flow_id.end()) continue;
+          for (const FlowLine& flow : lines_it->second) {
+            fn(flow);
+          }
         }
+        return;
       }
     }
-    return;
   }
-  if (data.flow_ids_by_event_id.empty()) {
-    return;
-  }
-  const size_t u_idx = static_cast<size_t>(event_index);
-  if (u_idx >= data.total_events() && u_idx >= data.entry_event_ids.size()) {
-    return;
-  }
-  const EventId event_id = GetEventIdFromData(data, event_index);
-  const auto it_ids = data.flow_ids_by_event_id.find(event_id);
-  if (it_ids == data.flow_ids_by_event_id.end()) {
-    return;
-  }
-  for (const std::string& flow_id : it_ids->second) {
-    const auto lines_it = data.flow_lines_by_flow_id.find(flow_id);
-    if (lines_it == data.flow_lines_by_flow_id.end()) continue;
-    for (const FlowLine& flow : lines_it->second) {
-      fn(flow);
+  if (it_idx != data.flow_ids_by_event_index.end() &&
+      !data.flow_lines_by_flow_id.empty()) {
+    const absl::AlphaNum flow_id_num(it_idx->second);
+    if (const auto lines_it =
+            data.flow_lines_by_flow_id.find(flow_id_num.Piece());
+        lines_it != data.flow_lines_by_flow_id.end()) {
+      for (const FlowLine& flow : lines_it->second) {
+        fn(flow);
+      }
     }
   }
 }
@@ -1805,48 +1803,6 @@ void FlameChartTimelineData::ForEachEntryArg(
     const {
   const auto sparse_it = sparse_entry_args.find(index);
   const bool has_sparse = (sparse_it != sparse_entry_args.end());
-
-  // Legacy DataProvider columnar arg reconstruction path.
-  if (index < entry_arg_flags.size() && index < entry_names.size() &&
-      index < entry_serials.size() && index < entry_hlo_module_ids.size() &&
-      entry_name_indices.empty() && packed_start_ps_.empty()) {
-    if (has_sparse) {
-      for (const auto& [key, value] : sparse_it->second) {
-        if (!fn(key, value)) {
-          return;
-        }
-      }
-      return;
-    }
-    const uint8_t flags = entry_arg_flags[index];
-    if ((flags & kEntryArgHasUid) != 0) {
-      if (!fn("uid", absl::AlphaNum(entry_serials[index]).Piece())) {
-        return;
-      }
-    }
-    if ((flags & kEntryArgHasGroupId) != 0) {
-      if (const std::optional<int64_t> group_id =
-              sparse_entry_group_ids.Find(index);
-          group_id.has_value()) {
-        if (!fn("group_id", absl::AlphaNum(*group_id).Piece())) {
-          return;
-        }
-      }
-    }
-    if ((flags & kEntryArgHloOpFromName) != 0) {
-      if (!fn(kHloOp, entry_names[index])) {
-        return;
-      }
-    }
-    const uint32_t mod_id = entry_hlo_module_ids[index];
-    const absl::string_view mod_name =
-        (mod_id == 0 || mod_id > hlo_module_names.size())
-            ? kHloModuleDefault
-            : absl::string_view(hlo_module_names[mod_id - 1]);
-    fn(kHloModule, mod_name);
-    return;
-  }
-
   if (!has_sparse && index >= entry_name_indices.size() &&
       index >= entry_names.size() && index >= packed_start_ps_.size()) {
     return;
@@ -4122,10 +4078,6 @@ uint64_t NestedVectorAllocatedBytes(const std::vector<std::vector<T>>& outer) {
 
 void FlameChartTimelineData::ReleaseEntryMemory() {
   ForEachEntryColumn([](auto& col) { ReleaseContainer(col); });
-  ReleaseContainer(entry_serials);
-  ReleaseContainer(entry_arg_flags);
-  ReleaseContainer(entry_hlo_module_ids);
-  ReleaseContainer(hlo_module_names);
   ForEachSparseEntryMap([](auto& map) { ReleaseContainer(map); });
   non_zero_uids_by_event_index.release();
   ReleaseCompactColumns();
@@ -4153,9 +4105,6 @@ size_t FlameChartTimelineData::ApproximateAllocatedBytes() const {
   uint64_t bytes = 0;
   ForEachEntryColumn(
       [&bytes](const auto& col) { bytes += VectorAllocatedBytes(col); });
-  bytes += VectorAllocatedBytes(entry_serials);
-  bytes += VectorAllocatedBytes(entry_arg_flags);
-  bytes += VectorAllocatedBytes(entry_hlo_module_ids);
   for (const std::string& name : entry_names) {
     bytes += HeapStringBytes(name);
   }
@@ -4166,7 +4115,6 @@ size_t FlameChartTimelineData::ApproximateAllocatedBytes() const {
   bytes += StringVectorAllocatedBytes(interned_string_pool);
   bytes += StringVectorAllocatedBytes(hlo_module_table);
   bytes += StringVectorAllocatedBytes(hlo_op_table);
-  bytes += StringVectorAllocatedBytes(hlo_module_names);
   bytes += sparse_entry_group_ids.AllocatedBytes();
   bytes += sparse_entry_hlo_module_indices.AllocatedBytes();
   bytes += sparse_entry_hlo_op_indices.AllocatedBytes();
@@ -4353,9 +4301,6 @@ void CompactDenseAndPackedColumns(FlameChartTimelineData& data,
   };
 
   data.ForEachEntryColumn(compact_vec);
-  compact_vec(data.entry_serials);
-  compact_vec(data.entry_arg_flags);
-  compact_vec(data.entry_hlo_module_ids);
   compact_packed_col(data.packed_start_ps_);
   compact_packed_col(data.packed_total_ps_);
   if (data.interned_string_pool.empty()) {

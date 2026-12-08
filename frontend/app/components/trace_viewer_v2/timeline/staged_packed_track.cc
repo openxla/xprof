@@ -651,9 +651,9 @@ void FlatFlowEndpointMap::SortForFinalize() {
   records_.shrink_to_fit();
   const size_t num_pages = records_.num_pages();
   for (size_t page_idx = 0; page_idx < num_pages; ++page_idx) {
-    absl::c_sort(absl::MakeSpan(records_.MutablePageData(page_idx),
-                                records_.PageCount(page_idx)),
-                 RecordLess);
+    absl::Span<Record> page = absl::MakeSpan(records_.MutablePageData(page_idx),
+                                             records_.PageCount(page_idx));
+    absl::c_sort(page, RecordLess);
   }
   pages_sorted_ = true;
 }

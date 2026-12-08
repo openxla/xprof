@@ -4,6 +4,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <initializer_list>
 #include <iterator>
 #include <limits>
 #include <optional>
@@ -36,6 +37,7 @@ using ::testing::AllOf;
 using ::testing::Contains;
 using ::testing::DoubleNear;
 using ::testing::ElementsAre;
+using ::testing::ElementsAreArray;
 using ::testing::Eq;
 using ::testing::Field;
 using ::testing::Ge;
@@ -158,6 +160,16 @@ std::vector<std::string> GetGroupNames(const FlameChartTimelineData& data) {
   return names;
 }
 
+// Returns the list of resolved event names from timeline data.
+std::vector<std::string> GetEntryNames(const FlameChartTimelineData& data) {
+  std::vector<std::string> names;
+  names.reserve(data.total_events());
+  for (size_t i = 0; i < data.total_events(); ++i) {
+    names.emplace_back(data.GetEntryName(i));
+  }
+  return names;
+}
+
 // Returns the list of top-level process IDs from timeline data.
 std::vector<ProcessId> GetProcessPids(const FlameChartTimelineData& data) {
   std::vector<ProcessId> pids;
@@ -242,7 +254,7 @@ TEST(DataProviderNoFixtureTest, SyncProcessWithNamedThreadsWithoutEvents) {
   EXPECT_EQ(data.groups[3].name, "Thread_3");
   EXPECT_EQ(data.groups[3].nesting_level, 2);
 
-  EXPECT_THAT(data.entry_names, ElementsAre("Event 1", "Event 3"));
+  EXPECT_THAT(GetEntryNames(data), ElementsAre("Event 1", "Event 3"));
 }
 
 TEST_F(DataProviderTest, ProcessEmptyTraceData) {
@@ -272,7 +284,7 @@ TEST_F(DataProviderTest, ResetBetweenDatasetsFitsNewDatasetToWidth) {
   Process({CreateCompleteEvent(2, 7, "B", 0.0, 100000.0)});
   EXPECT_EQ(timeline_.visible_range(), TimeRange(0.0, 100000.0));
   EXPECT_THAT(timeline_.timeline_data().groups, SizeIs(2));  // pid 2, tid 7.
-  EXPECT_THAT(timeline_.timeline_data().entry_names, ElementsAre("B"));
+  EXPECT_THAT(GetEntryNames(timeline_.timeline_data()), ElementsAre("B"));
 }
 
 TEST_F(DataProviderTest, ProcessMetadataEvents) {
@@ -1474,7 +1486,7 @@ TEST_F(DataProviderTest, ProcessCompleteEvents) {
   EXPECT_THAT(data.entry_total_times, ElementsAre(200.0, 300.0));
   EXPECT_THAT(data.entry_self_times, ElementsAre(200.0, 300.0));
   EXPECT_THAT(data.entry_levels, ElementsAre(0, 1));
-  EXPECT_THAT(data.entry_names, ElementsAre("Event 1", "Event 2"));
+  EXPECT_THAT(GetEntryNames(data), ElementsAre("Event 1", "Event 2"));
 
   ASSERT_THAT(data.level_offsets, ElementsAre(0, 1, 2));
   EXPECT_THAT(data.level_event_indices, ElementsAre(0, 1));
@@ -1520,7 +1532,8 @@ TEST_F(DataProviderTest, ProcessNestedCompleteEvents) {
   EXPECT_THAT(data.entry_total_times, ElementsAre(100.0, 50.0, 20.0));
   EXPECT_THAT(data.entry_self_times, ElementsAre(50.0, 30.0, 20.0));
   EXPECT_THAT(data.entry_levels, ElementsAre(0, 1, 2));
-  EXPECT_THAT(data.entry_names, ElementsAre("Event A", "Event B", "Event C"));
+  EXPECT_THAT(GetEntryNames(data),
+              ElementsAre("Event A", "Event B", "Event C"));
 
   ASSERT_THAT(data.level_offsets, ElementsAre(0, 1, 2, 3));
   EXPECT_THAT(data.level_event_indices, ElementsAre(0, 1, 2));
@@ -1583,7 +1596,7 @@ TEST_F(DataProviderTest, ProcessNonOverlappingCompleteEventsSameThread) {
   EXPECT_THAT(data.entry_total_times, ElementsAre(50.0, 50.0));
   // Both should be on level 0 (row reuse)
   EXPECT_THAT(data.entry_levels, ElementsAre(0, 0));
-  EXPECT_THAT(data.entry_names, ElementsAre("Event A", "Event B"));
+  EXPECT_THAT(GetEntryNames(data), ElementsAre("Event A", "Event B"));
 }
 
 TEST_F(DataProviderTest, PopulateThreadTrackWithPackedLayoutSorting) {
@@ -1680,7 +1693,7 @@ TEST_F(DataProviderTest, ProcessMixedEvents) {
   EXPECT_THAT(data.entry_start_times, ElementsAre(5000.0, 5500.0, 6000.0));
   EXPECT_THAT(data.entry_total_times, ElementsAre(1000.0, 1500.0, 500.0));
   EXPECT_THAT(data.entry_levels, ElementsAre(0, 1, 2));
-  EXPECT_THAT(data.entry_names, ElementsAre("Task A", "Task B", "Task C"));
+  EXPECT_THAT(GetEntryNames(data), ElementsAre("Task A", "Task B", "Task C"));
 
   EXPECT_DOUBLE_EQ(timeline_.visible_range().start(), 5000.0);
   EXPECT_DOUBLE_EQ(timeline_.visible_range().end(), 7000.0);
@@ -3676,13 +3689,21 @@ TEST_F(DataProviderTest,
        .name = "Task A",
        .ts = 100.0,
        .dur = 50.0,
-       .args = {{"Name", "HloOpValue"}}}};
+       .args = {{"Name", "HloOpValue"}}},
+      {.ph = Phase::kComplete,
+       .pid = 1,
+       .tid = 101,
+       .name = "Task B",
+       .ts = 200.0,
+       .dur = 50.0,
+       .args = {{"Name", "OverrideOp"}, {std::string(kHloOp), "StaleRawOp"}}}};
 
   data_provider_.ProcessTraceEvents({events, {}}, timeline_);
 
   const FlameChartTimelineData& data = timeline_.timeline_data();
-  ASSERT_THAT(data.entry_names, SizeIs(1));
+  ASSERT_EQ(data.total_events(), 2u);
   EXPECT_EQ(data.GetEntryArgs(0).at(std::string(kHloOp)), "HloOpValue");
+  EXPECT_EQ(data.GetEntryArgs(1).at(std::string(kHloOp)), "OverrideOp");
 }
 
 TEST_F(DataProviderTest,
@@ -3700,7 +3721,7 @@ TEST_F(DataProviderTest,
   data_provider_.ProcessTraceEvents({events, {}}, timeline_);
 
   const FlameChartTimelineData& data = timeline_.timeline_data();
-  ASSERT_THAT(data.entry_names, SizeIs(1));
+  ASSERT_EQ(data.total_events(), 1u);
 
   // Normal thread should NOT enter HLO processing block and should NOT create
   // kHloOp if it wasn't there.
@@ -3722,7 +3743,7 @@ TEST_F(DataProviderTest, AppendEventToTimelineDataDecoratesHloModule) {
   data_provider_.ProcessTraceEvents({events, {}}, timeline_);
 
   const FlameChartTimelineData& data = timeline_.timeline_data();
-  ASSERT_THAT(data.entry_names, SizeIs(1));
+  ASSERT_EQ(data.total_events(), 1u);
 
   // Should be decorated as "ModuleValue(123)"
   EXPECT_EQ(data.GetEntryArgs(0).at(std::string(kHloModule)),
@@ -3950,7 +3971,7 @@ TEST_F(DataProviderTest, PopulateThreadTrackWithPackedLayoutNonNestedOverlap) {
   // We expect Process Track and Synthetic Async Track.
   ASSERT_THAT(data.groups, SizeIs(2));
   // We expect BOTH events to be rendered in Packed Layout.
-  EXPECT_THAT(data.entry_names, SizeIs(2));
+  EXPECT_EQ(data.total_events(), 2u);
 }
 
 TEST_F(DataProviderTest, PopulateProcessTrackWithAsyncProcessNamePriorityFlip) {
@@ -4038,7 +4059,7 @@ TEST_F(DataProviderTest,
   data_provider_.ProcessTraceEvents({events, {}}, timeline_);
 
   const FlameChartTimelineData& data = timeline_.timeline_data();
-  ASSERT_THAT(data.entry_names, SizeIs(1));
+  ASSERT_EQ(data.total_events(), 1u);
   EXPECT_EQ(data.GetEntryArgs(0).at(std::string(kHloModule)),
             "ModuleValue(456)");
 }
@@ -4059,7 +4080,7 @@ TEST_F(DataProviderTest,
   data_provider_.ProcessTraceEvents({events, {}}, timeline_);
 
   const FlameChartTimelineData& data = timeline_.timeline_data();
-  ASSERT_THAT(data.entry_names, SizeIs(1));
+  ASSERT_EQ(data.total_events(), 1u);
   EXPECT_EQ(data.GetEntryArgs(0).at(std::string(kHloModule)),
             "ModuleValue(789)");
 }
@@ -4081,7 +4102,7 @@ TEST_F(
   data_provider_.ProcessTraceEvents({events, {}}, timeline_);
 
   const FlameChartTimelineData& data = timeline_.timeline_data();
-  ASSERT_THAT(data.entry_names, SizeIs(1));
+  ASSERT_EQ(data.total_events(), 1u);
   EXPECT_EQ(data.GetEntryArgs(0).at(std::string(kHloModule)), "ModuleValue");
 }
 
@@ -4115,11 +4136,11 @@ TEST_F(DataProviderTest, AppendEventToTimelineDataViaXlaModulesThread) {
   // 1. Task A (which gets decorated from XLA Modules)
   // 2. The module event in XLA Modules thread itself (which does not get
   // decorated, so gets default)
-  ASSERT_THAT(data.entry_names, SizeIs(2));
+  ASSERT_EQ(data.total_events(), 2u);
 
   // Find which one is for Task A (it has hlo_op).
   int task_a_index = -1;
-  for (size_t i = 0; i < data.entry_names.size(); ++i) {
+  for (size_t i = 0; i < data.total_events(); ++i) {
     if (data.GetEntryArgs(i).count(std::string(kHloOp)) > 0) {
       task_a_index = i;
       break;
@@ -4160,11 +4181,11 @@ TEST_F(DataProviderTest,
   // We expect 2 entries in entry_names:
   // 1. Task A (should NOT be decorated)
   // 2. The module event in XLA Modules thread itself
-  ASSERT_THAT(data.entry_names, SizeIs(2));
+  ASSERT_EQ(data.total_events(), 2u);
 
   // Find which one is for Task A (it has hlo_op).
   int task_a_index = -1;
-  for (size_t i = 0; i < data.entry_names.size(); ++i) {
+  for (size_t i = 0; i < data.total_events(); ++i) {
     if (data.GetEntryArgs(i).count(std::string(kHloOp)) > 0) {
       task_a_index = i;
       break;
@@ -4212,7 +4233,7 @@ TEST_F(DataProviderTest,
   data_provider_.ProcessTraceEvents(parsed_events, timeline_);
 
   const FlameChartTimelineData& data = timeline_.timeline_data();
-  ASSERT_THAT(data.entry_names, SizeIs(1));
+  ASSERT_EQ(data.total_events(), 1u);
   EXPECT_EQ(data.GetEntryArgs(0).at(std::string(kHloOp)), "OpName");
 }
 
@@ -4231,7 +4252,7 @@ TEST_F(DataProviderTest,
   data_provider_.ProcessTraceEvents({events, {}}, timeline_);
 
   const FlameChartTimelineData& data = timeline_.timeline_data();
-  ASSERT_THAT(data.entry_names, SizeIs(1));
+  ASSERT_EQ(data.total_events(), 1u);
   EXPECT_EQ(data.GetEntryArgs(0).at(std::string(kHloModule)), "ModuleValue");
 }
 
@@ -4266,9 +4287,9 @@ TEST_F(DataProviderTest, EventSortingWithTieBreaker) {
   data_provider_.ProcessTraceEvents({events, {}}, timeline_);
 
   const FlameChartTimelineData& data = timeline_.timeline_data();
-  ASSERT_THAT(data.entry_names, SizeIs(2));
-  EXPECT_EQ(data.entry_names[0], "LongEvent");
-  EXPECT_EQ(data.entry_names[1], "ShortEvent");
+  ASSERT_EQ(data.total_events(), 2u);
+  EXPECT_EQ(data.GetEntryName(0), "LongEvent");
+  EXPECT_EQ(data.GetEntryName(1), "ShortEvent");
 }
 
 TEST_F(DataProviderTest, CounterSortingWithEmptyTimestamps) {
@@ -4290,7 +4311,6 @@ TEST_F(DataProviderTest, CounterSortingWithEmptyTimestamps) {
   const FlameChartTimelineData& data = timeline_.timeline_data();
   ASSERT_THAT(data.groups, Not(IsEmpty()));
 }
-
 
 TEST_F(DataProviderTest, HloModuleDecorationChecksProcessId) {
   TraceEvent t1 = {.ph = Phase::kMetadata,
@@ -4345,10 +4365,10 @@ TEST_F(DataProviderTest, HloModuleDecorationChecksProcessId) {
   const FlameChartTimelineData& data = timeline_.timeline_data();
 
   bool found = false;
-  for (size_t i = 0; i < data.entry_names.size(); ++i) {
-    if (absl::StrContains(data.entry_names[i], "EventE")) {
+  for (size_t i = 0; i < data.total_events(); ++i) {
+    if (absl::StrContains(data.GetEntryName(i), "EventE")) {
       found = true;
-      EXPECT_EQ(data.entry_names[i], "EventE");
+      EXPECT_EQ(data.GetEntryName(i), "EventE");
     }
   }
   EXPECT_TRUE(found);
@@ -4392,10 +4412,10 @@ TEST_F(DataProviderTest, HloModuleDecorationChecksDuration) {
   const FlameChartTimelineData& data = timeline_.timeline_data();
 
   bool found = false;
-  for (size_t i = 0; i < data.entry_names.size(); ++i) {
-    if (absl::StrContains(data.entry_names[i], "EventE")) {
+  for (size_t i = 0; i < data.total_events(); ++i) {
+    if (absl::StrContains(data.GetEntryName(i), "EventE")) {
       found = true;
-      EXPECT_EQ(data.entry_names[i], "EventE");
+      EXPECT_EQ(data.GetEntryName(i), "EventE");
     }
   }
   EXPECT_TRUE(found);
@@ -4557,7 +4577,7 @@ TEST_F(DataProviderTest, PopulateSyncThreadTrackWithOverlapPreserved) {
 
   const FlameChartTimelineData& data = timeline_.timeline_data();
 
-  EXPECT_THAT(data.entry_names, UnorderedElementsAre("EventA", "EventB"));
+  EXPECT_THAT(GetEntryNames(data), UnorderedElementsAre("EventA", "EventB"));
 
   // They should be on different levels because they overlap.
   // And they should be sorted by start time.
@@ -4591,7 +4611,7 @@ TEST_F(DataProviderTest, PopulateSyncThreadTrackWithNestedSameStartTieBreaker) {
 
   const FlameChartTimelineData& data = timeline_.timeline_data();
 
-  EXPECT_THAT(data.entry_names, ElementsAre("EventA", "EventB"));
+  EXPECT_THAT(GetEntryNames(data), ElementsAre("EventA", "EventB"));
 
   // EventA should be level 0, EventB level 1.
   EXPECT_THAT(data.entry_levels, ElementsAre(0, 1));
@@ -5273,7 +5293,7 @@ TEST_F(DataProviderTest,
                                     timeline_);
 
   const FlameChartTimelineData& data = timeline_.timeline_data();
-  EXPECT_THAT(data.entry_names, Contains(Eq("SyncOp")));
+  EXPECT_THAT(GetEntryNames(data), Contains(Eq("SyncOp")));
 }
 
 TEST_F(DataProviderTest, ThreadTrack_LevelCountMatchesOverlappingEventLevels) {
@@ -5431,8 +5451,8 @@ TEST_F(DataProviderTest,
 
   const FlameChartTimelineData& data = timeline_.timeline_data();
   bool found_decorated_op = false;
-  for (size_t i = 0; i < data.entry_names.size(); ++i) {
-    if (data.entry_names[i] == "custom_op") {
+  for (size_t i = 0; i < data.total_events(); ++i) {
+    if (data.GetEntryName(i) == "custom_op") {
       const auto args = data.GetEntryArgs(i);
       const auto it = args.find(std::string(kHloModule));
       if (it != args.end() && it->second == "module_persisted") {
@@ -6642,9 +6662,9 @@ TEST_F(DataProviderTest, CsrLevelSortingWithEqualTimestampsAndEmptyLevels) {
 
   const absl::Span<const int> lvl1 = data.level_events(1);
   ASSERT_EQ(lvl1.size(), 3);
-  EXPECT_EQ(data.entry_names[lvl1[0]], "ZeroDurA");
-  EXPECT_EQ(data.entry_names[lvl1[1]], "NegDurB");
-  EXPECT_EQ(data.entry_names[lvl1[2]], "LateEvent");
+  EXPECT_EQ(data.GetEntryName(lvl1[0]), "ZeroDurA");
+  EXPECT_EQ(data.GetEntryName(lvl1[1]), "NegDurB");
+  EXPECT_EQ(data.GetEntryName(lvl1[2]), "LateEvent");
   EXPECT_EQ(data.entry_total_times[lvl1[0]], 0.0);
   EXPECT_EQ(data.entry_total_times[lvl1[1]], -1.0);
   EXPECT_EQ(data.entry_total_times[lvl1[2]], 10.0);
@@ -6663,11 +6683,293 @@ TEST_F(DataProviderTest, NegativeLevelDroppedSafelyWithoutOverflow) {
   internal::AppendTraceEventForTesting(&event, -1, data);
   EXPECT_TRUE(data.entry_levels.empty());
   EXPECT_TRUE(data.entry_start_times.empty());
+  EXPECT_TRUE(data.interned_string_pool.empty());
 
   internal::AppendTraceEventForTesting(&event, 0, data);
   ASSERT_EQ(data.entry_levels.size(), 1);
   EXPECT_EQ(data.entry_levels[0], 0);
+  EXPECT_EQ(data.GetEntryName(0), "NegativeLevelEvent");
 }
+
+TEST_F(DataProviderTest,
+       CachedThreadTrackMatchesUncachedAcrossTraceInformations) {
+  const TraceEvent e0{
+      .ph = Phase::kComplete,
+      .event_id = 1001,
+      .pid = 1,
+      .tid = 10,
+      .name = "parent_op",
+      .ts = 100.0,
+      .dur = 100.0,
+      .flow_id = 9001,
+      .args = {{std::string(kHloOp), "fusion_parent"},
+               {std::string(kHloModule), "mod_a"},
+               {std::string(kHloModuleId), "1"},
+               {"custom_key", "custom_val"}},
+      .serial = 101,
+      .group_id = 5,
+      .has_flow_id = true,
+      .has_serial = true,
+      .has_group_id = true,
+  };
+  const TraceEvent e1{
+      .ph = Phase::kComplete,
+      .event_id = 1002,
+      .pid = 1,
+      .tid = 10,
+      .name = "child_op_1",
+      .ts = 110.0,
+      .dur = 30.0,
+      .args = {{std::string(kHloOp), "fusion_child"},
+               {std::string(kHloModule), "mod_b"}},
+      .group_id = 5,
+      .has_group_id = true,
+  };
+  const TraceEvent e2{
+      .ph = Phase::kComplete,
+      .event_id = 1003,
+      .pid = 1,
+      .tid = 10,
+      .name = "child_op_2",
+      .ts = 150.0,
+      .dur = 20.0,
+      .serial = 202,
+      .group_id = 6,
+      .has_serial = true,
+      .has_group_id = true,
+  };
+  const TraceEvent e3{
+      .ph = Phase::kComplete,
+      .event_id = 1004,
+      .pid = 1,
+      .tid = 10,
+      .name = "parent_op",
+      .ts = 220.0,
+      .dur = 40.0,
+      .flow_id = 9002,
+      .has_flow_id = true,
+  };
+  const std::vector<const TraceEvent*> events = {&e0, &e1, &e2, &e3};
+
+  FlameChartTimelineData uncached;
+  internal::AppendThreadTrackForTesting(events, kXlaOps, /*start_level=*/0,
+                                        internal::TrackCacheMode::kDirect,
+                                        /*preseed=*/{}, uncached);
+
+  FlameChartTimelineData cached;
+  internal::AppendThreadTrackForTesting(
+      events, kXlaOps, /*start_level=*/0, internal::TrackCacheMode::kUseCache,
+      /*preseed=*/{"pre_x", "pre_y", "pre_z"}, cached);
+
+  ASSERT_THAT(
+      cached,
+      AllOf(Field(&FlameChartTimelineData::entry_start_times, SizeIs(4)),
+            Field(&FlameChartTimelineData::entry_total_times, SizeIs(4)),
+            Field(&FlameChartTimelineData::entry_self_times, SizeIs(4)),
+            Field(&FlameChartTimelineData::entry_levels, SizeIs(4)),
+            Field(&FlameChartTimelineData::entry_name_indices, SizeIs(4)),
+            Field(&FlameChartTimelineData::entry_hlo_op_indices, SizeIs(4)),
+            Field(&FlameChartTimelineData::entry_hlo_module_indices, SizeIs(4)),
+            Field(&FlameChartTimelineData::entry_names, IsEmpty()),
+            Field(&FlameChartTimelineData::entry_event_ids, SizeIs(4))));
+
+  ASSERT_GE(cached.interned_string_pool.size(), 4u);
+  EXPECT_EQ(cached.interned_string_pool[1], "pre_x");
+  EXPECT_EQ(cached.interned_string_pool[2], "pre_y");
+  EXPECT_EQ(cached.interned_string_pool[3], "pre_z");
+
+  EXPECT_THAT(cached.entry_start_times,
+              ElementsAreArray(uncached.entry_start_times));
+  EXPECT_THAT(cached.entry_total_times,
+              ElementsAreArray(uncached.entry_total_times));
+  EXPECT_THAT(cached.entry_self_times, ElementsAre(50.0, 30.0, 20.0, 40.0));
+  EXPECT_THAT(cached.entry_levels, ElementsAre(0, 1, 1, 0));
+  EXPECT_THAT(cached.entry_event_ids,
+              ElementsAreArray(uncached.entry_event_ids));
+  EXPECT_THAT(GetEntryNames(cached), ElementsAreArray(GetEntryNames(uncached)));
+
+  for (size_t i = 0; i < 4; ++i) {
+    EXPECT_NE(cached.entry_name_indices[i], uncached.entry_name_indices[i]);
+    EXPECT_NE(cached.entry_hlo_op_indices[i], uncached.entry_hlo_op_indices[i]);
+    EXPECT_NE(cached.entry_hlo_module_indices[i],
+              uncached.entry_hlo_module_indices[i]);
+    EXPECT_EQ(cached.interned_string_pool[cached.entry_name_indices[i]],
+              uncached.interned_string_pool[uncached.entry_name_indices[i]]);
+    EXPECT_EQ(cached.GetEntryHloOp(i), uncached.GetEntryHloOp(i));
+    EXPECT_EQ(cached.GetEntryHloModule(i), uncached.GetEntryHloModule(i));
+    EXPECT_EQ(cached.GetEntryArgs(i), uncached.GetEntryArgs(i));
+    EXPECT_DOUBLE_EQ(cached.GetEntrySelfTime(i), uncached.GetEntrySelfTime(i));
+  }
+
+  EXPECT_EQ(cached.non_zero_uids_by_event_index,
+            uncached.non_zero_uids_by_event_index);
+  EXPECT_EQ(cached.flow_ids_by_event_index, uncached.flow_ids_by_event_index);
+  EXPECT_EQ(cached.sparse_entry_group_ids, uncached.sparse_entry_group_ids);
+  EXPECT_EQ(cached.sparse_entry_args, uncached.sparse_entry_args);
+}
+
+TEST_F(DataProviderTest, CachedThreadTrackOffsetsLevelsAndSparseIndices) {
+  FlameChartTimelineData data;
+  const TraceEvent prefix_event{
+      .ph = Phase::kComplete,
+      .pid = 1,
+      .tid = 1,
+      .name = "prefix_op",
+      .ts = 10.0,
+      .dur = 5.0,
+  };
+  internal::AppendTraceEventForTesting(&prefix_event, /*level=*/0, data);
+  ASSERT_EQ(data.entry_start_times.size(), 1u);
+
+  const TraceEvent parent_event{
+      .ph = Phase::kComplete,
+      .pid = 1,
+      .tid = 2,
+      .name = "cached_parent",
+      .ts = 100.0,
+      .dur = 100.0,
+      .flow_id = 555,
+      .args = {{"k", "v"}},
+      .serial = 77,
+      .group_id = 11,
+      .has_flow_id = true,
+      .has_serial = true,
+      .has_group_id = true,
+  };
+  const TraceEvent child_event{
+      .ph = Phase::kComplete,
+      .pid = 1,
+      .tid = 2,
+      .name = "cached_child",
+      .ts = 120.0,
+      .dur = 30.0,
+      .group_id = 11,
+      .has_group_id = true,
+  };
+  internal::AppendThreadTrackForTesting(
+      {&parent_event, &child_event}, "Stream 0", /*start_level=*/5,
+      internal::TrackCacheMode::kUseCache, /*preseed=*/{"seed"}, data);
+
+  EXPECT_THAT(data.entry_levels, ElementsAre(0, 5, 6));
+  EXPECT_EQ(data.non_zero_uids_by_event_index.Find(1), 77u);
+  EXPECT_THAT(data.flow_ids_by_event_index, Contains(Pair(1, 555u)));
+  EXPECT_EQ(data.sparse_entry_group_ids.Find(0), std::nullopt);
+  EXPECT_EQ(data.sparse_entry_group_ids.Find(1), 11);
+  EXPECT_EQ(data.sparse_entry_group_ids.Find(2), 11);
+  ASSERT_TRUE(data.sparse_entry_args.contains(1));
+  EXPECT_EQ(data.sparse_entry_args.at(1).at("k"), "v");
+}
+
+TEST_F(DataProviderTest, CachedThreadTrackDroppedBeyondLevelCap) {
+  FlameChartTimelineData data;
+  const TraceEvent e1{
+      .ph = Phase::kComplete,
+      .pid = 1,
+      .tid = 2,
+      .name = "dropped_1",
+      .ts = 100.0,
+      .dur = 50.0,
+  };
+  const TraceEvent e2{
+      .ph = Phase::kComplete,
+      .pid = 1,
+      .tid = 2,
+      .name = "dropped_2",
+      .ts = 110.0,
+      .dur = 20.0,
+  };
+  internal::AppendThreadTrackForTesting({&e1, &e2}, "Stream 0",
+                                        /*start_level=*/65535,
+                                        internal::TrackCacheMode::kUseCache,
+                                        /*preseed=*/{}, data);
+  EXPECT_THAT(data.entry_start_times, IsEmpty());
+  EXPECT_THAT(data.entry_levels, IsEmpty());
+  EXPECT_THAT(data.entry_name_indices, IsEmpty());
+  EXPECT_THAT(data.entry_hlo_op_indices, IsEmpty());
+  EXPECT_THAT(data.entry_hlo_module_indices, IsEmpty());
+  EXPECT_EQ(data.dropped_level_cap_events, 2u);
+}
+
+TEST_F(DataProviderTest, TableInternerTakePoolResetsViaTwoPassAppend) {
+  const TraceEvent e1{
+      .ph = Phase::kComplete,
+      .pid = 1,
+      .tid = 10,
+      .name = "op_one",
+      .ts = 100.0,
+      .dur = 20.0,
+      .args = {{std::string(kHloOp), "fusion_one"},
+               {std::string(kHloModule), "mod_one"},
+               {std::string(kHloModuleId), "1"}},
+  };
+  const TraceEvent e2{
+      .ph = Phase::kComplete,
+      .pid = 1,
+      .tid = 10,
+      .name = "op_two",
+      .ts = 150.0,
+      .dur = 20.0,
+      .args = {{std::string(kHloOp), "fusion_two"},
+               {std::string(kHloModule), "mod_two"},
+               {std::string(kHloModuleId), "2"}},
+  };
+
+  FlameChartTimelineData uncached;
+  internal::AppendThreadTrackForTesting({&e1, &e2}, kXlaOps, /*start_level=*/0,
+                                        internal::TrackCacheMode::kDirect,
+                                        /*preseed=*/{}, uncached);
+  EXPECT_THAT(uncached.interned_string_pool,
+              ElementsAre("", "op_one", "op_two"));
+  EXPECT_THAT(uncached.entry_name_indices, ElementsAre(1u, 2u));
+  EXPECT_THAT(uncached.hlo_op_table,
+              ElementsAre("", "fusion_one", "fusion_two"));
+  EXPECT_THAT(uncached.entry_hlo_op_indices, ElementsAre(1u, 2u));
+  EXPECT_THAT(uncached.hlo_module_table,
+              ElementsAre("", "mod_one(1)", "mod_two(2)"));
+  EXPECT_THAT(uncached.entry_hlo_module_indices, ElementsAre(1u, 2u));
+
+  FlameChartTimelineData cached;
+  internal::AppendThreadTrackForTesting({&e1, &e2}, kXlaOps, /*start_level=*/0,
+                                        internal::TrackCacheMode::kUseCache,
+                                        /*preseed=*/{}, cached);
+  EXPECT_THAT(cached.interned_string_pool, ElementsAre("", "op_one", "op_two"));
+  EXPECT_THAT(cached.entry_name_indices, ElementsAre(1u, 2u));
+  EXPECT_THAT(cached.hlo_op_table, ElementsAre("", "fusion_one", "fusion_two"));
+  EXPECT_THAT(cached.entry_hlo_op_indices, ElementsAre(1u, 2u));
+  EXPECT_THAT(cached.hlo_module_table,
+              ElementsAre("", "mod_one(1)", "mod_two(2)"));
+  EXPECT_THAT(cached.entry_hlo_module_indices, ElementsAre(1u, 2u));
+
+  // Verify uncached preseed offsets and "Source code" HLO op derivation from
+  // overlapping "XLA Ops" spans.
+  FlameChartTimelineData uncached_seeded;
+  internal::AppendThreadTrackForTesting({&e1}, kXlaOps, /*start_level=*/0,
+                                        internal::TrackCacheMode::kDirect,
+                                        /*preseed=*/{"pre_u"}, uncached_seeded);
+  EXPECT_THAT(uncached_seeded.entry_name_indices, ElementsAre(2u));
+
+  ParsedTraceEvents src_trace;
+  src_trace.flame_events = {
+      CreateProcessEvent(1, "host:0 /device:TPU:0"),
+      CreateThreadEvent(1, 10, std::string(kXlaOps)),
+      CreateThreadEvent(1, 11, "Source code"),
+      {.ph = Phase::kComplete,
+       .pid = 1,
+       .tid = 10,
+       .name = "xla_op_span",
+       .ts = 100.0,
+       .dur = 50.0},
+      {.ph = Phase::kComplete,
+       .pid = 1,
+       .tid = 11,
+       .name = "file.py:42",
+       .ts = 110.0,
+       .dur = 10.0},
+  };
+  data_provider_.ProcessTraceEvents(src_trace, timeline_);
+  EXPECT_EQ(timeline_.timeline_data().GetEntryHloOp(1), "xla_op_span");
+}
+
 TEST_F(DataProviderTest,
        AppendEventToTimelineDataColumnarFastPathReconstructsArgs) {
   ParsedTraceEvents parsed_events;
@@ -6699,9 +7001,9 @@ TEST_F(DataProviderTest,
 
   const FlameChartTimelineData& data = timeline_.timeline_data();
   EXPECT_THAT(data.sparse_entry_args, IsEmpty());
-  ASSERT_THAT(data.entry_names, SizeIs(2));
+  ASSERT_EQ(data.total_events(), 2u);
 
-  int op_idx = data.entry_names[0] == "fusion.1" ? 0 : 1;
+  int op_idx = data.GetEntryName(0) == "fusion.1" ? 0 : 1;
   EXPECT_TRUE(data.HasEntryArgs(op_idx));
   const auto args = data.GetEntryArgs(op_idx);
   EXPECT_EQ(args.at("uid"), "98765");
@@ -6729,10 +7031,11 @@ TEST_F(DataProviderTest, SelectedEventSurvivesProcessTraceEventsUpdate) {
   };
   data_provider_.ProcessTraceEvents(initial_events, timeline_);
 
-  ASSERT_THAT(timeline_.timeline_data().entry_names, SizeIs(2));
+  ASSERT_EQ(timeline_.timeline_data().total_events(), 2u);
   const int initial_beta_idx =
-      timeline_.timeline_data().entry_names[0] == "op_beta" ? 0 : 1;
-  ASSERT_EQ(timeline_.timeline_data().entry_names[initial_beta_idx], "op_beta");
+      timeline_.timeline_data().GetEntryName(0) == "op_beta" ? 0 : 1;
+  ASSERT_EQ(timeline_.timeline_data().GetEntryName(initial_beta_idx),
+            "op_beta");
   timeline_.RevealEvent(initial_beta_idx);
   ASSERT_EQ(timeline_.selected_event_index(), initial_beta_idx);
 
@@ -6764,8 +7067,9 @@ TEST_F(DataProviderTest, SelectedEventSurvivesProcessTraceEventsUpdate) {
   const int new_selected_idx = timeline_.selected_event_index();
   ASSERT_GE(new_selected_idx, 0);
   ASSERT_LT(new_selected_idx,
-            static_cast<int>(timeline_.timeline_data().entry_names.size()));
-  EXPECT_EQ(timeline_.timeline_data().entry_names[new_selected_idx], "op_beta");
+            static_cast<int>(timeline_.timeline_data().total_events()));
+  EXPECT_EQ(timeline_.timeline_data().GetEntryName(new_selected_idx),
+            "op_beta");
 }
 
 TraceEvent MakeSpan(Phase ph, EventId event_id, ProcessId pid, ThreadId tid,
@@ -6789,7 +7093,7 @@ void ExpectTimelineDataMatches(const FlameChartTimelineData& actual,
     EXPECT_EQ(actual.groups[i].start_level, expected.groups[i].start_level);
     EXPECT_EQ(actual.groups[i].level_count, expected.groups[i].level_count);
   }
-  EXPECT_EQ(actual.entry_names, expected.entry_names);
+  EXPECT_EQ(GetEntryNames(actual), GetEntryNames(expected));
   EXPECT_EQ(actual.entry_start_times, expected.entry_start_times);
   EXPECT_EQ(actual.entry_total_times, expected.entry_total_times);
   if (self_time_tolerance > 0.0) {
@@ -6803,10 +7107,10 @@ void ExpectTimelineDataMatches(const FlameChartTimelineData& actual,
   EXPECT_EQ(actual.entry_event_ids, expected.entry_event_ids);
   EXPECT_EQ(actual.level_offsets, expected.level_offsets);
   EXPECT_EQ(actual.level_event_indices, expected.level_event_indices);
-  for (size_t i = 0; i < actual.entry_names.size(); ++i) {
+  for (size_t i = 0; i < actual.total_events(); ++i) {
     EXPECT_EQ(actual.GetEntryArgs(i), expected.GetEntryArgs(i))
         << "Mismatch in entry args at index " << i << " ("
-        << actual.entry_names[i] << ")";
+        << actual.GetEntryName(i) << ")";
   }
 }
 
@@ -6894,16 +7198,125 @@ TEST_F(DataProviderTest, OverlappingBatchPreservesFormattedHloModuleArg) {
 
   data_provider_.BeginIncrementalLoad(timeline_);
   data_provider_.AppendTraceEventsIncremental(std::move(batch1), timeline_);
-  ASSERT_EQ(timeline_.timeline_data().entry_names.size(), 1);
+  ASSERT_EQ(timeline_.timeline_data().total_events(), 1u);
   EXPECT_EQ(timeline_.timeline_data().GetEntryArgs(0).at("hlo_module"),
             "jit_train(42)");
 
   data_provider_.AppendTraceEventsIncremental(std::move(batch2), timeline_);
   data_provider_.FinishIncrementalLoad();
 
-  ASSERT_EQ(timeline_.timeline_data().entry_names.size(), 2);
+  ASSERT_EQ(timeline_.timeline_data().total_events(), 2u);
   EXPECT_EQ(timeline_.timeline_data().GetEntryArgs(0).at("hlo_module"),
             "jit_train(42)");
+}
+
+TEST_F(DataProviderTest,
+       SourceCodeTrackRefreshesHloOpAndModuleAcrossIncrementalBatches) {
+  TraceEvent explicit_source_span =
+      MakeSpan(Phase::kComplete, /*event_id=*/101, /*pid=*/1, /*tid=*/3,
+               "custom_kernel.py:12", /*ts=*/35.0, /*dur=*/5.0);
+  explicit_source_span.args = {{"hlo_module", "explicit_mod"},
+                               {"hlo_op", "explicit_op"}};
+
+  // Batch 1 caches `Source code` entries before `XLA Modules` or `XLA Ops`
+  // metadata and spans arrive.
+  ParsedTraceEvents batch1;
+  batch1.flame_events = {
+      CreateProcessEvent(1, "host:0 /device:TPU:0"),
+      CreateSortIndexMetadataEvent(kProcessSortIndex, 1, 0, "1"),
+      CreateThreadEvent(1, 3, "Source code"),
+      CreateSortIndexMetadataEvent(kThreadSortIndex, 1, 3, "3"),
+      MakeSpan(Phase::kComplete, /*event_id=*/100, /*pid=*/1, /*tid=*/3,
+               "train_step.py:42", /*ts=*/25.0, /*dur=*/10.0),
+      explicit_source_span,
+  };
+
+  // Batch 2 delivers `XLA Modules` and `XLA Ops` for the already-cached
+  // `Source code` timestamp window.
+  ParsedTraceEvents batch2;
+  batch2.flame_events = {
+      CreateThreadEvent(1, 1, "XLA Modules"),
+      CreateSortIndexMetadataEvent(kThreadSortIndex, 1, 1, "1"),
+      MakeSpan(Phase::kComplete, /*event_id=*/200, /*pid=*/1, /*tid=*/1,
+               "jit_train(1)", /*ts=*/10.0, /*dur=*/190.0),
+      CreateThreadEvent(1, 2, "XLA Ops"),
+      CreateSortIndexMetadataEvent(kThreadSortIndex, 1, 2, "2"),
+      MakeSpan(Phase::kComplete, /*event_id=*/300, /*pid=*/1, /*tid=*/2,
+               "fusion.1", /*ts=*/20.0, /*dur=*/30.0),
+  };
+
+  // Batch 3 appends both a new `XLA Ops` span and a new `Source code` span in
+  // one incremental call, exercising Pass 1b ordering (`XLA Ops` updated before
+  // `Source code`).
+  ParsedTraceEvents batch3;
+  batch3.flame_events = {
+      MakeSpan(Phase::kComplete, /*event_id=*/102, /*pid=*/1, /*tid=*/3,
+               "train_step.py:88", /*ts=*/125.0, /*dur=*/10.0),
+      MakeSpan(Phase::kComplete, /*event_id=*/301, /*pid=*/1, /*tid=*/2,
+               "fusion.2", /*ts=*/120.0, /*dur=*/40.0),
+  };
+
+  ParsedTraceEvents combined;
+  for (const ParsedTraceEvents* b : {&batch1, &batch2, &batch3}) {
+    combined.flame_events.insert(combined.flame_events.end(),
+                                 b->flame_events.begin(),
+                                 b->flame_events.end());
+  }
+
+  Timeline single_timeline(palette_);
+  DataProvider single_provider;
+  single_provider.ProcessTraceEvents(combined, single_timeline);
+
+  data_provider_.BeginIncrementalLoad(timeline_);
+  data_provider_.AppendTraceEventsIncremental(std::move(batch1), timeline_);
+  data_provider_.AppendTraceEventsIncremental(std::move(batch2), timeline_);
+
+  const FlameChartTimelineData& mid_data = timeline_.timeline_data();
+  int batch1_inferred_idx = -1;
+  int batch1_explicit_idx = -1;
+  for (size_t i = 0; i < timeline_.GetEntryCount(); ++i) {
+    const absl::string_view name = timeline_.GetEventName(static_cast<int>(i));
+    if (name == "train_step.py:42") {
+      batch1_inferred_idx = static_cast<int>(i);
+    } else if (name == "custom_kernel.py:12") {
+      batch1_explicit_idx = static_cast<int>(i);
+    }
+  }
+  ASSERT_GE(batch1_inferred_idx, 0);
+  ASSERT_GE(batch1_explicit_idx, 0);
+  const absl::string_view refreshed_mod =
+      mid_data.GetEntryHloModule(static_cast<size_t>(batch1_inferred_idx));
+  const absl::string_view refreshed_op =
+      mid_data.GetEntryHloOp(static_cast<size_t>(batch1_inferred_idx));
+  EXPECT_EQ(refreshed_mod, "jit_train(1)");
+  EXPECT_EQ(refreshed_op, "fusion.1");
+
+  const absl::string_view explicit_mod =
+      mid_data.GetEntryHloModule(static_cast<size_t>(batch1_explicit_idx));
+  const absl::string_view explicit_op =
+      mid_data.GetEntryHloOp(static_cast<size_t>(batch1_explicit_idx));
+  EXPECT_EQ(explicit_mod, "explicit_mod");
+  EXPECT_EQ(explicit_op, "explicit_op");
+
+  data_provider_.AppendTraceEventsIncremental(std::move(batch3), timeline_);
+  data_provider_.FinishIncrementalLoad();
+
+  const FlameChartTimelineData& final_data = timeline_.timeline_data();
+  int batch3_source_idx = -1;
+  for (size_t i = 0; i < timeline_.GetEntryCount(); ++i) {
+    if (timeline_.GetEventName(static_cast<int>(i)) == "train_step.py:88") {
+      batch3_source_idx = static_cast<int>(i);
+      break;
+    }
+  }
+  ASSERT_GE(batch3_source_idx, 0);
+  const absl::string_view pass1b_mod =
+      final_data.GetEntryHloModule(static_cast<size_t>(batch3_source_idx));
+  const absl::string_view pass1b_op =
+      final_data.GetEntryHloOp(static_cast<size_t>(batch3_source_idx));
+  EXPECT_EQ(pass1b_mod, "jit_train(1)");
+  EXPECT_EQ(pass1b_op, "fusion.2");
+  ExpectTimelineDataMatches(final_data, single_timeline.timeline_data());
 }
 
 TEST_F(DataProviderTest,
@@ -6972,12 +7385,12 @@ TEST_F(DataProviderTest,
   data_provider_.AppendTraceEventsIncremental(std::move(chunk1), timeline_);
   // After chunk 1: 4 entries total (jit_train(1), while.747, region.15431,
   // fusion.1).
-  EXPECT_THAT(timeline_.timeline_data().entry_names, SizeIs(4));
+  EXPECT_EQ(timeline_.timeline_data().total_events(), 4u);
 
   data_provider_.AppendTraceEventsIncremental(std::move(chunk2), timeline_);
   // After chunk 2: open spans extended in-place, only fusion.2 added -> 5
   // entries.
-  EXPECT_THAT(timeline_.timeline_data().entry_names, SizeIs(5));
+  EXPECT_EQ(timeline_.timeline_data().total_events(), 5u);
 
   data_provider_.AppendTraceEventsIncremental(std::move(chunk3), timeline_);
   data_provider_.FinishIncrementalLoad();
@@ -7024,11 +7437,12 @@ const FlameChartTimelineData& IngestSingleIncrementalBatch(
 // Returns the index of the first entry named `name` in `data`, if present.
 std::optional<size_t> FindEntryIndexByName(const FlameChartTimelineData& data,
                                            absl::string_view name) {
-  const auto it = absl::c_find(data.entry_names, name);
-  if (it == data.entry_names.end()) {
-    return std::nullopt;
+  for (size_t i = 0; i < data.total_events(); ++i) {
+    if (data.GetEntryName(i) == name) {
+      return i;
+    }
   }
-  return static_cast<size_t>(it - data.entry_names.begin());
+  return std::nullopt;
 }
 
 TEST_F(
@@ -7159,21 +7573,21 @@ TEST_F(DataProviderTest,
   data_provider_.FinishIncrementalLoad();
 
   const FlameChartTimelineData& data = timeline_.timeline_data();
-  ASSERT_EQ(data.entry_names.size(), 4u);
-  EXPECT_EQ(data.entry_names[0], "parent");
-  EXPECT_EQ(data.entry_levels[0], 0);
-  EXPECT_DOUBLE_EQ(data.entry_total_times[0], 200.0);
-  EXPECT_DOUBLE_EQ(data.entry_self_times[0], 140.0);
-  EXPECT_EQ(data.entry_names[1], "child_open");
-  EXPECT_EQ(data.entry_levels[1], 1);
-  EXPECT_DOUBLE_EQ(data.entry_total_times[1], 60.0);
-  EXPECT_DOUBLE_EQ(data.entry_self_times[1], 45.0);
-  EXPECT_EQ(data.entry_names[2], "boundary_nested");
-  EXPECT_EQ(data.entry_levels[2], 2);
-  EXPECT_DOUBLE_EQ(data.entry_self_times[2], 5.0);
-  EXPECT_EQ(data.entry_names[3], "nested_leaf");
-  EXPECT_EQ(data.entry_levels[3], 2);
-  EXPECT_DOUBLE_EQ(data.entry_self_times[3], 10.0);
+  ASSERT_EQ(data.total_events(), 4u);
+  EXPECT_EQ(data.GetEntryName(0), "parent");
+  EXPECT_EQ(data.EntryLevel(0), 0);
+  EXPECT_DOUBLE_EQ(data.EntryTotalUs(0), 200.0);
+  EXPECT_DOUBLE_EQ(data.GetEntrySelfTime(0), 140.0);
+  EXPECT_EQ(data.GetEntryName(1), "child_open");
+  EXPECT_EQ(data.EntryLevel(1), 1);
+  EXPECT_DOUBLE_EQ(data.EntryTotalUs(1), 60.0);
+  EXPECT_DOUBLE_EQ(data.GetEntrySelfTime(1), 45.0);
+  EXPECT_EQ(data.GetEntryName(2), "boundary_nested");
+  EXPECT_EQ(data.EntryLevel(2), 2);
+  EXPECT_DOUBLE_EQ(data.GetEntrySelfTime(2), 5.0);
+  EXPECT_EQ(data.GetEntryName(3), "nested_leaf");
+  EXPECT_EQ(data.EntryLevel(3), 2);
+  EXPECT_DOUBLE_EQ(data.GetEntrySelfTime(3), 10.0);
 
   ExpectTimelineDataMatches(timeline_.timeline_data(),
                             single_timeline.timeline_data());
@@ -7226,16 +7640,16 @@ TEST_F(DataProviderTest,
   data_provider_.FinishIncrementalLoad();
 
   const FlameChartTimelineData& data = timeline_.timeline_data();
-  ASSERT_EQ(data.entry_names.size(), 3u);
-  EXPECT_EQ(data.entry_names[0], "parent");
-  EXPECT_EQ(data.entry_levels[0], 0);
-  EXPECT_DOUBLE_EQ(data.entry_self_times[0], 40.0);
-  EXPECT_EQ(data.entry_names[1], "child_open");
-  EXPECT_EQ(data.entry_levels[1], 1);
-  EXPECT_DOUBLE_EQ(data.entry_self_times[1], 45.0);
-  EXPECT_EQ(data.entry_names[2], "nested_leaf");
-  EXPECT_EQ(data.entry_levels[2], 2);
-  EXPECT_DOUBLE_EQ(data.entry_self_times[2], 15.0);
+  ASSERT_EQ(data.total_events(), 3u);
+  EXPECT_EQ(data.GetEntryName(0), "parent");
+  EXPECT_EQ(data.EntryLevel(0), 0);
+  EXPECT_DOUBLE_EQ(data.GetEntrySelfTime(0), 40.0);
+  EXPECT_EQ(data.GetEntryName(1), "child_open");
+  EXPECT_EQ(data.EntryLevel(1), 1);
+  EXPECT_DOUBLE_EQ(data.GetEntrySelfTime(1), 45.0);
+  EXPECT_EQ(data.GetEntryName(2), "nested_leaf");
+  EXPECT_EQ(data.EntryLevel(2), 2);
+  EXPECT_DOUBLE_EQ(data.GetEntrySelfTime(2), 15.0);
 
   ExpectTimelineDataMatches(timeline_.timeline_data(),
                             single_timeline.timeline_data());
@@ -7322,22 +7736,26 @@ TEST_F(
   data_provider_.FinishIncrementalLoad();
 
   const FlameChartTimelineData& data = timeline_.timeline_data();
-  ASSERT_EQ(data.entry_names.size(), 7u);
-  EXPECT_EQ(data.entry_names[0], "parent");
-  EXPECT_EQ(data.entry_levels[0], 0);
-  EXPECT_DOUBLE_EQ(data.entry_self_times[0], 200.0);
-  EXPECT_EQ(data.entry_names[1], "child_open");
-  EXPECT_EQ(data.entry_levels[1], 1);
-  EXPECT_EQ(data.entry_names[2], "sibling_in_parent");
-  EXPECT_EQ(data.entry_levels[2], 1);
-  EXPECT_EQ(data.entry_names[3], "later_root_chunk2");
-  EXPECT_EQ(data.entry_levels[3], 0);
-  EXPECT_EQ(data.entry_names[4], "zero_parent");
-  EXPECT_EQ(data.entry_levels[4], 0);
-  EXPECT_EQ(data.entry_names[5], "zero_child_open");
-  EXPECT_EQ(data.entry_levels[5], 1);
-  EXPECT_EQ(data.entry_names[6], "later_root_chunk3");
-  EXPECT_EQ(data.entry_levels[6], 0);
+  ASSERT_EQ(data.total_events(), 7u);
+  absl::flat_hash_map<std::string, size_t> index_by_name;
+  for (size_t i = 0; i < data.total_events(); ++i) {
+    index_by_name.emplace(std::string(data.GetEntryName(i)), i);
+  }
+  ASSERT_TRUE(index_by_name.contains("parent"));
+  EXPECT_EQ(data.EntryLevel(index_by_name["parent"]), 0);
+  EXPECT_DOUBLE_EQ(data.GetEntrySelfTime(index_by_name["parent"]), 200.0);
+  ASSERT_TRUE(index_by_name.contains("child_open"));
+  EXPECT_EQ(data.EntryLevel(index_by_name["child_open"]), 1);
+  ASSERT_TRUE(index_by_name.contains("sibling_in_parent"));
+  EXPECT_EQ(data.EntryLevel(index_by_name["sibling_in_parent"]), 1);
+  ASSERT_TRUE(index_by_name.contains("later_root_chunk2"));
+  EXPECT_EQ(data.EntryLevel(index_by_name["later_root_chunk2"]), 0);
+  ASSERT_TRUE(index_by_name.contains("zero_parent"));
+  EXPECT_EQ(data.EntryLevel(index_by_name["zero_parent"]), 0);
+  ASSERT_TRUE(index_by_name.contains("zero_child_open"));
+  EXPECT_EQ(data.EntryLevel(index_by_name["zero_child_open"]), 1);
+  ASSERT_TRUE(index_by_name.contains("later_root_chunk3"));
+  EXPECT_EQ(data.EntryLevel(index_by_name["later_root_chunk3"]), 0);
 }
 
 TEST_F(
@@ -7356,7 +7774,7 @@ TEST_F(
   data_provider_.AppendTraceEventsIncremental(std::move(batch), timeline_,
                                               TimelineFlushMode::kAutoFlush);
   EXPECT_FALSE(data_provider_.was_compacted());
-  EXPECT_THAT(timeline_.timeline_data().entry_names, SizeIs(70001));
+  EXPECT_EQ(timeline_.timeline_data().total_events(), 70001u);
   data_provider_.FinishIncrementalLoad();
 }
 
@@ -7475,12 +7893,12 @@ TEST_F(DataProviderTest,
 
   data_provider_.BeginIncrementalLoad(timeline_);
   data_provider_.AppendTraceEventsIncremental(std::move(batch1), timeline_);
-  EXPECT_THAT(timeline_.timeline_data().entry_names, SizeIs(9));
+  EXPECT_EQ(timeline_.timeline_data().total_events(), 9u);
 
   data_provider_.AppendTraceEventsIncremental(std::move(batch2), timeline_);
   // Existing 6 open rects stretch in place; only layer_1, While, and fusion.2
   // are newly added -> 12 entries.
-  EXPECT_THAT(timeline_.timeline_data().entry_names, SizeIs(12));
+  EXPECT_EQ(timeline_.timeline_data().total_events(), 12u);
 
   data_provider_.AppendTraceEventsIncremental(std::move(batch3), timeline_);
   data_provider_.FinishIncrementalLoad();
@@ -7522,7 +7940,7 @@ TEST_F(DataProviderTest,
 
   EXPECT_TRUE(data_provider_.was_compacted());
   EXPECT_FALSE(data_provider_.last_load_was_refetch());
-  EXPECT_THAT(data.entry_names.size(),
+  EXPECT_THAT(data.total_events(),
               AllOf(Gt(100000u), Lt(static_cast<size_t>(kNumLeafEvents + 1))));
 
   const std::optional<size_t> open_idx =
@@ -7563,8 +7981,8 @@ TEST_F(DataProviderTest,
       IngestSingleIncrementalBatch(data_provider_, timeline_, std::move(batch));
 
   EXPECT_TRUE(data_provider_.was_compacted());
-  EXPECT_THAT(data.entry_names.size(), AllOf(Gt(300000u), Lt(600000u)));
-  EXPECT_EQ(absl::c_count(data.entry_names, "small_track_op"),
+  EXPECT_THAT(data.total_events(), AllOf(Gt(300000u), Lt(600000u)));
+  EXPECT_EQ(absl::c_count(GetEntryNames(data), "small_track_op"),
             kSmallTrackEvents);
 }
 
@@ -7588,7 +8006,7 @@ TEST_F(DataProviderTest,
   const FlameChartTimelineData& many_tracks_data = IngestSingleIncrementalBatch(
       data_provider_, timeline_, std::move(many_tracks_batch));
   EXPECT_TRUE(data_provider_.was_compacted());
-  EXPECT_LT(many_tracks_data.entry_names.size(), 400000u);
+  EXPECT_LT(many_tracks_data.total_events(), 400000u);
 
   data_provider_.Reset();
   timeline_.ResetForNewDataset();
@@ -7619,7 +8037,7 @@ TEST_F(DataProviderTest,
   const FlameChartTimelineData& multi_row_data = IngestSingleIncrementalBatch(
       data_provider_, timeline_, std::move(multi_row_batch));
   EXPECT_TRUE(data_provider_.was_compacted());
-  EXPECT_LT(multi_row_data.entry_names.size(), 400000u);
+  EXPECT_LT(multi_row_data.total_events(), 400000u);
 }
 
 TEST_F(DataProviderTest,
@@ -7658,8 +8076,8 @@ TEST_F(DataProviderTest,
 
   const FlameChartTimelineData& data = timeline_.timeline_data();
   size_t fusion_count = 0;
-  for (size_t i = 0; i < data.entry_names.size(); ++i) {
-    if (data.entry_names[i] == "fusion_op") {
+  for (size_t i = 0; i < data.total_events(); ++i) {
+    if (data.GetEntryName(i) == "fusion_op") {
       ++fusion_count;
       EXPECT_NE(data.GetEntryArgs(i).at("hlo_module"), "default");
     }
@@ -7680,7 +8098,7 @@ TEST_F(DataProviderTest,
   const FlameChartTimelineData& gap_data = IngestSingleIncrementalBatch(
       data_provider_, timeline_, std::move(gap_batch));
   EXPECT_TRUE(data_provider_.was_compacted());
-  EXPECT_GT(gap_data.entry_names.size(), 100000u);
+  EXPECT_GT(gap_data.total_events(), 100000u);
 
   data_provider_.Reset();
   timeline_.ResetForNewDataset();
@@ -7693,7 +8111,7 @@ TEST_F(DataProviderTest,
   const FlameChartTimelineData& burst_data = IngestSingleIncrementalBatch(
       data_provider_, timeline_, std::move(burst_batch));
   EXPECT_TRUE(data_provider_.was_compacted());
-  EXPECT_GT(burst_data.entry_names.size(), 100000u);
+  EXPECT_GT(burst_data.total_events(), 100000u);
 }
 
 TEST_F(DataProviderTest,
@@ -7757,7 +8175,8 @@ TEST_F(DataProviderTest,
   data_provider_.FinishIncrementalLoad();
 
   EXPECT_FALSE(data_provider_.was_compacted());
-  EXPECT_THAT(timeline_.timeline_data().entry_names, SizeIs(kNumEvents));
+  EXPECT_EQ(timeline_.timeline_data().total_events(),
+            static_cast<size_t>(kNumEvents));
 
   // Re-enable incremental fetch and perform a zoomed refetch with distinct
   // span names to verify `last_load_was_refetch()` and dictionary compaction.
@@ -7781,7 +8200,7 @@ TEST_F(DataProviderTest,
 
   EXPECT_TRUE(data_provider_.was_compacted());
   EXPECT_TRUE(data_provider_.last_load_was_refetch());
-  EXPECT_THAT(timeline_.timeline_data().entry_names.size(),
+  EXPECT_THAT(timeline_.timeline_data().total_events(),
               AllOf(Gt(100000u), Lt(static_cast<size_t>(kRefetchEvents))));
 }
 
@@ -7808,7 +8227,7 @@ TEST_F(DataProviderTest,
   data_provider_.BeginIncrementalLoad(timeline_);
   data_provider_.AppendTraceEventsIncremental(std::move(batch1), timeline_,
                                               TimelineFlushMode::kAutoFlush);
-  ASSERT_THAT(timeline_.timeline_data().entry_names, SizeIs(5));
+  ASSERT_EQ(timeline_.timeline_data().total_events(), 5u);
 
   timeline_.RevealEvent(0);
   timeline_.SetSearchQuery(kSearchMatchName);
@@ -7827,7 +8246,7 @@ TEST_F(DataProviderTest,
   data_provider_.FinishIncrementalLoad();
 
   EXPECT_TRUE(data_provider_.was_compacted());
-  EXPECT_THAT(timeline_.timeline_data().entry_names,
+  EXPECT_THAT(GetEntryNames(timeline_.timeline_data()),
               AllOf(Contains(kSelectedName), Contains(kSearchMatchName),
                     Contains(kPendingNavName), Not(Contains(kUnpinnedName))));
 }
@@ -8392,10 +8811,7 @@ TEST_F(DataProviderTest,
        .name = "Active Counter",
        .timestamps = {100.0, 150.0},
        .values = {10.0, 20.0}},
-      {.pid = 1,
-       .name = "Empty Counter",
-       .timestamps = {},
-       .values = {}},
+      {.pid = 1, .name = "Empty Counter", .timestamps = {}, .values = {}},
   };
 
   data_provider_.ProcessTraceEvents({events, counter_events}, timeline_);
@@ -8821,10 +9237,10 @@ TEST_F(DataProviderTest,
   data_provider_.FinishIncrementalLoad();
 
   const FlameChartTimelineData& data = timeline_.timeline_data();
-  ASSERT_EQ(data.entry_names.size(), 7u);
+  ASSERT_EQ(data.total_events(), 7u);
 
-  for (size_t i = 0; i < data.entry_names.size(); ++i) {
-    for (size_t j = i + 1; j < data.entry_names.size(); ++j) {
+  for (size_t i = 0; i < data.total_events(); ++i) {
+    for (size_t j = i + 1; j < data.total_events(); ++j) {
       if (data.entry_levels[i] != data.entry_levels[j]) continue;
       const Microseconds start_i = data.entry_start_times[i];
       const Microseconds end_i = start_i + data.entry_total_times[i];
@@ -8832,28 +9248,28 @@ TEST_F(DataProviderTest,
       const Microseconds end_j = start_j + data.entry_total_times[j];
       EXPECT_TRUE(end_i <= start_j || end_j <= start_i)
           << "Overlap on level " << data.entry_levels[i] << " between '"
-          << data.entry_names[i] << "' [" << start_i << ", " << end_i
-          << "] and '" << data.entry_names[j] << "' [" << start_j << ", "
+          << data.GetEntryName(i) << "' [" << start_i << ", " << end_i
+          << "] and '" << data.GetEntryName(j) << "' [" << start_j << ", "
           << end_j << "]";
     }
   }
 
-  const auto it_open0 = absl::c_find(data.entry_names, "open_iter0");
-  ASSERT_NE(it_open0, data.entry_names.end());
-  const size_t open0_idx =
-      static_cast<size_t>(it_open0 - data.entry_names.begin());
+  const std::optional<size_t> open0_idx_opt =
+      FindEntryIndexByName(data, "open_iter0");
+  ASSERT_TRUE(open0_idx_opt.has_value());
+  const size_t open0_idx = *open0_idx_opt;
   EXPECT_DOUBLE_EQ(data.entry_total_times[open0_idx], 90.0);
 
-  const auto it_outer = absl::c_find(data.entry_names, "closed_outer");
-  ASSERT_NE(it_outer, data.entry_names.end());
-  const size_t outer_idx =
-      static_cast<size_t>(it_outer - data.entry_names.begin());
+  const std::optional<size_t> outer_idx_opt =
+      FindEntryIndexByName(data, "closed_outer");
+  ASSERT_TRUE(outer_idx_opt.has_value());
+  const size_t outer_idx = *outer_idx_opt;
   EXPECT_DOUBLE_EQ(data.entry_self_times[outer_idx], 5.0);
 
-  const auto it_closed = absl::c_find(data.entry_names, "closed_container");
-  ASSERT_NE(it_closed, data.entry_names.end());
-  const size_t closed_idx =
-      static_cast<size_t>(it_closed - data.entry_names.begin());
+  const std::optional<size_t> closed_idx_opt =
+      FindEntryIndexByName(data, "closed_container");
+  ASSERT_TRUE(closed_idx_opt.has_value());
+  const size_t closed_idx = *closed_idx_opt;
   EXPECT_DOUBLE_EQ(data.entry_self_times[closed_idx], 40.0);
 }
 
@@ -8872,7 +9288,7 @@ TEST_F(DataProviderTest,
 
   data_provider_.ProcessTraceEvents(parsed, timeline_);
   const FlameChartTimelineData& data = timeline_.timeline_data();
-  ASSERT_EQ(data.entry_names.size(), 3u);
+  ASSERT_EQ(data.total_events(), 3u);
   EXPECT_EQ(data.entry_levels[0], 0);
   EXPECT_EQ(data.entry_levels[1], 1);
   EXPECT_EQ(data.entry_levels[2], 2);
@@ -9015,8 +9431,8 @@ TEST_F(DataProviderTest,
   size_t exempt_pid_events = 0;
   size_t small_host_events = 0;
 
-  for (size_t i = 0; i < data.entry_levels.size(); ++i) {
-    const int lvl = data.entry_levels[i];
+  for (size_t i = 0; i < data.total_events(); ++i) {
+    const int lvl = data.EntryLevel(i);
     if (lvl == xla_modules_group->start_level) {
       ++xla_modules_events;
     } else if (const auto it = level_to_device_row.find(lvl);
@@ -9024,12 +9440,11 @@ TEST_F(DataProviderTest,
       const int row = it->second;
       ++device_row_counts[row];
       const int decile = std::clamp(
-          static_cast<int>((data.entry_start_times[i] / kFullEnd) * 10.0), 0,
-          9);
+          static_cast<int>((data.EntryStartUs(i) / kFullEnd) * 10.0), 0, 9);
       ++device_row_deciles[row][decile];
-    } else if (data.entry_names[i] == "exempt_pid_ev") {
+    } else if (timeline_.GetEventName(static_cast<int>(i)) == "exempt_pid_ev") {
       ++exempt_pid_events;
-    } else if (data.entry_names[i] == "small_ev") {
+    } else if (timeline_.GetEventName(static_cast<int>(i)) == "small_ev") {
       ++small_host_events;
     }
   }
@@ -9103,8 +9518,8 @@ TEST_F(DataProviderTest, CompactionCoalescesLeafBurstsWithoutBridgingIdleGaps) {
   data_provider_.FinishIncrementalLoad();
 
   const FlameChartTimelineData& data = timeline_.timeline_data();
-  ASSERT_GT(data.entry_start_times.size(), 100000u);
-  ASSERT_LE(data.entry_start_times.size(), 131072u);
+  ASSERT_GT(data.total_events(), 100000u);
+  ASSERT_LE(data.total_events(), 131072u);
 
   Microseconds burst1_covered = 0.0;
   Microseconds burst2_covered = 0.0;
@@ -9112,16 +9527,16 @@ TEST_F(DataProviderTest, CompactionCoalescesLeafBurstsWithoutBridgingIdleGaps) {
   size_t level0_parents = 0;
   size_t relocated_peak_spans = 0;
   size_t cleared_relocated_peak_spans = 0;
-  for (size_t i = 0; i < data.entry_start_times.size(); ++i) {
-    const Microseconds start = data.entry_start_times[i];
-    const Microseconds dur = data.entry_total_times[i];
+  for (size_t i = 0; i < data.total_events(); ++i) {
+    const Microseconds start = data.EntryStartUs(i);
+    const Microseconds dur = data.EntryTotalUs(i);
     const Microseconds end = start + dur;
-    if (data.entry_levels[i] == 0) {
+    if (data.EntryLevel(i) == 0) {
       ++level0_parents;
       continue;
     }
-    ASSERT_EQ(data.entry_levels[i], 1);
-    EXPECT_DOUBLE_EQ(data.entry_self_times[i], dur);
+    ASSERT_EQ(data.EntryLevel(i), 1);
+    EXPECT_DOUBLE_EQ(data.GetEntrySelfTime(i), dur);
     // Compacted envelopes clamp `burst_end` to the next sub-bucket's start
     // time (and `bounds.max_ts`), while raw uncompacted tail events (`dur ==
     // kBurst2Stride`) preserve their input timestamps within picosecond
@@ -9142,7 +9557,7 @@ TEST_F(DataProviderTest, CompactionCoalescesLeafBurstsWithoutBridgingIdleGaps) {
           << "Span [" << start << ", " << end
           << "] crossed ancestor boundary at " << kBurst1Mid;
       burst1_covered += dur;
-      if (data.entry_names[i] == "peak_leaf") {
+      if (timeline_.GetEventName(static_cast<int>(i)) == "peak_leaf") {
         ASSERT_GE(data.entry_event_ids[i], kPeakEventIdBase);
         const EventId orig_peak_i = data.entry_event_ids[i] - kPeakEventIdBase;
         const int first_idx = static_cast<int>(start / 2.0 + 0.5);
@@ -9183,19 +9598,20 @@ struct KeptSpan {
 };
 
 absl::flat_hash_map<std::string, KeptSpan> CollectNonFillerKeptSpans(
-    const FlameChartTimelineData& data) {
+    const Timeline& timeline) {
+  const FlameChartTimelineData& data = timeline.timeline_data();
   absl::flat_hash_map<std::string, KeptSpan> kept_by_name;
-  for (size_t i = 0; i < data.entry_start_times.size(); ++i) {
-    const absl::string_view name = data.entry_names[i];
+  for (size_t i = 0; i < data.total_events(); ++i) {
+    const absl::string_view name = timeline.GetEventName(static_cast<int>(i));
     if (absl::StartsWith(name, "sparse_") || absl::StartsWith(name, "dense_") ||
         absl::StartsWith(name, "tail_")) {
       continue;
     }
     kept_by_name.emplace(name, KeptSpan{
-                                   .start = data.entry_start_times[i],
-                                   .total_time = data.entry_total_times[i],
-                                   .self_time = data.entry_self_times[i],
-                                   .level = data.entry_levels[i],
+                                   .start = data.EntryStartUs(i),
+                                   .total_time = data.EntryTotalUs(i),
+                                   .self_time = data.GetEntrySelfTime(i),
+                                   .level = data.EntryLevel(i),
                                });
   }
   return kept_by_name;
@@ -9335,13 +9751,13 @@ TEST_F(DataProviderTest,
   data_provider_.FinishIncrementalLoad();
 
   const FlameChartTimelineData& data = timeline_.timeline_data();
-  ASSERT_GT(data.entry_start_times.size(), 100000u);
+  ASSERT_GT(data.total_events(), 100000u);
   // Level 1 has 4 spans (`<= min_level_threshold`), so total kept is bounded by
   // `kDefaultTargetTrackEvents + 4`.
-  ASSERT_LE(data.entry_start_times.size(), 131076u);
+  ASSERT_LE(data.total_events(), 131076u);
 
   const absl::flat_hash_map<std::string, KeptSpan> kept_by_name =
-      CollectNonFillerKeptSpans(data);
+      CollectNonFillerKeptSpans(timeline_);
 
   // Bucket 0: Non-leaf `best_idx` coalesces adjacent positive-duration spans
   // `[0.0, 70.0]` and deducts `b0_child` (`15.0`) from `self_time`.
@@ -9546,11 +9962,11 @@ TEST_F(DataProviderTest,
   data_provider_.FinishIncrementalLoad();
 
   const FlameChartTimelineData& data = timeline_.timeline_data();
-  ASSERT_GT(data.entry_start_times.size(), 100000u);
-  ASSERT_LE(data.entry_start_times.size(), 131072u);
+  ASSERT_GT(data.total_events(), 100000u);
+  ASSERT_LE(data.total_events(), 131072u);
 
   const absl::flat_hash_map<std::string, KeptSpan> kept_by_name =
-      CollectNonFillerKeptSpans(data);
+      CollectNonFillerKeptSpans(timeline_);
 
   // Bucket A assertions:
   ASSERT_TRUE(kept_by_name.contains("ulp_kept_parent"));
@@ -9618,10 +10034,10 @@ TEST_F(DataProviderTest,
 double LevelOccupancy(const FlameChartTimelineData& data, const Group& group,
                       int rel_level, Microseconds range_us) {
   std::vector<std::pair<Microseconds, Microseconds>> spans;
-  for (size_t i = 0; i < data.entry_levels.size(); ++i) {
-    if (data.entry_levels[i] != group.start_level + rel_level) continue;
-    spans.emplace_back(data.entry_start_times[i],
-                       data.entry_start_times[i] + data.entry_total_times[i]);
+  for (size_t i = 0; i < data.total_events(); ++i) {
+    if (data.EntryLevel(i) != group.start_level + rel_level) continue;
+    const Microseconds start = data.EntryStartUs(i);
+    spans.emplace_back(start, start + data.EntryTotalUs(i));
   }
   absl::c_sort(spans);
   Microseconds covered = 0.0;
@@ -9691,8 +10107,7 @@ TEST_F(DataProviderTest,
       EXPECT_NEAR(mid_occupancy[track][0], 0.8 * kDeviceSteps / kSteps, 1e-6)
           << track;
     }
-    EXPECT_EQ(data.entry_start_times.size(),
-              kDeviceTracks.size() * kDeviceSteps * 4);
+    EXPECT_EQ(data.total_events(), kDeviceTracks.size() * kDeviceSteps * 4);
   }
 
   // Deferred host processes drain at the end of the stream (150 processes ->
@@ -9724,7 +10139,7 @@ TEST_F(DataProviderTest,
 
   EXPECT_TRUE(data_provider_.was_compacted());
   const FlameChartTimelineData& data = timeline_.timeline_data();
-  EXPECT_LT(data.entry_start_times.size(), 600000u);
+  EXPECT_LT(data.total_events(), 600000u);
   for (const std::string& track : kDeviceTracks) {
     const Group* group = FindGroupByName(data.groups, track);
     ASSERT_NE(group, nullptr) << track;
@@ -9738,29 +10153,30 @@ TEST_F(DataProviderTest,
     std::vector<std::pair<Microseconds, Microseconds>> level0_spans;
     size_t level0_count = 0;
     bool has_level0_parent = false;
-    for (size_t i = 0; i < data.entry_levels.size(); ++i) {
-      const int rel_level = data.entry_levels[i] - group->start_level;
+    for (size_t i = 0; i < data.total_events(); ++i) {
+      const int rel_level =
+          static_cast<int>(data.EntryLevel(i)) - group->start_level;
       if (rel_level < 0 || rel_level >= group->level_count) continue;
-      const Microseconds start = data.entry_start_times[i];
-      const Microseconds end = start + data.entry_total_times[i];
+      const Microseconds start = data.EntryStartUs(i);
+      const Microseconds total = data.EntryTotalUs(i);
+      const Microseconds end = start + total;
       EXPECT_TRUE(end <= kIdleBeginUs || start >= kIdleEndUs)
           << track << " span [" << start << ", " << end
           << "] bridged the idle window";
       if (rel_level == 0) {
         ++level0_count;
         level0_spans.emplace_back(start, end);
-        has_level0_parent |=
-            data.entry_self_times[i] < data.entry_total_times[i];
+        has_level0_parent |= data.GetEntrySelfTime(i) < total;
       }
     }
     EXPECT_LT(level0_count, static_cast<size_t>(kDeviceSteps)) << track;
     EXPECT_TRUE(has_level0_parent) << track;
 
     absl::c_sort(level0_spans);
-    for (size_t i = 0; i < data.entry_levels.size(); ++i) {
-      if (data.entry_levels[i] != group->start_level + 1) continue;
-      const Microseconds start = data.entry_start_times[i];
-      const Microseconds end = start + data.entry_total_times[i];
+    for (size_t i = 0; i < data.total_events(); ++i) {
+      if (data.EntryLevel(i) != group->start_level + 1) continue;
+      const Microseconds start = data.EntryStartUs(i);
+      const Microseconds end = start + data.EntryTotalUs(i);
       auto it = absl::c_upper_bound(
           level0_spans,
           std::make_pair(start + kContainmentToleranceUs,
@@ -9770,212 +10186,6 @@ TEST_F(DataProviderTest,
           << track << " level-1 span [" << start << ", " << end
           << "] is outside every kept level-0 span";
     }
-  }
-}
-
-TEST_F(DataProviderTest,
-       LegacyEventsCharacterizeUngroupedZeroAndNegativeGroupIds) {
-  ParsedTraceEvents parsed_events;
-  parsed_events.flame_events = {
-      CreateMetadataEvent(std::string(kProcessName), 1, 0, "Process A"),
-      CreateMetadataEvent(std::string(kThreadName), 1, 101, "T1"),
-      {.ph = Phase::kComplete,
-       .pid = 1,
-       .tid = 101,
-       .name = "ungrouped_op",
-       .ts = 10.0,
-       .dur = 5.0,
-       .group_id = 0,
-       .has_group_id = false},
-      {.ph = Phase::kComplete,
-       .pid = 1,
-       .tid = 101,
-       .name = "zero_group_op",
-       .ts = 20.0,
-       .dur = 5.0,
-       .group_id = 0,
-       .has_group_id = true},
-      {.ph = Phase::kComplete,
-       .pid = 1,
-       .tid = 101,
-       .name = "negative_group_op",
-       .ts = 30.0,
-       .dur = 5.0,
-       .group_id = -42,
-       .has_group_id = true},
-  };
-
-  data_provider_.ProcessTraceEvents(parsed_events, timeline_);
-  const FlameChartTimelineData& data = timeline_.timeline_data();
-  ASSERT_EQ(data.entry_start_times.size(), 3u);
-
-  const absl::flat_hash_map<std::string, std::string> args0 =
-      data.GetEntryArgs(0);
-  EXPECT_FALSE(args0.contains("group_id"));
-
-  // Exercise incremental cached-track truncation and reconstruction of grouped
-  // events via RestoreAndTruncateCachedTrackFrom.
-  Timeline inc_timeline(palette_);
-  DataProvider inc_provider;
-  ParsedTraceEvents batch1;
-  batch1.flame_events = {
-      CreateMetadataEvent(std::string(kProcessName), 1, 0, "Process A"),
-      CreateMetadataEvent(std::string(kThreadName), 1, 101, "T1"),
-      {.ph = Phase::kComplete,
-       .pid = 1,
-       .tid = 101,
-       .name = "later_grouped",
-       .ts = 50.0,
-       .dur = 10.0,
-       .group_id = 77,
-       .has_group_id = true},
-  };
-  ParsedTraceEvents batch2;
-  batch2.flame_events = {
-      {.ph = Phase::kComplete,
-       .pid = 1,
-       .tid = 101,
-       .name = "earlier_grouped",
-       .ts = 20.0,
-       .dur = 10.0,
-       .group_id = 11,
-       .has_group_id = true},
-  };
-  inc_provider.BeginIncrementalLoad(inc_timeline);
-  inc_provider.AppendTraceEventsIncremental(std::move(batch1), inc_timeline);
-  inc_provider.AppendTraceEventsIncremental(std::move(batch2), inc_timeline);
-  inc_provider.FinishIncrementalLoad();
-  EXPECT_EQ(inc_timeline.timeline_data().sparse_entry_group_ids.Find(0), 11);
-  EXPECT_EQ(inc_timeline.timeline_data().sparse_entry_group_ids.Find(1), 77);
-
-  const absl::flat_hash_map<std::string, std::string> args1 =
-      data.GetEntryArgs(1);
-  ASSERT_TRUE(args1.contains("group_id"));
-  EXPECT_EQ(args1.at("group_id"), "0");
-
-  const absl::flat_hash_map<std::string, std::string> args2 =
-      data.GetEntryArgs(2);
-  ASSERT_TRUE(args2.contains("group_id"));
-  EXPECT_EQ(args2.at("group_id"), "-42");
-}
-
-TEST_F(DataProviderTest,
-       CompactionRemapsDeferredGroupIdRelocationsAcrossHighRunCount) {
-  constexpr int kNumEvents = 300000;
-  constexpr int kTrailingUngroupedCount = 24000;
-  constexpr int kGroupedLimit = kNumEvents - kTrailingUngroupedCount;
-  constexpr EventId kEventIdBase = 100;
-
-  auto expected_group_id = [](int orig_idx) -> std::optional<int64_t> {
-    if (orig_idx >= kGroupedLimit) {
-      return std::nullopt;
-    }
-    const int group = orig_idx / 4;
-    const int offset = orig_idx % 4;
-    if (group % 4 == 0) {
-      return offset == 2 ? std::optional<int64_t>(1000 + group) : std::nullopt;
-    }
-    if (group % 4 == 1) {
-      if (offset == 0) return 900000 + group;
-      if (offset == 2) return 2000 + group;
-      return std::nullopt;
-    }
-    if (group % 4 == 2) {
-      return offset == 0 ? std::optional<int64_t>(900000 + group)
-                         : std::nullopt;
-    }
-    // group % 4 == 3: constant run across the burst to exercise coalescing.
-    return 3000;
-  };
-
-  ParsedTraceEvents chunk;
-  chunk.flame_events.reserve(kNumEvents + 2);
-  chunk.flame_events.push_back(
-      CreateMetadataEvent(std::string(kProcessName), 1, 0, "Process A"));
-  chunk.flame_events.push_back(
-      CreateMetadataEvent(std::string(kThreadName), 1, 2, "T1"));
-  for (int i = 0; i < kNumEvents; ++i) {
-    const bool is_peak = (i % 4 == 2);
-    TraceEvent ev = MakeSpan(Phase::kComplete,
-                             kEventIdBase + static_cast<EventId>(i), 1, 2,
-                             is_peak ? "peak_op" : "base_op", i * 2.0,
-                             is_peak ? 1.5 : 1.0);
-    if (const std::optional<int64_t> gid = expected_group_id(i);
-        gid.has_value()) {
-      ev.group_id = *gid;
-      ev.has_group_id = true;
-    }
-    chunk.flame_events.push_back(std::move(ev));
-  }
-
-  data_provider_.BeginIncrementalLoad(timeline_);
-  data_provider_.MarkFinishingIncrementalLoad();
-  data_provider_.AppendTraceEventsIncremental(std::move(chunk), timeline_);
-  data_provider_.FinishIncrementalLoad();
-
-  const FlameChartTimelineData& data = timeline_.timeline_data();
-  ASSERT_LT(data.entry_start_times.size(), static_cast<size_t>(kNumEvents));
-  ASSERT_LE(data.entry_start_times.size(), 131072u);
-
-  size_t relocated_before_first_run = 0;
-  size_t relocated_into_gap = 0;
-  size_t relocated_overwrote_distinct = 0;
-  size_t relocated_cleared_stale = 0;
-  size_t relocated_same_group_id = 0;
-  size_t relocated_after_last_run = 0;
-
-  for (size_t i = 0; i < data.entry_start_times.size(); ++i) {
-    ASSERT_GE(data.entry_event_ids[i], kEventIdBase);
-    const int best_orig_idx =
-        static_cast<int>(data.entry_event_ids[i] - kEventIdBase);
-    const int kept_orig_idx =
-        static_cast<int>(data.entry_start_times[i] / 2.0 + 0.5);
-    const std::optional<int64_t> expected_gid =
-        expected_group_id(best_orig_idx);
-    ASSERT_EQ(data.sparse_entry_group_ids.Find(i), expected_gid)
-        << "Mismatch at compacted entry " << i << " (kept_orig="
-        << kept_orig_idx << ", best_orig=" << best_orig_idx << ")";
-
-    if (kept_orig_idx != best_orig_idx) {
-      const std::optional<int64_t> stale_gid = expected_group_id(kept_orig_idx);
-      if (kept_orig_idx < 2 && expected_gid.has_value()) {
-        ++relocated_before_first_run;
-      } else if (kept_orig_idx >= kGroupedLimit) {
-        ++relocated_after_last_run;
-      } else if (!stale_gid.has_value() && expected_gid.has_value()) {
-        ++relocated_into_gap;
-      } else if (stale_gid.has_value() && !expected_gid.has_value()) {
-        ++relocated_cleared_stale;
-      } else if (stale_gid.has_value() && expected_gid.has_value()) {
-        if (*stale_gid == *expected_gid) {
-          ++relocated_same_group_id;
-        } else {
-          ++relocated_overwrote_distinct;
-        }
-      }
-    }
-  }
-
-  EXPECT_GT(relocated_before_first_run, 0u);
-  EXPECT_GT(relocated_into_gap, 1000u);
-  EXPECT_GT(relocated_overwrote_distinct, 1000u);
-  EXPECT_GT(relocated_cleared_stale, 1000u);
-  EXPECT_GT(relocated_same_group_id, 1000u);
-  EXPECT_GT(relocated_after_last_run, 100u);
-
-  // Verify GroupIdRuns maintains canonical sorted, disjoint, coalesced runs.
-  EXPECT_FALSE(data.sparse_entry_group_ids.empty());
-  std::optional<GroupIdRuns::Run> prev_run;
-  for (const GroupIdRuns::Run& run : data.sparse_entry_group_ids.runs()) {
-    EXPECT_LT(run.begin, run.end);
-    EXPECT_LE(run.end, data.entry_start_times.size());
-    if (prev_run.has_value()) {
-      EXPECT_LE(prev_run->end, run.begin);
-      if (prev_run->end == run.begin) {
-        EXPECT_NE(prev_run->group_id, run.group_id);
-      }
-    }
-    prev_run = run;
   }
 }
 
@@ -10434,7 +10644,7 @@ TEST_F(DataProviderTest,
   };
   EXPECT_TRUE(data_provider_.AppendTraceEventsIncremental(std::move(batch1),
                                                           timeline_));
-  ASSERT_EQ(timeline_.timeline_data().entry_names.size(), 1u);
+  ASSERT_EQ(timeline_.timeline_data().total_events(), 1u);
 
   // Start an animated zoom so visible_range() != visible_range_target().
   timeline_.SetVisibleRange({1000.0, 3000.0}, /*animate=*/true);
@@ -10450,7 +10660,7 @@ TEST_F(DataProviderTest,
       DataProvider::TimelineFlushMode::kAutoFlush));
 
   // Mid-animation flush is deferred so zoom animation stays smooth.
-  EXPECT_THAT(timeline_.timeline_data().entry_names, ElementsAre("op_1"));
+  EXPECT_THAT(GetEntryNames(timeline_.timeline_data()), ElementsAre("op_1"));
   EXPECT_TRUE(data_provider_.HasPendingRefetchUpdate());
 
   // Once the zoom animation settles, a normal non-finishing auto-flush emits
@@ -10460,7 +10670,7 @@ TEST_F(DataProviderTest,
   EXPECT_TRUE(data_provider_.AppendTraceEventsIncremental(
       ParsedTraceEvents{}, timeline_,
       DataProvider::TimelineFlushMode::kAutoFlush));
-  EXPECT_THAT(timeline_.timeline_data().entry_names,
+  EXPECT_THAT(GetEntryNames(timeline_.timeline_data()),
               ElementsAre("op_1", "op_2"));
   EXPECT_FALSE(data_provider_.HasPendingRefetchUpdate());
   data_provider_.FinishIncrementalLoad();
@@ -10616,7 +10826,7 @@ TEST_F(DataProviderTest, DataProviderResetAndEmptyLoadClearsObservedLevels) {
   EXPECT_EQ(timeline_.timeline_data().groups[0].level_count, 3);
 
   data_provider_.Reset();
-  data_provider_.ProcessTraceEvents({}, timeline_);
+  data_provider_.ProcessTraceEvents(ParsedTraceEvents{}, timeline_);
   EXPECT_TRUE(timeline_.observed_track_levels().empty());
 
   data_provider_.ProcessTraceEvents({MakeShallowThreadSliceEvents(), {}},
@@ -10663,7 +10873,7 @@ TEST_F(DataProviderTest,
   ASSERT_FALSE(timeline_.observed_track_levels().empty());
 
   DataProvider fresh_provider;
-  fresh_provider.ProcessTraceEvents({}, timeline_);
+  fresh_provider.ProcessTraceEvents(ParsedTraceEvents{}, timeline_);
   EXPECT_TRUE(timeline_.observed_track_levels().empty());
 
   fresh_provider.ProcessTraceEvents({MakeShallowThreadSliceEvents(), {}},
@@ -10747,7 +10957,7 @@ TEST_F(DataProviderTest,
   ASSERT_GE(timeline_.timeline_data().groups.size(), 2u);
   EXPECT_EQ(timeline_.timeline_data().groups[0].level_count, 3);
   EXPECT_EQ(timeline_.timeline_data().groups[1].level_count, 3);
-  EXPECT_THAT(timeline_.timeline_data().entry_names, ElementsAre("Event 4"));
+  EXPECT_THAT(GetEntryNames(timeline_.timeline_data()), ElementsAre("Event 4"));
 
   data_provider_.Reset();
   timeline_.ResetForNewDataset();
@@ -10760,7 +10970,7 @@ TEST_F(DataProviderTest,
   ASSERT_GE(timeline_.timeline_data().groups.size(), 2u);
   EXPECT_EQ(timeline_.timeline_data().groups[0].level_count, 1);
   EXPECT_EQ(timeline_.timeline_data().groups[1].level_count, 1);
-  EXPECT_THAT(timeline_.timeline_data().entry_names, ElementsAre("Event 4"));
+  EXPECT_THAT(GetEntryNames(timeline_.timeline_data()), ElementsAre("Event 4"));
 }
 
 TEST_F(DataProviderTest,
@@ -11622,7 +11832,7 @@ TEST_F(DataProviderTest,
   // observed levels and saved overview while preserving bookmarks, search
   // results, selected time ranges, and is_incremental_loading() == false.
   data_provider_.Reset();
-  data_provider_.ProcessTraceEvents({}, timeline_);
+  data_provider_.ProcessTraceEvents(ParsedTraceEvents{}, timeline_);
   EXPECT_TRUE(timeline_.observed_track_levels().empty());
   EXPECT_FALSE(timeline_.is_showing_full_overview());
   EXPECT_FALSE(timeline_.is_incremental_loading());
@@ -12260,11 +12470,1607 @@ TEST_F(DataProviderTest,
 
   EXPECT_FALSE(timeline_.is_incremental_loading());
   EXPECT_TRUE(timeline_.is_showing_full_overview());
-  EXPECT_THAT(timeline_.timeline_data().entry_names,
+  EXPECT_THAT(GetEntryNames(timeline_.timeline_data()),
               ElementsAre("overview_op"));
   EXPECT_TRUE(data_provider_.last_load_was_refetch());
   EXPECT_TRUE(data_provider_.HasPendingRefetchUpdate());
   data_provider_.FinishIncrementalLoad();
 }
+
+TEST_F(DataProviderTest,
+       LegacyEventsCharacterizeUngroupedZeroAndNegativeGroupIds) {
+  ParsedTraceEvents parsed_events;
+  parsed_events.flame_events = {
+      CreateMetadataEvent(std::string(kProcessName), 1, 0, "Process A"),
+      CreateMetadataEvent(std::string(kThreadName), 1, 101, "T1"),
+      {.ph = Phase::kComplete,
+       .pid = 1,
+       .tid = 101,
+       .name = "ungrouped_op",
+       .ts = 10.0,
+       .dur = 5.0,
+       .group_id = 0,
+       .has_group_id = false},
+      {.ph = Phase::kComplete,
+       .pid = 1,
+       .tid = 101,
+       .name = "zero_group_op",
+       .ts = 20.0,
+       .dur = 5.0,
+       .group_id = 0,
+       .has_group_id = true},
+      {.ph = Phase::kComplete,
+       .pid = 1,
+       .tid = 101,
+       .name = "negative_group_op",
+       .ts = 30.0,
+       .dur = 5.0,
+       .group_id = -42,
+       .has_group_id = true},
+  };
+
+  data_provider_.ProcessTraceEvents(parsed_events, timeline_);
+  const FlameChartTimelineData& data = timeline_.timeline_data();
+  ASSERT_EQ(data.entry_start_times.size(), 3u);
+
+  const absl::flat_hash_map<std::string, std::string> args0 =
+      data.GetEntryArgs(0);
+  EXPECT_FALSE(args0.contains("group_id"));
+
+  // Exercise incremental cached-track truncation and reconstruction of grouped
+  // events via RestoreAndTruncateCachedTrackFrom.
+  Timeline inc_timeline(palette_);
+  DataProvider inc_provider;
+  ParsedTraceEvents batch1;
+  batch1.flame_events = {
+      CreateMetadataEvent(std::string(kProcessName), 1, 0, "Process A"),
+      CreateMetadataEvent(std::string(kThreadName), 1, 101, "T1"),
+      {.ph = Phase::kComplete,
+       .pid = 1,
+       .tid = 101,
+       .name = "later_grouped",
+       .ts = 50.0,
+       .dur = 10.0,
+       .group_id = 77,
+       .has_group_id = true},
+  };
+  ParsedTraceEvents batch2;
+  batch2.flame_events = {
+      {.ph = Phase::kComplete,
+       .pid = 1,
+       .tid = 101,
+       .name = "earlier_grouped",
+       .ts = 20.0,
+       .dur = 10.0,
+       .group_id = 11,
+       .has_group_id = true},
+  };
+  inc_provider.BeginIncrementalLoad(inc_timeline);
+  inc_provider.AppendTraceEventsIncremental(std::move(batch1), inc_timeline);
+  inc_provider.AppendTraceEventsIncremental(std::move(batch2), inc_timeline);
+  inc_provider.FinishIncrementalLoad();
+  EXPECT_EQ(inc_timeline.timeline_data().sparse_entry_group_ids.Find(0), 11);
+  EXPECT_EQ(inc_timeline.timeline_data().sparse_entry_group_ids.Find(1), 77);
+
+  const absl::flat_hash_map<std::string, std::string> args1 =
+      data.GetEntryArgs(1);
+  ASSERT_TRUE(args1.contains("group_id"));
+  EXPECT_EQ(args1.at("group_id"), "0");
+
+  const absl::flat_hash_map<std::string, std::string> args2 =
+      data.GetEntryArgs(2);
+  ASSERT_TRUE(args2.contains("group_id"));
+  EXPECT_EQ(args2.at("group_id"), "-42");
+}
+
+TEST_F(DataProviderTest,
+       CompactionRemapsDeferredGroupIdRelocationsAcrossHighRunCount) {
+  constexpr int kNumEvents = 300000;
+  constexpr int kTrailingUngroupedCount = 24000;
+  constexpr int kGroupedLimit = kNumEvents - kTrailingUngroupedCount;
+  constexpr EventId kEventIdBase = 100;
+
+  auto expected_group_id = [](int orig_idx) -> std::optional<int64_t> {
+    if (orig_idx >= kGroupedLimit) {
+      return std::nullopt;
+    }
+    const int group = orig_idx / 4;
+    const int offset = orig_idx % 4;
+    if (group % 4 == 0) {
+      return offset == 2 ? std::optional<int64_t>(1000 + group) : std::nullopt;
+    }
+    if (group % 4 == 1) {
+      if (offset == 0) return 900000 + group;
+      if (offset == 2) return 2000 + group;
+      return std::nullopt;
+    }
+    if (group % 4 == 2) {
+      return offset == 0 ? std::optional<int64_t>(900000 + group)
+                         : std::nullopt;
+    }
+    // group % 4 == 3: constant run across the burst to exercise coalescing.
+    return 3000;
+  };
+
+  ParsedTraceEvents chunk;
+  chunk.flame_events.reserve(kNumEvents + 2);
+  chunk.flame_events.push_back(
+      CreateMetadataEvent(std::string(kProcessName), 1, 0, "Process A"));
+  chunk.flame_events.push_back(
+      CreateMetadataEvent(std::string(kThreadName), 1, 2, "T1"));
+  for (int i = 0; i < kNumEvents; ++i) {
+    const bool is_peak = (i % 4 == 2);
+    TraceEvent ev =
+        MakeSpan(Phase::kComplete, kEventIdBase + static_cast<EventId>(i), 1, 2,
+                 is_peak ? "peak_op" : "base_op", i * 2.0, is_peak ? 1.5 : 1.0);
+    if (const std::optional<int64_t> gid = expected_group_id(i);
+        gid.has_value()) {
+      ev.group_id = *gid;
+      ev.has_group_id = true;
+    }
+    chunk.flame_events.push_back(std::move(ev));
+  }
+
+  data_provider_.BeginIncrementalLoad(timeline_);
+  data_provider_.MarkFinishingIncrementalLoad();
+  data_provider_.AppendTraceEventsIncremental(std::move(chunk), timeline_);
+  data_provider_.FinishIncrementalLoad();
+
+  const FlameChartTimelineData& data = timeline_.timeline_data();
+  ASSERT_LT(data.total_events(), static_cast<size_t>(kNumEvents));
+  ASSERT_LE(data.total_events(), 131072u);
+
+  size_t relocated_before_first_run = 0;
+  size_t relocated_into_gap = 0;
+  size_t relocated_overwrote_distinct = 0;
+  size_t relocated_cleared_stale = 0;
+  size_t relocated_same_group_id = 0;
+  size_t relocated_after_last_run = 0;
+
+  for (size_t i = 0; i < data.total_events(); ++i) {
+    ASSERT_GE(data.entry_event_ids[i], kEventIdBase);
+    const int best_orig_idx =
+        static_cast<int>(data.entry_event_ids[i] - kEventIdBase);
+    const int kept_orig_idx =
+        static_cast<int>(data.EntryStartUs(i) / 2.0 + 0.5);
+    const std::optional<int64_t> expected_gid =
+        expected_group_id(best_orig_idx);
+    ASSERT_EQ(data.sparse_entry_group_ids.Find(i), expected_gid)
+        << "Mismatch at compacted entry " << i
+        << " (kept_orig=" << kept_orig_idx << ", best_orig=" << best_orig_idx
+        << ")";
+
+    if (kept_orig_idx != best_orig_idx) {
+      const std::optional<int64_t> stale_gid = expected_group_id(kept_orig_idx);
+      if (kept_orig_idx < 2 && expected_gid.has_value()) {
+        ++relocated_before_first_run;
+      } else if (kept_orig_idx >= kGroupedLimit) {
+        ++relocated_after_last_run;
+      } else if (!stale_gid.has_value() && expected_gid.has_value()) {
+        ++relocated_into_gap;
+      } else if (stale_gid.has_value() && !expected_gid.has_value()) {
+        ++relocated_cleared_stale;
+      } else if (stale_gid.has_value() && expected_gid.has_value()) {
+        if (*stale_gid == *expected_gid) {
+          ++relocated_same_group_id;
+        } else {
+          ++relocated_overwrote_distinct;
+        }
+      }
+    }
+  }
+
+  EXPECT_GT(relocated_before_first_run, 0u);
+  EXPECT_GT(relocated_into_gap, 1000u);
+  EXPECT_GT(relocated_overwrote_distinct, 1000u);
+  EXPECT_GT(relocated_cleared_stale, 1000u);
+  EXPECT_GT(relocated_same_group_id, 1000u);
+  EXPECT_GT(relocated_after_last_run, 100u);
+
+  // Verify GroupIdRuns maintains canonical sorted, disjoint, coalesced runs.
+  EXPECT_FALSE(data.sparse_entry_group_ids.empty());
+  std::optional<GroupIdRuns::Run> prev_run;
+  for (const GroupIdRuns::Run& run : data.sparse_entry_group_ids.runs()) {
+    EXPECT_LT(run.begin, run.end);
+    EXPECT_LE(run.end, data.total_events());
+    if (prev_run.has_value()) {
+      EXPECT_LE(prev_run->end, run.begin);
+      if (prev_run->end == run.begin) {
+        EXPECT_NE(prev_run->group_id, run.group_id);
+      }
+    }
+    prev_run = run;
+  }
+}
+
+TEST_F(DataProviderTest,
+       OverlappingIncrementalBatchTruncatesAndReconstructsSparseColumns) {
+  ParsedTraceEvents batch1;
+  batch1.flame_events = {
+      CreateProcessEvent(1, "host:0 /device:TPU:0"),
+      CreateThreadEvent(1, 1, std::string(kXlaModules)),
+      CreateThreadEvent(1, 2, std::string(kXlaOps)),
+      {.ph = Phase::kComplete,
+       .event_id = 1,
+       .pid = 1,
+       .tid = 2,
+       .name = "prefix_op",
+       .ts = 10.0,
+       .dur = 10.0,
+       .flow_id = 111,
+       .serial = 42,
+       .group_id = 5,
+       .has_flow_id = true,
+       .has_serial = true,
+       .has_group_id = true},
+      {.ph = Phase::kComplete,
+       .event_id = 2,
+       .pid = 1,
+       .tid = 2,
+       .name = "suffix_op",
+       .ts = 50.0,
+       .dur = 50.0,
+       .flow_id = 222,
+       .serial = 99,
+       .group_id = 8,
+       .has_flow_id = true,
+       .has_serial = true,
+       .has_group_id = true},
+  };
+
+  // batch2 inserts an event at ts=30 (keeping prefix_op [10,20] intact with
+  // split_idx=1 while truncating & repacking suffix_op [50,100]) and adds an
+  // XLA Module span covering [0, 120] to exercise RefreshCachedTrackHloModules.
+  ParsedTraceEvents batch2;
+  batch2.flame_events = {
+      MakeSpan(Phase::kComplete, 3, 1, 1, "jit_step(7)", 0.0, 120.0),
+      {.ph = Phase::kComplete,
+       .event_id = 4,
+       .pid = 1,
+       .tid = 2,
+       .name = "middle_op",
+       .ts = 30.0,
+       .dur = 10.0,
+       .serial = 0,
+       .group_id = 0,
+       .has_serial = true,
+       .has_group_id = true},
+  };
+
+  ParsedTraceEvents combined;
+  combined.flame_events.insert(combined.flame_events.end(),
+                               batch1.flame_events.begin(),
+                               batch1.flame_events.end());
+  combined.flame_events.insert(combined.flame_events.end(),
+                               batch2.flame_events.begin(),
+                               batch2.flame_events.end());
+
+  Timeline single_timeline(palette_);
+  DataProvider single_provider;
+  single_provider.ProcessTraceEvents(combined, single_timeline);
+
+  data_provider_.BeginIncrementalLoad(timeline_);
+  data_provider_.AppendTraceEventsIncremental(std::move(batch1), timeline_);
+  data_provider_.AppendTraceEventsIncremental(std::move(batch2), timeline_);
+  data_provider_.FinishIncrementalLoad();
+
+  ExpectTimelineDataMatches(timeline_.timeline_data(),
+                            single_timeline.timeline_data());
+  EXPECT_EQ(timeline_.timeline_data().non_zero_uids_by_event_index,
+            single_timeline.timeline_data().non_zero_uids_by_event_index);
+  EXPECT_EQ(timeline_.timeline_data().flow_ids_by_event_index,
+            single_timeline.timeline_data().flow_ids_by_event_index);
+  EXPECT_EQ(timeline_.timeline_data().sparse_entry_group_ids,
+            single_timeline.timeline_data().sparse_entry_group_ids);
+}
+
+TEST_F(DataProviderTest,
+       ComputeUtilizationSourceCodeAndDeferredHloModuleBranches) {
+  ParsedTraceEvents batch1;
+  batch1.flame_events = {
+      CreateProcessEvent(1, "host:0 /device:TPU:0"),
+      CreateThreadEvent(1, 1, std::string(kXlaModules)),
+      CreateThreadEvent(1, 2, std::string(kXlaOps)),
+      CreateThreadEvent(1, 3, std::string(kComputeUtilization)),
+      CreateThreadEvent(1, 4, "Source code"),
+      // XLA Op with explicit hlo_module arg (must NOT be overwritten by
+      // deferred XLA Modules in batch2).
+      {.ph = Phase::kComplete,
+       .event_id = 1,
+       .pid = 1,
+       .tid = 2,
+       .name = "op_explicit_mod",
+       .ts = 10.0,
+       .dur = 10.0,
+       .args = {{"hlo_module", "explicit_mod"}}},
+      // Compute Utilization without Name arg (leaves hlo_op empty).
+      {.ph = Phase::kComplete,
+       .event_id = 2,
+       .pid = 1,
+       .tid = 3,
+       .name = "util_no_name",
+       .ts = 10.0,
+       .dur = 10.0},
+      // Source code with explicit hlo_op arg (preserves explicit hlo_op).
+      {.ph = Phase::kComplete,
+       .event_id = 3,
+       .pid = 1,
+       .tid = 4,
+       .name = "src_line",
+       .ts = 10.0,
+       .dur = 10.0,
+       .args = {{"hlo_op", "explicit_src_op"}}},
+  };
+  ParsedTraceEvents batch2;
+  batch2.flame_events = {
+      MakeSpan(Phase::kComplete, 4, 1, 1, "late_module(9)", 0.0, 100.0),
+  };
+
+  data_provider_.BeginIncrementalLoad(timeline_);
+  data_provider_.AppendTraceEventsIncremental(std::move(batch1), timeline_);
+  data_provider_.AppendTraceEventsIncremental(std::move(batch2), timeline_);
+  data_provider_.FinishIncrementalLoad();
+
+  const FlameChartTimelineData& data = timeline_.timeline_data();
+  bool found_explicit_mod = false;
+  bool found_util = false;
+  bool found_src = false;
+  for (size_t i = 0; i < data.entry_name_indices.size(); ++i) {
+    const absl::string_view name = timeline_.GetEventName(static_cast<int>(i));
+    if (name == "op_explicit_mod") {
+      found_explicit_mod = true;
+      EXPECT_EQ(data.GetEntryHloModule(i), "explicit_mod");
+    } else if (name == "util_no_name") {
+      found_util = true;
+      EXPECT_EQ(data.GetEntryHloOp(i), "");
+    } else if (name == "src_line") {
+      found_src = true;
+      EXPECT_EQ(data.GetEntryHloOp(i), "explicit_src_op");
+    }
+  }
+  EXPECT_TRUE(found_explicit_mod);
+  EXPECT_TRUE(found_util);
+  EXPECT_TRUE(found_src);
+}
+
+TEST_F(DataProviderTest,
+       RemapGroupIdRunsAfterCompactionMatchesReferenceOracle) {
+  auto build_old_to_new = [](absl::Span<const uint8_t> keep, size_t& new_n) {
+    std::vector<int32_t> old_to_new(keep.size());
+    size_t out_idx = 0;
+    for (size_t i = 0; i < keep.size(); ++i) {
+      if (keep[i] != 0) {
+        old_to_new[i] = static_cast<int32_t>(out_idx++);
+      } else {
+        old_to_new[i] = ~static_cast<int32_t>(out_idx);
+      }
+    }
+    new_n = out_idx;
+    return old_to_new;
+  };
+  auto reference_remap =
+      [](const GroupIdRuns& existing, absl::Span<const int32_t> old_to_new,
+         absl::Span<const internal::GroupIdRelocationForTesting> relocations) {
+        absl::flat_hash_map<size_t, size_t> reloc_map;
+        for (const internal::GroupIdRelocationForTesting& r : relocations) {
+          reloc_map.try_emplace(r.kept_idx, r.source_idx);
+        }
+        GroupIdRuns expected;
+        for (size_t old_i = 0; old_i < old_to_new.size(); ++old_i) {
+          if (old_to_new[old_i] < 0) continue;
+          const auto it = reloc_map.find(old_i);
+          const size_t src = (it != reloc_map.end()) ? it->second : old_i;
+          if (const std::optional<int64_t> gid = existing.Find(src);
+              gid.has_value()) {
+            expected.Append(static_cast<size_t>(old_to_new[old_i]), *gid);
+          }
+        }
+        return expected;
+      };
+
+  // 1. Empty runs stay empty even with relocations.
+  {
+    GroupIdRuns empty_runs;
+    const std::vector<uint8_t> keep = {1, 0, 1, 1};
+    size_t new_n = 0;
+    const std::vector<int32_t> old_to_new = build_old_to_new(keep, new_n);
+    const std::vector<internal::GroupIdRelocationForTesting> relocs = {
+        {.kept_idx = 0, .source_idx = 1},
+        {.kept_idx = 2, .source_idx = 3},
+    };
+    const GroupIdRuns actual =
+        internal::RemapGroupIdRunsAfterCompactionForTesting(
+            empty_runs, old_to_new, new_n, relocs);
+    EXPECT_TRUE(actual.empty());
+  }
+
+  // 2. Contiguous runs with drops, same-run relocations, cross-run relocations,
+  // gap-to-run, run-to-gap, dropped relocations, coalescing, and run >= n.
+  {
+    GroupIdRuns runs;
+    runs.AppendRange(2, 8, 10);
+    runs.AppendRange(10, 16, 20);
+    runs.AppendRange(18, 22, 10);
+    runs.AppendRange(24, 30, 99);  // Beyond n = 22.
+    const std::vector<uint8_t> keep = {
+        1, 0,              // gap [0, 2)
+        1, 0, 1, 1, 0, 1,  // run [2, 8)
+        0, 1,              // gap [8, 10)
+        1, 0, 1, 0, 1, 1,  // run [10, 16)
+        0, 0,              // gap [16, 18) -> completely dropped!
+        1, 1, 0, 1,        // run [18, 22)
+    };
+    size_t new_n = 0;
+    const std::vector<int32_t> old_to_new = build_old_to_new(keep, new_n);
+    const std::vector<internal::GroupIdRelocationForTesting> relocs = {
+        {.kept_idx = 0, .source_idx = 4},    // before first run <- run 0
+        {.kept_idx = 2, .source_idx = 6},    // same-run fast path
+        {.kept_idx = 4, .source_idx = 1},    // run 0 <- gap (clears group_id)
+        {.kept_idx = 5, .source_idx = 12},   // cross-run (10 -> 20)
+        {.kept_idx = 6, .source_idx = 12},   // dropped kept_idx (ignored)
+        {.kept_idx = 9, .source_idx = 19},   // gap <- run 2 (group_id 10)
+        {.kept_idx = 10, .source_idx = 14},  // same-run fast path in run 1
+        {.kept_idx = 15, .source_idx = 18},  // cross-run coalescing with run 2
+        {.kept_idx = 18, .source_idx = 20},  // same-run fast path in run 2
+    };
+    const GroupIdRuns actual =
+        internal::RemapGroupIdRunsAfterCompactionForTesting(runs, old_to_new,
+                                                            new_n, relocs);
+    const GroupIdRuns expected = reference_remap(runs, old_to_new, relocs);
+    EXPECT_EQ(actual, expected);
+  }
+
+  // 3. Alternating high-run-count track (R = 1,250 runs across 5,000 entries)
+  // exercising same-run fast paths, cross-run relocations, gaps, & coalescing.
+  {
+    constexpr size_t kNumRuns = 1250;
+    constexpr size_t kNumEntries = kNumRuns * 4;
+    GroupIdRuns runs;
+    for (size_t r = 0; r < kNumRuns; ++r) {
+      if (r % 5 == 0) {
+        // Leave [4*r, 4*r + 2) as a gap and [4*r + 2, 4*r + 4) as a run.
+        runs.AppendRange(4 * r + 2, 4 * r + 4, static_cast<int64_t>(r));
+      } else if (r % 5 == 4) {
+        // Constant group_id = 777 across consecutive blocks to test coalescing.
+        runs.AppendRange(4 * r, 4 * r + 4, 777);
+      } else {
+        runs.AppendRange(4 * r, 4 * r + 3, static_cast<int64_t>(r));
+      }
+    }
+    std::vector<uint8_t> keep(kNumEntries, 0);
+    std::vector<internal::GroupIdRelocationForTesting> relocs;
+    for (size_t i = 0; i < kNumEntries; ++i) {
+      if (i % 4 == 0 || i % 7 == 0) {
+        keep[i] = 1;
+      }
+      if (i % 4 == 0 && i + 2 < kNumEntries) {
+        relocs.push_back({.kept_idx = static_cast<uint32_t>(i),
+                          .source_idx = static_cast<uint32_t>(i + (i % 3))});
+      }
+    }
+    size_t new_n = 0;
+    const std::vector<int32_t> old_to_new = build_old_to_new(keep, new_n);
+    const GroupIdRuns actual =
+        internal::RemapGroupIdRunsAfterCompactionForTesting(runs, old_to_new,
+                                                            new_n, relocs);
+    const GroupIdRuns expected = reference_remap(runs, old_to_new, relocs);
+    ASSERT_GT(runs.runs().size(), 1000u);
+    EXPECT_EQ(actual, expected);
+  }
+}
+
+TEST_F(DataProviderTest,
+       RestoreCachedTrackPreservesGroupIdsAndUidsAcrossHighRunCount) {
+  constexpr int kInitialEvents = 2400;
+  ParsedTraceEvents batch1;
+  batch1.flame_events.push_back(
+      CreateMetadataEvent(std::string(kProcessName), 1, 0, "Process 1"));
+  batch1.flame_events.push_back(
+      CreateMetadataEvent(std::string(kThreadName), 1, 1, "Thread 1"));
+  for (int i = 0; i < kInitialEvents; ++i) {
+    TraceEvent ev = MakeSpan(Phase::kComplete, static_cast<EventId>(i + 1), 1,
+                             1, absl::StrCat("op_", i % 8), i * 10.0, 5.0);
+    // Create 1,000+ distinct group_id runs with periodic gaps.
+    const int block = i / 2;
+    if (block % 6 != 0) {
+      ev.group_id = 100 + block;
+      ev.has_group_id = true;
+    }
+    if (i % 3 == 0) {
+      ev.serial = static_cast<uint64_t>(5000 + i);
+      ev.has_serial = true;
+    }
+    batch1.flame_events.push_back(std::move(ev));
+  }
+
+  // Out-of-order second batch starts at ts = 6000.0 (entry 600), forcing
+  // RestoreAndTruncateCachedTrackFrom over 1,800 suffix entries spanning >900
+  // distinct group_id runs and 600 sparse UIDs.
+  ParsedTraceEvents batch2;
+  TraceEvent inserted =
+      MakeSpan(Phase::kComplete, static_cast<EventId>(kInitialEvents + 10), 1,
+               1, "out_of_order_op", 6002.0, 2.0);
+  inserted.group_id = 99999;
+  inserted.has_group_id = true;
+  inserted.serial = 424242;
+  inserted.has_serial = true;
+  batch2.flame_events.push_back(inserted);
+
+  // Build single-batch reference oracle.
+  ParsedTraceEvents combined = batch1;
+  combined.flame_events.push_back(inserted);
+  Timeline ref_timeline(palette_);
+  DataProvider ref_provider;
+  ref_provider.ProcessTraceEvents(combined, ref_timeline);
+
+  // Run incremental load triggering suffix restore and repack.
+  data_provider_.BeginIncrementalLoad(timeline_);
+  data_provider_.AppendTraceEventsIncremental(std::move(batch1), timeline_);
+  data_provider_.MarkFinishingIncrementalLoad();
+  data_provider_.AppendTraceEventsIncremental(std::move(batch2), timeline_);
+  data_provider_.FinishIncrementalLoad();
+
+  const FlameChartTimelineData& actual = timeline_.timeline_data();
+  const FlameChartTimelineData& expected = ref_timeline.timeline_data();
+  ASSERT_EQ(actual.total_events(), expected.total_events());
+  ASSERT_GT(actual.sparse_entry_group_ids.runs().size(), 900u);
+  EXPECT_EQ(actual.sparse_entry_group_ids, expected.sparse_entry_group_ids);
+  EXPECT_EQ(actual.non_zero_uids_by_event_index,
+            expected.non_zero_uids_by_event_index);
+  EXPECT_EQ(GetEntryNames(actual), GetEntryNames(expected));
+  EXPECT_EQ(actual.entry_start_times, expected.entry_start_times);
+  EXPECT_EQ(actual.entry_total_times, expected.entry_total_times);
+}
+
+TEST_F(DataProviderTest,
+       LegacyTraceEventIngestionLeavesEntryNamesEmptyAndResolvesInternedNames) {
+  ParsedTraceEvents parsed;
+  parsed.flame_events.push_back(
+      CreateMetadataEvent(std::string(kProcessName), 1, 0, "Process 1"));
+  parsed.flame_events.push_back(
+      CreateMetadataEvent(std::string(kThreadName), 1, 1, "Thread 1"));
+  parsed.flame_events.push_back(
+      MakeSpan(Phase::kComplete, 1, 1, 1, "alpha_long_op_name", 10.0, 5.0));
+  parsed.flame_events.push_back(
+      MakeSpan(Phase::kComplete, 2, 1, 1, "beta_long_op_name", 20.0, 5.0));
+
+  // Direct legacy ProcessTraceEvents path.
+  data_provider_.ProcessTraceEvents(parsed, timeline_);
+  EXPECT_TRUE(timeline_.timeline_data().entry_names.empty());
+  EXPECT_EQ(timeline_.timeline_data().entry_names.capacity(), 0u);
+  EXPECT_THAT(GetEntryNames(timeline_.timeline_data()),
+              ElementsAre("alpha_long_op_name", "beta_long_op_name"));
+  EXPECT_EQ(timeline_.GetEventName(0), "alpha_long_op_name");
+  EXPECT_EQ(timeline_.GetEventName(1), "beta_long_op_name");
+
+  // Incremental cached thread track path.
+  Timeline inc_timeline(palette_);
+  DataProvider inc_provider;
+  inc_provider.BeginIncrementalLoad(inc_timeline);
+  inc_provider.AppendTraceEventsIncremental(parsed, inc_timeline);
+  inc_provider.FinishIncrementalLoad();
+  EXPECT_TRUE(inc_timeline.timeline_data().entry_names.empty());
+  EXPECT_EQ(inc_timeline.timeline_data().entry_names.capacity(), 0u);
+  EXPECT_THAT(GetEntryNames(inc_timeline.timeline_data()),
+              ElementsAre("alpha_long_op_name", "beta_long_op_name"));
+  EXPECT_EQ(inc_timeline.GetEventName(0), "alpha_long_op_name");
+  EXPECT_EQ(inc_timeline.GetEventName(1), "beta_long_op_name");
+}
+
+TEST_F(DataProviderTest, EmptyPaletteCompactionFlagsAndProcessMappingsEdges) {
+  // 1. Empty ColorPalette hits the GetFlowColorForCategory fallback.
+  ColorPalette::Preset empty_flow_preset = ColorPalette::Preset::Default();
+  empty_flow_preset.flow_colors.clear();
+  ColorPalette empty_palette(empty_flow_preset);
+  Timeline empty_tl(empty_palette);
+  DataProvider dp;
+  ParsedTraceEvents parsed;
+  parsed.flame_events.push_back(CreateProcessEvent(1, "host0 /device"));
+  parsed.flame_events.push_back(CreateProcessEvent(2, kAsyncXlaOps));
+  parsed.flame_events.push_back(
+      CreateProcessEvent(3, kDataMotionLayersUtilization));
+  parsed.flame_events.push_back(CreateProcessEvent(4, "Async Workers"));
+  parsed.flame_events.push_back(CreateProcessEvent(5, "/device:TPU:0"));
+  parsed.flame_events.push_back(CreateThreadEvent(1, 1, "T1"));
+  TraceEvent f1 = MakeSpan(Phase::kComplete, 1, 1, 1, "op1", 10.0, 5.0);
+  f1.flow_id = 42;
+  f1.has_flow_id = true;
+  f1.category = tsl::profiler::ContextType::kGpuLaunch;
+  TraceEvent f2 = MakeSpan(Phase::kComplete, 2, 1, 1, "op2", 20.0, 5.0);
+  f2.flow_id = 42;
+  f2.has_flow_id = true;
+  f2.category = tsl::profiler::ContextType::kGpuLaunch;
+  // Unsorted input exercises SortEvents reorder branch.
+  parsed.flame_events.push_back(f2);
+  parsed.flame_events.push_back(f1);
+  dp.ProcessTraceEvents(parsed, empty_tl);
+  ASSERT_EQ(empty_tl.timeline_data().flow_lines.size(), 1u);
+  EXPECT_EQ(empty_tl.timeline_data().flow_lines[0].color, kPurple80);
+  EXPECT_THAT(dp.GetProcessMappings(), UnorderedElementsAre(Pair(1, "host0")));
+  // Unsorted input directly to PopulateThreadTrackEvents exercises its sort.
+  FlameChartTimelineData unsorted_data;
+  internal::AppendThreadTrackForTesting({&f2, &f1}, "T1", /*start_level=*/0,
+                                        internal::TrackCacheMode::kDirect, {},
+                                        unsorted_data);
+  ASSERT_EQ(unsorted_data.total_events(), 2u);
+  EXPECT_DOUBLE_EQ(unsorted_data.EntryStartUs(0), 10.0);
+
+  // 2. SetCompactionFlagsForLoad matrix.
+  for (const bool is_initial : {false, true}) {
+    for (const bool inc : {false, true}) {
+      for (const bool ff : {false, true}) {
+        for (const bool has_url : {false, true}) {
+          Timeline tl(palette_);
+          tl.set_incremental_fetch_enabled(inc);
+          tl.set_full_fidelity_mode(ff);
+          SetCompactionFlagsForLoad(
+              {.is_initial_load = is_initial, .has_url_range = has_url}, tl);
+          const bool expect_overview = is_initial && !has_url && inc && !ff;
+          EXPECT_EQ(tl.is_compacted(), expect_overview);
+          EXPECT_EQ(tl.window_at_full_resolution(), !expect_overview);
+          EXPECT_EQ(tl.full_trace_loaded(), (!inc || ff) && !has_url);
+        }
+      }
+    }
+  }
+}
+
+TEST_F(DataProviderTest,
+       CompactionRemapsSparseUidsDropsSparseMapAndCompactsAsyncTracks) {
+  // Per-track sync compaction with sparse UIDs + relocations + dropped
+  // sparse_entry_args (surviving == 0) + out-of-order suffix reconstruction,
+  // plus per-track async compaction and global sync+async compaction.
+  Timeline tl(palette_);
+  tl.set_incremental_fetch_enabled(true);
+  DataProvider dp;
+  dp.BeginIncrementalLoad(tl);
+
+  constexpr int kPerTrack = 263000;
+  ParsedTraceEvents batch1;
+  batch1.flame_events.reserve(kPerTrack + 4);
+  batch1.flame_events.push_back(
+      CreateMetadataEvent(std::string(kProcessName), 1, 0, "P1"));
+  batch1.flame_events.push_back(
+      CreateMetadataEvent(std::string(kThreadName), 1, 1, "T1"));
+  for (int i = 0; i < kPerTrack; ++i) {
+    // Vary duration within each sub-bucket so CoalesceBurstInSubBucket keeps
+    // a later entry and emits GroupIdRelocation entries targeting both UID and
+    // non-UID indices.
+    const double dur = (i % 16 == 3) ? 0.9 : 0.01;
+    TraceEvent ev = MakeSpan(Phase::kComplete, static_cast<EventId>(i + 1), 1,
+                             1, absl::StrCat("op_", i % 4), i * 1.0, dur);
+    // Stop assigning UIDs after i=100000 to exercise trailing relocations.
+    if (i < 100000 && i % 2 == 0) {
+      ev.serial = static_cast<uint64_t>(10000 + i);
+      ev.has_serial = true;
+    }
+    // Event i=4 (dur=0.01 right after i=3 dur=0.9 in the same sub-bucket) is
+    // dropped during compaction, exercising surviving==0 sparse map swap.
+    if (i == 4) {
+      ev.args["only_dropped"] = "val";
+    }
+    batch1.flame_events.push_back(std::move(ev));
+  }
+  dp.AppendTraceEventsIncremental(std::move(batch1), tl,
+                                  TimelineFlushMode::kDeferFlush);
+  EXPECT_TRUE(dp.was_compacted());
+
+  // Out-of-order batch triggers ReconstructCachedTraceEvent advancing
+  // uid_cursor past earlier UIDs.
+  ParsedTraceEvents batch_ooo;
+  TraceEvent ooo = MakeSpan(Phase::kComplete, 999999, 1, 1, "ooo", 5000.5, 0.2);
+  ooo.serial = 777777;
+  ooo.has_serial = true;
+  batch_ooo.flame_events.push_back(std::move(ooo));
+  dp.AppendTraceEventsIncremental(std::move(batch_ooo), tl,
+                                  TimelineFlushMode::kDeferFlush);
+
+  // Per-track async compaction (> 262,144 async events).
+  ParsedTraceEvents batch_async;
+  batch_async.flame_events.reserve(kPerTrack);
+  for (int i = 0; i < kPerTrack; ++i) {
+    TraceEvent ev = MakeSpan(Phase::kComplete, static_cast<EventId>(i + 1), 1,
+                             2, "AsyncBig", i * 1.0, 0.4);
+    ev.is_async = true;
+    batch_async.flame_events.push_back(std::move(ev));
+  }
+  dp.AppendTraceEventsIncremental(std::move(batch_async), tl,
+                                  TimelineFlushMode::kDeferFlush);
+
+  // Trigger global water-filling compaction across BOTH sync & async tracks
+  // (> 600,000 total cached events across 2 sync + 2 async tracks).
+  ParsedTraceEvents batch_global;
+  batch_global.flame_events.reserve(440000);
+  for (int t = 0; t < 2; ++t) {
+    for (int i = 0; i < 220000; ++i) {
+      TraceEvent ev =
+          MakeSpan(Phase::kComplete, static_cast<EventId>(i + 1), 2 + t, 1,
+                   t == 0 ? "SyncG" : "AsyncG", i * 1.0, 0.4);
+      ev.is_async = (t == 1);
+      batch_global.flame_events.push_back(std::move(ev));
+    }
+  }
+  dp.MarkFinishingIncrementalLoad();
+  dp.AppendTraceEventsIncremental(std::move(batch_global), tl);
+  dp.FinishIncrementalLoad();
+  EXPECT_TRUE(dp.was_compacted());
+  const FlameChartTimelineData& final_data = tl.timeline_data();
+  EXPECT_TRUE(final_data.sparse_entry_args.empty());
+  EXPECT_FALSE(final_data.non_zero_uids_by_event_index.empty());
+  EXPECT_LT(final_data.total_events(), 700000u);
+  size_t async_big_count = 0;
+  for (size_t i = 0; i < final_data.total_events(); ++i) {
+    if (final_data.GetEntryName(i) == "AsyncBig") {
+      ++async_big_count;
+    } else if (final_data.GetEntryName(i) == "ooo") {
+      EXPECT_EQ(final_data.non_zero_uids_by_event_index.Find(i), 777777u);
+    }
+  }
+  EXPECT_GT(async_big_count, 0u);
+  EXPECT_LT(async_big_count, static_cast<size_t>(kPerTrack));
+  for (const uint32_t uid : final_data.non_zero_uids_by_event_index.uids()) {
+    EXPECT_TRUE(uid == 777777u ||
+                (uid >= 10000u && uid < 110000u && uid % 2 == 0));
+  }
+}
+
+TEST_F(DataProviderTest,
+       IncrementalFlowPhasesCapTimeRangeAndExpandedStateEdges) {
+  Timeline tl(palette_);
+  DataProvider dp;
+  dp.BeginIncrementalLoad(tl);
+
+  // 1. All flow-eligible flame phases + unknown phase + flow_events without
+  // flow_id + SortFlowEvents (pid, tid) tie-break + 16,385 flows hitting cap.
+  ParsedTraceEvents b1;
+  b1.full_timespan = std::make_pair(0.0, 2000.0);  // 2,000,000 us >= 1e6.
+  b1.flame_events.push_back(
+      CreateMetadataEvent(std::string(kProcessName), 1, 0, "P1"));
+  b1.flame_events.push_back(
+      CreateMetadataEvent(std::string(kThreadName), 1, 1, "T1"));
+  const std::vector<Phase> phases = {
+      Phase::kDurationBegin, Phase::kDurationEnd,
+      Phase::kInstant,       Phase::kInstantDeprecated,
+      Phase::kFlowStart,     Phase::kFlowEnd,
+      Phase::kUnknown};
+  for (size_t i = 0; i < phases.size(); ++i) {
+    TraceEvent ev = MakeSpan(phases[i], i + 1, 1, 1, "ph_op", 100.0 + i, 5.0);
+    ev.flow_id = 500;
+    ev.has_flow_id = true;
+    b1.flame_events.push_back(std::move(ev));
+  }
+  // Same ts & phase, different (pid, tid) -> SortFlowEvents tie-break.
+  for (ProcessId pid : {2, 1}) {
+    TraceEvent fe = MakeSpan(Phase::kFlowStart, 0, pid, 1, "", 50.0, 0.0);
+    fe.flow_id = 700;
+    fe.has_flow_id = true;
+    b1.flow_events.push_back(std::move(fe));
+  }
+  // Flow event without flow_id -> early return in ingest_single_flow.
+  b1.flow_events.push_back(MakeSpan(Phase::kFlowStart, 0, 1, 1, "", 60.0, 0.0));
+  // Exceed kMaxIncrementalFlowEvents (16384) to hit cap branch.
+  b1.flow_events.reserve(16400);
+  for (uint64_t f = 1000; f < 1000 + 16390; ++f) {
+    TraceEvent fe = MakeSpan(Phase::kFlowStart, 0, 1, 1, "", 10.0, 0.0);
+    fe.flow_id = f;
+    fe.has_flow_id = true;
+    b1.flow_events.push_back(std::move(fe));
+  }
+  dp.AppendTraceEventsIncremental(std::move(b1), tl);
+  ASSERT_FALSE(tl.timeline_data().groups.empty());
+
+  // 2. Toggle expanded state before next flush -> FlushTimeline records change.
+  const bool prev_exp = tl.timeline_data().groups[0].expanded;
+  {
+    FlameChartTimelineData mutated = tl.timeline_data();
+    mutated.groups[0].expanded = !prev_exp;
+    tl.SetTimelineData(std::move(mutated));
+  }
+  ASSERT_NE(tl.timeline_data().groups[0].expanded, prev_exp);
+
+  // 3. UpdateTimeRanges with old_dur >= 1e6: first <= 1.15x (no rescale),
+  // then > 1.15x (rescales).
+  ParsedTraceEvents b2;
+  b2.full_timespan = std::make_pair(0.0, 2100.0);  // 1.05x <= 1.15x.
+  b2.flame_events.push_back(
+      MakeSpan(Phase::kComplete, 9001, 1, 1, "op_small_ext", 2050000.0, 10.0));
+  dp.AppendTraceEventsIncremental(std::move(b2), tl);
+  EXPECT_DOUBLE_EQ(tl.visible_range().end(), 2000000.0);
+
+  ParsedTraceEvents b3;
+  b3.full_timespan = std::make_pair(0.0, 3000.0);  // 1.5x > 1.15x.
+  b3.flame_events.push_back(
+      MakeSpan(Phase::kComplete, 9002, 1, 1, "op_big_ext", 2900000.0, 10.0));
+  dp.MarkFinishingIncrementalLoad();
+  dp.AppendTraceEventsIncremental(std::move(b3), tl);
+  dp.FinishIncrementalLoad();
+  EXPECT_DOUBLE_EQ(tl.visible_range().end(), 3000000.0);
+  EXPECT_EQ(tl.timeline_data().groups[0].expanded, !prev_exp);
+}
+
+TEST_F(DataProviderTest,
+       IncrementalAsyncSourceCodeRefreshesHloModuleAndOpFromLaterBatches) {
+  data_provider_.BeginIncrementalLoad(timeline_);
+
+  // Batch 1: Async "Source code" on PID 1 and an unrelated async track on PID 2
+  // plus a sync track on PID 2 arrive before XLA Modules and XLA Ops on PID 1.
+  ParsedTraceEvents batch1;
+  batch1.flame_events.push_back(CreateProcessEvent(1, "TPU:0"));
+  batch1.flame_events.push_back(CreateProcessEvent(2, "TPU:1"));
+  batch1.flame_events.push_back(CreateThreadEvent(2, 20, "OtherSync"));
+  batch1.flame_events.push_back(
+      MakeSpan(Phase::kComplete, 0, 2, 20, "other_op", 120.0, 30.0));
+  for (const ProcessId pid : {ProcessId{1}, ProcessId{2}}) {
+    TraceEvent async_src =
+        MakeSpan(Phase::kComplete, 0, pid, 0, "Source code", 120.0, 30.0);
+    async_src.is_async = true;
+    batch1.flame_events.push_back(std::move(async_src));
+  }
+  data_provider_.AppendTraceEventsIncremental(std::move(batch1), timeline_);
+
+  // Batch 2: XLA Modules and XLA Ops arrive on PID 1 only.
+  ParsedTraceEvents batch2;
+  batch2.flame_events.push_back(CreateThreadEvent(1, 10, kXlaModules));
+  batch2.flame_events.push_back(CreateThreadEvent(1, 11, kXlaOps));
+  batch2.flame_events.push_back(
+      MakeSpan(Phase::kComplete, 0, 1, 10, "mod_async(7)", 100.0, 100.0));
+  batch2.flame_events.push_back(
+      MakeSpan(Phase::kComplete, 0, 1, 11, "op_async_fusion", 110.0, 60.0));
+  data_provider_.MarkFinishingIncrementalLoad();
+  data_provider_.AppendTraceEventsIncremental(std::move(batch2), timeline_);
+  data_provider_.FinishIncrementalLoad();
+
+  const FlameChartTimelineData& data = timeline_.timeline_data();
+  bool found_pid1_async = false;
+  for (size_t i = 0; i < data.total_events(); ++i) {
+    if (data.GetEntryName(i) == "Source code" &&
+        data.GetEntryHloModule(i) == "mod_async(7)") {
+      found_pid1_async = true;
+      const absl::flat_hash_map<std::string, std::string> args =
+          data.GetEntryArgs(i);
+      EXPECT_EQ(args.at(std::string(kHloModule)), "mod_async(7)");
+      EXPECT_EQ(args.at(std::string(kHloOp)), "op_async_fusion");
+    }
+  }
+  EXPECT_TRUE(found_pid1_async);
+}
+
+TEST_F(DataProviderTest, IncrementalAndNonIncrementalBranchCoverageEdges) {
+  // 1. RemapGroupIdRunsAfterCompactionForTesting: OOB kept_idx >= n and
+  // duplicate kept_idx < seg_begin inside a run.
+  {
+    GroupIdRuns runs;
+    runs.AppendRange(0, 4, 10);
+    const std::vector<int32_t> old_to_new = {0, 1, 2, 3};
+    const std::vector<internal::GroupIdRelocationForTesting> relocs = {
+        {.kept_idx = 1, .source_idx = 99},  // cross-run -> advances seg_begin=2
+        {.kept_idx = 1, .source_idx = 2},   // kept_idx (1) < seg_begin (2)
+        {.kept_idx = 99, .source_idx = 0},  // kept_idx >= n
+    };
+    const GroupIdRuns remapped =
+        internal::RemapGroupIdRunsAfterCompactionForTesting(runs, old_to_new, 4,
+                                                            relocs);
+    EXPECT_EQ(remapped.Find(0), 10);
+    EXPECT_EQ(remapped.Find(1), std::nullopt);
+    EXPECT_EQ(remapped.Find(2), 10);
+    EXPECT_EQ(remapped.Find(3), 10);
+  }
+
+  // 2. RemapSparseUidColumnAfterCompaction: compact a track whose events all
+  // carry non-zero serials so coalesced relocations hit both kept_idx ==
+  // old_idx and trailing UIDs after all relocations.
+  {
+    DataProvider dp;
+    Timeline tl(palette_);
+    dp.BeginIncrementalLoad(tl);
+    ParsedTraceEvents batch;
+    constexpr int kCount = 270000;
+    batch.flame_events.reserve(kCount + 2);
+    batch.flame_events.push_back(CreateProcessEvent(1, "TPU:0"));
+    batch.flame_events.push_back(CreateThreadEvent(1, 1, "T1"));
+    for (int i = 0; i < kCount; ++i) {
+      TraceEvent ev =
+          MakeSpan(Phase::kComplete, i + 1, 1, 1, "uid_op",
+                   static_cast<double>(i) * 2.0, (i % 10 == 5) ? 1.5 : 0.5);
+      ev.has_serial = true;
+      ev.serial = static_cast<uint32_t>(i + 100);
+      batch.flame_events.push_back(std::move(ev));
+    }
+    dp.MarkFinishingIncrementalLoad();
+    dp.AppendTraceEventsIncremental(std::move(batch), tl);
+    dp.FinishIncrementalLoad();
+    EXPECT_TRUE(dp.was_compacted());
+    const FlameChartTimelineData& compacted_data = tl.timeline_data();
+    EXPECT_FALSE(compacted_data.non_zero_uids_by_event_index.empty());
+    ASSERT_EQ(compacted_data.non_zero_uids_by_event_index.size(),
+              compacted_data.total_events());
+    for (size_t i = 0; i < compacted_data.total_events(); ++i) {
+      const uint32_t expected_uid =
+          static_cast<uint32_t>(compacted_data.entry_event_ids[i] - 1 + 100);
+      EXPECT_EQ(compacted_data.non_zero_uids_by_event_index.Find(i),
+                expected_uid);
+    }
+  }
+
+  // 3. IngestFlowAndCounterEvents: async flow, synthetic open-span tid flow,
+  // and duplicate existing flow_id after kMaxIncrementalFlowEvents (16384).
+  {
+    DataProvider dp;
+    Timeline tl(palette_);
+    dp.BeginIncrementalLoad(tl);
+    ParsedTraceEvents b;
+    b.flow_events.reserve(16395);
+    b.flame_events.push_back(CreateProcessEvent(1, "P1"));
+    b.flame_events.push_back(CreateThreadEvent(1, 1, "T1"));
+    b.flame_events.push_back(
+        MakeSpan(Phase::kComplete, 1, 1, 1, "op", 10.0, 5.0));
+    TraceEvent async_flow =
+        MakeSpan(Phase::kFlowStart, 0, 1, 1, "A", 10.0, 0.0);
+    async_flow.is_async = true;
+    async_flow.flow_id = 1;
+    async_flow.has_flow_id = true;
+    b.flow_events.push_back(std::move(async_flow));
+    constexpr ThreadId kTestSyntheticOpenSpanTidBit = 0x8000000000000000ULL;
+    TraceEvent synth_flow =
+        MakeSpan(Phase::kFlowStart, 0, 1, kTestSyntheticOpenSpanTidBit | 1, "",
+                 11.0, 0.0);
+    synth_flow.flow_id = 2;
+    synth_flow.has_flow_id = true;
+    b.flow_events.push_back(std::move(synth_flow));
+    for (uint64_t f = 100; f < 100 + 16386; ++f) {
+      TraceEvent fe = MakeSpan(Phase::kFlowStart, 0, 1, 1, "", 12.0, 0.0);
+      fe.flow_id = f;
+      fe.has_flow_id = true;
+      b.flow_events.push_back(std::move(fe));
+    }
+    // Existing flow_id (100) added after cap is reached -> still ingested.
+    TraceEvent dup_existing = MakeSpan(Phase::kFlowEnd, 0, 1, 1, "", 15.0, 0.0);
+    dup_existing.flow_id = 100;
+    dup_existing.has_flow_id = true;
+    b.flow_events.push_back(std::move(dup_existing));
+    dp.MarkFinishingIncrementalLoad();
+    dp.AppendTraceEventsIncremental(std::move(b), tl);
+    dp.FinishIncrementalLoad();
+    EXPECT_FALSE(tl.timeline_data().flow_lines.empty());
+  }
+
+  // 4. UpdateTimeRanges (old_dur < 1e6 with full_timespan; old_dur >= 1e6
+  // without full_timespan: <= 1.15x, > 1.15x, and is_finishing) + FlushTimeline
+  // new group key in timeline_data().groups.
+  {
+    DataProvider dp;
+    Timeline tl(palette_);
+    dp.BeginIncrementalLoad(tl);
+    ParsedTraceEvents b1;
+    b1.full_timespan = std::make_pair(0.0, 500.0);  // 500,000 us < 1e6.
+    b1.flame_events.push_back(CreateProcessEvent(1, "P1"));
+    b1.flame_events.push_back(CreateThreadEvent(1, 1, "T1"));
+    b1.flame_events.push_back(
+        MakeSpan(Phase::kComplete, 1, 1, 1, "a", 10.0, 10.0));
+    dp.AppendTraceEventsIncremental(std::move(b1), tl);
+    // Inject a synthetic group key absent from last_emitted_expanded_states,
+    // then materialize that process in batch 2 to confirm expanded state is
+    // retained across the flush.
+    {
+      FlameChartTimelineData mutated = tl.timeline_data();
+      mutated.groups.push_back({.type = Group::Type::kFlame,
+                                .name = "InjectedGroup",
+                                .expanded = true});
+      tl.SetTimelineData(std::move(mutated));
+    }
+    ParsedTraceEvents b2;
+    b2.full_timespan = std::make_pair(0.0, 600.0);  // old_dur < 1e6 rescales.
+    b2.flame_events.push_back(CreateProcessEvent(2, "InjectedGroup"));
+    b2.flame_events.push_back(CreateThreadEvent(2, 1, "T2"));
+    b2.flame_events.push_back(
+        MakeSpan(Phase::kComplete, 2, 1, 1, "b", 550000.0, 10.0));
+    b2.flame_events.push_back(
+        MakeSpan(Phase::kComplete, 3, 2, 1, "c", 560000.0, 10.0));
+    dp.AppendTraceEventsIncremental(std::move(b2), tl);
+    EXPECT_DOUBLE_EQ(tl.visible_range().end(), 600000.0);
+    bool found_injected_group = false;
+    for (const Group& group : tl.timeline_data().groups) {
+      if (group.name == "InjectedGroup") {
+        found_injected_group = true;
+        EXPECT_TRUE(group.expanded);
+      }
+    }
+    EXPECT_TRUE(found_injected_group);
+    dp.FinishIncrementalLoad();
+  }
+  {
+    DataProvider dp;
+    Timeline tl(palette_);
+    dp.BeginIncrementalLoad(tl);
+    ParsedTraceEvents b1;
+    b1.flame_events.push_back(CreateProcessEvent(1, "P1"));
+    b1.flame_events.push_back(CreateThreadEvent(1, 1, "T1"));
+    b1.flame_events.push_back(
+        MakeSpan(Phase::kComplete, 1, 1, 1, "a", 0.0, 2000000.0));
+    dp.AppendTraceEventsIncremental(std::move(b1), tl);
+    EXPECT_DOUBLE_EQ(tl.visible_range().end(), 2000000.0);
+
+    ParsedTraceEvents b2;
+    b2.flame_events.push_back(
+        MakeSpan(Phase::kComplete, 2, 1, 1, "b", 2050000.0, 10.0));  // <=1.15x
+    dp.AppendTraceEventsIncremental(std::move(b2), tl);
+    EXPECT_DOUBLE_EQ(tl.visible_range().end(), 2000000.0);
+
+    ParsedTraceEvents b3;
+    b3.flame_events.push_back(
+        MakeSpan(Phase::kComplete, 3, 1, 1, "c", 2500000.0, 10.0));  // >1.15x
+    dp.AppendTraceEventsIncremental(std::move(b3), tl);
+    EXPECT_DOUBLE_EQ(tl.visible_range().end(), 2500010.0);
+
+    ParsedTraceEvents b4;
+    b4.flame_events.push_back(
+        MakeSpan(Phase::kComplete, 4, 1, 1, "d", 2600000.0,
+                 10.0));  // finishing (>=2% tolerance, <=1.15x, <=3 s cap)
+    dp.MarkFinishingIncrementalLoad();
+    dp.AppendTraceEventsIncremental(std::move(b4), tl);
+    dp.FinishIncrementalLoad();
+    EXPECT_DOUBLE_EQ(tl.visible_range().end(), 2600010.0);
+  }
+
+  // 5. Empty ProcessTraceEvents (clearing stale data_time_range_, ignoring
+  // visible_range_from_url, and applying full_timespan), Phase::kFlowStart
+  // without flow_id in flame_events, and GetProcessMappings filtering "/" and
+  // empty process names.
+  {
+    DataProvider dp;
+    Timeline tl(palette_);
+    tl.set_data_time_range({100.0, 500.0});
+    ParsedTraceEvents empty_plain;
+    dp.ProcessTraceEvents(empty_plain, tl);
+    EXPECT_EQ(tl.visible_range(), TimeRange::Zero());
+    EXPECT_EQ(tl.data_time_range(), TimeRange::Zero());
+
+    ParsedTraceEvents empty_url;
+    empty_url.visible_range_from_url = std::make_pair(1.0, 2.0);
+    dp.ProcessTraceEvents(empty_url, tl);
+    EXPECT_EQ(tl.visible_range(), TimeRange::Zero());
+    EXPECT_EQ(tl.data_time_range(), TimeRange::Zero());
+
+    ParsedTraceEvents empty_timespan;
+    empty_timespan.full_timespan = std::make_pair(1.0, 5.0);
+    dp.ProcessTraceEvents(empty_timespan, tl);
+    EXPECT_EQ(tl.visible_range(), TimeRange::Zero());
+    EXPECT_EQ(tl.data_time_range(), (TimeRange{1000.0, 5000.0}));
+
+    ParsedTraceEvents misc;
+    misc.flame_events.push_back(CreateProcessEvent(1, "/device:TPU:0"));
+    misc.flame_events.push_back(CreateProcessEvent(2, " leading_space"));
+    misc.flame_events.push_back(CreateProcessEvent(3, "host0 /device:TPU:0"));
+    misc.flame_events.push_back(
+        MakeSpan(Phase::kFlowStart, 0, 3, 1, "", 10.0, 0.0));  // no flow_id
+    misc.flame_events.push_back(
+        MakeSpan(Phase::kComplete, 1, 3, 1, "op", 10.0, 5.0));
+    dp.ProcessTraceEvents(misc, tl);
+    const absl::flat_hash_map<ProcessId, std::string> mappings =
+        dp.GetProcessMappings();
+    EXPECT_EQ(mappings.size(), 1u);
+    EXPECT_EQ(mappings.at(3), "host0");
+  }
+
+  // 6. EnforceGlobalCachedEventBudget (exempt_events > kMaxGlobalCachedEvents
+  // with compactable_events == 0, then with compactable async track only so
+  // compactable_target == 0 and CompactTrackMap(sync) == false) +
+  // ShouldFlushTimeline (> 250k flushed + >= 200k new with new process).
+  {
+    DataProvider dp;
+    Timeline tl(palette_);
+    absl::Time now = absl::UnixEpoch() + absl::Seconds(10);
+    dp.SetNowFnForTest([&]() { return now; });
+    dp.BeginIncrementalLoad(tl);
+
+    ParsedTraceEvents b1;
+    constexpr int kExemptCount = 360000;
+    b1.flame_events.reserve(kExemptCount + 2);
+    b1.flame_events.push_back(CreateProcessEvent(1, "TPU:0"));
+    b1.flame_events.push_back(
+        CreateThreadEvent(1, 1, std::string(kXlaModules)));
+    AppendSpanSeries(b1.flame_events, 1, 1, 1, "mod", kExemptCount);
+    ASSERT_TRUE(dp.AppendTraceEventsIncremental(std::move(b1), tl));
+
+    // Small batch after >250k flushed events (past cooldown) is throttled by
+    // (total_ingested - last_flushed) < min_events_between_flushes.
+    now += absl::Seconds(1);
+    ParsedTraceEvents b_small;
+    b_small.flame_events.push_back(
+        MakeSpan(Phase::kComplete, 999999, 1, 1, "mod_small", 1.0, 1.0));
+    EXPECT_FALSE(dp.AppendTraceEventsIncremental(std::move(b_small), tl));
+
+    // Advance clock past 250ms cooldown and add a new process with > 200k
+    // exempt events -> hits ShouldFlushTimeline with new_events >= 200k AND
+    // EnforceGlobalCachedEventBudget with exempt > 600k & compactable == 0.
+    now += absl::Seconds(1);
+    ParsedTraceEvents b2;
+    constexpr int kMoreExempt = 250000;
+    b2.flame_events.reserve(kMoreExempt + 2);
+    b2.flame_events.push_back(CreateProcessEvent(2, "TPU:1"));
+    b2.flame_events.push_back(
+        CreateThreadEvent(2, 1, std::string(kXlaModules)));
+    AppendSpanSeries(b2.flame_events, 1000000, 2, 1, "mod2", kMoreExempt);
+    ASSERT_TRUE(dp.AppendTraceEventsIncremental(std::move(b2), tl));
+    EXPECT_FALSE(dp.was_compacted());
+
+    // Now add an async track on PID 1 so compactable_events > 0 while
+    // exempt_events > kTargetGlobalCachedEvents (compactable_target == 0) and
+    // CompactTrackMap(cached_sync_tracks) returns false while async compacts.
+    now += absl::Seconds(1);
+    ParsedTraceEvents b3;
+    constexpr int kAsyncCount = 2000;
+    b3.flame_events.reserve(kAsyncCount);
+    for (int i = 0; i < kAsyncCount; ++i) {
+      TraceEvent ev = MakeSpan(Phase::kComplete, 2000000 + i, 1, 0, "AsyncOp",
+                               static_cast<double>(i) * 2.0, 1.0);
+      ev.is_async = true;
+      b3.flame_events.push_back(std::move(ev));
+    }
+    dp.MarkFinishingIncrementalLoad();
+    dp.AppendTraceEventsIncremental(std::move(b3), tl);
+    dp.FinishIncrementalLoad();
+    EXPECT_TRUE(dp.was_compacted());
+  }
+}
+
+TEST_F(DataProviderTest,
+       IncrementalThreadRoleRenameKeepsXlaModulesAndOpsMutuallyExclusive) {
+  data_provider_.BeginIncrementalLoad(timeline_);
+
+  // Batch 1 exercises three cases:
+  // - PID 1: Same-batch rename of (1, 10) from "XLA Modules" to "XLA Ops" with
+  //   complete events on (1, 10) must not clear `events` in Pass 1 before
+  //   Pass 1b reads `events.front()->ts`, and must clear the stale module role.
+  // - PID 2: Distinct TIDs (2, 10)="XLA Ops", (2, 11)="XLA Modules",
+  //   (2, 12)="Source code" must preserve each other's roles.
+  // - PID 3: Opposite order (3, 10)="XLA Modules" then (3, 11)="XLA Ops" must
+  //   also preserve (3, 10)'s module role.
+  ParsedTraceEvents batch1;
+  batch1.flame_events.push_back(CreateProcessEvent(1, "TPU:0"));
+  batch1.flame_events.push_back(CreateThreadEvent(1, 10, kXlaModules));
+  batch1.flame_events.push_back(CreateThreadEvent(1, 10, kXlaOps));
+  batch1.flame_events.push_back(CreateThreadEvent(1, 12, "Source code"));
+  batch1.flame_events.push_back(CreateThreadEvent(1, 13, "Worker"));
+  batch1.flame_events.push_back(
+      MakeSpan(Phase::kComplete, 0, 1, 10, "op_renamed", 100.0, 80.0));
+  batch1.flame_events.push_back(
+      MakeSpan(Phase::kComplete, 0, 1, 12, "src_from_ops", 110.0, 40.0));
+  batch1.flame_events.push_back(
+      MakeSpan(Phase::kComplete, 0, 1, 13, "worker_op", 110.0, 40.0));
+
+  batch1.flame_events.push_back(CreateProcessEvent(2, "TPU:1"));
+  batch1.flame_events.push_back(CreateThreadEvent(2, 10, kXlaOps));
+  batch1.flame_events.push_back(CreateThreadEvent(2, 11, kXlaModules));
+  batch1.flame_events.push_back(CreateThreadEvent(2, 12, "Source code"));
+  batch1.flame_events.push_back(
+      MakeSpan(Phase::kComplete, 0, 2, 11, "mod_p2(1)", 100.0, 100.0));
+  batch1.flame_events.push_back(
+      MakeSpan(Phase::kComplete, 0, 2, 10, "op_p2", 110.0, 70.0));
+  batch1.flame_events.push_back(
+      MakeSpan(Phase::kComplete, 0, 2, 12, "src_p2_b1", 120.0, 30.0));
+
+  batch1.flame_events.push_back(CreateProcessEvent(3, "TPU:2"));
+  batch1.flame_events.push_back(CreateThreadEvent(3, 10, kXlaModules));
+  batch1.flame_events.push_back(CreateThreadEvent(3, 11, kXlaOps));
+  batch1.flame_events.push_back(CreateThreadEvent(3, 12, "Source code"));
+  batch1.flame_events.push_back(
+      MakeSpan(Phase::kComplete, 0, 3, 10, "mod_p3(3)", 100.0, 100.0));
+  batch1.flame_events.push_back(
+      MakeSpan(Phase::kComplete, 0, 3, 11, "op_p3", 110.0, 70.0));
+  batch1.flame_events.push_back(
+      MakeSpan(Phase::kComplete, 0, 3, 12, "src_p3", 120.0, 30.0));
+
+  ASSERT_TRUE(data_provider_.AppendTraceEventsIncremental(std::move(batch1),
+                                                          timeline_));
+
+  // Verify PID 2 preserved both roles before Batch 2 renames (2, 10).
+  {
+    const FlameChartTimelineData& data = timeline_.timeline_data();
+    bool found_src_p2_b1 = false;
+    for (size_t i = 0; i < data.total_events(); ++i) {
+      if (data.GetEntryName(i) == "src_p2_b1") {
+        found_src_p2_b1 = true;
+        EXPECT_EQ(data.GetEntryHloModule(i), "mod_p2(1)");
+        const absl::flat_hash_map<std::string, std::string> args =
+            data.GetEntryArgs(i);
+        EXPECT_EQ(args.at(std::string(kHloOp)), "op_p2");
+      }
+    }
+    EXPECT_TRUE(found_src_p2_b1);
+  }
+
+  // Batch 2: Cross-batch rename of (2, 10) from "XLA Ops" to "XLA Modules"
+  // with complete events on (2, 10) must clear the stale XLA Ops role so Pass
+  // 1b skips (2, 10) after Pass 1 clears its batch events.
+  ParsedTraceEvents batch2;
+  batch2.flame_events.push_back(CreateThreadEvent(2, 10, kXlaModules));
+  batch2.flame_events.push_back(
+      MakeSpan(Phase::kComplete, 0, 2, 10, "mod_renamed(2)", 300.0, 100.0));
+  batch2.flame_events.push_back(
+      MakeSpan(Phase::kComplete, 0, 2, 12, "src_p2_b2", 310.0, 40.0));
+  data_provider_.MarkFinishingIncrementalLoad();
+  data_provider_.AppendTraceEventsIncremental(std::move(batch2), timeline_);
+  data_provider_.FinishIncrementalLoad();
+
+  const FlameChartTimelineData& data = timeline_.timeline_data();
+  bool found_src_from_ops = false;
+  bool found_worker_op = false;
+  bool found_src_p2_b1 = false;
+  bool found_src_p2_b2 = false;
+  bool found_src_p3 = false;
+  for (size_t i = 0; i < data.total_events(); ++i) {
+    const absl::string_view name = data.GetEntryName(i);
+    const absl::flat_hash_map<std::string, std::string> args =
+        data.GetEntryArgs(i);
+    if (name == "src_from_ops") {
+      found_src_from_ops = true;
+      EXPECT_EQ(data.GetEntryHloModule(i), kHloModuleDefault);
+      EXPECT_EQ(args.at(std::string(kHloOp)), "op_renamed");
+    } else if (name == "worker_op") {
+      found_worker_op = true;
+      EXPECT_EQ(data.GetEntryHloModule(i), kHloModuleDefault);
+    } else if (name == "src_p2_b1") {
+      found_src_p2_b1 = true;
+      // Thread (2, 10) switched from XLA Ops to XLA Modules, so its Batch-1
+      // span `op_p2` now resolves as `src_p2_b1`'s HLO module while stale
+      // `hlo_op` is cleared.
+      EXPECT_EQ(data.GetEntryHloModule(i), "op_p2");
+      EXPECT_FALSE(args.contains(std::string(kHloOp)));
+    } else if (name == "src_p2_b2") {
+      found_src_p2_b2 = true;
+      EXPECT_EQ(data.GetEntryHloModule(i), "mod_renamed(2)");
+      EXPECT_FALSE(args.contains(std::string(kHloOp)));
+    } else if (name == "src_p3") {
+      found_src_p3 = true;
+      EXPECT_EQ(data.GetEntryHloModule(i), "mod_p3(3)");
+      EXPECT_EQ(args.at(std::string(kHloOp)), "op_p3");
+    }
+  }
+  EXPECT_TRUE(found_src_from_ops);
+  EXPECT_TRUE(found_worker_op);
+  EXPECT_TRUE(found_src_p2_b1);
+  EXPECT_TRUE(found_src_p2_b2);
+  EXPECT_TRUE(found_src_p3);
+}
+
+TEST_F(DataProviderTest, FlowFallbackToAsyncTrackAndTimeOriginClamp) {
+  ParsedTraceEvents parsed;
+  parsed.flame_events = {
+      {.ph = Phase::kComplete,
+       .pid = 1,
+       .tid = 10,
+       .name = "SyncOp",
+       .ts = 10.0,
+       .dur = 10.0},
+      {.ph = Phase::kComplete,
+       .pid = 1,
+       .tid = 99,
+       .name = "AsyncOtherTid",
+       .ts = 100.0,
+       .dur = 50.0,
+       .id = "AsyncOtherTid",
+       .is_async = true},
+      {.ph = Phase::kComplete,
+       .pid = 1,
+       .tid = 10,
+       .name = "AsyncMatchingTid",
+       .ts = 100.0,
+       .dur = 50.0,
+       .id = "AsyncMatchingTid",
+       .is_async = true},
+      {.ph = Phase::kComplete,
+       .pid = 1,
+       .tid = 10,
+       .name = "AsyncUnrelated",
+       .ts = 10.0,
+       .dur = 10.0,
+       .id = "AsyncUnrelated",
+       .is_async = true},
+  };
+  TraceEvent async_flow_start = CreateFlowEvent(
+      Phase::kFlowStart, 3, 1, 10, "AsyncUnrelated", 120.0, "99");
+  async_flow_start.is_async = true;
+  TraceEvent async_flow_end =
+      CreateFlowEvent(Phase::kFlowEnd, 4, 1, 10, "AsyncUnrelated", 140.0, "99");
+  async_flow_end.is_async = true;
+  parsed.flow_events = {
+      CreateFlowEvent(Phase::kFlowStart, 1, 1, 10, "flow_start", 120.0, "42"),
+      CreateFlowEvent(Phase::kFlowEnd, 2, 1, 10, "flow_end", 500.0, "42"),
+      async_flow_start,
+      async_flow_end,
+  };
+  // 1e12 ms * 1e9 ps/ms = 1e21 ps >= 2^64, exercising DoublePsToUint64 clamp.
+  parsed.full_timespan = std::make_pair(1e12, 2e12);
+
+  data_provider_.ProcessTraceEvents(parsed, timeline_);
+
+  const FlameChartTimelineData& data = timeline_.timeline_data();
+  EXPECT_EQ(data.time_origin_ps, std::numeric_limits<uint64_t>::max());
+
+  int sync_level = -1;
+  int async_matching_level = -1;
+  int async_unrelated_level = -1;
+  for (const Group& group : data.groups) {
+    if (group.type == Group::Type::kFlame && group.tid == 10 &&
+        group.name == "AsyncMatchingTid") {
+      async_matching_level = group.start_level;
+    } else if (group.type == Group::Type::kFlame && group.tid == 10 &&
+               group.name == "AsyncUnrelated") {
+      async_unrelated_level = group.start_level;
+    } else if (group.type == Group::Type::kFlame && group.tid == 10 &&
+               group.name != "AsyncOtherTid") {
+      sync_level = group.start_level;
+    }
+  }
+  ASSERT_GE(sync_level, 0);
+  ASSERT_GE(async_matching_level, 0);
+  ASSERT_GE(async_unrelated_level, 0);
+  ASSERT_NE(async_unrelated_level, async_matching_level);
+  ASSERT_EQ(data.flow_lines.size(), 2u);
+  ASSERT_TRUE(data.flow_lines_by_flow_id.contains("42"));
+  EXPECT_EQ(data.flow_lines_by_flow_id.at("42")[0].source_level,
+            async_matching_level);
+  EXPECT_EQ(data.flow_lines_by_flow_id.at("42")[0].target_level, sync_level);
+  // Uncovered async flow endpoints must stay on their own track rather than
+  // falling back to a sibling async track sharing `(pid, tid)`.
+  ASSERT_TRUE(data.flow_lines_by_flow_id.contains("99"));
+  EXPECT_EQ(data.flow_lines_by_flow_id.at("99")[0].source_level,
+            async_unrelated_level);
+  EXPECT_EQ(data.flow_lines_by_flow_id.at("99")[0].target_level,
+            async_unrelated_level);
+
+  // Negative and non-finite `full_timespan->first` clamp to 0 ps.
+  for (const double bad_start_ms :
+       {-5.0, std::numeric_limits<double>::quiet_NaN(),
+        std::numeric_limits<double>::infinity()}) {
+    ParsedTraceEvents clamped;
+    clamped.flame_events = {
+        {.ph = Phase::kComplete,
+         .pid = 1,
+         .tid = 10,
+         .name = "Op",
+         .ts = 10.0,
+         .dur = 5.0},
+    };
+    clamped.full_timespan = std::make_pair(bad_start_ms, 100.0);
+    DataProvider dp;
+    Timeline tl(palette_);
+    dp.ProcessTraceEvents(clamped, tl);
+    EXPECT_EQ(tl.timeline_data().time_origin_ps, 0u);
+  }
+}
+
+TEST_F(DataProviderTest,
+       IncrementalThreadRoleRenameFromModulesToOpsRefreshesCachedModules) {
+  data_provider_.BeginIncrementalLoad(timeline_);
+
+  ParsedTraceEvents batch1;
+  batch1.flame_events.push_back(CreateProcessEvent(1, "TPU:0"));
+  batch1.flame_events.push_back(CreateThreadEvent(1, 10, kXlaModules));
+  batch1.flame_events.push_back(CreateThreadEvent(1, 12, "Source code"));
+  batch1.flame_events.push_back(
+      MakeSpan(Phase::kComplete, 0, 1, 10, "mod_initial(1)", 100.0, 200.0));
+  batch1.flame_events.push_back(
+      MakeSpan(Phase::kComplete, 0, 1, 12, "src_b1", 120.0, 30.0));
+  ASSERT_TRUE(data_provider_.AppendTraceEventsIncremental(std::move(batch1),
+                                                          timeline_));
+
+  // Batch 2 renames (1, 10) from XLA Modules to XLA Ops, erasing PID 1 from
+  // `xla_modules_tids`. Cached `src_b1` must clear its stale module and pick up
+  // `mod_initial(1)` as its HLO op.
+  ParsedTraceEvents batch2;
+  batch2.flame_events.push_back(CreateThreadEvent(1, 10, kXlaOps));
+  batch2.flame_events.push_back(
+      MakeSpan(Phase::kComplete, 0, 1, 12, "src_b2", 160.0, 20.0));
+  data_provider_.MarkFinishingIncrementalLoad();
+  data_provider_.AppendTraceEventsIncremental(std::move(batch2), timeline_);
+  data_provider_.FinishIncrementalLoad();
+
+  const FlameChartTimelineData& data = timeline_.timeline_data();
+  bool found_b1 = false;
+  bool found_b2 = false;
+  for (size_t i = 0; i < data.total_events(); ++i) {
+    const absl::string_view name = data.GetEntryName(i);
+    const absl::flat_hash_map<std::string, std::string> args =
+        data.GetEntryArgs(i);
+    if (name == "src_b1") {
+      found_b1 = true;
+      EXPECT_EQ(data.GetEntryHloModule(i), kHloModuleDefault);
+      EXPECT_EQ(args.at(std::string(kHloOp)), "mod_initial(1)");
+    } else if (name == "src_b2") {
+      found_b2 = true;
+      EXPECT_EQ(data.GetEntryHloModule(i), kHloModuleDefault);
+      EXPECT_EQ(args.at(std::string(kHloOp)), "mod_initial(1)");
+    }
+  }
+  EXPECT_TRUE(found_b1);
+  EXPECT_TRUE(found_b2);
+}
+
+TEST_F(DataProviderTest,
+       EmptyRawHloOpDoesNotShadowDeferredRefreshOrLeaveEmptySparseArgs) {
+  data_provider_.BeginIncrementalLoad(timeline_);
+
+  // Batch 1: "Source code" spans carry explicit empty `"hlo_op": ""` before
+  // `XLA Ops` arrives, plus an `XLA Ops`-like event on another PID later.
+  ParsedTraceEvents batch1;
+  batch1.flame_events.push_back(CreateProcessEvent(1, "TPU:0"));
+  batch1.flame_events.push_back(CreateThreadEvent(1, 12, "Source code"));
+  TraceEvent src_sole =
+      MakeSpan(Phase::kComplete, 1, 1, 12, "src_sole_empty_op", 110.0, 20.0);
+  src_sole.args[std::string(kHloOp)] = "";
+  TraceEvent src_with_extra =
+      MakeSpan(Phase::kComplete, 2, 1, 12, "src_with_extra", 135.0, 15.0);
+  src_with_extra.args[std::string(kHloOp)] = "";
+  src_with_extra.args["extra"] = "kept";
+  batch1.flame_events.push_back(std::move(src_sole));
+  batch1.flame_events.push_back(std::move(src_with_extra));
+  ASSERT_TRUE(data_provider_.AppendTraceEventsIncremental(std::move(batch1),
+                                                          timeline_));
+  // Sole empty `hlo_op` must not leave an empty map in `sparse_entry_args`.
+  for (const auto& [idx, arg_map] :
+       timeline_.timeline_data().sparse_entry_args) {
+    EXPECT_FALSE(arg_map.empty());
+  }
+
+  // Batch 2: `XLA Ops` arrives covering both Source code spans, plus an XLA Ops
+  // span carrying sole `{"hlo_op": ""}` whose resolved op comes from `name`.
+  ParsedTraceEvents batch2;
+  batch2.flame_events.push_back(CreateThreadEvent(1, 11, kXlaOps));
+  TraceEvent xla_op =
+      MakeSpan(Phase::kComplete, 3, 1, 11, "resolved_fusion", 100.0, 100.0);
+  xla_op.args[std::string(kHloOp)] = "";
+  batch2.flame_events.push_back(std::move(xla_op));
+  data_provider_.MarkFinishingIncrementalLoad();
+  data_provider_.AppendTraceEventsIncremental(std::move(batch2), timeline_);
+  data_provider_.FinishIncrementalLoad();
+
+  const FlameChartTimelineData& data = timeline_.timeline_data();
+  for (const auto& [idx, arg_map] : data.sparse_entry_args) {
+    EXPECT_FALSE(arg_map.empty());
+  }
+  bool found_sole = false;
+  bool found_extra = false;
+  bool found_xla_op = false;
+  for (size_t i = 0; i < data.total_events(); ++i) {
+    const absl::string_view name = data.GetEntryName(i);
+    const absl::flat_hash_map<std::string, std::string> args =
+        data.GetEntryArgs(i);
+    if (name == "src_sole_empty_op") {
+      found_sole = true;
+      EXPECT_EQ(args.at(std::string(kHloOp)), "resolved_fusion");
+    } else if (name == "src_with_extra") {
+      found_extra = true;
+      EXPECT_EQ(args.at(std::string(kHloOp)), "resolved_fusion");
+      EXPECT_EQ(args.at("extra"), "kept");
+    } else if (name == "resolved_fusion") {
+      found_xla_op = true;
+      EXPECT_EQ(args.at(std::string(kHloOp)), "resolved_fusion");
+    }
+  }
+  EXPECT_TRUE(found_sole);
+  EXPECT_TRUE(found_extra);
+  EXPECT_TRUE(found_xla_op);
+}
+
+TEST_F(DataProviderTest,
+       CompactionPrunesEvictedStringsFromHloOpAndModuleTables) {
+  Timeline tl(palette_);
+  tl.set_incremental_fetch_enabled(true);
+  DataProvider dp;
+  dp.BeginIncrementalLoad(tl);
+
+  constexpr int kCount = 263000;
+  ParsedTraceEvents batch;
+  batch.flame_events.reserve(kCount + 2);
+  batch.flame_events.push_back(CreateProcessEvent(1, "TPU:0"));
+  batch.flame_events.push_back(CreateThreadEvent(1, 1, kXlaOps));
+  for (int i = 0; i < kCount; ++i) {
+    // Sub-bucket representatives (i % 16 == 3, dur = 0.9) survive compaction
+    // while short siblings (dur = 0.01) are evicted. Give evicted events unique
+    // op/module names that must not remain in `hlo_op_table` or
+    // `hlo_module_table`.
+    const bool keep_long = (i % 16 == 3);
+    TraceEvent ev =
+        MakeSpan(Phase::kComplete, i + 1, 1, 1,
+                 keep_long ? "kept_op" : absl::StrCat("evicted_op_", i % 500),
+                 static_cast<double>(i), keep_long ? 0.9 : 0.01);
+    ev.args[std::string(kHloModule)] =
+        keep_long ? "kept_mod" : absl::StrCat("evicted_mod_", i % 500);
+    batch.flame_events.push_back(std::move(ev));
+  }
+  dp.MarkFinishingIncrementalLoad();
+  dp.AppendTraceEventsIncremental(std::move(batch), tl);
+  dp.FinishIncrementalLoad();
+
+  ASSERT_TRUE(dp.was_compacted());
+  const FlameChartTimelineData& data = tl.timeline_data();
+  // Every non-empty string in `hlo_op_table` and `hlo_module_table` must be
+  // referenced by at least one surviving entry.
+  std::vector<bool> op_used(data.hlo_op_table.size(), false);
+  std::vector<bool> mod_used(data.hlo_module_table.size(), false);
+  for (size_t i = 0; i < data.total_events(); ++i) {
+    ASSERT_LT(data.entry_hlo_op_indices[i], data.hlo_op_table.size());
+    ASSERT_LT(data.entry_hlo_module_indices[i], data.hlo_module_table.size());
+    op_used[data.entry_hlo_op_indices[i]] = true;
+    mod_used[data.entry_hlo_module_indices[i]] = true;
+  }
+  for (size_t idx = 1; idx < data.hlo_op_table.size(); ++idx) {
+    EXPECT_TRUE(op_used[idx])
+        << "Unreferenced hlo_op_table entry: " << data.hlo_op_table[idx];
+  }
+  for (size_t idx = 1; idx < data.hlo_module_table.size(); ++idx) {
+    EXPECT_TRUE(mod_used[idx])
+        << "Unreferenced hlo_module_table entry: "
+        << data.hlo_module_table[idx];
+  }
+}
+
+TEST_F(DataProviderTest,
+       Wide64BitSerialPreservedWithoutTruncationAndHasFlowIdRespected) {
+  constexpr uint64_t kMultipleOf2Pow32 = uint64_t{1} << 32;
+  constexpr uint64_t kWideSerial = (uint64_t{1} << 32) + 42;
+
+  ParsedTraceEvents parsed;
+  parsed.flame_events.push_back(CreateProcessEvent(1, "P1"));
+  parsed.flame_events.push_back(CreateThreadEvent(1, 1, "T1"));
+  TraceEvent ev_mult = MakeSpan(Phase::kComplete, 1, 1, 1, "mult", 10.0, 5.0);
+  ev_mult.has_serial = true;
+  ev_mult.serial = kMultipleOf2Pow32;
+  TraceEvent ev_wide = MakeSpan(Phase::kComplete, 2, 1, 1, "wide", 20.0, 5.0);
+  ev_wide.has_serial = true;
+  ev_wide.serial = kWideSerial;
+  ev_wide.args["extra"] = "v";
+  TraceEvent ev_no_flow_flag =
+      MakeSpan(Phase::kComplete, 3, 1, 1, "no_flow_flag", 30.0, 5.0);
+  ev_no_flow_flag.flow_id = 777;
+  ev_no_flow_flag.has_flow_id = false;
+  parsed.flame_events.push_back(std::move(ev_mult));
+  parsed.flame_events.push_back(std::move(ev_wide));
+  parsed.flame_events.push_back(std::move(ev_no_flow_flag));
+
+  data_provider_.ProcessTraceEvents(parsed, timeline_);
+  const FlameChartTimelineData& data = timeline_.timeline_data();
+  ASSERT_EQ(data.total_events(), 3u);
+  EXPECT_EQ(data.GetEntryArgs(0).at("uid"), absl::StrCat(kMultipleOf2Pow32));
+  EXPECT_EQ(data.GetEntryArgs(1).at("uid"), absl::StrCat(kWideSerial));
+  EXPECT_EQ(data.GetEntryArgs(1).at("extra"), "v");
+  EXPECT_TRUE(data.flow_ids_by_event_index.empty());
+}
+
+TEST_F(DataProviderTest,
+       IncrementalFlushAppliesPrepareTimelineDataForCommit) {
+  data_provider_.BeginIncrementalLoad(timeline_);
+  ParsedTraceEvents batch;
+  batch.flame_events.push_back(CreateProcessEvent(1, "P1"));
+  batch.flame_events.push_back(CreateThreadEvent(1, 1, "T1"));
+  batch.flame_events.push_back(CreateThreadEvent(1, 2, "T2"));
+  // Emit 5 distinct names across two threads so `interned_string_pool` (size 6)
+  // and `entry_start_times` (size 5) would have slack capacity without
+  // `ShrinkToFit()`.
+  batch.flame_events.push_back(
+      MakeSpan(Phase::kComplete, 1, 1, 1, "op1", 10.0, 5.0));
+  batch.flame_events.push_back(
+      MakeSpan(Phase::kComplete, 2, 1, 1, "op2", 20.0, 5.0));
+  batch.flame_events.push_back(
+      MakeSpan(Phase::kComplete, 3, 1, 1, "op3", 30.0, 5.0));
+  batch.flame_events.push_back(
+      MakeSpan(Phase::kComplete, 4, 1, 2, "op4", 40.0, 5.0));
+  batch.flame_events.push_back(
+      MakeSpan(Phase::kComplete, 5, 1, 2, "op5", 50.0, 5.0));
+  data_provider_.MarkFinishingIncrementalLoad();
+  ASSERT_TRUE(
+      data_provider_.AppendTraceEventsIncremental(std::move(batch), timeline_));
+  data_provider_.FinishIncrementalLoad();
+
+  const FlameChartTimelineData& data = timeline_.timeline_data();
+  ASSERT_EQ(data.total_events(), 5u);
+  ASSERT_EQ(data.interned_string_pool.size(), 6u);
+  EXPECT_EQ(data.interned_string_pool.capacity(),
+            data.interned_string_pool.size());
+  EXPECT_EQ(data.entry_start_times.capacity(), data.entry_start_times.size());
+}
+
 }  // namespace
 }  // namespace traceviewer

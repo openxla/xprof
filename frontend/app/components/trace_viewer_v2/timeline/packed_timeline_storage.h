@@ -1163,6 +1163,13 @@ class SparseUidColumn {
   absl::Span<const uint32_t> uids() const { return uids_; }
   size_t AllocatedBytes() const;
 
+  friend bool operator==(const SparseUidColumn& a, const SparseUidColumn& b) {
+    return a.indices_ == b.indices_ && a.uids_ == b.uids_;
+  }
+  friend bool operator!=(const SparseUidColumn& a, const SparseUidColumn& b) {
+    return !(a == b);
+  }
+
  private:
   void InsertSorted(uint32_t event_index, uint32_t uid);
   void RecomputeMaxUid();

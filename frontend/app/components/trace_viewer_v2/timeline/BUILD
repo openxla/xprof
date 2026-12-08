@@ -317,14 +317,17 @@ wasm_cc_library(
     name = "data_provider",
     srcs = [
         "data_provider.cc",
+        "data_provider_internal.h",
     ],
     hdrs = ["data_provider.h"],
     deps = [
         ":constants",
+        ":staged_packed_track",
         ":time_range",
         ":timeline",
         "@com_google_absl//absl/algorithm:container",
         "@com_google_absl//absl/base:no_destructor",
+        "@com_google_absl//absl/base:nullability",
         "@com_google_absl//absl/container:btree",
         "@com_google_absl//absl/container:flat_hash_map",
         "@com_google_absl//absl/container:flat_hash_set",

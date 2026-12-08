@@ -1404,21 +1404,6 @@ TEST_F(TimelineCompactionImGuiFixture,
          d.groups.push_back(std::move(group));
          return VectorBytes(d.groups[0].local_name_ids);
        }},
-      {"entry_serials",
-       [](FlameChartTimelineData& d, const std::string&) {
-         d.entry_serials.push_back(1ULL);
-         return VectorBytes(d.entry_serials);
-       }},
-      {"entry_arg_flags",
-       [](FlameChartTimelineData& d, const std::string&) {
-         d.entry_arg_flags.push_back(1u);
-         return VectorBytes(d.entry_arg_flags);
-       }},
-      {"entry_hlo_module_ids",
-       [](FlameChartTimelineData& d, const std::string&) {
-         d.entry_hlo_module_ids.push_back(1u);
-         return VectorBytes(d.entry_hlo_module_ids);
-       }},
       {"level_event_indices",
        [](FlameChartTimelineData& d, const std::string&) {
          d.level_event_indices.push_back(0);
@@ -1455,12 +1440,6 @@ TEST_F(TimelineCompactionImGuiFixture,
        [](FlameChartTimelineData& d, const std::string& heap_str) {
          d.hlo_op_table.push_back(heap_str);
          return VectorBytes(d.hlo_op_table) + HeapStrBytes(d.hlo_op_table[0]);
-       }},
-      {"hlo_module_names",
-       [](FlameChartTimelineData& d, const std::string& heap_str) {
-         d.hlo_module_names.push_back(heap_str);
-         return VectorBytes(d.hlo_module_names) +
-                HeapStrBytes(d.hlo_module_names[0]);
        }},
       {"flow_line_ranges_by_flow_id",
        [](FlameChartTimelineData& d, const std::string&) {

@@ -4110,59 +4110,6 @@ TEST(TimelineTest, SetSearchQueryMatchesEntryArgsAndSparseEntryArgs) {
   EXPECT_EQ(timeline.get_search_results_count(), 0);
 }
 
-TEST(TimelineTest, SetSearchQueryMatchesLegacyColumnarEntryArgs) {
-  ColorPalette palette = ColorPalette::Default();
-  Timeline timeline(palette);
-  FlameChartTimelineData data;
-  data.groups.push_back({.name = "Legacy Group",
-                         .start_level = 0,
-                         .nesting_level = kThreadNestingLevel,
-                         .expanded = true,
-                         .pid = 1,
-                         .tid = 10});
-  data.level_offsets = {0, 2};
-  data.level_event_indices = {0, 1};
-  data.entry_names = {"legacy_op_zero", "legacy_op_one"};
-  data.entry_levels = {0, 0};
-  data.entry_start_times = {100.0, 200.0};
-  data.entry_total_times = {10.0, 10.0};
-  data.entry_event_ids = {10, 20};
-  // Legacy DataProvider columnar args (no interned_string_pool / packed cols).
-  data.entry_serials = {0, 654321};
-  data.entry_arg_flags = {
-      0,
-      FlameChartTimelineData::kEntryArgHasUid |
-          FlameChartTimelineData::kEntryArgHasGroupId |
-          FlameChartTimelineData::kEntryArgHloOpFromName,
-  };
-  data.hlo_module_names = {"legacy_jit_module"};
-  data.entry_hlo_module_ids = {0, 1};
-  data.sparse_entry_group_ids.Append(1, 7788);
-
-  timeline.SetTimelineData(std::move(data));
-
-  timeline.SetSearchQuery("654321");
-  EXPECT_EQ(timeline.get_search_results_count(), 1);
-  EXPECT_TRUE(timeline.get_matching_event_indices_for_test().contains(1));
-
-  timeline.SetSearchQuery("7788");
-  EXPECT_EQ(timeline.get_search_results_count(), 1);
-  EXPECT_TRUE(timeline.get_matching_event_indices_for_test().contains(1));
-
-  timeline.SetSearchQuery("legacy_jit_module");
-  EXPECT_EQ(timeline.get_search_results_count(), 1);
-  EXPECT_TRUE(timeline.get_matching_event_indices_for_test().contains(1));
-
-  timeline.SetSearchQuery(kHloOp);
-  EXPECT_EQ(timeline.get_search_results_count(), 1);
-  EXPECT_TRUE(timeline.get_matching_event_indices_for_test().contains(1));
-
-  // Event 0 has mod_id == 0 (synthetic kHloModuleDefault = "default"), which
-  // must not match search.
-  timeline.SetSearchQuery(kHloModuleDefault);
-  EXPECT_EQ(timeline.get_search_results_count(), 0);
-}
-
 struct SearchQueryRedrawCase {
   absl::string_view test_name;
   absl::string_view initial_query;
@@ -25114,11 +25061,10 @@ TEST_F(RealTimelineImGuiFixture,
 
 TEST(TimelineTest, GetEntryArgsOmitsGroupIdWhenRunMissing) {
   FlameChartTimelineData data;
-  data.entry_names.push_back("op");
-  data.entry_serials.push_back(0);
-  data.entry_hlo_module_ids.push_back(0);
-  data.entry_arg_flags.push_back(FlameChartTimelineData::kEntryArgHasGroupId);
+  data.entry_names = {"op0", "op1"};
+  data.sparse_entry_group_ids.Append(1, 7);
   EXPECT_FALSE(data.GetEntryArgs(0).contains("group_id"));
+  EXPECT_EQ(data.GetEntryArgs(1).at("group_id"), "7");
 }
 
 TEST_F(MockTimelineImGuiFixture,
@@ -25914,7 +25860,7 @@ TEST(TimelineTest, FlameChartTimelineDataReserveAndColumnRegistryStayAligned) {
   EXPECT_GE(data.entry_name_indices.capacity(), 32u);
   EXPECT_GE(data.entry_hlo_module_indices.capacity(), 32u);
   EXPECT_GE(data.entry_hlo_op_indices.capacity(), 32u);
-  EXPECT_GE(data.entry_names.capacity(), 32u);
+  EXPECT_EQ(data.entry_names.capacity(), 0u);
   EXPECT_GE(data.entry_event_ids.capacity(), 32u);
   EXPECT_EQ(data.packed_start_ps_.reserved_size(), 0u);
   EXPECT_EQ(data.packed_total_ps_.reserved_size(), 0u);
@@ -26213,6 +26159,96 @@ TEST_F(MockTimelineImGuiFixture,
   SimulateFrame();
   ImGui::Render();
   EXPECT_TRUE(has_red_flow_vertex());
+}
+
+TEST_F(MockTimelineImGuiFixture,
+       SelectedEventFlowLookupSupportsNonCanonicalStringIdsAndMultiFlow) {
+  const ImU32 kRed = IM_COL32(250, 10, 20, 255);
+  const ImU32 kGreen = IM_COL32(10, 250, 20, 255);
+  const ImU32 kBlue = IM_COL32(10, 20, 250, 255);
+  const ImU32 kYellow = IM_COL32(240, 230, 10, 255);
+
+  FlameChartTimelineData data;
+  data.interned_string_pool = {"", "SrcNonCanonical", "SrcMulti", "Dst"};
+  data.entry_levels = {0, 0, 0};
+  data.entry_start_times = {100.0, 200.0, 400.0};
+  data.entry_total_times = {50.0, 50.0, 50.0};
+  data.entry_name_indices = {1, 2, 3};
+  data.entry_event_ids = {101, 102, 103};
+  data.level_offsets = {0, 3};
+  data.level_event_indices = {0, 1, 2};
+  // Entry 0 carries non-canonical hex/leading-zero string flow IDs ("0x1a",
+  // "007"), while flow_ids_by_event_index stores ParseFlowIdString("0x1a").
+  data.flow_ids_by_event_index[0] = ParseFlowIdString("0x1a");
+  // Entry 1 carries a canonical numeric flow ("55") plus a second symbolic flow
+  // ("flow_abc") sharing its event_id.
+  data.flow_ids_by_event_index[1] = 55ULL;
+
+  const FlowLine hex_line{.source_ts = 150.0,
+                          .target_ts = 400.0,
+                          .source_level = 0,
+                          .target_level = 0,
+                          .color = kRed,
+                          .category = tsl::profiler::ContextType::kGeneric};
+  const FlowLine zero_pad_line{
+      .source_ts = 150.0,
+      .target_ts = 400.0,
+      .source_level = 0,
+      .target_level = 0,
+      .color = kGreen,
+      .category = tsl::profiler::ContextType::kGeneric};
+  const FlowLine num_line{.source_ts = 250.0,
+                          .target_ts = 400.0,
+                          .source_level = 0,
+                          .target_level = 0,
+                          .color = kBlue,
+                          .category = tsl::profiler::ContextType::kGeneric};
+  const FlowLine sym_line{.source_ts = 250.0,
+                          .target_ts = 400.0,
+                          .source_level = 0,
+                          .target_level = 0,
+                          .color = kYellow,
+                          .category = tsl::profiler::ContextType::kGeneric};
+  data.flow_lines = {hex_line, zero_pad_line, num_line, sym_line};
+  data.flow_ids_by_event_id[101] = {"0x1a", "007"};
+  data.flow_ids_by_event_id[102] = {"55", "flow_abc"};
+  data.flow_lines_by_flow_id["0x1a"] = {hex_line};
+  data.flow_lines_by_flow_id["007"] = {zero_pad_line};
+  data.flow_lines_by_flow_id["55"] = {num_line};
+  data.flow_lines_by_flow_id["flow_abc"] = {sym_line};
+  data.groups = {MakeThreadGroup("T0", -1, 0, 1, true, 1, 10)};
+
+  timeline_.SetTimelineData(std::move(data));
+  timeline_.set_data_time_range({0.0, 1000.0});
+  timeline_.SetVisibleRange({0.0, 1000.0}, /*animate=*/false);
+  timeline_.SetVisibleFlowCategories({});
+
+  const auto has_color_vertex = [](ImU32 color) {
+    const ImDrawData* dd = ImGui::GetDrawData();
+    if (dd == nullptr) return false;
+    for (int n = 0; n < dd->CmdListsCount; ++n) {
+      for (int v = 0; v < dd->CmdLists[n]->VtxBuffer.Size; ++v) {
+        if (dd->CmdLists[n]->VtxBuffer[v].col == color) {
+          return true;
+        }
+      }
+    }
+    return false;
+  };
+
+  timeline_.set_selected_event_index_for_test(0);
+  SimulateFrame();
+  ImGui::Render();
+  EXPECT_TRUE(has_color_vertex(kRed));
+  EXPECT_TRUE(has_color_vertex(kGreen));
+  EXPECT_FALSE(has_color_vertex(kBlue));
+
+  timeline_.set_selected_event_index_for_test(1);
+  SimulateFrame();
+  ImGui::Render();
+  EXPECT_TRUE(has_color_vertex(kBlue));
+  EXPECT_TRUE(has_color_vertex(kYellow));
+  EXPECT_FALSE(has_color_vertex(kRed));
 }
 
 TEST(TimelineTest, ScheduleSyncLookupsAndMinimapUseColumnarInternedNames) {
@@ -28780,29 +28816,15 @@ TEST(TimelineTest, EntryNameIdDoesNotAliasWideGroupOnUnownedLevel) {
   EXPECT_EQ(data.GetEntryName(1), "wide_group_op");
 }
 
-TEST(TimelineTest, ForEachEntryArgLegacySparseOobAndSparseFallbackSuppression) {
-  // 1. Legacy DataProvider layout with sparse args emits only sparse args.
-  FlameChartTimelineData legacy;
-  legacy.entry_names = {"legacy_op"};
-  legacy.entry_arg_flags = {FlameChartTimelineData::kEntryArgHasUid |
-                            FlameChartTimelineData::kEntryArgHloOpFromName};
-  legacy.entry_serials = {77};
-  legacy.entry_hlo_module_ids = {1};
-  legacy.hlo_module_names = {"legacy_mod"};
-  legacy.sparse_entry_args[0] = {{"only_sparse", "yes"}};
-  const absl::flat_hash_map<std::string, std::string> legacy_args =
-      legacy.GetEntryArgs(0);
-  EXPECT_THAT(legacy_args,
-              UnorderedElementsAre(Pair("only_sparse", "yes")));
-
-  // 2. Out-of-range non-sparse lookup emits no args even with HLO metadata.
+TEST(TimelineTest, ForEachEntryArgOobAndSparseFallbackSuppression) {
+  // 1. Out-of-range non-sparse lookup emits no args even with HLO metadata.
   FlameChartTimelineData oob;
   oob.hlo_module_table = {"", "mod_a"};
   oob.hlo_track_rules.push_back(FlameChartTimelineData::HloTrackRule{
       .begin_entry = 0, .end_entry = 10, .default_module_index = 1});
   EXPECT_TRUE(oob.GetEntryArgs(5).empty());
 
-  // 3. Sparse-only entry with empty name/packed columns suppresses synthetic
+  // 2. Sparse-only entry with empty name/packed columns suppresses synthetic
   // kHloModuleDefault until columnar uid or group_id metadata is present.
   FlameChartTimelineData sparse_only;
   sparse_only.hlo_module_table = {"", "mod_a"};

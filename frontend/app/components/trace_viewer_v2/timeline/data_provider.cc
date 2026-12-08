@@ -7,11 +7,9 @@
 #include <deque>
 #include <iterator>
 #include <limits>
-#include <map>
 #include <memory>
 #include <numeric>
 #include <optional>
-#include <set>
 #include <string>
 #include <tuple>
 #include <type_traits>
@@ -20,6 +18,7 @@
 
 #include "absl/algorithm/container.h"
 #include "absl/base/no_destructor.h"
+#include "absl/base/nullability.h"
 #include "absl/container/btree_map.h"
 #include "absl/container/btree_set.h"
 #include "absl/container/flat_hash_map.h"
@@ -38,6 +37,8 @@
 #include "frontend/app/components/trace_viewer_v2/color/colors.h"
 #include "frontend/app/components/trace_viewer_v2/helper/time_formatter.h"
 #include "frontend/app/components/trace_viewer_v2/timeline/constants.h"
+#include "frontend/app/components/trace_viewer_v2/timeline/data_provider_internal.h"
+#include "frontend/app/components/trace_viewer_v2/timeline/staged_packed_track.h"
 #include "frontend/app/components/trace_viewer_v2/timeline/time_range.h"
 #include "frontend/app/components/trace_viewer_v2/timeline/timeline.h"
 #include "frontend/app/components/trace_viewer_v2/trace_helper/trace_event.h"
@@ -47,38 +48,19 @@
 namespace traceviewer {
 namespace {
 
-// Base offset for process sort indices of devices not ranked into an MPMD
-// stage. Offsets unranked devices past stage ranks with headroom for PID
-// tie-breaking.
-constexpr uint32_t kMpmdUnrankedSortIndexBase = 1u << 30;
-
-// Bit 63 is reserved for synthetic async tracks created in
-// PopulateAsyncProcessTracks. In trace JSON, resource_id is a uint64, TSL's
-// derived thread IDs are in the 0xdeadbeef... range, and observed host thread
-// IDs remain well below 2^59, ensuring bit 63 does not collide with real or
-// derived thread IDs.
-constexpr ThreadId kSyntheticOpenSpanTidBit = 0x8000000000000000ULL;
-constexpr size_t kDefaultMaxTrackEvents = 262144;
-constexpr size_t kDefaultTargetTrackEvents = 131072;
-constexpr size_t kDefaultTailKeepEvents = 2048;
-constexpr size_t kMinLevelCompactionThreshold = 2048;
-constexpr size_t kMinLevelBudget = 512;
-constexpr size_t kMaxGlobalCachedEvents = 600000;
-constexpr size_t kTargetGlobalCachedEvents = 350000;
-constexpr size_t kGlobalTailKeepEvents = 512;
-constexpr size_t kMaxIncrementalFlowEvents = 16384;
-// Cap the initial auto-anchored streaming viewport to 3 s while still
-// reserving the full trace span in `data_time_range`, so long traces stream
-// remaining events off-screen without view jumping.
-constexpr Microseconds kMaxInitialIncrementalViewportUs = 3'000'000.0;
-
-TimeRange CapInitialIncrementalViewport(const TimeRange& full_range) {
-  if (full_range.duration() <= kMaxInitialIncrementalViewportUs) {
-    return full_range;
-  }
-  return {full_range.start(),
-          full_range.start() + kMaxInitialIncrementalViewportUs};
+TimeRange ComputeConstrainedUrlVisibleRange(
+    const Timeline& timeline,
+    const std::pair<Milliseconds, Milliseconds>& visible_range_from_url) {
+  const Microseconds start_us = MillisToMicros(visible_range_from_url.first);
+  const Microseconds end_us = MillisToMicros(visible_range_from_url.second);
+  TimeRange range{std::min(start_us, end_us), std::max(start_us, end_us)};
+  timeline.ConstrainTimeRange(range);
+  return range;
 }
+
+}  // namespace
+
+namespace internal {
 
 // Resets timeline data and range state for an empty trace load while
 // preserving user bookmarks, search results, selected time ranges, and
@@ -88,119 +70,32 @@ void ClearTimelineForEmptyTrace(Timeline& timeline) {
   timeline.ClearObservedTrackLevels();
   timeline.SetTimelineData({});
   timeline.set_fetched_data_time_range(TimeRange::Zero());
+  timeline.set_data_time_range(TimeRange::Zero());
   timeline.set_initial_auto_visible_range(std::nullopt);
   timeline.SetVisibleRange(TimeRange::Zero());
 }
 
-struct TimeBounds {
-  Microseconds min = std::numeric_limits<Microseconds>::max();
-  Microseconds max = std::numeric_limits<Microseconds>::min();
-};
-
-struct CachedThreadTrack {
-  // Columnar event storage where `entries.entry_levels` stores track-relative
-  // levels (0..max_relative_level) and `entries.entry_names` stays empty while
-  // names are interned via `unique_names` + `entry_name_ids`.
-  FlameChartTimelineData entries;
-  int max_relative_level = 0;
-  TimeBounds bounds;
-  ProcessId pid = 0;
-  ThreadId tid = 0;
-  std::vector<std::string> unique_names;
-  absl::flat_hash_map<std::string, uint32_t> name_to_id;
-  std::vector<uint32_t> entry_name_ids;
-  // `entry_tids` remains empty when (in most cases) the track only has one
-  // tid, in which case `tid` is used instead. `entry_tids` only materializes
-  // (matching the size of events) when a different `tid` is encountered.
-  std::vector<ThreadId> entry_tids;
-  std::vector<Microseconds> prefix_max_end_times;
-
-  struct OpenSpan {
-    size_t entry_idx = 0;
-    uint32_t name_id = 0;
-    Microseconds start_ts = 0.0;
-    Microseconds current_end_ts = 0.0;
-    // Child duration already attributed to this open span in earlier slices
-    // that exceeded its available `entry_self_times` (e.g. while dur == 0.0).
-    Microseconds unapplied_children_dur = 0.0;
-    int relative_level = 0;
+void RecordThreadNameMetadata(
+    ProcessId pid, ThreadId tid, absl::string_view name,
+    absl::btree_map<std::pair<ProcessId, ThreadId>, std::string>& thread_names,
+    absl::flat_hash_map<ProcessId, ThreadId>& xla_modules_tids,
+    absl::flat_hash_map<ProcessId, ThreadId>& xla_ops_tids) {
+  thread_names[{pid, tid}] = std::string(name);
+  auto erase_if_matches = [&](absl::flat_hash_map<ProcessId, ThreadId>& tids) {
+    if (const auto role_it = tids.find(pid);
+        role_it != tids.end() && role_it->second == tid) {
+      tids.erase(role_it);
+    }
   };
-  std::vector<OpenSpan> open_spans;
-  // Index of the rightmost rect on each row (`entries`), kept to reserve rows
-  // when closed spans extend into later streamed slices.
-  std::vector<size_t> rightmost_entry_by_row;
-  bool was_compacted = false;
-
-  size_t size() const { return entries.entry_start_times.size(); }
-  bool empty() const { return entries.entry_start_times.empty(); }
-  ThreadId tid_at(size_t i) const {
-    return entry_tids.empty() ? tid : entry_tids[i];
+  if (name == kXlaModules) {
+    erase_if_matches(xla_ops_tids);
+    xla_modules_tids[pid] = tid;
+  } else if (name == kXlaOps) {
+    erase_if_matches(xla_modules_tids);
+    xla_ops_tids[pid] = tid;
   }
-};
-
-struct TraceInformation {
-  // The TraceEvent objects pointed to must outlive this TraceInformation
-  // instance.
-  absl::btree_map<ProcessId,
-                  absl::btree_map<ThreadId, std::vector<const TraceEvent*>>>
-      events_by_pid_tid;
-  absl::btree_map<
-      ProcessId, absl::btree_map<std::string, std::vector<const CounterEvent*>>>
-      counters_by_pid_name;
-  absl::btree_map<std::pair<ProcessId, ThreadId>, std::string> thread_names;
-  absl::flat_hash_map<std::pair<ProcessId, ThreadId>, uint32_t>
-      thread_sort_indices;
-  absl::flat_hash_map<ProcessId, std::string> process_names;
-  absl::flat_hash_map<ProcessId, uint32_t> process_sort_indices;
-  absl::flat_hash_map<ProcessId, uint32_t> incoming_process_sort_indices;
-  absl::btree_map<uint64_t, std::vector<const TraceEvent*>> flow_events_by_id;
-  absl::flat_hash_map<ProcessId, ThreadId> xla_modules_tids;
-  absl::flat_hash_map<ProcessId, ThreadId> xla_ops_tids;
-  absl::flat_hash_set<ProcessId> async_processes_by_events;
-  bool is_mpmd = false;
-  bool consume_cached_tracks = false;
-  bool expand_all_processes_by_default = false;
-  const absl::flat_hash_set<std::string>* default_collapsed_track_names =
-      nullptr;
-  absl::flat_hash_map<std::pair<ProcessId, ThreadId>, CachedThreadTrack>*
-      cached_sync_tracks = nullptr;
-  absl::flat_hash_map<std::pair<ProcessId, std::string>, CachedThreadTrack>*
-      cached_async_tracks = nullptr;
-};
-
-int GetAsyncProcessPriority(ProcessId pid, const TraceInformation& trace_info) {
-  absl::string_view name;
-  if (auto it = trace_info.process_names.find(pid);
-      it != trace_info.process_names.end()) {
-    name = it->second;
-    if (absl::EqualsIgnoreCase(name, kAsyncXlaOps)) return 2;
-  }
-
-  bool is_priority_1 = false;
-
-  if (!name.empty()) {
-    if (absl::StrContainsIgnoreCase(name, kDma) ||
-        absl::EqualsIgnoreCase(name, kDataMotionLayersUtilization)) {
-      is_priority_1 = true;
-    }
-  }
-
-  for (auto it = trace_info.thread_names.lower_bound({pid, 0});
-       it != trace_info.thread_names.end() && it->first.first == pid; ++it) {
-    const absl::string_view thread_name = it->second;
-    if (absl::EqualsIgnoreCase(thread_name, kAsyncXlaOps)) {
-      return 2;
-    }
-    if (absl::StrContainsIgnoreCase(thread_name, kDma)) {
-      is_priority_1 = true;
-    }
-  }
-
-  if (is_priority_1 || trace_info.async_processes_by_events.contains(pid)) {
-    return 1;
-  }
-
-  return 0;
+  // Renames to non-XLA names intentionally preserve existing role mappings so
+  // MPMD traces retain empty XLA Modules tracks after a custom thread rename.
 }
 
 std::string GetDefaultThreadName(ThreadId tid) {
@@ -212,126 +107,15 @@ std::string ResolveThreadName(absl::string_view thread_name, ThreadId tid) {
                              : std::string(thread_name);
 }
 
-std::string GetResolvedThreadName(const TraceInformation& trace_info,
-                                  ProcessId pid, ThreadId tid) {
-  const auto it = trace_info.thread_names.find({pid, tid});
-  return ResolveThreadName(
-      it != trace_info.thread_names.end() ? absl::string_view(it->second) : "",
-      tid);
-}
-
 std::string GetDefaultProcessName(ProcessId pid) {
   return absl::StrCat("Process_", pid);
-}
-
-// Compares two tracks (threads or processes) for ordering in the timeline.
-// Tracks are sorted hierarchically:
-// 1. Sort index: Unindexed tracks default to sort index 0. Tracks are
-//    ordered in ascending order of index value.
-// 2. Name: Tracks with explicit names precede unnamed tracks, ordered
-//    lexicographically.
-// 3. ID: Ordered by ProcessId or ThreadId in ascending order as a tie-breaker.
-template <typename IdType>
-bool CompareTrackMetadata(std::optional<uint32_t> sort_index_a,
-                          std::optional<uint32_t> sort_index_b,
-                          std::optional<absl::string_view> name_a,
-                          std::optional<absl::string_view> name_b, IdType id_a,
-                          IdType id_b) {
-  const uint32_t idx_a = sort_index_a.value_or(0);
-  const uint32_t idx_b = sort_index_b.value_or(0);
-  if (idx_a != idx_b) {
-    return idx_a < idx_b;
-  }
-
-  if (name_a.has_value() && name_b.has_value()) {
-    if (*name_a != *name_b) return *name_a < *name_b;
-  } else if (name_a.has_value() != name_b.has_value()) {
-    return name_a.has_value();
-  }
-
-  return id_a < id_b;
-}
-
-bool CompareThreadsForSort(ProcessId pid, const TraceInformation& trace_info,
-                           ThreadId a, ThreadId b) {
-  auto get_thread_sort_index = [&](ThreadId tid) -> std::optional<uint32_t> {
-    if (const auto it = trace_info.thread_sort_indices.find({pid, tid});
-        it != trace_info.thread_sort_indices.end()) {
-      return it->second;
-    }
-    return std::nullopt;
-  };
-  auto get_thread_name = [&](ThreadId tid) -> std::optional<absl::string_view> {
-    if (const auto it = trace_info.thread_names.find({pid, tid});
-        it != trace_info.thread_names.end()) {
-      return it->second;
-    }
-    return std::nullopt;
-  };
-
-  return CompareTrackMetadata(get_thread_sort_index(a),
-                              get_thread_sort_index(b), get_thread_name(a),
-                              get_thread_name(b), a, b);
-}
-
-// Handles a metadata event, extracting and storing metadata such as
-// thread names, process names, etc.
-// An example of the JSON structure for a thread name metadata event:
-// {
-//   "args": {
-//     "name": "Steps"
-//   },
-//   "name": "thread_name",
-//   "ph": "M",
-//   "pid": 3,
-//   "tid": 1
-// }
-void HandleMetadataEvent(const TraceEvent& event,
-                         TraceInformation& trace_info) {
-  if (event.name == kThreadName) {
-    if (const auto it = event.args.find(kName);
-        it != event.args.end() && !it->second.empty()) {
-      trace_info.thread_names[{event.pid, event.tid}] = it->second;
-      if (it->second == kXlaModules) {
-        trace_info.xla_modules_tids[event.pid] = event.tid;
-      } else if (it->second == kXlaOps) {
-        trace_info.xla_ops_tids[event.pid] = event.tid;
-      }
-    }
-  } else if (event.name == kProcessName) {
-    if (const auto it = event.args.find(kName);
-        it != event.args.end() && !it->second.empty()) {
-      trace_info.process_names[event.pid] = it->second;
-    }
-  } else if (event.name == kProcessSortIndex) {
-    if (const auto it = event.args.find(kSortIndex); it != event.args.end()) {
-      double sort_index_double;
-      if (absl::SimpleAtod(it->second, &sort_index_double) &&
-          std::isfinite(sort_index_double) && sort_index_double >= 0.0 &&
-          sort_index_double <=
-              static_cast<double>(std::numeric_limits<uint32_t>::max())) {
-        const uint32_t sort_index = static_cast<uint32_t>(sort_index_double);
-        trace_info.incoming_process_sort_indices[event.pid] = sort_index;
-      }
-    }
-  } else if (event.name == kThreadSortIndex) {
-    if (const auto it = event.args.find(kSortIndex); it != event.args.end()) {
-      double sort_index_double;
-      if (absl::SimpleAtod(it->second, &sort_index_double) &&
-          std::isfinite(sort_index_double) && sort_index_double >= 0.0 &&
-          sort_index_double <=
-              static_cast<double>(std::numeric_limits<uint32_t>::max())) {
-        trace_info.thread_sort_indices[{event.pid, event.tid}] =
-            static_cast<uint32_t>(sort_index_double);
-      }
-    }
-  }
 }
 
 // Counts the number of contiguous 0..K-1 MPMD stage ranks in sort_indices.
 uint32_t CountContiguousMpmdRanks(
     const absl::flat_hash_map<ProcessId, uint32_t>& sort_indices) {
   absl::flat_hash_set<uint32_t> values;
+  // NOMUTANTS(SBR): Preallocation hint; functionally identical without reserve.
   values.reserve(sort_indices.size());
   for (const auto& [pid, sort_index] : sort_indices) {
     values.insert(sort_index);
@@ -343,137 +127,6 @@ uint32_t CountContiguousMpmdRanks(
   return count;
 }
 
-// Merges incoming process sort indices into trace_info.process_sort_indices.
-// When incoming ranks provide a strictly better stage coverage, existing stage
-// ranks are updated. Fallback indices (>= kMpmdUnrankedSortIndexBase) are only
-// inserted if the process has no existing rank, and valid stage ranks (< Base)
-// overwrite placeholder unranked indices.
-void MergeProcessSortIndices(TraceInformation& trace_info) {
-  if (trace_info.incoming_process_sort_indices.empty()) {
-    return;
-  }
-  if (!trace_info.is_mpmd) {
-    for (const auto& [pid, sort_index] :
-         trace_info.incoming_process_sort_indices) {
-      trace_info.process_sort_indices[pid] = sort_index;
-    }
-    return;
-  }
-
-  const uint32_t existing_ranks =
-      CountContiguousMpmdRanks(trace_info.process_sort_indices);
-  const uint32_t incoming_ranks =
-      CountContiguousMpmdRanks(trace_info.incoming_process_sort_indices);
-
-  const bool should_overwrite = incoming_ranks > existing_ranks;
-
-  for (const auto& [pid, sort_index] :
-       trace_info.incoming_process_sort_indices) {
-    if (sort_index >= kMpmdUnrankedSortIndexBase) {
-      trace_info.process_sort_indices.try_emplace(pid, sort_index);
-    } else if (should_overwrite) {
-      trace_info.process_sort_indices[pid] = sort_index;
-    } else {
-      auto [it, inserted] =
-          trace_info.process_sort_indices.try_emplace(pid, sort_index);
-      if (!inserted && it->second >= kMpmdUnrankedSortIndexBase) {
-        it->second = sort_index;
-      }
-    }
-  }
-}
-
-// Handles a complete event ('ph' == 'X'). These events represent a duration
-// of activity. The function groups events by thread ID.
-// An example of the JSON structure for such an event is shown below:
-// {
-//   "pid": 3,
-//   "tid": 1,
-//   "name": "0",
-//   "ts": 6845940.1418570001,
-//   "dur": 3208616.194286,
-//   "cname": "thread_state_running",
-//   "ph": "X",
-//   "args": {
-//     "group_id": 0,
-//     "step_name": "0"
-//   }
-// }
-void HandleCompleteEvent(const TraceEvent& event,
-                         TraceInformation& trace_info) {
-  trace_info.events_by_pid_tid[event.pid][event.tid].push_back(&event);
-  if (event.is_async) {
-    trace_info.async_processes_by_events.insert(event.pid);
-  }
-}
-
-bool HasFlowId(const TraceEvent& event) {
-  if (event.has_flow_id) {
-    return true;
-  }
-  if (event.ph == Phase::kFlowStart || event.ph == Phase::kFlowEnd) {
-    return !event.id.empty() || event.flow_id != 0;
-  }
-  return false;
-}
-
-uint64_t GetEffectiveFlowId(const TraceEvent& event) {
-  if (event.flow_id != 0) {
-    return event.flow_id;
-  }
-  return ParseFlowIdString(event.id);
-}
-
-void HandleFlowEvent(const TraceEvent& event, TraceInformation& trace_info,
-                     absl::btree_map<int, int>& category_counts) {
-  if (!HasFlowId(event)) {
-    return;
-  }
-  trace_info.flow_events_by_id[GetEffectiveFlowId(event)].push_back(&event);
-  ++category_counts[static_cast<int>(event.category)];
-}
-
-// Handles a counter event ('ph' == 'C'). These events represent a counter value
-// at a specific timestamp. The function groups events by process ID and counter
-// name.
-// An example of the JSON structure for such an event is shown below:
-// {
-//   "pid": 3,
-//   "name": "HBM FW Power Meter PL2(W)",
-//   "ph": "C",
-//   "event_stats": "power",
-//   "entries": [
-//    {
-//      "ts": 6845940.1418570001,
-//      "value": 1.0
-//    },
-//    {
-//      "ts": 6845940.1418570001,
-//      "value": 5.0
-//    }
-//  ]
-// }
-// (See AddCounterEvent in google3/third_party/xprof/convert/trace_viewer/
-// trace_events_to_json.h for a more detailed view of XProf counter events.)
-void HandleCounterEvent(const CounterEvent& event,
-                        TraceInformation& trace_info) {
-  trace_info.counters_by_pid_name[event.pid][event.name].push_back(&event);
-}
-
-
-struct ThreadLevelInfo {
-  int start_level;
-  int end_level;
-};
-
-using AsyncTrackLevels =
-    absl::flat_hash_map<ProcessId,
-                        absl::flat_hash_map<std::string, ThreadLevelInfo>>;
-
-// Returns a color for a flow event category. If the category is kGeneric,
-// kRed80 is returned. If the category is one of the top 5 flow categories,
-// a color from top_5_colors is returned based on its rank. Otherwise, kPurple80
-// is returned.
 std::vector<int> GetTop5FlowCategories(
     const absl::btree_map<int, int>& flow_category_counts) {
   std::vector<std::pair<int, int>> sorted_flow_categories;
@@ -515,23 +168,255 @@ ImU32 GetFlowColorForCategory(tsl::profiler::ContextType category,
   return kPurple80;
 }
 
-// Returns the flame chart level of the given event.
-int GetEventFlameChartLevel(const TraceEvent* e,
-                            const ThreadLevelInfo& level_info,
-                            const FlameChartTimelineData& data) {
-  int start = level_info.start_level;
-  int end = level_info.end_level;
-
-  // Search from deepest level up
-  for (int lvl = end - 1; lvl >= start; --lvl) {
-    const Group* grp = data.FindGroupForLevel(lvl);
-    if (grp != nullptr &&
-        (e->is_async ? grp->name != e->name : grp->tid != e->tid)) {
-      continue;
-    }
-    if (data.FindEventIndexAt(lvl, e->ts) >= 0) return lvl;
+void UpdateTimelineTimeRanges(
+    Timeline& timeline, const TimeBounds& bounds, bool has_known_tracks,
+    const std::optional<std::pair<Milliseconds, Milliseconds>>&
+        visible_range_from_url,
+    const std::optional<std::pair<Milliseconds, Milliseconds>>& full_timespan,
+    bool skip_default_visible_range) {
+  if (bounds.min < std::numeric_limits<Microseconds>::max()) {
+    timeline.set_fetched_data_time_range({bounds.min, bounds.max});
+  } else if (!has_known_tracks) {
+    timeline.set_fetched_data_time_range(TimeRange::Zero());
   }
-  return start;  // Default to track top
+
+  if (full_timespan.has_value()) {
+    const Microseconds start_us = MillisToMicros(full_timespan->first);
+    const Microseconds end_us = MillisToMicros(full_timespan->second);
+    timeline.set_data_time_range({start_us, end_us});
+  } else {
+    timeline.set_data_time_range(timeline.fetched_data_time_range());
+  }
+
+  if (bounds.min < std::numeric_limits<Microseconds>::max()) {
+    // TODO: b/460265076 - Change the logic here for visible range after
+    // we decided how to handle the visible range in url.
+    if (visible_range_from_url.has_value()) {
+      if (timeline.visible_range() == TimeRange::Zero()) {
+        timeline.SetVisibleRange(ComputeConstrainedUrlVisibleRange(
+            timeline, *visible_range_from_url));
+      }
+    } else if (!skip_default_visible_range &&
+               timeline.visible_range() == TimeRange::Zero()) {
+      // If the visible range is not zero, we just keep it. This happens when
+      // the incremental loading is triggered and we don't want to override the
+      // current visible range.
+      timeline.SetVisibleRange({bounds.min, bounds.max});
+    }
+  } else if (!has_known_tracks) {
+    timeline.SetVisibleRange(TimeRange::Zero());
+  }
+}
+
+}  // namespace internal
+
+namespace {
+
+using ::traceviewer::internal::AsyncTrackLevels;
+using ::traceviewer::internal::ClearTimelineForEmptyTrace;
+using ::traceviewer::internal::CompareThreadsForSort;
+using ::traceviewer::internal::CompareTrackMetadata;
+using ::traceviewer::internal::GetDefaultProcessName;
+using ::traceviewer::internal::GetDefaultThreadName;
+using ::traceviewer::internal::GetEventFlameChartLevel;
+using ::traceviewer::internal::GetFlowColorForCategory;
+using ::traceviewer::internal::GetResolvedThreadName;
+using ::traceviewer::internal::GetSortedProcessIds;
+using ::traceviewer::internal::GetTop5FlowCategories;
+using ::traceviewer::internal::kMpmdUnrankedSortIndexBase;
+using ::traceviewer::internal::kSyntheticOpenSpanTidBit;
+using ::traceviewer::internal::MergeProcessSortIndices;
+using ::traceviewer::internal::PopulateCounterTrack;
+using ::traceviewer::internal::ResolveThreadName;
+using ::traceviewer::internal::ThreadLevelInfo;
+using ::traceviewer::internal::UpdateTimelineTimeRanges;
+
+constexpr size_t kDefaultMaxTrackEvents = 262144;
+constexpr size_t kDefaultTargetTrackEvents = 131072;
+constexpr size_t kDefaultTailKeepEvents = 2048;
+constexpr size_t kMinLevelCompactionThreshold = 2048;
+constexpr size_t kMinLevelBudget = 512;
+constexpr size_t kMaxGlobalCachedEvents = 600000;
+constexpr size_t kTargetGlobalCachedEvents = 350000;
+constexpr size_t kGlobalTailKeepEvents = 512;
+constexpr size_t kMaxIncrementalFlowEvents = 16384;
+// Cap the initial auto-anchored streaming viewport to 3 s while still
+// reserving the full trace span in `data_time_range`, so long traces stream
+// remaining events off-screen without view jumping.
+constexpr Microseconds kMaxInitialIncrementalViewportUs = 3'000'000.0;
+
+TimeRange CapInitialIncrementalViewport(const TimeRange& full_range) {
+  if (full_range.duration() <= kMaxInitialIncrementalViewportUs) {
+    return full_range;
+  }
+  return {full_range.start(),
+          full_range.start() + kMaxInitialIncrementalViewportUs};
+}
+
+template <typename EventT>
+int GetAsyncProcessPriority(ProcessId pid,
+                            const TraceInformation<EventT>& trace_info) {
+  absl::string_view name;
+  if (auto it = trace_info.process_names.find(pid);
+      it != trace_info.process_names.end()) {
+    name = it->second;
+    if (absl::EqualsIgnoreCase(name, kAsyncXlaOps)) return 2;
+  }
+
+  bool is_priority_1 = false;
+
+  if (!name.empty()) {
+    if (absl::StrContainsIgnoreCase(name, kDma) ||
+        absl::EqualsIgnoreCase(name, kDataMotionLayersUtilization)) {
+      is_priority_1 = true;
+    }
+  }
+
+  for (auto it = trace_info.thread_names.lower_bound({pid, 0});
+       it != trace_info.thread_names.end() && it->first.first == pid; ++it) {
+    const absl::string_view thread_name = it->second;
+    if (absl::EqualsIgnoreCase(thread_name, kAsyncXlaOps)) {
+      return 2;
+    }
+    if (absl::StrContainsIgnoreCase(thread_name, kDma)) {
+      is_priority_1 = true;
+    }
+  }
+
+  if (is_priority_1 || trace_info.async_processes_by_events.contains(pid)) {
+    return 1;
+  }
+
+  return 0;
+}
+
+// Handles a metadata event, extracting and storing metadata such as
+// thread names, process names, etc.
+// An example of the JSON structure for a thread name metadata event:
+// {
+//   "args": {
+//     "name": "Steps"
+//   },
+//   "name": "thread_name",
+//   "ph": "M",
+//   "pid": 3,
+//   "tid": 1
+// }
+void HandleMetadataEvent(const TraceEvent& event,
+                         TraceInformation<TraceEvent>& trace_info) {
+  if (event.name == kThreadName) {
+    if (const auto it = event.args.find(kName);
+        it != event.args.end() && !it->second.empty()) {
+      internal::RecordThreadNameMetadata(
+          event.pid, event.tid, it->second, trace_info.thread_names,
+          trace_info.xla_modules_tids, trace_info.xla_ops_tids);
+    }
+  } else if (event.name == kProcessName) {
+    if (const auto it = event.args.find(kName);
+        it != event.args.end() && !it->second.empty()) {
+      trace_info.process_names[event.pid] = it->second;
+    }
+  } else if (event.name == kProcessSortIndex) {
+    if (const auto it = event.args.find(kSortIndex); it != event.args.end()) {
+      double sort_index_double;
+      if (absl::SimpleAtod(it->second, &sort_index_double) &&
+          std::isfinite(sort_index_double) && sort_index_double >= 0.0 &&
+          sort_index_double <=
+              static_cast<double>(std::numeric_limits<uint32_t>::max())) {
+        const uint32_t sort_index = static_cast<uint32_t>(sort_index_double);
+        trace_info.incoming_process_sort_indices[event.pid] = sort_index;
+      }
+    }
+  } else if (event.name == kThreadSortIndex) {
+    if (const auto it = event.args.find(kSortIndex); it != event.args.end()) {
+      double sort_index_double;
+      if (absl::SimpleAtod(it->second, &sort_index_double) &&
+          std::isfinite(sort_index_double) && sort_index_double >= 0.0 &&
+          sort_index_double <=
+              static_cast<double>(std::numeric_limits<uint32_t>::max())) {
+        trace_info.thread_sort_indices[{event.pid, event.tid}] =
+            static_cast<uint32_t>(sort_index_double);
+      }
+    }
+  }
+}
+
+// Handles a complete event ('ph' == 'X'). These events represent a duration
+// of activity. The function groups events by thread ID.
+// An example of the JSON structure for such an event is shown below:
+// {
+//   "pid": 3,
+//   "tid": 1,
+//   "name": "0",
+//   "ts": 6845940.1418570001,
+//   "dur": 3208616.194286,
+//   "cname": "thread_state_running",
+//   "ph": "X",
+//   "args": {
+//     "group_id": 0,
+//     "step_name": "0"
+//   }
+// }
+void HandleCompleteEvent(const TraceEvent& event,
+                         TraceInformation<TraceEvent>& trace_info) {
+  trace_info.events_by_pid_tid[event.pid][event.tid].push_back(&event);
+  if (event.is_async) {
+    trace_info.async_processes_by_events.insert(event.pid);
+  }
+}
+
+bool HasFlowId(const TraceEvent& event) {
+  if (event.has_flow_id) {
+    return true;
+  }
+  if (event.ph == Phase::kFlowStart || event.ph == Phase::kFlowEnd) {
+    return !event.id.empty() || event.flow_id != 0;
+  }
+  return false;
+}
+
+uint64_t GetEffectiveFlowId(const TraceEvent& event) {
+  if (event.flow_id != 0) {
+    return event.flow_id;
+  }
+  return ParseFlowIdString(event.id);
+}
+
+void HandleFlowEvent(const TraceEvent& event,
+                     TraceInformation<TraceEvent>& trace_info,
+                     absl::btree_map<int, int>& category_counts) {
+  if (!HasFlowId(event)) {
+    return;
+  }
+  trace_info.flow_events_by_id[GetEffectiveFlowId(event)].push_back(&event);
+  ++category_counts[static_cast<int>(event.category)];
+}
+
+// Handles a counter event ('ph' == 'C'). These events represent a counter value
+// at a specific timestamp. The function groups events by process ID and counter
+// name.
+// An example of the JSON structure for such an event is shown below:
+// {
+//   "pid": 3,
+//   "name": "HBM FW Power Meter PL2(W)",
+//   "ph": "C",
+//   "event_stats": "power",
+//   "entries": [
+//    {
+//      "ts": 6845940.1418570001,
+//      "value": 1.0
+//    },
+//    {
+//      "ts": 6845940.1418570001,
+//      "value": 5.0
+//    }
+//  ]
+// }
+// (See AddCounterEvent in third_party/xprof/convert/trace_viewer/
+// trace_events_to_json.h for a more detailed view of XProf counter events.)
+void HandleCounterEvent(const CounterEvent& event,
+                        TraceInformation<TraceEvent>& trace_info) {
+  trace_info.counters_by_pid_name[event.pid][event.name].push_back(&event);
 }
 
 const ThreadLevelInfo* GetThreadLevelInfoForEvent(
@@ -549,13 +434,13 @@ const ThreadLevelInfo* GetThreadLevelInfoForEvent(
   return it != thread_levels.end() ? &it->second : nullptr;
 }
 
-void GenerateFlowLines(
-    const TraceInformation& trace_info,
-    const absl::btree_map<std::pair<ProcessId, ThreadId>, ThreadLevelInfo>&
-        thread_levels,
-    const AsyncTrackLevels& async_track_levels,
-    absl::Span<const int> top_5_flow_categories, FlameChartTimelineData& data,
-    TimeBounds& bounds, const ColorPalette& palette) {
+void GenerateFlowLines(const TraceInformation<TraceEvent>& trace_info,
+                       const absl::btree_map<std::pair<ProcessId, ThreadId>,
+                                             ThreadLevelInfo>& thread_levels,
+                       const AsyncTrackLevels& async_track_levels,
+                       absl::Span<const int> top_5_flow_categories,
+                       FlameChartTimelineData& data, TimeBounds& bounds,
+                       const ColorPalette& palette) {
   for (const auto& [flow_id, flow_events] : trace_info.flow_events_by_id) {
     const std::string flow_id_str =
         (!flow_events.empty() && !flow_events[0]->id.empty())
@@ -569,6 +454,7 @@ void GenerateFlowLines(
         event_flow_ids.push_back(flow_id_str);
       }
     }
+    if (flow_events.size() < 2) continue;
 
     for (size_t i = 0; i < flow_events.size() - 1; ++i) {
       const TraceEvent* u = flow_events[i];
@@ -580,38 +466,28 @@ void GenerateFlowLines(
       if (!u_info || !v_info) {
         continue;
       }
-      const ImU32 flow_color =
-          GetFlowColorForCategory(u->category, top_5_flow_categories,
-                                  palette);  // Use flow category for color
-      FlowLine flow_line{
-          .source_ts = u->ts,
-          .target_ts = v->ts,
-          .source_level = GetEventFlameChartLevel(u, *u_info, data),
-          .target_level = GetEventFlameChartLevel(v, *v_info, data),
-          .color = flow_color,
-          .category = u->category};
+      const int src_level =
+          GetEventFlameChartLevel(u, *u_info, async_track_levels, data);
+      const int dst_level =
+          GetEventFlameChartLevel(v, *v_info, async_track_levels, data);
+      const ImU32 flow_color = GetFlowColorForCategory(
+          GetEndpointCategory(u), top_5_flow_categories, palette);
+      const Microseconds u_ts = GetEndpointTs(u);
+      const Microseconds v_ts = GetEndpointTs(v);
+      FlowLine flow_line{.source_ts = u_ts,
+                         .target_ts = v_ts,
+                         .source_level = src_level,
+                         .target_level = dst_level,
+                         .color = flow_color,
+                         .category = GetEndpointCategory(u)};
       data.flow_lines.push_back(flow_line);
       data.flow_lines_by_flow_id[flow_id_str].push_back(flow_line);
-      bounds.min = std::min(bounds.min, u->ts);
-      bounds.max = std::max(bounds.max, u->ts);
-      bounds.min = std::min(bounds.min, v->ts);
-      bounds.max = std::max(bounds.max, v->ts);
+      bounds.min = std::min(bounds.min, u_ts);
+      bounds.max = std::max(bounds.max, u_ts);
+      bounds.min = std::min(bounds.min, v_ts);
+      bounds.max = std::max(bounds.max, v_ts);
     }
   }
-}
-
-uint32_t InternHloModuleName(std::vector<std::string>& hlo_module_names,
-                             absl::string_view module_name) {
-  if (module_name.empty() || module_name == kHloModuleDefault) {
-    return 0;
-  }
-  for (size_t i = hlo_module_names.size(); i > 0; --i) {
-    if (hlo_module_names[i - 1] == module_name) {
-      return static_cast<uint32_t>(i);
-    }
-  }
-  hlo_module_names.emplace_back(module_name);
-  return static_cast<uint32_t>(hlo_module_names.size());
 }
 
 struct TrackSpanSource {
@@ -621,7 +497,7 @@ struct TrackSpanSource {
 
 TrackSpanSource ResolveTrackSpanSource(
     ProcessId pid, const absl::flat_hash_map<ProcessId, ThreadId>& tid_by_pid,
-    const TraceInformation& trace_info) {
+    const TraceInformation<TraceEvent>& trace_info) {
   TrackSpanSource src;
   const auto it_tid = tid_by_pid.find(pid);
   if (it_tid == tid_by_pid.end()) return src;
@@ -698,20 +574,21 @@ std::string FormatHloModuleWithId(absl::string_view hlo_module_name,
   return absl::StrCat(hlo_module_name, suffix);
 }
 
+absl::string_view GetEventArg(const TraceEvent* event, absl::string_view key) {
+  if (event->args.empty()) return "";
+  if (const auto it = event->args.find(key); it != event->args.end()) {
+    return it->second;
+  }
+  return "";
+}
+
 void AppendEventToTimelineData(
     const TraceEvent* event, int level, FlameChartTimelineData& data,
-    TimeBounds& bounds, const TraceInformation& trace_info,
+    TimeBounds& bounds, TraceInformation<TraceEvent>& trace_info,
     absl::string_view thread_name, const TrackSpanSource& module_src,
     size_t& module_cursor, Microseconds& last_module_lookup_ts,
-    std::optional<Microseconds> self_time = std::nullopt) {
-  static const absl::NoDestructor<std::string> kHloOpStr(kHloOp);
-  static const absl::NoDestructor<std::string> kHloModuleStr(kHloModule);
-  static const absl::NoDestructor<std::string> kHloModuleDefaultStr(
-      kHloModuleDefault);
-  static const absl::NoDestructor<std::string> kHloModuleIdStr(kHloModuleId);
-  static const absl::NoDestructor<std::string> kProgramIdStr(kProgramId);
-  static const absl::NoDestructor<std::string> kKernelDetailsStr(
-      kKernelDetails);
+    std::optional<Microseconds> self_time = std::nullopt,
+    CachedThreadTrack* cached_name_target = nullptr) {
   static const absl::NoDestructor<RE2> kModuleRe(kModuleRegex);
 
   // `level` is a cumulative row index across all process, counter, thread, and
@@ -721,6 +598,7 @@ void AppendEventToTimelineData(
   // level >= 65,535 (uint16_t max) are dropped and excluded from `data` and
   // `bounds` (leaving their enclosing Group track rows empty past 65,534).
   if (level < 0 || level >= std::numeric_limits<uint16_t>::max()) {
+    ++data.dropped_level_cap_events;
     LOG_FIRST_N(WARNING, 1) << "Dropping event at level " << level
                             << ": exceeds uint16_t flame chart level range";
     return;
@@ -730,74 +608,59 @@ void AppendEventToTimelineData(
   data.entry_total_times.push_back(event->dur);
   data.entry_self_times.push_back(self_time.value_or(event->dur));
   data.entry_levels.push_back(static_cast<uint16_t>(level));
-  data.entry_names.push_back(event->name);
+  if (cached_name_target != nullptr) {
+    const auto it = cached_name_target->name_to_id.find(event->name);
+    uint32_t name_id;
+    if (it != cached_name_target->name_to_id.end()) {
+      name_id = it->second;
+    } else {
+      name_id = static_cast<uint32_t>(cached_name_target->unique_names.size());
+      cached_name_target->unique_names.push_back(event->name);
+      cached_name_target->name_to_id.emplace(event->name, name_id);
+    }
+    cached_name_target->entry_name_ids.push_back(name_id);
+  } else {
+    data.entry_name_indices.push_back(
+        trace_info.name_interner.Intern(event->name));
+  }
   data.entry_event_ids.push_back(GetEffectiveEventId(*event));
-
-  const bool is_xla_ops_thread = thread_name == kXlaOps;
-  const bool is_source_thread = thread_name == "Source code";
-  const bool is_data_motion_layer = thread_name == kComputeUtilization ||
-                                    thread_name == kDataMotionLayersUtilization;
-
-  if (event->args.empty() && !is_source_thread && !is_data_motion_layer) {
-    data.entry_serials.push_back(event->serial);
-    uint8_t flags = 0;
-    if (event->has_serial) {
-      flags |= FlameChartTimelineData::kEntryArgHasUid;
-    }
-    if (event->has_group_id) {
-      flags |= FlameChartTimelineData::kEntryArgHasGroupId;
-      data.sparse_entry_group_ids.Append(entry_idx, event->group_id);
-    }
-    if (is_xla_ops_thread) {
-      flags |= FlameChartTimelineData::kEntryArgHloOpFromName;
-    }
-    data.entry_arg_flags.push_back(flags);
-
-    absl::string_view hlo_module_str = *kHloModuleDefaultStr;
-    if (is_xla_ops_thread) {
-      hlo_module_str = LookupTrackSpanAtTimestamp(
-          module_src, module_cursor, last_module_lookup_ts, event->ts);
-    }
-    data.entry_hlo_module_ids.push_back(
-        InternHloModuleName(data.hlo_module_names, hlo_module_str));
-
-    bounds.min = std::min(bounds.min, event->ts);
-    bounds.max = std::max(bounds.max, event->ts + event->dur);
-    return;
+  const bool has_wide_serial =
+      event->has_serial &&
+      event->serial > std::numeric_limits<uint32_t>::max();
+  if (event->has_serial && event->serial != 0 && !has_wide_serial) {
+    data.non_zero_uids_by_event_index.Append(
+        static_cast<uint32_t>(entry_idx), static_cast<uint32_t>(event->serial));
   }
-
-  uint8_t raw_flags = 0;
-  if (event->has_serial) raw_flags |= FlameChartTimelineData::kEntryArgHasUid;
-  if (event->args.contains(*kHloOpStr)) {
-    raw_flags |= FlameChartTimelineData::kEntryArgHadRawHloOp;
-  }
-  if (event->args.contains(*kHloModuleStr)) {
-    raw_flags |= FlameChartTimelineData::kEntryArgHadRawHloModule;
+  if (event->has_flow_id && event->flow_id != 0 && !event->is_async) {
+    data.flow_ids_by_event_index[static_cast<int>(entry_idx)] = event->flow_id;
   }
   if (event->has_group_id) {
     data.sparse_entry_group_ids.Append(entry_idx, event->group_id);
   }
-  data.entry_serials.push_back(event->serial);
-  data.entry_arg_flags.push_back(raw_flags);
-  data.entry_hlo_module_ids.push_back(0);
 
-  absl::flat_hash_map<std::string, std::string> cur_args = event->args;
-  if (event->has_serial) {
-    cur_args.try_emplace("uid", absl::StrCat(event->serial));
-  }
-  if (event->has_group_id) {
-    cur_args.try_emplace("group_id", absl::StrCat(event->group_id));
-  }
-  const bool has_hlo_in_args = event->args.count(*kHloOpStr) > 0 &&
-                               event->args.count(*kHloModuleStr) > 0;
+  constexpr absl::string_view kSourceCode = "Source code";
+  constexpr absl::string_view kDataMotionNameArg = "Name";
+  const absl::string_view hlo_op = GetEventArg(event, kHloOp);
+  const absl::string_view hlo_module = GetEventArg(event, kHloModule);
+  const bool is_xla_ops_thread = thread_name == kXlaOps;
+  const bool is_source_thread = thread_name == kSourceCode;
+  const bool is_data_motion_layer = thread_name == kComputeUtilization ||
+                                    thread_name == kDataMotionLayersUtilization;
+  const bool has_hlo_in_args = !hlo_op.empty() && !hlo_module.empty();
+
+  absl::string_view resolved_hlo_op = hlo_op;
+  absl::string_view resolved_hlo_module = kHloModuleDefault;
+  std::string formatted_hlo_module;
+
   if (is_xla_ops_thread || is_source_thread || is_data_motion_layer ||
       has_hlo_in_args) {
     if (is_data_motion_layer) {
-      auto it_name = event->args.find("Name");
-      if (it_name != event->args.end()) {
-        cur_args[*kHloOpStr] = it_name->second;
+      const absl::string_view name_arg =
+          GetEventArg(event, kDataMotionNameArg);
+      if (!name_arg.empty()) {
+        resolved_hlo_op = name_arg;
       }
-    } else if (is_source_thread && !event->args.count(*kHloOpStr)) {
+    } else if (is_source_thread && hlo_op.empty()) {
       size_t op_cursor = 0;
       Microseconds last_op_ts = std::numeric_limits<Microseconds>::lowest();
       const absl::string_view op_name = LookupTrackSpanAtTimestamp(
@@ -805,46 +668,61 @@ void AppendEventToTimelineData(
                                  trace_info),
           op_cursor, last_op_ts, event->ts, /*default_name=*/"");
       if (!op_name.empty()) {
-        cur_args[*kHloOpStr] = std::string(op_name);
+        resolved_hlo_op = op_name;
       }
-    } else if (!event->args.count(*kHloOpStr)) {
-      cur_args[*kHloOpStr] = event->name;
+    } else if (hlo_op.empty()) {
+      resolved_hlo_op = event->name;
     }
-    std::string hlo_module_str = *kHloModuleDefaultStr;
-    auto it_hlo_module = event->args.find(*kHloModuleStr);
-    if (it_hlo_module != event->args.end()) {
-      const std::string& hlo_module_name = it_hlo_module->second;
-      auto it_hlo_module_id = event->args.find(*kHloModuleIdStr);
-      auto it_program_id = event->args.find(*kProgramIdStr);
-      if (it_hlo_module_id != event->args.end()) {
-        hlo_module_str =
-            FormatHloModuleWithId(hlo_module_name, it_hlo_module_id->second);
-      } else if (it_program_id != event->args.end()) {
-        hlo_module_str =
-            FormatHloModuleWithId(hlo_module_name, it_program_id->second);
+
+    if (!hlo_module.empty()) {
+      const absl::string_view hlo_module_id = GetEventArg(event, kHloModuleId);
+      const absl::string_view program_id = GetEventArg(event, kProgramId);
+      if (!hlo_module_id.empty()) {
+        formatted_hlo_module = FormatHloModuleWithId(hlo_module, hlo_module_id);
+        resolved_hlo_module = formatted_hlo_module;
+      } else if (!program_id.empty()) {
+        formatted_hlo_module = FormatHloModuleWithId(hlo_module, program_id);
+        resolved_hlo_module = formatted_hlo_module;
       } else {
-        auto it_kernel_details = event->args.find(*kKernelDetailsStr);
-        if (it_kernel_details != event->args.end()) {
-          std::string module_id;
-          if (RE2::PartialMatch(it_kernel_details->second, *kModuleRe,
-                                &module_id)) {
-            hlo_module_str = FormatHloModuleWithId(hlo_module_name, module_id);
-          } else {
-            hlo_module_str = hlo_module_name;
-          }
+        const absl::string_view kernel_details =
+            GetEventArg(event, kKernelDetails);
+        std::string module_id;
+        if (!kernel_details.empty() &&
+            RE2::PartialMatch(kernel_details, *kModuleRe, &module_id)) {
+          formatted_hlo_module = FormatHloModuleWithId(hlo_module, module_id);
+          resolved_hlo_module = formatted_hlo_module;
         } else {
-          hlo_module_str = hlo_module_name;
+          resolved_hlo_module = hlo_module;
         }
       }
     } else {
-      hlo_module_str = std::string(LookupTrackSpanAtTimestamp(
-          module_src, module_cursor, last_module_lookup_ts, event->ts));
+      resolved_hlo_module = LookupTrackSpanAtTimestamp(
+          module_src, module_cursor, last_module_lookup_ts, event->ts);
     }
-    cur_args[*kHloModuleStr] = std::move(hlo_module_str);
-  } else {
-    cur_args[*kHloModuleStr] = *kHloModuleDefaultStr;
   }
-  data.sparse_entry_args[entry_idx] = std::move(cur_args);
+
+  data.entry_hlo_op_indices.push_back(
+      trace_info.op_interner.Intern(resolved_hlo_op));
+  data.entry_hlo_module_indices.push_back(
+      trace_info.module_interner.Intern(resolved_hlo_module));
+
+  if (!event->args.empty()) {
+    const bool drop_raw_hlo_op =
+        (resolved_hlo_op != hlo_op) || (is_source_thread && hlo_op.empty());
+    if (!drop_raw_hlo_op || event->args.size() > 1 ||
+        !event->args.contains(kHloOp)) {
+      absl::flat_hash_map<std::string, std::string>& stored_args =
+          data.sparse_entry_args[entry_idx];
+      stored_args = event->args;
+      if (drop_raw_hlo_op) {
+        stored_args.erase(kHloOp);
+      }
+    }
+  }
+  if (has_wide_serial) {
+    data.sparse_entry_args[entry_idx].try_emplace("uid",
+                                                  absl::StrCat(event->serial));
+  }
 
   bounds.min = std::min(bounds.min, event->ts);
   bounds.max = std::max(bounds.max, event->ts + event->dur);
@@ -872,6 +750,18 @@ bool CompareTraceEventsForLayout(const TraceEvent* a, const TraceEvent* b) {
   return phase_rank(a->ph) < phase_rank(b->ph);
 }
 
+// Reserves active columns of `CachedThreadTrack::entries` without allocating
+// `entry_name_indices`, since cached tracks intern names in `entry_name_ids`.
+void ReserveCachedEntries(FlameChartTimelineData& entries, size_t n) {
+  entries.entry_levels.reserve(n);
+  entries.entry_total_times.reserve(n);
+  entries.entry_self_times.reserve(n);
+  entries.entry_start_times.reserve(n);
+  entries.entry_hlo_module_indices.reserve(n);
+  entries.entry_hlo_op_indices.reserve(n);
+  entries.entry_event_ids.reserve(n);
+}
+
 // Packs trace events for a thread track and appends them to data (inout).
 // Updates max_level (inout) if any packed event exceeds it, and expands
 // bounds (inout) to include the start and end timestamps of all appended
@@ -883,13 +773,16 @@ bool CompareTraceEventsForLayout(const TraceEvent* a, const TraceEvent* b) {
 void PopulateThreadTrackEvents(
     absl::Span<const TraceEvent* const> events, int start_level, int& max_level,
     FlameChartTimelineData& data, TimeBounds& bounds,
-    const TraceInformation& trace_info, absl::string_view thread_group_name,
+    TraceInformation<TraceEvent>& trace_info,
+    absl::string_view thread_group_name,
     std::vector<CachedThreadTrack::OpenSpan>* open_spans_out = nullptr,
     absl::Span<const int> proxy_fixed_levels = {},
     std::vector<Microseconds>* proxy_self_times_out = nullptr,
     ProcessId* emitted_pid_out = nullptr,
     std::vector<ThreadId>* emitted_tids_out = nullptr,
-    const RestoredMetaMap* restored_meta = nullptr) {
+    std::vector<uint8_t>* emitted_raw_arg_flags_out = nullptr,
+    const RestoredMetaMap* restored_meta = nullptr,
+    CachedThreadTrack* cached_name_target = nullptr) {
   if (events.empty()) return;
 
   const size_t num_proxies = proxy_fixed_levels.size();
@@ -905,8 +798,7 @@ void PopulateThreadTrackEvents(
         for (const TraceEvent* event : events) {
           if (event != nullptr) sorted_storage.push_back(event);
         }
-        std::sort(sorted_storage.begin(), sorted_storage.end(),
-                  CompareTraceEventsForLayout);
+        absl::c_sort(sorted_storage, CompareTraceEventsForLayout);
         sorted_events = sorted_storage;
         break;
       }
@@ -1044,9 +936,8 @@ void PopulateThreadTrackEvents(
     if (i < num_proxies) {
       assigned_row = proxy_fixed_levels[i];
     } else {
-      int min_row = enclosing_idx.has_value()
-                        ? (relative_levels[*enclosing_idx] + 1)
-                        : 0;
+      int min_row =
+          enclosing_idx.has_value() ? (relative_levels[*enclosing_idx] + 1) : 0;
       if (meta != nullptr) {
         int parent_shift = 0;
         if (enclosing_idx.has_value() &&
@@ -1100,17 +991,18 @@ void PopulateThreadTrackEvents(
 
   const size_t emit_count = n - num_proxies;
   const size_t new_total = data.entry_start_times.size() + emit_count;
-  data.entry_start_times.reserve(new_total);
-  data.entry_total_times.reserve(new_total);
-  data.entry_self_times.reserve(new_total);
-  data.entry_levels.reserve(new_total);
-  data.entry_names.reserve(data.entry_names.size() + emit_count);
-  data.entry_event_ids.reserve(new_total);
-  data.entry_serials.reserve(new_total);
-  data.entry_arg_flags.reserve(new_total);
-  data.entry_hlo_module_ids.reserve(new_total);
+  if (cached_name_target != nullptr) {
+    ReserveCachedEntries(data, new_total);
+    cached_name_target->entry_name_ids.reserve(new_total);
+  } else {
+    data.Reserve(new_total);
+  }
   if (emitted_tids_out != nullptr) {
     emitted_tids_out->reserve(emitted_tids_out->size() + emit_count);
+  }
+  if (emitted_raw_arg_flags_out != nullptr) {
+    emitted_raw_arg_flags_out->reserve(emitted_raw_arg_flags_out->size() +
+                                       emit_count);
   }
 
   size_t module_cursor = 0;
@@ -1123,10 +1015,23 @@ void PopulateThreadTrackEvents(
     AppendEventToTimelineData(sorted_events[i], absolute_level, data, bounds,
                               trace_info, thread_group_name, module_src,
                               module_cursor, last_module_lookup_ts,
-                              self_times[i]);
+                              self_times[i], cached_name_target);
     if (data.entry_start_times.size() > prev_size) {
       if (emitted_tids_out != nullptr) {
         emitted_tids_out->push_back(sorted_events[i]->tid);
+      }
+      if (emitted_raw_arg_flags_out != nullptr) {
+        uint8_t flags = 0;
+        if (sorted_events[i]->has_serial) {
+          flags |= CachedThreadTrack::kRawArgHasUid;
+        }
+        if (!GetEventArg(sorted_events[i], kHloOp).empty()) {
+          flags |= CachedThreadTrack::kRawArgHadHloOp;
+        }
+        if (!GetEventArg(sorted_events[i], kHloModule).empty()) {
+          flags |= CachedThreadTrack::kRawArgHadHloModule;
+        }
+        emitted_raw_arg_flags_out->push_back(flags);
       }
       if (open_spans_out != nullptr &&
           sorted_events[i]->ph == Phase::kDurationBegin) {
@@ -1152,7 +1057,8 @@ void RebuildRightmostEntryByRow(CachedThreadTrack& cached) {
 
 void AppendToCachedThreadTrack(
     CachedThreadTrack& cached, absl::Span<const TraceEvent* const> events,
-    const TraceInformation& trace_info, absl::string_view thread_group_name,
+    TraceInformation<TraceEvent>& trace_info,
+    absl::string_view thread_group_name,
     absl::Span<const int> proxy_fixed_levels = {},
     std::vector<Microseconds>* proxy_self_times_out = nullptr,
     const RestoredMetaMap* restored_meta = nullptr) {
@@ -1163,13 +1069,21 @@ void AppendToCachedThreadTrack(
   const size_t open_spans_base = cached.open_spans.size();
   ProcessId emitted_pid = 0;
   std::vector<ThreadId> emitted_tids;
-  PopulateThreadTrackEvents(events, /*start_level=*/0, max_relative_level,
-                            cached.entries, cached.bounds, trace_info,
-                            thread_group_name, &cached.open_spans,
-                            proxy_fixed_levels, proxy_self_times_out,
-                            &emitted_pid, &emitted_tids, restored_meta);
+  const auto swap_interners = [&]() {
+    std::swap(trace_info.module_interner, cached.module_interner);
+    std::swap(trace_info.op_interner, cached.op_interner);
+  };
+  swap_interners();
+  PopulateThreadTrackEvents(
+      events, /*start_level=*/0, max_relative_level, cached.entries,
+      cached.bounds, trace_info, thread_group_name, &cached.open_spans,
+      proxy_fixed_levels, proxy_self_times_out, &emitted_pid, &emitted_tids,
+      &cached.raw_arg_flags, restored_meta, &cached);
+  swap_interners();
   const size_t new_size = cached.size();
-  if (new_size == base_idx) return;
+  if (new_size == base_idx) {
+    return;
+  }
 
   cached.max_relative_level = max_relative_level;
   if (base_idx == 0) {
@@ -1192,17 +1106,6 @@ void AppendToCachedThreadTrack(
     cached.entry_tids.insert(cached.entry_tids.end(), emitted_tids.begin(),
                              emitted_tids.end());
   }
-
-  cached.entry_name_ids.reserve(new_size);
-  for (std::string& name : cached.entries.entry_names) {
-    auto [it, inserted] = cached.name_to_id.try_emplace(
-        name, static_cast<uint32_t>(cached.unique_names.size()));
-    if (inserted) {
-      cached.unique_names.push_back(std::move(name));
-    }
-    cached.entry_name_ids.push_back(it->second);
-  }
-  cached.entries.entry_names.clear();
 
   for (size_t s = open_spans_base; s < cached.open_spans.size(); ++s) {
     cached.open_spans[s].name_id =
@@ -1243,10 +1146,10 @@ void ResizeCachedTrackArrays(CachedThreadTrack& cached, size_t new_size,
   ResizeVector(e.entry_self_times, new_size, shrink);
   ResizeVector(e.entry_levels, new_size, shrink);
   ResizeVector(e.entry_event_ids, new_size, shrink);
-  ResizeVector(e.entry_serials, new_size, shrink);
-  ResizeVector(e.entry_arg_flags, new_size, shrink);
-  ResizeVector(e.entry_hlo_module_ids, new_size, shrink);
+  ResizeVector(e.entry_hlo_op_indices, new_size, shrink);
+  ResizeVector(e.entry_hlo_module_indices, new_size, shrink);
   ResizeVector(cached.entry_name_ids, new_size, shrink);
+  ResizeVector(cached.raw_arg_flags, new_size, shrink);
   if (!cached.entry_tids.empty()) {
     ResizeVector(cached.entry_tids, new_size, shrink);
   }
@@ -1278,27 +1181,34 @@ void CopyCachedTrackEntryMetadata(CachedThreadTrack& cached, size_t from_idx,
   if (!cached.entry_tids.empty()) {
     cached.entry_tids[to_idx] = cached.entry_tids[from_idx];
   }
-  entries.entry_serials[to_idx] = entries.entry_serials[from_idx];
-  entries.entry_arg_flags[to_idx] = entries.entry_arg_flags[from_idx];
-  entries.entry_hlo_module_ids[to_idx] = entries.entry_hlo_module_ids[from_idx];
+  entries.entry_hlo_op_indices[to_idx] = entries.entry_hlo_op_indices[from_idx];
+  entries.entry_hlo_module_indices[to_idx] =
+      entries.entry_hlo_module_indices[from_idx];
+  cached.raw_arg_flags[to_idx] = cached.raw_arg_flags[from_idx];
+}
+
+template <typename Key, typename Value>
+void MoveSparseMapEntry(absl::flat_hash_map<Key, Value>& map, Key from,
+                        Key to) {
+  const auto it = map.find(from);
+  if (it != map.end()) {
+    Value val = std::move(it->second);
+    map.erase(it);
+    map.insert_or_assign(to, std::move(val));
+  } else if (!map.empty()) {
+    map.erase(to);
+  }
 }
 
 // Moves hash-map sparse per-entry metadata from `from_idx` to `to_idx` in
 // `entries`, clearing any stale sparse metadata previously stored at `to_idx`.
-// `sparse_entry_group_ids` is relocated in bulk during compaction to avoid
-// O(runs) per-burst vector edits.
+// `sparse_entry_group_ids` and `non_zero_uids_by_event_index` are relocated in
+// bulk during compaction to avoid O(runs) / O(uids) per-burst vector edits.
 void RelocateSparseEntryMetadata(FlameChartTimelineData& entries,
                                  size_t from_idx, size_t to_idx) {
-  auto move_sparse_entry = [](auto& map, size_t from, size_t to) {
-    if (auto it = map.find(from); it != map.end()) {
-      auto val = std::move(it->second);
-      map.erase(it);
-      map[to] = std::move(val);
-    } else if (!map.empty()) {
-      map.erase(to);
-    }
-  };
-  move_sparse_entry(entries.sparse_entry_args, from_idx, to_idx);
+  MoveSparseMapEntry(entries.flow_ids_by_event_index,
+                     static_cast<int>(from_idx), static_cast<int>(to_idx));
+  MoveSparseMapEntry(entries.sparse_entry_args, from_idx, to_idx);
 }
 
 struct SortedLevelSpans {
@@ -1455,50 +1365,115 @@ struct GroupIdRelocation {
   uint32_t source_idx;
 };
 
-// Rebuilds `existing` into compacted entry indices using `old_to_new`,
-// resolving deferred `kept_idx <- source_idx` relocations in a single sorted
-// merge pass instead of mutating `GroupIdRuns` per coalesced burst.
+// Rebuilds `existing` into compacted entry indices using `old_to_new` (where
+// kept index `i` stores `new_idx >= 0` and dropped index `i` stores
+// `~kept_before(i) < 0`), resolving deferred `kept_idx <- source_idx`
+// relocations in O(R + K log R) worst-case via `AppendRange` and a same-run
+// fast path. `sorted_relocations` must already be sorted by `kept_idx`
+// ascending.
 GroupIdRuns RemapGroupIdRunsAfterCompaction(
-    const GroupIdRuns& existing, absl::Span<const uint32_t> old_to_new,
-    uint32_t dropped_sentinel, absl::Span<GroupIdRelocation> relocations) {
-  absl::c_sort(relocations,
-               [](const GroupIdRelocation& a, const GroupIdRelocation& b) {
-                 return a.kept_idx < b.kept_idx;
-               });
+    const GroupIdRuns& existing, absl::Span<const int32_t> old_to_new,
+    size_t new_n, absl::Span<const GroupIdRelocation> sorted_relocations) {
+  if (existing.empty()) return {};
   const size_t n = old_to_new.size();
   GroupIdRuns remapped;
-  auto emit_relocated = [&](const GroupIdRelocation& reloc) {
-    if (reloc.kept_idx >= n || old_to_new[reloc.kept_idx] == dropped_sentinel) {
+  const auto kept_before = [&](size_t idx) -> size_t {
+    if (idx >= n) return new_n;
+    const int32_t mapped = old_to_new[idx];
+    return static_cast<size_t>(mapped >= 0 ? mapped : ~mapped);
+  };
+  const auto emit_relocated = [&](const GroupIdRelocation& reloc) {
+    if (reloc.kept_idx >= n || old_to_new[reloc.kept_idx] < 0) {
       return;
     }
     if (const std::optional<int64_t> group_id = existing.Find(reloc.source_idx);
         group_id.has_value()) {
-      remapped.Append(old_to_new[reloc.kept_idx], *group_id);
+      remapped.Append(static_cast<size_t>(old_to_new[reloc.kept_idx]),
+                      *group_id);
     }
   };
 
   size_t reloc_idx = 0;
   for (const GroupIdRuns::Run& run : existing.runs()) {
+    if (run.begin >= n) break;
     const size_t end_i = std::min<size_t>(run.end, n);
-    while (reloc_idx < relocations.size() &&
-           relocations[reloc_idx].kept_idx < run.begin) {
-      emit_relocated(relocations[reloc_idx]);
+    while (reloc_idx < sorted_relocations.size() &&
+           sorted_relocations[reloc_idx].kept_idx < run.begin) {
+      emit_relocated(sorted_relocations[reloc_idx]);
       ++reloc_idx;
     }
-    for (size_t old_i = run.begin; old_i < end_i; ++old_i) {
-      if (reloc_idx < relocations.size() &&
-          relocations[reloc_idx].kept_idx == old_i) {
-        emit_relocated(relocations[reloc_idx]);
-        ++reloc_idx;
+    size_t seg_begin = run.begin;
+    while (reloc_idx < sorted_relocations.size() &&
+           sorted_relocations[reloc_idx].kept_idx < end_i) {
+      const GroupIdRelocation& reloc = sorted_relocations[reloc_idx];
+      ++reloc_idx;
+      if (reloc.kept_idx < seg_begin) continue;
+      // Same-run fast path: when `source_idx` lies in the same run, the
+      // relocated entry keeps `run.group_id` with no lookup and no split.
+      if (reloc.source_idx >= run.begin && reloc.source_idx < run.end) {
         continue;
       }
-      if (old_to_new[old_i] != dropped_sentinel) {
-        remapped.Append(old_to_new[old_i], run.group_id);
+      const size_t new_begin = kept_before(seg_begin);
+      const size_t new_cut = kept_before(reloc.kept_idx);
+      if (new_begin < new_cut) {
+        remapped.AppendRange(new_begin, new_cut, run.group_id);
+      }
+      emit_relocated(reloc);
+      seg_begin = static_cast<size_t>(reloc.kept_idx) + 1;
+    }
+    if (seg_begin < end_i) {
+      const size_t new_begin = kept_before(seg_begin);
+      const size_t new_end = kept_before(end_i);
+      if (new_begin < new_end) {
+        remapped.AppendRange(new_begin, new_end, run.group_id);
       }
     }
   }
-  while (reloc_idx < relocations.size()) {
-    emit_relocated(relocations[reloc_idx]);
+  while (reloc_idx < sorted_relocations.size()) {
+    emit_relocated(sorted_relocations[reloc_idx]);
+    ++reloc_idx;
+  }
+  return remapped;
+}
+
+// Rebuilds `existing` into compacted entry indices using `old_to_new` and
+// `sorted_relocations` (sorted by `kept_idx` ascending) in a single
+// O(U + K log U) merge pass without per-burst vector shifts.
+SparseUidColumn RemapSparseUidColumnAfterCompaction(
+    const SparseUidColumn& existing, absl::Span<const int32_t> old_to_new,
+    absl::Span<const GroupIdRelocation> sorted_relocations) {
+  const absl::Span<const uint32_t> old_indices = existing.indices();
+  const absl::Span<const uint32_t> old_uids = existing.uids();
+  SparseUidColumn remapped;
+  const auto emit_relocated = [&](const GroupIdRelocation& reloc) {
+    if (reloc.kept_idx >= old_to_new.size() || old_to_new[reloc.kept_idx] < 0) {
+      return;
+    }
+    if (const std::optional<uint32_t> uid = existing.Find(reloc.source_idx);
+        uid.has_value()) {
+      remapped.Append(static_cast<uint32_t>(old_to_new[reloc.kept_idx]), *uid);
+    }
+  };
+  size_t reloc_idx = 0;
+  for (size_t i = 0; i < old_indices.size(); ++i) {
+    const uint32_t old_idx = old_indices[i];
+    while (reloc_idx < sorted_relocations.size() &&
+           sorted_relocations[reloc_idx].kept_idx < old_idx) {
+      emit_relocated(sorted_relocations[reloc_idx]);
+      ++reloc_idx;
+    }
+    if (reloc_idx < sorted_relocations.size() &&
+        sorted_relocations[reloc_idx].kept_idx == old_idx) {
+      emit_relocated(sorted_relocations[reloc_idx]);
+      ++reloc_idx;
+      continue;
+    }
+    if (old_idx < old_to_new.size() && old_to_new[old_idx] >= 0) {
+      remapped.Append(static_cast<uint32_t>(old_to_new[old_idx]), old_uids[i]);
+    }
+  }
+  while (reloc_idx < sorted_relocations.size()) {
+    emit_relocated(sorted_relocations[reloc_idx]);
     ++reloc_idx;
   }
   return remapped;
@@ -1586,7 +1561,8 @@ int CoalesceBurstInSubBucket(
   if (kept_idx != best_idx) {
     CopyCachedTrackEntryMetadata(cached, best_idx, kept_idx);
     RelocateSparseEntryMetadata(entries, best_idx, kept_idx);
-    if (!entries.sparse_entry_group_ids.empty()) {
+    if (!entries.sparse_entry_group_ids.empty() ||
+        !entries.non_zero_uids_by_event_index.empty()) {
       group_id_relocations.push_back(
           {.kept_idx = static_cast<uint32_t>(kept_idx),
            .source_idx = static_cast<uint32_t>(best_idx)});
@@ -1799,13 +1775,17 @@ bool CompactCachedThreadTrackIfNeeded(
     }
   }
 
-  constexpr uint32_t kDropped = std::numeric_limits<uint32_t>::max();
-  std::vector<uint32_t> old_to_new(n, kDropped);
+  // Kept entries store `new_idx >= 0`; dropped entries store `~kept_before < 0`
+  // so `RemapGroupIdRunsAfterCompaction` maps run intervals in O(1).
+  std::vector<int32_t> old_to_new(n);
   size_t out_idx = 0;
   Microseconds running_max = std::numeric_limits<Microseconds>::lowest();
   for (size_t i = 0; i < n; ++i) {
-    if (!keep[i]) continue;
-    old_to_new[i] = static_cast<uint32_t>(out_idx);
+    if (!keep[i]) {
+      old_to_new[i] = ~static_cast<int32_t>(out_idx);
+      continue;
+    }
+    old_to_new[i] = static_cast<int32_t>(out_idx);
     if (out_idx != i) {
       entries.entry_start_times[out_idx] = entries.entry_start_times[i];
       entries.entry_total_times[out_idx] = entries.entry_total_times[i];
@@ -1824,9 +1804,9 @@ bool CompactCachedThreadTrackIfNeeded(
   ResizeCachedTrackArrays(cached, out_idx, /*shrink=*/true);
 
   for (auto& open_span : cached.open_spans) {
-    if (open_span.entry_idx < n &&
-        old_to_new[open_span.entry_idx] != kDropped) {
-      open_span.entry_idx = old_to_new[open_span.entry_idx];
+    if (open_span.entry_idx < n && old_to_new[open_span.entry_idx] >= 0) {
+      open_span.entry_idx =
+          static_cast<size_t>(old_to_new[open_span.entry_idx]);
     }
   }
 
@@ -1876,24 +1856,85 @@ bool CompactCachedThreadTrackIfNeeded(
     cached.unique_names = std::move(compacted_names);
   }
 
+  auto compact_table_interner = [](TableInterner& interner,
+                                   std::vector<uint32_t>& indices) {
+    const absl::Span<const std::string> pool = interner.pool();
+    if (pool.size() <= 1) return;
+    constexpr uint32_t kUnusedId = std::numeric_limits<uint32_t>::max();
+    std::vector<uint32_t> remap(pool.size(), kUnusedId);
+    remap[0] = 0;
+    size_t surviving = 1;
+    for (const uint32_t id : indices) {
+      if (remap[id] == kUnusedId) {
+        remap[id] = 1;
+        ++surviving;
+      }
+    }
+    if (surviving >= pool.size()) return;
+
+    std::vector<std::string> old_pool = interner.TakePool();
+    absl::c_fill(remap, kUnusedId);
+    remap[0] = 0;
+    std::vector<std::string> new_pool;
+    new_pool.reserve(surviving);
+    new_pool.emplace_back("");
+    for (uint32_t& id : indices) {
+      uint32_t& mapped = remap[id];
+      if (mapped == kUnusedId) {
+        mapped = static_cast<uint32_t>(new_pool.size());
+        new_pool.push_back(std::move(old_pool[id]));
+      }
+      id = mapped;
+    }
+    interner.SetInitialPool(std::move(new_pool));
+  };
+  compact_table_interner(cached.op_interner, entries.entry_hlo_op_indices);
+  compact_table_interner(cached.module_interner,
+                         entries.entry_hlo_module_indices);
+
   auto remap_sparse_map = [&](auto& sparse_map) {
     if (sparse_map.empty()) return;
-    std::decay_t<decltype(sparse_map)> remapped;
-    remapped.reserve(sparse_map.size());
+    using Map = std::decay_t<decltype(sparse_map)>;
+    using Key = typename Map::key_type;
+    size_t surviving = 0;
+    for (const auto& [old_i, val] : sparse_map) {
+      if (old_to_new[old_i] >= 0) {
+        ++surviving;
+      }
+    }
+    if (surviving == 0) {
+      Map().swap(sparse_map);
+      return;
+    }
+    Map remapped;
+    // NOMUTANTS(SBR): Preallocation hint; functionally identical without
+    // reserve.
+    remapped.reserve(surviving);
     for (auto& [old_i, val] : sparse_map) {
-      if (old_i < n && old_to_new[old_i] != kDropped) {
-        remapped[old_to_new[old_i]] = std::move(val);
+      if (old_to_new[old_i] >= 0) {
+        remapped[static_cast<Key>(old_to_new[old_i])] = std::move(val);
       }
     }
     sparse_map = std::move(remapped);
   };
+  remap_sparse_map(entries.flow_ids_by_event_index);
   remap_sparse_map(entries.sparse_entry_args);
   RebuildRightmostEntryByRow(cached);
 
+  if (!group_id_relocations.empty()) {
+    absl::c_sort(group_id_relocations,
+                 [](const GroupIdRelocation& a, const GroupIdRelocation& b) {
+                   return a.kept_idx < b.kept_idx;
+                 });
+  }
+  if (!entries.non_zero_uids_by_event_index.empty()) {
+    entries.non_zero_uids_by_event_index = RemapSparseUidColumnAfterCompaction(
+        entries.non_zero_uids_by_event_index, old_to_new, group_id_relocations);
+  }
   if (!entries.sparse_entry_group_ids.empty()) {
     entries.sparse_entry_group_ids = RemapGroupIdRunsAfterCompaction(
-        entries.sparse_entry_group_ids, old_to_new, kDropped,
-        absl::MakeSpan(group_id_relocations));
+        entries.sparse_entry_group_ids, old_to_new, out_idx,
+        group_id_relocations);
   }
 
   cached.was_compacted = true;
@@ -1902,7 +1943,8 @@ bool CompactCachedThreadTrackIfNeeded(
 
 CachedThreadTrack BuildCachedThreadTrack(
     absl::Span<const TraceEvent* const> events,
-    const TraceInformation& trace_info, absl::string_view thread_group_name) {
+    TraceInformation<TraceEvent>& trace_info,
+    absl::string_view thread_group_name) {
   CachedThreadTrack cached;
   AppendToCachedThreadTrack(cached, events, trace_info, thread_group_name);
   return cached;
@@ -1913,64 +1955,78 @@ void AppendVector(std::vector<T>& dst, const std::vector<T>& src) {
   dst.insert(dst.end(), src.begin(), src.end());
 }
 
-void AppendCachedThreadTrackToTimelineData(CachedThreadTrack& cached,
-                                           int start_level, int& max_level,
-                                           FlameChartTimelineData& data,
-                                           TimeBounds& bounds,
-                                           bool consume_track = false) {
+// Maps each index of `local` to the index of the same string in `interner`.
+// Index 0 ("") maps to 0.
+std::vector<uint32_t> RemapInternedTable(const TableInterner& local,
+                                         TableInterner& interner) {
+  const absl::Span<const std::string> pool = local.pool();
+  std::vector<uint32_t> remap(pool.size(), 0);
+  for (size_t i = 1; i < pool.size(); ++i) {
+    remap[i] = interner.Intern(pool[i]);
+  }
+  return remap;
+}
+
+void AppendCachedThreadTrackToTimelineData(
+    CachedThreadTrack& cached, int start_level, int& max_level,
+    FlameChartTimelineData& data, TimeBounds& bounds,
+    TraceInformation<TraceEvent>& trace_info, bool consume_track = false) {
   const size_t num_entries = cached.size();
   if (num_entries == 0) return;
   if (start_level < 0 || start_level + cached.max_relative_level >=
                              std::numeric_limits<uint16_t>::max()) {
+    data.dropped_level_cap_events +=
+        static_cast<uint32_t>(num_entries) +
+        cached.entries.dropped_level_cap_events;
     LOG_FIRST_N(WARNING, 1) << "Dropping cached track at level " << start_level
                             << ": exceeds uint16_t flame chart level range";
     return;
   }
   FlameChartTimelineData& src = cached.entries;
+  data.dropped_level_cap_events += src.dropped_level_cap_events;
   const size_t base_entry_idx = data.entry_start_times.size();
+  const int base_entry_int = static_cast<int>(base_entry_idx);
   max_level = std::max(max_level, start_level + cached.max_relative_level);
   bounds.min = std::min(bounds.min, cached.bounds.min);
   bounds.max = std::max(bounds.max, cached.bounds.max);
 
+  data.Reserve(base_entry_idx + num_entries);
   AppendVector(data.entry_start_times, src.entry_start_times);
   AppendVector(data.entry_total_times, src.entry_total_times);
   AppendVector(data.entry_self_times, src.entry_self_times);
-  data.entry_levels.reserve(data.entry_levels.size() + num_entries);
   for (const uint16_t rel_lvl : src.entry_levels) {
     data.entry_levels.push_back(
         static_cast<uint16_t>(start_level + static_cast<int>(rel_lvl)));
   }
-  data.entry_names.reserve(data.entry_names.size() + num_entries);
+
+  std::vector<uint32_t> local_to_global_name_idx(cached.unique_names.size(), 0);
+  for (size_t i = 0; i < cached.unique_names.size(); ++i) {
+    local_to_global_name_idx[i] =
+        trace_info.name_interner.Intern(cached.unique_names[i]);
+  }
   for (const uint32_t name_id : cached.entry_name_ids) {
-    data.entry_names.push_back(cached.unique_names[name_id]);
+    data.entry_name_indices.push_back(local_to_global_name_idx[name_id]);
+  }
+
+  const std::vector<uint32_t> op_remap =
+      RemapInternedTable(cached.op_interner, trace_info.op_interner);
+  for (const uint32_t local_idx : src.entry_hlo_op_indices) {
+    data.entry_hlo_op_indices.push_back(op_remap[local_idx]);
+  }
+  const std::vector<uint32_t> module_remap =
+      RemapInternedTable(cached.module_interner, trace_info.module_interner);
+  for (const uint32_t local_idx : src.entry_hlo_module_indices) {
+    data.entry_hlo_module_indices.push_back(module_remap[local_idx]);
   }
   AppendVector(data.entry_event_ids, src.entry_event_ids);
-  AppendVector(data.entry_serials, src.entry_serials);
-  AppendVector(data.entry_arg_flags, src.entry_arg_flags);
 
-  std::vector<uint32_t> module_id_map(src.hlo_module_names.size() + 1, 0);
-  for (size_t i = 0; i < src.hlo_module_names.size(); ++i) {
-    module_id_map[i + 1] =
-        InternHloModuleName(data.hlo_module_names, src.hlo_module_names[i]);
+  data.non_zero_uids_by_event_index.AppendShifted(
+      src.non_zero_uids_by_event_index, static_cast<uint32_t>(base_entry_idx));
+  for (const auto& [rel_idx, flow_id] : src.flow_ids_by_event_index) {
+    data.flow_ids_by_event_index[base_entry_int + rel_idx] = flow_id;
   }
-  data.entry_hlo_module_ids.reserve(data.entry_hlo_module_ids.size() +
-                                    num_entries);
-  for (const uint32_t local_mod_id : src.entry_hlo_module_ids) {
-    data.entry_hlo_module_ids.push_back(
-        local_mod_id < module_id_map.size() ? module_id_map[local_mod_id] : 0);
-  }
-
-  for (const GroupIdRuns::Run& run : src.sparse_entry_group_ids.runs()) {
-    const uint64_t shifted_begin =
-        static_cast<uint64_t>(base_entry_idx) + run.begin;
-    const uint64_t shifted_end =
-        static_cast<uint64_t>(base_entry_idx) + run.end;
-    if (shifted_end <= std::numeric_limits<uint32_t>::max()) {
-      data.sparse_entry_group_ids.AppendRange(
-          static_cast<size_t>(shifted_begin), static_cast<size_t>(shifted_end),
-          run.group_id);
-    }
-  }
+  data.sparse_entry_group_ids.AppendShiftedRuns(src.sparse_entry_group_ids,
+                                                base_entry_idx);
   if (consume_track) {
     for (auto& [rel_idx, args] : src.sparse_entry_args) {
       data.sparse_entry_args[base_entry_idx + rel_idx] = std::move(args);
@@ -2000,8 +2056,7 @@ size_t FindNonOverlappingPrefixSplitIndex(const CachedThreadTrack& cached,
   if (cached.empty()) return 0;
   const auto& starts = cached.entries.entry_start_times;
   const auto& durs = cached.entries.entry_total_times;
-  auto it = std::upper_bound(cached.prefix_max_end_times.begin(),
-                             cached.prefix_max_end_times.end(), min_new_ts);
+  auto it = absl::c_upper_bound(cached.prefix_max_end_times, min_new_ts);
   size_t split_idx =
       static_cast<size_t>(it - cached.prefix_max_end_times.begin());
   while (split_idx > 0) {
@@ -2016,9 +2071,12 @@ size_t FindNonOverlappingPrefixSplitIndex(const CachedThreadTrack& cached,
 }
 
 TraceEvent ReconstructCachedTraceEvent(const CachedThreadTrack& cached,
-                                       size_t i, bool is_async) {
+                                       size_t i, bool is_async,
+                                       size_t& group_run_cursor,
+                                       size_t& uid_cursor) {
   const FlameChartTimelineData& e = cached.entries;
-  const uint8_t flags = e.entry_arg_flags[i];
+  const uint8_t flags = cached.raw_arg_flags[i];
+  const int entry_idx = static_cast<int>(i);
   TraceEvent ev{
       .ph = Phase::kComplete,
       .event_id = e.entry_event_ids[i],
@@ -2027,26 +2085,36 @@ TraceEvent ReconstructCachedTraceEvent(const CachedThreadTrack& cached,
       .name = cached.unique_names[cached.entry_name_ids[i]],
       .ts = e.entry_start_times[i],
       .dur = e.entry_total_times[i],
-      .serial = e.entry_serials[i],
-      .has_serial = (flags & FlameChartTimelineData::kEntryArgHasUid) != 0,
+      .has_serial = (flags & CachedThreadTrack::kRawArgHasUid) != 0,
       .is_async = is_async,
   };
-  if (const std::optional<int64_t> gid = e.sparse_entry_group_ids.Find(i);
-      gid.has_value()) {
-    ev.group_id = *gid;
+  const absl::Span<const uint32_t> uid_indices =
+      e.non_zero_uids_by_event_index.indices();
+  if (uid_cursor < uid_indices.size() &&
+      uid_indices[uid_cursor] == static_cast<uint32_t>(i)) {
+    ev.serial = e.non_zero_uids_by_event_index.uids()[uid_cursor];
+    ev.has_serial = true;
+    ++uid_cursor;
+  }
+  if (const auto it_flow = e.flow_ids_by_event_index.find(entry_idx);
+      it_flow != e.flow_ids_by_event_index.end()) {
+    ev.flow_id = it_flow->second;
+    ev.has_flow_id = true;
+  }
+  const absl::Span<const GroupIdRuns::Run> group_runs =
+      e.sparse_entry_group_ids.runs();
+  while (group_run_cursor < group_runs.size() &&
+         group_runs[group_run_cursor].end <= i) {
+    ++group_run_cursor;
+  }
+  if (group_run_cursor < group_runs.size() &&
+      group_runs[group_run_cursor].begin <= i) {
+    ev.group_id = group_runs[group_run_cursor].group_id;
     ev.has_group_id = true;
   }
-  if (const auto it = e.sparse_entry_args.find(i);
-      it != e.sparse_entry_args.end()) {
-    ev.args = it->second;
-    if (ev.has_serial) ev.args.erase("uid");
-    if (ev.has_group_id) ev.args.erase("group_id");
-    if ((flags & FlameChartTimelineData::kEntryArgHadRawHloOp) == 0) {
-      ev.args.erase(kHloOp);
-    }
-    if ((flags & FlameChartTimelineData::kEntryArgHadRawHloModule) == 0) {
-      ev.args.erase(kHloModule);
-    }
+  if (const auto it_args = e.sparse_entry_args.find(i);
+      it_args != e.sparse_entry_args.end()) {
+    ev.args = it_args->second;
   }
   return ev;
 }
@@ -2061,10 +2129,27 @@ std::vector<TraceEvent> RestoreAndTruncateCachedTrackFrom(
   FlameChartTimelineData& e = cached.entries;
   std::vector<TraceEvent> restored;
   restored.reserve(n - start_idx);
+  const absl::Span<const GroupIdRuns::Run> group_runs =
+      e.sparse_entry_group_ids.runs();
+  size_t group_run_cursor = static_cast<size_t>(
+      absl::c_upper_bound(group_runs, start_idx,
+                          [](size_t target, const GroupIdRuns::Run& run) {
+                            return target < run.end;
+                          }) -
+      group_runs.begin());
+  const absl::Span<const uint32_t> uid_indices =
+      e.non_zero_uids_by_event_index.indices();
+  size_t uid_cursor = static_cast<size_t>(
+      absl::c_lower_bound(uid_indices, static_cast<uint32_t>(start_idx)) -
+      uid_indices.begin());
   for (size_t i = start_idx; i < n; ++i) {
-    restored.push_back(ReconstructCachedTraceEvent(cached, i, is_async));
+    restored.push_back(ReconstructCachedTraceEvent(
+        cached, i, is_async, group_run_cursor, uid_cursor));
+    const int entry_idx = static_cast<int>(i);
+    e.flow_ids_by_event_index.erase(entry_idx);
     e.sparse_entry_args.erase(i);
   }
+  e.non_zero_uids_by_event_index.TruncateFrom(static_cast<uint32_t>(start_idx));
   e.sparse_entry_group_ids.TruncateFrom(start_idx);
   if (start_idx == 0) {
     cached = CachedThreadTrack{};
@@ -2087,7 +2172,8 @@ std::vector<TraceEvent> RestoreAndTruncateCachedTrackFrom(
 
 void StitchOpenSpansInCachedTrack(
     CachedThreadTrack& cached, absl::Span<const TraceEvent* const> new_events,
-    const TraceInformation& trace_info, absl::string_view thread_group_name) {
+    TraceInformation<TraceEvent>& trace_info,
+    absl::string_view thread_group_name) {
   static constexpr Microseconds kTsEpsilon = 1e-7;
   const size_t num_open = cached.open_spans.size();
   std::vector<const TraceEvent*> matched_ev(num_open, nullptr);
@@ -2099,7 +2185,7 @@ void StitchOpenSpansInCachedTrack(
     if (ev->ph == Phase::kDurationBegin || ev->ph == Phase::kDurationEnd) {
       for (size_t s = 0; s < num_open; ++s) {
         if (matched_ev[s] != nullptr) continue;
-        const auto& os = cached.open_spans[s];
+        const CachedThreadTrack::OpenSpan& os = cached.open_spans[s];
         if (std::abs(ev->ts - os.start_ts) <= kTsEpsilon &&
             ev->name == cached.unique_names[os.name_id]) {
           matched_ev[s] = ev;
@@ -2161,7 +2247,7 @@ void StitchOpenSpansInCachedTrack(
   // Keep rows reserved for all active open spans, even across slices without
   // continuation updates.
   for (size_t s = 0; s < num_open; ++s) {
-    auto os = cached.open_spans[s];
+    CachedThreadTrack::OpenSpan os = cached.open_spans[s];
     const TraceEvent* ev = matched_ev[s];
     Microseconds full_dur = e.entry_total_times[os.entry_idx];
     EventId full_event_id = e.entry_event_ids[os.entry_idx];
@@ -2299,7 +2385,7 @@ void StitchOpenSpansInCachedTrack(
     }
   }
   for (size_t p = 0; p < active_proxies.size(); ++p) {
-    const auto& info = active_proxies[p];
+    const ActiveProxyInfo& info = active_proxies[p];
     const Microseconds self_time_in_chunk = p < proxy_self_times.size()
                                                 ? proxy_self_times[p]
                                                 : proxy_storage[p].dur;
@@ -2344,8 +2430,8 @@ void StitchOpenSpansInCachedTrack(
 bool UpdateCachedTrackIncremental(
     CachedThreadTrack& cached, bool is_async,
     std::vector<const TraceEvent*>& new_events,
-    const TraceInformation& trace_info, absl::string_view thread_group_name,
-    bool allow_compaction = true,
+    TraceInformation<TraceEvent>& trace_info,
+    absl::string_view thread_group_name, bool allow_compaction = true,
     const absl::flat_hash_set<EventId>* pinned_event_ids = nullptr) {
   if (new_events.empty()) return false;
   if (!std::is_sorted(new_events.begin(), new_events.end(),
@@ -2397,9 +2483,8 @@ bool UpdateCachedTrackIncremental(
   if (was_compacted) {
     saved_meta.reserve(cached.size() - split_idx);
     for (size_t i = split_idx; i < cached.size(); ++i) {
-      saved_meta.push_back(
-          {cached.entries.entry_self_times[i],
-           static_cast<int>(cached.entries.entry_levels[i])});
+      saved_meta.push_back({cached.entries.entry_self_times[i],
+                            static_cast<int>(cached.entries.entry_levels[i])});
     }
   }
   const std::vector<TraceEvent> restored =
@@ -2433,22 +2518,21 @@ bool UpdateCachedTrackIncremental(
 // Re-evaluates HLO module associations for cached entries in `cached` starting
 // at or after `min_dirty_xla_ts` when the process's `XLA Modules` track is
 // modified by a later incremental batch. Entries whose original `TraceEvent`
-// explicitly specified `kHloModule` in `args` (`kEntryArgHadRawHloModule`) are
+// explicitly specified `kHloModule` in `args` (`kRawArgHadHloModule`) are
 // left unchanged.
-void RefreshCachedTrackHloModules(CachedThreadTrack& cached,
-                                  const TraceInformation& trace_info,
-                                  absl::string_view thread_name,
-                                  Microseconds min_dirty_xla_ts) {
+void RefreshCachedTrackHloModules(
+    CachedThreadTrack& cached, const TraceInformation<TraceEvent>& trace_info,
+    absl::string_view thread_name, Microseconds min_dirty_xla_ts) {
   const bool is_xla_ops_thread = thread_name == kXlaOps;
+  const bool is_source_thread = thread_name == "Source code";
   const bool is_data_motion_layer = thread_name == kComputeUtilization ||
                                     thread_name == kDataMotionLayersUtilization;
-  if (!is_xla_ops_thread && !is_data_motion_layer) return;
+  if (!is_xla_ops_thread && !is_source_thread && !is_data_motion_layer) return;
 
   const size_t n = cached.size();
   if (n == 0) return;
   FlameChartTimelineData& e = cached.entries;
-  auto it_start = std::lower_bound(e.entry_start_times.begin(),
-                                   e.entry_start_times.end(), min_dirty_xla_ts);
+  auto it_start = absl::c_lower_bound(e.entry_start_times, min_dirty_xla_ts);
   const size_t start_i =
       static_cast<size_t>(it_start - e.entry_start_times.begin());
   if (start_i >= n) return;
@@ -2459,17 +2543,46 @@ void RefreshCachedTrackHloModules(CachedThreadTrack& cached,
   Microseconds last_module_lookup_ts =
       std::numeric_limits<Microseconds>::lowest();
   for (size_t i = start_i; i < n; ++i) {
+    if ((cached.raw_arg_flags[i] & CachedThreadTrack::kRawArgHadHloModule) !=
+        0) {
+      continue;
+    }
     const absl::string_view module_name = LookupTrackSpanAtTimestamp(
         module_src, module_cursor, last_module_lookup_ts,
         e.entry_start_times[i]);
-    if (auto it_args = e.sparse_entry_args.find(i);
-        it_args == e.sparse_entry_args.end()) {
-      e.entry_hlo_module_ids[i] =
-          InternHloModuleName(e.hlo_module_names, module_name);
-    } else if ((e.entry_arg_flags[i] &
-                FlameChartTimelineData::kEntryArgHadRawHloModule) == 0) {
-      it_args->second[std::string(kHloModule)] = std::string(module_name);
+    e.entry_hlo_module_indices[i] = cached.module_interner.Intern(module_name);
+  }
+}
+
+// Re-evaluates HLO op associations for cached `Source code` entries in `cached`
+// starting at or after `min_dirty_xla_ops_ts` when the process's `XLA Ops`
+// track is modified by a later incremental batch.
+void RefreshCachedTrackHloOps(CachedThreadTrack& cached,
+                              const TraceInformation<TraceEvent>& trace_info,
+                              absl::string_view thread_name,
+                              Microseconds min_dirty_xla_ops_ts) {
+  if (thread_name != "Source code") return;
+
+  const size_t n = cached.size();
+  FlameChartTimelineData& e = cached.entries;
+  auto it_start =
+      absl::c_lower_bound(e.entry_start_times, min_dirty_xla_ops_ts);
+  const size_t start_i =
+      static_cast<size_t>(it_start - e.entry_start_times.begin());
+  if (start_i >= n) return;
+
+  const TrackSpanSource op_src =
+      ResolveTrackSpanSource(cached.pid, trace_info.xla_ops_tids, trace_info);
+  size_t op_cursor = 0;
+  Microseconds last_op_lookup_ts = std::numeric_limits<Microseconds>::lowest();
+  for (size_t i = start_i; i < n; ++i) {
+    if ((cached.raw_arg_flags[i] & CachedThreadTrack::kRawArgHadHloOp) != 0) {
+      continue;
     }
+    const absl::string_view op_name = LookupTrackSpanAtTimestamp(
+        op_src, op_cursor, last_op_lookup_ts, e.entry_start_times[i],
+        /*default_name=*/"");
+    e.entry_hlo_op_indices[i] = cached.op_interner.Intern(op_name);
   }
 }
 
@@ -2477,7 +2590,8 @@ template <typename CacheMap, typename Key>
 CachedThreadTrack& GetOrBuildCachedTrack(
     CacheMap& cache_map, const Key& cache_key,
     absl::Span<const TraceEvent* const> events,
-    const TraceInformation& trace_info, absl::string_view thread_group_name) {
+    TraceInformation<TraceEvent>& trace_info,
+    absl::string_view thread_group_name) {
   auto it = cache_map.find(cache_key);
   if (it == cache_map.end()) {
     it = cache_map
@@ -2489,7 +2603,7 @@ CachedThreadTrack& GetOrBuildCachedTrack(
 }
 
 struct TimelineBuildContext {
-  TraceInformation& trace_info;
+  TraceInformation<TraceEvent>& trace_info;
   const ExpandedStateMap& expanded_states;
   const ObservedTrackLevels& observed_track_levels;
   const absl::btree_set<std::pair<ProcessId, ThreadId>>& known_threads;
@@ -2570,7 +2684,7 @@ void PopulateThreadTrack(TimelineBuildContext& ctx, ProcessId pid, ThreadId tid,
   if (cached != nullptr) {
     track_has_events = !cached->empty();
     AppendCachedThreadTrackToTimelineData(*cached, start_level, max_level,
-                                          ctx.data, ctx.bounds,
+                                          ctx.data, ctx.bounds, ctx.trace_info,
                                           ctx.trace_info.consume_cached_tracks);
   } else {
     PopulateThreadTrackEvents(events, start_level, max_level, ctx.data,
@@ -2623,74 +2737,6 @@ void PopulateThreadTrack(TimelineBuildContext& ctx, ProcessId pid, ThreadId tid,
           .value_or(fallback_expanded);
 }
 
-void PopulateCounterTrack(TimelineBuildContext& ctx, ProcessId pid,
-                          const std::string& name,
-                          absl::Span<const CounterEvent* const> events,
-                          int parent_index = -1) {
-  Group group;
-  group.type = Group::Type::kCounter;
-  group.name = name;
-  group.nesting_level = kCounterNestingLevel;
-  group.start_level = ctx.current_level;
-  group.parent_index = parent_index;
-  group.pid = pid;
-
-  // Counters always take one level, so force them to be expanded.
-  group.expanded = true;
-  group.level_count = 1;
-
-  size_t total_entries = 0;
-  // The number of counter events per counter track won't be too large, so
-  // it's fine to iterate twice to reserve vector capacity.
-  for (const CounterEvent* event : events) {
-    total_entries += event->timestamps.size();
-  }
-
-  CounterData counter_data;
-  if (!events.empty()) {
-    counter_data.event_stats = events.front()->event_stats;
-    counter_data.unit = events.front()->unit;
-  }
-  counter_data.timestamps.reserve(total_entries);
-  counter_data.values.reserve(total_entries);
-
-  // Bulk insert all data first.
-  for (const CounterEvent* event : events) {
-    if (event->timestamps.empty()) continue;
-
-    counter_data.timestamps.insert(counter_data.timestamps.end(),
-                                   event->timestamps.begin(),
-                                   event->timestamps.end());
-    counter_data.values.insert(counter_data.values.end(), event->values.begin(),
-                               event->values.end());
-
-    // Use pre-calculated min/max values from the event.
-    counter_data.min_value = std::min(counter_data.min_value, event->min_value);
-    counter_data.max_value = std::max(counter_data.max_value, event->max_value);
-  }
-
-  if (!counter_data.values.empty()) {
-    // Timestamps are sorted, so we can just look at the first and last
-    // elements.
-    ctx.bounds.min = std::min(ctx.bounds.min, counter_data.timestamps.front());
-    ctx.bounds.max = std::max(ctx.bounds.max, counter_data.timestamps.back());
-  }
-
-  int child_index = static_cast<int>(ctx.data.groups.size());
-  group.is_empty = counter_data.values.empty();
-  ctx.data.groups.push_back(std::move(group));
-
-  if (parent_index != -1) {
-    ctx.data.groups[parent_index].child_indices.push_back(child_index);
-  }
-
-  ctx.data.counter_data_by_group_index[child_index] = std::move(counter_data);
-
-  // Increment the level by one for the next group. This will be used for binary
-  // search for the visible groups.
-  ctx.current_level++;
-}
-
 struct ProcessEventGroups {
   absl::btree_map<std::string, std::vector<const TraceEvent*>> async_groups;
   absl::btree_map<ThreadId, std::vector<const TraceEvent*>> sync_groups;
@@ -2701,7 +2747,7 @@ struct ProcessEventGroups {
 // events do not produce duplicate sync tracks, while retaining 0-event known
 // threads and async tracks.
 ProcessEventGroups CollectProcessEventGroups(
-    ProcessId pid, const TraceInformation& trace_info,
+    ProcessId pid, const TraceInformation<TraceEvent>& trace_info,
     const absl::btree_set<std::pair<ProcessId, ThreadId>>& known_threads,
     const absl::btree_map<ProcessId, absl::btree_set<std::string>>&
         known_async_tracks) {
@@ -2969,7 +3015,8 @@ void PopulateProcessCounterTracks(TimelineBuildContext& ctx, ProcessId pid,
     combined_counters.try_emplace(counter_name);
   }
   for (const auto& [name, events] : combined_counters) {
-    PopulateCounterTrack(ctx, pid, name, events, parent_index);
+    PopulateCounterTrack(pid, name, events, ctx.current_level, ctx.data,
+                         ctx.bounds, parent_index);
   }
 }
 
@@ -3063,71 +3110,9 @@ void PopulateProcessTrack(TimelineBuildContext& ctx, ProcessId pid,
   }
 }
 
-std::vector<ProcessId> GetSortedProcessIds(
-    const TraceInformation& trace_info,
-    const absl::btree_set<std::pair<ProcessId, ThreadId>>& known_threads,
-    const absl::btree_map<ProcessId, absl::btree_set<std::string>>&
-        known_counters,
-    const absl::btree_map<ProcessId, absl::btree_set<std::string>>&
-        known_async_tracks) {
-  absl::flat_hash_set<ProcessId> pid_set;
-  for (const auto& [pid, _] : trace_info.process_names) {
-    pid_set.insert(pid);
-  }
-  for (const auto& [pid, _] : trace_info.events_by_pid_tid) {
-    pid_set.insert(pid);
-  }
-  for (const auto& [pid, _] : trace_info.counters_by_pid_name) {
-    pid_set.insert(pid);
-  }
-  for (const auto& [key, _] : trace_info.thread_names) {
-    pid_set.insert(key.first);
-  }
-  for (const auto& [_, events] : trace_info.flow_events_by_id) {
-    for (const auto* event : events) {
-      pid_set.insert(event->pid);
-    }
-  }
-  for (const auto& [pid, _] : known_threads) {
-    pid_set.insert(pid);
-  }
-  for (const auto& [pid, _] : known_counters) {
-    pid_set.insert(pid);
-  }
-  for (const auto& [pid, _] : known_async_tracks) {
-    pid_set.insert(pid);
-  }
-
-  std::vector<ProcessId> pids(pid_set.begin(), pid_set.end());
-
-  auto get_process_sort_index = [&](ProcessId pid) -> std::optional<uint32_t> {
-    if (const auto it = trace_info.process_sort_indices.find(pid);
-        it != trace_info.process_sort_indices.end()) {
-      return it->second;
-    }
-    return trace_info.is_mpmd
-               ? std::make_optional(std::numeric_limits<uint32_t>::max())
-               : std::nullopt;
-  };
-  auto get_process_name =
-      [&](ProcessId pid) -> std::optional<absl::string_view> {
-    if (const auto it = trace_info.process_names.find(pid);
-        it != trace_info.process_names.end()) {
-      return it->second;
-    }
-    return std::nullopt;
-  };
-
-  absl::c_stable_sort(pids, [&](ProcessId a, ProcessId b) {
-    return CompareTrackMetadata(get_process_sort_index(a),
-                                get_process_sort_index(b), get_process_name(a),
-                                get_process_name(b), a, b);
-  });
-  return pids;
-}
-
 FlameChartTimelineData CreateTimelineData(
-    TraceInformation& trace_info, absl::Span<const ProcessId> sorted_pids,
+    TraceInformation<TraceEvent>& trace_info,
+    absl::Span<const ProcessId> sorted_pids,
     absl::Span<const int> top_5_flow_categories, TimeBounds& bounds,
     const ExpandedStateMap& expanded_states, const ColorPalette& palette,
     const ObservedTrackLevels& observed_track_levels,
@@ -3152,15 +3137,7 @@ FlameChartTimelineData CreateTimelineData(
     add_cached_counts(trace_info.cached_sync_tracks);
     add_cached_counts(trace_info.cached_async_tracks);
     if (total_events > 0) {
-      data.entry_start_times.reserve(total_events);
-      data.entry_total_times.reserve(total_events);
-      data.entry_self_times.reserve(total_events);
-      data.entry_levels.reserve(total_events);
-      data.entry_names.reserve(total_events);
-      data.entry_event_ids.reserve(total_events);
-      data.entry_serials.reserve(total_events);
-      data.entry_arg_flags.reserve(total_events);
-      data.entry_hlo_module_ids.reserve(total_events);
+      data.Reserve(total_events);
     }
   }
   absl::btree_map<std::pair<ProcessId, ThreadId>, ThreadLevelInfo>
@@ -3219,6 +3196,10 @@ FlameChartTimelineData CreateTimelineData(
 
   GenerateFlowLines(trace_info, thread_levels, async_track_levels,
                     top_5_flow_categories, data, bounds, palette);
+
+  data.interned_string_pool = trace_info.name_interner.TakePool();
+  data.hlo_module_table = trace_info.module_interner.TakePool();
+  data.hlo_op_table = trace_info.op_interner.TakePool();
   return data;
 }
 
@@ -3308,7 +3289,10 @@ void SortFlowEvents(std::vector<const TraceEvent*>& events) {
     if (a->ts != b->ts) {
       return a->ts < b->ts;
     }
-    return FlowPhaseRank(a->ph) < FlowPhaseRank(b->ph);
+    if (FlowPhaseRank(a->ph) != FlowPhaseRank(b->ph)) {
+      return FlowPhaseRank(a->ph) < FlowPhaseRank(b->ph);
+    }
+    return std::tie(a->pid, a->tid) < std::tie(b->pid, b->tid);
   });
 }
 
@@ -3330,549 +3314,525 @@ void UpdateFlowCategories(const absl::btree_map<int, int>& flow_category_counts,
   }
 }
 
-TimeRange ComputeConstrainedUrlVisibleRange(
-    const Timeline& timeline,
-    const std::pair<Milliseconds, Milliseconds>& visible_range_from_url) {
-  const Microseconds start_us = MillisToMicros(visible_range_from_url.first);
-  const Microseconds end_us = MillisToMicros(visible_range_from_url.second);
-  TimeRange range{std::min(start_us, end_us), std::max(start_us, end_us)};
-  timeline.ConstrainTimeRange(range);
-  return range;
-}
-
-void UpdateTimelineTimeRanges(
-    Timeline& timeline, const TimeBounds& bounds, bool has_known_tracks,
-    const std::optional<std::pair<Milliseconds, Milliseconds>>&
-        visible_range_from_url,
-    const std::optional<std::pair<Milliseconds, Milliseconds>>& full_timespan,
-    bool skip_default_visible_range = false) {
-  if (bounds.min < std::numeric_limits<Microseconds>::max()) {
-    timeline.set_fetched_data_time_range({bounds.min, bounds.max});
-  } else if (!has_known_tracks) {
-    timeline.set_fetched_data_time_range(TimeRange::Zero());
-  }
-
-  if (full_timespan.has_value()) {
-    const Microseconds start_us = MillisToMicros(full_timespan->first);
-    const Microseconds end_us = MillisToMicros(full_timespan->second);
-    timeline.set_data_time_range({start_us, end_us});
-  } else {
-    timeline.set_data_time_range(timeline.fetched_data_time_range());
-  }
-
-  if (bounds.min < std::numeric_limits<Microseconds>::max()) {
-    // TODO: b/460265076 - Change the logic here for visible range after
-    // we decided how to handle the visible range in url.
-    if (visible_range_from_url.has_value()) {
-      if (timeline.visible_range() == TimeRange::Zero()) {
-        timeline.SetVisibleRange(ComputeConstrainedUrlVisibleRange(
-            timeline, *visible_range_from_url));
-      }
-    } else if (!skip_default_visible_range &&
-               timeline.visible_range() == TimeRange::Zero()) {
-      // If the visible range is not zero, we just keep it. This happens when
-      // the incremental loading is triggered and we don't want to override the
-      // current visible range.
-      timeline.SetVisibleRange({bounds.min, bounds.max});
-    }
-  } else if (!has_known_tracks) {
-    timeline.SetVisibleRange(TimeRange::Zero());
-  }
-}
-
 }  // namespace
 
-struct DataProvider::IncrementalState {
-  struct EventBatch {
-    absl::flat_hash_map<std::pair<ProcessId, ThreadId>,
-                        std::vector<const TraceEvent*>>
-        sync_events;
-    absl::flat_hash_map<std::pair<ProcessId, std::string>,
-                        std::vector<const TraceEvent*>>
-        async_events;
-    absl::flat_hash_map<ProcessId, Microseconds> dirty_xla_module_min_ts;
+void DataProvider::IncrementalState::CopyMetadataFromProvider(
+    const DataProvider& provider) {
+  trace_info.process_names = provider.process_names_;
+  trace_info.thread_names = provider.thread_names_;
+  trace_info.process_sort_indices = provider.process_sort_indices_;
+  trace_info.thread_sort_indices = provider.thread_sort_indices_;
+  trace_info.xla_modules_tids = provider.xla_modules_tids_;
+  trace_info.xla_ops_tids = provider.xla_ops_tids_;
+  trace_info.async_processes_by_events = provider.known_async_processes_;
+}
+
+void DataProvider::IncrementalState::CopyMetadataToProvider(
+    DataProvider& provider) const {
+  provider.process_names_ = trace_info.process_names;
+  provider.thread_names_ = trace_info.thread_names;
+  provider.process_sort_indices_ = trace_info.process_sort_indices;
+  provider.thread_sort_indices_ = trace_info.thread_sort_indices;
+  provider.xla_modules_tids_ = trace_info.xla_modules_tids;
+  provider.xla_ops_tids_ = trace_info.xla_ops_tids;
+  provider.known_async_processes_ = trace_info.async_processes_by_events;
+}
+
+DataProvider::IncrementalState::EventBatch
+DataProvider::IncrementalState::PartitionFlameEvents(
+    absl::Span<const TraceEvent> flame_events, DataProvider& provider) {
+  EventBatch batch;
+  std::pair<ProcessId, ThreadId> last_sync_key{0, 0};
+  std::vector<const TraceEvent*>* last_sync_vec = nullptr;
+
+  for (const TraceEvent& stored : flame_events) {
+    switch (stored.ph) {
+      case Phase::kMetadata: {
+        const auto old_it = trace_info.xla_modules_tids.find(stored.pid);
+        const std::optional<ThreadId> old_tid =
+            old_it != trace_info.xla_modules_tids.end()
+                ? std::make_optional(old_it->second)
+                : std::nullopt;
+        const auto old_ops_it = trace_info.xla_ops_tids.find(stored.pid);
+        const std::optional<ThreadId> old_ops_tid =
+            old_ops_it != trace_info.xla_ops_tids.end()
+                ? std::make_optional(old_ops_it->second)
+                : std::nullopt;
+        HandleMetadataEvent(stored, trace_info);
+        const auto new_it = trace_info.xla_modules_tids.find(stored.pid);
+        const std::optional<ThreadId> new_tid =
+            new_it != trace_info.xla_modules_tids.end()
+                ? std::make_optional(new_it->second)
+                : std::nullopt;
+        if (new_tid != old_tid) {
+          batch.dirty_xla_module_min_ts[stored.pid] =
+              std::numeric_limits<Microseconds>::lowest();
+        }
+        const auto new_ops_it = trace_info.xla_ops_tids.find(stored.pid);
+        const std::optional<ThreadId> new_ops_tid =
+            new_ops_it != trace_info.xla_ops_tids.end()
+                ? std::make_optional(new_ops_it->second)
+                : std::nullopt;
+        if (new_ops_tid != old_ops_tid) {
+          batch.dirty_xla_ops_min_ts[stored.pid] =
+              std::numeric_limits<Microseconds>::lowest();
+        }
+      } break;
+      case Phase::kComplete:
+      case Phase::kDurationBegin:
+      case Phase::kDurationEnd:
+      case Phase::kInstant:
+      case Phase::kInstantDeprecated: {
+        if (stored.is_async) {
+          batch.async_events[{stored.pid, stored.name}].push_back(&stored);
+          provider.known_async_tracks_[stored.pid].insert(stored.name);
+          trace_info.async_processes_by_events.insert(stored.pid);
+        } else {
+          const std::pair<ProcessId, ThreadId> sync_key{stored.pid, stored.tid};
+          if (last_sync_vec == nullptr || sync_key != last_sync_key) {
+            last_sync_key = sync_key;
+            last_sync_vec = &batch.sync_events[sync_key];
+          }
+          last_sync_vec->push_back(&stored);
+        }
+        break;
+      }
+      default:
+        break;
+    }
+  }
+
+  MergeProcessSortIndices(trace_info);
+  for (const auto& [sync_key, _] : batch.sync_events) {
+    provider.known_threads_.insert(sync_key);
+  }
+  return batch;
+}
+
+void DataProvider::IncrementalState::IngestFlowAndCounterEvents(
+    ParsedTraceEvents& parsed_events, DataProvider& provider) {
+  absl::flat_hash_set<uint64_t> dirty_flow_ids;
+  auto ingest_single_flow = [&](TraceEvent event) {
+    if (!event.is_async && event.tid < kSyntheticOpenSpanTidBit) {
+      provider.known_threads_.insert({event.pid, event.tid});
+      trace_info.events_by_pid_tid[event.pid].try_emplace(event.tid);
+    }
+    if (!HasFlowId(event)) {
+      return;
+    }
+    const uint64_t eff_flow_id = GetEffectiveFlowId(event);
+    if (flow_events.size() >= kMaxIncrementalFlowEvents &&
+        !trace_info.flow_events_by_id.contains(eff_flow_id)) {
+      ++flow_category_counts[static_cast<int>(event.category)];
+      return;
+    }
+    event.event_id = GetEffectiveEventId(event);
+    if (!event.is_async) {
+      event.name.clear();
+    }
+    event.args.clear();
+    flow_events.push_back(std::move(event));
+    const TraceEvent& stored = flow_events.back();
+    HandleFlowEvent(stored, trace_info, flow_category_counts);
+    dirty_flow_ids.insert(eff_flow_id);
   };
-
-  std::deque<TraceEvent> flow_events;
-  std::deque<CounterEvent> counter_events;
-  bool has_any_events = false;
-  bool is_refetch = false;
-  bool is_finishing = false;
-  bool emitted_timeline_data = false;
-  bool has_unflushed_updates = false;
-  bool has_deferred_auto_viewport_update = false;
-  bool was_compacted = false;
-  bool allow_compaction = true;
-  TraceInformation trace_info;
-  absl::btree_map<int, int> flow_category_counts;
-  absl::flat_hash_map<std::pair<ProcessId, ThreadId>, CachedThreadTrack>
-      cached_sync_tracks;
-  absl::flat_hash_map<std::pair<ProcessId, std::string>, CachedThreadTrack>
-      cached_async_tracks;
-  ExpandedStateMap base_expanded_states;
-  ExpandedStateMap last_emitted_expanded_states;
-  std::optional<std::pair<Milliseconds, Milliseconds>> full_timespan;
-  std::optional<std::pair<Milliseconds, Milliseconds>> visible_range_from_url;
-  TimeRange initial_data_time_range = TimeRange::Zero();
-  TimeRange last_auto_visible_range = TimeRange::Zero();
-  TimeBounds observed_time_bounds;
-  size_t total_ingested_events = 0;
-  size_t last_flushed_events = 0;
-  size_t last_flushed_processes = 0;
-  absl::Time last_flush_time = absl::InfinitePast();
-
-  void CopyMetadataFromProvider(const DataProvider& provider) {
-    trace_info.process_names = provider.process_names_;
-    trace_info.thread_names = provider.thread_names_;
-    trace_info.process_sort_indices = provider.process_sort_indices_;
-    trace_info.thread_sort_indices = provider.thread_sort_indices_;
-    trace_info.xla_modules_tids = provider.xla_modules_tids_;
-    trace_info.async_processes_by_events = provider.known_async_processes_;
-  }
-
-  void CopyMetadataToProvider(DataProvider& provider) const {
-    provider.process_names_ = trace_info.process_names;
-    provider.thread_names_ = trace_info.thread_names;
-    provider.process_sort_indices_ = trace_info.process_sort_indices;
-    provider.thread_sort_indices_ = trace_info.thread_sort_indices;
-    provider.xla_modules_tids_ = trace_info.xla_modules_tids;
-    provider.known_async_processes_ = trace_info.async_processes_by_events;
-  }
-
-  EventBatch PartitionFlameEvents(absl::Span<const TraceEvent> flame_events,
-                                  DataProvider& provider) {
-    EventBatch batch;
-    std::pair<ProcessId, ThreadId> last_sync_key{0, 0};
-    std::vector<const TraceEvent*>* last_sync_vec = nullptr;
-
-    for (const TraceEvent& stored : flame_events) {
-      switch (stored.ph) {
-        case Phase::kMetadata: {
-          const auto old_it = trace_info.xla_modules_tids.find(stored.pid);
-          const std::optional<ThreadId> old_tid =
-              old_it != trace_info.xla_modules_tids.end()
-                  ? std::make_optional(old_it->second)
-                  : std::nullopt;
-          HandleMetadataEvent(stored, trace_info);
-          if (const auto new_it = trace_info.xla_modules_tids.find(stored.pid);
-              new_it != trace_info.xla_modules_tids.end() &&
-              new_it->second != old_tid) {
-            batch.dirty_xla_module_min_ts[stored.pid] =
-                std::numeric_limits<Microseconds>::lowest();
-          }
-          break;
-        }
-        case Phase::kComplete:
-        case Phase::kDurationBegin:
-        case Phase::kDurationEnd:
-        case Phase::kInstant:
-        case Phase::kInstantDeprecated: {
-          if (stored.is_async) {
-            batch.async_events[{stored.pid, stored.name}].push_back(&stored);
-            provider.known_async_tracks_[stored.pid].insert(stored.name);
-            trace_info.async_processes_by_events.insert(stored.pid);
-          } else {
-            const std::pair<ProcessId, ThreadId> sync_key{stored.pid,
-                                                          stored.tid};
-            if (last_sync_vec == nullptr || sync_key != last_sync_key) {
-              last_sync_key = sync_key;
-              last_sync_vec = &batch.sync_events[sync_key];
-            }
-            last_sync_vec->push_back(&stored);
-          }
-          break;
-        }
-        default:
-          break;
-      }
-    }
-
-    MergeProcessSortIndices(trace_info);
-    for (const auto& [sync_key, _] : batch.sync_events) {
-      provider.known_threads_.insert(sync_key);
-    }
-    return batch;
-  }
-
-  void IngestFlowAndCounterEvents(ParsedTraceEvents& parsed_events,
-                                  DataProvider& provider) {
-    absl::flat_hash_set<uint64_t> dirty_flow_ids;
-    auto ingest_single_flow = [&](TraceEvent event) {
-      if (!event.is_async && event.tid < kSyntheticOpenSpanTidBit) {
-        provider.known_threads_.insert({event.pid, event.tid});
-        trace_info.events_by_pid_tid[event.pid].try_emplace(event.tid);
-      }
-      if (!HasFlowId(event)) {
-        return;
-      }
-      const uint64_t eff_flow_id = GetEffectiveFlowId(event);
-      if (flow_events.size() >= kMaxIncrementalFlowEvents &&
-          !trace_info.flow_events_by_id.contains(eff_flow_id)) {
-        ++flow_category_counts[static_cast<int>(event.category)];
-        return;
-      }
-      event.event_id = GetEffectiveEventId(event);
-      if (!event.is_async) {
-        event.name.clear();
-      }
-      event.args.clear();
-      flow_events.push_back(std::move(event));
-      const TraceEvent& stored = flow_events.back();
-      HandleFlowEvent(stored, trace_info, flow_category_counts);
-      dirty_flow_ids.insert(eff_flow_id);
-    };
-    for (const TraceEvent& event : parsed_events.flame_events) {
-      if (!HasFlowId(event)) continue;
-      if (event.ph == Phase::kComplete || event.ph == Phase::kDurationBegin ||
-          event.ph == Phase::kDurationEnd || event.ph == Phase::kInstant ||
-          event.ph == Phase::kInstantDeprecated ||
-          event.ph == Phase::kFlowStart || event.ph == Phase::kFlowEnd) {
-        ingest_single_flow(
-            {.ph = event.ph,
-             .event_id = GetEffectiveEventId(event),
-             .pid = event.pid,
-             .tid = event.tid,
-             .name = event.name,
-             .ts = event.ts,
-             .dur = event.dur,
-             .id = event.id,
-             .flow_id = event.flow_id,
-             .category = event.category,
-             .has_flow_id = event.has_flow_id,
-             .is_async = event.is_async});
-      }
-    }
-    for (TraceEvent& event : parsed_events.flow_events) {
-      ingest_single_flow(std::move(event));
-    }
-    UpdateFlowCategories(flow_category_counts,
-                         provider.present_flow_categories_);
-    for (const uint64_t flow_id : dirty_flow_ids) {
-      SortFlowEvents(trace_info.flow_events_by_id[flow_id]);
-    }
-
-    absl::flat_hash_set<std::pair<ProcessId, std::string>> dirty_counters;
-    for (CounterEvent& event : parsed_events.counter_events) {
-      counter_events.push_back(std::move(event));
-      const CounterEvent& stored = counter_events.back();
-      HandleCounterEvent(stored, trace_info);
-      dirty_counters.insert({stored.pid, stored.name});
-      provider.known_counters_[stored.pid].insert(stored.name);
-    }
-    for (const auto& [pid, name] : dirty_counters) {
-      SortCounterEvents(trace_info.counters_by_pid_name[pid][name]);
+  for (const TraceEvent& event : parsed_events.flame_events) {
+    if (!HasFlowId(event)) continue;
+    if (event.ph == Phase::kComplete || event.ph == Phase::kDurationBegin ||
+        event.ph == Phase::kDurationEnd || event.ph == Phase::kInstant ||
+        event.ph == Phase::kInstantDeprecated ||
+        event.ph == Phase::kFlowStart || event.ph == Phase::kFlowEnd) {
+      ingest_single_flow({.ph = event.ph,
+                          .event_id = GetEffectiveEventId(event),
+                          .pid = event.pid,
+                          .tid = event.tid,
+                          .name = event.name,
+                          .ts = event.ts,
+                          .dur = event.dur,
+                          .id = event.id,
+                          .flow_id = event.flow_id,
+                          .category = event.category,
+                          .has_flow_id = event.has_flow_id,
+                          .is_async = event.is_async});
     }
   }
+  for (TraceEvent& event : parsed_events.flow_events) {
+    ingest_single_flow(std::move(event));
+  }
+  UpdateFlowCategories(flow_category_counts, provider.present_flow_categories_);
+  for (const uint64_t flow_id : dirty_flow_ids) {
+    SortFlowEvents(trace_info.flow_events_by_id[flow_id]);
+  }
 
-  void UpdateCachedTracks(
-      EventBatch& batch,
-      const absl::flat_hash_set<EventId>* pinned_event_ids = nullptr) {
-    // Pass 1: Update XLA Modules tracks first so dependent tracks (such as XLA
-    // Ops) see the newly appended XLA Module spans when looking up HLO modules.
-    for (auto& [pid_tid, events] : batch.sync_events) {
-      const auto xla_it = trace_info.xla_modules_tids.find(pid_tid.first);
-      if (xla_it == trace_info.xla_modules_tids.end() ||
-          xla_it->second != pid_tid.second || events.empty()) {
-        continue;
-      }
-      Microseconds min_ts = events.front()->ts;
-      for (const TraceEvent* ev : events) min_ts = std::min(min_ts, ev->ts);
-      auto [it_min, inserted] =
-          batch.dirty_xla_module_min_ts.try_emplace(pid_tid.first, min_ts);
-      if (!inserted) it_min->second = std::min(it_min->second, min_ts);
-      UpdateCachedTrackIncremental(
-          cached_sync_tracks[pid_tid], /*is_async=*/false, events, trace_info,
+  absl::flat_hash_set<std::pair<ProcessId, std::string>> dirty_counters;
+  for (CounterEvent& event : parsed_events.counter_events) {
+    counter_events.push_back(std::move(event));
+    const CounterEvent& stored = counter_events.back();
+    HandleCounterEvent(stored, trace_info);
+    dirty_counters.insert({stored.pid, stored.name});
+    provider.known_counters_[stored.pid].insert(stored.name);
+  }
+  for (const auto& [pid, name] : dirty_counters) {
+    SortCounterEvents(trace_info.counters_by_pid_name[pid][name]);
+  }
+}
+
+void DataProvider::IncrementalState::UpdateCachedTracks(
+    EventBatch& batch,
+    const absl::flat_hash_set<EventId>* absl_nullable pinned_event_ids) {
+  // Pass 1: Update XLA Modules tracks first so dependent tracks (such as XLA
+  // Ops) see the newly appended XLA Module spans when looking up HLO modules.
+  for (auto& [pid_tid, events] : batch.sync_events) {
+    const auto xla_it = trace_info.xla_modules_tids.find(pid_tid.first);
+    if (xla_it == trace_info.xla_modules_tids.end() ||
+        xla_it->second != pid_tid.second) {
+      continue;
+    }
+    Microseconds min_ts = events.front()->ts;
+    for (const TraceEvent* ev : events) min_ts = std::min(min_ts, ev->ts);
+    auto [it_min, inserted] =
+        batch.dirty_xla_module_min_ts.try_emplace(pid_tid.first, min_ts);
+    if (!inserted) it_min->second = std::min(it_min->second, min_ts);
+    UpdateCachedTrackIncremental(
+        cached_sync_tracks[pid_tid], /*is_async=*/false, events, trace_info,
+        GetResolvedThreadName(trace_info, pid_tid.first, pid_tid.second),
+        /*allow_compaction=*/false);
+    events.clear();
+  }
+
+  // Refresh HLO module IDs on any existing cached entries that overlap newly
+  // added or modified XLA Modules tracks.
+  if (!batch.dirty_xla_module_min_ts.empty()) {
+    for (auto& [pid_tid, cached] : cached_sync_tracks) {
+      const auto it_min = batch.dirty_xla_module_min_ts.find(pid_tid.first);
+      if (it_min == batch.dirty_xla_module_min_ts.end()) continue;
+      RefreshCachedTrackHloModules(
+          cached, trace_info,
           GetResolvedThreadName(trace_info, pid_tid.first, pid_tid.second),
-          /*allow_compaction=*/false);
-      events.clear();
+          it_min->second);
     }
+    for (auto& [pid_name, cached] : cached_async_tracks) {
+      const auto it_min = batch.dirty_xla_module_min_ts.find(pid_name.first);
+      if (it_min == batch.dirty_xla_module_min_ts.end()) continue;
+      RefreshCachedTrackHloModules(cached, trace_info, pid_name.second,
+                                   it_min->second);
+    }
+  }
 
-    // Refresh HLO module IDs on any existing cached entries that overlap newly
-    // added or modified XLA Modules tracks.
-    if (!batch.dirty_xla_module_min_ts.empty()) {
-      for (auto& [pid_tid, cached] : cached_sync_tracks) {
-        const auto it_min = batch.dirty_xla_module_min_ts.find(pid_tid.first);
-        if (it_min == batch.dirty_xla_module_min_ts.end()) continue;
-        RefreshCachedTrackHloModules(
-            cached, trace_info,
+  // Pass 1b: Update XLA Ops tracks before Source code tracks so Source code
+  // entries see newly appended XLA Ops spans when looking up HLO ops.
+  for (auto& [pid_tid, events] : batch.sync_events) {
+    const auto ops_it = trace_info.xla_ops_tids.find(pid_tid.first);
+    if (ops_it == trace_info.xla_ops_tids.end() ||
+        ops_it->second != pid_tid.second) {
+      continue;
+    }
+    Microseconds min_ts = events.front()->ts;
+    for (const TraceEvent* ev : events) min_ts = std::min(min_ts, ev->ts);
+    auto [it_min, inserted] =
+        batch.dirty_xla_ops_min_ts.try_emplace(pid_tid.first, min_ts);
+    if (!inserted) it_min->second = std::min(it_min->second, min_ts);
+    if (UpdateCachedTrackIncremental(
+            cached_sync_tracks[pid_tid], /*is_async=*/false, events, trace_info,
             GetResolvedThreadName(trace_info, pid_tid.first, pid_tid.second),
-            it_min->second);
-      }
+            allow_compaction, pinned_event_ids)) {
+      was_compacted = true;
     }
+    events.clear();
+  }
 
-    // Pass 2: Update all remaining sync tracks incrementally.
-    for (auto& [pid_tid, events] : batch.sync_events) {
-      if (events.empty()) continue;
-      if (UpdateCachedTrackIncremental(
-              cached_sync_tracks[pid_tid], /*is_async=*/false, events,
-              trace_info,
-              GetResolvedThreadName(trace_info, pid_tid.first, pid_tid.second),
-              allow_compaction, pinned_event_ids)) {
-        was_compacted = true;
-      }
-      events.clear();
+  if (!batch.dirty_xla_ops_min_ts.empty()) {
+    for (auto& [pid_tid, cached] : cached_sync_tracks) {
+      const auto it_min = batch.dirty_xla_ops_min_ts.find(pid_tid.first);
+      if (it_min == batch.dirty_xla_ops_min_ts.end()) continue;
+      RefreshCachedTrackHloOps(
+          cached, trace_info,
+          GetResolvedThreadName(trace_info, pid_tid.first, pid_tid.second),
+          it_min->second);
     }
+    for (auto& [pid_name, cached] : cached_async_tracks) {
+      const auto it_min = batch.dirty_xla_ops_min_ts.find(pid_name.first);
+      if (it_min == batch.dirty_xla_ops_min_ts.end()) continue;
+      RefreshCachedTrackHloOps(cached, trace_info, pid_name.second,
+                               it_min->second);
+    }
+  }
 
-    // Pass 3: Update all async tracks incrementally.
-    for (auto& [pid_name, events] : batch.async_events) {
-      if (events.empty()) continue;
-      if (UpdateCachedTrackIncremental(
-              cached_async_tracks[pid_name], /*is_async=*/true, events,
-              trace_info, pid_name.second, allow_compaction,
-              pinned_event_ids)) {
-        was_compacted = true;
-      }
-      events.clear();
+  // Pass 2: Update all remaining sync tracks incrementally.
+  for (auto& [pid_tid, events] : batch.sync_events) {
+    if (events.empty()) continue;
+    if (UpdateCachedTrackIncremental(
+            cached_sync_tracks[pid_tid], /*is_async=*/false, events, trace_info,
+            GetResolvedThreadName(trace_info, pid_tid.first, pid_tid.second),
+            allow_compaction, pinned_event_ids)) {
+      was_compacted = true;
     }
+    events.clear();
+  }
 
-    if (!allow_compaction) return;
+  // Pass 3: Update all async tracks incrementally.
+  for (auto& [pid_name, events] : batch.async_events) {
+    if (UpdateCachedTrackIncremental(cached_async_tracks[pid_name],
+                                     /*is_async=*/true, events, trace_info,
+                                     pid_name.second, allow_compaction,
+                                     pinned_event_ids)) {
+      was_compacted = true;
+    }
+    events.clear();
+  }
 
-    // Two-tier water-filling budget (process -> track level) so a single
-    // high-thread-count process cannot starve other processes globally.
-    const auto is_xla_modules_track =
-        [&](const std::pair<ProcessId, ThreadId>& pid_tid) {
-          const auto it = trace_info.xla_modules_tids.find(pid_tid.first);
-          return it != trace_info.xla_modules_tids.end() &&
-                 it->second == pid_tid.second;
-        };
-    size_t exempt_events = 0;
-    size_t compactable_events = 0;
-    absl::flat_hash_map<ProcessId, size_t> events_by_pid;
-    absl::flat_hash_map<ProcessId, std::vector<CompactableTrackInfo>>
-        tracks_by_pid;
-    auto add_compactable = [&](ProcessId pid, const CachedThreadTrack& cached) {
-      const size_t levels = static_cast<size_t>(cached.max_relative_level) + 1;
-      compactable_events += cached.size();
-      events_by_pid[pid] += cached.size();
-      tracks_by_pid[pid].push_back({cached.size(), levels});
-    };
-    for (const auto& [pid_tid, cached] : cached_sync_tracks) {
-      if (cached.empty()) continue;
-      if (is_xla_modules_track(pid_tid)) {
-        exempt_events += cached.size();
-      } else {
-        add_compactable(pid_tid.first, cached);
-      }
-    }
-    for (const auto& [pid_name, cached] : cached_async_tracks) {
-      if (!cached.empty()) add_compactable(pid_name.first, cached);
-    }
-    if (exempt_events + compactable_events > kMaxGlobalCachedEvents &&
-        compactable_events > 0) {
-      const size_t compactable_target =
-          kTargetGlobalCachedEvents > exempt_events
-              ? (kTargetGlobalCachedEvents - exempt_events)
-              : 0;
-      std::vector<CompactableTrackInfo> pid_infos;
-      pid_infos.reserve(events_by_pid.size());
-      for (const auto& [pid, pid_events] : events_by_pid) {
-        pid_infos.push_back({pid_events, /*levels=*/1});
-      }
-      const size_t per_pid_cap = ComputeWaterFillingPerLevelCap(
-          std::move(pid_infos), compactable_target);
-      absl::flat_hash_map<ProcessId, size_t> per_level_cap_by_pid;
-      per_level_cap_by_pid.reserve(tracks_by_pid.size());
-      for (auto& [pid, track_infos] : tracks_by_pid) {
-        if (events_by_pid[pid] <= per_pid_cap) continue;
-        per_level_cap_by_pid[pid] =
-            ComputeWaterFillingPerLevelCap(std::move(track_infos), per_pid_cap);
-      }
-      const auto no_skip = [](const std::pair<ProcessId, std::string>&) {
-        return false;
+  if (!allow_compaction) return;
+
+  // Two-tier water-filling budget (process -> track level) so a single
+  // high-thread-count process cannot starve other processes globally.
+  const auto is_xla_modules_track =
+      [&](const std::pair<ProcessId, ThreadId>& pid_tid) {
+        const auto it = trace_info.xla_modules_tids.find(pid_tid.first);
+        return it != trace_info.xla_modules_tids.end() &&
+               it->second == pid_tid.second;
       };
-      if (CompactTrackMap(cached_sync_tracks, per_level_cap_by_pid,
-                          is_xla_modules_track, pinned_event_ids)) {
-        was_compacted = true;
-      }
-      if (CompactTrackMap(cached_async_tracks, per_level_cap_by_pid, no_skip,
-                          pinned_event_ids)) {
-        was_compacted = true;
-      }
+  size_t exempt_events = 0;
+  size_t compactable_events = 0;
+  absl::flat_hash_map<ProcessId, size_t> events_by_pid;
+  absl::flat_hash_map<ProcessId, std::vector<CompactableTrackInfo>>
+      tracks_by_pid;
+  auto add_compactable = [&](ProcessId pid, const CachedThreadTrack& cached) {
+    const size_t levels = static_cast<size_t>(cached.max_relative_level) + 1;
+    compactable_events += cached.size();
+    events_by_pid[pid] += cached.size();
+    tracks_by_pid[pid].push_back({cached.size(), levels});
+  };
+  for (const auto& [pid_tid, cached] : cached_sync_tracks) {
+    if (cached.empty()) continue;
+    if (is_xla_modules_track(pid_tid)) {
+      exempt_events += cached.size();
+    } else {
+      add_compactable(pid_tid.first, cached);
     }
   }
-
-  bool ShouldFlushTimeline(const Timeline& timeline,
-                           TimelineFlushMode flush_mode, absl::Time now) const {
-    if (is_finishing) return true;
-    if (is_refetch || flush_mode == TimelineFlushMode::kDeferFlush) {
-      return false;
-    }
-    // Defer mid-stream full-canvas rebuilds while a zoom/pan animation is in
-    // flight so pointer interactions stay smooth until the viewport settles.
-    if (emitted_timeline_data &&
-        timeline.visible_range() != timeline.visible_range_target()) {
-      return false;
-    }
-    const bool has_new_process =
-        trace_info.process_names.size() != last_flushed_processes;
-    const size_t min_events_between_flushes =
-        has_new_process ? 200000 : 1500000;
-    constexpr absl::Duration kMinFlushInterval = absl::Milliseconds(250);
-    // Guard against non-monotonic backward wall-clock steps stalling flushes.
-    const bool within_flush_cooldown =
-        now >= last_flush_time && (now - last_flush_time) < kMinFlushInterval;
-    const bool should_throttle_flush =
-        emitted_timeline_data && last_flushed_events > 250000 &&
-        ((total_ingested_events - last_flushed_events) <
-             min_events_between_flushes ||
-         within_flush_cooldown);
-    return !should_throttle_flush;
+  for (const auto& [pid_name, cached] : cached_async_tracks) {
+    if (cached.empty()) continue;
+    add_compactable(pid_name.first, cached);
   }
-
-  void UpdateTimeRanges(Timeline& timeline, const TimeBounds& batch_bounds,
-                        bool has_known_tracks) {
-    const bool has_valid_bounds =
-        batch_bounds.min < std::numeric_limits<Microseconds>::max();
-    if (has_valid_bounds) {
-      observed_time_bounds.min =
-          std::min(observed_time_bounds.min, batch_bounds.min);
-      observed_time_bounds.max =
-          std::max(observed_time_bounds.max, batch_bounds.max);
+  if (exempt_events + compactable_events > kMaxGlobalCachedEvents &&
+      compactable_events > 0) {
+    const size_t compactable_target =
+        kTargetGlobalCachedEvents > exempt_events
+            ? (kTargetGlobalCachedEvents - exempt_events)
+            : 0;
+    std::vector<CompactableTrackInfo> pid_infos;
+    // NOMUTANTS(SBR): Preallocation hint; functionally identical without
+    // reserve.
+    pid_infos.reserve(events_by_pid.size());
+    for (const auto& [pid, pid_events] : events_by_pid) {
+      pid_infos.push_back({pid_events, /*levels=*/1});
     }
-    const TimeBounds& effective_bounds =
-        has_valid_bounds ? observed_time_bounds : batch_bounds;
-    const bool was_visible_zero =
-        (timeline.visible_range() == TimeRange::Zero());
-    const bool has_valid_full_timespan =
-        !is_refetch && !visible_range_from_url.has_value() &&
-        has_valid_bounds && full_timespan.has_value() &&
-        full_timespan->second > full_timespan->first;
-    const bool manage_initial_auto_viewport =
-        !is_refetch && !visible_range_from_url.has_value() && has_valid_bounds;
-
-    UpdateTimelineTimeRanges(
-        timeline, effective_bounds, has_known_tracks, visible_range_from_url,
-        full_timespan,
-        /*skip_default_visible_range=*/manage_initial_auto_viewport);
-
-    const bool is_auto_viewport_unmodified =
-        timeline.visible_range() == last_auto_visible_range &&
-        timeline.visible_range_target() == last_auto_visible_range;
-    auto should_rescale_auto_viewport = [&](const TimeRange& target_range) {
-      const Microseconds old_dur = last_auto_visible_range.duration();
-      const Microseconds new_dur = target_range.duration();
-      if (is_finishing) {
-        if (old_dur <= 0.0) return true;
-        // Skip final-frame rescaling when exact observed bounds stay within
-        // 2% of the Frame 0 anchored viewport to avoid end-of-stream jitter.
-        constexpr double kFinishTolerance = 0.02;
-        const Microseconds tolerance = old_dur * kFinishTolerance;
-        return std::abs(target_range.start() -
-                        last_auto_visible_range.start()) >= tolerance ||
-               std::abs(target_range.end() - last_auto_visible_range.end()) >=
-                   tolerance ||
-               std::abs(new_dur - old_dur) >= tolerance;
-      }
-      return old_dur < 1000000.0 || new_dur > old_dur * 1.15;
+    const size_t per_pid_cap = ComputeWaterFillingPerLevelCap(
+        std::move(pid_infos), compactable_target);
+    absl::flat_hash_map<ProcessId, size_t> per_level_cap_by_pid;
+    // NOMUTANTS(SBR): Preallocation hint; functionally identical without
+    // reserve.
+    per_level_cap_by_pid.reserve(tracks_by_pid.size());
+    for (auto& [pid, track_infos] : tracks_by_pid) {
+      if (events_by_pid[pid] <= per_pid_cap) continue;
+      per_level_cap_by_pid[pid] =
+          ComputeWaterFillingPerLevelCap(std::move(track_infos), per_pid_cap);
+    }
+    const auto no_skip = [](const std::pair<ProcessId, std::string>&) {
+      return false;
     };
-    if (manage_initial_auto_viewport) {
-      // Reserve the full session span in `data_time_range` from Frame 0, while
-      // capping the initial auto-anchored viewport to 3 s so longer traces
-      // stream off-screen without rescaling already-rendered rects.
-      TimeRange full_range{effective_bounds.min, effective_bounds.max};
-      if (has_valid_full_timespan) {
-        const Microseconds full_start_us = MillisToMicros(full_timespan->first);
-        const Microseconds full_end_us = MillisToMicros(full_timespan->second);
-        full_range = {std::min(full_start_us, effective_bounds.min),
-                      std::max(full_end_us, effective_bounds.max)};
-        timeline.set_data_time_range(full_range);
-      }
-      const TimeRange target_visible_range =
-          CapInitialIncrementalViewport(full_range);
-      const bool is_capped =
-          target_visible_range.duration() < full_range.duration();
-      has_deferred_auto_viewport_update = false;
-      if (was_visible_zero) {
+    if (CompactTrackMap(cached_sync_tracks, per_level_cap_by_pid,
+                        is_xla_modules_track, pinned_event_ids)) {
+      was_compacted = true;
+    }
+    if (CompactTrackMap(cached_async_tracks, per_level_cap_by_pid, no_skip,
+                        pinned_event_ids)) {
+      was_compacted = true;
+    }
+  }
+}
+
+bool DataProvider::IncrementalState::ShouldFlushTimeline(
+    const Timeline& timeline, TimelineFlushMode flush_mode,
+    absl::Time now) const {
+  if (is_finishing) return true;
+  if (is_refetch || flush_mode == TimelineFlushMode::kDeferFlush) {
+    return false;
+  }
+  // Defer mid-stream full-canvas rebuilds while a zoom/pan animation is in
+  // flight so pointer interactions stay smooth until the viewport settles.
+  if (emitted_timeline_data &&
+      timeline.visible_range() != timeline.visible_range_target()) {
+    return false;
+  }
+  const bool has_new_process =
+      trace_info.process_names.size() != last_flushed_processes;
+  const size_t min_events_between_flushes = has_new_process ? 200000 : 1500000;
+  constexpr absl::Duration kMinFlushInterval = absl::Milliseconds(250);
+  // Guard against non-monotonic backward wall-clock steps stalling flushes.
+  const bool within_flush_cooldown =
+      now >= last_flush_time && (now - last_flush_time) < kMinFlushInterval;
+  const bool should_throttle_flush =
+      emitted_timeline_data && last_flushed_events > 250000 &&
+      ((total_ingested_events - last_flushed_events) <
+           min_events_between_flushes ||
+       within_flush_cooldown);
+  return !should_throttle_flush;
+}
+
+void DataProvider::IncrementalState::UpdateTimeRanges(
+    Timeline& timeline, const TimeBounds& batch_bounds, bool has_known_tracks) {
+  const bool has_valid_bounds =
+      batch_bounds.min < std::numeric_limits<Microseconds>::max();
+  if (has_valid_bounds) {
+    observed_time_bounds.min =
+        std::min(observed_time_bounds.min, batch_bounds.min);
+    observed_time_bounds.max =
+        std::max(observed_time_bounds.max, batch_bounds.max);
+  }
+  const TimeBounds& effective_bounds =
+      has_valid_bounds ? observed_time_bounds : batch_bounds;
+  const bool was_visible_zero = (timeline.visible_range() == TimeRange::Zero());
+  const bool has_valid_full_timespan =
+      !is_refetch && !visible_range_from_url.has_value() && has_valid_bounds &&
+      full_timespan.has_value() && full_timespan->second > full_timespan->first;
+  const bool manage_initial_auto_viewport =
+      !is_refetch && !visible_range_from_url.has_value() && has_valid_bounds;
+
+  UpdateTimelineTimeRanges(
+      timeline, effective_bounds, has_known_tracks, visible_range_from_url,
+      full_timespan,
+      /*skip_default_visible_range=*/manage_initial_auto_viewport);
+
+  const bool is_auto_viewport_unmodified =
+      timeline.visible_range() == last_auto_visible_range &&
+      timeline.visible_range_target() == last_auto_visible_range;
+  auto should_rescale_auto_viewport = [&](const TimeRange& target_range) {
+    const Microseconds old_dur = last_auto_visible_range.duration();
+    const Microseconds new_dur = target_range.duration();
+    if (is_finishing) {
+      if (old_dur <= 0.0) return true;
+      // Skip final-frame rescaling when exact observed bounds stay within
+      // 2% of the Frame 0 anchored viewport to avoid end-of-stream jitter.
+      constexpr double kFinishTolerance = 0.02;
+      const Microseconds tolerance = old_dur * kFinishTolerance;
+      return std::abs(target_range.start() -
+                      last_auto_visible_range.start()) >= tolerance ||
+             std::abs(target_range.end() - last_auto_visible_range.end()) >=
+                 tolerance ||
+             std::abs(new_dur - old_dur) >= tolerance;
+    }
+    return old_dur < 1000000.0 || new_dur > old_dur * 1.15;
+  };
+  if (manage_initial_auto_viewport) {
+    // Reserve the full session span in `data_time_range` from Frame 0, while
+    // capping the initial auto-anchored viewport to 3 s so longer traces
+    // stream off-screen without rescaling already-rendered rects.
+    TimeRange full_range{effective_bounds.min, effective_bounds.max};
+    if (has_valid_full_timespan) {
+      const Microseconds full_start_us = MillisToMicros(full_timespan->first);
+      const Microseconds full_end_us = MillisToMicros(full_timespan->second);
+      full_range = {std::min(full_start_us, effective_bounds.min),
+                    std::max(full_end_us, effective_bounds.max)};
+      timeline.set_data_time_range(full_range);
+    }
+    const TimeRange target_visible_range =
+        CapInitialIncrementalViewport(full_range);
+    const bool is_capped =
+        target_visible_range.duration() < full_range.duration();
+    has_deferred_auto_viewport_update = false;
+    if (was_visible_zero) {
+      timeline.SetVisibleRange(target_visible_range, /*animate=*/false);
+      last_auto_visible_range = timeline.visible_range();
+    } else if (is_auto_viewport_unmodified &&
+               target_visible_range != last_auto_visible_range) {
+      if (should_rescale_auto_viewport(target_visible_range)) {
         timeline.SetVisibleRange(target_visible_range, /*animate=*/false);
         last_auto_visible_range = timeline.visible_range();
-      } else if (is_auto_viewport_unmodified &&
-                 target_visible_range != last_auto_visible_range) {
-        if (should_rescale_auto_viewport(target_visible_range)) {
-          timeline.SetVisibleRange(target_visible_range, /*animate=*/false);
-          last_auto_visible_range = timeline.visible_range();
-        } else {
-          has_deferred_auto_viewport_update = !is_finishing;
-        }
+      } else {
+        has_deferred_auto_viewport_update = !is_finishing;
       }
-      if (was_visible_zero || is_auto_viewport_unmodified) {
-        timeline.set_initial_auto_visible_range(
-            is_capped ? std::make_optional(last_auto_visible_range)
-                      : std::nullopt);
-      }
-    } else if (has_valid_bounds) {
-      has_deferred_auto_viewport_update = false;
-      if (was_visible_zero) {
+    }
+    if (was_visible_zero || is_auto_viewport_unmodified) {
+      timeline.set_initial_auto_visible_range(
+          is_capped ? std::make_optional(last_auto_visible_range)
+                    : std::nullopt);
+    }
+  } else if (has_valid_bounds) {
+    has_deferred_auto_viewport_update = false;
+    if (was_visible_zero) {
+      last_auto_visible_range = timeline.visible_range();
+    } else if (!is_refetch && visible_range_from_url.has_value() &&
+               is_auto_viewport_unmodified) {
+      // Re-apply the URL viewport as data_time_range expands in case an
+      // early frame without an upfront full-session span clamped a deeplink.
+      const TimeRange desired = ComputeConstrainedUrlVisibleRange(
+          timeline, *visible_range_from_url);
+      if (desired != last_auto_visible_range) {
+        timeline.SetVisibleRange(desired, /*animate=*/false);
         last_auto_visible_range = timeline.visible_range();
-      } else if (!is_refetch && visible_range_from_url.has_value() &&
-                 is_auto_viewport_unmodified) {
-        // Re-apply the URL viewport as data_time_range expands in case an
-        // early frame without an upfront full-session span clamped a deeplink.
-        const TimeRange desired = ComputeConstrainedUrlVisibleRange(
-            timeline, *visible_range_from_url);
-        if (desired != last_auto_visible_range) {
-          timeline.SetVisibleRange(desired, /*animate=*/false);
-          last_auto_visible_range = timeline.visible_range();
-        }
       }
     }
-    if (!full_timespan.has_value() &&
-        initial_data_time_range != TimeRange::Zero()) {
-      timeline.set_data_time_range(
-          {std::min(initial_data_time_range.start(),
-                    timeline.fetched_data_time_range().start()),
-           std::max(initial_data_time_range.end(),
-                    timeline.fetched_data_time_range().end())});
+  }
+  if (!full_timespan.has_value() &&
+      initial_data_time_range != TimeRange::Zero()) {
+    timeline.set_data_time_range(
+        {std::min(initial_data_time_range.start(),
+                  timeline.fetched_data_time_range().start()),
+         std::max(initial_data_time_range.end(),
+                  timeline.fetched_data_time_range().end())});
+  }
+}
+
+void DataProvider::IncrementalState::FlushTimeline(Timeline& timeline,
+                                                   DataProvider& provider) {
+  for (const auto& [key, expanded] :
+       GetRestoredExpandedStates(timeline.timeline_data().groups)) {
+    const auto it_last = last_emitted_expanded_states.find(key);
+    if (it_last == last_emitted_expanded_states.end() ||
+        it_last->second != expanded) {
+      base_expanded_states[key] = expanded;
     }
   }
 
-  void FlushTimeline(Timeline& timeline, DataProvider& provider) {
-    for (const auto& [key, expanded] :
-         GetRestoredExpandedStates(timeline.timeline_data().groups)) {
-      const auto it_last = last_emitted_expanded_states.find(key);
-      if (it_last == last_emitted_expanded_states.end() ||
-          it_last->second != expanded) {
-        base_expanded_states[key] = expanded;
-      }
+  TimeBounds time_bounds;
+  const std::vector<ProcessId> sorted_pids = GetSortedProcessIds(
+      trace_info, provider.known_threads_, provider.known_counters_,
+      provider.known_async_tracks_);
+
+  timeline.UpdateTimelineData([&]() {
+    trace_info.consume_cached_tracks = is_finishing;
+    trace_info.expand_all_processes_by_default =
+        provider.expand_all_processes_by_default_;
+    trace_info.default_collapsed_track_names =
+        &provider.default_collapsed_track_names_;
+    FlameChartTimelineData new_timeline_data = CreateTimelineData(
+        trace_info, sorted_pids, GetTop5FlowCategories(flow_category_counts),
+        time_bounds, base_expanded_states, timeline.GetPalette(),
+        timeline.observed_track_levels(), provider.known_threads_,
+        provider.known_counters_, provider.known_async_tracks_,
+        /*is_initial_incremental_load=*/!is_refetch);
+    if (is_finishing) {
+      cached_sync_tracks = {};
+      cached_async_tracks = {};
+      trace_info.flow_events_by_id.clear();
+      trace_info.counters_by_pid_name.clear();
+      flow_events = {};
+      counter_events = {};
     }
+    internal::PrepareTimelineDataForCommit(new_timeline_data);
+    return new_timeline_data;
+  });
+  emitted_timeline_data = true;
+  has_unflushed_updates = false;
+  last_flushed_events = total_ingested_events;
+  last_flushed_processes = trace_info.process_names.size();
+  last_flush_time = provider.Now();
+  last_emitted_expanded_states =
+      GetRestoredExpandedStates(timeline.timeline_data().groups);
 
-    TimeBounds time_bounds;
-    const std::vector<ProcessId> sorted_pids = GetSortedProcessIds(
-        trace_info, provider.known_threads_, provider.known_counters_,
-        provider.known_async_tracks_);
-
-    timeline.UpdateTimelineData([&]() {
-      trace_info.consume_cached_tracks = is_finishing;
-      trace_info.expand_all_processes_by_default =
-          provider.expand_all_processes_by_default_;
-      trace_info.default_collapsed_track_names =
-          &provider.default_collapsed_track_names_;
-      FlameChartTimelineData new_timeline_data = CreateTimelineData(
-          trace_info, sorted_pids, GetTop5FlowCategories(flow_category_counts),
-          time_bounds, base_expanded_states, timeline.GetPalette(),
-          timeline.observed_track_levels(), provider.known_threads_,
-          provider.known_counters_, provider.known_async_tracks_,
-          /*is_initial_incremental_load=*/!is_refetch);
-      if (is_finishing) {
-        cached_sync_tracks = {};
-        cached_async_tracks = {};
-        trace_info.flow_events_by_id.clear();
-        trace_info.counters_by_pid_name.clear();
-        flow_events = {};
-        counter_events = {};
-      }
-      return new_timeline_data;
-    });
-    emitted_timeline_data = true;
-    has_unflushed_updates = false;
-    last_flushed_events = total_ingested_events;
-    last_flushed_processes = trace_info.process_names.size();
-    last_flush_time = provider.Now();
-    last_emitted_expanded_states =
-        GetRestoredExpandedStates(timeline.timeline_data().groups);
-
-    UpdateTimeRanges(timeline, time_bounds, provider.HasKnownTracks());
-  }
-};
+  UpdateTimeRanges(timeline, time_bounds, provider.HasKnownTracks());
+}
 
 DataProvider::DataProvider() = default;
 DataProvider::~DataProvider() = default;
@@ -3896,6 +3856,7 @@ void DataProvider::Reset() {
   process_sort_indices_.clear();
   thread_sort_indices_.clear();
   xla_modules_tids_.clear();
+  xla_ops_tids_.clear();
   known_threads_.clear();
   known_async_tracks_.clear();
   known_async_processes_.clear();
@@ -4045,10 +4006,15 @@ void DataProvider::ProcessTraceEvents(const ParsedTraceEvents& parsed_events,
       parsed_events.counter_events.empty() &&
       parsed_events.flow_events.empty() && !HasKnownTracks()) {
     ClearTimelineForEmptyTrace(timeline);
+    if (parsed_events.full_timespan.has_value()) {
+      UpdateTimelineTimeRanges(timeline, TimeBounds{}, HasKnownTracks(),
+                               parsed_events.visible_range_from_url,
+                               parsed_events.full_timespan);
+    }
     return;
   }
 
-  TraceInformation trace_info;
+  TraceInformation<TraceEvent> trace_info;
   trace_info.is_mpmd = parsed_events.mpmd_pipeline_view;
   trace_info.expand_all_processes_by_default = expand_all_processes_by_default_;
   trace_info.default_collapsed_track_names = &default_collapsed_track_names_;
@@ -4057,6 +4023,7 @@ void DataProvider::ProcessTraceEvents(const ParsedTraceEvents& parsed_events,
   trace_info.process_sort_indices = process_sort_indices_;
   trace_info.thread_sort_indices = thread_sort_indices_;
   trace_info.xla_modules_tids = xla_modules_tids_;
+  trace_info.xla_ops_tids = xla_ops_tids_;
   trace_info.async_processes_by_events = known_async_processes_;
 
   absl::btree_map<int, int> flow_category_counts;
@@ -4102,6 +4069,7 @@ void DataProvider::ProcessTraceEvents(const ParsedTraceEvents& parsed_events,
   process_sort_indices_ = trace_info.process_sort_indices;
   thread_sort_indices_ = trace_info.thread_sort_indices;
   xla_modules_tids_ = trace_info.xla_modules_tids;
+  xla_ops_tids_ = trace_info.xla_ops_tids;
   known_async_processes_ = trace_info.async_processes_by_events;
 
   for (const auto& [pid, events_by_tid] : trace_info.events_by_pid_tid) {
@@ -4168,25 +4136,42 @@ void DataProvider::ProcessTraceEvents(const ParsedTraceEvents& parsed_events,
 
   const ExpandedStateMap expanded_states =
       GetRestoredExpandedStates(timeline.timeline_data().groups);
+  if (!parsed_events.visible_range_from_url.has_value() &&
+      !timeline.stash_full_overview_on_next_update()) {
+    timeline.ClearSavedFullOverview();
+  }
+  timeline.ReleaseTimelineEntriesPreservingState();
 
   const std::vector<ProcessId> sorted_pids = GetSortedProcessIds(
       trace_info, known_threads_, known_counters_, known_async_tracks_);
 
+  FlameChartTimelineData data = CreateTimelineData(
+      trace_info, sorted_pids, GetTop5FlowCategories(flow_category_counts),
+      time_bounds, expanded_states, timeline.GetPalette(),
+      timeline.observed_track_levels(), known_threads_, known_counters_,
+      known_async_tracks_);
+  if (parsed_events.full_timespan.has_value()) {
+    data.time_origin_ps =
+        internal::DoublePsToUint64(parsed_events.full_timespan->first * 1e9);
+  }
+
+  FinalizeTimelineUpdate(timeline, std::move(data), time_bounds,
+                         parsed_events.visible_range_from_url,
+                         parsed_events.full_timespan);
+}
+
+void DataProvider::FinalizeTimelineUpdate(
+    Timeline& timeline, FlameChartTimelineData data, const TimeBounds& bounds,
+    std::optional<std::pair<Milliseconds, Milliseconds>> visible_range_from_url,
+    std::optional<std::pair<Milliseconds, Milliseconds>> full_timespan) {
   const bool was_initial_overview_load =
       (timeline.visible_range() == TimeRange::Zero() &&
-       !parsed_events.visible_range_from_url.has_value());
+       !visible_range_from_url.has_value());
+  internal::PrepareTimelineDataForCommit(data);
+  timeline.SetTimelineData(std::move(data));
 
-  timeline.UpdateTimelineData([&]() {
-    return CreateTimelineData(
-        trace_info, sorted_pids, GetTop5FlowCategories(flow_category_counts),
-        time_bounds, expanded_states, timeline.GetPalette(),
-        timeline.observed_track_levels(), known_threads_, known_counters_,
-        known_async_tracks_);
-  });
-
-  UpdateTimelineTimeRanges(timeline, time_bounds, HasKnownTracks(),
-                           parsed_events.visible_range_from_url,
-                           parsed_events.full_timespan);
+  UpdateTimelineTimeRanges(timeline, bounds, HasKnownTracks(),
+                           visible_range_from_url, full_timespan);
 
   if (was_initial_overview_load ||
       (timeline.data_time_range().duration() > 0 &&
@@ -4197,6 +4182,19 @@ void DataProvider::ProcessTraceEvents(const ParsedTraceEvents& parsed_events,
   }
 }
 
+void SetCompactionFlagsForLoad(CompactionLoadOptions options,
+                               Timeline& timeline) {
+  const bool is_overview_load = options.is_initial_load &&
+                                !options.has_url_range &&
+                                timeline.incremental_fetch_enabled() &&
+                                !timeline.full_fidelity_mode();
+  timeline.set_full_trace_loaded((!timeline.incremental_fetch_enabled() ||
+                                  timeline.full_fidelity_mode()) &&
+                                 !options.has_url_range);
+  timeline.set_is_compacted(is_overview_load);
+  timeline.set_window_at_full_resolution(!is_overview_load);
+}
+
 const std::vector<int>& DataProvider::GetFlowCategories() const {
   return present_flow_categories_;
 }
@@ -4205,9 +4203,14 @@ absl::flat_hash_map<ProcessId, std::string> DataProvider::GetProcessMappings()
     const {
   absl::flat_hash_map<ProcessId, std::string> map;
   for (const auto& [pid, process_name] : process_names_) {
+    if (absl::EqualsIgnoreCase(process_name, kAsyncXlaOps) ||
+        absl::EqualsIgnoreCase(process_name, kDataMotionLayersUtilization) ||
+        absl::StartsWithIgnoreCase(process_name, "Async ")) {
+      continue;
+    }
     std::string host_part = process_name.substr(0, process_name.find(' '));
-    if (!host_part.empty()) {
-      map[pid] = host_part;
+    if (!host_part.empty() && !absl::StartsWith(host_part, "/")) {
+      map[pid] = std::move(host_part);
     }
   }
   return map;
@@ -4217,13 +4220,95 @@ namespace internal {
 void AppendTraceEventForTesting(const TraceEvent* event, int level,
                                 FlameChartTimelineData& data) {
   TimeBounds bounds;
-  TraceInformation trace_info;
+  TraceInformation<TraceEvent> trace_info;
+  const bool had_empty_pools = data.interned_string_pool.empty() &&
+                               data.hlo_module_table.empty() &&
+                               data.hlo_op_table.empty();
+  const size_t prev_size = data.entry_start_times.size();
+  trace_info.name_interner.SetInitialPool(std::move(data.interned_string_pool));
+  trace_info.module_interner.SetInitialPool(std::move(data.hlo_module_table));
+  trace_info.op_interner.SetInitialPool(std::move(data.hlo_op_table));
   size_t module_cursor = 0;
   Microseconds last_module_lookup_ts =
       std::numeric_limits<Microseconds>::lowest();
   AppendEventToTimelineData(event, level, data, bounds, trace_info,
                             /*thread_name=*/"", /*module_src=*/{},
                             module_cursor, last_module_lookup_ts);
+  if (!had_empty_pools || data.entry_start_times.size() > prev_size) {
+    data.interned_string_pool = trace_info.name_interner.TakePool();
+    data.hlo_module_table = trace_info.module_interner.TakePool();
+    data.hlo_op_table = trace_info.op_interner.TakePool();
+  }
+}
+
+void AppendThreadTrackForTesting(const std::vector<const TraceEvent*>& events,
+                                 absl::string_view thread_name, int start_level,
+                                 TrackCacheMode cache_mode,
+                                 const std::vector<std::string>& preseed,
+                                 FlameChartTimelineData& data) {
+  TimeBounds bounds;
+  int max_level = start_level;
+  TraceInformation<TraceEvent> trace_info;
+  // Pass 1: Populate a throwaway FlameChartTimelineData with sentinel strings
+  // and `events`, then call TakePool() on all three interners to verify
+  // TakePool() resets both `pool_` and `map_` before Pass 2.
+  {
+    FlameChartTimelineData pass1_data;
+    TimeBounds pass1_bounds;
+    int pass1_max_level = start_level;
+    trace_info.name_interner.Intern("pass1_stale_name");
+    trace_info.module_interner.Intern("pass1_stale_module");
+    trace_info.op_interner.Intern("pass1_stale_op");
+    PopulateThreadTrackEvents(events, start_level, pass1_max_level, pass1_data,
+                              pass1_bounds, trace_info, thread_name);
+    (void)trace_info.name_interner.TakePool();
+    (void)trace_info.module_interner.TakePool();
+    (void)trace_info.op_interner.TakePool();
+  }
+
+  const auto intern_preseed = [&]() {
+    for (const std::string& s : preseed) {
+      trace_info.name_interner.Intern(s);
+      trace_info.module_interner.Intern(s);
+      trace_info.op_interner.Intern(s);
+    }
+  };
+  if (cache_mode == TrackCacheMode::kUseCache) {
+    // Build cache against `trace_info` before seeding `preseed` so any
+    // failure to isolate `trace_info.name_interner` during cache construction
+    // shifts `preseed` indices and is caught by tests.
+    CachedThreadTrack cached =
+        BuildCachedThreadTrack(events, trace_info, thread_name);
+    intern_preseed();
+    AppendCachedThreadTrackToTimelineData(cached, start_level, max_level, data,
+                                          bounds, trace_info);
+  } else {
+    intern_preseed();
+    PopulateThreadTrackEvents(events, start_level, max_level, data, bounds,
+                              trace_info, thread_name);
+  }
+  data.interned_string_pool = trace_info.name_interner.TakePool();
+  data.hlo_module_table = trace_info.module_interner.TakePool();
+  data.hlo_op_table = trace_info.op_interner.TakePool();
+}
+
+GroupIdRuns RemapGroupIdRunsAfterCompactionForTesting(
+    const GroupIdRuns& existing, absl::Span<const int32_t> old_to_new,
+    size_t new_n, std::vector<GroupIdRelocationForTesting> relocations) {
+  std::vector<GroupIdRelocation> internal_relocations;
+  // NOMUTANTS(SBR): Preallocation hint; functionally identical without reserve.
+  internal_relocations.reserve(relocations.size());
+  for (const GroupIdRelocationForTesting& reloc : relocations) {
+    internal_relocations.push_back(
+        {.kept_idx = reloc.kept_idx, .source_idx = reloc.source_idx});
+  }
+  absl::c_stable_sort(
+      internal_relocations,
+      [](const GroupIdRelocation& a, const GroupIdRelocation& b) {
+        return a.kept_idx < b.kept_idx;
+      });
+  return RemapGroupIdRunsAfterCompaction(existing, old_to_new, new_n,
+                                         internal_relocations);
 }
 }  // namespace internal
 

@@ -251,6 +251,9 @@ struct CachedThreadTrack {
     uint32_t name_id = 0;
     Microseconds start_ts = 0.0;
     Microseconds current_end_ts = 0.0;
+    // Child duration already attributed to this open span in earlier slices
+    // that exceeded its available `entry_self_times` (e.g. while dur == 0.0).
+    Microseconds unapplied_children_dur = 0.0;
     int relative_level = 0;
   };
   std::vector<OpenSpan> open_spans;

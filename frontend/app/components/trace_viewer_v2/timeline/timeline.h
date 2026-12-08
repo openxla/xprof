@@ -482,18 +482,6 @@ struct FlameChartTimelineData {
   // have multiple counter tracks associated with it. The group index uniquely
   // identifies each track within the `groups` vector.
   std::map<int, CounterData> counter_data_by_group_index;
-  // Legacy metadata columns populated by the JSON/legacy DataProvider path.
-  static constexpr uint8_t kEntryArgHasUid = 1 << 0;
-  static constexpr uint8_t kEntryArgHasGroupId = 1 << 1;
-  static constexpr uint8_t kEntryArgHloOpFromName = 1 << 2;
-  // Indicates whether the original TraceEvent::args map explicitly contained
-  // `hlo_op` or `hlo_module` before synthetic arg enrichment.
-  static constexpr uint8_t kEntryArgHadRawHloOp = 1 << 6;
-  static constexpr uint8_t kEntryArgHadRawHloModule = 1 << 7;
-  std::vector<uint64_t> entry_serials;
-  std::vector<uint8_t> entry_arg_flags;
-  std::vector<uint32_t> entry_hlo_module_ids;
-  std::vector<std::string> hlo_module_names;
   std::vector<std::string> interned_string_pool;
   std::vector<std::string> hlo_module_table;
   std::vector<std::string> hlo_op_table;
@@ -519,7 +507,14 @@ struct FlameChartTimelineData {
   // Reserves capacity for legacy dense columns only (use ReservePacked() for
   // packed level-major columns).
   void Reserve(size_t n) {
-    ForEachEntryColumn([n](auto& col) { col.reserve(n); });
+    entry_levels.reserve(n);
+    entry_total_times.reserve(n);
+    entry_self_times.reserve(n);
+    entry_start_times.reserve(n);
+    entry_name_indices.reserve(n);
+    entry_hlo_module_indices.reserve(n);
+    entry_hlo_op_indices.reserve(n);
+    entry_event_ids.reserve(n);
   }
 
   void ReservePacked(size_t n) {

@@ -26,6 +26,7 @@ xprof_ng_module(
         "@org_xprof//frontend/app/common/interfaces",
         "@org_xprof//frontend/app/components/diagnostics_view",
         "@org_xprof//frontend/app/components/empty_page",
+        "@org_xprof//frontend/app/components/events_db",
         "@org_xprof//frontend/app/components/framework_op_stats:framework_op_stats_adapter",
         "@org_xprof//frontend/app/components/graph_viewer",
         "@org_xprof//frontend/app/components/hlo_stats",

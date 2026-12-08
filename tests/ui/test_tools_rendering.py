@@ -1038,6 +1038,34 @@ def test_pod_viewer_step_breakdown_rendering(
     assert_healthy(page, browser_errors, "pod_viewer")
 
 
+def test_events_db_shows_query_instructions(
+    page: Page,
+    open_tool: Callable[..., str],
+    browser_errors: BrowserErrors,
+) -> None:
+  """Verifies Events DB exports the run and shows how to query the files."""
+  open_tool("tpu-training", "events_db")
+
+  # The page shows the steps once the backend has written the Parquet files.
+  ready = page.locator("events-db [data-test-id='events-db-ready']")
+  expect(ready).to_be_visible(timeout=60000)
+  expect(ready.locator("h3")).to_have_text(
+      ["1. Run the example queries", "2. Write your own queries"]
+  )
+  expect(ready.locator("[data-test-id='events-db-status']")).to_contain_text(
+      re.compile(r"(\d+)/\1 hosts? exported to Apache Parquet")
+  )
+
+  # The command queries the Parquet files at the path that the page shows.
+  path = ready.locator("[data-test-id='parquet-path']").inner_text()
+  assert path.endswith(".events.parquet"), path
+  expect(ready.locator("[data-test-id='duckdb-command']")).to_contain_text(
+      f"read_parquet('{path}'"
+  )
+  expect(ready.locator("footer a")).to_have_count(2)
+  assert_healthy(page, browser_errors, "events_db")
+
+
 def test_static_kernel_viewer_rail_and_empty_state(
     page: Page,
     server_url: str,

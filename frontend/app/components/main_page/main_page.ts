@@ -57,12 +57,14 @@ const TRANSIENT_TOOL_QUERY_PARAMS: ReadonlySet<string> = new Set([
 ]);
 
 const ALL_HOSTS_ONLY_TOOLS: ReadonlySet<string> = new Set([
+  'events_db',
   'overview_page',
   'pod_viewer',
   'smart_suggestion',
 ]);
 
 const ALL_HOSTS_SUPPORTED_TOOLS: ReadonlySet<string> = new Set([
+  'events_db',
   'input_pipeline_analyzer',
   'input_pipeline',
   'framework_op_stats',
@@ -123,6 +125,7 @@ export class MainPage implements OnDestroy {
     'memory_profile': 'monitoring',
     'memory_viewer': 'overview_key',
     'roofline_model': 'stacked_line_chart',
+    'events_db': 'database',
     'pod_viewer': 'hive',
     'framework_op_stats': 'pie_chart',
     'inference_profile': 'avg_pace',
@@ -144,6 +147,7 @@ export class MainPage implements OnDestroy {
     ['hlo_stats', 'HLO Op Stats'],
     ['inference_profile', 'Inference Profile'],
     ['roofline_model', 'Roofline Model'],
+    ['events_db', 'Events DB'],
     ['kernel_stats', 'Kernel Stats'],
     ['trace_viewer', 'Trace Viewer'],
     ['megascale_stats', 'Megascale Viewer'],

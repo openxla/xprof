@@ -176,6 +176,7 @@ const SIDENAV_TOOL_ROUTES = new Set([
   'hlo_stats',
   'hlo_op_stats',
   'roofline_model',
+  'events_db',
 ]);
 
 const KERNEL_IDENTITY_QUERY_PARAMS: ReadonlySet<string> = new Set([
@@ -693,6 +694,7 @@ export class SideNav implements OnInit, OnDestroy {
       ['hlo_stats', 'HLO Op Stats'],
       ['inference_profile', 'Inference Profile'],
       ['roofline_model', 'Roofline Model'],
+      ['events_db', 'Events DB'],
       ['kernel_stats', 'Kernel Stats'],
       ['trace_viewer', 'Trace Viewer'],
       ['megascale_stats', 'Megascale Viewer'],

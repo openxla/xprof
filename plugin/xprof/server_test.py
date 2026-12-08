@@ -846,6 +846,7 @@ class MakeWsgiAppTest(parameterized.TestCase):
       ('/', b'index', True),
       ('/data/plugin/profile/', b'index', True),
       ('/data/plugin/profile/overview_page', b'index', True),
+      ('/data/plugin/profile/events_db/run_v1.0', b'index', True),
       ('/data/plugin/profile/kernel_viewer/session_1', b'index', True),
       ('/data/plugin/profile/kernel_viewer/run_v1.0', b'index', True),
       ('/data/plugin/profile/megascale_perfetto/run_v1.0', b'index', True),

@@ -8,6 +8,7 @@ import {RouterModule, Routes} from '@angular/router';
 import {DiagnosticsViewModule} from 'org_xprof/frontend/app/components/diagnostics_view/diagnostics_view_module';
 import {EmptyPage} from 'org_xprof/frontend/app/components/empty_page/empty_page';
 import {EmptyPageModule} from 'org_xprof/frontend/app/components/empty_page/empty_page_module';
+import {EventsDb} from 'org_xprof/frontend/app/components/events_db/events_db';
 import {
   FrameworkOpStatsAdapter,
   FrameworkOpStatsAdapterModule,
@@ -87,6 +88,8 @@ export const routes: Routes = [
   {path: 'hlo_stats', component: HloStats},
   {path: 'roofline_model', component: RooflineModel},
   {path: 'roofline_model/:sessionId', component: RooflineModel},
+  {path: 'events_db', component: EventsDb},
+  {path: 'events_db/:sessionId', component: EventsDb},
   {path: 'stack_trace_page', component: StackTracePage},
   {path: 'stack_trace_page/:sessionId', component: StackTracePage},
   {path: '**', component: EmptyPage},
@@ -102,6 +105,7 @@ export const routes: Routes = [
     MatToolbarModule,
     MatIconModule,
     EmptyPageModule,
+    EventsDb,
     SideNavModule,
     TraceViewerModule,
     OverviewPageModule,

@@ -356,6 +356,7 @@ def make_wsgi_app(
   exact_allowed_hosts = frozenset(exact_hosts)
   wildcard_suffixes = tuple(wildcard_suffix_list)
   parameterized_spa_prefixes = (
+      "/events_db/",
       "/kernel_viewer/",
       "/megascale_perfetto/",
       "/roofline_model/",

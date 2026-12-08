@@ -1042,11 +1042,13 @@ class ToolsCache:
 
   Attributes:
     CACHE_FILE_NAME: The name of the cache file.
-    CACHE_VERSION: The version of the cache format.
+    CACHE_VERSION: The version of the cache. Bump it when the cache format or
+      the tool detection logic changes, so lists cached by older versions are
+      recomputed.
   """
 
   CACHE_FILE_NAME = '.cached_tools.json'
-  CACHE_VERSION = 1
+  CACHE_VERSION = 2
 
   def __init__(
       self, profile_run_dir: epath.Path, fs: profile_io.ProfileFileSystem

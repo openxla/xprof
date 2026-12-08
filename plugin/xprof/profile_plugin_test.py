@@ -214,6 +214,24 @@ class EventsDbPluginTest(parameterized.TestCase):
     )
     self.assertIn('events_db', tools)
 
+  def testRunTools_includesEventsDbWhenOlderVersionCachedToolList(self):
+    request = self._make_request('/run_tools', 'run=xplane_run')
+    # Cache a tool list the way a version without events_db would have.
+    with (
+        mock.patch.object(profile_plugin.ToolsCache, 'CACHE_VERSION', 1),
+        mock.patch.object(
+            profile_plugin.ProfilePlugin,
+            '_get_active_tools',
+            autospec=True,
+            return_value=['overview_page', 'trace_viewer@'],
+        ),
+    ):
+      self.plugin.run_tools_imp('xplane_run', request)
+
+    tools = self.plugin.run_tools_imp('xplane_run', request)
+
+    self.assertIn('events_db', tools)
+
   def testHostImpl_returnsOnlyAllHosts(self):
     hosts = self.plugin.host_impl('xplane_run', 'events_db')
     self.assertEqual(hosts, [{'hostname': profile_plugin.ALL_HOSTS}])

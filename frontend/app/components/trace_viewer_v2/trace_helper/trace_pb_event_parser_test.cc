@@ -1428,6 +1428,208 @@ TEST(
   }
 }
 
+TEST(TracePbEventParserNativeTest,
+     CachedCompleteBlockPreservesSparseMetadataAndRleGroupIds) {
+  IncrementalCacheCleanup cleanup_guard;
+  ColorPalette palette = ColorPalette::Default();
+  Timeline timeline(palette);
+  DataProvider data_provider;
+
+  xprof::TraceDataResponse f0;
+  f0.add_interned_strings("");
+  f0.add_interned_strings("sparse_op");
+  f0.add_interned_strings("tpu_flow");
+  f0.set_full_timespan_start_ps(0ULL);
+  f0.set_full_timespan_end_ps(100000000ULL);  // 100 us
+
+  auto* proc = f0.mutable_metadata()->add_processes();
+  proc->set_id(1);
+  proc->set_name("host:0 /device:TPU:0");
+  auto* th = proc->add_threads();
+  th->set_id(10);
+  th->set_name("XLA Ops");
+
+  auto* series = f0.add_complete_events();
+  series->mutable_metadata()->set_process_id(1);
+  series->mutable_metadata()->set_thread_id(10);
+  series->mutable_metadata()->set_name_ref(1);
+
+  for (int i = 0; i < 24; ++i) {
+    series->add_deltas(1000000ULL);  // 1 us .. 24 us
+    series->add_durations(500000ULL);
+  }
+  // Sparse metadata only on events 1 and 3 (leaving indices 0, 2 without
+  // metadata).
+  series->add_event_metadata_indices(1);
+  auto* meta1 = series->add_event_metadata();
+  meta1->set_serial(101);
+  meta1->set_flow_id(42);
+  meta1->set_flow_category(2);
+
+  series->add_event_metadata_indices(3);
+  auto* meta3 = series->add_event_metadata();
+  meta3->set_serial(303);
+  meta3->set_flow_id(42);
+  meta3->set_flow_category(2);
+
+  series->add_event_metadata_indices(4);
+  series->add_event_metadata()->set_group_id(55);
+
+  // RLE group_id runs: [0]=77, [1..2]=0, [3..4]=-1 (ungrouped in RLE; event 4
+  // falls back to ev_meta->group_id() == 55), [5..23]=88.
+  series->add_group_id_run_values(77);
+  series->add_group_id_run_lengths(1);
+  series->add_group_id_run_values(0);
+  series->add_group_id_run_lengths(2);
+  series->add_group_id_run_values(-1);
+  series->add_group_id_run_lengths(2);
+  series->add_group_id_run_values(88);
+  series->add_group_id_run_lengths(19);
+
+  const absl::StatusOr<std::string> c0 = CompressTraceDataResponse(f0);
+  ASSERT_TRUE(c0.ok()) << c0.status();
+
+  timeline.set_max_uncompacted_overview_entries_for_test(4);
+  BeginIncrementalTraceEvents(std::nullopt, data_provider, timeline);
+  AppendCompressedTraceEventsIncremental(
+      reinterpret_cast<uintptr_t>(c0->data()), c0->size());
+  while (StepIncrementalTraceEvents(4, data_provider, timeline)) {
+  }
+  EXPECT_FALSE(FinishIncrementalTraceEvents(data_provider, timeline));
+  ASSERT_TRUE(HasCachedTraceEventsIncremental());
+
+  // Zoom refetch over [0.0, 0.0055] ms ([0, 5.5] us) covers events 0..4.
+  BeginIncrementalTraceEvents(std::make_pair(0.0, 0.0055), data_provider,
+                              timeline);
+  while (StepIncrementalTraceEvents(131072, data_provider, timeline)) {
+  }
+  EXPECT_FALSE(FinishIncrementalTraceEvents(data_provider, timeline));
+
+  const auto& td = timeline.timeline_data();
+  ASSERT_EQ(td.total_events(), 5u);
+  EXPECT_EQ(td.sparse_entry_group_ids.Find(0), 77);
+  EXPECT_EQ(td.sparse_entry_group_ids.Find(1), 0);
+  EXPECT_EQ(td.sparse_entry_group_ids.Find(2), 0);
+  EXPECT_EQ(td.sparse_entry_group_ids.Find(3), std::nullopt);
+  EXPECT_EQ(td.sparse_entry_group_ids.Find(4), 55);
+  EXPECT_FALSE(td.GetEntryArgs(0).contains("uid"));
+  EXPECT_EQ(td.GetEntryArgs(1).at("uid"), "101");
+  EXPECT_FALSE(td.GetEntryArgs(2).contains("uid"));
+  EXPECT_EQ(td.GetEntryArgs(3).at("uid"), "303");
+  EXPECT_TRUE(td.flow_lines_by_flow_id.contains("42"));
+}
+
+TEST(TracePbEventParserNativeTest,
+     LocalReplayCoalescingFlushesOnGroupIdBoundary) {
+  IncrementalCacheCleanup cleanup_guard;
+  ColorPalette palette = ColorPalette::Default();
+  Timeline timeline(palette);
+  DataProvider data_provider;
+
+  xprof::TraceDataResponse f0;
+  f0.add_interned_strings("");
+  f0.add_interned_strings("step_10");
+  f0.add_interned_strings("step_10_child");
+  f0.add_interned_strings("step_20");
+  f0.add_interned_strings("ungrouped_longer");
+  f0.set_full_timespan_start_ps(0ULL);
+  f0.set_full_timespan_end_ps(10000000000000ULL);  // 10,000 ms
+
+  auto* proc = f0.mutable_metadata()->add_processes();
+  proc->set_id(1);
+  proc->set_name("host:0 /device:TPU:0");
+  auto* th = proc->add_threads();
+  th->set_id(10);
+  th->set_name("XLA Ops");
+
+  auto* series = f0.add_complete_events();
+  series->mutable_metadata()->set_process_id(1);
+  series->mutable_metadata()->set_thread_id(10);
+
+  // Tightly packed sub-pixel leaf events inside the first ~976 us bin of an
+  // [0, 8000] ms replay window: two adjacent group_id=10 events that coalesce
+  // into one bar (retaining group_id=10 and omitting uid), followed by
+  // group_id 20 and ungrouped (where the ungrouped event is longer so without a
+  // flush it would overwrite dom_has_group_ to false).
+  series->add_deltas(100000000ULL);   // 100 us
+  series->add_durations(1000000ULL);  // 1 us
+  series->add_name_refs(1);
+  series->add_event_metadata_indices(0);
+  series->add_event_metadata()->set_serial(11);
+
+  series->add_deltas(1500000ULL);    // 101.5 us (0.5 us gap)
+  series->add_durations(500000ULL);  // 0.5 us
+  series->add_name_refs(2);
+  series->add_event_metadata_indices(1);
+  series->add_event_metadata()->set_serial(12);
+
+  series->add_deltas(1500000ULL);     // 103 us (1 us gap)
+  series->add_durations(1000000ULL);  // 1 us
+  series->add_name_refs(3);
+
+  series->add_deltas(2000000ULL);     // 105 us (1 us gap)
+  series->add_durations(2000000ULL);  // 2 us
+  series->add_name_refs(4);
+
+  series->add_group_id_run_values(10);
+  series->add_group_id_run_lengths(2);
+  series->add_group_id_run_values(20);
+  series->add_group_id_run_lengths(1);
+  series->add_group_id_run_values(-1);
+  series->add_group_id_run_lengths(21);
+
+  // Pad past max_uncompacted_overview_entries so block cache is built.
+  for (int i = 0; i < 20; ++i) {
+    series->add_deltas(10000000000ULL);  // +10 ms each
+    series->add_durations(1000000ULL);
+    series->add_name_refs(4);
+  }
+
+  const absl::StatusOr<std::string> c0 = CompressTraceDataResponse(f0);
+  ASSERT_TRUE(c0.ok()) << c0.status();
+
+  timeline.set_max_uncompacted_overview_entries_for_test(8);
+  BeginIncrementalTraceEvents(std::nullopt, data_provider, timeline);
+  AppendCompressedTraceEventsIncremental(
+      reinterpret_cast<uintptr_t>(c0->data()), c0->size());
+  while (StepIncrementalTraceEvents(131072, data_provider, timeline)) {
+  }
+  EXPECT_FALSE(FinishIncrementalTraceEvents(data_provider, timeline));
+  ASSERT_TRUE(HasCachedTraceEventsIncremental());
+
+  BeginIncrementalTraceEvents(std::make_pair(0.0, 8000.0), data_provider,
+                              timeline);
+  while (StepIncrementalTraceEvents(131072, data_provider, timeline)) {
+  }
+  EXPECT_FALSE(FinishIncrementalTraceEvents(data_provider, timeline));
+
+  const auto& td = timeline.timeline_data();
+  int idx_10 = -1;
+  int idx_20 = -1;
+  int idx_ungrouped = -1;
+  for (size_t i = 0; i < td.total_events(); ++i) {
+    const absl::string_view name = td.GetEntryName(i);
+    if (name == "step_10") idx_10 = static_cast<int>(i);
+    EXPECT_NE(name, "step_10_child");
+    if (name == "step_20") idx_20 = static_cast<int>(i);
+    if (name == "ungrouped_longer" && td.EntryStartUs(i) >= 104.5 &&
+        td.EntryStartUs(i) <= 105.5) {
+      idx_ungrouped = static_cast<int>(i);
+    }
+  }
+  ASSERT_GE(idx_10, 0);
+  ASSERT_GE(idx_20, 0);
+  ASSERT_GE(idx_ungrouped, 0);
+  EXPECT_NE(idx_10, idx_20);
+  EXPECT_NE(idx_20, idx_ungrouped);
+  EXPECT_DOUBLE_EQ(td.EntryStartUs(idx_10), 100.0);
+  EXPECT_DOUBLE_EQ(td.EntryTotalUs(idx_10), 2.0);
+  EXPECT_FALSE(td.GetEntryArgs(idx_10).contains("uid"));
+  EXPECT_EQ(td.sparse_entry_group_ids.Find(idx_10), 10);
+  EXPECT_EQ(td.sparse_entry_group_ids.Find(idx_20), 20);
+  EXPECT_EQ(td.sparse_entry_group_ids.Find(idx_ungrouped), std::nullopt);
+}
+
 #ifdef __EMSCRIPTEN__
 class TracePbEventParserTest : public ::testing::Test {
  protected:
@@ -2634,6 +2836,159 @@ TEST_F(TracePbEventParserTest,
   ASSERT_EQ(timeline_.GetEntryCount(), 1u);
   EXPECT_EQ(timeline_.GetEventName(0), "refetch_window_op");
 }
+
+TEST_F(TracePbEventParserTest,
+       CachedCompleteBlockPreservesGroupIdAndShortParallelColumns) {
+  xprof::TraceDataResponse f0;
+  f0.add_interned_strings("");
+  f0.add_interned_strings("fallback_series_name");
+  f0.add_interned_strings("explicit_name");
+  f0.set_full_timespan_start_ps(0ULL);
+  f0.set_full_timespan_end_ps(10000000000ULL);
+
+  auto* proc = f0.mutable_metadata()->add_processes();
+  proc->set_id(1);
+  proc->set_name("host:0 /device:TPU:0");
+  auto* th = proc->add_threads();
+  th->set_id(10);
+  th->set_name("XLA Ops");
+
+  // 40 deltas with metadata.name_ref = 1, only 2 name_refs, 2 durations, and 2
+  // event_metadata entries (event 0 has group_id = 77, event 1 has group_id =
+  // 0, events 2..39 have omitted durations, name_refs, and event_metadata).
+  auto* series = f0.add_complete_events();
+  series->mutable_metadata()->set_process_id(1);
+  series->mutable_metadata()->set_thread_id(10);
+  series->mutable_metadata()->set_name_ref(1);
+  for (int i = 0; i < 40; ++i) {
+    series->add_deltas(1000000ULL);  // +1 us each: 1 us .. 40 us
+  }
+  series->add_durations(500000ULL);  // 0.5 us
+  series->add_durations(500000ULL);  // 0.5 us
+  series->add_name_refs(2);          // "explicit_name"
+  series->add_name_refs(2);          // "explicit_name"
+  series->add_event_metadata()->set_group_id(77);
+  series->add_event_metadata();
+
+  std::string serialized;
+  ASSERT_TRUE(f0.SerializeToString(&serialized));
+  const std::string c0 =
+      *tensorflow::profiler::ZstdCompression::Compress(serialized);
+
+  // Trigger CachedCompleteBlock creation by setting low overview threshold.
+  timeline_.set_max_uncompacted_overview_entries_for_test(8);
+  BeginIncrementalTraceEvents(emscripten::val::undefined(), data_provider_,
+                              timeline_);
+  AppendCompressedTraceEventsIncremental(reinterpret_cast<uintptr_t>(c0.data()),
+                                         c0.size());
+  while (StepIncrementalTraceEvents(100, data_provider_, timeline_)) {
+  }
+  EXPECT_FALSE(FinishIncrementalTraceEvents(data_provider_, timeline_));
+  ASSERT_TRUE(HasCachedTraceEventsIncremental());
+
+  // Zoom refetch over [0.0, 0.005] ms ([0, 5] us) from CachedCompleteBlock.
+  emscripten::val zoom_range = emscripten::val::array();
+  zoom_range.set(0, 0.0);
+  zoom_range.set(1, 0.005);
+  BeginIncrementalTraceEvents(zoom_range, data_provider_, timeline_);
+  while (StepIncrementalTraceEvents(100, data_provider_, timeline_)) {
+  }
+  FinishIncrementalTraceEvents(data_provider_, timeline_);
+
+  const auto& data = timeline_.timeline_data();
+  ASSERT_EQ(data.total_events(), 5u);
+  EXPECT_EQ(data.GetEntryName(0), "explicit_name");
+  EXPECT_EQ(data.GetEntryName(1), "explicit_name");
+  EXPECT_EQ(data.GetEntryName(2), "fallback_series_name");
+  EXPECT_EQ(data.GetEntryName(3), "fallback_series_name");
+  EXPECT_EQ(data.GetEntryName(4), "fallback_series_name");
+  EXPECT_DOUBLE_EQ(data.EntryTotalUs(0), 0.5);
+  EXPECT_DOUBLE_EQ(data.EntryTotalUs(2), 0.0);
+  EXPECT_EQ(data.sparse_entry_group_ids.Find(0), 77);
+  EXPECT_EQ(data.sparse_entry_group_ids.Find(1), std::nullopt);
+  EXPECT_EQ(data.sparse_entry_group_ids.Find(2), std::nullopt);
+}
+
+TEST_F(TracePbEventParserTest,
+       BlockOverlapsFilterSkipsOutOfRangeSplitBlocksWhileKeepingMatches) {
+  constexpr uint64_t kDurationPhaseBeginBit = 1ULL << 61;
+  constexpr uint64_t kDurationPhaseEndBit = 1ULL << 62;
+
+  xprof::TraceDataResponse f0;
+  f0.add_interned_strings("");
+  f0.add_interned_strings("early_split");
+  f0.add_interned_strings("late_split");
+  f0.set_full_timespan_start_ps(0ULL);
+  f0.set_full_timespan_end_ps(2000000000000ULL);  // 2000 ms
+
+  auto* proc = f0.mutable_metadata()->add_processes();
+  proc->set_id(1);
+  proc->set_name("host:0 /device:TPU:0");
+  auto* th = proc->add_threads();
+  th->set_id(10);
+  th->set_name("XLA Ops");
+
+  auto* series = f0.add_complete_events();
+  series->mutable_metadata()->set_process_id(1);
+  series->mutable_metadata()->set_thread_id(10);
+
+  // Block 0 (4096 events): starts with a Begin split at [1 ms, 2 ms], followed
+  // by 4095 normal events in [2 ms, 100 ms].
+  series->add_deltas(1000000000ULL);
+  series->add_durations(1000000000ULL | kDurationPhaseBeginBit);
+  series->add_name_refs(1);
+  series->add_event_metadata();
+  for (int i = 1; i < 4096; ++i) {
+    series->add_deltas(10000ULL);
+    series->add_durations(5000ULL);
+    series->add_name_refs(1);
+    series->add_event_metadata();
+  }
+
+  // Block 1 (4096 events): starts with an End split at [1000 ms, 1001 ms], well
+  // after a [1 ms, 5 ms] zoom window.
+  series->add_deltas(959050000000ULL);  // jump to 1000 ms
+  series->add_durations(1000000000ULL | kDurationPhaseEndBit);
+  series->add_name_refs(2);
+  series->add_event_metadata();
+  for (int i = 1; i < 4096; ++i) {
+    series->add_deltas(10000ULL);
+    series->add_durations(5000ULL);
+    series->add_name_refs(2);
+    series->add_event_metadata();
+  }
+
+  std::string serialized;
+  ASSERT_TRUE(f0.SerializeToString(&serialized));
+  const std::string c0 =
+      *tensorflow::profiler::ZstdCompression::Compress(serialized);
+
+  timeline_.set_max_uncompacted_overview_entries_for_test(64);
+  BeginIncrementalTraceEvents(emscripten::val::undefined(), data_provider_,
+                              timeline_);
+  AppendCompressedTraceEventsIncremental(reinterpret_cast<uintptr_t>(c0.data()),
+                                         c0.size());
+  while (StepIncrementalTraceEvents(10000, data_provider_, timeline_)) {
+  }
+  EXPECT_FALSE(FinishIncrementalTraceEvents(data_provider_, timeline_));
+  ASSERT_TRUE(HasCachedTraceEventsIncremental());
+
+  // Zoom into [1.0, 5.0] ms: Block 0 overlaps, while Block 1 (despite
+  // has_split_events = true) starts at 1000 ms > 5 ms and must be skipped
+  // in StepIncrementalTraceEvents without requiring another step call.
+  emscripten::val zoom_range = emscripten::val::array();
+  zoom_range.set(0, 1.0);
+  zoom_range.set(1, 5.0);
+  BeginIncrementalTraceEvents(zoom_range, data_provider_, timeline_);
+  EXPECT_FALSE(StepIncrementalTraceEvents(4096, data_provider_, timeline_));
+  FinishIncrementalTraceEvents(data_provider_, timeline_);
+
+  const auto& td = timeline_.timeline_data();
+  ASSERT_GT(td.total_events(), 0u);
+  for (size_t i = 0; i < td.total_events(); ++i) {
+    EXPECT_EQ(td.GetEntryName(i), "early_split");
+  }
+}
 #endif  // __EMSCRIPTEN__
 
 TEST(TracePbEventParserIncrementalTest,
@@ -3764,4 +4119,95 @@ TEST(TracePbEventParserIncrementalTest,
                                           /*enforce_time_budget=*/false));
   FinishIncrementalTraceEvents(data_provider, timeline);
 }
+
+TEST(TracePbEventParserIncrementalTest, CachedBlockMasksBit63FromDurations) {
+  IncrementalCacheCleanup cleanup_guard;
+  xprof::TraceDataResponse frame =
+      MakeSingleTrackBudgetTestFrame("bit63_op", "Stream 0");
+  constexpr uint64_t kBit63 = 1ULL << 63;
+  AppendUniformEvents(*frame.mutable_complete_events(0), /*count=*/1,
+                      /*delta_ps=*/1'000'000'000ULL,
+                      /*duration_ps=*/kBit63 | 5'000'000'000ULL);
+  const absl::StatusOr<std::string> compressed =
+      CompressTraceDataResponse(frame);
+  ASSERT_TRUE(compressed.ok());
+
+  ColorPalette palette = ColorPalette::Default();
+  Timeline timeline(palette);
+  timeline.set_incremental_fetch_enabled(true);
+  DataProvider data_provider;
+
+  // Initial load exceeds byte budget -> stages into the incremental block
+  // cache.
+  EXPECT_FALSE(LoadSingleFrameWithByteBudget(
+      *compressed, /*max_overview_bytes=*/1, data_provider, timeline));
+  ASSERT_TRUE(HasCachedTraceEventsIncremental());
+
+  // Cached refetch over [0.5, 10.0] ms decodes the masked 5 ms duration.
+  BeginIncrementalTraceEvents(std::make_pair(0.5, 10.0), data_provider,
+                              timeline);
+  while (StepIncrementalTraceEvents(5000, data_provider, timeline)) {
+  }
+  FinishIncrementalTraceEvents(data_provider, timeline);
+  const FlameChartTimelineData& td = timeline.timeline_data();
+  ASSERT_EQ(td.total_events(), 1u);
+  EXPECT_EQ(td.GetEntryName(0), "bit63_op");
+  EXPECT_DOUBLE_EQ(td.EntryStartUs(0), 1000.0);
+  EXPECT_DOUBLE_EQ(td.EntryTotalUs(0), 5000.0);
+
+  // Refetch past [0.5, 10.0] ms confirms block.max_end_ps was not inflated by
+  // bit 63 (2^63 ps).
+  BeginIncrementalTraceEvents(std::make_pair(20.0, 30.0), data_provider,
+                              timeline);
+  EXPECT_FALSE(ShouldEnqueueCompressedFrameIncremental());
+  while (StepIncrementalTraceEvents(5000, data_provider, timeline)) {
+  }
+  FinishIncrementalTraceEvents(data_provider, timeline);
+  EXPECT_EQ(timeline.timeline_data().total_events(), 0u);
+}
+
+TEST(TracePbEventParserIncrementalTest,
+     CachedBlockMasksBit63FromNsScaledDurations) {
+  IncrementalCacheCleanup cleanup_guard;
+  xprof::TraceDataResponse frame =
+      MakeSingleTrackBudgetTestFrame("bit63_ns_op", "Stream 0");
+  constexpr uint64_t kBit63 = 1ULL << 63;
+  // (2^63 + 5'000'000'192) % 1000 == 0, so unmasked ns_scaled remains true
+  // and (packed_dur << 4) preserves bit 63.
+  AppendUniformEvents(*frame.mutable_complete_events(0), /*count=*/1,
+                      /*delta_ps=*/1'000'000'000ULL,
+                      /*duration_ps=*/kBit63 | 5'000'000'192ULL);
+  const absl::StatusOr<std::string> compressed =
+      CompressTraceDataResponse(frame);
+  ASSERT_TRUE(compressed.ok());
+
+  ColorPalette palette = ColorPalette::Default();
+  Timeline timeline(palette);
+  timeline.set_incremental_fetch_enabled(true);
+  DataProvider data_provider;
+
+  EXPECT_FALSE(LoadSingleFrameWithByteBudget(
+      *compressed, /*max_overview_bytes=*/1, data_provider, timeline));
+  ASSERT_TRUE(HasCachedTraceEventsIncremental());
+
+  BeginIncrementalTraceEvents(std::make_pair(0.5, 10.0), data_provider,
+                              timeline);
+  while (StepIncrementalTraceEvents(5000, data_provider, timeline)) {
+  }
+  FinishIncrementalTraceEvents(data_provider, timeline);
+  const FlameChartTimelineData& td = timeline.timeline_data();
+  ASSERT_EQ(td.total_events(), 1u);
+  EXPECT_EQ(td.GetEntryName(0), "bit63_ns_op");
+  EXPECT_DOUBLE_EQ(td.EntryStartUs(0), 1000.0);
+  EXPECT_DOUBLE_EQ(td.EntryTotalUs(0), 5000.000192);
+
+  BeginIncrementalTraceEvents(std::make_pair(20.0, 30.0), data_provider,
+                              timeline);
+  EXPECT_FALSE(ShouldEnqueueCompressedFrameIncremental());
+  while (StepIncrementalTraceEvents(5000, data_provider, timeline)) {
+  }
+  FinishIncrementalTraceEvents(data_provider, timeline);
+  EXPECT_EQ(timeline.timeline_data().total_events(), 0u);
+}
+
 }  // namespace traceviewer

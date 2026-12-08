@@ -415,7 +415,9 @@ void ProcessAsyncEventSeriesImpl(
   for (int i = 0; i < series.deltas_size(); ++i) {
     current_ts_ps += series.deltas(i);
     const double dur =
-        i < series.durations_size() ? series.durations(i) / 1000000.0 : 0.0;
+        i < series.durations_size()
+            ? duration_phase::StripPhaseBits(series.durations(i)) / 1000000.0
+            : 0.0;
     uint64_t flow_id = 0;
     tsl::profiler::ContextType category = tsl::profiler::ContextType::kGeneric;
     uint64_t serial = 0;
@@ -676,7 +678,7 @@ size_t ProcessOverviewSampledSeriesSlice(
   uint64_t burst_active_dur_ps = 0;
   uint64_t burst_dom_dur_ps = 0;
   uint32_t burst_dom_name_ref = 0;
-  uint32_t burst_dom_serial = 0;
+  uint64_t burst_dom_serial = 0;
   bool burst_has_serial = false;
   int64_t burst_group_id = -1;
   int32_t burst_dom_hlo_op_ref = 0;
@@ -809,7 +811,7 @@ size_t ProcessOverviewSampledSeriesSlice(
     const uint32_t name_ref = i < series.name_refs_size()
                                   ? series.name_refs(i)
                                   : series.metadata().name_ref();
-    const uint32_t serial = ev_meta.serial();
+    const uint64_t serial = ev_meta.serial();
     const int32_t hlo_op_ref = ev_meta.hlo_op_ref();
     const int32_t hlo_module_ref = ev_meta.hlo_module_ref();
     const int64_t normalized_group_id = group_id >= 0 ? group_id : -1;

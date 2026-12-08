@@ -36,6 +36,7 @@
 #include "frontend/app/components/trace_viewer_v2/timeline/timeline.h"
 #include "frontend/app/components/trace_viewer_v2/trace_helper/trace_event.h"
 #include "frontend/app/components/trace_viewer_v2/trace_helper/trace_event_parser_core.h"
+#include "frontend/app/components/trace_viewer_v2/trace_helper/wire_trace_reader.h"
 #include "plugin/xprof/protobuf/trace_data_response.pb.h"
 
 namespace traceviewer {
@@ -146,10 +147,6 @@ constexpr uint64_t kMinLocalReplayBinningWindowPs = 100ULL * 1000000000ULL;
 // Bounds raw cached events decoded per step so binned wide replays stay
 // responsive even when many raw events collapse into few output rects.
 constexpr size_t kMaxCachedRawEventsPerStep = 262144;
-constexpr uint64_t kDurationPhaseBeginBit = 1ULL << 61;
-constexpr uint64_t kDurationPhaseEndBit = 1ULL << 62;
-constexpr uint64_t kDurationPhaseMask =
-    kDurationPhaseBeginBit | kDurationPhaseEndBit;
 
 inline void AppendVarint64(std::string& out, uint64_t v) {
   uint8_t buf[10];
@@ -388,7 +385,13 @@ void AppendCompleteSeriesSliceToBlockCache(
   }
   const ProcessId pid = series.metadata().process_id();
   const ThreadId tid = series.metadata().thread_id();
-  const size_t slice_end_idx = slice_start_idx + slice_count;
+  const size_t total_deltas = static_cast<size_t>(series.deltas_size());
+  if (slice_start_idx >= total_deltas) {
+    return;
+  }
+  const size_t slice_end_idx =
+      std::min(slice_start_idx + slice_count, total_deltas);
+  SeriesEventMetadataCursor meta_cursor(series);
 
   for (size_t b_start = slice_start_idx; b_start < slice_end_idx;
        b_start += kCachedBlockEvents) {
@@ -401,7 +404,7 @@ void AppendCompleteSeriesSliceToBlockCache(
     block.event_count = static_cast<uint32_t>(b_end - b_start);
     block.packed_events.reserve(block.event_count * 7);
 
-    uint32_t prev_serial = 0;
+    uint64_t prev_serial = 0;
     for (size_t idx = b_start; idx < b_end; ++idx) {
       const int i = static_cast<int>(idx);
       const uint64_t d_ts = series.deltas(i);
@@ -411,31 +414,41 @@ void AppendCompleteSeriesSliceToBlockCache(
         block.base_ts_ps = running_ts_ps;
       }
 
-      const uint64_t raw_dur_ps = series.durations(i);
-      const uint64_t dur_ps = raw_dur_ps & ~kDurationPhaseMask;
-      const bool is_begin = (raw_dur_ps & kDurationPhaseBeginBit) != 0;
-      const bool is_end = (raw_dur_ps & kDurationPhaseEndBit) != 0;
+      const uint64_t raw_dur_ps =
+          i < series.durations_size() ? series.durations(i) : 0;
+      const uint64_t dur_ps = duration_phase::StripPhaseBits(raw_dur_ps);
+      const bool is_begin =
+          (raw_dur_ps & duration_phase::kDurationPhaseBeginBit) != 0;
+      const bool is_end =
+          (raw_dur_ps & duration_phase::kDurationPhaseEndBit) != 0;
       block.min_start_ps = std::min(block.min_start_ps, running_ts_ps);
       block.max_end_ps = std::max(block.max_end_ps, running_ts_ps + dur_ps);
       if (is_begin || is_end) {
         block.has_split_events = true;
       }
 
-      const auto& ev_meta = series.event_metadata(i);
-      const bool has_flow = (ev_meta.flow_id() != 0);
+      int64_t group_id = meta_cursor.RleGroupIdAt(i);
+      const xprof::TraceEventMetadata* const ev_meta =
+          meta_cursor.MetadataAt(i);
+      const bool has_flow = (ev_meta != nullptr && ev_meta->flow_id() != 0);
+      if (group_id < 0 && ev_meta != nullptr && ev_meta->group_id() != 0) {
+        group_id = ev_meta->group_id();
+      }
+      const bool has_group = group_id >= 0;
       const bool ns_scaled =
           (delta_ts_ps % 1000ULL == 0) && (dur_ps % 1000ULL == 0);
       const uint64_t packed_delta_ts =
           ns_scaled ? (delta_ts_ps / 1000ULL) : delta_ts_ps;
       const uint64_t packed_dur = ns_scaled ? (dur_ps / 1000ULL) : dur_ps;
       const uint64_t dur_and_flags =
-          (packed_dur << 4) | (is_begin ? 1ULL : 0ULL) |
+          (packed_dur << 5) | (is_begin ? 1ULL : 0ULL) |
           (is_end ? 2ULL : 0ULL) | (has_flow ? 4ULL : 0ULL) |
-          (ns_scaled ? 8ULL : 0ULL);
-      const uint32_t name_ref = series.name_refs(i);
-      const uint32_t serial = ev_meta.serial();
-      const int64_t serial_delta =
-          static_cast<int64_t>(serial) - static_cast<int64_t>(prev_serial);
+          (ns_scaled ? 8ULL : 0ULL) | (has_group ? 16ULL : 0ULL);
+      const uint32_t name_ref = i < series.name_refs_size()
+                                    ? series.name_refs(i)
+                                    : series.metadata().name_ref();
+      const uint64_t serial = ev_meta != nullptr ? ev_meta->serial() : 0;
+      const int64_t serial_delta = static_cast<int64_t>(serial - prev_serial);
       prev_serial = serial;
 
       AppendVarint64(block.packed_events, packed_delta_ts);
@@ -443,8 +456,11 @@ void AppendCompleteSeriesSliceToBlockCache(
       AppendVarint64(block.packed_events, name_ref);
       AppendVarint64(block.packed_events, ZigZagEncode64(serial_delta));
       if (has_flow) {
-        AppendVarint64(block.packed_events, ev_meta.flow_id());
-        AppendVarint64(block.packed_events, ev_meta.flow_category());
+        AppendVarint64(block.packed_events, ev_meta->flow_id());
+        AppendVarint64(block.packed_events, ev_meta->flow_category());
+      }
+      if (has_group) {
+        AppendVarint64(block.packed_events, ZigZagEncode64(group_id));
       }
     }
 
@@ -491,8 +507,9 @@ bool BlockOverlapsFilter(const CachedCompleteBlock& block,
 
 void AppendFlameEvent(ParsedTraceEvents& batch, ProcessId pid, ThreadId tid,
                       Phase phase, uint64_t start_ps, uint64_t dur_ps,
-                      uint32_t name_ref, std::optional<uint32_t> serial,
+                      uint32_t name_ref, std::optional<uint64_t> serial,
                       uint64_t flow_id, uint32_t flow_category,
+                      std::optional<int64_t> group_id,
                       absl::Span<const std::string> interned_strings) {
   TraceEvent ev;
   ev.ph = phase;
@@ -509,6 +526,10 @@ void AppendFlameEvent(ParsedTraceEvents& batch, ProcessId pid, ThreadId tid,
     if (flow_category != 0 && flow_category < interned_strings.size()) {
       ev.category = GetContextTypeFromString(interned_strings[flow_category]);
     }
+  }
+  if (group_id.has_value()) {
+    ev.group_id = *group_id;
+    ev.has_group_id = true;
   }
   if (serial.has_value()) {
     ev.serial = *serial;
@@ -565,7 +586,7 @@ class LeafBurstCoalescer {
         emitted_(emitted) {}
 
   void Add(uint64_t bin, uint64_t start_ps, uint64_t dur_ps, uint32_t name_ref,
-           uint32_t serial) {
+           uint64_t serial, bool has_group, int64_t group_id) {
     const uint64_t end_ps = start_ps + dur_ps;
     uint64_t gap_ps = 0;
     if (in_burst_) {
@@ -574,8 +595,10 @@ class LeafBurstCoalescer {
           std::max<uint64_t>(active_dur_ps_, 500000ULL);
       const uint64_t max_allowed_gap_ps =
           std::min<uint64_t>(min_bin_ps_ / 4, active_floor_ps);
+      const bool group_changed = has_group != dom_has_group_ ||
+                                 (has_group && group_id != dom_group_id_);
       if (bin != bin_ || gap_ps > max_allowed_gap_ps ||
-          gap_ps_ + gap_ps > active_floor_ps) {
+          gap_ps_ + gap_ps > active_floor_ps || group_changed) {
         Flush();
       }
     }
@@ -590,6 +613,8 @@ class LeafBurstCoalescer {
       dom_dur_ps_ = dur_ps;
       dom_name_ref_ = name_ref;
       dom_serial_ = serial;
+      dom_has_group_ = has_group;
+      dom_group_id_ = group_id;
       return;
     }
     const uint64_t added_active_ps =
@@ -613,11 +638,13 @@ class LeafBurstCoalescer {
         count_ == 1
             ? dom_dur_ps_
             : (end_ps_ > start_ps_ ? (end_ps_ - start_ps_) : dom_dur_ps_);
-    const std::optional<uint32_t> serial =
+    const std::optional<uint64_t> serial =
         count_ == 1 ? std::make_optional(dom_serial_) : std::nullopt;
-    AppendFlameEvent(batch_, pid_, tid_, Phase::kComplete, start_ps_, dur_ps,
-                     dom_name_ref_, serial, /*flow_id=*/0, /*flow_category=*/0,
-                     interned_strings_);
+    AppendFlameEvent(
+        batch_, pid_, tid_, Phase::kComplete, start_ps_, dur_ps, dom_name_ref_,
+        serial, /*flow_id=*/0, /*flow_category=*/0,
+        dom_has_group_ ? std::make_optional(dom_group_id_) : std::nullopt,
+        interned_strings_);
     ++emitted_;
     in_burst_ = false;
     count_ = 0;
@@ -640,7 +667,9 @@ class LeafBurstCoalescer {
   uint64_t gap_ps_ = 0;
   uint64_t dom_dur_ps_ = 0;
   uint32_t dom_name_ref_ = 0;
-  uint32_t dom_serial_ = 0;
+  uint64_t dom_serial_ = 0;
+  bool dom_has_group_ = false;
+  int64_t dom_group_id_ = 0;
 };
 
 size_t DecodeCachedCompleteBlock(IncrementalParserSession& session,
@@ -664,7 +693,7 @@ size_t DecodeCachedCompleteBlock(IncrementalParserSession& session,
       reinterpret_cast<const uint8_t*>(block.packed_events.data());
   const uint8_t* end = p + block.packed_events.size();
   uint64_t current_ts_ps = block.base_ts_ps;
-  uint32_t prev_serial = 0;
+  uint64_t prev_serial = 0;
   size_t emitted = 0;
 
   uint64_t filter_start_ps = 0;
@@ -702,19 +731,23 @@ size_t DecodeCachedCompleteBlock(IncrementalParserSession& session,
     }
     const uint32_t name_ref = static_cast<uint32_t>(ReadVarint64(p, end));
     const int64_t serial_delta = ZigZagDecode64(ReadVarint64(p, end));
-    const uint32_t serial =
-        static_cast<uint32_t>(static_cast<int64_t>(prev_serial) + serial_delta);
+    const uint64_t serial = prev_serial + static_cast<uint64_t>(serial_delta);
     prev_serial = serial;
 
     const bool has_flow = (dur_and_flags & 4ULL) != 0;
+    const bool has_group = (dur_and_flags & 16ULL) != 0;
     uint64_t flow_id = 0;
     uint32_t flow_category = 0;
     if (has_flow) {
       flow_id = ReadVarint64(p, end);
       flow_category = static_cast<uint32_t>(ReadVarint64(p, end));
     }
+    int64_t group_id = 0;
+    if (has_group) {
+      group_id = ZigZagDecode64(ReadVarint64(p, end));
+    }
 
-    const uint64_t packed_dur = dur_and_flags >> 4;
+    const uint64_t packed_dur = dur_and_flags >> 5;
     const uint64_t dur_ps = ns_scaled ? (packed_dur * 1000ULL) : packed_dur;
     if (session.filter_range_ps.has_value()) {
       if (current_ts_ps > filter_end_ps) {
@@ -752,7 +785,8 @@ size_t DecodeCachedCompleteBlock(IncrementalParserSession& session,
             current_ts_ps >= filter_start_ps
                 ? (current_ts_ps - filter_start_ps) / min_bin_ps
                 : 0ULL;
-        burst_coalescer.Add(bin, current_ts_ps, dur_ps, name_ref, serial);
+        burst_coalescer.Add(bin, current_ts_ps, dur_ps, name_ref, serial,
+                            has_group, group_id);
         continue;
       }
 
@@ -775,6 +809,7 @@ size_t DecodeCachedCompleteBlock(IncrementalParserSession& session,
                             : (is_end ? Phase::kDurationEnd : Phase::kComplete);
     AppendFlameEvent(batch, block.pid, block.tid, phase, current_ts_ps, dur_ps,
                      name_ref, serial, flow_id, flow_category,
+                     has_group ? std::make_optional(group_id) : std::nullopt,
                      interned_strings);
     ++emitted;
   }

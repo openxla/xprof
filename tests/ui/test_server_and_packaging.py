@@ -597,6 +597,42 @@ class ServerAndPackagingContractTest(unittest.TestCase):
         f"Interfaces are not declared in {build_file}: {missing_declarations}",
     )
 
+  def test_styles_css_defines_all_gm3_light_mode_tokens(self) -> None:
+    """Verifies compiled styles.css declares all GM3 Light Mode tokens."""
+    self.assertIsNotNone(
+        self.server_url,
+        f"XProf server URL must be available for testing: {self._setup_error}",
+    )
+    assert self.server_url is not None
+    url = f"{self.server_url.rstrip('/')}/data/plugin/profile/styles.css"
+    with urllib.request.urlopen(url, timeout=5.0) as resp:
+      self.assertEqual(resp.status, 200)
+      raw = resp.read()
+      if (
+          raw.startswith(b"\x1f\x8b")
+          or resp.headers.get("Content-Encoding") == "gzip"
+      ):
+        raw = gzip.decompress(raw)
+      css = raw.decode("utf-8")
+
+    root_tokens: dict[str, str] = {}
+    for block in re.finditer(r":root\s*\{([^}]*)\}", css):
+      for name, val in re.findall(
+          r"(--mat-sys-[a-z0-9-]+)\s*:\s*([^;]+)", block.group(1)
+      ):
+        root_tokens[name.strip()] = val.strip()
+
+    self.assertTrue(
+        root_tokens, "Compiled styles.css has no :root --mat-sys-* tokens"
+    )
+    for token, expected_hex in invariants.GM3_LIGHT_MODE_TOKENS.items():
+      with self.subTest(token=token):
+        self.assertIn(token, root_tokens)
+        self.assertEqual(
+            invariants.normalize_css_color_to_hex(root_tokens[token]),
+            expected_hex,
+        )
+
 
 class InvariantsTest(unittest.TestCase):
   """Tests for generic UI invariants."""
@@ -868,16 +904,34 @@ class InvariantsTest(unittest.TestCase):
         url = "about:blank"
         frames = ()
 
-        def __init__(self, text: str, cells: list[str] | None = None):
+        def __init__(
+            self,
+            text: str,
+            cells: list[str] | None = None,
+            token_overrides: dict[str, Any] | None = None,
+        ):
           self._text = text
           self._cells = cells or []
+          self._token_overrides = token_overrides or {}
 
         def inner_text(self, selector: str) -> str:
           del selector
           return self._text
 
-        def evaluate(self, script: str, arg: object = None) -> list[str]:
-          del arg
+        def evaluate(self, script: str, arg: object = None) -> Any:
+          """Evaluates scripted page invariants and GM3 token lookups."""
+          if "getPropertyValue" in script and isinstance(arg, list):
+            tokens = {
+                token: {
+                    "raw": invariants.GM3_LIGHT_MODE_TOKENS[token],
+                    "resolved": invariants.GM3_LIGHT_MODE_TOKENS[token],
+                    "valid": True,
+                }
+                for token in arg
+                if token in invariants.GM3_LIGHT_MODE_TOKENS
+            }
+            tokens.update(self._token_overrides)
+            return tokens
           return self._cells if "diffRe" in script else []
 
         def locator(self, selector: str) -> _BodyLocator:
@@ -897,6 +951,20 @@ class InvariantsTest(unittest.TestCase):
         ui_helpers.assert_healthy(
             _HealthyPage("Overview Page Metrics", ["-4.2 ms"]), None, "cell"
         )
+      broken_token_page = _HealthyPage(
+          "Overview Page Metrics",
+          token_overrides={
+              "--mat-sys-primary": {"raw": "", "resolved": "", "valid": False}
+          },
+      )
+      with self.assertRaisesRegex(AssertionError, "--mat-sys-primary"):
+        ui_helpers.assert_healthy(broken_token_page, None, "missing_token")
+      ui_helpers.assert_healthy(
+          broken_token_page,
+          None,
+          "skip_light_tokens",
+          check_light_theme_tokens=False,
+      )
 
     # Verify assert_page_invariants runs DOM invariants (kills mutant dropping
     # run_dom_invariants) and forwards check_content_pane=True + allowlist.
@@ -1020,6 +1088,182 @@ class InvariantsTest(unittest.TestCase):
         settling_overflow_page.wait_arg,
         [16, True, "table, mat-table, .google-visualization-table"],
     )
+
+  def test_normalize_css_color_to_hex(self) -> None:
+    """Verifies opaque hex and RGB(A) color normalization and rejections."""
+    valid_cases = (
+        ("#fff", "#ffffff"),
+        ("#000", "#000000"),
+        ("#0B57D0", "#0b57d0"),
+        ("  #f8fafd  ", "#f8fafd"),
+        ("#ffff", "#ffffff"),
+        ("#0b57d0ff", "#0b57d0"),
+        ("rgb(11, 87, 208)", "#0b57d0"),
+        ("rgba(255, 255, 255, 1)", "#ffffff"),
+        ("rgba(0, 0, 0, 1.0)", "#000000"),
+        ("rgb(31 31 31)", "#1f1f1f"),
+        ("rgb(179 38 30 / 100%)", "#b3261e"),
+    )
+    for raw_color, expected_hex in valid_cases:
+      with self.subTest(raw_color=raw_color):
+        self.assertEqual(
+            invariants.normalize_css_color_to_hex(raw_color), expected_hex
+        )
+
+    invalid_cases = (
+        "",
+        "   ",
+        "transparent",
+        "var(--missing)",
+        "#12345",
+        "#fff8",
+        "#0b57d080",
+        "rgba(11, 87, 208, 0.5)",
+        "rgb(11 87 208 / 50%)",
+        "rgb(256, 0, 0)",
+        "rgb(11, 87 208)",
+    )
+    for raw_color in invalid_cases:
+      with self.subTest(invalid_color=raw_color):
+        self.assertIsNone(invariants.normalize_css_color_to_hex(raw_color))
+
+  def test_gm3_light_tokens_invariant_and_negative_cases(self) -> None:
+    """Verifies GM3 Light Mode token catalog, resolution, and failure modes."""
+    self.assertEqual(len(invariants.GM3_LIGHT_MODE_TOKENS), 48)
+    with self.assertRaises(TypeError):
+      invariants.GM3_LIGHT_MODE_TOKENS["--mat-sys-primary"] = "#000000"  # type: ignore[index]
+
+    core_tokens = (
+        "--mat-sys-surface",
+        "--mat-sys-on-surface",
+        "--mat-sys-primary",
+        "--mat-sys-on-primary",
+        "--mat-sys-outline",
+        "--mat-sys-outline-variant",
+        "--mat-sys-surface-container-lowest",
+        "--mat-sys-surface-container-low",
+        "--mat-sys-surface-container",
+        "--mat-sys-surface-container-high",
+        "--mat-sys-surface-container-highest",
+        "--mat-sys-error",
+    )
+    for token in core_tokens:
+      self.assertIn(token, invariants.GM3_LIGHT_MODE_TOKENS)
+    for token, hex_val in invariants.GM3_LIGHT_MODE_TOKENS.items():
+      self.assertEqual(invariants.normalize_css_color_to_hex(hex_val), hex_val)
+      self.assertTrue(token.startswith("--mat-sys-"))
+
+    class _TokenPage:
+      """Page double returning scripted getComputedStyle token results."""
+
+      url = "http://127.0.0.1:8791/?tag=overview_page"
+
+      def __init__(self, payload: Any):
+        self._payload = payload
+        self.requested_tokens: list[str] | None = None
+
+      def evaluate(self, script: str, arg: object = None) -> Any:
+        """Returns scripted getComputedStyle token results."""
+        del script
+        if isinstance(arg, list):
+          self.requested_tokens = list(arg)
+        return self._payload
+
+    def _baseline_payload() -> dict[str, dict[str, Any]]:
+      return {
+          token: {"raw": hex_val, "resolved": hex_val, "valid": True}
+          for token, hex_val in invariants.GM3_LIGHT_MODE_TOKENS.items()
+      }
+
+    # Positive: mixed shorthand hex, rgb(), and 6-digit hex all pass.
+    healthy_payload = _baseline_payload()
+    healthy_payload["--mat-sys-surface"] = {
+        "raw": "#fff",
+        "resolved": "rgb(255, 255, 255)",
+        "valid": True,
+    }
+    healthy_payload["--mat-sys-primary"] = {
+        "raw": "#0b57d0",
+        "resolved": "rgb(11, 87, 208)",
+        "valid": True,
+    }
+    healthy_page = _TokenPage(healthy_payload)
+    self.assertEqual(invariants.check_gm3_light_tokens(healthy_page), [])
+    self.assertEqual(
+        healthy_page.requested_tokens, list(invariants.GM3_LIGHT_MODE_TOKENS)
+    )
+    invariants.assert_gm3_light_tokens(healthy_page)
+
+    # Negative 1: missing / empty token.
+    missing_payload = _baseline_payload()
+    missing_payload["--mat-sys-primary"] = {
+        "raw": "",
+        "resolved": "",
+        "valid": False,
+    }
+    missing_violations = invariants.check_gm3_light_tokens(
+        _TokenPage(missing_payload)
+    )
+    self.assertEqual(len(missing_violations), 1)
+    self.assertIn("--mat-sys-primary", missing_violations[0])
+    self.assertIn("missing", missing_violations[0])
+    with self.assertRaisesRegex(AssertionError, "--mat-sys-primary"):
+      invariants.assert_gm3_light_tokens(_TokenPage(missing_payload))
+
+    # Negative 2: CSS-wide keyword fallback (`initial`) is rejected.
+    keyword_payload = _baseline_payload()
+    keyword_payload["--mat-sys-shadow"] = {
+        "raw": "initial",
+        "resolved": "rgb(0, 0, 0)",
+        "valid": True,
+    }
+    keyword_violations = invariants.check_gm3_light_tokens(
+        _TokenPage(keyword_payload)
+    )
+    self.assertEqual(len(keyword_violations), 1)
+    self.assertIn("--mat-sys-shadow", keyword_violations[0])
+    self.assertIn("keyword fallback", keyword_violations[0])
+
+    # Negative 3: wrong hex value.
+    wrong_payload = _baseline_payload()
+    wrong_payload["--mat-sys-surface"] = {
+        "raw": "#131314",
+        "resolved": "rgb(19, 19, 20)",
+        "valid": True,
+    }
+    wrong_violations = invariants.check_gm3_light_tokens(
+        _TokenPage(wrong_payload)
+    )
+    self.assertEqual(len(wrong_violations), 1)
+    self.assertIn("--mat-sys-surface", wrong_violations[0])
+    self.assertIn("#131314", wrong_violations[0])
+    self.assertIn("#ffffff", wrong_violations[0])
+    with self.assertRaisesRegex(AssertionError, "#131314"):
+      invariants.assert_gm3_light_tokens(_TokenPage(wrong_payload))
+
+    # Negative 4: unresolved var() reference (`valid=False`).
+    unresolved_payload = _baseline_payload()
+    unresolved_payload["--mat-sys-outline"] = {
+        "raw": "var(--missing-var)",
+        "resolved": "",
+        "valid": False,
+    }
+    unresolved_violations = invariants.check_gm3_light_tokens(
+        _TokenPage(unresolved_payload)
+    )
+    self.assertEqual(len(unresolved_violations), 1)
+    self.assertIn("--mat-sys-outline", unresolved_violations[0])
+    self.assertIn("failed to resolve", unresolved_violations[0])
+    with self.assertRaisesRegex(AssertionError, "--mat-sys-outline"):
+      invariants.assert_gm3_light_tokens(_TokenPage(unresolved_payload))
+
+    # Defensive checks: invalid caller expected hex and non-mapping JS output.
+    with self.assertRaisesRegex(ValueError, "Invalid expected hex"):
+      invariants.check_gm3_light_tokens(
+          healthy_page, expected_tokens={"--mat-sys-primary": "not-a-color"}
+      )
+    with self.assertRaisesRegex(TypeError, "Expected mapping"):
+      invariants.check_gm3_light_tokens(_TokenPage([]))
 
   def test_synthetic_trace_generators_and_staging(self) -> None:
     """Verifies synthesized traces serialize valid XSpace protos."""

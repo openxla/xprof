@@ -965,6 +965,23 @@ class DcWindowCorrTest(parameterized.TestCase):
     )
     self.assert_same_corr(got, want)
 
+  def test_exact_error_with_rounded_differences_goes_to_the_host(self):
+    # c / y is in [1/2, 2], so c - y is exact in float32, but the column
+    # differences of e round away the AC error of an alternating column
+    # offset. The kernel must send the tile to the host.
+    rng = np.random.default_rng(13)
+    ref = (
+        0.95
+        + 0.01 * rng.standard_normal((128, 1))
+        + 0.01 * rng.standard_normal((1, 384))
+        + 2.0**-19 * rng.standard_normal((128, 384))
+    ).astype(np.float32)
+    off = np.where(np.arange(384) % 2 == 0, 0.75, -0.375).astype(np.float32)
+    args, shift, fmts, _ = _host_window_corr(
+        ref, (ref + off).astype(np.float32)
+    )
+    self.assertIsNone(self._device(args, shift, fmts))
+
   def test_wide_range_tile_goes_to_the_host(self):
     ref = np.random.default_rng(10).standard_normal((16, 2500))
     ref = ref.astype(np.float32)

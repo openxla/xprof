@@ -251,7 +251,10 @@ class ParityTest(parameterized.TestCase):
       self._check(ref, cand)
 
   @parameterized.named_parameters(
-      ("dc", "dc"), ("per_row", "per_row"), ("moderate", "moderate")
+      ("dc", "dc"),
+      ("per_row", "per_row"),
+      ("moderate", "moderate"),
+      ("column_offsets", "column_offsets"),
   )
   def test_large_offset_candidate_gives_the_host_report(self, kind: str):
     # A float32 reference and a candidate with an offset: the float32 c - y
@@ -260,7 +263,18 @@ class ParityTest(parameterized.TestCase):
     # with an offset of 3, where the lost remainder is small next to syy but
     # holds all of the error.
     rng = _rng(5)
-    if kind == "moderate":
+    if kind == "column_offsets":
+      # c / y is in [1/2, 2], so c - y is exact, but the column differences of
+      # e round away the AC error in float32.
+      ref = (
+          0.95
+          + 0.01 * rng.standard_normal((512, 1))
+          + 0.01 * rng.standard_normal((1, 384))
+          + 2.0**-19 * rng.standard_normal((512, 384))
+      ).astype(np.float32)
+      off = np.where(np.arange(384) % 2 == 0, 0.75, -0.375)
+      off = off.astype(np.float32)[None, :]
+    elif kind == "moderate":
       signs = rng.choice(np.array([-1.0, 1.0]), (512, 384))
       ref = 0.95 * signs + 0.04 * rng.uniform(-1.0, 1.0, (512, 384))
       ref = ref.astype(np.float32)

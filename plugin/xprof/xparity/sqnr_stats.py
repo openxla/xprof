@@ -1434,8 +1434,8 @@ _DC_UNIT_RANGE = 100
 # row of shape (windows, components). See `_dc_window_sums` for the order.
 # One output per dtype keeps the kernel at two device buffers per tile: many
 # small buffers make the dispatch, the fetch and the free of each tile slow.
-_DC_FLOAT_SUMS = 30
-_DC_INT_SUMS = 7
+_DC_FLOAT_SUMS = 32
+_DC_INT_SUMS = 8
 # The relative rounding bound of the float32 terms of the residual sum of
 # `dc_window_corr_partials`: 2 eps of float32. The terms have one rounding
 # per product and compensated sums, so their error is below eps32 times their
@@ -1448,6 +1448,17 @@ _DC_RSS_ROUND_EPS = 2.0 * float(np.finfo(np.float32).eps)
 # which computes e in float64. By the Sterbenz lemma the remainder is 0 when
 # c / y is in [1/2, 2].
 _DC_LOST_ERROR_EPS = float(np.finfo(np.float32).eps)
+# The diff and plaquette transforms take float32 differences of e, which round
+# even when e is exact, and can then drop the AC error (for example an
+# alternating column offset). A tile goes to the host when the remainder
+# energy of these differences is above _DC_DIFF_LOST_TOL times the error sum
+# that the window SNR uses, plus _DC_DIFF_ROUND_FLOOR * eps32**2 times the
+# centered sum of e**2. Honest rounding gives a remainder energy of about
+# eps32**2 / 6 times that sum, far below the floor, and a value inside the
+# bound changes the error sum by less than about 2**-9 of its size or of the
+# float32 rounding of e.
+_DC_DIFF_LOST_TOL = 2.0**-20
+_DC_DIFF_ROUND_FLOOR = 256.0
 
 
 class DcWindowSums(NamedTuple):
@@ -1604,6 +1615,7 @@ def _dc_window_sums(
     tc: Any,
     te: Any,
     te_lo: Any,
+    te_dlo: Any,
     v_terms: Sequence[Any],
     y_terms: Sequence[Any],
     tm: Any,
@@ -1615,8 +1627,9 @@ def _dc_window_sums(
   _DC_INT_SUMS rows of shape (windows, components): the compensated sums of
   y, c and e, their float means, the compensated sums of dy dy, dc dc, dy dc,
   de de and de dy, the slope gam, the compensated sums of res res and res dy,
-  q, y2 and the centered remainder of e (floats), then the count and the
-  exponents of dy, dc, de, q, y2 and the remainder (ints).
+  q, y2, the centered remainder of e and the centered remainder of the
+  differences of e (floats), then the count and the exponents of dy, dc, de,
+  q, y2 and the two remainders (ints).
 
   Each summed quantity is scaled by the exponent of its largest magnitude in
   the window, so a window of small values keeps its bits. The kernel centers
@@ -1630,6 +1643,8 @@ def _dc_window_sums(
     te: The transformed scaled error, same shape.
     te_lo: The same transform of the rounding remainder of e (TwoSum), same
       shape.
+    te_dlo: The rounding remainder of the float32 differences that form te from
+      e (TwoSum), same shape. 0 for the centered transforms.
     v_terms: The exponents 2 (ex - k) of the rounding variance of each element
       that enters a transformed value, each of the shape of ty.
     y_terms: The scaled reference values that enter a transformed value.
@@ -1661,6 +1676,7 @@ def _dc_window_sums(
   s_c, mu_c, j_c, dcs = centered(tc)
   s_e, mu_e, j_e, des = centered(te)
   _, _, j_lo, dlos = centered(te_lo)
+  _, _, j_dl, ddls = centered(te_dlo)
   syy, sey = _sum_sq(ops, dys, 1), ops.compensated_sum(des * dys, 1)
   # The residual of de regressed on dy, in the frame of de. A gain error
   # (c = (1 + g) y plus rounding) leaves only the rounding in it, so its sum
@@ -1694,8 +1710,9 @@ def _dc_window_sums(
   floats += [*_sum_sq(ops, des, 1), *sey, gam, *_sum_sq(ops, res, 1)]
   floats += [*ops.compensated_sum(res * dys, 1), *ops.compensated_sum(q, 1)]
   floats += [*ops.compensated_sum(y2, 1), *_sum_sq(ops, dlos, 1)]
+  floats += [*_sum_sq(ops, ddls, 1)]
   cnt_k = ops.reshape(ops.astype(cnt, "int32"), (n_w, 1)) + j_y * 0
-  ints = [cnt_k, j_y, j_c, j_e, j_q, j_r, j_lo]
+  ints = [cnt_k, j_y, j_c, j_e, j_q, j_r, j_lo, j_dl]
   # `_dc_unpack` reads the rows at fixed offsets.
   if len(floats) != _DC_FLOAT_SUMS or len(ints) != _DC_INT_SUMS:
     raise AssertionError(
@@ -1706,6 +1723,13 @@ def _dc_window_sums(
       ops.reshape(ops.stack([ops.astype(f, dtype) for f in floats], 0), (-1,)),
       ops.reshape(ops.stack([ops.astype(i, "int32") for i in ints], 0), (-1,)),
   )
+
+
+def _dc_two_diff(a: Any, b: Any) -> tuple[Any, Any]:
+  """Returns a - b as (hi, lo) without rounding (TwoSum)."""
+  hi = a - b
+  bb = hi - a
+  return hi, (a - (hi - bb)) + (-b - bb)
 
 
 def _dc_diff(t: Any) -> Any:
@@ -1790,17 +1814,20 @@ def dc_window_corr_kernel(
   # e = cu - y as e + e_lo without rounding (TwoSum). The host checks that the
   # remainder e_lo is negligible next to the window sums (see
   # `dc_window_corr_partials`).
-  e = cu - y
-  bb = e - cu
-  e_lo = ops.where(mk, (cu - (e - bb)) + (-y - bb), 0.0)
+  e, e_lo = _dc_two_diff(cu, y)
+  e_lo = ops.where(mk, e_lo, 0.0)
   ev = 2 * (_dc_rounding_exponent(ops, r_bits, e_r, fmts, dtype) - k)
-  specs = [(y, cu, e, e_lo, [ev], [y], m)]
+  specs = [(y, cu, e, e_lo, 0.0 * e, [ev], [y], m)]
+  # The differences of e are the same values as _dc_diff(e) and _dc_mixed(e),
+  # with their rounding remainders for the host check.
+  ed, ed_lo = _dc_two_diff(e[:, 1:], e[:, :-1])
   if length >= 2:
     specs.append((
         _dc_diff(y),
         _dc_diff(cu),
-        _dc_diff(e),
+        ed,
         _dc_diff(e_lo),
+        ed_lo,
         _dc_pair(ev),
         _dc_pair(y),
         m[:, 1:] & m[:, :-1],
@@ -1810,23 +1837,27 @@ def dc_window_corr_kernel(
     same_plane = (ops.arange(rows - 1) + 1) % plane != 0
     yt, ct, et, lt, evt = (ops.swapaxes(t, 0, 1) for t in (y, cu, e, e_lo, ev))
     mt = ops.swapaxes(m, 0, 1)
-    specs.append((yt, ct, et, lt, [evt], [yt], mt))
+    specs.append((yt, ct, et, lt, 0.0 * et, [evt], [yt], mt))
+    edt, edt_lo = _dc_two_diff(et[:, 1:], et[:, :-1])
     specs.append((
         _dc_diff(yt),
         _dc_diff(ct),
-        _dc_diff(et),
+        edt,
         _dc_diff(lt),
+        edt_lo,
         _dc_pair(evt),
         _dc_pair(yt),
         mt[:, 1:] & mt[:, :-1] & same_plane,
     ))
     if length >= 2:
       m4 = m[1:, 1:] & m[1:, :-1] & m[:-1, 1:] & m[:-1, :-1]
+      em, em_lo = _dc_two_diff(ed[1:], ed[:-1])
       specs.append((
           _dc_mixed(y),
           _dc_mixed(cu),
-          _dc_mixed(e),
+          em,
           _dc_mixed(e_lo),
+          em_lo + (ed_lo[1:] - ed_lo[:-1]),
           _dc_corners(ev),
           _dc_corners(y),
           m4 & ops.reshape(same_plane, (-1, 1)),
@@ -1839,12 +1870,13 @@ def dc_window_corr_kernel(
           tc=tc,
           te=te,
           te_lo=tl,
+          te_dlo=td,
           v_terms=v_t,
           y_terms=y_t,
           tm=tm,
           window=window,
       )
-      for ty, tc, te, tl, v_t, y_t, tm in specs
+      for ty, tc, te, tl, td, v_t, y_t, tm in specs
   ]
   head = [ops.reshape(ops.astype(bad, "int32"), (1,)), ops.astype(k, "int32")]
   return (
@@ -1918,6 +1950,8 @@ def _dc_unpack(
         _dc_rows(f, 26),
         i[6],
         _dc_rows(f, 28),
+        i[7],
+        _dc_rows(f, 30),
     ))
   return bad, k, parts
 
@@ -1953,7 +1987,7 @@ def dc_window_corr_partials(
       dc_window_transforms(rows, length), parts, strict=True
   ):
     (cnt, sums, mus, exps, syy, scc, syc, see, sey, gam, srr, sry, j_q, q,
-     j_r, y2, j_lo, slo) = part  # pyformat: disable
+     j_r, y2, j_lo, slo, j_dl, sdl) = part  # pyformat: disable
     n = np.asarray(cnt, np.float64)
     nn = np.maximum(n, 1.0)[:, None]
     # The offset of the exact window mean from the float mean mu of the
@@ -1991,6 +2025,11 @@ def dc_window_corr_partials(
       use_rss = (s_yy > 0) & (s_ee <= 0.25 * s_yy)
       target = np.where(use_rss, np.maximum(rss, 0.0), np.maximum(s_ee, 0.0))
       if not np.all(lost <= np.square(_DC_LOST_ERROR_EPS) * target):
+        return None
+      lost_d = _host_sum(sdl, 2 * np.asarray(j_dl, np.int64))
+      floor = _DC_DIFF_ROUND_FLOOR * np.square(_DC_LOST_ERROR_EPS)
+      bound = _DC_DIFF_LOST_TOL * target + floor * np.maximum(s_ee, 0.0)
+      if not np.all(lost_d <= bound):
         return None
     result.append(
         DcWindowSums(

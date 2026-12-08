@@ -39,8 +39,10 @@ Known limits:
     leaf, the subnormal energy is too small to change the verdict. Subnormal
     float32, float16 and 8-bit float values are exact.
   - The device kernels give the per-tile sums of the fixed-shape passes.
-    The derived checks whose work depends on the values (the spatial,
-    correlation and fit passes) still read each tile to the host. On a large
+    The window sums of the correlation check also run on the device, for
+    float32 kernel dtypes and leaves of at least `sqnr._DC_DEVICE_MIN_TILES`
+    row tiles. The other derived checks whose work depends on the values
+    (the spatial and fit passes) still read each tile to the host. On a large
     leaf, these host passes take most of the audit time.
 
 This module imports only the standard library, NumPy, ml_dtypes, JAX and the
@@ -198,6 +200,12 @@ class JaxOps:
 
   def stack(self, xs: Sequence[Any], axis: int) -> Any:
     return jnp.stack(xs, axis=axis)
+
+  def concatenate(self, xs: Sequence[Any], axis: int) -> Any:
+    return jnp.concatenate(xs, axis=axis)
+
+  def swapaxes(self, x: Any, axis1: int, axis2: int) -> Any:
+    return jnp.swapaxes(x, axis1, axis2)
 
   def abs_bits(self, x: Any) -> Any:
     x = jnp.asarray(x)

@@ -64,6 +64,7 @@ Public API:
   AUTO, DEFAULT_*, GATE_MATH_*, THRESHOLD_SOURCE_*: Option values.
 """
 
+import collections
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence, Set
 import dataclasses
 import itertools
@@ -4049,6 +4050,10 @@ _DC_DELTA_TESTS = 3
 # Correlation transforms per window position: centered and first difference
 # in two orientations, and the 2-D mixed difference.
 _DC_TRANSFORMS = 5
+# Smallest count of row tiles for which `_dc_spatial` computes the window
+# sums of the correlation check on a device. The kernel compiles once per
+# row-tile shape, which costs more than the host pass of a small leaf.
+_DC_DEVICE_MIN_TILES: int = 16
 # Floor on the fitted A. One round-to-nearest into the candidate format has
 # E[e**2] = u**2 / 12, so A = 1 is the prior for one honest rounding. The fit
 # can go far below it when most errors are 0. This is the case when the
@@ -4670,6 +4675,54 @@ def _dc_window_corr(
   g = np.sum(de * (dc + dy), 1)
   q = _window_sum(v)
   res = _DC_RESOLVE_EPS_FACTOR * eps_sq * _window_sum(y2)
+  return _dc_window_gate(
+      tr.name,
+      cnt=cnt,
+      syy=syy,
+      scc=scc,
+      syc=syc,
+      see=see,
+      g=g,
+      q=q,
+      res=res,
+      z=z,
+  )
+
+
+def _dc_window_gate(
+    name: str,
+    *,
+    cnt: np.ndarray,
+    syy: np.ndarray,
+    scc: np.ndarray,
+    syc: np.ndarray,
+    see: np.ndarray,
+    g: np.ndarray,
+    q: np.ndarray,
+    res: np.ndarray,
+    z: float,
+    rss: np.ndarray | None = None,
+) -> tuple[np.ndarray, np.ndarray]:
+  """The window gates and the correlation SNR of `_dc_window_corr`.
+
+  Args:
+    name: Report field name of the transform.
+    cnt: Sample count of each window, shape (windows,).
+    syy: Centered sum of squares of the reference, shape (windows, components).
+    scc: The same for the candidate.
+    syc: Centered cross sum.
+    see: Centered sum of squares of the error e = c - y.
+    g: Centered sum of e (y + c).
+    q: Window sum of the gate variance.
+    res: Resolution of the reference dtype on the window.
+    z: Normal score of the per-window false-alarm rate.
+    rss: see - sey**2 / syy, with sey the centered sum of e y, from a sum that
+      avoids the cancellation of that difference, or None to compute it from see
+      and g. See `_dc_corr_see_db`.
+
+  Returns:
+    (p_db, p_fl) as `_dc_window_corr` returns them.
+  """
   ok = (cnt >= _DC_MIN_SAMPLES_Z2 * z * z)[:, None]
   ok = ok & (syy > _DC_CORR_GATE * q) & (syy > res)
   # On the centered transform, a window with r < -z / sqrt(n) is tested even
@@ -4691,10 +4744,10 @@ def _dc_window_corr(
         * np.sqrt(syy)
         * np.sqrt(scc)
     )
-  neg &= tr.name == "centered_corr_snr_db"
+  neg &= name == "centered_corr_snr_db"
   ok &= (syy >= _DC_CORR_GATE * see) | neg
   p_db, p_fl = _dc_corr_see_db(
-      syy=syy, scc=scc, syc=syc, see=see, g=g, n=cnt[:, None], z=z
+      syy=syy, scc=scc, syc=syc, see=see, g=g, n=cnt[:, None], z=z, rss=rss
   )
   return np.where(ok, p_db, np.nan), np.where(ok, p_fl, np.nan)
 
@@ -4708,6 +4761,7 @@ def _dc_corr_see_db(
     g: np.ndarray,
     n: np.ndarray,
     z: float,
+    rss: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
   """Correlation SNR from the error sums, and its floor at the alpha level.
 
@@ -4733,6 +4787,11 @@ def _dc_corr_see_db(
     g: Centered sum of e (y + c), that is scc - syy, same shape.
     n: Sample count. Broadcasts against syy.
     z: Normal score of the false-alarm rate.
+    rss: The residual sum of squares of e regressed on y, see - sey**2 / syy
+      (sey = (g - see) / 2), or None to compute it here. Then a - (b - a)**2 / 4
+      = rss / syy. Sums with float32 terms lose the relative accuracy of that
+      difference for an error that is mostly a gain, so they pass a residual sum
+      that does not take a difference.
 
   Returns:
     (p_db, p_fl), each with the shape of syy, as in `_dc_corr_db`.
@@ -4741,7 +4800,10 @@ def _dc_corr_see_db(
   with np.errstate(all="ignore"):
     a = see / syy
     b = g / syy
-    one_minus_r2 = (a - np.square(b - a) / 4.0) / (1.0 + b)
+    if rss is None:
+      one_minus_r2 = (a - np.square(b - a) / 4.0) / (1.0 + b)
+    else:
+      one_minus_r2 = rss / syy / (1.0 + b)
     p_see = -10.0 * np.log10(np.minimum(np.maximum(one_minus_r2, 0.0), 1.0))
   use_see = (syy > 0.0) & (a <= _DC_CORR_SEE_MAX_A) & (syc > 0.0)
   return np.where(use_see, p_see, p_direct), p_fl
@@ -5366,6 +5428,133 @@ def _dc_tile_corr(
   return _DcCorrResult(min_ac, worst)
 
 
+# Report field name of each kind of `sqnr_stats.DcWindowSums`.
+_DC_CORR_NAMES = types.MappingProxyType({
+    "centered": "centered_corr_snr_db",
+    "diff": "diff_corr_snr_db",
+    "plaquette": "plaquette_corr_snr_db",
+})
+
+
+def _dc_corr_from_sums(
+    parts: Sequence[sqnr_stats.DcWindowSums],
+    *,
+    b_gate: float,
+    z_cor: float,
+    eps_sq: float,
+) -> _DcCorrResult:
+  """`_dc_tile_corr` of one tile from the window sums of a device kernel.
+
+  Args:
+    parts: The window sums of each transform, from
+      `sqnr_stats.dc_window_corr_partials`.
+    b_gate: The noise floor b that `_dc_spatial` adds to the gate variance of
+      each element.
+    z_cor: Normal score of the per-window false-alarm rate.
+    eps_sq: finfo(reference dtype).eps ** 2.
+
+  Returns:
+    The reductions of the tile.
+  """
+  min_ac = None
+  worst: dict[str, tuple[float, float]] = {}
+  for p in parts:
+    name = _DC_CORR_NAMES[p.kind]
+    cnt = p.cnt[:, None]
+    p_db, p_fl = _dc_window_gate(
+        name,
+        cnt=p.cnt,
+        syy=p.syy,
+        scc=p.scc,
+        syc=p.syc,
+        see=p.see,
+        g=2.0 * p.sey + p.see,
+        q=p.q + p.terms * b_gate * cnt,
+        res=_DC_RESOLVE_EPS_FACTOR * eps_sq * p.y2,
+        z=z_cor,
+        rss=p.srr,
+    )
+    if np.all(np.isnan(p_db)):
+      continue
+    min_ac = _min_or_none(min_ac, float(np.nanmin(p_db)))
+    _dc_keep_worst_gap(worst, name, p_db, p_fl)
+  return _DcCorrResult(min_ac, worst)
+
+
+def _dc_corr_device_pass(
+    ctx: _LeafContext,
+    fmts: Sequence[_DcFormat],
+    b_gate: float,
+    z_cor: float,
+) -> _DcCorrResult | None:
+  """The AC-correlation check of `_dc_spatial` with the window sums on a device.
+
+  The device path runs only for a leaf of device arrays with at least
+  _DC_DEVICE_MIN_TILES row tiles of one layout and the float32 kernel dtype,
+  on a backend whose `ArrayOps` have the methods that the kernel needs. A tile
+  of a layout with fewer tiles, and a tile whose values are outside the range
+  of the kernel, are computed on the host.
+
+  Args:
+    ctx: The leaf context.
+    fmts: The output of `_dc_formats`.
+    b_gate: The noise floor of the correlation gate, per element.
+    z_cor: Normal score of the per-window false-alarm rate.
+
+  Returns:
+    The reductions of the leaf, or None when the leaf takes the host path.
+  """
+  runner = ctx.runner
+  if (
+      runner is None
+      or len(ctx.row_tiles) < _DC_DEVICE_MIN_TILES
+      or not runner.supports(*sqnr_stats.DC_WINDOW_CORR_OPS)
+      or any(runner.kernel_dtype(r, c) != "float32" for r, c in ctx.pairs)
+  ):
+    return None
+  # The kernel compiles once per tile layout. A layout with few tiles, such
+  # as the last tile of a shard, is computed on the host.
+  counts = collections.Counter(
+      sqnr_stats.dc_tile_layout(runner.tile_shape(ctx.pairs[s_i][0], sl))
+      for s_i, sl in ctx.row_tiles
+  )
+  layouts = {
+      layout
+      for layout, count in counts.items()
+      if count >= _DC_DEVICE_MIN_TILES and math.prod(layout) > 0
+  }
+  if not layouts:
+    return None
+
+  def start(s_i: int, sl: tuple[slice, ...]) -> Any:
+    ref, cand = ctx.pairs[s_i]
+    if sqnr_stats.dc_tile_layout(runner.tile_shape(ref, sl)) not in layouts:
+      return None
+    return runner.start_dc_window_corr(
+        "float32", ref, cand, sl, ctx.shift, fmts, _DC_CORR_WINDOW
+    )
+
+  def host(s_i: int, sl: tuple[slice, ...]) -> _DcCorrResult:
+    y, c, vu, m, h = _dc_tile(ctx, s_i, sl, fmts)
+    if y.size == 0:
+      return _DcCorrResult()
+    v_gate = np.where(m[..., None], vu + b_gate, 0.0)
+    return _dc_tile_corr(y, c, v_gate, m, h, z_cor, ctx.eps_sq)
+
+  corr = _DcCorrResult()
+  results = sqnr_stats.run_tiles(runner, ctx.row_tiles, start, host)
+  for (s_i, sl), res in zip(ctx.row_tiles, results, strict=True):
+    if res is None:
+      # A value outside the range of the kernel.
+      res = host(s_i, sl)
+    elif not isinstance(res, _DcCorrResult):
+      res = _dc_corr_from_sums(
+          res, b_gate=b_gate, z_cor=z_cor, eps_sq=ctx.eps_sq
+      )
+    corr = _dc_merge_corr(corr, res)
+  return corr
+
+
 def _dc_keep_worst_gap(
     worst: dict[str, tuple[float, float]],
     name: str,
@@ -5588,6 +5777,9 @@ def _dc_spatial(
   }
   blocks, spikes, corr = _DcBlockResult(), _DcSpikeResult(), _DcCorrResult()
   cols: dict[tuple[int, int], _DcColumnSums] = {}
+  corr_on_device = _dc_corr_device_pass(ctx, fmts, b_gate, z_cor)
+  if corr_on_device is not None:
+    corr = corr_on_device
   for s_i, sl in ctx.row_tiles:
     y, c, vu, m, h = _dc_tile(ctx, s_i, sl, fmts)
     if y.size == 0:
@@ -5640,6 +5832,8 @@ def _dc_spatial(
     if uses_fallback:
       tile_spikes = dataclasses.replace(tile_spikes, top=())
     spikes = _dc_merge_spikes(spikes, tile_spikes)
+    if corr_on_device is not None:
+      continue
     # The correlation pass holds the window arrays of each transform. Free
     # the arrays of the other checks first, so that the peak memory per tile
     # does not grow.

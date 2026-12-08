@@ -6,6 +6,7 @@ from collections.abc import Callable, Sequence
 import importlib
 import importlib.util
 import inspect
+import math
 import sys
 import types
 from typing import Any, cast
@@ -804,6 +805,274 @@ class DeviceRunnerTest(absltest.TestCase):
     )
     self.assertEqual(got, [0, 10])
     start.assert_not_called()
+
+
+def _host_window_corr(
+    ref: np.ndarray,
+    cand: np.ndarray,
+    sl: tuple[slice, ...] = (),
+    precision: sqnr.PrecisionSpec | None = None,
+) -> tuple[Any, int, list[Any], Any]:
+  """Returns (runner inputs, shift, fmts, host result) of `_dc_tile_corr`.
+
+  Args:
+    ref: The reference shard.
+    cand: The candidate shard.
+    sl: The tile slices.
+    precision: The precision spec of the leaf.
+  """
+  r = sqnr.as_real(ref)
+  amax = float(np.max(np.abs(r[np.isfinite(r)]), initial=0.0))
+  shift = int(np.frexp(max(amax, 1e-300))[1])
+  ctx = sqnr._LeafContext(  # pylint: disable=protected-access
+      pairs=[(ref, cand)],
+      read=sqnr.default_read,
+      disjoint_tiles=(),
+      overlap_tiles=(),
+      row_tiles=(),
+      input_views=(),
+      cand_dtype=cand.dtype,
+      is_complex=np.iscomplexobj(ref),
+      eps_sq=_EPS_SQ,
+      full_n=ref.size,
+      shift=shift,
+      sig=1.0,
+      err=0.0,
+      n_finite=ref.size,
+      max_abs_err=0.0,
+      sqnr_db=0.0,
+      threshold_db=0.0,
+      precision=precision or sqnr.PrecisionSpec(),
+  )
+  fmts = sqnr._dc_formats(ctx)  # pylint: disable=protected-access
+  y, c, vu, m, h = sqnr._dc_tile(ctx, 0, sl, fmts)  # pylint: disable=protected-access
+  v_gate = np.where(m[..., None], vu + _B_GATE, 0.0)
+  want = sqnr._dc_tile_corr(y, c, v_gate, m, h, _Z_COR, _EPS_SQ)  # pylint: disable=protected-access
+  return (ref, cand, sl), shift, fmts, want
+
+
+_EPS_SQ = float(np.finfo(np.float32).eps) ** 2
+_B_GATE = 1e-9
+_Z_COR = 5.0
+
+
+# The float32 window sums give the correlation SNR of the float64 host path to
+# this many dB. Near 150 dB (a gain error with float32 rounding), the float32
+# residual sum limits it.
+_CORR_DB_TOL = 0.01
+
+
+class DcWindowCorrTest(parameterized.TestCase):
+
+  def setUp(self):
+    super().setUp()
+    self.enter_context(mock.patch.dict(sqnr_stats._COMPILED, clear=True))  # pylint: disable=protected-access
+    self.runner = sqnr_stats.DeviceRunner(_NumpyDevice(kernel_dtype="float32"))
+
+  def assert_same_corr(self, got: Any, want: Any) -> None:
+    if want.min_ac_db is None or math.isinf(want.min_ac_db):
+      self.assertEqual(got.min_ac_db, want.min_ac_db)
+    else:
+      self.assertAlmostEqual(got.min_ac_db, want.min_ac_db, delta=_CORR_DB_TOL)
+    self.assertEqual(got.worst.keys(), want.worst.keys())
+    for name, w in want.worst.items():
+      np.testing.assert_allclose(got.worst[name], w, atol=_CORR_DB_TOL)
+
+  def _device(self, args: Any, shift: int, fmts: Any) -> Any:
+    ref, cand, sl = args
+    return self.runner.finish([
+        self.runner.start_dc_window_corr(
+            "float32", ref, cand, sl, shift, fmts, sqnr._DC_CORR_WINDOW  # pylint: disable=protected-access
+        )
+    ])[0]
+
+  def test_tile_layout(self):
+    self.assertEqual(sqnr_stats.dc_tile_layout(()), (1, 1, 1))
+    self.assertEqual(sqnr_stats.dc_tile_layout((7,)), (1, 7, 1))
+    self.assertEqual(sqnr_stats.dc_tile_layout((4, 3, 5)), (12, 5, 3))
+
+  def test_window_transforms(self):
+    self.assertEqual(sqnr_stats.dc_window_transforms(1, 1), [("centered", 1)])
+    self.assertEqual(
+        sqnr_stats.dc_window_transforms(1, 5), [("centered", 1), ("diff", 2)]
+    )
+    self.assertEqual(
+        sqnr_stats.dc_window_transforms(3, 5),
+        [
+            ("centered", 1),
+            ("diff", 2),
+            ("centered", 1),
+            ("diff", 2),
+            ("plaquette", 4),
+        ],
+    )
+
+  @parameterized.named_parameters(
+      ("noise", (16, 2500), np.float32, 1e-3, ()),
+      ("exact", (16, 2500), np.float32, 0.0, ()),
+      ("3d_slice", (4, 8, 700), np.float32, 1e-3, (slice(1, 3),)),
+      ("1d", (5000,), np.float32, 1e-3, ()),
+      ("complex", (8, 1500), np.complex64, 1e-5, ()),
+  )
+  def test_sums_give_the_host_result(
+      self,
+      shape: tuple[int, ...],
+      dtype: Any,
+      eps: float,
+      sl: tuple[slice, ...],
+  ):
+    rng = np.random.default_rng(7)
+    ref = rng.standard_normal(shape)
+    if np.dtype(dtype).kind == "c":
+      ref = ref + 1j * rng.standard_normal(shape)
+    ref = ref.astype(dtype)
+    cand = (ref + eps * rng.standard_normal(shape)).astype(dtype)
+    args, shift, fmts, want = _host_window_corr(ref, cand, sl)
+    parts = self._device(args, shift, fmts)
+    self.assertIsNotNone(parts)
+    got = sqnr._dc_corr_from_sums(  # pylint: disable=protected-access
+        parts, b_gate=_B_GATE, z_cor=_Z_COR, eps_sq=_EPS_SQ
+    )
+    self.assert_same_corr(got, want)
+
+  def test_flat_candidate_gives_the_host_gaps(self):
+    ref = np.random.default_rng(8).standard_normal((16, 2500))
+    ref = ref.astype(np.float32)
+    cand = np.full_like(ref, ref.mean())
+    args, shift, fmts, want = _host_window_corr(ref, cand)
+    self.assertNotEmpty(want.worst)
+    got = sqnr._dc_corr_from_sums(  # pylint: disable=protected-access
+        self._device(args, shift, fmts),
+        b_gate=_B_GATE,
+        z_cor=_Z_COR,
+        eps_sq=_EPS_SQ,
+    )
+    self.assert_same_corr(got, want)
+
+  def test_block_scaled_format(self):
+    ref = np.random.default_rng(9).standard_normal((16, 2048))
+    ref = ref.astype(np.float32)
+    cand = (ref * np.float32(1 + 1e-2)).astype(np.float32)
+    args, shift, fmts, want = _host_window_corr(
+        ref, cand, precision=sqnr.PrecisionSpec(output_dtype="mxfp8_e4m3")
+    )
+    self.assertTrue(any(f[3] for f in fmts))
+    got = sqnr._dc_corr_from_sums(  # pylint: disable=protected-access
+        self._device(args, shift, fmts),
+        b_gate=_B_GATE,
+        z_cor=_Z_COR,
+        eps_sq=_EPS_SQ,
+    )
+    self.assert_same_corr(got, want)
+
+  def test_wide_range_tile_goes_to_the_host(self):
+    ref = np.random.default_rng(10).standard_normal((16, 2500))
+    ref = ref.astype(np.float32)
+    ref[0, 0] = 1e30
+    args, shift, fmts, _ = _host_window_corr(ref, ref + np.float32(1e-3))
+    self.assertIsNone(self._device(args, shift, fmts))
+
+  def test_supports(self):
+    self.assertTrue(self.runner.supports(*sqnr_stats.DC_WINDOW_CORR_OPS))
+    # A backend whose ops lack swapaxes.
+    backend = types.SimpleNamespace(
+        OPS=types.SimpleNamespace(concatenate=np.concatenate)
+    )
+    runner = sqnr_stats.DeviceRunner(cast(Any, backend))
+    self.assertFalse(runner.supports(*sqnr_stats.DC_WINDOW_CORR_OPS))
+
+  def test_same_layout_compiles_once(self):
+    ref = np.random.default_rng(11).standard_normal((4, 8, 700))
+    ref = ref.astype(np.float32)
+    args, shift, fmts, _ = _host_window_corr(ref, ref + np.float32(1e-3))
+    self._device(args, shift, fmts)
+    keys = set(sqnr_stats._COMPILED)  # pylint: disable=protected-access
+    self._device(args, shift, fmts)
+    self.assertEqual(set(sqnr_stats._COMPILED), keys)  # pylint: disable=protected-access
+    self._device((ref, ref, (slice(0, 2),)), shift, fmts)
+    self.assertLen(sqnr_stats._COMPILED, len(keys) + 1)  # pylint: disable=protected-access
+
+
+class DcDeviceAuditTest(absltest.TestCase):
+  """The derived checks give the host report with the window sums on a device."""
+
+  def setUp(self):
+    super().setUp()
+    self.enter_context(mock.patch.dict(sqnr_stats._COMPILED, clear=True))  # pylint: disable=protected-access
+    # The runner sends a pass to its device only for arrays of the backend.
+    self.enter_context(
+        mock.patch.object(
+            sqnr_stats,
+            "array_backend",
+            autospec=True,
+            side_effect=_fake_array_backend,
+        )
+    )
+    rng = np.random.default_rng(12)
+    # Three row tiles.
+    ref = rng.standard_normal((1024, 384)).astype(np.float32)
+    cand = (ref + 1e-3 * rng.standard_normal(ref.shape)).astype(np.float32)
+    self.ref, self.cand = ref.view(_OnDevice), cand.view(_OnDevice)
+
+  def _audit(self, min_tiles: int) -> tuple[dict[str, Any], int]:
+    real = sqnr_stats.DeviceRunner.start_dc_window_corr
+    with (
+        mock.patch.object(
+            sqnr,
+            "_device_backend",
+            autospec=True,
+            return_value=_NumpyDevice(kernel_dtype="float32"),
+        ),
+        mock.patch.object(sqnr, "_DC_DEVICE_MIN_TILES", min_tiles),
+        mock.patch.object(
+            sqnr_stats.DeviceRunner,
+            "start_dc_window_corr",
+            autospec=True,
+            side_effect=real,
+        ) as spy,
+    ):
+      report = sqnr.audit_leaf([(self.ref, self.cand)])
+    return report.to_dict(), spy.call_count
+
+  def test_device_window_sums_give_the_host_report(self):
+    want, host_calls = self._audit(min_tiles=1 << 30)
+    got, device_calls = self._audit(min_tiles=1)
+    self.assertEqual(host_calls, 0)
+    self.assertEqual(device_calls, 3)
+    self.assertIsNotNone(want["min_ac_snr_db"])
+    self.assertAlmostEqual(
+        got.pop("min_ac_snr_db"), want.pop("min_ac_snr_db"), places=3
+    )
+    self.assertEqual(got, want)
+
+  def test_layout_with_few_tiles_takes_the_host_path(self):
+    # The row tiles have 341, 341 and 342 rows, so two layouts. With a
+    # minimum of 2 tiles, only the two tiles of the first layout go to the
+    # device, and the kernel compiles once.
+    want, _ = self._audit(min_tiles=1 << 30)
+    got, device_calls = self._audit(min_tiles=2)
+    self.assertEqual(device_calls, 2)
+    compiled = [
+        key
+        for key in sqnr_stats._COMPILED  # pylint: disable=protected-access
+        if key[1] is sqnr_stats.dc_window_corr_kernel
+    ]
+    self.assertLen(compiled, 1)
+    self.assertAlmostEqual(
+        got.pop("min_ac_snr_db"), want.pop("min_ac_snr_db"), places=3
+    )
+    self.assertEqual(got, want)
+    _, device_calls = self._audit(min_tiles=3)
+    self.assertEqual(device_calls, 0)
+
+  def test_backend_without_the_ops_takes_the_host_path(self):
+    want, _ = self._audit(min_tiles=1 << 30)
+    with mock.patch.object(
+        sqnr_stats.DeviceRunner, "supports", autospec=True, return_value=False
+    ):
+      got, device_calls = self._audit(min_tiles=1)
+    self.assertEqual(device_calls, 0)
+    self.assertEqual(got, want)
 
 
 if __name__ == "__main__":

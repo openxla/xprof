@@ -360,6 +360,7 @@ py_test(
 py_test(
     name = "sqnr_stats_jax_test",
     srcs = ["sqnr_stats_jax_test.py"],
+    shard_count = 4,
     # type_checking = True,
     deps = [
         "//plugin/xprof/xparity:sqnr",

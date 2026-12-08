@@ -511,6 +511,12 @@ class TorchOps:
   def stack(self, xs: Sequence[Any], axis: int) -> Any:
     return torch.stack(list(xs), dim=axis)
 
+  def concatenate(self, xs: Sequence[Any], axis: int) -> Any:
+    return torch.cat(list(xs), dim=axis)
+
+  def swapaxes(self, x: Any, axis1: int, axis2: int) -> Any:
+    return torch.swapaxes(x, axis1, axis2)
+
   def abs_bits(self, x: Any) -> Any:
     size = x.element_size()
     int_dtype, _ = _BIT_VIEW_INTS[size]

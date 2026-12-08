@@ -228,6 +228,62 @@ class ParityTest(parameterized.TestCase):
     view = _rng(1).standard_normal(ref.shape).astype(np.float32)
     self._check(ref, cand, views=(view, ref + np.float32(1e-4)))
 
+  @parameterized.parameters("float32", "bfloat16")
+  def test_many_tiles_with_device_window_sums(self, dtype: str):
+    # Two row tiles.
+    ref, cand = _noisy((512, 384), np.dtype(dtype), seed=3)
+    with mock.patch.object(sqnr, "_DC_DEVICE_MIN_TILES", 1):
+      self._check(ref, cand)
+      self._check(ref, np.full_like(ref, ref.mean()))
+
+  @parameterized.parameters(0, 1, 2, 3)
+  def test_exact_gain_error_gives_the_host_ac_snr(self, seed: int):
+    # Two values 1 +- 6 ulp, and an error of 2 ulp with the same sign: the
+    # error is exactly 1/3 of the AC, so the host residual is 0 and the
+    # report has no AC SNR. The float32 window sums must not make a value
+    # from the rounding of the mean correction.
+    signs = _rng(seed).choice(np.array([-1.0, 1.0], np.float32), (128, 128))
+    ulp = np.float32(2.0**-23)
+    ref = (np.float32(1.0) + 6 * ulp * signs).astype(np.float32)
+    cand = (ref + 2 * ulp * signs).astype(np.float32)
+    self.assertIsNone(sqnr.audit_leaf([(ref, cand)]).min_ac_snr_db)
+    with mock.patch.object(sqnr, "_DC_DEVICE_MIN_TILES", 1):
+      self._check(ref, cand)
+
+  @parameterized.named_parameters(
+      ("dc", "dc"), ("per_row", "per_row"), ("moderate", "moderate")
+  )
+  def test_large_offset_candidate_gives_the_host_report(self, kind: str):
+    # A float32 reference and a candidate with an offset: the float32 c - y
+    # of the kernel rounds at the scale of the offset and drops the AC error,
+    # so such a tile must take the host path. "moderate" is an O(1) reference
+    # with an offset of 3, where the lost remainder is small next to syy but
+    # holds all of the error.
+    rng = _rng(5)
+    if kind == "moderate":
+      signs = rng.choice(np.array([-1.0, 1.0]), (512, 384))
+      ref = 0.95 * signs + 0.04 * rng.uniform(-1.0, 1.0, (512, 384))
+      ref = ref.astype(np.float32)
+      off = np.full((512, 1), 3.0, np.float32)
+    else:
+      ref = (1e-4 * rng.standard_normal((512, 384))).astype(np.float32)
+      off = np.full((512, 1), 1.5, np.float32)
+      if kind == "per_row":
+        off[1::2] = -1.5
+    cand = (off + ref).astype(np.float32)
+    want = sqnr.audit_leaf([(ref, cand)])
+    with mock.patch.object(sqnr, "_DC_DEVICE_MIN_TILES", 1):
+      got = sqnr.audit_leaf([(_device(ref), _device(cand))])
+    # This test covers the window correlation. The leaf-level centered SNR
+    # comes from another pass and is not compared here.
+    self.assertEqual(got.passed, want.passed)
+    self.assertEqual(got.failed_reasons, want.failed_reasons)
+    self.assertIsNotNone(want.min_ac_snr_db)
+    self.assertIsNotNone(got.min_ac_snr_db)
+    np.testing.assert_allclose(
+        got.min_ac_snr_db, want.min_ac_snr_db, rtol=_RTOL, atol=_RTOL
+    )
+
   def test_host_values_read_like_numpy(self):
     ((box, local),) = sqnr_stats_jax.unique_shards([1.0, 2.0])
     self.assertEqual(box, ((0, 2),))
@@ -478,8 +534,11 @@ class ShardTest(parameterized.TestCase):
 
     # Clears the compile cache, so every kernel compiles through the spy.
     with mock.patch.dict(sqnr_stats._COMPILED, clear=True):  # pylint: disable=protected-access
-      with mock.patch.object(
-          sqnr_stats_jax, "compile", autospec=True, side_effect=spy
+      with (
+          mock.patch.object(
+              sqnr_stats_jax, "compile", autospec=True, side_effect=spy
+          ),
+          mock.patch.object(sqnr, "_DC_DEVICE_MIN_TILES", 1),
       ):
         sqnr.audit_leaf([(ref, cand)])
     self.assertNotEmpty(texts)

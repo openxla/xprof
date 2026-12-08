@@ -18,19 +18,47 @@
   margin: 0;
 }
 
-.snippet-section {
-  margin: 16px 0;
+.status {
+  align-items: center;
+  color: common.$content-secondary-color;
+  display: flex;
+  gap: 4px;
+  margin: 8px 0 0;
 }
 
-.snippet-header {
-  align-items: center;
-  display: flex;
-  justify-content: space-between;
-  margin-bottom: 8px;
+.status-icon {
+  color: #1e8e3e;
+  font-size: 18px;
+  height: 18px;
+  width: 18px;
+}
+
+.snippet-section {
+  margin: 16px 0;
 
   h3 {
-    margin: 0;
+    margin: 0 0 8px;
   }
+}
+
+.step-text {
+  line-height: 1.5;
+  margin: 0 0 8px;
+
+  code {
+    background-color: var(--mat-sys-surface-container);
+    border-radius: 4px;
+    // The page text color ignores the dark theme, so pair the background with
+    // the theme's text color.
+    color: var(--mat-sys-on-surface);
+    font-family: common.$code-font-family;
+    font-size: 12px;
+    padding: 1px 4px;
+  }
+}
+
+.code-container {
+  position: relative;
 }
 
 .code-block {
@@ -42,8 +70,42 @@
   line-height: 1.5;
   margin: 0;
   overflow-x: auto;
-  padding: 12px 16px;
+  // Keeps the code clear of the copy button in the top right corner.
+  padding: 12px 48px 12px 16px;
   white-space: pre;
+}
+
+// Sizes the copy button to fit in the code block. The explicit padding
+// overrides the app's global icon button padding, which would push the icon
+// off center.
+.copy-button {
+  align-items: center;
+  color: var(--mat-sys-on-surface-variant);
+  display: inline-flex;
+  height: 32px;
+  justify-content: center;
+  padding: 0;
+  position: absolute;
+  right: 6px;
+  top: 6px;
+  width: 32px;
+
+  mat-icon {
+    font-size: 18px;
+    height: 18px;
+    width: 18px;
+  }
+}
+
+// Sets the links that are about the whole page apart from the last step.
+.docs-footer {
+  color: common.$content-secondary-color;
+  margin-top: 24px;
+
+  p {
+    line-height: 1.5;
+    margin: 16px 0 0;
+  }
 }
 
 .empty-state {

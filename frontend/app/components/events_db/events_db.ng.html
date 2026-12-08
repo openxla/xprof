@@ -3,20 +3,55 @@
     <div class="events-db-content" data-test-id="events-db-ready">
       <header class="section-header">
         <h2>Events DB</h2>
-        <p class="subtitle">
-          Trace events have been exported to Apache Parquet
-          @if (totalHosts > 0) {
-            <span>({{totalHosts}} {{totalHosts === 1 ? 'host' : 'hosts'}})</span>
-          }.
-        </p>
+        <p class="subtitle">Query and analyze this profile's trace events with SQL.</p>
+        @if (totalHosts > 0) {
+          <p class="status" data-test-id="events-db-status">
+            <mat-icon class="status-icon">check_circle</mat-icon>
+            {{totalHosts}}/{{totalHosts}} {{totalHosts === 1 ? 'host' : 'hosts'}} exported to Apache
+            Parquet
+          </p>
+        }
       </header>
 
       <section class="snippet-section">
-        <div class="snippet-header">
-          <h3>Generated Parquet files</h3>
+        <h3>1. Run the example queries</h3>
+        <p class="step-text">
+          Paste this command into a terminal (bash or zsh) on the machine that runs XProf. It needs
+          the DuckDB Python package, which comes with XProf: run it in the Python environment where
+          you installed XProf, or install DuckDB with <code>pip install duckdb</code>.
+        </p>
+        <div class="code-container">
+          <pre class="code-block"><code data-test-id="duckdb-command">{{duckDbCommand}}</code></pre>
           @if (canCopy) {
             <button
               mat-icon-button
+              class="copy-button"
+              type="button"
+              (click)="copyText(duckDbCommand, 'command')"
+              matTooltip="Copy command"
+              aria-label="Copy command"
+              data-test-id="copy-command-button">
+              <mat-icon>{{copiedKey === 'command' ? 'check' : 'content_copy'}}</mat-icon>
+            </button>
+          }
+        </div>
+      </section>
+
+      <section class="snippet-section">
+        <h3>2. Write your own queries</h3>
+        <p class="step-text">
+          Edit the SQL between <code>&lt;&lt;'SQL'</code> and the final <code>SQL</code> line, then
+          run the command again. The first query lists all columns. The last two filter on device
+          <code>TPU:0</code> and its <code>XLA Ops</code> line: change both to values that the second
+          query lists, such as <code>gpu:0</code> and <code>device</code> on GPUs. Other DuckDB clients
+          can read the Parquet files at this path:
+        </p>
+        <div class="code-container">
+          <pre class="code-block"><code data-test-id="parquet-path">{{sessionPath}}</code></pre>
+          @if (canCopy) {
+            <button
+              mat-icon-button
+              class="copy-button"
               type="button"
               (click)="copyText(sessionPath, 'path')"
               matTooltip="Copy Parquet path"
@@ -26,8 +61,21 @@
             </button>
           }
         </div>
-        <pre class="code-block"><code data-test-id="parquet-path">{{sessionPath}}</code></pre>
       </section>
+
+      <footer class="docs-footer">
+        <mat-divider></mat-divider>
+        <p>
+          See the DuckDB documentation on
+          <a href="https://duckdb.org/docs/stable/data/parquet/overview" rel="noopener" target="_blank"
+            >reading Parquet files</a
+          >
+          and on its
+          <a href="https://duckdb.org/docs/stable/clients/python/overview" rel="noopener" target="_blank"
+            >Python API</a
+          >.
+        </p>
+      </footer>
     </div>
   }
 

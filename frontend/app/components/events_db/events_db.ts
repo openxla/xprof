@@ -6,6 +6,7 @@ import {
   OnDestroy,
 } from '@angular/core';
 import {MatButtonModule} from '@angular/material/button';
+import {MatDividerModule} from '@angular/material/divider';
 import {MatIconModule} from '@angular/material/icon';
 import {MatTooltipModule} from '@angular/material/tooltip';
 import {ActivatedRoute} from '@angular/router';
@@ -38,6 +39,17 @@ export interface EventsDbResponse {
 
 const COPY_FEEDBACK_MS = 1500;
 
+// Runs the SQL statements that it reads from stdin with the DuckDB Python
+// package, which XProf depends on, and prints each result. The page passes it
+// to `python3 -c` in single quotes, so it must not contain any.
+const RUN_SQL_PYTHON_SCRIPT = [
+  'import duckdb, sys',
+  'for statement in duckdb.extract_statements(sys.stdin.read()):',
+  '    result = duckdb.sql(statement.query)',
+  '    if result is not None:',
+  '        result.show(max_rows=100, max_width=200)',
+].join('\n');
+
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
@@ -58,7 +70,13 @@ export function parseEventsDbResponse(
     return undefined;
   }
   const sessionPath = candidate['session_path'];
-  if (typeof sessionPath !== 'string' || !sessionPath) {
+  // The page puts the path in a shell heredoc, where a line break could end the
+  // heredoc early and run the rest of the pasted command.
+  if (
+    typeof sessionPath !== 'string' ||
+    !sessionPath ||
+    /[\r\n]/.test(sessionPath)
+  ) {
     return undefined;
   }
   const totalHosts =
@@ -69,14 +87,80 @@ export function parseEventsDbResponse(
   return {sessionPath, totalHosts};
 }
 
-/** Component displaying where the Events DB Parquet files of a run are. */
+function escapeSqlLiteral(value: string): string {
+  return value.replace(/'/g, "''");
+}
+
+/** Returns example DuckDB queries over the Parquet files at `parquetGlob`. */
+function buildDuckDbSqlExamples(parquetGlob: string): string {
+  const source = escapeSqlLiteral(parquetGlob);
+  return [
+    '-- Inspect the Events DB Parquet schema:',
+    `DESCRIBE SELECT * FROM read_parquet('${source}', union_by_name=true);`,
+    '',
+    '-- List the hosts (one file each), devices, and timeline lines. Events of',
+    '-- different devices or lines can overlap, so aggregate one at a time:',
+    'SELECT',
+    '  filename,',
+    '  device,',
+    '  category,',
+    '  COUNT(*) AS num_events,',
+    '  SUM(self_time_ns) / 1e6 AS self_time_ms',
+    `FROM read_parquet('${source}', union_by_name=true, filename=true)`,
+    'GROUP BY filename, device, category',
+    'ORDER BY filename, device, category;',
+    '',
+    '-- Top 10 framework ops by self time on one device and timeline line',
+    '-- (pick both from the list above):',
+    'SELECT',
+    '  filename,',
+    '  tf_op_name,',
+    '  SUM(self_time_ns) / 1e6 AS self_time_ms,',
+    '  SUM(end_ns - start_ns) / 1e6 AS inclusive_time_ms,',
+    '  COUNT(*) AS invocations',
+    `FROM read_parquet('${source}', union_by_name=true, filename=true)`,
+    "WHERE device = 'TPU:0' AND category = 'XLA Ops' AND tf_op_name != ''",
+    'GROUP BY filename, tf_op_name',
+    'ORDER BY self_time_ms DESC',
+    'LIMIT 10;',
+    '',
+    '-- Duration and event count of each step on one device and timeline line:',
+    'SELECT',
+    '  filename,',
+    '  step,',
+    '  (MAX(end_ns) - MIN(start_ns)) / 1e6 AS step_duration_ms,',
+    '  COUNT(*) AS num_events',
+    `FROM read_parquet('${source}', union_by_name=true, filename=true)`,
+    "WHERE device = 'TPU:0' AND category = 'XLA Ops' AND step != ''",
+    'GROUP BY filename, step',
+    'ORDER BY filename, MIN(start_ns);',
+  ].join('\n');
+}
+
+/** Returns a bash command that runs the example queries, read from a heredoc. */
+function buildDuckDbCommand(parquetGlob: string): string {
+  return [
+    "python3 -c '",
+    RUN_SQL_PYTHON_SCRIPT,
+    "' <<'SQL'",
+    buildDuckDbSqlExamples(parquetGlob),
+    'SQL',
+  ].join('\n');
+}
+
+/** Component explaining how to query the Events DB Parquet files of a run. */
 @Component({
   standalone: true,
   changeDetection: ChangeDetectionStrategy.OnPush,
   selector: 'events-db',
   templateUrl: './events_db.ng.html',
   styleUrls: ['./events_db.scss'],
-  imports: [MatButtonModule, MatIconModule, MatTooltipModule],
+  imports: [
+    MatButtonModule,
+    MatDividerModule,
+    MatIconModule,
+    MatTooltipModule,
+  ],
 })
 export class EventsDb implements OnDestroy {
   private readonly tool = 'events_db';
@@ -91,6 +175,7 @@ export class EventsDb implements OnDestroy {
   private copyFeedbackTimer?: ReturnType<typeof setTimeout>;
 
   protected sessionPath = '';
+  protected duckDbCommand = '';
   protected totalHosts = 0;
   protected hasError = false;
   /** The Clipboard API is only available in secure contexts. */
@@ -126,6 +211,9 @@ export class EventsDb implements OnDestroy {
         setLoadingState(false, this.store);
         const parsed = parseEventsDbResponse(data);
         this.sessionPath = parsed?.sessionPath ?? '';
+        this.duckDbCommand = parsed
+          ? buildDuckDbCommand(parsed.sessionPath)
+          : '';
         this.totalHosts = parsed?.totalHosts ?? 0;
         this.hasError = !parsed;
         this.cdr.markForCheck();

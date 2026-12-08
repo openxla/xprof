@@ -39,6 +39,9 @@ sh_binary(
         "@org_xprof//plugin/xprof/integration_tests/tpu/tensorflow:tpu_tf2_keras_xla",
         "@org_xprof//plugin/xprof/protobuf:protos_all",
         "@org_xprof//plugin/xprof/xparity:xparity_cli_lib",
+        # `sqnr` loads it at run time for PyTorch tensors. It has no PyTorch
+        # dependency here.
+        "@org_xprof//plugin/xprof/xparity:sqnr_stats_torch",
         "@org_xprof//plugin/trace_viewer:trace_viewer_index.html",
         "@org_xprof//plugin/trace_viewer:trace_viewer_index.js",
         "@org_xprof//xprof/convert/events_db/python:pywrap_events_db_c_api_py",

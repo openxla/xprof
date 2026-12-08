@@ -36,6 +36,16 @@ py_library(
     deps = [":sqnr_stats"],
 )
 
+# Optional PyTorch backend of the SQNR tile stats. `sqnr` loads it only for
+# PyTorch inputs, so `:sqnr` does not depend on it. The open source build has
+# no PyTorch dependency, and the open source wheel ships this module.
+py_library(
+    name = "sqnr_stats_torch",
+    srcs = ["sqnr_stats_torch.py"],
+    # type_checking = True,
+    deps = [":sqnr_stats"],
+)
+
 py_library(
     name = "sqnr",
     srcs = ["sqnr.py"],

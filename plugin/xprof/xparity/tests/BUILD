@@ -262,6 +262,7 @@ py_library(
         "//plugin/xprof/xparity:sqnr",
         "//plugin/xprof/xparity:sqnr_stats",
         "//plugin/xprof/xparity:sqnr_stats_jax",
+        "//plugin/xprof/xparity:sqnr_stats_torch",
         "@absl_py//absl/flags",
         "@pypi//absl_py",
     ],

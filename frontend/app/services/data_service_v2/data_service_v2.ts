@@ -98,32 +98,8 @@ export class DataServiceV2 implements DataServiceV2Interface {
     return this.httpClient.get<T>(url, options).pipe(
       catchError((error: HttpErrorResponse) => {
         console.log(error);
-        let errorMessage = '';
-        if (error.status === 0) {
-          errorMessage = 'Request failed : Unable to get the profile data';
-        } else {
-          const urlObj = new URL(error.url || '');
-          const errorString =
-            typeof error.error === 'object'
-              ? String(error.error?.error?.message)
-              : String(error.error);
-
-          errorMessage =
-            'There was an error in the requested URL ' +
-            urlObj.pathname +
-            urlObj.search +
-            '.<br><br>' +
-            '<b>message:</b> ' +
-            error.message +
-            '<br>' +
-            '<b>status:</b> ' +
-            String(error.status) +
-            '<br>' +
-            '<b>error:</b> ' +
-            errorString;
-        }
-
         if (notifyError) {
+          const errorMessage = utils.formatHttpErrorMessage(error, url);
           this.store.dispatch(setErrorMessageStateAction({errorMessage}));
         }
         return of(null);
@@ -293,9 +269,11 @@ export class DataServiceV2 implements DataServiceV2Interface {
     ) {
       params = params.set('refresh_suggestion', 'true');
     }
-    return this.get<SmartSuggestionReport>(this.pathPrefix + DATA_API, {
-      'params': params,
-    });
+    return this.get<SmartSuggestionReport>(
+      this.pathPrefix + DATA_API,
+      {'params': params},
+      /* notifyError= */ false,
+    );
   }
 
   getModuleList(

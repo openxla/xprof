@@ -1219,6 +1219,194 @@ export function formatFetchException(error: unknown): string {
     : escapeHtml(String(error));
 }
 
+const MAX_HTTP_ERROR_DETAIL_LENGTH = 500;
+const HTML_DOCUMENT_REGEX = /^\s*<(?:!doctype\b|html\b|head\b|body\b)/i;
+
+/** Minimal structural shape of an HTTP error response. */
+export interface HttpErrorLike {
+  readonly status?: number;
+  readonly statusText?: string;
+  readonly message?: string;
+  readonly url?: string | null;
+  readonly error?: unknown;
+  readonly headers?: {get(name: string): string | null} | null;
+}
+
+/**
+ * Formats an HTTP error response into HTML-escaped banner markup shared by
+ * data services.
+ */
+export function formatHttpErrorMessage(
+  error: HttpErrorLike,
+  requestUrl = '',
+): string {
+  if (error.status === 0) {
+    return 'Request failed: Unable to get the profile data (network error).';
+  }
+  const displayUrl = resolveErrorUrlDisplay(error.url, requestUrl);
+  const urlSuffix = displayUrl ? ` ${escapeHtml(displayUrl)}` : '';
+  const message = escapeHtml(error.message ?? '');
+  const status = escapeHtml(error.status != null ? String(error.status) : '');
+  const statusText = escapeHtml(error.statusText ?? '');
+  const detail = escapeHtml(extractHttpErrorDetail(error));
+  return (
+    `There was an error in the requested URL${urlSuffix}.<br><br>` +
+    `<b>message:</b> ${message}<br>` +
+    `<b>status:</b> ${status}<br>` +
+    `<b>statusText:</b> ${statusText}<br>` +
+    `<b>error:</b> ${detail}`
+  );
+}
+
+function truncateErrorDetail(detail: string): string {
+  if (detail.length <= MAX_HTTP_ERROR_DETAIL_LENGTH) {
+    return detail;
+  }
+  return `${detail.slice(0, MAX_HTTP_ERROR_DETAIL_LENGTH)}...`;
+}
+
+function fallbackHttpErrorDetail(error: HttpErrorLike): string {
+  const statusText = error.statusText?.trim();
+  if (statusText && statusText.toUpperCase() !== 'OK') {
+    return statusText;
+  }
+  if (error.status != null && error.status !== 0) {
+    return `HTTP ${error.status}`;
+  }
+  return error.message?.trim() || 'Unknown error';
+}
+
+function hasBinaryControlChars(text: string): boolean {
+  for (let i = 0; i < text.length; i++) {
+    const code = text.charCodeAt(i);
+    if (
+      (code < 0x20 && code !== 0x09 && code !== 0x0a && code !== 0x0d) ||
+      code === 0x7f
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function extractTextFromStringError(raw: string, fallback: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed || HTML_DOCUMENT_REGEX.test(trimmed)) {
+    return fallback;
+  }
+  if (trimmed.startsWith('{')) {
+    try {
+      const parsed: unknown = JSON.parse(trimmed);
+      if (parsed != null && typeof parsed === 'object') {
+        return (
+          extractTextFromObjectError(parsed as Record<string, unknown>) ??
+          fallback
+        );
+      }
+    } catch {
+      // Not JSON; use text directly.
+    }
+  }
+  return truncateErrorDetail(trimmed);
+}
+
+function extractTextFromObjectError(
+  body: Record<string, unknown>,
+): string | null {
+  const nestedError = body['error'];
+  if (nestedError != null && typeof nestedError === 'object') {
+    const nestedMessage = (nestedError as Record<string, unknown>)['message'];
+    if (typeof nestedMessage === 'string' && nestedMessage.trim()) {
+      return truncateErrorDetail(nestedMessage.trim());
+    }
+  }
+  if (typeof nestedError === 'string' && nestedError.trim()) {
+    return truncateErrorDetail(nestedError.trim());
+  }
+  const message = body['message'];
+  if (typeof message === 'string' && message.trim()) {
+    return truncateErrorDetail(message.trim());
+  }
+  try {
+    const serialized = JSON.stringify(body);
+    if (serialized && serialized !== '{}') {
+      return truncateErrorDetail(serialized);
+    }
+  } catch {
+    // Ignore serialization errors (e.g. circular references).
+  }
+  return null;
+}
+
+function extractHttpErrorDetail(error: HttpErrorLike): string {
+  const fallback = fallbackHttpErrorDetail(error);
+  const contentType = error.headers?.get('content-type') ?? '';
+  if (contentType.toLowerCase().includes('text/html')) {
+    return fallback;
+  }
+
+  const body = error.error;
+  if (body == null) {
+    return fallback;
+  }
+  if (typeof body === 'string') {
+    return extractTextFromStringError(body, fallback);
+  }
+  if (body instanceof ArrayBuffer || ArrayBuffer.isView(body)) {
+    if (typeof TextDecoder !== 'undefined') {
+      try {
+        const decoded = new TextDecoder('utf-8', {fatal: true}).decode(body);
+        if (!hasBinaryControlChars(decoded)) {
+          return extractTextFromStringError(decoded, fallback);
+        }
+      } catch {
+        // Fall back to binary summary.
+      }
+    }
+    return body.byteLength > 0
+      ? `Binary error response (${body.byteLength} bytes)`
+      : fallback;
+  }
+  if (typeof Blob !== 'undefined' && body instanceof Blob) {
+    return body.size > 0
+      ? `Binary error response (${body.size} bytes)`
+      : fallback;
+  }
+  if (body instanceof Error) {
+    return body.message.trim()
+      ? truncateErrorDetail(body.message.trim())
+      : fallback;
+  }
+  if (typeof ProgressEvent !== 'undefined' && body instanceof ProgressEvent) {
+    return fallback;
+  }
+  if (typeof body === 'object') {
+    const extracted = extractTextFromObjectError(
+      body as Record<string, unknown>,
+    );
+    return extracted ?? fallback;
+  }
+  return truncateErrorDetail(String(body));
+}
+
+function resolveErrorUrlDisplay(
+  errorUrl: string | null | undefined,
+  requestUrl: string,
+): string {
+  const rawUrl = errorUrl || requestUrl;
+  if (!rawUrl) {
+    return '';
+  }
+  try {
+    const origin = typeof window !== 'undefined' ? window.location?.origin : '';
+    const base = origin && origin !== 'null' ? origin : 'http://localhost';
+    const parsed = new URL(rawUrl, base);
+    return parsed.pathname + parsed.search;
+  } catch {
+    return rawUrl;
+  }
+}
+
 /**
  * Creates a session ID resolver that skips repeated route params.
  *

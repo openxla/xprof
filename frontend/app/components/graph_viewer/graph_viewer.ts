@@ -45,17 +45,30 @@ import {
 } from 'org_xprof/frontend/app/store/actions';
 import {getTagsState} from 'org_xprof/frontend/app/store/selectors';
 import {Node} from 'org_xprof/frontend/app/common/interfaces/op_profile.jsonpb_decls';
-import {combineLatest, firstValueFrom, ReplaySubject} from 'rxjs';
+import {
+  combineLatest,
+  firstValueFrom,
+  merge,
+  ReplaySubject,
+  Subject,
+  Subscription,
+} from 'rxjs';
 import {defaultIfEmpty, takeUntil} from 'rxjs/operators';
 import {locationReplace} from 'safevalues/dom';
 
 const GRAPH_HTML_THRESHOLD = 1000000; // bytes
 const CENTER_NODE_GROUP_KEY = 'centerNode';
+const MAX_TRY_RENDER_RETRIES = 25;
+const MAX_GRAPH_HTML_LOAD_RETRIES = 120;
 
 interface DefaultGraphOption {
   moduleName: string;
   opName: string;
   tooltip: string;
+}
+
+function createDefaultGraphTypes(): GraphTypeObject[] {
+  return [{label: 'Hlo Graph', value: GRAPH_TYPE_DEFAULT}];
 }
 
 /** A graph viewer component. */
@@ -74,6 +87,20 @@ export class GraphViewer implements OnDestroy {
   );
   /** Handles on-destroy Subject, used to unsubscribe. */
   private readonly destroyed = new ReplaySubject<void>(1);
+  private readonly routeChanged$ = new Subject<void>();
+  private readonly graphTypeChanged$ = new Subject<void>();
+  private readonly routeOrDestroy$ = merge(this.routeChanged$, this.destroyed);
+  private readonly graphTypeOrDestroy$ = merge(
+    this.graphTypeChanged$,
+    this.routeChanged$,
+    this.destroyed,
+  );
+  private isDestroyed = false;
+  private routeLoadToken = 0;
+  private graphTypeLoadToken = 0;
+  private defaultGraphOptionsSubscription?: Subscription;
+  private tryRenderTimerId?: ReturnType<typeof setTimeout>;
+  private checkHtmlLoadedTimerId?: ReturnType<typeof setTimeout>;
 
   @ViewChild('iframe', {static: false})
   graphRef!: ElementRef<HTMLIFrameElement>;
@@ -96,9 +123,7 @@ export class GraphViewer implements OnDestroy {
   url = '';
   diagnostics: Diagnostics = {...DIAGNOSTICS_DEFAULT};
   graphvizUri = '';
-  graphTypes: GraphTypeObject[] = [
-    {label: 'Hlo Graph', value: GRAPH_TYPE_DEFAULT},
-  ];
+  graphTypes: GraphTypeObject[] = createDefaultGraphTypes();
   loadingGraph = false;
   loadingModuleList = false;
   loadingOpProfile = false;
@@ -149,18 +174,37 @@ export class GraphViewer implements OnDestroy {
       .subscribe((tags: string[]) => {
         this.tags = tags ?? [];
       });
+    const resolveSessionId = utils.createSessionIdResolver();
     combineLatest([this.route.params, this.route.queryParams])
       .pipe(takeUntil(this.destroyed))
       .subscribe(async ([params, queryParams]) => {
-        this.sessionId = params['sessionId'] || this.sessionId;
+        const routeToken = ++this.routeLoadToken;
+        const graphTypeToken = ++this.graphTypeLoadToken;
+        this.routeChanged$.next();
+        const prevSessionId = this.sessionId;
+        this.sessionId = resolveSessionId(params, queryParams, this.sessionId);
         this.resetPage();
-        this.parseQueryParams(queryParams);
+        this.parseQueryParams(queryParams, prevSessionId);
+        if (prevSessionId && this.sessionId !== prevSessionId) {
+          this.resetSessionScopedState();
+        }
         // Don't load graph if session id / run is not populated yet.
         // TODO(xprof) apply the same early return logic for other tools, or
         // verify why an empty run string is send through the observable.
-        if (!this.sessionId) return;
-        this.loadDefaultGraphOptionsFromOpProfile();
-        await this.initData();
+        if (!this.sessionId) {
+          this.loadingModuleList = false;
+          this.loadingOpProfile = false;
+          this.throbber.setActive(false);
+          return;
+        }
+        this.loadDefaultGraphOptionsFromOpProfile(graphTypeToken);
+        await this.initData(routeToken, graphTypeToken);
+        if (
+          this.isStaleRouteLoad(routeToken) ||
+          this.isStaleGraphTypeLoad(graphTypeToken)
+        ) {
+          return;
+        }
         // Any graph viewer url query param change should trigger a potential
         // reload
         this.onPlot();
@@ -183,9 +227,18 @@ export class GraphViewer implements OnDestroy {
   }
 
   // process query params from in component navigation event
-  parseQueryParams(params: Params) {
-    this.sessionId = params['run'] || this.sessionId;
-    this.host = params['host'] || this.host;
+  parseQueryParams(params: Params, prevSessionId = this.sessionId) {
+    this.sessionId = utils.getSessionIdFromParams(
+      undefined,
+      params,
+      this.sessionId,
+    );
+    this.host = utils.resolveHostFromParams(
+      params,
+      prevSessionId,
+      this.sessionId,
+      this.host,
+    );
     this.showMeGraph = params['show_me_graph'] === 'true';
     // Plot the graph if node_name (op name) is provided in URL.
     this.opName = params['node_name'] || params['opName'] || '';
@@ -197,15 +250,41 @@ export class GraphViewer implements OnDestroy {
     this.mergeFusion = params['merge_fusion'] === 'true';
     this.graphType =
       params['graph_type'] || params['graphType'] || GRAPH_TYPE_DEFAULT;
-    this.symbolId = params['symbol_id'] || this.symbolId || '';
-    this.symbolType = params['symbol_type'] || this.symbolType || '';
+    this.symbolId = params['symbol_id'] || '';
+    this.symbolType = params['symbol_type'] || '';
     this.opProfileLimit = params['op_profile_limit'] || 300;
   }
 
-  async initData() {
-    const graphTypesPromise = this.loadGraphTypes();
-    const moduleListPromise = this.loadModuleList();
-    const hloOpProfileDataPromise = this.loadHloOpProfileData();
+  private isStaleRouteLoad(loadToken: number): boolean {
+    return loadToken !== this.routeLoadToken;
+  }
+
+  private isStaleGraphTypeLoad(loadToken: number): boolean {
+    return loadToken !== this.graphTypeLoadToken;
+  }
+
+  private resetSessionScopedState() {
+    this.graphTypes = createDefaultGraphTypes();
+    this.moduleList = [];
+    this.opProfile = null;
+    this.rootNode = undefined;
+    this.defaultGraphOptions = [];
+    this.updateSourceInfo(null);
+    this.data.update(undefined);
+    this.loadingOpProfile = false;
+    this.store.dispatch(setOpProfileRootNodeAction({rootNode: null}));
+    this.store.dispatch(
+      setActiveOpProfileNodeAction({activeOpProfileNode: null}),
+    );
+  }
+
+  async initData(
+    routeToken = this.routeLoadToken,
+    graphTypeToken = this.graphTypeLoadToken,
+  ) {
+    const graphTypesPromise = this.loadGraphTypes(routeToken);
+    const moduleListPromise = this.loadModuleList(graphTypeToken);
+    const hloOpProfileDataPromise = this.loadHloOpProfileData(routeToken);
     return Promise.all([
       graphTypesPromise,
       moduleListPromise,
@@ -213,27 +292,35 @@ export class GraphViewer implements OnDestroy {
     ]);
   }
 
-  async loadGraphTypes() {
-    const types = await firstValueFrom(
-      this.dataService
-        .getGraphTypes(this.sessionId)
-        .pipe(takeUntil(this.destroyed), defaultIfEmpty(null)),
-    );
-    if (types) {
-      this.graphTypes = types;
+  async loadGraphTypes(loadToken = this.routeLoadToken) {
+    try {
+      const types = await firstValueFrom(
+        this.dataService
+          .getGraphTypes(this.sessionId)
+          .pipe(takeUntil(this.routeOrDestroy$), defaultIfEmpty(null)),
+      );
+      if (this.isStaleRouteLoad(loadToken)) return;
+      if (types && types.length > 0) {
+        this.graphTypes = types;
+      }
+    } catch (error) {
+      if (this.isStaleRouteLoad(loadToken)) return;
+      console.error('Error loading graph types:', error);
     }
   }
 
-  async loadModuleList() {
+  async loadModuleList(loadToken = this.graphTypeLoadToken) {
     // Graph Viewer initial loading complete: module list loaded
+    this.throbber.setActive(false);
     this.throbber.start();
     this.loadingModuleList = true;
     try {
       const moduleList = await firstValueFrom(
         this.dataService
           .getModuleList(this.sessionId, this.graphType)
-          .pipe(takeUntil(this.destroyed), defaultIfEmpty(null)),
+          .pipe(takeUntil(this.graphTypeOrDestroy$), defaultIfEmpty(null)),
       );
+      if (this.isStaleGraphTypeLoad(loadToken)) return;
       this.throbber.stop();
       if (moduleList) {
         const modules = moduleList.split(',');
@@ -258,7 +345,8 @@ export class GraphViewer implements OnDestroy {
       }
       this.loadingModuleList = false;
     } catch (error) {
-      this.throbber.stop();
+      if (this.isStaleGraphTypeLoad(loadToken)) return;
+      this.throbber.setActive(false);
       this.loadingModuleList = false;
       // Handle error appropriately
       console.error('Error loading module list:', error);
@@ -302,7 +390,9 @@ export class GraphViewer implements OnDestroy {
   onClickDefaultGraphOption(option: DefaultGraphOption) {
     const {moduleName, opName} = option;
     this.selectedModule = moduleName;
+    this.programId = utils.extractProgramIdFromHloModuleName(moduleName);
     this.opName = opName;
+    this.clearSymbolSelection();
     this.onSearchGraph();
   }
 
@@ -347,7 +437,10 @@ export class GraphViewer implements OnDestroy {
 
   // Data service call to get light op profile data for default graph painting.
   // TODO(xprof) Support default options for other graph types.
-  loadDefaultGraphOptionsFromOpProfile() {
+  loadDefaultGraphOptionsFromOpProfile(loadToken = this.graphTypeLoadToken) {
+    this.defaultGraphOptionsSubscription?.unsubscribe();
+    this.defaultGraphOptionsSubscription = undefined;
+    this.loadingOpProfileLight = false;
     // No need to fetch for options if required params for graph loading is
     // already specified.
     if (this.selectedModule !== '' && this.opName !== '') {
@@ -358,23 +451,31 @@ export class GraphViewer implements OnDestroy {
       const params = new Map<string, string>();
       params.set('op_profile_limit', '1');
       params.set('use_xplane', '1');
-      this.dataService
+      this.defaultGraphOptionsSubscription = this.dataService
         .getOpProfileData(this.sessionId, this.host, params)
-        .pipe(takeUntil(this.destroyed))
-        .subscribe((data) => {
-          if (data) {
-            this.defaultGraphOptions = this.getDefaultGraphOptions(
-              data as OpProfileProto | null,
-            );
-          }
-          this.loadingOpProfileLight = false;
+        .pipe(takeUntil(this.graphTypeOrDestroy$))
+        .subscribe({
+          next: (data) => {
+            if (this.isStaleGraphTypeLoad(loadToken)) return;
+            if (data) {
+              this.defaultGraphOptions = this.getDefaultGraphOptions(
+                data as OpProfileProto | null,
+              );
+            }
+            this.loadingOpProfileLight = false;
+          },
+          error: (error) => {
+            if (this.isStaleGraphTypeLoad(loadToken)) return;
+            this.loadingOpProfileLight = false;
+            console.error('Error loading default graph options:', error);
+          },
         });
     } else {
       this.defaultGraphOptions = [];
     }
   }
 
-  async loadHloOpProfileData() {
+  async loadHloOpProfileData(loadToken = this.routeLoadToken) {
     this.loadingOpProfile = true;
     const params = new Map<string, string>();
     params.set('op_profile_limit', this.opProfileLimit.toString());
@@ -384,8 +485,9 @@ export class GraphViewer implements OnDestroy {
       const data = await firstValueFrom(
         this.dataService
           .getOpProfileData(this.sessionId, this.host, params)
-          .pipe(takeUntil(this.destroyed), defaultIfEmpty(null)),
+          .pipe(takeUntil(this.routeOrDestroy$), defaultIfEmpty(null)),
       );
+      if (this.isStaleRouteLoad(loadToken)) return;
       if (data) {
         this.opProfile = data as OpProfileProto | null;
         if (this.opProfile) {
@@ -408,6 +510,7 @@ export class GraphViewer implements OnDestroy {
       this.loadingOpProfile = false;
       this.injectRuntimeData();
     } catch (error) {
+      if (this.isStaleRouteLoad(loadToken)) return;
       this.loadingOpProfile = false;
       console.error('Error loading HLO op profile data:', error);
     }
@@ -680,8 +783,9 @@ export class GraphViewer implements OnDestroy {
     const opName = this.getGraphvizNodeOpName(element);
     const node = this.getOpNodeInGraphviz(opName);
     if (!node) return;
-    const svgEls = element.getElementsByTagName('text') || [];
-    svgEls[0].textContent = `${svgEls[0].textContent} ${this.getOpAvgTime(node)}`;
+    const svgEls = element.getElementsByTagName('text');
+    if (!svgEls[0]) return;
+    svgEls[0].textContent = `${svgEls[0].textContent}${this.getOpAvgTime(node)}`;
   }
 
   // Add avgTime info to the cluster svg
@@ -689,8 +793,9 @@ export class GraphViewer implements OnDestroy {
     const opName = this.getGraphvizClusterOpName(element);
     const node = this.getOpNodeInGraphviz(opName);
     if (!node) return;
-    const svgEls = element.getElementsByTagName('text') || [];
-    svgEls[1].textContent = `${svgEls[1].textContent} ${this.getOpAvgTime(node)}`;
+    const svgEls = element.getElementsByTagName('text');
+    if (!svgEls[1]) return;
+    svgEls[1].textContent = `${svgEls[1].textContent}${this.getOpAvgTime(node)}`;
   }
 
   // Add runtime data (eg. AvgTime) to the graph node to help with perf
@@ -733,30 +838,39 @@ export class GraphViewer implements OnDestroy {
   }
 
   onGraphTypeSelectionChange(graphType: string) {
+    const graphTypeToken = ++this.graphTypeLoadToken;
+    this.graphTypeChanged$.next();
     this.graphType = graphType;
     this.zone.run(() => {
       this.moduleList = [];
       this.selectedModule = '';
       this.opName = '';
       this.programId = '';
+      this.clearSymbolSelection();
       this.resetPage();
     });
     // TODO(xprof) Cache the module list for the selected graph type.
-    this.loadModuleList();
+    this.loadModuleList(graphTypeToken);
     // TODO(yinzz) Cache the default graph options for the selected graph type.
-    this.loadDefaultGraphOptionsFromOpProfile();
+    this.loadDefaultGraphOptionsFromOpProfile(graphTypeToken);
   }
 
   // Event handler for module selection change in graph config form,
   // so we can handle the hlo text loading correctly.
   onModuleSelectionChange(moduleName: string) {
     this.selectedModule = moduleName;
-    const regex = /\((.*?)\)/;
-    const programIdMatch = this.selectedModule.match(regex);
-    this.programId = programIdMatch ? programIdMatch[1] : '';
+    this.programId = utils.extractProgramIdFromHloModuleName(
+      this.selectedModule,
+    );
     this.opName = '';
+    this.clearSymbolSelection();
     this.resetPage();
     this.loadDefaultGraphOptionsFromOpProfile();
+  }
+
+  private clearSymbolSelection() {
+    this.symbolId = '';
+    this.symbolType = '';
   }
 
   get moduleListOptions() {
@@ -850,7 +964,7 @@ export class GraphViewer implements OnDestroy {
     const sessionPath = searchParams.get('session_path');
     const runPath = searchParams.get('run_path');
     const run = this.sessionId || searchParams.get('run');
-    const host = searchParams.get('host');
+    const host = this.host;
     if (sessionPath) {
       queryParams.session_path = sessionPath;
     }
@@ -867,25 +981,53 @@ export class GraphViewer implements OnDestroy {
     return queryParams;
   }
 
-  tryRenderGraphvizHtml(searchParams: Map<string, string>) {
-    const iframe = document.getElementById('graph-html') as HTMLIFrameElement;
-    setTimeout(() => {
-      if (!iframe) {
-        this.tryRenderGraphvizHtml(searchParams);
+  private clearTimer(timerId?: ReturnType<typeof setTimeout>): undefined {
+    if (timerId !== undefined) {
+      clearTimeout(timerId);
+    }
+    return undefined;
+  }
+
+  private getGraphIframe(): HTMLIFrameElement | null {
+    return (
+      this.graphRef?.nativeElement ??
+      (document.getElementById('graph-html') as HTMLIFrameElement | null)
+    );
+  }
+
+  tryRenderGraphvizHtml(
+    searchParams: Map<string, string>,
+    retriesLeft = MAX_TRY_RENDER_RETRIES,
+  ) {
+    if (this.isDestroyed) return;
+    this.tryRenderTimerId = this.clearTimer(this.tryRenderTimerId);
+    const iframe = this.getGraphIframe();
+    if (!iframe) {
+      if (retriesLeft <= 0) {
+        this.loadingGraph = false;
+        this.onCompleteLoad({
+          errors: ['Timed out waiting for graph container to initialize.'],
+        });
+        return;
       }
-    }, 200);
+      this.tryRenderTimerId = setTimeout(() => {
+        this.tryRenderTimerId = undefined;
+        this.tryRenderGraphvizHtml(searchParams, retriesLeft - 1);
+      }, 200);
+      return;
+    }
     this.graphvizUri =
       this.dataService.getGraphVizUri(this.sessionId, searchParams) ||
       'about:blank';
-    if (iframe?.contentWindow?.location) {
-      locationReplace(iframe.contentWindow?.location, this.graphvizUri!);
+    if (iframe.contentWindow?.location) {
+      locationReplace(iframe.contentWindow.location, this.graphvizUri);
     }
 
     this.onCheckGraphHtmlLoaded();
   }
 
   getGraphIframeDocument() {
-    return this.graphRef?.nativeElement?.contentDocument;
+    return this.getGraphIframe()?.contentDocument ?? null;
   }
 
   graphIframeLoaded() {
@@ -900,7 +1042,7 @@ export class GraphViewer implements OnDestroy {
   }
 
   // Append diagnostic message after data loaded for each sections
-  onCompleteLoad(diagnostics?: Diagnostics) {
+  onCompleteLoad(diagnostics?: Partial<Diagnostics>) {
     this.diagnostics = {
       info: [...(diagnostics?.info || [])],
       errors: [...(diagnostics?.errors || [])],
@@ -914,41 +1056,85 @@ export class GraphViewer implements OnDestroy {
     doc.firstElementChild?.remove();
   }
 
-  onCheckGraphHtmlLoaded() {
+  private cancelGraphIframeNavigation() {
+    this.graphvizUri = 'about:blank';
+    const iframe = this.getGraphIframe();
+    if (iframe?.contentWindow?.location) {
+      locationReplace(iframe.contentWindow.location, 'about:blank');
+    }
+  }
+
+  onCheckGraphHtmlLoaded(retriesLeft = MAX_GRAPH_HTML_LOAD_RETRIES) {
+    if (this.isDestroyed) return;
+    this.checkHtmlLoadedTimerId = this.clearTimer(this.checkHtmlLoadedTimerId);
     if (!this.graphIframeLoaded()) {
-      setTimeout(() => {
-        this.onCheckGraphHtmlLoaded();
+      if (retriesLeft <= 0) {
+        this.loadingGraph = false;
+        this.cancelGraphIframeNavigation();
+        this.onCompleteLoad({
+          errors: [
+            'Timed out waiting for graph to load. Please retry or lower the graph width.',
+          ],
+        });
+        return;
+      }
+      this.checkHtmlLoadedTimerId = setTimeout(() => {
+        this.checkHtmlLoadedTimerId = undefined;
+        this.onCheckGraphHtmlLoaded(retriesLeft - 1);
       }, 1000);
       return;
-    } else {
-      this.loadingGraph = false;
-      const iframe = this.graphRef?.nativeElement as HTMLIFrameElement;
-      const htmlSize =
-        iframe?.contentDocument?.documentElement?.innerHTML?.length || 0;
-      if (htmlSize > GRAPH_HTML_THRESHOLD) {
-        this.onCompleteLoad({
-          warnings: [
-            "Your graph is large. If you can't see the graph, please lower the width and retry.",
-          ],
-        } as Diagnostics);
-      }
-      this.installEventListeners();
-      this.injectRuntimeData();
     }
+    this.loadingGraph = false;
+    const iframe = this.getGraphIframe();
+    const htmlSize =
+      iframe?.contentDocument?.documentElement?.innerHTML?.length || 0;
+    if (htmlSize > GRAPH_HTML_THRESHOLD) {
+      this.onCompleteLoad({
+        warnings: [
+          "Your graph is large. If you can't see the graph, please lower the width and retry.",
+        ],
+      });
+    }
+    this.installEventListeners();
+    this.injectRuntimeData();
+  }
+
+  private clearPollingTimers() {
+    this.tryRenderTimerId = this.clearTimer(this.tryRenderTimerId);
+    this.checkHtmlLoadedTimerId = this.clearTimer(this.checkHtmlLoadedTimerId);
   }
 
   // Resetting url, iframe, diagnostic messages per graph search
   resetPage() {
+    const hasActiveGraphNavigation =
+      this.loadingGraph ||
+      (Boolean(this.graphvizUri) && this.graphvizUri !== 'about:blank');
+    this.clearPollingTimers();
+    this.loadingGraph = false;
+    if (hasActiveGraphNavigation) {
+      this.cancelGraphIframeNavigation();
+    }
     // Clear iframe html so the rule to detect `graphIframeLoaded` can satisfy
     this.clearGraphIframeHtml();
     this.selectedNode = null;
     this.runtimeDataInjected = false;
     this.url = '';
     this.diagnostics = {...DIAGNOSTICS_DEFAULT};
+    this.defaultGraphOptionsSubscription?.unsubscribe();
+    this.defaultGraphOptionsSubscription = undefined;
+    this.loadingOpProfileLight = false;
   }
 
   ngOnDestroy() {
+    this.isDestroyed = true;
+    ++this.routeLoadToken;
+    ++this.graphTypeLoadToken;
+    this.clearPollingTimers();
     // Unsubscribes all pending subscriptions.
+    this.graphTypeChanged$.next();
+    this.graphTypeChanged$.complete();
+    this.routeChanged$.next();
+    this.routeChanged$.complete();
     this.destroyed.next();
     this.destroyed.complete();
   }

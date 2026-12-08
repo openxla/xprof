@@ -14,21 +14,21 @@
     },
     "compiler.graph_and_multihost_scale:02_switch_tool_Graph Viewer": {
       "decision": "INTENTIONAL",
-      "diff_hash": "52d89315047d6f0b",
-      "rationale": "Intentional Angular 18 to Angular 20 LTS and Angular Material 20 upgrade: expected framework DOM class/attribute updates (ng-star-inserted removal, CSS mat-drawer-transition, --mat-progress-spinner-* custom properties), minor MDC typography rendering adjustments (<0.15% pixels), and Graph Viewer switch request deduplication.",
-      "timestamp": "2026-11-20T00:38:39.947670+00:00"
+      "diff_hash": "7e6cbf4ca7376810",
+      "rationale": "Intentional accessibility attributes (role=\"button\", tabindex=\"0\", aria-label, aria-disabled) added to <download-hlo> trigger button in Memory Viewer and Graph Viewer; 0 pixel or network diff.",
+      "timestamp": "2026-12-07T11:50:00+00:00"
     },
     "compiler.graph_and_multihost_scale:03_select_module_jit_train_step": {
       "decision": "INTENTIONAL",
-      "diff_hash": "5f7a46f3616245f9",
-      "rationale": "Intentional Angular 18 to Angular 20 LTS and Angular Material 20 upgrade: expected framework DOM class/attribute updates (ng-star-inserted removal, CSS mat-drawer-transition, --mat-progress-spinner-* custom properties), minor MDC typography rendering adjustments (<0.15% pixels), and Graph Viewer switch request deduplication.",
-      "timestamp": "2026-11-20T00:38:39.947670+00:00"
+      "diff_hash": "843231447a4b09c3",
+      "rationale": "Intentional accessibility attributes (role=\"button\", tabindex=\"0\", aria-label, aria-disabled) added to <download-hlo> trigger button in Memory Viewer and Graph Viewer; 0 pixel or network diff.",
+      "timestamp": "2026-12-07T11:50:00+00:00"
     },
     "compiler.graph_and_multihost_scale:04_plot_graph_node_fusion.": {
       "decision": "INTENTIONAL",
-      "diff_hash": "380f86c05db1c3e9",
-      "rationale": "Intentional Angular 18 to Angular 20 LTS and Angular Material 20 upgrade: expected framework DOM class/attribute updates (ng-star-inserted removal, CSS mat-drawer-transition, --mat-progress-spinner-* custom properties), minor MDC typography rendering adjustments (<0.15% pixels), and Graph Viewer switch request deduplication.",
-      "timestamp": "2026-11-20T00:38:39.947670+00:00"
+      "diff_hash": "f3848cb64b8b8c9e",
+      "rationale": "Intentional accessibility attributes (role=\"button\", tabindex=\"0\", aria-label, aria-disabled) added to <download-hlo> trigger button in Memory Viewer and Graph Viewer; 0 pixel or network diff.",
+      "timestamp": "2026-12-07T11:50:00+00:00"
     },
     "compiler.graph_and_multihost_scale:05_goto_v6e-4-training/overview_page": {
       "decision": "INTENTIONAL",
@@ -164,9 +164,9 @@
     },
     "full_spectrum.multimodal_endurance:02_switch_tool_Memory Viewer": {
       "decision": "INTENTIONAL",
-      "diff_hash": "7748d78461759c58",
-      "rationale": "Intentional Angular 18 to Angular 20 LTS and Angular Material 20 upgrade: expected framework DOM class/attribute updates (ng-star-inserted removal, CSS mat-drawer-transition, --mat-progress-spinner-* custom properties), minor MDC typography rendering adjustments (<0.15% pixels), and Graph Viewer switch request deduplication.",
-      "timestamp": "2026-11-20T00:38:39.947670+00:00"
+      "diff_hash": "4480f8e5e7b930af",
+      "rationale": "Intentional accessibility attributes (role=\"button\", tabindex=\"0\", aria-label, aria-disabled) added to <download-hlo> trigger button in Memory Viewer and Graph Viewer; 0 pixel or network diff.",
+      "timestamp": "2026-12-07T11:50:00+00:00"
     },
     "full_spectrum.multimodal_endurance:03_switch_tool_Trace Viewer": {
       "decision": "INTENTIONAL",
@@ -188,21 +188,21 @@
     },
     "full_spectrum.multimodal_endurance:06_switch_tool_Graph Viewer": {
       "decision": "INTENTIONAL",
-      "diff_hash": "fc77393d387687e5",
-      "rationale": "Intentional Angular 18 to Angular 20 LTS and Angular Material 20 upgrade: expected framework DOM class/attribute updates (ng-star-inserted removal, CSS mat-drawer-transition, --mat-progress-spinner-* custom properties), minor MDC typography rendering adjustments (<0.15% pixels), and Graph Viewer switch request deduplication.",
-      "timestamp": "2026-11-20T00:38:39.947670+00:00"
+      "diff_hash": "a745cb75f21d9247",
+      "rationale": "Intentional accessibility attributes (role=\"button\", tabindex=\"0\", aria-label, aria-disabled) added to <download-hlo> trigger button in Memory Viewer and Graph Viewer; 0 pixel or network diff.",
+      "timestamp": "2026-12-07T11:50:00+00:00"
     },
     "full_spectrum.multimodal_endurance:07_select_module_jit_train_step": {
       "decision": "INTENTIONAL",
-      "diff_hash": "132fed1ec06760a3",
-      "rationale": "Intentional Angular 18 to Angular 20 LTS and Angular Material 20 upgrade: expected framework DOM class/attribute updates (ng-star-inserted removal, CSS mat-drawer-transition, --mat-progress-spinner-* custom properties), minor MDC typography rendering adjustments (<0.15% pixels), and Graph Viewer switch request deduplication.",
-      "timestamp": "2026-11-20T00:38:39.947670+00:00"
+      "diff_hash": "d2ea019c94169b9d",
+      "rationale": "Intentional accessibility attributes (role=\"button\", tabindex=\"0\", aria-label, aria-disabled) added to <download-hlo> trigger button in Memory Viewer and Graph Viewer; 0 pixel or network diff.",
+      "timestamp": "2026-12-07T11:50:00+00:00"
     },
     "full_spectrum.multimodal_endurance:08_plot_graph_node_fusion.": {
       "decision": "INTENTIONAL",
-      "diff_hash": "b374b8fab5f4407e",
-      "rationale": "Intentional Angular 18 to Angular 20 LTS and Angular Material 20 upgrade: expected framework DOM class/attribute updates (ng-star-inserted removal, CSS mat-drawer-transition, --mat-progress-spinner-* custom properties), minor MDC typography rendering adjustments (<0.15% pixels), and Graph Viewer switch request deduplication.",
-      "timestamp": "2026-11-20T00:38:39.947670+00:00"
+      "diff_hash": "6a4cfe1a71989b6f",
+      "rationale": "Intentional accessibility attributes (role=\"button\", tabindex=\"0\", aria-label, aria-disabled) added to <download-hlo> trigger button in Memory Viewer and Graph Viewer; 0 pixel or network diff.",
+      "timestamp": "2026-12-07T11:50:00+00:00"
     },
     "full_spectrum.multimodal_endurance:09_switch_tool_Input Pipeline Analysis": {
       "decision": "INTENTIONAL",
@@ -242,9 +242,9 @@
     },
     "memory.cross_hardware_tpu_to_v6e:04_switch_tool_Memory Viewer": {
       "decision": "INTENTIONAL",
-      "diff_hash": "3004bdd06730686b",
-      "rationale": "Intentional Angular 18 to Angular 20 LTS and Angular Material 20 upgrade: expected framework DOM class/attribute updates (ng-star-inserted removal, CSS mat-drawer-transition, --mat-progress-spinner-* custom properties), minor MDC typography rendering adjustments (<0.15% pixels), and Graph Viewer switch request deduplication.",
-      "timestamp": "2026-11-20T00:38:39.947670+00:00"
+      "diff_hash": "41bb2a17856519f4",
+      "rationale": "Intentional accessibility attributes (role=\"button\", tabindex=\"0\", aria-label, aria-disabled) added to <download-hlo> trigger button in Memory Viewer and Graph Viewer; 0 pixel or network diff.",
+      "timestamp": "2026-12-07T11:50:00+00:00"
     },
     "memory.cross_hardware_tpu_to_v6e:05_goto_v6e-4-training/overview_page": {
       "decision": "INTENTIONAL",

@@ -1,4 +1,12 @@
-import {Component, Input, OnDestroy, ChangeDetectionStrategy} from '@angular/core';
+import {
+  ChangeDetectionStrategy,
+  Component,
+  inject,
+  Input,
+  OnChanges,
+  OnDestroy,
+  SimpleChanges,
+} from '@angular/core';
 import {Store} from '@ngrx/store';
 import {setActiveOpProfileNodeAction} from 'org_xprof/frontend/app/store/actions';
 import {getTagsState} from 'org_xprof/frontend/app/store/selectors';
@@ -8,13 +16,15 @@ import {takeUntil} from 'rxjs/operators';
 
 /** An op table view component. */
 @Component({
-  changeDetection: ChangeDetectionStrategy.Default,standalone: false,
+  changeDetection: ChangeDetectionStrategy.Default,
+  standalone: false,
   selector: 'op-table',
   templateUrl: './op_table.ng.html',
-  styleUrls: ['./op_table.scss']
+  styleUrls: ['./op_table.scss'],
 })
-export class OpTable implements OnDestroy {
+export class OpTable implements OnChanges, OnDestroy {
   private readonly destroyed = new ReplaySubject<void>(1);
+  private readonly store = inject(Store);
 
   /** The root node. */
   @Input() rootNode?: Node;
@@ -37,13 +47,22 @@ export class OpTable implements OnDestroy {
   selectedNode?: Node;
   tags: string[] = [];
 
-  constructor(private readonly store: Store<{}>) {
+  constructor() {
     this.store
-        .select(getTagsState)
-        .pipe(takeUntil(this.destroyed))
-        .subscribe((tags: string[]) => {
-          this.tags = tags ?? [];
-        });
+      .select(getTagsState)
+      .pipe(takeUntil(this.destroyed))
+      .subscribe((tags: string[]) => {
+        this.tags = tags ?? [];
+      });
+  }
+
+  ngOnChanges(changes: SimpleChanges): void {
+    if (changes['rootNode'] || changes['sessionId']) {
+      this.selectedNode = undefined;
+      this.store.dispatch(
+        setActiveOpProfileNodeAction({activeOpProfileNode: null}),
+      );
+    }
   }
 
   updateSelected(node?: Node) {
@@ -52,13 +71,17 @@ export class OpTable implements OnDestroy {
 
   ngOnDestroy() {
     this.store.dispatch(
-        setActiveOpProfileNodeAction({activeOpProfileNode: null}));
+      setActiveOpProfileNodeAction({activeOpProfileNode: null}),
+    );
     this.destroyed.next();
     this.destroyed.complete();
   }
 
-  updateActive(node: Node|null) {
-    this.store.dispatch(setActiveOpProfileNodeAction(
-        {activeOpProfileNode: node || this.selectedNode || null}));
+  updateActive(node: Node | null) {
+    this.store.dispatch(
+      setActiveOpProfileNodeAction({
+        activeOpProfileNode: node || this.selectedNode || null,
+      }),
+    );
   }
 }

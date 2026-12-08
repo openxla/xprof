@@ -327,6 +327,9 @@ export class OpDetails implements OnDestroy {
         this.rootNode,
         this.applyScalingFactor,
       );
+      // Unlike bandwidthUtils below, flopsUtilization is computed from
+      // uncappedFlops rather than a backend-capped field, so the warning
+      // checks the scaled utilization directly.
       if (flopsUtilization === 1) {
         this.showUtilizationWarning = true;
       }
@@ -360,10 +363,18 @@ export class OpDetails implements OnDestroy {
       i++
     ) {
       if (utils.hasBandwidthUtilization(this.node, i)) {
-        const utilization = utils.memoryBandwidthUtilization(this.node, i);
-        if (utilization === 1) {
+        // The 100%-cap warning must check the backend-capped, unscaled value;
+        // the DVFS-scaled utilization used for display and color below can
+        // drift away from (or independently reach) 1.0.
+        const rawUtilization = utils.memoryBandwidthUtilization(this.node, i);
+        if (rawUtilization === 1) {
           this.showUtilizationWarning = true;
         }
+        const utilization = utils.memoryBandwidthUtilization(
+          this.node,
+          i,
+          this.applyScalingFactor,
+        );
         this.bandwidthUtilizations[i] = utils.percent(utilization, '');
         this.bwColors[i] = utils.bwColor(utilization);
       } else {

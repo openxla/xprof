@@ -561,14 +561,19 @@ export function percent(fraction: number, defaultValueIfNull = '-'): string {
 export function timeWasted(
   node: OpProfileNode,
   rootNode: OpProfileNode,
+  applyScalingFactor = false,
 ): number {
   if (!node || !node.metrics) return NaN;
   return (
     (timeFraction(node, rootNode) || 0) *
     (1 -
       Math.max(
-        flopsUtilization(node, rootNode),
-        memoryBandwidthUtilization(node, MemBwType.MEM_BW_TYPE_HBM_RW),
+        flopsUtilization(node, rootNode, applyScalingFactor),
+        memoryBandwidthUtilization(
+          node,
+          MemBwType.MEM_BW_TYPE_HBM_RW,
+          applyScalingFactor,
+        ),
       ))
   );
 }

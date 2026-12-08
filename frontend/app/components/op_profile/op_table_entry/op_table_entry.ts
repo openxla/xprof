@@ -27,6 +27,58 @@ import {type Node} from 'org_xprof/frontend/app/common/interfaces/op_profile.jso
 import {ReplaySubject} from 'rxjs';
 import {takeUntil} from 'rxjs/operators';
 
+interface RankedChild {
+  readonly node: Node;
+  readonly wasted: number;
+}
+
+interface WastedTimeMetrics {
+  readonly values: readonly number[];
+  readonly total: number;
+}
+
+function p90CutoffIndex(
+  values: readonly number[],
+  target: number,
+  maxCount: number,
+): number {
+  const targetCount = Math.min(maxCount, values.length);
+  let tot = 0;
+  for (let i = 0; i < targetCount; i++) {
+    if (tot >= target) {
+      return i;
+    }
+    tot += values[i];
+  }
+  return maxCount;
+}
+
+/**
+ * Returns cleaned non-negative wasted times and their total for Top 90%
+ * slicing, or undefined when any timed child has unmeasured wasted time or
+ * total wasted time is non-positive (signaling fallback to backend rawTime
+ * ordering and rawTime Top 90% slicing).
+ */
+function measurableWastedTimes(
+  ranked: readonly RankedChild[],
+): WastedTimeMetrics | undefined {
+  const values: number[] = [];
+  let total = 0;
+  for (const {node, wasted} of ranked) {
+    if (!Number.isFinite(wasted)) {
+      if ((node?.metrics?.rawTime ?? 0) > 0) {
+        return undefined;
+      }
+      values.push(0);
+    } else {
+      const clamped = wasted > 0 ? wasted : 0;
+      values.push(clamped);
+      total += clamped;
+    }
+  }
+  return total > 0 ? {values, total} : undefined;
+}
+
 /** An op table entry view component. */
 @Component({
   changeDetection: ChangeDetectionStrategy.Default,
@@ -71,12 +123,6 @@ export class OpTableEntry implements OnChanges, OnDestroy, OnInit {
   /** The number of children nodes to be shown. */
   @Input() childrenCount = 10;
 
-  /**
-   * The internal property used to react to changes of applyScalingFactor in the
-   * nested op table entry.
-   */
-  @Input() applyScalingFactorInternal = false;
-
   /** The event when the mouse enter or leave. */
   @Output() readonly hover = new EventEmitter<Node | null>();
 
@@ -110,7 +156,11 @@ export class OpTableEntry implements OnChanges, OnDestroy, OnInit {
       .select(getOpAnalysisState)
       .pipe(takeUntil(this.destroyed))
       .subscribe((opAnalysisState: OpAnalysisState) => {
+        const prev = this.applyScalingFactor;
         this.applyScalingFactor = opAnalysisState.applyScalingFactor;
+        if (this.applyScalingFactor !== prev) {
+          this.updateProperties();
+        }
       });
   }
 
@@ -223,12 +273,17 @@ export class OpTableEntry implements OnChanges, OnDestroy, OnInit {
     this.offset = this.level.toString() + 'em';
     this.provenance = utils.parseFrameworkOpType(this.node?.xla?.provenance);
 
-    const activeWasted = utils.timeWasted(this.node, this.rootNode);
+    const activeWasted = utils.timeWasted(
+      this.node,
+      this.rootNode,
+      this.applyScalingFactor,
+    );
     let baseWasted = NaN;
     if (hasBaseline && diffNode?.baseline) {
       baseWasted = utils.timeWasted(
         diffNode.baseline,
         diffRoot?.baseline || this.rootNode,
+        this.applyScalingFactor,
       );
     }
     this.timeWasted = this.formatMetricDiff(
@@ -278,12 +333,14 @@ export class OpTableEntry implements OnChanges, OnDestroy, OnInit {
     const hbmUtilization = utils.memoryBandwidthUtilization(
       this.node,
       utils.MemBwType.MEM_BW_TYPE_HBM_RW,
+      this.applyScalingFactor,
     );
     let baseHbmUtil = NaN;
     if (hasBaseline && diffNode?.baseline) {
       baseHbmUtil = utils.memoryBandwidthUtilization(
         diffNode.baseline,
         utils.MemBwType.MEM_BW_TYPE_HBM_RW,
+        this.applyScalingFactor,
       );
     }
     this.hbmUtilization = this.formatMetricDiff(
@@ -346,59 +403,70 @@ export class OpTableEntry implements OnChanges, OnDestroy, OnInit {
     return utils.percent(activeVal, defaultValueIfNull);
   }
 
-  private get90ChildrenIndex() {
-    if (
-      !this.showP90 ||
-      !this.node ||
-      !this.rootNode ||
-      !this.node.children ||
-      this.node.children.length === 0 ||
-      !this.node.metrics ||
-      !this.node.metrics.rawTime
-    ) {
+  private get90ChildrenIndex(
+    children: readonly Node[],
+    wastedTimes?: WastedTimeMetrics,
+  ): number {
+    if (!this.showP90 || !this.node || children.length === 0) {
       return this.childrenCount;
     }
 
-    let tot = 0;
-    const targetP90NodeRawTimePs = this.node.metrics.rawTime * 0.9;
-    const targetCount = Math.min(this.childrenCount, this.node.children.length);
-    for (let i = 0; i < targetCount; i++) {
-      if (tot >= targetP90NodeRawTimePs) {
-        return i;
-      }
-      const child = this.node.children[i];
-      if (child && child.metrics && child.metrics.rawTime) {
-        tot += child.metrics.rawTime;
-      }
+    if (wastedTimes) {
+      return p90CutoffIndex(
+        wastedTimes.values,
+        wastedTimes.total * 0.9,
+        this.childrenCount,
+      );
     }
-    return this.childrenCount;
+
+    if (!this.node.metrics?.rawTime) {
+      return this.childrenCount;
+    }
+
+    const childRawTimes = children.map((child) => child?.metrics?.rawTime ?? 0);
+    return p90CutoffIndex(
+      childRawTimes,
+      this.node.metrics.rawTime * 0.9,
+      this.childrenCount,
+    );
   }
 
   private getChildren(): Node[] {
     if (!this.node || !this.node.children || !this.rootNode) {
       return [];
     }
+    const rootNode = this.rootNode;
+    const applyP90 = Boolean(this.level) && this.showP90;
     let children: Node[] = this.node.children.slice();
-    if (this.byWasted && this.rootNode) {
-      children.sort((a, b) => {
-        const timeWastedA = utils.timeWasted(a, this.rootNode!);
-        const timeWastedB = utils.timeWasted(b, this.rootNode!);
-        if (isNaN(timeWastedA)) {
+    let wastedTimes: WastedTimeMetrics | undefined;
+    if (this.byWasted) {
+      const ranked: RankedChild[] = children.map((node) => ({
+        node,
+        wasted: utils.timeWasted(node, rootNode, this.applyScalingFactor),
+      }));
+      ranked.sort((a, b) => {
+        if (isNaN(a.wasted) && isNaN(b.wasted)) {
+          return 0;
+        }
+        if (isNaN(a.wasted)) {
           return 1;
-        } else if (isNaN(timeWastedB)) {
+        } else if (isNaN(b.wasted)) {
           return -1;
         }
-        return (
-          utils.timeWasted(b, this.rootNode!) -
-          utils.timeWasted(a, this.rootNode!)
-        );
+        return b.wasted - a.wasted;
       });
+      if (applyP90) {
+        wastedTimes = measurableWastedTimes(ranked);
+      }
+      if (!applyP90 || wastedTimes) {
+        children = ranked.map((entry) => entry.node);
+      }
     }
-    const k = this.get90ChildrenIndex();
-
-    children = this.level ? children.slice(0, k) : children;
-
-    return children;
+    if (!this.level) {
+      return children;
+    }
+    const k = this.get90ChildrenIndex(children, wastedTimes);
+    return children.slice(0, k);
   }
 
   private getLeftOut(): number {

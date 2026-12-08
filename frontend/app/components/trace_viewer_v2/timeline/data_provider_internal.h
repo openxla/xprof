@@ -85,11 +85,13 @@ struct DataProvider::IncrementalState {
                                   DataProvider& provider);
   void IngestFlowAndCounterEvents(ParsedTraceEvents& parsed_events,
                                   DataProvider& provider);
-  void UpdateCachedTracks(EventBatch& batch,
+  // Returns true if global compaction ran during this batch.
+  bool UpdateCachedTracks(EventBatch& batch,
                           const absl::flat_hash_set<EventId>* absl_nullable
                               pinned_event_ids = nullptr);
   bool ShouldFlushTimeline(const Timeline& timeline,
-                           TimelineFlushMode flush_mode, absl::Time now) const;
+                           TimelineFlushMode flush_mode, absl::Time now,
+                           bool compacted_globally = false) const;
   bool IsDeferredByAnimationOrLargeFlushCooldown(const Timeline& timeline,
                                                  absl::Time now) const;
   void MergeUserExpandedStates(const std::vector<Group>& groups);
@@ -110,7 +112,7 @@ namespace internal {
 
 // Minimum elapsed time between consecutive large progressive flushes.
 inline constexpr absl::Duration kLargeFlushCooldownInterval =
-    absl::Milliseconds(250);
+    absl::Milliseconds(500);
 // Event count threshold above which progressive flushes apply cooldown
 // throttling.
 inline constexpr size_t kLargeFlushEventThreshold = 250000;

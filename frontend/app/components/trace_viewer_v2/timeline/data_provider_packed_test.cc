@@ -2721,13 +2721,13 @@ TEST_F(DataProviderPackedTest,
   }
   std::vector<StagedPackedTrack*> staged_complete = {&track};
 
-  // First flush > 250,000 events activates the 250 ms cooldown.
+  // First flush > 250,000 events activates the 500 ms cooldown.
   ASSERT_TRUE(data_provider_.PublishPackedProgressiveSnapshot(
       header, interned_strings, staged_complete, {}, {}, {}, std::nullopt,
       std::nullopt, timeline_));
 
-  // 100 ms later (< 250 ms): suppressed.
-  fake_now += absl::Milliseconds(100);
+  // 250 ms later (< 500 ms): suppressed.
+  fake_now += absl::Milliseconds(250);
   track.PushStreamedEvent(
       TrackEvent{
           .ts_ps = 250005ULL * 2000ULL, .dur_ps = 1000ULL, .name_index = 1},
@@ -2737,8 +2737,8 @@ TEST_F(DataProviderPackedTest,
       header, interned_strings, staged_complete, {}, {}, {}, std::nullopt,
       std::nullopt, timeline_));
 
-  // 200 ms later (total 300 ms >= 250 ms): flushes cleanly.
-  fake_now += absl::Milliseconds(200);
+  // 300 ms later (total 550 ms >= 500 ms): flushes cleanly.
+  fake_now += absl::Milliseconds(300);
   EXPECT_TRUE(data_provider_.PublishPackedProgressiveSnapshot(
       header, interned_strings, staged_complete, {}, {}, {}, std::nullopt,
       std::nullopt, timeline_));

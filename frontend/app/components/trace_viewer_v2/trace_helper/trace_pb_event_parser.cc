@@ -146,7 +146,6 @@ constexpr uint64_t kMinLocalReplayBinningWindowPs = 100ULL * 1000000000ULL;
 // Bounds raw cached events decoded per step so binned wide replays stay
 // responsive even when many raw events collapse into few output rects.
 constexpr size_t kMaxCachedRawEventsPerStep = 262144;
-constexpr absl::Duration kCachedStepWallClockBudget = absl::Milliseconds(8);
 constexpr uint64_t kDurationPhaseBeginBit = 1ULL << 61;
 constexpr uint64_t kDurationPhaseEndBit = 1ULL << 62;
 constexpr uint64_t kDurationPhaseMask =
@@ -273,6 +272,7 @@ struct IncrementalParserSession {
   // unmarshaled so far, so metadata-only frames never flush an empty timeline.
   size_t track_events_unmarshaled = 0;
   size_t frames_flushed = 0;
+  bool pending_deferred_flush = false;
   bool in_finish_drain = false;
   absl::Duration step_time_budget = absl::Milliseconds(8);
   absl::AnyInvocable<absl::Time() const> step_now_fn;
@@ -322,6 +322,7 @@ struct IncrementalParserSession {
     appended_any_batch = false;
     track_events_unmarshaled = 0;
     frames_flushed = 0;
+    pending_deferred_flush = false;
     in_finish_drain = false;
     zstd_decompressor.ReleaseBuffer();
   }
@@ -1350,6 +1351,15 @@ bool StepIncrementalTraceEvents(size_t max_events_per_step,
   size_t raw_events_scanned = 0;
   bool any_processed = false;
 
+  const absl::Time step_deadline =
+      (session.in_finish_drain || !enforce_time_budget)
+          ? absl::InfiniteFuture()
+          : (session.StepNow() + session.step_time_budget);
+  const auto past_step_deadline = [&] {
+    return step_deadline != absl::InfiniteFuture() &&
+           session.StepNow() >= step_deadline;
+  };
+
   if (session.using_cached_trace_store) {
     if (!session.cached_metadata_and_globals_emitted) {
       session.cached_metadata_and_globals_emitted = true;
@@ -1412,7 +1422,6 @@ bool StepIncrementalTraceEvents(size_t max_events_per_step,
                       !batch.flow_events.empty() ||
                       !batch.counter_events.empty();
     }
-    const absl::Time step_start = absl::Now();
     size_t blocks_checked = 0;
     size_t blocks_decoded = 0;
     while (session.next_cached_block_idx <
@@ -1432,10 +1441,9 @@ bool StepIncrementalTraceEvents(size_t max_events_per_step,
         any_processed = true;
         events_unmarshaled += decoded;
       }
-      if (!session.in_finish_drain &&
-          ((blocks_decoded > 0 && (blocks_decoded & 7) == 0) ||
+      if (((blocks_decoded > 0 && (blocks_decoded & 7) == 0) ||
            (blocks_checked & 1023) == 0) &&
-          (absl::Now() - step_start) >= kCachedStepWallClockBudget) {
+          past_step_deadline()) {
         break;
       }
     }
@@ -1447,8 +1455,7 @@ bool StepIncrementalTraceEvents(size_t max_events_per_step,
                session)) {
       ++session.next_cached_block_idx;
       ++skip_checked;
-      if (!session.in_finish_drain && (skip_checked & 1023) == 0 &&
-          (absl::Now() - step_start) >= kCachedStepWallClockBudget) {
+      if ((skip_checked & 1023) == 0 && past_step_deadline()) {
         break;
       }
     }
@@ -1465,10 +1472,26 @@ bool StepIncrementalTraceEvents(size_t max_events_per_step,
            session.cached_complete_blocks.size();
   }
 
-  const absl::Time step_deadline =
-      (session.in_finish_drain || !enforce_time_budget)
-          ? absl::InfiniteFuture()
-          : (session.StepNow() + session.step_time_budget);
+  if (session.pending_deferred_flush) {
+    session.pending_deferred_flush = false;
+    if (!session.in_finish_drain && data_provider.HasPendingRefetchUpdate()) {
+      ParsedTraceEvents empty_batch;
+      empty_batch.mpmd_pipeline_view = session.mpmd_pipeline_view;
+      empty_batch.full_timespan = session.full_timespan;
+      empty_batch.visible_range_from_url = session.visible_range_from_url;
+      const bool flushed = data_provider.AppendTraceEventsIncremental(
+          std::move(empty_batch), timeline, TimelineFlushMode::kAutoFlush);
+      session.appended_any_batch = true;
+      if (flushed) {
+        ++session.frames_flushed;
+        timeline.RequestRedraw();
+      }
+      return (session.active_response != nullptr &&
+              session.next_pid_idx < session.active_pids.size()) ||
+             !session.pending_compressed_frames.empty();
+    }
+  }
+
   const size_t max_raw_events_per_step =
       session.filter_range_ps.has_value() ? 2097152 : 524288;
   bool made_progress = false;
@@ -1497,6 +1520,12 @@ bool StepIncrementalTraceEvents(size_t max_events_per_step,
         continue;
       }
       any_processed = true;
+      // Yield after a slow decompression/parse once the initial canvas has
+      // painted so unmarshaling and timeline flushes do not stack in the same
+      // step.
+      if (session.frames_flushed > 0 && past_step_deadline()) {
+        break;
+      }
     }
 
     const ProcessId pid = session.active_pids[session.next_pid_idx];
@@ -1525,14 +1554,24 @@ bool StepIncrementalTraceEvents(size_t max_events_per_step,
   if (any_processed &&
       (has_batch_events ||
        (at_frame_boundary && data_provider.HasPendingRefetchUpdate()))) {
+    // Paint the first few progressive frames eagerly before throttling
+    // mid-stream flushes for backlog or over-budget steps.
+    constexpr size_t kEagerFlushFrameCount = 3;
+    // Avoid stacking a full-canvas rebuild onto an already over-budget step
+    // (e.g. after tearing down a large frame) once early progressive frames
+    // have already painted.
+    const bool over_step_budget = past_step_deadline();
     // Metadata-only batches are still appended (deferred) so their process
     // and thread names apply once the first track events flush.
-    const bool flush_timeline =
+    const bool can_midstream_flush =
         !session.in_finish_drain && session.is_initial_load &&
         session.track_events_unmarshaled > 0 &&
         !session.filter_range_ps.has_value() && at_frame_boundary &&
-        (session.frames_flushed < 3 ||
+        (session.frames_flushed < kEagerFlushFrameCount ||
          session.pending_compressed_frames.empty());
+    const bool flush_timeline =
+        can_midstream_flush &&
+        (session.frames_flushed < kEagerFlushFrameCount || !over_step_budget);
     batch.mpmd_pipeline_view = session.mpmd_pipeline_view;
     batch.full_timespan = session.full_timespan;
     session.has_pending_full_timespan_update = false;
@@ -1545,10 +1584,17 @@ bool StepIncrementalTraceEvents(size_t max_events_per_step,
     if (flushed) {
       ++session.frames_flushed;
       timeline.RequestRedraw();
+    } else if (can_midstream_flush && data_provider.HasPendingRefetchUpdate() &&
+               data_provider.WouldFlushTimelineNow(timeline)) {
+      // A mid-stream auto-flush was suppressed solely due to an over-budget
+      // step or global compaction; schedule a dedicated follow-up step so the
+      // flush runs in its own frame instead of starving or stalling on I/O.
+      session.pending_deferred_flush = true;
     }
   }
 
-  const bool has_more = (session.active_response != nullptr &&
+  const bool has_more = session.pending_deferred_flush ||
+                        (session.active_response != nullptr &&
                          session.next_pid_idx < session.active_pids.size()) ||
                         !session.pending_compressed_frames.empty();
   return has_more;

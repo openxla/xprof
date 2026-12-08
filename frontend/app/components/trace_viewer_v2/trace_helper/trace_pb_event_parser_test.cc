@@ -3603,4 +3603,165 @@ TEST(TracePbEventParserIncrementalTest,
     EXPECT_EQ(timeline.visible_range(), TimeRange(30'000.0, 2'000'000.0));
   }
 }
+
+TEST(TracePbEventParserIncrementalTest,
+     YieldsAfterSlowFrameActivationAndDefersOverBudgetLateFlush) {
+  IncrementalCacheCleanup cleanup_guard;
+  absl::Time fake_now = absl::UnixEpoch() + absl::Seconds(10);
+  bool advance_clock = false;
+  SetIncrementalStepTimeBudgetForTest(absl::Milliseconds(8));
+  SetIncrementalStepClockForTest([&]() {
+    const absl::Time current = fake_now;
+    if (advance_clock) {
+      fake_now += absl::Milliseconds(10);
+    }
+    return current;
+  });
+
+  auto make_frame = [](absl::string_view name, uint64_t ts_ps, bool with_meta,
+                       int name_ref) {
+    xprof::TraceDataResponse frame;
+    if (with_meta) {
+      frame.add_interned_strings("");
+      frame.set_full_timespan_start_ps(0ULL);
+      frame.set_full_timespan_end_ps(100'000'000'000ULL);
+      auto* proc = frame.mutable_metadata()->add_processes();
+      proc->set_id(1);
+      proc->set_name("device:TPU:0");
+      auto* th = proc->add_threads();
+      th->set_id(1);
+      th->set_name("XLA Ops");
+    }
+    frame.add_interned_strings(std::string(name));
+    auto* s = frame.add_complete_events();
+    s->mutable_metadata()->set_process_id(1);
+    s->mutable_metadata()->set_thread_id(1);
+    s->add_deltas(ts_ps);
+    s->add_durations(1'000'000ULL);
+    s->add_name_refs(name_ref);
+    s->add_event_metadata();
+    return frame;
+  };
+
+  ColorPalette palette = ColorPalette::Default();
+  Timeline timeline(palette);
+  DataProvider data_provider;
+
+  std::string xchn_payload(tensorflow::profiler::kXChunkMagic);
+  ASSERT_TRUE(AppendCompressedXChunkFrame(
+                  make_frame("op_f1", 1'000'000ULL, true, 1), xchn_payload)
+                  .ok());
+  ASSERT_TRUE(AppendCompressedXChunkFrame(
+                  make_frame("op_f2", 2'000'000ULL, false, 2), xchn_payload)
+                  .ok());
+  ASSERT_TRUE(AppendCompressedXChunkFrame(
+                  make_frame("op_f3", 3'000'000ULL, false, 3), xchn_payload)
+                  .ok());
+  ASSERT_TRUE(AppendCompressedXChunkFrame(
+                  make_frame("op_f4", 4'000'000ULL, false, 4), xchn_payload)
+                  .ok());
+
+  BeginIncrementalTraceEvents(std::nullopt, data_provider, timeline);
+  AppendCompressedTraceEventsIncremental(
+      reinterpret_cast<uintptr_t>(xchn_payload.data()), xchn_payload.size());
+
+  // Flush the first 3 frames normally with no clock stall.
+  ASSERT_TRUE(StepIncrementalTraceEvents(100, data_provider, timeline));
+  ASSERT_TRUE(StepIncrementalTraceEvents(100, data_provider, timeline));
+  ASSERT_TRUE(StepIncrementalTraceEvents(100, data_provider, timeline));
+  ASSERT_EQ(timeline.timeline_data().total_events(), 3u);
+
+  // Now simulate a slow step (> 8 ms) on Frame 4:
+  // Step 1 activates Frame 4 and yields before unmarshaling.
+  advance_clock = true;
+  EXPECT_TRUE(StepIncrementalTraceEvents(100, data_provider, timeline));
+  EXPECT_EQ(timeline.timeline_data().total_events(), 3u);
+
+  // Step 2 unmarshals Frame 4, clears it, sees the step budget exceeded with
+  // frames_flushed >= 3, defers the flush rather than stacking it, and returns
+  // true so a dedicated follow-up step flushes Frame 4 in its own frame.
+  EXPECT_TRUE(StepIncrementalTraceEvents(100, data_provider, timeline));
+  EXPECT_EQ(timeline.timeline_data().total_events(), 3u);
+  EXPECT_TRUE(data_provider.HasPendingRefetchUpdate());
+
+  // Step 3 runs the isolated deferred flush and returns false (no more frames).
+  EXPECT_FALSE(StepIncrementalTraceEvents(100, data_provider, timeline));
+  EXPECT_EQ(timeline.timeline_data().total_events(), 4u);
+  EXPECT_FALSE(data_provider.HasPendingRefetchUpdate());
+
+  // Final finish completes cleanly with all 4 frames flushed.
+  FinishIncrementalTraceEvents(data_provider, timeline);
+  EXPECT_EQ(timeline.timeline_data().total_events(), 4u);
+}
+
+TEST(TracePbEventParserIncrementalTest,
+     CachedReplayHonorsStepClockAndUntimedBypass) {
+  IncrementalCacheCleanup cleanup_guard;
+  absl::Time fake_now = absl::UnixEpoch() + absl::Seconds(10);
+  bool advance_clock = false;
+  SetIncrementalStepTimeBudgetForTest(absl::Milliseconds(8));
+  SetIncrementalStepClockForTest([&]() {
+    const absl::Time current = fake_now;
+    if (advance_clock) {
+      fake_now += absl::Milliseconds(10);
+    }
+    return current;
+  });
+
+  // Build 10 cached blocks (> 8 blocks so the `(blocks_decoded & 7) == 0`
+  // check fires after 8 blocks) across 40,000 events, forcing compaction so
+  // the in-memory cached trace store is populated on FinishIncrementalTrace.
+  xprof::TraceDataResponse frame;
+  frame.set_full_timespan_start_ps(0ULL);
+  frame.set_full_timespan_end_ps(100'000'000'000ULL);
+  frame.add_interned_strings("");
+  frame.add_interned_strings("cached_op");
+  auto* proc = frame.mutable_metadata()->add_processes();
+  proc->set_id(1);
+  proc->set_name("device:TPU:0");
+  auto* th = proc->add_threads();
+  th->set_id(1);
+  th->set_name("XLA Ops");
+  auto* series = frame.add_complete_events();
+  series->mutable_metadata()->set_process_id(1);
+  series->mutable_metadata()->set_thread_id(1);
+  constexpr int kEvents = 40000;
+  for (int i = 0; i < kEvents; ++i) {
+    series->add_deltas(2'000'000ULL);
+    series->add_durations(1'000'000ULL);
+    series->add_name_refs(1);
+    series->add_event_metadata();
+  }
+  const absl::StatusOr<std::string> compressed =
+      CompressTraceDataResponse(frame);
+  ASSERT_TRUE(compressed.ok());
+
+  ColorPalette palette = ColorPalette::Default();
+  Timeline timeline(palette);
+  timeline.set_incremental_fetch_enabled(true);
+  timeline.set_max_uncompacted_overview_entries_for_test(100);
+  DataProvider data_provider;
+
+  BeginIncrementalTraceEvents(std::nullopt, data_provider, timeline);
+  AppendCompressedTraceEventsIncremental(
+      reinterpret_cast<uintptr_t>(compressed->data()), compressed->size());
+  FinishIncrementalTraceEvents(data_provider, timeline);
+  ASSERT_TRUE(HasCachedTraceEventsIncremental());
+
+  // Timed cached replay yields after 8 blocks when the fake step clock exceeds
+  // the 8 ms step budget.
+  advance_clock = true;
+  BeginIncrementalTraceEvents(std::make_pair(0.0, 100.0), data_provider,
+                              timeline);
+  EXPECT_TRUE(StepIncrementalTraceEvents(100000, data_provider, timeline,
+                                         /*enforce_time_budget=*/true));
+  FinishIncrementalTraceEvents(data_provider, timeline);
+
+  // Untimed cached replay (background tab) drains all 10 blocks in one step.
+  BeginIncrementalTraceEvents(std::make_pair(0.0, 100.0), data_provider,
+                              timeline);
+  EXPECT_FALSE(StepIncrementalTraceEvents(100000, data_provider, timeline,
+                                          /*enforce_time_budget=*/false));
+  FinishIncrementalTraceEvents(data_provider, timeline);
+}
 }  // namespace traceviewer

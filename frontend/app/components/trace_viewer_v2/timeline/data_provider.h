@@ -82,6 +82,10 @@ class DataProvider {
   // Returns true if a refetch is still waiting to flush its timeline update.
   bool HasPendingRefetchUpdate() const;
 
+  // Returns true if an immediate auto-flush would pass mid-stream throttling
+  // checks (cooldown, event delta, and no active viewport animation).
+  bool WouldFlushTimelineNow(const Timeline& timeline) const;
+
   // Processes a protobuf TraceDataResponse directly into columnar timeline
   // storage in display order.
   void ProcessTraceEvents(const xprof::TraceDataResponse& response,

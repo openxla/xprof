@@ -3338,7 +3338,7 @@ void DataProvider::IncrementalState::IngestFlowAndCounterEvents(
   }
 }
 
-void DataProvider::IncrementalState::UpdateCachedTracks(
+bool DataProvider::IncrementalState::UpdateCachedTracks(
     EventBatch& batch,
     const absl::flat_hash_set<EventId>* absl_nullable pinned_event_ids) {
   // Pass 1: Update XLA Modules tracks first so dependent tracks (such as XLA
@@ -3442,7 +3442,7 @@ void DataProvider::IncrementalState::UpdateCachedTracks(
     events.clear();
   }
 
-  if (!allow_compaction) return;
+  if (!allow_compaction) return false;
 
   // Two-tier water-filling budget (process -> track level) so a single
   // high-thread-count process cannot starve other processes globally.
@@ -3475,6 +3475,7 @@ void DataProvider::IncrementalState::UpdateCachedTracks(
     if (cached.empty()) continue;
     add_compactable(pid_name.first, cached);
   }
+  bool compacted_globally = false;
   if (exempt_events + compactable_events > kMaxGlobalCachedEvents &&
       compactable_events > 0) {
     const size_t compactable_target =
@@ -3505,12 +3506,15 @@ void DataProvider::IncrementalState::UpdateCachedTracks(
     if (CompactTrackMap(cached_sync_tracks, per_level_cap_by_pid,
                         is_xla_modules_track, pinned_event_ids)) {
       was_compacted = true;
+      compacted_globally = true;
     }
     if (CompactTrackMap(cached_async_tracks, per_level_cap_by_pid, no_skip,
                         pinned_event_ids)) {
       was_compacted = true;
+      compacted_globally = true;
     }
   }
+  return compacted_globally;
 }
 
 bool DataProvider::IncrementalState::IsDeferredByAnimationOrLargeFlushCooldown(
@@ -3532,8 +3536,8 @@ bool DataProvider::IncrementalState::IsDeferredByAnimationOrLargeFlushCooldown(
 }
 
 bool DataProvider::IncrementalState::ShouldFlushTimeline(
-    const Timeline& timeline, TimelineFlushMode flush_mode,
-    absl::Time now) const {
+    const Timeline& timeline, TimelineFlushMode flush_mode, absl::Time now,
+    bool compacted_globally) const {
   if (is_finishing) return true;
   if (is_refetch || flush_mode == TimelineFlushMode::kDeferFlush) {
     return false;
@@ -3547,8 +3551,8 @@ bool DataProvider::IncrementalState::ShouldFlushTimeline(
   const bool should_throttle_flush =
       emitted_timeline_data &&
       last_flushed_events > kLargeFlushEventThreshold &&
-      (total_ingested_events - last_flushed_events) <
-          min_events_between_flushes;
+      (compacted_globally || (total_ingested_events - last_flushed_events) <
+                                 min_events_between_flushes);
   return !should_throttle_flush;
 }
 
@@ -3794,6 +3798,13 @@ bool DataProvider::HasPendingRefetchUpdate() const {
            !incremental_state_->emitted_timeline_data));
 }
 
+bool DataProvider::WouldFlushTimelineNow(const Timeline& timeline) const {
+  return incremental_state_ &&
+         incremental_state_->ShouldFlushTimeline(
+             timeline, TimelineFlushMode::kAutoFlush, Now(),
+             /*compacted_globally=*/false);
+}
+
 bool DataProvider::AppendTraceEventsIncremental(ParsedTraceEvents parsed_events,
                                                 Timeline& timeline,
                                                 TimelineFlushMode flush_mode) {
@@ -3854,9 +3865,13 @@ bool DataProvider::AppendTraceEventsIncremental(ParsedTraceEvents parsed_events,
       pinned_event_ids.insert(*pending_id);
     }
   }
-  state.UpdateCachedTracks(batch, &pinned_event_ids);
+  const bool compacted_globally =
+      state.UpdateCachedTracks(batch, &pinned_event_ids);
   was_compacted_ = state.was_compacted;
-  if (state.ShouldFlushTimeline(timeline, flush_mode, Now())) {
+  // Defer mid-stream full-canvas rebuilds on the step that just ran global
+  // compaction so compaction and timeline rebuild do not stack in one frame.
+  if (state.ShouldFlushTimeline(timeline, flush_mode, Now(),
+                                compacted_globally)) {
     state.FlushTimeline(timeline, *this);
     return true;
   }

@@ -228,11 +228,43 @@ class ParityTest(parameterized.TestCase):
     view = _rng(1).standard_normal(ref.shape).astype(np.float32)
     self._check(ref, cand, views=(view, ref + np.float32(1e-4)))
 
+  def test_host_reference_with_a_candidate_on_another_device(self):
+    # The tiles go to the device of the candidate. The parameters and the
+    # column means of the spatial kernel must go there too.
+    ref, cand = _noisy((512, 384), np.float32, seed=3)
+    want = sqnr.audit_leaf([(ref, cand)])
+    other = jax.devices("cpu")[1]
+    on_other = jax.device_put(cand, other)
+    real_put = sqnr_stats.DeviceRunner.put
+    placed = []
+
+    def spy(runner: Any, *args: Any) -> Any:
+      out = real_put(runner, *args)
+      placed.append(out.devices())
+      return out
+
+    with (
+        mock.patch.object(sqnr, "_DC_DEVICE_MIN_TILES", 1),
+        mock.patch.object(sqnr, "_DC_SPATIAL_DEVICE_MIN_TILES", 1),
+        mock.patch.object(
+            sqnr_stats.DeviceRunner, "put", autospec=True, side_effect=spy
+        ),
+    ):
+      got = sqnr.audit_leaf([(ref, on_other)])
+    self.assertNotEmpty(placed)
+    self.assertEqual(placed, [{other}] * len(placed))
+    self.assertEqual(got.passed, want.passed)
+    self.assertEqual(got.status, want.status)
+    self.assertEqual(_diffs(want, got), {})
+
   @parameterized.parameters("float32", "bfloat16")
   def test_many_tiles_with_device_window_sums(self, dtype: str):
     # Two row tiles.
     ref, cand = _noisy((512, 384), np.dtype(dtype), seed=3)
-    with mock.patch.object(sqnr, "_DC_DEVICE_MIN_TILES", 1):
+    with (
+        mock.patch.object(sqnr, "_DC_DEVICE_MIN_TILES", 1),
+        mock.patch.object(sqnr, "_DC_SPATIAL_DEVICE_MIN_TILES", 1),
+    ):
       self._check(ref, cand)
       self._check(ref, np.full_like(ref, ref.mean()))
 
@@ -297,6 +329,27 @@ class ParityTest(parameterized.TestCase):
     np.testing.assert_allclose(
         got.min_ac_snr_db, want.min_ac_snr_db, rtol=_RTOL, atol=_RTOL
     )
+
+  def test_one_two_ulp_error_on_a_one_ulp_grid_gives_the_host_report(self):
+    # A bf16 grid output with absolute noise (B > 0) and one honest 1-ulp
+    # error moved to 2 ulp. The device spike kernel must count each ulp once,
+    # as the host does, so both give the same isolated_error_p and verdict.
+    rng = _rng(121)
+    shape = (512, 512)
+    exact = rng.standard_normal(shape) * np.exp2(rng.integers(-6, 6, shape))
+    ref = exact.astype(ml_dtypes.bfloat16).astype(np.float32)
+    cand = exact + 0.5 * 2.0**-13 * rng.standard_normal(shape)
+    cand = cand.astype(ml_dtypes.bfloat16).astype(np.float32)
+    with np.errstate(divide="ignore"):
+      u = np.exp2(np.floor(np.log2(np.abs(ref))) - 7)
+    one = np.flatnonzero((ref != 0.0) & (np.abs(cand - ref) == u))
+    i = int(rng.choice(one))
+    cand.flat[i] = ref.flat[i] + 2.0 * (cand.flat[i] - ref.flat[i])
+    with (
+        mock.patch.object(sqnr, "_DC_DEVICE_MIN_TILES", 1),
+        mock.patch.object(sqnr, "_DC_SPATIAL_DEVICE_MIN_TILES", 1),
+    ):
+      self._check(ref, cand)
 
   def test_host_values_read_like_numpy(self):
     ((box, local),) = sqnr_stats_jax.unique_shards([1.0, 2.0])
@@ -553,6 +606,7 @@ class ShardTest(parameterized.TestCase):
               sqnr_stats_jax, "compile", autospec=True, side_effect=spy
           ),
           mock.patch.object(sqnr, "_DC_DEVICE_MIN_TILES", 1),
+          mock.patch.object(sqnr, "_DC_SPATIAL_DEVICE_MIN_TILES", 1),
       ):
         sqnr.audit_leaf([(ref, cand)])
     self.assertNotEmpty(texts)

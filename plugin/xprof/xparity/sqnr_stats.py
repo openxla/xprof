@@ -227,8 +227,8 @@ class DeviceBackend(Protocol):
        kernels get the count of elements that are not padding.
     3. `compile` turns a kernel into a device function, and `fetch` copies its
        small outputs to the host, where `sqnr` adds them in float64.
-    4. `read` copies one tile to the host, for the checks whose work depends
-       on the values. They stay on the host.
+    4. `read` copies one tile to the host, for the checks that have no device
+       form, and for the tiles that are outside the range of a device kernel.
 
   Attributes:
     NAME: The backend name, a key of `BACKEND_MODULES`.
@@ -2074,6 +2074,604 @@ def _centered_sum(
   return np.ldexp(_host_sum(pair, exp2) - n * d1 * d2, 2 * base)
 
 
+# --- Spatial checks of the derived checks -----------------------------------
+#
+# `dc_spatial_kernel` gives the block-noise, spike and column-noise
+# reductions of `sqnr._dc_spatial` for one row tile, in the layout of
+# `sqnr._dc_tile`. It works in one frame per tile: x * 2**-j, with j =
+# k - _DC_SPATIAL_FRAME and k the frexp exponent of the largest magnitude of
+# the tile. Each nonzero value of a tile on the device path is at most
+# _DC_SPATIAL_RANGE binades below the largest one. Then the squares, the
+# rounding variances and the sums of the tile are normal float32 numbers. A
+# tile outside this range goes to the host.
+
+# ArrayOps methods that the spatial kernel needs beyond the other kernels.
+DC_SPATIAL_OPS = ("concatenate",)
+_DC_SPATIAL_RANGE = 50
+_DC_SPATIAL_FRAME = 30
+# The positive column means of y**2 of a shard on the device path are at most
+# this many binades below their largest one. Then y**2 / col and the energy
+# h of `sqnr._dc_energy` are normal float32 numbers in the frame of a tile.
+DC_SPATIAL_COLUMN_RANGE = 40
+# Scalar float outputs of `dc_spatial_kernel`. The top scores follow them,
+# then the ulp = |e| / u of each top score.
+_DC_SPATIAL_FLOATS = 10
+# Length of the parameter vector of `dc_spatial_params`.
+_DC_SPATIAL_PARAMS = 9
+# The column state of a key holds, per column: n, m2 and its error term, s2
+# and its error term, s4 and its error term, and the mantissa and the exponent
+# of the scale. The means per column and component come after them. The error
+# terms keep the float32 sums over many row tiles close to the float64 sums.
+_DC_COLUMN_FIELDS = 9
+
+
+class DcSpatialSums(NamedTuple):
+  """The spatial reductions of one row tile.
+
+  The block check reads the blocks with error (active) and the blocks with
+  sigma**2 > 0 (positive). A block of reference zeros with error can have
+  sigma**2 = 0. The host grades it against s2_zero per component.
+
+  Attributes:
+    n_act: Count of active blocks.
+    min_snr: Smallest sum(y**2) / sum(e**2) over the active blocks.
+    n_pos: Count of positive blocks.
+    max_ratio: Largest sum(e**2) / sum(sigma**2) over the positive blocks.
+    worst: (ratio, bound) at the largest ratio / bound of the positive blocks.
+    n_zero: Count of active blocks with sigma**2 = 0.
+    zero_max: Largest sum(e**2) / count over these blocks, in the prescaled
+      units of `sqnr`. The count is the element count times the components.
+    zero_worst: (sum(e**2) / count, count) at the largest sum(e**2) / count /
+      bound(count) of these blocks.
+    t_max: Largest |e| / sigma of the spike check.
+    k_u: sigma / u at that element, 1 when t_max is 0.
+    max_ulp: Largest |e| / u.
+    top: (|e| / sigma, |e| / u) of the largest positive |e| / sigma, one per
+      distinct |e| / u, in descending order of |e| / sigma.
+  """
+
+  n_act: int
+  min_snr: float
+  n_pos: int
+  max_ratio: float
+  worst: tuple[float, float]
+  n_zero: int
+  zero_max: float
+  zero_worst: tuple[float, float]
+  t_max: float
+  k_u: float
+  max_ulp: float
+  top: tuple[tuple[float, float], ...]
+
+
+class DcColumnState(NamedTuple):
+  """The column sums of one key of tiles from `dc_spatial_kernel`.
+
+  The fields match those of `sqnr._DcColumnSums`. Each column has its own
+  variance unit `scale`, and the other sums are in that unit.
+
+  Attributes:
+    n: Element count per column, shape (L,).
+    mean: Mean of e per column and component, in units of sqrt(scale), shape (L,
+      components).
+    m2: Sum of (e - mean)**2 per column, over its components, shape (L,).
+    s2: Sum of the allowed variance per column, shape (L,).
+    s4: Sum of its square per column, shape (L,).
+    scale: The variance unit of each column, in the prescaled units of `sqnr`,
+      shape (L,).
+  """
+
+  n: np.ndarray
+  mean: np.ndarray
+  m2: np.ndarray
+  s2: np.ndarray
+  s4: np.ndarray
+  scale: np.ndarray
+
+
+def dc_spatial_params(
+    *,
+    a: float,
+    b: float,
+    c: float,
+    c_col: float,
+    shift: int,
+    b_res: float,
+    z_blk: float,
+) -> np.ndarray:
+  """Returns the parameter vector of `dc_spatial_kernel`.
+
+  Args:
+    a: A of the allowed variance A v + B + C max(h, y**2).
+    b: B, in the prescaled units.
+    c: C. 0 for a shard without an energy term.
+    c_col: C of the column check.
+    shift: The prescale exponent of the leaf.
+    b_res: The resolution of the spike check, in the prescaled units.
+    z_blk: Normal score of the per-block false-alarm rate.
+  """
+  b_m, b_e = math.frexp(b)
+  r_m, r_e = math.frexp(b_res)
+  return np.array(
+      [a, c, c_col, shift, b_m, b_e, r_m, r_e, z_blk], dtype=np.float64
+  )
+
+
+def dc_column_state_size(length: int, components: int) -> int:
+  """Returns the length of the column state of a key of tiles."""
+  return (_DC_COLUMN_FIELDS + components) * length
+
+
+def _clip(ops: ArrayOps, x: Any, lo: int, hi: int) -> Any:
+  return ops.where(x < lo, lo, ops.where(x > hi, hi, x))
+
+
+def _chi2_upper(ops: ArrayOps, n: Any, z: Any) -> Any:
+  """`sqnr._dc_chi2_upper` with `ArrayOps`."""
+  h = 2.0 / (9.0 * ops.maximum(n, 1.0))
+  base = 1.0 - h + z * ops.sqrt(h)
+  base = ops.where(base > 0.0, base, 0.0)
+  return base * base * base
+
+
+def _first_where(ops: ArrayOps, score: Any, values: Sequence[Any]) -> list[Any]:
+  """Returns each of values at the first largest score, as `np.argmax` does."""
+  flat = ops.reshape(score, (-1,))
+  idx = ops.arange(flat.shape[0])
+  first = ops.min(ops.where(flat == ops.max(flat), idx, flat.shape[0]))
+  sel = idx == first
+  return [
+      ops.max(ops.where(sel, ops.reshape(v, (-1,)), -math.inf)) for v in values
+  ]
+
+
+def _two_sum(a: Any, b: Any) -> tuple[Any, Any]:
+  """Returns (a + b, its rounding error)."""
+  s = a + b
+  bb = s - a
+  return s, (a - (s - bb)) + (b - bb)
+
+
+def _dc_merge_columns(
+    ops: ArrayOps, dtype: str, state: Any, part: Sequence[Any], kc: int
+) -> Any:
+  """Returns the column state with the sums of one tile added.
+
+  The update is that of `sqnr._DcColumnSums.merge`. The scale of a column is
+  a mantissa and a binary exponent, so it has the range of float64.
+
+  Args:
+    ops: The array operations.
+    dtype: The kernel dtype.
+    state: The column state of the key, see _DC_COLUMN_FIELDS.
+    part: (n, m2, s2, s4, mantissa, exponent, mean) of the tile.
+    kc: Components per element.
+  """
+  length = part[0].shape[0]
+  fl = _DC_COLUMN_FIELDS * length
+  st = ops.reshape(state[:fl], (_DC_COLUMN_FIELDS, length))
+  n_a, m2_a, m2c_a, s2_a, s2c_a, s4_a, s4c_a, sm_a, se_a = (
+      st[i] for i in range(_DC_COLUMN_FIELDS)
+  )
+  mean_a = ops.reshape(state[fl : fl + length * kc], (length, kc))
+  n_b, m2_b, s2_b, s4_b, sm_b, se_b, mean_b = part
+  a_ref = (sm_a > 0.0) & (
+      (sm_b == 0.0) | (se_a > se_b) | ((se_a == se_b) & (sm_a >= sm_b))
+  )
+  ref_m = ops.where(a_ref, sm_a, sm_b)
+  ref_e = ops.where(a_ref, se_a, se_b)
+
+  def rel(sm: Any, se: Any) -> Any:
+    # The scale of a part relative to the larger one. A part 2**-120 below
+    # it adds nothing to the float32 sums.
+    d = se - ref_e
+    d_i = ops.astype(_clip(ops, d, -120, 0), "int32")
+    scale = sm / ops.where(ref_m > 0.0, ref_m, 1.0) * _pow2(ops, d_i, dtype)
+    return ops.where((sm > 0.0) & (d >= -120.0), scale, 0.0)
+
+  a, b = rel(sm_a, se_a), rel(sm_b, se_b)
+  n = n_a + n_b
+  w = n_b / ops.maximum(n, 1.0)
+  mean = mean_a * ops.reshape(ops.sqrt(a), (length, 1))
+  d = mean_b * ops.reshape(ops.sqrt(b), (length, 1)) - mean
+  mean = mean + d * ops.reshape(w, (length, 1))
+  m2, m2c = _two_sum(m2_a * a, m2_b * b)
+  m2, extra = _two_sum(m2, ops.sum(d * d, -1) * w * n_a)
+  m2c = m2c + extra + m2c_a * a
+  s2, s2c = _two_sum(s2_a * a, s2_b * b)
+  s2c = s2c + s2c_a * a
+  s4, s4c = _two_sum(s4_a * (a * a), s4_b * (b * b))
+  s4c = s4c + s4c_a * (a * a)
+  fields = [n, m2, m2c, s2, s2c, s4, s4c, ref_m, ref_e]
+  return ops.concatenate(
+      [ops.reshape(ops.stack(fields, 0), (-1,)), ops.reshape(mean, (-1,))], 0
+  )
+
+
+def dc_spatial_kernel(
+    ops: ArrayOps,
+    dtype: str,
+    n: Any,
+    r: Any,
+    c: Any,
+    params: Any,
+    *extras: Any,
+    rows: int,
+    length: int,
+    fmts: tuple[tuple[int, int, int, int], ...],
+    block: int,
+    safety: float,
+    top: int,
+    energy: bool,
+    columns: bool,
+) -> Any:
+  """Device form of the per-tile reductions of `sqnr._dc_spatial`.
+
+  Args:
+    ops: The array operations.
+    dtype: The kernel dtype.
+    n: The element count of the tile, rows * length.
+    r: The flat reference tile.
+    c: The flat candidate tile.
+    params: The output of `dc_spatial_params`.
+    *extras: When `energy`, the column means of y**2 of the tile columns over
+      their largest one, shape (length * components,). When `columns`, the
+      column state of the key of the tile last.
+    rows: Rows of the tile layout (`dc_tile_layout`).
+    length: Row length.
+    fmts: (nmant, minexp, emax, block) of each rounding format.
+    block: The block size of the block check.
+    safety: The safety factor of the block check.
+    top: Count of the largest distinct spike scores to return.
+    energy: Whether the allowed variance has the energy term.
+    columns: Whether to add the column sums of the tile to the state.
+
+  Returns:
+    (floats, ints) for `dc_spatial_partials`, then the new column state when
+    `columns`. A tile outside the range keeps the state as it is.
+  """
+  del n  # Unused: the layout gives the count.
+  size = rows * length
+  r = _components(ops, r, dtype)[:size]
+  c = _components(ops, c, dtype)[:size]
+  kc = r.shape[-1]
+  r = ops.reshape(r, (rows, length, kc))
+  c = ops.reshape(c, (rows, length, kc))
+  m = ops.all(ops.isfinite(r) & ops.isfinite(c), -1)
+  mk = ops.reshape(m, (rows, length, 1))
+  r_bits = ops.where(mk, ops.abs_bits(r), 0)
+  c_bits = ops.where(mk, ops.abs_bits(c), 0)
+  k = _exponent(ops, ops.maximum(ops.max(r_bits), ops.max(c_bits)), dtype)
+  e_r = _exponent(ops, r_bits, dtype)
+  e_c = _exponent(ops, c_bits, dtype)
+  lim = k - (_DC_SPATIAL_RANGE - 1)
+  bad = ops.sum(((r_bits > 0) & (e_r < lim)) | ((c_bits > 0) & (e_c < lim)))
+  j = k - _DC_SPATIAL_FRAME
+  y = ops.where(mk, _unit(ops, r, j, dtype), 0.0)
+  e = ops.where(mk, _unit(ops, c, j, dtype), 0.0) - y
+  y2, e2 = y * y, e * e
+  # The rounding variance u**2 / 12 = 2**ev / 12 in the frame, capped at y**2.
+  ev = 2 * (_dc_rounding_exponent(ops, r_bits, e_r, fmts, dtype) - j)
+  bad = bad + ops.sum((r_bits > 0) & (ev < -122))
+  vu = ops.where(ev < -126, 0.0, _pow2(ops, _clip(ops, ev, -126, 127), dtype))
+  v = ops.where(vu / 12.0 < y2, vu / 12.0, y2)
+  a_fit, c_fit, c_col, p_shift, b_m, b_e, r_m, r_e, z_blk = (
+      params[i] for i in range(_DC_SPATIAL_PARAMS)
+  )
+  # From the prescaled units to the frame of the tile, for variances.
+  off = 2 * (ops.astype(p_shift, "int32") + _DC_SPATIAL_FRAME - k)
+  # A B far below the tile adds nothing to sigma**2, except where sigma**2 is
+  # B alone. The check of `lost` below sends such a tile to the host.
+  j_b = ops.astype(b_e, "int32") + off
+  bad = bad + ops.astype((b_m > 0.0) & (j_b > 100), "int32")
+  b_fit = _scale_pow2(ops, b_m, -_clip(ops, j_b, -119, 100), dtype)
+  b_fit = ops.where(j_b < -119, 0.0, b_fit)
+  # A nonzero y**2 is in [2**-40, 2**60], so a b_res clipped to a wider
+  # range compares the same with it.
+  j_r = _clip(ops, ops.astype(r_e, "int32") + off, -46, 64)
+  b_res = _scale_pow2(ops, r_m, -j_r, dtype)
+  hy = y2 * 0.0
+  if energy:
+    col = ops.reshape(extras[0][: length * kc], (1, length, kc))
+    valid = mk & (col > 0.0)
+    ratio = ops.where(valid, y2 / ops.where(valid, col, 1.0), 0.0)
+    cnt = ops.astype(ops.maximum(ops.sum(valid, 1), 1), dtype)
+    h = ops.reshape(ops.sum(ratio, 1) / cnt, (rows, 1, kc)) * col
+    hy = ops.where(h > y2, h, y2)
+  s2 = ops.where(mk, a_fit * v + b_fit + c_fit * hy, 0.0)
+  # A positive term of sigma**2 that underflows in the frame would turn a
+  # graded block into a block of zeros.
+  lost = (b_m > 0.0) | ((c_fit > 0.0) & (hy > 0.0))
+  bad = bad + ops.sum(mk & (((s2 <= 0.0) & lost) | ~ops.isfinite(s2)))
+  bad, act, pos, zero, blocks = _dc_kernel_blocks(
+      ops,
+      dtype,
+      bad,
+      e2,
+      s2,
+      y2,
+      mk,
+      rows=rows,
+      length=length,
+      kc=kc,
+      block=block,
+      safety=safety,
+      z_blk=z_blk,
+  )
+  bad, spikes, tops, top_ulps = _dc_kernel_spike(
+      ops, bad, e, y2, s2, v, mk, b_res, top=top
+  )
+  floats = blocks + spikes + tops + top_ulps
+  floats = ops.stack([ops.astype(f, dtype) for f in floats], 0)
+  # The allowed variance of the column check. A non-finite one sends the
+  # whole tile to the host, so its count enters bad before bad is packed.
+  s2c = ops.where(mk, a_fit * v + b_fit + c_col * hy, 0.0)
+  if columns:
+    bad = bad + ops.sum(~ops.isfinite(s2c))
+  ints = [bad, k, ops.sum(act), ops.sum(pos), ops.sum(zero)]
+  ints = ops.stack([ops.astype(i, "int32") for i in ints], 0)
+  if not columns:
+    return floats, ints
+  state = extras[-1][: dc_column_state_size(length, kc)]
+  merged = _dc_kernel_columns(
+      ops, dtype, e, e2, s2c, mk, j, state, length=length, kc=kc
+  )
+  return floats, ints, ops.where(bad > 0, state, merged)
+
+
+def _dc_kernel_blocks(
+    ops: ArrayOps,
+    dtype: str,
+    bad: Any,
+    e2: Any,
+    s2: Any,
+    y2: Any,
+    mk: Any,
+    *,
+    rows: int,
+    length: int,
+    kc: int,
+    block: int,
+    safety: float,
+    z_blk: Any,
+) -> tuple[Any, Any, Any, Any, list[Any]]:
+  """Block check of `dc_spatial_kernel`, as `sqnr._dc_tile_blocks`.
+
+  Args:
+    ops: The array operations.
+    dtype: The kernel dtype.
+    bad: The count of values outside the range of the kernel so far.
+    e2: e**2 of the tile in its frame, shape (rows, length, kc).
+    s2: The allowed variance, of the shape of e2.
+    y2: y**2, of the shape of e2.
+    mk: The finite elements, shape (rows, length, 1).
+    rows: Rows of the tile layout.
+    length: Row length.
+    kc: Components per element.
+    block: The block size of the block check.
+    safety: The safety factor of the block check.
+    z_blk: Normal score of the per-block false-alarm rate.
+
+  Returns:
+    (bad with the values of the block check added, the active blocks, the
+    positive blocks, the blocks of zeros with error, [min_snr, largest ratio,
+    ratio and bound at the worst positive block, largest q, q and count at the
+    worst block of zeros]).
+  """
+  nb = -(-length // block)
+
+  def bsum(t: Any) -> Any:
+    t = ops.pad_to(ops.sum(t, -1), (rows, nb * block))
+    return ops.sum(ops.reshape(t, (rows, nb, block)), -1)
+
+  b_e, b_s, sy = bsum(e2), bsum(s2), bsum(y2)
+  s2_max = ops.pad_to(ops.max(s2, -1), (rows, nb * block))
+  b_mx = ops.max(ops.reshape(s2_max, (rows, nb, block)), -1)
+  zeros = ops.reshape(ops.astype(ops.arange(block), dtype) * 0.0, (1, 1, block))
+  mx = ops.reshape(ops.reshape(b_mx, (rows, nb, 1)) + zeros, (rows, -1))
+  mx = ops.reshape(mx[:, :length], (rows, length, 1))
+  s2n = ops.where(mx > 0.0, s2 / ops.where(mx > 0.0, mx, 1.0), 0.0)
+  b_sn, b_qn = bsum(s2n), bsum(s2n * s2n)
+  act = b_e > 0.0
+  snr = ops.where(act, sy / ops.where(act, b_e, 1.0), 0.0)
+  pos = b_s > 0.0
+  ratio = ops.where(pos, b_e / ops.where(pos, b_s, 1.0), 0.0)
+  min_snr = ops.min(ops.where(act, snr, math.inf))
+  # A ratio above the float32 range is computed on the host. An SNR above it
+  # matters only when it is the smallest one.
+  bad = bad + ops.sum(~ops.isfinite(ratio))
+  bad = bad + ops.astype(ops.any(act) & ~ops.isfinite(min_snr), "int32")
+  qn_ok = b_qn > 0.0
+  n_eff = ops.where(qn_ok, b_sn * b_sn / ops.where(qn_ok, b_qn, 1.0), 1.0)
+  bound = safety * _chi2_upper(ops, n_eff, z_blk)
+  score = ops.where(pos, ratio / ops.where(bound > 0.0, bound, 1.0), -1.0)
+  w_ratio, w_bound = _first_where(ops, score, [ratio, bound])
+  zero = (b_s == 0.0) & act
+  b_n = bsum(ops.astype(mk, dtype)) * float(kc)
+  q = ops.where(zero, b_e / ops.where(zero, b_n, 1.0), 0.0)
+  z_score = ops.where(zero, q / (safety * _chi2_upper(ops, b_n, z_blk)), -1.0)
+  z_q, z_n = _first_where(ops, z_score, [q, b_n])
+  head = [min_snr, ops.max(ratio), w_ratio, w_bound, ops.max(q), z_q, z_n]
+  return bad, act, pos, zero, head
+
+
+def _dc_kernel_spike(
+    ops: ArrayOps,
+    bad: Any,
+    e: Any,
+    y2: Any,
+    s2: Any,
+    v: Any,
+    mk: Any,
+    b_res: Any,
+    *,
+    top: int,
+) -> tuple[Any, list[Any], list[Any], list[Any]]:
+  """Spike check of `dc_spatial_kernel`, as `sqnr._dc_tile_spike`.
+
+  Args:
+    ops: The array operations.
+    bad: The count of values outside the range of the kernel so far.
+    e: The error of the tile in its frame, shape (rows, length, kc).
+    y2: y**2, of the shape of e.
+    s2: The allowed variance, of the shape of e.
+    v: The rounding variance, of the shape of e.
+    mk: The finite elements, shape (rows, length, 1).
+    b_res: The resolution of the spike check, in the frame.
+    top: Count of the largest distinct spike scores to return.
+
+  Returns:
+    (bad with the values of the spike check added, [t_max, k_u, largest
+    |e| / u], the top scores, the |e| / u of each top score).
+  """
+  s2_spk = s2 + ops.where(mk & (y2 < b_res), y2, 0.0)
+  u = ops.sqrt(12.0 * v)
+  t_ok = (s2_spk > 0.0) & (u > 0.0)
+  u_safe = ops.where(u > 0.0, u, 1.0)
+  t = ops.where(t_ok, ops.abs(e) / ops.sqrt(ops.where(t_ok, s2_spk, 1.0)), 0.0)
+  ulp = ops.where(u > 0.0, ops.abs(e) / u_safe, 0.0)
+  bad = bad + ops.sum(~ops.isfinite(t) | ~ops.isfinite(ulp))
+  t_max = ops.max(t)
+  (k_u,) = _first_where(ops, t, [ops.sqrt(s2_spk) / u_safe])
+  k_u = ops.where(t_max > 0.0, k_u, 1.0)
+  # The largest score of each distinct ulp, as `sqnr._dc_top_scores`: take
+  # the largest score left, then drop every element with its ulp.
+  tops, top_ulps, left = [], [], t
+  for _ in range(top):
+    t_i = ops.max(left)
+    (u_i,) = _first_where(ops, left, [ulp])
+    tops.append(t_i)
+    top_ulps.append(ops.where(t_i > 0.0, u_i, 0.0))
+    left = ops.where(ulp == u_i, 0.0, left)
+  return bad, [t_max, k_u, ops.max(ulp)], tops, top_ulps
+
+
+def _dc_kernel_columns(
+    ops: ArrayOps,
+    dtype: str,
+    e: Any,
+    e2: Any,
+    s2c: Any,
+    mk: Any,
+    j: Any,
+    state: Any,
+    *,
+    length: int,
+    kc: int,
+) -> Any:
+  """Returns the column state with the column sums of one tile merged in.
+
+  The sums are those of `sqnr._dc_tile_columns`.
+
+  Args:
+    ops: The array operations.
+    dtype: The kernel dtype.
+    e: The error of the tile in its frame, shape (rows, length, kc).
+    e2: e**2, of the shape of e.
+    s2c: The allowed variance of the column check, of the shape of e.
+    mk: The finite elements, shape (rows, length, 1).
+    j: The exponent of the frame of the tile.
+    state: The column state of the key of the tile.
+    length: Row length.
+    kc: Components per element.
+  """
+  scale = ops.maximum(ops.max(s2c, (0, 2)), ops.max(e2, (0, 2)))
+  safe = ops.where(scale > 0.0, scale, 1.0)
+  cnt = ops.sum(ops.astype(mk, dtype), (0, 2))
+  en = e / ops.reshape(ops.sqrt(safe), (1, length, 1))
+  mean = ops.sum(en, 0) / ops.reshape(ops.maximum(cnt, 1.0), (length, 1))
+  d = ops.where(mk, en - ops.reshape(mean, (1, length, kc)), 0.0)
+  s2c = s2c / ops.reshape(safe, (1, length, 1))
+  s_e = _exponent(ops, ops.abs_bits(scale), dtype)
+  s_m = ops.where(scale > 0.0, _scale_pow2(ops, scale, s_e, dtype), 0.0)
+  # The exponent of the scale before the frame, so all tiles share it.
+  s_e = ops.astype(s_e + 2 * j, dtype)
+  part = [
+      cnt,
+      ops.sum(d * d, (0, 2)),
+      ops.sum(s2c, (0, 2)),
+      ops.sum(s2c * s2c, (0, 2)),
+      s_m,
+      s_e,
+      mean,
+  ]
+  return _dc_merge_columns(ops, dtype, state, part, kc)
+
+
+def dc_spatial_partials(out: Sequence[Any], shift: int) -> DcSpatialSums | None:
+  """Returns the spatial reductions of `dc_spatial_kernel` on the host.
+
+  Args:
+    out: The fetched (floats, ints) of the kernel.
+    shift: The prescale exponent of the leaf.
+
+  Returns:
+    The reductions, or None when a value of the tile is outside the range of
+    the kernel. The host then computes the tile.
+  """
+  floats = [float(x) for x in np.asarray(out[0], np.float64)]
+  bad, k, n_act, n_pos, n_zero = (
+      int(x) for x in np.asarray(out[1]).astype(np.int64)
+  )
+  if bad:
+    return None
+  (
+      min_snr,
+      max_ratio,
+      w_ratio,
+      w_bound,
+      zero_max,
+      z_q,
+      z_n,
+      t_max,
+      k_u,
+      max_ulp,
+  ) = floats[:_DC_SPATIAL_FLOATS]
+  # From the frame of the tile to the prescaled units, for variances.
+  to_pre = 2 * (k - _DC_SPATIAL_FRAME - shift)
+  # The top scores, then the ulp of each one.
+  pairs = floats[_DC_SPATIAL_FLOATS:]
+  tops, ulps = pairs[: len(pairs) // 2], pairs[len(pairs) // 2 :]
+  return DcSpatialSums(
+      n_act=n_act,
+      min_snr=min_snr,
+      n_pos=n_pos,
+      max_ratio=max_ratio,
+      worst=(w_ratio, w_bound),
+      n_zero=n_zero,
+      zero_max=math.ldexp(zero_max, to_pre),
+      zero_worst=(math.ldexp(z_q, to_pre), z_n),
+      t_max=t_max,
+      k_u=k_u,
+      max_ulp=max_ulp,
+      top=tuple((t, u) for t, u in zip(tops, ulps, strict=True) if t > 0.0),
+  )
+
+
+def dc_column_state(
+    state: Any, shift: int, length: int, components: int
+) -> DcColumnState:
+  """Returns a fetched column state as column sums.
+
+  Args:
+    state: The fetched column state.
+    shift: The prescale exponent of the leaf.
+    length: Columns of the key.
+    components: Components per element.
+  """
+  st = np.asarray(state, np.float64)
+  fl = _DC_COLUMN_FIELDS * length
+  head = st[:fl].reshape(_DC_COLUMN_FIELDS, length)
+  return DcColumnState(
+      n=head[0],
+      mean=st[fl : fl + length * components].reshape(length, components),
+      m2=np.maximum(head[1] + head[2], 0.0),
+      s2=np.maximum(head[3] + head[4], 0.0),
+      s4=np.maximum(head[5] + head[6], 0.0),
+      scale=np.ldexp(head[7], head[8].astype(np.int64) - 2 * shift),
+  )
+
+
 @dataclasses.dataclass(frozen=True, eq=False)
 class TileSource:
   """An array operand that is swapped or cut before its tiles are read.
@@ -2261,6 +2859,7 @@ class DeviceRunner:
       operands: Sequence[TileOperand],
       sl: tuple[slice, ...],
       statics: tuple[tuple[str, Any], ...] = (),
+      extras: Sequence[Any] = (),
   ) -> tuple[Any, int]:
     """Starts the kernel on one tile and does not wait for its outputs.
 
@@ -2271,6 +2870,10 @@ class DeviceRunner:
       sl: The slices of the tile.
       statics: (name, value) of the keyword arguments that set the shapes of the
         kernel. Each set of values compiles once.
+      extras: Whole arrays that follow the tiles in the kernel arguments. A
+        NumPy array goes to the device of the tiles, flat and in the kernel
+        dtype. Any other value is already there (an output of `put` or of a
+        kernel).
 
     Returns:
       (kernel outputs on the device, element count of the tile).
@@ -2286,6 +2889,10 @@ class DeviceRunner:
         )
         for src in sources
     ]  # pyformat: disable
+    for x in extras:
+      if isinstance(x, np.ndarray):
+        x = self.backend.tile(x.reshape(-1), (), x.size, dtype, like=like)
+      tiles.append(x)
     key = (self.backend.NAME, kernel, dtype, statics)
     if key not in _COMPILED:
       _COMPILED[key] = self.backend.compile(
@@ -2293,6 +2900,23 @@ class DeviceRunner:
           dtype,
       )
     return _COMPILED[key](np.int32(n), *tiles), n
+
+  def put(self, x: np.ndarray, dtype: str, *like: TileOperand) -> Any:
+    """Returns the host array x flat in dtype, on the device of the tiles.
+
+    The device is the one that `_launch` picks for tiles of the operands like:
+    the device of the first operand that is an array of the backend. A kernel
+    operand made once with `put` does not move to the device again for each
+    tile.
+
+    Args:
+      x: A host array.
+      dtype: The kernel dtype.
+      *like: The tile operands of the kernel.
+    """
+    x = np.asarray(x).reshape(-1)
+    target = self._like([_source(op).array for op in like])
+    return self.backend.tile(x, (), x.size, dtype, like=target)
 
   def supports(self, *names: str) -> bool:
     """Returns whether the `ArrayOps` of the backend have these methods."""
@@ -2428,6 +3052,70 @@ class DeviceRunner:
         lambda res: dc_window_corr_partials(
             res, shift=shift, rows=rows, length=length, window=window
         ),
+    )
+
+  def start_dc_spatial(
+      self,
+      dtype: str,
+      r: TileOperand,
+      c: TileOperand,
+      sl: tuple[slice, ...],
+      shift: int,
+      params: np.ndarray,
+      fmts: Sequence[tuple[int, int, int, int]],
+      *,
+      block: int,
+      safety: float,
+      top: int,
+      col: np.ndarray | None = None,
+      state: Any = None,
+  ) -> tuple[Pending, Any]:
+    """Starts `dc_spatial_kernel` on a row tile with at least one element.
+
+    Args:
+      dtype: The kernel dtype.
+      r: The reference.
+      c: The candidate.
+      sl: The tile slices.
+      shift: The prescale exponent of the leaf.
+      params: The output of `dc_spatial_params`, or of `put` for it.
+      fmts: (nmant, minexp, emax, block) of each rounding format.
+      block: The block size of the block check.
+      safety: The safety factor of the block check.
+      top: Count of the largest distinct spike scores to return.
+      col: The column means of y**2 of the tile columns over their largest one,
+        flat in (length, components) order, for the energy term: a NumPy array,
+        or the output of `put`. None for no energy term.
+      state: The column state of the key of the tile: an output of this method,
+        or a NumPy array of zeros of `dc_column_state_size` for the first tile
+        of a key. None for no column sums.
+
+    Returns:
+      (the tile, whose result is that of `dc_spatial_partials`, the new column
+      state or None). The state stays on the device. `dc_column_state` reads it
+      after `fetch`.
+    """
+    rows, length, _ = dc_tile_layout(self.tile_shape(r, sl))
+    statics = (
+        ("rows", rows),
+        ("length", length),
+        ("fmts", tuple(tuple(int(v) for v in f) for f in fmts)),
+        ("block", int(block)),
+        ("safety", float(safety)),
+        ("top", int(top)),
+        ("energy", col is not None),
+        ("columns", state is not None),
+    )
+    extras = [params]
+    if col is not None:
+      extras.append(col)
+    if state is not None:
+      extras.append(state)
+    out, _ = self._launch(dc_spatial_kernel, dtype, (r, c), sl, statics, extras)
+    new_state = out[2] if state is not None else None
+    return (
+        Pending(out[:2], lambda res: dc_spatial_partials(res, shift)),
+        new_state,
     )
 
   def scan_tile(

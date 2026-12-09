@@ -4054,6 +4054,13 @@ _DC_TRANSFORMS = 5
 # sums of the correlation check on a device. The kernel compiles once per
 # row-tile shape, which costs more than the host pass of a small leaf.
 _DC_DEVICE_MIN_TILES: int = 16
+# Smallest count of row tiles of one layout for which `_dc_spatial` computes
+# the block, spike and column sums on a device. The kernel compiles once per
+# layout, as for the window sums. The spatial pass runs only when the window
+# sums run on the device too, so that `_dc_spatial` reads no tile to the host.
+# Thus the minimum in effect is the larger of this and _DC_DEVICE_MIN_TILES,
+# and `_dc_spatial_device_pass` uses that larger value.
+_DC_SPATIAL_DEVICE_MIN_TILES: int = 16
 # Floor on the fitted A. One round-to-nearest into the candidate format has
 # E[e**2] = u**2 / 12, so A = 1 is the prior for one honest rounding. The fit
 # can go far below it when most errors are 0. This is the case when the
@@ -5717,6 +5724,291 @@ class _DcFit:
   s2_zero_plain: float
 
 
+def _dc_from_spatial_sums(
+    res: sqnr_stats.DcSpatialSums, s2_zero: float, z_blk: float
+) -> tuple[_DcBlockResult, _DcSpikeResult]:
+  """Returns the block and spike reductions of a tile from its device sums.
+
+  The result is that of `_dc_tile_blocks` and `_dc_tile_spike`. A block of
+  reference zeros with error and sigma**2 = 0 gets the variance s2_zero per
+  component, as in `_dc_tile_blocks`.
+
+  Args:
+    res: The device sums of the tile.
+    s2_zero: The s2_zero of the tile.
+    z_blk: Normal score of the per-block false-alarm rate.
+  """
+  min_db = None
+  if res.n_act:
+    min_db = 10.0 * math.log10(res.min_snr) if res.min_snr > 0.0 else -math.inf
+  found = []
+  if res.n_pos:
+    found.append((res.max_ratio, res.worst))
+  if res.n_zero and s2_zero > 0.0:
+    with np.errstate(all="ignore"):
+      z_max = float(np.float64(res.zero_max) / s2_zero)
+      z_ratio = float(np.float64(res.zero_worst[0]) / s2_zero)
+    z_bound = _DC_BLOCK_SAFETY * float(
+        _dc_chi2_upper(np.array(res.zero_worst[1]), z_blk)
+    )
+    found.append((z_max, (z_ratio, z_bound)))
+  blocks = _DcBlockResult(min_sqnr_db=min_db)
+  if found:
+    worst = max((w for _, w in found), key=lambda w: w[0] / w[1])
+    blocks = _DcBlockResult(min_db, max(r for r, _ in found), worst)
+  spikes = _DcSpikeResult((res.t_max, res.k_u), res.max_ulp, res.top)
+  return blocks, spikes
+
+
+@dataclasses.dataclass(frozen=True)
+class _DcDeviceShard:
+  """The inputs of `sqnr_stats.dc_spatial_kernel` for one shard of a leaf.
+
+  Attributes:
+    params: The kernel parameters of `sqnr_stats.dc_spatial_params`, on the
+      device.
+    s2_zero: sigma**2 of the noise model where y is 0.
+    col: The column means of y**2 over their largest one, or None.
+    keep_cols: Whether the shard keeps column sums.
+    keep_top: Whether the spike scores of the shard enter the isolated-spike
+      test.
+  """
+
+  params: Any
+  s2_zero: float
+  col: np.ndarray | None
+  keep_cols: bool
+  keep_top: bool
+
+
+def _dc_device_shards(
+    ctx: _LeafContext,
+    runner: sqnr_stats.DeviceRunner,
+    fit: _DcFit,
+    c_col: float,
+    b_res: float,
+    z_blk: float,
+    col_shards: Set[int],
+) -> list[_DcDeviceShard | None]:
+  """Returns the device inputs of each shard of a leaf, or None for the host.
+
+  A shard whose column energies span more than the range of the kernel is
+  computed on the host.
+
+  Args:
+    ctx: The leaf context.
+    runner: The device runner of the leaf.
+    fit: The fitted noise model, as in `_dc_spatial`.
+    c_col: C of the column-noise check.
+    b_res: The resolution of the spike check, as in `_dc_spatial`.
+    z_blk: Normal score of the per-block false-alarm rate.
+    col_shards: The shards that keep column sums.
+  """
+  shards: list[_DcDeviceShard | None] = []
+  for s_i, (ref, cand) in enumerate(ctx.pairs):
+    col = fit.cols[s_i] if fit.c > 0.0 else None
+    if col is not None:
+      # The same three models as in `_dc_spatial`.
+      pos = col[col > 0.0]
+      if np.min(pos) < np.max(pos) * 2.0**-sqnr_stats.DC_SPATIAL_COLUMN_RANGE:
+        shards.append(None)
+        continue
+      params = sqnr_stats.dc_spatial_params(
+          a=fit.a,
+          b=fit.b,
+          c=fit.c,
+          c_col=c_col,
+          shift=ctx.shift,
+          b_res=b_res,
+          z_blk=z_blk,
+      )
+      s2_zero, col, keep_cols = fit.s2_zero, col / np.max(col), True
+    elif fit.c > 0.0:
+      params = sqnr_stats.dc_spatial_params(
+          a=fit.a_plain,
+          b=fit.b_plain,
+          c=0.0,
+          c_col=0.0,
+          shift=ctx.shift,
+          b_res=b_res,
+          z_blk=z_blk,
+      )
+      s2_zero, keep_cols = fit.s2_zero_plain, False
+    else:
+      params = sqnr_stats.dc_spatial_params(
+          a=fit.a,
+          b=fit.b,
+          c=0.0,
+          c_col=0.0,
+          shift=ctx.shift,
+          b_res=b_res,
+          z_blk=z_blk,
+      )
+      s2_zero, keep_cols = fit.s2_zero, True
+    shards.append(
+        _DcDeviceShard(
+            params=runner.put(params, "float32", ref, cand),
+            s2_zero=s2_zero,
+            col=col,
+            keep_cols=keep_cols and s_i in col_shards,
+            keep_top=keep_cols,
+        )
+    )
+  return shards
+
+
+def _dc_fetch_columns(
+    ctx: _LeafContext,
+    runner: sqnr_stats.DeviceRunner,
+    states: Mapping[tuple[int, int], Any],
+    lengths: Mapping[tuple[int, int], int],
+    kc: int,
+) -> dict[tuple[int, int], _DcColumnSums]:
+  """Copies the column states of the device tiles to the host.
+
+  Args:
+    ctx: The leaf context.
+    runner: The device runner of the leaf.
+    states: The column state on the device, per key of `_dc_spatial`.
+    lengths: The row length of the tiles, per key of `_dc_spatial`.
+    kc: 2 for a complex leaf, else 1.
+
+  Returns:
+    The column sums per key of `_dc_spatial`, for the keys with data.
+  """
+  cols: dict[tuple[int, int], _DcColumnSums] = {}
+  keys = list(states)
+  fetched = runner.backend.fetch([states[k] for k in keys]) if keys else []
+  for key, state in zip(keys, fetched, strict=True):
+    st = sqnr_stats.dc_column_state(state, ctx.shift, lengths[key], kc)
+    if np.any(st.n > 0.0):
+      cols[key] = _DcColumnSums(*st)
+  return cols
+
+
+def _dc_spatial_device_pass(
+    ctx: _LeafContext,
+    fmts: Sequence[_DcFormat],
+    fit: _DcFit,
+    c_col: float,
+    b_res: float,
+    z_blk: float,
+    col_shards: Set[int],
+) -> (
+    tuple[
+        list[tuple[_DcBlockResult, _DcSpikeResult] | None],
+        dict[tuple[int, int], _DcColumnSums],
+    ]
+    | None
+):
+  """The block, spike and column sums of `_dc_spatial` on a device.
+
+  The device path runs only for a leaf of device arrays with the float32
+  kernel dtype, on a backend whose `ArrayOps` have the methods that the kernel
+  needs. Only the tiles of a layout with at least max(_DC_DEVICE_MIN_TILES,
+  _DC_SPATIAL_DEVICE_MIN_TILES) row tiles go to the device. A tile of a layout
+  with fewer tiles, a shard whose column energies span more than the range of
+  the kernel, and a tile whose values are outside that range are computed on
+  the host.
+
+  Args:
+    ctx: The leaf context.
+    fmts: The output of `_dc_formats`.
+    fit: The fitted noise model, as in `_dc_spatial`.
+    c_col: C of the column-noise check.
+    b_res: The resolution of the spike check, as in `_dc_spatial`.
+    z_blk: Normal score of the per-block false-alarm rate.
+    col_shards: The shards that keep column sums.
+
+  Returns:
+    None when the leaf takes the host path. Else (the block and spike
+    reductions of each row tile, or None for a tile that the host computes,
+    the column sums of the device tiles per key of `_dc_spatial`).
+  """
+  runner = ctx.runner
+  min_tiles = max(_DC_DEVICE_MIN_TILES, _DC_SPATIAL_DEVICE_MIN_TILES)
+  if (
+      runner is None
+      or len(ctx.row_tiles) < min_tiles
+      or not runner.supports(*sqnr_stats.DC_SPATIAL_OPS)
+      or any(runner.kernel_dtype(r, c) != "float32" for r, c in ctx.pairs)
+  ):
+    return None
+  # The kernel compiles once per tile layout. A layout with few tiles, such
+  # as the last tile of a shard, is computed on the host.
+  counts = collections.Counter(
+      sqnr_stats.dc_tile_layout(runner.tile_shape(ctx.pairs[s_i][0], sl))
+      for s_i, sl in ctx.row_tiles
+  )
+  layouts = {
+      layout
+      for layout, count in counts.items()
+      if count >= min_tiles and math.prod(layout) > 0
+  }
+  if not layouts:
+    return None
+  kc = 2 if ctx.is_complex else 1
+  shards = _dc_device_shards(ctx, runner, fit, c_col, b_res, z_blk, col_shards)
+  cols_on_device: dict[tuple[int, int | None, int | None], Any] = {}
+  # Per key of `_dc_spatial`: the column state on the device, and the row
+  # length of its tiles.
+  states: dict[tuple[int, int], Any] = {}
+  lengths: dict[tuple[int, int], int] = {}
+
+  def start(s_i: int, sl: tuple[slice, ...]) -> Any:
+    shard = shards[s_i]
+    ref, cand = ctx.pairs[s_i]
+    shape = runner.tile_shape(ref, sl)
+    if shard is None or sqnr_stats.dc_tile_layout(shape) not in layouts:
+      return None
+    col = shard.col
+    col_t = None
+    if col is not None:
+      c_key = (s_i, sl[-1].start, sl[-1].stop) if sl else (s_i, None, None)
+      col_t = cols_on_device.get(c_key)
+      if col_t is None:
+        col_t = runner.put(col[sl[-1]] if sl else col, "float32", ref, cand)
+        cols_on_device[c_key] = col_t
+    state, key = None, (s_i, (sl[-1].start or 0) if sl else 0)
+    length = sqnr_stats.dc_tile_layout(shape)[1]
+    if shard.keep_cols:
+      state = states.get(key)
+      if state is None:
+        state = np.zeros(sqnr_stats.dc_column_state_size(length, kc))
+    pending, new_state = runner.start_dc_spatial(
+        "float32",
+        ref,
+        cand,
+        sl,
+        ctx.shift,
+        shard.params,
+        fmts,
+        block=ctx.block_size,
+        safety=_DC_BLOCK_SAFETY,
+        top=_DC_ISOLATION_K,
+        col=col_t,
+        state=state,
+    )
+    if shard.keep_cols:
+      states[key] = new_state
+      lengths[key] = length
+    return pending
+
+  out: list[tuple[_DcBlockResult, _DcSpikeResult] | None] = []
+  results = sqnr_stats.run_tiles(runner, ctx.row_tiles, start, lambda *_: None)
+  for (s_i, _), res in zip(ctx.row_tiles, results, strict=True):
+    shard = shards[s_i]
+    if res is None or shard is None:
+      # A value outside the range of the kernel, or a tile of the host.
+      out.append(None)
+      continue
+    blocks, spikes = _dc_from_spatial_sums(res, shard.s2_zero, z_blk)
+    if not shard.keep_top:
+      spikes = dataclasses.replace(spikes, top=())
+    out.append((blocks, spikes))
+  return out, _dc_fetch_columns(ctx, runner, states, lengths, kc)
+
+
 def _dc_spatial(
     ctx: _LeafContext,
     config: SqnrConfig,
@@ -5778,9 +6070,17 @@ def _dc_spatial(
   blocks, spikes, corr = _DcBlockResult(), _DcSpikeResult(), _DcCorrResult()
   cols: dict[tuple[int, int], _DcColumnSums] = {}
   corr_on_device = _dc_corr_device_pass(ctx, fmts, b_gate, z_cor)
+  device = None
   if corr_on_device is not None:
     corr = corr_on_device
-  for s_i, sl in ctx.row_tiles:
+    device = _dc_spatial_device_pass(
+        ctx, fmts, fit, c_col, b_res, z_blk, col_shards
+    )
+  for t_i, (s_i, sl) in enumerate(ctx.row_tiles):
+    if device is not None and (res := device[0][t_i]) is not None:
+      blocks = _dc_merge_blocks(blocks, res[0])
+      spikes = _dc_merge_spikes(spikes, res[1])
+      continue
     y, c, vu, m, h = _dc_tile(ctx, s_i, sl, fmts)
     if y.size == 0:
       continue
@@ -5842,6 +6142,10 @@ def _dc_spatial(
     corr = _dc_merge_corr(
         corr, _dc_tile_corr(y, c, v_gate, m, h, z_cor, ctx.eps_sq)
     )
+  if device is not None:
+    # The device sums of a key merge with the sums of its host tiles.
+    for key, part in device[1].items():
+      cols[key] = part if key not in cols else part.merge(cols[key])
   spk_bound = _DC_SPIKE_SAFETY * z_spk
   return _dc_spatial_report(
       blocks,

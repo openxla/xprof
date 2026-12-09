@@ -1599,20 +1599,28 @@ def run_instance(
     backend: The array backend. The arrays go to it before the audit, so
       `audit_leaf` picks that backend from their type.
     dc_device_min_tiles: If set, the row-tile count from which the derived
-      checks use the device backend, for this instance only. 1 sends every leaf
-      of a device backend there. None keeps the default.
+      checks use the device backend (the window sums and the spatial sums), for
+      this instance only. 1 sends every leaf of a device backend there. None
+      keeps the defaults.
 
   Returns:
     One outcome per (gate math, policy).
   """
   if dc_device_min_tiles is None:
     return _run_instance(case, seed, backend)
-  saved = sqnr._DC_DEVICE_MIN_TILES  # pylint: disable=protected-access
+  saved = (
+      sqnr._DC_DEVICE_MIN_TILES,  # pylint: disable=protected-access
+      sqnr._DC_SPATIAL_DEVICE_MIN_TILES,  # pylint: disable=protected-access
+  )
   sqnr._DC_DEVICE_MIN_TILES = dc_device_min_tiles  # pylint: disable=protected-access
+  sqnr._DC_SPATIAL_DEVICE_MIN_TILES = dc_device_min_tiles  # pylint: disable=protected-access
   try:
     return _run_instance(case, seed, backend)
   finally:
-    sqnr._DC_DEVICE_MIN_TILES = saved  # pylint: disable=protected-access
+    (
+        sqnr._DC_DEVICE_MIN_TILES,  # pylint: disable=protected-access
+        sqnr._DC_SPATIAL_DEVICE_MIN_TILES,  # pylint: disable=protected-access
+    ) = saved
 
 
 def _run_instance(case: Case, seed: int, backend: str) -> list[Outcome]:

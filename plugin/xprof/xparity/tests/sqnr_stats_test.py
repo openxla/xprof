@@ -2,7 +2,7 @@
 
 import ast
 import builtins
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 import importlib
 import importlib.util
 import inspect
@@ -1090,6 +1090,273 @@ class DcDeviceAuditTest(absltest.TestCase):
       got, device_calls = self._audit(min_tiles=1)
     self.assertEqual(device_calls, 0)
     self.assertEqual(got, want)
+
+
+def _spatial_case(name: str) -> tuple[np.ndarray, np.ndarray, dict[str, Any]]:
+  """Returns (ref, cand, audit_leaf keywords) of a leaf of three row tiles."""
+  rng = np.random.default_rng(13)
+  ref = rng.standard_normal((1024, 384)).astype(np.float32)
+  noise = 1e-3 * rng.standard_normal(ref.shape)
+  kwargs: dict[str, Any] = {}
+  match name:
+    case "noise":
+      pass
+    case "spike":
+      noise[100, 5] += 0.5
+    case "small_spike":
+      noise[200, 7] += 4e-3
+    case "relu_zero_blocks":
+      ref = np.maximum(ref, 0.0)
+      noise[ref == 0.0] *= 0.1
+      noise[3, :64] = 1e-3 - ref[3, :64]
+    case "column_energy":
+      x = rng.standard_normal((1024, 64)).astype(np.float32)
+      w = rng.standard_normal((64, 384)) * np.logspace(0, 2, 384)
+      ref = (x @ w.astype(np.float32)).astype(np.float32)
+      noise = noise * np.abs(ref).mean(0)
+    case "wide_column_energy":
+      # The column means of y**2 span about 46 binades, more than
+      # DC_SPATIAL_COLUMN_RANGE.
+      x = rng.standard_normal((1024, 64)).astype(np.float32)
+      w = rng.standard_normal((64, 384)) * np.logspace(0, 7, 384)
+      ref = (x @ w.astype(np.float32)).astype(np.float32)
+      noise = noise * np.abs(ref).mean(0)
+    case "complex":
+      ref = ref[:512] + 1j * rng.standard_normal((512, 384))
+      ref = ref.astype(np.complex64)
+      noise = noise[:512]
+    case "3d":
+      ref = ref.reshape(8, 128, 384)
+      noise = noise.reshape(ref.shape)
+    case "block_format":
+      noise = 1e-2 * ref
+      kwargs["precision"] = sqnr.PrecisionSpec(output_dtype="mxfp8_e4m3")
+    case "wide_range":
+      ref[0, 0] = 1e30
+    case _:
+      raise ValueError(f"Unknown case: {name!r}")
+  return ref, (ref + noise).astype(ref.dtype), kwargs
+
+
+class DcSpatialDeviceTest(parameterized.TestCase):
+  """The derived checks give the host report with the spatial sums on a device."""
+
+  def setUp(self):
+    super().setUp()
+    self.enter_context(mock.patch.dict(sqnr_stats._COMPILED, clear=True))  # pylint: disable=protected-access
+    self.enter_context(
+        mock.patch.object(
+            sqnr_stats,
+            "array_backend",
+            autospec=True,
+            side_effect=_fake_array_backend,
+        )
+    )
+
+  def _audit(
+      self,
+      ref: np.ndarray,
+      cand: np.ndarray,
+      min_tiles: int,
+      corr_min_tiles: int = 1,
+      **kwargs: Any,
+  ) -> tuple[dict[str, Any], int]:
+    report, device_refs = self._audit_shards(
+        [(ref, cand)], min_tiles, corr_min_tiles, **kwargs
+    )
+    return report, len(device_refs)
+
+  def _audit_shards(
+      self,
+      shards: Sequence[tuple[np.ndarray, np.ndarray]],
+      min_tiles: int,
+      corr_min_tiles: int = 1,
+      **kwargs: Any,
+  ) -> tuple[dict[str, Any], list[np.ndarray]]:
+    """Returns (the report, the reference of each `start_dc_spatial` call)."""
+    real = sqnr_stats.DeviceRunner.start_dc_spatial
+    with (
+        mock.patch.object(
+            sqnr,
+            "_device_backend",
+            autospec=True,
+            return_value=_NumpyDevice(kernel_dtype="float32"),
+        ),
+        mock.patch.object(sqnr, "_DC_DEVICE_MIN_TILES", corr_min_tiles),
+        mock.patch.object(sqnr, "_DC_SPATIAL_DEVICE_MIN_TILES", min_tiles),
+        mock.patch.object(
+            sqnr_stats.DeviceRunner,
+            "start_dc_spatial",
+            autospec=True,
+            side_effect=real,
+        ) as spy,
+    ):
+      report = sqnr.audit_leaf(
+          [(r.view(_OnDevice), c.view(_OnDevice)) for r, c in shards],
+          **kwargs,
+      )
+    # The arguments are (runner, dtype, ref, cand, ...).
+    return report.to_dict(), [call.args[2] for call in spy.call_args_list]
+
+  def assert_same_report(self, got: Mapping[str, Any], want: Mapping[str, Any]):
+    # The float32 sums give the float64 host metrics to about 1e-6. The
+    # reasons print them to two decimals, so the test compares their names.
+    self.assertEqual(got.keys(), want.keys())
+    for key, w in want.items():
+      if key == "failed_reasons":
+        self.assertEqual(
+            [r.split(" ")[:2] for r in got[key]],
+            [r.split(" ")[:2] for r in w],
+        )
+      elif isinstance(w, float) and math.isfinite(w):
+        self.assertAlmostEqual(got[key], w, delta=1e-5 * max(1.0, abs(w)))
+      else:
+        self.assertEqual(got[key], w, key)
+
+  @parameterized.parameters(
+      "noise",
+      "spike",
+      "small_spike",
+      "relu_zero_blocks",
+      "column_energy",
+      "complex",
+      "3d",
+      "block_format",
+      "wide_range",
+  )
+  def test_device_sums_give_the_host_report(self, name: str):
+    ref, cand, kwargs = _spatial_case(name)
+    want, host_calls = self._audit(ref, cand, min_tiles=1 << 30, **kwargs)
+    got, device_calls = self._audit(ref, cand, min_tiles=1, **kwargs)
+    self.assertEqual(host_calls, 0)
+    self.assertLen(sqnr._row_tile_slices(ref.shape, 32), device_calls)  # pylint: disable=protected-access
+    self.assert_same_report(got, want)
+
+  def test_wide_range_tile_goes_to_the_host(self):
+    ref, cand, _ = _spatial_case("wide_range")
+    runner = sqnr_stats.DeviceRunner(_NumpyDevice(kernel_dtype="float32"))
+    params = sqnr_stats.dc_spatial_params(
+        a=1.0, b=1e-9, c=0.0, c_col=0.0, shift=0, b_res=1e-9, z_blk=4.0
+    )
+    pending, state = runner.start_dc_spatial(
+        "float32",
+        ref,
+        cand,
+        (slice(0, 2),),
+        0,
+        params,
+        [(23, -125, 127, 0)],
+        block=32,
+        safety=2.0,
+        top=16,
+    )
+    self.assertIsNone(state)
+    self.assertIsNone(runner.finish([pending])[0])
+
+  def test_non_finite_column_variance_sends_the_tile_to_the_host(self):
+    # C of the column check overflows the column variance, while the variance
+    # of the block and spike checks (C = 0) stays finite. The whole tile must
+    # go to the host, not only its column sums.
+    ref, cand, _ = _spatial_case("noise")
+    runner = sqnr_stats.DeviceRunner(_NumpyDevice(kernel_dtype="float32"))
+    params = sqnr_stats.dc_spatial_params(
+        a=1.0, b=1e-9, c=0.0, c_col=3e38, shift=0, b_res=1e-9, z_blk=4.0
+    )
+    length = ref.shape[1]
+    pending, state = runner.start_dc_spatial(
+        "float32",
+        ref,
+        cand,
+        (slice(0, 2),),
+        0,
+        params,
+        [(23, -125, 127, 0)],
+        block=32,
+        safety=2.0,
+        top=16,
+        col=np.ones(length),
+        state=np.zeros(sqnr_stats.dc_column_state_size(length, 1)),
+    )
+    self.assertIsNotNone(state)
+    self.assertIsNone(runner.finish([pending])[0])
+
+  def test_needs_the_device_window_sums(self):
+    ref, cand, _ = _spatial_case("noise")
+    _, device_calls = self._audit(ref, cand, 1, corr_min_tiles=1 << 30)
+    self.assertEqual(device_calls, 0)
+
+  def test_layout_with_few_tiles_takes_the_host_path(self):
+    # The row tiles have 341, 341 and 342 rows, so two layouts. With a
+    # minimum of 2 tiles, only the two tiles of the first layout go to the
+    # device, and the spatial kernel compiles once.
+    ref, cand, _ = _spatial_case("noise")
+    want, _ = self._audit(ref, cand, min_tiles=1 << 30)
+    got, device_calls = self._audit(ref, cand, min_tiles=2)
+    self.assertEqual(device_calls, 2)
+    compiled = [
+        key
+        for key in sqnr_stats._COMPILED  # pylint: disable=protected-access
+        if key[1] is sqnr_stats.dc_spatial_kernel
+    ]
+    self.assertLen(compiled, 1)
+    self.assert_same_report(got, want)
+    _, device_calls = self._audit(ref, cand, min_tiles=3)
+    self.assertEqual(device_calls, 0)
+
+  def test_minimum_is_the_larger_of_the_two_minimums(self):
+    # The window sums need 2 tiles of a layout, so the spatial sums do too,
+    # although their own minimum is 1.
+    ref, cand, _ = _spatial_case("noise")
+    _, device_calls = self._audit(ref, cand, min_tiles=1, corr_min_tiles=2)
+    self.assertEqual(device_calls, 2)
+
+  def test_shard_with_wide_column_energies_takes_the_host_path(self):
+    # The column energies of the second shard span more than
+    # DC_SPATIAL_COLUMN_RANGE binades, so its tiles go to the host. The
+    # first shard (about 13 binades) stays on the device.
+    ref, cand, _ = _spatial_case("column_energy")
+    wide_ref, wide_cand, _ = _spatial_case("wide_column_energy")
+    shards = [(ref, cand), (wide_ref, wide_cand)]
+    want, host_refs = self._audit_shards(shards, min_tiles=1 << 30)
+    got, device_refs = self._audit_shards(shards, min_tiles=1)
+    self.assertEmpty(host_refs)
+    self.assertLen(device_refs, len(sqnr._row_tile_slices(ref.shape, 32)))  # pylint: disable=protected-access
+    self.assertTrue(all(np.shares_memory(r, ref) for r in device_refs))
+    self.assert_same_report(got, want)
+
+  def test_all_zero_tile_stays_on_the_device(self):
+    # Zero rows, as from padding or a dead ReLU, fill the first row tile.
+    ref, cand, _ = _spatial_case("noise")
+    ref[:341] = 0.0
+    cand[:341] = 0.0
+    want, _ = self._audit(ref, cand, min_tiles=1 << 30)
+    real = sqnr._dc_from_spatial_sums  # pylint: disable=protected-access
+    with mock.patch.object(
+        sqnr, "_dc_from_spatial_sums", autospec=True, side_effect=real
+    ) as spy:
+      got, device_calls = self._audit(ref, cand, min_tiles=1)
+    self.assertEqual(device_calls, 3)
+    # Each tile whose sums come back from the device.
+    self.assertEqual(spy.call_count, 3)
+    self.assert_same_report(got, want)
+
+  def test_backend_without_the_ops_takes_the_host_path(self):
+    ref, cand, _ = _spatial_case("noise")
+    want, _ = self._audit(ref, cand, 1 << 30, corr_min_tiles=1 << 30)
+    with mock.patch.object(
+        sqnr_stats.DeviceRunner, "supports", autospec=True, return_value=False
+    ):
+      got, device_calls = self._audit(ref, cand, min_tiles=1)
+    self.assertEqual(device_calls, 0)
+    self.assertEqual(got, want)
+
+  def test_same_layout_compiles_once(self):
+    ref, cand, _ = _spatial_case("noise")
+    self._audit(ref, cand, min_tiles=1)
+    keys = set(sqnr_stats._COMPILED)  # pylint: disable=protected-access
+    # A new noise draw of the same scale keeps the fit, so the same kernels.
+    self._audit(ref, (ref + 1.5 * (cand - ref)).astype(ref.dtype), min_tiles=1)
+    self.assertEqual(set(sqnr_stats._COMPILED), keys)  # pylint: disable=protected-access
 
 
 if __name__ == "__main__":

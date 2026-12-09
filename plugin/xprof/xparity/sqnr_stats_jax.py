@@ -41,9 +41,10 @@ Known limits:
   - The device kernels give the per-tile sums of the fixed-shape passes.
     The window sums of the correlation check also run on the device, for
     float32 kernel dtypes and leaves of at least `sqnr._DC_DEVICE_MIN_TILES`
-    row tiles. The other derived checks whose work depends on the values
-    (the spatial and fit passes) still read each tile to the host. On a large
-    leaf, these host passes take most of the audit time.
+    row tiles. With them, the block-noise, spike and column-noise sums run on
+    the device for leaves of at least `sqnr._DC_SPATIAL_DEVICE_MIN_TILES` row
+    tiles. The fit passes of the derived checks still read each tile to the
+    host. On a large leaf, they take most of the audit time.
 
 This module imports only the standard library, NumPy, ml_dtypes, JAX and the
 xparity `sqnr_stats` module, so standalone benchmark harnesses can carry its

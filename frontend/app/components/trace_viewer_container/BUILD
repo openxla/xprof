@@ -3,6 +3,21 @@ load("//defs:defs.bzl", "sass_binary", "xprof_ng_module")
 package(default_visibility = ["//frontend:internal"])
 
 xprof_ng_module(
+    name = "comments_panel",
+    srcs = ["comments_panel.ts"],
+    assets = [
+        ":comments_panel_css",
+        "comments_panel.ng.html",
+    ],
+    deps = [
+        "//:node_modules/@angular/core",
+        "@org_xprof//frontend/app/common/angular:angular_material_button",
+        "@org_xprof//frontend/app/common/angular:angular_material_icon",
+        "@org_xprof//frontend/app/common/angular:angular_material_tooltip",
+    ],
+)
+
+xprof_ng_module(
     name = "trace_viewer_container",
     srcs = [
         "hlo_mini_graph.ts",
@@ -45,6 +60,13 @@ xprof_ng_module(
         "@org_xprof//frontend/app/components/trace_viewer_v2:app_bundle_ts",
         "@org_xprof//frontend/app/pipes",
     ],
+)
+
+sass_binary(
+    name = "comments_panel_css",
+    src = "comments_panel.scss",
+    # stack = True,
+    sourcemap = False,
 )
 
 sass_binary(

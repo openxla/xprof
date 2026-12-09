@@ -1,0 +1,77 @@
+:host {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 0;
+  font-size: 12px;
+}
+
+.comments-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 10px 12px;
+  border-bottom: 1px solid var(--mat-sys-outline-variant, #f1f3f4);
+}
+
+.comments-title {
+  font-size: 14px;
+  font-weight: 500;
+  color: var(--mat-sys-on-surface, #1f1f1f);
+}
+
+.comments-sub,
+.comments-muted {
+  font-size: 11px;
+  color: var(--mat-sys-on-surface-variant, #5f6368);
+}
+
+button.comments-icon-btn.mat-mdc-icon-button {
+  // Centers the 16px icon in the 28px button.
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  color: var(--mat-sys-on-surface-variant, #444746);
+
+  mat-icon {
+    width: 16px;
+    height: 16px;
+    font-size: 16px;
+    line-height: 16px;
+  }
+}
+
+.comments-body {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  gap: 10px;
+  overflow-y: auto;
+  padding: 10px 12px;
+}
+
+.comments-empty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+  padding: 24px 8px;
+  text-align: center;
+  color: var(--mat-sys-on-surface-variant, #5f6368);
+}
+
+.comments-empty-icon {
+  width: 28px;
+  height: 28px;
+  font-size: 28px;
+  opacity: 0.45;
+}
+
+.comments-empty-title {
+  color: var(--mat-sys-on-surface, #1f1f1f);
+  font-size: 12.5px;
+  font-weight: 500;
+}

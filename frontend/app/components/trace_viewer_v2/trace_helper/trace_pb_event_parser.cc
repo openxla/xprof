@@ -6,8 +6,10 @@
 #endif
 
 #include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <deque>
 #include <limits>
 #include <memory>
@@ -20,6 +22,7 @@
 #include "absl/container/flat_hash_map.h"
 #include "absl/container/flat_hash_set.h"
 #include "absl/functional/any_invocable.h"
+#include "absl/status/status.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/match.h"
 #include "absl/strings/string_view.h"
@@ -39,8 +42,28 @@
 #include "plugin/xprof/protobuf/trace_data_response.pb.h"
 
 namespace traceviewer {
-
 namespace {
+
+struct SavedCompactionFlags {
+  bool full_trace_loaded = false;
+  bool is_compacted = false;
+  bool window_at_full_resolution = true;
+};
+
+SavedCompactionFlags SaveCompactionFlags(const Timeline& timeline) {
+  return {
+      .full_trace_loaded = timeline.full_trace_loaded(),
+      .is_compacted = timeline.is_compacted(),
+      .window_at_full_resolution = timeline.window_at_full_resolution(),
+  };
+}
+
+void RestoreCompactionFlags(const SavedCompactionFlags& saved,
+                            Timeline& timeline) {
+  timeline.set_full_trace_loaded(saved.full_trace_loaded);
+  timeline.set_is_compacted(saved.is_compacted);
+  timeline.set_window_at_full_resolution(saved.window_at_full_resolution);
+}
 
 #ifdef __EMSCRIPTEN__
 std::optional<std::pair<Milliseconds, Milliseconds>> ParseVisibleRangeFromUrl(
@@ -56,21 +79,16 @@ std::optional<std::pair<Milliseconds, Milliseconds>> ParseVisibleRangeFromUrl(
 }
 #endif
 
-void DispatchResponseDetails(const xprof::TraceDataResponse& response,
-                             bool& mpmd_pipeline_view) {
-  if (response.details_size() <= 0) {
+#ifdef __EMSCRIPTEN__
+void DispatchDetailsEvent(
+    absl::Span<const std::pair<std::string, bool>> details) {
+  if (details.empty()) {
     return;
   }
-  for (const auto& detail : response.details()) {
-    if (detail.name() == "mpmd_pipeline_view") {
-      mpmd_pipeline_view = detail.value();
-    }
-  }
-#ifdef __EMSCRIPTEN__
   emscripten::val details_map = emscripten::val::global("Map").new_();
-  for (const auto& detail : response.details()) {
-    details_map.call<void>("set", emscripten::val(detail.name()),
-                           emscripten::val(detail.value()));
+  for (const auto& [name, value] : details) {
+    details_map.call<void>("set", emscripten::val(name),
+                           emscripten::val(value));
   }
   emscripten::val detail_obj = emscripten::val::object();
   detail_obj.set("details", details_map);
@@ -82,47 +100,29 @@ void DispatchResponseDetails(const xprof::TraceDataResponse& response,
       emscripten::val::global("CustomEvent")
           .new_(emscripten::val("details_received"), event_init);
   emscripten::val::global("window").call<void>("dispatchEvent", event);
-#endif
 }
+#endif
 
-ParsedTraceEvents ParseCompressedTraceEvents(
-    uintptr_t data_ptr, size_t data_size,
-    std::optional<std::pair<Milliseconds, Milliseconds>>
-        visible_range_from_url) {
-  absl::string_view buffer_data(reinterpret_cast<const char*>(data_ptr),
-                                data_size);
-  ParsedTraceEvents result;
-  absl::StatusOr<std::string> decompressed_proto =
-      tensorflow::profiler::ZstdCompression::Decompress(buffer_data);
-  if (!decompressed_proto.ok()) {
-    return result;
+void DispatchResponseDetails(const xprof::TraceDataResponse& response,
+                             bool& mpmd_pipeline_view) {
+  if (response.details_size() <= 0) {
+    return;
   }
-
-  xprof::TraceDataResponse response;
-  if (!response.ParseFromString(*decompressed_proto)) {
-    return result;
-  }
-  // Free decompressed proto memory early to reduce peak memory usage.
-  std::string().swap(*decompressed_proto);
-
-  DispatchResponseDetails(response, result.mpmd_pipeline_view);
-  ProcessMetadataEvents(response, result);
-  ProcessCompleteEvents(response, result);
-  ProcessAsyncEvents(response, result);
-  ProcessCounterEvents(response, result);
-
-  if (response.has_full_timespan_start_ps() &&
-      response.has_full_timespan_end_ps()) {
-    const Milliseconds start_ms = response.full_timespan_start_ps() / 1e9;
-    const Milliseconds end_ms = response.full_timespan_end_ps() / 1e9;
-    if (start_ms <= end_ms) {
-      result.full_timespan = std::make_pair(start_ms, end_ms);
+#ifdef __EMSCRIPTEN__
+  std::vector<std::pair<std::string, bool>> details;
+  details.reserve(response.details_size());
+#endif
+  for (const xprof::DetailItem& detail : response.details()) {
+    if (detail.name() == "mpmd_pipeline_view") {
+      mpmd_pipeline_view = detail.value();
     }
+#ifdef __EMSCRIPTEN__
+    details.emplace_back(detail.name(), detail.value());
+#endif
   }
-
-  result.visible_range_from_url = visible_range_from_url;
-
-  return result;
+#ifdef __EMSCRIPTEN__
+  DispatchDetailsEvent(details);
+#endif
 }
 
 struct FrameSummary {
@@ -380,6 +380,53 @@ IncrementalParserSession& GetIncrementalSession() {
   return *session;
 }
 
+constexpr uint64_t kPackedFlagBegin = 1ULL << 0;
+constexpr uint64_t kPackedFlagEnd = 1ULL << 1;
+constexpr uint64_t kPackedFlagExtraMeta = 1ULL << 2;
+constexpr uint64_t kPackedFlagNsScaled = 1ULL << 3;
+
+constexpr uint64_t kExtraMetaHasFlow = 1ULL << 0;
+constexpr uint64_t kExtraMetaGroupChanged = 1ULL << 1;
+constexpr uint64_t kExtraMetaHasHloOp = 1ULL << 2;
+constexpr uint64_t kExtraMetaHasHloModule = 1ULL << 3;
+
+// Extra per-event metadata stored in cached complete-event blocks and carried
+// across burst coalescing into decoded flame events.
+struct CachedEventExtraMeta {
+  int64_t group_id = -1;
+  uint32_t hlo_op_ref = 0;
+  uint32_t hlo_module_ref = 0;
+};
+
+struct ResolvedSeriesEventMeta {
+  uint64_t flow_id = 0;
+  uint32_t flow_category = 0;
+  uint32_t serial = 0;
+  CachedEventExtraMeta extra;
+};
+
+uint32_t ResolvePositiveRef(int32_t ref) {
+  return ref > 0 ? static_cast<uint32_t>(ref) : 0U;
+}
+
+ResolvedSeriesEventMeta ResolveSeriesEventMeta(
+    SeriesEventMetadataCursor& meta_cursor, int event_idx) {
+  const xprof::TraceEventMetadata* const ev_meta =
+      meta_cursor.MetadataAt(event_idx);
+  ResolvedSeriesEventMeta resolved;
+  resolved.extra.group_id =
+      ResolveSeriesEventGroupId(meta_cursor, event_idx, ev_meta);
+  if (ev_meta != nullptr) {
+    resolved.flow_id = ev_meta->flow_id();
+    resolved.flow_category = ev_meta->flow_category();
+    resolved.serial = ev_meta->serial();
+    resolved.extra.hlo_op_ref = ResolvePositiveRef(ev_meta->hlo_op_ref());
+    resolved.extra.hlo_module_ref =
+        ResolvePositiveRef(ev_meta->hlo_module_ref());
+  }
+  return resolved;
+}
+
 void AppendCompleteSeriesSliceToBlockCache(
     IncrementalParserSession& session, const xprof::TraceEventSeries& series,
     size_t slice_start_idx, size_t slice_count, uint64_t running_ts_ps) {
@@ -388,7 +435,9 @@ void AppendCompleteSeriesSliceToBlockCache(
   }
   const ProcessId pid = series.metadata().process_id();
   const ThreadId tid = series.metadata().thread_id();
+  const uint32_t default_name_ref = series.metadata().name_ref();
   const size_t slice_end_idx = slice_start_idx + slice_count;
+  SeriesEventMetadataCursor meta_cursor(series);
 
   for (size_t b_start = slice_start_idx; b_start < slice_end_idx;
        b_start += kCachedBlockEvents) {
@@ -402,6 +451,7 @@ void AppendCompleteSeriesSliceToBlockCache(
     block.packed_events.reserve(block.event_count * 7);
 
     uint32_t prev_serial = 0;
+    int64_t prev_group_id = -1;
     for (size_t idx = b_start; idx < b_end; ++idx) {
       const int i = static_cast<int>(idx);
       const uint64_t d_ts = series.deltas(i);
@@ -411,7 +461,8 @@ void AppendCompleteSeriesSliceToBlockCache(
         block.base_ts_ps = running_ts_ps;
       }
 
-      const uint64_t raw_dur_ps = series.durations(i);
+      const uint64_t raw_dur_ps =
+          i < series.durations_size() ? series.durations(i) : 0ULL;
       const uint64_t dur_ps = raw_dur_ps & ~kDurationPhaseMask;
       const bool is_begin = (raw_dur_ps & kDurationPhaseBeginBit) != 0;
       const bool is_end = (raw_dur_ps & kDurationPhaseEndBit) != 0;
@@ -421,30 +472,58 @@ void AppendCompleteSeriesSliceToBlockCache(
         block.has_split_events = true;
       }
 
-      const auto& ev_meta = series.event_metadata(i);
-      const bool has_flow = (ev_meta.flow_id() != 0);
+      const ResolvedSeriesEventMeta meta =
+          ResolveSeriesEventMeta(meta_cursor, i);
+      const bool has_flow = (meta.flow_id != 0ULL);
+      const bool group_changed = (meta.extra.group_id != prev_group_id);
+      const bool has_hlo_op = (meta.extra.hlo_op_ref != 0U);
+      const bool has_hlo_module = (meta.extra.hlo_module_ref != 0U);
+      const uint64_t extra_flags =
+          (has_flow ? kExtraMetaHasFlow : 0ULL) |
+          (group_changed ? kExtraMetaGroupChanged : 0ULL) |
+          (has_hlo_op ? kExtraMetaHasHloOp : 0ULL) |
+          (has_hlo_module ? kExtraMetaHasHloModule : 0ULL);
+      const bool has_extra_meta = (extra_flags != 0ULL);
+
       const bool ns_scaled =
           (delta_ts_ps % 1000ULL == 0) && (dur_ps % 1000ULL == 0);
       const uint64_t packed_delta_ts =
           ns_scaled ? (delta_ts_ps / 1000ULL) : delta_ts_ps;
       const uint64_t packed_dur = ns_scaled ? (dur_ps / 1000ULL) : dur_ps;
       const uint64_t dur_and_flags =
-          (packed_dur << 4) | (is_begin ? 1ULL : 0ULL) |
-          (is_end ? 2ULL : 0ULL) | (has_flow ? 4ULL : 0ULL) |
-          (ns_scaled ? 8ULL : 0ULL);
-      const uint32_t name_ref = series.name_refs(i);
-      const uint32_t serial = ev_meta.serial();
+          (packed_dur << 4) | (is_begin ? kPackedFlagBegin : 0ULL) |
+          (is_end ? kPackedFlagEnd : 0ULL) |
+          (has_extra_meta ? kPackedFlagExtraMeta : 0ULL) |
+          (ns_scaled ? kPackedFlagNsScaled : 0ULL);
+      const uint32_t name_ref =
+          i < series.name_refs_size() ? series.name_refs(i) : default_name_ref;
       const int64_t serial_delta =
-          static_cast<int64_t>(serial) - static_cast<int64_t>(prev_serial);
-      prev_serial = serial;
+          static_cast<int64_t>(meta.serial) - static_cast<int64_t>(prev_serial);
+      prev_serial = meta.serial;
 
       AppendVarint64(block.packed_events, packed_delta_ts);
       AppendVarint64(block.packed_events, dur_and_flags);
       AppendVarint64(block.packed_events, name_ref);
       AppendVarint64(block.packed_events, ZigZagEncode64(serial_delta));
-      if (has_flow) {
-        AppendVarint64(block.packed_events, ev_meta.flow_id());
-        AppendVarint64(block.packed_events, ev_meta.flow_category());
+      if (has_extra_meta) {
+        AppendVarint64(block.packed_events, extra_flags);
+        if (has_flow) {
+          AppendVarint64(block.packed_events, meta.flow_id);
+          AppendVarint64(block.packed_events, meta.flow_category);
+        }
+        if (group_changed) {
+          const int64_t group_delta =
+              static_cast<int64_t>(static_cast<uint64_t>(meta.extra.group_id) -
+                                   static_cast<uint64_t>(prev_group_id));
+          prev_group_id = meta.extra.group_id;
+          AppendVarint64(block.packed_events, ZigZagEncode64(group_delta));
+        }
+        if (has_hlo_op) {
+          AppendVarint64(block.packed_events, meta.extra.hlo_op_ref);
+        }
+        if (has_hlo_module) {
+          AppendVarint64(block.packed_events, meta.extra.hlo_module_ref);
+        }
       }
     }
 
@@ -493,6 +572,7 @@ void AppendFlameEvent(ParsedTraceEvents& batch, ProcessId pid, ThreadId tid,
                       Phase phase, uint64_t start_ps, uint64_t dur_ps,
                       uint32_t name_ref, std::optional<uint32_t> serial,
                       uint64_t flow_id, uint32_t flow_category,
+                      const CachedEventExtraMeta& extra_meta,
                       absl::Span<const std::string> interned_strings) {
   TraceEvent ev;
   ev.ph = phase;
@@ -519,6 +599,12 @@ void AppendFlameEvent(ParsedTraceEvents& batch, ProcessId pid, ThreadId tid,
     ev.serial = 0;
     ev.has_serial = false;
   }
+  if (extra_meta.group_id >= 0) {
+    ev.group_id = extra_meta.group_id;
+    ev.has_group_id = true;
+  }
+  AddHloArgsFromRefs(extra_meta.hlo_op_ref, extra_meta.hlo_module_ref,
+                     interned_strings, ev);
   ev.event_id = GenerateEventId(ev.name, ev.ts, ev.dur);
   // Flows are registered by DataProvider from flame events carrying
   // `has_flow_id`, so they are not duplicated into `flow_events` here.
@@ -534,9 +620,10 @@ bool OverlapsSubsequentEvent(const IncrementalParserSession& session,
     const uint8_t* peek = next_p;
     const uint64_t next_packed_delta = ReadVarint64(peek, end);
     const uint64_t next_dur_and_flags = ReadVarint64(peek, end);
-    const uint64_t next_delta_ps = ((next_dur_and_flags & 8ULL) != 0)
-                                       ? (next_packed_delta * 1000ULL)
-                                       : next_packed_delta;
+    const uint64_t next_delta_ps =
+        ((next_dur_and_flags & kPackedFlagNsScaled) != 0)
+            ? (next_packed_delta * 1000ULL)
+            : next_packed_delta;
     return dur_ps > next_delta_ps;
   }
   if (dur_ps > 0 && block_idx + 1 < session.cached_complete_blocks.size()) {
@@ -565,7 +652,7 @@ class LeafBurstCoalescer {
         emitted_(emitted) {}
 
   void Add(uint64_t bin, uint64_t start_ps, uint64_t dur_ps, uint32_t name_ref,
-           uint32_t serial) {
+           uint32_t serial, const CachedEventExtraMeta& extra_meta) {
     const uint64_t end_ps = start_ps + dur_ps;
     uint64_t gap_ps = 0;
     if (in_burst_) {
@@ -574,8 +661,8 @@ class LeafBurstCoalescer {
           std::max<uint64_t>(active_dur_ps_, 500000ULL);
       const uint64_t max_allowed_gap_ps =
           std::min<uint64_t>(min_bin_ps_ / 4, active_floor_ps);
-      if (bin != bin_ || gap_ps > max_allowed_gap_ps ||
-          gap_ps_ + gap_ps > active_floor_ps) {
+      if (bin != bin_ || extra_meta.group_id != extra_meta_.group_id ||
+          gap_ps > max_allowed_gap_ps || gap_ps_ + gap_ps > active_floor_ps) {
         Flush();
       }
     }
@@ -583,6 +670,7 @@ class LeafBurstCoalescer {
       in_burst_ = true;
       count_ = 1;
       bin_ = bin;
+      extra_meta_ = extra_meta;
       start_ps_ = start_ps;
       end_ps_ = end_ps;
       active_dur_ps_ = dur_ps;
@@ -604,6 +692,8 @@ class LeafBurstCoalescer {
       dom_dur_ps_ = dur_ps;
       dom_name_ref_ = name_ref;
       dom_serial_ = serial;
+      extra_meta_.hlo_op_ref = extra_meta.hlo_op_ref;
+      extra_meta_.hlo_module_ref = extra_meta.hlo_module_ref;
     }
   }
 
@@ -617,7 +707,7 @@ class LeafBurstCoalescer {
         count_ == 1 ? std::make_optional(dom_serial_) : std::nullopt;
     AppendFlameEvent(batch_, pid_, tid_, Phase::kComplete, start_ps_, dur_ps,
                      dom_name_ref_, serial, /*flow_id=*/0, /*flow_category=*/0,
-                     interned_strings_);
+                     extra_meta_, interned_strings_);
     ++emitted_;
     in_burst_ = false;
     count_ = 0;
@@ -634,6 +724,7 @@ class LeafBurstCoalescer {
   bool in_burst_ = false;
   size_t count_ = 0;
   uint64_t bin_ = 0;
+  CachedEventExtraMeta extra_meta_;
   uint64_t start_ps_ = 0;
   uint64_t end_ps_ = 0;
   uint64_t active_dur_ps_ = 0;
@@ -665,6 +756,7 @@ size_t DecodeCachedCompleteBlock(IncrementalParserSession& session,
   const uint8_t* end = p + block.packed_events.size();
   uint64_t current_ts_ps = block.base_ts_ps;
   uint32_t prev_serial = 0;
+  CachedEventExtraMeta extra_meta;
   size_t emitted = 0;
 
   uint64_t filter_start_ps = 0;
@@ -694,7 +786,7 @@ size_t DecodeCachedCompleteBlock(IncrementalParserSession& session,
     ++raw_events_scanned;
     const uint64_t packed_delta_ts = ReadVarint64(p, end);
     const uint64_t dur_and_flags = ReadVarint64(p, end);
-    const bool ns_scaled = (dur_and_flags & 8ULL) != 0;
+    const bool ns_scaled = (dur_and_flags & kPackedFlagNsScaled) != 0;
     const uint64_t delta_ts_ps =
         ns_scaled ? (packed_delta_ts * 1000ULL) : packed_delta_ts;
     if (i > 0) {
@@ -706,12 +798,28 @@ size_t DecodeCachedCompleteBlock(IncrementalParserSession& session,
         static_cast<uint32_t>(static_cast<int64_t>(prev_serial) + serial_delta);
     prev_serial = serial;
 
-    const bool has_flow = (dur_and_flags & 4ULL) != 0;
     uint64_t flow_id = 0;
     uint32_t flow_category = 0;
-    if (has_flow) {
-      flow_id = ReadVarint64(p, end);
-      flow_category = static_cast<uint32_t>(ReadVarint64(p, end));
+    extra_meta.hlo_op_ref = 0U;
+    extra_meta.hlo_module_ref = 0U;
+    if ((dur_and_flags & kPackedFlagExtraMeta) != 0) {
+      const uint64_t extra_flags = ReadVarint64(p, end);
+      if ((extra_flags & kExtraMetaHasFlow) != 0) {
+        flow_id = ReadVarint64(p, end);
+        flow_category = static_cast<uint32_t>(ReadVarint64(p, end));
+      }
+      if ((extra_flags & kExtraMetaGroupChanged) != 0) {
+        const int64_t group_delta = ZigZagDecode64(ReadVarint64(p, end));
+        extra_meta.group_id =
+            static_cast<int64_t>(static_cast<uint64_t>(extra_meta.group_id) +
+                                 static_cast<uint64_t>(group_delta));
+      }
+      if ((extra_flags & kExtraMetaHasHloOp) != 0) {
+        extra_meta.hlo_op_ref = static_cast<uint32_t>(ReadVarint64(p, end));
+      }
+      if ((extra_flags & kExtraMetaHasHloModule) != 0) {
+        extra_meta.hlo_module_ref = static_cast<uint32_t>(ReadVarint64(p, end));
+      }
     }
 
     const uint64_t packed_dur = dur_and_flags >> 4;
@@ -725,8 +833,9 @@ size_t DecodeCachedCompleteBlock(IncrementalParserSession& session,
       }
     }
 
-    const bool is_begin = (dur_and_flags & 1ULL) != 0;
-    const bool is_end = (dur_and_flags & 2ULL) != 0;
+    const bool has_flow = (flow_id != 0ULL);
+    const bool is_begin = (dur_and_flags & kPackedFlagBegin) != 0;
+    const bool is_end = (dur_and_flags & kPackedFlagEnd) != 0;
     if (min_bin_ps > 0) {
       std::vector<uint64_t>& parent_ends = *parent_ends_ptr;
       bool parent_boundary_crossed = false;
@@ -752,7 +861,8 @@ size_t DecodeCachedCompleteBlock(IncrementalParserSession& session,
             current_ts_ps >= filter_start_ps
                 ? (current_ts_ps - filter_start_ps) / min_bin_ps
                 : 0ULL;
-        burst_coalescer.Add(bin, current_ts_ps, dur_ps, name_ref, serial);
+        burst_coalescer.Add(bin, current_ts_ps, dur_ps, name_ref, serial,
+                            extra_meta);
         continue;
       }
 
@@ -774,7 +884,7 @@ size_t DecodeCachedCompleteBlock(IncrementalParserSession& session,
                             ? Phase::kDurationBegin
                             : (is_end ? Phase::kDurationEnd : Phase::kComplete);
     AppendFlameEvent(batch, block.pid, block.tid, phase, current_ts_ps, dur_ps,
-                     name_ref, serial, flow_id, flow_category,
+                     name_ref, serial, flow_id, flow_category, extra_meta,
                      interned_strings);
     ++emitted;
   }
@@ -954,7 +1064,8 @@ bool ActivateNextCompressedFrame(IncrementalParserSession& session,
 }
 
 bool UnmarshalProcessSliceBounded(IncrementalParserSession& session,
-                                  ProcessId pid, size_t max_events_budget,
+                                  ProcessId pid, bool full_fidelity_mode,
+                                  size_t max_events_budget,
                                   size_t max_raw_events_budget,
                                   absl::Time step_deadline, bool& made_progress,
                                   size_t& events_unmarshaled,
@@ -1016,7 +1127,7 @@ bool UnmarshalProcessSliceBounded(IncrementalParserSession& session,
       const size_t before = batch.flame_events.size();
       size_t count = 0;
       const bool can_use_overview_fast_path =
-          !session.filter_range_ps.has_value() &&
+          !full_fidelity_mode && !session.filter_range_ps.has_value() &&
           session.recording_frame_summaries && session.can_build_trace_store &&
           total_in_series > 8192;
       if (can_use_overview_fast_path) {
@@ -1530,9 +1641,9 @@ bool StepIncrementalTraceEvents(size_t max_events_per_step,
 
     const ProcessId pid = session.active_pids[session.next_pid_idx];
     const bool pid_finished = UnmarshalProcessSliceBounded(
-        session, pid, max_events_per_step, max_raw_events_per_step,
-        step_deadline, made_progress, events_unmarshaled, raw_events_scanned,
-        batch);
+        session, pid, /*full_fidelity_mode=*/timeline.full_fidelity_mode(),
+        max_events_per_step, max_raw_events_per_step, step_deadline,
+        made_progress, events_unmarshaled, raw_events_scanned, batch);
     any_processed = true;
     if (pid_finished) {
       ++session.next_pid_idx;
@@ -1677,6 +1788,8 @@ bool FinishIncrementalTraceEvents(DataProvider& data_provider,
     return timeline.full_trace_loaded();
   }
   session.in_finish_drain = true;
+  // NOMUTANTS(AOR): Drain batch-size hint; loop terminates identically for any
+  // positive step size.
   constexpr size_t kFinishMaxEventsPerStep = 131072;
   while (StepIncrementalTraceEvents(kFinishMaxEventsPerStep, data_provider,
                                     timeline)) {
@@ -1709,8 +1822,8 @@ bool FinishIncrementalTraceEvents(DataProvider& data_provider,
   timeline.set_full_trace_loaded(is_unfiltered_full_load &&
                                  !upstream_compacted);
   timeline.set_is_compacted(upstream_compacted);
-  timeline.set_window_at_full_resolution(
-      !upstream_compacted || data_provider.last_load_was_refetch());
+  timeline.set_window_at_full_resolution(!upstream_compacted ||
+                                         data_provider.last_load_was_refetch());
   if (is_unfiltered_full_load) {
     timeline.MarkCurrentDataAsFullOverview(
         Timeline::OverviewBudgetCompaction::kCompactIfOverBudget);
@@ -1778,32 +1891,66 @@ bool RestoreFullTraceOverviewIfAvailable() {
 void ParseAndProcessCompressedTraceEvents(
     uintptr_t data_ptr, size_t data_size,
     std::optional<std::pair<Milliseconds, Milliseconds>> visible_range_from_url,
-    DataProvider& data_provider, Timeline& timeline) {
+    DataProvider& data_provider, Timeline& timeline,
+    BufferOwnership ownership) {
+  const auto free_input_if_owned = [&]() {
+    if (ownership == BufferOwnership::kTakeOwnershipAndFree && data_ptr != 0) {
+      std::free(reinterpret_cast<void*>(data_ptr));
+      data_ptr = 0;
+    }
+  };
   if (visible_range_from_url.has_value() &&
       timeline.ShouldIgnoreStaleFilteredRefetch()) {
+    free_input_if_owned();
     timeline.set_is_incremental_loading(false);
     return;
   }
+  const auto finish_empty = [&]() {
+    free_input_if_owned();
+    if (!timeline.is_incremental_loading() && !data_provider.HasKnownTracks()) {
+      data_provider.ProcessTraceEvents(xprof::TraceDataResponse{}, timeline,
+                                       std::nullopt);
+    }
+    timeline.set_is_incremental_loading(false);
+    timeline.RequestRedraw();
+  };
+  if (data_ptr == 0 || data_size == 0) {
+    finish_empty();
+    return;
+  }
+  absl::string_view buffer_data(reinterpret_cast<const char*>(data_ptr),
+                                data_size);
+
   const bool is_initial_load =
       (timeline.last_fetch_request_range() == TimeRange::Zero());
   GetIncrementalSession().ClearPersistentCache();
-  const ParsedTraceEvents parsed_events =
-      ParseCompressedTraceEvents(data_ptr, data_size, visible_range_from_url);
-  const bool has_url_range = parsed_events.visible_range_from_url.has_value();
-  const bool is_overview_load =
-      is_initial_load && !has_url_range && timeline.incremental_fetch_enabled();
-  timeline.set_full_trace_loaded(!timeline.incremental_fetch_enabled() &&
-                                 !has_url_range);
-  timeline.set_is_compacted(is_overview_load);
-  timeline.set_window_at_full_resolution(!is_overview_load);
-  data_provider.ProcessTraceEvents(parsed_events, timeline);
+
+  const SavedCompactionFlags saved_flags = SaveCompactionFlags(timeline);
+  SetCompactionFlagsForLoad(
+      {.is_initial_load = is_initial_load,
+       .has_url_range = visible_range_from_url.has_value()},
+      timeline);
+
+  std::vector<std::pair<std::string, bool>> extracted_details;
+  if (!data_provider.ProcessCompressedTraceEvents(
+          buffer_data, timeline, visible_range_from_url, &extracted_details,
+          free_input_if_owned)) {
+    RestoreCompactionFlags(saved_flags, timeline);
+    finish_empty();
+    return;
+  }
+  free_input_if_owned();
+  timeline.set_time_axis_unit(TimeAxisUnit::kTime);
+
+#ifdef __EMSCRIPTEN__
+  DispatchDetailsEvent(extracted_details);
+#endif
 
   if (is_initial_load) {
     if (visible_range_from_url.has_value()) {
-      const Milliseconds start = visible_range_from_url->first;
-      const Milliseconds end = visible_range_from_url->second;
       timeline.InitializeLastFetchRequestRange(
-          {MillisToMicros(start), MillisToMicros(end)});
+          {MillisToMicros(visible_range_from_url->first),
+           MillisToMicros(visible_range_from_url->second)});
     } else {
       timeline.InitializeLastFetchRequestRange(timeline.data_time_range());
     }
@@ -1813,30 +1960,135 @@ void ParseAndProcessCompressedTraceEvents(
   timeline.RequestRedraw();
 }
 
+namespace {
+
+constexpr size_t kMaxCompressedSearchResultsBytes = 8ULL * 1024 * 1024;
+constexpr size_t kMaxDecompressedSearchResultsBytes = 64ULL * 1024 * 1024;
+constexpr size_t kSearchDecompressChunkBytes = 256ULL * 1024;
+
+ParsedTraceEvents ParseCompressedSearchResultsBytes(
+    absl::string_view compressed_bytes,
+    size_t max_decompressed_bytes = kMaxDecompressedSearchResultsBytes) {
+  ParsedTraceEvents parsed_events;
+  if (compressed_bytes.empty()) {
+    return parsed_events;
+  }
+  std::string decompressed_wire;
+  {
+    tensorflow::profiler::ZstdDecompressorContext dctx(
+        kSearchDecompressChunkBytes);
+    const absl::Status status = dctx.DecompressStream(
+        compressed_bytes,
+        [&](absl::string_view chunk) -> absl::Status {
+          if (chunk.size() > max_decompressed_bytes ||
+              decompressed_wire.size() >
+                  max_decompressed_bytes - chunk.size()) {
+            return absl::ResourceExhaustedError(
+                "Decompressed search results exceed byte cap.");
+          }
+          decompressed_wire.append(chunk.data(), chunk.size());
+          return absl::OkStatus();
+        });
+    if (!status.ok()) {
+      return parsed_events;
+    }
+  }
+  xprof::TraceDataResponse response;
+  if (!response.ParseFromString(decompressed_wire)) {
+    return parsed_events;
+  }
+  std::string().swap(decompressed_wire);
+
+  ProcessMetadataEvents(response, parsed_events);
+  ProcessCompleteEvents(response, parsed_events);
+  ProcessAsyncEvents(response, parsed_events);
+  // Timeline::SetSearchResults never consumes counter_events.
+  return parsed_events;
+}
+
+}  // namespace
+
+ParsedTraceEvents ParseCompressedSearchResultsForTest(
+    absl::string_view compressed_bytes, size_t max_decompressed_bytes) {
+  return ParseCompressedSearchResultsBytes(compressed_bytes,
+                                           max_decompressed_bytes);
+}
+
 #ifdef __EMSCRIPTEN__
 void ParseAndProcessCompressedTraceEvents(
     uintptr_t data_ptr, size_t data_size,
     const emscripten::val& visible_range_from_url, DataProvider& data_provider,
-    Timeline& timeline) {
+    Timeline& timeline, BufferOwnership ownership) {
   ParseAndProcessCompressedTraceEvents(
       data_ptr, data_size, ParseVisibleRangeFromUrl(visible_range_from_url),
-      data_provider, timeline);
+      data_provider, timeline, ownership);
 }
 
 void ParseAndProcessCompressedTraceEvents(
     uintptr_t data_ptr, size_t data_size,
-    const emscripten::val& visible_range_from_url) {
-  ParseAndProcessCompressedTraceEvents(data_ptr, data_size,
-                                       visible_range_from_url,
-                                       Application::Instance().data_provider(),
-                                       Application::Instance().timeline());
+    const emscripten::val& visible_range_from_url, BufferOwnership ownership) {
+  ParseAndProcessCompressedTraceEvents(
+      data_ptr, data_size, visible_range_from_url,
+      Application::Instance().data_provider(),
+      Application::Instance().timeline(), ownership);
+}
+
+namespace {
+
+ParsedTraceEvents ParseCompressedSearchResults(
+    const emscripten::val& compressed_data) {
+  if (compressed_data.isNull() || compressed_data.isUndefined()) {
+    return {};
+  }
+  const bool is_array_or_view =
+      compressed_data.isArray() ||
+      emscripten::val::global("ArrayBuffer")
+          .call<bool>("isView", compressed_data);
+  if (!is_array_or_view) {
+    return {};
+  }
+  const emscripten::val length_val = compressed_data["length"];
+  if (!length_val.isNumber()) {
+    return {};
+  }
+  const double raw_length = length_val.as<double>();
+  if (!std::isfinite(raw_length) || raw_length <= 0.0 ||
+      std::trunc(raw_length) != raw_length ||
+      raw_length > static_cast<double>(kMaxCompressedSearchResultsBytes)) {
+    return {};
+  }
+  const std::vector<uint8_t> compressed_bytes =
+      emscripten::convertJSArrayToNumberVector<uint8_t>(compressed_data);
+  return ParseCompressedSearchResultsBytes(absl::string_view(
+      reinterpret_cast<const char*>(compressed_bytes.data()),
+      compressed_bytes.size()));
+}
+
+}  // namespace
+
+void SetCompressedSearchResultsInWasm(const emscripten::val& compressed_data,
+                                      Timeline& timeline) {
+  timeline.SetSearchResults(ParseCompressedSearchResults(compressed_data));
+  timeline.RequestRedraw();
+}
+
+void SetCompressedSearchResultsInWasm(const emscripten::val& compressed_data) {
+  if (!Application::Instance().IsInitialized()) {
+    return;
+  }
+  SetCompressedSearchResultsInWasm(compressed_data,
+                                   Application::Instance().timeline());
 }
 
 EMSCRIPTEN_BINDINGS(trace_pb_event_parser) {
   emscripten::function(
       "processCompressedTraceEvents",
-      static_cast<void (*)(uintptr_t, size_t, const emscripten::val&)>(
-          &traceviewer::ParseAndProcessCompressedTraceEvents));
+      +[](uintptr_t data_ptr, size_t data_size,
+          const emscripten::val& visible_range_from_url) {
+        traceviewer::ParseAndProcessCompressedTraceEvents(
+            data_ptr, data_size, visible_range_from_url,
+            traceviewer::BufferOwnership::kBorrowed);
+      });
   emscripten::function("beginIncrementalTraceEvents",
                        static_cast<void (*)(const emscripten::val&)>(
                            &traceviewer::BeginIncrementalTraceEvents));
@@ -1866,6 +2118,9 @@ EMSCRIPTEN_BINDINGS(trace_pb_event_parser) {
   emscripten::function("restoreFullTraceOverviewIfAvailable",
                        static_cast<bool (*)()>(
                            &traceviewer::RestoreFullTraceOverviewIfAvailable));
+  emscripten::function("setCompressedSearchResultsInWasm",
+                       static_cast<void (*)(const emscripten::val&)>(
+                           &traceviewer::SetCompressedSearchResultsInWasm));
 }
 #endif
 

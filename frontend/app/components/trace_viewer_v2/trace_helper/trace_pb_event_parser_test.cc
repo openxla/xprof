@@ -8,6 +8,8 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
 #include <optional>
 #include <string>
 #include <utility>
@@ -15,10 +17,13 @@
 
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
+#include "absl/container/flat_hash_map.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
+#include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
 #include "absl/time/time.h"
+#include "tsl/profiler/lib/context_types.h"
 #include "xprof/convert/trace_viewer/delta_series/zstd_compression.h"
 #include "frontend/app/components/trace_viewer_v2/color/colors.h"
 #include "frontend/app/components/trace_viewer_v2/event_data.h"
@@ -26,14 +31,20 @@
 #include "frontend/app/components/trace_viewer_v2/timeline/data_provider.h"
 #include "frontend/app/components/trace_viewer_v2/timeline/time_range.h"
 #include "frontend/app/components/trace_viewer_v2/timeline/timeline.h"
+#include "frontend/app/components/trace_viewer_v2/trace_helper/trace_event.h"
+#ifdef __EMSCRIPTEN__
+#include "frontend/app/components/trace_viewer_v2/trace_helper/trace_event_parser_core.h"
+#endif
 #include "plugin/xprof/protobuf/trace_data_response.pb.h"
 
 namespace traceviewer {
 namespace {
 
+using ::testing::AllOf;
 using ::testing::Contains;
 using ::testing::Each;
 using ::testing::Eq;
+using ::testing::Field;
 using ::testing::Not;
 
 constexpr uint64_t kDurationPhaseBeginBit = 1ULL << 61;
@@ -99,6 +110,7 @@ class IncrementalCacheCleanup {
       return;
     }
     cleared_ = true;
+    SetMaxCachedPackedBytesForTest(512ULL * 1024 * 1024);
     SetIncrementalStepTimeBudgetForTest(absl::Milliseconds(8));
     SetIncrementalStepClockForTest(nullptr);
     // Starting an initial session on a fresh DataProvider and Timeline triggers
@@ -1476,6 +1488,7 @@ class TracePbEventParserTest : public ::testing::Test {
   ColorPalette palette_ = ColorPalette::Default();
   Timeline timeline_{palette_};
   DataProvider data_provider_;
+  IncrementalCacheCleanup cache_cleanup_;
 };
 
 TEST_F(TracePbEventParserTest, InvalidZstdBuffer) {
@@ -1921,7 +1934,7 @@ TEST_F(
   EXPECT_TRUE(timeline_.is_compacted());
   EXPECT_FALSE(timeline_.window_at_full_resolution());
   EXPECT_FALSE(timeline_.full_trace_loaded());
-  EXPECT_LT(timeline_.timeline_data().entry_start_times.size(), 300u);
+  EXPECT_LT(timeline_.timeline_data().total_events(), 300u);
 
   // 2. Subsequent sub-window fetch (with visible_range_from_url) configures
   // is_compacted(false) and preserves all 500 events at full resolution.
@@ -1933,7 +1946,470 @@ TEST_F(
       compressed_buffer.size(), fetch_range_ms, data_provider_, timeline_);
   EXPECT_FALSE(timeline_.is_compacted());
   EXPECT_TRUE(timeline_.window_at_full_resolution());
-  EXPECT_EQ(timeline_.timeline_data().entry_start_times.size(), 500u);
+  EXPECT_EQ(timeline_.timeline_data().total_events(), 500u);
+}
+
+TEST_F(TracePbEventParserTest, SortIndicesAndAsyncFlowExclusion) {
+  xprof::TraceDataResponse response;
+  response.add_interned_strings("");
+  response.add_interned_strings("EventA");
+  response.add_interned_strings("EventB");
+  response.add_interned_strings("AsyncOp");
+
+  // Process 20 has sort_index 0; Process 10 has sort_index 1.
+  xprof::Process* p10 = response.mutable_metadata()->add_processes();
+  p10->set_id(10);
+  p10->set_name("Process 10");
+  p10->set_sort_index(1);
+  xprof::Thread* t100 = p10->add_threads();
+  t100->set_id(100);
+  t100->set_name("Thread 100");
+  t100->set_sort_index(1);
+  xprof::Thread* t200 = p10->add_threads();
+  t200->set_id(200);
+  t200->set_name("Thread 200");
+  t200->set_sort_index(0);
+
+  xprof::Process* p20 = response.mutable_metadata()->add_processes();
+  p20->set_id(20);
+  p20->set_name("Process 20");
+  p20->set_sort_index(0);
+  xprof::Thread* t300 = p20->add_threads();
+  t300->set_id(300);
+  t300->set_name("Thread 300");
+
+  xprof::TraceEventSeries* s1 = response.add_complete_events();
+  s1->mutable_metadata()->set_process_id(10);
+  s1->mutable_metadata()->set_thread_id(100);
+  s1->add_deltas(1000000);
+  s1->add_durations(500000);
+  s1->add_name_refs(1);
+  s1->add_event_metadata();
+
+  xprof::TraceEventSeries* s2 = response.add_complete_events();
+  s2->mutable_metadata()->set_process_id(10);
+  s2->mutable_metadata()->set_thread_id(200);
+  s2->add_deltas(1000000);
+  s2->add_durations(500000);
+  s2->add_name_refs(2);
+  s2->add_event_metadata();
+
+  xprof::TraceEventSeries* s3 = response.add_complete_events();
+  s3->mutable_metadata()->set_process_id(20);
+  s3->mutable_metadata()->set_thread_id(300);
+  s3->add_deltas(1000000);
+  s3->add_durations(500000);
+  s3->add_name_refs(1);
+  s3->add_event_metadata();
+
+  // Add an async event with flow_id set; it should not be treated as a flow
+  // line endpoint.
+  xprof::TraceEventSeries* async_series = response.add_async_events();
+  async_series->mutable_metadata()->set_process_id(20);
+  async_series->mutable_metadata()->set_name_ref(3);
+  async_series->add_deltas(1000000);
+  async_series->add_durations(500000);
+  xprof::TraceEventMetadata* async_meta = async_series->add_event_metadata();
+  async_meta->set_flow_id(42);
+
+  data_provider_.ProcessTraceEvents(response, timeline_, std::nullopt);
+
+  const FlameChartTimelineData& data = timeline_.timeline_data();
+  EXPECT_TRUE(data.flow_lines.empty());
+  EXPECT_EQ(data_provider_.GetFlowCategories(), std::vector<int>{0});
+  // Process 20 (sort_index 0) must precede Process 10 (sort_index 1).
+  // Within Process 10, Thread 200 (sort_index 0) must precede Thread 100
+  // (sort_index 1).
+  ASSERT_GE(data.groups.size(), 5);
+  EXPECT_EQ(data.groups[0].name, "Process 20");
+  int p10_idx = -1;
+  int t200_idx = -1;
+  int t100_idx = -1;
+  for (size_t i = 0; i < data.groups.size(); ++i) {
+    if (data.groups[i].name == "Process 10") p10_idx = static_cast<int>(i);
+    if (data.groups[i].name == "Thread 200") t200_idx = static_cast<int>(i);
+    if (data.groups[i].name == "Thread 100") t100_idx = static_cast<int>(i);
+  }
+  EXPECT_GT(p10_idx, 0);
+  EXPECT_GT(t200_idx, p10_idx);
+  EXPECT_GT(t100_idx, t200_idx);
+}
+
+TEST_F(TracePbEventParserTest,
+       PrePairedAsyncEventsWithZeroFlowIdOrOmittedMetadataArePreserved) {
+  xprof::TraceDataResponse response;
+  response.add_interned_strings("");
+  response.add_interned_strings("AsyncTrack");
+  response.add_interned_strings("CustomAsyncEventName");
+
+  xprof::Process* p1 = response.mutable_metadata()->add_processes();
+  p1->set_id(1);
+  p1->set_name("Process 1");
+
+  // Series 1: pre-paired async event (dur > 0) with flow_id == 0 in metadata.
+  xprof::TraceEventSeries* async_zero_flow = response.add_async_events();
+  async_zero_flow->mutable_metadata()->set_process_id(1);
+  async_zero_flow->mutable_metadata()->set_name_ref(1);
+  async_zero_flow->add_deltas(1000000);
+  async_zero_flow->add_durations(500000);
+  xprof::TraceEventMetadata* meta = async_zero_flow->add_event_metadata();
+  meta->set_flow_id(0);
+  meta->set_serial(77);
+
+  // Series 2: pre-paired async event (dur > 0) with omitted event_metadata
+  // and per-event name_refs(i).
+  xprof::TraceEventSeries* async_no_meta = response.add_async_events();
+  async_no_meta->mutable_metadata()->set_process_id(1);
+  async_no_meta->mutable_metadata()->set_name_ref(1);
+  async_no_meta->add_deltas(2000000);
+  async_no_meta->add_durations(400000);
+  async_no_meta->add_name_refs(2);
+
+  // Series 3: Begin/End async event pair (dur == 0) with flow_id != 0.
+  xprof::TraceEventSeries* async_pair = response.add_async_events();
+  async_pair->mutable_metadata()->set_process_id(1);
+  async_pair->mutable_metadata()->set_name_ref(1);
+  async_pair->add_deltas(3000000);
+  async_pair->add_durations(0);
+  xprof::TraceEventMetadata* begin_meta = async_pair->add_event_metadata();
+  begin_meta->set_flow_id(99);
+  async_pair->add_deltas(600000);
+  async_pair->add_durations(0);
+  xprof::TraceEventMetadata* end_meta = async_pair->add_event_metadata();
+  end_meta->set_flow_id(99);
+  end_meta->set_serial(88);
+
+  data_provider_.ProcessTraceEvents(response, timeline_, std::nullopt);
+
+  const FlameChartTimelineData& data = timeline_.timeline_data();
+  ASSERT_EQ(data.total_events(), 3u);
+  // "AsyncTrack" events (Series 1 at 1.0 us and Series 3 at 3.0 us) precede
+  // "CustomAsyncEventName" (Series 2 at 2.0 us) in async_groups btree_map.
+  EXPECT_DOUBLE_EQ(data.EntryStartUs(0), 1.0);
+  EXPECT_DOUBLE_EQ(data.EntryTotalUs(0), 0.5);
+  EXPECT_EQ(data.non_zero_uids_by_event_index.Find(0), 77u);
+  EXPECT_DOUBLE_EQ(data.EntryStartUs(1), 3.0);
+  EXPECT_DOUBLE_EQ(data.EntryTotalUs(1), 0.6);
+  EXPECT_EQ(data.non_zero_uids_by_event_index.Find(1), 88u);
+  EXPECT_DOUBLE_EQ(data.EntryStartUs(2), 2.0);
+  EXPECT_DOUBLE_EQ(data.EntryTotalUs(2), 0.4);
+  EXPECT_EQ(data.EntryNameId(2), 2u);
+}
+
+TEST_F(TracePbEventParserTest, EarlyReturnsResetIncrementalLoading) {
+  const emscripten::val visible_range = emscripten::val::null();
+
+  timeline_.set_is_incremental_loading(true);
+  ParseAndProcessCompressedTraceEvents(0, 0, visible_range, data_provider_,
+                                       timeline_);
+  EXPECT_FALSE(timeline_.is_incremental_loading());
+
+  timeline_.set_is_incremental_loading(true);
+  const std::string invalid_zstd = "not zstd";
+  ParseAndProcessCompressedTraceEvents(
+      reinterpret_cast<uintptr_t>(invalid_zstd.data()), invalid_zstd.size(),
+      visible_range, data_provider_, timeline_);
+  EXPECT_FALSE(timeline_.is_incremental_loading());
+}
+
+TEST_F(TracePbEventParserTest,
+       IncrementalSparseZeroMetadataAndDefaultNameRefCachesRefetchCleanly) {
+  xprof::TraceDataResponse f0;
+  f0.add_interned_strings("");
+  f0.add_interned_strings("sparse_default_op");
+  f0.set_full_timespan_start_ps(0ULL);
+  f0.set_full_timespan_end_ps(10000000000ULL);  // 10 ms
+
+  xprof::Process* proc = f0.mutable_metadata()->add_processes();
+  proc->set_id(1);
+  proc->set_name("host:0 /device:TPU:0");
+  xprof::Thread* th = proc->add_threads();
+  th->set_id(10);
+  th->set_name("XLA Ops");
+
+  // Exceed 8192 events so both AppendCompleteSeriesSliceToBlockCache and
+  // ProcessOverviewSampledSeriesSlice run on a series with zero event_metadata
+  // entries and omitted per-event name_refs.
+  xprof::TraceEventSeries* s = f0.add_complete_events();
+  s->mutable_metadata()->set_process_id(1);
+  s->mutable_metadata()->set_thread_id(10);
+  s->mutable_metadata()->set_name_ref(1);
+  constexpr int kNumEvents = 9000;
+  for (int i = 0; i < kNumEvents; ++i) {
+    s->add_deltas(1000000ULL);    // 1 us stride -> [0.001, 9.000] ms
+    s->add_durations(800000ULL);  // 0.8 us
+  }
+  s->add_group_id_run_values(0);
+  s->add_group_id_run_lengths(4500);
+  s->add_group_id_run_values(7);
+  s->add_group_id_run_lengths(3000);
+  s->add_group_id_run_values(-1);
+  s->add_group_id_run_lengths(1500);
+
+  std::string serialized;
+  ASSERT_TRUE(f0.SerializeToString(&serialized));
+  const std::string compressed =
+      *tensorflow::profiler::ZstdCompression::Compress(serialized);
+
+  timeline_.set_max_uncompacted_overview_entries_for_test(512);
+  BeginIncrementalTraceEvents(emscripten::val::undefined(), data_provider_,
+                              timeline_);
+  AppendCompressedTraceEventsIncremental(
+      reinterpret_cast<uintptr_t>(compressed.data()), compressed.size());
+  while (StepIncrementalTraceEvents(4096, data_provider_, timeline_)) {
+  }
+  EXPECT_FALSE(FinishIncrementalTraceEvents(data_provider_, timeline_));
+  ASSERT_TRUE(HasCachedTraceEventsIncremental());
+  EXPECT_TRUE(timeline_.is_compacted());
+  EXPECT_GT(timeline_.timeline_data().total_events(), 0u);
+
+  // Cached zoom refetch spanning [4.498, 7.502] ms crosses the 4096-event block
+  // boundary and all three RLE group_id runs (0 -> 7 -> unset) while skipping
+  // early events in block 1 via filter_range_ps.
+  emscripten::val zoom_range = emscripten::val::array();
+  zoom_range.set(0, 4.498);
+  zoom_range.set(1, 7.502);
+  timeline_.set_max_uncompacted_overview_entries_for_test(10000);
+  BeginIncrementalTraceEvents(zoom_range, data_provider_, timeline_);
+  while (StepIncrementalTraceEvents(4096, data_provider_, timeline_)) {
+  }
+  EXPECT_FALSE(FinishIncrementalTraceEvents(data_provider_, timeline_));
+
+  const FlameChartTimelineData& zoomed = timeline_.timeline_data();
+  const size_t count = zoomed.total_events();
+  ASSERT_EQ(count, 3005u);
+  EXPECT_EQ(zoomed.sparse_entry_group_ids.Find(0), std::optional<int64_t>(0));
+  EXPECT_EQ(zoomed.sparse_entry_group_ids.Find(2), std::optional<int64_t>(0));
+  EXPECT_EQ(zoomed.sparse_entry_group_ids.Find(3), std::optional<int64_t>(7));
+  EXPECT_EQ(zoomed.sparse_entry_group_ids.Find(3002),
+            std::optional<int64_t>(7));
+  EXPECT_EQ(zoomed.sparse_entry_group_ids.Find(3003), std::nullopt);
+  EXPECT_EQ(zoomed.sparse_entry_group_ids.Find(3004), std::nullopt);
+}
+
+TEST_F(TracePbEventParserTest,
+       IncrementalSparseIndexedMetadataPreservesHloRefsGroupIdAnd64BitFlows) {
+  xprof::TraceDataResponse f0;
+  f0.add_interned_strings("");               // 0
+  f0.add_interned_strings("fusion_kernel");  // 1
+  f0.add_interned_strings("fusion.42");      // 2
+  f0.add_interned_strings("jit_step(9)");    // 3
+  f0.add_interned_strings("Tpu Launch");     // 4
+  f0.set_full_timespan_start_ps(0ULL);
+  f0.set_full_timespan_end_ps(10000000000ULL);
+
+  xprof::Process* proc = f0.mutable_metadata()->add_processes();
+  proc->set_id(1);
+  proc->set_name("host:0 /device:TPU:0");
+  xprof::Thread* th = proc->add_threads();
+  th->set_id(10);
+  th->set_name("XLA Ops");
+
+  xprof::TraceEventSeries* s = f0.add_complete_events();
+  s->mutable_metadata()->set_process_id(1);
+  s->mutable_metadata()->set_thread_id(10);
+  constexpr int kNumEvents = 9000;
+  for (int i = 0; i < kNumEvents; ++i) {
+    s->add_deltas(1000000ULL);
+    s->add_durations(800000ULL);
+    s->add_name_refs(1);
+  }
+  s->add_group_id_run_values(12);
+  s->add_group_id_run_lengths(kNumEvents);
+
+  // Populate sparse metadata on two events in the second 4096-event block
+  // (indices 5000 and 5005, around 5.001..5.006 ms) with 64-bit flow_id,
+  // serial, hlo_op_ref, and hlo_module_ref.
+  constexpr uint64_t kFlowId64 = (uint64_t{1} << 40) + 99ULL;
+  xprof::TraceEventMetadata* m0 = s->add_event_metadata();
+  m0->set_flow_id(kFlowId64);
+  m0->set_flow_category(4);
+  m0->set_serial(31415);
+  m0->set_hlo_op_ref(2);
+  m0->set_hlo_module_ref(3);
+  s->add_event_metadata_indices(5000);
+
+  xprof::TraceEventMetadata* m1 = s->add_event_metadata();
+  m1->set_flow_id(kFlowId64);
+  m1->set_flow_category(4);
+  m1->set_serial(31416);
+  m1->set_hlo_op_ref(2);
+  m1->set_hlo_module_ref(3);
+  s->add_event_metadata_indices(5005);
+
+  std::string serialized;
+  ASSERT_TRUE(f0.SerializeToString(&serialized));
+  const std::string compressed =
+      *tensorflow::profiler::ZstdCompression::Compress(serialized);
+
+  timeline_.set_max_uncompacted_overview_entries_for_test(512);
+  BeginIncrementalTraceEvents(emscripten::val::undefined(), data_provider_,
+                              timeline_);
+  AppendCompressedTraceEventsIncremental(
+      reinterpret_cast<uintptr_t>(compressed.data()), compressed.size());
+  while (StepIncrementalTraceEvents(4096, data_provider_, timeline_)) {
+  }
+  EXPECT_FALSE(FinishIncrementalTraceEvents(data_provider_, timeline_));
+  ASSERT_TRUE(HasCachedTraceEventsIncremental());
+
+  // Zoom into [5.000, 5.010] ms (skipping events 4096..4998 at the start of
+  // block 1 before decoding events 4999..5009 from CachedCompleteBlock).
+  emscripten::val zoom_range = emscripten::val::array();
+  zoom_range.set(0, 5.000);
+  zoom_range.set(1, 5.010);
+  timeline_.set_max_uncompacted_overview_entries_for_test(10000);
+  BeginIncrementalTraceEvents(zoom_range, data_provider_, timeline_);
+  while (StepIncrementalTraceEvents(4096, data_provider_, timeline_)) {
+  }
+  EXPECT_FALSE(FinishIncrementalTraceEvents(data_provider_, timeline_));
+
+  const FlameChartTimelineData& zoomed = timeline_.timeline_data();
+  ASSERT_EQ(zoomed.total_events(), 11u);
+  // Event 5000 is index 1 in [4999..5009]; event 5005 is index 6.
+  const absl::flat_hash_map<std::string, std::string> args_5000 =
+      zoomed.GetEntryArgs(1);
+  EXPECT_EQ(args_5000.at("group_id"), "12");
+  EXPECT_EQ(args_5000.at("uid"), "31415");
+  EXPECT_EQ(args_5000.at("hlo_op"), "fusion.42");
+  EXPECT_EQ(args_5000.at("hlo_module"), "jit_step(9)");
+
+  const absl::flat_hash_map<std::string, std::string> args_5005 =
+      zoomed.GetEntryArgs(6);
+  EXPECT_EQ(args_5005.at("group_id"), "12");
+  EXPECT_EQ(args_5005.at("uid"), "31416");
+  EXPECT_EQ(args_5005.at("hlo_op"), "fusion.42");
+  EXPECT_EQ(args_5005.at("hlo_module"), "jit_step(9)");
+
+  EXPECT_TRUE(
+      zoomed.flow_lines_by_flow_id.contains("1099511627875"));  // 2^40 + 99
+}
+
+TEST_F(TracePbEventParserTest, ProcessCompleteEventsDecodesRleGroupIds) {
+  xprof::TraceDataResponse response;
+  response.add_interned_strings("");
+  response.add_interned_strings("StepOpA");
+  response.add_interned_strings("StepOpB");
+
+  xprof::TraceEventSeries* s = response.add_complete_events();
+  s->mutable_metadata()->set_process_id(1);
+  s->mutable_metadata()->set_thread_id(10);
+  s->add_deltas(1000000);
+  s->add_durations(500000);
+  s->add_name_refs(1);
+  s->add_deltas(1000000);
+  s->add_durations(500000);
+  s->add_name_refs(2);
+  s->add_group_id_run_values(7);
+  s->add_group_id_run_lengths(1);
+  s->add_group_id_run_values(9);
+  s->add_group_id_run_lengths(1);
+
+  ParsedTraceEvents parsed;
+  ProcessCompleteEvents(response, parsed);
+  ASSERT_EQ(parsed.flame_events.size(), 2u);
+  EXPECT_TRUE(parsed.flame_events[0].has_group_id);
+  EXPECT_EQ(parsed.flame_events[0].group_id, 7);
+  EXPECT_TRUE(parsed.flame_events[1].has_group_id);
+  EXPECT_EQ(parsed.flame_events[1].group_id, 9);
+}
+
+TEST_F(TracePbEventParserTest,
+       ParseAndProcessCompressedTraceEventsFreesOwnedMallocBuffer) {
+  xprof::TraceDataResponse response;
+  response.add_interned_strings("");
+  response.add_interned_strings("OwnedOp");
+  response.set_full_timespan_start_ps(0);
+  response.set_full_timespan_end_ps(5000000000ULL);
+  xprof::TraceEventSeries* series = response.add_complete_events();
+  series->mutable_metadata()->set_process_id(1);
+  series->mutable_metadata()->set_thread_id(1);
+  series->add_deltas(1000000000ULL);
+  series->add_durations(500000000ULL);
+  series->add_name_refs(1);
+
+  std::string serialized_proto;
+  ASSERT_TRUE(response.SerializeToString(&serialized_proto));
+  const std::string compressed_buffer =
+      *tensorflow::profiler::ZstdCompression::Compress(serialized_proto);
+
+  void* malloc_buf = std::malloc(compressed_buffer.size());
+  ASSERT_NE(malloc_buf, nullptr);
+  std::memcpy(malloc_buf, compressed_buffer.data(), compressed_buffer.size());
+
+  ParseAndProcessCompressedTraceEvents(
+      reinterpret_cast<uintptr_t>(malloc_buf), compressed_buffer.size(),
+      emscripten::val::undefined(), data_provider_, timeline_,
+      BufferOwnership::kTakeOwnershipAndFree);
+
+  ASSERT_EQ(timeline_.timeline_data().total_events(), 1u);
+  EXPECT_DOUBLE_EQ(timeline_.timeline_data().EntryStartUs(0), 1000.0);
+  EXPECT_DOUBLE_EQ(timeline_.timeline_data().EntryTotalUs(0), 500.0);
+}
+
+TEST_F(
+    TracePbEventParserTest,
+    FailedIncrementalStreamAndMonolithicLoadsPreserveCompactedOverviewFlags) {
+  xprof::TraceDataResponse response;
+  response.add_interned_strings("");
+  response.add_interned_strings("OverviewOp");
+  response.set_full_timespan_start_ps(0);
+  response.set_full_timespan_end_ps(5000000000ULL);  // 5 ms
+  xprof::Process* process = response.mutable_metadata()->add_processes();
+  process->set_id(1);
+  process->set_name("Host");
+  xprof::Thread* thread = process->add_threads();
+  thread->set_id(1);
+  thread->set_name("Thread 1");
+
+  xprof::TraceEventSeries* series = response.add_complete_events();
+  series->mutable_metadata()->set_process_id(1);
+  series->mutable_metadata()->set_thread_id(1);
+  constexpr int kNumEvents = 500;
+  for (int i = 0; i < kNumEvents; ++i) {
+    series->add_deltas(10000000ULL);
+    series->add_durations(5000000ULL);
+    series->add_name_refs(1);
+    series->add_event_metadata();
+  }
+
+  std::string serialized_proto;
+  ASSERT_TRUE(response.SerializeToString(&serialized_proto));
+  const std::string compressed_overview =
+      *tensorflow::profiler::ZstdCompression::Compress(serialized_proto);
+
+  timeline_.set_max_uncompacted_overview_entries_for_test(64);
+  timeline_.set_incremental_fetch_enabled(true);
+
+  ParseAndProcessCompressedTraceEvents(
+      reinterpret_cast<uintptr_t>(compressed_overview.data()),
+      compressed_overview.size(), emscripten::val::undefined(), data_provider_,
+      timeline_);
+  ASSERT_TRUE(timeline_.is_compacted());
+  ASSERT_FALSE(timeline_.window_at_full_resolution());
+  ASSERT_FALSE(timeline_.full_trace_loaded());
+  const size_t compacted_count = timeline_.timeline_data().total_events();
+  ASSERT_LT(compacted_count, 300u);
+
+  emscripten::val fetch_range_ms = emscripten::val::array();
+  fetch_range_ms.call<void>("push", emscripten::val(1.0));
+  fetch_range_ms.call<void>("push", emscripten::val(2.0));
+
+  // Failed ParseAndProcessCompressedTraceEvents (valid Zstd payload
+  // wrapping corrupt protobuf wire bytes) during an incremental fetch must
+  // roll back the compaction flags and clear is_incremental_loading.
+  timeline_.set_is_incremental_loading(true);
+  const std::string corrupt_wire =
+      "\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF\x02";
+  const std::string compressed_corrupt =
+      *tensorflow::profiler::ZstdCompression::Compress(corrupt_wire);
+  ParseAndProcessCompressedTraceEvents(
+      reinterpret_cast<uintptr_t>(compressed_corrupt.data()),
+      compressed_corrupt.size(), fetch_range_ms, data_provider_, timeline_);
+  EXPECT_TRUE(timeline_.is_compacted());
+  EXPECT_FALSE(timeline_.window_at_full_resolution());
+  EXPECT_FALSE(timeline_.full_trace_loaded());
+  EXPECT_FALSE(timeline_.is_incremental_loading());
+  EXPECT_EQ(timeline_.timeline_data().total_events(), compacted_count);
 }
 
 TEST_F(TracePbEventParserTest,
@@ -2464,8 +2940,7 @@ TEST_F(TracePbEventParserTest,
   }
   FinishIncrementalTraceEvents(data_provider_, timeline_);
 
-  EXPECT_TRUE(
-      timeline_.timeline_data().flow_lines_by_flow_id.contains("777"));
+  EXPECT_TRUE(timeline_.timeline_data().flow_lines_by_flow_id.contains("777"));
   EXPECT_LE(timeline_.fetched_data_time_range().end(), 5000.0);
   bool found_counter = false;
   for (const auto& group : timeline_.timeline_data().groups) {
@@ -2634,6 +3109,314 @@ TEST_F(TracePbEventParserTest,
   ASSERT_EQ(timeline_.GetEntryCount(), 1u);
   EXPECT_EQ(timeline_.GetEventName(0), "refetch_window_op");
 }
+
+TEST_F(
+    TracePbEventParserTest,
+    DefaultThresholdsPreserveCompactedOverviewAbove200kAndBorrowMipsAbove16k) {
+  timeline_.set_incremental_fetch_enabled(true);
+  timeline_.set_force_gpu_flame_batch_mode_for_test(true);
+
+  // 1. Default thresholds with 17,332 overview events (> 16,384 lazy MIP
+  // threshold): collapsed SparseCore:0 must still borrow static GPU MIPs on
+  // zoom refetch without set_max_uncompacted_overview_entries_for_test.
+  {
+    xprof::TraceDataResponse resp;
+    resp.add_interned_strings("");
+    resp.add_interned_strings("tc_op");
+    resp.add_interned_strings("sc_op");
+    xprof::Process* p1 = resp.mutable_metadata()->add_processes();
+    p1->set_id(1);
+    p1->set_name("host:0 /device:TPU:0");
+    xprof::Thread* t1 = p1->add_threads();
+    t1->set_id(10);
+    t1->set_name("XLA Ops");
+
+    xprof::Process* p2 = resp.mutable_metadata()->add_processes();
+    p2->set_id(2);
+    p2->set_name("host:0 /device:TPU:0 SparseCore:0");
+    xprof::Thread* t2 = p2->add_threads();
+    t2->set_id(20);
+    t2->set_name("SparseCore Ops");
+
+    xprof::TraceEventSeries* s1 = resp.add_complete_events();
+    s1->mutable_metadata()->set_process_id(1);
+    s1->mutable_metadata()->set_thread_id(10);
+    s1->mutable_metadata()->set_name_ref(1);
+    for (int i = 0; i < 1000; ++i) {
+      s1->add_deltas(160000ULL);
+      s1->add_durations(80000ULL);
+    }
+
+    for (int s_idx = 0; s_idx < 3; ++s_idx) {
+      xprof::TraceEventSeries* s2 = resp.add_complete_events();
+      s2->mutable_metadata()->set_process_id(2);
+      s2->mutable_metadata()->set_thread_id(20);
+      s2->mutable_metadata()->set_name_ref(2);
+      for (int i = 0; i < 5000; ++i) {
+        const uint64_t base_ps =
+            (i == 0) ? (static_cast<uint64_t>(s_idx) * 50000000ULL + 10000ULL)
+                     : 10000ULL;
+        s2->add_deltas(base_ps);
+        s2->add_durations(8000ULL);
+      }
+    }
+    xprof::TraceEventSeries* s2_tail = resp.add_complete_events();
+    s2_tail->mutable_metadata()->set_process_id(2);
+    s2_tail->mutable_metadata()->set_thread_id(20);
+    s2_tail->mutable_metadata()->set_name_ref(2);
+    for (int i = 0; i < 8200; ++i) {
+      s2_tail->add_deltas(i == 0 ? 160000000ULL : 10000ULL);
+      s2_tail->add_durations(8000ULL);
+    }
+
+    const std::string serialized = resp.SerializeAsString();
+    const std::string compressed =
+        *tensorflow::profiler::ZstdCompression::Compress(serialized);
+    BeginIncrementalTraceEvents(emscripten::val::undefined(), data_provider_,
+                                timeline_);
+    AppendCompressedTraceEventsIncremental(
+        reinterpret_cast<uintptr_t>(compressed.data()), compressed.size());
+    FinishIncrementalTraceEvents(data_provider_, timeline_);
+    ASSERT_GT(timeline_.timeline_data().total_events(), 16384u);
+    ASSERT_TRUE(HasCachedTraceEventsIncremental());
+
+    emscripten::val zoom_range = emscripten::val::array();
+    zoom_range.set(0, 0.0);
+    zoom_range.set(1, 0.01);
+    BeginIncrementalTraceEvents(zoom_range, data_provider_, timeline_);
+    FinishIncrementalTraceEvents(data_provider_, timeline_);
+
+    ASSERT_GE(timeline_.level_mip_pyramids_for_test().size(), 2u);
+    const Timeline::LevelMipPyramid& borrowed_pyr =
+        timeline_.level_mip_pyramids_for_test().back();
+    EXPECT_TRUE(borrowed_pyr.has_pyramid);
+    EXPECT_TRUE(borrowed_pyr.raw_events_compacted);
+    size_t borrowed_tiles = 0;
+    for (const Timeline::LevelMipLevel& mip_lvl : borrowed_pyr.levels) {
+      borrowed_tiles += mip_lvl.tiles.size();
+    }
+    EXPECT_GE(borrowed_tiles, 640u);
+  }
+
+  // 2. Default thresholds with > 200,000 post-coalesced overview events across
+  // 30 tracks: zooming in and back out must stash and restore the compacted
+  // overview (retaining all 30 early anchor events).
+  timeline_.ResetForNewDataset();
+  data_provider_ = DataProvider{};
+  {
+    xprof::TraceDataResponse resp;
+    resp.add_interned_strings("");
+    resp.add_interned_strings("EarlyAnchorOp");
+    resp.add_interned_strings("FillerOp");
+    resp.set_full_timespan_start_ps(0ULL);
+    resp.set_full_timespan_end_ps(50000000000ULL);  // 50 ms
+    xprof::Process* proc = resp.mutable_metadata()->add_processes();
+    proc->set_id(1);
+    proc->set_name("host:0 /device:TPU:0");
+
+    constexpr int kNumTracks = 30;
+    for (int t = 0; t < kNumTracks; ++t) {
+      xprof::Thread* th = proc->add_threads();
+      th->set_id(100 + t);
+      th->set_name(absl::StrCat("Track ", t));
+
+      xprof::TraceEventSeries* s = resp.add_complete_events();
+      s->mutable_metadata()->set_process_id(1);
+      s->mutable_metadata()->set_thread_id(100 + t);
+      // Event 0: isolated early anchor at 1,000 ps.
+      s->add_deltas(1000ULL);
+      s->add_durations(500ULL);
+      s->add_name_refs(1);
+      // Events 1..6500: overlapping pairs kept uncoalesced (~6,500 per track).
+      for (int i = 0; i < 6500; ++i) {
+        s->add_deltas(i == 0 ? 1000000000ULL : 1000ULL);
+        s->add_durations(1500ULL);
+        s->add_name_refs(2);
+      }
+      // Events 6501..8800: non-overlapping leaf bursts (> 8,192 total_in_series
+      // so ProcessOverviewSampledSeriesSlice coalesces at stride=4 and sets
+      // overview_pre_compacted = true, yielding ~212,280 > 200,000 overview
+      // events across the 30 tracks).
+      for (int i = 0; i < 2300; ++i) {
+        s->add_deltas(2000ULL);
+        s->add_durations(500ULL);
+        s->add_name_refs(2);
+      }
+    }
+
+    const std::string serialized = resp.SerializeAsString();
+    const std::string compressed =
+        *tensorflow::profiler::ZstdCompression::Compress(serialized);
+    BeginIncrementalTraceEvents(emscripten::val::undefined(), data_provider_,
+                                timeline_);
+    AppendCompressedTraceEventsIncremental(
+        reinterpret_cast<uintptr_t>(compressed.data()), compressed.size());
+    EXPECT_FALSE(FinishIncrementalTraceEvents(data_provider_, timeline_));
+    ASSERT_TRUE(timeline_.is_compacted());
+
+    // Zoom into [20.0, 25.0] ms (outside all 30 early anchors at 0.000001 ms).
+    emscripten::val zoom_range = emscripten::val::array();
+    zoom_range.set(0, 20.0);
+    zoom_range.set(1, 25.0);
+    BeginIncrementalTraceEvents(zoom_range, data_provider_, timeline_);
+    EXPECT_FALSE(FinishIncrementalTraceEvents(data_provider_, timeline_));
+    EXPECT_TRUE(timeline_.HasSavedFullOverview());
+
+    // Zoom out and verify all 30 early anchors are restored.
+    ASSERT_TRUE(RestoreFullTraceOverviewIfAvailable(data_provider_, timeline_));
+    EXPECT_TRUE(timeline_.is_showing_full_overview());
+    EXPECT_TRUE(timeline_.is_compacted());
+    timeline_.SetSearchQuery("EarlyAnchorOp");
+    EXPECT_EQ(timeline_.get_search_results_count(), kNumTracks);
+  }
+}
+
+TEST_F(
+    TracePbEventParserTest,
+    SetCompressedSearchResultsInWasmDecompressesAndReconcilesPackedTimeline) {
+  xprof::TraceDataResponse load_resp;
+  load_resp.add_interned_strings("");
+  load_resp.add_interned_strings("TargetFusionKernel");
+  load_resp.set_full_timespan_start_ps(0ULL);
+  load_resp.set_full_timespan_end_ps(10000000ULL);
+  xprof::Process* proc = load_resp.mutable_metadata()->add_processes();
+  proc->set_id(1);
+  proc->set_name("Device 0");
+  xprof::Thread* th = proc->add_threads();
+  th->set_id(10);
+  th->set_name("Stream 0");
+  xprof::TraceEventSeries* s = load_resp.add_complete_events();
+  s->mutable_metadata()->set_process_id(1);
+  s->mutable_metadata()->set_thread_id(10);
+  s->mutable_metadata()->set_name_ref(1);
+  s->add_deltas(1000000ULL);
+  s->add_durations(500000ULL);
+
+  const std::string load_compressed =
+      *tensorflow::profiler::ZstdCompression::Compress(
+          load_resp.SerializeAsString());
+  ParseAndProcessCompressedTraceEvents(
+      reinterpret_cast<uintptr_t>(load_compressed.data()),
+      load_compressed.size(), emscripten::val::undefined(), data_provider_,
+      timeline_);
+  ASSERT_EQ(timeline_.timeline_data().total_events(), 1u);
+  EXPECT_TRUE(timeline_.timeline_data().entry_names.empty());
+
+  timeline_.SetSearchQuery("TargetFusion");
+  const std::string search_compressed =
+      *tensorflow::profiler::ZstdCompression::Compress(
+          load_resp.SerializeAsString());
+  emscripten::val js_bytes =
+      emscripten::val::global("Uint8Array")
+          .new_(emscripten::typed_memory_view(
+              search_compressed.size(),
+              reinterpret_cast<const uint8_t*>(search_compressed.data())));
+  SetCompressedSearchResultsInWasm(js_bytes, timeline_);
+  EXPECT_EQ(timeline_.get_search_results_count(), 1);
+
+  // Invalid Zstd payload is rejected cleanly without crashing and clears
+  // backend prefix search results.
+  const std::string bad_bytes = "not_zstd_bytes";
+  emscripten::val bad_js_bytes =
+      emscripten::val::global("Uint8Array")
+          .new_(emscripten::typed_memory_view(
+              bad_bytes.size(),
+              reinterpret_cast<const uint8_t*>(bad_bytes.data())));
+  SetCompressedSearchResultsInWasm(bad_js_bytes, timeline_);
+  EXPECT_EQ(timeline_.get_search_results_count(), 0);
+
+  // Null, undefined, empty TypedArray, non-array objects, invalid/non-integral
+  // lengths, oversized mock lengths, and valid Zstd wrapping corrupt protobuf
+  // wire bytes are all rejected cleanly at the JS boundary.
+  SetCompressedSearchResultsInWasm(emscripten::val::null(), timeline_);
+  EXPECT_EQ(timeline_.get_search_results_count(), 0);
+
+  SetCompressedSearchResultsInWasm(emscripten::val::undefined(), timeline_);
+  EXPECT_EQ(timeline_.get_search_results_count(), 0);
+
+  emscripten::val empty_bytes =
+      emscripten::val::global("Uint8Array").new_(0);
+  SetCompressedSearchResultsInWasm(empty_bytes, timeline_);
+  EXPECT_EQ(timeline_.get_search_results_count(), 0);
+
+  emscripten::val empty_obj = emscripten::val::object();
+  SetCompressedSearchResultsInWasm(empty_obj, timeline_);
+  EXPECT_EQ(timeline_.get_search_results_count(), 0);
+
+  emscripten::val fake_array_like = emscripten::val::object();
+  fake_array_like.set("length", 10);
+  SetCompressedSearchResultsInWasm(fake_array_like, timeline_);
+  EXPECT_EQ(timeline_.get_search_results_count(), 0);
+
+  emscripten::val negative_len_obj = emscripten::val::object();
+  negative_len_obj.set("length", -1);
+  SetCompressedSearchResultsInWasm(negative_len_obj, timeline_);
+  EXPECT_EQ(timeline_.get_search_results_count(), 0);
+
+  emscripten::val nan_len_obj = emscripten::val::object();
+  nan_len_obj.set("length", emscripten::val::global("NaN"));
+  SetCompressedSearchResultsInWasm(nan_len_obj, timeline_);
+  EXPECT_EQ(timeline_.get_search_results_count(), 0);
+
+  emscripten::val frac_len_obj = emscripten::val::object();
+  frac_len_obj.set("length", 1.5);
+  SetCompressedSearchResultsInWasm(frac_len_obj, timeline_);
+  EXPECT_EQ(timeline_.get_search_results_count(), 0);
+
+  emscripten::val oversized_obj = emscripten::val::object();
+  oversized_obj.set("length", 1e9);
+  SetCompressedSearchResultsInWasm(oversized_obj, timeline_);
+  EXPECT_EQ(timeline_.get_search_results_count(), 0);
+
+  const std::string corrupt_proto_zstd =
+      *tensorflow::profiler::ZstdCompression::Compress("invalid protobuf wire");
+  emscripten::val corrupt_proto_js =
+      emscripten::val::global("Uint8Array")
+          .new_(emscripten::typed_memory_view(
+              corrupt_proto_zstd.size(),
+              reinterpret_cast<const uint8_t*>(corrupt_proto_zstd.data())));
+  SetCompressedSearchResultsInWasm(corrupt_proto_js, timeline_);
+  EXPECT_EQ(timeline_.get_search_results_count(), 0);
+}
+
+TEST_F(TracePbEventParserTest,
+       FinishIncrementalTraceEventsPreservesUncompactedFullFidelityMode) {
+  timeline_.set_full_fidelity_mode(true);
+
+  xprof::TraceDataResponse resp;
+  resp.add_interned_strings("");
+  resp.add_interned_strings("FullFidelityOp");
+  resp.set_full_timespan_start_ps(0ULL);
+  resp.set_full_timespan_end_ps(10000000ULL);
+  xprof::Process* proc = resp.mutable_metadata()->add_processes();
+  proc->set_id(1);
+  proc->set_name("Device 0");
+  xprof::Thread* th = proc->add_threads();
+  th->set_id(10);
+  th->set_name("Stream 0");
+  xprof::TraceEventSeries* s = resp.add_complete_events();
+  s->mutable_metadata()->set_process_id(1);
+  s->mutable_metadata()->set_thread_id(10);
+  s->mutable_metadata()->set_name_ref(1);
+  for (int i = 0; i < 64; ++i) {
+    s->add_deltas(10000ULL);
+    s->add_durations(5000ULL);
+  }
+
+  const std::string compressed =
+      *tensorflow::profiler::ZstdCompression::Compress(
+          resp.SerializeAsString());
+  BeginIncrementalTraceEvents(emscripten::val::undefined(), data_provider_,
+                              timeline_);
+  AppendCompressedTraceEventsIncremental(
+      reinterpret_cast<uintptr_t>(compressed.data()), compressed.size());
+  EXPECT_TRUE(FinishIncrementalTraceEvents(data_provider_, timeline_));
+  EXPECT_EQ(timeline_.timeline_data().total_events(), 64u);
+  EXPECT_FALSE(timeline_.is_compacted());
+  EXPECT_TRUE(timeline_.full_trace_loaded());
+  EXPECT_TRUE(timeline_.window_at_full_resolution());
+}
+
 #endif  // __EMSCRIPTEN__
 
 TEST(TracePbEventParserIncrementalTest,
@@ -2772,6 +3555,36 @@ TEST(TracePbEventParserIncrementalTest,
   EXPECT_THAT(GetEntryNames(timeline.timeline_data()), Contains("late_op"));
 }
 
+namespace {
+
+xprof::TraceDataResponse MakeSingleOpFrame(absl::string_view name,
+                                           uint64_t ts_ps, uint64_t dur_ps,
+                                           bool with_meta) {
+  xprof::TraceDataResponse frame;
+  if (with_meta) {
+    frame.add_interned_strings("");
+    frame.set_full_timespan_start_ps(0ULL);
+    frame.set_full_timespan_end_ps(100'000'000'000ULL);
+    xprof::Process* proc = frame.mutable_metadata()->add_processes();
+    proc->set_id(1);
+    proc->set_name("device:TPU:0");
+    xprof::Thread* th = proc->add_threads();
+    th->set_id(1);
+    th->set_name("XLA Ops");
+  }
+  frame.add_interned_strings(std::string(name));
+  xprof::TraceEventSeries* s = frame.add_complete_events();
+  s->mutable_metadata()->set_process_id(1);
+  s->mutable_metadata()->set_thread_id(1);
+  s->add_deltas(ts_ps);
+  s->add_durations(dur_ps);
+  s->add_name_refs(with_meta ? 1 : 2);
+  s->add_event_metadata();
+  return frame;
+}
+
+}  // namespace
+
 TEST(TracePbEventParserIncrementalTest,
      DeferredZoomFlushDoesNotAdvanceFlushedFrameCounter) {
   IncrementalCacheCleanup cleanup_guard;
@@ -2779,43 +3592,15 @@ TEST(TracePbEventParserIncrementalTest,
   Timeline timeline(palette);
   DataProvider data_provider;
 
-  auto make_frame = [](absl::string_view name, uint64_t ts_ps, bool with_meta) {
-    xprof::TraceDataResponse frame;
-    if (with_meta) {
-      frame.add_interned_strings("");
-      frame.set_full_timespan_start_ps(0ULL);
-      frame.set_full_timespan_end_ps(100'000'000'000ULL);
-      auto* proc = frame.mutable_metadata()->add_processes();
-      proc->set_id(1);
-      proc->set_name("device:TPU:0");
-      auto* th = proc->add_threads();
-      th->set_id(1);
-      th->set_name("XLA Ops");
-    }
-    frame.add_interned_strings(std::string(name));
-    auto* s = frame.add_complete_events();
-    s->mutable_metadata()->set_process_id(1);
-    s->mutable_metadata()->set_thread_id(1);
-    s->add_deltas(ts_ps);
-    s->add_durations(1'000'000ULL);
-    s->add_name_refs(with_meta ? 1 : 2);
-    s->add_event_metadata();
-    return frame;
-  };
-
   std::string xchn_payload(tensorflow::profiler::kXChunkMagic);
-  ASSERT_TRUE(AppendCompressedXChunkFrame(
-                  make_frame("op_f1", 1'000'000ULL, true), xchn_payload)
-                  .ok());
-  ASSERT_TRUE(AppendCompressedXChunkFrame(
-                  make_frame("op_f2", 2'000'000ULL, false), xchn_payload)
-                  .ok());
-  ASSERT_TRUE(AppendCompressedXChunkFrame(
-                  make_frame("op_f3", 3'000'000ULL, false), xchn_payload)
-                  .ok());
-  ASSERT_TRUE(AppendCompressedXChunkFrame(
-                  make_frame("op_f4", 4'000'000ULL, false), xchn_payload)
-                  .ok());
+  for (int i = 1; i <= 4; ++i) {
+    ASSERT_TRUE(AppendCompressedXChunkFrame(
+                    MakeSingleOpFrame(absl::StrCat("op_f", i),
+                                      static_cast<uint64_t>(i) * 1'000'000ULL,
+                                      1'000'000ULL, /*with_meta=*/i == 1),
+                    xchn_payload)
+                    .ok());
+  }
 
   BeginIncrementalTraceEvents(std::nullopt, data_provider, timeline);
   AppendCompressedTraceEventsIncremental(
@@ -3763,5 +4548,596 @@ TEST(TracePbEventParserIncrementalTest,
   EXPECT_FALSE(StepIncrementalTraceEvents(100000, data_provider, timeline,
                                           /*enforce_time_budget=*/false));
   FinishIncrementalTraceEvents(data_provider, timeline);
+}
+
+TEST(TracePbEventParserNativeTest,
+     NativeCompressedEarlyReturnsVisibleRangeAndBlockCacheExtraMeta) {
+  IncrementalCacheCleanup cleanup_guard;
+  ColorPalette palette = ColorPalette::Default();
+  Timeline timeline(palette);
+  DataProvider data_provider;
+
+  // 1. Empty and invalid compressed buffers reset incremental loading.
+  timeline.set_is_incremental_loading(false);
+  ParseAndProcessCompressedTraceEvents(0, 0, std::nullopt, data_provider,
+                                       timeline);
+  EXPECT_FALSE(timeline.is_incremental_loading());
+
+  timeline.set_is_incremental_loading(true);
+  ParseAndProcessCompressedTraceEvents(0, 16, std::nullopt, data_provider,
+                                       timeline);
+  EXPECT_FALSE(timeline.is_incremental_loading());
+
+  const std::string invalid_zstd = "not zstd";
+  timeline.set_is_incremental_loading(true);
+  ParseAndProcessCompressedTraceEvents(
+      reinterpret_cast<uintptr_t>(invalid_zstd.data()), invalid_zstd.size(),
+      std::nullopt, data_provider, timeline);
+  EXPECT_FALSE(timeline.is_incremental_loading());
+
+  // 2. Valid compressed trace with explicit visible_range_from_url and
+  // BufferOwnership::kTakeOwnershipAndFree (malloc'd buffer freed cleanly).
+  xprof::TraceDataResponse url_resp =
+      MakeSingleOpFrame("op_url", 1'000'000ULL, 500'000ULL, /*with_meta=*/true);
+  std::string url_wire;
+  ASSERT_TRUE(url_resp.SerializeToString(&url_wire));
+  absl::StatusOr<std::string> url_compressed =
+      tensorflow::profiler::ZstdCompression::Compress(url_wire);
+  ASSERT_TRUE(url_compressed.ok());
+  Timeline url_tl(palette);
+  DataProvider url_dp;
+  void* owned_buf = std::malloc(url_compressed->size());
+  ASSERT_NE(owned_buf, nullptr);
+  std::memcpy(owned_buf, url_compressed->data(), url_compressed->size());
+  ParseAndProcessCompressedTraceEvents(reinterpret_cast<uintptr_t>(owned_buf),
+                                       url_compressed->size(),
+                                       std::make_pair(0.0, 5.0), url_dp, url_tl,
+                                       BufferOwnership::kTakeOwnershipAndFree);
+  EXPECT_DOUBLE_EQ(url_tl.last_fetch_request_range().start(), 0.0);
+  EXPECT_GT(url_tl.last_fetch_request_range().end(), 0.0);
+
+  // Also test kTakeOwnershipAndFree on an empty/zero-size owned pointer and
+  // non-ns_scaled block-cache events + OOB HLO refs + LeafBurstCoalescer gap
+  // flush + full-fidelity FinishIncrementalTraceEvents path.
+  void* empty_owned = std::malloc(1);
+  ASSERT_NE(empty_owned, nullptr);
+  ParseAndProcessCompressedTraceEvents(reinterpret_cast<uintptr_t>(empty_owned),
+                                       0, std::nullopt, url_dp, url_tl,
+                                       BufferOwnership::kTakeOwnershipAndFree);
+
+  // 3. Incremental block cache + zoom replay with flow, group_id (from
+  // ev_meta), hlo_op_ref, hlo_module_ref (valid & OOB), non-ns-scaled ps
+  // timestamps, and LeafBurstCoalescer gap flush.
+  xprof::TraceDataResponse resp;
+  resp.add_interned_strings("");            // 0
+  resp.add_interned_strings("op_meta");     // 1
+  resp.add_interned_strings("hlo_op_1");    // 2
+  resp.add_interned_strings("hlo_mod(1)");  // 3
+  resp.add_interned_strings("Tpu Launch");  // 4
+  resp.add_interned_strings("");            // 5 (empty non-zero ref)
+  resp.set_full_timespan_start_ps(0ULL);
+  resp.set_full_timespan_end_ps(10000000000ULL);
+  xprof::Process* proc = resp.mutable_metadata()->add_processes();
+  proc->set_id(1);
+  proc->set_name("Device 0");
+  xprof::Thread* th = proc->add_threads();
+  th->set_id(10);
+  th->set_name("Stream 0");
+  xprof::TraceEventSeries* s = resp.add_complete_events();
+  s->mutable_metadata()->set_process_id(1);
+  s->mutable_metadata()->set_thread_id(10);
+  s->mutable_metadata()->set_name_ref(1);
+  for (int i = 0; i < 600; ++i) {
+    // Non-ns-scaled ps deltas/durations on odd events + periodic large gap to
+    // hit LeafBurstCoalescer gap flush, cumulative gap flush, group-id flush,
+    // and non-ns-scaled OverlapsSubsequent.
+    const uint64_t delta = (i % 50 == 25)
+                               ? 5'000'000ULL
+                               : ((i % 2 == 1) ? 1'000'123ULL : 1'000'000ULL);
+    const uint64_t dur = (i % 2 == 1) ? 500'456ULL : 500'000ULL;
+    s->add_deltas(delta);
+    // Omit duration on the last event to cover durations_size() <
+    // deltas_size().
+    if (i < 599) {
+      s->add_durations(dur);
+    }
+  }
+  // RLE group_id run covering events 0..9 (group_id = 7) and 10..599 (unset),
+  // exercising raw_group_id >= 0 with ev_meta and LeafBurstCoalescer group_id
+  // change flush.
+  s->add_group_id_run_values(7);
+  s->add_group_id_run_lengths(5);
+  s->add_group_id_run_values(8);
+  s->add_group_id_run_lengths(5);
+  s->add_event_metadata_indices(0);
+  xprof::TraceEventMetadata* m0 = s->add_event_metadata();
+  m0->set_group_id(99);
+  s->add_event_metadata_indices(10);
+  xprof::TraceEventMetadata* m10 = s->add_event_metadata();
+  m10->set_group_id(55);
+  m10->set_flow_id(12345);
+  m10->set_flow_category(4);
+  m10->set_serial(99);
+  m10->set_hlo_op_ref(2);
+  m10->set_hlo_module_ref(3);
+  s->add_event_metadata_indices(11);
+  xprof::TraceEventMetadata* m11 = s->add_event_metadata();
+  m11->set_hlo_op_ref(99);
+  m11->set_hlo_module_ref(99);
+  s->add_event_metadata_indices(12);
+  xprof::TraceEventMetadata* m12 = s->add_event_metadata();
+  m12->set_hlo_op_ref(-1);
+  m12->set_hlo_module_ref(-2);
+  s->add_event_metadata_indices(13);
+  xprof::TraceEventMetadata* m13 = s->add_event_metadata();
+  m13->set_hlo_op_ref(5);
+  m13->set_hlo_module_ref(5);
+
+  std::string serialized;
+  ASSERT_TRUE(resp.SerializeToString(&serialized));
+  absl::StatusOr<std::string> compressed =
+      tensorflow::profiler::ZstdCompression::Compress(serialized);
+  ASSERT_TRUE(compressed.ok());
+
+  timeline.set_incremental_fetch_enabled(true);
+  timeline.set_max_uncompacted_overview_entries_for_test(100);
+  BeginIncrementalTraceEvents(std::nullopt, data_provider, timeline);
+  AppendCompressedTraceEventsIncremental(
+      reinterpret_cast<uintptr_t>(compressed->data()), compressed->size());
+  while (StepIncrementalTraceEvents(4096, data_provider, timeline)) {
+  }
+  EXPECT_FALSE(FinishIncrementalTraceEvents(data_provider, timeline));
+  ASSERT_TRUE(HasCachedTraceEventsIncremental());
+
+  // Zoom replay over a wide window (> kMinLocalReplayBinningWindowPs so
+  // min_bin_ps > 0) exercises OverlapsSubsequentEvent on non-ns_scaled next
+  // events and LeafBurstCoalescer gap flush.
+  BeginIncrementalTraceEvents(std::make_pair(0.0, 500.0), data_provider,
+                              timeline);
+  while (StepIncrementalTraceEvents(4096, data_provider, timeline)) {
+  }
+  EXPECT_FALSE(FinishIncrementalTraceEvents(data_provider, timeline));
+  // Verify LeafBurstCoalescer flushed across the group_id 7 -> 8 transition
+  // rather than merging both runs into a single burst.
+  EXPECT_THAT(timeline.timeline_data().sparse_entry_group_ids.runs(),
+              AllOf(Contains(Field(&GroupIdRuns::Run::group_id, 7)),
+                    Contains(Field(&GroupIdRuns::Run::group_id, 8))));
+
+  timeline.set_max_uncompacted_overview_entries_for_test(10000);
+  BeginIncrementalTraceEvents(std::make_pair(0.0, 0.05), data_provider,
+                              timeline);
+  while (StepIncrementalTraceEvents(4096, data_provider, timeline)) {
+  }
+  EXPECT_FALSE(FinishIncrementalTraceEvents(data_provider, timeline));
+  EXPECT_TRUE(timeline.window_at_full_resolution());
+
+  // Filtered zoom replay with full_fidelity_mode enabled must keep
+  // full_trace_loaded false so subsequent pan/zoom refetches remain enabled.
+  timeline.set_full_fidelity_mode(true);
+  BeginIncrementalTraceEvents(std::make_pair(0.0, 0.05), data_provider,
+                              timeline);
+  while (StepIncrementalTraceEvents(4096, data_provider, timeline)) {
+  }
+  EXPECT_FALSE(FinishIncrementalTraceEvents(data_provider, timeline));
+  EXPECT_FALSE(timeline.full_trace_loaded());
+  EXPECT_FALSE(timeline.is_compacted());
+  timeline.set_full_fidelity_mode(false);
+  const FlameChartTimelineData& zoomed = timeline.timeline_data();
+  ASSERT_GT(zoomed.total_events(), 13u);
+  EXPECT_THAT(
+      data_provider.GetFlowCategories(),
+      Contains(static_cast<int>(tsl::profiler::ContextType::kTpuLaunch)));
+  const absl::flat_hash_map<std::string, std::string> args =
+      zoomed.GetEntryArgs(10);
+  EXPECT_EQ(args.at("group_id"), "55");
+  EXPECT_EQ(args.at("hlo_op"), "hlo_op_1");
+  EXPECT_EQ(args.at("hlo_module"), "hlo_mod(1)");
+  for (size_t invalid_idx : {11u, 12u, 13u}) {
+    EXPECT_EQ(zoomed.sparse_entry_group_ids.Find(invalid_idx), std::nullopt)
+        << "idx=" << invalid_idx;
+    EXPECT_FALSE(zoomed.sparse_entry_args.contains(invalid_idx))
+        << "idx=" << invalid_idx;
+    const absl::flat_hash_map<std::string, std::string> invalid_args =
+        zoomed.GetEntryArgs(invalid_idx);
+    EXPECT_FALSE(invalid_args.contains("hlo_op")) << "idx=" << invalid_idx;
+    EXPECT_EQ(invalid_args.at("hlo_module"), kHloModuleDefault)
+        << "idx=" << invalid_idx;
+  }
+
+  // 4. Full-fidelity FinishIncrementalTraceEvents native test:
+  // (a) unfiltered initial load marks full_trace_loaded=true, uncompacted.
+  // (b) true filtered refetch (after initial load populates known tracks) keeps
+  //     full_trace_loaded=false so pan/zoom refetches remain enabled.
+  {
+    Timeline ff_tl(palette);
+    ff_tl.set_full_fidelity_mode(true);
+    DataProvider ff_dp;
+    BeginIncrementalTraceEvents(std::nullopt, ff_dp, ff_tl);
+    AppendCompressedTraceEventsIncremental(
+        reinterpret_cast<uintptr_t>(url_compressed->data()),
+        url_compressed->size());
+    EXPECT_TRUE(FinishIncrementalTraceEvents(ff_dp, ff_tl));
+    EXPECT_TRUE(ff_tl.full_trace_loaded());
+    EXPECT_FALSE(ff_tl.is_compacted());
+    EXPECT_TRUE(ff_tl.window_at_full_resolution());
+
+    ASSERT_TRUE(ff_dp.HasKnownTracks());
+    BeginIncrementalTraceEvents(std::make_pair(0.0, 500.0), ff_dp, ff_tl);
+    AppendCompressedTraceEventsIncremental(
+        reinterpret_cast<uintptr_t>(url_compressed->data()),
+        url_compressed->size());
+    EXPECT_FALSE(FinishIncrementalTraceEvents(ff_dp, ff_tl));
+    EXPECT_FALSE(ff_tl.full_trace_loaded());
+    EXPECT_FALSE(ff_tl.is_compacted());
+  }
+}
+
+TEST(TracePbEventParserNativeTest,
+     FullFidelitySkipsOverviewFastPathAndRespectsUpstreamCompaction) {
+  IncrementalCacheCleanup cleanup_guard;
+  ColorPalette palette = ColorPalette::Default();
+
+  // Build a > 8,192-event leaf series that would normally trigger
+  // `can_use_overview_fast_path` (ProcessOverviewSampledSeriesSlice).
+  constexpr int kNumEvents = 9000;
+  xprof::TraceDataResponse resp;
+  resp.add_interned_strings("");
+  resp.add_interned_strings("dense_leaf_op");
+  resp.set_full_timespan_start_ps(0ULL);
+  resp.set_full_timespan_end_ps(100'000'000'000ULL);
+  xprof::Process* proc = resp.mutable_metadata()->add_processes();
+  proc->set_id(1);
+  proc->set_name("Device 0");
+  xprof::Thread* th = proc->add_threads();
+  th->set_id(10);
+  th->set_name("Stream 0");
+  xprof::TraceEventSeries* s = resp.add_complete_events();
+  s->mutable_metadata()->set_process_id(1);
+  s->mutable_metadata()->set_thread_id(10);
+  s->mutable_metadata()->set_name_ref(1);
+  for (int i = 0; i < kNumEvents; ++i) {
+    s->add_deltas(100'000ULL);
+    s->add_durations(50'000ULL);
+  }
+  const absl::StatusOr<std::string> compressed =
+      CompressTraceDataResponse(resp);
+  ASSERT_TRUE(compressed.ok());
+
+  // 1. In full_fidelity_mode within budget, `can_use_overview_fast_path` is
+  // bypassed so all 9,000 events remain uncompacted.
+  {
+    Timeline timeline(palette);
+    timeline.set_full_fidelity_mode(true);
+    timeline.set_max_uncompacted_overview_entries_for_test(20000);
+    DataProvider data_provider;
+    BeginIncrementalTraceEvents(std::nullopt, data_provider, timeline);
+    AppendCompressedTraceEventsIncremental(
+        reinterpret_cast<uintptr_t>(compressed->data()), compressed->size());
+    EXPECT_TRUE(FinishIncrementalTraceEvents(data_provider, timeline));
+    EXPECT_TRUE(timeline.full_trace_loaded());
+    EXPECT_FALSE(timeline.is_compacted());
+    EXPECT_EQ(timeline.timeline_data().total_events(),
+              static_cast<size_t>(kNumEvents));
+  }
+
+  // 2. When upstream overview coalescing occurred (`overview_pre_compacted`),
+  // FinishIncrementalTraceEvents must not mask `upstream_compacted` even if
+  // `full_fidelity_mode` is enabled with a budget larger than the compacted
+  // count; `building_complete_blocks` must remain cached for zoom refetches.
+  {
+    Timeline timeline(palette);
+    timeline.set_incremental_fetch_enabled(true);
+    timeline.set_full_fidelity_mode(false);
+    timeline.set_max_uncompacted_overview_entries_for_test(20000);
+    DataProvider data_provider;
+    BeginIncrementalTraceEvents(std::nullopt, data_provider, timeline);
+    AppendCompressedTraceEventsIncremental(
+        reinterpret_cast<uintptr_t>(compressed->data()), compressed->size());
+    while (StepIncrementalTraceEvents(131072, data_provider, timeline,
+                                      /*enforce_time_budget=*/false)) {
+    }
+    ASSERT_LT(timeline.timeline_data().total_events(),
+              static_cast<size_t>(kNumEvents));
+    timeline.set_full_fidelity_mode(true);
+    EXPECT_FALSE(FinishIncrementalTraceEvents(data_provider, timeline));
+    EXPECT_FALSE(timeline.full_trace_loaded());
+    EXPECT_TRUE(timeline.is_compacted());
+    EXPECT_TRUE(HasCachedTraceEventsIncremental());
+  }
+}
+
+TEST(TracePbEventParserNativeTest,
+     BlockCachePackedByteBudgetRejectsUnnecessaryExtraMeta) {
+  IncrementalCacheCleanup cleanup_guard;
+  ColorPalette palette = ColorPalette::Default();
+
+  // Four ns-scaled events with 1-byte varints (delta=1ns, dur=1ns, name_ref=1,
+  // serial_delta=0) and zero extra metadata require exactly 4 * 4 = 16 packed
+  // bytes. Negative hlo_op_ref / hlo_module_ref on event 1 must normalize to 0
+  // and must not emit extra-meta bytes.
+  xprof::TraceDataResponse resp;
+  resp.add_interned_strings("");
+  resp.add_interned_strings("tiny_op");
+  resp.set_full_timespan_start_ps(0ULL);
+  resp.set_full_timespan_end_ps(1'000'000ULL);
+  xprof::Process* proc = resp.mutable_metadata()->add_processes();
+  proc->set_id(1);
+  proc->set_name("Device 0");
+  xprof::Thread* th = proc->add_threads();
+  th->set_id(10);
+  th->set_name("Stream 0");
+  xprof::TraceEventSeries* s = resp.add_complete_events();
+  s->mutable_metadata()->set_process_id(1);
+  s->mutable_metadata()->set_thread_id(10);
+  s->mutable_metadata()->set_name_ref(1);
+  for (int i = 0; i < 4; ++i) {
+    s->add_deltas(1'000ULL);
+    s->add_durations(1'000ULL);
+  }
+  s->add_event_metadata_indices(1);
+  xprof::TraceEventMetadata* m1 = s->add_event_metadata();
+  m1->set_hlo_op_ref(-1);
+  m1->set_hlo_module_ref(-2);
+
+  const absl::StatusOr<std::string> compressed =
+      CompressTraceDataResponse(resp);
+  ASSERT_TRUE(compressed.ok());
+
+  constexpr size_t kExactPackedBytes = 16;
+
+  // Exact budget succeeds only when has_flow, has_hlo_op, and has_hlo_module
+  // are all false and zero extra-meta bytes are written.
+  {
+    Timeline timeline(palette);
+    timeline.set_incremental_fetch_enabled(true);
+    timeline.set_max_uncompacted_overview_entries_for_test(1);
+    DataProvider data_provider;
+    SetMaxCachedPackedBytesForTest(kExactPackedBytes);
+    BeginIncrementalTraceEvents(std::nullopt, data_provider, timeline);
+    AppendCompressedTraceEventsIncremental(
+        reinterpret_cast<uintptr_t>(compressed->data()), compressed->size());
+    EXPECT_FALSE(FinishIncrementalTraceEvents(data_provider, timeline));
+    EXPECT_TRUE(HasCachedTraceEventsIncremental());
+  }
+
+  // One byte under budget evicts the block cache, confirming kExactPackedBytes
+  // is a tight boundary.
+  {
+    Timeline timeline(palette);
+    timeline.set_incremental_fetch_enabled(true);
+    timeline.set_max_uncompacted_overview_entries_for_test(1);
+    DataProvider data_provider;
+    SetMaxCachedPackedBytesForTest(kExactPackedBytes - 1);
+    BeginIncrementalTraceEvents(std::nullopt, data_provider, timeline);
+    AppendCompressedTraceEventsIncremental(
+        reinterpret_cast<uintptr_t>(compressed->data()), compressed->size());
+    EXPECT_FALSE(FinishIncrementalTraceEvents(data_provider, timeline));
+    EXPECT_FALSE(HasCachedTraceEventsIncremental());
+  }
+}
+
+TEST(TracePbEventParserNativeTest,
+     ParseAndProcessCompressedPreservesLoadedTimelineOnErrorAndResetsAxisUnit) {
+  IncrementalCacheCleanup cleanup_guard;
+  ColorPalette palette = ColorPalette::Default();
+  Timeline timeline(palette);
+  timeline.set_incremental_fetch_enabled(true);
+  timeline.set_max_uncompacted_overview_entries_for_test(16);
+  // Simulate switching from a unitless JSON trace to a compressed proto trace.
+  timeline.set_time_axis_unit(TimeAxisUnit::kUnitless);
+  DataProvider data_provider;
+
+  xprof::TraceDataResponse resp;
+  resp.add_interned_strings("");
+  resp.add_interned_strings("loaded_op");
+  resp.set_full_timespan_start_ps(0ULL);
+  resp.set_full_timespan_end_ps(100'000'000ULL);
+  xprof::Process* proc = resp.mutable_metadata()->add_processes();
+  proc->set_id(1);
+  proc->set_name("Device 0");
+  xprof::Thread* th = proc->add_threads();
+  th->set_id(10);
+  th->set_name("Stream 0");
+  xprof::TraceEventSeries* s = resp.add_complete_events();
+  s->mutable_metadata()->set_process_id(1);
+  s->mutable_metadata()->set_thread_id(10);
+  s->mutable_metadata()->set_name_ref(1);
+  for (int i = 0; i < 64; ++i) {
+    s->add_deltas(1'000'000ULL);
+    s->add_durations(500'000ULL);
+  }
+  const absl::StatusOr<std::string> compressed =
+      CompressTraceDataResponse(resp);
+  ASSERT_TRUE(compressed.ok());
+
+  ParseAndProcessCompressedTraceEvents(
+      reinterpret_cast<uintptr_t>(compressed->data()), compressed->size(),
+      std::nullopt, data_provider, timeline);
+  EXPECT_EQ(timeline.time_axis_unit(), TimeAxisUnit::kTime);
+  ASSERT_TRUE(data_provider.HasKnownTracks());
+  ASSERT_FALSE(timeline.is_incremental_loading());
+  ASSERT_TRUE(timeline.is_compacted());
+  ASSERT_TRUE(timeline.is_showing_full_overview());
+
+  // Zoom in and complete a filtered refetch so the full overview is stashed in
+  // `saved_full_overview_`.
+  timeline.SetVisibleRange({10.0, 20.0}, /*animate=*/false);
+  timeline.MaybeRequestData();
+  ParseAndProcessCompressedTraceEvents(
+      reinterpret_cast<uintptr_t>(compressed->data()), compressed->size(),
+      std::make_pair(0.01, 0.02), data_provider, timeline);
+  ASSERT_TRUE(timeline.HasSavedFullOverview());
+  ASSERT_FALSE(timeline.is_incremental_loading());
+  const bool prior_compacted = timeline.is_compacted();
+  const bool prior_full_res = timeline.window_at_full_resolution();
+  const size_t prior_events = timeline.timeline_data().total_events();
+  ASSERT_GT(prior_events, 0u);
+
+  // Subsequent corrupt compressed payload must preserve loaded timeline data,
+  // saved full overview, and restored compaction flags.
+  const std::string corrupt = "not_valid_zstd";
+  ParseAndProcessCompressedTraceEvents(
+      reinterpret_cast<uintptr_t>(corrupt.data()), corrupt.size(),
+      std::make_pair(0.0, 10.0), data_provider, timeline);
+  EXPECT_EQ(timeline.timeline_data().total_events(), prior_events);
+  EXPECT_TRUE(timeline.HasSavedFullOverview());
+  EXPECT_EQ(timeline.is_compacted(), prior_compacted);
+  EXPECT_EQ(timeline.window_at_full_resolution(), prior_full_res);
+  EXPECT_FALSE(timeline.is_incremental_loading());
+
+  // Subsequent empty (0, 0) call after a completed load must likewise avoid
+  // wiping loaded timeline entries and saved full overview.
+  ParseAndProcessCompressedTraceEvents(0, 0, std::nullopt, data_provider,
+                                       timeline);
+  EXPECT_EQ(timeline.timeline_data().total_events(), prior_events);
+  EXPECT_TRUE(timeline.HasSavedFullOverview());
+  EXPECT_EQ(timeline.is_compacted(), prior_compacted);
+  EXPECT_EQ(timeline.window_at_full_resolution(), prior_full_res);
+  EXPECT_FALSE(timeline.is_incremental_loading());
+}
+
+TEST(TracePbEventParserNativeTest,
+     ParseAndProcessCompressedTakeOwnershipFreesOnceOnStaleAndErrorPaths) {
+  IncrementalCacheCleanup cleanup_guard;
+  ColorPalette palette = ColorPalette::Default();
+  Timeline timeline(palette);
+  timeline.set_incremental_fetch_enabled(true);
+  timeline.set_max_uncompacted_overview_entries_for_test(16);
+  DataProvider data_provider;
+
+  const auto alloc_owned = [](absl::string_view bytes) -> uintptr_t {
+    void* buf = std::malloc(bytes.size());
+    EXPECT_NE(buf, nullptr);
+    if (buf != nullptr && !bytes.empty()) {
+      std::memcpy(buf, bytes.data(), bytes.size());
+    }
+    return reinterpret_cast<uintptr_t>(buf);
+  };
+
+  // Load initial compacted trace so we can trigger a stale filtered refetch.
+  xprof::TraceDataResponse resp;
+  resp.add_interned_strings("");
+  resp.add_interned_strings("initial_op");
+  resp.set_full_timespan_start_ps(0ULL);
+  resp.set_full_timespan_end_ps(100'000'000'000ULL);
+  xprof::Process* proc = resp.mutable_metadata()->add_processes();
+  proc->set_id(1);
+  proc->set_name("Device 0");
+  xprof::Thread* th = proc->add_threads();
+  th->set_id(10);
+  th->set_name("Stream 0");
+  xprof::TraceEventSeries* s = resp.add_complete_events();
+  s->mutable_metadata()->set_process_id(1);
+  s->mutable_metadata()->set_thread_id(10);
+  s->mutable_metadata()->set_name_ref(1);
+  for (int i = 0; i < 64; ++i) {
+    s->add_deltas(1'000'000'000ULL);
+    s->add_durations(500'000'000ULL);
+  }
+  const absl::StatusOr<std::string> valid_compressed =
+      CompressTraceDataResponse(resp);
+  ASSERT_TRUE(valid_compressed.ok());
+  ParseAndProcessCompressedTraceEvents(
+      reinterpret_cast<uintptr_t>(valid_compressed->data()),
+      valid_compressed->size(), std::nullopt, data_provider, timeline);
+  ASSERT_TRUE(timeline.is_showing_full_overview());
+
+  // (a) Stale filtered refetch early-return path frees owned buffer cleanly.
+  timeline.SetVisibleRange({1'000.0, 2'000.0}, /*animate=*/false);
+  timeline.MaybeRequestData();
+  timeline.SetVisibleRange({0.0, 100'000.0}, /*animate=*/false);
+  timeline.MaybeRequestData();
+  ASSERT_TRUE(timeline.ShouldIgnoreStaleFilteredRefetch());
+  const uintptr_t stale_ptr = alloc_owned(*valid_compressed);
+  ParseAndProcessCompressedTraceEvents(
+      stale_ptr, valid_compressed->size(), std::make_pair(1.0, 2.0),
+      data_provider, timeline, BufferOwnership::kTakeOwnershipAndFree);
+  EXPECT_FALSE(timeline.is_incremental_loading());
+
+  // (b) Invalid Zstd buffer fails before on_compressed_consumed and frees in
+  // finish_empty().
+  const std::string invalid_zstd = "invalid zstd payload";
+  const uintptr_t bad_zstd_ptr = alloc_owned(invalid_zstd);
+  ParseAndProcessCompressedTraceEvents(
+      bad_zstd_ptr, invalid_zstd.size(), std::nullopt, data_provider, timeline,
+      BufferOwnership::kTakeOwnershipAndFree);
+  EXPECT_FALSE(timeline.is_incremental_loading());
+
+  // (c) Valid Zstd wrapping corrupt protobuf wire bytes frees inside
+  // on_compressed_consumed and must not double-free in finish_empty().
+  const absl::StatusOr<std::string> corrupt_proto_zstd =
+      tensorflow::profiler::ZstdCompression::Compress("corrupt protobuf wire");
+  ASSERT_TRUE(corrupt_proto_zstd.ok());
+  const uintptr_t corrupt_proto_ptr = alloc_owned(*corrupt_proto_zstd);
+  ParseAndProcessCompressedTraceEvents(
+      corrupt_proto_ptr, corrupt_proto_zstd->size(), std::nullopt,
+      data_provider, timeline, BufferOwnership::kTakeOwnershipAndFree);
+  EXPECT_FALSE(timeline.is_incremental_loading());
+}
+
+TEST(TracePbEventParserNativeTest,
+     ParseCompressedSearchResultsForTestEnforcesCapsAndHandlesErrors) {
+  xprof::TraceDataResponse resp;
+  resp.add_interned_strings("");
+  resp.add_interned_strings("SearchHitComplete");
+  resp.add_interned_strings("SearchHitAsync");
+  resp.add_interned_strings("UnusedCounter");
+  xprof::Process* proc = resp.mutable_metadata()->add_processes();
+  proc->set_id(1);
+  proc->set_name("Device 0");
+  xprof::Thread* th = proc->add_threads();
+  th->set_id(10);
+  th->set_name("Stream 0");
+  xprof::TraceEventSeries* complete = resp.add_complete_events();
+  complete->mutable_metadata()->set_process_id(1);
+  complete->mutable_metadata()->set_thread_id(10);
+  complete->mutable_metadata()->set_name_ref(1);
+  complete->add_deltas(1'000'000ULL);
+  complete->add_durations(500'000ULL);
+  xprof::TraceEventSeries* async = resp.add_async_events();
+  async->mutable_metadata()->set_process_id(1);
+  async->mutable_metadata()->set_name_ref(2);
+  async->add_deltas(2'000'000ULL);
+  async->add_durations(250'000ULL);
+  xprof::TraceEventSeries* counter = resp.add_counter_events();
+  counter->mutable_metadata()->set_process_id(1);
+  counter->mutable_metadata()->set_name_ref(3);
+  counter->add_deltas(1'000'000ULL);
+  counter->add_event_metadata()->set_counter_value_double(42.0);
+
+  size_t uncompressed_size = 0;
+  const absl::StatusOr<std::string> compressed =
+      CompressTraceDataResponse(resp, &uncompressed_size);
+  ASSERT_TRUE(compressed.ok());
+  ASSERT_GT(uncompressed_size, 16u);
+
+  // Valid payload parses metadata, complete, and async events while skipping
+  // unused counter_events.
+  const ParsedTraceEvents ok_parsed = ParseCompressedSearchResultsForTest(
+      *compressed, /*max_decompressed_bytes=*/uncompressed_size);
+  EXPECT_THAT(ok_parsed.flame_events,
+              AllOf(Contains(Field(&TraceEvent::name, "SearchHitComplete")),
+                    Contains(Field(&TraceEvent::name, "SearchHitAsync"))));
+  EXPECT_TRUE(ok_parsed.counter_events.empty());
+
+  // Decompressed payload exceeding the explicit byte cap returns empty.
+  const ParsedTraceEvents capped = ParseCompressedSearchResultsForTest(
+      *compressed, /*max_decompressed_bytes=*/uncompressed_size - 1);
+  EXPECT_TRUE(capped.flame_events.empty());
+
+  // Empty input, invalid Zstd, and valid Zstd with corrupt protobuf wire bytes
+  // all return empty cleanly.
+  EXPECT_TRUE(
+      ParseCompressedSearchResultsForTest("", /*max_decompressed_bytes=*/1024)
+          .flame_events.empty());
+  EXPECT_TRUE(ParseCompressedSearchResultsForTest(
+                  "not_zstd", /*max_decompressed_bytes=*/1024)
+                  .flame_events.empty());
+  const absl::StatusOr<std::string> corrupt_proto_zstd =
+      tensorflow::profiler::ZstdCompression::Compress("corrupt protobuf wire");
+  ASSERT_TRUE(corrupt_proto_zstd.ok());
+  EXPECT_TRUE(ParseCompressedSearchResultsForTest(
+                  *corrupt_proto_zstd, /*max_decompressed_bytes=*/1024)
+                  .flame_events.empty());
 }
 }  // namespace traceviewer

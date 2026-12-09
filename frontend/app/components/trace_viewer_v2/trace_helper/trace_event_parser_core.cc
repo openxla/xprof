@@ -40,15 +40,18 @@ absl::string_view GetInternedString(
              : "";
 }
 
+uint32_t PositiveRefOrZero(int32_t ref) {
+  return ref > 0 ? static_cast<uint32_t>(ref) : 0U;
+}
+
 // Sets `ev.args[key]` when `ref` is positive and resolves to a non-empty
 // interned string.
 void AddHloArgIfNonEmpty(
-    int32_t ref, absl::string_view key,
+    uint32_t ref, absl::string_view key,
     absl::FunctionRef<absl::string_view(uint32_t)> get_interned_string,
     TraceEvent& ev) {
-  if (ref <= 0) return;
-  if (const absl::string_view value =
-          get_interned_string(static_cast<uint32_t>(ref));
+  if (ref == 0U) return;
+  if (const absl::string_view value = get_interned_string(ref);
       !value.empty()) {
     ev.args[key] = std::string(value);
   }
@@ -60,11 +63,32 @@ void AddHloArgs(
     const xprof::TraceEventMetadata& ev_meta,
     absl::FunctionRef<absl::string_view(uint32_t)> get_interned_string,
     TraceEvent& ev) {
-  AddHloArgIfNonEmpty(ev_meta.hlo_op_ref(), kHloOp, get_interned_string, ev);
-  AddHloArgIfNonEmpty(ev_meta.hlo_module_ref(), kHloModule, get_interned_string,
-                      ev);
+  AddHloArgIfNonEmpty(PositiveRefOrZero(ev_meta.hlo_op_ref()), kHloOp,
+                      get_interned_string, ev);
+  AddHloArgIfNonEmpty(PositiveRefOrZero(ev_meta.hlo_module_ref()), kHloModule,
+                      get_interned_string, ev);
 }
 }  // namespace
+
+int64_t ResolveSeriesEventGroupId(
+    SeriesEventMetadataCursor& meta_cursor, int event_idx,
+    const xprof::TraceEventMetadata* absl_nullable ev_meta) {
+  int64_t group_id = meta_cursor.RleGroupIdAt(event_idx);
+  if (group_id < 0 && ev_meta != nullptr && ev_meta->group_id() != 0) {
+    group_id = ev_meta->group_id();
+  }
+  return group_id >= 0 ? group_id : -1;
+}
+
+void AddHloArgsFromRefs(uint32_t hlo_op_ref, uint32_t hlo_module_ref,
+                        absl::Span<const std::string> interned_strings,
+                        TraceEvent& ev) {
+  const auto get_interned = [interned_strings](uint32_t ref) {
+    return GetInternedString(interned_strings, ref);
+  };
+  AddHloArgIfNonEmpty(hlo_op_ref, kHloOp, get_interned, ev);
+  AddHloArgIfNonEmpty(hlo_module_ref, kHloModule, get_interned, ev);
+}
 
 const xprof::TraceEventMetadata* absl_nullable
 SeriesEventMetadataCursor::MetadataAtSparseSlow(int i) {
@@ -326,9 +350,10 @@ size_t ProcessCompleteEventSeriesSliceImpl(
     ev.dur = dur_ps / 1000000.0;
     ev.name = std::string(get_interned_string(name_ref));
 
-    int64_t group_id = meta_cursor.RleGroupIdAt(i);
-    if (const xprof::TraceEventMetadata* ev_meta = meta_cursor.MetadataAt(i);
-        ev_meta != nullptr) {
+    const xprof::TraceEventMetadata* const ev_meta = meta_cursor.MetadataAt(i);
+    const int64_t group_id =
+        ResolveSeriesEventGroupId(meta_cursor, i, ev_meta);
+    if (ev_meta != nullptr) {
       if (ev_meta->flow_id() != 0) {
         ev.flow_id = ev_meta->flow_id();
         ev.has_flow_id = true;
@@ -339,9 +364,6 @@ size_t ProcessCompleteEventSeriesSliceImpl(
       }
       ev.serial = ev_meta->serial();
       AddHloArgs(*ev_meta, get_interned_string, ev);
-      if (group_id < 0 && ev_meta->group_id() != 0) {
-        group_id = ev_meta->group_id();
-      }
     } else {
       ev.serial = 0;
     }
@@ -419,8 +441,9 @@ void ProcessAsyncEventSeriesImpl(
     uint64_t flow_id = 0;
     tsl::profiler::ContextType category = tsl::profiler::ContextType::kGeneric;
     uint64_t serial = 0;
-    int64_t group_id = meta_cursor.RleGroupIdAt(i);
-    const xprof::TraceEventMetadata* ev_meta = meta_cursor.MetadataAt(i);
+    const xprof::TraceEventMetadata* const ev_meta = meta_cursor.MetadataAt(i);
+    const int64_t group_id =
+        ResolveSeriesEventGroupId(meta_cursor, i, ev_meta);
     if (ev_meta != nullptr) {
       flow_id = ev_meta->flow_id();
       if (ev_meta->flow_category() != 0) {
@@ -428,9 +451,6 @@ void ProcessAsyncEventSeriesImpl(
             get_interned_string(ev_meta->flow_category()));
       }
       serial = ev_meta->serial();
-      if (group_id < 0 && ev_meta->group_id() != 0) {
-        group_id = ev_meta->group_id();
-      }
     }
 
     const uint32_t name_ref =
@@ -704,8 +724,9 @@ size_t ProcessOverviewSampledSeriesSlice(
       ev.group_id = burst_group_id;
       ev.has_group_id = true;
     }
-    AddHloArgIfNonEmpty(burst_dom_hlo_op_ref, kHloOp, get_interned, ev);
-    AddHloArgIfNonEmpty(burst_dom_hlo_module_ref, kHloModule, get_interned, ev);
+    AddHloArgsFromRefs(PositiveRefOrZero(burst_dom_hlo_op_ref),
+                       PositiveRefOrZero(burst_dom_hlo_module_ref),
+                       interned_strings, ev);
     ev.event_id = GenerateEventId(ev.name, ev.ts, ev.dur);
     result.flame_events.push_back(std::move(ev));
     if (burst_count > 1) {
@@ -727,16 +748,13 @@ size_t ProcessOverviewSampledSeriesSlice(
         (raw_dur_ps & duration_phase::kDurationPhaseBeginBit) != 0;
     const bool is_end =
         (raw_dur_ps & duration_phase::kDurationPhaseEndBit) != 0;
-    int64_t group_id = meta_cursor.RleGroupIdAt(i);
     const xprof::TraceEventMetadata* const ev_meta_ptr =
         meta_cursor.MetadataAt(i);
+    const int64_t group_id =
+        ResolveSeriesEventGroupId(meta_cursor, i, ev_meta_ptr);
     const xprof::TraceEventMetadata& ev_meta =
         ev_meta_ptr != nullptr ? *ev_meta_ptr
                                : xprof::TraceEventMetadata::default_instance();
-    if (group_id < 0 && ev_meta_ptr != nullptr &&
-        ev_meta_ptr->group_id() != 0) {
-      group_id = ev_meta_ptr->group_id();
-    }
     const bool has_flow = (ev_meta.flow_id() != 0);
 
     bool parent_boundary_crossed = false;
@@ -812,14 +830,13 @@ size_t ProcessOverviewSampledSeriesSlice(
     const uint32_t serial = ev_meta.serial();
     const int32_t hlo_op_ref = ev_meta.hlo_op_ref();
     const int32_t hlo_module_ref = ev_meta.hlo_module_ref();
-    const int64_t normalized_group_id = group_id >= 0 ? group_id : -1;
     if (in_burst) {
       const uint64_t gap_ps =
           start_ps > burst_end_ps ? (start_ps - burst_end_ps) : 0ULL;
       const uint64_t max_allowed_gap_ps =
           std::max<uint64_t>(burst_active_dur_ps * 2, 500000ULL);
       if (burst_count >= stride || gap_ps > max_allowed_gap_ps ||
-          normalized_group_id != burst_group_id) {
+          group_id != burst_group_id) {
         flush_burst();
       }
     }
@@ -833,7 +850,7 @@ size_t ProcessOverviewSampledSeriesSlice(
       burst_dom_name_ref = name_ref;
       burst_dom_serial = serial;
       burst_has_serial = true;
-      burst_group_id = normalized_group_id;
+      burst_group_id = group_id;
       burst_dom_hlo_op_ref = hlo_op_ref;
       burst_dom_hlo_module_ref = hlo_module_ref;
     } else {

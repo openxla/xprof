@@ -409,12 +409,9 @@ void ParseAndProcessTraceEvents(const emscripten::val& trace_data,
       ParseTraceEvents(trace_data, visible_range_from_url);
   const bool has_parsed_url_range =
       parsed_events.visible_range_from_url.has_value();
-  const bool is_overview_load = is_initial_load && !has_parsed_url_range &&
-                                timeline.incremental_fetch_enabled();
-  timeline.set_full_trace_loaded(!timeline.incremental_fetch_enabled() &&
-                                 !has_parsed_url_range);
-  timeline.set_is_compacted(is_overview_load);
-  timeline.set_window_at_full_resolution(!is_overview_load);
+  SetCompactionFlagsForLoad({.is_initial_load = is_initial_load,
+                             .has_url_range = has_parsed_url_range},
+                            timeline);
   data_provider.ProcessTraceEvents(parsed_events, timeline);
 
   // Set last_fetch_request_range_ on initial load to avoid duplicate fetches.

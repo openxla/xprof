@@ -11,6 +11,7 @@
 #include <utility>
 
 #include "absl/functional/any_invocable.h"
+#include "absl/strings/string_view.h"
 #include "absl/time/time.h"
 #include "frontend/app/components/trace_viewer_v2/trace_helper/trace_event.h"
 
@@ -19,6 +20,13 @@ namespace traceviewer {
 class DataProvider;
 class Timeline;
 
+// Controls whether `ParseAndProcessCompressedTraceEvents` takes ownership of
+// `data_ptr` and frees it via `std::free` after decompression.
+enum class BufferOwnership : uint8_t {
+  kBorrowed,
+  kTakeOwnershipAndFree,
+};
+
 // Overload of ParseAndProcessCompressedTraceEvents that accepts a parsed URL
 // visible range and explicitly injected dependencies (DataProvider and
 // Timeline) to enable native and WASM testability without relying on a global
@@ -26,7 +34,8 @@ class Timeline;
 void ParseAndProcessCompressedTraceEvents(
     uintptr_t data_ptr, size_t data_size,
     std::optional<std::pair<Milliseconds, Milliseconds>> visible_range_from_url,
-    DataProvider& data_provider, Timeline& timeline);
+    DataProvider& data_provider, Timeline& timeline,
+    BufferOwnership ownership = BufferOwnership::kBorrowed);
 
 // Begins an incremental trace loading session with an optional parsed URL
 // visible range.
@@ -37,10 +46,13 @@ void BeginIncrementalTraceEvents(
 #ifdef __EMSCRIPTEN__
 // Parses compressed trace data and updates the timeline in the Application
 // instance. This is the main entry point for processing compressed trace data
-// from the frontend.
+// from the frontend. When `ownership` is `kTakeOwnershipAndFree`, takes
+// ownership of the WASM heap buffer at `data_ptr` and frees it immediately
+// after decompression.
 void ParseAndProcessCompressedTraceEvents(
     uintptr_t data_ptr, size_t data_size,
-    const emscripten::val& visible_range_from_url);
+    const emscripten::val& visible_range_from_url,
+    BufferOwnership ownership = BufferOwnership::kBorrowed);
 
 // Overload of ParseAndProcessCompressedTraceEvents that accepts explicitly
 // injected dependencies (DataProvider and Timeline) to enable testability
@@ -48,7 +60,7 @@ void ParseAndProcessCompressedTraceEvents(
 void ParseAndProcessCompressedTraceEvents(
     uintptr_t data_ptr, size_t data_size,
     const emscripten::val& visible_range_from_url, DataProvider& data_provider,
-    Timeline& timeline);
+    Timeline& timeline, BufferOwnership ownership = BufferOwnership::kBorrowed);
 
 // Begins an incremental trace loading session.
 void BeginIncrementalTraceEvents(const emscripten::val& visible_range_from_url,
@@ -140,6 +152,20 @@ void SetIncrementalStepClockForTest(
     absl::AnyInvocable<absl::Time() const> now_fn);
 
 size_t GetZstdDecompressorCapacityForTest();
+
+// Decompresses and parses a Zstd-compressed search-results TraceDataResponse
+// payload with an explicit decompressed byte limit. Exposed for native unit
+// test coverage of the streaming cap and error paths.
+ParsedTraceEvents ParseCompressedSearchResultsForTest(
+    absl::string_view compressed_bytes, size_t max_decompressed_bytes);
+
+#ifdef __EMSCRIPTEN__
+// Decompresses a Zstd-compressed TraceDataResponse payload of backend search
+// results, unmarshals matching events, and updates `timeline.SetSearchResults`.
+void SetCompressedSearchResultsInWasm(const emscripten::val& compressed_data,
+                                      Timeline& timeline);
+void SetCompressedSearchResultsInWasm(const emscripten::val& compressed_data);
+#endif
 
 }  // namespace traceviewer
 

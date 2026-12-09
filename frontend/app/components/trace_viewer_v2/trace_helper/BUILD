@@ -94,6 +94,7 @@ wasm_cc_library(
         "@com_google_absl//absl/container:flat_hash_map",
         "@com_google_absl//absl/container:flat_hash_set",
         "@com_google_absl//absl/functional:any_invocable",
+        "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/strings",
         "@com_google_absl//absl/strings:string_view",
@@ -184,10 +185,14 @@ wasm_cc_test(
     name = "trace_pb_event_parser_test",
     srcs = ["trace_pb_event_parser_test.cc"],
     deps = [
+        ":trace_event",
+        ":trace_event_parser_core",
         ":trace_pb_event_parser",
         "//plugin/xprof/protobuf:trace_data_response_proto_cc",
+        "@com_google_absl//absl/container:flat_hash_map",
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings",
         "@com_google_absl//absl/strings:string_view",
         "@com_google_absl//absl/time",
         "@com_google_googletest//:gtest_main",
@@ -198,6 +203,7 @@ wasm_cc_test(
         "@org_xprof//frontend/app/components/trace_viewer_v2/timeline:data_provider",
         "@org_xprof//frontend/app/components/trace_viewer_v2/timeline:time_range",
         "@org_xprof//xprof/convert/trace_viewer/delta_series:zstd_compression",
+        "@tsl//tsl/profiler/lib:context_types_hdrs",
     ],
 )
 
@@ -205,10 +211,13 @@ cc_test(
     name = "trace_pb_event_parser_native_test",
     srcs = ["trace_pb_event_parser_test.cc"],
     deps = [
+        ":trace_event",
         ":trace_pb_event_parser",
         "//plugin/xprof/protobuf:trace_data_response_proto_cc",
+        "@com_google_absl//absl/container:flat_hash_map",
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings",
         "@com_google_absl//absl/strings:string_view",
         "@com_google_absl//absl/time",
         "@com_google_googletest//:gtest_main",
@@ -219,6 +228,7 @@ cc_test(
         "@org_xprof//frontend/app/components/trace_viewer_v2/timeline:data_provider",
         "@org_xprof//frontend/app/components/trace_viewer_v2/timeline:time_range",
         "@org_xprof//xprof/convert/trace_viewer/delta_series:zstd_compression",
+        "@tsl//tsl/profiler/lib:context_types_hdrs",
     ],
 )
 

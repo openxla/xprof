@@ -945,5 +945,53 @@ TEST(TraceEventParserTest,
   EXPECT_THAT(GetEntryNames(timeline.timeline_data()),
               ::testing::Contains("overview_op"));
 }
+
+TEST(TraceEventParserTest,
+     ParseAndProcessTraceEventsRespectsFullFidelityModeWithAndWithoutUrlRange) {
+  const std::string trace_json_str = R"({
+    "fullTimespan": [0.0, 10.0],
+    "traceEvents": [
+      {"ph": "M", "name": "process_name", "pid": 1, "args": {"name": "P1"}},
+      {"ph": "M", "name": "thread_name", "pid": 1, "tid": 10,
+       "args": {"name": "T10"}},
+      {"ph": "X", "name": "op_1", "pid": 1, "tid": 10,
+       "ts": 1000.0, "dur": 500.0}
+    ]
+  })";
+  ColorPalette palette = ColorPalette::Default();
+
+  // Initial load in full_fidelity_mode without a URL range marks the full
+  // trace loaded and uncompacted.
+  {
+    Timeline timeline(palette);
+    timeline.set_incremental_fetch_enabled(true);
+    timeline.set_full_fidelity_mode(true);
+    DataProvider data_provider;
+    ParseAndProcessTraceEvents(ParseJson(trace_json_str),
+                               emscripten::val::null(), data_provider,
+                               timeline);
+    EXPECT_TRUE(timeline.full_trace_loaded());
+    EXPECT_FALSE(timeline.is_compacted());
+    EXPECT_TRUE(timeline.window_at_full_resolution());
+  }
+
+  // Initial load in full_fidelity_mode with an explicit URL range represents a
+  // partial window, so full_trace_loaded remains false while the window stays
+  // uncompacted and at full resolution.
+  {
+    Timeline timeline(palette);
+    timeline.set_incremental_fetch_enabled(true);
+    timeline.set_full_fidelity_mode(true);
+    DataProvider data_provider;
+    emscripten::val url_range = emscripten::val::array();
+    url_range.set(0, 1.0);
+    url_range.set(1, 2.0);
+    ParseAndProcessTraceEvents(ParseJson(trace_json_str), url_range,
+                               data_provider, timeline);
+    EXPECT_FALSE(timeline.full_trace_loaded());
+    EXPECT_FALSE(timeline.is_compacted());
+    EXPECT_TRUE(timeline.window_at_full_resolution());
+  }
+}
 }  // namespace
 }  // namespace traceviewer

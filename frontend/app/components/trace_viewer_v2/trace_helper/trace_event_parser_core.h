@@ -99,6 +99,19 @@ class SeriesEventMetadataCursor {
   uint64_t rle_run_end_ = 0;
 };
 
+// Resolves the normalized group ID of event `event_idx` from the series RLE
+// stream with fallback to `ev_meta->group_id()` when RLE is unset (< 0).
+// Returns -1 when neither source supplies a non-negative group ID.
+int64_t ResolveSeriesEventGroupId(
+    SeriesEventMetadataCursor& meta_cursor, int event_idx,
+    const xprof::TraceEventMetadata* absl_nullable ev_meta);
+
+// Copies non-empty interned `kHloOp` and `kHloModule` strings referenced by
+// positive `hlo_op_ref` / `hlo_module_ref` indices into `ev.args`.
+void AddHloArgsFromRefs(uint32_t hlo_op_ref, uint32_t hlo_module_ref,
+                        absl::Span<const std::string> interned_strings,
+                        TraceEvent& ev);
+
 // Core Processing Functions for Protobuf Unmarshalling
 void ProcessProcessMetadata(const xprof::Process& process,
                             ParsedTraceEvents& result);

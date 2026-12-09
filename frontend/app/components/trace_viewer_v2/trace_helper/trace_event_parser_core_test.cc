@@ -1781,5 +1781,64 @@ TEST(TraceEventParserCoreTest,
   EXPECT_THAT(parsed.counter_events[0].values,
               ::testing::ElementsAre(30.0, 40.0, 20.0, 10.0));
 }
+
+TEST(TraceEventParserCoreTest, ResolveSeriesEventGroupIdHandlesRleAndFallback) {
+  xprof::TraceEventSeries series;
+  for (int i = 0; i < 6; ++i) {
+    series.add_deltas(1000ULL);
+  }
+  // Run 0: group_id 0 (valid non-negative RLE value) for events 0..1.
+  // Run 1: group_id -1 (unset) for events 2..3.
+  // Run 2: group_id -5 (other negative RLE sentinel) for events 4..5.
+  series.add_group_id_run_values(0);
+  series.add_group_id_run_lengths(2);
+  series.add_group_id_run_values(-1);
+  series.add_group_id_run_lengths(2);
+  series.add_group_id_run_values(-5);
+  series.add_group_id_run_lengths(2);
+
+  // Sparse metadata on events 0, 2, 3; events 4..5 have null ev_meta.
+  series.add_event_metadata_indices(0);
+  series.add_event_metadata()->set_group_id(99);  // Overridden by RLE 0.
+  series.add_event_metadata_indices(2);
+  series.add_event_metadata()->set_group_id(42);  // Used when RLE is -1.
+  series.add_event_metadata_indices(3);
+  series.add_event_metadata()->set_group_id(0);  // Unset proto3 default -> -1.
+
+  SeriesEventMetadataCursor cursor(series);
+  EXPECT_EQ(ResolveSeriesEventGroupId(cursor, 0, cursor.MetadataAt(0)), 0);
+  EXPECT_EQ(ResolveSeriesEventGroupId(cursor, 1, cursor.MetadataAt(1)), 0);
+  EXPECT_EQ(ResolveSeriesEventGroupId(cursor, 2, cursor.MetadataAt(2)), 42);
+  EXPECT_EQ(ResolveSeriesEventGroupId(cursor, 3, cursor.MetadataAt(3)), -1);
+  EXPECT_EQ(ResolveSeriesEventGroupId(cursor, 4, cursor.MetadataAt(4)), -1);
+  EXPECT_EQ(ResolveSeriesEventGroupId(cursor, 5, cursor.MetadataAt(5)), -1);
+}
+
+TEST(TraceEventParserCoreTest, AddHloArgsFromRefsValidatesIndicesAndStrings) {
+  const std::vector<std::string> interned = {"", "fusion.1", "module_a(1)", ""};
+
+  TraceEvent valid_ev;
+  AddHloArgsFromRefs(/*hlo_op_ref=*/1U, /*hlo_module_ref=*/2U, interned,
+                     valid_ev);
+  EXPECT_THAT(valid_ev.args,
+              ::testing::UnorderedElementsAre(
+                  ::testing::Pair(std::string(kHloOp), "fusion.1"),
+                  ::testing::Pair(std::string(kHloModule), "module_a(1)")));
+
+  TraceEvent zero_ev;
+  AddHloArgsFromRefs(/*hlo_op_ref=*/0U, /*hlo_module_ref=*/0U, interned,
+                     zero_ev);
+  EXPECT_TRUE(zero_ev.args.empty());
+
+  TraceEvent empty_str_ev;
+  AddHloArgsFromRefs(/*hlo_op_ref=*/3U, /*hlo_module_ref=*/3U, interned,
+                     empty_str_ev);
+  EXPECT_TRUE(empty_str_ev.args.empty());
+
+  TraceEvent oob_ev;
+  AddHloArgsFromRefs(/*hlo_op_ref=*/99U, /*hlo_module_ref=*/100U, interned,
+                     oob_ev);
+  EXPECT_TRUE(oob_ev.args.empty());
+}
 }  // namespace
 }  // namespace traceviewer

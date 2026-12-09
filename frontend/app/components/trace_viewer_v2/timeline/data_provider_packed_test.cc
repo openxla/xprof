@@ -38,7 +38,6 @@
 namespace traceviewer {
 namespace {
 
-using ::testing::AnyOf;
 using ::testing::Contains;
 using ::testing::DoubleEq;
 using ::testing::ElementsAre;

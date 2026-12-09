@@ -79,8 +79,6 @@ struct DataProvider::IncrementalState {
   size_t last_flushed_processes = 0;
   absl::Time last_flush_time = absl::InfinitePast();
 
-  void CopyMetadataFromProvider(const DataProvider& provider);
-  void CopyMetadataToProvider(DataProvider& provider) const;
   EventBatch PartitionFlameEvents(absl::Span<const TraceEvent> flame_events,
                                   DataProvider& provider);
   void IngestFlowAndCounterEvents(ParsedTraceEvents& parsed_events,
@@ -275,6 +273,25 @@ void MergeProcessSortIndices(TraceInformation<EventT>& trace_info) {
   }
 }
 
+// Searches a single process's async tracks in reverse level order for the
+// deepest event on `tid` covering `ts`, returning its level or `std::nullopt`.
+inline std::optional<int> FindAsyncTrackLevel(
+    ThreadId tid, Microseconds ts,
+    const absl::btree_map<std::string, ThreadLevelInfo>& pid_async_tracks,
+    const FlameChartTimelineData& data) {
+  for (const auto& [track_name, track_info] : pid_async_tracks) {
+    for (int lvl = track_info.end_level - 1; lvl >= track_info.start_level;
+         --lvl) {
+      const Group* grp = data.FindGroupForLevel(lvl);
+      if (grp != nullptr && grp->tid != tid) {
+        continue;
+      }
+      if (data.FindEventIndexAt(lvl, ts) >= 0) return lvl;
+    }
+  }
+  return std::nullopt;
+}
+
 // Returns the flame chart level of the given event.
 template <typename EndpointT>
 int GetEventFlameChartLevel(const EndpointT& e,
@@ -317,15 +334,10 @@ int GetEventFlameChartLevel(const EndpointT& e,
     const ThreadId tid = GetEndpointTid(e);
     const auto it_pid = async_track_levels.find(pid);
     if (it_pid != async_track_levels.end()) {
-      for (const auto& [track_name, track_info] : it_pid->second) {
-        for (int lvl = track_info.end_level - 1; lvl >= track_info.start_level;
-             --lvl) {
-          const Group* grp = data.FindGroupForLevel(lvl);
-          if (grp != nullptr && grp->tid != tid) {
-            continue;
-          }
-          if (data.FindEventIndexAt(lvl, ts) >= 0) return lvl;
-        }
+      if (const std::optional<int> async_lvl =
+              FindAsyncTrackLevel(tid, ts, it_pid->second, data);
+          async_lvl.has_value()) {
+        return *async_lvl;
       }
     }
   }
@@ -811,6 +823,30 @@ inline uint64_t DoublePsToUint64(double ps) {
 }
 
 }  // namespace internal
+
+template <typename EventT>
+void DataProvider::CopyMetadataToTraceInfo(
+    TraceInformation<EventT>& trace_info) const {
+  trace_info.process_names = process_names_;
+  trace_info.thread_names = thread_names_;
+  trace_info.process_sort_indices = process_sort_indices_;
+  trace_info.thread_sort_indices = thread_sort_indices_;
+  trace_info.xla_modules_tids = xla_modules_tids_;
+  trace_info.xla_ops_tids = xla_ops_tids_;
+  trace_info.async_processes_by_events = known_async_processes_;
+}
+
+template <typename EventT>
+void DataProvider::SyncMetadataFromTraceInfo(
+    const TraceInformation<EventT>& trace_info) {
+  process_names_ = trace_info.process_names;
+  thread_names_ = trace_info.thread_names;
+  process_sort_indices_ = trace_info.process_sort_indices;
+  thread_sort_indices_ = trace_info.thread_sort_indices;
+  xla_modules_tids_ = trace_info.xla_modules_tids;
+  xla_ops_tids_ = trace_info.xla_ops_tids;
+  known_async_processes_ = trace_info.async_processes_by_events;
+}
 
 }  // namespace traceviewer
 

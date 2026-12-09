@@ -245,8 +245,10 @@ class DataProvider {
                           std::vector<std::string> interned_strings,
                           absl::Span<const ProcessId> async_pids,
                           TraceInformation<ProtoEventRef>& trace_info) const;
-  void SyncMetadataFromProtoTraceInfo(
-      const TraceInformation<ProtoEventRef>& trace_info);
+  template <typename EventT>
+  void CopyMetadataToTraceInfo(TraceInformation<EventT>& trace_info) const;
+  template <typename EventT>
+  void SyncMetadataFromTraceInfo(const TraceInformation<EventT>& trace_info);
 
   // Shared post-ingestion hook that updates timeline data and time ranges for
   // both TraceEvent and TraceDataResponse ingestion overloads.

@@ -3177,28 +3177,6 @@ void SortFlowEvents(std::vector<const TraceEvent*>& events) {
 
 }  // namespace
 
-void DataProvider::IncrementalState::CopyMetadataFromProvider(
-    const DataProvider& provider) {
-  trace_info.process_names = provider.process_names_;
-  trace_info.thread_names = provider.thread_names_;
-  trace_info.process_sort_indices = provider.process_sort_indices_;
-  trace_info.thread_sort_indices = provider.thread_sort_indices_;
-  trace_info.xla_modules_tids = provider.xla_modules_tids_;
-  trace_info.xla_ops_tids = provider.xla_ops_tids_;
-  trace_info.async_processes_by_events = provider.known_async_processes_;
-}
-
-void DataProvider::IncrementalState::CopyMetadataToProvider(
-    DataProvider& provider) const {
-  provider.process_names_ = trace_info.process_names;
-  provider.thread_names_ = trace_info.thread_names;
-  provider.process_sort_indices_ = trace_info.process_sort_indices;
-  provider.thread_sort_indices_ = trace_info.thread_sort_indices;
-  provider.xla_modules_tids_ = trace_info.xla_modules_tids;
-  provider.xla_ops_tids_ = trace_info.xla_ops_tids;
-  provider.known_async_processes_ = trace_info.async_processes_by_events;
-}
-
 DataProvider::IncrementalState::EventBatch
 DataProvider::IncrementalState::PartitionFlameEvents(
     absl::Span<const TraceEvent> flame_events, DataProvider& provider) {
@@ -3770,7 +3748,7 @@ void DataProvider::BeginIncrementalLoad(Timeline& timeline) {
     timeline.set_initial_auto_visible_range(std::nullopt);
   }
   incremental_state_->initial_data_time_range = timeline.data_time_range();
-  incremental_state_->CopyMetadataFromProvider(*this);
+  CopyMetadataToTraceInfo(incremental_state_->trace_info);
   incremental_state_->trace_info.cached_sync_tracks =
       &incremental_state_->cached_sync_tracks;
   incremental_state_->trace_info.cached_async_tracks =
@@ -3839,7 +3817,7 @@ bool DataProvider::AppendTraceEventsIncremental(ParsedTraceEvents parsed_events,
   IncrementalState::EventBatch batch =
       state.PartitionFlameEvents(parsed_events.flame_events, *this);
   state.IngestFlowAndCounterEvents(parsed_events, *this);
-  state.CopyMetadataToProvider(*this);
+  SyncMetadataFromTraceInfo(state.trace_info);
 
   if (!state.has_any_events && !HasKnownTracks()) {
     ClearTimelineForEmptyTrace(timeline);
@@ -3911,13 +3889,7 @@ void DataProvider::ProcessTraceEvents(const ParsedTraceEvents& parsed_events,
   trace_info.is_mpmd = parsed_events.mpmd_pipeline_view;
   trace_info.expand_all_processes_by_default = expand_all_processes_by_default_;
   trace_info.default_collapsed_track_names = &default_collapsed_track_names_;
-  trace_info.process_names = process_names_;
-  trace_info.thread_names = thread_names_;
-  trace_info.process_sort_indices = process_sort_indices_;
-  trace_info.thread_sort_indices = thread_sort_indices_;
-  trace_info.xla_modules_tids = xla_modules_tids_;
-  trace_info.xla_ops_tids = xla_ops_tids_;
-  trace_info.async_processes_by_events = known_async_processes_;
+  CopyMetadataToTraceInfo(trace_info);
 
   absl::btree_map<int, int> flow_category_counts;
   for (const TraceEvent& event : parsed_events.flame_events) {
@@ -3957,13 +3929,7 @@ void DataProvider::ProcessTraceEvents(const ParsedTraceEvents& parsed_events,
   }
 
   // Update persistent members from parsed events and metadata.
-  process_names_ = trace_info.process_names;
-  thread_names_ = trace_info.thread_names;
-  process_sort_indices_ = trace_info.process_sort_indices;
-  thread_sort_indices_ = trace_info.thread_sort_indices;
-  xla_modules_tids_ = trace_info.xla_modules_tids;
-  xla_ops_tids_ = trace_info.xla_ops_tids;
-  known_async_processes_ = trace_info.async_processes_by_events;
+  SyncMetadataFromTraceInfo(trace_info);
 
   for (const auto& [pid, events_by_tid] : trace_info.events_by_pid_tid) {
     for (const auto& [tid, events] : events_by_tid) {

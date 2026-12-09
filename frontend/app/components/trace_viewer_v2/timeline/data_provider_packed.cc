@@ -126,6 +126,37 @@ inline uint64_t SaturatingAddPs(uint64_t a, uint64_t b) {
              : (a + b);
 }
 
+// Advances `cursor` via galloping (exponential) search + binary search to
+// the exact `upper_bound` of `max_rel_ps` in `[cursor, end_off)` in
+// O(1 + log2(gap)) time.
+size_t GallopUpperBoundStartPs(const FlameChartTimelineData& data,
+                               size_t cursor, size_t end_off,
+                               uint64_t max_rel_ps) {
+  if (cursor >= end_off || data.packed_start_ps_.Get(cursor) > max_rel_ps) {
+    return cursor;
+  }
+  // NOMUTANTS(AOR): Exponential galloping step-size hint for 2.92x flow sweep;
+  // linear/other positive growth factors preserve exact binary-search result.
+  size_t step = 1;
+  size_t hi = cursor + 1;
+  while (hi < end_off && data.packed_start_ps_.Get(hi) <= max_rel_ps) {
+    cursor = hi;
+    step <<= 1;  // NOMUTANTS(AOR): Exponential galloping step-size hint.
+    hi = (end_off - cursor > step) ? (cursor + step) : end_off;
+  }
+  // Binary search in (cursor, hi] for first element > max_rel_ps.
+  size_t lo = cursor + 1;
+  while (lo < hi) {
+    const size_t mid = lo + (hi - lo) / 2;
+    if (data.packed_start_ps_.Get(mid) <= max_rel_ps) {
+      lo = mid + 1;
+    } else {
+      hi = mid;
+    }
+  }
+  return lo;
+}
+
 // Resolves all deferred per-thread flow endpoint queries using a sorted
 // top-down galloping sweep over packed levels, falling back to per-PID async
 // tracks when `bucket.has_pid_async` is set.
@@ -213,32 +244,7 @@ void ResolveThreadFlowBucket(ThreadFlowBucket& bucket,
         }
       }
 
-      // Galloping (exponential) advance of `cursor` to exact upper_bound of
-      // q.max_rel_ps in [cursor, end_off): O(1 + log2(gap)) per query.
-      if (cursor < end_off &&
-          data.packed_start_ps_.Get(cursor) <= q.max_rel_ps) {
-        // NOMUTANTS(AOR): Exponential galloping step-size hint for 2.92x flow
-        // sweep; linear/other positive growth factors preserve exact
-        // binary-search result.
-        size_t step = 1;
-        size_t hi = cursor + 1;
-        while (hi < end_off && data.packed_start_ps_.Get(hi) <= q.max_rel_ps) {
-          cursor = hi;
-          step <<= 1;  // NOMUTANTS(AOR): Exponential galloping step-size hint.
-          hi = (end_off - cursor > step) ? (cursor + step) : end_off;
-        }
-        // Binary search in (cursor, hi] for first element > q.max_rel_ps.
-        size_t lo = cursor + 1;
-        while (lo < hi) {
-          const size_t mid = lo + (hi - lo) / 2;
-          if (data.packed_start_ps_.Get(mid) <= q.max_rel_ps) {
-            lo = mid + 1;
-          } else {
-            hi = mid;
-          }
-        }
-        cursor = lo;
-      }
+      cursor = GallopUpperBoundStartPs(data, cursor, end_off, q.max_rel_ps);
 
       bool matched = false;
       if (cursor > start_off) {
@@ -263,25 +269,14 @@ void ResolveThreadFlowBucket(ThreadFlowBucket& bucket,
   // sync levels [start_level, end_level): resolve via async_track_levels[pid].
   if (bucket.has_pid_async && active_count > 0) {
     const auto it_pid = async_track_levels.find(bucket.pid);
-    for (size_t k = 0; k < active_count; ++k) {
-      const PendingFlowEndpoint& q = bucket.queries[k];
-      int resolved = bucket.start_level;
-      bool found = false;
-      for (const auto& [track_name, track_info] : it_pid->second) {
-        for (int lvl = track_info.end_level - 1; lvl >= track_info.start_level;
-             --lvl) {
-          const Group* grp = data.FindGroupForLevel(lvl);
-          if (grp != nullptr && grp->tid != bucket.tid) continue;
-          if (data.FindEventIndexAt(lvl, q.ts) >= 0) {
-            resolved = lvl;
-            found = true;
-            break;
-          }
+    if (ABSL_PREDICT_TRUE(it_pid != async_track_levels.end())) {
+      for (size_t k = 0; k < active_count; ++k) {
+        const PendingFlowEndpoint& q = bucket.queries[k];
+        if (const std::optional<int> resolved = internal::FindAsyncTrackLevel(
+                bucket.tid, q.ts, it_pid->second, data);
+            resolved.has_value() && *resolved != bucket.start_level) {
+          write_level(q, *resolved);
         }
-        if (found) break;
-      }
-      if (resolved != bucket.start_level) {
-        write_level(q, resolved);
       }
     }
   }
@@ -2631,13 +2626,7 @@ void DataProvider::InitProtoTraceInfo(
   trace_info.is_mpmd = mpmd_pipeline_view;
   trace_info.expand_all_processes_by_default = expand_all_processes_by_default_;
   trace_info.default_collapsed_track_names = &default_collapsed_track_names_;
-  trace_info.process_names = process_names_;
-  trace_info.thread_names = thread_names_;
-  trace_info.process_sort_indices = process_sort_indices_;
-  trace_info.thread_sort_indices = thread_sort_indices_;
-  trace_info.xla_modules_tids = xla_modules_tids_;
-  trace_info.xla_ops_tids = xla_ops_tids_;
-  trace_info.async_processes_by_events = known_async_processes_;
+  CopyMetadataToTraceInfo(trace_info);
   for (const ProcessId pid : async_pids) {
     trace_info.async_processes_by_events.insert(pid);
   }
@@ -2664,17 +2653,6 @@ void DataProvider::InitProtoTraceInfo(
     }
   }
   MergeProcessSortIndices<ProtoEventRef>(trace_info);
-}
-
-void DataProvider::SyncMetadataFromProtoTraceInfo(
-    const TraceInformation<ProtoEventRef>& trace_info) {
-  process_names_ = trace_info.process_names;
-  thread_names_ = trace_info.thread_names;
-  process_sort_indices_ = trace_info.process_sort_indices;
-  thread_sort_indices_ = trace_info.thread_sort_indices;
-  xla_modules_tids_ = trace_info.xla_modules_tids;
-  xla_ops_tids_ = trace_info.xla_ops_tids;
-  known_async_processes_ = trace_info.async_processes_by_events;
 }
 
 void DataProvider::ProcessTraceEvents(
@@ -2979,7 +2957,7 @@ bool DataProvider::ProcessProtoTraceEventsInternal(
 
   FinalizeProtoFlowLinesAndTables(build, timeline.GetPalette(),
                                   present_flow_categories_);
-  SyncMetadataFromProtoTraceInfo(trace_info);
+  SyncMetadataFromTraceInfo(trace_info);
 
   FinalizeTimelineUpdate(timeline, std::move(build.data), build.bounds,
                          visible_range_from_url, full_timespan);
@@ -3109,7 +3087,7 @@ bool DataProvider::ProcessPrepackedTraceEventsInternal(
 
   // Sync incoming metadata before UpdateTimelineData so synchronous
   // listeners (selection, zoom, minimap, redraw) see up-to-date metadata.
-  SyncMetadataFromProtoTraceInfo(trace_info);
+  SyncMetadataFromTraceInfo(trace_info);
 
   TimeBounds build_bounds;
   size_t emitted_events = 0;

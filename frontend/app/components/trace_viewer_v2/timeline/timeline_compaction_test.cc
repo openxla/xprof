@@ -656,6 +656,7 @@ TEST_F(TimelineCompactionImGuiFixture,
   rich_data.sparse_entry_group_ids.Append(0, 42);
   rich_data.sparse_entry_hlo_module_indices.Append(0, 1);
   rich_data.sparse_entry_hlo_op_indices.Append(0, 1);
+  rich_data.serial_present_runs.Append(0, 1);
   rich_data.sparse_self_times.AppendPs(0, 500'000ULL);
   rich_data.non_zero_uids_by_event_index.Append(0, 99);
   rich_data.flow_ids_by_event_index[0] = 7;
@@ -1406,6 +1407,11 @@ TEST_F(TimelineCompactionImGuiFixture,
        [](FlameChartTimelineData& d, const std::string&) {
          d.sparse_entry_hlo_op_indices.Append(0u, 2u);
          return d.sparse_entry_hlo_op_indices.AllocatedBytes();
+       }},
+      {"serial_present_runs",
+       [](FlameChartTimelineData& d, const std::string&) {
+         d.serial_present_runs.Append(0u, 1u);
+         return d.serial_present_runs.AllocatedBytes();
        }},
       {"sparse_self_times",
        [](FlameChartTimelineData& d, const std::string&) {

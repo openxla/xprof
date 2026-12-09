@@ -636,6 +636,9 @@ void AppendEventToTimelineData(
         trace_info.name_interner.Intern(event->name));
   }
   data.entry_event_ids.push_back(GetEffectiveEventId(*event));
+  if (event->has_serial) {
+    data.serial_present_runs.Append(entry_idx, 1);
+  }
   const bool has_wide_serial =
       event->has_serial &&
       event->serial > std::numeric_limits<uint32_t>::max();
@@ -1947,6 +1950,15 @@ bool CompactCachedThreadTrackIfNeeded(
         entries.sparse_entry_group_ids, old_to_new, out_idx,
         group_id_relocations);
   }
+  if (!entries.serial_present_runs.empty()) {
+    IndexRuns remapped;
+    for (size_t i = 0; i < cached.raw_arg_flags.size(); ++i) {
+      if ((cached.raw_arg_flags[i] & CachedThreadTrack::kRawArgHasUid) != 0) {
+        remapped.Append(i, 1);
+      }
+    }
+    entries.serial_present_runs = std::move(remapped);
+  }
 
   cached.was_compacted = true;
   return true;
@@ -2033,6 +2045,8 @@ void AppendCachedThreadTrackToTimelineData(
 
   data.non_zero_uids_by_event_index.AppendShifted(
       src.non_zero_uids_by_event_index, static_cast<uint32_t>(base_entry_idx));
+  data.serial_present_runs.AppendShiftedRuns(src.serial_present_runs,
+                                             base_entry_idx);
   for (const auto& [rel_idx, flow_id] : src.flow_ids_by_event_index) {
     data.flow_ids_by_event_index[base_entry_int + rel_idx] = flow_id;
   }
@@ -2161,6 +2175,7 @@ std::vector<TraceEvent> RestoreAndTruncateCachedTrackFrom(
     e.sparse_entry_args.erase(i);
   }
   e.non_zero_uids_by_event_index.TruncateFrom(static_cast<uint32_t>(start_idx));
+  e.serial_present_runs.TruncateFrom(start_idx);
   e.sparse_entry_group_ids.TruncateFrom(start_idx);
   if (start_idx == 0) {
     cached = CachedThreadTrack{};

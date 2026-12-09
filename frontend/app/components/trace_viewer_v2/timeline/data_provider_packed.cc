@@ -2597,6 +2597,10 @@ void FinalizeProtoFlowLinesAndTables(
   build.data.interned_string_pool = build.trace_info.name_interner.TakePool();
   build.data.hlo_module_table = build.trace_info.module_interner.TakePool();
   build.data.hlo_op_table = build.trace_info.op_interner.TakePool();
+  if (const size_t total = build.data.total_events(); total > 0) {
+    build.data.serial_present_runs.AppendRange(
+        0, std::min<size_t>(total, std::numeric_limits<uint32_t>::max()), 1);
+  }
 }
 
 std::vector<std::string> CopyInternedStrings(

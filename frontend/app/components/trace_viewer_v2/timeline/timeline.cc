@@ -1600,6 +1600,7 @@ void FlameChartTimelineData::ShrinkToFit() {
   sparse_entry_group_ids.shrink_to_fit();
   sparse_entry_hlo_module_indices.shrink_to_fit();
   sparse_entry_hlo_op_indices.shrink_to_fit();
+  serial_present_runs.shrink_to_fit();
   sparse_self_times.Seal(total_events());
   packed_start_ps_.shrink_to_fit();
   packed_total_ps_.shrink_to_fit();
@@ -4084,6 +4085,7 @@ void FlameChartTimelineData::ReleaseEntryMemory() {
   sparse_entry_group_ids.release();
   sparse_entry_hlo_module_indices.release();
   sparse_entry_hlo_op_indices.release();
+  serial_present_runs.release();
   ReleaseContainer(hlo_module_intervals);
   ReleaseContainer(hlo_op_intervals);
   ReleaseContainer(hlo_track_rules);
@@ -4118,6 +4120,7 @@ size_t FlameChartTimelineData::ApproximateAllocatedBytes() const {
   bytes += sparse_entry_group_ids.AllocatedBytes();
   bytes += sparse_entry_hlo_module_indices.AllocatedBytes();
   bytes += sparse_entry_hlo_op_indices.AllocatedBytes();
+  bytes += serial_present_runs.AllocatedBytes();
   bytes += sparse_self_times.AllocatedBytes();
   bytes += packed_start_ps_.AllocatedBytes();
   bytes += packed_total_ps_.AllocatedBytes();
@@ -4429,6 +4432,8 @@ void CompactSparseMetadataAndRuns(FlameChartTimelineData& data,
   RemapCompactedRuns(data.sparse_entry_hlo_module_indices, remapper,
                      [](const IndexRuns::Run& run) { return run.value; });
   RemapCompactedRuns(data.sparse_entry_hlo_op_indices, remapper,
+                     [](const IndexRuns::Run& run) { return run.value; });
+  RemapCompactedRuns(data.serial_present_runs, remapper,
                      [](const IndexRuns::Run& run) { return run.value; });
 
   if (!data.sparse_self_times.empty()) {
@@ -6496,8 +6501,10 @@ EventData Timeline::CreateBaseEventData(int event_index, bool is_hover) const {
     const absl::flat_hash_map<std::string, std::string> args =
         timeline_data_.GetEntryArgs(event_index);
     if (const auto it = args.find("uid");
-        it != args.end() && it->second != "0") {
+        it != args.end() && !it->second.empty()) {
       event_data.try_emplace(kEventSelectedUid, it->second);
+    } else if (timeline_data_.HasSerial(idx)) {
+      event_data.try_emplace(kEventSelectedUid, std::string("0"));
     }
     if (const auto it = args.find(kHloModule); it != args.end()) {
       event_data.try_emplace(kEventSelectedHloModuleName, it->second);

@@ -14040,6 +14040,52 @@ TEST_F(DataProviderTest,
 }
 
 TEST_F(DataProviderTest,
+       SerialPresentRunsPreservedAcrossIncrementalMergeAndTruncation) {
+  data_provider_.BeginIncrementalLoad(timeline_);
+  ParsedTraceEvents batch1;
+  batch1.flame_events.push_back(CreateProcessEvent(1, "P1"));
+  batch1.flame_events.push_back(CreateThreadEvent(1, 1, "T1"));
+  TraceEvent ev0 = MakeSpan(Phase::kComplete, 1, 1, 1, "op0", 10.0, 5.0);
+  ev0.has_serial = true;
+  ev0.serial = 0;
+  TraceEvent ev_no_serial =
+      MakeSpan(Phase::kComplete, 2, 1, 1, "burst", 20.0, 5.0);
+  ev_no_serial.has_serial = false;
+  TraceEvent ev_tail =
+      MakeSpan(Phase::kComplete, 3, 1, 1, "op_tail", 30.0, 5.0);
+  ev_tail.has_serial = true;
+  ev_tail.serial = 0;
+  batch1.flame_events.push_back(std::move(ev0));
+  batch1.flame_events.push_back(std::move(ev_no_serial));
+  batch1.flame_events.push_back(std::move(ev_tail));
+  data_provider_.AppendTraceEventsIncremental(std::move(batch1), timeline_);
+
+  // Batch 2 arrives out-of-order at ts=25.0, forcing cached-track suffix
+  // truncation and reconstruction of `op_tail`.
+  ParsedTraceEvents batch2;
+  TraceEvent ev_mid = MakeSpan(Phase::kComplete, 4, 1, 1, "op_mid", 25.0, 3.0);
+  ev_mid.has_serial = true;
+  ev_mid.serial = 0;
+  batch2.flame_events.push_back(std::move(ev_mid));
+  data_provider_.MarkFinishingIncrementalLoad();
+  ASSERT_TRUE(data_provider_.AppendTraceEventsIncremental(std::move(batch2),
+                                                          timeline_));
+  data_provider_.FinishIncrementalLoad();
+
+  const FlameChartTimelineData& data = timeline_.timeline_data();
+  ASSERT_EQ(data.total_events(), 4u);
+  EXPECT_EQ(data.GetEntryName(0), "op0");
+  EXPECT_TRUE(data.HasSerial(0));
+  EXPECT_EQ(data.GetEntryName(1), "burst");
+  EXPECT_FALSE(data.HasSerial(1));
+  EXPECT_EQ(data.GetEntryName(2), "op_mid");
+  EXPECT_TRUE(data.HasSerial(2));
+  EXPECT_EQ(data.GetEntryName(3), "op_tail");
+  EXPECT_TRUE(data.HasSerial(3));
+  EXPECT_TRUE(data.non_zero_uids_by_event_index.empty());
+}
+
+TEST_F(DataProviderTest,
        IncrementalFlushAppliesPrepareTimelineDataForCommit) {
   data_provider_.BeginIncrementalLoad(timeline_);
   ParsedTraceEvents batch;

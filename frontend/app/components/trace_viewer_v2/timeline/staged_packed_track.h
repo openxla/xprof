@@ -52,6 +52,9 @@ enum class StreamedEventPhase : uint8_t {
   kComplete = 0,
   kDurationBegin = 1,
   kDurationEnd = 2,
+  // Removes a previously streamed open span (same start and name) that will
+  // never close.
+  kDurationCancel = 3,
 };
 
 // Interns strings into a 0-based dense pool where index 0 is always "".
@@ -255,6 +258,11 @@ struct CachedThreadTrack {
     // that exceeded its available `entry_self_times` (e.g. while dur == 0.0).
     Microseconds unapplied_children_dur = 0.0;
     int relative_level = 0;
+    // Whether this zero-duration span was retired by a closing enclosing span:
+    // it no longer reserves its row, but is kept until its own closing or
+    // cancelling piece (or the end of the stream), which may come in a later
+    // slice.
+    bool retired = false;
   };
   std::vector<OpenSpan> open_spans;
   // Index of the rightmost rect on each row (`entries`), kept to reserve rows
@@ -460,6 +468,9 @@ class StagedPackedTrack {
   uint64_t min_start_ps() const { return min_start_ps_; }
   uint64_t max_end_ps() const { return max_end_ps_; }
   bool use_wide() const { return use_wide_; }
+  // Number of streamed spans removed after being staged: cancelled open spans
+  // and, once sealed, spans still open at Seal().
+  size_t removed_spans() const { return removed_spans_; }
 
   // Appends one event from an ordered (ts_ps asc, dur_ps desc) stream, holding
   // back equal-ts_ps ties across segment boundaries until a strictly larger
@@ -473,8 +484,11 @@ class StagedPackedTrack {
   // cross-chunk split-span duration extensions (kDurationBegin / kDurationEnd)
   // and out-of-order fallback buffering. Split-span chunks are expected in
   // chronological kDurationBegin -> kDurationEnd order (with same-frame
-  // duplicate phased pairs already deduplicated upstream). Must not be called
-  // after Seal() without an intervening Release().
+  // duplicate phased pairs already deduplicated upstream). A kDurationCancel
+  // removes the matching open span instead of closing it: the span is hidden
+  // right away and taken out of the rows on Seal(). A cancel matching no open
+  // span is ignored. Must not be called after Seal() without an intervening
+  // Release().
   void PushStreamedEvent(const TrackEvent& event, StreamedEventPhase phase,
                          uint64_t current_origin_ps,
                          RowPagePool* absl_nullable page_pool = nullptr);
@@ -485,9 +499,11 @@ class StagedPackedTrack {
                   uint64_t current_origin_ps,
                   RowPagePool* absl_nullable page_pool = nullptr);
 
-  // Flushes trailing equal-ts_ps ties, unpins any still-open split spans,
-  // merges any out-of-order fallback events, emits remaining parent self-times,
-  // releases transient indexing state, and compacts partial tail pages.
+  // Flushes trailing equal-ts_ps ties, drops any still-open split spans,
+  // repacks the rows without the removed spans (returning their self time to
+  // their parents and moving enclosed events up), merges any out-of-order
+  // fallback events, emits remaining parent self-times, releases transient
+  // indexing state, and compacts partial tail pages.
   void Seal(uint64_t current_origin_ps,
             RowPagePool* absl_nullable page_pool = nullptr);
 
@@ -549,6 +565,20 @@ class StagedPackedTrack {
     uint64_t current_end_ps = 0;
   };
 
+  // A removed span still held in `rows_` until Seal() repacks them.
+  struct RemovedSlot {
+    uint16_t rel_row = 0;
+    uint32_t row_local_idx = 0;
+  };
+
+  // A split span held in `unordered_events_` (which only grows until Seal()),
+  // at `index`.
+  struct SpilledSpanKey {
+    uint64_t start_ps = 0;
+    uint32_t name_id = 0;
+    size_t index = 0;
+  };
+
   void RecordAsyncFlow(const TrackEvent& event);
   bool IsOutOfOrder(const TrackEvent& event) const;
   void SpillUnordered(const TrackEvent& event);
@@ -556,6 +586,13 @@ class StagedPackedTrack {
                             RowPagePool* absl_nullable page_pool);
   bool TryExtendOrCloseOpenSpan(const TrackEvent& event,
                                 StreamedEventPhase phase);
+  // Removes the cancelled split span matching `event`, if any.
+  void CancelSpan(const TrackEvent& event);
+  // Hides `open_spans_[open_span_idx]` and queues its slot for removal on
+  // Seal(), unpinning it so later events no longer nest under it.
+  void RemoveOpenSpan(size_t open_span_idx);
+  // Erases the removed spilled spans from `unordered_events_`.
+  void EraseRemovedSpilledSpans();
   ActiveParent* absl_nullable FindActiveParent(uint16_t rel_row,
                                                uint32_t row_local_idx,
                                                size_t& idx_out);
@@ -565,7 +602,11 @@ class StagedPackedTrack {
   void FlushTieBuffer(uint64_t current_origin_ps,
                       RowPagePool* absl_nullable page_pool);
   void UpdateRowEndTime(uint16_t rel_row, uint64_t end_ps);
-  void ExtractRowsToTrackEvents(std::vector<TrackEvent>& out) const;
+  // Appends the events in `rows_`, row by row, skipping removed spans. If
+  // `row_ends` is non-null, appends the end offset in `out` of each row.
+  void ExtractRowsToTrackEvents(
+      std::vector<TrackEvent>& out,
+      std::vector<size_t>* absl_nullable row_ends = nullptr) const;
   void PackSingleSortedEvent(const TrackEvent& event,
                              uint64_t current_origin_ps,
                              RowPagePool* absl_nullable page_pool);
@@ -600,6 +641,15 @@ class StagedPackedTrack {
   absl::InlinedVector<TrackEvent, 2> tie_buffer_;
   absl::InlinedVector<OpenSpan, 4> open_spans_;
   std::vector<TrackEvent> unordered_events_;
+  // Split spans whose begin piece spilled into `unordered_events_` and has not
+  // closed yet.
+  std::vector<SpilledSpanKey> open_spilled_spans_;
+  // Removed spans waiting for Seal() to take them out of `rows_` and
+  // `unordered_events_`. Kept apart so that `total_events()` never shrinks
+  // while streaming.
+  std::vector<RemovedSlot> removed_slots_;
+  std::vector<SpilledSpanKey> removed_spilled_spans_;
+  size_t removed_spans_ = 0;
   absl::InlinedVector<uint64_t, 16> row_end_times_ps_;
   std::vector<uint64_t> row_tree_;
   size_t row_tree_base_ = 0;

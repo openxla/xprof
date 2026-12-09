@@ -7399,6 +7399,487 @@ TEST_F(DataProviderTest,
                             single_timeline.timeline_data());
 }
 
+TEST_F(DataProviderTest,
+       AppendTraceEventsIncremental_CancelRemovesAbandonedOpenSpan) {
+  // Single-pass reference, without region.15431, which never closes:
+  // - Level 0: while.747 [10, 300]
+  // - Level 1: fusion.1 [20, 50], fusion.2 [120, 160], fusion.3 [220, 270]
+  ParsedTraceEvents single_pass;
+  single_pass.flame_events = {
+      CreateProcessEvent(1, "host:0 /device:TPU:0"),
+      CreateSortIndexMetadataEvent(kProcessSortIndex, 1, 0, "1"),
+      CreateThreadEvent(1, 2, "XLA Ops"),
+      CreateSortIndexMetadataEvent(kThreadSortIndex, 1, 2, "2"),
+      MakeSpan(Phase::kComplete, 9003, 1, 2, "while.747", 10.0, 290.0),
+      MakeSpan(Phase::kComplete, 101, 1, 2, "fusion.1", 20.0, 30.0),
+      MakeSpan(Phase::kComplete, 102, 1, 2, "fusion.2", 120.0, 40.0),
+      MakeSpan(Phase::kComplete, 103, 1, 2, "fusion.3", 220.0, 50.0),
+  };
+  Timeline single_timeline(palette_);
+  DataProvider single_provider;
+  single_provider.ProcessTraceEvents(single_pass, single_timeline);
+
+  ParsedTraceEvents chunk1;
+  chunk1.flame_events = {
+      CreateProcessEvent(1, "host:0 /device:TPU:0"),
+      CreateSortIndexMetadataEvent(kProcessSortIndex, 1, 0, "1"),
+      CreateThreadEvent(1, 2, "XLA Ops"),
+      CreateSortIndexMetadataEvent(kThreadSortIndex, 1, 2, "2"),
+      MakeSpan(Phase::kDurationBegin, 9001, 1, 2, "while.747", 10.0, 90.0),
+      MakeSpan(Phase::kDurationBegin, 8001, 1, 2, "region.15431", 10.0, 90.0),
+      MakeSpan(Phase::kComplete, 101, 1, 2, "fusion.1", 20.0, 30.0),
+  };
+  // region.15431 loses its end marker and is cancelled.
+  ParsedTraceEvents chunk2;
+  chunk2.flame_events = {
+      MakeSpan(Phase::kDurationCancel, 8002, 1, 2, "region.15431", 10.0, 100.0),
+      MakeSpan(Phase::kDurationBegin, 9002, 1, 2, "while.747", 10.0, 190.0),
+      MakeSpan(Phase::kComplete, 102, 1, 2, "fusion.2", 120.0, 40.0),
+  };
+  ParsedTraceEvents chunk3;
+  chunk3.flame_events = {
+      MakeSpan(Phase::kDurationEnd, 9003, 1, 2, "while.747", 10.0, 290.0),
+      MakeSpan(Phase::kComplete, 103, 1, 2, "fusion.3", 220.0, 50.0),
+  };
+
+  data_provider_.BeginIncrementalLoad(timeline_);
+  data_provider_.AppendTraceEventsIncremental(std::move(chunk1), timeline_);
+  EXPECT_THAT(GetEntryNames(timeline_.timeline_data()), SizeIs(3));
+  data_provider_.AppendTraceEventsIncremental(std::move(chunk2), timeline_);
+  // region.15431 is gone; fusion.2 is added.
+  EXPECT_THAT(GetEntryNames(timeline_.timeline_data()), SizeIs(3));
+  data_provider_.AppendTraceEventsIncremental(std::move(chunk3), timeline_);
+  // Like `FinishIncrementalTraceEvents()`.
+  data_provider_.MarkFinishingIncrementalLoad();
+  ASSERT_TRUE(data_provider_.HasPendingRefetchUpdate());
+  data_provider_.AppendTraceEventsIncremental(ParsedTraceEvents(), timeline_);
+  data_provider_.FinishIncrementalLoad();
+
+  ExpectTimelineDataMatches(timeline_.timeline_data(),
+                            single_timeline.timeline_data());
+}
+
+TEST_F(DataProviderTest,
+       AppendTraceEventsIncremental_DropsOpenSpansStillOpenAtStreamEnd) {
+  // Single-pass reference, without while.747, which never closes.
+  ParsedTraceEvents single_pass;
+  single_pass.flame_events = {
+      CreateProcessEvent(1, "host:0 /device:TPU:0"),
+      CreateSortIndexMetadataEvent(kProcessSortIndex, 1, 0, "1"),
+      CreateThreadEvent(1, 2, "XLA Ops"),
+      CreateSortIndexMetadataEvent(kThreadSortIndex, 1, 2, "2"),
+      MakeSpan(Phase::kComplete, 101, 1, 2, "fusion.1", 20.0, 30.0),
+      MakeSpan(Phase::kComplete, 102, 1, 2, "fusion.2", 120.0, 40.0),
+  };
+  Timeline single_timeline(palette_);
+  DataProvider single_provider;
+  single_provider.ProcessTraceEvents(single_pass, single_timeline);
+
+  ParsedTraceEvents chunk1;
+  chunk1.flame_events = {
+      CreateProcessEvent(1, "host:0 /device:TPU:0"),
+      CreateSortIndexMetadataEvent(kProcessSortIndex, 1, 0, "1"),
+      CreateThreadEvent(1, 2, "XLA Ops"),
+      CreateSortIndexMetadataEvent(kThreadSortIndex, 1, 2, "2"),
+      MakeSpan(Phase::kDurationBegin, 9001, 1, 2, "while.747", 10.0, 90.0),
+      MakeSpan(Phase::kComplete, 101, 1, 2, "fusion.1", 20.0, 30.0),
+  };
+  ParsedTraceEvents chunk2;
+  chunk2.flame_events = {
+      MakeSpan(Phase::kDurationBegin, 9002, 1, 2, "while.747", 10.0, 190.0),
+      MakeSpan(Phase::kComplete, 102, 1, 2, "fusion.2", 120.0, 40.0),
+  };
+
+  data_provider_.BeginIncrementalLoad(timeline_);
+  data_provider_.AppendTraceEventsIncremental(std::move(chunk1), timeline_);
+  data_provider_.AppendTraceEventsIncremental(std::move(chunk2), timeline_);
+  EXPECT_THAT(GetEntryNames(timeline_.timeline_data()), SizeIs(3));
+  // The preview of while.747 extends the time range.
+  EXPECT_DOUBLE_EQ(timeline_.fetched_data_time_range().end(), 200.0);
+  data_provider_.MarkFinishingIncrementalLoad();
+  ASSERT_TRUE(data_provider_.HasPendingRefetchUpdate());
+  data_provider_.AppendTraceEventsIncremental(ParsedTraceEvents(), timeline_);
+  data_provider_.FinishIncrementalLoad();
+
+  ExpectTimelineDataMatches(timeline_.timeline_data(),
+                            single_timeline.timeline_data());
+  // Without while.747, the time range ends with fusion.2.
+  EXPECT_EQ(timeline_.fetched_data_time_range(), TimeRange(20.0, 160.0));
+}
+
+TEST_F(DataProviderTest,
+       AppendTraceEventsIncremental_CancelRemovesNestedAbandonedOpenSpans) {
+  // Single-pass reference, without region.15431 and its child inner.1, which
+  // never close:
+  // - Level 0: while.747 [10, 300]
+  // - Level 1: fusion.1 [20, 50], fusion.2 [120, 160], fusion.3 [220, 270]
+  ParsedTraceEvents single_pass;
+  single_pass.flame_events = {
+      CreateProcessEvent(1, "host:0 /device:TPU:0"),
+      CreateSortIndexMetadataEvent(kProcessSortIndex, 1, 0, "1"),
+      CreateThreadEvent(1, 2, "XLA Ops"),
+      CreateSortIndexMetadataEvent(kThreadSortIndex, 1, 2, "2"),
+      MakeSpan(Phase::kComplete, 9003, 1, 2, "while.747", 10.0, 290.0),
+      MakeSpan(Phase::kComplete, 101, 1, 2, "fusion.1", 20.0, 30.0),
+      MakeSpan(Phase::kComplete, 102, 1, 2, "fusion.2", 120.0, 40.0),
+      MakeSpan(Phase::kComplete, 103, 1, 2, "fusion.3", 220.0, 50.0),
+  };
+  Timeline single_timeline(palette_);
+  DataProvider single_provider;
+  single_provider.ProcessTraceEvents(single_pass, single_timeline);
+
+  // fusion.1 starts nested three levels deep, under while.747, region.15431
+  // and inner.1.
+  ParsedTraceEvents chunk1;
+  chunk1.flame_events = {
+      CreateProcessEvent(1, "host:0 /device:TPU:0"),
+      CreateSortIndexMetadataEvent(kProcessSortIndex, 1, 0, "1"),
+      CreateThreadEvent(1, 2, "XLA Ops"),
+      CreateSortIndexMetadataEvent(kThreadSortIndex, 1, 2, "2"),
+      MakeSpan(Phase::kDurationBegin, 9001, 1, 2, "while.747", 10.0, 90.0),
+      MakeSpan(Phase::kDurationBegin, 8001, 1, 2, "region.15431", 10.0, 90.0),
+      MakeSpan(Phase::kDurationBegin, 7001, 1, 2, "inner.1", 15.0, 85.0),
+      MakeSpan(Phase::kComplete, 101, 1, 2, "fusion.1", 20.0, 30.0),
+  };
+  // region.15431 and inner.1 are both cancelled.
+  ParsedTraceEvents chunk2;
+  chunk2.flame_events = {
+      MakeSpan(Phase::kDurationCancel, 8002, 1, 2, "region.15431", 10.0, 100.0),
+      MakeSpan(Phase::kDurationCancel, 7002, 1, 2, "inner.1", 15.0, 95.0),
+      MakeSpan(Phase::kDurationBegin, 9002, 1, 2, "while.747", 10.0, 190.0),
+      MakeSpan(Phase::kComplete, 102, 1, 2, "fusion.2", 120.0, 40.0),
+  };
+  // A cancel of a span that was never streamed is ignored.
+  ParsedTraceEvents chunk3;
+  chunk3.flame_events = {
+      MakeSpan(Phase::kDurationCancel, 6001, 1, 2, "unknown.1", 5.0, 200.0),
+      MakeSpan(Phase::kDurationEnd, 9003, 1, 2, "while.747", 10.0, 290.0),
+      MakeSpan(Phase::kComplete, 103, 1, 2, "fusion.3", 220.0, 50.0),
+  };
+
+  data_provider_.BeginIncrementalLoad(timeline_);
+  data_provider_.AppendTraceEventsIncremental(std::move(chunk1), timeline_);
+  EXPECT_THAT(GetEntryNames(timeline_.timeline_data()), SizeIs(4));
+  data_provider_.AppendTraceEventsIncremental(std::move(chunk2), timeline_);
+  // region.15431 and inner.1 are gone; fusion.2 is added.
+  EXPECT_THAT(GetEntryNames(timeline_.timeline_data()), SizeIs(3));
+  data_provider_.AppendTraceEventsIncremental(std::move(chunk3), timeline_);
+  data_provider_.MarkFinishingIncrementalLoad();
+  ASSERT_TRUE(data_provider_.HasPendingRefetchUpdate());
+  data_provider_.AppendTraceEventsIncremental(ParsedTraceEvents(), timeline_);
+  data_provider_.FinishIncrementalLoad();
+
+  ExpectTimelineDataMatches(timeline_.timeline_data(),
+                            single_timeline.timeline_data());
+}
+
+TEST_F(DataProviderTest,
+       AppendTraceEventsIncremental_CancelZeroDurationOpenSpanLiftsChildren) {
+  // Single-pass reference, without region.15431, which never closes:
+  // - Level 0: while.747 [10, 300]
+  // - Level 1: fusion.1 [20, 50], fusion.2 [120, 160], fusion.3 [220, 270]
+  ParsedTraceEvents single_pass;
+  single_pass.flame_events = {
+      CreateProcessEvent(1, "host:0 /device:TPU:0"),
+      CreateSortIndexMetadataEvent(kProcessSortIndex, 1, 0, "1"),
+      CreateThreadEvent(1, 2, "XLA Ops"),
+      CreateSortIndexMetadataEvent(kThreadSortIndex, 1, 2, "2"),
+      MakeSpan(Phase::kComplete, 9003, 1, 2, "while.747", 10.0, 290.0),
+      MakeSpan(Phase::kComplete, 101, 1, 2, "fusion.1", 20.0, 30.0),
+      MakeSpan(Phase::kComplete, 102, 1, 2, "fusion.2", 120.0, 40.0),
+      MakeSpan(Phase::kComplete, 103, 1, 2, "fusion.3", 220.0, 50.0),
+  };
+  Timeline single_timeline(palette_);
+  DataProvider single_provider;
+  single_provider.ProcessTraceEvents(single_pass, single_timeline);
+
+  // region.15431 opens exactly at the chunk boundary (100), so its preview has
+  // zero duration and reserves its row: fusion.2 nests under it.
+  ParsedTraceEvents chunk1;
+  chunk1.flame_events = {
+      CreateProcessEvent(1, "host:0 /device:TPU:0"),
+      CreateSortIndexMetadataEvent(kProcessSortIndex, 1, 0, "1"),
+      CreateThreadEvent(1, 2, "XLA Ops"),
+      CreateSortIndexMetadataEvent(kThreadSortIndex, 1, 2, "2"),
+      MakeSpan(Phase::kDurationBegin, 9001, 1, 2, "while.747", 10.0, 90.0),
+      MakeSpan(Phase::kComplete, 101, 1, 2, "fusion.1", 20.0, 30.0),
+      MakeSpan(Phase::kDurationBegin, 8001, 1, 2, "region.15431", 100.0, 0.0),
+  };
+  ParsedTraceEvents chunk2;
+  chunk2.flame_events = {
+      MakeSpan(Phase::kDurationBegin, 9002, 1, 2, "while.747", 10.0, 190.0),
+      MakeSpan(Phase::kComplete, 102, 1, 2, "fusion.2", 120.0, 40.0),
+  };
+  // region.15431 never closes and is cancelled: fusion.2 moves up to level 1.
+  ParsedTraceEvents chunk3;
+  chunk3.flame_events = {
+      MakeSpan(Phase::kDurationCancel, 8002, 1, 2, "region.15431", 100.0,
+               150.0),
+      MakeSpan(Phase::kDurationEnd, 9003, 1, 2, "while.747", 10.0, 290.0),
+      MakeSpan(Phase::kComplete, 103, 1, 2, "fusion.3", 220.0, 50.0),
+  };
+
+  data_provider_.BeginIncrementalLoad(timeline_);
+  data_provider_.AppendTraceEventsIncremental(std::move(chunk1), timeline_);
+  data_provider_.AppendTraceEventsIncremental(std::move(chunk2), timeline_);
+  data_provider_.AppendTraceEventsIncremental(std::move(chunk3), timeline_);
+  data_provider_.MarkFinishingIncrementalLoad();
+  ASSERT_TRUE(data_provider_.HasPendingRefetchUpdate());
+  data_provider_.AppendTraceEventsIncremental(ParsedTraceEvents(), timeline_);
+  data_provider_.FinishIncrementalLoad();
+
+  ExpectTimelineDataMatches(timeline_.timeline_data(),
+                            single_timeline.timeline_data());
+}
+
+TEST_F(DataProviderTest,
+       AppendTraceEventsIncremental_CancelSpanInZeroDurationOpenSpan) {
+  // Single-pass reference, without region.15431 and inner.1, which never
+  // close:
+  // - Level 0: while.747 [10, 300]
+  // - Level 1: fusion.1 [20, 50], fusion.2 [130, 160], fusion.3 [220, 270]
+  ParsedTraceEvents single_pass;
+  single_pass.flame_events = {
+      CreateProcessEvent(1, "host:0 /device:TPU:0"),
+      CreateSortIndexMetadataEvent(kProcessSortIndex, 1, 0, "1"),
+      CreateThreadEvent(1, 2, "XLA Ops"),
+      CreateSortIndexMetadataEvent(kThreadSortIndex, 1, 2, "2"),
+      MakeSpan(Phase::kComplete, 9003, 1, 2, "while.747", 10.0, 290.0),
+      MakeSpan(Phase::kComplete, 101, 1, 2, "fusion.1", 20.0, 30.0),
+      MakeSpan(Phase::kComplete, 102, 1, 2, "fusion.2", 130.0, 30.0),
+      MakeSpan(Phase::kComplete, 103, 1, 2, "fusion.3", 220.0, 50.0),
+  };
+  Timeline single_timeline(palette_);
+  DataProvider single_provider;
+  single_provider.ProcessTraceEvents(single_pass, single_timeline);
+
+  // region.15431 opens exactly at the chunk boundary (100), so its preview has
+  // zero duration and reserves its row.
+  ParsedTraceEvents chunk1;
+  chunk1.flame_events = {
+      CreateProcessEvent(1, "host:0 /device:TPU:0"),
+      CreateSortIndexMetadataEvent(kProcessSortIndex, 1, 0, "1"),
+      CreateThreadEvent(1, 2, "XLA Ops"),
+      CreateSortIndexMetadataEvent(kThreadSortIndex, 1, 2, "2"),
+      MakeSpan(Phase::kDurationBegin, 9001, 1, 2, "while.747", 10.0, 90.0),
+      MakeSpan(Phase::kComplete, 101, 1, 2, "fusion.1", 20.0, 30.0),
+      MakeSpan(Phase::kDurationBegin, 8001, 1, 2, "region.15431", 100.0, 0.0),
+  };
+  // inner.1 opens in region.15431, after its zero-duration preview ends.
+  ParsedTraceEvents chunk2;
+  chunk2.flame_events = {
+      MakeSpan(Phase::kDurationBegin, 9002, 1, 2, "while.747", 10.0, 190.0),
+      MakeSpan(Phase::kDurationBegin, 7001, 1, 2, "inner.1", 120.0, 80.0),
+      MakeSpan(Phase::kComplete, 102, 1, 2, "fusion.2", 130.0, 30.0),
+  };
+  // Both never close and are cancelled: fusion.2 moves up to level 1, and
+  // while.747 gets back the self time of both.
+  ParsedTraceEvents chunk3;
+  chunk3.flame_events = {
+      MakeSpan(Phase::kDurationCancel, 8002, 1, 2, "region.15431", 100.0,
+               150.0),
+      MakeSpan(Phase::kDurationCancel, 7002, 1, 2, "inner.1", 120.0, 100.0),
+      MakeSpan(Phase::kDurationEnd, 9003, 1, 2, "while.747", 10.0, 290.0),
+      MakeSpan(Phase::kComplete, 103, 1, 2, "fusion.3", 220.0, 50.0),
+  };
+
+  data_provider_.BeginIncrementalLoad(timeline_);
+  data_provider_.AppendTraceEventsIncremental(std::move(chunk1), timeline_);
+  data_provider_.AppendTraceEventsIncremental(std::move(chunk2), timeline_);
+  data_provider_.AppendTraceEventsIncremental(std::move(chunk3), timeline_);
+  data_provider_.MarkFinishingIncrementalLoad();
+  ASSERT_TRUE(data_provider_.HasPendingRefetchUpdate());
+  data_provider_.AppendTraceEventsIncremental(ParsedTraceEvents(), timeline_);
+  data_provider_.FinishIncrementalLoad();
+
+  ExpectTimelineDataMatches(timeline_.timeline_data(),
+                            single_timeline.timeline_data());
+}
+
+TEST_F(DataProviderTest,
+       AppendTraceEventsIncremental_CancelReturnsSelfTimeToClosedParent) {
+  // Single-pass reference, without inner.1, which never closes:
+  // - Level 0: while.747 [10, 300]
+  // - Level 1: fusion.1 [20, 80], fusion.2 [120, 160]
+  ParsedTraceEvents single_pass;
+  single_pass.flame_events = {
+      CreateProcessEvent(1, "host:0 /device:TPU:0"),
+      CreateSortIndexMetadataEvent(kProcessSortIndex, 1, 0, "1"),
+      CreateThreadEvent(1, 2, "XLA Ops"),
+      CreateSortIndexMetadataEvent(kThreadSortIndex, 1, 2, "2"),
+      MakeSpan(Phase::kComplete, 9003, 1, 2, "while.747", 10.0, 290.0),
+      MakeSpan(Phase::kComplete, 101, 1, 2, "fusion.1", 20.0, 60.0),
+      MakeSpan(Phase::kComplete, 102, 1, 2, "fusion.2", 120.0, 40.0),
+  };
+  Timeline single_timeline(palette_);
+  DataProvider single_provider;
+  single_provider.ProcessTraceEvents(single_pass, single_timeline);
+
+  // inner.1 is open in fusion.1, which is closed, under while.747, which is
+  // open.
+  ParsedTraceEvents chunk1;
+  chunk1.flame_events = {
+      CreateProcessEvent(1, "host:0 /device:TPU:0"),
+      CreateSortIndexMetadataEvent(kProcessSortIndex, 1, 0, "1"),
+      CreateThreadEvent(1, 2, "XLA Ops"),
+      CreateSortIndexMetadataEvent(kThreadSortIndex, 1, 2, "2"),
+      MakeSpan(Phase::kDurationBegin, 9001, 1, 2, "while.747", 10.0, 90.0),
+      MakeSpan(Phase::kComplete, 101, 1, 2, "fusion.1", 20.0, 60.0),
+      MakeSpan(Phase::kDurationBegin, 7001, 1, 2, "inner.1", 30.0, 20.0),
+  };
+  // inner.1 is cancelled: its self time returns to fusion.1, not while.747.
+  ParsedTraceEvents chunk2;
+  chunk2.flame_events = {
+      MakeSpan(Phase::kDurationCancel, 7002, 1, 2, "inner.1", 30.0, 20.0),
+      MakeSpan(Phase::kDurationBegin, 9002, 1, 2, "while.747", 10.0, 190.0),
+      MakeSpan(Phase::kComplete, 102, 1, 2, "fusion.2", 120.0, 40.0),
+  };
+  ParsedTraceEvents chunk3;
+  chunk3.flame_events = {
+      MakeSpan(Phase::kDurationEnd, 9003, 1, 2, "while.747", 10.0, 290.0),
+  };
+
+  data_provider_.BeginIncrementalLoad(timeline_);
+  data_provider_.AppendTraceEventsIncremental(std::move(chunk1), timeline_);
+  EXPECT_THAT(GetEntryNames(timeline_.timeline_data()), SizeIs(3));
+  data_provider_.AppendTraceEventsIncremental(std::move(chunk2), timeline_);
+  data_provider_.AppendTraceEventsIncremental(std::move(chunk3), timeline_);
+  data_provider_.MarkFinishingIncrementalLoad();
+  ASSERT_TRUE(data_provider_.HasPendingRefetchUpdate());
+  data_provider_.AppendTraceEventsIncremental(ParsedTraceEvents(), timeline_);
+  data_provider_.FinishIncrementalLoad();
+
+  ExpectTimelineDataMatches(timeline_.timeline_data(),
+                            single_timeline.timeline_data());
+}
+
+TEST_F(DataProviderTest,
+       AppendTraceEventsIncremental_CancelRetiredZeroDurationOpenSpan) {
+  // Single-pass reference, without inner.1, which never closes:
+  // - Level 0: while.747 [10, 300]
+  // - Level 1: region.1 [50, 110], fusion.2 [120, 160]
+  ParsedTraceEvents single_pass;
+  single_pass.flame_events = {
+      CreateProcessEvent(1, "host:0 /device:TPU:0"),
+      CreateSortIndexMetadataEvent(kProcessSortIndex, 1, 0, "1"),
+      CreateThreadEvent(1, 2, "XLA Ops"),
+      CreateSortIndexMetadataEvent(kThreadSortIndex, 1, 2, "2"),
+      MakeSpan(Phase::kComplete, 9003, 1, 2, "while.747", 10.0, 290.0),
+      MakeSpan(Phase::kComplete, 8002, 1, 2, "region.1", 50.0, 60.0),
+      MakeSpan(Phase::kComplete, 102, 1, 2, "fusion.2", 120.0, 40.0),
+  };
+  Timeline single_timeline(palette_);
+  DataProvider single_provider;
+  single_provider.ProcessTraceEvents(single_pass, single_timeline);
+
+  // inner.1 opens in region.1 exactly at the chunk boundary (100), so its
+  // preview has zero duration.
+  ParsedTraceEvents chunk1;
+  chunk1.flame_events = {
+      CreateProcessEvent(1, "host:0 /device:TPU:0"),
+      CreateSortIndexMetadataEvent(kProcessSortIndex, 1, 0, "1"),
+      CreateThreadEvent(1, 2, "XLA Ops"),
+      CreateSortIndexMetadataEvent(kThreadSortIndex, 1, 2, "2"),
+      MakeSpan(Phase::kDurationBegin, 9001, 1, 2, "while.747", 10.0, 90.0),
+      MakeSpan(Phase::kDurationBegin, 8001, 1, 2, "region.1", 50.0, 50.0),
+      MakeSpan(Phase::kDurationBegin, 7001, 1, 2, "inner.1", 100.0, 0.0),
+  };
+  // region.1 closes, which retires inner.1 from reserving its row.
+  ParsedTraceEvents chunk2;
+  chunk2.flame_events = {
+      MakeSpan(Phase::kDurationBegin, 9002, 1, 2, "while.747", 10.0, 190.0),
+      MakeSpan(Phase::kDurationEnd, 8002, 1, 2, "region.1", 50.0, 60.0),
+      MakeSpan(Phase::kComplete, 102, 1, 2, "fusion.2", 120.0, 40.0),
+  };
+  // inner.1 is cancelled in a later slice.
+  ParsedTraceEvents chunk3;
+  chunk3.flame_events = {
+      MakeSpan(Phase::kDurationEnd, 9003, 1, 2, "while.747", 10.0, 290.0),
+      MakeSpan(Phase::kDurationCancel, 7002, 1, 2, "inner.1", 100.0, 10.0),
+  };
+
+  data_provider_.BeginIncrementalLoad(timeline_);
+  data_provider_.AppendTraceEventsIncremental(std::move(chunk1), timeline_);
+  data_provider_.AppendTraceEventsIncremental(std::move(chunk2), timeline_);
+  EXPECT_THAT(GetEntryNames(timeline_.timeline_data()), SizeIs(4));
+  data_provider_.AppendTraceEventsIncremental(std::move(chunk3), timeline_);
+  EXPECT_THAT(GetEntryNames(timeline_.timeline_data()), SizeIs(3));
+  data_provider_.MarkFinishingIncrementalLoad();
+  ASSERT_TRUE(data_provider_.HasPendingRefetchUpdate());
+  data_provider_.AppendTraceEventsIncremental(ParsedTraceEvents(), timeline_);
+  data_provider_.FinishIncrementalLoad();
+
+  ExpectTimelineDataMatches(timeline_.timeline_data(),
+                            single_timeline.timeline_data());
+}
+
+TEST_F(DataProviderTest,
+       AppendTraceEventsIncremental_CancelChildOfRetiredZeroDurationOpenSpan) {
+  // Single-pass reference, without inner.1 and its child leaf.1, which never
+  // close:
+  // - Level 0: while.747 [10, 300]
+  // - Level 1: region.1 [50, 250]
+  ParsedTraceEvents single_pass;
+  single_pass.flame_events = {
+      CreateProcessEvent(1, "host:0 /device:TPU:0"),
+      CreateSortIndexMetadataEvent(kProcessSortIndex, 1, 0, "1"),
+      CreateThreadEvent(1, 2, "XLA Ops"),
+      CreateSortIndexMetadataEvent(kThreadSortIndex, 1, 2, "2"),
+      MakeSpan(Phase::kComplete, 9003, 1, 2, "while.747", 10.0, 290.0),
+      MakeSpan(Phase::kComplete, 8003, 1, 2, "region.1", 50.0, 200.0),
+  };
+  Timeline single_timeline(palette_);
+  DataProvider single_provider;
+  single_provider.ProcessTraceEvents(single_pass, single_timeline);
+
+  // inner.1 opens in region.1 exactly at the chunk boundary (100), so its
+  // preview has zero duration.
+  ParsedTraceEvents chunk1;
+  chunk1.flame_events = {
+      CreateProcessEvent(1, "host:0 /device:TPU:0"),
+      CreateSortIndexMetadataEvent(kProcessSortIndex, 1, 0, "1"),
+      CreateThreadEvent(1, 2, "XLA Ops"),
+      CreateSortIndexMetadataEvent(kThreadSortIndex, 1, 2, "2"),
+      MakeSpan(Phase::kDurationBegin, 9001, 1, 2, "while.747", 10.0, 90.0),
+      MakeSpan(Phase::kDurationBegin, 8001, 1, 2, "region.1", 50.0, 50.0),
+      MakeSpan(Phase::kDurationBegin, 7001, 1, 2, "inner.1", 100.0, 0.0),
+  };
+  // leaf.1 opens in inner.1, which takes its duration from its self time.
+  ParsedTraceEvents chunk2;
+  chunk2.flame_events = {
+      MakeSpan(Phase::kDurationBegin, 9002, 1, 2, "while.747", 10.0, 190.0),
+      MakeSpan(Phase::kDurationBegin, 8002, 1, 2, "region.1", 50.0, 150.0),
+      MakeSpan(Phase::kDurationBegin, 6001, 1, 2, "leaf.1", 150.0, 50.0),
+  };
+  // region.1 closes, which retires inner.1.
+  ParsedTraceEvents chunk3;
+  chunk3.flame_events = {
+      MakeSpan(Phase::kDurationEnd, 9003, 1, 2, "while.747", 10.0, 290.0),
+      MakeSpan(Phase::kDurationEnd, 8003, 1, 2, "region.1", 50.0, 200.0),
+  };
+  // Both are cancelled: leaf.1 returns its self time to inner.1, not to
+  // region.1, which never lent it.
+  ParsedTraceEvents chunk4;
+  chunk4.flame_events = {
+      MakeSpan(Phase::kDurationCancel, 7002, 1, 2, "inner.1", 100.0, 150.0),
+      MakeSpan(Phase::kDurationCancel, 6002, 1, 2, "leaf.1", 150.0, 100.0),
+  };
+
+  data_provider_.BeginIncrementalLoad(timeline_);
+  data_provider_.AppendTraceEventsIncremental(std::move(chunk1), timeline_);
+  data_provider_.AppendTraceEventsIncremental(std::move(chunk2), timeline_);
+  data_provider_.AppendTraceEventsIncremental(std::move(chunk3), timeline_);
+  EXPECT_THAT(GetEntryNames(timeline_.timeline_data()), SizeIs(4));
+  data_provider_.AppendTraceEventsIncremental(std::move(chunk4), timeline_);
+  data_provider_.MarkFinishingIncrementalLoad();
+  ASSERT_TRUE(data_provider_.HasPendingRefetchUpdate());
+  data_provider_.AppendTraceEventsIncremental(ParsedTraceEvents(), timeline_);
+  data_provider_.FinishIncrementalLoad();
+
+  ExpectTimelineDataMatches(timeline_.timeline_data(),
+                            single_timeline.timeline_data());
+}
+
 constexpr absl::string_view kDefaultTpuDeviceName = "/device:TPU:0";
 
 // Appends `count` sequential complete spans to `events` starting at `start_ts`.
@@ -10849,6 +11330,89 @@ TEST_F(DataProviderTest,
   ASSERT_GE(timeline_.timeline_data().groups.size(), 2u);
   EXPECT_EQ(timeline_.timeline_data().groups[0].level_count, 1);
   EXPECT_EQ(timeline_.timeline_data().groups[1].level_count, 1);
+}
+
+TEST_F(DataProviderTest,
+       AppendTraceEventsIncremental_DroppedOpenModuleRefreshesXlaOpsModules) {
+  // Single-pass reference, without jit_train(1), which never closes, so the
+  // ops in it are in no HLO module.
+  ParsedTraceEvents single_pass;
+  single_pass.flame_events = {
+      CreateProcessEvent(1, "host:0 /device:TPU:0"),
+      CreateSortIndexMetadataEvent(kProcessSortIndex, 1, 0, "1"),
+      CreateThreadEvent(1, 1, "XLA Modules"),
+      CreateSortIndexMetadataEvent(kThreadSortIndex, 1, 1, "1"),
+      CreateThreadEvent(1, 2, "XLA Ops"),
+      CreateSortIndexMetadataEvent(kThreadSortIndex, 1, 2, "2"),
+      MakeSpan(Phase::kComplete, 9000, 1, 1, "jit_init(0)", 0.0, 5.0),
+      MakeSpan(Phase::kComplete, 101, 1, 2, "fusion.1", 20.0, 30.0),
+      MakeSpan(Phase::kComplete, 102, 1, 2, "fusion.2", 120.0, 40.0),
+  };
+  Timeline single_timeline(palette_);
+  DataProvider single_provider;
+  single_provider.ProcessTraceEvents(single_pass, single_timeline);
+
+  ParsedTraceEvents chunk1;
+  chunk1.flame_events = {
+      CreateProcessEvent(1, "host:0 /device:TPU:0"),
+      CreateSortIndexMetadataEvent(kProcessSortIndex, 1, 0, "1"),
+      CreateThreadEvent(1, 1, "XLA Modules"),
+      CreateSortIndexMetadataEvent(kThreadSortIndex, 1, 1, "1"),
+      CreateThreadEvent(1, 2, "XLA Ops"),
+      CreateSortIndexMetadataEvent(kThreadSortIndex, 1, 2, "2"),
+      MakeSpan(Phase::kComplete, 9000, 1, 1, "jit_init(0)", 0.0, 5.0),
+      MakeSpan(Phase::kDurationBegin, 9001, 1, 1, "jit_train(1)", 10.0, 90.0),
+      MakeSpan(Phase::kComplete, 101, 1, 2, "fusion.1", 20.0, 30.0),
+  };
+  ParsedTraceEvents chunk2;
+  chunk2.flame_events = {
+      MakeSpan(Phase::kDurationBegin, 9002, 1, 1, "jit_train(1)", 10.0, 190.0),
+      MakeSpan(Phase::kComplete, 102, 1, 2, "fusion.2", 120.0, 40.0),
+  };
+
+  data_provider_.BeginIncrementalLoad(timeline_);
+  data_provider_.AppendTraceEventsIncremental(std::move(chunk1), timeline_);
+  data_provider_.AppendTraceEventsIncremental(std::move(chunk2), timeline_);
+  // While jit_train(1) is open, the ops are in it.
+  const std::optional<size_t> fusion_idx =
+      FindEntryIndexByName(timeline_.timeline_data(), "fusion.1");
+  ASSERT_TRUE(fusion_idx.has_value());
+  EXPECT_THAT(timeline_.timeline_data().GetEntryArgs(*fusion_idx),
+              Contains(Pair(std::string(kHloModule), "jit_train(1)")));
+  data_provider_.MarkFinishingIncrementalLoad();
+  ASSERT_TRUE(data_provider_.HasPendingRefetchUpdate());
+  data_provider_.AppendTraceEventsIncremental(ParsedTraceEvents(), timeline_);
+  data_provider_.FinishIncrementalLoad();
+
+  ExpectTimelineDataMatches(timeline_.timeline_data(),
+                            single_timeline.timeline_data());
+}
+
+TEST_F(DataProviderTest,
+       AppendTraceEventsIncremental_DropDuringRefetchKeepsObservedLevels) {
+  data_provider_.ProcessTraceEvents({MakeDeepThreadSliceEvents(), {}},
+                                    timeline_);
+  ASSERT_GE(timeline_.timeline_data().groups.size(), 2u);
+  ASSERT_EQ(timeline_.timeline_data().groups[1].level_count, 3);
+
+  // A refetch of a window with a single level, and an open span that never
+  // closes and is dropped.
+  ParsedTraceEvents refetch;
+  refetch.flame_events = MakeShallowThreadSliceEvents();
+  refetch.flame_events.push_back(
+      MakeSpan(Phase::kDurationBegin, 9001, 1, 1, "open", 600.0, 10.0));
+  data_provider_.BeginIncrementalLoad(timeline_);
+  data_provider_.AppendTraceEventsIncremental(std::move(refetch), timeline_);
+  ASSERT_TRUE(data_provider_.last_load_was_refetch());
+  data_provider_.MarkFinishingIncrementalLoad();
+  ASSERT_TRUE(data_provider_.HasPendingRefetchUpdate());
+  data_provider_.AppendTraceEventsIncremental(ParsedTraceEvents(), timeline_);
+  data_provider_.FinishIncrementalLoad();
+
+  EXPECT_THAT(GetEntryNames(timeline_.timeline_data()), ElementsAre("Event 4"));
+  // The track keeps its observed height.
+  ASSERT_GE(timeline_.timeline_data().groups.size(), 2u);
+  EXPECT_EQ(timeline_.timeline_data().groups[1].level_count, 3);
 }
 
 TEST_F(DataProviderTest,

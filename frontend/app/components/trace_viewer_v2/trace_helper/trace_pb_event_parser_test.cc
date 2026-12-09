@@ -753,6 +753,368 @@ TEST(TracePbEventParserIncrementalTest,
   EXPECT_EQ(timeline.timeline_data().total_events(), 2001u);
 }
 
+namespace {
+
+// Streams a while_loop span that closes, enclosing a region span that never
+// closes and is cancelled, enclosing child_1, then child_2 after region.
+std::string MakeCancelledOpenSpanXchnPayload() {
+  // Frame 1: while_loop starts at 1000 us and region at 1050 us, both still
+  // open (partial durations tagged with kDurationPhaseBeginBit), and child_1
+  // runs [1100, 1300] us inside region.
+  xprof::TraceDataResponse frame1;
+  frame1.add_interned_strings("");
+  frame1.add_interned_strings("while_loop");
+  frame1.add_interned_strings("region");
+  frame1.add_interned_strings("child_1");
+  auto* proc1 = frame1.mutable_metadata()->add_processes();
+  proc1->set_id(1);
+  proc1->set_name("host:0 /device:TPU:0");
+  auto* th1 = proc1->add_threads();
+  th1->set_id(10);
+  th1->set_name("XLA Ops");
+  auto* series1 = frame1.add_complete_events();
+  series1->mutable_metadata()->set_process_id(1);
+  series1->mutable_metadata()->set_thread_id(10);
+  series1->add_deltas(1000000000ULL);
+  series1->add_durations(500000000ULL | kDurationPhaseBeginBit);
+  series1->add_name_refs(1);
+  series1->add_event_metadata();
+  series1->add_deltas(50000000ULL);
+  series1->add_durations(450000000ULL | kDurationPhaseBeginBit);
+  series1->add_name_refs(2);
+  series1->add_event_metadata();
+  series1->add_deltas(50000000ULL);
+  series1->add_durations(200000000ULL);
+  series1->add_name_refs(3);
+  series1->add_event_metadata();
+
+  // Frame 2: while_loop closes at 2500 us (kDurationPhaseEndBit), region never
+  // closes and is cancelled (both phase bits), and child_2 runs [1600, 1900]
+  // us.
+  xprof::TraceDataResponse frame2;
+  frame2.add_interned_strings("child_2");
+  auto* series2 = frame2.add_complete_events();
+  series2->mutable_metadata()->set_process_id(1);
+  series2->mutable_metadata()->set_thread_id(10);
+  series2->add_deltas(1000000000ULL);
+  series2->add_durations(1500000000ULL | kDurationPhaseEndBit);
+  series2->add_name_refs(1);
+  series2->add_event_metadata();
+  series2->add_deltas(50000000ULL);
+  series2->add_durations(850000000ULL | kDurationPhaseBeginBit |
+                         kDurationPhaseEndBit);
+  series2->add_name_refs(2);
+  series2->add_event_metadata();
+  series2->add_deltas(550000000ULL);
+  series2->add_durations(300000000ULL);
+  series2->add_name_refs(4);
+  series2->add_event_metadata();
+
+  std::string xchn_payload(tensorflow::profiler::kXChunkMagic);
+  EXPECT_TRUE(AppendCompressedXChunkFrame(frame1, xchn_payload).ok());
+  EXPECT_TRUE(AppendCompressedXChunkFrame(frame2, xchn_payload).ok());
+  return xchn_payload;
+}
+
+// Expects region gone after the stream finishes: child_1 moves up to level 1,
+// and while_loop gets region's self time back.
+void ExpectCancelledOpenSpanRemoved(const FlameChartTimelineData& data) {
+  ASSERT_EQ(data.total_events(), 3u);
+  EXPECT_EQ(data.GetEntryName(0), "while_loop");
+  EXPECT_DOUBLE_EQ(data.EntryStartUs(0), 1000.0);
+  EXPECT_DOUBLE_EQ(data.EntryTotalUs(0), 1500.0);
+  EXPECT_DOUBLE_EQ(data.GetEntrySelfTime(0), 1000.0);
+  EXPECT_EQ(data.GetEntryName(1), "child_1");
+  EXPECT_EQ(data.GetEntryName(2), "child_2");
+  EXPECT_EQ(data.GetEntryLevelSafe(0), 0);
+  EXPECT_EQ(data.GetEntryLevelSafe(1), 1);
+  EXPECT_EQ(data.GetEntryLevelSafe(2), 1);
+}
+
+}  // namespace
+
+TEST(TracePbEventParserIncrementalTest, XchnCancelRemovesAbandonedOpenSpan) {
+  using ::testing::ElementsAre;
+  IncrementalCacheCleanup cleanup_guard;
+  ColorPalette palette = ColorPalette::Default();
+  Timeline timeline(palette);
+  // Stay on the cached-track path, which commits every step.
+  timeline.set_max_uncompacted_overview_entries_for_test(200'000);
+  DataProvider data_provider;
+  const std::string xchn_payload = MakeCancelledOpenSpanXchnPayload();
+
+  BeginIncrementalTraceEvents(std::nullopt, data_provider, timeline);
+  AppendCompressedTraceEventsIncremental(
+      reinterpret_cast<uintptr_t>(xchn_payload.data()), xchn_payload.size());
+
+  EXPECT_TRUE(StepIncrementalTraceEvents(1, data_provider, timeline));
+  ASSERT_EQ(timeline.timeline_data().total_events(), 3u);
+  EXPECT_EQ(timeline.timeline_data().GetEntryName(1), "region");
+  EXPECT_EQ(timeline.timeline_data().entry_levels[2], 2);
+
+  // The cancellation removes region before the end of the stream, which would
+  // otherwise drop it only as a span that never closed.
+  EXPECT_FALSE(StepIncrementalTraceEvents(1, data_provider, timeline));
+  EXPECT_THAT(GetEntryNames(timeline.timeline_data()),
+              ElementsAre("while_loop", "child_1", "child_2"));
+  FinishIncrementalTraceEvents(data_provider, timeline);
+  ExpectCancelledOpenSpanRemoved(timeline.timeline_data());
+}
+
+TEST(TracePbEventParserIncrementalTest,
+     XchnCancelRemovesAbandonedOpenSpanOnPackedPath) {
+  IncrementalCacheCleanup cleanup_guard;
+  ColorPalette palette = ColorPalette::Default();
+  Timeline timeline(palette);
+  DataProvider data_provider;
+  const std::string xchn_payload = MakeCancelledOpenSpanXchnPayload();
+
+  // The default budget streams an unfiltered load straight into packed rows.
+  BeginIncrementalTraceEvents(std::nullopt, data_provider, timeline);
+  AppendCompressedTraceEventsIncremental(
+      reinterpret_cast<uintptr_t>(xchn_payload.data()), xchn_payload.size());
+  while (StepIncrementalTraceEvents(1, data_provider, timeline)) {
+  }
+  EXPECT_TRUE(FinishIncrementalTraceEvents(data_provider, timeline));
+  ExpectCancelledOpenSpanRemoved(timeline.timeline_data());
+}
+
+TEST(TracePbEventParserIncrementalTest, XchnCancelledSpanDrawsNoFlow) {
+  // Frame 1: `region` opens at 1000 us with flow 7 of category 3, which `dst`
+  // [3000, 3100] us on another track ends, and `child` runs [1100, 1200] us.
+  // Frame 2: `region` is cancelled.
+  xprof::TraceDataResponse frame1;
+  frame1.add_interned_strings("");
+  frame1.add_interned_strings("region");
+  frame1.add_interned_strings("child");
+  frame1.add_interned_strings("dst");
+  auto* proc1 = frame1.mutable_metadata()->add_processes();
+  proc1->set_id(1);
+  proc1->set_name("host:0 /device:TPU:0");
+  auto* ops = proc1->add_threads();
+  ops->set_id(10);
+  ops->set_name("XLA Ops");
+  auto* other = proc1->add_threads();
+  other->set_id(11);
+  other->set_name("Other");
+  auto* series1 = frame1.add_complete_events();
+  series1->mutable_metadata()->set_process_id(1);
+  series1->mutable_metadata()->set_thread_id(10);
+  series1->add_deltas(1000000000ULL);
+  series1->add_durations(500000000ULL | kDurationPhaseBeginBit);
+  series1->add_name_refs(1);
+  auto* region_meta = series1->add_event_metadata();
+  region_meta->set_flow_id(7);
+  region_meta->set_flow_category(3);
+  series1->add_deltas(100000000ULL);
+  series1->add_durations(100000000ULL);
+  series1->add_name_refs(2);
+  series1->add_event_metadata();
+  auto* series_dst = frame1.add_complete_events();
+  series_dst->mutable_metadata()->set_process_id(1);
+  series_dst->mutable_metadata()->set_thread_id(11);
+  series_dst->add_deltas(3000000000ULL);
+  series_dst->add_durations(100000000ULL);
+  series_dst->add_name_refs(3);
+  series_dst->add_event_metadata()->set_flow_id(7);
+  xprof::TraceDataResponse frame2;
+  auto* series2 = frame2.add_complete_events();
+  series2->mutable_metadata()->set_process_id(1);
+  series2->mutable_metadata()->set_thread_id(10);
+  series2->add_deltas(1000000000ULL);
+  series2->add_durations(600000000ULL | kDurationPhaseBeginBit |
+                         kDurationPhaseEndBit);
+  series2->add_name_refs(1);
+  series2->add_event_metadata();
+  std::string xchn_payload(tensorflow::profiler::kXChunkMagic);
+  ASSERT_TRUE(AppendCompressedXChunkFrame(frame1, xchn_payload).ok());
+  ASSERT_TRUE(AppendCompressedXChunkFrame(frame2, xchn_payload).ok());
+
+  // On both the cached-track path, which commits every step, and the packed
+  // streaming path.
+  for (const size_t max_uncompacted : {size_t{200'000}, size_t{0}}) {
+    SCOPED_TRACE(max_uncompacted);
+    IncrementalCacheCleanup cleanup_guard;
+    ColorPalette palette = ColorPalette::Default();
+    Timeline timeline(palette);
+    if (max_uncompacted > 0) {
+      timeline.set_max_uncompacted_overview_entries_for_test(max_uncompacted);
+    }
+    DataProvider data_provider;
+    BeginIncrementalTraceEvents(std::nullopt, data_provider, timeline);
+    AppendCompressedTraceEventsIncremental(
+        reinterpret_cast<uintptr_t>(xchn_payload.data()), xchn_payload.size());
+    while (StepIncrementalTraceEvents(1, data_provider, timeline)) {
+    }
+    FinishIncrementalTraceEvents(data_provider, timeline);
+    const FlameChartTimelineData& data = timeline.timeline_data();
+    EXPECT_THAT(GetEntryNames(data),
+                ::testing::UnorderedElementsAre("child", "dst"));
+    EXPECT_THAT(data.flow_lines, ::testing::IsEmpty());
+    EXPECT_THAT(data_provider.GetFlowCategories(),
+                ::testing::Not(::testing::Contains(3)));
+    EXPECT_DOUBLE_EQ(timeline.fetched_data_time_range().start(), 1100.0);
+    EXPECT_DOUBLE_EQ(timeline.fetched_data_time_range().end(), 3100.0);
+  }
+}
+
+TEST(TracePbEventParserIncrementalTest,
+     XchnRemovingEverySpanShownResetsTimeRanges) {
+  // Frame 1 holds only the begin piece of `region`, which Frame 2 cancels.
+  xprof::TraceDataResponse frame1;
+  frame1.add_interned_strings("");
+  frame1.add_interned_strings("region");
+  auto* proc1 = frame1.mutable_metadata()->add_processes();
+  proc1->set_id(1);
+  proc1->set_name("host:0 /device:TPU:0");
+  auto* th1 = proc1->add_threads();
+  th1->set_id(10);
+  th1->set_name("XLA Ops");
+  auto* series1 = frame1.add_complete_events();
+  series1->mutable_metadata()->set_process_id(1);
+  series1->mutable_metadata()->set_thread_id(10);
+  series1->add_deltas(1000000000ULL);
+  series1->add_durations(500000000ULL | kDurationPhaseBeginBit);
+  series1->add_name_refs(1);
+  series1->add_event_metadata();
+  xprof::TraceDataResponse frame2;
+  auto* series2 = frame2.add_complete_events();
+  series2->mutable_metadata()->set_process_id(1);
+  series2->mutable_metadata()->set_thread_id(10);
+  series2->add_deltas(1000000000ULL);
+  series2->add_durations(600000000ULL | kDurationPhaseBeginBit |
+                         kDurationPhaseEndBit);
+  series2->add_name_refs(1);
+  series2->add_event_metadata();
+  std::string xchn_payload(tensorflow::profiler::kXChunkMagic);
+  ASSERT_TRUE(AppendCompressedXChunkFrame(frame1, xchn_payload).ok());
+  ASSERT_TRUE(AppendCompressedXChunkFrame(frame2, xchn_payload).ok());
+
+  // On both the cached-track path, which commits every step, and the packed
+  // streaming path.
+  for (const size_t max_uncompacted : {size_t{200'000}, size_t{0}}) {
+    SCOPED_TRACE(max_uncompacted);
+    IncrementalCacheCleanup cleanup_guard;
+    ColorPalette palette = ColorPalette::Default();
+    Timeline timeline(palette);
+    if (max_uncompacted > 0) {
+      timeline.set_max_uncompacted_overview_entries_for_test(max_uncompacted);
+    }
+    DataProvider data_provider;
+    BeginIncrementalTraceEvents(std::nullopt, data_provider, timeline);
+    AppendCompressedTraceEventsIncremental(
+        reinterpret_cast<uintptr_t>(xchn_payload.data()), xchn_payload.size());
+    while (StepIncrementalTraceEvents(1, data_provider, timeline)) {
+      if (timeline.timeline_data().total_events() > 0) {
+        EXPECT_NE(timeline.fetched_data_time_range(), TimeRange::Zero());
+      }
+    }
+    FinishIncrementalTraceEvents(data_provider, timeline);
+    EXPECT_EQ(timeline.timeline_data().total_events(), 0u);
+    EXPECT_EQ(timeline.fetched_data_time_range(), TimeRange::Zero());
+    EXPECT_EQ(timeline.data_time_range(), TimeRange::Zero());
+    EXPECT_EQ(timeline.visible_range(), TimeRange::Zero());
+  }
+}
+
+TEST(TracePbEventParserIncrementalTest,
+     CachedRefetchCancelDoesNotChangeBinning) {
+  // Streams `wide_parent` [0, 50] ms with 1.5 us leaves every 2 us across
+  // [0, 60] ms, some crossing the end of `wide_parent`, optionally with a lone
+  // cancellation of `region` [10, 55] ms (as kept by the server when it
+  // deduplicates the pieces of a cancelled span), then refetches a wide window
+  // that bins the leaves. Returns the refetched entries in [9.5, 10.5] ms,
+  // around the start of `region`, which the leaf before it overlaps, and in
+  // [49.5, 57] ms, around the ends of `wide_parent` and `region`: the cached
+  // blocks split every 4,096 events (8.192 ms of leaves), which the extra
+  // cancellation shifts by one event, so the bins next to block boundaries
+  // (e.g. at 49.15 and 57.34 ms) can differ.
+  auto refetch = [](bool with_cancel) {
+    IncrementalCacheCleanup cleanup_guard;
+    ColorPalette palette = ColorPalette::Default();
+    Timeline timeline(palette);
+    DataProvider data_provider;
+
+    xprof::TraceDataResponse frame;
+    frame.add_interned_strings("");
+    frame.add_interned_strings("wide_parent");
+    frame.add_interned_strings("leaf");
+    frame.add_interned_strings("region");
+    frame.set_full_timespan_start_ps(0ULL);
+    frame.set_full_timespan_end_ps(1000000000000ULL);  // 1000 ms
+    auto* proc = frame.mutable_metadata()->add_processes();
+    proc->set_id(1);
+    proc->set_name("host:0 /device:TPU:0");
+    auto* th = proc->add_threads();
+    th->set_id(10);
+    th->set_name("XLA Ops");
+    auto* series = frame.add_complete_events();
+    series->mutable_metadata()->set_process_id(1);
+    series->mutable_metadata()->set_thread_id(10);
+    series->add_deltas(0ULL);
+    series->add_durations(50000000000ULL);
+    series->add_name_refs(1);
+    series->add_event_metadata();
+    uint64_t prev_ts_ps = 0;
+    auto add_event = [&](uint64_t ts_ps, uint64_t dur_ps, int name_ref) {
+      series->add_deltas(ts_ps - prev_ts_ps);
+      series->add_durations(dur_ps);
+      series->add_name_refs(name_ref);
+      series->add_event_metadata();
+      prev_ts_ps = ts_ps;
+    };
+    for (uint64_t ts_ps = 1000000ULL; ts_ps < 60000000000ULL;
+         ts_ps += 2000000ULL) {
+      if (with_cancel && ts_ps == 10001000000ULL) {
+        add_event(
+            10000000000ULL,
+            45000000000ULL | kDurationPhaseBeginBit | kDurationPhaseEndBit, 3);
+      }
+      add_event(ts_ps, 1500000ULL, 2);
+    }
+
+    const absl::StatusOr<std::string> compressed =
+        CompressTraceDataResponse(frame);
+    EXPECT_TRUE(compressed.ok());
+    timeline.set_max_uncompacted_overview_entries_for_test(512);
+    BeginIncrementalTraceEvents(std::nullopt, data_provider, timeline);
+    AppendCompressedTraceEventsIncremental(
+        reinterpret_cast<uintptr_t>(compressed->data()), compressed->size());
+    while (StepIncrementalTraceEvents(65536, data_provider, timeline)) {
+    }
+    FinishIncrementalTraceEvents(data_provider, timeline);
+    EXPECT_TRUE(HasCachedTraceEventsIncremental());
+
+    BeginIncrementalTraceEvents(std::make_pair(0.0, 800.0), data_provider,
+                                timeline);
+    while (StepIncrementalTraceEvents(65536, data_provider, timeline)) {
+    }
+    FinishIncrementalTraceEvents(data_provider, timeline);
+    std::vector<std::pair<std::string, Microseconds>> entries;
+    const auto& data = timeline.timeline_data();
+    for (size_t i = 0; i < data.total_events(); ++i) {
+      if ((data.entry_start_times[i] >= 9500.0 &&
+           data.entry_start_times[i] < 10500.0) ||
+          (data.entry_start_times[i] >= 49500.0 &&
+           data.entry_start_times[i] < 57000.0)) {
+        entries.emplace_back(data.GetEntryName(i), data.entry_start_times[i]);
+      }
+    }
+    return entries;
+  };
+
+  const std::vector<std::pair<std::string, Microseconds>> without_cancel =
+      refetch(/*with_cancel=*/false);
+  const std::vector<std::pair<std::string, Microseconds>> with_cancel =
+      refetch(/*with_cancel=*/true);
+  ASSERT_GT(without_cancel.size(), 10u);
+  EXPECT_LT(without_cancel.size(), 1000u);
+  // The cancelled span is not drawn, and does not bound the binned leaves: the
+  // leaf overlapping its start and the leaves crossing the end of
+  // `wide_parent` at 50 ms are binned the same.
+  EXPECT_EQ(with_cancel, without_cancel);
+}
+
 TEST(TracePbEventParserIncrementalTest,
      CachedRefetchSkipsOutOfRangeSplitBlocks) {
   IncrementalCacheCleanup cleanup_guard;
@@ -1440,6 +1802,112 @@ TEST(
     EXPECT_DOUBLE_EQ(data.EntryTotalUs(0), 450000.0);
     EXPECT_EQ(data.GetEntryName(1), "op_f0");
   }
+}
+
+TEST(TracePbEventParserIncrementalTest,
+     SpilledZoomRefetchReadsFrameWithCancelOfSpanInRange) {
+  constexpr uint64_t kDurationPhaseBeginBit = 1ULL << 61;
+  constexpr uint64_t kDurationPhaseEndBit = 1ULL << 62;
+
+  // Frame 0: [1000, 1050] ms - while.2682 opens (B, dur=50 ms) + op_f0.
+  xprof::TraceDataResponse f0;
+  f0.add_interned_strings("");
+  f0.add_interned_strings("while.2682");
+  f0.add_interned_strings("op_f0");
+  auto* proc = f0.mutable_metadata()->add_processes();
+  proc->set_id(1);
+  proc->set_name("host:0 /device:TPU:0");
+  auto* th = proc->add_threads();
+  th->set_id(10);
+  th->set_name("XLA Ops");
+  auto* s0 = f0.add_complete_events();
+  s0->mutable_metadata()->set_process_id(1);
+  s0->mutable_metadata()->set_thread_id(10);
+  s0->add_deltas(1000000000000ULL);
+  s0->add_durations(50000000000ULL | kDurationPhaseBeginBit);
+  s0->add_name_refs(1);
+  s0->add_event_metadata();
+  s0->add_deltas(10000000000ULL);
+  s0->add_durations(10000000000ULL);
+  s0->add_name_refs(2);
+  s0->add_event_metadata();
+
+  // Frame 1: while.2682 is cancelled (its span [1000, 1400] ms covers the
+  // refetched window), and op_f1 [1400, 1410] ms is outside the window.
+  xprof::TraceDataResponse f1;
+  f1.add_interned_strings("op_f1");
+  auto* s1 = f1.add_complete_events();
+  s1->mutable_metadata()->set_process_id(1);
+  s1->mutable_metadata()->set_thread_id(10);
+  s1->add_deltas(1000000000000ULL);
+  s1->add_durations(400000000000ULL | kDurationPhaseBeginBit |
+                    kDurationPhaseEndBit);
+  s1->add_name_refs(1);
+  s1->add_event_metadata();
+  s1->add_deltas(400000000000ULL);
+  s1->add_durations(10000000000ULL);
+  s1->add_name_refs(3);
+  s1->add_event_metadata();
+
+  // Frame 2: [2000, 2010] ms - unrelated later frame.
+  xprof::TraceDataResponse f2;
+  f2.add_interned_strings("op_f2");
+  auto* s2 = f2.add_complete_events();
+  s2->mutable_metadata()->set_process_id(1);
+  s2->mutable_metadata()->set_thread_id(10);
+  s2->add_deltas(2000000000000ULL);
+  s2->add_durations(10000000000ULL);
+  s2->add_name_refs(4);
+  s2->add_event_metadata();
+
+  const absl::StatusOr<std::string> c0 = CompressTraceDataResponse(f0);
+  ASSERT_TRUE(c0.ok()) << c0.status();
+  const absl::StatusOr<std::string> c1 = CompressTraceDataResponse(f1);
+  ASSERT_TRUE(c1.ok()) << c1.status();
+  const absl::StatusOr<std::string> c2 = CompressTraceDataResponse(f2);
+  ASSERT_TRUE(c2.ok()) << c2.status();
+
+  ColorPalette palette = ColorPalette::Default();
+  IncrementalCacheCleanup cleanup_guard;
+  // Spill the cached block store, so the refetch replays the compressed
+  // frames, skipping those out of the window per their summaries.
+  struct ScopedSpill {
+    ScopedSpill() { SetMaxCachedPackedBytesForTest(1); }
+    ~ScopedSpill() { SetMaxCachedPackedBytesForTest(512ULL * 1024 * 1024); }
+  } scoped_spill;
+  DataProvider data_provider;
+  Timeline timeline(palette);
+  timeline.set_max_uncompacted_overview_entries_for_test(2);
+
+  BeginIncrementalTraceEvents(std::nullopt, data_provider, timeline);
+  AppendCompressedTraceEventsIncremental(
+      reinterpret_cast<uintptr_t>(c0->data()), c0->size());
+  AppendCompressedTraceEventsIncremental(
+      reinterpret_cast<uintptr_t>(c1->data()), c1->size());
+  AppendCompressedTraceEventsIncremental(
+      reinterpret_cast<uintptr_t>(c2->data()), c2->size());
+  while (StepIncrementalTraceEvents(5000, data_provider, timeline)) {
+  }
+  EXPECT_FALSE(FinishIncrementalTraceEvents(data_provider, timeline));
+  ASSERT_FALSE(HasCachedTraceEventsIncremental());
+
+  BeginIncrementalTraceEvents(std::make_pair(1005.0, 1045.0), data_provider,
+                              timeline);
+  EXPECT_TRUE(ShouldEnqueueCompressedFrameIncremental());  // Frame 0
+  AppendCompressedTraceEventsIncremental(
+      reinterpret_cast<uintptr_t>(c0->data()), c0->size());
+  // Frame 1 is read: the cancel bounds it, although its other event is out of
+  // the window.
+  EXPECT_TRUE(ShouldEnqueueCompressedFrameIncremental());
+  AppendCompressedTraceEventsIncremental(
+      reinterpret_cast<uintptr_t>(c1->data()), c1->size());
+  EXPECT_FALSE(ShouldEnqueueCompressedFrameIncremental());  // Frame 2
+  while (StepIncrementalTraceEvents(5000, data_provider, timeline)) {
+  }
+  EXPECT_FALSE(FinishIncrementalTraceEvents(data_provider, timeline));
+
+  EXPECT_THAT(GetEntryNames(timeline.timeline_data()),
+              ::testing::ElementsAre("op_f0"));
 }
 
 #ifdef __EMSCRIPTEN__

@@ -4671,9 +4671,10 @@ TEST_F(DataProviderPackedTest,
     xprof::TraceDataResponse resp;
     AddInternedStrings(resp, {"", "mod_a", "op_in", "op_out", "UnclosedAsync"});
     AddProtoProcess(resp, 1, "TPU:0", {{1, kXlaModules}, {2, kXlaOps}});
+    // A closing piece, since a span that never closes is dropped.
     AddProtoCompleteSeries(
         resp, 1, 1, 1, {10'000'000LL},
-        {duration_phase::kDurationPhaseBeginBit | 5'000'000ULL});
+        {duration_phase::kDurationPhaseEndBit | 5'000'000ULL});
     xprof::TraceEventSeries* xla_ops = AddProtoCompleteSeries(
         resp, 1, 2, 2, {12'000'000LL, 18'000'000LL},
         {2'000'000ULL, duration_phase::kDurationPhaseEndBit | 4'000'000ULL});

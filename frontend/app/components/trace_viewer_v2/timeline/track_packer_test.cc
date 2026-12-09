@@ -509,6 +509,29 @@ TEST(TrackPackerTest, SplitSpanDurationPhaseBitsStitchedEndToEnd) {
   EXPECT_THAT(h_wire.bounds.max, DoubleEq(500.0));
 }
 
+TEST(TrackPackerTest, CancelledSplitSpanRemovedEndToEnd) {
+  const std::vector<std::string> pool = {"", "cancelled", "child_op",
+                                         "after_op"};
+  xprof::TraceEventSeries seg0 = MakeSeries(
+      1, 3,
+      {{100000000ULL, 50000000ULL | duration_phase::kDurationPhaseBeginBit, 1},
+       {10000000ULL, 20000000ULL, 2}});
+  xprof::TraceEventSeries seg1 = MakeSeries(
+      1, 3,
+      {{100000000ULL, 300000000ULL | duration_phase::kDurationPhaseCancel, 1},
+       {350000000ULL, 50000000ULL, 3}});
+  TrackPackerTestHarness h_wire(pool);
+  {
+    SCOPED_TRACE("cancelled split span parity");
+    RunWireProtoParity(pool, 1, 3, "T3", {&seg0, &seg1}, h_wire, pool.size());
+  }
+  // The cancelled span is removed and the child it enclosed moves up.
+  ASSERT_EQ(h_wire.data.total_events(), 2u);
+  EXPECT_EQ(h_wire.max_level, 0);
+  EXPECT_EQ(h_wire.data.EntryStartPs(0), 110000000ULL);
+  EXPECT_EQ(h_wire.data.EntryStartPs(1), 450000000ULL);
+}
+
 TEST(TrackPackerTest, WireMetadataCacheTruncatedCursorAndFallbackEdges) {
   const std::vector<std::string> pool = {"", "op", "mod", "tpu_launch"};
 

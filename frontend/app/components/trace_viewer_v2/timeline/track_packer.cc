@@ -35,6 +35,9 @@ struct RawEventMetadataFields {
 StreamedEventPhase DecodeDurationPhase(uint64_t raw_dur_ps,
                                        uint64_t& dur_ps_out) {
   dur_ps_out = duration_phase::StripPhaseBits(raw_dur_ps);
+  if (ABSL_PREDICT_FALSE(duration_phase::IsCancel(raw_dur_ps))) {
+    return StreamedEventPhase::kDurationCancel;
+  }
   if (ABSL_PREDICT_FALSE(
           (raw_dur_ps & duration_phase::kDurationPhaseBeginBit) != 0)) {
     return StreamedEventPhase::kDurationBegin;

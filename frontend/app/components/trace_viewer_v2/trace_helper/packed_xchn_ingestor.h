@@ -127,18 +127,12 @@ class PackedXchnIngestor {
 
  private:
   using PackedAsyncEventKey = std::tuple<ProcessId, uint32_t, uint64_t>;
-  using SplitSpanKey = std::tuple<ProcessId, ThreadId, uint32_t, uint64_t>;
   using ProcessSortKey =
       std::tuple<uint32_t, bool, absl::string_view, ProcessId>;
 
   struct OpenAsyncState {
     TrackEvent ev;
     size_t begin_frame_idx = 0;
-  };
-
-  struct OpenSplitSpan {
-    size_t last_frame_idx = 0;
-    uint64_t end_ps = 0;
   };
 
   struct LastCounterSample {
@@ -162,11 +156,11 @@ class PackedXchnIngestor {
   uint32_t RemapStringRef(uint32_t raw_ref) const;
   void EnsureFrameSummarySlot(size_t frame_idx);
   void RecordFrameBounds(size_t frame_idx, uint64_t start_ps, uint64_t end_ps);
-  void RecordSplitSpanBounds(ProcessId pid, ThreadId tid, uint32_t name_id,
-                             uint64_t start_ps, uint64_t dur_ps,
-                             StreamedEventPhase phase,
-                             uint64_t& frame_min_start, uint64_t& frame_max_end,
-                             bool& frame_has_non_split);
+  static void RecordSplitSpanBounds(uint64_t start_ps, uint64_t dur_ps,
+                                    StreamedEventPhase phase,
+                                    uint64_t& frame_min_start,
+                                    uint64_t& frame_max_end,
+                                    bool& frame_has_non_split);
 
   StagedPackedTrack* GetOrCreateCompleteTrack(ProcessId pid, ThreadId tid);
   StagedPackedTrack* GetOrCreateAsyncTrack(ProcessId pid, uint32_t name_id,
@@ -258,7 +252,6 @@ class PackedXchnIngestor {
   uint64_t min_observed_start_ps_ = std::numeric_limits<uint64_t>::max();
   size_t total_staged_events_ = 0;
   absl::flat_hash_map<PackedAsyncEventKey, OpenAsyncState> open_async_events_;
-  absl::flat_hash_map<SplitSpanKey, OpenSplitSpan> open_split_spans_;
   absl::flat_hash_map<std::pair<ProcessId, std::string>, LastCounterSample>
       last_counter_sample_;
 };

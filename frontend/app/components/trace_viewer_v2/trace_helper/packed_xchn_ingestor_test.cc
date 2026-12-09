@@ -36,6 +36,7 @@ namespace {
 using ::testing::DoubleEq;
 using ::testing::ElementsAre;
 using ::testing::Pair;
+using ::testing::SizeIs;
 
 constexpr uint64_t kBeginBit = 1ULL << 61;
 constexpr uint64_t kEndBit = 1ULL << 62;
@@ -1461,6 +1462,141 @@ TEST(PackedXchnIngestorTest, OversizedFramesFallbackPhasesAndCorruptSlices) {
   }
 }
 
+TEST(PackedXchnIngestorTest, CancelRemovesOpenSpanOnWireAndFallbackPaths) {
+  // Frame 0: `cancelled` opens at 1000 us and encloses `child` [1100, 1200] us.
+  // Frame 1: `cancelled` is cancelled, then `after` runs [2000, 2100] us.
+  xprof::TraceDataResponse hdr;
+  hdr.add_interned_strings("");
+  hdr.add_interned_strings("cancelled");
+  hdr.add_interned_strings("child");
+  hdr.add_interned_strings("after");
+  xprof::Process* proc = hdr.mutable_metadata()->add_processes();
+  proc->set_id(1);
+  proc->set_name("TPU:0");
+  xprof::Thread* thread = proc->add_threads();
+  thread->set_id(10);
+  thread->set_name("XLA Ops");
+  xprof::TraceEventSeries s0;
+  s0.mutable_metadata()->set_process_id(1);
+  s0.mutable_metadata()->set_thread_id(10);
+  s0.add_deltas(1'000'000'000ULL);
+  s0.add_durations(500'000'000ULL | kBeginBit);
+  s0.add_name_refs(1);
+  s0.add_deltas(100'000'000ULL);
+  s0.add_durations(100'000'000ULL);
+  s0.add_name_refs(2);
+  xprof::TraceEventSeries s1;
+  s1.mutable_metadata()->set_process_id(1);
+  s1.mutable_metadata()->set_thread_id(10);
+  s1.add_deltas(1'000'000'000ULL);
+  s1.add_durations(600'000'000ULL | kBeginBit | kEndBit);
+  s1.add_name_refs(1);
+  s1.add_deltas(1'000'000'000ULL);
+  s1.add_durations(100'000'000ULL);
+  s1.add_name_refs(3);
+
+  std::string wire_payload(tensorflow::profiler::kXChunkMagic);
+  // Trailing bytes the wire reader rejects force the proto fallback.
+  const std::string force_fb("\x98\x06\x01", 3);
+  std::string fb_payload(tensorflow::profiler::kXChunkMagic);
+  for (const xprof::TraceEventSeries* series : {&s0, &s1}) {
+    xprof::TraceDataResponse wire_frame = hdr;
+    *wire_frame.add_complete_events() = *series;
+    ASSERT_TRUE(AppendCompressedXChunkFrame(wire_frame, wire_payload).ok());
+
+    std::string fb_raw;
+    ASSERT_TRUE(hdr.SerializeToString(&fb_raw));
+    AppendLengthDelimitedField(fb_raw, 1,
+                               series->SerializeAsString() + force_fb);
+    ASSERT_OK_AND_ASSIGN(
+        const std::string fb_zstd,
+        tensorflow::profiler::ZstdCompression::Compress(fb_raw));
+    AppendRawFramedBlob(fb_zstd, fb_payload);
+  }
+
+  for (const std::string& payload : {wire_payload, fb_payload}) {
+    ColorPalette palette = ColorPalette::Default();
+    Timeline timeline(palette);
+    DataProvider dp;
+    const PackedXchnIngestor::FinishResult res =
+        RunPackedXchnDirect(payload, dp, timeline, /*step_budget=*/128,
+                            /*record_summaries=*/true);
+    const FlameChartTimelineData& data = timeline.timeline_data();
+    ASSERT_EQ(data.total_events(), 2u);
+    EXPECT_EQ(data.GetEntryName(0), "child");
+    EXPECT_EQ(data.GetEntryName(1), "after");
+    EXPECT_EQ(data.GetEntryLevelSafe(0), 0);
+    EXPECT_EQ(data.GetEntryLevelSafe(1), 0);
+    // The track shrinks back to one level, though Frame 0 was published with
+    // two.
+    EXPECT_EQ(timeline.observed_track_levels().GetForThreadTrack(
+                  "TPU:0", "XLA Ops", /*pid=*/1, /*tid=*/10),
+              1);
+    // The cancel bounds its frame, unlike the begin piece it removes.
+    ASSERT_THAT(res.frame_summaries, SizeIs(2));
+    EXPECT_EQ(res.frame_summaries[0].min_start_ps, 1'100'000'000ULL);
+    EXPECT_EQ(res.frame_summaries[0].max_end_ps, 1'200'000'000ULL);
+    EXPECT_EQ(res.frame_summaries[1].min_start_ps, 1'000'000'000ULL);
+    EXPECT_EQ(res.frame_summaries[1].max_end_ps, 2'100'000'000ULL);
+  }
+}
+
+TEST(PackedXchnIngestorTest, RemovingEverySpanShownResetsTimeRanges) {
+  // Frame 0 holds only the begin piece of `cancelled`, which Frame 1 cancels.
+  xprof::TraceDataResponse f0;
+  f0.add_interned_strings("");
+  f0.add_interned_strings("cancelled");
+  xprof::Process* proc = f0.mutable_metadata()->add_processes();
+  proc->set_id(1);
+  proc->set_name("TPU:0");
+  xprof::Thread* thread = proc->add_threads();
+  thread->set_id(10);
+  thread->set_name("XLA Ops");
+  xprof::TraceEventSeries* s0 = f0.add_complete_events();
+  s0->mutable_metadata()->set_process_id(1);
+  s0->mutable_metadata()->set_thread_id(10);
+  s0->add_deltas(1'000'000'000ULL);
+  s0->add_durations(500'000'000ULL | kBeginBit);
+  s0->add_name_refs(1);
+  xprof::TraceDataResponse f1;
+  f1.add_interned_strings("");
+  f1.add_interned_strings("cancelled");
+  xprof::TraceEventSeries* s1 = f1.add_complete_events();
+  s1->mutable_metadata()->set_process_id(1);
+  s1->mutable_metadata()->set_thread_id(10);
+  s1->add_deltas(1'000'000'000ULL);
+  s1->add_durations(600'000'000ULL | kBeginBit | kEndBit);
+  s1->add_name_refs(1);
+  std::string payload(tensorflow::profiler::kXChunkMagic);
+  ASSERT_TRUE(AppendCompressedXChunkFrame(f0, payload).ok());
+  ASSERT_TRUE(AppendCompressedXChunkFrame(f1, payload).ok());
+
+  ColorPalette palette = ColorPalette::Default();
+  Timeline timeline(palette);
+  DataProvider dp;
+  dp.BeginIncrementalLoad(timeline);
+  PackedXchnIngestor ingestor;
+  ingestor.Begin(/*is_initial_load=*/true, /*recording_frame_summaries=*/false,
+                 std::nullopt, std::nullopt, false);
+  size_t next_idx = 0;
+  ingestor.AppendPayload(payload, next_idx);
+  const auto clock_fn = []() { return absl::UnixEpoch(); };
+  const auto on_details = [](const xprof::TraceDataResponse&) {};
+  // Frame 0 is published on its own, with the range of the begin piece.
+  EXPECT_TRUE(ingestor.Step(
+      /*max_events_per_step=*/10'000, absl::Milliseconds(100),
+      /*enforce_time_budget=*/false, clock_fn, on_details, dp, timeline));
+  ASSERT_EQ(ingestor.frames_flushed(), 1u);
+  ASSERT_NE(timeline.fetched_data_time_range(), TimeRange::Zero());
+
+  ingestor.Finish(clock_fn, on_details, dp, timeline);
+  dp.FinishIncrementalLoad();
+  EXPECT_EQ(timeline.timeline_data().total_events(), 0u);
+  EXPECT_EQ(timeline.fetched_data_time_range(), TimeRange::Zero());
+  EXPECT_EQ(timeline.data_time_range(), TimeRange::Zero());
+  EXPECT_EQ(timeline.visible_range(), TimeRange::Zero());
+}
+
 TEST(PackedXchnIngestorTest, WireEventUnpackDirectCoverage) {
   const std::vector<std::string> pool = {"",       "op_a",    "Tpu Launch",
                                          "hlo_op", "hlo_mod", "unit"};
@@ -1994,8 +2130,7 @@ TEST(PackedXchnIngestorTest,
   s2->add_name_refs(1);
 
   // Frame 3: closing split E [1000, 2000] us + orphan closing split E [1100,
-  // 1300] us (no prior Begin in `open_split_spans_`) + matching async End at
-  // 1800 us.
+  // 1300] us (no prior Begin) + matching async End at 1800 us.
   xprof::TraceDataResponse f3;
   f3.add_interned_strings("");
   f3.add_interned_strings("split_closed");
@@ -2058,12 +2193,12 @@ TEST(PackedXchnIngestorTest,
   EXPECT_EQ(res.frame_summaries[1].min_start_ps, 1'000'000'000ULL);
   EXPECT_EQ(res.frame_summaries[1].max_end_ps, 1'800'000'000ULL);
 
-  // Frame 2: not always_process; closed intermediate split B did NOT widen min
-  // to 1000 us, while unclosed split B (last seen in Frame 2) widened Frame 2
-  // at Finish() to [1050, 1450] us.
+  // Frame 2: not always_process; neither the closed intermediate split B nor
+  // the unclosed split B (dropped at Finish()) widened it, so it is bounded by
+  // its complete event alone, [1400, 1450] us.
   EXPECT_FALSE(res.frame_summaries[2].always_process);
   EXPECT_TRUE(res.frame_summaries[2].has_non_split_bounds);
-  EXPECT_EQ(res.frame_summaries[2].min_start_ps, 1'050'000'000ULL);
+  EXPECT_EQ(res.frame_summaries[2].min_start_ps, 1'400'000'000ULL);
   EXPECT_EQ(res.frame_summaries[2].max_end_ps, 1'450'000'000ULL);
 
   // Frame 3: not always_process; closing split E widened bounds to [1000, 2000]

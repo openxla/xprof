@@ -563,6 +563,11 @@ void AppendSeriesModuleIntervals(
   for (int i = 0; i < xla_deltas_count; ++i) {
     cur_ts_ps =
         ApplySignedDeltaPs(cur_ts_ps, static_cast<int64_t>(series.deltas(i)));
+    // A cancel only removes an earlier piece of a span: it covers nothing.
+    if (i < series.durations_size() &&
+        duration_phase::IsCancel(series.durations(i))) {
+      continue;
+    }
     const uint32_t name_ref =
         i < series.name_refs_size() ? series.name_refs(i) : meta.name_ref();
     const uint64_t dur_ps =
@@ -589,6 +594,8 @@ void AppendSeriesModuleIntervals(
   uint32_t name_ref = 0;
   while (cursor.ReadNext(delta_ps, raw_dur_ps, name_ref)) {
     cur_ts_ps = ApplySignedDeltaPs(cur_ts_ps, static_cast<int64_t>(delta_ps));
+    // A cancel only removes an earlier piece of a span: it covers nothing.
+    if (duration_phase::IsCancel(raw_dur_ps)) continue;
     const uint64_t dur_ps = duration_phase::StripPhaseBits(raw_dur_ps);
     const Microseconds start = cur_ts_ps / 1000000.0;
     const Microseconds dur = dur_ps / 1000000.0;

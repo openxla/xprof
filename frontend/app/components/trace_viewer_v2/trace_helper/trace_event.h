@@ -50,6 +50,9 @@ enum class Phase : char {
   kMetadata = 'M',
   kDurationBegin = 'B',
   kDurationEnd = 'E',
+  // XProf-specific: cancels a streamed `kDurationBegin` span (same track, start
+  // and name) that will never close, so it is removed.
+  kDurationCancel = 'Z',
   kAsyncBegin = 'b',
   kAsyncEnd = 'e',
   kFlowStart = 's',

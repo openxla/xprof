@@ -1,8 +1,10 @@
 #include "frontend/app/components/trace_viewer_v2/trace_helper/trace_event_parser_core.h"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <string>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -1252,6 +1254,64 @@ TEST(TraceEventParserCoreTest,
 }
 
 TEST(TraceEventParserCoreTest,
+     ProcessOverviewSampledSeriesSliceCancelDoesNotSplitBursts) {
+  // A parent [1000, 3000] us with 40 dense 0.5 us leaves every 0.6 us, with or
+  // without a cancellation of another span between leaves 10 and 11, starting
+  // in leaf 10. Returns the events other than the cancellation, as (name, ts,
+  // dur).
+  auto overview = [](bool with_cancel) {
+    const std::vector<std::string> interned = {"", "parent_step", "leaf",
+                                               "region"};
+    xprof::TraceEventSeries series;
+    series.mutable_metadata()->set_process_id(2);
+    series.mutable_metadata()->set_thread_id(20);
+    series.add_deltas(1000000000ULL);
+    series.add_durations(2000000000ULL);
+    series.add_name_refs(1);
+    series.add_event_metadata();
+    for (int i = 0; i < 40; ++i) {
+      if (with_cancel && i == 11) {
+        // 0.3 us after leaf 10 starts, before it ends: leaf 10 still doesn't
+        // enclose the next event laid out.
+        series.add_deltas(300000ULL);
+        series.add_durations(100000000ULL | (1ULL << 61) | (1ULL << 62));
+        series.add_name_refs(3);
+        series.add_event_metadata();
+        series.add_deltas(300000ULL);
+      } else {
+        series.add_deltas(i == 0 ? 0ULL : 600000ULL);
+      }
+      series.add_durations(500000ULL);
+      series.add_name_refs(2);
+      series.add_event_metadata();
+    }
+    ParsedTraceEvents result;
+    uint64_t ts_ps = 0;
+    bool did_coalesce = false;
+    EXPECT_EQ(
+        ProcessOverviewSampledSeriesSlice(
+            series, interned, 0, static_cast<size_t>(series.deltas_size()),
+            ts_ps, result, did_coalesce),
+        static_cast<size_t>(series.deltas_size()));
+    EXPECT_TRUE(did_coalesce);
+    std::vector<std::tuple<std::string, double, double>> events;
+    int cancels = 0;
+    for (const TraceEvent& ev : result.flame_events) {
+      if (ev.ph == Phase::kDurationCancel) {
+        ++cancels;
+        EXPECT_EQ(ev.name, "region");
+        continue;
+      }
+      events.emplace_back(std::string(ev.name), ev.ts, ev.dur);
+    }
+    EXPECT_EQ(cancels, with_cancel ? 1 : 0);
+    std::sort(events.begin(), events.end());
+    return events;
+  };
+  EXPECT_EQ(overview(/*with_cancel=*/true), overview(/*with_cancel=*/false));
+}
+
+TEST(TraceEventParserCoreTest,
      SeriesSliceApisSetFlowIdWithoutDuplicatingFlowEvents) {
   // A flow ID with the high bit set must round-trip without sign issues.
   constexpr uint32_t kFlowId = 0x80000001u;
@@ -1839,6 +1899,78 @@ TEST(TraceEventParserCoreTest, AddHloArgsFromRefsValidatesIndicesAndStrings) {
   AddHloArgsFromRefs(/*hlo_op_ref=*/99U, /*hlo_module_ref=*/100U, interned,
                      oob_ev);
   EXPECT_TRUE(oob_ev.args.empty());
+}
+
+TEST(TraceEventParserCoreTest,
+     ProcessCompleteEventSeriesSliceDecodesOpenSpanCancellation) {
+  constexpr uint64_t kDurationPhaseBeginBit = 1ULL << 61;
+  constexpr uint64_t kDurationPhaseEndBit = 1ULL << 62;
+
+  const std::vector<std::string> interned = {"", "region", "body_op"};
+  xprof::TraceEventSeries series;
+  series.mutable_metadata()->set_process_id(1);
+  series.mutable_metadata()->set_thread_id(10);
+  // Event 0: open-span begin at 1000 us, partial duration 500 us.
+  series.add_deltas(1000000000ULL);
+  series.add_durations(500000000ULL | kDurationPhaseBeginBit);
+  series.add_name_refs(1);
+  series.add_event_metadata();
+  // Event 1: cancellation (both phase bits) of the span opened at 1000 us,
+  // which never closed.
+  series.add_deltas(0ULL);
+  series.add_durations(900000000ULL | kDurationPhaseBeginBit |
+                       kDurationPhaseEndBit);
+  series.add_name_refs(1);
+  series.add_event_metadata();
+  // Event 2: complete event at 1100 us, duration 200 us.
+  series.add_deltas(100000000ULL);
+  series.add_durations(200000000ULL);
+  series.add_name_refs(2);
+  series.add_event_metadata();
+
+  ParsedTraceEvents sliced;
+  uint64_t current_ts_ps = 0;
+  ASSERT_EQ(ProcessCompleteEventSeriesSlice(series, interned, 0, 3,
+                                            current_ts_ps, sliced),
+            3u);
+  ASSERT_EQ(sliced.flame_events.size(), 3u);
+  EXPECT_EQ(sliced.flame_events[0].ph, Phase::kDurationBegin);
+  EXPECT_EQ(sliced.flame_events[1].ph, Phase::kDurationCancel);
+  EXPECT_EQ(sliced.flame_events[1].name, "region");
+  EXPECT_DOUBLE_EQ(sliced.flame_events[1].ts, 1000.0);
+  EXPECT_DOUBLE_EQ(sliced.flame_events[1].dur, 900.0);
+  EXPECT_EQ(sliced.flame_events[2].ph, Phase::kComplete);
+}
+
+TEST(TraceEventParserCoreTest,
+     ProcessOverviewSampledSeriesSliceDecodesOpenSpanCancellation) {
+  const std::vector<std::string> interned = {"", "split_op"};
+  xprof::TraceEventSeries series;
+  series.mutable_metadata()->set_process_id(1);
+  series.mutable_metadata()->set_thread_id(2);
+  series.mutable_metadata()->set_name_ref(1);
+  series.add_deltas(1000000ULL);
+  series.add_durations(200000ULL);
+  series.add_deltas(1000000ULL);
+  series.add_durations(500000ULL | (1ULL << 61));
+  series.add_deltas(0ULL);
+  series.add_durations(800000ULL | (1ULL << 61) | (1ULL << 62));
+  series.add_deltas(1000000ULL);
+  series.add_durations(200000ULL);
+
+  ParsedTraceEvents overview;
+  uint64_t ts_ps = 0;
+  bool did_coalesce = false;
+  ASSERT_EQ(ProcessOverviewSampledSeriesSlice(series, interned, 0, 4, ts_ps,
+                                              overview, did_coalesce),
+            4u);
+  EXPECT_FALSE(did_coalesce);
+  ASSERT_EQ(overview.flame_events.size(), 4u);
+  EXPECT_EQ(overview.flame_events[1].ph, Phase::kDurationBegin);
+  EXPECT_EQ(overview.flame_events[2].ph, Phase::kDurationCancel);
+  EXPECT_DOUBLE_EQ(overview.flame_events[2].ts, 2.0);
+  EXPECT_DOUBLE_EQ(overview.flame_events[2].dur, 0.8);
+  EXPECT_EQ(overview.flame_events[3].ph, Phase::kComplete);
 }
 }  // namespace
 }  // namespace traceviewer

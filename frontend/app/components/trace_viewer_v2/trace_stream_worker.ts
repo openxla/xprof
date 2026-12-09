@@ -26,7 +26,7 @@ export type TraceStreamWorkerFactory = (
  * `.meta.json`/`.xchn` storage layout changes should invalidate previously
  * cached `.xchn` streams.
  */
-export const TRACE_CACHE_VERSION = 1;
+export const TRACE_CACHE_VERSION = 2;
 
 /**
  * Request message sent from the main thread to the dedicated trace-streaming
@@ -97,10 +97,7 @@ function isClientCacheBypassRequested(params: URLSearchParams): boolean {
  * `nocache=true`).
  */
 function isBackendCacheRefreshRequested(params: URLSearchParams): boolean {
-  const useSavedResult = params
-    .get('use_saved_result')
-    ?.trim()
-    .toLowerCase();
+  const useSavedResult = params.get('use_saved_result')?.trim().toLowerCase();
   return useSavedResult === '0' || useSavedResult === 'false';
 }
 

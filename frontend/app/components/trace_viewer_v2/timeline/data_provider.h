@@ -73,6 +73,11 @@ class DataProvider {
   // timeline update is flushed.
   void MarkFinishingIncrementalLoad();
 
+  // Forgets the track levels and time range observed by earlier flushes of an
+  // initial incremental load, so that the final commit shrinks to the layout
+  // left once spans already shown are removed.
+  void ResetObservedLayoutForRemovedSpans(Timeline& timeline);
+
   // Returns true if any track was compacted during the current or most recent
   // incremental load. `BeginIncrementalLoad()`, `ProcessTraceEvents()`, and
   // `Reset()` clear this flag.

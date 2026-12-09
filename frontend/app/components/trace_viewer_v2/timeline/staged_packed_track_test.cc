@@ -55,6 +55,11 @@ void PushEnd(StagedPackedTrack& t, uint64_t ts, uint64_t dur, uint32_t name = 1,
              uint64_t origin = 0, RowPagePool* pool = nullptr) {
   PushEv(t, StreamedEventPhase::kDurationEnd, ts, dur, name, origin, pool);
 }
+void PushCancel(StagedPackedTrack& t, uint64_t ts, uint64_t dur,
+                uint32_t name = 1, uint64_t origin = 0,
+                RowPagePool* pool = nullptr) {
+  PushEv(t, StreamedEventPhase::kDurationCancel, ts, dur, name, origin, pool);
+}
 void PushOrdered(StagedPackedTrack& t, uint64_t ts, uint64_t dur,
                  uint32_t name = 1, uint64_t origin = 0,
                  RowPagePool* pool = nullptr) {
@@ -728,7 +733,9 @@ TEST(StagedPackedTrackTest, SplitSpanOverflowPinningSelfTimeAndClamp) {
   uzero.Snapshot(unclosed, "T11", {.group = uzero.AddGroup("T11", 0)});
   EXPECT_THAT(uzero.data.GetEntrySelfTime(1), DoubleEq(0.0));
   unclosed.Seal(0ULL);
-  EXPECT_EQ(unclosed.total_events(), 5u);
+  // The span still open at Seal() is dropped.
+  EXPECT_EQ(unclosed.total_events(), 4u);
+  EXPECT_EQ(unclosed.removed_spans(), 1u);
 
   // Name mismatch, 0-delta child close, UINT64_MAX pop + std::max row clamp.
   StagedPackedTrack mm(1, 2);
@@ -738,7 +745,8 @@ TEST(StagedPackedTrackTest, SplitSpanOverflowPinningSelfTimeAndClamp) {
   PushEnd(mm, 100, 60, 2);
   PushEnd(mm, 200, 100, 2);
   mm.Seal(0ULL);
-  EXPECT_EQ(mm.total_events(), 4u);
+  // The span opened at 100 never closes, so Seal() drops it.
+  EXPECT_EQ(mm.total_events(), 3u);
 
   StagedPackedTrack max_t(1, 3);
   PushComplete(max_t, 100, 1000, 1);
@@ -755,6 +763,116 @@ TEST(StagedPackedTrackTest, SplitSpanOverflowPinningSelfTimeAndClamp) {
   ASSERT_EQ(max_h.max_level, 2);
   EXPECT_EQ(max_h.data.level_offsets[3] - max_h.data.level_offsets[2], 1u);
   EXPECT_EQ(max_h.data.EntryStartPs(max_h.data.level_offsets[2]), 250ULL);
+}
+
+TEST(StagedPackedTrackTest, CancelledAndUnclosedSplitSpansAreRemoved) {
+  // A cancel matching no open span is ignored.
+  StagedPackedTrack lone(1, 1);
+  PushCancel(lone, 100, 50, 1);
+  EXPECT_EQ(lone.total_events(), 0u);
+  lone.Seal(0ULL);
+  EXPECT_EQ(lone.total_events(), 0u);
+  EXPECT_EQ(lone.removed_spans(), 0u);
+
+  // A cancelled span is hidden right away and removed on Seal(): its parent
+  // gets its self time back, and the event it enclosed moves up.
+  StagedPackedTrack nested(1, 2);
+  PushComplete(nested, 0, 1000, 1);
+  PushBegin(nested, 100, 200, 2);
+  PushComplete(nested, 150, 100, 3);
+  PushBegin(nested, 100, 250, 2);
+  PushCancel(nested, 100, 250, 2);
+  // A piece after the cancel no longer matches the removed span.
+  PushCancel(nested, 100, 250, 2);
+  PushComplete(nested, 400, 100, 4);
+  EXPECT_EQ(nested.removed_spans(), 1u);
+  StagedTrackTestHarness snap({"", "parent", "cancelled", "child", "after"});
+  snap.Snapshot(nested, "N", {.group = snap.AddGroup("N")});
+  ASSERT_EQ(snap.data.total_events(), 4u);
+  ASSERT_EQ(snap.max_level, 2);
+  // The cancelled span still holds its slot, with no duration, and the event
+  // after it reuses its row.
+  EXPECT_EQ(snap.data.GetEntryName(1), "cancelled");
+  EXPECT_EQ(snap.data.EntryTotalPs(1), 0u);
+  EXPECT_EQ(snap.data.GetEntryName(2), "after");
+  EXPECT_EQ(snap.data.GetEntryName(3), "child");
+
+  nested.Seal(0ULL);
+  EXPECT_EQ(nested.total_events(), 3u);
+  StagedTrackTestHarness spl({"", "parent", "cancelled", "child", "after"});
+  spl.SpliceGrouped(nested, "N");
+  ASSERT_EQ(spl.data.total_events(), 3u);
+  ASSERT_EQ(spl.max_level, 1);
+  EXPECT_EQ(spl.data.GetEntryName(0), "parent");
+  EXPECT_THAT(spl.data.GetEntrySelfTime(0), DoubleEq(800e-6));
+  EXPECT_EQ(spl.data.GetEntryName(1), "child");
+  EXPECT_EQ(spl.data.GetEntryName(2), "after");
+
+  // Cancelling a span with an overflowing duration keeps later overflowing
+  // durations in the same row aligned.
+  constexpr uint64_t kOvDur = 5000000000ULL;
+  constexpr uint64_t kNextOvDur = 6000000000ULL;
+  StagedPackedTrack ov(1, 3);
+  PushBegin(ov, 1000, kOvDur, 1);
+  PushCancel(ov, 1000, kOvDur, 1);
+  PushComplete(ov, 2000, kNextOvDur, 2);
+  StagedTrackTestHarness ov_snap({"", "cancelled", "next"});
+  ov_snap.Snapshot(ov, "O", {.group = ov_snap.AddGroup("O")});
+  ASSERT_EQ(ov_snap.data.total_events(), 2u);
+  EXPECT_EQ(ov_snap.data.EntryTotalPs(0), 0u);
+  EXPECT_EQ(ov_snap.data.EntryTotalPs(1), kNextOvDur);
+  StagedTrackTestHarness ov_spl({"", "cancelled", "next"});
+  ov_spl.SpliceGrouped(ov, "O");
+  ASSERT_EQ(ov_spl.data.total_events(), 1u);
+  EXPECT_EQ(ov_spl.data.EntryStartPs(0), 2000u);
+  EXPECT_EQ(ov_spl.data.EntryTotalPs(0), kNextOvDur);
+
+  // Split spans spilled out of order are removed too, whether cancelled or
+  // still open at Seal(), while a closed one is kept.
+  StagedPackedTrack spilled(1, 4);
+  PushComplete(spilled, 500, 100, 1);
+  PushBegin(spilled, 100, 50, 2);
+  PushBegin(spilled, 200, 50, 3);
+  PushBegin(spilled, 300, 50, 4);
+  EXPECT_EQ(spilled.total_events(), 4u);
+  PushCancel(spilled, 100, 50, 2);
+  PushEnd(spilled, 300, 80, 4);
+  // Removed spans count until Seal(), which never shrinks while streaming.
+  EXPECT_EQ(spilled.total_events(), 4u);
+  spilled.Seal(0ULL);
+  EXPECT_EQ(spilled.removed_spans(), 2u);
+  StagedTrackTestHarness sp({"", "kept", "cancelled", "unclosed", "closed"});
+  sp.SpliceGrouped(spilled, "S");
+  ASSERT_EQ(sp.data.total_events(), 2u);
+  EXPECT_EQ(sp.data.GetEntryName(0), "closed");
+  EXPECT_EQ(sp.data.EntryTotalPs(0), 80u);
+  EXPECT_EQ(sp.data.GetEntryName(1), "kept");
+
+  // A begin piece spilled after a closed event with the same start and name is
+  // tracked on its own: cancelling it leaves the closed event untouched.
+  StagedPackedTrack same_key(1, 6);
+  PushComplete(same_key, 1000, 50, 1);
+  PushComplete(same_key, 100, 30, 2);
+  PushBegin(same_key, 100, 40, 2);
+  PushCancel(same_key, 100, 40, 2);
+  same_key.Seal(0ULL);
+  EXPECT_EQ(same_key.removed_spans(), 1u);
+  StagedTrackTestHarness sk({"", "late", "closed"});
+  sk.SpliceGrouped(same_key, "K");
+  ASSERT_EQ(sk.data.total_events(), 2u);
+  EXPECT_EQ(sk.data.GetEntryName(0), "closed");
+  EXPECT_EQ(sk.data.EntryTotalPs(0), 30u);
+
+  // A span still open at Seal() is dropped and its children move up.
+  StagedPackedTrack open(1, 5);
+  PushBegin(open, 0, 100, 1);
+  PushComplete(open, 10, 20, 2);
+  PushBegin(open, 40, 30, 3);
+  StagedTrackTestHarness open_h({"", "open", "child", "nested_open"});
+  open_h.SpliceGrouped(open, "U");
+  ASSERT_EQ(open_h.data.total_events(), 1u);
+  EXPECT_EQ(open_h.max_level, 0);
+  EXPECT_EQ(open_h.data.GetEntryName(0), "child");
 }
 
 TEST(StagedPackedTrackTest,
@@ -894,6 +1012,8 @@ TEST(StagedPackedTrackTest,
   EXPECT_EQ(track.min_start_ps(), 500ULL);
   PushEnd(track, 500, 250, 1, 500);
   PushBegin(track, 400, 50, 2, 400);
+  // Keep the spilled split span shown on Seal() by closing it.
+  PushEnd(track, 400, 50, 2, 400);
   RowPagePool unord_pool;
   StagedTrackTestHarness snap_u({"", "op1", "op2", "op3"});
   snap_u.Snapshot(

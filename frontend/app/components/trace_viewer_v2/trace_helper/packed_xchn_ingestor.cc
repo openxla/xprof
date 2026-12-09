@@ -145,28 +145,22 @@ void PackedXchnIngestor::RecordFrameBounds(size_t frame_idx, uint64_t start_ps,
   summary.has_non_split_bounds = true;
 }
 
-// Tracks open `kDurationBegin` split spans solely so `Finish()` can record the
-// latest preview frame for spans that never close. Closing `kDurationEnd`
-// events carry the full `[start_ps, end_ps]` range and metadata standalone, so
-// overwriting or erasing an earlier `kDurationBegin` intentionally does not
-// widen earlier frames (preserving zoomed-refetch frame skipping).
-void PackedXchnIngestor::RecordSplitSpanBounds(
-    ProcessId pid, ThreadId tid, uint32_t name_id, uint64_t start_ps,
-    uint64_t dur_ps, StreamedEventPhase phase, uint64_t& frame_min_start,
-    uint64_t& frame_max_end, bool& frame_has_non_split) {
-  const uint64_t end_ps = start_ps + dur_ps;
-  const SplitSpanKey key{pid, tid, name_id, start_ps};
-  if (phase == StreamedEventPhase::kDurationBegin) {
-    open_split_spans_[key] = OpenSplitSpan{
-        .last_frame_idx = active_frame_index_,
-        .end_ps = end_ps,
-    };
-  } else {
-    open_split_spans_.erase(key);
-    frame_min_start = std::min(frame_min_start, start_ps);
-    frame_max_end = std::max(frame_max_end, end_ps);
-    frame_has_non_split = true;
-  }
+// Only closing pieces bound a frame. Closing `kDurationEnd` events carry the
+// full `[start_ps, end_ps]` range and metadata standalone, so an earlier
+// `kDurationBegin` preview intentionally does not widen its frame (preserving
+// zoomed-refetch frame skipping); spans that never close are dropped. A
+// `kDurationCancel` bounds its frame too, so that a refetch of a window
+// covering the span it removes still reads it.
+void PackedXchnIngestor::RecordSplitSpanBounds(uint64_t start_ps,
+                                               uint64_t dur_ps,
+                                               StreamedEventPhase phase,
+                                               uint64_t& frame_min_start,
+                                               uint64_t& frame_max_end,
+                                               bool& frame_has_non_split) {
+  if (phase == StreamedEventPhase::kDurationBegin) return;
+  frame_min_start = std::min(frame_min_start, start_ps);
+  frame_max_end = std::max(frame_max_end, start_ps + dur_ps);
+  frame_has_non_split = true;
 }
 
 StagedPackedTrack* PackedXchnIngestor::GetOrCreateCompleteTrack(ProcessId pid,
@@ -436,7 +430,6 @@ void PackedXchnIngestor::Reset() {
   total_staged_events_ = 0;
   absl::flat_hash_map<PackedAsyncEventKey, OpenAsyncState>().swap(
       open_async_events_);
-  absl::flat_hash_map<SplitSpanKey, OpenSplitSpan>().swap(open_split_spans_);
   absl::flat_hash_map<std::pair<ProcessId, std::string>, LastCounterSample>()
       .swap(last_counter_sample_);
 }
@@ -567,9 +560,13 @@ size_t PackedXchnIngestor::DrainCompleteSeriesFallback(
     if (ABSL_PREDICT_FALSE((raw_dur_ps & duration_phase::kDurationPhaseMask) !=
                            0)) {
       dur_ps = duration_phase::StripPhaseBits(raw_dur_ps);
-      phase = ((raw_dur_ps & duration_phase::kDurationPhaseBeginBit) != 0)
-                  ? StreamedEventPhase::kDurationBegin
-                  : StreamedEventPhase::kDurationEnd;
+      if (duration_phase::IsCancel(raw_dur_ps)) {
+        phase = StreamedEventPhase::kDurationCancel;
+      } else if ((raw_dur_ps & duration_phase::kDurationPhaseBeginBit) != 0) {
+        phase = StreamedEventPhase::kDurationBegin;
+      } else {
+        phase = StreamedEventPhase::kDurationEnd;
+      }
     }
     min_observed_start_ps_ = std::min(min_observed_start_ps_, cur_ts_ps);
 
@@ -585,7 +582,7 @@ size_t PackedXchnIngestor::DrainCompleteSeriesFallback(
           std::max(active_frame_max_end_ps_, cur_ts_ps + dur_ps);
       active_frame_has_non_split_ = true;
     } else {
-      RecordSplitSpanBounds(pid, tid, ev.name_index, cur_ts_ps, dur_ps, phase,
+      RecordSplitSpanBounds(cur_ts_ps, dur_ps, phase,
                             active_frame_min_start_ps_,
                             active_frame_max_end_ps_,
                             active_frame_has_non_split_);
@@ -642,9 +639,13 @@ size_t PackedXchnIngestor::StepCompleteWireChunk(size_t max_chunk_events) {
     if (ABSL_PREDICT_FALSE((raw_dur_ps & duration_phase::kDurationPhaseMask) !=
                            0)) {
       dur_ps = duration_phase::StripPhaseBits(raw_dur_ps);
-      phase = ((raw_dur_ps & duration_phase::kDurationPhaseBeginBit) != 0)
-                  ? StreamedEventPhase::kDurationBegin
-                  : StreamedEventPhase::kDurationEnd;
+      if (duration_phase::IsCancel(raw_dur_ps)) {
+        phase = StreamedEventPhase::kDurationCancel;
+      } else if ((raw_dur_ps & duration_phase::kDurationPhaseBeginBit) != 0) {
+        phase = StreamedEventPhase::kDurationBegin;
+      } else {
+        phase = StreamedEventPhase::kDurationEnd;
+      }
     }
 
     if (ABSL_PREDICT_FALSE(cur_ts_ps < min_origin_ps)) {
@@ -667,9 +668,8 @@ size_t PackedXchnIngestor::StepCompleteWireChunk(size_t max_chunk_events) {
                                page_pool);
       ++added_staged;
     } else {
-      RecordSplitSpanBounds(pid, tid, ev.name_index, cur_ts_ps, dur_ps, phase,
-                            frame_min_start, frame_max_end,
-                            frame_has_non_split);
+      RecordSplitSpanBounds(cur_ts_ps, dur_ps, phase, frame_min_start,
+                            frame_max_end, frame_has_non_split);
       const size_t before = track->total_events();
       track->PushStreamedEvent(ev, phase, min_origin_ps, page_pool);
       added_staged += (track->total_events() - before);
@@ -1176,11 +1176,6 @@ PackedXchnIngestor::FinishResult PackedXchnIngestor::Finish(
   zstd_decompressor_.ReleaseBuffer();
   fallback_arena_.reset();
 
-  for (const auto& [key, span] : open_split_spans_) {
-    RecordFrameBounds(span.last_frame_idx, std::get<3>(key), span.end_ps);
-  }
-  absl::flat_hash_map<SplitSpanKey, OpenSplitSpan>().swap(open_split_spans_);
-
   const uint64_t origin_ps =
       (min_observed_start_ps_ == std::numeric_limits<uint64_t>::max())
           ? 0ULL
@@ -1189,8 +1184,10 @@ PackedXchnIngestor::FinishResult PackedXchnIngestor::Finish(
   std::vector<StagedPackedTrack*> staged_complete;
   // NOMUTANTS(SBR): Preallocation hint; functionally unchanged without reserve.
   staged_complete.reserve(complete_tracks_.size());
+  size_t removed_spans = 0;
   for (auto& [_, track] : complete_tracks_) {
     track->Seal(origin_ps, &row_page_pool_);
+    removed_spans += track->removed_spans();
     staged_complete.push_back(track.get());
   }
   std::vector<StagedPackedTrack*> staged_async;
@@ -1210,6 +1207,11 @@ PackedXchnIngestor::FinishResult PackedXchnIngestor::Finish(
   const bool final_mpmd = mpmd_pipeline_view_;
 
   data_provider.MarkFinishingIncrementalLoad();
+  if (removed_spans > 0) {
+    // Progressive snapshots may have drawn the removed spans: let the tracks
+    // shrink to the levels and time range left without them.
+    data_provider.ResetObservedLayoutForRemovedSpans(timeline);
+  }
   data_provider.ProcessPrepackedStreamedTraceEvents(
       accumulated_header_, std::move(cumulative_interned_strings_),
       staged_complete, staged_async, async_pids, std::move(counters_),

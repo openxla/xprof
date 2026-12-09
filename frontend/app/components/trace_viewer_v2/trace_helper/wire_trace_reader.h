@@ -25,10 +25,19 @@ inline constexpr uint64_t kDurationPhaseBeginBit = 1ULL << 61;
 inline constexpr uint64_t kDurationPhaseEndBit = 1ULL << 62;
 inline constexpr uint64_t kDurationPhaseMask =
     kDurationPhaseBeginBit | kDurationPhaseEndBit;
+// Both bits: cancels a previously streamed open span (same track, start and
+// name) that never closed, so it is removed.
+inline constexpr uint64_t kDurationPhaseCancel = kDurationPhaseMask;
 
 // Strips split-span phase flags from a raw `TraceEventSeries::durations` value.
 inline constexpr uint64_t StripPhaseBits(uint64_t raw_dur_ps) {
   return raw_dur_ps & ~kDurationPhaseMask;
+}
+
+// Returns true if a raw `TraceEventSeries::durations` value is a cancellation
+// (`kDurationPhaseCancel`), which also has the begin and end bits set.
+inline constexpr bool IsCancel(uint64_t raw_dur_ps) {
+  return (raw_dur_ps & kDurationPhaseMask) == kDurationPhaseCancel;
 }
 
 }  // namespace duration_phase

@@ -620,15 +620,39 @@ bool OverlapsSubsequentEvent(const IncrementalParserSession& session,
                              const uint8_t* next_p, const uint8_t* end,
                              uint64_t dur_ps, uint64_t end_ps) {
   const CachedCompleteBlock& block = session.cached_complete_blocks[block_idx];
-  if (event_idx + 1 < block.event_count && next_p < end) {
-    const uint8_t* peek = next_p;
+  // Skip the cancels following the event: they are not laid out.
+  const uint8_t* peek = next_p;
+  uint64_t gap_ps = 0;
+  for (uint32_t i = event_idx + 1; i < block.event_count && peek < end; ++i) {
     const uint64_t next_packed_delta = ReadVarint64(peek, end);
     const uint64_t next_dur_and_flags = ReadVarint64(peek, end);
-    const uint64_t next_delta_ps =
-        ((next_dur_and_flags & kPackedFlagNsScaled) != 0)
-            ? (next_packed_delta * 1000ULL)
-            : next_packed_delta;
-    return dur_ps > next_delta_ps;
+    gap_ps += ((next_dur_and_flags & kPackedFlagNsScaled) != 0)
+                  ? (next_packed_delta * 1000ULL)
+                  : next_packed_delta;
+    constexpr uint64_t kCancelFlags = kPackedFlagBegin | kPackedFlagEnd;
+    if ((next_dur_and_flags & kCancelFlags) != kCancelFlags) {
+      return dur_ps > gap_ps;
+    }
+    // The next event laid out starts at or after the end of this one.
+    if (gap_ps >= dur_ps) return false;
+    ReadVarint64(peek, end);  // name_ref
+    ReadVarint64(peek, end);  // serial delta
+    if ((next_dur_and_flags & kPackedFlagExtraMeta) != 0) {
+      const uint64_t extra_flags = ReadVarint64(peek, end);
+      if ((extra_flags & kExtraMetaHasFlow) != 0) {
+        ReadVarint64(peek, end);  // flow_id
+        ReadVarint64(peek, end);  // flow_category
+      }
+      if ((extra_flags & kExtraMetaGroupChanged) != 0) {
+        ReadVarint64(peek, end);  // group_id delta
+      }
+      if ((extra_flags & kExtraMetaHasHloOp) != 0) {
+        ReadVarint64(peek, end);  // hlo_op_ref
+      }
+      if ((extra_flags & kExtraMetaHasHloModule) != 0) {
+        ReadVarint64(peek, end);  // hlo_module_ref
+      }
+    }
   }
   if (dur_ps > 0 && block_idx + 1 < session.cached_complete_blocks.size()) {
     const CachedCompleteBlock& next_block =
@@ -840,7 +864,10 @@ size_t DecodeCachedCompleteBlock(IncrementalParserSession& session,
     const bool has_flow = (flow_id != 0ULL);
     const bool is_begin = (dur_and_flags & kPackedFlagBegin) != 0;
     const bool is_end = (dur_and_flags & kPackedFlagEnd) != 0;
-    if (min_bin_ps > 0) {
+    // A cancellation (both phase bits) removes a span, so it takes no part in
+    // binning: it neither bounds nor flushes the leaves around it.
+    const bool is_cancel = is_begin && is_end;
+    if (min_bin_ps > 0 && !is_cancel) {
       std::vector<uint64_t>& parent_ends = *parent_ends_ptr;
       bool parent_boundary_crossed = false;
       while (!parent_ends.empty() && parent_ends.back() <= current_ts_ps) {
@@ -884,9 +911,11 @@ size_t DecodeCachedCompleteBlock(IncrementalParserSession& session,
       }
     }
 
-    const Phase phase = is_begin
-                            ? Phase::kDurationBegin
-                            : (is_end ? Phase::kDurationEnd : Phase::kComplete);
+    const Phase phase =
+        is_cancel
+            ? Phase::kDurationCancel
+            : (is_begin ? Phase::kDurationBegin
+                        : (is_end ? Phase::kDurationEnd : Phase::kComplete));
     AppendFlameEvent(batch, block.pid, block.tid, phase, current_ts_ps, dur_ps,
                      name_ref, serial, flow_id, flow_category, extra_meta,
                      interned_strings);
@@ -1172,7 +1201,10 @@ bool UnmarshalProcessSliceBounded(IncrementalParserSession& session,
             session.building_frame_summaries[session.active_frame_index];
         for (size_t i = before; i < batch.flame_events.size(); ++i) {
           const TraceEvent& ev = batch.flame_events[i];
-          if (ev.ph != Phase::kComplete && ev.ph != Phase::kDurationEnd) {
+          // A cancel bounds the frame too, so that a refetch of a window
+          // covering the span it removes still reads it.
+          if (ev.ph != Phase::kComplete && ev.ph != Phase::kDurationEnd &&
+              ev.ph != Phase::kDurationCancel) {
             continue;
           }
           const uint64_t start_ps =

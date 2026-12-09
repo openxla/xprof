@@ -40,6 +40,18 @@ namespace traceviewer {
 // Package-private incremental ingestion state shared between `data_provider.cc`
 // and `data_provider_packed.cc`. Method definitions live in `data_provider.cc`.
 struct DataProvider::IncrementalState {
+  // Start times of streamed open spans removed (cancelled or dropped), by
+  // track.
+  struct RemovedSpanStarts {
+    absl::flat_hash_map<std::pair<ProcessId, ThreadId>,
+                        std::vector<Microseconds>>
+        sync;
+    absl::flat_hash_map<std::pair<ProcessId, std::string>,
+                        std::vector<Microseconds>>
+        async;
+    bool empty() const { return sync.empty() && async.empty(); }
+  };
+
   struct EventBatch {
     absl::flat_hash_map<std::pair<ProcessId, ThreadId>,
                         std::vector<const TraceEvent*>>
@@ -58,6 +70,9 @@ struct DataProvider::IncrementalState {
   bool is_finishing = false;
   bool emitted_timeline_data = false;
   bool has_unflushed_updates = false;
+  // Whether open spans were cancelled or dropped during this load, which can
+  // leave tracks with fewer levels than observed earlier in the stream.
+  bool removed_open_spans = false;
   bool has_deferred_auto_viewport_update = false;
   bool was_compacted = false;
   bool allow_compaction = true;
@@ -86,6 +101,14 @@ struct DataProvider::IncrementalState {
   void UpdateCachedTracks(EventBatch& batch,
                           const absl::flat_hash_set<EventId>* absl_nullable
                               pinned_event_ids = nullptr);
+  // Returns true if any cached track still has open spans.
+  bool HasOpenSpans() const;
+  // Drops the spans still open at the end of the stream, which never closed,
+  // like the non-streaming conversion does. Returns true if any was dropped.
+  bool DropOpenSpans();
+  // Removes the flow endpoints of the begin pieces of `removed` spans, so they
+  // draw no flow line and do not bound the timeline.
+  void RemoveFlowsOfRemovedSpans(RemovedSpanStarts removed);
   // Returns true if global compaction ran during this batch.
   bool CompactCachedTracksIfOverBudget(
       Timeline& timeline, const DataProvider& provider,

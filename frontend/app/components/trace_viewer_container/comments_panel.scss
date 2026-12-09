@@ -53,6 +53,70 @@ button.comments-icon-btn.mat-mdc-icon-button {
   padding: 10px 12px;
 }
 
+.comments-card {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  gap: 6px;
+  padding: 9px;
+  border: 1px solid var(--mat-sys-outline-variant, #e0e2e5);
+  border-radius: 10px;
+  background: var(--mat-sys-surface, #fff);
+}
+
+.comments-card-head {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.comments-avatar {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  width: 24px;
+  height: 24px;
+  border-radius: 50%;
+  background: var(--mat-sys-primary, #1a73e8);
+  color: var(--mat-sys-on-primary, #fff);
+  font-size: 10px;
+  font-weight: 700;
+}
+
+.comments-meta {
+  flex: 1;
+  min-width: 0;
+  margin-left: 2px;
+}
+
+.comments-author {
+  font-weight: 600;
+  color: var(--mat-sys-on-surface, #1f1f1f);
+  overflow-wrap: anywhere;
+}
+
+.comments-op-tag {
+  align-self: flex-start;
+  padding: 2px 7px;
+  border: 1px solid var(--mat-sys-outline-variant, #d2e3fc);
+  border-radius: 6px;
+  background: var(--mat-sys-primary-container, #f4f8ff);
+  color: var(--mat-sys-on-primary-container, #1967d2);
+  font: 11px monospace;
+  box-sizing: border-box;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+
+.comments-text {
+  color: var(--mat-sys-on-surface, #202124);
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+  // Keeps the line breaks of a comment written on several lines.
+  white-space: pre-wrap;
+}
+
 .comments-empty {
   display: flex;
   flex-direction: column;

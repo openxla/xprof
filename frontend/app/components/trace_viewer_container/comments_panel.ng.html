@@ -15,9 +15,26 @@
 </div>
 
 <div class="comments-body">
-  <div class="comments-empty">
-    <mat-icon class="comments-empty-icon" aria-hidden="true">chat_bubble_outline</mat-icon>
-    <div class="comments-empty-title">No comments yet</div>
-    <div class="comments-muted">Comments for this session will appear here.</div>
-  </div>
+  @for (thread of visibleComments(); track thread.id) {
+    <div class="comments-card">
+      <div class="comments-card-head">
+        <span class="comments-avatar" aria-hidden="true">{{thread.initials}}</span>
+        <div class="comments-meta">
+          <div class="comments-author">{{thread.author}}</div>
+          <div class="comments-muted">{{timeAgo(thread.createdAtMs)}}</div>
+        </div>
+      </div>
+
+      @if (thread.anchorOp) {
+        <span class="comments-op-tag">{{thread.anchorOp}}</span>
+      }
+      <div class="comments-text">{{thread.text}}</div>
+    </div>
+  } @empty {
+    <div class="comments-empty">
+      <mat-icon class="comments-empty-icon" aria-hidden="true">chat_bubble_outline</mat-icon>
+      <div class="comments-empty-title">No comments yet</div>
+      <div class="comments-muted">Comments for this session will appear here.</div>
+    </div>
+  }
 </div>

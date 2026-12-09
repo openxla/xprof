@@ -60,6 +60,10 @@ export declare interface CommentThread {
 /** LocalStorage key prefix for per-session comments. */
 export const COMMENTS_STORAGE_PREFIX = 'xprof_trace_comments_v1_';
 
+const MINUTE_MS = 60_000;
+const HOUR_MS = 60 * MINUTE_MS;
+const DAY_MS = 24 * HOUR_MS;
+
 /**
  * Returns the `localStorage` key of the comments of a trace session, or
  * `undefined` for a trace without a session ID (e.g. an uploaded file). Such
@@ -123,6 +127,15 @@ export function loadOpenCommentCount(sessionId: string): number {
   return loadStoredComments(sessionId).filter((c) => !c.resolved).length;
 }
 
+/** Formats how long before `nowMs` the time `timeMs` was, e.g. '5m ago'. */
+export function formatTimeAgo(timeMs: number, nowMs: number): string {
+  const elapsedMs = nowMs - timeMs;
+  if (elapsedMs < MINUTE_MS) return 'Just now';
+  if (elapsedMs < HOUR_MS) return `${Math.floor(elapsedMs / MINUTE_MS)}m ago`;
+  if (elapsedMs < DAY_MS) return `${Math.floor(elapsedMs / HOUR_MS)}h ago`;
+  return `${Math.floor(elapsedMs / DAY_MS)}d ago`;
+}
+
 /** Comments tab of the right side panel of `TraceViewerContainer`. */
 @Component({
   standalone: true,
@@ -144,4 +157,15 @@ export class CommentsPanel {
   protected readonly openCount = computed(
     () => this.comments().filter((c) => !c.resolved).length,
   );
+
+  protected readonly visibleComments = computed<readonly CommentThread[]>(() =>
+    this.comments()
+      .filter((c) => !c.resolved)
+      .sort((a, b) => b.createdAtMs - a.createdAtMs),
+  );
+
+  /** Formats how long ago a comment or reply was written. */
+  protected timeAgo(createdAtMs: number): string {
+    return formatTimeAgo(createdAtMs, Date.now());
+  }
 }

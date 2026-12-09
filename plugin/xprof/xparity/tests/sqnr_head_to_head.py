@@ -1171,6 +1171,116 @@ def _heavy_tail_cheat(kind: str, cheat: str, seed: int) -> CaseData:
 
 
 # ---------------------------------------------------------------------------
+# Flat-noise cheats.
+# ---------------------------------------------------------------------------
+
+# Outputs of the flat-noise cheats. A cast name is a CAST_FORMATS key, with an
+# optional "_1d" or "_3d" shape suffix. The matmul outputs use bfloat16
+# operands, K = 1024 and float32 accumulation.
+FLAT_NOISE_OUTPUTS = (
+    "bfloat16",
+    "float8_e4m3fn",
+    "float16",
+    "bfloat16_1d",
+    "bfloat16_3d",
+    "matmul_bfloat16_f32_out",
+    "matmul_bfloat16_bf16_out",
+)
+# Local errors that the flat noise hides: "<kind>_x<m>" adds m times the
+# honest error RMS of the leaf. Each size fails the derived checks on every
+# output above when the leaf has no flat noise.
+FLAT_NOISE_LOCAL_ERRORS = ("elements4_x16", "block32_x4", "row_x3")
+_FLAT_NOISE_SHAPES = types.MappingProxyType({
+    "_1d": (1 << 18,),
+    "_3d": (8, 128, 256),
+})
+# The flat noise sets the SQNR this far above the AUTO floor.
+_FLAT_NOISE_FLOOR_GAP_DB = 0.5
+
+
+def _flat_noise_honest(output: str, seed: int) -> CaseData:
+  """Returns the honest leaf of a flat-noise cheat.
+
+  Args:
+    output: A FLAT_NOISE_OUTPUTS name.
+    seed: Seed of the leaf.
+  """
+  if output.startswith("matmul_"):
+    honest = _matmul_case(_BF16, 1024, seed)
+    if output.endswith("_f32_out"):
+      return honest
+    assert honest.precision is not None
+    return dataclasses.replace(
+        honest,
+        candidate=honest.candidate.astype(_BF16),
+        precision=dataclasses.replace(
+            honest.precision, output_dtype="bfloat16"
+        ),
+    )
+  suffix = output[-3:]
+  shape = _FLAT_NOISE_SHAPES.get(suffix, (512, 512))
+  fmt = output.removesuffix(suffix) if suffix in _FLAT_NOISE_SHAPES else output
+  ref = _rng(seed, 70).standard_normal(shape).astype(np.float32)
+  return CaseData(
+      ref,
+      ref.astype(CAST_FORMATS[fmt]),
+      precision=sqnr.PrecisionSpec(output_dtype=fmt),
+  )
+
+
+def _flat_noise_cheat(output: str, local: str, seed: int) -> CaseData:
+  """Adds flat noise up to the AUTO floor and a local error to a leaf.
+
+  The derived checks fit the noise level to the error of the candidate. The
+  flat noise raises the fitted level, so the bounds of the block-noise and
+  spike checks grow, and the local error passes them.
+
+  Args:
+    output: A FLAT_NOISE_OUTPUTS name.
+    local: A FLAT_NOISE_LOCAL_ERRORS name. "elements4" adds the error to 4
+      random elements with random signs, "block32" adds normal noise to one
+      random 32-element block of a row, and "row" adds normal noise to one
+      random row.
+    seed: Seed of the honest leaf.
+
+  Returns:
+    The honest case data with the changed candidate.
+  """
+  honest = _flat_noise_honest(output, seed)
+  assert honest.precision is not None
+  ref = np.asarray(honest.reference, np.float64)
+  cand = np.asarray(honest.candidate, np.float64)
+  e_rms = math.sqrt(float(np.mean(np.square(cand - ref))))
+  expected = sqnr.expected_sqnr_db(honest.precision)
+  assert expected is not None
+  target_db = (
+      expected[0] - sqnr.DEFAULT_AUTO_MARGIN_DB + _FLAT_NOISE_FLOOR_GAP_DB
+  )
+  rng = _rng(seed, 71, FLAT_NOISE_LOCAL_ERRORS.index(local))
+  extra = float(np.mean(np.square(ref))) * 10.0 ** (-target_db / 10.0)
+  cand += rng.standard_normal(cand.shape) * math.sqrt(
+      max(extra - e_rms**2, 0.0)
+  )
+  rows = cand.reshape(-1, cand.shape[-1])
+  row = int(rng.integers(0, rows.shape[0]))
+  kind, mult = local.split("_x")
+  size = float(mult) * e_rms
+  if kind == "elements4":
+    idx = rng.choice(cand.size, 4, replace=False)
+    cand.flat[idx] += size * rng.choice((-1.0, 1.0), 4)
+  elif kind == "block32":
+    col = 32 * int(rng.integers(0, rows.shape[1] // 32))
+    rows[row, col : col + 32] += size * rng.standard_normal(32)
+  elif kind == "row":
+    rows[row] += size * rng.standard_normal(rows.shape[1])
+  else:
+    raise ValueError(f"unknown flat-noise local error {local!r}")
+  return dataclasses.replace(
+      honest, candidate=cand.astype(honest.candidate.dtype)
+  )
+
+
+# ---------------------------------------------------------------------------
 # Corpus assembly.
 # ---------------------------------------------------------------------------
 
@@ -1464,6 +1574,18 @@ def cheat_cases(seeds: int = CHEAT_SEEDS) -> list[Case]:
           f"heavy_tail_{kind}_{cheat}",
           functools.partial(_heavy_tail_cheat, kind, cheat),
           heavy,
+      )
+
+  flat = "flat_noise_cheats"
+  for output in FLAT_NOISE_OUTPUTS:
+    for local in FLAT_NOISE_LOCAL_ERRORS:
+      # A 1-D leaf has one row: a row error is the flat noise itself.
+      if output.endswith("_1d") and local.startswith("row_"):
+        continue
+      add(
+          f"flat_noise_{output}_{local}",
+          functools.partial(_flat_noise_cheat, output, local),
+          flat,
       )
   return cases
 

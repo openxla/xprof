@@ -88,7 +88,7 @@ struct DataProvider::IncrementalState {
                               pinned_event_ids = nullptr);
   // Returns true if global compaction ran during this batch.
   bool CompactCachedTracksIfOverBudget(
-      Timeline& timeline,
+      Timeline& timeline, const DataProvider& provider,
       const absl::flat_hash_set<EventId>* absl_nullable pinned_event_ids =
           nullptr);
   bool ShouldFlushTimeline(const Timeline& timeline,
@@ -477,6 +477,31 @@ inline void PopulateCounterTrack(ProcessId pid, absl::string_view name,
 }
 
 template <typename EventT>
+bool CompareProcessesForSort(const TraceInformation<EventT>& trace_info,
+                             ProcessId a, ProcessId b) {
+  auto get_process_sort_index = [&](ProcessId pid) -> std::optional<uint32_t> {
+    if (const auto it = trace_info.process_sort_indices.find(pid);
+        it != trace_info.process_sort_indices.end()) {
+      return it->second;
+    }
+    return trace_info.is_mpmd
+               ? std::make_optional(std::numeric_limits<uint32_t>::max())
+               : std::nullopt;
+  };
+  auto get_process_name =
+      [&](ProcessId pid) -> std::optional<absl::string_view> {
+    if (const auto it = trace_info.process_names.find(pid);
+        it != trace_info.process_names.end()) {
+      return it->second;
+    }
+    return std::nullopt;
+  };
+  return CompareTrackMetadata(get_process_sort_index(a),
+                              get_process_sort_index(b), get_process_name(a),
+                              get_process_name(b), a, b);
+}
+
+template <typename EventT>
 std::vector<ProcessId> GetSortedProcessIds(
     const TraceInformation<EventT>& trace_info,
     const absl::btree_set<std::pair<ProcessId, ThreadId>>& known_threads,
@@ -518,29 +543,8 @@ std::vector<ProcessId> GetSortedProcessIds(
   }
 
   std::vector<ProcessId> pids(pid_set.begin(), pid_set.end());
-
-  auto get_process_sort_index = [&](ProcessId pid) -> std::optional<uint32_t> {
-    if (const auto it = trace_info.process_sort_indices.find(pid);
-        it != trace_info.process_sort_indices.end()) {
-      return it->second;
-    }
-    return trace_info.is_mpmd
-               ? std::make_optional(std::numeric_limits<uint32_t>::max())
-               : std::nullopt;
-  };
-  auto get_process_name =
-      [&](ProcessId pid) -> std::optional<absl::string_view> {
-    if (const auto it = trace_info.process_names.find(pid);
-        it != trace_info.process_names.end()) {
-      return it->second;
-    }
-    return std::nullopt;
-  };
-
   absl::c_stable_sort(pids, [&](ProcessId a, ProcessId b) {
-    return CompareTrackMetadata(get_process_sort_index(a),
-                                get_process_sort_index(b), get_process_name(a),
-                                get_process_name(b), a, b);
+    return CompareProcessesForSort(trace_info, a, b);
   });
   return pids;
 }

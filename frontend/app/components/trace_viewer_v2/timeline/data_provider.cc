@@ -215,6 +215,7 @@ namespace {
 using ::traceviewer::internal::AsyncTrackLevels;
 using ::traceviewer::internal::CheckProcessTrackPresence;
 using ::traceviewer::internal::ClearTimelineForEmptyTrace;
+using ::traceviewer::internal::CompareProcessesForSort;
 using ::traceviewer::internal::CompareThreadsForSort;
 using ::traceviewer::internal::CompareTrackMetadata;
 using ::traceviewer::internal::EmitProcessHeaderGroup;
@@ -253,6 +254,11 @@ constexpr size_t kMinLevelBudget = 512;
 constexpr size_t kMaxGlobalCachedEvents = 600000;
 constexpr size_t kTargetGlobalCachedEvents = 350000;
 constexpr size_t kGlobalTailKeepEvents = 512;
+// Relative Tier-1 water-filling weight for expanded processes vs. collapsed
+// processes (weight 1) when compactable processes have mixed expansion states.
+// Sized for ~40-process traces so a single expanded TPU keeps ~80K rects;
+// revisit if virtual host processes are pooled into fewer groups.
+constexpr size_t kExpandedPidBudgetWeight = 12;
 constexpr size_t kMaxIncrementalFlowEvents = 16384;
 // Cap the initial auto-anchored streaming viewport to 3 s while still
 // reserving the full trace span in `data_time_range`, so long traces stream
@@ -3137,6 +3143,122 @@ struct PidCompactionTrackMeta {
   bool tec_group_expanded = false;
 };
 
+// Finds the first sorted process ID satisfying `is_visible` via linear scan
+// over track-bearing containers, avoiding hash-set/vector allocation, sorting,
+// and scanning `flow_events_by_id`.
+template <typename IsVisibleFn>
+std::optional<ProcessId> FindFirstVisibleProcessId(
+    const TraceInformation<TraceEvent>& trace_info,
+    const absl::btree_set<std::pair<ProcessId, ThreadId>>& known_threads,
+    const absl::btree_map<ProcessId, absl::btree_set<std::string>>&
+        known_counters,
+    const absl::btree_map<ProcessId, absl::btree_set<std::string>>&
+        known_async_tracks,
+    IsVisibleFn is_visible) {
+  std::optional<ProcessId> best_pid;
+  auto consider = [&](ProcessId pid) {
+    if (best_pid.has_value() &&
+        (pid == *best_pid ||
+         !CompareProcessesForSort(trace_info, pid, *best_pid))) {
+      return;
+    }
+    if (is_visible(pid)) {
+      best_pid = pid;
+    }
+  };
+  for (const auto& [pid, events_by_tid] : trace_info.events_by_pid_tid) {
+    if (!events_by_tid.empty()) consider(pid);
+  }
+  std::optional<ProcessId> last_pid;
+  for (const auto& [key, _] : trace_info.thread_names) {
+    if (last_pid != key.first) {
+      last_pid = key.first;
+      consider(key.first);
+    }
+  }
+  last_pid.reset();
+  for (const auto& [pid, _] : known_threads) {
+    if (last_pid != pid) {
+      last_pid = pid;
+      consider(pid);
+    }
+  }
+  for (const auto& [pid, _] : known_counters) {
+    consider(pid);
+  }
+  for (const auto& [pid, _] : known_async_tracks) {
+    consider(pid);
+  }
+  return best_pid;
+}
+
+// Mirrors `PopulateProcessTrack` (including MPMD empty-process pruning) so
+// global compaction identifies the same default-expanded first sorted process.
+bool ProcessHasVisibleTracksForCompaction(
+    ProcessId pid, const TraceInformation<TraceEvent>& trace_info,
+    const ObservedTrackLevels& observed_track_levels,
+    const absl::btree_set<std::pair<ProcessId, ThreadId>>& known_threads,
+    const absl::btree_map<ProcessId, absl::btree_set<std::string>>&
+        known_counters,
+    const absl::btree_map<ProcessId, absl::btree_set<std::string>>&
+        known_async_tracks,
+    const absl::flat_hash_map<ProcessId, size_t>& events_by_pid,
+    absl::flat_hash_map<ProcessId, PidCompactionTrackMeta>& pid_meta_cache) {
+  const bool has_compactable_events = events_by_pid.contains(pid);
+  const ProcessTrackPresence presence = CheckProcessTrackPresence(
+      pid, /*has_sync_events=*/has_compactable_events,
+      /*has_async_events=*/false, /*has_counter_events=*/false, trace_info,
+      known_threads, known_counters, known_async_tracks);
+  if (!presence.has_thread_tracks && !presence.has_known_counters) {
+    return false;
+  }
+  if (!trace_info.is_mpmd) {
+    return true;
+  }
+  if (has_compactable_events || presence.has_known_counters ||
+      known_async_tracks.contains(pid)) {
+    return true;
+  }
+  if (const auto it_xla = trace_info.xla_modules_tids.find(pid);
+      it_xla != trace_info.xla_modules_tids.end() &&
+      HasCachedSyncTrackEvents(trace_info, pid, it_xla->second)) {
+    return true;
+  }
+  if (IsUnrankedMpmdProcess(pid, trace_info)) {
+    return false;
+  }
+  auto [it_meta, inserted] = pid_meta_cache.try_emplace(pid);
+  if (inserted) {
+    it_meta->second.process_group_name =
+        GetResolvedProcessName(trace_info, pid);
+  }
+  const std::string& process_group_name = it_meta->second.process_group_name;
+  for (auto it = trace_info.thread_names.lower_bound({pid, 0});
+       it != trace_info.thread_names.end() && it->first.first == pid; ++it) {
+    if (it->first.second < kSyntheticOpenSpanTidBit &&
+        !ShouldSkipEmptyMpmdSyncTrack(
+            pid, it->first.second, it->second,
+            ResolveThreadName(it->second, it->first.second), process_group_name,
+            /*is_unranked_mpmd_process=*/false, trace_info,
+            observed_track_levels)) {
+      return true;
+    }
+  }
+  for (auto it = known_threads.lower_bound({pid, 0});
+       it != known_threads.end() && it->first == pid; ++it) {
+    if (it->second < kSyntheticOpenSpanTidBit &&
+        !trace_info.thread_names.contains({pid, it->second}) &&
+        !ShouldSkipEmptyMpmdSyncTrack(
+            pid, it->second, /*thread_name=*/"",
+            ResolveThreadName(/*thread_name=*/"", it->second),
+            process_group_name, /*is_unranked_mpmd_process=*/false, trace_info,
+            observed_track_levels)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 // Returns the Tier-2 water-filling weight for a cached thread track.
 // Collapsed multi-level tracks (default-collapsed and not manually expanded,
 // explicitly collapsed by the user, or nested under a collapsed `"TEC Tracks"`
@@ -3519,7 +3641,7 @@ void DataProvider::IncrementalState::UpdateCachedTracks(
 }
 
 bool DataProvider::IncrementalState::CompactCachedTracksIfOverBudget(
-    Timeline& timeline,
+    Timeline& timeline, const DataProvider& provider,
     const absl::flat_hash_set<EventId>* absl_nullable pinned_event_ids) {
   if (!allow_compaction) return false;
 
@@ -3602,23 +3724,70 @@ bool DataProvider::IncrementalState::CompactCachedTracksIfOverBudget(
       kTargetGlobalCachedEvents > exempt_events
           ? (kTargetGlobalCachedEvents - exempt_events)
           : 0;
+  std::optional<ProcessId> default_expanded_pid;
+  if (!trace_info.expand_all_processes_by_default) {
+    default_expanded_pid = FindFirstVisibleProcessId(
+        trace_info, provider.known_threads_, provider.known_counters_,
+        provider.known_async_tracks_, [&](ProcessId pid) {
+          return ProcessHasVisibleTracksForCompaction(
+              pid, trace_info, observed_levels, provider.known_threads_,
+              provider.known_counters_, provider.known_async_tracks_,
+              events_by_pid, pid_meta_cache);
+        });
+  }
+
+  absl::flat_hash_set<ProcessId> expanded_pids;
+  for (const auto& [pid, _] : events_by_pid) {
+    const bool default_expanded =
+        trace_info.expand_all_processes_by_default ||
+        (default_expanded_pid.has_value() && pid == *default_expanded_pid);
+    auto [it_meta, inserted] = pid_meta_cache.try_emplace(pid);
+    if (inserted) {
+      it_meta->second.process_group_name =
+          GetResolvedProcessName(trace_info, pid);
+    }
+    const bool is_expanded =
+        FindExpandedState(
+            base_expanded_states,
+            {{kProcessNestingLevel, it_meta->second.process_group_name, ""},
+             /*is_async=*/false})
+            .value_or(default_expanded);
+    if (is_expanded) {
+      expanded_pids.insert(pid);
+    }
+  }
+  // Keep uniform weight 1 when every compactable process has the same
+  // expansion state (including expand_all_processes_by_default with no manual
+  // collapses) so equal weighting avoids integer-division rounding.
+  const bool apply_expanded_pid_weight =
+      expanded_pids.size() < events_by_pid.size();
+  const auto pid_weight = [&](ProcessId pid) -> size_t {
+    return (apply_expanded_pid_weight && expanded_pids.contains(pid))
+               ? kExpandedPidBudgetWeight
+               : 1;
+  };
+
   std::vector<CompactableTrackInfo> pid_infos;
   // NOMUTANTS(SBR): Preallocation hint; functionally identical without
   // reserve.
   pid_infos.reserve(events_by_pid.size());
   for (const auto& [pid, pid_events] : events_by_pid) {
-    pid_infos.push_back({pid_events, /*levels=*/1});
+    pid_infos.push_back({pid_events, pid_weight(pid)});
   }
-  const size_t per_pid_cap =
+  const size_t per_pid_unit_cap =
       ComputeWaterFillingPerLevelCap(std::move(pid_infos), compactable_target);
   absl::flat_hash_map<ProcessId, size_t> per_level_cap_by_pid;
   // NOMUTANTS(SBR): Preallocation hint; functionally identical without
   // reserve.
   per_level_cap_by_pid.reserve(tracks_by_pid.size());
   for (auto& [pid, track_infos] : tracks_by_pid) {
-    if (events_by_pid[pid] <= per_pid_cap) continue;
+    const uint64_t raw_pid_cap = static_cast<uint64_t>(pid_weight(pid)) *
+                                 static_cast<uint64_t>(per_pid_unit_cap);
+    const size_t pid_cap = static_cast<size_t>(
+        std::min<uint64_t>(raw_pid_cap, std::numeric_limits<size_t>::max()));
+    if (events_by_pid[pid] <= pid_cap) continue;
     per_level_cap_by_pid[pid] =
-        ComputeWaterFillingPerLevelCap(std::move(track_infos), per_pid_cap);
+        ComputeWaterFillingPerLevelCap(std::move(track_infos), pid_cap);
   }
   const auto lookup_effective_levels =
       [&](const CachedThreadTrack& cached) -> size_t {
@@ -4003,7 +4172,7 @@ bool DataProvider::AppendTraceEventsIncremental(ParsedTraceEvents parsed_events,
   }
   state.UpdateCachedTracks(batch, &pinned_event_ids);
   const bool compacted_globally =
-      state.CompactCachedTracksIfOverBudget(timeline, &pinned_event_ids);
+      state.CompactCachedTracksIfOverBudget(timeline, *this, &pinned_event_ids);
   was_compacted_ = state.was_compacted;
   // Defer mid-stream full-canvas rebuilds on the step that just ran global
   // compaction so compaction and timeline rebuild do not stack in one frame.

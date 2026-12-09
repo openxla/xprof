@@ -14667,5 +14667,502 @@ TEST_F(DataProviderTest,
     EXPECT_GT(CountGroupEntries(data, *xla_ops), 150000u);
   }
 }
+
+TEST_F(DataProviderTest,
+       GlobalCompactionWeightsFirstSortedPidWhenHostArrivesFirst) {
+  constexpr int kNumCollapsedPids = 40;
+  constexpr int kEventsPerCollapsedPid = 15000;  // 600,000 rects total
+  constexpr ProcessId kFirstHostPid = 10;
+  constexpr ProcessId kTpuPid = 99;
+  constexpr int kXlaOpsDepth = 4;
+  constexpr int kXlaOpsStacks = 25000;  // 100,000 rects
+  constexpr int kFwNsDepth = 32;
+  constexpr int kFwNsStacks = 2000;  // 64,000 rects
+
+  data_provider_.SetDefaultCollapsedTrackNames({"Framework Name Scope"});
+  data_provider_.BeginIncrementalLoad(timeline_);
+
+  EventId next_id = 1;
+  // Batch 1 arrives from a higher-sort-index Host PID first and flushes, so
+  // Host is temporarily the sole (expanded) process on Frame 0.
+  ParsedTraceEvents host_first_batch;
+  host_first_batch.flame_events.push_back(
+      CreateProcessEvent(kFirstHostPid, "host:0 /host:CPU:0"));
+  host_first_batch.flame_events.push_back(
+      CreateSortIndexMetadataEvent(kProcessSortIndex, kFirstHostPid, 0, "10"));
+  host_first_batch.flame_events.push_back(
+      CreateThreadEvent(kFirstHostPid, 1, "host_thread_0"));
+  AppendSpanSeries(host_first_batch.flame_events, next_id, kFirstHostPid,
+                   /*tid=*/1, "host_op", 10);
+  next_id += 10;
+  ASSERT_TRUE(data_provider_.AppendTraceEventsIncremental(
+      std::move(host_first_batch), timeline_,
+      DataProvider::TimelineFlushMode::kAutoFlush));
+  const Group* frame0_host =
+      FindGroupByName(timeline_.timeline_data().groups, "host:0 /host:CPU:0");
+  ASSERT_NE(frame0_host, nullptr);
+  ASSERT_TRUE(frame0_host->expanded);
+
+  // Batch 2 adds 40 dense Host PIDs (sort indices 10..49) and a lower-sort-
+  // index device PID (sort index 1) arriving later on the wire.
+  ParsedTraceEvents batch2;
+  batch2.flame_events.reserve(kNumCollapsedPids * (kEventsPerCollapsedPid + 4) +
+                              kXlaOpsDepth * kXlaOpsStacks +
+                              kFwNsDepth * kFwNsStacks + 16);
+  for (int i = 0; i < kNumCollapsedPids; ++i) {
+    const ProcessId pid = kFirstHostPid + i;
+    if (i > 0) {
+      batch2.flame_events.push_back(
+          CreateProcessEvent(pid, absl::StrCat("host:0 /host:CPU:", i)));
+      batch2.flame_events.push_back(CreateSortIndexMetadataEvent(
+          kProcessSortIndex, pid, 0, absl::StrCat(10 + i)));
+      batch2.flame_events.push_back(
+          CreateThreadEvent(pid, 1, absl::StrCat("host_thread_", i)));
+    }
+    AppendSpanSeries(batch2.flame_events, next_id, pid, /*tid=*/1, "host_op",
+                     kEventsPerCollapsedPid, /*start_ts=*/100.0);
+    next_id += kEventsPerCollapsedPid;
+  }
+  batch2.flame_events.push_back(CreateProcessEvent(kTpuPid, "/device:TPU:0"));
+  batch2.flame_events.push_back(
+      CreateSortIndexMetadataEvent(kProcessSortIndex, kTpuPid, 0, "1"));
+  batch2.flame_events.push_back(CreateThreadEvent(kTpuPid, 1, "XLA Ops"));
+  batch2.flame_events.push_back(
+      CreateThreadEvent(kTpuPid, 2, "Framework Name Scope"));
+  AppendNestedStacks(batch2.flame_events, next_id, kTpuPid, /*tid=*/1, "xla_op",
+                     kXlaOpsStacks, kXlaOpsDepth);
+  AppendNestedStacks(batch2.flame_events, next_id, kTpuPid, /*tid=*/2,
+                     "fw_scope", kFwNsStacks, kFwNsDepth);
+
+  data_provider_.MarkFinishingIncrementalLoad();
+  ASSERT_TRUE(data_provider_.AppendTraceEventsIncremental(
+      std::move(batch2), timeline_,
+      DataProvider::TimelineFlushMode::kAutoFlush));
+  data_provider_.FinishIncrementalLoad();
+
+  const FlameChartTimelineData& data = timeline_.timeline_data();
+  EXPECT_TRUE(data_provider_.was_compacted());
+  EXPECT_LE(data.entry_start_times.size(), 350000u);
+
+  const Group* tpu_proc = FindGroupByName(data.groups, "/device:TPU:0");
+  const Group* first_host_proc =
+      FindGroupByName(data.groups, "host:0 /host:CPU:0");
+  const Group* xla_ops = FindGroupByName(data.groups, "XLA Ops");
+  const Group* fw_ns = FindGroupByName(data.groups, "Framework Name Scope");
+  ASSERT_NE(tpu_proc, nullptr);
+  ASSERT_NE(first_host_proc, nullptr);
+  ASSERT_NE(xla_ops, nullptr);
+  ASSERT_NE(fw_ns, nullptr);
+  EXPECT_TRUE(tpu_proc->expanded);
+  EXPECT_FALSE(first_host_proc->expanded);
+  EXPECT_FALSE(fw_ns->expanded);
+  EXPECT_EQ(fw_ns->level_count, kFwNsDepth);
+
+  // Total weight = 12 (expanded TPU:0) + 40 (collapsed hosts) = 52 ->
+  // unit_cap = 350,000 / 52 = 6,730, TPU:0 cap = 80,760, XLA Ops ~64,608.
+  const size_t tpu_count = CountGroupEntries(data, *tpu_proc);
+  const size_t first_host_count = CountGroupEntries(data, *first_host_proc);
+  const size_t xla_ops_count = CountGroupEntries(data, *xla_ops);
+  EXPECT_GE(xla_ops_count, 50000u);
+  EXPECT_LE(first_host_count, 7000u);
+  EXPECT_GT(tpu_count, first_host_count * 8);
+}
+
+void AppendSingleThreadProcess(std::vector<TraceEvent>& events,
+                               EventId& next_id, ProcessId pid,
+                               absl::string_view name, uint32_t sort_index,
+                               int num_events, Microseconds start_ts = 0.0,
+                               bool include_metadata = true) {
+  if (include_metadata) {
+    events.push_back(CreateProcessEvent(pid, name));
+    events.push_back(CreateSortIndexMetadataEvent(kProcessSortIndex, pid, 0,
+                                                  absl::StrCat(sort_index)));
+    events.push_back(CreateThreadEvent(pid, 1, absl::StrCat("thread_", pid)));
+  }
+  AppendSpanSeries(events, next_id, pid, /*tid=*/1, "op", num_events, start_ts);
+  next_id += num_events;
+}
+
+TEST_F(DataProviderTest,
+       GlobalCompactionGivesUserExpandedSecondPidExpandedWeight) {
+  constexpr int kNumPids = 10;
+  constexpr int kExpandedPidEvents = 140000;
+  constexpr int kCollapsedPidEvents = 50000;
+
+  data_provider_.BeginIncrementalLoad(timeline_);
+
+  EventId next_id = 1;
+  ParsedTraceEvents batch1;
+  for (int p = 1; p <= kNumPids; ++p) {
+    AppendSingleThreadProcess(batch1.flame_events, next_id, p,
+                              absl::StrCat("Process ", p), p, /*num_events=*/1);
+  }
+  ASSERT_TRUE(data_provider_.AppendTraceEventsIncremental(
+      std::move(batch1), timeline_,
+      DataProvider::TimelineFlushMode::kAutoFlush));
+
+  // Simulate the user manually expanding Process 2 mid-stream.
+  const Group* initial_proc2 =
+      FindGroupByName(timeline_.timeline_data().groups, "Process 2");
+  ASSERT_NE(initial_proc2, nullptr);
+  ASSERT_FALSE(initial_proc2->expanded);
+  ASSERT_TRUE(
+      SetTimelineGroupExpanded(timeline_, "Process 2", /*expanded=*/true));
+
+  ParsedTraceEvents batch2;
+  batch2.flame_events.reserve(2 * kExpandedPidEvents +
+                              (kNumPids - 2) * kCollapsedPidEvents);
+  for (int p = 1; p <= kNumPids; ++p) {
+    const int count = (p <= 2) ? kExpandedPidEvents : kCollapsedPidEvents;
+    AppendSingleThreadProcess(batch2.flame_events, next_id, p, "", p, count,
+                              /*start_ts=*/10.0, /*include_metadata=*/false);
+  }
+  data_provider_.MarkFinishingIncrementalLoad();
+  ASSERT_TRUE(data_provider_.AppendTraceEventsIncremental(
+      std::move(batch2), timeline_,
+      DataProvider::TimelineFlushMode::kAutoFlush));
+  data_provider_.FinishIncrementalLoad();
+
+  const FlameChartTimelineData& data = timeline_.timeline_data();
+  EXPECT_TRUE(data_provider_.was_compacted());
+  EXPECT_LE(data.entry_start_times.size(), 350000u);
+
+  const Group* proc1 = FindGroupByName(data.groups, "Process 1");
+  const Group* proc2 = FindGroupByName(data.groups, "Process 2");
+  const Group* proc3 = FindGroupByName(data.groups, "Process 3");
+  ASSERT_NE(proc1, nullptr);
+  ASSERT_NE(proc2, nullptr);
+  ASSERT_NE(proc3, nullptr);
+  EXPECT_TRUE(proc1->expanded);
+  EXPECT_TRUE(proc2->expanded);
+  EXPECT_FALSE(proc3->expanded);
+
+  // Total weight = 12 + 12 + 8 = 32 -> unit_cap = 10,937, expanded cap =
+  // 131,244 for both Process 1 (default) and Process 2 (user-expanded).
+  const size_t proc1_count = CountGroupEntries(data, *proc1);
+  const size_t proc2_count = CountGroupEntries(data, *proc2);
+  const size_t proc3_count = CountGroupEntries(data, *proc3);
+  EXPECT_GT(proc1_count, 100000u);
+  EXPECT_EQ(proc2_count, proc1_count);
+  EXPECT_LE(proc3_count, 11500u);
+  EXPECT_GT(proc2_count, proc3_count * 8);
+}
+
+TEST_F(DataProviderTest,
+       GlobalCompactionExpandAllProcessesByDefaultUsesEqualWeighting) {
+  constexpr int kNumPids = 10;
+  constexpr int kEventsPerPid = 70000;  // 700,000 rects total
+
+  data_provider_.set_expand_all_processes_by_default(true);
+
+  ParsedTraceEvents batch;
+  batch.flame_events.reserve(kNumPids * (kEventsPerPid + 3));
+  EventId next_id = 1;
+  for (int p = 1; p <= kNumPids; ++p) {
+    AppendSingleThreadProcess(batch.flame_events, next_id, p,
+                              absl::StrCat("Process ", p), p, kEventsPerPid);
+  }
+
+  const FlameChartTimelineData& data =
+      IngestSingleIncrementalBatch(data_provider_, timeline_, std::move(batch));
+
+  EXPECT_TRUE(data_provider_.was_compacted());
+  EXPECT_LE(data.entry_start_times.size(), 350000u);
+
+  const Group* proc1 = FindGroupByName(data.groups, "Process 1");
+  ASSERT_NE(proc1, nullptr);
+  EXPECT_TRUE(proc1->expanded);
+  const size_t proc1_count = CountGroupEntries(data, *proc1);
+  EXPECT_EQ(proc1_count, 35000u);
+  for (int p = 2; p <= kNumPids; ++p) {
+    const Group* proc =
+        FindGroupByName(data.groups, absl::StrCat("Process ", p));
+    ASSERT_NE(proc, nullptr);
+    EXPECT_TRUE(proc->expanded);
+    EXPECT_EQ(CountGroupEntries(data, *proc), proc1_count);
+  }
+}
+
+TEST_F(DataProviderTest, GlobalCompactionSkipsMetadataOnlyFirstSortedPid) {
+  constexpr int kNumVisiblePids = 10;
+  constexpr int kExpandedPidEvents = 210000;
+  constexpr int kCollapsedPidEvents = 50000;
+
+  ParsedTraceEvents batch;
+  batch.flame_events.reserve(kExpandedPidEvents +
+                             (kNumVisiblePids - 1) * kCollapsedPidEvents + 36);
+  // Process 0 sorts first but carries only process metadata and no tracks.
+  batch.flame_events.push_back(CreateProcessEvent(0, "Metadata Only"));
+  batch.flame_events.push_back(
+      CreateSortIndexMetadataEvent(kProcessSortIndex, 0, 0, "0"));
+  EventId next_id = 1;
+  for (int p = 1; p <= kNumVisiblePids; ++p) {
+    const int count = (p == 1) ? kExpandedPidEvents : kCollapsedPidEvents;
+    AppendSingleThreadProcess(batch.flame_events, next_id, p,
+                              absl::StrCat("Process ", p), p, count);
+  }
+
+  const FlameChartTimelineData& data =
+      IngestSingleIncrementalBatch(data_provider_, timeline_, std::move(batch));
+
+  EXPECT_TRUE(data_provider_.was_compacted());
+  EXPECT_LE(data.entry_start_times.size(), 350000u);
+  EXPECT_EQ(FindGroupByName(data.groups, "Metadata Only"), nullptr);
+
+  const Group* proc1 = FindGroupByName(data.groups, "Process 1");
+  const Group* proc2 = FindGroupByName(data.groups, "Process 2");
+  ASSERT_NE(proc1, nullptr);
+  ASSERT_NE(proc2, nullptr);
+  EXPECT_TRUE(proc1->expanded);
+  EXPECT_FALSE(proc2->expanded);
+
+  // Weight = 12 + 9 = 21 -> unit_cap = 16,666, Process 1 cap = 199,992.
+  const size_t proc1_count = CountGroupEntries(data, *proc1);
+  const size_t proc2_count = CountGroupEntries(data, *proc2);
+  EXPECT_GT(proc1_count, 150000u);
+  EXPECT_LE(proc2_count, 17000u);
+  EXPECT_GT(proc1_count, proc2_count * 8);
+}
+
+TEST_F(DataProviderTest, GlobalCompactionSkipsEmptyMpmdFirstSortedPid) {
+  constexpr int kNumVisiblePids = 10;
+  constexpr int kExpandedPidEvents = 210000;
+  constexpr int kCollapsedPidEvents = 50000;
+
+  ParsedTraceEvents batch;
+  batch.mpmd_pipeline_view = true;
+  batch.flame_events.reserve(kExpandedPidEvents +
+                             (kNumVisiblePids - 1) * kCollapsedPidEvents + 36);
+  // Ranked MPMD process with only an empty non-primary thread is popped during
+  // timeline population, so Process 1 becomes default-expanded.
+  batch.flame_events.push_back(CreateProcessEvent(0, "Empty Ranked MPMD"));
+  batch.flame_events.push_back(
+      CreateSortIndexMetadataEvent(kProcessSortIndex, 0, 0, "0"));
+  batch.flame_events.push_back(CreateThreadEvent(0, 1, "Empty Non-Primary"));
+  EventId next_id = 1;
+  for (int p = 1; p <= kNumVisiblePids; ++p) {
+    const int count = (p == 1) ? kExpandedPidEvents : kCollapsedPidEvents;
+    AppendSingleThreadProcess(batch.flame_events, next_id, p,
+                              absl::StrCat("Process ", p), p, count);
+  }
+
+  const FlameChartTimelineData& data =
+      IngestSingleIncrementalBatch(data_provider_, timeline_, std::move(batch));
+
+  EXPECT_TRUE(data_provider_.was_compacted());
+  EXPECT_LE(data.entry_start_times.size(), 350000u);
+  EXPECT_EQ(FindGroupByName(data.groups, "Empty Ranked MPMD"), nullptr);
+
+  const Group* proc1 = FindGroupByName(data.groups, "Process 1");
+  const Group* proc2 = FindGroupByName(data.groups, "Process 2");
+  ASSERT_NE(proc1, nullptr);
+  ASSERT_NE(proc2, nullptr);
+  EXPECT_TRUE(proc1->expanded);
+  EXPECT_FALSE(proc2->expanded);
+
+  const size_t proc1_count = CountGroupEntries(data, *proc1);
+  const size_t proc2_count = CountGroupEntries(data, *proc2);
+  EXPECT_GT(proc1_count, 150000u);
+  EXPECT_LE(proc2_count, 17000u);
+  EXPECT_GT(proc1_count, proc2_count * 8);
+}
+
+TEST_F(DataProviderTest, GlobalCompactionSkipsEmptyUnrankedMpmdFirstSortedPid) {
+  constexpr uint32_t kUnrankedBase = 1u << 30;
+  constexpr int kNumVisiblePids = 10;
+  constexpr int kExpandedPidEvents = 210000;
+  constexpr int kCollapsedPidEvents = 50000;
+
+  ParsedTraceEvents batch;
+  batch.mpmd_pipeline_view = true;
+  batch.flame_events.reserve(kExpandedPidEvents +
+                             (kNumVisiblePids - 1) * kCollapsedPidEvents + 36);
+  // Even an empty primary "XLA Modules" thread is pruned on an unranked MPMD
+  // process, so Process 1 becomes default-expanded.
+  batch.flame_events.push_back(CreateProcessEvent(0, "Empty Unranked MPMD"));
+  batch.flame_events.push_back(CreateSortIndexMetadataEvent(
+      kProcessSortIndex, 0, 0, absl::StrCat(kUnrankedBase)));
+  batch.flame_events.push_back(CreateThreadEvent(0, 1, "XLA Modules"));
+  EventId next_id = 1;
+  for (int p = 1; p <= kNumVisiblePids; ++p) {
+    const int count = (p == 1) ? kExpandedPidEvents : kCollapsedPidEvents;
+    AppendSingleThreadProcess(batch.flame_events, next_id, p,
+                              absl::StrCat("Process ", p), kUnrankedBase + p,
+                              count);
+  }
+
+  const FlameChartTimelineData& data =
+      IngestSingleIncrementalBatch(data_provider_, timeline_, std::move(batch));
+
+  EXPECT_TRUE(data_provider_.was_compacted());
+  EXPECT_LE(data.entry_start_times.size(), 350000u);
+  EXPECT_EQ(FindGroupByName(data.groups, "Empty Unranked MPMD"), nullptr);
+
+  const Group* proc1 = FindGroupByName(data.groups, "Process 1");
+  const Group* proc2 = FindGroupByName(data.groups, "Process 2");
+  ASSERT_NE(proc1, nullptr);
+  ASSERT_NE(proc2, nullptr);
+  EXPECT_TRUE(proc1->expanded);
+  EXPECT_FALSE(proc2->expanded);
+
+  const size_t proc1_count = CountGroupEntries(data, *proc1);
+  const size_t proc2_count = CountGroupEntries(data, *proc2);
+  EXPECT_GT(proc1_count, 150000u);
+  EXPECT_LE(proc2_count, 17000u);
+  EXPECT_GT(proc1_count, proc2_count * 8);
+}
+
+TEST_F(DataProviderTest,
+       GlobalCompactionUsesUniformWeightWhenAllProcessesCollapsed) {
+  constexpr int kNumPids = 10;
+  constexpr int kEventsPerPid = 70000;
+
+  data_provider_.BeginIncrementalLoad(timeline_);
+  EventId next_id = 1;
+  ParsedTraceEvents batch1;
+  for (int p = 1; p <= kNumPids; ++p) {
+    AppendSingleThreadProcess(batch1.flame_events, next_id, p,
+                              absl::StrCat("Process ", p), p, /*num_events=*/1);
+  }
+  ASSERT_TRUE(data_provider_.AppendTraceEventsIncremental(
+      std::move(batch1), timeline_,
+      DataProvider::TimelineFlushMode::kAutoFlush));
+  ASSERT_TRUE(
+      SetTimelineGroupExpanded(timeline_, "Process 1", /*expanded=*/false));
+
+  ParsedTraceEvents batch2;
+  batch2.flame_events.reserve(kNumPids * kEventsPerPid);
+  for (int p = 1; p <= kNumPids; ++p) {
+    AppendSingleThreadProcess(batch2.flame_events, next_id, p, "", p,
+                              kEventsPerPid, /*start_ts=*/10.0,
+                              /*include_metadata=*/false);
+  }
+  data_provider_.MarkFinishingIncrementalLoad();
+  ASSERT_TRUE(data_provider_.AppendTraceEventsIncremental(
+      std::move(batch2), timeline_,
+      DataProvider::TimelineFlushMode::kAutoFlush));
+  data_provider_.FinishIncrementalLoad();
+
+  const FlameChartTimelineData& data = timeline_.timeline_data();
+  EXPECT_TRUE(data_provider_.was_compacted());
+  EXPECT_LE(data.entry_start_times.size(), 350000u);
+
+  const Group* proc1 = FindGroupByName(data.groups, "Process 1");
+  ASSERT_NE(proc1, nullptr);
+  EXPECT_FALSE(proc1->expanded);
+  const size_t proc1_count = CountGroupEntries(data, *proc1);
+  EXPECT_GE(proc1_count, 30000u);
+  EXPECT_LE(proc1_count, 35000u);
+  for (int p = 2; p <= kNumPids; ++p) {
+    const Group* proc =
+        FindGroupByName(data.groups, absl::StrCat("Process ", p));
+    ASSERT_NE(proc, nullptr);
+    EXPECT_FALSE(proc->expanded);
+    EXPECT_EQ(CountGroupEntries(data, *proc), proc1_count);
+  }
+}
+
+TEST_F(DataProviderTest,
+       GlobalCompactionExpandAllProcessesAppliesWeightOnManualCollapse) {
+  constexpr int kNumPids = 10;
+  constexpr int kEventsPerPid = 70000;
+
+  data_provider_.set_expand_all_processes_by_default(true);
+  data_provider_.BeginIncrementalLoad(timeline_);
+  EventId next_id = 1;
+  ParsedTraceEvents batch1;
+  for (int p = 1; p <= kNumPids; ++p) {
+    AppendSingleThreadProcess(batch1.flame_events, next_id, p,
+                              absl::StrCat("Process ", p), p, /*num_events=*/1);
+  }
+  ASSERT_TRUE(data_provider_.AppendTraceEventsIncremental(
+      std::move(batch1), timeline_,
+      DataProvider::TimelineFlushMode::kAutoFlush));
+  ASSERT_TRUE(
+      SetTimelineGroupExpanded(timeline_, "Process 10", /*expanded=*/false));
+
+  ParsedTraceEvents batch2;
+  batch2.flame_events.reserve(kNumPids * kEventsPerPid);
+  for (int p = 1; p <= kNumPids; ++p) {
+    AppendSingleThreadProcess(batch2.flame_events, next_id, p, "", p,
+                              kEventsPerPid, /*start_ts=*/10.0,
+                              /*include_metadata=*/false);
+  }
+  data_provider_.MarkFinishingIncrementalLoad();
+  ASSERT_TRUE(data_provider_.AppendTraceEventsIncremental(
+      std::move(batch2), timeline_,
+      DataProvider::TimelineFlushMode::kAutoFlush));
+  data_provider_.FinishIncrementalLoad();
+
+  const FlameChartTimelineData& data = timeline_.timeline_data();
+  EXPECT_TRUE(data_provider_.was_compacted());
+  EXPECT_LE(data.entry_start_times.size(), 350000u);
+
+  const Group* proc1 = FindGroupByName(data.groups, "Process 1");
+  const Group* proc10 = FindGroupByName(data.groups, "Process 10");
+  ASSERT_NE(proc1, nullptr);
+  ASSERT_NE(proc10, nullptr);
+  EXPECT_TRUE(proc1->expanded);
+  EXPECT_FALSE(proc10->expanded);
+
+  // Weight = 9 * 12 + 1 = 109 -> unit_cap = 3,211, expanded cap = 38,532.
+  const size_t proc1_count = CountGroupEntries(data, *proc1);
+  const size_t proc10_count = CountGroupEntries(data, *proc10);
+  EXPECT_GE(proc1_count, 30000u);
+  EXPECT_LE(proc1_count, 39000u);
+  EXPECT_LE(proc10_count, 3500u);
+  EXPECT_GT(proc1_count, proc10_count * 8);
+  for (int p = 2; p < kNumPids; ++p) {
+    const Group* proc =
+        FindGroupByName(data.groups, absl::StrCat("Process ", p));
+    ASSERT_NE(proc, nullptr);
+    EXPECT_TRUE(proc->expanded);
+    EXPECT_EQ(CountGroupEntries(data, *proc), proc1_count);
+  }
+}
+
+TEST_F(DataProviderTest, GlobalCompactionRedistributesSmallExpandedPidSurplus) {
+  constexpr int kNumPids = 10;
+  constexpr int kSmallExpandedEvents = 5000;
+  constexpr int kCollapsedPidEvents = 70000;
+
+  ParsedTraceEvents batch;
+  batch.flame_events.reserve(kSmallExpandedEvents +
+                             (kNumPids - 1) * kCollapsedPidEvents + 32);
+  EventId next_id = 1;
+  for (int p = 1; p <= kNumPids; ++p) {
+    const int count = (p == 1) ? kSmallExpandedEvents : kCollapsedPidEvents;
+    AppendSingleThreadProcess(batch.flame_events, next_id, p,
+                              absl::StrCat("Process ", p), p, count);
+  }
+
+  const FlameChartTimelineData& data =
+      IngestSingleIncrementalBatch(data_provider_, timeline_, std::move(batch));
+
+  EXPECT_TRUE(data_provider_.was_compacted());
+  EXPECT_LE(data.entry_start_times.size(), 350000u);
+
+  const Group* proc1 = FindGroupByName(data.groups, "Process 1");
+  const Group* proc2 = FindGroupByName(data.groups, "Process 2");
+  ASSERT_NE(proc1, nullptr);
+  ASSERT_NE(proc2, nullptr);
+  EXPECT_TRUE(proc1->expanded);
+  EXPECT_FALSE(proc2->expanded);
+
+  // Process 1 stays uncompacted at 5,000 rects; remaining 345,000 splits evenly
+  // across the 9 collapsed processes (38,333 each vs 16,666 without surplus).
+  EXPECT_EQ(CountGroupEntries(data, *proc1),
+            static_cast<size_t>(kSmallExpandedEvents));
+  const size_t proc2_count = CountGroupEntries(data, *proc2);
+  EXPECT_GE(proc2_count, 33000u);
+  EXPECT_LE(proc2_count, 38500u);
+  for (int p = 3; p <= kNumPids; ++p) {
+    const Group* proc =
+        FindGroupByName(data.groups, absl::StrCat("Process ", p));
+    ASSERT_NE(proc, nullptr);
+    EXPECT_FALSE(proc->expanded);
+    EXPECT_EQ(CountGroupEntries(data, *proc), proc2_count);
+  }
+}
 }  // namespace
 }  // namespace traceviewer

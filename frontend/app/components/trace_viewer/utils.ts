@@ -1,4 +1,5 @@
 import {RawEventItem} from 'org_xprof/frontend/app/components/trace_viewer_container/trace_viewer_container';
+import {getStoredFeatureFlag} from 'org_xprof/frontend/app/components/trace_viewer_v2/feature_flags';
 import {
   parseBooleanParam,
   TraceViewerV2Module,
@@ -11,6 +12,7 @@ import {
 import {
   ENABLE_FAST_MODE_KEY,
   FILTER_OPERATORS,
+  SIDE_PANEL_FLAG_ID,
   USE_TRACE_VIEWER_V2_KEY,
 } from './constants';
 import {
@@ -480,6 +482,20 @@ export function resolveUseTraceViewerV2(
   } catch {
     return defaultWhenUnset;
   }
+}
+
+/**
+ * Resolves whether the Trace Viewer side panel is enabled.
+ * Explicit URL query parameter (`?enable_right_side_panel=true|false`) overrides
+ * the persisted feature flag value.
+ */
+export function resolveSidePanelEnabled(
+  queryParam: string | null | undefined,
+  storedEnabled: boolean = getStoredFeatureFlag(SIDE_PANEL_FLAG_ID),
+): boolean {
+  if (queryParam === 'true') return true;
+  if (queryParam === 'false') return false;
+  return storedEnabled;
 }
 
 // Matches a trailing compilation program ID suffix, e.g.

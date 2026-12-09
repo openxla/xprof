@@ -119,6 +119,7 @@ import {
   PALETTE_PREVIEWS,
   ROOFLINE_MODEL_TOOL_NAME,
   SettingsTab,
+  SIDE_PANEL_FLAG_ID,
   STACK_TRACE_TOOL_NAME,
   TRACE_VIEWER_TOOL_NAME,
   USE_TRACE_VIEWER_V2_KEY,
@@ -148,6 +149,7 @@ import {
   parseEventsSelectedData,
   RawTraceEvent,
   resolveHloModule,
+  resolveSidePanelEnabled,
   resolveUseTraceViewerV2,
   sanitizeUid,
 } from './utils';
@@ -326,6 +328,14 @@ export class TraceViewer implements OnInit, AfterViewInit, OnDestroy {
       new URLSearchParams(window.location.search).get(USE_TRACE_VIEWER_V2_KEY),
     {enableFastMode: this.enableFastMode, defaultWhenUnset: false},
   );
+  // The last value of a repeated query param wins.
+  sidePanelEnabled = resolveSidePanelEnabled(
+    this.dataService.getSearchParams?.()?.getAll(SIDE_PANEL_FLAG_ID).pop() ??
+      new URLSearchParams(window.location.search)
+        .getAll(SIDE_PANEL_FLAG_ID)
+        .pop(),
+  );
+  activeRightSidePanelTab: string | null = null;
   traceViewerModule: TraceViewerV2Module | null = null;
   selectedEvent: SelectedEvent | null = null;
   hoveredEventArgs: Record<string, string> | null = null;
@@ -687,6 +697,18 @@ export class TraceViewer implements OnInit, AfterViewInit, OnDestroy {
           enableFastMode: this.enableFastMode,
           defaultWhenUnset: false,
         });
+        // The last value of a repeated query param wins. In the route query
+        // params, a repeated one arrives as an array.
+        const rawSidePanelParam: unknown = queryParams[SIDE_PANEL_FLAG_ID];
+        const sidePanelParam: unknown = Array.isArray(rawSidePanelParam)
+          ? rawSidePanelParam[rawSidePanelParam.length - 1]
+          : rawSidePanelParam;
+        this.sidePanelEnabled = resolveSidePanelEnabled(
+          sidePanelParam != null
+            ? String(sidePanelParam)
+            : (searchParams?.getAll(SIDE_PANEL_FLAG_ID).pop() ??
+                urlSearchParams.getAll(SIDE_PANEL_FLAG_ID).pop()),
+        );
         this.navigationEvent = {...params, ...queryParams};
         this.update(this.navigationEvent);
       });

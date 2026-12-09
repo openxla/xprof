@@ -33,6 +33,7 @@ xprof_ng_module(
         "trace_viewer_container.ng.html",
     ],
     deps = [
+        ":comments_panel",
         "//:node_modules/@angular/common",
         "//:node_modules/@angular/core",
         "//:node_modules/@angular/forms",

@@ -254,6 +254,11 @@
           class="right-panel-card"
           role="complementary"
           aria-label="Right Side Panel">
+          @if (rightSidePanelEnabled && activeRightSidePanelTab === commentsTabId) {
+            <comments-panel
+              (closePanel)="activeRightSidePanelTabChange.emit(null)">
+            </comments-panel>
+          }
           <ng-content select="[rightSidePanelContent]"></ng-content>
         </div>
       </mat-drawer>
@@ -553,7 +558,7 @@
     </mat-drawer-container>
     <right-side-panel-rail
       *ngIf="rightSidePanelEnabled"
-      [tabs]="rightSidePanelTabs"
+      [tabs]="railTabs"
       [activeTab]="activeRightSidePanelTab"
       (activeTabChange)="activeRightSidePanelTabChange.emit($event)">
     </right-side-panel-rail>

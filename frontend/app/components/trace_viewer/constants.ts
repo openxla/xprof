@@ -126,6 +126,9 @@ export const MPMD_PIPELINE_VIEW_PARAM = 'mpmd_pipeline_view';
 /** Key for use_trace_viewer_v2 query param and local storage. */
 export const USE_TRACE_VIEWER_V2_KEY = 'use_trace_viewer_v2';
 
+/** Feature flag ID and URL query parameter for the Trace Viewer side panel. */
+export const SIDE_PANEL_FLAG_ID = 'enable_right_side_panel';
+
 /**
  * Tool name and label for stack trace page for cross-links.
  */

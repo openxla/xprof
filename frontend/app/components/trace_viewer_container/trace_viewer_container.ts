@@ -50,6 +50,7 @@ import {
   MouseMode,
   MouseModeStatusConfig,
 } from 'org_xprof/frontend/app/components/trace_viewer_v2/shortcuts';
+import {CommentsPanel} from './comments_panel';
 import {
   type AdjacentNodeInfo,
   type AdjacentNodesResponse,
@@ -129,6 +130,15 @@ export const DEFAULT_DRAWER_SIZE_PERCENT = 30;
  * handle remains permanently visible and interactive.
  */
 export const MIN_DRAWER_SIZE_PERCENT = 10;
+
+/** ID of the Comments tab, which is built into the right side panel. */
+export const COMMENTS_TAB_ID = 'comments';
+
+const COMMENTS_TAB: RightSidePanelTab = {
+  id: COMMENTS_TAB_ID,
+  icon: 'chat_bubble_outline',
+  label: 'Comments',
+};
 
 function clearDeprecatedStorageKeys(): void {
   for (const key of DEPRECATED_STORAGE_KEYS) {
@@ -467,6 +477,7 @@ declare interface TfTraceViewer {
     MatTabsModule,
     MatTooltipModule,
     NgxJsonViewerModule,
+    CommentsPanel,
     RightSidePanelRail,
   ],
 })
@@ -893,16 +904,25 @@ export class TraceViewerContainer
   @Input() customDrawerOpen = false;
   @Input() rightSidePanelOpen = false;
   @Input() rightSidePanelEnabled = false;
+  /** Tabs of the host. They are shown after the built-in Comments tab. */
   @Input() rightSidePanelTabs: readonly RightSidePanelTab[] = [];
   @Input() activeRightSidePanelTab: string | null = null;
   @Output()
   readonly activeRightSidePanelTabChange = new EventEmitter<string | null>();
+
+  protected readonly commentsTabId = COMMENTS_TAB_ID;
+  /** The built-in Comments tab followed by the tabs of the host. */
+  protected railTabs: readonly RightSidePanelTab[] = [COMMENTS_TAB];
 
   get isRightSidePanelOpen(): boolean {
     return (
       this.rightSidePanelOpen ||
       (this.rightSidePanelEnabled && this.activeRightSidePanelTab !== null)
     );
+  }
+
+  private updateRailTabs(): void {
+    this.railTabs = [COMMENTS_TAB, ...this.rightSidePanelTabs];
   }
 
   get isDrawerVisible(): boolean {
@@ -1234,6 +1254,9 @@ export class TraceViewerContainer
             this.activeRightSidePanelTabChange.emit(null);
           }
         });
+    }
+    if (changes['rightSidePanelTabs']) {
+      this.updateRailTabs();
     }
     if (changes['selectedEvent']) {
       const prevId = getSelectedEventId(changes['selectedEvent'].previousValue);

@@ -256,6 +256,7 @@
           aria-label="Right Side Panel">
           @if (rightSidePanelEnabled && activeRightSidePanelTab === commentsTabId) {
             <comments-panel
+              [sessionId]="commentsSessionId"
               (closePanel)="activeRightSidePanelTabChange.emit(null)">
             </comments-panel>
           }

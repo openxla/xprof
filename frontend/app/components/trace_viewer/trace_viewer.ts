@@ -316,6 +316,11 @@ export class TraceViewer implements OnInit, AfterViewInit, OnDestroy {
 
   url = '';
   sessionId = '';
+  /**
+   * ID of the session the comments of the trace belong to, or an empty string
+   * for a trace without a session, which has no comments.
+   */
+  commentsSessionId = '';
   pathPrefix = '';
   sourceCodeServiceIsAvailable = false;
   hostList: string[] = [];
@@ -848,6 +853,8 @@ export class TraceViewer implements OnInit, AfterViewInit, OnDestroy {
       this.traceViewerModule = await traceViewerV2Main({
         onFileUploadedToXprof: () => {
           this.currentJsonUrl = '';
+          // The uploaded trace does not belong to the session shown before.
+          this.commentsSessionId = '';
         },
       });
       if (this.isDestroyed) {
@@ -904,6 +911,14 @@ export class TraceViewer implements OnInit, AfterViewInit, OnDestroy {
     } else if ((event as Record<string, string>)['sessionId']) {
       this.sessionId = (event as Record<string, string>)['sessionId'];
     }
+    // Unlike `sessionId`, this does not keep the session of the previous
+    // trace when the new one has none.
+    this.commentsSessionId =
+      event.run ||
+      (event as Record<string, string>)['sessionId'] ||
+      event.session_path ||
+      event.run_path ||
+      '';
     const isStreaming = event.tag === 'trace_viewer@';
     const {currentHost, hostsString, isEmptyHostFilter} =
       this.resolveHostSelection(event, isStreaming);

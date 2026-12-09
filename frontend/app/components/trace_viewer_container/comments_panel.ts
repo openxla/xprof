@@ -15,10 +15,113 @@
  * limitations under the License.
  */
 
-import {ChangeDetectionStrategy, Component, output} from '@angular/core';
+import {
+  ChangeDetectionStrategy,
+  Component,
+  computed,
+  input,
+  linkedSignal,
+  output,
+} from '@angular/core';
 import {MatButtonModule} from '@angular/material/button';
 import {MatIconModule} from '@angular/material/icon';
 import {MatTooltipModule} from '@angular/material/tooltip';
+
+/**
+ * Reply entry inside a timeline comment thread.
+ *
+ * Part of the JSON stored in `localStorage`, so it is a `declare interface` to
+ * keep its property names from being renamed by the compiler.
+ */
+export declare interface CommentReply {
+  readonly id: number;
+  readonly author: string;
+  readonly createdAtMs: number;
+  readonly text: string;
+}
+
+/**
+ * Timeline comment thread anchored to an operation or trace view.
+ *
+ * Part of the JSON stored in `localStorage`, so it is a `declare interface` to
+ * keep its property names from being renamed by the compiler.
+ */
+export declare interface CommentThread {
+  readonly id: number;
+  readonly author: string;
+  readonly initials: string;
+  readonly createdAtMs: number;
+  readonly anchorOp: string;
+  readonly text: string;
+  readonly resolved: boolean;
+  readonly replies: readonly CommentReply[];
+}
+
+/** LocalStorage key prefix for per-session comments. */
+export const COMMENTS_STORAGE_PREFIX = 'xprof_trace_comments_v1_';
+
+/**
+ * Returns the `localStorage` key of the comments of a trace session, or
+ * `undefined` for a trace without a session ID (e.g. an uploaded file). Such
+ * traces would otherwise all share one key.
+ */
+function getStorageKey(sessionId: string): string | undefined {
+  return sessionId ? `${COMMENTS_STORAGE_PREFIX}${sessionId}` : undefined;
+}
+
+function readStorageItem(key: string): string | undefined {
+  try {
+    return window.localStorage.getItem(key) ?? undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function isCommentReply(value: unknown): value is CommentReply {
+  if (!value || typeof value !== 'object') return false;
+  const r = value as Record<string, unknown>;
+  return (
+    typeof r['id'] === 'number' &&
+    typeof r['author'] === 'string' &&
+    typeof r['createdAtMs'] === 'number' &&
+    typeof r['text'] === 'string'
+  );
+}
+
+function isCommentThread(value: unknown): value is CommentThread {
+  if (!value || typeof value !== 'object') return false;
+  const t = value as Record<string, unknown>;
+  return (
+    typeof t['id'] === 'number' &&
+    typeof t['author'] === 'string' &&
+    typeof t['initials'] === 'string' &&
+    typeof t['createdAtMs'] === 'number' &&
+    typeof t['anchorOp'] === 'string' &&
+    typeof t['text'] === 'string' &&
+    typeof t['resolved'] === 'boolean' &&
+    Array.isArray(t['replies']) &&
+    t['replies'].every(isCommentReply)
+  );
+}
+
+/** Loads persisted comments for a trace session from localStorage. */
+export function loadStoredComments(sessionId: string): CommentThread[] {
+  const key = getStorageKey(sessionId);
+  const raw = key ? readStorageItem(key) : undefined;
+  if (!raw) return [];
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter(isCommentThread);
+  } catch {
+    return [];
+  }
+}
+
+/** Returns how many persisted comments of a trace session are unresolved. */
+export function loadOpenCommentCount(sessionId: string): number {
+  return loadStoredComments(sessionId).filter((c) => !c.resolved).length;
+}
 
 /** Comments tab of the right side panel of `TraceViewerContainer`. */
 @Component({
@@ -30,5 +133,15 @@ import {MatTooltipModule} from '@angular/material/tooltip';
   imports: [MatButtonModule, MatIconModule, MatTooltipModule],
 })
 export class CommentsPanel {
+  /** ID of the trace session. A trace without one cannot have comments. */
+  readonly sessionId = input('');
   readonly closePanel = output<void>();
+
+  protected readonly comments = linkedSignal<readonly CommentThread[]>(() =>
+    loadStoredComments(this.sessionId()),
+  );
+
+  protected readonly openCount = computed(
+    () => this.comments().filter((c) => !c.resolved).length,
+  );
 }

@@ -50,7 +50,7 @@ import {
   MouseMode,
   MouseModeStatusConfig,
 } from 'org_xprof/frontend/app/components/trace_viewer_v2/shortcuts';
-import {CommentsPanel} from './comments_panel';
+import {CommentsPanel, loadOpenCommentCount} from './comments_panel';
 import {
   type AdjacentNodeInfo,
   type AdjacentNodesResponse,
@@ -138,6 +138,8 @@ const COMMENTS_TAB: RightSidePanelTab = {
   id: COMMENTS_TAB_ID,
   icon: 'chat_bubble_outline',
   label: 'Comments',
+  badgeCount: 0,
+  badgeTone: 'info',
 };
 
 function clearDeprecatedStorageKeys(): void {
@@ -909,10 +911,16 @@ export class TraceViewerContainer
   @Input() activeRightSidePanelTab: string | null = null;
   @Output()
   readonly activeRightSidePanelTabChange = new EventEmitter<string | null>();
+  /**
+   * ID of the session whose comments the Comments tab shows. A trace without
+   * a session (e.g. an uploaded file) has no comments.
+   */
+  @Input() commentsSessionId = '';
 
   protected readonly commentsTabId = COMMENTS_TAB_ID;
   /** The built-in Comments tab followed by the tabs of the host. */
   protected railTabs: readonly RightSidePanelTab[] = [COMMENTS_TAB];
+  private openCommentCount = 0;
 
   get isRightSidePanelOpen(): boolean {
     return (
@@ -921,8 +929,17 @@ export class TraceViewerContainer
     );
   }
 
+  /** Shows the number of open comments on the Comments tab. */
+  protected setOpenCommentCount(count: number): void {
+    this.openCommentCount = count;
+    this.updateRailTabs();
+  }
+
   private updateRailTabs(): void {
-    this.railTabs = [COMMENTS_TAB, ...this.rightSidePanelTabs];
+    this.railTabs = [
+      {...COMMENTS_TAB, badgeCount: this.openCommentCount},
+      ...this.rightSidePanelTabs,
+    ];
   }
 
   get isDrawerVisible(): boolean {
@@ -1257,6 +1274,14 @@ export class TraceViewerContainer
     }
     if (changes['rightSidePanelTabs']) {
       this.updateRailTabs();
+    }
+    if (changes['commentsSessionId'] || changes['rightSidePanelEnabled']) {
+      // Comments are only read from storage while the panel is enabled.
+      this.setOpenCommentCount(
+        this.rightSidePanelEnabled
+          ? loadOpenCommentCount(this.commentsSessionId)
+          : 0,
+      );
     }
     if (changes['selectedEvent']) {
       const prevId = getSelectedEventId(changes['selectedEvent'].previousValue);

@@ -58,7 +58,38 @@
             <div class="comments-author">{{thread.author}}</div>
             <div class="comments-muted">{{timeAgo(thread.createdAtMs)}}</div>
           </div>
+          <button
+            mat-icon-button
+            class="comments-icon-btn"
+            type="button"
+            (click)="deletingId.set(thread.id)"
+            matTooltip="Delete"
+            aria-label="Delete comment">
+            <mat-icon aria-hidden="true">delete_outline</mat-icon>
+          </button>
         </div>
+
+        @if (deletingId() === thread.id) {
+          <div class="comments-confirm" role="alert">
+            <span class="comments-confirm-text">
+              Delete this comment{{thread.replies.length > 0 ? ' and its replies' : ''}}?
+            </span>
+            <button
+              mat-button
+              class="comments-cancel-btn"
+              type="button"
+              (click)="deletingId.set(undefined)">
+              Cancel
+            </button>
+            <button
+              mat-flat-button
+              class="comments-send-btn"
+              type="button"
+              (click)="deleteThread(thread)">
+              Delete
+            </button>
+          </div>
+        }
 
         @if (thread.anchorOp) {
           <span class="comments-op-tag">{{thread.anchorOp}}</span>

@@ -220,6 +220,11 @@ export class CommentsPanel {
     source: this.sessionId,
     computation: () => false,
   });
+  /** ID of the thread that asks to confirm its deletion. */
+  protected readonly deletingId = linkedSignal<string, number | undefined>({
+    source: this.sessionId,
+    computation: () => undefined,
+  });
 
   protected readonly openCount = computed(
     () => this.comments().filter((c) => !c.resolved).length,
@@ -265,6 +270,11 @@ export class CommentsPanel {
       },
       ...current,
     ]);
+  }
+
+  protected deleteThread(thread: CommentThread): void {
+    this.deletingId.set(undefined);
+    this.commitComments(this.comments().filter((c) => c.id !== thread.id));
   }
 
   private commitComments(updated: readonly CommentThread[]): void {

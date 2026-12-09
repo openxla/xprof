@@ -150,6 +150,30 @@ button.comments-send-btn.mat-mdc-unelevated-button {
   overflow-wrap: anywhere;
 }
 
+.comments-confirm {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 8px;
+  border-radius: 6px;
+  background: var(--mat-sys-surface-container, #f1f3f4);
+  color: var(--mat-sys-on-surface, #202124);
+  font-size: 11.5px;
+}
+
+.comments-confirm-text {
+  flex: 1;
+  min-width: 0;
+}
+
+button.comments-cancel-btn.mat-mdc-button {
+  min-width: 0;
+  height: 26px;
+  padding: 0 8px;
+  font-size: 11px;
+  line-height: 26px;
+}
+
 .comments-op-tag {
   align-self: flex-start;
   padding: 2px 7px;

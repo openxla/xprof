@@ -89,7 +89,14 @@ import {
 } from 'org_xprof/frontend/app/components/trace_viewer_v2/main';
 
 import {PipesModule} from 'org_xprof/frontend/app/pipes/pipes_module';
-import {fromEvent, interval, ReplaySubject, Subject, Subscription} from 'rxjs';
+import {
+  from,
+  fromEvent,
+  interval,
+  ReplaySubject,
+  Subject,
+  Subscription,
+} from 'rxjs';
 import {debounceTime, distinctUntilChanged, takeUntil} from 'rxjs/operators';
 
 export {
@@ -1208,6 +1215,26 @@ export class TraceViewerContainer
   }
 
   ngOnChanges(changes: SimpleChanges) {
+    if (
+      changes['rightSidePanelEnabled'] &&
+      !this.rightSidePanelEnabled &&
+      this.activeRightSidePanelTab !== null
+    ) {
+      // A tab that stays active would reopen by itself when the panel is
+      // enabled again. The host is told in a microtask, because it must not
+      // change the `activeRightSidePanelTab` binding during change detection.
+      from(Promise.resolve())
+        .pipe(takeUntil(this.destroyed))
+        .subscribe(() => {
+          // The panel may have been enabled again in the meantime.
+          if (
+            !this.rightSidePanelEnabled &&
+            this.activeRightSidePanelTab !== null
+          ) {
+            this.activeRightSidePanelTabChange.emit(null);
+          }
+        });
+    }
     if (changes['selectedEvent']) {
       const prevId = getSelectedEventId(changes['selectedEvent'].previousValue);
       const currId = getSelectedEventId(changes['selectedEvent'].currentValue);

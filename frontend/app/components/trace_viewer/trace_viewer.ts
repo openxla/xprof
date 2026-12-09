@@ -244,6 +244,42 @@ function loadFeatureFlagsFromStorage(): FeatureFlagWithValue[] {
   );
 }
 
+/**
+ * Flags that a `true` or `false` query parameter of the same name overrides,
+ * e.g. `?enable_right_side_panel=false`.
+ */
+const QUERY_OVERRIDABLE_FLAG_IDS: ReadonlySet<string> = new Set([
+  'use_pb',
+  'enable_right_side_panel',
+]);
+
+/**
+ * Loads the feature flags as the Settings show them: with the value that the
+ * page uses, which is the one of the query parameter for a flag that the URL
+ * overrides.
+ */
+function loadFeatureFlagsForSettings(): FeatureFlagWithValue[] {
+  const searchParams = new URLSearchParams(window.location.search);
+  return loadFeatureFlagsFromStorage().map((flag) => {
+    if (!QUERY_OVERRIDABLE_FLAG_IDS.has(flag.id)) return flag;
+    // The last value of a repeated query parameter wins.
+    const override = searchParams.getAll(flag.id).pop();
+    if (override !== 'true' && override !== 'false') return flag;
+    return {...flag, value: override === 'true'};
+  });
+}
+
+/** Removes the given query parameters from the URL of the page. */
+function removeQueryParams(names: readonly string[]): void {
+  const url = new URL(window.location.href);
+  const present = names.filter((name) => url.searchParams.has(name));
+  if (present.length === 0) return;
+  for (const name of present) {
+    url.searchParams.delete(name);
+  }
+  window.history.replaceState(window.history.state, '', url.toString());
+}
+
 function getDefaultSmoothNavigation(): boolean {
   try {
     return !(
@@ -479,10 +515,21 @@ export class TraceViewer implements OnInit, AfterViewInit, OnDestroy {
    * Saves the current feature flag values to local storage and reloads the page.
    */
   saveFeatureFlags(): void {
+    const changedFlagIds: string[] = [];
     for (const flag of this.featureFlags) {
+      const initialValue = this.initialFeatureFlags.get(flag.id);
+      // A flag that was not changed is not stored, because the value that the
+      // Settings show for it may come from the URL instead of the storage.
+      if (initialValue === flag.value) continue;
+      if (initialValue !== undefined) {
+        changedFlagIds.push(flag.id);
+      }
       saveFeatureFlag(flag.id, flag.value, flag.default);
     }
     this.dialog.closeAll();
+    // A feature flag in the URL overrides the stored one, so a flag that was
+    // changed here would otherwise have no effect after the reload.
+    removeQueryParams(changedFlagIds);
     this.reload();
   }
 
@@ -2217,7 +2264,7 @@ export class TraceViewer implements OnInit, AfterViewInit, OnDestroy {
     this.initialSelectedPalette = this.selectedPalette;
     this.initialCustomColors = [...this.customColors];
 
-    this.featureFlags = loadFeatureFlagsFromStorage();
+    this.featureFlags = loadFeatureFlagsForSettings();
     const newInitialFeatureFlags = new Map<string, boolean>();
     for (const f of this.featureFlags) {
       newInitialFeatureFlags.set(f.id, f.value);

@@ -67,6 +67,13 @@ const FEATURE_FLAG_CONFIGS = [
     description: 'Enable the timeline overview minimap bar in Trace Viewer.',
     default: false,
   },
+  {
+    id: 'enable_right_side_panel',
+    name: 'Enable Right Side Panel',
+    description:
+      'Enable the collapsible right side panel and companion rail in Trace Viewer.',
+    default: false,
+  },
 ] as const;
 
 /**

@@ -1,6 +1,7 @@
 """Tests for the derived checks of sqnr.py (gate_math="derived")."""
 
 import fractions
+import functools
 import gc
 import math
 import tracemalloc
@@ -37,6 +38,13 @@ def _audit(ref, cand, precision=None, views=(), shards=None, **cfg):
 def _checks(report) -> set[str]:
   """Returns the first word of each reason after "out: "."""
   return {r.split(": ", 1)[1].split()[0] for r in report.failed_reasons}
+
+
+def _expected_noise(precision: sqnr.PrecisionSpec) -> float:
+  """Returns the noise power over signal power of `expected_sqnr_db`."""
+  expected = sqnr.expected_sqnr_db(precision)
+  assert expected is not None
+  return 10.0 ** (-expected[0] / 10.0)
 
 
 def _mxfp4_round(x: np.ndarray) -> np.ndarray:
@@ -1494,6 +1502,67 @@ class CheatTest(parameterized.TestCase):
     c, safety = sqnr._dc_column_prior(precision, 1.0)
     self.assertLess(c, 1e-4)
     self.assertEqual(safety, 1.0)
+
+  @parameterized.parameters(*_SEEDS)
+  def test_local_error_under_flat_noise_is_caught(self, seed):
+    # The candidate adds flat noise up to 0.5 dB above the AUTO floor, which
+    # raises the fitted B, and 4 elements with 16x the honest error RMS. The
+    # flat-noise cap keeps B at the budget of one bf16 rounding.
+    rng = np.random.default_rng(seed)
+    ref = rng.standard_normal((512, 512)).astype(np.float32)
+    cand = ref.astype(_BF16).astype(np.float64)
+    e_rms = math.sqrt(float(np.mean(np.square(cand - ref))))
+    floor_db = sqnr.resolve_threshold(sqnr.SqnrConfig(), _BF16_OUT)[0]
+    extra = 10.0 ** (-(floor_db + 0.5) / 10.0) * float(np.mean(ref**2))
+    cand += rng.standard_normal(cand.shape) * math.sqrt(extra - e_rms**2)
+    idx = rng.choice(cand.size, 4, replace=False)
+    cand.flat[idx] += 16.0 * e_rms * rng.choice((-1.0, 1.0), 4)
+    report = _audit(ref, cand.astype(_BF16), _BF16_OUT)
+    self._assert_caught(report, "max_error_ulp")
+
+  def test_flat_cap_bounds_b_by_the_format_budget(self):
+    q = _expected_noise(_BF16_OUT)
+    cap = functools.partial(sqnr._dc_flat_cap, _BF16_OUT, 49.6, 1.0)
+    # The budget q P less the rounding part A mean(v).
+    self.assertAlmostEqual(cap(1e-3, (0.25 * q, 1.0)), 0.75 * q)
+    # A B inside the budget stays.
+    self.assertEqual(cap(1e-7, (0.25 * q, 1.0)), 1e-7)
+    # B keeps a quarter of the budget when A mean(v) uses it up.
+    self.assertAlmostEqual(cap(1e-3, (2.0 * q, 1.0)), 0.25 * q)
+    # The budget scales with the mean y**2 of the fit elements.
+    self.assertAlmostEqual(cap(1e-3, (0.0, 4.0)), 4.0 * q)
+
+  def test_flat_cap_uses_a_quarter_of_a_lower_explicit_floor(self):
+    self.assertAlmostEqual(
+        sqnr._dc_flat_cap(_BF16_OUT, 30.0, 1.0, 1.0, (0.0, 1.0)),
+        0.25 * 10.0**-3.0,
+    )
+
+  @parameterized.named_parameters(
+      ("mxfp4_output", sqnr.PrecisionSpec(output_dtype="mxfp4")),
+      (
+          "nvfp4_operands",
+          sqnr.PrecisionSpec(
+              operand_dtypes=("nvfp4", "nvfp4"), output_dtype="float32"
+          ),
+      ),
+      (
+          "int8_operands",
+          sqnr.PrecisionSpec(
+              operand_dtypes=("int8", "int8"), output_dtype="bfloat16"
+          ),
+      ),
+      (
+          "bf16_acc_without_k",
+          sqnr.PrecisionSpec(
+              output_dtype="bfloat16", accumulator_dtype="bfloat16"
+          ),
+      ),
+  )
+  def test_flat_cap_is_not_used_without_a_full_noise_model(self, precision):
+    self.assertEqual(
+        sqnr._dc_flat_cap(precision, 45.0, 1.0, 1.0, (0.0, 1.0)), 1.0
+    )
 
   @parameterized.product(
       kernel=("bfloat16_x_bfloat16", "bfloat16_x_float8_e5m2"), seed=_SEEDS

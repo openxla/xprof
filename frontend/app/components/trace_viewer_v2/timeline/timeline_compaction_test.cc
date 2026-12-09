@@ -286,6 +286,26 @@ void AppendPackedTimestamps(FlameChartTimelineData& data, size_t count,
   }
 }
 
+enum class UnpackedLevelLayout { kContiguous, kNonContiguous };
+
+void AppendUnpackedLevel(
+    FlameChartTimelineData& data, int level, size_t count,
+    UnpackedLevelLayout layout = UnpackedLevelLayout::kContiguous) {
+  for (size_t i = 0; i < count; ++i) {
+    const int idx = static_cast<int>(data.entry_start_times.size());
+    data.entry_levels.push_back(level);
+    data.entry_start_times.push_back(static_cast<double>(i) * 10.0);
+    data.entry_total_times.push_back(2.0);
+    data.entry_name_indices.push_back(1u);
+    if (layout == UnpackedLevelLayout::kNonContiguous) {
+      data.level_event_indices.push_back(idx);
+    }
+  }
+  data.level_offsets.push_back(layout == UnpackedLevelLayout::kNonContiguous
+                                   ? data.level_event_indices.size()
+                                   : data.entry_start_times.size());
+}
+
 void ConfigureCompactionBudget(Timeline& timeline, size_t max_entries = 16,
                                size_t max_bytes = 0) {
   timeline.set_incremental_fetch_enabled(true);
@@ -3492,6 +3512,709 @@ TEST_F(TimelineCompactionImGuiFixture,
   timeline_.set_full_fidelity_mode(true);
   ASSERT_TRUE(timeline_.RestoreSavedFullOverview());
   EXPECT_THAT(timeline_, HasOverviewFlags(kCompactedOverview));
+}
+
+TEST(TimelineCompactionTest,
+     OverviewCompactionProtectsVisibleExpandedTracksAndCompactsCollapsed) {
+  FlameChartTimelineData data;
+  data.interned_string_pool = {"", "op"};
+  Group p0 = MakeProcessGroup("Device 0", /*start_level=*/0, /*level_count=*/5,
+                              /*expanded=*/true, /*pid=*/1);
+  p0.has_children = true;
+  p0.child_indices = {1, 2, 3};
+  Group xla_ops = MakeThreadGroup("XLA Ops", /*parent_index=*/0,
+                                  /*start_level=*/0, /*level_count=*/2,
+                                  /*expanded=*/true, /*pid=*/1, /*tid=*/10);
+  // Single-level leaf track under an expanded process is not collapsible even
+  // when `expanded` is false.
+  Group single_level = MakeThreadGroup("Framework Ops", /*parent_index=*/0,
+                                       /*start_level=*/2, /*level_count=*/1,
+                                       /*expanded=*/false, /*pid=*/1,
+                                       /*tid=*/11);
+  Group collapsed_multi =
+      MakeThreadGroup("Framework Name Scope", /*parent_index=*/0,
+                      /*start_level=*/3, /*level_count=*/2,
+                      /*expanded=*/false, /*pid=*/1, /*tid=*/12);
+  Group p1 = MakeProcessGroup("Device 1", /*start_level=*/5, /*level_count=*/1,
+                              /*expanded=*/false, /*pid=*/2);
+  p1.has_children = true;
+  p1.child_indices = {5};
+  Group hidden_track = MakeThreadGroup("XLA Ops", /*parent_index=*/4,
+                                       /*start_level=*/5, /*level_count=*/1,
+                                       /*expanded=*/true, /*pid=*/2,
+                                       /*tid=*/20);
+  data.groups = {p0, xla_ops, single_level, collapsed_multi, p1, hidden_track};
+  data.level_offsets.push_back(0);
+  AppendUnpackedLevel(data, /*level=*/0, 300);
+  AppendUnpackedLevel(data, /*level=*/1, 300);
+  AppendUnpackedLevel(data, /*level=*/2, 200);
+  AppendUnpackedLevel(data, /*level=*/3, 400);
+  AppendUnpackedLevel(data, /*level=*/4, 400);
+  AppendUnpackedLevel(data, /*level=*/5, 500);
+  ASSERT_EQ(data.total_events(), 2100u);
+
+  ColorPalette palette = ColorPalette::Default();
+  Timeline timeline(palette);
+  timeline.set_incremental_fetch_enabled(true);
+  // Allowance is entry_budget / 2 = 1000, covering levels 0..2 (800 rects).
+  timeline.set_max_uncompacted_overview_entries_for_test(2000);
+  timeline.set_is_compacted(false);
+  timeline.set_full_trace_loaded(true);
+  timeline.SetTimelineData(std::move(data));
+
+  timeline.MarkCurrentDataAsFullOverview(
+      Timeline::OverviewBudgetCompaction::kCompactIfOverBudget);
+
+  const auto& pyramids = timeline.level_mip_pyramids_for_test();
+  ASSERT_EQ(pyramids.size(), 6u);
+  for (int lvl = 0; lvl < 6; ++lvl) {
+    EXPECT_TRUE(pyramids[lvl].has_pyramid);
+    EXPECT_TRUE(pyramids[lvl].levels[0].tiles.empty());
+  }
+  // Visible expanded levels (and single-level leaf track) stay uncompacted.
+  EXPECT_FALSE(timeline.is_level_raw_events_compacted_for_test(0));
+  EXPECT_FALSE(timeline.is_level_raw_events_compacted_for_test(1));
+  EXPECT_FALSE(timeline.is_level_raw_events_compacted_for_test(2));
+  EXPECT_EQ(timeline.timeline_data().LevelEventCount(0), 300u);
+  EXPECT_EQ(timeline.timeline_data().LevelEventCount(1), 300u);
+  EXPECT_EQ(timeline.timeline_data().LevelEventCount(2), 200u);
+
+  // Collapsed multi-level track and track under collapsed process still compact
+  // to MIP tiles even though they lack the finest 2048-bin tier.
+  EXPECT_TRUE(timeline.is_level_raw_events_compacted_for_test(3));
+  EXPECT_TRUE(timeline.is_level_raw_events_compacted_for_test(4));
+  EXPECT_TRUE(timeline.is_level_raw_events_compacted_for_test(5));
+  EXPECT_LT(timeline.timeline_data().LevelEventCount(3), 400u);
+  EXPECT_LT(timeline.timeline_data().LevelEventCount(4), 400u);
+  EXPECT_LT(timeline.timeline_data().LevelEventCount(5), 500u);
+}
+
+TEST(TimelineCompactionTest,
+     OverviewCompactionExpandAllPrioritizesMissingFinestMipTierWithinCap) {
+  // 1. Default unpacked budget (200K) with "Expand all" exceeding the 100K
+  // protected cap: sparse (<2048-rect) expanded levels must take priority over
+  // earlier dense (>2048-rect) expanded levels that have a 2048-bin MIP tier.
+  constexpr size_t kDenseFirstCount = 40'000;
+  constexpr size_t kDenseSecondCount = 70'000;
+  constexpr int kSparseLevels = 110;
+  constexpr size_t kSparseLevelCount = 1'000;
+  constexpr int kTotalLevels = 2 + kSparseLevels;
+  constexpr size_t kTotalEvents =
+      kDenseFirstCount + kDenseSecondCount + kSparseLevels * kSparseLevelCount;
+  static_assert(kTotalEvents > Timeline::kMaxUncompactedOverviewStashEntries);
+
+  FlameChartTimelineData data;
+  data.interned_string_pool = {"", "op"};
+  data.entry_levels.reserve(kTotalEvents);
+  data.entry_start_times.reserve(kTotalEvents);
+  data.entry_total_times.reserve(kTotalEvents);
+  data.entry_name_indices.reserve(kTotalEvents);
+  data.level_offsets.reserve(kTotalLevels + 1);
+  data.level_offsets.push_back(0);
+
+  Group proc = MakeProcessGroup("All Expanded", /*start_level=*/0,
+                                /*level_count=*/kTotalLevels,
+                                /*expanded=*/true, /*pid=*/1);
+  proc.has_children = true;
+  data.groups.reserve(kTotalLevels + 1);
+  data.groups.push_back(proc);
+  for (int lvl = 0; lvl < kTotalLevels; ++lvl) {
+    data.groups[0].child_indices.push_back(lvl + 1);
+    data.groups.push_back(
+        MakeThreadGroup(absl::StrCat("Track_", lvl), /*parent_index=*/0,
+                        /*start_level=*/lvl, /*level_count=*/1,
+                        /*expanded=*/true, /*pid=*/1, /*tid=*/lvl + 1));
+  }
+  AppendUnpackedLevel(data, 0, kDenseFirstCount);
+  AppendUnpackedLevel(data, 1, kDenseSecondCount);
+  for (int i = 0; i < kSparseLevels; ++i) {
+    AppendUnpackedLevel(data, 2 + i, kSparseLevelCount);
+  }
+
+  ColorPalette palette = ColorPalette::Default();
+  Timeline timeline(palette);
+  timeline.set_incremental_fetch_enabled(true);
+  timeline.set_is_compacted(false);
+  timeline.set_full_trace_loaded(true);
+  timeline.SetTimelineData(std::move(data));
+
+  timeline.MarkCurrentDataAsFullOverview(
+      Timeline::OverviewBudgetCompaction::kCompactIfOverBudget);
+
+  const auto& pyramids = timeline.level_mip_pyramids_for_test();
+  ASSERT_EQ(pyramids.size(), static_cast<size_t>(kTotalLevels));
+  EXPECT_FALSE(pyramids[0].levels[0].tiles.empty());
+  EXPECT_FALSE(pyramids[1].levels[0].tiles.empty());
+  EXPECT_TRUE(timeline.is_level_raw_events_compacted_for_test(0));
+  EXPECT_TRUE(timeline.is_level_raw_events_compacted_for_test(1));
+  EXPECT_LT(timeline.timeline_data().LevelEventCount(0), kDenseFirstCount);
+  EXPECT_LT(timeline.timeline_data().LevelEventCount(1), kDenseSecondCount);
+
+  size_t protected_raw_entries = 0;
+  for (int i = 0; i < kSparseLevels; ++i) {
+    const int lvl = 2 + i;
+    EXPECT_TRUE(pyramids[lvl].levels[0].tiles.empty());
+    if (i < 100) {
+      EXPECT_FALSE(timeline.is_level_raw_events_compacted_for_test(lvl));
+      EXPECT_EQ(timeline.timeline_data().LevelEventCount(lvl),
+                kSparseLevelCount);
+      protected_raw_entries += timeline.timeline_data().LevelEventCount(lvl);
+    } else {
+      EXPECT_TRUE(timeline.is_level_raw_events_compacted_for_test(lvl));
+      EXPECT_LT(timeline.timeline_data().LevelEventCount(lvl),
+                kSparseLevelCount);
+    }
+  }
+  EXPECT_EQ(protected_raw_entries, Timeline::kMaxProtectedExpandedRawEntries);
+  EXPECT_LT(timeline.GetEntryCount(), kTotalEvents);
+
+  // 2. Remaining allowance after protecting sparse expanded levels is granted
+  // to dense expanded levels that fit, skipping larger ones that do not.
+  FlameChartTimelineData mixed;
+  mixed.interned_string_pool = {"", "op"};
+  mixed.level_offsets.push_back(0);
+  Group mixed_proc = MakeProcessGroup("Mixed", /*start_level=*/0,
+                                      /*level_count=*/5, /*expanded=*/true,
+                                      /*pid=*/1);
+  mixed_proc.has_children = true;
+  mixed_proc.child_indices = {1, 2, 3, 4};
+  mixed.groups = {
+      mixed_proc,
+      MakeThreadGroup("DenseFits", 0, 0, 1, /*expanded=*/true, 1, 1),
+      MakeThreadGroup("DenseTooBig", 0, 1, 1, /*expanded=*/true, 1, 2),
+      MakeThreadGroup("SparseExpanded", 0, 2, 1, /*expanded=*/true, 1, 3),
+      MakeThreadGroup("CollapsedFiller", 0, 3, 2, /*expanded=*/false, 1, 4),
+  };
+  AppendUnpackedLevel(mixed, 0, 3000);
+  AppendUnpackedLevel(mixed, 1, 4000);
+  AppendUnpackedLevel(mixed, 2, 500);
+  AppendUnpackedLevel(mixed, 3, 5000);
+  AppendUnpackedLevel(mixed, 4, 0);
+
+  Timeline mixed_timeline(palette);
+  mixed_timeline.set_incremental_fetch_enabled(true);
+  // Allowance is 12000 / 2 = 6000: SparseExpanded (500) + DenseFits (3000) fit,
+  // leaving 2500 < DenseTooBig (4000).
+  mixed_timeline.set_max_uncompacted_overview_entries_for_test(12'000);
+  mixed_timeline.set_is_compacted(false);
+  mixed_timeline.SetTimelineData(std::move(mixed));
+  mixed_timeline.MarkCurrentDataAsFullOverview(
+      Timeline::OverviewBudgetCompaction::kCompactIfOverBudget);
+
+  EXPECT_FALSE(mixed_timeline.is_level_raw_events_compacted_for_test(2));
+  EXPECT_FALSE(mixed_timeline.is_level_raw_events_compacted_for_test(0));
+  EXPECT_TRUE(mixed_timeline.is_level_raw_events_compacted_for_test(1));
+  EXPECT_TRUE(mixed_timeline.is_level_raw_events_compacted_for_test(3));
+}
+
+TEST(TimelineCompactionTest,
+     OverviewCompactionPreservesFlagsStashAndZoomReplayWhenExpandedProtected) {
+  FlameChartTimelineData data;
+  data.interned_string_pool = {"", "op"};
+  Group p0 = MakeProcessGroup("Device 0", /*start_level=*/0, /*level_count=*/3,
+                              /*expanded=*/true, /*pid=*/1);
+  p0.has_children = true;
+  p0.child_indices = {1, 2};
+  Group xla_ops = MakeThreadGroup("XLA Ops", /*parent_index=*/0,
+                                  /*start_level=*/0, /*level_count=*/1,
+                                  /*expanded=*/true, /*pid=*/1, /*tid=*/10);
+  Group fw_ns = MakeThreadGroup("Framework Name Scope", /*parent_index=*/0,
+                                /*start_level=*/1, /*level_count=*/2,
+                                /*expanded=*/false, /*pid=*/1, /*tid=*/11);
+  Group p1 = MakeProcessGroup("Device 1", /*start_level=*/3, /*level_count=*/1,
+                              /*expanded=*/false, /*pid=*/2);
+  p1.has_children = true;
+  p1.child_indices = {4};
+  Group p1_ops = MakeThreadGroup("XLA Ops", /*parent_index=*/3,
+                                 /*start_level=*/3, /*level_count=*/1,
+                                 /*expanded=*/true, /*pid=*/2, /*tid=*/20);
+  data.groups = {p0, xla_ops, fw_ns, p1, p1_ops};
+  data.level_offsets.push_back(0);
+  AppendUnpackedLevel(data, /*level=*/0, 300,
+                      UnpackedLevelLayout::kNonContiguous);
+  AppendUnpackedLevel(data, /*level=*/1, 400,
+                      UnpackedLevelLayout::kNonContiguous);
+  AppendUnpackedLevel(data, /*level=*/2, 400,
+                      UnpackedLevelLayout::kNonContiguous);
+  AppendUnpackedLevel(data, /*level=*/3, 400,
+                      UnpackedLevelLayout::kNonContiguous);
+  ASSERT_FALSE(data.HasContiguousLevelOrder());
+
+  ColorPalette palette = ColorPalette::Default();
+  Timeline timeline(palette);
+  timeline.set_incremental_fetch_enabled(true);
+  timeline.set_max_uncompacted_overview_entries_for_test(1000);
+  timeline.set_full_trace_loaded(true);
+  timeline.set_is_compacted(false);
+  timeline.set_window_at_full_resolution(true);
+  timeline.set_data_time_range({0.0, 4000.0});
+  timeline.set_fetched_data_time_range({0.0, 4000.0});
+  timeline.SetVisibleRange({0.0, 4000.0}, /*animate=*/false);
+  timeline.SetTimelineData(std::move(data));
+
+  timeline.MarkCurrentDataAsFullOverview(
+      Timeline::OverviewBudgetCompaction::kCompactIfOverBudget);
+
+  EXPECT_THAT(timeline, HasOverviewFlags(kCompactedOverview));
+  EXPECT_FALSE(timeline.is_level_raw_events_compacted_for_test(0));
+  EXPECT_EQ(timeline.timeline_data().LevelEventCount(0), 300u);
+  EXPECT_TRUE(timeline.is_level_raw_events_compacted_for_test(1));
+  EXPECT_TRUE(timeline.is_level_raw_events_compacted_for_test(2));
+  EXPECT_TRUE(timeline.is_level_raw_events_compacted_for_test(3));
+
+  // Zoom-in refetch must still trigger cleanly.
+  bool fetch_requested = false;
+  timeline.set_event_callback([&](absl::string_view type, const EventData&) {
+    if (type == kFetchData) {
+      fetch_requested = true;
+    }
+  });
+  timeline.set_is_incremental_loading(false);
+  timeline.SetVisibleRange({0.0, 500.0}, /*animate=*/false);
+  timeline.MaybeRequestData();
+  EXPECT_TRUE(fetch_requested);
+
+  // Stash succeeds even when the stash entry limit sits below the retained
+  // entry count because collapsed levels keep HasRawEventsCompactedLevels()
+  // true.
+  timeline.set_max_uncompacted_overview_entries_for_test(10);
+  ASSERT_GT(timeline.GetEntryCount(), 10u);
+  timeline.PrepareForFilteredRefetch();
+  timeline.ReleaseTimelineEntriesPreservingState();
+  ASSERT_TRUE(timeline.HasSavedFullOverview());
+
+  ASSERT_TRUE(timeline.RestoreSavedFullOverview());
+  EXPECT_THAT(timeline, HasOverviewFlags(kCompactedOverview));
+  EXPECT_FALSE(timeline.is_level_raw_events_compacted_for_test(0));
+  EXPECT_EQ(timeline.timeline_data().LevelEventCount(0), 300u);
+  EXPECT_TRUE(timeline.is_level_raw_events_compacted_for_test(1));
+}
+
+TEST(TimelineCompactionTest,
+     OverviewCompactionDisablesProtectionOnByteBudgetAndTinyEntryBudget) {
+  auto make_data = [](size_t expanded_count, size_t collapsed_count) {
+    FlameChartTimelineData data;
+    data.interned_string_pool = {"", "op"};
+    Group proc = MakeProcessGroup("Device 0", /*start_level=*/0,
+                                  /*level_count=*/3, /*expanded=*/true,
+                                  /*pid=*/1);
+    proc.has_children = true;
+    proc.child_indices = {1, 2};
+    data.groups = {
+        proc,
+        MakeThreadGroup("XLA Ops", /*parent_index=*/0, /*start_level=*/0,
+                        /*level_count=*/1, /*expanded=*/true, /*pid=*/1,
+                        /*tid=*/10),
+        MakeThreadGroup("Framework Name Scope", /*parent_index=*/0,
+                        /*start_level=*/1, /*level_count=*/2,
+                        /*expanded=*/false, /*pid=*/1, /*tid=*/11),
+    };
+    data.level_offsets.push_back(0);
+    AppendUnpackedLevel(data, 0, expanded_count);
+    AppendUnpackedLevel(data, 1, collapsed_count);
+    AppendUnpackedLevel(data, 2, 0);
+    return data;
+  };
+
+  ColorPalette palette = ColorPalette::Default();
+  auto run_case = [&](size_t entry_budget, std::optional<size_t> max_bytes,
+                      bool byte_offset_minus_one, bool expect_lvl0_compacted) {
+    Timeline timeline(palette);
+    timeline.set_incremental_fetch_enabled(true);
+    timeline.set_is_compacted(false);
+    timeline.set_full_trace_loaded(true);
+    timeline.SetTimelineData(make_data(/*expanded_count=*/300,
+                                       /*collapsed_count=*/700));
+    const size_t retained = timeline.EstimateRetainedEntryBytes();
+    ASSERT_GT(retained, 1u);
+    timeline.set_max_uncompacted_overview_entries_for_test(entry_budget);
+    if (max_bytes.has_value()) {
+      timeline.set_max_uncompacted_overview_bytes_for_test(*max_bytes);
+    } else {
+      timeline.set_max_uncompacted_overview_bytes_for_test(
+          byte_offset_minus_one ? retained - 1 : retained);
+    }
+    timeline.MarkCurrentDataAsFullOverview(
+        Timeline::OverviewBudgetCompaction::kCompactIfOverBudget);
+    EXPECT_TRUE(timeline.is_compacted());
+    EXPECT_FALSE(timeline.full_trace_loaded());
+    EXPECT_EQ(timeline.is_level_raw_events_compacted_for_test(0),
+              expect_lvl0_compacted);
+    if (expect_lvl0_compacted) {
+      EXPECT_LT(timeline.timeline_data().LevelEventCount(0), 300u);
+    } else {
+      EXPECT_EQ(timeline.timeline_data().LevelEventCount(0), 300u);
+    }
+    EXPECT_TRUE(timeline.is_level_raw_events_compacted_for_test(1));
+  };
+
+  // 1. Byte-budget-only overflow (old_n <= entry_budget): no raw protection.
+  {
+    SCOPED_TRACE("byte_budget_only");
+    ASSERT_NO_FATAL_FAILURE(run_case(/*entry_budget=*/2000, std::nullopt,
+                                     /*byte_offset_minus_one=*/true,
+                                     /*expect_lvl0_compacted=*/true));
+  }
+  // 2. Dual-budget overflow (old_n > entry_budget && bytes > limit): must NOT
+  //    bypass the byte budget even though entry_budget / 2 = 400 >= 300.
+  {
+    SCOPED_TRACE("dual_budget_overflow");
+    ASSERT_NO_FATAL_FAILURE(run_case(/*entry_budget=*/800, std::nullopt,
+                                     /*byte_offset_minus_one=*/true,
+                                     /*expect_lvl0_compacted=*/true));
+  }
+  // 3. Exact byte-budget boundary with entry overflow still protects level 0.
+  {
+    SCOPED_TRACE("entry_overflow_at_exact_byte_budget");
+    ASSERT_NO_FATAL_FAILURE(run_case(/*entry_budget=*/800, std::nullopt,
+                                     /*byte_offset_minus_one=*/false,
+                                     /*expect_lvl0_compacted=*/false));
+  }
+  // 4. Zero byte budget with entry overflow disables protection.
+  {
+    SCOPED_TRACE("zero_byte_budget");
+    ASSERT_NO_FATAL_FAILURE(run_case(/*entry_budget=*/800, /*max_bytes=*/0u,
+                                     /*byte_offset_minus_one=*/false,
+                                     /*expect_lvl0_compacted=*/true));
+  }
+  // 5. Tiny entry budgets (0 and 1) disable protection without underflow.
+  {
+    SCOPED_TRACE("entry_budget_one");
+    ASSERT_NO_FATAL_FAILURE(run_case(
+        /*entry_budget=*/1, Timeline::kDefaultMaxUncompactedOverviewBytes,
+        /*byte_offset_minus_one=*/false,
+        /*expect_lvl0_compacted=*/true));
+  }
+  {
+    SCOPED_TRACE("entry_budget_zero");
+    ASSERT_NO_FATAL_FAILURE(run_case(
+        /*entry_budget=*/0, Timeline::kDefaultMaxUncompactedOverviewBytes,
+        /*byte_offset_minus_one=*/false,
+        /*expect_lvl0_compacted=*/true));
+  }
+}
+
+TEST(
+    TimelineCompactionTest,
+    OverviewCompactionShortUncompactableLevelsDoNotConsumeProtectionAllowance) {
+  // 4 short uncompactable visible expanded levels (30 rects each = 120,
+  // !has_pyramid), 1 visible expanded compactable level (80 rects,
+  // has_pyramid), and 1 collapsed compactable level (300 rects, has_pyramid).
+  // With entry budget 300 (allowance = 150), short + sparse (200) > allowance,
+  // yet sparse (80) <= allowance must stay uncompacted because !has_pyramid
+  // levels are preserved unconditionally without consuming allowance.
+  FlameChartTimelineData data;
+  data.interned_string_pool = {"", "op"};
+  Group proc = MakeProcessGroup("Device 0", /*start_level=*/0,
+                                /*level_count=*/7, /*expanded=*/true,
+                                /*pid=*/1);
+  proc.has_children = true;
+  proc.child_indices = {1, 2, 3, 4, 5, 6};
+  data.groups.push_back(proc);
+  for (int lvl = 0; lvl < 5; ++lvl) {
+    data.groups.push_back(
+        MakeThreadGroup(absl::StrCat("Track_", lvl), /*parent_index=*/0,
+                        /*start_level=*/lvl, /*level_count=*/1,
+                        /*expanded=*/true, /*pid=*/1, /*tid=*/lvl + 1));
+  }
+  data.groups.push_back(MakeThreadGroup("Collapsed", /*parent_index=*/0,
+                                        /*start_level=*/5, /*level_count=*/2,
+                                        /*expanded=*/false, /*pid=*/1,
+                                        /*tid=*/6));
+  data.level_offsets.push_back(0);
+  for (int lvl = 0; lvl < 4; ++lvl) {
+    AppendUnpackedLevel(data, lvl, 30u);
+  }
+  AppendUnpackedLevel(data, 4, 80u);
+  AppendUnpackedLevel(data, 5, 300u);
+  AppendUnpackedLevel(data, 6, 0u);
+
+  ColorPalette palette = ColorPalette::Default();
+  Timeline timeline(palette);
+  timeline.set_incremental_fetch_enabled(true);
+  timeline.set_max_uncompacted_overview_entries_for_test(300);
+  timeline.set_is_compacted(false);
+  timeline.set_full_trace_loaded(true);
+  timeline.SetTimelineData(std::move(data));
+  ASSERT_FALSE(timeline.level_mip_pyramids_for_test()[0].has_pyramid);
+  ASSERT_TRUE(timeline.level_mip_pyramids_for_test()[4].has_pyramid);
+  ASSERT_TRUE(timeline.level_mip_pyramids_for_test()[5].has_pyramid);
+
+  timeline.MarkCurrentDataAsFullOverview(
+      Timeline::OverviewBudgetCompaction::kCompactIfOverBudget);
+  EXPECT_TRUE(timeline.is_compacted());
+  EXPECT_FALSE(timeline.full_trace_loaded());
+  EXPECT_FALSE(timeline.is_level_raw_events_compacted_for_test(4));
+  EXPECT_EQ(timeline.timeline_data().LevelEventCount(4), 80u);
+  EXPECT_TRUE(timeline.is_level_raw_events_compacted_for_test(5));
+}
+
+TEST(TimelineCompactionTest,
+     OverviewCompactionRetriesWithoutProtectionWhenShortLevelsPreventDrop) {
+  auto make_short_plus_one_pyramid_data = []() {
+    // 4 short uncompactable levels (30 rects each = 120, !has_pyramid) plus 1
+    // visible expanded compactable level (80 rects, has_pyramid) = 200 total.
+    FlameChartTimelineData data;
+    data.interned_string_pool = {"", "op"};
+    Group proc = MakeProcessGroup("Device 0", /*start_level=*/0,
+                                  /*level_count=*/5, /*expanded=*/true,
+                                  /*pid=*/1);
+    proc.has_children = true;
+    proc.child_indices = {1, 2, 3, 4, 5};
+    data.groups.push_back(proc);
+    for (int lvl = 0; lvl < 5; ++lvl) {
+      data.groups.push_back(
+          MakeThreadGroup(absl::StrCat("Track_", lvl), /*parent_index=*/0,
+                          /*start_level=*/lvl, /*level_count=*/1,
+                          /*expanded=*/true, /*pid=*/1, /*tid=*/lvl + 1));
+    }
+    data.level_offsets.push_back(0);
+    for (int lvl = 0; lvl < 5; ++lvl) {
+      AppendUnpackedLevel(data, lvl, lvl < 4 ? 30u : 80u);
+    }
+    return data;
+  };
+
+  ColorPalette palette = ColorPalette::Default();
+  // 1. MarkCurrentDataAsFullOverview retries with allowance 0 when protecting
+  //    the lone 80-rect pyramid level (80 <= 180 / 2) would drop zero rects.
+  Timeline live_tl(palette);
+  live_tl.set_incremental_fetch_enabled(true);
+  live_tl.set_max_uncompacted_overview_entries_for_test(180);
+  live_tl.set_is_compacted(false);
+  live_tl.set_full_trace_loaded(true);
+  live_tl.SetTimelineData(make_short_plus_one_pyramid_data());
+  ASSERT_FALSE(live_tl.level_mip_pyramids_for_test()[0].has_pyramid);
+  ASSERT_TRUE(live_tl.level_mip_pyramids_for_test()[4].has_pyramid);
+
+  live_tl.MarkCurrentDataAsFullOverview(
+      Timeline::OverviewBudgetCompaction::kCompactIfOverBudget);
+  EXPECT_TRUE(live_tl.is_compacted());
+  EXPECT_FALSE(live_tl.full_trace_loaded());
+  EXPECT_TRUE(live_tl.is_level_raw_events_compacted_for_test(4));
+  EXPECT_LT(live_tl.timeline_data().LevelEventCount(4), 80u);
+  EXPECT_LT(live_tl.GetEntryCount(), 200u);
+
+  // 2. Stash compaction path (kStashSnapshot) also compacts level 4 instead of
+  //    dropping saved_full_overview_ when !has_pyramid levels push over limit.
+  Timeline stash_tl(palette);
+  stash_tl.set_incremental_fetch_enabled(true);
+  stash_tl.set_is_compacted(false);
+  stash_tl.SetTimelineData(make_short_plus_one_pyramid_data());
+  stash_tl.set_max_uncompacted_overview_entries_for_test(180);
+  stash_tl.set_is_compacted(true);
+  stash_tl.set_stash_full_overview_on_next_update(true);
+  stash_tl.ReleaseTimelineEntriesPreservingState();
+  ASSERT_TRUE(stash_tl.HasSavedFullOverview());
+  ASSERT_TRUE(stash_tl.RestoreSavedFullOverview());
+  EXPECT_TRUE(stash_tl.is_level_raw_events_compacted_for_test(4));
+  EXPECT_LT(stash_tl.GetEntryCount(), 200u);
+}
+
+TEST(TimelineCompactionTest,
+     OverviewCompactionPrioritizesThreeMipTiersAcrossExpandedLevels) {
+  auto make_tiered_data = [](size_t collapsed_filler) {
+    FlameChartTimelineData data;
+    data.interned_string_pool = {"", "op"};
+    Group proc = MakeProcessGroup("Device 0", /*start_level=*/0,
+                                  /*level_count=*/6, /*expanded=*/true,
+                                  /*pid=*/1);
+    proc.has_children = true;
+    proc.child_indices = {1, 2, 3, 4, 5};
+    // Intentionally place denser tiers above sparser tiers to verify bucket
+    // ordering beats top-to-bottom track order.
+    data.groups = {
+        proc,
+        MakeThreadGroup("FullPyramid_2500", 0, 0, 1, /*expanded=*/true, 1, 1),
+        MakeThreadGroup("MidTier_600", 0, 1, 1, /*expanded=*/true, 1, 2),
+        MakeThreadGroup("CoarseOnly_400", 0, 2, 1, /*expanded=*/true, 1, 3),
+        MakeThreadGroup("MidTier_800", 0, 3, 1, /*expanded=*/true, 1, 4),
+        MakeThreadGroup("CollapsedFiller", 0, 4, 2, /*expanded=*/false, 1, 5),
+    };
+    data.level_offsets.push_back(0);
+    AppendUnpackedLevel(data, 0, 2500);
+    AppendUnpackedLevel(data, 1, 600);
+    AppendUnpackedLevel(data, 2, 400);
+    AppendUnpackedLevel(data, 3, 800);
+    AppendUnpackedLevel(data, 4, collapsed_filler);
+    AppendUnpackedLevel(data, 5, 0);
+    return data;
+  };
+
+  ColorPalette palette = ColorPalette::Default();
+  // 1. Allowance = 600 (1200 / 2): CoarseOnly_400 (<= 512, levels[1] empty)
+  //    wins over earlier MidTier_600 (513..2048, has 512-bin tier).
+  {
+    Timeline timeline(palette);
+    timeline.set_incremental_fetch_enabled(true);
+    timeline.set_max_uncompacted_overview_entries_for_test(1200);
+    timeline.set_is_compacted(false);
+    timeline.SetTimelineData(make_tiered_data(/*collapsed_filler=*/1000));
+    const auto& pre_pyramids = timeline.level_mip_pyramids_for_test();
+    ASSERT_FALSE(pre_pyramids[0].levels[0].tiles.empty());
+    ASSERT_TRUE(pre_pyramids[1].levels[0].tiles.empty());
+    ASSERT_FALSE(pre_pyramids[1].levels[1].tiles.empty());
+    ASSERT_TRUE(pre_pyramids[2].levels[1].tiles.empty());
+    ASSERT_TRUE(pre_pyramids[3].levels[0].tiles.empty());
+    ASSERT_FALSE(pre_pyramids[3].levels[1].tiles.empty());
+
+    timeline.MarkCurrentDataAsFullOverview(
+        Timeline::OverviewBudgetCompaction::kCompactIfOverBudget);
+    EXPECT_FALSE(timeline.is_level_raw_events_compacted_for_test(2));
+    EXPECT_TRUE(timeline.is_level_raw_events_compacted_for_test(1));
+    EXPECT_TRUE(timeline.is_level_raw_events_compacted_for_test(3));
+    EXPECT_TRUE(timeline.is_level_raw_events_compacted_for_test(0));
+    EXPECT_TRUE(timeline.is_level_raw_events_compacted_for_test(4));
+  }
+  // 2. Allowance = 1200 (2400 / 2): CoarseOnly_400 + MidTier_600 fit (1000),
+  //    leaving 200 < MidTier_800 and FullPyramid_2500.
+  {
+    Timeline timeline(palette);
+    timeline.set_incremental_fetch_enabled(true);
+    timeline.set_max_uncompacted_overview_entries_for_test(2400);
+    timeline.set_is_compacted(false);
+    timeline.SetTimelineData(make_tiered_data(/*collapsed_filler=*/1000));
+    timeline.MarkCurrentDataAsFullOverview(
+        Timeline::OverviewBudgetCompaction::kCompactIfOverBudget);
+    EXPECT_FALSE(timeline.is_level_raw_events_compacted_for_test(2));
+    EXPECT_FALSE(timeline.is_level_raw_events_compacted_for_test(1));
+    EXPECT_TRUE(timeline.is_level_raw_events_compacted_for_test(3));
+    EXPECT_TRUE(timeline.is_level_raw_events_compacted_for_test(0));
+    EXPECT_TRUE(timeline.is_level_raw_events_compacted_for_test(4));
+  }
+  // 3. Allowance = 4500 (9000 / 2): all 3 tiers fit (4300 <= 4500) while the
+  //    collapsed filler still compacts.
+  {
+    Timeline timeline(palette);
+    timeline.set_incremental_fetch_enabled(true);
+    timeline.set_max_uncompacted_overview_entries_for_test(9000);
+    timeline.set_is_compacted(false);
+    timeline.SetTimelineData(make_tiered_data(/*collapsed_filler=*/5000));
+    timeline.MarkCurrentDataAsFullOverview(
+        Timeline::OverviewBudgetCompaction::kCompactIfOverBudget);
+    EXPECT_FALSE(timeline.is_level_raw_events_compacted_for_test(2));
+    EXPECT_FALSE(timeline.is_level_raw_events_compacted_for_test(1));
+    EXPECT_FALSE(timeline.is_level_raw_events_compacted_for_test(3));
+    EXPECT_FALSE(timeline.is_level_raw_events_compacted_for_test(0));
+    EXPECT_TRUE(timeline.is_level_raw_events_compacted_for_test(4));
+  }
+}
+
+TEST(TimelineCompactionTest,
+     OverviewCompactionCompactsVisibleCollapsedMultiLevelTrackWithinAllowance) {
+  FlameChartTimelineData data;
+  data.interned_string_pool = {"", "op"};
+  Group p0 = MakeProcessGroup("Device 0", /*start_level=*/0, /*level_count=*/4,
+                              /*expanded=*/true, /*pid=*/1);
+  p0.has_children = true;
+  p0.child_indices = {1, 2};
+  Group xla_ops = MakeThreadGroup("XLA Ops", /*parent_index=*/0,
+                                  /*start_level=*/0, /*level_count=*/2,
+                                  /*expanded=*/true, /*pid=*/1, /*tid=*/10);
+  Group collapsed_multi =
+      MakeThreadGroup("Framework Name Scope", /*parent_index=*/0,
+                      /*start_level=*/2, /*level_count=*/2,
+                      /*expanded=*/false, /*pid=*/1, /*tid=*/11);
+  Group p1 = MakeProcessGroup("Device 1", /*start_level=*/4, /*level_count=*/2,
+                              /*expanded=*/false, /*pid=*/2);
+  p1.has_children = true;
+  p1.child_indices = {4, 5};
+  Group hidden_small = MakeThreadGroup("Hidden Small", /*parent_index=*/3,
+                                       /*start_level=*/4, /*level_count=*/1,
+                                       /*expanded=*/true, /*pid=*/2,
+                                       /*tid=*/20);
+  Group hidden_filler = MakeThreadGroup("Hidden Filler", /*parent_index=*/3,
+                                        /*start_level=*/5, /*level_count=*/1,
+                                        /*expanded=*/true, /*pid=*/2,
+                                        /*tid=*/21);
+  data.groups = {p0, xla_ops, collapsed_multi, p1, hidden_small, hidden_filler};
+  data.level_offsets.push_back(0);
+  // Allowance is 2400 / 2 = 1200. After protecting levels 0..1 (400 rects),
+  // 800 rects remain — enough for levels 2..4 (600 rects total) to fit if the
+  // collapsed-track or visibility guards were bypassed.
+  AppendUnpackedLevel(data, /*level=*/0, 200);
+  AppendUnpackedLevel(data, /*level=*/1, 200);
+  AppendUnpackedLevel(data, /*level=*/2, 200);
+  AppendUnpackedLevel(data, /*level=*/3, 200);
+  AppendUnpackedLevel(data, /*level=*/4, 200);
+  AppendUnpackedLevel(data, /*level=*/5, 1500);
+  ASSERT_EQ(data.total_events(), 2500u);
+
+  ColorPalette palette = ColorPalette::Default();
+  Timeline timeline(palette);
+  timeline.set_incremental_fetch_enabled(true);
+  timeline.set_max_uncompacted_overview_entries_for_test(2400);
+  timeline.set_is_compacted(false);
+  timeline.set_full_trace_loaded(true);
+  timeline.SetTimelineData(std::move(data));
+
+  timeline.MarkCurrentDataAsFullOverview(
+      Timeline::OverviewBudgetCompaction::kCompactIfOverBudget);
+
+  EXPECT_FALSE(timeline.is_level_raw_events_compacted_for_test(0));
+  EXPECT_FALSE(timeline.is_level_raw_events_compacted_for_test(1));
+  EXPECT_EQ(timeline.timeline_data().LevelEventCount(0), 200u);
+  EXPECT_EQ(timeline.timeline_data().LevelEventCount(1), 200u);
+
+  EXPECT_TRUE(timeline.is_level_raw_events_compacted_for_test(2));
+  EXPECT_TRUE(timeline.is_level_raw_events_compacted_for_test(3));
+  EXPECT_TRUE(timeline.is_level_raw_events_compacted_for_test(4));
+  EXPECT_TRUE(timeline.is_level_raw_events_compacted_for_test(5));
+  EXPECT_LT(timeline.timeline_data().LevelEventCount(2), 200u);
+  EXPECT_LT(timeline.timeline_data().LevelEventCount(3), 200u);
+  EXPECT_LT(timeline.timeline_data().LevelEventCount(4), 200u);
+  EXPECT_LT(timeline.timeline_data().LevelEventCount(5), 1500u);
+}
+
+TEST(TimelineCompactionTest,
+     OverviewCompactionKeepsFullFidelityDowngradedWhenExpandedProtected) {
+  FlameChartTimelineData data;
+  data.interned_string_pool = {"", "op"};
+  Group p0 = MakeProcessGroup("Device 0", /*start_level=*/0, /*level_count=*/4,
+                              /*expanded=*/true, /*pid=*/1);
+  p0.has_children = true;
+  p0.child_indices = {1, 2};
+  Group xla_ops = MakeThreadGroup("XLA Ops", /*parent_index=*/0,
+                                  /*start_level=*/0, /*level_count=*/2,
+                                  /*expanded=*/true, /*pid=*/1, /*tid=*/10);
+  Group collapsed_multi =
+      MakeThreadGroup("Framework Name Scope", /*parent_index=*/0,
+                      /*start_level=*/2, /*level_count=*/2,
+                      /*expanded=*/false, /*pid=*/1, /*tid=*/11);
+  data.groups = {p0, xla_ops, collapsed_multi};
+  data.level_offsets.push_back(0);
+  AppendUnpackedLevel(data, /*level=*/0, 200);
+  AppendUnpackedLevel(data, /*level=*/1, 200);
+  AppendUnpackedLevel(data, /*level=*/2, 1100);
+  AppendUnpackedLevel(data, /*level=*/3, 1000);
+  ASSERT_EQ(data.total_events(), 2500u);
+
+  ColorPalette palette = ColorPalette::Default();
+  Timeline timeline(palette);
+  timeline.set_full_fidelity_mode(true);
+  timeline.set_max_uncompacted_overview_entries_for_test(2400);
+  timeline.UpdateTimelineData([&]() { return std::move(data); });
+
+  EXPECT_FALSE(timeline.full_fidelity_mode());
+  EXPECT_FALSE(timeline.HasFullFidelityStoreWithinBudget());
+  EXPECT_THAT(timeline, HasOverviewFlags(kCompactedOverview));
+  EXPECT_FALSE(timeline.is_level_raw_events_compacted_for_test(0));
+  EXPECT_FALSE(timeline.is_level_raw_events_compacted_for_test(1));
+  EXPECT_TRUE(timeline.is_level_raw_events_compacted_for_test(2));
+  EXPECT_TRUE(timeline.is_level_raw_events_compacted_for_test(3));
+  ASSERT_LE(timeline.GetEntryCount(), 2400u);
+
+  // Even if flags are reset after post-compaction count drops below budget,
+  // compacted collapsed levels prevent full-fidelity promotion across mark and
+  // restore.
+  timeline.set_full_fidelity_mode(true);
+  timeline.set_is_compacted(false);
+  EXPECT_FALSE(timeline.HasFullFidelityStoreWithinBudget());
+  timeline.MarkCurrentDataAsFullOverview(
+      Timeline::OverviewBudgetCompaction::kCompactIfOverBudget);
+  EXPECT_THAT(timeline, HasOverviewFlags(kCompactedOverview));
+  ASSERT_TRUE(timeline.RestoreSavedFullOverview());
+  EXPECT_THAT(timeline, HasOverviewFlags(kCompactedOverview));
 }
 }  // namespace
 }  // namespace testing

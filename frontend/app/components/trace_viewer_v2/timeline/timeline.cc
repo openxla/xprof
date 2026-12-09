@@ -4218,9 +4218,27 @@ struct CompactionIndexRemapper {
   }
 };
 
+bool IsVisibleExpandedFlameLevel(const FlameChartTimelineData& data,
+                                 const std::vector<bool>& group_visible,
+                                 int lvl) {
+  if (lvl < 0 || static_cast<size_t>(lvl) >= data.level_to_group_index.size()) {
+    return false;
+  }
+  const int32_t group_idx = data.level_to_group_index[lvl];
+  if (group_idx < 0 || static_cast<size_t>(group_idx) >= data.groups.size() ||
+      static_cast<size_t>(group_idx) >= group_visible.size() ||
+      !group_visible[static_cast<size_t>(group_idx)]) {
+    return false;
+  }
+  const Group& group = data.groups[static_cast<size_t>(group_idx)];
+  return group.type == Group::Type::kFlame && !group.has_children &&
+         (group.expanded || !IsGroupExpandable(group_idx, data));
+}
+
 CompactionKeptEntries CollectCompactionKeptEntries(
     const FlameChartTimelineData& data,
     absl::Span<const Timeline::LevelMipPyramid> level_mip_pyramids,
+    const std::vector<bool>& group_visible, size_t protected_raw_allowance,
     int selected_event_index, const EntryBitset& matching_event_indices,
     size_t old_n, bool had_contiguous) {
   CompactionKeptEntries result;
@@ -4234,11 +4252,55 @@ CompactionKeptEntries CollectCompactionKeptEntries(
   matching_event_indices.ForEachSetBit(keep_if_valid);
 
   const int total_lvls = data.total_levels();
+  // Protect raw rects strictly on visible expanded leaf flame tracks up to
+  // `protected_raw_allowance`. Collapsed multi-level tracks and collapsed
+  // processes always compact to MIP tiles so retained entries stay bounded and
+  // overview stashing keeps observing compacted levels. Prioritize expanded
+  // levels across three tiers so sparse tracks avoid snapping onto coarse
+  // summary tiles when many tracks are expanded:
+  //   0: coarsest tier only (`levels[1]` empty, <= 512 rects),
+  //   1: missing finest tier (`levels[0]` empty, 513..2048 rects),
+  //   2: full MIP pyramid (`> 2048` rects).
+  static_assert(Timeline::LevelMipPyramid::kNumMipLevels >= 2);
+  auto protection_bucket = [](const Timeline::LevelMipPyramid& pyramid) {
+    if (pyramid.levels[1].tiles.empty()) {
+      return 0;
+    }
+    if (pyramid.levels[0].tiles.empty()) {
+      return 1;
+    }
+    return 2;
+  };
+  std::vector<uint8_t> level_protected;
+  if (protected_raw_allowance > 0 && total_lvls > 0) {
+    level_protected.assign(total_lvls, 0);
+    size_t remaining_allowance = protected_raw_allowance;
+    for (int bucket = 0; bucket < 3 && remaining_allowance > 0; ++bucket) {
+      for (int lvl = 0; lvl < total_lvls && remaining_allowance > 0; ++lvl) {
+        if (!level_mip_pyramids[lvl].has_pyramid) {
+          continue;
+        }
+        if (protection_bucket(level_mip_pyramids[lvl]) != bucket) {
+          continue;
+        }
+        if (!IsVisibleExpandedFlameLevel(data, group_visible, lvl)) {
+          continue;
+        }
+        const size_t count = data.LevelEventCount(lvl);
+        if (count <= remaining_allowance) {
+          level_protected[lvl] = 1;
+          remaining_allowance -= count;
+        }
+      }
+    }
+  }
+
   result.level_compacted.assign(total_lvls, 0);
   for (int lvl = 0; lvl < total_lvls; ++lvl) {
     // `BuildSingleLevelMipPyramid()` only sets `has_pyramid` when the level has
     // at least `min_events_for_mip_pyramid` events.
-    if (!level_mip_pyramids[lvl].has_pyramid) {
+    if (!level_mip_pyramids[lvl].has_pyramid ||
+        (!level_protected.empty() && level_protected[lvl])) {
       if (had_contiguous) {
         const size_t start = data.level_offsets[lvl];
         const size_t end = std::min(data.level_offsets[lvl + 1], old_n);
@@ -4665,10 +4727,39 @@ bool Timeline::CompactTimelineDataToMipOverviewInternal(
     return false;
   }
 
+  // When compaction is triggered by the retained-byte budget (including when
+  // both entry and byte budgets are exceeded), compact all eligible levels to
+  // reclaim memory. Otherwise reserve up to half of `entry_budget` (capped at
+  // `kMaxProtectedExpandedRawEntries`) for raw rects on visible expanded tracks
+  // so sparse visible tracks avoid snapping to coarse MIP tiles when collapsed
+  // tracks push the overview over budget.
+  size_t protected_raw_allowance = 0;
+  if (old_n > entry_budget && max_uncompacted_overview_bytes_ > 0 &&
+      entry_budget >= 2) {
+    const size_t retained_bytes = budget.retained_bytes.has_value()
+                                      ? *budget.retained_bytes
+                                      : EstimateRetainedEntryBytes();
+    if (retained_bytes <= max_uncompacted_overview_bytes_) {
+      protected_raw_allowance =
+          std::min(kMaxProtectedExpandedRawEntries, entry_budget / 2);
+    }
+  }
+
   const bool had_contiguous = timeline_data_.HasContiguousLevelOrder();
-  const CompactionKeptEntries kept = CollectCompactionKeptEntries(
-      timeline_data_, level_mip_pyramids_, selected_event_index_,
-      matching_event_indices_, old_n, had_contiguous);
+  CompactionKeptEntries kept = CollectCompactionKeptEntries(
+      timeline_data_, level_mip_pyramids_, group_visible_,
+      protected_raw_allowance, selected_event_index_, matching_event_indices_,
+      old_n, had_contiguous);
+  if (kept.kept_bits.size() >= old_n && protected_raw_allowance > 0) {
+    // Protecting visible expanded levels dropped zero entries (for example,
+    // when short uncompactable levels push `old_n` over budget). Retry without
+    // protection so the overview still compacts and overview stashing observes
+    // compacted levels.
+    kept = CollectCompactionKeptEntries(
+        timeline_data_, level_mip_pyramids_, group_visible_,
+        /*protected_raw_allowance=*/0, selected_event_index_,
+        matching_event_indices_, old_n, had_contiguous);
+  }
   if (kept.kept_bits.size() >= old_n) {
     return false;
   }

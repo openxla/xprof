@@ -1198,6 +1198,10 @@ class Timeline {
   // size stashed across filtered refetches, and the live uncompacted cap for
   // unpacked legacy SoA timelines in EffectiveMaxUncompactedOverviewEntries().
   static constexpr size_t kMaxUncompactedOverviewStashEntries = 200'000;
+  // Maximum raw entries kept uncompacted across visible expanded leaf flame
+  // tracks when compacting an over-budget overview, keeping total retained
+  // entries bounded once collapsed tracks and processes compact to MIP tiles.
+  static constexpr size_t kMaxProtectedExpandedRawEntries = 100'000;
 
   void set_max_uncompacted_overview_entries_for_test(size_t max_entries) {
     max_uncompacted_overview_entries_ = max_entries;

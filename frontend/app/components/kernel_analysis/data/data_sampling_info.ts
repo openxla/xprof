@@ -16,3 +16,15 @@ export declare interface PeriodicCounterSamplingOptions {
   counter_size_bits?: number;
   indices?: number[];
 }
+
+/** Filters an unknown value down to non-negative integer counter indices. */
+export function filterValidCounterIndices(indices: unknown): number[] {
+  if (!Array.isArray(indices)) return [];
+  const valid: number[] = [];
+  for (const value of indices) {
+    if (typeof value === 'number' && Number.isInteger(value) && value >= 0) {
+      valid.push(value);
+    }
+  }
+  return valid;
+}

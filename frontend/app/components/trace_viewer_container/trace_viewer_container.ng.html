@@ -257,6 +257,8 @@
           @if (rightSidePanelEnabled && activeRightSidePanelTab === commentsTabId) {
             <comments-panel
               [sessionId]="commentsSessionId"
+              [anchor]="commentAnchor"
+              (openCountChange)="setOpenCommentCount($event)"
               (closePanel)="activeRightSidePanelTabChange.emit(null)">
             </comments-panel>
           }

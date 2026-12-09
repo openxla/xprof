@@ -23,6 +23,7 @@ import {
   linkedSignal,
   output,
 } from '@angular/core';
+import {FormsModule} from '@angular/forms';
 import {MatButtonModule} from '@angular/material/button';
 import {MatIconModule} from '@angular/material/icon';
 import {MatTooltipModule} from '@angular/material/tooltip';
@@ -38,6 +39,12 @@ export declare interface CommentReply {
   readonly author: string;
   readonly createdAtMs: number;
   readonly text: string;
+}
+
+/** What a new comment is anchored to: the event selected on the timeline. */
+export interface CommentAnchor {
+  /** Name shown on the comment, e.g. the HLO op name of the event. */
+  readonly label: string;
 }
 
 /**
@@ -60,6 +67,8 @@ export declare interface CommentThread {
 /** LocalStorage key prefix for per-session comments. */
 export const COMMENTS_STORAGE_PREFIX = 'xprof_trace_comments_v1_';
 
+const MAX_STORED_THREADS = 200;
+
 const MINUTE_MS = 60_000;
 const HOUR_MS = 60 * MINUTE_MS;
 const DAY_MS = 24 * HOUR_MS;
@@ -78,6 +87,28 @@ function readStorageItem(key: string): string | undefined {
     return window.localStorage.getItem(key) ?? undefined;
   } catch {
     return undefined;
+  }
+}
+
+/** Returns whether the item was written. */
+function writeStorageItem(key: string, value: string): boolean {
+  try {
+    window.localStorage.setItem(key, value);
+    return true;
+  } catch {
+    // E.g. in a sandboxed iframe, or when the quota is exceeded.
+    return false;
+  }
+}
+
+/** Returns whether the item was removed. */
+function removeStorageItem(key: string): boolean {
+  try {
+    window.localStorage.removeItem(key);
+    return true;
+  } catch {
+    // E.g. in a sandboxed iframe.
+    return false;
   }
 }
 
@@ -127,6 +158,17 @@ export function loadOpenCommentCount(sessionId: string): number {
   return loadStoredComments(sessionId).filter((c) => !c.resolved).length;
 }
 
+/** Stores the comments of a trace session. Returns whether they were stored. */
+function saveStoredComments(
+  sessionId: string,
+  comments: readonly CommentThread[],
+): boolean {
+  const key = getStorageKey(sessionId);
+  if (!key) return false;
+  if (comments.length === 0) return removeStorageItem(key);
+  return writeStorageItem(key, JSON.stringify(comments));
+}
+
 /** Formats how long before `nowMs` the time `timeMs` was, e.g. '5m ago'. */
 export function formatTimeAgo(timeMs: number, nowMs: number): string {
   const elapsedMs = nowMs - timeMs;
@@ -136,6 +178,17 @@ export function formatTimeAgo(timeMs: number, nowMs: number): string {
   return `${Math.floor(elapsedMs / DAY_MS)}d ago`;
 }
 
+function maxThreadId(comments: readonly CommentThread[]): number {
+  let max = 0;
+  for (const thread of comments) {
+    if (thread.id > max) max = thread.id;
+    for (const reply of thread.replies) {
+      if (reply.id > max) max = reply.id;
+    }
+  }
+  return max;
+}
+
 /** Comments tab of the right side panel of `TraceViewerContainer`. */
 @Component({
   standalone: true,
@@ -143,19 +196,37 @@ export function formatTimeAgo(timeMs: number, nowMs: number): string {
   templateUrl: './comments_panel.ng.html',
   styleUrls: ['./comments_panel.scss'],
   changeDetection: ChangeDetectionStrategy.OnPush,
-  imports: [MatButtonModule, MatIconModule, MatTooltipModule],
+  imports: [FormsModule, MatButtonModule, MatIconModule, MatTooltipModule],
 })
 export class CommentsPanel {
   /** ID of the trace session. A trace without one cannot have comments. */
   readonly sessionId = input('');
+  /** What a new comment is anchored to, or null for the trace view itself. */
+  readonly anchor = input<CommentAnchor | null>(null);
+  readonly openCountChange = output<number>();
   readonly closePanel = output<void>();
 
   protected readonly comments = linkedSignal<readonly CommentThread[]>(() =>
     loadStoredComments(this.sessionId()),
   );
+  // Drafts and open boxes belong to a session, so they must not carry over to
+  // the next one.
+  protected readonly draftText = linkedSignal<string, string>({
+    source: this.sessionId,
+    computation: () => '',
+  });
+  /** Whether the last change could not be stored. */
+  protected readonly saveFailed = linkedSignal<string, boolean>({
+    source: this.sessionId,
+    computation: () => false,
+  });
 
   protected readonly openCount = computed(
     () => this.comments().filter((c) => !c.resolved).length,
+  );
+
+  protected readonly anchorLabel = computed(
+    () => this.anchor()?.label || 'Current trace view',
   );
 
   protected readonly visibleComments = computed<readonly CommentThread[]>(() =>
@@ -167,5 +238,41 @@ export class CommentsPanel {
   /** Formats how long ago a comment or reply was written. */
   protected timeAgo(createdAtMs: number): string {
     return formatTimeAgo(createdAtMs, Date.now());
+  }
+
+  protected onComposerEnter(event: Event): void {
+    // Enter that confirms an IME candidate (e.g. CJK input) must not post.
+    if (event instanceof KeyboardEvent && event.isComposing) return;
+    event.preventDefault();
+    this.addComment();
+  }
+
+  protected addComment(): void {
+    const text = this.draftText().trim();
+    if (!text || !this.sessionId()) return;
+    const current = this.comments();
+    this.draftText.set('');
+    this.commitComments([
+      {
+        id: maxThreadId(current) + 1,
+        author: 'You',
+        initials: 'ME',
+        createdAtMs: Date.now(),
+        anchorOp: this.anchorLabel(),
+        text,
+        resolved: false,
+        replies: [],
+      },
+      ...current,
+    ]);
+  }
+
+  private commitComments(updated: readonly CommentThread[]): void {
+    // Threads beyond the limit are dropped here, not only from storage, so
+    // that the panel never shows a thread that is not stored.
+    const kept = updated.slice(0, MAX_STORED_THREADS);
+    this.comments.set(kept);
+    this.saveFailed.set(!saveStoredComments(this.sessionId(), kept));
+    this.openCountChange.emit(this.openCount());
   }
 }

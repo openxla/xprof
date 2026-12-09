@@ -50,7 +50,11 @@ import {
   MouseMode,
   MouseModeStatusConfig,
 } from 'org_xprof/frontend/app/components/trace_viewer_v2/shortcuts';
-import {CommentsPanel, loadOpenCommentCount} from './comments_panel';
+import {
+  type CommentAnchor,
+  CommentsPanel,
+  loadOpenCommentCount,
+} from './comments_panel';
 import {
   type AdjacentNodeInfo,
   type AdjacentNodesResponse,
@@ -141,6 +145,24 @@ const COMMENTS_TAB: RightSidePanelTab = {
   badgeCount: 0,
   badgeTone: 'info',
 };
+
+/**
+ * Returns what a comment on the selected event is anchored to, or null if no
+ * single timeline event is selected.
+ */
+function toCommentAnchor(
+  event: SelectedEvent | null | undefined,
+): CommentAnchor | null {
+  // Only a single timeline event has a time. A selection of several events
+  // does not, and a comment on it is anchored to the trace view instead.
+  if (
+    typeof event?.startUs !== 'number' ||
+    typeof event.durationUs !== 'number'
+  ) {
+    return null;
+  }
+  return {label: event.hloOpName || event.name};
+}
 
 function clearDeprecatedStorageKeys(): void {
   for (const key of DEPRECATED_STORAGE_KEYS) {
@@ -920,6 +942,8 @@ export class TraceViewerContainer
   protected readonly commentsTabId = COMMENTS_TAB_ID;
   /** The built-in Comments tab followed by the tabs of the host. */
   protected railTabs: readonly RightSidePanelTab[] = [COMMENTS_TAB];
+  /** What a new comment is anchored to: the selected event, if there is one. */
+  protected commentAnchor: CommentAnchor | null = null;
   private openCommentCount = 0;
 
   get isRightSidePanelOpen(): boolean {
@@ -1275,7 +1299,13 @@ export class TraceViewerContainer
     if (changes['rightSidePanelTabs']) {
       this.updateRailTabs();
     }
-    if (changes['commentsSessionId'] || changes['rightSidePanelEnabled']) {
+    if (
+      changes['commentsSessionId'] ||
+      changes['rightSidePanelEnabled'] ||
+      // While the Comments tab is open, CommentsPanel reports the count,
+      // which includes comments that it could not store.
+      changes['activeRightSidePanelTab']?.previousValue === COMMENTS_TAB_ID
+    ) {
       // Comments are only read from storage while the panel is enabled.
       this.setOpenCommentCount(
         this.rightSidePanelEnabled
@@ -1284,6 +1314,7 @@ export class TraceViewerContainer
       );
     }
     if (changes['selectedEvent']) {
+      this.commentAnchor = toCommentAnchor(this.selectedEvent);
       const prevId = getSelectedEventId(changes['selectedEvent'].previousValue);
       const currId = getSelectedEventId(changes['selectedEvent'].currentValue);
       if (currId !== undefined && currId !== prevId) {
@@ -1682,7 +1713,7 @@ export class TraceViewerContainer
 
   blurActiveElement(): void {
     const el = document.activeElement;
-    if (el instanceof HTMLInputElement) {
+    if (el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement) {
       el.blur();
     }
   }

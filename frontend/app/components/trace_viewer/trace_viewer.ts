@@ -1261,6 +1261,8 @@ export class TraceViewer implements OnInit, AfterViewInit, OnDestroy {
       pid,
       ts: startUs,
       dur: durationUs,
+      startUs,
+      durationUs,
       startUsFormatted,
       durationUsFormatted,
       trackName,

@@ -53,6 +53,60 @@ button.comments-icon-btn.mat-mdc-icon-button {
   padding: 10px 12px;
 }
 
+.comments-composer {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px;
+  border: 1px solid var(--mat-sys-outline-variant, #e0e2e5);
+  border-radius: 10px;
+  background: var(--mat-sys-surface-container-low, #f8f9fa);
+}
+
+.comments-anchor code {
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: var(--mat-sys-primary-container, #e8f0fe);
+  color: var(--mat-sys-on-primary-container, #1967d2);
+  font-size: 10.5px;
+  overflow-wrap: anywhere;
+}
+
+.comments-input {
+  box-sizing: border-box;
+  width: 100%;
+  padding: 5px 7px;
+  border: 1px solid var(--mat-sys-outline-variant, #dadce0);
+  border-radius: 6px;
+  background: var(--mat-sys-surface, #fff);
+  color: var(--mat-sys-on-surface, #202124);
+  font-family: inherit;
+  font-size: 12px;
+  resize: none;
+}
+
+.comments-composer-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+button.comments-send-btn.mat-mdc-unelevated-button {
+  min-width: 0;
+  height: 26px;
+  padding: 0 12px;
+  font-size: 11px;
+  line-height: 26px;
+}
+
+.comments-warning {
+  padding: 6px 8px;
+  border-radius: 6px;
+  background: var(--mat-sys-error-container, #fce8e6);
+  color: var(--mat-sys-on-error-container, #a50e0e);
+  font-size: 11px;
+}
+
 .comments-card {
   display: flex;
   flex-direction: column;

@@ -14126,5 +14126,546 @@ TEST_F(DataProviderTest,
   EXPECT_FALSE(data_provider_.HasPendingRefetchUpdate());
   data_provider_.FinishIncrementalLoad();
 }
+
+void AppendNestedStacks(std::vector<TraceEvent>& events, EventId& next_id,
+                        ProcessId pid, ThreadId tid, absl::string_view name,
+                        int num_stacks, int depth, Microseconds start_ts = 0.0,
+                        bool is_async = false) {
+  constexpr Microseconds kStackStepUs = 200.0;
+  constexpr Microseconds kRootDurUs = 100.0;
+  for (int s = 0; s < num_stacks; ++s) {
+    const Microseconds base_ts =
+        start_ts + static_cast<Microseconds>(s) * kStackStepUs;
+    for (int lvl = 0; lvl < depth; ++lvl) {
+      TraceEvent ev =
+          MakeSpan(Phase::kComplete, next_id++, pid, tid, name,
+                   base_ts + static_cast<Microseconds>(lvl) * 0.5,
+                   kRootDurUs - static_cast<Microseconds>(lvl) * 2.0);
+      ev.is_async = is_async;
+      events.push_back(std::move(ev));
+    }
+  }
+}
+
+size_t CountGroupEntries(const FlameChartTimelineData& data,
+                         const Group& group) {
+  size_t count = 0;
+  const int end_level = group.start_level + group.level_count;
+  for (const int lvl : data.entry_levels) {
+    if (lvl >= group.start_level && lvl < end_level) {
+      ++count;
+    }
+  }
+  return count;
+}
+
+// Each track stays below the 262,144 per-track compaction cap so only the
+// two-tier global water-filling pass (600,000 -> 350,000) fires when
+// `heavy == true` (256K + 240K + 160K = 656K rects).
+constexpr int kCompactionDeepDepth = 32;
+constexpr int kCompactionDeepStacks = 8000;
+constexpr int kCompactionSiblingDepth = 4;
+constexpr int kCompactionSiblingStacks = 60000;
+constexpr int kCompactionOtherDepth = 2;
+constexpr int kCompactionOtherStacks = 80000;
+
+ParsedTraceEvents BuildThreeTrackCompactionBatch(
+    EventId& next_id, absl::string_view deep_track_name,
+    absl::string_view deep_span_name, bool include_metadata, bool heavy,
+    Microseconds start_ts = 0.0, bool deep_is_async = false) {
+  const int deep_stacks = heavy ? kCompactionDeepStacks : 1;
+  const int sibling_stacks = heavy ? kCompactionSiblingStacks : 1;
+  const int other_stacks = heavy ? kCompactionOtherStacks : 1;
+  ParsedTraceEvents batch;
+  batch.flame_events.reserve(kCompactionDeepDepth * deep_stacks +
+                             kCompactionSiblingDepth * sibling_stacks +
+                             kCompactionOtherDepth * other_stacks + 8);
+  if (include_metadata) {
+    batch.flame_events.push_back(CreateProcessEvent(1, "/device:TPU:0"));
+    if (!deep_is_async) {
+      batch.flame_events.push_back(CreateThreadEvent(1, 1, deep_track_name));
+    }
+    batch.flame_events.push_back(CreateThreadEvent(1, 2, "XLA Ops"));
+    batch.flame_events.push_back(CreateThreadEvent(1, 3, "XLA TraceMe"));
+  }
+  AppendNestedStacks(batch.flame_events, next_id, /*pid=*/1, /*tid=*/1,
+                     deep_is_async ? deep_track_name : deep_span_name,
+                     deep_stacks, kCompactionDeepDepth, start_ts,
+                     deep_is_async);
+  AppendNestedStacks(batch.flame_events, next_id, /*pid=*/1, /*tid=*/2,
+                     "xla_op", sibling_stacks, kCompactionSiblingDepth,
+                     start_ts);
+  AppendNestedStacks(batch.flame_events, next_id, /*pid=*/1, /*tid=*/3,
+                     "traceme_op", other_stacks, kCompactionOtherDepth,
+                     start_ts);
+  return batch;
+}
+
+bool SetTimelineGroupExpanded(Timeline& timeline, absl::string_view name,
+                              bool expanded,
+                              std::optional<bool> is_async = std::nullopt) {
+  FlameChartTimelineData data = timeline.timeline_data();
+  bool found = false;
+  for (Group& group : data.groups) {
+    if (group.name == name &&
+        (!is_async.has_value() || group.is_async == *is_async)) {
+      group.expanded = expanded;
+      found = true;
+      break;
+    }
+  }
+  if (found) {
+    timeline.SetTimelineData(std::move(data));
+  }
+  return found;
+}
+
+TEST_F(DataProviderTest,
+       GlobalCompactionWeightsDefaultCollapsedMultiLevelTrackAsSingleLevel) {
+  data_provider_.SetDefaultCollapsedTrackNames({"Framework Name Scope"});
+  EventId next_id = 1;
+  const FlameChartTimelineData& data = IngestSingleIncrementalBatch(
+      data_provider_, timeline_,
+      BuildThreeTrackCompactionBatch(next_id, "Framework Name Scope",
+                                     "fw_scope", /*include_metadata=*/true,
+                                     /*heavy=*/true));
+
+  EXPECT_TRUE(data_provider_.was_compacted());
+  EXPECT_LE(data.entry_start_times.size(), 350000u);
+
+  const Group* fw_ns = FindGroupByName(data.groups, "Framework Name Scope");
+  const Group* xla_ops = FindGroupByName(data.groups, "XLA Ops");
+  ASSERT_NE(fw_ns, nullptr);
+  ASSERT_NE(xla_ops, nullptr);
+  // Preserves all 32 levels (max_relative_level == 31) so the expand chevron
+  // and +32 badge continue working natively.
+  EXPECT_FALSE(fw_ns->expanded);
+  EXPECT_EQ(fw_ns->level_count, kCompactionDeepDepth);
+  EXPECT_TRUE(xla_ops->expanded);
+  EXPECT_EQ(xla_ops->level_count, kCompactionSiblingDepth);
+
+  // Effective levels: 1 (collapsed FW_NS) + 4 (XLA Ops) + 2 (XLA TraceMe) = 7.
+  // per_level_cap = 350,000 / 7 = 50,000 -> FW_NS ~50K, XLA Ops ~200K.
+  const size_t fw_ns_count = CountGroupEntries(data, *fw_ns);
+  const size_t xla_ops_count = CountGroupEntries(data, *xla_ops);
+  EXPECT_LE(fw_ns_count, 50000u);
+  EXPECT_GT(xla_ops_count, 150000u);
+  EXPECT_GT(xla_ops_count, fw_ns_count * 3);
+}
+
+TEST_F(
+    DataProviderTest,
+    GlobalCompactionRestoresWeightWhenDefaultCollapsedTrackExpandedMidStream) {
+  data_provider_.SetDefaultCollapsedTrackNames({"Framework Name Scope"});
+  data_provider_.BeginIncrementalLoad(timeline_);
+
+  EventId next_id = 1;
+  ASSERT_TRUE(data_provider_.AppendTraceEventsIncremental(
+      BuildThreeTrackCompactionBatch(next_id, "Framework Name Scope",
+                                     "fw_scope", /*include_metadata=*/true,
+                                     /*heavy=*/false),
+      timeline_, DataProvider::TimelineFlushMode::kAutoFlush));
+
+  const Group* initial_fw_ns =
+      FindGroupByName(timeline_.timeline_data().groups, "Framework Name Scope");
+  ASSERT_NE(initial_fw_ns, nullptr);
+  ASSERT_FALSE(initial_fw_ns->expanded);
+  ASSERT_EQ(initial_fw_ns->level_count, kCompactionDeepDepth);
+  ASSERT_TRUE(SetTimelineGroupExpanded(timeline_, "Framework Name Scope",
+                                       /*expanded=*/true));
+
+  data_provider_.MarkFinishingIncrementalLoad();
+  ASSERT_TRUE(data_provider_.AppendTraceEventsIncremental(
+      BuildThreeTrackCompactionBatch(next_id, "Framework Name Scope",
+                                     "fw_scope", /*include_metadata=*/false,
+                                     /*heavy=*/true, /*start_ts=*/1000.0),
+      timeline_, DataProvider::TimelineFlushMode::kAutoFlush));
+  data_provider_.FinishIncrementalLoad();
+
+  const FlameChartTimelineData& data = timeline_.timeline_data();
+  EXPECT_TRUE(data_provider_.was_compacted());
+  EXPECT_LE(data.entry_start_times.size(), 350000u);
+
+  const Group* fw_ns = FindGroupByName(data.groups, "Framework Name Scope");
+  const Group* xla_ops = FindGroupByName(data.groups, "XLA Ops");
+  ASSERT_NE(fw_ns, nullptr);
+  ASSERT_NE(xla_ops, nullptr);
+  EXPECT_TRUE(fw_ns->expanded);
+  EXPECT_EQ(fw_ns->level_count, kCompactionDeepDepth);
+
+  // With manual expand restored (32 + 4 + 2 = 38 levels), FW_NS stays
+  // uncompacted (256,032 <= 294,720) while XLA Ops compacts to ~62,644.
+  EXPECT_EQ(
+      CountGroupEntries(data, *fw_ns),
+      static_cast<size_t>((kCompactionDeepStacks + 1) * kCompactionDeepDepth));
+  EXPECT_LT(CountGroupEntries(data, *xla_ops), 70000u);
+}
+
+TEST_F(DataProviderTest,
+       GlobalCompactionDropsWeightWhenNormalMultiLevelTrackManuallyCollapsed) {
+  data_provider_.BeginIncrementalLoad(timeline_);
+
+  EventId next_id = 1;
+  ASSERT_TRUE(data_provider_.AppendTraceEventsIncremental(
+      BuildThreeTrackCompactionBatch(next_id, "Deep Track", "deep_op",
+                                     /*include_metadata=*/true,
+                                     /*heavy=*/false),
+      timeline_, DataProvider::TimelineFlushMode::kAutoFlush));
+
+  const Group* initial_deep =
+      FindGroupByName(timeline_.timeline_data().groups, "Deep Track");
+  ASSERT_NE(initial_deep, nullptr);
+  ASSERT_TRUE(initial_deep->expanded);
+  ASSERT_EQ(initial_deep->level_count, kCompactionDeepDepth);
+  ASSERT_TRUE(
+      SetTimelineGroupExpanded(timeline_, "Deep Track", /*expanded=*/false));
+
+  data_provider_.MarkFinishingIncrementalLoad();
+  ASSERT_TRUE(data_provider_.AppendTraceEventsIncremental(
+      BuildThreeTrackCompactionBatch(next_id, "Deep Track", "deep_op",
+                                     /*include_metadata=*/false,
+                                     /*heavy=*/true, /*start_ts=*/1000.0),
+      timeline_, DataProvider::TimelineFlushMode::kAutoFlush));
+  data_provider_.FinishIncrementalLoad();
+
+  const FlameChartTimelineData& data = timeline_.timeline_data();
+  EXPECT_TRUE(data_provider_.was_compacted());
+  EXPECT_LE(data.entry_start_times.size(), 350000u);
+
+  const Group* deep = FindGroupByName(data.groups, "Deep Track");
+  const Group* xla_ops = FindGroupByName(data.groups, "XLA Ops");
+  ASSERT_NE(deep, nullptr);
+  ASSERT_NE(xla_ops, nullptr);
+  EXPECT_FALSE(deep->expanded);
+  EXPECT_EQ(deep->level_count, kCompactionDeepDepth);
+
+  const size_t deep_count = CountGroupEntries(data, *deep);
+  const size_t xla_ops_count = CountGroupEntries(data, *xla_ops);
+  EXPECT_LE(deep_count, 50000u);
+  EXPECT_GT(xla_ops_count, 150000u);
+  EXPECT_GT(xla_ops_count, deep_count * 3);
+}
+
+TEST_F(DataProviderTest,
+       GlobalCompactionDeferredSyncHonorsToggleBackBeforeFlush) {
+  data_provider_.SetDefaultCollapsedTrackNames({"Framework Name Scope"});
+  data_provider_.BeginIncrementalLoad(timeline_);
+
+  EventId next_id = 1;
+  ASSERT_TRUE(data_provider_.AppendTraceEventsIncremental(
+      BuildThreeTrackCompactionBatch(next_id, "Framework Name Scope",
+                                     "fw_scope", /*include_metadata=*/true,
+                                     /*heavy=*/false),
+      timeline_, DataProvider::TimelineFlushMode::kAutoFlush));
+
+  // Expand before a deferred batch that triggers global compaction.
+  ASSERT_TRUE(SetTimelineGroupExpanded(timeline_, "Framework Name Scope",
+                                       /*expanded=*/true));
+  ASSERT_FALSE(data_provider_.AppendTraceEventsIncremental(
+      BuildThreeTrackCompactionBatch(next_id, "Framework Name Scope",
+                                     "fw_scope", /*include_metadata=*/false,
+                                     /*heavy=*/true, /*start_ts=*/1000.0),
+      timeline_, DataProvider::TimelineFlushMode::kDeferFlush));
+  EXPECT_TRUE(data_provider_.was_compacted());
+
+  // Collapse back before the flush happens; the final flush must observe the
+  // reverted collapsed state rather than staying stuck at expanded, while
+  // retaining the expanded-weight compaction result from the deferred batch.
+  ASSERT_TRUE(SetTimelineGroupExpanded(timeline_, "Framework Name Scope",
+                                       /*expanded=*/false));
+  data_provider_.MarkFinishingIncrementalLoad();
+  ASSERT_TRUE(data_provider_.AppendTraceEventsIncremental(
+      ParsedTraceEvents{}, timeline_,
+      DataProvider::TimelineFlushMode::kAutoFlush));
+  data_provider_.FinishIncrementalLoad();
+
+  const FlameChartTimelineData& data = timeline_.timeline_data();
+  const Group* fw_ns = FindGroupByName(data.groups, "Framework Name Scope");
+  const Group* xla_ops = FindGroupByName(data.groups, "XLA Ops");
+  ASSERT_NE(fw_ns, nullptr);
+  ASSERT_NE(xla_ops, nullptr);
+  EXPECT_FALSE(fw_ns->expanded);
+  EXPECT_EQ(
+      CountGroupEntries(data, *fw_ns),
+      static_cast<size_t>((kCompactionDeepStacks + 1) * kCompactionDeepDepth));
+  EXPECT_LT(CountGroupEntries(data, *xla_ops), 70000u);
+}
+
+TEST_F(DataProviderTest,
+       GlobalCompactionWeightsDefaultCollapsedAsyncTrackAsSingleLevel) {
+  data_provider_.SetDefaultCollapsedTrackNames({"Async Scope"});
+  EventId next_id = 1;
+  const FlameChartTimelineData& data = IngestSingleIncrementalBatch(
+      data_provider_, timeline_,
+      BuildThreeTrackCompactionBatch(
+          next_id, "Async Scope", "Async Scope", /*include_metadata=*/true,
+          /*heavy=*/true, /*start_ts=*/0.0, /*deep_is_async=*/true));
+
+  EXPECT_TRUE(data_provider_.was_compacted());
+  EXPECT_LE(data.entry_start_times.size(), 350000u);
+
+  const Group* async_scope =
+      FindGroupByName(data.groups, "Async Scope", /*is_async=*/true);
+  const Group* xla_ops = FindGroupByName(data.groups, "XLA Ops");
+  ASSERT_NE(async_scope, nullptr);
+  ASSERT_NE(xla_ops, nullptr);
+  EXPECT_FALSE(async_scope->expanded);
+  EXPECT_EQ(async_scope->level_count, kCompactionDeepDepth);
+  EXPECT_LE(CountGroupEntries(data, *async_scope), 50000u);
+  EXPECT_GT(CountGroupEntries(data, *xla_ops), 150000u);
+}
+
+TEST_F(DataProviderTest,
+       GlobalCompactionWeightsTecSubTracksUnderCollapsedContainerAsOne) {
+  constexpr int kTecDepth = 16;
+  constexpr int kTecStacks = 8000;  // 128,000 rects per TEC track
+
+  ParsedTraceEvents batch;
+  batch.flame_events.reserve(
+      2 * kTecDepth * kTecStacks +
+      kCompactionSiblingDepth * kCompactionSiblingStacks +
+      kCompactionOtherDepth * kCompactionOtherStacks + 8);
+  batch.flame_events.push_back(CreateProcessEvent(1, "/device:TPU:0"));
+  batch.flame_events.push_back(CreateThreadEvent(1, 1, "TEC 0"));
+  batch.flame_events.push_back(CreateThreadEvent(1, 2, "TEC 1"));
+  batch.flame_events.push_back(CreateThreadEvent(1, 3, "XLA Ops"));
+  batch.flame_events.push_back(CreateThreadEvent(1, 4, "XLA TraceMe"));
+  EventId next_id = 1;
+  AppendNestedStacks(batch.flame_events, next_id, /*pid=*/1, /*tid=*/1,
+                     "tec0_op", kTecStacks, kTecDepth);
+  AppendNestedStacks(batch.flame_events, next_id, /*pid=*/1, /*tid=*/2,
+                     "tec1_op", kTecStacks, kTecDepth);
+  AppendNestedStacks(batch.flame_events, next_id, /*pid=*/1, /*tid=*/3,
+                     "xla_op", kCompactionSiblingStacks,
+                     kCompactionSiblingDepth);
+  AppendNestedStacks(batch.flame_events, next_id, /*pid=*/1, /*tid=*/4,
+                     "traceme_op", kCompactionOtherStacks,
+                     kCompactionOtherDepth);
+
+  const FlameChartTimelineData& data =
+      IngestSingleIncrementalBatch(data_provider_, timeline_, std::move(batch));
+
+  EXPECT_TRUE(data_provider_.was_compacted());
+  EXPECT_LE(data.entry_start_times.size(), 350000u);
+
+  const Group* tec_container =
+      FindGroupByName(data.groups, kTecTracksGroupName);
+  const Group* tec0 = FindGroupByName(data.groups, "TEC 0");
+  const Group* tec1 = FindGroupByName(data.groups, "TEC 1");
+  const Group* xla_ops = FindGroupByName(data.groups, "XLA Ops");
+  ASSERT_NE(tec_container, nullptr);
+  ASSERT_NE(tec0, nullptr);
+  ASSERT_NE(tec1, nullptr);
+  ASSERT_NE(xla_ops, nullptr);
+  // On initial incremental load, "TEC Tracks" defaults collapsed while child
+  // TEC sub-tracks keep their default expanded flag and full level depth.
+  EXPECT_FALSE(tec_container->expanded);
+  EXPECT_EQ(tec0->level_count, kTecDepth);
+  EXPECT_EQ(tec1->level_count, kTecDepth);
+
+  // Effective levels: 1 (TEC 0) + 1 (TEC 1) + 4 (XLA Ops) + 2 (XLA TraceMe) = 8
+  // -> per_level_cap = 43,750, XLA Ops ~175K (vs ~62K without container check).
+  EXPECT_LE(CountGroupEntries(data, *tec0), 45000u);
+  EXPECT_LE(CountGroupEntries(data, *tec1), 45000u);
+  EXPECT_GT(CountGroupEntries(data, *xla_ops), 140000u);
+}
+
+TEST_F(DataProviderTest,
+       GlobalCompactionBridgesSingleTecCollapsedStateWhenContainerExpanded) {
+  data_provider_.BeginIncrementalLoad(timeline_);
+  EventId next_id = 1;
+
+  // Frame 0: standalone single sync TEC track at kThreadNestingLevel.
+  ASSERT_TRUE(data_provider_.AppendTraceEventsIncremental(
+      BuildThreeTrackCompactionBatch(next_id, "TEC 0", "tec0_op",
+                                     /*include_metadata=*/true,
+                                     /*heavy=*/false),
+      timeline_, DataProvider::TimelineFlushMode::kAutoFlush));
+  const Group* standalone_tec0 =
+      FindGroupByName(timeline_.timeline_data().groups, "TEC 0");
+  ASSERT_NE(standalone_tec0, nullptr);
+  ASSERT_EQ(standalone_tec0->nesting_level, kThreadNestingLevel);
+  ASSERT_TRUE(standalone_tec0->expanded);
+
+  // Manually collapse standalone "TEC 0" so only MakeThreadGroupKey is saved.
+  ASSERT_TRUE(SetTimelineGroupExpanded(timeline_, "TEC 0", /*expanded=*/false));
+
+  // Frame 1: introduce "TEC 1" so "TEC 0" moves under "TEC Tracks".
+  ParsedTraceEvents add_tec1;
+  add_tec1.flame_events.push_back(CreateThreadEvent(1, 4, "TEC 1"));
+  add_tec1.flame_events.push_back(MakeSpan(
+      Phase::kComplete, next_id++, /*pid=*/1, /*tid=*/4, "tec1_op", 0.0, 10.0));
+  ASSERT_TRUE(data_provider_.AppendTraceEventsIncremental(
+      std::move(add_tec1), timeline_,
+      DataProvider::TimelineFlushMode::kAutoFlush));
+
+  // Expand the "TEC Tracks" container without touching "TEC 0" so compaction
+  // must bridge the saved single-TEC collapsed key to kSubTrackNestingLevel.
+  ASSERT_TRUE(SetTimelineGroupExpanded(timeline_, kTecTracksGroupName,
+                                       /*expanded=*/true));
+
+  data_provider_.MarkFinishingIncrementalLoad();
+  ASSERT_TRUE(data_provider_.AppendTraceEventsIncremental(
+      BuildThreeTrackCompactionBatch(next_id, "TEC 0", "tec0_op",
+                                     /*include_metadata=*/false,
+                                     /*heavy=*/true, /*start_ts=*/1000.0),
+      timeline_, DataProvider::TimelineFlushMode::kAutoFlush));
+  data_provider_.FinishIncrementalLoad();
+
+  const FlameChartTimelineData& data = timeline_.timeline_data();
+  EXPECT_TRUE(data_provider_.was_compacted());
+  EXPECT_LE(data.entry_start_times.size(), 350000u);
+
+  const Group* tec_container =
+      FindGroupByName(data.groups, kTecTracksGroupName);
+  const Group* tec0 = FindGroupByName(data.groups, "TEC 0");
+  const Group* xla_ops = FindGroupByName(data.groups, "XLA Ops");
+  ASSERT_NE(tec_container, nullptr);
+  ASSERT_NE(tec0, nullptr);
+  ASSERT_NE(xla_ops, nullptr);
+  EXPECT_TRUE(tec_container->expanded);
+  EXPECT_EQ(tec0->nesting_level, kSubTrackNestingLevel);
+  EXPECT_FALSE(tec0->expanded);
+  EXPECT_EQ(tec0->level_count, kCompactionDeepDepth);
+  EXPECT_LE(CountGroupEntries(data, *tec0), 50000u);
+  EXPECT_GT(CountGroupEntries(data, *xla_ops), 150000u);
+}
+
+TEST_F(DataProviderTest, GlobalCompactionMpmdPrunesEmptySiblingTecMetadata) {
+  EventId next_id = 1;
+  ParsedTraceEvents batch = BuildThreeTrackCompactionBatch(
+      next_id, "TEC 0", "tec0_op", /*include_metadata=*/true, /*heavy=*/true);
+  batch.mpmd_pipeline_view = true;
+  // Metadata-only sibling TEC thread with no events; MPMD view prunes it so
+  // "TEC 0" renders standalone and expanded without a "TEC Tracks" container.
+  batch.flame_events.push_back(CreateThreadEvent(1, 4, "TEC 1"));
+
+  const FlameChartTimelineData& data =
+      IngestSingleIncrementalBatch(data_provider_, timeline_, std::move(batch));
+
+  EXPECT_TRUE(data_provider_.was_compacted());
+  EXPECT_LE(data.entry_start_times.size(), 350000u);
+  EXPECT_EQ(FindGroupByName(data.groups, kTecTracksGroupName), nullptr);
+  EXPECT_EQ(FindGroupByName(data.groups, "TEC 1"), nullptr);
+
+  const Group* tec0 = FindGroupByName(data.groups, "TEC 0");
+  const Group* xla_ops = FindGroupByName(data.groups, "XLA Ops");
+  ASSERT_NE(tec0, nullptr);
+  ASSERT_NE(xla_ops, nullptr);
+  EXPECT_EQ(tec0->nesting_level, kThreadNestingLevel);
+  EXPECT_TRUE(tec0->expanded);
+  EXPECT_EQ(tec0->level_count, kCompactionDeepDepth);
+
+  // Standalone expanded "TEC 0" retains its full 32-level weight (32 + 4 + 2 =
+  // 38 levels) instead of collapsing to weight 1 under a pruned sibling.
+  EXPECT_EQ(CountGroupEntries(data, *tec0),
+            static_cast<size_t>(kCompactionDeepStacks * kCompactionDeepDepth));
+  EXPECT_LT(CountGroupEntries(data, *xla_ops), 70000u);
+}
+
+TEST_F(DataProviderTest,
+       GlobalCompactionRefetchSyncsEmptyStandaloneTecStateBeforeWeighting) {
+  auto build_empty_tec0_overview = [](EventId& next_id) {
+    ParsedTraceEvents overview;
+    overview.flame_events = {
+        CreateProcessEvent(1, "/device:TPU:0"),
+        CreateThreadEvent(1, 1, "TEC 0"),
+        CreateThreadEvent(1, 2, "XLA Ops"),
+        MakeSpan(Phase::kComplete, next_id++, /*pid=*/1, /*tid=*/2, "xla_op",
+                 0.0, 10.0),
+    };
+    return overview;
+  };
+  auto build_heavy_multi_tec_refetch = [](EventId& next_id) {
+    ParsedTraceEvents batch = BuildThreeTrackCompactionBatch(
+        next_id, "TEC 0", "tec0_op", /*include_metadata=*/true, /*heavy=*/true);
+    batch.flame_events.push_back(CreateThreadEvent(1, 4, "TEC 1"));
+    batch.flame_events.push_back(MakeSpan(Phase::kComplete, next_id++,
+                                          /*pid=*/1, /*tid=*/4, "tec1_op", 0.0,
+                                          10.0));
+    return batch;
+  };
+
+  auto run_refetch_batch =
+      [](DataProvider& provider, Timeline& timeline,
+         ParsedTraceEvents batch) -> const FlameChartTimelineData& {
+    provider.BeginIncrementalLoad(timeline);
+    provider.MarkFinishingIncrementalLoad();
+    provider.AppendTraceEventsIncremental(std::move(batch), timeline);
+    provider.FinishIncrementalLoad();
+    return timeline.timeline_data();
+  };
+
+  // Direction A: Overview has an empty expanded standalone "TEC 0" (so
+  // ApplyMonotonicLeafGroupHeight skipped recording it). Refetch compaction
+  // must sync single-TEC state so "TEC 0" gets full 32-level weight matching
+  // the expanded "TEC Tracks" container emitted on flush.
+  {
+    ColorPalette palette = ColorPalette::Default();
+    Timeline timeline(palette);
+    timeline.set_incremental_fetch_enabled(true);
+    DataProvider provider;
+    EventId next_id = 1;
+    IngestSingleIncrementalBatch(provider, timeline,
+                                 build_empty_tec0_overview(next_id));
+    const Group* initial_tec0 =
+        FindGroupByName(timeline.timeline_data().groups, "TEC 0");
+    ASSERT_NE(initial_tec0, nullptr);
+    ASSERT_TRUE(initial_tec0->is_empty);
+    ASSERT_TRUE(initial_tec0->expanded);
+
+    const FlameChartTimelineData& data = run_refetch_batch(
+        provider, timeline, build_heavy_multi_tec_refetch(next_id));
+    ASSERT_TRUE(provider.last_load_was_refetch());
+    ASSERT_TRUE(provider.was_compacted());
+    const Group* tec_container =
+        FindGroupByName(data.groups, kTecTracksGroupName);
+    const Group* tec0 = FindGroupByName(data.groups, "TEC 0");
+    const Group* xla_ops = FindGroupByName(data.groups, "XLA Ops");
+    ASSERT_NE(tec_container, nullptr);
+    ASSERT_NE(tec0, nullptr);
+    ASSERT_NE(xla_ops, nullptr);
+    EXPECT_TRUE(tec_container->expanded);
+    EXPECT_EQ(
+        CountGroupEntries(data, *tec0),
+        static_cast<size_t>(kCompactionDeepStacks * kCompactionDeepDepth));
+    EXPECT_LT(CountGroupEntries(data, *xla_ops), 70000u);
+  }
+
+  // Direction B: After an empty standalone "TEC 0" is recorded as expanded and
+  // then collapsed in place, refetch compaction must clear the stale record so
+  // "TEC 0" compacts at weight 1 matching the collapsed "TEC Tracks" container.
+  {
+    ColorPalette palette = ColorPalette::Default();
+    Timeline timeline(palette);
+    timeline.set_incremental_fetch_enabled(true);
+    DataProvider provider;
+    EventId next_id = 1;
+    provider.ProcessTraceEvents(build_empty_tec0_overview(next_id), timeline);
+    provider.ProcessTraceEvents(build_empty_tec0_overview(next_id), timeline);
+    ASSERT_TRUE(
+        SetTimelineGroupExpanded(timeline, "TEC 0", /*expanded=*/false));
+    const Group* collapsed_tec0 =
+        FindGroupByName(timeline.timeline_data().groups, "TEC 0");
+    ASSERT_NE(collapsed_tec0, nullptr);
+    ASSERT_TRUE(collapsed_tec0->is_empty);
+    ASSERT_FALSE(collapsed_tec0->expanded);
+
+    const FlameChartTimelineData& data = run_refetch_batch(
+        provider, timeline, build_heavy_multi_tec_refetch(next_id));
+    ASSERT_TRUE(provider.last_load_was_refetch());
+    ASSERT_TRUE(provider.was_compacted());
+    const Group* tec_container =
+        FindGroupByName(data.groups, kTecTracksGroupName);
+    const Group* tec0 = FindGroupByName(data.groups, "TEC 0");
+    const Group* xla_ops = FindGroupByName(data.groups, "XLA Ops");
+    ASSERT_NE(tec_container, nullptr);
+    ASSERT_NE(tec0, nullptr);
+    ASSERT_NE(xla_ops, nullptr);
+    EXPECT_FALSE(tec_container->expanded);
+    EXPECT_LE(CountGroupEntries(data, *tec0), 50000u);
+    EXPECT_GT(CountGroupEntries(data, *xla_ops), 150000u);
+  }
+}
 }  // namespace
 }  // namespace traceviewer

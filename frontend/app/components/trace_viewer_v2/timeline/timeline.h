@@ -1580,6 +1580,9 @@ class Timeline {
   const ObservedTrackLevels& observed_track_levels() const {
     return observed_track_levels_;
   }
+  void SyncSingleTecExpandedStates() {
+    observed_track_levels_.SyncSingleTecExpandedStates(timeline_data_.groups);
+  }
   void ClearObservedTrackLevels() { observed_track_levels_.Clear(); }
 
   Pixel GetLabelWidth() const { return label_width_; }

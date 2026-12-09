@@ -223,6 +223,7 @@ using ::traceviewer::internal::FinalizeProcessHeaderGroup;
 using ::traceviewer::internal::GetDefaultThreadName;
 using ::traceviewer::internal::GetEventFlameChartLevel;
 using ::traceviewer::internal::GetFlowColorForCategory;
+using ::traceviewer::internal::GetResolvedProcessName;
 using ::traceviewer::internal::GetResolvedThreadName;
 using ::traceviewer::internal::GetSortedProcessIds;
 using ::traceviewer::internal::GetTop5FlowCategories;
@@ -235,6 +236,7 @@ using ::traceviewer::internal::MergeProcessSortIndices;
 using ::traceviewer::internal::PopulateCounterTrack;
 using ::traceviewer::internal::ProcessHeaderGroup;
 using ::traceviewer::internal::ProcessTrackPresence;
+using ::traceviewer::internal::ResolveTecGroupExpandedState;
 using ::traceviewer::internal::ResolveThreadName;
 using ::traceviewer::internal::ResolveThreadTrackExpandedState;
 using ::traceviewer::internal::ShouldSkipEmptyMpmdSyncTrack;
@@ -3118,11 +3120,106 @@ size_t ComputeWaterFillingPerLevelCap(
   return std::max<size_t>(1, remaining_budget / remaining_levels);
 }
 
-template <typename TrackMap, typename SkipKeyFn>
+bool HasCachedSyncTrackEvents(const TraceInformation<TraceEvent>& trace_info,
+                              ProcessId pid, ThreadId tid) {
+  if (trace_info.cached_sync_tracks == nullptr) return false;
+  const auto it = trace_info.cached_sync_tracks->find({pid, tid});
+  return it != trace_info.cached_sync_tracks->end() && !it->second.empty();
+}
+
+// Per-process metadata cached across tracks within a single global compaction
+// pass so process name lookup and TEC container expansion are computed at most
+// once per PID.
+struct PidCompactionTrackMeta {
+  std::string process_group_name;
+  bool tec_info_computed = false;
+  bool has_multiple_tec_tracks = false;
+  bool tec_group_expanded = false;
+};
+
+// Returns the Tier-2 water-filling weight for a cached thread track.
+// Collapsed multi-level tracks (default-collapsed and not manually expanded,
+// explicitly collapsed by the user, or nested under a collapsed `"TEC Tracks"`
+// container) count as a single level so their hidden levels do not starve
+// expanded sibling tracks, while preserving `cached.max_relative_level` for
+// the expand chevron and level-count badge.
+size_t EffectiveTrackLevels(
+    const TraceInformation<TraceEvent>& trace_info,
+    const ExpandedStateMap& expanded_states,
+    const ObservedTrackLevels& observed_track_levels,
+    bool is_initial_incremental_load, ProcessId pid, ThreadId tid,
+    const std::string& thread_group_name, bool is_async,
+    const CachedThreadTrack& cached,
+    absl::flat_hash_map<ProcessId, PidCompactionTrackMeta>& pid_meta_cache) {
+  if (cached.max_relative_level <= 0) {
+    return 1;
+  }
+  auto [it_meta, inserted] = pid_meta_cache.try_emplace(pid);
+  PidCompactionTrackMeta& meta = it_meta->second;
+  if (inserted) {
+    meta.process_group_name = GetResolvedProcessName(trace_info, pid);
+  }
+  const bool is_tec = !is_async && IsTecTrack(thread_group_name);
+  bool is_tec_subtrack = false;
+  if (is_tec) {
+    if (!meta.tec_info_computed) {
+      meta.tec_info_computed = true;
+      const bool is_unranked_mpmd_process =
+          trace_info.is_mpmd && IsUnrankedMpmdProcess(pid, trace_info);
+      std::vector<ThreadId> tec_tids;
+      for (auto it = trace_info.thread_names.lower_bound({pid, 0});
+           it != trace_info.thread_names.end() && it->first.first == pid;
+           ++it) {
+        const ThreadId candidate_tid = it->first.second;
+        if (candidate_tid >= kSyntheticOpenSpanTidBit ||
+            !IsTecTrack(it->second)) {
+          continue;
+        }
+        if (trace_info.is_mpmd &&
+            !HasCachedSyncTrackEvents(trace_info, pid, candidate_tid) &&
+            ShouldSkipEmptyMpmdSyncTrack(
+                pid, candidate_tid, it->second,
+                ResolveThreadName(it->second, candidate_tid),
+                meta.process_group_name, is_unranked_mpmd_process, trace_info,
+                observed_track_levels)) {
+          continue;
+        }
+        tec_tids.push_back(candidate_tid);
+      }
+      meta.has_multiple_tec_tracks = tec_tids.size() >= 2;
+      if (meta.has_multiple_tec_tracks) {
+        meta.tec_group_expanded = ResolveTecGroupExpandedState(
+            trace_info, expanded_states, observed_track_levels,
+            is_initial_incremental_load, pid, meta.process_group_name,
+            tec_tids);
+      }
+    }
+    if (meta.has_multiple_tec_tracks) {
+      if (!meta.tec_group_expanded) {
+        return 1;
+      }
+      is_tec_subtrack = true;
+    }
+  }
+  const int level_count = cached.max_relative_level + 1;
+  const std::string parent_group_name =
+      is_tec_subtrack
+          ? MakeScopedParentName(meta.process_group_name, kTecTracksGroupName)
+          : meta.process_group_name;
+  const int nesting_level =
+      is_tec_subtrack ? kSubTrackNestingLevel : kThreadNestingLevel;
+  const bool is_expanded = ResolveThreadTrackExpandedState(
+      trace_info, expanded_states, observed_track_levels, pid, tid,
+      thread_group_name, meta.process_group_name, parent_group_name,
+      nesting_level, level_count, is_async, is_tec_subtrack);
+  return is_expanded ? static_cast<size_t>(level_count) : 1;
+}
+
+template <typename TrackMap, typename SkipKeyFn, typename EffectiveLevelsFn>
 bool CompactTrackMap(
     TrackMap& tracks,
     const absl::flat_hash_map<ProcessId, size_t>& per_level_cap_by_pid,
-    SkipKeyFn skip_key,
+    SkipKeyFn skip_key, EffectiveLevelsFn effective_levels_fn,
     const absl::flat_hash_set<EventId>* pinned_event_ids = nullptr) {
   constexpr uint64_t kRecompactionHysteresisDivisor = 4;
   constexpr uint64_t kMaxSizeT = std::numeric_limits<size_t>::max();
@@ -3131,8 +3228,8 @@ bool CompactTrackMap(
     if (skip_key(key)) continue;
     const auto it_cap = per_level_cap_by_pid.find(key.first);
     if (it_cap == per_level_cap_by_pid.end()) continue;
-    const uint64_t levels =
-        static_cast<uint64_t>(cached.max_relative_level) + 1;
+    const uint64_t levels = std::max<uint64_t>(
+        1, static_cast<uint64_t>(effective_levels_fn(cached)));
     const uint64_t raw_target =
         std::max<uint64_t>(1, levels * static_cast<uint64_t>(it_cap->second));
     const size_t target = static_cast<size_t>(std::min(raw_target, kMaxSizeT));
@@ -3316,7 +3413,7 @@ void DataProvider::IncrementalState::IngestFlowAndCounterEvents(
   }
 }
 
-bool DataProvider::IncrementalState::UpdateCachedTracks(
+void DataProvider::IncrementalState::UpdateCachedTracks(
     EventBatch& batch,
     const absl::flat_hash_set<EventId>* absl_nullable pinned_event_ids) {
   // Pass 1: Update XLA Modules tracks first so dependent tracks (such as XLA
@@ -3419,7 +3516,11 @@ bool DataProvider::IncrementalState::UpdateCachedTracks(
     }
     events.clear();
   }
+}
 
+bool DataProvider::IncrementalState::CompactCachedTracksIfOverBudget(
+    Timeline& timeline,
+    const absl::flat_hash_set<EventId>* absl_nullable pinned_event_ids) {
   if (!allow_compaction) return false;
 
   // Two-tier water-filling budget (process -> track level) so a single
@@ -3432,65 +3533,113 @@ bool DataProvider::IncrementalState::UpdateCachedTracks(
       };
   size_t exempt_events = 0;
   size_t compactable_events = 0;
-  absl::flat_hash_map<ProcessId, size_t> events_by_pid;
-  absl::flat_hash_map<ProcessId, std::vector<CompactableTrackInfo>>
-      tracks_by_pid;
-  auto add_compactable = [&](ProcessId pid, const CachedThreadTrack& cached) {
-    const size_t levels = static_cast<size_t>(cached.max_relative_level) + 1;
-    compactable_events += cached.size();
-    events_by_pid[pid] += cached.size();
-    tracks_by_pid[pid].push_back({cached.size(), levels});
-  };
   for (const auto& [pid_tid, cached] : cached_sync_tracks) {
     if (cached.empty()) continue;
     if (is_xla_modules_track(pid_tid)) {
       exempt_events += cached.size();
     } else {
-      add_compactable(pid_tid.first, cached);
+      compactable_events += cached.size();
     }
   }
   for (const auto& [pid_name, cached] : cached_async_tracks) {
-    if (cached.empty()) continue;
-    add_compactable(pid_name.first, cached);
+    compactable_events += cached.size();
   }
+  if (exempt_events + compactable_events <= kMaxGlobalCachedEvents ||
+      compactable_events == 0) {
+    return false;
+  }
+
+  // Sync user expand/collapse toggles (and refetch single-TEC history) before
+  // weighting tracks so mid-stream clicks and refetch transitions match
+  // FlushTimeline.
+  MergeUserExpandedStates(timeline.timeline_data().groups);
+  if (is_refetch) {
+    timeline.SyncSingleTecExpandedStates();
+  }
+
+  absl::flat_hash_map<ProcessId, PidCompactionTrackMeta> pid_meta_cache;
+  // Stores effective levels only for multi-level tracks whose weight exceeds
+  // 1 so CompactTrackMap reuses the single-pass evaluation without re-running
+  // key resolution or allocating strings. Track maps are not structurally
+  // modified between collection and compaction.
+  absl::flat_hash_map<const CachedThreadTrack*, size_t>
+      effective_levels_by_track;
+  absl::flat_hash_map<ProcessId, size_t> events_by_pid;
+  absl::flat_hash_map<ProcessId, std::vector<CompactableTrackInfo>>
+      tracks_by_pid;
+  const bool is_initial_load = !is_refetch;
+  const ObservedTrackLevels& observed_levels = timeline.observed_track_levels();
+  auto add_compactable = [&](ProcessId pid, const CachedThreadTrack& cached,
+                             size_t levels) {
+    events_by_pid[pid] += cached.size();
+    tracks_by_pid[pid].push_back({cached.size(), levels});
+    if (levels > 1) {
+      effective_levels_by_track.emplace(&cached, levels);
+    }
+  };
+  for (const auto& [pid_tid, cached] : cached_sync_tracks) {
+    if (cached.empty() || is_xla_modules_track(pid_tid)) continue;
+    const size_t levels =
+        cached.max_relative_level <= 0
+            ? 1
+            : EffectiveTrackLevels(
+                  trace_info, base_expanded_states, observed_levels,
+                  is_initial_load, pid_tid.first, pid_tid.second,
+                  GetResolvedThreadName(trace_info, pid_tid.first,
+                                        pid_tid.second),
+                  /*is_async=*/false, cached, pid_meta_cache);
+    add_compactable(pid_tid.first, cached, levels);
+  }
+  for (const auto& [pid_name, cached] : cached_async_tracks) {
+    if (cached.empty()) continue;
+    const size_t levels = EffectiveTrackLevels(
+        trace_info, base_expanded_states, observed_levels, is_initial_load,
+        pid_name.first, /*tid=*/0, pid_name.second, /*is_async=*/true, cached,
+        pid_meta_cache);
+    add_compactable(pid_name.first, cached, levels);
+  }
+  const size_t compactable_target =
+      kTargetGlobalCachedEvents > exempt_events
+          ? (kTargetGlobalCachedEvents - exempt_events)
+          : 0;
+  std::vector<CompactableTrackInfo> pid_infos;
+  // NOMUTANTS(SBR): Preallocation hint; functionally identical without
+  // reserve.
+  pid_infos.reserve(events_by_pid.size());
+  for (const auto& [pid, pid_events] : events_by_pid) {
+    pid_infos.push_back({pid_events, /*levels=*/1});
+  }
+  const size_t per_pid_cap =
+      ComputeWaterFillingPerLevelCap(std::move(pid_infos), compactable_target);
+  absl::flat_hash_map<ProcessId, size_t> per_level_cap_by_pid;
+  // NOMUTANTS(SBR): Preallocation hint; functionally identical without
+  // reserve.
+  per_level_cap_by_pid.reserve(tracks_by_pid.size());
+  for (auto& [pid, track_infos] : tracks_by_pid) {
+    if (events_by_pid[pid] <= per_pid_cap) continue;
+    per_level_cap_by_pid[pid] =
+        ComputeWaterFillingPerLevelCap(std::move(track_infos), per_pid_cap);
+  }
+  const auto lookup_effective_levels =
+      [&](const CachedThreadTrack& cached) -> size_t {
+    if (cached.max_relative_level <= 0) return 1;
+    const auto it = effective_levels_by_track.find(&cached);
+    return it != effective_levels_by_track.end() ? it->second : 1;
+  };
+  const auto no_skip = [](const std::pair<ProcessId, std::string>&) {
+    return false;
+  };
   bool compacted_globally = false;
-  if (exempt_events + compactable_events > kMaxGlobalCachedEvents &&
-      compactable_events > 0) {
-    const size_t compactable_target =
-        kTargetGlobalCachedEvents > exempt_events
-            ? (kTargetGlobalCachedEvents - exempt_events)
-            : 0;
-    std::vector<CompactableTrackInfo> pid_infos;
-    // NOMUTANTS(SBR): Preallocation hint; functionally identical without
-    // reserve.
-    pid_infos.reserve(events_by_pid.size());
-    for (const auto& [pid, pid_events] : events_by_pid) {
-      pid_infos.push_back({pid_events, /*levels=*/1});
-    }
-    const size_t per_pid_cap = ComputeWaterFillingPerLevelCap(
-        std::move(pid_infos), compactable_target);
-    absl::flat_hash_map<ProcessId, size_t> per_level_cap_by_pid;
-    // NOMUTANTS(SBR): Preallocation hint; functionally identical without
-    // reserve.
-    per_level_cap_by_pid.reserve(tracks_by_pid.size());
-    for (auto& [pid, track_infos] : tracks_by_pid) {
-      if (events_by_pid[pid] <= per_pid_cap) continue;
-      per_level_cap_by_pid[pid] =
-          ComputeWaterFillingPerLevelCap(std::move(track_infos), per_pid_cap);
-    }
-    const auto no_skip = [](const std::pair<ProcessId, std::string>&) {
-      return false;
-    };
-    if (CompactTrackMap(cached_sync_tracks, per_level_cap_by_pid,
-                        is_xla_modules_track, pinned_event_ids)) {
-      was_compacted = true;
-      compacted_globally = true;
-    }
-    if (CompactTrackMap(cached_async_tracks, per_level_cap_by_pid, no_skip,
-                        pinned_event_ids)) {
-      was_compacted = true;
-      compacted_globally = true;
-    }
+  if (CompactTrackMap(cached_sync_tracks, per_level_cap_by_pid,
+                      is_xla_modules_track, lookup_effective_levels,
+                      pinned_event_ids)) {
+    was_compacted = true;
+    compacted_globally = true;
+  }
+  if (CompactTrackMap(cached_async_tracks, per_level_cap_by_pid, no_skip,
+                      lookup_effective_levels, pinned_event_ids)) {
+    was_compacted = true;
+    compacted_globally = true;
   }
   return compacted_globally;
 }
@@ -3541,6 +3690,7 @@ void DataProvider::IncrementalState::MergeUserExpandedStates(
     if (it_last == last_emitted_expanded_states.end() ||
         it_last->second != expanded) {
       base_expanded_states[key] = expanded;
+      last_emitted_expanded_states[key] = expanded;
     }
   }
 }
@@ -3748,6 +3898,10 @@ void DataProvider::BeginIncrementalLoad(Timeline& timeline) {
     timeline.set_initial_auto_visible_range(std::nullopt);
   }
   incremental_state_->initial_data_time_range = timeline.data_time_range();
+  incremental_state_->trace_info.expand_all_processes_by_default =
+      expand_all_processes_by_default_;
+  incremental_state_->trace_info.default_collapsed_track_names =
+      &default_collapsed_track_names_;
   CopyMetadataToTraceInfo(incremental_state_->trace_info);
   incremental_state_->trace_info.cached_sync_tracks =
       &incremental_state_->cached_sync_tracks;
@@ -3826,6 +3980,10 @@ bool DataProvider::AppendTraceEventsIncremental(ParsedTraceEvents parsed_events,
     return false;
   }
 
+  state.trace_info.expand_all_processes_by_default =
+      expand_all_processes_by_default_;
+  state.trace_info.default_collapsed_track_names =
+      &default_collapsed_track_names_;
   state.allow_compaction = timeline.incremental_fetch_enabled();
   absl::flat_hash_set<EventId> pinned_event_ids;
   if (state.allow_compaction) {
@@ -3843,8 +4001,9 @@ bool DataProvider::AppendTraceEventsIncremental(ParsedTraceEvents parsed_events,
       pinned_event_ids.insert(*pending_id);
     }
   }
+  state.UpdateCachedTracks(batch, &pinned_event_ids);
   const bool compacted_globally =
-      state.UpdateCachedTracks(batch, &pinned_event_ids);
+      state.CompactCachedTracksIfOverBudget(timeline, &pinned_event_ids);
   was_compacted_ = state.was_compacted;
   // Defer mid-stream full-canvas rebuilds on the step that just ran global
   // compaction so compaction and timeline rebuild do not stack in one frame.

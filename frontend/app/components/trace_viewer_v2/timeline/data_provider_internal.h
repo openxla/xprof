@@ -83,10 +83,14 @@ struct DataProvider::IncrementalState {
                                   DataProvider& provider);
   void IngestFlowAndCounterEvents(ParsedTraceEvents& parsed_events,
                                   DataProvider& provider);
-  // Returns true if global compaction ran during this batch.
-  bool UpdateCachedTracks(EventBatch& batch,
+  void UpdateCachedTracks(EventBatch& batch,
                           const absl::flat_hash_set<EventId>* absl_nullable
                               pinned_event_ids = nullptr);
+  // Returns true if global compaction ran during this batch.
+  bool CompactCachedTracksIfOverBudget(
+      Timeline& timeline,
+      const absl::flat_hash_set<EventId>* absl_nullable pinned_event_ids =
+          nullptr);
   bool ShouldFlushTimeline(const Timeline& timeline,
                            TimelineFlushMode flush_mode, absl::Time now,
                            bool compacted_globally = false) const;
@@ -161,6 +165,16 @@ std::string GetResolvedThreadName(const TraceInformation<EventT>& trace_info,
   return ResolveThreadName(
       it != trace_info.thread_names.end() ? absl::string_view(it->second) : "",
       tid);
+}
+
+template <typename EventT>
+std::string GetResolvedProcessName(const TraceInformation<EventT>& trace_info,
+                                   ProcessId pid) {
+  if (const auto it = trace_info.process_names.find(pid);
+      it != trace_info.process_names.end()) {
+    return it->second;
+  }
+  return GetDefaultProcessName(pid);
 }
 
 uint32_t CountContiguousMpmdRanks(
@@ -600,13 +614,7 @@ ProcessHeaderGroup EmitProcessHeaderGroup(
     ProcessId pid, const TraceInformation<EventT>& trace_info,
     const ExpandedStateMap& expanded_states, int current_level,
     FlameChartTimelineData& data) {
-  std::string process_group_name;
-  if (const auto it = trace_info.process_names.find(pid);
-      it != trace_info.process_names.end()) {
-    process_group_name = it->second;
-  } else {
-    process_group_name = GetDefaultProcessName(pid);
-  }
+  std::string process_group_name = GetResolvedProcessName(trace_info, pid);
 
   const bool process_expanded =
       FindExpandedState(

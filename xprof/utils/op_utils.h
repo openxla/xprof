@@ -120,7 +120,7 @@ class DeviceOpMetricsDbBuilder : public OpMetricsDbBuilder {
     // Execution time solely of children OPs in picoseconds.
     uint64_t children_time_ps = 0;
 
-    // GPU-specific: Time spent stalled on DMA in picoseconds.
+    // Total time spent stalled on DMA across all occurrences in picoseconds.
     uint64_t dma_stall_ps = 0;
 
     // GPU-specific / Symbol-specific: Optional pointer to detailed performance

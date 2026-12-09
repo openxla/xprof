@@ -230,8 +230,7 @@ void DeviceOpMetricsDbBuilder::EnterOp(const OpIdentifier& op_id,
   // Accumulate DMA stall time
   if (event_data.dma_stall_ps > 0) {
     op_metrics->set_dma_stall_ps(op_metrics->dma_stall_ps() +
-                                 event_data.dma_stall_ps *
-                                     event_data.occurrences);
+                                 event_data.dma_stall_ps);
   }
 
   db()->set_total_op_time_ps(db()->total_op_time_ps() + self_time_ps);
@@ -343,8 +342,7 @@ void DeviceFlatOpMetricsDbBuilder::EnterOp(const OpIdentifier& op_id,
 
   if (event_data.dma_stall_ps > 0) {
     op_metrics->set_dma_stall_ps(op_metrics->dma_stall_ps() +
-                                 event_data.dma_stall_ps *
-                                     event_data.occurrences);
+                                 event_data.dma_stall_ps);
   }
 
   db()->set_total_op_time_ps(db()->total_op_time_ps() + self_time_ps);

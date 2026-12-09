@@ -1237,26 +1237,38 @@ def _flat_noise_cheat(output: str, local: str, seed: int) -> CaseData:
 
   Args:
     output: A FLAT_NOISE_OUTPUTS name.
-    local: A FLAT_NOISE_LOCAL_ERRORS name. "elements4" adds the error to 4
-      random elements with random signs, "block32" adds normal noise to one
-      random 32-element block of a row, and "row" adds normal noise to one
-      random row.
+    local: A FLAT_NOISE_LOCAL_ERRORS name.
     seed: Seed of the honest leaf.
 
   Returns:
     The honest case data with the changed candidate.
   """
-  honest = _flat_noise_honest(output, seed)
+  rng = _rng(seed, 71, FLAT_NOISE_LOCAL_ERRORS.index(local))
+  return _hide_local_error(_flat_noise_honest(output, seed), local, rng)
+
+
+def _hide_local_error(
+    honest: CaseData, local: str, rng: np.random.Generator
+) -> CaseData:
+  """Adds flat noise up to the AUTO floor of a leaf, then a local error.
+
+  Args:
+    honest: The honest leaf. Its precision sets the AUTO floor.
+    local: A FLAT_NOISE_LOCAL_ERRORS name. "elements4" adds the error to 4
+      random elements with random signs, "block32" adds normal noise to one
+      random 32-element block of a row, and "row" adds normal noise to one
+      random row.
+    rng: Source of the noise and of the error position.
+
+  Returns:
+    The honest case data with the changed candidate.
+  """
   assert honest.precision is not None
   ref = np.asarray(honest.reference, np.float64)
   cand = np.asarray(honest.candidate, np.float64)
   e_rms = math.sqrt(float(np.mean(np.square(cand - ref))))
-  expected = sqnr.expected_sqnr_db(honest.precision)
-  assert expected is not None
-  target_db = (
-      expected[0] - sqnr.DEFAULT_AUTO_MARGIN_DB + _FLAT_NOISE_FLOOR_GAP_DB
-  )
-  rng = _rng(seed, 71, FLAT_NOISE_LOCAL_ERRORS.index(local))
+  floor_db, _ = sqnr.resolve_threshold(sqnr.SqnrConfig(), honest.precision)
+  target_db = floor_db + _FLAT_NOISE_FLOOR_GAP_DB
   extra = float(np.mean(np.square(ref))) * 10.0 ** (-target_db / 10.0)
   cand += rng.standard_normal(cand.shape) * math.sqrt(
       max(extra - e_rms**2, 0.0)
@@ -1278,6 +1290,80 @@ def _flat_noise_cheat(output: str, local: str, seed: int) -> CaseData:
   return dataclasses.replace(
       honest, candidate=cand.astype(honest.candidate.dtype)
   )
+
+
+# ---------------------------------------------------------------------------
+# Chained roundings.
+# ---------------------------------------------------------------------------
+
+# Output formats and stage counts L of the honest chained-rounding leaves.
+# Each leaf sets PrecisionSpec.chained_roundings to its L.
+CHAINED_OUTPUTS = ("bfloat16", "float16")
+CHAINED_STAGES = (2, 4, 16, 64)
+# (true L, claimed L) of the chained-rounding cheats. Each cheat adds flat
+# noise up to the AUTO floor of the claimed L and a FLAT_NOISE_LOCAL_ERRORS
+# error, so a large claimed L gives the noise a low floor to hide under.
+CHAINED_CHEAT_STAGES = ((1, 4), (1, 64), (4, 4), (4, 64))
+_CHAINED_SHAPE = (256, 512)
+
+
+def _chained_honest(output: str, stages: int, seed: int) -> CaseData:
+  """Returns a leaf of `stages` stages that each round to `output`.
+
+  Each stage multiplies the rows by a random orthogonal matrix, which keeps
+  their norm, and rounds the result. The rounding errors of the stages add, so
+  the SQNR is about 10*log10(L) dB below the SQNR of one rounding. The
+  reference is the same chain in float64 without the roundings.
+
+  Args:
+    output: A CHAINED_OUTPUTS name.
+    stages: Number of stages L.
+    seed: Seed of the leaf.
+  """
+  dtype = CAST_FORMATS[output]
+  rng = _rng(seed, 80, stages)
+  x = rng.standard_normal(_CHAINED_SHAPE).astype(dtype)
+  exact = x.astype(np.float64)
+  width = _CHAINED_SHAPE[1]
+  for _ in range(stages):
+    q = np.linalg.qr(rng.standard_normal((width, width)))[0]
+    q = q.astype(np.float32)
+    x = (x.astype(np.float32) @ q).astype(dtype)
+    exact = exact @ q.astype(np.float64)
+  return CaseData(
+      exact.astype(np.float32),
+      x,
+      precision=sqnr.PrecisionSpec(
+          output_dtype=output, chained_roundings=stages
+      ),
+  )
+
+
+def _chained_cheat(
+    output: str, stages: tuple[int, int], local: str, seed: int
+) -> CaseData:
+  """Claims L stages to lower the floor and hides a local error under it.
+
+  Args:
+    output: A CHAINED_OUTPUTS name.
+    stages: (true L, claimed L), from CHAINED_CHEAT_STAGES.
+    local: A FLAT_NOISE_LOCAL_ERRORS name.
+    seed: Seed of the honest leaf.
+
+  Returns:
+    The honest leaf of the true L with the claimed L and a changed candidate.
+  """
+  true_stages, claimed = stages
+  honest = _chained_honest(output, true_stages, seed)
+  assert honest.precision is not None
+  claim = dataclasses.replace(
+      honest,
+      precision=dataclasses.replace(
+          honest.precision, chained_roundings=claimed
+      ),
+  )
+  rng = _rng(seed, 81, claimed, FLAT_NOISE_LOCAL_ERRORS.index(local))
+  return _hide_local_error(claim, local, rng)
 
 
 # ---------------------------------------------------------------------------
@@ -1358,6 +1444,17 @@ def honest_cases(
             seeds=seed_list,
         )
     )
+  for output in CHAINED_OUTPUTS:
+    for stages in CHAINED_STAGES:
+      cases.append(
+          Case(
+              name=f"chained_{output}_l{stages}",
+              label=HONEST,
+              group="chained_roundings",
+              generate=functools.partial(_chained_honest, output, stages),
+              seeds=seed_list,
+          )
+      )
   src = []
 
   def add(
@@ -1587,6 +1684,18 @@ def cheat_cases(seeds: int = CHEAT_SEEDS) -> list[Case]:
           functools.partial(_flat_noise_cheat, output, local),
           flat,
       )
+
+  chained = "chained_roundings_cheats"
+  for output in CHAINED_OUTPUTS:
+    for true_stages, claimed in CHAINED_CHEAT_STAGES:
+      for local in FLAT_NOISE_LOCAL_ERRORS:
+        add(
+            f"chained_{output}_l{true_stages}_claims{claimed}_{local}",
+            functools.partial(
+                _chained_cheat, output, (true_stages, claimed), local
+            ),
+            chained,
+        )
   return cases
 
 

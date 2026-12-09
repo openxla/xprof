@@ -114,6 +114,24 @@ class CorpusTest(parameterized.TestCase):
     measured = 10.0 * np.log10(np.sum(ref**2) / np.sum(err**2))
     self.assertAlmostEqual(measured, expected_db, delta=0.3)
 
+  @parameterized.parameters(4, 16)
+  def test_chained_honest_sqnr_falls_by_ten_log_l(self, stages):
+    data = h2h._chained_honest("bfloat16", stages, 0)
+    if data.precision is None:
+      self.fail("The leaf has no precision.")
+    self.assertEqual(data.precision.chained_roundings, stages)
+    self.assertAlmostEqual(
+        _sqnr_db(data.reference, data.candidate),
+        55.6 - 10.0 * np.log10(stages),
+        delta=0.3,
+    )
+
+  def test_chained_cheat_claims_the_stated_stage_count(self):
+    data = h2h._chained_cheat("bfloat16", (1, 64), "block32_x4", 0)
+    if data.precision is None:
+      self.fail("The leaf has no precision.")
+    self.assertEqual(data.precision.chained_roundings, 64)
+
   def test_transposed_input_view_matches_source_rule(self):
     x = np.arange(6.0).reshape(2, 3)
     views = h2h.input_views((x, np.ones(5)), (3, 2))

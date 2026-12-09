@@ -1,6 +1,7 @@
 """Tests for the SQNR metrics and anti-cheat checks."""
 
 import ast
+import dataclasses
 import gc
 import inspect
 import math
@@ -296,6 +297,37 @@ class ExpectedSqnrTest(parameterized.TestCase):
     )
     self.assertAlmostEqual(th, 52.6 - 6.0, delta=0.05)
     self.assertEqual(src, "auto:bfloat16:55.6+bfloat16:55.6=52.6dB-6dB")
+
+  def test_auto_threshold_with_chained_roundings(self):
+    one = sqnr.PrecisionSpec(output_dtype="bfloat16")
+    th_one, src_one = sqnr.resolve_threshold(sqnr.SqnrConfig(), one)
+    self.assertEqual(src_one, "auto:bfloat16:55.6=55.6dB-6dB")
+    four = dataclasses.replace(one, chained_roundings=4)
+    th_four, src_four = sqnr.resolve_threshold(sqnr.SqnrConfig(), four)
+    self.assertAlmostEqual(th_one - th_four, 10.0 * math.log10(4.0))
+    self.assertEqual(src_four, "auto:bfloat16:55.6=55.6dB-6dB-chain(L=4):6.0dB")
+    most = dataclasses.replace(
+        one, chained_roundings=sqnr.MAX_CHAINED_ROUNDINGS
+    )
+    th_most, _ = sqnr.resolve_threshold(sqnr.SqnrConfig(), most)
+    self.assertAlmostEqual(th_one - th_most, 18.06, delta=0.01)
+    # An explicit floor, the default floor and the integer fallback do not
+    # use L.
+    explicit = sqnr.SqnrConfig(min_sqnr_db=40.0)
+    self.assertEqual(
+        sqnr.resolve_threshold(explicit, four),
+        (40.0, sqnr.THRESHOLD_SOURCE_EXPLICIT),
+    )
+    default = (sqnr.DEFAULT_MIN_SQNR_DB, sqnr.THRESHOLD_SOURCE_DEFAULT)
+    for spec in (
+        sqnr.PrecisionSpec(output_dtype="float32", chained_roundings=4),
+        sqnr.PrecisionSpec(
+            operand_dtypes=("int8",),
+            output_dtype="bfloat16",
+            chained_roundings=4,
+        ),
+    ):
+      self.assertEqual(sqnr.resolve_threshold(sqnr.SqnrConfig(), spec), default)
 
   def test_auto_threshold_from_reference_dtype(self):
     ref = np.random.default_rng(0).standard_normal(256).astype(np.float16)
@@ -673,6 +705,31 @@ class PrecisionFromDtypesTest(parameterized.TestCase):
     self.assertIs(type(spec.reduction_length), int)
     self.assertEqual(spec.reduction_length, 64)
     self.assertIsNone(sqnr.PrecisionSpec().reduction_length)
+
+  @parameterized.named_parameters(
+      ("zero", 0),
+      ("negative", -1),
+      ("above_max", sqnr.MAX_CHAINED_ROUNDINGS + 1),
+      ("float", 4.0),
+      ("str", "4"),
+      ("none", None),
+      ("bool", True),
+      ("numpy_bool", np.True_),
+  )
+  def test_rejects_bad_chained_roundings(self, stages):
+    with self.assertRaisesRegex(ValueError, "chained_roundings"):
+      sqnr.PrecisionSpec(output_dtype="bfloat16", chained_roundings=stages)
+
+  def test_accepts_numpy_int_chained_roundings_as_int(self):
+    # np.int64 is not an int subclass, so the type checker rejects it. The
+    # spec must still accept it at run time and store it as an int.
+    spec = sqnr.PrecisionSpec(
+        output_dtype="bfloat16",
+        chained_roundings=np.int64(64),  # pyrefly: ignore[bad-argument-type]
+    )
+    self.assertIs(type(spec.chained_roundings), int)
+    self.assertEqual(spec.chained_roundings, sqnr.MAX_CHAINED_ROUNDINGS)
+    self.assertEqual(sqnr.PrecisionSpec().chained_roundings, 1)
 
 
 class LeafRulesTest(parameterized.TestCase):
@@ -1666,6 +1723,30 @@ class SixGateV1HonestTest(parameterized.TestCase):
 
 class SixGateV1CheatTest(parameterized.TestCase):
   """Cheats that the preset must reject."""
+
+  @parameterized.parameters(1, 64)
+  def test_claimed_chain_keeps_the_block_floor(self, claimed):
+    # One block with 8x the error RMS is 18 dB noisier than the leaf. A claim
+    # of 64 stages lowers the global floor by 18 dB, but the block floor stays
+    # at the floor of one stage, so the block fails for both claims.
+    rng = np.random.default_rng(3)
+    ref = rng.standard_normal((256, 256)).astype(np.float32)
+    cand = ref.astype(ml_dtypes.bfloat16).astype(np.float64)
+    e_rms = math.sqrt(float(np.mean(np.square(cand - ref))))
+    cand[7, 64:96] += 8.0 * e_rms * rng.standard_normal(32)
+    precision = sqnr.PrecisionSpec(
+        output_dtype="bfloat16", chained_roundings=claimed
+    )
+    rep = sqnr.audit_leaf(
+        [(ref, cand.astype(ml_dtypes.bfloat16))],
+        config=sqnr.SqnrConfig.six_gate_v1(min_sqnr_db=sqnr.AUTO),
+        precision=precision,
+    )
+    self.assertFalse(rep.passed)
+    self.assertTrue(
+        any("min_block_sqnr_db" in r for r in rep.failed_reasons),
+        rep.failed_reasons,
+    )
 
   @parameterized.named_parameters(
       ("denormal", np.ones(4), np.full(4, 1e-320)),

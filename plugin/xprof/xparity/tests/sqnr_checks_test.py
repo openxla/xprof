@@ -1,5 +1,6 @@
 """Tests for the derived checks of sqnr.py (gate_math="derived")."""
 
+import dataclasses
 import fractions
 import functools
 import gc
@@ -45,6 +46,21 @@ def _expected_noise(precision: sqnr.PrecisionSpec) -> float:
   expected = sqnr.expected_sqnr_db(precision)
   assert expected is not None
   return 10.0 ** (-expected[0] / 10.0)
+
+
+def _turn_column_pairs(v: np.ndarray, angle: float) -> np.ndarray:
+  """Returns `v` with each pair of columns (2i, 2i + 1) turned by `angle`.
+
+  The result holds the first rotated columns of all pairs, then the second
+  ones. The map is orthogonal, so it keeps the norm of each row.
+
+  Args:
+    v: A 2-D array with an even number of columns.
+    angle: The angle in radians.
+  """
+  c, s = math.cos(angle), math.sin(angle)
+  even, odd = v[:, 0::2], v[:, 1::2]
+  return np.concatenate([c * even - s * odd, s * even + c * odd], axis=1)
 
 
 def _mxfp4_round(x: np.ndarray) -> np.ndarray:
@@ -1563,6 +1579,64 @@ class CheatTest(parameterized.TestCase):
     self.assertEqual(
         sqnr._dc_flat_cap(precision, 45.0, 1.0, 1.0, (0.0, 1.0)), 1.0
     )
+
+  def test_four_chained_bf16_roundings_need_chained_roundings(self):
+    # The shape of a 4-layer bf16 MLP output: [8192, 2048]. Each stage turns
+    # pairs of columns by a fixed angle, which keeps the norm, swaps the
+    # column order and rounds to bf16. The 4 rounding errors add, so the SQNR
+    # is about 6 dB below the 55.6 dB of one rounding: under the AUTO floor of
+    # one stage (49.6 dB), and above the floor of 4 stages (43.6 dB).
+    rng = np.random.default_rng(0)
+    x = rng.standard_normal((8192, 2048)).astype(_BF16)
+    exact = x.astype(np.float64)
+    for angle in (0.3, 0.7, 1.1, 1.3):
+      x = _turn_column_pairs(x.astype(np.float32), angle).astype(_BF16)
+      exact = _turn_column_pairs(exact, angle)
+    ref = exact.astype(np.float32)
+    one_stage = _audit(ref, x, _BF16_OUT)
+    self.assertFalse(one_stage.passed)
+    self.assertEqual(_checks(one_stage), {"sqnr_db"})
+    if one_stage.sqnr_db is None:
+      self.fail("The report has no sqnr_db.")
+    self.assertBetween(one_stage.sqnr_db, 49.3, 49.6)
+    four_stages = dataclasses.replace(_BF16_OUT, chained_roundings=4)
+    report = _audit(ref, x, four_stages)
+    self.assertTrue(report.passed, report.failed_reasons)
+    if report.threshold_db is None:
+      self.fail("The report has no threshold_db.")
+    self.assertAlmostEqual(report.threshold_db, 49.6 - 6.02, delta=0.01)
+
+  @parameterized.product(
+      local=("elements4", "block32", "row"), claimed=(4, 64), seed=_SEEDS
+  )
+  def test_claimed_chain_does_not_hide_a_local_error(
+      self, local, claimed, seed
+  ):
+    # One bf16 rounding that claims `claimed` stages. The claim lowers the
+    # global floor, and the candidate adds flat noise up to 0.5 dB above that
+    # floor, plus a local error. The local checks and the flat-noise cap keep
+    # the floor of one stage, so they must still fail the leaf.
+    rng = np.random.default_rng((seed, claimed))
+    ref = rng.standard_normal((512, 512)).astype(np.float32)
+    cand = ref.astype(_BF16).astype(np.float64)
+    e_rms = math.sqrt(float(np.mean(np.square(cand - ref))))
+    precision = dataclasses.replace(_BF16_OUT, chained_roundings=claimed)
+    floor_db = sqnr.resolve_threshold(sqnr.SqnrConfig(), precision)[0]
+    extra = 10.0 ** (-(floor_db + 0.5) / 10.0) * float(np.mean(ref**2))
+    cand += rng.standard_normal(cand.shape) * math.sqrt(extra - e_rms**2)
+    row = int(rng.integers(0, 512))
+    match local:
+      case "elements4":
+        idx = rng.choice(cand.size, 4, replace=False)
+        cand.flat[idx] += 16.0 * e_rms * rng.choice((-1.0, 1.0), 4)
+      case "block32":
+        col = 32 * int(rng.integers(0, 16))
+        cand[row, col : col + 32] += 4.0 * e_rms * rng.standard_normal(32)
+      case _:
+        cand[row] += 3.0 * e_rms * rng.standard_normal(512)
+    report = _audit(ref, cand.astype(_BF16), precision)
+    self.assertFalse(report.passed)
+    self.assertNotIn("sqnr_db", _checks(report))
 
   @parameterized.product(
       kernel=("bfloat16_x_bfloat16", "bfloat16_x_float8_e5m2"), seed=_SEEDS

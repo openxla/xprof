@@ -62,6 +62,7 @@ Public API:
   STATUS_*, STATUS_ORDER: Leaf statuses, best to worst.
   METRIC_KEYS, MIN_MERGED_KEYS, MAX_MERGED_KEYS, REPORT_ONLY_KEYS: Metrics.
   AUTO, DEFAULT_*, GATE_MATH_*, THRESHOLD_SOURCE_*: Option values.
+  MAX_CHAINED_ROUNDINGS: Largest PrecisionSpec.chained_roundings.
 """
 
 import collections
@@ -125,6 +126,10 @@ DEFAULT_BLOCK_SIZE = 32
 # 2 dB error of the accumulator model and the 3 dB of one more rounding of the
 # same size that the PrecisionSpec does not list.
 DEFAULT_AUTO_MARGIN_DB = 6.0
+# Largest PrecisionSpec.chained_roundings. L stages of the same rounding
+# sources add L times the noise power, so AUTO lowers the floor by
+# 10*log10(L) dB. The bound keeps that at 18.1 dB (three bits) or less.
+MAX_CHAINED_ROUNDINGS = 64
 # With an oracle, the candidate can trail the reference by 3 dB: twice the
 # noise power, that is one more rounding as large as the reference error.
 DEFAULT_ORACLE_DELTA_DB = -3.0
@@ -346,12 +351,21 @@ class PrecisionSpec:
     reduction_length: Reduction length K of the main contraction (an int >= 1),
       or None.
     accumulator_dtype: Accumulator dtype name. None means float32.
+    chained_roundings: Number L of stages that apply the rounding sources above
+      one after the other, for example a stack of L layers that each round their
+      output to output_dtype. An int from 1 to MAX_CHAINED_ROUNDINGS. L stages
+      add L times the noise power of one stage, so the AUTO floor is 10*log10(L)
+      dB lower. The local checks and the noise-fit cap keep the floor without
+      this term. The harness sets L from the structure of the computation that
+      it tests. Do not take L from the kernel under test: a kernel that sets its
+      own L can lower its own floor.
   """
 
   operand_dtypes: tuple[str, ...] = ()
   output_dtype: str | None = None
   reduction_length: int | None = None
   accumulator_dtype: str | None = None
+  chained_roundings: int = 1
 
   def __post_init__(self):
     # A bare string is iterable, and would become one name per character.
@@ -391,6 +405,17 @@ class PrecisionSpec:
       ):
         raise ValueError(f"reduction_length={k!r} must be None or an int >= 1.")
       object.__setattr__(self, "reduction_length", int(k))
+    stages = self.chained_roundings
+    if (
+        isinstance(stages, (bool, np.bool_))
+        or not isinstance(stages, (int, np.integer))
+        or not 1 <= stages <= MAX_CHAINED_ROUNDINGS
+    ):
+      raise ValueError(
+          f"chained_roundings={stages!r} must be an int from 1 to"
+          f" {MAX_CHAINED_ROUNDINGS}."
+      )
+    object.__setattr__(self, "chained_roundings", int(stages))
 
 
 @dataclasses.dataclass(frozen=True)
@@ -811,6 +836,18 @@ def _integer_formats(precision: PrecisionSpec | None) -> tuple[str, ...]:
   return tuple(out)
 
 
+def _chain_term_db(precision: PrecisionSpec) -> float:
+  """Returns 10*log10(L) for L = precision.chained_roundings.
+
+  AUTO takes this term off the floor. An explicit or a default floor does not
+  use it.
+
+  Args:
+    precision: The rounding sources.
+  """
+  return 10.0 * math.log10(precision.chained_roundings)
+
+
 def resolve_threshold(
     config: SqnrConfig, precision: PrecisionSpec | None = None
 ) -> tuple[float, str]:
@@ -820,6 +857,10 @@ def resolve_threshold(
   (fewer than 24 bits, for example int16, int8 or int4) as an operand, output
   or accumulator dtype, AUTO falls back to DEFAULT_MIN_SQNR_DB, and
   `audit_leaf` adds a warning that asks for an explicit min_sqnr_db.
+
+  The AUTO floor is E - auto_margin_db - 10*log10(L), with E the expected SQNR
+  (`expected_sqnr_db`) and L = precision.chained_roundings. An explicit or a
+  default floor does not use L.
 
   Args:
     config: The policy.
@@ -834,12 +875,15 @@ def resolve_threshold(
     return float(config.min_sqnr_db), THRESHOLD_SOURCE_EXPLICIT
   if _integer_formats(precision):
     return DEFAULT_MIN_SQNR_DB, THRESHOLD_SOURCE_DEFAULT
-  exp = expected_sqnr_db(precision) if precision is not None else None
-  if exp is None:
+  if precision is None or (exp := expected_sqnr_db(precision)) is None:
     return DEFAULT_MIN_SQNR_DB, THRESHOLD_SOURCE_DEFAULT
   e_db, derivation = exp
   margin = config.auto_margin_db
-  floor = e_db - margin
+  margin_text = f"{margin:g}dB"
+  chain_db = _chain_term_db(precision)
+  if chain_db:
+    margin_text += f"-chain(L={precision.chained_roundings}):{chain_db:.1f}dB"
+  floor = e_db - margin - chain_db
   # The same rule as for an explicit min_sqnr_db: a floor <= 0 dB passes any
   # candidate on the global floor.
   if floor <= 0.0:
@@ -849,12 +893,12 @@ def resolve_threshold(
         else ""
     )
     raise ValueError(
-        f"AUTO floor {floor:.1f} dB ({derivation} - {margin:g} dB) is not"
+        f"AUTO floor {floor:.1f} dB ({derivation} - {margin_text}) is not"
         f" positive.{acc_note} Pass an explicit min_sqnr_db."
     )
   return (
       floor,
-      f"{THRESHOLD_SOURCE_AUTO_PREFIX}{derivation}-{margin:g}dB",
+      f"{THRESHOLD_SOURCE_AUTO_PREFIX}{derivation}-{margin_text}",
   )
 
 
@@ -1268,6 +1312,10 @@ class _LeafContext:
     cand_max: Max |candidate| over finite components (unscaled).
     runner: The `sqnr_stats.DeviceRunner` of device arrays, or None. The
       fixed-shape passes use it, and the other checks use `read`.
+    local_floor_db: The floor that the local checks take their bounds from, or
+      None for threshold_db. It is threshold_db without the term of
+      PrecisionSpec.chained_roundings (`_chain_term_db`), so that L lowers only
+      the global floor.
   """
 
   pairs: Sequence[tuple[Any, Any]]
@@ -1301,6 +1349,14 @@ class _LeafContext:
   ref_max: float = 0.0
   cand_max: float = 0.0
   runner: sqnr_stats.DeviceRunner | None = None
+  local_floor_db: float | None = None
+
+  @property
+  def check_floor_db(self) -> float:
+    """local_floor_db, or threshold_db when it is None."""
+    if self.local_floor_db is None:
+      return self.threshold_db
+    return self.local_floor_db
 
 
 @dataclasses.dataclass(frozen=True)
@@ -1458,6 +1514,7 @@ def _build_context(
     scan: _LeafScan | None = None,
     runner: sqnr_stats.DeviceRunner | None = None,
     whole_leaf: bool = True,
+    local_floor_db: float | None = None,
 ) -> _LeafContext:
   """Builds the _LeafContext with one tiled pass of prescaled float64 sums.
 
@@ -1476,6 +1533,7 @@ def _build_context(
     runner: A `sqnr_stats.DeviceRunner` for device arrays, or None.
     whole_leaf: False when `pairs` hold a part of a larger leaf. See
       `_filter_views`.
+    local_floor_db: The floor of the local checks. See `_LeafContext`.
 
   Returns:
     The context.
@@ -1578,6 +1636,7 @@ def _build_context(
       ref_max=scan.ref_max,
       cand_max=scan.cand_max,
       runner=runner,
+      local_floor_db=local_floor_db,
   )
 
 
@@ -2439,7 +2498,7 @@ def _six_gate_v1_checks(
   """
   if config.format_aware_checks:
     return _six_gate_v1_fa_checks(ctx, config, loc)
-  target = ctx.threshold_db
+  target = ctx.check_floor_db
   block_floor = target - _v1_block_margin_db(config, ctx.full_n)
   slack = _v1_slack(ctx, config, block_floor)
   block_db, slack_db = math.inf, math.inf
@@ -2739,7 +2798,7 @@ class _V1FaLeaf:
 
 def _v1fa_leaf(ctx: _LeafContext, config: SqnrConfig) -> _V1FaLeaf:
   """Returns the per-leaf constants of the format-aware rules."""
-  target = ctx.threshold_db
+  target = ctx.check_floor_db
   ref_dt = np.dtype(_shape_dtype(ctx.pairs[0][0], ctx.read)[1])
   c_eps, c_bits, c_min_ulp = _v1fa_format(ctx.cand_dtype)
   width = ref_dt.itemsize // (2 if _is_complex(ref_dt) else 1)
@@ -4700,7 +4759,8 @@ def _dc_flat_cap(
 
   Args:
     precision: The rounding sources of the leaf.
-    threshold_db: The global floor.
+    threshold_db: The floor of the local checks: the global floor without the
+      term of PrecisionSpec.chained_roundings (`_LeafContext.check_floor_db`).
     a: The fitted A.
     b: The fitted B.
     means: (mean v, mean y**2) of the fit elements, from `_dc_fit`.
@@ -6733,7 +6793,7 @@ def _derived_checks(
     a_fit, b_fit, c_fit = _dc_fit_energy(ctx, fmts, (a_fit, b_fit), cols)
   # The B of `_dc_fit` stays free: the correlation gate and the shards
   # without an energy term use it, and they do not grade single elements.
-  b_fit = _dc_flat_cap(ctx.precision, ctx.threshold_db, a_fit, b_fit, means)
+  b_fit = _dc_flat_cap(ctx.precision, ctx.check_floor_db, a_fit, b_fit, means)
   fit = _DcFit(
       a=a_fit,
       b=b_fit,
@@ -7011,6 +7071,13 @@ class _LeafAudit:
   def threshold_db(self) -> float:
     """The resolved SQNR floor in dB."""
     return self.fields["threshold_db"]
+
+  @property
+  def local_floor_db(self) -> float:
+    """The floor of the local checks: threshold_db without the chain term."""
+    if self.fields["threshold_source"].startswith(THRESHOLD_SOURCE_AUTO_PREFIX):
+      return self.threshold_db + _chain_term_db(self.precision)
+    return self.threshold_db
 
   def rule_report(
       self, status: str, passed: bool, msg: str = ""
@@ -7583,6 +7650,7 @@ def audit_leaf(
       scan=scan,
       runner=runner,
       whole_leaf=whole_leaf,
+      local_floor_db=audit.local_floor_db,
   )
   if ctx.max_abs_err == 0.0:
     exact_metrics: dict[str, float] = {}

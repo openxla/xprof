@@ -44,6 +44,16 @@ py_test(
 )
 
 py_test(
+    name = "dump_format_test",
+    srcs = ["dump_format_test.py"],
+    # type_checking = True,
+    deps = [
+        "//plugin/xprof/xparity:dump_format",
+        "@absl_py//absl/testing:absltest",
+    ],
+)
+
+py_test(
     name = "pytree_outputs_test",
     srcs = ["pytree_outputs_test.py"],
     # type_checking = True,
@@ -354,6 +364,18 @@ py_test(
         "@absl_py//absl/testing:absltest",
         "@absl_py//absl/testing:flagsaver",
         "@pypi//absl_py",
+    ],
+)
+
+py_test(
+    name = "sqnr_replay_test",
+    srcs = ["sqnr_replay_test.py"],
+    # type_checking = True,
+    deps = [
+        "//plugin/xprof/xparity:dump_format",
+        "//plugin/xprof/xparity:sqnr_replay_lib",
+        "@absl_py//absl/testing:absltest",
+        "@absl_py//absl/testing:flagsaver",
     ],
 )
 

@@ -26,6 +26,12 @@ py_library(
     srcs = ["sqnr_stats.py"],
 )
 
+# Imports only ml_dtypes and NumPy, so harnesses can carry it inline.
+py_library(
+    name = "dump_format",
+    srcs = ["dump_format.py"],
+)
+
 # JAX backend of the SQNR tile stats. `:sqnr` loads it at run time for JAX
 # arrays and does not depend on it, so `:sqnr` needs no JAX. `:xparity` and
 # `:xparity_cli_lib` ship it.
@@ -117,4 +123,25 @@ py_binary(
     deps = [
         ":xparity_cli_lib",
     ],
+)
+
+py_library(
+    name = "sqnr_replay_lib",
+    srcs = ["sqnr_replay.py"],
+    # type_checking = True,
+    deps = [
+        ":dump_format",
+        ":sqnr",
+        ":ulp",
+        "@absl_py//absl/flags",
+        "@pypi//absl_py",
+    ],
+)
+
+py_binary(
+    name = "sqnr_replay",
+    srcs = ["sqnr_replay.py"],
+    main = "sqnr_replay.py",
+    # type_checking = True,
+    deps = [":sqnr_replay_lib"],
 )

@@ -159,6 +159,26 @@ class UlpTest(parameterized.TestCase):
     b = np.array([True, True, False])
     self.assertEqual(ulp.compute_ulp_distance(a, b, "bool").tolist(), [0, 1, 1])
 
+  def test_float64_opposite_sign_distance_saturates(self):
+    # 2.0 and -2.0 are exactly 2**63 indices apart, 4.0 and -4.0 more.
+    top = np.finfo(np.float64).max
+    a = np.array([2.0, 4.0, top, 1.0])
+    e = np.array([-2.0, -4.0, -top, 1.0])
+    self.assertEqual(
+        ulp.compute_ulp_distance(
+            a, e, "float64", near_zero_fraction=0.0
+        ).tolist(),
+        [2**63 - 1, 2**63 - 1, 2**63 - 1, 0],
+    )
+
+  def test_float64_near_zero_scaling_does_not_depend_on_sign(self):
+    # Next to 1e300, +-2.0 and +-1.9 are both near zero and scale to 1 ULP.
+    e = np.array([1e300, -2.0, -1.9])
+    a = np.array([1e300, 2.0, 1.9])
+    self.assertEqual(
+        ulp.compute_ulp_distance(a, e, "float64").tolist(), [0, 1, 1]
+    )
+
   def test_near_zero_does_not_depend_on_sign(self):
     # float32 has 786,163,455 values between 0 and 1e-10. In a tensor whose
     # largest value is 3, all three errors are far below eps * 3.

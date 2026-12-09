@@ -423,7 +423,12 @@ def compute_ulp_distance(
 
   int_act = _sign_magnitude_to_continuous_int(actual, dtype_str)
   int_exp = _sign_magnitude_to_continuous_int(expected, dtype_str)
-  raw_ulp = np.abs(int_act - int_exp)
+  if resolve_canonical_dtype(dtype_str) == "float64":
+    # float64 indices of opposite sign can be 2**63 or more apart, which
+    # wraps an int64 difference. Use the exact distance, saturated.
+    raw_ulp = _integer_distance(int_act, int_exp)
+  else:
+    raw_ulp = np.abs(int_act - int_exp)
 
   if scale is None:
     scale = reference_scale(expected)

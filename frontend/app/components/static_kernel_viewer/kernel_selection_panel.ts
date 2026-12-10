@@ -135,13 +135,10 @@ export interface CounterSelectionDetails {
   readonly stepDurationLabel: string;
   readonly formattedMean?: string;
   readonly formattedPeak?: string;
-  readonly formattedMin?: string;
   readonly peakBundleLabel?: string;
   readonly activeCoverageLabel?: string;
   readonly deltaFromMeanLabel?: string;
   readonly isAtPeak?: boolean;
-  readonly currentPercentOfPeak: number;
-  readonly meanPercentOfPeak?: number;
   readonly sampleCount?: number;
 }
 
@@ -229,7 +226,6 @@ export interface KernelSelectionContent {
   readonly topInstructions?: readonly TopInstructionItem[];
   readonly selectedEvents?: readonly SelectedRangeEventItem[];
   readonly isSparseCore?: boolean;
-  readonly headerSwatchFamily?: UnitTokenFamily | 'primary' | 'warning';
   readonly rangeScheduleMeta?: string;
 }
 
@@ -412,31 +408,6 @@ function computeIsSparseCore(c: KernelSelectionContent): boolean {
   );
 }
 
-function computeHeaderSwatchFamily(
-  c: KernelSelectionContent,
-): UnitTokenFamily | 'primary' | 'warning' {
-  if (c.unit) {
-    return unitFamilyForLabel(c.unit.label);
-  }
-  if (c.kind === 'region') {
-    return 'scalar';
-  }
-  if (c.kind === 'counter') {
-    const counterUnit = unitForCounterTrack(c.name);
-    if (counterUnit) {
-      return unitFamilyForLabel(counterUnit.label);
-    }
-    if (c.counterDetails?.kind === 'registers') {
-      return 'scalar';
-    }
-    return /spill/i.test(c.name) ? 'warning' : 'primary';
-  }
-  if (c.kind === 'range') {
-    return 'memory';
-  }
-  return 'primary';
-}
-
 function computeRangeScheduleMeta(
   c: Pick<KernelSelectionContent, 'subtitleChips' | 'length' | 'spanTrackName'>,
 ): string | undefined {
@@ -453,12 +424,10 @@ function finalizeSelectionContent(
   base: KernelSelectionContent,
 ): KernelSelectionContent {
   const isSparseCore = computeIsSparseCore(base);
-  const headerSwatchFamily = computeHeaderSwatchFamily(base);
   const rangeScheduleMeta = computeRangeScheduleMeta(base);
   return {
     ...base,
     isSparseCore,
-    headerSwatchFamily,
     ...(rangeScheduleMeta ? {rangeScheduleMeta} : {}),
   };
 }
@@ -733,10 +702,6 @@ function buildCounterSelectionDetails(
     typeof rawStats?.['max'] === 'number' && Number.isFinite(rawStats['max'])
       ? rawStats['max']
       : undefined;
-  const minVal =
-    typeof rawStats?.['min'] === 'number' && Number.isFinite(rawStats['min'])
-      ? rawStats['min']
-      : undefined;
   const peakBundle =
     typeof rawStats?.['peakBundle'] === 'number' &&
     Number.isFinite(rawStats['peakBundle'])
@@ -757,8 +722,6 @@ function buildCounterSelectionDetails(
     meanVal !== undefined ? formatCounterTrackValue(meanVal, kind) : undefined;
   const formattedPeak =
     maxVal !== undefined ? formatCounterTrackValue(maxVal, kind) : undefined;
-  const formattedMin =
-    minVal !== undefined ? formatCounterTrackValue(minVal, kind) : undefined;
   const peakBundleLabel =
     peakBundle !== undefined
       ? `@ Bundle ${BUNDLE_FORMAT.format(peakBundle)}`
@@ -798,23 +761,6 @@ function buildCounterSelectionDetails(
     }
   }
 
-  const currentPercentOfPeak =
-    kind === 'utilization'
-      ? clampPercent(currentVal * 100)
-      : maxVal !== undefined && maxVal > 0
-        ? clampPercent((currentVal / maxVal) * 100)
-        : currentVal > 0
-          ? 65
-          : 0;
-  const meanPercentOfPeak =
-    meanVal !== undefined
-      ? kind === 'utilization'
-        ? clampPercent(meanVal * 100)
-        : maxVal !== undefined && maxVal > 0
-          ? clampPercent((meanVal / maxVal) * 100)
-          : undefined
-      : undefined;
-
   return {
     kind,
     formattedCurrent,
@@ -822,13 +768,10 @@ function buildCounterSelectionDetails(
     stepDurationLabel,
     ...(formattedMean ? {formattedMean} : {}),
     ...(formattedPeak ? {formattedPeak} : {}),
-    ...(formattedMin ? {formattedMin} : {}),
     ...(peakBundleLabel ? {peakBundleLabel} : {}),
     ...(activeCoverageLabel ? {activeCoverageLabel} : {}),
     ...(deltaFromMeanLabel ? {deltaFromMeanLabel} : {}),
     ...(isAtPeak ? {isAtPeak} : {}),
-    currentPercentOfPeak,
-    ...(meanPercentOfPeak !== undefined ? {meanPercentOfPeak} : {}),
     ...(sampleCount !== undefined ? {sampleCount} : {}),
   };
 }
@@ -1623,23 +1566,6 @@ export class KernelSelectionPanel implements AfterViewInit, OnDestroy {
     return `Peak of ${c.name} across ${this.counterOpLabel()}${loc}`;
   }
 
-  counterOpRangeTooltip(
-    c: KernelSelectionContent,
-    cd: CounterSelectionDetails,
-  ): string {
-    const bounds =
-      cd.formattedMin && cd.formattedPeak
-        ? `: ${cd.formattedMin} – ${cd.formattedPeak}`
-        : '';
-    const mean = cd.formattedMean ? ` (mean: ${cd.formattedMean})` : '';
-    return `Range of ${c.name} across ${this.counterOpLabel()}${bounds}${mean}`;
-  }
-
-  counterOpMeanMarkerTooltip(cd: CounterSelectionDetails): string {
-    const opSuffix = this.kernelName ? ` (${this.kernelName})` : '';
-    return `Op mean${opSuffix}: ${cd.formattedMean ?? ''}`;
-  }
-
   counterStepHoldTooltip(cd: CounterSelectionDetails): string {
     return `Step hold interval: ${cd.stepRangeLabel} · ${cd.stepDurationLabel}`;
   }
@@ -1948,9 +1874,7 @@ export class KernelSelectionPanel implements AfterViewInit, OnDestroy {
 
   private applyContent(nextContent: KernelSelectionContent | undefined): void {
     const normalized =
-      nextContent &&
-      (nextContent.isSparseCore === undefined ||
-        nextContent.headerSwatchFamily === undefined)
+      nextContent && nextContent.isSparseCore === undefined
         ? finalizeSelectionContent(nextContent)
         : nextContent;
     const wasOpen = this.content !== undefined;

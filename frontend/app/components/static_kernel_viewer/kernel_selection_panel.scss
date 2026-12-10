@@ -22,75 +22,53 @@
 }
 
 // Semantic unit token bindings.
-[data-unit-family='matrix'],
-[data-swatch-family='matrix'] {
+[data-unit-family='matrix'] {
   --unit-base: var(--skv-unit-matrix);
   --unit-container: var(--skv-unit-matrix-container);
   --unit-chart: var(--skv-unit-matrix-chart);
   --on-unit-container: var(--skv-on-unit-matrix-container);
-  --swatch-color: var(--skv-unit-matrix);
 }
 
-[data-unit-family='xlu'],
-[data-swatch-family='xlu'] {
+[data-unit-family='xlu'] {
   --unit-base: var(--skv-unit-xlu);
   --unit-container: var(--skv-unit-xlu-container);
   --unit-chart: var(--skv-unit-xlu-chart);
   --on-unit-container: var(--skv-on-unit-xlu-container);
-  --swatch-color: var(--skv-unit-xlu);
 }
 
-[data-unit-family='vector'],
-[data-swatch-family='vector'] {
+[data-unit-family='vector'] {
   --unit-base: var(--skv-unit-vector);
   --unit-container: var(--skv-unit-vector-container);
   --unit-chart: var(--skv-unit-vector-chart);
   --on-unit-container: var(--skv-on-unit-vector-container);
-  --swatch-color: var(--skv-unit-vector);
 }
 
-[data-unit-family='memory'],
-[data-swatch-family='memory'] {
+[data-unit-family='memory'] {
   --unit-base: var(--skv-unit-memory);
   --unit-container: var(--skv-unit-memory-container);
   --unit-chart: var(--skv-unit-memory-chart);
   --on-unit-container: var(--skv-on-unit-memory-container);
-  --swatch-color: var(--skv-unit-memory);
 }
 
-[data-unit-family='scalar'],
-[data-swatch-family='scalar'] {
+[data-unit-family='scalar'] {
   --unit-base: var(--skv-unit-scalar);
   --unit-container: var(--skv-unit-scalar-container);
   --unit-chart: var(--skv-unit-scalar-chart);
   --on-unit-container: var(--skv-on-unit-scalar-container);
-  --swatch-color: var(--skv-unit-scalar);
 }
 
-[data-unit-family='sparse'],
-[data-swatch-family='sparse'] {
+[data-unit-family='sparse'] {
   --unit-base: var(--skv-unit-sparse);
   --unit-container: var(--skv-unit-sparse-container);
   --unit-chart: var(--skv-unit-sparse-chart);
   --on-unit-container: var(--skv-on-unit-sparse-container);
-  --swatch-color: var(--skv-unit-sparse);
 }
 
-[data-unit-family='other'],
-[data-swatch-family='other'] {
+[data-unit-family='other'] {
   --unit-base: var(--skv-unit-other);
   --unit-container: var(--skv-unit-other-container);
   --unit-chart: var(--skv-unit-other-chart);
   --on-unit-container: var(--skv-on-unit-other-container);
-  --swatch-color: var(--skv-unit-other);
-}
-
-[data-swatch-family='primary'] {
-  --swatch-color: var(--mat-sys-primary);
-}
-
-[data-swatch-family='warning'] {
-  --swatch-color: var(--mat-sys-warning);
 }
 
 @mixin rack-icon-sm {
@@ -525,25 +503,6 @@
   color: var(--mat-sys-warning);
   flex: none;
   align-self: center;
-}
-
-// Subtle inline schedule position bar.
-.inline-pos-track {
-  display: inline-block;
-  width: 48px;
-  height: 3px;
-  border-radius: var(--radius-xl);
-  background: var(--mat-sys-surface-container-high);
-  overflow: hidden;
-  flex-shrink: 0;
-  align-self: center;
-}
-
-.inline-pos-fill {
-  display: block;
-  height: 100%;
-  border-radius: var(--radius-xl);
-  background: var(--mat-sys-primary);
 }
 
 // Local <rack-value-chip> contract (primitives/value_chip/value_chip.css).
@@ -1133,42 +1092,6 @@
   color: var(--mat-sys-on-surface-variant);
   font: var(--mat-sys-body-small);
   letter-spacing: var(--mat-sys-body-small-tracking);
-}
-
-// Counter range comparison gauge.
-.counter-range-cell {
-  gap: var(--spacing-2);
-}
-
-.comparison-gauge-track {
-  position: relative;
-  display: inline-block;
-  flex: 1 1 64px;
-  min-width: 48px;
-  max-width: 112px;
-  height: 4px;
-  border-radius: var(--radius-xl);
-  background: var(--mat-sys-surface-container-high);
-  align-self: center;
-}
-
-.comparison-gauge-fill {
-  display: block;
-  height: 100%;
-  border-radius: var(--radius-xl);
-  background: var(--swatch-color, var(--mat-sys-primary));
-  transition: width var(--motion-duration-short) var(--motion-easing-standard);
-}
-
-.comparison-mean-marker {
-  position: absolute;
-  top: -2px;
-  bottom: -2px;
-  width: 2px;
-  border-radius: 1px;
-  background: var(--mat-sys-on-surface);
-  box-shadow: 0 0 0 1px var(--mat-sys-surface-container-lowest);
-  transform: translateX(-50%);
 }
 
 // Region & Range interactive instruction mix bar + filter chips.

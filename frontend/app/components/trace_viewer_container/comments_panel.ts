@@ -60,10 +60,30 @@ export declare interface CommentReply {
   readonly text: string;
 }
 
+/**
+ * The timeline event a comment is anchored to. Its name and time identify the
+ * event, because its index changes when trace data is reloaded.
+ *
+ * Part of the JSON stored in `localStorage`, so it is a `declare interface` to
+ * keep its property names from being renamed by the compiler.
+ */
+export declare interface CommentAnchorEvent {
+  readonly name: string;
+  readonly startUs: number;
+  readonly durationUs: number;
+  /**
+   * Process and track of the event. They are stored so that events with the
+   * same name and time on different tracks can be told apart.
+   */
+  readonly pid?: number;
+  readonly trackName?: string;
+}
+
 /** What a new comment is anchored to: the event selected on the timeline. */
 export interface CommentAnchor {
   /** Name shown on the comment, e.g. the HLO op name of the event. */
   readonly label: string;
+  readonly event: CommentAnchorEvent;
 }
 
 /**
@@ -78,6 +98,8 @@ export declare interface CommentThread {
   readonly initials: string;
   readonly createdAtMs: number;
   readonly anchorOp: string;
+  /** The event the comment is anchored to, if it is anchored to one. */
+  readonly anchorEvent?: CommentAnchorEvent;
   readonly text: string;
   readonly resolved: boolean;
   readonly replies: readonly CommentReply[];
@@ -142,6 +164,18 @@ function isCommentReply(value: unknown): value is CommentReply {
   );
 }
 
+function isCommentAnchorEvent(value: unknown): value is CommentAnchorEvent {
+  if (!value || typeof value !== 'object') return false;
+  const e = value as Record<string, unknown>;
+  return (
+    typeof e['name'] === 'string' &&
+    typeof e['startUs'] === 'number' &&
+    typeof e['durationUs'] === 'number' &&
+    (e['pid'] === undefined || typeof e['pid'] === 'number') &&
+    (e['trackName'] === undefined || typeof e['trackName'] === 'string')
+  );
+}
+
 function isCommentThread(value: unknown): value is CommentThread {
   if (!value || typeof value !== 'object') return false;
   const t = value as Record<string, unknown>;
@@ -151,6 +185,8 @@ function isCommentThread(value: unknown): value is CommentThread {
     typeof t['initials'] === 'string' &&
     typeof t['createdAtMs'] === 'number' &&
     typeof t['anchorOp'] === 'string' &&
+    (t['anchorEvent'] === undefined ||
+      isCommentAnchorEvent(t['anchorEvent'])) &&
     typeof t['text'] === 'string' &&
     typeof t['resolved'] === 'boolean' &&
     Array.isArray(t['replies']) &&
@@ -390,6 +426,7 @@ export class CommentsPanel {
         initials: 'ME',
         createdAtMs: Date.now(),
         anchorOp: this.anchorLabel(),
+        anchorEvent: this.anchor()?.event,
         text,
         resolved: false,
         replies: [],

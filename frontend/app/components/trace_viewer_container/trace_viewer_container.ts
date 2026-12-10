@@ -161,7 +161,16 @@ function toCommentAnchor(
   ) {
     return null;
   }
-  return {label: event.hloOpName || event.name};
+  return {
+    label: event.hloOpName || event.name,
+    event: {
+      name: event.name,
+      startUs: event.startUs,
+      durationUs: event.durationUs,
+      pid: event.pid,
+      trackName: event.trackName,
+    },
+  };
 }
 
 function clearDeprecatedStorageKeys(): void {

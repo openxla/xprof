@@ -1152,6 +1152,28 @@ def _spatial_case(name: str) -> tuple[np.ndarray, np.ndarray, dict[str, Any]]:
   return ref, (ref + noise).astype(ref.dtype), kwargs
 
 
+def _assert_same_report(
+    test: absltest.TestCase,
+    *,
+    got: Mapping[str, Any],
+    want: Mapping[str, Any],
+) -> None:
+  """Checks that a report with float32 device sums is the host report."""
+  # The float32 sums give the float64 host metrics to about 1e-6. The reasons
+  # print them to two decimals, so the check compares their names.
+  test.assertEqual(got.keys(), want.keys())
+  for key, w in want.items():
+    if key == "failed_reasons":
+      test.assertEqual(
+          [r.split(" ")[:2] for r in got[key]],
+          [r.split(" ")[:2] for r in w],
+      )
+    elif isinstance(w, float) and math.isfinite(w):
+      test.assertAlmostEqual(got[key], w, delta=1e-5 * max(1.0, abs(w)))
+    else:
+      test.assertEqual(got[key], w, key)
+
+
 class DcSpatialDeviceTest(parameterized.TestCase):
   """The derived checks give the host report with the spatial sums on a device."""
 
@@ -1213,19 +1235,7 @@ class DcSpatialDeviceTest(parameterized.TestCase):
     return report.to_dict(), [call.args[2] for call in spy.call_args_list]
 
   def assert_same_report(self, got: Mapping[str, Any], want: Mapping[str, Any]):
-    # The float32 sums give the float64 host metrics to about 1e-6. The
-    # reasons print them to two decimals, so the test compares their names.
-    self.assertEqual(got.keys(), want.keys())
-    for key, w in want.items():
-      if key == "failed_reasons":
-        self.assertEqual(
-            [r.split(" ")[:2] for r in got[key]],
-            [r.split(" ")[:2] for r in w],
-        )
-      elif isinstance(w, float) and math.isfinite(w):
-        self.assertAlmostEqual(got[key], w, delta=1e-5 * max(1.0, abs(w)))
-      else:
-        self.assertEqual(got[key], w, key)
+    _assert_same_report(self, got=got, want=want)
 
   @parameterized.parameters(
       "noise",
@@ -1371,6 +1381,240 @@ class DcSpatialDeviceTest(parameterized.TestCase):
     # A new noise draw of the same scale keeps the fit, so the same kernels.
     self._audit(ref, (ref + 1.5 * (cand - ref)).astype(ref.dtype), min_tiles=1)
     self.assertEqual(set(sqnr_stats._COMPILED), keys)  # pylint: disable=protected-access
+
+
+class DcFitDeviceTest(parameterized.TestCase):
+  """The energy fit gives the host fit with its binned sums on a device."""
+
+  def setUp(self):
+    super().setUp()
+    self.enter_context(mock.patch.dict(sqnr_stats._COMPILED, clear=True))  # pylint: disable=protected-access
+    self.enter_context(
+        mock.patch.object(
+            sqnr_stats,
+            "array_backend",
+            autospec=True,
+            side_effect=_fake_array_backend,
+        )
+    )
+    self._real_fit = sqnr._dc_fit_energy  # pylint: disable=protected-access
+    self._fits: list[tuple[float, float, float]] = []
+
+  def _record_fit(self, *args: Any) -> tuple[float, float, float]:
+    """Calls the real `_dc_fit_energy` and keeps its fit."""
+    fit = self._real_fit(*args)
+    self._fits.append(fit)
+    return fit
+
+  def _audit(
+      self, ref: np.ndarray, cand: np.ndarray, *, min_tiles: int, **kwargs: Any
+  ) -> tuple[dict[str, Any], list[tuple[float, float, float]], int]:
+    """Returns (the report, the fits of `_dc_fit_energy`, device tile calls)."""
+    self._fits = []
+    with (
+        mock.patch.object(
+            sqnr,
+            "_device_backend",
+            autospec=True,
+            return_value=_NumpyDevice(kernel_dtype="float32"),
+        ),
+        # The other passes of the derived checks stay on the host in both
+        # runs, so the fit is the only difference.
+        mock.patch.object(sqnr, "_DC_DEVICE_MIN_TILES", 1 << 30),
+        mock.patch.object(sqnr, "_DC_SPATIAL_DEVICE_MIN_TILES", 1 << 30),
+        mock.patch.object(sqnr, "_DC_FIT_DEVICE_MIN_TILES", min_tiles),
+        mock.patch.object(
+            sqnr, "_dc_fit_energy", autospec=True, side_effect=self._record_fit
+        ),
+        mock.patch.object(
+            sqnr_stats.DeviceRunner,
+            "start_dc_fit_energy",
+            autospec=True,
+            side_effect=sqnr_stats.DeviceRunner.start_dc_fit_energy,
+        ) as spy,
+    ):
+      report = sqnr.audit_leaf(
+          [(ref.view(_OnDevice), cand.view(_OnDevice))], **kwargs
+      )
+    return report.to_dict(), self._fits, spy.call_count
+
+  def assert_same_fits(
+      self,
+      *,
+      got: Sequence[tuple[float, float, float]],
+      want: Sequence[tuple[float, float, float]],
+  ) -> None:
+    self.assertLen(got, len(want))
+    # The bin sums agree to about 1e-7, the float32 rounding of the values.
+    # When C is small, the fit of C can be 100 times more sensitive.
+    np.testing.assert_allclose(
+        np.array(got).reshape(-1, 3), np.array(want).reshape(-1, 3), rtol=1e-4
+    )
+
+  @parameterized.named_parameters(
+      dict(testcase_name="noise", name="noise", on_device=True),
+      dict(testcase_name="spike", name="spike", on_device=True),
+      dict(testcase_name="small_spike", name="small_spike", on_device=True),
+      dict(
+          testcase_name="relu_zero_blocks",
+          name="relu_zero_blocks",
+          on_device=True,
+      ),
+      dict(testcase_name="column_energy", name="column_energy", on_device=True),
+      dict(testcase_name="complex", name="complex", on_device=True),
+      dict(testcase_name="3d", name="3d", on_device=True),
+      dict(testcase_name="block_format", name="block_format", on_device=True),
+      # The column energies span more than the range of the kernel.
+      dict(testcase_name="wide_range", name="wide_range", on_device=False),
+  )
+  def test_device_sums_give_the_host_fit(self, name: str, on_device: bool):
+    ref, cand, kwargs = _spatial_case(name)
+    want, want_fits, host_calls = self._audit(
+        ref, cand, min_tiles=1 << 30, **kwargs
+    )
+    got, got_fits, device_calls = self._audit(ref, cand, min_tiles=1, **kwargs)
+    self.assertEqual(host_calls, 0)
+    tiles = sqnr._row_tile_slices(ref.shape, 32)  # pylint: disable=protected-access
+    self.assertEqual(device_calls, len(tiles) if on_device else 0)
+    self.assert_same_fits(got=got_fits, want=want_fits)
+    _assert_same_report(self, got=got, want=want)
+
+  def test_column_energy_case_fits_an_energy_term(self):
+    ref, cand, kwargs = _spatial_case("column_energy")
+    _, fits, _ = self._audit(ref, cand, min_tiles=1, **kwargs)
+    self.assertLen(fits, 1)
+    _, _, c_fit = fits[0]
+    self.assertGreater(c_fit, 0.0)
+
+  def test_tile_outside_the_range_goes_to_the_host(self):
+    ref, cand, _ = _spatial_case("wide_range")
+    runner = sqnr_stats.DeviceRunner(_NumpyDevice(kernel_dtype="float32"))
+    state = np.zeros(sqnr_stats.dc_fit_state_size())
+    pending, new_state = runner.start_dc_fit_energy(
+        "float32",
+        ref,
+        cand,
+        (slice(0, 2),),
+        [(23, -125, 127, 0)],
+        params=sqnr_stats.dc_fit_energy_params(shift=0, kh_top=1),
+        col=np.ones(ref.shape[1]),
+        state=state,
+    )
+    self.assertTrue(runner.finish([pending])[0])
+    np.testing.assert_array_equal(new_state, state)
+
+  def test_bins_outside_the_window_go_to_the_host(self):
+    ref, cand, _ = _spatial_case("noise")
+    runner = sqnr_stats.DeviceRunner(_NumpyDevice(kernel_dtype="float32"))
+    sl = (slice(0, 2),)
+    fmts = [(23, -125, 127, 0)]
+    col = np.ones(ref.shape[1])
+    empty = np.zeros(sqnr_stats.dc_fit_state_size())
+    # A prescale far above the values puts every v below the window.
+    low, _ = runner.start_dc_fit_energy(
+        "float32",
+        ref,
+        cand,
+        sl,
+        fmts,
+        params=sqnr_stats.dc_fit_energy_params(shift=200, kh_top=1),
+        col=col,
+        state=empty,
+    )
+    params = sqnr_stats.dc_fit_energy_params(shift=3, kh_top=1)
+    ok, state = runner.start_dc_fit_energy(
+        "float32", ref, cand, sl, fmts, params=params, col=col, state=empty
+    )
+    self.assertEqual(runner.finish([low, ok]), [True, False])
+    bins = sqnr_stats.dc_fit_bins(state, params)
+    self.assertNotEmpty(bins.kv)
+    self.assertTrue(np.all(bins.kv <= 0))
+    self.assertTrue(np.all(bins.has_h))
+    # Every finite element with v > 0 is in one bin.
+    self.assertEqual(np.sum(bins.sums[0]), np.count_nonzero(ref[sl]))
+
+  def test_h_one_binade_below_the_window_goes_to_the_host(self):
+    ref, cand, _ = _spatial_case("noise")
+    runner = sqnr_stats.DeviceRunner(_NumpyDevice(kernel_dtype="float32"))
+    sl = (slice(0, 2),)
+    fmts = [(23, -125, 127, 0)]
+    col = np.ones(ref.shape[1])
+    empty = np.zeros(sqnr_stats.dc_fit_state_size())
+    params = sqnr_stats.dc_fit_energy_params(shift=3, kh_top=1)
+    pending, state = runner.start_dc_fit_energy(
+        "float32", ref, cand, sl, fmts, params=params, col=col, state=empty
+    )
+    self.assertEqual(runner.finish([pending]), [False])
+    bins = sqnr_stats.dc_fit_bins(state, params)
+    kh_min = int(np.min(bins.kh[bins.has_h]))
+    # The window starts at kh_min + 1. Bin 0 of h holds only h = 0, so the
+    # elements with the smallest h have no bin, and the tile goes to the host.
+    below = sqnr_stats.dc_fit_energy_params(
+        shift=3, kh_top=kh_min + sqnr_stats.DC_FIT_H_BINS - 1
+    )
+    pending, new_state = runner.start_dc_fit_energy(
+        "float32", ref, cand, sl, fmts, params=below, col=col, state=empty
+    )
+    self.assertEqual(runner.finish([pending]), [True])
+    np.testing.assert_array_equal(new_state, empty)
+
+  def test_layout_with_few_tiles_takes_the_host_path(self):
+    # The row tiles have 341, 341 and 342 rows, so two layouts. With a
+    # minimum of 2 tiles, only the two tiles of the first layout go to the
+    # device, and the fit kernel compiles once.
+    ref, cand, kwargs = _spatial_case("column_energy")
+    _, want_fits, _ = self._audit(ref, cand, min_tiles=1 << 30, **kwargs)
+    _, got_fits, device_calls = self._audit(ref, cand, min_tiles=2, **kwargs)
+    self.assertEqual(device_calls, 2)
+    compiled = [
+        key
+        for key in sqnr_stats._COMPILED  # pylint: disable=protected-access
+        if key[1] is sqnr_stats.dc_fit_energy_kernel
+    ]
+    self.assertLen(compiled, 1)
+    self.assert_same_fits(got=got_fits, want=want_fits)
+    _, _, device_calls = self._audit(ref, cand, min_tiles=3, **kwargs)
+    self.assertEqual(device_calls, 0)
+
+  def test_input_energy_fit_takes_the_host_path(self):
+    # The fit kernel takes h only from the column means, so a leaf with
+    # input_energy computes its fit sums on the host, with the same report.
+    ref, cand, kwargs = _spatial_case("column_energy")
+    energy = (4.0 * np.square(ref.astype(np.float64)) + 1.0).astype(np.float32)
+    kwargs["input_energy"] = [energy.view(_OnDevice)]
+    want, want_fits, _ = self._audit(ref, cand, min_tiles=1 << 30, **kwargs)
+    got, got_fits, device_calls = self._audit(ref, cand, min_tiles=1, **kwargs)
+    self.assertEqual(device_calls, 0)
+    self.assertLen(got_fits, 1)
+    self.assertEqual(got_fits, want_fits)
+    self.assertEqual(got, want)
+
+  def test_backend_without_the_ops_takes_the_host_path(self):
+    ref, cand, _ = _spatial_case("column_energy")
+    want, _, _ = self._audit(ref, cand, min_tiles=1 << 30)
+    with mock.patch.object(
+        sqnr_stats.DeviceRunner, "supports", autospec=True, return_value=False
+    ):
+      got, _, device_calls = self._audit(ref, cand, min_tiles=1)
+    self.assertEqual(device_calls, 0)
+    self.assertEqual(got, want)
+
+  def test_same_layout_compiles_once(self):
+    ref, cand, _ = _spatial_case("column_energy")
+    self._audit(ref, cand, min_tiles=1)
+    keys = set(sqnr_stats._COMPILED)  # pylint: disable=protected-access
+    self._audit(ref, (ref + 1.5 * (cand - ref)).astype(ref.dtype), min_tiles=1)
+    self.assertEqual(set(sqnr_stats._COMPILED), keys)  # pylint: disable=protected-access
+
+  @parameterized.parameters("float32", "float64")
+  def test_numpy_segment_sum(self, dtype: str):
+    x = np.arange(12, dtype=dtype).reshape(6, 2)
+    ids = np.array([2, 0, 2, 3, 0, 2])
+    got = sqnr_stats.NUMPY_OPS.segment_sum(x, ids, 5)
+    want = np.zeros((5, 2), dtype)
+    np.add.at(want, ids, x)
+    self.assertEqual(got.dtype, np.dtype(dtype))
+    np.testing.assert_array_equal(got, want)
 
 
 if __name__ == "__main__":

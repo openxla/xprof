@@ -66,7 +66,7 @@ Public API:
 """
 
 import collections
-from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence, Set
+from collections.abc import Callable, Iterable, Iterator, Mapping, MutableMapping, Sequence, Set
 import dataclasses
 import itertools
 import math
@@ -4184,6 +4184,9 @@ _DC_DEVICE_MIN_TILES: int = 16
 # Thus the minimum in effect is the larger of this and _DC_DEVICE_MIN_TILES,
 # and `_dc_spatial_device_pass` uses that larger value.
 _DC_SPATIAL_DEVICE_MIN_TILES: int = 16
+# Smallest count of row tiles for which `_dc_fit_energy` computes its binned
+# sums on a device.
+_DC_FIT_DEVICE_MIN_TILES: int = 16
 # Floor on the fitted A. One round-to-nearest into the candidate format has
 # E[e**2] = u**2 / 12, so A = 1 is the prior for one honest rounding. The fit
 # can go far below it when most errors are 0. This is the case when the
@@ -4579,6 +4582,318 @@ def _dc_tile_energy(
   return _dc_energy(cols, s_i, sl, y, m)
 
 
+def _dc_add_bins(
+    acc: MutableMapping[int, np.ndarray], *, keys: np.ndarray, sums: np.ndarray
+) -> None:
+  """Adds the sums of bins to acc, by the bin keys of `_dc_fit_energy`.
+
+  Args:
+    acc: Bin key -> the sums of the bin.
+    keys: The key of each bin.
+    sums: The sums, shape (sums per bin, bins).
+  """
+  for j, key in enumerate(keys.tolist()):
+    old = acc.get(key)
+    acc[key] = sums[:, j].copy() if old is None else old + sums[:, j]
+
+
+def _dc_fit_bin_key(
+    *, exp_v: np.ndarray, exp_h: np.ndarray, has_h: np.ndarray
+) -> np.ndarray:
+  """Returns the bin keys of `_dc_fit_energy`.
+
+  The host and the device tiles add their sums to one map by this key.
+
+  Args:
+    exp_v: The frexp exponents of v.
+    exp_h: The frexp exponents of h. Not used where has_h is False.
+    has_h: Whether h > 0. All h = 0 of one v exponent share one bin.
+  """
+  kh = np.where(has_h, exp_h + _DC_BIN_OFFSET, 0)
+  return (exp_v + _DC_BIN_OFFSET) * (2 * _DC_BIN_OFFSET) + kh
+
+
+def _dc_col_in_kernel_range(col: np.ndarray) -> bool:
+  """Returns whether the positive column energies fit the device kernels.
+
+  Args:
+    col: The column means of y**2 of a shard, with at least one above 0.
+  """
+  pos = col[col > 0.0]
+  return not (
+      np.min(pos) < np.max(pos) * 2.0**-sqnr_stats.DC_SPATIAL_COLUMN_RANGE
+  )
+
+
+def _dc_device_layouts(
+    ctx: _LeafContext, runner: sqnr_stats.DeviceRunner, *, min_tiles: int
+) -> set[tuple[int, ...]]:
+  """Returns the tile layouts with at least min_tiles row tiles.
+
+  A device kernel compiles once per tile layout. A layout with fewer tiles,
+  such as the last tile of a shard, is computed on the host.
+
+  Args:
+    ctx: The leaf context.
+    runner: The device runner of the leaf.
+    min_tiles: The smallest count of row tiles of a layout for the device.
+  """
+  counts = collections.Counter(
+      sqnr_stats.dc_tile_layout(runner.tile_shape(ctx.pairs[s_i][0], sl))
+      for s_i, sl in ctx.row_tiles
+  )
+  return {
+      layout
+      for layout, count in counts.items()
+      if count >= min_tiles and math.prod(layout) > 0
+  }
+
+
+def _dc_put_tile_col(
+    runner: sqnr_stats.DeviceRunner,
+    cache: MutableMapping[tuple[int, int | None, int | None], Any],
+    col: np.ndarray,
+    *,
+    s_i: int,
+    sl: tuple[slice, ...],
+    ref: Any,
+    cand: Any,
+) -> Any:
+  """Returns the column energies of a tile on the device.
+
+  The tiles of a shard with the same columns share one copy on the device.
+
+  Args:
+    runner: The device runner of the leaf.
+    cache: Copies on the device, per shard and column range. Updated here.
+    col: The column energies of the shard.
+    s_i: The shard of the tile.
+    sl: The tile slices.
+    ref: The reference shard, for the device placement.
+    cand: The candidate shard, for the device placement.
+  """
+  key = (s_i, sl[-1].start, sl[-1].stop) if sl else (s_i, None, None)
+  col_t = cache.get(key)
+  if col_t is None:
+    col_t = runner.put(col[sl[-1]] if sl else col, "float32", ref, cand)
+    cache[key] = col_t
+  return col_t
+
+
+def _dc_fit_energy_tile(
+    ctx: _LeafContext,
+    fmts: Sequence[_DcFormat],
+    cols: Sequence[np.ndarray | None],
+    *,
+    s_i: int,
+    sl: tuple[slice, ...],
+    acc: MutableMapping[int, np.ndarray],
+) -> None:
+  """Adds the binned sums of `_dc_fit_energy` for one row tile to acc.
+
+  Args:
+    ctx: The leaf context.
+    fmts: The output of `_dc_formats`.
+    cols: Column means of y**2 per shard, see `_dc_energy`. None for a shard
+      without an energy term.
+    s_i: The shard of the tile.
+    sl: The tile slices.
+    acc: Bin key -> the sums of the bin.
+  """
+  if cols[s_i] is None and ctx.input_energy is None:
+    return
+  y, c, vu, m, _ = _dc_tile(ctx, s_i, sl, fmts)
+  if y.size == 0:
+    return
+  v = np.minimum(vu, np.square(y))
+  h = _dc_tile_energy(ctx, cols, s_i, sl, y, m)
+  if h is None:
+    return
+  mk = np.broadcast_to(m[..., None], y.shape).ravel()
+  v, h, e2 = v.ravel()[mk], h.ravel()[mk], np.square(c - y).ravel()[mk]
+  # Bin 0 of v (reference zeros) stays out, as in `_dc_fit`.
+  keep = v > 0.0
+  v, h, e2 = v[keep], h[keep], e2[keep]
+  _, exp_v = np.frexp(v)
+  _, exp_h = np.frexp(h)
+  keys, inv = np.unique(
+      _dc_fit_bin_key(exp_v=exp_v, exp_h=exp_h, has_h=h > 0.0),
+      return_inverse=True,
+  )
+  rows = (None, v, h, v * v, v * h, h * h, e2, e2 * v, e2 * h)
+  part = np.stack([np.bincount(inv, w, minlength=keys.size) for w in rows])
+  _dc_add_bins(acc, keys=keys, sums=part)
+
+
+@dataclasses.dataclass(frozen=True)
+class _DcFitShard:
+  """The inputs of `sqnr_stats.dc_fit_energy_kernel` for one shard of a leaf.
+
+  Attributes:
+    params: The kernel parameters of `sqnr_stats.dc_fit_energy_params`.
+    params_on_device: params, on the device.
+    col: The column means of y**2 over their largest one.
+  """
+
+  params: np.ndarray
+  params_on_device: Any
+  col: np.ndarray
+
+
+def _dc_fit_shards(
+    ctx: _LeafContext,
+    runner: sqnr_stats.DeviceRunner,
+    cols: Sequence[np.ndarray | None],
+) -> list[_DcFitShard | None]:
+  """Returns the device inputs of each shard of a leaf, or None for the host.
+
+  A shard without an energy term, and a shard whose column energies span more
+  than the range of the kernel, are computed on the host.
+
+  Args:
+    ctx: The leaf context.
+    runner: The device runner of the leaf.
+    cols: Column means of y**2 per shard, see `_dc_energy`. None for a shard
+      without an energy term.
+  """
+  shards: list[_DcFitShard | None] = []
+  for s_i, (ref, cand) in enumerate(ctx.pairs):
+    col = cols[s_i]
+    if col is None or not _dc_col_in_kernel_range(col):
+      shards.append(None)
+      continue
+    pos = col[col > 0.0]
+    top, low = float(np.max(pos)), float(np.min(pos))
+    # Every prescaled y**2 is below 1, so h < top / low.
+    _, kh_top = math.frexp(top / low)
+    params = sqnr_stats.dc_fit_energy_params(shift=ctx.shift, kh_top=kh_top)
+    shards.append(
+        _DcFitShard(
+            params=params,
+            params_on_device=runner.put(params, "float32", ref, cand),
+            col=col / top,
+        )
+    )
+  return shards
+
+
+def _dc_fetch_fit_bins(
+    runner: sqnr_stats.DeviceRunner,
+    shards: Sequence[_DcFitShard | None],
+    states: Mapping[int, Any],
+) -> dict[int, np.ndarray]:
+  """Copies the bin states of the device tiles to the host.
+
+  Args:
+    runner: The device runner of the leaf.
+    shards: The output of `_dc_fit_shards`.
+    states: The bin state on the device, per shard index.
+
+  Returns:
+    The sums of the device tiles per bin key of `_dc_fit_energy`.
+  """
+  acc: dict[int, np.ndarray] = {}
+  keys = list(states)
+  fetched = runner.backend.fetch([states[k] for k in keys]) if keys else []
+  for s_i, state in zip(keys, fetched, strict=True):
+    shard = shards[s_i]
+    if shard is None:
+      continue
+    kv, kh, has_h, sums = sqnr_stats.dc_fit_bins(state, shard.params)
+    bin_keys = _dc_fit_bin_key(exp_v=kv, exp_h=kh, has_h=has_h)
+    _dc_add_bins(acc, keys=bin_keys, sums=sums)
+  return acc
+
+
+def _dc_fit_device_eligible(
+    ctx: _LeafContext, runner: sqnr_stats.DeviceRunner
+) -> bool:
+  """Returns whether `_dc_fit_energy` can compute its sums on the device.
+
+  Args:
+    ctx: The leaf context.
+    runner: The device runner of the leaf.
+  """
+  return (
+      len(ctx.row_tiles) >= _DC_FIT_DEVICE_MIN_TILES
+      and runner.supports(*sqnr_stats.DC_FIT_OPS)
+      and all(runner.kernel_dtype(r, c) == "float32" for r, c in ctx.pairs)
+  )
+
+
+def _dc_fit_energy_device_pass(
+    ctx: _LeafContext,
+    fmts: Sequence[_DcFormat],
+    cols: Sequence[np.ndarray | None],
+) -> tuple[dict[int, np.ndarray], list[tuple[int, tuple[slice, ...]]]] | None:
+  """The binned sums of `_dc_fit_energy` on a device.
+
+  The device path runs only for a leaf of device arrays with at least
+  _DC_FIT_DEVICE_MIN_TILES row tiles and the float32 kernel dtype, on a
+  backend whose `ArrayOps` have the methods that the kernel needs. A shard
+  whose column energies span more than the range of the kernel, and a tile
+  whose values or bins are outside that range, are computed on the host.
+
+  Args:
+    ctx: The leaf context.
+    fmts: The output of `_dc_formats`.
+    cols: Column means of y**2 per shard, see `_dc_energy`. None for a shard
+      without an energy term.
+
+  Returns:
+    None when the leaf takes the host path. Else (the sums of the device
+    tiles per bin key, the row tiles that the host computes).
+  """
+  runner = ctx.runner
+  # The fit kernel takes its energy only from the column means of y**2. A
+  # leaf with input_energy uses the per-tile energy of `_dc_tile_energy`, so
+  # its fit sums are computed on the host.
+  if (
+      runner is None
+      or ctx.input_energy is not None
+      or not _dc_fit_device_eligible(ctx, runner)
+  ):
+    return None
+  layouts = _dc_device_layouts(ctx, runner, min_tiles=_DC_FIT_DEVICE_MIN_TILES)
+  if not layouts:
+    return None
+  shards = _dc_fit_shards(ctx, runner, cols)
+  cols_on_device: dict[tuple[int, int | None, int | None], Any] = {}
+  # The bin state on the device, per shard index.
+  states: dict[int, Any] = {}
+
+  def start(s_i: int, sl: tuple[slice, ...]) -> Any:
+    shard = shards[s_i]
+    ref, cand = ctx.pairs[s_i]
+    layout = sqnr_stats.dc_tile_layout(runner.tile_shape(ref, sl))
+    if shard is None or layout not in layouts:
+      return None
+    col_t = _dc_put_tile_col(
+        runner, cols_on_device, shard.col, s_i=s_i, sl=sl, ref=ref, cand=cand
+    )
+    state = states.get(s_i)
+    if state is None:
+      state = np.zeros(sqnr_stats.dc_fit_state_size())
+    pending, states[s_i] = runner.start_dc_fit_energy(
+        "float32",
+        ref,
+        cand,
+        sl,
+        fmts,
+        params=shard.params_on_device,
+        col=col_t,
+        state=state,
+    )
+    return pending
+
+  results = sqnr_stats.run_tiles(runner, ctx.row_tiles, start, lambda *_: True)
+  # A device tile gives True when the host computes it.
+  host_tiles = [
+      tile for tile, res in zip(ctx.row_tiles, results, strict=True) if res
+  ]
+  return _dc_fetch_fit_bins(runner, shards, states), host_tiles
+
+
 def _dc_fit_energy(
     ctx: _LeafContext,
     fmts: Sequence[_DcFormat],
@@ -4604,31 +4919,12 @@ def _dc_fit_energy(
     input.
   """
   acc: dict[int, np.ndarray] = {}
-  for s_i, sl in ctx.row_tiles:
-    if cols[s_i] is None and ctx.input_energy is None:
-      continue
-    y, c, vu, m, _ = _dc_tile(ctx, s_i, sl, fmts)
-    if y.size == 0:
-      continue
-    v = np.minimum(vu, np.square(y))
-    h = _dc_tile_energy(ctx, cols, s_i, sl, y, m)
-    if h is None:
-      continue
-    mk = np.broadcast_to(m[..., None], y.shape).ravel()
-    v, h, e2 = v.ravel()[mk], h.ravel()[mk], np.square(c - y).ravel()[mk]
-    # Bin 0 of v (reference zeros) stays out, as in `_dc_fit`.
-    keep = v > 0.0
-    v, h, e2 = v[keep], h[keep], e2[keep]
-    kv = np.frexp(v)[1] + _DC_BIN_OFFSET
-    kh = np.where(h > 0.0, np.frexp(h)[1] + _DC_BIN_OFFSET, 0)
-    keys, inv = np.unique(kv * (2 * _DC_BIN_OFFSET) + kh, return_inverse=True)
-    rows = (None, v, h, v * v, v * h, h * h, e2, e2 * v, e2 * h)
-    part = np.stack([np.bincount(inv, w, minlength=keys.size) for w in rows])
-    for j, key in enumerate(keys.tolist()):
-      if key in acc:
-        acc[key] += part[:, j]
-      else:
-        acc[key] = part[:, j].copy()
+  host_tiles = ctx.row_tiles
+  device = _dc_fit_energy_device_pass(ctx, fmts, cols)
+  if device is not None:
+    acc, host_tiles = device
+  for s_i, sl in host_tiles:
+    _dc_fit_energy_tile(ctx, fmts, cols, s_i=s_i, sl=sl, acc=acc)
   if not acc:
     return fit[0], fit[1], 0.0
   n_k, v_k, h_k, vv_k, vh_k, hh_k, e_k, ev_k, eh_k = np.stack(
@@ -5779,17 +6075,7 @@ def _dc_corr_device_pass(
       or any(runner.kernel_dtype(r, c) != "float32" for r, c in ctx.pairs)
   ):
     return None
-  # The kernel compiles once per tile layout. A layout with few tiles, such
-  # as the last tile of a shard, is computed on the host.
-  counts = collections.Counter(
-      sqnr_stats.dc_tile_layout(runner.tile_shape(ctx.pairs[s_i][0], sl))
-      for s_i, sl in ctx.row_tiles
-  )
-  layouts = {
-      layout
-      for layout, count in counts.items()
-      if count >= _DC_DEVICE_MIN_TILES and math.prod(layout) > 0
-  }
+  layouts = _dc_device_layouts(ctx, runner, min_tiles=_DC_DEVICE_MIN_TILES)
   if not layouts:
     return None
 
@@ -6069,8 +6355,7 @@ def _dc_device_shards(
     col = fit.cols[s_i] if fit.c > 0.0 else None
     if col is not None:
       # The same three models as in `_dc_spatial`.
-      pos = col[col > 0.0]
-      if np.min(pos) < np.max(pos) * 2.0**-sqnr_stats.DC_SPATIAL_COLUMN_RANGE:
+      if not _dc_col_in_kernel_range(col):
         shards.append(None)
         continue
       params = sqnr_stats.dc_spatial_params(
@@ -6198,17 +6483,7 @@ def _dc_spatial_device_pass(
       or any(runner.kernel_dtype(r, c) != "float32" for r, c in ctx.pairs)
   ):
     return None
-  # The kernel compiles once per tile layout. A layout with few tiles, such
-  # as the last tile of a shard, is computed on the host.
-  counts = collections.Counter(
-      sqnr_stats.dc_tile_layout(runner.tile_shape(ctx.pairs[s_i][0], sl))
-      for s_i, sl in ctx.row_tiles
-  )
-  layouts = {
-      layout
-      for layout, count in counts.items()
-      if count >= min_tiles and math.prod(layout) > 0
-  }
+  layouts = _dc_device_layouts(ctx, runner, min_tiles=min_tiles)
   if not layouts:
     return None
   kc = 2 if ctx.is_complex else 1
@@ -6228,11 +6503,9 @@ def _dc_spatial_device_pass(
     col = shard.col
     col_t = None
     if col is not None:
-      c_key = (s_i, sl[-1].start, sl[-1].stop) if sl else (s_i, None, None)
-      col_t = cols_on_device.get(c_key)
-      if col_t is None:
-        col_t = runner.put(col[sl[-1]] if sl else col, "float32", ref, cand)
-        cols_on_device[c_key] = col_t
+      col_t = _dc_put_tile_col(
+          runner, cols_on_device, col, s_i=s_i, sl=sl, ref=ref, cand=cand
+      )
     state, key = None, (s_i, (sl[-1].start or 0) if sl else 0)
     length = sqnr_stats.dc_tile_layout(shape)[1]
     if shard.keep_cols:

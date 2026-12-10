@@ -264,6 +264,7 @@ class ParityTest(parameterized.TestCase):
     with (
         mock.patch.object(sqnr, "_DC_DEVICE_MIN_TILES", 1),
         mock.patch.object(sqnr, "_DC_SPATIAL_DEVICE_MIN_TILES", 1),
+        mock.patch.object(sqnr, "_DC_FIT_DEVICE_MIN_TILES", 1),
     ):
       self._check(ref, cand)
       self._check(ref, np.full_like(ref, ref.mean()))
@@ -782,6 +783,7 @@ class ShardTest(parameterized.TestCase):
           ),
           mock.patch.object(sqnr, "_DC_DEVICE_MIN_TILES", 1),
           mock.patch.object(sqnr, "_DC_SPATIAL_DEVICE_MIN_TILES", 1),
+          mock.patch.object(sqnr, "_DC_FIT_DEVICE_MIN_TILES", 1),
       ):
         sqnr.audit_leaf([(ref, cand)])
     self.assertNotEmpty(texts)

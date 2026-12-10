@@ -542,6 +542,10 @@ class TorchOps:
     int_dtype, _ = _BIT_VIEW_INTS[float_dtype.itemsize]
     return x.to(int_dtype).view(float_dtype)
 
+  def segment_sum(self, x: Any, ids: Any, n: int) -> Any:
+    out = x.new_zeros((n,) + tuple(x.shape[1:]))
+    return out.index_add_(0, ids.to(torch.int64), x)
+
 
 OPS: sqnr_stats.ArrayOps = TorchOps()
 

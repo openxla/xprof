@@ -209,6 +209,16 @@ class ArrayOps(Protocol):
     """
     ...
 
+  def segment_sum(self, x: Any, ids: Any, n: int) -> Any:
+    """Returns the sums of the rows of x per id, shape (n,) + x.shape[1:].
+
+    Args:
+      x: The values, summed along axis 0.
+      ids: The int32 id in [0, n) of each row of x, shape (x.shape[0],).
+      n: The count of ids, a Python int.
+    """
+    ...
+
 
 # A box is the (start, stop) pair of each axis of a shard in its global array.
 Box = tuple[tuple[int, int], ...]
@@ -421,6 +431,12 @@ class NumpyOps:
 
   def from_bits(self, x: Any, dtype: str) -> Any:
     return np.asarray(x).view(dtype)
+
+  def segment_sum(self, x: Any, ids: Any, n: int) -> Any:
+    x = np.asarray(x)
+    flat = x.reshape(x.shape[0], -1)
+    sums = [np.bincount(ids, column, minlength=n) for column in flat.T]
+    return np.stack(sums, -1).reshape((n,) + x.shape[1:]).astype(x.dtype)
 
 
 NUMPY_OPS: ArrayOps = NumpyOps()
@@ -2300,6 +2316,115 @@ def _dc_merge_columns(
   )
 
 
+@dataclasses.dataclass(frozen=True)
+class _DcTileFrame:
+  """The values of a row tile in the frame of the tile.
+
+  The frame of a tile has its largest finite value near 2**_DC_SPATIAL_FRAME.
+
+  Attributes:
+    mk: Whether the element is finite, shape (rows, length, 1).
+    y2: y**2, shape (rows, length, components).
+    e: The error c - y, in the same shape.
+    v: The rounding variance u**2 / 12, capped at y**2, in the same shape.
+    k: The binary exponent of the largest finite value of the tile.
+    j: The binary exponent of the frame, k - _DC_SPATIAL_FRAME.
+    bad: The count of values outside the range of the kernel.
+  """
+
+  mk: Any
+  y2: Any
+  e: Any
+  v: Any
+  k: Any
+  j: Any
+  bad: Any
+
+
+def _dc_tile_frame(
+    ops: ArrayOps,
+    dtype: str,
+    r: Any,
+    c: Any,
+    *,
+    rows: int,
+    length: int,
+    fmts: tuple[tuple[int, int, int, int], ...],
+) -> _DcTileFrame:
+  """Returns the frame values of a row tile and its range test.
+
+  `dc_spatial_kernel` and `dc_fit_energy_kernel` both use this frame.
+
+  Args:
+    ops: The array operations.
+    dtype: The kernel dtype.
+    r: The flat reference tile.
+    c: The flat candidate tile.
+    rows: Rows of the tile layout (`dc_tile_layout`).
+    length: Row length.
+    fmts: (nmant, minexp, emax, block) of each rounding format.
+  """
+  size = rows * length
+  r = _components(ops, r, dtype)[:size]
+  c = _components(ops, c, dtype)[:size]
+  kc = r.shape[-1]
+  r = ops.reshape(r, (rows, length, kc))
+  c = ops.reshape(c, (rows, length, kc))
+  mk = ops.reshape(
+      ops.all(ops.isfinite(r) & ops.isfinite(c), -1), (rows, length, 1)
+  )
+  r_bits = ops.where(mk, ops.abs_bits(r), 0)
+  c_bits = ops.where(mk, ops.abs_bits(c), 0)
+  k = _exponent(ops, ops.maximum(ops.max(r_bits), ops.max(c_bits)), dtype)
+  e_r = _exponent(ops, r_bits, dtype)
+  e_c = _exponent(ops, c_bits, dtype)
+  lim = k - (_DC_SPATIAL_RANGE - 1)
+  bad = ops.sum(((r_bits > 0) & (e_r < lim)) | ((c_bits > 0) & (e_c < lim)))
+  j = k - _DC_SPATIAL_FRAME
+  y = ops.where(mk, _unit(ops, r, j, dtype), 0.0)
+  e = ops.where(mk, _unit(ops, c, j, dtype), 0.0) - y
+  y2 = y * y
+  # The rounding variance u**2 / 12 = 2**ev / 12 in the frame, capped at y**2.
+  ev = 2 * (_dc_rounding_exponent(ops, r_bits, e_r, fmts, dtype) - j)
+  bad = bad + ops.sum((r_bits > 0) & (ev < -122))
+  vu = ops.where(ev < -126, 0.0, _pow2(ops, _clip(ops, ev, -126, 127), dtype))
+  v = ops.where(vu / 12.0 < y2, vu / 12.0, y2)
+  return _DcTileFrame(mk=mk, y2=y2, e=e, v=v, k=k, j=j, bad=bad)
+
+
+def _dc_kernel_energy(
+    ops: ArrayOps,
+    dtype: str,
+    *,
+    y2: Any,
+    mk: Any,
+    col: Any,
+    rows: int,
+    length: int,
+) -> Any:
+  """Returns the energy term h of each element of a row tile, in its frame.
+
+  h is the mean over the row of y**2 over the column energy, times the column
+  energy. A column with energy 0 does not count.
+
+  Args:
+    ops: The array operations.
+    dtype: The kernel dtype.
+    y2: y**2 of the tile, shape (rows, length, components).
+    mk: Whether the element is finite, shape (rows, length, 1).
+    col: The column means of y**2 of the tile columns over their largest one,
+      shape (length * components,).
+    rows: Rows of the tile layout (`dc_tile_layout`).
+    length: Row length.
+  """
+  kc = y2.shape[-1]
+  col = ops.reshape(col[: length * kc], (1, length, kc))
+  valid = mk & (col > 0.0)
+  ratio = ops.where(valid, y2 / ops.where(valid, col, 1.0), 0.0)
+  cnt = ops.astype(ops.maximum(ops.sum(valid, 1), 1), dtype)
+  return ops.reshape(ops.sum(ratio, 1) / cnt, (rows, 1, kc)) * col
+
+
 def dc_spatial_kernel(
     ops: ArrayOps,
     dtype: str,
@@ -2343,30 +2468,11 @@ def dc_spatial_kernel(
     `columns`. A tile outside the range keeps the state as it is.
   """
   del n  # Unused: the layout gives the count.
-  size = rows * length
-  r = _components(ops, r, dtype)[:size]
-  c = _components(ops, c, dtype)[:size]
-  kc = r.shape[-1]
-  r = ops.reshape(r, (rows, length, kc))
-  c = ops.reshape(c, (rows, length, kc))
-  m = ops.all(ops.isfinite(r) & ops.isfinite(c), -1)
-  mk = ops.reshape(m, (rows, length, 1))
-  r_bits = ops.where(mk, ops.abs_bits(r), 0)
-  c_bits = ops.where(mk, ops.abs_bits(c), 0)
-  k = _exponent(ops, ops.maximum(ops.max(r_bits), ops.max(c_bits)), dtype)
-  e_r = _exponent(ops, r_bits, dtype)
-  e_c = _exponent(ops, c_bits, dtype)
-  lim = k - (_DC_SPATIAL_RANGE - 1)
-  bad = ops.sum(((r_bits > 0) & (e_r < lim)) | ((c_bits > 0) & (e_c < lim)))
-  j = k - _DC_SPATIAL_FRAME
-  y = ops.where(mk, _unit(ops, r, j, dtype), 0.0)
-  e = ops.where(mk, _unit(ops, c, j, dtype), 0.0) - y
-  y2, e2 = y * y, e * e
-  # The rounding variance u**2 / 12 = 2**ev / 12 in the frame, capped at y**2.
-  ev = 2 * (_dc_rounding_exponent(ops, r_bits, e_r, fmts, dtype) - j)
-  bad = bad + ops.sum((r_bits > 0) & (ev < -122))
-  vu = ops.where(ev < -126, 0.0, _pow2(ops, _clip(ops, ev, -126, 127), dtype))
-  v = ops.where(vu / 12.0 < y2, vu / 12.0, y2)
+  frame = _dc_tile_frame(ops, dtype, r, c, rows=rows, length=length, fmts=fmts)
+  mk, y2, e, v, k, j = frame.mk, frame.y2, frame.e, frame.v, frame.k, frame.j
+  kc = y2.shape[-1]
+  e2 = e * e
+  bad = frame.bad
   a_fit, c_fit, c_col, p_shift, b_m, b_e, r_m, r_e, z_blk = (
       params[i] for i in range(_DC_SPATIAL_PARAMS)
   )
@@ -2384,11 +2490,9 @@ def dc_spatial_kernel(
   b_res = _scale_pow2(ops, r_m, -j_r, dtype)
   hy = y2 * 0.0
   if energy:
-    col = ops.reshape(extras[0][: length * kc], (1, length, kc))
-    valid = mk & (col > 0.0)
-    ratio = ops.where(valid, y2 / ops.where(valid, col, 1.0), 0.0)
-    cnt = ops.astype(ops.maximum(ops.sum(valid, 1), 1), dtype)
-    h = ops.reshape(ops.sum(ratio, 1) / cnt, (rows, 1, kc)) * col
+    h = _dc_kernel_energy(
+        ops, dtype, y2=y2, mk=mk, col=extras[0], rows=rows, length=length
+    )
     hy = ops.where(h > y2, h, y2)
   s2 = ops.where(mk, a_fit * v + b_fit + c_fit * hy, 0.0)
   # A positive term of sigma**2 that underflows in the frame would turn a
@@ -2682,6 +2786,268 @@ def dc_column_state(
       s4=np.maximum(head[5] + head[6], 0.0),
       scale=np.ldexp(head[7], head[8].astype(np.int64) - 2 * shift),
   )
+
+
+# --- Energy fit of the derived checks ---------------------------------------
+#
+# `dc_fit_energy_kernel` gives the binned sums of `sqnr._dc_fit_energy` for
+# one row tile and adds them to a state per shard on the device. A bin is a
+# pair of binary exponents (kv, kh) of v and h in the prescaled units of
+# `sqnr`, in a window of DC_FIT_V_BINS x DC_FIT_H_BINS bins that the host sets
+# per shard. Each sum is kept relative to the scale of its bin: v * 2**-kv and
+# h * 2**-kh are in [0.5, 1), and e**2 * 2**-kv is about e**2 / v. Thus one
+# float32 state holds bins far apart in scale. Each tile is added with its
+# rounding error (TwoSum), so the sums over many tiles stay close to the
+# float64 sums. The frame of a tile and its range test come from
+# `_dc_tile_frame`, as in `dc_spatial_kernel`. A tile with a value outside the
+# range, or with a bin outside the window, adds nothing, and the host computes
+# it.
+
+# ArrayOps methods that the fit kernel needs beyond the other kernels.
+DC_FIT_OPS = ("concatenate", "segment_sum")
+# Bins of the window per exponent of v, and per exponent of h. Bin 0 of h
+# holds the elements with h = 0.
+DC_FIT_V_BINS = 256
+DC_FIT_H_BINS = 256
+# Sums per bin: n, v, h, v**2, v h, h**2, e**2, e**2 v and e**2 h.
+_DC_FIT_SUMS = 9
+# Exact coarse parts split off each value before the scatter-add.
+_DC_FIT_SPLITS = 2
+# Length of the parameter vector of `dc_fit_energy_params`.
+_DC_FIT_PARAMS = 3
+
+
+def dc_fit_state_size() -> int:
+  """Returns the length of the bin state of a shard (sums, then errors)."""
+  return 2 * _DC_FIT_SUMS * DC_FIT_V_BINS * DC_FIT_H_BINS
+
+
+def dc_fit_energy_params(*, shift: int, kh_top: int) -> np.ndarray:
+  """Returns the parameter vector of `dc_fit_energy_kernel`.
+
+  The window holds the exponents kv <= 0 of v, because every prescaled v is
+  below 1, and the exponents kh <= kh_top of h.
+
+  Args:
+    shift: The prescale exponent of the leaf.
+    kh_top: The largest binary exponent of h in the window, in the prescaled
+      units.
+  """
+  return np.array(
+      [shift, 1 - DC_FIT_V_BINS, kh_top - (DC_FIT_H_BINS - 2)],
+      dtype=np.float64,
+  )
+
+
+def _dc_coarse_part(ops: ArrayOps, x: Any, count: int, dtype: str) -> Any:
+  """Returns the coarse part of the non-negative values x, per column.
+
+  The coarse part of a value is the value with its bits below a quantum of
+  its column set to 0. The quantum is 2**(m + b - nmant - 1), with 2**m above
+  the largest value of the column and 2**b above count. Then any sum of at
+  most count coarse parts of a column is a multiple of the quantum below
+  2**(m + b), so it is exact in dtype, in any order. x minus its coarse part
+  is exact too, and below the quantum.
+
+  Args:
+    ops: The array operations.
+    x: Values >= 0, shape (rows, columns).
+    count: The largest count of values in one sum, at least rows.
+    dtype: The kernel dtype.
+  """
+  nmant, _, ibits = _KERNEL_FLOATS[dtype]
+  bits = ops.abs_bits(x)
+  top = _exponent(ops, ops.abs_bits(ops.max(x, 0)), dtype)
+  quantum = top + (count.bit_length() - nmant - 1)
+  # Count of low bits to set to 0. With nmant + 1 or more, the value is below
+  # the quantum and its coarse part is 0.
+  low = quantum - _exponent(ops, bits, dtype) + nmant + 1
+  mask = (1 << ops.astype(_clip(ops, low, 0, nmant), ibits)) - 1
+  coarse = ops.from_bits(ops.astype(bits, ibits) & ~mask, dtype)
+  return ops.where(low > nmant, 0.0, coarse)
+
+
+def _dc_fit_bin_values(
+    ops: ArrayOps,
+    dtype: str,
+    frame: _DcTileFrame,
+    *,
+    params: Any,
+    col: Any,
+    rows: int,
+    length: int,
+) -> tuple[Any, Any, Any]:
+  """Returns the values that a row tile adds to its bins.
+
+  Args:
+    ops: The array operations.
+    dtype: The kernel dtype.
+    frame: The output of `_dc_tile_frame`.
+    params: The output of `dc_fit_energy_params`.
+    col: The column means of y**2 of the tile columns over their largest one,
+      shape (length * components,).
+    rows: Rows of the tile layout (`dc_tile_layout`).
+    length: Row length.
+
+  Returns:
+    (the sums of each element, shape (elements, _DC_FIT_SUMS) and 0 for an
+    element that adds nothing, the bin index of each element, the count of
+    elements with a bin outside the window).
+  """
+  shift, kv_low, kh_low = (
+      ops.astype(params[i], "int32") for i in range(_DC_FIT_PARAMS)
+  )
+  h = _dc_kernel_energy(
+      ops, dtype, y2=frame.y2, mk=frame.mk, col=col, rows=rows, length=length
+  )
+  has_h = h > 0.0
+  kv = _exponent(ops, ops.abs_bits(frame.v), dtype)
+  kh = _exponent(ops, ops.abs_bits(h), dtype)
+  # From the frame of the tile to the prescaled units, for variances.
+  off = 2 * (frame.j - shift)
+  iv = kv + off - kv_low
+  ih = ops.where(has_h, kh + off - kh_low + 1, 0)
+  vn = _scale_pow2(ops, frame.v, kv, dtype)
+  hn = ops.where(has_h, _scale_pow2(ops, h, kh, dtype), 0.0)
+  en = _scale_pow2(ops, frame.e * frame.e, kv, dtype)
+  # Bin 0 of h holds only h = 0, so a positive h needs a bin of 1 or more.
+  ih_ok = (ih >= 1) & (ih < DC_FIT_H_BINS)
+  ok = (iv >= 0) & (iv < DC_FIT_V_BINS) & (~has_h | ih_ok)
+  ok = ok & ops.isfinite(en) & ops.isfinite(hn)
+  # Bin 0 of v (reference zeros) stays out, as in `sqnr._dc_fit_energy`.
+  keep = frame.mk & (frame.v > 0.0)
+  outside = ops.sum(keep & ~ok)
+  keep = keep & ok
+  sums = [ops.astype(keep, dtype), vn, hn, vn * vn, vn * hn, hn * hn]
+  sums += [en, en * vn, en * hn]
+  data = ops.stack([ops.where(keep, s, 0.0) for s in sums], -1)
+  data = ops.reshape(data, (-1, _DC_FIT_SUMS))
+  ids = ops.where(keep, iv * DC_FIT_H_BINS + ih, 0)
+  return data, ops.reshape(ids, (-1,)), outside
+
+
+def _dc_fit_scatter(
+    ops: ArrayOps, dtype: str, *, data: Any, ids: Any
+) -> tuple[Any, Any]:
+  """Returns the sums of data per bin, and their rounding errors, both flat.
+
+  A float32 scatter-add can lose 1e-3 of a sum when it adds in sequence (as on
+  a CPU), and the fit can amplify that. The coarse parts of the values add up
+  exactly in any order, so only the last fine part carries a rounding error.
+  Each split moves about 5 bits into an exact part.
+
+  Args:
+    ops: The array operations.
+    dtype: The kernel dtype.
+    data: The output sums of `_dc_fit_bin_values`.
+    ids: The output bin indexes of `_dc_fit_bin_values`.
+  """
+  count = data.shape[0]
+  parts, rest = [], data
+  for _ in range(_DC_FIT_SPLITS):
+    parts.append(_dc_coarse_part(ops, rest, count, dtype))
+    rest = rest - parts[-1]
+  part = ops.segment_sum(
+      ops.concatenate(parts + [rest], 1), ids, DC_FIT_V_BINS * DC_FIT_H_BINS
+  )
+  sums, errs = part[:, :_DC_FIT_SUMS], part[:, :_DC_FIT_SUMS] * 0.0
+  for i in range(1, _DC_FIT_SPLITS + 1):
+    sums, err = _two_sum(
+        sums, part[:, i * _DC_FIT_SUMS : (i + 1) * _DC_FIT_SUMS]
+    )
+    errs = errs + err
+  return ops.reshape(sums, (-1,)), ops.reshape(errs, (-1,))
+
+
+def dc_fit_energy_kernel(
+    ops: ArrayOps,
+    dtype: str,
+    n: Any,
+    r: Any,
+    c: Any,
+    params: Any,
+    col: Any,
+    state: Any,
+    *,
+    rows: int,
+    length: int,
+    fmts: tuple[tuple[int, int, int, int], ...],
+) -> Any:
+  """Device form of the binned sums of `sqnr._dc_fit_energy` for a row tile.
+
+  Args:
+    ops: The array operations.
+    dtype: The kernel dtype.
+    n: The element count of the tile, rows * length.
+    r: The flat reference tile.
+    c: The flat candidate tile.
+    params: The output of `dc_fit_energy_params`.
+    col: The column means of y**2 of the tile columns over their largest one,
+      shape (length * components,).
+    state: The bin state of the shard, of `dc_fit_state_size`.
+    rows: Rows of the tile layout (`dc_tile_layout`).
+    length: Row length.
+    fmts: (nmant, minexp, emax, block) of each rounding format.
+
+  Returns:
+    (the count of values outside the range of the kernel, the new state). A
+    tile with such values keeps the state as it is.
+  """
+  del n  # Unused: the layout gives the count.
+  frame = _dc_tile_frame(ops, dtype, r, c, rows=rows, length=length, fmts=fmts)
+  data, ids, outside = _dc_fit_bin_values(
+      ops, dtype, frame, params=params, col=col, rows=rows, length=length
+  )
+  sums, errs = _dc_fit_scatter(ops, dtype, data=data, ids=ids)
+  total = DC_FIT_V_BINS * DC_FIT_H_BINS * _DC_FIT_SUMS
+  state = state[: 2 * total]
+  hi, err = _two_sum(state[:total], sums)
+  # A sum above the float32 range is computed on the host.
+  bad = frame.bad + outside + ops.sum(~ops.isfinite(hi) | ~ops.isfinite(err))
+  merged = ops.reshape(ops.stack([hi, state[total:] + (err + errs)], 0), (-1,))
+  bad = ops.astype(bad, "int32")
+  return ops.stack([bad], 0), ops.where(bad > 0, state, merged)
+
+
+class DcFitBins(NamedTuple):
+  """The bins with elements of a fetched bin state of a shard.
+
+  Attributes:
+    kv: The binary exponent of v of each bin, in the prescaled units of `sqnr`.
+    kh: The binary exponent of h of each bin, in the same units. 0 for the bins
+      of h = 0.
+    has_h: False for the bins of h = 0.
+    sums: The sums of each bin, shape (_DC_FIT_SUMS, bins), in the order of
+      `dc_fit_energy_kernel`, in the prescaled units.
+  """
+
+  kv: np.ndarray
+  kh: np.ndarray
+  has_h: np.ndarray
+  sums: np.ndarray
+
+
+def dc_fit_bins(state: Any, params: np.ndarray) -> DcFitBins:
+  """Returns the bins with elements of a fetched state of a shard.
+
+  Args:
+    state: The fetched state from `dc_fit_energy_kernel`.
+    params: The output of `dc_fit_energy_params` for the shard.
+  """
+  flat_state = np.asarray(state, np.float64)
+  total = DC_FIT_V_BINS * DC_FIT_H_BINS * _DC_FIT_SUMS
+  all_sums = (flat_state[:total] + flat_state[total : 2 * total]).reshape(
+      -1, _DC_FIT_SUMS
+  )
+  idx = np.flatnonzero(all_sums[:, 0] > 0.0)
+  bin_sums = all_sums[idx].T
+  iv, ih = np.divmod(idx, DC_FIT_H_BINS)
+  has_h = ih > 0
+  _, kv_low, kh_low = (int(p) for p in params)
+  kv = iv + kv_low
+  kh = np.where(has_h, ih - 1 + kh_low, 0)
+  exps = [0 * kv, kv, kh, 2 * kv, kv + kh, 2 * kh, kv, 2 * kv, kv + kh]
+  return DcFitBins(kv, kh, has_h, np.ldexp(bin_sums, np.stack(exps)))
 
 
 @dataclasses.dataclass(frozen=True, eq=False)
@@ -3129,6 +3495,50 @@ class DeviceRunner:
         Pending(out[:2], lambda res: dc_spatial_partials(res, shift)),
         new_state,
     )
+
+  def start_dc_fit_energy(
+      self,
+      dtype: str,
+      r: TileOperand,
+      c: TileOperand,
+      sl: tuple[slice, ...],
+      fmts: Sequence[tuple[int, int, int, int]],
+      *,
+      params: Any,
+      col: Any,
+      state: Any,
+  ) -> tuple[Pending, Any]:
+    """Starts `dc_fit_energy_kernel` on a row tile with at least one element.
+
+    Args:
+      dtype: The kernel dtype.
+      r: The reference.
+      c: The candidate.
+      sl: The tile slices.
+      fmts: (nmant, minexp, emax, block) of each rounding format.
+      params: The output of `dc_fit_energy_params`, or of `put` for it.
+      col: The column means of y**2 of the tile columns over their largest one,
+        flat in (length, components) order: a NumPy array, or the output of
+        `put`.
+      state: The bin state of the shard: an output of this method, or a NumPy
+        array of zeros of `dc_fit_state_size` for the first tile.
+
+    Returns:
+      (the tile, whose result is True when a value of the tile is outside the
+      range of the kernel and the host computes the tile, the new state). The
+      state stays on the device. `dc_fit_bins` reads it after `fetch`.
+    """
+    rows, length, _ = dc_tile_layout(self.tile_shape(r, sl))
+    statics = (
+        ("rows", rows),
+        ("length", length),
+        ("fmts", tuple(tuple(int(v) for v in f) for f in fmts)),
+    )
+    out, _ = self._launch(
+        dc_fit_energy_kernel, dtype, (r, c), sl, statics, (params, col, state)
+    )
+    bad, new_state = out
+    return Pending(bad, lambda res: bool(np.asarray(res)[0])), new_state
 
   def scan_tile(
       self, dtype: str, r: TileOperand, c: TileOperand, sl: tuple[slice, ...]

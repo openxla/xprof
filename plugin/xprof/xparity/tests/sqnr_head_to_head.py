@@ -1844,9 +1844,9 @@ def run_instance(
     backend: The array backend. The arrays go to it before the audit, so
       `audit_leaf` picks that backend from their type.
     dc_device_min_tiles: If set, the row-tile count from which the derived
-      checks use the device backend (the window sums and the spatial sums), for
-      this instance only. 1 sends every leaf of a device backend there. None
-      keeps the defaults.
+      checks use the device backend (the window, spatial and fit sums), for this
+      instance only. 1 sends every leaf of a device backend there. None keeps
+      the defaults.
     input_energy: Pass the input energy of the matmul cases to `audit_leaf`.
 
   Returns:
@@ -1857,15 +1857,18 @@ def run_instance(
   saved = (
       sqnr._DC_DEVICE_MIN_TILES,  # pylint: disable=protected-access
       sqnr._DC_SPATIAL_DEVICE_MIN_TILES,  # pylint: disable=protected-access
+      sqnr._DC_FIT_DEVICE_MIN_TILES,  # pylint: disable=protected-access
   )
   sqnr._DC_DEVICE_MIN_TILES = dc_device_min_tiles  # pylint: disable=protected-access
   sqnr._DC_SPATIAL_DEVICE_MIN_TILES = dc_device_min_tiles  # pylint: disable=protected-access
+  sqnr._DC_FIT_DEVICE_MIN_TILES = dc_device_min_tiles  # pylint: disable=protected-access
   try:
     return _run_instance(case, seed, backend, input_energy)
   finally:
     (
         sqnr._DC_DEVICE_MIN_TILES,  # pylint: disable=protected-access
         sqnr._DC_SPATIAL_DEVICE_MIN_TILES,  # pylint: disable=protected-access
+        sqnr._DC_FIT_DEVICE_MIN_TILES,  # pylint: disable=protected-access
     ) = saved
 
 

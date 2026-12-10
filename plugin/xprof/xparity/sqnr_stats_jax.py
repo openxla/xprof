@@ -43,8 +43,10 @@ Known limits:
     float32 kernel dtypes and leaves of at least `sqnr._DC_DEVICE_MIN_TILES`
     row tiles. With them, the block-noise, spike and column-noise sums run on
     the device for leaves of at least `sqnr._DC_SPATIAL_DEVICE_MIN_TILES` row
-    tiles. The fit passes of the derived checks still read each tile to the
-    host. On a large leaf, they take most of the audit time.
+    tiles. The binned sums of the energy fit run on the device for leaves of
+    at least `sqnr._DC_FIT_DEVICE_MIN_TILES` row tiles. The first fit pass of
+    the derived checks still reads each tile to the host. On a large leaf, it
+    takes most of the audit time.
 
 This module imports only the standard library, NumPy, ml_dtypes, JAX and the
 xparity `sqnr_stats` module, so standalone benchmark harnesses can carry its
@@ -225,6 +227,9 @@ class JaxOps:
 
   def from_bits(self, x: Any, dtype: str) -> Any:
     return lax.bitcast_convert_type(x, dtype)
+
+  def segment_sum(self, x: Any, ids: Any, n: int) -> Any:
+    return jax.ops.segment_sum(x, ids, n)
 
 
 OPS = JaxOps()

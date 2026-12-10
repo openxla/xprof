@@ -96,6 +96,17 @@
               <div class="comments-author">{{thread.author}}</div>
               <div class="comments-muted">{{timeAgo(thread.createdAtMs)}}</div>
             </div>
+            @if (thread.anchorEvent) {
+              <button
+                mat-icon-button
+                class="comments-icon-btn"
+                type="button"
+                (click)="locate(thread)"
+                matTooltip="Locate in trace"
+                aria-label="Locate in trace">
+                <mat-icon aria-hidden="true">center_focus_strong</mat-icon>
+              </button>
+            }
             <button
               mat-icon-button
               class="comments-icon-btn comments-resolve-btn"
@@ -139,7 +150,18 @@
           }
 
           @if (thread.anchorOp) {
-            <span class="comments-op-tag">{{thread.anchorOp}}</span>
+            @if (thread.anchorEvent) {
+              <button
+                class="comments-op-chip"
+                type="button"
+                matTooltip="Locate in trace"
+                [attr.aria-label]="'Locate ' + thread.anchorOp + ' in trace'"
+                (click)="locate(thread)">
+                {{thread.anchorOp}}
+              </button>
+            } @else {
+              <span class="comments-op-tag">{{thread.anchorOp}}</span>
+            }
           }
 
           <div class="comments-text">{{thread.text}}</div>

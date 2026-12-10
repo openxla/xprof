@@ -270,6 +270,8 @@ export class CommentsPanel {
   readonly sessionId = input('');
   /** What a new comment is anchored to, or null for the trace view itself. */
   readonly anchor = input<CommentAnchor | null>(null);
+  /** Emits the event a comment is anchored to when the user locates it. */
+  readonly locateEvent = output<CommentAnchorEvent>();
   readonly openCountChange = output<number>();
   readonly closePanel = output<void>();
 
@@ -433,6 +435,10 @@ export class CommentsPanel {
       },
       ...current,
     ]);
+  }
+
+  protected locate(thread: CommentThread): void {
+    if (thread.anchorEvent) this.locateEvent.emit(thread.anchorEvent);
   }
 
   protected toggleResolve(thread: CommentThread, event: Event): void {

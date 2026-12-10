@@ -931,6 +931,19 @@ export class TraceViewerContainer
       );
   }
 
+  /**
+   * Selects the timeline event with the given name and time and brings it into
+   * view. The event is identified by name and time, not by index, because its
+   * index changes when trace data is reloaded.
+   */
+  revealEvent(
+    event: Pick<FlowEventDetail, 'name' | 'startUs' | 'durationUs'>,
+  ): void {
+    this.traceViewerModule?.application
+      ?.instance()
+      ?.revealEvent?.(-1, event.name, event.startUs, event.durationUs);
+  }
+
   @Input() set rawEvents(data: RawEventItem[] | null | undefined) {
     this.rawEventsDataSource.data = data ?? [];
   }

@@ -201,6 +201,7 @@ button.comments-cancel-btn.mat-mdc-button {
   line-height: 26px;
 }
 
+.comments-op-chip,
 .comments-op-tag {
   align-self: flex-start;
   padding: 2px 7px;
@@ -212,6 +213,10 @@ button.comments-cancel-btn.mat-mdc-button {
   box-sizing: border-box;
   max-width: 100%;
   overflow-wrap: anywhere;
+}
+
+.comments-op-chip {
+  cursor: pointer;
 }
 
 .comments-text {

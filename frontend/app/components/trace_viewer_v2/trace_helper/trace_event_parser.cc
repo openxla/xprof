@@ -17,6 +17,7 @@
 #include "frontend/app/components/trace_viewer_v2/application.h"
 #include "frontend/app/components/trace_viewer_v2/helper/time_formatter.h"
 #include "frontend/app/components/trace_viewer_v2/timeline/data_provider.h"
+#include "frontend/app/components/trace_viewer_v2/timeline/time_range.h"
 #include "frontend/app/components/trace_viewer_v2/timeline/timeline.h"
 #include "frontend/app/components/trace_viewer_v2/trace_helper/trace_event.h"
 #include "frontend/app/components/trace_viewer_v2/trace_helper/trace_event_parser_core.h"
@@ -552,6 +553,22 @@ EMSCRIPTEN_BINDINGS(trace_event_parser) {
       .function("setSearchQuery", &traceviewer::Application::SetSearchQuery)
       .function("setMouseMode", &traceviewer::Application::SetMouseMode)
       .function("setVisibleRange", &traceviewer::Application::SetVisibleRange)
+      .function(
+          "getDataTimeRange",
+          emscripten::optional_override([](traceviewer::Application& app) {
+            if (!app.IsInitialized()) {
+              return emscripten::val::undefined();
+            }
+            const traceviewer::TimeRange& range =
+                app.timeline().data_time_range();
+            if (range.duration() <= 0) {
+              return emscripten::val::undefined();
+            }
+            emscripten::val result = emscripten::val::array();
+            result.call<void>("push", range.start());
+            result.call<void>("push", range.end());
+            return result;
+          }))
       .function("setVisibleFlowCategory",
                 &traceviewer::Application::SetVisibleFlowCategory)
       .function("setVisibleFlowCategories",

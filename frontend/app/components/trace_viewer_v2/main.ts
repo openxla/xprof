@@ -98,6 +98,7 @@ export const ENABLE_FAST_MODE_KEY = 'enable_fast_mode';
 
 const USE_XCHUNK_PARAM = 'use_xchunk';
 const STREAM_PARAM = 'stream';
+const NON_NEGATIVE_DECIMAL_RE = /^\+?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?$/i;
 
 /**
  * The name of the loading status update custom event, dispatched from WASM in
@@ -502,6 +503,7 @@ declare global {
       selectEvent(eventIndex: number): void;
       setMouseMode(mode: number): void;
       setVisibleRange?(startUs: number, endUs: number): void;
+      getDataTimeRange?(): [number, number] | undefined;
       setVisibleFlowCategory(categoryId: number): void;
       setVisibleFlowCategories(categoryIds: number[]): void;
       scheduleForcedRedraw(): void;
@@ -536,6 +538,41 @@ export interface LoadTraceDataOptions {
    * to creating a standard browser `Worker` from the inline worker Blob URL.
    */
   createStreamWorker?: TraceStreamWorkerFactory;
+}
+
+/** Explicit non-zero `start_time_ms` / `end_time_ms` bounds from a URL. */
+interface ExplicitTimeFilter {
+  readonly startMs?: number;
+  readonly endMs?: number;
+}
+
+/** Classification of `start_time_ms` / `end_time_ms` query parameters. */
+type ParsedTimeFilter = 'none' | 'invalid' | 'open' | ExplicitTimeFilter;
+
+/** Parsed URL and Fast Mode options derived from a `loadTraceData` URL. */
+interface ParsedTraceLoadRequest {
+  readonly urlObj: URL;
+  readonly explicitResolution: number | undefined;
+  readonly fastMode: boolean;
+  readonly isPb: boolean;
+  readonly hasTimeParam: boolean;
+  readonly activeTimeFilter: ExplicitTimeFilter | undefined;
+  readonly canUseFastFullSession: boolean;
+}
+
+/** Result of parsing a `loadTraceData` URL string. */
+interface ParseTraceLoadRequestResult {
+  readonly request?: ParsedTraceLoadRequest;
+  readonly error?: unknown;
+}
+
+/**
+ * State retained when cancelling in-flight requests while reusing the cached
+ * full-session trace for a client-side time-filter update.
+ */
+interface PreservedCachedTraceState {
+  readonly url: string;
+  readonly hasTimeFilter: boolean;
 }
 
 /**
@@ -636,6 +673,16 @@ function getCanonicalTraceCacheKey(urlObj: URL, fastMode = false): string {
     copy.searchParams.set(ENABLE_FAST_MODE_KEY, 'true');
   }
   copy.searchParams.sort();
+  const seen = new Set<string>();
+  const unique = new URLSearchParams();
+  copy.searchParams.forEach((value, key) => {
+    const entry = `${key.length}:${key}=${value}`;
+    if (!seen.has(entry)) {
+      seen.add(entry);
+      unique.append(key, value);
+    }
+  });
+  copy.search = unique.toString();
   return copy.toString();
 }
 
@@ -1171,6 +1218,117 @@ function getTimeRangeFromUrl(urlObj: URL): [number, number] | undefined {
     }
   }
   return undefined;
+}
+
+function parseTimeMsParam(raw: string | null): number | 'invalid' | undefined {
+  if (raw === null) return undefined;
+  const trimmed = raw.trim();
+  const parsed = NON_NEGATIVE_DECIMAL_RE.test(trimmed) ? Number(trimmed) : NaN;
+  return Number.isFinite(parsed) ? parsed : 'invalid';
+}
+
+function parseExplicitTimeFilter(urlObj: URL): ParsedTimeFilter {
+  const rawStart = urlObj.searchParams.get(TRACE_VIEW_OPTION.START_TIME_MS);
+  const rawEnd = urlObj.searchParams.get(TRACE_VIEW_OPTION.END_TIME_MS);
+  if (rawStart === null && rawEnd === null) return 'none';
+  const parsedStart = parseTimeMsParam(rawStart);
+  const parsedEnd = parseTimeMsParam(rawEnd);
+  if (
+    parsedStart === 'invalid' ||
+    parsedEnd === 'invalid' ||
+    (parsedStart !== undefined &&
+      parsedEnd !== undefined &&
+      parsedStart > parsedEnd)
+  ) {
+    return 'invalid';
+  }
+  // Match backend `BuildVisibilityWindow`: `start_time_ms=0` without
+  // `end_time_ms` is unconstrained, while `end_time_ms=0` preserves `0`.
+  const startMs =
+    parsedStart === 0 && parsedEnd === undefined ? undefined : parsedStart;
+  const endMs = parsedEnd;
+  return startMs !== undefined || endMs !== undefined
+    ? {startMs, endMs}
+    : 'open';
+}
+
+function parseTraceLoadRequest(
+  url: string,
+  traceviewerModule: TraceViewerV2Module,
+): ParseTraceLoadRequestResult {
+  let urlObj: URL;
+  try {
+    urlObj = new URL(url, window.location.href);
+  } catch (error) {
+    return {error};
+  }
+  propagateBrowserTraceOptions(urlObj);
+  const explicitResolution = sanitizeResolutionParam(urlObj);
+  const fastMode = sanitizeFastModeParam(urlObj);
+  const timeFilter = parseExplicitTimeFilter(urlObj);
+  const isPb =
+    urlObj.pathname.endsWith('.pb') ||
+    urlObj.searchParams.get('format') === 'pb';
+  const canUseFastFullSession =
+    fastMode &&
+    isPb &&
+    explicitResolution === undefined &&
+    !urlObj.searchParams.has(TRACE_OPTIONS.SELECTED_GROUP_IDS) &&
+    parseBooleanParam(urlObj.searchParams.get(STREAM_PARAM)) !== false &&
+    timeFilter !== 'invalid' &&
+    supportsIncrementalTraceEvents(traceviewerModule);
+  return {
+    request: {
+      urlObj,
+      explicitResolution,
+      fastMode,
+      isPb,
+      hasTimeParam: timeFilter !== 'none',
+      activeTimeFilter: typeof timeFilter === 'object' ? timeFilter : undefined,
+      canUseFastFullSession,
+    },
+  };
+}
+
+function applyExplicitTimeFilterToViewport(
+  traceviewerModule: TraceViewerV2Module,
+  filter: ExplicitTimeFilter | undefined,
+): void {
+  const app = traceviewerModule.application.instance();
+  if (filter === undefined) {
+    traceviewerModule.restoreFullTraceOverviewIfAvailable?.();
+    const dataRangeUs = app.getDataTimeRange?.();
+    if (dataRangeUs && dataRangeUs[1] > dataRangeUs[0] && app.setVisibleRange) {
+      app.setVisibleRange(dataRangeUs[0], dataRangeUs[1]);
+    } else {
+      app.resetView?.();
+    }
+    return;
+  }
+  if (typeof app.setVisibleRange !== 'function') return;
+  const dataRangeUs = app.getDataTimeRange?.();
+  if (dataRangeUs && dataRangeUs[1] > dataRangeUs[0]) {
+    const [dataStartUs, dataEndUs] = dataRangeUs;
+    const reqStartUs =
+      filter.startMs !== undefined ? filter.startMs * 1000 : dataStartUs;
+    const reqEndUs =
+      filter.endMs !== undefined ? filter.endMs * 1000 : dataEndUs;
+    const startUs = Math.min(dataEndUs, Math.max(dataStartUs, reqStartUs));
+    app.setVisibleRange(
+      startUs,
+      Math.max(startUs, Math.min(dataEndUs, reqEndUs)),
+    );
+    return;
+  }
+  if (filter.startMs !== undefined && filter.endMs !== undefined) {
+    const startUs = filter.startMs * 1000;
+    const endUs = filter.endMs * 1000;
+    // `parseExplicitTimeFilter` enforces 0 < startMs <= endMs, so finite endUs
+    // guarantees startUs is also finite.
+    if (Number.isFinite(endUs)) {
+      app.setVisibleRange(startUs, endUs);
+    }
+  }
 }
 
 /**
@@ -1821,19 +1979,24 @@ async function fetchAndProcessCompressedTraceDataIncremental({
     }
     const fullLoaded = traceviewerModule.finishIncrementalTraceEvents();
     settledIncrementalSession = true;
+    const resolvedFullLoaded =
+      typeof fullLoaded === 'boolean' ? fullLoaded : !isRefetch;
     if (
       !isRefetch &&
-      typeof traceviewerModule.hasCachedTraceEventsIncremental === 'function' &&
-      traceviewerModule.hasCachedTraceEventsIncremental()
+      (resolvedFullLoaded ||
+        traceviewerModule.hasCachedTraceEventsIncremental?.() === true)
     ) {
       cachedFullTraceUrl = cacheKey;
       cachedFullTraceFrames = null;
     }
-    return typeof fullLoaded === 'boolean' ? fullLoaded : !isRefetch;
+    return resolvedFullLoaded;
   } catch (e) {
     const mode: RefetchSettlementMode =
       !isRefetch || isAborted() || isAbortError(e) ? 'cancel' : 'fail';
     localAbortController.abort();
+    if (!isRefetch && !isAbortRequested()) {
+      clearCachedFullTrace();
+    }
     settleIncrementalIfCurrent(mode);
     throw e;
   } finally {
@@ -1891,6 +2054,9 @@ async function fetchAndProcessTraceData({
   onFullTraceLoaded?: () => void;
   onBeforeTerminalStatus?: (options: {
     readonly preserveDataUrl: boolean;
+    readonly status:
+      | TraceViewerV2LoadingStatus.IDLE
+      | TraceViewerV2LoadingStatus.ERROR;
   }) => void;
 }): Promise<boolean> {
   const dispatchTerminalStatus = (
@@ -1903,7 +2069,7 @@ async function fetchAndProcessTraceData({
       readonly statusOptions?: Omit<LoadingStatusUpdateEventDetail, 'status'>;
     },
   ): void => {
-    onBeforeTerminalStatus?.({preserveDataUrl});
+    onBeforeTerminalStatus?.({preserveDataUrl, status});
     dispatchLoadingStatus(status, statusOptions);
   };
   if (
@@ -2235,6 +2401,7 @@ export async function traceViewerV2Main(
 
   let traceviewerModule: TraceViewerV2Module | null = null;
   let currentDataUrl: string | null = null;
+  let currentDataUrlHadExplicitTimeFilter = false;
   let currentLoadingPromise: Promise<void> | null = null;
   let currentStreamWorkerFactory: TraceStreamWorkerFactory | undefined =
     options?.createStreamWorker;
@@ -2264,10 +2431,16 @@ export async function traceViewerV2Main(
   // listeners run during `.abort()` and may shut down, replace, or start a new
   // load/reset on this module, so `isActive` checks both module liveness and
   // `clearLoadId === activeLoadId` afterward.
+  //
+  // When `preserveCachedTrace` is provided, in-flight requests are aborted
+  // while keeping the cached full-session trace intact and updating the active
+  // URL/time-filter metadata for a local viewport update.
   const cancelAndClearLoaderState = ({
     forceCancelIncremental = false,
+    preserveCachedTrace,
   }: {
     readonly forceCancelIncremental?: boolean;
+    readonly preserveCachedTrace?: PreservedCachedTraceState;
   } = {}): {readonly isActive: boolean; readonly hadActiveRequest: boolean} => {
     if (traceviewerModule !== activeWasmModule) {
       return {isActive: false, hadActiveRequest: false};
@@ -2283,11 +2456,18 @@ export async function traceViewerV2Main(
     const clearLoadId = ++activeLoadId;
     ++activeRefetchId;
     ++activeWasmIncrementalSessionId;
-    currentDataUrl = null;
+    currentDataUrl = preserveCachedTrace ? preserveCachedTrace.url : null;
+    currentDataUrlHadExplicitTimeFilter = preserveCachedTrace
+      ? preserveCachedTrace.hasTimeFilter
+      : false;
     currentLoadingPromise = null;
-    currentStreamWorkerFactory = options?.createStreamWorker;
-    fullTraceLoaded = false;
-    clearCachedFullTrace();
+    if (!preserveCachedTrace) {
+      // NOMUTANTS(SBR): Releases any per-load worker factory on upload/reset;
+      // loadTraceData overwrites it immediately on new loads.
+      currentStreamWorkerFactory = options?.createStreamWorker;
+      fullTraceLoaded = false;
+      clearCachedFullTrace();
+    }
     loadController?.abort();
     refetchController?.abort();
     searchController?.abort();
@@ -2297,6 +2477,32 @@ export async function traceViewerV2Main(
       traceviewerModule.cancelIncrementalTraceEvents?.();
     }
     return {isActive, hadActiveRequest};
+  };
+
+  /**
+   * Returns true when `request` only adds, updates, or clears client-side
+   * `start_time_ms`/`end_time_ms` filters on the already-loaded full session
+   * and can update the viewport locally without a backend round-trip.
+   */
+  const canReuseCachedFullSession = (
+    request: ParsedTraceLoadRequest,
+  ): boolean => {
+    if (!request.canUseFastFullSession || activeLoadAbortController !== null) {
+      return false;
+    }
+    const isTimeFilterChange =
+      request.hasTimeParam || currentDataUrlHadExplicitTimeFilter;
+    if (!isTimeFilterChange || shouldBypassOpfsCache(request.urlObj)) {
+      return false;
+    }
+    const matchesLoadedSession =
+      cachedFullTraceUrl ===
+      getCanonicalTraceCacheKey(request.urlObj, request.fastMode);
+    const hasCachedTraceData =
+      fullTraceLoaded ||
+      traceviewerModule.hasCachedTraceEventsIncremental?.() === true ||
+      cachedFullTraceFrames !== null;
+    return matchesLoadedSession && hasCachedTraceData;
   };
 
   setupFileInputHandler(traceviewerModule, {
@@ -2356,6 +2562,26 @@ export async function traceViewerV2Main(
     if (url === currentDataUrl && currentLoadingPromise) {
       return currentLoadingPromise;
     }
+
+    const {request: parsedRequest, error: urlParseError} =
+      parseTraceLoadRequest(url, traceviewerModule);
+    if (
+      parsedRequest !== undefined &&
+      canReuseCachedFullSession(parsedRequest)
+    ) {
+      const {hasTimeParam, activeTimeFilter} = parsedRequest;
+      const {isActive, hadActiveRequest} = cancelAndClearLoaderState({
+        preserveCachedTrace: {url, hasTimeFilter: hasTimeParam},
+      });
+      if (!isActive) return Promise.resolve();
+      if (hadActiveRequest && activeTimeFilter !== undefined) {
+        traceviewerModule.restoreFullTraceOverviewIfAvailable?.();
+      }
+      applyExplicitTimeFilterToViewport(traceviewerModule, activeTimeFilter);
+      dispatchLoadingStatus(TraceViewerV2LoadingStatus.IDLE);
+      return Promise.resolve();
+    }
+
     if (!cancelAndClearLoaderState().isActive) {
       return Promise.resolve();
     }
@@ -2405,37 +2631,31 @@ export async function traceViewerV2Main(
 
     void (async () => {
       try {
-        let urlObj: URL;
-        let explicitResolution: number | undefined;
-        let fastMode = false;
-        try {
-          urlObj = new URL(url, window.location.href);
-          propagateBrowserTraceOptions(urlObj);
-          explicitResolution = sanitizeResolutionParam(urlObj);
-          fastMode = sanitizeFastModeParam(urlObj);
-        } catch (e) {
-          console.error('Invalid URL:', url, e);
-          const errorMessage = (e as Error).message;
+        if (parsedRequest === undefined) {
+          console.error('Invalid URL:', url, urlParseError);
+          const errorMessage = (urlParseError as Error).message;
           settleActiveLoad({preserveDataUrl: false});
           dispatchLoadingStatus(TraceViewerV2LoadingStatus.ERROR, {
             message: errorMessage,
           });
           return;
         }
-
-        const isPbUrl =
-          urlObj.pathname.endsWith('.pb') ||
-          urlObj.searchParams.get('format') === 'pb';
-        const hasExplicitTimeFilter =
-          urlObj.searchParams.has(TRACE_VIEW_OPTION.START_TIME_MS) ||
-          urlObj.searchParams.has(TRACE_VIEW_OPTION.END_TIME_MS);
-        if (
-          fastMode &&
-          isPbUrl &&
-          explicitResolution === undefined &&
-          !hasExplicitTimeFilter &&
-          supportsIncrementalTraceEvents(traceviewerModule)
-        ) {
+        const {
+          urlObj,
+          fastMode,
+          isPb,
+          hasTimeParam,
+          activeTimeFilter,
+          canUseFastFullSession,
+        } = parsedRequest;
+        let {explicitResolution} = parsedRequest;
+        currentDataUrlHadExplicitTimeFilter = hasTimeParam;
+        const clientTimeFilter = canUseFastFullSession
+          ? activeTimeFilter
+          : undefined;
+        if (canUseFastFullSession) {
+          urlObj.searchParams.delete(TRACE_VIEW_OPTION.START_TIME_MS);
+          urlObj.searchParams.delete(TRACE_VIEW_OPTION.END_TIME_MS);
           explicitResolution = 0;
           urlObj.searchParams.set(TRACE_VIEW_OPTION.RESOLUTION, '0');
         }
@@ -2443,7 +2663,7 @@ export async function traceViewerV2Main(
         const timeRangeFromUrl = getTimeRangeFromUrl(urlObj);
         const usesFullSessionIncrementalPb =
           explicitResolution === 0 &&
-          isPbUrl &&
+          isPb &&
           supportsIncrementalTraceEvents(traceviewerModule);
         if (timeRangeFromUrl && !usesFullSessionIncrementalPb) {
           expandUrlTimeRange(urlObj, timeRangeFromUrl);
@@ -2468,7 +2688,22 @@ export async function traceViewerV2Main(
           onFullTraceLoaded: () => {
             fullTraceLoaded = true;
           },
-          onBeforeTerminalStatus: settleActiveLoad,
+          onBeforeTerminalStatus: ({preserveDataUrl, status}) => {
+            settleActiveLoad({preserveDataUrl});
+            if (
+              status === TraceViewerV2LoadingStatus.IDLE &&
+              preserveDataUrl &&
+              clientTimeFilter !== undefined &&
+              timeRangeFromUrl === undefined &&
+              loadId === activeLoadId &&
+              traceviewerModule === activeWasmModule
+            ) {
+              applyExplicitTimeFilterToViewport(
+                traceviewerModule,
+                clientTimeFilter,
+              );
+            }
+          },
         });
       } finally {
         settleActiveLoad({preserveDataUrl: completed});

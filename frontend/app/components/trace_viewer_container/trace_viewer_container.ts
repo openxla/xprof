@@ -947,7 +947,6 @@ export class TraceViewerContainer
   @Input() set rawEvents(data: RawEventItem[] | null | undefined) {
     this.rawEventsDataSource.data = data ?? [];
   }
-  @Input() customDrawerOpen = false;
   @Input() rightSidePanelOpen = false;
   @Input() rightSidePanelEnabled = false;
   /** Tabs of the host. They are shown after the built-in Comments tab. */
@@ -974,6 +973,20 @@ export class TraceViewerContainer
       (this.rightSidePanelEnabled && this.activeRightSidePanelTab !== null)
     );
   }
+  /**
+   * Whether to show the built-in event details drawer. Ignored when the host
+   * provides a custom drawer overlay via `customDrawerOpen`.
+   */
+  @Input() showDetailsDrawer = true;
+  @Input() customDrawerOpen?: boolean;
+
+  /**
+   * Whether the host provides a custom drawer overlay and controls its
+   * visibility via `customDrawerOpen`.
+   */
+  get hasCustomDrawer(): boolean {
+    return this.customDrawerOpen !== undefined;
+  }
 
   /** Shows the number of open comments on the Comments tab. */
   protected setOpenCommentCount(count: number): void {
@@ -989,7 +1002,10 @@ export class TraceViewerContainer
   }
 
   get isDrawerVisible(): boolean {
-    return Boolean(this.selectedEvent) || this.customDrawerOpen;
+    if (this.hasCustomDrawer) {
+      return Boolean(this.customDrawerOpen);
+    }
+    return this.showDetailsDrawer;
   }
 
   rawEventsDataSource = new MatTableDataSource<RawEventItem>();
@@ -1198,6 +1214,7 @@ export class TraceViewerContainer
 
     this.enableTimelinePlayer = this.readFeatureFlag('enable_timeline_player');
     this.enableMinimap = this.readFeatureFlag('enable_minimap');
+    this.updateSplitSizes();
 
     this.handleTimelineRedrawRequest =
       this.handleTimelineRedrawRequest.bind(this);
@@ -1352,7 +1369,11 @@ export class TraceViewerContainer
       this.selectedEventJson = this.buildSelectedEventJson();
       this.updateMiniGraph();
     }
-    if (changes['selectedEvent'] || changes['customDrawerOpen']) {
+    if (
+      changes['selectedEvent'] ||
+      changes['customDrawerOpen'] ||
+      changes['showDetailsDrawer']
+    ) {
       this.updateSplitSizes();
     }
   }
@@ -1581,6 +1602,9 @@ export class TraceViewerContainer
     this.updateSearchResultCountText();
     this.hasSelectedEvent = e.detail.eventIndex !== -1;
     if (e.detail.eventIndex === -1) {
+      // Both clicking empty timeline space and clicking a counter point emit
+      // `eventIndex === -1`. Emit `null` so the always-visible details drawer
+      // transitions to its empty state.
       this.eventSelected.emit(null);
     } else {
       this.eventSelected.emit(e.detail);
@@ -1628,11 +1652,11 @@ export class TraceViewerContainer
    * Updates the split pane sizes.
    *
    * Sets the height percentages for the timeline and detail views based on
-   * whether an event is currently selected.
+   * whether the drawer is visible (`isDrawerVisible`).
    *
    * @param drawerSizePercent The new size of the drawer in percent. If
-   *     provided, updates the `drawerSizePercent` property. This is undefined
-   *     when called from ngOnChanges (i.e. when selectedEvent changes).
+   *     provided, updates the `drawerSizePercent` property. Omitted when
+   *     called from `ngOnInit` or `ngOnChanges`.
    */
   private updateSplitSizes(drawerSizePercent?: number) {
     if (drawerSizePercent !== undefined) {
@@ -1644,9 +1668,9 @@ export class TraceViewerContainer
       this.drawerSizePercent = DEFAULT_DRAWER_SIZE_PERCENT;
     }
 
-    // If an event is selected or a custom drawer is open, the timeline height
-    // is reduced to accommodate the detail view (drawer). Otherwise, the
-    // timeline takes the full height.
+    // When the drawer is visible (an enabled built-in details drawer or an
+    // open custom drawer), reduce the timeline height to accommodate it.
+    // Otherwise, the timeline takes the full height.
     const isOpen = this.isDrawerVisible;
     this.timelineHeightPercent = isOpen ? 100 - this.drawerSizePercent : 100;
     this.detailHeightPercent = isOpen ? this.drawerSizePercent : 0;

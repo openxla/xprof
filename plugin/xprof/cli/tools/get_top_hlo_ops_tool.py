@@ -213,6 +213,20 @@ def _is_idle_op(op: dict[str, Any]) -> bool:
   )
 
 
+def _normalize_op_name(op_name: str | int | None) -> str | None:
+  """Returns `op_name` as a stripped string, or None if it sets no filter.
+
+  Fire parses `--op_name=123` as an int, so non-string values are converted to
+  strings. `0` becomes `"0"`; None and whitespace-only values return None.
+
+  Args:
+    op_name: Op name filter as passed to `get_top_hlo_ops`.
+  """
+  if op_name is None:
+    return None
+  return str(op_name).strip() or None
+
+
 def _matches_op_name(
     full_name: str,
     raw_full_name: str,
@@ -258,7 +272,7 @@ def get_top_hlo_ops(
     *,
     limit: int = 10,
     category_filter: str | None = None,
-    op_name: str | None = None,
+    op_name: str | int | None = None,
     bypass_cache: bool = False,
 ) -> str:
   """Fetches top HLO operations sorted by Time, FLOPs, and Bytes Accessed.
@@ -294,6 +308,7 @@ def get_top_hlo_ops(
       Exception: If op_profile raises an RPC NOT_FOUND error that does not
         indicate a missing op_profile and the hlo_stats fallback also fails.
   """
+  op_name_filter = _normalize_op_name(op_name)
   client = xprof_client.get_client()
   fetch_kwargs: dict[str, Any] = {
       "tool_name": "op_profile",
@@ -331,7 +346,7 @@ def get_top_hlo_ops(
           session_id,
           limit=limit,
           category_filter=category_filter,
-          op_name=op_name,
+          op_name=op_name_filter,
           bypass_cache=bypass_cache,
       )
     except Exception as e:  # pylint: disable=broad-exception-caught
@@ -415,7 +430,7 @@ def get_top_hlo_ops(
     if (
         is_leaf_instruction
         and node.HasField("xla")
-        and (metrics.raw_time > 0 or op_name)
+        and (metrics.raw_time > 0 or op_name_filter)
     ):
       category = node.xla.category
       op_label = name
@@ -472,8 +487,8 @@ def get_top_hlo_ops(
           total_bytes = None
           provenance = "opaque_custom_call"
 
-      if not op_name or _matches_op_name(
-          full_name, raw_full_name, name, op_name
+      if not op_name_filter or _matches_op_name(
+          full_name, raw_full_name, name, op_name_filter
       ):
         item = {
             "name": full_name,

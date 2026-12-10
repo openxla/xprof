@@ -762,6 +762,61 @@ class GetTopHloOpsToolTest(parameterized.TestCase):
         ["op_profile", "hlo_op_profile.json", "hlo_stats.json"],
     )
 
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="positive_int",
+          op_name_arg=123,
+          raw_time=100000000,
+          expected_name="fusion/123",
+      ),
+      dict(
+          testcase_name="zero_int_zero_time",
+          op_name_arg=0,
+          raw_time=0,
+          expected_name="fusion/0",
+      ),
+  )
+  def test_get_top_hlo_ops_op_name_accepts_non_string(
+      self, op_name_arg, raw_time, expected_name
+  ):
+    profile = op_profile_pb2.Profile(
+        by_category=op_profile_pb2.Node(
+            name="fusion",
+            metrics=op_profile_pb2.Metrics(raw_time=1_000_000_000),
+            children=[
+                op_profile_pb2.Node(
+                    name=str(op_name_arg),
+                    metrics=op_profile_pb2.Metrics(raw_time=raw_time),
+                    xla=op_profile_pb2.Node.XLAInstruction(category="fusion"),
+                ),
+                op_profile_pb2.Node(
+                    name="other_op",
+                    metrics=op_profile_pb2.Metrics(raw_time=500_000_000),
+                    xla=op_profile_pb2.Node.XLAInstruction(category="fusion"),
+                ),
+            ],
+        )
+    )
+    self.mock_client.fetch.return_value = (None, profile.SerializeToString())
+
+    result = json.loads(
+        get_top_hlo_ops_tool.get_top_hlo_ops(
+            "test_session", op_name=op_name_arg
+        )
+    )
+    self.assertEqual(result["total_matched"], 1)
+    self.assertEqual(result["top_by_time"][0]["name"], expected_name)
+
+  def test_hlo_stats_fallback_applies_zero_op_name_filter(self):
+    self.mock_client.fetch.side_effect = _fetch_with()
+
+    result = json.loads(
+        get_top_hlo_ops_tool.get_top_hlo_ops("test_session", op_name=0)
+    )
+
+    self.assertEqual(result["source"], "hlo_stats")
+    self.assertEqual(result["total_matched"], 0)
+
 
 class RPCException(Exception):  # pylint: disable=g-bad-exception-name
   """Stand-in for an RPC library exception, matched by class name."""

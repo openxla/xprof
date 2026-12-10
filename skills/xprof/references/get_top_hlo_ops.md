@@ -24,6 +24,14 @@ which operations are consuming the most resources.
         (default: 10).
     -   `--category_filter=<category>`: Filter operations by category (e.g.,
         `fusion`, `convolution`).
+    -   `--op_name=<op_name>`: Return only operations matching this HLO
+        instruction name. The filter is applied before `--limit`, so an op
+        that ranks low still comes back. A leading `%` is optional
+        (`%fusion.12` and `fusion.12` are equivalent), and the name matches
+        exactly, as a `/`-separated path suffix, or as a base name covering
+        all numbered variants (`broadcast_select_fusion` matches
+        `%broadcast_select_fusion.4`). Use it to look up the source file and
+        line of a specific op.
 
 2.  Review the JSON returned by the tool, which contains three lists:
 

@@ -317,6 +317,46 @@ TEST_F(DataProviderTest, GetProcessMappingsSplitsSpaceTokens) {
   EXPECT_EQ(map.at(2), "hostNameB");
 }
 
+TEST_F(DataProviderTest, GetProcessNamesReturnsFullNamesAndResets) {
+  const std::vector<TraceEvent> events = {
+      CreateMetadataEvent(std::string(kProcessName), 1, 0,
+                          "hostNameA /device:TPU:0"),
+      CreateMetadataEvent(std::string(kProcessName), 2, 0, "hostNameB")};
+
+  data_provider_.ProcessTraceEvents({events, {}}, timeline_);
+
+  const absl::flat_hash_map<ProcessId, std::string> names =
+      data_provider_.GetProcessNames();
+  EXPECT_EQ(names.size(), 2);
+  EXPECT_EQ(names.at(1), "hostNameA /device:TPU:0");
+  EXPECT_EQ(names.at(2), "hostNameB");
+
+  data_provider_.Reset();
+  EXPECT_TRUE(data_provider_.GetProcessNames().empty());
+}
+
+TEST_F(DataProviderTest, GetProcessNamesExcludesSyntheticAndDeviceOnlyNames) {
+  const std::vector<TraceEvent> events = {
+      CreateMetadataEvent(std::string(kProcessName), 1, 0,
+                          "hostNameA /device:TPU:0"),
+      CreateMetadataEvent(std::string(kProcessName), 2, 0, "hostNameB"),
+      CreateMetadataEvent(std::string(kProcessName), 3, 0, "Host CPUs"),
+      CreateMetadataEvent(std::string(kProcessName), 4, 0,
+                          std::string(kAsyncXlaOps)),
+      CreateMetadataEvent(std::string(kProcessName), 5, 0, "Async Workers"),
+      CreateMetadataEvent(std::string(kProcessName), 6, 0,
+                          std::string(kDataMotionLayersUtilization)),
+      CreateMetadataEvent(std::string(kProcessName), 7, 0, "/device:TPU:0"),
+      CreateMetadataEvent(std::string(kProcessName), 8, 0, " leading_space"),
+  };
+
+  data_provider_.ProcessTraceEvents({events, {}}, timeline_);
+
+  EXPECT_THAT(data_provider_.GetProcessNames(),
+              UnorderedElementsAre(Pair(1, "hostNameA /device:TPU:0"),
+                                   Pair(2, "hostNameB"), Pair(3, "Host CPUs")));
+}
+
 TEST_F(DataProviderTest, ProcessMetadataEventsWithEmptyName) {
   const std::vector<TraceEvent> events = {
       CreateMetadataEvent(std::string(kProcessName), 1, 0, ""),

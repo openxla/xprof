@@ -4897,21 +4897,48 @@ const std::vector<int>& DataProvider::GetFlowCategories() const {
   return present_flow_categories_;
 }
 
+namespace {
+
+// Returns the leading space-delimited host token for non-synthetic process
+// names with a host prefix (non-empty and not starting with '/'), or empty if
+// the entry should be excluded from process filter lookups.
+absl::string_view ExtractProcessHost(absl::string_view process_name) {
+  if (absl::EqualsIgnoreCase(process_name, kAsyncXlaOps) ||
+      absl::EqualsIgnoreCase(process_name, kDataMotionLayersUtilization) ||
+      absl::StartsWithIgnoreCase(process_name, "Async ")) {
+    return {};
+  }
+  const absl::string_view host_part =
+      process_name.substr(0, process_name.find(' '));
+  if (host_part.empty() || absl::StartsWith(host_part, "/")) {
+    return {};
+  }
+  return host_part;
+}
+
+}  // namespace
+
 absl::flat_hash_map<ProcessId, std::string> DataProvider::GetProcessMappings()
     const {
   absl::flat_hash_map<ProcessId, std::string> map;
   for (const auto& [pid, process_name] : process_names_) {
-    if (absl::EqualsIgnoreCase(process_name, kAsyncXlaOps) ||
-        absl::EqualsIgnoreCase(process_name, kDataMotionLayersUtilization) ||
-        absl::StartsWithIgnoreCase(process_name, "Async ")) {
-      continue;
-    }
-    std::string host_part = process_name.substr(0, process_name.find(' '));
-    if (!host_part.empty() && !absl::StartsWith(host_part, "/")) {
-      map[pid] = std::move(host_part);
+    const absl::string_view host_part = ExtractProcessHost(process_name);
+    if (!host_part.empty()) {
+      map[pid] = std::string(host_part);
     }
   }
   return map;
+}
+
+absl::flat_hash_map<ProcessId, std::string> DataProvider::GetProcessNames()
+    const {
+  absl::flat_hash_map<ProcessId, std::string> names;
+  for (const auto& [pid, process_name] : process_names_) {
+    if (!ExtractProcessHost(process_name).empty()) {
+      names[pid] = process_name;
+    }
+  }
+  return names;
 }
 
 namespace internal {

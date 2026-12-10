@@ -439,7 +439,9 @@ void ProcessAsyncEventSeriesImpl(
   for (int i = 0; i < series.deltas_size(); ++i) {
     current_ts_ps += series.deltas(i);
     const double dur =
-        i < series.durations_size() ? series.durations(i) / 1000000.0 : 0.0;
+        i < series.durations_size()
+            ? duration_phase::StripPhaseBits(series.durations(i)) / 1000000.0
+            : 0.0;
     uint64_t flow_id = 0;
     tsl::profiler::ContextType category = tsl::profiler::ContextType::kGeneric;
     uint64_t serial = 0;

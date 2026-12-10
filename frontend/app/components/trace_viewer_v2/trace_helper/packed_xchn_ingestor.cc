@@ -556,10 +556,9 @@ size_t PackedXchnIngestor::DrainCompleteSeriesFallback(
     const uint64_t raw_dur_ps =
         i < series->durations_size() ? series->durations(i) : 0ULL;
     StreamedEventPhase phase = StreamedEventPhase::kComplete;
-    uint64_t dur_ps = raw_dur_ps;
+    const uint64_t dur_ps = duration_phase::StripPhaseBits(raw_dur_ps);
     if (ABSL_PREDICT_FALSE((raw_dur_ps & duration_phase::kDurationPhaseMask) !=
                            0)) {
-      dur_ps = duration_phase::StripPhaseBits(raw_dur_ps);
       if (duration_phase::IsCancel(raw_dur_ps)) {
         phase = StreamedEventPhase::kDurationCancel;
       } else if ((raw_dur_ps & duration_phase::kDurationPhaseBeginBit) != 0) {
@@ -635,10 +634,9 @@ size_t PackedXchnIngestor::StepCompleteWireChunk(size_t max_chunk_events) {
     cur_ts_ps = ApplySignedDeltaPs(cur_ts_ps, static_cast<int64_t>(delta_ps));
 
     StreamedEventPhase phase = StreamedEventPhase::kComplete;
-    uint64_t dur_ps = raw_dur_ps;
+    const uint64_t dur_ps = duration_phase::StripPhaseBits(raw_dur_ps);
     if (ABSL_PREDICT_FALSE((raw_dur_ps & duration_phase::kDurationPhaseMask) !=
                            0)) {
-      dur_ps = duration_phase::StripPhaseBits(raw_dur_ps);
       if (duration_phase::IsCancel(raw_dur_ps)) {
         phase = StreamedEventPhase::kDurationCancel;
       } else if ((raw_dur_ps & duration_phase::kDurationPhaseBeginBit) != 0) {
@@ -792,8 +790,9 @@ size_t PackedXchnIngestor::ProcessAsyncSlice(absl::string_view async_wire) {
       cur_ts_ps = ApplySignedDeltaPs(cur_ts_ps, static_cast<int64_t>(delta_ps));
       StageAsyncEvent(pid, tid,
                       BuildTrackEventFromWireMetadata(
-                          cur_ts_ps, dur_ps, raw_name_ref, group_id, wire_meta,
-                          has_meta, strings, flow_cache),
+                          cur_ts_ps, duration_phase::StripPhaseBits(dur_ps),
+                          raw_name_ref, group_id, wire_meta, has_meta, strings,
+                          flow_cache),
                       inserted_this_call, seen_name_ids, emitted);
     }
   } else {
@@ -811,8 +810,8 @@ size_t PackedXchnIngestor::ProcessAsyncSlice(absl::string_view async_wire) {
     for (int i = 0; i < series->deltas_size(); ++i) {
       cur_ts_ps = ApplySignedDeltaPs(cur_ts_ps,
                                      static_cast<int64_t>(series->deltas(i)));
-      const uint64_t dur_ps =
-          i < series->durations_size() ? series->durations(i) : 0ULL;
+      const uint64_t dur_ps = duration_phase::StripPhaseBits(
+          i < series->durations_size() ? series->durations(i) : 0ULL);
       const uint32_t raw_name_ref = i < series->name_refs_size()
                                         ? series->name_refs(i)
                                         : default_name_ref;

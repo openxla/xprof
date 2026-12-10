@@ -1541,6 +1541,122 @@ TEST(PackedXchnIngestorTest, CancelRemovesOpenSpanOnWireAndFallbackPaths) {
   }
 }
 
+// Builds a wire XCHN payload and a payload whose series carry an unknown
+// trailing field, which the wire reader rejects so the proto fallback runs.
+void AppendWireAndFallbackFrames(const xprof::TraceDataResponse& hdr,
+                                 int series_field_number,
+                                 const xprof::TraceEventSeries& series,
+                                 std::string& wire_payload,
+                                 std::string& fb_payload) {
+  xprof::TraceDataResponse wire_frame = hdr;
+  if (series_field_number == 1) {
+    *wire_frame.add_complete_events() = series;
+  } else {
+    *wire_frame.add_async_events() = series;
+  }
+  ASSERT_TRUE(AppendCompressedXChunkFrame(wire_frame, wire_payload).ok());
+
+  const std::string force_fb("\x98\x06\x01", 3);
+  std::string fb_raw;
+  ASSERT_TRUE(hdr.SerializeToString(&fb_raw));
+  AppendLengthDelimitedField(fb_raw, series_field_number,
+                             series.SerializeAsString() + force_fb);
+  ASSERT_OK_AND_ASSIGN(const std::string fb_zstd,
+                       tensorflow::profiler::ZstdCompression::Compress(fb_raw));
+  AppendRawFramedBlob(fb_zstd, fb_payload);
+}
+
+TEST(PackedXchnIngestorTest, CompleteEventMasksBit63OnWireAndFallbackPaths) {
+  constexpr uint64_t kBit63 = 1ULL << 63;
+  // `bit63_op` runs [1000, 1500] us with only bit 63 set above the payload;
+  // `next_op` runs [2000, 2100] us on the same track.
+  xprof::TraceDataResponse hdr;
+  hdr.add_interned_strings("");
+  hdr.add_interned_strings("bit63_op");
+  hdr.add_interned_strings("next_op");
+  xprof::Process* proc = hdr.mutable_metadata()->add_processes();
+  proc->set_id(1);
+  proc->set_name("TPU:0");
+  xprof::Thread* thread = proc->add_threads();
+  thread->set_id(10);
+  thread->set_name("XLA Ops");
+  xprof::TraceEventSeries series;
+  series.mutable_metadata()->set_process_id(1);
+  series.mutable_metadata()->set_thread_id(10);
+  series.add_deltas(1'000'000'000ULL);
+  series.add_durations(500'000'000ULL | kBit63);
+  series.add_name_refs(1);
+  series.add_deltas(1'000'000'000ULL);
+  series.add_durations(100'000'000ULL);
+  series.add_name_refs(2);
+
+  std::string wire_payload(tensorflow::profiler::kXChunkMagic);
+  std::string fb_payload(tensorflow::profiler::kXChunkMagic);
+  AppendWireAndFallbackFrames(hdr, /*series_field_number=*/1, series,
+                              wire_payload, fb_payload);
+
+  for (const std::string& payload : {wire_payload, fb_payload}) {
+    ColorPalette palette = ColorPalette::Default();
+    Timeline timeline(palette);
+    DataProvider dp;
+    const PackedXchnIngestor::FinishResult res =
+        RunPackedXchnDirect(payload, dp, timeline, /*step_budget=*/128,
+                            /*record_summaries=*/true);
+    const FlameChartTimelineData& data = timeline.timeline_data();
+    ASSERT_EQ(data.total_events(), 2u);
+    EXPECT_EQ(data.GetEntryName(0), "bit63_op");
+    EXPECT_THAT(data.EntryStartUs(0), DoubleEq(1000.0));
+    EXPECT_THAT(data.EntryTotalUs(0), DoubleEq(500.0));
+    EXPECT_EQ(data.GetEntryName(1), "next_op");
+    // An unmasked 2^63 ps span would enclose `next_op` and push it to level 1.
+    EXPECT_EQ(data.GetEntryLevelSafe(0), 0);
+    EXPECT_EQ(data.GetEntryLevelSafe(1), 0);
+    ASSERT_THAT(res.frame_summaries, SizeIs(1));
+    EXPECT_EQ(res.frame_summaries[0].min_start_ps, 1'000'000'000ULL);
+    EXPECT_EQ(res.frame_summaries[0].max_end_ps, 2'100'000'000ULL);
+  }
+}
+
+TEST(PackedXchnIngestorTest, AsyncEndpointsStripUpperBitsOnWireAndFallback) {
+  constexpr uint64_t kBit63 = 1ULL << 63;
+  // Zero-duration Begin/End endpoints at 5 us and 8 us carry upper bits only,
+  // so they must pair into one [5, 8] us span.
+  xprof::TraceDataResponse hdr;
+  hdr.add_interned_strings("");
+  hdr.add_interned_strings("async_req");
+  hdr.set_full_timespan_start_ps(0ULL);
+  hdr.set_full_timespan_end_ps(20'000'000ULL);
+  xprof::Process* proc = hdr.mutable_metadata()->add_processes();
+  proc->set_id(7);
+  proc->set_name("device:TPU:0");
+  xprof::TraceEventSeries series;
+  series.mutable_metadata()->set_process_id(7);
+  series.mutable_metadata()->set_name_ref(1);
+  series.add_deltas(5'000'000ULL);
+  series.add_deltas(3'000'000ULL);
+  series.add_durations(kBit63);
+  series.add_durations(kBeginBit | kEndBit);
+  series.add_event_metadata()->set_flow_id(99);
+  series.add_event_metadata()->set_flow_id(99);
+
+  std::string wire_payload(tensorflow::profiler::kXChunkMagic);
+  std::string fb_payload(tensorflow::profiler::kXChunkMagic);
+  AppendWireAndFallbackFrames(hdr, /*series_field_number=*/3, series,
+                              wire_payload, fb_payload);
+
+  for (const std::string& payload : {wire_payload, fb_payload}) {
+    ColorPalette palette = ColorPalette::Default();
+    Timeline timeline(palette);
+    DataProvider dp;
+    RunPackedXchnDirect(payload, dp, timeline, /*step_budget=*/128);
+    const FlameChartTimelineData& data = timeline.timeline_data();
+    ASSERT_EQ(data.total_events(), 1u);
+    EXPECT_EQ(data.GetEntryName(0), "async_req");
+    EXPECT_THAT(data.EntryStartUs(0), DoubleEq(5.0));
+    EXPECT_THAT(data.EntryTotalUs(0), DoubleEq(3.0));
+  }
+}
+
 TEST(PackedXchnIngestorTest, RemovingEverySpanShownResetsTimeRanges) {
   // Frame 0 holds only the begin piece of `cancelled`, which Frame 1 cancels.
   xprof::TraceDataResponse f0;

@@ -142,10 +142,6 @@ constexpr uint64_t kMinLocalReplayBinningWindowPs = 100ULL * 1000000000ULL;
 // Bounds raw cached events decoded per step so binned wide replays stay
 // responsive even when many raw events collapse into few output rects.
 constexpr size_t kMaxCachedRawEventsPerStep = 262144;
-constexpr uint64_t kDurationPhaseBeginBit = 1ULL << 61;
-constexpr uint64_t kDurationPhaseEndBit = 1ULL << 62;
-constexpr uint64_t kDurationPhaseMask =
-    kDurationPhaseBeginBit | kDurationPhaseEndBit;
 
 inline void AppendVarint64(std::string& out, uint64_t v) {
   uint8_t buf[10];
@@ -467,9 +463,11 @@ void AppendCompleteSeriesSliceToBlockCache(
 
       const uint64_t raw_dur_ps =
           i < series.durations_size() ? series.durations(i) : 0ULL;
-      const uint64_t dur_ps = raw_dur_ps & ~kDurationPhaseMask;
-      const bool is_begin = (raw_dur_ps & kDurationPhaseBeginBit) != 0;
-      const bool is_end = (raw_dur_ps & kDurationPhaseEndBit) != 0;
+      const uint64_t dur_ps = duration_phase::StripPhaseBits(raw_dur_ps);
+      const bool is_begin =
+          (raw_dur_ps & duration_phase::kDurationPhaseBeginBit) != 0;
+      const bool is_end =
+          (raw_dur_ps & duration_phase::kDurationPhaseEndBit) != 0;
       block.min_start_ps = std::min(block.min_start_ps, running_ts_ps);
       block.max_end_ps = std::max(block.max_end_ps, running_ts_ps + dur_ps);
       if (is_begin || is_end) {

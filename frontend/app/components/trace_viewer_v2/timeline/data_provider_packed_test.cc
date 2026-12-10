@@ -5516,5 +5516,59 @@ TEST_F(DataProviderPackedTest,
   }
 }
 
+TEST_F(DataProviderPackedTest,
+       ProtoAsyncEventAccumulatorStripsDurationPhaseBits) {
+  // 1. Direct ProcessTraceEvents path.
+  {
+    xprof::TraceDataResponse resp;
+    AddInternedStrings(resp, {"", "dma"});
+    xprof::TraceEventSeries* async_s = resp.add_async_events();
+    async_s->mutable_metadata()->set_process_id(2);
+    async_s->mutable_metadata()->set_name_ref(1);
+    async_s->add_deltas(1'000'000ULL);  // 1 us
+    async_s->add_durations(1ULL << 63);
+    async_s->add_event_metadata()->set_flow_id(9);
+    async_s->add_deltas(4'000'000ULL);  // 5 us
+    async_s->add_durations(1ULL << 61);
+    async_s->add_event_metadata()->set_flow_id(9);
+
+    DataProvider dp;
+    Timeline tl(palette_);
+    dp.ProcessTraceEvents(resp, tl);
+    const FlameChartTimelineData& data = tl.timeline_data();
+    AssertTimelineDataInvariants(data);
+    ASSERT_EQ(data.total_events(), 1u);
+    EXPECT_DOUBLE_EQ(data.EntryStartUs(0), 1.0);
+    EXPECT_DOUBLE_EQ(data.EntryTotalUs(0), 4.0);
+    EXPECT_EQ(tl.data_time_range(), TimeRange(1.0, 5.0));
+  }
+
+  // 2. Compressed wire streaming path.
+  {
+    xprof::TraceDataResponse resp;
+    AddInternedStrings(resp, {"", "dma_wire"});
+    xprof::TraceEventSeries* async_s = resp.add_async_events();
+    async_s->mutable_metadata()->set_process_id(2);
+    async_s->mutable_metadata()->set_name_ref(1);
+    async_s->add_deltas(2'000'000ULL);  // 2 us
+    async_s->add_durations(1ULL << 63);
+    async_s->add_event_metadata()->set_flow_id(11);
+    async_s->add_deltas(6'000'000ULL);  // 8 us
+    async_s->add_durations(1ULL << 62);
+    async_s->add_event_metadata()->set_flow_id(11);
+
+    DataProvider dp;
+    Timeline tl(palette_);
+    ASSERT_TRUE(dp.ProcessCompressedTraceEvents(
+        CompressWire(resp.SerializeAsString()), tl));
+    const FlameChartTimelineData& data = tl.timeline_data();
+    AssertTimelineDataInvariants(data);
+    ASSERT_EQ(data.total_events(), 1u);
+    EXPECT_DOUBLE_EQ(data.EntryStartUs(0), 2.0);
+    EXPECT_DOUBLE_EQ(data.EntryTotalUs(0), 6.0);
+    EXPECT_EQ(tl.data_time_range(), TimeRange(2.0, 8.0));
+  }
+}
+
 }  // namespace
 }  // namespace traceviewer

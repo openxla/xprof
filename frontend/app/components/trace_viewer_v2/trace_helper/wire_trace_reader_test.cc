@@ -636,8 +636,10 @@ TEST(WireTraceReaderTest, TryParseWireSeriesViewPhaseBitsFallbackAndErrors) {
   EXPECT_EQ(duration_phase::kDurationPhaseBeginBit, 1ULL << 61);
   EXPECT_EQ(duration_phase::kDurationPhaseEndBit, 1ULL << 62);
   EXPECT_EQ(duration_phase::kDurationPhaseMask, (1ULL << 61) | (1ULL << 62));
+  EXPECT_EQ(duration_phase::kDurationValueMask, (1ULL << 61) - 1);
   EXPECT_EQ(duration_phase::StripPhaseBits(500ULL | (1ULL << 61)), 500ULL);
   EXPECT_EQ(duration_phase::StripPhaseBits(800ULL | (1ULL << 62)), 800ULL);
+  EXPECT_EQ(duration_phase::StripPhaseBits(800ULL | (1ULL << 63)), 800ULL);
 
   // Duration phase bits are stripped on both packed and unpacked fallback
   // paths.

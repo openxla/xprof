@@ -6076,4 +6076,103 @@ TEST(TracePbEventParserIncrementalTest,
       reinterpret_cast<uintptr_t>(c3_z->data()), c3_z->size());
   FinishIncrementalTraceEvents(data_provider, timeline);
 }
+
+TEST(TracePbEventParserIncrementalTest, CachedBlockMasksBit63FromDurations) {
+  IncrementalCacheCleanup cleanup_guard;
+  xprof::TraceDataResponse frame =
+      MakeSingleTrackBudgetTestFrame("bit63_op", "Stream 0");
+  constexpr uint64_t kBit63 = 1ULL << 63;
+  AppendUniformEvents(*frame.mutable_complete_events(0), /*count=*/1,
+                      /*delta_ps=*/1'000'000'000ULL,
+                      /*duration_ps=*/kBit63 | 5'000'000'000ULL);
+  const absl::StatusOr<std::string> compressed =
+      CompressTraceDataResponse(frame);
+  ASSERT_TRUE(compressed.ok());
+
+  ColorPalette palette = ColorPalette::Default();
+  Timeline timeline(palette);
+  timeline.set_incremental_fetch_enabled(true);
+  // Use the bounded unpacked fallback cap so the unfiltered load stays off
+  // PackedXchnIngestor and builds the local block cache.
+  timeline.set_max_uncompacted_overview_entries_for_test(
+      Timeline::kMaxUncompactedOverviewStashEntries);
+  DataProvider data_provider;
+
+  // Initial load exceeds byte budget -> stages into the incremental block
+  // cache.
+  EXPECT_FALSE(LoadSingleFrameWithByteBudget(
+      *compressed, /*max_overview_bytes=*/1, data_provider, timeline));
+  ASSERT_TRUE(HasCachedTraceEventsIncremental());
+
+  // Cached refetch over [0.5, 10.0] ms decodes the masked 5 ms duration.
+  BeginIncrementalTraceEvents(std::make_pair(0.5, 10.0), data_provider,
+                              timeline);
+  while (StepIncrementalTraceEvents(5000, data_provider, timeline)) {
+  }
+  FinishIncrementalTraceEvents(data_provider, timeline);
+  const FlameChartTimelineData& td = timeline.timeline_data();
+  ASSERT_EQ(td.total_events(), 1u);
+  EXPECT_EQ(td.GetEntryName(0), "bit63_op");
+  EXPECT_DOUBLE_EQ(td.EntryStartUs(0), 1000.0);
+  EXPECT_DOUBLE_EQ(td.EntryTotalUs(0), 5000.0);
+
+  // Refetch past [0.5, 10.0] ms confirms block.max_end_ps was not inflated by
+  // bit 63 (2^63 ps).
+  BeginIncrementalTraceEvents(std::make_pair(20.0, 30.0), data_provider,
+                              timeline);
+  EXPECT_FALSE(ShouldEnqueueCompressedFrameIncremental());
+  while (StepIncrementalTraceEvents(5000, data_provider, timeline)) {
+  }
+  FinishIncrementalTraceEvents(data_provider, timeline);
+  EXPECT_EQ(timeline.timeline_data().total_events(), 0u);
+}
+
+TEST(TracePbEventParserIncrementalTest,
+     CachedBlockMasksBit63FromNsScaledDurations) {
+  IncrementalCacheCleanup cleanup_guard;
+  xprof::TraceDataResponse frame =
+      MakeSingleTrackBudgetTestFrame("bit63_ns_op", "Stream 0");
+  constexpr uint64_t kBit63 = 1ULL << 63;
+  // (2^63 + 5'000'000'192) % 1000 == 0, so unmasked ns_scaled remains true
+  // and (packed_dur << 4) preserves bit 63.
+  AppendUniformEvents(*frame.mutable_complete_events(0), /*count=*/1,
+                      /*delta_ps=*/1'000'000'000ULL,
+                      /*duration_ps=*/kBit63 | 5'000'000'192ULL);
+  const absl::StatusOr<std::string> compressed =
+      CompressTraceDataResponse(frame);
+  ASSERT_TRUE(compressed.ok());
+
+  ColorPalette palette = ColorPalette::Default();
+  Timeline timeline(palette);
+  timeline.set_incremental_fetch_enabled(true);
+  // Use the bounded unpacked fallback cap so the unfiltered load stays off
+  // PackedXchnIngestor and builds the local block cache.
+  timeline.set_max_uncompacted_overview_entries_for_test(
+      Timeline::kMaxUncompactedOverviewStashEntries);
+  DataProvider data_provider;
+
+  EXPECT_FALSE(LoadSingleFrameWithByteBudget(
+      *compressed, /*max_overview_bytes=*/1, data_provider, timeline));
+  ASSERT_TRUE(HasCachedTraceEventsIncremental());
+
+  BeginIncrementalTraceEvents(std::make_pair(0.5, 10.0), data_provider,
+                              timeline);
+  while (StepIncrementalTraceEvents(5000, data_provider, timeline)) {
+  }
+  FinishIncrementalTraceEvents(data_provider, timeline);
+  const FlameChartTimelineData& td = timeline.timeline_data();
+  ASSERT_EQ(td.total_events(), 1u);
+  EXPECT_EQ(td.GetEntryName(0), "bit63_ns_op");
+  EXPECT_DOUBLE_EQ(td.EntryStartUs(0), 1000.0);
+  EXPECT_DOUBLE_EQ(td.EntryTotalUs(0), 5000.000192);
+
+  BeginIncrementalTraceEvents(std::make_pair(20.0, 30.0), data_provider,
+                              timeline);
+  EXPECT_FALSE(ShouldEnqueueCompressedFrameIncremental());
+  while (StepIncrementalTraceEvents(5000, data_provider, timeline)) {
+  }
+  FinishIncrementalTraceEvents(data_provider, timeline);
+  EXPECT_EQ(timeline.timeline_data().total_events(), 0u);
+}
+
 }  // namespace traceviewer

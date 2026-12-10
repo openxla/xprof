@@ -801,7 +801,9 @@ class ProtoAsyncEventAccumulator {
       current_ts_ps = ApplySignedDeltaPs(
           current_ts_ps, static_cast<int64_t>(series.deltas(i)));
       const uint64_t dur_ps =
-          i < series.durations_size() ? series.durations(i) : 0;
+          i < series.durations_size()
+              ? duration_phase::StripPhaseBits(series.durations(i))
+              : 0;
       const int64_t rle_group_id = meta_cursor.RleGroupIdAt(i);
       const int64_t group_id = rle_group_id >= 0 ? rle_group_id : -1;
       const uint32_t name_ref =
@@ -862,6 +864,7 @@ class ProtoAsyncEventAccumulator {
                            &has_meta)) {
         return false;
       }
+      dur_ps = duration_phase::StripPhaseBits(dur_ps);
       current_ts_ps =
           ApplySignedDeltaPs(current_ts_ps, static_cast<int64_t>(delta_ps));
       EmitEvent(

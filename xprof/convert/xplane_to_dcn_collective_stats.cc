@@ -15,8 +15,11 @@ limitations under the License.
 
 #include "xprof/convert/xplane_to_dcn_collective_stats.h"
 
+#include <cstddef>
+#include <cstdint>
 #include <string>
 #include <utility>
+#include <vector>
 
 #include "absl/algorithm/container.h"
 #include "absl/status/status.h"
@@ -27,6 +30,7 @@ limitations under the License.
 #include "google/protobuf/arena.h"
 #include "xla/tsl/platform/errors.h"
 #include "xla/tsl/platform/statusor.h"
+#include "xla/tsl/profiler/utils/tpu_xplane_utils.h"
 #include "xla/tsl/profiler/utils/xplane_schema.h"
 #include "xla/tsl/profiler/utils/xplane_utils.h"
 #include "xla/tsl/profiler/utils/xplane_visitor.h"
@@ -65,22 +69,57 @@ absl::Status WriteDcnCollectiveStatsProto(
       "Failed to write DCN collective stats file.");
 }
 
+// Returns whether MegaScale per-slice device IDs map 1:1 to global chip IDs
+// (DcnTracker's `is_megacore=true` mode) rather than 2 logical TensorCores per
+// chip (`2 * global_chip_id + core`). Both dual-TC megacore and single-TC chips
+// (e.g. v5e/v6e, where TpuTopology::LogicalDevicesPerChip(kTensorCore) == 1)
+// use 1:1 chip-ID numbering, so do not gate on StatType::kDevHasMegacore.
+// Caveats: assumes all chips on the host were profiled (a partial capture with
+// fewer than 2 * chips_per_host planes defaults to true), and relies on
+// FindTensorCorePlanes over the XSpace returned by GetSanitizedXSpace (which
+// only sanitizes filesystem error statuses, not plane contents).
+bool UsesOneLogicalDevicePerChip(const XSpace& xspace,
+                                 const Topology* topology) {
+  if (topology == nullptr) {
+    return true;
+  }
+  const TopologyDimension& bounds = topology->chips_per_host_bounds();
+  // Non-positive z is rejected by the final check since rem_yz / y >= 1.
+  if (bounds.x() <= 0 || bounds.y() <= 0) {
+    return true;
+  }
+  const size_t num_tensor_core_planes =
+      tsl::profiler::FindTensorCorePlanes(xspace).size();
+  if (num_tensor_core_planes == 0 || num_tensor_core_planes % 2 != 0) {
+    return true;
+  }
+  const int64_t half_planes = static_cast<int64_t>(num_tensor_core_planes / 2);
+  if (half_planes % bounds.x() != 0) {
+    return true;
+  }
+  const int64_t rem_yz = half_planes / bounds.x();
+  if (rem_yz % bounds.y() != 0) {
+    return true;
+  }
+  return (rem_yz / bounds.y()) != bounds.z();
+}
+
 absl::StatusOr<bool> GetDcnCollectiveStatsFromMultiXSpaceAndSaveToFile(
     const SessionSnapshot& session_snapshot) {
   DcnSlackAnalysisCombiner combiner;
+  bool has_any_dcn_stats = false;
+  std::vector<std::string> empty_hosts;
   for (int idx = 0; idx < session_snapshot.XSpaceSize(); idx++) {
     std::string hostname = session_snapshot.GetHostname(idx);
     google::protobuf::Arena arena;
     TF_ASSIGN_OR_RETURN(XSpace * xspace,
                         GetSanitizedXSpace(session_snapshot, idx, &arena));
 
-    // The profile does not have dcn collective stats.
     if (!HasDcnCollectiveStatsInXSpace(*xspace)) {
-      DcnSlackAnalysis dcnSlackAnalysis;
-      TF_RETURN_IF_ERROR(WriteDcnCollectiveStatsProto(
-          session_snapshot, kNoHostIdentifier, dcnSlackAnalysis));
-      return false;
+      empty_hosts.push_back(std::move(hostname));
+      continue;
     }
+    has_any_dcn_stats = true;
 
     const XPlane* dcn_host_plane = tsl::profiler::FindPlaneWithName(
         *xspace, "/device:CUSTOM:Megascale Trace");
@@ -104,13 +143,27 @@ absl::StatusOr<bool> GetDcnCollectiveStatsFromMultiXSpaceAndSaveToFile(
           });
     }
 
-    DcnSlackAnalysis dcnSlackAnalysis =
-        ConvertXSpaceToDcnSlackAnalysis(*xspace, dcn_host_plane, topology_ptr);
+    DcnSlackAnalysis dcnSlackAnalysis = ConvertXSpaceToDcnSlackAnalysis(
+        *xspace, dcn_host_plane, topology_ptr,
+        UsesOneLogicalDevicePerChip(*xspace, topology_ptr));
 
     TF_RETURN_IF_ERROR(WriteDcnCollectiveStatsProto(session_snapshot, hostname,
                                                     dcnSlackAnalysis));
 
     combiner.Combine(dcnSlackAnalysis);
+  }
+
+  if (!has_any_dcn_stats) {
+    DcnSlackAnalysis empty_analysis;
+    TF_RETURN_IF_ERROR(WriteDcnCollectiveStatsProto(
+        session_snapshot, kNoHostIdentifier, empty_analysis));
+    return false;
+  }
+
+  DcnSlackAnalysis empty_analysis;
+  for (const std::string& hostname : empty_hosts) {
+    TF_RETURN_IF_ERROR(WriteDcnCollectiveStatsProto(session_snapshot, hostname,
+                                                    empty_analysis));
   }
 
   DcnSlackAnalysis dcnSlackAnalysis = combiner.Finalize();

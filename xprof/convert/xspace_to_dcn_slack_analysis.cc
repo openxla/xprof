@@ -437,9 +437,10 @@ void DcnTracker::SummarizeDcnSlackAnalysis() {
 }
 
 void DcnTracker::ProcessTopology(const Topology& topology) {
+  constexpr int kMaxIndexOnHost = (std::numeric_limits<int>::max() - 1) / 2;
   for (const auto& mesh_location : topology.mesh_location()) {
     if (mesh_location.global_id() < 0 || mesh_location.index_on_host() < 0 ||
-        mesh_location.index_on_host() >= std::numeric_limits<int>::max()) {
+        mesh_location.index_on_host() > kMaxIndexOnHost) {
       continue;
     }
     global_chip_id_to_local_index_map_[mesh_location.global_id()] =
@@ -447,24 +448,26 @@ void DcnTracker::ProcessTopology(const Topology& topology) {
   }
 }
 
-int DcnTracker::GetLocalIndex(int dcn_device_id) {
-  /* Based on if megacore was present or not, the LocalIndex calculation will
-   * differ,
-   * dcn device id would use the global index in cases of megacore, and use
-   * 2*global_index (+1) for non megacore instances
+int DcnTracker::GetLocalIndex(int dcn_device_id) const {
+  /* Based on whether there is 1 logical TensorCore device per chip (megacore or
+   * single-TC chips such as v5e/v6e) or 2 per chip (non-megacore dual-TC),
+   * dcn_device_id uses global_chip_id directly when is_megacore_ is true and
+   * 2 * global_chip_id + core_index when is_megacore_ is false.
    * TODO(b/302145703): Identify if transformation can be obtained from the
    * TpuTopology directly
    */
   int global_device_id = dcn_device_id;
-  if (!is_megacore_ && dcn_device_id >= 0) {
-    if (auto it = global_chip_id_to_local_index_map_.find(dcn_device_id / 2);
-        it != global_chip_id_to_local_index_map_.end()) {
-      return static_cast<int>(static_cast<int64_t>(it->second) +
-                              (dcn_device_id % 2));
+  if (!is_megacore_) {
+    if (dcn_device_id >= 0) {
+      if (auto it = global_chip_id_to_local_index_map_.find(dcn_device_id / 2);
+          it != global_chip_id_to_local_index_map_.end()) {
+        return static_cast<int>(2 * static_cast<int64_t>(it->second) +
+                                (dcn_device_id % 2));
+      }
     }
-  }
-  if (auto it = global_chip_id_to_local_index_map_.find(global_device_id);
-      it != global_chip_id_to_local_index_map_.end()) {
+  } else if (auto it =
+                 global_chip_id_to_local_index_map_.find(global_device_id);
+             it != global_chip_id_to_local_index_map_.end()) {
     return it->second;
   }
   LOG_EVERY_POW_2(WARNING)

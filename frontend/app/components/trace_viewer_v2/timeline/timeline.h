@@ -488,6 +488,10 @@ struct FlameChartTimelineData {
   GroupIdRuns sparse_entry_group_ids;
   IndexRuns sparse_entry_hlo_module_indices;
   IndexRuns sparse_entry_hlo_op_indices;
+  // Entries carrying a backend serial (including 0), kept separate from
+  // `non_zero_uids_by_event_index` so 0-based serials remain fetchable without
+  // breaking sparsity or synthetic burst suppression.
+  IndexRuns serial_present_runs;
   std::vector<std::vector<ModuleInterval>> hlo_module_intervals;
   std::vector<std::vector<ModuleInterval>> hlo_op_intervals;
   std::vector<HloTrackRule> hlo_track_rules;
@@ -891,6 +895,10 @@ struct FlameChartTimelineData {
   // and non-overlapping (except for abutting endpoints).
   int FindEventIndexAt(int level, Microseconds ts,
                        EndBound end_bound = EndBound::kInclusive) const;
+
+  bool HasSerial(size_t index) const {
+    return serial_present_runs.Find(index).has_value();
+  }
 
   bool HasEntryArgs(size_t index) const {
     if (sparse_entry_args.contains(index)) {

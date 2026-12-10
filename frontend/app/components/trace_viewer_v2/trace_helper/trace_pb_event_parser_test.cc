@@ -6,6 +6,7 @@
 #include <emscripten/val.h>
 #endif
 
+#include <any>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -1336,6 +1337,100 @@ TEST(TracePbEventParserNativeTest,
   EXPECT_EQ(td.GetEntryArgs(found_b).at("uid"), "202");
   EXPECT_GT(td.EntryTotalUs(found_burst), 10.0);
   EXPECT_FALSE(td.GetEntryArgs(found_burst).contains("uid"));
+  EXPECT_FALSE(td.HasSerial(found_burst));
+}
+
+TEST(TracePbEventParserNativeTest,
+     LocalReplayEmitsZeroUidForIsolatedEventsAndOmitsForBursts) {
+  IncrementalCacheCleanup cleanup_guard;
+  ColorPalette palette = ColorPalette::Default();
+  Timeline timeline(palette);
+  DataProvider data_provider;
+
+  xprof::TraceDataResponse f0;
+  f0.add_interned_strings("");
+  f0.add_interned_strings("isolated_zero");
+  f0.add_interned_strings("burst_op");
+  f0.set_full_timespan_start_ps(0ULL);
+  f0.set_full_timespan_end_ps(300000000000ULL);  // 300 ms
+
+  auto* proc = f0.mutable_metadata()->add_processes();
+  proc->set_id(1);
+  proc->set_name("host:0 /device:TPU:0");
+  auto* th = proc->add_threads();
+  th->set_id(10);
+  th->set_name("XLA Ops");
+
+  auto* series = f0.add_complete_events();
+  series->mutable_metadata()->set_process_id(1);
+  series->mutable_metadata()->set_thread_id(10);
+
+  // Isolated event with default serial == 0 (omitted event_metadata).
+  series->add_deltas(100000000ULL);    // 100 us
+  series->add_durations(10000000ULL);  // 10 us
+  series->add_name_refs(1);
+  series->add_event_metadata();
+
+  // Ten tightly packed 1 us leaf rects coalesce into a synthetic burst.
+  for (int i = 0; i < 10; ++i) {
+    series->add_deltas(i == 0 ? 1900000000ULL : 1200000ULL);  // 2000 us + 1.2us
+    series->add_durations(1000000ULL);
+    series->add_name_refs(2);
+    series->add_event_metadata();
+  }
+  // Pad past max_uncompacted_overview_entries so block cache is built.
+  for (int i = 0; i < 20; ++i) {
+    series->add_deltas(10000000000ULL);
+    series->add_durations(1000000ULL);
+    series->add_name_refs(2);
+    series->add_event_metadata();
+  }
+
+  const absl::StatusOr<std::string> c0 = CompressTraceDataResponse(f0);
+  ASSERT_TRUE(c0.ok());
+
+  timeline.set_max_uncompacted_overview_entries_for_test(16);
+  BeginIncrementalTraceEvents(std::nullopt, data_provider, timeline);
+  AppendCompressedTraceEventsIncremental(
+      reinterpret_cast<uintptr_t>(c0->data()), c0->size());
+  while (StepIncrementalTraceEvents(131072, data_provider, timeline)) {
+  }
+  EXPECT_FALSE(FinishIncrementalTraceEvents(data_provider, timeline));
+  ASSERT_TRUE(HasCachedTraceEventsIncremental());
+
+  BeginIncrementalTraceEvents(std::make_pair(0.0, 8000.0), data_provider,
+                              timeline);
+  while (StepIncrementalTraceEvents(131072, data_provider, timeline)) {
+  }
+  EXPECT_FALSE(FinishIncrementalTraceEvents(data_provider, timeline));
+
+  const FlameChartTimelineData& td = timeline.timeline_data();
+  int found_zero = -1;
+  int found_burst = -1;
+  for (size_t i = 0; i < td.total_events(); ++i) {
+    if (td.GetEntryName(i) == "isolated_zero") found_zero = static_cast<int>(i);
+    if (td.GetEntryName(i) == "burst_op" && td.EntryStartUs(i) >= 1999.0 &&
+        td.EntryStartUs(i) <= 2001.0) {
+      found_burst = static_cast<int>(i);
+    }
+  }
+  ASSERT_GE(found_zero, 0);
+  ASSERT_GE(found_burst, 0);
+  EXPECT_TRUE(td.HasSerial(found_zero));
+  EXPECT_FALSE(td.non_zero_uids_by_event_index.Contains(found_zero));
+  EXPECT_FALSE(td.HasSerial(found_burst));
+
+  EventData last_detail;
+  timeline.set_event_callback([&](absl::string_view, const EventData& detail) {
+    last_detail = detail;
+  });
+  timeline.RevealEvent(found_zero);
+  ASSERT_TRUE(last_detail.contains(kEventSelectedUid));
+  EXPECT_EQ(std::any_cast<std::string>(last_detail.at(kEventSelectedUid)), "0");
+
+  last_detail.clear();
+  timeline.RevealEvent(found_burst);
+  EXPECT_FALSE(last_detail.contains(kEventSelectedUid));
 }
 
 TEST(TracePbEventParserNativeTest,

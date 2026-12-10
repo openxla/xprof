@@ -6443,6 +6443,78 @@ TEST_F(RealTimelineImGuiFixture, ClickEventWithArgsSelectsEvent) {
   EXPECT_EQ(std::any_cast<std::string>(hlo_op_it->second), "test_op");
 }
 
+TEST_F(RealTimelineImGuiFixture,
+       ClickAndHoverEmitZeroUidForSerialPresentAndExplicitZeroArgs) {
+  FlameChartTimelineData data;
+  data.groups.push_back({.name = "XLA Ops",
+                         .start_level = 0,
+                         .nesting_level = 0,
+                         .expanded = true,
+                         .level_count = 1});
+  data.level_offsets = {0, 4};
+  data.level_event_indices = {0, 1, 2, 3};
+  data.entry_names = {"zero_serial_op", "json_zero_uid_op", "nonzero_uid_op",
+                      "synthetic_burst"};
+  data.entry_levels = {0, 0, 0, 0};
+  data.entry_start_times = {0.0, 100.0, 200.0, 300.0};
+  data.entry_total_times = {80.0, 80.0, 80.0, 80.0};
+  // Event 0: serial=0 recorded via serial_present_runs only (sparse UID).
+  // Event 1: JSON streaming event with explicit "uid":"0" in sparse_entry_args.
+  // Event 2: non-zero serial=42 overrides serial_present_runs.
+  // Event 3: synthetic burst / non-streaming event without serial or uid.
+  data.serial_present_runs.Append(0, 1);
+  data.sparse_entry_args[1]["uid"] = "0";
+  data.serial_present_runs.Append(2, 1);
+  data.non_zero_uids_by_event_index.Append(2, 42);
+
+  timeline_.SetTimelineData(std::move(data));
+  timeline_.SetVisibleRange({0.0, 400.0});
+
+  std::vector<std::pair<std::string, EventData>> emitted;
+  timeline_.set_event_callback(
+      [&](absl::string_view type, const EventData& detail) {
+        emitted.emplace_back(std::string(type), detail);
+      });
+
+  // Verify selection (click/reveal) for all four categories.
+  timeline_.RevealEvent(0);
+  ASSERT_FALSE(emitted.empty());
+  ASSERT_TRUE(emitted.back().second.contains(kEventSelectedUid));
+  EXPECT_EQ(
+      std::any_cast<std::string>(emitted.back().second.at(kEventSelectedUid)),
+      "0");
+
+  timeline_.RevealEvent(1);
+  ASSERT_TRUE(emitted.back().second.contains(kEventSelectedUid));
+  EXPECT_EQ(
+      std::any_cast<std::string>(emitted.back().second.at(kEventSelectedUid)),
+      "0");
+
+  timeline_.RevealEvent(2);
+  ASSERT_TRUE(emitted.back().second.contains(kEventSelectedUid));
+  EXPECT_EQ(
+      std::any_cast<std::string>(emitted.back().second.at(kEventSelectedUid)),
+      "42");
+
+  timeline_.RevealEvent(3);
+  EXPECT_FALSE(emitted.back().second.contains(kEventSelectedUid));
+
+  // Verify hover on event 0 also emits uid "0" so hover args fetch works.
+  emitted.clear();
+  const float x0 = GetTimelineStartX() +
+                   timeline_.TimeToPixel(40.0, timeline_.px_per_time_unit());
+  ImGui::GetIO().MousePos = ImVec2(x0, kFirstEventY);
+  SimulateFrame();
+  bool saw_hover_zero_uid = false;
+  for (const auto& [type, detail] : emitted) {
+    if (type == kEventHovered && detail.contains(kEventSelectedUid)) {
+      EXPECT_EQ(std::any_cast<std::string>(detail.at(kEventSelectedUid)), "0");
+      saw_hover_zero_uid = true;
+    }
+  }
+  EXPECT_TRUE(saw_hover_zero_uid);
+}
+
 TEST_F(RealTimelineImGuiFixture, ClickEventSetsSelectionIndices) {
   FlameChartTimelineData data;
   data.groups.push_back({.name = "Group 1",
@@ -28198,6 +28270,8 @@ TEST(TimelineTest, CompactTimelineDataToMipOverviewRemapsSparseMetadata) {
   data.sparse_entry_hlo_module_indices.Append(kEvents - 1, 2u);
   data.sparse_entry_hlo_op_indices.Append(0, 1u);
   data.sparse_entry_hlo_op_indices.Append(kEvents - 1, 2u);
+  data.serial_present_runs.Append(0, 1u);
+  data.serial_present_runs.Append(kEvents - 1, 1u);
   data.sparse_self_times.AppendPs(0, 5'000'000ULL);
   data.sparse_self_times.AppendPs(kEvents - 1, 9'000'000ULL);
   data.sparse_self_times.Seal(kEvents);
@@ -28238,6 +28312,9 @@ TEST(TimelineTest, CompactTimelineDataToMipOverviewRemapsSparseMetadata) {
   EXPECT_EQ(compacted.GetEntryHloModule(last), "mod_last");
   EXPECT_EQ(compacted.GetEntryHloOp(0), "op_first");
   EXPECT_EQ(compacted.GetEntryHloOp(last), "op_last");
+  EXPECT_TRUE(compacted.HasSerial(0));
+  EXPECT_TRUE(compacted.HasSerial(last));
+  EXPECT_FALSE(compacted.HasSerial(kEvents - 1));
   EXPECT_DOUBLE_EQ(compacted.GetEntrySelfTime(0), 5.0);
   EXPECT_DOUBLE_EQ(compacted.GetEntrySelfTime(last), 9.0);
   ASSERT_EQ(compacted.hlo_track_rules.size(), 1u);

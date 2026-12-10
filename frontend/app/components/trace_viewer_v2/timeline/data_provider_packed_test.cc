@@ -1241,6 +1241,19 @@ TEST_F(DataProviderPackedTest,
       data.GetEntryArgs(0);
   EXPECT_EQ(ev0_args.at("group_id"), "1");
   EXPECT_EQ(ev0_args.find("uid"), ev0_args.end());
+  EXPECT_EQ(data.serial_present_runs.runs().size(), 1u);
+  EXPECT_TRUE(data.HasSerial(0));
+  EXPECT_TRUE(data.HasSerial(1));
+  EXPECT_TRUE(data.HasSerial(2));
+
+  EventData selected_ev0;
+  timeline_.set_event_callback([&](absl::string_view, const EventData& detail) {
+    selected_ev0 = detail;
+  });
+  timeline_.RevealEvent(0);
+  ASSERT_TRUE(selected_ev0.contains(kEventSelectedUid));
+  EXPECT_EQ(std::any_cast<std::string>(selected_ev0.at(kEventSelectedUid)),
+            "0");
 
   const absl::flat_hash_map<std::string, std::string> ev1_args =
       data.GetEntryArgs(1);

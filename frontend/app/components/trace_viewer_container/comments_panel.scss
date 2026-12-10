@@ -86,7 +86,8 @@ button.comments-icon-btn.mat-mdc-icon-button {
   resize: none;
 }
 
-.comments-composer-foot {
+.comments-composer-foot,
+.comments-filter-row {
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -106,6 +107,26 @@ button.comments-send-btn.mat-mdc-unelevated-button {
   background: var(--mat-sys-error-container, #fce8e6);
   color: var(--mat-sys-on-error-container, #a50e0e);
   font-size: 11px;
+}
+
+button.comments-filter-btn.mat-mdc-button {
+  min-width: 0;
+  height: 28px;
+  padding: 0 8px 0 12px;
+  border-radius: 8px;
+  background: var(--mat-sys-secondary-container, #c2e7ff);
+  color: var(--mat-sys-on-secondary-container, #004a77);
+  font-size: 11.5px;
+  line-height: 28px;
+
+  mat-icon {
+    width: 16px;
+    height: 16px;
+    margin-left: 2px;
+    margin-right: 0;
+    font-size: 16px;
+    line-height: 16px;
+  }
 }
 
 .comments-card {

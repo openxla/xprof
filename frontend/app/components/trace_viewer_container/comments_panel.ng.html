@@ -50,109 +50,152 @@
       </div>
     }
 
-    @for (thread of visibleComments(); track thread.id) {
-      <div class="comments-card" [class.resolved]="thread.resolved">
-        <div class="comments-card-head">
-          <span class="comments-avatar" aria-hidden="true">{{thread.initials}}</span>
-          <div class="comments-meta">
-            <div class="comments-author">{{thread.author}}</div>
-            <div class="comments-muted">{{timeAgo(thread.createdAtMs)}}</div>
-          </div>
-          <button
-            mat-icon-button
-            class="comments-icon-btn"
-            type="button"
-            (click)="toggleResolve(thread)"
-            [matTooltip]="thread.resolved ? 'Reopen' : 'Resolve'"
-            [attr.aria-label]="thread.resolved ? 'Reopen comment' : 'Resolve comment'">
-            <mat-icon aria-hidden="true">{{thread.resolved ? 'replay' : 'check_circle'}}</mat-icon>
-          </button>
-          <button
-            mat-icon-button
-            class="comments-icon-btn"
-            type="button"
-            (click)="deletingId.set(thread.id)"
-            matTooltip="Delete"
-            aria-label="Delete comment">
-            <mat-icon aria-hidden="true">delete_outline</mat-icon>
-          </button>
-        </div>
-
-        @if (deletingId() === thread.id) {
-          <div class="comments-confirm" role="alert">
-            <span class="comments-confirm-text">
-              Delete this comment{{thread.replies.length > 0 ? ' and its replies' : ''}}?
-            </span>
+    @if (comments().length > 0) {
+      <div class="comments-filter-row">
+        <span class="comments-muted">
+          {{visibleComments().length}}
+          {{visibleComments().length === 1 ? 'thread' : 'threads'}}
+        </span>
+        <button
+          mat-button
+          class="comments-filter-btn"
+          type="button"
+          [matMenuTriggerFor]="filterMenu"
+          [attr.aria-label]="'Filter comments: ' + (filter() === 'resolved' ? 'Resolved' : 'Open')">
+          <span>{{filter() === 'resolved' ? 'Resolved' : 'Open'}}</span>
+          <mat-icon iconPositionEnd aria-hidden="true">arrow_drop_down</mat-icon>
+        </button>
+        <mat-menu #filterMenu="matMenu">
+          <!--
+            The menu is rendered outside of this component, so its items need
+            the key handlers of the host element themselves.
+          -->
+          @for (option of filterOptions; track option.filter) {
             <button
-              mat-button
-              class="comments-cancel-btn"
+              mat-menu-item
               type="button"
-              (click)="deletingId.set(undefined)">
-              Cancel
+              role="menuitemradio"
+              [attr.aria-checked]="filter() === option.filter"
+              (click)="setFilter(option.filter)"
+              (keydown.enter)="activateFocusedButton($event)"
+              (keydown.space)="holdButtonKey($event)"
+              (keyup.space)="releaseButtonKey($event)"
+              (focusout)="disarmButton($event)">
+              <mat-icon aria-hidden="true">{{filter() === option.filter ? 'check' : ''}}</mat-icon>
+              <span>{{option.label}}</span>
             </button>
+          }
+        </mat-menu>
+      </div>
+
+      @for (thread of visibleComments(); track thread.id) {
+        <div class="comments-card" [class.resolved]="thread.resolved">
+          <div class="comments-card-head">
+            <span class="comments-avatar" aria-hidden="true">{{thread.initials}}</span>
+            <div class="comments-meta">
+              <div class="comments-author">{{thread.author}}</div>
+              <div class="comments-muted">{{timeAgo(thread.createdAtMs)}}</div>
+            </div>
             <button
-              mat-flat-button
-              class="comments-send-btn"
+              mat-icon-button
+              class="comments-icon-btn comments-resolve-btn"
               type="button"
-              (click)="deleteThread(thread)">
-              Delete
-            </button>
-          </div>
-        }
-
-        @if (thread.anchorOp) {
-          <span class="comments-op-tag">{{thread.anchorOp}}</span>
-        }
-
-        <div class="comments-text">{{thread.text}}</div>
-
-        @for (reply of thread.replies; track reply.id) {
-          <div class="comments-reply">
-            <strong>{{reply.author}}</strong> ({{timeAgo(reply.createdAtMs)}}): {{reply.text}}
-          </div>
-        }
-
-        @if (replyingId() === thread.id) {
-          <div class="comments-reply-box">
-            <input
-              #replyInput
-              class="comments-reply-input"
-              type="text"
-              placeholder="Write a reply..."
-              [ngModel]="replyText()"
-              (ngModelChange)="replyText.set($event)"
-              (keydown.enter)="onReplyEnter($event, thread)"
-              (keydown.escape)="onReplyEscape($event, thread)"
-              aria-label="Write a reply" />
-            <button
-              mat-flat-button
-              class="comments-send-btn"
-              type="button"
-              [disabled]="!replyText().trim()"
-              (click)="submitReply(thread)">
-              Reply
+              (click)="toggleResolve(thread, $event)"
+              [matTooltip]="thread.resolved ? 'Reopen' : 'Resolve'"
+              [attr.aria-label]="thread.resolved ? 'Reopen comment' : 'Resolve comment'">
+              <mat-icon aria-hidden="true">{{thread.resolved ? 'replay' : 'check_circle'}}</mat-icon>
             </button>
             <button
               mat-icon-button
               class="comments-icon-btn"
               type="button"
-              (click)="cancelReply(thread)"
-              matTooltip="Cancel"
-              aria-label="Cancel reply">
-              <mat-icon aria-hidden="true">close</mat-icon>
+              (click)="deletingId.set(thread.id)"
+              matTooltip="Delete"
+              aria-label="Delete comment">
+              <mat-icon aria-hidden="true">delete_outline</mat-icon>
             </button>
           </div>
-        } @else {
-          <button
-            class="comments-reply-link"
-            type="button"
-            [attr.data-thread-id]="thread.id"
-            (click)="startReply(thread.id)">
-            Reply...
-          </button>
-        }
-      </div>
-    } @empty {
+
+          @if (deletingId() === thread.id) {
+            <div class="comments-confirm" role="alert">
+              <span class="comments-confirm-text">
+                Delete this comment{{thread.replies.length > 0 ? ' and its replies' : ''}}?
+              </span>
+              <button
+                mat-button
+                class="comments-cancel-btn"
+                type="button"
+                (click)="deletingId.set(undefined)">
+                Cancel
+              </button>
+              <button
+                mat-flat-button
+                class="comments-send-btn"
+                type="button"
+                (click)="deleteThread(thread)">
+                Delete
+              </button>
+            </div>
+          }
+
+          @if (thread.anchorOp) {
+            <span class="comments-op-tag">{{thread.anchorOp}}</span>
+          }
+
+          <div class="comments-text">{{thread.text}}</div>
+
+          @for (reply of thread.replies; track reply.id) {
+            <div class="comments-reply">
+              <strong>{{reply.author}}</strong> ({{timeAgo(reply.createdAtMs)}}): {{reply.text}}
+            </div>
+          }
+
+          @if (replyingId() === thread.id) {
+            <div class="comments-reply-box">
+              <input
+                #replyInput
+                class="comments-reply-input"
+                type="text"
+                placeholder="Write a reply..."
+                [ngModel]="replyText()"
+                (ngModelChange)="replyText.set($event)"
+                (keydown.enter)="onReplyEnter($event, thread)"
+                (keydown.escape)="onReplyEscape($event, thread)"
+                aria-label="Write a reply" />
+              <button
+                mat-flat-button
+                class="comments-send-btn"
+                type="button"
+                [disabled]="!replyText().trim()"
+                (click)="submitReply(thread)">
+                Reply
+              </button>
+              <button
+                mat-icon-button
+                class="comments-icon-btn"
+                type="button"
+                (click)="cancelReply(thread)"
+                matTooltip="Cancel"
+                aria-label="Cancel reply">
+                <mat-icon aria-hidden="true">close</mat-icon>
+              </button>
+            </div>
+          } @else {
+            <button
+              class="comments-reply-link"
+              type="button"
+              [attr.data-thread-id]="thread.id"
+              (click)="startReply(thread.id)">
+              Reply...
+            </button>
+          }
+        </div>
+      } @empty {
+        <div class="comments-empty">
+          {{filter() === 'resolved' ? 'No resolved comments.' : 'No open comments.'}}
+        </div>
+      }
+    } @else {
       <div class="comments-empty">
         <mat-icon class="comments-empty-icon" aria-hidden="true">chat_bubble_outline</mat-icon>
         <div class="comments-empty-title">No comments yet</div>

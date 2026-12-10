@@ -32,7 +32,20 @@ import {
 import {FormsModule} from '@angular/forms';
 import {MatButtonModule} from '@angular/material/button';
 import {MatIconModule} from '@angular/material/icon';
+import {MatMenuModule} from '@angular/material/menu';
 import {MatTooltipModule} from '@angular/material/tooltip';
+
+/** Which threads the Comments panel lists. */
+export type CommentFilter = 'open' | 'resolved';
+
+/** The filters of the filter menu, in the order they are listed. */
+const FILTER_OPTIONS: ReadonlyArray<{
+  readonly filter: CommentFilter;
+  readonly label: string;
+}> = [
+  {filter: 'open', label: 'Open'},
+  {filter: 'resolved', label: 'Resolved'},
+];
 
 /**
  * Reply entry inside a timeline comment thread.
@@ -208,7 +221,13 @@ function maxThreadId(comments: readonly CommentThread[]): number {
     '(keyup.space)': 'releaseButtonKey($event)',
     '(focusout)': 'disarmButton($event)',
   },
-  imports: [FormsModule, MatButtonModule, MatIconModule, MatTooltipModule],
+  imports: [
+    FormsModule,
+    MatButtonModule,
+    MatIconModule,
+    MatMenuModule,
+    MatTooltipModule,
+  ],
 })
 export class CommentsPanel {
   /** ID of the trace session. A trace without one cannot have comments. */
@@ -221,6 +240,11 @@ export class CommentsPanel {
   protected readonly comments = linkedSignal<readonly CommentThread[]>(() =>
     loadStoredComments(this.sessionId()),
   );
+  protected readonly filterOptions = FILTER_OPTIONS;
+  protected readonly filter = linkedSignal<string, CommentFilter>({
+    source: this.sessionId,
+    computation: () => 'open',
+  });
   // Drafts and open boxes belong to a session, so they must not carry over to
   // the next one.
   protected readonly draftText = linkedSignal<string, string>({
@@ -254,13 +278,13 @@ export class CommentsPanel {
     () => this.anchor()?.label || 'Current trace view',
   );
 
-  /** Open threads first, then the resolved ones, each newest first. */
-  protected readonly visibleComments = computed<readonly CommentThread[]>(() =>
-    [...this.comments()].sort(
-      (a, b) =>
-        Number(a.resolved) - Number(b.resolved) ||
-        b.createdAtMs - a.createdAtMs,
-    ),
+  protected readonly visibleComments = computed<readonly CommentThread[]>(
+    () => {
+      const showResolved = this.filter() === 'resolved';
+      return this.comments()
+        .filter((c) => c.resolved === showResolved)
+        .sort((a, b) => b.createdAtMs - a.createdAtMs);
+    },
   );
 
   private readonly replyInput =
@@ -337,6 +361,14 @@ export class CommentsPanel {
     return formatTimeAgo(createdAtMs, Date.now());
   }
 
+  protected setFilter(filter: CommentFilter): void {
+    if (filter === this.filter()) return;
+    // Other threads come into view, so boxes opened on a thread must go.
+    this.closeReplyBox();
+    this.deletingId.set(undefined);
+    this.filter.set(filter);
+  }
+
   protected onComposerEnter(event: Event): void {
     // Enter that confirms an IME candidate (e.g. CJK input) must not post.
     if (event instanceof KeyboardEvent && event.isComposing) return;
@@ -349,6 +381,8 @@ export class CommentsPanel {
     if (!text || !this.sessionId()) return;
     const current = this.comments();
     this.draftText.set('');
+    // The new thread is open, so leave the resolved threads to show it.
+    this.setFilter('open');
     this.commitComments([
       {
         id: maxThreadId(current) + 1,
@@ -364,15 +398,24 @@ export class CommentsPanel {
     ]);
   }
 
-  protected toggleResolve(thread: CommentThread): void {
-    // Resolving or reopening moves the thread to another place in the list.
+  protected toggleResolve(thread: CommentThread, event: Event): void {
+    // Resolving or reopening moves the thread out of the current view.
     if (this.replyingId() === thread.id) this.closeReplyBox();
     if (this.deletingId() === thread.id) this.deletingId.set(undefined);
+    const index = this.visibleComments().findIndex((c) => c.id === thread.id);
+    // Only the focus that leaves the view with the thread is moved. E.g. the
+    // focus stays in the composer when the button is clicked in a browser
+    // that does not focus a button on click.
+    const button = event.currentTarget;
+    const card =
+      button instanceof HTMLElement ? button.closest('.comments-card') : null;
+    const hadFocus = card?.contains(document.activeElement) ?? false;
     this.commitComments(
       this.comments().map((c) =>
         c.id === thread.id ? {...c, resolved: !c.resolved} : c,
       ),
     );
+    if (hadFocus) this.focusAfterThreadLeft(index);
   }
 
   protected deleteThread(thread: CommentThread): void {
@@ -439,6 +482,28 @@ export class CommentsPanel {
             `.comments-reply-link[data-thread-id="${threadId}"]`,
           )
           ?.focus();
+      },
+      {injector: this.injector},
+    );
+  }
+
+  /**
+   * Focuses the Resolve or Reopen button of the thread that took the place of
+   * a thread that left the view, or else of the last thread, or else the
+   * filter button. Otherwise the focus would be lost with the thread.
+   */
+  private focusAfterThreadLeft(index: number): void {
+    afterNextRender(
+      () => {
+        const host = this.host.nativeElement;
+        const buttons = host.querySelectorAll<HTMLElement>(
+          '.comments-resolve-btn',
+        );
+        const target =
+          buttons.item(index) ??
+          buttons.item(buttons.length - 1) ??
+          host.querySelector<HTMLElement>('.comments-filter-btn');
+        target?.focus();
       },
       {injector: this.injector},
     );

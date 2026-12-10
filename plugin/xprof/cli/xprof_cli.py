@@ -674,8 +674,8 @@ class XProfCli:
       port: Port to run the main server on.
       hide_capture_profile_button: Whether to hide the capture profile button.
       enable_tab_name_label: Whether to enable tab name label.
-      worker_service_address: Address for the worker service, or None to use the
-        local gRPC worker port.
+      worker_service_address: Address for the worker service, or None to disable
+        worker stub registration and process locally.
       grpc_port: Port for the gRPC server.
       src_prefix: Prefix for source paths, or None for no prefix.
       max_concurrent_worker_requests: Maximum concurrent worker requests.

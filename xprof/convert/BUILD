@@ -1191,6 +1191,7 @@ cc_library(
     srcs = ["xplane_to_op_metrics_db.cc"],
     hdrs = ["xplane_to_op_metrics_db.h"],
     deps = [
+        ":gpu_hlo_tracker",
         ":op_metrics_db_combiner",
         ":op_stack",
         "//plugin/xprof/protobuf:op_metrics_proto_cc",
@@ -1227,6 +1228,7 @@ cc_test(
         "//plugin/xprof/protobuf:op_metrics_proto_cc",
         "//plugin/xprof/protobuf:source_info_proto_cc",
         "@com_google_absl//absl/container:flat_hash_map",
+        "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/strings",
         "@com_google_absl//absl/types:span",
         "@com_google_googletest//:gtest",
@@ -1285,6 +1287,38 @@ cc_test(
         ":op_metrics_to_record",
         "//plugin/xprof/protobuf:op_metrics_proto_cc",
         "@com_google_googletest//:gtest_main",
+    ],
+)
+
+cc_library(
+    name = "gpu_hlo_tracker",
+    hdrs = ["gpu_hlo_tracker.h"],
+    visibility = ["//visibility:private"],
+    deps = [
+        "@com_google_absl//absl/base:nullability",
+        "@org_xprof//xprof/utils:gpu_event_stats",
+        "@org_xprof//xprof/utils:hlo_module_map",
+        "@org_xprof//xprof/utils:op_utils",
+    ],
+)
+
+cc_test(
+    name = "gpu_hlo_tracker_test",
+    size = "small",
+    srcs = ["gpu_hlo_tracker_test.cc"],
+    deps = [
+        ":gpu_hlo_tracker",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings:string_view",
+        "@com_google_googletest//:gtest",
+        "@com_google_googletest//:gtest_main",
+        "@org_xprof//xprof/utils:gpu_event_stats",
+        "@org_xprof//xprof/utils:hlo_module_map",
+        "@org_xprof//xprof/utils:op_utils",
+        "@tsl//tsl/profiler/protobuf:xplane_proto_cc",
+        "@xla//xla/hlo/ir:hlo",
+        "@xla//xla/hlo/parser:hlo_parser",
+        "@xla//xla/tsl/profiler/utils:xplane_visitor",
     ],
 )
 

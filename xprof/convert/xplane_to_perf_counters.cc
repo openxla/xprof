@@ -1,16 +1,21 @@
 #include "xprof/convert/xplane_to_perf_counters.h"
 
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
 #include <string>
+#include <variant>
 
 #include "absl/status/statusor.h"
 #include "absl/strings/ascii.h"
 #include "absl/strings/match.h"
+#include "absl/strings/str_cat.h"
+#include "absl/strings/str_format.h"
 #include "absl/strings/string_view.h"
 #include "google/protobuf/arena.h"
 #include "xla/tsl/profiler/utils/tf_xplane_visitor.h"
+#include "xla/tsl/profiler/utils/trace_utils.h"
 #include "xla/tsl/profiler/utils/xplane_schema.h"
 #include "xla/tsl/profiler/utils/xplane_visitor.h"
 #include "tsl/profiler/protobuf/xplane.pb.h"
@@ -33,6 +38,51 @@ using ::tsl::profiler::XEventVisitor;
 using ::tsl::profiler::XLineVisitor;
 using ::tsl::profiler::XPlaneVisitor;
 using ::tsl::profiler::XStatVisitor;
+
+constexpr double kUint64OverflowDouble = 0x1p64;
+
+using CounterValue = std::variant<uint64_t, int64_t, double>;
+
+std::optional<CounterValue> ExtractCounterValue(
+    const XStatVisitor& counter_value_stat) {
+  switch (counter_value_stat.ValueCase()) {
+    case XStat::kDoubleValue:
+      return counter_value_stat.DoubleValue();
+    case XStat::kUint64Value:
+      return counter_value_stat.UintValue();
+    case XStat::kInt64Value:
+      return counter_value_stat.IntValue();
+    default:
+      return std::nullopt;
+  }
+}
+
+bool IsZeroCounterValue(const CounterValue& value) {
+  return std::visit([](auto v) { return v == decltype(v){0}; }, value);
+}
+
+void AddCounterValueCell(const CounterValue& counter_value, TableRow* row) {
+  if (const auto* value = std::get_if<double>(&counter_value)) {
+    if (!std::isfinite(*value)) {
+      row->AddNullNumberCell("N/A");
+    } else if (*value >= 0.0 && *value < kUint64OverflowDouble &&
+               std::trunc(*value) == *value) {
+      row->AddHexCell(static_cast<uint64_t>(*value));
+    } else {
+      row->AddFormattedNumberCell(*value, absl::StrFormat("%.15g", *value));
+    }
+  } else if (const auto* value = std::get_if<uint64_t>(&counter_value)) {
+    row->AddHexCell(*value);
+  } else if (const auto* value = std::get_if<int64_t>(&counter_value)) {
+    if (*value >= 0) {
+      row->AddHexCell(static_cast<uint64_t>(*value));
+    } else {
+      row->AddFormattedNumberCell(static_cast<double>(*value),
+                                  absl::StrCat(*value));
+    }
+  }
+}
+
 }  // namespace
 
 void ConvertXSpaceToPerfCounters(const XSpace* space,
@@ -56,21 +106,24 @@ void ConvertXSpaceToPerfCounters(const XSpace* space,
     }
 
     XPlaneVisitor visitor = CreateTfXPlaneVisitor(&plane);
-    int64_t chip_id = -1;
+    int64_t global_chip_id = -1;
+    int64_t device_id = -1;
     absl::string_view device_type;
     visitor.ForEachStat([&](const XStatVisitor& stat) {
       if (stat.Type() == StatType::kGlobalChipId) {
-        chip_id = stat.IntOrUintValue();
+        global_chip_id = stat.IntOrUintValue();
+      } else if (stat.Type() == StatType::kDeviceId) {
+        device_id = stat.IntOrUintValue();
       } else if (stat.Type() == StatType::kDeviceTypeString) {
         device_type = absl::string_view(stat.StrOrRefValue());
       }
     });
+    int64_t chip_id = global_chip_id != -1 ? global_chip_id : device_id;
     if (chip_id == -1) {
-      visitor.ForEachStat([&](const XStatVisitor& stat) {
-        if (stat.Type() == StatType::kDeviceId) {
-          chip_id = stat.IntOrUintValue();
-        }
-      });
+      if (std::optional<uint32_t> ordinal =
+              tsl::profiler::ParseDeviceOrdinal(plane.name())) {
+        chip_id = *ordinal;
+      }
     }
     if (chip_id == -1) continue;
 
@@ -80,19 +133,21 @@ void ConvertXSpaceToPerfCounters(const XSpace* space,
 #endif
 
     visitor.ForEachLine([&](const XLineVisitor& line) {
-      line.ForEachEvent([&](const tsl::profiler::XEventVisitor& event) {
+      line.ForEachEvent([&](const XEventVisitor& event) {
         std::optional<XStatVisitor> counter_value_stat =
-            event.GetStat(StatType::kCounterValue);
-        if (!counter_value_stat) return;
-
-        uint64_t value = counter_value_stat->IntOrUintValue();
-        if (!show_zeros && value == 0) return;
+            event.GetEventOrMetadataStat(StatType::kCounterValue);
+        if (!counter_value_stat) {
+          return;
+        }
+        std::optional<CounterValue> counter_value =
+            ExtractCounterValue(*counter_value_stat);
+        if (!counter_value ||
+            (!show_zeros && IsZeroCounterValue(*counter_value))) {
+          return;
+        }
 
         std::optional<XStatVisitor> id_stat =
-            event.GetStat(StatType::kPerformanceCounterId);
-        if (!id_stat) {
-          id_stat = event.Metadata().GetStat(StatType::kPerformanceCounterId);
-        }
+            event.GetEventOrMetadataStat(StatType::kPerformanceCounterId);
 
         absl::string_view description;
         absl::string_view counter_sets;
@@ -111,37 +166,28 @@ void ConvertXSpaceToPerfCounters(const XSpace* space,
         // deprecate this in the future.
 #endif
         if (description.empty()) {
-          std::optional<XStatVisitor> description_stat =
-              event.GetStat(StatType::kPerformanceCounterDescription);
-          if (!description_stat) {
-            description_stat = event.Metadata().GetStat(
-                StatType::kPerformanceCounterDescription);
-          }
-          if (description_stat) {
+          if (std::optional<XStatVisitor> description_stat =
+                  event.GetEventOrMetadataStat(
+                      StatType::kPerformanceCounterDescription)) {
             description = description_stat->StrOrRefValue();
           }
         }
         if (counter_sets.empty()) {
-          std::optional<XStatVisitor> set_stat =
-              event.GetStat(StatType::kPerformanceCounterSets);
-          if (!set_stat) {
-            set_stat =
-                event.Metadata().GetStat(StatType::kPerformanceCounterSets);
-          }
-          if (set_stat) {
+          if (std::optional<XStatVisitor> set_stat =
+                  event.GetEventOrMetadataStat(
+                      StatType::kPerformanceCounterSets)) {
             counter_sets = set_stat->StrOrRefValue();
           }
         }
 
-        data_table->AddRow()
-            ->AddTextCell(hostname)
+        TableRow* row = data_table->AddRow();
+        row->AddTextCell(hostname)
             .AddNumberCell(chip_id)
             .AddTextCell(line.Name())
             .AddNumberCell(line.Id())
-            .AddTextCell(absl::AsciiStrToLower(counter_name))
-            .AddHexCell(value)
-            .AddTextCell(description)
-            .AddTextCell(counter_sets);
+            .AddTextCell(absl::AsciiStrToLower(counter_name));
+        AddCounterValueCell(*counter_value, row);
+        row->AddTextCell(description).AddTextCell(counter_sets);
       });
     });
   }

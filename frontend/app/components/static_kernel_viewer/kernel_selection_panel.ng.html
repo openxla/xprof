@@ -186,7 +186,15 @@
         <div class="prop-row source-block-header">
           <span class="prop-label">Source</span>
           <div class="prop-value-cell source-header-cell">
+            <ng-template #sourcePillContent let-frame>
+              <mat-icon class="source-pill-icon" aria-hidden="true">code</mat-icon>
+              <span class="source-pill-file">{{ frame.shortLocation }}</span>
+              <span *ngIf="frame.directory" class="source-pill-dir">{{
+                frame.directory
+              }}</span>
+            </ng-template>
             <button
+              *ngIf="canOpenSource(); else staticSourcePill"
               class="source-pill interactive-pill"
               type="button"
               (click)="openSource.emit(activeFrame.raw)"
@@ -194,12 +202,21 @@
               matTooltipPosition="above"
               [attr.aria-label]="'Show ' + activeFrame.shortLocation + ' in source'"
             >
-              <mat-icon class="source-pill-icon" aria-hidden="true">code</mat-icon>
-              <span class="source-pill-file">{{ activeFrame.shortLocation }}</span>
-              <span *ngIf="activeFrame.directory" class="source-pill-dir">{{
-                activeFrame.directory
-              }}</span>
+              <ng-container
+                *ngTemplateOutlet="sourcePillContent; context: {$implicit: activeFrame}"
+              ></ng-container>
             </button>
+            <ng-template #staticSourcePill>
+              <span
+                class="source-pill"
+                [matTooltip]="activeFrame.raw"
+                matTooltipPosition="above"
+              >
+                <ng-container
+                  *ngTemplateOutlet="sourcePillContent; context: {$implicit: activeFrame}"
+                ></ng-container>
+              </span>
+            </ng-template>
 
             <button
               *ngIf="c.sourceStack && c.sourceStack.length > 1"
@@ -215,6 +232,7 @@
             </button>
 
             <button
+              *ngIf="canOpenSource()"
               type="button"
               class="stack-frame-open header-open"
               [attr.aria-label]="'Open ' + activeFrame.shortLocation"
@@ -254,6 +272,7 @@
               }}</span>
             </button>
             <button
+              *ngIf="canOpenSource()"
               type="button"
               class="stack-frame-open"
               [attr.aria-label]="'Open ' + frame.shortLocation"

@@ -6,6 +6,7 @@ import {
   Component,
   EventEmitter,
   inject,
+  input,
   Input,
   NgZone,
   OnDestroy,
@@ -1384,6 +1385,8 @@ function tooltipOrMix(
 export class KernelSelectionPanel implements AfterViewInit, OnDestroy {
   /** Active HLO op / kernel name, shown in op-wide counter tooltips. */
   @Input() kernelName: string | undefined = undefined;
+  /** Whether clicking a source location can open the interactive source panel. */
+  readonly canOpenSource = input(true);
   /** Emits true when a selection is active, false when closed or deselected. */
   @Output() readonly openChange = new EventEmitter<boolean>();
   /** Emits an `eventIndex` to select and reveal on the timeline. */

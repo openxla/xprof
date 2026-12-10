@@ -413,6 +413,7 @@
         </button>
       </div>
       <button
+        *ngIf="isSourceSupported"
         mat-stroked-button
         class="bar-action source-action"
         [class.active]="isSourceOpen"
@@ -489,6 +490,7 @@
           <kernel-selection-panel
             drawerOverlay
             [kernelName]="selectedEntry?.kernel"
+            [canOpenSource]="isSourceSupported"
             (openChange)="onSelectionPanelOpenChange($event)"
             (selectEvent)="onSelectTimelineEvent($event)"
             (searchQuery)="onSearchTimelineQuery($event)"

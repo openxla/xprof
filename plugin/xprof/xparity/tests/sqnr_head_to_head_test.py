@@ -242,6 +242,53 @@ class ReducedRunTest(absltest.TestCase):
     self.assertEqual(sqnr.SqnrConfig().gate_math, expected, msg=str(decision))
 
 
+class InputEnergyTest(absltest.TestCase):
+
+  def _derived_auto(self, outcomes: Sequence[h2h.Outcome]) -> h2h.Outcome:
+    (outcome,) = [
+        o
+        for o in outcomes
+        if o.gate_math == _DERIVED and o.policy == h2h.POLICY_AUTO
+    ]
+    return outcome
+
+  def test_matmul_cases_carry_the_contraction_energy(self):
+    x, w = h2h._heavy_tail_operands("rows_1pct_x50", 3)
+    data = h2h._heavy_tail_matmul("rows_1pct_x50", 3)
+    np.testing.assert_array_equal(
+        data.input_energy, sqnr.contraction_energy("mk,kn->mn", x, w)
+    )
+
+  def test_the_energy_passes_a_cancelled_honest_matmul(self):
+    case = next(
+        c
+        for c in h2h.build_corpus(full=False)
+        if c.name == "matmul_heavy_tail_rows_1pct_x50"
+    )
+    without = self._derived_auto(h2h.run_instance(case, 3))
+    with_energy = self._derived_auto(
+        h2h.run_instance(case, 3, input_energy=True)
+    )
+    self.assertFalse(without.passed)
+    self.assertTrue(with_energy.passed, with_energy.checks)
+
+  def test_six_gate_v1_outcomes_do_not_use_the_energy(self):
+    case = next(
+        c
+        for c in h2h.build_corpus(full=False)
+        if c.name == "matmul_heavy_tail_rows_1pct_x50"
+    )
+    without, with_energy = (
+        [
+            o
+            for o in h2h.run_instance(case, 3, input_energy=e)
+            if o.gate_math == _V1
+        ]
+        for e in (False, True)
+    )
+    self.assertEqual(without, with_energy)
+
+
 class BackendTest(absltest.TestCase):
 
   def test_numpy_keeps_the_host_array(self):

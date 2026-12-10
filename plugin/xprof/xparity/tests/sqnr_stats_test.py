@@ -599,6 +599,14 @@ class _NumpyDevice:
   def read(self, x: Any, sl: tuple[slice, ...]) -> np.ndarray:
     return _host_read(x, sl)
 
+  def contraction_energy(self, spec: str, *operands: Any) -> np.ndarray:
+    squares = []
+    for x in operands:
+      x = np.asarray(x)
+      wide = np.complex128 if np.iscomplexobj(x) else np.float64
+      squares.append(np.square(np.abs(x.astype(wide))))
+    return np.einsum(spec, *squares)
+
 
 class _DeviceTile(np.ndarray):
   """A tile that `_ArrayOnlyDevice.tile` made: an array of the backend."""
@@ -673,6 +681,12 @@ class DeviceRunnerTest(absltest.TestCase):
             side_effect=_fake_array_backend,
         )
     )
+
+  def test_fake_contraction_energy_keeps_the_imaginary_part(self):
+    c = np.array([[3.0 + 4.0j, 1.0j], [2.0, 0.0]], np.complex64)
+    got = _NumpyDevice().contraction_energy("mk,kn->mn", c, c)
+    want = np.einsum("mk,kn->mn", np.abs(c) ** 2, np.abs(c) ** 2)
+    np.testing.assert_allclose(got, want, rtol=1e-12)
 
   def test_kernel_dtype_is_none_for_host_arrays_only(self):
     device = _NumpyDevice()

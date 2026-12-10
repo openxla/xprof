@@ -774,3 +774,42 @@ def read(x: Any, sl: tuple[slice, ...]) -> np.ndarray:
     host = np.asarray(x)
     return np.asarray(host[sl] if sl else host)
   return _read_bounded(x[sl] if sl else x)
+
+
+def contraction_energy(spec: str, *operands: Any) -> torch.Tensor:
+  """Returns einsum(spec) of the squared operands, on their device.
+
+  `sqnr.contraction_energy` calls this for PyTorch operands, and NumPy
+  operands of the same leaf go to the device of the tensors. The squares and
+  the sum are float64 on the devices of `FLOAT64_DEVICE_TYPES`, else float32.
+  Complex operands are widened before the modulus, so it does not overflow.
+
+  Args:
+    spec: The einsum subscripts of the output, for example "mk,kn->mn".
+    *operands: The operands, in the order of `spec`.
+  """
+  device = _device_of(*operands)
+  wide = device.type in FLOAT64_DEVICE_TYPES
+  real = torch.float64 if wide else torch.float32
+  cplx = torch.complex128 if wide else torch.complex64
+  with torch.no_grad():
+    squares = []
+    for x in operands:
+      if isinstance(x, torch.Tensor):
+        t = _resolved(x)
+      else:
+        # Converts on the host first, as `tile` does: PyTorch has no dtype for
+        # some host dtypes (for example int4 or float4_e2m1fn). A 0-D operand
+        # keeps its shape with astype(order="C").
+        host = np.asarray(x)
+        if np.iscomplexobj(host):
+          np_dtype = np.complex128 if wide else np.complex64
+        else:
+          np_dtype = np.float64 if wide else np.float32
+        host = host.astype(np_dtype, order="C")
+        t = torch.from_numpy(host)
+      if t.is_complex():
+        squares.append(torch.square(torch.abs(t.to(device=device, dtype=cplx))))
+      else:
+        squares.append(torch.square(t.to(device=device, dtype=real)))
+    return torch.einsum(spec, *squares)

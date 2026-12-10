@@ -1000,6 +1000,41 @@ def precision_from_dtypes(
   )
 
 
+def contraction_energy(spec: str, *operands: Any) -> Any:
+  """Returns the `input_energy` of `audit_leaf` for an einsum output.
+
+  For out = einsum(spec, *operands), the energy is einsum(spec) of the
+  squared operands: for a matmul out[m, n] = sum_k a[m, k] b[k, n], it is
+  sum_k a[m, k]**2 b[k, n]**2. The rounding error of the operands and of the
+  sum scales with it, also where the terms cancel. The cost is one more
+  einsum.
+
+  Host operands give a float64 NumPy array (|x|**2 for complex operands), so
+  the energy of float32 operands does not overflow. JAX or PyTorch operands
+  stay on their devices: the backend module of their type
+  (`sqnr_stats.leaf_backend`) computes the einsum, in float32 for JAX and in
+  float64 for PyTorch on the CPU and CUDA.
+
+  Args:
+    spec: The einsum subscripts of the output, for example "mk,kn->mn".
+    *operands: The operands, in the order of `spec`.
+
+  Returns:
+    An array with the output shape.
+  """
+  if (device := _device_backend(operands)) is not None:
+    return device.contraction_energy(spec, *operands)
+  squares = []
+  for x in operands:
+    a = np.asarray(x)
+    if np.iscomplexobj(a):
+      a = np.abs(a.astype(np.complex128))
+    else:
+      a = a.astype(np.float64)
+    squares.append(a * a)
+  return np.asarray(np.einsum(spec, *squares, optimize=True), np.float64)
+
+
 def _db(num: float, den: float) -> float:
   if den <= 0.0:
     return math.inf
@@ -1316,6 +1351,8 @@ class _LeafContext:
       None for threshold_db. It is threshold_db without the term of
       PrecisionSpec.chained_roundings (`_chain_term_db`), so that L lowers only
       the global floor.
+    input_energy: The `input_energy` of `audit_leaf`, one array per shard with
+      the shard shape, or None.
   """
 
   pairs: Sequence[tuple[Any, Any]]
@@ -1350,6 +1387,7 @@ class _LeafContext:
   cand_max: float = 0.0
   runner: sqnr_stats.DeviceRunner | None = None
   local_floor_db: float | None = None
+  input_energy: Sequence[Any] | None = None
 
   @property
   def check_floor_db(self) -> float:
@@ -1441,6 +1479,32 @@ def _scan_leaf(
   return _LeafScan(n_f, n_el, r_max, c_max, n_nf)
 
 
+def _per_shard_meta(
+    arrs: Sequence[Any],
+    shapes: Sequence[tuple[int, ...]],
+    read: Callable[[Any, tuple[slice, ...]], np.ndarray],
+) -> list[tuple[tuple[int, ...], np.dtype]] | None:
+  """Returns (shape, dtype) per array when `arrs` fit the shards, else None.
+
+  The arrays fit when there is one per shard, each can be read and each has
+  the shape of its shard. Input views and the input energy use this rule.
+
+  Args:
+    arrs: One array per shard.
+    shapes: The shard shapes of the leaf.
+    read: The accessor.
+  """
+  if len(arrs) != len(shapes):
+    return None
+  try:
+    metas = [_shape_dtype(a, read) for a in arrs]
+  except (TypeError, ValueError):
+    return None
+  if any(m[0] != s for m, s in zip(metas, shapes)):
+    return None
+  return metas
+
+
 def _filter_views(
     input_views: Sequence[Sequence[Any]],
     shapes: Sequence[tuple[int, ...]],
@@ -1470,13 +1534,8 @@ def _filter_views(
   out: list[list[Any]] = []
   for view in input_views:
     arrs = list(view)
-    if len(arrs) != len(shapes):
-      continue
-    try:
-      metas = [_shape_dtype(a, read) for a in arrs]
-    except (TypeError, ValueError):
-      continue
-    if any(m[0] != s for m, s in zip(metas, shapes)):
+    metas = _per_shard_meta(arrs, shapes, read)
+    if metas is None:
       continue
     view_dts = {m[1] for m in metas}
     if len(view_dts) != 1:
@@ -1515,6 +1574,7 @@ def _build_context(
     runner: sqnr_stats.DeviceRunner | None = None,
     whole_leaf: bool = True,
     local_floor_db: float | None = None,
+    input_energy: Sequence[Any] | None = None,
 ) -> _LeafContext:
   """Builds the _LeafContext with one tiled pass of prescaled float64 sums.
 
@@ -1534,6 +1594,7 @@ def _build_context(
     whole_leaf: False when `pairs` hold a part of a larger leaf. See
       `_filter_views`.
     local_floor_db: The floor of the local checks. See `_LeafContext`.
+    input_energy: The checked `input_energy` of `audit_leaf`, or None.
 
   Returns:
     The context.
@@ -1637,6 +1698,7 @@ def _build_context(
       cand_max=scan.cand_max,
       runner=runner,
       local_floor_db=local_floor_db,
+      input_energy=input_energy,
   )
 
 
@@ -4155,6 +4217,12 @@ _DC_FLAT_FLOOR_SHARE = 0.25
 # and leaves no room for small honest noise that does not scale with v. A
 # quarter of the budget adds at most 1 dB to the variance of such a leaf.
 _DC_FLAT_MIN_SHARE = 0.25
+# Largest prescaled input energy h. The fit sums w * h * h over the elements of
+# a bin in float64, with weights w up to 1e24 (about 2**80), see
+# `_DC_FIT_REL_FLOOR`. h <= 2**400 keeps h * h <= 2**800 and leaves more than
+# 2**140 for the weights and the bin counts. A larger h is an energy more than
+# 1e120 times the square of the output, which gives no energy term.
+_DC_MAX_INPUT_ENERGY = 2.0**400
 
 # A rounding format: (nmant, minexp, emax, block), see `_dc_formats`.
 _DcFormat = tuple[int, int, int, int]
@@ -4462,6 +4530,55 @@ def _dc_energy(
   return np.sum(ratio, 1, keepdims=True) / n_valid * col
 
 
+def _dc_input_energy(
+    ctx: _LeafContext,
+    s_i: int,
+    sl: tuple[slice, ...],
+    y: np.ndarray,
+    m: np.ndarray,
+) -> np.ndarray:
+  """Returns the energy h of a tile from the `input_energy` of `audit_leaf`.
+
+  h is the energy of the summed input terms of each element, for example
+  sum_k a[i, k]**2 b[k, j]**2 for a matmul, prescaled as y**2. An output that
+  is small by cancellation still has the large energy of its terms, so its
+  rounding error is graded at the scale of its terms. Each component of an
+  element gets the same h. h is 0 where the element is not finite or the
+  energy is not a finite value of at least 0, and where the prescaled energy
+  is above `_DC_MAX_INPUT_ENERGY`.
+
+  Args:
+    ctx: The leaf context. ctx.input_energy is not None.
+    s_i: Shard index.
+    sl: Tile slices.
+    y: Scaled reference tile, shape (rows, L, components).
+    m: Element mask of the tile, shape (rows, L).
+  """
+  assert ctx.input_energy is not None
+  raw = np.asarray(ctx.read(ctx.input_energy[s_i], sl), np.float64)
+  raw = raw.reshape(m.shape)
+  with np.errstate(all="ignore"):
+    # Scale first: a finite energy can overflow when the output is tiny.
+    scaled = np.ldexp(raw, -2 * ctx.shift)
+    ok = m & (scaled <= _DC_MAX_INPUT_ENERGY) & (raw >= 0.0)
+    h = np.where(ok, scaled, 0.0)
+  return np.repeat(h[..., None], y.shape[-1], -1)
+
+
+def _dc_tile_energy(
+    ctx: _LeafContext,
+    cols: Sequence[np.ndarray | None],
+    s_i: int,
+    sl: tuple[slice, ...],
+    y: np.ndarray,
+    m: np.ndarray,
+) -> np.ndarray | None:
+  """Returns h of a tile: `_dc_input_energy` when given, else `_dc_energy`."""
+  if ctx.input_energy is not None:
+    return _dc_input_energy(ctx, s_i, sl, y, m)
+  return _dc_energy(cols, s_i, sl, y, m)
+
+
 def _dc_fit_energy(
     ctx: _LeafContext,
     fmts: Sequence[_DcFormat],
@@ -4488,13 +4605,13 @@ def _dc_fit_energy(
   """
   acc: dict[int, np.ndarray] = {}
   for s_i, sl in ctx.row_tiles:
-    if cols[s_i] is None:
+    if cols[s_i] is None and ctx.input_energy is None:
       continue
     y, c, vu, m, _ = _dc_tile(ctx, s_i, sl, fmts)
     if y.size == 0:
       continue
     v = np.minimum(vu, np.square(y))
-    h = _dc_energy(cols, s_i, sl, y, m)
+    h = _dc_tile_energy(ctx, cols, s_i, sl, y, m)
     if h is None:
       continue
     mk = np.broadcast_to(m[..., None], y.shape).ravel()
@@ -6070,8 +6187,12 @@ def _dc_spatial_device_pass(
   """
   runner = ctx.runner
   min_tiles = max(_DC_DEVICE_MIN_TILES, _DC_SPATIAL_DEVICE_MIN_TILES)
+  # The device kernel takes its energy only from the column means of y**2.
+  # A leaf with input_energy uses the per-tile energy of `_dc_tile_energy`,
+  # so its spatial checks run on the host.
   if (
       runner is None
+      or ctx.input_energy is not None
       or len(ctx.row_tiles) < min_tiles
       or not runner.supports(*sqnr_stats.DC_SPATIAL_OPS)
       or any(runner.kernel_dtype(r, c) != "float32" for r, c in ctx.pairs)
@@ -6235,7 +6356,7 @@ def _dc_spatial(
     y2 = np.square(y)
     # With C = 0 the energy term adds nothing, so the energy is not computed.
     # No check depends on this condition.
-    en = _dc_energy(fit.cols, s_i, sl, y, m) if fit.c > 0.0 else None
+    en = _dc_tile_energy(ctx, fit.cols, s_i, sl, y, m) if fit.c > 0.0 else None
     # A shard without an energy term in a leaf with C > 0 uses a fallback
     # model, which can be too small for its large columns. Its tiles stay out
     # of the column-noise check and the isolated-spike test. The spike bound
@@ -6789,7 +6910,7 @@ def _derived_checks(
   # elements show no noise beyond their rounding. Its error is then graded
   # against the smallest honest rounding variance of the leaf.
   a_plain, b_plain, c_fit = a_fit, b_fit, 0.0
-  if any(col is not None for col in cols):
+  if ctx.input_energy is not None or any(col is not None for col in cols):
     a_fit, b_fit, c_fit = _dc_fit_energy(ctx, fmts, (a_fit, b_fit), cols)
   # The B of `_dc_fit` stays free: the correlation gate and the shards
   # without an energy term use it, and they do not grade single elements.
@@ -7437,6 +7558,26 @@ def _align_shards(
   ]
 
 
+def _shard_boxes(
+    device: Any, ref: Any, cand: Any, shape: tuple[int, ...]
+) -> list[sqnr_stats.Box]:
+  """Returns the shard boxes of a (reference, candidate) entry.
+
+  A whole reference takes the shard layout of the candidate. A reference with
+  one partial shard keeps its own box.
+
+  Args:
+    device: The device backend module.
+    ref: The reference entry.
+    cand: The candidate entry.
+    shape: The global shape of the entry.
+  """
+  boxes = [b for b, _ in device.unique_shards(ref)]
+  if not boxes or boxes == [tuple((0, d) for d in shape)]:
+    boxes = [b for b, _ in device.unique_shards(cand)] or boxes
+  return boxes
+
+
 def _device_layout(
     device: Any,
     pairs: Sequence[tuple[Any, Any]],
@@ -7471,11 +7612,7 @@ def _device_layout(
     shape = _global_shape(ref)
     if shape is None or shape != _global_shape(cand):
       return "shape mismatch"
-    boxes = [b for b, _ in device.unique_shards(ref)]
-    # A whole ref takes the shard layout of cand. A ref with one partial shard
-    # keeps its own box.
-    if not boxes or boxes == [tuple((0, d) for d in shape)]:
-      boxes = [b for b, _ in device.unique_shards(cand)] or boxes
+    boxes = _shard_boxes(device, ref, cand, shape)
     refs = _align_shards(device, ref, boxes, shape)
     cands = _align_shards(device, cand, boxes, shape)
     if refs is None or cands is None:
@@ -7510,6 +7647,78 @@ def _device_layout(
   return out_pairs, out_views, out_oracle
 
 
+def _device_energy(
+    device: Any,
+    pairs: Sequence[tuple[Any, Any]],
+    input_energy: Sequence[Any],
+) -> tuple[list[Any] | None, str]:
+  """Splits the input energy of a leaf into the shards of `_device_layout`.
+
+  Each entry follows the shards of its (reference, candidate) entry, by the
+  rule of the oracle in `_device_layout`.
+
+  Args:
+    device: The device backend module.
+    pairs: The (reference, candidate) entries of `audit_leaf`.
+    input_energy: The input energy per entry.
+
+  Returns:
+    (the input energy per shard, ""), or (None, the reason) when an entry has
+    another shape or another shard layout.
+  """
+  reason = "input_energy does not match the shard layout; it is not used"
+  if len(input_energy) != len(pairs):
+    return None, reason
+  out = []
+  for (ref, cand), x in zip(pairs, input_energy):
+    shape = _global_shape(ref)
+    if shape is None or _global_shape(x) != shape:
+      return None, reason
+    aligned = _align_shards(
+        device, x, _shard_boxes(device, ref, cand, shape), shape
+    )
+    if aligned is None:
+      return None, reason
+    out.extend(aligned)
+  return out, ""
+
+
+def _checked_input_energy(
+    input_energy: Sequence[Any] | None,
+    energy_error: str,
+    shapes: Sequence[tuple[int, ...]],
+    read: Callable[[Any, tuple[slice, ...]], np.ndarray],
+    loc: str,
+) -> tuple[Sequence[Any] | None, str]:
+  """Returns the input energy that `audit_leaf` uses, and a warning.
+
+  Args:
+    input_energy: The input energy per shard, or None.
+    energy_error: Why `_device_energy` dropped the energy, or "".
+    shapes: The shard shapes of the leaf.
+    read: The accessor.
+    loc: Leaf name for messages.
+
+  Returns:
+    (input_energy, "") when it fits the shards or is None. Else (None, the
+    warning for the report).
+  """
+  if energy_error:
+    return None, f"{loc}: {energy_error}"
+  if input_energy is None:
+    return None, ""
+  metas = _per_shard_meta(list(input_energy), shapes, read)
+  if metas is None or any(
+      not _numeric_dtype(dt) or _is_complex(dt) or np.dtype(dt) == np.bool_
+      for _, dt in metas
+  ):
+    return None, (
+        f"{loc}: input_energy needs one real array per shard with the shard"
+        " shape; it is not used"
+    )
+  return input_energy, ""
+
+
 def audit_leaf(
     pairs: Sequence[tuple[Any, Any]],
     *,
@@ -7520,6 +7729,7 @@ def audit_leaf(
     atol: float | None = None,
     path: str = "",
     read: Callable[[Any, tuple[slice, ...]], np.ndarray] = default_read,
+    input_energy: Sequence[Any] | None = None,
 ) -> SqnrLeafReport:
   """Audits one output leaf, given as (reference, candidate) shards.
 
@@ -7556,6 +7766,16 @@ def audit_leaf(
       time. `slices` is () for the whole array. With the default, the arrays
       pick the backend (`sqnr_stats.leaf_backend`): JAX or PyTorch arrays use
       the read of their backend module when that module is available.
+    input_energy: Optional energy of the summed input terms of each output
+      element, one array per shard with the shard shape (or, with JAX arrays, a
+      global array with the layout rule of `oracle_pairs`). For a matmul out[m,
+      n] = sum_k a[m, k] b[k, n], it is sum_k a[m, k]**2 b[k, n]**2, for example
+      `contraction_energy("mk,kn->mn", a, b)`. The derived checks then scale the
+      honest error of each element by this energy in place of the estimate from
+      the reference values, so an output that is small by cancellation is graded
+      at the scale of its terms. It changes only gate_math GATE_MATH_DERIVED in
+      strict mode. An entry that does not fit the shards is not used, and the
+      report gets a warning.
 
   Returns:
     The report.
@@ -7563,6 +7783,7 @@ def audit_leaf(
   config = config or SqnrConfig()
   runner = None
   layout_error = ""
+  energy_error = ""
   whole_leaf = True
   if read is default_read:
     device = _device_backend(
@@ -7570,6 +7791,7 @@ def audit_leaf(
             itertools.chain.from_iterable(pairs),
             itertools.chain.from_iterable(input_views),
             oracle_pairs or (),
+            input_energy or (),
         )
     )
     if device is not None:
@@ -7578,6 +7800,10 @@ def audit_leaf(
       if isinstance(layout, str):
         layout_error = layout
       else:
+        if input_energy is not None:
+          input_energy, energy_error = _device_energy(
+              device, pairs, input_energy
+          )
         # The shards of this process can be a part of the leaf: a raw local
         # shard or a boxed `sqnr_stats.TileSource` has a smaller shape.
         whole_leaf = [_global_shape(r) for r, _ in layout[0]] == [
@@ -7616,6 +7842,11 @@ def audit_leaf(
     return rep
   if sum(math.prod(s) for s in shapes) == 0:
     return audit.rule_report(STATUS_NO_FINITE_ELEMENTS, True)
+  input_energy, msg = _checked_input_energy(
+      input_energy, energy_error, shapes, read, audit.loc
+  )
+  if msg:
+    audit = dataclasses.replace(audit, warnings=audit.warnings + (msg,))
   scan = _scan_leaf(pairs, read, d_tiles, runner)
   if scan is None:
     return audit.rule_report(
@@ -7651,6 +7882,7 @@ def audit_leaf(
       runner=runner,
       whole_leaf=whole_leaf,
       local_floor_db=audit.local_floor_db,
+      input_energy=input_energy,
   )
   if ctx.max_abs_err == 0.0:
     exact_metrics: dict[str, float] = {}

@@ -309,6 +309,18 @@ class DeviceBackend(Protocol):
     """Returns x[sl] as a host NumPy array, like `sqnr.default_read`."""
     ...
 
+  def contraction_energy(self, spec: str, *operands: Any) -> Any:
+    """Returns einsum(spec) of the squared operands, on their device.
+
+    `sqnr.contraction_energy` calls this when the operands are arrays of this
+    backend. NumPy operands may come with them.
+
+    Args:
+      spec: The einsum subscripts of the output, for example "mk,kn->mn".
+      *operands: The operands, in the order of `spec`.
+    """
+    ...
+
 
 class NumpyOps:
   """`ArrayOps` for NumPy arrays."""

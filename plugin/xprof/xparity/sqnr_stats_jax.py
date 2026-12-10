@@ -492,3 +492,58 @@ def read(x: Any, sl: tuple[slice, ...]) -> np.ndarray:
     starts = tuple(np.int32(s.start) for s in full)
     sizes = tuple(s.stop - s.start for s in full)
     return np.asarray(jax.device_get(_slice(x, starts, sizes)))
+
+
+def _host_wide(x: Any) -> np.ndarray:
+  """Returns x on the host as float32, or complex64 for complex x.
+
+  astype(order="C") gives a C-contiguous copy and keeps the shape of a 0-D
+  operand, which np.ascontiguousarray does not.
+
+  Args:
+    x: A host array or a JAX array on one device.
+  """
+  host = np.asarray(jax.device_get(x) if isinstance(x, jax.Array) else x)
+  wide_dtype = np.complex64 if np.iscomplexobj(host) else np.float32
+  return host.astype(wide_dtype, order="C")
+
+
+def contraction_energy(spec: str, *operands: Any) -> jax.Array:
+  """Returns einsum(spec) of the squared operands, on their devices.
+
+  `sqnr.contraction_energy` calls this for JAX operands. The squares and the
+  sum are float32, which TPUs have: a square above the float32 range gives
+  inf, and `sqnr.audit_leaf` gives that element no energy term.
+
+  Args:
+    spec: The einsum subscripts of the output, for example "mk,kn->mn".
+    *operands: The operands, in the order of `spec`.
+  """
+  squares = []
+  for x in operands:
+    is_jax = isinstance(x, jax.Array)
+    if is_jax and x.committed and np.dtype(x.dtype).name in _HOST_ONLY_DTYPES:
+      # XLA cannot convert these dtypes on the device. Converts each local
+      # shard on the host and puts it back on its device, so a multi-host
+      # array works and the full array is never gathered. The explicit dtype
+      # is needed when this process holds no shard of the array. These dtypes
+      # are real, so `_host_wide` gives float32.
+      x = jax.make_array_from_single_device_arrays(
+          x.shape,
+          x.sharding,
+          [
+              jax.device_put(_host_wide(s.data), s.device)
+              for s in x.addressable_shards
+          ],
+          dtype=jnp.float32,
+      )
+    elif not is_jax or np.dtype(x.dtype).name in _HOST_ONLY_DTYPES:
+      # A host operand, or an uncommitted (single-device) array of a host-only
+      # dtype: converts on the host, as `tile` does. The result stays
+      # uncommitted, so it can still combine with arrays on other devices.
+      x = jnp.asarray(_host_wide(x))
+    if jnp.iscomplexobj(x):
+      squares.append(jnp.square(jnp.abs(x.astype(jnp.complex64))))
+    else:
+      squares.append(jnp.square(x.astype(jnp.float32)))
+  return jnp.einsum(spec, *squares, preferred_element_type=jnp.float32)

@@ -4,6 +4,7 @@ import dataclasses
 import fractions
 import functools
 import gc
+import json
 import math
 import tracemalloc
 from unittest import mock
@@ -2157,6 +2158,173 @@ class AlphaTest(absltest.TestCase):
         ref, ref.astype(_BF16), _BF16_OUT, gate_math=sqnr.GATE_MATH_SIX_GATE_V1
     )
     self.assertIsNone(report.max_block_noise_ratio_db)
+
+
+_BF16_MATMUL = sqnr.PrecisionSpec(
+    operand_dtypes=("bfloat16", "bfloat16"),
+    output_dtype="float32",
+    reduction_length=256,
+)
+
+
+def _loud_row_matmul(
+    seed: int,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+  """Returns x, w, ref and cand of a bf16 matmul with 5 rows of x scaled by 50.
+
+  The outputs of a loud row that are small by cancellation have an honest
+  error far above the error that their own value predicts. The matmul
+  rounds both operands to bfloat16 and accumulates in float32.
+
+  Args:
+    seed: Seed of the operands.
+  """
+  rng = np.random.default_rng((seed, 60))
+  x = rng.standard_normal((512, 256))
+  w = rng.standard_normal((256, 512))
+  x[rng.choice(512, 5, replace=False)] *= 50.0
+  x, w = x.astype(np.float32), w.astype(np.float32)
+  ref = (x.astype(np.float64) @ w.astype(np.float64)).astype(np.float32)
+  cand = x.astype(_BF16).astype(np.float32) @ w.astype(_BF16).astype(np.float32)
+  return x, w, ref, cand
+
+
+class InputEnergyTest(parameterized.TestCase):
+
+  def _audit(self, ref, cand, energy=None, **cfg):
+    return sqnr.audit_leaf(
+        [(ref, cand)],
+        config=sqnr.SqnrConfig(**cfg),
+        precision=_BF16_MATMUL,
+        path="out",
+        input_energy=energy,
+    )
+
+  def test_contraction_energy_is_the_sum_of_squared_terms(self):
+    rng = np.random.default_rng(0)
+    a = rng.standard_normal((3, 5)).astype(np.float32)
+    b = rng.standard_normal((5, 4)).astype(_BF16)
+    want = np.zeros((3, 4))
+    for i, j, k in np.ndindex(3, 4, 5):
+      want[i, j] += (float(a[i, k]) * float(b[k, j])) ** 2
+    got = sqnr.contraction_energy("mk,kn->mn", a, b)
+    self.assertEqual(got.dtype, np.float64)
+    np.testing.assert_allclose(got, want, rtol=1e-12)
+
+  def test_contraction_energy_of_complex_operands_uses_the_modulus(self):
+    a = np.array([[1.0 + 2.0j, 3.0j]])
+    b = np.array([[2.0], [1.0 - 1.0j]])
+    np.testing.assert_allclose(
+        sqnr.contraction_energy("mk,kn->mn", a, b), [[5.0 * 4.0 + 9.0 * 2.0]]
+    )
+
+  @parameterized.parameters(3, 14)
+  def test_cancelled_outputs_of_loud_rows_pass_with_the_energy(self, seed):
+    x, w, ref, cand = _loud_row_matmul(seed)
+    without = self._audit(ref, cand)
+    # Seeds where the estimate from the reference values is too small for
+    # the cancelled outputs of a loud row.
+    self.assertFalse(without.passed)
+    self.assertEqual(_checks(without), {"max_error_ulp"})
+    energy = sqnr.contraction_energy("mk,kn->mn", x, w)
+    with_energy = self._audit(ref, cand, energy=[energy])
+    self.assertTrue(with_energy.passed, with_energy.failed_reasons)
+    self.assertEqual(with_energy.warnings, ())
+
+  @parameterized.parameters(0, 1, 2)
+  def test_a_spike_row_fails_with_the_energy(self, seed):
+    x, w, ref, cand = _loud_row_matmul(seed)
+    err = cand.astype(np.float64) - ref
+    rms = math.sqrt(float(np.mean(np.square(err))))
+    bad = cand.astype(np.float64)
+    rng = np.random.default_rng((seed, 61))
+    row = int(rng.integers(0, ref.shape[0]))
+    cols = rng.choice(ref.shape[1], 8, replace=False)
+    bad[row, cols] += 20.0 * rms * np.where(err[row, cols] < 0, -1.0, 1.0)
+    energy = sqnr.contraction_energy("mk,kn->mn", x, w)
+    report = self._audit(ref, bad.astype(np.float32), energy=[energy])
+    self.assertFalse(report.passed)
+
+  def test_no_energy_is_the_default(self):
+    _, _, ref, cand = _loud_row_matmul(0)
+    self.assertEqual(
+        self._audit(ref, cand, energy=None).to_dict(),
+        sqnr.audit_leaf(
+            [(ref, cand)],
+            config=sqnr.SqnrConfig(),
+            precision=_BF16_MATMUL,
+            path="out",
+        ).to_dict(),
+    )
+
+  def test_six_gate_v1_does_not_use_the_energy(self):
+    x, w, ref, cand = _loud_row_matmul(3)
+    energy = sqnr.contraction_energy("mk,kn->mn", x, w)
+    cfg = dict(gate_math=sqnr.GATE_MATH_SIX_GATE_V1)
+    self.assertEqual(
+        self._audit(ref, cand, energy=[energy], **cfg).to_dict(),
+        self._audit(ref, cand, **cfg).to_dict(),
+    )
+
+  @parameterized.named_parameters(
+      ("shape", lambda e: [e[:, :-1]]),
+      ("shard_count", lambda e: [e, e]),
+      ("complex", lambda e: [e.astype(np.complex64)]),
+      ("bool", lambda e: [e > 0.0]),
+      ("ragged", lambda e: [[[1.0, 2.0], [3.0]]]),
+  )
+  def test_an_energy_that_does_not_fit_is_not_used(self, bad):
+    x, w, ref, cand = _loud_row_matmul(3)
+    energy = sqnr.contraction_energy("mk,kn->mn", x, w)
+    report = self._audit(ref, cand, energy=bad(energy))
+    without = self._audit(ref, cand)
+    self.assertEqual(report.passed, without.passed)
+    self.assertEqual(report.failed_reasons, without.failed_reasons)
+    self.assertLen(report.warnings, 1)
+    self.assertIn("input_energy", report.warnings[0])
+    self.assertIn("not used", report.warnings[0])
+
+  def test_non_finite_and_negative_energy_values_give_no_energy_term(self):
+    x, w, ref, cand = _loud_row_matmul(0)
+    energy = sqnr.contraction_energy("mk,kn->mn", x, w)
+    bad, zero = energy.copy(), energy.copy()
+    bad[0, :8] = np.nan
+    bad[1, :8] = -energy[1, :8]
+    bad[2, :8] = np.inf
+    zero[:3, :8] = 0.0
+    report = self._audit(ref, cand, energy=[bad])
+    want = self._audit(ref, cand, energy=[zero])
+    self.assertTrue(report.passed, report.failed_reasons)
+    self.assertEqual(report.warnings, ())
+    self.assertEqual(
+        json.dumps(report.to_dict(), sort_keys=True),
+        json.dumps(want.to_dict(), sort_keys=True),
+    )
+
+  @parameterized.named_parameters(
+      # ldexp of a finite energy overflows to inf.
+      ("ldexp_overflow", 1e300),
+      # The prescaled energy is finite, but its square in the fit is not.
+      ("square_overflow", 1e200 * 2.0**-800),
+      # Just above the cap: the weighted square of the fit would overflow.
+      ("above_cap", 2.0**450 * 2.0**-800),
+  )
+  def test_a_finite_energy_that_overflows_gives_no_energy_term(self, value):
+    # Outputs near 2**-400 scale the energy by about 2**800.
+    x, w, ref, cand = _loud_row_matmul(0)
+    scale = 2.0**-400
+    energy = sqnr.contraction_energy("mk,kn->mn", x, w) * scale**2
+    huge, inf = energy.copy(), energy.copy()
+    huge[0, :8] = value
+    inf[0, :8] = np.inf
+    tiny = [(ref.astype(np.float64) * scale, cand.astype(np.float64) * scale)]
+    got = sqnr.audit_leaf(tiny, input_energy=[huge])
+    want = sqnr.audit_leaf(tiny, input_energy=[inf])
+    self.assertTrue(got.passed, got.failed_reasons)
+    self.assertEqual(
+        json.dumps(got.to_dict(), sort_keys=True),
+        json.dumps(want.to_dict(), sort_keys=True),
+    )
 
 
 if __name__ == "__main__":

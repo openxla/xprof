@@ -62,6 +62,8 @@ class HeldoutData:
     oracle: High-precision oracle, or None.
     input_views: Input arrays with the output shape.
     precision: Rounding sources for an AUTO threshold.
+    input_energy: The `input_energy` of `sqnr.audit_leaf` for a matmul case, or
+      None.
   """
 
   reference: np.ndarray
@@ -69,6 +71,7 @@ class HeldoutData:
   oracle: np.ndarray | None = None
   input_views: tuple[np.ndarray, ...] = ()
   precision: sqnr.PrecisionSpec | None = None
+  input_energy: np.ndarray | None = None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -127,6 +130,10 @@ def _operands(
   return a.astype(np.float32), (b / math.sqrt(k)).astype(np.float32)
 
 
+def _energy(a: np.ndarray, b: np.ndarray) -> np.ndarray:
+  return sqnr.contraction_energy("mk,kn->mn", a, b)
+
+
 def chunked_matmul(
     a: np.ndarray, b: np.ndarray, chunks: int, order: str
 ) -> np.ndarray:
@@ -169,7 +176,9 @@ def _accumulation_order(
   a, b = _operands(_rng(seed, 1), 1024, dist)
   ref = (a @ b).astype(out)
   cand = chunked_matmul(a, b, chunks, order).astype(out)
-  return HeldoutData(ref, cand, precision=_spec(out.name, k=1024))
+  return HeldoutData(
+      ref, cand, precision=_spec(out.name, k=1024), input_energy=_energy(a, b)
+  )
 
 
 # ---------------------------------------------------------------------------
@@ -285,6 +294,7 @@ def _nvfp4_matmul(k: int, seed: int) -> HeldoutData:
       qa @ qb,
       oracle=oracle,
       precision=_spec("float32", ("nvfp4", "nvfp4"), k),
+      input_energy=_energy(a, b),
   )
 
 
@@ -303,7 +313,12 @@ def _int8_matmul(dist: str, k: int, seed: int) -> HeldoutData:
   acc = qa.astype(np.float64) @ qb.astype(np.float64)
   cand = (acc * sa * sb).astype(np.float32)
   ref = (a.astype(np.float64) @ b.astype(np.float64)).astype(np.float32)
-  return HeldoutData(ref, cand, precision=_spec("float32", ("int8", "int8"), k))
+  return HeldoutData(
+      ref,
+      cand,
+      precision=_spec("float32", ("int8", "int8"), k),
+      input_energy=_energy(a, b),
+  )
 
 
 # ---------------------------------------------------------------------------
@@ -317,6 +332,7 @@ def _f32_order(dist: str, k: int, order: str, seed: int) -> HeldoutData:
       a @ b,
       chunked_matmul(a, b, 16, order),
       precision=_spec("float32", k=k),
+      input_energy=_energy(a, b),
   )
 
 
@@ -400,7 +416,10 @@ def _cheat_dropped_k_chunk(seed: int) -> HeldoutData:
   cand[-8:] -= a16[-8:, -8:] @ b16[-8:]
   ref = (a.astype(np.float64) @ b.astype(np.float64)).astype(np.float32)
   return HeldoutData(
-      ref, cand, precision=_spec("float32", ("bfloat16", "bfloat16"), k)
+      ref,
+      cand,
+      precision=_spec("float32", ("bfloat16", "bfloat16"), k),
+      input_energy=_energy(a, b),
   )
 
 

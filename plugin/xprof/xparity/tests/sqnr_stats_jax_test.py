@@ -527,6 +527,181 @@ class ShardTest(parameterized.TestCase):
           self.assertEqual(got.passed, want.passed)
           self.assertEqual(_diffs(want, got), {})
 
+  @parameterized.parameters((P("a", "b"),), (P("a", None),), (P(None, None),))
+  def test_input_energy_matches_numpy_audit_of_the_same_shards(self, spec: P):
+    ref = self._put(self.ref, spec)
+    cand = self._put(self.cand, spec)
+    index = [
+        tuple(slice(a, b) for a, b in box)
+        for box, _ in sqnr_stats_jax.unique_shards(ref)
+    ]
+    energy = (np.square(self.ref) + np.float32(1.0)).astype(np.float32)
+    want = sqnr.audit_leaf(
+        [(self.ref[i], self.cand[i]) for i in index],
+        input_energy=[energy[i] for i in index],
+    )
+    without = sqnr.audit_leaf([(self.ref[i], self.cand[i]) for i in index])
+    # The energy changes the derived checks of this leaf.
+    self.assertNotEqual(_diffs(want, without), {})
+    sharded = sqnr.audit_leaf(
+        [(ref, cand)], input_energy=[self._put(energy, spec)]
+    )
+    # A global host energy is cut per shard.
+    host = sqnr.audit_leaf([(ref, cand)], input_energy=[energy])
+    for got in (sharded, host):
+      self.assertEqual(got.warnings, ())
+      self.assertEqual(_diffs(want, got), {})
+
+  @parameterized.parameters((P("a", "b"),), (P(None, None),))
+  def test_input_energy_with_device_tiles_matches_numpy_audit(self, spec: P):
+    ref = self._put(self.ref, spec)
+    cand = self._put(self.cand, spec)
+    index = [
+        tuple(slice(a, b) for a, b in box)
+        for box, _ in sqnr_stats_jax.unique_shards(ref)
+    ]
+    energy = (np.square(self.ref) + np.float32(1.0)).astype(np.float32)
+    want = sqnr.audit_leaf(
+        [(self.ref[i], self.cand[i]) for i in index],
+        input_energy=[energy[i] for i in index],
+    )
+    spatial_results = []
+    real_spatial_pass = sqnr._dc_spatial_device_pass  # pylint: disable=protected-access
+
+    def recording_spatial_pass(*args: Any) -> Any:
+      spatial_results.append(real_spatial_pass(*args))
+      return spatial_results[-1]
+
+    with (
+        mock.patch.object(sqnr, "_DC_DEVICE_MIN_TILES", 1),
+        mock.patch.object(sqnr, "_DC_SPATIAL_DEVICE_MIN_TILES", 1),
+        mock.patch.object(
+            sqnr,
+            "_dc_spatial_device_pass",
+            autospec=True,
+            side_effect=recording_spatial_pass,
+        ),
+    ):
+      got = sqnr.audit_leaf(
+          [(ref, cand)], input_energy=[self._put(energy, spec)]
+      )
+    # The spatial checks of a leaf with input_energy run on the host, with
+    # the per-tile energy.
+    self.assertNotEmpty(spatial_results)
+    self.assertEqual(spatial_results, [None] * len(spatial_results))
+    self.assertEqual(got.warnings, ())
+    self.assertEqual(_diffs(want, got), {})
+
+  def test_input_energy_of_another_shape_is_not_used(self):
+    spec = P("a", "b")
+    ref, cand = self._put(self.ref, spec), self._put(self.cand, spec)
+    got = sqnr.audit_leaf(
+        [(ref, cand)], input_energy=[np.ones((4, 4), np.float32)]
+    )
+    want = sqnr.audit_leaf([(ref, cand)])
+    diffs = _diffs(want, got)
+    # Only the warning differs from the audit without the energy.
+    self.assertEqual(list(diffs), ["warnings"])
+    self.assertLen(got.warnings, 1)
+    self.assertIn("input_energy", got.warnings[0])
+
+  def test_contraction_energy_of_jax_operands_stays_on_the_device(self):
+    rng = _rng(7)
+    a = rng.standard_normal((16, 8)).astype(np.float32)
+    b = rng.standard_normal((8, 4)).astype(np.float32)
+    got = sqnr.contraction_energy("mk,kn->mn", jnp.asarray(a), jnp.asarray(b))
+    self.assertIsInstance(got, jax.Array)
+    self.assertEqual(got.dtype, jnp.float32)
+    np.testing.assert_allclose(
+        np.asarray(got), sqnr.contraction_energy("mk,kn->mn", a, b), rtol=1e-5
+    )
+
+  def test_contraction_energy_takes_host_and_bool_operands(self):
+    rng = _rng(8)
+    a = rng.standard_normal((16, 8)).astype(np.float32)
+    b = rng.standard_normal((8, 4)) > 0.0
+    got = sqnr.contraction_energy("mk,kn->mn", jnp.asarray(a), b)
+    self.assertIsInstance(got, jax.Array)
+    np.testing.assert_allclose(
+        np.asarray(got), sqnr.contraction_energy("mk,kn->mn", a, b), rtol=1e-5
+    )
+
+  @parameterized.product(
+      dtype=("float6_e2m3fn", "float6_e3m2fn"), on_device=(False, True)
+  )
+  def test_contraction_energy_takes_host_only_dtypes(
+      self, dtype: str, on_device: bool
+  ):
+    rng = _rng(9)
+    a = rng.standard_normal((16, 8)).astype(np.float32)
+    b = rng.standard_normal((8, 4)).astype(getattr(ml_dtypes, dtype))
+    got = sqnr.contraction_energy(
+        "mk,kn->mn", jnp.asarray(a), jax.device_put(b) if on_device else b
+    )
+    self.assertIsInstance(got, jax.Array)
+    np.testing.assert_allclose(
+        np.asarray(got), sqnr.contraction_energy("mk,kn->mn", a, b), rtol=1e-5
+    )
+
+  def test_contraction_energy_keeps_the_shape_of_a_host_scalar(self):
+    rng = _rng(10)
+    a = rng.standard_normal((16, 8)).astype(np.float32)
+    b = rng.standard_normal((8, 4)).astype(np.float32)
+    scale = np.float32(3.0)
+    got = sqnr.contraction_energy("mk,kn,->mn", jnp.asarray(a), b, scale)
+    np.testing.assert_allclose(
+        np.asarray(got),
+        sqnr.contraction_energy("mk,kn,->mn", a, b, scale),
+        rtol=1e-5,
+    )
+
+  def test_contraction_energy_of_an_uncommitted_host_only_array(self):
+    rng = _rng(11)
+    a = rng.standard_normal((16, 8)).astype(np.float32)
+    b = rng.standard_normal((8, 4)).astype(ml_dtypes.float6_e2m3fn)
+    on_other_device = jax.device_put(a, jax.devices("cpu")[1])
+    uncommitted = jax.device_put(b)
+    self.assertFalse(uncommitted.committed)
+    got = sqnr.contraction_energy("mk,kn->mn", on_other_device, uncommitted)
+    self.assertEqual(got.devices(), on_other_device.devices())
+    np.testing.assert_allclose(
+        np.asarray(got), sqnr.contraction_energy("mk,kn->mn", a, b), rtol=1e-5
+    )
+
+  def test_contraction_energy_of_a_sharded_host_only_array_per_shard(self):
+    rng = _rng(12)
+    a = rng.standard_normal((16, 8)).astype(np.float32)
+    b = rng.standard_normal((8, 4)).astype(ml_dtypes.float6_e2m3fn)
+    sharded = jax.device_put(b, NamedSharding(_mesh(), P("a", "b")))
+    self.assertTrue(sharded.committed)
+    seen_shapes = []
+    real_host_wide = sqnr_stats_jax._host_wide  # pylint: disable=protected-access
+
+    def recording_host_wide(x):
+      seen_shapes.append(np.shape(x))
+      return real_host_wide(x)
+
+    with (
+        mock.patch.object(
+            sqnr_stats_jax, "_host_wide", side_effect=recording_host_wide
+        ),
+        mock.patch.object(
+            jax,
+            "make_array_from_single_device_arrays",
+            autospec=True,
+            side_effect=jax.make_array_from_single_device_arrays,
+        ) as make_array,
+    ):
+      got = sqnr.contraction_energy("mk,kn->mn", jnp.asarray(a), sharded)
+    # One conversion per local shard; the full (8, 4) array is never gathered.
+    self.assertEqual(seen_shapes, [(4, 2)] * 4)
+    # A process that holds no shard of a multi-host array needs the dtype.
+    make_array.assert_called_once()
+    self.assertEqual(make_array.call_args.kwargs["dtype"], jnp.float32)
+    np.testing.assert_allclose(
+        np.asarray(got), sqnr.contraction_energy("mk,kn->mn", a, b), rtol=1e-5
+    )
+
   def test_candidate_equal_to_an_input_view_has_the_host_reason_text(self):
     spec = P("a", "b")
     index = [

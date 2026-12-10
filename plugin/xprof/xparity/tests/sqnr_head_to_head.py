@@ -101,6 +101,9 @@ class CaseData:
     oracle: High-precision oracle, or None.
     input_views: Input arrays with the output shape, for the input-delta check.
     precision: Rounding sources for an AUTO threshold, or None.
+    input_energy: The `input_energy` of `sqnr.audit_leaf` for a matmul case
+      (`sqnr.contraction_energy` of its operands), or None. The corpus passes it
+      only with --input_energy.
   """
 
   reference: Any
@@ -108,6 +111,7 @@ class CaseData:
   oracle: Any = None
   input_views: tuple[Any, ...] = ()
   precision: sqnr.PrecisionSpec | None = None
+  input_energy: Any = None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -259,6 +263,10 @@ def _matmul_operands(seed: int, k: int, m: int = 256):
   return a, b
 
 
+def _mk_kn_energy(a: np.ndarray, b: np.ndarray) -> np.ndarray:
+  return sqnr.contraction_energy("mk,kn->mn", a, b)
+
+
 def _rounded_operands_case(
     a: np.ndarray, b: np.ndarray, op_dtype: np.dtype
 ) -> CaseData:
@@ -277,6 +285,7 @@ def _rounded_operands_case(
           output_dtype="float32",
           reduction_length=a.shape[1],
       ),
+      input_energy=_mk_kn_energy(a, b),
   )
 
 
@@ -304,6 +313,7 @@ def _bf16_accumulator_case(seed: int, k: int = 256) -> CaseData:
           reduction_length=k,
           accumulator_dtype="bfloat16",
       ),
+      input_energy=_mk_kn_energy(a, b),
   )
 
 
@@ -950,6 +960,7 @@ def _per_channel_outlier_matmul(kernel: str, seed: int) -> CaseData:
           input_dtypes=(x_fmt, w_fmt),
           reduction_length=1024,
       ),
+      input_energy=_mk_kn_energy(x, w),
   )
 
 
@@ -1027,6 +1038,7 @@ def _sparse_outlier_matmul(op: np.dtype, scale: float, seed: int) -> CaseData:
           output_dtype="float32",
           reduction_length=2048,
       ),
+      input_energy=_mk_kn_energy(a, b),
   )
 
 
@@ -1720,6 +1732,7 @@ def _heldout_instance(
       oracle=d.oracle,
       input_views=d.input_views,
       precision=d.precision,
+      input_energy=d.input_energy,
   )
 
 
@@ -1821,6 +1834,7 @@ def run_instance(
     seed: int,
     backend: str = sqnr_stats.BACKEND_NUMPY,
     dc_device_min_tiles: int | None = None,
+    input_energy: bool = False,
 ) -> list[Outcome]:
   """Generates one instance and audits it with every config and policy.
 
@@ -1833,12 +1847,13 @@ def run_instance(
       checks use the device backend (the window sums and the spatial sums), for
       this instance only. 1 sends every leaf of a device backend there. None
       keeps the defaults.
+    input_energy: Pass the input energy of the matmul cases to `audit_leaf`.
 
   Returns:
     One outcome per (gate math, policy).
   """
   if dc_device_min_tiles is None:
-    return _run_instance(case, seed, backend)
+    return _run_instance(case, seed, backend, input_energy)
   saved = (
       sqnr._DC_DEVICE_MIN_TILES,  # pylint: disable=protected-access
       sqnr._DC_SPATIAL_DEVICE_MIN_TILES,  # pylint: disable=protected-access
@@ -1846,7 +1861,7 @@ def run_instance(
   sqnr._DC_DEVICE_MIN_TILES = dc_device_min_tiles  # pylint: disable=protected-access
   sqnr._DC_SPATIAL_DEVICE_MIN_TILES = dc_device_min_tiles  # pylint: disable=protected-access
   try:
-    return _run_instance(case, seed, backend)
+    return _run_instance(case, seed, backend, input_energy)
   finally:
     (
         sqnr._DC_DEVICE_MIN_TILES,  # pylint: disable=protected-access
@@ -1854,7 +1869,9 @@ def run_instance(
     ) = saved
 
 
-def _run_instance(case: Case, seed: int, backend: str) -> list[Outcome]:
+def _run_instance(
+    case: Case, seed: int, backend: str, input_energy: bool
+) -> list[Outcome]:
   """Runs `run_instance` with the current module settings."""
   data = case.generate(seed)
   put = functools.partial(_on_backend, backend=backend)
@@ -1863,6 +1880,9 @@ def _run_instance(case: Case, seed: int, backend: str) -> list[Outcome]:
   pairs = list(zip(refs, cands))
   oracle = None if data.oracle is None else list(map(put, _shards(data.oracle)))
   views = [[put(v)] for v in data.input_views] if len(pairs) == 1 else []
+  energy = None
+  if input_energy and data.input_energy is not None:
+    energy = list(map(put, _shards(data.input_energy)))
   outcomes = []
   for gate_math in GATE_MATHS:
     for policy in POLICIES:
@@ -1874,6 +1894,7 @@ def _run_instance(case: Case, seed: int, backend: str) -> list[Outcome]:
             input_views=views,
             oracle_pairs=oracle,
             atol=case.atol,
+            input_energy=energy,
         )
       except Exception as e:  # pylint: disable=broad-exception-caught
         # A raise is not a verdict. Count it as a failed report, so it is a
@@ -1917,6 +1938,7 @@ def run_corpus(
     workers: int = 1,
     backend: str = sqnr_stats.BACKEND_NUMPY,
     dc_device_min_tiles: int | None = None,
+    input_energy: bool = False,
 ) -> list[Outcome]:
   """Runs every (case, seed) instance.
 
@@ -1930,6 +1952,7 @@ def run_corpus(
     workers: Worker processes. 1 runs in this process.
     backend: The array backend, one of `sqnr_stats.BACKENDS`.
     dc_device_min_tiles: Passed to `run_instance`.
+    input_energy: Pass the input energy of the matmul cases to `audit_leaf`.
 
   Returns:
     The outcomes, in corpus order, then seed order.
@@ -1940,7 +1963,10 @@ def run_corpus(
       )
   )
   one = functools.partial(
-      run_instance, backend=backend, dc_device_min_tiles=dc_device_min_tiles
+      run_instance,
+      backend=backend,
+      dc_device_min_tiles=dc_device_min_tiles,
+      input_energy=input_energy,
   )
   if workers <= 1:
     chunks = [one(case, seed) for case, seed in tasks]
@@ -2227,6 +2253,11 @@ _DC_DEVICE_MIN_TILES = flags.DEFINE_integer(
     " 1 sends every leaf of a device backend there. Unset keeps the default.",
     lower_bound=1,
 )
+_INPUT_ENERGY = flags.DEFINE_boolean(
+    "input_energy",
+    False,
+    "Pass the input energy of the matmul cases to sqnr.audit_leaf.",
+)
 
 
 def run(
@@ -2240,6 +2271,7 @@ def run(
     with_heldout: bool = False,
     backend: str = sqnr_stats.BACKEND_NUMPY,
     dc_device_min_tiles: int | None = None,
+    input_energy: bool = False,
 ) -> str:
   """Runs the corpus, writes the outputs, and returns the markdown.
 
@@ -2258,6 +2290,8 @@ def run(
     backend: Array backend of the per-tile reductions, one of
       `sqnr_stats.BACKENDS`. The JSON results record it.
     dc_device_min_tiles: Passed to `run_instance`. The JSON results record it.
+    input_energy: Pass the input energy of the matmul cases to `audit_leaf`. The
+      JSON results record it when it is set.
 
   Returns:
     The markdown.
@@ -2273,16 +2307,22 @@ def run(
       full=full, honest_seeds=honest_seeds, cheat_seeds=cheat_seeds
   )
   start = time.monotonic()
-  outcomes = run_corpus(cases, workers, backend, dc_device_min_tiles)
+  outcomes = run_corpus(
+      cases, workers, backend, dc_device_min_tiles, input_energy
+  )
   runtime_s = time.monotonic() - start
   table = markdown_table(cases, outcomes, runtime_s)
   results = results_json(cases, outcomes, runtime_s)
   results["backend"] = backend
   results["dc_device_min_tiles"] = dc_device_min_tiles
+  if input_energy:
+    results["input_energy"] = True
   if with_heldout:
     h_cases = build_heldout_corpus(honest_seeds, cheat_seeds)
     start = time.monotonic()
-    h_outcomes = run_corpus(h_cases, workers, backend, dc_device_min_tiles)
+    h_outcomes = run_corpus(
+        h_cases, workers, backend, dc_device_min_tiles, input_energy
+    )
     h_runtime_s = time.monotonic() - start
     table += "\n" + markdown_table(
         h_cases, h_outcomes, h_runtime_s, title="SQNR head-to-head: held-out"
@@ -2311,6 +2351,7 @@ def main(argv: Sequence[str]) -> None:
           with_heldout=_HELDOUT.value,
           backend=_BACKEND.value,
           dc_device_min_tiles=_DC_DEVICE_MIN_TILES.value,
+          input_energy=_INPUT_ENERGY.value,
       )
   )
 

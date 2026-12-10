@@ -38,6 +38,24 @@ case). Other names raise `ValueError`. This includes short forms such as
 `"bf16"` and NumPy aliases such as `"i8"` (int64 in NumPy). Use
 `precision_from_dtypes` to build a spec from dtype objects.
 
+## Input energy
+
+The derived checks model the honest error variance of each element. Without
+other data, the energy term of that model comes from the reference values
+only (`_dc_energy`). For a sum such as a matmul output, an element that is
+small by cancellation has the rounding error of its large terms, so that
+estimate is too small for it.
+
+`audit_leaf(..., input_energy=...)` takes the energy of the summed terms of
+each element, one array per shard with the shard shape. For
+out = einsum(spec, *operands), `contraction_energy(spec, *operands)` returns
+it: einsum(spec) of the squared operands, for example
+sum_k a[m, k]**2 b[k, n]**2 for `"mk,kn->mn"`. JAX and PyTorch operands stay
+on their devices. The derived checks then use this energy in place of the
+estimate from the reference values. Without `input_energy`, the report does
+not change. An entry that does not fit the shards is not used, and the
+report gets a warning. six_gate_v1 does not use it.
+
 ## Known limits
 
 *   `alpha` holds for noise that the fitted model describes. Two float32

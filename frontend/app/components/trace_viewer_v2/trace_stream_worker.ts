@@ -37,7 +37,7 @@ export const TRACE_CACHE_VERSION = 2;
  * names across the `postMessage` boundary into the inline worker script.
  */
 declare interface WorkerTraceRequest {
-  /** Trace endpoint URL to fetch (including `stream=true`). */
+  /** Trace endpoint URL to fetch (forwarded unchanged from the caller). */
   url: string;
   /** Canonical session-level cache key used to index OPFS cache entries. */
   cacheKey: string;
@@ -991,11 +991,6 @@ export async function streamCompressedTraceFrames({
     return;
   }
 
-  const streamUrlObj = new URL(urlObj.toString());
-  if (!streamUrlObj.searchParams.has('stream')) {
-    streamUrlObj.searchParams.set('stream', 'true');
-  }
-
   return new Promise<void>((resolve, reject) => {
     const {worker, revokeUrl} = workerHandle;
     let cleanedUp = false;
@@ -1066,7 +1061,7 @@ export async function streamCompressedTraceFrames({
       reject(err);
     };
     const request: WorkerTraceRequest = {
-      url: streamUrlObj.toString(),
+      url: urlObj.toString(),
       cacheKey,
       bypassCache,
       persistCache,

@@ -23,6 +23,7 @@ from collections.abc import Iterator
 import contextlib
 import dataclasses
 import http
+import json
 import os
 import pathlib
 import shutil
@@ -38,6 +39,7 @@ import pytest
 
 from tests.ui import journey_capture
 from tests.ui import sxs_diff_engine
+from tests.ui import sxs_report_generator
 from tests.ui import ui_helpers
 
 # Server configuration
@@ -155,9 +157,12 @@ def logdir() -> Iterator[str]:
       os.environ.get("XPROF_LOGDIR")
       and os.environ.get("XPROF_STAGE_SYNTHETIC_RUNS") != "1"
       and os.environ.get("XPROF_SERVER_URL")
+      and not os.environ.get("PYTEST_XDIST_WORKER")
   ):
-    # An external server (Kokoro) already serves this directory, so tool URLs
-    # must name its paths rather than those of a copy.
+    # An external server already serves this directory, so tool URLs name its
+    # paths directly in serial runs. Parallel xdist workers still stage isolated
+    # per-worker symlink directories so cache clearing never races across
+    # workers.
     yield source_dir
     return
   with tempfile.TemporaryDirectory(prefix="xprof_logdir_") as staged_root:
@@ -554,6 +559,111 @@ def pytest_runtest_makereport(
   if report.failed and report.when in ("call", "teardown"):
     funcargs = getattr(item, "funcargs", {})
     _dump_failure_artifacts(item, funcargs.get("browser_errors"))
+
+
+_SXS_REPORT_FILENAME = "sxs_report.html"
+
+
+def _is_xdist_controller(config: Any) -> bool:
+  """Returns True when running in the pytest-xdist controller process."""
+  if hasattr(config, "workerinput") or os.environ.get("PYTEST_XDIST_WORKER"):
+    return False
+  option = getattr(config, "option", None)
+  if getattr(option, "collectonly", False):
+    return False
+  numprocesses = getattr(option, "numprocesses", None)
+  if isinstance(numprocesses, int):
+    return numprocesses > 0
+  if isinstance(numprocesses, str):
+    return bool(numprocesses) and numprocesses != "0"
+  return False
+
+
+def _configured_sxs_report_dir() -> str:
+  """Returns the configured SxS report directory from environment, or empty."""
+  for env_var in (
+      "XPROF_SXS_REPORT_DIR",
+      "KOKORO_ARTIFACTS_DIR",
+      "TEST_UNDECLARED_OUTPUTS_DIR",
+  ):
+    if env_dir := os.environ.get(env_var):
+      return env_dir
+  return ""
+
+
+def _load_canonical_journey_order() -> tuple[str, ...] | None:
+  """Loads canonical journey IDs from the catalog JSON for report ordering."""
+  catalog_name = os.environ.get(
+      "XPROF_JOURNEY_CATALOG", "diagnostic_journeys.json"
+  )
+  catalog_path = (
+      pathlib.Path(__file__).resolve().parent / "journeys" / catalog_name
+  )
+  if not catalog_path.is_file():
+    return None
+  try:
+    entries = json.loads(catalog_path.read_text(encoding="utf-8"))
+  except (OSError, json.JSONDecodeError):
+    return None
+  if not isinstance(entries, list):
+    return None
+  return tuple(
+      str(entry["id"])
+      for entry in entries
+      if isinstance(entry, dict) and "id" in entry
+  )
+
+
+def pytest_configure(config: Any) -> None:
+  """Prepares a shared shard directory on the pytest-xdist controller."""
+  if not _is_xdist_controller(config):
+    return
+  existing = os.environ.get(sxs_report_generator.SXS_SHARD_DIR_ENV)
+  if existing:
+    shards_dir = existing
+    owned = False
+  else:
+    shards_dir = tempfile.mkdtemp(prefix="xprof_sxs_shards_")
+    os.environ[sxs_report_generator.SXS_SHARD_DIR_ENV] = shards_dir
+    owned = True
+  setattr(config, "_xprof_sxs_shards_dir", shards_dir)
+  setattr(config, "_xprof_sxs_shards_owned", owned)
+
+
+def pytest_sessionfinish(session: Any, exitstatus: int) -> None:
+  """Merges per-worker SxS diff shards into one combined HTML report."""
+  del exitstatus
+  config = getattr(session, "config", None)
+  if config is None or hasattr(config, "workerinput"):
+    return
+  shards_dir = getattr(config, "_xprof_sxs_shards_dir", None)
+  if not shards_dir:
+    return
+  owned = bool(getattr(config, "_xprof_sxs_shards_owned", False))
+  try:
+    configured_dir = _configured_sxs_report_dir()
+    output_html_path = (
+        str(pathlib.Path(configured_dir) / _SXS_REPORT_FILENAME)
+        if configured_dir
+        else None
+    )
+    report_path = sxs_report_generator.merge_sxs_report_shards(
+        shards_dir,
+        output_html_path,
+        journey_order=_load_canonical_journey_order(),
+        outputs_dir=os.environ.get("TEST_UNDECLARED_OUTPUTS_DIR"),
+        artifact_name=_SXS_REPORT_FILENAME,
+    )
+    if report_path is not None:
+      print(f"\nSxS report: {report_path}")
+  finally:
+    if owned:
+      shutil.rmtree(shards_dir, ignore_errors=True)
+      if (
+          os.environ.get(sxs_report_generator.SXS_SHARD_DIR_ENV)
+          == shards_dir
+      ):
+        os.environ.pop(sxs_report_generator.SXS_SHARD_DIR_ENV, None)
 
 
 @pytest.fixture(autouse=True)

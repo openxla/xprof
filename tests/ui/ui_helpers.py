@@ -28,6 +28,7 @@ import os
 import pathlib
 import re
 import shutil
+import types
 from typing import Any
 import urllib.error
 import urllib.parse
@@ -496,6 +497,300 @@ def sort_table_column(page: sync_api.Page, column_name: str) -> None:
   header.click()
   sync_api.expect(header).to_have_class(sorted_class, timeout=5000)
   page.mouse.move(0, 0)
+
+
+_SKV_ROOT_SELECTOR = "static-kernel-viewer"
+_KERNEL_RAIL_SELECTOR = f"{_SKV_ROOT_SELECTOR} nav.kernel-rail"
+_KERNEL_TOUR_ROOT_SELECTOR = (
+    f"{_SKV_ROOT_SELECTOR} kernel-viewer-tour .tour-root"
+)
+_TOUR_ACTION_BUTTON_CLASSES: Mapping[str, str] = types.MappingProxyType({
+    "close": "close-button",
+    "next": "tour-primary",
+    "back": "back-button",
+})
+
+
+def _tour_step_pattern(
+    current: int | str = r"(\d+)", total: int | str = r"(\d+)"
+) -> re.Pattern[str]:
+  """Builds a regex matching Static Kernel Viewer's `'N of M'` step text."""
+  return re.compile(rf"^\s*{current}\s+of\s+{total}\s*$")
+
+
+_TOUR_STEP_COUNT_RE = _tour_step_pattern()
+_TOUR_FIRST_STEP_RE = _tour_step_pattern(1, r"\d+")
+
+
+def _css_class_pattern(class_name: str) -> re.Pattern[str]:
+  return re.compile(rf"(?:^|\s){re.escape(class_name)}(?:\s|$)")
+
+
+def _require_non_empty_arg(value: str, helper_name: str) -> str:
+  cleaned = value.strip()
+  if not cleaned:
+    raise ValueError(f"{helper_name} requires a non-empty value.")
+  return cleaned
+
+
+def _click_and_reset_pointer(
+    page: sync_api.Page,
+    locator: sync_api.Locator,
+    *,
+    timeout_ms: int = 5000,
+    wait_visible: bool = True,
+) -> None:
+  if wait_visible:
+    sync_api.expect(locator).to_be_visible(timeout=timeout_ms)
+  locator.click()
+  page.mouse.move(0, 0)
+
+
+def _wait_for_kernel_trace_loaded(page: sync_api.Page) -> None:
+  """Waits until Static Kernel Viewer's active kernel trace finishes loading."""
+  sync_api.expect(
+      page.locator(f"{_SKV_ROOT_SELECTOR} trace-viewer-container")
+  ).to_have_class(_css_class_pattern("trace-loaded"), timeout=15000)
+
+
+def _wait_for_tour_closed(tour_root: sync_api.Locator) -> None:
+  """Waits for the guided tour root to finish closing."""
+  sync_api.expect(tour_root).not_to_have_class(
+      _css_class_pattern("open"), timeout=5000
+  )
+  sync_api.expect(tour_root).not_to_have_class(
+      _css_class_pattern("closing"), timeout=5000
+  )
+
+
+def _dismiss_open_kernel_tour(page: sync_api.Page) -> None:
+  """Waits for trace load and dismisses any open or closing guided tour."""
+  _wait_for_kernel_trace_loaded(page)
+  tour_root = page.locator(_KERNEL_TOUR_ROOT_SELECTOR)
+  root_classes = (tour_root.get_attribute("class") or "").split()
+  if "open" in root_classes and "closing" not in root_classes:
+    _click_and_reset_pointer(
+        page, tour_root.locator(".tour-card button.close-button")
+    )
+    _wait_for_tour_closed(tour_root)
+  elif "closing" in root_classes:
+    _wait_for_tour_closed(tour_root)
+
+
+def _set_kernel_rail_pinned(
+    page: sync_api.Page, *, pinned: bool
+) -> sync_api.Locator:
+  """Ensures Static Kernel Viewer's HLO Ops rail is pinned or unpinned."""
+  _dismiss_open_kernel_tour(page)
+  rail = page.locator(_KERNEL_RAIL_SELECTOR)
+  pin_button = rail.locator("button.pin-button")
+  sync_api.expect(rail).to_be_visible(timeout=15000)
+  is_pinned = "pinned" in (rail.get_attribute("class") or "").split()
+  if is_pinned != pinned:
+    _click_and_reset_pointer(page, pin_button)
+  sync_api.expect(pin_button).to_have_attribute(
+      "aria-pressed", str(pinned).lower(), timeout=5000
+  )
+  if pinned:
+    sync_api.expect(rail).to_have_class(
+        _css_class_pattern("pinned"), timeout=5000
+    )
+    sync_api.expect(rail).to_have_class(
+        _css_class_pattern("expanded"), timeout=5000
+    )
+  else:
+    sync_api.expect(rail).not_to_have_class(
+        _css_class_pattern("pinned"), timeout=5000
+    )
+  return rail
+
+
+def _ensure_kernel_rail_expanded(page: sync_api.Page) -> sync_api.Locator:
+  """Ensures Static Kernel Viewer's HLO Ops rail is visible and pinned open."""
+  return _set_kernel_rail_pinned(page, pinned=True)
+
+
+def _toggle_kernel_rail_disclosure(
+    page: sync_api.Page, rail: sync_api.Locator, target: str
+) -> None:
+  """Toggles the rail filters panel or a named group section."""
+  is_filters = target.lower() == "filters"
+  if is_filters:
+    toggle_button = rail.locator("button.filter-button")
+  else:
+    toggle_button = (
+        rail.locator("button.group-header:visible")
+        .filter(has=page.locator(".group-name").filter(has_text=target))
+        .first
+    )
+  sync_api.expect(toggle_button).to_be_visible(timeout=10000)
+  was_expanded = toggle_button.get_attribute("aria-expanded") == "true"
+  _click_and_reset_pointer(page, toggle_button, wait_visible=False)
+  expected_expanded = str(not was_expanded).lower()
+  sync_api.expect(toggle_button).to_have_attribute(
+      "aria-expanded", expected_expanded, timeout=5000
+  )
+  if is_filters:
+    filter_panel = rail.locator("#skv-filter-panel")
+    if was_expanded:
+      sync_api.expect(filter_panel).to_have_count(0, timeout=5000)
+    else:
+      sync_api.expect(filter_panel).to_be_visible(timeout=5000)
+  elif was_expanded:
+    sync_api.expect(toggle_button).to_have_class(
+        _css_class_pattern("collapsed"), timeout=5000
+    )
+  else:
+    sync_api.expect(toggle_button).not_to_have_class(
+        _css_class_pattern("collapsed"), timeout=5000
+    )
+
+
+def toggle_kernel_rail(page: sync_api.Page, target: str) -> None:
+  """Toggles Static Kernel Viewer's rail pin, filters panel, or group section.
+
+  Args:
+    page: Page showing Static Kernel Viewer.
+    target: One of `'pin'`, `'unpin'`, `'filters'`, or a rail group header
+      label such as `'Compute'`.
+
+  Raises:
+    ValueError: If `target` is blank.
+  """
+  cleaned = _require_non_empty_arg(target, "toggle_kernel_rail")
+  lowered = cleaned.lower()
+  if lowered in ("pin", "unpin"):
+    _set_kernel_rail_pinned(page, pinned=lowered == "pin")
+    return
+  rail = _ensure_kernel_rail_expanded(page)
+  _toggle_kernel_rail_disclosure(page, rail, cleaned)
+
+
+def select_kernel_rail_item(page: sync_api.Page, kernel_name: str) -> None:
+  """Selects an HLO op row in Static Kernel Viewer's rail and checks its tab.
+
+  Args:
+    page: Page showing Static Kernel Viewer.
+    kernel_name: Substring matching the target kernel row and active tab name.
+
+  Raises:
+    ValueError: If `kernel_name` is blank.
+  """
+  cleaned = _require_non_empty_arg(kernel_name, "select_kernel_rail_item")
+  rail = _ensure_kernel_rail_expanded(page)
+  kernel_row = (
+      rail.locator("button.kernel-row:visible")
+      .filter(has=page.locator(".kernel-name").filter(has_text=cleaned))
+      .first
+  )
+  _click_and_reset_pointer(page, kernel_row, timeout_ms=10000)
+  sync_api.expect(kernel_row).to_have_attribute(
+      "aria-current", "true", timeout=10000
+  )
+  active_tab_name = page.locator(
+      f"{_SKV_ROOT_SELECTOR} .kernel-tab.active .tab-name"
+  )
+  sync_api.expect(active_tab_name).to_contain_text(cleaned, timeout=15000)
+  _wait_for_kernel_trace_loaded(page)
+
+
+def _parse_tour_step_count(step_text: str) -> tuple[int, int] | None:
+  """Parses `'N of M'` tour step counter text into `(current, total)`.
+
+  Args:
+    step_text: Raw step counter text from the tour card.
+
+  Returns:
+    A `(current, total)` tuple of integers, or `None` if `step_text` does not
+    match the `'N of M'` format.
+  """
+  match = _TOUR_STEP_COUNT_RE.match(step_text)
+  if match is None:
+    return None
+  return int(match.group(1)), int(match.group(2))
+
+
+def _start_kernel_viewer_tour(
+    page: sync_api.Page,
+    tour_root: sync_api.Locator,
+    tour_card: sync_api.Locator,
+    step_count: sync_api.Locator,
+) -> None:
+  """Opens or restarts the guided tour and waits for step 1."""
+  tour_button = page.locator(f"{_SKV_ROOT_SELECTOR} button.tour-button")
+  root_classes = (tour_root.get_attribute("class") or "").split()
+  should_click = "open" not in root_classes or "closing" in root_classes
+  if "closing" in root_classes:
+    _wait_for_tour_closed(tour_root)
+  elif "open" in root_classes:
+    if not _TOUR_FIRST_STEP_RE.match(step_count.inner_text().strip()):
+      _click_and_reset_pointer(page, tour_card.locator("button.close-button"))
+      _wait_for_tour_closed(tour_root)
+      should_click = True
+  if should_click:
+    _click_and_reset_pointer(page, tour_button, timeout_ms=15000)
+  sync_api.expect(tour_root).to_have_class(
+      _css_class_pattern("open"), timeout=10000
+  )
+  sync_api.expect(tour_root).not_to_have_class(
+      _css_class_pattern("closing"), timeout=10000
+  )
+  sync_api.expect(tour_card).to_be_visible(timeout=10000)
+  sync_api.expect(step_count).to_have_text(_TOUR_FIRST_STEP_RE, timeout=5000)
+
+
+def control_kernel_viewer_tour(page: sync_api.Page, action: str) -> None:
+  """Launches, steps through, or closes the Static Kernel Viewer guided tour.
+
+  Args:
+    page: Page showing Static Kernel Viewer.
+    action: One of `'start'`, `'next'`, `'back'`, or `'close'`.
+
+  Raises:
+    ValueError: If `action` is unsupported or `'back'` is requested at step 1.
+  """
+  cleaned = action.strip().lower()
+  if cleaned != "start" and cleaned not in _TOUR_ACTION_BUTTON_CLASSES:
+    raise ValueError(f"Unsupported tour action {action!r}.")
+
+  _wait_for_kernel_trace_loaded(page)
+  tour_root = page.locator(_KERNEL_TOUR_ROOT_SELECTOR)
+  tour_card = tour_root.locator(".tour-card")
+  step_count = tour_card.locator(".step-count")
+
+  if cleaned == "start":
+    _start_kernel_viewer_tour(page, tour_root, tour_card, step_count)
+    return
+
+  sync_api.expect(tour_root).to_have_class(
+      _css_class_pattern("open"), timeout=10000
+  )
+  sync_api.expect(tour_card).to_be_visible(timeout=10000)
+  step_before = "" if cleaned == "close" else step_count.inner_text().strip()
+  step_info = _parse_tour_step_count(step_before) if step_before else None
+  if cleaned == "back" and step_info is not None and step_info[0] <= 1:
+    raise ValueError("Cannot step back from the first tour step.")
+
+  button_class = _TOUR_ACTION_BUTTON_CLASSES[cleaned]
+  _click_and_reset_pointer(page, tour_card.locator(f"button.{button_class}"))
+
+  is_final_step = (
+      cleaned == "next"
+      and step_info is not None
+      and step_info[0] >= step_info[1]
+  )
+  if cleaned == "close" or is_final_step:
+    _wait_for_tour_closed(tour_root)
+    return
+
+  if step_info is not None:
+    current_step, total_steps = step_info
+    next_step = current_step + 1 if cleaned == "next" else current_step - 1
+    sync_api.expect(step_count).to_have_text(
+        _tour_step_pattern(next_step, total_steps), timeout=5000
+    )
+    return
+  sync_api.expect(step_count).not_to_have_text(step_before, timeout=5000)
 
 
 _XPLANE_FILE_DESCRIPTOR_TEXTPROTO = """

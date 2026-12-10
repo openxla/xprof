@@ -25,6 +25,7 @@
 #include "absl/time/clock.h"
 #include "absl/time/time.h"
 #include "imgui.h"
+#include "imgui_internal.h"
 #include "frontend/app/components/trace_viewer_v2/animation.h"
 #include "frontend/app/components/trace_viewer_v2/canvas_state.h"
 #include "frontend/app/components/trace_viewer_v2/color/colors.h"
@@ -516,6 +517,14 @@ void Application::Shutdown() {
   }
 }
 
+// Relies on Dear ImGui 1.92 internal `ImGuiContext::InputEventsQueue`
+// (`imgui_internal.h`) to detect trickled input events awaiting a follow-up
+// frame; re-verify when upgrading Dear ImGui.
+bool Application::HasPendingInputEvents() {
+  const ImGuiContext* context = ImGui::GetCurrentContext();
+  return context != nullptr && !context->InputEventsQueue.empty();
+}
+
 void Application::MainLoop() {
   ImGuiIO& io = ImGui::GetIO();
   io.DeltaTime = GetDeltaTime();
@@ -544,10 +553,16 @@ void Application::Draw() {
   platform_->RenderFrame();
   frame_active_ = false;
 
-  // Schedule one follow-up frame after mouse button transitions so trickled
-  // ImGui input events drain and post-drag state (e.g., deferred incremental
-  // data fetches) settles immediately.
-  if (Animation::HasActiveAnimations() || has_mouse_transition) {
+  // Schedule one follow-up frame after mouse button transitions or when
+  // trickled ImGui input events remain queued so queued events drain and
+  // post-drag state (e.g., deferred incremental data fetches) settles
+  // immediately. This cannot spin in a busy loop because Dear ImGui's
+  // `UpdateInputEvents` always consumes at least the first queued event per
+  // `NewFrame()` (every early `break` requires a flag set by an event already
+  // processed in that call), so `InputEventsQueue` strictly shrinks and
+  // follow-up frames stop after at most one frame per queued event.
+  if (Animation::HasActiveAnimations() || has_mouse_transition ||
+      HasPendingInputEvents()) {
     RequestRedraw();
   }
 }

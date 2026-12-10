@@ -50,6 +50,10 @@ class Application {
   void Main() { RequestRedraw(); }
   void RequestRedraw() { Scheduler::Instance().RequestRedraw(); }
 
+  // Returns true if Dear ImGui's input queue still holds trickled input events
+  // awaiting a follow-up frame.
+  static bool HasPendingInputEvents();
+
   Timeline& timeline() { return *timeline_; };
   DataProvider& data_provider() { return data_provider_; };
 

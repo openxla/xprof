@@ -51,13 +51,22 @@
     }
 
     @for (thread of visibleComments(); track thread.id) {
-      <div class="comments-card">
+      <div class="comments-card" [class.resolved]="thread.resolved">
         <div class="comments-card-head">
           <span class="comments-avatar" aria-hidden="true">{{thread.initials}}</span>
           <div class="comments-meta">
             <div class="comments-author">{{thread.author}}</div>
             <div class="comments-muted">{{timeAgo(thread.createdAtMs)}}</div>
           </div>
+          <button
+            mat-icon-button
+            class="comments-icon-btn"
+            type="button"
+            (click)="toggleResolve(thread)"
+            [matTooltip]="thread.resolved ? 'Reopen' : 'Resolve'"
+            [attr.aria-label]="thread.resolved ? 'Reopen comment' : 'Resolve comment'">
+            <mat-icon aria-hidden="true">{{thread.resolved ? 'replay' : 'check_circle'}}</mat-icon>
+          </button>
           <button
             mat-icon-button
             class="comments-icon-btn"
@@ -94,7 +103,54 @@
         @if (thread.anchorOp) {
           <span class="comments-op-tag">{{thread.anchorOp}}</span>
         }
+
         <div class="comments-text">{{thread.text}}</div>
+
+        @for (reply of thread.replies; track reply.id) {
+          <div class="comments-reply">
+            <strong>{{reply.author}}</strong> ({{timeAgo(reply.createdAtMs)}}): {{reply.text}}
+          </div>
+        }
+
+        @if (replyingId() === thread.id) {
+          <div class="comments-reply-box">
+            <input
+              #replyInput
+              class="comments-reply-input"
+              type="text"
+              placeholder="Write a reply..."
+              [ngModel]="replyText()"
+              (ngModelChange)="replyText.set($event)"
+              (keydown.enter)="onReplyEnter($event, thread)"
+              (keydown.escape)="onReplyEscape($event, thread)"
+              aria-label="Write a reply" />
+            <button
+              mat-flat-button
+              class="comments-send-btn"
+              type="button"
+              [disabled]="!replyText().trim()"
+              (click)="submitReply(thread)">
+              Reply
+            </button>
+            <button
+              mat-icon-button
+              class="comments-icon-btn"
+              type="button"
+              (click)="cancelReply(thread)"
+              matTooltip="Cancel"
+              aria-label="Cancel reply">
+              <mat-icon aria-hidden="true">close</mat-icon>
+            </button>
+          </div>
+        } @else {
+          <button
+            class="comments-reply-link"
+            type="button"
+            [attr.data-thread-id]="thread.id"
+            (click)="startReply(thread.id)">
+            Reply...
+          </button>
+        }
       </div>
     } @empty {
       <div class="comments-empty">

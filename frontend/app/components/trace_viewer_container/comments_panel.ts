@@ -16,12 +16,18 @@
  */
 
 import {
+  afterNextRender,
   ChangeDetectionStrategy,
   Component,
   computed,
+  effect,
+  ElementRef,
+  inject,
+  Injector,
   input,
   linkedSignal,
   output,
+  viewChild,
 } from '@angular/core';
 import {FormsModule} from '@angular/forms';
 import {MatButtonModule} from '@angular/material/button';
@@ -196,6 +202,12 @@ function maxThreadId(comments: readonly CommentThread[]): number {
   templateUrl: './comments_panel.ng.html',
   styleUrls: ['./comments_panel.scss'],
   changeDetection: ChangeDetectionStrategy.OnPush,
+  host: {
+    '(keydown.enter)': 'activateFocusedButton($event)',
+    '(keydown.space)': 'holdButtonKey($event)',
+    '(keyup.space)': 'releaseButtonKey($event)',
+    '(focusout)': 'disarmButton($event)',
+  },
   imports: [FormsModule, MatButtonModule, MatIconModule, MatTooltipModule],
 })
 export class CommentsPanel {
@@ -225,6 +237,14 @@ export class CommentsPanel {
     source: this.sessionId,
     computation: () => undefined,
   });
+  protected readonly replyingId = linkedSignal<string, number | undefined>({
+    source: this.sessionId,
+    computation: () => undefined,
+  });
+  protected readonly replyText = linkedSignal<string, string>({
+    source: this.sessionId,
+    computation: () => '',
+  });
 
   protected readonly openCount = computed(
     () => this.comments().filter((c) => !c.resolved).length,
@@ -234,11 +254,83 @@ export class CommentsPanel {
     () => this.anchor()?.label || 'Current trace view',
   );
 
+  /** Open threads first, then the resolved ones, each newest first. */
   protected readonly visibleComments = computed<readonly CommentThread[]>(() =>
-    this.comments()
-      .filter((c) => !c.resolved)
-      .sort((a, b) => b.createdAtMs - a.createdAtMs),
+    [...this.comments()].sort(
+      (a, b) =>
+        Number(a.resolved) - Number(b.resolved) ||
+        b.createdAtMs - a.createdAtMs,
+    ),
   );
+
+  private readonly replyInput =
+    viewChild<ElementRef<HTMLInputElement>>('replyInput');
+  private readonly host = inject<ElementRef<HTMLElement>>(ElementRef);
+  private readonly injector = inject(Injector);
+
+  constructor() {
+    // Typing right after opening the reply box must go into it, not to the
+    // timeline keyboard shortcuts.
+    effect(() => {
+      this.replyInput()?.nativeElement.focus();
+    });
+  }
+
+  /** The button on which Space is held down. Its release clicks the button. */
+  private armedButton: HTMLButtonElement | undefined;
+
+  /**
+   * Clicks the focused button on Enter.
+   *
+   * While the Trace Viewer v2 canvas has the keyboard, it prevents the default
+   * action of keys in the capture phase of the window. For a focused button
+   * that default action is the click, so the click is done here instead.
+   */
+  protected activateFocusedButton(event: Event): void {
+    const button = event.target;
+    if (!(button instanceof HTMLButtonElement)) return;
+    // The click below replaces the default action of the key, and the key
+    // must not reach the keyboard shortcuts of the page.
+    event.preventDefault();
+    event.stopPropagation();
+    if (button.disabled) return;
+    if (event instanceof KeyboardEvent && event.repeat) return;
+    button.click();
+  }
+
+  /**
+   * Keeps Space that is pressed on a button from scrolling the panel and from
+   * the keyboard shortcuts of the page. The button is clicked when the key is
+   * released.
+   */
+  protected holdButtonKey(event: Event): void {
+    const button = event.target;
+    if (!(button instanceof HTMLButtonElement)) return;
+    event.preventDefault();
+    event.stopPropagation();
+    this.armedButton = button.disabled ? undefined : button;
+  }
+
+  /**
+   * Clicks the button on which Space is released, like the default action of
+   * the key does: only if Space was also pressed on that button, and the
+   * button kept the focus in between.
+   */
+  protected releaseButtonKey(event: Event): void {
+    const armedButton = this.armedButton;
+    this.armedButton = undefined;
+    const button = event.target;
+    if (!(button instanceof HTMLButtonElement)) return;
+    event.preventDefault();
+    event.stopPropagation();
+    if (button !== armedButton || button.disabled) return;
+    button.click();
+  }
+
+  /** Space that is held down does not click a button that lost the focus. */
+  protected disarmButton(event: Event): void {
+    if (event.target === this.armedButton) this.armedButton = undefined;
+  }
 
   /** Formats how long ago a comment or reply was written. */
   protected timeAgo(createdAtMs: number): string {
@@ -272,9 +364,84 @@ export class CommentsPanel {
     ]);
   }
 
+  protected toggleResolve(thread: CommentThread): void {
+    // Resolving or reopening moves the thread to another place in the list.
+    if (this.replyingId() === thread.id) this.closeReplyBox();
+    if (this.deletingId() === thread.id) this.deletingId.set(undefined);
+    this.commitComments(
+      this.comments().map((c) =>
+        c.id === thread.id ? {...c, resolved: !c.resolved} : c,
+      ),
+    );
+  }
+
   protected deleteThread(thread: CommentThread): void {
     this.deletingId.set(undefined);
+    if (this.replyingId() === thread.id) this.closeReplyBox();
     this.commitComments(this.comments().filter((c) => c.id !== thread.id));
+  }
+
+  protected startReply(threadId: number): void {
+    this.replyingId.set(threadId);
+    this.replyText.set('');
+  }
+
+  /** Closes the reply box and moves the focus to the thread's Reply link. */
+  protected cancelReply(thread: CommentThread): void {
+    this.closeReplyBox();
+    this.focusReplyLink(thread.id);
+  }
+
+  protected onReplyEscape(event: Event, thread: CommentThread): void {
+    // Escape that dismisses an IME candidate window must not drop the reply.
+    if (event instanceof KeyboardEvent && event.isComposing) return;
+    this.cancelReply(thread);
+  }
+
+  protected onReplyEnter(event: Event, thread: CommentThread): void {
+    // Enter that confirms an IME candidate (e.g. CJK input) must not send.
+    if (event instanceof KeyboardEvent && event.isComposing) return;
+    this.submitReply(thread);
+  }
+
+  protected submitReply(thread: CommentThread): void {
+    const text = this.replyText().trim();
+    if (!text) return;
+    const reply: CommentReply = {
+      id: maxThreadId(this.comments()) + 1,
+      author: 'You',
+      createdAtMs: Date.now(),
+      text,
+    };
+    this.closeReplyBox();
+    this.commitComments(
+      this.comments().map((c) =>
+        c.id === thread.id ? {...c, replies: [...c.replies, reply]} : c,
+      ),
+    );
+    this.focusReplyLink(thread.id);
+  }
+
+  private closeReplyBox(): void {
+    this.replyingId.set(undefined);
+    this.replyText.set('');
+  }
+
+  /**
+   * Focuses the Reply link of a thread once it is rendered again. Otherwise
+   * the focus would be lost when the reply box, which had it, goes away.
+   */
+  private focusReplyLink(threadId: number): void {
+    afterNextRender(
+      () => {
+        this.host.nativeElement
+          .querySelector<HTMLElement>(
+            `.comments-reply-link[data-thread-id="${threadId}"]`,
+          )
+          ?.focus();
+      },
+      {injector: this.injector},
+    );
   }
 
   private commitComments(updated: readonly CommentThread[]): void {

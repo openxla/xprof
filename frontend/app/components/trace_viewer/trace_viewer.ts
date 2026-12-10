@@ -140,13 +140,16 @@ import {
 import {
   EventDetails,
   extractFastModeFromQueryParams,
+  extractProcessFilterDeviceName,
   getEventDetailsArgs,
   getEventDetailsCacheKey,
   getProcessMappingsFromWasm,
   getProcessNamesFromWasm,
+  groupProcessNamesByHost,
   isInvalidHloModule,
   parseEventDetails,
   parseEventsSelectedData,
+  parseProcessesListMessage,
   RawTraceEvent,
   resolveHloModule,
   resolveSidePanelEnabled,
@@ -408,7 +411,7 @@ export class TraceViewer implements OnInit, AfterViewInit, OnDestroy {
 
   selectedFilters: FilterEntry[] = [];
   validFilterFields = FILTER_FIELDS;
-  processes: {[host: string]: string[]} = {};
+  processes = new Map<string, string[]>();
   processesListFromJson: string[] = [];
   isUploadMode = false;
   fileUploaded = false;
@@ -614,11 +617,11 @@ export class TraceViewer implements OnInit, AfterViewInit, OnDestroy {
       );
 
     if (processFilterEntry?.operator.value === FilterOperatorType.EXACT) {
-      return processFilterEntry?.value
+      const knownHosts = this.getKnownHosts();
+      return processFilterEntry.value
         .split(',')
-        .map(
-          (deviceString) =>
-            deviceString.match(/^([^ ]+)\s+(.*)\s+\(pid\s+(\d+)\)$/)?.[2],
+        .map((deviceString) =>
+          extractProcessFilterDeviceName(deviceString, knownHosts),
         )
         .filter(Boolean)
         .join(',');
@@ -656,14 +659,11 @@ export class TraceViewer implements OnInit, AfterViewInit, OnDestroy {
     return eventFilterValue.slice(0, -1);
   }
 
-  get processList() {
-    const processes: string[] = [];
-    for (const arr of Object.values(this.processes)) {
-      processes.push(...arr);
+  get processList(): string[] {
+    if (!this.useTraceViewerV2 && this.processesListFromJson.length > 0) {
+      return this.processesListFromJson;
     }
-    return this.processesListFromJson.length > 0
-      ? this.processesListFromJson
-      : processes;
+    return Array.from(this.processes.values()).flat();
   }
 
   constructor() {
@@ -759,6 +759,7 @@ export class TraceViewer implements OnInit, AfterViewInit, OnDestroy {
       LOADING_STATUS_UPDATE_EVENT_NAME,
       this.loadingStatusUpdateEventListener,
     );
+    window.addEventListener('message', this.messageEventListener);
 
     const sourceCodeService = this.injector.get(
       SOURCE_CODE_SERVICE_INTERFACE_TOKEN,
@@ -769,9 +770,18 @@ export class TraceViewer implements OnInit, AfterViewInit, OnDestroy {
     // UI accordingly.
     sourceCodeService
       ?.isAvailable()
-      .pipe(takeUntil(this.destroyed))
+      .pipe(distinctUntilChanged(), takeUntil(this.destroyed))
       .subscribe((isAvailable) => {
+        const changed = this.sourceCodeServiceIsAvailable !== isAvailable;
         this.sourceCodeServiceIsAvailable = isAvailable;
+        if (
+          changed &&
+          !this.useTraceViewerV2 &&
+          this.url &&
+          this.url !== 'about:blank'
+        ) {
+          this.update(this.navigationEvent);
+        }
       });
   }
 
@@ -852,9 +862,15 @@ export class TraceViewer implements OnInit, AfterViewInit, OnDestroy {
     try {
       this.traceViewerModule = await traceViewerV2Main({
         onFileUploadedToXprof: () => {
+          if (this.isDestroyed) return;
+          this.advanceDatasetGeneration();
+          this.resetPerDatasetState();
           this.currentJsonUrl = '';
           // The uploaded trace does not belong to the session shown before.
           this.commentsSessionId = '';
+          this.updateFlowCategories();
+          this.updateWasmFlowCategories();
+          this.updateWasmProcessMappings();
         },
       });
       if (this.isDestroyed) {
@@ -995,10 +1011,8 @@ export class TraceViewer implements OnInit, AfterViewInit, OnDestroy {
         this.resetPerDatasetState();
       }
     } else {
-      this.advanceDatasetGeneration();
-      this.resetPerDatasetState();
       this.currentJsonUrl = '';
-      this.url = `${this.pathPrefix}${API_PREFIX}${
+      const nextUrl = `${this.pathPrefix}${API_PREFIX}${
         PLUGIN_NAME
       }/trace_viewer_index.html?is_streaming=${
         isStreaming
@@ -1007,6 +1021,12 @@ export class TraceViewer implements OnInit, AfterViewInit, OnDestroy {
       )}&source_code_service=${
         this.sourceCodeServiceIsAvailable
       }&llo_debug=${this.hasLloDebugTag}`;
+      this.advanceDatasetGeneration();
+      this.resetPerDatasetState();
+      if (this.url !== nextUrl) {
+        this.processesListFromJson = [];
+        this.url = nextUrl;
+      }
     }
   }
 
@@ -1158,6 +1178,7 @@ export class TraceViewer implements OnInit, AfterViewInit, OnDestroy {
     this.hoveredEventArgs = null;
     this.flowCategories = [];
     this.pidToHostMap.clear();
+    this.processes.clear();
     this.eventArgsCache.clear();
     this.hloAdjacentNodesCache.clear();
   }
@@ -1171,6 +1192,7 @@ export class TraceViewer implements OnInit, AfterViewInit, OnDestroy {
       // Use 'about:blank' rather than '' so the legacy v1 iframe blanks cleanly
       // instead of resolving '' relative to the document URL and reloading XProf.
       this.url = 'about:blank';
+      this.processesListFromJson = [];
     }
   }
 
@@ -1195,6 +1217,7 @@ export class TraceViewer implements OnInit, AfterViewInit, OnDestroy {
         LOADING_STATUS_UPDATE_EVENT_NAME,
         this.loadingStatusUpdateEventListener,
       );
+      window.removeEventListener('message', this.messageEventListener);
     }
   }
 
@@ -1204,6 +1227,13 @@ export class TraceViewer implements OnInit, AfterViewInit, OnDestroy {
       event.detail.status === TraceViewerV2LoadingStatus.ERROR
     ) {
       this.currentJsonUrl = '';
+    }
+  };
+
+  private readonly messageEventListener = (event: MessageEvent) => {
+    const list = parseProcessesListMessage(event);
+    if (list) {
+      this.processesListFromJson = list;
     }
   };
 
@@ -1295,6 +1325,15 @@ export class TraceViewer implements OnInit, AfterViewInit, OnDestroy {
     this.maybeFetchAdjacentNodes();
   }
 
+  private getKnownHosts(): Set<string> {
+    const knownHosts = new Set<string>(this.hostList);
+    const currentHost = this.getCurrentHost();
+    if (currentHost) {
+      knownHosts.add(currentHost);
+    }
+    return knownHosts;
+  }
+
   updateWasmProcessMappings() {
     const mappings = getProcessMappingsFromWasm(this.traceViewerModule);
     for (const [pid, host] of mappings.entries()) {
@@ -1302,28 +1341,18 @@ export class TraceViewer implements OnInit, AfterViewInit, OnDestroy {
     }
 
     const processNames = getProcessNamesFromWasm(this.traceViewerModule);
-    const uniqueHosts = new Set<string>(this.hostList);
-    const hostToProcessList: {[host: string]: Set<string>} = {};
-
-    for (const [pid, processName] of processNames.entries()) {
-      if (processName) {
-        const host = processName.split(' ')[0];
-        if (host) {
-          uniqueHosts.add(host);
-          if (!hostToProcessList[host]) {
-            hostToProcessList[host] = new Set<string>();
-          }
-          hostToProcessList[host].add(`${host} ${processName} (pid ${pid})`);
-        }
-      }
-    }
-
+    const {discoveredHosts, hostToProcessList} = groupProcessNamesByHost(
+      processNames,
+      this.getKnownHosts(),
+      this.getCurrentHost(),
+    );
+    const uniqueHosts = new Set<string>([...this.hostList, ...discoveredHosts]);
     if (uniqueHosts.size > 0) {
       this.hostList = Array.from(uniqueHosts).sort();
     }
 
-    for (const host of Object.keys(hostToProcessList)) {
-      this.processes[host] = Array.from(hostToProcessList[host]).sort();
+    if (processNames.size > 0) {
+      this.processes = hostToProcessList;
     }
   }
 

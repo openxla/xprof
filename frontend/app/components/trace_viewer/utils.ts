@@ -243,6 +243,26 @@ export function filterFieldKey(field: FilterField): string {
 }
 
 /**
+ * Returns true when the loaded WASM module exposes
+ * `DataProvider.getProcessNames()`.
+ */
+export function hasWasmProcessNamesBinding(
+  traceViewerModule: TraceViewerV2Module | null,
+): boolean {
+  if (!traceViewerModule || !traceViewerModule.application) {
+    return false;
+  }
+  try {
+    const dataProvider = traceViewerModule.application
+      .instance()
+      .dataProvider();
+    return typeof dataProvider?.getProcessNames === 'function';
+  } catch {
+    return false;
+  }
+}
+
+/**
  * Extracts and parses process names from the WASM module.
  */
 export function getProcessNamesFromWasm(
@@ -256,7 +276,7 @@ export function getProcessNamesFromWasm(
     const dataProvider = traceViewerModule.application
       .instance()
       .dataProvider();
-    if (dataProvider && dataProvider.getProcessNames) {
+    if (dataProvider && typeof dataProvider.getProcessNames === 'function') {
       const dict = dataProvider.getProcessNames();
       if (dict) {
         const keys = Object.keys(dict);
@@ -270,6 +290,136 @@ export function getProcessNamesFromWasm(
     console.warn('Failed to get process names from WASM:', e);
   }
   return result;
+}
+
+/**
+ * Splits a `<host> <device>` process name when the leading token identifies a
+ * host (either present in `knownHosts` or followed by a `/` or `#` device
+ * path). Returns null for unprefixed or multi-word device names.
+ */
+export function extractHostPrefix(
+  processName: string,
+  knownHosts: ReadonlySet<string>,
+): {host: string; device: string} | null {
+  const spaceIdx = processName.indexOf(' ');
+  if (spaceIdx <= 0) {
+    return null;
+  }
+  const leadingToken = processName.slice(0, spaceIdx);
+  const remainder = processName.slice(spaceIdx + 1).trim();
+  if (
+    !remainder ||
+    leadingToken.startsWith('/') ||
+    leadingToken.startsWith('#')
+  ) {
+    return null;
+  }
+  if (
+    knownHosts.has(leadingToken) ||
+    remainder.startsWith('/') ||
+    remainder.startsWith('#')
+  ) {
+    return {host: leadingToken, device: remainder};
+  }
+  return null;
+}
+
+/**
+ * Extracts the device name from a displayed process filter entry (e.g.,
+ * `host1 /device:TPU:0 (pid: 1003)`, `/device:TPU:0 SparseCore 0 (pid 301)`,
+ * `Host CPUs (pid: 0)`, or a raw device name).
+ */
+export function extractProcessFilterDeviceName(
+  deviceString: string,
+  knownHosts: ReadonlySet<string>,
+): string {
+  const trimmed = deviceString.trim();
+  const pidMatch = trimmed.match(/^(.+?)\s+\(pid:?\s+(\d+)\)$/);
+  if (!pidMatch) {
+    return trimmed;
+  }
+  const nameWithoutPid = pidMatch[1];
+  const hostPrefix = extractHostPrefix(nameWithoutPid, knownHosts);
+  return hostPrefix ? hostPrefix.device : nameWithoutPid;
+}
+
+/**
+ * Groups WASM process names by host using a two-pass algorithm:
+ * 1. Discover all host prefixes across all entries first so host attribution
+ *    does not depend on PID iteration order (e.g., `0: "host2 Host CPUs"`
+ *    before `1003: "host2 /device:TPU:0"`).
+ * 2. Group trimmed process names as `<name> (pid <pid>)` under their resolved
+ *    host (or `fallbackHost || trimmedName`).
+ */
+export function groupProcessNamesByHost(
+  processNames: ReadonlyMap<number, string>,
+  initialKnownHosts: ReadonlySet<string>,
+  fallbackHost: string,
+): {
+  discoveredHosts: Set<string>;
+  hostToProcessList: Map<string, string[]>;
+} {
+  const knownHosts = new Set<string>(initialKnownHosts);
+  const discoveredHosts = new Set<string>();
+  const trimmedEntries: Array<[number, string]> = [];
+
+  for (const [pid, processName] of processNames.entries()) {
+    const trimmedName = processName?.trim();
+    if (!trimmedName) {
+      continue;
+    }
+    trimmedEntries.push([pid, trimmedName]);
+    const hostPrefix = extractHostPrefix(trimmedName, knownHosts);
+    if (hostPrefix) {
+      discoveredHosts.add(hostPrefix.host);
+      knownHosts.add(hostPrefix.host);
+    }
+  }
+
+  const hostToProcessSets = new Map<string, Set<string>>();
+  for (const [pid, trimmedName] of trimmedEntries) {
+    const hostPrefix = extractHostPrefix(trimmedName, knownHosts);
+    const host = hostPrefix ? hostPrefix.host : fallbackHost || trimmedName;
+    let entries = hostToProcessSets.get(host);
+    if (!entries) {
+      entries = new Set<string>();
+      hostToProcessSets.set(host, entries);
+    }
+    entries.add(`${trimmedName} (pid ${pid})`);
+  }
+
+  const hostToProcessList = new Map<string, string[]>();
+  for (const [host, entries] of hostToProcessSets.entries()) {
+    hostToProcessList.set(host, Array.from(entries).sort());
+  }
+  return {discoveredHosts, hostToProcessList};
+}
+
+/**
+ * Parses a same-origin `processes-list` postMessage event from the legacy
+ * Trace Viewer iframe, returning string entries or `null` when invalid.
+ */
+export function parseProcessesListMessage(
+  event: MessageEvent,
+): string[] | null {
+  if (event.origin !== window.location.origin) {
+    return null;
+  }
+  const payload: unknown = event.data;
+  if (
+    typeof payload !== 'object' ||
+    payload === null ||
+    Array.isArray(payload) ||
+    !('type' in payload) ||
+    !('data' in payload) ||
+    payload['type'] !== 'processes-list' ||
+    !Array.isArray(payload['data'])
+  ) {
+    return null;
+  }
+  return payload['data'].filter(
+    (item: unknown): item is string => typeof item === 'string',
+  );
 }
 
 /**

@@ -22,10 +22,11 @@ limitations under the License.
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 #include "absl/container/flat_hash_map.h"
+#include "absl/strings/str_cat.h"
 #include "google/protobuf/util/message_differencer.h"
-#include "xla/tsl/platform/types.h"
 #include "xla/tsl/util/proto/proto_matchers.h"
 #include "plugin/xprof/protobuf/hardware_types.pb.h"
+#include "plugin/xprof/protobuf/kernel_stats.pb.h"
 #include "plugin/xprof/protobuf/op_stats.pb.h"
 #include "plugin/xprof/protobuf/power_metrics.pb.h"
 #include "plugin/xprof/protobuf/steps_db.pb.h"
@@ -376,6 +377,95 @@ TEST(PerformanceCounterResultTest, ParsesBytesWrittenWithOldSchema) {
   EXPECT_DOUBLE_EQ(
       op_stats.performance_counter_result().matrix_unit_utilization_percent(),
       0.0);
+}
+
+void AddKernelReport(OpStats* op_stats, const std::string& name,
+                     const std::string& op_name, uint32_t occurrences,
+                     uint64_t total_ns, uint64_t min_ns, uint64_t max_ns,
+                     uint32_t bx = 0, uint32_t gx = 0) {
+  KernelReport* r = op_stats->mutable_kernel_stats_db()->add_reports();
+  r->set_name(name);
+  r->set_op_name(op_name);
+  r->set_occurrences(occurrences);
+  r->set_total_duration_ns(total_ns);
+  r->set_min_duration_ns(min_ns);
+  r->set_max_duration_ns(max_ns);
+  if (bx > 0) {
+    r->add_block_dim(bx);
+    r->add_block_dim(1);
+    r->add_block_dim(1);
+  }
+  if (gx > 0) {
+    r->add_grid_dim(gx);
+    r->add_grid_dim(1);
+    r->add_grid_dim(1);
+  }
+}
+
+TEST(CombineAllOpStatsTest, CombineKernelStatsDeduplicatesAcrossFourHosts) {
+  std::vector<OpStats> per_host(4);
+  std::vector<OpStatsInfo> all_op_stats_info;
+  for (int h = 0; h < 4; ++h) {
+    AddKernelReport(&per_host[h], "nccl_reduce_scatter", "all_reduce", 100 + h,
+                    10000 + h * 1000, 50 + h, 500 + h * 10, 256, 8);
+    AddKernelReport(&per_host[h], "empty_kernel", "empty_op", 0, 0, 0, 0);
+    all_op_stats_info.emplace_back(&per_host[h], GPU, h);
+  }
+
+  OpStats combined;
+  CombineAllOpStats(all_op_stats_info, EmptyStepIntersection(), &combined);
+
+  ASSERT_EQ(combined.kernel_stats_db().reports_size(), 1);
+  const KernelReport& merged = combined.kernel_stats_db().reports(0);
+  EXPECT_EQ(merged.name(), "nccl_reduce_scatter");
+  EXPECT_EQ(merged.occurrences(), 406);
+  EXPECT_EQ(merged.total_duration_ns(), 46000);
+  EXPECT_EQ(merged.min_duration_ns(), 50);
+  EXPECT_EQ(merged.max_duration_ns(), 530);
+}
+
+TEST(CombineAllOpStatsTest,
+     CombineKernelStatsDoesNotEvictDistinctKernelsBeforeDedup) {
+  constexpr int kNumHosts = 4;
+  constexpr int kDistinctKernels = 300;
+  std::vector<OpStats> per_host(kNumHosts);
+  std::vector<OpStatsInfo> all_op_stats_info;
+  for (int h = 0; h < kNumHosts; ++h) {
+    for (int k = 0; k < kDistinctKernels; ++k) {
+      AddKernelReport(&per_host[h], absl::StrCat("kernel_", k),
+                      absl::StrCat("op_", k), 2, (kDistinctKernels - k) * 100,
+                      10, 100, 128, 4);
+    }
+    all_op_stats_info.emplace_back(&per_host[h], GPU, h);
+  }
+
+  OpStats combined;
+  CombineAllOpStats(all_op_stats_info, EmptyStepIntersection(), &combined);
+
+  ASSERT_EQ(combined.kernel_stats_db().reports_size(), kDistinctKernels);
+  EXPECT_EQ(combined.kernel_stats_db().reports(0).name(), "kernel_0");
+  EXPECT_EQ(combined.kernel_stats_db().reports(0).occurrences(), 8);
+  EXPECT_EQ(combined.kernel_stats_db().reports(0).total_duration_ns(),
+            kDistinctKernels * 100 * kNumHosts);
+  EXPECT_EQ(combined.kernel_stats_db().reports(kDistinctKernels - 1).name(),
+            absl::StrCat("kernel_", kDistinctKernels - 1));
+}
+
+TEST(CombineAllOpStatsTest, CombineKernelStatsHandlesMissingDims) {
+  OpStats host0, host1, combined;
+  AddKernelReport(&host0, "sparse_dim_kernel", "op_sparse", 3, 300, 100, 100);
+  AddKernelReport(&host1, "sparse_dim_kernel", "op_sparse", 4, 400, 50, 150);
+  host1.mutable_kernel_stats_db()->mutable_reports(0)->add_block_dim(1);
+  host1.mutable_kernel_stats_db()->mutable_reports(0)->add_grid_dim(1);
+
+  CombineAllOpStats({OpStatsInfo(&host0, GPU, 0), OpStatsInfo(&host1, GPU, 1)},
+                    EmptyStepIntersection(), &combined);
+
+  ASSERT_EQ(combined.kernel_stats_db().reports_size(), 1);
+  EXPECT_EQ(combined.kernel_stats_db().reports(0).occurrences(), 7);
+  EXPECT_EQ(combined.kernel_stats_db().reports(0).total_duration_ns(), 700);
+  EXPECT_EQ(combined.kernel_stats_db().reports(0).min_duration_ns(), 50);
+  EXPECT_EQ(combined.kernel_stats_db().reports(0).max_duration_ns(), 150);
 }
 
 }  // namespace

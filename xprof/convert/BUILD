@@ -1968,11 +1968,13 @@ cc_test(
     size = "small",
     srcs = ["xplane_to_kernel_stats_db_test.cc"],
     deps = [
+        ":data_table_utils",
         ":xplane_to_kernel_stats_db",
         "//plugin/xprof/protobuf:kernel_stats_proto_cc",
         "@com_google_absl//absl/strings",
         "@com_google_googletest//:gtest",
         "@com_google_googletest//:gtest_main",
+        "@org_xprof//xprof/utils:gpu_event_stats",
         "@org_xprof//xprof/utils:kernel_stats_utils",
         "@tsl//tsl/profiler/protobuf:xplane_proto_cc",
         "@xla//xla/tsl/profiler/utils:xplane_builder",
@@ -2090,7 +2092,6 @@ cc_library(
         "@org_xprof//xprof/utils:kernel_stats_utils",
         "@org_xprof//xprof/utils:step_intersection",
         "@xla//xla/tsl/platform:logging",
-        "@xla//xla/tsl/platform:types",
     ],
 )
 
@@ -2100,15 +2101,16 @@ cc_test(
     deps = [
         ":op_stats_combiner",
         "//plugin/xprof/protobuf:hardware_types_proto_cc",
+        "//plugin/xprof/protobuf:kernel_stats_proto_cc",
         "//plugin/xprof/protobuf:op_stats_proto_cc",
         "//plugin/xprof/protobuf:power_metrics_proto_cc",
         "//plugin/xprof/protobuf:steps_db_proto_cc",
         "//third_party/protobuf/util:differencer",
         "@com_google_absl//absl/container:flat_hash_map",
+        "@com_google_absl//absl/strings",
         "@com_google_googletest//:gtest",
         "@com_google_googletest//:gtest_main",
         "@org_xprof//xprof/utils:step_intersection",
-        "@xla//xla/tsl/platform:types",
         "@xla//xla/tsl/util/proto:proto_matchers",
     ],
 )

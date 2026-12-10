@@ -17,7 +17,9 @@ limitations under the License.
 
 #include <algorithm>
 #include <cstdint>
+#include <limits>
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -26,6 +28,7 @@ limitations under the License.
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 #include "absl/container/flat_hash_map.h"
+#include "absl/status/statusor.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
 #include "absl/types/span.h"
@@ -1001,24 +1004,46 @@ TEST(ConvertXPlaneToOpMetricsDb,
   EXPECT_TRUE(found_parent);
 }
 
+constexpr absl::string_view kOpaqueCustomCallHlo = R"(
+  HloModule TestModule
+
+  ENTRY test {
+    p0 = f32[100,100]{1,0} parameter(0)
+    ROOT custom-call.1 = (f32[100,100]{1,0}) custom-call(p0),
+    custom_call_target="triton_kernel_call_ffi"
+  }
+)";
+
+constexpr absl::string_view kCostEstimatedCustomCallHlo = R"(
+  HloModule TestModule
+
+  ENTRY test {
+    p0 = f32[100,100]{1,0} parameter(0)
+    ROOT custom-call.1 = (f32[100,100]{1,0}) custom-call(p0),
+    custom_call_target="triton_kernel_call_ffi",
+    backend_config="{cost_estimate_json = \"{\\\"flops\\\": 1000, \\\"bytes_accessed\\\": 2000}\"}"
+  }
+)";
+
+absl::StatusOr<HloModuleMap> MakeGpuHloModuleMap(
+    absl::Span<const std::pair<uint64_t, absl::string_view>> modules) {
+  HloModuleMap hlo_module_map;
+  for (const auto& [program_id, hlo_string] : modules) {
+    absl::StatusOr<std::unique_ptr<xla::HloModule>> hlo_module =
+        xla::ParseAndReturnUnverifiedModule(hlo_string);
+    if (!hlo_module.ok()) return hlo_module.status();
+    hlo_module_map.try_emplace(
+        program_id,
+        HloModuleWrapper(std::move(*hlo_module),
+                         tensorflow::profiler::CreateXprofGpuCostAnalysis()));
+  }
+  return hlo_module_map;
+}
+
 TEST(ConvertXPlaneToOpMetricsDb,
      GpuGroupIdZeroCoalescesAndStaysSeparateFromUngrouped) {
-  std::string hlo_string = R"(
-    HloModule TestModule
-
-    ENTRY test {
-      p0 = f32[100,100]{1,0} parameter(0)
-      ROOT custom-call.1 = (f32[100,100]{1,0}) custom-call(p0),
-      custom_call_target="triton_kernel_call_ffi"
-    }
-  )";
-  ASSERT_OK_AND_ASSIGN(std::unique_ptr<xla::HloModule> hlo_module,
-                       xla::ParseAndReturnUnverifiedModule(hlo_string));
-  HloModuleMap hlo_module_map;
-  hlo_module_map.try_emplace(
-      /*program_id=*/1,
-      HloModuleWrapper(std::move(hlo_module),
-                       tensorflow::profiler::CreateXprofGpuCostAnalysis()));
+  ASSERT_OK_AND_ASSIGN(HloModuleMap hlo_module_map,
+                       MakeGpuHloModuleMap({{1, kOpaqueCustomCallHlo}}));
 
   // Ungrouped events must flush individually so each preserves its own flops
   // (100 + 200 + 500 + 700 = 1500) while staying separate from group_id=0.
@@ -1092,15 +1117,437 @@ TEST(ConvertXPlaneToOpMetricsDb,
     for (const OpMetrics& op : db.metrics_db()) {
       if (op.name() == "custom-call.1") {
         found_op = true;
-        EXPECT_EQ(op.occurrences(), 2);
+        EXPECT_EQ(op.occurrences(), 1);
         EXPECT_EQ(op.time_ps(), 25);
-        // Merged ops assume identical per-occurrence FLOPs, so the converter
-        // multiplies the last event's FLOPs (200) by 2 occurrences (not 300).
-        EXPECT_EQ(op.flops(), 400);
+        // Consecutive group_id=0 sub-events coalesce into a single execution
+        // occurrence whose op-level FLOPs is taken from the event stat (200).
+        EXPECT_EQ(op.flops(), 200);
       }
     }
     EXPECT_TRUE(found_op);
   }
+}
+
+struct GpuHloEventOptions {
+  absl::string_view event_name = "custom-call.1";
+  int64_t offset_ps = 0;
+  int64_t duration_ps = 0;
+  std::optional<absl::string_view> hlo_op = "xla::op::custom-call.1";
+  std::optional<uint64_t> program_id = 1;
+  std::optional<int64_t> group_id;
+  std::optional<int64_t> scope_range_id;
+  std::optional<int64_t> flops;
+  std::optional<int64_t> bytes_accessed;
+  std::optional<double> vdd_energy_j;
+};
+
+XEventBuilder AddGpuHloEvent(XPlaneBuilder& device_plane, XLineBuilder& stream,
+                             const GpuHloEventOptions& options) {
+  XEventBuilder event = stream.AddEvent(
+      *device_plane.GetOrCreateEventMetadata(options.event_name));
+  event.SetOffsetPs(options.offset_ps);
+  event.SetDurationPs(options.duration_ps);
+  auto add_stat = [&](absl::string_view name, const auto& value) {
+    if (value.has_value()) {
+      event.AddStatValue(*device_plane.GetOrCreateStatMetadata(name), *value);
+    }
+  };
+  add_stat(GetStatTypeStr(StatType::kHloOp), options.hlo_op);
+  add_stat(GetStatTypeStr(StatType::kProgramId), options.program_id);
+  add_stat(GetStatTypeStr(StatType::kGroupId), options.group_id);
+  add_stat(GetStatTypeStr(StatType::kScopeRangeId), options.scope_range_id);
+  add_stat(GetStatTypeStr(StatType::kFlops), options.flops);
+  add_stat(GetStatTypeStr(StatType::kBytesAccessed), options.bytes_accessed);
+  add_stat("vdd_energy_j", options.vdd_energy_j);
+  return event;
+}
+
+OpMetricsDb ConvertSingleGpuStream(
+    const HloModuleMap& hlo_module_map,
+    absl::Span<const GpuHloEventOptions> events) {
+  XSpace xspace;
+  XPlane* xplane =
+      tsl::profiler::GetOrCreateGpuXPlane(&xspace, /*device_ordinal=*/0);
+  XPlaneBuilder device_plane(xplane);
+  XLineBuilder stream = device_plane.GetOrCreateLine(/*line_id=*/10);
+  for (const GpuHloEventOptions& event : events) {
+    AddGpuHloEvent(device_plane, stream, event);
+  }
+  return ConvertDeviceTraceXPlaneToOpMetricsDb(*xplane, hlo_module_map);
+}
+
+const OpMetrics* FindOpMetrics(const OpMetricsDb& db, uint64_t hlo_module_id,
+                               absl::string_view name) {
+  for (const OpMetrics& op : db.metrics_db()) {
+    if (op.hlo_module_id() == hlo_module_id && op.name() == name) {
+      return &op;
+    }
+  }
+  return nullptr;
+}
+
+TEST(ConvertXPlaneToOpMetricsDb,
+     GpuUngroupedMultiKernelHloCoalescesByScopeRangeId) {
+  ASSERT_OK_AND_ASSIGN(HloModuleMap hlo_module_map,
+                       MakeGpuHloModuleMap({{1, kCostEstimatedCustomCallHlo}}));
+  OpMetricsDb db =
+      ConvertSingleGpuStream(hlo_module_map, {
+                                                 {.event_name = "Memset 3",
+                                                  .offset_ps = 100,
+                                                  .duration_ps = 10,
+                                                  .scope_range_id = 500},
+                                                 {.event_name = "pad_kernel",
+                                                  .offset_ps = 110,
+                                                  .duration_ps = 20,
+                                                  .scope_range_id = 500},
+                                                 {.event_name = "conv_kernel",
+                                                  .offset_ps = 130,
+                                                  .duration_ps = 30,
+                                                  .scope_range_id = 500},
+                                                 {.event_name = "Memset 3",
+                                                  .offset_ps = 200,
+                                                  .duration_ps = 15,
+                                                  .scope_range_id = 502},
+                                                 {.event_name = "conv_kernel",
+                                                  .offset_ps = 215,
+                                                  .duration_ps = 25,
+                                                  .scope_range_id = 502},
+                                             });
+  const OpMetrics* op = FindOpMetrics(db, /*hlo_module_id=*/1, "custom-call.1");
+  ASSERT_NE(op, nullptr);
+  EXPECT_EQ(op->occurrences(), 2);
+  EXPECT_EQ(op->time_ps(), 100);
+  EXPECT_EQ(op->flops(), 2000);
+  EXPECT_EQ(op->flops_v2(), 2000.0);
+  EXPECT_EQ(op->bytes_accessed(), 4000);
+}
+
+TEST(ConvertXPlaneToOpMetricsDb,
+     GpuGroupedMultiKernelHloCoalescesByScopeRangeId) {
+  ASSERT_OK_AND_ASSIGN(HloModuleMap hlo_module_map,
+                       MakeGpuHloModuleMap({{1, kCostEstimatedCustomCallHlo}}));
+  OpMetricsDb db =
+      ConvertSingleGpuStream(hlo_module_map, {
+                                                 {.event_name = "Memset 3",
+                                                  .offset_ps = 100,
+                                                  .duration_ps = 10,
+                                                  .group_id = 0,
+                                                  .scope_range_id = 700},
+                                                 {.event_name = "conv_kernel",
+                                                  .offset_ps = 110,
+                                                  .duration_ps = 20,
+                                                  .group_id = 0,
+                                                  .scope_range_id = 700},
+                                             });
+  const OpMetrics* op = FindOpMetrics(db, /*hlo_module_id=*/1, "custom-call.1");
+  ASSERT_NE(op, nullptr);
+  EXPECT_EQ(op->occurrences(), 1);
+  EXPECT_EQ(op->time_ps(), 30);
+  EXPECT_EQ(op->flops(), 1000);
+  EXPECT_EQ(op->bytes_accessed(), 2000);
+}
+
+TEST(ConvertXPlaneToOpMetricsDb,
+     GpuMismatchedGroupOrScopeSplitsConsecutiveOps) {
+  ASSERT_OK_AND_ASSIGN(HloModuleMap hlo_module_map,
+                       MakeGpuHloModuleMap({{1, kOpaqueCustomCallHlo}}));
+  OpMetricsDb db = ConvertSingleGpuStream(hlo_module_map,
+                                          {
+                                              {.offset_ps = 100,
+                                               .duration_ps = 10,
+                                               .group_id = std::nullopt,
+                                               .scope_range_id = 700,
+                                               .flops = 100},
+                                              {.offset_ps = 110,
+                                               .duration_ps = 20,
+                                               .group_id = 0,
+                                               .scope_range_id = 700,
+                                               .flops = 200},
+                                              {.offset_ps = 130,
+                                               .duration_ps = 30,
+                                               .group_id = 0,
+                                               .scope_range_id = 702,
+                                               .flops = 300},
+                                              {.offset_ps = 160,
+                                               .duration_ps = 40,
+                                               .group_id = 1,
+                                               .scope_range_id = 702,
+                                               .flops = 400},
+                                              {.offset_ps = 200,
+                                               .duration_ps = 50,
+                                               .group_id = 1,
+                                               .scope_range_id = std::nullopt,
+                                               .flops = 500},
+                                          });
+  const OpMetrics* op = FindOpMetrics(db, /*hlo_module_id=*/1, "custom-call.1");
+  ASSERT_NE(op, nullptr);
+  EXPECT_EQ(op->occurrences(), 5);
+  EXPECT_EQ(op->time_ps(), 150);
+  EXPECT_EQ(op->flops(), 1500);
+}
+
+TEST(ConvertXPlaneToOpMetricsDb,
+     GpuCoalescedSubEventsPreserveEventStatFlopsAndSumEnergy) {
+  ASSERT_OK_AND_ASSIGN(HloModuleMap hlo_module_map,
+                       MakeGpuHloModuleMap({{1, kOpaqueCustomCallHlo}}));
+  OpMetricsDb db = ConvertSingleGpuStream(
+      hlo_module_map, {
+                          // First execution: leading stat-less memset, compute
+                          // kernel with op-level cost stats, trailing
+                          // explicit-zero auxiliary kernel, and trailing
+                          // negative sentinel stats that must be ignored.
+                          {.event_name = "Memset 3",
+                           .offset_ps = 100,
+                           .duration_ps = 5,
+                           .scope_range_id = 900,
+                           .vdd_energy_j = 0.25},
+                          {.event_name = "kernel",
+                           .offset_ps = 105,
+                           .duration_ps = 15,
+                           .scope_range_id = 900,
+                           .flops = 500,
+                           .bytes_accessed = 800,
+                           .vdd_energy_j = 0.50},
+                          {.event_name = "epilogue_copy",
+                           .offset_ps = 120,
+                           .duration_ps = 4,
+                           .scope_range_id = 900,
+                           .flops = 0,
+                           .bytes_accessed = 0,
+                           .vdd_energy_j = 0.25},
+                          {.event_name = "epilogue_sentinel",
+                           .offset_ps = 124,
+                           .duration_ps = 2,
+                           .scope_range_id = 900,
+                           .flops = -1,
+                           .bytes_accessed = -1},
+                          {.event_name = "epilogue_smaller_cost",
+                           .offset_ps = 126,
+                           .duration_ps = 3,
+                           .scope_range_id = 900,
+                           .flops = 200,
+                           .bytes_accessed = 300},
+                          // Second execution: stat-bearing kernel followed by
+                          // trailing stat-less event.
+                          {.event_name = "kernel",
+                           .offset_ps = 130,
+                           .duration_ps = 10,
+                           .scope_range_id = 902,
+                           .flops = 500,
+                           .bytes_accessed = 800,
+                           .vdd_energy_j = 0.35},
+                          {.event_name = "epilogue_memset",
+                           .offset_ps = 140,
+                           .duration_ps = 6,
+                           .scope_range_id = 902,
+                           .vdd_energy_j = 0.15},
+                      });
+  const OpMetrics* op = FindOpMetrics(db, /*hlo_module_id=*/1, "custom-call.1");
+  ASSERT_NE(op, nullptr);
+  EXPECT_EQ(op->occurrences(), 2);
+  EXPECT_EQ(op->time_ps(), 45);
+  EXPECT_EQ(op->flops(), 1000);
+  EXPECT_EQ(op->bytes_accessed(), 1600);
+  EXPECT_NEAR(op->vdd_energy_j(), 1.5, 1e-6);
+}
+
+TEST(ConvertXPlaneToOpMetricsDb,
+     GpuSameNameOpsAcrossDistinctModulesStaySeparate) {
+  ASSERT_OK_AND_ASSIGN(HloModuleMap hlo_module_map,
+                       MakeGpuHloModuleMap({{1, kOpaqueCustomCallHlo},
+                                            {2, kOpaqueCustomCallHlo}}));
+  OpMetricsDb db =
+      ConvertSingleGpuStream(hlo_module_map, {
+                                                 {.offset_ps = 100,
+                                                  .duration_ps = 10,
+                                                  .program_id = 1,
+                                                  .group_id = 0,
+                                                  .flops = 100},
+                                                 {.offset_ps = 110,
+                                                  .duration_ps = 20,
+                                                  .program_id = 2,
+                                                  .group_id = 0,
+                                                  .flops = 200},
+                                             });
+  const OpMetrics* op1 =
+      FindOpMetrics(db, /*hlo_module_id=*/1, "custom-call.1");
+  const OpMetrics* op2 =
+      FindOpMetrics(db, /*hlo_module_id=*/2, "custom-call.1");
+  ASSERT_NE(op1, nullptr);
+  ASSERT_NE(op2, nullptr);
+  EXPECT_EQ(op1->occurrences(), 1);
+  EXPECT_EQ(op1->time_ps(), 10);
+  EXPECT_EQ(op1->flops(), 100);
+  EXPECT_EQ(op2->occurrences(), 1);
+  EXPECT_EQ(op2->time_ps(), 20);
+  EXPECT_EQ(op2->flops(), 200);
+}
+
+TEST(ConvertXPlaneToOpMetricsDb, GpuEventStatUint64AndNonIntegerHandling) {
+  ASSERT_OK_AND_ASSIGN(HloModuleMap hlo_module_map,
+                       MakeGpuHloModuleMap({{1, kOpaqueCustomCallHlo}}));
+  constexpr uint64_t kMaxInt64 =
+      static_cast<uint64_t>(std::numeric_limits<int64_t>::max());
+  constexpr uint64_t kMaxUint64 = std::numeric_limits<uint64_t>::max();
+  const absl::string_view flops_key = GetStatTypeStr(StatType::kFlops);
+  const absl::string_view bytes_key = GetStatTypeStr(StatType::kBytesAccessed);
+
+  auto add_cost_event = [&](XPlaneBuilder& plane, XLineBuilder& stream,
+                            int64_t offset_ps,
+                            std::optional<int64_t> scope_range_id,
+                            const auto& flops, const auto& bytes) {
+    XEventBuilder event = AddGpuHloEvent(plane, stream,
+                                         {.offset_ps = offset_ps,
+                                          .duration_ps = 10,
+                                          .scope_range_id = scope_range_id});
+    event.AddStatValue(*plane.GetOrCreateStatMetadata(flops_key), flops);
+    event.AddStatValue(*plane.GetOrCreateStatMetadata(bytes_key), bytes);
+  };
+  auto convert_single = [&](const auto& value) -> std::optional<OpMetrics> {
+    XSpace xspace;
+    XPlane* xplane =
+        tsl::profiler::GetOrCreateGpuXPlane(&xspace, /*device_ordinal=*/0);
+    XPlaneBuilder device_plane(xplane);
+    XLineBuilder stream = device_plane.GetOrCreateLine(/*line_id=*/10);
+    add_cost_event(device_plane, stream, /*offset_ps=*/100, std::nullopt, value,
+                   value);
+    OpMetricsDb db =
+        ConvertDeviceTraceXPlaneToOpMetricsDb(*xplane, hlo_module_map);
+    const OpMetrics* op =
+        FindOpMetrics(db, /*hlo_module_id=*/1, "custom-call.1");
+    return op != nullptr ? std::optional<OpMetrics>(*op) : std::nullopt;
+  };
+
+  // Zero, UINT64_MAX sentinel, and non-integer stats must not override valid
+  // positive uint64_t stats within a coalesced execution.
+  XSpace coalesced_space;
+  XPlane* coalesced_plane = tsl::profiler::GetOrCreateGpuXPlane(
+      &coalesced_space, /*device_ordinal=*/0);
+  XPlaneBuilder plane_builder(coalesced_plane);
+  XLineBuilder stream = plane_builder.GetOrCreateLine(/*line_id=*/10);
+  add_cost_event(plane_builder, stream, 100, 100, uint64_t{500}, uint64_t{800});
+  add_cost_event(plane_builder, stream, 110, 100, uint64_t{0}, uint64_t{0});
+  add_cost_event(plane_builder, stream, 120, 100, kMaxUint64, kMaxUint64);
+  add_cost_event(plane_builder, stream, 130, 100, 9999.0, 9999.0);
+  add_cost_event(plane_builder, stream, 140, 100, absl::string_view("9999"),
+                 absl::string_view("9999"));
+  OpMetricsDb coalesced_db =
+      ConvertDeviceTraceXPlaneToOpMetricsDb(*coalesced_plane, hlo_module_map);
+  const OpMetrics* coalesced_op =
+      FindOpMetrics(coalesced_db, /*hlo_module_id=*/1, "custom-call.1");
+  ASSERT_NE(coalesced_op, nullptr);
+  EXPECT_EQ(coalesced_op->occurrences(), 1);
+  EXPECT_EQ(coalesced_op->flops(), 500);
+  EXPECT_EQ(coalesced_op->bytes_accessed(), 800);
+
+  std::optional<OpMetrics> zero_op = convert_single(uint64_t{0});
+  ASSERT_TRUE(zero_op.has_value());
+  EXPECT_EQ(zero_op->flops(), 0);
+  EXPECT_EQ(zero_op->bytes_accessed(), 0);
+
+  std::optional<OpMetrics> max_int64_op = convert_single(kMaxInt64);
+  ASSERT_TRUE(max_int64_op.has_value());
+  EXPECT_EQ(max_int64_op->flops(), kMaxInt64);
+  EXPECT_EQ(max_int64_op->bytes_accessed(), kMaxInt64);
+
+  std::optional<OpMetrics> overflow_op = convert_single(kMaxInt64 + 1);
+  ASSERT_TRUE(overflow_op.has_value());
+  EXPECT_EQ(overflow_op->flops(), 0);
+  EXPECT_EQ(overflow_op->bytes_accessed(), 0);
+
+  std::optional<OpMetrics> max_uint64_op = convert_single(kMaxUint64);
+  ASSERT_TRUE(max_uint64_op.has_value());
+  EXPECT_EQ(max_uint64_op->flops(), 0);
+  EXPECT_EQ(max_uint64_op->bytes_accessed(), 0);
+
+  std::optional<OpMetrics> double_op = convert_single(9999.0);
+  ASSERT_TRUE(double_op.has_value());
+  EXPECT_EQ(double_op->flops(), 0);
+  EXPECT_EQ(double_op->bytes_accessed(), 0);
+
+  std::optional<OpMetrics> string_op =
+      convert_single(absl::string_view("9999"));
+  ASSERT_TRUE(string_op.has_value());
+  EXPECT_EQ(string_op->flops(), 0);
+  EXPECT_EQ(string_op->bytes_accessed(), 0);
+}
+
+TEST(ConvertXPlaneToOpMetricsDb,
+     GpuInterveningNonXlaAndUnmappedXlaFlushPendingOp) {
+  ASSERT_OK_AND_ASSIGN(HloModuleMap hlo_module_map,
+                       MakeGpuHloModuleMap({{1, kOpaqueCustomCallHlo}}));
+  OpMetricsDb non_xla_db =
+      ConvertSingleGpuStream(hlo_module_map, {
+                                                 {.offset_ps = 100,
+                                                  .duration_ps = 10,
+                                                  .scope_range_id = 800,
+                                                  .flops = 100},
+                                                 {.event_name = "MemcpyH2D",
+                                                  .offset_ps = 110,
+                                                  .duration_ps = 5,
+                                                  .hlo_op = std::nullopt,
+                                                  .program_id = std::nullopt},
+                                                 {.offset_ps = 115,
+                                                  .duration_ps = 20,
+                                                  .scope_range_id = 800,
+                                                  .flops = 200},
+                                             });
+  const OpMetrics* non_xla_op =
+      FindOpMetrics(non_xla_db, /*hlo_module_id=*/1, "custom-call.1");
+  ASSERT_NE(non_xla_op, nullptr);
+  EXPECT_EQ(non_xla_op->occurrences(), 2);
+  EXPECT_EQ(non_xla_op->time_ps(), 30);
+  EXPECT_EQ(non_xla_op->flops(), 300);
+
+  OpMetricsDb unmapped_db = ConvertSingleGpuStream(
+      hlo_module_map,
+      {
+          {.offset_ps = 100, .duration_ps = 10, .group_id = 0, .flops = 100},
+          {.event_name = "unmapped.1",
+           .offset_ps = 110,
+           .duration_ps = 5,
+           .hlo_op = "unmapped.1",
+           .program_id = std::nullopt},
+          {.offset_ps = 115, .duration_ps = 20, .group_id = 0, .flops = 200},
+      });
+  const OpMetrics* unmapped_op =
+      FindOpMetrics(unmapped_db, /*hlo_module_id=*/1, "custom-call.1");
+  ASSERT_NE(unmapped_op, nullptr);
+  EXPECT_EQ(unmapped_op->occurrences(), 2);
+  EXPECT_EQ(unmapped_op->time_ps(), 30);
+  EXPECT_EQ(unmapped_op->flops(), 300);
+}
+
+TEST(ConvertXPlaneToOpMetricsDb,
+     GpuConsecutiveIdenticalOpsOnSeparateStreamsDoNotCoalesce) {
+  ASSERT_OK_AND_ASSIGN(HloModuleMap hlo_module_map,
+                       MakeGpuHloModuleMap({{1, kOpaqueCustomCallHlo}}));
+  XSpace xspace;
+  XPlane* xplane =
+      tsl::profiler::GetOrCreateGpuXPlane(&xspace, /*device_ordinal=*/0);
+  XPlaneBuilder device_plane(xplane);
+  XLineBuilder stream1 = device_plane.GetOrCreateLine(/*line_id=*/10);
+  XLineBuilder stream2 = device_plane.GetOrCreateLine(/*line_id=*/11);
+  AddGpuHloEvent(device_plane, stream1,
+                 {.offset_ps = 100,
+                  .duration_ps = 10,
+                  .group_id = 0,
+                  .scope_range_id = 500,
+                  .flops = 100});
+  AddGpuHloEvent(device_plane, stream2,
+                 {.offset_ps = 110,
+                  .duration_ps = 20,
+                  .group_id = 0,
+                  .scope_range_id = 500,
+                  .flops = 200});
+
+  OpMetricsDb db =
+      ConvertDeviceTraceXPlaneToOpMetricsDb(*xplane, hlo_module_map);
+  const OpMetrics* op = FindOpMetrics(db, /*hlo_module_id=*/1, "custom-call.1");
+  ASSERT_NE(op, nullptr);
+  EXPECT_EQ(op->occurrences(), 2);
+  EXPECT_EQ(op->time_ps(), 30);
+  EXPECT_EQ(op->flops(), 300);
 }
 
 }  // namespace

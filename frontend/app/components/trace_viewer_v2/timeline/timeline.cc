@@ -2060,6 +2060,29 @@ void Timeline::BuildFlattenedGroups(const FlameChartTimelineData& data) {
                            all_groups.end());
 }
 
+Timeline::HeaderSection Timeline::GetProcessHeaderSection(
+    absl::string_view process_name) const {
+  if (hidden_track_names_.contains(process_name)) {
+    return HeaderSection::kHidden;
+  }
+  if (pinned_track_names_.contains(process_name)) {
+    return HeaderSection::kPinned;
+  }
+  return HeaderSection::kAll;
+}
+
+bool& Timeline::HeaderSectionExpanded(HeaderSection section) {
+  switch (section) {
+    case HeaderSection::kHidden:
+      return header_hidden_expanded_;
+    case HeaderSection::kPinned:
+      return header_pinned_expanded_;
+    case HeaderSection::kAll:
+      return header_all_expanded_;
+  }
+  return header_all_expanded_;
+}
+
 void Timeline::CategorizeGroupsForTrackManagement(
     const FlameChartTimelineData& data, absl::Span<const int> display_order,
     std::vector<const Group*>& hidden_groups,
@@ -2070,34 +2093,38 @@ void Timeline::CategorizeGroupsForTrackManagement(
   pinned_groups.reserve(group_count);
   all_groups.reserve(group_count);
 
-  bool current_process_hidden = false;
-  bool current_process_pinned = false;
+  HeaderSection current_section = HeaderSection::kAll;
 
   // Groups are expected in DFS pre-order: each process is immediately followed
   // by its child thread/counter tracks.
   for (const int i : display_order) {
     const Group& group = data.groups[i];
     if (group.nesting_level == kProcessNestingLevel) {
-      current_process_hidden = hidden_track_names_.contains(group.name);
-      current_process_pinned =
-          !current_process_hidden && pinned_track_names_.contains(group.name);
-
-      if (current_process_hidden) {
-        hidden_processes_count_++;
-      } else if (current_process_pinned) {
-        pinned_processes_count_++;
-      } else {
-        all_processes_count_++;
+      current_section = GetProcessHeaderSection(group.name);
+      switch (current_section) {
+        case HeaderSection::kHidden:
+          hidden_processes_count_++;
+          break;
+        case HeaderSection::kPinned:
+          pinned_processes_count_++;
+          break;
+        case HeaderSection::kAll:
+          all_processes_count_++;
+          break;
       }
     }
 
-    if (current_process_hidden) {
-      hidden_groups.push_back(&data.groups[i]);
-    } else if (current_process_pinned) {
-      pinned_groups.push_back(&data.groups[i]);
-      group_is_pinned_[i] = true;
-    } else {
-      all_groups.push_back(&data.groups[i]);
+    switch (current_section) {
+      case HeaderSection::kHidden:
+        hidden_groups.push_back(&data.groups[i]);
+        break;
+      case HeaderSection::kPinned:
+        pinned_groups.push_back(&data.groups[i]);
+        group_is_pinned_[i] = true;
+        break;
+      case HeaderSection::kAll:
+        all_groups.push_back(&data.groups[i]);
+        break;
     }
   }
 }
@@ -5231,6 +5258,17 @@ void Timeline::ResetForNewDataset() {
   SetVisibleRange(TimeRange::Zero());
 }
 
+Pixel Timeline::ClampLabelWidth(Pixel width,
+                                Pixel content_region_avail_width) const {
+  if (content_region_avail_width <= 0.0f) {
+    return width;
+  }
+  const Pixel max_label_width =
+      std::max(kMinLabelWidth, content_region_avail_width -
+                                   kTimelinePaddingRight - kMinTimelineWidth);
+  return std::clamp(width, kMinLabelWidth, max_label_width);
+}
+
 void Timeline::Draw() {
   emitted_gpu_flame_batches_.clear();
   const size_t expected_colors_size =
@@ -5284,9 +5322,11 @@ void Timeline::Draw() {
   // window's available width, minus the scrollbar size.
   const Pixel content_region_avail_width =
       ImGui::GetWindowWidth() - ImGui::GetStyle().ScrollbarSize;
+  effective_label_width_ =
+      ClampLabelWidth(label_width_, content_region_avail_width);
 
-  current_timeline_width_ =
-      content_region_avail_width - label_width_ - kTimelinePaddingRight;
+  current_timeline_width_ = content_region_avail_width -
+                            effective_label_width_ - kTimelinePaddingRight;
 
   // Apply ongoing mouse-drag pan before computing `px_per_time_unit_val` and
   // drawing ruler, grid, tracks, and overlays so all layers render at the
@@ -5459,14 +5499,19 @@ void Timeline::Draw() {
     ImGui::Dummy(ImVec2(content_region_avail_width, 1.0f));
 
     // Handle label resizing manually since we removed the table
-    ImGui::SetCursorPos(ImVec2(
-        tracks_start_pos.x + label_width_ - kSplitterOffset,
-        tracks_start_pos.y));
+    ImGui::SetCursorPos(
+        ImVec2(tracks_start_pos.x + effective_label_width_ - kSplitterOffset,
+               tracks_start_pos.y));
     ImGui::InvisibleButton("##LabelResizer",
                            ImVec2(kSplitterWidth, group_offsets_.back()));
     if (ImGui::IsItemActive()) {
-      label_width_ += ImGui::GetIO().MouseDelta.x;
-      label_width_ = std::max(10.0f, label_width_);
+      if (content_region_avail_width > 0.0f &&
+          ImGui::GetIO().MouseDelta.x != 0.0f) {
+        label_width_ = ClampLabelWidth(
+            effective_label_width_ + ImGui::GetIO().MouseDelta.x,
+            content_region_avail_width);
+        effective_label_width_ = label_width_;
+      }
       is_resizing_label_column_ = true;
     } else {
       is_resizing_label_column_ = false;
@@ -5577,7 +5622,8 @@ void Timeline::Draw() {
   // Draw vertical split line between sidebar and tracks
   // Drawn last inside SelectionOverlay so it sits on top of other elements,
   // and extends upwards to the beginning of the ruler.
-  Pixel split_x = std::floor(ruler_start_screen_pos.x + label_width_) + 0.5f;
+  Pixel split_x =
+      std::floor(ruler_start_screen_pos.x + effective_label_width_) + 0.5f;
   ImU32 splitter_col = ImGui::GetColorU32(ImGuiCol_TableBorderLight);
   Pixel splitter_thickness = kSplitterDefaultThickness;
   if (is_resizing_label_column_) {
@@ -5661,7 +5707,7 @@ bool Timeline::DrawHeaderRow(const Group* group_ptr,
 
   const ImVec2 row_min(tracks_start_screen_pos.x,
                        tracks_start_screen_pos.y + group_top);
-  const ImVec2 row_max(tracks_start_screen_pos.x + label_width_,
+  const ImVec2 row_max(tracks_start_screen_pos.x + effective_label_width_,
                        tracks_start_screen_pos.y + group_bottom);
   const ImU32 foreground_color =
       palette_.GetColor(ColorPalette::Key::kForeground).value_or(kBlackColor);
@@ -5925,7 +5971,7 @@ bool Timeline::DrawTrackRow(int group_index, const ImVec2& tracks_start_pos,
   const Pixel row_top = tracks_start_screen_pos.y + group_offsets_[group_index];
   const Pixel row_height = group_heights_[group_index];
   const Pixel row_bottom = row_top + row_height;
-  const Pixel label_right = row_left + label_width_ - kSplitterOffset;
+  const Pixel label_right = row_left + effective_label_width_ - kSplitterOffset;
   // The height of the first line of the row, used to vertically align the
   // chevron and the track name. Multi-level flame tracks align their label
   // with their first level.
@@ -6055,7 +6101,7 @@ bool Timeline::DrawTrackRow(int group_index, const ImVec2& tracks_start_pos,
   // Hover feedback highlights the entire row (both the track's label pill and
   // its events' row on the canvas) whether the pointer is over the label or
   // over the canvas row.
-  const Pixel splitter_x = row_left + label_width_;
+  const Pixel splitter_x = row_left + effective_label_width_;
   const float label_emphasis =
       HoverFade(ImGui::GetID("##label_hover"), label_area_hovered);
   const float row_emphasis = HoverFade(
@@ -6246,13 +6292,13 @@ bool Timeline::DrawTrackRow(int group_index, const ImVec2& tracks_start_pos,
   if (IsGroupReorderable(group_index)) {
     // The drag handle is the rightmost icon button of the label column.
     ImGui::SetCursorPos(
-        ImVec2(tracks_start_pos.x + label_width_ - kSplitterOffset -
+        ImVec2(tracks_start_pos.x + effective_label_width_ - kSplitterOffset -
                    kTrackIconButtonMarginRight - kTrackIconButtonSize,
                tracks_start_pos.y + group_offsets_[group_index]));
     DrawTrackReorderHandle(group_index, first_line_height);
   }
 
-  ImGui::SetCursorPos(ImVec2(tracks_start_pos.x + label_width_,
+  ImGui::SetCursorPos(ImVec2(tracks_start_pos.x + effective_label_width_,
                              tracks_start_pos.y + group_offsets_[group_index]));
 
   if (is_collapsed) {
@@ -6283,7 +6329,8 @@ bool Timeline::HandleProcessTrackHeaderClick(
   // Releasing the mouse to drop a dragged track is not a click.
   if (is_dragging_track()) return false;
 
-  const Pixel timeline_start_x = tracks_start_screen_pos.x + label_width_;
+  const Pixel timeline_start_x =
+      tracks_start_screen_pos.x + effective_label_width_;
   const Pixel timeline_end_x =
       tracks_start_screen_pos.x + content_region_avail_width;
   if (timeline_start_x >= timeline_end_x) {
@@ -6699,10 +6746,14 @@ void Timeline::RevealEvent(int event_index) {
 
   if (time_left > end) {
     double delta = time_left - end + min_entry_time_window;
-    SetVisibleRange({time_left - delta, time_right - delta}, /*animate=*/true);
+    TimeRange new_range = {time_left - delta, time_right - delta};
+    ConstrainTimeRange(new_range);
+    SetVisibleRange(new_range, /*animate=*/true);
   } else if (time_right < start) {
     double delta = start - time_right + min_entry_time_window;
-    SetVisibleRange({time_left + delta, time_right + delta}, /*animate=*/true);
+    TimeRange new_range = {time_left + delta, time_right + delta};
+    ConstrainTimeRange(new_range);
+    SetVisibleRange(new_range, /*animate=*/true);
   }
 
   EmitEventSelected(event_index);
@@ -6896,6 +6947,8 @@ void Timeline::ExpandRelatedTracks(int event_index) {
       changed = true;
     }
     int current_nesting = timeline_data_.groups[group_index].nesting_level;
+    int root_process_index =
+        current_nesting == kProcessNestingLevel ? group_index : -1;
     for (int i = group_index - 1; i >= 0 && current_nesting > 0; --i) {
       if (timeline_data_.groups[i].nesting_level < current_nesting) {
         if (!timeline_data_.groups[i].expanded) {
@@ -6903,6 +6956,21 @@ void Timeline::ExpandRelatedTracks(int event_index) {
           changed = true;
         }
         current_nesting = timeline_data_.groups[i].nesting_level;
+        if (current_nesting == kProcessNestingLevel) {
+          root_process_index = i;
+        }
+      }
+    }
+    if (track_management_enabled_) {
+      const HeaderSection section =
+          root_process_index == -1
+              ? HeaderSection::kAll
+              : GetProcessHeaderSection(
+                    timeline_data_.groups[root_process_index].name);
+      bool& section_expanded = HeaderSectionExpanded(section);
+      if (!section_expanded) {
+        section_expanded = true;
+        changed = true;
       }
     }
     if (changed) {
@@ -7264,6 +7332,10 @@ double Timeline::px_per_time_unit(Pixel timeline_width) const {
 Timeline::TickInfo Timeline::CalculateTickInfo(
     double px_per_time_unit_val) const {
   const Microseconds view_start = visible_range().start();
+  if (!std::isfinite(px_per_time_unit_val) || px_per_time_unit_val <= 0.0) {
+    return {/*tick_interval=*/1.0, /*major_tick_dist_px=*/0.0f,
+            /*first_tick_time=*/std::isfinite(view_start) ? view_start : 0.0};
+  }
   const Microseconds min_time_interval =
       kMinTickDistancePx / px_per_time_unit_val;
   Microseconds tick_interval = CalculateNiceInterval(min_time_interval);
@@ -7311,7 +7383,7 @@ void Timeline::DrawRulerUI(const TickInfo& info, Pixel timeline_width) {
       palette_.GetColor(ColorPalette::Key::kRulerLine)
           .value_or(kRulerLineColor);
 
-  ImGui::SetCursorScreenPos(ImVec2(pos.x + label_width_, pos.y));
+  ImGui::SetCursorScreenPos(ImVec2(pos.x + effective_label_width_, pos.y));
 
   ImDrawList* const draw_list = ImGui::GetWindowDrawList();
 
@@ -7319,11 +7391,11 @@ void Timeline::DrawRulerUI(const TickInfo& info, Pixel timeline_width) {
   if (px_per_time_unit_val > 0) {
     // Draw horizontal line
     const Pixel line_y = pos.y + kRulerHeight;
-    draw_list->AddLine(
-        ImVec2(pos.x + label_width_, line_y),
-        ImVec2(pos.x + label_width_ + timeline_width + kTimelinePaddingRight,
-               line_y),
-        ruler_line_color);
+    draw_list->AddLine(ImVec2(pos.x + effective_label_width_, line_y),
+                       ImVec2(pos.x + effective_label_width_ + timeline_width +
+                                  kTimelinePaddingRight,
+                              line_y),
+                       ruler_line_color);
 
     const Microseconds tick_interval = info.tick_interval;
     const Pixel major_tick_dist_px = info.major_tick_dist_px;
@@ -7341,7 +7413,7 @@ void Timeline::DrawRulerUI(const TickInfo& info, Pixel timeline_width) {
          std::floor(minor_tick_interval) == minor_tick_interval);
 
     const Pixel first_tick_x = TimeToScreenX(
-        first_tick_time, pos.x + label_width_, px_per_time_unit_val);
+        first_tick_time, pos.x + effective_label_width_, px_per_time_unit_val);
 
     for (int tick_idx = 0;; ++tick_idx) {
       Microseconds t = first_tick_time + tick_idx * tick_interval;
@@ -7349,11 +7421,12 @@ void Timeline::DrawRulerUI(const TickInfo& info, Pixel timeline_width) {
         t = std::round(t / tick_interval) * tick_interval;
       }
       const Pixel x = first_tick_x + tick_idx * major_tick_dist_px;
-      if (x > pos.x + label_width_ + timeline_width + kRulerScreenBuffer) {
+      if (x > pos.x + effective_label_width_ + timeline_width +
+                  kRulerScreenBuffer) {
         break;
       }
 
-      if (x >= pos.x + label_width_ - kRulerScreenBuffer) {
+      if (x >= pos.x + effective_label_width_ - kRulerScreenBuffer) {
         // Draw major tick marks on the ruler.
         draw_list->AddLine(ImVec2(x, pos.y), ImVec2(x, line_y),
                            ruler_line_color);
@@ -7370,11 +7443,11 @@ void Timeline::DrawRulerUI(const TickInfo& info, Pixel timeline_width) {
       // Draw minor ticks for the current interval.
       for (int i = 1; i < kMinorTickDivisions; ++i) {
         const Pixel minor_x = x + i * minor_tick_dist_px;
-        if (minor_x >
-            pos.x + label_width_ + timeline_width + kRulerScreenBuffer) {
+        if (minor_x > pos.x + effective_label_width_ + timeline_width +
+                          kRulerScreenBuffer) {
           break;
         }
-        if (minor_x >= pos.x + label_width_ - kRulerScreenBuffer) {
+        if (minor_x >= pos.x + effective_label_width_ - kRulerScreenBuffer) {
           draw_list->AddLine(ImVec2(minor_x, line_y - kRulerMinorTickHeight),
                              ImVec2(minor_x, line_y), ruler_line_color);
         }
@@ -7407,7 +7480,7 @@ void Timeline::DrawVerticalGridLines(const TickInfo& info, Pixel timeline_width,
   const double px_per_time_unit_val = px_per_time_unit(timeline_width);
   if (px_per_time_unit_val <= 0) return;
 
-  const Pixel timeline_x_start = pos.x + label_width_;
+  const Pixel timeline_x_start = pos.x + effective_label_width_;
   const Pixel line_y_top = pos.y;
 
   const Microseconds tick_interval = info.tick_interval;
@@ -9049,7 +9122,7 @@ void Timeline::DrawFlows(Pixel timeline_width, Pixel timeline_y_start) {
   }
 
   const ImVec2 table_rect_min = ImGui::GetItemRectMin();
-  const Pixel timeline_x_start = table_rect_min.x + label_width_;
+  const Pixel timeline_x_start = table_rect_min.x + effective_label_width_;
 
   // Use ForegroundDrawList to draw on top of opaque child windows (groups).
   ImDrawList* const draw_list = ImGui::GetForegroundDrawList();
@@ -9057,7 +9130,8 @@ void Timeline::DrawFlows(Pixel timeline_width, Pixel timeline_y_start) {
   // Clip to the current window ("Tracks") to avoid drawing outside the timeline
   // area.
   const ImVec2 window_pos = ImGui::GetWindowPos();
-  const ImVec2 clip_min = ImVec2(window_pos.x + label_width_, window_pos.y);
+  const ImVec2 clip_min =
+      ImVec2(window_pos.x + effective_label_width_, window_pos.y);
   const ImVec2 clip_max = ImVec2(window_pos.x + ImGui::GetWindowWidth(),
                                  window_pos.y + ImGui::GetWindowHeight());
   draw_list->PushClipRect(clip_min, clip_max,
@@ -9161,15 +9235,17 @@ void Timeline::DrawDependencyArrows(Pixel timeline_width,
   const double px_per_time = px_per_time_unit(timeline_width);
   if (px_per_time <= 0) return;
 
-  const Pixel timeline_x_start = ImGui::GetItemRectMin().x + label_width_;
+  const Pixel timeline_x_start =
+      ImGui::GetItemRectMin().x + effective_label_width_;
   // Drawn like the flow lines: on the foreground draw list, clipped to the
   // timeline area of the current window.
   ImDrawList* const draw_list = ImGui::GetForegroundDrawList();
   const ImVec2 window_pos = ImGui::GetWindowPos();
-  draw_list->PushClipRect(ImVec2(window_pos.x + label_width_, window_pos.y),
-                          ImVec2(window_pos.x + ImGui::GetWindowWidth(),
-                                 window_pos.y + ImGui::GetWindowHeight()),
-                          /*intersect_with_current_clip_rect=*/true);
+  draw_list->PushClipRect(
+      ImVec2(window_pos.x + effective_label_width_, window_pos.y),
+      ImVec2(window_pos.x + ImGui::GetWindowWidth(),
+             window_pos.y + ImGui::GetWindowHeight()),
+      /*intersect_with_current_clip_rect=*/true);
 
   const ImU32 producer_color =
       palette_.GetColor(ColorPalette::Key::kHloProducerArrow)
@@ -9200,7 +9276,7 @@ void Timeline::DrawSelectedTimeRange(const TimeRange& range,
                                      bool show_delete_button,
                                      std::optional<size_t> range_index) {
   const ImGuiViewport* viewport = ImGui::GetMainViewport();
-  const Pixel timeline_x_start = viewport->Pos.x + label_width_;
+  const Pixel timeline_x_start = viewport->Pos.x + effective_label_width_;
   const ImU32 color = palette_.GetColor(ColorPalette::Key::kSelection)
                           .value_or(kSelectedTimeRangeColor);
 
@@ -9451,9 +9527,9 @@ bool Timeline::DrawTrackManagementButtons(int group_index, const Group& group,
           ? kTrackIconButtonSize + kTrackIconButtonGap
           : 0.0f;
   const Pixel row_y = tracks_start_pos.y + group_offsets_[group_index];
-  const Pixel hide_x = tracks_start_pos.x + label_width_ - kSplitterOffset -
-                       kTrackIconButtonMarginRight - kTrackIconButtonSize -
-                       drag_handle_width;
+  const Pixel hide_x = tracks_start_pos.x + effective_label_width_ -
+                       kSplitterOffset - kTrackIconButtonMarginRight -
+                       kTrackIconButtonSize - drag_handle_width;
   const Pixel pin_x = hide_x - kTrackManagementButtonSpacing;
 
   // The overlap between the two 32x32 hit targets resolves deterministically
@@ -10217,7 +10293,7 @@ bool Timeline::HandleSelectionOrTimeRangeAddition() {
 ImRect Timeline::GetTimelineArea() const {
   const ImVec2 window_pos = ImGui::GetWindowPos();
   const ImVec2 content_min = ImGui::GetWindowContentRegionMin();
-  const Pixel start_x = window_pos.x + content_min.x + label_width_;
+  const Pixel start_x = window_pos.x + content_min.x + effective_label_width_;
   const Pixel start_y = window_pos.y + content_min.y;
 
   const Pixel end_x = start_x + current_timeline_width_;

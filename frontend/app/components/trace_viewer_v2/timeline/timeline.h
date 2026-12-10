@@ -1072,6 +1072,15 @@ class Timeline {
   }
   void set_label_width_for_test(Pixel width) {
     label_width_ = width;
+    effective_label_width_ = width;
+  }
+  Pixel stored_label_width_for_test() const { return label_width_; }
+  Pixel current_timeline_width_for_test() const {
+    return current_timeline_width_;
+  }
+  Pixel ClampLabelWidth_for_test(Pixel width,
+                                 Pixel content_region_avail_width) const {
+    return ClampLabelWidth(width, content_region_avail_width);
   }
   bool get_is_resizing_label_column_for_test() const {
     return is_resizing_label_column_;
@@ -1585,7 +1594,7 @@ class Timeline {
   }
   void ClearObservedTrackLevels() { observed_track_levels_.Clear(); }
 
-  Pixel GetLabelWidth() const { return label_width_; }
+  Pixel GetLabelWidth() const { return effective_label_width_; }
 
   void SetVisibleFlowCategory(int category_id) {
     flow_category_filter_ = category_id;
@@ -1735,6 +1744,20 @@ class Timeline {
   }
   void set_header_all_expanded_for_test(bool expanded) {
     header_all_expanded_ = expanded;
+  }
+  void set_header_pinned_expanded_for_test(bool expanded) {
+    header_pinned_expanded_ = expanded;
+  }
+  bool header_all_expanded_for_test() const { return header_all_expanded_; }
+  bool header_hidden_expanded_for_test() const {
+    return header_hidden_expanded_;
+  }
+  bool header_pinned_expanded_for_test() const {
+    return header_pinned_expanded_;
+  }
+  void pin_track_for_test(absl::string_view name) {
+    pinned_track_names_.insert(std::string(name));
+    UpdateLevelPositions(timeline_data_);
   }
   const Group& header_hidden_for_test() const { return header_hidden_; }
   const Group& header_pinned_for_test() const { return header_pinned_; }
@@ -2000,6 +2023,13 @@ class Timeline {
   // order.
   enum class HeaderSection { kHidden = 0, kPinned = 1, kAll = 2 };
   static constexpr size_t kNumHeaderSections = 3;
+
+  // Returns the track-management section for `process_name` using Hidden >
+  // Pinned > All precedence.
+  HeaderSection GetProcessHeaderSection(absl::string_view process_name) const;
+
+  // Returns the expansion state flag for `section`.
+  bool& HeaderSectionExpanded(HeaderSection section);
 
   // Aggregate process expansion state for a track-management section header.
   struct HeaderAggregateState {
@@ -2386,6 +2416,11 @@ class Timeline {
   // At most kMaxHloDependencyArrowsPerSide are drawn on each side.
   void DrawDependencyArrows(Pixel timeline_width, Pixel timeline_y_start);
 
+  // Clamps a label column width to [kMinLabelWidth, max_label_width] for the
+  // given available width, preserving `width` unchanged when
+  // `content_region_avail_width <= 0`.
+  Pixel ClampLabelWidth(Pixel width, Pixel content_region_avail_width) const;
+
   // Draws a single selected time range.
   // The `show_delete_button` will be false for the currently selected time
   // time range.
@@ -2701,7 +2736,11 @@ class Timeline {
   size_t max_uncompacted_overview_bytes_ = kDefaultMaxUncompactedOverviewBytes;
 
   // TODO - b/444026851: Set the label width based on the real screen width.
+  // User-preferred label column width; preserved across transient viewport
+  // shrinks and clamped when dragged.
   Pixel label_width_ = kDefaultLabelWidth;
+  // Effective label column width actually rendered in the current frame.
+  Pixel effective_label_width_ = kDefaultLabelWidth;
   // The width of the timeline track area in pixels. Calculated in Draw() and
   // cached for use in interaction handlers (Zoom, Pan).
   Pixel current_timeline_width_ = 0.0f;

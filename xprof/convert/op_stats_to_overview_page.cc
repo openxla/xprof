@@ -30,6 +30,7 @@ limitations under the License.
 #include "absl/strings/str_cat.h"
 #include "absl/strings/str_format.h"
 #include "absl/strings/str_join.h"
+#include "absl/strings/str_replace.h"
 #include "absl/strings/string_view.h"
 #include "absl/time/clock.h"
 #include "absl/time/time.h"
@@ -269,6 +270,35 @@ const PrecisionStats& GetDevicePrecisionStats(const OpStats& op_stats,
   return (use_flat_op_metrics_db && op_stats.has_flat_device_op_metrics_db())
              ? op_stats.flat_device_op_metrics_db().precision_stats()
              : op_stats.device_op_metrics_db().precision_stats();
+}
+
+// Formats GPU power metrics from `run_environment` into a `##`-delimited
+// "power_metrics" custom property on `data_table`, stripping `##` from
+// component names so untrusted protos cannot inject extra rows.
+void AddGpuPowerMetricsToDataTable(
+    const OverviewPageRunEnvironment& run_environment, DataTable& data_table) {
+  if (run_environment.power_metrics().power_component_metrics().empty()) {
+    return;
+  }
+  const int num_metrics =
+      run_environment.power_metrics().power_component_metrics_size();
+  std::vector<std::string> avg_entries;
+  std::vector<std::string> max_entries;
+  avg_entries.reserve(num_metrics);
+  max_entries.reserve(num_metrics);
+  for (const PowerComponentMetrics& metric :
+       run_environment.power_metrics().power_component_metrics()) {
+    const std::string component_name =
+        absl::StrReplaceAll(metric.component_name(), {{"##", ""}});
+    avg_entries.push_back(
+        absl::StrFormat("%s: %.2fW", component_name, metric.avg_power()));
+    max_entries.push_back(
+        absl::StrFormat("%s: %.2fW", component_name, metric.max_power()));
+  }
+  data_table.AddCustomProperty(
+      "power_metrics",
+      absl::StrCat("Avg Power:##", absl::StrJoin(avg_entries, "##"),
+                   "####Max Power:##", absl::StrJoin(max_entries, "##")));
 }
 
 }  // namespace
@@ -1002,7 +1032,10 @@ std::unique_ptr<DataTable> GenerateAnalysisResultDataTable(
     const OverviewPage& result) {
   std::string hardware_type = result.run_environment().device_type();
   if (absl::StrContains(hardware_type, "GPU")) {
-    return GenerateGenericAnalysisResultToDataTable(result.analysis());
+    std::unique_ptr<DataTable> data_table =
+        GenerateGenericAnalysisResultToDataTable(result.analysis());
+    AddGpuPowerMetricsToDataTable(result.run_environment(), *data_table);
+    return data_table;
   } else {
     return GenerateTpuAnalysisResultToDataTable(result.analysis());
   }

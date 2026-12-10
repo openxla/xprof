@@ -19,10 +19,12 @@ limitations under the License.
 #include <string>
 #include <vector>
 
+#include <gmock/gmock.h>
 #include <gtest/gtest.h>
 #include "absl/container/flat_hash_map.h"
 #include "google/protobuf/util/message_differencer.h"
 #include "xla/tsl/platform/types.h"
+#include "xla/tsl/util/proto/proto_matchers.h"
 #include "plugin/xprof/protobuf/hardware_types.pb.h"
 #include "plugin/xprof/protobuf/op_stats.pb.h"
 #include "plugin/xprof/protobuf/power_metrics.pb.h"
@@ -32,6 +34,8 @@ limitations under the License.
 namespace tensorflow {
 namespace profiler {
 namespace {
+
+using ::tsl::proto_testing::EqualsProto;
 
 // Tests that the run_environment field of the combined op stats is set
 // correctly.
@@ -161,6 +165,11 @@ TEST(CombineAllOpStatsTest, CombineRunEnvironmentPowerMetricsMultipleHost) {
   component_metric_1->set_component_name("HBM");
   component_metric_1->set_max_power(100);
   component_metric_1->set_avg_power(50);
+  component_metric_1->set_max_moving_avg_power_100us(95);
+  component_metric_1->set_max_moving_avg_power_1ms(90);
+  component_metric_1->set_max_moving_avg_power_10ms(80);
+  component_metric_1->set_max_moving_avg_power_1s(70);
+  component_metric_1->set_sample_count(10);
 
   // Source OpStats 2
   RunEnvironment* env_2 = src_op_stats_2.mutable_run_environment();
@@ -172,6 +181,11 @@ TEST(CombineAllOpStatsTest, CombineRunEnvironmentPowerMetricsMultipleHost) {
   component_metric_2->set_component_name("HBM");
   component_metric_2->set_max_power(120);
   component_metric_2->set_avg_power(60);
+  component_metric_2->set_max_moving_avg_power_100us(90);
+  component_metric_2->set_max_moving_avg_power_1ms(110);
+  component_metric_2->set_max_moving_avg_power_10ms(105);
+  component_metric_2->set_max_moving_avg_power_1s(85);
+  component_metric_2->set_sample_count(15);
 
   OpStatsInfo op_stats_info_1(&src_op_stats_1, TPU, 0);
   OpStatsInfo op_stats_info_2(&src_op_stats_2, TPU, 1);
@@ -187,16 +201,21 @@ TEST(CombineAllOpStatsTest, CombineRunEnvironmentPowerMetricsMultipleHost) {
 
   CombineAllOpStats(all_op_stats_info, dummy_step_intersection, &dst_op_stats);
 
-  const auto& dst_power_metrics =
-      dst_op_stats.run_environment().power_metrics();
-  EXPECT_EQ(1, dst_power_metrics.power_component_metrics_size());
-  EXPECT_EQ("HBM",
-            dst_power_metrics.power_component_metrics(0).component_name());
-  EXPECT_EQ(120, dst_power_metrics.power_component_metrics(0).max_power());
   // Calculation:
   // Iter 1: dst={} src=op1(50) -> dst=50
   // Iter 2: dst=op1(50) src=op2(60) -> dst = 50 * 1/2 + 60 * 1/2 = 55
-  EXPECT_EQ(55, dst_power_metrics.power_component_metrics(0).avg_power());
+  EXPECT_THAT(dst_op_stats.run_environment().power_metrics(), EqualsProto(R"pb(
+                power_component_metrics {
+                  component_name: "HBM"
+                  max_power: 120
+                  avg_power: 55
+                  max_moving_avg_power_100us: 95
+                  max_moving_avg_power_1ms: 110
+                  max_moving_avg_power_10ms: 105
+                  max_moving_avg_power_1s: 85
+                  sample_count: 25
+                }
+              )pb"));
 }
 
 TEST(CombineAllOpStatsTest, CombineDisaggregatedServingStats) {

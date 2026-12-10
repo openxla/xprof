@@ -15,7 +15,9 @@ limitations under the License.
 
 #include "xprof/convert/xplane_to_op_stats.h"
 
+#include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <string>
 #include <utility>
@@ -25,6 +27,7 @@ limitations under the License.
 #include <gtest/gtest.h>
 #include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
+#include "absl/types/span.h"
 #include "xla/hlo/ir/hlo_module.h"
 #include "xla/hlo/ir/hlo_opcode.h"
 #include "xla/hlo/parser/hlo_parser.h"
@@ -35,6 +38,7 @@ limitations under the License.
 #include "xla/tsl/profiler/utils/xplane_builder.h"
 #include "xla/tsl/profiler/utils/xplane_schema.h"
 #include "xla/tsl/profiler/utils/xplane_test_utils.h"
+#include "xla/tsl/util/proto/proto_matchers.h"
 #include "tsl/profiler/protobuf/xplane.pb.h"
 #include "xprof/convert/duty_cycle_tracker.h"
 #include "xprof/convert/multi_xplanes_to_op_stats.h"
@@ -45,6 +49,7 @@ limitations under the License.
 #include "plugin/xprof/protobuf/hardware_types.pb.h"
 #include "plugin/xprof/protobuf/op_metrics.pb.h"
 #include "plugin/xprof/protobuf/op_stats.pb.h"
+#include "plugin/xprof/protobuf/power_metrics.pb.h"
 #include "plugin/xprof/protobuf/steps_db.pb.h"
 #include "plugin/xprof/protobuf/tf_function.pb.h"
 #include "plugin/xprof/protobuf/tpu_input_pipeline.pb.h"
@@ -75,6 +80,7 @@ using ::tsl::profiler::XEventBuilder;
 using ::tsl::profiler::XLineBuilder;
 using ::tsl::profiler::XPlaneBuilder;
 using ::tsl::profiler::XStatsBuilder;
+using ::tsl::proto_testing::EqualsProto;
 
 TEST(ConvertXPlaneToOpStats, MakePerfEnvGuardsZeroAndEmptyBandwidth) {
   EXPECT_EQ(MakePerfEnv(/*peak_tera_flops_per_second=*/100.0, {0.0})
@@ -2416,6 +2422,143 @@ TEST(ConvertXPlaneToOpStats, CustomCallWith64BitFlopsIsOnDutyInHighConfidence) {
   EXPECT_EQ(op_stats.device_op_metrics_db().busy_time_high_confidence_ps(),
             150);
   EXPECT_EQ(op_stats.device_op_metrics_db().idle_time_high_confidence_ps(), 0);
+}
+
+template <typename SampleT>
+void AddGpuPowerSamples(int device_ordinal,
+                        absl::Span<const SampleT> samples_mw, XSpace& space) {
+  XPlaneBuilder gpu_plane(GetOrCreateGpuXPlane(&space, device_ordinal));
+  XLineBuilder counter_line = gpu_plane.GetOrCreateLine(/*line_id=*/1);
+  counter_line.SetName(tsl::profiler::kCounterEventsLineName);
+  const tsl::profiler::XEventMetadata* power_event_meta =
+      gpu_plane.GetOrCreateEventMetadata("power_mw");
+  const tsl::profiler::XStatMetadata* power_stat_meta =
+      gpu_plane.GetOrCreateStatMetadata("power_mw");
+  for (size_t i = 0; i < samples_mw.size(); ++i) {
+    XEventBuilder event = counter_line.AddEvent(*power_event_meta);
+    event.SetTimestampNs((i + 1) * 1000);
+    event.AddStatValue(*power_stat_meta, samples_mw[i]);
+  }
+}
+
+TEST(ConvertXPlaneToOpStats, GpuPowerMetricsSingleGpuDoubleSamples) {
+  XSpace space;
+  // Exercises the production kDoubleValue path emitted by PerDeviceCollector.
+  AddGpuPowerSamples<double>(/*device_ordinal=*/0, {400000.0, 600000.0}, space);
+
+  ASSERT_OK_AND_ASSIGN(OpStats op_stats,
+                       ConvertXSpaceToOpStats(space, OpStatsOptions()));
+
+  EXPECT_THAT(op_stats.run_environment().power_metrics(), EqualsProto(R"pb(
+                power_component_metrics {
+                  component_name: "GPU"
+                  max_power: 600.0
+                  avg_power: 500.0
+                  sample_count: 2
+                }
+              )pb"));
+}
+
+TEST(ConvertXPlaneToOpStats, GpuPowerMetricsMultiGpuUint64Samples) {
+  XSpace space;
+  // GPU 0: avg 500W, max 600W; GPU 1: avg 300W, max 300W.
+  // Combined: avg (500 + 300) / 2 = 400W, max 600W, total samples = 3.
+  AddGpuPowerSamples<uint64_t>(/*device_ordinal=*/0, {400000, 600000}, space);
+  AddGpuPowerSamples<uint64_t>(/*device_ordinal=*/1, {300000}, space);
+
+  ASSERT_OK_AND_ASSIGN(OpStats op_stats,
+                       ConvertXSpaceToOpStats(space, OpStatsOptions()));
+
+  EXPECT_THAT(op_stats.run_environment().power_metrics(), EqualsProto(R"pb(
+                power_component_metrics {
+                  component_name: "GPU"
+                  max_power: 600.0
+                  avg_power: 400.0
+                  sample_count: 3
+                }
+              )pb"));
+}
+
+TEST(ConvertXPlaneToOpStats, GpuPowerMetricsSkipsNonFiniteAndNegativeSamples) {
+  XSpace mixed_space;
+  AddGpuPowerSamples<double>(
+      /*device_ordinal=*/0,
+      {std::numeric_limits<double>::quiet_NaN(),
+       std::numeric_limits<double>::infinity(),
+       -std::numeric_limits<double>::infinity(), -100.0, 400000.0, 600000.0},
+      mixed_space);
+
+  ASSERT_OK_AND_ASSIGN(OpStats mixed_stats,
+                       ConvertXSpaceToOpStats(mixed_space, OpStatsOptions()));
+
+  EXPECT_THAT(mixed_stats.run_environment().power_metrics(), EqualsProto(R"pb(
+                power_component_metrics {
+                  component_name: "GPU"
+                  max_power: 600.0
+                  avg_power: 500.0
+                  sample_count: 2
+                }
+              )pb"));
+
+  XSpace invalid_only_space;
+  AddGpuPowerSamples<double>(/*device_ordinal=*/0,
+                             {std::numeric_limits<double>::quiet_NaN(),
+                              std::numeric_limits<double>::infinity(), -50.0},
+                             invalid_only_space);
+
+  ASSERT_OK_AND_ASSIGN(
+      OpStats invalid_only_stats,
+      ConvertXSpaceToOpStats(invalid_only_space, OpStatsOptions()));
+
+  EXPECT_FALSE(invalid_only_stats.run_environment().has_power_metrics());
+}
+
+TEST(ConvertXPlaneToOpStats, GpuPowerMetricsInt64AndNonNumericSamples) {
+  XSpace space;
+  AddGpuPowerSamples<int64_t>(/*device_ordinal=*/0, {-200000, 400000, 600000},
+                              space);
+  AddGpuPowerSamples<absl::string_view>(/*device_ordinal=*/0, {"not_a_number"},
+                                        space);
+
+  ASSERT_OK_AND_ASSIGN(OpStats op_stats,
+                       ConvertXSpaceToOpStats(space, OpStatsOptions()));
+
+  EXPECT_THAT(op_stats.run_environment().power_metrics(), EqualsProto(R"pb(
+                power_component_metrics {
+                  component_name: "GPU"
+                  max_power: 600.0
+                  avg_power: 500.0
+                  sample_count: 2
+                }
+              )pb"));
+}
+
+TEST(ConvertXPlaneToOpStats, GpuPowerMetricsAveragesOnlyGpusWithSamples) {
+  XSpace space;
+  AddGpuPowerSamples<double>(/*device_ordinal=*/0, {400000.0, 600000.0}, space);
+  GetOrCreateGpuXPlane(&space, /*device_ordinal=*/1);
+
+  ASSERT_OK_AND_ASSIGN(OpStats op_stats,
+                       ConvertXSpaceToOpStats(space, OpStatsOptions()));
+
+  EXPECT_THAT(op_stats.run_environment().power_metrics(), EqualsProto(R"pb(
+                power_component_metrics {
+                  component_name: "GPU"
+                  max_power: 600.0
+                  avg_power: 500.0
+                  sample_count: 2
+                }
+              )pb"));
+}
+
+TEST(ConvertXPlaneToOpStats, GpuWithoutPowerMetrics) {
+  XSpace space;
+  GetOrCreateGpuXPlane(&space, /*device_ordinal=*/0);
+
+  ASSERT_OK_AND_ASSIGN(OpStats op_stats,
+                       ConvertXSpaceToOpStats(space, OpStatsOptions()));
+
+  EXPECT_FALSE(op_stats.run_environment().has_power_metrics());
 }
 }  // namespace
 }  // namespace profiler

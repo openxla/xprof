@@ -1433,6 +1433,7 @@ cc_test(
         "//plugin/xprof/protobuf:hardware_types_proto_cc",
         "//plugin/xprof/protobuf:op_stats_proto_cc",
         "//plugin/xprof/protobuf:overview_page_proto_cc",
+        "//plugin/xprof/protobuf:power_metrics_proto_cc",
         "//plugin/xprof/protobuf:steps_db_proto_cc",
         "@com_google_googletest//:gtest_main",
         "@org_xprof//xprof/utils:op_metrics_db_utils",
@@ -1745,6 +1746,7 @@ cc_library(
         "//plugin/xprof/protobuf:hardware_types_proto_cc",
         "//plugin/xprof/protobuf:op_metrics_proto_cc",
         "//plugin/xprof/protobuf:op_stats_proto_cc",
+        "//plugin/xprof/protobuf:power_metrics_proto_cc",
         "//plugin/xprof/protobuf:steps_db_proto_cc",
         "//plugin/xprof/protobuf:tf_function_proto_cc",
         "@com_google_absl//absl/cleanup",
@@ -1756,6 +1758,7 @@ cc_library(
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/types:span",
         "@org_xprof//xprof/utils:device_caps_utils",
         "@org_xprof//xprof/utils:event_span",
         "@org_xprof//xprof/utils:flat_op_metrics_db_utils",
@@ -1779,6 +1782,7 @@ cc_library(
         "@xla//xla/tsl/profiler/utils:tpu_xplane_utils",
         "@xla//xla/tsl/profiler/utils:xplane_schema",
         "@xla//xla/tsl/profiler/utils:xplane_utils",
+        "@xla//xla/tsl/profiler/utils:xplane_visitor",
         "@xla//xla/tsl/util:stats_calculator_portable",
     ],
 )
@@ -1826,10 +1830,12 @@ cc_test(
         "//plugin/xprof/protobuf:hardware_types_proto_cc",
         "//plugin/xprof/protobuf:op_metrics_proto_cc",
         "//plugin/xprof/protobuf:op_stats_proto_cc",
+        "//plugin/xprof/protobuf:power_metrics_proto_cc",
         "//plugin/xprof/protobuf:steps_db_proto_cc",
         "//plugin/xprof/protobuf:tf_function_proto_cc",
         "//plugin/xprof/protobuf:tpu_input_pipeline_proto_cc",
         "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/types:span",
         "@com_google_googletest//:gtest",
         "@com_google_googletest//:gtest_main",
         "@org_xprof//xprof/utils:device_caps_utils",
@@ -1847,6 +1853,7 @@ cc_test(
         "@xla//xla/tsl/profiler/utils:xplane_builder",
         "@xla//xla/tsl/profiler/utils:xplane_schema",
         "@xla//xla/tsl/profiler/utils:xplane_test_utils",
+        "@xla//xla/tsl/util/proto:proto_matchers",
     ],
 )
 
@@ -2069,7 +2076,6 @@ cc_library(
         ":op_metrics_db_combiner",
         ":xplane_to_tf_functions",
         "//plugin/xprof/protobuf:diagnostics_proto_cc",
-        "//plugin/xprof/protobuf:flat_op_metrics_proto_cc",
         "//plugin/xprof/protobuf:hardware_types_proto_cc",
         "//plugin/xprof/protobuf:kernel_stats_proto_cc",
         "//plugin/xprof/protobuf:op_metrics_proto_cc",
@@ -2093,7 +2099,6 @@ cc_test(
     srcs = ["op_stats_combiner_test.cc"],
     deps = [
         ":op_stats_combiner",
-        "//plugin/xprof/protobuf:flat_op_metrics_proto_cc",
         "//plugin/xprof/protobuf:hardware_types_proto_cc",
         "//plugin/xprof/protobuf:op_stats_proto_cc",
         "//plugin/xprof/protobuf:power_metrics_proto_cc",
@@ -2104,6 +2109,7 @@ cc_test(
         "@com_google_googletest//:gtest_main",
         "@org_xprof//xprof/utils:step_intersection",
         "@xla//xla/tsl/platform:types",
+        "@xla//xla/tsl/util/proto:proto_matchers",
     ],
 )
 

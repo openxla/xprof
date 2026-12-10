@@ -51,7 +51,7 @@
           </td>
         </tr>
         <tr *ngFor="let value of info.propertyValues">
-          <td *ngIf="value" class="primary-content" [innerHtml]="value"></td>
+          <td *ngIf="value" class="primary-content">{{value}}</td>
         </tr>
       </table>
     </div>

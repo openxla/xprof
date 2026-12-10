@@ -804,6 +804,8 @@ def capture_waypoint(
     page: Any,
     recorder: NetworkRecorder,
     name: str,
+    *,
+    reset_pointer: bool = True,
 ) -> WaypointCapture:
   """Captures a settled waypoint's visual, DOM, geometry, and network state.
 
@@ -811,6 +813,9 @@ def capture_waypoint(
     page: Playwright page positioned at the waypoint.
     recorder: Recorder attached to the same page.
     name: Waypoint identifier used in the report.
+    reset_pointer: Whether to park the pointer at (0, 0) and blur focus before
+      capturing. Set to False for hover waypoints whose tooltip or hover card
+      should stay visible in the capture.
 
   Returns:
     The captured waypoint state.
@@ -825,15 +830,17 @@ def capture_waypoint(
     pass
 
   # 2. Move mouse away and clear focus so transient tooltips and focus outlines
-  # do not produce visual or DOM divergences between runs.
-  try:
-    page.mouse.move(0, 0)
-    page.evaluate(
-        "() => { if (document.activeElement && document.activeElement.blur)"
-        " document.activeElement.blur(); }"
-    )
-  except _PlaywrightError:
-    pass
+  # do not produce visual or DOM divergences between runs. Hover waypoints opt
+  # out so their intentional tooltip/card stays visible in the capture.
+  if reset_pointer:
+    try:
+      page.mouse.move(0, 0)
+      page.evaluate(
+          "() => { if (document.activeElement && document.activeElement.blur)"
+          " document.activeElement.blur(); }"
+      )
+    except _PlaywrightError:
+      pass
 
   # 3. Wait for all visible progress bars, spinners, and loading banners.
   if sync_api is not None:
@@ -898,7 +905,8 @@ def capture_waypoint(
   # hover tooltips/rings, and settle across animation frames before sampling
   # DOM and screenshot.
   try:
-    page.mouse.move(0, 0)
+    if reset_pointer:
+      page.mouse.move(0, 0)
     page.evaluate("""() => new Promise(resolve => {
       let timerId = null;
       let rafId = null;

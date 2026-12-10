@@ -15,12 +15,16 @@
 """Declarative User Journey State Machine Test Engine for OpenXLA XProf."""
 
 from collections.abc import Callable
+from collections.abc import Sequence
 import dataclasses
 import enum
+import gzip
 import json
 import os
 import pathlib
 import re
+import urllib.parse
+import urllib.request
 
 from playwright.sync_api import expect
 from playwright.sync_api import Page
@@ -33,12 +37,17 @@ from tests.ui.sxs_diff_engine import make_run_resolver
 from tests.ui.sxs_diff_engine import resolve_scenario_runs
 from tests.ui.ui_helpers import assert_component_geometry
 from tests.ui.ui_helpers import assert_healthy
+from tests.ui.ui_helpers import brush_kernel_minimap
 from tests.ui.ui_helpers import build_tool_url
+from tests.ui.ui_helpers import control_kernel_viewer_tour
 from tests.ui.ui_helpers import expand_op_profile_row
 from tests.ui.ui_helpers import filter_table_rows
+from tests.ui.ui_helpers import hover_kernel_event
 from tests.ui.ui_helpers import plot_graph_node
 from tests.ui.ui_helpers import select_category_filter
 from tests.ui.ui_helpers import select_host
+from tests.ui.ui_helpers import select_kernel_event
+from tests.ui.ui_helpers import select_kernel_rail_item
 from tests.ui.ui_helpers import select_memory_id
 from tests.ui.ui_helpers import select_module
 from tests.ui.ui_helpers import select_op_profile_group_by
@@ -46,6 +55,7 @@ from tests.ui.ui_helpers import select_session
 from tests.ui.ui_helpers import sort_table_column
 from tests.ui.ui_helpers import step_history
 from tests.ui.ui_helpers import switch_tool
+from tests.ui.ui_helpers import toggle_kernel_rail
 from tests.ui.ui_helpers import URL_SETTLE_TIMEOUT_MS
 
 
@@ -64,12 +74,29 @@ class ActionType(str, enum.Enum):
   SELECT_CATEGORY_FILTER = "select_category_filter"
   FILTER_TABLE_ROWS = "filter_table_rows"
   SORT_TABLE_COLUMN = "sort_table_column"
+  TOGGLE_KERNEL_RAIL = "toggle_kernel_rail"
+  SELECT_KERNEL_RAIL_ITEM = "select_kernel_rail_item"
+  BRUSH_KERNEL_MINIMAP = "brush_kernel_minimap"
+  HOVER_KERNEL_EVENT = "hover_kernel_event"
+  SELECT_KERNEL_EVENT = "select_kernel_event"
+  CONTROL_KERNEL_VIEWER_TOUR = "control_kernel_viewer_tour"
   GO_BACK = "go_back"
   GO_FORWARD = "go_forward"
 
 
 DEFAULT_CATALOG_DIR = pathlib.Path(__file__).resolve().parent / "journeys"
 DEFAULT_CATALOG_FILE = "diagnostic_journeys.json"
+_KERNEL_VIEWER_TOOL_NAMES = frozenset({"kernel_viewer", "Kernel Viewer"})
+_KERNEL_VIEWER_ACTIONS = frozenset({
+    ActionType.TOGGLE_KERNEL_RAIL,
+    ActionType.SELECT_KERNEL_RAIL_ITEM,
+    ActionType.BRUSH_KERNEL_MINIMAP,
+    ActionType.HOVER_KERNEL_EVENT,
+    ActionType.SELECT_KERNEL_EVENT,
+    ActionType.CONTROL_KERNEL_VIEWER_TOUR,
+})
+_TRACE_LOADED_CLASS_RE = re.compile(r"(?:^|\s)trace-loaded(?:\s|$)")
+_RUN_TOOLS_TIMEOUT_SECONDS = 10
 
 
 @dataclasses.dataclass(frozen=True)
@@ -157,6 +184,82 @@ def _resolve_run_name(logdir: str, run_name: str) -> str:
     return run_name
 
 
+def scenario_uses_kernel_viewer(scenario: JourneyScenario) -> bool:
+  """Returns whether `scenario` exercises Static Kernel Viewer."""
+  if scenario.initial_tool in _KERNEL_VIEWER_TOOL_NAMES:
+    return True
+  return any(
+      step.action in _KERNEL_VIEWER_ACTIONS
+      or (
+          step.action == ActionType.SWITCH_TOOL
+          and step.target in _KERNEL_VIEWER_TOOL_NAMES
+      )
+      or (
+          step.action == ActionType.GOTO
+          and "/" in step.target
+          and step.target.split("/", 1)[1] in _KERNEL_VIEWER_TOOL_NAMES
+      )
+      for step in scenario.steps
+  )
+
+
+def wait_for_kernel_viewer_ready(page: Page) -> None:
+  """Waits until Static Kernel Viewer's active kernel trace finishes loading."""
+  expect(
+      page.locator("static-kernel-viewer trace-viewer-container")
+  ).to_have_class(_TRACE_LOADED_CLASS_RE, timeout=URL_SETTLE_TIMEOUT_MS)
+
+
+def server_exposes_tool(
+    server_url: str,
+    run: str,
+    session_path: str,
+    tool: str,
+) -> bool:
+  """Returns whether `server_url` advertises `tool` for `run`."""
+  query = urllib.parse.urlencode({
+      "run": run,
+      "session_path": pathlib.Path(session_path).as_posix(),
+  })
+  url = f"{server_url.rstrip('/')}/data/plugin/profile/run_tools?{query}"
+  with urllib.request.urlopen(url, timeout=_RUN_TOOLS_TIMEOUT_SECONDS) as resp:
+    raw = resp.read()
+    content_encoding = (
+        resp.headers.get("Content-Encoding", "") if resp.headers else ""
+    )
+    if raw.startswith(b"\x1f\x8b") or content_encoding.lower() == "gzip":
+      raw = gzip.decompress(raw)
+    payload = json.loads(raw.decode("utf-8"))
+  return isinstance(payload, list) and tool in payload
+
+
+def browser_has_webgpu(page: Page, server_url: str) -> bool:
+  """Probes whether the browser context exposes a usable WebGPU adapter."""
+  probe_url = f"{server_url.rstrip('/')}/data/plugin/profile/runs"
+  page.goto(probe_url)
+  expect(page).to_have_url(probe_url)
+  return bool(
+      page.evaluate("async () => !!(await navigator.gpu?.requestAdapter())")
+  )
+
+
+def skip_if_kernel_viewer_unavailable(
+    page: Page,
+    server_urls: Sequence[str],
+    run: str,
+    session_path: str,
+) -> None:
+  """Skips the test when Static Kernel Viewer or WebGPU is unavailable."""
+  urls = list(dict.fromkeys(u.rstrip("/") for u in server_urls if u))
+  for url in urls:
+    if not server_exposes_tool(url, run, session_path, "kernel_viewer"):
+      pytest.skip(
+          f"Tool 'kernel_viewer' not available for run '{run}' on {url}"
+      )
+  if urls and not browser_has_webgpu(page, urls[0]):
+    pytest.skip("WebGPU adapter unavailable for Static Kernel Viewer journey")
+
+
 def _wait_for_tool_data(page: Page, tool: str) -> None:
   """Waits until the router shows `tool` and the app stops loading its data.
 
@@ -177,6 +280,8 @@ def _wait_for_tool_data(page: Page, tool: str) -> None:
           " > div.full-height"
       )
   ).to_be_attached(timeout=URL_SETTLE_TIMEOUT_MS)
+  if tool in _KERNEL_VIEWER_TOOL_NAMES:
+    wait_for_kernel_viewer_ready(page)
 
 
 def dispatch_action(
@@ -208,6 +313,18 @@ def dispatch_action(
       filter_table_rows(page, step.target)
     case ActionType.SORT_TABLE_COLUMN:
       sort_table_column(page, step.target)
+    case ActionType.TOGGLE_KERNEL_RAIL:
+      toggle_kernel_rail(page, step.target)
+    case ActionType.SELECT_KERNEL_RAIL_ITEM:
+      select_kernel_rail_item(page, step.target)
+    case ActionType.BRUSH_KERNEL_MINIMAP:
+      brush_kernel_minimap(page, step.target)
+    case ActionType.HOVER_KERNEL_EVENT:
+      hover_kernel_event(page, step.target)
+    case ActionType.SELECT_KERNEL_EVENT:
+      select_kernel_event(page, step.target)
+    case ActionType.CONTROL_KERNEL_VIEWER_TOUR:
+      control_kernel_viewer_tour(page, step.target)
     case ActionType.GO_BACK | ActionType.GO_FORWARD:
       step_history(page, step.target, step.action == ActionType.GO_FORWARD)
       _wait_for_tool_data(page, step.target)
@@ -239,6 +356,13 @@ def test_user_journey_state_machine(
       make_run_resolver(synthesized_logdir),
       logdir=synthesized_logdir,
   )
+  if scenario_uses_kernel_viewer(scenario):
+    skip_if_kernel_viewer_unavailable(
+        page,
+        (server_url,),
+        scenario.fixture,
+        os.path.join(synthesized_logdir, scenario.fixture),
+    )
   open_tool(scenario.fixture, scenario.initial_tool)
   _wait_for_tool_data(page, scenario.initial_tool)
   expect(page.locator("body")).to_be_visible()

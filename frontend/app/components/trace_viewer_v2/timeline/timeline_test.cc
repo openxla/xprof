@@ -6123,6 +6123,135 @@ TEST_F(RealTimelineImGuiFixture, ClickCounterEventSetsSelectionIndices) {
   EXPECT_EQ(timeline_.selected_counter_index(), 1);
 }
 
+TEST_F(RealTimelineImGuiFixture,
+       ClickCounterEventEmitsCounterPayloadWhenTooltipsEnabled) {
+  FlameChartTimelineData data;
+  auto add_counter = [&](int idx, std::string name, std::vector<double> values,
+                         double max_val, CounterUnit unit,
+                         std::string stats = "") {
+    data.groups.push_back({.type = Group::Type::kCounter,
+                           .name = std::move(name),
+                           .start_level = idx,
+                           .nesting_level = 0,
+                           .expanded = true});
+    CounterData c;
+    c.timestamps = {10.0, 20.0, 30.0};
+    c.values = std::move(values);
+    c.min_value = 0.0;
+    c.max_value = max_val;
+    c.event_stats = std::move(stats);
+    c.unit = unit;
+    data.counter_data_by_group_index[idx] = std::move(c);
+  };
+  add_counter(0, "HBM Utilization", {0.2, 0.75, 0.5}, 1.0,
+              CounterUnit::kFraction, "util");
+  add_counter(1, "Memory Bytes", {1024.0, 2048.0, 4096.0}, 4096.0,
+              CounterUnit::kBytes);
+  add_counter(2, "Plain Counter", {1.0, 42.5, 5.0}, 50.0, CounterUnit::kNone);
+
+  timeline_.SetTimelineData(std::move(data));
+  timeline_.set_data_time_range({0.0, 100.0});
+  timeline_.SetVisibleRange({0.0, 100.0});
+  ASSERT_TRUE(timeline_.event_tooltip_enabled());
+  EventData last_selected;
+  timeline_.set_event_callback([&](absl::string_view type, const EventData& d) {
+    if (type == kEventSelected) last_selected = d;
+  });
+
+  auto click_counter_track = [&](absl::string_view child_id) -> bool {
+    ImGui::NewFrame();
+    timeline_.Draw();
+    ImGuiWindow* win = nullptr;
+    for (ImGuiWindow* w : ImGui::GetCurrentContext()->Windows) {
+      if (absl::StrContains(w->Name, child_id)) {
+        win = w;
+        break;
+      }
+    }
+    if (win == nullptr) {
+      ImGui::EndFrame();
+      ADD_FAILURE() << "Counter window not found: " << child_id;
+      return false;
+    }
+    const ImVec2 target(std::round(win->Pos.x + win->Size.x * 0.25f),
+                        std::round(win->Pos.y + win->Size.y * 0.5f));
+    ImGui::EndFrame();
+    ImGui::GetIO().MousePos = target;
+    ImGui::GetIO().MouseDown[0] = true;
+    SimulateFrame();
+    ImGui::GetIO().MouseDown[0] = false;
+    SimulateFrame();
+    return true;
+  };
+
+  ASSERT_TRUE(click_counter_track("TimelineChild_HBM Utilization_0"));
+  ASSERT_TRUE(last_selected.contains(kEventSelectedIndex));
+  EXPECT_EQ(std::any_cast<int>(last_selected.at(kEventSelectedIndex)), -1);
+  EXPECT_EQ(std::any_cast<std::string>(last_selected.at(kEventSelectedName)),
+            "HBM Utilization");
+  EXPECT_EQ(
+      std::any_cast<std::string>(last_selected.at(kEventSelectedTrackName)),
+      "HBM Utilization");
+  EXPECT_EQ(
+      std::any_cast<std::string>(last_selected.at(kEventSelectedTrackType)),
+      "counter");
+  EXPECT_DOUBLE_EQ(std::any_cast<double>(last_selected.at(kEventSelectedStart)),
+                   20.0);
+  EXPECT_EQ(std::any_cast<std::string>(
+                last_selected.at(kEventSelectedStartFormatted)),
+            timeline_.FormatRulerLabel(20.0, /*tick_interval=*/0.0));
+  EXPECT_DOUBLE_EQ(
+      std::any_cast<double>(last_selected.at(kEventSelectedDuration)), 0.0);
+  EXPECT_EQ(std::any_cast<std::string>(
+                last_selected.at(kEventSelectedDurationFormatted)),
+            FormatDuration(0.0, TimeAxisUnit::kTime));
+  EXPECT_DOUBLE_EQ(
+      std::any_cast<double>(last_selected.at(kEventSelectedCounterValue)),
+      0.75);
+  EXPECT_EQ(
+      std::any_cast<std::string>(last_selected.at(kEventSelectedCounterSeries)),
+      "util");
+  EXPECT_EQ(
+      std::any_cast<std::string>(last_selected.at(kEventSelectedCounterUnit)),
+      kCounterUnitFraction);
+
+  last_selected.clear();
+  ASSERT_TRUE(click_counter_track("TimelineChild_Memory Bytes_1"));
+  EXPECT_EQ(
+      std::any_cast<std::string>(last_selected.at(kEventSelectedTrackType)),
+      "counter");
+  EXPECT_DOUBLE_EQ(
+      std::any_cast<double>(last_selected.at(kEventSelectedCounterValue)),
+      2048.0);
+  EXPECT_EQ(
+      std::any_cast<std::string>(last_selected.at(kEventSelectedCounterUnit)),
+      kCounterUnitBytes);
+  EXPECT_FALSE(last_selected.contains(kEventSelectedCounterSeries));
+
+  last_selected.clear();
+  ASSERT_TRUE(click_counter_track("TimelineChild_Plain Counter_2"));
+  EXPECT_EQ(
+      std::any_cast<std::string>(last_selected.at(kEventSelectedTrackType)),
+      "counter");
+  EXPECT_DOUBLE_EQ(
+      std::any_cast<double>(last_selected.at(kEventSelectedCounterValue)),
+      42.5);
+  EXPECT_FALSE(last_selected.contains(kEventSelectedCounterUnit));
+  EXPECT_FALSE(last_selected.contains(kEventSelectedCounterSeries));
+
+  timeline_.set_event_tooltip_enabled(false);
+  last_selected.clear();
+  ASSERT_TRUE(click_counter_track("TimelineChild_HBM Utilization_0"));
+  EXPECT_EQ(
+      std::any_cast<std::string>(last_selected.at(kEventSelectedTrackType)),
+      "counter");
+  EXPECT_DOUBLE_EQ(std::any_cast<double>(last_selected.at("stepStartBundle")),
+                   20.0);
+  EXPECT_GE(std::any_cast<double>(last_selected.at(kEventSelectedStart)), 20.0);
+  EXPECT_FALSE(last_selected.contains(kEventSelectedCounterSeries));
+  EXPECT_FALSE(last_selected.contains(kEventSelectedCounterUnit));
+}
+
 TEST_F(RealTimelineImGuiFixture, ClickEmptyAreaClearsSelectionIndices) {
   FlameChartTimelineData data;
   data.groups.push_back({.name = "Group 1",
@@ -18124,6 +18253,64 @@ TEST(TimelineTest, CalculateAndEmitMetricsEscapesSpecialAndNonAsciiNames) {
   EXPECT_EQ(parsed["counters"][0]["series"].get<std::string>(), kSeriesName);
   EXPECT_DOUBLE_EQ(parsed["counters"][0]["time"].get<double>(), 15.0);
   EXPECT_DOUBLE_EQ(parsed["counters"][0]["value"].get<double>(), 42.5);
+}
+
+TEST(TimelineTest, CalculateAndEmitMetricsOmitsNonFiniteCounterPoints) {
+  ColorPalette palette = ColorPalette::Default();
+  Timeline timeline(palette);
+  FlameChartTimelineData data;
+  data.entry_names = {"op_a"};
+  data.entry_start_times = {10.0};
+  data.entry_total_times = {5.0};
+  data.entry_self_times = {5.0};
+  data.groups.push_back({.type = Group::Type::kCounter,
+                         .name = "Power \"PL4\"\\n",
+                         .start_level = 0,
+                         .nesting_level = 0,
+                         .expanded = true});
+  constexpr double kNan = std::numeric_limits<double>::quiet_NaN();
+  constexpr double kInf = std::numeric_limits<double>::infinity();
+  CounterData counter_data;
+  counter_data.timestamps = {10.0, 20.0, 30.0, kNan, kInf, 40.0};
+  counter_data.values = {kNan, kInf, -kInf, 50.0, 60.0, 42.5};
+  counter_data.min_value = 0.0;
+  counter_data.max_value = 100.0;
+  counter_data.event_stats = "series\t\"w\"";
+  data.counter_data_by_group_index[0] = std::move(counter_data);
+  timeline.SetTimelineData(std::move(data));
+
+  std::string json;
+  timeline.set_event_callback([&](absl::string_view, const EventData& d) {
+    if (auto it = d.find(kEventsSelectedData); it != d.end()) {
+      json = std::any_cast<std::string>(it->second);
+    }
+  });
+  SetSelectedEventIndices(timeline, {0});
+  timeline.selected_counter_points_for_test() = {
+      {-1, 0}, {99, 0}, {0, -1}, {0, 99}, {0, 0},
+      {0, 1},  {0, 2},  {0, 3},  {0, 4},  {0, 5},
+  };
+  timeline.CalculateAndEmitMetrics_for_test();
+  nlohmann::json parsed =
+      nlohmann::json::parse(json, /*cb=*/nullptr, /*allow_exceptions=*/false);
+  ASSERT_FALSE(parsed.is_discarded()) << "Invalid JSON: " << json;
+  ASSERT_EQ(parsed["metrics"].size(), 1);
+  ASSERT_EQ(parsed["counters"].size(), 1);
+  EXPECT_EQ(parsed["counters"][0]["counter"].get<std::string>(),
+            "Power \"PL4\"\\n");
+  EXPECT_EQ(parsed["counters"][0]["series"].get<std::string>(),
+            "series\t\"w\"");
+  EXPECT_DOUBLE_EQ(parsed["counters"][0]["time"].get<double>(), 40.0);
+  EXPECT_DOUBLE_EQ(parsed["counters"][0]["value"].get<double>(), 42.5);
+
+  json.clear();
+  timeline.selected_event_indices_for_test().clear();
+  timeline.selected_counter_points_for_test() = {{0, 0}, {0, 1}, {0, 3}};
+  timeline.CalculateAndEmitMetrics_for_test();
+  nlohmann::json all_non_finite =
+      nlohmann::json::parse(json, /*cb=*/nullptr, /*allow_exceptions=*/false);
+  ASSERT_FALSE(all_non_finite.is_discarded()) << "Invalid JSON: " << json;
+  EXPECT_TRUE(all_non_finite["counters"].empty());
 }
 
 TEST_F(MockTimelineImGuiFixture, GetEventSelected_EmptyGroups) {

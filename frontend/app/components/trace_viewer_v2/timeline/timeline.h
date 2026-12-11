@@ -1934,6 +1934,9 @@ class Timeline {
 
   Pixel GetGroupTop(const Group* group) const;
   Pixel GetGroupBottom(const Group* group) const;
+  // Returns the height of the row of the section header `header`. The "Hidden"
+  // and "Pinned" headers have no row while their sections have no processes.
+  Pixel HeaderRowHeight(const Group* header) const;
   // Returns the index of `group` in `timeline_data_.groups`, or -1 for
   // nullptr, the virtual section headers, and any other pointer outside the
   // vector.

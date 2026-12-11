@@ -88,6 +88,42 @@ PlaneKind ClassifyPlane(absl::string_view plane_name) {
   return PlaneKind::kIgnored;
 }
 
+std::vector<ColumnSpec> TraceEventColumns(const FieldIndices& indices) {
+  return {
+      ColumnSpec(indices.device, kDevice),
+      ColumnSpec(indices.stream_id, kStreamId),
+      ColumnSpec(indices.thread_id, kThreadId),
+      ColumnSpec(indices.thread_name, kThreadName),
+      ColumnSpec(indices.correlation_id, kCorrelationId),
+      ColumnSpec(indices.kernel_name, kKernelName),
+      ColumnSpec(indices.kernel_details, kKernelDetails),
+      ColumnSpec(indices.tf_op_name, kTfOpName),
+      ColumnSpec(indices.tf_op_type, kTfOpType),
+      ColumnSpec(indices.hlo_op, kHloOp),
+      ColumnSpec(indices.hlo_module, kHloModule),
+      ColumnSpec(indices.start_ns, kStartNs),
+      ColumnSpec(indices.end_ns, kEndNs),
+      ColumnSpec(indices.self_time_ns, kSelfTimeNs),
+      ColumnSpec(indices.step, kStep),
+      ColumnSpec(indices.category, kCategory),
+      ColumnSpec(indices.flops, kFlops),
+      ColumnSpec(indices.memory_accessed, kMemoryAccessed),
+      ColumnSpec(indices.input_tensors, kInputTensors),
+      ColumnSpec(indices.output_tensors, kOutputTensors),
+      ColumnSpec(indices.trace_args, kTraceArgs),
+      ColumnSpec(indices.hlo_fingerprint, kHloFingerprint),
+      ColumnSpec(indices.flow, kFlow),
+      ColumnSpec(indices.source_line, kSourceLine),
+      ColumnSpec(indices.dcn_src_slice_id, kDcnSrcSliceId),
+      ColumnSpec(indices.dcn_dst_slice_id, kDcnDstSliceId),
+      ColumnSpec(indices.dcn_src_logical_device_id, kDcnSrcLogicalDeviceId),
+      ColumnSpec(indices.dcn_dst_logical_device_id, kDcnDstLogicalDeviceId),
+      ColumnSpec(indices.dcn_collective_name, kDcnCollectiveName),
+      ColumnSpec(indices.dcn_duration_us, kDcnDurationUs),
+      ColumnSpec(indices.dcn_payload_size_bytes, kDcnPayloadSizeBytes),
+  };
+}
+
 absl::string_view GetTpuDeviceName(absl::string_view plane_name) {
   absl::string_view device_name = plane_name;
   absl::ConsumePrefix(&device_name, "/device:");

@@ -1339,5 +1339,15 @@ TEST(XSpaceParserTest, ParsesTpuNonCoreChipPlanesWithParallelExecutor) {
                                    "#Chip2 HBM 0", "#Chip3 HBM 0"));
 }
 
+TEST(XSpaceParserTest, TraceEventColumnsRegistersAndMatchesInternalColumns) {
+  Schema schema;
+  const std::vector<ColumnSpec> columns = TraceEventColumns(schema);
+  EXPECT_EQ(schema.size(), 31);
+  EXPECT_EQ(columns.size(), 31);
+  EXPECT_EQ(columns,
+            internal::TraceEventColumns(internal::FieldIndices(schema)));
+  EXPECT_EQ(schema.size(), 31);
+}
+
 }  // namespace
 }  // namespace xprof::events_db

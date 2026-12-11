@@ -551,5 +551,27 @@ TEST(ColumnTest, SetFromRecord) {
   EXPECT_TRUE(list_array->IsNull(2));
 }
 
+TEST(ColumnTest, SetTreatsMismatchedFieldTypeAsNull) {
+  Schema schema;
+  const FieldIndex field = schema.RegisterFieldName("value");
+  Column<int64_t> int_col(TypedFieldIndex<int64_t>(field), "value", 2);
+
+  Record matching_record;
+  matching_record.SetInt64(field, 42);
+  int_col.Set(matching_record, 0);
+
+  Record mismatched_record;
+  mismatched_record.SetString(field, "not_an_int");
+  int_col.Set(mismatched_record, 1);
+
+  ASSERT_OK_AND_ASSIGN(std::shared_ptr<arrow::Array> arr,
+                       int_col.ToArrowArray(2));
+  const std::shared_ptr<arrow::Int64Array> int_array =
+      std::static_pointer_cast<arrow::Int64Array>(arr);
+  EXPECT_TRUE(int_array->IsValid(0));
+  EXPECT_EQ(int_array->Value(0), 42);
+  EXPECT_TRUE(int_array->IsNull(1));
+}
+
 }  // namespace
 }  // namespace xprof::events_db::internal

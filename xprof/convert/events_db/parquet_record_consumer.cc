@@ -14,20 +14,25 @@ limitations under the License.
 
 #include <array>
 #include <atomic>
+#include <cstddef>
 #include <cstdint>
-#include <functional>
 #include <limits>
 #include <memory>
 #include <optional>
 #include <string>
 #include <tuple>
+#include <type_traits>
 #include <utility>
+#include <variant>
 #include <vector>
 
+#include "absl/container/flat_hash_set.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
+#include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
 #include "absl/synchronization/mutex.h"
+#include "absl/types/span.h"
 #include "arrow/api.h"  // from @arrow
 #include "arrow/io/api.h"  // from @arrow  // IWYU pragma: keep
 #include "parquet/arrow/writer.h"  // from @arrow
@@ -44,63 +49,182 @@ limitations under the License.
 namespace xprof::events_db {
 namespace {
 
-auto CreateColumns(const internal::FieldIndices& indices, uint32_t batch_size) {
-#define MAKE_COLUMN(name) internal::Column(indices.name, #name, batch_size)
-  return std::make_tuple(
-      MAKE_COLUMN(device), MAKE_COLUMN(stream_id), MAKE_COLUMN(thread_id),
-      MAKE_COLUMN(thread_name), MAKE_COLUMN(correlation_id),
-      MAKE_COLUMN(kernel_name), MAKE_COLUMN(kernel_details),
-      MAKE_COLUMN(tf_op_name), MAKE_COLUMN(tf_op_type), MAKE_COLUMN(hlo_op),
-      MAKE_COLUMN(hlo_module), MAKE_COLUMN(start_ns), MAKE_COLUMN(end_ns),
-      MAKE_COLUMN(self_time_ns), MAKE_COLUMN(step), MAKE_COLUMN(category),
-      MAKE_COLUMN(flops), MAKE_COLUMN(memory_accessed),
-      MAKE_COLUMN(input_tensors), MAKE_COLUMN(output_tensors),
-      MAKE_COLUMN(trace_args), MAKE_COLUMN(hlo_fingerprint), MAKE_COLUMN(flow),
-      MAKE_COLUMN(source_line), MAKE_COLUMN(dcn_src_slice_id),
-      MAKE_COLUMN(dcn_dst_slice_id), MAKE_COLUMN(dcn_src_logical_device_id),
-      MAKE_COLUMN(dcn_dst_logical_device_id), MAKE_COLUMN(dcn_collective_name),
-      MAKE_COLUMN(dcn_duration_us), MAKE_COLUMN(dcn_payload_size_bytes));
-#undef MAKE_COLUMN
+template <typename T>
+struct PositionedColumn {
+  using ValueType = T;
+  internal::Column<T> column;
+  size_t output_pos;
+};
+
+template <typename T>
+struct TypeTag {
+  using type = T;
+};
+
+template <typename Variant>
+struct ColumnBucketsFor;
+
+template <typename... Ts>
+struct ColumnBucketsFor<std::variant<std::monostate, Ts...>> {
+  using type = std::tuple<std::vector<PositionedColumn<Ts>>...>;
+};
+
+using ColumnBuckets = ColumnBucketsFor<FieldValue>::type;
+
+template <typename Fn, size_t... Is>
+bool DispatchFieldTypeImpl(FieldType type, Fn&& fn,
+                           std::index_sequence<Is...>) {
+  const size_t target = static_cast<size_t>(type);
+  auto try_index = [&](auto index_constant) -> bool {
+    constexpr size_t kIdx = decltype(index_constant)::value + 1;
+    if (target != kIdx) return false;
+    fn(TypeTag<std::variant_alternative_t<kIdx, FieldValue>>{});
+    return true;
+  };
+  return (try_index(std::integral_constant<size_t, Is>{}) || ...);
 }
 
-using ColumnsType =
-    decltype(CreateColumns(std::declval<internal::FieldIndices>(), 0));
+template <typename Fn>
+bool DispatchFieldType(FieldType type, Fn&& fn) {
+  return DispatchFieldTypeImpl(
+      type, std::forward<Fn>(fn),
+      std::make_index_sequence<std::variant_size_v<FieldValue> - 1>{});
+}
 
-std::shared_ptr<arrow::Schema> CreateArrowSchema(const ColumnsType& columns) {
-  arrow::FieldVector fields(std::apply(
-      [&](auto&... cols) { return arrow::FieldVector{cols.ToArrowField()...}; },
-      columns));
+absl::Status ValidateOptions(const ParquetExportOptions& options) {
+  if (options.batch_size.has_value() && *options.batch_size == 0) {
+    return absl::InvalidArgumentError("batch_size must be positive.");
+  }
+  if (options.compression_level.has_value() &&
+      !options.compression_type.has_value()) {
+    return absl::InvalidArgumentError(
+        "compression_level requires compression_type to be set.");
+  }
+  return absl::OkStatus();
+}
+
+absl::StatusOr<std::shared_ptr<arrow::DataType>> ArrowTypeForFieldType(
+    FieldType type) {
+  std::shared_ptr<arrow::DataType> arrow_type;
+  if (DispatchFieldType(type, [&](auto tag) {
+        arrow_type = internal::GetArrowType<typename decltype(tag)::type>();
+      })) {
+    return arrow_type;
+  }
+  return absl::InvalidArgumentError(
+      absl::StrCat("Unrecognized FieldType: ", static_cast<int>(type)));
+}
+
+absl::StatusOr<std::shared_ptr<arrow::Schema>> ValidateAndCreateArrowSchema(
+    absl::Span<const ColumnSpec> columns) {
+  if (columns.empty()) {
+    return absl::InvalidArgumentError("columns must not be empty.");
+  }
+  absl::flat_hash_set<absl::string_view> seen_names;
+  seen_names.reserve(columns.size());
+  absl::flat_hash_set<FieldIndex> seen_fields;
+  seen_fields.reserve(columns.size());
+  arrow::FieldVector fields;
+  fields.reserve(columns.size());
+
+  for (size_t i = 0; i < columns.size(); ++i) {
+    const ColumnSpec& col = columns[i];
+    if (!col.field.is_valid()) {
+      return absl::InvalidArgumentError(
+          absl::StrCat("Column at index ", i, " has an invalid FieldIndex."));
+    }
+    if (col.name.empty()) {
+      return absl::InvalidArgumentError(
+          absl::StrCat("Column at index ", i, " has an empty name."));
+    }
+    TF_ASSIGN_OR_RETURN(std::shared_ptr<arrow::DataType> arrow_type,
+                        ArrowTypeForFieldType(col.type));
+    if (!seen_names.insert(col.name).second) {
+      return absl::InvalidArgumentError(
+          absl::StrCat("Duplicate column name: '", col.name, "'."));
+    }
+    if (!seen_fields.insert(col.field).second) {
+      return absl::InvalidArgumentError(
+          absl::StrCat("Duplicate FieldIndex for column: '", col.name, "'."));
+    }
+    fields.push_back(
+        arrow::field(col.name, std::move(arrow_type), /*nullable=*/true));
+  }
   return arrow::schema(std::move(fields));
 }
 
+template <typename T>
+void AppendBucketColumn(ColumnBuckets& buckets, FieldIndex field,
+                        absl::string_view name, uint32_t batch_size,
+                        size_t output_pos) {
+  std::get<std::vector<PositionedColumn<T>>>(buckets).push_back(
+      PositionedColumn<T>{
+          internal::Column<T>(TypedFieldIndex<T>(field), name, batch_size),
+          output_pos});
+}
+
+ColumnBuckets CreateColumnBuckets(absl::Span<const ColumnSpec> columns,
+                                  uint32_t batch_size) {
+  std::array<size_t, std::variant_size_v<FieldValue>> counts{};
+  for (const ColumnSpec& col : columns) {
+    ++counts[static_cast<size_t>(col.type)];
+  }
+  ColumnBuckets buckets;
+  auto reserve_bucket = [&](auto& vec) {
+    using ValueT = typename std::decay_t<decltype(vec)>::value_type::ValueType;
+    vec.reserve(counts[static_cast<size_t>(FieldTypeOf<ValueT>())]);
+  };
+  std::apply([&](auto&... bucket) { (reserve_bucket(bucket), ...); }, buckets);
+
+  for (size_t pos = 0; pos < columns.size(); ++pos) {
+    const ColumnSpec& col = columns[pos];
+    DispatchFieldType(col.type, [&](auto tag) {
+      AppendBucketColumn<typename decltype(tag)::type>(
+          buckets, col.field, col.name, batch_size, pos);
+    });
+  }
+  return buckets;
+}
+
 struct Batch {
-  Batch(const internal::FieldIndices& indices, uint32_t batch_size)
-      : columns(CreateColumns(indices, batch_size)) {}
+  Batch(absl::Span<const ColumnSpec> columns, uint32_t batch_size)
+      : buckets(CreateColumnBuckets(columns, batch_size)),
+        num_columns(columns.size()) {}
 
   void Fill(Record& record, uint32_t index) {
-    std::apply([&](auto&... cols) { (cols.Set(record, index), ...); }, columns);
+    auto fill_bucket = [&](auto& cols) {
+      for (auto& entry : cols) {
+        entry.column.Set(record, index);
+      }
+    };
+    std::apply([&](auto&... bucket) { (fill_bucket(bucket), ...); }, buckets);
   }
 
   absl::StatusOr<std::vector<std::shared_ptr<arrow::Array>>> ToArrowArrays(
       uint32_t count) const {
-    std::vector<std::shared_ptr<arrow::Array>> arrays;
-    arrays.reserve(std::tuple_size_v<ColumnsType>);
+    std::vector<std::shared_ptr<arrow::Array>> arrays(num_columns);
     absl::Status status = absl::OkStatus();
-    auto append = [&](const auto& column) {
-      if (!status.ok()) return;
-      absl::StatusOr<std::shared_ptr<arrow::Array>> array =
-          column.ToArrowArray(count);
-      if (array.ok())
-        arrays.push_back(std::move(*array));
-      else
-        status = array.status();
+    auto convert_bucket = [&](const auto& cols) {
+      for (const auto& entry : cols) {
+        if (!status.ok()) return;
+        absl::StatusOr<std::shared_ptr<arrow::Array>> array =
+            entry.column.ToArrowArray(count);
+        if (array.ok()) {
+          arrays[entry.output_pos] = std::move(*array);
+        } else {
+          status = array.status();
+          return;
+        }
+      }
     };
-    std::apply([&](const auto&... cols) { (append(cols), ...); }, columns);
+    std::apply([&](const auto&... bucket) { (convert_bucket(bucket), ...); },
+               buckets);
     TF_RETURN_IF_ERROR(status);
     return arrays;
   }
 
-  ColumnsType columns;
+  ColumnBuckets buckets;
+  size_t num_columns;
   std::atomic<uint32_t> ready_count{0};
 };
 
@@ -113,8 +237,8 @@ DefaultParquetWriterExecutorFactory() {
 }
 
 struct ParquetRecordConsumer::Impl {
-  Impl(const internal::FieldIndices& indices, absl::string_view file_path,
-       tensorflow::profiler::ExecutorFactoryRef executor_factory,
+  Impl(absl::Span<const ColumnSpec> columns, absl::string_view file_path,
+       std::unique_ptr<tensorflow::profiler::Executor> executor,
        ParquetExportOptions options,
        std::shared_ptr<arrow::Schema> arrow_schema,
        std::shared_ptr<internal::TslArrowOutputStream> outfile,
@@ -122,12 +246,11 @@ struct ParquetRecordConsumer::Impl {
       : file_path(file_path),
         options(std::move(options)),
         batch_size(this->options.batch_size.value_or(1 << 16)),
-        indices(indices),
-        executor(executor_factory()),
+        executor(std::move(executor)),
         arrow_schema(std::move(arrow_schema)),
         outfile(std::move(outfile)),
         file_writer(std::move(file_writer)),
-        batches{Batch(indices, batch_size), Batch(indices, batch_size)} {}
+        batches{Batch(columns, batch_size), Batch(columns, batch_size)} {}
 
   ~Impl() { executor->JoinAll(); }
 
@@ -137,7 +260,7 @@ struct ParquetRecordConsumer::Impl {
     while (seq != options.max_record_count.value_or(
                       std::numeric_limits<uint64_t>::max()) &&
            !record_count.compare_exchange_weak(seq, seq + 1,
-                                               std::memory_order_relaxed,
+                                               std::memory_order_release,
                                                std::memory_order_relaxed))
       continue;
     if (options.max_record_count.has_value() &&
@@ -255,7 +378,6 @@ struct ParquetRecordConsumer::Impl {
   const std::string file_path;
   const ParquetExportOptions options;
   const uint32_t batch_size;
-  const internal::FieldIndices indices;
   const std::unique_ptr<tensorflow::profiler::Executor> executor;
   const std::shared_ptr<arrow::Schema> arrow_schema;
   const std::shared_ptr<internal::TslArrowOutputStream> outfile;
@@ -279,17 +401,23 @@ absl::StatusOr<ParquetRecordConsumer> ParquetRecordConsumer::Build(
     Schema& schema, absl::string_view file_path,
     tensorflow::profiler::ExecutorFactoryRef executor_factory,
     ParquetExportOptions options) {
-  if (options.batch_size.has_value() && *options.batch_size == 0) {
-    return absl::InvalidArgumentError("batch_size must be positive.");
+  TF_RETURN_IF_ERROR(ValidateOptions(options));
+  const internal::FieldIndices indices(schema);
+  return Build(internal::TraceEventColumns(indices), file_path,
+               executor_factory, std::move(options));
+}
+
+absl::StatusOr<ParquetRecordConsumer> ParquetRecordConsumer::Build(
+    absl::Span<const ColumnSpec> columns, absl::string_view file_path,
+    tensorflow::profiler::ExecutorFactoryRef executor_factory,
+    ParquetExportOptions options) {
+  TF_RETURN_IF_ERROR(ValidateOptions(options));
+  TF_ASSIGN_OR_RETURN(std::shared_ptr<arrow::Schema> arrow_schema,
+                      ValidateAndCreateArrowSchema(columns));
+  std::unique_ptr<tensorflow::profiler::Executor> executor = executor_factory();
+  if (executor == nullptr) {
+    return absl::InvalidArgumentError("executor_factory returned nullptr.");
   }
-  if (options.compression_level.has_value() &&
-      !options.compression_type.has_value()) {
-    return absl::InvalidArgumentError(
-        "compression_level requires compression_type to be set.");
-  }
-  internal::FieldIndices indices(schema);
-  std::shared_ptr<arrow::Schema> arrow_schema =
-      CreateArrowSchema(CreateColumns(indices, 0));
   TF_ASSIGN_OR_RETURN(std::shared_ptr<internal::TslArrowOutputStream> outfile,
                       internal::TslArrowOutputStream::Open(file_path));
   // `parquet::WriterProperties` is defined in `parquet/properties.h` and
@@ -310,7 +438,7 @@ absl::StatusOr<ParquetRecordConsumer> ParquetRecordConsumer::Build(
                           *arrow_schema, arrow::default_memory_pool(), outfile,
                           std::move(writer_properties))));
   return ParquetRecordConsumer(std::make_unique<Impl>(
-      indices, file_path, executor_factory, std::move(options),
+      columns, file_path, std::move(executor), std::move(options),
       std::move(arrow_schema), std::move(outfile), std::move(file_writer)));
 }
 
@@ -331,6 +459,11 @@ absl::StatusOr<StepControl> ParquetRecordConsumer::Consume(Record& record) {
 absl::Status ParquetRecordConsumer::Finalize(
     const absl::StatusOr<ParseStatus>& result) {
   return impl_->Finalize(result);
+}
+
+uint64_t ParquetRecordConsumer::record_count() const {
+  return impl_ != nullptr ? impl_->record_count.load(std::memory_order_acquire)
+                          : 0;
 }
 
 }  // namespace xprof::events_db

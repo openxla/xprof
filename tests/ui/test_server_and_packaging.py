@@ -1959,6 +1959,23 @@ class HarnessInvariantsAndConftestTest(unittest.TestCase):
         network=empty_net,
         diff_hash="h",
     )
+    style_wp = sxs_diff_engine.WaypointDiff(
+        journey_name="j",
+        waypoint_name="00_overview",
+        visual=sxs_diff_engine.VisualDiff(
+            diff_ratio=0.0,
+            total_pixels=100,
+            diff_pixels=0,
+        ),
+        dom=empty_dom,
+        network=empty_net,
+        diff_hash="h",
+        style_tokens=sxs_diff_engine.StyleTokenDiff(
+            has_changes=True,
+            changed={"--mat-sys-primary": ("#0b57d0", "#1a73e8")},
+            diff_digest="abc",
+        ),
+    )
     # pylint: disable=protected-access
     self.assertIn(
         "mask: Mask covers >50% of page", sxs_mod._describe_divergence(mask_wp)
@@ -1967,6 +1984,17 @@ class HarnessInvariantsAndConftestTest(unittest.TestCase):
         "decode: cannot identify image file",
         sxs_mod._describe_divergence(decode_wp),
     )
+    self.assertIn(
+        "style_tokens: 1 changed (--mat-sys-primary)",
+        sxs_mod._describe_divergence(style_wp),
+    )
+    ab_banner = sxs_mod._format_failure_banner(
+        "j", ["00_overview -> style_tokens: 1 changed"], is_ab_comparison=True
+    )
+    self.assertIn(
+        "VISUAL / DOM / STYLE TOKEN / NETWORK DIFF DETECTED", ab_banner
+    )
+    self.assertIn("style token table", ab_banner)
     # pylint: enable=protected-access
 
   def test_new_nav_multihost_memory_profile_and_overview_host_resolution(

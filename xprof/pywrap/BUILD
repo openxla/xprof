@@ -87,6 +87,7 @@ py_test(
     name = "profiler_wrapper_test",
     srcs = ["profiler_wrapper_test.py"],
     tags = ["no_oss"],
+    # type_checking = False,
     deps = [
         ":_pywrap_profiler_plugin",
         "//third_party/py/absl:app",

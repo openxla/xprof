@@ -10,6 +10,7 @@ py_library(
         "__init__.py",
         "xprof_py_runner.py",
     ],
+    # type_checking = False,
     deps = [
         "//third_party/py/absl:app",
         "//third_party/py/matplotlib",
@@ -22,6 +23,7 @@ py_library(
 py_binary(
     name = "xprof_py_runner",
     srcs = ["xprof_py_runner.py"],
+    # type_checking = False,
     deps = [
         ":xprof_py_runner_lib",
     ],
@@ -31,6 +33,7 @@ py_test(
     name = "xprof_py_runner_test",
     size = "small",
     srcs = ["xprof_py_runner_test.py"],
+    # type_checking = False,
     deps = [
         ":xprof_py_runner_lib",
         "//third_party/py/matplotlib",

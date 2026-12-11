@@ -24,6 +24,7 @@ py_binary(
         "data/profile_demo.tensorflow_stats.pb",
     ],
     # strict_deps = False,
+    # type_checking = False,
     deps = [
         "//:expect_tensorflow_installed",
         "//plugin/xprof:profile_plugin",

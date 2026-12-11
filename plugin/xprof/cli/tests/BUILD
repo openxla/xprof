@@ -6,6 +6,7 @@ package(default_visibility = ["//plugin/xprof:__subpackages__"])
 py_test(
     name = "oss_kernel_stats_tools_test",
     srcs = ["oss_kernel_stats_tools_test.py"],
+    # type_checking = False,
     visibility = ["//visibility:public"],
     deps = [
         "//plugin/xprof/cli/internal:decorators",
@@ -19,6 +20,7 @@ py_test(
 py_test(
     name = "hlo_shape_utils_test",
     srcs = ["hlo_shape_utils_test.py"],
+    # type_checking = False,
     visibility = ["//visibility:public"],
     deps = [
         "//plugin/xprof/cli/internal:hlo_shape_utils",
@@ -30,6 +32,7 @@ py_test(
 py_test(
     name = "hlo_graph_db_test",
     srcs = ["hlo_graph_db_test.py"],
+    # type_checking = False,
     deps = [
         "//plugin/xprof/cli/internal:hlo_graph_db",
         "@absl_py//absl/testing:absltest",
@@ -39,6 +42,7 @@ py_test(
 py_test(
     name = "xplane_event_query_test",
     srcs = ["xplane_event_query_test.py"],
+    # type_checking = False,
     visibility = ["//visibility:public"],
     deps = [
         "//plugin/xprof/cli/internal:xplane_event_query",
@@ -50,6 +54,7 @@ py_test(
 py_test(
     name = "async_overlap_test",
     srcs = ["async_overlap_test.py"],
+    # type_checking = False,
     visibility = ["//visibility:public"],
     deps = [
         "//plugin/xprof/cli/internal:async_overlap",
@@ -109,6 +114,7 @@ py_test(
 py_test(
     name = "check_host_boundness_tool_test",
     srcs = ["check_host_boundness_tool_test.py"],
+    # type_checking = False,
     visibility = ["//visibility:public"],
     deps = [
         "//plugin/xprof/cli/internal:decorators",
@@ -123,6 +129,7 @@ py_test(
 py_test(
     name = "get_memory_profile_tool_test",
     srcs = ["get_memory_profile_tool_test.py"],
+    # type_checking = False,
     visibility = ["//visibility:public"],
     deps = [
         "//plugin/xprof/cli/internal:decorators",
@@ -136,6 +143,7 @@ py_test(
 py_test(
     name = "get_peak_allocations_tool_test",
     srcs = ["get_peak_allocations_tool_test.py"],
+    # type_checking = False,
     visibility = ["//visibility:public"],
     deps = [
         "//plugin/xprof/cli/internal:decorators",
@@ -149,6 +157,7 @@ py_test(
 py_test(
     name = "get_perf_counters_tool_test",
     srcs = ["get_perf_counters_tool_test.py"],
+    # type_checking = False,
     visibility = ["//visibility:public"],
     deps = [
         "//plugin/xprof/cli/internal:decorators",
@@ -162,6 +171,7 @@ py_test(
 py_test(
     name = "get_step_trace_tool_test",
     srcs = ["get_step_trace_tool_test.py"],
+    # type_checking = False,
     visibility = ["//visibility:public"],
     deps = [
         "//plugin/xprof/cli/internal:decorators",
@@ -175,6 +185,7 @@ py_test(
 py_test(
     name = "get_top_hlo_ops_tool_test",
     srcs = ["get_top_hlo_ops_tool_test.py"],
+    # type_checking = False,
     visibility = ["//visibility:public"],
     deps = [
         "//plugin/xprof/cli/internal:decorators",
@@ -206,6 +217,7 @@ py_test(
 py_test(
     name = "get_kpi_metrics_tool_test",
     srcs = ["get_kpi_metrics_tool_test.py"],
+    # type_checking = False,
     visibility = ["//visibility:public"],
     deps = [
         "//plugin/xprof/cli/internal:decorators",
@@ -221,6 +233,7 @@ py_test(
 py_test(
     name = "get_roofline_model_tool_test",
     srcs = ["get_roofline_model_tool_test.py"],
+    # type_checking = False,
     visibility = ["//visibility:public"],
     deps = [
         "//plugin/xprof/cli/internal:decorators",
@@ -234,6 +247,7 @@ py_test(
 py_test(
     name = "get_overview_tool_test",
     srcs = ["get_overview_tool_test.py"],
+    # type_checking = False,
     visibility = ["//visibility:public"],
     deps = [
         "//plugin/xprof/cli/internal:decorators",
@@ -315,6 +329,7 @@ py_test(
 py_test(
     name = "get_utilization_viewer_tool_test",
     srcs = ["get_utilization_viewer_tool_test.py"],
+    # type_checking = False,
     visibility = ["//visibility:public"],
     deps = [
         "//plugin/xprof/cli/internal:decorators",
@@ -328,6 +343,7 @@ py_test(
 py_test(
     name = "decorators_test",
     srcs = ["decorators_test.py"],
+    # type_checking = False,
     visibility = ["//visibility:public"],
     deps = [
         "//plugin/xprof/cli/internal:decorators",
@@ -338,6 +354,7 @@ py_test(
 py_test(
     name = "oss_xprof_client_test",
     srcs = ["oss_xprof_client_test.py"],
+    # type_checking = False,
     visibility = ["//visibility:public"],
     deps = [
         "//plugin/xprof/cli/internal:decorators",
@@ -446,6 +463,7 @@ py_test(
 py_library(
     name = "oracles",
     srcs = ["e2e/oracles.py"],
+    # type_checking = False,
     visibility = ["//visibility:public"],
     deps = [
         "//plugin/xprof/cli/internal/oss:xplane_tools",
@@ -458,6 +476,7 @@ py_test(
     data = [
         "//xprof:demo_traces",
     ],
+    # type_checking = False,
     visibility = ["//visibility:public"],
     deps = [
         ":oracles",
@@ -482,6 +501,7 @@ py_test(
     data = [
         "//xprof:demo_traces",
     ],
+    # type_checking = False,
     visibility = ["//visibility:public"],
     deps = [
         "//plugin/xprof/cli:xprof_cli_lib",
@@ -503,6 +523,7 @@ py_test(
     data = [
         "//xprof:demo_traces",
     ],
+    # type_checking = False,
     visibility = ["//visibility:public"],
     deps = [
         "//plugin/xprof/cli:xprof_cli_lib",
@@ -533,6 +554,7 @@ py_test(
     data = [
         "//xprof:demo_traces",
     ],
+    # type_checking = False,
     visibility = ["//visibility:public"],
     deps = [
         ":oracles",
@@ -556,6 +578,7 @@ py_test(
     data = [
         "//xprof:demo_traces",
     ],
+    # type_checking = False,
     visibility = ["//visibility:public"],
     deps = [
         "//plugin/xprof/cli/internal/oss:hlo_tools",

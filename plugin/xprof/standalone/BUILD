@@ -16,6 +16,7 @@ py_library(
     name = "tensorboard_shim",
     srcs = ["tensorboard_shim.py"],
     # strict_deps = False,
+    # type_checking = False,
     deps = [
         ":all_libs",
     ],
@@ -24,6 +25,7 @@ py_library(
 py_library(
     name = "all_libs",
     # strict_deps = False,
+    # type_checking = False,
     deps = [
         ":base_plugin",
         ":context",
@@ -45,6 +47,7 @@ py_library(
     name = "plugin_event_multiplexer",
     srcs = ["plugin_event_multiplexer.py"],
     # strict_deps = False,
+    # type_checking = False,
     deps = [
         ":plugin_asset_util",
         "@pypi//etils",
@@ -55,6 +58,7 @@ py_library(
     name = "data_provider",
     srcs = ["data_provider.py"],
     # strict_deps = False,
+    # type_checking = False,
 )
 
 py_library(
@@ -71,6 +75,7 @@ py_test(
     name = "plugin_asset_util_test",
     srcs = ["plugin_asset_util_test.py"],
     # strict_deps = False,
+    # type_checking = False,
     deps = [
         ":plugin_asset_util",
         "@absl_py//absl/testing:absltest",

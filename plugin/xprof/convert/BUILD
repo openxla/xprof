@@ -13,6 +13,7 @@ package(
 py_library(
     name = "all_libs",
     # strict_deps = False,
+    # type_checking = False,
     deps = [
         ":counter_extractor",
         ":raw_to_tool_data",
@@ -24,6 +25,7 @@ py_library(
     name = "trace_events_json",
     srcs = ["trace_events_json.py"],
     # strict_deps = False,
+    # type_checking = False,
     deps = [
         "@pypi//six",
     ],
@@ -35,6 +37,7 @@ py_test(
     srcs = ["trace_events_json_test.py"],
     main = "trace_events_json_test.py",
     # strict_deps = False,
+    # type_checking = False,
     deps = [
         ":trace_events_json",
         "//:expect_tensorflow_installed",
@@ -51,6 +54,7 @@ py_library(
         "raw_to_tool_data.py",
     ],
     # strict_deps = False,
+    # type_checking = False,
     visibility = visibility,
     deps = [
         ":csv_writer",
@@ -65,12 +69,14 @@ py_library(
     srcs = ["counter_extractor.py"],
     data = ["@org_xprof//xprof/utils:tpu_counter_ids_headers"],
     # strict_deps = False,
+    # type_checking = False,
 )
 
 py_test(
     name = "counter_extractor_test",
     srcs = ["counter_extractor_test.py"],
     # strict_deps = False,
+    # type_checking = False,
     deps = [
         ":counter_extractor",
         "@absl_py//absl/testing:absltest",
@@ -81,6 +87,7 @@ py_test(
     name = "raw_to_tool_data_test",
     srcs = ["raw_to_tool_data_test.py"],
     # strict_deps = False,
+    # type_checking = False,
     deps = [
         ":raw_to_tool_data",
         "//:expect_tensorflow_installed",
@@ -91,11 +98,13 @@ py_library(
     name = "csv_writer",
     srcs = ["csv_writer.py"],
     # strict_deps = False,
+    # type_checking = False,
 )
 
 py_test(
     name = "csv_writer_test",
     srcs = ["csv_writer_test.py"],
     # strict_deps = False,
+    # type_checking = False,
     deps = [":csv_writer"],
 )

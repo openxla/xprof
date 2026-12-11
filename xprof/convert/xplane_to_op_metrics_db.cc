@@ -40,6 +40,7 @@ limitations under the License.
 #include "xla/tsl/profiler/utils/xplane_utils.h"
 #include "xla/tsl/profiler/utils/xplane_visitor.h"
 #include "tsl/profiler/protobuf/xplane.pb.h"
+#include "xprof/convert/gpu_hlo_tracker.h"
 #include "xprof/convert/op_metrics_db_combiner.h"
 #include "xprof/convert/op_stack.h"
 #include "plugin/xprof/protobuf/op_metrics.pb.h"
@@ -56,20 +57,24 @@ namespace {
 using ::tensorflow::profiler::GpuEventStats;
 using ::tsl::profiler::GetDeviceEventTimespan;
 
-struct HLOTracker {
-  uint64_t duration = 0;
-  double vdd_energy_j = 0.0;
-  uint64_t program_id = 0;
-  std::optional<int64_t> group_id;
-  bool is_eager = false;
-  const HloInstructionWrapper* hlo_instruction = nullptr;
-  std::string hlo_op_name;
-  uint64_t flops = 0;
-  uint64_t bytes_accessed = 0;
-  uint64_t occurrences = 0;
-
-  void Reset() { *this = HLOTracker{}; }
-};
+// Returns `stat` as a positive `int64_t`, or `0` otherwise. Negative `int64_t`
+// values, `uint64_t` values exceeding `std::numeric_limits<int64_t>::max()`
+// (such as `UINT64_MAX` sentinels), and non-integer stats return `0` so they
+// cannot override valid op-level costs or wrap negative when assigned to
+// `int64_t` `OpData` fields.
+int64_t PositiveIntStatOrZero(const tsl::profiler::XStatVisitor& stat) {
+  if (stat.ValueCase() == tsl::profiler::XStat::kUint64Value &&
+      stat.UintValue() > 0 &&
+      stat.UintValue() <=
+          static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
+    return static_cast<int64_t>(stat.UintValue());
+  }
+  if (stat.ValueCase() == tsl::profiler::XStat::kInt64Value &&
+      stat.IntValue() > 0) {
+    return stat.IntValue();
+  }
+  return 0;
+}
 
 // Type of a TensorFlow Op activity, which is either beginning or ending an Op.
 enum TfActivityType { kTfOpBegin, kTfOpEnd };
@@ -474,37 +479,6 @@ void ConvertSparseCoreDeviceTraceXPlaneToOpMetricsDb(
   }
 }
 
-void AggregateHloFunc(HLOTracker& current, DeviceOpMetricsDbBuilder& metricDb) {
-  if (current.hlo_instruction == nullptr) return;
-
-  DeviceOpMetricsDbBuilder::OpIdentifier op_id = {
-      .program_id = current.program_id,
-      .name = current.hlo_op_name,
-      .category = current.hlo_instruction->Category(),
-      .provenance = current.hlo_instruction->TfOpName(),
-      .deduplicated_name = current.hlo_instruction->DeduplicatedName(),
-      .long_name = current.hlo_instruction->Expression(),
-      .op_source_info = current.hlo_instruction->SourceInfo(),
-  };
-
-  DeviceOpMetricsDbBuilder::OpData event_data = {
-      .is_eager = current.is_eager,
-      .occurrences = current.occurrences,
-      .time_ps = current.duration,
-      .children_time_ps = 0,
-      .perf_info = current.hlo_instruction->GetPerformanceInfoWrapper(),
-      // TODO: Differentiate flops and model flops to account for data type
-      // variance.
-      .flops = static_cast<int64_t>(current.flops),
-      .bytes_accessed = static_cast<int64_t>(current.bytes_accessed),
-      .model_flops = static_cast<int64_t>(current.flops),
-      .vdd_energy_j = current.vdd_energy_j,
-  };
-
-  metricDb.EnterOp(op_id, event_data);
-  current.Reset();
-}
-
 OpMetricsDb ConvertDeviceTraceXPlaneToOpMetricsDb(
     const XPlane& device_trace, const HloModuleMap& hlo_module_map) {
   OpMetricsDb result;
@@ -515,70 +489,64 @@ OpMetricsDb ConvertDeviceTraceXPlaneToOpMetricsDb(
   int64_t num_tf_ops = 0;
 
   XPlaneVisitor plane = tsl::profiler::CreateTfXPlaneVisitor(&device_trace);
-  HLOTracker current;
   plane.ForEachLine([&](const XLineVisitor& line) {
     if (tsl::profiler::IsDerivedThreadId(line.Id())) return;
+    GpuHloTracker current;
     line.ForEachEvent([&](const XEventVisitor& event) {
       first_op_offset_ps = std::min(first_op_offset_ps, event.OffsetPs());
       last_op_offset_ps = std::max(last_op_offset_ps, event.EndOffsetPs());
 
       GpuEventStats stats(&event);
       if (stats.IsXlaOp()) {
-        const auto* hlo_instruction = GetHloInstruction(
+        const HloInstructionWrapper* hlo_instruction = GetHloInstruction(
             hlo_module_map, stats.program_id, stats.hlo_op_names.back());
-        if (hlo_instruction != nullptr) {
-          if (stats.hlo_op_names.back() != current.hlo_op_name ||
-              !stats.group_id.has_value() ||
-              stats.group_id != current.group_id) {
-            AggregateHloFunc(current, device_op_metrics_db_builder);
-          }
-          if (current.occurrences == 0) {
-            current.hlo_instruction = hlo_instruction;
-            current.hlo_op_name = stats.hlo_op_names.back();
-            current.program_id = *stats.program_id;
-            current.group_id = stats.group_id;
-            current.is_eager = stats.is_eager;
-          }
-          current.occurrences++;
-          current.duration += event.DurationPs();
-          event.ForEachStat(
-              [&current](const tsl::profiler::XStatVisitor& stat) {
-                if (stat.Name() == "vdd_energy_j") {
-                  current.vdd_energy_j += stat.DoubleValue();
-                } else if (stat.Name() == "flops") {
-                  // Store single occurrence value, assume identical for merged
-                  // ops.
-                  current.flops = stat.IntOrUintValue();
-                } else if (stat.Name() == "bytes_accessed") {
-                  current.bytes_accessed = stat.IntOrUintValue();
-                }
-              });
+        if (hlo_instruction == nullptr) {
+          current.Flush(device_op_metrics_db_builder);
+          return;
         }
-      } else if (stats.IsTfOp()) {
-        AggregateHloFunc(current, device_op_metrics_db_builder);
-        tsl::profiler::TfOp tf_op =
-            tsl::profiler::ParseTfOpFullname(stats.tf_op_fullname);
-        if (tf_op.category != tsl::profiler::Category::kUnknown) {
-          num_tf_ops++;
-        }
-        std::string name = absl::StrCat(tf_op.name, "/", event.Name());
-        DeviceOpMetricsDbBuilder::OpIdentifier op_id = {
-            .program_id = 0,
-            .name = name,
-            .category = tf_op.type,
-            .provenance = stats.tf_op_fullname,
-            .deduplicated_name = "",
+        GpuHloTracker::EventMetrics metrics{
+            .duration_ps = static_cast<uint64_t>(event.DurationPs()),
         };
-        DeviceOpMetricsDbBuilder::OpData event_data = {
-            .is_eager = stats.is_eager,
-            .occurrences = 1,
-            .time_ps = static_cast<uint64_t>(event.DurationPs()),
-            .children_time_ps = 0,
-            .flops = 0,
-            .bytes_accessed = 0,
-        };
-        device_op_metrics_db_builder.EnterOp(op_id, event_data);
+        event.ForEachStat([&metrics](const tsl::profiler::XStatVisitor& stat) {
+          if (stat.Name() == "vdd_energy_j") {
+            metrics.vdd_energy_j += stat.DoubleValue();
+          } else if (stat.Name() == "flops") {
+            metrics.flops =
+                std::max(metrics.flops, PositiveIntStatOrZero(stat));
+          } else if (stat.Name() == "bytes_accessed") {
+            metrics.bytes_accessed =
+                std::max(metrics.bytes_accessed, PositiveIntStatOrZero(stat));
+          }
+        });
+        current.Advance(hlo_instruction, stats, metrics,
+                        device_op_metrics_db_builder);
+        return;
       }
+
+      current.Flush(device_op_metrics_db_builder);
+      if (!stats.IsTfOp()) return;
+      tsl::profiler::TfOp tf_op =
+          tsl::profiler::ParseTfOpFullname(stats.tf_op_fullname);
+      if (tf_op.category != tsl::profiler::Category::kUnknown) {
+        num_tf_ops++;
+      }
+      std::string name = absl::StrCat(tf_op.name, "/", event.Name());
+      DeviceOpMetricsDbBuilder::OpIdentifier op_id = {
+          .program_id = 0,
+          .name = name,
+          .category = tf_op.type,
+          .provenance = stats.tf_op_fullname,
+          .deduplicated_name = "",
+      };
+      DeviceOpMetricsDbBuilder::OpData event_data = {
+          .is_eager = stats.is_eager,
+          .occurrences = 1,
+          .time_ps = static_cast<uint64_t>(event.DurationPs()),
+          .children_time_ps = 0,
+          .flops = 0,
+          .bytes_accessed = 0,
+      };
+      device_op_metrics_db_builder.EnterOp(op_id, event_data);
     });
     if (num_tf_ops >= 5) {
       LOG(WARNING)
@@ -587,7 +555,7 @@ OpMetricsDb ConvertDeviceTraceXPlaneToOpMetricsDb(
           << "individual TfOp peak flops and bytes accessed estimates, "
           << "please open an issue on GitHub at openxla/xprof.";
     }
-    AggregateHloFunc(current, device_op_metrics_db_builder);
+    current.Flush(device_op_metrics_db_builder);
   });
   SetTotalTimePs(
       result, last_op_offset_ps ? last_op_offset_ps - first_op_offset_ps : 0);

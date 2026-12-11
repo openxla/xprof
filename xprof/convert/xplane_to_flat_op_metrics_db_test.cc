@@ -25,6 +25,10 @@ limitations under the License.
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 #include "absl/container/flat_hash_map.h"
+#include "absl/status/statusor.h"
+#include "absl/strings/string_view.h"
+#include "xla/hlo/ir/hlo_module.h"
+#include "xla/hlo/parser/hlo_parser.h"
 #include "xla/service/hlo.pb.h"
 #include "xla/tsl/profiler/utils/xplane_builder.h"
 #include "xla/tsl/profiler/utils/xplane_schema.h"
@@ -34,6 +38,7 @@ limitations under the License.
 #include "plugin/xprof/protobuf/flat_op_metrics.pb.h"
 #include "plugin/xprof/protobuf/op_metrics.pb.h"
 #include "xprof/utils/hlo_module_map.h"
+#include "xprof/utils/xprof_gpu_cost_analysis.h"
 
 namespace tensorflow {
 namespace profiler {
@@ -545,6 +550,64 @@ TEST_F(XPlaneToFlatOpMetricsDbTest, ModuleEventMissingOffloadCoreIdIgnored) {
   EXPECT_TRUE(sparse_core_metrics_map.empty());
 }
 
+const FlatOpMetrics* FindFlatOpMetrics(const FlatOpMetricsDb& db,
+                                       uint64_t hlo_module_id,
+                                       absl::string_view name) {
+  for (const FlatOpMetrics& op : db.op_instances()) {
+    if (op.hlo_module_id() == hlo_module_id && op.hlo_name() == name) {
+      return &op;
+    }
+  }
+  return nullptr;
+}
+
+::testing::AssertionResult MatchesLegacyOpMetricsDb(
+    const FlatOpMetricsDb& flat_db, const OpMetricsDb& legacy_db) {
+  ::testing::AssertionResult failure = ::testing::AssertionFailure();
+  bool ok = true;
+  auto check_eq = [&](const auto& flat_value, const auto& legacy_value,
+                      const char* field, const std::string& context) {
+    if (flat_value != legacy_value) {
+      if (!ok) failure << "; ";
+      ok = false;
+      failure << context << field << " mismatch: flat=" << flat_value
+              << ", legacy=" << legacy_value;
+    }
+  };
+  check_eq(flat_db.op_instances_size(), legacy_db.metrics_db_size(),
+           "op_instances_size", "");
+  check_eq(flat_db.total_op_time_ps(), legacy_db.total_op_time_ps(),
+           "total_op_time_ps", "");
+  check_eq(flat_db.total_time_ps(), legacy_db.total_time_ps(), "total_time_ps",
+           "");
+  for (const OpMetrics& legacy_op : legacy_db.metrics_db()) {
+    const std::string context =
+        "module=" + std::to_string(legacy_op.hlo_module_id()) +
+        " name=" + legacy_op.name() + " ";
+    const FlatOpMetrics* flat_op =
+        FindFlatOpMetrics(flat_db, legacy_op.hlo_module_id(), legacy_op.name());
+    if (flat_op == nullptr) {
+      if (!ok) failure << "; ";
+      ok = false;
+      failure << "missing op in flat DB: " << context;
+      continue;
+    }
+    check_eq(flat_op->occurrences(), legacy_op.occurrences(), "occurrences",
+             context);
+    check_eq(flat_op->time_ps(), legacy_op.time_ps(), "time_ps", context);
+    check_eq(flat_op->self_time_ps(), legacy_op.self_time_ps(), "self_time_ps",
+             context);
+    check_eq(flat_op->flops(), legacy_op.flops(), "flops", context);
+    check_eq(flat_op->bytes_accessed(), legacy_op.bytes_accessed(),
+             "bytes_accessed", context);
+    check_eq(flat_op->is_eager(), legacy_op.is_eager(), "is_eager", context);
+    check_eq(flat_op->category(), legacy_op.category(), "category", context);
+    check_eq(flat_op->provenance(), legacy_op.provenance(), "provenance",
+             context);
+  }
+  return ok ? ::testing::AssertionSuccess() : failure;
+}
+
 TEST_F(XPlaneToFlatOpMetricsDbTest, GpuEquivalenceTest) {
   XLineBuilder stream1 = plane_builder_->GetOrCreateLine(1);
   stream1.SetName("Stream #1");
@@ -630,33 +693,7 @@ TEST_F(XPlaneToFlatOpMetricsDbTest, GpuEquivalenceTest) {
   FlatOpMetricsDb new_db =
       ConvertDeviceTraceXPlaneToFlatOpMetricsDb(*xplane_, hlo_module_map);
 
-  absl::flat_hash_map<std::string, const FlatOpMetrics*> new_db_map;
-  for (const auto& op : new_db.op_instances()) {
-    new_db_map[op.hlo_name()] = &op;
-  }
-
-  for (const auto& legacy_op : legacy_db.metrics_db()) {
-    auto it = new_db_map.find(legacy_op.name());
-    ASSERT_NE(it, new_db_map.end())
-        << "Missing op in flat DB: " << legacy_op.name();
-    const FlatOpMetrics* new_op = it->second;
-
-    EXPECT_EQ(legacy_op.occurrences(), new_op->occurrences())
-        << legacy_op.name();
-    EXPECT_EQ(legacy_op.time_ps(), new_op->time_ps()) << legacy_op.name();
-    EXPECT_EQ(legacy_op.self_time_ps(), new_op->self_time_ps())
-        << legacy_op.name();
-    EXPECT_EQ(legacy_op.flops(), new_op->flops()) << legacy_op.name();
-    EXPECT_EQ(legacy_op.bytes_accessed(), new_op->bytes_accessed())
-        << legacy_op.name();
-    EXPECT_EQ(legacy_op.is_eager(), new_op->is_eager()) << legacy_op.name();
-    EXPECT_EQ(legacy_op.category(), new_op->category()) << legacy_op.name();
-    EXPECT_EQ(legacy_op.provenance(), new_op->provenance()) << legacy_op.name();
-  }
-
-  EXPECT_EQ(legacy_db.metrics_db_size(), new_db.op_instances_size());
-  EXPECT_EQ(legacy_db.total_op_time_ps(), new_db.total_op_time_ps());
-  EXPECT_EQ(legacy_db.total_time_ps(), new_db.total_time_ps());
+  EXPECT_TRUE(MatchesLegacyOpMetricsDb(new_db, legacy_db));
 }
 
 TEST_F(XPlaneToFlatOpMetricsDbTest,
@@ -834,6 +871,406 @@ TEST_F(XPlaneToFlatOpMetricsDbTest,
     EXPECT_TRUE(found_op);
   }
 }
+
+// Expected per-execution device costs from XProfGpuCostAnalysis for
+// `add.1 = f32[100] add(p0, p0)` (100 F32 adds scaled to BF16 device FLOPs =
+// 300; 2 x 400B reads + 400B write = 1200 bytes).
+constexpr uint64_t kAddOpFlopsPerOccurrence = 300;
+constexpr double kAddOpBytesAccessedPerOccurrence = 1200.0;
+
+constexpr absl::string_view kAddVectorHlo = R"(
+  HloModule TestModule
+
+  ENTRY entry {
+    p0 = f32[100]{0} parameter(0)
+    ROOT add.1 = f32[100]{0} add(p0, p0)
+  }
+)";
+
+struct GpuStreamEventOptions {
+  std::string event_name = "add.1";
+  int64_t start_ns = 0;
+  int64_t duration_ns = 0;
+  std::optional<uint64_t> program_id = 1;
+  std::optional<std::string> hlo_op = "add.1";
+  std::optional<int64_t> group_id;
+  std::optional<int64_t> scope_range_id;
+  std::optional<bool> is_eager;
+  std::optional<std::string> tf_op;
+};
+
+absl::StatusOr<HloModuleMap> MakeCostAnalyzedGpuModuleMap() {
+  HloModuleMap hlo_module_map;
+  for (uint64_t program_id : {uint64_t{1}, uint64_t{2}}) {
+    absl::StatusOr<std::unique_ptr<xla::HloModule>> hlo_module =
+        xla::ParseAndReturnUnverifiedModule(kAddVectorHlo);
+    if (!hlo_module.ok()) return hlo_module.status();
+    hlo_module_map.try_emplace(
+        program_id,
+        HloModuleWrapper(std::move(*hlo_module),
+                         tensorflow::profiler::CreateXprofGpuCostAnalysis()));
+  }
+  return hlo_module_map;
+}
+
+void AddGpuStreamEvent(XPlaneBuilder& builder, XLineBuilder& stream,
+                       const GpuStreamEventOptions& options) {
+  XEventBuilder event =
+      stream.AddEvent(*builder.GetOrCreateEventMetadata(options.event_name));
+  event.SetTimestampNs(options.start_ns);
+  event.SetDurationNs(options.duration_ns);
+  auto add_stat = [&](StatType type, const auto& value) {
+    if (value.has_value()) {
+      event.AddStatValue(*builder.GetOrCreateStatMetadata(GetStatTypeStr(type)),
+                         *value);
+    }
+  };
+  if (options.hlo_op.has_value()) {
+    add_stat(StatType::kHloOp,
+             std::optional<absl::string_view>(*options.hlo_op));
+  }
+  add_stat(StatType::kProgramId, options.program_id);
+  add_stat(StatType::kGroupId, options.group_id);
+  add_stat(StatType::kScopeRangeId, options.scope_range_id);
+  if (options.is_eager.has_value()) {
+    add_stat(StatType::kIsEager,
+             std::optional<int64_t>(*options.is_eager ? 1 : 0));
+  }
+  if (options.tf_op.has_value()) {
+    add_stat(StatType::kTfOp, std::optional<absl::string_view>(*options.tf_op));
+  }
+}
+
+XPlane BuildSingleGpuStreamPlane(
+    const std::vector<GpuStreamEventOptions>& events) {
+  XPlane xplane;
+  XPlaneBuilder plane_builder(&xplane);
+  plane_builder.SetName("/device:GPU:0");
+  XLineBuilder stream = plane_builder.GetOrCreateLine(1);
+  stream.SetName("Stream #1");
+  for (const GpuStreamEventOptions& event : events) {
+    AddGpuStreamEvent(plane_builder, stream, event);
+  }
+  return xplane;
+}
+
+TEST(ConvertDeviceTraceXPlaneToFlatOpMetricsDbTest,
+     GpuCrossModuleSameNameOpsStaySeparateAndMatchesLegacy) {
+  ASSERT_OK_AND_ASSIGN(HloModuleMap hlo_module_map,
+                       MakeCostAnalyzedGpuModuleMap());
+  XPlane xplane = BuildSingleGpuStreamPlane({
+      {.start_ns = 100, .duration_ns = 10, .program_id = 1, .group_id = 0},
+      {.start_ns = 110, .duration_ns = 20, .program_id = 2, .group_id = 0},
+  });
+  FlatOpMetricsDb flat_db =
+      ConvertDeviceTraceXPlaneToFlatOpMetricsDb(xplane, hlo_module_map);
+  const FlatOpMetrics* op1 =
+      FindFlatOpMetrics(flat_db, /*hlo_module_id=*/1, "add.1");
+  const FlatOpMetrics* op2 =
+      FindFlatOpMetrics(flat_db, /*hlo_module_id=*/2, "add.1");
+  ASSERT_NE(op1, nullptr);
+  ASSERT_NE(op2, nullptr);
+  EXPECT_EQ(op1->occurrences(), 1);
+  EXPECT_EQ(op1->time_ps(), 10000);
+  EXPECT_EQ(op1->flops(), kAddOpFlopsPerOccurrence);
+  EXPECT_EQ(op1->bytes_accessed(), kAddOpBytesAccessedPerOccurrence);
+  EXPECT_EQ(op2->occurrences(), 1);
+  EXPECT_EQ(op2->time_ps(), 20000);
+  EXPECT_EQ(op2->flops(), kAddOpFlopsPerOccurrence);
+  EXPECT_EQ(op2->bytes_accessed(), kAddOpBytesAccessedPerOccurrence);
+  EXPECT_TRUE(MatchesLegacyOpMetricsDb(
+      flat_db, ConvertDeviceTraceXPlaneToOpMetricsDb(xplane, hlo_module_map)));
+}
+
+TEST(ConvertDeviceTraceXPlaneToFlatOpMetricsDbTest,
+     GpuSeparateStreamsDoNotCoalesceAndMatchesLegacy) {
+  ASSERT_OK_AND_ASSIGN(HloModuleMap hlo_module_map,
+                       MakeCostAnalyzedGpuModuleMap());
+  XPlane xplane;
+  XPlaneBuilder plane_builder(&xplane);
+  plane_builder.SetName("/device:GPU:0");
+  XLineBuilder stream1 = plane_builder.GetOrCreateLine(1);
+  stream1.SetName("Stream #1");
+  XLineBuilder stream2 = plane_builder.GetOrCreateLine(2);
+  stream2.SetName("Stream #2");
+  AddGpuStreamEvent(plane_builder, stream1,
+                    {.start_ns = 100,
+                     .duration_ns = 10,
+                     .program_id = 1,
+                     .group_id = 0,
+                     .scope_range_id = 500});
+  AddGpuStreamEvent(plane_builder, stream2,
+                    {.start_ns = 110,
+                     .duration_ns = 20,
+                     .program_id = 1,
+                     .group_id = 0,
+                     .scope_range_id = 500});
+
+  FlatOpMetricsDb flat_db =
+      ConvertDeviceTraceXPlaneToFlatOpMetricsDb(xplane, hlo_module_map);
+  const FlatOpMetrics* op =
+      FindFlatOpMetrics(flat_db, /*hlo_module_id=*/1, "add.1");
+  ASSERT_NE(op, nullptr);
+  EXPECT_EQ(op->occurrences(), 2);
+  EXPECT_EQ(op->time_ps(), 30000);
+  EXPECT_EQ(op->flops(), 2 * kAddOpFlopsPerOccurrence);
+  EXPECT_EQ(op->bytes_accessed(), 2 * kAddOpBytesAccessedPerOccurrence);
+  EXPECT_TRUE(MatchesLegacyOpMetricsDb(
+      flat_db, ConvertDeviceTraceXPlaneToOpMetricsDb(xplane, hlo_module_map)));
+}
+
+struct GpuStreamCoalescingCase {
+  std::string name;
+  std::vector<GpuStreamEventOptions> events;
+  uint64_t expected_occurrences = 0;
+  uint64_t expected_time_ps = 0;
+  bool expected_is_eager = false;
+};
+
+class GpuStreamCoalescingParityTest
+    : public ::testing::TestWithParam<GpuStreamCoalescingCase> {};
+
+TEST_P(GpuStreamCoalescingParityTest, CoalescesAsExpectedAndMatchesLegacy) {
+  const GpuStreamCoalescingCase& test_case = GetParam();
+  ASSERT_OK_AND_ASSIGN(HloModuleMap hlo_module_map,
+                       MakeCostAnalyzedGpuModuleMap());
+  XPlane xplane = BuildSingleGpuStreamPlane(test_case.events);
+  FlatOpMetricsDb flat_db =
+      ConvertDeviceTraceXPlaneToFlatOpMetricsDb(xplane, hlo_module_map);
+  const FlatOpMetrics* op =
+      FindFlatOpMetrics(flat_db, /*hlo_module_id=*/1, "add.1");
+  ASSERT_NE(op, nullptr);
+  EXPECT_EQ(op->occurrences(), test_case.expected_occurrences);
+  EXPECT_EQ(op->time_ps(), test_case.expected_time_ps);
+  EXPECT_EQ(op->flops(),
+            test_case.expected_occurrences * kAddOpFlopsPerOccurrence);
+  EXPECT_EQ(op->bytes_accessed(),
+            test_case.expected_occurrences * kAddOpBytesAccessedPerOccurrence);
+  EXPECT_EQ(op->is_eager(), test_case.expected_is_eager);
+  EXPECT_TRUE(MatchesLegacyOpMetricsDb(
+      flat_db, ConvertDeviceTraceXPlaneToOpMetricsDb(xplane, hlo_module_map)));
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    XPlaneToFlatOpMetricsDb, GpuStreamCoalescingParityTest,
+    ::testing::Values(
+        GpuStreamCoalescingCase{
+            .name = "UngroupedMultiKernelCoalescesByScopeRangeId",
+            .events =
+                {
+                    {.event_name = "Memset 3",
+                     .start_ns = 100,
+                     .duration_ns = 10,
+                     .scope_range_id = 500},
+                    {.event_name = "pad",
+                     .start_ns = 110,
+                     .duration_ns = 20,
+                     .scope_range_id = 500},
+                    {.event_name = "kernel",
+                     .start_ns = 130,
+                     .duration_ns = 30,
+                     .scope_range_id = 500},
+                    {.event_name = "Memset 3",
+                     .start_ns = 200,
+                     .duration_ns = 15,
+                     .scope_range_id = 502},
+                    {.event_name = "kernel",
+                     .start_ns = 215,
+                     .duration_ns = 25,
+                     .scope_range_id = 502},
+                },
+            .expected_occurrences = 2,
+            .expected_time_ps = 100000,
+        },
+        GpuStreamCoalescingCase{
+            .name = "GroupedDistinctScopeRangeIdsStaySeparate",
+            .events =
+                {
+                    {.event_name = "Memset 3",
+                     .start_ns = 100,
+                     .duration_ns = 10,
+                     .group_id = 0,
+                     .scope_range_id = 600},
+                    {.event_name = "kernel",
+                     .start_ns = 110,
+                     .duration_ns = 20,
+                     .group_id = 0,
+                     .scope_range_id = 600},
+                    {.event_name = "kernel",
+                     .start_ns = 130,
+                     .duration_ns = 25,
+                     .group_id = 0,
+                     .scope_range_id = 602},
+                },
+            .expected_occurrences = 2,
+            .expected_time_ps = 55000,
+        },
+        GpuStreamCoalescingCase{
+            .name = "MatchingScopeWithMismatchedGroupIdsStaysSeparate",
+            .events =
+                {
+                    {.start_ns = 100,
+                     .duration_ns = 10,
+                     .group_id = std::nullopt,
+                     .scope_range_id = 400},
+                    {.start_ns = 110,
+                     .duration_ns = 20,
+                     .group_id = 0,
+                     .scope_range_id = 400},
+                    {.start_ns = 130,
+                     .duration_ns = 30,
+                     .group_id = 1,
+                     .scope_range_id = 400},
+                },
+            .expected_occurrences = 3,
+            .expected_time_ps = 60000,
+        },
+        GpuStreamCoalescingCase{
+            .name = "MixedScopeRangeIdPresenceStaysSeparate",
+            .events =
+                {
+                    {.start_ns = 100,
+                     .duration_ns = 10,
+                     .group_id = 0,
+                     .scope_range_id = 700},
+                    {.start_ns = 110,
+                     .duration_ns = 20,
+                     .group_id = 0,
+                     .scope_range_id = std::nullopt},
+                    {.start_ns = 130,
+                     .duration_ns = 30,
+                     .group_id = 0,
+                     .scope_range_id = 700},
+                },
+            .expected_occurrences = 3,
+            .expected_time_ps = 60000,
+        },
+        GpuStreamCoalescingCase{
+            .name = "InterveningNonXlaEventFlushesGroupedHlo",
+            .events =
+                {
+                    {.start_ns = 100, .duration_ns = 10, .group_id = 0},
+                    {.event_name = "MemcpyH2D",
+                     .start_ns = 110,
+                     .duration_ns = 5,
+                     .program_id = std::nullopt,
+                     .hlo_op = std::nullopt},
+                    {.start_ns = 115, .duration_ns = 20, .group_id = 0},
+                },
+            .expected_occurrences = 2,
+            .expected_time_ps = 30000,
+        },
+        GpuStreamCoalescingCase{
+            .name = "InterveningNonXlaEventFlushesSameScopeRangeId",
+            .events =
+                {
+                    {.start_ns = 100, .duration_ns = 10, .scope_range_id = 800},
+                    {.event_name = "MemcpyH2D",
+                     .start_ns = 110,
+                     .duration_ns = 5,
+                     .program_id = std::nullopt,
+                     .hlo_op = std::nullopt},
+                    {.start_ns = 115, .duration_ns = 20, .scope_range_id = 800},
+                },
+            .expected_occurrences = 2,
+            .expected_time_ps = 30000,
+        },
+        GpuStreamCoalescingCase{
+            .name = "InterveningUnmappedXlaEventFlushesPendingHlo",
+            .events =
+                {
+                    {.start_ns = 100, .duration_ns = 10, .group_id = 0},
+                    {.event_name = "unmapped.1",
+                     .start_ns = 110,
+                     .duration_ns = 5,
+                     .program_id = std::nullopt,
+                     .hlo_op = "unmapped.1"},
+                    {.start_ns = 115, .duration_ns = 20, .group_id = 0},
+                },
+            .expected_occurrences = 2,
+            .expected_time_ps = 30000,
+        },
+        GpuStreamCoalescingCase{
+            .name = "UngroupedWithoutScopeRangeIdStaysSeparate",
+            .events =
+                {
+                    {.start_ns = 100, .duration_ns = 10},
+                    {.start_ns = 110, .duration_ns = 20},
+                },
+            .expected_occurrences = 2,
+            .expected_time_ps = 30000,
+        },
+        GpuStreamCoalescingCase{
+            .name = "GroupedWithoutScopeRangeIdCoalesces",
+            .events =
+                {
+                    {.start_ns = 100, .duration_ns = 10, .group_id = 0},
+                    {.start_ns = 110, .duration_ns = 20, .group_id = 0},
+                },
+            .expected_occurrences = 1,
+            .expected_time_ps = 30000,
+        },
+        GpuStreamCoalescingCase{
+            .name = "GroupedDistinctGroupIdsWithoutScopeRangeIdStaysSeparate",
+            .events =
+                {
+                    {.start_ns = 100, .duration_ns = 10, .group_id = 0},
+                    {.start_ns = 110, .duration_ns = 20, .group_id = 1},
+                },
+            .expected_occurrences = 2,
+            .expected_time_ps = 30000,
+        },
+        GpuStreamCoalescingCase{
+            .name = "InterveningUnmappedXlaEventWithProgramIdFlushesPendingHlo",
+            .events =
+                {
+                    {.start_ns = 100, .duration_ns = 10, .group_id = 0},
+                    {.event_name = "missing_op",
+                     .start_ns = 110,
+                     .duration_ns = 5,
+                     .program_id = 1,
+                     .hlo_op = "missing_op"},
+                    {.start_ns = 115, .duration_ns = 20, .group_id = 0},
+                },
+            .expected_occurrences = 2,
+            .expected_time_ps = 30000,
+        },
+        GpuStreamCoalescingCase{
+            .name = "CoalescedGroupedSubEventsLatchFirstIsEager",
+            .events =
+                {
+                    {.start_ns = 100,
+                     .duration_ns = 10,
+                     .group_id = 0,
+                     .is_eager = true},
+                    {.start_ns = 110,
+                     .duration_ns = 20,
+                     .group_id = 0,
+                     .is_eager = false},
+                },
+            .expected_occurrences = 1,
+            .expected_time_ps = 30000,
+            .expected_is_eager = true,
+        },
+        GpuStreamCoalescingCase{
+            .name = "InterveningTfOpFlushesPendingHlo",
+            .events =
+                {
+                    {.start_ns = 100, .duration_ns = 10, .group_id = 0},
+                    {.event_name = "tf_kernel",
+                     .start_ns = 110,
+                     .duration_ns = 5,
+                     .program_id = std::nullopt,
+                     .hlo_op = std::nullopt,
+                     .tf_op = "TfOpType:TfOpName"},
+                    {.start_ns = 115, .duration_ns = 20, .group_id = 0},
+                },
+            .expected_occurrences = 2,
+            .expected_time_ps = 30000,
+        }),
+    [](const ::testing::TestParamInfo<GpuStreamCoalescingCase>& info) {
+      return info.param.name;
+    });
 
 }  // namespace
 }  // namespace profiler

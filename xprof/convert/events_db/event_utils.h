@@ -108,7 +108,8 @@ enum class PlaneKind {
   kTpu,
 };
 
-// Classifies an XPlane by `plane_name` for Events DB parsing.
+// Classifies an XPlane by `plane_name` for Events DB parsing, including
+// TPU non-core planes prefixed with "#Chip".
 PlaneKind ClassifyPlane(absl::string_view plane_name);
 
 // Returns the TPU device name by stripping the leading "/device:" prefix

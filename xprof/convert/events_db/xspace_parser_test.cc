@@ -52,6 +52,7 @@ using ::absl_testing::StatusIs;
 using ::testing::Eq;
 using ::testing::IsEmpty;
 using ::testing::Optional;
+using ::testing::UnorderedElementsAre;
 
 constexpr absl::string_view kHloText = R"(
   HloModule test_module
@@ -1052,6 +1053,290 @@ TEST(XSpaceParserTest, ParseXSpaceFileReturnsErrorOnNonExistentPath) {
   auto consumer = [](Record&) { return StepControl::kContinue; };
   EXPECT_THAT(ParseXSpace("/non_existent/path/trace.pb", schema, consumer),
               StatusIs(absl::StatusCode::kNotFound));
+}
+
+TEST(XSpaceParserTest, ParsesTpuNonCoreChipPlanes) {
+  tensorflow::profiler::XSpace xspace;
+
+  // TensorCore plane.
+  tensorflow::profiler::XPlane* tpu_plane = xspace.add_planes();
+  tpu_plane->set_name("/device:TPU:0");
+  tsl::profiler::XPlaneBuilder tpu_builder(tpu_plane);
+  tsl::profiler::XLineBuilder tpu_line =
+      tpu_builder.GetOrCreateLine(internal::TpuComponent::kTensorCore);
+  tpu_line.SetName("Tensor Core");
+  tsl::profiler::XEventBuilder tpu_event =
+      tpu_line.AddEvent(*tpu_builder.GetOrCreateEventMetadata("tc_op"));
+  tpu_event.SetTimestampNs(100);
+  tpu_event.SetDurationNs(200);
+
+  // Host Interface non-core plane.
+  tensorflow::profiler::XPlane* host_interface_plane = xspace.add_planes();
+  host_interface_plane->set_name("#Chip0 Host Interface");
+  tsl::profiler::XPlaneBuilder host_interface_builder(host_interface_plane);
+  tsl::profiler::XLineBuilder host_interface_line =
+      host_interface_builder.GetOrCreateLine(10);
+  host_interface_line.SetName("Host Interface");
+  tsl::profiler::XEventBuilder host_interface_event =
+      host_interface_line.AddEvent(
+          *host_interface_builder.GetOrCreateEventMetadata("dma_transfer"));
+  host_interface_event.SetTimestampNs(200);
+  host_interface_event.SetDurationNs(250);
+  host_interface_event.AddStatValue(
+      *host_interface_builder.GetOrCreateStatMetadata("bytes"), int64_t{1024});
+
+  // HBM non-core plane with both regular and counter lines.
+  tensorflow::profiler::XPlane* hbm_plane = xspace.add_planes();
+  hbm_plane->set_name("#Chip0 HBM 0");
+  tsl::profiler::XPlaneBuilder hbm_builder(hbm_plane);
+  tsl::profiler::XLineBuilder hbm_line = hbm_builder.GetOrCreateLine(20);
+  hbm_line.SetName("HBM");
+  tsl::profiler::XEventBuilder hbm_event =
+      hbm_line.AddEvent(*hbm_builder.GetOrCreateEventMetadata("hbm_op"));
+  hbm_event.SetTimestampNs(300);
+  hbm_event.SetDurationNs(200);
+
+  tsl::profiler::XLineBuilder counter_line = hbm_builder.GetOrCreateLine(21);
+  counter_line.SetName(tsl::profiler::kCounterEventsLineName);
+  tsl::profiler::XEventBuilder counter_event = counter_line.AddEvent(
+      *hbm_builder.GetOrCreateEventMetadata("HBM Counter"));
+  counter_event.SetTimestampNs(350);
+  counter_event.SetDurationNs(0);
+  counter_event.AddStatValue(*hbm_builder.GetOrCreateStatMetadata("bw"),
+                             int64_t{800});
+
+  // ICI Router non-core plane.
+  tensorflow::profiler::XPlane* ici_plane = xspace.add_planes();
+  ici_plane->set_name("#Chip0 ICI Router");
+  tsl::profiler::XPlaneBuilder ici_builder(ici_plane);
+  tsl::profiler::XLineBuilder ici_line = ici_builder.GetOrCreateLine(30);
+  ici_line.SetName("ICI Router");
+  tsl::profiler::XEventBuilder ici_event =
+      ici_line.AddEvent(*ici_builder.GetOrCreateEventMetadata("ici_packet"));
+  ici_event.SetTimestampNs(400);
+  ici_event.SetDurationNs(150);
+
+  // Empty Misc non-core plane (should emit 0 records).
+  tensorflow::profiler::XPlane* misc_plane = xspace.add_planes();
+  misc_plane->set_name("#Chip0 Misc");
+  tsl::profiler::XPlaneBuilder misc_builder(misc_plane);
+  tsl::profiler::XLineBuilder misc_line = misc_builder.GetOrCreateLine(40);
+  misc_line.SetName("Misc");
+
+  Schema schema;
+  const internal::FieldIndices indices(schema);
+  std::vector<Record> records;
+
+  EXPECT_THAT(
+      ParseXSpace(
+          xspace, {}, schema,
+          [&](Record& record) -> absl::StatusOr<StepControl> {
+            records.push_back(record);
+            return StepControl::kContinue;
+          },
+          /*hlo_module_map=*/std::nullopt,
+          tensorflow::profiler::InlineExecutorFactory),
+      IsOkAndHolds(Eq(ParseStatus::kComplete)));
+  ASSERT_EQ(records.size(), 5);
+
+  EXPECT_EQ(records[0][indices.device], "TPU:0");
+  EXPECT_EQ(records[0][indices.kernel_name], "tc_op");
+  EXPECT_EQ(records[0][indices.category], "Tensor Core");
+  EXPECT_EQ(records[0][indices.stream_id], internal::TpuComponent::kTensorCore);
+  EXPECT_EQ(records[0][indices.start_ns], 100);
+  EXPECT_EQ(records[0][indices.end_ns], 300);
+
+  EXPECT_EQ(records[1][indices.device], "#Chip0 Host Interface");
+  EXPECT_FALSE(records[1].HasField(indices.kernel_name));
+  EXPECT_EQ(records[1][indices.category], "Host Interface");
+  EXPECT_EQ(records[1][indices.stream_id], 10);
+  EXPECT_EQ(records[1][indices.start_ns], 200);
+  EXPECT_EQ(records[1][indices.end_ns], 450);
+  EXPECT_EQ(records[1][indices.self_time_ns], 250);
+  EXPECT_EQ(records[1][indices.trace_args], "bytes=1024");
+
+  EXPECT_EQ(records[2][indices.device], "#Chip0 HBM 0");
+  EXPECT_FALSE(records[2].HasField(indices.kernel_name));
+  EXPECT_EQ(records[2][indices.category], "HBM");
+  EXPECT_EQ(records[2][indices.stream_id], 20);
+  EXPECT_EQ(records[2][indices.start_ns], 300);
+  EXPECT_EQ(records[2][indices.end_ns], 500);
+  EXPECT_EQ(records[2][indices.self_time_ns], 200);
+
+  EXPECT_EQ(records[3][indices.device], "#Chip0 HBM 0");
+  EXPECT_FALSE(records[3].HasField(indices.kernel_name));
+  EXPECT_EQ(records[3][indices.category],
+            tsl::profiler::kCounterEventsLineName);
+  EXPECT_EQ(records[3][indices.stream_id], 21);
+  EXPECT_EQ(records[3][indices.start_ns], 350);
+  EXPECT_EQ(records[3][indices.end_ns], 350);
+  EXPECT_EQ(records[3][indices.self_time_ns], 0);
+  EXPECT_EQ(records[3][indices.trace_args], "bw=800");
+
+  EXPECT_EQ(records[4][indices.device], "#Chip0 ICI Router");
+  EXPECT_FALSE(records[4].HasField(indices.kernel_name));
+  EXPECT_EQ(records[4][indices.category], "ICI Router");
+  EXPECT_EQ(records[4][indices.stream_id], 30);
+  EXPECT_EQ(records[4][indices.start_ns], 400);
+  EXPECT_EQ(records[4][indices.end_ns], 550);
+  EXPECT_EQ(records[4][indices.self_time_ns], 150);
+}
+
+TEST(XSpaceParserTest, AutoGroupsEventsWithTpuNonCoreChipPlanes) {
+  tensorflow::profiler::XSpace xspace;
+
+  tensorflow::profiler::XPlane* host_plane = xspace.add_planes();
+  host_plane->set_name(tsl::profiler::kHostThreadsPlaneName);
+  tsl::profiler::XPlaneBuilder host_builder(host_plane);
+  tsl::profiler::XLineBuilder host_line = host_builder.GetOrCreateLine(1);
+  host_line.SetName("MainThread");
+  tsl::profiler::XEventBuilder host_event = host_line.AddEvent(
+      *host_builder.GetOrCreateEventMetadata(tsl::profiler::GetHostEventTypeStr(
+          tsl::profiler::HostEventType::kTraceContext)));
+  host_event.SetTimestampNs(100);
+  host_event.SetDurationNs(200);
+  host_event.AddStatValue(
+      *host_builder.GetOrCreateStatMetadata(
+          tsl::profiler::GetStatTypeStr(tsl::profiler::StatType::kGraphType)),
+      "train");
+  host_event.AddStatValue(
+      *host_builder.GetOrCreateStatMetadata(
+          tsl::profiler::GetStatTypeStr(tsl::profiler::StatType::kStepNum)),
+      123);
+
+  tensorflow::profiler::XPlane* tpu_plane = xspace.add_planes();
+  tpu_plane->set_name("/device:TPU:0");
+  tsl::profiler::XPlaneBuilder tpu_builder(tpu_plane);
+  tsl::profiler::XLineBuilder tpu_line =
+      tpu_builder.GetOrCreateLine(internal::TpuComponent::kTensorCore);
+  tpu_line.SetName("Tensor Core");
+  tsl::profiler::XEventBuilder tpu_event =
+      tpu_line.AddEvent(*tpu_builder.GetOrCreateEventMetadata("tc_op"));
+  tpu_event.SetTimestampNs(150);
+  tpu_event.SetDurationNs(100);
+
+  tensorflow::profiler::XPlane* chip_plane = xspace.add_planes();
+  chip_plane->set_name("#Chip0 Host Interface");
+  tsl::profiler::XPlaneBuilder chip_builder(chip_plane);
+  tsl::profiler::XLineBuilder chip_line = chip_builder.GetOrCreateLine(10);
+  chip_line.SetName("Host Interface");
+  tsl::profiler::XEventBuilder chip_event =
+      chip_line.AddEvent(*chip_builder.GetOrCreateEventMetadata("dma_op"));
+  chip_event.SetTimestampNs(180);
+  chip_event.SetDurationNs(40);
+
+  Schema schema;
+  const internal::FieldIndices indices(schema);
+  std::vector<Record> records;
+
+  EXPECT_THAT(
+      ParseXSpace(
+          xspace, schema,
+          [&](Record& record) -> absl::StatusOr<StepControl> {
+            records.push_back(record);
+            return StepControl::kContinue;
+          },
+          /*hlo_module_map=*/std::nullopt,
+          /*group_metadata_map=*/std::nullopt,
+          tensorflow::profiler::InlineExecutorFactory),
+      IsOkAndHolds(Eq(ParseStatus::kComplete)));
+  ASSERT_EQ(records.size(), 3);
+  EXPECT_EQ(records[0][indices.device], "cpu:0");
+  EXPECT_EQ(records[0][indices.step], "train 123");
+  EXPECT_EQ(records[1][indices.device], "TPU:0");
+  EXPECT_EQ(records[1][indices.kernel_name], "tc_op");
+  EXPECT_EQ(records[2][indices.device], "#Chip0 Host Interface");
+  EXPECT_FALSE(records[2].HasField(indices.kernel_name));
+  EXPECT_EQ(records[2][indices.category], "Host Interface");
+  EXPECT_EQ(records[2][indices.start_ns], 180);
+  EXPECT_EQ(records[2][indices.end_ns], 220);
+}
+
+TEST(XSpaceParserTest, SupportsEarlyStoppingOnTpuNonCoreChipPlane) {
+  tensorflow::profiler::XSpace xspace;
+
+  tensorflow::profiler::XPlane* chip_plane = xspace.add_planes();
+  chip_plane->set_name("#Chip0 HBM 0");
+  tsl::profiler::XPlaneBuilder chip_builder(chip_plane);
+  tsl::profiler::XLineBuilder chip_line = chip_builder.GetOrCreateLine(1);
+  chip_line.SetName("HBM");
+
+  for (int64_t i = 0; i < 5; ++i) {
+    tsl::profiler::XEventBuilder ev =
+        chip_line.AddEvent(*chip_builder.GetOrCreateEventMetadata("hbm_event"));
+    ev.SetTimestampNs(i * 100);
+    ev.SetDurationNs(50);
+  }
+
+  Schema schema;
+  int64_t received_count = 0;
+  EXPECT_THAT(
+      ParseXSpace(
+          xspace, {}, schema,
+          [&](Record&) -> absl::StatusOr<StepControl> {
+            ++received_count;
+            return received_count < 2 ? StepControl::kContinue
+                                      : StepControl::kStop;
+          },
+          /*hlo_module_map=*/std::nullopt,
+          tensorflow::profiler::InlineExecutorFactory),
+      IsOkAndHolds(Eq(ParseStatus::kStoppedEarly)));
+  EXPECT_EQ(received_count, 2);
+}
+
+TEST(XSpaceParserTest, ParsesTpuNonCoreChipPlanesWithParallelExecutor) {
+  tensorflow::profiler::XSpace xspace;
+
+  tensorflow::profiler::XPlane* tpu_plane = xspace.add_planes();
+  tpu_plane->set_name("/device:TPU:0");
+  tsl::profiler::XPlaneBuilder tpu_builder(tpu_plane);
+  tsl::profiler::XLineBuilder tpu_line =
+      tpu_builder.GetOrCreateLine(internal::TpuComponent::kTensorCore);
+  tpu_line.SetName("Tensor Core");
+  tsl::profiler::XEventBuilder tpu_event =
+      tpu_line.AddEvent(*tpu_builder.GetOrCreateEventMetadata("tc_op"));
+  tpu_event.SetTimestampNs(100);
+  tpu_event.SetDurationNs(50);
+
+  for (int i = 0; i < 4; ++i) {
+    tensorflow::profiler::XPlane* chip_plane = xspace.add_planes();
+    chip_plane->set_name(absl::StrCat("#Chip", i, " HBM 0"));
+    tsl::profiler::XPlaneBuilder chip_builder(chip_plane);
+    tsl::profiler::XLineBuilder chip_line = chip_builder.GetOrCreateLine(1);
+    chip_line.SetName("HBM");
+    tsl::profiler::XEventBuilder chip_event = chip_line.AddEvent(
+        *chip_builder.GetOrCreateEventMetadata(absl::StrCat("hbm_op_", i)));
+    chip_event.SetTimestampNs(200 + i * 10);
+    chip_event.SetDurationNs(50);
+  }
+
+  Schema schema;
+  const internal::FieldIndices indices(schema);
+  absl::Mutex mu;
+  std::vector<Record> received_records;
+
+  EXPECT_THAT(
+      ParseXSpace(
+          xspace, {}, schema,
+          [&](Record& record) -> absl::StatusOr<StepControl> {
+            absl::MutexLock lock(mu);
+            received_records.push_back(record);
+            return StepControl::kContinue;
+          },
+          /*hlo_module_map=*/std::nullopt,
+          [] {
+            return tensorflow::profiler::CreateXprofThreadPoolExecutor(
+                "test_chip_executor", 4);
+          }),
+      IsOkAndHolds(Eq(ParseStatus::kComplete)));
+  std::vector<std::string> devices;
+  devices.reserve(received_records.size());
+  for (const Record& record : received_records) {
+    devices.push_back(record[indices.device]);
+  }
+  EXPECT_THAT(devices,
+              UnorderedElementsAre("TPU:0", "#Chip0 HBM 0", "#Chip1 HBM 0",
+                                   "#Chip2 HBM 0", "#Chip3 HBM 0"));
 }
 
 }  // namespace

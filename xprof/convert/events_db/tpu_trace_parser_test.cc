@@ -44,6 +44,7 @@ namespace {
 using ::absl_testing::IsOkAndHolds;
 using ::absl_testing::StatusIs;
 using ::testing::Eq;
+using ::testing::IsEmpty;
 using ::testing::Pointee;
 
 TEST(TpuTraceParserTest, ParsesTensorCoreAndCalculatesSelfTime) {
@@ -695,6 +696,75 @@ TEST(TpuTraceParserTest, ParsesNonCoreEvents) {
   EXPECT_FALSE(parsed_records[0].HasField(indices.kernel_name));
   EXPECT_EQ(parsed_records[0][indices.start_ns], 1000);
   EXPECT_EQ(parsed_records[0][indices.end_ns], 1500);
+}
+
+TEST(TpuTraceParserTest,
+     ParsesChipNonCorePlanePreservingDeviceNameAndCounters) {
+  tensorflow::profiler::XPlane plane;
+  plane.set_name("#Chip0 HBM 0");
+  tsl::profiler::XPlaneBuilder plane_builder(&plane);
+
+  tsl::profiler::XLineBuilder hbm_line = plane_builder.GetOrCreateLine(1);
+  hbm_line.SetName("HBM");
+  tsl::profiler::XEventBuilder hbm_event =
+      hbm_line.AddEvent(*plane_builder.GetOrCreateEventMetadata("hbm_read"));
+  hbm_event.SetTimestampNs(1000);
+  hbm_event.SetDurationNs(500);
+  hbm_event.AddStatValue(*plane_builder.GetOrCreateStatMetadata("channel"),
+                         int64_t{3});
+
+  tsl::profiler::XLineBuilder counter_line = plane_builder.GetOrCreateLine(2);
+  counter_line.SetName(tsl::profiler::kCounterEventsLineName);
+  tsl::profiler::XEventBuilder counter_event = counter_line.AddEvent(
+      *plane_builder.GetOrCreateEventMetadata("HBM Bandwidth"));
+  counter_event.SetTimestampNs(2000);
+  counter_event.SetDurationNs(0);
+  counter_event.AddStatValue(*plane_builder.GetOrCreateStatMetadata("GB/s"),
+                             int64_t{42});
+
+  tensorflow::profiler::HloModuleMap hlo_module_map;
+  Schema schema;
+  FieldIndices indices(schema);
+  std::vector<Record> parsed_records;
+
+  EXPECT_THAT(ParseTpuTrace(plane, hlo_module_map, indices,
+                            [&](Record& record) -> absl::StatusOr<StepControl> {
+                              parsed_records.push_back(record);
+                              return StepControl::kContinue;
+                            }),
+              IsOkAndHolds(ParseStatus::kComplete));
+
+  ASSERT_EQ(parsed_records.size(), 2);
+
+  EXPECT_EQ(parsed_records[0][indices.device], "#Chip0 HBM 0");
+  EXPECT_FALSE(parsed_records[0].HasField(indices.kernel_name));
+  EXPECT_EQ(parsed_records[0][indices.category], "HBM");
+  EXPECT_EQ(parsed_records[0][indices.stream_id], 1);
+  EXPECT_EQ(parsed_records[0][indices.start_ns], 1000);
+  EXPECT_EQ(parsed_records[0][indices.end_ns], 1500);
+  EXPECT_EQ(parsed_records[0][indices.self_time_ns], 500);
+  EXPECT_EQ(parsed_records[0][indices.trace_args], "channel=3");
+
+  EXPECT_EQ(parsed_records[1][indices.device], "#Chip0 HBM 0");
+  EXPECT_FALSE(parsed_records[1].HasField(indices.kernel_name));
+  EXPECT_EQ(parsed_records[1][indices.category],
+            tsl::profiler::kCounterEventsLineName);
+  EXPECT_EQ(parsed_records[1][indices.stream_id], 2);
+  EXPECT_EQ(parsed_records[1][indices.start_ns], 2000);
+  EXPECT_EQ(parsed_records[1][indices.end_ns], 2000);
+  EXPECT_EQ(parsed_records[1][indices.self_time_ns], 0);
+  EXPECT_EQ(parsed_records[1][indices.trace_args], "GB/s=42");
+
+  tensorflow::profiler::XPlane empty_plane;
+  empty_plane.set_name("#Chip0 Misc");
+  std::vector<Record> empty_records;
+  EXPECT_THAT(ParseTpuTrace(empty_plane, hlo_module_map, indices,
+                            [&](Record& record) -> absl::StatusOr<StepControl> {
+                              empty_records.push_back(record);
+                              return StepControl::kContinue;
+                            }),
+              IsOkAndHolds(ParseStatus::kComplete));
+  EXPECT_THAT(empty_records, IsEmpty());
 }
 
 TEST(TpuTraceParserTest, NonCoreStopsEarlyWhenRequested) {

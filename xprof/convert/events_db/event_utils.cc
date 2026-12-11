@@ -78,7 +78,8 @@ PlaneKind ClassifyPlane(absl::string_view plane_name) {
   if (absl::StartsWith(plane_name, tsl::profiler::kCustomPlanePrefix)) {
     return PlaneKind::kCustom;
   }
-  if (absl::StartsWith(plane_name, tsl::profiler::kTpuPlanePrefix)) {
+  if (absl::StartsWith(plane_name, tsl::profiler::kTpuPlanePrefix) ||
+      absl::StartsWith(plane_name, tsl::profiler::kTpuNonCorePlaneNamePrefix)) {
     return PlaneKind::kTpu;
   }
   if (absl::StartsWith(plane_name, tsl::profiler::kGpuPlanePrefix)) {

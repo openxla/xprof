@@ -79,17 +79,25 @@ TEST(EventUtilsTest, ClassifyPlane) {
   EXPECT_EQ(ClassifyPlane("/device:TPU:0"), PlaneKind::kTpu);
   EXPECT_EQ(ClassifyPlane("/device:TPU:0 SparseCore 0"), PlaneKind::kTpu);
   EXPECT_EQ(ClassifyPlane("/device:TPU:0 NonCore"), PlaneKind::kTpu);
+  EXPECT_EQ(ClassifyPlane("#Chip0 HBM 0"), PlaneKind::kTpu);
+  EXPECT_EQ(ClassifyPlane("#Chip 0 HBM 0"), PlaneKind::kTpu);
+  EXPECT_EQ(ClassifyPlane("#Chip0 Host Interface"), PlaneKind::kTpu);
+  EXPECT_EQ(ClassifyPlane("#Chip0 ICI Router"), PlaneKind::kTpu);
+  EXPECT_EQ(ClassifyPlane("#Chip0 Misc"), PlaneKind::kTpu);
+  EXPECT_EQ(ClassifyPlane("#Chip"), PlaneKind::kTpu);
   EXPECT_EQ(ClassifyPlane("/device:GPU:0"), PlaneKind::kGpu);
   EXPECT_EQ(ClassifyPlane(tsl::profiler::kMetadataPlaneName),
             PlaneKind::kIgnored);
   EXPECT_EQ(ClassifyPlane("/other:metadata"), PlaneKind::kIgnored);
-  EXPECT_EQ(ClassifyPlane("#Chip0 HBM 0"), PlaneKind::kIgnored);
+  EXPECT_EQ(ClassifyPlane("Chip0 HBM 0"), PlaneKind::kIgnored);
+  EXPECT_EQ(ClassifyPlane("/host:#Chip0"), PlaneKind::kIgnored);
   EXPECT_EQ(ClassifyPlane(""), PlaneKind::kIgnored);
 }
 
 TEST(EventUtilsTest, GetTpuDeviceName) {
   EXPECT_EQ(GetTpuDeviceName("/device:TPU:0"), "TPU:0");
   EXPECT_EQ(GetTpuDeviceName("/device:TPU_SPARSE_CORE:1"), "TPU_SPARSE_CORE:1");
+  EXPECT_EQ(GetTpuDeviceName("#Chip0 HBM 0"), "#Chip0 HBM 0");
   // Unexpected / non-prefixed inputs returned unchanged
   EXPECT_EQ(GetTpuDeviceName("TPU:1"), "TPU:1");
   EXPECT_EQ(GetTpuDeviceName("CustomPlane"), "CustomPlane");

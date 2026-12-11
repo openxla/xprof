@@ -254,10 +254,10 @@ http_archive(
 # Details: https://github.com/google-ml-infra/rules_ml_toolchain
 http_archive(
     name = "rules_ml_toolchain",
-    sha256 = "c9d0b6fd6fbd3e2a548e320890ae886198778c697186cee9956eba29fcb1d552",
-    strip_prefix = "rules_ml_toolchain-f9ab31989af8be3b729eb37bf9e4833eb62ddda7",
+    sha256 = "0f23e98af57de28febbc2ced8685462cf69c1050270b7578af2aaa13fe90764b",
+    strip_prefix = "rules_ml_toolchain-c3a7158891712f5dba4a431b435f29f18df3fc67",
     urls = [
-        "https://github.com/google-ml-infra/rules_ml_toolchain/archive/f9ab31989af8be3b729eb37bf9e4833eb62ddda7.tar.gz",
+        "https://github.com/google-ml-infra/rules_ml_toolchain/archive/c3a7158891712f5dba4a431b435f29f18df3fc67.tar.gz",
     ],
 )
 
@@ -293,10 +293,10 @@ http_archive(
     name = "xla",
     patch_args = ["-p1"],
     patches = ["//third_party:xla.patch"],
-    sha256 = "189bf4a92711d0c6cf3984fccba6b23e65d7b67e2adfd36b1be2505be26e2da8",
-    strip_prefix = "xla-827c753271865ea2739c5ed8f4023dc186672457",
+    sha256 = "16f7702f66152d9317e2576177e11934b703fd5a3eba868243db82e280fd82c1",
+    strip_prefix = "xla-24504bfad0744d7f5f016ff038c5ba0ce31a0c60",
     urls = [
-        "https://github.com/openxla/xla/archive/827c753271865ea2739c5ed8f4023dc186672457.zip",
+        "https://github.com/openxla/xla/archive/24504bfad0744d7f5f016ff038c5ba0ce31a0c60.zip",
     ],
 )
 
@@ -321,11 +321,11 @@ _GRPC_PATCHES = [
     "@xla//third_party/grpc:grpc.patch",
 ]
 
-_GRPC_SHA256 = "41b695614b26652ff9e97ce50cfd4a6c7a3d45a9fe598d1454407746499bbf2c"
+_GRPC_SHA256 = "c0abd89d9870cb61e3ba83fdd4acf7ab2726156a3975c94689a654a3e0ce9918"
 
-_GRPC_STRIP_PREFIX = "grpc-1.81.0"
+_GRPC_STRIP_PREFIX = "grpc-1.83.2"
 
-_GRPC_URLS = ["https://github.com/grpc/grpc/archive/refs/tags/v1.81.0.tar.gz"]
+_GRPC_URLS = ["https://github.com/grpc/grpc/archive/refs/tags/v1.83.2.tar.gz"]
 
 http_archive(
     name = "com_github_grpc_grpc",
@@ -639,8 +639,8 @@ cc_binary(
 
 # Emdawnwebgpu: Dawn's WebGPU bindings for Emscripten, the same bindings the
 # internal build uses. The release package is prebuilt and text-only.
-# Releases after v20260423 need C++20 in every file that includes
-# webgpu_cpp.h, while this workspace builds with C++17.
+# Releases after v20260423 require C++20 in every file that includes
+# webgpu_cpp.h; this workspace now builds with C++20.
 http_archive(
     name = "emdawnwebgpu",
     build_file_content = """

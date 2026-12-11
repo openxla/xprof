@@ -379,8 +379,8 @@ For deploying a distributed XProf setup in a Kubernetes environment, see
 
   * [JAX Profiling
     Guide](https://jax.readthedocs.io/en/latest/profiling.html#xprof-tensorboard-profiling)
-  * [PyTorch/XLA Profiling
-    Guide](https://cloud.google.com/tpu/docs/pytorch-xla-performance-profiling-tpu-vm)
+  * [TorchTPU Profiling
+    Guide](https://torchtpu.readthedocs.io/en/latest/performance_profiling_with_xprof/)
   * [TensorFlow Profiling Guide](https://tensorflow.org/guide/profiler)
   * [Cloud TPU Profiling
     Guide](https://cloud.google.com/tpu/docs/cloud-tpu-tools)

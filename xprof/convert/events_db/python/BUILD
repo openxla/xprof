@@ -1,3 +1,5 @@
+load("@rules_python//python:py_extension.bzl", "py_extension")
+
 # load("//third_party/bazel_rules/rules_cc/cc:cc_binary.bzl", "cc_binary")
 # load("//third_party/bazel_rules/rules_cc/cc:cc_test.bzl", "cc_test")
 load("@rules_python//python:py_library.bzl", "py_library")

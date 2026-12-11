@@ -70,6 +70,23 @@ TEST(FieldIndicesTest, ValidIndices) {
   EXPECT_TRUE(indices.dcn_payload_size_bytes.untyped().is_valid());
 }
 
+TEST(EventUtilsTest, ClassifyPlane) {
+  EXPECT_EQ(ClassifyPlane(tsl::profiler::kHostThreadsPlaneName),
+            PlaneKind::kHost);
+  EXPECT_EQ(ClassifyPlane("/host:CPU:extra"), PlaneKind::kIgnored);
+  EXPECT_EQ(ClassifyPlane("/device:CUSTOM:Megascale Trace"),
+            PlaneKind::kCustom);
+  EXPECT_EQ(ClassifyPlane("/device:TPU:0"), PlaneKind::kTpu);
+  EXPECT_EQ(ClassifyPlane("/device:TPU:0 SparseCore 0"), PlaneKind::kTpu);
+  EXPECT_EQ(ClassifyPlane("/device:TPU:0 NonCore"), PlaneKind::kTpu);
+  EXPECT_EQ(ClassifyPlane("/device:GPU:0"), PlaneKind::kGpu);
+  EXPECT_EQ(ClassifyPlane(tsl::profiler::kMetadataPlaneName),
+            PlaneKind::kIgnored);
+  EXPECT_EQ(ClassifyPlane("/other:metadata"), PlaneKind::kIgnored);
+  EXPECT_EQ(ClassifyPlane("#Chip0 HBM 0"), PlaneKind::kIgnored);
+  EXPECT_EQ(ClassifyPlane(""), PlaneKind::kIgnored);
+}
+
 TEST(EventUtilsTest, GetTpuDeviceName) {
   EXPECT_EQ(GetTpuDeviceName("/device:TPU:0"), "TPU:0");
   EXPECT_EQ(GetTpuDeviceName("/device:TPU_SPARSE_CORE:1"), "TPU_SPARSE_CORE:1");

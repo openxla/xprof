@@ -22,15 +22,12 @@ limitations under the License.
 #include "absl/functional/function_ref.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
-#include "absl/strings/match.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
 #include "absl/types/optional_ref.h"
 #include "xla/service/hlo.pb.h"
 #include "xla/tsl/platform/errors.h"
-#include "xla/tsl/profiler/utils/device_utils.h"
 #include "xla/tsl/profiler/utils/group_events.h"
-#include "xla/tsl/profiler/utils/xplane_schema.h"
 #include "tsl/profiler/protobuf/xplane.pb.h"
 #include "xprof/convert/events_db/custom_trace_parser.h"
 #include "xprof/convert/events_db/event_utils.h"
@@ -48,23 +45,34 @@ limitations under the License.
 namespace xprof::events_db {
 namespace {
 
+struct DevicePlane {
+  internal::PlaneKind kind;
+  const tensorflow::profiler::XPlane* plane;
+};
+
 struct ClassifiedPlanes {
   const tensorflow::profiler::XPlane* host_trace = nullptr;
-  std::vector<const tensorflow::profiler::XPlane*> device_traces;
+  std::vector<DevicePlane> device_traces;
   std::vector<const tensorflow::profiler::XPlane*> custom_traces;
 };
 
 ClassifiedPlanes ClassifyPlanes(const tensorflow::profiler::XSpace& space) {
   ClassifiedPlanes result;
   for (const tensorflow::profiler::XPlane& plane : space.planes()) {
-    if (plane.name() == tsl::profiler::kHostThreadsPlaneName) {
-      result.host_trace = &plane;
-    } else if (absl::StartsWith(plane.name(),
-                                tsl::profiler::kCustomPlanePrefix)) {
-      result.custom_traces.push_back(&plane);
-    } else if (absl::StartsWith(plane.name(), tsl::profiler::kTpuPlanePrefix) ||
-               absl::StartsWith(plane.name(), tsl::profiler::kGpuPlanePrefix)) {
-      result.device_traces.push_back(&plane);
+    const internal::PlaneKind kind = internal::ClassifyPlane(plane.name());
+    switch (kind) {
+      case internal::PlaneKind::kHost:
+        result.host_trace = &plane;
+        break;
+      case internal::PlaneKind::kCustom:
+        result.custom_traces.push_back(&plane);
+        break;
+      case internal::PlaneKind::kGpu:
+      case internal::PlaneKind::kTpu:
+        result.device_traces.push_back(DevicePlane{kind, &plane});
+        break;
+      case internal::PlaneKind::kIgnored:
+        break;
     }
   }
   return result;
@@ -90,22 +98,25 @@ tensorflow::profiler::HloModuleMap BuildHloModuleMap(
 }
 
 absl::StatusOr<ParseStatus> ParseDeviceTrace(
-    const tensorflow::profiler::XPlane& plane,
+    const DevicePlane& device_plane,
     const tensorflow::profiler::HloModuleMap& hlo_module_map,
     const tsl::profiler::GroupMetadataMap& group_metadata_map,
     const internal::FieldIndices& indices, RecordConsumerRef consumer) {
-  const tsl::profiler::DeviceType device_type =
-      tsl::profiler::GetDeviceType(plane);
-  if (device_type == tsl::profiler::DeviceType::kGpu) {
-    return internal::ParseGpuTrace(plane, hlo_module_map, group_metadata_map,
-                                   indices, consumer);
+  switch (device_plane.kind) {
+    case internal::PlaneKind::kGpu:
+      return internal::ParseGpuTrace(*device_plane.plane, hlo_module_map,
+                                     group_metadata_map, indices, consumer);
+    case internal::PlaneKind::kTpu:
+      return internal::ParseTpuTrace(*device_plane.plane, hlo_module_map,
+                                     indices, consumer);
+    case internal::PlaneKind::kHost:
+    case internal::PlaneKind::kCustom:
+    case internal::PlaneKind::kIgnored:
+      break;
   }
-  if (device_type == tsl::profiler::DeviceType::kTpu) {
-    return internal::ParseTpuTrace(plane, hlo_module_map, indices, consumer);
-  }
-  return absl::InvalidArgumentError(
-      absl::StrCat("Unsupported or unexpected device type for device plane: ",
-                   plane.name()));
+  return absl::InvalidArgumentError(absl::StrCat(
+      "Unsupported or unexpected device type for device plane: ",
+      device_plane.plane->name()));
 }
 
 }  // namespace
@@ -172,11 +183,11 @@ absl::StatusOr<ParseStatus> ParseXSpace(
     });
   }
 
-  for (const tensorflow::profiler::XPlane* plane : planes.device_traces) {
-    executor->Execute([&, plane] {
+  for (const DevicePlane& device_plane : planes.device_traces) {
+    executor->Execute([&, device_plane] {
       run_plane([&] {
-        return ParseDeviceTrace(*plane, active_hlo_map, group_metadata_map,
-                                indices, wrapped_consumer);
+        return ParseDeviceTrace(device_plane, active_hlo_map,
+                                group_metadata_map, indices, wrapped_consumer);
       });
     });
   }

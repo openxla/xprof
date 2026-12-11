@@ -20,6 +20,7 @@ limitations under the License.
 #include <utility>
 #include <vector>
 
+#include "absl/strings/match.h"
 #include "absl/strings/numbers.h"
 #include "absl/strings/str_join.h"
 #include "absl/strings/string_view.h"
@@ -68,6 +69,22 @@ FieldIndices::FieldIndices(Schema& schema) {
   schema.Register(dcn_collective_name, kDcnCollectiveName);
   schema.Register(dcn_duration_us, kDcnDurationUs);
   schema.Register(dcn_payload_size_bytes, kDcnPayloadSizeBytes);
+}
+
+PlaneKind ClassifyPlane(absl::string_view plane_name) {
+  if (plane_name == tsl::profiler::kHostThreadsPlaneName) {
+    return PlaneKind::kHost;
+  }
+  if (absl::StartsWith(plane_name, tsl::profiler::kCustomPlanePrefix)) {
+    return PlaneKind::kCustom;
+  }
+  if (absl::StartsWith(plane_name, tsl::profiler::kTpuPlanePrefix)) {
+    return PlaneKind::kTpu;
+  }
+  if (absl::StartsWith(plane_name, tsl::profiler::kGpuPlanePrefix)) {
+    return PlaneKind::kGpu;
+  }
+  return PlaneKind::kIgnored;
 }
 
 absl::string_view GetTpuDeviceName(absl::string_view plane_name) {

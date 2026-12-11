@@ -99,6 +99,18 @@ struct FieldIndices final {
   TypedFieldIndex<uint64_t> dcn_payload_size_bytes;
 };
 
+// Classification of an XPlane for Events DB parsing.
+enum class PlaneKind {
+  kIgnored,
+  kHost,
+  kCustom,
+  kGpu,
+  kTpu,
+};
+
+// Classifies an XPlane by `plane_name` for Events DB parsing.
+PlaneKind ClassifyPlane(absl::string_view plane_name);
+
 // Returns the TPU device name by stripping the leading "/device:" prefix
 // from `plane_name` if present (e.g. "/device:TPU:0" -> "TPU:0",
 // "/device:TPU_SPARSE_CORE:0" -> "TPU_SPARSE_CORE:0").

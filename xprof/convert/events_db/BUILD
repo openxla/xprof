@@ -337,9 +337,7 @@ cc_library(
         "@tsl//tsl/profiler/protobuf:xplane_proto_cc",
         "@xla//xla/service:hlo_proto_cc",
         "@xla//xla/tsl/platform:errors",
-        "@xla//xla/tsl/profiler/utils:device_utils",
         "@xla//xla/tsl/profiler/utils:group_events",
-        "@xla//xla/tsl/profiler/utils:xplane_schema",
     ],
 )
 

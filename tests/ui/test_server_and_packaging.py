@@ -1572,6 +1572,8 @@ class HarnessInvariantsAndConftestTest(unittest.TestCase):
       self,
       filename: str,
       conftest_mod: types.ModuleType | None = None,
+      *,
+      journey_scenarios: tuple[Any, ...] = (),
   ) -> types.ModuleType:
     """Loads a sibling Playwright UI module hermetically with stubbed deps."""
     module_path = pathlib.Path(__file__).with_name(filename)
@@ -1615,13 +1617,18 @@ class HarnessInvariantsAndConftestTest(unittest.TestCase):
     fake_pytest.Item = object
     fake_pytest.CallInfo = _StubCallInfo
     fake_pytest.FixtureRequest = object
+    fake_pytest.Config = object
+    fake_pytest.Session = object
 
     fake_report_mod: Any = types.ModuleType("tests.ui.sxs_report_generator")
+    fake_report_mod.SXS_SHARD_DIR_ENV = "XPROF_SXS_SHARDS_DIR"
     fake_report_mod.generate_sxs_html_report = mock.MagicMock()
+    fake_report_mod.merge_sxs_report_shards = mock.MagicMock(return_value=None)
     fake_report_mod.publish_report_artifact = mock.MagicMock()
+    fake_report_mod.write_waypoint_diffs_shard = mock.MagicMock()
     fake_journeys_mod: Any = types.ModuleType("tests.ui.test_user_journeys")
     fake_journeys_mod.dispatch_action = mock.MagicMock()
-    fake_journeys_mod.JOURNEY_SCENARIOS = ()
+    fake_journeys_mod.JOURNEY_SCENARIOS = journey_scenarios
     fake_journeys_mod.JourneyScenario = object
 
     fake_tests_pkg: Any = types.ModuleType("tests")
@@ -2090,6 +2097,241 @@ class HarnessInvariantsAndConftestTest(unittest.TestCase):
       )
       rendering_mod._assert_matches_golden(fake_page, golden_name)
     # pylint: enable=protected-access
+
+  def test_conftest_xdist_shard_lifecycle_and_worker_logdir_isolation(
+      self,
+  ) -> None:
+    """Tests xdist worker logdir isolation and controller shard merge hooks."""
+    conftest_mod = self._load_isolated_conftest()
+    with tempfile.TemporaryDirectory() as tmp:
+      tmp_dir = pathlib.Path(tmp)
+      src_dir = tmp_dir / "demo" / "plugins" / "profile"
+      ui_helpers.write_empty_memory_trace(src_dir / "run_a" / "host.xplane.pb")
+
+      # Serial external-server run reuses source_dir directly.
+      serial_env = {
+          "XPROF_LOGDIR": str(src_dir),
+          "XPROF_SERVER_URL": "http://127.0.0.1:8791",
+          "XPROF_STAGE_SYNTHETIC_RUNS": "0",
+          "PYTEST_XDIST_WORKER": "",
+      }
+      with mock.patch.dict(os.environ, serial_env):
+        serial_gen = conftest_mod.logdir()
+        self.addCleanup(serial_gen.close)
+        self.assertEqual(next(serial_gen), str(src_dir.resolve()))
+        serial_gen.close()
+
+      # Parallel xdist worker always stages an isolated symlink directory.
+      worker_env = {**serial_env, "PYTEST_XDIST_WORKER": "gw0"}
+      with mock.patch.dict(os.environ, worker_env):
+        worker_gen = conftest_mod.logdir()
+        self.addCleanup(worker_gen.close)
+        isolated_dir = pathlib.Path(next(worker_gen))
+        self.assertNotEqual(isolated_dir.resolve(), src_dir.resolve())
+        self.assertTrue(
+            (isolated_dir / "run_a" / "host.xplane.pb").is_symlink()
+        )
+        worker_gen.close()
+
+      # Non-controller configs do not create shard directories.
+      for non_controller in (
+          types.SimpleNamespace(
+              option=types.SimpleNamespace(numprocesses=0, collectonly=False)
+          ),
+          types.SimpleNamespace(
+              option=types.SimpleNamespace(numprocesses="0", collectonly=False)
+          ),
+          types.SimpleNamespace(
+              option=types.SimpleNamespace(numprocesses=None, collectonly=False)
+          ),
+          types.SimpleNamespace(
+              option=types.SimpleNamespace(numprocesses=4, collectonly=True)
+          ),
+          types.SimpleNamespace(
+              workerinput={"workerid": "gw0"},
+              option=types.SimpleNamespace(numprocesses=4, collectonly=False),
+          ),
+      ):
+        conftest_mod.pytest_configure(non_controller)
+        self.assertFalse(hasattr(non_controller, "_xprof_sxs_shards_dir"))
+
+      env_worker_cfg = types.SimpleNamespace(
+          option=types.SimpleNamespace(numprocesses=4, collectonly=False)
+      )
+      with mock.patch.dict(os.environ, {"PYTEST_XDIST_WORKER": "gw0"}):
+        conftest_mod.pytest_configure(env_worker_cfg)
+      self.assertFalse(hasattr(env_worker_cfg, "_xprof_sxs_shards_dir"))
+
+      # Controller creates, merges, and cleans up its owned shard directory.
+      catalog_dir = tmp_dir / "journeys"
+      catalog_dir.mkdir()
+      (catalog_dir / "diagnostic_journeys.json").write_text(
+          json.dumps([{"id": "j_alpha"}, {"id": "j_beta"}]),
+          encoding="utf-8",
+      )
+      report_dir = tmp_dir / "report_dir"
+      outputs_dir = tmp_dir / "outputs_dir"
+      outputs_dir.mkdir()
+      expected_report = str(report_dir / "sxs_report.html")
+      conftest_mod.sxs_report_generator.merge_sxs_report_shards.reset_mock()
+      conftest_mod.sxs_report_generator.merge_sxs_report_shards.return_value = (
+          expected_report
+      )
+      controller_cfg = types.SimpleNamespace(
+          option=types.SimpleNamespace(numprocesses=4, collectonly=False)
+      )
+      clean_env = {
+          "XPROF_SXS_REPORT_DIR": str(report_dir),
+          "TEST_UNDECLARED_OUTPUTS_DIR": str(outputs_dir),
+      }
+      with (
+          mock.patch.object(
+              conftest_mod, "__file__", str(tmp_dir / "conftest.py")
+          ),
+          mock.patch.dict(os.environ, clean_env, clear=False),
+      ):
+        os.environ.pop("XPROF_SXS_SHARDS_DIR", None)
+        conftest_mod.pytest_configure(controller_cfg)
+        shards_dir = getattr(controller_cfg, "_xprof_sxs_shards_dir")
+        self.assertTrue(os.path.isdir(shards_dir))
+        self.assertEqual(os.environ.get("XPROF_SXS_SHARDS_DIR"), shards_dir)
+        buf = io.StringIO()
+        with mock.patch.object(sys, "stdout", buf):
+          conftest_mod.pytest_sessionfinish(
+              types.SimpleNamespace(config=controller_cfg), 0
+          )
+        self.assertFalse(os.path.exists(shards_dir))
+        self.assertNotIn("XPROF_SXS_SHARDS_DIR", os.environ)
+        self.assertIn(f"SxS report: {expected_report}", buf.getvalue())
+        merge_call = (
+            conftest_mod.sxs_report_generator.merge_sxs_report_shards.call_args
+        )
+        self.assertEqual(merge_call.args, (shards_dir, expected_report))
+        self.assertEqual(merge_call.kwargs["outputs_dir"], str(outputs_dir))
+        self.assertEqual(
+            merge_call.kwargs["journey_order"], ("j_alpha", "j_beta")
+        )
+
+      # Pre-existing XPROF_SXS_SHARDS_DIR is preserved (not deleted).
+      external_shards = tmp_dir / "external_shards"
+      external_shards.mkdir()
+      ext_cfg = types.SimpleNamespace(
+          option=types.SimpleNamespace(numprocesses="auto", collectonly=False)
+      )
+      with mock.patch.dict(
+          os.environ, {"XPROF_SXS_SHARDS_DIR": str(external_shards)}
+      ):
+        conftest_mod.pytest_configure(ext_cfg)
+        conftest_mod.pytest_sessionfinish(
+            types.SimpleNamespace(config=ext_cfg), 0
+        )
+        self.assertTrue(external_shards.is_dir())
+
+  def test_journey_sxs_parallel_sharding_and_balanced_scheduling(self) -> None:
+    """Tests parallel SxS sharding, high-low folding, and failure banners."""
+    conftest_mod = self._load_isolated_conftest()
+    scenarios = (
+        types.SimpleNamespace(id="short", steps=(1, 2)),
+        types.SimpleNamespace(id="long", steps=(1, 2, 3, 4, 5)),
+        types.SimpleNamespace(id="mid_hi", steps=(1, 2, 3, 4)),
+        types.SimpleNamespace(id="mid_lo", steps=(1, 2, 3)),
+    )
+    sxs_mod = self._load_isolated_ui_module(
+        "test_journey_sxs.py",
+        conftest_mod,
+        journey_scenarios=scenarios,
+    )
+
+    # Parallel execution must not be serialized behind xdist_group("sxs").
+    self.assertFalse(hasattr(sxs_mod, "pytestmark"))
+
+    # High-low folding pairs heaviest and lightest journeys across xdist slices.
+    # pylint: disable=protected-access
+    self.assertEqual(
+        [s.id for s in sxs_mod._SCHEDULED_JOURNEY_SCENARIOS],
+        ["long", "short", "mid_hi", "mid_lo"],
+    )
+    # Odd scenario count appends the middle element once without duplication.
+    self.assertEqual(
+        [s.id for s in sxs_mod._interleave_by_step_count(scenarios[:3])],
+        ["long", "short", "mid_hi"],
+    )
+    # pylint: enable=protected-access
+
+    with tempfile.TemporaryDirectory() as tmp:
+      logdir = tmp
+      shards_dir = os.path.join(tmp, "shards")
+
+      # Worker mode writes a shard and skips direct HTML report generation.
+      sxs_mod.write_waypoint_diffs_shard.reset_mock()
+      sxs_mod.generate_sxs_html_report.reset_mock()
+      worker_env = {
+          "PYTEST_XDIST_WORKER": "gw1",
+          "XPROF_SXS_SHARDS_DIR": shards_dir,
+          "XPROF_SXS_REPORT_DIR": tmp,
+      }
+      with mock.patch.dict(os.environ, worker_env):
+        collector_gen = sxs_mod.sxs_collector(
+            logdir, "http://127.0.0.1:8001", "http://127.0.0.1:8000"
+        )
+        diffs = next(collector_gen)
+        self.assertEqual(diffs, [])
+        with self.assertRaises(StopIteration):
+          next(collector_gen)
+      sxs_mod.write_waypoint_diffs_shard.assert_called_once_with(
+          [],
+          shards_dir,
+          "gw1",
+          is_ab_comparison=True,
+          report_dir=tmp,
+      )
+      sxs_mod.generate_sxs_html_report.assert_not_called()
+
+      # Failure banner in xdist mode without report env vars avoids mkdtemp.
+      with mock.patch.dict(
+          os.environ,
+          {
+              "PYTEST_XDIST_WORKER": "gw1",
+              "XPROF_SXS_SHARDS_DIR": shards_dir,
+              "XPROF_SXS_REPORT_DIR": "",
+              "KOKORO_ARTIFACTS_DIR": "",
+              "TEST_UNDECLARED_OUTPUTS_DIR": "",
+              "XPROF_SXS_REPORT_URL": "",
+          },
+      ):
+        # pylint: disable=protected-access
+        banner = sxs_mod._format_failure_banner(
+            "j1", ["00_overview -> dom"], is_ab_comparison=True
+        )
+        # pylint: enable=protected-access
+      self.assertIn(
+          "printed as 'SxS report: <path>' at session teardown", banner
+      )
+
+      # Serial mode renders HTML directly without writing shards.
+      sxs_mod.write_waypoint_diffs_shard.reset_mock()
+      sxs_mod.generate_sxs_html_report.reset_mock()
+      sxs_mod.generate_sxs_html_report.return_value = os.path.join(
+          tmp, "sxs_report.html"
+      )
+      serial_env = {
+          "PYTEST_XDIST_WORKER": "",
+          "XPROF_SXS_SHARDS_DIR": "",
+          "XPROF_SXS_REPORT_DIR": tmp,
+      }
+      with mock.patch.dict(os.environ, serial_env):
+        serial_gen = sxs_mod.sxs_collector(
+            logdir, "http://127.0.0.1:8001", "http://127.0.0.1:8001"
+        )
+        next(serial_gen)
+        with self.assertRaises(StopIteration):
+          next(serial_gen)
+      sxs_mod.write_waypoint_diffs_shard.assert_not_called()
+      sxs_mod.generate_sxs_html_report.assert_called_once_with(
+          [],
+          str(pathlib.Path(tmp) / "sxs_report.html"),
+          is_ab_comparison=False,
+      )
 
 
 if __name__ == "__main__":

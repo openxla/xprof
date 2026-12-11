@@ -51,7 +51,10 @@ SxsDiffEngine = sxs_diff_engine.SxsDiffEngine
 VisualDiff = sxs_diff_engine.VisualDiff
 WaypointDiff = sxs_diff_engine.WaypointDiff
 generate_sxs_html_report = sxs_report_generator.generate_sxs_html_report
+load_waypoint_diff_shards = sxs_report_generator.load_waypoint_diff_shards
+merge_sxs_report_shards = sxs_report_generator.merge_sxs_report_shards
 publish_report_artifact = sxs_report_generator.publish_report_artifact
+write_waypoint_diffs_shard = sxs_report_generator.write_waypoint_diffs_shard
 
 
 def _create_test_image(
@@ -1862,6 +1865,349 @@ class SxsDiffEngineTest(unittest.TestCase):
       empty_html = pathlib.Path(empty_path).read_text(encoding="utf-8")
       self.assertIn("NO WAYPOINTS EVALUATED", empty_html)
       self.assertIn("badge badge-fail", empty_html)
+
+  def test_write_and_load_waypoint_diff_shards_roundtrip_and_canonical_order(
+      self,
+  ):
+    """Verifies atomic shard I/O, SAME image stripping, and canonical order."""
+    engine = SxsDiffEngine(approved_manifest_path="")
+    base_img = _create_test_image((128, 128, 128))
+    cand_img = _create_test_image((255, 0, 0))
+    same_diff = _evaluate(
+        engine,
+        base_img,
+        base_img,
+        journey="j_first",
+        waypoint="00_overview_page",
+    )
+    changed_diff = _evaluate(
+        engine,
+        base_img,
+        cand_img,
+        html_a="<div>old</div>",
+        html_b="<div>new</div>",
+        requests_a=[{"method": "GET", "url": "/data", "status": 200}],
+        requests_b=[{"method": "GET", "url": "/data", "status": 500}],
+        journey="j_first",
+        waypoint="01_switch_tool_hlo_stats",
+    )
+    approved_diff = dataclasses.replace(
+        _evaluate(
+            engine,
+            base_img,
+            cand_img,
+            journey="j_second",
+            waypoint="00_overview_page",
+        ),
+        is_approved=True,
+        approval_rationale="Intentional layout refresh",
+    )
+    error_diff = WaypointDiff(
+        journey_name="j_extra",
+        waypoint_name="00_error",
+        visual=VisualDiff(
+            diff_ratio=1.0,
+            total_pixels=100,
+            diff_pixels=100,
+            dimension_mismatch="10x10 vs 20x20",
+            decode_error="corrupt payload",
+            mask_error="mask too large",
+        ),
+        dom=DomDiff(
+            has_changes=False,
+            unified_diff="",
+            added_lines=0,
+            deleted_lines=0,
+        ),
+        network=NetworkDiff(
+            has_changes=False,
+            request_count_a=1,
+            request_count_b=1,
+        ),
+        diff_hash="deadbeef",
+    )
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+      shards_dir = pathlib.Path(tmpdir) / "shards"
+      # Write workers out of canonical order and include a stale temp file.
+      write_waypoint_diffs_shard(
+          [approved_diff, error_diff],
+          shards_dir,
+          "gw1",
+          is_ab_comparison=True,
+          report_dir=tmpdir,
+      )
+      write_waypoint_diffs_shard(
+          [changed_diff, same_diff],
+          shards_dir,
+          "gw0",
+          is_ab_comparison=True,
+      )
+      (shards_dir / ".gw2_incomplete.tmp").write_text("{", encoding="utf-8")
+
+      loaded = load_waypoint_diff_shards(
+          shards_dir, journey_order=["j_first", "j_second"]
+      )
+      self.assertIsNotNone(loaded)
+      assert loaded is not None
+      merged, is_ab, report_dir = loaded
+      self.assertTrue(is_ab)
+      self.assertEqual(report_dir, tmpdir)
+      self.assertEqual(
+          [(d.journey_name, d.waypoint_name) for d in merged],
+          [
+              ("j_first", "00_overview_page"),
+              ("j_first", "01_switch_tool_hlo_stats"),
+              ("j_second", "00_overview_page"),
+              ("j_extra", "00_error"),
+          ],
+      )
+      # SAME waypoint omits unused PNG bytes by default; CHANGED/APPROVED keep
+      # them.
+      self.assertIsNone(merged[0].visual.base_png_bytes)
+      self.assertIsNone(merged[0].visual.candidate_png_bytes)
+      self.assertIsNone(merged[0].visual.heatmap_png_bytes)
+      self.assertEqual(merged[1].visual.base_png_bytes, base_img)
+      self.assertEqual(merged[1].visual.candidate_png_bytes, cand_img)
+      self.assertIsNotNone(merged[1].visual.heatmap_png_bytes)
+      self.assertTrue(merged[1].dom.has_changes)
+      self.assertTrue(merged[1].network.has_changes)
+      self.assertTrue(merged[2].is_approved)
+      self.assertEqual(
+          merged[2].approval_rationale, "Intentional layout refresh"
+      )
+      self.assertEqual(merged[3].visual.dimension_mismatch, "10x10 vs 20x20")
+      self.assertEqual(merged[3].visual.decode_error, "corrupt payload")
+      self.assertEqual(merged[3].visual.mask_error, "mask too large")
+
+      # preserve_same_images=True keeps PNG bytes even for SAME waypoints.
+      preserved_dir = pathlib.Path(tmpdir) / "preserved"
+      write_waypoint_diffs_shard(
+          [same_diff],
+          preserved_dir,
+          "gw0",
+          preserve_same_images=True,
+      )
+      preserved = load_waypoint_diff_shards(preserved_dir)
+      assert preserved is not None
+      self.assertEqual(preserved[0][0].visual.base_png_bytes, base_img)
+      self.assertEqual(preserved[0][0].visual.candidate_png_bytes, base_img)
+
+  def test_merge_sxs_report_shards_combines_workers_and_publishes(self):
+    """Verifies multi-worker shards merge into one deterministic HTML report."""
+    engine = SxsDiffEngine(approved_manifest_path="")
+    base_img = _create_test_image((128, 128, 128))
+    cand_img = _create_test_image((255, 0, 0))
+    wp_a = _evaluate(
+        engine, base_img, base_img, journey="journey_a", waypoint="00_init"
+    )
+    wp_b = _evaluate(
+        engine,
+        base_img,
+        cand_img,
+        html_a="<div>a</div>",
+        html_b="<div>b</div>",
+        journey="journey_b",
+        waypoint="00_init",
+    )
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+      empty_shards = pathlib.Path(tmpdir) / "empty_shards"
+      self.assertIsNone(load_waypoint_diff_shards(empty_shards))
+      empty_shards.mkdir()
+      self.assertIsNone(
+          merge_sxs_report_shards(
+              empty_shards, os.path.join(tmpdir, "unused.html")
+          )
+      )
+      self.assertFalse((pathlib.Path(tmpdir) / "unused.html").exists())
+
+      shards_dir = pathlib.Path(tmpdir) / "shards"
+      out_dir = pathlib.Path(tmpdir) / "report_out"
+      undeclared_dir = pathlib.Path(tmpdir) / "outputs"
+      undeclared_dir.mkdir()
+      shard_path = write_waypoint_diffs_shard(
+          [wp_b],
+          shards_dir,
+          "../gw 1",
+          is_ab_comparison=True,
+          report_dir=str(out_dir),
+      )
+      self.assertEqual(pathlib.Path(shard_path).parent, shards_dir)
+      self.assertNotIn("..", pathlib.Path(shard_path).name)
+      write_waypoint_diffs_shard(
+          [wp_a], shards_dir, "gw0", is_ab_comparison=True
+      )
+
+      merged_path = merge_sxs_report_shards(
+          shards_dir,
+          journey_order=["journey_a", "journey_b"],
+          outputs_dir=str(undeclared_dir),
+      )
+      self.assertEqual(merged_path, str(out_dir / "sxs_report.html"))
+      assert merged_path is not None
+      content = pathlib.Path(merged_path).read_text(encoding="utf-8")
+      self.assertIn("journey_a: 00_init", content)
+      self.assertIn("journey_b: 00_init (CHANGED)", content)
+      self.assertLess(
+          content.index("journey_a: 00_init"),
+          content.index("journey_b: 00_init (CHANGED)"),
+      )
+      self.assertIn('id="approval-card"', content)
+      self.assertTrue((undeclared_dir / "sxs_report.html").is_file())
+
+      # Single-server mode across shards hides the approval portal.
+      single_dir = pathlib.Path(tmpdir) / "single_shards"
+      write_waypoint_diffs_shard(
+          [wp_b], single_dir, "gw0", is_ab_comparison=False
+      )
+      single_report = merge_sxs_report_shards(
+          single_dir, os.path.join(tmpdir, "single.html")
+      )
+      assert single_report is not None
+      single_html = pathlib.Path(single_report).read_text(encoding="utf-8")
+      self.assertIn("Single-Server Reproducibility Drift", single_html)
+      self.assertNotIn('id="approval-card"', single_html)
+
+      # Empty diffs shard still produces the NO WAYPOINTS EVALUATED report.
+      zero_dir = pathlib.Path(tmpdir) / "zero_shards"
+      write_waypoint_diffs_shard([], zero_dir, "gw0", is_ab_comparison=True)
+      zero_report = merge_sxs_report_shards(
+          zero_dir, os.path.join(tmpdir, "zero.html")
+      )
+      assert zero_report is not None
+      self.assertIn(
+          "NO WAYPOINTS EVALUATED",
+          pathlib.Path(zero_report).read_text(encoding="utf-8"),
+      )
+
+      # When output_html_path is None and shards have no report_dir, a fresh
+      # temporary report path is created automatically.
+      fallback_report = merge_sxs_report_shards(zero_dir)
+      assert fallback_report is not None
+      try:
+        self.assertTrue(pathlib.Path(fallback_report).is_file())
+        self.assertEqual(
+            pathlib.Path(fallback_report).name, "sxs_report.html"
+        )
+      finally:
+        pathlib.Path(fallback_report).unlink(missing_ok=True)
+        pathlib.Path(fallback_report).parent.rmdir()
+
+  def test_load_waypoint_diff_shards_rejects_malformed_records(self):
+    """Verifies malformed shard payloads fail fast with ValueError."""
+    bad_payloads = (
+        json.dumps(["not_an_object"]),
+        json.dumps({"diffs": "not_a_list"}),
+        json.dumps({"diffs": ["not_a_dict"]}),
+        json.dumps(
+            {"diffs": [{"visual": "bad", "dom": {}, "network": {}}]}
+        ),
+        json.dumps({
+            "diffs": [{
+                "journey_name": "j",
+                "waypoint_name": "w",
+                "diff_hash": "h",
+                "approval_rationale": 123,
+                "visual": {
+                    "diff_ratio": 0.0,
+                    "total_pixels": 1,
+                    "diff_pixels": 0,
+                },
+                "dom": {
+                    "has_changes": False,
+                    "unified_diff": "",
+                    "added_lines": 0,
+                    "deleted_lines": 0,
+                },
+                "network": {
+                    "has_changes": False,
+                    "request_count_a": 0,
+                    "request_count_b": 0,
+                    "status_mismatches": [],
+                },
+            }]
+        }),
+        json.dumps({
+            "diffs": [{
+                "journey_name": "j",
+                "waypoint_name": "w",
+                "diff_hash": "h",
+                "visual": {
+                    "diff_ratio": True,
+                    "total_pixels": 1,
+                    "diff_pixels": 0,
+                },
+                "dom": {
+                    "has_changes": False,
+                    "unified_diff": "",
+                    "added_lines": 0,
+                    "deleted_lines": 0,
+                },
+                "network": {
+                    "has_changes": False,
+                    "request_count_a": 0,
+                    "request_count_b": 0,
+                    "status_mismatches": [],
+                },
+            }]
+        }),
+        json.dumps({
+            "diffs": [{
+                "journey_name": "j",
+                "waypoint_name": "w",
+                "diff_hash": "h",
+                "visual": {
+                    "diff_ratio": 0.0,
+                    "total_pixels": True,
+                    "diff_pixels": 0,
+                },
+                "dom": {
+                    "has_changes": False,
+                    "unified_diff": "",
+                    "added_lines": 0,
+                    "deleted_lines": 0,
+                },
+                "network": {
+                    "has_changes": False,
+                    "request_count_a": 0,
+                    "request_count_b": 0,
+                    "status_mismatches": [],
+                },
+            }]
+        }),
+        json.dumps({
+            "diffs": [{
+                "journey_name": "j",
+                "waypoint_name": "w",
+                "diff_hash": "h",
+                "visual": {
+                    "diff_ratio": 0.0,
+                    "total_pixels": 1,
+                    "diff_pixels": 0,
+                },
+                "dom": {
+                    "has_changes": False,
+                    "unified_diff": "",
+                    "added_lines": 0,
+                    "deleted_lines": 0,
+                },
+                "network": {
+                    "has_changes": False,
+                    "request_count_a": 0,
+                    "request_count_b": 0,
+                    "status_mismatches": "not_a_list",
+                },
+            }]
+        }),
+    )
+    for idx, payload in enumerate(bad_payloads):
+      with tempfile.TemporaryDirectory() as tmpdir:
+        (pathlib.Path(tmpdir) / f"bad_{idx}.json").write_text(
+            payload, encoding="utf-8"
+        )
+        with self.assertRaises(ValueError):
+          load_waypoint_diff_shards(tmpdir)
 
 
 if __name__ == "__main__":

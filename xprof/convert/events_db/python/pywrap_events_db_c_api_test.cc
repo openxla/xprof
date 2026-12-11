@@ -811,4 +811,293 @@ TEST(XSpaceToParquetTablesTest, NullOutErrorMessageSafelyIgnored) {
       /*max_record_count=*/0, /*out_error_message=*/nullptr));
 }
 
+// Writes an `XSpace` whose host plane has a thread line and a `_counters_`
+// line. The `cpu:Utilization` counter is deliberately named like a TF op
+// (`<name>:<OpType>`): the event grouping that the `events` export runs in
+// place appends an `is_eager` stat to such events, so exporting
+// `perf_counters` after `events` would emit an extra counter record.
+void CreateXSpaceFileWithCounters(std::string_view path) {
+  constexpr std::string_view kXSpaceText = R"pb(
+    planes {
+      name: "/host:CPU"
+      lines {
+        id: 1
+        name: "Thread1"
+        events { metadata_id: 1 offset_ps: 1000000 duration_ps: 5000000 }
+      }
+      lines {
+        id: 2
+        name: "_counters_"
+        events {
+          metadata_id: 2
+          offset_ps: 2000000
+          duration_ps: 1000000
+          stats { metadata_id: 1 double_value: 42.5 }
+        }
+        events {
+          metadata_id: 3
+          offset_ps: 3000000
+          duration_ps: 0
+          stats { metadata_id: 2 uint64_value: 1000 }
+        }
+      }
+      event_metadata {
+        key: 1
+        value { id: 1 name: "host_step" }
+      }
+      event_metadata {
+        key: 2
+        value { id: 2 name: "cpu:Utilization" }
+      }
+      event_metadata {
+        key: 3
+        value { id: 3 name: "cpu_cycles" }
+      }
+      stat_metadata {
+        key: 1
+        value { id: 1 name: "pct" }
+      }
+      stat_metadata {
+        key: 2
+        value { id: 2 name: "count" }
+      }
+    }
+  )pb";
+  tensorflow::profiler::XSpace xspace;
+  ASSERT_TRUE(tsl::protobuf::TextFormat::ParseFromString(kXSpaceText, &xspace));
+  std::ofstream ofs(std::string(path), std::ios::binary);
+  ASSERT_TRUE(xspace.SerializeToOstream(&ofs));
+}
+
+void CreateXSpaceFileWithZeroRecordCounterLine(std::string_view path) {
+  constexpr std::string_view kXSpaceText = R"pb(
+    planes {
+      name: "/device:TPU:0"
+      lines {
+        id: 1
+        name: "_counters_"
+        events {
+          metadata_id: 1
+          offset_ps: 1000000
+          stats { metadata_id: 1 double_value: 1.0 }
+        }
+        events { metadata_id: 2 offset_ps: 2000000 }
+      }
+      event_metadata {
+        key: 1
+        value { id: 1 name: "" }
+      }
+      event_metadata {
+        key: 2
+        value { id: 2 name: "statless_counter" }
+      }
+      stat_metadata {
+        key: 1
+        value { id: 1 name: "unit" }
+      }
+    }
+  )pb";
+  tensorflow::profiler::XSpace xspace;
+  ASSERT_TRUE(tsl::protobuf::TextFormat::ParseFromString(kXSpaceText, &xspace));
+  std::ofstream ofs(std::string(path), std::ios::binary);
+  ASSERT_TRUE(xspace.SerializeToOstream(&ofs));
+}
+
+std::string ReadBinaryFile(const std::string& path) {
+  std::ifstream file(path, std::ios::binary);
+  EXPECT_TRUE(file.is_open()) << "Failed to open: " << path;
+  return std::string((std::istreambuf_iterator<char>(file)),
+                     std::istreambuf_iterator<char>());
+}
+
+TEST(XSpaceToParquetTablesTest,
+     ExportsPerfCountersAndCombinedCallEqualsSoloExports) {
+  const std::string input_path =
+      CreateTempParquetPath("tables_with_counters.xplane.pb");
+  CreateXSpaceFileWithCounters(input_path);
+
+  const std::string events_solo_path =
+      CreateTempParquetPath("tables_events_solo.parquet");
+  XProfEventsDbTableExport events_solo{/*table_name=*/"events",
+                                       /*output_path=*/events_solo_path.c_str(),
+                                       /*skip_if_empty=*/false,
+                                       /*record_count=*/0};
+  char* err1 = nullptr;
+  ASSERT_TRUE(XProfEventsDbXSpaceToParquetTables(
+      input_path.c_str(), &events_solo, /*num_tables=*/1, /*batch_size=*/0,
+      /*compression_type=*/"UNCOMPRESSED", /*compression_level=*/-1,
+      /*max_record_count=*/0, &err1));
+  EXPECT_EQ(err1, nullptr);
+  XProfEventsDbFreeString(err1);
+
+  const std::string counters_solo_path =
+      CreateTempParquetPath("tables_counters_solo.parquet");
+  XProfEventsDbTableExport counters_solo{
+      /*table_name=*/"perf_counters",
+      /*output_path=*/counters_solo_path.c_str(),
+      /*skip_if_empty=*/true,
+      /*record_count=*/0};
+  char* err2 = nullptr;
+  ASSERT_TRUE(XProfEventsDbXSpaceToParquetTables(
+      input_path.c_str(), &counters_solo, /*num_tables=*/1, /*batch_size=*/0,
+      /*compression_type=*/"UNCOMPRESSED", /*compression_level=*/-1,
+      /*max_record_count=*/0, &err2));
+  EXPECT_EQ(err2, nullptr);
+  XProfEventsDbFreeString(err2);
+  EXPECT_EQ(counters_solo.record_count, 2);
+
+  // Request `events` first and `perf_counters` second; verify internal ordering
+  // still produces identical outputs and preserves input-order record_counts.
+  const std::string events_combined_path =
+      CreateTempParquetPath("tables_events_combined.parquet");
+  const std::string counters_combined_path =
+      CreateTempParquetPath("tables_counters_combined.parquet");
+  std::array<XProfEventsDbTableExport, 2> combined = {{
+      {/*table_name=*/"events", /*output_path=*/events_combined_path.c_str(),
+       /*skip_if_empty=*/false, /*record_count=*/0},
+      {/*table_name=*/"perf_counters",
+       /*output_path=*/counters_combined_path.c_str(),
+       /*skip_if_empty=*/true, /*record_count=*/0},
+  }};
+  char* err3 = nullptr;
+  ASSERT_TRUE(XProfEventsDbXSpaceToParquetTables(
+      input_path.c_str(), combined.data(),
+      static_cast<uint32_t>(combined.size()), /*batch_size=*/0,
+      /*compression_type=*/"UNCOMPRESSED", /*compression_level=*/-1,
+      /*max_record_count=*/0, &err3));
+  EXPECT_EQ(err3, nullptr);
+  XProfEventsDbFreeString(err3);
+
+  EXPECT_EQ(combined[0].record_count, events_solo.record_count);
+  EXPECT_EQ(combined[1].record_count, counters_solo.record_count);
+
+  const std::string events_solo_bytes = ReadBinaryFile(events_solo_path);
+  const std::string events_combined_bytes =
+      ReadBinaryFile(events_combined_path);
+  const std::string counters_solo_bytes = ReadBinaryFile(counters_solo_path);
+  const std::string counters_combined_bytes =
+      ReadBinaryFile(counters_combined_path);
+
+  // The `events` export mutated the TF-op-shaped counter event, so the equality
+  // checks below fail unless `perf_counters` is exported first.
+  EXPECT_THAT(events_solo_bytes, HasSubstr("is_eager"));
+  EXPECT_EQ(events_combined_bytes, events_solo_bytes);
+  EXPECT_EQ(counters_combined_bytes, counters_solo_bytes);
+  EXPECT_THAT(counters_combined_bytes, StartsWith("PAR1"));
+  EXPECT_THAT(counters_combined_bytes, EndsWith("PAR1"));
+  EXPECT_THAT(counters_combined_bytes, HasSubstr("cpu:Utilization"));
+  EXPECT_THAT(counters_combined_bytes, HasSubstr("cpu_cycles"));
+}
+
+TEST(XSpaceToParquetTablesTest,
+     PerfCountersWithoutCountersRespectsSkipIfEmptyContract) {
+  const std::string input_path =
+      CreateTempParquetPath("tables_no_counters.xplane.pb");
+  CreateTestXSpaceFile(input_path);
+
+  // skip_if_empty=true on a new path creates no file.
+  const std::string skipped_path =
+      CreateTempParquetPath("tables_no_counters_skipped.parquet");
+  XProfEventsDbTableExport skipped{/*table_name=*/"perf_counters",
+                                   /*output_path=*/skipped_path.c_str(),
+                                   /*skip_if_empty=*/true,
+                                   /*record_count=*/77};
+  char* err1 = nullptr;
+  ASSERT_TRUE(XProfEventsDbXSpaceToParquetTables(
+      input_path.c_str(), &skipped, /*num_tables=*/1, /*batch_size=*/0,
+      /*compression_type=*/nullptr, /*compression_level=*/-1,
+      /*max_record_count=*/0, &err1));
+  EXPECT_EQ(err1, nullptr);
+  XProfEventsDbFreeString(err1);
+  EXPECT_EQ(skipped.record_count, 0);
+  EXPECT_TRUE(absl::IsNotFound(tsl::Env::Default()->FileExists(skipped_path)));
+
+  // skip_if_empty=true when HasPerfCounterEvents is false leaves a pre-existing
+  // file untouched.
+  const std::string preexisting_path =
+      CreateTempParquetPath("tables_no_counters_preexisting.parquet");
+  {
+    std::ofstream ofs(preexisting_path, std::ios::binary);
+    ofs << "sentinel";
+  }
+  XProfEventsDbTableExport preexisting{/*table_name=*/"perf_counters",
+                                       /*output_path=*/preexisting_path.c_str(),
+                                       /*skip_if_empty=*/true,
+                                       /*record_count=*/99};
+  char* err2 = nullptr;
+  ASSERT_TRUE(XProfEventsDbXSpaceToParquetTables(
+      input_path.c_str(), &preexisting, /*num_tables=*/1, /*batch_size=*/0,
+      /*compression_type=*/nullptr, /*compression_level=*/-1,
+      /*max_record_count=*/0, &err2));
+  EXPECT_EQ(err2, nullptr);
+  XProfEventsDbFreeString(err2);
+  EXPECT_EQ(preexisting.record_count, 0);
+  EXPECT_EQ(ReadBinaryFile(preexisting_path), "sentinel");
+
+  // skip_if_empty=false writes a valid empty Parquet file.
+  const std::string kept_path =
+      CreateTempParquetPath("tables_no_counters_kept.parquet");
+  XProfEventsDbTableExport kept{/*table_name=*/"perf_counters",
+                                /*output_path=*/kept_path.c_str(),
+                                /*skip_if_empty=*/false,
+                                /*record_count=*/55};
+  char* err3 = nullptr;
+  ASSERT_TRUE(XProfEventsDbXSpaceToParquetTables(
+      input_path.c_str(), &kept, /*num_tables=*/1, /*batch_size=*/0,
+      /*compression_type=*/nullptr, /*compression_level=*/-1,
+      /*max_record_count=*/0, &err3));
+  EXPECT_EQ(err3, nullptr);
+  XProfEventsDbFreeString(err3);
+  EXPECT_EQ(kept.record_count, 0);
+  const std::string kept_bytes = ReadBinaryFile(kept_path);
+  EXPECT_THAT(kept_bytes, StartsWith("PAR1"));
+  EXPECT_THAT(kept_bytes, EndsWith("PAR1"));
+}
+
+TEST(XSpaceToParquetTablesTest,
+     PerfCountersZeroRecordCounterLineWithSkipIfEmptyDeletesCreatedFile) {
+  const std::string input_path =
+      CreateTempParquetPath("tables_zero_rec_counter_line.xplane.pb");
+  CreateXSpaceFileWithZeroRecordCounterLine(input_path);
+  const std::string output_path =
+      CreateTempParquetPath("tables_zero_rec_counter_line.parquet");
+
+  XProfEventsDbTableExport table{/*table_name=*/"perf_counters",
+                                 /*output_path=*/output_path.c_str(),
+                                 /*skip_if_empty=*/true,
+                                 /*record_count=*/13};
+  char* error = nullptr;
+  ASSERT_TRUE(XProfEventsDbXSpaceToParquetTables(
+      input_path.c_str(), &table, /*num_tables=*/1, /*batch_size=*/0,
+      /*compression_type=*/nullptr, /*compression_level=*/-1,
+      /*max_record_count=*/0, &error));
+  EXPECT_EQ(error, nullptr);
+  XProfEventsDbFreeString(error);
+  EXPECT_EQ(table.record_count, 0);
+  EXPECT_TRUE(absl::IsNotFound(tsl::Env::Default()->FileExists(output_path)));
+}
+
+TEST(XSpaceToParquetTablesTest,
+     RejectsDuplicateOutputPathAcrossDistinctTables) {
+  const std::string shared_out =
+      CreateTempParquetPath("tables_dup_out_distinct_tables.parquet");
+  std::array<XProfEventsDbTableExport, 2> tables = {{
+      {/*table_name=*/"events", /*output_path=*/shared_out.c_str(),
+       /*skip_if_empty=*/false, /*record_count=*/0},
+      {/*table_name=*/"perf_counters", /*output_path=*/shared_out.c_str(),
+       /*skip_if_empty=*/true, /*record_count=*/0},
+  }};
+
+  char* error = nullptr;
+  EXPECT_FALSE(XProfEventsDbXSpaceToParquetTables(
+      "/path/does/not/exist/should_not_be_read.xplane.pb", tables.data(),
+      static_cast<uint32_t>(tables.size()), /*batch_size=*/0,
+      /*compression_type=*/nullptr, /*compression_level=*/-1,
+      /*max_record_count=*/0, &error));
+  ASSERT_THAT(error, NotNull());
+  EXPECT_THAT(error, HasSubstr("Duplicate output_path"));
+  EXPECT_TRUE(absl::IsNotFound(tsl::Env::Default()->FileExists(shared_out)));
+  XProfEventsDbFreeString(error);
+}
+
 }  // namespace

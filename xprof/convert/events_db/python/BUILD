@@ -26,6 +26,7 @@ cc_library(
         "@com_google_absl//absl/strings",
         "@org_xprof//xprof/convert:file_utils",
         "@org_xprof//xprof/convert/events_db:parquet_record_consumer",
+        "@org_xprof//xprof/convert/events_db:perf_counter_parser",
         "@org_xprof//xprof/convert/events_db:record_consumer",
         "@org_xprof//xprof/convert/events_db:schema",
         "@org_xprof//xprof/convert/events_db:xspace_parser",
@@ -76,7 +77,10 @@ py_library(
 py_test(
     name = "pywrap_events_db_c_api_test_py",
     srcs = ["pywrap_events_db_c_api_test.py"],
-    data = ["test_data/test.xplane.pb"],
+    data = [
+        "test_data/perf_counters.xplane.pb",
+        "test_data/test.xplane.pb",
+    ],
     main = "pywrap_events_db_c_api_test.py",
     # type_checking = True,
     deps = [

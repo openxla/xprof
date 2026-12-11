@@ -30,6 +30,10 @@ from xprof.convert.events_db.python import events_db
 _TEST_DATA_PATH = (
     "org_xprof/xprof/convert/events_db/python/test_data/test.xplane.pb"
 )
+_PERF_COUNTERS_TEST_DATA_PATH = (
+    "org_xprof/xprof/convert/events_db/python/test_data/"
+    "perf_counters.xplane.pb"
+)
 
 
 class EventsDbSchemaAndRecordTest(parameterized.TestCase):
@@ -1311,6 +1315,19 @@ def _test_xspace_bytes() -> bytes:
     return f.read()
 
 
+@functools.cache
+def _perf_counters_xspace_path() -> str:
+  path = runfiles.Create().Rlocation(_PERF_COUNTERS_TEST_DATA_PATH)
+  assert path is not None
+  return path
+
+
+@functools.cache
+def _perf_counters_xspace_bytes() -> bytes:
+  with open(_perf_counters_xspace_path(), "rb") as f:
+    return f.read()
+
+
 class FieldTypeTest(parameterized.TestCase):
 
   @parameterized.named_parameters(
@@ -1667,6 +1684,181 @@ class ParquetCustomColumnsAndDeferredFinalizeTest(parameterized.TestCase):
     with self.assertRaisesRegex(RuntimeError, expected_error):
       events_db.ParquetRecordConsumer(cases[case_name], output_path)
     self.assertFalse(os.path.exists(output_path))
+
+
+class PerfCounterBindingsTest(parameterized.TestCase):
+
+  def test_perf_counter_columns_registers_eight_standard_columns(self):
+    schema = events_db.Schema()
+    columns = events_db.perf_counter_columns(schema)
+    self.assertIsInstance(columns, list)
+    self.assertLen(columns, 8)
+    self.assertEqual(schema.size, 8)
+    self.assertEqual(
+        [(col.name, col.type) for col in columns],
+        [
+            ("device", events_db.FieldType.STRING),
+            ("counter_name", events_db.FieldType.STRING),
+            ("timestamp_ns", events_db.FieldType.INT64),
+            ("self_time_ns", events_db.FieldType.DOUBLE),
+            ("double_value", events_db.FieldType.DOUBLE),
+            ("uint64_value", events_db.FieldType.UINT64),
+            ("int64_value", events_db.FieldType.INT64),
+            ("unit", events_db.FieldType.STRING),
+        ],
+    )
+
+  def test_parse_perf_counters_file_and_bytes(self):
+    schema = events_db.Schema()
+    cols = {
+        col.name: col.field for col in events_db.perf_counter_columns(schema)
+    }
+    rows_from_file = []
+    finalize_statuses = []
+
+    class Collector:
+
+      def __init__(self, target):
+        self._target = target
+
+      def consume(self, record: events_db.Record) -> events_db.StepControl:
+        self._target.append((
+            record.get(cols["device"]),
+            record.get(cols["counter_name"]),
+            record.get(cols["double_value"]),
+            record.get(cols["uint64_value"]),
+            record.get(cols["unit"]),
+        ))
+        return events_db.StepControl.CONTINUE
+
+      def finalize(self, status: events_db.ParseStatus) -> None:
+        finalize_statuses.append(status)
+
+    status_file = events_db.parse_perf_counters_file(
+        _perf_counters_xspace_path(), schema, Collector(rows_from_file)
+    )
+    self.assertEqual(status_file, events_db.ParseStatus.COMPLETE)
+    expected_rows = [
+        ("cpu", "cpu_utilization", 42.5, None, "pct"),
+        ("gpu:0", "sm_cycles", None, 1000, "count"),
+    ]
+    self.assertCountEqual(rows_from_file, expected_rows)
+
+    rows_from_bytes = []
+    status_bytes = events_db.parse_perf_counters_bytes(
+        bytes=_perf_counters_xspace_bytes(),
+        schema=schema,
+        consumer=Collector(rows_from_bytes),
+    )
+    self.assertEqual(status_bytes, events_db.ParseStatus.COMPLETE)
+    self.assertCountEqual(rows_from_bytes, expected_rows)
+    self.assertEqual(
+        finalize_statuses,
+        [events_db.ParseStatus.COMPLETE, events_db.ParseStatus.COMPLETE],
+    )
+
+  def test_parse_perf_counters_zero_gil_parquet_and_deferred_finalize(self):
+    schema = events_db.Schema()
+    columns = events_db.perf_counter_columns(schema)
+    output_path = os.path.join(
+        self.create_tempdir().full_path, "counters.parquet"
+    )
+    consumer = events_db.ParquetRecordConsumer(
+        columns,
+        output_path,
+        events_db.ParquetExportOptions(
+            compression_type=events_db.ArrowCompressionType.UNCOMPRESSED
+        ),
+    )
+
+    self.assertEqual(
+        events_db.parse_perf_counters_file(
+            _perf_counters_xspace_path(), schema, consumer, finalize=False
+        ),
+        events_db.ParseStatus.COMPLETE,
+    )
+    self.assertEqual(consumer.record_count, 2)
+
+    self.assertEqual(
+        events_db.parse_perf_counters_bytes(
+            _perf_counters_xspace_bytes(), schema, consumer, finalize=False
+        ),
+        events_db.ParseStatus.COMPLETE,
+    )
+    self.assertEqual(consumer.record_count, 4)
+    consumer.finalize(events_db.ParseStatus.COMPLETE)
+
+    with open(output_path, "rb") as f:
+      content = f.read()
+    self.assertTrue(content.startswith(b"PAR1"))
+    self.assertTrue(content.endswith(b"PAR1"))
+    self.assertIn(b"cpu_utilization", content)
+    self.assertIn(b"sm_cycles", content)
+
+  def test_parse_perf_counters_errors_early_stop_and_empty(self):
+    schema = events_db.Schema()
+    with self.assertRaisesRegex(RuntimeError, r"missing\.xplane\.pb"):
+      events_db.parse_perf_counters_file(
+          "/nonexistent/missing.xplane.pb",
+          schema,
+          lambda r: events_db.StepControl.CONTINUE,
+      )
+    with self.assertRaisesRegex(
+        RuntimeError, "Failed to parse binary XSpace protobuf"
+    ):
+      events_db.parse_perf_counters_bytes(
+          b"corrupt", schema, lambda r: events_db.StepControl.CONTINUE
+      )
+    self.assertEqual(
+        events_db.parse_perf_counters_bytes(
+            _perf_counters_xspace_bytes(),
+            schema,
+            lambda r: events_db.StepControl.STOP,
+        ),
+        events_db.ParseStatus.STOPPED_EARLY,
+    )
+    empty_rows = []
+    self.assertEqual(
+        events_db.parse_perf_counters_file(
+            _test_xspace_path(),
+            schema,
+            lambda r: empty_rows.append(1) or events_db.StepControl.CONTINUE,
+        ),
+        events_db.ParseStatus.COMPLETE,
+    )
+    self.assertEmpty(empty_rows)
+
+  def test_parse_perf_counters_raises_when_schema_full(self):
+    small_schema = events_db.Schema(max_field_count=2)
+
+    def noop(record: events_db.Record) -> events_db.StepControl:
+      del record
+      return events_db.StepControl.CONTINUE
+
+    with self.assertRaisesRegex(RuntimeError, "max_field_count"):
+      events_db.parse_perf_counters_file(
+          _perf_counters_xspace_path(), small_schema, noop
+      )
+    with self.assertRaisesRegex(RuntimeError, "max_field_count"):
+      events_db.parse_perf_counters_bytes(
+          _perf_counters_xspace_bytes(), small_schema, noop
+      )
+
+  def test_finalize_is_keyword_only(self):
+    schema = events_db.Schema()
+
+    def noop(record: events_db.Record) -> events_db.StepControl:
+      del record
+      return events_db.StepControl.CONTINUE
+
+    with self.assertRaises(TypeError):
+      events_db.parse_perf_counters_file(
+          _perf_counters_xspace_path(), schema, noop, False
+      )
+    with self.assertRaises(TypeError):
+      events_db.parse_perf_counters_bytes(
+          _perf_counters_xspace_bytes(), schema, noop, False
+      )
 
 
 if __name__ == "__main__":

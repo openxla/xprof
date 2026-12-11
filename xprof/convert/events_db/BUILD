@@ -402,6 +402,62 @@ cc_test(
 )
 
 cc_library(
+    name = "perf_counter_parser",
+    srcs = ["perf_counter_parser.cc"],
+    hdrs = ["perf_counter_parser.h"],
+    visibility = ["//visibility:public"],
+    deps = [
+        ":event_utils",
+        ":parse_task_runner",
+        ":record_consumer",
+        ":schema",
+        "@com_google_absl//absl/log",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/strings:string_view",
+        "@org_xprof//xprof/convert:executor_factory",
+        "@org_xprof//xprof/convert:executor_interface",
+        "@org_xprof//xprof/convert:file_utils",
+        "@tsl//tsl/platform:platform_port",
+        "@tsl//tsl/profiler/protobuf:xplane_proto_cc",
+        "@xla//xla/tsl/platform:errors",
+        "@xla//xla/tsl/profiler/utils:xplane_schema",
+        "@xla//xla/tsl/profiler/utils:xplane_visitor",
+    ],
+)
+
+cc_test(
+    name = "perf_counter_parser_test",
+    srcs = ["perf_counter_parser_test.cc"],
+    deps = [
+        ":arrow_utils",
+        ":parquet_record_consumer",
+        ":perf_counter_parser",
+        ":record_consumer",
+        ":schema",
+        "@arrow",
+        "@arrow//:parquet_cpp2",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_matchers",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings:string_view",
+        "@com_google_absl//absl/synchronization",
+        "@com_google_googletest//:gtest_main",
+        "@org_xprof//xprof/convert:executor_factory",
+        "@org_xprof//xprof/convert:executor_interface",
+        "@org_xprof//xprof/convert:file_utils",
+        "@tsl//tsl/platform:path",
+        "@tsl//tsl/profiler/protobuf:xplane_proto_cc",
+        "@xla//xla/tsl/platform:env",
+        "@xla//xla/tsl/platform:errors",
+        "@xla//xla/tsl/platform:statusor",
+        "@xla//xla/tsl/profiler/utils:xplane_builder",
+        "@xla//xla/tsl/profiler/utils:xplane_schema",
+    ],
+)
+
+cc_library(
     name = "arrow_utils",
     srcs = ["arrow_utils.cc"],
     hdrs = ["arrow_utils.h"],

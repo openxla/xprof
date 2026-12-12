@@ -1934,6 +1934,9 @@ class Timeline {
 
   Pixel GetGroupTop(const Group* group) const;
   Pixel GetGroupBottom(const Group* group) const;
+  // Returns the height of the row of the section header `header`. The "Hidden"
+  // and "Pinned" headers have no row while their sections have no processes.
+  Pixel HeaderRowHeight(const Group* header) const;
   // Returns the index of `group` in `timeline_data_.groups`, or -1 for
   // nullptr, the virtual section headers, and any other pointer outside the
   // vector.
@@ -2823,6 +2826,10 @@ class Timeline {
   // Flag to track if an event was clicked in the current frame. This is used
   // to detect clicks in empty areas for deselection logic.
   bool event_clicked_this_frame_ = false;
+  // Whether the latest left mouse button press was on a close button, which
+  // handled it. Releasing that press is then not a click on the timeline under
+  // the button.
+  bool close_button_pressed_ = false;
 
   // Whether the user is currently dragging the mouse on the timeline.
   bool is_dragging_ = false;

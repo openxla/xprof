@@ -1977,19 +1977,26 @@ Pixel Timeline::GetGroupTop(const Group* group) const {
 Pixel Timeline::GetGroupBottom(const Group* group) const {
   if (group == nullptr) return 0.0f;
   if (group == &header_hidden_) {
-    return header_hidden_offset_ + kVirtualHeaderHeight;
+    return header_hidden_offset_ + HeaderRowHeight(group);
   }
   if (group == &header_all_) {
     return header_all_offset_ + kVirtualHeaderHeight;
   }
   if (group == &header_pinned_) {
-    return header_pinned_offset_ + kVirtualHeaderHeight;
+    return header_pinned_offset_ + HeaderRowHeight(group);
   }
 
   const int group_index = GetGroupIndex(group);
   return group_index >= 0
              ? group_offsets_[group_index] + group_heights_[group_index]
              : 0.0f;
+}
+
+Pixel Timeline::HeaderRowHeight(const Group* header) const {
+  const bool is_empty_section =
+      (header == &header_hidden_ && hidden_processes_count_ == 0) ||
+      (header == &header_pinned_ && pinned_processes_count_ == 0);
+  return is_empty_section ? 0.0f : kVirtualHeaderHeight;
 }
 
 void Timeline::BuildFlattenedGroups(const FlameChartTimelineData& data) {
@@ -2148,7 +2155,7 @@ void Timeline::UpdateLevelPositions(const FlameChartTimelineData& data) {
         current_section = HeaderSection::kHidden;
         header_hidden_offset_ = current_offset;
         section_collapsed = !header_hidden_expanded_;
-        current_offset += kVirtualHeaderHeight;
+        current_offset += HeaderRowHeight(group_ptr);
         // Reset collapsed ancestor tracker between sections
         hidden_nesting_level = std::numeric_limits<int>::max();
         continue;
@@ -2157,7 +2164,7 @@ void Timeline::UpdateLevelPositions(const FlameChartTimelineData& data) {
         current_section = HeaderSection::kPinned;
         header_pinned_offset_ = current_offset;
         section_collapsed = !header_pinned_expanded_;
-        current_offset += kVirtualHeaderHeight;
+        current_offset += HeaderRowHeight(group_ptr);
         // Reset collapsed ancestor tracker between sections
         hidden_nesting_level = std::numeric_limits<int>::max();
         continue;
@@ -5257,6 +5264,7 @@ void Timeline::Draw() {
   hovered_bundle_ = -1;
   hovered_counter_value_ = 0.0;
   event_clicked_this_frame_ = false;
+  if (ImGui::IsMouseClicked(0)) close_button_pressed_ = false;
   bool is_resizer_hovered = false;
   bool needs_layout_update = false;
   motion_in_progress_ = false;
@@ -5424,7 +5432,10 @@ void Timeline::Draw() {
     }
 
     if (is_header) {
-      if (DrawHeaderRow(group_ptr, tracks_start_screen_pos, group_top,
+      // The "Hidden" and "Pinned" headers have no row while their sections
+      // have no processes.
+      if (group_bottom > group_top &&
+          DrawHeaderRow(group_ptr, tracks_start_screen_pos, group_top,
                         group_bottom)) {
         needs_layout_update = true;
       }
@@ -6282,6 +6293,8 @@ bool Timeline::HandleProcessTrackHeaderClick(
   }
   // Releasing the mouse to drop a dragged track is not a click.
   if (is_dragging_track()) return false;
+  // Neither is releasing a press on a close button drawn over the header.
+  if (close_button_pressed_) return false;
 
   const Pixel timeline_start_x = tracks_start_screen_pos.x + label_width_;
   const Pixel timeline_end_x =
@@ -7583,7 +7596,7 @@ void Timeline::DrawEvent(int group_index, int event_index,
 
       // ImGui uses 0 to represent the left mouse button, as defined in the
       // ImGuiMouseButton enum. We check if the left mouse button was clicked.
-      if (ImGui::IsMouseReleased(0)) {
+      if (ImGui::IsMouseReleased(0) && !close_button_pressed_) {
         bool is_click = true;
         if (selection_start_pos_) {
           const float dx = ImGui::GetIO().MousePos.x - selection_start_pos_->x;
@@ -8220,7 +8233,7 @@ void Timeline::DrawCounterTooltip(int group_index, const CounterData& data,
 
     // ImGui uses 0 to represent the left mouse button, as defined in the
     // ImGuiMouseButton enum. We check if the left mouse button was clicked.
-    if (ImGui::IsMouseReleased(0)) {
+    if (ImGui::IsMouseReleased(0) && !close_button_pressed_) {
       bool is_click = true;
       if (selection_start_pos_) {
         const float dx = ImGui::GetIO().MousePos.x - selection_start_pos_->x;
@@ -9416,6 +9429,7 @@ bool Timeline::DrawCloseButton(ImDrawList* draw_list, const ImVec2& button_pos,
     ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
     if (ImGui::IsMouseClicked(0)) {
       clicked = true;
+      close_button_pressed_ = true;
     }
   }
 
@@ -9532,6 +9546,9 @@ bool Timeline::DrawHideButton(int group_index, Pixel height,
       toggled = true;
     } else {
       if (all_processes_count_ > 1) {
+        // An empty section has no header row to toggle, so "Hidden" starts
+        // collapsed when it gets its first process.
+        if (hidden_processes_count_ == 0) header_hidden_expanded_ = false;
         hidden_track_names_.insert(group.name);
         toggled = true;
       } else {
@@ -9570,6 +9587,9 @@ bool Timeline::DrawPinButton(int group_index, Pixel height, bool is_pinned,
     if (is_pinned) {
       pinned_track_names_.erase(group.name);
     } else {
+      // An empty section has no header row to toggle, so "Pinned" starts
+      // expanded when it gets its first process.
+      if (pinned_processes_count_ == 0) header_pinned_expanded_ = true;
       pinned_track_names_.insert(group.name);
     }
     toggled = true;
@@ -9879,7 +9899,7 @@ void Timeline::HandleEventDeselection() {
   if ((has_single_selection || has_rectangle_selection) &&
       ImGui::IsMouseReleased(0) &&
       ImGui::IsWindowHovered(ImGuiHoveredFlags_ChildWindows) &&
-      !event_clicked_this_frame_) {
+      !event_clicked_this_frame_ && !close_button_pressed_) {
     bool is_click = true;
     if (selection_start_pos_) {
       const float dx = ImGui::GetIO().MousePos.x - selection_start_pos_->x;
@@ -10124,7 +10144,8 @@ void Timeline::HandleMouseRelease() {
     bool is_click = false;
     // The position is invalid when the button was released outside the canvas:
     // that is a cancelled drag, not a click.
-    if (selection_start_pos_ && ImGui::IsMousePosValid()) {
+    if (selection_start_pos_ && ImGui::IsMousePosValid() &&
+        !close_button_pressed_) {
       const float dx = ImGui::GetIO().MousePos.x - selection_start_pos_->x;
       const float dy = ImGui::GetIO().MousePos.y - selection_start_pos_->y;
       const float distance_squared = dx * dx + dy * dy;

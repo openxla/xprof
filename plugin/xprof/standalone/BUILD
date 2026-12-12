@@ -78,6 +78,7 @@ py_test(
     # type_checking = False,
     deps = [
         ":plugin_asset_util",
+        "//third_party/py/fsspec",
         "@absl_py//absl/testing:absltest",
         "@absl_py//absl/testing:parameterized",
     ],

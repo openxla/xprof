@@ -43,12 +43,12 @@ limitations under the License.
 #include "xprof/convert/input_pipeline_processor.h"
 #include "xprof/convert/kernel_stats_processor.h"
 #include "xprof/convert/kernel_viewer_registry.h"
+#include "xprof/convert/megascale_stats_processor.h"
 #include "xprof/convert/multi_xspace_to_inference_stats.h"
 #include "xprof/convert/op_profile_processor.h"
 #include "xprof/convert/overview_page_processor.h"
 #include "xprof/convert/pod_viewer_processor.h"
 #include "xprof/convert/preprocess_single_host_xplane.h"
-#include "xprof/convert/process_megascale_dcn.h"
 #include "xprof/convert/repository.h"
 #include "xprof/convert/roofline_model_processor.h"
 #include "xprof/convert/smart_suggestion_processor.h"
@@ -59,14 +59,12 @@ limitations under the License.
 #include "xprof/convert/trace_viewer/trace_events_to_json.h"
 #include "xprof/convert/trace_viewer/trace_options.h"
 #include "xprof/convert/unified_session_snapshot.h"
-#include "xprof/convert/xplane_to_dcn_collective_stats.h"
 #include "xprof/convert/xplane_to_hlo.h"
 #include "xprof/convert/xplane_to_memory_profile.h"
 #include "xprof/convert/xplane_to_perf_counters.h"
 #include "xprof/convert/xplane_to_tool_names.h"
 #include "xprof/convert/xplane_to_trace_container.h"
 #include "xprof/convert/xplane_to_utilization_viewer.h"
-#include "plugin/xprof/protobuf/dcn_slack_analysis.pb.h"
 #include "plugin/xprof/protobuf/hardware_types.pb.h"
 #include "plugin/xprof/protobuf/inference_stats.pb.h"
 #include "plugin/xprof/protobuf/input_pipeline.pb.h"
@@ -267,20 +265,9 @@ absl::StatusOr<std::string> PreprocessXSpace(
 
 absl::StatusOr<std::string> ConvertDcnCollectiveStatsToToolData(
     const SessionSnapshot& session_snapshot, const ToolOptions& options) {
-  // <options> must provide a host_name field.
-  std::optional<std::string> hostname =
-      GetParam<std::string>(options, "host_name");
-  if (!hostname.has_value() || hostname->empty()) {
-    return absl::InvalidArgumentError(
-        "Cannot find host_name from options for megascale_stats tool.");
-  }
-
-  // Load DcnSlackAnalysis for a host.
-  TF_ASSIGN_OR_RETURN(
-      DcnSlackAnalysis dcnSlackAnalysis,
-      GetDcnSlackAnalysisByHostName(session_snapshot, hostname.value()));
-
-  return GenerateMegaScaleJson(dcnSlackAnalysis);
+  xprof::MegascaleStatsProcessor processor(options);
+  TF_RETURN_IF_ERROR(processor.ProcessSession(session_snapshot, options));
+  return processor.GetData();
 }
 
 absl::StatusOr<std::string> ConvertMultiXSpacesToInferenceStats(

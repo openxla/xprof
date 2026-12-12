@@ -4,21 +4,11 @@
 #include <string>
 
 #include "absl/strings/str_cat.h"
-#include "absl/strings/str_replace.h"
-#include "absl/strings/string_view.h"
 #include "plugin/xprof/protobuf/source_info.pb.h"
+#include "xprof/utils/html_utils.h"
 
 namespace tensorflow {
 namespace profiler {
-
-// Helper function to escape HTML special characters.
-inline std::string EscapeHtml(absl::string_view sp) {
-  return absl::StrReplaceAll(sp, {{"&", "&amp;"},
-                                  {"<", "&lt;"},
-                                  {">", "&gt;"},
-                                  {"\"", "&quot;"},
-                                  {"'", "&#39;"}});
-}
 
 // Helper function to format source info
 inline std::string SourceInfoFormattedText(

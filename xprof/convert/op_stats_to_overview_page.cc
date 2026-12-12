@@ -81,8 +81,8 @@ OverviewPageTip MakeOverviewPageTip(std::string text) {
 }
 
 // Makes a recommendation for looking up a document.
-// doc_url is expected to be already be escaped suitably for use in an HTML
-// attribute.
+// `doc_url` and `text` should be raw, unescaped inputs; `AnchorElement`
+// validates `doc_url` and HTML-escapes both before building the anchor tag.
 OverviewPageTip MakeOverviewPageTipDocLink(absl::string_view doc_url,
                                            absl::string_view text) {
   return MakeOverviewPageTip(AnchorElement(doc_url, text));

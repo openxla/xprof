@@ -18,17 +18,29 @@ limitations under the License.
 
 #include <string>
 
-#include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
 
 namespace tensorflow {
 namespace profiler {
 
-// Creates a html that links to the given url with the given text.
-inline std::string AnchorElement(absl::string_view url,
-                                 absl::string_view text) {
-  return absl::StrCat("<a href=\"", url, "\" target=\"_blank\">", text, "</a>");
-}
+// Escapes HTML metacharacters (&, ", ', <, >) for safe insertion into HTML text
+// or quoted attributes.
+std::string EscapeHtml(absl::string_view input);
+
+// Returns true if `url` is a safe http://, https://, or relative URL without
+// whitespace padding, control characters, or protocol-relative/backslash
+// prefixes.
+bool IsSafeUrl(absl::string_view url);
+
+// Creates an HTML anchor tag linking `url` with `text` when `IsSafeUrl(url)`
+// holds (taking raw, unescaped inputs and HTML-escaping both), or
+// HTML-escaped `text` otherwise.
+std::string AnchorElement(absl::string_view url, absl::string_view text);
+
+// Like `AnchorElement`, and also adds `rel="noopener noreferrer"` on the anchor
+// tag.
+std::string AnchorElementWithNoopener(absl::string_view url,
+                                      absl::string_view text);
 
 }  // namespace profiler
 }  // namespace tensorflow

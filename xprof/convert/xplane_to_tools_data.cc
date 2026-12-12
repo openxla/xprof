@@ -237,9 +237,9 @@ absl::StatusOr<std::string> ConvertMultiXSpacesToHloStats(
 }
 
 absl::StatusOr<std::string> ConvertMultiXSpacesToRooflineModel(
-    const SessionSnapshot& session_snapshot) {
-  xprof::RooflineModelProcessor processor({});
-  TF_RETURN_IF_ERROR(processor.ProcessSession(session_snapshot, {}));
+    const SessionSnapshot& session_snapshot, const ToolOptions& options) {
+  xprof::RooflineModelProcessor processor(options);
+  TF_RETURN_IF_ERROR(processor.ProcessSession(session_snapshot, options));
   return processor.GetData();
 }
 
@@ -334,7 +334,7 @@ absl::StatusOr<std::string> ConvertMultiXSpacesToToolData(
   } else if (tool_name == "hlo_stats") {
     tool_data = ConvertMultiXSpacesToHloStats(session_snapshot);
   } else if (tool_name == "roofline_model") {
-    tool_data = ConvertMultiXSpacesToRooflineModel(session_snapshot);
+    tool_data = ConvertMultiXSpacesToRooflineModel(session_snapshot, options);
   } else if (tool_name == "memory_viewer" || tool_name == "graph_viewer") {
     tool_data = ConvertHloProtoToToolData(session_snapshot, tool_name, options);
   } else if (tool_name == "megascale_stats") {

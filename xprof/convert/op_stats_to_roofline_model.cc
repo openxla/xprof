@@ -177,7 +177,9 @@ void CombineMemoryBreakdown(
 
 template <typename MetricsDbT>
 auto AggregateProgramMetrics(const MetricsDbT& db, bool include_infeed_outfeed,
-                             uint64_t& infeed_outfeed_time) {
+                             uint64_t& infeed_outfeed_time,
+                             uint64_t& infeed_outfeed_normalized_time,
+                             uint64_t& infeed_outfeed_unnormalized_time) {
   auto program_metrics = InitProgramMetrics(db);
   program_metrics.set_category("Program");
   program_metrics.set_occurrences(1);
@@ -187,6 +189,11 @@ auto AggregateProgramMetrics(const MetricsDbT& db, bool include_infeed_outfeed,
     if (!include_infeed_outfeed &&
         tsl::profiler::IsInfeedOrOutfeed(GetMetricsCategory(metrics))) {
       infeed_outfeed_time += metrics.time_ps();
+      if (metrics.normalized_time_ps() > 0) {
+        infeed_outfeed_normalized_time += metrics.normalized_time_ps();
+      } else {
+        infeed_outfeed_unnormalized_time += metrics.time_ps();
+      }
       continue;
     }
     program_metrics.set_flops(program_metrics.flops() + metrics.flops());
@@ -259,11 +266,36 @@ RooflineModelRecord GenerateRooflineModelProgramRecord(
     uint32_t step_num, const RooflineModelDatabase& roofline_model_db,
     const RooflineModelOptions& options) {
   uint64_t infeed_outfeed_time = 0;
+  uint64_t infeed_outfeed_normalized_time = 0;
+  uint64_t infeed_outfeed_unnormalized_time = 0;
   auto program_metrics = AggregateProgramMetrics(
-      db, options.include_infeed_outfeed, infeed_outfeed_time);
+      db, options.include_infeed_outfeed, infeed_outfeed_time,
+      infeed_outfeed_normalized_time, infeed_outfeed_unnormalized_time);
   uint64_t total_time_ps = db.total_time_ps();
-  if (!options.include_infeed_outfeed) total_time_ps -= infeed_outfeed_time;
+  if (!options.include_infeed_outfeed) {
+    total_time_ps = total_time_ps > infeed_outfeed_time
+                        ? total_time_ps - infeed_outfeed_time
+                        : 0;
+  }
   program_metrics.set_time_ps(total_time_ps);
+  double dvfs_ratio = tsl::profiler::SafeDivide(
+      db.normalized_total_op_time_ps(), db.total_op_time_ps());
+  if (dvfs_ratio == 0.0 && roofline_model_db.time_scale_multiplier() > 0.0) {
+    dvfs_ratio = roofline_model_db.time_scale_multiplier();
+  }
+  if (total_time_ps > 0 && dvfs_ratio > 0.0) {
+    uint64_t normalized_time_ps =
+        static_cast<uint64_t>(db.total_time_ps() * dvfs_ratio);
+    if (!options.include_infeed_outfeed) {
+      uint64_t excluded_normalized_time =
+          infeed_outfeed_normalized_time +
+          static_cast<uint64_t>(infeed_outfeed_unnormalized_time * dvfs_ratio);
+      normalized_time_ps = normalized_time_ps > excluded_normalized_time
+                               ? normalized_time_ps - excluded_normalized_time
+                               : 0;
+    }
+    program_metrics.set_normalized_time_ps(normalized_time_ps);
+  }
   RooflineModelRecord program_record = ConvertOpMetricsToRooflineModelRecord(
       op_stats, program_metrics, record_type, step_num, total_time_ps,
       roofline_model_db, options);
@@ -296,7 +328,9 @@ ConvertOpMetricsDbToRooflineModelRecords(
   const RooflineModelRecord* prev_record = program_record;
   uint64_t infeed_outfeed_time =
       options.include_infeed_outfeed ? 0 : GetInfeedOutfeedTime(db);
-  uint64_t total_time_ps = db.total_time_ps() - infeed_outfeed_time;
+  uint64_t total_time_ps = db.total_time_ps() > infeed_outfeed_time
+                               ? db.total_time_ps() - infeed_outfeed_time
+                               : 0;
   double total_time_us = tsl::profiler::PicoToMicro(total_time_ps);
   for (const auto* metrics : SortedOpMetricsDb(db, kMaxNumRecords)) {
     if (metrics->occurrences() == 0) continue;
@@ -364,7 +398,8 @@ RooflineModelDatabase InitializeRooflineModelDatabaseFromOpStats(
           tsl::profiler::GigaToGibi(GetMemoryPeakBandwidth(perf_env, 3)));
       roofline_model_db.set_peak_cmem_write_bw(
           tsl::profiler::GigaToGibi(GetMemoryPeakBandwidth(perf_env, 4)));
-    } else if (roofline_model_db.has_merged_vmem()) {
+    }
+    if (roofline_model_db.has_merged_vmem()) {
       roofline_model_db.set_peak_vmem_read_bw(
           tsl::profiler::GigaToGibi(GetMemoryPeakBandwidth(perf_env, 5)));
       roofline_model_db.set_peak_vmem_write_bw(

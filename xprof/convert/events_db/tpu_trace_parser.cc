@@ -20,6 +20,7 @@ limitations under the License.
 
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
+#include "absl/strings/match.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
 #include "xla/tsl/platform/statusor.h"
@@ -235,6 +236,16 @@ absl::StatusOr<ParseStatus> ParseTpuSparseCoreTrace(
   ParentEventTracker parent_tracker(kRecordBufferCapacity);
   for (const tensorflow::profiler::XLine& line : device_trace.lines()) {
     const tsl::profiler::XLineVisitor line_visitor(&plane, &line);
+    // Per-bundle LLO lines and derived Pallas/instruction timeline lines are
+    // not part of the events table.
+    if ((line_visitor.Id() >= TpuComponent::kSparseCoreScsLlo &&
+         line_visitor.Id() <= TpuComponent::kSparseCoreTecLloLast) ||
+        (absl::StartsWith(line_visitor.Name(), "SparseCore ") &&
+         (absl::EndsWith(line_visitor.Name(), " Bundles") ||
+          absl::EndsWith(line_visitor.Name(), " Pallas Primitives") ||
+          absl::EndsWith(line_visitor.Name(), " Instructions")))) {
+      continue;
+    }
     // XEventContextTracker only moves forward in time, and the ops line and
     // each TEC line start over from the beginning, so each line needs its own.
     tsl::profiler::XEventContextTracker step_context(&plane, step_line);

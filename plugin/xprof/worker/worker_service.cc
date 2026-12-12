@@ -48,6 +48,7 @@ limitations under the License.
 #include "tsl/platform/host_info.h"
 #include "tsl/platform/path.h"
 #include "xprof/convert/profile_processor_factory.h"
+#include "xprof/convert/repository.h"
 #include "xprof/convert/tool_options.h"
 #include "plugin/xprof/worker/grpc_utils.h"
 
@@ -180,6 +181,9 @@ std::string NormalizeRootDir(absl::string_view dir) {
 
 bool HasValidXplaneFilename(absl::string_view path) {
   absl::string_view basename = tsl::io::Basename(path);
+  if (tensorflow::profiler::IsHostlessXSpaceBasename(basename)) {
+    return true;
+  }
   if (!absl::ConsumeSuffix(&basename, ".xplane.pb") &&
       !absl::ConsumeSuffix(&basename, ".xplane.riegeli")) {
     return false;

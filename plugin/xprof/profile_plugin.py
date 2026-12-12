@@ -117,6 +117,12 @@ TOOLS = {
 }
 
 ALL_HOSTS = 'ALL_HOSTS'
+# Frontend sentinel for an unspecified host; also reused as the synthetic host
+# name for hostless XPlane files (mirroring C++ kDefaultHostIdentifier).
+# Because both roles share this string, kernel_viewer treats 'default' as
+# unspecified and cannot select a hostless file in mixed named+hostless runs.
+DEFAULT_HOST = 'default'
+
 
 _INT32_MIN = -(2**31)
 _INT32_MAX = 2**31 - 1
@@ -622,20 +628,62 @@ def _parse_filename(filename: str) -> tuple[str | None, str | None]:
   return m.group(1), _EXTENSION_TO_TOOL[m.group(2)]
 
 
-def _get_hosts(filenames: Sequence[str]) -> set[str]:
+def _is_xplane_pb_basename(basename: str) -> bool:
+  """Returns True if `basename` is a named or hostless binary XPlane file."""
+  return basename == 'xplane.pb' or basename.endswith('.xplane.pb')
+
+
+def _map_xplane_files_by_host(
+    filenames: Sequence[str],
+) -> tuple[dict[str, str], bool]:
+  """Maps hostnames to XPlane basenames, falling back to DEFAULT_HOST.
+
+  Hostless XPlane files (e.g., 'xplane.pb', '.xplane.pb', 'xplane.riegeli')
+  are assigned to DEFAULT_HOST unless an explicit 'default.xplane.*' file is
+  present.
+
+  Args:
+    filenames: A sequence of basenames in a run directory.
+
+  Returns:
+    A tuple (files_by_host, has_synthetic_default) where has_synthetic_default
+    is True if DEFAULT_HOST was assigned from a hostless XPlane file.
+  """
+  files_by_host: dict[str, str] = {}
+  hostless_basenames: list[str] = []
+  for basename in filenames:
+    host, tool = _parse_filename(basename)
+    if tool != 'xplane':
+      continue
+    if host:
+      files_by_host[host] = basename
+    else:
+      hostless_basenames.append(basename)
+  has_synthetic_default = False
+  if hostless_basenames and DEFAULT_HOST not in files_by_host:
+    files_by_host[DEFAULT_HOST] = min(hostless_basenames)
+    has_synthetic_default = True
+  return files_by_host, has_synthetic_default
+
+
+def _get_hosts(
+    filenames: Sequence[str], *, include_hostless_default: bool = False
+) -> set[str]:
   """Parses a sequence of filenames and returns the set of hosts.
 
   Args:
     filenames: A sequence of filenames (just basenames, no directory).
+    include_hostless_default: If True, include DEFAULT_HOST when hostless XPlane
+      files are present and no explicit 'default' host exists.
 
   Returns:
     A set of host names encoded in the filenames.
   """
-  hosts = set()
-  for name in filenames:
-    host, _ = _parse_filename(name)
-    if host:
-      hosts.add(host)
+  hosts = {host for name in filenames if (host := _parse_filename(name)[0])}
+  if include_hostless_default:
+    _, has_synthetic_default = _map_xplane_files_by_host(filenames)
+    if has_synthetic_default:
+      hosts.add(DEFAULT_HOST)
   return hosts
 
 
@@ -658,7 +706,7 @@ def _get_tools(filenames: Sequence[str], profile_run_dir: str) -> set[str]:
   for name in filenames:
     host, tool = _parse_filename(name)
     if tool == 'xplane':
-      xplane_files.append((host is None, host or '', name))
+      xplane_files.append((not host, host or '', name))
       continue
     elif tool == 'hlo_proto':
       continue
@@ -799,13 +847,33 @@ def _respond_for_request_error(err: _RequestError) -> wrappers.Response:
   return respond(str(err), 'text/plain', code=err.http_status)
 
 
+def _plugin_assets_exceptions() -> tuple[type[Exception], ...]:
+  """Returns filesystem error classes that ListAssets may raise."""
+  exceptions: list[type[Exception]] = [OSError]
+  for tf_module in (tf, getattr(plugin_asset_util, 'tf', None)):
+    op_error = getattr(getattr(tf_module, 'errors', None), 'OpError', None)
+    if (
+        isinstance(op_error, type)
+        and issubclass(op_error, Exception)
+        and op_error not in exceptions
+    ):
+      exceptions.append(op_error)
+  return tuple(exceptions)
+
+
 def _plugin_assets(
     session_dir: str, runs: Sequence[str], plugin_name: str
 ) -> dict[str, Sequence[str]]:
+  """Lists plugin assets per TensorBoard run, skipping unreadable directories."""
   result = {}
+  caught_errors = _plugin_assets_exceptions()
   for run in runs:
     run_path = _tb_run_directory(session_dir, run)
-    assets = plugin_asset_util.ListAssets(run_path, plugin_name)
+    try:
+      assets = plugin_asset_util.ListAssets(run_path, plugin_name)
+    except caught_errors as e:
+      logger.warning('Cannot list plugin assets for %s: %r', run_path, e)
+      assets = []
     result[run] = assets
   return result
 
@@ -842,18 +910,26 @@ def _remote_plugin_dir(tb_run_directory: str) -> str:
 
 
 def hosts_from_xplane_filenames(
-    filenames: Sequence[str], tool: str
+    filenames: Sequence[str],
+    tool: str,
+    *,
+    include_hostless_default: bool = False,
 ) -> Sequence[str]:
   """Converts a sequence of filenames to a list of host names given a tool.
 
   Args:
     filenames: A sequence of filenames.
     tool: A string representing the profiling tool.
+    include_hostless_default: If True, expose hostless XPlane files under
+      DEFAULT_HOST. Kept False by default for callers that expect an empty list
+      so they fall back to ALL_HOSTS.
 
   Returns:
     A list of hostnames.
   """
-  hosts = _get_hosts(filenames)
+  hosts = _get_hosts(
+      filenames, include_hostless_default=include_hostless_default
+  )
   if len(hosts) > 1:
     if tool in XPLANE_TOOLS_ALL_HOSTS_ONLY:
       hosts = [ALL_HOSTS]
@@ -1918,7 +1994,9 @@ class ProfilePlugin(base_plugin.TBPlugin):  # pyrefly: ignore[invalid-inheritanc
     return [
         {'hostname': host}
         for host in hosts_from_xplane_filenames(
-            self._get_xplane_basenames(run_dir), tool
+            self._get_xplane_basenames(run_dir),
+            tool,
+            include_hostless_default=True,
         )
     ]
 
@@ -2019,12 +2097,13 @@ class ProfilePlugin(base_plugin.TBPlugin):  # pyrefly: ignore[invalid-inheritanc
     # Find all available xplane files for the run and map them by host.
     try:
       xplane_basenames = self._get_xplane_basenames(run_dir)
-      for basename in xplane_basenames:
-        host_name, _ = _parse_filename(basename)
-        if host_name:
-          all_xplane_files[host_name] = self._epath.Path(
-              os.path.join(run_dir, basename)
-          )
+      files_by_host, synthetic_default = _map_xplane_files_by_host(
+          xplane_basenames
+      )
+      for host_name, basename in sorted(files_by_host.items()):
+        all_xplane_files[host_name] = self._epath.Path(
+            os.path.join(run_dir, basename)
+        )
     except OSError as e:
       logger.warning('Cannot read asset directory: %s, OpError %r', run_dir, e)
       raise IOError(
@@ -2036,10 +2115,15 @@ class ProfilePlugin(base_plugin.TBPlugin):  # pyrefly: ignore[invalid-inheritanc
           'No xplane file found for run: %s, tool: %s' % (run, tool)
       )
 
+    # 'default' is both the frontend "unspecified host" sentinel and the
+    # synthetic name for hostless XPlane files. Treat it as unspecified for
+    # kernel_viewer so mixed named+hostless runs prefer a named host
+    # (consequently, kernel_viewer cannot select the hostless file in mixed
+    # runs).
     if (
         tool == 'kernel_viewer'
-        and host == 'default'
-        and host not in all_xplane_files
+        and host == DEFAULT_HOST
+        and (host not in all_xplane_files or synthetic_default)
     ):
       host = ''
 
@@ -2064,7 +2148,14 @@ class ProfilePlugin(base_plugin.TBPlugin):  # pyrefly: ignore[invalid-inheritanc
       if tool in XPLANE_TOOLS_SINGLE_HOST_ONLY or (
           tool == 'megascale_stats' and perfetto
       ):
-        default_host = min(all_xplane_files.keys())
+        named_hosts = [
+            h
+            for h in all_xplane_files
+            if not (synthetic_default and h == DEFAULT_HOST)
+        ]
+        default_host = (
+            min(named_hosts) if named_hosts else min(all_xplane_files.keys())
+        )
         selected_hosts = [default_host]
         asset_paths = [all_xplane_files[default_host]]
       else:
@@ -2158,13 +2249,16 @@ class ProfilePlugin(base_plugin.TBPlugin):  # pyrefly: ignore[invalid-inheritanc
       ValueError: If converting a host's XSpace to Parquet fails, or a host
         name would place its Parquet file outside the output directory.
     """
-    xplane_paths = {}
-    for basename in self._get_xplane_basenames(run_dir):
-      host_name, _ = _parse_filename(basename)
-      if host_name and basename.endswith('.xplane.pb'):
-        xplane_paths[host_name] = self._epath.Path(
-            _join_logdir_path(run_dir, basename)
-        )
+    pb_basenames = [
+        basename
+        for basename in self._get_xplane_basenames(run_dir)
+        if _is_xplane_pb_basename(basename)
+    ]
+    files_by_host, _ = _map_xplane_files_by_host(pb_basenames)
+    xplane_paths = {
+        host_name: self._epath.Path(_join_logdir_path(run_dir, basename))
+        for host_name, basename in files_by_host.items()
+    }
     if not xplane_paths:
       raise FileNotFoundError(f'No .xplane.pb file found for run: {run}')
 
@@ -2745,6 +2839,7 @@ class ProfilePlugin(base_plugin.TBPlugin):  # pyrefly: ignore[invalid-inheritanc
         return
       effective_logdir = self.logdir
     else:
+      local_logdir = os.path.abspath(local_logdir)
       effective_logdir = local_logdir
 
     # Ensure that we check the root logdir and all subdirectories.
@@ -2905,7 +3000,7 @@ class ProfilePlugin(base_plugin.TBPlugin):  # pyrefly: ignore[invalid-inheritanc
     ]
     tools = _get_tools(filenames, profile_run_dir)
     # The Events DB converter reads binary XSpace protos, not Riegeli files.
-    if any(name.endswith('.xplane.pb') for name in filenames):
+    if any(_is_xplane_pb_basename(name) for name in filenames):
       tools.add('events_db')
     else:
       # `_get_tools` lists every XPlane tool when `profile_run_dir` is empty.

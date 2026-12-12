@@ -137,7 +137,7 @@ def _render_img_or_fallback(
 def _has_pixel_delta_view(waypoint: sxs_diff_engine.WaypointDiff) -> bool:
   """Returns whether `waypoint` renders the full 3-mode visual delta section."""
   return (
-      waypoint.visual.diff_ratio > sxs_diff_engine.MAX_VISUAL_DIFF_RATIO
+      waypoint.visual.exceeds_pixel_budget
       or bool(waypoint.visual.dimension_mismatch)
       or bool(waypoint.visual.decode_error)
       or bool(waypoint.visual.mask_error)

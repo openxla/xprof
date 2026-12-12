@@ -28,6 +28,7 @@ import unittest
 from unittest import mock
 
 from PIL import Image
+from PIL import ImageDraw
 
 # pylint: disable=g-import-not-at-top
 if __package__ in (None, ""):
@@ -54,15 +55,20 @@ generate_sxs_html_report = sxs_report_generator.generate_sxs_html_report
 publish_report_artifact = sxs_report_generator.publish_report_artifact
 
 
+def _encode_png(img: Image.Image) -> bytes:
+  """Encodes a PIL Image into in-memory PNG bytes."""
+  buf = io.BytesIO()
+  img.save(buf, format="PNG")
+  return buf.getvalue()
+
+
 def _create_test_image(
     color: tuple[int, int, int] | tuple[int, int, int, int],
     size: tuple[int, int] = (50, 50),
 ) -> bytes:
   """Creates in-memory PNG bytes of a solid color, RGBA when alpha is given."""
   img = Image.new("RGBA" if len(color) == 4 else "RGB", size, color=color)
-  buf = io.BytesIO()
-  img.save(buf, format="PNG")
-  return buf.getvalue()
+  return _encode_png(img)
 
 
 def _evaluate(
@@ -1440,6 +1446,119 @@ class SxsDiffEngineTest(unittest.TestCase):
     self.assertEqual(verdict_over.visual.diff_pixels, 2)
     self.assertEqual(verdict_over.visual.diff_ratio, 0.002)
     self.assertEqual(verdict_over.verdict, "CHANGED")
+
+  def test_evaluate_waypoint_enforces_absolute_pixel_budget_on_1280x900(self):
+    """Verifies >50px diffs fail on 1280x900 even when ratio stays <=0.1%."""
+    self.assertEqual(sxs_diff_engine.MAX_VISUAL_DIFF_PIXELS, 50)
+    self.assertEqual(sxs_diff_engine.MAX_VISUAL_DIFF_RATIO, 0.001)
+
+    engine = SxsDiffEngine(approved_manifest_path="")
+    base_img = Image.new("RGB", (1280, 900), (255, 255, 255))
+    base_bytes = _encode_png(base_img)
+
+    # 50 differing pixels on 1280x900 (ratio ~0.000043 <= 0.001) -> SAME.
+    at_cap_img = base_img.copy()
+    ImageDraw.Draw(at_cap_img).line([(0, 0), (49, 0)], fill=(0, 0, 0))
+    at_cap_bytes = _encode_png(at_cap_img)
+
+    verdict_at_cap = _evaluate(engine, base_bytes, at_cap_bytes)
+    self.assertEqual(verdict_at_cap.visual.diff_pixels, 50)
+    self.assertLess(
+        verdict_at_cap.visual.diff_ratio, sxs_diff_engine.MAX_VISUAL_DIFF_RATIO
+    )
+    self.assertEqual(verdict_at_cap.verdict, "SAME")
+
+    # Sub-budget (50px) noise must not perturb diff_hash for a DOM-only diff.
+    dom_only = _evaluate(
+        engine, base_bytes, html_a="<div>A</div>", html_b="<div>B</div>"
+    )
+    dom_with_50px = _evaluate(
+        engine,
+        base_bytes,
+        at_cap_bytes,
+        html_a="<div>A</div>",
+        html_b="<div>B</div>",
+    )
+    self.assertEqual(dom_only.diff_hash, dom_with_50px.diff_hash)
+
+    # 51 differing pixels on 1280x900 (ratio ~0.000044 < 0.001) -> CHANGED.
+    over_cap_img = base_img.copy()
+    ImageDraw.Draw(over_cap_img).line([(0, 0), (50, 0)], fill=(0, 0, 0))
+    over_cap_bytes = _encode_png(over_cap_img)
+
+    verdict_over_cap = _evaluate(engine, base_bytes, over_cap_bytes)
+    self.assertEqual(verdict_over_cap.visual.diff_pixels, 51)
+    self.assertLess(
+        verdict_over_cap.visual.diff_ratio,
+        sxs_diff_engine.MAX_VISUAL_DIFF_RATIO,
+    )
+    self.assertEqual(verdict_over_cap.verdict, "CHANGED")
+
+    # Distinct 51px regressions must hash differently so approving one never
+    # covers another, and the HTML report must render the slider and heatmap.
+    shifted_img = base_img.copy()
+    ImageDraw.Draw(shifted_img).line([(0, 10), (50, 10)], fill=(0, 0, 0))
+    verdict_shifted = _evaluate(engine, base_bytes, _encode_png(shifted_img))
+    self.assertEqual(verdict_shifted.visual.diff_pixels, 51)
+    self.assertNotEqual(verdict_over_cap.diff_hash, verdict_shifted.diff_hash)
+
+    report_html = _render_report([verdict_over_cap])
+    self.assertIn('id="view-slider-wp_0"', report_html)
+    self.assertIn('id="view-heatmap-wp_0"', report_html)
+    self.assertNotIn('id="context-sec-wp_0"', report_html)
+
+  def test_mat_chip_1px_border_color_regression_detected_on_1280x900(self):
+    """Verifies a 1px <mat-chip> border shift fails while AA noise passes."""
+    engine = SxsDiffEngine(approved_manifest_path="")
+    # 64x28 <mat-chip> bounding box has perimeter 2*64 + 2*(28-2) = 180 px,
+    # which is 0.0156% of 1280x900 (well below 0.1% ratio, above 50px cap).
+    chip_box = (100, 100, 163, 127)
+    chip_fill = (248, 249, 250)
+    base_border = (116, 119, 117)  # GM3 --mat-sys-outline (#747775)
+
+    base_img = Image.new("RGB", (1280, 900), (255, 255, 255))
+    ImageDraw.Draw(base_img).rectangle(
+        chip_box, fill=chip_fill, outline=base_border, width=1
+    )
+    base_bytes = _encode_png(base_img)
+
+    # Anti-aliasing jitter within _MIN_CHANNEL_DELTA (delta 9 and delta 10)
+    # across all 180 perimeter pixels stays ignored.
+    for delta in (9, 10):
+      aa_border = (
+          base_border[0] + delta,
+          base_border[1] + delta,
+          base_border[2] + delta,
+      )
+      aa_img = base_img.copy()
+      ImageDraw.Draw(aa_img).rectangle(
+          chip_box, fill=chip_fill, outline=aa_border, width=1
+      )
+      with self.subTest(channel_delta=delta):
+        aa_diff = _evaluate(engine, base_bytes, _encode_png(aa_img))
+        self.assertEqual(aa_diff.visual.diff_pixels, 0)
+        self.assertEqual(aa_diff.verdict, "SAME")
+
+    # Minimal above-floor delta (11 > _MIN_CHANNEL_DELTA) and a realistic GM3
+    # outline-variant shift (#c4c7c5, delta 80) both flag CHANGED.
+    for label, cand_border in (
+        ("above_floor_delta_11", (127, 119, 117)),
+        ("gm3_outline_variant", (196, 199, 197)),
+    ):
+      regressed_img = base_img.copy()
+      ImageDraw.Draw(regressed_img).rectangle(
+          chip_box, fill=chip_fill, outline=cand_border, width=1
+      )
+      with self.subTest(case=label):
+        regressed_diff = _evaluate(
+            engine, base_bytes, _encode_png(regressed_img)
+        )
+        self.assertEqual(regressed_diff.visual.diff_pixels, 180)
+        self.assertLess(
+            regressed_diff.visual.diff_ratio,
+            sxs_diff_engine.MAX_VISUAL_DIFF_RATIO,
+        )
+        self.assertEqual(regressed_diff.verdict, "CHANGED")
 
   def test_resolve_scenario_runs_maps_fixture_goto_and_hosts(self):
     """Verifies run and host resolution across logdir layouts."""

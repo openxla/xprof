@@ -525,22 +525,6 @@ export function fileGutters(
 }
 
 /**
- * Removes the markup of a syntax highlighted line, e.g.
- * `<span class="hljs-keyword">def</span> f` -> `def f`.
- */
-export function stripMarkup(html: string): string {
-  return html
-    .replace(/<[^>]*>/g, '')
-    .replace(/&lt;/g, '<')
-    .replace(/&gt;/g, '>')
-    .replace(/&quot;/g, '"')
-    .replace(/&#x27;|&#39;/g, "'")
-    .replace(/&nbsp;/g, ' ')
-    .replace(/&#10;/g, '\n')
-    .replace(/&amp;/g, '&');
-}
-
-/**
  * Splits syntax highlighted HTML into lines, closing the tags that are open
  * at the end of a line and reopening them on the next line, so that each line
  * is valid HTML on its own.
@@ -578,19 +562,7 @@ export function splitHighlightedLines(html: string): string[] {
     }
   }
   lines.push(current);
-  if (html.endsWith('\n')) {
-    lines.pop();
-  }
   return lines;
-}
-
-/** Escapes text for use as HTML. */
-export function escapeHtml(text: string): string {
-  return text
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;');
 }
 
 /** Formats a fraction of the schedule, e.g. `17%`, `8.6%` or `<1%`. */

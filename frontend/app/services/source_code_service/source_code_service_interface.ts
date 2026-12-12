@@ -16,8 +16,11 @@ export class Address {
    * @throws {Error} If the input parameters are invalid.
    */
   constructor(
-      readonly fileName: string, readonly lineNumber: number,
-      readonly linesBefore: number, readonly linesAfter: number) {
+    readonly fileName: string,
+    readonly lineNumber: number,
+    readonly linesBefore: number,
+    readonly linesAfter: number,
+  ) {
     if (lineNumber <= 0) {
       throw new Error(`lineNumber (${lineNumber}) must be > 0`);
     }
@@ -44,8 +47,9 @@ export class Address {
  * Content of a source code around a stack frame.
  *
  * @param address An address of the source code.
- * @param lines The lines of the source code snippet. There must be at least
- *     `address.lineNumber - address.firstLine + 1` lines in the array.
+ * @param lines The raw plain-text lines of the source code snippet (not HTML;
+ *     callers must escape them before any `[innerHTML]` binding). There must be
+ *     at least `address.lineNumber - address.firstLine + 1` lines in the array.
  * @param metrics The available metrics for the source code snippet.
  *
  * @throws {Error} If the input `lines` does not contain the line requested in
@@ -53,14 +57,17 @@ export class Address {
  */
 export class Content {
   constructor(
-      readonly address: Address, readonly lines: readonly string[],
-      readonly metrics: readonly LineMetric[]) {
+    readonly address: Address,
+    readonly lines: readonly string[],
+    readonly metrics: readonly LineMetric[],
+  ) {
     if (lines.length <= address.lineNumber - address.firstLine) {
       throw new Error(
-          `The input 'lines' has only ${lines.length} lines. Since the first ` +
+        `The input 'lines' has only ${lines.length} lines. Since the first ` +
           `line number is ${address.firstLine}, the input lines does not ` +
           `contain the requested line number in the address ` +
-          `${address.lineNumber}.`);
+          `${address.lineNumber}.`,
+      );
     }
   }
 }
@@ -94,11 +101,11 @@ export interface SourceCodeServiceInterface {
    * @return A link to the code search.
    */
   codeSearchLink(
-      sessionId: string,
-      fileName: string,
-      lineNumber: number,
-      pathPrefix: string,
-      ): Observable<string>;
+    sessionId: string,
+    fileName: string,
+    lineNumber: number,
+    pathPrefix: string,
+  ): Observable<string>;
 
   /**
    * Returns true if the source code service is available.
@@ -121,6 +128,4 @@ export interface SourceCodeServiceInterface {
 
 /** Injection token for the source code service interface. */
 export const SOURCE_CODE_SERVICE_INTERFACE_TOKEN =
-    new InjectionToken<SourceCodeServiceInterface>(
-        'SourceCodeServiceInterface',
-    );
+  new InjectionToken<SourceCodeServiceInterface>('SourceCodeServiceInterface');

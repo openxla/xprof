@@ -43,6 +43,18 @@ class ServerTest(parameterized.TestCase):
 
   @parameterized.named_parameters(
       ('gcs', 'gs://bucket/log', 'gs://bucket/log'),
+      ('gcs_trailing_slash', 'gs://bucket/log/', 'gs://bucket/log'),
+      (
+          'gcs_multiple_trailing_slashes',
+          'gs://bucket/log///',
+          'gs://bucket/log',
+      ),
+      (
+          'gcs_preserves_interior_empty_segment',
+          'gs://bucket//prefix/',
+          'gs://bucket//prefix',
+      ),
+      ('gcs_bucket_only_trailing_slash', 'gs://bucket/', 'gs://bucket'),
       ('absolute', '/tmp/log', '/tmp/log'),
       ('home', '~/log', os.path.expanduser('~/log')),
       ('relative', 'relative/path', os.path.abspath('relative/path')),

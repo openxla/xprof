@@ -9,18 +9,21 @@ import {
 import {ActivatedRoute, Params} from '@angular/router';
 import {Store} from '@ngrx/store';
 import {Throbber} from 'org_xprof/frontend/app/common/classes/throbber';
-import {DEVICE_INFO, NUMERIC_DATA_FORMAT, PIE_CHART_PALETTE, ROOFLINE_NAMES, ROOFLINE_SERIES_NAMES, ROOFLINE_STYLES, SCATTER_CHART_AXIS, SCATTER_CHART_OPTIONS, } from 'org_xprof/frontend/app/common/constants/roofline_model_constants';
+import {DEVICE_INFO, DVFS_SCALED_DEVICE_INFO_IDS, NUMERIC_DATA_FORMAT, PIE_CHART_PALETTE, ROOFLINE_NAMES, ROOFLINE_SERIES_NAMES, ROOFLINE_STYLES, SCATTER_CHART_AXIS, SCATTER_CHART_OPTIONS} from 'org_xprof/frontend/app/common/constants/roofline_model_constants';
 import {RooflineModelData} from 'org_xprof/frontend/app/common/interfaces/roofline_model';
 import {
+  createSessionIdResolver,
   escapeHtml,
   getGigaflopsReadableString,
+  getSessionIdFromParams,
   loadGoogleChartPackages,
+  resolveHostFromParams,
   setLoadingState,
 } from 'org_xprof/frontend/app/common/utils/utils';
 import {DATA_SERVICE_INTERFACE_TOKEN, DataServiceV2Interface} from 'org_xprof/frontend/app/services/data_service_v2/data_service_v2_interface';
 import {SOURCE_CODE_SERVICE_INTERFACE_TOKEN} from 'org_xprof/frontend/app/services/source_code_service/source_code_service_interface';
 import {setCurrentToolStateAction} from 'org_xprof/frontend/app/store/actions';
-import {combineLatest, ReplaySubject} from 'rxjs';
+import {combineLatest, ReplaySubject, Subscription} from 'rxjs';
 import {take, takeUntil} from 'rxjs/operators';
 
 import {OperationLevelAnalysis} from './operation_level_analysis/operation_level_analysis';
@@ -71,6 +74,7 @@ export class RooflineModel implements OnDestroy {
   private readonly zone = inject(NgZone);
   /** Cancels chart package loading for data that arrived too early. */
   private cancelChartLoad?: () => void;
+  private dataSubscription?: Subscription;
 
   /** Handles on-destroy Subject, used to unsubscribe. */
   private readonly destroyed = new ReplaySubject<void>(1);
@@ -82,6 +86,7 @@ export class RooflineModel implements OnDestroy {
 
   host = '';
   applyScalingFactor = false;
+  private appliedScalingFactor = false;
   loadingAnalysis = false;
 
   // Device Information section data
@@ -136,6 +141,7 @@ export class RooflineModel implements OnDestroy {
 
   constructor() {
     const route = inject(ActivatedRoute);
+    const resolveSessionId = createSessionIdResolver();
     combineLatest([route.params, route.queryParams])
         .pipe(takeUntil(this.destroyed))
         .subscribe(([params, queryParams]) => {
@@ -143,8 +149,9 @@ export class RooflineModel implements OnDestroy {
           const oldTool = this.tool;
           const oldHost = this.host;
 
-          this.sessionId = params['sessionId'] || this.sessionId;
-          this.processQueryParams(queryParams);
+          this.sessionId =
+              resolveSessionId(params, queryParams, this.sessionId);
+          this.processQueryParams(queryParams, oldSessionId);
           // Trigger update only if the parameters actually changed.
           const hasChanged = this.sessionId !== oldSessionId ||
               this.tool !== oldTool || this.host !== oldHost;
@@ -172,7 +179,15 @@ export class RooflineModel implements OnDestroy {
     if (id === 'peak_flop_rate') {
       infoText = getGigaflopsReadableString(Number(value));
     } else {
-      infoText = String(value);
+      if (
+        typeof value === 'number' &&
+        this.appliedScalingFactor &&
+        DVFS_SCALED_DEVICE_INFO_IDS.has(id)
+      ) {
+        infoText = value.toFixed(2);
+      } else {
+        infoText = String(value);
+      }
       if (unit) {
         infoText += ` ${unit}`;
       }
@@ -194,52 +209,115 @@ export class RooflineModel implements OnDestroy {
     this.opLevelAnalysis?.resetDashboard();
   }
 
-  processQueryParams(params: Params) {
-    this.sessionId = params['run'] || params['sessionId'] || this.sessionId;
+  processQueryParams(params: Params, prevSessionId = this.sessionId) {
+    this.sessionId = getSessionIdFromParams(undefined, params, this.sessionId);
     this.tool = params['tag'] || this.tool;
-    this.host = params['host'] || this.host;
+    this.host = resolveHostFromParams(
+      params,
+      prevSessionId,
+      this.sessionId,
+      this.host,
+    );
+  }
+
+  private cancelPendingChartLoad() {
+    this.cancelChartLoad?.();
+    this.cancelChartLoad = undefined;
+  }
+
+  private cancelPendingLoads() {
+    this.dataSubscription?.unsubscribe();
+    this.cancelPendingChartLoad();
   }
 
   update() {
     if (!this.sessionId || !this.tool) {
       return;
     }
+    this.cancelPendingLoads();
+    this.applyScalingFactor = false;
+    this.loadingAnalysis = false;
     setLoadingState(true, this.store, 'Loading roofline model data');
     this.throbber.start();
-    this.refreshDashboards();
+    this.resetParsedState();
 
     // get tool data
-    this.dataService.getData(this.sessionId, this.tool, this.host)
+    this.dataSubscription = this.dataService
+        .getData(this.sessionId, this.tool, this.host)
         .pipe(takeUntil(this.destroyed))
-        .subscribe((data) => {
-          this.throbber.stop();
-          setLoadingState(false, this.store);
-          this.parseData(data as RooflineModelData[]);
-          // TODO(muditgokhale): Add support for roofline model link from trace
-          // viewer in 3P. Merge parseUrlParams with processQuery method once
-          // done.
-          this.parseUrlParams();
+        .subscribe({
+          next: (data) => {
+            this.throbber.stop();
+            setLoadingState(false, this.store);
+            this.parseData(data as RooflineModelData[]);
+            // TODO(muditgokhale): Add support for roofline model link from trace
+            // viewer in 3P. Merge parseUrlParams with processQuery method once
+            // done.
+            this.parseUrlParams();
+          },
+          error: (err: unknown) => {
+            console.error('Failed to load roofline model data', err);
+            this.throbber.setActive(false);
+            setLoadingState(false, this.store);
+          },
         });
   }
 
   updateAnalysis() {
+    this.cancelPendingLoads();
     this.loadingAnalysis = true;
     const params = new Map<string, string|boolean>();
     if (this.applyScalingFactor) {
       params.set('apply_time_scale_multiplier', this.applyScalingFactor);
     }
-    this.dataService.getData(this.sessionId, this.tool, this.host, params)
+    this.dataSubscription = this.dataService
+        .getData(this.sessionId, this.tool, this.host, params)
         .pipe(take(1), takeUntil(this.destroyed))
-        .subscribe((data) => {
-          this.parseData(data as RooflineModelData[]);
-          this.loadingAnalysis = false;
+        .subscribe({
+          next: (data) => {
+            if (!Array.isArray(data) || !data[0]) {
+              this.applyScalingFactor = this.appliedScalingFactor;
+              this.loadingAnalysis = false;
+              return;
+            }
+            this.parseData(data as RooflineModelData[]);
+            this.loadingAnalysis = false;
+          },
+          error: (err: unknown) => {
+            console.error('Failed to update roofline model analysis', err);
+            this.applyScalingFactor = this.appliedScalingFactor;
+            this.loadingAnalysis = false;
+          },
         });
+  }
+
+  private resetParsedState() {
+    this.appliedScalingFactor = false;
+    this.deviceInfoArray = [];
+    this.deviceIndicators = {
+      hasMergedVmem: false,
+      hasCmem: false,
+      hasMegacore: false,
+      isGpu: false,
+      timeScaleMultiplier: 1.0,
+    };
+    this.dataTableRaw = null;
+    this.dataTableProgram = null;
+    this.columnsIdxProgram = [];
+    this.scatterDataProgram = null;
+    this.scatterChartOptionsProgram.series = [];
+    this.dataTableOp = null;
+    this.columnsIdxOp = [];
+    this.scatterDataOp = null;
+    this.scatterChartOptionsOp.series = [];
+    this.refreshDashboards();
   }
 
   parseData(data?: RooflineModelData[]) {
     // Newer data replaces data that is still waiting for the chart packages.
-    this.cancelChartLoad?.();
-    if (!Array.isArray(data) || !data.length) {
+    this.cancelPendingChartLoad();
+    if (!Array.isArray(data) || !data[0]) {
+      this.resetParsedState();
       return;
     }
     if (typeof google === 'undefined' || !google.visualization?.DataTable) {
@@ -248,6 +326,7 @@ export class RooflineModel implements OnDestroy {
           loadGoogleChartPackages(['corechart', 'table'], () => {
             // The chart loader can call back outside the Angular zone.
             this.zone.run(() => {
+              this.cancelChartLoad = undefined;
               this.parseData(data);
             });
           });
@@ -274,11 +353,12 @@ export class RooflineModel implements OnDestroy {
 
   /** parse the device information from the original dataset */
   parseDeviceInfoData(dataTableRaw: google.visualization.DataTable) {
+    this.appliedScalingFactor = this.applyScalingFactor;
     this.deviceIndicators = {
       hasMergedVmem: !!Number(dataTableRaw.getTableProperty('has_merged_vmem')),
       hasCmem: !!Number(dataTableRaw.getTableProperty('has_cmem')),
       hasMegacore: !!Number(dataTableRaw.getTableProperty('megacore')),
-      isGpu: dataTableRaw.getTableProperty('device_type')
+      isGpu: String(dataTableRaw.getTableProperty('device_type') || '')
                  .includes(GPU_TYPE_SUBSTRING),
       timeScaleMultiplier:
           Number(dataTableRaw.getTableProperty('time_scale_multiplier')) || 1,
@@ -321,20 +401,20 @@ export class RooflineModel implements OnDestroy {
             curInfo.context +=
                 '(if yes, the analysis assumes Megacore where an HLO runs on both TensorCores utilizing the full chip\'s resources so that the rooflines are twice higher)';
             curInfo.value = this.deviceIndicators.hasMegacore ? 'Yes' : 'No';
-          } else if (
-              cur.id === 'time_scale_multiplier' &&
-              !this.hasValidTimeScaleMultiplier()) {
-            curInfo.display = false;
           }
+        }
+        if (
+          cur.id === 'time_scale_multiplier' &&
+          !this.hasValidTimeScaleMultiplier()
+        ) {
+          curInfo.display = false;
         }
         let value = this.dataTableRaw!.getTableProperty(cur.id);
         value = cur.type === 'number' ? Number(value) : value;
-        if ([
-              'peak_flop_rate', 'peak_vmem_read_bw', 'peak_vmem_write_bw'
-            ].includes(cur.id)) {
-          curInfo.value = this.applyScalingFactor ?
-              (value * this.deviceIndicators.timeScaleMultiplier).toFixed(2) :
-              value;
+        if (DVFS_SCALED_DEVICE_INFO_IDS.has(cur.id)) {
+          curInfo.value = this.appliedScalingFactor
+            ? value * this.deviceIndicators.timeScaleMultiplier
+            : value;
         }
         acc.push({
           // convert numeric value to numbers, as some ridge numbers will be
@@ -796,7 +876,8 @@ export class RooflineModel implements OnDestroy {
           ROOFLINE_SERIES_NAMES.VMEM_READ,
           ROOFLINE_SERIES_NAMES.VMEM_WRITE,
         ]);
-      } else if (this.deviceIndicators.hasCmem) {
+      }
+      if (this.deviceIndicators.hasCmem) {
         series = series.concat([
           ROOFLINE_SERIES_NAMES.CMEM_READ,
           ROOFLINE_SERIES_NAMES.CMEM_WRITE,
@@ -1028,7 +1109,10 @@ export class RooflineModel implements OnDestroy {
       {
         id: 'total_time_in_percentage',
         label: 'Total Time / Program',
-        operation: (val) => `${100 * Number(Number(val).toFixed(4))}%`,
+        operation: (val) =>
+          `${(Number(val) * 100).toLocaleString(undefined, {
+            maximumFractionDigits: 2,
+          })}%`,
       },
       {
         id: 'measured_flop_rate',
@@ -1151,7 +1235,10 @@ export class RooflineModel implements OnDestroy {
       {
         id: 'total_time_in_percentage',
         label: 'Total Time / Program',
-        operation: (val) => `${100 * Number(Number(val).toFixed(4))}%`,
+        operation: (val) =>
+          `${(Number(val) * 100).toLocaleString(undefined, {
+            maximumFractionDigits: 2,
+          })}%`,
       },
       {
         id: 'measured_flop_rate',
@@ -1208,9 +1295,8 @@ export class RooflineModel implements OnDestroy {
         rowIndex,
         columns[row.id],
       );
-      acc += `<b>${row.label}: </b> ${
-        row.operation ? row.operation(val) : val
-      }<br>`;
+      const formatted = row.operation ? row.operation(val) : val;
+      acc += `<b>${row.label}: </b> ${escapeHtml(String(formatted ?? ''))}<br>`;
       return acc;
     }, '');
     return `<div style="padding: 5px">${tooltipBodyHtml}</div>`;
@@ -1238,6 +1324,7 @@ export class RooflineModel implements OnDestroy {
   updateProgramScatterStyles() {
     const styles = this.getRooflineSeriesStyles();
     const programSeries = this.getProgramSeries();
+    this.scatterChartOptionsProgram.series = [];
     for (let i = 0; i < programSeries.length; i++) {
       const seriesName = programSeries[i] || '';
       if (seriesName in styles) {
@@ -1251,6 +1338,7 @@ export class RooflineModel implements OnDestroy {
   updateOpScatterStyles(opSeries: string[]) {
     const styles = this.getRooflineSeriesStyles();
     const numRooflineSeries = Object.keys(styles).length;
+    this.scatterChartOptionsOp.series = [];
     for (let i = 0; i < opSeries.length; i++) {
       const seriesName = opSeries[i] || '';
       if (seriesName === 'Program') {
@@ -1283,7 +1371,7 @@ export class RooflineModel implements OnDestroy {
   }
 
   ngOnDestroy() {
-    this.cancelChartLoad?.();
+    this.cancelPendingLoads();
     setLoadingState(false, this.store);
     this.destroyed.next();
     this.destroyed.complete();

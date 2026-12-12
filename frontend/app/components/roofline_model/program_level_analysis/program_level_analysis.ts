@@ -5,13 +5,16 @@ import {
   OnChanges,
   OnInit,
   Output,
-  SimpleChanges, ChangeDetectionStrategy,
+  SimpleChanges,
+  ViewChild,
+  ChangeDetectionStrategy,
 } from '@angular/core';
 import {ChartDataInfo} from 'org_xprof/frontend/app/common/interfaces/chart';
 import {SimpleDataTable} from 'org_xprof/frontend/app/common/interfaces/data_table';
 import {SCATTER_CHART_OPTIONS} from 'org_xprof/frontend/app/components/chart/chart_options';
 import {Dashboard} from 'org_xprof/frontend/app/components/chart/dashboard/dashboard';
 import {DefaultDataProvider} from 'org_xprof/frontend/app/components/chart/default_data_provider';
+import {Table} from 'org_xprof/frontend/app/components/chart/table/table';
 
 type ColumnIdxArr = Array<number | google.visualization.ColumnSpec>;
 
@@ -44,6 +47,7 @@ export class ProgramLevelAnalysis
     dataProvider: this.scatterChartDataProvider,
     options: {...SCATTER_CHART_OPTIONS, width: 800},
   };
+  @ViewChild(Table, {static: false}) tableRef?: Table;
 
   constructor() {
     super();
@@ -57,6 +61,18 @@ export class ProgramLevelAnalysis
     this.update();
   }
 
+  private clearScatterChart() {
+    this.scatterChartDataProvider.parseData(null);
+    this.scatterChartDataProvider.getChart()?.clearChart();
+  }
+
+  override resetDashboard() {
+    super.resetDashboard();
+    this.dataView = undefined;
+    this.tableRef?.table?.clearChart?.();
+    this.clearScatterChart();
+  }
+
   update() {
     this.parseData();
     this.updateView();
@@ -65,6 +81,7 @@ export class ProgramLevelAnalysis
   override parseData() {
     // base data already preprocessed in parent component
     if (!this.rooflineModelData) {
+      this.resetDashboard();
       return;
     }
 
@@ -78,6 +95,8 @@ export class ProgramLevelAnalysis
         JSON.parse(this.rooflineSeriesData.toJSON()) as SimpleDataTable,
       );
       this.updateAndDrawScatterChart();
+    } else {
+      this.clearScatterChart();
     }
   }
 

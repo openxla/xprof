@@ -12691,11 +12691,11 @@ TEST_F(RealTimelineImGuiFixture, ClickSectionHeaderTextTogglesSection) {
 
   ASSERT_TRUE(timeline_.group_visible()[0]);
 
-  // "Hidden" header is at 0-30 (screen 24-54), "Pinned" header is at 30-60
-  // (screen 54-84) and "All" header is at 60-90 (screen 84-114). X=150 is far
-  // to the right of the header's chevron and text.
+  // The "Hidden" and "Pinned" sections are empty, so they have no header row,
+  // and the "All" header is at 0-30 (screen 24-54). X=150 is far to the right
+  // of the header's chevron and text.
   ImGuiIO& io = ImGui::GetIO();
-  io.MousePos = ImVec2(150.0f, 99.0f);
+  io.MousePos = ImVec2(150.0f, 39.0f);
   SimulateFrame();
 
   EXPECT_EQ(ImGui::GetMouseCursor(), ImGuiMouseCursor_Hand);
@@ -12895,6 +12895,153 @@ TEST_F(RealTimelineImGuiFixture,
   SimulateFrame();
 
   EXPECT_EQ(timeline_.selected_event_index(), -1);
+}
+
+// Fixture for clicking the delete button of a selected time range, which is
+// drawn over the tracks right below the ruler.
+class TimeRangeDeleteButtonTest : public RealTimelineImGuiFixture {
+ protected:
+  // Shows an expanded process, whose header row is right below the ruler.
+  void SetExpandedProcess() {
+    FlameChartTimelineData data;
+    data.entry_levels = {0};
+    data.entry_total_times = {10.0};
+    data.entry_self_times = {10.0};
+    data.entry_start_times = {0.0};
+    data.entry_names = {"event"};
+    data.groups = {{.type = Group::Type::kFlame,
+                    .name = "Process Group",
+                    .start_level = 0,
+                    .nesting_level = kProcessNestingLevel,
+                    .expanded = true,
+                    .has_children = true}};
+    data.level_offsets = {0, 1, 1};
+    data.level_event_indices = {0};
+    timeline_.SetTimelineData(std::move(data));
+  }
+
+  // Shows a thread track, right below the ruler, with one event.
+  void SetThreadWithEvent(Microseconds start, Microseconds duration) {
+    FlameChartTimelineData data;
+    data.groups.push_back({.name = "Thread",
+                           .start_level = 0,
+                           .nesting_level = kThreadNestingLevel,
+                           .expanded = true});
+    data.level_offsets = {0, 1};
+    data.level_event_indices = {0};
+    data.entry_names.push_back("event");
+    data.entry_levels.push_back(0);
+    data.entry_start_times.push_back(start);
+    data.entry_total_times.push_back(duration);
+    timeline_.SetTimelineData(std::move(data));
+  }
+
+  // Shows 10 px per microsecond, selects the time range [5, 25] us and returns
+  // the center of its delete button.
+  ImVec2 SelectTimeRangeAndGetDeleteButtonCenter() {
+    // The timeline is 1655 px wide.
+    timeline_.SetVisibleRange({0.0, 165.5});
+    timeline_.set_data_time_range({0.0, 165.5});
+    timeline_.AddSelectedTimeRange({5.0, 25.0});
+    SimulateFrame();
+    // The range starts 50 px into the timeline and is 200 px wide. Its duration
+    // label is centered in it, and the button follows the label.
+    const ImVec2 label_size = ImGui::CalcTextSize("20\xc2\xa0us");
+    const float label_x =
+        GetTimelineStartX() + 50.0f + (200.0f - label_size.x) / 2.0f;
+    return ImVec2(
+        label_x + label_size.x + kCloseButtonPadding + kCloseButtonSize / 2.0f,
+        kRulerHeight + kSelectedTimeRangeTextTopPadding + label_size.y / 2.0f);
+  }
+
+  // Clicks the left mouse button at `pos`.
+  void Click(const ImVec2& pos) {
+    ImGuiIO& io = ImGui::GetIO();
+    io.AddMousePosEvent(pos.x, pos.y);
+    SimulateFrame();
+    io.AddMouseButtonEvent(0, true);
+    SimulateFrame();
+    io.AddMouseButtonEvent(0, false);
+    SimulateFrame();
+  }
+};
+
+TEST_F(TimeRangeDeleteButtonTest, ClickDoesNotToggleProcessUnderButton) {
+  SetExpandedProcess();
+
+  // The button is over the header row of the process.
+  Click(SelectTimeRangeAndGetDeleteButtonCenter());
+
+  EXPECT_THAT(timeline_.selected_time_ranges(), IsEmpty());
+  EXPECT_TRUE(timeline_.timeline_data().groups[0].expanded);
+}
+
+TEST_F(TimeRangeDeleteButtonTest, NextClickTogglesProcessThatWasUnderButton) {
+  SetExpandedProcess();
+  const ImVec2 button_center = SelectTimeRangeAndGetDeleteButtonCenter();
+  Click(button_center);
+  ASSERT_THAT(timeline_.selected_time_ranges(), IsEmpty());
+
+  // The button is gone: the same spot is now the header row of the process.
+  Click(button_center);
+
+  EXPECT_FALSE(timeline_.timeline_data().groups[0].expanded);
+}
+
+TEST_F(TimeRangeDeleteButtonTest, ClickDoesNotSelectEventUnderButton) {
+  SetThreadWithEvent(/*start=*/0.0, /*duration=*/100.0);
+
+  // The button is over the event.
+  Click(SelectTimeRangeAndGetDeleteButtonCenter());
+
+  EXPECT_THAT(timeline_.selected_time_ranges(), IsEmpty());
+  EXPECT_EQ(timeline_.selected_event_index(), -1);
+}
+
+TEST_F(TimeRangeDeleteButtonTest, ClickDoesNotDeselectSelectedEvent) {
+  // The event is to the right of the time range, away from the button.
+  SetThreadWithEvent(/*start=*/100.0, /*duration=*/10.0);
+  const ImVec2 button_center = SelectTimeRangeAndGetDeleteButtonCenter();
+  timeline_.set_selected_event_index_for_test(0);
+
+  Click(button_center);
+
+  EXPECT_THAT(timeline_.selected_time_ranges(), IsEmpty());
+  EXPECT_EQ(timeline_.selected_event_index(), 0);
+}
+
+TEST_F(TimeRangeDeleteButtonTest, ClickDoesNotSelectCounterUnderButton) {
+  FlameChartTimelineData data;
+  data.groups.push_back({.type = Group::Type::kCounter,
+                         .name = "Counter Group",
+                         .start_level = 0,
+                         .nesting_level = 0,
+                         .expanded = true});
+  CounterData counter_data;
+  counter_data.timestamps = {0.0, 50.0, 100.0};
+  counter_data.values = {0.0, 10.0, 5.0};
+  counter_data.min_value = 0.0;
+  counter_data.max_value = 10.0;
+  data.counter_data_by_group_index[0] = std::move(counter_data);
+  timeline_.SetTimelineData(std::move(data));
+
+  // The button is over the counter track.
+  Click(SelectTimeRangeAndGetDeleteButtonCenter());
+
+  EXPECT_THAT(timeline_.selected_time_ranges(), IsEmpty());
+  EXPECT_EQ(timeline_.selected_group_index(), -1);
+  EXPECT_EQ(timeline_.selected_counter_index(), -1);
+}
+
+TEST_F(TimeRangeDeleteButtonTest, CtrlClickDoesNotAddBookmark) {
+  timeline_.set_bookmarks_enabled(true);
+  const ImVec2 button_center = SelectTimeRangeAndGetDeleteButtonCenter();
+  ImGui::GetIO().AddKeyEvent(ImGuiMod_Ctrl, true);
+
+  Click(button_center);
+
+  EXPECT_THAT(timeline_.selected_time_ranges(), IsEmpty());
+  EXPECT_THAT(timeline_.bookmarks(), IsEmpty());
 }
 
 TEST_F(MockTimelineImGuiFixture, FindFirstVisibleAncestorIndex_SelfCollapse) {
@@ -13129,9 +13276,9 @@ TEST_F(MockTimelineImGuiFixture, HideProcessTrack_FeatureFlagToggle) {
   ASSERT_EQ(timeline_.GetVisibleLevelOffsets().size(), 5);
   EXPECT_FLOAT_EQ(timeline_.GetVisibleLevelOffsets()[0], 40.0f);
   EXPECT_FLOAT_EQ(timeline_.GetVisibleLevelOffsets()[1], 40.0f);
-  EXPECT_FLOAT_EQ(timeline_.GetVisibleLevelOffsets()[2], 149.0f);
-  EXPECT_FLOAT_EQ(timeline_.GetVisibleLevelOffsets()[3], 168.0f);
-  EXPECT_FLOAT_EQ(timeline_.GetVisibleLevelOffsets()[4], 187.0f);
+  EXPECT_FLOAT_EQ(timeline_.GetVisibleLevelOffsets()[2], 119.0f);
+  EXPECT_FLOAT_EQ(timeline_.GetVisibleLevelOffsets()[3], 138.0f);
+  EXPECT_FLOAT_EQ(timeline_.GetVisibleLevelOffsets()[4], 157.0f);
 
   ImGui::GetStyle().CellPadding.y = prev_padding_y;
 
@@ -13168,7 +13315,7 @@ TEST_F(RealTimelineImGuiFixture, ClickHideButtonOnCollapsedTrackHidesIt) {
   SimulateFrame();
 
   ImGuiIO& io = ImGui::GetIO();
-  io.MousePos = ImVec2(timeline_.GetLabelWidth() - 10.0f, 135.0f);
+  io.MousePos = ImVec2(timeline_.GetLabelWidth() - 10.0f, 75.0f);
   SimulateFrame();
 
   EXPECT_EQ(ImGui::GetMouseCursor(), ImGuiMouseCursor_Hand);
@@ -13234,7 +13381,7 @@ TEST_F(RealTimelineImGuiFixture,
             const int g = (col >> IM_COL32_G_SHIFT) & 0xFF;
             const int b = (col >> IM_COL32_B_SHIFT) & 0xFF;
             if ((r != g || g != b) && vtx.pos.x < timeline_.GetLabelWidth() &&
-                vtx.pos.y >= 115.0f && vtx.pos.y <= 150.0f) {
+                vtx.pos.y >= 55.0f && vtx.pos.y <= 90.0f) {
               max_x = std::max(max_x, vtx.pos.x);
             }
           }
@@ -13252,9 +13399,9 @@ TEST_F(RealTimelineImGuiFixture,
   const float unhovered_chip_right_x =
       get_count_chip_right_x(ImVec2(500.0f, 500.0f));
   const float label_hovered_chip_right_x =
-      get_count_chip_right_x(ImVec2(50.0f, 135.0f));
-  const float canvas_hovered_chip_right_x = get_count_chip_right_x(
-      ImVec2(timeline_.GetLabelWidth() + 100.0f, 135.0f));
+      get_count_chip_right_x(ImVec2(50.0f, 75.0f));
+  const float canvas_hovered_chip_right_x =
+      get_count_chip_right_x(ImVec2(timeline_.GetLabelWidth() + 100.0f, 75.0f));
 
   EXPECT_GT(unhovered_chip_right_x, 0.0f);
   EXPECT_LT(label_hovered_chip_right_x, unhovered_chip_right_x);
@@ -13285,7 +13432,7 @@ TEST_F(RealTimelineImGuiFixture, CannotHideLastVisibleProcess) {
 
   ImGuiIO& io = ImGui::GetIO();
   // Click on the hide button of Process A.
-  io.MousePos = ImVec2(timeline_.GetLabelWidth() - 10.0f, 135.0f);
+  io.MousePos = ImVec2(timeline_.GetLabelWidth() - 10.0f, 75.0f);
   SimulateFrame();
 
   EXPECT_EQ(ImGui::GetMouseCursor(), ImGuiMouseCursor_Hand);
@@ -13327,12 +13474,11 @@ TEST_F(RealTimelineImGuiFixture, CollapseAllHeaderHidesGroups) {
 
   ImGuiIO& io = ImGui::GetIO();
   // Click on "All" header expand/collapse button
-  // "Hidden" header is at 0-30 (screen 24-54)
-  // "Pinned" header is at 30-60 (screen 54-84)
-  // "All" header is at 60-90 (screen 84-114)
+  // The "Hidden" and "Pinned" sections are empty, so they have no header row
+  // "All" header is at 0-30 (screen 24-54)
   // Chevron is at X = kTrackLabelPaddingLeft + kTrackChevronSlotWidth / 2
-  // (13), Y ~ 99.
-  io.MousePos = ImVec2(15.0f, 99.0f);
+  // (13), Y ~ 39.
+  io.MousePos = ImVec2(15.0f, 39.0f);
   SimulateFrame();
 
   EXPECT_EQ(ImGui::GetMouseCursor(), ImGuiMouseCursor_Hand);
@@ -13390,6 +13536,121 @@ TEST_F(RealTimelineImGuiFixture, ExpandHiddenHeaderShowsHiddenGroups) {
   SimulateFrame();
 
   // Verify Process A became VISIBLE
+  EXPECT_TRUE(timeline_.group_visible()[0]);
+}
+
+TEST_F(RealTimelineImGuiFixture, EmptyHiddenAndPinnedSectionsHaveNoHeaderRow) {
+  FlameChartTimelineData data;
+  data.entry_levels = {0};
+  data.entry_total_times = {10.0};
+  data.entry_self_times = {10.0};
+  data.entry_start_times = {0.0};
+  data.entry_names = {"event"};
+  data.groups = {
+      {Group::Type::kFlame, "Process A", "", 0, kProcessNestingLevel, false},
+      {Group::Type::kFlame, "Thread A1", "", 0, kThreadNestingLevel, true},
+      {Group::Type::kFlame, "Process B", "", 1, kProcessNestingLevel, false}};
+  data.level_offsets = {0, 1, 1, 1};
+  data.level_event_indices = {0};
+  timeline_.set_track_management_enabled(true);
+  timeline_.SetTimelineData(data);
+  const Group* const hidden = &timeline_.header_hidden_for_test();
+  const Group* const pinned = &timeline_.header_pinned_for_test();
+
+  // Nothing is hidden or pinned, so the "All" header is the first row.
+  EXPECT_FLOAT_EQ(timeline_.GetGroupBottom(hidden),
+                  timeline_.GetGroupTop(hidden));
+  EXPECT_FLOAT_EQ(timeline_.GetGroupBottom(pinned),
+                  timeline_.GetGroupTop(pinned));
+  EXPECT_FLOAT_EQ(timeline_.get_header_all_offset_for_test(),
+                  timeline_.GetGroupTop(hidden));
+
+  timeline_.HideTrack("Process A");
+
+  // The "Hidden" header now has a row, which is above the "All" header.
+  EXPECT_FLOAT_EQ(timeline_.GetGroupBottom(hidden),
+                  timeline_.GetGroupTop(hidden) + kVirtualHeaderHeight);
+  EXPECT_FLOAT_EQ(timeline_.GetGroupBottom(pinned),
+                  timeline_.GetGroupTop(pinned));
+  EXPECT_FLOAT_EQ(timeline_.get_header_all_offset_for_test(),
+                  timeline_.GetGroupBottom(hidden));
+}
+
+TEST_F(RealTimelineImGuiFixture, EmptyHiddenSectionStartsCollapsed) {
+  FlameChartTimelineData data;
+  data.entry_levels = {0};
+  data.entry_total_times = {10.0};
+  data.entry_self_times = {10.0};
+  data.entry_start_times = {0.0};
+  data.entry_names = {"event"};
+  data.groups = {
+      {Group::Type::kFlame, "Process A", "", 0, kProcessNestingLevel, false},
+      {Group::Type::kFlame, "Thread A1", "", 0, kThreadNestingLevel, true},
+      {Group::Type::kFlame, "Process B", "", 1, kProcessNestingLevel, false}};
+  data.level_offsets = {0, 1, 1, 1};
+  data.level_event_indices = {0};
+  timeline_.set_track_management_enabled(true);
+  timeline_.SetTimelineData(data);
+  // The user expanded the "Hidden" section to unhide its last process.
+  timeline_.set_header_hidden_expanded_for_test(true);
+  SimulateFrame();
+
+  // Click the hide button of "Process A", which is right below the "All"
+  // header (30-66, screen 54-90).
+  ImGuiIO& io = ImGui::GetIO();
+  io.MousePos = ImVec2(HideButtonCenterX(timeline_.GetLabelWidth()), 75.0f);
+  SimulateFrame();
+  io.AddMouseButtonEvent(0, true);
+  SimulateFrame();
+  io.AddMouseButtonEvent(0, false);
+  SimulateFrame();
+
+  ASSERT_TRUE(timeline_.hidden_track_names_.contains("Process A"));
+  EXPECT_FALSE(timeline_.group_visible()[0]);
+}
+
+TEST_F(RealTimelineImGuiFixture, EmptyPinnedSectionStartsExpanded) {
+  FlameChartTimelineData data;
+  data.entry_levels = {0};
+  data.entry_total_times = {10.0};
+  data.entry_self_times = {10.0};
+  data.entry_start_times = {0.0};
+  data.entry_names = {"event"};
+  data.groups = {
+      {Group::Type::kFlame, "Process A", "", 0, kProcessNestingLevel, false},
+      {Group::Type::kFlame, "Thread A1", "", 0, kThreadNestingLevel, true},
+      {Group::Type::kFlame, "Process B", "", 1, kProcessNestingLevel, false}};
+  data.level_offsets = {0, 1, 1, 1};
+  data.level_event_indices = {0};
+  timeline_.set_track_management_enabled(true);
+  timeline_.pinned_track_names_.insert("Process A");
+  timeline_.SetTimelineData(data);
+  SimulateFrame();
+
+  // Collapse the "Pinned" section, whose header is the first row (0-30, screen
+  // 24-54), and then unpin its only process.
+  ImGuiIO& io = ImGui::GetIO();
+  io.MousePos = ImVec2(15.0f, 39.0f);
+  SimulateFrame();
+  io.AddMouseButtonEvent(0, true);
+  SimulateFrame();
+  io.AddMouseButtonEvent(0, false);
+  SimulateFrame();
+  ASSERT_FALSE(timeline_.group_visible()[0]);
+  timeline_.pinned_track_names_.erase("Process A");
+  timeline_.UpdateLevelPositions(timeline_.timeline_data());
+  SimulateFrame();
+
+  // Click the pin button of "Process A", which is right below the "All"
+  // header (30-66, screen 54-90).
+  io.MousePos = ImVec2(PinButtonCenterX(timeline_.GetLabelWidth()), 75.0f);
+  SimulateFrame();
+  io.AddMouseButtonEvent(0, true);
+  SimulateFrame();
+  io.AddMouseButtonEvent(0, false);
+  SimulateFrame();
+
+  ASSERT_TRUE(timeline_.pinned_track_names_.contains("Process A"));
   EXPECT_TRUE(timeline_.group_visible()[0]);
 }
 
@@ -13627,7 +13888,7 @@ TEST_F(RealTimelineImGuiFixture,
   const float hide_center_x = HideButtonCenterX(label_width);  // 228.0f
   const float pin_center_x = PinButtonCenterX(label_width);    // 204.0f
   const float midpoint_x = (pin_center_x + hide_center_x) * 0.5f;  // 216.0f
-  const float row_y = 135.0f;  // Process A row center in "All" section
+  const float row_y = 75.0f;  // Process A row center in "All" section
 
   ImGuiIO& io = ImGui::GetIO();
 
@@ -13691,8 +13952,8 @@ TEST_F(RealTimelineImGuiFixture, PinUnpinnedTrack) {
   SimulateFrame();
 
   ImGuiIO& io = ImGui::GetIO();
-  // Hover Pin button in 'All' section (Y=135.0f)
-  io.MousePos = ImVec2(PinButtonCenterX(timeline_.GetLabelWidth()), 135.0f);
+  // Hover Pin button in 'All' section (Y=75.0f)
+  io.MousePos = ImVec2(PinButtonCenterX(timeline_.GetLabelWidth()), 75.0f);
   SimulateFrame();
 
   EXPECT_EQ(ImGui::GetMouseCursor(), ImGuiMouseCursor_Hand);
@@ -13757,8 +14018,8 @@ TEST_F(RealTimelineImGuiFixture, UnpinPinnedTrack) {
   EXPECT_TRUE(timeline_.pinned_track_names_.contains("Process A"));
 
   ImGuiIO& io = ImGui::GetIO();
-  // Hover Unpin button in 'Pinned' section (Y=105.0f)
-  io.MousePos = ImVec2(PinButtonCenterX(timeline_.GetLabelWidth()), 105.0f);
+  // Hover Unpin button in 'Pinned' section (Y=75.0f)
+  io.MousePos = ImVec2(PinButtonCenterX(timeline_.GetLabelWidth()), 75.0f);
   SimulateFrame();
 
   EXPECT_EQ(ImGui::GetMouseCursor(), ImGuiMouseCursor_Hand);
@@ -13816,7 +14077,7 @@ TEST_F(RealTimelineImGuiFixture, PinAndUnpinTrackWorksWell) {
   SimulateFrame();
 
   ImGuiIO& io = ImGui::GetIO();
-  io.MousePos = ImVec2(PinButtonCenterX(timeline_.GetLabelWidth()), 135.0f);
+  io.MousePos = ImVec2(PinButtonCenterX(timeline_.GetLabelWidth()), 75.0f);
   SimulateFrame();
 
   EXPECT_EQ(ImGui::GetMouseCursor(), ImGuiMouseCursor_Hand);
@@ -13830,8 +14091,9 @@ TEST_F(RealTimelineImGuiFixture, PinAndUnpinTrackWorksWell) {
   EXPECT_EQ(timeline_.get_bounds_notification_message_for_test(),
             absl::StrCat(kPinnedProcessNotificationPrefix, "Process A"));
 
-  // Click to UNPIN (draws at Y = 105.0f because Pinned is the second header):
-  io.MousePos = ImVec2(PinButtonCenterX(timeline_.GetLabelWidth()), 105.0f);
+  // Click to UNPIN (draws at Y = 75.0f because Pinned is now the first
+  // header, where the All header was):
+  io.MousePos = ImVec2(PinButtonCenterX(timeline_.GetLabelWidth()), 75.0f);
   SimulateFrame();
 
   EXPECT_EQ(ImGui::GetMouseCursor(), ImGuiMouseCursor_Hand);
@@ -13846,8 +14108,8 @@ TEST_F(RealTimelineImGuiFixture, PinAndUnpinTrackWorksWell) {
   EXPECT_EQ(timeline_.get_bounds_notification_message_for_test(),
             absl::StrCat(kUnpinnedProcessNotificationPrefix, "Process A"));
 
-  // Verify Process A returns back to All section (hovering at Y = 135.0f):
-  io.MousePos = ImVec2(PinButtonCenterX(timeline_.GetLabelWidth()), 135.0f);
+  // Verify Process A returns back to All section (hovering at Y = 75.0f):
+  io.MousePos = ImVec2(PinButtonCenterX(timeline_.GetLabelWidth()), 75.0f);
   SimulateFrame();
   EXPECT_EQ(ImGui::GetMouseCursor(), ImGuiMouseCursor_Hand);
 }
@@ -13876,11 +14138,13 @@ TEST_F(RealTimelineImGuiFixture,
   ASSERT_NE(header_all, nullptr);
 
   // We can't verify exact offsets without exposing them, but we can verify
-  // that Bottom = Top + kVirtualHeaderHeight
+  // that Bottom = Top + kVirtualHeaderHeight for the "All" header, and that
+  // Bottom = Top for the "Hidden" and "Pinned" headers, which have no row
+  // because their sections are empty.
   EXPECT_EQ(timeline_.GetGroupBottom(header_hidden),
-            timeline_.GetGroupTop(header_hidden) + kVirtualHeaderHeight);
+            timeline_.GetGroupTop(header_hidden));
   EXPECT_EQ(timeline_.GetGroupBottom(header_pinned),
-            timeline_.GetGroupTop(header_pinned) + kVirtualHeaderHeight);
+            timeline_.GetGroupTop(header_pinned));
   EXPECT_EQ(timeline_.GetGroupBottom(header_all),
             timeline_.GetGroupTop(header_all) + kVirtualHeaderHeight);
 }
@@ -17173,19 +17437,24 @@ TEST(TimelineTest, ScrollRestorationDespawnFallbackExhaustsTiers) {
   // Initial data: Anchor on PinnedProcess.
   timeline.SetTimelineData(
       MakeTimelineData({MakeProcessGroup("PinnedProcess")}));
-  timeline.set_last_scroll_y_for_test(60.0f);
+  timeline.set_last_scroll_y_for_test(45.0f);
 
   // Update data: PinnedProcess despawned (Tier 1 and Tier 2 fail).
+  // Process H is hidden, so the "Hidden" header (0-30) is above the "All"
+  // header (30-60).
   // In Tier 3:
-  // - Process B (index 2) is visible, but its top (122.0f) is > last_scroll_y_
-  //   (60.0f), so it does not break and reaches the bottom of the loop body.
+  // - Process B (index 2) is visible, but its top (103.0f) is > last_scroll_y_
+  //   (45.0f), so it does not break and reaches the bottom of the loop body.
   // - Thread A.1 (index 1) is invisible (inside collapsed Process A) and
   //   skipped via continue.
-  // - Process A (index 0) is visible, but its top (72.0f) is > last_scroll_y_
-  //   (60.0f), so it reaches the bottom of the loop body.
+  // - Process A (index 0) is visible, but its top (60.0f) is > last_scroll_y_
+  //   (45.0f), so it reaches the bottom of the loop body.
+  // - Process H (index 3) is invisible (inside the collapsed "Hidden" section)
+  //   and skipped via continue.
   // Loop completes without match (Tier 3 fails).
   // Tier 4 clamps to std::max(0.0f, last_scroll_y_).
   timeline.pinned_track_names_.clear();
+  timeline.hidden_track_names_ = {"Process H"};
   Group collapsed_a =
       MakeProcessGroup("Process A", /*start_level=*/0, /*level_count=*/1,
                        /*expanded=*/false);
@@ -17195,10 +17464,11 @@ TEST(TimelineTest, ScrollRestorationDespawnFallbackExhaustsTiers) {
       {collapsed_a,
        MakeThreadGroup("Thread A.1", /*parent_index=*/0, /*start_level=*/0,
                        /*level_count=*/1),
-       MakeProcessGroup("Process B", /*start_level=*/0, /*level_count=*/1)},
+       MakeProcessGroup("Process B", /*start_level=*/0, /*level_count=*/1),
+       MakeProcessGroup("Process H", /*start_level=*/0, /*level_count=*/1)},
       /*num_levels=*/2));
 
-  EXPECT_FLOAT_EQ(timeline.last_scroll_y_for_test(), 60.0f);
+  EXPECT_FLOAT_EQ(timeline.last_scroll_y_for_test(), 45.0f);
 }
 
 TEST(TimelineTest, ScrollRestorationAnchoredTraceDespawnsToEmptyData) {
@@ -23879,7 +24149,7 @@ TEST_F(RealTimelineImGuiFixture, CollapseExpandAllProcessesInAllSection) {
   ImGuiIO& io = ImGui::GetIO();
   const float button_x =
       std::round(HideButtonCenterX(timeline_.GetLabelWidth()));
-  const float all_header_y = 99.0f;
+  const float all_header_y = 39.0f;
 
   // Click Collapse All on the "All" header.
   io.MousePos = ImVec2(button_x, all_header_y);
@@ -23954,7 +24224,7 @@ TEST_F(RealTimelineImGuiFixture, MixedProcessExpansionStatesExpandAllFirst) {
 
   ImGuiIO& io = ImGui::GetIO();
   io.MousePos =
-      ImVec2(std::round(HideButtonCenterX(timeline_.GetLabelWidth())), 99.0f);
+      ImVec2(std::round(HideButtonCenterX(timeline_.GetLabelWidth())), 39.0f);
   SimulateFrame();
 
   // First click with mixed states expands all processes.
@@ -24233,7 +24503,7 @@ TEST_F(RealTimelineImGuiFixture, ButtonNotRenderedWhenNoProcessIsExpandable) {
   // Collapse/Expand All button is rendered.
   ImGuiIO& io = ImGui::GetIO();
   io.MousePos =
-      ImVec2(std::round(HideButtonCenterX(timeline_.GetLabelWidth())), 99.0f);
+      ImVec2(std::round(HideButtonCenterX(timeline_.GetLabelWidth())), 39.0f);
   SimulateFrame();
   io.AddMouseButtonEvent(0, true);
   SimulateFrame();
@@ -24277,7 +24547,7 @@ TEST_F(RealTimelineImGuiFixture, TooltipsReflectCollapseOrExpandAllState) {
 
   ImGuiIO& io = ImGui::GetIO();
   io.MousePos =
-      ImVec2(std::round(HideButtonCenterX(timeline_.GetLabelWidth())), 99.0f);
+      ImVec2(std::round(HideButtonCenterX(timeline_.GetLabelWidth())), 39.0f);
   SimulateFrame();
 
   ImGui::NewFrame();
@@ -24364,7 +24634,7 @@ TEST_F(RealTimelineImGuiFixture,
   // Click Expand All on the "All" section header.
   const float button_x =
       std::round(HideButtonCenterX(timeline_.GetLabelWidth()));
-  io.MousePos = ImVec2(button_x, 99.0f);
+  io.MousePos = ImVec2(button_x, 39.0f);
   SimulateFrame();
   io.AddMouseButtonEvent(0, true);
   SimulateFrame();
@@ -24443,7 +24713,7 @@ TEST_F(RealTimelineImGuiFixture,
 
   // Hover the "All" section header row (left of the button): draws the header
   // row pill.
-  io.MousePos = ImVec2(50.0f, 99.0f);
+  io.MousePos = ImVec2(50.0f, 39.0f);
   SimulateFrame();
   const int header_hovered_vtx_count = tracks_window->DrawList->VtxBuffer.Size;
   EXPECT_GT(header_hovered_vtx_count, unhovered_vtx_count);
@@ -24452,7 +24722,7 @@ TEST_F(RealTimelineImGuiFixture,
   // AND the button hover circle remain drawn.
   const float button_x =
       std::round(HideButtonCenterX(timeline_.GetLabelWidth()));
-  io.MousePos = ImVec2(button_x, 99.0f);
+  io.MousePos = ImVec2(button_x, 39.0f);
   SimulateFrame();
   const int button_hovered_vtx_count = tracks_window->DrawList->VtxBuffer.Size;
   EXPECT_GT(button_hovered_vtx_count, header_hovered_vtx_count);

@@ -15728,5 +15728,28 @@ TEST_F(DataProviderTest, GlobalCompactionRedistributesSmallExpandedPidSurplus) {
     EXPECT_EQ(CountGroupEntries(data, *proc), proc2_count);
   }
 }
+
+TEST_F(DataProviderTest, ThreadSortIndexPreserves64BitOrder) {
+  // Low 32 bits invert the true 64-bit order: (2^32 + 1) truncates to 1 < 2.
+  const std::vector<TraceEvent> events = {
+      CreateSortIndexMetadataEvent(kThreadSortIndex, 1, 1, "4294967297"),
+      CreateThreadEvent(1, 1, "High64Thread"),
+      CreateCompleteEvent(1, 1, "task_high", 100.0, 50.0),
+      CreateSortIndexMetadataEvent(kThreadSortIndex, 1, 2, "2"),
+      CreateThreadEvent(1, 2, "LowThread"),
+      CreateCompleteEvent(1, 2, "task_low", 100.0, 50.0),
+  };
+  data_provider_.ProcessTraceEvents(ParsedTraceEvents{.flame_events = events},
+                                    timeline_);
+
+  const std::vector<std::string> group_names =
+      GetGroupNames(timeline_.timeline_data());
+  const auto it_low = absl::c_find(group_names, "LowThread");
+  const auto it_high = absl::c_find(group_names, "High64Thread");
+  ASSERT_NE(it_low, group_names.end());
+  ASSERT_NE(it_high, group_names.end());
+  EXPECT_LT(it_low, it_high);
+}
+
 }  // namespace
 }  // namespace traceviewer

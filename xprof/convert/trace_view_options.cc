@@ -39,6 +39,7 @@ limitations under the License.
 #include "xprof/convert/trace_viewer/trace_options.h"
 #include "xprof/convert/trace_viewer/trace_viewer_visibility.h"
 #include "xprof/convert/xplane_to_trace_container.h"
+#include "plugin/xprof/protobuf/trace_filter_config.pb.h"
 
 namespace tensorflow {
 namespace profiler {
@@ -184,8 +185,7 @@ absl::StatusOr<uint64_t> ParseExactIntegralUint64(
     absl::string_view raw_value, absl::string_view option_name) {
   auto invalid = [&]() {
     return absl::InvalidArgumentError(absl::StrCat(
-        option_name,
-        " must be an exact non-negative integer within uint64_t"));
+        option_name, " must be an exact non-negative integer within uint64_t"));
   };
 
   const absl::string_view trimmed = absl::StripAsciiWhitespace(raw_value);
@@ -404,6 +404,13 @@ absl::Status LoadTraceEventsContainer(
     const TraceViewOption& trace_option,
     const TraceOptions& profiler_trace_options,
     TraceEventsContainer* trace_container) {
+  // TraceFilterMatcher::GetTraceEventArgFields reads TraceEvent::raw_data,
+  // which is stored only in the separate metadata LevelDB table. Load metadata
+  // whenever arg filters are configured so they don't silently see empty args.
+  const bool has_arg_filters =
+      profiler_trace_options.trace_filter_config.has_value() &&
+      !profiler_trace_options.trace_filter_config->trace_event_arg_filters()
+           .empty();
   if (!trace_option.event_name.empty()) {
     absl::StatusOr<EventLookupKey> lookup_key =
         BuildEventLookupKey(trace_option);
@@ -423,7 +430,8 @@ absl::Status LoadTraceEventsContainer(
       TF_RETURN_IF_ERROR(trace_container->SearchInLevelDbTable(
           file_paths, trace_option.search_prefix,
           std::move(trace_events_filter),
-          {.search_metadata = trace_option.search_metadata}));
+          {.search_metadata =
+               trace_option.search_metadata || has_arg_filters}));
     }
   } else {
     absl::StatusOr<TraceViewerVisibility::Window> window =
@@ -439,7 +447,8 @@ absl::Status LoadTraceEventsContainer(
         CreateTraceEventsFilterFromTraceOptions(profiler_trace_options);
     TF_RETURN_IF_ERROR(trace_container->LoadFromLevelDbTable(
         file_paths, std::move(trace_events_filter),
-        std::move(visibility_filter), kDisableStreamingThreshold));
+        std::move(visibility_filter), kDisableStreamingThreshold,
+        has_arg_filters));
   }
   return absl::OkStatus();
 }

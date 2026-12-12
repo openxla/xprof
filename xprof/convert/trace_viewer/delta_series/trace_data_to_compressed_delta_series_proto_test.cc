@@ -99,7 +99,6 @@ absl::StatusOr<xprof::TraceDataResponse> DecompressAndParseResponse(
   return response;
 }
 
-
 std::string MakeRawDataWithStrArgs(
     std::initializer_list<std::pair<absl::string_view, absl::string_view>>
         args) {
@@ -1883,8 +1882,8 @@ TEST(DeltaSeriesStringTableTest, NonCopyableAndMovable) {
 TEST(DeltaSeriesProtoConverterTest,
      GetTraceMetadataResolves64BitResourceMapKeys) {
   // Verifies that GetTraceMetadata() resolves resource map keys above 2^32
-  // without dropping them, while Thread.id currently remains a 32-bit uint32
-  // field in TraceDataResponse.
+  // without dropping them, and by default truncates them to 32 bits on the
+  // wire so N-1 readers keep working.
   Trace trace;
   Device device;
   device.set_name("/device:GPU:0");
@@ -1905,6 +1904,35 @@ TEST(DeltaSeriesProtoConverterTest,
   EXPECT_EQ(response.metadata().processes(0).threads(0).name(), "LowThread");
   EXPECT_EQ(response.metadata().processes(0).threads(1).id(),
             static_cast<uint32_t>(kHighResourceId));
+  EXPECT_EQ(response.metadata().processes(0).threads(1).name(),
+            "High64BitThread");
+}
+
+TEST(DeltaSeriesProtoConverterTest,
+     GetTraceMetadataEmits64BitResourceIdsWhenEnabled) {
+  // Verifies that GetTraceMetadata() resolves resource map keys above 2^32
+  // and writes them unchanged when 64-bit wire thread IDs are enabled.
+  Trace trace;
+  Device device;
+  device.set_name("/device:GPU:0");
+  constexpr uint64_t kHighResourceId = (1ULL << 33) + 7ULL;
+  (*device.mutable_resources())[1].set_name("LowThread");
+  (*device.mutable_resources())[kHighResourceId].set_name("High64BitThread");
+  (*trace.mutable_devices())[0] = device;
+
+  TestTraceEventsContainer container(trace);
+  DeltaSeriesProtoConversionOptions options;
+  options.emit_64bit_thread_ids = true;
+  ASSERT_OK_AND_ASSIGN(
+      const std::string compressed,
+      ConvertTraceDataToCompressedDeltaSeriesProto(options, container));
+  ASSERT_OK_AND_ASSIGN(const xprof::TraceDataResponse response,
+                       DecompressAndParseResponse(compressed));
+  ASSERT_EQ(response.metadata().processes_size(), 1);
+  ASSERT_EQ(response.metadata().processes(0).threads_size(), 2);
+  EXPECT_EQ(response.metadata().processes(0).threads(0).id(), 1u);
+  EXPECT_EQ(response.metadata().processes(0).threads(0).name(), "LowThread");
+  EXPECT_EQ(response.metadata().processes(0).threads(1).id(), kHighResourceId);
   EXPECT_EQ(response.metadata().processes(0).threads(1).name(),
             "High64BitThread");
 }
@@ -2594,15 +2622,14 @@ TEST(DeltaSeriesProtoConverterTest,
         EXPECT_TRUE(mono_hlo.try_emplace({tid, idx}, hlo_strings).second);
       }
     }
-    EXPECT_THAT(
-        mono_hlo,
-        UnorderedElementsAre(
-            Pair(Pair(uint64_t{1}, uint32_t{2}),
-                 Pair("ev2_hlo_op", "ev2_hlo_mod")),
-            Pair(Pair(uint64_t{1}, static_cast<uint32_t>(last_idx)),
-                 Pair("ev_last_hlo_op", "ev_last_hlo_mod")),
-            Pair(Pair(uint64_t{2}, static_cast<uint32_t>(t2_hlo_idx)),
-                 Pair("t2_hlo_op", "t2_hlo_mod"))));
+    EXPECT_THAT(mono_hlo,
+                UnorderedElementsAre(
+                    Pair(Pair(uint64_t{1}, uint32_t{2}),
+                         Pair("ev2_hlo_op", "ev2_hlo_mod")),
+                    Pair(Pair(uint64_t{1}, static_cast<uint32_t>(last_idx)),
+                         Pair("ev_last_hlo_op", "ev_last_hlo_mod")),
+                    Pair(Pair(uint64_t{2}, static_cast<uint32_t>(t2_hlo_idx)),
+                         Pair("t2_hlo_op", "t2_hlo_mod"))));
   };
 
   // Both >64-event and <=64-event XLA Ops tracks must behave identically.
@@ -2700,10 +2727,9 @@ TEST(DeltaSeriesProtoConverterTest,
   }
 
   // Exact boundary succeeds and round-trips identically.
-  ASSERT_OK_AND_ASSIGN(
-      const std::string exact_compressed,
-      internal::SerializeTraceDataResponseHeaderFirstWithLimit(
-          response, /*zstd_ctx=*/nullptr, total_wire_bytes));
+  ASSERT_OK_AND_ASSIGN(const std::string exact_compressed,
+                       internal::SerializeTraceDataResponseHeaderFirstWithLimit(
+                           response, /*zstd_ctx=*/nullptr, total_wire_bytes));
   ASSERT_OK_AND_ASSIGN(const xprof::TraceDataResponse roundtrip,
                        DecompressAndParseResponse(exact_compressed));
   EXPECT_THAT(roundtrip, EqualsProto(response));
@@ -3011,6 +3037,16 @@ TEST(DeltaSeriesProtoConverterTest,
   EXPECT_EQ(response.interned_strings(
                 response.complete_events(0).event_metadata(0).hlo_module_ref()),
             "default_mod");
+}
+
+TEST(DeltaSeriesStringTableTest, GuardsStringTableCapacity) {
+  DeltaSeriesStringTable bounded_table(/*max_entries=*/3);
+  EXPECT_EQ(bounded_table.InternString("a"), 1u);
+  EXPECT_EQ(bounded_table.InternString("b"), 2u);
+  EXPECT_EQ(bounded_table.InternString("a"), 1u);
+  EXPECT_EQ(bounded_table.InternString("overflow"), 0u);
+  EXPECT_EQ(bounded_table.InternedString(1), "a");
+  EXPECT_EQ(bounded_table.InternedString(2), "b");
 }
 
 }  // namespace

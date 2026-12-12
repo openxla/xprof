@@ -16,7 +16,9 @@ limitations under the License.
 #include "xprof/convert/xplane_to_utilization_viewer.h"
 
 #include <cstdint>
+#include <initializer_list>
 #include <limits>
+#include <optional>
 #include <string>
 
 #include <gmock/gmock.h>
@@ -675,6 +677,21 @@ TEST(ConvertXSpaceToKernelUtilizationTest, DeviceIdFallbackFromPlaneName) {
               Eq("test_kernel"));
 }
 
+TEST(ConvertXSpaceToKernelUtilizationTest, IgnoresNegativeDeviceIdInPlaneName) {
+  XSpace space;
+  XPlane* plane = space.add_planes();
+  plane->set_name("/device:TPU:-2");
+  XPlaneBuilder builder(plane);
+  builder.AddStatValue(*builder.GetOrCreateStatMetadata(
+                           GetStatTypeStr(StatType::kDeviceTypeString)),
+                       "TPU v7x");
+
+  ASSERT_OK_AND_ASSIGN(std::string json_str,
+                       ConvertXSpaceToKernelUtilization(space));
+  json result = json::parse(json_str);
+  EXPECT_TRUE(result["devices"].empty());
+}
+
 TEST(ConvertXSpaceToKernelUtilizationTest,
      MultiCoreHbmBandwidthAggregationTpuV7x) {
   XSpace space;
@@ -856,6 +873,160 @@ TEST(ConvertXSpaceToUtilizationViewerTest,
   ASSERT_THAT(result["devices"].size(), Eq(1));
   const auto& kernel = result["devices"][0]["kernels"][0];
   EXPECT_NEAR(kernel["duration_us"].get<double>(), 100.0, 1e-3);
+}
+
+struct CounterStat {
+  const char* name;
+  uint64_t id;
+  double value;
+};
+
+XSpace BuildTpuCounterSpace(const std::string& plane_name,
+                            const std::string& device_type,
+                            std::optional<int> device_id,
+                            std::initializer_list<CounterStat> stats,
+                            const std::string& line_name = "") {
+  XSpace space;
+  XPlane* plane = space.add_planes();
+  plane->set_name(plane_name);
+  XPlaneBuilder builder(plane);
+  if (device_id.has_value()) {
+    builder.AddStatValue(
+        *builder.GetOrCreateStatMetadata(GetStatTypeStr(StatType::kDeviceId)),
+        *device_id);
+  }
+  builder.AddStatValue(*builder.GetOrCreateStatMetadata(
+                           GetStatTypeStr(StatType::kDeviceTypeString)),
+                       device_type);
+  auto line = builder.GetOrCreateLine(0);
+  if (!line_name.empty()) line.SetName(line_name);
+  auto* id_meta = builder.GetOrCreateStatMetadata(
+      GetStatTypeStr(StatType::kPerformanceCounterId));
+  auto* val_meta =
+      builder.GetOrCreateStatMetadata(GetStatTypeStr(StatType::kCounterValue));
+  for (const CounterStat& stat : stats) {
+    auto ev = line.AddEvent(*builder.GetOrCreateEventMetadata(stat.name));
+    ev.AddStatValue(*id_meta, stat.id);
+    ev.AddStatValue(*val_meta, stat.value);
+  }
+  return space;
+}
+
+void ExpectNoIdleSparseCoreRows(const json& rows) {
+  for (const auto& row : rows) {
+    const std::string name = row["c"][4]["v"].get<std::string>();
+    EXPECT_GT(row["c"][6]["v"].get<double>(), 0.0)
+        << "Unexpected zero-peak row: " << name;
+    EXPECT_EQ(name.find("TEC "), std::string::npos);
+    EXPECT_EQ(name.find("SC Vector"), std::string::npos);
+    EXPECT_EQ(name.find("SCS"), std::string::npos);
+  }
+}
+
+TEST(ConvertXSpaceToUtilizationViewerTest, IciBandwidthTpuV6ePeakAndKernel) {
+  using Tpu6e = TpuCounterIdsTpu6e;
+  XSpace space = BuildTpuCounterSpace(
+      "/device:TPU:0", "TPU v6 Lite", /*device_id=*/0,
+      {{"CYCLES",
+        Tpu6e::VF_CHIP_TC_TCS_TC_MISC_TCS_STATS_TCS_STATS_COUNTERS_UNPRIVILEGED_COUNT_CYCLES,  // NOLINT
+        1750.0},
+       {"RD_0",
+        Tpu6e::VF_CHIP_OCI_ICR_PERF_COUNTERS_FIFO_STATS_COUNTERS_UNPRIVILEGED_BN_RD_REQ_0_INSERTION_COUNT,  // NOLINT
+        10.0}},
+      "counters_ici_v6e");
+
+  ASSERT_OK_AND_ASSIGN(std::string viewer_json_str,
+                       ConvertXSpaceToUtilizationViewer(space));
+  json viewer_table = json::parse(viewer_json_str);
+  ExpectNoIdleSparseCoreRows(viewer_table["rows"]);
+  int ici_read_count = 0;
+  for (const auto& row : viewer_table["rows"]) {
+    if (row["c"][4]["v"].get<std::string>() == "ICI (Read)") {
+      ++ici_read_count;
+      EXPECT_DOUBLE_EQ(row["c"][5]["v"].get<double>(), 1280.0);
+      EXPECT_NEAR(row["c"][6]["v"].get<double>(), 294000.0, 1e-3);
+    }
+  }
+  EXPECT_EQ(ici_read_count, 1);
+
+  ASSERT_OK_AND_ASSIGN(std::string kernel_json_str,
+                       ConvertXSpaceToKernelUtilization(space));
+  json kernel_result = json::parse(kernel_json_str);
+  ASSERT_THAT(kernel_result["devices"], testing::SizeIs(1));
+  ASSERT_THAT(kernel_result["devices"][0]["kernels"], testing::SizeIs(1));
+  // 1280 / 294000 * 100 = 0.43537... -> rounded to 0.44%.
+  EXPECT_NEAR(
+      kernel_result["devices"][0]["kernels"][0]["other_metrics"]["ICI (Read)"]
+          .get<double>(),
+      0.44, 1e-3);
+}
+
+TEST(ConvertXSpaceToUtilizationViewerTest,
+     IciBandwidthTpuV7xSingleRowAndNoIdleSparseCore) {
+  using Tpu7x = TpuCounterIdsTpu7x;
+  XSpace space = BuildTpuCounterSpace(
+      "/device:TPU:0", "TPU v7x", /*device_id=*/0,
+      {{"CYCLES",
+        Tpu7x::VF_CHIP_DIE0_PWRMGR_PWRMGR_TC_THROTTLE_CORE_DEBUG_STATS_UNPRIVILEGED_CYCLE_COUNT,  // NOLINT
+        1900.0},
+       {"RD_0",
+        Tpu7x::VF_CHIP_DIE1_OCI_ICR_0_PERF_COUNTERS_FIFO_STATS_COUNTERS_UNPRIVILEGED_BN_RD_REQ_0_INSERTION_COUNT,  // NOLINT
+        10.0},
+       {"WR_0",
+        Tpu7x::VF_CHIP_DIE1_OCI_ICR_0_PERF_COUNTERS_FIFO_STATS_COUNTERS_UNPRIVILEGED_BN_WR_REQ_0_INSERTION_COUNT,  // NOLINT
+        5.0}});
+
+  ASSERT_OK_AND_ASSIGN(std::string json_str,
+                       ConvertXSpaceToUtilizationViewer(space));
+  json table = json::parse(json_str);
+  ExpectNoIdleSparseCoreRows(table["rows"]);
+  int ici_read_count = 0;
+  int ici_write_count = 0;
+  for (const auto& row : table["rows"]) {
+    const std::string name = row["c"][4]["v"].get<std::string>();
+    if (name == "ICI (Read)" || name == "ICI (Write)") {
+      EXPECT_EQ(row["c"][3]["v"].get<int>(), 0);
+      EXPECT_NEAR(row["c"][6]["v"].get<double>(), 560400.0, 1e-3);
+      if (name == "ICI (Read)") {
+        ++ici_read_count;
+        EXPECT_DOUBLE_EQ(row["c"][5]["v"].get<double>(), 1280.0);
+      } else {
+        ++ici_write_count;
+        EXPECT_DOUBLE_EQ(row["c"][5]["v"].get<double>(), 640.0);
+      }
+    }
+  }
+  EXPECT_EQ(ici_read_count, 1);
+  EXPECT_EQ(ici_write_count, 1);
+}
+
+TEST(ConvertXSpaceToUtilizationViewerTest, DeviceIdFallbackFromPlaneName) {
+  // Omit StatType::kDeviceId to verify /device:TPU:<id> parsing fallback.
+  XSpace space = BuildTpuCounterSpace(
+      "/device:TPU:3", "TPU v7x", /*device_id=*/std::nullopt,
+      {{"CYCLES",
+        TpuCounterIdsTpu7x::VF_CHIP_DIE0_PWRMGR_PWRMGR_TC_THROTTLE_CORE_DEBUG_STATS_UNPRIVILEGED_CYCLE_COUNT,  // NOLINT
+        1000.0}});
+
+  ASSERT_OK_AND_ASSIGN(std::string json_str,
+                       ConvertXSpaceToUtilizationViewer(space));
+  json table = json::parse(json_str);
+  ASSERT_FALSE(table["rows"].empty());
+  EXPECT_EQ(table["rows"][0]["c"][1]["v"].get<int>(), 3);
+}
+
+TEST(ConvertXSpaceToUtilizationViewerTest, IgnoresNegativeDeviceIdInPlaneName) {
+  XSpace space = BuildTpuCounterSpace(
+      "/device:TPU:-2", "TPU v7x", /*device_id=*/std::nullopt,
+      {{"CYCLES",
+        TpuCounterIdsTpu7x::
+            VF_CHIP_DIE0_PWRMGR_PWRMGR_TC_THROTTLE_CORE_DEBUG_STATS_UNPRIVILEGED_CYCLE_COUNT,  // NOLINT
+        1000.0}});
+
+  ASSERT_OK_AND_ASSIGN(std::string json_str,
+                       ConvertXSpaceToUtilizationViewer(space));
+  json table = json::parse(json_str);
+  EXPECT_TRUE(table["rows"].empty());
 }
 
 }  // namespace

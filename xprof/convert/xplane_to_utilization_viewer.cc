@@ -100,6 +100,24 @@ double GetPeakHbmBandwidthBps(ViewerDeviceType device_type) {
   }
 }
 
+double GetPeakIciBandwidthBps(ViewerDeviceType device_type) {
+  // TPU v6e: 294 GB/s bidirectional chip ICI peak.
+  constexpr double kTpuV6eIciBwBps = 2.94e11;
+  // TPU v7x: 2 directions * 3 dimensions * 93.4 GB/s = 560.4 GB/s.
+  constexpr int kNumIciDirections = 2;
+  constexpr int kNumTpuV7xIciDimensions = 3;
+  constexpr double kTpuV7xIciUnidirBwBps = 93.4e9;
+  switch (device_type) {
+    case ViewerDeviceType::TPU_V6E:
+      return kTpuV6eIciBwBps;
+    case ViewerDeviceType::TPU_V7X:
+      return kNumIciDirections * kNumTpuV7xIciDimensions *
+             kTpuV7xIciUnidirBwBps;
+    default:
+      return 0.0;
+  }
+}
+
 int GetNumMxus(ViewerDeviceType device_type) { return 2; }
 
 int GetCyclesPerXlu(ViewerDeviceType device_type) {
@@ -137,14 +155,50 @@ int GetNumDies(ViewerDeviceType device_type) {
 
 int GetNumScCoresPerDie(ViewerDeviceType device_type) { return 2; }
 
-// Helper to determine if we should process this device.
-bool ShouldProcessDevice(absl::string_view device_type) {
-  static const auto* const kSupportedDevices =
-      new absl::flat_hash_set<std::string>{
-          "TPU v7x",
-          "TPU v6 Lite",
-      };
-  return kSupportedDevices->contains(device_type);
+int64_t ParseDeviceIdFromPlaneName(absl::string_view plane_name) {
+  int64_t device_id = -1;
+  if (absl::StartsWith(plane_name, kTpuPlanePrefix) &&
+      absl::SimpleAtoi(plane_name.substr(kTpuPlanePrefix.size()), &device_id) &&
+      device_id >= 0) {
+    return device_id;
+  }
+  return -1;
+}
+
+struct TpuPlaneDeviceInfo {
+  int64_t device_id = -1;
+  std::string device_type;
+  ViewerDeviceType device_type_enum = ViewerDeviceType::UNKNOWN_DEVICE;
+};
+
+std::optional<TpuPlaneDeviceInfo> GetSupportedTpuDeviceInfo(
+    const XPlane& plane, const tsl::profiler::XPlaneVisitor& visitor) {
+  TpuPlaneDeviceInfo info;
+  visitor.ForEachStat([&](const tsl::profiler::XStatVisitor& stat) {
+    if (stat.Type() == StatType::kDeviceId ||
+        stat.Name() == GetStatTypeStr(StatType::kDeviceId)) {
+      info.device_id = stat.IntOrUintValue();
+    } else if (stat.Type() == StatType::kDeviceTypeString ||
+               stat.Name() == GetStatTypeStr(StatType::kDeviceTypeString)) {
+      info.device_type = std::string(stat.StrOrRefValue());
+    }
+  });
+
+  if (info.device_id < 0) {
+    info.device_id = ParseDeviceIdFromPlaneName(plane.name());
+  }
+
+  if (info.device_id < 0 ||
+      !IsUtilizationViewerSupportedDeviceType(info.device_type)) {
+    return std::nullopt;
+  }
+
+  if (IsTpuV7x(info.device_type)) {
+    info.device_type_enum = ViewerDeviceType::TPU_V7X;
+  } else if (IsTpuV6e(info.device_type)) {
+    info.device_type_enum = ViewerDeviceType::TPU_V6E;
+  }
+  return info;
 }
 
 uint64_t GetCounterValue(std::variant<double, uint64_t> counter_value) {
@@ -177,6 +231,7 @@ void ComputeAllTpuGenericUtilizations(const TpuCounterUtil& tpu_counters,
   options.is_tpu6e = (device_type_enum == ViewerDeviceType::TPU_V6E);
   options.frequency_hz = GetTensorCoreFrequencyHz(device_type_enum);
   options.peak_hbm_bw_bps = GetPeakHbmBandwidthBps(device_type_enum);
+  options.peak_ici_bw_bps = GetPeakIciBandwidthBps(device_type_enum);
 
   // Iterate cores based on architecture.
   int num_tc_cores = GetTcCoreCount(device_type_enum);
@@ -189,11 +244,11 @@ void ComputeAllTpuGenericUtilizations(const TpuCounterUtil& tpu_counters,
     // 2. Process Bandwidth (HBM)
     xprof::ComputeTpuGenericBandwidthUtilization(tpu_counters, options, core,
                                                  utilization);
-
-    // 3. Process ICI Bandwidth (Per Device/Chip)
-    xprof::ComputeTpuGenericIciBandwidthUtilization(tpu_counters, options,
-                                                    utilization);
   }
+
+  // 3. Process ICI Bandwidth (once per chip/sample, on node 0)
+  xprof::ComputeTpuGenericIciBandwidthUtilization(tpu_counters, options,
+                                                  utilization);
 
   // 4. Process SC Cores (interleaved per die/core)
   if (device_type_enum == ViewerDeviceType::TPU_V7X) {
@@ -214,6 +269,15 @@ void ComputeAllTpuGenericUtilizations(const TpuCounterUtil& tpu_counters,
 }
 
 }  // namespace
+
+bool IsUtilizationViewerSupportedDeviceType(absl::string_view device_type) {
+  static const auto* const kSupportedDevices =
+      new absl::flat_hash_set<std::string>{
+          "TPU v7x",
+          "TPU v6 Lite",
+      };
+  return kSupportedDevices->contains(device_type);
+}
 
 absl::StatusOr<std::string> ConvertXSpaceToUtilizationViewer(
     const XSpace& space) {
@@ -240,31 +304,14 @@ absl::StatusOr<std::string> ConvertXSpaceToUtilizationViewer(
 
     auto visitor = CreateTfXPlaneVisitor(&plane);
 
-    std::string device_type;
-    int64_t host_id = 0;
-    int64_t device_id = -1;
-
-    visitor.ForEachStat([&](const tsl::profiler::XStatVisitor& stat) {
-      if (stat.Type() == StatType::kDeviceId ||
-          stat.Name() == GetStatTypeStr(StatType::kDeviceId)) {
-        device_id = stat.IntOrUintValue();
-      } else if (stat.Type() == StatType::kDeviceTypeString ||
-                 stat.Name() == GetStatTypeStr(StatType::kDeviceTypeString)) {
-        device_type = std::string(stat.StrOrRefValue());
-      }
-    });
-
-    if (device_id == -1 || !ShouldProcessDevice(device_type)) {
+    std::optional<TpuPlaneDeviceInfo> device_info =
+        GetSupportedTpuDeviceInfo(plane, visitor);
+    if (!device_info.has_value()) {
       continue;
     }
-
-    // Simplified device type logic checks
-    ViewerDeviceType device_type_enum = ViewerDeviceType::UNKNOWN_DEVICE;
-    if (IsTpuV7x(device_type)) {
-      device_type_enum = ViewerDeviceType::TPU_V7X;
-    } else if (IsTpuV6e(device_type)) {
-      device_type_enum = ViewerDeviceType::TPU_V6E;
-    }
+    int64_t host_id = 0;
+    int64_t device_id = device_info->device_id;
+    ViewerDeviceType device_type_enum = device_info->device_type_enum;
 
     visitor.ForEachLine([&](const tsl::profiler::XLineVisitor& line) {
       int64_t sample_id = line.Id();
@@ -560,40 +607,14 @@ std::optional<json> ProcessDevicePlane(
   if (!absl::StartsWith(plane.name(), kTpuPlanePrefix)) return std::nullopt;
   auto visitor = CreateTfXPlaneVisitor(&plane);
 
-  std::string device_type;
+  std::optional<TpuPlaneDeviceInfo> device_info =
+      GetSupportedTpuDeviceInfo(plane, visitor);
+  if (!device_info.has_value()) return std::nullopt;
   int64_t host_id = 0;
-  int64_t device_id = -1;
-
-  visitor.ForEachStat([&](const tsl::profiler::XStatVisitor& stat) {
-    if (stat.Type() == StatType::kDeviceId ||
-        stat.Name() == GetStatTypeStr(StatType::kDeviceId)) {
-      device_id = stat.IntOrUintValue();
-    } else if (stat.Type() == StatType::kDeviceTypeString ||
-               stat.Name() == GetStatTypeStr(StatType::kDeviceTypeString)) {
-      device_type = std::string(stat.StrOrRefValue());
-    }
-  });
-
-  // Fallback: parse device ID from plane name /device:TPU:<id>
-  if (device_id == -1) {
-    absl::string_view plane_name = plane.name();
-    static constexpr absl::string_view kPrefix = "/device:TPU:";
-    if (absl::StartsWith(plane_name, kPrefix)) {
-      if (!absl::SimpleAtoi(plane_name.substr(kPrefix.size()), &device_id)) {
-        device_id = -1;
-      }
-    }
-  }
-
-  if (device_id == -1 || !ShouldProcessDevice(device_type)) return std::nullopt;
+  int64_t device_id = device_info->device_id;
   if (device_filter >= 0 && device_id != device_filter) return std::nullopt;
-
-  ViewerDeviceType device_type_enum = ViewerDeviceType::UNKNOWN_DEVICE;
-  if (IsTpuV7x(device_type)) {
-    device_type_enum = ViewerDeviceType::TPU_V7X;
-  } else if (IsTpuV6e(device_type)) {
-    device_type_enum = ViewerDeviceType::TPU_V6E;
-  }
+  const std::string& device_type = device_info->device_type;
+  ViewerDeviceType device_type_enum = device_info->device_type_enum;
 
   TimelineKernelInfo timeline_info = ExtractTimelineKernelInfo(visitor);
   std::string fallback_kernel_name = timeline_info.fallback_name;

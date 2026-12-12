@@ -3,6 +3,7 @@
 #include <emscripten/bind.h>
 #include <emscripten/em_asm.h>
 #include <emscripten/emscripten.h>
+#include <emscripten/val.h>
 
 #include <string>
 
@@ -229,6 +230,50 @@ TEST_F(ApplicationTest, NavigationPreferenceSettersSafeWhenUninitialized) {
   app.SetSmoothNavigationEnabled(false);
   app.SetNavigationAccelerationEnabled(false);
   app.SetMouseWheelZoomSpeed(0.01f);
+}
+
+TEST_F(ApplicationTest, ResizeSafeAfterShutdown) {
+  Application& app = Application::Instance();
+  app.Shutdown();
+
+  EXPECT_FALSE(app.IsInitialized());
+  EXPECT_EQ(ImGui::GetCurrentContext(), nullptr);
+
+  // Calling Resize after Shutdown must be a safe no-op without dereferencing
+  // null platform_/timeline_ or ImGui context.
+  app.Resize(/*dpr=*/2.0f, /*width=*/800, /*height=*/600);
+
+  // Also safe when an ImGui context exists but platform_/timeline_ are null.
+  ImGui::CreateContext();
+  app.Resize(/*dpr=*/2.0f, /*width=*/800, /*height=*/600);
+}
+
+TEST_F(ApplicationTest, FlowAndBoundSettersSafeAfterShutdown) {
+  Application& app = Application::Instance();
+  app.Shutdown();
+
+  EXPECT_FALSE(app.IsInitialized());
+
+  app.SetVisibleFlowCategory(1);
+  emscripten::val categories = emscripten::val::array();
+  categories.call<void>("push", 1);
+  app.SetVisibleFlowCategories(categories);
+  app.SetVisibleRange(0.0, 100.0);
+
+  // Also exercise the top-level Embind wrappers after Shutdown.
+  emscripten::val set_visible_range =
+      emscripten::val::module_property("setVisibleRange");
+  ASSERT_FALSE(set_visible_range.isUndefined());
+  set_visible_range(0.0, 100.0);
+
+  emscripten::val set_dependencies =
+      emscripten::val::module_property("SetSelectedEventDependencies");
+  ASSERT_FALSE(set_dependencies.isUndefined());
+  emscripten::val operands = emscripten::val::array();
+  operands.call<void>("push", std::string("op_a"));
+  emscripten::val consumers = emscripten::val::array();
+  consumers.call<void>("push", std::string("op_b"));
+  set_dependencies(operands, consumers);
 }
 }  // namespace
 }  // namespace traceviewer

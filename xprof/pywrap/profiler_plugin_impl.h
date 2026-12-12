@@ -51,11 +51,60 @@ absl::Status StopContinuousProfiling(const char* service_addr);
 
 absl::Status GetSnapshot(const char* service_addr, const char* logdir);
 
+// Result of converting XSpace inputs to tool data, carrying a canonical status
+// code so callers can distinguish client errors from internal failures.
+//
+// Callers must check `ok()` before treating `data` as a tool payload:
+//   - When `ok()` is true (`status_code == kOk`), `data` holds the serialized
+//     tool output.
+//   - When `ok()` is false (`status_code != kOk`), `data` is not a valid tool
+//     payload: it holds the converter's error message when tool conversion
+//     fails, or is empty when session snapshot creation or XSpace parsing
+//     fails.
+struct ToolDataResult {
+  std::string data;
+  absl::StatusCode status_code = absl::StatusCode::kOk;
+
+  bool ok() const { return status_code == absl::StatusCode::kOk; }
+};
+
 absl::StatusOr<std::pair<std::string, bool>> XSpaceToToolsData(
     std::vector<std::string> xspace_paths, const std::string& tool_name,
     const tensorflow::profiler::ToolOptions& tool_options);
 
+// Converts XSpace files at `xspace_paths` into tool data for `tool_name`.
+//
+// Errors are reported through two distinct channels (callers must check both
+// the outer `StatusOr::ok()` and `result->ok()`):
+//   - Non-OK outer `absl::StatusOr`: infrastructure/setup failure such as
+//     `ClearCacheFiles()` failing (translated to a C API error string and a
+//     Python `ToolDataError`).
+//   - OK outer `StatusOr` with non-OK `ToolDataResult::status_code`: session
+//     snapshot creation failed (`data` is empty) or tool conversion failed
+//     (`data` holds the converter's error message). In the C/Python wrappers
+//     this maps to `success=false` while still returning `data` and
+//     `status_code`.
+absl::StatusOr<ToolDataResult> XSpaceToToolsDataWithStatus(
+    std::vector<std::string> xspace_paths, const std::string& tool_name,
+    const tensorflow::profiler::ToolOptions& tool_options);
+
 absl::StatusOr<std::pair<std::string, bool>> XSpaceToToolsDataFromByteString(
+    std::vector<std::string> xspace_strings,
+    std::vector<std::string> xspace_paths, const std::string& tool_name,
+    const tensorflow::profiler::ToolOptions& tool_options);
+
+// Converts serialized XSpace byte strings into tool data for `tool_name`.
+//
+// Uses the same two error channels as `XSpaceToToolsDataWithStatus` (callers
+// must check both outer `StatusOr::ok()` and `result->ok()`):
+//   - Non-OK outer `absl::StatusOr`: infrastructure/setup failure such as
+//     `ClearCacheFiles()` failing (translated to a C API error string and a
+//     Python `ToolDataError`).
+//   - OK outer `StatusOr` with non-OK `ToolDataResult::status_code`: XSpace
+//     parsing or session snapshot creation failed (`data` is empty, with
+//     `kInvalidArgument` on parse failure), or tool conversion failed (`data`
+//     holds the converter's error message).
+absl::StatusOr<ToolDataResult> XSpaceToToolsDataFromByteStringWithStatus(
     std::vector<std::string> xspace_strings,
     std::vector<std::string> xspace_paths, const std::string& tool_name,
     const tensorflow::profiler::ToolOptions& tool_options);

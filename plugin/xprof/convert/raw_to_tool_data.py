@@ -28,7 +28,8 @@ import glob
 import logging
 import os
 import tempfile
-from typing import Any
+import types
+from typing import Any, ClassVar, NoReturn
 
 from xprof.convert import csv_writer
 from xprof.convert import trace_events_json
@@ -41,6 +42,219 @@ from xprof.convert import _pywrap_profiler_plugin
 logger = logging.getLogger('tensorboard')
 
 _ALL_HOSTS = 'ALL_HOSTS'
+
+# Maps legacy or alternate client tool tags (keys) to canonical XProf tool names
+# in `profile_plugin.XPLANE_TOOLS` (values), so `xspace_to_tool_data` dispatch
+# branches and `XPLANE_TOOLS_*` host sets only need canonical names.
+TOOL_ALIASES = types.MappingProxyType({
+    'hlo_op_stats': 'hlo_stats',
+    'hlo_op_profile': 'op_profile',
+    'input_pipeline': 'input_pipeline_analyzer',
+    'tensorflow_stats': 'framework_op_stats',
+})
+
+_ERROR_RAISING_TOOLS = frozenset({
+    'trace_viewer',
+    'trace_viewer@',
+    'graph_viewer',
+    'megascale_stats',
+})
+_SIMPLE_XPLANE_TOOLS = frozenset({
+    'overview_page',
+    'input_pipeline_analyzer',
+    'framework_op_stats',
+    'kernel_stats',
+    'pod_viewer',
+    'hlo_stats',
+    'utilization_viewer',
+})
+_DOWNLOAD_HLO_TYPES = frozenset(
+    {'pb', 'pbtxt', 'json', 'short_txt', 'long_txt'}
+)
+_GRAPH_HTML_TYPE = 'graph'
+
+
+class HttpStatusError(Exception):
+  """Base exception for request and converter errors mapped to HTTP statuses.
+
+  Attributes:
+    http_status: HTTP status code returned by route handlers for this error.
+  """
+
+  http_status: ClassVar[int]
+
+
+class BadRequestError(HttpStatusError, ValueError):
+  """Client request contains invalid or missing parameters.
+
+  Attributes:
+    http_status: HTTP status code mapped by route handlers (400).
+  """
+
+  http_status: ClassVar[int] = 400
+
+
+class NotFoundError(HttpStatusError, ValueError):
+  """Requested profiling entity or artifact was not found.
+
+  Attributes:
+    http_status: HTTP status code mapped by route handlers (404).
+  """
+
+  http_status: ClassVar[int] = 404
+
+
+def _decode_error_message(raw_data: Any) -> str:
+  """Decodes raw converter error output to a UTF-8 string safely."""
+  if isinstance(raw_data, bytes):
+    return raw_data.decode('utf-8', errors='replace')
+  return '' if raw_data is None else str(raw_data)
+
+
+def _raise_tool_error(raw_data: Any, status_code: int) -> NoReturn:
+  """Raises a typed exception matching a converter failure status code."""
+  message = _decode_error_message(raw_data)
+  if status_code == _pywrap_profiler_plugin.StatusCode.INVALID_ARGUMENT:
+    raise BadRequestError(message)
+  if status_code == _pywrap_profiler_plugin.StatusCode.NOT_FOUND:
+    raise NotFoundError(message)
+  raise ValueError(message)
+
+
+def _build_tool_options(
+    tool: str, params: Mapping[str, Any], xspace_paths: Any
+) -> dict[str, Any] | None:
+  """Builds converter options for a canonical XPlane tool, or None if unknown."""
+  options: dict[str, Any] = {
+      'use_saved_result': params.get('use_saved_result', True)
+  }
+  if tool in _SIMPLE_XPLANE_TOOLS:
+    return options
+  if tool == 'memory_profile':
+    # Memory profile handles one host at a time.
+    assert len(xspace_paths) == 1
+    return options
+  if tool == 'trace_viewer':
+    options = dict(params.get('trace_viewer_options', {}))
+    options['use_saved_result'] = params.get('use_saved_result', True)
+    return options
+  if tool == 'trace_viewer@':
+    options = dict(params.get('trace_viewer_options', {}))
+    options['use_saved_result'] = params.get('use_saved_result', True)
+    options['hosts'] = params.get('hosts', [])
+    return options
+  if tool == 'op_profile':
+    options['group_by'] = params.get('group_by', 'program')
+    if params.get('program_serving_metadata') is not None:
+      options['program_serving_metadata'] = params['program_serving_metadata']
+    return options
+  if tool == 'roofline_model':
+    if params.get('apply_time_scale_multiplier') is not None:
+      options['apply_time_scale_multiplier'] = parse_bool_option(
+          params['apply_time_scale_multiplier']
+      )
+    return options
+  if tool == 'graph_viewer':
+    options = dict(params.get('graph_viewer_options', {}))
+    options['use_saved_result'] = params.get('use_saved_result', True)
+    return options
+  if tool == 'memory_viewer':
+    options.update({
+        'module_name': params.get('module_name'),
+        'program_id': params.get('program_id'),
+        'view_memory_allocation_timeline': params.get(
+            'view_memory_allocation_timeline', False
+        ),
+        'memory_space': params.get('memory_space', ''),
+    })
+    return options
+  if tool == 'megascale_stats':
+    options.update({
+        'host_name': params.get('host'),
+        'perfetto': params.get('perfetto', False),
+    })
+    if 'group_tiny_events' in params:
+      options['group_tiny_events'] = params['group_tiny_events']
+    return options
+  if tool == 'inference_profile':
+    for key in ('session_id', 'request_column', 'batch_column'):
+      if params.get(key):
+        options[key] = params[key]
+    return options
+  if tool == 'perf_counters':
+    if 'show_zeros' in params:
+      options['show_zeros'] = params['show_zeros']
+    return options
+  if tool == 'kernel_utilization':
+    options.update(params)
+    return options
+  if tool == 'smart_suggestion':
+    options['refresh_suggestion'] = params.get('refresh_suggestion', False)
+    return options
+  if tool == 'kernel_viewer':
+    host = params.get('host')
+    options.update({
+        'request_type': params.get('request_type', ''),
+        'kernel_name': params.get('kernel_name', ''),
+        'hlo_module': params.get('hlo_module', ''),
+        'host_name': '' if host in (None, _ALL_HOSTS) else host,
+    })
+    return options
+  return None
+
+
+def _format_tool_response(
+    tool: str, raw_data: Any, options: Mapping[str, Any]
+) -> tuple[Any, str]:
+  """Formats converter output and determines its HTTP content type."""
+  if tool == 'trace_viewer':
+    if options.get('format') == 'pb':
+      return raw_data, 'application/octet-stream'
+    return process_raw_trace(raw_data), 'application/json'
+  if tool == 'trace_viewer@':
+    content_type = (
+        'application/octet-stream'
+        if options.get('format') == 'pb'
+        else 'application/json'
+    )
+    return raw_data, content_type
+  if tool == 'graph_viewer':
+    content_type = 'text/plain'
+    data_type = options.get('type', '')
+    if data_type in _DOWNLOAD_HLO_TYPES:
+      content_type = 'application/octet-stream'
+    if data_type == _GRAPH_HTML_TYPE and options.get('format') == 'html':
+      content_type = 'text/html'
+    return raw_data, content_type
+  if tool == 'memory_viewer':
+    content_type = (
+        'text/html'
+        if options.get('view_memory_allocation_timeline')
+        else 'application/json'
+    )
+    return raw_data, content_type
+  if tool == 'megascale_stats':
+    content_type = (
+        'application/octet-stream'
+        if options.get('perfetto')
+        else 'application/json'
+    )
+    return raw_data, content_type
+  return raw_data, 'application/json'
+
+
+def canonical_tool_name(tool: str) -> str:
+  """Resolves a legacy or alternate tool name to its canonical XProf name."""
+  return TOOL_ALIASES.get(tool, tool)
+
+
+def parse_bool_option(value: Any) -> bool:
+  """Parses a boolean tool option from a bool, string, or scalar."""
+  if isinstance(value, bool):
+    return value
+  if isinstance(value, str):
+    return value.lower() in ('true', '1')
+  return bool(value)
 
 
 def process_raw_trace(raw_trace: bytes) -> str:
@@ -72,8 +286,8 @@ def xspace_to_tools_data_from_byte_string(
       xspace_arg: Sequence[bytes],
       tool_arg: str,
       options: Mapping[str, Any],
-  ) -> tuple[Any, bool]:
-    return _pywrap_profiler_plugin.xspace_to_tools_data_from_byte_string(
+  ) -> tuple[Any, bool, int]:
+    return _pywrap_profiler_plugin.xspace_to_tools_data_from_byte_string_with_status(
         xspace_arg, filenames, tool_arg, options
     )
 
@@ -192,7 +406,7 @@ def xspace_to_tool_data(
     xspace_paths: Sequence[Any] | Any,
     tool: str,
     params: Mapping[str, Any],
-    xspace_wrapper_func: Callable[..., tuple[Any, bool]] | None = None,
+    xspace_wrapper_func: Callable[..., tuple[Any, bool, int]] | None = None,
 ) -> tuple[Any, str]:
   """Converts XSpace to tool data string.
 
@@ -200,184 +414,56 @@ def xspace_to_tool_data(
     xspace_paths: A list of XSpace paths, or ProfileData/ProfileSession objects.
     tool: A string of tool name.
     params: user input parameters.
-    xspace_wrapper_func: A callable that takes a list of strings and a tool and
-      returns the raw data. If failed, raw data contains the error message.
+    xspace_wrapper_func: A callable that takes `(xspace_paths, tool, options)`
+      and returns `(data, ok, status_code)`. When `ok` is False, `data` contains
+      the converter error message and `status_code` is a canonical `StatusCode`.
 
   Returns:
     Returns a string of tool data and the content type for the response.
-  """
-  if xspace_wrapper_func is None and _is_profile_data_or_session(xspace_paths):
-    return profile_data_to_tool_data(xspace_paths, tool, params)
 
-  if xspace_wrapper_func is None:
-    xspace_wrapper_func = _pywrap_profiler_plugin.xspace_to_tools_data
+  Raises:
+    BadRequestError: If a tool in `_ERROR_RAISING_TOOLS` fails with
+      `StatusCode.INVALID_ARGUMENT`.
+    NotFoundError: If a tool in `_ERROR_RAISING_TOOLS` fails with
+      `StatusCode.NOT_FOUND`.
+    ValueError: If a tool in `_ERROR_RAISING_TOOLS` fails with any other status
+      code.
+  """
   if tool.endswith('^'):
     old_tool = tool
     tool = tool[:-1]  # Remove the trailing '^'
     logger.warning(
         'Received old tool format: %s; mapped to new format: %s', old_tool, tool
     )
-  data = None
-  content_type = 'application/json'
-  options = {}
-  options['use_saved_result'] = params.get('use_saved_result', True)
-  if tool == 'trace_viewer':
-    options = dict(params.get('trace_viewer_options', {}))
-    options['use_saved_result'] = params.get('use_saved_result', True)
-    raw_data, success = xspace_wrapper_func(xspace_paths, tool, options)
-    if success:
-      if options.get('format') == 'pb':
-        data = raw_data
-        content_type = 'application/octet-stream'
-      else:
-        data = process_raw_trace(raw_data)
-  elif tool == 'trace_viewer@':
-    options = dict(params.get('trace_viewer_options', {}))
-    options['use_saved_result'] = params.get('use_saved_result', True)
-    options['hosts'] = params.get('hosts', [])
-    raw_data, success = xspace_wrapper_func(xspace_paths, tool, options)
-    if success:
-      data = raw_data
-      if options.get('format') == 'pb':
-        content_type = 'application/octet-stream'
-  elif tool == 'overview_page':
-    json_data, success = xspace_wrapper_func(xspace_paths, tool, options)
-    if success:
-      data = json_data
-  elif tool == 'input_pipeline_analyzer':
-    json_data, success = xspace_wrapper_func(xspace_paths, tool, options)
-    if success:
-      data = json_data
-  elif tool == 'framework_op_stats':
-    json_data, success = xspace_wrapper_func(xspace_paths, tool, options)
-    if success:
-      data = json_data
-    # Try legacy tool name: Handle backward compatibility with lower TF version
-  elif tool == 'kernel_stats':
-    json_data, success = xspace_wrapper_func(xspace_paths, tool, options)
-    if success:
-      data = json_data
-  elif tool == 'memory_profile':
-    # Memory profile handles one host at a time.
-    assert len(xspace_paths) == 1
-    raw_data, success = xspace_wrapper_func(xspace_paths, tool, options)
-    if success:
-      data = raw_data
-  elif tool == 'pod_viewer':
-    raw_data, success = xspace_wrapper_func(xspace_paths, tool, options)
-    if success:
-      data = raw_data
-  elif tool == 'op_profile':
-    options['group_by'] = params.get('group_by', 'program')
-    if params.get('program_serving_metadata') is not None:
-      options['program_serving_metadata'] = params['program_serving_metadata']
-    raw_data, success = xspace_wrapper_func(xspace_paths, tool, options)
-    if success:
-      data = raw_data
-  elif tool == 'hlo_op_profile':
-    options['group_by'] = params.get('group_by', 'program')
-    raw_data, success = xspace_wrapper_func(xspace_paths, tool, options)
-    if success:
-      data = raw_data
-  elif tool in ('hlo_stats', 'hlo_op_stats'):
-    json_data, success = xspace_wrapper_func(xspace_paths, 'hlo_stats', options)
-    if success:
-      data = json_data
-  elif tool == 'roofline_model':
-    json_data, success = xspace_wrapper_func(xspace_paths, tool, options)
-    if success:
-      data = json_data
-  elif tool == 'graph_viewer':
-    download_hlo_types = ['pb', 'pbtxt', 'json', 'short_txt', 'long_txt']
-    graph_html_type = 'graph'
-    options = dict(params.get('graph_viewer_options', {}))
-    options['use_saved_result'] = params.get('use_saved_result', True)
-    raw_data, success = xspace_wrapper_func(xspace_paths, tool, options)
-    if success:
-      data = raw_data
-      content_type = 'text/plain'
-      data_type = options.get('type', '')
-      if data_type in download_hlo_types:
-        content_type = 'application/octet-stream'
-      if data_type == graph_html_type:
-        content_type = 'text/html'
-    else:
-      # TODO(tf-profiler) Handle errors for other tools as well,
-      # to pass along the error message to client
-      if isinstance(raw_data, bytes):
-        raw_data = raw_data.decode('utf-8')
-      raise ValueError(raw_data)
-  elif tool == 'memory_viewer':
-    view_memory_allocation_timeline = params.get(
-        'view_memory_allocation_timeline', False
+  tool = canonical_tool_name(tool)
+
+  if xspace_wrapper_func is None and _is_profile_data_or_session(xspace_paths):
+    return profile_data_to_tool_data(xspace_paths, tool, params)
+
+  if xspace_wrapper_func is None:
+    xspace_wrapper_func = (
+        _pywrap_profiler_plugin.xspace_to_tools_data_with_status
     )
-    options = {
-        'module_name': params.get('module_name'),
-        'program_id': params.get('program_id'),
-        'view_memory_allocation_timeline': view_memory_allocation_timeline,
-        'memory_space': params.get('memory_space', ''),
-    }
-    raw_data, success = xspace_wrapper_func(xspace_paths, tool, options)
-    if success:
-      data = raw_data
-      if view_memory_allocation_timeline:
-        content_type = 'text/html'
-  elif tool == 'megascale_stats':
-    options = {
-        'host_name': params.get('host'),
-        'perfetto': params.get('perfetto', False),
-    }
-    if 'group_tiny_events' in params:
-      options['group_tiny_events'] = params['group_tiny_events']
-    raw_data, success = xspace_wrapper_func(xspace_paths, tool, options)
-    if success:
-      data = raw_data
-      if options['perfetto']:
-        content_type = 'application/octet-stream'
-    else:
-      if isinstance(raw_data, bytes):
-        raw_data = raw_data.decode('utf-8', errors='replace')
-      raise ValueError(raw_data)
-  elif tool == 'inference_profile':
-    json_data, success = xspace_wrapper_func(xspace_paths, tool, options)
-    if success:
-      data = json_data
-  elif tool == 'perf_counters':
-    if 'show_zeros' in params:
-      options['show_zeros'] = params['show_zeros']
-    json_data, success = xspace_wrapper_func(xspace_paths, tool, options)
-    if success:
-      data = json_data
-  elif tool == 'kernel_utilization':
-    options.update(params)
-    json_data, success = xspace_wrapper_func(xspace_paths, tool, options)
-    if success:
-      data = json_data
-  elif tool == 'utilization_viewer':
-    json_data, success = xspace_wrapper_func(xspace_paths, tool, options)
-    if success:
-      data = json_data
-  elif tool == 'smart_suggestion':
-    options['refresh_suggestion'] = params.get('refresh_suggestion', False)
-    json_data, success = xspace_wrapper_func(xspace_paths, tool, options)
-    if success:
-      data = json_data
-  elif tool == 'kernel_viewer':
-    host = params.get('host')
-    options.update({
-        'request_type': params.get('request_type', ''),
-        'kernel_name': params.get('kernel_name', ''),
-        'hlo_module': params.get('hlo_module', ''),
-        'host_name': '' if host in (None, _ALL_HOSTS) else host,
-    })
-    json_data, success = xspace_wrapper_func(xspace_paths, tool, options)
-    if success:
-      data = json_data
-  else:
+
+  options = _build_tool_options(tool, params, xspace_paths)
+  if options is None:
     logger.warning('%s is not a known xplane tool', tool)
-  return data, content_type
+    return None, 'application/json'
+
+  raw_data, success, status_code = xspace_wrapper_func(
+      xspace_paths, tool, options
+  )
+  if not success:
+    if tool in _ERROR_RAISING_TOOLS:
+      _raise_tool_error(raw_data, status_code)
+    return None, 'application/json'
+
+  return _format_tool_response(tool, raw_data, options)
 
 
-def json_to_csv_string(json_data: Any) -> str:
+def json_to_csv_string(json_data: Any, table_index: int = 0) -> str:
   """Converts internal profile JSON format to a CSV string."""
-  return csv_writer.json_to_csv_string(json_data)
+  try:
+    return csv_writer.json_to_csv_string(json_data, table_index=table_index)
+  except csv_writer.InvalidCsvDataError as e:
+    raise BadRequestError(str(e)) from e

@@ -15,7 +15,9 @@
     StopContinuousProfiling;
     GetSnapshot;
     XSpaceToToolsData;
+    XSpaceToToolsDataWithStatus;
     XSpaceToToolsDataFromByteString;
+    XSpaceToToolsDataFromByteStringWithStatus;
     StartGrpcServer;
     InitializeStubs;
     BuiltWithEmbedded;

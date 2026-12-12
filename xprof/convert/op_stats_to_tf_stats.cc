@@ -178,7 +178,7 @@ std::unique_ptr<DataTable> TfStatsToDataTable(const TfStatsTable& table,
        "Cumulative total-self time on Host (%)"},
       {"measured_flop_rate", "number", "Normalized FLOP Rate (GFLOP/s)"},
       {"model_flop_rate", "number", "Model FLOP Rate (GFLOP/s)"},
-      {"measured_memory_bw", "number", "Measured Memory BW (GBytes/Sec)"},
+      {"measured_memory_bw", "number", "Measured Memory BW (GiB/s)"},
       {"operational_intensity", "number", "Operational Intensity (FLOPs/Byte)"},
   };
   auto data_table = std::make_unique<DataTable>();

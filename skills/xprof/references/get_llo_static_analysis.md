@@ -81,7 +81,9 @@ A node with no subregion has `start_bundleno` and `limit_bundleno` of -1.
 
 In `bundle_util`, `util_pct` counts only units that have slots in the bundle
 (a nonzero `<unit>_avail`). A unit with no slots adds neither its used nor its
-available count, so `util_pct` never exceeds 100.
+available count, so a unit with no slots cannot push `util_pct` above 100. The
+value is not clamped: a unit that reports more used than available slots can
+still give a `util_pct` above 100. Report such a value as it is.
 
 ## Status values
 

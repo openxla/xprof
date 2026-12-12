@@ -46,6 +46,19 @@ namespace profiler {
 
 constexpr char kAllHostsIdentifier[] = "ALL_HOSTS";
 constexpr char kNoHostIdentifier[] = "NO_HOST";
+// Serves both as the frontend's "unspecified host" sentinel and as the
+// synthetic host name for hostless XPlane files (mirroring Python
+// DEFAULT_HOST). In mixed named+hostless runs, kernel_viewer treats "default"
+// as unspecified and prefers a named host, so it cannot select the hostless
+// XPlane file directly.
+inline constexpr absl::string_view kDefaultHostIdentifier = "default";
+
+// Returns true if `basename` is one of the recognized hostless XPlane
+// filenames (bare or dot-prefixed `.pb` / `.riegeli`).
+inline bool IsHostlessXSpaceBasename(absl::string_view basename) {
+  return basename == "xplane.pb" || basename == ".xplane.pb" ||
+         basename == "xplane.riegeli" || basename == ".xplane.riegeli";
+}
 
 // File system directory snapshot of a profile session.
 class SessionSnapshot : public xprof::XprofSessionSnapshot {
@@ -74,10 +87,21 @@ class SessionSnapshot : public xprof::XprofSessionSnapshot {
   // Gets host name.
   std::string GetHostname(size_t index) const override;
 
+  // Gets the original XSpace file path at `index`.
+  absl::string_view GetXSpacePath(size_t index) const
+      ABSL_ATTRIBUTE_LIFETIME_BOUND {
+    return xspace_paths_.at(index);
+  }
+
   // Returns whether `name` is a host in the profile session.
   bool HasHost(absl::string_view name) const {
     return hostname_map_.contains(name);
   }
+
+  // Resolves synthetic `kDefaultHostIdentifier` ("default") to the hostname key
+  // of a hostless XSpace file in this session when no explicit "default" host
+  // exists. Returns `hostname` unchanged otherwise.
+  std::string ResolveHostName(absl::string_view hostname) const;
 
   static std::string GetHostnameByPath(absl::string_view xspace_path);
 

@@ -130,8 +130,8 @@ class ProfilerSessionTest(parameterized.TestCase):
       mock_lib.StartContinuousProfiling.return_value = None
       mock_lib.StopContinuousProfiling.return_value = None
       mock_lib.GetSnapshot.return_value = None
-      mock_lib.XSpaceToToolsData.return_value = None
-      mock_lib.XSpaceToToolsDataFromByteString.return_value = None
+      mock_lib.XSpaceToToolsDataWithStatus.return_value = None
+      mock_lib.XSpaceToToolsDataFromByteStringWithStatus.return_value = None
 
       profiler_wrapper_plugin.trace(
           "localhost:8466", "/tmp/logdir", "", False, 100, 1
@@ -165,11 +165,14 @@ class ProfilerSessionTest(parameterized.TestCase):
       self.assertEqual(mock_lib.GetSnapshot.call_args.args, (b"", b""))
 
       profiler_wrapper_plugin.xspace_to_tools_data([], "")
-      self.assertEqual(mock_lib.XSpaceToToolsData.call_args.args[2], b"")
+      self.assertEqual(
+          mock_lib.XSpaceToToolsDataWithStatus.call_args.args[2], b""
+      )
 
       profiler_wrapper_plugin.xspace_to_tools_data_from_byte_string([], [], "")
       self.assertEqual(
-          mock_lib.XSpaceToToolsDataFromByteString.call_args.args[4], b""
+          mock_lib.XSpaceToToolsDataFromByteStringWithStatus.call_args.args[4],
+          b"",
       )
 
       profiler_wrapper_plugin.initialize_stubs("")
@@ -442,6 +445,59 @@ class ProfilerSessionTest(parameterized.TestCase):
     self.assertTrue(success)
     self.assertNotEmpty(data)
 
+  @parameterized.named_parameters(
+      ("xplane_pb", "xplane.pb"),
+      ("dot_xplane_pb", ".xplane.pb"),
+  )
+  def test_megascale_stats_default_host_sentinel_on_hostless_xplane(
+      self, filename
+  ):
+    session_dir = self.create_tempdir().full_path
+    xspace = xplane_pb2.XSpace()
+    plane = xspace.planes.add(name="/host:CPU")
+    plane.event_metadata[1].name = "MegaScale:test"
+    path = os.path.join(session_dir, filename)
+    with open(path, "wb") as f:
+      f.write(xspace.SerializeToString())
+
+    perfetto_data, perfetto_ok = profiler_wrapper_plugin.xspace_to_tools_data(
+        xspace_paths=[path],
+        tool_name="megascale_stats",
+        options={"host_name": "default", "perfetto": True},
+    )
+    self.assertTrue(perfetto_ok, msg=perfetto_data)
+    self.assertNotEmpty(perfetto_data)
+
+    json_data, json_ok = profiler_wrapper_plugin.xspace_to_tools_data(
+        xspace_paths=[path],
+        tool_name="megascale_stats",
+        options={"host_name": "default"},
+    )
+    self.assertTrue(json_ok, msg=json_data)
+    self.assertNotEmpty(json_data)
+
+  def test_megascale_stats_prefers_literal_default_host(self):
+    session_dir = self.create_tempdir().full_path
+    hostless_path = os.path.join(session_dir, ".xplane.pb")
+    with open(hostless_path, "wb") as f:
+      f.write(b"\xff\xff\xff\xff")
+    alpha_path = os.path.join(session_dir, "alpha.xplane.pb")
+    with open(alpha_path, "wb") as f:
+      f.write(b"\xff\xff\xff\xff")
+    default_path = os.path.join(session_dir, "default.xplane.pb")
+    xspace = xplane_pb2.XSpace()
+    xspace.planes.add(name="/host:CPU")
+    with open(default_path, "wb") as f:
+      f.write(xspace.SerializeToString())
+
+    perfetto_data, perfetto_ok = profiler_wrapper_plugin.xspace_to_tools_data(
+        xspace_paths=[hostless_path, alpha_path, default_path],
+        tool_name="megascale_stats",
+        options={"host_name": "default", "perfetto": True},
+    )
+    self.assertTrue(perfetto_ok, msg=perfetto_data)
+    self.assertNotEmpty(perfetto_data)
+
   def test_get_dlopen_mode_excludes_rtld_deepbind(self):
     with (
         mock.patch.dict(os.environ, {}, clear=True),
@@ -451,6 +507,137 @@ class ProfilerSessionTest(parameterized.TestCase):
       self.assertEqual(mode, getattr(os, "RTLD_LAZY", 1) | ctypes.RTLD_LOCAL)
       self.assertEqual(mode & getattr(ctypes, "RTLD_GLOBAL", 0), 0)
       self.assertEqual(mode & os.RTLD_DEEPBIND, 0)
+
+  def test_xspace_to_tools_data_with_status_propagates_status_codes(self):
+    res, success, status_code = (
+        profiler_wrapper_plugin.xspace_to_tools_data_with_status(
+            xspace_paths=[], tool_name="trace_viewer@"
+        )
+    )
+    self.assertEmpty(res)
+    self.assertFalse(success)
+    self.assertEqual(
+        status_code, profiler_wrapper_plugin.StatusCode.INVALID_ARGUMENT
+    )
+
+    # Legacy 2-tuple contract remains intact.
+    self.assertEqual(
+        profiler_wrapper_plugin.xspace_to_tools_data([], ""), (b"", False)
+    )
+
+    session_dir = self.create_tempdir().full_path
+    xspace = xplane_pb2.XSpace()
+    xspace.planes.add(name="/host:CPU")
+    xspace_path = os.path.join(session_dir, "host0.xplane.pb")
+    with open(xspace_path, "wb") as f:
+      f.write(xspace.SerializeToString())
+
+    ok_data, ok_success, ok_code = (
+        profiler_wrapper_plugin.xspace_to_tools_data_with_status(
+            xspace_paths=[xspace_path], tool_name="overview_page"
+        )
+    )
+    self.assertTrue(ok_success)
+    self.assertNotEmpty(ok_data)
+    self.assertEqual(ok_code, profiler_wrapper_plugin.StatusCode.OK)
+
+    bad_data, bad_success, bad_code = (
+        profiler_wrapper_plugin.xspace_to_tools_data_with_status(
+            xspace_paths=[xspace_path],
+            tool_name="trace_viewer@",
+            options={"resolution": "abc"},
+        )
+    )
+    self.assertFalse(bad_success)
+    self.assertIn(b"resolution must be a number", bad_data)
+    self.assertEqual(
+        bad_code, profiler_wrapper_plugin.StatusCode.INVALID_ARGUMENT
+    )
+
+    missing_dir = self.create_tempdir().full_path
+    missing_path = os.path.join(missing_dir, "missing.xplane.pb")
+    _, missing_success, missing_code = (
+        profiler_wrapper_plugin.xspace_to_tools_data_with_status(
+            xspace_paths=[missing_path],
+            tool_name="overview_page",
+        )
+    )
+    self.assertFalse(missing_success)
+    self.assertEqual(missing_code, profiler_wrapper_plugin.StatusCode.NOT_FOUND)
+
+  def test_xspace_to_tools_data_from_byte_string_with_status(self):
+    xspace = xplane_pb2.XSpace()
+    res, success, status_code = (
+        profiler_wrapper_plugin.xspace_to_tools_data_from_byte_string_with_status(
+            xspace_strings=[xspace.SerializeToString()],
+            filenames_list=["test_host.xplane.pb"],
+            tool_name="utilization_viewer",
+        )
+    )
+    self.assertTrue(success)
+    self.assertIn(b"rows", res)
+    self.assertEqual(status_code, profiler_wrapper_plugin.StatusCode.OK)
+
+    bad_res, bad_success, bad_code = (
+        profiler_wrapper_plugin.xspace_to_tools_data_from_byte_string_with_status(
+            xspace_strings=[b"\xff\xff\xff\xff"],
+            filenames_list=["test_host.xplane.pb"],
+            tool_name="overview_page",
+        )
+    )
+    self.assertEmpty(bad_res)
+    self.assertFalse(bad_success)
+    self.assertEqual(
+        bad_code, profiler_wrapper_plugin.StatusCode.INVALID_ARGUMENT
+    )
+
+  def test_with_status_c_api_null_pointer_guards_set_status_code(self):
+    with self.assertRaisesRegex(
+        profiler_wrapper_plugin.ToolDataError, r"tool_name must be non-NULL"
+    ) as ctx:
+      profiler_wrapper_plugin.xspace_to_tools_data_with_status([], None)
+    self.assertIsInstance(ctx.exception, RuntimeError)
+    self.assertEqual(
+        ctx.exception.status_code,
+        profiler_wrapper_plugin.StatusCode.INVALID_ARGUMENT,
+    )
+
+    with self.assertRaisesRegex(
+        profiler_wrapper_plugin.ToolDataError, r"tool_name must be non-NULL"
+    ) as ctx_bytes:
+      profiler_wrapper_plugin.xspace_to_tools_data_from_byte_string_with_status(
+          [], [], None
+      )
+    self.assertIsInstance(ctx_bytes.exception, RuntimeError)
+    self.assertEqual(
+        ctx_bytes.exception.status_code,
+        profiler_wrapper_plugin.StatusCode.INVALID_ARGUMENT,
+    )
+
+    # Legacy 2-tuple wrappers still raise RuntimeError on C API error strings.
+    with self.assertRaisesRegex(RuntimeError, r"tool_name must be non-NULL"):
+      profiler_wrapper_plugin.xspace_to_tools_data([], None)
+    with self.assertRaisesRegex(RuntimeError, r"tool_name must be non-NULL"):
+      profiler_wrapper_plugin.xspace_to_tools_data_from_byte_string(
+          [], [], None
+      )
+
+  def test_check_error_frees_string_on_non_utf8_bytes(self):
+    raw_buf = ctypes.create_string_buffer(b"bad bytes: \xff\xfe")
+    err_ptr = ctypes.addressof(raw_buf)
+    with mock.patch.object(
+        profiler_wrapper_plugin._lib, "FreeString"
+    ) as mock_free:
+      with self.assertRaises(profiler_wrapper_plugin.ToolDataError) as ctx:
+        profiler_wrapper_plugin._check_error(
+            err_ptr, profiler_wrapper_plugin.StatusCode.INVALID_ARGUMENT
+        )
+    mock_free.assert_called_once_with(err_ptr)
+    self.assertEqual(
+        ctx.exception.status_code,
+        profiler_wrapper_plugin.StatusCode.INVALID_ARGUMENT,
+    )
+    self.assertIn("bad bytes: \ufffd\ufffd", str(ctx.exception))
 
 
 def _run_start_grpc_subprocess(mode: str) -> None:

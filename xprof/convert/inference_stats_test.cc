@@ -284,6 +284,60 @@ TEST(InferenceStatsTest, UnmodeledUngroupedRequestUsesNegativeModelIdIndex) {
                         Property(&RequestDetail::model_id_index, -1))));
 }
 
+constexpr int64_t kUsToPs = 1000000;
+
+struct BatchSpec {
+  int64_t group_id;
+  int64_t start_us;
+  int64_t duration_us;
+};
+
+PerHostInferenceStats GenerateSingleRequestStats(
+    int64_t start_us, int64_t dur_us, std::vector<BatchSpec> batches) {
+  XSpace space;
+  XPlaneBuilder builder(GetOrCreateHostXPlane(&space));
+  XLineBuilder line = builder.GetOrCreateLine(0);
+  CreateXEvent(&builder, &line, HostEventType::kBatchingSessionRun,
+               start_us * kUsToPs, dur_us * kUsToPs, {{StatType::kGroupId, 1}});
+  GroupMetadataMap groups;
+  for (const auto& batch : batches) {
+    CreateXEvent(&builder, &line, HostEventType::kProcessBatch,
+                 batch.start_us * kUsToPs, batch.duration_us * kUsToPs,
+                 {{StatType::kGroupId, batch.group_id}});
+    groups[1].children.insert(batch.group_id);
+    groups[batch.group_id].parents.insert(1);
+  }
+  InferenceStats stats;
+  GenerateInferenceStats({}, {}, groups, space, DeviceType::kTpu, 0, &stats);
+  return stats.inference_stats_per_host().at(0);
+}
+
+TEST(InferenceStatsTest, MultiBatchRequestExtendsEndTimeToLastBatch) {
+  RequestDetail req =
+      GenerateSingleRequestStats(0, 300, {{10, 100, 100}, {20, 250, 250}})
+          .request_details(0);
+  EXPECT_EQ(req.start_time_ps(), 0);
+  EXPECT_EQ(req.end_time_ps(), 500 * kUsToPs);
+  EXPECT_EQ(req.batching_request_delay_ps(), 100 * kUsToPs);
+}
+
+TEST(InferenceStatsTest, UnorderedBatchIdsPickEarliestStartAndLatestEnd) {
+  RequestDetail req =
+      GenerateSingleRequestStats(0, 400, {{10, 300, 150}, {20, 150, 100}})
+          .request_details(0);
+  EXPECT_EQ(req.batching_request_delay_ps(), 150 * kUsToPs);
+  EXPECT_EQ(req.end_time_ps(), 450 * kUsToPs);
+}
+
+TEST(InferenceStatsTest, BatchStartingBeforeRequestClampsDelayToZero) {
+  PerHostInferenceStats stats =
+      GenerateSingleRequestStats(200, 300, {{10, 100, 200}});
+  ASSERT_EQ(stats.request_details_size(), 1);
+  ASSERT_EQ(stats.batch_details_size(), 1);
+  EXPECT_EQ(stats.request_details(0).batching_request_delay_ps(), 0);
+  EXPECT_EQ(stats.batch_details(0).batch_delay_ps(), 0);
+}
+
 }  // namespace
 }  // namespace profiler
 }  // namespace tensorflow

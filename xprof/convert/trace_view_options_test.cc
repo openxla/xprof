@@ -20,6 +20,7 @@ limitations under the License.
 #include <limits>
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include <gmock/gmock.h>
@@ -36,6 +37,8 @@ limitations under the License.
 #include "xprof/convert/trace_viewer/trace_options.h"
 #include "xprof/convert/xplane_to_trace_container.h"
 #include "plugin/xprof/protobuf/trace_events.pb.h"
+#include "plugin/xprof/protobuf/trace_events_raw.pb.h"
+#include "plugin/xprof/protobuf/trace_filter_config.pb.h"
 
 namespace tensorflow {
 namespace profiler {
@@ -808,6 +811,97 @@ TEST_P(LoadTraceEventsContainerInvalidEventLookupTest,
                                        trace_option, TraceOptions(), &loaded),
               StatusIs(absl::StatusCode::kInvalidArgument,
                        HasSubstr(test_case.expected_option_name)));
+}
+
+TEST(LoadTraceEventsContainerTest, LoadsMetadataWhenArgFiltersConfigured) {
+  TraceEventsContainer input_container = MakeTestTraceContainer();
+
+  RawData matching_raw;
+  auto* matching_arg = matching_raw.mutable_args()->add_arg();
+  matching_arg->set_name("step");
+  matching_arg->set_str_value("target_step");
+  input_container.AddCompleteEvent(
+      "MatchingEvent", /*resource_id=*/1, /*device_id=*/1,
+      Timespan::FromEndPoints(1000000000ULL, 1100000000ULL), &matching_raw);
+
+  RawData non_matching_raw;
+  auto* non_matching_arg = non_matching_raw.mutable_args()->add_arg();
+  non_matching_arg->set_name("step");
+  non_matching_arg->set_str_value("other_step");
+  input_container.AddCompleteEvent(
+      "NonMatchingEvent", /*resource_id=*/1, /*device_id=*/1,
+      Timespan::FromEndPoints(1200000000ULL, 1250000000ULL), &non_matching_raw);
+
+  absl::StatusOr<TraceEventsLevelDbFilePaths> file_paths =
+      StoreTraceContainerToLevelDbTables(
+          testing::TempDir(), "arg_filter_metadata", input_container);
+  ASSERT_OK(file_paths);
+
+  TraceViewOption trace_option;
+  trace_option.start_time_ms = 0.0;
+  trace_option.end_time_ms = 2.0;
+
+  TraceOptions profiler_trace_options;
+  TraceFilterConfig filter_config;
+  auto* arg_filter = filter_config.add_trace_event_arg_filters();
+  arg_filter->set_field_name("step");
+  arg_filter->set_op_id(TraceEventFilter::OP_EQ);
+  arg_filter->set_str_value("target_step");
+  profiler_trace_options.trace_filter_config = std::move(filter_config);
+
+  TraceEventsContainer loaded;
+  ASSERT_OK(LoadTraceEventsContainer(*file_paths, trace_option,
+                                     profiler_trace_options, &loaded));
+  std::vector<std::string> names;
+  loaded.ForAllEvents(
+      [&](const TraceEvent& event) { names.push_back(event.name()); });
+  EXPECT_THAT(names, ElementsAre("MatchingEvent"));
+}
+
+TEST(LoadTraceEventsContainerTest,
+     PrefixSearchLoadsMetadataWhenArgFiltersConfigured) {
+  TraceEventsContainer input_container = MakeTestTraceContainer();
+
+  RawData matching_raw;
+  auto* matching_arg = matching_raw.mutable_args()->add_arg();
+  matching_arg->set_name("step");
+  matching_arg->set_str_value("target_step");
+  input_container.AddCompleteEvent(
+      "SearchHit_Match", /*resource_id=*/1, /*device_id=*/1,
+      Timespan::FromEndPoints(1000000000ULL, 1100000000ULL), &matching_raw);
+
+  RawData non_matching_raw;
+  auto* non_matching_arg = non_matching_raw.mutable_args()->add_arg();
+  non_matching_arg->set_name("step");
+  non_matching_arg->set_str_value("other_step");
+  input_container.AddCompleteEvent(
+      "SearchHit_NoMatch", /*resource_id=*/1, /*device_id=*/1,
+      Timespan::FromEndPoints(1200000000ULL, 1250000000ULL), &non_matching_raw);
+
+  absl::StatusOr<TraceEventsLevelDbFilePaths> file_paths =
+      StoreTraceContainerToLevelDbTables(
+          testing::TempDir(), "prefix_search_arg_filter", input_container);
+  ASSERT_OK(file_paths);
+
+  TraceViewOption trace_option;
+  trace_option.search_prefix = "SearchHit";
+  // search_metadata defaults to false.
+
+  TraceOptions profiler_trace_options;
+  TraceFilterConfig filter_config;
+  auto* arg_filter = filter_config.add_trace_event_arg_filters();
+  arg_filter->set_field_name("step");
+  arg_filter->set_op_id(TraceEventFilter::OP_EQ);
+  arg_filter->set_str_value("target_step");
+  profiler_trace_options.trace_filter_config = std::move(filter_config);
+
+  TraceEventsContainer loaded;
+  ASSERT_OK(LoadTraceEventsContainer(*file_paths, trace_option,
+                                     profiler_trace_options, &loaded));
+  std::vector<std::string> names;
+  loaded.ForAllEvents(
+      [&](const TraceEvent& event) { names.push_back(event.name()); });
+  EXPECT_THAT(names, ElementsAre("SearchHit_Match"));
 }
 
 INSTANTIATE_TEST_SUITE_P(

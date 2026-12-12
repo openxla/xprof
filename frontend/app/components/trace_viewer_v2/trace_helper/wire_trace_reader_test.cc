@@ -207,7 +207,7 @@ TEST(WireTraceReaderTest, ParseWireEventAndSeriesMetadataMergeAndCorruption) {
   EXPECT_TRUE(sm_view.can_stream_directly);
   EXPECT_THAT(sm_view,
               AllOf(Field(&WireSeriesView::process_id, Eq(100u)),
-                    Field(&WireSeriesView::thread_id, Eq(200u)),
+                    Field(&WireSeriesView::thread_id, Eq(uint64_t{200})),
                     Field(&WireSeriesView::series_name_ref, Eq(300u)),
                     Field(&WireSeriesView::has_event_stats_ref, IsTrue()),
                     Field(&WireSeriesView::event_stats_ref, Eq(77u)),
@@ -680,7 +680,7 @@ TEST(WireTraceReaderTest, TryParseWireSeriesViewPhaseBitsFallbackAndErrors) {
   EXPECT_FALSE(view.can_stream_directly);
   EXPECT_FALSE(view.is_monotonic_non_negative);
   EXPECT_THAT(view, AllOf(Field(&WireSeriesView::process_id, Eq(3u)),
-                          Field(&WireSeriesView::thread_id, Eq(4u)),
+                          Field(&WireSeriesView::thread_id, Eq(uint64_t{4})),
                           Field(&WireSeriesView::series_name_ref, Eq(5u)),
                           Field(&WireSeriesView::has_event_stats_ref, IsTrue()),
                           Field(&WireSeriesView::event_stats_ref, Eq(6u)),
@@ -930,6 +930,22 @@ TEST(WireTraceReaderTest, SwarScanTableBoundariesAndApplySignedDelta) {
             5ULL);
   const uint8_t bytes[4] = {0x78, 0x56, 0x34, 0x12};
   EXPECT_EQ(ReadUint32LE(bytes), 0x12345678u);
+}
+
+TEST(WireTraceReaderTest, TryParseWireSeriesViewPreserves64BitThreadId) {
+  constexpr uint64_t kHighThreadId = (1ULL << 40) | 7ULL;
+  xprof::TraceEventSeries series;
+  series.mutable_metadata()->set_process_id(10);
+  series.mutable_metadata()->set_thread_id(kHighThreadId);
+  series.mutable_metadata()->set_name_ref(1);
+  series.add_deltas(100);
+  series.add_durations(20);
+  series.add_name_refs(1);
+
+  WireSeriesView view;
+  ASSERT_TRUE(TryParseWireSeriesView(series.SerializeAsString(), view));
+  EXPECT_EQ(view.process_id, 10u);
+  EXPECT_EQ(view.thread_id, kHighThreadId);
 }
 
 }  // namespace

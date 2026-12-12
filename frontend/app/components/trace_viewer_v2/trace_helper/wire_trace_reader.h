@@ -163,7 +163,7 @@ bool CountPackedVarints(absl::string_view bytes, size_t& count_out);
 // and must not outlive it.
 struct WireSeriesView {
   uint32_t process_id = 0;
-  uint32_t thread_id = 0;
+  uint64_t thread_id = 0;
   uint32_t series_name_ref = 0;
   uint32_t event_stats_ref = 0;
   bool has_event_stats_ref = false;

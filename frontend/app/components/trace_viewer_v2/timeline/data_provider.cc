@@ -349,13 +349,17 @@ void HandleMetadataEvent(const TraceEvent& event,
     }
   } else if (event.name == kThreadSortIndex) {
     if (const auto it = event.args.find(kSortIndex); it != event.args.end()) {
-      double sort_index_double;
-      if (absl::SimpleAtod(it->second, &sort_index_double) &&
-          std::isfinite(sort_index_double) && sort_index_double >= 0.0 &&
-          sort_index_double <=
-              static_cast<double>(std::numeric_limits<uint32_t>::max())) {
-        trace_info.thread_sort_indices[{event.pid, event.tid}] =
-            static_cast<uint32_t>(sort_index_double);
+      uint64_t sort_index = 0;
+      if (absl::SimpleAtoi(it->second, &sort_index)) {
+        trace_info.thread_sort_indices[{event.pid, event.tid}] = sort_index;
+      } else {
+        double sort_index_double;
+        if (absl::SimpleAtod(it->second, &sort_index_double) &&
+            std::isfinite(sort_index_double) && sort_index_double >= 0.0 &&
+            sort_index_double < 18446744073709551616.0) {
+          trace_info.thread_sort_indices[{event.pid, event.tid}] =
+              static_cast<uint64_t>(sort_index_double);
+        }
       }
     }
   }

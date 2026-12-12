@@ -323,7 +323,7 @@ class DataProvider {
   absl::flat_hash_map<ProcessId, std::string> process_names_;
   absl::btree_map<std::pair<ProcessId, ThreadId>, std::string> thread_names_;
   absl::flat_hash_map<ProcessId, uint32_t> process_sort_indices_;
-  absl::flat_hash_map<std::pair<ProcessId, ThreadId>, uint32_t>
+  absl::flat_hash_map<std::pair<ProcessId, ThreadId>, uint64_t>
       thread_sort_indices_;
   absl::flat_hash_map<ProcessId, ThreadId> xla_modules_tids_;
   absl::flat_hash_map<ProcessId, ThreadId> xla_ops_tids_;

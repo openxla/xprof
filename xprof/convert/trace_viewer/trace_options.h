@@ -26,10 +26,15 @@ inline constexpr const char* kOverlay = "overlay";
 inline constexpr const char* kDerivedTimeline = "derived_timeline";
 inline constexpr const char* kRawGpuStreams = "raw_gpu_streams";
 inline constexpr const char* kMaxHostThreads = "max_threads";
+inline constexpr const char* kSelectedGroupIds = "selected_group_ids";
+inline constexpr const char* kTraceFilterConfig = "trace_filter_config";
+inline constexpr const char* kPerfetto = "perfetto";
 inline constexpr const char* kShowHloCostModel = "show_hlo_cost_model";
 inline constexpr const char* kMpmdPipelineView = "mpmd_pipeline_view";
 inline constexpr const char* kMpmdSingleDevicePerStage =
     "mpmd_single_device_per_stage";
+inline constexpr const char* kUseXChunk = "use_xchunk";
+inline constexpr const char* kStream = "stream";
 
 // Options used to select TraceEvents (e.g., for visualization or further
 // processing).
@@ -71,6 +76,12 @@ struct TraceOptions {
   // Whether to show only a single representative device per MPMD pipeline
   // stage when mpmd_pipeline_view is enabled.
   bool mpmd_single_device_per_stage = false;
+
+  // Whether to convert traces via the columnar XChunk streaming pipeline.
+  bool use_xchunk = false;
+
+  // Whether to stream XChunk frames incrementally as `XCHN` records.
+  bool stream = false;
 };
 
 // Returns TraceOptions for use when the generated events will be visualized.

@@ -14,6 +14,7 @@
 #include "absl/algorithm/container.h"
 #include "absl/functional/function_ref.h"
 #include "absl/log/check.h"
+#include "absl/log/log.h"
 #include "absl/memory/memory.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
@@ -239,9 +240,8 @@ absl::Status AddDelimitedMessageWireBytes(
     size_t* total_wire_bytes,
     size_t max_wire_bytes = internal::kMaxProtobufSerializedBytes) {
   const size_t msg_size = msg.ByteSizeLong();
-  if (absl::Status status =
-          internal::ValidateProtobufMessageSize(msg_size, label,
-                                                max_wire_bytes);
+  if (absl::Status status = internal::ValidateProtobufMessageSize(
+          msg_size, label, max_wire_bytes);
       !status.ok()) {
     return status;
   }
@@ -463,7 +463,8 @@ absl::StatusOr<std::string> SerializeTraceDataResponseHeaderFirstWithLimit(
 
 }  // namespace internal
 
-DeltaSeriesStringTable::DeltaSeriesStringTable() {
+DeltaSeriesStringTable::DeltaSeriesStringTable(uint32_t max_entries)
+    : max_entries_(max_entries > 0 ? max_entries : 1) {
   // Reserve index 0 for empty strings to prevent default 0 name_refs
   // from pointing to valid strings.
   interned_strings_.emplace_back("");
@@ -474,6 +475,12 @@ uint32_t DeltaSeriesStringTable::InternString(absl::string_view str) {
   auto it = interned_strings_map_.find(str);
   if (it != interned_strings_map_.end()) {
     return it->second;
+  }
+  if (interned_strings_.size() >= max_entries_) {
+    LOG_EVERY_N_SEC(ERROR, 60)
+        << "DeltaSeriesStringTable capacity (" << max_entries_
+        << ") reached; falling back to empty string ref.";
+    return 0;
   }
   const uint32_t interned_string_id =
       static_cast<uint32_t>(interned_strings_.size());
@@ -585,12 +592,14 @@ xprof::TraceMetadata DeltaSeriesProtoConverter::GetTraceMetadata() const {
       const Resource& resource = device.resources().find(resource_id)->second;
 
       xprof::Thread* thread = process->add_threads();
-      thread->set_id(resource_id);
+      thread->set_id(
+          ToWireThreadId(resource_id, options_.emit_64bit_thread_ids));
       if (resource.has_name()) {
         thread->set_name(resource.name());
       }
       if (!options_.sort_resources_by_name.contains(device_id)) {
-        thread->set_sort_index(resource_id);
+        thread->set_sort_index(
+            ToWireThreadId(resource_id, options_.emit_64bit_thread_ids));
       }
     }
   }
@@ -734,7 +743,8 @@ void DeltaSeriesProtoConverter::AddCompleteEventTrack(
       xprof::TraceEventSeriesMetadata* series_metadata =
           series->mutable_metadata();
       series_metadata->set_process_id(pid);
-      series_metadata->set_thread_id(tid);
+      series_metadata->set_thread_id(
+          ToWireThreadId(tid, options_.emit_64bit_thread_ids));
 
       uint64_t last_timestamp = 0;
       for (size_t i = chunk_start; i < chunk_end; ++i) {
@@ -765,7 +775,8 @@ void DeltaSeriesProtoConverter::AddCompleteEventTrack(
     xprof::TraceEventSeriesMetadata* series_metadata =
         series->mutable_metadata();
     series_metadata->set_process_id(pid);
-    series_metadata->set_thread_id(tid);
+    series_metadata->set_thread_id(
+        ToWireThreadId(tid, options_.emit_64bit_thread_ids));
 
     uint64_t last_timestamp = 0;
     GroupIdRunBuilder group_id_runs;

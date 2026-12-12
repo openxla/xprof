@@ -53,7 +53,7 @@ bool MergeWireSeriesMetadataSlice(absl::string_view slice,
         if (!ReadVarint32Field(cursor, wire_type, out.process_id)) return false;
         break;
       case 2:
-        if (!ReadVarint32Field(cursor, wire_type, out.thread_id)) return false;
+        if (!ReadVarint64Field(cursor, wire_type, out.thread_id)) return false;
         break;
       case 3:
         if (!ReadVarint32Field(cursor, wire_type, out.series_name_ref)) {

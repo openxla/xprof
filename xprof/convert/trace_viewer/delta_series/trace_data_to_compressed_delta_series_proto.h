@@ -32,6 +32,21 @@
 namespace tensorflow {
 namespace profiler {
 
+// Rollout guard for 64-bit thread IDs on the `TraceDataResponse` wire
+// (`TraceEventSeriesMetadata.thread_id`, `Thread.id`, `Thread.sort_index`).
+// Readers accept 64-bit values, but N-1 Trace Viewer V2 `WireTraceReader`
+// clients reject varints above `UINT32_MAX` and N-1 reducers truncate them, so
+// emitters keep writing 32-bit values (the pre-widening wire format) until
+// N-1 readers are gone. Flip to true in the follow-up that enables 64-bit
+// emission (b/593120932).
+inline constexpr bool kEmit64BitWireThreadIdsByDefault = false;
+
+// Returns the value to write for a thread ID or thread sort index on the wire:
+// `tid` unchanged when `emit_64bit` is true, else its low 32 bits.
+inline constexpr uint64_t ToWireThreadId(uint64_t tid, bool emit_64bit) {
+  return emit_64bit ? tid : static_cast<uint32_t>(tid);
+}
+
 struct DeltaSeriesProtoConversionOptions {
   bool mpmd_pipeline_view = false;
   bool mpmd_single_device_per_stage = false;
@@ -44,20 +59,28 @@ struct DeltaSeriesProtoConversionOptions {
   // Device IDs whose resource threads should omit numerical sort indices,
   // enabling alphabetical sorting by resource name.
   absl::flat_hash_set<uint32_t> sort_resources_by_name;
+  // When true, writes full 64-bit thread IDs and sort indices; otherwise
+  // truncates them to 32 bits (see `kEmit64BitWireThreadIdsByDefault`).
+  bool emit_64bit_thread_ids = kEmit64BitWireThreadIdsByDefault;
 };
 
 // Shared string-interning table and flow/group metadata helper used by
 // `DeltaSeriesProtoConverter`.
 class DeltaSeriesStringTable {
  public:
-  DeltaSeriesStringTable();
+  static constexpr uint32_t kMaxInternedStrings =
+      std::numeric_limits<uint32_t>::max();
+
+  explicit DeltaSeriesStringTable(uint32_t max_entries = kMaxInternedStrings);
   DeltaSeriesStringTable(const DeltaSeriesStringTable&) = delete;
   DeltaSeriesStringTable& operator=(const DeltaSeriesStringTable&) = delete;
   DeltaSeriesStringTable(DeltaSeriesStringTable&&) = default;
   DeltaSeriesStringTable& operator=(DeltaSeriesStringTable&&) = default;
 
   // Interns `str` in the string table (index 0 is reserved for "") and
-  // returns its 32-bit reference ID.
+  // returns its 32-bit reference ID. When distinct entries reach `max_entries`
+  // (bounding 32-bit table indices against wraparound), logs an error and falls
+  // back to index 0 ("").
   uint32_t InternString(absl::string_view str);
 
   // Looks up a previously interned string by its reference ID.
@@ -82,6 +105,7 @@ class DeltaSeriesStringTable {
                                     xprof::TraceEventMetadata* metadata);
 
  private:
+  uint32_t max_entries_ = kMaxInternedStrings;
   // `interned_strings_map_` stores non-owning `absl::string_view` keys that
   // point into elements of `interned_strings_`. `std::deque` keeps element
   // addresses stable across `emplace_back` and move operations. Keep
@@ -308,10 +332,10 @@ inline absl::Status ValidateProtobufMessageSize(
   const size_t effective_limit =
       std::min(max_bytes, kMaxProtobufSerializedBytes);
   if (ABSL_PREDICT_FALSE(byte_size > effective_limit)) {
-    return absl::ResourceExhaustedError(absl::StrCat(
-        label, " serialized size (", byte_size,
-        " bytes) exceeds maximum message limit (", effective_limit,
-        " bytes)."));
+    return absl::ResourceExhaustedError(
+        absl::StrCat(label, " serialized size (", byte_size,
+                     " bytes) exceeds maximum message limit (", effective_limit,
+                     " bytes)."));
   }
   return absl::OkStatus();
 }

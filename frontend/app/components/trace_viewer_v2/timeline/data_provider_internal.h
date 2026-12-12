@@ -225,13 +225,13 @@ void UpdateTimelineTimeRanges(
 //    lexicographically.
 // 3. ID: Ordered by ProcessId or ThreadId in ascending order as a tie-breaker.
 template <typename IdType>
-bool CompareTrackMetadata(std::optional<uint32_t> sort_index_a,
-                          std::optional<uint32_t> sort_index_b,
+bool CompareTrackMetadata(std::optional<uint64_t> sort_index_a,
+                          std::optional<uint64_t> sort_index_b,
                           std::optional<absl::string_view> name_a,
                           std::optional<absl::string_view> name_b, IdType id_a,
                           IdType id_b) {
-  const uint32_t idx_a = sort_index_a.value_or(0);
-  const uint32_t idx_b = sort_index_b.value_or(0);
+  const uint64_t idx_a = sort_index_a.value_or(0);
+  const uint64_t idx_b = sort_index_b.value_or(0);
   if (idx_a != idx_b) {
     return idx_a < idx_b;
   }
@@ -249,7 +249,7 @@ template <typename EventT>
 bool CompareThreadsForSort(ProcessId pid,
                            const TraceInformation<EventT>& trace_info,
                            ThreadId a, ThreadId b) {
-  auto get_thread_sort_index = [&](ThreadId tid) -> std::optional<uint32_t> {
+  auto get_thread_sort_index = [&](ThreadId tid) -> std::optional<uint64_t> {
     if (const auto it = trace_info.thread_sort_indices.find({pid, tid});
         it != trace_info.thread_sort_indices.end()) {
       return it->second;

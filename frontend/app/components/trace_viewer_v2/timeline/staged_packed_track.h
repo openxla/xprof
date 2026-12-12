@@ -296,7 +296,7 @@ struct TraceInformation {
       ProcessId, absl::btree_map<std::string, std::vector<const CounterEvent*>>>
       counters_by_pid_name;
   absl::btree_map<std::pair<ProcessId, ThreadId>, std::string> thread_names;
-  absl::flat_hash_map<std::pair<ProcessId, ThreadId>, uint32_t>
+  absl::flat_hash_map<std::pair<ProcessId, ThreadId>, uint64_t>
       thread_sort_indices;
   absl::flat_hash_map<ProcessId, std::string> process_names;
   absl::flat_hash_map<ProcessId, uint32_t> process_sort_indices;

@@ -2,13 +2,15 @@ import {EventEmitter} from '@angular/core';
 import {ChartClass, ChartOptions} from 'org_xprof/frontend/app/common/interfaces/chart';
 import {FrameworkOpStatsData, SimpleDataTable} from 'org_xprof/frontend/app/common/interfaces/data_table';
 import {DefaultDataProvider} from 'org_xprof/frontend/app/components/chart/default_data_provider';
-import {computeDiffTable} from 'org_xprof/frontend/app/components/chart/table_utils';
+import {computeDiffTable, FormatValueInfo} from 'org_xprof/frontend/app/components/chart/table_utils';
 
 declare interface SortEvent {
   column: number;
   ascending: boolean;
 }
 
+// Column indices in the post-processed DataTable (after preProcessDataTable()
+// inserts the Rank column at index 1).
 const DATA_TABLE_RANK_INDEX = 1;
 const DATA_TABLE_DEVICE_PERCENT_INDEX = 10;
 const DATA_TABLE_CUMULATIVE_DEVICE_PERCENT_INDEX = 11;
@@ -16,13 +18,97 @@ const DATA_TABLE_HOST_PERCENT_INDEX = 12;
 const DATA_TABLE_CUMULATIVE_HOST_PERCENT_INDEX = 13;
 const DATA_VIEW_CUMULATIVE_DEVICE_PERCENT_INDEX = 10;
 const DATA_VIEW_CUMULATIVE_HOST_PERCENT_INDEX = 12;
+
+// Column indices in the raw server DataTable schema produced by
+// TfStatsToDataTable (before preProcessDataTable() inserts Rank at index 1):
+//   0-8:  rank, identity strings (host_or_device, type, operation),
+//         occurrences, and microsecond time metrics ending at avg_self_time.
+//   9-12: device and host self-time percentage columns.
+//   13+:  roofline/throughput metrics starting at measured_flop_rate, followed
+//         by optional gpu_tensorcore_utilization and trailing string columns.
+const RAW_FIRST_COLUMN_INDEX = 0;
+const RAW_AVG_SELF_TIME_COLUMN_INDEX = 8;
+const RAW_PERCENT_COLUMNS_START_INDEX = 9;
+const RAW_PERCENT_COLUMNS_END_INDEX = 12;
+const RAW_FIRST_ROOFLINE_COLUMN_INDEX = 13;
+
 const MAXIMUM_ROWS = 1000;
 const MINIMUM_ROWS = 20;
+
+function buildDiffFormatValueInfo(gpuTcCol: number): FormatValueInfo[] {
+  const formatValueInfo: FormatValueInfo[] = [
+    {
+      rangeMin: RAW_FIRST_COLUMN_INDEX,
+      rangeMax: RAW_AVG_SELF_TIME_COLUMN_INDEX,
+      multiplier: 1,
+      fixed: 0,
+      suffix: '',
+    },
+    {
+      rangeMin: RAW_PERCENT_COLUMNS_START_INDEX,
+      rangeMax: RAW_PERCENT_COLUMNS_END_INDEX,
+      multiplier: 100,
+      fixed: 1,
+      suffix: '%',
+    },
+  ];
+  if (gpuTcCol >= RAW_FIRST_ROOFLINE_COLUMN_INDEX) {
+    if (gpuTcCol > RAW_FIRST_ROOFLINE_COLUMN_INDEX) {
+      formatValueInfo.push({
+        rangeMin: RAW_FIRST_ROOFLINE_COLUMN_INDEX,
+        rangeMax: gpuTcCol - 1,
+        multiplier: 1,
+        fixed: 1,
+        suffix: '',
+      });
+    }
+    formatValueInfo.push(
+      {
+        rangeMin: gpuTcCol,
+        rangeMax: gpuTcCol,
+        multiplier: 100,
+        fixed: 1,
+        suffix: '%',
+      },
+      {rangeMin: gpuTcCol + 1, multiplier: 1, fixed: 1, suffix: ''},
+    );
+  } else {
+    formatValueInfo.push({
+      rangeMin: RAW_FIRST_ROOFLINE_COLUMN_INDEX,
+      multiplier: 1,
+      fixed: 1,
+      suffix: '',
+    });
+  }
+  return formatValueInfo;
+}
+
+function accumulateClampedPercent(
+  dataTable: google.visualization.DataTable,
+  row: number,
+  srcCol: number,
+  dstCol: number,
+  sum: number,
+): number {
+  const nextSum = Math.min(
+    1,
+    sum + Number(dataTable.getValue(row, srcCol) ?? 0),
+  );
+  dataTable.setCell(row, dstCol, nextSum);
+  return nextSum;
+}
 
 /** A stats table data provider. */
 export class StatsTableDataProvider extends DefaultDataProvider {
   diffTable?: google.visualization.DataTable;
   private rawDiffData: FrameworkOpStatsData | null = null;
+  /**
+   * Records the layout of `this.dataTable` as last produced by
+   * `preProcessDataTable()` (`false`) or `preProcessDiffTable()` (`true`).
+   * Used by formatting/rendering (`process()`) and layout-transition detection
+   * in `parseData()` so formatting always matches the parsed table layout.
+   */
+  private parsedTableIsDiffLayout = false;
   hasDiff = false;
   sortAscending = true;
   sortColumn = -1;
@@ -53,22 +139,54 @@ export class StatsTableDataProvider extends DefaultDataProvider {
         });
   }
 
+  private clearDataTable() {
+    this.dataTable = undefined;
+    this.totalOperationsChanged.emit('');
+  }
+
+  private resetSort() {
+    this.sortColumn = -1;
+    this.sortAscending = true;
+  }
+
   override parseData(data: SimpleDataTable|Array<Array<(string | number)>>|null) {
     if (!data) {
       this.pendingData = null;
-      this.dataTable = undefined;
+      this.clearDataTable();
       return;
     }
     if (!this.ensureChartPackagesLoaded(data)) return;
     const dataTable = new google.visualization.DataTable(data);
     this.diffTable = this.rawDiffData
-        ? new google.visualization.DataTable(this.rawDiffData)
-        : undefined;
-    if (this.hasDiff && this.diffTable) {
+      ? new google.visualization.DataTable(this.rawDiffData)
+      : undefined;
+    if (dataTable.getNumberOfColumns() <= 0) {
+      this.clearDataTable();
+      return;
+    }
+    const useDiffMode = this.isDiffMode();
+    if (useDiffMode !== this.parsedTableIsDiffLayout) {
+      this.resetSort();
+      this.parsedTableIsDiffLayout = useDiffMode;
+    }
+    if (useDiffMode && this.diffTable) {
       this.preProcessDiffTable(dataTable, this.diffTable);
     } else {
       this.preProcessDataTable(dataTable);
     }
+  }
+
+  /**
+   * Returns whether current inputs (`hasDiff` and non-empty `rawDiffData`)
+   * request diff mode. Used by external callers (e.g.,
+   * `StatsTable.getTableColumnIndex()`) and `parseData()` when deciding how to
+   * parse incoming data; formatting uses `parsedTableIsDiffLayout` instead.
+   */
+  isDiffMode(): boolean {
+    return (
+      this.hasDiff &&
+      Boolean(this.rawDiffData?.cols && this.rawDiffData.cols.length > 0)
+    );
   }
 
   setDiffData(diffData: FrameworkOpStatsData|null) {
@@ -101,7 +219,7 @@ export class StatsTableDataProvider extends DefaultDataProvider {
       dataTable = dataView.toDataTable();
     }
 
-    if (!this.hasDiff) {
+    if (!this.parsedTableIsDiffLayout) {
       dataView = this.formatDataTable(dataTable);
     } else {
       dataView = this.formatDiffTable(dataTable);
@@ -124,6 +242,11 @@ export class StatsTableDataProvider extends DefaultDataProvider {
   }
 
   preProcessDataTable(dataTable: google.visualization.DataTable) {
+    if (dataTable.getNumberOfColumns() <= 0) {
+      this.clearDataTable();
+      return;
+    }
+    this.parsedTableIsDiffLayout = false;
     this.dataTable = dataTable.clone();
     this.updateTotalOperations(this.dataTable);
 
@@ -160,71 +283,62 @@ export class StatsTableDataProvider extends DefaultDataProvider {
   preProcessDiffTable(
       dataTable: google.visualization.DataTable,
       diffTable: google.visualization.DataTable) {
+    if (diffTable.getNumberOfColumns() <= 0) {
+      this.preProcessDataTable(dataTable);
+      return;
+    }
+    if (dataTable.getNumberOfColumns() <= 0) {
+      this.clearDataTable();
+      return;
+    }
     const sortColumn = [{column: 1, desc: false}];
     // The column hiding made the filter column index drift
     // from 1,2,3 to 0,1,2
     const hiddenColumn = [0, 4, 5, 6, 7, 10, 12];
     const formatDiffInfo = [
       {
-        rangeMin: 0,
-        rangeMax: 7,
+        rangeMin: RAW_FIRST_COLUMN_INDEX,
+        rangeMax: RAW_AVG_SELF_TIME_COLUMN_INDEX - 1,
         hasColor: false,
         isLargeBetter: false,
       },
       {
-        rangeMin: 8,
-        rangeMax: 12,
+        rangeMin: RAW_AVG_SELF_TIME_COLUMN_INDEX,
+        rangeMax: RAW_PERCENT_COLUMNS_END_INDEX,
         hasColor: true,
         isLargeBetter: false,
       },
       {
-        rangeMin: 13,
+        rangeMin: RAW_FIRST_ROOFLINE_COLUMN_INDEX,
         hasColor: true,
         isLargeBetter: true,
       },
     ];
-    const formatValueInfo = [
-      {
-        rangeMin: 0,
-        rangeMax: 8,
-        multiplier: 1,
-        fixed: 0,
-        suffix: '',
-      },
-      {
-        rangeMin: 9,
-        rangeMax: 12,
-        multiplier: 100,
-        fixed: 1,
-        suffix: '%',
-      },
-      {
-        rangeMin: 13,
-        multiplier: 1,
-        fixed: 1,
-        suffix: '',
-      },
-    ];
+    const gpuTcCol =
+      dataTable.getColumnIndex('gpu_tensorcore_utilization') >= 0
+        ? diffTable.getColumnIndex('gpu_tensorcore_utilization')
+        : -1;
+    const formatValueInfo = buildDiffFormatValueInfo(gpuTcCol);
     const dataView = computeDiffTable(
-        /* oldTable= */ diffTable,
-        /* newTable= */ dataTable,
-        /* referenceCol= */ 3,
-        /* comparisonCol= */ 8,
-        /* addColumnType= */ 'number',
-        /* addColumnLabel= */ 'Diff avg. self time',
-        /* sortColumns= */ sortColumn,
-        /* hiddenColumns= */ hiddenColumn,
-        /* formatDiffInfo= */ formatDiffInfo,
-        /* formatValueInfo= */ formatValueInfo);
-    if (!dataView) {
+      /* oldTable= */ diffTable,
+      /* newTable= */ dataTable,
+      /* referenceCol= */ [1, 2, 3],
+      /* comparisonCol= */ RAW_AVG_SELF_TIME_COLUMN_INDEX,
+      /* addColumnType= */ 'number',
+      /* addColumnLabel= */ 'Diff avg. self time',
+      /* sortColumns= */ sortColumn,
+      /* hiddenColumns= */ hiddenColumn,
+      /* formatDiffInfo= */ formatDiffInfo,
+      /* formatValueInfo= */ formatValueInfo,
+    );
+    const diffDataTable = dataView?.toDataTable();
+    if (!diffDataTable || diffDataTable.getNumberOfColumns() <= 0) {
+      this.clearDataTable();
       return;
     }
 
-    this.dataTable = dataView.toDataTable();
-    if (!this.dataTable) {
-      return;
-    }
-
+    this.parsedTableIsDiffLayout = true;
+    this.dataTable = diffDataTable;
     this.updateTotalOperations(this.dataTable);
   }
 
@@ -236,6 +350,10 @@ export class StatsTableDataProvider extends DefaultDataProvider {
         this.sortColumn === DATA_VIEW_CUMULATIVE_HOST_PERCENT_INDEX) {
       sortColumn = this.sortColumn;
     }
+    if (sortColumn >= dataTable.getNumberOfColumns()) {
+      this.resetSort();
+      sortColumn = 0;
+    }
 
     const sortedIndex = dataTable.getSortedRows({
       column: sortColumn,
@@ -243,50 +361,47 @@ export class StatsTableDataProvider extends DefaultDataProvider {
     });
     let sumOfDevice = 0;
     let sumOfHost = 0;
-    if (sortColumn === 0 && !this.sortAscending) {
-      let n = sortedIndex.length;
+    const isReverseRank = sortColumn === 0 && !this.sortAscending;
+    const rowCount = sortedIndex.length;
+    for (const [index, v] of sortedIndex.entries()) {
+      dataTable.setCell(
+        v,
+        DATA_TABLE_RANK_INDEX,
+        isReverseRank ? rowCount - index : index + 1,
+      );
+      sumOfDevice = accumulateClampedPercent(
+        dataTable,
+        v,
+        DATA_TABLE_DEVICE_PERCENT_INDEX,
+        DATA_TABLE_CUMULATIVE_DEVICE_PERCENT_INDEX,
+        sumOfDevice,
+      );
+      sumOfHost = accumulateClampedPercent(
+        dataTable,
+        v,
+        DATA_TABLE_HOST_PERCENT_INDEX,
+        DATA_TABLE_CUMULATIVE_HOST_PERCENT_INDEX,
+        sumOfHost,
+      );
+    }
+    if (
+      !this.sortAscending &&
+      (this.sortColumn === DATA_VIEW_CUMULATIVE_DEVICE_PERCENT_INDEX ||
+        this.sortColumn === DATA_VIEW_CUMULATIVE_HOST_PERCENT_INDEX)
+    ) {
+      let sumOfPercent =
+        this.sortColumn === DATA_VIEW_CUMULATIVE_DEVICE_PERCENT_INDEX
+          ? sumOfDevice
+          : sumOfHost;
+      const index =
+        this.sortColumn === DATA_VIEW_CUMULATIVE_DEVICE_PERCENT_INDEX
+          ? DATA_TABLE_CUMULATIVE_DEVICE_PERCENT_INDEX
+          : DATA_TABLE_CUMULATIVE_HOST_PERCENT_INDEX;
       for (const v of sortedIndex) {
-        dataTable.setCell(v, DATA_TABLE_RANK_INDEX, n--);
-        sumOfDevice += dataTable.getValue(v, DATA_TABLE_DEVICE_PERCENT_INDEX);
-        dataTable.setCell(
-            v, DATA_TABLE_CUMULATIVE_DEVICE_PERCENT_INDEX, sumOfDevice);
-        sumOfHost += dataTable.getValue(v, DATA_TABLE_HOST_PERCENT_INDEX);
-        dataTable.setCell(
-            v, DATA_TABLE_CUMULATIVE_HOST_PERCENT_INDEX, sumOfHost);
-      }
-    } else {
-      for (const [index, v] of sortedIndex.entries()) {
-        dataTable.setCell(v, DATA_TABLE_RANK_INDEX, index + 1);
-        sumOfDevice += dataTable.getValue(v, DATA_TABLE_DEVICE_PERCENT_INDEX);
-        if (sumOfDevice > 100) {
-          sumOfDevice = 100;
-        }
-        dataTable.setCell(
-            v, DATA_TABLE_CUMULATIVE_DEVICE_PERCENT_INDEX, sumOfDevice);
-        sumOfHost += dataTable.getValue(v, DATA_TABLE_HOST_PERCENT_INDEX);
-        if (sumOfHost > 100) {
-          sumOfHost = 100;
-        }
-        dataTable.setCell(
-            v, DATA_TABLE_CUMULATIVE_HOST_PERCENT_INDEX, sumOfHost);
-      }
-      if (!this.sortAscending &&
-          (this.sortColumn === DATA_VIEW_CUMULATIVE_DEVICE_PERCENT_INDEX ||
-           this.sortColumn === DATA_VIEW_CUMULATIVE_HOST_PERCENT_INDEX)) {
-        let sumOfPercent =
-            this.sortColumn === DATA_VIEW_CUMULATIVE_DEVICE_PERCENT_INDEX ?
-            sumOfDevice :
-            sumOfHost;
-        const index =
-            this.sortColumn === DATA_VIEW_CUMULATIVE_DEVICE_PERCENT_INDEX ?
-            DATA_TABLE_CUMULATIVE_DEVICE_PERCENT_INDEX :
-            DATA_TABLE_CUMULATIVE_HOST_PERCENT_INDEX;
-        for (const v of sortedIndex) {
-          dataTable.setCell(v, index, sumOfPercent);
-          sumOfPercent -= dataTable.getValue(v, index - 1);
-          if (sumOfPercent < 0) {
-            sumOfPercent = 0;
-          }
+        dataTable.setCell(v, index, sumOfPercent);
+        sumOfPercent -= dataTable.getValue(v, index - 1);
+        if (sumOfPercent < 0) {
+          sumOfPercent = 0;
         }
       }
     }
@@ -308,6 +423,9 @@ export class StatsTableDataProvider extends DefaultDataProvider {
   formatDiffTable(dataTable: google.visualization.DataTable):
       google.visualization.DataView {
     const dataView = new google.visualization.DataView(dataTable);
+    if (this.sortColumn >= dataTable.getNumberOfColumns()) {
+      this.resetSort();
+    }
     if (this.sortColumn >= 0) {
       const sortedIndex = dataTable.getSortedRows({
         column: this.sortColumn,

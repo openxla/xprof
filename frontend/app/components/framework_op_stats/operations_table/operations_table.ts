@@ -44,9 +44,7 @@ export class OperationsTable implements OnChanges {
       this.title = '';
     }
     this.dataProvider.hasDiff = this.hasDiff;
-    if (this.hasDiff && this.diffData) {
-      this.dataProvider.setDiffData(this.diffData);
-    }
+    this.dataProvider.setDiffData(this.hasDiff ? this.diffData : null);
     this.dataProvider.opExecutor = this.opExecutor;
     this.dataInfo = {
       ...this.dataInfo,

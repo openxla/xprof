@@ -146,6 +146,41 @@ void AddCompleteEventTrack(xprof::TraceDataResponse& frame,
   }
 }
 
+struct CompleteSeriesFieldLengths {
+  int num_deltas = 0;
+  int num_durations = 0;
+  int num_event_metadata = 0;
+  int num_name_refs = 0;
+  uint32_t fallback_name_ref = 1;
+  uint32_t explicit_name_ref = 2;
+  uint64_t step_ps = 1'000'000'000ULL;
+  uint64_t duration_ps = 500'000'000ULL;
+};
+
+void AddCompleteEventTrackWithLengths(
+    xprof::TraceDataResponse& frame, xprof::Process& proc, uint32_t tid,
+    absl::string_view thread_name, const CompleteSeriesFieldLengths& lengths) {
+  xprof::Thread* thread = proc.add_threads();
+  thread->set_id(tid);
+  thread->set_name(thread_name);
+  xprof::TraceEventSeries* series = frame.add_complete_events();
+  series->mutable_metadata()->set_process_id(proc.id());
+  series->mutable_metadata()->set_thread_id(tid);
+  series->mutable_metadata()->set_name_ref(lengths.fallback_name_ref);
+  for (int i = 0; i < lengths.num_deltas; ++i) {
+    series->add_deltas(lengths.step_ps);
+  }
+  for (int i = 0; i < lengths.num_durations; ++i) {
+    series->add_durations(lengths.duration_ps);
+  }
+  for (int i = 0; i < lengths.num_event_metadata; ++i) {
+    series->add_event_metadata()->set_serial(static_cast<uint32_t>(i + 1));
+  }
+  for (int i = 0; i < lengths.num_name_refs; ++i) {
+    series->add_name_refs(lengths.explicit_name_ref);
+  }
+}
+
 // Builds, serializes, and Zstd-compresses a single-event TraceDataResponse.
 absl::StatusOr<CompressedTestFrame> CompressSingleEventFrame(
     absl::string_view event_name) {
@@ -1908,6 +1943,179 @@ TEST(TracePbEventParserIncrementalTest,
 
   EXPECT_THAT(GetEntryNames(timeline.timeline_data()),
               ::testing::ElementsAre("op_f0"));
+}
+
+void ReplayOmittedAndTruncatedTracks(uint64_t end_ps, int total_events,
+                                     int truncated_len,
+                                     std::pair<double, double> replay_range,
+                                     int step_budget,
+                                     std::optional<size_t> max_uncompacted,
+                                     Timeline& timeline) {
+  xprof::TraceDataResponse frame;
+  frame.set_full_timespan_start_ps(0ULL);
+  frame.set_full_timespan_end_ps(end_ps);
+  frame.add_interned_strings("");
+  frame.add_interned_strings("fallback_op");
+  frame.add_interned_strings("explicit_op");
+  xprof::Process* proc = frame.mutable_metadata()->add_processes();
+  proc->set_id(1);
+  proc->set_name("host:0 /device:TPU:0");
+  AddCompleteEventTrackWithLengths(frame, *proc, /*tid=*/10, "Omitted",
+                                   {.num_deltas = total_events});
+  AddCompleteEventTrackWithLengths(frame, *proc, /*tid=*/11, "Truncated",
+                                   {.num_deltas = total_events,
+                                    .num_durations = truncated_len,
+                                    .num_event_metadata = truncated_len,
+                                    .num_name_refs = truncated_len});
+  const absl::StatusOr<std::string> compressed =
+      CompressTraceDataResponse(frame);
+  ASSERT_TRUE(compressed.ok()) << compressed.status();
+  DataProvider data_provider;
+  if (max_uncompacted.has_value()) {
+    timeline.set_max_uncompacted_overview_entries_for_test(*max_uncompacted);
+  }
+  BeginIncrementalTraceEvents(std::nullopt, data_provider, timeline);
+  AppendCompressedTraceEventsIncremental(
+      reinterpret_cast<uintptr_t>(compressed->data()), compressed->size());
+  while (StepIncrementalTraceEvents(step_budget, data_provider, timeline)) {
+  }
+  EXPECT_FALSE(FinishIncrementalTraceEvents(data_provider, timeline));
+  ASSERT_TRUE(HasCachedTraceEventsIncremental());
+  BeginIncrementalTraceEvents(replay_range, data_provider, timeline);
+  while (StepIncrementalTraceEvents(step_budget, data_provider, timeline)) {
+  }
+  EXPECT_FALSE(FinishIncrementalTraceEvents(data_provider, timeline));
+}
+
+std::vector<double> GetEntryTotalTimes(const FlameChartTimelineData& data) {
+  std::vector<double> totals;
+  totals.reserve(data.total_events());
+  for (size_t i = 0; i < data.total_events(); ++i) {
+    totals.push_back(data.EntryTotalUs(i));
+  }
+  return totals;
+}
+
+std::vector<std::string> GetEntryUids(const FlameChartTimelineData& data) {
+  std::vector<std::string> uids;
+  uids.reserve(data.total_events());
+  for (size_t i = 0; i < data.total_events(); ++i) {
+    const auto args = data.GetEntryArgs(i);
+    const auto it = args.find("uid");
+    uids.push_back(it != args.end() ? it->second : "");
+  }
+  return uids;
+}
+
+TEST(TracePbEventParserIncrementalTest,
+     BlockCacheHandlesEmptyAndTruncatedOptionalFieldsOnSmallTrack) {
+  using ::testing::ElementsAre;
+  IncrementalCacheCleanup cleanup_guard;
+  ColorPalette palette = ColorPalette::Default();
+  Timeline timeline(palette);
+  ASSERT_NO_FATAL_FAILURE(ReplayOmittedAndTruncatedTracks(
+      10'000'000'000ULL, /*total_events=*/3, /*truncated_len=*/2, {0.0, 10.0},
+      5000, /*max_uncompacted=*/2, timeline));
+  const FlameChartTimelineData& data = timeline.timeline_data();
+  ASSERT_EQ(data.total_events(), 6u);
+  EXPECT_THAT(GetEntryNames(data),
+              ElementsAre("fallback_op", "fallback_op", "fallback_op",
+                          "explicit_op", "explicit_op", "fallback_op"));
+  EXPECT_THAT(GetEntryTotalTimes(data),
+              ElementsAre(0.0, 0.0, 0.0, 500.0, 500.0, 0.0));
+  EXPECT_THAT(GetEntryUids(data), ElementsAre("", "", "", "1", "2", ""));
+  EXPECT_TRUE(data.flow_lines.empty());
+}
+
+TEST(TracePbEventParserIncrementalTest,
+     BlockCacheHandlesOmittedAndTruncatedFieldsOnLargeOverviewTrackAndReplay) {
+  using ::testing::ElementsAre;
+  IncrementalCacheCleanup cleanup_guard;
+  ColorPalette palette = ColorPalette::Default();
+  Timeline timeline(palette);
+  constexpr int kLargeTrackEvents = 8200;
+  // Zoom replay covering events 8194..8199 (timestamps 8195..8200 ms).
+  // Cap at 200'000 to stay on the in-memory block-cache path.
+  ASSERT_NO_FATAL_FAILURE(ReplayOmittedAndTruncatedTracks(
+      9'000'000'000'000ULL, kLargeTrackEvents, kLargeTrackEvents - 5,
+      {8194.6, 8201.0}, 50000, /*max_uncompacted=*/200'000, timeline));
+  const FlameChartTimelineData& data = timeline.timeline_data();
+  ASSERT_EQ(data.total_events(), 12u);
+  EXPECT_THAT(
+      GetEntryNames(data),
+      ElementsAre("fallback_op", "fallback_op", "fallback_op", "fallback_op",
+                  "fallback_op", "fallback_op", "explicit_op", "fallback_op",
+                  "fallback_op", "fallback_op", "fallback_op", "fallback_op"));
+  EXPECT_THAT(GetEntryTotalTimes(data),
+              ElementsAre(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 500.0, 0.0, 0.0, 0.0,
+                          0.0, 0.0));
+  EXPECT_THAT(GetEntryUids(data),
+              ElementsAre("", "", "", "", "", "", "8195", "", "", "", "", ""));
+  EXPECT_TRUE(data.flow_lines.empty());
+}
+
+TEST(TracePbEventParserIncrementalTest,
+     BlockCachePreservesSparseEventMetadataIndicesOnReplay) {
+  using ::testing::ElementsAre;
+  IncrementalCacheCleanup cleanup_guard;
+  ColorPalette palette = ColorPalette::Default();
+  Timeline timeline(palette);
+
+  xprof::TraceDataResponse frame;
+  frame.set_full_timespan_start_ps(0ULL);
+  frame.set_full_timespan_end_ps(10'000'000'000ULL);
+  frame.add_interned_strings("");
+  frame.add_interned_strings("op");
+  xprof::Process* proc = frame.mutable_metadata()->add_processes();
+  proc->set_id(1);
+  proc->set_name("host:0 /device:TPU:0");
+  xprof::Thread* thread = proc->add_threads();
+  thread->set_id(10);
+  thread->set_name("SparseMeta");
+  xprof::TraceEventSeries* series = frame.add_complete_events();
+  series->mutable_metadata()->set_process_id(1);
+  series->mutable_metadata()->set_thread_id(10);
+  series->mutable_metadata()->set_name_ref(1);
+  for (int i = 0; i < 4; ++i) {
+    series->add_deltas(1'000'000'000ULL);
+    series->add_durations(500'000'000ULL);
+    series->add_name_refs(1);
+  }
+  series->add_event_metadata_indices(1);
+  xprof::TraceEventMetadata* meta1 = series->add_event_metadata();
+  meta1->set_serial(101);
+  meta1->set_flow_id(77);
+  meta1->set_flow_category(1);
+  series->add_event_metadata_indices(3);
+  xprof::TraceEventMetadata* meta3 = series->add_event_metadata();
+  meta3->set_serial(303);
+  meta3->set_flow_id(77);
+  meta3->set_flow_category(1);
+
+  const absl::StatusOr<std::string> compressed =
+      CompressTraceDataResponse(frame);
+  ASSERT_TRUE(compressed.ok()) << compressed.status();
+
+  DataProvider data_provider;
+  timeline.set_max_uncompacted_overview_entries_for_test(2);
+  BeginIncrementalTraceEvents(std::nullopt, data_provider, timeline);
+  AppendCompressedTraceEventsIncremental(
+      reinterpret_cast<uintptr_t>(compressed->data()), compressed->size());
+  while (StepIncrementalTraceEvents(5000, data_provider, timeline)) {
+  }
+  EXPECT_FALSE(FinishIncrementalTraceEvents(data_provider, timeline));
+  ASSERT_TRUE(HasCachedTraceEventsIncremental());
+
+  BeginIncrementalTraceEvents(std::make_pair(0.0, 10.0), data_provider,
+                              timeline);
+  while (StepIncrementalTraceEvents(5000, data_provider, timeline)) {
+  }
+  EXPECT_FALSE(FinishIncrementalTraceEvents(data_provider, timeline));
+
+  const FlameChartTimelineData& data = timeline.timeline_data();
+  ASSERT_EQ(data.total_events(), 4u);
+  EXPECT_THAT(GetEntryUids(data), ElementsAre("", "101", "", "303"));
+  EXPECT_EQ(data.flow_lines.size(), 1u);
 }
 
 #ifdef __EMSCRIPTEN__

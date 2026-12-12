@@ -39,6 +39,13 @@ cc_library(
 
 cc_binary(
     name = "libpywrap_events_db_c_api.so",
+    additional_linker_inputs = [":pywrap_events_db_c_api.lds"],
+    linkopts = select({
+        "@platforms//os:linux": [
+            "-Wl,--version-script=$(execpath :pywrap_events_db_c_api.lds)",
+        ],
+        "//conditions:default": [],
+    }),
     linkshared = True,
     deps = [":pywrap_events_db_c_api"],
 )

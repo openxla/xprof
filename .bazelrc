@@ -1,12 +1,19 @@
 # bazel configurations for tensorboard plugin build.
+common --enable_platform_specific_config
 build --repo_env=TF_PYTHON_VERSION=3.10
 build --experimental_repo_remote_exec
-build --cxxopt=-std=c++17
-build --host_cxxopt=-std=c++17
 build --noenable_bzlmod
 
 build --incompatible_enable_cc_toolchain_resolution
 build --repo_env USE_HERMETIC_CC_TOOLCHAIN=1
+
+# Use LLVM 22 with static libc++ so Linux C++20 wheels stay manylinux_2_27.
+build:linux --repo_env=LLVM_VERSION=22
+build:linux --repo_env=SYSROOT_DIST=linux_glibc_2_27
+build:linux --@rules_ml_toolchain//common:stdlib=libc++
+build:linux --@rules_ml_toolchain//common:static_libcxx=true
+build:linux --cxxopt=-std=c++20
+build:linux --host_cxxopt=-std=c++20
 
 # TODO: Migrate for https://github.com/bazelbuild/bazel/issues/7260
 build:clang_local --noincompatible_enable_cc_toolchain_resolution
@@ -14,6 +21,8 @@ build:clang_local --repo_env USE_HERMETIC_CC_TOOLCHAIN=0
 
 build:macos --apple_platform_type=macos
 build:macos --copt=-DGRPC_BAZEL_BUILD
+build:macos --cxxopt=-std=c++20
+build:macos --host_cxxopt=-std=c++20
 
 # Bazel 7.0.0 no longer supports dynamic symbol lookup on macOS. To resolve
 # undefined symbol errors in macOS arm64 builds, explicitly add the necessary
@@ -56,6 +65,8 @@ build:ci_windows_amd64 --enable_runfiles
 
 # Fixes C++17 and /FORCE:MULTIPLE for clang-cl without passing raw MSVC flags into WASM cross-compilation toolchain.
 # Inject MSVC flags via environment variables that emcc seamlessly ignores
+# TODO: Switch Windows to /std:c++20 once @xla includes the riegeli C++20 fix
+# (third_party/riegeli/binary_search_cxx20.patch).
 build:ci_windows_amd64 --action_env=_CL_="/std:c++17 /Zc:__cplusplus"
 build:ci_windows_amd64 --host_action_env=_CL_="/std:c++17 /Zc:__cplusplus"
 build:ci_windows_amd64 --copt=-D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH
@@ -101,9 +112,11 @@ build:rbe_base --spawn_strategy=remote,worker,standalone,local
 build:rbe_base --remote_download_toplevel
 test:rbe_base --test_env=USER=anon
 
-build:rbe_linux --extra_execution_platforms="@ubuntu20.04-clang_manylinux2014-cuda12.3-cudnn9.1_config_platform//:platform"
-build:rbe_linux --host_platform="@ubuntu20.04-clang_manylinux2014-cuda12.3-cudnn9.1_config_platform//:platform"
-build:rbe_linux --platforms="@ubuntu20.04-clang_manylinux2014-cuda12.3-cudnn9.1_config_platform//:platform"
+# Hermetic clang-22 (LLVM_VERSION=22 above) requires GLIBC_2.34 on the
+# execution host; the target sysroot stays glibc 2.27.
+build:rbe_linux --extra_execution_platforms="@ml_build_config_platform//:platform"
+build:rbe_linux --host_platform="@ml_build_config_platform//:platform"
+build:rbe_linux --platforms="@ml_build_config_platform//:platform"
 build:rbe_linux --config=rbe_base
 build:rbe_linux --action_env=PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/usr/local/go/bin"
 # Non-rbe settings we should include because we do not run configure
@@ -149,8 +162,8 @@ build:wasm --cpu=wasm
 build:wasm --host_crosstool_top=@bazel_tools//tools/cpp:toolchain
 build:wasm --copt=-msimd128
 build:wasm --copt=-Wno-unused-command-line-argument
-build:wasm --cxxopt=-std=c++17
-build:wasm --host_cxxopt=-std=c++17
+build:wasm --cxxopt=-std=c++20
+build:wasm --host_cxxopt=-std=c++20
 
 # #############################################################################
 # Cache options below.

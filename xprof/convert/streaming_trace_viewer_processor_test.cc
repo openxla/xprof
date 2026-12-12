@@ -794,6 +794,128 @@ TEST_F(StreamingTraceViewerProcessorTest,
   }
 }
 
+TEST_F(StreamingTraceViewerProcessorTest,
+       EnsureTraceEventsSstablesLazyLoadsAndSanitizesWriteErrors) {
+  std::string events_path = file::JoinPath(session_dir_, "host1.SSTABLE");
+  std::string metadata_path =
+      file::JoinPath(session_dir_, "host1.metadata.SSTABLE");
+  std::string trie_path = file::JoinPath(session_dir_, "host1.trie.SSTABLE");
+  XSpace space = CreateTestXSpace(2);
+  int load_count = 0;
+  auto load_fn = [&](google::protobuf::Arena* arena) -> absl::StatusOr<const XSpace*> {
+    ++load_count;
+    XSpace* copy = google::protobuf::Arena::Create<XSpace>(arena);
+    *copy = space;
+    return copy;
+  };
+
+  // Cache miss invokes loader once and publishes all three tables.
+  TF_EXPECT_OK(EnsureTraceEventsSstables("host1", events_path, metadata_path,
+                                         trie_path, load_fn));
+  EXPECT_EQ(load_count, 1);
+
+  // Cache hit skips loader completely.
+  TF_EXPECT_OK(EnsureTraceEventsSstables("host1", events_path, metadata_path,
+                                         trie_path, load_fn));
+  EXPECT_EQ(load_count, 1);
+
+  // Missing auxiliary table forces regeneration.
+  TF_ASSERT_OK(tsl::Env::Default()->DeleteFile(trie_path));
+  TF_EXPECT_OK(EnsureTraceEventsSstables("host1", events_path, metadata_path,
+                                         trie_path, load_fn));
+  EXPECT_EQ(load_count, 2);
+  TF_EXPECT_OK(tsl::Env::Default()->FileExists(trie_path));
+
+  // Write error to a missing directory is sanitized without exposing paths.
+  std::string missing_dir = file::JoinPath(session_dir_, "no_such_subdir");
+  absl::Status write_status = EnsureTraceEventsSstables(
+      "host1", file::JoinPath(missing_dir, "host1.SSTABLE"),
+      file::JoinPath(missing_dir, "host1.metadata.SSTABLE"),
+      file::JoinPath(missing_dir, "host1.trie.SSTABLE"), load_fn);
+  EXPECT_FALSE(write_status.ok());
+  EXPECT_THAT(write_status.message(),
+              HasSubstr("Failed to write trace cache files."));
+  EXPECT_THAT(write_status.message(), ::testing::Not(HasSubstr(session_dir_)));
+}
+
+TEST_F(StreamingTraceViewerProcessorTest,
+       EnsureTraceEventsSstablesDeletesStalePrimarySentinelBeforePublish) {
+  tsl::Env* env = tsl::Env::Default();
+  std::string events_path = file::JoinPath(session_dir_, "host1.SSTABLE");
+  std::string metadata_path =
+      file::JoinPath(session_dir_, "host1.metadata.SSTABLE");
+  std::string trie_path = file::JoinPath(session_dir_, "host1.trie.SSTABLE");
+  XSpace space = CreateTestXSpace(2);
+  auto load_fn = [&](google::protobuf::Arena* arena) -> absl::StatusOr<const XSpace*> {
+    XSpace* copy = google::protobuf::Arena::Create<XSpace>(arena);
+    *copy = space;
+    return copy;
+  };
+
+  // Partial cache: stale primary .SSTABLE exists while trie is missing and
+  // metadata publish is blocked by a non-empty directory. The stale primary
+  // sentinel must be removed before attempting to publish metadata so no
+  // lock-free reader can observe torn tables.
+  TF_ASSERT_OK(tsl::WriteStringToFile(env, events_path, "stale primary"));
+  TF_ASSERT_OK(env->CreateDir(metadata_path));
+  std::string blocker = file::JoinPath(metadata_path, "keep.txt");
+  TF_ASSERT_OK(tsl::WriteStringToFile(env, blocker, "occupied"));
+
+  absl::Status blocked_status = EnsureTraceEventsSstables(
+      "host1", events_path, metadata_path, trie_path, load_fn);
+  EXPECT_FALSE(blocked_status.ok());
+  EXPECT_THAT(blocked_status.message(),
+              HasSubstr("Failed to write trace cache files."));
+  EXPECT_TRUE(absl::IsNotFound(env->FileExists(events_path)));
+
+  // Remove the blocking directory and restore a stale primary sentinel;
+  // regeneration must safely replace it with valid tables.
+  TF_ASSERT_OK(env->DeleteFile(blocker));
+  TF_ASSERT_OK(env->DeleteDir(metadata_path));
+  TF_ASSERT_OK(tsl::WriteStringToFile(env, events_path, "stale primary"));
+
+  TF_EXPECT_OK(EnsureTraceEventsSstables("host1", events_path, metadata_path,
+                                         trie_path, load_fn));
+  TF_EXPECT_OK(env->FileExists(events_path));
+  TF_EXPECT_OK(env->FileExists(metadata_path));
+  TF_EXPECT_OK(env->FileExists(trie_path));
+  std::string published_bytes;
+  TF_ASSERT_OK(tsl::ReadFileToString(env, events_path, &published_bytes));
+  EXPECT_NE(published_bytes, "stale primary");
+}
+
+TEST_F(StreamingTraceViewerProcessorTest,
+       EnsureTraceEventsSstablesForHostResolvesAndValidatesHostIndex) {
+  XSpace space = CreateTestXSpace(2);
+  std::string xspace_path = file::JoinPath(session_dir_, "host1.xplane.pb");
+  TF_ASSERT_OK(xprof::WriteBinaryProto(xspace_path, space));
+  TF_ASSERT_OK_AND_ASSIGN(
+      SessionSnapshot snapshot,
+      SessionSnapshot::Create({xspace_path}, /*xspaces=*/std::nullopt));
+
+  TF_ASSERT_OK_AND_ASSIGN(
+      tensorflow::profiler::TraceEventsLevelDbFilePaths paths,
+      EnsureTraceEventsSstablesForHost(snapshot, /*host_index=*/0));
+  tsl::Env* env = tsl::Env::Default();
+  TF_EXPECT_OK(env->FileExists(paths.trace_events_file_path));
+  TF_EXPECT_OK(env->FileExists(paths.trace_events_metadata_file_path));
+  TF_EXPECT_OK(env->FileExists(paths.trace_events_prefix_trie_file_path));
+
+  EXPECT_THAT(EnsureTraceEventsSstablesForHost(snapshot, /*host_index=*/-1),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+  EXPECT_THAT(EnsureTraceEventsSstablesForHost(snapshot, /*host_index=*/1),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+
+  std::vector<std::unique_ptr<XSpace>> preloaded;
+  preloaded.push_back(std::make_unique<XSpace>(space));
+  TF_ASSERT_OK_AND_ASSIGN(
+      SessionSnapshot preloaded_snapshot,
+      SessionSnapshot::Create({xspace_path}, std::move(preloaded)));
+  EXPECT_THAT(
+      EnsureTraceEventsSstablesForHost(preloaded_snapshot, /*host_index=*/0),
+      StatusIs(absl::StatusCode::kUnimplemented));
+}
+
 TEST_F(StreamingTraceViewerProcessorTest, ReduceWithEventName) {
   XSpace space = CreateTestXSpace(2);
   absl::flat_hash_map<std::string, XSpace> host_xspaces = {{"host1", space}};

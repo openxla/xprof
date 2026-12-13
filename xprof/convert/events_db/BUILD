@@ -131,6 +131,36 @@ cc_test(
 )
 
 cc_library(
+    name = "parse_task_runner",
+    srcs = ["parse_task_runner.cc"],
+    hdrs = ["parse_task_runner.h"],
+    deps = [
+        ":record_consumer",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/types:span",
+        "@org_xprof//xprof/convert:executor_interface",
+    ],
+)
+
+cc_test(
+    name = "parse_task_runner_test",
+    srcs = ["parse_task_runner_test.cc"],
+    deps = [
+        ":parse_task_runner",
+        ":record_consumer",
+        ":schema",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_matchers",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/synchronization",
+        "@com_google_googletest//:gtest_main",
+        "@org_xprof//xprof/convert:executor_factory",
+        "@org_xprof//xprof/convert:executor_interface",
+    ],
+)
+
+cc_library(
     name = "custom_trace_parser",
     srcs = ["custom_trace_parser.cc"],
     hdrs = ["custom_trace_parser.h"],
@@ -320,11 +350,11 @@ cc_library(
         ":event_utils",
         ":gpu_trace_parser",
         ":host_trace_parser",
+        ":parse_task_runner",
         ":record_consumer",
         ":schema",
         ":tpu_trace_parser",
         "@com_google_absl//absl/container:flat_hash_map",
-        "@com_google_absl//absl/functional:function_ref",
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/strings",

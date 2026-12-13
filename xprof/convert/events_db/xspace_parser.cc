@@ -12,14 +12,12 @@ limitations under the License.
 
 #include "xprof/convert/events_db/xspace_parser.h"
 
-#include <atomic>
 #include <cstdint>
 #include <memory>
 #include <utility>
 #include <vector>
 
 #include "absl/container/flat_hash_map.h"
-#include "absl/functional/function_ref.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/str_cat.h"
@@ -33,6 +31,7 @@ limitations under the License.
 #include "xprof/convert/events_db/event_utils.h"
 #include "xprof/convert/events_db/gpu_trace_parser.h"
 #include "xprof/convert/events_db/host_trace_parser.h"
+#include "xprof/convert/events_db/parse_task_runner.h"
 #include "xprof/convert/events_db/record_consumer.h"
 #include "xprof/convert/events_db/schema.h"
 #include "xprof/convert/events_db/tpu_trace_parser.h"
@@ -141,68 +140,32 @@ absl::StatusOr<ParseStatus> ParseXSpace(
     return absl::InvalidArgumentError("executor_factory returned nullptr.");
   }
 
-  std::atomic<bool> stopped_early = false;
-  std::atomic<bool> failure_occurred = false;
-  absl::Status failure_status = absl::OkStatus();
-
-  const auto wrapped_consumer =
-      [&](Record& record) -> absl::StatusOr<StepControl> {
-    if (stopped_early.load(std::memory_order_relaxed)) {
-      return StepControl::kStop;
-    }
-    return consumer(record);
-  };
-
-  const auto run_plane =
-      [&](absl::FunctionRef<absl::StatusOr<ParseStatus>()> parse_fn) {
-        if (stopped_early.load(std::memory_order_relaxed)) return;
-        absl::StatusOr<ParseStatus> status = parse_fn();
-        if (!status.ok() || *status == ParseStatus::kStoppedEarly) {
-          stopped_early.store(true, std::memory_order_relaxed);
-        }
-        if (!status.ok() &&
-            !failure_occurred.exchange(true, std::memory_order_relaxed)) {
-          failure_status.Update(status.status());
-        }
-      };
+  std::vector<internal::ParseTask> tasks;
+  tasks.reserve((planes.host_trace != nullptr ? 1 : 0) +
+                planes.custom_traces.size() + planes.device_traces.size());
 
   if (planes.host_trace != nullptr) {
-    executor->Execute([&] {
-      run_plane([&] {
-        return internal::ParseHostTrace(*planes.host_trace, group_metadata_map,
-                                        indices, wrapped_consumer);
-      });
+    tasks.push_back([&](RecordConsumerRef ref) {
+      return internal::ParseHostTrace(*planes.host_trace, group_metadata_map,
+                                      indices, ref);
     });
   }
 
   for (const tensorflow::profiler::XPlane* plane : planes.custom_traces) {
-    executor->Execute([&, plane] {
-      run_plane([&] {
-        return internal::ParseCustomTrace(*plane, indices, wrapped_consumer);
-      });
+    tasks.push_back([&, plane](RecordConsumerRef ref) {
+      return internal::ParseCustomTrace(*plane, indices, ref);
     });
   }
 
   for (const DevicePlane& device_plane : planes.device_traces) {
-    executor->Execute([&, device_plane] {
-      run_plane([&] {
-        return ParseDeviceTrace(device_plane, active_hlo_map,
-                                group_metadata_map, indices, wrapped_consumer);
-      });
+    tasks.push_back([&, device_plane](RecordConsumerRef ref) {
+      return ParseDeviceTrace(device_plane, active_hlo_map, group_metadata_map,
+                              indices, ref);
     });
   }
 
-  executor->JoinAll();
-
-  absl::StatusOr<ParseStatus> result;
-  if (failure_occurred.load(std::memory_order_relaxed)) {
-    result = std::move(failure_status);
-  } else if (stopped_early.load(std::memory_order_relaxed)) {
-    result = ParseStatus::kStoppedEarly;
-  } else {
-    result = ParseStatus::kComplete;
-  }
-
+  absl::StatusOr<ParseStatus> result =
+      internal::RunParseTasks(*executor, consumer, tasks);
   TF_RETURN_IF_ERROR(consumer.Finalize(result));
   return result;
 }

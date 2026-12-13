@@ -130,6 +130,24 @@ constexpr bool kHasFinalizeWithResult = HasFinalizeWithResult<T>::value;
 //     temporary files on failure.
 //   - `Finalize()` -> `absl::Status` or `void`:
 //     Is called only on successful parsing (`result.ok()`).
+//
+// To stream multiple parses into a single consumer and finalize once at the
+// end, pass `RecordConsumerRef(consumer).WithoutFinalize()` to each parse,
+// combine their outcomes (first error wins; otherwise `kStoppedEarly` if any
+// parse stopped early, else `kComplete`), and invoke
+// `Finalize(combined_result)` once on the original
+// `RecordConsumerRef(consumer)` so the dispatch rules above still apply (e.g.,
+// parameterless `Finalize()` is skipped on error):
+//
+//   RecordConsumerRef ref(consumer);
+//   absl::StatusOr<ParseStatus> r1 = Parse(a, ref.WithoutFinalize());
+//   absl::StatusOr<ParseStatus> r2 = Parse(b, ref.WithoutFinalize());
+//   RETURN_IF_ERROR(ref.Finalize(Combine(r1, r2)));
+//
+// Note: Because the converting constructor intentionally accepts arbitrary
+// consumer types without probing their members during overload resolution,
+// callers must not overload a function on a `RecordConsumerRef` parameter
+// against another implicitly convertible parameter.
 class RecordConsumerRef {
  public:
   template <typename T, typename = std::enable_if_t<!std::is_same_v<
@@ -200,7 +218,25 @@ class RecordConsumerRef {
     return finalize_fn_(target_, result);
   }
 
+  // Returns a view of the same consumer whose `Finalize` is a no-op returning
+  // `absl::OkStatus()`. Callers streaming multiple parses into one consumer can
+  // pass `WithoutFinalize()` to each parse and finalize the consumer once after
+  // all parses finish.
+  RecordConsumerRef WithoutFinalize() const noexcept {
+    return RecordConsumerRef(
+        target_, consume_fn_,
+        [](void*, const absl::StatusOr<ParseStatus>&) -> absl::Status {
+          return absl::OkStatus();
+        });
+  }
+
  private:
+  RecordConsumerRef(
+      void* target, absl::StatusOr<StepControl> (*consume_fn)(void*, Record&),
+      absl::Status (*finalize_fn)(void*,
+                                  const absl::StatusOr<ParseStatus>&)) noexcept
+      : target_(target), consume_fn_(consume_fn), finalize_fn_(finalize_fn) {}
+
   void* target_;
   absl::StatusOr<StepControl> (*consume_fn_)(void*, Record&);
   absl::Status (*finalize_fn_)(void*, const absl::StatusOr<ParseStatus>&);

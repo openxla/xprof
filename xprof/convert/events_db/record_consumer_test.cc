@@ -375,5 +375,81 @@ TEST(RecordConsumerRefTest, CopyAndMoveSemantics) {
   EXPECT_EQ(count, 1);
 }
 
+TEST(RecordConsumerRefTest, WithoutFinalizeSkipsFinalizeAndForwardsConsume) {
+  struct TrackingConsumer {
+    int consume_calls = 0;
+    int finalize_calls = 0;
+    absl::StatusOr<StepControl> next_consume = StepControl::kContinue;
+
+    absl::StatusOr<StepControl> Consume(Record&) {
+      ++consume_calls;
+      return next_consume;
+    }
+
+    absl::Status Finalize(const absl::StatusOr<ParseStatus>&) {
+      ++finalize_calls;
+      return absl::InternalError("should not be called via WithoutFinalize");
+    }
+  };
+
+  TrackingConsumer consumer;
+  RecordConsumerRef ref(consumer);
+  RecordConsumerRef no_finalize = ref.WithoutFinalize();
+  Record record;
+
+  EXPECT_THAT(no_finalize(record), IsOkAndHolds(Eq(StepControl::kContinue)));
+  consumer.next_consume = StepControl::kStop;
+  EXPECT_THAT(no_finalize.Consume(record),
+              IsOkAndHolds(Eq(StepControl::kStop)));
+  consumer.next_consume = absl::DataLossError("consume failure");
+  EXPECT_THAT(no_finalize.Consume(record),
+              StatusIs(absl::StatusCode::kDataLoss, "consume failure"));
+  EXPECT_EQ(consumer.consume_calls, 3);
+
+  EXPECT_OK(no_finalize.Finalize(ParseStatus::kComplete));
+  EXPECT_OK(no_finalize.Finalize(ParseStatus::kStoppedEarly));
+  EXPECT_OK(no_finalize.Finalize(absl::InternalError("parse error")));
+  EXPECT_OK(no_finalize.WithoutFinalize().Finalize(ParseStatus::kComplete));
+  EXPECT_EQ(consumer.finalize_calls, 0);
+
+  // The original ref still invokes Finalize.
+  EXPECT_THAT(ref.Finalize(ParseStatus::kComplete),
+              StatusIs(absl::StatusCode::kInternal));
+  EXPECT_EQ(consumer.finalize_calls, 1);
+}
+
+TEST(RecordConsumerRefTest, WithoutFinalizeSkipsParameterlessFinalize) {
+  struct ParameterlessConsumer {
+    int consume_calls = 0;
+    int finalize_calls = 0;
+
+    absl::StatusOr<StepControl> operator()(Record&) {
+      ++consume_calls;
+      return StepControl::kContinue;
+    }
+
+    absl::Status Finalize() {
+      ++finalize_calls;
+      return absl::OkStatus();
+    }
+  };
+
+  ParameterlessConsumer consumer;
+  RecordConsumerRef ref(consumer);
+  Record record;
+
+  // Simulate two streamed parses sharing one consumer before finalizing once.
+  RecordConsumerRef streamed = ref.WithoutFinalize();
+  EXPECT_THAT(streamed(record), IsOkAndHolds(Eq(StepControl::kContinue)));
+  EXPECT_OK(streamed.Finalize(ParseStatus::kComplete));
+  EXPECT_THAT(streamed(record), IsOkAndHolds(Eq(StepControl::kContinue)));
+  EXPECT_OK(streamed.Finalize(ParseStatus::kComplete));
+  EXPECT_EQ(consumer.consume_calls, 2);
+  EXPECT_EQ(consumer.finalize_calls, 0);
+
+  EXPECT_OK(ref.Finalize(ParseStatus::kComplete));
+  EXPECT_EQ(consumer.finalize_calls, 1);
+}
+
 }  // namespace
 }  // namespace xprof::events_db

@@ -19290,7 +19290,8 @@ TEST_F(RealTimelineImGuiFixture,
   timeline_.set_data_time_range({0.0, 20000.0});
   timeline_.SetVisibleRange({0.0, 20000.0});
   timeline_.SetTimelineData(std::move(data));
-  EXPECT_GT(timeline_.gpu_flame_instances_count_for_test(),
+  EXPECT_GT(timeline_.gpu_flame_instances_count_for_test(), 0u);
+  EXPECT_LT(timeline_.gpu_flame_instances_count_for_test(),
             static_cast<size_t>(kNumEvents));
 
   // Every event starts at a multiple of 10 us and ends 8 us later, so each MIP
@@ -19390,14 +19391,18 @@ TEST_F(RealTimelineImGuiFixture,
   timeline_.SetVisibleRange({kVisibleStart, 303314.46027});
   timeline_.SetTimelineData(std::move(data));
 
-  // The raw-event instances for the only level are uploaded last. Their hi/lo
-  // pairs must reconstruct both edges to well below a nanosecond.
-  const size_t num_instances = timeline_.gpu_flame_instances_count_for_test();
+  timeline_.set_force_gpu_flame_batch_mode_for_test(true);
+  DrawFrameAndGetBatches(timeline_);
+
+  // Raw instances are packed into the dynamic instance ring at draw time.
+  // Their hi/lo pairs must reconstruct both edges to well below a nanosecond.
+  const size_t num_instances =
+      timeline_.dynamic_raw_flame_instances_count_for_test();
   ASSERT_GE(num_instances, 2u);
   const std::array<float, 4> long_inst =
-      timeline_.gpu_flame_instance_times_for_test(num_instances - 2);
+      timeline_.dynamic_raw_flame_instance_times_for_test(num_instances - 2);
   const std::array<float, 4> short_inst =
-      timeline_.gpu_flame_instance_times_for_test(num_instances - 1);
+      timeline_.dynamic_raw_flame_instance_times_for_test(num_instances - 1);
   auto reconstruct = [](float hi, float lo) {
     return static_cast<double>(hi) + static_cast<double>(lo);
   };
@@ -25123,10 +25128,13 @@ TEST_F(RealTimelineImGuiFixture,
   ImGui::Render();
 
   ASSERT_EQ(timeline_.emitted_gpu_flame_batches_for_test().size(), 1u);
-  EXPECT_EQ(timeline_.emitted_gpu_flame_batches_for_test()[0].first_instance,
-            pyramids[0].raw_gpu_instance_offset);
-  EXPECT_GT(timeline_.emitted_gpu_flame_batches_for_test()[0].instance_count,
+  EXPECT_TRUE(timeline_.emitted_gpu_flame_batches_for_test()[0].is_dynamic);
+  ASSERT_GT(timeline_.emitted_gpu_flame_batches_for_test()[0].instance_count,
             0u);
+  const std::array<float, 4> raw_inst0 =
+      timeline_.dynamic_raw_flame_instance_times_for_test(0);
+  EXPECT_DOUBLE_EQ(static_cast<double>(raw_inst0[0]) + raw_inst0[1], 0.0);
+  EXPECT_DOUBLE_EQ(static_cast<double>(raw_inst0[2]) + raw_inst0[3], 10000.0);
 
   // Phase 2 (MIP paths exercising `FindFirstVisibleTileIterator`):
   // 2a. Compacted overview forces MIP drawing in `DrawEventsForLevel` even when
@@ -25274,27 +25282,31 @@ TEST_F(RealTimelineImGuiFixture,
 
   timeline_.set_force_gpu_flame_batch_mode_for_test(true);
 
-  // Leading NaN-duration marker at i == 0 (start = 0.0) must not be skipped
-  // when the visible range includes 0.0.
+  // Leading NaN-duration marker at i == 0 (start = 0.0) and enclosing rect
+  // `while.2682` at i == 1 must be visible when the visible range includes 0.0.
   timeline_.SetVisibleRange({0.0, 10.0});
   ImGui::NewFrame();
   timeline_.Draw();
   ImGui::Render();
   ASSERT_GE(timeline_.emitted_gpu_flame_batches_for_test().size(), 1u);
-  EXPECT_EQ(timeline_.emitted_gpu_flame_batches_for_test()[0].first_instance,
-            pyramids[0].raw_gpu_instance_offset);
+  EXPECT_TRUE(timeline_.emitted_gpu_flame_batches_for_test()[0].is_dynamic);
+  EXPECT_EQ(timeline_.emitted_gpu_flame_batches_for_test()[0].instance_count,
+            1u);
 
-  // Zooming past i == 0 must skip the leading marker and land on enclosing rect
-  // `while.2682` at i == 1.
+  // Zooming past i == 0 must skip the leading marker and still draw enclosing
+  // rect `while.2682` at i == 1.
   timeline_.SetVisibleRange({6050.0, 6080.0});
   ImGui::NewFrame();
   timeline_.Draw();
   ImGui::Render();
   ASSERT_EQ(timeline_.emitted_gpu_flame_batches_for_test().size(), 1u);
-  EXPECT_EQ(timeline_.emitted_gpu_flame_batches_for_test()[0].first_instance,
-            pyramids[0].raw_gpu_instance_offset + 1);
-  EXPECT_GT(timeline_.emitted_gpu_flame_batches_for_test()[0].instance_count,
-            0u);
+  EXPECT_TRUE(timeline_.emitted_gpu_flame_batches_for_test()[0].is_dynamic);
+  ASSERT_EQ(timeline_.emitted_gpu_flame_batches_for_test()[0].instance_count,
+            1u);
+  const std::array<float, 4> raw_inst0 =
+      timeline_.dynamic_raw_flame_instance_times_for_test(0);
+  EXPECT_DOUBLE_EQ(static_cast<double>(raw_inst0[0]) + raw_inst0[1], 0.0);
+  EXPECT_DOUBLE_EQ(static_cast<double>(raw_inst0[2]) + raw_inst0[3], 10000.0);
 
   // Utilization raw-event scan zoomed past the off-screen NaN marker at t = 50
   // must record only `while.2682` (1.0f per bin), without phantom occupancy.
@@ -25673,8 +25685,14 @@ TEST_F(RealTimelineImGuiFixture,
   timeline_.Draw();
   ImGui::Render();
   ASSERT_EQ(timeline_.emitted_gpu_flame_batches_for_test().size(), 1u);
-  EXPECT_EQ(timeline_.emitted_gpu_flame_batches_for_test()[0].first_instance,
-            pyramids[0].raw_gpu_instance_offset);
+  EXPECT_TRUE(timeline_.emitted_gpu_flame_batches_for_test()[0].is_dynamic);
+  ASSERT_EQ(timeline_.emitted_gpu_flame_batches_for_test()[0].instance_count,
+            static_cast<uint32_t>(1 + kVisibleShortCount));
+  const std::array<float, 4> sparse_inst0 =
+      timeline_.dynamic_raw_flame_instance_times_for_test(0);
+  EXPECT_DOUBLE_EQ(static_cast<double>(sparse_inst0[0]) + sparse_inst0[1], 0.0);
+  EXPECT_DOUBLE_EQ(static_cast<double>(sparse_inst0[2]) + sparse_inst0[3],
+                   100000.0);
 }
 
 TEST(TimelineTest, CalculateAndEmitMetricsUsesPackedColumnsWhenLegacyEmpty) {
@@ -29888,23 +29906,27 @@ TEST_F(RealTimelineImGuiFixture,
     timeline_.SetTimelineData(MakeSingleThreadInternedData(
         kOverLimitEvents, /*step_us=*/2.0, /*dur_us=*/1.0));
     ASSERT_EQ(timeline_.level_mip_pyramids_for_test().size(), 1u);
-    EXPECT_EQ(
-        timeline_.level_mip_pyramids_for_test()[0].raw_gpu_instance_offset,
-        std::numeric_limits<uint32_t>::max());
+    size_t expected_mip_tiles = 0;
+    for (const Timeline::LevelMipLevel& mip :
+         timeline_.level_mip_pyramids_for_test()[0].levels) {
+      expected_mip_tiles += mip.tiles.size();
+    }
+    EXPECT_EQ(timeline_.gpu_flame_instances_count_for_test(),
+              expected_mip_tiles);
     EXPECT_GT(timeline_.gpu_flame_instances_count_for_test(), 0u);
     EXPECT_LT(timeline_.gpu_flame_instances_count_for_test(), kOverLimitEvents);
-    EXPECT_FALSE(timeline_.has_gpu_flame_instance_buffer_for_test());
+    EXPECT_FALSE(timeline_.is_gpu_flame_batching_available_for_test());
     timeline_.set_force_gpu_flame_batch_mode_for_test(true);
-    EXPECT_TRUE(timeline_.has_gpu_flame_instance_buffer_for_test());
+    EXPECT_TRUE(timeline_.is_gpu_flame_batching_available_for_test());
     timeline_.set_force_gpu_flame_batch_mode_for_test(false);
   }
 
   // 2. >400,000 events spread across levels with <64 events each produces zero
-  // GPU instances; drawing with forced GPU batch mode falls back cleanly via
-  // `HasGpuFlameInstanceBuffer() == false`.
+  // static MIP GPU instances, while forced GPU batch mode still streams visible
+  // raw events through the per-frame dynamic viewport ring.
   {
     constexpr size_t kEventsPerLevel = 63;
-    // 400,050 total events across 6,350 levels (> 400,000 raw GPU limit).
+    // 400,050 total events across 6,350 levels (<64 events per level).
     constexpr int kNumLevels = 6350;
     constexpr size_t kTotalEvents = kEventsPerLevel * kNumLevels;
     FlameChartTimelineData wide;
@@ -29923,15 +29945,18 @@ TEST_F(RealTimelineImGuiFixture,
     timeline_.set_force_gpu_flame_batch_mode_for_test(true);
     timeline_.SetTimelineData(std::move(wide));
     EXPECT_EQ(timeline_.gpu_flame_instances_count_for_test(), 0u);
-    EXPECT_FALSE(timeline_.has_gpu_flame_instance_buffer_for_test());
+    EXPECT_TRUE(timeline_.is_gpu_flame_batching_available_for_test());
     timeline_.SetVisibleRange({0.0, 200.0});
     SimulateFrame();
-    EXPECT_THAT(timeline_.emitted_gpu_flame_batches_for_test(), IsEmpty());
+    EXPECT_THAT(timeline_.emitted_gpu_flame_batches_for_test(),
+                AllOf(Not(IsEmpty()),
+                      Each(Field(&Timeline::GpuFlameBatch::is_dynamic, true))));
     timeline_.set_force_gpu_flame_batch_mode_for_test(false);
+    EXPECT_FALSE(timeline_.is_gpu_flame_batching_available_for_test());
   }
 
-  // 3a. Zero blended_color tile with dominant_event_index >= 0 exercises the
-  // color_lookup fallback arm in UploadGpuFlameInstances.
+  // 3a. Zero blended_color tile with dominant_event_index >= 0 uploads tile
+  // color 0u in UploadGpuFlameInstances directly from tile.blended_color.
   {
     ConfigureOverviewCompaction(timeline_, /*max_entries=*/80);
     timeline_.SetTimelineData(MakeSingleThreadInternedData(/*count=*/120));
@@ -30244,9 +30269,10 @@ TEST_F(RealTimelineImGuiFixture,
 
 TEST_F(RealTimelineImGuiFixture,
        GpuFlameExactBoundaryAndColorThresholdAndProcessUtilizationOverlap) {
-  // 1. Exact `kMaxRawEventsForGpuUpload` (400,000) still includes raw GPU
-  // instances, and `raw_dur == 1e-06` yields color 0 while `raw_dur == 2e-06`
-  // yields a non-zero color.
+  // 1. Static GPU uploads contain coarse MIP tiles only (never raw events,
+  // even at 400,000 events), while zoomed-in dynamic GPU batches route
+  // `dur == 1e-06` to the instant-event path and emit `dur == 2e-06` as a
+  // dynamic instance.
   {
     constexpr size_t kExactLimit = 400000;
     FlameChartTimelineData exact_limit = MakeSingleThreadInternedData(
@@ -30257,14 +30283,23 @@ TEST_F(RealTimelineImGuiFixture,
     timeline_.set_incremental_fetch_enabled(false);
     timeline_.SetTimelineData(std::move(exact_limit));
     ASSERT_EQ(timeline_.level_mip_pyramids_for_test().size(), 1u);
-    const uint32_t raw_off =
-        timeline_.level_mip_pyramids_for_test()[0].raw_gpu_instance_offset;
-    ASSERT_NE(raw_off, std::numeric_limits<uint32_t>::max());
-    EXPECT_GE(timeline_.gpu_flame_instances_count_for_test(), kExactLimit);
-    EXPECT_EQ(timeline_.gpu_flame_instance_color_for_test(raw_off), 0u);
-    EXPECT_EQ(timeline_.gpu_flame_instance_color_for_test(raw_off + 1),
-              timeline_.get_event_color_for_test(1));
-    EXPECT_NE(timeline_.gpu_flame_instance_color_for_test(raw_off + 1), 0u);
+    size_t expected_mip_tiles = 0;
+    for (const Timeline::LevelMipLevel& mip :
+         timeline_.level_mip_pyramids_for_test()[0].levels) {
+      expected_mip_tiles += mip.tiles.size();
+    }
+    EXPECT_EQ(timeline_.gpu_flame_instances_count_for_test(),
+              expected_mip_tiles);
+    EXPECT_GT(timeline_.gpu_flame_instances_count_for_test(), 0u);
+    EXPECT_LT(timeline_.gpu_flame_instances_count_for_test(), kExactLimit);
+    timeline_.set_force_gpu_flame_batch_mode_for_test(true);
+    timeline_.SetVisibleRange({0.0, 3.0});
+    SimulateFrame();
+    EXPECT_THAT(timeline_.emitted_gpu_flame_batches_for_test(),
+                ElementsAre(AllOf(
+                    Field(&Timeline::GpuFlameBatch::is_dynamic, true),
+                    Field(&Timeline::GpuFlameBatch::instance_count, 1u))));
+    timeline_.set_force_gpu_flame_batch_mode_for_test(false);
     timeline_.set_incremental_fetch_enabled(prev_incremental_fetch);
   }
 

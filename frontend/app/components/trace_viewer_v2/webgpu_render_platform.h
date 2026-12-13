@@ -27,6 +27,7 @@ class WGPURenderPlatform {
   wgpu::Surface surface_ = nullptr;
   wgpu::SurfaceConfiguration surface_config_ = {};
   wgpu::Texture multisample_tex_ = nullptr;
+  wgpu::TextureView multisample_tex_view_ = nullptr;
 
   bool is_offscreen_ = false;
   wgpu::TextureFormat target_format_ = wgpu::TextureFormat::RGBA8Unorm;

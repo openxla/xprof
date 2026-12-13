@@ -8,6 +8,7 @@
 
 #include "absl/base/attributes.h"
 #include "absl/base/nullability.h"
+#include "absl/base/optimization.h"
 #include "absl/strings/string_view.h"
 #include "absl/types/span.h"
 #include "imgui.h"
@@ -28,9 +29,11 @@ void ReleaseContainer(Container& container) {
 // `palette` storage must outlive this helper.
 struct EventColorLookup {
   const FlameChartTimelineData& data;
-  const std::vector<ImU32>& entry_colors;
+  const ImU32* absl_nullable colors_data = nullptr;
+  size_t colors_size = 0;
   absl::Span<const ImU32> trace_colors;
-  bool use_cached_colors = false;
+  bool use_cached_interned_colors = false;
+  bool use_cached_direct_colors = false;
 
   EventColorLookup(
       const FlameChartTimelineData& data ABSL_ATTRIBUTE_LIFETIME_BOUND,
@@ -38,27 +41,30 @@ struct EventColorLookup {
       uint64_t cached_trace_colors_version,
       const ColorPalette& palette ABSL_ATTRIBUTE_LIFETIME_BOUND)
       : data(data),
-        entry_colors(entry_colors),
+        colors_data(entry_colors.data()),
+        colors_size(entry_colors.size()),
         trace_colors(palette.GetTraceColors()),
-        use_cached_colors(cached_trace_colors_version ==
-                          palette.GetTraceVersion()) {}
+        use_cached_interned_colors(cached_trace_colors_version ==
+                                       palette.GetTraceVersion() &&
+                                   !data.interned_string_pool.empty()),
+        use_cached_direct_colors(cached_trace_colors_version ==
+                                     palette.GetTraceVersion() &&
+                                 data.interned_string_pool.empty()) {}
 
   ImU32 operator()(const Group* absl_nullable group, int event_index) const {
-    if (event_index < 0) {
+    if (ABSL_PREDICT_FALSE(event_index < 0)) {
       return GetColorForId("", trace_colors);
     }
     const size_t idx = static_cast<size_t>(event_index);
-    if (use_cached_colors) {
-      if (!data.interned_string_pool.empty()) {
-        const uint32_t name_idx = (group != nullptr)
-                                      ? data.EntryNameId(*group, idx)
-                                      : data.EntryNameId(idx);
-        if (name_idx < entry_colors.size()) {
-          return entry_colors[name_idx];
-        }
-      } else if (idx < entry_colors.size()) {
-        return entry_colors[idx];
+    if (ABSL_PREDICT_TRUE(use_cached_interned_colors)) {
+      const uint32_t name_idx = (group != nullptr)
+                                    ? data.EntryNameId(*group, idx)
+                                    : data.EntryNameId(idx);
+      if (ABSL_PREDICT_TRUE(name_idx < colors_size)) {
+        return colors_data[name_idx];
       }
+    } else if (use_cached_direct_colors && idx < colors_size) {
+      return colors_data[idx];
     }
     const absl::string_view name = (group != nullptr)
                                        ? data.GetEntryName(*group, idx)

@@ -4,11 +4,17 @@
 #include <emscripten/em_asm.h>
 #include <emscripten/emscripten.h>
 
+#include <array>
+#include <cstddef>
+#include <cstdint>
 #include <string>
 
 #include <gtest/gtest.h>
+#include "absl/algorithm/container.h"
 #include "absl/strings/string_view.h"
 #include "imgui.h"
+#include "frontend/app/components/trace_viewer_v2/imgui_webgpu_backend.h"
+#include "frontend/app/components/trace_viewer_v2/timeline/constants.h"
 
 namespace traceviewer {
 namespace {
@@ -21,6 +27,7 @@ class ApplicationTest : public ::testing::Test {
   }
 
   void TearDown() override {
+    ImGui_ImplWGPU_SetHeadlessFlameBatchMode(false);
     EM_ASM({ window.localStorage.clear(); });
     // Ensure we don't leave ImGui context behind if a test fails.
     if (ImGui::GetCurrentContext()) {
@@ -230,5 +237,143 @@ TEST_F(ApplicationTest, NavigationPreferenceSettersSafeWhenUninitialized) {
   app.SetNavigationAccelerationEnabled(false);
   app.SetMouseWheelZoomSpeed(0.01f);
 }
+
+TEST_F(ApplicationTest, HeadlessWebGpuFlameBufferTracksOffsetsCapsAndBatches) {
+  ImGui_ImplWGPU_SetHeadlessFlameBatchMode(false);
+  EXPECT_FALSE(ImGui_ImplWGPU_IsFlameBatchingAvailable());
+  EXPECT_FALSE(ImGui_ImplWGPU_AllocateStaticFlameBuffer(2));
+
+  ImGui::CreateContext();
+  ImGui_ImplWGPU_SetHeadlessFlameBatchMode(true);
+  EXPECT_TRUE(ImGui_ImplWGPU_IsFlameBatchingAvailable());
+
+  // Headless mode ignores `capacity_instances` (real GPU CopyBufferToBuffer
+  // growth requires a live wgpu::Device) and tracks cumulative static append
+  // offsets against `kMaxStaticGpuFlameInstances`.
+  EXPECT_TRUE(ImGui_ImplWGPU_AllocateStaticFlameBuffer(2));
+  static constexpr std::array<ImGui_ImplWGPU_FlameInstance, 2> kA{};
+  static constexpr std::array<ImGui_ImplWGPU_FlameInstance, 3> kB{};
+  EXPECT_EQ(ImGui_ImplWGPU_AppendStaticFlameInstances(kA.data(), kA.size()),
+            0u);
+  EXPECT_EQ(ImGui_ImplWGPU_AppendStaticFlameInstances(kB.data(), kB.size()),
+            2u);
+  EXPECT_EQ(ImGui_ImplWGPU_AppendStaticFlameInstances(kB.data(), kB.size()),
+            5u);
+  EXPECT_EQ(ImGui_ImplWGPU_GetStaticFlameInstanceCount(), 8u);
+
+  // Verify AddFlameBatch records callbacks in headless mode for both static and
+  // dynamic batches.
+  ImDrawList draw_list(ImGui::GetDrawListSharedData());
+  draw_list._ResetForNewFrame();
+  draw_list.PushClipRectFullScreen();
+  const ImGui_ImplWGPU_FlameBatchParams static_params{
+      .first_instance = 2, .instance_count = 3, .is_dynamic = false};
+  ImGui_ImplWGPU_AddFlameBatch(&draw_list, static_params);
+
+  EXPECT_EQ(ImGui_ImplWGPU_AppendDynamicFlameInstances(kA.data(), kA.size()),
+            0u);
+  EXPECT_EQ(ImGui_ImplWGPU_GetDynamicFlameInstanceCount(), 2u);
+  const ImGui_ImplWGPU_FlameBatchParams dynamic_params{
+      .first_instance = 0, .instance_count = 2, .is_dynamic = true};
+  ImGui_ImplWGPU_AddFlameBatch(&draw_list, dynamic_params);
+
+  const auto count_callbacks = [&draw_list]() {
+    return absl::c_count_if(draw_list.CmdBuffer, [](const ImDrawCmd& cmd) {
+      return cmd.UserCallback != nullptr;
+    });
+  };
+  EXPECT_EQ(count_callbacks(), 2);
+
+  // Null/zero-count guards, overflow cap rejection, AllocateStaticFlameBuffer
+  // cap clamping/reset, and out-of-range AddFlameBatch rejection in headless
+  // mode.
+  EXPECT_EQ(ImGui_ImplWGPU_AppendStaticFlameInstances(nullptr, 1), UINT32_MAX);
+  EXPECT_EQ(ImGui_ImplWGPU_AppendStaticFlameInstances(kA.data(), 0),
+            UINT32_MAX);
+  EXPECT_EQ(ImGui_ImplWGPU_AppendDynamicFlameInstances(nullptr, 1), UINT32_MAX);
+  EXPECT_EQ(ImGui_ImplWGPU_AppendDynamicFlameInstances(kA.data(), 0),
+            UINT32_MAX);
+  EXPECT_EQ(ImGui_ImplWGPU_AppendStaticFlameInstances(kA.data(), 20000000u),
+            UINT32_MAX);
+  EXPECT_EQ(ImGui_ImplWGPU_AppendDynamicFlameInstances(kA.data(), 20000000u),
+            UINT32_MAX);
+  static constexpr std::array<ImGui_ImplWGPU_FlameBatchParams, 3>
+      kInvalidBatches = {{
+          {.first_instance = 100, .instance_count = 1},
+          {.first_instance = 0, .instance_count = 3, .is_dynamic = true},
+          {.first_instance = 0, .instance_count = 0},
+      }};
+  for (const ImGui_ImplWGPU_FlameBatchParams& params : kInvalidBatches) {
+    ImGui_ImplWGPU_AddFlameBatch(&draw_list, params);
+  }
+  ImGui_ImplWGPU_AddFlameBatch(nullptr, static_params);
+  EXPECT_EQ(count_callbacks(), 2);
+
+  // Exact static and dynamic boundary checks: allocating 0 or oversized
+  // capacity resets count, filling to exact cap succeeds, and +1 returns
+  // UINT32_MAX.
+  EXPECT_TRUE(ImGui_ImplWGPU_AllocateStaticFlameBuffer(20000000u));
+  EXPECT_EQ(ImGui_ImplWGPU_GetStaticFlameInstanceCount(), 0u);
+  EXPECT_EQ(ImGui_ImplWGPU_AppendStaticFlameInstances(
+                kA.data(), kMaxStaticGpuFlameInstances),
+            0u);
+  EXPECT_EQ(ImGui_ImplWGPU_GetStaticFlameInstanceCount(),
+            kMaxStaticGpuFlameInstances);
+  EXPECT_EQ(ImGui_ImplWGPU_AppendStaticFlameInstances(kA.data(), 1u),
+            UINT32_MAX);
+  EXPECT_TRUE(ImGui_ImplWGPU_AllocateStaticFlameBuffer(0u));
+  EXPECT_EQ(ImGui_ImplWGPU_GetStaticFlameInstanceCount(), 0u);
+  // Re-allocating the static buffer while non-empty must reset the count.
+  EXPECT_EQ(ImGui_ImplWGPU_AppendStaticFlameInstances(kA.data(), kA.size()),
+            0u);
+  EXPECT_TRUE(ImGui_ImplWGPU_AllocateStaticFlameBuffer(4));
+  EXPECT_EQ(ImGui_ImplWGPU_GetStaticFlameInstanceCount(), 0u);
+  EXPECT_EQ(ImGui_ImplWGPU_AppendStaticFlameInstances(kA.data(), kA.size()),
+            0u);
+
+  ImGui_ImplWGPU_ResetDynamicFlameInstances();
+  EXPECT_EQ(ImGui_ImplWGPU_GetDynamicFlameInstanceCount(), 0u);
+  EXPECT_EQ(ImGui_ImplWGPU_AppendDynamicFlameInstances(
+                kA.data(), kMaxDynamicGpuFlameInstances),
+            0u);
+  EXPECT_EQ(ImGui_ImplWGPU_AppendDynamicFlameInstances(kA.data(), 1u),
+            UINT32_MAX);
+  ImGui_ImplWGPU_ResetDynamicFlameInstances();
+  EXPECT_EQ(ImGui_ImplWGPU_GetDynamicFlameInstanceCount(), 0u);
+
+  // Re-enabling headless mode directly while non-empty must reset both static
+  // and dynamic counts and reject stale batch ranges.
+  EXPECT_EQ(ImGui_ImplWGPU_AppendDynamicFlameInstances(kA.data(), kA.size()),
+            0u);
+  EXPECT_GT(ImGui_ImplWGPU_GetStaticFlameInstanceCount(), 0u);
+  EXPECT_EQ(ImGui_ImplWGPU_GetDynamicFlameInstanceCount(), kA.size());
+  ImGui_ImplWGPU_SetHeadlessFlameBatchMode(true);
+  EXPECT_EQ(ImGui_ImplWGPU_GetStaticFlameInstanceCount(), 0u);
+  EXPECT_EQ(ImGui_ImplWGPU_GetDynamicFlameInstanceCount(), 0u);
+  ImGui_ImplWGPU_AddFlameBatch(&draw_list, static_params);
+  EXPECT_EQ(count_callbacks(), 2);
+
+  // Disabling headless mode must clear both static and dynamic counts.
+  EXPECT_EQ(ImGui_ImplWGPU_AppendStaticFlameInstances(kA.data(), kA.size()),
+            0u);
+  EXPECT_EQ(ImGui_ImplWGPU_AppendDynamicFlameInstances(kA.data(), kA.size()),
+            0u);
+  EXPECT_EQ(ImGui_ImplWGPU_GetStaticFlameInstanceCount(), kA.size());
+  EXPECT_EQ(ImGui_ImplWGPU_GetDynamicFlameInstanceCount(), kA.size());
+
+  ImGui_ImplWGPU_SetHeadlessFlameBatchMode(false);
+  EXPECT_FALSE(ImGui_ImplWGPU_IsFlameBatchingAvailable());
+  EXPECT_FALSE(ImGui_ImplWGPU_AllocateStaticFlameBuffer(2));
+  EXPECT_EQ(ImGui_ImplWGPU_GetStaticFlameInstanceCount(), 0u);
+  EXPECT_EQ(ImGui_ImplWGPU_GetDynamicFlameInstanceCount(), 0u);
+  ImGui_ImplWGPU_AddFlameBatch(&draw_list, static_params);
+  EXPECT_EQ(count_callbacks(), 2);
+
+  ImGui_ImplWGPU_SetHeadlessFlameBatchMode(true);
+  EXPECT_EQ(ImGui_ImplWGPU_GetStaticFlameInstanceCount(), 0u);
+  EXPECT_EQ(ImGui_ImplWGPU_GetDynamicFlameInstanceCount(), 0u);
+  ImGui_ImplWGPU_SetHeadlessFlameBatchMode(false);
+}
+
 }  // namespace
 }  // namespace traceviewer

@@ -132,9 +132,11 @@ wasm_cc_library(
     deps = [
         "@com_google_absl//absl/log",
         "@com_google_absl//absl/log:check",
+        "@com_google_absl//absl/numeric:bits",
         "@com_google_absl//absl/strings:str_format",
         "@emdawnwebgpu//:webgpu",
         "@imgui",
+        "@org_xprof//frontend/app/components/trace_viewer_v2/timeline:constants",
     ],
 )
 

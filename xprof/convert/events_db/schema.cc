@@ -17,6 +17,7 @@ limitations under the License.
 #include <cstdint>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <variant>
 #include <vector>
 
@@ -26,6 +27,38 @@ limitations under the License.
 #include "absl/synchronization/mutex.h"
 
 namespace xprof::events_db {
+
+std::string_view FieldTypeToString(FieldType type) {
+  switch (type) {
+    case FieldType::kBool:
+      return "BOOL";
+    case FieldType::kInt32:
+      return "INT32";
+    case FieldType::kUint32:
+      return "UINT32";
+    case FieldType::kInt64:
+      return "INT64";
+    case FieldType::kUint64:
+      return "UINT64";
+    case FieldType::kDouble:
+      return "DOUBLE";
+    case FieldType::kString:
+      return "STRING";
+    case FieldType::kInt32Sequence:
+      return "INT32_SEQUENCE";
+    case FieldType::kUint32Sequence:
+      return "UINT32_SEQUENCE";
+    case FieldType::kInt64Sequence:
+      return "INT64_SEQUENCE";
+    case FieldType::kUint64Sequence:
+      return "UINT64_SEQUENCE";
+    case FieldType::kDoubleSequence:
+      return "DOUBLE_SEQUENCE";
+    case FieldType::kStringSequence:
+      return "STRING_SEQUENCE";
+  }
+  return "UNKNOWN";
+}
 
 FieldIndex Schema::RegisterFieldName(absl::string_view name) {
   absl::MutexLock lock(mutex_);

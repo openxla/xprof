@@ -12,6 +12,7 @@ limitations under the License.
 
 #include "xprof/convert/events_db/schema.h"
 
+#include <cstddef>
 #include <cstdint>
 #include <limits>
 #include <optional>
@@ -741,6 +742,107 @@ TEST(RecordTest, OverwriteFieldWithDifferentTypes) {
   // Overwrite with generic Set
   record.Set(field, uint64_t{9999999999ULL});
   EXPECT_EQ(std::get<uint64_t>(record[field]), 9999999999ULL);
+}
+
+TEST(FieldTypeTest, MatchesFieldValueVariantIndices) {
+  EXPECT_EQ(FieldValue(bool{}).index(), static_cast<size_t>(FieldType::kBool));
+  EXPECT_EQ(FieldValue(int32_t{}).index(),
+            static_cast<size_t>(FieldType::kInt32));
+  EXPECT_EQ(FieldValue(uint32_t{}).index(),
+            static_cast<size_t>(FieldType::kUint32));
+  EXPECT_EQ(FieldValue(int64_t{}).index(),
+            static_cast<size_t>(FieldType::kInt64));
+  EXPECT_EQ(FieldValue(uint64_t{}).index(),
+            static_cast<size_t>(FieldType::kUint64));
+  EXPECT_EQ(FieldValue(double{}).index(),
+            static_cast<size_t>(FieldType::kDouble));
+  EXPECT_EQ(FieldValue(std::string{}).index(),
+            static_cast<size_t>(FieldType::kString));
+  EXPECT_EQ(FieldValue(std::vector<int32_t>{}).index(),
+            static_cast<size_t>(FieldType::kInt32Sequence));
+  EXPECT_EQ(FieldValue(std::vector<uint32_t>{}).index(),
+            static_cast<size_t>(FieldType::kUint32Sequence));
+  EXPECT_EQ(FieldValue(std::vector<int64_t>{}).index(),
+            static_cast<size_t>(FieldType::kInt64Sequence));
+  EXPECT_EQ(FieldValue(std::vector<uint64_t>{}).index(),
+            static_cast<size_t>(FieldType::kUint64Sequence));
+  EXPECT_EQ(FieldValue(std::vector<double>{}).index(),
+            static_cast<size_t>(FieldType::kDoubleSequence));
+  EXPECT_EQ(FieldValue(std::vector<std::string>{}).index(),
+            static_cast<size_t>(FieldType::kStringSequence));
+}
+
+TEST(FieldTypeTest, FieldTypeOfMapsAllSupportedTypes) {
+  static_assert(FieldTypeOf<bool>() == FieldType::kBool);
+  static_assert(FieldTypeOf<int32_t>() == FieldType::kInt32);
+  static_assert(FieldTypeOf<uint32_t>() == FieldType::kUint32);
+  static_assert(FieldTypeOf<int64_t>() == FieldType::kInt64);
+  static_assert(FieldTypeOf<uint64_t>() == FieldType::kUint64);
+  static_assert(FieldTypeOf<double>() == FieldType::kDouble);
+  static_assert(FieldTypeOf<std::string>() == FieldType::kString);
+  static_assert(FieldTypeOf<std::vector<int32_t>>() ==
+                FieldType::kInt32Sequence);
+  static_assert(FieldTypeOf<std::vector<uint32_t>>() ==
+                FieldType::kUint32Sequence);
+  static_assert(FieldTypeOf<std::vector<int64_t>>() ==
+                FieldType::kInt64Sequence);
+  static_assert(FieldTypeOf<std::vector<uint64_t>>() ==
+                FieldType::kUint64Sequence);
+  static_assert(FieldTypeOf<std::vector<double>>() ==
+                FieldType::kDoubleSequence);
+  static_assert(FieldTypeOf<std::vector<std::string>>() ==
+                FieldType::kStringSequence);
+  EXPECT_EQ(FieldTypeOf<bool>(), FieldType::kBool);
+}
+
+TEST(FieldTypeTest, FieldTypeToString) {
+  EXPECT_EQ(FieldTypeToString(FieldType::kBool), "BOOL");
+  EXPECT_EQ(FieldTypeToString(FieldType::kInt32), "INT32");
+  EXPECT_EQ(FieldTypeToString(FieldType::kUint32), "UINT32");
+  EXPECT_EQ(FieldTypeToString(FieldType::kInt64), "INT64");
+  EXPECT_EQ(FieldTypeToString(FieldType::kUint64), "UINT64");
+  EXPECT_EQ(FieldTypeToString(FieldType::kDouble), "DOUBLE");
+  EXPECT_EQ(FieldTypeToString(FieldType::kString), "STRING");
+  EXPECT_EQ(FieldTypeToString(FieldType::kInt32Sequence), "INT32_SEQUENCE");
+  EXPECT_EQ(FieldTypeToString(FieldType::kUint32Sequence), "UINT32_SEQUENCE");
+  EXPECT_EQ(FieldTypeToString(FieldType::kInt64Sequence), "INT64_SEQUENCE");
+  EXPECT_EQ(FieldTypeToString(FieldType::kUint64Sequence), "UINT64_SEQUENCE");
+  EXPECT_EQ(FieldTypeToString(FieldType::kDoubleSequence), "DOUBLE_SEQUENCE");
+  EXPECT_EQ(FieldTypeToString(FieldType::kStringSequence), "STRING_SEQUENCE");
+  EXPECT_EQ(FieldTypeToString(static_cast<FieldType>(0)), "UNKNOWN");
+  EXPECT_EQ(FieldTypeToString(static_cast<FieldType>(99)), "UNKNOWN");
+}
+
+TEST(ColumnSpecTest, TypedAndUntypedConstructionAndEquality) {
+  Schema schema;
+  TypedFieldIndex<int64_t> ts_field =
+      schema.RegisterFieldName<int64_t>("timestamp_ns");
+  TypedFieldIndex<std::vector<std::string>> tags_field =
+      schema.RegisterFieldName<std::vector<std::string>>("tags");
+
+  ColumnSpec typed_spec(ts_field, "timestamp_ns");
+  ColumnSpec untyped_spec(ts_field.untyped(), "timestamp_ns",
+                          FieldType::kInt64);
+
+  EXPECT_EQ(typed_spec.field, ts_field.untyped());
+  EXPECT_EQ(typed_spec.name, "timestamp_ns");
+  EXPECT_EQ(typed_spec.type, FieldType::kInt64);
+  EXPECT_EQ(typed_spec, untyped_spec);
+  EXPECT_FALSE(typed_spec != untyped_spec);
+
+  ColumnSpec seq_spec(tags_field, "tags");
+  EXPECT_EQ(seq_spec.field, tags_field.untyped());
+  EXPECT_EQ(seq_spec.name, "tags");
+  EXPECT_EQ(seq_spec.type, FieldType::kStringSequence);
+  EXPECT_NE(typed_spec, seq_spec);
+
+  EXPECT_NE(typed_spec,
+            ColumnSpec(tags_field.untyped(), "timestamp_ns",
+                       FieldType::kInt64));
+  EXPECT_NE(typed_spec,
+            ColumnSpec(ts_field.untyped(), "other_name", FieldType::kInt64));
+  EXPECT_NE(typed_spec, ColumnSpec(ts_field.untyped(), "timestamp_ns",
+                                   FieldType::kUint64));
 }
 
 }  // namespace

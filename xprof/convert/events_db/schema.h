@@ -18,6 +18,7 @@ limitations under the License.
 #include <limits>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <type_traits>
 #include <utility>
 #include <variant>
@@ -176,6 +177,94 @@ using FieldValue = std::variant<std::monostate, bool, int32_t, uint32_t,
                                 std::vector<int32_t>, std::vector<uint32_t>,
                                 std::vector<int64_t>, std::vector<uint64_t>,
                                 std::vector<double>, std::vector<std::string>>;
+
+// Identifies the value type of a `Record` field. Enumerator values match the
+// corresponding alternative indices in `FieldValue` (index 0 is
+// `std::monostate`, representing an unset value).
+enum class FieldType : uint8_t {
+  kBool = 1,
+  kInt32,
+  kUint32,
+  kInt64,
+  kUint64,
+  kDouble,
+  kString,
+  kInt32Sequence,
+  kUint32Sequence,
+  kInt64Sequence,
+  kUint64Sequence,
+  kDoubleSequence,
+  kStringSequence,
+};
+
+// Returns the string representation of `type` (e.g., `"BOOL"`,
+// `"STRING_SEQUENCE"`), or `"UNKNOWN"` for unrecognized values.
+std::string_view FieldTypeToString(FieldType type);
+
+namespace internal {
+
+template <typename T, typename Variant>
+struct VariantIndex;
+
+template <typename T, typename... Ts>
+struct VariantIndex<T, std::variant<Ts...>> {
+  static constexpr size_t Compute() {
+    size_t idx = 0;
+    const bool found = ((std::is_same_v<T, Ts> ? true : (++idx, false)) || ...);
+    return found ? idx : sizeof...(Ts);
+  }
+  static constexpr size_t value = Compute();
+};
+
+}  // namespace internal
+
+// Returns the `FieldType` corresponding to a supported `FieldValue` C++ type.
+template <typename T>
+constexpr FieldType FieldTypeOf() {
+  constexpr size_t index = internal::VariantIndex<T, FieldValue>::value;
+  static_assert(index > 0 && index < std::variant_size_v<FieldValue>,
+                "Unsupported field value type for FieldTypeOf.");
+  return static_cast<FieldType>(index);
+}
+
+static_assert(std::variant_size_v<FieldValue> ==
+              static_cast<size_t>(FieldType::kStringSequence) + 1);
+static_assert(FieldTypeOf<bool>() == FieldType::kBool);
+static_assert(FieldTypeOf<int32_t>() == FieldType::kInt32);
+static_assert(FieldTypeOf<uint32_t>() == FieldType::kUint32);
+static_assert(FieldTypeOf<int64_t>() == FieldType::kInt64);
+static_assert(FieldTypeOf<uint64_t>() == FieldType::kUint64);
+static_assert(FieldTypeOf<double>() == FieldType::kDouble);
+static_assert(FieldTypeOf<std::string>() == FieldType::kString);
+static_assert(FieldTypeOf<std::vector<int32_t>>() == FieldType::kInt32Sequence);
+static_assert(FieldTypeOf<std::vector<uint32_t>>() ==
+              FieldType::kUint32Sequence);
+static_assert(FieldTypeOf<std::vector<int64_t>>() == FieldType::kInt64Sequence);
+static_assert(FieldTypeOf<std::vector<uint64_t>>() ==
+              FieldType::kUint64Sequence);
+static_assert(FieldTypeOf<std::vector<double>>() == FieldType::kDoubleSequence);
+static_assert(FieldTypeOf<std::vector<std::string>>() ==
+              FieldType::kStringSequence);
+
+// Describes a single exported column, mapping a `Record` field index to an
+// output column name and value type.
+struct ColumnSpec {
+  template <typename T>
+  explicit ColumnSpec(TypedFieldIndex<T> field, absl::string_view name)
+      : field(field.untyped()), name(name), type(FieldTypeOf<T>()) {}
+
+  explicit ColumnSpec(FieldIndex field, absl::string_view name, FieldType type)
+      : field(field), name(name), type(type) {}
+
+  bool operator==(const ColumnSpec& other) const {
+    return field == other.field && name == other.name && type == other.type;
+  }
+  bool operator!=(const ColumnSpec& other) const { return !(*this == other); }
+
+  FieldIndex field;
+  std::string name;
+  FieldType type;
+};
 
 // Represents an extensible, row-oriented record mapping field indices to
 // dynamically typed values. Unset fields implicitly hold `std::monostate`.

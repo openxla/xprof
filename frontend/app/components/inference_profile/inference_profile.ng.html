@@ -48,7 +48,7 @@
           </mat-option>
         </mat-select>
       </mat-form-field>
-      <!-- TODO(go/progressbar-aria): Replace the aria-label with a better description, e.g. "Fetching user data" -->
+      <!-- TODO: Replace the aria-label with a better description, e.g. "Fetching user data" -->
       <mat-progress-bar color="primary" mode="indeterminate" *ngIf="loading" aria-label="Loading"></mat-progress-bar>
       <table *ngIf="!loading" [dataView]="requestView" page="enable" pageSize="1000"></table>
     </div>
@@ -114,7 +114,7 @@
           </mat-option>
         </mat-select>
       </mat-form-field>
-      <!-- TODO(go/progressbar-aria): Replace the aria-label with a better description, e.g. "Fetching user data" -->
+      <!-- TODO: Replace the aria-label with a better description, e.g. "Fetching user data" -->
       <mat-progress-bar color="primary" mode="indeterminate" *ngIf="loading" aria-label="Loading"></mat-progress-bar>
       <table *ngIf="!loading" [dataView]="batchView" page="enable" pageSize="1000"></table>
     </div>
@@ -126,7 +126,7 @@
   <h2 class="section-title">Tensor transfer analysis</h2>
   <div class="section-content">
     <div>
-      <!-- TODO(go/progressbar-aria): Replace the aria-label with a better description, e.g. "Fetching user data" -->
+      <!-- TODO: Replace the aria-label with a better description, e.g. "Fetching user data" -->
       <mat-progress-bar color="primary" mode="indeterminate" *ngIf="loading" aria-label="Loading"></mat-progress-bar>
       <table *ngIf="!loading" [dataView]="tensorPatternView" page="enable" pageSize="1000"></table>
     </div>

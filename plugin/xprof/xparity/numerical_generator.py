@@ -920,7 +920,7 @@ def load_test_suite(
   """Loads and reconstructs a test suite from a .npz archive, resource, or stream.
 
   Args:
-    source: Filepath (str/PathLike), Google3 resource path, stream, or bytes.
+    source: Filepath (str/PathLike), package resource path, stream, or bytes.
     as_jax_arrays: If True, converts loaded NumPy arrays to JAX device arrays.
 
   Returns:
@@ -933,13 +933,7 @@ def load_test_suite(
     if os.path.exists(path_str):
       data = np.load(path_str)
     else:
-      # Fallback to dynamic hermetic test resource lookup if available
-      try:
-        pyglib_resources = importlib.import_module("google3.pyglib.resources")
-        raw_bytes = pyglib_resources.GetResource(path_str, mode="rb")
-        data = np.load(io.BytesIO(raw_bytes))
-      except (ImportError, OSError, IOError, ValueError, KeyError):
-        data = np.load(path_str)
+      data = np.load(path_str)
   else:
     data = np.load(source)
 
@@ -1342,14 +1336,13 @@ def generate_test_suite(
 
   # 2. Opt-in path: Load if fixture exists
   path_str = os.fspath(persisted_path)
+  is_resource_path = False
   if mode == "read_only":
-    if not os.path.exists(path_str) and not path_str.startswith("google3/"):
+    if not os.path.exists(path_str) and not is_resource_path:
       raise RuntimeError(f"Required golden fixture does not exist: {path_str}")
     return load_test_suite(persisted_path, as_jax_arrays=as_jax_arrays)
 
-  if mode == "auto" and (
-      os.path.exists(path_str) or path_str.startswith("google3/")
-  ):
+  if mode == "auto" and (os.path.exists(path_str) or is_resource_path):
     try:
       return load_test_suite(persisted_path, as_jax_arrays=as_jax_arrays)
     except (OSError, ValueError, KeyError) as e:

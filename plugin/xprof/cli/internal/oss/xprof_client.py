@@ -920,7 +920,7 @@ def set_client(client: LocalXprofClient):
   _INSTANCE = client
 
 
-# Compatibility aliases for Google3 tests migration
+# Compatibility aliases for older test imports.
 CachedXprofClient = LocalXprofClient
 XprofAnalysisClient = LocalXprofClient
 set_client_override = set_client

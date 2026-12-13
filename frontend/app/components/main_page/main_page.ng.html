@@ -54,12 +54,12 @@
     <diagnostics-view [diagnostics]="diagnostics"></diagnostics-view>
     <div class="progress-container" *ngIf="loading">
       <div class="loading-message">{{loadingMessage}}</div>
-      <!-- TODO(go/progressbar-aria): Replace the aria-label with a better description, e.g. "Fetching user data" -->
+      <!-- TODO: Replace the aria-label with a better description, e.g. "Fetching user data" -->
       <mat-progress-bar color="primary" mode="indeterminate" aria-label="Loading"></mat-progress-bar>
     </div>
     <div class="progress-container" *ngIf="!navigationReady">
       <div class="loading-message">Navigating. First-time session loads may take up to a few minutes.</div>
-      <!-- TODO(go/progressbar-aria): Replace the aria-label with a better description, e.g. "Fetching user data" -->
+      <!-- TODO: Replace the aria-label with a better description, e.g. "Fetching user data" -->
       <mat-progress-bar color="primary" mode="indeterminate" aria-label="Loading"></mat-progress-bar>
     </div>
     <div [className]="(loading || !navigationReady) ? 'hidden-content' : 'full-height'">

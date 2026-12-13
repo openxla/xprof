@@ -826,7 +826,7 @@ std::unique_ptr<DataTable> GenerateInferenceLatencyDataTable(
   // The first element of latency_breakdowns in the proto is assumed to be the
   // Average latency breakdown, followed by the percentile latency breakdowns.
   // Respective change made in:
-  // google3/third_party/xprof/convert/compute_inference_latency.cc
+  // compute_inference_latency.cc
   // function "ComputeInferenceLatencyResult"
   if (result.latency_breakdowns_size() > 0) {
     AddLatencyRow(data_table.get(), "Avg",

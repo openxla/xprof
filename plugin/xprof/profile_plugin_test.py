@@ -472,8 +472,8 @@ class ProfilePluginTest(absltest.TestCase):
   def get_temp_dir(self):
     """Return a temporary directory for tests to use."""
     if not self._temp_dir:
-      # If the test is running on Forge, use the TEST_UNDECLARED_OUTPUTS_DIR
-      # environment variable to store the temporary directory for Sponge.
+      # If the test runner sets TEST_UNDECLARED_OUTPUTS_DIR, keep the
+      # temporary directory there so that it is saved as a test output.
       if os.environ.get('TEST_UNDECLARED_OUTPUTS_DIR'):
         temp_dir = tempfile.mkdtemp(
             dir=os.environ['TEST_UNDECLARED_OUTPUTS_DIR']

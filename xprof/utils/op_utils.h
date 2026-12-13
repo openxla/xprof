@@ -86,7 +86,7 @@ class DeviceOpMetricsDbBuilder : public OpMetricsDbBuilder {
   // This struct groups parameters that describe the static properties of the
   // operation itself, such as its name, category, origin, and source code
   // location information. It serves as the single source of truth for
-  // identifying operations across both 1P and 3P profiling paths.
+  // identifying operations across all profiling paths.
   struct OpIdentifier {
     // ID of the program (e.g., HLO module) containing the OP.
     uint64_t program_id;
@@ -109,7 +109,7 @@ class DeviceOpMetricsDbBuilder : public OpMetricsDbBuilder {
   // This struct groups parameters related to a specific instance or observation
   // of the operation within a trace, including timing, execution context, and
   // performance counters. It serves as the single source of truth for metrics
-  // accumulation across both 1P and 3P profiling paths.
+  // accumulation across all profiling paths.
   struct OpData {
     // Flag indicating if the OP was eagerly executed.
     bool is_eager = false;

@@ -498,7 +498,7 @@ export class GraphViewer implements OnDestroy {
           );
         }
         // The root node will be ONLY used to calculate the TimeFraction
-        // introduced in (CL/505580494) and this info will be used to
+        // and this info will be used to
         // determine the FLOPS utilization of a node. However, unlike hlo op
         // profile, users can't speicify the root node. To have a consistent
         // result, use the default root node in hlo op profile.
@@ -922,7 +922,7 @@ export class GraphViewer implements OnDestroy {
     // - For graphvizHtml: clear the iframe so the `graphIframeLoaded`
     // detection is accurate
     if (this.shouldRenderMeGraph) {
-      console.error('ME graph rendering is not implemented in 3P yet.');
+      console.error('ME graph rendering is not implemented yet.');
     } else {
       this.renderGraphvizHtml();
     }

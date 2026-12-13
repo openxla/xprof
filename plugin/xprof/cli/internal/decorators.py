@@ -362,7 +362,6 @@ def _get_xprof_version() -> str:
     pass
   try:
     for mod_name in (
-        "google3.third_party.xprof.plugin.xprof.version",
         "xprof.version",
     ):
       if mod_name in sys.modules:
@@ -371,7 +370,6 @@ def _get_xprof_version() -> str:
     import importlib  # pylint: disable=g-import-not-at-top
 
     for mod_name in (
-        "google3.third_party.xprof.plugin.xprof.version",
         "xprof.version",
     ):
       try:

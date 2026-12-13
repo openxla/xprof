@@ -17,7 +17,7 @@ from absl.testing import parameterized
 try:
   from absl.testing import absltest
   from tensorflow.tsl.profiler.protobuf import xplane_pb2  # pylint: disable=g-direct-tensorflow-import
-  from google3.third_party.xprof.embedded.llo_analysis import llo_lite_pb2
+  from xprof.embedded.llo_analysis import llo_lite_pb2
   from xprof.cli import xprof_cli
   from xprof.cli.internal import decorators
   from xprof.cli.internal import xprof_data
@@ -53,7 +53,7 @@ except ImportError:
 
 
 def _get_fixture_path(rel_path: str) -> str:
-  """Resolves fixture path in google3 or local OSS environment."""
+  """Resolves the fixture path in the source tree or an installed package."""
   bin_path = ""
   if hasattr(absltest, "GetBinaryPath"):
     bin_path = absltest.GetBinaryPath(
@@ -61,11 +61,6 @@ def _get_fixture_path(rel_path: str) -> str:
     )
   candidates = [
       os.path.join(bin_path, rel_path) if bin_path else "",
-      os.path.join(
-          os.environ.get("TEST_SRCDIR", ""),
-          "google3/third_party/xprof/demo/plugins/profile",
-          rel_path,
-      ),
       os.path.join(
           os.environ.get("TEST_SRCDIR", ""),
           "demo/plugins/profile",
@@ -213,7 +208,7 @@ class DefectRegressionsTest(parameterized.TestCase):
       built_with_embedded = False
 
     if built_with_embedded:
-      self.skipTest("Embedded LLO analysis is present in Google3 build.")
+      self.skipTest("Embedded LLO analysis is present in this build.")
 
     res_raw = get_llo_analysis_tool.get_llo_analysis(self.t1_path)
     res = json.loads(res_raw)
@@ -778,7 +773,7 @@ class DefectRegressionsTest(parameterized.TestCase):
   def test_d23_upload_trace_import_roundtrip(self):
     """D-23: upload_trace imports a bare trace into a queryable logdir.
 
-    Regression guard for the OSS defect where `upload_trace` was gated 1P-only
+    Regression guard for the OSS defect where `upload_trace` was internal-only
     and therefore absent from the exported OSS CLI, so the shipped reference doc
     (`upload_trace.md`) documented a command that did not exist. Verifies the
     OSS

@@ -1,5 +1,5 @@
 # Description:
-#   Apache Arrow and Parquet C++ libraries matching Google3 (21.0.0)
+#   Apache Arrow and Parquet C++ libraries, pinned to 21.0.0
 
 package(default_visibility = ["//visibility:public"])
 
@@ -236,7 +236,7 @@ cc_library(
     ],
 )
 
-# Compatibility aliases matching Google3 targets
+# Compatibility aliases that match the upstream target names
 alias(
     name = "arrow_core",
     actual = ":arrow",

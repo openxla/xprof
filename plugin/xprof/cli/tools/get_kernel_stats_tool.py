@@ -1,4 +1,4 @@
-"""Tool to fetch kernel performance statistics across 1P and 3P."""
+"""Tool to fetch kernel performance statistics in every build."""
 
 import json
 from typing import Any, Literal

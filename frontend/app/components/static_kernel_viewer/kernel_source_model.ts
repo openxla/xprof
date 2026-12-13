@@ -111,7 +111,7 @@ export interface SourceLocation {
 export interface RunEnvironment {
   /** Changelist that the binary was built at. */
   readonly changeList?: number;
-  /** CitC workspace that the binary was built in, e.g. `user/workspace`. */
+  /** Workspace that the binary was built in, e.g. `user/workspace`. */
   readonly workspaceId?: string;
   /** Snapshot of `workspaceId` that the binary was built at. */
   readonly snapshot?: number;
@@ -120,7 +120,7 @@ export interface RunEnvironment {
 /** The version of the source code that a profile was built from. */
 export interface SourceVersion {
   readonly kind: 'workspace' | 'changelist';
-  /** Short label, e.g. `cl/123456` or `workspace @ 12`. */
+  /** Short label, e.g. `change 123456` or `workspace @ 12`. */
   readonly label: string;
   /** Longer description for a tooltip. */
   readonly description: string;
@@ -152,7 +152,10 @@ const PRECISE_PERCENT_FORMAT = new Intl.NumberFormat(undefined, {
   maximumFractionDigits: 1,
 });
 
-/** Placeholder workspace IDs of builds that are not in a CitC workspace. */
+/** Text before a changelist number in source version labels. */
+const CHANGE_PREFIX = 'change ';
+
+/** Placeholder workspace IDs of builds that are not in a workspace. */
 const PLACEHOLDER_WORKSPACES = new Set([
   'unknown',
   'redacted',
@@ -368,41 +371,31 @@ export function describeSourceVersion(
       kind: 'workspace',
       label: `${workspace}${snapshot}`,
       description:
-        `Built in CitC workspace ${environment.workspaceId}` +
+        `Built in workspace ${environment.workspaceId}` +
         (environment.snapshot !== undefined
           ? ` at snapshot ${environment.snapshot}`
           : '') +
         (environment.changeList
-          ? `, synced to cl/${environment.changeList}`
+          ? `, synced to ${CHANGE_PREFIX}${environment.changeList}`
           : ''),
     };
   }
   if (environment?.changeList) {
     return {
       kind: 'changelist',
-      label: `cl/${environment.changeList}`,
-      description: `Built at cl/${environment.changeList}`,
+      label: `${CHANGE_PREFIX}${environment.changeList}`,
+      description: `Built at ${CHANGE_PREFIX}${environment.changeList}`,
     };
   }
   return undefined;
 }
 
 /**
- * Returns `path` relative to the root of the repository, which is how the
- * source code service looks files up, e.g.
- * `/build/work/x/google3/runfiles/google3/foo/bar.py` -> `foo/bar.py`. Paths
- * outside of a `google3` directory are returned unchanged.
+ * Returns `path` without surrounding whitespace and with forward slashes,
+ * which is how the source code service looks files up.
  */
 export function toDepotPath(path: string): string {
   const normalized = path.trim().replace(/\\/g, '/');
-  const marker = '/google3/';
-  const index = normalized.lastIndexOf(marker);
-  if (index >= 0) {
-    return normalized.slice(index + marker.length);
-  }
-  if (normalized.startsWith('google3/')) {
-    return normalized.slice('google3/'.length);
-  }
   return normalized;
 }
 

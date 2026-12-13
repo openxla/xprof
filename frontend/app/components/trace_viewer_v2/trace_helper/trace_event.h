@@ -20,9 +20,8 @@ using ProcessId = uint64_t;
 using ThreadId = uint64_t;
 // EventId is a unique identifier for an event.
 // Event timestamp, duration and its name are used to generate the event ID.
-// See http://shortn/_lVpPbx16ZS for more details.
 using EventId = uint64_t;
-// Timestamps are in microseconds, as specified in go/trace-event-format.
+// Timestamps are in microseconds, as specified in the Trace Event Format.
 // An example ts: 6845940.1418570001
 // We are not using absl::Duration because the data source provides timestamps
 // as doubles, converted from picoseconds, which are not always integer values.
@@ -71,10 +70,10 @@ enum class Phase : char {
 
 // Struct to hold parsed trace event data for trace viewer. This avoids repeated
 // lookups and type conversions using emscripten::val.
-// See go/trace-event-format for more details.
+// See the Trace Event Format for more details.
 //
 // This struct differs from the TraceEvent proto
-// (google3/third_party/plugin/xprof/protobuf/trace_events.proto)
+// (protobuf/trace_events.proto)
 // used for storage.
 struct TraceEvent {
   Phase ph = Phase::kUnknown;

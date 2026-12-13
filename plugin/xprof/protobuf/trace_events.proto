@@ -103,7 +103,7 @@ message Resource {
 }
 
 /* TraceEvent can represent four kinds of different events specified by
- * go/trace-event-format
+ * the Trace Event Format
  * 1. Complete/Duration Event
  * 2. Flow Event
  * 3. Counter Event

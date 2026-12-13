@@ -493,7 +493,7 @@ class CheckHostBoundnessToolTest(parameterized.TestCase):
 
     self.assertEqual(result["status"], "HOST_BOUND")
     self.assertIn(
-        "Use Lumini xprof_check_host_boundness with func_name",
+        "Inspect per-step times in the trace viewer",
         result["recommendations"][2],
     )
 

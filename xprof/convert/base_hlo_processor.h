@@ -30,7 +30,7 @@ limitations under the License.
 
 namespace xprof {
 
-// Unified base class for Hlo processors across 1P and 3P environments.
+// Unified base class for Hlo processors across build environments.
 class BaseHloProcessor : public virtual UnifiedProfileProcessor {
  public:
   explicit BaseHloProcessor(const tensorflow::profiler::ToolOptions& options)

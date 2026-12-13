@@ -84,7 +84,7 @@ absl::StatusOr<std::string> GetAvailableToolNames(
     // Use only the first host, as the sessions would consist of similar
     // devices, and the tool list can be generated from the first host itself.
     // TODO(b/413686163): Create mechanism to cache the tools list.
-    // Current optimization should benefits most profiles captured in 3P
+    // Current optimization should benefit most open-source profiles.
     google::protobuf::Arena arena;
     TF_ASSIGN_OR_RETURN(XSpace * xspace, session_snapshot.GetXSpace(0, &arena));
 

@@ -561,12 +561,12 @@ export class DataServiceV2 implements DataServiceV2Interface {
     sessionId: string,
     host?: string,
   ): Observable<Diagnostics> {
-    // Not implemented for 3P.
+    // Not implemented in open source.
     return of({info: [], warnings: [], errors: []});
   }
 
   getXPlaneDiagnostics(sessionId: string): Observable<Diagnostics> {
-    // Not implemented for 3P.
+    // Not implemented in open source.
     return of({info: [], warnings: [], errors: []});
   }
 
@@ -649,7 +649,7 @@ export class DataServiceV2 implements DataServiceV2Interface {
     this.setSearchParams(searchParams);
   }
 
-  /** Methods below are for 3P only */
+  /** Methods below are for the open-source server only */
   getRuns(): Observable<string[] | null> {
     const params = this.getHttpParamsWithPath();
     return this.get<string[]>(this.pathPrefix + RUNS_API, {'params': params});

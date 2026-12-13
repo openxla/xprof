@@ -97,7 +97,7 @@ CounterUnit ParseCounterUnit(const emscripten::val& value) {
 // Processes trace data from a JSON object.
 // The JSON object is expected to have a top-level key "traceEvents", which is
 // an array of event objects.
-// Each event object should follow the Trace Event Format: go/trace-event-format
+// Each event object should follow the Trace Event Format.
 // Expected fields for XProf complete events:
 // - "ph": Phase of the event. We are interested in:
 //     - "M" (Metadata): For thread names ("thread_name").

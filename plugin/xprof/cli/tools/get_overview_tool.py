@@ -921,12 +921,6 @@ def get_overview(
       run_environment["run_command"] = command
     if "device_type" in all_p_dict:
       run_environment["device_type"] = all_p_dict["device_type"]
-    if command:
-      match = re.search(
-          r"--streamz_default_root_labels=\S*xmanager:int:(\d+)", command
-      )
-      if match:
-        run_environment["xid"] = match.group(1)
 
     _populate_multi_host_step_time(
         client,

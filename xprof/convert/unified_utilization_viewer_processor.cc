@@ -32,7 +32,7 @@ absl::Status UnifiedUtilizationViewerProcessor::ProcessSession(
     const XprofSessionSnapshot& session_snapshot,
     const tensorflow::profiler::ToolOptions& options) {
   // TODO(b/537521030): Support multiple hosts properly if needed,
-  // or unify the data aggregation logic between 1P and 3P here.
+  // or unify the data aggregation logic across environments here.
   // For now, process the first host's XSpace to establish the structure.
   if (session_snapshot.XSpaceSize() == 0) {
     return absl::NotFoundError("No XSpace found in the session.");

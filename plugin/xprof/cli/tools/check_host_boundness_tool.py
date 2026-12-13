@@ -11,7 +11,7 @@ from xprof.cli.internal.oss import xprof_client
 from xprof.cli.tools import get_overview_tool
 from xprof.cli.tools import get_utilization_viewer_tool
 
-# Four-condition threshold constants from canonical Lumini diagnostic pipeline
+# Four-condition thresholds for the host-boundness check.
 _IDLE_TIME_RATIO_HIGH_THRESHOLD_PERCENT: float = 10.0
 _MXU_IDLENESS_HIGH_THRESHOLD_PERCENT: float = 70.0
 _HBM_BW_LOW_THRESHOLD_PERCENT: float = 30.0
@@ -365,6 +365,7 @@ def check_host_boundness(
       ValueError: If overview data is in an unexpected format.
       RuntimeError: If fetching or processing host boundness telemetry fails.
   """
+  del func_name  # Unused, kept for API compatibility.
   session_id = str(session_id)
   client = xprof_client.get_client()
 
@@ -631,16 +632,9 @@ def check_host_boundness(
           "Review data pipeline for inefficiencies (e.g., tf.data"
           " transformations or PyGrain)."
       )
-      if func_name:
-        recommendations.append(
-            "Use Lumini xprof_check_host_boundness with func_name to run"
-            " automated step dispersion analysis."
-        )
-      else:
-        recommendations.append(
-            "Provide `func_name` to enable automated Dispersion Analysis and"
-            " check for transient stalls."
-        )
+      recommendations.append(
+          "Inspect per-step times in the trace viewer to find transient stalls."
+      )
     elif is_gpu:
       if not hlo_data_available:
         status = "UNKNOWN"

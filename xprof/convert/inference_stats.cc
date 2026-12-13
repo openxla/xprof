@@ -685,7 +685,7 @@ void BuildRequestEventsMap(const std::vector<XPlane*>& device_traces,
       HostEventType::kBatchingSessionRun};
   static constexpr int64_t kNonBatchingRequestTypes[] = {
       HostEventType::kSessionRun, HostEventType::kRunGraph};
-  // TODO(wffw): Merge them once go/pathways-tfrt-serving-unification is done.
+  // TODO(wffw): Merge them once the two serving paths are unified.
   static constexpr int64_t kTfrtRequestTypes[] = {HostEventType::kTfrtModelRun};
   static constexpr int64_t kPathwayRequestTypes[] = {
       HostEventType::kServingModelRun};
@@ -742,7 +742,7 @@ void BuildRequestEventsMap(const std::vector<XPlane*>& device_traces,
       host_events_by_type.contains(HostEventType::kBatchingSessionRun);
   bool is_tfrt_request =
       host_events_by_type.contains(HostEventType::kTfrtModelRun);
-  // TODO(wffw): Merge them once go/pathways-tfrt-serving-unification is done.
+  // TODO(wffw): Merge them once the two serving paths are unified.
   bool is_pathway_request =
       host_events_by_type.contains(HostEventType::kServingModelRun);
   absl::Span<const int64_t> request_types;

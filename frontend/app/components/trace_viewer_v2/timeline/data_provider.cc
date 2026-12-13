@@ -432,8 +432,8 @@ void HandleFlowEvent(const TraceEvent& event,
 //    }
 //  ]
 // }
-// (See AddCounterEvent in third_party/xprof/convert/trace_viewer/
-// trace_events_to_json.h for a more detailed view of XProf counter events.)
+// (See AddCounterEvent in trace_events_to_json.h for a more detailed view of
+// XProf counter events.)
 void HandleCounterEvent(const CounterEvent& event,
                         TraceInformation<TraceEvent>& trace_info) {
   trace_info.counters_by_pid_name[event.pid][event.name].push_back(&event);

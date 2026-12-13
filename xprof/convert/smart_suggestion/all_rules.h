@@ -47,7 +47,7 @@ inline void RegisterAllRules(SmartSuggestionRuleFactory* f) {
   // go/keep-sorted end
 }
 
-// Registers all smart suggestion rules for 3P.
+// Registers all smart suggestion rules for the open-source build.
 inline void RegisterAllRulesFor3P(SmartSuggestionRuleFactory* f) {
   // go/keep-sorted start
   f->Register<BarrierCoresRule>();

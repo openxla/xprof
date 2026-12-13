@@ -182,7 +182,7 @@ inline std::optional<MpmdModuleInfo> ExtractMpmdModuleInfo(
 }  // namespace internal
 
 // The JSON parser's 700MB limit is tested empirically to hold up to 16M
-// counter events. (go/xprof-event-counter-fix). Conservatively setting
+// counter events. Conservatively setting
 // this to 10M toward room for other events.
 inline constexpr size_t kMaxCounterEvents = 10'000'000;
 

@@ -875,7 +875,7 @@ class OssKernelStatsToolsTest(unittest.TestCase):
     self.addCleanup(lambda: shutil.rmtree(temp_dir, ignore_errors=True))
     cache = decorators.Cache(temp_dir)
     # The cache key needs a JSON-serializable source, so use a local session
-    # name (the 1P backend forwards `local_` names to this engine) that
+    # name (the internal backend forwards `local_` names to this engine) that
     # resolves to one trace file.
     fake_client = mock.create_autospec(
         xprof_client.LocalXprofClient, instance=True

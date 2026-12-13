@@ -31,7 +31,7 @@ from absl.testing import parameterized
 from tensorflow.tsl.profiler.protobuf import xplane_pb2
 
 # pylint: enable=g-direct-tensorflow-import
-from google3.third_party.xprof.embedded.llo_analysis import llo_lite_pb2
+llo_lite_pb2 = None
 from xprof.convert import _pywrap_profiler_plugin as profiler_wrapper_plugin
 
 _INIT_STUBS_SUBPROCESS_ENV = "XPROF_TEST_INIT_STUBS_SUBPROCESS"
@@ -290,6 +290,8 @@ class ProfilerSessionTest(parameterized.TestCase):
   def test_analyze_llo_source_map_by_kernel_and_filter_isolation(self):
     if not profiler_wrapper_plugin.built_with_embedded():
       self.skipTest("analyze_llo is not supported in this build")
+    if llo_lite_pb2 is None:
+      self.skipTest("The LLO proto module is not available in this build")
 
     test_file = self.create_tempfile(
         content=_create_multi_module_llo_xspace_bytes()

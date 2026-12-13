@@ -2,393 +2,393 @@
   "approved_diffs": {
     "compiler.graph_and_multihost_scale:00_overview_page": {
       "decision": "INTENTIONAL",
-      "diff_hash": "745bda1d404775da",
-      "rationale": "Intentional Angular 18 to Angular 20 LTS and Angular Material 20 upgrade: expected framework DOM class/attribute updates (ng-star-inserted removal, CSS mat-drawer-transition, --mat-progress-spinner-* custom properties), minor MDC typography rendering adjustments (<0.15% pixels), and Graph Viewer switch request deduplication.",
-      "timestamp": "2026-11-20T00:38:39.947670+00:00"
+      "diff_hash": "139016a6dd2fbb68",
+      "rationale": "Intentional rewording of one inline script comment in static/index.html (runtime.js fallback note); comment text only, 0 pixel or network diff.",
+      "timestamp": "2026-12-13T02:52:11.869761+00:00"
     },
     "compiler.graph_and_multihost_scale:01_switch_tool_HLO Op Stats": {
       "decision": "INTENTIONAL",
-      "diff_hash": "7883bc74ee5115e4",
-      "rationale": "Intentional canonical root slash (/?tool=...) in cross-tool Graph Viewer links emitted by getParentBaseUrl() for subpath reverse-proxy support; 0 pixel or network diff.",
-      "timestamp": "2026-12-07T11:50:00+00:00"
+      "diff_hash": "4f743e1fcd1f6b2c",
+      "rationale": "Intentional rewording of one inline script comment in static/index.html (runtime.js fallback note); comment text only, 0 pixel or network diff.",
+      "timestamp": "2026-12-13T02:52:11.869761+00:00"
     },
     "compiler.graph_and_multihost_scale:02_switch_tool_Graph Viewer": {
       "decision": "INTENTIONAL",
-      "diff_hash": "7e6cbf4ca7376810",
-      "rationale": "Intentional accessibility attributes (role=\"button\", tabindex=\"0\", aria-label, aria-disabled) added to <download-hlo> trigger button in Memory Viewer and Graph Viewer; 0 pixel or network diff.",
-      "timestamp": "2026-12-07T11:50:00+00:00"
+      "diff_hash": "21f3646baa563fad",
+      "rationale": "Intentional rewording of one inline script comment in static/index.html (runtime.js fallback note); comment text only, 0 pixel or network diff.",
+      "timestamp": "2026-12-13T02:52:11.869761+00:00"
     },
     "compiler.graph_and_multihost_scale:03_select_module_jit_train_step": {
       "decision": "INTENTIONAL",
-      "diff_hash": "843231447a4b09c3",
-      "rationale": "Intentional accessibility attributes (role=\"button\", tabindex=\"0\", aria-label, aria-disabled) added to <download-hlo> trigger button in Memory Viewer and Graph Viewer; 0 pixel or network diff.",
-      "timestamp": "2026-12-07T11:50:00+00:00"
+      "diff_hash": "74498023011287c8",
+      "rationale": "Intentional rewording of one inline script comment in static/index.html (runtime.js fallback note); comment text only, 0 pixel or network diff.",
+      "timestamp": "2026-12-13T02:52:11.869761+00:00"
     },
     "compiler.graph_and_multihost_scale:04_plot_graph_node_fusion.": {
       "decision": "INTENTIONAL",
-      "diff_hash": "f3848cb64b8b8c9e",
-      "rationale": "Intentional accessibility attributes (role=\"button\", tabindex=\"0\", aria-label, aria-disabled) added to <download-hlo> trigger button in Memory Viewer and Graph Viewer; 0 pixel or network diff.",
-      "timestamp": "2026-12-07T11:50:00+00:00"
+      "diff_hash": "932c2c9239b65c9e",
+      "rationale": "Intentional rewording of one inline script comment in static/index.html (runtime.js fallback note); comment text only, 0 pixel or network diff.",
+      "timestamp": "2026-12-13T02:52:11.869761+00:00"
     },
     "compiler.graph_and_multihost_scale:05_goto_v6e-4-training/overview_page": {
       "decision": "INTENTIONAL",
-      "diff_hash": "570ca0ab0bb72808",
-      "rationale": "Intentional Angular 18 to Angular 20 LTS and Angular Material 20 upgrade: expected framework DOM class/attribute updates (ng-star-inserted removal, CSS mat-drawer-transition, --mat-progress-spinner-* custom properties), minor MDC typography rendering adjustments (<0.15% pixels), and Graph Viewer switch request deduplication.",
-      "timestamp": "2026-11-20T00:38:39.947670+00:00"
+      "diff_hash": "91032e9de5d3b7e8",
+      "rationale": "Intentional rewording of one inline script comment in static/index.html (runtime.js fallback note); comment text only, 0 pixel or network diff.",
+      "timestamp": "2026-12-13T02:52:11.869761+00:00"
     },
     "compiler.graph_and_multihost_scale:06_select_host_t1v-n-9bfa07b4-w-0": {
       "decision": "INTENTIONAL",
-      "diff_hash": "2cfd3c4bf8f4d3d7",
-      "rationale": "Intentional Angular 18 to Angular 20 LTS and Angular Material 20 upgrade: expected framework DOM class/attribute updates (ng-star-inserted removal, CSS mat-drawer-transition, --mat-progress-spinner-* custom properties), minor MDC typography rendering adjustments (<0.15% pixels), and Graph Viewer switch request deduplication.",
-      "timestamp": "2026-11-20T00:38:39.947670+00:00"
+      "diff_hash": "23dfa7d78c63446e",
+      "rationale": "Intentional rewording of one inline script comment in static/index.html (runtime.js fallback note); comment text only, 0 pixel or network diff.",
+      "timestamp": "2026-12-13T02:52:11.869761+00:00"
     },
     "compiler.graph_and_multihost_scale:07_switch_tool_Trace Viewer": {
       "decision": "INTENTIONAL",
-      "diff_hash": "bbf27aaec54c930d",
-      "rationale": "Intentional Angular 18 to Angular 20 LTS and Angular Material 20 upgrade: expected framework DOM class/attribute updates (ng-star-inserted removal, CSS mat-drawer-transition, --mat-progress-spinner-* custom properties), minor MDC typography rendering adjustments (<0.15% pixels), and Graph Viewer switch request deduplication.",
-      "timestamp": "2026-11-20T00:38:39.947670+00:00"
+      "diff_hash": "464cee028386efe4",
+      "rationale": "Intentional rewording of one inline script comment in static/index.html (runtime.js fallback note); comment text only, 0 pixel or network diff.",
+      "timestamp": "2026-12-13T02:52:11.869761+00:00"
     },
     "compiler.graph_and_multihost_scale:08_switch_tool_Overview Page": {
       "decision": "INTENTIONAL",
-      "diff_hash": "233799d61f1ef6f5",
-      "rationale": "Intentional Angular 18 to Angular 20 LTS and Angular Material 20 upgrade: expected framework DOM class/attribute updates (ng-star-inserted removal, CSS mat-drawer-transition, --mat-progress-spinner-* custom properties), minor MDC typography rendering adjustments (<0.15% pixels), and Graph Viewer switch request deduplication.",
-      "timestamp": "2026-11-20T00:38:39.947670+00:00"
+      "diff_hash": "12273b7e3ec654aa",
+      "rationale": "Intentional rewording of one inline script comment in static/index.html (runtime.js fallback note); comment text only, 0 pixel or network diff.",
+      "timestamp": "2026-12-13T02:52:11.869761+00:00"
     },
     "compute.op_profile_and_stats:00_overview_page": {
       "decision": "INTENTIONAL",
-      "diff_hash": "2dbfd9fd42b03239",
-      "rationale": "Intentional Angular 18 to Angular 20 LTS and Angular Material 20 upgrade: expected framework DOM class/attribute updates (ng-star-inserted removal, CSS mat-drawer-transition, --mat-progress-spinner-* custom properties), minor MDC typography rendering adjustments (<0.15% pixels), and Graph Viewer switch request deduplication.",
-      "timestamp": "2026-11-20T00:38:39.947670+00:00"
+      "diff_hash": "ffbeb7a7847fb645",
+      "rationale": "Intentional rewording of one inline script comment in static/index.html (runtime.js fallback note); comment text only, 0 pixel or network diff.",
+      "timestamp": "2026-12-13T02:52:11.869761+00:00"
     },
     "compute.op_profile_and_stats:01_switch_tool_HLO Op Profile": {
       "decision": "INTENTIONAL",
-      "diff_hash": "ff5d0d2945b12da5",
-      "rationale": "Intentional Angular 18 to Angular 20 LTS and Angular Material 20 upgrade: expected framework DOM class/attribute updates (ng-star-inserted removal, CSS mat-drawer-transition, --mat-progress-spinner-* custom properties), minor MDC typography rendering adjustments (<0.15% pixels), and Graph Viewer switch request deduplication.",
-      "timestamp": "2026-11-20T00:38:39.947670+00:00"
+      "diff_hash": "7adbaea3a31f2906",
+      "rationale": "Intentional rewording of one inline script comment in static/index.html (runtime.js fallback note); comment text only, 0 pixel or network diff.",
+      "timestamp": "2026-12-13T02:52:11.869761+00:00"
     },
     "compute.op_profile_and_stats:02_select_op_profile_group_by_Provenance": {
       "decision": "INTENTIONAL",
-      "diff_hash": "1cbf249137c1a052",
-      "rationale": "Intentional Angular 18 to Angular 20 LTS and Angular Material 20 upgrade: expected framework DOM class/attribute updates (ng-star-inserted removal, CSS mat-drawer-transition, --mat-progress-spinner-* custom properties), minor MDC typography rendering adjustments (<0.15% pixels), and Graph Viewer switch request deduplication.",
-      "timestamp": "2026-11-20T00:38:39.947670+00:00"
+      "diff_hash": "95098ff0cd39c5f7",
+      "rationale": "Intentional rewording of one inline script comment in static/index.html (runtime.js fallback note); comment text only, 0 pixel or network diff.",
+      "timestamp": "2026-12-13T02:52:11.869761+00:00"
     },
     "compute.op_profile_and_stats:03_select_op_profile_group_by_Category": {
       "decision": "INTENTIONAL",
-      "diff_hash": "b13a0a68a5d25d64",
-      "rationale": "Intentional Angular 18 to Angular 20 LTS and Angular Material 20 upgrade: expected framework DOM class/attribute updates (ng-star-inserted removal, CSS mat-drawer-transition, --mat-progress-spinner-* custom properties), minor MDC typography rendering adjustments (<0.15% pixels), and Graph Viewer switch request deduplication.",
-      "timestamp": "2026-11-20T00:38:39.947670+00:00"
+      "diff_hash": "11d7b7c0dcf5bfc9",
+      "rationale": "Intentional rewording of one inline script comment in static/index.html (runtime.js fallback note); comment text only, 0 pixel or network diff.",
+      "timestamp": "2026-12-13T02:52:11.869761+00:00"
     },
     "compute.op_profile_and_stats:04_expand_op_profile_row_convolution fusion": {
       "decision": "INTENTIONAL",
-      "diff_hash": "b9e971b5573b63d6",
-      "rationale": "Intentional Angular 18 to Angular 20 LTS and Angular Material 20 upgrade: expected framework DOM class/attribute updates (ng-star-inserted removal, CSS mat-drawer-transition, --mat-progress-spinner-* custom properties), minor MDC typography rendering adjustments (<0.15% pixels), and Graph Viewer switch request deduplication.",
-      "timestamp": "2026-11-20T00:38:39.947670+00:00"
+      "diff_hash": "824125c1a8d36e7d",
+      "rationale": "Intentional rewording of one inline script comment in static/index.html (runtime.js fallback note); comment text only, 0 pixel or network diff.",
+      "timestamp": "2026-12-13T02:52:11.869761+00:00"
     },
     "compute.op_profile_and_stats:05_switch_tool_Framework Op Stats": {
       "decision": "INTENTIONAL",
-      "diff_hash": "0ed216630b2730d6",
-      "rationale": "Intentional Angular 18 to Angular 20 LTS and Angular Material 20 upgrade: expected framework DOM class/attribute updates (ng-star-inserted removal, CSS mat-drawer-transition, --mat-progress-spinner-* custom properties), minor MDC typography rendering adjustments (<0.15% pixels), and Graph Viewer switch request deduplication.",
-      "timestamp": "2026-11-20T00:38:39.947670+00:00"
+      "diff_hash": "027cac490852f404",
+      "rationale": "Intentional rewording of one inline script comment in static/index.html (runtime.js fallback note); comment text only, 0 pixel or network diff.",
+      "timestamp": "2026-12-13T02:52:11.869761+00:00"
     },
     "compute.op_profile_and_stats:06_filter_table_rows_dot_general": {
       "decision": "INTENTIONAL",
-      "diff_hash": "d82722948de403b0",
-      "rationale": "Intentional Angular 18 to Angular 20 LTS and Angular Material 20 upgrade: expected framework DOM class/attribute updates (ng-star-inserted removal, CSS mat-drawer-transition, --mat-progress-spinner-* custom properties), minor MDC typography rendering adjustments (<0.15% pixels), and Graph Viewer switch request deduplication.",
-      "timestamp": "2026-11-20T00:38:39.947670+00:00"
+      "diff_hash": "34f7f9d516138b41",
+      "rationale": "Intentional rewording of one inline script comment in static/index.html (runtime.js fallback note); comment text only, 0 pixel or network diff.",
+      "timestamp": "2026-12-13T02:52:11.869761+00:00"
     },
     "compute.op_profile_and_stats:07_sort_table_column_#Occurrences": {
       "decision": "INTENTIONAL",
-      "diff_hash": "eee070f649367ec3",
-      "rationale": "Intentional Angular 18 to Angular 20 LTS and Angular Material 20 upgrade: expected framework DOM class/attribute updates (ng-star-inserted removal, CSS mat-drawer-transition, --mat-progress-spinner-* custom properties), minor MDC typography rendering adjustments (<0.15% pixels), and Graph Viewer switch request deduplication.",
-      "timestamp": "2026-11-20T00:38:39.947670+00:00"
+      "diff_hash": "fb69ab4524ad6b3e",
+      "rationale": "Intentional rewording of one inline script comment in static/index.html (runtime.js fallback note); comment text only, 0 pixel or network diff.",
+      "timestamp": "2026-12-13T02:52:11.869761+00:00"
     },
     "compute.op_profile_and_stats:08_switch_tool_HLO Op Stats": {
       "decision": "INTENTIONAL",
-      "diff_hash": "358fd8374ed0c725",
-      "rationale": "Intentional canonical root slash (/?tool=...) in cross-tool Graph Viewer links emitted by getParentBaseUrl() for subpath reverse-proxy support; 0 pixel or network diff.",
-      "timestamp": "2026-12-07T11:50:00+00:00"
+      "diff_hash": "8e19f8e5a8def451",
+      "rationale": "Intentional rewording of one inline script comment in static/index.html (runtime.js fallback note); comment text only, 0 pixel or network diff.",
+      "timestamp": "2026-12-13T02:52:11.869761+00:00"
     },
     "compute.op_profile_and_stats:09_filter_table_rows_all-gather": {
       "decision": "INTENTIONAL",
-      "diff_hash": "f6b940a69c0b3fc3",
-      "rationale": "Intentional canonical root slash (/?tool=...) in cross-tool Graph Viewer links emitted by getParentBaseUrl() for subpath reverse-proxy support; 0 pixel or network diff.",
-      "timestamp": "2026-12-07T11:50:00+00:00"
+      "diff_hash": "c524e5079d789b85",
+      "rationale": "Intentional rewording of one inline script comment in static/index.html (runtime.js fallback note); comment text only, 0 pixel or network diff.",
+      "timestamp": "2026-12-13T02:52:11.869761+00:00"
     },
     "compute.op_profile_and_stats:10_switch_tool_Roofline Model": {
       "decision": "INTENTIONAL",
-      "diff_hash": "82ddf83af1f1c230",
-      "rationale": "Intentional canonical root slash (/?tool=...) in cross-tool Graph Viewer links emitted by getParentBaseUrl() for subpath reverse-proxy support; 0 pixel or network diff.",
-      "timestamp": "2026-12-07T11:50:00+00:00"
+      "diff_hash": "ae02029f9d3cca49",
+      "rationale": "Intentional rewording of one inline script comment in static/index.html (runtime.js fallback note); comment text only, 0 pixel or network diff.",
+      "timestamp": "2026-12-13T02:52:11.869761+00:00"
     },
     "distributed.host_retention_and_trace:00_hlo_stats": {
       "decision": "INTENTIONAL",
-      "diff_hash": "6c04238b9e8bace6",
-      "rationale": "Intentional canonical root slash (/?tool=...) in cross-tool Graph Viewer links emitted by getParentBaseUrl() for subpath reverse-proxy support; 0 pixel or network diff.",
-      "timestamp": "2026-12-07T11:50:00+00:00"
+      "diff_hash": "c49e6a95c77622e9",
+      "rationale": "Intentional rewording of one inline script comment in static/index.html (runtime.js fallback note); comment text only, 0 pixel or network diff.",
+      "timestamp": "2026-12-13T02:52:11.869761+00:00"
     },
     "distributed.host_retention_and_trace:01_select_host_worker-1": {
       "decision": "INTENTIONAL",
-      "diff_hash": "91bb2a546cd8607d",
-      "rationale": "Intentional canonical root slash (/?tool=...) in cross-tool Graph Viewer links emitted by getParentBaseUrl() for subpath reverse-proxy support; 0 pixel or network diff.",
-      "timestamp": "2026-12-07T11:50:00+00:00"
+      "diff_hash": "c833e0a9c7023685",
+      "rationale": "Intentional rewording of one inline script comment in static/index.html (runtime.js fallback note); comment text only, 0 pixel or network diff.",
+      "timestamp": "2026-12-13T02:52:11.869761+00:00"
     },
     "distributed.host_retention_and_trace:02_sort_table_column_#Occurrences": {
       "decision": "INTENTIONAL",
-      "diff_hash": "8aeef58d870a2b3d",
-      "rationale": "Intentional canonical root slash (/?tool=...) in cross-tool Graph Viewer links emitted by getParentBaseUrl() for subpath reverse-proxy support; 0 pixel or network diff.",
-      "timestamp": "2026-12-07T11:50:00+00:00"
+      "diff_hash": "1f06bcad5bf98385",
+      "rationale": "Intentional rewording of one inline script comment in static/index.html (runtime.js fallback note); comment text only, 0 pixel or network diff.",
+      "timestamp": "2026-12-13T02:52:11.869761+00:00"
     },
     "distributed.host_retention_and_trace:03_switch_tool_Trace Viewer": {
       "decision": "INTENTIONAL",
-      "diff_hash": "d3c2b1c0f400b10a",
-      "rationale": "Intentional Angular 18 to Angular 20 LTS and Angular Material 20 upgrade: expected framework DOM class/attribute updates (ng-star-inserted removal, CSS mat-drawer-transition, --mat-progress-spinner-* custom properties), minor MDC typography rendering adjustments (<0.15% pixels), and Graph Viewer switch request deduplication.",
-      "timestamp": "2026-11-20T00:38:39.947670+00:00"
+      "diff_hash": "586b2e9e5460890f",
+      "rationale": "Intentional rewording of one inline script comment in static/index.html (runtime.js fallback note); comment text only, 0 pixel or network diff.",
+      "timestamp": "2026-12-13T02:52:11.869761+00:00"
     },
     "distributed.host_retention_and_trace:04_go_back_HLO Op Stats": {
       "decision": "INTENTIONAL",
-      "diff_hash": "a7ae288f974f4648",
-      "rationale": "Intentional canonical root slash (/?tool=...) in cross-tool Graph Viewer links emitted by getParentBaseUrl() for subpath reverse-proxy support; 0 pixel or network diff.",
-      "timestamp": "2026-12-07T11:50:00+00:00"
+      "diff_hash": "81d573dc01b02c7e",
+      "rationale": "Intentional rewording of one inline script comment in static/index.html (runtime.js fallback note); comment text only, 0 pixel or network diff.",
+      "timestamp": "2026-12-13T02:52:11.869761+00:00"
     },
     "full_spectrum.multimodal_endurance:00_overview_page": {
       "decision": "INTENTIONAL",
-      "diff_hash": "cd63815fd3ce3f53",
-      "rationale": "Intentional Angular 18 to Angular 20 LTS and Angular Material 20 upgrade: expected framework DOM class/attribute updates (ng-star-inserted removal, CSS mat-drawer-transition, --mat-progress-spinner-* custom properties), minor MDC typography rendering adjustments (<0.15% pixels), and Graph Viewer switch request deduplication.",
-      "timestamp": "2026-11-20T00:38:39.947670+00:00"
+      "diff_hash": "cc52f762184e80c7",
+      "rationale": "Intentional rewording of one inline script comment in static/index.html (runtime.js fallback note); comment text only, 0 pixel or network diff.",
+      "timestamp": "2026-12-13T02:52:11.869761+00:00"
     },
     "full_spectrum.multimodal_endurance:01_switch_tool_Roofline Model": {
       "decision": "INTENTIONAL",
-      "diff_hash": "d0a263d0f6d95a13",
-      "rationale": "Intentional canonical root slash (/?tool=...) in cross-tool Graph Viewer links emitted by getParentBaseUrl() for subpath reverse-proxy support; 0 pixel or network diff.",
-      "timestamp": "2026-12-07T11:50:00+00:00"
+      "diff_hash": "2654dcf5c24bda16",
+      "rationale": "Intentional rewording of one inline script comment in static/index.html (runtime.js fallback note); comment text only, 0 pixel or network diff.",
+      "timestamp": "2026-12-13T02:52:11.869761+00:00"
     },
     "full_spectrum.multimodal_endurance:02_switch_tool_Memory Viewer": {
       "decision": "INTENTIONAL",
-      "diff_hash": "4480f8e5e7b930af",
-      "rationale": "Intentional accessibility attributes (role=\"button\", tabindex=\"0\", aria-label, aria-disabled) added to <download-hlo> trigger button in Memory Viewer and Graph Viewer; 0 pixel or network diff.",
-      "timestamp": "2026-12-07T11:50:00+00:00"
+      "diff_hash": "774af7d785027c35",
+      "rationale": "Intentional rewording of one inline script comment in static/index.html (runtime.js fallback note); comment text only, 0 pixel or network diff.",
+      "timestamp": "2026-12-13T02:52:11.869761+00:00"
     },
     "full_spectrum.multimodal_endurance:03_switch_tool_Trace Viewer": {
       "decision": "INTENTIONAL",
-      "diff_hash": "3de530d4db83c04e",
-      "rationale": "Intentional Angular 18 to Angular 20 LTS and Angular Material 20 upgrade: expected framework DOM class/attribute updates (ng-star-inserted removal, CSS mat-drawer-transition, --mat-progress-spinner-* custom properties), minor MDC typography rendering adjustments (<0.15% pixels), and Graph Viewer switch request deduplication.",
-      "timestamp": "2026-11-20T00:38:39.947670+00:00"
+      "diff_hash": "994b42ff5b54f8bb",
+      "rationale": "Intentional rewording of one inline script comment in static/index.html (runtime.js fallback note); comment text only, 0 pixel or network diff.",
+      "timestamp": "2026-12-13T02:52:11.869761+00:00"
     },
     "full_spectrum.multimodal_endurance:04_switch_tool_HLO Op Stats": {
       "decision": "INTENTIONAL",
-      "diff_hash": "afeaeb9cfaf2847d",
-      "rationale": "Intentional canonical root slash (/?tool=...) in cross-tool Graph Viewer links emitted by getParentBaseUrl() for subpath reverse-proxy support; 0 pixel or network diff.",
-      "timestamp": "2026-12-07T11:50:00+00:00"
+      "diff_hash": "47e323ff45721276",
+      "rationale": "Intentional rewording of one inline script comment in static/index.html (runtime.js fallback note); comment text only, 0 pixel or network diff.",
+      "timestamp": "2026-12-13T02:52:11.869761+00:00"
     },
     "full_spectrum.multimodal_endurance:05_goto_v6e-4-training/hlo_stats": {
       "decision": "INTENTIONAL",
-      "diff_hash": "dc30e251438850a8",
-      "rationale": "Intentional canonical root slash (/?tool=...) in cross-tool Graph Viewer links emitted by getParentBaseUrl() for subpath reverse-proxy support; 0 pixel or network diff.",
-      "timestamp": "2026-12-07T11:50:00+00:00"
+      "diff_hash": "478a18094f03d58d",
+      "rationale": "Intentional rewording of one inline script comment in static/index.html (runtime.js fallback note); comment text only, 0 pixel or network diff.",
+      "timestamp": "2026-12-13T02:52:11.869761+00:00"
     },
     "full_spectrum.multimodal_endurance:06_switch_tool_Graph Viewer": {
       "decision": "INTENTIONAL",
-      "diff_hash": "a745cb75f21d9247",
-      "rationale": "Intentional accessibility attributes (role=\"button\", tabindex=\"0\", aria-label, aria-disabled) added to <download-hlo> trigger button in Memory Viewer and Graph Viewer; 0 pixel or network diff.",
-      "timestamp": "2026-12-07T11:50:00+00:00"
+      "diff_hash": "d8b85959d15bf6f5",
+      "rationale": "Intentional rewording of one inline script comment in static/index.html (runtime.js fallback note); comment text only, 0 pixel or network diff.",
+      "timestamp": "2026-12-13T02:52:11.869761+00:00"
     },
     "full_spectrum.multimodal_endurance:07_select_module_jit_train_step": {
       "decision": "INTENTIONAL",
-      "diff_hash": "d2ea019c94169b9d",
-      "rationale": "Intentional accessibility attributes (role=\"button\", tabindex=\"0\", aria-label, aria-disabled) added to <download-hlo> trigger button in Memory Viewer and Graph Viewer; 0 pixel or network diff.",
-      "timestamp": "2026-12-07T11:50:00+00:00"
+      "diff_hash": "039b9b7ee6899091",
+      "rationale": "Intentional rewording of one inline script comment in static/index.html (runtime.js fallback note); comment text only, 0 pixel or network diff.",
+      "timestamp": "2026-12-13T02:52:11.869761+00:00"
     },
     "full_spectrum.multimodal_endurance:08_plot_graph_node_fusion.": {
       "decision": "INTENTIONAL",
-      "diff_hash": "6a4cfe1a71989b6f",
-      "rationale": "Intentional accessibility attributes (role=\"button\", tabindex=\"0\", aria-label, aria-disabled) added to <download-hlo> trigger button in Memory Viewer and Graph Viewer; 0 pixel or network diff.",
-      "timestamp": "2026-12-07T11:50:00+00:00"
+      "diff_hash": "106afdc0432a8c0a",
+      "rationale": "Intentional rewording of one inline script comment in static/index.html (runtime.js fallback note); comment text only, 0 pixel or network diff.",
+      "timestamp": "2026-12-13T02:52:11.869761+00:00"
     },
     "full_spectrum.multimodal_endurance:09_switch_tool_Input Pipeline Analysis": {
       "decision": "INTENTIONAL",
-      "diff_hash": "a073f7b9e6d42f47",
-      "rationale": "Intentional Angular 18 to Angular 20 LTS and Angular Material 20 upgrade: expected framework DOM class/attribute updates (ng-star-inserted removal, CSS mat-drawer-transition, --mat-progress-spinner-* custom properties), minor MDC typography rendering adjustments (<0.15% pixels), and Graph Viewer switch request deduplication.",
-      "timestamp": "2026-11-20T00:38:39.947670+00:00"
+      "diff_hash": "f274631e0a5ac034",
+      "rationale": "Intentional rewording of one inline script comment in static/index.html (runtime.js fallback note); comment text only, 0 pixel or network diff.",
+      "timestamp": "2026-12-13T02:52:11.869761+00:00"
     },
     "full_spectrum.multimodal_endurance:10_goto_v6e-4-training/overview_page": {
       "decision": "INTENTIONAL",
-      "diff_hash": "a17f56424cc45238",
-      "rationale": "Intentional Angular 18 to Angular 20 LTS and Angular Material 20 upgrade: expected framework DOM class/attribute updates (ng-star-inserted removal, CSS mat-drawer-transition, --mat-progress-spinner-* custom properties), minor MDC typography rendering adjustments (<0.15% pixels), and Graph Viewer switch request deduplication.",
-      "timestamp": "2026-11-20T00:38:39.947670+00:00"
+      "diff_hash": "087a7497fdf22f68",
+      "rationale": "Intentional rewording of one inline script comment in static/index.html (runtime.js fallback note); comment text only, 0 pixel or network diff.",
+      "timestamp": "2026-12-13T02:52:11.869761+00:00"
     },
     "memory.cross_hardware_tpu_to_v6e:00_overview_page": {
       "decision": "INTENTIONAL",
-      "diff_hash": "e197ef02d6739398",
-      "rationale": "Intentional Angular 18 to Angular 20 LTS and Angular Material 20 upgrade: expected framework DOM class/attribute updates (ng-star-inserted removal, CSS mat-drawer-transition, --mat-progress-spinner-* custom properties), minor MDC typography rendering adjustments (<0.15% pixels), and Graph Viewer switch request deduplication.",
-      "timestamp": "2026-11-20T00:38:39.947670+00:00"
+      "diff_hash": "5e526a57e9e12b13",
+      "rationale": "Intentional rewording of one inline script comment in static/index.html (runtime.js fallback note); comment text only, 0 pixel or network diff.",
+      "timestamp": "2026-12-13T02:52:11.869761+00:00"
     },
     "memory.cross_hardware_tpu_to_v6e:01_switch_tool_Memory Profile": {
       "decision": "INTENTIONAL",
-      "diff_hash": "7d64639ce29506ac",
-      "rationale": "Intentional Angular 18 to Angular 20 LTS and Angular Material 20 upgrade: expected framework DOM class/attribute updates (ng-star-inserted removal, CSS mat-drawer-transition, --mat-progress-spinner-* custom properties), minor MDC typography rendering adjustments (<0.15% pixels), and Graph Viewer switch request deduplication.",
-      "timestamp": "2026-11-20T00:38:39.947670+00:00"
+      "diff_hash": "eb1503a22db9cc67",
+      "rationale": "Intentional rewording of one inline script comment in static/index.html (runtime.js fallback note); comment text only, 0 pixel or network diff.",
+      "timestamp": "2026-12-13T02:52:11.869761+00:00"
     },
     "memory.cross_hardware_tpu_to_v6e:02_select_memory_id_1": {
       "decision": "INTENTIONAL",
-      "diff_hash": "ff47a71a77d71bae",
-      "rationale": "Intentional Angular 18 to Angular 20 LTS and Angular Material 20 upgrade: expected framework DOM class/attribute updates (ng-star-inserted removal, CSS mat-drawer-transition, --mat-progress-spinner-* custom properties), minor MDC typography rendering adjustments (<0.15% pixels), and Graph Viewer switch request deduplication.",
-      "timestamp": "2026-11-20T00:38:39.947670+00:00"
+      "diff_hash": "3bc647ac225b0772",
+      "rationale": "Intentional rewording of one inline script comment in static/index.html (runtime.js fallback note); comment text only, 0 pixel or network diff.",
+      "timestamp": "2026-12-13T02:52:11.869761+00:00"
     },
     "memory.cross_hardware_tpu_to_v6e:03_filter_table_rows_stack": {
       "decision": "INTENTIONAL",
-      "diff_hash": "1eae07435119d4d1",
-      "rationale": "Intentional Angular 18 to Angular 20 LTS and Angular Material 20 upgrade: expected framework DOM class/attribute updates (ng-star-inserted removal, CSS mat-drawer-transition, --mat-progress-spinner-* custom properties), minor MDC typography rendering adjustments (<0.15% pixels), and Graph Viewer switch request deduplication.",
-      "timestamp": "2026-11-20T00:38:39.947670+00:00"
+      "diff_hash": "19c2455e9331c71d",
+      "rationale": "Intentional rewording of one inline script comment in static/index.html (runtime.js fallback note); comment text only, 0 pixel or network diff.",
+      "timestamp": "2026-12-13T02:52:11.869761+00:00"
     },
     "memory.cross_hardware_tpu_to_v6e:04_switch_tool_Memory Viewer": {
       "decision": "INTENTIONAL",
-      "diff_hash": "41bb2a17856519f4",
-      "rationale": "Intentional accessibility attributes (role=\"button\", tabindex=\"0\", aria-label, aria-disabled) added to <download-hlo> trigger button in Memory Viewer and Graph Viewer; 0 pixel or network diff.",
-      "timestamp": "2026-12-07T11:50:00+00:00"
+      "diff_hash": "251490fa3ff6e94e",
+      "rationale": "Intentional rewording of one inline script comment in static/index.html (runtime.js fallback note); comment text only, 0 pixel or network diff.",
+      "timestamp": "2026-12-13T02:52:11.869761+00:00"
     },
     "memory.cross_hardware_tpu_to_v6e:05_goto_v6e-4-training/overview_page": {
       "decision": "INTENTIONAL",
-      "diff_hash": "7f6503609747dc2f",
-      "rationale": "Intentional Angular 18 to Angular 20 LTS and Angular Material 20 upgrade: expected framework DOM class/attribute updates (ng-star-inserted removal, CSS mat-drawer-transition, --mat-progress-spinner-* custom properties), minor MDC typography rendering adjustments (<0.15% pixels), and Graph Viewer switch request deduplication.",
-      "timestamp": "2026-11-20T00:38:39.947670+00:00"
+      "diff_hash": "7216b87a552356d6",
+      "rationale": "Intentional rewording of one inline script comment in static/index.html (runtime.js fallback note); comment text only, 0 pixel or network diff.",
+      "timestamp": "2026-12-13T02:52:11.869761+00:00"
     },
     "memory.cross_hardware_tpu_to_v6e:06_switch_tool_Memory Profile": {
       "decision": "INTENTIONAL",
-      "diff_hash": "ea0a2ea209ac669c",
-      "rationale": "Intentional Angular 18 to Angular 20 LTS and Angular Material 20 upgrade: expected framework DOM class/attribute updates (ng-star-inserted removal, CSS mat-drawer-transition, --mat-progress-spinner-* custom properties), minor MDC typography rendering adjustments (<0.15% pixels), and Graph Viewer switch request deduplication.",
-      "timestamp": "2026-11-20T00:38:39.947670+00:00"
+      "diff_hash": "1131851298d57706",
+      "rationale": "Intentional rewording of one inline script comment in static/index.html (runtime.js fallback note); comment text only, 0 pixel or network diff.",
+      "timestamp": "2026-12-13T02:52:11.869761+00:00"
     },
     "memory.cross_hardware_tpu_to_v6e:07_select_memory_id_1": {
       "decision": "INTENTIONAL",
-      "diff_hash": "2ee74bce5ef0f41f",
-      "rationale": "Intentional Angular 18 to Angular 20 LTS and Angular Material 20 upgrade: expected framework DOM class/attribute updates (ng-star-inserted removal, CSS mat-drawer-transition, --mat-progress-spinner-* custom properties), minor MDC typography rendering adjustments (<0.15% pixels), and Graph Viewer switch request deduplication.",
-      "timestamp": "2026-11-20T00:38:39.947670+00:00"
+      "diff_hash": "a0ae6ec5d36405fd",
+      "rationale": "Intentional rewording of one inline script comment in static/index.html (runtime.js fallback note); comment text only, 0 pixel or network diff.",
+      "timestamp": "2026-12-13T02:52:11.869761+00:00"
     },
     "memory.cross_hardware_tpu_to_v6e:08_switch_tool_Roofline Model": {
       "decision": "INTENTIONAL",
-      "diff_hash": "96b01bab0a16c8c7",
-      "rationale": "Intentional canonical root slash (/?tool=...) in cross-tool Graph Viewer links emitted by getParentBaseUrl() for subpath reverse-proxy support; 0 pixel or network diff.",
-      "timestamp": "2026-12-07T11:50:00+00:00"
+      "diff_hash": "953c672bb7261509",
+      "rationale": "Intentional rewording of one inline script comment in static/index.html (runtime.js fallback note); comment text only, 0 pixel or network diff.",
+      "timestamp": "2026-12-13T02:52:11.869761+00:00"
     },
     "memory.cross_hardware_tpu_to_v6e:09_goto_v6e-4-training/overview_page": {
       "decision": "INTENTIONAL",
-      "diff_hash": "504283e8cf042798",
-      "rationale": "Intentional Angular 18 to Angular 20 LTS and Angular Material 20 upgrade: expected framework DOM class/attribute updates (ng-star-inserted removal, CSS mat-drawer-transition, --mat-progress-spinner-* custom properties), minor MDC typography rendering adjustments (<0.15% pixels), and Graph Viewer switch request deduplication.",
-      "timestamp": "2026-11-20T00:38:39.947670+00:00"
+      "diff_hash": "d565e4a218d4524a",
+      "rationale": "Intentional rewording of one inline script comment in static/index.html (runtime.js fallback note); comment text only, 0 pixel or network diff.",
+      "timestamp": "2026-12-13T02:52:11.869761+00:00"
     },
     "routing.popstate_resilience_loop:00_overview_page": {
       "decision": "INTENTIONAL",
-      "diff_hash": "71703160fbe01489",
-      "rationale": "Intentional Angular 18 to Angular 20 LTS and Angular Material 20 upgrade: expected framework DOM class/attribute updates (ng-star-inserted removal, CSS mat-drawer-transition, --mat-progress-spinner-* custom properties), minor MDC typography rendering adjustments (<0.15% pixels), and Graph Viewer switch request deduplication.",
-      "timestamp": "2026-11-20T00:38:39.947670+00:00"
+      "diff_hash": "72d0d34f4b71a2d5",
+      "rationale": "Intentional rewording of one inline script comment in static/index.html (runtime.js fallback note); comment text only, 0 pixel or network diff.",
+      "timestamp": "2026-12-13T02:52:11.869761+00:00"
     },
     "routing.popstate_resilience_loop:01_switch_tool_Memory Profile": {
       "decision": "INTENTIONAL",
-      "diff_hash": "f74add49746deef3",
-      "rationale": "Intentional Angular 18 to Angular 20 LTS and Angular Material 20 upgrade: expected framework DOM class/attribute updates (ng-star-inserted removal, CSS mat-drawer-transition, --mat-progress-spinner-* custom properties), minor MDC typography rendering adjustments (<0.15% pixels), and Graph Viewer switch request deduplication.",
-      "timestamp": "2026-11-20T00:38:39.947670+00:00"
+      "diff_hash": "b96cfc3f5408e3ee",
+      "rationale": "Intentional rewording of one inline script comment in static/index.html (runtime.js fallback note); comment text only, 0 pixel or network diff.",
+      "timestamp": "2026-12-13T02:52:11.869761+00:00"
     },
     "routing.popstate_resilience_loop:02_go_back_Overview Page": {
       "decision": "INTENTIONAL",
-      "diff_hash": "2feef99a3f7542a8",
-      "rationale": "Intentional Angular 18 to Angular 20 LTS and Angular Material 20 upgrade: expected framework DOM class/attribute updates (ng-star-inserted removal, CSS mat-drawer-transition, --mat-progress-spinner-* custom properties), minor MDC typography rendering adjustments (<0.15% pixels), and Graph Viewer switch request deduplication.",
-      "timestamp": "2026-11-20T00:38:39.947670+00:00"
+      "diff_hash": "dae97bb0a2252fcf",
+      "rationale": "Intentional rewording of one inline script comment in static/index.html (runtime.js fallback note); comment text only, 0 pixel or network diff.",
+      "timestamp": "2026-12-13T02:52:11.869761+00:00"
     },
     "routing.popstate_resilience_loop:03_go_forward_Memory Profile": {
       "decision": "INTENTIONAL",
-      "diff_hash": "25f5ced37d809435",
-      "rationale": "Intentional Angular 18 to Angular 20 LTS and Angular Material 20 upgrade: expected framework DOM class/attribute updates (ng-star-inserted removal, CSS mat-drawer-transition, --mat-progress-spinner-* custom properties), minor MDC typography rendering adjustments (<0.15% pixels), and Graph Viewer switch request deduplication.",
-      "timestamp": "2026-11-20T00:38:39.947670+00:00"
+      "diff_hash": "e7f2613b6e7b5c3d",
+      "rationale": "Intentional rewording of one inline script comment in static/index.html (runtime.js fallback note); comment text only, 0 pixel or network diff.",
+      "timestamp": "2026-12-13T02:52:11.869761+00:00"
     },
     "routing.popstate_resilience_loop:04_switch_tool_Input Pipeline Analysis": {
       "decision": "INTENTIONAL",
-      "diff_hash": "d3bafcc4dc4b79ce",
-      "rationale": "Intentional Angular 18 to Angular 20 LTS and Angular Material 20 upgrade: expected framework DOM class/attribute updates (ng-star-inserted removal, CSS mat-drawer-transition, --mat-progress-spinner-* custom properties), minor MDC typography rendering adjustments (<0.15% pixels), and Graph Viewer switch request deduplication.",
-      "timestamp": "2026-11-20T00:38:39.947670+00:00"
+      "diff_hash": "8121d90fdcc48d11",
+      "rationale": "Intentional rewording of one inline script comment in static/index.html (runtime.js fallback note); comment text only, 0 pixel or network diff.",
+      "timestamp": "2026-12-13T02:52:11.869761+00:00"
     },
     "routing.popstate_resilience_loop:05_go_back_Memory Profile": {
       "decision": "INTENTIONAL",
-      "diff_hash": "e01563ef8aab72ac",
-      "rationale": "Intentional Angular 18 to Angular 20 LTS and Angular Material 20 upgrade: expected framework DOM class/attribute updates (ng-star-inserted removal, CSS mat-drawer-transition, --mat-progress-spinner-* custom properties), minor MDC typography rendering adjustments (<0.15% pixels), and Graph Viewer switch request deduplication.",
-      "timestamp": "2026-11-20T00:38:39.947670+00:00"
+      "diff_hash": "c232795cd992d420",
+      "rationale": "Intentional rewording of one inline script comment in static/index.html (runtime.js fallback note); comment text only, 0 pixel or network diff.",
+      "timestamp": "2026-12-13T02:52:11.869761+00:00"
     },
     "routing.popstate_resilience_loop:06_switch_tool_Op Profile": {
       "decision": "INTENTIONAL",
-      "diff_hash": "9b026f1fdb0b60cb",
-      "rationale": "Intentional Angular 18 to Angular 20 LTS and Angular Material 20 upgrade: expected framework DOM class/attribute updates (ng-star-inserted removal, CSS mat-drawer-transition, --mat-progress-spinner-* custom properties), minor MDC typography rendering adjustments (<0.15% pixels), and Graph Viewer switch request deduplication.",
-      "timestamp": "2026-11-20T00:38:39.947670+00:00"
+      "diff_hash": "dc39b4e979b71335",
+      "rationale": "Intentional rewording of one inline script comment in static/index.html (runtime.js fallback note); comment text only, 0 pixel or network diff.",
+      "timestamp": "2026-12-13T02:52:11.869761+00:00"
     },
     "triage.pipeline_and_hardware_bounds:00_overview_page": {
       "decision": "INTENTIONAL",
-      "diff_hash": "b23429ae213c9bd2",
-      "rationale": "Intentional Angular 18 to Angular 20 LTS and Angular Material 20 upgrade: expected framework DOM class/attribute updates (ng-star-inserted removal, CSS mat-drawer-transition, --mat-progress-spinner-* custom properties), minor MDC typography rendering adjustments (<0.15% pixels), and Graph Viewer switch request deduplication.",
-      "timestamp": "2026-11-20T00:38:39.947670+00:00"
+      "diff_hash": "9453f1f21f3e9abb",
+      "rationale": "Intentional rewording of one inline script comment in static/index.html (runtime.js fallback note); comment text only, 0 pixel or network diff.",
+      "timestamp": "2026-12-13T02:52:11.869761+00:00"
     },
     "triage.pipeline_and_hardware_bounds:01_switch_tool_Input Pipeline Analysis": {
       "decision": "INTENTIONAL",
-      "diff_hash": "dbe113d46c72fe2d",
-      "rationale": "Intentional Angular 18 to Angular 20 LTS and Angular Material 20 upgrade: expected framework DOM class/attribute updates (ng-star-inserted removal, CSS mat-drawer-transition, --mat-progress-spinner-* custom properties), minor MDC typography rendering adjustments (<0.15% pixels), and Graph Viewer switch request deduplication.",
-      "timestamp": "2026-11-20T00:38:39.947670+00:00"
+      "diff_hash": "33f85e15dc206e54",
+      "rationale": "Intentional rewording of one inline script comment in static/index.html (runtime.js fallback note); comment text only, 0 pixel or network diff.",
+      "timestamp": "2026-12-13T02:52:11.869761+00:00"
     },
     "triage.pipeline_and_hardware_bounds:02_switch_tool_HLO Op Stats": {
       "decision": "INTENTIONAL",
-      "diff_hash": "e25725ec068dc3ed",
-      "rationale": "Intentional canonical root slash (/?tool=...) in cross-tool Graph Viewer links emitted by getParentBaseUrl() for subpath reverse-proxy support; 0 pixel or network diff.",
-      "timestamp": "2026-12-07T11:50:00+00:00"
+      "diff_hash": "5fdb40606a44f40a",
+      "rationale": "Intentional rewording of one inline script comment in static/index.html (runtime.js fallback note); comment text only, 0 pixel or network diff.",
+      "timestamp": "2026-12-13T02:52:11.869761+00:00"
     },
     "triage.pipeline_and_hardware_bounds:03_select_category_filter_convolution fusion": {
       "decision": "INTENTIONAL",
-      "diff_hash": "f3f8098a81d94a55",
-      "rationale": "Intentional canonical root slash (/?tool=...) in cross-tool Graph Viewer links emitted by getParentBaseUrl() for subpath reverse-proxy support; 0 pixel or network diff.",
-      "timestamp": "2026-12-07T11:50:00+00:00"
+      "diff_hash": "cf9d77d1278950e1",
+      "rationale": "Intentional rewording of one inline script comment in static/index.html (runtime.js fallback note); comment text only, 0 pixel or network diff.",
+      "timestamp": "2026-12-13T02:52:11.869761+00:00"
     },
     "triage.pipeline_and_hardware_bounds:04_sort_table_column_#Occurrences": {
       "decision": "INTENTIONAL",
-      "diff_hash": "167abc326ee5c7f9",
-      "rationale": "Intentional canonical root slash (/?tool=...) in cross-tool Graph Viewer links emitted by getParentBaseUrl() for subpath reverse-proxy support; 0 pixel or network diff.",
-      "timestamp": "2026-12-07T11:50:00+00:00"
+      "diff_hash": "071853c8ada3f095",
+      "rationale": "Intentional rewording of one inline script comment in static/index.html (runtime.js fallback note); comment text only, 0 pixel or network diff.",
+      "timestamp": "2026-12-13T02:52:11.869761+00:00"
     },
     "triage.pipeline_and_hardware_bounds:05_switch_tool_Op Profile": {
       "decision": "INTENTIONAL",
-      "diff_hash": "4636318f194bfd3d",
-      "rationale": "Intentional Angular 18 to Angular 20 LTS and Angular Material 20 upgrade: expected framework DOM class/attribute updates (ng-star-inserted removal, CSS mat-drawer-transition, --mat-progress-spinner-* custom properties), minor MDC typography rendering adjustments (<0.15% pixels), and Graph Viewer switch request deduplication.",
-      "timestamp": "2026-11-20T00:38:39.947670+00:00"
+      "diff_hash": "15b8708880d68b75",
+      "rationale": "Intentional rewording of one inline script comment in static/index.html (runtime.js fallback note); comment text only, 0 pixel or network diff.",
+      "timestamp": "2026-12-13T02:52:11.869761+00:00"
     },
     "triage.pipeline_and_hardware_bounds:06_select_op_profile_group_by_Category": {
       "decision": "INTENTIONAL",
-      "diff_hash": "57a15a594582f094",
-      "rationale": "Intentional Angular 18 to Angular 20 LTS and Angular Material 20 upgrade: expected framework DOM class/attribute updates (ng-star-inserted removal, CSS mat-drawer-transition, --mat-progress-spinner-* custom properties), minor MDC typography rendering adjustments (<0.15% pixels), and Graph Viewer switch request deduplication.",
-      "timestamp": "2026-11-20T00:38:39.947670+00:00"
+      "diff_hash": "d314054aa8064056",
+      "rationale": "Intentional rewording of one inline script comment in static/index.html (runtime.js fallback note); comment text only, 0 pixel or network diff.",
+      "timestamp": "2026-12-13T02:52:11.869761+00:00"
     },
     "triage.pipeline_and_hardware_bounds:07_expand_op_profile_row_convolution fusion": {
       "decision": "INTENTIONAL",
-      "diff_hash": "76abfbe759d45942",
-      "rationale": "Intentional Angular 18 to Angular 20 LTS and Angular Material 20 upgrade: expected framework DOM class/attribute updates (ng-star-inserted removal, CSS mat-drawer-transition, --mat-progress-spinner-* custom properties), minor MDC typography rendering adjustments (<0.15% pixels), and Graph Viewer switch request deduplication.",
-      "timestamp": "2026-11-20T00:38:39.947670+00:00"
+      "diff_hash": "1420ecd955951904",
+      "rationale": "Intentional rewording of one inline script comment in static/index.html (runtime.js fallback note); comment text only, 0 pixel or network diff.",
+      "timestamp": "2026-12-13T02:52:11.869761+00:00"
     },
     "triage.pipeline_and_hardware_bounds:08_expand_op_profile_row_custom fusion": {
       "decision": "INTENTIONAL",
-      "diff_hash": "0fde12ea3b3bb534",
-      "rationale": "Intentional Angular 18 to Angular 20 LTS and Angular Material 20 upgrade: expected framework DOM class/attribute updates (ng-star-inserted removal, CSS mat-drawer-transition, --mat-progress-spinner-* custom properties), minor MDC typography rendering adjustments (<0.15% pixels), and Graph Viewer switch request deduplication.",
-      "timestamp": "2026-11-20T00:38:39.947670+00:00"
+      "diff_hash": "b919125047fdda45",
+      "rationale": "Intentional rewording of one inline script comment in static/index.html (runtime.js fallback note); comment text only, 0 pixel or network diff.",
+      "timestamp": "2026-12-13T02:52:11.869761+00:00"
     },
     "triage.pipeline_and_hardware_bounds:09_switch_tool_Roofline Model": {
       "decision": "INTENTIONAL",
-      "diff_hash": "00d3ab29b8f41fd5",
-      "rationale": "Intentional canonical root slash (/?tool=...) in cross-tool Graph Viewer links emitted by getParentBaseUrl() for subpath reverse-proxy support; 0 pixel or network diff.",
-      "timestamp": "2026-12-07T11:50:00+00:00"
+      "diff_hash": "5c93f8b207388356",
+      "rationale": "Intentional rewording of one inline script comment in static/index.html (runtime.js fallback note); comment text only, 0 pixel or network diff.",
+      "timestamp": "2026-12-13T02:52:11.869761+00:00"
     },
     "triage.pipeline_and_hardware_bounds:10_select_category_filter_convolution fusion": {
       "decision": "INTENTIONAL",
-      "diff_hash": "ffaa71bf14926bed",
-      "rationale": "Intentional canonical root slash (/?tool=...) in cross-tool Graph Viewer links emitted by getParentBaseUrl() for subpath reverse-proxy support; 0 pixel or network diff.",
-      "timestamp": "2026-12-07T11:50:00+00:00"
+      "diff_hash": "8dc0888ccd845741",
+      "rationale": "Intentional rewording of one inline script comment in static/index.html (runtime.js fallback note); comment text only, 0 pixel or network diff.",
+      "timestamp": "2026-12-13T02:52:11.869761+00:00"
     },
     "triage.pipeline_and_hardware_bounds:11_switch_tool_Trace Viewer": {
       "decision": "INTENTIONAL",
-      "diff_hash": "4d7a16d454857afd",
-      "rationale": "Intentional Angular 18 to Angular 20 LTS and Angular Material 20 upgrade: expected framework DOM class/attribute updates (ng-star-inserted removal, CSS mat-drawer-transition, --mat-progress-spinner-* custom properties), minor MDC typography rendering adjustments (<0.15% pixels), and Graph Viewer switch request deduplication.",
-      "timestamp": "2026-11-20T00:38:39.947670+00:00"
+      "diff_hash": "f38353b101d36f58",
+      "rationale": "Intentional rewording of one inline script comment in static/index.html (runtime.js fallback note); comment text only, 0 pixel or network diff.",
+      "timestamp": "2026-12-13T02:52:11.869761+00:00"
     }
   }
 }

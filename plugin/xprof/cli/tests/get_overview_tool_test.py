@@ -104,7 +104,6 @@ class GetOverviewToolTest(parameterized.TestCase):
                     {
                         "v": (
                             "test command"
-                            " --streamz_default_root_labels=xmanager:int:12345"
                         )
                     },
                 ]
@@ -132,7 +131,6 @@ class GetOverviewToolTest(parameterized.TestCase):
     self.assertEqual(result_json["run_environment"]["device_type"], "TPU v4")
     self.assertEqual(result_json["run_environment"]["hostname"], "test_host")
     self.assertEqual(result_json["run_environment"]["bns"], "/bns/test/address")
-    self.assertEqual(result_json["run_environment"]["xid"], "12345")
     self.assertNotIn("run_command", result_json["run_environment"])
 
     # Test with command line
@@ -142,7 +140,7 @@ class GetOverviewToolTest(parameterized.TestCase):
     result_with_cmd_json = json.loads(result_with_cmd)
     self.assertEqual(
         result_with_cmd_json["run_environment"]["run_command"],
-        "test command --streamz_default_root_labels=xmanager:int:12345",
+        "test command",
     )
     self.assertEqual(
         result_with_cmd_json["run_environment"]["hostname"], "test_host"
@@ -150,7 +148,6 @@ class GetOverviewToolTest(parameterized.TestCase):
     self.assertEqual(
         result_with_cmd_json["run_environment"]["bns"], "/bns/test/address"
     )
-    self.assertEqual(result_with_cmd_json["run_environment"]["xid"], "12345")
 
   def test_get_overview_error(self):
     self.mock_client.fetch.side_effect = Exception("RPC Fail")

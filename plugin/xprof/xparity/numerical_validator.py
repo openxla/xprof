@@ -283,7 +283,7 @@ class _BatchExecutionResult:
   narrow_warning: str | None = None
 
 
-# The dtype tables and ULP arithmetic live in `ulp`, which has no google3
+# The dtype tables and ULP arithmetic live in `ulp`, which has no package
 # dependencies so that standalone benchmark scripts can carry it inline. These
 # names are re-exported so that callers of this module keep working.
 RECOMMENDED_CONTRACT_ULP = ulp.RECOMMENDED_CONTRACT_ULP
@@ -2046,11 +2046,7 @@ def _execute_single_batch(
           " the kernel it judges (a float64 attention oracle at B=4 H=64"
           " S=4096 D=128 needs 69.25 GiB against 31.24 GiB of v6e HBM)."
       )
-      import_note = (
-          "from"
-          " google3.third_party.xprof.plugin.xprof.xparity"
-          " import chunk_callable"
-      )
+      import_note = f"from {__package__} import chunk_callable"
       if isinstance(kernel_oracle, str):
         remedy = (
             f"'{kernel_oracle}' re-runs kernel_ref with its arguments"

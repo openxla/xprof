@@ -563,7 +563,6 @@ dashboard would integrate trace viewer app using iframe.
       // Hashmap from async track name to expanded boolean.
       _asyncTrackState: {type: Object, value: new Map()},
       _sourceCodeServiceIsAvailable: {type: Boolean, value: false},
-      _percaleUrlPrefix: {type: String, value: ''},
       hasLloDebugTag: {type: Boolean, value: false},
       _mpmdPipelineView: {type: Boolean, value: false},
       _sessionPath: {type: String, value: ''},
@@ -634,9 +633,9 @@ dashboard would integrate trace viewer app using iframe.
             try {
               traceViewerLink = new URL(window.location.origin + this.traceDataUrl);
               this._sessionId = traceViewerLink.searchParams.get('session_id');
-              // For 1P
+              // For the internal server
               const hostsParam = traceViewerLink.searchParams.get('hosts');
-              // For OSS/3P
+              // For the open-source server
               const hostParam = traceViewerLink.searchParams.get('host');
               if (hostsParam) {
                 this._selectedHosts = hostsParam.split(',');
@@ -668,8 +667,6 @@ dashboard would integrate trace viewer app using iframe.
           this._resolution = Number(value);
         } else if (key === 'source_code_service') {
           this._sourceCodeServiceIsAvailable = value === 'true';
-        } else if (key === 'percale_url_prefix') {
-          this._percaleUrlPrefix = value;
         } else if (key === 'llo_debug') {
           this.hasLloDebugTag = value === 'true';
         }
@@ -897,27 +894,7 @@ dashboard would integrate trace viewer app using iframe.
       }
     },
 
-    createPercaleLink: function(hloOp, host, hloModule) {
-      if (!this._percaleUrlPrefix || !this._sessionId || !hloOp) return;
-      const percaleLink = new URL(`${this._percaleUrlPrefix}/llo`);
-      percaleLink.searchParams.append('id', this._sessionId);
-      percaleLink.searchParams.append('name', hloOp);
-      if (host) {
-        percaleLink.searchParams.append('host', host);
-      }
-      if (hloModule) {
-        percaleLink.searchParams.append('module', hloModule);
-      }
-      const percaleLinkElement = document.createElement('div');
-      percaleLinkElement.appendChild(
-          document.createTextNode('Percale link: '));
-      const link = document.createElement('a');
-      link.href = percaleLink.href;
-      link.target = '_blank';
-      link.textContent = 'see percale for low level kernel details';
-      percaleLinkElement.appendChild(link);
-      this._eventDetails.appendChild(percaleLinkElement);
-    },
+    //
 
     // Links custom call XLA ops, e.g. Pallas kernels, to their static schedule
     // in the Kernel Viewer when the session has the `llo_debug` tag.
@@ -1020,7 +997,6 @@ dashboard would integrate trace viewer app using iframe.
             // Add Roofline Model link per event selection
             const rooflineText = `see op level analysis for ${hloOp}`;
             this.createCrossToolLink("roofline_model", "Roofline Model", {"roofline_op_name": hloOp}, rooflineText);
-            this.createPercaleLink(hloOp, host, hloModule);
           } else {
             // Add crosslink form trace viewer to graph viewer
             // per event selection for tensorboard profiler

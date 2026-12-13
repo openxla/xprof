@@ -58,7 +58,7 @@ limitations under the License.
 // === owner.cc ==========
 //
 // FooRegistry& GetGlobalFooRegistry() {
-//   static absl::NoDestructor<FooRegistry> r;  // go/totw/110.
+//   static absl::NoDestructor<FooRegistry> r;  // abseil.io/tips/110.
 //   return *r;
 // }
 //
@@ -100,7 +100,7 @@ limitations under the License.
 // )
 //
 // As Buildozer will warn you, make sure there are no headers in your library
-// that includes the registration (go/build-warnings#alwayslink-with-hdrs).
+// that includes the registration.
 //
 // It is recommended that "//client_registration" is included in the deps of the
 // owner's cc_binary.
@@ -134,12 +134,12 @@ limitations under the License.
 //
 // A FunctionRegistry is a regular C++ object: it has a scope and lifetime. If
 // you wish to make a global registry, use the recommended way to create any
-// global object in go/totw/110.
+// global object in https://abseil.io/tips/110.
 //
 // === Registering functions ==================================================
 //
 // To register a function, call Register with a key and function. The key must
-// be copyable and hashable using go/absl-hash, and the function may be any
+// be copyable and hashable using absl::Hash, and the function may be any
 // argument convertible to std::function.
 //
 //   FunctionRegistry<string, std::unique_ptr<Foo>(const Env&)> registry;

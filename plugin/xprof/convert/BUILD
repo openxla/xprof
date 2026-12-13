@@ -43,8 +43,8 @@ py_test(
         "//:expect_tensorflow_installed",
         "//plugin/xprof/protobuf:trace_events_old_proto_py",
         "//third_party/py/google/protobuf",
-        "//third_party/py/google/protobuf:use_fast_cpp_protos",  # Automatically added go/proto_python_upb_flip
-        "@pypi//absl-py",  # build_cleaner: keep; go/disable_tf2
+        "//third_party/py/google/protobuf:use_fast_cpp_protos",
+        "@pypi//absl-py",  # build_cleaner: keep
     ],
 )
 

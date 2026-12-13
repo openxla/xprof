@@ -17,9 +17,11 @@ from absl import app
 from absl import flags
 import fire
 
-pywraprpc = None
 from xprof.cli.internal import decorators
 from xprof.cli.internal import trace_selection
+
+_RpcException = None
+_get_application_error_code = None
 
 
 class _LazyTool:
@@ -812,7 +814,7 @@ def _emit_error(
 
 
 def _find_rpc_exception(exception: BaseException) -> Any | None:
-  """Walks __cause__ and __context__ chains to find a pywraprpc.RPCException."""
+  """Walks __cause__ and __context__ chains to find an RPC exception."""
   stack = [exception]
   visited = set()
   while stack:
@@ -821,8 +823,8 @@ def _find_rpc_exception(exception: BaseException) -> Any | None:
       continue
     visited.add(id(current_exception))
     if (
-        pywraprpc is not None
-        and isinstance(current_exception, pywraprpc.RPCException)
+        _RpcException is not None
+        and isinstance(current_exception, _RpcException)
     ) or decorators.is_rpc_exception(current_exception):
       return current_exception
     cause = current_exception.__cause__
@@ -860,9 +862,9 @@ def _get_rpc_status_code(rpc_exception: Any) -> int | None:
     except (AttributeError, TypeError, ValueError):
       pass
 
-    if pywraprpc is not None:
+    if _get_application_error_code is not None:
       try:
-        application_code = pywraprpc.GetApplicationErrorCode(util_status)
+        application_code = _get_application_error_code(util_status)
         if isinstance(application_code, int) and application_code != 0:
           return application_code
       except (AttributeError, TypeError, ValueError):

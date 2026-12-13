@@ -216,8 +216,8 @@ export class RooflineModel implements OnDestroy {
           setLoadingState(false, this.store);
           this.parseData(data as RooflineModelData[]);
           // TODO(muditgokhale): Add support for roofline model link from trace
-          // viewer in 3P. Merge parseUrlParams with processQuery method once
-          // done.
+          // viewer in open source. Merge parseUrlParams with processQuery
+          // method once done.
           this.parseUrlParams();
         });
   }

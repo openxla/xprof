@@ -1590,13 +1590,13 @@ TEST(ConvertXPlaneToOpStats,
      MissingExpectedEventsDoesNotPopulateDisaggregatedServingLatency) {
   XSpace space;
   XPlaneBuilder host_plane_builder(GetOrCreateHostXPlane(&space));
-  // Not a wiz inference request, so disaggregated_serving_latency should be
-  // empty.
+  // Not a disaggregated serving request, so disaggregated_serving_latency
+  // should be empty.
   ASSERT_OK_AND_ASSIGN(OpStats op_stats,
                        ConvertXSpaceToOpStats(space, OpStatsOptions()));
   ASSERT_FALSE(op_stats.has_disaggregated_serving_latency());
 
-  // Make it a wiz inference request but without jit_generate events.
+  // Make it a disaggregated serving request but without jit_generate events.
   XLineBuilder line = host_plane_builder.GetOrCreateLine(0);
   CreateXEvent(&host_plane_builder, &line, "WizServable", 0, 100);
   ASSERT_OK_AND_ASSIGN(op_stats,

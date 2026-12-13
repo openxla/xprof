@@ -825,7 +825,7 @@ absl::StatusOr<OpStats> ConvertXSpaceToOpStats(const XSpace& space,
             }
             if (is_tpu) {
               // In TPU, we take the intersection of step events across cores
-              // as well as hosts.see b/158249775 and cl/331842545.
+              // as well as hosts. See b/158249775.
               IntersectMoveCombineStepEvents(std::move(device_step_events),
                                              &step_events);
             } else {

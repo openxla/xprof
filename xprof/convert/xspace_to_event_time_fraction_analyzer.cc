@@ -42,8 +42,9 @@ limitations under the License.
 namespace tensorflow {
 namespace profiler {
 
-// TODO(zhuruiyang): 1P SS also uses the same logic to process the Xspace to get
-// the event time fraction. We will make 1P reuse this library in the future.
+// TODO(zhuruiyang): Another smart suggestion path uses the same logic to
+// process the XSpace to get the event time fraction. Make it reuse this
+// library in the future.
 absl::StatusOr<EventTimeFractionAnalyzerResults>
 ConvertXSpaceToEventTimeFractionAnalyzerResults(
     const XSpace& xspace, absl::Span<const std::string> target_event_names) {

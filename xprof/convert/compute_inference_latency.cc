@@ -132,7 +132,7 @@ OverviewInferenceLatency ComputeInferenceLatencyResult(
             });
   // Set the average latency stats first before the percentiles.
   // Respective change made in:
-  // google3/third_party/xprof/convert/op_stats_to_overview_page.cc
+  // op_stats_to_overview_page.cc
   // function "GenerateInferenceLatencyDataTable"
   SetLatencyBreakdown(avg, result.add_latency_breakdowns());
 

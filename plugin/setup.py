@@ -127,7 +127,6 @@ def _find_requirements_file() -> str:
       runfiles_roots.append(val)
 
   runfiles_subpaths = [
-      os.path.join('google3', 'third_party', 'xprof', 'requirements.in'),
       os.path.join('org_xprof', 'requirements.in'),
       os.path.join('__main__', 'third_party', 'xprof', 'requirements.in'),
       os.path.join('__main__', 'requirements.in'),
@@ -144,7 +143,6 @@ def _find_requirements_file() -> str:
   candidates.extend([
       os.path.join(cwd, 'requirements.in'),
       os.path.join(cwd, 'third_party', 'xprof', 'requirements.in'),
-      os.path.join(cwd, 'google3', 'third_party', 'xprof', 'requirements.in'),
   ])
 
   for path in candidates:

@@ -1,10 +1,8 @@
 """Unit tests for OSS xplane_tools.
 
-Covers `iter_planes` (including the fixes for the two review comments on
-cl/954632105: non-existent absolute paths raise FileNotFoundError instead of
-silently bypassing the XProf server fallback, and directory globs search for
-both .xplane.pb and .xspace.pb files) and `inspect_capture`, whose 1P
-counterpart is tested in tests/google/xplane_tools_test.py.
+Covers `iter_planes` (non-existent absolute paths raise FileNotFoundError
+instead of silently bypassing the XProf server fallback, and directory globs
+search for both .xplane.pb and .xspace.pb files) and `inspect_capture`.
 """
 
 import json
@@ -188,7 +186,7 @@ class IterPlanesTest(absltest.TestCase):
 
 
 class InspectCaptureTest(absltest.TestCase):
-  """Mirrors tests/google/xplane_tools_test.py so 1P and 3P stay in sync."""
+  """Mirrors the internal xplane_tools tests so both builds stay in sync."""
 
   def test_inspect_capture_gates(self):
     fake_plane = _FakePlane(

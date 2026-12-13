@@ -33,7 +33,7 @@ limitations under the License.
 
 namespace xprof {
 
-// Registers all unified profile processors in the 3P registry.
+// Registers all unified profile processors in the open-source registry.
 void RegisterUnifiedToolRegistrations() {
   REGISTER_UNIFIED_PROFILE_PROCESSOR("hlo_stats", UnifiedHloStatsProcessor);
   REGISTER_UNIFIED_PROFILE_PROCESSOR("input_pipeline_analyzer",

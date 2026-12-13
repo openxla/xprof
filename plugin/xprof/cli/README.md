@@ -1,7 +1,7 @@
 <!-- disableFinding(LINE_OVER_80) -->
 # XProf CLI
 
-`xprof_cli` is a command-line interface tool for interacting with Google's XProf profiling data. It provides various commands to extract, analyze, and query different aspects of TPU and GPU profiles across both 1P and open-source environments.
+`xprof_cli` is a command-line interface tool for interacting with Google's XProf profiling data. It provides various commands to extract, analyze, and query different aspects of TPU and GPU profiles in both internal and open-source environments.
 
 ## Usage
 
@@ -9,8 +9,6 @@
 # Standalone PyPI / Open-Source CLI
 xprof <command> <path_to_trace_or_logdir> [flags...]
 
-# In Google3 monorepo
-bazel run //third_party/xprof/plugin/xprof/cli:xprof_cli -- <command> <path_to_trace> [flags...]
 ```
 
 ## Available Commands

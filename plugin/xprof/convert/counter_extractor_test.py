@@ -88,9 +88,7 @@ class CounterExtractorTest(absltest.TestCase):
     mock_utils.__truediv__.return_value = mock_file
 
     def side_effect(package_name):
-      if package_name == "google3.third_party.xprof":
-        raise ImportError("No module named google3")
-      elif package_name == "xprof":
+      if package_name == "xprof":
         return mock_pkg
       raise ValueError(f"Unexpected package: {package_name}")
 

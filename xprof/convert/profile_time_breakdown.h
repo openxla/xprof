@@ -46,7 +46,6 @@ class ProfileTimeBreakdown {
   // Profile time cannot be smaller than the total time in all categories.
   // If combining profiles across multiple cores, profile time should be the
   // profiling duration multiplied by the number of cores that were profiled.
-  // go/autograppler_profile_time
   void SetProfileTimePs(uint64_t profile_time_ps) {
     DCHECK_LE(total_time_ps_, profile_time_ps);
     profile_time_ps_ = profile_time_ps;
@@ -61,8 +60,6 @@ class ProfileTimeBreakdown {
   void BreakdownSparseCoreV0Infeed();
 
   // Duty cycle is the fraction of time an accelerator is being actively used.
-  // go/accelerator-metrics-definitions#common-accelerator-metrics
-  // go/ag-tpu-duty-cycle
   double DutyCycle() const { return TimeFraction(OnDutyTimePs()); }
 
   double IdleFraction() const { return TimeFraction(IdleTimePs()); }
@@ -197,7 +194,7 @@ class ProfileTimeBreakdown {
                              tsl::profiler::kHloOutputFusion});
   }
 
-  // Calculated according to the "TC busy time" defined in go/tpu_kpis
+  // Calculated as the TensorCore busy time.
   uint64_t TensorCoreBusyTimePs() const {
     return profile_time_ps_ - OffDutyTimePs() - SparseCoreV0InfeedWaitTimePs();
   }

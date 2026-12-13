@@ -1207,7 +1207,7 @@ TEST_P(LiteTraceEventsParityTest, TestEndToEndTableParity) {
 
 INSTANTIATE_TEST_SUITE_P(
     TraceViewerParity, LiteTraceEventsParityTest,
-    ::testing::Values("google3/third_party/xprof/convert/test_xplanes/"
+    ::testing::Values("org_xprof/xprof/convert/test_xplanes/"
                       "gpu_training_2.xplane.pb"));
 
 }  // namespace

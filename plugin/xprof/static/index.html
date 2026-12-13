@@ -51,7 +51,7 @@
         document.body.appendChild(bundleScript);
       };
       runtimeScript.onerror = () => {
-        // If runtime.js fails to load (e.g. Google3 build where runtime is pre-bundled in bundle.js),
+        // If runtime.js fails to load (e.g. builds where the runtime is pre-bundled in bundle.js),
         // fallback to loading bundle.js directly.
         const bundleScript = document.createElement('script');
         bundleScript.src = 'bundle.js';

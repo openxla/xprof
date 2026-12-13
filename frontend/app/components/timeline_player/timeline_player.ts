@@ -7,9 +7,9 @@ import {
   NgZone,
   OnDestroy,
   OnInit,
+  computed,
   model,
   output,
-  computed,
 } from '@angular/core';
 import {MatButtonModule} from '@angular/material/button';
 import {MatIconModule} from '@angular/material/icon';
@@ -18,7 +18,7 @@ import {MatSliderModule} from '@angular/material/slider';
 import {MatTooltipModule} from '@angular/material/tooltip';
 import {TimeFormatPipe} from './time_format.pipe';
 
-// TODO(b/554087917): Add Karma Scuba screenshot tests for the Timeline Player component.
+// TODO(b/554087917): Add Karma screenshot tests for the Timeline Player component.
 
 /** Represents the internal window state exposed by the playback controls */
 export interface PlaybackState {

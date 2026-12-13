@@ -45,8 +45,8 @@ message TraceFilterConfig {
   // If mandatory_device_regexes or mandatory_resource_regexes is non-empty, a
   // device/resource must match all of given regexes.
   // If all fields are empty, it means include all devices/resources.
-  // Device & Resource here matches its definition in the TraceEvent proto
-  // http://google3/third_party/tensorflow/core/profiler/protobuf/trace_events.proto;l=127-137;rcl=590742687
+  // Device & Resource here match the device and resource fields of the
+  // TraceEvent proto (trace_events.proto).
   repeated string device_regexes = 1;
   repeated string resource_regexes = 2;
   // If non-empty, device name must match all regexes in this list.

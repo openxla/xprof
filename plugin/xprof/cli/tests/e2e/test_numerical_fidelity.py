@@ -20,7 +20,7 @@ try:
   from xprof.cli.tools import get_step_trace_tool
   from xprof.cli.tools import get_top_hlo_ops_tool
 except ImportError:
-  # `absltest` is google3-only. Bind it to None so the runfiles lookup in
+  # `absltest` is internal-only. Bind it to None so the runfiles lookup in
   # `_get_fixture_path` degrades to the OSS candidates instead of raising
   # NameError.
   absltest = None
@@ -41,7 +41,7 @@ except ImportError:
 
 
 def _get_fixture_path(rel_path: str) -> str:
-  """Resolves fixture path in google3 or local OSS environment."""
+  """Resolves the fixture path in the source tree or an installed package."""
   bin_path = ""
   if hasattr(absltest, "GetBinaryPath"):
     bin_path = absltest.GetBinaryPath(
@@ -49,11 +49,6 @@ def _get_fixture_path(rel_path: str) -> str:
     )
   candidates = [
       os.path.join(bin_path, rel_path) if bin_path else "",
-      os.path.join(
-          os.environ.get("TEST_SRCDIR", ""),
-          "google3/third_party/xprof/demo/plugins/profile",
-          rel_path,
-      ),
       os.path.join(
           os.environ.get("TEST_SRCDIR", ""),
           "demo/plugins/profile",

@@ -1,8 +1,8 @@
 """Async XLA op overlap computed in SQL over an Events DB `Events` table.
 
 This is the Events DB counterpart of `async_overlap.analyze`. The pairing,
-merging and coverage run inside the query engine (the 1P Events DB service,
-which runs GoogleSQL, or DuckDB over a parquet file in 3P), so only one
+merging and coverage run inside the query engine (a hosted SQL service, or
+DuckDB over a parquet file), so only one
 aggregated row per async op key comes back instead of every trace event.
 
 Rules match `async_overlap`:

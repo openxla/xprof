@@ -41,7 +41,7 @@
   </div>
   <div class="progress-container" *ngIf="loading">
     <div class="loading-message">Loading memory profile data...</div>
-    <!-- TODO(go/progressbar-aria): Replace the aria-label with a better description, e.g. "Fetching user data" -->
+    <!-- TODO: Replace the aria-label with a better description, e.g. "Fetching user data" -->
     <mat-progress-bar color="primary" mode="indeterminate" aria-label="Loading"></mat-progress-bar>
   </div>
   <div class="error-message" *ngIf="!hasMemoryData && !loading">

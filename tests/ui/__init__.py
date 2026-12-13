@@ -12,4 +12,4 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ==============================================================================
-"""3P XProf UI Test Package."""
+"""Open-source XProf UI test package."""

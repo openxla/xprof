@@ -13,10 +13,7 @@ from typing import Any, Iterator
 try:
   from xprof import profile_data as profiler  # pyrefly: ignore[missing-import,missing-module-attribute]
 except ImportError:
-  try:
-    from xprof import profile_data as profiler  # pyrefly: ignore[missing-import,missing-module-attribute]
-  except ImportError:
-    from google3.perftools.accelerators.xprof.api.python.profile_data import profile_data as profiler  # pyrefly: ignore[missing-import,missing-module-attribute]
+  raise
 
 from xprof.cli.internal import async_overlap
 from xprof.cli.internal import decorators
@@ -86,7 +83,7 @@ def iter_planes(source: Any) -> Iterator[Any]:
   Supports polymorphic inputs to eliminate repeated filesystem I/O and JSON
   conversions across client loops:
 
-  - str session_id (e.g., "xid/..."): Fetches from XProf server.
+  - str session_id (a remote session ID): Fetches from an XProf server.
   - str path or os.PathLike: Reads .xplane.pb files from a directory or file.
   - bytes: Deserializes as a serialized XSpace proto.
   - ProfileData / XSpace / any object with .planes: Yields planes directly.
@@ -539,7 +536,7 @@ def inspect_capture(session_id: str) -> str:
           valid_llo = True
           break
       # A `ProfilePlane` exposes stats as (name, value) tuples, so unlike the
-      # 1P `XPlane` proto these carry their own names and must be scanned
+      # internal `XPlane` proto these carry their own names and must be scanned
       # separately. Keep in sync with cli/internal/google/xplane_tools.py.
       for stat in getattr(plane, "stats", []) or []:
         stat_name = (
@@ -609,7 +606,7 @@ def iter_timeline_events(
       bytes, or an in-memory ProfileData/XSpace object.
     host: Optional host. Selects one trace file of the session, matched by file
       stem or `get_hosts` name. Only supported for session IDs and paths.
-    bypass_cache: Unused; kept for parity with the 1P implementation.
+    bypass_cache: Unused; kept for parity with the internal implementation.
 
   Returns:
     The events of the `async_overlap.LINE_NAMES` lines. When the session holds

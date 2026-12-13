@@ -28,9 +28,9 @@ limitations under the License.
 
 namespace xprof {
 
-// Unified base class for profile processors across 1P and 3P environments.
-// Currently mirrors the 3P xprof::ProfileProcessor interface to act as a
-// unified extension point. 1P environments can inherit from this and add
+// Unified base class for profile processors across build environments.
+// Currently mirrors the xprof::ProfileProcessor interface to act as a
+// unified extension point. Other environments can inherit from this and add
 // their specific overrides alongside these definitions.
 // NOTE: This is not the final state (currently set up for OpStats-based
 // tools). We may extend this interface with more methods in the future as per

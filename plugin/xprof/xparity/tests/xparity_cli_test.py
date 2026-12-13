@@ -29,7 +29,7 @@ class XparityCliTest(parameterized.TestCase):
     self.assertIn("probe_precision", cmds)
 
   def test_bug_link_matches_build_variant(self):
-    """The reported bug target differs between the 1P and OSS builds.
+    """The reported bug target differs between the internal and OSS builds.
 
     `xparity_cli.py` is exported to github.com/openxla/xprof, where a `go/`
     shortlink is unresolvable, so the constant is copybara-replaced. Without

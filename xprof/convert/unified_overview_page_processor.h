@@ -42,8 +42,8 @@ class UnifiedOverviewPageProcessor : public BaseOpStatsProcessor {
   // Returns the inference stats that back the inference latency section of the
   // overview page. Only called for profiles that are not training runs.
   // The default derives them from the session's XSpaces; environments that
-  // keep precomputed inference stats next to the OpStats (1P stores them in
-  // its TfOpStats cache and never loads XSpaces in the analysis server)
+  // keep precomputed inference stats next to the OpStats (for example in an
+  // OpStats cache, without loading XSpaces in the analysis server)
   // override this to return those instead.
   virtual absl::StatusOr<tensorflow::profiler::InferenceStats>
   GetInferenceStats(const XprofSessionSnapshot& session_snapshot,

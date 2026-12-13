@@ -114,7 +114,7 @@
     <diagnostics-view [diagnostics]="diagnostics"></diagnostics-view>
     <div class="progress-container" *ngIf="loadingGraph">
       <div class="loading-message">Loading graph...</div>
-      <!-- TODO(go/progressbar-aria): Replace the aria-label with a better description, e.g. "Fetching user data" -->
+      <!-- TODO: Replace the aria-label with a better description, e.g. "Fetching user data" -->
       <mat-progress-bar color="primary" mode="indeterminate" aria-label="Loading"></mat-progress-bar>
     </div>
     <div class="hlo-text-view-container">

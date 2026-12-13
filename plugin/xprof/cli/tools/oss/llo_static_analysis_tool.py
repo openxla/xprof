@@ -14,7 +14,7 @@ from xprof.convert import _pywrap_profiler_plugin
 
 
 def _error(mode: str, message: str) -> str:
-  """Returns an error payload matching the 1P JSON output contract."""
+  """Returns an error payload matching the internal JSON output contract."""
   return json.dumps(
       {
           "status": "ERROR",
@@ -42,7 +42,7 @@ def get_llo_static_analysis(
     hlo_op: Substring of the HLO instruction name to select an LLO module.
     bundle: Bundle index (only for source_for_bundle).
     host: Unsupported in OSS; a non-empty value is reported as an error. The
-      parameter is kept so the CLI surface matches the 1P tool.
+      parameter is kept so the CLI surface matches the internal tool.
 
   Returns:
     A JSON string complying with the JSON output contract.

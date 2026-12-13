@@ -30,7 +30,7 @@ limitations under the License.
 
 namespace xprof {
 
-// Unified base class for OpStats processors across 1P and 3P environments.
+// Unified base class for OpStats processors across build environments.
 // Inherits virtually from UnifiedProfileProcessor to support combination with
 // other intermediate structural classes.
 class BaseOpStatsProcessor : public virtual UnifiedProfileProcessor {
@@ -61,8 +61,7 @@ class BaseOpStatsProcessor : public virtual UnifiedProfileProcessor {
       const tensorflow::profiler::ToolOptions& options) const override;
 
   // Extension point for subclasses to process the merged OpStats.
-  // TODO: b/514176124 - Migrate to XprofSessionSnapshot in the child CL
-  // (cl/907391150).
+  // TODO: b/514176124 - Migrate to XprofSessionSnapshot.
   virtual absl::Status ProcessCombinedOpStats(
       const XprofSessionSnapshot& session_snapshot,
       const tensorflow::profiler::OpStats& combined_op_stats,

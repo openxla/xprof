@@ -1592,8 +1592,8 @@ export class TraceViewer implements OnInit, AfterViewInit, OnDestroy {
   }
 
   /**
-   * Creates all cross-tool links for the selected event. Mirrors the 1p trace
-   * viewer so 3p (OSS) users get the same links.
+   * Creates all cross-tool links for the selected event. Mirrors the legacy
+   * trace viewer so every user gets the same links.
    *
    * Assumes `selectedEvent` and `selectedEvent.args` are populated.
    */
@@ -1713,8 +1713,8 @@ export class TraceViewer implements OnInit, AfterViewInit, OnDestroy {
 
   /**
    * Sets the HLO Op Stats cross-tool link on the selected event when it has
-   * an HLO op to filter on. Mirrors the 1p trace viewer so the link is
-   * available for both 1p and 3p users.
+   * an HLO op to filter on. Mirrors the legacy trace viewer so the link is
+   * available to every user.
    */
   private createHloOpStatsLink() {
     if (!this.selectedEvent?.args) {

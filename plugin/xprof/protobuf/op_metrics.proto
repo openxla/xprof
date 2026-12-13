@@ -145,7 +145,7 @@ message OpMetrics {
   double model_flops_v2 = 30;
   // Total VDD energy in Joules.
   optional double vdd_energy_j = 31;
-  // Fingerprint of the symbol (cs/xla::HloPrintOptions::Fingerprint),
+  // Fingerprint of the symbol (xla::HloPrintOptions::Fingerprint),
   // if 0, the fingerprint is not set.
   uint64 fingerprint = 25;
   // Total bytes accessed.

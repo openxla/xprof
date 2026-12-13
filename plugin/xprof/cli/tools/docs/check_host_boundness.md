@@ -7,9 +7,8 @@ from host-side bottlenecks (e.g., input data infeed delays, Python runtime
 overhead, or synchronous checkpointing) rather than accelerator compute or
 memory bandwidth limits.
 
-This implementation replicates the canonical diagnostic pipeline used in
-Lumini (`xprof_check_host_boundness`), grounding decisions in multi-source
-telemetry across 4 XProf views rather than single-metric heuristics.
+This implementation uses a four-condition diagnostic pipeline. It bases each
+decision on telemetry from 4 XProf views rather than on one metric.
 
 ---
 
@@ -198,7 +197,7 @@ else:
   "recommendations": [
     "Opportunity Size: Hardware waste = 4.0 idle chips.",
     "Review data pipeline for inefficiencies (e.g., tf.data or PyGrain).",
-    "Provide `func_name` to enable automated Dispersion Analysis."
+    "Inspect per-step times in the trace viewer to find transient stalls."
   ]
 }
 ```

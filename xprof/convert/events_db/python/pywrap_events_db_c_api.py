@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 import ctypes
 import ctypes.util
 import dataclasses
@@ -24,8 +25,12 @@ import functools
 import glob
 import itertools
 import os
+from typing import Final
 
 from etils import epath
+
+
+EVENTS_TABLE: Final[str] = "events"
 
 
 class ArrowCompressionType(enum.Enum):
@@ -65,6 +70,39 @@ class ParquetExportOptions:
       raise ValueError(f"batch_size must be positive, got {self.batch_size}")
     if self.compression_level is not None and self.compression_type is None:
       raise ValueError("compression_level requires compression_type to be set.")
+
+
+@dataclasses.dataclass(frozen=True, kw_only=True, slots=True)
+class TableExport:
+  """Description of a single table to export from an XSpace trace file.
+
+  Attributes:
+    table_name: Name of the table to export (e.g. `EVENTS_TABLE`).
+    output_path: Destination path for the generated `.parquet` file.
+    skip_if_empty: If True, omit writing a Parquet file when the table has zero
+      records. A pre-existing file at `output_path` may still be overwritten and
+      deleted; see `xspace_to_parquet_tables`.
+  """
+
+  table_name: str
+  output_path: epath.PathLike
+  skip_if_empty: bool = False
+
+  def __post_init__(self) -> None:
+    """Validate the table export descriptor."""
+    if not self.table_name:
+      raise ValueError("table_name must not be null or empty.")
+    if not self.output_path or not os.fspath(self.output_path):
+      raise ValueError("output_path must not be null or empty.")
+
+
+class _XProfEventsDbTableExport(ctypes.Structure):
+  _fields_ = [
+      ("table_name", ctypes.c_char_p),
+      ("output_path", ctypes.c_char_p),
+      ("skip_if_empty", ctypes.c_bool),
+      ("record_count", ctypes.c_uint64),
+  ]
 
 
 def _find_lib_paths() -> tuple[str, ...]:
@@ -149,6 +187,18 @@ def _get_lib() -> ctypes.CDLL:
       ctypes.POINTER(ctypes.c_void_p),
   ]
   lib.XProfEventsDbXSpaceToParquet.restype = ctypes.c_bool
+
+  lib.XProfEventsDbXSpaceToParquetTables.argtypes = [
+      ctypes.c_char_p,
+      ctypes.POINTER(_XProfEventsDbTableExport),
+      ctypes.c_uint32,
+      ctypes.c_uint32,
+      ctypes.c_char_p,
+      ctypes.c_int,
+      ctypes.c_uint64,
+      ctypes.POINTER(ctypes.c_void_p),
+  ]
+  lib.XProfEventsDbXSpaceToParquetTables.restype = ctypes.c_bool
   return lib
 
 
@@ -161,6 +211,29 @@ def _get_and_free_error(
   msg = ctypes.string_at(error_ptr.value).decode("utf-8")
   lib.XProfEventsDbFreeString(error_ptr)
   return msg
+
+
+def _marshal_export_options(
+    options: ParquetExportOptions | None,
+) -> tuple[int, bytes | None, int, int]:
+  """Converts `ParquetExportOptions` into C API scalar arguments."""
+  opts = options or ParquetExportOptions()
+  c_batch_size = opts.batch_size if opts.batch_size is not None else 0
+  c_compression_level = (
+      opts.compression_level if opts.compression_level is not None else -1
+  )
+  c_max_record_count = (
+      opts.max_record_count if opts.max_record_count is not None else 0
+  )
+  c_compression_type: bytes | None = None
+  if opts.compression_type is not None:
+    c_compression_type = str(opts.compression_type.value).encode("utf-8")
+  return (
+      c_batch_size,
+      c_compression_type,
+      c_compression_level,
+      c_max_record_count,
+  )
 
 
 def xspace_to_parquet(
@@ -181,25 +254,19 @@ def xspace_to_parquet(
     RuntimeError: If the C API conversion fails.
     ValueError: If argument values are invalid.
   """
-  if not input_path:
+  if not input_path or not os.fspath(input_path):
     raise ValueError("input_path must not be null or empty.")
-  if not output_path:
+  if not output_path or not os.fspath(output_path):
     raise ValueError("output_path must not be null or empty.")
 
-  opts = options or ParquetExportOptions()
   c_input_path = os.fspath(input_path).encode("utf-8")
   c_output_path = os.fspath(output_path).encode("utf-8")
-  c_batch_size = opts.batch_size if opts.batch_size is not None else 0
-  c_compression_level = (
-      opts.compression_level if opts.compression_level is not None else -1
-  )
-  c_max_record_count = (
-      opts.max_record_count if opts.max_record_count is not None else 0
-  )
-
-  c_compression_type: bytes | None = None
-  if opts.compression_type is not None:
-    c_compression_type = str(opts.compression_type.value).encode("utf-8")
+  (
+      c_batch_size,
+      c_compression_type,
+      c_compression_level,
+      c_max_record_count,
+  ) = _marshal_export_options(options)
 
   lib = _get_lib()
   error_ptr = ctypes.c_void_p()
@@ -220,10 +287,93 @@ def xspace_to_parquet(
     raise RuntimeError("XProfEventsDbXSpaceToParquet failed.")
 
 
+def xspace_to_parquet_tables(
+    *,
+    input_path: epath.PathLike,
+    tables: Sequence[TableExport],
+    options: ParquetExportOptions | None = None,
+) -> tuple[int, ...]:
+  """Converts an XSpace trace file into one or more Parquet tables.
+
+  Reads the input XSpace protobuf once and exports all requested tables.
+
+  If a `TableExport` sets `skip_if_empty=True` and produces zero records, no
+  Parquet table is written: if the exporter opened `output_path` (overwriting
+  any pre-existing file), it deletes the file after closing it, whereas if
+  writing is skipped before opening `output_path`, any pre-existing file at
+  `output_path` is left untouched. Callers should check the returned record
+  counts rather than testing file existence.
+
+  Args:
+    input_path: Path to the input XSpace/trace file (e.g. `.xplane.pb`).
+    tables: Non-empty sequence of `TableExport` descriptors specifying the
+      tables to export.
+    options: Optional `ParquetExportOptions` configuring batch size, compression
+      codec, compression level, and maximum record count per table.
+
+  Returns:
+    A tuple of record counts written for each table, in the same order as
+    `tables`.
+
+  Raises:
+    RuntimeError: If the C API conversion fails.
+    ValueError: If argument values are invalid.
+  """
+  if not input_path or not os.fspath(input_path):
+    raise ValueError("input_path must not be null or empty.")
+  if not tables:
+    raise ValueError("tables must not be empty.")
+
+  c_input_path = os.fspath(input_path).encode("utf-8")
+  (
+      c_batch_size,
+      c_compression_type,
+      c_compression_level,
+      c_max_record_count,
+  ) = _marshal_export_options(options)
+
+  table_array_type = _XProfEventsDbTableExport * len(tables)
+  c_tables = table_array_type()
+  encoded_strings: list[bytes] = []
+  for i, table in enumerate(tables):
+    c_table_name = table.table_name.encode("utf-8")
+    c_output_path = os.fspath(table.output_path).encode("utf-8")
+    encoded_strings.append(c_table_name)
+    encoded_strings.append(c_output_path)
+    c_tables[i].table_name = c_table_name
+    c_tables[i].output_path = c_output_path
+    c_tables[i].skip_if_empty = table.skip_if_empty
+    c_tables[i].record_count = 0
+
+  lib = _get_lib()
+  error_ptr = ctypes.c_void_p()
+  success = lib.XProfEventsDbXSpaceToParquetTables(
+      c_input_path,
+      c_tables,
+      len(tables),
+      c_batch_size,
+      c_compression_type,
+      c_compression_level,
+      c_max_record_count,
+      ctypes.byref(error_ptr),
+  )
+
+  err_msg = _get_and_free_error(lib, error_ptr)
+  if not success:
+    if err_msg:
+      raise RuntimeError(err_msg)
+    raise RuntimeError("XProfEventsDbXSpaceToParquetTables failed.")
+
+  return tuple(int(c_tables[i].record_count) for i in range(len(tables)))
+
+
 __all__ = [
     # go/keep-sorted start
     "ArrowCompressionType",
+    "EVENTS_TABLE",
     "ParquetExportOptions",
+    "TableExport",
     "xspace_to_parquet",
+    "xspace_to_parquet_tables",
     # go/keep-sorted end
 ]

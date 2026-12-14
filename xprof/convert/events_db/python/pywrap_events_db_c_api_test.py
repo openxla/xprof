@@ -14,6 +14,8 @@
 # ==============================================================================
 """Tests for Events DB C API Python bindings."""
 
+import dataclasses
+import functools
 import os
 
 from absl.testing import absltest
@@ -236,6 +238,210 @@ class XSpaceToParquetTest(parameterized.TestCase):
           input_path="/nonexistent/invalid/file.xplane.pb",
           output_path=output_path,
       )
+
+
+@functools.cache
+def _test_xspace_path() -> str:
+  path = runfiles.Create().Rlocation(_TEST_DATA_PATH)
+  assert path is not None
+  return path
+
+
+class TableExportTest(parameterized.TestCase):
+
+  def test_defaults_and_frozen(self):
+    export = events_db.TableExport(
+        table_name=events_db.EVENTS_TABLE,
+        output_path="/tmp/events.parquet",
+    )
+    self.assertEqual(export.table_name, "events")
+    self.assertEqual(export.output_path, "/tmp/events.parquet")
+    self.assertFalse(export.skip_if_empty)
+    with self.assertRaises(dataclasses.FrozenInstanceError):
+      export.skip_if_empty = True  # type: ignore[misc]
+
+  def test_rejects_empty_table_name(self):
+    with self.assertRaisesRegex(
+        ValueError, "table_name must not be null or empty."
+    ):
+      events_db.TableExport(
+          table_name="",
+          output_path="/tmp/events.parquet",
+      )
+
+  def test_rejects_empty_output_path(self):
+    with self.assertRaisesRegex(
+        ValueError, "output_path must not be null or empty."
+    ):
+      events_db.TableExport(
+          table_name=events_db.EVENTS_TABLE,
+          output_path="",
+      )
+
+
+class XSpaceToParquetTablesTest(parameterized.TestCase):
+
+  def test_exports_events_table_and_returns_record_count(self):
+    output_path = os.path.join(self.create_tempdir().full_path, "out.parquet")
+    counts = events_db.xspace_to_parquet_tables(
+        input_path=_test_xspace_path(),
+        tables=(
+            events_db.TableExport(
+                table_name=events_db.EVENTS_TABLE,
+                output_path=output_path,
+            ),
+        ),
+    )
+    self.assertLen(counts, 1)
+    self.assertGreater(counts[0], 0)
+    self.assertTrue(os.path.exists(output_path))
+    with open(output_path, "rb") as f:
+      content = f.read()
+    self.assertTrue(content.startswith(b"PAR1"))
+    self.assertTrue(content.endswith(b"PAR1"))
+
+  def test_max_record_count_caps_returned_count(self):
+    output_path = os.path.join(self.create_tempdir().full_path, "out.parquet")
+    counts = events_db.xspace_to_parquet_tables(
+        input_path=_test_xspace_path(),
+        tables=[
+            events_db.TableExport(
+                table_name=events_db.EVENTS_TABLE,
+                output_path=output_path,
+            ),
+        ],
+        options=events_db.ParquetExportOptions(
+            max_record_count=1,
+            compression_type=events_db.ArrowCompressionType.ZSTD,
+            compression_level=3,
+        ),
+    )
+    self.assertEqual(counts, (1,))
+    self.assertTrue(os.path.exists(output_path))
+
+  def test_empty_profile_skip_if_empty_omits_output_file(self):
+    empty_input = self.create_tempfile("empty.xplane.pb").full_path
+    output_path = os.path.join(self.create_tempdir().full_path, "out.parquet")
+    counts = events_db.xspace_to_parquet_tables(
+        input_path=empty_input,
+        tables=(
+            events_db.TableExport(
+                table_name=events_db.EVENTS_TABLE,
+                output_path=output_path,
+                skip_if_empty=True,
+            ),
+        ),
+    )
+    self.assertEqual(counts, (0,))
+    self.assertFalse(os.path.exists(output_path))
+
+  def test_empty_profile_without_skip_if_empty_writes_valid_parquet(self):
+    empty_input = self.create_tempfile("empty.xplane.pb").full_path
+    output_path = os.path.join(self.create_tempdir().full_path, "out.parquet")
+    counts = events_db.xspace_to_parquet_tables(
+        input_path=empty_input,
+        tables=(
+            events_db.TableExport(
+                table_name=events_db.EVENTS_TABLE,
+                output_path=output_path,
+                skip_if_empty=False,
+            ),
+        ),
+    )
+    self.assertEqual(counts, (0,))
+    self.assertTrue(os.path.exists(output_path))
+    with open(output_path, "rb") as f:
+      content = f.read()
+    self.assertTrue(content.startswith(b"PAR1"))
+    self.assertTrue(content.endswith(b"PAR1"))
+
+  def test_rejects_empty_input_path(self):
+    with self.assertRaisesRegex(
+        ValueError, "input_path must not be null or empty."
+    ):
+      events_db.xspace_to_parquet_tables(
+          input_path="",
+          tables=(
+              events_db.TableExport(
+                  table_name=events_db.EVENTS_TABLE,
+                  output_path="/tmp/events.parquet",
+              ),
+          ),
+      )
+
+  def test_rejects_empty_tables(self):
+    with self.assertRaisesRegex(ValueError, "tables must not be empty."):
+      events_db.xspace_to_parquet_tables(
+          input_path=_test_xspace_path(),
+          tables=(),
+      )
+
+  def test_rejects_unknown_table_name(self):
+    output_path = os.path.join(self.create_tempdir().full_path, "out.parquet")
+    with self.assertRaisesRegex(RuntimeError, "Unknown table_name: 'bogus'"):
+      events_db.xspace_to_parquet_tables(
+          input_path=_test_xspace_path(),
+          tables=(
+              events_db.TableExport(
+                  table_name="bogus",
+                  output_path=output_path,
+              ),
+          ),
+      )
+    self.assertFalse(os.path.exists(output_path))
+
+  def test_rejects_duplicate_table_name(self):
+    tmpdir = self.create_tempdir().full_path
+    out_a = os.path.join(tmpdir, "a.parquet")
+    out_b = os.path.join(tmpdir, "b.parquet")
+    with self.assertRaisesRegex(RuntimeError, "Duplicate table_name: 'events'"):
+      events_db.xspace_to_parquet_tables(
+          input_path=_test_xspace_path(),
+          tables=(
+              events_db.TableExport(
+                  table_name=events_db.EVENTS_TABLE,
+                  output_path=out_a,
+              ),
+              events_db.TableExport(
+                  table_name=events_db.EVENTS_TABLE,
+                  output_path=out_b,
+              ),
+          ),
+      )
+    self.assertFalse(os.path.exists(out_a))
+    self.assertFalse(os.path.exists(out_b))
+
+  def test_rejects_duplicate_output_path(self):
+    shared_out = os.path.join(self.create_tempdir().full_path, "same.parquet")
+    with self.assertRaisesRegex(RuntimeError, "Duplicate output_path"):
+      events_db.xspace_to_parquet_tables(
+          input_path=_test_xspace_path(),
+          tables=(
+              events_db.TableExport(
+                  table_name=events_db.EVENTS_TABLE,
+                  output_path=shared_out,
+              ),
+              events_db.TableExport(
+                  table_name=events_db.EVENTS_TABLE,
+                  output_path=shared_out,
+              ),
+          ),
+      )
+    self.assertFalse(os.path.exists(shared_out))
+
+  def test_missing_input_file_raises_runtime_error(self):
+    output_path = os.path.join(self.create_tempdir().full_path, "out.parquet")
+    with self.assertRaisesRegex(RuntimeError, "missing.xplane.pb"):
+      events_db.xspace_to_parquet_tables(
+          input_path="/nonexistent/invalid/missing.xplane.pb",
+          tables=(
+              events_db.TableExport(
+                  table_name=events_db.EVENTS_TABLE,
+                  output_path=output_path,
+              ),
+          ),
+      )
+    self.assertFalse(os.path.exists(output_path))
 
 
 if __name__ == "__main__":

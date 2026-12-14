@@ -12,29 +12,53 @@ limitations under the License.
 
 #include "xprof/convert/events_db/python/pywrap_events_db_c_api.h"
 
+#include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <optional>
 #include <string>
 #include <string_view>
-#include <utility>
+#include <vector>
 
+#include "absl/container/flat_hash_set.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/ascii.h"
 #include "absl/strings/str_cat.h"
+#include "absl/strings/string_view.h"
 #include "arrow/result.h"  // from @arrow
 #include "arrow/util/compression.h"  // from @arrow
 #include "arrow/util/type_fwd.h"  // from @arrow
+#include "xla/tsl/platform/env.h"
 #include "xla/tsl/platform/errors.h"
 #include "xla/tsl/platform/statusor.h"
+#include "tsl/profiler/protobuf/xplane.pb.h"
 #include "xprof/convert/events_db/parquet_record_consumer.h"
-#include "xprof/convert/events_db/record_consumer.h"
+#include "xprof/convert/events_db/record_consumer.h"  // IWYU pragma: keep
 #include "xprof/convert/events_db/schema.h"
 #include "xprof/convert/events_db/xspace_parser.h"
+#include "xprof/convert/file_utils.h"
 
 namespace {
+
+constexpr char kEventsTableName[] = "events";
+
+enum class TableKind {
+  kEvents,
+};
+
+struct TableRequest {
+  TableKind kind;
+  std::string_view output_path;
+  bool skip_if_empty;
+};
+
+absl::StatusOr<TableKind> ParseTableName(absl::string_view table_name) {
+  if (table_name == kEventsTableName) return TableKind::kEvents;
+  return absl::InvalidArgumentError(
+      absl::StrCat("Unknown table_name: '", table_name, "'."));
+}
 
 // Returns a heap-allocated copy of the status message, or nullptr if ok.
 // We avoid `strdup` here because it is a POSIX-specific function rather than
@@ -70,34 +94,104 @@ BuildParquetExportOptions(uint32_t batch_size, const char* compression_type,
     TF_ASSIGN_OR_RETURN(options.compression_type,
                         GetCompressionType(compression_type));
   }
+  if (options.compression_level.has_value() &&
+      !options.compression_type.has_value()) {
+    return absl::InvalidArgumentError(
+        "compression_level requires compression_type to be set.");
+  }
   return options;
 }
 
-absl::Status XProfEventsDbXSpaceToParquetImpl(const char* input_path,
-                                              const char* output_path,
-                                              uint32_t batch_size,
-                                              const char* compression_type,
-                                              int compression_level,
-                                              uint64_t max_record_count) {
+absl::StatusOr<uint64_t> ExportEventsTable(
+    tensorflow::profiler::XSpace& xspace, std::string_view output_path,
+    const xprof::events_db::ParquetExportOptions& options, bool skip_if_empty) {
+  uint64_t record_count = 0;
+  {
+    xprof::events_db::Schema schema;
+    TF_ASSIGN_OR_RETURN(
+        xprof::events_db::ParquetRecordConsumer consumer,
+        xprof::events_db::ParquetRecordConsumer::Build(
+            schema, absl::string_view(output_path.data(), output_path.size()),
+            options));
+    TF_RETURN_IF_ERROR(
+        xprof::events_db::ParseXSpace(xspace, schema, consumer).status());
+    record_count = consumer.record_count();
+  }
+  if (skip_if_empty && record_count == 0) {
+    TF_RETURN_IF_ERROR(
+        tsl::Env::Default()->DeleteFile(std::string(output_path)));
+  }
+  return record_count;
+}
+
+absl::Status XProfEventsDbXSpaceToParquetTablesImpl(
+    const char* input_path, XProfEventsDbTableExport* tables,
+    uint32_t num_tables, uint32_t batch_size, const char* compression_type,
+    int compression_level, uint64_t max_record_count) {
+  if (tables != nullptr) {
+    for (uint32_t i = 0; i < num_tables; ++i) {
+      tables[i].record_count = 0;
+    }
+  }
+
   if (!input_path || input_path[0] == '\0') {
     return absl::InvalidArgumentError("input_path must not be null or empty.");
   }
-  if (!output_path || output_path[0] == '\0') {
-    return absl::InvalidArgumentError("output_path must not be null or empty.");
+  if (tables == nullptr || num_tables == 0) {
+    return absl::InvalidArgumentError(
+        "tables must not be null and num_tables must be at least 1.");
+  }
+
+  std::vector<TableRequest> requests;
+  requests.reserve(num_tables);
+  absl::flat_hash_set<TableKind> seen_tables;
+  absl::flat_hash_set<std::string_view> seen_output_paths;
+
+  for (uint32_t i = 0; i < num_tables; ++i) {
+    const XProfEventsDbTableExport& entry = tables[i];
+    if (!entry.table_name || entry.table_name[0] == '\0') {
+      return absl::InvalidArgumentError(
+          "table_name must not be null or empty.");
+    }
+    if (!entry.output_path || entry.output_path[0] == '\0') {
+      return absl::InvalidArgumentError(
+          "output_path must not be null or empty.");
+    }
+    TF_ASSIGN_OR_RETURN(const TableKind kind, ParseTableName(entry.table_name));
+    const std::string_view output_path(entry.output_path);
+    if (!seen_output_paths.insert(output_path).second) {
+      return absl::InvalidArgumentError(
+          absl::StrCat("Duplicate output_path: '", output_path, "'."));
+    }
+    if (!seen_tables.insert(kind).second) {
+      return absl::InvalidArgumentError(
+          absl::StrCat("Duplicate table_name: '", entry.table_name, "'."));
+    }
+    requests.push_back(TableRequest{kind, output_path, entry.skip_if_empty});
   }
 
   TF_ASSIGN_OR_RETURN(
-      xprof::events_db::ParquetExportOptions options,
+      const xprof::events_db::ParquetExportOptions options,
       BuildParquetExportOptions(batch_size, compression_type, compression_level,
                                 max_record_count));
 
-  xprof::events_db::Schema schema;
-  TF_ASSIGN_OR_RETURN(xprof::events_db::ParquetRecordConsumer consumer,
-                      xprof::events_db::ParquetRecordConsumer::Build(
-                          schema, output_path, std::move(options)));
+  tensorflow::profiler::XSpace xspace;
+  TF_RETURN_IF_ERROR(xprof::ReadBinaryProto(input_path, &xspace));
 
-  TF_RETURN_IF_ERROR(
-      xprof::events_db::ParseXSpace(input_path, schema, consumer).status());
+  for (size_t i = 0; i < requests.size(); ++i) {
+    const TableRequest& req = requests[i];
+    uint64_t record_count = 0;
+    switch (req.kind) {
+      case TableKind::kEvents: {
+        TF_ASSIGN_OR_RETURN(
+            record_count,
+            ExportEventsTable(xspace, req.output_path, options,
+                              req.skip_if_empty));
+        break;
+      }
+    }
+    tables[i].record_count = record_count;
+  }
 
   return absl::OkStatus();
 }
@@ -108,15 +202,29 @@ extern "C" {
 
 EXPORT_C void XProfEventsDbFreeString(char* str) { free(str); }
 
+EXPORT_C bool XProfEventsDbXSpaceToParquetTables(
+    const char* input_path, XProfEventsDbTableExport* tables,
+    uint32_t num_tables, uint32_t batch_size, const char* compression_type,
+    int compression_level, uint64_t max_record_count,
+    char** out_error_message) {
+  const absl::Status status = XProfEventsDbXSpaceToParquetTablesImpl(
+      input_path, tables, num_tables, batch_size, compression_type,
+      compression_level, max_record_count);
+  if (out_error_message) *out_error_message = StatusToCError(status);
+  return status.ok();
+}
+
 EXPORT_C bool XProfEventsDbXSpaceToParquet(
     const char* input_path, const char* output_path, uint32_t batch_size,
     const char* compression_type, int compression_level,
     uint64_t max_record_count, char** out_error_message) {
-  const absl::Status status = XProfEventsDbXSpaceToParquetImpl(
-      input_path, output_path, batch_size, compression_type, compression_level,
-      max_record_count);
-  if (out_error_message) *out_error_message = StatusToCError(status);
-  return status.ok();
+  XProfEventsDbTableExport table{/*table_name=*/kEventsTableName,
+                                 /*output_path=*/output_path,
+                                 /*skip_if_empty=*/false,
+                                 /*record_count=*/0};
+  return XProfEventsDbXSpaceToParquetTables(
+      input_path, &table, /*num_tables=*/1, batch_size, compression_type,
+      compression_level, max_record_count, out_error_message);
 }
 
 }  // extern "C"

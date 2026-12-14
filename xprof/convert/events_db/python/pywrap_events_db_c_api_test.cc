@@ -12,6 +12,7 @@ limitations under the License.
 
 #include "xprof/convert/events_db/python/pywrap_events_db_c_api.h"
 
+#include <array>
 #include <cstdint>
 #include <fstream>
 #include <ios>
@@ -23,9 +24,11 @@ limitations under the License.
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 #include "absl/algorithm/container.h"
+#include "absl/status/status.h"
 #include "absl/strings/str_cat.h"
 #include "arrow/util/compression.h"  // from @arrow
 #include "arrow/util/type_fwd.h"  // from @arrow
+#include "xla/tsl/platform/env.h"
 #include "tsl/platform/path.h"
 #include "tsl/platform/protobuf.h"
 #include "tsl/profiler/protobuf/xplane.pb.h"
@@ -61,6 +64,12 @@ void CreateTestXSpaceFile(std::string_view path) {
   )pb";
   tensorflow::profiler::XSpace xspace;
   ASSERT_TRUE(tsl::protobuf::TextFormat::ParseFromString(kXSpaceText, &xspace));
+  std::ofstream ofs(std::string(path), std::ios::binary);
+  ASSERT_TRUE(xspace.SerializeToOstream(&ofs));
+}
+
+void CreateEmptyXSpaceFile(std::string_view path) {
+  tensorflow::profiler::XSpace xspace;
   std::ofstream ofs(std::string(path), std::ios::binary);
   ASSERT_TRUE(xspace.SerializeToOstream(&ofs));
 }
@@ -433,6 +442,373 @@ TEST(XSpaceToParquetTest, ZeroMaxRecordCountExportsAllRecords) {
   EXPECT_THAT(content, StartsWith("PAR1"));
   EXPECT_THAT(content, EndsWith("PAR1"));
   EXPECT_THAT(content, HasSubstr("test_step"));
+}
+
+// ---------------------------------------------------------------------------
+// Tests for XProfEventsDbXSpaceToParquetTables
+// ---------------------------------------------------------------------------
+
+TEST(XSpaceToParquetTablesTest, ExportsEventsTableAndReturnsRecordCount) {
+  const std::string input_path =
+      CreateTempParquetPath("tables_events_input.xplane.pb");
+  CreateTestXSpaceFile(input_path);
+  const std::string output_path =
+      CreateTempParquetPath("tables_events_output.parquet");
+
+  XProfEventsDbTableExport table{/*table_name=*/"events",
+                                 /*output_path=*/output_path.c_str(),
+                                 /*skip_if_empty=*/false,
+                                 /*record_count=*/999};
+  char* error = nullptr;
+  const bool success = XProfEventsDbXSpaceToParquetTables(
+      input_path.c_str(), &table, /*num_tables=*/1, /*batch_size=*/0,
+      /*compression_type=*/nullptr, /*compression_level=*/-1,
+      /*max_record_count=*/0, &error);
+
+  EXPECT_TRUE(success);
+  EXPECT_EQ(error, nullptr);
+  XProfEventsDbFreeString(error);
+  EXPECT_EQ(table.record_count, 2);
+
+  std::ifstream file(output_path, std::ios::binary);
+  ASSERT_TRUE(file.is_open());
+  const std::string content((std::istreambuf_iterator<char>(file)),
+                            std::istreambuf_iterator<char>());
+  EXPECT_THAT(content, StartsWith("PAR1"));
+  EXPECT_THAT(content, EndsWith("PAR1"));
+  EXPECT_THAT(content, HasSubstr("test_step"));
+}
+
+TEST(XSpaceToParquetTablesTest, MaxRecordCountCapsReturnedRecordCount) {
+  const std::string input_path =
+      CreateTempParquetPath("tables_max_records_input.xplane.pb");
+  CreateTestXSpaceFile(input_path);
+  const std::string output_path =
+      CreateTempParquetPath("tables_max_records_output.parquet");
+
+  XProfEventsDbTableExport table{/*table_name=*/"events",
+                                 /*output_path=*/output_path.c_str(),
+                                 /*skip_if_empty=*/false,
+                                 /*record_count=*/0};
+  char* error = nullptr;
+  const bool success = XProfEventsDbXSpaceToParquetTables(
+      input_path.c_str(), &table, /*num_tables=*/1, /*batch_size=*/0,
+      /*compression_type=*/"ZSTD", /*compression_level=*/3,
+      /*max_record_count=*/1, &error);
+
+  EXPECT_TRUE(success);
+  EXPECT_EQ(error, nullptr);
+  XProfEventsDbFreeString(error);
+  EXPECT_EQ(table.record_count, 1);
+
+  std::ifstream file(output_path, std::ios::binary);
+  ASSERT_TRUE(file.is_open());
+  const std::string content((std::istreambuf_iterator<char>(file)),
+                            std::istreambuf_iterator<char>());
+  EXPECT_THAT(content, StartsWith("PAR1"));
+  EXPECT_THAT(content, EndsWith("PAR1"));
+}
+
+TEST(XSpaceToParquetTablesTest, EmptyProfileWithSkipIfEmptyDeletesOutput) {
+  const std::string input_path =
+      CreateTempParquetPath("tables_empty_skip_input.xplane.pb");
+  CreateEmptyXSpaceFile(input_path);
+  const std::string output_path =
+      CreateTempParquetPath("tables_empty_skip_output.parquet");
+  // A pre-existing file at `output_path` is overwritten and then deleted.
+  {
+    std::ofstream ofs(output_path, std::ios::binary);
+    ofs << "sentinel";
+  }
+  ASSERT_TRUE(tsl::Env::Default()->FileExists(output_path).ok());
+
+  XProfEventsDbTableExport table{/*table_name=*/"events",
+                                 /*output_path=*/output_path.c_str(),
+                                 /*skip_if_empty=*/true,
+                                 /*record_count=*/42};
+  char* error = nullptr;
+  const bool success = XProfEventsDbXSpaceToParquetTables(
+      input_path.c_str(), &table, /*num_tables=*/1, /*batch_size=*/0,
+      /*compression_type=*/nullptr, /*compression_level=*/-1,
+      /*max_record_count=*/0, &error);
+
+  EXPECT_TRUE(success);
+  EXPECT_EQ(error, nullptr);
+  XProfEventsDbFreeString(error);
+  EXPECT_EQ(table.record_count, 0);
+  EXPECT_TRUE(absl::IsNotFound(tsl::Env::Default()->FileExists(output_path)));
+}
+
+TEST(XSpaceToParquetTablesTest,
+     EmptyProfileWithoutSkipIfEmptyWritesEmptyParquet) {
+  const std::string input_path =
+      CreateTempParquetPath("tables_empty_keep_input.xplane.pb");
+  CreateEmptyXSpaceFile(input_path);
+  const std::string output_path =
+      CreateTempParquetPath("tables_empty_keep_output.parquet");
+
+  XProfEventsDbTableExport table{/*table_name=*/"events",
+                                 /*output_path=*/output_path.c_str(),
+                                 /*skip_if_empty=*/false,
+                                 /*record_count=*/42};
+  char* error = nullptr;
+  const bool success = XProfEventsDbXSpaceToParquetTables(
+      input_path.c_str(), &table, /*num_tables=*/1, /*batch_size=*/0,
+      /*compression_type=*/nullptr, /*compression_level=*/-1,
+      /*max_record_count=*/0, &error);
+
+  EXPECT_TRUE(success);
+  EXPECT_EQ(error, nullptr);
+  XProfEventsDbFreeString(error);
+  EXPECT_EQ(table.record_count, 0);
+
+  std::ifstream file(output_path, std::ios::binary);
+  ASSERT_TRUE(file.is_open());
+  const std::string content((std::istreambuf_iterator<char>(file)),
+                            std::istreambuf_iterator<char>());
+  EXPECT_THAT(content, StartsWith("PAR1"));
+  EXPECT_THAT(content, EndsWith("PAR1"));
+}
+
+TEST(XSpaceToParquetTablesTest, NonEmptyProfileWithSkipIfEmptyPreservesOutput) {
+  const std::string input_path =
+      CreateTempParquetPath("tables_nonempty_skip_input.xplane.pb");
+  CreateTestXSpaceFile(input_path);
+  const std::string output_path =
+      CreateTempParquetPath("tables_nonempty_skip_output.parquet");
+
+  XProfEventsDbTableExport table{/*table_name=*/"events",
+                                 /*output_path=*/output_path.c_str(),
+                                 /*skip_if_empty=*/true,
+                                 /*record_count=*/0};
+  char* error = nullptr;
+  const bool success = XProfEventsDbXSpaceToParquetTables(
+      input_path.c_str(), &table, /*num_tables=*/1, /*batch_size=*/0,
+      /*compression_type=*/nullptr, /*compression_level=*/-1,
+      /*max_record_count=*/0, &error);
+
+  EXPECT_TRUE(success);
+  EXPECT_EQ(error, nullptr);
+  XProfEventsDbFreeString(error);
+  EXPECT_EQ(table.record_count, 2);
+
+  std::ifstream file(output_path, std::ios::binary);
+  ASSERT_TRUE(file.is_open());
+  const std::string content((std::istreambuf_iterator<char>(file)),
+                            std::istreambuf_iterator<char>());
+  EXPECT_THAT(content, StartsWith("PAR1"));
+  EXPECT_THAT(content, EndsWith("PAR1"));
+}
+
+TEST(XSpaceToParquetTablesTest, RejectsNullOrEmptyInputPath) {
+  const std::string output_path =
+      CreateTempParquetPath("tables_bad_input.parquet");
+  for (const char* bad_input : {static_cast<const char*>(nullptr), ""}) {
+    XProfEventsDbTableExport table{/*table_name=*/"events",
+                                   /*output_path=*/output_path.c_str(),
+                                   /*skip_if_empty=*/false,
+                                   /*record_count=*/7};
+    char* error = nullptr;
+    EXPECT_FALSE(XProfEventsDbXSpaceToParquetTables(
+        bad_input, &table, /*num_tables=*/1, /*batch_size=*/0,
+        /*compression_type=*/nullptr, /*compression_level=*/-1,
+        /*max_record_count=*/0, &error));
+    ASSERT_THAT(error, NotNull());
+    EXPECT_THAT(error, HasSubstr("input_path must not be null or empty"));
+    EXPECT_EQ(table.record_count, 0);
+    XProfEventsDbFreeString(error);
+  }
+}
+
+TEST(XSpaceToParquetTablesTest, RejectsNullTablesOrZeroCount) {
+  const std::string input_path =
+      CreateTempParquetPath("tables_null_or_zero.xplane.pb");
+  CreateTestXSpaceFile(input_path);
+  const std::string output_path =
+      CreateTempParquetPath("tables_zero_count.parquet");
+  XProfEventsDbTableExport table{/*table_name=*/"events",
+                                 /*output_path=*/output_path.c_str(),
+                                 /*skip_if_empty=*/false,
+                                 /*record_count=*/0};
+
+  char* error_null = nullptr;
+  EXPECT_FALSE(XProfEventsDbXSpaceToParquetTables(
+      input_path.c_str(), /*tables=*/nullptr, /*num_tables=*/1,
+      /*batch_size=*/0, /*compression_type=*/nullptr, /*compression_level=*/-1,
+      /*max_record_count=*/0, &error_null));
+  ASSERT_THAT(error_null, NotNull());
+  EXPECT_THAT(error_null, HasSubstr("tables must not be null"));
+  XProfEventsDbFreeString(error_null);
+
+  char* error_zero = nullptr;
+  EXPECT_FALSE(XProfEventsDbXSpaceToParquetTables(
+      input_path.c_str(), &table, /*num_tables=*/0, /*batch_size=*/0,
+      /*compression_type=*/nullptr, /*compression_level=*/-1,
+      /*max_record_count=*/0, &error_zero));
+  ASSERT_THAT(error_zero, NotNull());
+  EXPECT_THAT(error_zero, HasSubstr("num_tables must be at least 1"));
+  XProfEventsDbFreeString(error_zero);
+}
+
+TEST(XSpaceToParquetTablesTest, RejectsInvalidTableEntryFieldsBeforeIo) {
+  const std::string missing_input =
+      "/path/does/not/exist/should_not_be_read.xplane.pb";
+  const std::string output_path =
+      CreateTempParquetPath("tables_invalid_entry.parquet");
+
+  struct Case {
+    const char* table_name;
+    const char* out_path;
+    const char* expected_error;
+  };
+  const std::array<Case, 5> cases = {{
+      {nullptr, output_path.c_str(), "table_name must not be null or empty"},
+      {"", output_path.c_str(), "table_name must not be null or empty"},
+      {"events", nullptr, "output_path must not be null or empty"},
+      {"events", "", "output_path must not be null or empty"},
+      {"unknown_table", output_path.c_str(),
+       "Unknown table_name: 'unknown_table'"},
+  }};
+
+  for (const Case& c : cases) {
+    XProfEventsDbTableExport table{/*table_name=*/c.table_name,
+                                   /*output_path=*/c.out_path,
+                                   /*skip_if_empty=*/false,
+                                   /*record_count=*/11};
+    char* error = nullptr;
+    EXPECT_FALSE(XProfEventsDbXSpaceToParquetTables(
+        missing_input.c_str(), &table, /*num_tables=*/1, /*batch_size=*/0,
+        /*compression_type=*/nullptr, /*compression_level=*/-1,
+        /*max_record_count=*/0, &error));
+    ASSERT_THAT(error, NotNull());
+    EXPECT_THAT(error, HasSubstr(c.expected_error));
+    EXPECT_EQ(table.record_count, 0);
+    XProfEventsDbFreeString(error);
+  }
+  EXPECT_TRUE(absl::IsNotFound(tsl::Env::Default()->FileExists(output_path)));
+}
+
+TEST(XSpaceToParquetTablesTest, RejectsDuplicateTableNameBeforeIo) {
+  const std::string out_a = CreateTempParquetPath("tables_dup_name_a.parquet");
+  const std::string out_b = CreateTempParquetPath("tables_dup_name_b.parquet");
+  std::array<XProfEventsDbTableExport, 2> tables = {{
+      {/*table_name=*/"events", /*output_path=*/out_a.c_str(),
+       /*skip_if_empty=*/false, /*record_count=*/5},
+      {/*table_name=*/"events", /*output_path=*/out_b.c_str(),
+       /*skip_if_empty=*/false, /*record_count=*/6},
+  }};
+
+  char* error = nullptr;
+  EXPECT_FALSE(XProfEventsDbXSpaceToParquetTables(
+      "/path/does/not/exist/should_not_be_read.xplane.pb", tables.data(),
+      static_cast<uint32_t>(tables.size()), /*batch_size=*/0,
+      /*compression_type=*/nullptr, /*compression_level=*/-1,
+      /*max_record_count=*/0, &error));
+  ASSERT_THAT(error, NotNull());
+  EXPECT_THAT(error, HasSubstr("Duplicate table_name: 'events'"));
+  EXPECT_EQ(tables[0].record_count, 0);
+  EXPECT_EQ(tables[1].record_count, 0);
+  EXPECT_TRUE(absl::IsNotFound(tsl::Env::Default()->FileExists(out_a)));
+  EXPECT_TRUE(absl::IsNotFound(tsl::Env::Default()->FileExists(out_b)));
+  XProfEventsDbFreeString(error);
+}
+
+TEST(XSpaceToParquetTablesTest, RejectsDuplicateOutputPathBeforeIo) {
+  const std::string shared_out =
+      CreateTempParquetPath("tables_dup_output_path.parquet");
+  std::array<XProfEventsDbTableExport, 2> tables = {{
+      {/*table_name=*/"events", /*output_path=*/shared_out.c_str(),
+       /*skip_if_empty=*/false, /*record_count=*/5},
+      {/*table_name=*/"events", /*output_path=*/shared_out.c_str(),
+       /*skip_if_empty=*/false, /*record_count=*/6},
+  }};
+
+  char* error = nullptr;
+  EXPECT_FALSE(XProfEventsDbXSpaceToParquetTables(
+      "/path/does/not/exist/should_not_be_read.xplane.pb", tables.data(),
+      static_cast<uint32_t>(tables.size()), /*batch_size=*/0,
+      /*compression_type=*/nullptr, /*compression_level=*/-1,
+      /*max_record_count=*/0, &error));
+  ASSERT_THAT(error, NotNull());
+  EXPECT_THAT(error, HasSubstr("Duplicate output_path"));
+  EXPECT_EQ(tables[0].record_count, 0);
+  EXPECT_EQ(tables[1].record_count, 0);
+  EXPECT_TRUE(absl::IsNotFound(tsl::Env::Default()->FileExists(shared_out)));
+  XProfEventsDbFreeString(error);
+}
+
+TEST(XSpaceToParquetTablesTest, ValidatesOptionsBeforeReadingInput) {
+  const std::string output_path =
+      CreateTempParquetPath("tables_bad_options_output.parquet");
+  XProfEventsDbTableExport table{/*table_name=*/"events",
+                                 /*output_path=*/output_path.c_str(),
+                                 /*skip_if_empty=*/false,
+                                 /*record_count=*/0};
+
+  char* codec_error = nullptr;
+  EXPECT_FALSE(XProfEventsDbXSpaceToParquetTables(
+      "/path/does/not/exist/missing.xplane.pb", &table, /*num_tables=*/1,
+      /*batch_size=*/0, /*compression_type=*/"UNSUPPORTED_CODEC_XYZ",
+      /*compression_level=*/-1, /*max_record_count=*/0, &codec_error));
+  ASSERT_THAT(codec_error, NotNull());
+  EXPECT_THAT(codec_error, HasSubstr("Invalid compression type"));
+  XProfEventsDbFreeString(codec_error);
+
+  char* level_error = nullptr;
+  EXPECT_FALSE(XProfEventsDbXSpaceToParquetTables(
+      "/path/does/not/exist/missing.xplane.pb", &table, /*num_tables=*/1,
+      /*batch_size=*/0, /*compression_type=*/nullptr,
+      /*compression_level=*/3, /*max_record_count=*/0, &level_error));
+  ASSERT_THAT(level_error, NotNull());
+  EXPECT_THAT(
+      level_error,
+      HasSubstr("compression_level requires compression_type to be set"));
+  XProfEventsDbFreeString(level_error);
+  EXPECT_TRUE(absl::IsNotFound(tsl::Env::Default()->FileExists(output_path)));
+}
+
+TEST(XSpaceToParquetTablesTest,
+     MissingInputFileReturnsErrorWithoutCreatingOut) {
+  const std::string output_path =
+      CreateTempParquetPath("tables_missing_input_output.parquet");
+  XProfEventsDbTableExport table{/*table_name=*/"events",
+                                 /*output_path=*/output_path.c_str(),
+                                 /*skip_if_empty=*/false,
+                                 /*record_count=*/3};
+
+  char* error = nullptr;
+  EXPECT_FALSE(XProfEventsDbXSpaceToParquetTables(
+      "/path/does/not/exist/missing.xplane.pb", &table, /*num_tables=*/1,
+      /*batch_size=*/0, /*compression_type=*/nullptr, /*compression_level=*/-1,
+      /*max_record_count=*/0, &error));
+  ASSERT_THAT(error, NotNull());
+  EXPECT_THAT(error, HasSubstr("missing.xplane.pb"));
+  EXPECT_EQ(table.record_count, 0);
+  EXPECT_TRUE(absl::IsNotFound(tsl::Env::Default()->FileExists(output_path)));
+  XProfEventsDbFreeString(error);
+}
+
+TEST(XSpaceToParquetTablesTest, NullOutErrorMessageSafelyIgnored) {
+  const std::string input_path =
+      CreateTempParquetPath("tables_null_err_input.xplane.pb");
+  CreateTestXSpaceFile(input_path);
+  const std::string output_path =
+      CreateTempParquetPath("tables_null_err_output.parquet");
+  XProfEventsDbTableExport table{/*table_name=*/"events",
+                                 /*output_path=*/output_path.c_str(),
+                                 /*skip_if_empty=*/false,
+                                 /*record_count=*/0};
+
+  EXPECT_TRUE(XProfEventsDbXSpaceToParquetTables(
+      input_path.c_str(), &table, /*num_tables=*/1, /*batch_size=*/0,
+      /*compression_type=*/nullptr, /*compression_level=*/-1,
+      /*max_record_count=*/0, /*out_error_message=*/nullptr));
+  EXPECT_EQ(table.record_count, 2);
+
+  EXPECT_FALSE(XProfEventsDbXSpaceToParquetTables(
+      /*input_path=*/nullptr, &table, /*num_tables=*/1, /*batch_size=*/0,
+      /*compression_type=*/nullptr, /*compression_level=*/-1,
+      /*max_record_count=*/0, /*out_error_message=*/nullptr));
 }
 
 }  // namespace

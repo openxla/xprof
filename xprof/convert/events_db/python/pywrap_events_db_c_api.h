@@ -32,6 +32,48 @@ extern "C" {
 // strings).
 EXPORT_C void XProfEventsDbFreeString(char* str);
 
+// Describes a single table to export from an XSpace trace file.
+typedef struct XProfEventsDbTableExport {
+  const char* table_name;   // in: table identifier (e.g. "events")
+  const char* output_path;  // in: destination path for the `.parquet` file
+  bool skip_if_empty;       // in: omit output if zero records are written
+  uint64_t record_count;    // out: number of records written to this table
+} XProfEventsDbTableExport;
+
+// Converts an XSpace trace file into one or more Events DB Parquet tables from
+// a single read of the input file.
+//
+// Parameters:
+//   input_path: Path to the input XSpace/trace file (e.g. `.xplane.pb`).
+//   tables: Array of `num_tables` table export descriptors. On each call,
+//     `record_count` is initialized to 0 and updated with the number of
+//     records written for that table. When `skip_if_empty` is `true` and a
+//     table has zero records, no Parquet table is produced: if the exporter
+//     opened `output_path` (overwriting any pre-existing file), it deletes
+//     the file after closing it, whereas if writing is skipped before
+//     opening `output_path`, any pre-existing file at `output_path` is left
+//     untouched. Callers should inspect `record_count` rather than checking
+//     file existence.
+//   num_tables: Number of entries in `tables` (must be >= 1).
+//   batch_size: Number of records per Parquet batch (`0` for unspecified).
+//   compression_type: Codec name (`"SNAPPY"` or `"ZSTD"`), or `NULL` for
+//     unspecified.
+//   compression_level: Compression level (`-1` for unspecified).
+//   max_record_count: Max records to write per table (`0` for unlimited).
+//   out_error_message: Optional pointer to a `char*`. If not `NULL`, receives a
+//     heap-allocated error string on failure that must be freed by the caller
+//     using `XProfEventsDbFreeString`. On success, `*out_error_message` is set
+//     to `NULL`. If memory allocation fails on error, `*out_error_message` is
+//     set to `NULL`.
+//
+// Returns:
+//   `true` on success, or `false` on failure. On failure, partial output files
+//   written before the error may remain on disk.
+EXPORT_C bool XProfEventsDbXSpaceToParquetTables(
+    const char* input_path, XProfEventsDbTableExport* tables,
+    uint32_t num_tables, uint32_t batch_size, const char* compression_type,
+    int compression_level, uint64_t max_record_count, char** out_error_message);
+
 // Converts an XSpace trace file to an Events DB Parquet file.
 //
 // Parameters:

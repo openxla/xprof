@@ -47,6 +47,7 @@ import {TimelinePlayer} from 'org_xprof/frontend/app/components/timeline_player/
 import {getDefaultFeatureFlag} from 'org_xprof/frontend/app/components/trace_viewer_v2/feature_flags';
 import {
   getMouseModeStatusConfig,
+  MOUSE_MODE_DEFINITIONS,
   MouseMode,
   MouseModeStatusConfig,
 } from 'org_xprof/frontend/app/components/trace_viewer_v2/shortcuts';
@@ -446,6 +447,37 @@ export function isMouseModeChangedEvent(
     event.detail &&
     typeof event.detail.mouseMode === 'number'
   );
+}
+
+/** `localStorage` key of the mouse mode that the user chose last. */
+const MOUSE_MODE_STORAGE_KEY = 'xprof_trace_viewer_mouse_mode';
+
+/**
+ * Returns the mouse mode that the user chose last, or `MouseMode.PAN` if no
+ * valid mode is saved.
+ */
+function loadSavedMouseMode(): MouseMode {
+  let saved: string | null = null;
+  try {
+    saved = window.localStorage.getItem(MOUSE_MODE_STORAGE_KEY);
+  } catch {
+    // Storage can be unavailable, e.g. in sandboxed iframes.
+  }
+  const savedMode = Number(saved);
+  return (
+    MOUSE_MODE_DEFINITIONS.find(({mode}) => mode === savedMode)?.mode ??
+    MouseMode.PAN
+  );
+}
+
+/** Saves `mode` as the mouse mode that the user chose last. */
+function saveMouseMode(mode: MouseMode): void {
+  try {
+    window.localStorage.setItem(MOUSE_MODE_STORAGE_KEY, String(mode));
+  } catch {
+    // Storage can be unavailable or full. The mode still applies until the
+    // page is reloaded.
+  }
 }
 
 // The tutorials to display while the trace viewer is loading.
@@ -1126,7 +1158,7 @@ export class TraceViewerContainer
   }
 
   readonly MouseMode = MouseMode;
-  currentMouseMode = MouseMode.PAN;
+  currentMouseMode: MouseMode = loadSavedMouseMode();
 
   get currentMouseModeConfig(): MouseModeStatusConfig | undefined {
     return getMouseModeStatusConfig(this.currentMouseMode);
@@ -1298,6 +1330,23 @@ export class TraceViewerContainer
   }
 
   ngOnChanges(changes: SimpleChanges) {
+    const isEnteringV2 =
+      changes['useTraceViewerV2'] !== undefined && this.useTraceViewerV2;
+    if (isEnteringV2) {
+      // While Trace Viewer v1 is shown, its mode keys also set
+      // `currentMouseMode`.
+      this.currentMouseMode = loadSavedMouseMode();
+    }
+    if (
+      this.useTraceViewerV2 &&
+      (isEnteringV2 || changes['traceViewerModule'])
+    ) {
+      // A new module starts in pan mode, and a module that stayed attached
+      // while Trace Viewer v1 was shown still has the mode it had before.
+      this.traceViewerModule?.application
+        ?.instance()
+        ?.setMouseMode?.(this.currentMouseMode);
+    }
     if (
       changes['rightSidePanelEnabled'] &&
       !this.rightSidePanelEnabled &&
@@ -1742,8 +1791,11 @@ export class TraceViewerContainer
 
   setMouseMode(mode: MouseMode): void {
     this.currentMouseMode = mode;
-    if (this.traceViewerModule) {
-      this.traceViewerModule.application.instance().setMouseMode(mode);
+    // Trace Viewer v1 keeps its own mouse mode, so a mode that is set while it
+    // is shown neither reaches the v2 module nor is saved.
+    if (this.useTraceViewerV2) {
+      this.traceViewerModule?.application.instance().setMouseMode(mode);
+      saveMouseMode(mode);
     }
     if (mode === MouseMode.TIMING) {
       const prompted = window.localStorage.getItem(

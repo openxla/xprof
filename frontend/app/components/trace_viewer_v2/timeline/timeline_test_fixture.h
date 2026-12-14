@@ -1,7 +1,9 @@
 #ifndef THIRD_PARTY_XPROF_FRONTEND_APP_COMPONENTS_TRACE_VIEWER_V2_TIMELINE_TIMELINE_TEST_FIXTURE_H_
 #define THIRD_PARTY_XPROF_FRONTEND_APP_COMPONENTS_TRACE_VIEWER_V2_TIMELINE_TIMELINE_TEST_FIXTURE_H_
 
+#include <algorithm>
 #include <cstddef>
+#include <cstdint>
 #include <iterator>
 #include <optional>
 #include <string>
@@ -56,6 +58,96 @@ inline Group MakeThreadGroup(absl::string_view name, int parent_index,
           .level_count = level_count,
           .pid = pid,
           .tid = tid};
+}
+
+struct PackedProcessSpec {
+  int num_levels = 1;
+  int events_per_level = 0;
+  uint64_t time_origin_ps = 0;
+  uint64_t start_step_ps = 10'000'000ULL;
+  uint64_t dur_ps = 5'000'000ULL;
+  int override_dur_index = -1;
+  uint64_t override_dur_ps = 0;
+  bool expanded = true;
+  bool all_levels_start_sorted = true;
+  bool populate_level_stats = false;
+  bool non_overlapping = false;
+  std::vector<std::string> string_pool = {"", "op"};
+  std::string process_name = "Process 1";
+  std::string thread_prefix = "Thread ";
+};
+
+inline FlameChartTimelineData MakePackedProcessTimeline(
+    const PackedProcessSpec& spec) {
+  FlameChartTimelineData data;
+  data.time_origin_ps = spec.time_origin_ps;
+  data.all_levels_start_sorted = spec.all_levels_start_sorted;
+  data.interned_string_pool = spec.string_pool;
+  const size_t total =
+      static_cast<size_t>(spec.num_levels) * spec.events_per_level;
+  data.ReservePacked(total);
+  Group proc = MakeProcessGroup(spec.process_name, 0, spec.num_levels,
+                                spec.expanded, /*pid=*/1);
+  proc.has_children = true;
+  proc.child_indices.reserve(spec.num_levels);
+  for (int lvl = 0; lvl < spec.num_levels; ++lvl) {
+    proc.child_indices.push_back(lvl + 1);
+  }
+  data.groups.push_back(std::move(proc));
+  data.level_offsets.push_back(0);
+  if (spec.populate_level_stats) {
+    data.level_stats.resize(spec.num_levels);
+  }
+  const uint32_t num_names =
+      spec.string_pool.size() > 1
+          ? static_cast<uint32_t>(spec.string_pool.size() - 1)
+          : 1u;
+  std::vector<uint32_t> local_ids(num_names);
+  for (uint32_t n = 0; n < num_names; ++n) {
+    local_ids[n] = spec.string_pool.size() > 1 ? (n + 1u) : 0u;
+  }
+  for (int lvl = 0; lvl < spec.num_levels; ++lvl) {
+    Group thread = MakeThreadGroup(absl::StrCat(spec.thread_prefix, lvl), 0,
+                                   lvl, 1, spec.expanded, /*pid=*/1,
+                                   static_cast<ThreadId>(lvl + 1));
+    thread.local_name_ids = local_ids;
+    thread.name_offset = static_cast<size_t>(lvl) * spec.events_per_level;
+    data.groups.push_back(std::move(thread));
+    uint64_t level_max_end_ps = spec.time_origin_ps;
+    uint64_t level_max_dur_ps = 0;
+    for (int i = 0; i < spec.events_per_level; ++i) {
+      const uint64_t start_offset_ps =
+          static_cast<uint64_t>(i) * spec.start_step_ps;
+      const uint64_t dur =
+          (i == spec.override_dur_index) ? spec.override_dur_ps : spec.dur_ps;
+      data.packed_start_ps_.PushBack(start_offset_ps);
+      data.packed_total_ps_.PushBack(dur);
+      data.compact_name_u16_.push_back(
+          static_cast<uint16_t>(static_cast<uint32_t>(i) % num_names));
+      level_max_end_ps = std::max(level_max_end_ps,
+                                  spec.time_origin_ps + start_offset_ps + dur);
+      level_max_dur_ps = std::max(level_max_dur_ps, dur);
+    }
+    if (spec.populate_level_stats && spec.events_per_level > 0) {
+      data.level_stats[lvl] = FlameChartTimelineData::LevelStats{
+          .min_start_ps = spec.time_origin_ps,
+          .max_end_ps = level_max_end_ps,
+          .max_dur_ps = level_max_dur_ps,
+          .count = static_cast<uint32_t>(spec.events_per_level),
+          .non_overlapping = spec.non_overlapping,
+      };
+    }
+    data.level_offsets.push_back(data.total_events());
+  }
+  return data;
+}
+
+inline const std::vector<Timeline::GpuFlameBatch>& DrawFrameAndGetBatches(
+    Timeline& timeline) {
+  ImGui::NewFrame();
+  timeline.Draw();
+  ImGui::Render();
+  return timeline.emitted_gpu_flame_batches_for_test();
 }
 
 // Mock class for Timeline to mock virtual methods.

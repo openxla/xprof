@@ -3,16 +3,21 @@
 #include <webgpu/webgpu.h>
 #include <webgpu/webgpu_cpp.h>
 
+#include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "absl/log/check.h"
 #include "absl/log/log.h"
+#include "absl/numeric/bits.h"
 #include "absl/strings/str_format.h"
 #include "imgui.h"
+#include "frontend/app/components/trace_viewer_v2/timeline/constants.h"
 
 #ifndef IMGUI_DISABLE
 extern ImGuiID ImHashData(const void* data_p, size_t data_size, ImU32 seed = 0);
@@ -73,6 +78,16 @@ struct Uniforms {
   float gamma;
 };
 
+constexpr size_t kInitialDynamicFlameInstances = 65536;
+constexpr size_t kMaxDynamicFlameInstances =
+    traceviewer::kMaxDynamicGpuFlameInstances;
+constexpr size_t kInitialStaticFlameInstances = 65536;
+constexpr size_t kMaxStaticFlameInstances =
+    traceviewer::kMaxStaticGpuFlameInstances;
+static_assert(sizeof(ImGui_ImplWGPU_FlameInstance) ==
+                  traceviewer::kGpuFlameInstanceBytes,
+              "FlameInstance must match kGpuFlameInstanceBytes");
+
 // Main backend data structure.
 struct ImGui_ImplWGPU_Data {
   ImGui_ImplWGPU_InitInfo init_info;
@@ -84,6 +99,11 @@ struct ImGui_ImplWGPU_Data {
   wgpu::Buffer flame_instance_buffer;
   size_t flame_instance_capacity = 0;
   size_t flame_instance_count = 0;
+
+  wgpu::Buffer dynamic_flame_instance_buffer;
+  std::vector<ImGui_ImplWGPU_FlameInstance> dynamic_flame_instances_host;
+  size_t dynamic_flame_instance_count = 0;
+
   std::vector<ImGui_ImplWGPU_FlameBatchParams> pending_flame_batches;
 
   RenderResources render_resources;
@@ -102,6 +122,7 @@ static void FlameBatchCallback(const ImDrawList*, const ImDrawCmd*) {}
 
 static bool g_headless_flame_batch_mode = false;
 static size_t g_headless_flame_instance_count = 0;
+static size_t g_headless_dynamic_flame_instance_count = 0;
 static std::vector<ImGui_ImplWGPU_FlameBatchParams>*
 HeadlessPendingFlameBatches() {
   static auto* batches = new std::vector<ImGui_ImplWGPU_FlameBatchParams>();
@@ -386,7 +407,6 @@ void ImGui_ImplWGPU_RenderDrawData(ImDrawData* draw_data,
                                 frame->index_buffer_host.data(), ib_write_size);
 
   if (!bd->pending_flame_batches.empty() && bd->flame_pipeline_state &&
-      bd->flame_instance_buffer &&
       bd->render_resources.flame_batch_bind_group_layout) {
     const size_t num_batches = bd->pending_flame_batches.size();
     if (!frame->flame_batch_uniform_buffer ||
@@ -436,70 +456,132 @@ void ImGui_ImplWGPU_RenderDrawData(ImDrawData* draw_data,
                                   num_batches * sizeof(FlameBatchUniforms));
   }
 
+  if (bd->dynamic_flame_instance_count > 0 && bd->device) {
+    if (!bd->dynamic_flame_instance_buffer) {
+      wgpu::BufferDescriptor desc{};
+      desc.label = "Dear ImGui Dynamic Flame Instance Ring buffer";
+      desc.usage = wgpu::BufferUsage::CopyDst | wgpu::BufferUsage::Vertex;
+      desc.size =
+          kMaxDynamicFlameInstances * sizeof(ImGui_ImplWGPU_FlameInstance);
+      bd->dynamic_flame_instance_buffer = bd->device.CreateBuffer(&desc);
+      CHECK(bd->dynamic_flame_instance_buffer)
+          << "Failed to create dynamic flame instance ring buffer.";
+    }
+    const size_t write_bytes =
+        bd->dynamic_flame_instance_count * sizeof(ImGui_ImplWGPU_FlameInstance);
+    bd->default_queue.WriteBuffer(bd->dynamic_flame_instance_buffer, 0,
+                                  bd->dynamic_flame_instances_host.data(),
+                                  write_bytes);
+  }
+
   SetupRenderState(draw_data, pass_encoder, frame, /*write_uniforms=*/true);
+
+  using ScissorRect = std::array<uint32_t, 4>;
+  bool in_flame_pipeline = false;
+  const wgpu::Buffer* bound_inst_buf = nullptr;
+  bool has_scissor = false;
+  ScissorRect current_scissor{};
 
   int global_vtx_offset = 0;
   int global_idx_offset = 0;
   ImVec2 clip_off = draw_data->DisplayPos;
   ImVec2 clip_scale = draw_data->FramebufferScale;
+
+  const auto reset_to_imgui_pipeline = [&]() {
+    SetupRenderState(draw_data, pass_encoder, frame, /*write_uniforms=*/false);
+    in_flame_pipeline = false;
+    bound_inst_buf = nullptr;
+  };
+  const auto compute_scissor = [&](const ImVec4& clip_rect,
+                                   ScissorRect& out) -> bool {
+    float min_x = (clip_rect.x - clip_off.x) * clip_scale.x;
+    float min_y = (clip_rect.y - clip_off.y) * clip_scale.y;
+    float max_x = (clip_rect.z - clip_off.x) * clip_scale.x;
+    float max_y = (clip_rect.w - clip_off.y) * clip_scale.y;
+    if (min_x < 0.0f) min_x = 0.0f;
+    if (min_y < 0.0f) min_y = 0.0f;
+    if (max_x > fb_width) max_x = static_cast<float>(fb_width);
+    if (max_y > fb_height) max_y = static_cast<float>(fb_height);
+    if (!(max_x > min_x && max_y > min_y)) return false;
+    out = {static_cast<uint32_t>(min_x), static_cast<uint32_t>(min_y),
+           static_cast<uint32_t>(max_x - min_x),
+           static_cast<uint32_t>(max_y - min_y)};
+    return true;
+  };
+  const auto apply_scissor = [&](const ScissorRect& scissor) {
+    if (!has_scissor || scissor != current_scissor) {
+      pass_encoder.SetScissorRect(scissor[0], scissor[1], scissor[2],
+                                  scissor[3]);
+      has_scissor = true;
+      current_scissor = scissor;
+    }
+  };
+
   for (int n = 0; n < draw_data->CmdListsCount; n++) {
     const ImDrawList* cmd_list = draw_data->CmdLists[n];
     for (int cmd_i = 0; cmd_i < cmd_list->CmdBuffer.Size; cmd_i++) {
       const ImDrawCmd* pcmd = &cmd_list->CmdBuffer[cmd_i];
       if (pcmd->UserCallback) {
         if (pcmd->UserCallback == ImDrawCallback_ResetRenderState) {
-          SetupRenderState(draw_data, pass_encoder, frame,
-                           /*write_uniforms=*/false);
+          reset_to_imgui_pipeline();
+          has_scissor = false;
         } else if (pcmd->UserCallback == FlameBatchCallback) {
           const size_t batch_idx =
               reinterpret_cast<uintptr_t>(pcmd->UserCallbackData);
           if (batch_idx < bd->pending_flame_batches.size() &&
-              bd->flame_pipeline_state && bd->flame_instance_buffer &&
-              frame->flame_batch_bind_group) {
-            const auto& batch = bd->pending_flame_batches[batch_idx];
-            if (batch.instance_count > 0 &&
+              bd->flame_pipeline_state && frame->flame_batch_bind_group) {
+            const ImGui_ImplWGPU_FlameBatchParams& batch =
+                bd->pending_flame_batches[batch_idx];
+            const wgpu::Buffer* inst_buffer =
+                batch.is_dynamic ? &bd->dynamic_flame_instance_buffer
+                                 : &bd->flame_instance_buffer;
+            const size_t max_inst = batch.is_dynamic
+                                        ? bd->dynamic_flame_instance_count
+                                        : bd->flame_instance_count;
+            ScissorRect scissor{};
+            if (*inst_buffer && batch.instance_count > 0 &&
                 static_cast<uint64_t>(batch.first_instance) +
                         batch.instance_count <=
-                    bd->flame_instance_count) {
-              ImVec2 clip_min((pcmd->ClipRect.x - clip_off.x) * clip_scale.x,
-                              (pcmd->ClipRect.y - clip_off.y) * clip_scale.y);
-              ImVec2 clip_max((pcmd->ClipRect.z - clip_off.x) * clip_scale.x,
-                              (pcmd->ClipRect.w - clip_off.y) * clip_scale.y);
-              if (clip_min.x < 0.0f) clip_min.x = 0.0f;
-              if (clip_min.y < 0.0f) clip_min.y = 0.0f;
-              if (clip_max.x > fb_width) {
-                clip_max.x = static_cast<float>(fb_width);
-              }
-              if (clip_max.y > fb_height) {
-                clip_max.y = static_cast<float>(fb_height);
-              }
-              if (clip_max.x > clip_min.x && clip_max.y > clip_min.y) {
-                pass_encoder.SetScissorRect(
-                    static_cast<uint32_t>(clip_min.x),
-                    static_cast<uint32_t>(clip_min.y),
-                    static_cast<uint32_t>(clip_max.x - clip_min.x),
-                    static_cast<uint32_t>(clip_max.y - clip_min.y));
+                    max_inst &&
+                compute_scissor(pcmd->ClipRect, scissor)) {
+              apply_scissor(scissor);
+              if (!in_flame_pipeline) {
                 pass_encoder.SetPipeline(bd->flame_pipeline_state);
                 pass_encoder.SetBindGroup(
                     0, bd->render_resources.common_bind_group);
-                uint32_t dynamic_offset = static_cast<uint32_t>(
-                    batch_idx * sizeof(FlameBatchUniforms));
-                pass_encoder.SetBindGroup(1, frame->flame_batch_bind_group, 1,
-                                          &dynamic_offset);
-                pass_encoder.SetVertexBuffer(
-                    0, bd->flame_instance_buffer,
-                    static_cast<uint64_t>(batch.first_instance) *
-                        sizeof(ImGui_ImplWGPU_FlameInstance),
-                    static_cast<uint64_t>(batch.instance_count) *
-                        sizeof(ImGui_ImplWGPU_FlameInstance));
-                pass_encoder.Draw(6, batch.instance_count, 0, 0);
+                in_flame_pipeline = true;
+                bound_inst_buf = nullptr;
               }
+              if (bound_inst_buf != inst_buffer) {
+                pass_encoder.SetVertexBuffer(
+                    0, *inst_buffer, 0,
+                    static_cast<uint64_t>(max_inst) *
+                        sizeof(ImGui_ImplWGPU_FlameInstance));
+                bound_inst_buf = inst_buffer;
+              }
+              uint32_t dynamic_offset =
+                  static_cast<uint32_t>(batch_idx * sizeof(FlameBatchUniforms));
+              pass_encoder.SetBindGroup(1, frame->flame_batch_bind_group, 1,
+                                        &dynamic_offset);
+              pass_encoder.Draw(6, batch.instance_count, 0,
+                                batch.first_instance);
             }
           }
         } else {
+          if (in_flame_pipeline) {
+            reset_to_imgui_pipeline();
+          }
+          has_scissor = false;
           pcmd->UserCallback(cmd_list, pcmd);
         }
       } else {
+        ScissorRect scissor{};
+        if (!compute_scissor(pcmd->ClipRect, scissor)) continue;
+
+        if (in_flame_pipeline) {
+          reset_to_imgui_pipeline();
+        }
+
         ImTextureID tex_id = pcmd->GetTexID();
         ImGuiID tex_id_hash = ImHashData(&tex_id, sizeof(tex_id));
         auto it = bd->render_resources.image_bind_groups.find(tex_id_hash);
@@ -516,22 +598,7 @@ void ImGui_ImplWGPU_RenderDrawData(ImDrawData* draw_data,
           texture_view.MoveToCHandle();
         }
 
-        ImVec2 clip_min((pcmd->ClipRect.x - clip_off.x) * clip_scale.x,
-                        (pcmd->ClipRect.y - clip_off.y) * clip_scale.y);
-        ImVec2 clip_max((pcmd->ClipRect.z - clip_off.x) * clip_scale.x,
-                        (pcmd->ClipRect.w - clip_off.y) * clip_scale.y);
-
-        if (clip_min.x < 0.0f) clip_min.x = 0.0f;
-        if (clip_min.y < 0.0f) clip_min.y = 0.0f;
-        if (clip_max.x > fb_width) clip_max.x = static_cast<float>(fb_width);
-        if (clip_max.y > fb_height) clip_max.y = static_cast<float>(fb_height);
-        if (clip_max.x <= clip_min.x || clip_max.y <= clip_min.y) continue;
-
-        pass_encoder.SetScissorRect(
-            static_cast<uint32_t>(clip_min.x),
-            static_cast<uint32_t>(clip_min.y),
-            static_cast<uint32_t>(clip_max.x - clip_min.x),
-            static_cast<uint32_t>(clip_max.y - clip_min.y));
+        apply_scissor(scissor);
 
         pass_encoder.DrawIndexed(pcmd->ElemCount, 1,
                                  pcmd->IdxOffset + global_idx_offset,
@@ -542,6 +609,7 @@ void ImGui_ImplWGPU_RenderDrawData(ImDrawData* draw_data,
     global_vtx_offset += cmd_list->VtxBuffer.Size;
   }
   bd->pending_flame_batches.clear();
+  bd->dynamic_flame_instance_count = 0;
 }
 
 void ImGui_ImplWGPU_DestroyTexture(ImTextureData* tex) {
@@ -611,8 +679,8 @@ void ImGui_ImplWGPU_UpdateTexture(ImTextureData* tex) {
     int upload_w = tex->Width;
     int upload_h = tex->Height;
 
-    if (tex->Status == ImTextureStatus_WantUpdates &&
-        tex->UpdateRect.w > 0 && tex->UpdateRect.h > 0) {
+    if (tex->Status == ImTextureStatus_WantUpdates && tex->UpdateRect.w > 0 &&
+        tex->UpdateRect.h > 0) {
       upload_x = tex->UpdateRect.x;
       upload_y = tex->UpdateRect.y;
       upload_w = tex->UpdateRect.w;
@@ -870,6 +938,10 @@ void ImGui_ImplWGPU_InvalidateDeviceObjects() {
   bd->flame_instance_buffer = nullptr;
   bd->flame_instance_capacity = 0;
   bd->flame_instance_count = 0;
+  bd->dynamic_flame_instance_buffer = nullptr;
+  std::vector<ImGui_ImplWGPU_FlameInstance>().swap(
+      bd->dynamic_flame_instances_host);
+  bd->dynamic_flame_instance_count = 0;
   bd->pending_flame_batches.clear();
   bd->render_resources = {};
 
@@ -930,6 +1002,7 @@ void ImGui_ImplWGPU_Shutdown() {
 
 void ImGui_ImplWGPU_NewFrame() {
   HeadlessPendingFlameBatches()->clear();
+  ImGui_ImplWGPU_ResetDynamicFlameInstances();
   ImGui_ImplWGPU_Data* bd = ImGui_ImplWGPU_GetBackendData();
   if (!bd) return;
   if (!bd->pipeline_state) {
@@ -940,78 +1013,195 @@ void ImGui_ImplWGPU_NewFrame() {
 
 void ImGui_ImplWGPU_SetHeadlessFlameBatchMode(bool enabled) {
   g_headless_flame_batch_mode = enabled;
-  if (!enabled) {
-    g_headless_flame_instance_count = 0;
-    HeadlessPendingFlameBatches()->clear();
-  }
+  g_headless_flame_instance_count = 0;
+  g_headless_dynamic_flame_instance_count = 0;
+  HeadlessPendingFlameBatches()->clear();
 }
 
-bool ImGui_ImplWGPU_HasFlameInstanceBuffer() {
-  ImGui_ImplWGPU_Data* bd = ImGui_ImplWGPU_GetBackendData();
-  if (bd != nullptr && bd->device && bd->flame_instance_buffer &&
-      bd->flame_instance_count > 0) {
+bool ImGui_ImplWGPU_IsFlameBatchingAvailable() {
+  if (g_headless_flame_batch_mode) {
     return true;
   }
-  return g_headless_flame_batch_mode && g_headless_flame_instance_count > 0;
+  ImGui_ImplWGPU_Data* bd = ImGui_ImplWGPU_GetBackendData();
+  return bd != nullptr && static_cast<bool>(bd->device);
 }
 
-void ImGui_ImplWGPU_UploadFlameInstances(
+void ImGui_ImplWGPU_ResetDynamicFlameInstances() {
+  g_headless_dynamic_flame_instance_count = 0;
+  ImGui_ImplWGPU_Data* bd = ImGui_ImplWGPU_GetBackendData();
+  if (bd) {
+    bd->dynamic_flame_instance_count = 0;
+  }
+}
+
+static size_t NextStaticFlameCapacity(size_t current_capacity, size_t required,
+                                      size_t min_capacity = 0) {
+  return std::min(kMaxStaticFlameInstances,
+                  std::max({required, current_capacity * 3 / 2, min_capacity}));
+}
+
+static wgpu::Buffer CreateStaticFlameInstanceBuffer(wgpu::Device& device,
+                                                    size_t capacity) {
+  wgpu::BufferDescriptor desc{};
+  desc.label = "Dear ImGui Flame Instance buffer";
+  desc.usage = wgpu::BufferUsage::CopySrc | wgpu::BufferUsage::CopyDst |
+               wgpu::BufferUsage::Vertex;
+  desc.size =
+      static_cast<uint64_t>(capacity) * sizeof(ImGui_ImplWGPU_FlameInstance);
+  return device.CreateBuffer(&desc);
+}
+
+uint32_t ImGui_ImplWGPU_AppendDynamicFlameInstances(
     const ImGui_ImplWGPU_FlameInstance* instances, size_t count) {
+  if (instances == nullptr || count == 0) return UINT32_MAX;
   if (g_headless_flame_batch_mode) {
-    g_headless_flame_instance_count = (instances != nullptr) ? count : 0;
+    if (count >
+        kMaxDynamicFlameInstances - g_headless_dynamic_flame_instance_count) {
+      return UINT32_MAX;
+    }
+    const uint32_t offset =
+        static_cast<uint32_t>(g_headless_dynamic_flame_instance_count);
+    g_headless_dynamic_flame_instance_count += count;
+    return offset;
   }
   ImGui_ImplWGPU_Data* bd = ImGui_ImplWGPU_GetBackendData();
-  if (!bd || !bd->device) return;
-  if (count == 0 || instances == nullptr) {
-    bd->flame_instance_count = 0;
-    return;
+  if (!bd || !bd->device) return UINT32_MAX;
+  if (count > kMaxDynamicFlameInstances - bd->dynamic_flame_instance_count) {
+    return UINT32_MAX;
   }
-  if (!bd->flame_instance_buffer || bd->flame_instance_capacity < count) {
-    const size_t new_cap = std::max(count, bd->flame_instance_capacity * 3 / 2);
-    wgpu::BufferDescriptor desc{};
-    desc.label = "Dear ImGui Flame Instance buffer";
-    desc.usage = wgpu::BufferUsage::CopyDst | wgpu::BufferUsage::Vertex;
-    desc.size = new_cap * sizeof(ImGui_ImplWGPU_FlameInstance);
-    bd->flame_instance_buffer = bd->device.CreateBuffer(&desc);
-    if (!bd->flame_instance_buffer) {
-      bd->flame_instance_capacity = 0;
-      bd->flame_instance_count = 0;
-      return;
+  const uint32_t offset =
+      static_cast<uint32_t>(bd->dynamic_flame_instance_count);
+  const size_t required = bd->dynamic_flame_instance_count + count;
+  if (bd->dynamic_flame_instances_host.size() < required) {
+    const size_t new_cap = std::min(
+        kMaxDynamicFlameInstances,
+        std::max(kInitialDynamicFlameInstances, absl::bit_ceil(required)));
+    bd->dynamic_flame_instances_host.resize(new_cap);
+  }
+  memcpy(bd->dynamic_flame_instances_host.data() + offset, instances,
+         count * sizeof(ImGui_ImplWGPU_FlameInstance));
+  bd->dynamic_flame_instance_count += count;
+  return offset;
+}
+
+size_t ImGui_ImplWGPU_GetStaticFlameInstanceCount() {
+  if (g_headless_flame_batch_mode) return g_headless_flame_instance_count;
+  ImGui_ImplWGPU_Data* bd = ImGui_ImplWGPU_GetBackendData();
+  return bd ? bd->flame_instance_count : 0;
+}
+
+size_t ImGui_ImplWGPU_GetDynamicFlameInstanceCount() {
+  if (g_headless_flame_batch_mode) {
+    return g_headless_dynamic_flame_instance_count;
+  }
+  ImGui_ImplWGPU_Data* bd = ImGui_ImplWGPU_GetBackendData();
+  return bd ? bd->dynamic_flame_instance_count : 0;
+}
+
+bool ImGui_ImplWGPU_AllocateStaticFlameBuffer(uint32_t capacity_instances) {
+  if (g_headless_flame_batch_mode) {
+    g_headless_flame_instance_count = 0;
+    return true;
+  }
+  const size_t cap =
+      std::min<size_t>(capacity_instances, kMaxStaticFlameInstances);
+  ImGui_ImplWGPU_Data* bd = ImGui_ImplWGPU_GetBackendData();
+  if (!bd || !bd->device) return false;
+  bd->flame_instance_count = 0;
+  if (cap == 0) {
+    bd->flame_instance_buffer = nullptr;
+    bd->flame_instance_capacity = 0;
+    return true;
+  }
+  if (!bd->flame_instance_buffer || bd->flame_instance_capacity < cap) {
+    const size_t new_cap =
+        NextStaticFlameCapacity(bd->flame_instance_capacity, cap);
+    bd->flame_instance_buffer =
+        CreateStaticFlameInstanceBuffer(bd->device, new_cap);
+    bd->flame_instance_capacity = bd->flame_instance_buffer ? new_cap : 0;
+  }
+  return static_cast<bool>(bd->flame_instance_buffer);
+}
+
+uint32_t ImGui_ImplWGPU_AppendStaticFlameInstances(
+    const ImGui_ImplWGPU_FlameInstance* instances, uint32_t count) {
+  if (instances == nullptr || count == 0) return UINT32_MAX;
+  if (g_headless_flame_batch_mode) {
+    if (g_headless_flame_instance_count >= kMaxStaticFlameInstances ||
+        count > kMaxStaticFlameInstances - g_headless_flame_instance_count) {
+      return UINT32_MAX;
     }
+    const uint32_t offset =
+        static_cast<uint32_t>(g_headless_flame_instance_count);
+    g_headless_flame_instance_count += count;
+    return offset;
+  }
+  ImGui_ImplWGPU_Data* bd = ImGui_ImplWGPU_GetBackendData();
+  if (!bd || !bd->device) return UINT32_MAX;
+  if (!bd->flame_instance_buffer ||
+      bd->flame_instance_count >= bd->flame_instance_capacity ||
+      count > bd->flame_instance_capacity - bd->flame_instance_count) {
+    if (bd->flame_instance_count >= kMaxStaticFlameInstances ||
+        count > kMaxStaticFlameInstances - bd->flame_instance_count) {
+      return UINT32_MAX;
+    }
+    const size_t needed = bd->flame_instance_count + count;
+    const size_t new_cap = NextStaticFlameCapacity(
+        bd->flame_instance_capacity, needed, kInitialStaticFlameInstances);
+    wgpu::Buffer new_buffer =
+        CreateStaticFlameInstanceBuffer(bd->device, new_cap);
+    if (!new_buffer) {
+      return UINT32_MAX;
+    }
+    if (bd->flame_instance_count > 0 && bd->flame_instance_buffer) {
+      wgpu::CommandEncoder encoder = bd->device.CreateCommandEncoder();
+      encoder.CopyBufferToBuffer(
+          bd->flame_instance_buffer, 0, new_buffer, 0,
+          static_cast<uint64_t>(bd->flame_instance_count) *
+              sizeof(ImGui_ImplWGPU_FlameInstance));
+      wgpu::CommandBuffer cmd = encoder.Finish();
+      bd->default_queue.Submit(1, &cmd);
+    }
+    bd->flame_instance_buffer = std::move(new_buffer);
     bd->flame_instance_capacity = new_cap;
   }
-  bd->default_queue.WriteBuffer(bd->flame_instance_buffer, 0, instances,
-                                count * sizeof(ImGui_ImplWGPU_FlameInstance));
-  bd->flame_instance_count = count;
+  const uint32_t offset = static_cast<uint32_t>(bd->flame_instance_count);
+  bd->default_queue.WriteBuffer(
+      bd->flame_instance_buffer,
+      static_cast<uint64_t>(offset) * sizeof(ImGui_ImplWGPU_FlameInstance),
+      instances,
+      static_cast<size_t>(count) * sizeof(ImGui_ImplWGPU_FlameInstance));
+  bd->flame_instance_count += count;
+  return offset;
 }
 
 void ImGui_ImplWGPU_AddFlameBatch(
     ImDrawList* draw_list, const ImGui_ImplWGPU_FlameBatchParams& params) {
   if (!draw_list || params.instance_count == 0) return;
-  ImGui_ImplWGPU_Data* bd = ImGui_ImplWGPU_GetBackendData();
-  if (!bd || !bd->flame_instance_buffer) {
-    if (!g_headless_flame_batch_mode ||
-        static_cast<uint64_t>(params.first_instance) + params.instance_count >
-            g_headless_flame_instance_count) {
+  std::vector<ImGui_ImplWGPU_FlameBatchParams>* batches = nullptr;
+  size_t max_inst = 0;
+  if (g_headless_flame_batch_mode) {
+    max_inst = params.is_dynamic ? g_headless_dynamic_flame_instance_count
+                                 : g_headless_flame_instance_count;
+    batches = HeadlessPendingFlameBatches();
+  } else {
+    ImGui_ImplWGPU_Data* bd = ImGui_ImplWGPU_GetBackendData();
+    if (!bd || (!params.is_dynamic && !bd->flame_instance_buffer) ||
+        (params.is_dynamic && !bd->device)) {
       return;
     }
-    auto* batches = HeadlessPendingFlameBatches();
-    const size_t batch_idx = batches->size();
-    batches->push_back(params);
-    draw_list->AddCallback(FlameBatchCallback,
-                           reinterpret_cast<void*>(batch_idx));
-    draw_list->AddCallback(ImDrawCallback_ResetRenderState, nullptr);
-    return;
+    max_inst = params.is_dynamic ? bd->dynamic_flame_instance_count
+                                 : bd->flame_instance_count;
+    batches = &bd->pending_flame_batches;
   }
   if (static_cast<uint64_t>(params.first_instance) + params.instance_count >
-      bd->flame_instance_count) {
+      max_inst) {
     return;
   }
-  const size_t batch_idx = bd->pending_flame_batches.size();
-  bd->pending_flame_batches.push_back(params);
+  const size_t batch_idx = batches->size();
+  batches->push_back(params);
   draw_list->AddCallback(FlameBatchCallback,
                          reinterpret_cast<void*>(batch_idx));
-  draw_list->AddCallback(ImDrawCallback_ResetRenderState, nullptr);
 }
 
 #endif  // #ifndef IMGUI_DISABLE

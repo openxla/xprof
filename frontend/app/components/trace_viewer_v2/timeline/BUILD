@@ -239,6 +239,7 @@ cc_test(
     srcs = ["timeline_mip_renderer_test.cc"],
     deps = [
         ":constants",
+        ":time_range",
         ":timeline",
         ":timeline_test_fixture",
         "@com_google_absl//absl/algorithm:container",
@@ -247,7 +248,9 @@ cc_test(
         "@com_google_absl//absl/types:span",
         "@com_google_googletest//:gtest_main",
         "@imgui",
+        "@org_xprof//frontend/app/components/trace_viewer_v2:event_data",
         "@org_xprof//frontend/app/components/trace_viewer_v2/color:colors",
+        "@org_xprof//frontend/app/components/trace_viewer_v2/trace_helper:trace_event",
     ],
 )
 

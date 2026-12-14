@@ -40,6 +40,10 @@
 
 namespace traceviewer {
 
+namespace internal {
+struct EventColorLookup;
+}  // namespace internal
+
 namespace FlowCategoryFilter {
 static constexpr int kAll = -1;
 static constexpr int kNone = -2;
@@ -1821,21 +1825,49 @@ class Timeline {
     float min_width_px = 1.0f;
     float padding_right_px = 0.5f;
     float alpha_multiplier = 1.0f;
+    bool is_dynamic = false;
   };
   void set_force_gpu_flame_batch_mode_for_test(bool enabled) {
     force_gpu_flame_batch_mode_for_test_ = enabled;
   }
+  void set_max_static_gpu_flame_instances_for_test(size_t max_instances) {
+    max_static_gpu_flame_instances_for_test_ = max_instances;
+  }
+  void set_max_dynamic_gpu_flame_instances_for_test(size_t max_instances) {
+    max_dynamic_gpu_flame_instances_for_test_ = max_instances;
+  }
   const std::vector<GpuFlameBatch>& emitted_gpu_flame_batches_for_test() const {
     return emitted_gpu_flame_batches_;
   }
-  size_t gpu_flame_instances_count_for_test() const {
-    return gpu_flame_instances_.size();
+  size_t gpu_flame_instances_count_for_test() const;
+  bool gpu_mip_upload_dirty_for_test() const { return gpu_mip_upload_dirty_; }
+  uint32_t compute_max_coarse_mip_instances_for_test() const {
+    return ComputeMaxCoarseMipInstances();
   }
   // Returns the raw {start_hi, start_lo, end_hi, end_lo} floats of the GPU
   // flame instance at `index`, as uploaded to the vertex shader.
   std::array<float, 4> gpu_flame_instance_times_for_test(size_t index) const {
     const CachedGpuFlameInstance& inst = gpu_flame_instances_.at(index);
     return {inst.start_hi, inst.start_lo, inst.end_hi, inst.end_lo};
+  }
+  size_t dynamic_raw_flame_instances_count_for_test() const {
+    return dynamic_raw_scratch_.size();
+  }
+  const std::vector<int>& dynamic_instant_scratch_for_test() const {
+    return dynamic_instant_scratch_;
+  }
+  size_t dynamic_scratch_total_capacity_for_test() const {
+    return dynamic_raw_scratch_.capacity() +
+           dynamic_instant_scratch_.capacity() +
+           dynamic_text_scratch_.capacity();
+  }
+  std::array<float, 4> dynamic_raw_flame_instance_times_for_test(
+      size_t index) const {
+    const CachedGpuFlameInstance& inst = dynamic_raw_scratch_.at(index);
+    return {inst.start_hi, inst.start_lo, inst.end_hi, inst.end_lo};
+  }
+  uint32_t dynamic_raw_flame_instance_color_for_test(size_t index) const {
+    return dynamic_raw_scratch_.at(index).color;
   }
   void draw_event_name_for_test(absl::string_view event_name,
                                 const EventRect& rect,
@@ -1858,17 +1890,17 @@ class Timeline {
     // `tiles` has non-monotonic end times so binary search never skips a long
     // enclosing tile. Empty on monotonic tracks (0 extra bytes).
     std::vector<Microseconds> prefix_max_ends;
-    uint32_t gpu_instance_offset = 0;
+    uint32_t gpu_instance_offset = UINT32_MAX;
   };
   struct LevelMipPyramid {
     static constexpr int kNumMipLevels = 3;
     bool has_pyramid = false;
     bool raw_events_compacted = false;
+    bool has_instant_events = false;
     LevelMipLevel levels[kNumMipLevels];
     // Monotonic prefix maximum of rect end times on this track, populated only
     // when end times are non-monotonic. Empty on monotonic tracks.
     std::vector<Microseconds> raw_prefix_max_ends;
-    uint32_t raw_gpu_instance_offset = UINT32_MAX;
 
     int SelectMipLevel(Microseconds max_bin_width_us) const {
       for (int m = kNumMipLevels - 1; m >= 0; --m) {
@@ -1917,6 +1949,7 @@ class Timeline {
   ImU32 get_event_color_for_test(int event_index) const {
     return GetEventColor(event_index);
   }
+  void clear_host_gpu_flame_instances_for_test();
   void ExpandAllGroupsForTest() {
     for (Group& group : timeline_data_.groups) {
       group.expanded = true;
@@ -1929,8 +1962,8 @@ class Timeline {
   uint32_t gpu_flame_instance_color_for_test(size_t index) const {
     return gpu_flame_instances_.at(index).color;
   }
-  bool has_gpu_flame_instance_buffer_for_test() const {
-    return HasGpuFlameInstanceBuffer();
+  bool is_gpu_flame_batching_available_for_test() const {
+    return IsGpuFlameBatchingAvailable();
   }
   void AddGpuFlameBatchForTest(ImDrawList* absl_nullable draw_list,
                                const GpuFlameBatch& batch) {
@@ -2597,7 +2630,7 @@ class Timeline {
       const std::optional<SavedSelectionState>& saved_selection,
       bool update_result_levels);
   void UploadGpuFlameInstances();
-  bool HasGpuFlameInstanceBuffer() const;
+  bool IsGpuFlameBatchingAvailable() const;
   void AddGpuFlameBatch(ImDrawList* absl_nullable draw_list,
                         const GpuFlameBatch& batch);
   ImU32 GetEventColor(int event_index) const;
@@ -2693,9 +2726,100 @@ class Timeline {
     float end_lo = 0.0f;
     uint32_t color = 0;
   };
+  static CachedGpuFlameInstance MakeGpuFlameInstance(Microseconds start_us,
+                                                     Microseconds end_us,
+                                                     uint32_t color) {
+    const float start_hi = static_cast<float>(start_us);
+    const float start_lo =
+        static_cast<float>(start_us - static_cast<double>(start_hi));
+    const double clamped_end = std::max(start_us, end_us);
+    const float end_hi = static_cast<float>(clamped_end);
+    const float end_lo =
+        static_cast<float>(clamped_end - static_cast<double>(end_hi));
+    return CachedGpuFlameInstance{
+        .start_hi = start_hi,
+        .start_lo = start_lo,
+        .end_hi = end_hi,
+        .end_lo = end_lo,
+        .color = color,
+    };
+  }
+
+  struct DynamicGpuLevelDrawRequest {
+    int group_index = -1;
+    int global_level = -1;
+    const Group* absl_nullable group = nullptr;
+    LevelEventsView events;
+    double px_per_time_unit = 0.0;
+    int level_in_group = 0;
+    ImVec2 pos{};
+    ImVec2 max{};
+    Pixel event_height = 0.0f;
+    Pixel padding_bottom = 0.0f;
+    Microseconds visible_start_time = 0.0;
+    Microseconds visible_end_time = 0.0;
+    ImDrawList* absl_nonnull draw_list;
+  };
+
+  struct HoveredTileState {
+    int dom_idx = -1;
+    Pixel left = 0.0f;
+    Pixel right = 0.0f;
+  };
+
+  struct DynamicGpuHoveredEvent {
+    int event_index = -1;
+    size_t overlay_insert_index = 0;
+  };
+
+  bool UpdateHoveredTile(int dom_idx, Microseconds min_start,
+                         Microseconds max_end, const ImVec2& pos,
+                         Pixel timeline_width, double px_per_time_unit,
+                         Pixel mouse_x, HoveredTileState& hovered) const;
+
+  struct StaticGpuUploadBounds {
+    size_t max_static = 0;
+    size_t num_levels = 0;
+  };
+  StaticGpuUploadBounds GetStaticGpuUploadBounds() const;
+  uint32_t ComputeMaxCoarseMipInstances() const;
+  static void AppendMipTileInstances(absl::Span<const LevelMipTile> tiles,
+                                     std::vector<CachedGpuFlameInstance>& dest);
+  bool CanGallopLevel(int global_level, LevelEventsView events) const;
+  size_t GallopSubpixelRunEnd(size_t base, size_t start_k, size_t upper,
+                              Microseconds col_limit,
+                              Microseconds subpixel_limit) const;
+  DynamicGpuHoveredEvent CollectDynamicGpuLevelInstances(
+      const DynamicGpuLevelDrawRequest& request, Pixel y_top, Pixel y_bottom);
+  void DrawDynamicGpuBackgroundLabels(const DynamicGpuLevelDrawRequest& request,
+                                      int hovered_idx);
+  void DrawDynamicGpuEventOverlays(const DynamicGpuLevelDrawRequest& request,
+                                   const DynamicGpuHoveredEvent& hovered);
+  bool TryDrawDynamicGpuEventsForLevel(
+      const DynamicGpuLevelDrawRequest& request);
+  bool TryDrawDynamicGpuPreviewForLevel(
+      int global_level, LevelEventsView visible_events,
+      const Group* absl_nullable group, Microseconds visible_start,
+      Microseconds visible_end, double px_per_time_unit, const ImVec2& pos,
+      Pixel group_height, ImDrawList* absl_nullable draw_list,
+      const internal::EventColorLookup& color_lookup);
+  uint32_t AppendDynamicGpuFlameInstances(
+      absl::Span<const CachedGpuFlameInstance> instances);
+
   std::vector<CachedGpuFlameInstance> gpu_flame_instances_;
+  std::vector<CachedGpuFlameInstance> dynamic_raw_scratch_;
+  std::vector<int> dynamic_instant_scratch_;
+  std::vector<int> dynamic_text_scratch_;
   std::vector<GpuFlameBatch> emitted_gpu_flame_batches_;
+  size_t uploaded_gpu_flame_instances_count_ = 0;
+  bool gpu_static_buffer_synced_ = false;
   bool force_gpu_flame_batch_mode_for_test_ = false;
+  size_t max_static_gpu_flame_instances_for_test_ =
+      std::numeric_limits<size_t>::max();
+  size_t max_dynamic_gpu_flame_instances_for_test_ =
+      kMaxDynamicGpuFlameInstances;
+  uint32_t dynamic_flame_test_offset_ = 0;
+  bool gpu_mip_upload_dirty_ = false;
 
   struct SavedFullOverview {
     FlameChartTimelineData data;
@@ -2704,8 +2828,6 @@ class Timeline {
     uint64_t cached_trace_colors_version = std::numeric_limits<uint64_t>::max();
     std::vector<LevelMipPyramid> level_mip_pyramids;
     std::vector<ProcessUtilizationPyramid> process_utilization_pyramids;
-    std::vector<CachedGpuFlameInstance> gpu_flame_instances;
-    bool gpu_flame_instances_dirty = false;
     TimeRange fetched_data_time_range = TimeRange::Zero();
     TimeRange data_time_range = TimeRange::Zero();
     bool full_trace_loaded = false;

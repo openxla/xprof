@@ -124,6 +124,8 @@ void WGPURenderPlatform::InitMultisampleTexture() {
   multisample_tex_desc.usage = wgpu::TextureUsage::RenderAttachment;
   multisample_tex_ = device_.CreateTexture(&multisample_tex_desc);
   CHECK(multisample_tex_) << "Error creating multisample texture.";
+  multisample_tex_view_ = multisample_tex_.CreateView();
+  CHECK(multisample_tex_view_) << "Error creating multisample texture view.";
 }
 
 void WGPURenderPlatform::NewFrame() {
@@ -148,10 +150,11 @@ void WGPURenderPlatform::RenderFrame() {
   }
 
   wgpu::RenderPassColorAttachment color_attach{};
-  color_attach.view = multisample_tex_.CreateView();
+  color_attach.view = multisample_tex_view_;
   color_attach.resolveTarget = resolve_target_view;
   color_attach.loadOp = wgpu::LoadOp::Clear;
-  color_attach.storeOp = wgpu::StoreOp::Store;
+  color_attach.storeOp =
+      (kMultisampleCount > 1) ? wgpu::StoreOp::Discard : wgpu::StoreOp::Store;
   color_attach.clearValue = {20 / 255.f, 20 / 255.f, 17 / 255.f, 1.f};
 
   wgpu::CommandEncoder encoder = device_.CreateCommandEncoder();

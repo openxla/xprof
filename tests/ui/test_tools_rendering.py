@@ -496,6 +496,24 @@ def test_trace_viewer_mounts_canvas(
   ).to_be_visible(timeout=15000)
   _wait_for_webgpu_frames_settled(page)
   _assert_matches_golden(page, "trace_viewer_v2_search.png")
+  left_pane = page.locator(".drawer .split-area-left .split-area-inner")
+  expect(left_pane).to_be_visible(timeout=10000)
+  scroll_metrics = left_pane.evaluate("""(el) => {
+        el.scrollTop = 100;
+        return {
+          clientHeight: el.clientHeight,
+          scrollHeight: el.scrollHeight,
+          scrollTop: el.scrollTop,
+        };
+      }""")
+  assert scroll_metrics["scrollHeight"] > scroll_metrics["clientHeight"], (
+      "Expected left event details pane to overflow vertically:"
+      f" {scroll_metrics}"
+  )
+  assert scroll_metrics["scrollTop"] > 0, (
+      "Expected left event details pane to scroll under CSS Grid split layout:"
+      f" {scroll_metrics}"
+  )
   assert_healthy(page, browser_errors, "trace_viewer_v2")
 
 

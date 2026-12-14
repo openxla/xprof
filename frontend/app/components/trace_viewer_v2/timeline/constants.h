@@ -461,8 +461,18 @@ inline constexpr char kUnhiddenProcessNotificationPrefix[] =
 inline constexpr char kUnhideTrackTooltip[] = "Unhide track";
 inline constexpr char kUnpinTrackTooltip[] = "Unpin track";
 inline constexpr char kUnpinnedProcessNotificationPrefix[] =
-        "Unpinned process: ";
+    "Unpinned process: ";
 // go/keep-sorted end
+
+// WebGPU Flame Buffer Constants
+inline constexpr size_t kGpuFlameInstanceBytes = 20;
+// Per-frame dynamic buffer cap: 16 MiB / 20 bytes = 838,860 instances
+// (16,777,200 bytes, 4-byte aligned for WebGPU buffer writes).
+inline constexpr size_t kMaxDynamicGpuFlameInstances =
+    (16 * 1024 * 1024) / kGpuFlameInstanceBytes;
+// Bounded static coarse-MIP buffer cap: 2,400,000 * 20 = 48,000,000 bytes
+// (< 48 MiB, well within WebGPU's 256 MiB default maxBufferSize).
+inline constexpr size_t kMaxStaticGpuFlameInstances = 2400000;
 }  // namespace traceviewer
 
 #endif  // THIRD_PARTY_XPROF_FRONTEND_APP_COMPONENTS_TRACE_VIEWER_V2_TIMELINE_CONSTANTS_H_

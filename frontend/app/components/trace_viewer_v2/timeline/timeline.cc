@@ -3178,7 +3178,6 @@ void Timeline::ReleaseTimelineEntriesPreservingStateInternal(
   const bool exceeds_stash_limits = stash_budget.exceeds;
   bool can_stash_overview =
       should_try_stash && (overview_is_compacted || !exceeds_stash_limits);
-  bool stashed_gpu_instances_dirty = false;
   if (can_stash_overview && exceeds_stash_limits) {
     // Recolor before compaction discards non-dominant raw events so MIP tiles
     // preserve multi-event blended colors under the new palette.
@@ -3187,7 +3186,7 @@ void Timeline::ReleaseTimelineEntriesPreservingStateInternal(
     if (palette_changed) {
       RecolorMipAndEntryColorsOnPaletteChange();
     }
-    const bool compacted = CompactTimelineDataToMipOverviewInternal(
+    CompactTimelineDataToMipOverviewInternal(
         uncompacted_stash_limit, OverviewCompactionMode::kStashSnapshot,
         stash_budget.retained_bytes);
     if (!HasRawEventsCompactedLevels()) {
@@ -3195,12 +3194,6 @@ void Timeline::ReleaseTimelineEntriesPreservingStateInternal(
       // stash limits; release entry memory instead of stashing an oversized
       // copy before the filtered refetch allocates.
       can_stash_overview = false;
-    } else if (palette_changed || compacted) {
-      // Defer rebuilding and uploading GPU instances until restore so stashing
-      // ahead of a filtered refetch neither allocates nor performs a redundant
-      // WebGPU upload.
-      ReleaseContainer(gpu_flame_instances_);
-      stashed_gpu_instances_dirty = true;
     }
   }
   if (can_stash_overview) {
@@ -3221,8 +3214,6 @@ void Timeline::ReleaseTimelineEntriesPreservingStateInternal(
         .level_mip_pyramids = std::move(level_mip_pyramids_),
         .process_utilization_pyramids =
             std::move(process_utilization_pyramids_),
-        .gpu_flame_instances = std::move(gpu_flame_instances_),
-        .gpu_flame_instances_dirty = stashed_gpu_instances_dirty,
         .fetched_data_time_range =
             overview_fetched_data_time_range_ != TimeRange::Zero()
                 ? overview_fetched_data_time_range_
@@ -3250,8 +3241,8 @@ void Timeline::ReleaseTimelineEntriesPreservingStateInternal(
     ReleaseContainer(group_accent_colors_);
     ReleaseContainer(level_mip_pyramids_);
     ReleaseContainer(process_utilization_pyramids_);
-    ReleaseContainer(gpu_flame_instances_);
   }
+  ReleaseContainer(gpu_flame_instances_);
   stash_full_overview_on_next_update_ = false;
   is_full_overview_data_ = false;
   // Clear dangling selection directly without resetting
@@ -3647,8 +3638,6 @@ void Timeline::RecolorSavedFullOverviewIfNeeded() {
       saved_full_overview_->group_accent_colors,
       saved_full_overview_->cached_trace_colors_version);
   RecolorSavedFullOverviewPyramids();
-  ReleaseContainer(saved_full_overview_->gpu_flame_instances);
-  saved_full_overview_->gpu_flame_instances_dirty = true;
 }
 
 void Timeline::BorrowOverviewMipPyramids() {
@@ -3716,10 +3705,9 @@ void Timeline::BorrowOverviewMipPyramids() {
       }
       LevelMipPyramid borrowed = saved_pyramids[saved_lvl];
       borrowed.raw_events_compacted = true;
-      borrowed.raw_gpu_instance_offset = UINT32_MAX;
       ReleaseContainer(borrowed.raw_prefix_max_ends);
       for (LevelMipLevel& mip : borrowed.levels) {
-        mip.gpu_instance_offset = 0;
+        mip.gpu_instance_offset = UINT32_MAX;
         for (LevelMipTile& tile : mip.tiles) {
           tile.dominant_event_index = -1;
         }
@@ -4098,9 +4086,6 @@ bool Timeline::RestoreSavedFullOverview() {
   level_mip_pyramids_ = std::move(saved_full_overview_->level_mip_pyramids);
   process_utilization_pyramids_ =
       std::move(saved_full_overview_->process_utilization_pyramids);
-  gpu_flame_instances_ = std::move(saved_full_overview_->gpu_flame_instances);
-  const bool saved_gpu_instances_dirty =
-      saved_full_overview_->gpu_flame_instances_dirty;
   fetched_data_time_range_ = saved_full_overview_->fetched_data_time_range;
   if (saved_full_overview_->data_time_range != TimeRange::Zero()) {
     data_time_range_ = saved_full_overview_->data_time_range;
@@ -4149,17 +4134,8 @@ bool Timeline::RestoreSavedFullOverview() {
   }
   if (cached_trace_colors_version_ != palette_.GetTraceVersion()) {
     RefreshMipAndEntryColorsOnPaletteChange();
-  } else if (saved_gpu_instances_dirty) {
-    UploadGpuFlameInstances();
   } else {
-#ifdef __EMSCRIPTEN__
-    if (!gpu_flame_instances_.empty()) {
-      ImGui_ImplWGPU_UploadFlameInstances(
-          reinterpret_cast<const ImGui_ImplWGPU_FlameInstance*>(
-              gpu_flame_instances_.data()),
-          gpu_flame_instances_.size());
-    }
-#endif
+    UploadGpuFlameInstances();
   }
   if (had_in_flight_refetch && event_callback_) {
     event_callback_(kCancelFetchData, EventData{});
@@ -4248,6 +4224,9 @@ void Timeline::ResetForNewDataset() {
   // Data and layout caches.
   ClearSavedFullOverview();
   SetTimelineData({});
+  ReleaseContainer(dynamic_raw_scratch_);
+  ReleaseContainer(dynamic_instant_scratch_);
+  ReleaseContainer(dynamic_text_scratch_);
   should_restore_scroll_ = false;
   last_scroll_y_ = 0.0f;
   sticky_offset_ = 0.0f;
@@ -4275,6 +4254,7 @@ void Timeline::ResetForNewDataset() {
 
 void Timeline::Draw() {
   emitted_gpu_flame_batches_.clear();
+  dynamic_flame_test_offset_ = 0;
   const size_t expected_colors_size =
       !timeline_data_.interned_string_pool.empty()
           ? timeline_data_.interned_string_pool.size()
@@ -4285,15 +4265,18 @@ void Timeline::Draw() {
     RefreshMipAndEntryColorsOnPaletteChange();
   }
   RebuildCounterTrackColorsIfNeeded();
+  bool needs_gpu_mip_upload =
+      IsGpuFlameBatchingAvailable() && gpu_mip_upload_dirty_;
 #ifdef __EMSCRIPTEN__
-  if (!gpu_flame_instances_.empty() &&
-      !ImGui_ImplWGPU_HasFlameInstanceBuffer()) {
-    ImGui_ImplWGPU_UploadFlameInstances(
-        reinterpret_cast<const ImGui_ImplWGPU_FlameInstance*>(
-            gpu_flame_instances_.data()),
-        gpu_flame_instances_.size());
-  }
+  needs_gpu_mip_upload =
+      needs_gpu_mip_upload || (ImGui_ImplWGPU_IsFlameBatchingAvailable() &&
+                               (!gpu_static_buffer_synced_ ||
+                                ImGui_ImplWGPU_GetStaticFlameInstanceCount() !=
+                                    uploaded_gpu_flame_instances_count_));
 #endif
+  if (needs_gpu_mip_upload) {
+    UploadGpuFlameInstances();
+  }
   hovered_event_index_ = -1;
   hovered_group_index_ = -1;
   hovered_bundle_ = -1;
@@ -6860,7 +6843,8 @@ void Timeline::DrawEventsForLevel(int group_index,
           const bool row_hovered_y =
               mouse_pos.y >= y_top && mouse_pos.y < y_bottom + padding_bottom;
 
-          if (visible_tiles > 0 && HasGpuFlameInstanceBuffer()) {
+          if (visible_tiles > 0 && IsGpuFlameBatchingAvailable() &&
+              pyramid.levels[selected_mip].gpu_instance_offset != UINT32_MAX) {
             const uint32_t first_inst =
                 pyramid.levels[selected_mip].gpu_instance_offset +
                 static_cast<uint32_t>(std::distance(tiles.begin(), tile_first));
@@ -6879,9 +6863,7 @@ void Timeline::DrawEventsForLevel(int group_index,
                     .padding_right_px = 0.0f,
                     .alpha_multiplier = 1.0f,
                 });
-            int hovered_dom_idx = -1;
-            Pixel hovered_tile_left = 0.0f;
-            Pixel hovered_tile_right = 0.0f;
+            HoveredTileState hovered;
             for (auto it = tile_first; it != tile_last; ++it) {
               if (it->max_end < visible_start_time) {
                 continue;
@@ -6891,20 +6873,9 @@ void Timeline::DrawEventsForLevel(int group_index,
                 continue;
               }
               if (row_hovered_y) {
-                Pixel left =
-                    TimeToScreenX(it->min_start, pos.x, px_per_time_unit);
-                Pixel right =
-                    TimeToScreenX(it->max_end, pos.x, px_per_time_unit);
-                if (right < left) std::swap(left, right);
-                right = std::max(right, left + kEventMinimumDrawWidth);
-                left = std::max(left, pos.x);
-                right = std::min(right, pos.x + max.x);
-                if (right > left && mouse_pos.x >= left &&
-                    mouse_pos.x <= right) {
-                  hovered_dom_idx = dom_idx;
-                  hovered_tile_left = left;
-                  hovered_tile_right = right;
-                }
+                UpdateHoveredTile(dom_idx, it->min_start, it->max_end, pos,
+                                  max.x, px_per_time_unit, mouse_pos.x,
+                                  hovered);
               }
               const Microseconds dom_start =
                   timeline_data_.EntryStartUs(dom_idx);
@@ -6912,7 +6883,7 @@ void Timeline::DrawEventsForLevel(int group_index,
               const Microseconds dom_end = dom_start + dom_dur;
               if (dom_idx != selected_event_index_ &&
                   (dom_end - dom_start) * px_per_time_unit >= kMinTextWidth &&
-                  hovered_dom_idx != dom_idx) {
+                  hovered.dom_idx != dom_idx) {
                 const EventRect rect = CalculateEventRect(
                     dom_start, dom_end, pos.x, pos.y, px_per_time_unit,
                     level_in_group, max.x, event_height, padding_bottom);
@@ -6933,26 +6904,26 @@ void Timeline::DrawEventsForLevel(int group_index,
                 EventRect sel_rect = CalculateEventRect(
                     sel_start, sel_end, pos.x, pos.y, px_per_time_unit,
                     level_in_group, max.x, event_height, padding_bottom);
-                if (selected_event_index_ == hovered_dom_idx) {
-                  sel_rect.left = std::min(sel_rect.left, hovered_tile_left);
-                  sel_rect.right = std::max(sel_rect.right, hovered_tile_right);
+                if (selected_event_index_ == hovered.dom_idx) {
+                  sel_rect.left = std::min(sel_rect.left, hovered.left);
+                  sel_rect.right = std::max(sel_rect.right, hovered.right);
                 }
                 DrawEvent(group_index, selected_event_index_, sel_rect,
                           draw_list);
               }
             }
-            if (hovered_dom_idx >= 0 &&
-                hovered_dom_idx != selected_event_index_) {
+            if (hovered.dom_idx >= 0 &&
+                hovered.dom_idx != selected_event_index_) {
               const Microseconds s =
-                  timeline_data_.EntryStartUs(hovered_dom_idx);
+                  timeline_data_.EntryStartUs(hovered.dom_idx);
               const Microseconds e =
-                  s + timeline_data_.EntryTotalUs(hovered_dom_idx);
+                  s + timeline_data_.EntryTotalUs(hovered.dom_idx);
               EventRect rect = CalculateEventRect(
                   s, e, pos.x, pos.y, px_per_time_unit, level_in_group, max.x,
                   event_height, padding_bottom);
-              rect.left = std::min(rect.left, hovered_tile_left);
-              rect.right = std::max(rect.right, hovered_tile_right);
-              DrawEvent(group_index, hovered_dom_idx, rect, draw_list);
+              rect.left = std::min(rect.left, hovered.left);
+              rect.right = std::max(rect.right, hovered.right);
+              DrawEvent(group_index, hovered.dom_idx, rect, draw_list);
             }
             return;
           }
@@ -7056,90 +7027,24 @@ void Timeline::DrawEventsForLevel(int group_index,
     }
   }
 
-  if (search_query_lower_.empty() && visible_count > 0 &&
-      px_per_time_unit > 0.0 && !events.empty() &&
-      HasGpuFlameInstanceBuffer()) {
-    if (global_level >= 0 &&
-        static_cast<size_t>(global_level) < level_mip_pyramids_.size()) {
-      const LevelMipPyramid& pyramid = level_mip_pyramids_[global_level];
-      if (pyramid.raw_gpu_instance_offset != UINT32_MAX && matches_mip_level) {
-        const Pixel y_top =
-            pos.y + level_in_group * (event_height + padding_bottom);
-        const Pixel y_bottom = y_top + event_height;
-        const uint32_t first_inst =
-            pyramid.raw_gpu_instance_offset + static_cast<uint32_t>(first_idx);
-        AddGpuFlameBatch(
-            draw_list,
-            GpuFlameBatch{
-                .first_instance = first_inst,
-                .instance_count = static_cast<uint32_t>(visible_count),
-                .visible_start_us = visible_start_time,
-                .px_per_us = static_cast<float>(px_per_time_unit),
-                .screen_x_offset = pos.x,
-                .timeline_width = max.x,
-                .y_top = y_top,
-                .y_bottom = y_bottom,
-                .min_width_px = kEventMinimumDrawWidth,
-                .padding_right_px = kEventPaddingRight,
-                .alpha_multiplier = 1.0f,
-            });
-        const ImVec2 mouse_pos = ImGui::GetMousePos();
-        const bool row_hovered_y =
-            mouse_pos.y >= y_top && mouse_pos.y <= y_bottom;
-        int hovered_idx = -1;
-        for (size_t k = first_idx; k < last_idx; ++k) {
-          const int event_index = events[k];
-          if (event_index < 0 ||
-              static_cast<size_t>(event_index) >= total_events) {
-            continue;
-          }
-          const Microseconds start = timeline_data_.EntryStartUs(event_index);
-          const Microseconds dur = ClampNonNegativeDuration(
-              timeline_data_.EntryTotalUs(event_index));
-          const Microseconds end = start + dur;
-          if (end < visible_start_time) {
-            continue;
-          }
-          const bool is_instant = dur <= 1e-06;
-          if (is_instant || event_index == selected_event_index_) {
-            const EventRect rect = CalculateEventRect(
-                start, end, pos.x, pos.y, px_per_time_unit, level_in_group,
-                max.x, event_height, padding_bottom);
-            DrawEvent(group_index, event_index, rect, draw_list);
-            continue;
-          }
-          if (row_hovered_y) {
-            Pixel left = TimeToScreenX(start, pos.x, px_per_time_unit);
-            Pixel right = TimeToScreenX(end, pos.x, px_per_time_unit);
-            if (right < left) std::swap(left, right);
-            right = std::max(right, left + kEventMinimumDrawWidth);
-            if (mouse_pos.x >= left && mouse_pos.x <= right) {
-              hovered_idx = event_index;
-            }
-          }
-          if (dur * px_per_time_unit >= kMinTextWidth &&
-              hovered_idx != event_index) {
-            const EventRect rect = CalculateEventRect(
-                start, end, pos.x, pos.y, px_per_time_unit, level_in_group,
-                max.x, event_height, padding_bottom);
-            DrawEventTextOnly(event_index, rect, draw_list, grp);
-          }
-        }
-        if (hovered_idx >= 0 && hovered_idx != selected_event_index_) {
-          const Microseconds s = timeline_data_.EntryStartUs(hovered_idx);
-          const Microseconds e =
-              s + ClampNonNegativeDuration(
-                      timeline_data_.EntryTotalUs(hovered_idx));
-          const EventRect rect = CalculateEventRect(
-              s, e, pos.x, pos.y, px_per_time_unit, level_in_group, max.x,
-              event_height, padding_bottom);
-          DrawEvent(group_index, hovered_idx, rect, draw_list);
-        }
-        return;
-      }
-    }
+  if (search_query_lower_.empty() &&
+      TryDrawDynamicGpuEventsForLevel(DynamicGpuLevelDrawRequest{
+          .group_index = group_index,
+          .global_level = global_level,
+          .group = grp,
+          .events = events.Subrange(first_idx, visible_count),
+          .px_per_time_unit = px_per_time_unit,
+          .level_in_group = level_in_group,
+          .pos = pos,
+          .max = max,
+          .event_height = event_height,
+          .padding_bottom = padding_bottom,
+          .visible_start_time = visible_start_time,
+          .visible_end_time = visible_end_time,
+          .draw_list = draw_list,
+      })) {
+    return;
   }
-
   Pixel last_drawn_right = -std::numeric_limits<Pixel>::infinity();
   Pixel last_instant_px_col = -std::numeric_limits<Pixel>::infinity();
   for (size_t k = first_idx; k < last_idx; ++k) {
@@ -7643,8 +7548,9 @@ void Timeline::DrawFlameGroupPreview(int start_level, int end_level,
   // opacity.
   const Microseconds visible_start = visible_range().start();
   const Microseconds visible_end = visible_range().end();
-
   const size_t total_events = timeline_data_.total_events();
+  const internal::EventColorLookup color_lookup(
+      timeline_data_, entry_colors_, cached_trace_colors_version_, palette_);
   for (int level = start_level; level < end_level; ++level) {
     const Group* const grp = timeline_data_.FindGroupForLevel(level);
     if (px_per_time_unit_val > 0.0 && level >= 0 &&
@@ -7666,7 +7572,8 @@ void Timeline::DrawFlameGroupPreview(int start_level, int end_level,
         auto tile_first = FindFirstVisibleTileIterator(
             pyramid.levels[selected_mip], visible_start,
             /*include_equal=*/false);
-        if (HasGpuFlameInstanceBuffer()) {
+        if (IsGpuFlameBatchingAvailable() &&
+            pyramid.levels[selected_mip].gpu_instance_offset != UINT32_MAX) {
           auto tile_last =
               std::upper_bound(tile_first, tiles.end(), visible_end,
                                [](Microseconds t, const LevelMipTile& tile) {
@@ -7707,9 +7614,7 @@ void Timeline::DrawFlameGroupPreview(int start_level, int end_level,
           if (x_start < last_drawn_right && x_end <= last_drawn_right + 0.5f) {
             continue;
           }
-          ImU32 color = (it->blended_color != 0)
-                            ? it->blended_color
-                            : GetEventColor(grp, it->dominant_event_index);
+          ImU32 color = it->blended_color;
           color = (color & ~IM_COL32_A_MASK) |
                   (static_cast<ImU32>(kGroupPreviewOpacity * 255.0f)
                    << IM_COL32_A_SHIFT);
@@ -7726,36 +7631,19 @@ void Timeline::DrawFlameGroupPreview(int start_level, int end_level,
     const size_t first = FindFirstVisibleEventIndex(
         level, events, visible_start, /*include_equal=*/false);
 
-    if (px_per_time_unit_val > 0.0 && level >= 0 &&
-        static_cast<size_t>(level) < level_mip_pyramids_.size() &&
-        level_mip_pyramids_[level].raw_gpu_instance_offset != UINT32_MAX &&
-        HasGpuFlameInstanceBuffer()) {
+    if (first < events.size() && px_per_time_unit_val > 0.0 &&
+        IsGpuFlameBatchingAvailable()) {
       const size_t last =
           first + events.Subrange(first).PartitionPoint([&](int event_idx) {
             return !(event_idx >= 0 &&
                      static_cast<size_t>(event_idx) < total_events &&
                      visible_end < timeline_data_.EntryStartUs(event_idx));
           });
-      const uint32_t gpu_count = static_cast<uint32_t>(last - first);
-      if (gpu_count > 0) {
-        const uint32_t first_inst =
-            level_mip_pyramids_[level].raw_gpu_instance_offset +
-            static_cast<uint32_t>(first);
-        AddGpuFlameBatch(
-            draw_list,
-            GpuFlameBatch{
-                .first_instance = first_inst,
-                .instance_count = gpu_count,
-                .visible_start_us = visible_start,
-                .px_per_us = static_cast<float>(px_per_time_unit_val),
-                .screen_x_offset = pos.x,
-                .timeline_width = current_timeline_width_,
-                .y_top = pos.y,
-                .y_bottom = pos.y + group_height,
-                .min_width_px = kEventMinimumDrawWidth,
-                .padding_right_px = 0.0f,
-                .alpha_multiplier = kGroupPreviewOpacity,
-            });
+      const size_t raw_visible_count = last - first;
+      if (TryDrawDynamicGpuPreviewForLevel(
+              level, events.Subrange(first, raw_visible_count), grp,
+              visible_start, visible_end, px_per_time_unit_val, pos,
+              group_height, draw_list, color_lookup)) {
         continue;
       }
     }
@@ -7782,7 +7670,7 @@ void Timeline::DrawFlameGroupPreview(int start_level, int end_level,
       }
 
       // Draw Logic
-      ImU32 color = GetEventColor(grp, event_index);
+      ImU32 color = color_lookup(grp, event_index);
       // Render with reduced opacity to show density.
       color = (color & ~IM_COL32_A_MASK) |
               (static_cast<ImU32>(kGroupPreviewOpacity * 255.0f)

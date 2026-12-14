@@ -338,6 +338,12 @@ export const DEFAULT_COLLAPSED_TRACK_NAMES: readonly string[] = [
 ];
 
 /**
+ * `DEFAULT_COLLAPSED_TRACK_NAMES` tracks stay expanded by default while they
+ * span at most this many levels, so only deeply nested ones start collapsed.
+ */
+export const DEFAULT_COLLAPSED_TRACK_MAX_EXPANDED_LEVELS = 10;
+
+/**
  * Tab options available in the Settings dialog.
  */
 export enum SettingsTab {

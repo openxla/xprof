@@ -96,6 +96,7 @@ import {
   CUSTOM_CALL_HLO_CATEGORY,
   CUSTOM_COLORS_STORAGE_KEY,
   CUSTOM_PALETTE_NAME,
+  DEFAULT_COLLAPSED_TRACK_MAX_EXPANDED_LEVELS,
   DEFAULT_COLLAPSED_TRACK_NAMES,
   DEFAULT_PALETTE,
   DEFAULT_PALETTE_BACKGROUND,
@@ -883,6 +884,9 @@ export class TraceViewer implements OnInit, AfterViewInit, OnDestroy {
 
       this.traceViewerModule?.SetDefaultCollapsedTracks?.(
         DEFAULT_COLLAPSED_TRACK_NAMES,
+      );
+      this.traceViewerModule?.SetDefaultCollapsedTrackMaxExpandedLevels?.(
+        DEFAULT_COLLAPSED_TRACK_MAX_EXPANDED_LEVELS,
       );
 
       this.loadPresetPalettes();

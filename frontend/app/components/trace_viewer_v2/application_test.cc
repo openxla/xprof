@@ -220,6 +220,42 @@ TEST_F(ApplicationTest, ShutdownResetsDefaultTrackExpansionSettings) {
   EXPECT_TRUE(app.data_provider().default_collapsed_track_names().empty());
 }
 
+TEST_F(ApplicationTest, HasPendingInputEventsTracksTrickledEventsAcrossFrames) {
+  Application::Instance().Shutdown();
+  ASSERT_EQ(ImGui::GetCurrentContext(), nullptr);
+  EXPECT_FALSE(Application::HasPendingInputEvents());
+
+  ImGui::CreateContext();
+  EXPECT_FALSE(Application::HasPendingInputEvents());
+  ImGuiIO& io = ImGui::GetIO();
+  io.DisplaySize = ImVec2(800.0f, 600.0f);
+  io.DeltaTime = 1.0f / 60.0f;
+  unsigned char* pixels = nullptr;
+  int width = 0;
+  int height = 0;
+  io.Fonts->GetTexDataAsRGBA32(&pixels, &width, &height);
+  ASSERT_TRUE(io.ConfigInputTrickleEventQueue);
+
+  io.AddMousePosEvent(120.0f, 80.0f);
+  io.AddMouseWheelEvent(0.0f, 25.0f);
+  EXPECT_TRUE(Application::HasPendingInputEvents());
+
+  // Frame 1 consumes MousePos while holding MouseWheel in InputEventsQueue, so
+  // HasPendingInputEvents() returns true to schedule a follow-up frame.
+  ImGui::NewFrame();
+  EXPECT_FLOAT_EQ(io.MousePos.x, 120.0f);
+  EXPECT_FLOAT_EQ(io.MousePos.y, 80.0f);
+  EXPECT_FLOAT_EQ(io.MouseWheel, 0.0f);
+  ImGui::EndFrame();
+  EXPECT_TRUE(Application::HasPendingInputEvents());
+
+  // Frame 2 consumes the held MouseWheel event and empties InputEventsQueue.
+  ImGui::NewFrame();
+  EXPECT_FLOAT_EQ(io.MouseWheel, 25.0f);
+  ImGui::EndFrame();
+  EXPECT_FALSE(Application::HasPendingInputEvents());
+}
+
 TEST_F(ApplicationTest, NavigationPreferenceSettersSafeWhenUninitialized) {
   Application& app = Application::Instance();
   app.Shutdown();

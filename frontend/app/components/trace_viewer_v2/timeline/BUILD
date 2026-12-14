@@ -270,6 +270,28 @@ cc_test(
 )
 
 wasm_cc_library(
+    name = "saved_expanded_states",
+    srcs = ["saved_expanded_states.cc"],
+    hdrs = ["saved_expanded_states.h"],
+    deps = [
+        ":timeline",
+    ],
+)
+
+cc_test(
+    name = "saved_expanded_states_test",
+    srcs = ["saved_expanded_states_test.cc"],
+    deps = [
+        ":constants",
+        ":saved_expanded_states",
+        ":timeline",
+        "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/strings:string_view",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
+wasm_cc_library(
     name = "staged_packed_track",
     srcs = ["staged_packed_track.cc"],
     hdrs = ["staged_packed_track.h"],

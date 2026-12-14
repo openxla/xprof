@@ -293,10 +293,47 @@ void SortUnsortedTracks(TraceEventLiteContainer* container) {
   sort_tracks(container->counter_events);
 }
 
+// Sets the duration of every counter sample to the time for which its value is
+// held: until the next sample of the same counter, or until the end of the
+// trace for the last sample. Sorts the samples of every counter by timestamp.
+//
+// A counter is drawn as a step function, so a sample matters at a resolution if
+// its value is held for long enough, however close it is to the previous
+// sample, and it matters to every time range that begins before the next
+// sample. With this duration, the visibility checks treat both cases as they
+// do for any other event that has a duration.
+void SetCounterHoldDurations(TraceEventLiteContainer* container) {
+  const TraceEventLiteComparator cmp(*container);
+  const uint64_t trace_end_ps = container->trace.max_timestamp_ps();
+  for (auto& [metadata, events] : container->counter_events) {
+    // Tracks with a resource hold async events, which have their own duration.
+    if (metadata.resource_id != UINT32_MAX) continue;
+    // The comparator orders by duration after timestamp. Samples with the same
+    // timestamp get the same duration below, so sorting without durations
+    // gives the final order.
+    for (TraceEventLite& event : events) {
+      event.duration_ps = 0;
+    }
+    if (!absl::c_is_sorted(events, cmp)) {
+      absl::c_sort(events, cmp);
+    }
+    uint64_t hold_end_ps = trace_end_ps;
+    for (size_t i = events.size(); i-- > 0;) {
+      const uint64_t timestamp_ps = events[i].timestamp_ps;
+      if (i + 1 < events.size() && events[i + 1].timestamp_ps > timestamp_ps) {
+        hold_end_ps = events[i + 1].timestamp_ps;
+      }
+      events[i].duration_ps =
+          hold_end_ps > timestamp_ps ? hold_end_ps - timestamp_ps : 0;
+    }
+  }
+}
+
 }  // namespace
 
 std::vector<std::vector<const TraceEventLite*>> LiteTraceEventsByLevel(
     TraceEventLiteContainer* container) {
+  SetCounterHoldDurations(container);
   SortUnsortedTracks(container);
 
   std::vector<TraceEventLite*> all_events;

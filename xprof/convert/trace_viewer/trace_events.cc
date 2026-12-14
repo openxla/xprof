@@ -156,6 +156,28 @@ void MaybeAddEventUniqueId(const std::vector<TraceEvent*>& all_events) {
   }
 }
 
+void SetCounterHoldDurations(uint64_t trace_end_ps, TraceEventTrack* track) {
+  if (absl::c_any_of(*track, [](const TraceEvent* event) {
+        return event->has_flow_id();
+      })) {
+    return;
+  }
+  uint64_t hold_end_ps = trace_end_ps;
+  for (size_t i = track->size(); i-- > 0;) {
+    TraceEvent* event = (*track)[i];
+    const uint64_t timestamp_ps = event->timestamp_ps();
+    if (i + 1 < track->size() &&
+        (*track)[i + 1]->timestamp_ps() > timestamp_ps) {
+      hold_end_ps = (*track)[i + 1]->timestamp_ps();
+    }
+    if (hold_end_ps > timestamp_ps) {
+      event->set_duration_ps(hold_end_ps - timestamp_ps);
+    } else {
+      event->clear_duration_ps();
+    }
+  }
+}
+
 TraceEvent::EventType GetTraceEventType(const TraceEvent& event) {
   if (event.has_resource_id()) {
     return TraceEvent::EVENT_TYPE_COMPLETE;

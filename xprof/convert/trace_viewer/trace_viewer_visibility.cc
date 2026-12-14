@@ -91,6 +91,12 @@ bool TraceViewerVisibility::VisibleAtResolution(const TraceEvent& event) {
     bool found = (iter != last_counter_timestamp_ps_.end());
     bool visible =
         !found || ((event.timestamp_ps() - iter->second) >= resolution_ps_);
+    // A counter event is also visible if its value is held for long enough,
+    // however close it is to the last visible one. Async events share this
+    // branch but are not counters.
+    if (!visible && !event.has_flow_id()) {
+      visible = (event.duration_ps() >= resolution_ps_);
+    }
     if (visible) {
       if (found) {
         iter->second = event.timestamp_ps();

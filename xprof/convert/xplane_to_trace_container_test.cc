@@ -13,8 +13,12 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
+#include "xprof/convert/xplane_to_trace_container.h"
+
 #include <cstddef>
 #include <cstdint>
+#include <map>
+#include <memory>
 #include <string>
 #include <utility>
 #include <vector>
@@ -23,23 +27,29 @@ limitations under the License.
 #include <gtest/gtest.h>
 #include "absl/container/flat_hash_map.h"
 #include "absl/log/check.h"
+#include "absl/status/status.h"
 #include "absl/strings/match.h"
+#include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
 #include "absl/strings/substitute.h"
 #include "google/protobuf/arena.h"
+#include "xla/tsl/platform/env.h"
+#include "xla/tsl/platform/file_system.h"
 #include "xla/tsl/profiler/utils/math_utils.h"
 #include "xla/tsl/profiler/utils/trace_utils.h"
 #include "xla/tsl/profiler/utils/xplane_schema.h"
 #include "xla/tsl/profiler/utils/xplane_visitor.h"
 #include "xprof/convert/file_utils.h"
 #include "xprof/convert/trace_viewer/lite_trace_events.h"
-#include "xprof/convert/xplane_to_trace_container.h"
+#include "xprof/convert/trace_viewer/trace_events.h"
+#include "xprof/convert/trace_viewer/trace_viewer_visibility.h"
 #include "xprof/utils/tensorflow_utils.h"
 
 namespace tensorflow {
 namespace profiler {
 namespace {
 
+using ::testing::ElementsAre;
 using ::testing::Pair;
 using ::testing::UnorderedElementsAre;
 
@@ -630,6 +640,187 @@ TEST(XPlaneToTraceContainerTest,
     }
   }
   EXPECT_EQ(num_lite_hbm_events, 1);
+}
+
+constexpr uint64_t kPsPerMs = 1000000000;
+
+// Returns a 5.1 s trace with a counter that changes at 1 ms, 100 ms, 101 ms and
+// 5000 ms: its third value follows the second one closely and is then held for
+// most of the trace.
+XSpace MakeHeldCounterXSpace() {
+  XSpace xspace;
+  CHECK_OK(ParseTextFormatFromString(
+      R"pb(
+        planes {
+          name: "/device:GPU:0"
+          lines {
+            name: "_counters_"
+            events {
+              metadata_id: 100
+              offset_ps: 1000000000
+              stats { metadata_id: 200 uint64_value: 3 }
+            }
+            events {
+              metadata_id: 100
+              offset_ps: 100000000000
+              stats { metadata_id: 200 uint64_value: 1 }
+            }
+            events {
+              metadata_id: 100
+              offset_ps: 101000000000
+              stats { metadata_id: 200 uint64_value: 0 }
+            }
+            events {
+              metadata_id: 100
+              offset_ps: 5000000000000
+              stats { metadata_id: 200 uint64_value: 1 }
+            }
+          }
+          lines {
+            id: 14
+            name: "Stream #14"
+            events { metadata_id: 10 offset_ps: 0 duration_ps: 5100000000000 }
+          }
+          event_metadata {
+            key: 10
+            value: { id: 10 name: "Run" }
+          }
+          event_metadata {
+            key: 100
+            value: { id: 100 name: "State" }
+          }
+          stat_metadata {
+            key: 200
+            value: { id: 200 name: "state" }
+          }
+        }
+      )pb",
+      &xspace));
+  return xspace;
+}
+
+TEST(XPlaneToTraceContainerTest, LiteCounterEventsAreHeldUntilNextEvent) {
+  const XSpace xspace = MakeHeldCounterXSpace();
+  TraceEventLiteContainer lite_container;
+  ConvertXSpaceToLiteTraceEventsContainer("localhost", xspace, &lite_container);
+
+  const std::vector<std::vector<const TraceEventLite*>> events_by_level =
+      LiteTraceEventsByLevel(&lite_container);
+
+  // Maps the timestamp of each counter event to its level and its duration, as
+  // a lite event and as a full event.
+  std::map<uint64_t, std::pair<size_t, uint64_t>> counter_levels_and_durations;
+  std::map<uint64_t, uint64_t> full_counter_durations;
+  google::protobuf::Arena arena;
+  absl::flat_hash_map<uint64_t, std::string> local_name_table;
+  for (size_t level = 0; level < events_by_level.size(); ++level) {
+    for (const TraceEventLite* lite_event : events_by_level[level]) {
+      const TraceTrackMetadata& metadata = *lite_event->metadata;
+      if (metadata.resource_id != UINT32_MAX) continue;
+      const uint64_t timestamp_ms = lite_event->timestamp_ps / kPsPerMs;
+      counter_levels_and_durations[timestamp_ms] = {
+          level, lite_event->duration_ps / kPsPerMs};
+      tsl::profiler::XEventVisitor visitor(
+          metadata.plane_visitor.get(), lite_event->line,
+          &lite_event->line->events(lite_event->event_idx));
+      TraceEvent full_event;
+      ConvertLiteTraceEventToFullTraceEvent(visitor, *lite_event,
+                                            lite_container, &local_name_table,
+                                            &full_event, &arena);
+      full_counter_durations[timestamp_ms] =
+          full_event.duration_ps() / kPsPerMs;
+    }
+  }
+  // The event at 101 ms is at the coarsest level because its value is held for
+  // more than 1 s, although it is only 1 ms after the previous event. The last
+  // event is held until the end of the trace.
+  EXPECT_THAT(counter_levels_and_durations,
+              ElementsAre(Pair(1, Pair(0, 99)), Pair(100, Pair(2, 1)),
+                          Pair(101, Pair(0, 4899)), Pair(5000, Pair(0, 100))));
+  EXPECT_THAT(
+      full_counter_durations,
+      ElementsAre(Pair(1, 99), Pair(100, 1), Pair(101, 4899), Pair(5000, 100)));
+}
+
+// Loads the events in [start_ms, end_ms] at `resolution` and returns the
+// timestamps of the loaded counter events in milliseconds.
+std::vector<uint64_t> LoadCounterTimestampsMs(
+    const TraceEventsLevelDbFilePaths& file_paths, uint64_t start_ms,
+    uint64_t end_ms, double resolution) {
+  TraceEventsContainer loaded;
+  auto visibility = std::make_unique<TraceVisibilityFilter>(
+      TraceViewerVisibility::Window::FromEndPoints(start_ms * kPsPerMs,
+                                                   end_ms * kPsPerMs),
+      resolution);
+  CHECK_OK(loaded.LoadFromLevelDbTable(file_paths, /*filter=*/nullptr,
+                                       std::move(visibility)));
+  std::vector<uint64_t> timestamps_ms;
+  loaded.ForAllEvents([&timestamps_ms](const TraceEvent& event) {
+    if (!event.has_resource_id()) {
+      timestamps_ms.push_back(event.timestamp_ps() / kPsPerMs);
+    }
+  });
+  return timestamps_ms;
+}
+
+TEST(XPlaneToTraceContainerTest,
+     StoredLiteCounterEventsAreLoadedWhereTheirValueIsHeld) {
+  const XSpace xspace = MakeHeldCounterXSpace();
+  TraceEventLiteContainer lite_container;
+  ConvertXSpaceToLiteTraceEventsContainer("localhost", xspace, &lite_container);
+
+  const std::string base =
+      absl::StrCat(::testing::TempDir(), "/held_lite_counter");
+  const TraceEventsLevelDbFilePaths file_paths = {
+      .trace_events_file_path = absl::StrCat(base, "_events.ldb"),
+      .trace_events_metadata_file_path = absl::StrCat(base, "_metadata.ldb"),
+      .trace_events_prefix_trie_file_path = absl::StrCat(base, "_trie.ldb"),
+  };
+  std::unique_ptr<tsl::WritableFile> events_file;
+  std::unique_ptr<tsl::WritableFile> metadata_file;
+  std::unique_ptr<tsl::WritableFile> trie_file;
+  tsl::Env* env = tsl::Env::Default();
+  CHECK_OK(
+      env->NewWritableFile(file_paths.trace_events_file_path, &events_file));
+  CHECK_OK(env->NewWritableFile(file_paths.trace_events_metadata_file_path,
+                                &metadata_file));
+  CHECK_OK(env->NewWritableFile(file_paths.trace_events_prefix_trie_file_path,
+                                &trie_file));
+  CHECK_OK(StoreLiteEventsAsLevelDbTables(
+      &lite_container,
+      [&lite_container](
+          const tsl::profiler::XEventVisitor& event_visitor,
+          const TraceEventLite& lite_event,
+          absl::flat_hash_map<uint64_t, std::string>* local_name_table,
+          TraceEvent* full_event, google::protobuf::Arena* arena) {
+        ConvertLiteTraceEventToFullTraceEvent(event_visitor, lite_event,
+                                              lite_container, local_name_table,
+                                              full_event, arena);
+        return absl::OkStatus();
+      },
+      events_file, metadata_file, trie_file));
+
+  // At 510 ms per sample, the event at 100 ms is too close to the first one,
+  // and so is the event at 101 ms. But the latter sets the value for most of
+  // the trace, so it is kept.
+  EXPECT_THAT(LoadCounterTimestampsMs(file_paths, /*start_ms=*/0,
+                                      /*end_ms=*/5100, /*resolution=*/10),
+              ElementsAre(1, 101, 5000));
+  EXPECT_THAT(LoadCounterTimestampsMs(file_paths, /*start_ms=*/0,
+                                      /*end_ms=*/5100, /*resolution=*/1000),
+              ElementsAre(1, 100, 101, 5000));
+  // A window without counter events gets the event that set the value held in
+  // the window.
+  EXPECT_THAT(LoadCounterTimestampsMs(file_paths, /*start_ms=*/10,
+                                      /*end_ms=*/50, /*resolution=*/0),
+              ElementsAre(1));
+  EXPECT_THAT(LoadCounterTimestampsMs(file_paths, /*start_ms=*/2000,
+                                      /*end_ms=*/2001, /*resolution=*/1000),
+              ElementsAre(101));
+  // A window with a counter event also gets the value held when it begins.
+  EXPECT_THAT(LoadCounterTimestampsMs(file_paths, /*start_ms=*/4999,
+                                      /*end_ms=*/5001, /*resolution=*/1000),
+              ElementsAre(101, 5000));
 }
 
 TEST(XPlaneToTraceContainerTest,

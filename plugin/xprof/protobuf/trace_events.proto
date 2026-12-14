@@ -165,6 +165,8 @@ message TraceEvent {
 
   // The duration of the event in picoseconds, if applicable.
   // Events without duration are called instant events.
+  // For a counter event, this is the time for which its value is held, i.e. the
+  // time until the next event of the same counter, if known.
   optional uint64 duration_ps = 7;
 
   // Storage for additional details, e.g. the raw data that led to this

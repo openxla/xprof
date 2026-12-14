@@ -8173,6 +8173,91 @@ TEST_F(RealTimelineImGuiFixture,
   ImGui::EndFrame();
 }
 
+// Returns the leftmost and rightmost x of the vertices that `window` draws in
+// `color`, or nullopt if there are none.
+std::optional<std::pair<Pixel, Pixel>> HorizontalExtentOfColor(
+    const ImGuiWindow& window, ImU32 color) {
+  std::optional<std::pair<Pixel, Pixel>> extent;
+  for (const ImDrawVert& vtx : window.DrawList->VtxBuffer) {
+    if (vtx.col != color) continue;
+    if (!extent.has_value()) {
+      extent = {vtx.pos.x, vtx.pos.x};
+      continue;
+    }
+    extent->first = std::min(extent->first, vtx.pos.x);
+    extent->second = std::max(extent->second, vtx.pos.x);
+  }
+  return extent;
+}
+
+// A counter track that must be drawn from its first sample, at 10.0, until the
+// end of the loaded data.
+struct HeldCounterTestCase {
+  std::string test_name;
+  CounterData counter_data;
+};
+
+class DrawHeldCounterTrackTest
+    : public RealTimelineImGuiFixture,
+      public ::testing::WithParamInterface<HeldCounterTestCase> {};
+
+TEST_P(DrawHeldCounterTrackTest, HoldsLastValueUntilEndOfLoadedData) {
+  FlameChartTimelineData data;
+  data.groups.push_back({.type = Group::Type::kCounter,
+                         .name = "Counter Group",
+                         .start_level = 0,
+                         .nesting_level = 0,
+                         .expanded = true});
+  data.counter_data_by_group_index[0] = GetParam().counter_data;
+  timeline_.SetTimelineData(std::move(data));
+  timeline_.set_fetched_data_time_range({0.0, 80.0});
+  timeline_.SetVisibleRange({0.0, 100.0});
+
+  ImGui::NewFrame();
+  timeline_.Draw();
+
+  const ImGuiWindow* counter_window =
+      FindWindowContaining("TimelineChild_Counter Group_0");
+  ASSERT_NE(counter_window, nullptr);
+  const std::optional<std::pair<Pixel, Pixel>> extent =
+      HorizontalExtentOfColor(*counter_window, kCounterTrackColor);
+  ASSERT_TRUE(extent.has_value());
+  const double px_per_time_unit = timeline_.px_per_time_unit();
+  EXPECT_NEAR(
+      extent->first,
+      timeline_.TimeToScreenX(10.0, counter_window->Pos.x, px_per_time_unit),
+      0.5f);
+  EXPECT_NEAR(
+      extent->second,
+      timeline_.TimeToScreenX(80.0, counter_window->Pos.x, px_per_time_unit),
+      0.5f);
+
+  ImGui::EndFrame();
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    HeldCounters, DrawHeldCounterTrackTest,
+    ::testing::Values(
+        HeldCounterTestCase{.test_name = "SeveralSamples",
+                            .counter_data = {.timestamps = {10.0, 20.0},
+                                             .values = {0.0, 10.0},
+                                             .min_value = 0.0,
+                                             .max_value = 10.0}},
+        // E.g. the loaded data is within a value that is held for a long time.
+        HeldCounterTestCase{.test_name = "SingleSample",
+                            .counter_data = {.timestamps = {10.0},
+                                             .values = {10.0},
+                                             .min_value = 0.0,
+                                             .max_value = 10.0}},
+        HeldCounterTestCase{.test_name = "SingleSampleOfConstantCounter",
+                            .counter_data = {.timestamps = {10.0},
+                                             .values = {5.0},
+                                             .min_value = 5.0,
+                                             .max_value = 5.0}}),
+    [](const ::testing::TestParamInfo<HeldCounterTestCase>& info) {
+      return info.param.test_name;
+    });
+
 TEST_F(RealTimelineImGuiFixture,
        HoverWithTooltipDisabledPopulatesScheduleAndTrackDetails) {
   FlameChartTimelineData data;

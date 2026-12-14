@@ -236,6 +236,27 @@ std::optional<bool> FindExpandedState(
     const ExpandedStateMap& expanded_states, const ExpandedStateKey& key,
     const std::optional<GroupKey>& alternate_sync_key = std::nullopt);
 
+// Caps the viewport height budget used for default process expansion so very
+// tall screens do not auto-expand dozens of processes and inflate active-track
+// fetches.
+inline constexpr Pixel kMaxDefaultExpandViewportHeight = 1200.0f;
+
+// Expands additional processes beyond the first on initial load while each
+// process's expanded height fits within `viewport_height` (capped at
+// `kMaxDefaultExpandViewportHeight`), stopping before the first process whose
+// expanded height would exceed the budget.
+//
+// Processes already present in `expanded_states` keep their state and still
+// contribute their actual height toward the budget. A process that is already
+// expanded (such as the first process by default) stays expanded even if it
+// exceeds `viewport_height`. A non-positive or NaN `viewport_height` leaves
+// `groups` unchanged. Runs in a single pass that stops at the first process
+// that does not fit, so it only visits the leading processes that fill the
+// viewport.
+void ExpandDefaultProcessesToFillViewport(
+    absl::Span<Group> groups, const ExpandedStateMap& expanded_states,
+    Pixel viewport_height);
+
 // Tracks cross-slice high-water marks of maximum observed level counts for
 // named leaf non-process flame tracks, isolating named async tracks from
 // sync/TEC tracks, disambiguating sync tracks by `(pid, tid)`, and bridging

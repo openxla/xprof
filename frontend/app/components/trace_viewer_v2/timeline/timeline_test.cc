@@ -30332,6 +30332,275 @@ TEST_F(RealTimelineImGuiFixture,
     EXPECT_NEAR(coarse.occupied_us_bins[65], 18.75f, 1e-2f);
   }
 }
+
+void AppendProcessWithThreads(std::vector<Group>& groups,
+                              absl::string_view name, bool expanded,
+                              int thread_count, int levels_per_thread = 1,
+                              bool thread_expanded = true) {
+  const int proc_idx = static_cast<int>(groups.size());
+  groups.push_back({.type = Group::Type::kFlame,
+                    .name = std::string(name),
+                    .nesting_level = kProcessNestingLevel,
+                    .expanded = expanded,
+                    .parent_index = -1,
+                    .has_children = thread_count > 0});
+  for (int t = 0; t < thread_count; ++t) {
+    groups.push_back({.type = Group::Type::kFlame,
+                      .name = absl::StrCat("Thread ", t),
+                      .nesting_level = kThreadNestingLevel,
+                      .expanded = thread_expanded,
+                      .parent_index = proc_idx,
+                      .level_count = levels_per_thread});
+  }
+}
+
+TEST(ExpandDefaultProcessesToFillViewportTest,
+     ExpandsProcessesWhileTheyFitAndStopsBeforeOverflow) {
+  // Each expanded process height: 36 + 3 * (4 + 19) = 105 px.
+  // Two expanded processes: 105 + 7 + 105 = 217 px <= 250 px.
+  // Adding the third would be 217 + 7 + 105 = 329 px > 250 px.
+  std::vector<Group> groups;
+  AppendProcessWithThreads(groups, "P0", /*expanded=*/true, 3);
+  AppendProcessWithThreads(groups, "P1", /*expanded=*/false, 3);
+  AppendProcessWithThreads(groups, "P2", /*expanded=*/false, 3);
+
+  ExpandDefaultProcessesToFillViewport(absl::MakeSpan(groups), {}, 250.0f);
+
+  EXPECT_TRUE(groups[0].expanded);
+  EXPECT_TRUE(groups[4].expanded);
+  EXPECT_FALSE(groups[8].expanded);
+}
+
+TEST(ExpandDefaultProcessesToFillViewportTest,
+     KeepsFirstProcessExpandedEvenWhenExceedingViewport) {
+  std::vector<Group> groups;
+  AppendProcessWithThreads(groups, "P0", /*expanded=*/true, 10);
+  AppendProcessWithThreads(groups, "P1", /*expanded=*/false, 1);
+
+  ExpandDefaultProcessesToFillViewport(absl::MakeSpan(groups), {}, 100.0f);
+
+  EXPECT_TRUE(groups[0].expanded);
+  EXPECT_FALSE(groups[11].expanded);
+}
+
+TEST(ExpandDefaultProcessesToFillViewportTest,
+     RespectsExplicitSavedStatesAndAccountsForTheirHeight) {
+  // P0 (36 px collapsed) + gap (7) + P1 (105 px) + gap (7) + P2 (36 px)
+  // + gap (7) + P3 (105 px) = 303 px <= 310 px.
+  std::vector<Group> groups;
+  AppendProcessWithThreads(groups, "P0", /*expanded=*/false, 3);
+  AppendProcessWithThreads(groups, "P1", /*expanded=*/false, 3);
+  AppendProcessWithThreads(groups, "P2", /*expanded=*/false, 3);
+  AppendProcessWithThreads(groups, "P3", /*expanded=*/false, 3);
+  const ExpandedStateMap saved = {
+      {{{kProcessNestingLevel, "P0", ""}, /*is_async=*/false}, false},
+      {{{kProcessNestingLevel, "P2", ""}, /*is_async=*/false}, false},
+  };
+
+  ExpandDefaultProcessesToFillViewport(absl::MakeSpan(groups), saved, 310.0f);
+
+  EXPECT_FALSE(groups[0].expanded);
+  EXPECT_TRUE(groups[4].expanded);
+  EXPECT_FALSE(groups[8].expanded);
+  EXPECT_TRUE(groups[12].expanded);
+}
+
+TEST(ExpandDefaultProcessesToFillViewportTest,
+     CountsCollapsedMultiLevelThreadAsOneRowAndCounterHeight) {
+  // P0: 36 + (4 + 18) [collapsed 10-level thread] + (4 + 40) [counter] = 102.
+  // P1: 36 + (4 + 19) = 59. Total: 102 + 7 + 59 = 168 <= 180.
+  std::vector<Group> groups;
+  AppendProcessWithThreads(groups, "P0", /*expanded=*/true, 1,
+                           /*levels_per_thread=*/10,
+                           /*thread_expanded=*/false);
+  groups.push_back({.type = Group::Type::kCounter,
+                    .name = "HBM",
+                    .nesting_level = kCounterNestingLevel,
+                    .expanded = true,
+                    .parent_index = 0,
+                    .level_count = 1});
+  AppendProcessWithThreads(groups, "P1", /*expanded=*/false, 1);
+
+  ExpandDefaultProcessesToFillViewport(absl::MakeSpan(groups), {}, 180.0f);
+
+  EXPECT_TRUE(groups[0].expanded);
+  EXPECT_TRUE(groups[3].expanded);
+}
+
+TEST(ExpandDefaultProcessesToFillViewportTest,
+     CapsBudgetAtMaxDefaultExpandViewportHeight) {
+  // Each process: 36 + 10 * (4 + 19) = 266 px; 4 fit in 1200 px (1085 px),
+  // 5th would be 1358 px > 1200 px even on a 5000 px viewport.
+  std::vector<Group> groups;
+  for (int i = 0; i < 6; ++i) {
+    AppendProcessWithThreads(groups, absl::StrCat("P", i), i == 0, 10);
+  }
+
+  ExpandDefaultProcessesToFillViewport(absl::MakeSpan(groups), {}, 5000.0f);
+
+  int expanded_count = 0;
+  for (const Group& g : groups) {
+    if (g.nesting_level == kProcessNestingLevel && g.expanded) {
+      ++expanded_count;
+    }
+  }
+  EXPECT_EQ(expanded_count, 4);
+}
+
+TEST(ExpandDefaultProcessesToFillViewportTest,
+     ZeroViewportHeightLeavesDefaultsUnchanged) {
+  std::vector<Group> groups;
+  AppendProcessWithThreads(groups, "P0", /*expanded=*/true, 1);
+  AppendProcessWithThreads(groups, "P1", /*expanded=*/false, 1);
+
+  ExpandDefaultProcessesToFillViewport(absl::MakeSpan(groups), {}, 0.0f);
+
+  EXPECT_TRUE(groups[0].expanded);
+  EXPECT_FALSE(groups[2].expanded);
+}
+
+TEST(ExpandDefaultProcessesToFillViewportTest,
+     NanViewportHeightLeavesDefaultsUnchanged) {
+  std::vector<Group> groups;
+  AppendProcessWithThreads(groups, "P0", /*expanded=*/true, 1);
+  AppendProcessWithThreads(groups, "P1", /*expanded=*/false, 1);
+
+  ExpandDefaultProcessesToFillViewport(absl::MakeSpan(groups), {},
+                                       std::numeric_limits<Pixel>::quiet_NaN());
+
+  EXPECT_TRUE(groups[0].expanded);
+  EXPECT_FALSE(groups[2].expanded);
+}
+
+TEST(ExpandDefaultProcessesToFillViewportTest,
+     CountsCollapsedContainerAsOneRowAndSkipsItsSubTracks) {
+  // P0: 36 + (4 + 19) [thread] + (4 + 18) [collapsed container, whose two
+  // 10-level sub-tracks are hidden] + (4 + 19) [expanded container row]
+  // + (4 + 2 * 19) [its 2-level sub-track] = 146 px.
+  // P1: 36 + (4 + 19) = 59 px. Total: 146 + 7 + 59 = 212 px.
+  const auto make_groups = [] {
+    std::vector<Group> groups;
+    AppendProcessWithThreads(groups, "P0", /*expanded=*/true, 1);
+    groups.push_back({.type = Group::Type::kFlame,
+                      .name = "Collapsed container",
+                      .nesting_level = kThreadNestingLevel,
+                      .expanded = false,
+                      .parent_index = 0,
+                      .has_children = true});
+    for (int t = 0; t < 2; ++t) {
+      groups.push_back({.type = Group::Type::kFlame,
+                        .name = absl::StrCat("Hidden sub-track ", t),
+                        .nesting_level = kSubTrackNestingLevel,
+                        .expanded = true,
+                        .parent_index = 2,
+                        .level_count = 10});
+    }
+    groups.push_back({.type = Group::Type::kFlame,
+                      .name = "Expanded container",
+                      .nesting_level = kThreadNestingLevel,
+                      .expanded = true,
+                      .parent_index = 0,
+                      .has_children = true});
+    groups.push_back({.type = Group::Type::kFlame,
+                      .name = "Visible sub-track",
+                      .nesting_level = kSubTrackNestingLevel,
+                      .expanded = true,
+                      .parent_index = 5,
+                      .level_count = 2});
+    AppendProcessWithThreads(groups, "P1", /*expanded=*/false, 1);
+    return groups;
+  };
+
+  std::vector<Group> fitting = make_groups();
+  ExpandDefaultProcessesToFillViewport(absl::MakeSpan(fitting), {}, 212.0f);
+  EXPECT_TRUE(fitting[7].expanded);
+
+  std::vector<Group> overflowing = make_groups();
+  ExpandDefaultProcessesToFillViewport(absl::MakeSpan(overflowing), {}, 211.0f);
+  EXPECT_FALSE(overflowing[7].expanded);
+}
+
+TEST(ExpandDefaultProcessesToFillViewportTest,
+     BudgetMatchesTheHeightThatTheTimelineLaysOut) {
+  // P1 has every kind of child row: an expanded and a collapsed multi-level
+  // thread, a counter, and a collapsed and an expanded group of sub-tracks.
+  FlameChartTimelineData data;
+  const auto add_group = [&data](Group::Type type, absl::string_view name,
+                                 int nesting_level, int start_level,
+                                 int level_count, bool has_children,
+                                 bool expanded, int parent_index) {
+    data.groups.push_back({.type = type,
+                           .name = std::string(name),
+                           .start_level = start_level,
+                           .nesting_level = nesting_level,
+                           .expanded = expanded,
+                           .parent_index = parent_index,
+                           .level_count = level_count,
+                           .has_children = has_children});
+  };
+  constexpr Group::Type kFlame = Group::Type::kFlame;
+  add_group(kFlame, "P0", kProcessNestingLevel, 0, 0, true, true, -1);
+  add_group(kFlame, "Thread", kThreadNestingLevel, 0, 1, false, true, 0);
+  add_group(kFlame, "P1", kProcessNestingLevel, 1, 0, true, true, -1);
+  add_group(kFlame, "Expanded", kThreadNestingLevel, 1, 3, false, true, 2);
+  add_group(kFlame, "Collapsed", kThreadNestingLevel, 4, 4, false, false, 2);
+  add_group(Group::Type::kCounter, "Counter", kCounterNestingLevel, 8, 1, false,
+            true, 2);
+  add_group(kFlame, "Collapsed group", kThreadNestingLevel, 9, 0, true, false,
+            2);
+  add_group(kFlame, "Hidden 0", kSubTrackNestingLevel, 9, 2, false, true, 6);
+  add_group(kFlame, "Hidden 1", kSubTrackNestingLevel, 11, 2, false, true, 6);
+  add_group(kFlame, "Expanded group", kThreadNestingLevel, 13, 0, true, true,
+            2);
+  add_group(kFlame, "Visible", kSubTrackNestingLevel, 13, 2, false, true, 9);
+  add_group(kFlame, "P2", kProcessNestingLevel, 15, 0, true, false, -1);
+  add_group(kFlame, "Thread", kThreadNestingLevel, 15, 1, false, true, 11);
+  data.level_offsets.assign(17, 0);
+  ColorPalette palette = ColorPalette::Default();
+  TestTimeline timeline(palette);
+  timeline.SetTimelineData(data);
+  const std::vector<Group>& laid_out = timeline.timeline_data().groups;
+  // The height of P0 and P1 as laid out, without the gap before P2.
+  const Pixel height = timeline.GetGroupTop(&laid_out[11]) - kProcessTrackGap -
+                       timeline.GetGroupTop(&laid_out[0]);
+  ASSERT_GT(height, 0.0f);
+
+  std::vector<Group> fitting = data.groups;
+  fitting[2].expanded = false;
+  ExpandDefaultProcessesToFillViewport(absl::MakeSpan(fitting), {}, height);
+  EXPECT_TRUE(fitting[2].expanded);
+
+  std::vector<Group> overflowing = data.groups;
+  overflowing[2].expanded = false;
+  ExpandDefaultProcessesToFillViewport(absl::MakeSpan(overflowing), {},
+                                       height - 1.0f);
+  EXPECT_FALSE(overflowing[2].expanded);
+}
+
+TEST(ExpandDefaultProcessesToFillViewportTest,
+     CountsProcessExpandedBySavedStateAtItsExpandedHeight) {
+  // P0 (59 px) + gap (7) + P1 expanded by its saved state (105 px) + gap (7)
+  // + P2 (59 px) = 237 px.
+  const ExpandedStateMap saved = {
+      {{{kProcessNestingLevel, "P1", ""}, /*is_async=*/false}, true},
+  };
+  const auto make_groups = [] {
+    std::vector<Group> groups;
+    AppendProcessWithThreads(groups, "P0", /*expanded=*/true, 1);
+    AppendProcessWithThreads(groups, "P1", /*expanded=*/true, 3);
+    AppendProcessWithThreads(groups, "P2", /*expanded=*/false, 1);
+    return groups;
+  };
+
+  std::vector<Group> fitting = make_groups();
+  ExpandDefaultProcessesToFillViewport(absl::MakeSpan(fitting), saved, 237.0f);
+  EXPECT_TRUE(fitting[6].expanded);
+
+  std::vector<Group> overflowing = make_groups();
+  ExpandDefaultProcessesToFillViewport(absl::MakeSpan(overflowing), saved,
+                                       236.0f);
+  EXPECT_FALSE(overflowing[6].expanded);
+}
 }  // namespace
 }  // namespace testing
 }  // namespace traceviewer

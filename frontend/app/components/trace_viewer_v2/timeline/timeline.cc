@@ -1517,6 +1517,96 @@ std::optional<bool> FindExpandedState(
   return std::nullopt;
 }
 
+namespace {
+
+// Returns the height that `Timeline::UpdateLevelPositions()` lays out for the
+// process at `process_index` when it is expanded: its header row and the rows
+// of its child groups, which end before `next_process`.
+Pixel ComputeExpandedProcessHeight(absl::Span<const Group> groups,
+                                   size_t process_index, size_t next_process) {
+  Pixel height = kProcessTrackHeight;
+  int hidden_nesting_level = std::numeric_limits<int>::max();
+  for (size_t i = process_index + 1; i < next_process; ++i) {
+    const Group& child = groups[i];
+    if (child.nesting_level <= hidden_nesting_level) {
+      hidden_nesting_level = std::numeric_limits<int>::max();
+    }
+    if (hidden_nesting_level != std::numeric_limits<int>::max()) {
+      continue;
+    }
+    // A group with child tracks has no levels of its own.
+    const int own_levels = child.has_children ? 0 : child.level_count;
+    const bool is_collapsed =
+        internal::IsGroupExpandable(child, child.start_level + own_levels) &&
+        !child.expanded;
+    height +=
+        kThreadTrackGap + ComputeGroupHeight(child, own_levels, is_collapsed);
+    if (is_collapsed) {
+      hidden_nesting_level = child.nesting_level;
+    }
+  }
+  return height;
+}
+
+}  // namespace
+
+void ExpandDefaultProcessesToFillViewport(
+    absl::Span<Group> groups, const ExpandedStateMap& expanded_states,
+    Pixel viewport_height) {
+  if (std::isnan(viewport_height) || viewport_height <= 0.0f ||
+      groups.empty()) {
+    return;
+  }
+  const Pixel budget =
+      std::min(viewport_height, kMaxDefaultExpandViewportHeight);
+  Pixel used_height = 0.0f;
+  bool has_visible_group = false;
+
+  for (size_t i = 0; i < groups.size();) {
+    if (groups[i].nesting_level != kProcessNestingLevel) {
+      ++i;
+      continue;
+    }
+    size_t next_process = i + 1;
+    while (next_process < groups.size() &&
+           groups[next_process].nesting_level > kProcessNestingLevel) {
+      ++next_process;
+    }
+
+    const Pixel gap = has_visible_group ? kProcessTrackGap : 0.0f;
+    has_visible_group = true;
+    const bool has_explicit_state =
+        FindExpandedState(
+            expanded_states,
+            {{kProcessNestingLevel, groups[i].name, ""}, /*is_async=*/false})
+            .has_value();
+
+    if (has_explicit_state) {
+      used_height += gap + (groups[i].expanded ? ComputeExpandedProcessHeight(
+                                                     groups, i, next_process)
+                                               : kProcessTrackHeight);
+    } else if (groups[i].expanded) {
+      // Already expanded by default (e.g., the first process): keep it expanded
+      // even if it exceeds the viewport, then stop if the budget is reached.
+      used_height +=
+          gap + ComputeExpandedProcessHeight(groups, i, next_process);
+    } else {
+      const Pixel expanded_height =
+          gap + ComputeExpandedProcessHeight(groups, i, next_process);
+      if (used_height + expanded_height > budget) {
+        break;
+      }
+      groups[i].expanded = true;
+      used_height += expanded_height;
+    }
+
+    if (used_height >= budget) {
+      break;
+    }
+    i = next_process;
+  }
+}
+
 bool IsTecTrack(absl::string_view name) {
   name = absl::StripAsciiWhitespace(name);
   if (absl::EqualsIgnoreCase(name, kTecTracksGroupName)) {

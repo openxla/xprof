@@ -1871,6 +1871,20 @@ class Timeline {
   void set_header_hidden_expanded_for_test(bool expanded) {
     header_hidden_expanded_ = expanded;
   }
+  uint32_t gpu_flame_instance_color_for_test(size_t index) const {
+    return gpu_flame_instances_.at(index).color;
+  }
+  bool has_gpu_flame_instance_buffer_for_test() const {
+    return HasGpuFlameInstanceBuffer();
+  }
+  void AddGpuFlameBatchForTest(ImDrawList* absl_nullable draw_list,
+                               const GpuFlameBatch& batch) {
+    AddGpuFlameBatch(draw_list, batch);
+  }
+  const std::vector<ProcessUtilizationPyramid>&
+  process_utilization_pyramids_for_test() const {
+    return process_utilization_pyramids_;
+  }
   size_t FindFirstVisibleEventIndexForTest(int global_level,
                                            LevelEventsView events,
                                            Microseconds min_end_time,
@@ -2246,6 +2260,10 @@ class Timeline {
   // stale, marking its cached GPU flame instances dirty for upload on restore.
   void RecolorSavedFullOverviewIfNeeded();
 
+  // Recolors cached overview MIP pyramids after palette updates.
+  // Precondition: `saved_full_overview_.has_value()`.
+  void RecolorSavedFullOverviewPyramids();
+
   // Borrows overview MIP pyramids (and accent colors for unloaded tracks) from
   // `saved_full_overview_` when track filtering skips non-active flame groups.
   void BorrowOverviewMipPyramids();
@@ -2522,7 +2540,8 @@ class Timeline {
       bool update_result_levels);
   void UploadGpuFlameInstances();
   bool HasGpuFlameInstanceBuffer() const;
-  void AddGpuFlameBatch(ImDrawList* draw_list, const GpuFlameBatch& batch);
+  void AddGpuFlameBatch(ImDrawList* absl_nullable draw_list,
+                        const GpuFlameBatch& batch);
   ImU32 GetEventColor(int event_index) const;
   ImU32 GetEventColor(const Group* group, int event_index) const;
 

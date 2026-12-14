@@ -117,6 +117,8 @@ wasm_cc_library(
     srcs = [
         "timeline.cc",
         "timeline_hlo_dependencies.cc",
+        "timeline_internal.h",
+        "timeline_mip_renderer.cc",
         "timeline_player_sync.cc",
         "timeline_schedule_sync.cc",
     ],
@@ -164,6 +166,28 @@ wasm_cc_library(
     }),
 )
 
+cc_library(
+    name = "timeline_test_fixture",
+    testonly = True,
+    hdrs = ["timeline_test_fixture.h"],
+    deps = [
+        ":constants",
+        ":timeline",
+        "@com_google_absl//absl/algorithm:container",
+        "@com_google_absl//absl/base:nullability",
+        "@com_google_absl//absl/container:btree",
+        "@com_google_absl//absl/container:flat_hash_set",
+        "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/types:span",
+        "@com_google_googletest//:gtest",
+        "@imgui",
+        "@org_xprof//frontend/app/components/trace_viewer_v2:animation",
+        "@org_xprof//frontend/app/components/trace_viewer_v2:event_data",
+        "@org_xprof//frontend/app/components/trace_viewer_v2/color:colors",
+        "@org_xprof//frontend/app/components/trace_viewer_v2/trace_helper:trace_event",
+    ],
+)
+
 cc_test(
     name = "timeline_test",
     srcs = ["timeline_test.cc"],
@@ -173,10 +197,9 @@ cc_test(
         ":packed_timeline_storage",
         ":time_range",
         ":timeline",
+        ":timeline_test_fixture",
         "@com_github_nlohmann_json//:json",
-        "@com_google_absl//absl/base:nullability",
         "@com_google_absl//absl/container:flat_hash_map",
-        "@com_google_absl//absl/container:flat_hash_set",
         "@com_google_absl//absl/strings",
         "@com_google_absl//absl/types:span",
         "@com_google_googletest//:gtest_main",

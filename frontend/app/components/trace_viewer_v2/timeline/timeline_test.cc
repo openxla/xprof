@@ -21,9 +21,7 @@
 
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
-#include "absl/base/nullability.h"
 #include "absl/container/flat_hash_map.h"
-#include "absl/container/flat_hash_set.h"
 #include "absl/strings/match.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
@@ -44,6 +42,7 @@
 #include "frontend/app/components/trace_viewer_v2/timeline/draw_helpers.h"
 #include "frontend/app/components/trace_viewer_v2/timeline/packed_timeline_storage.h"
 #include "frontend/app/components/trace_viewer_v2/timeline/time_range.h"
+#include "frontend/app/components/trace_viewer_v2/timeline/timeline_test_fixture.h"
 #include "frontend/app/components/trace_viewer_v2/trace_helper/trace_event.h"
 
 namespace traceviewer {
@@ -59,6 +58,7 @@ using ::testing::ElementsAre;
 using ::testing::ElementsAreArray;
 using ::testing::EndsWith;
 using ::testing::Eq;
+using ::testing::Field;
 using ::testing::FloatEq;
 using ::testing::Ge;
 using ::testing::Gt;
@@ -148,115 +148,6 @@ ImU32 WithOpacityForTest(ImU32 color, float opacity) {
       static_cast<ImU32>(std::clamp(alpha * opacity, 0.0f, 255.0f) + 0.5f);
   return (color & ~IM_COL32_A_MASK) | (new_alpha << IM_COL32_A_SHIFT);
 }
-
-// Mock class for Timeline to mock virtual methods.
-class MockTimeline : public Timeline {
- public:
-  MockTimeline() : Timeline(color_palette_) { SetupDefaultMockBehavior(); }
-  explicit MockTimeline(ColorPalette& palette) : Timeline(palette) {
-    SetupDefaultMockBehavior();
-  }
-
-  MOCK_METHOD(ImVec2, GetTextSize, (absl::string_view text), (const, override));
-  MOCK_METHOD(void, Pan, (Pixel pixel_amount, bool warn_at_boundary),
-              (override));
-  MOCK_METHOD(void, Zoom, (float zoom_factor, double pivot), (override));
-  MOCK_METHOD(void, Scroll, (Pixel pixel_amount), (override));
-  MOCK_METHOD(void, DrawGroup,
-              (int group_index, double px_per_time_unit_val, Pixel scroll_y,
-               Pixel window_height),
-              (override));
-  MOCK_METHOD(void, DrawEventsForLevel,
-              (int group_index, absl::Span<const int> event_indices,
-               double px_per_time_unit, int level_in_group, const ImVec2& pos,
-               const ImVec2& max, Pixel event_height, Pixel padding_bottom),
-              (override));
-
-  // Helpers to call base class protected methods from tests/lambdas.
-  void DrawGroupBase(int group_index, double px_per_time_unit_val,
-                     Pixel scroll_y, Pixel window_height) {
-    Timeline::DrawGroup(group_index, px_per_time_unit_val, scroll_y,
-                        window_height);
-  }
-  void DrawEventsForLevelBase(int group_index,
-                              absl::Span<const int> event_indices,
-                              double px_per_time_unit, int level_in_group,
-                              const ImVec2& pos, const ImVec2& max,
-                              Pixel event_height, Pixel padding_bottom) {
-    Timeline::DrawEventsForLevel(group_index, event_indices, px_per_time_unit,
-                                 level_in_group, pos, max, event_height,
-                                 padding_bottom);
-  }
-
-  int CallFindFirstVisibleAncestorIndex(int start_idx) const {
-    return FindFirstVisibleAncestorIndex(start_idx);
-  }
-  const std::vector<bool>& CallGroupVisible() const { return group_visible(); }
-
-  void CallDrawEvent(int group_index, int event_index, const EventRect& rect,
-                     ImDrawList* absl_nonnull draw_list) {
-    DrawEvent(group_index, event_index, rect, draw_list);
-  }
-
-  bool CallDrawPinButton(int group_index, Pixel height, bool is_pinned,
-                         Pixel hit_offset_x = 0.0f,
-                         std::optional<Pixel> hit_width = std::nullopt) {
-    return DrawPinButton(group_index, height, is_pinned, hit_offset_x,
-                         hit_width);
-  }
-
-  bool CallDrawHideButton(int group_index, Pixel height, bool is_track_hidden,
-                          Pixel hit_offset_x = 0.0f,
-                          std::optional<Pixel> hit_width = std::nullopt) {
-    return DrawHideButton(group_index, height, is_track_hidden, hit_offset_x,
-                          hit_width);
-  }
-
-  bool CallDrawTrackManagementButtons(int group_index, const Group& group,
-                                      const ImVec2& tracks_start_pos,
-                                      Pixel centereable_height) {
-    return DrawTrackManagementButtons(group_index, group, tracks_start_pos,
-                                      centereable_height);
-  }
-
-  const absl::flat_hash_set<std::string>& GetPinnedTrackNames() const {
-    return pinned_track_names_;
-  }
-
-  const absl::flat_hash_set<std::string>& GetHiddenTrackNames() const {
-    return hidden_track_names_;
-  }
-
-  void SetPinnedTrackNames(const absl::flat_hash_set<std::string>& names) {
-    pinned_track_names_ = names;
-  }
-
-  void SetHiddenTrackNames(const absl::flat_hash_set<std::string>& names) {
-    hidden_track_names_ = names;
-  }
-
- private:
-  void SetupDefaultMockBehavior() {
-    ON_CALL(*this, DrawGroup)
-        .WillByDefault([this](int group_index, double px_per_time_unit_val,
-                              Pixel scroll_y, Pixel window_height) {
-          this->DrawGroupBase(group_index, px_per_time_unit_val, scroll_y,
-                              window_height);
-        });
-    ON_CALL(*this, DrawEventsForLevel)
-        .WillByDefault([this](int group_index,
-                              absl::Span<const int> event_indices,
-                              double px_per_time_unit, int level_in_group,
-                              const ImVec2& pos, const ImVec2& max,
-                              Pixel event_height, Pixel padding_bottom) {
-          this->DrawEventsForLevelBase(group_index, event_indices,
-                                       px_per_time_unit, level_in_group, pos,
-                                       max, event_height, padding_bottom);
-        });
-  }
-
-  ColorPalette color_palette_ = ColorPalette::Default();
-};
 
 // =============================================================================
 // Fixture: TimelineTest
@@ -2316,237 +2207,6 @@ TEST(TimelineTest, MaybeRequestDataFetchesWhenPanningOutsideUrlRange) {
   EXPECT_NEAR(fetches[0].start(), 5000000.0, 1e-6);
   EXPECT_NEAR(fetches[0].end(), 5000102.0, 1e-6);
 }
-
-// Test fixture for tests that require an ImGui context.
-template <typename TimelineT>
-class TimelineImGuiTestFixture : public Test {
- protected:
-  TimelineImGuiTestFixture() : timeline_(color_palette_) {}
-
-  void SetUp() override {
-    ImGui::CreateContext();
-
-    ImGuiIO& io = ImGui::GetIO();
-    // Set dummy display size and delta time, required for ImGui to function.
-    io.DisplaySize = ImVec2(1920, 1080);
-    io.DeltaTime = 0.1f;
-    // The font atlas must be built before ImGui::NewFrame() is called.
-    io.Fonts->Build();
-    FlameChartTimelineData data;
-    data.groups.push_back({.name = "group",
-                           .start_level = 0,
-                           .nesting_level = kThreadNestingLevel,
-                           .expanded = true});
-    timeline_.SetTimelineData(std::move(data));
-  }
-
-  void TearDown() override { ImGui::DestroyContext(); }
-
-  void SimulateFrame() {
-    ImGui::NewFrame();
-    // Draw() calls HandleKeyboard() internally, which may update animation
-    // targets (e.g., via Pan/Zoom).
-    timeline_.Draw();
-    // Update all animations by delta time. This must be called *after* Draw()
-    // to ensure animations progress towards targets set in HandleKeyboard().
-    Animation::UpdateAll(ImGui::GetIO().DeltaTime);
-    ImGui::EndFrame();
-  }
-
-  void SimulateFrame(Pixel scroll_y, Pixel window_height) {
-    ImGui::NewFrame();
-    ImGui::SetScrollY(scroll_y);
-    ImGui::SetWindowSize(ImVec2(1000.0f, window_height));
-    timeline_.Draw();
-    Animation::UpdateAll(ImGui::GetIO().DeltaTime);
-    ImGui::EndFrame();
-  }
-
-  void SimulateKeyHeldForDuration(ImGuiKey key, float duration) {
-    ImGuiIO& io = ImGui::GetIO();
-    io.DeltaTime = duration;
-    io.AddKeyEvent(key, true);
-    // Set DownDuration to 0.0f. ImGui::NewFrame() in SimulateFrame() increments
-    // DownDuration by io.DeltaTime before Draw()/HandleKeyboard() is called.
-    // Setting it to 0 ensures HandleKeyboard sees io.DeltaTime as DownDuration.
-    ImGui::GetKeyData(key)->DownDuration = 0.0f;
-  }
-
-  // Returns the X coordinate where the timeline track area starts (i.e., the
-  // right edge of the label column).
-  float GetTimelineStartX() { return timeline_.GetLabelWidth(); }
-
-  // Returns the draw list of the "SelectionOverlay" child window, in which
-  // time range curtains are drawn, or nullptr if the window does not exist.
-  ImDrawList* GetSelectionOverlayDrawList() {
-    ImGuiWindow* timeline_window = ImGui::FindWindowByName("Timeline viewer");
-    if (timeline_window == nullptr) return nullptr;
-    for (ImGuiWindow* child : timeline_window->DC.ChildWindows) {
-      if (absl::StrContains(child->Name, "SelectionOverlay")) {
-        return child->DrawList;
-      }
-    }
-    return nullptr;
-  }
-
-  // Whether `draw_list` contains a vertex in the selection color (ignoring
-  // alpha), i.e. whether a time range curtain was drawn into it.
-  bool HasSelectionColoredVertex(const ImDrawList& draw_list) const {
-    const ImU32 selection_rgb =
-        color_palette_.GetColor(ColorPalette::Key::kSelection)
-            .value_or(kSelectedTimeRangeColor) &
-        0x00FFFFFF;
-    for (const ImDrawVert& vtx : draw_list.VtxBuffer) {
-      if ((vtx.col & 0x00FFFFFF) == selection_rgb) return true;
-    }
-    return false;
-  }
-
-  void SimulateLabelColumnResizeDragStart() {
-    // Produce one frame to init window
-    SimulateFrame();
-
-    ImGuiWindow* window = ImGui::FindWindowByName("Timeline viewer");
-    float win_x = window ? window->Pos.x : 0.0f;
-    float win_y = window ? window->DC.CursorStartPos.y : 0.0f;
-
-    // The resize handle is positioned at `label_width_ - 4.0f` with width 8.0f.
-    // The timeline area starts at `label_width_`.
-    // By clicking at `label_width_ - 2.0f`, we hit the resize handle but avoid
-    // `GetTimelineArea()` which would trigger `HandleMouseDown`, ensuring only
-    // resize happens.
-    float resize_handle_x = win_x + GetTimelineStartX() - 2.0f;
-    float resize_handle_y = win_y + 34.0f;
-
-    ImGuiIO& io = ImGui::GetIO();
-    io.AddMousePosEvent(resize_handle_x, resize_handle_y);
-    SimulateFrame();
-    io.AddMouseButtonEvent(0, true);
-    SimulateFrame();
-  }
-
-  struct EventDef {
-    absl::string_view name;
-    double start_time;
-    double total_time;
-    int level;
-    ProcessId pid = 1;
-    ThreadId tid = 1;
-    EventId event_id = 100;
-  };
-
-  FlameChartTimelineData CreateTimelineData(absl::Span<const EventDef> events,
-                                            absl::Span<const Group> groups) {
-    FlameChartTimelineData data;
-    if (!groups.empty()) {
-      data.groups.assign(groups.begin(), groups.end());
-    } else {
-      std::map<int, std::pair<ProcessId, ThreadId>> level_to_pid_tid;
-      for (const auto& ev : events) {
-        if (ev.level >= 0) {
-          level_to_pid_tid.try_emplace(ev.level,
-                                       std::make_pair(ev.pid, ev.tid));
-        }
-      }
-      if (level_to_pid_tid.empty()) {
-        data.groups.push_back({.type = Group::Type::kFlame,
-                               .name = "Group 1",
-                               .start_level = 0,
-                               .pid = (!events.empty() ? events[0].pid : 0),
-                               .tid = (!events.empty() ? events[0].tid : 0)});
-      } else {
-        int g_idx = 1;
-        for (const auto& [lvl, pid_tid] : level_to_pid_tid) {
-          data.groups.push_back({.type = Group::Type::kFlame,
-                                 .name = absl::StrCat("Group ", g_idx++),
-                                 .start_level = lvl,
-                                 .pid = pid_tid.first,
-                                 .tid = pid_tid.second});
-        }
-      }
-    }
-    int max_level = -1;
-    for (const auto& ev : events) {
-      data.entry_names.push_back(std::string(ev.name));
-      data.entry_start_times.push_back(ev.start_time);
-      data.entry_total_times.push_back(ev.total_time);
-      data.entry_levels.push_back(ev.level);
-      data.entry_event_ids.push_back(ev.event_id);
-      if (ev.level > max_level) {
-        max_level = ev.level;
-      }
-      if (!data.groups.empty()) {
-        auto it = std::upper_bound(
-            data.groups.begin(), data.groups.end(), ev.level,
-            [](int lvl, const Group& g) { return lvl < g.start_level; });
-        if (it != data.groups.begin()) {
-          auto& grp = *std::prev(it);
-          if (grp.pid == 0) grp.pid = ev.pid;
-          if (grp.tid == 0) grp.tid = ev.tid;
-        } else if (ev.level < 0) {
-          if (data.groups[0].pid == 0) data.groups[0].pid = ev.pid;
-          if (data.groups[0].tid == 0) data.groups[0].tid = ev.tid;
-        }
-      }
-    }
-    if (max_level >= 0) {
-      std::vector<std::vector<int>> events_by_lvl(max_level + 1);
-      for (size_t i = 0; i < events.size(); ++i) {
-        if (events[i].level >= 0) {
-          events_by_lvl[events[i].level].push_back(i);
-        }
-      }
-      data.level_offsets.clear();
-      data.level_event_indices.clear();
-      data.level_offsets.push_back(0);
-      for (const auto& lvl_events : events_by_lvl) {
-        data.level_event_indices.insert(data.level_event_indices.end(),
-                                        lvl_events.begin(), lvl_events.end());
-        data.level_offsets.push_back(data.level_event_indices.size());
-      }
-    }
-    return data;
-  }
-
-  FlameChartTimelineData CreateTimelineData(absl::Span<const EventDef> events) {
-    return CreateTimelineData(events, {});
-  }
-
-  ParsedTraceEvents CreateSearchResults(absl::Span<const EventDef> events) {
-    ParsedTraceEvents search_results;
-    for (const auto& ev : events) {
-      TraceEvent trace_ev;
-      trace_ev.ph = Phase::kComplete;
-      trace_ev.event_id = ev.event_id;
-      trace_ev.pid = ev.pid;
-      trace_ev.tid = ev.tid;
-      trace_ev.name = std::string(ev.name);
-      trace_ev.ts = ev.start_time;
-      trace_ev.dur = ev.total_time;
-      search_results.flame_events.push_back(trace_ev);
-    }
-    return search_results;
-  }
-
-  void SetupDeferredFetchExperiment(bool& request_triggered) {
-    timeline_.set_data_time_range({0.0, 10000000.0});
-    timeline_.set_fetched_data_time_range({0.0, 2000000.0});
-    timeline_.set_is_incremental_loading(false);
-    timeline_.set_event_callback(
-        [&](absl::string_view type, const EventData& detail) {
-          if (type == kFetchData) {
-            request_triggered = true;
-          }
-        });
-    timeline_.SetVisibleRange({0.0, 1000000.0});
-    request_triggered = false;
-  }
-
-  ColorPalette color_palette_ = ColorPalette::Default();
-  TimelineT timeline_;
-};
-
-using MockTimelineImGuiFixture = TimelineImGuiTestFixture<MockTimeline>;
 
 TEST_F(MockTimelineImGuiFixture,
        GetEventSelected_ResolvesPidFromGroupInterval) {
@@ -5181,23 +4841,6 @@ INSTANTIATE_TEST_SUITE_P(VariousInteractions, MaybeRequestDataDeferredTest,
                                            InteractionType::kScroll,
                                            InteractionType::kZoomIn,
                                            InteractionType::kZoomOut));
-
-class TestTimeline : public Timeline {
- public:
-  using Timeline::flattened_groups_;
-  using Timeline::GetGroupBottom;
-  using Timeline::GetGroupTop;
-  using Timeline::hidden_track_names_;
-  using Timeline::pinned_track_names_;
-
-  using Timeline::group_visible;
-  using Timeline::Pan;
-  using Timeline::Scroll;
-  using Timeline::Timeline;
-  using Timeline::Zoom;
-};
-
-using RealTimelineImGuiFixture = TimelineImGuiTestFixture<TestTimeline>;
 
 TEST_F(RealTimelineImGuiFixture,
        DrawDefersFetchWhileZoomAnimationInFlightAndFiresOnceSettled) {
@@ -16508,34 +16151,6 @@ TEST_F(MockTimelineImGuiFixture,
 
   ImGui::End();
   ImGui::EndFrame();
-}
-
-// Helpers for concise timeline test data construction and verification.
-Group MakeProcessGroup(absl::string_view name, int start_level = 0,
-                       int level_count = 1, bool expanded = true,
-                       ProcessId pid = 0) {
-  return {.type = Group::Type::kFlame,
-          .name = std::string(name),
-          .start_level = start_level,
-          .nesting_level = kProcessNestingLevel,
-          .expanded = expanded,
-          .level_count = level_count,
-          .pid = pid};
-}
-
-Group MakeThreadGroup(absl::string_view name, int parent_index,
-                      int start_level = 0, int level_count = 1,
-                      bool expanded = true, ProcessId pid = 0,
-                      ThreadId tid = 0) {
-  return {.type = Group::Type::kFlame,
-          .name = std::string(name),
-          .start_level = start_level,
-          .nesting_level = kThreadNestingLevel,
-          .expanded = expanded,
-          .parent_index = parent_index,
-          .level_count = level_count,
-          .pid = pid,
-          .tid = tid};
 }
 
 Group MakeSubTrackGroup(absl::string_view name, int parent_index,
@@ -29698,6 +29313,735 @@ TEST(TimelineTest,
   // PrepareForFilteredRefetch() clears the latch for direct callers.
   timeline.PrepareForFilteredRefetch();
   EXPECT_FALSE(timeline.ShouldIgnoreStaleFilteredRefetch());
+}
+
+// Appends one level of `count` uniform interned events to `data` and records
+// its closing offset in `data.level_offsets`.
+void AppendUniformInternedLevel(FlameChartTimelineData& data, size_t count,
+                                double step_us = 10.0, double dur_us = 5.0,
+                                absl::string_view op_name = "op") {
+  if (data.interned_string_pool.empty()) {
+    data.interned_string_pool = {"", std::string(op_name)};
+  }
+  if (data.level_offsets.empty()) {
+    data.level_offsets.push_back(0);
+  }
+  const size_t base = data.entry_start_times.size();
+  data.entry_start_times.resize(base + count);
+  data.entry_total_times.resize(base + count, dur_us);
+  data.entry_name_indices.resize(base + count, 1u);
+  for (size_t i = 0; i < count; ++i) {
+    data.entry_start_times[base + i] = static_cast<double>(i) * step_us;
+  }
+  data.level_offsets.push_back(data.entry_start_times.size());
+}
+
+// Builds a single-thread timeline containing one level of `count` uniform
+// interned events.
+FlameChartTimelineData MakeSingleThreadInternedData(size_t count,
+                                                    double step_us = 10.0,
+                                                    double dur_us = 5.0) {
+  FlameChartTimelineData data;
+  data.groups = {MakeThreadGroup("T0", /*parent_index=*/-1, /*start_level=*/0,
+                                 /*level_count=*/1, /*expanded=*/true,
+                                 /*pid=*/1, /*tid=*/10)};
+  AppendUniformInternedLevel(data, count, step_us, dur_us);
+  return data;
+}
+
+// Builds a two-track timeline whose second track optionally contains 120
+// uniform interned events.
+FlameChartTimelineData MakeTwoTrackOverviewData(bool include_track1_events) {
+  FlameChartTimelineData data;
+  data.groups = {MakeThreadGroup("T0", /*parent_index=*/-1, /*start_level=*/0,
+                                 /*level_count=*/1, /*expanded=*/true,
+                                 /*pid=*/1, /*tid=*/10),
+                 MakeThreadGroup("T1", /*parent_index=*/-1, /*start_level=*/1,
+                                 /*level_count=*/1, /*expanded=*/true,
+                                 /*pid=*/1, /*tid=*/11)};
+  data.level_offsets = {0, 0};
+  if (include_track1_events) {
+    AppendUniformInternedLevel(data, /*count=*/120);
+  } else {
+    data.level_offsets.push_back(0);
+  }
+  return data;
+}
+
+// Configures incremental overview compaction budgets and compaction state on
+// `timeline`.
+void ConfigureOverviewCompaction(
+    Timeline& timeline, size_t max_entries, bool is_compacted = true,
+    std::optional<size_t> max_bytes = std::nullopt) {
+  timeline.set_incremental_fetch_enabled(true);
+  timeline.set_max_uncompacted_overview_entries_for_test(max_entries);
+  if (max_bytes.has_value()) {
+    timeline.set_max_uncompacted_overview_bytes_for_test(*max_bytes);
+  }
+  timeline.set_is_compacted(is_compacted);
+}
+
+// Returns the coarsest MIP tile list for `level` on `timeline`.
+const std::vector<Timeline::LevelMipTile>& CoarsestMipTiles(
+    const Timeline& timeline, size_t level) {
+  return timeline.level_mip_pyramids_for_test()[level]
+      .levels[Timeline::LevelMipPyramid::kNumMipLevels - 1]
+      .tiles;
+}
+
+TEST_F(RealTimelineImGuiFixture,
+       SharedEventColorLookupMatchesAcrossTimelineAndMipRenderer) {
+  FlameChartTimelineData data;
+  data.groups = {MakeProcessGroup("Proc 0", /*start_level=*/0,
+                                  /*level_count=*/1, /*expanded=*/true,
+                                  /*pid=*/1),
+                 MakeThreadGroup("T0", /*parent_index=*/0, /*start_level=*/0,
+                                 /*level_count=*/1, /*expanded=*/true,
+                                 /*pid=*/1, /*tid=*/10)};
+  data.groups[0].has_children = true;
+  data.groups[0].child_indices = {1};
+  AppendUniformInternedLevel(data, /*count=*/80, /*step_us=*/10.0,
+                             /*dur_us=*/5.0, /*op_name=*/"alpha_op");
+  timeline_.SetTimelineData(std::move(data));
+
+  const ImU32 empty_color = GetColorForId("", color_palette_.GetTraceColors());
+  EXPECT_EQ(timeline_.get_event_color_for_test(-1), empty_color);
+  EXPECT_EQ(timeline_.get_event_color_for_test(999), empty_color);
+  const ImU32 initial_color = timeline_.get_event_color_for_test(0);
+  ASSERT_EQ(timeline_.level_mip_pyramids_for_test().size(), 1u);
+  ASSERT_TRUE(timeline_.level_mip_pyramids_for_test()[0].has_pyramid);
+  const std::vector<Timeline::LevelMipTile>& initial_tiles =
+      CoarsestMipTiles(timeline_, /*level=*/0);
+  ASSERT_FALSE(initial_tiles.empty());
+  EXPECT_EQ(initial_tiles.front().blended_color, initial_color);
+
+  // Changing the palette and rendering a frame updates both
+  // Timeline::GetEventColor and MIP tiles through the shared EventColorLookup.
+  constexpr ImU32 kUpdatedColor = IM_COL32(21, 99, 177, 255);
+  ASSERT_TRUE(color_palette_.SetTraceColors({kUpdatedColor}).ok());
+  // Before SimulateFrame triggers palette refresh, a stale cache version falls
+  // back to direct hashing with the new palette.
+  EXPECT_EQ(timeline_.get_event_color_for_test(0), kUpdatedColor);
+  SimulateFrame();
+  EXPECT_EQ(timeline_.get_event_color_for_test(0), kUpdatedColor);
+  const std::vector<Timeline::LevelMipTile>& updated_tiles =
+      CoarsestMipTiles(timeline_, /*level=*/0);
+  ASSERT_FALSE(updated_tiles.empty());
+  EXPECT_EQ(updated_tiles.front().blended_color, kUpdatedColor);
+}
+
+TEST_F(RealTimelineImGuiFixture,
+       CompactTimelineDataToMipOverviewAccessibleViaTestTimeline) {
+  constexpr size_t kEventCount = 120;
+  ConfigureOverviewCompaction(timeline_, /*max_entries=*/80,
+                              /*is_compacted=*/false);
+  timeline_.SetTimelineData(MakeSingleThreadInternedData(kEventCount));
+  ASSERT_FALSE(timeline_.is_level_raw_events_compacted_for_test(0));
+  ASSERT_EQ(timeline_.GetEntryCount(), kEventCount);
+
+  timeline_.set_is_compacted(true);
+  timeline_.CompactTimelineDataToMipOverview();
+  EXPECT_TRUE(timeline_.is_level_raw_events_compacted_for_test(0));
+  EXPECT_LT(timeline_.GetEntryCount(), kEventCount);
+}
+
+TEST_F(MockTimelineImGuiFixture,
+       CompactTimelineDataToMipOverviewAccessibleViaMockTimeline) {
+  constexpr size_t kEventCount = 120;
+  ConfigureOverviewCompaction(timeline_, /*max_entries=*/80,
+                              /*is_compacted=*/false);
+  timeline_.SetTimelineData(MakeSingleThreadInternedData(kEventCount));
+  ASSERT_FALSE(timeline_.is_level_raw_events_compacted_for_test(0));
+  ASSERT_EQ(timeline_.GetEntryCount(), kEventCount);
+
+  timeline_.set_is_compacted(true);
+  timeline_.CompactTimelineDataToMipOverview();
+  EXPECT_TRUE(timeline_.is_level_raw_events_compacted_for_test(0));
+  EXPECT_LT(timeline_.GetEntryCount(), kEventCount);
+}
+
+TEST(TimelineTest,
+     PopulateLevelRawPrefixMaxEndsSkipsInvalidIndicesOnNonMonotonicLevel) {
+  ColorPalette palette = ColorPalette::Default();
+  Timeline timeline(palette);
+  FlameChartTimelineData data;
+  data.entry_names = {"enclosing", "inner"};
+  data.entry_start_times = {0.0, 10.0};
+  data.entry_total_times = {100.0, 10.0};
+  data.entry_levels = {0, 0};
+  data.groups = {MakeThreadGroup("T0", /*parent_index=*/-1, /*start_level=*/0,
+                                 /*level_count=*/1, /*expanded=*/true,
+                                 /*pid=*/1, /*tid=*/10)};
+  data.level_event_indices = {0, -1, 1, 999};
+  data.level_offsets = {0, 4};
+  timeline.SetTimelineData(std::move(data));
+
+  ASSERT_EQ(timeline.level_mip_pyramids_for_test().size(), 1u);
+  EXPECT_THAT(timeline.level_mip_pyramids_for_test()[0].raw_prefix_max_ends,
+              ElementsAre(100.0, 100.0, 100.0, 100.0));
+}
+
+TEST_F(RealTimelineImGuiFixture,
+       RecolorMipPyramidsFallsBackToBlue80WhenTraceColorsEmpty) {
+  ConfigureOverviewCompaction(timeline_, /*max_entries=*/80);
+  timeline_.SetTimelineData(
+      MakeTwoTrackOverviewData(/*include_track1_events=*/true));
+  ASSERT_TRUE(timeline_.is_level_raw_events_compacted_for_test(1));
+  timeline_.MarkCurrentDataAsFullOverview();
+
+  // Borrow T1's compacted pyramid into an empty filtered timeline (0 raw
+  // events), clear saved_full_overview_, then switch to an empty trace-color
+  // preset so RecolorMipPyramidsForData uses kBlue80.
+  timeline_.PrepareForFilteredRefetch();
+  timeline_.SetLoadedActiveTracks({{1, 10}});
+  timeline_.SetTimelineData(
+      MakeTwoTrackOverviewData(/*include_track1_events=*/false));
+  ASSERT_TRUE(timeline_.is_level_raw_events_compacted_for_test(1));
+  timeline_.ClearSavedFullOverview();
+
+  color_palette_ = ColorPalette::Preset{};
+  SimulateFrame();
+
+  const std::vector<Timeline::LevelMipTile>& tiles =
+      CoarsestMipTiles(timeline_, /*level=*/1);
+  ASSERT_FALSE(tiles.empty());
+  EXPECT_THAT(
+      tiles,
+      Each(AllOf(Field(&Timeline::LevelMipTile::dominant_event_index, Eq(-1)),
+                 Field(&Timeline::LevelMipTile::blended_color, Eq(kBlue80)))));
+}
+
+TEST_F(RealTimelineImGuiFixture,
+       CompactionProtectionSkipsUngroupedUnmappedCounterAndParentLevels) {
+  // 1. Ungrouped data (empty level_to_group_index) with precomputed retained
+  // bytes cannot protect level 0 and compacts it.
+  {
+    FlameChartTimelineData ungrouped;
+    AppendUniformInternedLevel(ungrouped, /*count=*/120);
+    ConfigureOverviewCompaction(timeline_, /*max_entries=*/80,
+                                /*is_compacted=*/false,
+                                /*max_bytes=*/1 << 20);
+    timeline_.SetTimelineData(std::move(ungrouped));
+    timeline_.set_is_compacted(true);
+    timeline_.CompactTimelineDataToMipOverview(
+        /*precomputed_retained_bytes=*/100);
+    EXPECT_TRUE(timeline_.is_level_raw_events_compacted_for_test(0));
+    EXPECT_LT(timeline_.GetEntryCount(), 120u);
+  }
+
+  // 2. Unmapped level (group_idx < 0), kCounter group, and parent group with
+  // has_children=true are all ineligible for raw protection; only the expanded
+  // leaf flame level 3 consumes the 150-entry allowance.
+  {
+    FlameChartTimelineData data;
+    Group counter_grp{.type = Group::Type::kCounter,
+                      .name = "Counter",
+                      .start_level = 1,
+                      .nesting_level = kThreadNestingLevel,
+                      .expanded = true,
+                      .level_count = 1,
+                      .pid = 1,
+                      .tid = 10};
+    Group parent_grp = MakeProcessGroup("Proc", /*start_level=*/2,
+                                        /*level_count=*/1, /*expanded=*/true,
+                                        /*pid=*/1);
+    parent_grp.has_children = true;
+    parent_grp.child_indices = {2};
+    Group leaf_grp = MakeThreadGroup("Leaf", /*parent_index=*/1,
+                                     /*start_level=*/3, /*level_count=*/1,
+                                     /*expanded=*/true, /*pid=*/1, /*tid=*/11);
+    data.groups = {counter_grp, parent_grp, leaf_grp};
+    // Levels 0..3: unmapped, kCounter, parent with children, and leaf flame.
+    for (int lvl = 0; lvl < 4; ++lvl) {
+      AppendUniformInternedLevel(data, /*count=*/100);
+    }
+    ConfigureOverviewCompaction(timeline_, /*max_entries=*/300,
+                                /*is_compacted=*/false,
+                                /*max_bytes=*/1 << 20);
+    timeline_.SetTimelineData(std::move(data));
+    timeline_.set_is_compacted(true);
+    timeline_.CompactTimelineDataToMipOverview(
+        /*precomputed_retained_bytes=*/100);
+    EXPECT_TRUE(timeline_.is_level_raw_events_compacted_for_test(0));
+    EXPECT_TRUE(timeline_.is_level_raw_events_compacted_for_test(1));
+    EXPECT_TRUE(timeline_.is_level_raw_events_compacted_for_test(2));
+    EXPECT_FALSE(timeline_.is_level_raw_events_compacted_for_test(3));
+    EXPECT_EQ(timeline_.timeline_data().LevelEventCount(3), 100u);
+  }
+
+  // 3. Zero levels with entries exceeding entry_budget exercises
+  // `protected_raw_allowance > 0 && total_lvls == 0`.
+  {
+    FlameChartTimelineData zero_levels;
+    zero_levels.interned_string_pool = {"", "op"};
+    for (int i = 0; i < 100; ++i) {
+      zero_levels.entry_start_times.push_back(static_cast<double>(i));
+      zero_levels.entry_total_times.push_back(1.0);
+      zero_levels.entry_name_indices.push_back(1u);
+    }
+    ConfigureOverviewCompaction(timeline_, /*max_entries=*/50,
+                                /*is_compacted=*/false,
+                                /*max_bytes=*/1 << 20);
+    timeline_.SetTimelineData(std::move(zero_levels));
+    timeline_.set_is_compacted(true);
+    timeline_.CompactTimelineDataToMipOverview(
+        /*precomputed_retained_bytes=*/100);
+    EXPECT_EQ(timeline_.GetEntryCount(), 0u);
+  }
+}
+
+TEST_F(RealTimelineImGuiFixture,
+       UploadGpuFlameInstancesHandlesRawLimitEmptyBufferAndZeroBlendedColor) {
+  // 1. >400,000 raw events on a single level omits raw GPU instances while
+  // still uploading MIP tile instances.
+  {
+    constexpr size_t kOverLimitEvents = 400001;
+    timeline_.SetTimelineData(MakeSingleThreadInternedData(
+        kOverLimitEvents, /*step_us=*/2.0, /*dur_us=*/1.0));
+    ASSERT_EQ(timeline_.level_mip_pyramids_for_test().size(), 1u);
+    EXPECT_EQ(
+        timeline_.level_mip_pyramids_for_test()[0].raw_gpu_instance_offset,
+        std::numeric_limits<uint32_t>::max());
+    EXPECT_GT(timeline_.gpu_flame_instances_count_for_test(), 0u);
+    EXPECT_LT(timeline_.gpu_flame_instances_count_for_test(), kOverLimitEvents);
+    EXPECT_FALSE(timeline_.has_gpu_flame_instance_buffer_for_test());
+    timeline_.set_force_gpu_flame_batch_mode_for_test(true);
+    EXPECT_TRUE(timeline_.has_gpu_flame_instance_buffer_for_test());
+    timeline_.set_force_gpu_flame_batch_mode_for_test(false);
+  }
+
+  // 2. >400,000 events spread across levels with <64 events each produces zero
+  // GPU instances; drawing with forced GPU batch mode falls back cleanly via
+  // `HasGpuFlameInstanceBuffer() == false`.
+  {
+    constexpr size_t kEventsPerLevel = 63;
+    // 400,050 total events across 6,350 levels (> 400,000 raw GPU limit).
+    constexpr int kNumLevels = 6350;
+    constexpr size_t kTotalEvents = kEventsPerLevel * kNumLevels;
+    FlameChartTimelineData wide;
+    wide.groups = {MakeThreadGroup("Wide", /*parent_index=*/-1,
+                                   /*start_level=*/0,
+                                   /*level_count=*/kNumLevels,
+                                   /*expanded=*/true, /*pid=*/1, /*tid=*/10)};
+    wide.entry_start_times.reserve(kTotalEvents);
+    wide.entry_total_times.reserve(kTotalEvents);
+    wide.entry_name_indices.reserve(kTotalEvents);
+    wide.level_offsets.reserve(kNumLevels + 1);
+    for (int lvl = 0; lvl < kNumLevels; ++lvl) {
+      AppendUniformInternedLevel(wide, kEventsPerLevel, /*step_us=*/2.0,
+                                 /*dur_us=*/1.0);
+    }
+    timeline_.set_force_gpu_flame_batch_mode_for_test(true);
+    timeline_.SetTimelineData(std::move(wide));
+    EXPECT_EQ(timeline_.gpu_flame_instances_count_for_test(), 0u);
+    EXPECT_FALSE(timeline_.has_gpu_flame_instance_buffer_for_test());
+    timeline_.SetVisibleRange({0.0, 200.0});
+    SimulateFrame();
+    EXPECT_THAT(timeline_.emitted_gpu_flame_batches_for_test(), IsEmpty());
+    timeline_.set_force_gpu_flame_batch_mode_for_test(false);
+  }
+
+  // 3a. Zero blended_color tile with dominant_event_index >= 0 exercises the
+  // color_lookup fallback arm in UploadGpuFlameInstances.
+  {
+    ConfigureOverviewCompaction(timeline_, /*max_entries=*/80);
+    timeline_.SetTimelineData(MakeSingleThreadInternedData(/*count=*/120));
+    ASSERT_TRUE(timeline_.is_level_raw_events_compacted_for_test(0));
+
+    ASSERT_TRUE(color_palette_.SetTraceColors({0u}).ok());
+    SimulateFrame();
+
+    const std::vector<Timeline::LevelMipTile>& lvl0_tiles =
+        CoarsestMipTiles(timeline_, /*level=*/0);
+    ASSERT_FALSE(lvl0_tiles.empty());
+    EXPECT_GE(lvl0_tiles.front().dominant_event_index, 0);
+    EXPECT_EQ(lvl0_tiles.front().blended_color, 0u);
+    ASSERT_GT(timeline_.gpu_flame_instances_count_for_test(), 0u);
+    EXPECT_EQ(timeline_.gpu_flame_instance_color_for_test(0), 0u);
+    ASSERT_TRUE(
+        color_palette_.SetTraceColors(ColorPalette::Default().GetTraceColors())
+            .ok());
+  }
+
+  // 3b. Borrowed overview pyramid (dominant_event_index == -1) uploads its
+  // non-zero blended_color before recoloring, and falls back to `: 0u` when
+  // blended_color is 0.
+  {
+    ConfigureOverviewCompaction(timeline_, /*max_entries=*/80);
+    timeline_.SetTimelineData(
+        MakeTwoTrackOverviewData(/*include_track1_events=*/true));
+    timeline_.MarkCurrentDataAsFullOverview();
+
+    timeline_.PrepareForFilteredRefetch();
+    timeline_.SetLoadedActiveTracks({{1, 10}});
+    timeline_.SetTimelineData(
+        MakeTwoTrackOverviewData(/*include_track1_events=*/false));
+    ASSERT_TRUE(timeline_.is_level_raw_events_compacted_for_test(1));
+    ASSERT_GT(timeline_.level_mip_pyramids_for_test().size(), 1u);
+    const Timeline::LevelMipLevel& lvl1_coarsest =
+        timeline_.level_mip_pyramids_for_test()[1]
+            .levels[Timeline::LevelMipPyramid::kNumMipLevels - 1];
+    ASSERT_FALSE(lvl1_coarsest.tiles.empty());
+    ASSERT_LT(lvl1_coarsest.gpu_instance_offset,
+              timeline_.gpu_flame_instances_count_for_test());
+    EXPECT_EQ(lvl1_coarsest.tiles.front().dominant_event_index, -1);
+    EXPECT_NE(lvl1_coarsest.tiles.front().blended_color, 0u);
+    EXPECT_EQ(timeline_.gpu_flame_instance_color_for_test(
+                  lvl1_coarsest.gpu_instance_offset),
+              lvl1_coarsest.tiles.front().blended_color);
+
+    ASSERT_TRUE(color_palette_.SetTraceColors({0u}).ok());
+    SimulateFrame();
+
+    ASSERT_GT(timeline_.level_mip_pyramids_for_test().size(), 1u);
+    const Timeline::LevelMipLevel& lvl1_zero_coarsest =
+        timeline_.level_mip_pyramids_for_test()[1]
+            .levels[Timeline::LevelMipPyramid::kNumMipLevels - 1];
+    ASSERT_FALSE(lvl1_zero_coarsest.tiles.empty());
+    ASSERT_LT(lvl1_zero_coarsest.gpu_instance_offset,
+              timeline_.gpu_flame_instances_count_for_test());
+    EXPECT_EQ(lvl1_zero_coarsest.tiles.front().dominant_event_index, -1);
+    EXPECT_EQ(lvl1_zero_coarsest.tiles.front().blended_color, 0u);
+    EXPECT_EQ(timeline_.gpu_flame_instance_color_for_test(
+                  lvl1_zero_coarsest.gpu_instance_offset),
+              0u);
+    ASSERT_TRUE(
+        color_palette_.SetTraceColors(ColorPalette::Default().GetTraceColors())
+            .ok());
+  }
+}
+
+TEST_F(RealTimelineImGuiFixture,
+       AddGpuFlameBatchIgnoresNullDrawListAndZeroInstances) {
+  ImGui::NewFrame();
+  ImDrawList* const draw_list = ImGui::GetForegroundDrawList();
+  ASSERT_NE(draw_list, nullptr);
+
+  // Null draw list is ignored even when `instance_count > 0`.
+  timeline_.AddGpuFlameBatchForTest(
+      /*draw_list=*/nullptr, Timeline::GpuFlameBatch{.instance_count = 3});
+  EXPECT_THAT(timeline_.emitted_gpu_flame_batches_for_test(), IsEmpty());
+
+  // Zero-instance batch is ignored even when `draw_list != nullptr`.
+  timeline_.AddGpuFlameBatchForTest(
+      draw_list, Timeline::GpuFlameBatch{.instance_count = 0});
+  EXPECT_THAT(timeline_.emitted_gpu_flame_batches_for_test(), IsEmpty());
+
+  // Non-null draw list with non-zero instances emits the batch.
+  timeline_.AddGpuFlameBatchForTest(
+      draw_list,
+      Timeline::GpuFlameBatch{.first_instance = 7, .instance_count = 1});
+  ASSERT_EQ(timeline_.emitted_gpu_flame_batches_for_test().size(), 1u);
+  EXPECT_EQ(timeline_.emitted_gpu_flame_batches_for_test()[0].first_instance,
+            7u);
+  EXPECT_EQ(timeline_.emitted_gpu_flame_batches_for_test()[0].instance_count,
+            1u);
+
+  ImGui::EndFrame();
+}
+
+TEST(TimelineTest, ProcessUtilizationPyramidsHandleInvalidAndDegenerateSpans) {
+  ColorPalette palette = ColorPalette::Default();
+  Timeline timeline(palette);
+  FlameChartTimelineData data;
+  data.interned_string_pool = {"", "op"};
+  // Proc 0 (levels 0..2): >=256 events with leading -1 on level 0, leading OOB
+  // index on level 1, valid first index on level 2 (setting proc_min_ts), and a
+  // zero-duration event.
+  // Proc 1 (level 3): >=256 events all with start=10, dur=0 (proc_max <= min).
+  // Proc 2 (level 4): >=256 events with denorm_min span (bin_w == 0.0).
+  data.groups = {
+      MakeProcessGroup("Proc 0", /*start_level=*/0, /*level_count=*/3,
+                       /*expanded=*/true, /*pid=*/1),
+      MakeProcessGroup("Proc 1", /*start_level=*/3, /*level_count=*/1,
+                       /*expanded=*/true, /*pid=*/2),
+      MakeProcessGroup("Proc 2", /*start_level=*/4, /*level_count=*/1,
+                       /*expanded=*/true, /*pid=*/3),
+  };
+  data.level_offsets.push_back(0);
+
+  auto push_event = [&](double start, double dur) {
+    const int idx = static_cast<int>(data.entry_start_times.size());
+    data.entry_start_times.push_back(start);
+    data.entry_total_times.push_back(dur);
+    data.entry_name_indices.push_back(1u);
+    return idx;
+  };
+  auto push_uniform_indexed = [&](int count, double start_offset, double step,
+                                  double dur) {
+    for (int i = 0; i < count; ++i) {
+      data.level_event_indices.push_back(
+          push_event(start_offset + static_cast<double>(i) * step, dur));
+    }
+    data.level_offsets.push_back(data.level_event_indices.size());
+  };
+
+  // Level 0: leading -1, one zero-duration event, then 99 positive events.
+  data.level_event_indices.push_back(-1);
+  data.level_event_indices.push_back(push_event(0.0, 0.0));
+  push_uniform_indexed(/*count=*/99, /*start_offset=*/10.0, /*step=*/10.0,
+                       /*dur=*/5.0);
+
+  // Level 1: leading OOB index (999999), then 100 positive events.
+  data.level_event_indices.push_back(999999);
+  push_uniform_indexed(/*count=*/100, /*start_offset=*/0.0, /*step=*/10.0,
+                       /*dur=*/5.0);
+
+  // Level 2: valid first index + 60 events (>=256 total across Proc 0).
+  push_uniform_indexed(/*count=*/60, /*start_offset=*/0.0, /*step=*/10.0,
+                       /*dur=*/5.0);
+
+  // Level 3 (Proc 1): 260 zero-span events at start=10.0, dur=0.0.
+  push_uniform_indexed(/*count=*/260, /*start_offset=*/10.0, /*step=*/0.0,
+                       /*dur=*/0.0);
+
+  // Level 4 (Proc 2): 260 subnormal-span events whose bin_w underflows to 0.0.
+  push_uniform_indexed(/*count=*/260, /*start_offset=*/0.0, /*step=*/0.0,
+                       /*dur=*/std::numeric_limits<double>::denorm_min());
+
+  timeline.SetTimelineData(std::move(data));
+
+  // Proc 0 (levels 0..3) and Proc 2 (levels 4..5, empty bins due to bin_w==0)
+  // are present; Proc 1 (levels 3..4, proc_max_ts <= proc_min_ts) is skipped.
+  EXPECT_THAT(timeline.process_utilization_pyramid_level_ranges_for_test(),
+              ElementsAre(Pair(0, 3), Pair(4, 5)));
+  const std::vector<Timeline::ProcessUtilizationPyramid>& pyramids =
+      timeline.process_utilization_pyramids_for_test();
+  ASSERT_EQ(pyramids.size(), 2u);
+  for (const Timeline::ProcessUtilizationMip& mip : pyramids[0].levels) {
+    EXPECT_THAT(mip.occupied_us_bins, Not(IsEmpty()));
+  }
+  for (const Timeline::ProcessUtilizationMip& mip : pyramids[1].levels) {
+    EXPECT_THAT(mip.occupied_us_bins, IsEmpty());
+  }
+}
+
+TEST_F(RealTimelineImGuiFixture,
+       MipPyramidAndCompactionMutationBoundaryInvariants) {
+  // 1. Equal end times stay monotonic so `raw_prefix_max_ends` stays empty.
+  {
+    FlameChartTimelineData eq_ends;
+    eq_ends.entry_names = {"a", "b"};
+    eq_ends.entry_start_times = {0.0, 5.0};
+    eq_ends.entry_total_times = {10.0, 5.0};
+    eq_ends.entry_levels = {0, 0};
+    eq_ends.level_offsets = {0, 2};
+    eq_ends.groups = {MakeThreadGroup("T0", /*parent_index=*/-1,
+                                      /*start_level=*/0, /*level_count=*/1,
+                                      /*expanded=*/true, /*pid=*/1,
+                                      /*tid=*/10)};
+    timeline_.SetTimelineData(std::move(eq_ends));
+    ASSERT_EQ(timeline_.level_mip_pyramids_for_test().size(), 1u);
+    EXPECT_THAT(timeline_.level_mip_pyramids_for_test()[0].raw_prefix_max_ends,
+                IsEmpty());
+  }
+
+  // 2. Exact `events.size() == 512` (`kMipBinCounts[1]`) skips tier 1 while
+  // populating tier 2.
+  {
+    timeline_.SetTimelineData(MakeSingleThreadInternedData(/*count=*/512));
+    ASSERT_EQ(timeline_.level_mip_pyramids_for_test().size(), 1u);
+    const Timeline::LevelMipPyramid& pyr =
+        timeline_.level_mip_pyramids_for_test()[0];
+    EXPECT_THAT(pyr.levels[1].tiles, IsEmpty());
+    EXPECT_THAT(pyr.levels[2].tiles, Not(IsEmpty()));
+  }
+
+  // 3. Non-monotonic raw events whose MIP tiles share equal consecutive
+  // `max_end` keep `mip.prefix_max_ends` empty.
+  {
+    FlameChartTimelineData tile_eq;
+    tile_eq.interned_string_pool = {"", "op"};
+    tile_eq.groups = {MakeThreadGroup("T0", /*parent_index=*/-1,
+                                      /*start_level=*/0, /*level_count=*/1,
+                                      /*expanded=*/true, /*pid=*/1,
+                                      /*tid=*/10)};
+    // 64 events across [0, 3200]: bin_width = 100.0 (32 bins).
+    // Bin 0 has [0, 200] and [10, 20] (raw non-monotonic -> raw_prefix_max_ends
+    // populated); Bin 1 has [100, 200] (equal max_end == 200.0); Bins 2..31
+    // increase monotonically past 200.0.
+    tile_eq.entry_start_times = {0.0, 10.0, 100.0};
+    tile_eq.entry_total_times = {200.0, 10.0, 100.0};
+    tile_eq.entry_name_indices = {1u, 1u, 1u};
+    for (int i = 3; i < 64; ++i) {
+      tile_eq.entry_start_times.push_back(static_cast<double>(i) * 50.0);
+      tile_eq.entry_total_times.push_back(20.0);
+      tile_eq.entry_name_indices.push_back(1u);
+    }
+    tile_eq.level_offsets = {0, 64};
+    timeline_.SetTimelineData(std::move(tile_eq));
+    const Timeline::LevelMipPyramid& pyr =
+        timeline_.level_mip_pyramids_for_test()[0];
+    EXPECT_THAT(pyr.raw_prefix_max_ends, Not(IsEmpty()));
+    EXPECT_THAT(pyr.levels[2].tiles, Not(IsEmpty()));
+    EXPECT_THAT(pyr.levels[2].prefix_max_ends, IsEmpty());
+  }
+
+  // 4. Expanded leaf group at `group_idx == 0` is protected during compaction.
+  {
+    FlameChartTimelineData grp0;
+    grp0.groups = {MakeThreadGroup("Leaf0", /*parent_index=*/-1,
+                                   /*start_level=*/0, /*level_count=*/1,
+                                   /*expanded=*/true, /*pid=*/1, /*tid=*/10),
+                   MakeThreadGroup("CollapsedMulti", /*parent_index=*/-1,
+                                   /*start_level=*/1, /*level_count=*/2,
+                                   /*expanded=*/false, /*pid=*/1, /*tid=*/11)};
+    for (size_t count : {100u, 100u, 100u}) {
+      AppendUniformInternedLevel(grp0, count);
+    }
+    ConfigureOverviewCompaction(timeline_, /*max_entries=*/250,
+                                /*is_compacted=*/true,
+                                /*max_bytes=*/1 << 20);
+    timeline_.SetTimelineData(std::move(grp0));
+    EXPECT_FALSE(timeline_.is_level_raw_events_compacted_for_test(0));
+    EXPECT_TRUE(timeline_.is_level_raw_events_compacted_for_test(1));
+  }
+
+  // 5. Legacy `entry_names` compaction remaps `entry_colors` accurately,
+  // seals dense `sparse_self_times`, and preserves remapped index `0` in
+  // `selected_event_indices_`.
+  {
+    const absl::Span<const ImU32> colors = color_palette_.GetTraceColors();
+    const std::string name_a = "legacy_op_a";
+    const ImU32 color_a = GetColorForId(name_a, colors);
+    std::string name_b;
+    for (int i = 0; i < 64; ++i) {
+      std::string cand = absl::StrCat("legacy_op_b_", i);
+      if (GetColorForId(cand, colors) != color_a) {
+        name_b = std::move(cand);
+        break;
+      }
+    }
+    ASSERT_FALSE(name_b.empty());
+    const ImU32 color_b = GetColorForId(name_b, colors);
+
+    FlameChartTimelineData legacy;
+    legacy.groups = {MakeThreadGroup("T0", /*parent_index=*/-1,
+                                     /*start_level=*/0, /*level_count=*/1,
+                                     /*expanded=*/true, /*pid=*/1, /*tid=*/10)};
+    constexpr int kCount = 120;
+    legacy.level_offsets = {0, kCount};
+    for (int i = 0; i < kCount; ++i) {
+      legacy.entry_names.push_back(i == kCount - 1 ? name_b : name_a);
+      legacy.entry_start_times.push_back(static_cast<double>(i) * 10.0);
+      legacy.entry_total_times.push_back(5.0);
+      legacy.sparse_self_times.AppendPs(static_cast<size_t>(i), 2000000ULL);
+    }
+    legacy.sparse_self_times.Seal(kCount);
+    ConfigureOverviewCompaction(timeline_, /*max_entries=*/80,
+                                /*is_compacted=*/false,
+                                /*max_bytes=*/1 << 20);
+    timeline_.SetTimelineData(std::move(legacy));
+    SetSelectedEventIndices(timeline_, {0});
+    timeline_.set_is_compacted(true);
+    timeline_.CompactTimelineDataToMipOverview();
+
+    ASSERT_TRUE(timeline_.is_level_raw_events_compacted_for_test(0));
+    const size_t new_n = timeline_.GetEntryCount();
+    ASSERT_GT(new_n, 1u);
+    ASSERT_LT(new_n, static_cast<size_t>(kCount));
+    // Trailing sentinel keeps `name_b`'s color in compacted `entry_colors_`.
+    EXPECT_EQ(timeline_.get_event_color_for_test(static_cast<int>(new_n) - 1),
+              color_b);
+    // Index 0 in `selected_event_indices_` survives remapping to `mapped == 0`.
+    EXPECT_TRUE(timeline_.selected_event_indices_for_test().contains(0));
+    // Dense `sparse_self_times` was sealed into compact dense storage (4 B/ev
+    // + bitset words) rather than keeping unsealed 8 B/ev sparse pages.
+    const SparseSelfTimes& sst = timeline_.timeline_data().sparse_self_times;
+    EXPECT_EQ(sst.size(), new_n);
+    EXPECT_LT(sst.AllocatedBytes(), sst.size() * 8u);
+  }
+}
+
+TEST_F(RealTimelineImGuiFixture,
+       GpuFlameExactBoundaryAndColorThresholdAndProcessUtilizationOverlap) {
+  // 1. Exact `kMaxRawEventsForGpuUpload` (400,000) still includes raw GPU
+  // instances, and `raw_dur == 1e-06` yields color 0 while `raw_dur == 2e-06`
+  // yields a non-zero color.
+  {
+    constexpr size_t kExactLimit = 400000;
+    FlameChartTimelineData exact_limit = MakeSingleThreadInternedData(
+        kExactLimit, /*step_us=*/2.0, /*dur_us=*/1.0);
+    exact_limit.entry_total_times[0] = 1e-06;
+    exact_limit.entry_total_times[1] = 2e-06;
+    const bool prev_incremental_fetch = timeline_.incremental_fetch_enabled();
+    timeline_.set_incremental_fetch_enabled(false);
+    timeline_.SetTimelineData(std::move(exact_limit));
+    ASSERT_EQ(timeline_.level_mip_pyramids_for_test().size(), 1u);
+    const uint32_t raw_off =
+        timeline_.level_mip_pyramids_for_test()[0].raw_gpu_instance_offset;
+    ASSERT_NE(raw_off, std::numeric_limits<uint32_t>::max());
+    EXPECT_GE(timeline_.gpu_flame_instances_count_for_test(), kExactLimit);
+    EXPECT_EQ(timeline_.gpu_flame_instance_color_for_test(raw_off), 0u);
+    EXPECT_EQ(timeline_.gpu_flame_instance_color_for_test(raw_off + 1),
+              timeline_.get_event_color_for_test(1));
+    EXPECT_NE(timeline_.gpu_flame_instance_color_for_test(raw_off + 1), 0u);
+    timeline_.set_incremental_fetch_enabled(prev_incremental_fetch);
+  }
+
+  // 2. Exact `kMinEventsForProcessUtilizationPyramid` boundary: 255 events
+  // skips pyramid creation, while 256 events builds it.
+  {
+    FlameChartTimelineData boundary;
+    boundary.groups = {
+        MakeProcessGroup("Proc255", /*start_level=*/0, /*level_count=*/1,
+                         /*expanded=*/true, /*pid=*/1),
+        MakeProcessGroup("Proc256", /*start_level=*/1, /*level_count=*/1,
+                         /*expanded=*/true, /*pid=*/2),
+    };
+    for (size_t count : {255u, 256u}) {
+      AppendUniformInternedLevel(boundary, count);
+    }
+    timeline_.SetTimelineData(std::move(boundary));
+    EXPECT_THAT(timeline_.process_utilization_pyramid_level_ranges_for_test(),
+                ElementsAre(Pair(1, 2)));
+  }
+
+  // 3. Collapsed process utilization bins measure exact multi-bin overlap
+  // (`min - max`) across bin boundaries.
+  {
+    FlameChartTimelineData util;
+    util.interned_string_pool = {"", "op"};
+    Group proc = MakeProcessGroup("ProcUtil", /*start_level=*/0,
+                                  /*level_count=*/1, /*expanded=*/false,
+                                  /*pid=*/1);
+    proc.has_children = true;
+    proc.child_indices = {1};
+    Group thread = MakeThreadGroup("T0", /*parent_index=*/0, /*start_level=*/0,
+                                   /*level_count=*/1, /*expanded=*/true,
+                                   /*pid=*/1, /*tid=*/10);
+    util.groups = {proc, thread};
+    // 254 tiny events packed in bin 0 ([0, 254], density ~0.325 at 128 bins),
+    // 1 multi-bin event [50000, 50800] crossing bins 64..65, and 1 tail anchor
+    // at [99999, 100000].
+    for (int i = 0; i < 254; ++i) {
+      util.entry_start_times.push_back(static_cast<double>(i));
+      util.entry_total_times.push_back(1.0);
+      util.entry_name_indices.push_back(1u);
+    }
+    util.entry_start_times.push_back(50000.0);
+    util.entry_total_times.push_back(800.0);
+    util.entry_name_indices.push_back(1u);
+    util.entry_start_times.push_back(99999.0);
+    util.entry_total_times.push_back(1.0);
+    util.entry_name_indices.push_back(1u);
+    util.level_offsets = {0, 256};
+
+    timeline_.set_data_time_range({0.0, 100000.0});
+    timeline_.SetTimelineData(std::move(util));
+
+    ASSERT_EQ(timeline_.process_utilization_pyramids_for_test().size(), 1u);
+    const Timeline::ProcessUtilizationMip& coarse =
+        timeline_.process_utilization_pyramids_for_test()[0]
+            .levels[Timeline::LevelMipPyramid::kNumMipLevels - 1];
+    ASSERT_EQ(coarse.occupied_us_bins.size(), 128u);
+    // At 128 bins over [0, 100000], bin_w = 781.25 us.
+    // Event [50000, 50800] starts at bin 64 (50000.0 = 64 * 781.25), filling
+    // bin 64 with 781.25 us and overlapping bin 65 by exactly 18.75 us.
+    EXPECT_NEAR(coarse.occupied_us_bins[0], 254.0f, 1e-2f);
+    EXPECT_NEAR(coarse.occupied_us_bins[64], 781.25f, 1e-2f);
+    EXPECT_NEAR(coarse.occupied_us_bins[65], 18.75f, 1e-2f);
+  }
 }
 }  // namespace
 }  // namespace testing

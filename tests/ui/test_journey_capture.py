@@ -91,11 +91,78 @@ class JourneyCaptureTest(unittest.TestCase):
         "http://localhost:40397/data/plugin/profile/data"
         "?run=tpu_training&session_path=%2Ftmp%2Frun_123&tag=overview_page"
     )
+    masked = journey_capture._relative_url(raw)
     self.assertEqual(
-        journey_capture._relative_url(raw),
+        masked,
         "/data/plugin/profile/data"
         "?run=tpu_training&session_path=<masked>&tag=overview_page",
     )
+    self.assertEqual(journey_capture._relative_url(masked), masked)
+
+  def test_relative_url_masks_encoded_session_path_and_temp_logdir(self):
+    """Verifies percent-encoded session_path and xprof temp dirs are masked."""
+    raw = (
+        "http://localhost:42367/data/plugin/profile/trace_viewer_index.html"
+        "?is_streaming=true&trace_data_url=%2Fdata%2Fplugin%2Fprofile%2Fdata"
+        "%3Fsession_path%3D%2Ftmp%2Fxprof_logdir_ohc4lghc%2Fdemo%2Fplugins"
+        "%2Fprofile%2Ftpu-training%26run%3Dtpu-training"
+        "&run_path=/tmp/xprof_synth_ab12/demo"
+    )
+    masked = journey_capture._relative_url(raw)
+    self.assertEqual(
+        masked,
+        "/data/plugin/profile/trace_viewer_index.html"
+        "?is_streaming=true&trace_data_url=%2Fdata%2Fplugin%2Fprofile%2Fdata"
+        "%3Fsession_path%3D<masked>%26run%3Dtpu-training"
+        "&run_path=/tmp/xprof_synth_<masked>/demo",
+    )
+    self.assertEqual(journey_capture._relative_url(masked), masked)
+
+  def test_normalized_html_masks_encoded_session_path_and_temp_logdirs(self):
+    """Verifies _normalized_html scrubs nested encoded and raw temp logdirs."""
+    raw_html = (
+        '<iframe src="http://localhost:42367/data/plugin/profile/'
+        "trace_viewer_index.html?is_oss=true&amp;trace_data_url="
+        "%2Fdata%2Fplugin%2Fprofile%2Fdata%3Fsession_path%3D%2Ftmp%2F"
+        "xprof_logdir_ohc4lghc%2Fdemo%2Fplugins%2Fprofile%2Ftpu-training"
+        '%26run%3Dtpu-training&amp;llo_debug=false"></iframe>'
+        '<a href="?session_path=<masked>&amp;next=1"></a>'
+        '<a href="?nested=foo%26session_path%3d%2ftmp%2fxprof_logdir_az_g4w9c'
+        '%23section"></a>'
+        '<a data-query="session_path%3D%2Ftmp%2Fcustom_dir%26run%3D1"></a>'
+        "<a data-alt='session_path%3d%2ftmp%2fsingle_dir'></a>"
+        '<a data-keep="foo_session_path%3D%2Ftmp%2Fkeep_dir"></a>'
+        "<div>/tmp/xprof_logdir_az_g4w9c/demo</div>"
+        "<div>%2Ftmp%2Fxprof_synth_9z8y%2Fdemo</div>"
+    )
+    page = _FakePage([raw_html])
+    normalized = journey_capture._normalized_html(page)
+    self.assertIn(
+        'src="/data/plugin/profile/trace_viewer_index.html?is_oss=true'
+        "&amp;trace_data_url=%2Fdata%2Fplugin%2Fprofile%2Fdata"
+        '%3Fsession_path%3D<masked>%26run%3Dtpu-training&amp;llo_debug=false"',
+        normalized,
+    )
+    self.assertIn('href="?session_path=<masked>&amp;next=1"', normalized)
+    self.assertIn(
+        'href="?nested=foo%26session_path%3d<masked>%23section"', normalized
+    )
+    self.assertIn(
+        'data-query="session_path%3D<masked>%26run%3D1"', normalized
+    )
+    self.assertIn("data-alt='session_path%3d<masked>'", normalized)
+    self.assertIn(
+        'data-keep="foo_session_path%3D%2Ftmp%2Fkeep_dir"', normalized
+    )
+    self.assertIn("<div>/tmp/xprof_logdir_<masked>/demo</div>", normalized)
+    self.assertIn("<div>%2Ftmp%2Fxprof_synth_<masked>%2Fdemo</div>", normalized)
+    self.assertNotIn("ohc4lghc", normalized)
+    self.assertNotIn("az_g4w9c", normalized)
+    self.assertNotIn("9z8y", normalized)
+    self.assertNotIn("custom_dir", normalized)
+    self.assertNotIn("single_dir", normalized)
+    self.assertNotIn("<masked><masked>", normalized)
+    self.assertEqual(journey_capture.mask_session_paths(normalized), normalized)
 
   def test_network_recorder_filters_non_api_and_deduplicates_gets(self):
     """Verifies static assets are ignored and duplicate GET polls collapse."""

@@ -40,6 +40,15 @@ from PIL import Image
 from PIL import ImageChops
 from PIL import ImageDraw
 
+# pylint: disable=g-import-not-at-top
+try:
+  from tests.ui import journey_capture
+except ModuleNotFoundError as sub_err:
+  if not (sub_err.name or "").startswith("tests"):
+    raise
+  import journey_capture
+# pylint: enable=g-import-not-at-top
+
 # Minimum 8-bit per-channel delta treated as a real divergence. Sub-pixel font
 # hinting and GPU antialiasing routinely shift channels by a few levels between
 # otherwise identical renders, so smaller deltas are noise rather than signal.
@@ -432,7 +441,7 @@ class SxsDiffEngine:
     )
 
   def sanitize_dom(self, html: str) -> str:
-    """Strips non-deterministic Angular and Material IDs from DOM."""
+    """Strips non-deterministic IDs and per-run logdir paths from DOM."""
     cleaned = re.sub(
         r'\s*_ng(content|host)-[a-zA-Z0-9_-]+(=["\'][^"\']*["\'])?', "", html
     )
@@ -535,6 +544,7 @@ class SxsDiffEngine:
     cleaned = self._remove_matching_elements(cleaned, "div", _is_unwanted_div)
     cleaned = re.sub(r"\s*mat-form-field-animations-enabled\b", "", cleaned)
     cleaned = self._renumber_renderer_ids(cleaned)
+    cleaned = journey_capture.mask_session_paths(cleaned)
     return "\n".join(
         line.strip() for line in cleaned.splitlines() if line.strip()
     )

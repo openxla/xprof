@@ -21,6 +21,7 @@ limitations under the License.
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
+#include "absl/types/span.h"
 #include "arrow/util/type_fwd.h"  // from @arrow
 #include "xprof/convert/events_db/record_consumer.h"
 #include "xprof/convert/events_db/schema.h"
@@ -61,7 +62,8 @@ struct ParquetExportOptions {
 // Parquet file in batches.
 class ParquetRecordConsumer {
  public:
-  // Creates a `ParquetRecordConsumer` with a custom executor factory.
+  // Creates a `ParquetRecordConsumer` exporting the standard trace-event schema
+  // with a custom executor factory.
   //
   // Note: The consumer enqueues at most one background task at a time (to flush
   // completed batches sequentially). Supplying an `executor_factory` that
@@ -73,12 +75,34 @@ class ParquetRecordConsumer {
       tensorflow::profiler::ExecutorFactoryRef executor_factory,
       ParquetExportOptions options = {});
 
-  // Creates a `ParquetRecordConsumer` using the default single-threaded
-  // executor factory (`DefaultParquetWriterExecutorFactory`).
+  // Creates a `ParquetRecordConsumer` exporting the standard trace-event schema
+  // using the default single-threaded executor factory
+  // (`DefaultParquetWriterExecutorFactory`).
   static absl::StatusOr<ParquetRecordConsumer> Build(
       Schema& schema, absl::string_view file_path,
       ParquetExportOptions options = {}) {
     return Build(schema, file_path, DefaultParquetWriterExecutorFactory,
+                 std::move(options));
+  }
+
+  // Creates a `ParquetRecordConsumer` exporting the specified `columns` in
+  // caller-provided order with a custom executor factory.
+  //
+  // Returns `InvalidArgumentError` before opening `file_path` if `columns` is
+  // empty, or if any entry has an invalid `FieldIndex`, an unrecognized
+  // `FieldType`, an empty or duplicate name, or a duplicate `FieldIndex`.
+  static absl::StatusOr<ParquetRecordConsumer> Build(
+      absl::Span<const ColumnSpec> columns, absl::string_view file_path,
+      tensorflow::profiler::ExecutorFactoryRef executor_factory,
+      ParquetExportOptions options = {});
+
+  // Creates a `ParquetRecordConsumer` exporting the specified `columns` using
+  // the default single-threaded executor factory
+  // (`DefaultParquetWriterExecutorFactory`).
+  static absl::StatusOr<ParquetRecordConsumer> Build(
+      absl::Span<const ColumnSpec> columns, absl::string_view file_path,
+      ParquetExportOptions options = {}) {
+    return Build(columns, file_path, DefaultParquetWriterExecutorFactory,
                  std::move(options));
   }
 
@@ -98,6 +122,11 @@ class ParquetRecordConsumer {
 
   // Flushes any remaining buffered records and closes the Parquet file.
   absl::Status Finalize(const absl::StatusOr<ParseStatus>& result);
+
+  // Returns the number of records accepted by `Consume` so far. Once `Finalize`
+  // succeeds, this equals the number of rows written (on write or finalization
+  // error, it may include records that were not written).
+  uint64_t record_count() const;
 
  private:
   struct Impl;

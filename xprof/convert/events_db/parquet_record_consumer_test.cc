@@ -13,6 +13,7 @@ limitations under the License.
 #include "xprof/convert/events_db/parquet_record_consumer.h"
 
 #include <atomic>
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -29,10 +30,12 @@ limitations under the License.
 #include "absl/status/statusor.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
+#include "absl/types/span.h"
 #include "arrow/api.h"  // from @arrow
 #include "arrow/io/api.h"  // from @arrow  // IWYU pragma: keep
 #include "arrow/util/type_fwd.h"  // from @arrow
 #include "parquet/arrow/reader.h"  // from @arrow
+#include "xla/tsl/platform/env.h"
 #include "xla/tsl/platform/errors.h"
 #include "xla/tsl/platform/statusor.h"
 #include "xprof/convert/events_db/arrow_utils.h"
@@ -529,6 +532,310 @@ TEST(ParquetRecordConsumerTest, ConcurrentConsume) {
   }
 
   EXPECT_EQ(seen_kernels, expected_kernels);
+}
+
+TEST(ParquetRecordConsumerTest, TraceEventSchemaPinnedToExact31Columns) {
+  const std::string file_path =
+      absl::StrCat(testing::TempDir(), "/pinned_trace_schema.parquet");
+  Schema schema;
+  ASSERT_OK_AND_ASSIGN(ParquetRecordConsumer consumer,
+                       ParquetRecordConsumer::Build(schema, file_path));
+  EXPECT_OK(consumer.Finalize(ParseStatus::kComplete));
+
+  ASSERT_OK_AND_ASSIGN(std::shared_ptr<arrow::Table> table,
+                       ReadParquetFile(file_path));
+  const std::vector<std::pair<std::string, std::shared_ptr<arrow::DataType>>>
+      expected_fields = {
+          {"device", arrow::utf8()},
+          {"stream_id", arrow::uint32()},
+          {"thread_id", arrow::uint32()},
+          {"thread_name", arrow::utf8()},
+          {"correlation_id", arrow::uint32()},
+          {"kernel_name", arrow::utf8()},
+          {"kernel_details", arrow::utf8()},
+          {"tf_op_name", arrow::utf8()},
+          {"tf_op_type", arrow::utf8()},
+          {"hlo_op", arrow::utf8()},
+          {"hlo_module", arrow::utf8()},
+          {"start_ns", arrow::uint64()},
+          {"end_ns", arrow::uint64()},
+          {"self_time_ns", arrow::uint64()},
+          {"step", arrow::utf8()},
+          {"category", arrow::utf8()},
+          {"flops", arrow::uint64()},
+          {"memory_accessed", arrow::uint64()},
+          {"input_tensors", arrow::list(arrow::utf8())},
+          {"output_tensors", arrow::list(arrow::utf8())},
+          {"trace_args", arrow::utf8()},
+          {"hlo_fingerprint", arrow::uint64()},
+          {"flow", arrow::uint64()},
+          {"source_line", arrow::utf8()},
+          {"dcn_src_slice_id", arrow::int64()},
+          {"dcn_dst_slice_id", arrow::int64()},
+          {"dcn_src_logical_device_id", arrow::int64()},
+          {"dcn_dst_logical_device_id", arrow::int64()},
+          {"dcn_collective_name", arrow::utf8()},
+          {"dcn_duration_us", arrow::uint64()},
+          {"dcn_payload_size_bytes", arrow::uint64()},
+      };
+
+  ASSERT_EQ(table->num_columns(), static_cast<int>(expected_fields.size()));
+  for (size_t i = 0; i < expected_fields.size(); ++i) {
+    const std::shared_ptr<arrow::Field>& field = table->schema()->field(i);
+    EXPECT_EQ(field->name(), expected_fields[i].first) << "at index " << i;
+    EXPECT_TRUE(field->type()->Equals(*expected_fields[i].second))
+        << "at index " << i << " (" << field->name() << ")";
+    EXPECT_TRUE(field->nullable()) << "at index " << i;
+  }
+}
+
+TEST(ParquetRecordConsumerTest, CustomColumnsPreservesOrderAndAllTypes) {
+  const std::string file_path =
+      absl::StrCat(testing::TempDir(), "/custom_all_types.parquet");
+  Schema schema;
+  const TypedFieldIndex<std::string> f_str =
+      schema.RegisterFieldName<std::string>("s");
+  const TypedFieldIndex<int64_t> f_i64 =
+      schema.RegisterFieldName<int64_t>("i64");
+  const TypedFieldIndex<double> f_dbl = schema.RegisterFieldName<double>("dbl");
+  const TypedFieldIndex<bool> f_bool = schema.RegisterFieldName<bool>("b");
+  const TypedFieldIndex<int32_t> f_i32 =
+      schema.RegisterFieldName<int32_t>("i32");
+  const TypedFieldIndex<uint32_t> f_u32 =
+      schema.RegisterFieldName<uint32_t>("u32");
+  const TypedFieldIndex<uint64_t> f_u64 =
+      schema.RegisterFieldName<uint64_t>("u64");
+  const TypedFieldIndex<std::vector<int32_t>> f_vi32 =
+      schema.RegisterFieldName<std::vector<int32_t>>("vi32");
+  const TypedFieldIndex<std::vector<uint32_t>> f_vu32 =
+      schema.RegisterFieldName<std::vector<uint32_t>>("vu32");
+  const TypedFieldIndex<std::vector<int64_t>> f_vi64 =
+      schema.RegisterFieldName<std::vector<int64_t>>("vi64");
+  const TypedFieldIndex<std::vector<uint64_t>> f_vu64 =
+      schema.RegisterFieldName<std::vector<uint64_t>>("vu64");
+  const TypedFieldIndex<std::vector<double>> f_vdbl =
+      schema.RegisterFieldName<std::vector<double>>("vdbl");
+  const TypedFieldIndex<std::vector<std::string>> f_vstr =
+      schema.RegisterFieldName<std::vector<std::string>>("vstr");
+
+  // Interleave column types so bucket order differs from caller order.
+  const std::vector<ColumnSpec> columns = {
+      ColumnSpec(f_str, "col_str"),     ColumnSpec(f_i64, "col_i64"),
+      ColumnSpec(f_dbl, "col_dbl"),     ColumnSpec(f_bool, "col_bool"),
+      ColumnSpec(f_vstr, "col_vstr"),   ColumnSpec(f_i32, "col_i32"),
+      ColumnSpec(f_u32, "col_u32"),     ColumnSpec(f_u64, "col_u64"),
+      ColumnSpec(f_vi32, "col_vi32"),   ColumnSpec(f_vu32, "col_vu32"),
+      ColumnSpec(f_vi64, "col_vi64"),   ColumnSpec(f_vu64, "col_vu64"),
+      ColumnSpec(f_vdbl, "col_vdbl"),
+  };
+
+  ASSERT_OK_AND_ASSIGN(ParquetRecordConsumer consumer,
+                       ParquetRecordConsumer::Build(columns, file_path));
+  EXPECT_EQ(consumer.record_count(), 0);
+
+  Record row0;
+  row0[f_str] = "alpha";
+  row0[f_i64] = int64_t{-99};
+  row0[f_dbl] = 2.5;
+  row0[f_bool] = true;
+  row0[f_vstr] = std::vector<std::string>{"x", "y"};
+  row0[f_i32] = int32_t{-7};
+  row0[f_u32] = uint32_t{11};
+  row0[f_u64] = uint64_t{123456789012ULL};
+  row0[f_vi32] = std::vector<int32_t>{-1, 2};
+  row0[f_vu32] = std::vector<uint32_t>{3, 4};
+  row0[f_vi64] = std::vector<int64_t>{-5, 6};
+  row0[f_vu64] = std::vector<uint64_t>{7, 8};
+  row0[f_vdbl] = std::vector<double>{1.25, 2.75};
+  EXPECT_THAT(consumer.Consume(row0), IsOkAndHolds(Eq(StepControl::kContinue)));
+
+  Record row1;
+  row1[f_str] = "beta";
+  row1[f_bool] = false;
+  EXPECT_THAT(consumer.Consume(row1), IsOkAndHolds(Eq(StepControl::kContinue)));
+  EXPECT_EQ(consumer.record_count(), 2);
+
+  EXPECT_OK(consumer.Finalize(ParseStatus::kComplete));
+  EXPECT_EQ(consumer.record_count(), 2);
+
+  ASSERT_OK_AND_ASSIGN(std::shared_ptr<arrow::Table> table,
+                       ReadParquetFile(file_path));
+  ASSERT_EQ(table->num_rows(), 2);
+  ASSERT_EQ(table->num_columns(), static_cast<int>(columns.size()));
+  for (size_t i = 0; i < columns.size(); ++i) {
+    EXPECT_EQ(table->schema()->field(i)->name(), columns[i].name)
+        << "at index " << i;
+  }
+
+  const auto str_arr = std::static_pointer_cast<arrow::StringArray>(
+      table->column(0)->chunk(0));
+  EXPECT_EQ(str_arr->GetString(0), "alpha");
+  EXPECT_EQ(str_arr->GetString(1), "beta");
+
+  const auto i64_arr = std::static_pointer_cast<arrow::Int64Array>(
+      table->column(1)->chunk(0));
+  EXPECT_EQ(i64_arr->Value(0), -99);
+  EXPECT_TRUE(i64_arr->IsNull(1));
+
+  const auto dbl_arr = std::static_pointer_cast<arrow::DoubleArray>(
+      table->column(2)->chunk(0));
+  EXPECT_DOUBLE_EQ(dbl_arr->Value(0), 2.5);
+  EXPECT_TRUE(dbl_arr->IsNull(1));
+
+  const auto bool_arr = std::static_pointer_cast<arrow::BooleanArray>(
+      table->column(3)->chunk(0));
+  EXPECT_TRUE(bool_arr->Value(0));
+  EXPECT_FALSE(bool_arr->Value(1));
+
+  const auto i32_arr = std::static_pointer_cast<arrow::Int32Array>(
+      table->column(5)->chunk(0));
+  EXPECT_EQ(i32_arr->Value(0), -7);
+  EXPECT_TRUE(i32_arr->IsNull(1));
+
+  const auto u32_arr = std::static_pointer_cast<arrow::UInt32Array>(
+      table->column(6)->chunk(0));
+  EXPECT_EQ(u32_arr->Value(0), 11u);
+
+  const auto u64_arr = std::static_pointer_cast<arrow::UInt64Array>(
+      table->column(7)->chunk(0));
+  EXPECT_EQ(u64_arr->Value(0), 123456789012ULL);
+
+  const auto vstr_list = std::static_pointer_cast<arrow::ListArray>(
+      table->column(4)->chunk(0));
+  EXPECT_EQ(vstr_list->value_length(0), 2);
+  EXPECT_TRUE(vstr_list->IsNull(1));
+  const auto vstr_vals =
+      std::static_pointer_cast<arrow::StringArray>(vstr_list->values());
+  EXPECT_EQ(vstr_vals->GetString(0), "x");
+  EXPECT_EQ(vstr_vals->GetString(1), "y");
+
+  const auto vi32_list = std::static_pointer_cast<arrow::ListArray>(
+      table->column(8)->chunk(0));
+  EXPECT_EQ(vi32_list->value_length(0), 2);
+  EXPECT_TRUE(vi32_list->IsNull(1));
+  const auto vi32_vals =
+      std::static_pointer_cast<arrow::Int32Array>(vi32_list->values());
+  EXPECT_EQ(vi32_vals->Value(0), -1);
+  EXPECT_EQ(vi32_vals->Value(1), 2);
+
+  const auto vu32_list = std::static_pointer_cast<arrow::ListArray>(
+      table->column(9)->chunk(0));
+  EXPECT_EQ(vu32_list->value_length(0), 2);
+  const auto vu32_vals =
+      std::static_pointer_cast<arrow::UInt32Array>(vu32_list->values());
+  EXPECT_EQ(vu32_vals->Value(0), 3u);
+  EXPECT_EQ(vu32_vals->Value(1), 4u);
+
+  const auto vi64_list = std::static_pointer_cast<arrow::ListArray>(
+      table->column(10)->chunk(0));
+  EXPECT_EQ(vi64_list->value_length(0), 2);
+  const auto vi64_vals =
+      std::static_pointer_cast<arrow::Int64Array>(vi64_list->values());
+  EXPECT_EQ(vi64_vals->Value(0), -5);
+  EXPECT_EQ(vi64_vals->Value(1), 6);
+
+  const auto vu64_list = std::static_pointer_cast<arrow::ListArray>(
+      table->column(11)->chunk(0));
+  EXPECT_EQ(vu64_list->value_length(0), 2);
+  const auto vu64_vals =
+      std::static_pointer_cast<arrow::UInt64Array>(vu64_list->values());
+  EXPECT_EQ(vu64_vals->Value(0), 7u);
+  EXPECT_EQ(vu64_vals->Value(1), 8u);
+
+  const auto vdbl_list = std::static_pointer_cast<arrow::ListArray>(
+      table->column(12)->chunk(0));
+  EXPECT_EQ(vdbl_list->value_length(0), 2);
+  EXPECT_TRUE(vdbl_list->IsNull(1));
+  const auto vdbl_vals =
+      std::static_pointer_cast<arrow::DoubleArray>(vdbl_list->values());
+  EXPECT_DOUBLE_EQ(vdbl_vals->Value(0), 1.25);
+  EXPECT_DOUBLE_EQ(vdbl_vals->Value(1), 2.75);
+}
+
+TEST(ParquetRecordConsumerTest, CustomColumnsValidationRejectsBeforeOpening) {
+  Schema schema;
+  const TypedFieldIndex<int64_t> f1 = schema.RegisterFieldName<int64_t>("f1");
+  const TypedFieldIndex<int64_t> f2 = schema.RegisterFieldName<int64_t>("f2");
+
+  const std::string file_path =
+      absl::StrCat(testing::TempDir(), "/should_not_exist.parquet");
+
+  // Empty columns.
+  EXPECT_THAT(ParquetRecordConsumer::Build(absl::Span<const ColumnSpec>{},
+                                           file_path),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+
+  // Invalid FieldIndex.
+  EXPECT_THAT(ParquetRecordConsumer::Build(
+                  {ColumnSpec(FieldIndex(), "bad_idx", FieldType::kInt64)},
+                  file_path),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+
+  // Empty column name.
+  EXPECT_THAT(ParquetRecordConsumer::Build({ColumnSpec(f1, "")}, file_path),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+
+  // Unrecognized FieldType.
+  EXPECT_THAT(ParquetRecordConsumer::Build(
+                  {ColumnSpec(f1.untyped(), "bad_type",
+                              static_cast<FieldType>(99))},
+                  file_path),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+
+  // Duplicate column name.
+  EXPECT_THAT(ParquetRecordConsumer::Build(
+                  {ColumnSpec(f1, "dup"), ColumnSpec(f2, "dup")}, file_path),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+
+  // Duplicate FieldIndex.
+  EXPECT_THAT(ParquetRecordConsumer::Build(
+                  {ColumnSpec(f1, "col_a"), ColumnSpec(f1, "col_b")},
+                  file_path),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+
+  // Null executor factory.
+  EXPECT_THAT(
+      ParquetRecordConsumer::Build(
+          {ColumnSpec(f1, "col_a")}, file_path,
+          []() -> std::unique_ptr<tensorflow::profiler::Executor> {
+            return nullptr;
+          }),
+      StatusIs(absl::StatusCode::kInvalidArgument));
+
+  // None of the rejected Build calls should have created the output file.
+  EXPECT_THAT(tsl::Env::Default()->FileExists(file_path),
+              StatusIs(absl::StatusCode::kNotFound));
+}
+
+TEST(ParquetRecordConsumerTest, RecordCountTracksAcceptedRecords) {
+  const std::string file_path =
+      absl::StrCat(testing::TempDir(), "/record_count_test.parquet");
+  Schema schema;
+  const TypedFieldIndex<int64_t> id_field =
+      schema.RegisterFieldName<int64_t>("id");
+
+  ParquetExportOptions options;
+  options.max_record_count = 2;
+  ASSERT_OK_AND_ASSIGN(
+      ParquetRecordConsumer consumer,
+      ParquetRecordConsumer::Build({ColumnSpec(id_field, "id")}, file_path,
+                                   options));
+  EXPECT_EQ(consumer.record_count(), 0);
+
+  for (int i = 0; i < 4; ++i) {
+    Record record;
+    record[id_field] = int64_t{i};
+    const StepControl expected =
+        i < 2 ? StepControl::kContinue : StepControl::kStop;
+    EXPECT_THAT(consumer.Consume(record), IsOkAndHolds(Eq(expected)));
+  }
+  EXPECT_EQ(consumer.record_count(), 2);
+  EXPECT_OK(consumer.Finalize(ParseStatus::kStoppedEarly));
+  EXPECT_EQ(consumer.record_count(), 2);
+
+  ASSERT_OK_AND_ASSIGN(std::shared_ptr<arrow::Table> table,
+                       ReadParquetFile(file_path));
+  EXPECT_EQ(table->num_rows(), 2);
 }
 
 }  // namespace

@@ -224,13 +224,15 @@ class Column {
 
   // Sets the value at `index` based on the value in the given `record`.
   //
-  // If the field is not set in the `record`, the column value is marked as
-  // null. Thread-safe when called concurrently across distinct row indices.
+  // If the field is not set in the `record` or holds a different type than `T`,
+  // the column value is marked as null. Thread-safe when called concurrently
+  // across distinct row indices.
   void Set(Record& record, uint32_t index) {
-    if (record.HasField(field_index_))
-      SetValue(index, std::move(record[field_index_]));
-    else
+    if (T* value = record.TryGet(field_index_); value != nullptr) {
+      SetValue(index, std::move(*value));
+    } else {
       SetNull(index);
+    }
   }
 
   // Converts the populated column data into an Arrow Array of length `count`.

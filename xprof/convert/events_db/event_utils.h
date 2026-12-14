@@ -112,6 +112,9 @@ enum class PlaneKind {
 // TPU non-core planes prefixed with "#Chip".
 PlaneKind ClassifyPlane(absl::string_view plane_name);
 
+// Returns the ordered column specifications for the standard trace-event table.
+std::vector<ColumnSpec> TraceEventColumns(const FieldIndices& indices);
+
 // Returns the TPU device name by stripping the leading "/device:" prefix
 // from `plane_name` if present (e.g. "/device:TPU:0" -> "TPU:0",
 // "/device:TPU_SPARSE_CORE:0" -> "TPU_SPARSE_CORE:0").

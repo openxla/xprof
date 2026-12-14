@@ -14,6 +14,7 @@ limitations under the License.
 #define THIRD_PARTY_XPROF_CONVERT_EVENTS_DB_XSPACE_PARSER_H_
 
 #include <optional>
+#include <vector>
 
 #include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
@@ -26,6 +27,10 @@ limitations under the License.
 #include "xprof/utils/hlo_module_map.h"
 
 namespace xprof::events_db {
+
+// Registers the standard trace-event fields in `schema` and returns their
+// ordered column specifications for export.
+std::vector<ColumnSpec> TraceEventColumns(Schema& schema);
 
 // Ingests profiler trace events (host CPU, GPU/TPU devices, custom traces) from
 // `xspace` and streams each parsed `Record` to `consumer`.

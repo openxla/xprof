@@ -120,6 +120,10 @@ absl::StatusOr<ParseStatus> ParseDeviceTrace(
 
 }  // namespace
 
+std::vector<ColumnSpec> TraceEventColumns(Schema& schema) {
+  return internal::TraceEventColumns(internal::FieldIndices(schema));
+}
+
 absl::StatusOr<ParseStatus> ParseXSpace(
     const tensorflow::profiler::XSpace& xspace,
     const tsl::profiler::GroupMetadataMap& group_metadata_map, Schema& schema,

@@ -4662,7 +4662,7 @@ bool DataProvider::IncrementalState::CompactCachedTracksIfOverBudget(
   // Sync user expand/collapse toggles (and refetch single-TEC history) before
   // weighting tracks so mid-stream clicks and refetch transitions match
   // FlushTimeline.
-  MergeUserExpandedStates(timeline.timeline_data().groups);
+  MergeUserExpandedStates(timeline);
   if (is_refetch) {
     timeline.SyncSingleTecExpandedStates();
   }
@@ -4973,14 +4973,32 @@ bool DataProvider::IncrementalState::ShouldFlushTimeline(
   return !should_throttle_flush;
 }
 
+void DataProvider::IncrementalState::ResetExpandedStates(
+    const Timeline& timeline) {
+  base_expanded_states = timeline.GetExpandedStatesToRestore();
+  last_emitted_expanded_states = base_expanded_states;
+  seen_saved_expanded_states = timeline.saved_expanded_states();
+}
+
 void DataProvider::IncrementalState::MergeUserExpandedStates(
-    const std::vector<Group>& groups) {
-  for (const auto& [key, expanded] : GetRestoredExpandedStates(groups)) {
+    const Timeline& timeline) {
+  for (const auto& [key, expanded] :
+       GetRestoredExpandedStates(timeline.timeline_data().groups)) {
     const auto it_last = last_emitted_expanded_states.find(key);
     if (it_last == last_emitted_expanded_states.end() ||
         it_last->second != expanded) {
       base_expanded_states[key] = expanded;
       last_emitted_expanded_states[key] = expanded;
+    }
+  }
+  // A state that the user set during this load is saved in the timeline. It
+  // applies even if the track is back in the state that was last emitted.
+  for (const auto& [key, expanded] : timeline.saved_expanded_states()) {
+    const auto [it, inserted] =
+        seen_saved_expanded_states.try_emplace(key, expanded);
+    if (inserted || it->second != expanded) {
+      it->second = expanded;
+      base_expanded_states[key] = expanded;
     }
   }
 }
@@ -5116,7 +5134,7 @@ void DataProvider::IncrementalState::UpdateTimeRanges(
 
 void DataProvider::IncrementalState::FlushTimeline(Timeline& timeline,
                                                    DataProvider& provider) {
-  MergeUserExpandedStates(timeline.timeline_data().groups);
+  MergeUserExpandedStates(timeline);
 
   TimeBounds time_bounds;
   const std::vector<ProcessId> sorted_pids = GetSortedProcessIds(
@@ -5206,10 +5224,7 @@ void DataProvider::BeginIncrementalLoad(Timeline& timeline) {
       &incremental_state_->cached_sync_tracks;
   incremental_state_->trace_info.cached_async_tracks =
       &incremental_state_->cached_async_tracks;
-  incremental_state_->base_expanded_states =
-      GetRestoredExpandedStates(timeline.timeline_data().groups);
-  incremental_state_->last_emitted_expanded_states =
-      incremental_state_->base_expanded_states;
+  incremental_state_->ResetExpandedStates(timeline);
   was_compacted_ = false;
   last_load_was_refetch_ = incremental_state_->is_refetch;
 }
@@ -5302,6 +5317,9 @@ bool DataProvider::AppendTraceEventsIncremental(ParsedTraceEvents parsed_events,
   if (!state.has_any_events && !HasKnownTracks()) {
     ClearTimelineForEmptyTrace(timeline);
     state.ResetForEmptyTrace();
+    // The timeline has no tracks now, so these are only the saved states. They
+    // still apply to the tracks of later batches.
+    state.ResetExpandedStates(timeline);
     last_load_was_refetch_ = false;
     return false;
   }
@@ -5493,7 +5511,7 @@ void DataProvider::ProcessTraceEvents(const ParsedTraceEvents& parsed_events,
   TimeBounds time_bounds;
 
   const ExpandedStateMap expanded_states =
-      GetRestoredExpandedStates(timeline.timeline_data().groups);
+      timeline.GetExpandedStatesToRestore();
   if (!parsed_events.visible_range_from_url.has_value() &&
       !timeline.stash_full_overview_on_next_update()) {
     timeline.ClearSavedFullOverview();

@@ -5632,6 +5632,149 @@ TEST_F(DataProviderTest, IncrementalStreamingPreservingUserManualCollapse) {
   EXPECT_FALSE(timeline_.timeline_data().groups[3].expanded);
 }
 
+// Returns events of two processes, each with a named thread that has two
+// levels of events, so that the thread can be collapsed.
+std::vector<TraceEvent> CreateTwoProcessesWithCollapsibleThreads() {
+  return {
+      CreateProcessEvent(1, "Process 1"),
+      CreateThreadEvent(1, 10, "Thread 1"),
+      CreateCompleteEvent(1, 10, "ParentOp1", 100.0, 100.0),
+      CreateCompleteEvent(1, 10, "ChildOp1", 110.0, 50.0),
+      CreateProcessEvent(2, "Process 2"),
+      CreateThreadEvent(2, 20, "Thread 2"),
+      CreateCompleteEvent(2, 20, "ParentOp2", 200.0, 100.0),
+      CreateCompleteEvent(2, 20, "ChildOp2", 210.0, 50.0),
+  };
+}
+
+// Returns saved expansion states that are the opposite of the default states
+// of the tracks of `CreateTwoProcessesWithCollapsibleThreads()`, except for
+// "Thread 1".
+ExpandedStateMap CreateSavedExpandedStatesOfTwoProcesses() {
+  return {
+      {{{kProcessNestingLevel, "Process 1", ""}, /*is_async=*/false}, false},
+      {{{kProcessNestingLevel, "Process 2", ""}, /*is_async=*/false}, true},
+      {{MakeThreadGroupKey("Process 2", "Thread 2"), /*is_async=*/false},
+       false},
+  };
+}
+
+TEST_F(DataProviderTest, ProcessTraceEventsAppliesSavedExpandedStates) {
+  timeline_.set_saved_expanded_states(
+      CreateSavedExpandedStatesOfTwoProcesses());
+
+  data_provider_.ProcessTraceEvents(
+      ParsedTraceEvents{.flame_events =
+                            CreateTwoProcessesWithCollapsibleThreads()},
+      timeline_);
+
+  const std::vector<Group>& groups = timeline_.timeline_data().groups;
+  ASSERT_THAT(groups, SizeIs(4));
+  EXPECT_FALSE(groups[0].expanded);  // Process 1
+  EXPECT_TRUE(groups[1].expanded);   // Thread 1, which has no saved state
+  EXPECT_TRUE(groups[2].expanded);   // Process 2
+  EXPECT_FALSE(groups[3].expanded);  // Thread 2
+}
+
+TEST_F(DataProviderTest, IncrementalLoadAppliesSavedExpandedStates) {
+  timeline_.set_saved_expanded_states(
+      CreateSavedExpandedStatesOfTwoProcesses());
+  ParsedTraceEvents batch;
+  batch.flame_events = CreateTwoProcessesWithCollapsibleThreads();
+
+  data_provider_.BeginIncrementalLoad(timeline_);
+  data_provider_.AppendTraceEventsIncremental(std::move(batch), timeline_);
+  data_provider_.FinishIncrementalLoad();
+
+  const std::vector<Group>& groups = timeline_.timeline_data().groups;
+  ASSERT_THAT(groups, SizeIs(4));
+  EXPECT_FALSE(groups[0].expanded);  // Process 1
+  EXPECT_TRUE(groups[1].expanded);   // Thread 1, which has no saved state
+  EXPECT_TRUE(groups[2].expanded);   // Process 2
+  EXPECT_FALSE(groups[3].expanded);  // Thread 2
+}
+
+TEST_F(DataProviderTest,
+       IncrementalLoadAppliesSavedExpandedStatesAfterAnEmptyBatch) {
+  timeline_.set_saved_expanded_states(
+      CreateSavedExpandedStatesOfTwoProcesses());
+  ParsedTraceEvents batch;
+  batch.flame_events = CreateTwoProcessesWithCollapsibleThreads();
+
+  data_provider_.BeginIncrementalLoad(timeline_);
+  // A first batch without events or tracks resets the load for an empty trace.
+  data_provider_.AppendTraceEventsIncremental(ParsedTraceEvents{}, timeline_);
+  data_provider_.AppendTraceEventsIncremental(std::move(batch), timeline_);
+  data_provider_.FinishIncrementalLoad();
+
+  const std::vector<Group>& groups = timeline_.timeline_data().groups;
+  ASSERT_THAT(groups, SizeIs(4));
+  EXPECT_FALSE(groups[0].expanded);  // Process 1
+  EXPECT_TRUE(groups[2].expanded);   // Process 2
+  EXPECT_FALSE(groups[3].expanded);  // Thread 2
+}
+
+TEST_F(DataProviderTest,
+       IncrementalLoadAppliesExpandedStateSavedDuringTheLoad) {
+  ParsedTraceEvents first_batch;
+  first_batch.flame_events = {
+      CreateProcessEvent(2, "Process 2"),
+      CreateCompleteEvent(2, 20, "Op2", 200.0, 100.0),
+  };
+  ParsedTraceEvents second_batch;
+  second_batch.flame_events = {
+      CreateProcessEvent(1, "Process 1"),
+      CreateCompleteEvent(1, 10, "Op1", 100.0, 100.0),
+  };
+
+  data_provider_.BeginIncrementalLoad(timeline_);
+  ASSERT_TRUE(data_provider_.AppendTraceEventsIncremental(
+      std::move(first_batch), timeline_));
+  // "Process 2" is the first process for now, so it is expanded by default.
+  ASSERT_THAT(timeline_.timeline_data().groups, SizeIs(2));
+  ASSERT_TRUE(timeline_.timeline_data().groups[0].expanded);
+  // The user collapses "Process 2" and expands it again: it is in the same
+  // state as before, but this state is saved now.
+  timeline_.set_saved_expanded_states(
+      {{{{kProcessNestingLevel, "Process 2", ""}, /*is_async=*/false}, true}});
+  data_provider_.AppendTraceEventsIncremental(std::move(second_batch),
+                                              timeline_);
+  data_provider_.FinishIncrementalLoad();
+
+  const std::vector<Group>& groups = timeline_.timeline_data().groups;
+  ASSERT_THAT(groups, SizeIs(4));
+  EXPECT_EQ(groups[2].name, "Process 2");
+  // By default "Process 2" would be collapsed: it is not the first process
+  // anymore.
+  EXPECT_TRUE(groups[2].expanded);
+}
+
+TEST_F(DataProviderTest,
+       IncrementalLoadKeepsCurrentStateOverStateSavedBeforeTheLoad) {
+  const std::vector<TraceEvent> events =
+      CreateTwoProcessesWithCollapsibleThreads();
+  data_provider_.ProcessTraceEvents(ParsedTraceEvents{.flame_events = events},
+                                    timeline_);
+  ASSERT_THAT(timeline_.timeline_data().groups, SizeIs(4));
+  ASSERT_TRUE(timeline_.timeline_data().groups[3].expanded);  // Thread 2
+  // The state that is saved for "Thread 2" differs from its current state.
+  timeline_.set_saved_expanded_states(
+      {{{MakeThreadGroupKey("Process 2", "Thread 2"), /*is_async=*/false},
+        false}});
+  ParsedTraceEvents batch;
+  batch.flame_events = events;
+
+  data_provider_.BeginIncrementalLoad(timeline_);
+  data_provider_.MarkFinishingIncrementalLoad();
+  data_provider_.AppendTraceEventsIncremental(std::move(batch), timeline_);
+  data_provider_.FinishIncrementalLoad();
+
+  const std::vector<Group>& groups = timeline_.timeline_data().groups;
+  ASSERT_THAT(groups, SizeIs(4));
+  // The state was saved before the load began, so the current state wins.
+  EXPECT_TRUE(groups[3].expanded);  // Thread 2
+}
+
 TEST_F(DataProviderTest,
        ChildCounterTrackUnderNonFirstProcessIsDefaultExpanded) {
   const std::vector<TraceEvent> events = {

@@ -685,6 +685,107 @@ TEST_F(DataProviderPackedTest, BuildDisjointModuleSegmentsNestedAndBoundary) {
   EXPECT_EQ(d.GetEntryHloModule(6), "outer(2)");
 }
 
+// Returns saved expansion states of the processes "TPU:0" and "TPU:1" that are
+// the opposite of their default states when "TPU:0" is the first process.
+ExpandedStateMap CreateSavedExpandedStatesOfTwoProcesses() {
+  return {
+      {{{kProcessNestingLevel, "TPU:0", ""}, /*is_async=*/false}, false},
+      {{{kProcessNestingLevel, "TPU:1", ""}, /*is_async=*/false}, true},
+  };
+}
+
+TEST_F(DataProviderPackedTest,
+       ProcessTraceEventsProtoAppliesSavedExpandedStates) {
+  xprof::TraceDataResponse response;
+  AddInternedStrings(response, {"", "op"});
+  AddProtoProcess(response, 1, "TPU:0", {{1, kXlaOps}});
+  AddProtoProcess(response, 2, "TPU:1", {{1, kXlaOps}});
+  AddProtoCompleteSeries(response, 1, 1, 1, {100'000'000}, {50'000'000});
+  AddProtoCompleteSeries(response, 2, 1, 1, {100'000'000}, {50'000'000});
+  timeline_.set_saved_expanded_states(
+      CreateSavedExpandedStatesOfTwoProcesses());
+
+  data_provider_.ProcessTraceEvents(response, timeline_);
+
+  const FlameChartTimelineData& data = timeline_.timeline_data();
+  ASSERT_THAT(GetGroupNames(data),
+              ElementsAre("TPU:0", "XLA Ops", "TPU:1", "XLA Ops"));
+  EXPECT_FALSE(data.groups[0].expanded);
+  EXPECT_TRUE(data.groups[2].expanded);
+}
+
+TEST_F(DataProviderPackedTest,
+       ProcessPrepackedStreamedTraceEventsAppliesSavedExpandedStates) {
+  xprof::TraceDataResponse header;
+  AddProtoProcess(header, 1, "TPU:0", {{1, kXlaOps}});
+  AddProtoProcess(header, 2, "TPU:1", {{1, kXlaOps}});
+  const std::unique_ptr<StagedPackedTrack> first_ops = MakeSingleOpStagedTrack(
+      1, 1, TrackKind::kSync, 100'000'000ULL, 50'000'000ULL);
+  const std::unique_ptr<StagedPackedTrack> second_ops = MakeSingleOpStagedTrack(
+      2, 1, TrackKind::kSync, 100'000'000ULL, 50'000'000ULL);
+  const std::vector<StagedPackedTrack*> staged_complete = {first_ops.get(),
+                                                           second_ops.get()};
+  timeline_.set_saved_expanded_states(
+      CreateSavedExpandedStatesOfTwoProcesses());
+
+  data_provider_.ProcessPrepackedStreamedTraceEvents(
+      header, {"", "op"}, staged_complete, /*staged_async_tracks=*/{},
+      /*async_pids=*/{}, /*prepacked_counters=*/{},
+      /*release_header_metadata=*/[] {}, /*release_input_buffers=*/[] {},
+      timeline_);
+
+  const FlameChartTimelineData& data = timeline_.timeline_data();
+  ASSERT_THAT(GetGroupNames(data),
+              ElementsAre("TPU:0", "XLA Ops", "TPU:1", "XLA Ops"));
+  EXPECT_FALSE(data.groups[0].expanded);
+  EXPECT_TRUE(data.groups[2].expanded);
+}
+
+TEST_F(DataProviderPackedTest,
+       PrepackedFinalCommitAppliesExpandedStateSavedDuringProgressiveLoad) {
+  xprof::TraceDataResponse header;
+  AddProtoProcess(header, 1, "TPU:0", {{1, kXlaOps}});
+  AddProtoProcess(header, 2, "TPU:1", {{1, kXlaOps}});
+  const std::unique_ptr<StagedPackedTrack> first_ops = MakeSingleOpStagedTrack(
+      1, 1, TrackKind::kSync, 100'000'000ULL, 50'000'000ULL);
+  const std::unique_ptr<StagedPackedTrack> second_ops = MakeSingleOpStagedTrack(
+      2, 1, TrackKind::kSync, 100'000'000ULL, 50'000'000ULL);
+  const std::vector<StagedPackedTrack*> staged_complete = {first_ops.get(),
+                                                           second_ops.get()};
+  std::vector<std::string> interned_strings = {"", "op"};
+  std::vector<CounterEvent> counters;
+  // Both processes fit in the viewport when they are expanded.
+  timeline_.set_tracks_window_height_for_test(140.0f);
+
+  data_provider_.BeginIncrementalLoad(timeline_);
+  ASSERT_TRUE(data_provider_.PublishPackedProgressiveSnapshot(
+      header, interned_strings, staged_complete, /*staged_async_tracks=*/{},
+      /*async_pids=*/{}, counters, /*full_timespan=*/std::nullopt,
+      /*visible_range_from_url=*/std::nullopt, timeline_));
+  // The progressive snapshot keeps only the first process expanded.
+  ASSERT_THAT(GetGroupNames(timeline_.timeline_data()),
+              ElementsAre("TPU:0", "XLA Ops", "TPU:1", "XLA Ops"));
+  ASSERT_FALSE(timeline_.timeline_data().groups[2].expanded);
+  // The user expands "TPU:1" and collapses it again: it is in the same state
+  // as in the snapshot, but this state is saved now.
+  timeline_.set_saved_expanded_states(
+      {{{{kProcessNestingLevel, "TPU:1", ""}, /*is_async=*/false}, false}});
+  data_provider_.MarkFinishingIncrementalLoad();
+  data_provider_.ProcessPrepackedStreamedTraceEvents(
+      header, std::move(interned_strings), staged_complete,
+      /*staged_async_tracks=*/{}, /*async_pids=*/{}, std::move(counters),
+      /*release_header_metadata=*/[] {}, /*release_input_buffers=*/[] {},
+      timeline_, /*visible_range_from_url=*/std::nullopt);
+  data_provider_.FinishIncrementalLoad();
+
+  const FlameChartTimelineData& data = timeline_.timeline_data();
+  ASSERT_THAT(GetGroupNames(data),
+              ElementsAre("TPU:0", "XLA Ops", "TPU:1", "XLA Ops"));
+  EXPECT_TRUE(data.groups[0].expanded);
+  // By default the final commit would expand "TPU:1" to fill the viewport.
+  EXPECT_FALSE(data.groups[2].expanded);
+}
+
 TEST_F(DataProviderPackedTest, FusedSelfTimePartialOverlap) {
   xprof::TraceDataResponse resp;
   AddInternedStrings(resp, {"", "parent", "nested_child", "partial_overlap"});

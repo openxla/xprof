@@ -2608,7 +2608,7 @@ bool DataProvider::ProcessProtoTraceEventsInternal(
   }
 
   const ExpandedStateMap expanded_states =
-      GetRestoredExpandedStates(timeline.timeline_data().groups);
+      timeline.GetExpandedStatesToRestore();
   if (!visible_range_from_url.has_value() &&
       !timeline.stash_full_overview_on_next_update()) {
     timeline.ClearSavedFullOverview();
@@ -2763,12 +2763,10 @@ bool DataProvider::ProcessPrepackedTraceEventsInternal(
 
   ExpandedStateMap expanded_states;
   if (incremental_state_ != nullptr) {
-    incremental_state_->MergeUserExpandedStates(
-        timeline.timeline_data().groups);
+    incremental_state_->MergeUserExpandedStates(timeline);
     expanded_states = incremental_state_->base_expanded_states;
   } else {
-    expanded_states =
-        GetRestoredExpandedStates(timeline.timeline_data().groups);
+    expanded_states = timeline.GetExpandedStatesToRestore();
   }
 
   const bool was_initial_overview_load =

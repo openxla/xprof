@@ -84,6 +84,10 @@ struct DataProvider::IncrementalState {
       cached_async_tracks;
   ExpandedStateMap base_expanded_states;
   ExpandedStateMap last_emitted_expanded_states;
+  // `Timeline::saved_expanded_states()` as of `ResetExpandedStates()`, updated
+  // by `MergeUserExpandedStates()`. A saved state that differs from it was set
+  // by the user since then, and is merged into `base_expanded_states`.
+  ExpandedStateMap seen_saved_expanded_states;
   std::optional<std::pair<Milliseconds, Milliseconds>> full_timespan;
   std::optional<std::pair<Milliseconds, Milliseconds>> visible_range_from_url;
   TimeRange initial_data_time_range = TimeRange::Zero();
@@ -123,7 +127,10 @@ struct DataProvider::IncrementalState {
                            bool compacted_globally = false) const;
   bool IsDeferredByAnimationOrLargeFlushCooldown(const Timeline& timeline,
                                                  absl::Time now) const;
-  void MergeUserExpandedStates(const std::vector<Group>& groups);
+  // Sets the expansion states of this load from `timeline`: the states to
+  // restore, and the saved states that they already account for.
+  void ResetExpandedStates(const Timeline& timeline);
+  void MergeUserExpandedStates(const Timeline& timeline);
   void RecordFlush(Timeline& timeline, const DataProvider& provider,
                    const TimeBounds& bounds, size_t flushed_events,
                    size_t flushed_processes);

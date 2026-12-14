@@ -1458,6 +1458,12 @@ class Timeline {
   void set_saved_expanded_states(ExpandedStateMap states) {
     saved_expanded_states_ = std::move(states);
   }
+  // Returns the saved expansion states: those set with
+  // `set_saved_expanded_states()`, updated with the states that the user chose
+  // since then.
+  const ExpandedStateMap& saved_expanded_states() const {
+    return saved_expanded_states_;
+  }
 
   // Registers a callback invoked with the new expansion states whenever the
   // user expands or collapses tracks.

@@ -605,6 +605,27 @@ class ScanTile(NamedTuple):
   cand_max: float
 
 
+def scale_pow2(x: np.ndarray, shift: int) -> np.ndarray:
+  """Returns x * 2**-shift in float64, bit-identical to np.ldexp(x, -shift).
+
+  When 2**-shift is a normal float64 (-1023 <= shift <= 1022), multiplying by
+  the exact power-of-2 scalar avoids per-element libc ldexp calls while keeping
+  identical IEEE-754 results for finite, subnormal, signed-zero, and non-finite
+  values. Callers must not mutate the returned array when shift == 0.
+
+  Args:
+    x: A float64 array.
+    shift: Power-of-2 exponent subtracted from x's exponent.
+  """
+  if shift == 0:
+    return x
+  if -1023 <= shift <= 1022:
+    with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+      return x * math.ldexp(1.0, -shift)
+  with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+    return np.ldexp(x, -shift)
+
+
 def scan_tile(rc: np.ndarray, cc: np.ndarray) -> ScanTile | None:
   """Returns the first-pass partials, or None when the non-finite masks differ.
 
@@ -614,6 +635,19 @@ def scan_tile(rc: np.ndarray, cc: np.ndarray) -> ScanTile | None:
     rc: The reference tile.
     cc: The candidate tile.
   """
+  if rc.size and rc.shape == cc.shape:
+    # np.max propagates both NaN and +Inf, so finite maxima prove every
+    # component of both tiles is finite in one pass without mask copies.
+    ref_max = float(np.max(np.abs(rc)))
+    cand_max = float(np.max(np.abs(cc)))
+    if math.isfinite(ref_max) and math.isfinite(cand_max):
+      return ScanTile(
+          n_finite=rc.size,
+          n_elements=rc.size // rc.shape[-1],
+          n_non_finite=0,
+          ref_max=ref_max,
+          cand_max=cand_max,
+      )
   eq = np.array_equal
   if not (
       eq(np.isnan(cc), np.isnan(rc))
@@ -682,6 +716,26 @@ class CoreTile(NamedTuple):
   element: ElementTile | None
 
 
+def _shifted_moments(
+    ye: np.ndarray, ce: np.ndarray, ee: np.ndarray
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+  """Returns per-component (minimum, shifted mean, shifted m2) of (y, c, e)."""
+  c_dim = ye.shape[1]
+  at = np.empty((3, c_dim), dtype=np.float64)
+  mut = np.empty((3, c_dim), dtype=np.float64)
+  m2t = np.empty((3, c_dim), dtype=np.float64)
+  for idx, arr in enumerate((ye, ce, ee)):
+    a = np.min(arr, axis=0)
+    dv = arr - a
+    mu = np.mean(dv, axis=0)
+    dv -= mu
+    dv *= dv
+    at[idx] = a
+    mut[idx] = mu
+    m2t[idx] = np.sum(dv, axis=0)
+  return at, mut, m2t
+
+
 def core_tile(rc: np.ndarray, cc: np.ndarray, shift: int) -> CoreTile | None:
   """Returns the core sums of one tile, or None if no component is finite.
 
@@ -690,12 +744,20 @@ def core_tile(rc: np.ndarray, cc: np.ndarray, shift: int) -> CoreTile | None:
     cc: The candidate tile.
     shift: The prescale exponent of the leaf.
   """
-  f = np.isfinite(rc) & np.isfinite(cc)
-  if not np.any(f):
+  if not rc.size:
     return None
-  yu = np.where(f, np.ldexp(rc, -shift), 0.0)
-  cu = np.where(f, np.ldexp(cc, -shift), 0.0)
-  eu = np.where(f, cu - yu, 0.0)
+  f = np.isfinite(rc) & np.isfinite(cc)
+  all_f = bool(np.all(f))
+  if not all_f and not np.any(f):
+    return None
+  yu = scale_pow2(rc, shift)
+  cu = scale_pow2(cc, shift)
+  if not all_f:
+    yu = np.where(f, yu, 0.0)
+    cu = np.where(f, cu, 0.0)
+    eu = np.where(f, cu - yu, 0.0)
+  else:
+    eu = cu - yu
   max_e = float(np.max(np.abs(eu)))
   sig = float(np.sum(np.square(yu)))
   err = float(np.sum(np.square(eu)))
@@ -703,17 +765,19 @@ def core_tile(rc: np.ndarray, cc: np.ndarray, shift: int) -> CoreTile | None:
   cand_sq = float(np.sum(np.square(cu)))
   sum_cy = float(np.sum(cu * yu))
   element = None
-  fel = np.all(f, -1)
-  if np.any(fel):
+  if all_f:
+    c_dim = yu.shape[-1]
+    nt = yu.size // c_dim
+    at, mut, m2t = _shifted_moments(
+        yu.reshape(nt, c_dim), cu.reshape(nt, c_dim), eu.reshape(nt, c_dim)
+    )
+    element = ElementTile(sig, err, nt, at, mut, m2t)
+  elif np.any(fel := np.all(f, -1)):
     ye, ce, ee = yu[fel], cu[fel], eu[fel]
     sig_el = float(np.sum(np.square(ye)))
     err_el = float(np.sum(np.square(ee)))
-    nt, st3 = ye.shape[0], np.stack([ye, ce, ee], axis=0)
-    at = np.min(st3, axis=1)
-    dv = st3 - at[:, None, :]
-    mut = np.mean(dv, axis=1)
-    m2t = np.sum(np.square(dv - mut[:, None, :]), axis=1)
-    element = ElementTile(sig_el, err_el, nt, at, mut, m2t)
+    at, mut, m2t = _shifted_moments(ye, ce, ee)
+    element = ElementTile(sig_el, err_el, ye.shape[0], at, mut, m2t)
   return CoreTile(max_e, sig, err, sum_ey, cand_sq, sum_cy, element)
 
 
@@ -728,7 +792,13 @@ def view_max_tile(ref_c: np.ndarray, view_c: np.ndarray) -> float | None:
     The maximum, 0.0 if no reference component is finite, or None if a view
     component is not finite where the reference component is finite.
   """
-  if not np.any(ref_finite := np.isfinite(ref_c)):
+  if not ref_c.size:
+    return 0.0
+  ref_finite = np.isfinite(ref_c)
+  if bool(np.all(ref_finite)):
+    v_max = float(np.max(np.abs(view_c)))
+    return v_max if math.isfinite(v_max) else None
+  if not np.any(ref_finite):
     return 0.0
   if not np.all(np.isfinite(view_c)[ref_finite]):
     return None
@@ -754,9 +824,14 @@ def v1_delta_tile(
     cc: The candidate tile.
     psi: The view shift.
   """
-  ru = np.ldexp(rc[mask], -psi)
-  dr = ru - np.ldexp(view_c[mask], -psi)
-  dc = np.ldexp(cc[mask], -psi) - ru
+  if bool(np.all(mask)):
+    ru = scale_pow2(rc, psi)
+    dr = ru - scale_pow2(view_c, psi)
+    dc = scale_pow2(cc, psi) - ru
+  else:
+    ru = scale_pow2(rc[mask], psi)
+    dr = ru - scale_pow2(view_c[mask], psi)
+    dc = scale_pow2(cc[mask], psi) - ru
   return (
       float(np.sum(np.square(ru))),
       float(np.sum(np.square(dr))),

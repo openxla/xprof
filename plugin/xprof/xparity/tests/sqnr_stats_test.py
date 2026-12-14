@@ -179,6 +179,48 @@ class ShimTest(parameterized.TestCase):
     with self.assertRaisesRegex(ValueError, "float16"):
       sqnr_stats.pow2_factors(1, "float16")
 
+  @parameterized.parameters(-1024, -1023, -1, 0, 1, 1022, 1023, 1024)
+  def test_scale_pow2_matches_ldexp_bit_for_bit(self, shift: int):
+    fi = np.finfo(np.float64)
+    x = np.array(
+        [
+            0.0,
+            -0.0,
+            fi.smallest_subnormal,
+            -fi.smallest_subnormal,
+            # Underflow rounding ties for shift 1, 1022, 1023, and 1024.
+            3.0 * fi.smallest_subnormal,
+            5.0 * fi.smallest_subnormal,
+            math.ldexp(1.0, -53),
+            math.ldexp(3.0, -53),
+            math.ldexp(5.0, -53),
+            math.ldexp(-3.0, -53),
+            math.ldexp(1.0, -52),
+            math.ldexp(3.0, -52),
+            math.ldexp(5.0, -52),
+            math.ldexp(3.0, -51),
+            math.ldexp(1.0, -1023),
+            float(np.nextafter(fi.smallest_normal, 0.0)),
+            fi.smallest_normal,
+            -fi.smallest_normal,
+            1.0,
+            -1.0,
+            fi.max,
+            -fi.max,
+            np.inf,
+            -np.inf,
+            np.nan,
+        ],
+        dtype=np.float64,
+    )
+    got = sqnr_stats.scale_pow2(x, shift)
+    with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+      want = np.ldexp(x, -shift)
+    self.assertEqual(got.dtype, np.float64)
+    np.testing.assert_array_equal(got.view(np.uint64), want.view(np.uint64))
+    if shift == 0:
+      self.assertIs(got, x)
+
   def test_compensated_sum_of_numpy_has_zero_low_part(self):
     hi, lo = sqnr_stats.NUMPY_OPS.compensated_sum(
         np.arange(6.0).reshape(2, 3), 1

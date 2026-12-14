@@ -48,6 +48,7 @@ _CONFIGS = types.MappingProxyType({
     "derived": sqnr.SqnrConfig(),
     "derived_report": sqnr.SqnrConfig(strict=False),
     "six_gate_v1": sqnr.SqnrConfig.six_gate_v1(),
+    "six_gate_v1_scaled": sqnr.SqnrConfig.six_gate_v1_scaled(),
 })
 
 

@@ -1410,6 +1410,9 @@ class _CheckOutcome:
   reasons: tuple[str, ...] = ()
 
 
+_F64_EXP_MASK = np.uint64(0x7FF0000000000000)
+
+
 def as_real(a: Any) -> np.ndarray:
   """Returns float64 data with a trailing (real[, imag]) axis."""
   with np.errstate(all="ignore"):
@@ -1884,24 +1887,57 @@ def _v1_slack(
   return None
 
 
+def _f64_ulp(min_abs: np.ndarray, mant_bits: int, floor: float) -> np.ndarray:
+  """Returns max(2**(floor(log2(min_abs)) - mant_bits), floor), floor at 0.
+
+  Bit-identical to `where(min_abs > 0, maximum(ldexp(1.0, frexp(min_abs)[1] -
+  (mant_bits + 1)), floor), floor)` for all finite non-negative float64 values
+  without per-element libc frexp/ldexp calls.
+
+  Args:
+    min_abs: Non-negative finite float64 magnitudes.
+    mant_bits: Candidate mantissa bit count (>= 0).
+    floor: Scaled minimum ULP (non-negative).
+  """
+  if 0 <= mant_bits < 1023:
+    exp_bits = np.bitwise_and(min_abs.view(np.uint64), _F64_EXP_MASK)
+    bias_shift = np.uint64(mant_bits << 52)
+    normal_ulp = (exp_bits > bias_shift) & (exp_bits < _F64_EXP_MASK)
+    ulp_bits = np.where(normal_ulp, exp_bits - bias_shift, np.uint64(0))
+    step = np.maximum(ulp_bits.view(np.float64), floor)
+    # Only nonzero float64 values with biased exponent <= mant_bits (below
+    # 2**(-1022 + mant_bits)) produce a subnormal ULP; handle them with ldexp.
+    if floor < math.ldexp(1.0, -1022) and np.any(
+        tiny := (min_abs > 0.0) & ~normal_ulp
+    ):
+      tiny_ulp = np.ldexp(1.0, np.frexp(min_abs[tiny])[1] - (mant_bits + 1))
+      step = step.copy()
+      step[tiny] = np.maximum(tiny_ulp, floor)
+    return step
+  ulp = np.ldexp(1.0, np.frexp(min_abs)[1] - (mant_bits + 1))
+  return np.where(min_abs > 0.0, np.maximum(ulp, floor), floor)
+
+
 def _v1_excess(
     ref_u: np.ndarray,
     cand_u: np.ndarray,
     err_u: np.ndarray,
     slack: _V1Slack,
     shift: int,
+    *,
+    abs_err: np.ndarray | None = None,
 ) -> np.ndarray:
   """|err_u| minus the slack, clamped at 0. All arrays are over 2**shift."""
   with np.errstate(over="ignore"):
     if slack.mant_bits is None:
-      step = np.ldexp(_V1_SLACK_STEPS, -shift)
+      step = float(np.ldexp(_V1_SLACK_STEPS, -shift))
     else:
       min_abs = np.minimum(np.abs(ref_u), np.abs(cand_u))
-      floor = np.ldexp(slack.min_ulp, -shift)
-      ulp = np.ldexp(1.0, np.frexp(min_abs)[1] - (slack.mant_bits + 1))
-      step = np.where(min_abs > 0.0, np.maximum(ulp, floor), floor)
-      step = step * _V1_SLACK_STEPS
-  return np.maximum(np.abs(err_u) - step, 0.0)
+      floor = float(np.ldexp(slack.min_ulp, -shift))
+      step = _f64_ulp(min_abs, slack.mant_bits, floor)
+      step *= _V1_SLACK_STEPS
+  mag = np.abs(err_u) if abs_err is None else abs_err
+  return np.maximum(mag - step, 0.0)
 
 
 def _v1_win_stats(
@@ -2444,6 +2480,42 @@ def _v1_centered(
   return g_cdb, reasons
 
 
+def _v1_delta_sums(
+    ctx: _LeafContext, view: Sequence[Any], psi: int
+) -> tuple[float, float, float]:
+  """Returns (rsig, dsig, derr) for one input view across disjoint tiles."""
+  read, pairs, runner = ctx.read, ctx.pairs, ctx.runner
+
+  def start(s_i: int, d_sl: tuple[slice, ...]) -> Any:
+    ref, cand = pairs[s_i]
+    if runner is not None and (dt := runner.kernel_dtype(ref, view[s_i], cand)):
+      return runner.start_v1_delta(dt, ref, view[s_i], cand, d_sl, psi)
+    return None
+
+  def host(s_i: int, d_sl: tuple[slice, ...]) -> Any:
+    ref, cand = pairs[s_i]
+    rc = as_real(read(ref, d_sl))
+    if not np.any(m := np.isfinite(rc)):
+      return None
+    return sqnr_stats.v1_delta_tile(
+        rc,
+        m,
+        as_real(read(view[s_i], d_sl)),
+        as_real(read(cand, d_sl)),
+        psi,
+    )
+
+  rsig = dsig = derr = 0.0
+  for sums in sqnr_stats.run_tiles(runner, ctx.disjoint_tiles, start, host):
+    if sums is None:
+      continue
+    t_rsig, t_dsig, t_derr = sums
+    rsig += t_rsig
+    dsig += t_dsig
+    derr += t_derr
+  return rsig, dsig, derr
+
+
 def _v1_input_delta(
     ctx: _LeafContext, target_db: float, loc: str
 ) -> tuple[float | None, list[str]]:
@@ -2463,7 +2535,6 @@ def _v1_input_delta(
     A tuple (min_delta_sqnr_db, reasons). min_delta_sqnr_db is None when
     no view qualifies.
   """
-  read, pairs, d_tiles = ctx.read, ctx.pairs, ctx.disjoint_tiles
   max_in = -10.0 * math.log10(max(_V1_EPS_FACTOR * ctx.eps_sq, 1e-300))
   min_ddb: float | None = None
   bad_delta: tuple[float, float, float] | None = None
@@ -2471,48 +2542,7 @@ def _v1_input_delta(
     psi = _input_view_shift(ctx, iv_shards)
     if psi is None:
       continue
-    rsig = dsig = derr = 0.0
-
-    def start(
-        s_i: int,
-        d_sl: tuple[slice, ...],
-        iv_shards: Sequence[Any] = iv_shards,
-        psi: int = psi,
-    ) -> Any:
-      ref, cand = pairs[s_i]
-      if ctx.runner is not None and (
-          dt := ctx.runner.kernel_dtype(ref, iv_shards[s_i], cand)
-      ):
-        return ctx.runner.start_v1_delta(
-            dt, ref, iv_shards[s_i], cand, d_sl, psi
-        )
-      return None
-
-    def host(
-        s_i: int,
-        d_sl: tuple[slice, ...],
-        iv_shards: Sequence[Any] = iv_shards,
-        psi: int = psi,
-    ) -> Any:
-      ref, cand = pairs[s_i]
-      rc = as_real(read(ref, d_sl))
-      if not np.any(m := np.isfinite(rc)):
-        return None
-      return sqnr_stats.v1_delta_tile(
-          rc,
-          m,
-          as_real(read(iv_shards[s_i], d_sl)),
-          as_real(read(cand, d_sl)),
-          psi,
-      )
-
-    for sums in sqnr_stats.run_tiles(ctx.runner, d_tiles, start, host):
-      if sums is None:
-        continue
-      t_rsig, t_dsig, t_derr = sums
-      rsig += t_rsig
-      dsig += t_dsig
-      derr += t_derr
+    rsig, dsig, derr = _v1_delta_sums(ctx, iv_shards, psi)
     in_db = math.inf if dsig == 0.0 else _db(rsig, dsig)
     if dsig == 0.0:
       d_db = math.inf if derr == 0.0 else -math.inf
@@ -2621,6 +2651,10 @@ def _six_gate_v1_checks(
 # floors follow the reference format r, the candidate format c and the global
 # floor T. eps_r and eps_c are the format epsilons.
 _V1FA_TILE_ELEMENTS = 1 << 18  # Elements per spatial tile.
+# Device shards whose combined ref + cand bytes fit within this limit are read
+# once per shard in _six_gate_v1_fa_checks rather than sliced per tile over
+# remote device backends.
+_V1FA_SHARD_FETCH_MAX_BYTES = 512 << 20
 _V1FA_DB_PER_BIT = 10.0 * math.log10(2.0)
 # Resolve deadzones (dz16, dz32) as multiples of eps_r**2, by the byte width of
 # one real component of r. A 1-byte format keeps small deadzones, so that the
@@ -2716,7 +2750,15 @@ def _v1fa_ratio_db(num: np.ndarray, den: np.ndarray) -> np.ndarray:
 def _v1fa_min_db(num: np.ndarray, den: np.ndarray) -> float:
   if num.size == 0:
     return math.inf
-  return float(np.min(_v1fa_ratio_db(num, den)))
+  pos_den = den > 0.0
+  if not np.any(pos_den):
+    return math.inf
+  num_p = num[pos_den]
+  if not np.all(num_p > 0.0):
+    return -math.inf
+  den_p = den[pos_den]
+  with np.errstate(all="ignore"):
+    return float(np.min(_V1FA_DB_PER_BIT * (np.log2(num_p) - np.log2(den_p))))
 
 
 def _v1fa_corr_db(
@@ -2757,12 +2799,22 @@ def _v1fa_corr_scalar_db(var_r: float, var_c: float, err: float) -> float:
 
 def _v1fa_shifted_var(chunks: np.ndarray) -> np.ndarray:
   """Two-pass centered energy per window, after a shift by the window min."""
+  if chunks.shape[2] == 1:
+    c2 = chunks[:, :, 0]
+    d = c2 - np.min(c2, axis=1, keepdims=True)
+    d -= np.mean(d, axis=1, keepdims=True)
+    d *= d
+    return np.sum(d, axis=1)
   d = chunks - np.min(chunks, axis=1, keepdims=True)
-  return np.sum(np.square(d - np.mean(d, axis=1, keepdims=True)), (1, 2))
+  d -= np.mean(d, axis=1, keepdims=True)
+  d *= d
+  return np.sum(d, (1, 2))
 
 
 def _v1fa_nonzero(chunks: np.ndarray) -> np.ndarray:
   """Count of elements with a nonzero component, per window."""
+  if chunks.shape[2] == 1:
+    return np.count_nonzero(chunks[:, :, 0], axis=1)
   return np.sum(np.max(np.abs(chunks), axis=2) > 0.0, axis=1)
 
 
@@ -3004,12 +3056,13 @@ def _v1fa_prepare(
   if not fin.size or (not all_f and not np.any(fin)):
     return None, 0.0
   sh = ctx.shift
-  with np.errstate(all="ignore"):
-    ref_u, cand_u = np.ldexp(rc, -sh), np.ldexp(cc, -sh)
+  ref_u = sqnr_stats.scale_pow2(rc, sh)
+  cand_u = sqnr_stats.scale_pow2(cc, sh)
   if not all_f:
     ref_u, cand_u = np.where(fin, ref_u, 0.0), np.where(fin, cand_u, 0.0)
   err_u = cand_u - ref_u
-  if float(np.max(np.abs(err_u))) == 0.0:
+  abs_err = np.abs(err_u)
+  if float(np.max(abs_err)) == 0.0:
     return None, 0.0
   has_slack = leaf.ulp or leaf.int_grid
   if leaf.ulp:
@@ -3019,11 +3072,14 @@ def _v1fa_prepare(
         err_u,
         _V1Slack(mant_bits=leaf.c_bits, min_ulp=leaf.c_min_ulp),
         sh,
+        abs_err=abs_err,
     )
   elif leaf.int_grid:
-    slack = _v1_excess(ref_u, cand_u, err_u, _V1Slack(mant_bits=None), sh)
+    slack = _v1_excess(
+        ref_u, cand_u, err_u, _V1Slack(mant_bits=None), sh, abs_err=abs_err
+    )
   else:
-    slack = np.abs(err_u)
+    slack = abs_err
   leak = (
       _V1FA_ZERO_LEAK_EPS * leaf.c_eps
       if leaf.wider and leaf.c_bits <= _V1_SLACK_MAX_MANT_BITS
@@ -3032,7 +3088,7 @@ def _v1fa_prepare(
   if leak > 0.0 and math.sqrt(max(ctx.gmsq, 0.0)) < (
       _V1FA_ZERO_LEAK_RMS_EPS * leaf.c_eps
   ):
-    leaked = np.maximum(np.abs(err_u) - leak, 0.0)
+    leaked = np.maximum(abs_err - leak, 0.0)
     slack = np.where((ref_u == 0.0) & (leaked < slack), leaked, slack)
     has_slack = True
   peak = (
@@ -3086,14 +3142,18 @@ def _v1fa_peak(
     y_mag = np.hypot(ref_u[..., 0], ref_u[..., 1])
   if not float(np.max(e_mag)) > 0.0:
     return 0.0
-  if gmsq <= 0.0 and float(np.max(y_mag)) == 0.0:
-    return math.inf
-  denom = np.maximum(y_mag, math.sqrt(gmsq) if gmsq > 0.0 else 0.0)
-  with np.errstate(all="ignore"):
-    ratio = np.where(
-        e_mag > 0.0, np.where(denom > 0.0, e_mag / denom, math.inf), 0.0
-    )
-  max_rel = float(np.max(ratio))
+  if gmsq > 0.0:
+    rms = math.sqrt(gmsq)
+    with np.errstate(all="ignore"):
+      max_rel = float(np.max(e_mag / np.maximum(y_mag, rms)))
+  else:
+    if float(np.max(y_mag)) == 0.0:
+      return math.inf
+    with np.errstate(all="ignore"):
+      ratio = np.where(
+          e_mag > 0.0, np.where(y_mag > 0.0, e_mag / y_mag, math.inf), 0.0
+      )
+    max_rel = float(np.max(ratio))
   lp = (
       math.log10(max_rel) + target_db / 20.0
       if math.isfinite(max_rel)
@@ -3221,13 +3281,18 @@ def _v1fa_window_corr(
       quantized-oracle correlation is below this are not checked.
     acc: Collects the worst correlation. Updated in place.
   """
-  y_win = _window_chunks(rows[0], w)[sel]
+  all_sel = bool(np.all(sel))
+  y_chunks = _window_chunks(rows[0], w)
+  y_win = y_chunks if all_sel else y_chunks[sel]
   y_var = _v1fa_shifted_var(y_win)
-  c_win = _window_chunks(tile.flat(tile.cand, axis, mask), w)[sel]
+  c_chunks = _window_chunks(tile.flat(tile.cand, axis, mask), w)
+  c_win = c_chunks if all_sel else c_chunks[sel]
+  e_chunks = _window_chunks(rows[1], w)
+  e_win = e_chunks if all_sel else e_chunks[sel]
   corr = _v1fa_corr_db(
       y_var,
       _v1fa_shifted_var(c_win),
-      _v1fa_shifted_var(_window_chunks(rows[1], w)[sel]),
+      _v1fa_shifted_var(e_win),
   )
   if not float(np.min(corr)) < floor_db:
     return
@@ -3528,12 +3593,14 @@ def _v1fa_slices(
 
 def _v1fa_mix(t: np.ndarray) -> np.ndarray:
   """2D mixed second difference over axes 1 and 2."""
-  return (t[:, 1:, 1:] - t[:, 1:, :-1]) - (t[:, :-1, 1:] - t[:, :-1, :-1])
+  dh = t[:, :, 1:] - t[:, :, :-1]
+  return dh[:, 1:, :] - dh[:, :-1, :]
 
 
 def _v1fa_plaquette_sum(t: np.ndarray, sel: np.ndarray | None) -> float:
   """Quarter of the squared 2D second differences of t, over sel or all."""
-  vals = np.square(_v1fa_mix(t))
+  vals = _v1fa_mix(t)
+  vals *= vals
   if sel is not None:
     vals = np.where(sel[..., None], vals, 0.0)
   return 0.25 * float(np.sum(vals))
@@ -3918,21 +3985,26 @@ def _v1fa_input_delta(
     psi = _input_view_shift(ctx, view)
     if psi is None:
       continue
-    rsig = dsig = csig = derr = 0.0
-    for s_i, d_sl in ctx.disjoint_tiles:
-      rc = as_real(read(pairs[s_i][0], d_sl))
-      if not np.any(m := np.isfinite(rc)):
-        continue
-      vc = as_real(read(view[s_i], d_sl))
-      cc = as_real(read(pairs[s_i][1], d_sl))
-      t_rsig, t_dsig, t_derr = sqnr_stats.v1_delta_tile(rc, m, vc, cc, psi)
-      rsig += t_rsig
-      dsig += t_dsig
-      derr += t_derr
-      if need_csig:
-        csig += float(
-            np.sum(np.square(np.ldexp(cc[m], -psi) - np.ldexp(vc[m], -psi)))
-        )
+    csig = 0.0
+    if not need_csig:
+      rsig, dsig, derr = _v1_delta_sums(ctx, view, psi)
+    else:
+      rsig = dsig = derr = 0.0
+      for s_i, d_sl in ctx.disjoint_tiles:
+        rc = as_real(read(pairs[s_i][0], d_sl))
+        m = np.isfinite(rc)
+        all_m = bool(rc.size and np.all(m))
+        if not all_m and not np.any(m):
+          continue
+        vc = as_real(read(view[s_i], d_sl))
+        cc = as_real(read(pairs[s_i][1], d_sl))
+        ru = sqnr_stats.scale_pow2(rc if all_m else rc[m], psi)
+        vu = sqnr_stats.scale_pow2(vc if all_m else vc[m], psi)
+        cu = sqnr_stats.scale_pow2(cc if all_m else cc[m], psi)
+        rsig += float(np.sum(np.square(ru)))
+        dsig += float(np.sum(np.square(ru - vu)))
+        derr += float(np.sum(np.square(cu - ru)))
+        csig += float(np.sum(np.square(cu - vu)))
     in_db = math.inf if dsig == 0.0 else _v1fa_db(rsig, dsig)
     if dsig == 0.0:
       d_db = math.inf if derr == 0.0 else -math.inf
@@ -4013,14 +4085,23 @@ def _six_gate_v1_fa_checks(
   raw = eff = quiet = math.inf
   peak = 0.0
   for ref, cand in ctx.pairs:
-    shape = _shape_dtype(ref, ctx.read)[0]
-    for only_axes, tiles in _v1fa_tile_runs(
-        shape, ctx.block_size, _V1FA_TILE_ELEMENTS
+    shape, r_dt = _shape_dtype(ref, ctx.read)
+    c_dt = _shape_dtype(cand, ctx.read)[1]
+    runs = _v1fa_tile_runs(shape, ctx.block_size, _V1FA_TILE_ELEMENTS)
+    tile_read = ctx.read
+    if (
+        ctx.runner is not None
+        and sum(len(tiles) for _, tiles in runs) > 1
+        and math.prod(shape) * (r_dt.itemsize + c_dt.itemsize)
+        <= _V1FA_SHARD_FETCH_MAX_BYTES
     ):
+      ref, cand = ctx.read(ref, ()), ctx.read(cand, ())
+      tile_read = default_read
+    for only_axes, tiles in runs:
       for sl in tiles:
         t_raw, t_eff, t_quiet, t_peak = _v1fa_tile(
-            ctx.read(ref, sl),
-            ctx.read(cand, sl),
+            tile_read(ref, sl),
+            tile_read(cand, sl),
             ctx,
             leaf,
             fl,

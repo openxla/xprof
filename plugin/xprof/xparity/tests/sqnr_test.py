@@ -2378,6 +2378,234 @@ class SixGateV1FormatAwareTest(parameterized.TestCase):
         with_atol.failed_reasons, ("output: min_block_sqnr_db 45.65 < 48.58",)
     )
 
+  @parameterized.product(
+      mant_bits=(0, 7, 10, 1022, 1023),
+      floor=(
+          0.0,
+          math.ldexp(1.0, -1074),
+          math.ldexp(1.0, -1040),
+          math.ldexp(1.0, -1022),
+          math.ldexp(1.0, -100),
+      ),
+  )
+  def test_f64_ulp_matches_frexp_ldexp_bit_for_bit(
+      self, mant_bits: int, floor: float
+  ):
+    fi = np.finfo(np.float64)
+    boundary = math.ldexp(1.0, -1022 + mant_bits)
+    min_abs = np.array(
+        [
+            0.0,
+            -0.0,
+            fi.smallest_subnormal,
+            math.ldexp(1.0, -1023),
+            float(np.nextafter(fi.smallest_normal, 0.0)),
+            fi.smallest_normal,
+            float(np.nextafter(boundary, 0.0)),
+            boundary,
+            float(np.nextafter(boundary, np.inf)),
+            fi.max,
+        ],
+        dtype=np.float64,
+    )
+    got = sqnr._f64_ulp(min_abs, mant_bits, floor)
+    with np.errstate(under="ignore"):
+      ref_ulp = np.ldexp(1.0, np.frexp(min_abs)[1] - (mant_bits + 1))
+      want = np.where(min_abs > 0.0, np.maximum(ref_ulp, floor), floor)
+    self.assertEqual(got.dtype, np.float64)
+    np.testing.assert_array_equal(got.view(np.uint64), want.view(np.uint64))
+
+  def _make_delta_runner(self, kernel_dtype: str | None) -> Any:
+    stats = sqnr.sqnr_stats
+    runner = mock.create_autospec(stats.DeviceRunner, instance=True)
+    runner.kernel_dtype.return_value = kernel_dtype
+
+    def start_view_max(dt: str, r: Any, x: Any, sl: tuple[slice, ...]) -> Any:
+      del dt
+      val = stats.view_max_tile(
+          sqnr.as_real(sqnr.default_read(r, sl)),
+          sqnr.as_real(sqnr.default_read(x, sl)),
+      )
+      return stats.Pending(val, lambda res: res)
+
+    def start_v1_delta(
+        dt: str, r: Any, x: Any, c: Any, sl: tuple[slice, ...], psi: int
+    ) -> Any:
+      del dt
+      rc = sqnr.as_real(sqnr.default_read(r, sl))
+      mask = np.isfinite(rc)
+      if not np.any(mask):
+        val = None
+      else:
+        val = stats.v1_delta_tile(
+            rc,
+            mask,
+            sqnr.as_real(sqnr.default_read(x, sl)),
+            sqnr.as_real(sqnr.default_read(c, sl)),
+            psi,
+        )
+      return stats.Pending(val, lambda res: res)
+
+    runner.start_view_max.side_effect = start_view_max
+    runner.start_v1_delta.side_effect = start_v1_delta
+    runner.finish.side_effect = lambda pending: [
+        p.finish(p.out) for p in pending
+    ]
+    return runner
+
+  def test_v1fa_input_delta_device_dispatch_and_fallback(self):
+    rng = np.random.default_rng(11)
+    ref = rng.standard_normal((64, 96)).astype(np.float32)
+    view = (ref - 0.1 * rng.standard_normal((64, 96))).astype(np.float32)
+    cand = (ref + 1e-3 * rng.standard_normal((64, 96))).astype(np.float32)
+    pairs = [(ref[:32], cand[:32]), (ref[32:], cand[32:])]
+    views = [[view[:32], view[32:]]]
+    cfg = sqnr.SqnrConfig.six_gate_v1_scaled(min_sqnr_db=44.0)
+    host_ctx = sqnr._build_context(
+        pairs, sqnr.default_read, views, 44.0, sqnr.PrecisionSpec()
+    )
+    leaf = sqnr._v1fa_leaf(host_ctx, cfg)
+    self.assertFalse(leaf.ulp or leaf.int_grid)
+    want = sqnr._v1fa_input_delta(host_ctx, leaf, "output")
+    self.assertIsNotNone(want[0])
+
+    # Dispatch through start_v1_delta without reading host tiles.
+    device_runner = self._make_delta_runner("float64")
+    forbid_read = mock.Mock(side_effect=AssertionError("unexpected host read"))
+    device_ctx = dataclasses.replace(
+        host_ctx, read=forbid_read, runner=device_runner
+    )
+    got_device = sqnr._v1fa_input_delta(device_ctx, leaf, "output")
+    self.assertEqual(got_device, want)
+    self.assertLen(
+        device_runner.start_v1_delta.call_args_list,
+        len(host_ctx.disjoint_tiles),
+    )
+    forbid_read.assert_not_called()
+
+    # Fall back to host tile reads when kernel_dtype returns None.
+    fallback_runner = self._make_delta_runner(None)
+    spy_read = mock.Mock(wraps=sqnr.default_read)
+    fallback_ctx = dataclasses.replace(
+        host_ctx, read=spy_read, runner=fallback_runner
+    )
+    got_fallback = sqnr._v1fa_input_delta(fallback_ctx, leaf, "output")
+    self.assertEqual(got_fallback, want)
+    fallback_runner.start_v1_delta.assert_not_called()
+    self.assertGreater(spy_read.call_count, 0)
+
+  def test_v1fa_input_delta_need_csig_stays_on_host(self):
+    rng = np.random.default_rng(12)
+    ref = rng.standard_normal((64, 96)).astype(np.float32)
+    view = (ref - 0.1 * rng.standard_normal((64, 96))).astype(np.float32)
+    # Include one non finite element on the second shard to cover both mask
+    # branches inside the need_csig host loop.
+    ref[40, 10] = np.nan
+    honest = (ref + 1e-3 * rng.standard_normal((64, 96))).astype(np.float32)
+    passthrough = view.copy()
+    passthrough[40, 10] = np.nan
+    cfg = sqnr.SqnrConfig.six_gate_v1_scaled(min_sqnr_db=20.0)
+    for label, cand in (("honest", honest), ("passthrough", passthrough)):
+      with self.subTest(label):
+        pairs = [(ref[:32], cand[:32]), (ref[32:], cand[32:])]
+        views = [[view[:32], view[32:]]]
+        host_ctx = sqnr._build_context(
+            pairs, sqnr.default_read, views, 20.0, sqnr.PrecisionSpec()
+        )
+        leaf = dataclasses.replace(sqnr._v1fa_leaf(host_ctx, cfg), ulp=True)
+        want = sqnr._v1fa_input_delta(host_ctx, leaf, "output")
+        runner = self._make_delta_runner("float64")
+        device_ctx = dataclasses.replace(host_ctx, runner=runner)
+        got = sqnr._v1fa_input_delta(device_ctx, leaf, "output")
+        self.assertEqual(got, want)
+        runner.start_v1_delta.assert_not_called()
+        if label == "honest":
+          self.assertEqual(got[1], [])
+        else:
+          self.assertNotEmpty(got[1])
+
+  @parameterized.named_parameters(
+      ("plain_shard", False),
+      ("boxed_tile_source", True),
+  )
+  def test_v1fa_shard_prefetch_and_tiled_fallback(self, boxed: bool):
+    rng = np.random.default_rng(13)
+    ref_arr = rng.standard_normal((128, 64)).astype(np.float32)
+    cand_arr = (ref_arr + 2e-3 * rng.standard_normal((128, 64))).astype(
+        np.float32
+    )
+    box = ((16, 144), (16, 80))
+    if boxed:
+      # Put distinct sentinel values outside the box to verify box slicing.
+      backing_ref = np.full((160, 96), 1e6, dtype=np.float32)
+      backing_cand = np.full((160, 96), -1e6, dtype=np.float32)
+      backing_ref[16:144, 16:80] = ref_arr
+      backing_cand[16:144, 16:80] = cand_arr
+      ref_op: Any = sqnr.sqnr_stats.TileSource(backing_ref, box=box)
+      cand_op: Any = sqnr.sqnr_stats.TileSource(backing_cand, box=box)
+    else:
+      backing_ref, backing_cand = ref_arr, cand_arr
+      ref_op, cand_op = ref_arr, cand_arr
+    cfg = sqnr.SqnrConfig.six_gate_v1_scaled()
+    runs = sqnr._v1fa_tile_runs(ref_arr.shape, cfg.block_size, 2048)
+    tile_count = sum(len(tiles) for _, tiles in runs)
+    self.assertGreater(tile_count, 1)
+    combined_bytes = ref_arr.nbytes + cand_arr.nbytes
+    host_ctx = sqnr._build_context(
+        [(ref_arr, cand_arr)], sqnr.default_read, (), 44.0, sqnr.PrecisionSpec()
+    )
+    shard_ctx = sqnr._build_context(
+        [(ref_op, cand_op)], sqnr.default_read, (), 44.0, sqnr.PrecisionSpec()
+    )
+    with mock.patch.object(sqnr, "_V1FA_TILE_ELEMENTS", 2048):
+      want = sqnr._six_gate_v1_fa_checks(host_ctx, cfg, "output")
+
+      raw_calls: list[tuple[Any, tuple[slice, ...]]] = []
+
+      def raw_read(x: Any, sl: tuple[slice, ...]) -> np.ndarray:
+        raw_calls.append((x, sl))
+        return sqnr.default_read(x, sl)
+
+      wrapped_read = sqnr._reader(raw_read)
+      ctx_calls: list[tuple[Any, tuple[slice, ...]]] = []
+
+      def spy_read(x: Any, sl: tuple[slice, ...]) -> np.ndarray:
+        ctx_calls.append((x, sl))
+        return wrapped_read(x, sl)
+
+      runner = mock.create_autospec(sqnr.sqnr_stats.DeviceRunner, instance=True)
+      device_ctx = dataclasses.replace(shard_ctx, read=spy_read, runner=runner)
+
+      with mock.patch.object(
+          sqnr, "_V1FA_SHARD_FETCH_MAX_BYTES", combined_bytes
+      ):
+        got_prefetch = sqnr._six_gate_v1_fa_checks(device_ctx, cfg, "output")
+      self.assertEqual(got_prefetch, want)
+      self.assertEqual([sl for x, sl in ctx_calls if x is ref_op], [()])
+      self.assertEqual([sl for x, sl in ctx_calls if x is cand_op], [()])
+      if boxed:
+        want_box = [(slice(16, 144), slice(16, 80))]
+        self.assertEqual(
+            [sl for x, sl in raw_calls if x is backing_ref], want_box
+        )
+        self.assertEqual(
+            [sl for x, sl in raw_calls if x is backing_cand], want_box
+        )
+
+      ctx_calls.clear()
+      raw_calls.clear()
+      with mock.patch.object(
+          sqnr, "_V1FA_SHARD_FETCH_MAX_BYTES", combined_bytes - 1
+      ):
+        got_tiled = sqnr._six_gate_v1_fa_checks(device_ctx, cfg, "output")
+      self.assertEqual(got_tiled, want)
+      ref_slices = [sl for x, sl in ctx_calls if x is ref_op]
+      cand_slices = [sl for x, sl in ctx_calls if x is cand_op]
+      self.assertLen(ref_slices, tile_count)
+      self.assertLen(cand_slices, tile_count)
+      self.assertNotIn((), ref_slices)
+      self.assertNotIn((), cand_slices)
+
 
 if __name__ == "__main__":
   absltest.main()

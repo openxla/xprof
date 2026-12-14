@@ -1017,6 +1017,10 @@ class Timeline {
       absl::AnyInvocable<void(absl::string_view, const EventData&) const>;
   using RedrawCallback = absl::AnyInvocable<void()>;
   using TrackOrderChangedCallback = absl::AnyInvocable<void(absl::string_view)>;
+  // Invoked with the new expansion states of the tracks that the user expanded
+  // or collapsed.
+  using ExpandedStatesChangedCallback =
+      absl::AnyInvocable<void(const ExpandedStateMap&)>;
 
   Timeline(ColorPalette& palette) : palette_(palette) {}
   // This is necessary because MockTimeline in the tests inherits from Timeline.
@@ -1453,6 +1457,13 @@ class Timeline {
   // of its default state.
   void set_saved_expanded_states(ExpandedStateMap states) {
     saved_expanded_states_ = std::move(states);
+  }
+
+  // Registers a callback invoked with the new expansion states whenever the
+  // user expands or collapses tracks.
+  void set_expanded_states_changed_callback(
+      ExpandedStatesChangedCallback callback) {
+    expanded_states_changed_callback_ = std::move(callback);
   }
 
   // Returns the expansion states to restore when data is loaded: the states of
@@ -2392,6 +2403,11 @@ class Timeline {
                                      const ImVec2& tracks_start_screen_pos,
                                      Pixel content_region_avail_width);
 
+  // Saves the current expansion states of the groups at `group_indices`, which
+  // the user just expanded or collapsed, and reports them to
+  // `expanded_states_changed_callback_`.
+  void SaveExpandedStates(absl::Span<const int> group_indices);
+
   // --- Track reordering ----------------------------------------------------
   // Recomputes `group_reorderable_` from the sections of `flattened_groups_`,
   // which must be built from `data`.
@@ -3146,6 +3162,8 @@ class Timeline {
   // The expansion states that the user chose, by track. See
   // set_saved_expanded_states().
   ExpandedStateMap saved_expanded_states_;
+  // See set_expanded_states_changed_callback().
+  ExpandedStatesChangedCallback expanded_states_changed_callback_;
   // Whether each group has a drag handle (see IsGroupReorderable). Precomputed
   // in UpdateLevelPositions.
   std::vector<bool> group_reorderable_;

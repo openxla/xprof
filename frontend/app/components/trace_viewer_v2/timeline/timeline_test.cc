@@ -3051,6 +3051,90 @@ TEST(TimelineTest, RevealEventExpandsCollapsedTracks) {
   EXPECT_TRUE(timeline.timeline_data().groups[1].expanded);
 }
 
+TEST(TimelineTest, RevealEventReportsExpandedStatesOfTracksItExpands) {
+  ColorPalette palette = ColorPalette::Default();
+  Timeline timeline(palette);
+  FlameChartTimelineData data;
+  data.groups.push_back({.name = "Process 1",
+                         .start_level = 0,
+                         .nesting_level = kProcessNestingLevel,
+                         .expanded = false,
+                         .pid = 1});
+  data.groups.push_back({.name = "Thread 1",
+                         .start_level = 1,
+                         .nesting_level = kThreadNestingLevel,
+                         .expanded = false,
+                         .parent_index = 0,
+                         .pid = 1,
+                         .tid = 1});
+  // "Thread 1" has two levels, so it can be collapsed.
+  data.level_offsets = {0, 0, 1, 1};
+  data.level_event_indices = {0};
+  data.entry_names.push_back("event0");
+  data.entry_levels.push_back(1);
+  data.entry_start_times.push_back(50.0);
+  data.entry_total_times.push_back(10.0);
+  timeline.SetTimelineData(std::move(data));
+  timeline.set_data_time_range({0.0, 100.0});
+  timeline.SetVisibleRange({0.0, 100.0});
+  std::vector<ExpandedStateMap> reported_states;
+  timeline.set_expanded_states_changed_callback(
+      [&reported_states](const ExpandedStateMap& states) {
+        reported_states.push_back(states);
+      });
+
+  timeline.RevealEvent(0);
+  // The tracks are expanded already, so nothing changes the second time.
+  timeline.RevealEvent(0);
+
+  EXPECT_THAT(
+      reported_states,
+      ElementsAre(UnorderedElementsAre(
+          Pair(ExpandedStateKey{{kProcessNestingLevel, "Process 1", ""},
+                                /*is_async=*/false},
+               true),
+          Pair(ExpandedStateKey{MakeThreadGroupKey("Process 1", "Thread 1"),
+                                /*is_async=*/false},
+               true))));
+}
+
+TEST(TimelineTest, RevealEventDoesNotReportStateOfTrackThatCannotBeCollapsed) {
+  ColorPalette palette = ColorPalette::Default();
+  Timeline timeline(palette);
+  FlameChartTimelineData data;
+  data.groups.push_back({.name = "Process 1",
+                         .start_level = 0,
+                         .nesting_level = kProcessNestingLevel,
+                         .expanded = true,
+                         .pid = 1});
+  // The single-level track cannot be collapsed, but its state is collapsed.
+  data.groups.push_back({.name = "Thread 1",
+                         .start_level = 1,
+                         .nesting_level = kThreadNestingLevel,
+                         .expanded = false,
+                         .parent_index = 0,
+                         .pid = 1,
+                         .tid = 1});
+  data.level_offsets = {0, 0, 1};
+  data.level_event_indices = {0};
+  data.entry_names.push_back("event0");
+  data.entry_levels.push_back(1);
+  data.entry_start_times.push_back(50.0);
+  data.entry_total_times.push_back(10.0);
+  timeline.SetTimelineData(std::move(data));
+  timeline.set_data_time_range({0.0, 100.0});
+  timeline.SetVisibleRange({0.0, 100.0});
+  std::vector<ExpandedStateMap> reported_states;
+  timeline.set_expanded_states_changed_callback(
+      [&reported_states](const ExpandedStateMap& states) {
+        reported_states.push_back(states);
+      });
+
+  timeline.RevealEvent(0);
+
+  EXPECT_THAT(reported_states, IsEmpty());
+}
+
 TEST(TimelineTest, RevealEventInvalidIndex) {
   ColorPalette palette = ColorPalette::Default();
   Timeline timeline(palette);
@@ -12061,6 +12145,71 @@ void ClickFirstTrackName(const std::function<void()>& simulate_frame) {
   simulate_frame();
 }
 
+TEST_F(RealTimelineImGuiFixture, ClickTrackNameReportsItsNewExpandedState) {
+  timeline_.SetTimelineData(CreateExpandableThreadTrackData());
+  std::vector<ExpandedStateMap> reported_states;
+  timeline_.set_expanded_states_changed_callback(
+      [&reported_states](const ExpandedStateMap& states) {
+        reported_states.push_back(states);
+      });
+  SimulateFrame();
+
+  // Collapses the track, and then expands it again.
+  ClickFirstTrackName([this] { SimulateFrame(); });
+  ClickFirstTrackName([this] { SimulateFrame(); });
+
+  const ExpandedStateKey track{{kThreadNestingLevel, "Expandable Track", ""},
+                               /*is_async=*/false};
+  EXPECT_THAT(reported_states,
+              ElementsAre(UnorderedElementsAre(Pair(track, false)),
+                          UnorderedElementsAre(Pair(track, true))));
+}
+
+TEST_F(RealTimelineImGuiFixture,
+       ClickTecTrackNameReportsItsStateUnderBothLayoutKeys) {
+  FlameChartTimelineData data = CreateExpandableThreadTrackData();
+  data.groups[0].name = "TEC 0";
+  timeline_.SetTimelineData(std::move(data));
+  std::vector<ExpandedStateMap> reported_states;
+  timeline_.set_expanded_states_changed_callback(
+      [&reported_states](const ExpandedStateMap& states) {
+        reported_states.push_back(states);
+      });
+  SimulateFrame();
+
+  ClickFirstTrackName([this] { SimulateFrame(); });
+
+  // "TEC 0" is the only TEC track, so it is a thread. With several TEC tracks,
+  // it would be a sub-track of "TEC Tracks".
+  const ExpandedStateKey as_thread{MakeThreadGroupKey("", "TEC 0"),
+                                   /*is_async=*/false};
+  const ExpandedStateKey as_sub_track{MakeTecSubTrackKey("", "TEC 0"),
+                                      /*is_async=*/false};
+  EXPECT_THAT(reported_states,
+              ElementsAre(UnorderedElementsAre(Pair(as_thread, false),
+                                               Pair(as_sub_track, false))));
+  timeline_.ResetForNewDataset();
+  EXPECT_THAT(
+      timeline_.GetExpandedStatesToRestore(),
+      UnorderedElementsAre(Pair(as_thread, false), Pair(as_sub_track, false)));
+}
+
+TEST_F(RealTimelineImGuiFixture, ExpandedStateSetByUserIsRestoredForNewData) {
+  timeline_.SetTimelineData(CreateExpandableThreadTrackData());
+  SimulateFrame();
+  ClickFirstTrackName([this] { SimulateFrame(); });
+  ASSERT_FALSE(timeline_.timeline_data().groups[0].expanded);
+
+  timeline_.ResetForNewDataset();
+
+  EXPECT_THAT(
+      timeline_.GetExpandedStatesToRestore(),
+      UnorderedElementsAre(
+          Pair(ExpandedStateKey{{kThreadNestingLevel, "Expandable Track", ""},
+                                /*is_async=*/false},
+               false)));
+}
+
 TEST_F(RealTimelineImGuiFixture, AnimatedCollapseFoldsRowThenSettles) {
   timeline_.set_animations_enabled(true);
   ImGui::GetIO().DeltaTime = 1.0f / 60.0f;
@@ -12586,6 +12735,47 @@ TEST_F(RealTimelineImGuiFixture,
   SimulateFrame();
 
   EXPECT_TRUE(timeline_.timeline_data().groups[0].expanded);
+}
+
+TEST_F(RealTimelineImGuiFixture,
+       ClickProcessTrackHeaderTimelineAreaReportsItsNewExpandedState) {
+  FlameChartTimelineData data;
+  data.entry_levels = {0};
+  data.entry_total_times = {10.0};
+  data.entry_self_times = {10.0};
+  data.entry_start_times = {0.0};
+  data.entry_names = {"event"};
+  data.groups = {{.type = Group::Type::kFlame,
+                  .name = "Process Group",
+                  .start_level = 0,
+                  .nesting_level = kProcessNestingLevel,
+                  .expanded = true,
+                  .has_children = true}};
+  data.level_offsets = {0, 1, 1};
+  data.level_event_indices = {0};
+  timeline_.SetTimelineData(data);
+  timeline_.set_mouse_mode(MouseMode::kSelect);
+  std::vector<ExpandedStateMap> reported_states;
+  timeline_.set_expanded_states_changed_callback(
+      [&reported_states](const ExpandedStateMap& states) {
+        reported_states.push_back(states);
+      });
+  SimulateFrame();
+
+  // Click the header of the process in the timeline area to collapse it.
+  ImGuiIO& io = ImGui::GetIO();
+  io.MousePos = ImVec2(GetTimelineStartX() + 100.0f, 34.0f);
+  SimulateFrame();
+  io.AddMouseButtonEvent(0, true);
+  SimulateFrame();
+  io.AddMouseButtonEvent(0, false);
+  SimulateFrame();
+
+  EXPECT_THAT(reported_states,
+              ElementsAre(UnorderedElementsAre(Pair(
+                  ExpandedStateKey{{kProcessNestingLevel, "Process Group", ""},
+                                   /*is_async=*/false},
+                  false))));
 }
 
 TEST_F(RealTimelineImGuiFixture,
@@ -24086,6 +24276,79 @@ TEST_F(RealTimelineImGuiFixture, MixedProcessExpansionStatesExpandAllFirst) {
   SimulateFrame();
   EXPECT_FALSE(timeline_.timeline_data().groups[0].expanded);
   EXPECT_FALSE(timeline_.timeline_data().groups[2].expanded);
+}
+
+TEST_F(RealTimelineImGuiFixture, ExpandAllReportsExpandedStatesOfProcesses) {
+  FlameChartTimelineData data;
+  data.entry_levels = {0};
+  data.entry_total_times = {10.0};
+  data.entry_self_times = {10.0};
+  data.entry_start_times = {0.0};
+  data.entry_names = {"e0"};
+  data.groups = {{.type = Group::Type::kFlame,
+                  .name = "Process A",
+                  .start_level = 0,
+                  .nesting_level = kProcessNestingLevel,
+                  .expanded = true,
+                  .child_indices = {1},
+                  .has_children = true},
+                 {.type = Group::Type::kFlame,
+                  .name = "Thread A1",
+                  .start_level = 0,
+                  .nesting_level = kThreadNestingLevel,
+                  .expanded = true,
+                  .parent_index = 0},
+                 {.type = Group::Type::kFlame,
+                  .name = "Process B",
+                  .start_level = 1,
+                  .nesting_level = kProcessNestingLevel,
+                  .expanded = false,
+                  .child_indices = {3},
+                  .has_children = true},
+                 {.type = Group::Type::kFlame,
+                  .name = "Thread B1",
+                  .start_level = 1,
+                  .nesting_level = kThreadNestingLevel,
+                  .expanded = true,
+                  .parent_index = 2}};
+  data.level_offsets = {0, 1, 1};
+  data.level_event_indices = {0};
+  timeline_.set_track_management_enabled(true);
+  timeline_.SetTimelineData(data);
+  std::vector<ExpandedStateMap> reported_states;
+  timeline_.set_expanded_states_changed_callback(
+      [&reported_states](const ExpandedStateMap& states) {
+        reported_states.push_back(states);
+      });
+  SimulateFrame();
+  const ExpandedStateKey process_a{{kProcessNestingLevel, "Process A", ""},
+                                   /*is_async=*/false};
+  const ExpandedStateKey process_b{{kProcessNestingLevel, "Process B", ""},
+                                   /*is_async=*/false};
+
+  // With mixed states, the first click expands "Process B" and the second
+  // click collapses both processes. Each click reports both processes.
+  ImGuiIO& io = ImGui::GetIO();
+  const float all_header_y = kRulerHeight +
+                             timeline_.get_header_all_offset_for_test() +
+                             kVirtualHeaderHeight * 0.5f;
+  io.MousePos = ImVec2(std::round(HideButtonCenterX(timeline_.GetLabelWidth())),
+                       all_header_y);
+  SimulateFrame();
+  io.AddMouseButtonEvent(0, true);
+  SimulateFrame();
+  io.AddMouseButtonEvent(0, false);
+  SimulateFrame();
+  io.AddMouseButtonEvent(0, true);
+  SimulateFrame();
+  io.AddMouseButtonEvent(0, false);
+  SimulateFrame();
+
+  EXPECT_THAT(reported_states,
+              ElementsAre(UnorderedElementsAre(Pair(process_a, true),
+                                               Pair(process_b, true)),
+                          UnorderedElementsAre(Pair(process_a, false),
+                                               Pair(process_b, false))));
 }
 
 TEST_F(RealTimelineImGuiFixture, SectionIsolationBetweenPinnedHiddenAndAll) {

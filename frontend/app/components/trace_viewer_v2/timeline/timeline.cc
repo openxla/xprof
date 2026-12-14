@@ -4817,13 +4817,17 @@ void Timeline::HandleCollapseExpandAllClick(const Group* header_group,
                                             bool& section_expanded) {
   const Pixel scroll_y = ImGui::GetScrollY();
   const Pixel viewport_bottom = scroll_y + ImGui::GetWindowHeight();
+  std::vector<int> section_processes;
   auto it = absl::c_find(flattened_groups_, header_group);
   if (it != flattened_groups_.end()) {
     for (++it; it != flattened_groups_.end() && !IsVirtualHeader(*it); ++it) {
       if ((*it)->nesting_level != kProcessNestingLevel) continue;
       const int group_idx = GetGroupIndex(*it);
-      if (IsGroupExpandable(group_idx, timeline_data_) &&
-          timeline_data_.groups[group_idx].expanded != target_expanded) {
+      if (!IsGroupExpandable(group_idx, timeline_data_)) continue;
+      // A process that is already in the target state is saved too: it may be
+      // in that state only by default.
+      section_processes.push_back(group_idx);
+      if (timeline_data_.groups[group_idx].expanded != target_expanded) {
         if (animations_enabled_) {
           animate_next_layout_ = true;
         }
@@ -4837,6 +4841,7 @@ void Timeline::HandleCollapseExpandAllClick(const Group* header_group,
       }
     }
   }
+  SaveExpandedStates(section_processes);
   if (target_expanded && !section_expanded) {
     BeginExpandToggleMotion(header_id, false);
     section_expanded = true;
@@ -5077,6 +5082,7 @@ bool Timeline::DrawTrackRow(int group_index, const ImVec2& tracks_start_pos,
     if (expandable) {
       BeginExpandToggleMotion(group_index, group.expanded);
       group.expanded = !group.expanded;
+      SaveExpandedStates({group_index});
       needs_layout_update = true;
     } else {
       CopyTrackName(group_index);
@@ -5356,6 +5362,7 @@ bool Timeline::HandleProcessTrackHeaderClick(
     if (is_click) {
       BeginExpandToggleMotion(group_index, group.expanded);
       group.expanded = !group.expanded;
+      SaveExpandedStates({group_index});
       event_clicked_this_frame_ = true;
       return true;
     }
@@ -5931,9 +5938,15 @@ void Timeline::ExpandRelatedTracks(int event_index) {
 
   if (group_index != -1) {
     bool changed = false;
+    std::vector<int> groups_to_save;
     if (!timeline_data_.groups[group_index].expanded) {
       timeline_data_.groups[group_index].expanded = true;
       changed = true;
+      // A track that cannot be collapsed looks the same in both states, so its
+      // new state is not saved: it would replace a state that the user chose.
+      if (IsGroupExpandable(group_index, timeline_data_)) {
+        groups_to_save.push_back(group_index);
+      }
     }
     int current_nesting = timeline_data_.groups[group_index].nesting_level;
     for (int i = group_index - 1; i >= 0 && current_nesting > 0; --i) {
@@ -5941,11 +5954,13 @@ void Timeline::ExpandRelatedTracks(int event_index) {
         if (!timeline_data_.groups[i].expanded) {
           timeline_data_.groups[i].expanded = true;
           changed = true;
+          groups_to_save.push_back(i);
         }
         current_nesting = timeline_data_.groups[i].nesting_level;
       }
     }
     if (changed) {
+      SaveExpandedStates(groups_to_save);
       UpdateLevelPositions(timeline_data_);
       if (redraw_callback_) redraw_callback_();
     }
@@ -5979,6 +5994,33 @@ ExpandedStateMap Timeline::GetExpandedStatesToRestore() const {
     }
   }
   return states;
+}
+
+void Timeline::SaveExpandedStates(absl::Span<const int> group_indices) {
+  if (group_indices.empty()) return;
+  ExpandedStateMap states;
+  for (const int group_index : group_indices) {
+    const Group& group = timeline_data_.groups[group_index];
+    const ExpandedStateKey key{
+        GetScopedGroupKey(timeline_data_.groups, group_index), group.is_async};
+    states.insert_or_assign(key, group.expanded);
+    // The key of a sync TEC track depends on whether its process has one TEC
+    // track or several. Its state is saved under both keys, so that the latest
+    // choice of the user applies in both cases.
+    if (std::optional<GroupKey> other_key = MakeAlternateTecGroupKey(
+            timeline_data_.groups, static_cast<size_t>(group_index), key.group);
+        other_key.has_value()) {
+      states.insert_or_assign(
+          ExpandedStateKey{*std::move(other_key), /*is_async=*/false},
+          group.expanded);
+    }
+  }
+  for (const auto& [key, expanded] : states) {
+    saved_expanded_states_.insert_or_assign(key, expanded);
+  }
+  if (expanded_states_changed_callback_) {
+    expanded_states_changed_callback_(states);
+  }
 }
 
 void Timeline::HideTrack(absl::string_view name) {

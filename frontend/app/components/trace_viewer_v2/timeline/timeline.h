@@ -2860,6 +2860,10 @@ class Timeline {
   // Flag to track if an event was clicked in the current frame. This is used
   // to detect clicks in empty areas for deselection logic.
   bool event_clicked_this_frame_ = false;
+  // Whether the latest left mouse button press was on a close button, which
+  // handled it. Releasing that press is then not a click on the timeline under
+  // the button.
+  bool close_button_pressed_ = false;
 
   // Whether the user is currently dragging the mouse on the timeline.
   bool is_dragging_ = false;

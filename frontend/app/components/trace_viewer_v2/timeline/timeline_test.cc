@@ -12551,6 +12551,153 @@ TEST_F(RealTimelineImGuiFixture,
   EXPECT_EQ(timeline_.selected_event_index(), -1);
 }
 
+// Fixture for clicking the delete button of a selected time range, which is
+// drawn over the tracks right below the ruler.
+class TimeRangeDeleteButtonTest : public RealTimelineImGuiFixture {
+ protected:
+  // Shows an expanded process, whose header row is right below the ruler.
+  void SetExpandedProcess() {
+    FlameChartTimelineData data;
+    data.entry_levels = {0};
+    data.entry_total_times = {10.0};
+    data.entry_self_times = {10.0};
+    data.entry_start_times = {0.0};
+    data.entry_names = {"event"};
+    data.groups = {{.type = Group::Type::kFlame,
+                    .name = "Process Group",
+                    .start_level = 0,
+                    .nesting_level = kProcessNestingLevel,
+                    .expanded = true,
+                    .has_children = true}};
+    data.level_offsets = {0, 1, 1};
+    data.level_event_indices = {0};
+    timeline_.SetTimelineData(std::move(data));
+  }
+
+  // Shows a thread track, right below the ruler, with one event.
+  void SetThreadWithEvent(Microseconds start, Microseconds duration) {
+    FlameChartTimelineData data;
+    data.groups.push_back({.name = "Thread",
+                           .start_level = 0,
+                           .nesting_level = kThreadNestingLevel,
+                           .expanded = true});
+    data.level_offsets = {0, 1};
+    data.level_event_indices = {0};
+    data.entry_names.push_back("event");
+    data.entry_levels.push_back(0);
+    data.entry_start_times.push_back(start);
+    data.entry_total_times.push_back(duration);
+    timeline_.SetTimelineData(std::move(data));
+  }
+
+  // Shows 10 px per microsecond, selects the time range [5, 25] us and returns
+  // the center of its delete button.
+  ImVec2 SelectTimeRangeAndGetDeleteButtonCenter() {
+    // The timeline is 1655 px wide.
+    timeline_.SetVisibleRange({0.0, 165.5});
+    timeline_.set_data_time_range({0.0, 165.5});
+    timeline_.AddSelectedTimeRange({5.0, 25.0});
+    SimulateFrame();
+    // The range starts 50 px into the timeline and is 200 px wide. Its duration
+    // label is centered in it, and the button follows the label.
+    const ImVec2 label_size = ImGui::CalcTextSize("20\xc2\xa0us");
+    const float label_x =
+        GetTimelineStartX() + 50.0f + (200.0f - label_size.x) / 2.0f;
+    return ImVec2(
+        label_x + label_size.x + kCloseButtonPadding + kCloseButtonSize / 2.0f,
+        kRulerHeight + kSelectedTimeRangeTextTopPadding + label_size.y / 2.0f);
+  }
+
+  // Clicks the left mouse button at `pos`.
+  void Click(const ImVec2& pos) {
+    ImGuiIO& io = ImGui::GetIO();
+    io.AddMousePosEvent(pos.x, pos.y);
+    SimulateFrame();
+    io.AddMouseButtonEvent(0, true);
+    SimulateFrame();
+    io.AddMouseButtonEvent(0, false);
+    SimulateFrame();
+  }
+};
+
+TEST_F(TimeRangeDeleteButtonTest, ClickDoesNotToggleProcessUnderButton) {
+  SetExpandedProcess();
+
+  // The button is over the header row of the process.
+  Click(SelectTimeRangeAndGetDeleteButtonCenter());
+
+  EXPECT_THAT(timeline_.selected_time_ranges(), IsEmpty());
+  EXPECT_TRUE(timeline_.timeline_data().groups[0].expanded);
+}
+
+TEST_F(TimeRangeDeleteButtonTest, NextClickTogglesProcessThatWasUnderButton) {
+  SetExpandedProcess();
+  const ImVec2 button_center = SelectTimeRangeAndGetDeleteButtonCenter();
+  Click(button_center);
+  ASSERT_THAT(timeline_.selected_time_ranges(), IsEmpty());
+
+  // The button is gone: the same spot is now the header row of the process.
+  Click(button_center);
+
+  EXPECT_FALSE(timeline_.timeline_data().groups[0].expanded);
+}
+
+TEST_F(TimeRangeDeleteButtonTest, ClickDoesNotSelectEventUnderButton) {
+  SetThreadWithEvent(/*start=*/0.0, /*duration=*/100.0);
+
+  // The button is over the event.
+  Click(SelectTimeRangeAndGetDeleteButtonCenter());
+
+  EXPECT_THAT(timeline_.selected_time_ranges(), IsEmpty());
+  EXPECT_EQ(timeline_.selected_event_index(), -1);
+}
+
+TEST_F(TimeRangeDeleteButtonTest, ClickDoesNotDeselectSelectedEvent) {
+  // The event is to the right of the time range, away from the button.
+  SetThreadWithEvent(/*start=*/100.0, /*duration=*/10.0);
+  const ImVec2 button_center = SelectTimeRangeAndGetDeleteButtonCenter();
+  timeline_.set_selected_event_index_for_test(0);
+
+  Click(button_center);
+
+  EXPECT_THAT(timeline_.selected_time_ranges(), IsEmpty());
+  EXPECT_EQ(timeline_.selected_event_index(), 0);
+}
+
+TEST_F(TimeRangeDeleteButtonTest, ClickDoesNotSelectCounterUnderButton) {
+  FlameChartTimelineData data;
+  data.groups.push_back({.type = Group::Type::kCounter,
+                         .name = "Counter Group",
+                         .start_level = 0,
+                         .nesting_level = 0,
+                         .expanded = true});
+  CounterData counter_data;
+  counter_data.timestamps = {0.0, 50.0, 100.0};
+  counter_data.values = {0.0, 10.0, 5.0};
+  counter_data.min_value = 0.0;
+  counter_data.max_value = 10.0;
+  data.counter_data_by_group_index[0] = std::move(counter_data);
+  timeline_.SetTimelineData(std::move(data));
+
+  // The button is over the counter track.
+  Click(SelectTimeRangeAndGetDeleteButtonCenter());
+
+  EXPECT_THAT(timeline_.selected_time_ranges(), IsEmpty());
+  EXPECT_EQ(timeline_.selected_group_index(), -1);
+  EXPECT_EQ(timeline_.selected_counter_index(), -1);
+}
+
+TEST_F(TimeRangeDeleteButtonTest, CtrlClickDoesNotAddBookmark) {
+  timeline_.set_bookmarks_enabled(true);
+  const ImVec2 button_center = SelectTimeRangeAndGetDeleteButtonCenter();
+  ImGui::GetIO().AddKeyEvent(ImGuiMod_Ctrl, true);
+
+  Click(button_center);
+
+  EXPECT_THAT(timeline_.selected_time_ranges(), IsEmpty());
+  EXPECT_THAT(timeline_.bookmarks(), IsEmpty());
+}
+
 TEST_F(MockTimelineImGuiFixture, FindFirstVisibleAncestorIndex_SelfCollapse) {
   FlameChartTimelineData data;
   data.level_offsets.assign(6, 0);

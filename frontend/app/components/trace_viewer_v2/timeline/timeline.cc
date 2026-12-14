@@ -4201,6 +4201,7 @@ void Timeline::Draw() {
   hovered_bundle_ = -1;
   hovered_counter_value_ = 0.0;
   event_clicked_this_frame_ = false;
+  if (ImGui::IsMouseClicked(0)) close_button_pressed_ = false;
   bool is_resizer_hovered = false;
   bool needs_layout_update = false;
   motion_in_progress_ = false;
@@ -5234,6 +5235,8 @@ bool Timeline::HandleProcessTrackHeaderClick(
   }
   // Releasing the mouse to drop a dragged track is not a click.
   if (is_dragging_track()) return false;
+  // Neither is releasing a press on a close button drawn over the header.
+  if (close_button_pressed_) return false;
 
   const Pixel timeline_start_x = tracks_start_screen_pos.x + label_width_;
   const Pixel timeline_end_x =
@@ -6543,7 +6546,7 @@ void Timeline::DrawEvent(int group_index, int event_index,
 
       // ImGui uses 0 to represent the left mouse button, as defined in the
       // ImGuiMouseButton enum. We check if the left mouse button was clicked.
-      if (ImGui::IsMouseReleased(0)) {
+      if (ImGui::IsMouseReleased(0) && !close_button_pressed_) {
         bool is_click = true;
         if (selection_start_pos_) {
           const float dx = ImGui::GetIO().MousePos.x - selection_start_pos_->x;
@@ -7172,7 +7175,7 @@ void Timeline::DrawCounterTooltip(int group_index, const CounterData& data,
 
     // ImGui uses 0 to represent the left mouse button, as defined in the
     // ImGuiMouseButton enum. We check if the left mouse button was clicked.
-    if (ImGui::IsMouseReleased(0)) {
+    if (ImGui::IsMouseReleased(0) && !close_button_pressed_) {
       bool is_click = true;
       if (selection_start_pos_) {
         const float dx = ImGui::GetIO().MousePos.x - selection_start_pos_->x;
@@ -8383,6 +8386,7 @@ bool Timeline::DrawCloseButton(ImDrawList* draw_list, const ImVec2& button_pos,
     ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
     if (ImGui::IsMouseClicked(0)) {
       clicked = true;
+      close_button_pressed_ = true;
     }
   }
 
@@ -8852,7 +8856,7 @@ void Timeline::HandleEventDeselection() {
   if ((has_single_selection || has_rectangle_selection) &&
       ImGui::IsMouseReleased(0) &&
       ImGui::IsWindowHovered(ImGuiHoveredFlags_ChildWindows) &&
-      !event_clicked_this_frame_) {
+      !event_clicked_this_frame_ && !close_button_pressed_) {
     bool is_click = true;
     if (selection_start_pos_) {
       const float dx = ImGui::GetIO().MousePos.x - selection_start_pos_->x;
@@ -9097,7 +9101,8 @@ void Timeline::HandleMouseRelease() {
     bool is_click = false;
     // The position is invalid when the button was released outside the canvas:
     // that is a cancelled drag, not a click.
-    if (selection_start_pos_ && ImGui::IsMousePosValid()) {
+    if (selection_start_pos_ && ImGui::IsMousePosValid() &&
+        !close_button_pressed_) {
       const float dx = ImGui::GetIO().MousePos.x - selection_start_pos_->x;
       const float dy = ImGui::GetIO().MousePos.y - selection_start_pos_->y;
       const float distance_squared = dx * dx + dy * dy;

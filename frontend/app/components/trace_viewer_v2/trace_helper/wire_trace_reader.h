@@ -42,6 +42,25 @@ inline constexpr bool IsCancel(uint64_t raw_dur_ps) {
   return (raw_dur_ps & kDurationPhaseMask) == kDurationPhaseCancel;
 }
 
+// Returns true if a raw `TraceEventSeries::durations` value is the begin piece
+// of a split span (begin bit only, so not a cancellation).
+inline constexpr bool IsBegin(uint64_t raw_dur_ps) {
+  return (raw_dur_ps & kDurationPhaseMask) == kDurationPhaseBeginBit;
+}
+
+// Returns true if a raw `TraceEventSeries::durations` value is the end piece
+// of a split span (end bit only, so not a cancellation).
+inline constexpr bool IsEnd(uint64_t raw_dur_ps) {
+  return (raw_dur_ps & kDurationPhaseMask) == kDurationPhaseEndBit;
+}
+
+// Returns true if a raw `TraceEventSeries::durations` value is a begin preview
+// or cancellation (both set `kDurationPhaseBeginBit`, unlike complete or end
+// pieces).
+inline constexpr bool IsBeginOrCancel(uint64_t raw_dur_ps) {
+  return (raw_dur_ps & kDurationPhaseBeginBit) != 0;
+}
+
 }  // namespace duration_phase
 
 // Applies a signed picosecond delta to an unsigned timestamp without signed
@@ -181,6 +200,7 @@ struct WireSeriesView {
   absl::string_view series_wire;
   bool can_stream_directly = true;
   uint64_t min_ts_ps = 0;
+  bool has_min_ts_ps = false;
   uint64_t max_end_ps = 0;
   mutable uint64_t last_ts_ps = 0;
   mutable bool has_last_ts_ps = true;

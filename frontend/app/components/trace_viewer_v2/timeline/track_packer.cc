@@ -17,6 +17,7 @@
 #include "frontend/app/components/trace_viewer_v2/timeline/timeline.h"
 #include "frontend/app/components/trace_viewer_v2/trace_helper/trace_event.h"
 #include "frontend/app/components/trace_viewer_v2/trace_helper/trace_event_parser_core.h"
+#include "frontend/app/components/trace_viewer_v2/trace_helper/wire_event_unpack.h"
 #include "frontend/app/components/trace_viewer_v2/trace_helper/wire_trace_reader.h"
 #include "plugin/xprof/protobuf/trace_data_response.pb.h"
 
@@ -31,23 +32,6 @@ struct RawEventMetadataFields {
   int32_t hlo_op_ref = 0;
   int32_t hlo_module_ref = 0;
 };
-
-StreamedEventPhase DecodeDurationPhase(uint64_t raw_dur_ps,
-                                       uint64_t& dur_ps_out) {
-  dur_ps_out = duration_phase::StripPhaseBits(raw_dur_ps);
-  if (ABSL_PREDICT_FALSE(duration_phase::IsCancel(raw_dur_ps))) {
-    return StreamedEventPhase::kDurationCancel;
-  }
-  if (ABSL_PREDICT_FALSE(
-          (raw_dur_ps & duration_phase::kDurationPhaseBeginBit) != 0)) {
-    return StreamedEventPhase::kDurationBegin;
-  }
-  if (ABSL_PREDICT_FALSE((raw_dur_ps & duration_phase::kDurationPhaseEndBit) !=
-                         0)) {
-    return StreamedEventPhase::kDurationEnd;
-  }
-  return StreamedEventPhase::kComplete;
-}
 
 void PushEventWithPhase(StagedPackedTrack& track, const TrackEvent& event,
                         StreamedEventPhase phase,
@@ -167,14 +151,17 @@ void UnpackAndPackProtoTrack(
                                     : metadata.name_ref();
       const uint64_t raw_dur_ps =
           i < series->durations_size() ? series->durations(i) : 0;
-      uint64_t dur_ps = 0;
-      const StreamedEventPhase phase = DecodeDurationPhase(raw_dur_ps, dur_ps);
-      local_max_end_ps = std::max(local_max_end_ps, current_ts_ps + dur_ps);
+      const DecodedDurationPhase decoded = DecodeDurationPhase(raw_dur_ps);
+      if (decoded.phase == StreamedEventPhase::kComplete ||
+          decoded.phase == StreamedEventPhase::kDurationEnd) {
+        local_max_end_ps =
+            std::max(local_max_end_ps, current_ts_ps + decoded.dur_ps);
+      }
 
       const int64_t rle_group_id = meta_cursor.RleGroupIdAt(i);
       TrackEvent event{
           .ts_ps = current_ts_ps,
-          .dur_ps = dur_ps,
+          .dur_ps = decoded.dur_ps,
           .group_id = rle_group_id >= 0 ? rle_group_id : -1,
           .name_index = name_ref < interned_strings_count ? name_ref : 0,
       };
@@ -190,7 +177,7 @@ void UnpackAndPackProtoTrack(
             interned_strings_count, get_interned_string, cached_flow_cat_ref,
             cached_flow_cat, event);
       }
-      PushEventWithPhase(track, event, phase, context);
+      PushEventWithPhase(track, event, decoded.phase, context);
     }
   }
 
@@ -246,13 +233,16 @@ void UnpackAndPackProtoSeriesWire(
       }
       current_ts_ps =
           ApplySignedDeltaPs(current_ts_ps, static_cast<int64_t>(delta_ps));
-      uint64_t dur_ps = 0;
-      const StreamedEventPhase phase = DecodeDurationPhase(raw_dur_ps, dur_ps);
-      local_max_end_ps = std::max(local_max_end_ps, current_ts_ps + dur_ps);
+      const DecodedDurationPhase decoded = DecodeDurationPhase(raw_dur_ps);
+      if (decoded.phase == StreamedEventPhase::kComplete ||
+          decoded.phase == StreamedEventPhase::kDurationEnd) {
+        local_max_end_ps =
+            std::max(local_max_end_ps, current_ts_ps + decoded.dur_ps);
+      }
 
       TrackEvent event{
           .ts_ps = current_ts_ps,
-          .dur_ps = dur_ps,
+          .dur_ps = decoded.dur_ps,
           .group_id = group_id,
           .name_index = name_ref < interned_strings_count ? name_ref : 0,
       };
@@ -267,7 +257,7 @@ void UnpackAndPackProtoSeriesWire(
             interned_strings_count, get_interned_string, cached_flow_cat_ref,
             cached_flow_cat, event);
       }
-      PushEventWithPhase(track, event, phase, context);
+      PushEventWithPhase(track, event, decoded.phase, context);
     }
     on_series_consumed(s);
   }

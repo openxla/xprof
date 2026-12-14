@@ -339,9 +339,9 @@ size_t ProcessCompleteEventSeriesSliceImpl(
     TraceEvent ev;
     if (duration_phase::IsCancel(raw_dur_ps)) {
       ev.ph = Phase::kDurationCancel;
-    } else if (raw_dur_ps & duration_phase::kDurationPhaseBeginBit) {
+    } else if (duration_phase::IsBegin(raw_dur_ps)) {
       ev.ph = Phase::kDurationBegin;
-    } else if (raw_dur_ps & duration_phase::kDurationPhaseEndBit) {
+    } else if (duration_phase::IsEnd(raw_dur_ps)) {
       ev.ph = Phase::kDurationEnd;
     } else {
       ev.ph = Phase::kComplete;
@@ -748,10 +748,12 @@ size_t ProcessOverviewSampledSeriesSlice(
         i < series.durations_size() ? series.durations(i) : 0;
     const uint64_t dur_ps = duration_phase::StripPhaseBits(raw_dur_ps);
     const uint64_t end_ps = start_ps + dur_ps;
-    const bool is_begin =
-        (raw_dur_ps & duration_phase::kDurationPhaseBeginBit) != 0;
-    const bool is_end =
-        (raw_dur_ps & duration_phase::kDurationPhaseEndBit) != 0;
+    const bool is_begin = duration_phase::IsBegin(raw_dur_ps);
+    const bool is_end = duration_phase::IsEnd(raw_dur_ps);
+    // A cancellation (both phase bits) removes a span, so it takes no part in
+    // coalescing: it neither bounds nor flushes the leaves around it.
+    const bool is_cancel = duration_phase::IsCancel(raw_dur_ps);
+    const bool is_complete = !is_begin && !is_end && !is_cancel;
     const xprof::TraceEventMetadata* const ev_meta_ptr =
         meta_cursor.MetadataAt(i);
     const int64_t group_id =
@@ -760,9 +762,6 @@ size_t ProcessOverviewSampledSeriesSlice(
         ev_meta_ptr != nullptr ? *ev_meta_ptr
                                : xprof::TraceEventMetadata::default_instance();
     const bool has_flow = (ev_meta.flow_id() != 0);
-    // A cancellation (both phase bits) removes a span, so it takes no part in
-    // coalescing: it neither bounds nor flushes the leaves around it.
-    const bool is_cancel = is_begin && is_end;
 
     bool parent_boundary_crossed = false;
     while (!is_cancel && !parent_ends.empty() &&
@@ -778,14 +777,15 @@ size_t ProcessOverviewSampledSeriesSlice(
     // Only read for complete events, so not computed for split pieces and
     // cancels (a run of cancels would rescan the rest of the run each).
     bool overlaps_next = false;
-    if (!is_begin && !is_end) {
-      uint64_t gap_ps = 0;
-      for (size_t j = idx + 1; j < total_events && gap_ps < dur_ps; ++j) {
+    if (is_complete) {
+      uint64_t peek_ts_ps = start_ps;
+      for (size_t j = idx + 1; j < total_events; ++j) {
         const int k = static_cast<int>(j);
-        gap_ps += static_cast<uint64_t>(series.deltas(k));
+        peek_ts_ps = ApplySignedDeltaPs(
+            peek_ts_ps, static_cast<int64_t>(series.deltas(k)));
         if (k >= series.durations_size() ||
             !duration_phase::IsCancel(series.durations(k))) {
-          overlaps_next = dur_ps > gap_ps;
+          overlaps_next = peek_ts_ps < end_ps;
           break;
         }
       }
@@ -794,12 +794,12 @@ size_t ProcessOverviewSampledSeriesSlice(
         !parent_ends.empty() && (end_ps > parent_ends.back());
 
     const bool can_coalesce_leaf = !overlaps_next && !exceeds_parent &&
-                                   !is_begin && !is_end && !has_flow &&
+                                   is_complete && !has_flow &&
                                    idx > start_idx && idx + 1 < end_idx;
 
     if (!can_coalesce_leaf) {
       if (!is_cancel) flush_burst();
-      if (overlaps_next && !is_begin && !is_end) {
+      if (overlaps_next && is_complete) {
         parent_ends.push_back(end_ps);
       }
       TraceEvent ev;

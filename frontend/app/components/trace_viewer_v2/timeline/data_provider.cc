@@ -829,7 +829,11 @@ void PopulateThreadTrackEvents(
 
   std::vector<Microseconds> self_times(n);
   std::vector<int> relative_levels(n);
-  std::vector<size_t> parent_stack;
+  struct ParentStackEntry {
+    size_t idx;
+    Microseconds effective_end;
+  };
+  std::vector<ParentStackEntry> parent_stack;
   parent_stack.reserve(16);
   std::vector<Microseconds> row_end_times;
   row_end_times.reserve(16);
@@ -905,19 +909,16 @@ void PopulateThreadTrackEvents(
     // Pop spans that do not enclose `ev` so crossing spans never hide enclosing
     // ancestors. Keep still-open `kDurationBegin` ancestors on the stack for
     // zero-duration boundary children (`ev->ts == p_end`) and keep still-open
-    // zero-duration proxies enclosing up to `proxy_effective_ends[p_idx]`.
+    // zero-duration open spans enclosing up to their capped `effective_end`.
     while (!parent_stack.empty()) {
-      const size_t p_idx = parent_stack.back();
+      const size_t p_idx = parent_stack.back().idx;
       const TraceEvent* p_ev = sorted_events[p_idx];
       const Microseconds p_start = p_ev->ts;
-      const bool p_is_zero_dur_open_proxy = p_idx < proxy_limit &&
-                                            p_ev->ph == Phase::kDurationBegin &&
-                                            p_ev->dur == 0.0;
-      const Microseconds p_end = p_idx < proxy_limit
-                                     ? proxy_effective_ends[p_idx]
-                                     : (p_start + p_ev->dur);
+      const bool p_is_zero_dur_open =
+          p_ev->ph == Phase::kDurationBegin && p_ev->dur == 0.0;
+      const Microseconds p_end = parent_stack.back().effective_end;
       const bool ev_at_open_split_boundary =
-          !p_is_zero_dur_open_proxy && p_ev->ph == Phase::kDurationBegin &&
+          !p_is_zero_dur_open && p_ev->ph == Phase::kDurationBegin &&
           ev->ts <= p_end + kPicosecondRoundingToleranceUs &&
           end_time <= p_end + kPicosecondRoundingToleranceUs;
       if (ev->ts >= p_start && ((ev->ts < p_end && end_time <= p_end) ||
@@ -927,10 +928,10 @@ void PopulateThreadTrackEvents(
             has_restored_meta ? entry_meta[p_idx] : nullptr;
         if (p_meta == nullptr) {
           // Existing proxy durations were already deducted in earlier slices.
-          // Keep proxy `self_times` unclamped so `StitchOpenSpansInCachedTrack`
-          // recovers exact child durations even when `p_ev->dur == 0.0`.
+          // Keep proxy and zero-duration open-span `self_times` unclamped so
+          // exact child durations carry forward via `unapplied_children_dur`.
           if (i >= num_proxies) {
-            if (p_idx < num_proxies) {
+            if (p_idx < num_proxies || p_is_zero_dur_open) {
               self_times[p_idx] -= ev->dur;
             } else {
               self_times[p_idx] = std::max(0.0, self_times[p_idx] - ev->dur);
@@ -942,14 +943,22 @@ void PopulateThreadTrackEvents(
         } else if (meta == nullptr) {
           nearest_restored_anc[i] = static_cast<ptrdiff_t>(p_idx);
         }
-        parent_stack.push_back(i);
         break;
       }
       parent_stack.pop_back();
     }
-    if (parent_stack.empty()) {
-      parent_stack.push_back(i);
+
+    Microseconds effective_end =
+        i < proxy_limit ? proxy_effective_ends[i] : end_time;
+    if (i >= proxy_limit && ev->ph == Phase::kDurationBegin && ev->dur == 0.0) {
+      effective_end = std::numeric_limits<Microseconds>::max();
+      for (const ParentStackEntry& anc : parent_stack) {
+        if (sorted_events[anc.idx]->ph != Phase::kDurationBegin) {
+          effective_end = std::min(effective_end, anc.effective_end);
+        }
+      }
     }
+    parent_stack.push_back({i, effective_end});
 
     int assigned_row = -1;
     if (i < num_proxies) {
@@ -979,10 +988,10 @@ void PopulateThreadTrackEvents(
         }
       }
       if (assigned_row != -1) {
-        row_end_times[assigned_row] = end_time;
+        row_end_times[assigned_row] = effective_end;
       } else {
         assigned_row = static_cast<int>(row_end_times.size());
-        row_end_times.push_back(end_time);
+        row_end_times.push_back(effective_end);
       }
     }
     relative_levels[i] = assigned_row;
@@ -992,7 +1001,14 @@ void PopulateThreadTrackEvents(
     for (size_t i = 0; i < n; ++i) {
       if (entry_meta[i] == nullptr && nearest_restored_anc[i] >= 0) {
         const size_t anc = static_cast<size_t>(nearest_restored_anc[i]);
-        self_times[anc] = std::max(0.0, self_times[anc] - self_times[i]);
+        const Microseconds child_dur =
+            std::max<Microseconds>(0.0, self_times[i]);
+        if (sorted_events[anc]->ph == Phase::kDurationBegin &&
+            sorted_events[anc]->dur == 0.0) {
+          self_times[anc] -= child_dur;
+        } else {
+          self_times[anc] = std::max(0.0, self_times[anc] - child_dur);
+        }
       }
     }
   }
@@ -1031,10 +1047,10 @@ void PopulateThreadTrackEvents(
     const int absolute_level = start_level + relative_levels[i];
     max_level = std::max(max_level, absolute_level);
     const size_t prev_size = data.entry_start_times.size();
-    AppendEventToTimelineData(sorted_events[i], absolute_level, data, bounds,
-                              trace_info, thread_group_name, module_src,
-                              module_cursor, last_module_lookup_ts,
-                              self_times[i], cached_name_target);
+    AppendEventToTimelineData(
+        sorted_events[i], absolute_level, data, bounds, trace_info,
+        thread_group_name, module_src, module_cursor, last_module_lookup_ts,
+        std::max<Microseconds>(0.0, self_times[i]), cached_name_target);
     if (data.entry_start_times.size() > prev_size) {
       if (emitted_tids_out != nullptr) {
         emitted_tids_out->push_back(sorted_events[i]->tid);
@@ -1058,6 +1074,8 @@ void PopulateThreadTrackEvents(
             .entry_idx = prev_size,
             .start_ts = sorted_events[i]->ts,
             .current_end_ts = sorted_events[i]->ts + sorted_events[i]->dur,
+            .unapplied_children_dur =
+                std::max<Microseconds>(0.0, -self_times[i]),
             .relative_level = relative_levels[i],
         });
       }
@@ -1671,7 +1689,8 @@ void SelectAndCoalesceLevelSpans(
 // false, without changes, if every entry is kept.
 bool EraseUnkeptCachedTrackEntries(
     CachedThreadTrack& cached, absl::Span<const uint8_t> keep,
-    std::vector<GroupIdRelocation>& group_id_relocations) {
+    std::vector<GroupIdRelocation>& group_id_relocations,
+    bool shrink = true) {
   FlameChartTimelineData& entries = cached.entries;
   const size_t n = cached.size();
   // Kept entries store `new_idx >= 0`; dropped entries store `~kept_before < 0`
@@ -1700,7 +1719,7 @@ bool EraseUnkeptCachedTrackEntries(
 
   if (out_idx == n) return false;
 
-  ResizeCachedTrackArrays(cached, out_idx, /*shrink=*/true);
+  ResizeCachedTrackArrays(cached, out_idx, shrink);
 
   for (auto& open_span : cached.open_spans) {
     if (open_span.entry_idx < n && old_to_new[open_span.entry_idx] >= 0) {
@@ -1708,22 +1727,37 @@ bool EraseUnkeptCachedTrackEntries(
           static_cast<size_t>(old_to_new[open_span.entry_idx]);
     }
   }
+  cached.retired_open_spans.erase(
+      std::remove_if(cached.retired_open_spans.begin(),
+                     cached.retired_open_spans.end(),
+                     [&](CachedThreadTrack::OpenSpan& retired_span) {
+                       if (retired_span.entry_idx >= n ||
+                           old_to_new[retired_span.entry_idx] < 0) {
+                         return true;
+                       }
+                       retired_span.entry_idx = static_cast<size_t>(
+                           old_to_new[retired_span.entry_idx]);
+                       return false;
+                     }),
+      cached.retired_open_spans.end());
 
   constexpr uint32_t kUnusedName = std::numeric_limits<uint32_t>::max();
   std::vector<uint32_t> name_remap(cached.unique_names.size(), kUnusedName);
   size_t surviving_unique_names = 0;
-  for (const uint32_t name_id : cached.entry_name_ids) {
-    if (name_remap[name_id] == kUnusedName) {
+  auto mark_used_name = [&](uint32_t name_id) {
+    if (name_id < name_remap.size() && name_remap[name_id] == kUnusedName) {
       name_remap[name_id] = 1;
       ++surviving_unique_names;
     }
+  };
+  for (const uint32_t name_id : cached.entry_name_ids) {
+    mark_used_name(name_id);
   }
   for (const auto& open_span : cached.open_spans) {
-    if (open_span.name_id < name_remap.size() &&
-        name_remap[open_span.name_id] == kUnusedName) {
-      name_remap[open_span.name_id] = 1;
-      ++surviving_unique_names;
-    }
+    mark_used_name(open_span.name_id);
+  }
+  for (const auto& retired_span : cached.retired_open_spans) {
+    mark_used_name(retired_span.name_id);
   }
   if (surviving_unique_names < cached.unique_names.size()) {
     absl::c_fill(name_remap, kUnusedName);
@@ -1731,7 +1765,8 @@ bool EraseUnkeptCachedTrackEntries(
     compacted_names.reserve(surviving_unique_names);
     cached.name_to_id.clear();
     cached.name_to_id.reserve(surviving_unique_names);
-    for (uint32_t& name_id : cached.entry_name_ids) {
+    auto remap_name_id = [&](uint32_t& name_id) {
+      if (name_id >= name_remap.size()) return;
       uint32_t& mapped = name_remap[name_id];
       if (mapped == kUnusedName) {
         mapped = static_cast<uint32_t>(compacted_names.size());
@@ -1739,18 +1774,15 @@ bool EraseUnkeptCachedTrackEntries(
         cached.name_to_id.emplace(compacted_names.back(), mapped);
       }
       name_id = mapped;
+    };
+    for (uint32_t& name_id : cached.entry_name_ids) {
+      remap_name_id(name_id);
     }
     for (auto& open_span : cached.open_spans) {
-      if (open_span.name_id < name_remap.size()) {
-        uint32_t& mapped = name_remap[open_span.name_id];
-        if (mapped == kUnusedName) {
-          mapped = static_cast<uint32_t>(compacted_names.size());
-          compacted_names.push_back(
-              std::move(cached.unique_names[open_span.name_id]));
-          cached.name_to_id.emplace(compacted_names.back(), mapped);
-        }
-        open_span.name_id = mapped;
-      }
+      remap_name_id(open_span.name_id);
+    }
+    for (auto& retired_span : cached.retired_open_spans) {
+      remap_name_id(retired_span.name_id);
     }
     cached.unique_names = std::move(compacted_names);
   }
@@ -1854,10 +1886,14 @@ bool CompactCachedThreadTrackIfNeeded(
 
   FlameChartTimelineData& entries = cached.entries;
   std::vector<uint8_t> keep(n, 0);
-  // Always preserve open spans, pinned events, ancestors active at the last
-  // event's start time, and the recent tail at full resolution.
+  // Always preserve open and retired open spans, pinned events, ancestors
+  // active at the last event's start time, and the recent tail at full
+  // resolution so burst coalescing cannot overwrite or alias them.
   for (const auto& open_span : cached.open_spans) {
     if (open_span.entry_idx < n) keep[open_span.entry_idx] = 1;
+  }
+  for (const auto& retired_span : cached.retired_open_spans) {
+    if (retired_span.entry_idx < n) keep[retired_span.entry_idx] = 1;
   }
   if (pinned_event_ids != nullptr && !pinned_event_ids->empty()) {
     for (size_t i = 0; i < n; ++i) {
@@ -2097,6 +2133,13 @@ size_t FindNonOverlappingPrefixSplitIndex(const CachedThreadTrack& cached,
       static_cast<size_t>(it - cached.prefix_max_end_times.begin());
   while (split_idx > 0) {
     const size_t prev = split_idx - 1;
+    const Microseconds next_ts =
+        split_idx < cached.size() ? std::min(min_new_ts, starts[split_idx])
+                                  : min_new_ts;
+    if (cached.prefix_max_end_times[prev] > next_ts) {
+      --split_idx;
+      continue;
+    }
     if (starts[prev] < min_new_ts ||
         (starts[prev] == min_new_ts && durs[prev] >= first_new_dur)) {
       break;
@@ -2200,6 +2243,13 @@ std::vector<TraceEvent> RestoreAndTruncateCachedTrackFrom(
                        return os.entry_idx >= start_idx;
                      }),
       cached.open_spans.end());
+  cached.retired_open_spans.erase(
+      std::remove_if(cached.retired_open_spans.begin(),
+                     cached.retired_open_spans.end(),
+                     [start_idx](const CachedThreadTrack::OpenSpan& os) {
+                       return os.entry_idx >= start_idx;
+                     }),
+      cached.retired_open_spans.end());
   cached.max_relative_level =
       e.entry_levels.empty() ? 0 : *absl::c_max_element(e.entry_levels);
   RebuildRightmostEntryByRow(cached);
@@ -2216,34 +2266,86 @@ bool IsPieceOfSplitSpan(const TraceEvent& piece, Microseconds start_ts,
          piece.name == name;
 }
 
-void StitchOpenSpansInCachedTrack(
-    CachedThreadTrack& cached, absl::Span<const TraceEvent* const> new_events,
-    TraceInformation<TraceEvent>& trace_info,
-    absl::string_view thread_group_name) {
-  const size_t num_open = cached.open_spans.size();
-  std::vector<const TraceEvent*> matched_ev(num_open, nullptr);
+struct MatchedOpenSpanEvents {
+  std::vector<const TraceEvent*> matched_ev;
   std::vector<const TraceEvent*> remaining_new_events;
-  remaining_new_events.reserve(new_events.size());
+};
 
+MatchedOpenSpanEvents MatchOpenSpanEvents(
+    const CachedThreadTrack& cached,
+    absl::Span<const TraceEvent* const> new_events) {
+  MatchedOpenSpanEvents result;
+  const size_t num_open = cached.open_spans.size();
+  result.matched_ev.assign(num_open, nullptr);
+  result.remaining_new_events.reserve(new_events.size());
   for (const TraceEvent* ev : new_events) {
     bool matched = false;
     if (ev->ph == Phase::kDurationBegin || ev->ph == Phase::kDurationEnd) {
       for (size_t s = 0; s < num_open; ++s) {
-        if (matched_ev[s] != nullptr) continue;
+        if (result.matched_ev[s] != nullptr) continue;
         const CachedThreadTrack::OpenSpan& os = cached.open_spans[s];
         if (IsPieceOfSplitSpan(*ev, os.start_ts,
                                cached.unique_names[os.name_id])) {
-          matched_ev[s] = ev;
+          result.matched_ev[s] = ev;
           matched = true;
           break;
         }
       }
     }
     if (!matched) {
-      remaining_new_events.push_back(ev);
+      result.remaining_new_events.push_back(ev);
     }
   }
+  return result;
+}
 
+// Bounds of an open span closing in the current slice, which retires the
+// still-open nested spans that it encloses (see
+// `IsRetiredByClosingAncestor()`).
+struct ClosedSpanBounds {
+  int relative_level;
+  Microseconds start_ts;
+  Microseconds end_ts;
+};
+
+// Returns the bounds of the open spans of `cached` that `matched_ev` closes.
+std::vector<ClosedSpanBounds> GetClosedSpanBounds(
+    const CachedThreadTrack& cached,
+    absl::Span<const TraceEvent* const> matched_ev) {
+  std::vector<ClosedSpanBounds> closed_ancestors;
+  for (size_t s = 0; s < cached.open_spans.size(); ++s) {
+    if (matched_ev[s] != nullptr && matched_ev[s]->ph == Phase::kDurationEnd) {
+      const auto& os = cached.open_spans[s];
+      const Microseconds closed_dur = std::max(
+          cached.entries.entry_total_times[os.entry_idx], matched_ev[s]->dur);
+      closed_ancestors.push_back(
+          {os.relative_level, os.start_ts, os.start_ts + closed_dur});
+    }
+  }
+  return closed_ancestors;
+}
+
+// Returns true if one of `closed_ancestors` encloses the still-open span `os`,
+// whose duration is `full_dur` after the current slice, and so retires it. An
+// ancestor ending at the start of a zero-duration `os` also encloses it.
+bool IsRetiredByClosingAncestor(
+    absl::Span<const ClosedSpanBounds> closed_ancestors,
+    const CachedThreadTrack::OpenSpan& os, Microseconds full_dur) {
+  for (const ClosedSpanBounds& ca : closed_ancestors) {
+    const bool enclosed =
+        full_dur > 0.0 ? (ca.start_ts <= os.start_ts && ca.end_ts > os.start_ts)
+                       : (ca.start_ts <= os.start_ts && ca.end_ts >= os.start_ts);
+    if (ca.relative_level < os.relative_level && enclosed) return true;
+  }
+  return false;
+}
+
+void StitchOpenSpansInCachedTrack(
+    CachedThreadTrack& cached, absl::Span<const TraceEvent* const> matched_ev,
+    absl::Span<const TraceEvent* const> remaining_new_events,
+    TraceInformation<TraceEvent>& trace_info,
+    absl::string_view thread_group_name) {
+  const size_t num_open = cached.open_spans.size();
   const Microseconds min_remaining_ts =
       remaining_new_events.empty() ? std::numeric_limits<Microseconds>::max()
                                    : remaining_new_events.front()->ts;
@@ -2259,6 +2361,7 @@ void StitchOpenSpansInCachedTrack(
     Microseconds added_dur = 0.0;
     Microseconds unapplied_children_dur = 0.0;
     size_t open_span_idx = std::numeric_limits<size_t>::max();
+    size_t retired_span_idx = std::numeric_limits<size_t>::max();
   };
   std::vector<TraceEvent> proxy_storage;
   std::vector<int> proxy_levels;
@@ -2272,23 +2375,11 @@ void StitchOpenSpansInCachedTrack(
 
   FlameChartTimelineData& e = cached.entries;
   std::vector<uint8_t> row_locked(cached.rightmost_entry_by_row.size(), 0);
-  // Record open spans closing in this slice so unmatched nested zero-duration
-  // open spans beneath them are retired rather than leaking into later slices.
-  struct ClosedSpanBounds {
-    int relative_level;
-    Microseconds start_ts;
-    Microseconds end_ts;
-  };
-  std::vector<ClosedSpanBounds> closed_ancestors;
-  for (size_t s = 0; s < num_open; ++s) {
-    if (matched_ev[s] != nullptr && matched_ev[s]->ph == Phase::kDurationEnd) {
-      const auto& os = cached.open_spans[s];
-      const Microseconds closed_dur =
-          std::max(e.entry_total_times[os.entry_idx], matched_ev[s]->dur);
-      closed_ancestors.push_back(
-          {os.relative_level, os.start_ts, os.start_ts + closed_dur});
-    }
-  }
+  // Record open spans closing in this slice so still-open nested spans beneath
+  // them are retired rather than leaking or overlapping reused rows in later
+  // slices.
+  const std::vector<ClosedSpanBounds> closed_ancestors =
+      GetClosedSpanBounds(cached, matched_ev);
   // Keep rows reserved for all active open spans, even across slices without
   // continuation updates.
   for (size_t s = 0; s < num_open; ++s) {
@@ -2305,39 +2396,38 @@ void StitchOpenSpansInCachedTrack(
     const Microseconds new_end_ts = os.start_ts + full_dur;
     const Microseconds added_dur =
         std::max(0.0, new_end_ts - os.current_end_ts);
-    bool retired_by_closed_ancestor = os.retired;
-    if (!retired_by_closed_ancestor && !is_closed && ev == nullptr &&
-        full_dur == 0.0) {
-      for (const ClosedSpanBounds& ca : closed_ancestors) {
-        if (ca.relative_level < os.relative_level &&
-            ca.start_ts <= os.start_ts && ca.end_ts >= os.start_ts) {
-          retired_by_closed_ancestor = true;
-          break;
-        }
-      }
-    }
+    const bool retired_by_closed_ancestor =
+        !is_closed &&
+        IsRetiredByClosingAncestor(closed_ancestors, os, full_dur);
     size_t surviving_idx = std::numeric_limits<size_t>::max();
+    size_t retired_idx = std::numeric_limits<size_t>::max();
     if (!is_closed) {
       os.current_end_ts = std::max(os.current_end_ts, new_end_ts);
-      os.retired = retired_by_closed_ancestor;
-      surviving_idx = surviving_open_spans.size();
-      surviving_open_spans.push_back(os);
+      if (retired_by_closed_ancestor) {
+        retired_idx = cached.retired_open_spans.size();
+        cached.retired_open_spans.push_back(os);
+      } else {
+        surviving_idx = surviving_open_spans.size();
+        surviving_open_spans.push_back(os);
+      }
     }
     // Keep a proxy for every still-open span (including zero-duration boundary
     // opens, unless retired by a closing ancestor) so its track stays reserved
     // until its closing `kDurationEnd`.
     if (full_dur > 0.0 || (!is_closed && !retired_by_closed_ancestor)) {
       TraceEvent proxy;
-      proxy.ph = is_closed ? Phase::kDurationEnd : Phase::kDurationBegin;
+      proxy.ph = (is_closed || retired_by_closed_ancestor)
+                     ? Phase::kDurationEnd
+                     : Phase::kDurationBegin;
       proxy.pid = cached.pid;
       proxy.tid = cached.tid_at(os.entry_idx);
       proxy.ts = os.start_ts;
       proxy.dur = full_dur;
       proxy_storage.push_back(std::move(proxy));
       proxy_levels.push_back(os.relative_level);
-      active_proxies.push_back(
-          ActiveProxyInfo{os.entry_idx, full_dur, full_event_id, new_end_ts,
-                          added_dur, os.unapplied_children_dur, surviving_idx});
+      active_proxies.push_back(ActiveProxyInfo{
+          os.entry_idx, full_dur, full_event_id, new_end_ts, added_dur,
+          os.unapplied_children_dur, surviving_idx, retired_idx});
       if (static_cast<size_t>(os.relative_level) < row_locked.size()) {
         row_locked[os.relative_level] = 1;
       }
@@ -2352,8 +2442,9 @@ void StitchOpenSpansInCachedTrack(
     }
   }
 
-  // Also reserve rows whose rightmost closed span extends into the incoming
-  // slice.
+  // Also reserve rows whose rightmost closed span extends past
+  // `min_remaining_ts` (including zero-duration entries starting after
+  // `min_remaining_ts`).
   if (!remaining_new_events.empty()) {
     for (size_t row = 0; row < cached.rightmost_entry_by_row.size(); ++row) {
       if (row_locked[row]) continue;
@@ -2361,7 +2452,7 @@ void StitchOpenSpansInCachedTrack(
       if (idx >= cached.size()) continue;
       const Microseconds span_start = e.entry_start_times[idx];
       const Microseconds span_dur = e.entry_total_times[idx];
-      if (span_start + span_dur <= min_remaining_ts || span_dur <= 0.0) {
+      if (span_start + span_dur <= min_remaining_ts) {
         continue;
       }
       TraceEvent proxy;
@@ -2416,6 +2507,9 @@ void StitchOpenSpansInCachedTrack(
     if (active_proxies[c].added_dur <= 0.0) continue;
     const Microseconds c_start = proxy_storage[c].ts;
     const Microseconds c_end = c_start + proxy_storage[c].dur;
+    const int parent_level = proxy_levels[c] - 1;
+    size_t fallback_proxy = active_proxies.size();
+    bool deducted_direct_proxy = false;
     for (size_t p = c; p-- > 0;) {
       const Microseconds p_start = proxy_storage[p].ts;
       const bool p_is_zero_dur_open =
@@ -2426,8 +2520,35 @@ void StitchOpenSpansInCachedTrack(
           (p_is_zero_dur_open ||
            c_end <= p_end + kPicosecondRoundingToleranceUs) &&
           p < proxy_self_times.size()) {
-        proxy_self_times[p] -= active_proxies[c].added_dur;
-        break;
+        if (proxy_levels[p] == parent_level) {
+          proxy_self_times[p] -= active_proxies[c].added_dur;
+          deducted_direct_proxy = true;
+          break;
+        }
+        if (fallback_proxy == active_proxies.size()) fallback_proxy = p;
+      }
+    }
+    if (!deducted_direct_proxy) {
+      bool deducted_closed_parent = false;
+      if (parent_level >= 0) {
+        const uint16_t u_parent_level = static_cast<uint16_t>(parent_level);
+        for (size_t idx = active_proxies[c].entry_idx; idx-- > 0;) {
+          if (e.entry_levels[idx] > u_parent_level) continue;
+          if (e.entry_levels[idx] == u_parent_level &&
+              e.entry_start_times[idx] <=
+                  c_start + kPicosecondRoundingToleranceUs &&
+              e.entry_start_times[idx] + e.entry_total_times[idx] +
+                      kPicosecondRoundingToleranceUs >=
+                  c_end) {
+            e.entry_self_times[idx] = std::max<Microseconds>(
+                0.0, e.entry_self_times[idx] - active_proxies[c].added_dur);
+            deducted_closed_parent = true;
+          }
+          break;
+        }
+      }
+      if (!deducted_closed_parent && fallback_proxy < proxy_self_times.size()) {
+        proxy_self_times[fallback_proxy] -= active_proxies[c].added_dur;
       }
     }
   }
@@ -2448,12 +2569,18 @@ void StitchOpenSpansInCachedTrack(
       e.entry_self_times[info.entry_idx] = signed_self_time;
       if (info.open_span_idx < cached.open_spans.size()) {
         cached.open_spans[info.open_span_idx].unapplied_children_dur = 0.0;
+      } else if (info.retired_span_idx < cached.retired_open_spans.size()) {
+        cached.retired_open_spans[info.retired_span_idx]
+            .unapplied_children_dur = 0.0;
       }
     } else {
       e.entry_self_times[info.entry_idx] = 0.0;
       if (info.open_span_idx < cached.open_spans.size()) {
         cached.open_spans[info.open_span_idx].unapplied_children_dur =
             -signed_self_time;
+      } else if (info.retired_span_idx < cached.retired_open_spans.size()) {
+        cached.retired_open_spans[info.retired_span_idx]
+            .unapplied_children_dur = -signed_self_time;
       }
     }
     e.entry_event_ids[info.entry_idx] = info.full_event_id;
@@ -2482,15 +2609,16 @@ void StitchOpenSpansInCachedTrack(
 // time was taken from that level's span, which may have been compacted away).
 // As the span was open at the last chunk boundary, so usually was its
 // enclosing span, which is then the open span on that level: it reserves its
-// row until its end (indefinitely with a zero duration), so no later entry is
-// on that level before the span if it ends at or after the span's start.
-// Otherwise (e.g. the enclosing span closed since, or in a refetch), walk back
-// over the entries on deeper levels to the latest one on that level. The
-// closed entries' `prefix_max_end_times` can't bound the walk: they are stale
-// once an open span before them is extended.
+// row until its end (indefinitely with a zero duration), so usually no later
+// entry is on that level, which is checked. Otherwise (e.g. the enclosing span
+// closed since, or in a refetch), walk back over the entries on deeper levels
+// to the latest one on that level. The closed entries' `prefix_max_end_times`
+// can't bound the walk: they are stale once an open span before them is
+// extended.
 size_t FindEnclosingEntryOfOpenSpan(
     const CachedThreadTrack& cached,
-    const absl::flat_hash_map<size_t, size_t>& open_span_of_entry,
+    const absl::flat_hash_map<size_t, CachedThreadTrack::OpenSpan*>&
+        open_span_of_entry,
     absl::Span<const size_t> open_on_level, size_t idx, size_t parent_level) {
   const FlameChartTimelineData& e = cached.entries;
   const size_t n = cached.size();
@@ -2502,12 +2630,16 @@ size_t FindEnclosingEntryOfOpenSpan(
   const auto open_span_encloses = [&](size_t i) {
     return starts_before(i) &&
            (e.entry_total_times[i] == 0.0 ||
-            e.entry_start_times[i] + e.entry_total_times[i] +
-                    kPicosecondRoundingToleranceUs >=
-                start);
+            e.entry_start_times[i] + e.entry_total_times[i] >
+                start + kPicosecondRoundingToleranceUs);
   };
+  // The open span on `parent_level` encloses the span only if no later entry
+  // took its row (e.g. after its reservation lapsed at its end).
   if (parent_level < open_on_level.size() &&
       open_on_level[parent_level] < idx &&
+      parent_level < cached.rightmost_entry_by_row.size() &&
+      cached.rightmost_entry_by_row[parent_level] ==
+          open_on_level[parent_level] &&
       open_span_encloses(open_on_level[parent_level])) {
     return open_on_level[parent_level];
   }
@@ -2531,21 +2663,22 @@ size_t FindEnclosingEntryOfOpenSpan(
 
 // Returns the self time of the open spans at entries `removed` of `cached`,
 // innermost first, to their enclosing entries, as if they had never been
-// streamed. `open_span_of_entry` maps the entries of `cached.open_spans` to
-// their index.
+// streamed. `open_span_of_entry` maps the entries of `cached.open_spans` and
+// `cached.retired_open_spans` to their `OpenSpan` metadata.
 void ReturnSelfTimesOfRemovedOpenSpans(
     CachedThreadTrack& cached,
-    const absl::flat_hash_map<size_t, size_t>& open_span_of_entry,
+    const absl::flat_hash_map<size_t, CachedThreadTrack::OpenSpan*>&
+        open_span_of_entry,
     absl::Span<const size_t> removed) {
   FlameChartTimelineData& e = cached.entries;
   const size_t n = cached.size();
-  // The open span reserving each level, which encloses the open spans on
+  // The active open span reserving each level, which encloses the open spans on
   // deeper levels: the spans open at a chunk boundary are nested. If several,
   // the latest starting one.
   std::vector<size_t> open_on_level;
   for (const CachedThreadTrack::OpenSpan& os : cached.open_spans) {
     const size_t i = os.entry_idx;
-    if (i >= n || os.retired) continue;
+    if (i >= n) continue;
     const size_t level = e.entry_levels[i];
     if (level >= open_on_level.size()) open_on_level.resize(level + 1, n);
     if (open_on_level[level] == n ||
@@ -2560,8 +2693,7 @@ void ReturnSelfTimesOfRemovedOpenSpans(
     // `unapplied_children_dur`, which holds the duration of its children
     // exceeding its own (e.g. while its duration is 0). It can be negative,
     // which takes the duration of its children from its enclosing span.
-    const CachedThreadTrack::OpenSpan& os =
-        cached.open_spans[open_span_of_entry.at(idx)];
+    const CachedThreadTrack::OpenSpan& os = *open_span_of_entry.at(idx);
     const Microseconds returned_self_time =
         e.entry_self_times[idx] - os.unapplied_children_dur;
     const size_t parent_idx =
@@ -2574,57 +2706,172 @@ void ReturnSelfTimesOfRemovedOpenSpans(
           e.entry_self_times[parent_idx] + returned_self_time, 0.0,
           e.entry_total_times[parent_idx]);
     } else {
-      CachedThreadTrack::OpenSpan& parent = cached.open_spans[open_it->second];
+      CachedThreadTrack::OpenSpan& parent = *open_it->second;
       const Microseconds self_time = e.entry_self_times[parent_idx] -
                                      parent.unapplied_children_dur +
                                      returned_self_time;
-      e.entry_self_times[parent_idx] = std::max<Microseconds>(0.0, self_time);
+      // Like for a closed parent, the self time does not exceed the total
+      // time, unless it already did.
+      e.entry_self_times[parent_idx] =
+          std::clamp<Microseconds>(self_time, 0.0,
+                                   std::max(e.entry_total_times[parent_idx],
+                                            e.entry_self_times[parent_idx]));
       parent.unapplied_children_dur = std::max<Microseconds>(0.0, -self_time);
     }
   }
 }
 
 // Moves every entry of `e` from `first_removed` on up one level per removed
-// span (`keep[i] == 0`) it is nested in, in one pass: the entries nested in a
-// span follow it on deeper levels, up to the next entry on its level or a
-// shallower one. As an open span reserves its row, its children can extend
-// past its end (e.g. with a zero duration, or when they were extended by a
-// later preview than the span).
+// span (`keep[i] == 0`) it is nested in, unless lifting a removed span's nested
+// entries would overlap or create an out-of-order end time with a kept entry
+// from a different original level on the target row (for example, when a
+// retired zero-duration span's row was reused by a later entry).
 void LiftEntriesNestedInRemovedSpans(FlameChartTimelineData& e,
                                      absl::Span<const uint8_t> keep,
                                      size_t first_removed) {
-  std::vector<int> enclosing_removed_levels;
-  for (size_t i = first_removed; i < keep.size(); ++i) {
+  const size_t n = keep.size();
+  if (first_removed >= n) return;
+  size_t max_level = 0;
+  for (size_t i = 0; i < n; ++i) {
+    max_level = std::max<size_t>(max_level, e.entry_levels[i]);
+  }
+
+  struct RowEnd {
+    Microseconds end_ts = std::numeric_limits<Microseconds>::lowest();
+    int original_level = -1;
+    size_t innermost_removed = std::numeric_limits<size_t>::max();
+  };
+  struct RowMaxEnds {
+    void Record(const RowEnd& candidate) {
+      if (candidate.original_level == best1.original_level) {
+        if (candidate.end_ts > best1.end_ts) {
+          best1 = candidate;
+        }
+      } else if (candidate.end_ts > best1.end_ts) {
+        best2 = best1;
+        best1 = candidate;
+      } else if (candidate.end_ts > best2.end_ts) {
+        best2 = candidate;
+      }
+    }
+
+    const RowEnd& MaxExcludingLevel(int original_level) const {
+      return best1.original_level != original_level ? best1 : best2;
+    }
+
+    RowEnd best1;
+    RowEnd best2;
+  };
+
+  std::vector<RowMaxEnds> prefix_row_maxes(max_level + 1);
+  for (size_t i = 0; i < first_removed; ++i) {
+    if (!keep[i]) continue;
     const int level = e.entry_levels[i];
-    while (!enclosing_removed_levels.empty() &&
-           level <= enclosing_removed_levels.back()) {
-      enclosing_removed_levels.pop_back();
+    prefix_row_maxes[level].Record(
+        {e.entry_start_times[i] + e.entry_total_times[i], level, n});
+  }
+
+  struct EnclosingRemoved {
+    size_t entry_idx;
+    int level;
+  };
+  constexpr int kMaxLiftPasses = 8;
+  std::vector<uint8_t> can_lift(n, 1);
+  std::vector<EnclosingRemoved> enclosing_removed;
+  std::vector<RowMaxEnds> row_maxes;
+  bool converged = false;
+  for (int pass = 0; pass < kMaxLiftPasses; ++pass) {
+    row_maxes = prefix_row_maxes;
+    enclosing_removed.clear();
+    bool disabled_any = false;
+    for (size_t i = first_removed; i < n; ++i) {
+      const int original_level = e.entry_levels[i];
+      while (!enclosing_removed.empty() &&
+             original_level <= enclosing_removed.back().level) {
+        enclosing_removed.pop_back();
+      }
+      if (!keep[i]) {
+        if (can_lift[i]) {
+          enclosing_removed.push_back({i, original_level});
+        }
+        continue;
+      }
+      const int proposed_level =
+          original_level - static_cast<int>(enclosing_removed.size());
+      const Microseconds start_ts = e.entry_start_times[i];
+      const RowEnd& previous =
+          row_maxes[proposed_level].MaxExcludingLevel(original_level);
+      if (previous.original_level != -1 &&
+          previous.end_ts > start_ts + kPicosecondRoundingToleranceUs) {
+        // Two kept entries from different original levels landed on the same
+        // target row; the deeper original entry has strictly more active
+        // enclosing removed spans, so its innermost one does not enclose the
+        // shallower entry and disabling it separates them.
+        const size_t to_disable =
+            original_level > previous.original_level
+                ? (enclosing_removed.empty()
+                       ? n
+                       : enclosing_removed.back().entry_idx)
+                : previous.innermost_removed;
+        if (to_disable < n && can_lift[to_disable]) {
+          can_lift[to_disable] = 0;
+          disabled_any = true;
+        }
+      }
+      const size_t innermost =
+          enclosing_removed.empty() ? n : enclosing_removed.back().entry_idx;
+      row_maxes[proposed_level].Record(
+          {start_ts + e.entry_total_times[i], original_level, innermost});
+    }
+    if (!disabled_any) {
+      converged = true;
+      break;
+    }
+  }
+  if (!converged) {
+    // Bound worst-case work to O(N) by leaving kept entries at their original
+    // non-overlapping levels when cascading conflicts do not converge quickly.
+    return;
+  }
+
+  enclosing_removed.clear();
+  for (size_t i = first_removed; i < n; ++i) {
+    const int original_level = e.entry_levels[i];
+    while (!enclosing_removed.empty() &&
+           original_level <= enclosing_removed.back().level) {
+      enclosing_removed.pop_back();
     }
     if (!keep[i]) {
-      enclosing_removed_levels.push_back(level);
+      if (can_lift[i]) {
+        enclosing_removed.push_back({i, original_level});
+      }
       continue;
     }
     e.entry_levels[i] =
-        static_cast<uint16_t>(level - enclosing_removed_levels.size());
+        static_cast<uint16_t>(original_level - enclosing_removed.size());
   }
 }
 
-// Removes the open spans `cached.open_spans[i]` (`i` in `open_span_indices`)
-// from `cached`, as if their begin pieces had never been streamed, like the
-// non-streaming conversion drops spans that never close: each removed span's
-// self time returns to its enclosing span, and the entries nested in it move
-// up one level, into its row.
+// Removes the active open spans (`open_span_indices`) and retired open spans
+// (`retired_span_indices`) from `cached`, as if their begin pieces had never
+// been streamed, like the non-streaming conversion drops spans that never
+// close: each removed span's self time returns to its enclosing span, and the
+// entries nested in it move up one level, into its row.
 void RemoveOpenSpansFromCachedTrack(
-    CachedThreadTrack& cached, absl::Span<const size_t> open_span_indices) {
-  if (open_span_indices.empty()) return;
+    CachedThreadTrack& cached, absl::Span<const size_t> open_span_indices,
+    absl::Span<const size_t> retired_span_indices = {}, bool shrink = false) {
+  if (open_span_indices.empty() && retired_span_indices.empty()) return;
   FlameChartTimelineData& e = cached.entries;
   const size_t n = cached.size();
-  // The open span of each entry that has one.
-  absl::flat_hash_map<size_t, size_t> open_span_of_entry;
-  for (size_t s = 0; s < cached.open_spans.size(); ++s) {
-    if (cached.open_spans[s].entry_idx < n) {
-      open_span_of_entry[cached.open_spans[s].entry_idx] = s;
-    }
+  // The active or retired open span of each entry that has one.
+  absl::flat_hash_map<size_t, CachedThreadTrack::OpenSpan*> open_span_of_entry;
+  open_span_of_entry.reserve(cached.open_spans.size() +
+                             cached.retired_open_spans.size());
+  for (CachedThreadTrack::OpenSpan& os : cached.open_spans) {
+    if (os.entry_idx < n) open_span_of_entry[os.entry_idx] = &os;
+  }
+  for (CachedThreadTrack::OpenSpan& os : cached.retired_open_spans) {
+    if (os.entry_idx < n) open_span_of_entry[os.entry_idx] = &os;
   }
   std::vector<size_t> removed;
   std::vector<uint8_t> remove_open_span(cached.open_spans.size(), 0);
@@ -2633,6 +2880,16 @@ void RemoveOpenSpansFromCachedTrack(
     remove_open_span[s] = 1;
     if (cached.open_spans[s].entry_idx < n) {
       removed.push_back(cached.open_spans[s].entry_idx);
+    }
+  }
+  std::vector<uint8_t> remove_retired_span(cached.retired_open_spans.size(), 0);
+  for (const size_t r : retired_span_indices) {
+    if (r >= cached.retired_open_spans.size() || remove_retired_span[r]) {
+      continue;
+    }
+    remove_retired_span[r] = 1;
+    if (cached.retired_open_spans[r].entry_idx < n) {
+      removed.push_back(cached.retired_open_spans[r].entry_idx);
     }
   }
   // Innermost spans first, so the self time of a removed span returned to a
@@ -2656,6 +2913,14 @@ void RemoveOpenSpansFromCachedTrack(
     }
   }
   cached.open_spans = std::move(surviving_open_spans);
+  std::vector<CachedThreadTrack::OpenSpan> surviving_retired_spans;
+  surviving_retired_spans.reserve(cached.retired_open_spans.size());
+  for (size_t r = 0; r < cached.retired_open_spans.size(); ++r) {
+    if (!remove_retired_span[r]) {
+      surviving_retired_spans.push_back(cached.retired_open_spans[r]);
+    }
+  }
+  cached.retired_open_spans = std::move(surviving_retired_spans);
   if (removed.size() == n) {
     cached = CachedThreadTrack{};
     return;
@@ -2678,67 +2943,424 @@ void RemoveOpenSpansFromCachedTrack(
     cached.max_relative_level = max_level;
   }
   std::vector<GroupIdRelocation> no_group_id_relocations;
-  EraseUnkeptCachedTrackEntries(cached, keep, no_group_id_relocations);
+  EraseUnkeptCachedTrackEntries(cached, keep, no_group_id_relocations, shrink);
   for (CachedThreadTrack::OpenSpan& os : cached.open_spans) {
+    os.relative_level = e.entry_levels[os.entry_idx];
+  }
+  for (CachedThreadTrack::OpenSpan& os : cached.retired_open_spans) {
     os.relative_level = e.entry_levels[os.entry_idx];
   }
   cached.bounds.min = e.entry_start_times.front();
   cached.bounds.max = cached.prefix_max_end_times.back();
 }
 
-// Applies the `Phase::kDurationCancel` events of `new_events` to `cached`,
-// removing the open spans they cancel, and removes them, and any piece of the
-// spans they cancel, from `new_events`. Returns true if any open span was
-// removed.
+// Applies the `Phase::kDurationCancel` events of `new_events` in arrival order,
+// consuming at most one matching open span per cancel in LIFO order and
+// dropping only earlier in-batch `Begin` previews of cancelled spans (leaving
+// any later re-emitted span at the same `(ts, name)` intact). Returns true if
+// any cached open span was removed.
 bool ApplyOpenSpanCancellations(CachedThreadTrack& cached,
                                 std::vector<const TraceEvent*>& new_events) {
-  std::vector<const TraceEvent*> cancels;
+  bool has_cancel = false;
   for (const TraceEvent* ev : new_events) {
-    if (ev->ph == Phase::kDurationCancel) cancels.push_back(ev);
-  }
-  if (cancels.empty()) return false;
-  // Sorted by name and start, so that the cancellations of a span are found in
-  // O(log(cancels)): a batch (e.g. a refetch merging many frames) can carry
-  // many.
-  const auto by_name_and_start = [](const TraceEvent* a, const TraceEvent* b) {
-    return std::tie(a->name, a->ts) < std::tie(b->name, b->ts);
-  };
-  absl::c_sort(cancels, by_name_and_start);
-  // Whether a piece of a split span starting at `start_ts` named `name` is
-  // cancelled.
-  auto is_cancelled = [&](Microseconds start_ts, absl::string_view name) {
-    auto it = absl::c_lower_bound(
-        cancels, std::make_pair(name, start_ts - kSplitPieceStartToleranceUs),
-        [](const TraceEvent* cancel,
-           const std::pair<absl::string_view, Microseconds>& key) {
-          return std::make_pair(absl::string_view(cancel->name), cancel->ts) <
-                 key;
-        });
-    for (; it != cancels.end() && (*it)->name == name &&
-           (*it)->ts <= start_ts + kSplitPieceStartToleranceUs;
-         ++it) {
-      if (IsPieceOfSplitSpan(**it, start_ts, name)) return true;
+    if (ev->ph == Phase::kDurationCancel) {
+      has_cancel = true;
+      break;
     }
-    return false;
-  };
-  std::vector<size_t> open_span_indices;
+  }
+  if (!has_cancel) return false;
+
+  using TimestampIndexMap = absl::btree_map<Microseconds, std::vector<size_t>>;
+  absl::flat_hash_map<absl::string_view, TimestampIndexMap> cached_open_by_name;
   for (size_t s = 0; s < cached.open_spans.size(); ++s) {
     const CachedThreadTrack::OpenSpan& os = cached.open_spans[s];
-    if (is_cancelled(os.start_ts, cached.unique_names[os.name_id])) {
-      open_span_indices.push_back(s);
+    cached_open_by_name[cached.unique_names[os.name_id]][os.start_ts].push_back(
+        s);
+  }
+  absl::flat_hash_map<absl::string_view, TimestampIndexMap>
+      cached_retired_by_name;
+  for (size_t r = 0; r < cached.retired_open_spans.size(); ++r) {
+    const CachedThreadTrack::OpenSpan& os = cached.retired_open_spans[r];
+    cached_retired_by_name[cached.unique_names[os.name_id]][os.start_ts]
+        .push_back(r);
+  }
+
+  absl::flat_hash_map<absl::string_view, TimestampIndexMap>
+      in_batch_begins_by_name;
+  std::vector<uint8_t> keep_event(new_events.size(), 1);
+  std::vector<size_t> open_span_indices;
+  std::vector<size_t> retired_span_indices;
+
+  auto first_within_tolerance = [](TimestampIndexMap& by_ts, Microseconds ts) {
+    auto it = by_ts.lower_bound(ts - kSplitPieceStartToleranceUs);
+    if (it != by_ts.begin()) {
+      auto prev = std::prev(it);
+      if (std::abs(ts - prev->first) <= kSplitPieceStartToleranceUs) {
+        it = prev;
+      }
+    }
+    return it;
+  };
+
+  auto consume_matching_cached =
+      [&](absl::flat_hash_map<absl::string_view, TimestampIndexMap>& by_name,
+          const TraceEvent& ev,
+          std::vector<size_t>* absl_nullable out_indices) -> bool {
+    const auto name_it = by_name.find(ev.name);
+    if (name_it == by_name.end()) return false;
+    TimestampIndexMap& by_ts = name_it->second;
+    const Microseconds upper_ts = ev.ts + kSplitPieceStartToleranceUs * 2.0;
+    auto best_it = by_ts.end();
+    size_t best_idx = 0;
+    for (auto it = first_within_tolerance(by_ts, ev.ts);
+         it != by_ts.end() && it->first <= upper_ts; ++it) {
+      if (std::abs(ev.ts - it->first) <= kSplitPieceStartToleranceUs &&
+          !it->second.empty() &&
+          (best_it == by_ts.end() || it->second.back() > best_idx)) {
+        best_it = it;
+        best_idx = it->second.back();
+      }
+    }
+    if (best_it == by_ts.end()) return false;
+    if (out_indices != nullptr) out_indices->push_back(best_idx);
+    best_it->second.pop_back();
+    if (best_it->second.empty()) by_ts.erase(best_it);
+    return true;
+  };
+
+  auto erase_matching_in_batch_begins = [&](const TraceEvent& ev,
+                                            bool drop_from_batch) {
+    const auto name_it = in_batch_begins_by_name.find(ev.name);
+    if (name_it == in_batch_begins_by_name.end()) return;
+    TimestampIndexMap& by_ts = name_it->second;
+    const Microseconds upper_ts = ev.ts + kSplitPieceStartToleranceUs * 2.0;
+    for (auto it = first_within_tolerance(by_ts, ev.ts);
+         it != by_ts.end() && it->first <= upper_ts;) {
+      if (std::abs(ev.ts - it->first) <= kSplitPieceStartToleranceUs) {
+        if (drop_from_batch) {
+          for (const size_t b_idx : it->second) keep_event[b_idx] = 0;
+        }
+        it = by_ts.erase(it);
+      } else {
+        ++it;
+      }
+    }
+  };
+
+  for (size_t i = 0; i < new_events.size(); ++i) {
+    const TraceEvent* ev = new_events[i];
+    if (ev->ph == Phase::kDurationBegin) {
+      in_batch_begins_by_name[ev->name][ev->ts].push_back(i);
+    } else if (ev->ph == Phase::kDurationEnd) {
+      erase_matching_in_batch_begins(*ev, /*drop_from_batch=*/false);
+      // Mark one matching cached open span as closed so a later cancel in the
+      // same batch for a new span at `(ts, name)` does not cancel it.
+      if (!consume_matching_cached(cached_open_by_name, *ev,
+                                   /*out_indices=*/nullptr)) {
+        consume_matching_cached(cached_retired_by_name, *ev,
+                                /*out_indices=*/nullptr);
+      }
+    } else if (ev->ph == Phase::kDurationCancel) {
+      keep_event[i] = 0;
+      erase_matching_in_batch_begins(*ev, /*drop_from_batch=*/true);
+      if (!consume_matching_cached(cached_open_by_name, *ev,
+                                   &open_span_indices)) {
+        consume_matching_cached(cached_retired_by_name, *ev,
+                                &retired_span_indices);
+      }
     }
   }
-  RemoveOpenSpansFromCachedTrack(cached, open_span_indices);
-  auto is_cancel_or_cancelled_piece = [&](const TraceEvent* ev) {
-    return ev->ph == Phase::kDurationCancel ||
-           ((ev->ph == Phase::kDurationBegin ||
-             ev->ph == Phase::kDurationEnd) &&
-            is_cancelled(ev->ts, ev->name));
-  };
-  new_events.erase(std::remove_if(new_events.begin(), new_events.end(),
-                                  is_cancel_or_cancelled_piece),
-                   new_events.end());
-  return !open_span_indices.empty();
+
+  RemoveOpenSpansFromCachedTrack(cached, open_span_indices,
+                                 retired_span_indices, /*shrink=*/false);
+  size_t write_idx = 0;
+  for (size_t i = 0; i < new_events.size(); ++i) {
+    if (keep_event[i]) new_events[write_idx++] = new_events[i];
+  }
+  new_events.resize(write_idx);
+  return !open_span_indices.empty() || !retired_span_indices.empty();
+}
+
+// Removes from `cached` any retired open span that a piece of `new_events`
+// continues or closes so the incoming piece is laid out afresh in chronological
+// order (recomputing ancestor self-times and registering any continuing
+// `kDurationBegin` as an active open span).
+// Precondition: `new_events` is sorted by ascending `ts`.
+void RemoveMatchedRetiredOpenSpans(
+    CachedThreadTrack& cached, absl::Span<const TraceEvent* const> new_events) {
+  if (cached.retired_open_spans.empty()) return;
+  std::vector<size_t> retired_span_indices;
+  for (size_t r = 0; r < cached.retired_open_spans.size(); ++r) {
+    const CachedThreadTrack::OpenSpan& os = cached.retired_open_spans[r];
+    auto it = absl::c_lower_bound(
+        new_events, os.start_ts, [](const TraceEvent* ev, Microseconds start) {
+          return start - ev->ts > kSplitPieceStartToleranceUs;
+        });
+    for (; it != new_events.end() &&
+           (*it)->ts - os.start_ts <= kSplitPieceStartToleranceUs;
+         ++it) {
+      const TraceEvent* ev = *it;
+      if ((ev->ph == Phase::kDurationBegin || ev->ph == Phase::kDurationEnd) &&
+          IsPieceOfSplitSpan(*ev, os.start_ts,
+                             cached.unique_names[os.name_id])) {
+        retired_span_indices.push_back(r);
+        break;
+      }
+    }
+  }
+  RemoveOpenSpansFromCachedTrack(cached, /*open_span_indices=*/{},
+                                 retired_span_indices, /*shrink=*/false);
+}
+
+// Restores `cached` entries from `split_idx` onward, merges them with
+// `new_events`, and repacks the suffix while preserving compacted self-times
+// and active/retired `OpenSpan` `unapplied_children_dur` metadata.
+void RepackCachedTrackSuffix(CachedThreadTrack& cached, bool is_async,
+                             size_t split_idx,
+                             absl::Span<const TraceEvent* const> new_events,
+                             TraceInformation<TraceEvent>& trace_info,
+                             absl::string_view thread_group_name) {
+  const bool was_compacted = cached.was_compacted;
+  RestoredMetaMap restored_meta;
+  std::vector<RestoredEntryMeta> saved_meta;
+  if (was_compacted) {
+    saved_meta.reserve(cached.size() - split_idx);
+    for (size_t i = split_idx; i < cached.size(); ++i) {
+      saved_meta.push_back({cached.entries.entry_self_times[i],
+                            static_cast<int>(cached.entries.entry_levels[i])});
+    }
+  }
+  std::vector<std::pair<size_t, Microseconds>> restored_open_rel_indices;
+  for (const CachedThreadTrack::OpenSpan& os : cached.open_spans) {
+    if (os.entry_idx >= split_idx && os.entry_idx < cached.size()) {
+      restored_open_rel_indices.emplace_back(os.entry_idx - split_idx,
+                                             os.unapplied_children_dur);
+    }
+  }
+  std::vector<std::pair<size_t, Microseconds>> restored_retired_rel_indices;
+  for (const CachedThreadTrack::OpenSpan& ros : cached.retired_open_spans) {
+    if (ros.entry_idx >= split_idx && ros.entry_idx < cached.size()) {
+      restored_retired_rel_indices.emplace_back(ros.entry_idx - split_idx,
+                                                ros.unapplied_children_dur);
+    }
+  }
+  std::vector<TraceEvent> restored =
+      RestoreAndTruncateCachedTrackFrom(cached, split_idx, is_async);
+  cached.was_compacted = was_compacted;
+  absl::flat_hash_map<const TraceEvent*, Microseconds> restored_open_unapplied;
+  for (const auto& [rel_idx, unapplied] : restored_open_rel_indices) {
+    restored[rel_idx].ph = Phase::kDurationBegin;
+    if (was_compacted && unapplied > 0.0) {
+      restored_open_unapplied[&restored[rel_idx]] = unapplied;
+    }
+  }
+  absl::flat_hash_map<const TraceEvent*, Microseconds> restored_retired_ptrs;
+  for (const auto& [rel_idx, unapplied] : restored_retired_rel_indices) {
+    restored_retired_ptrs[&restored[rel_idx]] =
+        was_compacted ? unapplied : 0.0;
+  }
+  if (was_compacted) {
+    restored_meta.reserve(restored.size());
+    for (size_t k = 0; k < restored.size(); ++k) {
+      restored_meta.try_emplace(&restored[k], saved_meta[k]);
+    }
+  }
+  std::vector<const TraceEvent*> merged_events;
+  merged_events.reserve(restored.size() + new_events.size());
+  for (const TraceEvent& ev : restored) merged_events.push_back(&ev);
+  merged_events.insert(merged_events.end(), new_events.begin(),
+                       new_events.end());
+  const auto restored_end =
+      merged_events.begin() + static_cast<ptrdiff_t>(restored.size());
+  if (!std::is_sorted(merged_events.begin(), restored_end,
+                      CompareTraceEventsForLayout)) {
+    std::stable_sort(merged_events.begin(), restored_end,
+                     CompareTraceEventsForLayout);
+  }
+  std::inplace_merge(merged_events.begin(), restored_end, merged_events.end(),
+                     CompareTraceEventsForLayout);
+  const size_t append_base = cached.size();
+  const size_t open_spans_base = cached.open_spans.size();
+  AppendToCachedThreadTrack(
+      cached, merged_events, trace_info, thread_group_name,
+      /*proxy_fixed_levels=*/{}, /*proxy_self_times_out=*/nullptr,
+      was_compacted ? &restored_meta : nullptr);
+  if ((!restored_retired_ptrs.empty() || !restored_open_unapplied.empty()) &&
+      cached.size() == append_base + merged_events.size()) {
+    absl::flat_hash_map<size_t, size_t> new_open_span_by_entry;
+    if (!restored_open_unapplied.empty()) {
+      for (size_t s = open_spans_base; s < cached.open_spans.size(); ++s) {
+        new_open_span_by_entry[cached.open_spans[s].entry_idx] = s;
+      }
+    }
+    for (size_t j = 0; j < merged_events.size(); ++j) {
+      const size_t new_idx = append_base + j;
+      if (const auto it_retired = restored_retired_ptrs.find(merged_events[j]);
+          it_retired != restored_retired_ptrs.end()) {
+        cached.retired_open_spans.push_back(CachedThreadTrack::OpenSpan{
+            .entry_idx = new_idx,
+            .name_id = cached.entry_name_ids[new_idx],
+            .start_ts = cached.entries.entry_start_times[new_idx],
+            .current_end_ts = cached.entries.entry_start_times[new_idx] +
+                              cached.entries.entry_total_times[new_idx],
+            .unapplied_children_dur = it_retired->second,
+            .relative_level =
+                static_cast<int>(cached.entries.entry_levels[new_idx]),
+        });
+      }
+      if (const auto it_unapplied =
+              restored_open_unapplied.find(merged_events[j]);
+          it_unapplied != restored_open_unapplied.end()) {
+        if (const auto it_os = new_open_span_by_entry.find(new_idx);
+            it_os != new_open_span_by_entry.end()) {
+          cached.open_spans[it_os->second].unapplied_children_dur +=
+              it_unapplied->second;
+        }
+      }
+    }
+  }
+  if (cached.open_spans.size() > 1) {
+    absl::c_sort(cached.open_spans, [](const CachedThreadTrack::OpenSpan& a,
+                                       const CachedThreadTrack::OpenSpan& b) {
+      return a.relative_level < b.relative_level;
+    });
+  }
+}
+
+// Deduplicates split pieces in `new_events` in arrival order before sorting:
+// within a `(ts, name)` key, an active in-batch `Begin` is superseded by a
+// longer/later `Begin` or a closing `End`, while distinct same-key spans (such
+// as `[End_1(0), Begin_2(80)]` or `[End_1(0), End_2(80)]`) are preserved.
+// Returns true if `new_events` contains any split pieces.
+bool DeduplicateSplitPiecesInArrivalOrder(
+    std::vector<const TraceEvent*>& new_events) {
+  const bool has_split_piece =
+      absl::c_any_of(new_events, [](const TraceEvent* ev) {
+        return ev->ph == Phase::kDurationBegin || ev->ph == Phase::kDurationEnd;
+      });
+  if (!has_split_piece) return false;
+  if (new_events.size() <= 1) return true;
+
+  using SplitKey = std::pair<Microseconds, absl::string_view>;
+  std::vector<uint8_t> keep(new_events.size(), 1);
+  absl::flat_hash_map<SplitKey, size_t> open_begin;
+  bool dropped_any = false;
+  for (size_t i = 0; i < new_events.size(); ++i) {
+    const TraceEvent* ev = new_events[i];
+    if (ev->ph != Phase::kDurationBegin && ev->ph != Phase::kDurationEnd) {
+      continue;
+    }
+    const SplitKey key{ev->ts, ev->name};
+    if (ev->ph == Phase::kDurationBegin) {
+      auto [it, inserted] = open_begin.try_emplace(key, i);
+      if (!inserted) {
+        if (ev->dur >= new_events[it->second]->dur) {
+          keep[it->second] = 0;
+          it->second = i;
+        } else {
+          keep[i] = 0;
+        }
+        dropped_any = true;
+      }
+    } else {
+      if (const auto it = open_begin.find(key); it != open_begin.end()) {
+        keep[it->second] = 0;
+        open_begin.erase(it);
+        dropped_any = true;
+      }
+    }
+  }
+  if (!dropped_any) return true;
+  size_t write_idx = 0;
+  for (size_t i = 0; i < new_events.size(); ++i) {
+    if (keep[i]) new_events[write_idx++] = new_events[i];
+  }
+  new_events.resize(write_idx);
+  return true;
+}
+
+// Sorts `new_events` by `CompareTraceEventsForLayout` while preserving
+// post-dedup arrival order across multiple surviving split pieces sharing
+// `(ts, name)` so an earlier `End_1` stays ahead of a later longer `Begin_2` or
+// `End_2` when matching them with open spans. The events left to lay out are
+// sorted for layout again afterwards (`SortTraceEventsForLayout()`).
+void SortNewEventsPreservingSameKeySplitOrder(
+    std::vector<const TraceEvent*>& new_events, bool has_split_piece) {
+  using SplitKey = std::pair<Microseconds, absl::string_view>;
+  absl::flat_hash_map<SplitKey, std::vector<const TraceEvent*>> arrival_order;
+  if (has_split_piece && new_events.size() > 1) {
+    absl::flat_hash_map<SplitKey, size_t> first_idx;
+    for (size_t i = 0; i < new_events.size(); ++i) {
+      const TraceEvent* ev = new_events[i];
+      if (ev->ph != Phase::kDurationBegin && ev->ph != Phase::kDurationEnd) {
+        continue;
+      }
+      const SplitKey key{ev->ts, ev->name};
+      auto [it, inserted] = first_idx.try_emplace(key, i);
+      if (!inserted) {
+        std::vector<const TraceEvent*>& seq = arrival_order[key];
+        if (seq.empty()) seq.push_back(new_events[it->second]);
+        seq.push_back(ev);
+      }
+    }
+  }
+  if (!std::is_sorted(new_events.begin(), new_events.end(),
+                      CompareTraceEventsForLayout)) {
+    absl::c_stable_sort(new_events, CompareTraceEventsForLayout);
+  }
+  if (arrival_order.empty()) return;
+  absl::flat_hash_map<SplitKey, size_t> cursor;
+  cursor.reserve(arrival_order.size());
+  for (const TraceEvent*& ev : new_events) {
+    if (ev->ph != Phase::kDurationBegin && ev->ph != Phase::kDurationEnd) {
+      continue;
+    }
+    const SplitKey key{ev->ts, ev->name};
+    const auto it = arrival_order.find(key);
+    if (it == arrival_order.end()) continue;
+    size_t& pos = cursor[key];
+    ev = it->second[pos++];
+  }
+}
+
+// Stable-sorts `events` by `CompareTraceEventsForLayout`, which laying them
+// out requires, unless they already are.
+void SortTraceEventsForLayout(std::vector<const TraceEvent*>& events) {
+  if (!std::is_sorted(events.begin(), events.end(),
+                      CompareTraceEventsForLayout)) {
+    absl::c_stable_sort(events, CompareTraceEventsForLayout);
+  }
+}
+
+// Returns true if `matched.remaining_new_events` (sorted for layout) must be
+// repacked with the entries of `cached` rather than stitched after them: when
+// the first one starts before the trailing entry, or at its start but longer.
+// An active zero-duration open proxy stays ahead of same-timestamp children,
+// unless it closes or retires in this slice; one that grows in this slice is
+// repacked if still shorter than the first remaining event.
+bool NeedsOutOfOrderRepack(const CachedThreadTrack& cached,
+                           const MatchedOpenSpanEvents& matched) {
+  if (matched.remaining_new_events.empty() || cached.empty()) return false;
+  const TraceEvent* first_new = matched.remaining_new_events.front();
+  const size_t back_idx = cached.size() - 1;
+  const Microseconds back_ts = cached.entries.entry_start_times[back_idx];
+  const Microseconds back_dur = cached.entries.entry_total_times[back_idx];
+  if (first_new->ts < back_ts) return true;
+  if (first_new->ts != back_ts || first_new->dur <= back_dur) return false;
+  // The trailing entry is closed or non-zero.
+  if (back_dur != 0.0) return true;
+  for (size_t s = 0; s < cached.open_spans.size(); ++s) {
+    const CachedThreadTrack::OpenSpan& os = cached.open_spans[s];
+    if (os.entry_idx != back_idx) continue;
+    const TraceEvent* update = matched.matched_ev[s];
+    if (update != nullptr && update->ph == Phase::kDurationEnd) return true;
+    const Microseconds full_dur =
+        update != nullptr ? std::max(back_dur, update->dur) : back_dur;
+    if (full_dur > 0.0 && first_new->dur > full_dur) return true;
+    return IsRetiredByClosingAncestor(
+        GetClosedSpanBounds(cached, matched.matched_ev), os, full_dur);
+  }
+  return true;
 }
 
 // Merges `new_events` into `cached` and, when `allow_compaction` is true,
@@ -2757,81 +3379,80 @@ bool UpdateCachedTrackIncremental(
     *removed_open_spans = true;
   }
   if (new_events.empty()) return false;
-  if (!std::is_sorted(new_events.begin(), new_events.end(),
-                      CompareTraceEventsForLayout)) {
-    absl::c_stable_sort(new_events, CompareTraceEventsForLayout);
-  }
-  if (new_events.size() > 1) {
-    size_t write_idx = 0;
-    for (const TraceEvent* ev : new_events) {
-      if (ev->ph == Phase::kDurationBegin || ev->ph == Phase::kDurationEnd) {
-        bool duplicate = false;
-        for (size_t j = write_idx; j > 0;) {
-          const TraceEvent* prev = new_events[--j];
-          if (prev->ts != ev->ts) break;
-          if ((prev->ph == Phase::kDurationBegin ||
-               prev->ph == Phase::kDurationEnd) &&
-              prev->name == ev->name) {
-            duplicate = true;
-            break;
-          }
-        }
-        if (duplicate) continue;
-      }
-      new_events[write_idx++] = ev;
-    }
-    new_events.resize(write_idx);
-  }
+  const bool has_split_piece = DeduplicateSplitPiecesInArrivalOrder(new_events);
+  SortNewEventsPreservingSameKeySplitOrder(new_events, has_split_piece);
+  RemoveMatchedRetiredOpenSpans(cached, new_events);
   if (!cached.open_spans.empty()) {
-    StitchOpenSpansInCachedTrack(cached, new_events, trace_info,
+    MatchedOpenSpanEvents matched = MatchOpenSpanEvents(cached, new_events);
+    // Matching needed the arrival order of same-key split pieces, which can
+    // break the layout order of the remaining events (e.g. `[Child(10, 30),
+    // Begin(10, 50)]` once `End(10, 0)` of the same key as `Begin` matched).
+    SortTraceEventsForLayout(matched.remaining_new_events);
+    const bool needs_out_of_order_repack =
+        NeedsOutOfOrderRepack(cached, matched);
+    if (!needs_out_of_order_repack) {
+      StitchOpenSpansInCachedTrack(cached, matched.matched_ev,
+                                   matched.remaining_new_events, trace_info,
+                                   thread_group_name);
+      return allow_compaction &&
+             CompactCachedThreadTrackIfNeeded(
+                 cached, kDefaultMaxTrackEvents, kDefaultTargetTrackEvents,
+                 kDefaultTailKeepEvents, pinned_event_ids);
+    }
+    // Apply matched open-span updates/closes in place first, then fall through
+    // to suffix repacking so `entry_start_times` stays sorted without overlaps.
+    StitchOpenSpansInCachedTrack(cached, matched.matched_ev,
+                                 /*remaining_new_events=*/{}, trace_info,
                                  thread_group_name);
-    return allow_compaction &&
-           CompactCachedThreadTrackIfNeeded(
-               cached, kDefaultMaxTrackEvents, kDefaultTargetTrackEvents,
-               kDefaultTailKeepEvents, pinned_event_ids);
+    Microseconds running_max = std::numeric_limits<Microseconds>::lowest();
+    for (size_t i = 0; i < cached.size(); ++i) {
+      running_max = std::max(running_max,
+                             cached.entries.entry_start_times[i] +
+                                 cached.entries.entry_total_times[i]);
+      cached.prefix_max_end_times[i] = running_max;
+    }
+    new_events = std::move(matched.remaining_new_events);
   }
-  const size_t split_idx = FindNonOverlappingPrefixSplitIndex(
+  SortTraceEventsForLayout(new_events);
+  size_t split_idx = FindNonOverlappingPrefixSplitIndex(
       cached, new_events.front()->ts, new_events.front()->dur);
+  for (const CachedThreadTrack::OpenSpan& os : cached.open_spans) {
+    if (os.entry_idx < cached.size() &&
+        cached.entries.entry_total_times[os.entry_idx] == 0.0) {
+      split_idx = std::min(split_idx, os.entry_idx);
+    }
+  }
+  // Restore the non-overlapping prefix invariant after pulling in any
+  // zero-duration open spans, and include enclosing or boundary-touching
+  // active open spans so repacked suffix entries cannot drop onto their rows.
+  if (split_idx < cached.size()) {
+    while (split_idx > 0) {
+      const size_t prev_split = split_idx;
+      while (split_idx > 0 &&
+             cached.prefix_max_end_times[split_idx - 1] >
+                 cached.entries.entry_start_times[split_idx]) {
+        --split_idx;
+      }
+      const Microseconds suffix_start = std::min(
+          cached.entries.entry_start_times[split_idx], new_events.front()->ts);
+      for (const CachedThreadTrack::OpenSpan& os : cached.open_spans) {
+        if (os.entry_idx < split_idx &&
+            (cached.entries.entry_total_times[os.entry_idx] == 0.0 ||
+             os.current_end_ts + kPicosecondRoundingToleranceUs >=
+                 suffix_start)) {
+          split_idx = std::min(split_idx, os.entry_idx);
+        }
+      }
+      if (split_idx == prev_split) break;
+    }
+  }
   if (split_idx == cached.size()) {
     AppendToCachedThreadTrack(cached, new_events, trace_info,
                               thread_group_name);
-    return allow_compaction &&
-           CompactCachedThreadTrackIfNeeded(
-               cached, kDefaultMaxTrackEvents, kDefaultTargetTrackEvents,
-               kDefaultTailKeepEvents, pinned_event_ids);
+  } else {
+    RepackCachedTrackSuffix(cached, is_async, split_idx, new_events, trace_info,
+                            thread_group_name);
   }
-  const bool was_compacted = cached.was_compacted;
-  RestoredMetaMap restored_meta;
-  std::vector<RestoredEntryMeta> saved_meta;
-  if (was_compacted) {
-    saved_meta.reserve(cached.size() - split_idx);
-    for (size_t i = split_idx; i < cached.size(); ++i) {
-      saved_meta.push_back({cached.entries.entry_self_times[i],
-                            static_cast<int>(cached.entries.entry_levels[i])});
-    }
-  }
-  const std::vector<TraceEvent> restored =
-      RestoreAndTruncateCachedTrackFrom(cached, split_idx, is_async);
-  cached.was_compacted = was_compacted;
-  if (was_compacted) {
-    restored_meta.reserve(restored.size());
-    for (size_t k = 0; k < restored.size(); ++k) {
-      restored_meta.try_emplace(&restored[k], saved_meta[k]);
-    }
-  }
-  std::vector<const TraceEvent*> merged_events;
-  merged_events.reserve(restored.size() + new_events.size());
-  for (const TraceEvent& ev : restored) merged_events.push_back(&ev);
-  merged_events.insert(merged_events.end(), new_events.begin(),
-                       new_events.end());
-  std::inplace_merge(
-      merged_events.begin(),
-      merged_events.begin() + static_cast<ptrdiff_t>(restored.size()),
-      merged_events.end(), CompareTraceEventsForLayout);
-  AppendToCachedThreadTrack(
-      cached, merged_events, trace_info, thread_group_name,
-      /*proxy_fixed_levels=*/{}, /*proxy_self_times_out=*/nullptr,
-      was_compacted ? &restored_meta : nullptr);
   return allow_compaction &&
          CompactCachedThreadTrackIfNeeded(
              cached, kDefaultMaxTrackEvents, kDefaultTargetTrackEvents,
@@ -3748,8 +4369,10 @@ DataProvider::IncrementalState::PartitionFlameEvents(
       case Phase::kInstantDeprecated: {
         if (stored.is_async) {
           batch.async_events[{stored.pid, stored.name}].push_back(&stored);
-          provider.known_async_tracks_[stored.pid].insert(stored.name);
-          trace_info.async_processes_by_events.insert(stored.pid);
+          if (stored.ph != Phase::kDurationCancel) {
+            provider.known_async_tracks_[stored.pid].insert(stored.name);
+            trace_info.async_processes_by_events.insert(stored.pid);
+          }
         } else {
           const std::pair<ProcessId, ThreadId> sync_key{stored.pid, stored.tid};
           if (last_sync_vec == nullptr || sync_key != last_sync_key) {
@@ -3766,8 +4389,12 @@ DataProvider::IncrementalState::PartitionFlameEvents(
   }
 
   MergeProcessSortIndices(trace_info);
-  for (const auto& [sync_key, _] : batch.sync_events) {
-    provider.known_threads_.insert(sync_key);
+  for (const auto& [sync_key, events] : batch.sync_events) {
+    if (absl::c_any_of(events, [](const TraceEvent* ev) {
+          return ev->ph != Phase::kDurationCancel;
+        })) {
+      provider.known_threads_.insert(sync_key);
+    }
   }
   return batch;
 }
@@ -3843,12 +4470,26 @@ void DataProvider::IncrementalState::IngestFlowAndCounterEvents(
 void DataProvider::IncrementalState::UpdateCachedTracks(
     EventBatch& batch,
     const absl::flat_hash_set<EventId>* absl_nullable pinned_event_ids) {
+  // Defer per-track compaction when finishing until after `DropOpenSpans()`
+  // removes unclosed spans so real closed spans are not evicted to make room
+  // for spans about to be dropped.
+  const bool allow_per_track_compaction = allow_compaction && !is_finishing;
+  const auto has_non_cancel = [](absl::Span<const TraceEvent* const> evs) {
+    return absl::c_any_of(evs, [](const TraceEvent* ev) {
+      return ev->ph != Phase::kDurationCancel;
+    });
+  };
+
   // Pass 1: Update XLA Modules tracks first so dependent tracks (such as XLA
   // Ops) see the newly appended XLA Module spans when looking up HLO modules.
   for (auto& [pid_tid, events] : batch.sync_events) {
     const auto xla_it = trace_info.xla_modules_tids.find(pid_tid.first);
     if (xla_it == trace_info.xla_modules_tids.end() ||
         xla_it->second != pid_tid.second) {
+      continue;
+    }
+    if (!has_non_cancel(events) && !cached_sync_tracks.contains(pid_tid)) {
+      events.clear();
       continue;
     }
     Microseconds min_ts = events.front()->ts;
@@ -3891,6 +4532,10 @@ void DataProvider::IncrementalState::UpdateCachedTracks(
         ops_it->second != pid_tid.second) {
       continue;
     }
+    if (!has_non_cancel(events) && !cached_sync_tracks.contains(pid_tid)) {
+      events.clear();
+      continue;
+    }
     Microseconds min_ts = events.front()->ts;
     for (const TraceEvent* ev : events) min_ts = std::min(min_ts, ev->ts);
     auto [it_min, inserted] =
@@ -3899,7 +4544,8 @@ void DataProvider::IncrementalState::UpdateCachedTracks(
     if (UpdateCachedTrackIncremental(
             cached_sync_tracks[pid_tid], /*is_async=*/false, events, trace_info,
             GetResolvedThreadName(trace_info, pid_tid.first, pid_tid.second),
-            allow_compaction, pinned_event_ids, &removed_open_spans)) {
+            allow_per_track_compaction, pinned_event_ids,
+            &removed_open_spans)) {
       was_compacted = true;
     }
     events.clear();
@@ -3925,10 +4571,15 @@ void DataProvider::IncrementalState::UpdateCachedTracks(
   // Pass 2: Update all remaining sync tracks incrementally.
   for (auto& [pid_tid, events] : batch.sync_events) {
     if (events.empty()) continue;
+    if (!has_non_cancel(events) && !cached_sync_tracks.contains(pid_tid)) {
+      events.clear();
+      continue;
+    }
     if (UpdateCachedTrackIncremental(
             cached_sync_tracks[pid_tid], /*is_async=*/false, events, trace_info,
             GetResolvedThreadName(trace_info, pid_tid.first, pid_tid.second),
-            allow_compaction, pinned_event_ids, &removed_open_spans)) {
+            allow_per_track_compaction, pinned_event_ids,
+            &removed_open_spans)) {
       was_compacted = true;
     }
     events.clear();
@@ -3936,13 +4587,44 @@ void DataProvider::IncrementalState::UpdateCachedTracks(
 
   // Pass 3: Update all async tracks incrementally.
   for (auto& [pid_name, events] : batch.async_events) {
+    if (!has_non_cancel(events) && !cached_async_tracks.contains(pid_name)) {
+      events.clear();
+      continue;
+    }
     if (UpdateCachedTrackIncremental(cached_async_tracks[pid_name],
                                      /*is_async=*/true, events, trace_info,
-                                     pid_name.second, allow_compaction,
+                                     pid_name.second,
+                                     allow_per_track_compaction,
                                      pinned_event_ids, &removed_open_spans)) {
       was_compacted = true;
     }
     events.clear();
+  }
+}
+
+void DataProvider::IncrementalState::CompactOversizedTracks(
+    const absl::flat_hash_set<EventId>* absl_nullable pinned_event_ids) {
+  if (!allow_compaction) return;
+  const auto is_xla_modules_track =
+      [&](const std::pair<ProcessId, ThreadId>& pid_tid) {
+        const auto it = trace_info.xla_modules_tids.find(pid_tid.first);
+        return it != trace_info.xla_modules_tids.end() &&
+               it->second == pid_tid.second;
+      };
+  for (auto& [pid_tid, cached] : cached_sync_tracks) {
+    if (is_xla_modules_track(pid_tid)) continue;
+    if (CompactCachedThreadTrackIfNeeded(
+            cached, kDefaultMaxTrackEvents, kDefaultTargetTrackEvents,
+            kDefaultTailKeepEvents, pinned_event_ids)) {
+      was_compacted = true;
+    }
+  }
+  for (auto& [pid_name, cached] : cached_async_tracks) {
+    if (CompactCachedThreadTrackIfNeeded(
+            cached, kDefaultMaxTrackEvents, kDefaultTargetTrackEvents,
+            kDefaultTailKeepEvents, pinned_event_ids)) {
+      was_compacted = true;
+    }
   }
 }
 
@@ -4122,7 +4804,8 @@ bool DataProvider::IncrementalState::CompactCachedTracksIfOverBudget(
 bool DataProvider::IncrementalState::HasOpenSpans() const {
   auto any_open = [](const auto& tracks) {
     return absl::c_any_of(tracks, [](const auto& entry) {
-      return !entry.second.open_spans.empty();
+      return !entry.second.open_spans.empty() ||
+             !entry.second.retired_open_spans.empty();
     });
   };
   return any_open(cached_sync_tracks) || any_open(cached_async_tracks);
@@ -4175,9 +4858,15 @@ bool DataProvider::IncrementalState::DropOpenSpans() {
     for (const CachedThreadTrack::OpenSpan& os : cached.open_spans) {
       removed_starts.push_back(os.start_ts);
     }
-    std::vector<size_t> all(cached.open_spans.size());
-    std::iota(all.begin(), all.end(), size_t{0});
-    RemoveOpenSpansFromCachedTrack(cached, all);
+    for (const CachedThreadTrack::OpenSpan& os : cached.retired_open_spans) {
+      removed_starts.push_back(os.start_ts);
+    }
+    std::vector<size_t> all_open(cached.open_spans.size());
+    std::iota(all_open.begin(), all_open.end(), size_t{0});
+    std::vector<size_t> all_retired(cached.retired_open_spans.size());
+    std::iota(all_retired.begin(), all_retired.end(), size_t{0});
+    RemoveOpenSpansFromCachedTrack(cached, all_open, all_retired,
+                                   /*shrink=*/false);
     dropped = true;
   };
   // Earliest dropped `XLA Modules` and `XLA Ops` span per process, from which
@@ -4192,6 +4881,10 @@ bool DataProvider::IncrementalState::DropOpenSpans() {
         for (const CachedThreadTrack::OpenSpan& os : cached.open_spans) {
           min_ts = std::min(min_ts, os.start_ts);
         }
+        for (const CachedThreadTrack::OpenSpan& os :
+             cached.retired_open_spans) {
+          min_ts = std::min(min_ts, os.start_ts);
+        }
         min_ts_by_pid[pid] = min_ts;
       };
   const auto is_role_track =
@@ -4201,7 +4894,9 @@ bool DataProvider::IncrementalState::DropOpenSpans() {
         return it != tids.end() && it->second == pid_tid.second;
       };
   for (auto& [pid_tid, cached] : cached_sync_tracks) {
-    if (cached.open_spans.empty()) continue;
+    if (cached.open_spans.empty() && cached.retired_open_spans.empty()) {
+      continue;
+    }
     if (is_role_track(trace_info.xla_modules_tids, pid_tid)) {
       record_min_ts(cached, pid_tid.first, dropped_module_min_ts);
     } else if (is_role_track(trace_info.xla_ops_tids, pid_tid)) {
@@ -4210,7 +4905,9 @@ bool DataProvider::IncrementalState::DropOpenSpans() {
     drop_all(cached, removed.sync[pid_tid]);
   }
   for (auto& [key, cached] : cached_async_tracks) {
-    if (!cached.open_spans.empty()) drop_all(cached, removed.async[key]);
+    if (!cached.open_spans.empty() || !cached.retired_open_spans.empty()) {
+      drop_all(cached, removed.async[key]);
+    }
   }
   RemoveFlowsOfRemovedSpans(std::move(removed));
   if (dropped_module_min_ts.empty() && dropped_op_min_ts.empty()) {
@@ -4302,6 +4999,10 @@ void DataProvider::IncrementalState::RecordFlush(Timeline& timeline,
       GetRestoredExpandedStates(timeline.timeline_data().groups);
 
   UpdateTimeRanges(timeline, bounds, provider.HasKnownTracks());
+  if (is_finishing) {
+    // The finishing flush drew the timeline without the removed spans.
+    removed_open_spans = false;
+  }
 }
 
 void DataProvider::IncrementalState::UpdateTimeRanges(
@@ -4627,29 +5328,27 @@ bool DataProvider::AppendTraceEventsIncremental(ParsedTraceEvents parsed_events,
     }
   }
   state.UpdateCachedTracks(batch, &pinned_event_ids);
-  const bool compacted_globally =
-      state.CompactCachedTracksIfOverBudget(timeline, *this, &pinned_event_ids);
   if (state.is_finishing && state.DropOpenSpans()) {
     state.has_unflushed_updates = true;
     state.removed_open_spans = true;
     UpdateFlowCategories(state.flow_category_counts, present_flow_categories_);
   }
+  if (state.is_finishing && state.allow_compaction) {
+    state.CompactOversizedTracks(&pinned_event_ids);
+  }
+  const bool compacted_globally =
+      state.CompactCachedTracksIfOverBudget(timeline, *this, &pinned_event_ids);
   if (state.is_finishing && !state.is_refetch && state.removed_open_spans) {
-    // Let tracks shrink to the levels left once the removed spans are gone. A
-    // refetch never flushes before finishing, so its removed spans never grew
-    // the observed levels.
-    timeline.ClearObservedTrackLevels();
+    // Let tracks shrink to the levels left and recompute time bounds from the
+    // surviving tracks once the removed spans are gone. A refetch never flushes
+    // before finishing, so its removed spans never grew the observed layout.
+    ResetObservedLayoutForRemovedSpans(timeline);
   }
   was_compacted_ = state.was_compacted;
   // Defer mid-stream full-canvas rebuilds on the step that just ran global
   // compaction so compaction and timeline rebuild do not stack in one frame.
   if (state.ShouldFlushTimeline(timeline, flush_mode, Now(),
                                 compacted_globally)) {
-    if (state.is_finishing && !state.is_refetch && state.removed_open_spans) {
-      // Recompute the time bounds from the tracks left, without the removed
-      // spans, which may have extended them in earlier flushes.
-      state.observed_time_bounds = TimeBounds();
-    }
     state.FlushTimeline(timeline, *this);
     return true;
   }
@@ -4836,6 +5535,7 @@ void DataProvider::IncrementalState::ResetForEmptyTrace() {
   is_refetch = false;
   has_unflushed_updates = false;
   has_deferred_auto_viewport_update = false;
+  removed_open_spans = false;
   initial_data_time_range = TimeRange::Zero();
   base_expanded_states.clear();
   last_emitted_expanded_states.clear();

@@ -111,16 +111,16 @@ bool ParseFallbackProtoSeries(absl::string_view series_wire,
     if (signed_delta_ps < 0 || current_ts_ps >= kMaxExactTimestampPs) {
       is_monotonic = false;
     }
-    local_min_ts_ps = std::min(local_min_ts_ps, current_ts_ps);
-    const uint64_t dur_ps =
-        i < fallback->durations_size()
-            ? duration_phase::StripPhaseBits(fallback->durations(i))
-            : 0;
-    local_max_end_ps = std::max(local_max_end_ps, current_ts_ps + dur_ps);
+    const uint64_t raw_dur_ps =
+        i < fallback->durations_size() ? fallback->durations(i) : 0ULL;
+    if (!duration_phase::IsBeginOrCancel(raw_dur_ps)) {
+      local_min_ts_ps = std::min(local_min_ts_ps, current_ts_ps);
+      const uint64_t dur_ps = duration_phase::StripPhaseBits(raw_dur_ps);
+      local_max_end_ps = std::max(local_max_end_ps, current_ts_ps + dur_ps);
+    }
   }
-  out.min_ts_ps = (local_min_ts_ps == std::numeric_limits<uint64_t>::max())
-                      ? 0
-                      : local_min_ts_ps;
+  out.has_min_ts_ps = (local_min_ts_ps != std::numeric_limits<uint64_t>::max());
+  out.min_ts_ps = out.has_min_ts_ps ? local_min_ts_ps : 0;
   out.last_ts_ps = current_ts_ps;
   out.max_end_ps = local_max_end_ps;
   out.is_monotonic_non_negative = is_monotonic;
@@ -151,6 +151,18 @@ bool ScanScalarDeltaRange(const uint8_t* start, const uint8_t* limit,
 }
 
 bool TryScanMonotonicDeltasSwar(WireSeriesView& out) {
+  // If the first event is a `Begin` or `Cancel` split piece, fall back to the
+  // scalar scan so `min_ts_ps` skips non-closing split pieces. When the first
+  // event is non-Begin/non-Cancel and deltas are monotonic non-negative,
+  // `first_delta` is guaranteed to be the true minimum timestamp.
+  if (!out.durations_bytes.empty()) {
+    WireByteCursor first_dur_cur(out.durations_bytes);
+    uint64_t first_dur = 0;
+    if (!first_dur_cur.ReadVarint64(first_dur) ||
+        duration_phase::IsBeginOrCancel(first_dur)) {
+      return false;
+    }
+  }
   WireByteCursor first_cur(out.deltas_bytes);
   uint64_t first_delta = 0;
   if (!first_cur.ReadVarint64(first_delta)) return false;
@@ -213,6 +225,7 @@ bool TryScanMonotonicDeltasSwar(WireSeriesView& out) {
 
   out.deltas_count = count;
   out.min_ts_ps = first_delta;
+  out.has_min_ts_ps = true;
   out.last_ts_ps = (count == 1) ? first_delta : 0;
   out.has_last_ts_ps = (count == 1);
   return true;
@@ -739,17 +752,19 @@ bool TryParseWireSeriesView(absl::string_view series_wire, WireSeriesView& out,
     if (signed_delta_ps < 0 || current_ts_ps >= kMaxExactTimestampPs) {
       is_monotonic = false;
     }
-    local_min_ts_ps = std::min(local_min_ts_ps, current_ts_ps);
     ++out.deltas_count;
 
-    if (max_end_ps_out != nullptr) {
-      uint64_t raw_dur_ps = 0;
-      if (!durations_cur.empty() && !durations_cur.ReadVarint64(raw_dur_ps)) {
-        return false;
+    uint64_t raw_dur_ps = 0;
+    if (!durations_cur.empty() && !durations_cur.ReadVarint64(raw_dur_ps)) {
+      return false;
+    }
+    if (!duration_phase::IsBeginOrCancel(raw_dur_ps)) {
+      local_min_ts_ps = std::min(local_min_ts_ps, current_ts_ps);
+      if (max_end_ps_out != nullptr) {
+        const uint64_t end_ps =
+            current_ts_ps + duration_phase::StripPhaseBits(raw_dur_ps);
+        local_max_end_ps = std::max(local_max_end_ps, end_ps);
       }
-      local_max_end_ps =
-          std::max(local_max_end_ps,
-                   current_ts_ps + duration_phase::StripPhaseBits(raw_dur_ps));
     }
   }
 
@@ -758,9 +773,8 @@ bool TryParseWireSeriesView(absl::string_view series_wire, WireSeriesView& out,
     *max_end_ps_out = std::max(*max_end_ps_out, local_max_end_ps);
   }
 
-  out.min_ts_ps = (local_min_ts_ps == std::numeric_limits<uint64_t>::max())
-                      ? 0
-                      : local_min_ts_ps;
+  out.has_min_ts_ps = (local_min_ts_ps != std::numeric_limits<uint64_t>::max());
+  out.min_ts_ps = out.has_min_ts_ps ? local_min_ts_ps : 0;
   out.last_ts_ps = current_ts_ps;
   out.is_monotonic_non_negative = is_monotonic;
   return true;

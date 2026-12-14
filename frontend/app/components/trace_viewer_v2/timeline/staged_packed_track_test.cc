@@ -788,14 +788,14 @@ TEST(StagedPackedTrackTest, CancelledAndUnclosedSplitSpansAreRemoved) {
   EXPECT_EQ(nested.removed_spans(), 1u);
   StagedTrackTestHarness snap({"", "parent", "cancelled", "child", "after"});
   snap.Snapshot(nested, "N", {.group = snap.AddGroup("N")});
-  ASSERT_EQ(snap.data.total_events(), 4u);
+  // A snapshot skips the cancelled span directly without repacking later rows,
+  // while Seal() lifts `child` up to row 1.
+  ASSERT_EQ(snap.data.total_events(), 3u);
   ASSERT_EQ(snap.max_level, 2);
-  // The cancelled span still holds its slot, with no duration, and the event
-  // after it reuses its row.
-  EXPECT_EQ(snap.data.GetEntryName(1), "cancelled");
-  EXPECT_EQ(snap.data.EntryTotalPs(1), 0u);
-  EXPECT_EQ(snap.data.GetEntryName(2), "after");
-  EXPECT_EQ(snap.data.GetEntryName(3), "child");
+  EXPECT_EQ(snap.data.GetEntryName(0), "parent");
+  EXPECT_THAT(snap.data.GetEntrySelfTime(0), DoubleEq(800e-6));
+  EXPECT_EQ(snap.data.GetEntryName(1), "after");
+  EXPECT_EQ(snap.data.GetEntryName(2), "child");
 
   nested.Seal(0ULL);
   EXPECT_EQ(nested.total_events(), 3u);
@@ -818,9 +818,9 @@ TEST(StagedPackedTrackTest, CancelledAndUnclosedSplitSpansAreRemoved) {
   PushComplete(ov, 2000, kNextOvDur, 2);
   StagedTrackTestHarness ov_snap({"", "cancelled", "next"});
   ov_snap.Snapshot(ov, "O", {.group = ov_snap.AddGroup("O")});
-  ASSERT_EQ(ov_snap.data.total_events(), 2u);
-  EXPECT_EQ(ov_snap.data.EntryTotalPs(0), 0u);
-  EXPECT_EQ(ov_snap.data.EntryTotalPs(1), kNextOvDur);
+  ASSERT_EQ(ov_snap.data.total_events(), 1u);
+  EXPECT_EQ(ov_snap.data.EntryStartPs(0), 2000u);
+  EXPECT_EQ(ov_snap.data.EntryTotalPs(0), kNextOvDur);
   StagedTrackTestHarness ov_spl({"", "cancelled", "next"});
   ov_spl.SpliceGrouped(ov, "O");
   ASSERT_EQ(ov_spl.data.total_events(), 1u);
@@ -873,6 +873,175 @@ TEST(StagedPackedTrackTest, CancelledAndUnclosedSplitSpansAreRemoved) {
   ASSERT_EQ(open_h.data.total_events(), 1u);
   EXPECT_EQ(open_h.max_level, 0);
   EXPECT_EQ(open_h.data.GetEntryName(0), "child");
+}
+
+std::vector<absl::string_view> AllEntryNames(
+    const FlameChartTimelineData& data) {
+  std::vector<absl::string_view> out;
+  for (size_t i = 0; i < data.total_events(); ++i) {
+    out.push_back(data.GetEntryName(i));
+  }
+  return out;
+}
+
+TEST(StagedPackedTrackTest, SnapshotLeavesOutRemovedSpans) {
+  // A cancelled span packed in order leaves no entry, row, uid or flow behind,
+  // and shifts uids, flows and group ids of later events on the same row.
+  StagedPackedTrack in_order(1, 1);
+  PushComplete(in_order, 0, 1000, 1);
+  in_order.PushStreamedEvent({.ts_ps = 100,
+                              .dur_ps = 50,
+                              .flow_id = 7,
+                              .name_index = 2,
+                              .uid = 9,
+                              .flow_category = 0},
+                             StreamedEventPhase::kDurationBegin, 0);
+  PushCancel(in_order, 100, 50, 2);
+  StagedTrackTestHarness in_h({"", "parent", "cancelled", "after"});
+  in_h.Snapshot(in_order, "I", {.group = in_h.AddGroup("I")});
+  EXPECT_THAT(AllEntryNames(in_h.data), ElementsAre("parent"));
+  EXPECT_EQ(in_h.max_level, 0);
+  EXPECT_THAT(in_h.data.level_stats, SizeIs(1));
+  EXPECT_TRUE(in_h.data.non_zero_uids_by_event_index.empty());
+  EXPECT_TRUE(in_h.trace_info.flow_events_by_id.empty());
+
+  in_order.PushStreamedEvent({.ts_ps = 200,
+                              .dur_ps = 60,
+                              .flow_id = 8,
+                              .group_id = 3,
+                              .name_index = 3,
+                              .uid = 11,
+                              .flow_category = 0},
+                             StreamedEventPhase::kComplete, 0);
+  StagedTrackTestHarness shifted_h({"", "parent", "cancelled", "after"});
+  shifted_h.Snapshot(in_order, "I", {.group = shifted_h.AddGroup("I")});
+  EXPECT_THAT(AllEntryNames(shifted_h.data), ElementsAre("parent", "after"));
+  EXPECT_EQ(shifted_h.max_level, 1);
+  EXPECT_EQ(shifted_h.data.sparse_entry_group_ids.Find(1), 3);
+  EXPECT_EQ(shifted_h.data.non_zero_uids_by_event_index.Find(1), 11u);
+  EXPECT_EQ(shifted_h.data.flow_ids_by_event_index.at(1), 8u);
+  EXPECT_THAT(shifted_h.trace_info.flow_events_by_id.FindEndpoints(7),
+              IsEmpty());
+  ASSERT_THAT(shifted_h.trace_info.flow_events_by_id.FindEndpoints(8),
+              SizeIs(1));
+  EXPECT_EQ(
+      shifted_h.trace_info.flow_events_by_id.FindEndpoints(8)[0].event_index,
+      1u);
+
+  // A track whose only span was cancelled emits nothing on snapshot.
+  StagedPackedTrack all_cancelled(1, 3);
+  PushBegin(all_cancelled, 100, 50, 2);
+  PushCancel(all_cancelled, 100, 50, 2);
+  StagedTrackTestHarness empty_h({"", "parent", "cancelled"});
+  empty_h.Snapshot(all_cancelled, "E", {.group = empty_h.AddGroup("E")});
+  EXPECT_EQ(empty_h.data.total_events(), 0u);
+  EXPECT_EQ(empty_h.bounds.min, std::numeric_limits<double>::max());
+
+  // A cancelled span spilled out of order is left out too.
+  StagedPackedTrack spilled(1, 2);
+  PushComplete(spilled, 200, 10, 1);
+  PushBegin(spilled, 100, 50, 2);
+  PushCancel(spilled, 100, 50, 2);
+  StagedTrackTestHarness sp_h({"", "kept", "cancelled"});
+  sp_h.Snapshot(spilled, "S", {.group = sp_h.AddGroup("S")});
+  EXPECT_THAT(AllEntryNames(sp_h.data), ElementsAre("kept"));
+  EXPECT_EQ(sp_h.data.EntryStartPs(0), 200u);
+  EXPECT_THAT(sp_h.bounds.min, DoubleEq(200e-6));
+
+  // The snapshot does not change the track.
+  EXPECT_EQ(spilled.total_events(), 2u);
+  EXPECT_EQ(spilled.removed_spans(), 1u);
+  StagedTrackTestHarness spl_h({"", "kept", "cancelled"});
+  spl_h.SpliceGrouped(spilled, "S");
+  EXPECT_THAT(AllEntryNames(spl_h.data), ElementsAre("kept"));
+}
+
+TEST(StagedPackedTrackTest, RemovedSpanChildrenMoveUpToEnclosingSpan) {
+  StagedPackedTrack track(1, 1);
+  PushComplete(track, 0, 1000, 1);
+  PushComplete(track, 10, 40, 2);
+  PushBegin(track, 100, 50, 3);
+  PushBegin(track, 120, 30, 4);
+  const std::vector<std::string> names = {"", "outer", "closed", "removed",
+                                          "inner"};
+  PushCancel(track, 100, 50, 3);
+  StagedTrackTestHarness first(names);
+  first.Snapshot(track, "T", {.group = first.AddGroup("T")});
+  ASSERT_EQ(first.data.GetEntryName(0), "outer");
+  // 1000 - 40 (closed) - 30 (inner, which moves up).
+  EXPECT_THAT(first.data.GetEntrySelfTime(0), DoubleEq(930e-6));
+
+  PushCancel(track, 120, 30, 4);
+  StagedTrackTestHarness second(names);
+  second.Snapshot(track, "T", {.group = second.AddGroup("T")});
+  ASSERT_EQ(second.data.GetEntryName(0), "outer");
+  EXPECT_THAT(second.data.GetEntrySelfTime(0), DoubleEq(960e-6));
+}
+
+TEST(StagedPackedTrackTest, SealRepackMergesRowsAndSpilledEvents) {
+  // A single row with a cancelled span.
+  StagedPackedTrack single(1, 1);
+  PushBegin(single, 100, 50, 1);
+  PushCancel(single, 100, 50, 1);
+  PushComplete(single, 200, 10, 2);
+  PushComplete(single, 300, 10, 3);
+  single.Seal(0ULL);
+  StagedTrackTestHarness single_h({"", "cancelled", "a", "b"});
+  single_h.SpliceGrouped(single, "S");
+  EXPECT_THAT(AllEntryNames(single_h.data), ElementsAre("a", "b"));
+  EXPECT_EQ(single_h.max_level, 0);
+
+  // Several rows with a cancelled span and spilled events, one of them tied
+  // with a packed event, which stays first.
+  StagedPackedTrack multi(1, 2);
+  PushComplete(multi, 0, 1000, 1);
+  PushComplete(multi, 100, 500, 2);
+  PushBegin(multi, 100, 300, 3);
+  PushComplete(multi, 150, 100, 4);
+  PushCancel(multi, 100, 300, 3);
+  PushComplete(multi, 700, 100, 5);
+  PushComplete(multi, 50, 10, 6);
+  PushComplete(multi, 150, 100, 7);
+  EXPECT_EQ(multi.spilled_events_for_testing(), 2u);
+  multi.Seal(0ULL);
+  StagedTrackTestHarness multi_h(
+      {"", "root", "parent", "cancelled", "child", "late", "early", "tie"});
+  multi_h.SpliceGrouped(multi, "M");
+  EXPECT_EQ(multi_h.max_level, 3);
+  EXPECT_THAT(multi_h.data.level_offsets, ElementsAre(0u, 1u, 4u, 5u, 6u));
+  EXPECT_THAT(AllEntryNames(multi_h.data),
+              ElementsAre("root", "early", "parent", "late", "child", "tie"));
+}
+
+TEST(StagedPackedTrackTest, CancelKeepsTieBuffer) {
+  StagedPackedTrack track(1, 1);
+  PushOrdered(track, 100, 50, 1);
+  PushCancel(track, 100, 0, 2);
+  PushOrdered(track, 100, 80, 3);
+  PushOrdered(track, 200, 10, 4);
+  // The tied event still sorts in order instead of spilling the rest.
+  EXPECT_EQ(track.spilled_events_for_testing(), 0u);
+  StagedTrackTestHarness h({"", "inner", "cancel", "outer", "next"});
+  h.SpliceGrouped(track, "T");
+  EXPECT_EQ(h.max_level, 1);
+  EXPECT_THAT(AllEntryNames(h.data), ElementsAre("outer", "next", "inner"));
+  EXPECT_EQ(h.data.EntryTotalPs(0), 80u);
+  EXPECT_EQ(h.data.EntryStartPs(2), 100u);
+}
+
+TEST(StagedPackedTrackTest, UnmatchedEndSkipsCancelledSpilledSpan) {
+  StagedPackedTrack track(1, 1);
+  PushComplete(track, 500, 100, 1);
+  PushBegin(track, 100, 40, 2);
+  PushCancel(track, 100, 40, 2);
+  // An end piece whose begin piece was deduped away is laid out on its own.
+  PushEnd(track, 100, 50, 2);
+  track.Seal(0ULL);
+  StagedTrackTestHarness h({"", "kept", "span"});
+  h.SpliceGrouped(track, "T");
+  EXPECT_THAT(AllEntryNames(h.data), ElementsAre("span", "kept"));
+  EXPECT_EQ(h.data.EntryStartPs(0), 100u);
+  EXPECT_EQ(h.data.EntryTotalPs(0), 50u);
 }
 
 TEST(StagedPackedTrackTest,
@@ -1008,7 +1177,7 @@ TEST(StagedPackedTrackTest,
   EXPECT_EQ(rh.data.flow_ids_by_event_index.at(3), 55ULL);
 
   // Out-of-order spill + unordered Snapshot must not leak slabs into page_pool.
-  PushComplete(track, 500, 100, 1, 500);
+  PushBegin(track, 500, 100, 1, 500);
   EXPECT_EQ(track.min_start_ps(), 500ULL);
   PushEnd(track, 500, 250, 1, 500);
   PushBegin(track, 400, 50, 2, 400);
@@ -1574,6 +1743,305 @@ TEST(StagedPackedTrackTest,
   EXPECT_EQ(interner.pool()[iv[2].module_index], "m1");
   EXPECT_THAT(iv[3].start, DoubleEq((kStartOv + 7000000000ULL) / 1e6));
   EXPECT_EQ(interner.pool()[iv[3].module_index], "m2");
+
+  // 0-duration cancelled tombstones must be skipped before interning names.
+  StagedPackedTrack cancel_mod(1, 1);
+  cancel_mod.PushStreamedEvent(
+      {.ts_ps = 1000000ULL, .dur_ps = 5000000ULL, .name_index = 1},
+      StreamedEventPhase::kDurationBegin, 0);
+  cancel_mod.PushStreamedEvent(
+      {.ts_ps = 1000000ULL, .dur_ps = 5000000ULL, .name_index = 1},
+      StreamedEventPhase::kDurationCancel, 0);
+  cancel_mod.PushStreamedEvent(
+      {.ts_ps = 2000000ULL, .dur_ps = 3000000ULL, .name_index = 2},
+      StreamedEventPhase::kComplete, 0);
+  TableInterner cancel_interner;
+  const std::vector<ModuleInterval> cancel_iv =
+      ExtractModuleIntervalsFromStagedTrack(cancel_mod, get_s, cancel_interner);
+  ASSERT_THAT(cancel_iv, SizeIs(1));
+  EXPECT_EQ(cancel_interner.pool()[cancel_iv[0].module_index], "m2");
+  EXPECT_THAT(cancel_interner.pool(),
+              ::testing::Not(::testing::Contains("m1")));
+}
+
+TEST(StagedPackedTrackTest,
+     ClosingAncestorRetiresNestedZeroDurationOpenSpanForSelfTime) {
+  StagedPackedTrack track(1, 1);
+  // Open parent G [0, 100] and nested 0-duration child A [10, 10], plus a real
+  // nested child C [20, 40] under A.
+  track.PushStreamedEvent({.ts_ps = 0, .dur_ps = 100, .name_index = 1},
+                          StreamedEventPhase::kDurationBegin, 0);
+  track.PushStreamedEvent({.ts_ps = 10, .dur_ps = 0, .name_index = 2},
+                          StreamedEventPhase::kDurationBegin, 0);
+  track.PushStreamedEvent({.ts_ps = 20, .dur_ps = 20, .name_index = 4},
+                          StreamedEventPhase::kComplete, 0);
+  // Close parent G [0, 100] while A remains open; A's accumulated child
+  // duration (20 from C) must transfer to G on retirement.
+  track.PushStreamedEvent({.ts_ps = 0, .dur_ps = 100, .name_index = 1},
+                          StreamedEventPhase::kDurationEnd, 0);
+  // Push unrelated later span S [200, 300]; must pop G cleanly instead of
+  // accumulating into A.child_dur_sum_ps or leaking a level.
+  track.PushStreamedEvent({.ts_ps = 200, .dur_ps = 100, .name_index = 3},
+                          StreamedEventPhase::kComplete, 0);
+
+  StagedTrackTestHarness pre_cancel_snap;
+  pre_cancel_snap.Snapshot(track, "T");
+  EXPECT_THAT(pre_cancel_snap.data.GetEntrySelfTime(0), DoubleEq(80.0 / 1e6));
+
+  // Cancel A [10, 10]; must neither drop C's 20 nor transfer S's 100 into G.
+  track.PushStreamedEvent({.ts_ps = 10, .dur_ps = 0, .name_index = 2},
+                          StreamedEventPhase::kDurationCancel, 0);
+
+  StagedTrackTestHarness snap_h;
+  snap_h.Snapshot(track, "T");
+  ASSERT_EQ(snap_h.data.total_events(), 3u);
+  EXPECT_EQ(snap_h.max_level, 1);
+  EXPECT_EQ(snap_h.data.EntryStartPs(0), 0ULL);
+  EXPECT_EQ(snap_h.data.EntryTotalPs(0), 100ULL);
+  EXPECT_THAT(snap_h.data.GetEntrySelfTime(0), DoubleEq(80.0 / 1e6));
+  EXPECT_EQ(snap_h.data.EntryStartPs(1), 200ULL);
+  EXPECT_EQ(snap_h.data.EntryTotalPs(1), 100ULL);
+  EXPECT_EQ(snap_h.data.EntryStartPs(2), 20ULL);
+  EXPECT_EQ(snap_h.data.EntryTotalPs(2), 20ULL);
+}
+
+TEST(StagedPackedTrackTest,
+     RetiredZeroDurationOpenSpanClosesLateWithoutOverlapOrStaleSelfTime) {
+  StagedPackedTrack track(1, 1);
+  // Open parent G [0, 100] and nested 0-duration child A [10, 10], plus C
+  // [20, 40] under A.
+  track.PushStreamedEvent({.ts_ps = 0, .dur_ps = 100, .name_index = 1},
+                          StreamedEventPhase::kDurationBegin, 0);
+  track.PushStreamedEvent({.ts_ps = 10, .dur_ps = 0, .name_index = 2},
+                          StreamedEventPhase::kDurationBegin, 0);
+  track.PushStreamedEvent({.ts_ps = 20, .dur_ps = 20, .name_index = 4},
+                          StreamedEventPhase::kComplete, 0);
+  // Close G [0, 100] (retiring A and releasing row 1).
+  track.PushStreamedEvent({.ts_ps = 0, .dur_ps = 100, .name_index = 1},
+                          StreamedEventPhase::kDurationEnd, 0);
+  // S [50, 80] reuses row 1 after A retired.
+  track.PushStreamedEvent({.ts_ps = 50, .dur_ps = 30, .name_index = 3},
+                          StreamedEventPhase::kComplete, 0);
+  // A later closes at [10, 70] (overlapping S [50, 80] on row 1 if mutated in
+  // place!). Must remove the retired slot and repack cleanly on Seal().
+  track.PushStreamedEvent({.ts_ps = 10, .dur_ps = 60, .name_index = 2},
+                          StreamedEventPhase::kDurationEnd, 0);
+
+  StagedTrackTestHarness splice_h;
+  splice_h.Splice(track, "T");
+  ASSERT_EQ(splice_h.data.total_events(), 4u);
+  // Verify zero same-row overlaps across all emitted spans.
+  for (size_t i = 0; i < splice_h.data.total_events(); ++i) {
+    for (size_t j = i + 1; j < splice_h.data.total_events(); ++j) {
+      if (splice_h.data.EntryLevel(i) != splice_h.data.EntryLevel(j)) continue;
+      const uint64_t a_s = splice_h.data.EntryStartPs(i);
+      const uint64_t a_e = a_s + splice_h.data.EntryTotalPs(i);
+      const uint64_t b_s = splice_h.data.EntryStartPs(j);
+      const uint64_t b_e = b_s + splice_h.data.EntryTotalPs(j);
+      EXPECT_FALSE(a_s < b_e && b_s < a_e);
+    }
+  }
+  // Level 0: G [0, 100] (self = 100 - 60 (A) - 30 (S) = 10).
+  // Level 1: A [10, 70] (self = 60 - 20 (C) = 40).
+  // Level 2: C [20, 40] (self = 20) and S [50, 80] (self = 30).
+  EXPECT_EQ(splice_h.data.EntryStartPs(0), 0ULL);
+  EXPECT_THAT(splice_h.data.GetEntrySelfTime(0), DoubleEq(10.0 / 1e6));
+  EXPECT_EQ(splice_h.data.EntryStartPs(1), 10ULL);
+  EXPECT_EQ(splice_h.data.EntryTotalPs(1), 60ULL);
+  EXPECT_THAT(splice_h.data.GetEntrySelfTime(1), DoubleEq(40.0 / 1e6));
+}
+
+TEST(StagedPackedTrackTest,
+     UnpinnedNonZeroOpenSpanExtendsAfterPopWithoutOverlapOrStaleSelfTime) {
+  StagedPackedTrack track(1, 1);
+  // Open parent G [0, 100], non-zero child A [10, 30], and grandchild C [15,
+  // 25] under A.
+  track.PushStreamedEvent({.ts_ps = 0, .dur_ps = 100, .name_index = 1},
+                          StreamedEventPhase::kDurationBegin, 0);
+  track.PushStreamedEvent({.ts_ps = 10, .dur_ps = 20, .name_index = 2},
+                          StreamedEventPhase::kDurationBegin, 0);
+  track.PushStreamedEvent({.ts_ps = 15, .dur_ps = 10, .name_index = 4},
+                          StreamedEventPhase::kComplete, 0);
+  // Close G [0, 100] (unpinning A to end_ps=30).
+  track.PushStreamedEvent({.ts_ps = 0, .dur_ps = 100, .name_index = 1},
+                          StreamedEventPhase::kDurationEnd, 0);
+  // S [50, 80] pops A from parent_stack_ and reuses row 1.
+  track.PushStreamedEvent({.ts_ps = 50, .dur_ps = 30, .name_index = 3},
+                          StreamedEventPhase::kComplete, 0);
+  // A later closes at [10, 70] (overlapping S on row 1 if mutated in place).
+  track.PushStreamedEvent({.ts_ps = 10, .dur_ps = 60, .name_index = 2},
+                          StreamedEventPhase::kDurationEnd, 0);
+
+  auto verify = [](const FlameChartTimelineData& data) {
+    ASSERT_EQ(data.total_events(), 4u);
+    for (size_t i = 0; i < data.total_events(); ++i) {
+      for (size_t j = i + 1; j < data.total_events(); ++j) {
+        if (data.EntryLevel(i) != data.EntryLevel(j)) continue;
+        const uint64_t a_s = data.EntryStartPs(i);
+        const uint64_t a_e = a_s + data.EntryTotalPs(i);
+        const uint64_t b_s = data.EntryStartPs(j);
+        const uint64_t b_e = b_s + data.EntryTotalPs(j);
+        EXPECT_FALSE(a_s < b_e && b_s < a_e);
+      }
+    }
+    EXPECT_EQ(data.EntryStartPs(0), 0ULL);
+    EXPECT_THAT(data.GetEntrySelfTime(0), DoubleEq(10.0 / 1e6));
+    EXPECT_EQ(data.EntryStartPs(1), 10ULL);
+    EXPECT_EQ(data.EntryTotalPs(1), 60ULL);
+    EXPECT_THAT(data.GetEntrySelfTime(1), DoubleEq(50.0 / 1e6));
+  };
+
+  StagedTrackTestHarness snap_h;
+  snap_h.Snapshot(track, "T");
+  verify(snap_h.data);
+
+  StagedTrackTestHarness splice_h;
+  splice_h.Splice(track, "T");
+  verify(splice_h.data);
+}
+
+TEST(StagedPackedTrackTest,
+     UnpinnedNonZeroOpenSpanBeginExtensionUpdatesRowEndAndParentBound) {
+  StagedPackedTrack track(1, 1);
+  // Open parent G [0, 100] and non-zero child A [10, 30].
+  track.PushStreamedEvent({.ts_ps = 0, .dur_ps = 100, .name_index = 1},
+                          StreamedEventPhase::kDurationBegin, 0);
+  track.PushStreamedEvent({.ts_ps = 10, .dur_ps = 20, .name_index = 2},
+                          StreamedEventPhase::kDurationBegin, 0);
+  // Close G [0, 100] (unpinning A to end_ps=30 while A stays on parent_stack_).
+  track.PushStreamedEvent({.ts_ps = 0, .dur_ps = 100, .name_index = 1},
+                          StreamedEventPhase::kDurationEnd, 0);
+  // Extend A via kDurationBegin to [10, 70] before S [50, 80] arrives.
+  track.PushStreamedEvent({.ts_ps = 10, .dur_ps = 60, .name_index = 2},
+                          StreamedEventPhase::kDurationBegin, 0);
+  // S [50, 80] must see A's extended row_end_times_ps_ (70) and not reuse
+  // row 1 or overlap A even before Seal().
+  track.PushStreamedEvent({.ts_ps = 50, .dur_ps = 30, .name_index = 3},
+                          StreamedEventPhase::kComplete, 0);
+
+  auto verify_no_overlap_and_self = [](const FlameChartTimelineData& data) {
+    ASSERT_EQ(data.total_events(), 3u);
+    for (size_t i = 0; i < data.total_events(); ++i) {
+      for (size_t j = i + 1; j < data.total_events(); ++j) {
+        if (data.EntryLevel(i) != data.EntryLevel(j)) continue;
+        const uint64_t a_s = data.EntryStartPs(i);
+        const uint64_t a_e = a_s + data.EntryTotalPs(i);
+        const uint64_t b_s = data.EntryStartPs(j);
+        const uint64_t b_e = b_s + data.EntryTotalPs(j);
+        EXPECT_FALSE(a_s < b_e && b_s < a_e);
+      }
+    }
+    EXPECT_EQ(data.EntryStartPs(0), 0ULL);
+    EXPECT_THAT(data.GetEntrySelfTime(0), DoubleEq(10.0 / 1e6));
+    EXPECT_EQ(data.EntryStartPs(1), 10ULL);
+    EXPECT_EQ(data.EntryTotalPs(1), 60ULL);
+    EXPECT_THAT(data.GetEntrySelfTime(1), DoubleEq(60.0 / 1e6));
+    EXPECT_EQ(data.EntryStartPs(2), 50ULL);
+    EXPECT_EQ(data.EntryTotalPs(2), 30ULL);
+  };
+
+  StagedTrackTestHarness snap_h;
+  snap_h.Snapshot(track, "T");
+  verify_no_overlap_and_self(snap_h.data);
+
+  track.PushStreamedEvent({.ts_ps = 10, .dur_ps = 60, .name_index = 2},
+                          StreamedEventPhase::kDurationEnd, 0);
+  StagedTrackTestHarness splice_h;
+  splice_h.Splice(track, "T");
+  verify_no_overlap_and_self(splice_h.data);
+}
+
+TEST(StagedPackedTrackTest,
+     UnpinningExtendedChildUpdatesRowEndTimePreventingLaterOverlap) {
+  StagedPackedTrack track(1, 1);
+  // A [0, 50] row 0; B [10, 30] row 1 (initial row_end_times_ps_[1] = 30).
+  track.PushStreamedEvent({.ts_ps = 0, .dur_ps = 50, .name_index = 1},
+                          StreamedEventPhase::kDurationBegin, 0);
+  track.PushStreamedEvent({.ts_ps = 10, .dur_ps = 20, .name_index = 2},
+                          StreamedEventPhase::kDurationBegin, 0);
+  // Extend pinned B to [10, 80] (current_end_ps = 80).
+  track.PushStreamedEvent({.ts_ps = 10, .dur_ps = 70, .name_index = 2},
+                          StreamedEventPhase::kDurationBegin, 0);
+  // Close A [0, 100] -> unpins B and must advance row_end_times_ps_[1] to 80.
+  track.PushStreamedEvent({.ts_ps = 0, .dur_ps = 100, .name_index = 1},
+                          StreamedEventPhase::kDurationEnd, 0);
+  // C [40, 90] pops B and nests under A; must not reuse row 1 overlapping B.
+  track.PushStreamedEvent({.ts_ps = 40, .dur_ps = 50, .name_index = 3},
+                          StreamedEventPhase::kComplete, 0);
+  // Close B with delta_dur_ps == 0 (no repack triggered on Seal()).
+  track.PushStreamedEvent({.ts_ps = 10, .dur_ps = 70, .name_index = 2},
+                          StreamedEventPhase::kDurationEnd, 0);
+
+  auto verify = [](const FlameChartTimelineData& data) {
+    ASSERT_EQ(data.total_events(), 3u);
+    for (size_t i = 0; i < data.total_events(); ++i) {
+      for (size_t j = i + 1; j < data.total_events(); ++j) {
+        if (data.EntryLevel(i) != data.EntryLevel(j)) continue;
+        const uint64_t a_s = data.EntryStartPs(i);
+        const uint64_t a_e = a_s + data.EntryTotalPs(i);
+        const uint64_t b_s = data.EntryStartPs(j);
+        const uint64_t b_e = b_s + data.EntryTotalPs(j);
+        EXPECT_FALSE(a_s < b_e && b_s < a_e);
+      }
+    }
+  };
+
+  StagedTrackTestHarness snap_h;
+  snap_h.Snapshot(track, "T");
+  verify(snap_h.data);
+
+  StagedTrackTestHarness splice_h;
+  splice_h.Splice(track, "T");
+  verify(splice_h.data);
+}
+
+TEST(StagedPackedTrackTest,
+     ExtractRowsSkipsEmptyRowEndsAfterFullRowCancellation) {
+  StagedPackedTrack track(1, 1);
+  // Row 0: complete parent [0, 100]; Row 1: cancelled open span [10, 20].
+  track.PushStreamedEvent({.ts_ps = 0, .dur_ps = 100, .name_index = 1},
+                          StreamedEventPhase::kComplete, 0);
+  track.PushStreamedEvent({.ts_ps = 10, .dur_ps = 10, .name_index = 2},
+                          StreamedEventPhase::kDurationBegin, 0);
+  track.PushStreamedEvent({.ts_ps = 10, .dur_ps = 10, .name_index = 2},
+                          StreamedEventPhase::kDurationCancel, 0);
+
+  std::vector<TrackEvent> extracted;
+  std::vector<size_t> row_ends;
+  track.ExtractRowsToTrackEventsForTest(extracted, &row_ends);
+  EXPECT_THAT(extracted, SizeIs(1));
+  // Fully cancelled row 1 must not emit a duplicate empty row_end entry.
+  EXPECT_THAT(row_ends, ElementsAre(1u));
+
+  StagedTrackTestHarness splice_h;
+  splice_h.Splice(track, "T");
+  ASSERT_EQ(splice_h.data.total_events(), 1u);
+  EXPECT_EQ(splice_h.max_level, 0);
+}
+
+TEST(StagedPackedTrackTest,
+     SpilledStandaloneEndDoesNotOverwriteColocatedComplete) {
+  StagedPackedTrack track(1, 1);
+  // Anchor at ts=200 so subsequent ts=100 events spill to unordered_events_.
+  track.PushStreamedEvent({.ts_ps = 200, .dur_ps = 10, .name_index = 2},
+                          StreamedEventPhase::kComplete, 0);
+  track.PushStreamedEvent({.ts_ps = 100, .dur_ps = 30, .name_index = 1},
+                          StreamedEventPhase::kComplete, 0);
+  // Standalone kDurationEnd at same (ts=100, name=1) must not overwrite the
+  // spilled kComplete(100, 30) event.
+  track.PushStreamedEvent({.ts_ps = 100, .dur_ps = 50, .name_index = 1},
+                          StreamedEventPhase::kDurationEnd, 0);
+
+  StagedTrackTestHarness h;
+  h.Splice(track, "T");
+  ASSERT_EQ(h.data.total_events(), 3u);
+  std::vector<std::pair<uint64_t, uint64_t>> spans;
+  for (size_t i = 0; i < h.data.total_events(); ++i) {
+    spans.emplace_back(h.data.EntryStartPs(i), h.data.EntryTotalPs(i));
+  }
+  EXPECT_THAT(spans, ::testing::UnorderedElementsAre(
+                         Pair(100ULL, 30ULL), Pair(100ULL, 50ULL),
+                         Pair(200ULL, 10ULL)));
 }
 
 #ifndef NDEBUG

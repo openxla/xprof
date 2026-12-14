@@ -1997,5 +1997,56 @@ TEST(TraceEventParserCoreTest,
   EXPECT_DOUBLE_EQ(overview.flame_events[2].dur, 0.8);
   EXPECT_EQ(overview.flame_events[3].ph, Phase::kComplete);
 }
+
+TEST(TraceEventParserCoreTest,
+     ProcessOverviewSampledSeriesSliceNegativeDeltaPreservesOverlap) {
+  const std::vector<std::string> interned = {"", "anchor", "parent",
+                                             "cancelled", "child", "leaf"};
+  xprof::TraceEventSeries series;
+  series.mutable_metadata()->set_process_id(1);
+  series.mutable_metadata()->set_thread_id(2);
+  // Event 0 (anchor): [1000, 1100] ps
+  series.add_deltas(1000ULL);
+  series.add_durations(100ULL);
+  series.add_name_refs(1);
+  // Event 1 (parent): [2000, 2500] ps
+  series.add_deltas(1000ULL);
+  series.add_durations(500ULL);
+  series.add_name_refs(2);
+  // Event 2 (cancel with negative two's-complement delta -200 -> ts=1800)
+  series.add_deltas(static_cast<uint64_t>(int64_t{-200}));
+  series.add_durations(300ULL | (1ULL << 61) | (1ULL << 62));
+  series.add_name_refs(3);
+  // Event 3 (child inside parent): delta +400 -> [2200, 2300] ps < 2500
+  series.add_deltas(400ULL);
+  series.add_durations(100ULL);
+  series.add_name_refs(4);
+  // Event 4 (adjacent leaf): [2300, 2400] ps
+  series.add_deltas(100ULL);
+  series.add_durations(100ULL);
+  series.add_name_refs(5);
+  // Event 5 (tail anchor): [5000, 5100] ps
+  series.add_deltas(2700ULL);
+  series.add_durations(100ULL);
+  series.add_name_refs(1);
+
+  ParsedTraceEvents overview;
+  uint64_t ts_ps = 0;
+  bool did_coalesce = false;
+  ASSERT_EQ(ProcessOverviewSampledSeriesSlice(series, interned, 0, 6, ts_ps,
+                                              overview, did_coalesce),
+            6u);
+  // `parent` overlaps `child` across the negative-delta cancel, so `parent`
+  // must NOT be coalesced into a leaf burst.
+  bool found_parent = false;
+  for (const TraceEvent& ev : overview.flame_events) {
+    if (ev.name == "parent") {
+      found_parent = true;
+      EXPECT_DOUBLE_EQ(ev.ts, 0.002);
+      EXPECT_DOUBLE_EQ(ev.dur, 0.0005);
+    }
+  }
+  EXPECT_TRUE(found_parent);
+}
 }  // namespace
 }  // namespace traceviewer

@@ -34,8 +34,9 @@ namespace traceviewer {
 struct XchnFrameSummary {
   uint64_t min_start_ps = std::numeric_limits<uint64_t>::max();
   uint64_t max_end_ps = 0;
-  // True once bounds have been recorded from complete, closing/unclosed split,
-  // async, or counter events in this frame.
+  // True once bounds have been recorded from complete, closing or cancelling
+  // split, async, or counter events in this frame. Open split previews
+  // (`kDurationBegin`) are not recorded.
   bool has_non_split_bounds = false;
   bool always_process = false;
 };

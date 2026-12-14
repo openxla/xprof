@@ -19,6 +19,7 @@
 #include "frontend/app/components/trace_viewer_v2/timeline/timeline.h"
 #include "frontend/app/components/trace_viewer_v2/trace_helper/proto_event_ref.h"
 #include "frontend/app/components/trace_viewer_v2/trace_helper/trace_event.h"
+#include "frontend/app/components/trace_viewer_v2/trace_helper/wire_event_unpack.h"
 #include "frontend/app/components/trace_viewer_v2/trace_helper/wire_trace_reader.h"
 #include "plugin/xprof/protobuf/trace_data_response.pb.h"
 
@@ -511,25 +512,68 @@ TEST(TrackPackerTest, SplitSpanDurationPhaseBitsStitchedEndToEnd) {
 
 TEST(TrackPackerTest, CancelledSplitSpanRemovedEndToEnd) {
   const std::vector<std::string> pool = {"", "cancelled", "child_op",
-                                         "after_op"};
+                                         "after_op", "outer"};
+  // `outer` [50, 500] us encloses `cancelled` [100, ...] (cancelled with
+  // 800 us raw duration -> end 900 us > 500 us) and `child_op` [110, 130] us.
+  // A fresh re-emitted `cancelled` [100, 140] us follows the cancel in seg1:
+  // if `kDurationCancel` were misrouted as `kDurationBegin`, it would extend
+  // the first span to 800 us and merge with the following `End`, failing both
+  // duration/self-time and bounds checks.
   xprof::TraceEventSeries seg0 = MakeSeries(
       1, 3,
-      {{100000000ULL, 50000000ULL | duration_phase::kDurationPhaseBeginBit, 1},
+      {{50000000ULL, 450000000ULL, 4},
+       {50000000ULL, 50000000ULL | duration_phase::kDurationPhaseBeginBit, 1},
        {10000000ULL, 20000000ULL, 2}});
   xprof::TraceEventSeries seg1 = MakeSeries(
       1, 3,
-      {{100000000ULL, 300000000ULL | duration_phase::kDurationPhaseCancel, 1},
+      {{100000000ULL, 800000000ULL | duration_phase::kDurationPhaseCancel, 1},
+       {0ULL, 10000000ULL | duration_phase::kDurationPhaseBeginBit, 1},
+       {0ULL, 40000000ULL | duration_phase::kDurationPhaseEndBit, 1},
        {350000000ULL, 50000000ULL, 3}});
   TrackPackerTestHarness h_wire(pool);
+  uint64_t wire_max = 0;
   {
     SCOPED_TRACE("cancelled split span parity");
-    RunWireProtoParity(pool, 1, 3, "T3", {&seg0, &seg1}, h_wire, pool.size());
+    RunWireProtoParity(pool, 1, 3, "T3", {&seg0, &seg1}, h_wire, pool.size(),
+                       &wire_max);
   }
-  // The cancelled span is removed and the child it enclosed moves up.
-  ASSERT_EQ(h_wire.data.total_events(), 2u);
-  EXPECT_EQ(h_wire.max_level, 0);
-  EXPECT_EQ(h_wire.data.EntryStartPs(0), 110000000ULL);
-  EXPECT_EQ(h_wire.data.EntryStartPs(1), 450000000ULL);
+  // `wire_max` and `bounds.max` ignore the 800 us cancelled tombstone.
+  EXPECT_LE(wire_max, 500000000ULL);
+  EXPECT_THAT(h_wire.bounds.max, DoubleEq(500.0));
+  ASSERT_EQ(h_wire.data.total_events(), 4u);
+  // Level 0: `outer` [50, 500] us; Level 1: fresh `cancelled` [100, 140] us +
+  // `after_op` [450, 500] us; Level 2: `child_op` [110, 130] us.
+  EXPECT_EQ(h_wire.max_level, 2);
+  EXPECT_EQ(h_wire.data.EntryStartPs(0), 50000000ULL);
+  EXPECT_EQ(h_wire.data.EntryTotalPs(0), 450000000ULL);
+  // `outer` self-time = 450 - 40 (fresh span) - 50 (after_op) = 360 us.
+  EXPECT_THAT(h_wire.data.GetEntrySelfTime(0), DoubleEq(360.0));
+  EXPECT_EQ(h_wire.data.EntryStartPs(1), 100000000ULL);
+  EXPECT_EQ(h_wire.data.EntryTotalPs(1), 40000000ULL);
+  EXPECT_THAT(h_wire.data.GetEntrySelfTime(1), DoubleEq(20.0));
+  EXPECT_EQ(h_wire.data.EntryStartPs(2), 450000000ULL);
+  EXPECT_EQ(h_wire.data.EntryStartPs(3), 110000000ULL);
+}
+
+TEST(TrackPackerTest, DecodeDurationPhaseDistinguishesCancel) {
+  struct Case {
+    uint64_t raw_dur_ps;
+    StreamedEventPhase phase;
+  };
+  for (const Case& c : {
+           Case{5, StreamedEventPhase::kComplete},
+           Case{5 | duration_phase::kDurationPhaseBeginBit,
+                StreamedEventPhase::kDurationBegin},
+           Case{5 | duration_phase::kDurationPhaseEndBit,
+                StreamedEventPhase::kDurationEnd},
+           Case{5 | duration_phase::kDurationPhaseCancel,
+                StreamedEventPhase::kDurationCancel},
+       }) {
+    SCOPED_TRACE(c.raw_dur_ps);
+    const DecodedDurationPhase decoded = DecodeDurationPhase(c.raw_dur_ps);
+    EXPECT_EQ(decoded.phase, c.phase);
+    EXPECT_EQ(decoded.dur_ps, 5u);
+  }
 }
 
 TEST(TrackPackerTest, WireMetadataCacheTruncatedCursorAndFallbackEdges) {

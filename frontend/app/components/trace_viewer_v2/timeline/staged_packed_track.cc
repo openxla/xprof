@@ -167,6 +167,7 @@ bool TrackEventComesBefore(const TrackEvent& a, const TrackEvent& b) {
 // merging adjacent runs (ties keep the earlier run first).
 void StableSortRuns(std::vector<TrackEvent>& events,
                     std::vector<size_t> run_ends) {
+  DCHECK_EQ(run_ends.empty() ? 0 : run_ends.back(), events.size());
   size_t run_begin = 0;
   for (const size_t run_end : run_ends) {
     if (!std::is_sorted(events.begin() + run_begin, events.begin() + run_end,
@@ -176,6 +177,8 @@ void StableSortRuns(std::vector<TrackEvent>& events,
     }
     run_begin = run_end;
   }
+  // A single sorted run needs no merge buffer.
+  if (run_ends.size() <= 1) return;
   std::vector<TrackEvent> merged(events.size());
   while (run_ends.size() > 1) {
     size_t merged_runs = 0;
@@ -1057,15 +1060,16 @@ void StagedPackedTrack::PushStreamedEvent(
     const TrackEvent& event, StreamedEventPhase phase,
     uint64_t current_origin_ps, RowPagePool* absl_nullable page_pool) {
   DCHECK(!sealed_);
-  if (ABSL_PREDICT_FALSE(!tie_buffer_.empty())) {
-    FlushTieBuffer(current_origin_ps, page_pool);
-  }
   if (ABSL_PREDICT_FALSE(phase == StreamedEventPhase::kDurationCancel)) {
     // A cancel is never laid out: it only removes the span it matches. One
     // matching no span is expected when the span's begin piece was deduped
-    // away upstream.
+    // away upstream. The tie buffer is left alone, since flushing it here
+    // would make a later event tied with it spill.
     CancelSpan(event);
     return;
+  }
+  if (ABSL_PREDICT_FALSE(!tie_buffer_.empty())) {
+    FlushTieBuffer(current_origin_ps, page_pool);
   }
   if (ABSL_PREDICT_FALSE(phase != StreamedEventPhase::kComplete) &&
       TryExtendOrCloseOpenSpan(event, phase)) {
@@ -1155,25 +1159,13 @@ void StagedPackedTrack::Seal(uint64_t current_origin_ps,
   // time to their parents and moves the events they enclosed up.
   if (ABSL_PREDICT_FALSE(!unordered_events_.empty() ||
                          !removed_slots_.empty())) {
-    EraseRemovedSpilledSpans();
-    std::vector<TrackEvent> all_events;
-    // NOMUTANTS(SBR): Vector preallocation hint; avoids reallocations without
-    // altering semantics.
-    all_events.reserve(total_events_ + unordered_events_.size());
-    // Each row is sorted already: merge the rows rather than sort them all.
-    std::vector<size_t> run_ends;
-    ExtractRowsToTrackEvents(all_events, &run_ends);
+    const std::vector<TrackEvent> all_events =
+        CollectSortedTrackEvents(/*include_tie_buffer=*/false);
     ReleaseContainer(removed_slots_);
-    const size_t rows_end = all_events.size();
-    all_events.insert(all_events.end(), unordered_events_.begin(),
-                      unordered_events_.end());
-    std::stable_sort(all_events.begin() + rows_end, all_events.end(),
-                     TrackEventComesBefore);
-    run_ends.push_back(all_events.size());
+    ReleaseContainer(removed_spilled_spans_);
     ReleaseContainer(unordered_events_);
     ResetPackedRows(page_pool);
 
-    StableSortRuns(all_events, std::move(run_ends));
     for (const TrackEvent& event : all_events) {
       PackSingleSortedEvent(event, current_origin_ps, page_pool);
     }
@@ -1312,10 +1304,35 @@ bool StagedPackedTrack::TryExtendOrCloseOpenSpan(const TrackEvent& event,
     const uint64_t new_dur_ps = std::max(old_dur_ps, event.dur_ps);
     const uint64_t new_end_ps = open_span.start_ps + new_dur_ps;
     const uint64_t delta_dur_ps = new_dur_ps - old_dur_ps;
+    // Retired 0-duration spans released their row and are no longer on
+    // `parent_stack_`, so mutating them in place risks same-row overlaps and
+    // stale self-times. Remove the retired slot and return false so the
+    // incoming piece lays out afresh and Seal() repacks cleanly.
+    if (open_span.pin_state == OpenSpanPinState::kRetired) {
+      RemoveOpenSpan(i);
+      return false;
+    }
 
     // NOMUTANTS(ROR): delta_dur_ps == 0 re-writes identical duration and max
     // bounds (no-op).
     const bool duration_grew = delta_dur_ps > 0;
+    size_t parent_idx = 0;
+    ActiveParent* parent = FindActiveParent(
+        open_span.rel_row, open_span.row_local_idx, parent_idx);
+    // An open span unpinned by a closing enclosing ancestor that has already
+    // been popped from `parent_stack_` (and may have had its row reused) or
+    // that now extends past its closed parent cannot be extended in place
+    // without overlapping later spans or leaving parent self-times stale.
+    // Remove the old slot and let Seal() repack cleanly.
+    const bool exceeds_closed_parent =
+        parent != nullptr && parent_idx > 0 &&
+        new_end_ps > parent_stack_[parent_idx - 1].end_ps;
+    if (open_span.pin_state == OpenSpanPinState::kUnpinned && duration_grew &&
+        (parent == nullptr || exceeds_closed_parent)) {
+      RemoveOpenSpan(i);
+      return false;
+    }
+
     if (duration_grew) {
       RowBuffer& row = rows_[open_span.rel_row];
       uint32_t& dur_slot =
@@ -1344,16 +1361,22 @@ bool StagedPackedTrack::TryExtendOrCloseOpenSpan(const TrackEvent& event,
       open_span.current_end_ps = new_end_ps;
     }
 
-    size_t parent_idx = 0;
-    if (ActiveParent* parent = FindActiveParent(
-            open_span.rel_row, open_span.row_local_idx, parent_idx);
-        parent != nullptr) {
+    if (parent != nullptr) {
       parent->total_ps = new_dur_ps;
       if (parent_idx > 0) {
         parent_stack_[parent_idx - 1].child_dur_sum_ps += delta_dur_ps;
       }
       if (phase == StreamedEventPhase::kDurationEnd) {
         parent->end_ps = new_end_ps;
+        UnpinOrRetireDeeperOpenSpans(parent_idx);
+      } else if (duration_grew &&
+                 parent->end_ps != std::numeric_limits<uint64_t>::max()) {
+        // Keep unpinned `end_ps` and row reservation aligned when extending via
+        // `kDurationBegin` while still on `parent_stack_`.
+        parent->end_ps = new_end_ps;
+        UpdateRowEndTime(
+            open_span.rel_row,
+            std::max(row_end_times_ps_[open_span.rel_row], new_end_ps));
       }
     }
 
@@ -1366,6 +1389,53 @@ bool StagedPackedTrack::TryExtendOrCloseOpenSpan(const TrackEvent& event,
     return true;
   }
 
+  return TryExtendOrCloseSpilledSpan(event, phase);
+}
+
+void StagedPackedTrack::UnpinOrRetireDeeperOpenSpans(size_t parent_idx) {
+  // Unpin any deeper open spans above `parent_idx` on `parent_stack_` so
+  // later events past `parent` cannot accumulate into them or transfer
+  // unrelated child duration to `parent` if cancelled. Deeper 0-duration
+  // open spans are retired from `parent_stack_` while staying tracked in
+  // `open_spans_` for `Cancel`/`Seal`.
+  for (size_t k = parent_stack_.size(); k > parent_idx + 1; --k) {
+    ActiveParent& child = parent_stack_[k - 1];
+    if (child.end_ps != std::numeric_limits<uint64_t>::max()) continue;
+    OpenSpan* child_open = nullptr;
+    for (OpenSpan& cand : open_spans_) {
+      if (cand.rel_row == child.rel_row &&
+          cand.row_local_idx == child.row_local_idx) {
+        child_open = &cand;
+        break;
+      }
+    }
+    if (child.total_ps == 0) {
+      if (child.child_dur_sum_ps > 0) {
+        rows_[child.rel_row].self_times.AppendPs(child.row_local_idx,
+                                                 child.SelfTimePs());
+        parent_stack_[k - 2].child_dur_sum_ps += child.child_dur_sum_ps;
+      }
+      if (child_open != nullptr) {
+        child_open->pin_state = OpenSpanPinState::kRetired;
+        if (child.row_local_idx + 1 == rows_[child.rel_row].total_count) {
+          UpdateRowEndTime(child.rel_row, child_open->start_ps);
+        }
+      }
+      parent_stack_.erase(parent_stack_.begin() +
+                          static_cast<ptrdiff_t>(k - 1));
+    } else if (child_open != nullptr) {
+      child_open->pin_state = OpenSpanPinState::kUnpinned;
+      child.end_ps = child_open->current_end_ps;
+      UpdateRowEndTime(
+          child.rel_row,
+          std::max(row_end_times_ps_[child.rel_row],
+                   child_open->current_end_ps));
+    }
+  }
+}
+
+bool StagedPackedTrack::TryExtendOrCloseSpilledSpan(const TrackEvent& event,
+                                                    StreamedEventPhase phase) {
   for (size_t k = open_spilled_spans_.size(); k > 0; --k) {
     const SpilledSpanKey& key = open_spilled_spans_[k - 1];
     if (key.start_ps != event.ts_ps || key.name_id != event.name_index) {
@@ -1379,17 +1449,6 @@ bool StagedPackedTrack::TryExtendOrCloseOpenSpan(const TrackEvent& event,
                                 static_cast<ptrdiff_t>(k - 1));
     }
     return true;
-  }
-  // A begin piece of a span not open yet is new: it is never merged into a
-  // spilled event, which would leave it untracked.
-  if (phase == StreamedEventPhase::kDurationBegin) return false;
-  for (size_t i = unordered_events_.size(); i > 0; --i) {
-    TrackEvent& prev = unordered_events_[i - 1];
-    if (prev.ts_ps == event.ts_ps && prev.name_index == event.name_index) {
-      prev.dur_ps = std::max(prev.dur_ps, event.dur_ps);
-      max_end_ps_ = std::max(max_end_ps_, prev.ts_ps + prev.dur_ps);
-      return true;
-    }
   }
   return false;
 }
@@ -1411,7 +1470,7 @@ void StagedPackedTrack::CancelSpan(const TrackEvent& event) {
                               static_cast<ptrdiff_t>(i - 1));
     removed_spilled_spans_.push_back(key);
     ++removed_spans_;
-    // Hide the span from progressive snapshots until Seal() erases it.
+    // Hide the span from module intervals until Seal() erases it.
     unordered_events_[key.index].dur_ps = 0;
     return;
   }
@@ -1422,7 +1481,7 @@ void StagedPackedTrack::RemoveOpenSpan(size_t open_span_idx) {
   open_spans_.erase(open_spans_.begin() +
                     static_cast<ptrdiff_t>(open_span_idx));
 
-  // Hide the span from progressive snapshots until Seal() takes it out.
+  // Hide the span from module intervals until Seal() takes it out.
   RowBuffer& row = rows_[span.rel_row];
   uint32_t& dur_slot = PageDurInline(row.pages[span.page_idx])[span.slot_idx];
   if (ABSL_PREDICT_FALSE(dur_slot == EscapeCodedPsColumn::kEscapeSentinel)) {
@@ -1443,32 +1502,26 @@ void StagedPackedTrack::RemoveOpenSpan(size_t open_span_idx) {
           FindActiveParent(span.rel_row, span.row_local_idx, parent_idx);
       span_entry != nullptr) {
     if (parent_idx > 0) {
+      // The removed span's children move up to the enclosing span.
       ActiveParent& enclosing = parent_stack_[parent_idx - 1];
-      enclosing.child_dur_sum_ps -=
-          std::min(enclosing.child_dur_sum_ps, span_entry->total_ps);
+      enclosing.child_dur_sum_ps =
+          enclosing.child_dur_sum_ps -
+          std::min(enclosing.child_dur_sum_ps, span_entry->total_ps) +
+          span_entry->child_dur_sum_ps;
     }
     parent_stack_.erase(parent_stack_.begin() +
                         static_cast<ptrdiff_t>(parent_idx));
   }
-  UpdateRowEndTime(span.rel_row, span.start_ps);
+  // Only release the row end-time when `span` is still the last event on its
+  // row; a retired or previously popped span may already have later events
+  // packed behind it on the same row.
+  if (span.row_local_idx + 1 == row.total_count) {
+    UpdateRowEndTime(span.rel_row, span.start_ps);
+  }
 
   removed_slots_.push_back(
       {.rel_row = span.rel_row, .row_local_idx = span.row_local_idx});
   ++removed_spans_;
-}
-
-void StagedPackedTrack::EraseRemovedSpilledSpans() {
-  if (removed_spilled_spans_.empty()) return;
-  std::vector<uint8_t> removed(unordered_events_.size(), 0);
-  for (const SpilledSpanKey& key : removed_spilled_spans_) {
-    removed[key.index] = 1;
-  }
-  size_t kept = 0;
-  for (size_t i = 0; i < unordered_events_.size(); ++i) {
-    if (!removed[i]) unordered_events_[kept++] = unordered_events_[i];
-  }
-  unordered_events_.resize(kept);
-  ReleaseContainer(removed_spilled_spans_);
 }
 
 void StagedPackedTrack::ResetPackedRows(RowPagePool* absl_nullable page_pool) {
@@ -1591,6 +1644,36 @@ void StagedPackedTrack::UpdateRowEndTime(uint16_t rel_row, uint64_t end_ps) {
   }
 }
 
+std::vector<StagedPackedTrack::RemovedSlot>
+StagedPackedTrack::SortedRemovedSlots() const {
+  std::vector<RemovedSlot> sorted(removed_slots_.begin(), removed_slots_.end());
+  absl::c_sort(sorted, [](const RemovedSlot& a, const RemovedSlot& b) {
+    return std::tie(a.rel_row, a.row_local_idx) <
+           std::tie(b.rel_row, b.row_local_idx);
+  });
+  return sorted;
+}
+
+std::vector<StagedPackedTrack::RemovedSlotRange>
+StagedPackedTrack::ComputeRowRemovedRanges(
+    absl::Span<const RemovedSlot> sorted_removed, int row_count) {
+  std::vector<RemovedSlotRange> ranges(row_count);
+  size_t cursor = 0;
+  for (int row_idx = 0; row_idx < row_count; ++row_idx) {
+    while (cursor < sorted_removed.size() &&
+           sorted_removed[cursor].rel_row < static_cast<uint16_t>(row_idx)) {
+      ++cursor;
+    }
+    const size_t begin = cursor;
+    while (cursor < sorted_removed.size() &&
+           sorted_removed[cursor].rel_row == static_cast<uint16_t>(row_idx)) {
+      ++cursor;
+    }
+    ranges[row_idx] = {.begin = begin, .end = cursor};
+  }
+  return ranges;
+}
+
 void StagedPackedTrack::ExtractRowsToTrackEvents(
     std::vector<TrackEvent>& out,
     std::vector<size_t>* absl_nullable row_ends) const {
@@ -1598,14 +1681,10 @@ void StagedPackedTrack::ExtractRowsToTrackEvents(
   // altering semantics.
   out.reserve(out.size() + total_events_);
   // Removed spans are skipped, in (row, position) order.
-  std::vector<RemovedSlot> removed_slots(removed_slots_.begin(),
-                                         removed_slots_.end());
-  absl::c_sort(removed_slots, [](const RemovedSlot& a, const RemovedSlot& b) {
-    return std::tie(a.rel_row, a.row_local_idx) <
-           std::tie(b.rel_row, b.row_local_idx);
-  });
+  const std::vector<RemovedSlot> removed_slots = SortedRemovedSlots();
   size_t removed_idx = 0;
   for (size_t rel_row = 0; rel_row < rows_.size(); ++rel_row) {
+    const size_t row_begin = out.size();
     const RowBuffer& row = rows_[rel_row];
     const absl::Span<const GroupIdRuns::Run> group_runs = row.group_ids.runs();
     const absl::Span<const IndexRuns::Run> op_runs = row.hlo_ops.runs();
@@ -1646,8 +1725,47 @@ void StagedPackedTrack::ExtractRowsToTrackEvents(
       }
       out.push_back(event);
     }
-    if (row_ends != nullptr) row_ends->push_back(out.size());
+    if (row_ends != nullptr && out.size() > row_begin) {
+      row_ends->push_back(out.size());
+    }
   }
+}
+
+std::vector<TrackEvent> StagedPackedTrack::CollectSortedTrackEvents(
+    bool include_tie_buffer) const {
+  std::vector<TrackEvent> all_events;
+  const size_t total = total_events();
+  // NOMUTANTS(SBR): Vector preallocation hint; avoids reallocations without
+  // altering semantics.
+  all_events.reserve(total > removed_spilled_spans_.size()
+                         ? total - removed_spilled_spans_.size()
+                         : 0);
+  // Each row is sorted already: merge the rows rather than sort them all.
+  std::vector<size_t> run_ends;
+  ExtractRowsToTrackEvents(all_events, &run_ends);
+  const size_t rows_end = all_events.size();
+  if (include_tie_buffer && !tie_buffer_.empty()) {
+    all_events.insert(all_events.end(), tie_buffer_.begin(), tie_buffer_.end());
+  }
+  if (removed_spilled_spans_.empty()) {
+    all_events.insert(all_events.end(), unordered_events_.begin(),
+                      unordered_events_.end());
+  } else {
+    std::vector<uint8_t> removed_spilled(unordered_events_.size(), 0);
+    for (const SpilledSpanKey& key : removed_spilled_spans_) {
+      removed_spilled[key.index] = 1;
+    }
+    for (size_t i = 0; i < unordered_events_.size(); ++i) {
+      if (!removed_spilled[i]) all_events.push_back(unordered_events_[i]);
+    }
+  }
+  if (all_events.size() > rows_end) {
+    std::stable_sort(all_events.begin() + rows_end, all_events.end(),
+                     TrackEventComesBefore);
+    run_ends.push_back(all_events.size());
+  }
+  StableSortRuns(all_events, std::move(run_ends));
+  return all_events;
 }
 
 void StagedPackedTrack::PackSingleSortedEvent(
@@ -1732,6 +1850,152 @@ void StagedPackedTrack::SwitchToWide() {
   ReleaseContainer(global_to_local_);
 }
 
+StagedPackedTrack::RowTimeRange
+StagedPackedTrack::EmitFilteredRowIntoTimelineData(
+    int row_idx, size_t level, absl::Span<const RemovedSlot> removed_in_row,
+    const TrackCommitContext& context,
+    absl::FunctionRef<uint32_t(uint32_t)> remap_op,
+    absl::FunctionRef<uint32_t(uint32_t)> remap_module) const {
+  const RowBuffer& row = rows_[row_idx];
+  FlameChartTimelineData& data = *context.data;
+  TraceInformation<ProtoEventRef>& trace_info = *context.trace_info;
+  const bool target_use_wide = use_wide_ || (context.group == nullptr);
+  const size_t row_global_base = data.total_events();
+
+  const absl::Span<const GroupIdRuns::Run> group_runs = row.group_ids.runs();
+  const absl::Span<const IndexRuns::Run> op_runs = row.hlo_ops.runs();
+  const absl::Span<const IndexRuns::Run> mod_runs = row.hlo_modules.runs();
+  size_t group_run_idx = 0;
+  size_t op_run_idx = 0;
+  size_t mod_run_idx = 0;
+  size_t uid_idx = 0;
+  size_t flow_idx = 0;
+  size_t rem_idx = 0;
+  const bool has_self_times = !row.self_times.empty();
+  uint32_t active_parent_pos = std::numeric_limits<uint32_t>::max();
+  uint64_t active_parent_self_ps = 0;
+  for (const ActiveParent& parent : parent_stack_) {
+    if (parent.rel_row == static_cast<uint16_t>(row_idx) &&
+        parent.child_dur_sum_ps > 0) {
+      active_parent_pos = parent.row_local_idx;
+      active_parent_self_ps = parent.SelfTimePs();
+      break;
+    }
+  }
+
+  RowTimeRange emitted_bounds;
+  uint64_t row_max_dur_ps = 0;
+  uint32_t emitted_count = 0;
+  size_t self_time_cursor = 0;
+
+  RowMergeCursor cursor;
+  while (AdvanceRowMergeCursor(row, use_wide_, local_names_, cursor)) {
+    const uint32_t row_pos = cursor.row_pos - 1;
+    while (rem_idx < removed_in_row.size() &&
+           removed_in_row[rem_idx].row_local_idx < row_pos) {
+      ++rem_idx;
+    }
+    if (rem_idx < removed_in_row.size() &&
+        removed_in_row[rem_idx].row_local_idx == row_pos) {
+      ++rem_idx;
+      if (uid_idx < row.uids.size() && row.uids[uid_idx].first == row_pos) {
+        ++uid_idx;
+      }
+      if (flow_idx < row.flows.size() &&
+          row.flows[flow_idx].row_local_idx == row_pos) {
+        ++flow_idx;
+      }
+      continue;
+    }
+
+    const size_t global_idx = row_global_base + emitted_count;
+    if (ABSL_PREDICT_FALSE(cursor.start_ps < data.time_origin_ps)) {
+      if (!data.packed_start_ps_.empty()) {
+        data.packed_start_ps_.Rebase(data.time_origin_ps - cursor.start_ps);
+      }
+      data.time_origin_ps = cursor.start_ps;
+    }
+    data.packed_start_ps_.PushBack(cursor.start_ps - data.time_origin_ps);
+    data.packed_total_ps_.PushBack(cursor.dur_ps);
+    if (target_use_wide) {
+      data.compact_name_u32_.push_back(cursor.name_ref);
+    } else {
+      data.compact_name_u16_.push_back(
+          PageNameU16(row.pages[cursor.page_idx])[cursor.in_page_idx - 1]);
+    }
+
+    emitted_bounds.min_start_ps =
+        std::min(emitted_bounds.min_start_ps, cursor.start_ps);
+    emitted_bounds.max_end_ps =
+        std::max(emitted_bounds.max_end_ps, cursor.start_ps + cursor.dur_ps);
+    row_max_dur_ps = std::max(row_max_dur_ps, cursor.dur_ps);
+
+    const int64_t gid =
+        LookupRunValue(group_runs, group_run_idx, row_pos, int64_t{-1},
+                       &GroupIdRuns::Run::group_id);
+    if (gid >= 0) data.sparse_entry_group_ids.Append(global_idx, gid);
+    const uint32_t raw_op = LookupRunValue(
+        op_runs, op_run_idx, row_pos, uint32_t{0}, &IndexRuns::Run::value);
+    if (raw_op != 0) {
+      data.sparse_entry_hlo_op_indices.Append(global_idx, remap_op(raw_op));
+    }
+    const uint32_t raw_mod = LookupRunValue(
+        mod_runs, mod_run_idx, row_pos, uint32_t{0}, &IndexRuns::Run::value);
+    if (raw_mod != 0) {
+      data.sparse_entry_hlo_module_indices.Append(global_idx,
+                                                  remap_module(raw_mod));
+    }
+    if (row_pos == active_parent_pos) {
+      data.sparse_self_times.AppendPs(global_idx, active_parent_self_ps);
+    } else if (has_self_times) {
+      if (const std::optional<uint64_t> st =
+              row.self_times.FindPsSequential(row_pos, self_time_cursor);
+          st.has_value()) {
+        data.sparse_self_times.AppendPs(global_idx, *st);
+      }
+    }
+    if (uid_idx < row.uids.size() && row.uids[uid_idx].first == row_pos) {
+      data.non_zero_uids_by_event_index.Append(
+          static_cast<uint32_t>(global_idx), row.uids[uid_idx++].second);
+    }
+    if (flow_idx < row.flows.size() &&
+        row.flows[flow_idx].row_local_idx == row_pos) {
+      const RowBuffer::RowFlow& flow_entry = row.flows[flow_idx++];
+      data.flow_ids_by_event_index[static_cast<int>(global_idx)] =
+          flow_entry.flow_id;
+      if (flow_entry.flow_category >= 0) {
+        AppendFlowEndpoint(flow_entry, static_cast<uint32_t>(global_idx), pid_,
+                           tid_, trace_info, context.flow_category_counts);
+      }
+    }
+    ++emitted_count;
+  }
+
+  MergeRowLevelStats(data, level, emitted_bounds.min_start_ps,
+                     emitted_bounds.max_end_ps, row_max_dur_ps, emitted_count);
+  if (data.level_offsets.size() <= level + 1) {
+    data.level_offsets.push_back(data.total_events());
+  } else {
+    data.level_offsets[level + 1] = data.total_events();
+  }
+  return emitted_bounds;
+}
+
+void StagedPackedTrack::SnapshotRepackedIntoTimelineData(
+    const TrackCommitContext& context,
+    absl::FunctionRef<absl::string_view(uint32_t)> get_interned_string) const {
+  std::vector<TrackEvent> all_events =
+      CollectSortedTrackEvents(/*include_tie_buffer=*/true);
+  StagedPackedTrack temp(pid_, tid_, track_kind_, name_ref_);
+  temp.dropped_level_cap_events_ = dropped_level_cap_events_;
+  temp.PackEvents(absl::MakeSpan(all_events), EventOrder::kPreSorted,
+                  context.data->time_origin_ps, /*page_pool=*/nullptr);
+  if (track_kind_ == TrackKind::kAsync) temp.async_flows_ = async_flows_;
+  TrackCommitContext temp_context = context;
+  temp_context.page_pool = nullptr;
+  temp.SpliceIntoTimelineData(temp_context, get_interned_string);
+}
+
 void StagedPackedTrack::CommitIntoTimelineData(
     CommitMode mode, const TrackCommitContext& context,
     absl::FunctionRef<absl::string_view(uint32_t)> get_interned_string) {
@@ -1746,21 +2010,7 @@ void StagedPackedTrack::CommitIntoTimelineData(
     if (!sealed_) Seal(data.time_origin_ps, context.page_pool);
   } else if (ABSL_PREDICT_FALSE(!unordered_events_.empty() ||
                                 !tie_buffer_.empty())) {
-    std::vector<TrackEvent> all_events;
-    // NOMUTANTS(SBR): Vector preallocation hint; no functional change.
-    all_events.reserve(total_events());
-    ExtractRowsToTrackEvents(all_events);
-    all_events.insert(all_events.end(), tie_buffer_.begin(), tie_buffer_.end());
-    all_events.insert(all_events.end(), unordered_events_.begin(),
-                      unordered_events_.end());
-    StagedPackedTrack temp(pid_, tid_, track_kind_, name_ref_);
-    temp.dropped_level_cap_events_ = dropped_level_cap_events_;
-    temp.PackEvents(absl::MakeSpan(all_events), EventOrder::kUnsorted,
-                    data.time_origin_ps, /*page_pool=*/nullptr);
-    if (track_kind_ == TrackKind::kAsync) temp.async_flows_ = async_flows_;
-    TrackCommitContext temp_context = context;
-    temp_context.page_pool = nullptr;
-    temp.SpliceIntoTimelineData(temp_context, get_interned_string);
+    SnapshotRepackedIntoTimelineData(context, get_interned_string);
     return;
   }
 
@@ -1808,27 +2058,42 @@ void StagedPackedTrack::CommitIntoTimelineData(
     }
   }
 
+  // For progressive snapshots with cancelled in-order spans, skip removed slots
+  // per row directly instead of extracting and repacking the whole track.
+  const bool filter_removed = !is_splice && !removed_slots_.empty();
+  std::vector<RemovedSlot> sorted_removed;
+  std::vector<RemovedSlotRange> row_removed_ranges;
+  if (ABSL_PREDICT_FALSE(filter_removed)) {
+    sorted_removed = SortedRemovedSlots();
+    row_removed_ranges = ComputeRowRemovedRanges(sorted_removed, kept_rows);
+  }
+
   size_t kept_events = 0;
   size_t total_track_uids = 0;
   size_t total_track_flows = 0;
-  uint64_t kept_min_start_ps = std::numeric_limits<uint64_t>::max();
-  uint64_t kept_max_end_ps = 0;
+  int emitted_rows = 0;
   for (int row_idx = 0; row_idx < kept_rows; ++row_idx) {
     const RowBuffer& row = rows_[row_idx];
+    const size_t removed_in_row = filter_removed
+                                      ? (row_removed_ranges[row_idx].end -
+                                         row_removed_ranges[row_idx].begin)
+                                      : 0;
+    if (removed_in_row >= row.total_count) continue;
     // NOMUTANTS(SBR): Used only for vector reserve() capacity hints below.
-    kept_events += row.total_count;
+    kept_events += row.total_count - removed_in_row;
     // NOMUTANTS(SBR): Used only for Reserve() capacity hint below.
     total_track_uids += row.uids.size();
     // NOMUTANTS(SBR): Used only for reserve() capacity hint below.
     total_track_flows += row.flows.size();
-    max_level = std::max(max_level, start_level + row_idx);
-    kept_min_start_ps = std::min(kept_min_start_ps, row.min_start_ps);
-    kept_max_end_ps = std::max(kept_max_end_ps, row.max_end_ps);
+    ++emitted_rows;
+  }
+  if (kept_events == 0) {
+    if (is_splice) Release(context.page_pool);
+    return;
   }
 
-  bounds.min =
-      std::min(bounds.min, static_cast<double>(kept_min_start_ps) / 1e6);
-  bounds.max = std::max(bounds.max, static_cast<double>(kept_max_end_ps) / 1e6);
+  uint64_t kept_min_start_ps = std::numeric_limits<uint64_t>::max();
+  uint64_t kept_max_end_ps = 0;
 
   const size_t entry_begin = data.total_events();
   const bool target_use_wide = use_wide_ || (context.group == nullptr);
@@ -1858,7 +2123,8 @@ void StagedPackedTrack::CommitIntoTimelineData(
   while (data.level_offsets.size() <= static_cast<size_t>(start_level)) {
     data.level_offsets.push_back(entry_begin);
   }
-  const size_t required_levels = static_cast<size_t>(start_level + kept_rows);
+  const size_t required_levels =
+      static_cast<size_t>(start_level + emitted_rows);
   // NOMUTANTS(ROR): Resizing when size == target is a no-op.
   const bool needs_resize = data.level_stats.size() < required_levels;
   if (needs_resize) {
@@ -1886,47 +2152,73 @@ void StagedPackedTrack::CommitIntoTimelineData(
   const RowEmitMode emit_mode =
       is_splice ? RowEmitMode::kSplice : RowEmitMode::kSnapshot;
 
+  int emitted_row_idx = 0;
   for (int row_idx = 0; row_idx < kept_rows; ++row_idx) {
-    const size_t level = static_cast<size_t>(start_level + row_idx);
     RowBuffer& row = rows_[row_idx];
-    MergeRowLevelStats(data, level, row.min_start_ps, row.max_end_ps,
-                       row.max_dur_ps, static_cast<uint32_t>(row.total_count));
+    const RemovedSlotRange rem_range =
+        filter_removed ? row_removed_ranges[row_idx] : RemovedSlotRange{};
+    if (rem_range.end - rem_range.begin >= row.total_count) continue;
 
+    const size_t level = static_cast<size_t>(start_level + emitted_row_idx++);
+    max_level = std::max(max_level, static_cast<int>(level));
     const size_t row_global_base = data.total_events();
-    EmitRowBufferIntoTimelineData(row, emit_mode, source_width, local_names_,
-                                  target_width, data, context.page_pool);
 
-    if (data.level_offsets.size() <= level + 1) {
-      data.level_offsets.push_back(data.total_events());
-    } else {
-      data.level_offsets[level + 1] = data.total_events();
-    }
+    if (ABSL_PREDICT_TRUE(rem_range.begin == rem_range.end)) {
+      MergeRowLevelStats(data, level, row.min_start_ps, row.max_end_ps,
+                         row.max_dur_ps,
+                         static_cast<uint32_t>(row.total_count));
+      kept_min_start_ps = std::min(kept_min_start_ps, row.min_start_ps);
+      kept_max_end_ps = std::max(kept_max_end_ps, row.max_end_ps);
 
-    data.sparse_entry_group_ids.AppendShiftedRuns(row.group_ids,
-                                                  row_global_base);
-    data.sparse_entry_hlo_op_indices.AppendRemappedShiftedRuns(
-        row.hlo_ops, row_global_base, remap_op);
-    data.sparse_entry_hlo_module_indices.AppendRemappedShiftedRuns(
-        row.hlo_modules, row_global_base, remap_module);
-    if (is_splice) {
-      data.sparse_self_times.AppendShifted(std::move(row.self_times),
-                                           row_global_base);
-    } else {
-      data.sparse_self_times.AppendShifted(row.self_times, row_global_base);
-      for (const ActiveParent& parent : parent_stack_) {
-        if (parent.rel_row == static_cast<uint16_t>(row_idx) &&
-            parent.child_dur_sum_ps > 0) {
-          data.sparse_self_times.AppendPs(
-              row_global_base + parent.row_local_idx, parent.SelfTimePs());
+      EmitRowBufferIntoTimelineData(row, emit_mode, source_width, local_names_,
+                                    target_width, data, context.page_pool);
+
+      if (data.level_offsets.size() <= level + 1) {
+        data.level_offsets.push_back(data.total_events());
+      } else {
+        data.level_offsets[level + 1] = data.total_events();
+      }
+
+      data.sparse_entry_group_ids.AppendShiftedRuns(row.group_ids,
+                                                    row_global_base);
+      data.sparse_entry_hlo_op_indices.AppendRemappedShiftedRuns(
+          row.hlo_ops, row_global_base, remap_op);
+      data.sparse_entry_hlo_module_indices.AppendRemappedShiftedRuns(
+          row.hlo_modules, row_global_base, remap_module);
+      if (is_splice) {
+        data.sparse_self_times.AppendShifted(std::move(row.self_times),
+                                             row_global_base);
+      } else {
+        data.sparse_self_times.AppendShifted(row.self_times, row_global_base);
+        for (const ActiveParent& parent : parent_stack_) {
+          if (parent.rel_row == static_cast<uint16_t>(row_idx) &&
+              parent.child_dur_sum_ps > 0) {
+            data.sparse_self_times.AppendPs(
+                row_global_base + parent.row_local_idx, parent.SelfTimePs());
+          }
         }
       }
+
+      AppendRowUidsAndFlows(row, row_global_base, pid_, tid_, data, trace_info,
+                            context.flow_category_counts);
+      // NOMUTANTS(SBR): Early peak-memory release before final Release().
+      if (is_splice) ReleaseRowSparseBuffers(row);
+      continue;
     }
 
-    AppendRowUidsAndFlows(row, row_global_base, pid_, tid_, data, trace_info,
-                          context.flow_category_counts);
-    // NOMUTANTS(SBR): Early peak-memory release before final Release().
-    if (is_splice) ReleaseRowSparseBuffers(row);
+    const RowTimeRange emitted_bounds = EmitFilteredRowIntoTimelineData(
+        row_idx, level,
+        absl::MakeConstSpan(sorted_removed)
+            .subspan(rem_range.begin, rem_range.end - rem_range.begin),
+        context, remap_op, remap_module);
+    kept_min_start_ps =
+        std::min(kept_min_start_ps, emitted_bounds.min_start_ps);
+    kept_max_end_ps = std::max(kept_max_end_ps, emitted_bounds.max_end_ps);
   }
+
+  bounds.min =
+      std::min(bounds.min, static_cast<double>(kept_min_start_ps) / 1e6);
+  bounds.max = std::max(bounds.max, static_cast<double>(kept_max_end_ps) / 1e6);
 
   AppendPackedHloTrackRule(context.thread_name, entry_begin,
                            data.total_events(), context.module_intervals,
@@ -1948,6 +2240,7 @@ std::vector<ModuleInterval> ExtractModuleIntervalsFromStagedTrack(
   raw_intervals.reserve(staged_track.total_events());
   const auto push_interval = [&](uint64_t start_ps, uint64_t dur_ps,
                                  uint32_t name_ref) {
+    if (dur_ps == 0) return;
     const Microseconds start = start_ps / 1000000.0;
     const Microseconds dur = dur_ps / 1000000.0;
     const uint32_t idx = interner.Intern(get_interned_string(name_ref));

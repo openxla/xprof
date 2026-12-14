@@ -7926,6 +7926,1238 @@ std::optional<size_t> FindEntryIndexByName(const FlameChartTimelineData& data,
   return std::nullopt;
 }
 
+TEST_F(DataProviderTest,
+       AppendTraceEventsIncremental_CancelReturnsSelfTimeToLaterClosedParent) {
+  // open.1 [10, 200] gets no continuation, so its row is free from 200 on,
+  // where fusion.1 [200, 300] takes it. inner.1 [200, 250], which never
+  // closes, is nested in fusion.1, which open.1 only touches.
+  ParsedTraceEvents chunk1;
+  chunk1.flame_events = {
+      CreateProcessEvent(1, "host:0 /device:TPU:0"),
+      CreateSortIndexMetadataEvent(kProcessSortIndex, 1, 0, "1"),
+      CreateThreadEvent(1, 2, "XLA Ops"),
+      CreateSortIndexMetadataEvent(kThreadSortIndex, 1, 2, "2"),
+      MakeSpan(Phase::kDurationBegin, 9001, 1, 2, "open.1", 10.0, 190.0),
+  };
+  ParsedTraceEvents chunk2;
+  chunk2.flame_events = {
+      MakeSpan(Phase::kComplete, 101, 1, 2, "fusion.1", 200.0, 100.0),
+      MakeSpan(Phase::kDurationBegin, 7001, 1, 2, "inner.1", 200.0, 50.0),
+  };
+  // inner.1 is cancelled: its self time returns to fusion.1, not open.1.
+  ParsedTraceEvents chunk3;
+  chunk3.flame_events = {
+      MakeSpan(Phase::kDurationCancel, 7002, 1, 2, "inner.1", 200.0, 50.0),
+  };
+
+  data_provider_.BeginIncrementalLoad(timeline_);
+  data_provider_.AppendTraceEventsIncremental(std::move(chunk1), timeline_);
+  data_provider_.AppendTraceEventsIncremental(std::move(chunk2), timeline_);
+  {
+    const FlameChartTimelineData& data = timeline_.timeline_data();
+    const std::optional<size_t> open_idx = FindEntryIndexByName(data, "open.1");
+    const std::optional<size_t> fusion_idx =
+        FindEntryIndexByName(data, "fusion.1");
+    const std::optional<size_t> inner_idx =
+        FindEntryIndexByName(data, "inner.1");
+    ASSERT_TRUE(open_idx.has_value());
+    ASSERT_TRUE(fusion_idx.has_value());
+    ASSERT_TRUE(inner_idx.has_value());
+    ASSERT_EQ(data.entry_levels[*fusion_idx], data.entry_levels[*open_idx]);
+    ASSERT_EQ(data.entry_levels[*inner_idx], data.entry_levels[*open_idx] + 1);
+    EXPECT_DOUBLE_EQ(data.entry_self_times[*fusion_idx], 50.0);
+  }
+  data_provider_.AppendTraceEventsIncremental(std::move(chunk3), timeline_);
+
+  const FlameChartTimelineData& data = timeline_.timeline_data();
+  EXPECT_THAT(GetEntryNames(data), UnorderedElementsAre("open.1", "fusion.1"));
+  const std::optional<size_t> open_idx = FindEntryIndexByName(data, "open.1");
+  const std::optional<size_t> fusion_idx =
+      FindEntryIndexByName(data, "fusion.1");
+  ASSERT_TRUE(open_idx.has_value());
+  ASSERT_TRUE(fusion_idx.has_value());
+  EXPECT_DOUBLE_EQ(data.entry_self_times[*open_idx], 190.0);
+  EXPECT_DOUBLE_EQ(data.entry_self_times[*fusion_idx], 100.0);
+}
+
+TEST_F(DataProviderTest,
+       AppendTraceEventsIncremental_LateEndOfRetiredSpanWithReusedRow) {
+  // Single-pass reference:
+  // - Level 0: while.747 [10, 200]
+  // - Level 1: region.1 [50, 150]
+  // - Level 2: inner.1 [100, 150]
+  ParsedTraceEvents single_pass;
+  single_pass.flame_events = {
+      CreateProcessEvent(1, "host:0 /device:TPU:0"),
+      CreateSortIndexMetadataEvent(kProcessSortIndex, 1, 0, "1"),
+      CreateThreadEvent(1, 2, "XLA Ops"),
+      CreateSortIndexMetadataEvent(kThreadSortIndex, 1, 2, "2"),
+      MakeSpan(Phase::kComplete, 9002, 1, 2, "while.747", 10.0, 190.0),
+      MakeSpan(Phase::kComplete, 8001, 1, 2, "region.1", 50.0, 100.0),
+      MakeSpan(Phase::kComplete, 7002, 1, 2, "inner.1", 100.0, 50.0),
+  };
+  Timeline single_timeline(palette_);
+  DataProvider single_provider;
+  single_provider.ProcessTraceEvents(single_pass, single_timeline);
+
+  // inner.1 opens in while.747 exactly at the chunk boundary (100), so its
+  // preview has zero duration. region.1, which encloses it, is not previewed.
+  ParsedTraceEvents chunk1;
+  chunk1.flame_events = {
+      CreateProcessEvent(1, "host:0 /device:TPU:0"),
+      CreateSortIndexMetadataEvent(kProcessSortIndex, 1, 0, "1"),
+      CreateThreadEvent(1, 2, "XLA Ops"),
+      CreateSortIndexMetadataEvent(kThreadSortIndex, 1, 2, "2"),
+      MakeSpan(Phase::kDurationBegin, 9001, 1, 2, "while.747", 10.0, 90.0),
+      MakeSpan(Phase::kDurationBegin, 7001, 1, 2, "inner.1", 100.0, 0.0),
+  };
+  // while.747 closes, which retires inner.1, and region.1 takes its row.
+  ParsedTraceEvents chunk2;
+  chunk2.flame_events = {
+      MakeSpan(Phase::kDurationEnd, 9002, 1, 2, "while.747", 10.0, 190.0),
+      MakeSpan(Phase::kComplete, 8001, 1, 2, "region.1", 50.0, 100.0),
+  };
+  // inner.1 closes in a later slice, below region.1.
+  ParsedTraceEvents chunk3;
+  chunk3.flame_events = {
+      MakeSpan(Phase::kDurationEnd, 7002, 1, 2, "inner.1", 100.0, 50.0),
+  };
+
+  data_provider_.BeginIncrementalLoad(timeline_);
+  data_provider_.AppendTraceEventsIncremental(std::move(chunk1), timeline_);
+  data_provider_.AppendTraceEventsIncremental(std::move(chunk2), timeline_);
+  EXPECT_THAT(GetEntryNames(timeline_.timeline_data()), SizeIs(3));
+  data_provider_.AppendTraceEventsIncremental(std::move(chunk3), timeline_);
+  data_provider_.MarkFinishingIncrementalLoad();
+  data_provider_.AppendTraceEventsIncremental(ParsedTraceEvents(), timeline_);
+  data_provider_.FinishIncrementalLoad();
+
+  ExpectTimelineDataMatches(timeline_.timeline_data(),
+                            single_timeline.timeline_data());
+}
+
+TEST_F(DataProviderTest,
+       AppendTraceEventsIncremental_LateEndOfRetiredSpanDoesNotOverlapChild) {
+  // outer [0, 300] stays open across chunks so `cached.open_spans` remains
+  // non-empty after retired inner.1 is removed. child [100, 120] is packed
+  // beneath inner.1 [100, 0] before while.747 closes and retires inner.1, and
+  // region.1 [50, 110] then reuses inner.1's row. Removing inner.1 must not
+  // lift child onto region.1's row, and a later span after [115, 130] must not
+  // overlap child either.
+  ParsedTraceEvents chunk1;
+  chunk1.flame_events = {
+      CreateProcessEvent(1, "host:0 /device:TPU:0"),
+      CreateSortIndexMetadataEvent(kProcessSortIndex, 1, 0, "1"),
+      CreateThreadEvent(1, 2, "XLA Ops"),
+      CreateSortIndexMetadataEvent(kThreadSortIndex, 1, 2, "2"),
+      MakeSpan(Phase::kDurationBegin, 10001, 1, 2, "outer", 0.0, 100.0),
+      MakeSpan(Phase::kDurationBegin, 9001, 1, 2, "while.747", 10.0, 90.0),
+      MakeSpan(Phase::kDurationBegin, 7001, 1, 2, "inner.1", 100.0, 0.0),
+  };
+  // child [100, 120] arrives while inner.1 still reserves its row.
+  ParsedTraceEvents chunk2;
+  chunk2.flame_events = {
+      MakeSpan(Phase::kDurationBegin, 10002, 1, 2, "outer", 0.0, 120.0),
+      MakeSpan(Phase::kDurationBegin, 9002, 1, 2, "while.747", 10.0, 110.0),
+      MakeSpan(Phase::kComplete, 6001, 1, 2, "child", 100.0, 20.0),
+  };
+  // while.747 closes, retiring inner.1, and region.1 [50, 110] takes its row.
+  ParsedTraceEvents chunk3;
+  chunk3.flame_events = {
+      MakeSpan(Phase::kDurationBegin, 10003, 1, 2, "outer", 0.0, 200.0),
+      MakeSpan(Phase::kDurationEnd, 9003, 1, 2, "while.747", 10.0, 190.0),
+      MakeSpan(Phase::kComplete, 8001, 1, 2, "region.1", 50.0, 60.0),
+  };
+  // inner.1 closes late while outer stays open, alongside after [115, 130].
+  ParsedTraceEvents chunk4;
+  chunk4.flame_events = {
+      MakeSpan(Phase::kDurationBegin, 10004, 1, 2, "outer", 0.0, 250.0),
+      MakeSpan(Phase::kDurationEnd, 7002, 1, 2, "inner.1", 100.0, 50.0),
+      MakeSpan(Phase::kComplete, 5001, 1, 2, "after", 115.0, 15.0),
+  };
+  ParsedTraceEvents chunk5;
+  chunk5.flame_events = {
+      MakeSpan(Phase::kDurationEnd, 10005, 1, 2, "outer", 0.0, 300.0),
+  };
+
+  data_provider_.BeginIncrementalLoad(timeline_);
+  data_provider_.AppendTraceEventsIncremental(std::move(chunk1), timeline_);
+  data_provider_.AppendTraceEventsIncremental(std::move(chunk2), timeline_);
+  data_provider_.AppendTraceEventsIncremental(std::move(chunk3), timeline_);
+  data_provider_.AppendTraceEventsIncremental(std::move(chunk4), timeline_);
+
+  auto expect_no_same_row_overlaps = [](const FlameChartTimelineData& data) {
+    for (size_t i = 0; i < data.total_events(); ++i) {
+      for (size_t j = i + 1; j < data.total_events(); ++j) {
+        if (data.entry_levels[i] != data.entry_levels[j]) continue;
+        const Microseconds a_start = data.entry_start_times[i];
+        const Microseconds a_end = a_start + data.entry_total_times[i];
+        const Microseconds b_start = data.entry_start_times[j];
+        const Microseconds b_end = b_start + data.entry_total_times[j];
+        EXPECT_FALSE(a_start < b_end && b_start < a_end)
+            << "Overlapping entries on level " << data.entry_levels[i] << ": "
+            << data.GetEntryName(i) << " [" << a_start << ", " << a_end
+            << "] and " << data.GetEntryName(j) << " [" << b_start << ", "
+            << b_end << "]";
+      }
+    }
+  };
+  expect_no_same_row_overlaps(timeline_.timeline_data());
+
+  data_provider_.AppendTraceEventsIncremental(std::move(chunk5), timeline_);
+  data_provider_.MarkFinishingIncrementalLoad();
+  data_provider_.AppendTraceEventsIncremental(ParsedTraceEvents(), timeline_);
+  data_provider_.FinishIncrementalLoad();
+
+  const FlameChartTimelineData& data = timeline_.timeline_data();
+  EXPECT_THAT(
+      GetEntryNames(data),
+      UnorderedElementsAre("outer", "while.747", "region.1", "child", "inner.1",
+                           "after"));
+  expect_no_same_row_overlaps(data);
+  const std::optional<size_t> region_idx =
+      FindEntryIndexByName(data, "region.1");
+  const std::optional<size_t> child_idx = FindEntryIndexByName(data, "child");
+  const std::optional<size_t> after_idx = FindEntryIndexByName(data, "after");
+  ASSERT_TRUE(region_idx.has_value());
+  ASSERT_TRUE(child_idx.has_value());
+  ASSERT_TRUE(after_idx.has_value());
+  EXPECT_NE(data.entry_levels[*child_idx], data.entry_levels[*region_idx]);
+  EXPECT_NE(data.entry_levels[*child_idx], data.entry_levels[*after_idx]);
+}
+
+TEST_F(DataProviderTest,
+       AppendTraceEventsIncremental_CancelRetiredSpanDoesNotOverlapChild) {
+  // Same retired-row-reuse setup as above, but inner.1 is cancelled instead of
+  // closing late while outer stays open and after [115, 130] arrives.
+  ParsedTraceEvents chunk1;
+  chunk1.flame_events = {
+      CreateProcessEvent(1, "host:0 /device:TPU:0"),
+      CreateSortIndexMetadataEvent(kProcessSortIndex, 1, 0, "1"),
+      CreateThreadEvent(1, 2, "XLA Ops"),
+      CreateSortIndexMetadataEvent(kThreadSortIndex, 1, 2, "2"),
+      MakeSpan(Phase::kDurationBegin, 10001, 1, 2, "outer", 0.0, 100.0),
+      MakeSpan(Phase::kDurationBegin, 9001, 1, 2, "while.747", 10.0, 90.0),
+      MakeSpan(Phase::kDurationBegin, 7001, 1, 2, "inner.1", 100.0, 0.0),
+  };
+  ParsedTraceEvents chunk2;
+  chunk2.flame_events = {
+      MakeSpan(Phase::kDurationBegin, 10002, 1, 2, "outer", 0.0, 120.0),
+      MakeSpan(Phase::kDurationBegin, 9002, 1, 2, "while.747", 10.0, 110.0),
+      MakeSpan(Phase::kComplete, 6001, 1, 2, "child", 100.0, 20.0),
+  };
+  ParsedTraceEvents chunk3;
+  chunk3.flame_events = {
+      MakeSpan(Phase::kDurationBegin, 10003, 1, 2, "outer", 0.0, 200.0),
+      MakeSpan(Phase::kDurationEnd, 9003, 1, 2, "while.747", 10.0, 190.0),
+      MakeSpan(Phase::kComplete, 8001, 1, 2, "region.1", 50.0, 60.0),
+  };
+  ParsedTraceEvents chunk4;
+  chunk4.flame_events = {
+      MakeSpan(Phase::kDurationBegin, 10004, 1, 2, "outer", 0.0, 250.0),
+      MakeSpan(Phase::kDurationCancel, 7002, 1, 2, "inner.1", 100.0, 50.0),
+      MakeSpan(Phase::kComplete, 5001, 1, 2, "after", 115.0, 15.0),
+  };
+  ParsedTraceEvents chunk5;
+  chunk5.flame_events = {
+      MakeSpan(Phase::kDurationEnd, 10005, 1, 2, "outer", 0.0, 300.0),
+  };
+
+  data_provider_.BeginIncrementalLoad(timeline_);
+  data_provider_.AppendTraceEventsIncremental(std::move(chunk1), timeline_);
+  data_provider_.AppendTraceEventsIncremental(std::move(chunk2), timeline_);
+  data_provider_.AppendTraceEventsIncremental(std::move(chunk3), timeline_);
+  data_provider_.AppendTraceEventsIncremental(std::move(chunk4), timeline_);
+  data_provider_.AppendTraceEventsIncremental(std::move(chunk5), timeline_);
+  data_provider_.MarkFinishingIncrementalLoad();
+  data_provider_.AppendTraceEventsIncremental(ParsedTraceEvents(), timeline_);
+  data_provider_.FinishIncrementalLoad();
+
+  const FlameChartTimelineData& data = timeline_.timeline_data();
+  EXPECT_THAT(
+      GetEntryNames(data),
+      UnorderedElementsAre("outer", "while.747", "region.1", "child", "after"));
+  const std::optional<size_t> region_idx =
+      FindEntryIndexByName(data, "region.1");
+  const std::optional<size_t> child_idx = FindEntryIndexByName(data, "child");
+  const std::optional<size_t> after_idx = FindEntryIndexByName(data, "after");
+  ASSERT_TRUE(region_idx.has_value());
+  ASSERT_TRUE(child_idx.has_value());
+  ASSERT_TRUE(after_idx.has_value());
+  EXPECT_NE(data.entry_levels[*child_idx], data.entry_levels[*region_idx]);
+  EXPECT_NE(data.entry_levels[*child_idx], data.entry_levels[*after_idx]);
+}
+
+TEST_F(
+    DataProviderTest,
+    AppendTraceEventsIncremental_DropUnclosedOuterAndRetiredInnerLiftsOuter) {
+  // Single-pass reference without unclosed outer and inner.1:
+  // - Level 0: while.747 [10, 200]
+  // - Level 1: region.1 [50, 110]
+  // - Level 2: child [100, 120]
+  ParsedTraceEvents single_pass;
+  single_pass.flame_events = {
+      CreateProcessEvent(1, "host:0 /device:TPU:0"),
+      CreateSortIndexMetadataEvent(kProcessSortIndex, 1, 0, "1"),
+      CreateThreadEvent(1, 2, "XLA Ops"),
+      CreateSortIndexMetadataEvent(kThreadSortIndex, 1, 2, "2"),
+      MakeSpan(Phase::kComplete, 9003, 1, 2, "while.747", 10.0, 190.0),
+      MakeSpan(Phase::kComplete, 8001, 1, 2, "region.1", 50.0, 60.0),
+      MakeSpan(Phase::kComplete, 6001, 1, 2, "child", 100.0, 20.0),
+  };
+  Timeline single_timeline(palette_);
+  DataProvider single_provider;
+  single_provider.ProcessTraceEvents(single_pass, single_timeline);
+
+  ParsedTraceEvents chunk1;
+  chunk1.flame_events = {
+      CreateProcessEvent(1, "host:0 /device:TPU:0"),
+      CreateSortIndexMetadataEvent(kProcessSortIndex, 1, 0, "1"),
+      CreateThreadEvent(1, 2, "XLA Ops"),
+      CreateSortIndexMetadataEvent(kThreadSortIndex, 1, 2, "2"),
+      MakeSpan(Phase::kDurationBegin, 10001, 1, 2, "outer", 0.0, 100.0),
+      MakeSpan(Phase::kDurationBegin, 9001, 1, 2, "while.747", 10.0, 90.0),
+      MakeSpan(Phase::kDurationBegin, 7001, 1, 2, "inner.1", 100.0, 0.0),
+  };
+  ParsedTraceEvents chunk2;
+  chunk2.flame_events = {
+      MakeSpan(Phase::kDurationBegin, 10002, 1, 2, "outer", 0.0, 120.0),
+      MakeSpan(Phase::kDurationBegin, 9002, 1, 2, "while.747", 10.0, 110.0),
+      MakeSpan(Phase::kComplete, 6001, 1, 2, "child", 100.0, 20.0),
+  };
+  ParsedTraceEvents chunk3;
+  chunk3.flame_events = {
+      MakeSpan(Phase::kDurationBegin, 10003, 1, 2, "outer", 0.0, 200.0),
+      MakeSpan(Phase::kDurationEnd, 9003, 1, 2, "while.747", 10.0, 190.0),
+      MakeSpan(Phase::kComplete, 8001, 1, 2, "region.1", 50.0, 60.0),
+  };
+
+  data_provider_.BeginIncrementalLoad(timeline_);
+  data_provider_.AppendTraceEventsIncremental(std::move(chunk1), timeline_);
+  data_provider_.AppendTraceEventsIncremental(std::move(chunk2), timeline_);
+  data_provider_.AppendTraceEventsIncremental(std::move(chunk3), timeline_);
+  // Both outer and retired inner.1 remain unclosed at finish. Removing them
+  // together must still lift while.747, region.1, and child for outer without
+  // lifting child onto region.1's row for inner.1.
+  data_provider_.MarkFinishingIncrementalLoad();
+  data_provider_.AppendTraceEventsIncremental(ParsedTraceEvents(), timeline_);
+  data_provider_.FinishIncrementalLoad();
+
+  const FlameChartTimelineData& actual = timeline_.timeline_data();
+  const FlameChartTimelineData& expected = single_timeline.timeline_data();
+  EXPECT_THAT(GetEntryNames(actual),
+              UnorderedElementsAre("while.747", "region.1", "child"));
+  for (const absl::string_view name : {"while.747", "region.1", "child"}) {
+    const std::optional<size_t> actual_idx = FindEntryIndexByName(actual, name);
+    const std::optional<size_t> expected_idx =
+        FindEntryIndexByName(expected, name);
+    ASSERT_TRUE(actual_idx.has_value()) << name;
+    ASSERT_TRUE(expected_idx.has_value()) << name;
+    EXPECT_EQ(actual.entry_levels[*actual_idx],
+              expected.entry_levels[*expected_idx])
+        << name;
+    EXPECT_DOUBLE_EQ(actual.entry_start_times[*actual_idx],
+                     expected.entry_start_times[*expected_idx])
+        << name;
+    EXPECT_DOUBLE_EQ(actual.entry_total_times[*actual_idx],
+                     expected.entry_total_times[*expected_idx])
+        << name;
+    EXPECT_DOUBLE_EQ(actual.entry_self_times[*actual_idx],
+                     expected.entry_self_times[*expected_idx])
+        << name;
+  }
+}
+
+TEST_F(DataProviderTest,
+       AppendTraceEventsIncremental_RetiredReusedRowZeroDurTrailingActiveOut) {
+  // Active `outer` keeps `cached.open_spans` non-empty while retired `C [50,
+  // 50]` on row 2 is reused by `S [60, 90]` followed by 0-duration `I [200,
+  // 200]` (rightmost on row 2). Late `C [50, 80]` must repack cleanly without
+  // overlapping `S` or leaving `entry_start_times` unsorted.
+  ParsedTraceEvents chunk1;
+  chunk1.flame_events = {
+      CreateProcessEvent(1, "host:0 /device:TPU:0"),
+      CreateSortIndexMetadataEvent(kProcessSortIndex, 1, 0, "1"),
+      CreateThreadEvent(1, 2, "XLA Ops"),
+      CreateSortIndexMetadataEvent(kThreadSortIndex, 1, 2, "2"),
+      MakeSpan(Phase::kDurationBegin, 10001, 1, 2, "outer", 0.0, 50.0),
+      MakeSpan(Phase::kDurationBegin, 9001, 1, 2, "while.747", 10.0, 40.0),
+      MakeSpan(Phase::kDurationBegin, 7001, 1, 2, "C", 50.0, 0.0),
+  };
+  // `while.747` closes at 220 (retiring `C`), `S [60, 90]` reuses row 2, and
+  // `I [200, 200]` becomes the rightmost 0-duration entry on row 2.
+  ParsedTraceEvents chunk2;
+  chunk2.flame_events = {
+      MakeSpan(Phase::kDurationBegin, 10002, 1, 2, "outer", 0.0, 250.0),
+      MakeSpan(Phase::kDurationEnd, 9002, 1, 2, "while.747", 10.0, 210.0),
+      MakeSpan(Phase::kComplete, 8001, 1, 2, "S", 60.0, 30.0),
+      MakeSpan(Phase::kComplete, 8002, 1, 2, "I", 200.0, 0.0),
+  };
+  // Late `C [50, 80]` arrives while `outer` stays open.
+  ParsedTraceEvents chunk3;
+  chunk3.flame_events = {
+      MakeSpan(Phase::kDurationBegin, 10003, 1, 2, "outer", 0.0, 280.0),
+      MakeSpan(Phase::kDurationBegin, 7002, 1, 2, "C", 50.0, 30.0),
+  };
+  // `C` continues as an active (non-retired) open span and closes at [50, 100].
+  ParsedTraceEvents chunk4;
+  chunk4.flame_events = {
+      MakeSpan(Phase::kDurationEnd, 10004, 1, 2, "outer", 0.0, 300.0),
+      MakeSpan(Phase::kDurationEnd, 7003, 1, 2, "C", 50.0, 50.0),
+  };
+
+  auto check_sorted_and_no_overlaps = [](const FlameChartTimelineData& data) {
+    EXPECT_TRUE(absl::c_is_sorted(data.entry_start_times));
+    for (size_t i = 0; i < data.total_events(); ++i) {
+      for (size_t j = i + 1; j < data.total_events(); ++j) {
+        if (data.entry_levels[i] != data.entry_levels[j]) continue;
+        const Microseconds a_start = data.entry_start_times[i];
+        const Microseconds a_end = a_start + data.entry_total_times[i];
+        const Microseconds b_start = data.entry_start_times[j];
+        const Microseconds b_end = b_start + data.entry_total_times[j];
+        EXPECT_FALSE(a_start < b_end && b_start < a_end)
+            << "Overlapping entries on level " << data.entry_levels[i] << ": "
+            << data.GetEntryName(i) << " [" << a_start << ", " << a_end
+            << "] and " << data.GetEntryName(j) << " [" << b_start << ", "
+            << b_end << "]";
+      }
+    }
+  };
+
+  data_provider_.BeginIncrementalLoad(timeline_);
+  data_provider_.AppendTraceEventsIncremental(std::move(chunk1), timeline_);
+  data_provider_.AppendTraceEventsIncremental(std::move(chunk2), timeline_);
+  data_provider_.AppendTraceEventsIncremental(std::move(chunk3), timeline_);
+  check_sorted_and_no_overlaps(timeline_.timeline_data());
+
+  data_provider_.AppendTraceEventsIncremental(std::move(chunk4), timeline_);
+  data_provider_.MarkFinishingIncrementalLoad();
+  data_provider_.AppendTraceEventsIncremental(ParsedTraceEvents(), timeline_);
+  data_provider_.FinishIncrementalLoad();
+
+  const FlameChartTimelineData& data = timeline_.timeline_data();
+  EXPECT_THAT(GetEntryNames(data),
+              UnorderedElementsAre("outer", "while.747", "C", "S", "I"));
+  check_sorted_and_no_overlaps(data);
+  const std::optional<size_t> c_idx = FindEntryIndexByName(data, "C");
+  const std::optional<size_t> s_idx = FindEntryIndexByName(data, "S");
+  ASSERT_TRUE(c_idx.has_value());
+  ASSERT_TRUE(s_idx.has_value());
+  EXPECT_DOUBLE_EQ(data.entry_total_times[*c_idx], 50.0);
+  EXPECT_NE(data.entry_levels[*c_idx], data.entry_levels[*s_idx]);
+}
+
+TEST_F(DataProviderTest,
+       AppendTraceEventsIncremental_RetiresNonZeroOpenChildWhenAncestorCloses) {
+  // Single-pass reference:
+  // - Level 0: G [0, 100] (self = 10)
+  // - Level 1: A [10, 70] (self = 60)
+  // - Level 2: S [50, 80] (self = 30)
+  ParsedTraceEvents single_pass;
+  single_pass.flame_events = {
+      CreateProcessEvent(1, "host:0 /device:TPU:0"),
+      CreateSortIndexMetadataEvent(kProcessSortIndex, 1, 0, "1"),
+      CreateThreadEvent(1, 2, "XLA Ops"),
+      CreateSortIndexMetadataEvent(kThreadSortIndex, 1, 2, "2"),
+      MakeSpan(Phase::kComplete, 9002, 1, 2, "G", 0.0, 100.0),
+      MakeSpan(Phase::kComplete, 8002, 1, 2, "A", 10.0, 60.0),
+      MakeSpan(Phase::kComplete, 7001, 1, 2, "S", 50.0, 30.0),
+  };
+  Timeline single_timeline(palette_);
+  DataProvider single_provider;
+  single_provider.ProcessTraceEvents(single_pass, single_timeline);
+
+  // Chunk 1 opens G [0, 100] and non-zero child A [10, 30].
+  ParsedTraceEvents chunk1;
+  chunk1.flame_events = {
+      CreateProcessEvent(1, "host:0 /device:TPU:0"),
+      CreateSortIndexMetadataEvent(kProcessSortIndex, 1, 0, "1"),
+      CreateThreadEvent(1, 2, "XLA Ops"),
+      CreateSortIndexMetadataEvent(kThreadSortIndex, 1, 2, "2"),
+      MakeSpan(Phase::kDurationBegin, 9001, 1, 2, "G", 0.0, 100.0),
+      MakeSpan(Phase::kDurationBegin, 8001, 1, 2, "A", 10.0, 20.0),
+  };
+  // Chunk 2 closes G (retiring non-zero A so S [50, 80] reuses level 1).
+  ParsedTraceEvents chunk2;
+  chunk2.flame_events = {
+      MakeSpan(Phase::kDurationEnd, 9002, 1, 2, "G", 0.0, 100.0),
+      MakeSpan(Phase::kComplete, 7001, 1, 2, "S", 50.0, 30.0),
+  };
+  // Chunk 3 closes A at [10, 70]; must repack cleanly without overlapping S.
+  ParsedTraceEvents chunk3;
+  chunk3.flame_events = {
+      MakeSpan(Phase::kDurationEnd, 8002, 1, 2, "A", 10.0, 60.0),
+  };
+
+  data_provider_.BeginIncrementalLoad(timeline_);
+  data_provider_.AppendTraceEventsIncremental(std::move(chunk1), timeline_);
+  data_provider_.AppendTraceEventsIncremental(std::move(chunk2), timeline_);
+  {
+    const FlameChartTimelineData& mid = timeline_.timeline_data();
+    const std::optional<size_t> a_idx = FindEntryIndexByName(mid, "A");
+    const std::optional<size_t> s_idx = FindEntryIndexByName(mid, "S");
+    ASSERT_TRUE(a_idx.has_value());
+    ASSERT_TRUE(s_idx.has_value());
+    EXPECT_EQ(mid.entry_levels[*a_idx], mid.entry_levels[*s_idx]);
+  }
+  data_provider_.AppendTraceEventsIncremental(std::move(chunk3), timeline_);
+  data_provider_.MarkFinishingIncrementalLoad();
+  data_provider_.AppendTraceEventsIncremental(ParsedTraceEvents(), timeline_);
+  data_provider_.FinishIncrementalLoad();
+
+  const FlameChartTimelineData& data = timeline_.timeline_data();
+  EXPECT_TRUE(absl::c_is_sorted(data.entry_start_times));
+  for (size_t i = 0; i < data.total_events(); ++i) {
+    for (size_t j = i + 1; j < data.total_events(); ++j) {
+      if (data.entry_levels[i] != data.entry_levels[j]) continue;
+      const Microseconds a_s = data.entry_start_times[i];
+      const Microseconds a_e = a_s + data.entry_total_times[i];
+      const Microseconds b_s = data.entry_start_times[j];
+      const Microseconds b_e = b_s + data.entry_total_times[j];
+      EXPECT_FALSE(a_s < b_e && b_s < a_e);
+    }
+  }
+  ExpectTimelineDataMatches(data, single_timeline.timeline_data());
+}
+
+TEST_F(DataProviderTest,
+       AppendTraceEventsIncremental_RetiresUpdatedZeroDurChildOnAncestorClose) {
+  // Chunk 1 opens G [0, 100] and 0-duration child A [10, 10].
+  ParsedTraceEvents chunk1;
+  chunk1.flame_events = {
+      CreateProcessEvent(1, "host:0 /device:TPU:0"),
+      CreateSortIndexMetadataEvent(kProcessSortIndex, 1, 0, "1"),
+      CreateThreadEvent(1, 2, "XLA Ops"),
+      CreateSortIndexMetadataEvent(kThreadSortIndex, 1, 2, "2"),
+      MakeSpan(Phase::kDurationBegin, 9001, 1, 2, "G", 0.0, 100.0),
+      MakeSpan(Phase::kDurationBegin, 8001, 1, 2, "A", 10.0, 0.0),
+  };
+  // Chunk 2 closes G and also sends a 0-duration kDurationBegin update for A;
+  // A must still retire rather than reserving its row across future chunks.
+  ParsedTraceEvents chunk2;
+  chunk2.flame_events = {
+      MakeSpan(Phase::kDurationEnd, 9002, 1, 2, "G", 0.0, 100.0),
+      MakeSpan(Phase::kDurationBegin, 8002, 1, 2, "A", 10.0, 0.0),
+  };
+  // Chunk 3 adds S [110, 140]; must land on level 0 alongside G, not under A.
+  ParsedTraceEvents chunk3;
+  chunk3.flame_events = {
+      MakeSpan(Phase::kComplete, 7001, 1, 2, "S", 110.0, 30.0),
+  };
+
+  data_provider_.BeginIncrementalLoad(timeline_);
+  data_provider_.AppendTraceEventsIncremental(std::move(chunk1), timeline_);
+  data_provider_.AppendTraceEventsIncremental(std::move(chunk2), timeline_);
+  data_provider_.AppendTraceEventsIncremental(std::move(chunk3), timeline_);
+  {
+    const FlameChartTimelineData& mid = timeline_.timeline_data();
+    const std::optional<size_t> g_idx = FindEntryIndexByName(mid, "G");
+    const std::optional<size_t> s_idx = FindEntryIndexByName(mid, "S");
+    ASSERT_TRUE(g_idx.has_value());
+    ASSERT_TRUE(s_idx.has_value());
+    EXPECT_EQ(mid.entry_levels[*s_idx], mid.entry_levels[*g_idx]);
+  }
+  data_provider_.MarkFinishingIncrementalLoad();
+  data_provider_.AppendTraceEventsIncremental(ParsedTraceEvents(), timeline_);
+  data_provider_.FinishIncrementalLoad();
+
+  const FlameChartTimelineData& data = timeline_.timeline_data();
+  EXPECT_THAT(GetEntryNames(data), UnorderedElementsAre("G", "S"));
+  const std::optional<size_t> g_idx = FindEntryIndexByName(data, "G");
+  const std::optional<size_t> s_idx = FindEntryIndexByName(data, "S");
+  ASSERT_TRUE(g_idx.has_value());
+  ASSERT_TRUE(s_idx.has_value());
+  EXPECT_EQ(data.entry_levels[*s_idx], data.entry_levels[*g_idx]);
+  EXPECT_DOUBLE_EQ(data.entry_self_times[*g_idx], 100.0);
+  EXPECT_DOUBLE_EQ(data.entry_self_times[*s_idx], 30.0);
+}
+
+TEST_F(DataProviderTest,
+       AppendTraceEventsIncremental_EqualTsLongerLateEndOfRetiredSpanRepacks) {
+  // Single-pass reference:
+  // - Level 0: A [0, 100] (self = 50)
+  // - Level 1: B [10, 60] (self = 20)
+  // - Level 2: C [20, 50] (self = 20)
+  // - Level 3: D [20, 30] (self = 10)
+  ParsedTraceEvents single_pass;
+  single_pass.flame_events = {
+      CreateProcessEvent(1, "host:0 /device:TPU:0"),
+      CreateSortIndexMetadataEvent(kProcessSortIndex, 1, 0, "1"),
+      CreateThreadEvent(1, 2, "XLA Ops"),
+      CreateSortIndexMetadataEvent(kThreadSortIndex, 1, 2, "2"),
+      MakeSpan(Phase::kComplete, 9003, 1, 2, "A", 0.0, 100.0),
+      MakeSpan(Phase::kComplete, 8003, 1, 2, "B", 10.0, 50.0),
+      MakeSpan(Phase::kComplete, 7002, 1, 2, "C", 20.0, 30.0),
+      MakeSpan(Phase::kComplete, 6001, 1, 2, "D", 20.0, 10.0),
+  };
+  Timeline single_timeline(palette_);
+  DataProvider single_provider;
+  single_provider.ProcessTraceEvents(single_pass, single_timeline);
+
+  ParsedTraceEvents chunk1;
+  chunk1.flame_events = {
+      CreateProcessEvent(1, "host:0 /device:TPU:0"),
+      CreateSortIndexMetadataEvent(kProcessSortIndex, 1, 0, "1"),
+      CreateThreadEvent(1, 2, "XLA Ops"),
+      CreateSortIndexMetadataEvent(kThreadSortIndex, 1, 2, "2"),
+      MakeSpan(Phase::kDurationBegin, 9001, 1, 2, "A", 0.0, 100.0),
+      MakeSpan(Phase::kDurationBegin, 8001, 1, 2, "B", 10.0, 50.0),
+      MakeSpan(Phase::kDurationBegin, 7001, 1, 2, "C", 20.0, 0.0),
+  };
+  // D [20, 30] nests under zero-duration C (leaving C.unapplied == 10).
+  ParsedTraceEvents chunk2;
+  chunk2.flame_events = {
+      MakeSpan(Phase::kDurationBegin, 9002, 1, 2, "A", 0.0, 100.0),
+      MakeSpan(Phase::kDurationBegin, 8002, 1, 2, "B", 10.0, 50.0),
+      MakeSpan(Phase::kComplete, 6001, 1, 2, "D", 20.0, 10.0),
+  };
+  // B closes, retiring C while A stays open and D [20, 30] is at track back.
+  ParsedTraceEvents chunk3;
+  chunk3.flame_events = {
+      MakeSpan(Phase::kDurationEnd, 8003, 1, 2, "B", 10.0, 50.0),
+  };
+  // C [20, 50] closes at same ts=20 with longer dur=30 > D.dur=10 while A is
+  // still open; must repack suffix so C precedes D and self-times stay exact.
+  ParsedTraceEvents chunk4;
+  chunk4.flame_events = {
+      MakeSpan(Phase::kDurationEnd, 7002, 1, 2, "C", 20.0, 30.0),
+      MakeSpan(Phase::kDurationEnd, 9003, 1, 2, "A", 0.0, 100.0),
+  };
+
+  data_provider_.BeginIncrementalLoad(timeline_);
+  data_provider_.AppendTraceEventsIncremental(std::move(chunk1), timeline_);
+  data_provider_.AppendTraceEventsIncremental(std::move(chunk2), timeline_);
+  data_provider_.AppendTraceEventsIncremental(std::move(chunk3), timeline_);
+  data_provider_.AppendTraceEventsIncremental(std::move(chunk4), timeline_);
+  data_provider_.MarkFinishingIncrementalLoad();
+  data_provider_.AppendTraceEventsIncremental(ParsedTraceEvents(), timeline_);
+  data_provider_.FinishIncrementalLoad();
+
+  ExpectTimelineDataMatches(timeline_.timeline_data(),
+                            single_timeline.timeline_data());
+}
+
+TEST_F(DataProviderTest,
+       AppendTraceEventsIncremental_ZeroDurOpenRepackRewindsOverlappingPrefix) {
+  // P [0, 30] (closed) encloses zero-duration open O [10, 10]; C [50, 60]
+  // follows. Out-of-order D [40, 45] forces a suffix repack that pulls in O;
+  // rewinding split_idx must also include enclosing P so O cannot drop onto
+  // level 0 overlapping P or swallow D/C.
+  ParsedTraceEvents chunk1;
+  chunk1.flame_events = {
+      CreateProcessEvent(1, "host:0 /device:TPU:0"),
+      CreateSortIndexMetadataEvent(kProcessSortIndex, 1, 0, "1"),
+      CreateThreadEvent(1, 2, "XLA Ops"),
+      CreateSortIndexMetadataEvent(kThreadSortIndex, 1, 2, "2"),
+      MakeSpan(Phase::kComplete, 9001, 1, 2, "P", 0.0, 30.0),
+      MakeSpan(Phase::kDurationBegin, 8001, 1, 2, "O", 10.0, 0.0),
+      MakeSpan(Phase::kComplete, 7001, 1, 2, "C", 50.0, 10.0),
+  };
+  ParsedTraceEvents chunk2;
+  chunk2.flame_events = {
+      MakeSpan(Phase::kComplete, 6001, 1, 2, "D", 40.0, 5.0),
+  };
+  ParsedTraceEvents chunk3;
+  chunk3.flame_events = {
+      MakeSpan(Phase::kDurationEnd, 8002, 1, 2, "O", 10.0, 15.0),
+  };
+
+  auto check_no_overlaps = [](const FlameChartTimelineData& data) {
+    for (size_t i = 0; i < data.total_events(); ++i) {
+      for (size_t j = i + 1; j < data.total_events(); ++j) {
+        if (data.entry_levels[i] != data.entry_levels[j]) continue;
+        const Microseconds a_s = data.entry_start_times[i];
+        const Microseconds a_e = a_s + data.entry_total_times[i];
+        const Microseconds b_s = data.entry_start_times[j];
+        const Microseconds b_e = b_s + data.entry_total_times[j];
+        EXPECT_FALSE(a_s < b_e && b_s < a_e);
+      }
+    }
+  };
+
+  data_provider_.BeginIncrementalLoad(timeline_);
+  data_provider_.AppendTraceEventsIncremental(std::move(chunk1), timeline_);
+  data_provider_.AppendTraceEventsIncremental(std::move(chunk2), timeline_);
+  {
+    const FlameChartTimelineData& mid = timeline_.timeline_data();
+    check_no_overlaps(mid);
+    const std::optional<size_t> p_idx = FindEntryIndexByName(mid, "P");
+    const std::optional<size_t> o_idx = FindEntryIndexByName(mid, "O");
+    const std::optional<size_t> d_idx = FindEntryIndexByName(mid, "D");
+    const std::optional<size_t> c_idx = FindEntryIndexByName(mid, "C");
+    ASSERT_TRUE(p_idx.has_value());
+    ASSERT_TRUE(o_idx.has_value());
+    ASSERT_TRUE(d_idx.has_value());
+    ASSERT_TRUE(c_idx.has_value());
+    EXPECT_GT(mid.entry_levels[*o_idx], mid.entry_levels[*p_idx]);
+    EXPECT_EQ(mid.entry_levels[*d_idx], mid.entry_levels[*p_idx]);
+    EXPECT_EQ(mid.entry_levels[*c_idx], mid.entry_levels[*p_idx]);
+  }
+  data_provider_.AppendTraceEventsIncremental(std::move(chunk3), timeline_);
+  data_provider_.MarkFinishingIncrementalLoad();
+  data_provider_.AppendTraceEventsIncremental(ParsedTraceEvents(), timeline_);
+  data_provider_.FinishIncrementalLoad();
+
+  const FlameChartTimelineData& data = timeline_.timeline_data();
+  check_no_overlaps(data);
+  const std::optional<size_t> p_idx = FindEntryIndexByName(data, "P");
+  const std::optional<size_t> o_idx = FindEntryIndexByName(data, "O");
+  ASSERT_TRUE(p_idx.has_value());
+  ASSERT_TRUE(o_idx.has_value());
+  EXPECT_GT(data.entry_levels[*o_idx], data.entry_levels[*p_idx]);
+  EXPECT_DOUBLE_EQ(data.entry_self_times[*p_idx], 15.0);
+  EXPECT_DOUBLE_EQ(data.entry_self_times[*o_idx], 15.0);
+}
+
+TEST_F(DataProviderTest,
+       AppendTraceEventsIncremental_BoundaryNewEventPullsOpenSpanIntoRepack) {
+  // Active open `O [0, 10]` followed by `C [20, 30]`. Out-of-order zero-dur
+  // `B [10, 10]` falls in the gap touching `O`'s end; `suffix_start` must
+  // include `new_events.front()->ts` (10) so `O` is pulled into the repack and
+  // `B` nests beneath `O` instead of overlapping `O` once `O` extends past 10.
+  ParsedTraceEvents chunk1;
+  chunk1.flame_events = {
+      CreateProcessEvent(1, "host:0 /device:TPU:0"),
+      CreateSortIndexMetadataEvent(kProcessSortIndex, 1, 0, "1"),
+      CreateThreadEvent(1, 2, "XLA Ops"),
+      CreateSortIndexMetadataEvent(kThreadSortIndex, 1, 2, "2"),
+      MakeSpan(Phase::kDurationBegin, 9001, 1, 2, "O", 0.0, 10.0),
+      MakeSpan(Phase::kComplete, 8001, 1, 2, "C", 20.0, 10.0),
+  };
+  ParsedTraceEvents chunk2;
+  chunk2.flame_events = {
+      MakeSpan(Phase::kComplete, 7001, 1, 2, "B", 10.0, 0.0),
+  };
+  ParsedTraceEvents chunk3;
+  chunk3.flame_events = {
+      MakeSpan(Phase::kDurationEnd, 9002, 1, 2, "O", 0.0, 15.0),
+  };
+
+  data_provider_.BeginIncrementalLoad(timeline_);
+  data_provider_.AppendTraceEventsIncremental(std::move(chunk1), timeline_);
+  data_provider_.AppendTraceEventsIncremental(std::move(chunk2), timeline_);
+  data_provider_.AppendTraceEventsIncremental(std::move(chunk3), timeline_);
+  data_provider_.MarkFinishingIncrementalLoad();
+  data_provider_.AppendTraceEventsIncremental(ParsedTraceEvents(), timeline_);
+  data_provider_.FinishIncrementalLoad();
+
+  const FlameChartTimelineData& data = timeline_.timeline_data();
+  const std::optional<size_t> o_idx = FindEntryIndexByName(data, "O");
+  const std::optional<size_t> b_idx = FindEntryIndexByName(data, "B");
+  const std::optional<size_t> c_idx = FindEntryIndexByName(data, "C");
+  ASSERT_TRUE(o_idx.has_value());
+  ASSERT_TRUE(b_idx.has_value());
+  ASSERT_TRUE(c_idx.has_value());
+  EXPECT_GT(data.entry_levels[*b_idx], data.entry_levels[*o_idx]);
+  EXPECT_EQ(data.entry_levels[*c_idx], data.entry_levels[*o_idx]);
+}
+
+TEST_F(DataProviderTest,
+       AppendTraceEventsIncremental_CompactionPinsPositiveDurRetiredOpenSpan) {
+  constexpr int kFillerCount = 263000;
+  timeline_.set_incremental_fetch_enabled(true);
+  data_provider_.BeginIncrementalLoad(timeline_);
+
+  // Chunk 1: `G [0, 600000]` and positive-duration open child `R [10, 20]`.
+  ParsedTraceEvents chunk1;
+  chunk1.flame_events = {
+      CreateProcessEvent(1, "host:0 /device:TPU:0"),
+      CreateThreadEvent(1, 1, "XLA Ops"),
+      MakeSpan(Phase::kDurationBegin, 900001, 1, 1, "G", 0.0, 600000.0),
+      MakeSpan(Phase::kDurationBegin, 900002, 1, 1, "R", 10.0, 10.0),
+  };
+  data_provider_.AppendTraceEventsIncremental(std::move(chunk1), timeline_);
+
+  // Chunk 2: close `G` (retiring positive-duration `R`) and pack >262k
+  // contiguous closed siblings on level 1 to trigger compaction and burst
+  // coalescing on level 1.
+  ParsedTraceEvents chunk2;
+  chunk2.flame_events.reserve(kFillerCount + 2);
+  chunk2.flame_events.push_back(
+      MakeSpan(Phase::kDurationEnd, 900003, 1, 1, "G", 0.0, 600000.0));
+  for (int i = 0; i < kFillerCount; ++i) {
+    chunk2.flame_events.push_back(MakeSpan(Phase::kComplete,
+                                           static_cast<EventId>(10 + i), 1, 1,
+                                           "burst", 22.0 + i * 2.0, 1.0));
+  }
+  data_provider_.AppendTraceEventsIncremental(std::move(chunk2), timeline_);
+  ASSERT_TRUE(data_provider_.was_compacted());
+
+  const size_t count_before_cancel = timeline_.timeline_data().total_events();
+  const std::optional<size_t> g_before =
+      FindEntryIndexByName(timeline_.timeline_data(), "G");
+  ASSERT_TRUE(g_before.has_value());
+  const Microseconds g_self_before =
+      timeline_.timeline_data().entry_self_times[*g_before];
+
+  // Cancelling `R` must remove only `R` (not a coalesced `burst` envelope) and
+  // return only `R`'s 10 us self time to `G`.
+  ParsedTraceEvents chunk3;
+  chunk3.flame_events = {
+      MakeSpan(Phase::kDurationCancel, 900004, 1, 1, "R", 10.0, 10.0),
+  };
+  data_provider_.MarkFinishingIncrementalLoad();
+  data_provider_.AppendTraceEventsIncremental(std::move(chunk3), timeline_);
+  data_provider_.FinishIncrementalLoad();
+
+  const FlameChartTimelineData& data = timeline_.timeline_data();
+  EXPECT_EQ(data.total_events(), count_before_cancel - 1);
+  EXPECT_FALSE(FindEntryIndexByName(data, "R").has_value());
+  const std::optional<size_t> g_after = FindEntryIndexByName(data, "G");
+  ASSERT_TRUE(g_after.has_value());
+  EXPECT_DOUBLE_EQ(data.entry_self_times[*g_after], g_self_before + 10.0);
+}
+
+TEST_F(DataProviderTest,
+       AppendTraceEventsIncremental_SameKeyEndThenLongerBeginKeepsBothSpans) {
+  // Chunk 1 opens zero-duration `op` at ts=10.
+  ParsedTraceEvents chunk1;
+  chunk1.flame_events = {
+      CreateProcessEvent(1, "host:0 /device:TPU:0"),
+      CreateSortIndexMetadataEvent(kProcessSortIndex, 1, 0, "1"),
+      CreateThreadEvent(1, 2, "XLA Ops"),
+      CreateSortIndexMetadataEvent(kThreadSortIndex, 1, 2, "2"),
+      MakeSpan(Phase::kDurationBegin, 9001, 1, 2, "op", 10.0, 0.0),
+  };
+  // Chunk 2 closes Span 1 (`End(10, 0)`) and immediately starts Span 2
+  // (`Begin(10, 80)`) at the same `(ts, name)` without any cancel in chunk 2.
+  ParsedTraceEvents chunk2;
+  chunk2.flame_events = {
+      MakeSpan(Phase::kDurationEnd, 9002, 1, 2, "op", 10.0, 0.0),
+      MakeSpan(Phase::kDurationBegin, 9003, 1, 2, "op", 10.0, 80.0),
+  };
+  // Chunk 3 cancels Span 2 (`Cancel(10, 80)`); Span 1 (already closed at dur=0)
+  // must survive intact while only Span 2 is removed.
+  ParsedTraceEvents chunk3;
+  chunk3.flame_events = {
+      MakeSpan(Phase::kDurationCancel, 9004, 1, 2, "op", 10.0, 80.0),
+  };
+
+  data_provider_.BeginIncrementalLoad(timeline_);
+  data_provider_.AppendTraceEventsIncremental(std::move(chunk1), timeline_);
+  data_provider_.AppendTraceEventsIncremental(std::move(chunk2), timeline_);
+  {
+    const FlameChartTimelineData& mid = timeline_.timeline_data();
+    ASSERT_EQ(mid.total_events(), 2u);
+    EXPECT_TRUE(absl::c_is_sorted(mid.entry_start_times));
+    EXPECT_DOUBLE_EQ(mid.entry_total_times[0], 80.0);
+    EXPECT_DOUBLE_EQ(mid.entry_total_times[1], 0.0);
+  }
+  data_provider_.AppendTraceEventsIncremental(std::move(chunk3), timeline_);
+  data_provider_.MarkFinishingIncrementalLoad();
+  data_provider_.AppendTraceEventsIncremental(ParsedTraceEvents(), timeline_);
+  data_provider_.FinishIncrementalLoad();
+
+  const FlameChartTimelineData& data = timeline_.timeline_data();
+  ASSERT_EQ(data.total_events(), 1u);
+  EXPECT_EQ(data.GetEntryName(0), "op");
+  EXPECT_DOUBLE_EQ(data.entry_start_times[0], 10.0);
+  EXPECT_DOUBLE_EQ(data.entry_total_times[0], 0.0);
+}
+
+TEST_F(DataProviderTest,
+       AppendTraceEventsIncremental_SameKeyBeginNestsShorterCoStartingChild) {
+  // Chunk 1 opens zero-duration `op` at ts=10.
+  ParsedTraceEvents chunk1;
+  chunk1.flame_events = {
+      CreateProcessEvent(1, "host:0 /device:TPU:0"),
+      CreateSortIndexMetadataEvent(kProcessSortIndex, 1, 0, "1"),
+      CreateThreadEvent(1, 2, "XLA Ops"),
+      CreateSortIndexMetadataEvent(kThreadSortIndex, 1, 2, "2"),
+      MakeSpan(Phase::kDurationBegin, 9001, 1, 2, "op", 10.0, 0.0),
+  };
+  // Chunk 2 closes it (`End(10, 0)`) and starts another `op` at the same
+  // timestamp (`Begin(10, 50)`) enclosing `child [10, 40]`, which arrives
+  // between them.
+  ParsedTraceEvents chunk2;
+  chunk2.flame_events = {
+      MakeSpan(Phase::kDurationEnd, 9002, 1, 2, "op", 10.0, 0.0),
+      MakeSpan(Phase::kComplete, 101, 1, 2, "child", 10.0, 30.0),
+      MakeSpan(Phase::kDurationBegin, 9003, 1, 2, "op", 10.0, 50.0),
+  };
+  // Chunk 3 cancels the second `op`, which must remove only it.
+  ParsedTraceEvents chunk3;
+  chunk3.flame_events = {
+      MakeSpan(Phase::kDurationCancel, 9004, 1, 2, "op", 10.0, 50.0),
+  };
+
+  data_provider_.BeginIncrementalLoad(timeline_);
+  data_provider_.AppendTraceEventsIncremental(std::move(chunk1), timeline_);
+  data_provider_.AppendTraceEventsIncremental(std::move(chunk2), timeline_);
+  {
+    const FlameChartTimelineData& mid = timeline_.timeline_data();
+    ASSERT_EQ(mid.total_events(), 3u);
+    std::optional<size_t> long_op;
+    for (size_t i = 0; i < mid.total_events(); ++i) {
+      if (mid.GetEntryName(i) == "op" && mid.entry_total_times[i] == 50.0) {
+        long_op = i;
+      }
+    }
+    const std::optional<size_t> child = FindEntryIndexByName(mid, "child");
+    ASSERT_TRUE(long_op.has_value());
+    ASSERT_TRUE(child.has_value());
+    EXPECT_LT(mid.entry_levels[*long_op], mid.entry_levels[*child]);
+    EXPECT_DOUBLE_EQ(mid.entry_self_times[*long_op], 20.0);
+  }
+  data_provider_.AppendTraceEventsIncremental(std::move(chunk3), timeline_);
+  data_provider_.MarkFinishingIncrementalLoad();
+  data_provider_.AppendTraceEventsIncremental(ParsedTraceEvents(), timeline_);
+  data_provider_.FinishIncrementalLoad();
+
+  const FlameChartTimelineData& data = timeline_.timeline_data();
+  EXPECT_THAT(GetEntryNames(data), UnorderedElementsAre("op", "child"));
+  const std::optional<size_t> op = FindEntryIndexByName(data, "op");
+  ASSERT_TRUE(op.has_value());
+  EXPECT_DOUBLE_EQ(data.entry_total_times[*op], 0.0);
+}
+
+TEST_F(DataProviderTest,
+       AppendTraceEventsIncremental_SameKeyPiecesRepackWithRetiredOpenSpan) {
+  // Chunk 1 opens `G [0, 100]`, and nested `R [10, 15]` and zero-duration `op`
+  // at ts=10.
+  ParsedTraceEvents chunk1;
+  chunk1.flame_events = {
+      CreateProcessEvent(1, "host:0 /device:TPU:0"),
+      CreateSortIndexMetadataEvent(kProcessSortIndex, 1, 0, "1"),
+      CreateThreadEvent(1, 2, "XLA Ops"),
+      CreateSortIndexMetadataEvent(kThreadSortIndex, 1, 2, "2"),
+      MakeSpan(Phase::kDurationBegin, 9001, 1, 2, "G", 0.0, 100.0),
+      MakeSpan(Phase::kDurationBegin, 8001, 1, 2, "R", 10.0, 5.0),
+      MakeSpan(Phase::kDurationBegin, 7001, 1, 2, "op", 10.0, 0.0),
+  };
+  // Chunk 2 closes `G`, retiring `R` and `op`.
+  ParsedTraceEvents chunk2;
+  chunk2.flame_events = {
+      MakeSpan(Phase::kDurationEnd, 9002, 1, 2, "G", 0.0, 100.0),
+  };
+  // Chunk 3 closes the retired `op` (`End(10, 0)`) and starts another `op` at
+  // the same timestamp (`Begin(10, 50)`) enclosing `child [10, 40]`, which
+  // arrives between them. They are repacked with the retired `R`, which must
+  // stay tracked.
+  ParsedTraceEvents chunk3;
+  chunk3.flame_events = {
+      MakeSpan(Phase::kDurationEnd, 7002, 1, 2, "op", 10.0, 0.0),
+      MakeSpan(Phase::kComplete, 101, 1, 2, "child", 10.0, 30.0),
+      MakeSpan(Phase::kDurationBegin, 7003, 1, 2, "op", 10.0, 50.0),
+  };
+
+  data_provider_.BeginIncrementalLoad(timeline_);
+  data_provider_.AppendTraceEventsIncremental(std::move(chunk1), timeline_);
+  data_provider_.AppendTraceEventsIncremental(std::move(chunk2), timeline_);
+  data_provider_.AppendTraceEventsIncremental(std::move(chunk3), timeline_);
+  {
+    const FlameChartTimelineData& mid = timeline_.timeline_data();
+    EXPECT_TRUE(absl::c_is_sorted(mid.entry_start_times));
+    std::optional<size_t> long_op;
+    for (size_t i = 0; i < mid.total_events(); ++i) {
+      if (mid.GetEntryName(i) == "op" && mid.entry_total_times[i] == 50.0) {
+        long_op = i;
+      }
+    }
+    const std::optional<size_t> child = FindEntryIndexByName(mid, "child");
+    ASSERT_TRUE(long_op.has_value());
+    ASSERT_TRUE(child.has_value());
+    EXPECT_LT(mid.entry_levels[*long_op], mid.entry_levels[*child]);
+  }
+  // The stream ends without closing `R` or the second `op`, which are dropped.
+  data_provider_.MarkFinishingIncrementalLoad();
+  data_provider_.AppendTraceEventsIncremental(ParsedTraceEvents(), timeline_);
+  data_provider_.FinishIncrementalLoad();
+
+  const FlameChartTimelineData& data = timeline_.timeline_data();
+  EXPECT_THAT(GetEntryNames(data), UnorderedElementsAre("G", "op", "child"));
+  const std::optional<size_t> op = FindEntryIndexByName(data, "op");
+  ASSERT_TRUE(op.has_value());
+  EXPECT_DOUBLE_EQ(data.entry_total_times[*op], 0.0);
+}
+
+TEST_F(DataProviderTest,
+       AppendTraceEventsIncremental_GrownZeroDurOpenSpanNestsInLongerSibling) {
+  // Chunk 1 opens zero-duration `Q` at ts=10.
+  ParsedTraceEvents chunk1;
+  chunk1.flame_events = {
+      CreateProcessEvent(1, "host:0 /device:TPU:0"),
+      CreateSortIndexMetadataEvent(kProcessSortIndex, 1, 0, "1"),
+      CreateThreadEvent(1, 2, "XLA Ops"),
+      CreateSortIndexMetadataEvent(kThreadSortIndex, 1, 2, "2"),
+      MakeSpan(Phase::kDurationBegin, 9001, 1, 2, "Q", 10.0, 0.0),
+  };
+  // Chunk 2 grows `Q` to `[10, 30]` and adds `N [10, 60]`, which encloses it.
+  ParsedTraceEvents chunk2;
+  chunk2.flame_events = {
+      MakeSpan(Phase::kDurationBegin, 9002, 1, 2, "Q", 10.0, 20.0),
+      MakeSpan(Phase::kComplete, 101, 1, 2, "N", 10.0, 50.0),
+  };
+
+  data_provider_.BeginIncrementalLoad(timeline_);
+  data_provider_.AppendTraceEventsIncremental(std::move(chunk1), timeline_);
+  data_provider_.AppendTraceEventsIncremental(std::move(chunk2), timeline_);
+
+  const FlameChartTimelineData& data = timeline_.timeline_data();
+  ASSERT_EQ(data.total_events(), 2u);
+  EXPECT_TRUE(absl::c_is_sorted(data.entry_start_times));
+  const std::optional<size_t> q = FindEntryIndexByName(data, "Q");
+  const std::optional<size_t> n = FindEntryIndexByName(data, "N");
+  ASSERT_TRUE(q.has_value());
+  ASSERT_TRUE(n.has_value());
+  EXPECT_DOUBLE_EQ(data.entry_total_times[*q], 20.0);
+  EXPECT_LT(data.entry_levels[*n], data.entry_levels[*q]);
+  EXPECT_DOUBLE_EQ(data.entry_self_times[*n], 30.0);
+}
+
+TEST_F(DataProviderTest,
+       AppendTraceEventsIncremental_CancelBoundaryGrownPreservesParentSelf) {
+  // `O1 [0, 200]` has child `K [10, 110]` (`O1.self == 100`). Boundary
+  // `O2 [200, 200]` grows to `[200, 250]` while `O1` stays at `[0, 200]`, so
+  // `O2`'s growth is not deducted from `O1`. Cancelling `O2` must not treat
+  // adjacent `O1` (end == 200 == O2.start) as `O2`'s enclosing parent.
+  ParsedTraceEvents chunk1;
+  chunk1.flame_events = {
+      CreateProcessEvent(1, "host:0 /device:TPU:0"),
+      CreateSortIndexMetadataEvent(kProcessSortIndex, 1, 0, "1"),
+      CreateThreadEvent(1, 2, "XLA Ops"),
+      CreateSortIndexMetadataEvent(kThreadSortIndex, 1, 2, "2"),
+      MakeSpan(Phase::kDurationBegin, 9001, 1, 2, "O1", 0.0, 200.0),
+      MakeSpan(Phase::kComplete, 101, 1, 2, "K", 10.0, 100.0),
+      MakeSpan(Phase::kDurationBegin, 8001, 1, 2, "O2", 200.0, 0.0),
+  };
+  ParsedTraceEvents chunk2;
+  chunk2.flame_events = {
+      MakeSpan(Phase::kDurationBegin, 8002, 1, 2, "O2", 200.0, 50.0),
+  };
+  ParsedTraceEvents chunk3;
+  chunk3.flame_events = {
+      MakeSpan(Phase::kDurationCancel, 8003, 1, 2, "O2", 200.0, 50.0),
+      MakeSpan(Phase::kDurationEnd, 9002, 1, 2, "O1", 0.0, 200.0),
+  };
+
+  data_provider_.BeginIncrementalLoad(timeline_);
+  data_provider_.AppendTraceEventsIncremental(std::move(chunk1), timeline_);
+  data_provider_.AppendTraceEventsIncremental(std::move(chunk2), timeline_);
+  data_provider_.AppendTraceEventsIncremental(std::move(chunk3), timeline_);
+  data_provider_.MarkFinishingIncrementalLoad();
+  data_provider_.AppendTraceEventsIncremental(ParsedTraceEvents(), timeline_);
+  data_provider_.FinishIncrementalLoad();
+
+  const FlameChartTimelineData& data = timeline_.timeline_data();
+  EXPECT_THAT(GetEntryNames(data), UnorderedElementsAre("O1", "K"));
+  const std::optional<size_t> o1_idx = FindEntryIndexByName(data, "O1");
+  ASSERT_TRUE(o1_idx.has_value());
+  EXPECT_DOUBLE_EQ(data.entry_self_times[*o1_idx], 100.0);
+}
+
+TEST_F(DataProviderTest,
+       AppendTraceEventsIncremental_CancelOnlyTrackDoesNotPolluteKnownTracks) {
+  ParsedTraceEvents chunk;
+  TraceEvent sync_cancel =
+      MakeSpan(Phase::kDurationCancel, 101, 1, 2, "ghost_sync", 10.0, 50.0);
+  TraceEvent async_cancel =
+      MakeSpan(Phase::kDurationCancel, 102, 1, 3, "ghost_async", 20.0, 50.0);
+  async_cancel.is_async = true;
+  chunk.flame_events = {std::move(sync_cancel), std::move(async_cancel)};
+
+  data_provider_.BeginIncrementalLoad(timeline_);
+  data_provider_.AppendTraceEventsIncremental(std::move(chunk), timeline_);
+  data_provider_.MarkFinishingIncrementalLoad();
+  data_provider_.AppendTraceEventsIncremental(ParsedTraceEvents(), timeline_);
+  data_provider_.FinishIncrementalLoad();
+
+  EXPECT_FALSE(data_provider_.HasKnownTracks());
+  EXPECT_EQ(timeline_.timeline_data().total_events(), 0u);
+}
+
+TEST_F(DataProviderTest,
+       AppendTraceEventsIncremental_CancelConsumesLifoKeepsReemittedSpan) {
+  ParsedTraceEvents chunk1;
+  chunk1.flame_events = {
+      CreateProcessEvent(1, "host:0 /device:TPU:0"),
+      CreateSortIndexMetadataEvent(kProcessSortIndex, 1, 0, "1"),
+      CreateThreadEvent(1, 2, "XLA Ops"),
+      CreateSortIndexMetadataEvent(kThreadSortIndex, 1, 2, "2"),
+      MakeSpan(Phase::kDurationBegin, 9001, 1, 2, "outer", 0.0, 100.0),
+      MakeSpan(Phase::kDurationBegin, 8001, 1, 2, "dup", 10.0, 40.0),
+      // Slightly offset within split-piece tolerance so both open spans exist
+      // simultaneously in `cached.open_spans` and both match a cancel at 10.0.
+      MakeSpan(Phase::kDurationBegin, 8002, 1, 2, "dup", 10.0 + 5e-8, 20.0),
+  };
+  // First cancel consumes only the innermost `dup` (LIFO), leaving the outer
+  // `dup` intact. Second batch cancels the remaining `dup` and immediately
+  // re-emits a new `dup` that closes at [10, 90].
+  ParsedTraceEvents chunk2;
+  chunk2.flame_events = {
+      MakeSpan(Phase::kDurationCancel, 8003, 1, 2, "dup", 10.0, 25.0),
+  };
+  ParsedTraceEvents chunk3;
+  chunk3.flame_events = {
+      MakeSpan(Phase::kDurationCancel, 8004, 1, 2, "dup", 10.0, 45.0),
+      MakeSpan(Phase::kDurationBegin, 8005, 1, 2, "dup", 10.0, 30.0),
+      MakeSpan(Phase::kDurationEnd, 8006, 1, 2, "dup", 10.0, 80.0),
+      MakeSpan(Phase::kDurationEnd, 9002, 1, 2, "outer", 0.0, 200.0),
+  };
+
+  data_provider_.BeginIncrementalLoad(timeline_);
+  data_provider_.AppendTraceEventsIncremental(std::move(chunk1), timeline_);
+  data_provider_.AppendTraceEventsIncremental(std::move(chunk2), timeline_);
+  // Outer `outer` + the outer `dup` (dur 40.0) remain after LIFO cancel.
+  EXPECT_THAT(GetEntryNames(timeline_.timeline_data()),
+              UnorderedElementsAre("outer", "dup"));
+  const std::optional<size_t> mid_dup_idx =
+      FindEntryIndexByName(timeline_.timeline_data(), "dup");
+  ASSERT_TRUE(mid_dup_idx.has_value());
+  EXPECT_DOUBLE_EQ(timeline_.timeline_data().entry_total_times[*mid_dup_idx],
+                   40.0);
+
+  data_provider_.AppendTraceEventsIncremental(std::move(chunk3), timeline_);
+  data_provider_.MarkFinishingIncrementalLoad();
+  data_provider_.AppendTraceEventsIncremental(ParsedTraceEvents(), timeline_);
+  data_provider_.FinishIncrementalLoad();
+
+  const FlameChartTimelineData& data = timeline_.timeline_data();
+  EXPECT_THAT(GetEntryNames(data), UnorderedElementsAre("outer", "dup"));
+  const std::optional<size_t> dup_idx = FindEntryIndexByName(data, "dup");
+  ASSERT_TRUE(dup_idx.has_value());
+  EXPECT_DOUBLE_EQ(data.entry_total_times[*dup_idx], 80.0);
+}
+
+TEST_F(DataProviderTest,
+       AppendTraceEventsIncremental_FinishingDropsUnclosedBeforeCompaction) {
+  // Total closed spans = 590,000 (under global cap 600,000) with tid 1 having
+  // 200,000 closed spans (under per-track cap 262,144). Adding 65,000 unclosed
+  // spans on tid 1 in the finishing batch pushes BOTH tid 1 (265,000) and
+  // global total (655,000) over budget, but `DropOpenSpans()` must run before
+  // per-track and global compaction so zero closed spans are evicted.
+  constexpr int kClosedTid1 = 200000;
+  constexpr int kClosedTid2 = 200000;
+  constexpr int kClosedTid3 = 190000;
+  constexpr int kUnclosedTid1 = 65000;
+  constexpr size_t kTotalClosed = kClosedTid1 + kClosedTid2 + kClosedTid3;
+
+  timeline_.set_incremental_fetch_enabled(true);
+  data_provider_.BeginIncrementalLoad(timeline_);
+
+  ParsedTraceEvents chunk1;
+  chunk1.flame_events.reserve(kTotalClosed + 10);
+  chunk1.flame_events.push_back(CreateProcessEvent(1, "host:0 /device:TPU:0"));
+  chunk1.flame_events.push_back(CreateThreadEvent(1, 1, "track_1"));
+  chunk1.flame_events.push_back(CreateThreadEvent(1, 2, "track_2"));
+  chunk1.flame_events.push_back(CreateThreadEvent(1, 3, "track_3"));
+  for (int i = 0; i < kClosedTid1; ++i) {
+    chunk1.flame_events.push_back(MakeSpan(Phase::kComplete,
+                                           static_cast<EventId>(10 + i), 1, 1,
+                                           "closed", i * 2.0, 1.0));
+  }
+  for (int i = 0; i < kClosedTid2; ++i) {
+    chunk1.flame_events.push_back(MakeSpan(Phase::kComplete,
+                                           static_cast<EventId>(1000000 + i), 1,
+                                           2, "closed", i * 2.0, 1.0));
+  }
+  for (int i = 0; i < kClosedTid3; ++i) {
+    chunk1.flame_events.push_back(MakeSpan(Phase::kComplete,
+                                           static_cast<EventId>(2000000 + i), 1,
+                                           3, "closed", i * 2.0, 1.0));
+  }
+  data_provider_.AppendTraceEventsIncremental(std::move(chunk1), timeline_);
+  ASSERT_FALSE(data_provider_.was_compacted());
+
+  ParsedTraceEvents finishing_chunk;
+  finishing_chunk.flame_events.reserve(kUnclosedTid1);
+  for (int i = 0; i < kUnclosedTid1; ++i) {
+    finishing_chunk.flame_events.push_back(
+        MakeSpan(Phase::kDurationBegin, static_cast<EventId>(3000000 + i), 1, 1,
+                 "abandoned", (kClosedTid1 + i) * 2.0, 1.0));
+  }
+  data_provider_.MarkFinishingIncrementalLoad();
+  data_provider_.AppendTraceEventsIncremental(std::move(finishing_chunk),
+                                              timeline_);
+  data_provider_.FinishIncrementalLoad();
+
+  EXPECT_FALSE(data_provider_.was_compacted());
+  EXPECT_EQ(timeline_.timeline_data().total_events(), kTotalClosed);
+}
+
+TEST_F(DataProviderTest,
+       AppendTraceEventsIncremental_CompactedRepackTracksZeroDurOpenChildDur) {
+  constexpr int kFillerCount = 263000;
+  timeline_.set_incremental_fetch_enabled(true);
+  data_provider_.BeginIncrementalLoad(timeline_);
+
+  ParsedTraceEvents chunk1;
+  chunk1.flame_events.reserve(kFillerCount + 10);
+  chunk1.flame_events.push_back(CreateProcessEvent(1, "host:0 /device:TPU:0"));
+  chunk1.flame_events.push_back(CreateThreadEvent(1, 1, "XLA Ops"));
+  for (int i = 0; i < kFillerCount; ++i) {
+    chunk1.flame_events.push_back(MakeSpan(Phase::kComplete,
+                                           static_cast<EventId>(10 + i), 1, 1,
+                                           "filler", i * 2.0, 1.0));
+  }
+  chunk1.flame_events.push_back(
+      MakeSpan(Phase::kDurationBegin, 900001, 1, 1, "O", 600000.0, 0.0));
+  chunk1.flame_events.push_back(
+      MakeSpan(Phase::kComplete, 900002, 1, 1, "tail", 600100.0, 10.0));
+  data_provider_.AppendTraceEventsIncremental(std::move(chunk1), timeline_);
+  ASSERT_TRUE(data_provider_.was_compacted());
+
+  // Out-of-order child `C [600020, 600050]` triggers suffix repack on the
+  // compacted track with restored zero-duration open span `O`.
+  ParsedTraceEvents chunk2;
+  chunk2.flame_events = {
+      MakeSpan(Phase::kComplete, 900003, 1, 1, "C", 600020.0, 30.0),
+  };
+  data_provider_.AppendTraceEventsIncremental(std::move(chunk2), timeline_);
+
+  // Closing `O [600000, 600200]` must deduct both `C` (30) and `tail` (10).
+  ParsedTraceEvents chunk3;
+  chunk3.flame_events = {
+      MakeSpan(Phase::kDurationEnd, 900004, 1, 1, "O", 600000.0, 200.0),
+  };
+  data_provider_.MarkFinishingIncrementalLoad();
+  data_provider_.AppendTraceEventsIncremental(std::move(chunk3), timeline_);
+  data_provider_.FinishIncrementalLoad();
+
+  const FlameChartTimelineData& data = timeline_.timeline_data();
+  const std::optional<size_t> o_idx = FindEntryIndexByName(data, "O");
+  ASSERT_TRUE(o_idx.has_value());
+  EXPECT_DOUBLE_EQ(data.entry_total_times[*o_idx], 200.0);
+  EXPECT_DOUBLE_EQ(data.entry_self_times[*o_idx], 160.0);
+}
+
+TEST_F(DataProviderTest,
+       AppendTraceEventsIncremental_FinishingFlushClearsRemovedOpenSpans) {
+  ParsedTraceEvents chunk1;
+  chunk1.flame_events = {
+      CreateProcessEvent(1, "host:0 /device:TPU:0"),
+      CreateSortIndexMetadataEvent(kProcessSortIndex, 1, 0, "1"),
+      CreateThreadEvent(1, 2, "XLA Ops"),
+      CreateSortIndexMetadataEvent(kThreadSortIndex, 1, 2, "2"),
+      MakeSpan(Phase::kComplete, 101, 1, 2, "fusion.1", 20.0, 30.0),
+      MakeSpan(Phase::kDurationBegin, 9001, 1, 2, "while.747", 60.0, 40.0),
+  };
+
+  data_provider_.BeginIncrementalLoad(timeline_);
+  data_provider_.AppendTraceEventsIncremental(std::move(chunk1), timeline_);
+  data_provider_.MarkFinishingIncrementalLoad();
+  ASSERT_TRUE(data_provider_.HasPendingRefetchUpdate());
+  // while.747 never closes, so the finishing flush drops it.
+  EXPECT_TRUE(data_provider_.AppendTraceEventsIncremental(ParsedTraceEvents(),
+                                                          timeline_));
+  EXPECT_THAT(GetEntryNames(timeline_.timeline_data()),
+              ElementsAre("fusion.1"));
+  EXPECT_FALSE(data_provider_.HasPendingRefetchUpdate());
+  data_provider_.FinishIncrementalLoad();
+}
+
+TEST_F(DataProviderTest,
+       AppendTraceEventsIncremental_EmptyTraceClearsRemovedOpenSpans) {
+  data_provider_.BeginIncrementalLoad(timeline_);
+  data_provider_.ResetObservedLayoutForRemovedSpans(timeline_);
+  data_provider_.MarkFinishingIncrementalLoad();
+  ASSERT_TRUE(data_provider_.HasPendingRefetchUpdate());
+  EXPECT_FALSE(data_provider_.AppendTraceEventsIncremental(ParsedTraceEvents(),
+                                                           timeline_));
+  EXPECT_FALSE(data_provider_.HasPendingRefetchUpdate());
+  data_provider_.FinishIncrementalLoad();
+}
+
 TEST_F(
     DataProviderTest,
     AppendTraceEventsIncremental_ZeroDurationBoundaryBeginPacksBelowAncestors) {
@@ -10400,7 +11632,6 @@ TEST_F(DataProviderTest,
   ParsedTraceEvents mid_chunk;
   add_to(mid_chunk, "c_inner_l0", 54900.0, 20.0);
   add_to(mid_chunk, "c_inner_child", 54902.0, 6.0);
-  add_to(mid_chunk, "c_guard_zero_after_open", 55100.5, 0.0);
   data_provider_.AppendTraceEventsIncremental(
       std::move(mid_chunk), timeline_,
       DataProvider::TimelineFlushMode::kDeferFlush);
@@ -10412,6 +11643,7 @@ TEST_F(DataProviderTest,
       Phase::kDurationEnd, next_id++, 1, 2, "c_long_open", 50100.0, 5000.0));
   add_to(final_chunk, "c_open_best_child", 55080.0, 15.0);
   add_to(final_chunk, "c_open_end_child", 55095.5, 4.5);
+  add_to(final_chunk, "c_guard_zero_after_open", 55100.5, 0.0);
   add_to(final_chunk, "c_staggered_l0", 55101.0, 4.0);
   add_to(final_chunk, "c_staggered_l1", 55102.0, 6.0);
 

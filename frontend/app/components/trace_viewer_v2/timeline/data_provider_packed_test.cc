@@ -4711,46 +4711,78 @@ TEST_F(DataProviderPackedTest,
     EXPECT_TRUE(checked_async);
   }
 
-  // 2. Wire path: WireSeriesCursor-backed XLA Modules and XLA Ops interval
-  // extraction strips duration phase bits.
-  {
-    xprof::TraceDataResponse resp;
-    AddInternedStrings(resp, {"", "mod_w", "hlo_op_w", "src_in", "src_out"});
-    AddProtoProcess(resp, 1, "TPU:0",
-                    {{1, kXlaModules}, {2, kXlaOps}, {3, "Source code"}});
-    AddProtoCompleteSeries(
-        resp, 1, 1, 1, {10'000'000LL},
-        {duration_phase::kDurationPhaseBeginBit | 5'000'000ULL});
-    AddProtoCompleteSeries(
-        resp, 1, 2, 2, {10'000'000LL},
-        {duration_phase::kDurationPhaseEndBit | 5'000'000ULL});
-    xprof::TraceEventSeries* src =
-        AddProtoCompleteSeries(resp, 1, 3, 3, {12'000'000LL, 18'000'000LL},
-                               {2'000'000ULL, 2'000'000ULL});
-    src->add_name_refs(3);
-    src->add_name_refs(4);
+  // 2. Proto and wire (WireSeriesCursor-backed) paths: XLA Modules and XLA Ops
+  // interval extraction strips duration phase bits, and only a split span that
+  // closes attributes its module: open and cancelled pieces do not.
+  struct ModuleCase {
+    absl::string_view label;
+    std::vector<int64_t> deltas;
+    std::vector<uint64_t> durations;
+    bool attributed;
+  };
+  const std::vector<ModuleCase> module_cases = {
+      {"unclosed",
+       {10'000'000LL},
+       {duration_phase::kDurationPhaseBeginBit | 5'000'000ULL},
+       false},
+      {"closed",
+       {10'000'000LL, 0},
+       {duration_phase::kDurationPhaseBeginBit | 5'000'000ULL,
+        duration_phase::kDurationPhaseEndBit | 5'000'000ULL},
+       true},
+      {"cancelled",
+       {10'000'000LL, 0},
+       {duration_phase::kDurationPhaseBeginBit | 5'000'000ULL,
+        duration_phase::kDurationPhaseCancel | 5'000'000ULL},
+       false},
+  };
+  for (const ModuleCase& module_case : module_cases) {
+    for (const bool wire : {false, true}) {
+      SCOPED_TRACE(absl::StrCat(module_case.label, wire ? " wire" : " proto"));
+      xprof::TraceDataResponse resp;
+      AddInternedStrings(resp, {"", "mod_w", "hlo_op_w", "src_in", "src_out"});
+      AddProtoProcess(resp, 1, "TPU:0",
+                      {{1, kXlaModules}, {2, kXlaOps}, {3, "Source code"}});
+      AddProtoCompleteSeries(resp, 1, 1, 1, module_case.deltas,
+                             module_case.durations);
+      AddProtoCompleteSeries(
+          resp, 1, 2, 2, {10'000'000LL},
+          {duration_phase::kDurationPhaseEndBit | 5'000'000ULL});
+      xprof::TraceEventSeries* src =
+          AddProtoCompleteSeries(resp, 1, 3, 3, {12'000'000LL, 18'000'000LL},
+                                 {2'000'000ULL, 2'000'000ULL});
+      src->add_name_refs(3);
+      src->add_name_refs(4);
 
-    Timeline tl(palette_);
-    DataProvider dp;
-    ASSERT_TRUE(dp.ProcessSerializedTraceEvents(resp.SerializeAsString(), tl));
-    const FlameChartTimelineData& data = tl.timeline_data();
-
-    bool checked_in = false;
-    bool checked_out = false;
-    for (size_t i = 0; i < data.total_events(); ++i) {
-      const absl::string_view name = data.GetEntryName(i);
-      if (name == "src_in") {
-        EXPECT_EQ(data.GetEntryHloModule(i), "mod_w");
-        EXPECT_EQ(data.GetEntryHloOp(i), "hlo_op_w");
-        checked_in = true;
-      } else if (name == "src_out") {
-        EXPECT_EQ(data.GetEntryHloModule(i), kHloModuleDefault);
-        EXPECT_EQ(data.GetEntryHloOp(i), "");
-        checked_out = true;
+      Timeline tl(palette_);
+      DataProvider dp;
+      if (wire) {
+        ASSERT_TRUE(
+            dp.ProcessSerializedTraceEvents(resp.SerializeAsString(), tl));
+      } else {
+        dp.ProcessTraceEvents(resp, tl);
       }
+      const FlameChartTimelineData& data = tl.timeline_data();
+
+      bool checked_in = false;
+      bool checked_out = false;
+      for (size_t i = 0; i < data.total_events(); ++i) {
+        const absl::string_view name = data.GetEntryName(i);
+        if (name == "src_in") {
+          EXPECT_EQ(data.GetEntryHloModule(i),
+                    module_case.attributed ? "mod_w" : kHloModuleDefault);
+          // The op comes from the closed XLA Ops span either way.
+          EXPECT_EQ(data.GetEntryHloOp(i), "hlo_op_w");
+          checked_in = true;
+        } else if (name == "src_out") {
+          EXPECT_EQ(data.GetEntryHloModule(i), kHloModuleDefault);
+          EXPECT_EQ(data.GetEntryHloOp(i), "");
+          checked_out = true;
+        }
+      }
+      EXPECT_TRUE(checked_in);
+      EXPECT_TRUE(checked_out);
     }
-    EXPECT_TRUE(checked_in);
-    EXPECT_TRUE(checked_out);
   }
 
   // 3. Saturating addition in IndexProtoCompleteSeries prevents uint64_t wrap
@@ -5567,6 +5599,60 @@ TEST_F(DataProviderPackedTest,
     EXPECT_DOUBLE_EQ(data.EntryStartUs(0), 2.0);
     EXPECT_DOUBLE_EQ(data.EntryTotalUs(0), 6.0);
     EXPECT_EQ(tl.data_time_range(), TimeRange(2.0, 8.0));
+  }
+}
+
+TEST_F(DataProviderPackedTest,
+       UnclosedAsyncEndAndMinOriginIgnoreCancelledCompleteSpans) {
+  xprof::TraceDataResponse resp;
+  AddInternedStrings(resp, {"", "UnclosedAsync", "cancelled_op", "real_op"});
+  AddProtoProcess(resp, 1, "P1", {{10, "T10"}});
+
+  // Unclosed async span starting at 10 us.
+  AddProtoAsyncSeries(resp, 1, 10, 1, {10'000'000LL});
+
+  // Complete series with:
+  //  - cancelled span starting earlier (1 us) and extending much later (90 us)
+  //  - surviving real complete span [10, 20] us.
+  xprof::TraceEventSeries* complete = resp.add_complete_events();
+  complete->mutable_metadata()->set_process_id(1);
+  complete->mutable_metadata()->set_thread_id(10);
+  complete->add_deltas(1'000'000LL);
+  complete->add_durations(50'000'000ULL |
+                          duration_phase::kDurationPhaseBeginBit);
+  complete->add_name_refs(2);
+  complete->add_deltas(0LL);
+  complete->add_durations(89'000'000ULL | duration_phase::kDurationPhaseCancel);
+  complete->add_name_refs(2);
+  complete->add_deltas(9'000'000LL);  // ts = 10 us
+  complete->add_durations(10'000'000ULL);
+  complete->add_name_refs(3);
+
+  std::string serialized;
+  ASSERT_TRUE(resp.SerializeToString(&serialized));
+
+  for (bool use_wire : {false, true}) {
+    SCOPED_TRACE(use_wire ? "wire" : "proto");
+    Timeline tl(palette_);
+    DataProvider dp;
+    if (use_wire) {
+      ASSERT_TRUE(
+          dp.ProcessSerializedTraceEvents(absl::string_view(serialized), tl));
+    } else {
+      dp.ProcessTraceEvents(resp, tl);
+    }
+    const FlameChartTimelineData& data = tl.timeline_data();
+    // Both time_origin_ps and unclosed async end ignore the cancelled span.
+    EXPECT_EQ(data.time_origin_ps, 10'000'000ULL);
+    bool found_async = false;
+    for (size_t i = 0; i < data.total_events(); ++i) {
+      if (data.GetEntryName(i) == "UnclosedAsync") {
+        found_async = true;
+        EXPECT_EQ(data.EntryStartPs(i), 10'000'000ULL);
+        EXPECT_EQ(data.EntryTotalPs(i), 10'000'000ULL);
+      }
+    }
+    EXPECT_TRUE(found_async);
   }
 }
 

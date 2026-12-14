@@ -1657,6 +1657,174 @@ TEST(PackedXchnIngestorTest, AsyncEndpointsStripUpperBitsOnWireAndFallback) {
   }
 }
 
+TEST(PackedXchnIngestorTest, CancelInNonInitialLoadKeepsObservedLevels) {
+  // An initial load observes two levels: `parent` encloses `child`.
+  xprof::TraceDataResponse deep;
+  deep.add_interned_strings("");
+  deep.add_interned_strings("parent");
+  deep.add_interned_strings("child");
+  xprof::Process* proc = deep.mutable_metadata()->add_processes();
+  proc->set_id(1);
+  proc->set_name("TPU:0");
+  xprof::Thread* thread = proc->add_threads();
+  thread->set_id(10);
+  thread->set_name("XLA Ops");
+  xprof::TraceEventSeries* deep_series = deep.add_complete_events();
+  deep_series->mutable_metadata()->set_process_id(1);
+  deep_series->mutable_metadata()->set_thread_id(10);
+  deep_series->add_deltas(1'000'000'000ULL);
+  deep_series->add_durations(500'000'000ULL);
+  deep_series->add_name_refs(1);
+  deep_series->add_deltas(100'000'000ULL);
+  deep_series->add_durations(100'000'000ULL);
+  deep_series->add_name_refs(2);
+  std::string deep_payload(tensorflow::profiler::kXChunkMagic);
+  ASSERT_TRUE(AppendCompressedXChunkFrame(deep, deep_payload).ok());
+
+  // A later, non-initial load streams `cancelled` with `child` in it, then
+  // cancels it in the next frame. It publishes no progressive snapshot.
+  xprof::TraceDataResponse refetch0 = deep;
+  refetch0.clear_complete_events();
+  refetch0.set_interned_strings(1, "cancelled");
+  xprof::TraceDataResponse refetch1 = refetch0;
+  xprof::TraceEventSeries* s0 = refetch0.add_complete_events();
+  s0->mutable_metadata()->set_process_id(1);
+  s0->mutable_metadata()->set_thread_id(10);
+  s0->add_deltas(1'000'000'000ULL);
+  s0->add_durations(500'000'000ULL | kBeginBit);
+  s0->add_name_refs(1);
+  s0->add_deltas(100'000'000ULL);
+  s0->add_durations(100'000'000ULL);
+  s0->add_name_refs(2);
+  xprof::TraceEventSeries* s1 = refetch1.add_complete_events();
+  s1->mutable_metadata()->set_process_id(1);
+  s1->mutable_metadata()->set_thread_id(10);
+  s1->add_deltas(1'000'000'000ULL);
+  s1->add_durations(600'000'000ULL | kBeginBit | kEndBit);
+  s1->add_name_refs(1);
+  std::string refetch_payload(tensorflow::profiler::kXChunkMagic);
+  ASSERT_TRUE(AppendCompressedXChunkFrame(refetch0, refetch_payload).ok());
+  ASSERT_TRUE(AppendCompressedXChunkFrame(refetch1, refetch_payload).ok());
+
+  ColorPalette palette = ColorPalette::Default();
+  Timeline timeline(palette);
+  DataProvider dp;
+  RunPackedXchnDirect(deep_payload, dp, timeline);
+  ASSERT_EQ(timeline.observed_track_levels().GetForThreadTrack(
+                "TPU:0", "XLA Ops", /*pid=*/1, /*tid=*/10),
+            2);
+
+  PackedXchnIngestor ingestor;
+  ingestor.Begin(/*is_initial_load=*/false,
+                 /*recording_frame_summaries=*/false,
+                 /*visible_range_from_url=*/std::nullopt,
+                 /*initial_full_timespan=*/std::nullopt,
+                 /*initial_mpmd_pipeline_view=*/false);
+  size_t next_idx = 0;
+  ingestor.AppendPayload(refetch_payload, next_idx);
+  const auto clock_fn = []() { return absl::UnixEpoch(); };
+  const auto on_details = [](const xprof::TraceDataResponse&) {};
+  ingestor.Finish(clock_fn, on_details, dp, timeline);
+  ASSERT_EQ(ingestor.frames_flushed(), 0u);
+
+  const FlameChartTimelineData& data = timeline.timeline_data();
+  ASSERT_EQ(data.total_events(), 1u);
+  EXPECT_EQ(data.GetEntryName(0), "child");
+  // The track keeps the levels observed before, as it drew no removed span.
+  EXPECT_EQ(timeline.observed_track_levels().GetForThreadTrack(
+                "TPU:0", "XLA Ops", /*pid=*/1, /*tid=*/10),
+            2);
+
+  // Also test `is_initial_load_ == true` with `frames_flushed_ == 0`
+  // (no progressive snapshot flushed before Finish): observed levels must
+  // likewise remain 2, verifying `frames_flushed_ > 0` independently.
+  PackedXchnIngestor initial_no_flush;
+  initial_no_flush.Begin(/*is_initial_load=*/true,
+                         /*recording_frame_summaries=*/false,
+                         /*visible_range_from_url=*/std::nullopt,
+                         /*initial_full_timespan=*/std::nullopt,
+                         /*initial_mpmd_pipeline_view=*/false);
+  size_t next_idx2 = 0;
+  initial_no_flush.AppendPayload(refetch_payload, next_idx2);
+  initial_no_flush.Finish(clock_fn, on_details, dp, timeline);
+  ASSERT_EQ(initial_no_flush.frames_flushed(), 0u);
+  EXPECT_EQ(timeline.observed_track_levels().GetForThreadTrack(
+                "TPU:0", "XLA Ops", /*pid=*/1, /*tid=*/10),
+            2);
+
+  // And test `is_initial_load_ == false` with Step() called between frames:
+  // non-initial loads never flush progressive snapshots (`frames_flushed_ ==
+  // 0`) and keep observed levels at 2.
+  PackedXchnIngestor refetch_stepped;
+  refetch_stepped.Begin(/*is_initial_load=*/false,
+                        /*recording_frame_summaries=*/false,
+                        /*visible_range_from_url=*/std::nullopt,
+                        /*initial_full_timespan=*/std::nullopt,
+                        /*initial_mpmd_pipeline_view=*/false);
+  size_t next_idx3 = 0;
+  refetch_stepped.AppendPayload(refetch_payload, next_idx3);
+  while (refetch_stepped.Step(100, absl::Milliseconds(100), false, clock_fn,
+                              on_details, dp, timeline)) {
+  }
+  refetch_stepped.Finish(clock_fn, on_details, dp, timeline);
+  ASSERT_EQ(refetch_stepped.frames_flushed(), 0u);
+  EXPECT_EQ(timeline.observed_track_levels().GetForThreadTrack(
+                "TPU:0", "XLA Ops", /*pid=*/1, /*tid=*/10),
+            2);
+}
+
+TEST(PackedXchnIngestorTest,
+     CancelledEarlySpanDoesNotPoisonTimeOriginOverflow) {
+  constexpr uint64_t kSurvivingStartPs = (uint64_t{1} << 48) + 1'000'000ULL;
+  // Frame 0: open span at ts = 0 that will be cancelled.
+  xprof::TraceDataResponse f0;
+  f0.add_interned_strings("");
+  f0.add_interned_strings("early_cancelled");
+  f0.add_interned_strings("late_surviving");
+  xprof::Process* proc = f0.mutable_metadata()->add_processes();
+  proc->set_id(1);
+  proc->set_name("TPU:0");
+  xprof::Thread* thread = proc->add_threads();
+  thread->set_id(10);
+  thread->set_name("XLA Ops");
+  xprof::TraceEventSeries* s0 = f0.add_complete_events();
+  s0->mutable_metadata()->set_process_id(1);
+  s0->mutable_metadata()->set_thread_id(10);
+  s0->add_deltas(0ULL);
+  s0->add_durations(1000ULL | kBeginBit);
+  s0->add_name_refs(1);
+
+  // Frame 1: cancels early span at ts = 0 and emits surviving event past 2^48.
+  xprof::TraceDataResponse f1;
+  f1.add_interned_strings("");
+  f1.add_interned_strings("early_cancelled");
+  f1.add_interned_strings("late_surviving");
+  xprof::TraceEventSeries* s1 = f1.add_complete_events();
+  s1->mutable_metadata()->set_process_id(1);
+  s1->mutable_metadata()->set_thread_id(10);
+  s1->add_deltas(0ULL);
+  s1->add_durations(2000ULL | kBeginBit | kEndBit);
+  s1->add_name_refs(1);
+  s1->add_deltas(kSurvivingStartPs);
+  s1->add_durations(500'000ULL);
+  s1->add_name_refs(2);
+
+  std::string payload(tensorflow::profiler::kXChunkMagic);
+  ASSERT_TRUE(AppendCompressedXChunkFrame(f0, payload).ok());
+  ASSERT_TRUE(AppendCompressedXChunkFrame(f1, payload).ok());
+
+  ColorPalette palette = ColorPalette::Default();
+  Timeline timeline(palette);
+  DataProvider dp;
+  RunPackedXchnDirect(payload, dp, timeline);
+
+  const FlameChartTimelineData& data = timeline.timeline_data();
+  ASSERT_EQ(data.total_events(), 1u);
+  EXPECT_EQ(data.GetEntryName(0), "late_surviving");
+  EXPECT_EQ(data.time_origin_ps, kSurvivingStartPs);
+  EXPECT_TRUE(data.packed_start_ps_.overflow().empty());
+}
+
 TEST(PackedXchnIngestorTest, RemovingEverySpanShownResetsTimeRanges) {
   // Frame 0 holds only the begin piece of `cancelled`, which Frame 1 cancels.
   xprof::TraceDataResponse f0;

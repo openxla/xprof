@@ -22,6 +22,32 @@
 
 namespace traceviewer {
 
+// Decoded split-span phase and duration (in picoseconds, phase bits stripped)
+// of a raw `TraceEventSeries::durations` value.
+struct DecodedDurationPhase {
+  StreamedEventPhase phase = StreamedEventPhase::kComplete;
+  uint64_t dur_ps = 0;
+};
+
+// Decodes the split-span phase and duration of a raw
+// `TraceEventSeries::durations` value, keeping complete events on a
+// single-mask fast path. The duration is stripped of all flag bits (including
+// bit 63) for every phase.
+inline DecodedDurationPhase DecodeDurationPhase(uint64_t raw_dur_ps) {
+  const uint64_t dur_ps = duration_phase::StripPhaseBits(raw_dur_ps);
+  if (ABSL_PREDICT_TRUE((raw_dur_ps & duration_phase::kDurationPhaseMask) ==
+                        0)) {
+    return {.phase = StreamedEventPhase::kComplete, .dur_ps = dur_ps};
+  }
+  if (duration_phase::IsCancel(raw_dur_ps)) {
+    return {.phase = StreamedEventPhase::kDurationCancel, .dur_ps = dur_ps};
+  }
+  if (duration_phase::IsBegin(raw_dur_ps)) {
+    return {.phase = StreamedEventPhase::kDurationBegin, .dur_ps = dur_ps};
+  }
+  return {.phase = StreamedEventPhase::kDurationEnd, .dur_ps = dur_ps};
+}
+
 // Maps raw per-frame interned string references into a cumulative string pool.
 // When `frame_remap` is empty, indices are mapped as identity.
 struct StringRemapContext {

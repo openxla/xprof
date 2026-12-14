@@ -415,6 +415,28 @@ std::optional<uint64_t> SparseSelfTimes::FindPs(size_t entry_index) const {
   return std::nullopt;
 }
 
+std::optional<uint64_t> SparseSelfTimes::FindPsSequential(
+    size_t entry_index, size_t& cursor) const {
+  if (size_ == 0 || entry_index >= std::numeric_limits<uint32_t>::max()) {
+    return std::nullopt;
+  }
+  if (dense_mode_) {
+    return FindPs(entry_index);
+  }
+  const uint32_t target = static_cast<uint32_t>(entry_index);
+  while (cursor < size_ && sparse_entries_[cursor].entry_index < target) {
+    ++cursor;
+  }
+  if (cursor < size_ && sparse_entries_[cursor].entry_index == target) {
+    const uint32_t val = sparse_entries_[cursor++].inline_self_ps;
+    if (ABSL_PREDICT_FALSE(val == kEscapeSentinel)) {
+      return LookupOverflow(target);
+    }
+    return static_cast<uint64_t>(val);
+  }
+  return std::nullopt;
+}
+
 std::optional<Microseconds> SparseSelfTimes::Find(size_t entry_index) const {
   const std::optional<uint64_t> ps = FindPs(entry_index);
   if (!ps.has_value()) {

@@ -629,6 +629,31 @@ TEST(WireTraceReaderTest, WireSeriesCursorDenseSparseEdgeCasesAndCorruption) {
   }
 }
 
+TEST(WireTraceReaderTest, DurationPhaseHelpersAreExact) {
+  constexpr uint64_t kBegin = 500ULL | duration_phase::kDurationPhaseBeginBit;
+  constexpr uint64_t kEnd = 500ULL | duration_phase::kDurationPhaseEndBit;
+  constexpr uint64_t kCancel = 500ULL | duration_phase::kDurationPhaseCancel;
+  constexpr uint64_t kComplete = 500ULL;
+
+  EXPECT_TRUE(duration_phase::IsBegin(kBegin));
+  EXPECT_FALSE(duration_phase::IsEnd(kBegin));
+  EXPECT_FALSE(duration_phase::IsCancel(kBegin));
+
+  EXPECT_FALSE(duration_phase::IsBegin(kEnd));
+  EXPECT_TRUE(duration_phase::IsEnd(kEnd));
+  EXPECT_FALSE(duration_phase::IsCancel(kEnd));
+
+  // A cancellation has both phase bits, but is neither a begin nor an end.
+  EXPECT_FALSE(duration_phase::IsBegin(kCancel));
+  EXPECT_FALSE(duration_phase::IsEnd(kCancel));
+  EXPECT_TRUE(duration_phase::IsCancel(kCancel));
+  EXPECT_EQ(duration_phase::StripPhaseBits(kCancel), 500ULL);
+
+  EXPECT_FALSE(duration_phase::IsBegin(kComplete));
+  EXPECT_FALSE(duration_phase::IsEnd(kComplete));
+  EXPECT_FALSE(duration_phase::IsCancel(kComplete));
+}
+
 TEST(WireTraceReaderTest, TryParseWireSeriesViewPhaseBitsFallbackAndErrors) {
   constexpr uint64_t kExactLimit = uint64_t{1} << 53;
 

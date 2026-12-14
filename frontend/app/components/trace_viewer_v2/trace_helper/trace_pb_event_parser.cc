@@ -464,13 +464,13 @@ void AppendCompleteSeriesSliceToBlockCache(
       const uint64_t raw_dur_ps =
           i < series.durations_size() ? series.durations(i) : 0ULL;
       const uint64_t dur_ps = duration_phase::StripPhaseBits(raw_dur_ps);
-      const bool is_begin =
-          (raw_dur_ps & duration_phase::kDurationPhaseBeginBit) != 0;
-      const bool is_end =
-          (raw_dur_ps & duration_phase::kDurationPhaseEndBit) != 0;
+      // A cancellation is packed with both phase flags, as on the wire.
+      const bool is_cancel = duration_phase::IsCancel(raw_dur_ps);
+      const bool begin_flag = is_cancel || duration_phase::IsBegin(raw_dur_ps);
+      const bool end_flag = is_cancel || duration_phase::IsEnd(raw_dur_ps);
       block.min_start_ps = std::min(block.min_start_ps, running_ts_ps);
       block.max_end_ps = std::max(block.max_end_ps, running_ts_ps + dur_ps);
-      if (is_begin || is_end) {
+      if (begin_flag || end_flag) {
         block.has_split_events = true;
       }
 
@@ -493,8 +493,8 @@ void AppendCompleteSeriesSliceToBlockCache(
           ns_scaled ? (delta_ts_ps / 1000ULL) : delta_ts_ps;
       const uint64_t packed_dur = ns_scaled ? (dur_ps / 1000ULL) : dur_ps;
       const uint64_t dur_and_flags =
-          (packed_dur << 4) | (is_begin ? kPackedFlagBegin : 0ULL) |
-          (is_end ? kPackedFlagEnd : 0ULL) |
+          (packed_dur << 4) | (begin_flag ? kPackedFlagBegin : 0ULL) |
+          (end_flag ? kPackedFlagEnd : 0ULL) |
           (has_extra_meta ? kPackedFlagExtraMeta : 0ULL) |
           (ns_scaled ? kPackedFlagNsScaled : 0ULL);
       const uint32_t name_ref =
@@ -616,23 +616,25 @@ void AppendFlameEvent(ParsedTraceEvents& batch, ProcessId pid, ThreadId tid,
 bool OverlapsSubsequentEvent(const IncrementalParserSession& session,
                              size_t block_idx, uint32_t event_idx,
                              const uint8_t* next_p, const uint8_t* end,
-                             uint64_t dur_ps, uint64_t end_ps) {
+                             uint64_t start_ps, uint64_t dur_ps,
+                             uint64_t end_ps) {
   const CachedCompleteBlock& block = session.cached_complete_blocks[block_idx];
   // Skip the cancels following the event: they are not laid out.
   const uint8_t* peek = next_p;
-  uint64_t gap_ps = 0;
+  uint64_t peek_ts_ps = start_ps;
   for (uint32_t i = event_idx + 1; i < block.event_count && peek < end; ++i) {
     const uint64_t next_packed_delta = ReadVarint64(peek, end);
     const uint64_t next_dur_and_flags = ReadVarint64(peek, end);
-    gap_ps += ((next_dur_and_flags & kPackedFlagNsScaled) != 0)
-                  ? (next_packed_delta * 1000ULL)
-                  : next_packed_delta;
+    const uint64_t next_delta_ps =
+        ((next_dur_and_flags & kPackedFlagNsScaled) != 0)
+            ? (next_packed_delta * 1000ULL)
+            : next_packed_delta;
+    peek_ts_ps =
+        ApplySignedDeltaPs(peek_ts_ps, static_cast<int64_t>(next_delta_ps));
     constexpr uint64_t kCancelFlags = kPackedFlagBegin | kPackedFlagEnd;
     if ((next_dur_and_flags & kCancelFlags) != kCancelFlags) {
-      return dur_ps > gap_ps;
+      return peek_ts_ps < end_ps;
     }
-    // The next event laid out starts at or after the end of this one.
-    if (gap_ps >= dur_ps) return false;
     ReadVarint64(peek, end);  // name_ref
     ReadVarint64(peek, end);  // serial delta
     if ((next_dur_and_flags & kPackedFlagExtraMeta) != 0) {
@@ -877,8 +879,11 @@ size_t DecodeCachedCompleteBlock(IncrementalParserSession& session,
       }
 
       const uint64_t end_ps = current_ts_ps + dur_ps;
-      const bool overlaps_next = OverlapsSubsequentEvent(
-          session, block_idx, i, p, end, dur_ps, end_ps);
+      // Only read for short complete events, so not computed otherwise.
+      const bool overlaps_next =
+          !is_begin && !is_end && dur_ps < min_bin_ps &&
+          OverlapsSubsequentEvent(session, block_idx, i, p, end, current_ts_ps,
+                                  dur_ps, end_ps);
       const bool exceeds_parent =
           !parent_ends.empty() && end_ps > parent_ends.back();
       // Coalesce sub-pixel leaf rects within the same time bin while keeping

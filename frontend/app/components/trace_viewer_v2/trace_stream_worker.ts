@@ -26,7 +26,7 @@ export type TraceStreamWorkerFactory = (
  * `.meta.json`/`.xchn` storage layout changes should invalidate previously
  * cached `.xchn` streams.
  */
-export const TRACE_CACHE_VERSION = 2;
+export const TRACE_CACHE_VERSION = 3;
 
 /**
  * Request message sent from the main thread to the dedicated trace-streaming

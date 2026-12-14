@@ -258,13 +258,14 @@ struct CachedThreadTrack {
     // that exceeded its available `entry_self_times` (e.g. while dur == 0.0).
     Microseconds unapplied_children_dur = 0.0;
     int relative_level = 0;
-    // Whether this zero-duration span was retired by a closing enclosing span:
-    // it no longer reserves its row, but is kept until its own closing or
-    // cancelling piece (or the end of the stream), which may come in a later
-    // slice.
-    bool retired = false;
   };
   std::vector<OpenSpan> open_spans;
+  // Open spans (zero-duration or non-zero) retired by a closing enclosing
+  // span: they no longer reserve their row or block out-of-order prefix
+  // repacking, but stay pinned during compaction (so burst coalescing cannot
+  // overwrite them) and remain tracked until their own continuing, closing, or
+  // cancelling piece (or stream end).
+  std::vector<OpenSpan> retired_open_spans;
   // Index of the rightmost rect on each row (`entries`), kept to reserve rows
   // when closed spans extend into later streamed slices.
   std::vector<size_t> rightmost_entry_by_row;
@@ -471,6 +472,8 @@ class StagedPackedTrack {
   // Number of streamed spans removed after being staged: cancelled open spans
   // and, once sealed, spans still open at Seal().
   size_t removed_spans() const { return removed_spans_; }
+  // Number of out-of-order events waiting for Seal() to merge them.
+  size_t spilled_events_for_testing() const { return unordered_events_.size(); }
 
   // Appends one event from an ordered (ts_ps asc, dur_ps desc) stream, holding
   // back equal-ts_ps ties across segment boundaries until a strictly larger
@@ -511,9 +514,9 @@ class StagedPackedTrack {
   void Release(RowPagePool* absl_nullable page_pool = nullptr);
 
   // Non-destructively copies staged rows, buffered tie events, in-flight parent
-  // self-times, and any out-of-order fallback events into `context.data` for
-  // early progressive flushes without mutating, splicing, or freeing staged
-  // pages, tie buffers, or open spans.
+  // self-times, and any out-of-order fallback events, leaving out removed
+  // spans, into `context.data` for early progressive flushes without mutating,
+  // splicing, or freeing staged pages, tie buffers, or open spans.
   void SnapshotIntoTimelineData(
       const TrackCommitContext& context,
       absl::FunctionRef<absl::string_view(uint32_t)> get_interned_string);
@@ -533,6 +536,14 @@ class StagedPackedTrack {
       const StagedPackedTrack& staged_track,
       absl::FunctionRef<absl::string_view(uint32_t)> get_interned_string,
       TableInterner& interner);
+
+  // Test hook forwarding to `ExtractRowsToTrackEvents` so tests can inspect
+  // emitted per-row run boundaries directly.
+  void ExtractRowsToTrackEventsForTest(
+      std::vector<TrackEvent>& out,
+      std::vector<size_t>* absl_nullable row_ends = nullptr) const {
+    ExtractRowsToTrackEvents(out, row_ends);
+  }
 
  private:
   enum class CommitMode : uint8_t {
@@ -555,8 +566,15 @@ class StagedPackedTrack {
     }
   };
 
+  enum class OpenSpanPinState : uint8_t {
+    kPinned,
+    kUnpinned,
+    kRetired,
+  };
+
   struct OpenSpan {
     uint16_t rel_row = 0;
+    OpenSpanPinState pin_state = OpenSpanPinState::kPinned;
     uint32_t page_idx = 0;
     uint32_t slot_idx = 0;
     uint32_t row_local_idx = 0;
@@ -569,6 +587,19 @@ class StagedPackedTrack {
   struct RemovedSlot {
     uint16_t rel_row = 0;
     uint32_t row_local_idx = 0;
+  };
+
+  // Half-open `[begin, end)` range into a sorted `RemovedSlot` vector for a
+  // single staged row.
+  struct RemovedSlotRange {
+    size_t begin = 0;
+    size_t end = 0;
+  };
+
+  // Minimum start and maximum end timestamp (in picoseconds) emitted for a row.
+  struct RowTimeRange {
+    uint64_t min_start_ps = std::numeric_limits<uint64_t>::max();
+    uint64_t max_end_ps = 0;
   };
 
   // A split span held in `unordered_events_` (which only grows until Seal()),
@@ -586,13 +617,17 @@ class StagedPackedTrack {
                             RowPagePool* absl_nullable page_pool);
   bool TryExtendOrCloseOpenSpan(const TrackEvent& event,
                                 StreamedEventPhase phase);
+  bool TryExtendOrCloseSpilledSpan(const TrackEvent& event,
+                                   StreamedEventPhase phase);
+  // Unpins deeper open spans above `parent_idx` on `parent_stack_` when an
+  // enclosing ancestor closes, retiring 0-duration children from
+  // `parent_stack_` while keeping them tracked in `open_spans_`.
+  void UnpinOrRetireDeeperOpenSpans(size_t parent_idx);
   // Removes the cancelled split span matching `event`, if any.
   void CancelSpan(const TrackEvent& event);
   // Hides `open_spans_[open_span_idx]` and queues its slot for removal on
   // Seal(), unpinning it so later events no longer nest under it.
   void RemoveOpenSpan(size_t open_span_idx);
-  // Erases the removed spilled spans from `unordered_events_`.
-  void EraseRemovedSpilledSpans();
   ActiveParent* absl_nullable FindActiveParent(uint16_t rel_row,
                                                uint32_t row_local_idx,
                                                size_t& idx_out);
@@ -602,15 +637,38 @@ class StagedPackedTrack {
   void FlushTieBuffer(uint64_t current_origin_ps,
                       RowPagePool* absl_nullable page_pool);
   void UpdateRowEndTime(uint16_t rel_row, uint64_t end_ps);
+  // Returns `removed_slots_` sorted by `(rel_row, row_local_idx)`.
+  std::vector<RemovedSlot> SortedRemovedSlots() const;
+  // Buckets `sorted_removed` (sorted by `(rel_row, row_local_idx)`) into
+  // per-row half-open ranges for `[0, row_count)`.
+  static std::vector<RemovedSlotRange> ComputeRowRemovedRanges(
+      absl::Span<const RemovedSlot> sorted_removed, int row_count);
   // Appends the events in `rows_`, row by row, skipping removed spans. If
   // `row_ends` is non-null, appends the end offset in `out` of each row.
   void ExtractRowsToTrackEvents(
       std::vector<TrackEvent>& out,
       std::vector<size_t>* absl_nullable row_ends = nullptr) const;
+  // Collects kept events from `rows_`, `unordered_events_` (skipping removed
+  // spilled spans), and optionally `tie_buffer_` in stable chronological order.
+  std::vector<TrackEvent> CollectSortedTrackEvents(
+      bool include_tie_buffer) const;
   void PackSingleSortedEvent(const TrackEvent& event,
                              uint64_t current_origin_ps,
                              RowPagePool* absl_nullable page_pool);
   void SwitchToWide();
+  // Repacks a temporary copy of this track (including tie-buffered and spilled
+  // events) and splices it into `context.data` for non-destructive snapshots.
+  void SnapshotRepackedIntoTimelineData(
+      const TrackCommitContext& context,
+      absl::FunctionRef<absl::string_view(uint32_t)> get_interned_string) const;
+  // Streams kept slots of `rows_[row_idx]` (skipping `removed_in_row`, sorted
+  // by `row_local_idx`) directly into `context.data` at `level` without sorting
+  // or repacking.
+  RowTimeRange EmitFilteredRowIntoTimelineData(
+      int row_idx, size_t level, absl::Span<const RemovedSlot> removed_in_row,
+      const TrackCommitContext& context,
+      absl::FunctionRef<uint32_t(uint32_t)> remap_op,
+      absl::FunctionRef<uint32_t(uint32_t)> remap_module) const;
   void CommitIntoTimelineData(
       CommitMode mode, const TrackCommitContext& context,
       absl::FunctionRef<absl::string_view(uint32_t)> get_interned_string);

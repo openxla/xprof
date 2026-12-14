@@ -744,6 +744,11 @@ class SparseSelfTimes {
   void shrink_to_fit();
 
   std::optional<uint64_t> FindPs(size_t entry_index) const;
+  // Sequential variant of `FindPs()` for strictly increasing `entry_index`
+  // queries, advancing `cursor` over unsealed `sparse_entries_` in O(1)
+  // amortized time instead of binary-searching per lookup.
+  std::optional<uint64_t> FindPsSequential(size_t entry_index,
+                                           size_t& cursor) const;
   std::optional<Microseconds> Find(size_t entry_index) const;
 
   bool empty() const { return size_ == 0; }

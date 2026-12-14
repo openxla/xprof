@@ -109,6 +109,10 @@ struct DataProvider::IncrementalState {
   // Removes the flow endpoints of the begin pieces of `removed` spans, so they
   // draw no flow line and do not bound the timeline.
   void RemoveFlowsOfRemovedSpans(RemovedSpanStarts removed);
+  // Compacts any non-XLA-Modules track exceeding `kDefaultMaxTrackEvents`.
+  // Used when finishing so per-track compaction runs after `DropOpenSpans()`.
+  void CompactOversizedTracks(const absl::flat_hash_set<EventId>* absl_nullable
+                                  pinned_event_ids = nullptr);
   // Returns true if global compaction ran during this batch.
   bool CompactCachedTracksIfOverBudget(
       Timeline& timeline, const DataProvider& provider,

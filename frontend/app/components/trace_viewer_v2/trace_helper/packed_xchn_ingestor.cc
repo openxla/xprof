@@ -555,25 +555,23 @@ size_t PackedXchnIngestor::DrainCompleteSeriesFallback(
         ApplySignedDeltaPs(cur_ts_ps, static_cast<int64_t>(series->deltas(i)));
     const uint64_t raw_dur_ps =
         i < series->durations_size() ? series->durations(i) : 0ULL;
-    StreamedEventPhase phase = StreamedEventPhase::kComplete;
-    const uint64_t dur_ps = duration_phase::StripPhaseBits(raw_dur_ps);
-    if (ABSL_PREDICT_FALSE((raw_dur_ps & duration_phase::kDurationPhaseMask) !=
-                           0)) {
-      if (duration_phase::IsCancel(raw_dur_ps)) {
-        phase = StreamedEventPhase::kDurationCancel;
-      } else if ((raw_dur_ps & duration_phase::kDurationPhaseBeginBit) != 0) {
-        phase = StreamedEventPhase::kDurationBegin;
-      } else {
-        phase = StreamedEventPhase::kDurationEnd;
-      }
+    const DecodedDurationPhase decoded = DecodeDurationPhase(raw_dur_ps);
+    const StreamedEventPhase phase = decoded.phase;
+    const uint64_t dur_ps = decoded.dur_ps;
+    if (phase == StreamedEventPhase::kComplete ||
+        phase == StreamedEventPhase::kDurationEnd) {
+      min_observed_start_ps_ = std::min(min_observed_start_ps_, cur_ts_ps);
     }
-    min_observed_start_ps_ = std::min(min_observed_start_ps_, cur_ts_ps);
 
     const uint32_t raw_name_ref =
         i < series->name_refs_size() ? series->name_refs(i) : default_name_ref;
-    const TrackEvent ev = BuildTrackEventFromProtoMetadata(
-        cur_ts_ps, dur_ps, raw_name_ref, meta_cursor.RleGroupIdAt(i),
-        meta_cursor.MetadataAt(i), strings, flow_cache);
+    const TrackEvent ev =
+        (phase == StreamedEventPhase::kDurationCancel)
+            ? TrackEvent{.ts_ps = cur_ts_ps,
+                         .name_index = RemapStringRef(raw_name_ref)}
+            : BuildTrackEventFromProtoMetadata(
+                  cur_ts_ps, dur_ps, raw_name_ref, meta_cursor.RleGroupIdAt(i),
+                  meta_cursor.MetadataAt(i), strings, flow_cache);
     if (ABSL_PREDICT_TRUE(phase == StreamedEventPhase::kComplete)) {
       active_frame_min_start_ps_ =
           std::min(active_frame_min_start_ps_, cur_ts_ps);
@@ -586,9 +584,12 @@ size_t PackedXchnIngestor::DrainCompleteSeriesFallback(
                             active_frame_max_end_ps_,
                             active_frame_has_non_split_);
     }
+    const uint64_t push_origin_ps =
+        min_observed_start_ps_ == std::numeric_limits<uint64_t>::max()
+            ? cur_ts_ps
+            : min_observed_start_ps_;
     const size_t before = track->total_events();
-    track->PushStreamedEvent(ev, phase, min_observed_start_ps_,
-                             &row_page_pool_);
+    track->PushStreamedEvent(ev, phase, push_origin_ps, &row_page_pool_);
     total_staged_events_ += (track->total_events() - before);
     ++processed;
   }
@@ -633,27 +634,14 @@ size_t PackedXchnIngestor::StepCompleteWireChunk(size_t max_chunk_events) {
     }
     cur_ts_ps = ApplySignedDeltaPs(cur_ts_ps, static_cast<int64_t>(delta_ps));
 
-    StreamedEventPhase phase = StreamedEventPhase::kComplete;
-    const uint64_t dur_ps = duration_phase::StripPhaseBits(raw_dur_ps);
-    if (ABSL_PREDICT_FALSE((raw_dur_ps & duration_phase::kDurationPhaseMask) !=
-                           0)) {
-      if (duration_phase::IsCancel(raw_dur_ps)) {
-        phase = StreamedEventPhase::kDurationCancel;
-      } else if ((raw_dur_ps & duration_phase::kDurationPhaseBeginBit) != 0) {
-        phase = StreamedEventPhase::kDurationBegin;
-      } else {
-        phase = StreamedEventPhase::kDurationEnd;
-      }
-    }
+    const DecodedDurationPhase decoded = DecodeDurationPhase(raw_dur_ps);
+    const StreamedEventPhase phase = decoded.phase;
+    const uint64_t dur_ps = decoded.dur_ps;
 
-    if (ABSL_PREDICT_FALSE(cur_ts_ps < min_origin_ps)) {
-      min_origin_ps = cur_ts_ps;
-    }
-
-    const TrackEvent ev = BuildTrackEventFromWireMetadata(
-        cur_ts_ps, dur_ps, raw_name_ref, group_id, wire_meta, has_meta, strings,
-        flow_cache);
     if (ABSL_PREDICT_TRUE(phase == StreamedEventPhase::kComplete)) {
+      if (ABSL_PREDICT_FALSE(cur_ts_ps < min_origin_ps)) {
+        min_origin_ps = cur_ts_ps;
+      }
       if (ABSL_PREDICT_FALSE(cur_ts_ps < frame_min_start)) {
         frame_min_start = cur_ts_ps;
       }
@@ -662,14 +650,31 @@ size_t PackedXchnIngestor::StepCompleteWireChunk(size_t max_chunk_events) {
         frame_max_end = end_ps;
       }
       frame_has_non_split = true;
+      const TrackEvent ev = BuildTrackEventFromWireMetadata(
+          cur_ts_ps, dur_ps, raw_name_ref, group_id, wire_meta, has_meta,
+          strings, flow_cache);
       track->PushStreamedEvent(ev, StreamedEventPhase::kComplete, min_origin_ps,
                                page_pool);
       ++added_staged;
     } else {
+      if (phase == StreamedEventPhase::kDurationEnd &&
+          ABSL_PREDICT_FALSE(cur_ts_ps < min_origin_ps)) {
+        min_origin_ps = cur_ts_ps;
+      }
+      const TrackEvent ev =
+          (phase == StreamedEventPhase::kDurationCancel)
+              ? TrackEvent{.ts_ps = cur_ts_ps,
+                           .name_index = RemapStringRef(raw_name_ref)}
+              : BuildTrackEventFromWireMetadata(
+                    cur_ts_ps, dur_ps, raw_name_ref, group_id, wire_meta,
+                    has_meta, strings, flow_cache);
       RecordSplitSpanBounds(cur_ts_ps, dur_ps, phase, frame_min_start,
                             frame_max_end, frame_has_non_split);
+      const uint64_t push_origin_ps =
+          min_origin_ps == std::numeric_limits<uint64_t>::max() ? cur_ts_ps
+                                                                : min_origin_ps;
       const size_t before = track->total_events();
-      track->PushStreamedEvent(ev, phase, min_origin_ps, page_pool);
+      track->PushStreamedEvent(ev, phase, push_origin_ps, page_pool);
       added_staged += (track->total_events() - before);
     }
     ++processed;
@@ -1206,9 +1211,10 @@ PackedXchnIngestor::FinishResult PackedXchnIngestor::Finish(
   const bool final_mpmd = mpmd_pipeline_view_;
 
   data_provider.MarkFinishingIncrementalLoad();
-  if (removed_spans > 0) {
+  if (removed_spans > 0 && is_initial_load_ && frames_flushed_ > 0) {
     // Progressive snapshots may have drawn the removed spans: let the tracks
-    // shrink to the levels and time range left without them.
+    // shrink to the levels and time range left without them. Other loads drew
+    // none, so they keep the observed layout.
     data_provider.ResetObservedLayoutForRemovedSpans(timeline);
   }
   data_provider.ProcessPrepackedStreamedTraceEvents(

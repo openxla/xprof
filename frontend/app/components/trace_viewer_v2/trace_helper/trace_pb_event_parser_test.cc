@@ -1028,8 +1028,10 @@ TEST(TracePbEventParserIncrementalTest,
   // [49.5, 57] ms, around the ends of `wide_parent` and `region`: the cached
   // blocks split every 4,096 events (8.192 ms of leaves), which the extra
   // cancellation shifts by one event, so the bins next to block boundaries
-  // (e.g. at 49.15 and 57.34 ms) can differ.
-  auto refetch = [](bool with_cancel) {
+  // (e.g. at 49.15 and 57.34 ms) can differ. The cancellation keeps the flow,
+  // group and HLO metadata of the span it cancels, which binning must skip.
+  auto refetch = [](bool with_cancel)
+      -> std::vector<std::pair<std::string, Microseconds>> {
     IncrementalCacheCleanup cleanup_guard;
     ColorPalette palette = ColorPalette::Default();
     Timeline timeline(palette);
@@ -1040,6 +1042,8 @@ TEST(TracePbEventParserIncrementalTest,
     frame.add_interned_strings("wide_parent");
     frame.add_interned_strings("leaf");
     frame.add_interned_strings("region");
+    frame.add_interned_strings("region_op");
+    frame.add_interned_strings("region_module");
     frame.set_full_timespan_start_ps(0ULL);
     frame.set_full_timespan_end_ps(1000000000000ULL);  // 1000 ms
     auto* proc = frame.mutable_metadata()->add_processes();
@@ -1060,22 +1064,28 @@ TEST(TracePbEventParserIncrementalTest,
       series->add_deltas(ts_ps - prev_ts_ps);
       series->add_durations(dur_ps);
       series->add_name_refs(name_ref);
-      series->add_event_metadata();
       prev_ts_ps = ts_ps;
+      return series->add_event_metadata();
     };
     for (uint64_t ts_ps = 1000000ULL; ts_ps < 60000000000ULL;
          ts_ps += 2000000ULL) {
       if (with_cancel && ts_ps == 10001000000ULL) {
-        add_event(
+        xprof::TraceEventMetadata* cancel_meta = add_event(
             10000000000ULL,
             45000000000ULL | kDurationPhaseBeginBit | kDurationPhaseEndBit, 3);
+        cancel_meta->set_flow_id(42);
+        cancel_meta->set_flow_category(3);
+        cancel_meta->set_group_id(7);
+        cancel_meta->set_hlo_op_ref(4);
+        cancel_meta->set_hlo_module_ref(5);
       }
       add_event(ts_ps, 1500000ULL, 2);
     }
 
     const absl::StatusOr<std::string> compressed =
         CompressTraceDataResponse(frame);
-    EXPECT_TRUE(compressed.ok());
+    EXPECT_TRUE(compressed.ok()) << compressed.status();
+    if (!compressed.ok()) return {};
     timeline.set_max_uncompacted_overview_entries_for_test(512);
     BeginIncrementalTraceEvents(std::nullopt, data_provider, timeline);
     AppendCompressedTraceEventsIncremental(
@@ -6175,4 +6185,96 @@ TEST(TracePbEventParserIncrementalTest,
   EXPECT_EQ(timeline.timeline_data().total_events(), 0u);
 }
 
+
+TEST(TracePbEventParserIncrementalTest,
+     CachedRefetchNegativeDeltaBehindCancelPreservesOverlap) {
+  IncrementalCacheCleanup cleanup_guard;
+  ColorPalette palette = ColorPalette::Default();
+  Timeline timeline(palette);
+  DataProvider data_provider;
+
+  // Wide 1000 ms timespan so refetching [0, 800] ms enables sub-pixel binning
+  // (`min_bin_ps > 500_000` ps = 0.5 us) where `parent` (dur 0.2 us) checks
+  // `OverlapsSubsequentEvent`.
+  xprof::TraceDataResponse frame;
+  frame.add_interned_strings("");
+  frame.add_interned_strings("leaf");
+  frame.add_interned_strings("parent");
+  frame.add_interned_strings("cancelled");
+  frame.add_interned_strings("child");
+  frame.set_full_timespan_start_ps(0ULL);
+  frame.set_full_timespan_end_ps(1'000'000'000'000ULL);
+  xprof::Process* proc = frame.mutable_metadata()->add_processes();
+  proc->set_id(1);
+  proc->set_name("host:0 /device:TPU:0");
+  xprof::Thread* th = proc->add_threads();
+  th->set_id(10);
+  th->set_name("XLA Ops");
+
+  xprof::TraceEventSeries* series = frame.add_complete_events();
+  series->mutable_metadata()->set_process_id(1);
+  series->mutable_metadata()->set_thread_id(10);
+  // Seed enough leaves so initial load caches blocks and refetches with binning
+  // enabled, placing `parent` [10.000 ms, +200 ns], a negative-delta cancel
+  // (-50 ns -> 9.99995 ms), and an overlapping `child` [10.00005 ms, +50 ns]
+  // inside the same bin as neighboring leaves.
+  uint64_t prev_ts = 0;
+  auto add_ev = [&](uint64_t ts_ps, uint64_t dur_ps, uint32_t name_ref) {
+    series->add_deltas(ts_ps - prev_ts);
+    series->add_durations(dur_ps);
+    series->add_name_refs(name_ref);
+    series->add_event_metadata();
+    prev_ts = ts_ps;
+  };
+  for (uint64_t ts = 1'000'000ULL; ts < 10'000'000'000ULL; ts += 2'000'000ULL) {
+    add_ev(ts, 100'000ULL, 1);
+  }
+  // Leading leaf in the 10 ms bin, then `parent`, negative-delta cancel, and
+  // overlapping `child`.
+  add_ev(10'000'000'000ULL, 50'000ULL, 1);
+  add_ev(10'000'100'000ULL, 200'000ULL, 2);  // parent [10000.1, 10000.3] us
+  // Cancel with negative two's-complement delta (-50_000 ps -> 10000.05 us).
+  series->add_deltas(static_cast<uint64_t>(int64_t{-50'000}));
+  series->add_durations(300'000ULL | kDurationPhaseBeginBit |
+                        kDurationPhaseEndBit);
+  series->add_name_refs(3);
+  series->add_event_metadata();
+  // Child at 10000.15 us (+100_000 ps from cancel at 10000.05 us), overlapping
+  // `parent` [10000.1, 10000.3] us.
+  series->add_deltas(100'000ULL);
+  series->add_durations(50'000ULL);
+  series->add_name_refs(4);
+  series->add_event_metadata();
+  prev_ts = 10'000'150'000ULL;
+  add_ev(10'000'350'000ULL, 50'000ULL, 1);
+
+  const absl::StatusOr<std::string> compressed =
+      CompressTraceDataResponse(frame);
+  ASSERT_TRUE(compressed.ok()) << compressed.status();
+
+  timeline.set_max_uncompacted_overview_entries_for_test(512);
+  BeginIncrementalTraceEvents(std::nullopt, data_provider, timeline);
+  AppendCompressedTraceEventsIncremental(
+      reinterpret_cast<uintptr_t>(compressed->data()), compressed->size());
+  while (StepIncrementalTraceEvents(65536, data_provider, timeline)) {
+  }
+  FinishIncrementalTraceEvents(data_provider, timeline);
+  ASSERT_TRUE(HasCachedTraceEventsIncremental());
+
+  BeginIncrementalTraceEvents(std::make_pair(0.0, 800.0), data_provider,
+                              timeline);
+  while (StepIncrementalTraceEvents(65536, data_provider, timeline)) {
+  }
+  FinishIncrementalTraceEvents(data_provider, timeline);
+
+  const FlameChartTimelineData& data = timeline.timeline_data();
+  bool found_parent = false;
+  for (size_t i = 0; i < data.total_events(); ++i) {
+    if (data.GetEntryName(i) == "parent") {
+      found_parent = true;
+      EXPECT_NEAR(data.EntryTotalUs(i), 0.2, 1e-6);
+    }
+  }
+  EXPECT_TRUE(found_parent);
+}
 }  // namespace traceviewer

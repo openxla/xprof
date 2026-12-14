@@ -620,6 +620,54 @@ TEST(ConvertXplaneToDcnCollectiveStats,
                 Not(HasSubstr(corrupt_xspace_snapshot.GetSessionRunDir())))));
 }
 
+TEST(ConvertXplaneToDcnCollectiveStats,
+     GetHostDcnSlackAnalysisSupportsEmptyHostnameInMixedDirectory) {
+  std::string base_dir =
+      tsl::io::JoinPath(::testing::TempDir(), "dcn_mixed_empty_host");
+  absl::Cleanup delete_dir = [&base_dir] { CleanupTestDir(base_dir); };
+  TF_ASSERT_OK(tsl::Env::Default()->RecursivelyCreateDir(base_dir));
+
+  auto make_megascale_xspace = [](absl::string_view event_name) {
+    XSpace xspace;
+    XPlane* plane = tsl::profiler::FindOrAddMutablePlaneWithName(
+        &xspace, tsl::profiler::kHostThreadsPlaneName);
+    tsl::profiler::XPlaneBuilder builder(plane);
+    tsl::profiler::XLineBuilder line = builder.GetOrCreateLine(0);
+    line.AddEvent(*builder.GetOrCreateEventMetadata(event_name));
+    return xspace;
+  };
+
+  std::string named_path = tsl::io::JoinPath(base_dir, "host0.xplane.pb");
+  std::string dot_path = tsl::io::JoinPath(base_dir, ".xplane.pb");
+  TF_ASSERT_OK(tsl::WriteBinaryProto(tsl::Env::Default(), named_path,
+                                     make_megascale_xspace("MegaScale:host0")));
+  TF_ASSERT_OK(
+      tsl::WriteBinaryProto(tsl::Env::Default(), dot_path,
+                            make_megascale_xspace("MegaScale:hostless")));
+
+  TF_ASSERT_OK_AND_ASSIGN(SessionSnapshot mixed_snapshot,
+                          SessionSnapshot::Create({named_path, dot_path},
+                                                  /*xspaces=*/std::nullopt));
+  EXPECT_TRUE(mixed_snapshot.HasHost(""));
+  EXPECT_TRUE(mixed_snapshot.HasHost("host0"));
+
+  TF_ASSERT_OK_AND_ASSIGN(DcnSlackAnalysis hostless_analysis,
+                          GetDcnSlackAnalysisByHostName(mixed_snapshot, ""));
+  EXPECT_EQ(hostless_analysis.dcn_slack_summary_size(), 0);
+  // Verify the dedicated hostless cache file was written and read directly.
+  EXPECT_TRUE(
+      tsl::Env::Default()
+          ->FileExists(tsl::io::JoinPath(base_dir, ".dcn_collective_stats.pb"))
+          .ok());
+
+  // Named-only snapshots must still reject empty hostname.
+  TF_ASSERT_OK_AND_ASSIGN(
+      SessionSnapshot named_only_snapshot,
+      SessionSnapshot::Create({named_path}, /*xspaces=*/std::nullopt));
+  EXPECT_THAT(GetDcnSlackAnalysisByHostName(named_only_snapshot, ""),
+              ::absl_testing::StatusIs(absl::StatusCode::kInvalidArgument));
+}
+
 }  // namespace
 }  // namespace profiler
 }  // namespace tensorflow

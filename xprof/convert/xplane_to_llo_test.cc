@@ -358,6 +358,101 @@ TEST(XPlaneToLloTest, ReadsInMemorySessionsWithoutCaching) {
               IsOkAndHolds(Property(&XPlane::event_metadata, SizeIs(2))));
 }
 
+TEST(XPlaneToLloTest, ResolvesDefaultHostOnHostlessSessions) {
+  const std::string base_dir = absl::StrCat(
+      testing::TempDir(), "/",
+      ::testing::UnitTest::GetInstance()->current_test_info()->name());
+
+  // Bare `xplane.pb` hostless session.
+  const std::string bare_dir = absl::StrCat(base_dir, "/bare");
+  ASSERT_THAT(tsl::Env::Default()->RecursivelyCreateDir(bare_dir), IsOk());
+  XSpace bare_space;
+  AddLloModules(&bare_space, /*num_modules=*/2);
+  const std::string bare_path = absl::StrCat(bare_dir, "/xplane.pb");
+  ASSERT_THAT(tsl::WriteBinaryProto(tsl::Env::Default(), bare_path, bare_space),
+              IsOk());
+  TF_ASSERT_OK_AND_ASSIGN(
+      SessionSnapshot bare_session,
+      SessionSnapshot::Create({bare_path}, /*xspaces=*/std::nullopt));
+  EXPECT_THAT(GetLloXPlaneByHostName(bare_session, kDefaultHostIdentifier),
+              IsOkAndHolds(Property(&XPlane::event_metadata, SizeIs(2))));
+  EXPECT_THAT(
+      HostDataFileExists(bare_session, StoredDataType::LLO_XPLANE, "xplane.pb"),
+      IsOkAndHolds(true));
+
+  // Mixed named + dot-prefixed `.xplane.pb` hostless session resolves
+  // `"default"` specifically to the hostless file, not the first named host.
+  const std::string mixed_dir = absl::StrCat(base_dir, "/mixed");
+  ASSERT_THAT(tsl::Env::Default()->RecursivelyCreateDir(mixed_dir), IsOk());
+  XSpace named_space;
+  AddLloModules(&named_space, /*num_modules=*/1);
+  XSpace hostless_space;
+  AddLloModules(&hostless_space, /*num_modules=*/3);
+  const std::string named_path = absl::StrCat(mixed_dir, "/host_a.xplane.pb");
+  const std::string dot_path = absl::StrCat(mixed_dir, "/.xplane.pb");
+  ASSERT_THAT(
+      tsl::WriteBinaryProto(tsl::Env::Default(), named_path, named_space),
+      IsOk());
+  ASSERT_THAT(
+      tsl::WriteBinaryProto(tsl::Env::Default(), dot_path, hostless_space),
+      IsOk());
+  TF_ASSERT_OK_AND_ASSIGN(SessionSnapshot mixed_session,
+                          SessionSnapshot::Create({named_path, dot_path},
+                                                  /*xspaces=*/std::nullopt));
+  EXPECT_THAT(GetLloXPlaneByHostName(mixed_session, kDefaultHostIdentifier),
+              IsOkAndHolds(Property(&XPlane::event_metadata, SizeIs(3))));
+  EXPECT_THAT(GetLloXPlaneByHostName(mixed_session, "host_a"),
+              IsOkAndHolds(Property(&XPlane::event_metadata, SizeIs(1))));
+}
+
+TEST(XPlaneToLloTest, RejectsDefaultHostOnNamedOnlySessions) {
+  XSpace xspace;
+  AddLloModules(&xspace, /*num_modules=*/1);
+  TF_ASSERT_OK_AND_ASSIGN(SessionSnapshot session, CreateFileSession(xspace));
+  EXPECT_THAT(GetLloXPlaneByHostName(session, kDefaultHostIdentifier),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+
+  // Named file `xplane.pb.xplane.pb` is not hostless and must reject "default".
+  const std::string tricky_dir = absl::StrCat(
+      testing::TempDir(), "/",
+      ::testing::UnitTest::GetInstance()->current_test_info()->name(),
+      "_tricky");
+  ASSERT_THAT(tsl::Env::Default()->RecursivelyCreateDir(tricky_dir), IsOk());
+  const std::string tricky_path =
+      absl::StrCat(tricky_dir, "/xplane.pb.xplane.pb");
+  ASSERT_THAT(tsl::WriteBinaryProto(tsl::Env::Default(), tricky_path, xspace),
+              IsOk());
+  TF_ASSERT_OK_AND_ASSIGN(
+      SessionSnapshot tricky_session,
+      SessionSnapshot::Create({tricky_path}, /*xspaces=*/std::nullopt));
+  EXPECT_THAT(GetLloXPlaneByHostName(tricky_session, kDefaultHostIdentifier),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+}
+
+TEST(XPlaneToLloTest, PrefersExplicitDefaultHostOverHostlessFile) {
+  const std::string run_dir = absl::StrCat(
+      testing::TempDir(), "/",
+      ::testing::UnitTest::GetInstance()->current_test_info()->name());
+  ASSERT_THAT(tsl::Env::Default()->RecursivelyCreateDir(run_dir), IsOk());
+  XSpace explicit_default_space;
+  AddLloModules(&explicit_default_space, /*num_modules=*/1);
+  XSpace hostless_space;
+  AddLloModules(&hostless_space, /*num_modules=*/3);
+  const std::string dot_path = absl::StrCat(run_dir, "/.xplane.pb");
+  const std::string default_path = absl::StrCat(run_dir, "/default.xplane.pb");
+  ASSERT_THAT(
+      tsl::WriteBinaryProto(tsl::Env::Default(), dot_path, hostless_space),
+      IsOk());
+  ASSERT_THAT(tsl::WriteBinaryProto(tsl::Env::Default(), default_path,
+                                    explicit_default_space),
+              IsOk());
+  TF_ASSERT_OK_AND_ASSIGN(SessionSnapshot session,
+                          SessionSnapshot::Create({dot_path, default_path},
+                                                  /*xspaces=*/std::nullopt));
+  EXPECT_THAT(GetLloXPlaneByHostName(session, kDefaultHostIdentifier),
+              IsOkAndHolds(Property(&XPlane::event_metadata, SizeIs(1))));
+}
+
 }  // namespace
 }  // namespace profiler
 }  // namespace tensorflow

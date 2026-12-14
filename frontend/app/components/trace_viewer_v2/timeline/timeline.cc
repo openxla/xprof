@@ -880,6 +880,23 @@ bool IsGroupExpandable(int group_index, const FlameChartTimelineData& data) {
                            Timeline::GetNextGroupStartLevel(data, group_index));
 }
 
+// Returns the height of the rows of `group`, which spans `level_count` levels:
+// a single row for a process or a collapsed group (`is_collapsed`), the chart
+// for a counter, and one row per level for an expanded flame group.
+Pixel ComputeGroupHeight(const Group& group, int level_count,
+                         bool is_collapsed) {
+  if (group.nesting_level == kProcessNestingLevel) {
+    return kProcessTrackHeight;
+  }
+  if (is_collapsed) {
+    return kEventHeight;
+  }
+  if (group.type == Group::Type::kCounter) {
+    return kCounterTrackHeight;
+  }
+  return std::max(1, level_count) * (kEventHeight + kEventPaddingBottom);
+}
+
 // Draws a "stack of cards" hint below a collapsed row, between `left` and
 // `right`: two short hairlines in the track's accent color, each narrower and
 // fainter than the one above, suggesting content folded underneath.
@@ -2313,17 +2330,8 @@ void Timeline::UpdateLevelPositions(const FlameChartTimelineData& data) {
 
     const bool is_collapsed = expandable && !group.expanded;
 
-    Pixel group_height = kEventHeight;
-    if (group.nesting_level == kProcessNestingLevel) {
-      group_height = kProcessTrackHeight;
-    } else if (!is_collapsed) {
-      if (group.type == Group::Type::kCounter) {
-        group_height = kCounterTrackHeight;
-      } else if (group.type == Group::Type::kFlame) {
-        group_height = std::max(1, next_group_start_level - group.start_level) *
-                       (kEventHeight + kEventPaddingBottom);
-      }
-    }
+    const Pixel group_height = ComputeGroupHeight(
+        group, next_group_start_level - group.start_level, is_collapsed);
 
     if (is_collapsed &&
         hidden_nesting_level == std::numeric_limits<int>::max()) {

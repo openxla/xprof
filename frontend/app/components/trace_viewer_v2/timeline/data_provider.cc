@@ -5498,6 +5498,7 @@ void DataProvider::ProcessTraceEvents(const ParsedTraceEvents& parsed_events,
       !timeline.stash_full_overview_on_next_update()) {
     timeline.ClearSavedFullOverview();
   }
+  const bool is_initial_load = timeline.timeline_data().groups.empty();
   timeline.ReleaseTimelineEntriesPreservingState();
 
   const std::vector<ProcessId> sorted_pids = GetSortedProcessIds(
@@ -5508,6 +5509,11 @@ void DataProvider::ProcessTraceEvents(const ParsedTraceEvents& parsed_events,
       time_bounds, expanded_states, timeline.GetPalette(),
       timeline.observed_track_levels(), known_threads_, known_counters_,
       known_async_tracks_);
+  if (is_initial_load && !expand_all_processes_by_default_) {
+    ExpandDefaultProcessesToFillViewport(
+        absl::MakeSpan(data.groups), expanded_states,
+        timeline.DefaultExpandViewportHeight());
+  }
   if (parsed_events.full_timespan.has_value()) {
     data.time_origin_ps =
         internal::DoublePsToUint64(parsed_events.full_timespan->first * 1e9);

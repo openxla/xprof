@@ -4427,6 +4427,9 @@ void Timeline::Draw() {
   last_scroll_y_ = scroll_y;
   const Pixel window_height = ImGui::GetWindowHeight();
   last_tracks_window_height_ = window_height;
+  if (window_height > 0.0f) {
+    measured_tracks_window_height_ = window_height;
+  }
 
   // Compute sticky offset for the Pinned section when it fits within the
   // viewport budget and the user has scrolled past its natural top offset.

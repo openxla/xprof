@@ -30601,6 +30601,61 @@ TEST(ExpandDefaultProcessesToFillViewportTest,
                                        236.0f);
   EXPECT_FALSE(overflowing[6].expanded);
 }
+
+TEST(TimelineTest, SetInitialCanvasHeightIgnoresCanvasWithoutRoomForTracks) {
+  ColorPalette palette = ColorPalette::Default();
+  Timeline timeline(palette);
+  ASSERT_EQ(timeline.DefaultExpandViewportHeight(), 0.0f);
+
+  // A canvas that is not taller than the ruler has no room for tracks. It is
+  // ignored, so a later canvas height still seeds the viewport height.
+  timeline.SetInitialCanvasHeight(kRulerHeight);
+
+  EXPECT_EQ(timeline.DefaultExpandViewportHeight(), 0.0f);
+
+  timeline.SetInitialCanvasHeight(kRulerHeight + 500.0f);
+
+  EXPECT_FLOAT_EQ(timeline.DefaultExpandViewportHeight(), 500.0f);
+}
+
+TEST(TimelineTest, SetInitialCanvasHeightSeedsViewportHeightOnlyOnce) {
+  ColorPalette palette = ColorPalette::Default();
+  Timeline timeline(palette);
+
+  timeline.SetInitialCanvasHeight(kRulerHeight + 500.0f);
+
+  EXPECT_FLOAT_EQ(timeline.DefaultExpandViewportHeight(), 500.0f);
+
+  // A later seed does not replace a height that is already known.
+  timeline.SetInitialCanvasHeight(kRulerHeight + 900.0f);
+
+  EXPECT_FLOAT_EQ(timeline.DefaultExpandViewportHeight(), 500.0f);
+}
+
+TEST(TimelineTest,
+     DefaultExpandViewportHeightReservesSectionHeaderWithTrackManagement) {
+  ColorPalette palette = ColorPalette::Default();
+  Timeline timeline(palette);
+  timeline.set_track_management_enabled(true);
+
+  timeline.SetInitialCanvasHeight(kRulerHeight + 500.0f);
+
+  EXPECT_FLOAT_EQ(timeline.DefaultExpandViewportHeight(),
+                  500.0f - kVirtualHeaderHeight);
+}
+
+TEST_F(RealTimelineImGuiFixture,
+       DrawReplacesSeededViewportHeightWithMeasuredHeight) {
+  timeline_.SetInitialCanvasHeight(kRulerHeight + 100.0f);
+  ASSERT_FLOAT_EQ(timeline_.DefaultExpandViewportHeight(), 100.0f);
+
+  ImGui::GetIO().DisplaySize = ImVec2(1200.0f, 2400.0f);
+  ImGui::NewFrame();
+  timeline_.Draw();
+  ImGui::Render();
+
+  EXPECT_GT(timeline_.DefaultExpandViewportHeight(), 1000.0f);
+}
 }  // namespace
 }  // namespace testing
 }  // namespace traceviewer

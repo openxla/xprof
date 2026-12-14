@@ -1328,6 +1328,25 @@ class Timeline {
   }
   void set_tracks_window_height_for_test(float height) {
     last_tracks_window_height_ = height;
+    measured_tracks_window_height_ = height;
+  }
+  // Seeds the measured tracks viewport height from the initial canvas height
+  // (in logical pixels) before the first `Draw()` frame runs.
+  void SetInitialCanvasHeight(Pixel canvas_height) {
+    if (canvas_height > kRulerHeight &&
+        !measured_tracks_window_height_.has_value()) {
+      const Pixel tracks_height = canvas_height - kRulerHeight;
+      last_tracks_window_height_ = tracks_height;
+      measured_tracks_window_height_ = tracks_height;
+    }
+  }
+  // Returns the tracks viewport height available for default process expansion
+  // on initial load, or 0 if no viewport height has been measured yet.
+  Pixel DefaultExpandViewportHeight() const {
+    if (!measured_tracks_window_height_.has_value()) return 0.0f;
+    const Pixel header_height =
+        track_management_enabled_ ? kVirtualHeaderHeight : 0.0f;
+    return std::max(0.0f, *measured_tracks_window_height_ - header_height);
   }
 
   int selected_event_index() const { return selected_event_index_; }
@@ -2752,6 +2771,9 @@ class Timeline {
   bool overview_is_compacted_ = false;
   bool overview_window_at_full_resolution_ = false;
   Pixel last_tracks_window_height_ = 800.0f;
+  // Set once `Draw()` (or `SetInitialCanvasHeight()`) has observed a positive
+  // tracks viewport height.
+  std::optional<Pixel> measured_tracks_window_height_;
   bool has_active_track_filter_ = false;
   absl::flat_hash_set<std::pair<ProcessId, ThreadId>> loaded_active_tracks_;
   size_t max_uncompacted_overview_entries_ =

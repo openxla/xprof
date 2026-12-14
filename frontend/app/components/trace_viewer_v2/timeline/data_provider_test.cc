@@ -16960,5 +16960,39 @@ TEST_F(DataProviderTest, GlobalCompactionRedistributesSmallExpandedPidSurplus) {
     EXPECT_EQ(CountGroupEntries(data, *proc), proc2_count);
   }
 }
+
+TEST_F(DataProviderTest, ProcessTraceEventsExpandsProcessesToFillViewport) {
+  // Each process has 1 single-level thread: 36 + 4 + 19 = 59 px.
+  // Two processes: 59 + 7 + 59 = 125 px <= 140 px; three: 191 px > 140 px.
+  ParsedTraceEvents parsed;
+  for (int p = 1; p <= 3; ++p) {
+    parsed.flame_events.push_back(
+        {.ph = Phase::kMetadata,
+         .pid = static_cast<ProcessId>(p),
+         .name = "process_name",
+         .args = {{"name", absl::StrCat("Process ", p)}}});
+    parsed.flame_events.push_back({.ph = Phase::kComplete,
+                                   .pid = static_cast<ProcessId>(p),
+                                   .tid = 1,
+                                   .name = "ev",
+                                   .ts = 10.0,
+                                   .dur = 5.0});
+  }
+  timeline_.set_tracks_window_height_for_test(140.0f);
+
+  data_provider_.ProcessTraceEvents(parsed, timeline_);
+
+  const auto& groups = timeline_.timeline_data().groups;
+  ASSERT_EQ(groups.size(), 6u);
+  EXPECT_TRUE(groups[0].expanded);
+  EXPECT_TRUE(groups[2].expanded);
+  EXPECT_FALSE(groups[4].expanded);
+
+  // A subsequent reload (e.g., zoom refetch) does not auto-expand collapsed
+  // processes even if the viewport grows.
+  timeline_.set_tracks_window_height_for_test(500.0f);
+  data_provider_.ProcessTraceEvents(parsed, timeline_);
+  EXPECT_FALSE(timeline_.timeline_data().groups[4].expanded);
+}
 }  // namespace
 }  // namespace traceviewer

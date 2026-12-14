@@ -446,6 +446,7 @@ void Application::Initialize() {
   // Set the initial display size for ImGui.
   io.DisplayFramebufferScale = {1.0f, 1.0f};
   UpdateImGuiDisplaySize(initial_canvas_state);
+  timeline_->SetInitialCanvasHeight(initial_canvas_state.logical_pixels().y);
 
   // Enable keyboard navigation for the window. This is required for the
   // timeline to handle keyboard events.

@@ -5656,5 +5656,90 @@ TEST_F(DataProviderPackedTest,
   }
 }
 
+TEST_F(DataProviderPackedTest,
+       ProcessTraceEventsProtoExpandsProcessesToFillViewport) {
+  // Each process has 1 single-level thread (59 px); 2 fit in 140 px, 3 do not.
+  xprof::TraceDataResponse resp;
+  AddInternedStrings(resp, {"", "ev"});
+  for (int p = 1; p <= 3; ++p) {
+    xprof::Process* proc = resp.mutable_metadata()->add_processes();
+    proc->set_id(p);
+    proc->set_name(absl::StrCat("Process ", p));
+    proc->set_sort_index(p);
+    xprof::Thread* th = proc->add_threads();
+    th->set_id(1);
+    th->set_name("T1");
+    xprof::TraceEventSeries* s = resp.add_complete_events();
+    s->mutable_metadata()->set_process_id(p);
+    s->mutable_metadata()->set_thread_id(1);
+    s->add_deltas(1'000'000ULL);
+    s->add_durations(500'000ULL);
+    s->add_name_refs(1);
+  }
+  timeline_.set_tracks_window_height_for_test(140.0f);
+
+  data_provider_.ProcessTraceEvents(resp, timeline_);
+
+  const auto& groups = timeline_.timeline_data().groups;
+  ASSERT_EQ(groups.size(), 6u);
+  EXPECT_TRUE(groups[0].expanded);
+  EXPECT_TRUE(groups[2].expanded);
+  EXPECT_FALSE(groups[4].expanded);
+}
+
+TEST_F(DataProviderPackedTest,
+       PrepackedProgressiveSnapshotDefersViewportExpansionUntilFinalCommit) {
+  xprof::TraceDataResponse header;
+  for (int p = 1; p <= 3; ++p) {
+    xprof::Process* proc = header.mutable_metadata()->add_processes();
+    proc->set_id(p);
+    proc->set_name(absl::StrCat("Process ", p));
+    proc->set_sort_index(p);
+    xprof::Thread* th = proc->add_threads();
+    th->set_id(1);
+    th->set_name("T1");
+  }
+  std::vector<std::string> interned_strings = {"", "ev"};
+  std::vector<std::unique_ptr<StagedPackedTrack>> owned_tracks;
+  std::vector<StagedPackedTrack*> staged_complete;
+  for (int p = 1; p <= 3; ++p) {
+    owned_tracks.push_back(MakeStagedTrack(
+        /*pid=*/p, /*tid=*/1, TrackKind::kSync,
+        {TrackEvent{
+            .ts_ps = 1'000'000ULL, .dur_ps = 500'000ULL, .name_index = 1}},
+        /*origin_ps=*/0ULL));
+    staged_complete.push_back(owned_tracks.back().get());
+  }
+  std::vector<CounterEvent> counters;
+  timeline_.set_tracks_window_height_for_test(140.0f);
+
+  data_provider_.BeginIncrementalLoad(timeline_);
+  ASSERT_TRUE(data_provider_.PublishPackedProgressiveSnapshot(
+      header, interned_strings, staged_complete, /*staged_async_tracks=*/{},
+      /*async_pids=*/{}, counters, /*full_timespan=*/std::nullopt,
+      /*visible_range_from_url=*/std::nullopt, timeline_));
+  // Intermediate progressive snapshot keeps only the first process expanded.
+  ASSERT_EQ(timeline_.timeline_data().groups.size(), 6u);
+  EXPECT_TRUE(timeline_.timeline_data().groups[0].expanded);
+  EXPECT_FALSE(timeline_.timeline_data().groups[2].expanded);
+  EXPECT_FALSE(timeline_.timeline_data().groups[4].expanded);
+
+  // Final commit expands processes to fill the 140 px viewport (P1 and P2).
+  for (StagedPackedTrack* track : staged_complete) {
+    track->Seal(/*current_origin_ps=*/0ULL);
+  }
+  data_provider_.MarkFinishingIncrementalLoad();
+  data_provider_.ProcessPrepackedStreamedTraceEvents(
+      header, std::move(interned_strings), staged_complete,
+      /*staged_async_tracks=*/{}, /*async_pids=*/{}, std::move(counters),
+      /*release_header_metadata=*/[] {}, /*release_input_buffers=*/[] {},
+      timeline_, /*visible_range_from_url=*/std::nullopt);
+  data_provider_.FinishIncrementalLoad();
+  ASSERT_EQ(timeline_.timeline_data().groups.size(), 6u);
+  EXPECT_TRUE(timeline_.timeline_data().groups[0].expanded);
+  EXPECT_TRUE(timeline_.timeline_data().groups[2].expanded);
+  EXPECT_FALSE(timeline_.timeline_data().groups[4].expanded);
+}
+
 }  // namespace
 }  // namespace traceviewer

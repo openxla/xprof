@@ -2613,6 +2613,7 @@ bool DataProvider::ProcessProtoTraceEventsInternal(
       !timeline.stash_full_overview_on_next_update()) {
     timeline.ClearSavedFullOverview();
   }
+  const bool is_initial_load = timeline.timeline_data().groups.empty();
   timeline.ReleaseTimelineEntriesPreservingState();
 
   const uint64_t min_observed_start_ps = ComputeProtoMinObservedStartPs(
@@ -2645,6 +2646,11 @@ bool DataProvider::ProcessProtoTraceEventsInternal(
     EmitProcessGroupProto(build, pid, indexed, staged_async_by_pid_name,
                           async_events_by_pid_name, counters_by_pid_name,
                           counter_events, row_page_pool, release_slice_once);
+  }
+  if (is_initial_load && !expand_all_processes_by_default_) {
+    ExpandDefaultProcessesToFillViewport(
+        absl::MakeSpan(build.data.groups), expanded_states,
+        timeline.DefaultExpandViewportHeight());
   }
 
   counters_by_pid_name.clear();
@@ -2785,6 +2791,10 @@ bool DataProvider::ProcessPrepackedTraceEventsInternal(
 
   const bool is_initial_incremental_load =
       incremental_state_ != nullptr && !incremental_state_->is_refetch;
+  const bool expand_to_viewport =
+      !snapshot_only && !expand_all_processes_by_default_ &&
+      (incremental_state_ == nullptr ? timeline.timeline_data().groups.empty()
+                                     : is_initial_incremental_load);
   const ColorPalette& palette = timeline.GetPalette();
 
   // Sync incoming metadata before UpdateTimelineData so synchronous
@@ -2806,6 +2816,11 @@ bool DataProvider::ProcessPrepackedTraceEventsInternal(
     for (const ProcessId pid : sorted_pids) {
       SpliceProcessGroupPrepacked(build, pid, snapshot_only, all_counters,
                                   input);
+    }
+    if (expand_to_viewport) {
+      ExpandDefaultProcessesToFillViewport(
+          absl::MakeSpan(build.data.groups), expanded_states,
+          timeline.DefaultExpandViewportHeight());
     }
     ReleaseStagedPrepackedBuffers(snapshot_only, input, release_input_buffers);
 

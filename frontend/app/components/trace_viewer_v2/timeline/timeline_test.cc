@@ -1237,7 +1237,9 @@ TEST(TimelineTest, GetTextForDisplayWhenMultipleCharsFit) {
     return ImVec2{s.length() * kCharWidth, kEventHeight};
   });
 
-  EXPECT_EQ(timeline.GetTextForDisplay(text, available_width), "Lo...");
+  char buf[64];
+  EXPECT_EQ(timeline.GetTextForDisplay(text, available_width, buf, sizeof(buf)),
+            "Lo...");
 }
 
 TEST(TimelineTest, GetTextForDisplayWhenTextFits) {
@@ -1248,7 +1250,8 @@ TEST(TimelineTest, GetTextForDisplayWhenTextFits) {
       .WillOnce(Return(ImVec2{50.0f, kEventHeight}));
 
   // Text width 50.0 is smaller than 1000.0, so no truncation.
-  EXPECT_EQ(timeline.GetTextForDisplay(text, 1000.0f), text);
+  char buf[64];
+  EXPECT_EQ(timeline.GetTextForDisplay(text, 1000.0f, buf, sizeof(buf)), text);
 }
 
 TEST(TimelineTest, GetTextForDisplayWhenTextTruncated) {
@@ -1264,7 +1267,9 @@ TEST(TimelineTest, GetTextForDisplayWhenTextTruncated) {
     return ImVec2{s.length() * kCharWidth, kEventHeight};
   });
 
-  EXPECT_EQ(timeline.GetTextForDisplay(text, available_width), "L...");
+  char buf[64];
+  EXPECT_EQ(timeline.GetTextForDisplay(text, available_width, buf, sizeof(buf)),
+            "L...");
 }
 
 TEST(TimelineTest, GetTextForDisplayWhenTextTruncatedToEmpty) {
@@ -1279,7 +1284,9 @@ TEST(TimelineTest, GetTextForDisplayWhenTextTruncatedToEmpty) {
     return ImVec2{s.length() * kCharWidth, kEventHeight};
   });
 
-  EXPECT_EQ(timeline.GetTextForDisplay(text, available_width), "");
+  char buf[64];
+  EXPECT_EQ(timeline.GetTextForDisplay(text, available_width, buf, sizeof(buf)),
+            "");
 }
 
 TEST(TimelineTest, GetTextForDisplayWhenWidthTooSmallForEllipsis) {
@@ -1294,7 +1301,9 @@ TEST(TimelineTest, GetTextForDisplayWhenWidthTooSmallForEllipsis) {
     return ImVec2{s.length() * kCharWidth, kEventHeight};
   });
 
-  const std::string result = timeline.GetTextForDisplay(text, available_width);
+  char buf[64];
+  const absl::string_view result =
+      timeline.GetTextForDisplay(text, available_width, buf, sizeof(buf));
 
   EXPECT_EQ(result, "");
 }
@@ -4629,8 +4638,10 @@ TEST_F(MockTimelineImGuiFixture,
   // Ignore other GetTextSize calls if any (e.g. for group names)
   EXPECT_CALL(timeline_, GetTextSize(_)).Times(::testing::AnyNumber());
 
-  // Specific expectations (checked first due to reverse order)
-  EXPECT_CALL(timeline_, GetTextSize("event1")).Times(2);
+  // Specific expectations (checked first due to reverse order).
+  // GetTextForDisplay uses single-pass UTF-8 advance walking, so GetTextSize
+  // is only called once by CalculateEventTextRect.
+  EXPECT_CALL(timeline_, GetTextSize("event1")).Times(1);
   EXPECT_CALL(timeline_, GetTextSize("event0")).Times(0);
   EXPECT_CALL(timeline_, GetTextSize("event2")).Times(0);
 
@@ -15667,7 +15678,7 @@ TEST_F(MockTimelineImGuiFixture, DrawEventNameIntersectsWithCurrentClipRect) {
   timeline_.set_data_time_range({0.0, 1000.0});
   timeline_.SetVisibleRange({0.0, 1000.0});
   EXPECT_CALL(timeline_, GetTextSize(_))
-      .WillRepeatedly(Return(ImVec2(40.0f, 10.0f)));
+      .WillRepeatedly(Return(ImVec2(10.0f, 10.0f)));
 
   ImGui::NewFrame();
   ImGui::SetNextWindowSize(ImVec2(1000, 500));
@@ -15681,24 +15692,34 @@ TEST_F(MockTimelineImGuiFixture, DrawEventNameIntersectsWithCurrentClipRect) {
   draw_list->VtxBuffer.resize(0);
   draw_list->CmdBuffer.resize(0);
   draw_list->CmdBuffer.push_back(ImDrawCmd());
-  const ImVec2 kEnclosingClipMin(80.0f, 110.0f);
-  const ImVec2 kEnclosingClipMax(150.0f, 118.0f);
+  const ImVec2 kEnclosingClipMin(80.0f, 105.0f);
+  const ImVec2 kEnclosingClipMax(150.0f, 125.0f);
   draw_list->PushClipRect(kEnclosingClipMin, kEnclosingClipMax);
 
   const EventRect rect{
-      .left = 100.0f, .top = 100.0f, .right = 180.0f, .bottom = 120.0f};
+      .left = 100.0f, .top = 100.0f, .right = 140.0f, .bottom = 114.0f};
   timeline_.CallDrawEvent(0, 0, rect, draw_list);
 
-  // Event background rect is 4 vertices; text adds > 0 additional vertices.
+  // Event background rect is 4 vertices; text adds > 0 additional vertices
+  // batched into the enclosing clip command and CPU-clipped to the intersection
+  // of `kEnclosingClip` [80, 105, 150, 125] and `rect` [100, 100, 140, 114].
   ASSERT_GT(draw_list->VtxBuffer.Size, 4);
-  ASSERT_GE(draw_list->CmdBuffer.Size, 2);
+  ASSERT_EQ(draw_list->CmdBuffer.Size, 1);
 
-  const ImDrawCmd& text_cmd = draw_list->CmdBuffer[1];
-  EXPECT_GT(text_cmd.ElemCount, 0u);
-  EXPECT_FLOAT_EQ(text_cmd.ClipRect.x, 100.0f);
-  EXPECT_FLOAT_EQ(text_cmd.ClipRect.y, 110.0f);
-  EXPECT_FLOAT_EQ(text_cmd.ClipRect.z, 150.0f);
-  EXPECT_FLOAT_EQ(text_cmd.ClipRect.w, 118.0f);
+  const ImDrawCmd& draw_cmd = draw_list->CmdBuffer[0];
+  EXPECT_GT(draw_cmd.ElemCount, 0u);
+  EXPECT_FLOAT_EQ(draw_cmd.ClipRect.x, 80.0f);
+  EXPECT_FLOAT_EQ(draw_cmd.ClipRect.y, 105.0f);
+  EXPECT_FLOAT_EQ(draw_cmd.ClipRect.z, 150.0f);
+  EXPECT_FLOAT_EQ(draw_cmd.ClipRect.w, 125.0f);
+  for (int i = 4; i < draw_list->VtxBuffer.Size; ++i) {
+    SCOPED_TRACE(absl::StrCat("vertex ", i));
+    const ImVec2 pos = draw_list->VtxBuffer[i].pos;
+    EXPECT_GE(pos.x, 100.0f);
+    EXPECT_LE(pos.x, 140.0f);
+    EXPECT_GE(pos.y, 105.0f);
+    EXPECT_LE(pos.y, 114.0f);
+  }
 
   draw_list->PopClipRect();
   ImGui::End();
@@ -17808,10 +17829,8 @@ TEST_F(MockTimelineImGuiFixture,
   timeline_.set_data_time_range({0.0, 3000.0});
   timeline_.SetVisibleRange({0.0, 3000.0});
 
-  std::vector<int> event_indices(kNumEvents);
-  for (int i = 0; i < kNumEvents; ++i) {
-    event_indices[i] = i;
-  }
+  const absl::Span<const int> event_indices =
+      timeline_.timeline_data().level_events(0);
 
   const double px_per = 0.05;  // 3000 us -> 150 px (us_per_px = 20.0)
   const ImVec2 pos(100.0f, 50.0f);

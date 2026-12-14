@@ -29,6 +29,8 @@ ColorPalette& ColorPalette::operator=(const ColorPalette::Preset& preset) {
   colors_[Key::kHloConsumerArrow] = preset.hlo_consumer_arrow;
   trace_colors_ = preset.trace_colors;
   flow_colors_ = preset.flow_colors;
+  precomputed_on_surface_ = preset.on_surface;
+  precomputed_inverse_on_surface_ = preset.inverse_on_surface;
   version_++;
   trace_version_++;
   flow_version_++;
@@ -84,6 +86,11 @@ absl::Status ColorPalette::SetColor(ColorPalette::Key key, ImU32 color) {
     return absl::InvalidArgumentError(absl::StrCat("Color not found: ", key));
   }
   colors_[key] = color;
+  if (key == Key::kOnSurface) {
+    precomputed_on_surface_ = color;
+  } else if (key == Key::kInverseOnSurface) {
+    precomputed_inverse_on_surface_ = color;
+  }
   version_++;
   return absl::OkStatus();
 }

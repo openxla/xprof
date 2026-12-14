@@ -157,6 +157,11 @@ class ColorPalette {
   absl::StatusOr<ImU32> GetColor(Key key) const;
   absl::StatusOr<ImU32> GetTraceColor(int index) const;
   absl::Span<const ImU32> GetTraceColors() const { return trace_colors_; }
+  // Returns a contrasting text color using cached surface colors.
+  ImU32 GetTextColorForBackground(ImU32 bg_color) const {
+    return GetTextColorForContrast(bg_color, precomputed_on_surface_,
+                                   precomputed_inverse_on_surface_);
+  }
   absl::StatusOr<ImU32> GetFlowColor(int index) const;
   absl::Span<const ImU32> GetFlowColors() const { return flow_colors_; }
 
@@ -186,6 +191,8 @@ class ColorPalette {
   absl::flat_hash_map<Key, ImU32> colors_;
   absl::InlinedVector<ImU32, kMaxColors> trace_colors_;
   absl::InlinedVector<ImU32, kMaxColors> flow_colors_;
+  ImU32 precomputed_on_surface_ = kOnSurfaceColor;
+  ImU32 precomputed_inverse_on_surface_ = kInverseOnSurfaceColor;
 };
 
 }  // namespace traceviewer

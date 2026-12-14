@@ -1,10 +1,12 @@
 #include "frontend/app/components/trace_viewer_v2/timeline/timeline.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <functional>
 #include <iterator>
 #include <limits>
@@ -16,6 +18,7 @@
 #include <vector>
 
 #include "absl/algorithm/container.h"
+#include "absl/base/attributes.h"
 #include "absl/base/nullability.h"
 #include "absl/container/flat_hash_map.h"
 #include "absl/container/flat_hash_set.h"
@@ -64,6 +67,138 @@ void StripLeadingPercent(std::string& name) {
   if (absl::StartsWith(name, "%")) {
     name.erase(0, 1);
   }
+}
+
+constexpr absl::string_view kEllipsis = "...";
+constexpr size_t kEventTextStackBufferSize = 512;
+// Space reserved for "..." plus the trailing NUL terminator.
+constexpr size_t kEllipsisAndNulSize = kEllipsis.size() + 1;
+
+// Reads a glyph advance from baked->IndexAdvanceX, falling back if unbaked.
+inline float GetBakedCharAdvance(ImFontBaked* absl_nonnull baked,
+                                 unsigned int codepoint) {
+  if (codepoint < static_cast<unsigned int>(baked->IndexAdvanceX.Size)) {
+    const float advance = baked->IndexAdvanceX.Data[codepoint];
+    if (advance >= 0.0f) return advance;
+  }
+  return baked->GetCharAdvance(static_cast<ImWchar>(codepoint));
+}
+
+// Formats prefix + "..." into buf (NUL-terminated), or returns "" if empty.
+inline absl::string_view FormatTruncatedText(absl::string_view prefix,
+                                             char* absl_nonnull buf,
+                                             size_t buf_size) {
+  if (prefix.empty()) return "";
+  DCHECK_LE(prefix.size() + kEllipsisAndNulSize, buf_size);
+  std::memcpy(buf, prefix.data(), prefix.size());
+  std::memcpy(buf + prefix.size(), kEllipsis.data(), kEllipsis.size());
+  buf[prefix.size() + kEllipsis.size()] = '\0';
+  return absl::string_view(buf, prefix.size() + kEllipsis.size());
+}
+
+struct TextFitResult {
+  bool fits_entirely = false;
+  size_t fit_len = 0;
+};
+
+// Headless fallback text-fit measurement using `get_text_size` (binary search
+// plus UTF-8 codepoint boundary backup) when no baked ImGui font is active.
+TextFitResult FindFittingPrefixWithTextSize(
+    absl::string_view event_name, Pixel available_width,
+    size_t max_prefix_bytes,
+    absl::FunctionRef<ImVec2(absl::string_view)> get_text_size) {
+  const Pixel text_width = get_text_size(event_name).x;
+  if (text_width <= available_width) {
+    return TextFitResult{.fits_entirely = true};
+  }
+  const Pixel ellipsis_width = get_text_size(kEllipsis).x;
+  if (available_width <= ellipsis_width || max_prefix_bytes == 0) {
+    return TextFitResult{};
+  }
+  size_t low = 1;
+  size_t high = std::min(event_name.size() - 1, max_prefix_bytes);
+  size_t fit_len = 0;
+  while (low <= high) {
+    const size_t mid = low + (high - low) / 2;
+    if (get_text_size(absl::string_view(event_name.data(), mid)).x +
+            ellipsis_width <=
+        available_width) {
+      fit_len = mid;
+      low = mid + 1;
+    } else {
+      high = mid - 1;
+    }
+  }
+  while (fit_len > 0 &&
+         (static_cast<unsigned char>(event_name[fit_len]) & 0xC0) == 0x80) {
+    --fit_len;
+  }
+  return TextFitResult{.fits_entirely = false, .fit_len = fit_len};
+}
+
+// Single-pass UTF-8 glyph-advance measurement against an active baked ImGui
+// font. Deliberately bypasses `Timeline::GetTextSize()` during live ImGui
+// frames to avoid O(log N) full-string re-measurement per label; keep the `\r`
+// skip, max-line-width across `\n`, and `std::ceil` rounding in sync with
+// `ImFont::CalcTextSizeA` / `ImGui::CalcTextSize` so truncation and
+// `CalculateEventTextRect` centering agree across ImGui upgrades.
+TextFitResult FindFittingPrefixWithBakedFont(ImFontBaked& baked,
+                                             float font_size,
+                                             absl::string_view text,
+                                             Pixel available_width,
+                                             size_t max_prefix_bytes) {
+  DCHECK_GT(baked.Size, 0.0f);
+  const float font_scale = font_size / baked.Size;
+  const float ellipsis_width =
+      std::ceil(GetBakedCharAdvance(&baked, '.') * font_scale * 3.0f);
+
+  const char* const text_begin = text.data();
+  const char* const text_end = text_begin + text.size();
+  const char* s = text_begin;
+  const char* fit_end = text_begin;
+  float line_width = 0.0f;
+  float max_line_width = 0.0f;
+  float ceiled_width = 0.0f;
+
+  while (s < text_end) {
+    unsigned int c = static_cast<unsigned char>(*s);
+    const char* const next_s =
+        (c < 0x80) ? (s + 1) : (s + ImTextCharFromUtf8(&c, s, text_end));
+    if (c == '\r') {
+      s = next_s;
+      continue;
+    }
+    if (c == '\n') {
+      max_line_width = std::max(max_line_width, line_width);
+      line_width = 0.0f;
+    } else {
+      line_width += GetBakedCharAdvance(&baked, c) * font_scale;
+    }
+    ceiled_width = std::ceil(std::max(max_line_width, line_width));
+    if (ceiled_width + ellipsis_width <= available_width &&
+        static_cast<size_t>(next_s - text_begin) <= max_prefix_bytes) {
+      fit_end = next_s;
+    }
+    s = next_s;
+    if (ceiled_width > available_width) break;
+  }
+
+  if (ceiled_width <= available_width) {
+    return TextFitResult{.fits_entirely = true};
+  }
+  if (available_width <= ellipsis_width) {
+    return TextFitResult{};
+  }
+  return TextFitResult{.fits_entirely = false,
+                       .fit_len = static_cast<size_t>(fit_end - text_begin)};
+}
+
+// Checks whether event_indices aliases the full level span for MIP reuse.
+inline bool MatchesLevelEventsForMip(absl::Span<const int> full_level_events,
+                                     absl::Span<const int> event_indices) {
+  return event_indices.size() == full_level_events.size() &&
+         (event_indices.empty() ||
+          event_indices.data() == full_level_events.data());
 }
 
 std::vector<Timeline::LevelMipTile>::const_iterator
@@ -4216,6 +4351,11 @@ void Timeline::Draw() {
 
     const Pixel group_top = GetGroupTop(group_ptr);
     if (group_top > scroll_y + window_height) {
+      if (!layout_transition_.active) {
+        // NOMUTANTS(SBR): Equivalent viewport-culling early exit; group_top is
+        // monotonically non-decreasing when !layout_transition_.active.
+        break;
+      }
       continue;
     }
     const Pixel group_bottom = GetGroupBottom(group_ptr);
@@ -5173,46 +5313,46 @@ ImVec2 Timeline::CalculateEventTextRect(absl::string_view event_name,
   const Pixel text_y = event_rect.top + (event_height - text_size.y) * 0.5f;
 
   // Ensure the text starts at least at the left boundary of the event rect.
-  // ImGui's PushClipRect in DrawEventName will handle the right boundary
+  // The CPU fine clip rect in DrawEventName will handle the right boundary
   // clipping.
   const Pixel text_x_clipped = std::max(text_x, event_rect.left);
 
   return ImVec2(text_x_clipped, text_y);
 }
 
-std::string Timeline::GetTextForDisplay(absl::string_view event_name,
-                                        Pixel available_width) const {
-  const Pixel text_width = GetTextSize(event_name).x;
+absl::string_view Timeline::GetTextForDisplay(
+    absl::string_view event_name ABSL_ATTRIBUTE_LIFETIME_BOUND,
+    Pixel available_width,
+    char* absl_nullable buf ABSL_ATTRIBUTE_LIFETIME_BOUND,
+    size_t buf_size) const {
+  if (buf == nullptr || buf_size == 0) return "";
+  if (event_name.empty() || !(available_width > 0.0f)) return "";
 
-  if (text_width > available_width) {
-    // Truncate text with "..." at the end
-    const Pixel ellipsis_width = GetTextSize("...").x;
-    if (available_width <= ellipsis_width) {
-      return "";
+  ImFontBaked* baked = nullptr;
+  float font_size = 0.0f;
+  if (ImGui::GetCurrentContext() != nullptr) {
+    ImFont* const font = ImGui::GetFont();
+    font_size = ImGui::GetFontSize();
+    if (font != nullptr && font_size > 0.0f) {
+      baked = font->GetFontBaked(font_size);
     }
-
-    // Binary search for the longest prefix that fits within the available
-    // width.
-    int low = 0, high = event_name.length(), fit_len = 0;
-    while (low <= high) {
-      const int mid = low + (high - low) / 2;
-      if (GetTextSize(absl::string_view(event_name.data(), mid)).x +
-              ellipsis_width <=
-          available_width) {
-        fit_len = mid;
-        low = mid + 1;
-      } else {
-        high = mid - 1;
-      }
-    }
-
-    if (fit_len == 0) {
-      return "";
-    }
-
-    return absl::StrCat(event_name.substr(0, fit_len), "...");
   }
-  return std::string(event_name);
+  const size_t max_prefix_bytes =
+      (buf_size > kEllipsisAndNulSize) ? (buf_size - kEllipsisAndNulSize) : 0;
+  // Deliberately bypass `GetTextSize()` when a baked ImGui font is active so
+  // hot flame-chart draws measure each label in a single pass; see
+  // `FindFittingPrefixWithBakedFont` for the ImGui parity invariants.
+  const TextFitResult fit =
+      (baked != nullptr)
+          ? FindFittingPrefixWithBakedFont(*baked, font_size, event_name,
+                                           available_width, max_prefix_bytes)
+          : FindFittingPrefixWithTextSize(
+                event_name, available_width, max_prefix_bytes,
+                [this](absl::string_view s) { return GetTextSize(s); });
+  if (fit.fits_entirely) {
+    return event_name;
+  }
+  return FormatTruncatedText(event_name.substr(0, fit.fit_len), buf, buf_size);
 }
 
 Microseconds Timeline::PixelToTime(Pixel pixel_offset,
@@ -6243,23 +6383,38 @@ void Timeline::DrawEventName(absl::string_view event_name,
   }
 
   const Pixel available_width = event_rect.right - event_rect.left;
+  if (!(available_width >= kMinTextWidth)) {
+    return;
+  }
 
-  if (available_width >= kMinTextWidth) {
-    const std::string text_display =
-        GetTextForDisplay(event_name, available_width);
+  std::array<char, kEventTextStackBufferSize> buf;
+  const absl::string_view text_display =
+      GetTextForDisplay(event_name, available_width, buf.data(), buf.size());
+  if (text_display.empty()) {
+    return;
+  }
 
-    if (!text_display.empty()) {
-      const ImVec2 text_pos = CalculateEventTextRect(text_display, event_rect);
-
-      // Push a clipping rectangle to ensure the text is only drawn within the
-      // bounds of the event_rect. This prevents text from overflowing visually.
-      draw_list->PushClipRect(ImVec2(event_rect.left, event_rect.top),
-                              ImVec2(event_rect.right, event_rect.bottom),
-                              /*intersect_with_current_clip_rect=*/true);
-      draw_list->AddText(text_pos, text_color, text_display.c_str());
-      draw_list->PopClipRect();
+  if constexpr (sizeof(ImDrawIdx) == 2) {
+    constexpr size_t kVerticesPerGlyph = 4;
+    constexpr size_t kMax16BitVertices = size_t{1} << 16;
+    const bool allows_vtx_offset =
+        (draw_list->Flags & ImDrawListFlags_AllowVtxOffset) != 0;
+    if (!allows_vtx_offset && static_cast<size_t>(draw_list->_VtxCurrentIdx) +
+                                      text_display.size() * kVerticesPerGlyph >=
+                                  kMax16BitVertices) {
+      return;
     }
   }
+
+  const ImVec2 text_pos = CalculateEventTextRect(text_display, event_rect);
+  // Pass event_rect as a CPU fine clip rect; ImDrawList::AddText intersects
+  // it with the active clip rect without splitting the draw command.
+  const ImVec4 cpu_fine_clip_rect(event_rect.left, event_rect.top,
+                                  event_rect.right, event_rect.bottom);
+  draw_list->AddText(ImGui::GetFont(), ImGui::GetFontSize(), text_pos,
+                     text_color, text_display.data(),
+                     text_display.data() + text_display.size(),
+                     /*wrap_width=*/0.0f, &cpu_fine_clip_rect);
 }
 
 void Timeline::DrawEventTextOnly(int event_index, const EventRect& rect,
@@ -6270,14 +6425,7 @@ void Timeline::DrawEventTextOnly(int event_index, const EventRect& rect,
     return;
   }
   const ImU32 event_color = GetEventColor(group, event_index);
-  const ImU32 on_surface_color =
-      palette_.GetColor(ColorPalette::Key::kOnSurface)
-          .value_or(kOnSurfaceColor);
-  const ImU32 inverse_on_surface_color =
-      palette_.GetColor(ColorPalette::Key::kInverseOnSurface)
-          .value_or(kInverseOnSurfaceColor);
-  const ImU32 text_color = GetTextColorForContrast(
-      event_color, on_surface_color, inverse_on_surface_color);
+  const ImU32 text_color = palette_.GetTextColorForBackground(event_color);
   DrawEventName(GetEventName(group, event_index), rect, draw_list, text_color);
 }
 
@@ -6458,14 +6606,7 @@ void Timeline::DrawEvent(int group_index, int event_index,
       }
     }
 
-    const ImU32 on_surface_color =
-        palette_.GetColor(ColorPalette::Key::kOnSurface)
-            .value_or(kOnSurfaceColor);
-    const ImU32 inverse_on_surface_color =
-        palette_.GetColor(ColorPalette::Key::kInverseOnSurface)
-            .value_or(kInverseOnSurfaceColor);
-    const ImU32 text_color = GetTextColorForContrast(
-        event_color, on_surface_color, inverse_on_surface_color);
+    const ImU32 text_color = palette_.GetTextColorForBackground(event_color);
     DrawEventName(event_name, rect, draw_list, text_color);
   }
 }
@@ -6480,37 +6621,33 @@ void Timeline::DrawEventsForLevel(int group_index,
     return;
   }
 
-  int candidate_level = -1;
+  int global_level = -1;
   if (group_index >= 0 &&
       static_cast<size_t>(group_index) < timeline_data_.groups.size()) {
     const int candidate =
         timeline_data_.groups[group_index].start_level + level_in_group;
     if (candidate >= 0 && candidate < timeline_data_.total_levels()) {
-      candidate_level = candidate;
+      global_level = candidate;
     }
   }
-  const bool is_contiguous =
-      event_indices.empty() && timeline_data_.HasContiguousLevelOrder() &&
-      candidate_level >= 0 &&
-      candidate_level <
-          static_cast<int>(timeline_data_.level_offsets.size()) - 1;
-  int global_level = -1;
-  if (is_contiguous) {
-    global_level = candidate_level;
-  } else if (candidate_level >= 0 &&
-             ((event_indices.empty() &&
-               timeline_data_.level_events(candidate_level).empty()) ||
-              (timeline_data_.level_events(candidate_level).data() ==
-                   event_indices.data() &&
-               timeline_data_.level_events(candidate_level).size() ==
-                   event_indices.size()))) {
-    global_level = candidate_level;
-  }
-  if (global_level < 0 && !event_indices.empty()) {
+  const bool is_contiguous = event_indices.empty() &&
+                             timeline_data_.HasContiguousLevelOrder() &&
+                             global_level >= 0;
+  bool matches_mip_level =
+      is_contiguous ||
+      (global_level >= 0 &&
+       MatchesLevelEventsForMip(timeline_data_.level_events(global_level),
+                                event_indices));
+  if (!matches_mip_level && !event_indices.empty()) {
     const int sample_idx = event_indices.front();
     if (sample_idx >= 0) {
-      global_level =
+      const int inferred_level =
           timeline_data_.GetEntryLevelSafe(static_cast<size_t>(sample_idx));
+      if (inferred_level >= 0 && inferred_level != global_level) {
+        global_level = inferred_level;
+        matches_mip_level = MatchesLevelEventsForMip(
+            timeline_data_.level_events(global_level), event_indices);
+      }
     }
   }
   const Group* const grp =
@@ -6537,7 +6674,7 @@ void Timeline::DrawEventsForLevel(int group_index,
 
   const size_t visible_count = last_idx - first_idx;
   if (search_query_lower_.empty() && px_per_time_unit > 0.0) {
-    if (global_level >= 0 &&
+    if (matches_mip_level &&
         static_cast<size_t>(global_level) < level_mip_pyramids_.size() &&
         level_mip_pyramids_[global_level].has_pyramid &&
         (level_mip_pyramids_[global_level].raw_events_compacted ||
@@ -6811,12 +6948,7 @@ void Timeline::DrawEventsForLevel(int group_index,
     if (global_level >= 0 &&
         static_cast<size_t>(global_level) < level_mip_pyramids_.size()) {
       const LevelMipPyramid& pyramid = level_mip_pyramids_[global_level];
-      const absl::Span<const int> full_lvl_events =
-          timeline_data_.level_events(global_level);
-      const bool matches_full_level =
-          is_contiguous || (event_indices.data() == full_lvl_events.data() &&
-                            event_indices.size() == full_lvl_events.size());
-      if (pyramid.raw_gpu_instance_offset != UINT32_MAX && matches_full_level) {
+      if (pyramid.raw_gpu_instance_offset != UINT32_MAX && matches_mip_level) {
         const Pixel y_top =
             pos.y + level_in_group * (event_height + padding_bottom);
         const Pixel y_bottom = y_top + event_height;
@@ -6895,6 +7027,7 @@ void Timeline::DrawEventsForLevel(int group_index,
   }
 
   Pixel last_drawn_right = -std::numeric_limits<Pixel>::infinity();
+  Pixel last_instant_px_col = -std::numeric_limits<Pixel>::infinity();
   for (size_t k = first_idx; k < last_idx; ++k) {
     const int event_index = events[k];
     if (event_index < 0 || static_cast<size_t>(event_index) >= total_events) {
@@ -6914,7 +7047,14 @@ void Timeline::DrawEventsForLevel(int group_index,
     const bool matches_search = !search_query_lower_.empty() &&
                                 matching_event_indices_.contains(event_index);
 
-    if (!is_instant && !is_selected && !matches_search) {
+    if (is_instant) {
+      const Pixel px_col =
+          std::floor(TimeToScreenX(start, pos.x, px_per_time_unit));
+      if (!is_selected && !matches_search && px_col == last_instant_px_col) {
+        continue;
+      }
+      last_instant_px_col = px_col;
+    } else if (!is_selected && !matches_search) {
       const Pixel raw_left = TimeToScreenX(start, pos.x, px_per_time_unit);
       const Pixel raw_right = TimeToScreenX(end, pos.x, px_per_time_unit);
       if (raw_left < last_drawn_right && raw_right <= last_drawn_right + 0.5f) {
@@ -7122,12 +7262,29 @@ void Timeline::DrawCounterTrack(int group_index, const CounterData& data,
   const Pixel clip_left = draw_list->GetClipRectMin().x;
   const Pixel clip_right = draw_list->GetClipRectMax().x;
 
+  const Microseconds vis_start = visible_range().start();
+  const Microseconds vis_end = visible_range().end();
+
+  const std::vector<Microseconds>::const_iterator it_start =
+      absl::c_lower_bound(data.timestamps, vis_start);
+  const size_t start_idx =
+      (it_start == data.timestamps.begin())
+          ? 0
+          : static_cast<size_t>(it_start - data.timestamps.begin() - 1);
+
+  const std::vector<Microseconds>::const_iterator it_end =
+      absl::c_upper_bound(data.timestamps, vis_end);
+  const size_t end_idx =
+      std::min(static_cast<size_t>(it_end - data.timestamps.begin()) + 1,
+               data.timestamps.size() - 1);
+
+  constexpr Pixel kCounterMinBarWidthPx = 1.0f;
   Pixel pending_x1 = 0.0f;
   Pixel pending_x2 = 0.0f;
   Pixel pending_min_y = y_base;
   bool has_pending = false;
 
-  for (size_t i = 0; i < data.timestamps.size() - 1; ++i) {
+  for (size_t i = start_idx; i < end_idx; ++i) {
     Pixel x1 = TimeToScreenX(data.timestamps[i], pos.x, px_per_time_unit_val);
     Pixel x2 =
         TimeToScreenX(data.timestamps[i + 1], pos.x, px_per_time_unit_val);
@@ -7136,20 +7293,18 @@ void Timeline::DrawCounterTrack(int group_index, const CounterData& data,
     const Pixel y = ComputeCounterValueY(data.values[i], data.min_value, pos.y,
                                          height, y_ratio);
 
-    if (x2 - x1 < 0.5f) {
-      if (!has_pending) {
-        pending_x1 = x1;
-        pending_x2 = std::max(x2, x1 + 1.0f);
-        pending_min_y = y;
-        has_pending = true;
-      } else if (x1 <= pending_x2) {
+    if (x2 - x1 < kCounterMinBarWidthPx) {
+      if (has_pending && x1 < pending_x1 + kCounterMinBarWidthPx) {
         pending_x2 = std::max(pending_x2, x2);
         pending_min_y = std::min(pending_min_y, y);
       } else {
-        painter.DrawBar(pending_x1, pending_x2, pending_min_y);
+        if (has_pending) {
+          painter.DrawBar(pending_x1, pending_x2, pending_min_y);
+        }
         pending_x1 = x1;
-        pending_x2 = std::max(x2, x1 + 1.0f);
+        pending_x2 = x1 + kCounterMinBarWidthPx;
         pending_min_y = y;
+        has_pending = true;
       }
       continue;
     }

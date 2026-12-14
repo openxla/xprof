@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <vector>
 
 #include <gmock/gmock.h>
@@ -257,6 +258,107 @@ TEST(ColorsTest,
           << "Palette: " << name;
     }
   }
+}
+
+TEST(ColorPaletteTest,
+     GetTextColorForBackgroundUpdatesOnSurfaceAndPresetMutations) {
+  constexpr ImU32 kWhite = 0xFFFFFFFF;
+  constexpr ImU32 kBlack = 0xFF000000;
+  // Mid-gray has WCAG contrast >= 4.5 against both white and black, so
+  // GetTextColorForContrast must select the primary kOnSurface color.
+  constexpr ImU32 kMidGray = 0xFF767676;
+
+  ColorPalette palette = ColorPalette::Default();
+  EXPECT_EQ(palette.GetTextColorForBackground(kWhite), kOnSurfaceColor);
+  EXPECT_EQ(palette.GetTextColorForBackground(kBlack), kInverseOnSurfaceColor);
+
+  // Updating surface colors in light mode must refresh precomputed contrast
+  // text colors immediately.
+  EXPECT_TRUE(palette.SetColor(ColorPalette::Key::kOnSurface, kBlack).ok());
+  EXPECT_TRUE(
+      palette.SetColor(ColorPalette::Key::kInverseOnSurface, kWhite).ok());
+  EXPECT_EQ(palette.GetTextColorForBackground(kWhite), kBlack);
+  EXPECT_EQ(palette.GetTextColorForBackground(kBlack), kWhite);
+  EXPECT_EQ(palette.GetTextColorForBackground(kMidGray), kBlack);
+
+  // Flipping to dark-mode surface colors must invert contrast selection.
+  EXPECT_TRUE(palette.SetColor(ColorPalette::Key::kOnSurface, kWhite).ok());
+  EXPECT_TRUE(
+      palette.SetColor(ColorPalette::Key::kInverseOnSurface, kBlack).ok());
+  EXPECT_EQ(palette.GetTextColorForBackground(kBlack), kWhite);
+  EXPECT_EQ(palette.GetTextColorForBackground(kWhite), kBlack);
+  EXPECT_EQ(palette.GetTextColorForBackground(kMidGray), kWhite);
+
+  // Trace and flow color mutations should succeed without corrupting cached
+  // surface text colors.
+  EXPECT_TRUE(palette.SetTraceColor(0, kBlack).ok());
+  EXPECT_TRUE(palette.PushTraceColor(kWhite).ok());
+  EXPECT_TRUE(palette.PopTraceColor().ok());
+  EXPECT_TRUE(palette.SetFlowColor(0, kBlack).ok());
+  EXPECT_TRUE(palette.PushFlowColor(kWhite).ok());
+  EXPECT_TRUE(palette.PopFlowColor().ok());
+  EXPECT_EQ(palette.GetTextColorForBackground(kBlack), kWhite);
+  EXPECT_EQ(palette.GetTextColorForBackground(kWhite), kBlack);
+
+  // Updating a non-surface color must increment version without perturbing
+  // cached surface text contrast colors.
+  const uint64_t version_before = palette.GetVersion();
+  EXPECT_TRUE(
+      palette.SetColor(ColorPalette::Key::kBackground, 0xFF123456).ok());
+  EXPECT_EQ(palette.GetVersion(), version_before + 1);
+  EXPECT_EQ(palette.GetTextColorForBackground(kBlack), kWhite);
+  EXPECT_EQ(palette.GetTextColorForBackground(kWhite), kBlack);
+
+  // Loading a preset must restore precomputed surface colors to the preset.
+  EXPECT_TRUE(palette.FromPreset("Default").ok());
+  EXPECT_EQ(palette.GetTextColorForBackground(kWhite), kOnSurfaceColor);
+  EXPECT_EQ(palette.GetTextColorForBackground(kBlack), kInverseOnSurfaceColor);
+}
+
+TEST(ColorPaletteTest,
+     GetTextColorForBackgroundUpdatesOnDraculaAndCustomPresets) {
+  constexpr ImU32 kWhite = 0xFFFFFFFF;
+  constexpr ImU32 kBlack = 0xFF000000;
+
+  // Loading the dark-mode Dracula preset must update cached surface colors
+  // away from the default light-mode surface initializers.
+  const ColorPalette::Preset& dracula_preset = kPresetPalettes.at("Dracula");
+  ColorPalette palette = ColorPalette::Default();
+  EXPECT_TRUE(palette.FromPreset("Dracula").ok());
+  EXPECT_NE(dracula_preset.on_surface, kOnSurfaceColor);
+  EXPECT_NE(dracula_preset.inverse_on_surface, kInverseOnSurfaceColor);
+  EXPECT_EQ(palette.GetTextColorForBackground(kBlack),
+            dracula_preset.on_surface);
+  EXPECT_EQ(palette.GetTextColorForBackground(kWhite),
+            dracula_preset.inverse_on_surface);
+
+  // Constructing ColorPalette from a custom Preset must initialize cached
+  // surface colors directly from the preset.
+  constexpr ImU32 kCustomLightText = 0xFFEFEFEF;
+  constexpr ImU32 kCustomDarkText = 0xFF101010;
+  ColorPalette::Preset dark_custom = ColorPalette::Preset::Default();
+  dark_custom.on_surface = kCustomLightText;
+  dark_custom.inverse_on_surface = kCustomDarkText;
+  ColorPalette custom_palette(dark_custom);
+  EXPECT_EQ(custom_palette.GetTextColorForBackground(kBlack), kCustomLightText);
+  EXPECT_EQ(custom_palette.GetTextColorForBackground(kWhite), kCustomDarkText);
+
+  // Copy assignment between ColorPalettes must propagate cached surface colors.
+  ColorPalette copied_palette = ColorPalette::Default();
+  copied_palette = custom_palette;
+  EXPECT_EQ(copied_palette.GetTextColorForBackground(kBlack), kCustomLightText);
+  EXPECT_EQ(copied_palette.GetTextColorForBackground(kWhite), kCustomDarkText);
+
+  // Assigning a new Preset via operator=(const Preset&) must refresh cached
+  // surface colors immediately.
+  constexpr ImU32 kAltDarkText = 0xFF141414;
+  constexpr ImU32 kAltLightText = 0xFFECECEC;
+  ColorPalette::Preset light_custom = ColorPalette::Preset::Default();
+  light_custom.on_surface = kAltDarkText;
+  light_custom.inverse_on_surface = kAltLightText;
+  custom_palette = light_custom;
+  EXPECT_EQ(custom_palette.GetTextColorForBackground(kWhite), kAltDarkText);
+  EXPECT_EQ(custom_palette.GetTextColorForBackground(kBlack), kAltLightText);
 }
 
 }  // namespace

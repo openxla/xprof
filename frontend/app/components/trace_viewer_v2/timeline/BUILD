@@ -235,6 +235,23 @@ cc_test(
 )
 
 cc_test(
+    name = "timeline_mip_renderer_test",
+    srcs = ["timeline_mip_renderer_test.cc"],
+    deps = [
+        ":constants",
+        ":timeline",
+        ":timeline_test_fixture",
+        "@com_google_absl//absl/algorithm:container",
+        "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/strings:string_view",
+        "@com_google_absl//absl/types:span",
+        "@com_google_googletest//:gtest_main",
+        "@imgui",
+        "@org_xprof//frontend/app/components/trace_viewer_v2/color:colors",
+    ],
+)
+
+cc_test(
     name = "timeline_hlo_dependencies_test",
     srcs = ["timeline_hlo_dependencies_test.cc"],
     deps = [

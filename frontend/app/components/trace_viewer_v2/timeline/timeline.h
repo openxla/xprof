@@ -1621,8 +1621,17 @@ class Timeline {
                                 const EventRect& event_rect) const;
 
   // Returns text truncated with ellipsis if it's wider than available_width.
-  std::string GetTextForDisplay(absl::string_view event_name,
-                                float available_width) const;
+  // When `event_name` fits within `available_width`, returns a zero-copy view
+  // into `event_name` directly without writing to `buf` (not guaranteed
+  // null-terminated). When truncation is required, writes `prefix + "..."`
+  // (null-terminated) into `buf` with the prefix capped at `buf_size - 4` bytes
+  // and returns a view into `buf` (returning "" if `buf == nullptr`,
+  // `buf_size == 0`, or truncation is required with `buf_size <= 4`).
+  absl::string_view GetTextForDisplay(
+      absl::string_view event_name ABSL_ATTRIBUTE_LIFETIME_BOUND,
+      float available_width,
+      char* absl_nullable buf ABSL_ATTRIBUTE_LIFETIME_BOUND,
+      size_t buf_size) const;
 
   // Converts a pixel offset relative to the start of the visible range to a
   // time.
@@ -1787,6 +1796,12 @@ class Timeline {
   std::array<float, 4> gpu_flame_instance_times_for_test(size_t index) const {
     const CachedGpuFlameInstance& inst = gpu_flame_instances_.at(index);
     return {inst.start_hi, inst.start_lo, inst.end_hi, inst.end_lo};
+  }
+  void draw_event_name_for_test(absl::string_view event_name,
+                                const EventRect& rect,
+                                ImDrawList* absl_nonnull draw_list,
+                                ImU32 text_color) const {
+    DrawEventName(event_name, rect, draw_list, text_color);
   }
   struct LevelMipTile {
     Microseconds min_start = 0.0;

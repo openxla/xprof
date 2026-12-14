@@ -1585,9 +1585,12 @@ def stage_synthesized_runs(
   for gpu_trace in gpu_candidates:
     if gpu_trace.is_file() and not (staged_dir / "gpu-training").exists():
       (staged_dir / "gpu-training").mkdir(parents=True, exist_ok=True)
-      (staged_dir / "gpu-training" / "gpu-node-1.xplane.pb").symlink_to(
-          gpu_trace.resolve()
-      )
+      dst_gpu = staged_dir / "gpu-training" / "gpu-node-1.xplane.pb"
+      src_gpu = gpu_trace.resolve()
+      try:
+        os.link(src_gpu, dst_gpu)
+      except OSError:
+        shutil.copy2(src_gpu, dst_gpu)
       break
 
   if not (staged_dir / "tpu-serving").exists():

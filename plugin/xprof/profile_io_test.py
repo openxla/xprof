@@ -70,8 +70,24 @@ class GetFileSystemTest(parameterized.TestCase):
       fs = profile_io.get_file_system('gs://my-bucket/path')
       self.assertIsInstance(fs, profile_io.LocalFileSystem)
 
+  @parameterized.named_parameters(
+      ('named_pb', 'host0.xplane.pb', True),
+      ('named_riegeli', 'host1.xplane.riegeli', True),
+      ('bare_pb', 'xplane.pb', True),
+      ('bare_riegeli', 'xplane.riegeli', True),
+      ('dot_pb', '.xplane.pb', True),
+      ('dot_riegeli', '.xplane.riegeli', True),
+      ('no_dot_prefix_pb', 'notxplane.pb', False),
+      ('no_dot_prefix_riegeli', 'my_xplane.riegeli', False),
+      ('extra_suffix', 'xplane.pb.bak', False),
+      ('hlo_proto', 'module.hlo_proto.pb', False),
+      ('empty', '', False),
+  )
+  def test_is_xplane_filename(self, basename, expected):
+    self.assertEqual(profile_io.is_xplane_filename(basename), expected)
 
-class LocalFileSystemTest(absltest.TestCase):
+
+class LocalFileSystemTest(parameterized.TestCase):
   """Tests for LocalFileSystem."""
 
   def setUp(self):
@@ -80,32 +96,60 @@ class LocalFileSystemTest(absltest.TestCase):
     self.fs = profile_io.LocalFileSystem()
 
   def test_get_xplane_basenames(self):
-    """Checks that it returns only .xplane.pb and .xplane.riegeli basenames."""
+    """Checks that it returns named and hostless XPlane basenames."""
     self.temp_dir.create_file('1.xplane.pb', content='test')
     self.temp_dir.create_file('2.txt', content='test2')
     self.temp_dir.create_file('3.xplane.riegeli', content='test3')
+    self.temp_dir.create_file('xplane.pb', content='bare_pb')
+    self.temp_dir.create_file('.xplane.pb', content='dot_pb')
+    self.temp_dir.create_file('xplane.riegeli', content='bare_riegeli')
+    self.temp_dir.create_file('.xplane.riegeli', content='dot_riegeli')
+    self.temp_dir.create_file('notxplane.pb', content='skip')
     basenames = self.fs.get_xplane_basenames(self.temp_dir.full_path)
-    self.assertCountEqual(basenames, ['1.xplane.pb', '3.xplane.riegeli'])
+    self.assertCountEqual(
+        basenames,
+        [
+            '1.xplane.pb',
+            '3.xplane.riegeli',
+            'xplane.pb',
+            '.xplane.pb',
+            'xplane.riegeli',
+            '.xplane.riegeli',
+        ],
+    )
 
   def test_get_xplane_basenames_oserror(self):
-    """Checks that OSError in glob is handled gracefully and returns empty list."""
+    """Checks that OSError in iterdir is handled gracefully and returns empty list."""
     mock_epath = mock.MagicMock()
     mock_path = mock_epath.Path.return_value
-    mock_path.glob.side_effect = OSError('permission denied')
+    mock_path.iterdir.side_effect = OSError('permission denied')
     fs = profile_io.LocalFileSystem(epath_module=mock_epath)
     self.assertEqual(fs.get_xplane_basenames('/some/path'), [])
 
   def test_dir_has_xplane_files(self):
-    """Checks for the presence of .xplane.pb files."""
+    """Checks for the presence of named and hostless XPlane files."""
+    self.assertFalse(self.fs.dir_has_xplane_files(self.temp_dir.full_path))
+    self.temp_dir.create_file('notxplane.pb', content='ignore')
     self.assertFalse(self.fs.dir_has_xplane_files(self.temp_dir.full_path))
     self.temp_dir.create_file('1.xplane.pb', content='test')
     self.assertTrue(self.fs.dir_has_xplane_files(self.temp_dir.full_path))
+
+  @parameterized.named_parameters(
+      ('bare_pb', 'xplane.pb'),
+      ('dot_pb', '.xplane.pb'),
+      ('bare_riegeli', 'xplane.riegeli'),
+      ('dot_riegeli', '.xplane.riegeli'),
+  )
+  def test_dir_has_xplane_files_hostless_variants(self, filename):
+    subdir = self.create_tempdir()
+    subdir.create_file(filename, content='test')
+    self.assertTrue(self.fs.dir_has_xplane_files(subdir.full_path))
 
   def test_dir_has_xplane_files_oserror(self):
     """Checks that OSError in dir_has_xplane_files is handled gracefully."""
     mock_epath = mock.MagicMock()
     mock_path = mock_epath.Path.return_value
-    mock_path.glob.side_effect = OSError('permission denied')
+    mock_path.iterdir.side_effect = OSError('permission denied')
     fs = profile_io.LocalFileSystem(epath_module=mock_epath)
     self.assertFalse(fs.dir_has_xplane_files('/some/path'))
 
@@ -233,10 +277,14 @@ class LocalFileSystemTest(absltest.TestCase):
     self.temp_dir.create_file('1.xplane.pb', content='test')
     self.temp_dir.create_file('2.txt', content='test2')
     self.temp_dir.create_file('3.xplane.riegeli', content='test3')
+    self.temp_dir.create_file('xplane.pb', content='bare')
+    self.temp_dir.create_file('.xplane.pb', content='dot')
     states = self.fs.get_xplane_file_states(self.temp_dir.full_path)
     self.assertIsNotNone(states)
     self.assertIn('1.xplane.pb', states)
     self.assertIn('3.xplane.riegeli', states)
+    self.assertIn('xplane.pb', states)
+    self.assertIn('.xplane.pb', states)
     self.assertNotIn('2.txt', states)
 
   def test_get_xplane_file_states_oserror_stat(self):
@@ -252,10 +300,10 @@ class LocalFileSystemTest(absltest.TestCase):
       self.assertIsNone(self.fs.get_xplane_file_states(self.temp_dir.full_path))
 
   def test_get_xplane_file_states_oserror_glob(self):
-    """Checks handling OSError inside glob logic."""
+    """Checks handling OSError inside iterdir logic."""
     mock_epath = mock.MagicMock()
     mock_path = mock_epath.Path.return_value
-    mock_path.glob.side_effect = OSError('permission denied')
+    mock_path.iterdir.side_effect = OSError('permission denied')
     fs = profile_io.LocalFileSystem(epath_module=mock_epath)
     self.assertIsNone(fs.get_xplane_file_states('/some/path'))
 
@@ -278,20 +326,29 @@ class GcsFileSystemTest(absltest.TestCase):
     self.fs = profile_io.GcsFileSystem(storage_client=self.mock_client)
 
   def test_get_xplane_basenames(self):
-    """Checks that it returns only .xplane.pb and .xplane.riegeli basenames from GCS."""
+    """Checks that it returns named and hostless XPlane basenames from GCS."""
     mock_blob1 = mock.MagicMock()
     mock_blob1.name = 'path/to/1.xplane.pb'
     mock_blob2 = mock.MagicMock()
     mock_blob2.name = 'path/to/2.txt'
     mock_blob3 = mock.MagicMock()
     mock_blob3.name = 'path/to/3.xplane.riegeli'
+    mock_blob4 = mock.MagicMock()
+    mock_blob4.name = 'path/to/xplane.pb'
+    mock_blob5 = mock.MagicMock()
+    mock_blob5.name = 'path/to/.xplane.riegeli'
+    mock_blob6 = mock.MagicMock()
+    mock_blob6.name = 'path/to/notxplane.pb'
 
     self.mock_client.list_blobs.return_value = MockIterator(
-        [mock_blob1, mock_blob2, mock_blob3]
+        [mock_blob1, mock_blob2, mock_blob3, mock_blob4, mock_blob5, mock_blob6]
     )
 
     basenames = self.fs.get_xplane_basenames('gs://bucket/path')
-    self.assertCountEqual(basenames, ['1.xplane.pb', '3.xplane.riegeli'])
+    self.assertCountEqual(
+        basenames,
+        ['1.xplane.pb', '3.xplane.riegeli', 'xplane.pb', '.xplane.riegeli'],
+    )
 
   def test_get_xplane_basenames_exception(self):
     """Checks exception handling in get_xplane_basenames."""
@@ -305,13 +362,18 @@ class GcsFileSystemTest(absltest.TestCase):
     mock_blob1.md5_hash = 'abcdef'
     mock_blob2 = mock.MagicMock()
     mock_blob2.name = 'path/to/2.txt'  # should be skipped
+    mock_blob3 = mock.MagicMock()
+    mock_blob3.name = 'path/to/xplane.pb'
+    mock_blob3.md5_hash = 'hostlesshash'
 
     self.mock_client.list_blobs.return_value = MockIterator(
-        [mock_blob1, mock_blob2]
+        [mock_blob1, mock_blob2, mock_blob3]
     )
 
     states = self.fs.get_xplane_file_states('gs://bucket/path')
-    self.assertEqual(states, {'1.xplane.pb': 'abcdef'})
+    self.assertEqual(
+        states, {'1.xplane.pb': 'abcdef', 'xplane.pb': 'hostlesshash'}
+    )
 
   def test_get_xplane_file_states_missing_hash(self):
     """Checks handling missing md5 in GCS blobs."""
@@ -335,6 +397,18 @@ class GcsFileSystemTest(absltest.TestCase):
     self.mock_client.list_blobs.return_value = MockIterator([mock_blob])
 
     self.assertTrue(self.fs.dir_has_xplane_files('gs://bucket/path'))
+
+    mock_blob.name = 'path/to/xplane.pb'
+    self.mock_client.list_blobs.return_value = MockIterator([mock_blob])
+    self.assertTrue(self.fs.dir_has_xplane_files('gs://bucket/path'))
+
+    mock_blob.name = 'path/to/.xplane.pb'
+    self.mock_client.list_blobs.return_value = MockIterator([mock_blob])
+    self.assertTrue(self.fs.dir_has_xplane_files('gs://bucket/path'))
+
+    mock_blob.name = 'path/to/notxplane.pb'
+    self.mock_client.list_blobs.return_value = MockIterator([mock_blob])
+    self.assertFalse(self.fs.dir_has_xplane_files('gs://bucket/path'))
 
     mock_blob.name = 'path/to/2.txt'
     self.mock_client.list_blobs.return_value = MockIterator([mock_blob])

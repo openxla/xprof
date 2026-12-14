@@ -49,6 +49,58 @@ When a parent track is collapsed (`expanded = false`),
 exceeds the parent's level) as `visible = false` and skips their vertical
 offset allocation during rendering.
 
+### Persistence of the Collapsed/Expanded State
+
+Data reloads replace the groups, so the expansion state of a track is identified
+by its `ExpandedStateKey` (nesting level, name, parent name, and whether it is
+an async track) instead of its group index. When data is loaded, the data
+provider gets the states to apply instead of the default ones from
+`Timeline::GetExpandedStatesToRestore()`:
+
+-   The states of the tracks in the current data, so that zooming and panning
+    (which refetch data) keep the tracks as they are.
+-   For the other tracks, the states that the user chose, which `Timeline` keeps
+    in `saved_expanded_states_`.
+
+A state that the user chooses while a trace is still loading also applies to the
+rest of that load, even if the track is back in the state that it had before.
+
+`Timeline` records a state in `saved_expanded_states_`, and reports it through
+`set_expanded_states_changed_callback()`, whenever the user changes it: by
+clicking a track, with Collapse/Expand All (which records every process of its
+section), or by navigating to an event in a collapsed track. Default states are
+never recorded, so the tracks that the user did not touch follow the defaults of
+each trace. The key of a sync TEC track depends on whether its process has one
+TEC track or several, so its state is recorded under both keys.
+
+A track with a single level and no child tracks cannot be collapsed: it shows
+its events whatever its state is. So a collapsed state that was saved when the
+track had more levels never hides its events, and navigating to an event in such
+a track does not record its state.
+
+`Application` saves the reported states in `window.localStorage` under
+`xprof_trace_viewer_expanded_states`, and passes the saved states to `Timeline`
+at startup, so that the tracks open as the user left them when the page is
+reloaded. `SavedExpandedStates` (`timeline/saved_expanded_states.h`) holds the
+saved states: it serializes them as text with one line per track, and only keeps
+the 2000 most recently set states, which bounds the size of the text. All
+sessions and browser tabs share the `localStorage` key: a state applies to every
+trace that has a track with the same `ExpandedStateKey`, and `Application` reads
+the saved states again before each save, to keep what another tab saved
+meanwhile.
+
+The saved states differ from the saved track order (section 4) in three ways:
+
+-   The Trace Viewer and the Kernel Viewer share one `localStorage` key. A key
+    includes the name of the parent track, and the two viewers name their
+    processes differently, so their states do not mix.
+-   `Application` passes the saved states to `Timeline` at startup only, not
+    before each trace is loaded. A state that another tab saved applies after
+    the page is reloaded.
+-   An `ExpandedStateKey` has to match exactly. There is no fallback to the same
+    track under a parent with another name, for example a process whose name
+    starts with another host name.
+
 ## 4. Track Reordering
 
 When track reordering is enabled (`Timeline::set_track_reordering_enabled`:

@@ -1447,6 +1447,20 @@ class Timeline {
     track_order_changed_callback_ = std::move(callback);
   }
 
+  // Sets the expansion states that the user chose for tracks earlier, for
+  // example before the page was reloaded. When data is loaded, a track that is
+  // not in the current data gets its state from them, if it has one, instead
+  // of its default state.
+  void set_saved_expanded_states(ExpandedStateMap states) {
+    saved_expanded_states_ = std::move(states);
+  }
+
+  // Returns the expansion states to restore when data is loaded: the states of
+  // the tracks in the current data (see `GetRestoredExpandedStates()`), and
+  // the states that the user chose for other tracks (see
+  // `set_saved_expanded_states()`).
+  ExpandedStateMap GetExpandedStatesToRestore() const;
+
   void set_timeline_player_enabled(bool enabled) {
     timeline_player_enabled_ = enabled;
   }
@@ -3129,6 +3143,9 @@ class Timeline {
   TrackOrder track_order_;
   // See set_track_order_changed_callback().
   TrackOrderChangedCallback track_order_changed_callback_;
+  // The expansion states that the user chose, by track. See
+  // set_saved_expanded_states().
+  ExpandedStateMap saved_expanded_states_;
   // Whether each group has a drag handle (see IsGroupReorderable). Precomputed
   // in UpdateLevelPositions.
   std::vector<bool> group_reorderable_;

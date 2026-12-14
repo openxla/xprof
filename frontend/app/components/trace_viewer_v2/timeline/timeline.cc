@@ -4047,8 +4047,9 @@ bool Timeline::RestoreSavedFullOverview() {
   observed_track_levels_.SyncSingleTecExpandedStates(timeline_data_.groups);
   const std::optional<ScrollAnchor> scroll_anchor = CaptureScrollAnchor();
 
-  const ExpandedStateMap current_expanded =
-      GetRestoredExpandedStates(timeline_data_.groups);
+  // A track of the overview that is not in the current data gets the state
+  // that the user chose for it, if any.
+  const ExpandedStateMap expanded_states = GetExpandedStatesToRestore();
   auto& restored_groups = saved_full_overview_->data.groups;
   for (size_t i = 0; i < restored_groups.size(); ++i) {
     if (restored_groups[i].type != Group::Type::kFlame) {
@@ -4058,7 +4059,7 @@ bool Timeline::RestoreSavedFullOverview() {
     const std::optional<GroupKey> alt_key =
         MakeAlternateTecGroupKey(restored_groups, i, key);
     if (const std::optional<bool> expanded = FindExpandedState(
-            current_expanded, {key, restored_groups[i].is_async}, alt_key);
+            expanded_states, {key, restored_groups[i].is_async}, alt_key);
         expanded.has_value()) {
       restored_groups[i].expanded = *expanded;
     }
@@ -5951,6 +5952,35 @@ void Timeline::ExpandRelatedTracks(int event_index) {
   }
 }
 
+ExpandedStateMap Timeline::GetExpandedStatesToRestore() const {
+  const std::vector<Group>& groups = timeline_data_.groups;
+  ExpandedStateMap states = GetRestoredExpandedStates(groups);
+  // The key of a sync TEC track depends on whether its process has one TEC
+  // track or several. A state saved under its other key would win over its
+  // current state once that changes, so it is left out: the lookup then falls
+  // back to the current key (see `FindExpandedState()`).
+  absl::flat_hash_set<ExpandedStateKey> other_tec_keys;
+  for (size_t i = 0; i < groups.size(); ++i) {
+    if (groups[i].is_async || !IsTecTrack(groups[i].name)) continue;
+    // An empty collapsed track has no current state (see
+    // `GetRestoredExpandedStates()`), so the state saved for it stays.
+    if (groups[i].is_empty && !groups[i].expanded) continue;
+    if (std::optional<GroupKey> other_key =
+            MakeAlternateTecGroupKey(groups, i, GetScopedGroupKey(groups, i));
+        other_key.has_value()) {
+      other_tec_keys.insert({*std::move(other_key), /*is_async=*/false});
+    }
+  }
+  states.reserve(states.size() + saved_expanded_states_.size());
+  for (const auto& [key, expanded] : saved_expanded_states_) {
+    if (!other_tec_keys.contains(key)) {
+      // `try_emplace()` keeps the states of the tracks in the current data.
+      states.try_emplace(key, expanded);
+    }
+  }
+  return states;
+}
+
 void Timeline::HideTrack(absl::string_view name) {
   hidden_track_names_.insert(std::string(name));
   UpdateLevelPositions(timeline_data_);
@@ -7414,7 +7444,10 @@ void Timeline::DrawGroup(int group_index, double px_per_time_unit_val,
   const Group& group = timeline_data_.groups[group_index];
   const int start_level = group.start_level;
   int end_level = GetNextGroupStartLevel(timeline_data_, group_index);
-  if (group.type == Group::Type::kFlame && !group.expanded) {
+  // A group that cannot be collapsed shows its level even if its state is
+  // collapsed, for example a state saved when the track had more levels.
+  if (!group.expanded &&
+      IsGroupExpandable(group_index, timeline_data_, end_level)) {
     end_level = start_level;
   }
   // Ensure end_level is not less than start_level, to avoid negative height.
@@ -9837,7 +9870,11 @@ void Timeline::FindSelectedEvents(const ImRect& selection_rect) {
   for (size_t group_index = 0; group_index < timeline_data_.groups.size();
        ++group_index) {
     const auto& group = timeline_data_.groups[group_index];
-    if (!group.expanded) continue;
+    // A collapsed group shows a preview instead of its events. A group that
+    // cannot be collapsed shows its events whatever its state is.
+    if (!group.expanded && IsGroupExpandable(group_index, timeline_data_)) {
+      continue;
+    }
 
     if (group.type == Group::Type::kFlame) {
       const int start_level = std::max(0, group.start_level);

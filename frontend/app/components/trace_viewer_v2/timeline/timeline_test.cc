@@ -4735,6 +4735,36 @@ TEST_F(MockTimelineImGuiFixture,
   SimulateFrame(scroll_y, window_height);
 }
 
+TEST_F(MockTimelineImGuiFixture,
+       DrawGroup_DrawsLevelOfTrackThatCannotBeCollapsedInCollapsedState) {
+  FlameChartTimelineData data;
+  // A single-level track cannot be collapsed. Its state can still be
+  // collapsed, for example when it was saved while the track had more levels.
+  data.groups.push_back({.name = "Track",
+                         .start_level = 0,
+                         .nesting_level = kThreadNestingLevel,
+                         .expanded = false});
+  data.level_offsets = {0, 1};
+  data.level_event_indices = {0};
+  data.entry_names = {"event"};
+  data.entry_levels = {0};
+  data.entry_start_times = {0.0};
+  data.entry_total_times = {100.0};
+  timeline_.SetTimelineData(std::move(data));
+
+  EXPECT_CALL(timeline_, DrawGroup(_, _, _, _))
+      .WillRepeatedly([&](int group_index, double px_per_time_unit_val,
+                          Pixel scroll_y, Pixel window_height) {
+        timeline_.DrawGroupBase(group_index, px_per_time_unit_val, scroll_y,
+                                window_height);
+      });
+  EXPECT_CALL(timeline_, DrawEventsForLevel(/*group_index=*/0, _, _,
+                                            /*level_in_group=*/0, _, _, _, _))
+      .Times(::testing::AtLeast(1));
+
+  SimulateFrame();
+}
+
 TEST_F(MockTimelineImGuiFixture, HandleWheel_DiagonalScroll) {
   // Simulate diagonal scrolling (both horizontal and vertical wheel).
   ImGui::GetIO().AddMouseWheelEvent(1.0f, 2.0f);  // X=1, Y=2
@@ -4973,6 +5003,117 @@ TEST(TimelineTest, GroupStripesDoNotCountCollapsedDescendants) {
               ElementsAre(true, true, true, false, true));
   EXPECT_THAT(timeline.get_group_striped_for_test(),
               ElementsAre(false, false, true, false, false));
+}
+
+TEST(TimelineTest, ExpandedStatesToRestoreAreTheCurrentAndTheSavedStates) {
+  FlameChartTimelineData data;
+  data.groups = {CreateProcessGroup("P1", 0, {})};
+  data.level_offsets.assign(2, 0);
+  ColorPalette palette = ColorPalette::Default();
+  TestTimeline timeline(palette);
+  timeline.SetTimelineData(data);
+  const ExpandedStateKey p1{{kProcessNestingLevel, "P1", ""},
+                            /*is_async=*/false};
+  const ExpandedStateKey p2{{kProcessNestingLevel, "P2", ""},
+                            /*is_async=*/false};
+
+  timeline.set_saved_expanded_states({{p1, false}, {p2, false}});
+
+  // "P1" is in the current data, where it is expanded.
+  EXPECT_THAT(timeline.GetExpandedStatesToRestore(),
+              UnorderedElementsAre(Pair(p1, true), Pair(p2, false)));
+}
+
+TEST(TimelineTest, ExpandedStatesToRestoreLeaveOutTheOtherKeyOfACurrentTec) {
+  // "TEC 0" is the only TEC track of "P1", so it is a thread of the process.
+  // If "P1" had several TEC tracks, it would be a sub-track of "TEC Tracks".
+  FlameChartTimelineData data;
+  Group tec = CreateThreadGroup("TEC 0", 0);
+  tec.parent_index = 0;
+  data.groups = {CreateProcessGroup("P1", 0, {1}), tec};
+  data.level_offsets.assign(2, 0);
+  ColorPalette palette = ColorPalette::Default();
+  TestTimeline timeline(palette);
+  timeline.SetTimelineData(data);
+  const ExpandedStateKey p1{{kProcessNestingLevel, "P1", ""},
+                            /*is_async=*/false};
+  const ExpandedStateKey as_thread{MakeThreadGroupKey("P1", "TEC 0"),
+                                   /*is_async=*/false};
+  const ExpandedStateKey as_sub_track{MakeTecSubTrackKey("P1", "TEC 0"),
+                                      /*is_async=*/false};
+
+  timeline.set_saved_expanded_states({{as_sub_track, false}});
+
+  // The sub-track is then looked up by the key of the thread, which is
+  // expanded in the current data.
+  EXPECT_THAT(timeline.GetExpandedStatesToRestore(),
+              UnorderedElementsAre(Pair(p1, true), Pair(as_thread, true)));
+}
+
+TEST(TimelineTest, ExpandedStatesToRestoreKeepTheStatesOfCurrentTecTracks) {
+  // Two processes are named "P1". The first one has one TEC track, a thread of
+  // the process. The second one has two, sub-tracks of "TEC Tracks". So the
+  // other key of each "TEC 0" is the key of the other "TEC 0".
+  FlameChartTimelineData data;
+  Group tec_thread = CreateThreadGroup("TEC 0", 0);
+  tec_thread.parent_index = 0;
+  Group tec_tracks = CreateThreadGroup(kTecTracksGroupName, 1);
+  tec_tracks.parent_index = 2;
+  tec_tracks.child_indices = {4, 5};
+  tec_tracks.has_children = true;
+  Group tec_sub_track = CreateThreadGroup("TEC 0", 1, kSubTrackNestingLevel);
+  tec_sub_track.parent_index = 3;
+  tec_sub_track.expanded = false;
+  tec_sub_track.level_count = 2;
+  Group other_sub_track = CreateThreadGroup("TEC 1", 3, kSubTrackNestingLevel);
+  other_sub_track.parent_index = 3;
+  data.groups = {CreateProcessGroup("P1", 0, {1}),
+                 tec_thread,
+                 CreateProcessGroup("P1", 1, {3}),
+                 tec_tracks,
+                 tec_sub_track,
+                 other_sub_track};
+  data.level_offsets.assign(5, 0);
+  ColorPalette palette = ColorPalette::Default();
+  TestTimeline timeline(palette);
+  timeline.SetTimelineData(data);
+  const ExpandedStateKey as_thread{MakeThreadGroupKey("P1", "TEC 0"),
+                                   /*is_async=*/false};
+  const ExpandedStateKey as_sub_track{MakeTecSubTrackKey("P1", "TEC 0"),
+                                      /*is_async=*/false};
+
+  timeline.set_saved_expanded_states({{as_thread, false}});
+
+  const ExpandedStateMap states = timeline.GetExpandedStatesToRestore();
+  ASSERT_TRUE(states.contains(as_thread));
+  EXPECT_TRUE(states.at(as_thread));
+  ASSERT_TRUE(states.contains(as_sub_track));
+  EXPECT_FALSE(states.at(as_sub_track));
+}
+
+TEST(TimelineTest,
+     ExpandedStatesToRestoreKeepTheOtherKeyOfAnEmptyCollapsedTec) {
+  // An empty collapsed track has no state of its own to restore, so the state
+  // saved under its other key still applies.
+  FlameChartTimelineData data;
+  Group tec = CreateThreadGroup("TEC 0", 0);
+  tec.parent_index = 0;
+  tec.is_empty = true;
+  tec.expanded = false;
+  data.groups = {CreateProcessGroup("P1", 0, {1}), tec};
+  data.level_offsets.assign(2, 0);
+  ColorPalette palette = ColorPalette::Default();
+  TestTimeline timeline(palette);
+  timeline.SetTimelineData(data);
+  const ExpandedStateKey p1{{kProcessNestingLevel, "P1", ""},
+                            /*is_async=*/false};
+  const ExpandedStateKey as_sub_track{MakeTecSubTrackKey("P1", "TEC 0"),
+                                      /*is_async=*/false};
+
+  timeline.set_saved_expanded_states({{as_sub_track, false}});
+
+  EXPECT_THAT(timeline.GetExpandedStatesToRestore(),
+              UnorderedElementsAre(Pair(p1, true), Pair(as_sub_track, false)));
 }
 
 // Add a sanity check that the window padding is set to zero.
@@ -10449,6 +10590,38 @@ TEST_F(TimelineMouseModeSelectTestSuite, FindSelectedEventsEmitsJson) {
   EXPECT_TRUE(callback_called);
   EXPECT_FALSE(captured_payload.empty());
   EXPECT_THAT(captured_payload, ::testing::HasSubstr("event1"));
+}
+
+TEST_F(TimelineMouseModeSelectTestSuite,
+       FindSelectedEventsSelectsEventOfTrackThatCannotBeCollapsed) {
+  FlameChartTimelineData data;
+  data.entry_levels = {0};
+  data.entry_total_times = {100.0};
+  data.entry_self_times = {100.0};
+  data.entry_start_times = {0.0};
+  data.entry_names = {"event1"};
+  data.entry_event_ids = {1};
+  // The single-level track cannot be collapsed, but its state is collapsed.
+  data.groups = {{Group::Type::kFlame, "single_level_group", "", 0,
+                  kThreadNestingLevel, false}};
+  data.level_offsets = {0, 1};
+  data.level_event_indices = {0};
+  timeline_.SetTimelineData(data);
+  ImGuiIO& io = ImGui::GetIO();
+  SimulateFrame();  // Warm-up frame
+
+  // Rectangle-select the event.
+  io.AddMousePosEvent(GetTimelineStartX() + 200.0f, 39.0f);
+  SimulateFrame();
+  io.AddMouseButtonEvent(0, true);
+  SimulateFrame();
+  io.AddMousePosEvent(GetTimelineStartX(), 150.0f);
+  SimulateFrame();
+  io.AddMouseButtonEvent(0, false);
+  SimulateFrame();
+
+  EXPECT_EQ(timeline_.selected_event_indices_for_test().size(), 1u);
+  EXPECT_TRUE(timeline_.selected_event_indices_for_test().contains(0));
 }
 
 // Losing the window focus mid-drag clears the mouse state without a release
@@ -22646,6 +22819,38 @@ TEST(TimelineTest,
 }
 
 TEST(TimelineTest,
+     RestoreSavedFullOverviewAppliesSavedStateOfTrackNotInCurrentData) {
+  ColorPalette palette = ColorPalette::Default();
+  Timeline timeline(palette);
+  timeline.set_data_time_range({0.0, 1000.0});
+  timeline.set_fetched_data_time_range({0.0, 1000.0});
+  FlameChartTimelineData overview = MakeSingleTecLayout(/*process0_levels=*/2);
+  AddEvents(overview, {{.name = "ev", .start = 10.0, .dur = 20.0, .level = 0}});
+  overview.level_offsets.assign(overview.total_levels() + 1, 1);
+  overview.level_offsets[0] = 0;
+  overview.level_event_indices = {0};
+  timeline.SetTimelineData(std::move(overview));
+  timeline.MarkCurrentDataAsFullOverview();
+  // The zoomed-in data has no "Process 1", which is expanded in the overview.
+  timeline.PrepareForFilteredRefetch();
+  timeline.SetTimelineData(MakeTimelineData(
+      {MakeProcessGroup("Process 0", /*start_level=*/0, /*level_count=*/2,
+                        /*expanded=*/true, /*pid=*/1),
+       MakeThreadGroup("Thread 0", /*parent_index=*/0, /*start_level=*/0,
+                       /*level_count=*/2, /*expanded=*/true, /*pid=*/1,
+                       /*tid=*/1)},
+      /*num_levels=*/2));
+  timeline.set_saved_expanded_states(
+      {{{{kProcessNestingLevel, "Process 1", ""}, /*is_async=*/false}, false}});
+
+  ASSERT_TRUE(timeline.RestoreSavedFullOverview());
+
+  const Group* process1 = FindTimelineGroup(timeline, "Process 1");
+  ASSERT_NE(process1, nullptr);
+  EXPECT_FALSE(process1->expanded);
+}
+
+TEST(TimelineTest,
      ObservedTrackLevelsSyncClearsStaleSingleTecOnEmptyCollapsedTec) {
   ObservedTrackLevels observed;
   std::vector<Group> groups = {
@@ -25984,7 +26189,9 @@ TEST_F(MockTimelineImGuiFixture,
        DrawFlameGroupPreviewIgnoresSelectionAndClampsColEndTime) {
   FlameChartTimelineData data;
   data.interned_string_pool = {"", "PreviewOp"};
-  data.level_offsets = {0, 10};
+  // The track has two levels: a single-level track cannot be collapsed, so it
+  // would show its events instead of the preview.
+  data.level_offsets = {0, 10, 10};
   for (int i = 0; i < 10; ++i) {
     data.entry_levels.push_back(0);
     data.entry_start_times.push_back(100.0 + i * 0.05);
@@ -25992,8 +26199,8 @@ TEST_F(MockTimelineImGuiFixture,
     data.entry_name_indices.push_back(1);
     data.level_event_indices.push_back(i);
   }
-  Group proc = MakeProcessGroup("CPU", 0, 1, /*expanded=*/true, 1);
-  Group thr = MakeThreadGroup("Thread", 0, 0, 1, /*expanded=*/false, 1, 10);
+  Group proc = MakeProcessGroup("CPU", 0, 2, /*expanded=*/true, 1);
+  Group thr = MakeThreadGroup("Thread", 0, 0, 2, /*expanded=*/false, 1, 10);
   proc.child_indices = {1};
   proc.has_children = true;
   data.groups = {proc, thr};

@@ -742,10 +742,14 @@ bool ResolveThreadTrackExpandedState(
     bool is_tec_subtrack) {
   const bool is_default_collapsed_track =
       (nesting_level == kThreadNestingLevel || is_tec_subtrack) &&
-      trace_info.default_collapsed_track_names != nullptr &&
-      trace_info.default_collapsed_track_names->contains(thread_group_name);
+      trace_info.default_collapsed_tracks != nullptr &&
+      trace_info.default_collapsed_tracks->names.contains(thread_group_name);
+  const int max_expanded_levels =
+      is_default_collapsed_track
+          ? trace_info.default_collapsed_tracks->max_expanded_levels
+          : 0;
   int effective_level_count = current_levels;
-  if (is_default_collapsed_track && current_levels == 1) {
+  if (is_default_collapsed_track && current_levels <= max_expanded_levels) {
     const int observed_levels =
         is_async ? observed_track_levels.GetForAsyncTrack(process_group_name,
                                                           thread_group_name)
@@ -753,8 +757,8 @@ bool ResolveThreadTrackExpandedState(
                        process_group_name, thread_group_name, pid, tid);
     effective_level_count = std::max(current_levels, observed_levels);
   }
-  const bool fallback_expanded =
-      !is_default_collapsed_track || effective_level_count == 1;
+  const bool fallback_expanded = !is_default_collapsed_track ||
+                                 effective_level_count <= max_expanded_levels;
   const ExpandedStateKey state_key{
       {nesting_level, thread_group_name, parent_group_name}, is_async};
   std::optional<GroupKey> alternate_sync_key;

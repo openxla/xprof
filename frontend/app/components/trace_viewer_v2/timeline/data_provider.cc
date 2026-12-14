@@ -5145,8 +5145,7 @@ void DataProvider::IncrementalState::FlushTimeline(Timeline& timeline,
     trace_info.consume_cached_tracks = is_finishing;
     trace_info.expand_all_processes_by_default =
         provider.expand_all_processes_by_default_;
-    trace_info.default_collapsed_track_names =
-        &provider.default_collapsed_track_names_;
+    trace_info.default_collapsed_tracks = &provider.default_collapsed_tracks_;
     FlameChartTimelineData new_timeline_data = CreateTimelineData(
         trace_info, sorted_pids, GetTop5FlowCategories(flow_category_counts),
         time_bounds, base_expanded_states, timeline.GetPalette(),
@@ -5201,8 +5200,14 @@ void DataProvider::Reset() {
 
 void DataProvider::SetDefaultCollapsedTrackNames(
     absl::Span<const std::string> track_names) {
-  default_collapsed_track_names_.clear();
-  default_collapsed_track_names_.insert(track_names.begin(), track_names.end());
+  default_collapsed_tracks_.names.clear();
+  default_collapsed_tracks_.names.insert(track_names.begin(),
+                                         track_names.end());
+}
+
+void DataProvider::SetDefaultCollapsedTrackMaxExpandedLevels(int levels) {
+  // A single-level track cannot be collapsed, so it always starts expanded.
+  default_collapsed_tracks_.max_expanded_levels = std::max(1, levels);
 }
 
 void DataProvider::BeginIncrementalLoad(Timeline& timeline) {
@@ -5217,8 +5222,8 @@ void DataProvider::BeginIncrementalLoad(Timeline& timeline) {
   incremental_state_->initial_data_time_range = timeline.data_time_range();
   incremental_state_->trace_info.expand_all_processes_by_default =
       expand_all_processes_by_default_;
-  incremental_state_->trace_info.default_collapsed_track_names =
-      &default_collapsed_track_names_;
+  incremental_state_->trace_info.default_collapsed_tracks =
+      &default_collapsed_tracks_;
   CopyMetadataToTraceInfo(incremental_state_->trace_info);
   incremental_state_->trace_info.cached_sync_tracks =
       &incremental_state_->cached_sync_tracks;
@@ -5326,8 +5331,7 @@ bool DataProvider::AppendTraceEventsIncremental(ParsedTraceEvents parsed_events,
 
   state.trace_info.expand_all_processes_by_default =
       expand_all_processes_by_default_;
-  state.trace_info.default_collapsed_track_names =
-      &default_collapsed_track_names_;
+  state.trace_info.default_collapsed_tracks = &default_collapsed_tracks_;
   state.allow_compaction = timeline.incremental_fetch_enabled();
   absl::flat_hash_set<EventId> pinned_event_ids;
   if (state.allow_compaction) {
@@ -5405,7 +5409,7 @@ void DataProvider::ProcessTraceEvents(const ParsedTraceEvents& parsed_events,
   TraceInformation<TraceEvent> trace_info;
   trace_info.is_mpmd = parsed_events.mpmd_pipeline_view;
   trace_info.expand_all_processes_by_default = expand_all_processes_by_default_;
-  trace_info.default_collapsed_track_names = &default_collapsed_track_names_;
+  trace_info.default_collapsed_tracks = &default_collapsed_tracks_;
   CopyMetadataToTraceInfo(trace_info);
 
   absl::btree_map<int, int> flow_category_counts;

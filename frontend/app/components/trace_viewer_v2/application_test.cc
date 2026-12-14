@@ -233,6 +233,28 @@ TEST_F(ApplicationTest, ShutdownResetsDefaultTrackExpansionSettings) {
   EXPECT_TRUE(app.data_provider().default_collapsed_track_names().empty());
 }
 
+TEST_F(ApplicationTest, ShutdownResetsDefaultCollapsedTrackMaxExpandedLevels) {
+  Application& app = Application::Instance();
+  app.Shutdown();
+
+  EXPECT_EQ(app.data_provider().default_collapsed_track_max_expanded_levels(),
+            1);
+
+  app.SetDefaultCollapsedTrackMaxExpandedLevels(10);
+  EXPECT_EQ(app.data_provider().default_collapsed_track_max_expanded_levels(),
+            10);
+
+  // Switching kernels resets dataset metadata while preserving viewer defaults.
+  app.data_provider().Reset();
+  EXPECT_EQ(app.data_provider().default_collapsed_track_max_expanded_levels(),
+            10);
+
+  // Shutting down restores clean Trace Viewer defaults.
+  app.Shutdown();
+  EXPECT_EQ(app.data_provider().default_collapsed_track_max_expanded_levels(),
+            1);
+}
+
 TEST_F(ApplicationTest, NavigationPreferenceSettersSafeWhenUninitialized) {
   Application& app = Application::Instance();
   app.Shutdown();

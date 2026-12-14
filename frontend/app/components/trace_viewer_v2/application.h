@@ -183,6 +183,12 @@ class Application {
     data_provider_.SetDefaultCollapsedTrackNames(track_names);
   }
 
+  // Keeps those thread tracks expanded by default while they span at most
+  // `levels` levels.
+  void SetDefaultCollapsedTrackMaxExpandedLevels(int levels) {
+    data_provider_.SetDefaultCollapsedTrackMaxExpandedLevels(levels);
+  }
+
   // Sets the `localStorage` key used by `SaveTrackOrderToLocalStorage()`,
   // `LoadTrackOrderFromLocalStorage()`, and `RestoreSavedTrackOrder()`, so
   // that hosts (such as the Trace Viewer and the Kernel Viewer) keep separate

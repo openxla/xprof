@@ -2327,7 +2327,7 @@ void DataProvider::InitProtoTraceInfo(
     TraceInformation<ProtoEventRef>& trace_info) const {
   trace_info.is_mpmd = mpmd_pipeline_view;
   trace_info.expand_all_processes_by_default = expand_all_processes_by_default_;
-  trace_info.default_collapsed_track_names = &default_collapsed_track_names_;
+  trace_info.default_collapsed_tracks = &default_collapsed_tracks_;
   CopyMetadataToTraceInfo(trace_info);
   for (const ProcessId pid : async_pids) {
     trace_info.async_processes_by_events.insert(pid);

@@ -278,6 +278,13 @@ struct CachedThreadTrack {
   }
 };
 
+// Host-configured thread-level tracks that start collapsed to a single line
+// when they span more than `max_expanded_levels` levels.
+struct DefaultCollapsedTracks {
+  absl::flat_hash_set<std::string> names;
+  int max_expanded_levels = 1;
+};
+
 // Holds per-trace metadata, interners, and grouped event structures
 // parameterized by the event representation.
 template <typename EventT>
@@ -312,8 +319,8 @@ struct TraceInformation {
   bool is_mpmd = false;
   bool consume_cached_tracks = false;
   bool expand_all_processes_by_default = false;
-  const absl::flat_hash_set<std::string>* absl_nullable
-      default_collapsed_track_names = nullptr;
+  const DefaultCollapsedTracks* absl_nullable default_collapsed_tracks =
+      nullptr;
   absl::flat_hash_map<std::pair<ProcessId, ThreadId>,
                       CachedThreadTrack>* absl_nullable cached_sync_tracks =
       nullptr;

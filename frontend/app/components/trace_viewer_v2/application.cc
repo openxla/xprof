@@ -212,6 +212,11 @@ EMSCRIPTEN_KEEPALIVE void SetDefaultCollapsedTracks(
       emscripten::vecFromJSArray<std::string>(track_names));
 }
 
+EMSCRIPTEN_KEEPALIVE void SetDefaultCollapsedTrackMaxExpandedLevels(
+    int levels) {
+  Application::Instance().SetDefaultCollapsedTrackMaxExpandedLevels(levels);
+}
+
 EMSCRIPTEN_KEEPALIVE void ResetDataset() {
   Application::Instance().ResetDataset();
 }
@@ -339,6 +344,8 @@ EMSCRIPTEN_BINDINGS(traceviewer) {
   emscripten::function("SetExpandAllProcessesByDefault",
                        &SetExpandAllProcessesByDefault);
   emscripten::function("SetDefaultCollapsedTracks", &SetDefaultCollapsedTracks);
+  emscripten::function("SetDefaultCollapsedTrackMaxExpandedLevels",
+                       &SetDefaultCollapsedTrackMaxExpandedLevels);
   emscripten::function("ResetDataset", &ResetDataset);
   emscripten::function("SetCustomTraceColors", &SetCustomTraceColors);
   emscripten::function("RequestRedraw", &RequestRedraw);
@@ -523,6 +530,7 @@ void Application::Shutdown() {
   data_provider_.Reset();
   data_provider_.set_expand_all_processes_by_default(false);
   data_provider_.SetDefaultCollapsedTrackNames({});
+  data_provider_.SetDefaultCollapsedTrackMaxExpandedLevels(1);
   timeline_.reset();
   platform_.reset();
 

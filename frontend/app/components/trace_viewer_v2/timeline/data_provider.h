@@ -216,7 +216,16 @@ class DataProvider {
   void SetDefaultCollapsedTrackNames(absl::Span<const std::string> track_names);
   const absl::flat_hash_set<std::string>& default_collapsed_track_names()
       const {
-    return default_collapsed_track_names_;
+    return default_collapsed_tracks_.names;
+  }
+
+  // Keeps the tracks configured by `SetDefaultCollapsedTrackNames()` expanded
+  // by default while they span at most `levels` levels. `levels` is 1 by
+  // default, so every multi-level one starts collapsed; values below 1 are
+  // treated as 1. Preserved across `Reset()`.
+  void SetDefaultCollapsedTrackMaxExpandedLevels(int levels);
+  int default_collapsed_track_max_expanded_levels() const {
+    return default_collapsed_tracks_.max_expanded_levels;
   }
 
   // Returns true if any threads, counters, or async tracks are registered.
@@ -335,7 +344,7 @@ class DataProvider {
   bool was_compacted_ = false;
   bool last_load_was_refetch_ = false;
   bool expand_all_processes_by_default_ = false;
-  absl::flat_hash_set<std::string> default_collapsed_track_names_;
+  DefaultCollapsedTracks default_collapsed_tracks_;
   NowFn now_fn_;
 };
 

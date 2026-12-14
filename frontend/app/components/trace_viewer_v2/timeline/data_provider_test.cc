@@ -11064,6 +11064,76 @@ TEST_F(DataProviderTest,
 }
 
 TEST_F(DataProviderTest,
+       DefaultCollapsedTrackStaysExpandedUpToMaxExpandedLevels) {
+  data_provider_.set_expand_all_processes_by_default(true);
+  data_provider_.SetDefaultCollapsedTrackNames(
+      {"Named Scope", "Pallas Primitives"});
+  data_provider_.SetDefaultCollapsedTrackMaxExpandedLevels(2);
+
+  data_provider_.ProcessTraceEvents(CreateKernelViewerLikeEvents(), timeline_);
+
+  const std::vector<Group>& groups = timeline_.timeline_data().groups;
+  const Group* named_scope = FindGroupByName(groups, "Named Scope");
+  const Group* pallas_primitives = FindGroupByName(groups, "Pallas Primitives");
+  ASSERT_NE(named_scope, nullptr);
+  ASSERT_NE(pallas_primitives, nullptr);
+  EXPECT_EQ(named_scope->level_count, 2);
+  EXPECT_TRUE(named_scope->expanded);
+  EXPECT_EQ(pallas_primitives->level_count, 3);
+  EXPECT_FALSE(pallas_primitives->expanded);
+}
+
+TEST_F(DataProviderTest, DefaultCollapsedTrackMaxExpandedLevelsIsAtLeastOne) {
+  EXPECT_EQ(data_provider_.default_collapsed_track_max_expanded_levels(), 1);
+
+  data_provider_.SetDefaultCollapsedTrackMaxExpandedLevels(10);
+  EXPECT_EQ(data_provider_.default_collapsed_track_max_expanded_levels(), 10);
+
+  data_provider_.SetDefaultCollapsedTrackMaxExpandedLevels(0);
+  EXPECT_EQ(data_provider_.default_collapsed_track_max_expanded_levels(), 1);
+}
+
+TEST_F(DataProviderTest,
+       IncrementalLoadCollapsesTrackOnceItExceedsMaxExpandedLevels) {
+  data_provider_.SetDefaultCollapsedTrackNames({"Named Scope"});
+  data_provider_.SetDefaultCollapsedTrackMaxExpandedLevels(2);
+  data_provider_.BeginIncrementalLoad(timeline_);
+
+  // Chunk 1: "Named Scope" spans 2 levels, so it starts expanded.
+  ParsedTraceEvents chunk1;
+  chunk1.flame_events = {
+      CreateProcessEvent(1, "streamed_kernel.1"),
+      CreateThreadEvent(1, 1, "Named Scope"),
+      CreateCompleteEvent(1, 1, "moe_layer", 0.0, 100.0, /*event_id=*/1),
+      CreateCompleteEvent(1, 1, "expert_gmm", 10.0, 80.0, /*event_id=*/2),
+  };
+  data_provider_.AppendTraceEventsIncremental(chunk1, timeline_);
+  {
+    const Group* named_scope =
+        FindGroupByName(timeline_.timeline_data().groups, "Named Scope");
+    ASSERT_NE(named_scope, nullptr);
+    EXPECT_EQ(named_scope->level_count, 2);
+    EXPECT_TRUE(named_scope->expanded);
+  }
+
+  // Chunk 2: a third nested level arrives; the earlier default expansion must
+  // not stick as a manual user toggle.
+  ParsedTraceEvents chunk2;
+  chunk2.flame_events = {
+      CreateCompleteEvent(1, 1, "dot_general", 20.0, 60.0, /*event_id=*/3),
+  };
+  data_provider_.MarkFinishingIncrementalLoad();
+  data_provider_.AppendTraceEventsIncremental(chunk2, timeline_);
+  data_provider_.FinishIncrementalLoad();
+
+  const Group* named_scope =
+      FindGroupByName(timeline_.timeline_data().groups, "Named Scope");
+  ASSERT_NE(named_scope, nullptr);
+  EXPECT_EQ(named_scope->level_count, 3);
+  EXPECT_FALSE(named_scope->expanded);
+}
+
+TEST_F(DataProviderTest,
        AppendTraceEventsIncremental_ReservesOpenAndClosedRowsAcrossSlices) {
   // Verifies that across streamed batches, both active open spans (including
   // ones with no continuation in an intermediate batch) and overlapping closed
@@ -13327,13 +13397,67 @@ TEST_F(DataProviderTest,
   EXPECT_FALSE(timeline_.observed_track_levels().empty());
 
   // Slice 3: Reloading with 1 event pads level_count to 3; because level_count
-  // > 1, "Worker Thread" must honor default_collapsed_track_names_.
+  // > 1, "Worker Thread" must honor default_collapsed_tracks_.
   ParsedTraceEvents single_event_slice{
       .flame_events = MakeShallowThreadSliceEvents(
           /*pid=*/1, /*tid=*/10, "Process 1", "Worker Thread"),
       .mpmd_pipeline_view = true,
   };
   data_provider_.ProcessTraceEvents(single_event_slice, timeline_);
+  const Group* worker3 =
+      FindGroupByName(timeline_.timeline_data().groups, "Worker Thread");
+  ASSERT_NE(worker3, nullptr);
+  EXPECT_EQ(worker3->level_count, 3);
+  EXPECT_FALSE(worker3->expanded);
+}
+
+TEST_F(DataProviderTest,
+       DefaultCollapsedTrackObservedAboveMaxExpandedLevelsRemainsCollapsed) {
+  data_provider_.SetDefaultCollapsedTrackNames({"Worker Thread"});
+  data_provider_.SetDefaultCollapsedTrackMaxExpandedLevels(2);
+
+  // Slice 1: "Worker Thread" spans 3 levels and starts collapsed by default.
+  ParsedTraceEvents deep_slice{
+      .flame_events = MakeDeepThreadSliceEvents(/*pid=*/1, /*tid=*/10,
+                                                "Process 1", "Worker Thread"),
+      .mpmd_pipeline_view = true,
+  };
+  data_provider_.ProcessTraceEvents(deep_slice, timeline_);
+  const Group* worker1 =
+      FindGroupByName(timeline_.timeline_data().groups, "Worker Thread");
+  ASSERT_NE(worker1, nullptr);
+  EXPECT_EQ(worker1->level_count, 3);
+  EXPECT_FALSE(worker1->expanded);
+
+  // Slice 2: Idle MPMD slice drops all groups so "Worker Thread" is absent
+  // from restored expanded_states on the next slice.
+  timeline_.set_is_incremental_loading(false);
+  ParsedTraceEvents idle_slice{
+      .flame_events = {
+          CreateProcessEvent(1, "Process 1"),
+          CreateProcessSortIndexEvent(
+              1, absl::StrCat(kMpmdUnrankedSortIndexBase + 1)),
+          CreateThreadEvent(1, 10, "Worker Thread"),
+      },
+      .mpmd_pipeline_view = true,
+  };
+  data_provider_.ProcessTraceEvents(idle_slice, timeline_);
+  ASSERT_TRUE(timeline_.timeline_data().groups.empty());
+
+  // Slice 3: Reloading with 2 levels, which alone would start expanded, pads
+  // level_count to the 3 observed levels, so "Worker Thread" stays collapsed.
+  ParsedTraceEvents two_level_slice{
+      .flame_events = {
+          CreateProcessEvent(1, "Process 1"),
+          CreateThreadEvent(1, 10, "Worker Thread"),
+          CreateCompleteEvent(1, 10, "Event 4", /*ts=*/500.0,
+                              /*dur=*/50.0),
+          CreateCompleteEvent(1, 10, "Event 5", /*ts=*/510.0,
+                              /*dur=*/30.0),
+      },
+      .mpmd_pipeline_view = true,
+  };
+  data_provider_.ProcessTraceEvents(two_level_slice, timeline_);
   const Group* worker3 =
       FindGroupByName(timeline_.timeline_data().groups, "Worker Thread");
   ASSERT_NE(worker3, nullptr);

@@ -376,6 +376,12 @@ declare global {
    * they span multiple levels. Empty by default.
    */
   SetDefaultCollapsedTracks?(trackNames: readonly string[]): void;
+  /**
+   * Keeps the tracks set by `SetDefaultCollapsedTracks` expanded by default
+   * while they span at most `levels` levels. 1 by default, so every
+   * multi-level one starts collapsed.
+   */
+  SetDefaultCollapsedTrackMaxExpandedLevels?(levels: number): void;
   // Sets the visible time range of the timeline. Both arguments are in
   // microseconds. Registered as a module-level Emscripten function (see
   // `SetVisibleRange` in application.cc). Used by the Live Trace Viewer to

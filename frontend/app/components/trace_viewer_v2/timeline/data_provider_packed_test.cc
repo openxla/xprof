@@ -38,9 +38,11 @@
 namespace traceviewer {
 namespace {
 
+using ::testing::AllOf;
 using ::testing::Contains;
 using ::testing::DoubleEq;
 using ::testing::ElementsAre;
+using ::testing::Field;
 using ::testing::Pair;
 using ::testing::SizeIs;
 
@@ -4480,6 +4482,32 @@ TEST_F(DataProviderPackedTest, ProtoAsyncMergeAndSingleToMultiTecTransition) {
     }
   }
   EXPECT_TRUE(found_expanded_tec);
+}
+
+TEST_F(DataProviderPackedTest,
+       DefaultCollapsedTrackStaysExpandedUpToMaxExpandedLevels) {
+  xprof::TraceDataResponse resp;
+  AddInternedStrings(resp, {"", "op"});
+  AddProtoProcess(resp, 1, "P1", {{1, "Two Levels"}, {2, "Three Levels"}});
+  AddProtoCompleteSeries(resp, 1, 1, 1, {1'000'000LL, 100'000LL},
+                         {1'000'000ULL, 200'000ULL});
+  AddProtoCompleteSeries(resp, 1, 2, 1, {1'000'000LL, 100'000LL, 50'000LL},
+                         {1'000'000ULL, 200'000ULL, 100'000ULL});
+
+  Timeline tl(palette_);
+  DataProvider dp;
+  dp.SetDefaultCollapsedTrackNames({"Two Levels", "Three Levels"});
+  dp.SetDefaultCollapsedTrackMaxExpandedLevels(2);
+  dp.ProcessTraceEvents(resp, tl);
+
+  EXPECT_THAT(tl.timeline_data().groups,
+              Contains(AllOf(Field(&Group::name, "Two Levels"),
+                             Field(&Group::level_count, 2),
+                             Field(&Group::expanded, true))));
+  EXPECT_THAT(tl.timeline_data().groups,
+              Contains(AllOf(Field(&Group::name, "Three Levels"),
+                             Field(&Group::level_count, 3),
+                             Field(&Group::expanded, false))));
 }
 
 TEST_F(DataProviderPackedTest,

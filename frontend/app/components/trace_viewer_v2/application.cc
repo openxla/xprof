@@ -34,6 +34,7 @@
 #include "frontend/app/components/trace_viewer_v2/fonts/fonts.h"
 #include "frontend/app/components/trace_viewer_v2/input_handler.h"
 #include "frontend/app/components/trace_viewer_v2/scheduler.h"
+#include "frontend/app/components/trace_viewer_v2/timeline/saved_expanded_states.h"
 #include "frontend/app/components/trace_viewer_v2/timeline/timeline.h"
 #include "frontend/app/components/trace_viewer_v2/webgpu_render_platform.h"
 
@@ -44,6 +45,11 @@ namespace {
 const char* const kWindowTarget = EMSCRIPTEN_EVENT_TARGET_WINDOW;
 const char* const kCanvasTarget = "#canvas";
 constexpr float kScrollbarSize = 7.0f;
+// The `localStorage` key of the saved track expansion states (see
+// `SavedExpandedStates`). All hosts of the timeline share the key, because the
+// states are keyed by track.
+constexpr char kExpandedStatesStorageKey[] =
+    "xprof_trace_viewer_expanded_states";
 
 // Returns a string from window.localStorage, or an empty string if the key does
 // not exist or cannot be accessed (e.g. SecurityError in iframe).
@@ -440,6 +446,14 @@ void Application::Initialize() {
         SaveTrackOrderToLocalStorage(serialized_order);
       });
   RestoreSavedTrackOrder();
+  // The tracks that the user expanded or collapsed keep their state when the
+  // page is reloaded.
+  timeline_->set_expanded_states_changed_callback(
+      [this](const ExpandedStateMap& states) {
+        SaveExpandedStatesToLocalStorage(states);
+      });
+  timeline_->set_saved_expanded_states(
+      LoadExpandedStatesFromLocalStorage().ToMap());
 
   ImGuiIO& io = ImGui::GetIO();
 
@@ -681,6 +695,25 @@ void Application::SaveTrackOrderToLocalStorage(
 std::string Application::LoadTrackOrderFromLocalStorage() const {
   return GetLocalStorageItem(track_order_storage_key_.c_str());
 }
+
+SavedExpandedStates Application::LoadExpandedStatesFromLocalStorage() const {
+  SavedExpandedStates saved_states;
+  if (!saved_states.Deserialize(
+          GetLocalStorageItem(kExpandedStatesStorageKey))) {
+    LOG(WARNING) << "Ignoring the malformed track expansion states saved in "
+                    "localStorage";
+  }
+  return saved_states;
+}
+
+void Application::SaveExpandedStatesToLocalStorage(
+    const ExpandedStateMap& states) const {
+  SavedExpandedStates saved_states = LoadExpandedStatesFromLocalStorage();
+  saved_states.Update(states);
+  SetLocalStorageItemJS(kExpandedStatesStorageKey,
+                        saved_states.Serialize().c_str());
+}
+
 void Application::Resize(float dpr, int width, int height) {
   CanvasState::SetState(dpr, width, height);
   const CanvasState& canvas_state = CanvasState::Current();

@@ -18,6 +18,7 @@
 #include "frontend/app/components/trace_viewer_v2/color/colors.h"
 #include "frontend/app/components/trace_viewer_v2/scheduler.h"
 #include "frontend/app/components/trace_viewer_v2/timeline/data_provider.h"
+#include "frontend/app/components/trace_viewer_v2/timeline/saved_expanded_states.h"
 #include "frontend/app/components/trace_viewer_v2/timeline/time_range.h"
 #include "frontend/app/components/trace_viewer_v2/timeline/timeline.h"
 #include "frontend/app/components/trace_viewer_v2/trace_helper/trace_event.h"
@@ -209,6 +210,16 @@ class Application {
   // Returns the track order saved in `localStorage` under
   // `track_order_storage_key_`, or an empty string if none is saved.
   std::string LoadTrackOrderFromLocalStorage() const;
+
+  // Returns the track expansion states saved in `localStorage`, or no states
+  // if none (or malformed ones) are saved.
+  SavedExpandedStates LoadExpandedStatesFromLocalStorage() const;
+
+  // Sets `states`, the expansion states of the tracks that the user just
+  // expanded or collapsed, in the states saved in `localStorage`. All sessions
+  // and browser tabs share the saved states, so they are read again first, to
+  // keep the states that another tab saved meanwhile.
+  void SaveExpandedStatesToLocalStorage(const ExpandedStateMap& states) const;
 
   void NavigateToNextSearchResult() {
     if (timeline_) {

@@ -9,15 +9,21 @@
 #include <cstdint>
 #include <string>
 
+#include <gmock/gmock.h>
 #include <gtest/gtest.h>
 #include "absl/algorithm/container.h"
 #include "absl/strings/string_view.h"
 #include "imgui.h"
 #include "frontend/app/components/trace_viewer_v2/imgui_webgpu_backend.h"
 #include "frontend/app/components/trace_viewer_v2/timeline/constants.h"
+#include "frontend/app/components/trace_viewer_v2/timeline/timeline.h"
 
 namespace traceviewer {
 namespace {
+
+using ::testing::IsEmpty;
+using ::testing::Pair;
+using ::testing::UnorderedElementsAre;
 
 class ApplicationTest : public ::testing::Test {
  protected:
@@ -373,6 +379,45 @@ TEST_F(ApplicationTest, HeadlessWebGpuFlameBufferTracksOffsetsCapsAndBatches) {
   EXPECT_EQ(ImGui_ImplWGPU_GetStaticFlameInstanceCount(), 0u);
   EXPECT_EQ(ImGui_ImplWGPU_GetDynamicFlameInstanceCount(), 0u);
   ImGui_ImplWGPU_SetHeadlessFlameBatchMode(false);
+}
+
+TEST_F(ApplicationTest, SaveExpandedStatesKeepsStatesSavedByAnotherTab) {
+  Application& app = Application::Instance();
+  app.Shutdown();
+  const ExpandedStateKey tpu{{kProcessNestingLevel, "TPU:0", ""},
+                             /*is_async=*/false};
+  const ExpandedStateKey cpu{{kProcessNestingLevel, "CPU", ""},
+                             /*is_async=*/false};
+  EXPECT_THAT(app.LoadExpandedStatesFromLocalStorage().ToMap(), IsEmpty());
+
+  app.SaveExpandedStatesToLocalStorage({{tpu, false}});
+  // Another browser tab saves the state of the "CPU" process meanwhile.
+  EM_ASM({
+    const key = 'xprof_trace_viewer_expanded_states';
+    window.localStorage.setItem(
+        key, window.localStorage.getItem(key) + '1\t0\t1\tCPU\t\n');
+  });
+  app.SaveExpandedStatesToLocalStorage({{tpu, true}});
+
+  EXPECT_THAT(app.LoadExpandedStatesFromLocalStorage().ToMap(),
+              UnorderedElementsAre(Pair(tpu, true), Pair(cpu, true)));
+}
+
+TEST_F(ApplicationTest, SaveExpandedStatesReplacesMalformedSavedStates) {
+  Application& app = Application::Instance();
+  app.Shutdown();
+  const ExpandedStateKey tpu{{kProcessNestingLevel, "TPU:0", ""},
+                             /*is_async=*/false};
+  EM_ASM({
+    window.localStorage.setItem('xprof_trace_viewer_expanded_states',
+                                'malformed');
+  });
+  EXPECT_THAT(app.LoadExpandedStatesFromLocalStorage().ToMap(), IsEmpty());
+
+  app.SaveExpandedStatesToLocalStorage({{tpu, false}});
+
+  EXPECT_THAT(app.LoadExpandedStatesFromLocalStorage().ToMap(),
+              UnorderedElementsAre(Pair(tpu, false)));
 }
 
 }  // namespace

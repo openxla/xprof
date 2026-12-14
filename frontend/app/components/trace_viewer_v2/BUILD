@@ -85,6 +85,7 @@ wasm_cc_library(
         "@org_xprof//frontend/app/components/trace_viewer_v2/fonts",
         "@org_xprof//frontend/app/components/trace_viewer_v2/timeline",
         "@org_xprof//frontend/app/components/trace_viewer_v2/timeline:data_provider",
+        "@org_xprof//frontend/app/components/trace_viewer_v2/timeline:saved_expanded_states",
     ],
 )
 

@@ -29,6 +29,7 @@ limitations under the License.
 #include "absl/meta/type_traits.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
+#include "absl/strings/string_view.h"
 #include "arrow/util/type_fwd.h"  // from @arrow
 #include "third_party/nanobind/include/nanobind/make_iterator.h"
 #include "third_party/nanobind/include/nanobind/nanobind.h"
@@ -79,6 +80,29 @@ std::vector<T> PyToVector(nb::handle h) {
     return v;
   }
   throw nb::type_error("Expected a sequence");
+}
+
+std::vector<ColumnSpec> PyToColumnSpecs(nb::sequence seq) {
+  if (nb::isinstance<nb::str>(seq)) {
+    throw nb::type_error(
+        "str is not a supported column sequence; use list or tuple of "
+        "ColumnSpec");
+  }
+  if (nb::isinstance<nb::bytes>(seq)) {
+    throw nb::type_error(
+        "bytes is not a supported column sequence; use list or tuple of "
+        "ColumnSpec");
+  }
+  std::vector<ColumnSpec> columns;
+  columns.reserve(nb::len(seq));
+  for (nb::handle item : seq) {
+    if (!nb::isinstance<ColumnSpec>(item)) {
+      throw nb::type_error(
+          "Expected every element of columns to be a ColumnSpec");
+    }
+    columns.push_back(nb::cast<const ColumnSpec&>(item));
+  }
+  return columns;
 }
 
 // Binds `std::vector<T>` as a read-only `Sequence` view to avoid copies on
@@ -593,6 +617,90 @@ NB_MODULE(pywrap_events_db, m) {
         return self.is_valid() ? "FieldIndex(valid)" : "FieldIndex(invalid)";
       });
 
+  // Bind FieldType enum
+  nb::enum_<FieldType>(
+      m, "FieldType",
+      "Identifies the value type of an Events DB `Record` field.")
+      .value(FieldTypeToString(FieldType::kBool).data(), FieldType::kBool,
+             "Boolean scalar.")
+      .value(FieldTypeToString(FieldType::kInt32).data(), FieldType::kInt32,
+             "Signed 32-bit integer scalar.")
+      .value(FieldTypeToString(FieldType::kUint32).data(), FieldType::kUint32,
+             "Unsigned 32-bit integer scalar.")
+      .value(FieldTypeToString(FieldType::kInt64).data(), FieldType::kInt64,
+             "Signed 64-bit integer scalar.")
+      .value(FieldTypeToString(FieldType::kUint64).data(), FieldType::kUint64,
+             "Unsigned 64-bit integer scalar.")
+      .value(FieldTypeToString(FieldType::kDouble).data(), FieldType::kDouble,
+             "Double-precision floating-point scalar.")
+      .value(FieldTypeToString(FieldType::kString).data(), FieldType::kString,
+             "UTF-8 string scalar.")
+      .value(FieldTypeToString(FieldType::kInt32Sequence).data(),
+             FieldType::kInt32Sequence, "Sequence of signed 32-bit integers.")
+      .value(FieldTypeToString(FieldType::kUint32Sequence).data(),
+             FieldType::kUint32Sequence,
+             "Sequence of unsigned 32-bit integers.")
+      .value(FieldTypeToString(FieldType::kInt64Sequence).data(),
+             FieldType::kInt64Sequence, "Sequence of signed 64-bit integers.")
+      .value(FieldTypeToString(FieldType::kUint64Sequence).data(),
+             FieldType::kUint64Sequence,
+             "Sequence of unsigned 64-bit integers.")
+      .value(FieldTypeToString(FieldType::kDoubleSequence).data(),
+             FieldType::kDoubleSequence, "Sequence of double-precision floats.")
+      .value(FieldTypeToString(FieldType::kStringSequence).data(),
+             FieldType::kStringSequence, "Sequence of UTF-8 strings.");
+
+  // Bind ColumnSpec
+  nb::class_<ColumnSpec>(
+      m, "ColumnSpec",
+      "Describes a single exported column, mapping a `Record` field index to "
+      "an output column name and value type.")
+      .def(
+          "__init__",
+          [](ColumnSpec* self, FieldIndex field, std::string_view name,
+             FieldType type) {
+            new (self) ColumnSpec(
+                field, absl::string_view(name.data(), name.size()), type);
+          },
+          "field"_a, "name"_a, "type"_a,
+          "Constructs a ColumnSpec for the given field, column name, and "
+          "value type.")
+      .def_ro("field", &ColumnSpec::field,
+              "The `FieldIndex` identifying the field in a `Record`.")
+      .def_ro("name", &ColumnSpec::name, "The output column name.")
+      .def_ro("type", &ColumnSpec::type, "The column's `FieldType`.")
+      .def(nb::self == nb::self)
+      .def(nb::self != nb::self)
+      .def("__hash__",
+           [](const ColumnSpec& self) -> size_t {
+             return absl::HashOf(self.field, self.name, self.type);
+           })
+      .def("__repr__", [](const ColumnSpec& self) {
+        std::ostringstream oss;
+        oss << "ColumnSpec(field="
+            << (self.field.is_valid() ? "FieldIndex(valid)"
+                                      : "FieldIndex(invalid)")
+            << ", name="
+            << nb::cast<std::string>(
+                   nb::repr(nb::str(self.name.data(), self.name.size())))
+            << ", type=FieldType." << FieldTypeToString(self.type) << ")";
+        return oss.str();
+      });
+
+  m.def(
+      "trace_event_columns",
+      [](Schema& schema) -> nb::list {
+        const std::vector<ColumnSpec> columns = TraceEventColumns(schema);
+        nb::list result;
+        for (const ColumnSpec& col : columns) {
+          result.append(col);
+        }
+        return result;
+      },
+      "schema"_a,
+      "Registers the standard trace-event fields in `schema` and returns their "
+      "ordered list of `ColumnSpec` entries.");
+
   // Bind Schema
   nb::class_<Schema>(
       m, "Schema",
@@ -869,22 +977,29 @@ NB_MODULE(pywrap_events_db, m) {
   m.def(
       "parse_xspace_file",
       [](std::string_view file_path, Schema& schema,
-         RecordConsumerRef consumer) -> ParseStatus {
+         RecordConsumerRef consumer, bool finalize) -> ParseStatus {
+        const RecordConsumerRef effective_consumer =
+            finalize ? consumer : consumer.WithoutFinalize();
         absl::StatusOr<ParseStatus> parse_status;
         {
           nb::gil_scoped_release nogil;
-          parse_status = ParseXSpace(file_path, schema, consumer);
+          parse_status = ParseXSpace(file_path, schema, effective_consumer);
         }
         if (parse_status.ok()) return *parse_status;
         throw std::runtime_error(std::string(parse_status.status().message()));
       },
-      "file_path"_a, "schema"_a, "consumer"_a,
-      "Parses an XSpace binary protobuf file into the record consumer.");
+      "file_path"_a, "schema"_a, "consumer"_a, nb::kw_only(),
+      "finalize"_a = true,
+      "Parses an XSpace binary protobuf file into the record consumer. If "
+      "finalize is False, leaves consumer unfinalized so multiple parses can "
+      "stream into it.");
 
   m.def(
       "parse_xspace_bytes",
-      [](nb::bytes bytes, Schema& schema,
-         RecordConsumerRef consumer) -> ParseStatus {
+      [](nb::bytes bytes, Schema& schema, RecordConsumerRef consumer,
+         bool finalize) -> ParseStatus {
+        const RecordConsumerRef effective_consumer =
+            finalize ? consumer : consumer.WithoutFinalize();
         const void* data = bytes.data();
         const size_t size = bytes.size();
         tensorflow::profiler::XSpace xspace;
@@ -893,14 +1008,15 @@ NB_MODULE(pywrap_events_db, m) {
           nb::gil_scoped_release nogil;
           if (!xspace.ParseFromArray(data, size))
             throw std::runtime_error("Failed to parse binary XSpace protobuf.");
-          parse_status = ParseXSpace(xspace, schema, consumer);
+          parse_status = ParseXSpace(xspace, schema, effective_consumer);
         }
         if (parse_status.ok()) return *parse_status;
         throw std::runtime_error(std::string(parse_status.status().message()));
       },
-      "bytes"_a, "schema"_a, "consumer"_a,
+      "bytes"_a, "schema"_a, "consumer"_a, nb::kw_only(), "finalize"_a = true,
       "Parses an in-memory binary XSpace protobuf buffer into the record "
-      "consumer.");
+      "consumer. If finalize is False, leaves consumer unfinalized so multiple "
+      "parses can stream into it.");
 
   // Test helper for `arrow::Compression::type` `type_caster`.
   m.def("_test_roundtrip_arrow_compression",
@@ -932,6 +1048,33 @@ NB_MODULE(pywrap_events_db, m) {
           nb::call_guard<nb::gil_scoped_release>(),
           "Constructs a ParquetRecordConsumer with the given schema and "
           "destination path.")
+      .def(
+          "__init__",
+          [](ParquetRecordConsumer* self, nb::sequence columns_seq,
+             std::string_view file_path,
+             std::optional<ParquetExportOptions> options) {
+            const std::vector<ColumnSpec> columns =
+                PyToColumnSpecs(columns_seq);
+            absl::StatusOr<ParquetRecordConsumer> consumer;
+            {
+              nb::gil_scoped_release nogil;
+              consumer = ParquetRecordConsumer::Build(
+                  columns,
+                  absl::string_view(file_path.data(), file_path.size()),
+                  options.value_or(ParquetExportOptions{}));
+            }
+            if (!consumer.ok())
+              throw std::runtime_error(
+                  std::string(consumer.status().message()));
+            new (self) ParquetRecordConsumer(std::move(*consumer));
+          },
+          "columns"_a, "file_path"_a, "options"_a.none() = nb::none(),
+          "Constructs a ParquetRecordConsumer with an explicit sequence of "
+          "`ColumnSpec` entries and destination path.")
+      .def_prop_ro(
+          "record_count", &ParquetRecordConsumer::record_count,
+          "Returns the number of records accepted by this consumer so far "
+          "(equals the number of rows written once `finalize` succeeds).")
       .def(
           "consume",
           [](ParquetRecordConsumer& self, Record& record) -> StepControl {

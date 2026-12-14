@@ -89,7 +89,9 @@ from xprof.convert.events_db.python import pywrap_events_db_c_api
 # Re-export core C++ classes, enums, and parser functions
 # go/keep-sorted start
 ArrowCompressionType = pywrap_events_db_c_api.ArrowCompressionType
+ColumnSpec = pywrap_events_db.ColumnSpec
 FieldIndex = pywrap_events_db.FieldIndex
+FieldType = pywrap_events_db.FieldType
 ParquetExportOptions = pywrap_events_db_c_api.ParquetExportOptions
 ParquetRecordConsumer = pywrap_events_db.ParquetRecordConsumer
 ParseStatus = pywrap_events_db.ParseStatus
@@ -99,6 +101,7 @@ Schema = pywrap_events_db.Schema
 StepControl = pywrap_events_db.StepControl
 parse_xspace_bytes = pywrap_events_db.parse_xspace_bytes
 parse_xspace_file = pywrap_events_db.parse_xspace_file
+trace_event_columns = pywrap_events_db.trace_event_columns
 # go/keep-sorted end
 
 FieldValue: TypeAlias = (
@@ -185,7 +188,9 @@ Repeated Field Semantics (Zero-Copy Sequence Views):
 __all__ = [
     # go/keep-sorted start
     "ArrowCompressionType",
+    "ColumnSpec",
     "FieldIndex",
+    "FieldType",
     "FieldValue",
     "ParquetExportOptions",
     "ParquetRecordConsumer",
@@ -196,5 +201,6 @@ __all__ = [
     "StepControl",
     "parse_xspace_bytes",
     "parse_xspace_file",
+    "trace_event_columns",
     # go/keep-sorted end
 ]

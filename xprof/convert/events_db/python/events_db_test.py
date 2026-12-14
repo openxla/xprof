@@ -16,6 +16,7 @@
 
 from collections.abc import Sequence
 import copy
+import functools
 import operator
 import os
 
@@ -1295,6 +1296,377 @@ class ParquetRecordConsumerTest(parameterized.TestCase):
         TypeError, r"finalize\(\): incompatible function arguments"
     ):
       consumer.finalize()
+
+
+@functools.cache
+def _test_xspace_path() -> str:
+  path = runfiles.Create().Rlocation(_TEST_DATA_PATH)
+  assert path is not None
+  return path
+
+
+@functools.cache
+def _test_xspace_bytes() -> bytes:
+  with open(_test_xspace_path(), "rb") as f:
+    return f.read()
+
+
+class FieldTypeTest(parameterized.TestCase):
+
+  @parameterized.named_parameters(
+      ("bool", events_db.FieldType.BOOL, "BOOL"),
+      ("int32", events_db.FieldType.INT32, "INT32"),
+      ("uint32", events_db.FieldType.UINT32, "UINT32"),
+      ("int64", events_db.FieldType.INT64, "INT64"),
+      ("uint64", events_db.FieldType.UINT64, "UINT64"),
+      ("double", events_db.FieldType.DOUBLE, "DOUBLE"),
+      ("string", events_db.FieldType.STRING, "STRING"),
+      ("int32_seq", events_db.FieldType.INT32_SEQUENCE, "INT32_SEQUENCE"),
+      ("uint32_seq", events_db.FieldType.UINT32_SEQUENCE, "UINT32_SEQUENCE"),
+      ("int64_seq", events_db.FieldType.INT64_SEQUENCE, "INT64_SEQUENCE"),
+      ("uint64_seq", events_db.FieldType.UINT64_SEQUENCE, "UINT64_SEQUENCE"),
+      ("double_seq", events_db.FieldType.DOUBLE_SEQUENCE, "DOUBLE_SEQUENCE"),
+      ("string_seq", events_db.FieldType.STRING_SEQUENCE, "STRING_SEQUENCE"),
+  )
+  def test_member_name_and_lookup(
+      self, member: events_db.FieldType, expected_name: str
+  ):
+    self.assertEqual(member.name, expected_name)
+    self.assertIs(events_db.FieldType[expected_name], member)
+
+  def test_all_thirteen_members_distinct(self):
+    members = {
+        events_db.FieldType.BOOL,
+        events_db.FieldType.INT32,
+        events_db.FieldType.UINT32,
+        events_db.FieldType.INT64,
+        events_db.FieldType.UINT64,
+        events_db.FieldType.DOUBLE,
+        events_db.FieldType.STRING,
+        events_db.FieldType.INT32_SEQUENCE,
+        events_db.FieldType.UINT32_SEQUENCE,
+        events_db.FieldType.INT64_SEQUENCE,
+        events_db.FieldType.UINT64_SEQUENCE,
+        events_db.FieldType.DOUBLE_SEQUENCE,
+        events_db.FieldType.STRING_SEQUENCE,
+    }
+    self.assertLen(members, 13)
+
+
+class ColumnSpecTest(parameterized.TestCase):
+
+  def test_attributes_equality_and_repr(self):
+    schema = events_db.Schema()
+    field = schema.register_field_name("latency_ns")
+    other_field = schema.register_field_name("other")
+
+    col1 = events_db.ColumnSpec(field, "latency_ns", events_db.FieldType.DOUBLE)
+    col2 = events_db.ColumnSpec(
+        field=field, name="latency_ns", type=events_db.FieldType.DOUBLE
+    )
+    col_diff = events_db.ColumnSpec(
+        other_field, "latency_ns", events_db.FieldType.DOUBLE
+    )
+
+    self.assertEqual(col1.field, field)
+    self.assertEqual(col1.name, "latency_ns")
+    self.assertEqual(col1.type, events_db.FieldType.DOUBLE)
+    self.assertEqual(col1, col2)
+    self.assertNotEqual(col1, col_diff)
+    self.assertIn("latency_ns", repr(col1))
+    self.assertIn("FieldType.DOUBLE", repr(col1))
+
+  def test_equal_column_specs_hash_equal(self):
+    schema = events_db.Schema()
+    field = schema.register_field_name("latency_ns")
+    col1 = events_db.ColumnSpec(field, "latency_ns", events_db.FieldType.DOUBLE)
+    col2 = events_db.ColumnSpec(field, "latency_ns", events_db.FieldType.DOUBLE)
+
+    self.assertEqual(hash(col1), hash(col2))
+    self.assertLen({col1, col2}, 1)
+
+  @parameterized.named_parameters(
+      ("field", "field"),
+      ("name", "name"),
+      ("type", "type"),
+  )
+  def test_attributes_are_read_only(self, attr_name: str):
+    schema = events_db.Schema()
+    field = schema.register_field_name("col")
+    col = events_db.ColumnSpec(field, "col", events_db.FieldType.STRING)
+    with self.assertRaises(AttributeError):
+      setattr(col, attr_name, None)
+
+  def test_trace_event_columns_registers_standard_columns(self):
+    schema = events_db.Schema()
+    columns = events_db.trace_event_columns(schema)
+    self.assertIsInstance(columns, list)
+    self.assertLen(columns, 31)
+    by_name = {col.name: col for col in columns}
+    self.assertLen(by_name, 31)
+    self.assertEmpty(
+        [col for col in columns if not isinstance(col, events_db.ColumnSpec)]
+    )
+    self.assertEmpty([col for col in columns if not col.field.is_valid()])
+    self.assertEqual(
+        [schema.get_field_name(col.field) for col in columns],
+        [col.name for col in columns],
+    )
+    self.assertEqual(by_name["device"].type, events_db.FieldType.STRING)
+    self.assertEqual(by_name["start_ns"].type, events_db.FieldType.UINT64)
+    self.assertEqual(by_name["self_time_ns"].type, events_db.FieldType.UINT64)
+    self.assertEqual(
+        by_name["input_tensors"].type, events_db.FieldType.STRING_SEQUENCE
+    )
+
+
+class ParquetCustomColumnsAndDeferredFinalizeTest(parameterized.TestCase):
+
+  @parameterized.named_parameters(
+      ("list", list),
+      ("tuple", tuple),
+  )
+  def test_python_defined_table_from_python_records(self, seq_ctor):
+    schema = events_db.Schema()
+    f_flag = schema.register_field_name("is_active")
+    f_label = schema.register_field_name("custom_label")
+    f_score = schema.register_field_name("score")
+    f_tags = schema.register_field_name("tags")
+    columns = seq_ctor([
+        events_db.ColumnSpec(f_flag, "is_active", events_db.FieldType.BOOL),
+        events_db.ColumnSpec(
+            f_label, "custom_label", events_db.FieldType.STRING
+        ),
+        events_db.ColumnSpec(f_score, "score", events_db.FieldType.DOUBLE),
+        events_db.ColumnSpec(
+            f_tags, "tags", events_db.FieldType.STRING_SEQUENCE
+        ),
+    ])
+
+    output_path = os.path.join(
+        self.create_tempdir().full_path, "custom.parquet"
+    )
+    consumer = events_db.ParquetRecordConsumer(columns, output_path)
+    self.assertEqual(consumer.record_count, 0)
+
+    rec1 = events_db.Record()
+    rec1.set_bool(f_flag, True)
+    rec1.set_string(f_label, "row_alpha")
+    rec1.set_double(f_score, 1.5)
+    rec1.set_string_sequence(f_tags, ["t1", "t2"])
+    self.assertEqual(consumer.consume(rec1), events_db.StepControl.CONTINUE)
+
+    rec2 = events_db.Record()
+    rec2.set_bool(f_flag, False)
+    rec2.set_string(f_label, "row_beta")
+    rec2.set_double(f_score, 2.5)
+    rec2.set_string_sequence(f_tags, ["t3"])
+    self.assertEqual(consumer.consume(rec2), events_db.StepControl.CONTINUE)
+
+    self.assertEqual(consumer.record_count, 2)
+    consumer.finalize(events_db.ParseStatus.COMPLETE)
+
+    with open(output_path, "rb") as f:
+      content = f.read()
+    self.assertTrue(content.startswith(b"PAR1"))
+    self.assertTrue(content.endswith(b"PAR1"))
+    self.assertIn(b"custom_label", content)
+    self.assertIn(b"row_alpha", content)
+    self.assertIn(b"row_beta", content)
+
+  def test_record_count_property_is_read_only(self):
+    output_path = os.path.join(self.create_tempdir().full_path, "ro.parquet")
+    consumer = events_db.ParquetRecordConsumer(events_db.Schema(), output_path)
+    consumer.finalize(events_db.ParseStatus.COMPLETE)
+    with self.assertRaises(AttributeError):
+      consumer.record_count = 5  # type: ignore[misc]
+
+  def test_trace_events_plus_extra_column_streamed_from_cpp_parser(self):
+    schema = events_db.Schema()
+    extra_field = schema.register_field_name("extra_annotation")
+    columns = events_db.trace_event_columns(schema) + [
+        events_db.ColumnSpec(
+            extra_field, "extra_annotation", events_db.FieldType.STRING
+        ),
+    ]
+    output_path = os.path.join(
+        self.create_tempdir().full_path, "trace_plus_extra.parquet"
+    )
+    consumer = events_db.ParquetRecordConsumer(
+        columns=columns,
+        file_path=output_path,
+        options=events_db.ParquetExportOptions(
+            compression_type=events_db.ArrowCompressionType.UNCOMPRESSED
+        ),
+    )
+    status = events_db.parse_xspace_file(_test_xspace_path(), schema, consumer)
+    self.assertEqual(status, events_db.ParseStatus.COMPLETE)
+    self.assertGreater(consumer.record_count, 0)
+
+    with open(output_path, "rb") as f:
+      content = f.read()
+    self.assertTrue(content.startswith(b"PAR1"))
+    self.assertTrue(content.endswith(b"PAR1"))
+    self.assertIn(b"extra_annotation", content)
+
+  def test_deferred_finalize_across_two_parses_doubles_rows(self):
+    tmpdir = self.create_tempdir().full_path
+    single_path = os.path.join(tmpdir, "single.parquet")
+    single_schema = events_db.Schema()
+    single_consumer = events_db.ParquetRecordConsumer(
+        single_schema, single_path
+    )
+    self.assertEqual(
+        events_db.parse_xspace_file(
+            _test_xspace_path(), single_schema, single_consumer
+        ),
+        events_db.ParseStatus.COMPLETE,
+    )
+    single_count = single_consumer.record_count
+    self.assertGreater(single_count, 0)
+
+    double_path = os.path.join(tmpdir, "double.parquet")
+    double_schema = events_db.Schema()
+    double_consumer = events_db.ParquetRecordConsumer(
+        double_schema, double_path
+    )
+    self.assertEqual(
+        events_db.parse_xspace_file(
+            _test_xspace_path(),
+            double_schema,
+            double_consumer,
+            finalize=False,
+        ),
+        events_db.ParseStatus.COMPLETE,
+    )
+    self.assertEqual(double_consumer.record_count, single_count)
+    self.assertEqual(
+        events_db.parse_xspace_bytes(
+            _test_xspace_bytes(),
+            double_schema,
+            double_consumer,
+            finalize=False,
+        ),
+        events_db.ParseStatus.COMPLETE,
+    )
+    self.assertEqual(double_consumer.record_count, 2 * single_count)
+    double_consumer.finalize(events_db.ParseStatus.COMPLETE)
+
+    with open(double_path, "rb") as f:
+      content = f.read()
+    self.assertTrue(content.startswith(b"PAR1"))
+    self.assertTrue(content.endswith(b"PAR1"))
+
+  def test_python_consumer_skips_finalize_when_finalize_false(self):
+    class TrackingConsumer:
+
+      def __init__(self) -> None:
+        self.record_count = 0
+        self.finalize_count = 0
+
+      def consume(self, record: events_db.Record) -> events_db.StepControl:
+        del record
+        self.record_count += 1
+        return events_db.StepControl.CONTINUE
+
+      def finalize(self, status: events_db.ParseStatus) -> None:
+        del status
+        self.finalize_count += 1
+
+    consumer = TrackingConsumer()
+    schema = events_db.Schema()
+    events_db.parse_xspace_file(
+        _test_xspace_path(), schema, consumer, finalize=False
+    )
+    first_count = consumer.record_count
+    self.assertGreater(first_count, 0)
+    self.assertEqual(consumer.finalize_count, 0)
+
+    events_db.parse_xspace_bytes(
+        _test_xspace_bytes(), schema, consumer, finalize=False
+    )
+    self.assertEqual(consumer.record_count, 2 * first_count)
+    self.assertEqual(consumer.finalize_count, 0)
+
+  def test_finalize_parameter_is_keyword_only(self):
+    schema = events_db.Schema()
+
+    def noop(record: events_db.Record) -> events_db.StepControl:
+      del record
+      return events_db.StepControl.CONTINUE
+
+    with self.assertRaises(TypeError):
+      events_db.parse_xspace_file(_test_xspace_path(), schema, noop, False)
+    with self.assertRaises(TypeError):
+      events_db.parse_xspace_bytes(_test_xspace_bytes(), schema, noop, False)
+
+  def test_constructor_overload_dispatch_with_keyword_schema(self):
+    output_path = os.path.join(self.create_tempdir().full_path, "kw.parquet")
+    consumer = events_db.ParquetRecordConsumer(
+        schema=events_db.Schema(), file_path=output_path
+    )
+    consumer.finalize(events_db.ParseStatus.COMPLETE)
+    self.assertEqual(consumer.record_count, 0)
+    self.assertTrue(os.path.exists(output_path))
+
+  @parameterized.named_parameters(
+      ("str", "not_a_column_list", "str is not a supported column sequence"),
+      (
+          "bytes",
+          b"not_a_column_list",
+          "bytes is not a supported column sequence",
+      ),
+      (
+          "non_column_spec_element",
+          ["not_a_col"],
+          "Expected every element of columns to be a ColumnSpec",
+      ),
+      ("int", 123, "incompatible function arguments"),
+  )
+  def test_constructor_rejects_invalid_columns_type(
+      self, bad_columns, expected_error: str
+  ):
+    output_path = os.path.join(self.create_tempdir().full_path, "bad.parquet")
+    with self.assertRaisesRegex(TypeError, expected_error):
+      events_db.ParquetRecordConsumer(bad_columns, output_path)
+    self.assertFalse(os.path.exists(output_path))
+
+  @parameterized.named_parameters(
+      ("empty_columns", "empty_columns", "columns must not be empty"),
+      ("empty_name", "empty_name", "empty name"),
+      ("invalid_field", "invalid_field", "invalid FieldIndex"),
+      ("duplicate_name", "duplicate_name", "Duplicate column name"),
+      ("duplicate_field", "duplicate_field", "Duplicate FieldIndex"),
+  )
+  def test_column_validation_errors_raise_runtime_error(
+      self, case_name: str, expected_error: str
+  ):
+    schema = events_db.Schema()
+    f1 = schema.register_field_name("f1")
+    f2 = schema.register_field_name("f2")
+    cases = {
+        "empty_columns": [],
+        "empty_name": [
+            events_db.ColumnSpec(f1, "", events_db.FieldType.INT64)
+        ],
+        "invalid_field": [
+            events_db.ColumnSpec(
+                events_db.FieldIndex(), "bad", events_db.FieldType.INT64
+            )
+        ],
+        "duplicate_name": [
+            events_db.ColumnSpec(f1, "dup", events_db.FieldType.INT64),
+            events_db.ColumnSpec(f2, "dup", events_db.FieldType.INT64),
+        ],
+        "duplicate_field": [
+            events_db.ColumnSpec(f1, "a", events_db.FieldType.INT64),
+            events_db.ColumnSpec(f1, "b", events_db.FieldType.INT64),
+        ],
+    }
+    output_path = os.path.join(self.create_tempdir().full_path, "err.parquet")
+    with self.assertRaisesRegex(RuntimeError, expected_error):
+      events_db.ParquetRecordConsumer(cases[case_name], output_path)
+    self.assertFalse(os.path.exists(output_path))
 
 
 if __name__ == "__main__":

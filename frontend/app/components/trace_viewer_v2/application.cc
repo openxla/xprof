@@ -285,8 +285,7 @@ EMSCRIPTEN_KEEPALIVE emscripten::val GetPresetPalettes() {
 // microseconds. This is primarily used by the Live Trace Viewer to auto-follow
 // the newest sliding window as new streaming data arrives.
 EMSCRIPTEN_KEEPALIVE void SetVisibleRange(double start_us, double end_us) {
-  Application::Instance().timeline().SetVisibleRange({start_us, end_us});
-  Application::Instance().RequestRedraw();
+  Application::Instance().SetVisibleRange(start_us, end_us);
 }
 
 // Passes the HLO operand and consumer names of the selected event, so that the
@@ -296,6 +295,7 @@ EMSCRIPTEN_KEEPALIVE void SetVisibleRange(double start_us, double end_us) {
 EMSCRIPTEN_KEEPALIVE void SetSelectedEventDependencies(
     const emscripten::val& operand_names,
     const emscripten::val& consumer_names) {
+  if (!Application::Instance().IsInitialized()) return;
   if (!operand_names.isArray() || !consumer_names.isArray()) {
     LOG(ERROR) << "Failed to set the selected event dependencies: inputs are "
                   "not arrays";
@@ -517,6 +517,8 @@ void Application::Shutdown() {
 }
 
 void Application::MainLoop() {
+  // Guard ImGui::GetIO() before Draw() runs its own CanRender() check.
+  if (!CanRender()) return;
   ImGuiIO& io = ImGui::GetIO();
   io.DeltaTime = GetDeltaTime();
 
@@ -526,6 +528,7 @@ void Application::MainLoop() {
 }
 
 void Application::Draw() {
+  if (!CanRender()) return;
   // Prevent re-entrant draws (nested frames). Under Angular 18/Zone.js,
   // a canvas resize observer callback can fire synchronously inside an
   // active draw loop. Calling ImGui rendering functions nested inside
@@ -632,6 +635,7 @@ void Application::UpdateImGuiDisplaySize(const CanvasState& canvas_state) {
 
 void Application::SetVisibleFlowCategories(
     const emscripten::val& category_ids) {
+  if (!timeline_) return;
   timeline_->SetVisibleFlowCategories(
       emscripten::vecFromJSArray<int>(category_ids));
 }
@@ -681,6 +685,7 @@ std::string Application::LoadTrackOrderFromLocalStorage() const {
   return GetLocalStorageItem(track_order_storage_key_.c_str());
 }
 void Application::Resize(float dpr, int width, int height) {
+  if (!CanRender()) return;
   CanvasState::SetState(dpr, width, height);
   const CanvasState& canvas_state = CanvasState::Current();
   platform_->ResizeSurface(canvas_state);

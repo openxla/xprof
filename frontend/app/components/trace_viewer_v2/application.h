@@ -60,7 +60,9 @@ class Application {
   bool IsInitialized() const { return timeline_ != nullptr; }
 
   void SetVisibleFlowCategory(int category_id) {
-    timeline_->SetVisibleFlowCategory(category_id);
+    if (timeline_) {
+      timeline_->SetVisibleFlowCategory(category_id);
+    }
   }
 
   void SetVisibleFlowCategories(const emscripten::val& category_ids);
@@ -261,6 +263,12 @@ class Application {
   // Members are initialized to nullptr here and will be properly allocated in
   // the Initialize() method.
   Application() = default;
+
+  // Returns true when rendering dependencies (platform, timeline, and ImGui
+  // context) are all alive and safe to dereference.
+  bool CanRender() const {
+    return platform_ && timeline_ && ImGui::GetCurrentContext();
+  }
 
   std::unique_ptr<WGPURenderPlatform> platform_;
   std::unique_ptr<Timeline> timeline_;

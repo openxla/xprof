@@ -15,6 +15,7 @@ limitations under the License.
 
 #include "xprof/convert/repository.h"
 
+#include <cstddef>
 #include <memory>
 #include <optional>
 #include <string>
@@ -55,6 +56,99 @@ TEST(Repository, GetHostName) {
   EXPECT_TRUE(session_snapshot_or.value().HasHost("hostname1"));
   EXPECT_FALSE(session_snapshot_or.value().HasHost("missing"));
   EXPECT_TRUE(session_snapshot_or.value().HasAccessibleRunDir());
+}
+
+TEST(Repository, GetXSpacePathPreservesNamedAndHostlessPaths) {
+  using ::absl_testing::IsOk;
+
+  const std::vector<std::string> paths = {
+      "log/plugins/profile/host0.xplane.pb",
+      "log/plugins/profile/host1.xplane.riegeli",
+      "log/plugins/profile/xplane.pb",
+      "log/plugins/profile/.xplane.pb",
+      "log/plugins/profile/xplane.riegeli",
+      "log/plugins/profile/.xplane.riegeli",
+  };
+  absl::StatusOr<SessionSnapshot> snapshot =
+      SessionSnapshot::Create(paths, /*xspaces=*/std::nullopt);
+  ASSERT_THAT(snapshot, IsOk());
+
+  ASSERT_EQ(snapshot->XSpaceSize(), paths.size());
+  for (size_t i = 0; i < paths.size(); ++i) {
+    EXPECT_THAT(snapshot->GetXSpacePath(i), Eq(paths[i]));
+  }
+  EXPECT_THAT(snapshot->GetHostname(0), Eq("host0"));
+  EXPECT_THAT(snapshot->GetHostname(1), Eq("host1"));
+  EXPECT_THAT(snapshot->GetHostname(2), Eq("xplane.pb"));
+  EXPECT_THAT(snapshot->GetHostname(3), Eq(""));
+  EXPECT_THAT(snapshot->GetHostname(4), Eq("xplane.riegeli"));
+  EXPECT_THAT(snapshot->GetHostname(5), Eq(""));
+}
+
+TEST(Repository, ResolveHostNameMapsDefaultToHostlessFiles) {
+  using ::absl_testing::IsOk;
+
+  const std::vector<std::pair<std::string, std::string>> cases = {
+      {"log/plugins/profile/xplane.pb", "xplane.pb"},
+      {"log/plugins/profile/.xplane.pb", ""},
+      {"log/plugins/profile/xplane.riegeli", "xplane.riegeli"},
+      {"log/plugins/profile/.xplane.riegeli", ""},
+  };
+  for (const auto& [path, expected_host] : cases) {
+    absl::StatusOr<SessionSnapshot> snapshot =
+        SessionSnapshot::Create({path}, /*xspaces=*/std::nullopt);
+    ASSERT_THAT(snapshot, IsOk());
+    EXPECT_THAT(snapshot->ResolveHostName(kDefaultHostIdentifier),
+                Eq(expected_host));
+    EXPECT_TRUE(snapshot->HasHost(expected_host));
+  }
+
+  // Mixed named and hostless session resolves "default" to the hostless entry.
+  absl::StatusOr<SessionSnapshot> mixed = SessionSnapshot::Create(
+      {"log/plugins/profile/host0.xplane.pb", "log/plugins/profile/.xplane.pb"},
+      /*xspaces=*/std::nullopt);
+  ASSERT_THAT(mixed, IsOk());
+  EXPECT_THAT(mixed->ResolveHostName(kDefaultHostIdentifier), Eq(""));
+  EXPECT_THAT(mixed->ResolveHostName("host0"), Eq("host0"));
+  EXPECT_THAT(mixed->ResolveHostName("missing"), Eq("missing"));
+}
+
+TEST(Repository, ResolveHostNamePreservesExplicitDefaultHost) {
+  using ::absl_testing::IsOk;
+
+  absl::StatusOr<SessionSnapshot> snapshot =
+      SessionSnapshot::Create({"log/plugins/profile/.xplane.pb",
+                               "log/plugins/profile/default.xplane.pb"},
+                              /*xspaces=*/std::nullopt);
+  ASSERT_THAT(snapshot, IsOk());
+  EXPECT_THAT(snapshot->ResolveHostName(kDefaultHostIdentifier),
+              Eq(kDefaultHostIdentifier));
+}
+
+TEST(Repository, ResolveHostNameDoesNotResolveDefaultOnNamedOnlySessions) {
+  using ::absl_testing::IsOk;
+
+  absl::StatusOr<SessionSnapshot> named_only = SessionSnapshot::Create(
+      {"log/plugins/profile/host0.xplane.pb"}, /*xspaces=*/std::nullopt);
+  ASSERT_THAT(named_only, IsOk());
+  EXPECT_THAT(named_only->ResolveHostName(kDefaultHostIdentifier),
+              Eq(kDefaultHostIdentifier));
+  EXPECT_FALSE(
+      named_only->HasHost(named_only->ResolveHostName(kDefaultHostIdentifier)));
+
+  // Named files whose stripped hostname equals "xplane.pb" or "xplane.riegeli"
+  // must not be misclassified as hostless.
+  absl::StatusOr<SessionSnapshot> tricky_named =
+      SessionSnapshot::Create({"log/plugins/profile/xplane.pb.xplane.pb",
+                               "log/plugins/profile/xplane.riegeli.xplane.pb"},
+                              /*xspaces=*/std::nullopt);
+  ASSERT_THAT(tricky_named, IsOk());
+  EXPECT_THAT(tricky_named->GetHostname(0), Eq("xplane.pb"));
+  EXPECT_THAT(tricky_named->GetHostname(1), Eq("xplane.riegeli"));
+  EXPECT_THAT(tricky_named->ResolveHostName(kDefaultHostIdentifier),
+              Eq(kDefaultHostIdentifier));
+  EXPECT_FALSE(tricky_named->HasHost(
+      tricky_named->ResolveHostName(kDefaultHostIdentifier)));
 }
 
 TEST(Repository, GetHostNameWithPeriods) {
@@ -154,6 +248,41 @@ TEST(Repository, MismatchedXSpaceAndPath) {
   EXPECT_THAT(session_snapshot_or.status().message(), error);
 }
 
+TEST(Repository, BareHostlessPathWithPreloadedXSpaceHostname) {
+  using ::absl_testing::IsOk;
+
+  for (const std::string& filename : {"xplane.pb", "xplane.riegeli"}) {
+    std::vector<std::unique_ptr<XSpace>> xspaces;
+    auto space = std::make_unique<XSpace>();
+    space->add_hostnames("worker-0");
+    xspaces.push_back(std::move(space));
+
+    absl::StatusOr<SessionSnapshot> snapshot = SessionSnapshot::Create(
+        {"log/plugins/profile/" + filename}, std::move(xspaces));
+    ASSERT_THAT(snapshot, IsOk());
+    EXPECT_THAT(snapshot->ResolveHostName(kDefaultHostIdentifier),
+                Eq(filename));
+
+    google::protobuf::Arena arena;
+    absl::StatusOr<XSpace*> loaded =
+        snapshot->GetXSpaceByName(filename, &arena);
+    ASSERT_THAT(loaded, IsOk());
+    ASSERT_NE(*loaded, nullptr);
+    EXPECT_THAT((*loaded)->hostnames(0), Eq("worker-0"));
+  }
+
+  // A named file whose stripped hostname happens to be "xplane.pb" must still
+  // validate against preloaded XSpace hostnames.
+  std::vector<std::unique_ptr<XSpace>> mismatched_xspaces;
+  auto mismatched_space = std::make_unique<XSpace>();
+  mismatched_space->add_hostnames("worker-0");
+  mismatched_xspaces.push_back(std::move(mismatched_space));
+  EXPECT_THAT(SessionSnapshot::Create(
+                  {"log/plugins/profile/xplane.pb.xplane.pb"},
+                  std::move(mismatched_xspaces)),
+              ::absl_testing::StatusIs(absl::StatusCode::kInvalidArgument));
+}
+
 TEST(Repository, ClearCacheFiles) {
   // Create a temp directory for the test.
   auto temp_dir = ::testing::TempDir();
@@ -248,6 +377,45 @@ TEST(Repository, GetXSpaceFromRiegeli) {
   TF_CHECK_OK(tsl::Env::Default()->DeleteFile(xplane_path));
 }
 
+TEST(Repository, GetXSpaceFromBareHostlessRiegeli) {
+  using ::absl_testing::IsOk;
+
+  std::string profile_dir = tsl::io::JoinPath(
+      ::testing::TempDir(), "log/plugins/profile/bare_riegeli");
+  ASSERT_THAT(tsl::Env::Default()->RecursivelyCreateDir(profile_dir), IsOk());
+  std::string xplane_path = tsl::io::JoinPath(profile_dir, "xplane.riegeli");
+
+  XSpace space;
+  XPlane* plane = space.add_planes();
+  plane->set_name("bare_plane");
+
+  std::string contents;
+  {
+    riegeli::RecordWriter<riegeli::StringWriter<>> writer{
+        riegeli::StringWriter<>(&contents)};
+    writer.WriteRecord(space);
+    writer.Close();
+  }
+
+  std::unique_ptr<tsl::WritableFile> file;
+  ASSERT_THAT(tsl::Env::Default()->NewWritableFile(xplane_path, &file), IsOk());
+  ASSERT_THAT(file->Append(contents), IsOk());
+  ASSERT_THAT(file->Close(), IsOk());
+
+  absl::StatusOr<SessionSnapshot> session_snapshot =
+      SessionSnapshot::Create({xplane_path}, /*xspaces=*/std::nullopt);
+  ASSERT_THAT(session_snapshot, IsOk());
+
+  google::protobuf::Arena arena;
+  absl::StatusOr<XSpace*> xspace = session_snapshot->GetXSpace(0, &arena);
+  ASSERT_THAT(xspace, IsOk());
+  ASSERT_NE(*xspace, nullptr);
+  EXPECT_EQ((*xspace)->planes_size(), 1);
+  EXPECT_THAT((*xspace)->planes(0).name(), Eq("bare_plane"));
+
+  EXPECT_THAT(tsl::Env::Default()->DeleteFile(xplane_path), IsOk());
+}
+
 TEST(Repository, GetSanitizedXSpaceLoadsValidFile) {
   using ::absl_testing::IsOk;
   using ::testing::ElementsAre;
@@ -326,6 +494,19 @@ TEST(Repository, GetSanitizedXSpaceSanitizesCorruptFileError) {
               StatusIs(absl::StatusCode::kDataLoss,
                        AllOf(Eq("Failed to read XSpace file."),
                              Not(HasSubstr(secret_dir)))));
+}
+
+TEST(Repository, IsHostlessXSpaceBasenameMatchesExpectedBasenames) {
+  EXPECT_TRUE(IsHostlessXSpaceBasename("xplane.pb"));
+  EXPECT_TRUE(IsHostlessXSpaceBasename(".xplane.pb"));
+  EXPECT_TRUE(IsHostlessXSpaceBasename("xplane.riegeli"));
+  EXPECT_TRUE(IsHostlessXSpaceBasename(".xplane.riegeli"));
+
+  EXPECT_FALSE(IsHostlessXSpaceBasename("host0.xplane.pb"));
+  EXPECT_FALSE(IsHostlessXSpaceBasename("host0.xplane.riegeli"));
+  EXPECT_FALSE(IsHostlessXSpaceBasename("..xplane.pb"));
+  EXPECT_FALSE(IsHostlessXSpaceBasename("xplane.txt"));
+  EXPECT_FALSE(IsHostlessXSpaceBasename(""));
 }
 
 }  // namespace

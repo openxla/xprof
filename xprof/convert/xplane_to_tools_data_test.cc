@@ -24,6 +24,7 @@
 #include "xprof/convert/kernel_viewer_registry.h"
 #include "xprof/convert/repository.h"
 #include "xprof/convert/tool_options.h"
+#include "xprof/convert/unified_session_snapshot.h"
 
 namespace tensorflow {
 namespace profiler {
@@ -208,6 +209,244 @@ TEST(XplaneToToolsDataTest, ToolNamesSucceedsWhenXSpaceHasUnsafeHloModuleName) {
   ASSERT_OK(tsl::Env::Default()->GetChildren(session_dir, &session_children));
   EXPECT_THAT(session_children, UnorderedElementsAre("test_host.xplane.pb",
                                                      "NO_MODULE.hlo_proto.pb"));
+}
+
+TEST(XplaneToToolsDataTest,
+     MegascaleStatsResolvesHostlessAndRejectsUnknownDefault) {
+  std::string dir =
+      file::JoinPath(::testing::TempDir(), "megascale_default_host_test");
+  ASSERT_OK(file::RecursivelyCreateDir(dir, file::Defaults()));
+  absl::Cleanup cleanup = [&dir] {
+    file::RecursivelyDelete(dir, file::Defaults()).IgnoreError();
+  };
+
+  XSpace space;
+  XPlane* plane = space.add_planes();
+  plane->set_name(kHostThreadsPlaneName);
+  tsl::profiler::XPlaneBuilder builder(plane);
+  tsl::profiler::XLineBuilder line = builder.GetOrCreateLine(0);
+  line.AddEvent(*builder.GetOrCreateEventMetadata("MegaScale:test"));
+
+  std::string named_path = file::JoinPath(dir, "host0.xplane.pb");
+  std::string dot_path = file::JoinPath(dir, ".xplane.pb");
+  ASSERT_OK(xprof::WriteBinaryProto(named_path, space));
+  ASSERT_OK(xprof::WriteBinaryProto(dot_path, space));
+
+  ToolOptions default_opts;
+  default_opts["host_name"] = std::string("default");
+
+  // Named-only session must reject "default" rather than silently serving
+  // host0.
+  ASSERT_OK_AND_ASSIGN(
+      SessionSnapshot named_only,
+      SessionSnapshot::Create({named_path}, /*xspaces=*/std::nullopt));
+  EXPECT_THAT(ConvertMultiXSpacesToToolData(named_only, "megascale_stats",
+                                            default_opts),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+
+  ToolOptions perfetto_default_opts = default_opts;
+  perfetto_default_opts["perfetto"] = true;
+  EXPECT_THAT(ConvertMultiXSpacesToToolData(named_only, "megascale_stats",
+                                            perfetto_default_opts),
+              StatusIs(absl::StatusCode::kNotFound,
+                       HasSubstr("Can't find host: default")));
+
+  // Mixed session resolves "default" to the hostless ".xplane.pb" file.
+  ASSERT_OK_AND_ASSIGN(SessionSnapshot mixed,
+                       SessionSnapshot::Create({named_path, dot_path},
+                                               /*xspaces=*/std::nullopt));
+  EXPECT_THAT(
+      ConvertMultiXSpacesToToolData(mixed, "megascale_stats", default_opts),
+      IsOkAndHolds(Not(IsEmpty())));
+  EXPECT_THAT(ConvertMultiXSpacesToToolData(mixed, "megascale_stats",
+                                            perfetto_default_opts),
+              IsOkAndHolds(Not(IsEmpty())));
+}
+
+TEST(XplaneToToolsDataTest, MegascaleStatsPerfettoSanitizesFilesystemPaths) {
+  std::string dir =
+      file::JoinPath(::testing::TempDir(), "megascale_sanitize_path_test");
+  ASSERT_OK(file::RecursivelyCreateDir(dir, file::Defaults()));
+  absl::Cleanup cleanup = [&dir] {
+    file::RecursivelyDelete(dir, file::Defaults()).IgnoreError();
+  };
+
+  std::string missing_path = file::JoinPath(dir, "host0.xplane.pb");
+  ASSERT_OK_AND_ASSIGN(
+      SessionSnapshot missing_snapshot,
+      SessionSnapshot::Create({missing_path}, /*xspaces=*/std::nullopt));
+  ToolOptions opts;
+  opts["host_name"] = std::string("host0");
+  opts["perfetto"] = true;
+  absl::StatusOr<std::string> missing_res =
+      ConvertMultiXSpacesToToolData(missing_snapshot, "megascale_stats", opts);
+  EXPECT_THAT(missing_res, StatusIs(absl::StatusCode::kNotFound));
+  EXPECT_THAT(missing_res.status().message(), Not(HasSubstr(dir)));
+  EXPECT_THAT(missing_res.status().message(),
+              Not(HasSubstr("host0.xplane.pb")));
+
+  std::string corrupt_path = file::JoinPath(dir, "host1.xplane.pb");
+  ASSERT_OK(tsl::WriteStringToFile(tsl::Env::Default(), corrupt_path,
+                                   "\xff\xff\xff\xff"));
+  ASSERT_OK_AND_ASSIGN(
+      SessionSnapshot corrupt_snapshot,
+      SessionSnapshot::Create({corrupt_path}, /*xspaces=*/std::nullopt));
+  opts["host_name"] = std::string("host1");
+  absl::StatusOr<std::string> corrupt_res =
+      ConvertMultiXSpacesToToolData(corrupt_snapshot, "megascale_stats", opts);
+  EXPECT_FALSE(corrupt_res.ok());
+  EXPECT_THAT(corrupt_res.status().message(), Not(HasSubstr(dir)));
+  EXPECT_THAT(corrupt_res.status().message(),
+              Not(HasSubstr("host1.xplane.pb")));
+}
+
+TEST(XplaneToToolsDataTest,
+     MegascaleStatsPerfettoReturnsNotFoundForUnknownHost) {
+  std::string dir =
+      file::JoinPath(::testing::TempDir(), "megascale_unknown_host_test");
+  ASSERT_OK(file::RecursivelyCreateDir(dir, file::Defaults()));
+  absl::Cleanup cleanup = [&dir] {
+    file::RecursivelyDelete(dir, file::Defaults()).IgnoreError();
+  };
+
+  std::string host_path = file::JoinPath(dir, "host0.xplane.pb");
+  XSpace space;
+  space.add_planes()->set_name(kHostThreadsPlaneName);
+  ASSERT_OK(xprof::WriteBinaryProto(host_path, space));
+  ASSERT_OK_AND_ASSIGN(
+      SessionSnapshot snapshot,
+      SessionSnapshot::Create({host_path}, /*xspaces=*/std::nullopt));
+
+  ToolOptions opts;
+  opts["host_name"] = std::string("unknown_host");
+  opts["perfetto"] = true;
+  EXPECT_THAT(ConvertMultiXSpacesToToolData(snapshot, "megascale_stats", opts),
+              StatusIs(absl::StatusCode::kNotFound,
+                       HasSubstr("Can't find host: unknown_host")));
+}
+
+TEST(XplaneToToolsDataTest,
+     TraceViewerSanitizesFilesystemPathsAndPreservesValidationErrors) {
+  std::string dir =
+      file::JoinPath(::testing::TempDir(), "trace_viewer_sanitize_path_test");
+  ASSERT_OK(file::RecursivelyCreateDir(dir, file::Defaults()));
+  absl::Cleanup cleanup = [&dir] {
+    file::RecursivelyDelete(dir, file::Defaults()).IgnoreError();
+  };
+
+  std::string missing_path = file::JoinPath(dir, "host0.xplane.pb");
+  ASSERT_OK_AND_ASSIGN(
+      SessionSnapshot missing_snapshot,
+      SessionSnapshot::Create({missing_path}, /*xspaces=*/std::nullopt));
+  for (absl::string_view tool : {"trace_viewer", "trace_viewer@"}) {
+    absl::StatusOr<std::string> res =
+        ConvertMultiXSpacesToToolData(missing_snapshot, tool, {});
+    EXPECT_THAT(res, StatusIs(absl::StatusCode::kNotFound));
+    EXPECT_THAT(res.status().message(), Not(HasSubstr(dir)));
+    EXPECT_THAT(res.status().message(), Not(HasSubstr("host0.xplane.pb")));
+  }
+
+  ToolOptions bad_opts;
+  bad_opts["resolution"] = std::string("abc");
+  // Options validation must happen before XSpace I/O, so even a missing
+  // XSpace returns InvalidArgument rather than NotFound.
+  EXPECT_THAT(ConvertMultiXSpacesToToolData(missing_snapshot, "trace_viewer@",
+                                            bad_opts),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("resolution must be a number")));
+
+  std::string valid_path = file::JoinPath(dir, "valid_host.xplane.pb");
+  XSpace space;
+  space.add_planes()->set_name(kHostThreadsPlaneName);
+  ASSERT_OK(xprof::WriteBinaryProto(valid_path, space));
+  ASSERT_OK_AND_ASSIGN(
+      SessionSnapshot valid_snapshot,
+      SessionSnapshot::Create({valid_path}, /*xspaces=*/std::nullopt));
+  EXPECT_THAT(
+      ConvertMultiXSpacesToToolData(valid_snapshot, "trace_viewer@", bad_opts),
+      StatusIs(absl::StatusCode::kInvalidArgument,
+               HasSubstr("resolution must be a number")));
+
+  // Multi-host `trace_viewer@` requests with invalid options must also preserve
+  // the option validation error rather than overwriting it with the single-host
+  // XSpaceSize() error.
+  std::string valid_path_2 = file::JoinPath(dir, "valid_host_2.xplane.pb");
+  ASSERT_OK(xprof::WriteBinaryProto(valid_path_2, space));
+  ASSERT_OK_AND_ASSIGN(SessionSnapshot multi_host_snapshot,
+                       SessionSnapshot::Create({valid_path, valid_path_2},
+                                               /*xspaces=*/std::nullopt));
+  EXPECT_THAT(ConvertMultiXSpacesToToolData(multi_host_snapshot,
+                                            "trace_viewer@", bad_opts),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("resolution must be a number")));
+}
+
+TEST(XplaneToToolsDataTest,
+     StreamingTraceViewerCacheHitSkipsXSpaceReadAndSanitizesWriteErrors) {
+  std::string dir = file::JoinPath(::testing::TempDir(),
+                                   "streaming_trace_cache_lazy_load_test");
+  ASSERT_OK(file::RecursivelyCreateDir(dir, file::Defaults()));
+  absl::Cleanup cleanup = [&dir] {
+    file::RecursivelyDelete(dir, file::Defaults()).IgnoreError();
+  };
+
+  std::string xspace_path = file::JoinPath(dir, "test_host.xplane.pb");
+  ASSERT_OK(xprof::WriteBinaryProto(xspace_path, CreateTestXSpace()));
+  ASSERT_OK_AND_ASSIGN(
+      SessionSnapshot snapshot,
+      SessionSnapshot::Create({xspace_path}, /*xspaces=*/std::nullopt));
+
+  ToolOptions options;
+  options["resolution"] = "100";
+  options["start_time_ms"] = "0.0";
+  options["end_time_ms"] = "2.0";
+
+  // Initial request generates the LevelDB trace cache.
+  EXPECT_THAT(ConvertMultiXSpacesToToolData(snapshot, "trace_viewer@", options),
+              IsOkAndHolds(HasSubstr("TraceContext")));
+
+  // Deleting the backing XSpace proves subsequent cache hits do not eagerly
+  // read or preprocess XSpace.
+  ASSERT_OK(tsl::Env::Default()->DeleteFile(xspace_path));
+  EXPECT_THAT(ConvertMultiXSpacesToToolData(snapshot, "trace_viewer@", options),
+              IsOkAndHolds(HasSubstr("TraceContext")));
+
+  // Removing one auxiliary cache table must invalidate the cache hit (not
+  // serve partial tables) and return a sanitized NotFound while XSpace is
+  // absent.
+  std::optional<std::string> metadata_path = snapshot.MakeHostDataFilePath(
+      StoredDataType::TRACE_EVENTS_METADATA_LEVELDB, "test_host");
+  ASSERT_TRUE(metadata_path.has_value());
+  ASSERT_OK(tsl::Env::Default()->DeleteFile(*metadata_path));
+  absl::StatusOr<std::string> incomplete_res =
+      ConvertMultiXSpacesToToolData(snapshot, "trace_viewer@", options);
+  EXPECT_THAT(incomplete_res, StatusIs(absl::StatusCode::kNotFound));
+  EXPECT_THAT(incomplete_res.status().message(), Not(HasSubstr(dir)));
+  EXPECT_THAT(incomplete_res.status().message(),
+              Not(HasSubstr("test_host.xplane.pb")));
+
+  // Restoring XSpace allows atomic regeneration of the incomplete cache.
+  ASSERT_OK(xprof::WriteBinaryProto(xspace_path, CreateTestXSpace()));
+  EXPECT_THAT(ConvertMultiXSpacesToToolData(snapshot, "trace_viewer@", options),
+              IsOkAndHolds(HasSubstr("TraceContext")));
+  EXPECT_OK(tsl::Env::Default()->FileExists(*metadata_path));
+
+  // Blocking atomic publish with a non-empty directory at the primary SSTable
+  // path must return a sanitized write error without exposing server paths.
+  ASSERT_OK(snapshot.ClearCacheFiles());
+  std::optional<std::string> primary_sstable =
+      snapshot.MakeHostDataFilePath(StoredDataType::TRACE_LEVELDB, "test_host");
+  ASSERT_TRUE(primary_sstable.has_value());
+  ASSERT_OK(tsl::Env::Default()->RecursivelyCreateDir(*primary_sstable));
+  ASSERT_OK(tsl::WriteStringToFile(tsl::Env::Default(),
+                                   file::JoinPath(*primary_sstable, "keep.txt"),
+                                   "occupied"));
+  absl::StatusOr<std::string> write_err =
+      ConvertMultiXSpacesToToolData(snapshot, "trace_viewer@", options);
+  EXPECT_FALSE(write_err.ok());
+  EXPECT_THAT(write_err.status().message(),
+              HasSubstr("Failed to write trace cache files."));
+  EXPECT_THAT(write_err.status().message(), Not(HasSubstr(dir)));
 }
 
 }  // namespace

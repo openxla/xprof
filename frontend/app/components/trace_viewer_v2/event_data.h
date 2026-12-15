@@ -43,6 +43,10 @@ inline constexpr absl::string_view kEventSelectedTrackName = "trackName";
 inline constexpr absl::string_view kEventSelectedInboundFlows = "inboundFlows";
 inline constexpr absl::string_view kEventSelectedOutboundFlows =
     "outboundFlows";
+inline constexpr absl::string_view kEventSelectedIsCounter = "isCounter";
+inline constexpr absl::string_view kEventSelectedCounterValue = "counterValue";
+inline constexpr absl::string_view kEventSelectedCounterValueFormatted =
+    "counterValueFormatted";
 
 // Constants for fetch data event.
 inline constexpr absl::string_view kFetchData = "fetch_data";
@@ -83,6 +87,39 @@ inline constexpr absl::string_view kSelectedEventDependenciesOperands =
 inline constexpr absl::string_view kSelectedEventDependenciesConsumers =
     "consumerNames";
 
+// Constants for selected time ranges changed event.
+inline constexpr absl::string_view kSelectedTimeRangesChanged =
+    "selected_time_ranges_changed";
+inline constexpr absl::string_view kSelectedTimeRangesList = "ranges";
+inline constexpr absl::string_view kSelectedTimeRangeStart = "startUs";
+inline constexpr absl::string_view kSelectedTimeRangeEnd = "endUs";
+inline constexpr absl::string_view kSelectedTimeRangeResized = "resizedRange";
+inline constexpr absl::string_view kSelectedTimeRangeResizedFromStart =
+    "fromStartUs";
+inline constexpr absl::string_view kSelectedTimeRangeResizedFromEnd =
+    "fromEndUs";
+inline constexpr absl::string_view kSelectedTimeRangeResizedToStart =
+    "toStartUs";
+inline constexpr absl::string_view kSelectedTimeRangeResizedToEnd = "toEndUs";
+
+// Constants for bookmarks changed event.
+inline constexpr absl::string_view kBookmarksChanged = "bookmarks_changed";
+inline constexpr absl::string_view kBookmarksList = "bookmarks";
+inline constexpr absl::string_view kBookmarkTime = "timeUs";
+
+// Event dispatched whenever Application::ResetDataset() clears per-dataset
+// timeline state so hosts can clear dataset-scoped undo/overlay mirrors.
+inline constexpr absl::string_view kDatasetReset = "dataset_reset";
+
+// Constants for clicking a canvas time-range or bookmark pill to edit its note.
+inline constexpr absl::string_view kEditAnnotationLabel =
+    "edit_annotation_label";
+inline constexpr absl::string_view kEditAnnotationKind = "kind";
+inline constexpr absl::string_view kEditAnnotationKindTimeRange = "time_range";
+inline constexpr absl::string_view kEditAnnotationKindBookmark = "bookmark";
+inline constexpr absl::string_view kEditAnnotationLabelText = "label";
+inline constexpr absl::string_view kEditAnnotationScreenX = "screenX";
+inline constexpr absl::string_view kEditAnnotationScreenY = "screenY";
 }  // namespace traceviewer
 
 #endif  // THIRD_PARTY_XPROF_FRONTEND_APP_COMPONENTS_TRACE_VIEWER_V2_EVENT_DATA_H_

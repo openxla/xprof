@@ -65,6 +65,7 @@ class Application {
   }
 
   void SetVisibleFlowCategories(const emscripten::val& category_ids);
+  void SetCanvasUndoRedoEnabled(bool enabled);
 
   void Resize(float dpr, int width, int height);
 
@@ -151,12 +152,7 @@ class Application {
 
   // Clears all per-dataset state so a different dataset can be loaded into
   // this instance. Call before loadTraceData() when switching datasets.
-  void ResetDataset() {
-    if (!timeline_) return;
-    data_provider_.Reset();
-    timeline_->ResetForNewDataset();
-    RequestRedraw();
-  }
+  void ResetDataset();
 
   // Default `localStorage` key of the saved track order (used by the Trace
   // Viewer). Hosts such as the Kernel Viewer override it with
@@ -169,6 +165,14 @@ class Application {
   void SetTrackReorderingEnabled(bool enabled) {
     if (timeline_) {
       timeline_->set_track_reordering_enabled(enabled);
+    }
+  }
+
+  // Enables or disables process-level track management (Pinned/Hidden/All
+  // headers and pin/hide row buttons). Independent of track reordering.
+  void SetTrackManagementEnabled(bool enabled) {
+    if (timeline_) {
+      timeline_->SetTrackManagementEnabled(enabled);
     }
   }
 

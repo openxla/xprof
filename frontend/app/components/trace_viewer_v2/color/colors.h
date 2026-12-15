@@ -30,6 +30,8 @@ inline constexpr ImU32 kBlue60 = 0xFFFA8237;
 inline constexpr ImU32 kBlue70 = 0xFFF7AA7B;
 // Blue 80: #A1C9FF
 inline constexpr ImU32 kBlue80 = 0xFFFFC9A1;
+// Deep rose for canvas bookmarks and badges (#C2185B, 5.87:1 contrast with white).
+inline constexpr ImU32 kBookmarkRoseColor = 0xFF5B18C2;
 // Cyan 70: #00BBDF
 inline constexpr ImU32 kCyan70 = 0xFFDFBB00;
 // Cyan80: #A1E4F2

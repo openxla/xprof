@@ -1,5 +1,10 @@
 @if (currentStep; as step) {
-  <div #tourRoot class="tour-root" popover="manual">
+  <div
+    #tourRoot
+    class="tour-root"
+    popover="manual"
+    [class.closing]="closing"
+    [attr.inert]="closing ? '' : null">
     <span class="sr-only" aria-live="polite">
       @if (activeSteps.length > 1) {
         Step {{currentIndex + 1}} of {{activeSteps.length}}:
@@ -30,6 +35,8 @@
       [style.left.px]="cardLayout.left"
       [style.top.px]="cardLayout.top"
       [style.--arrow-offset.px]="cardLayout.arrowOffset"
+      [style.--close-tx.px]="closeTranslateX"
+      [style.--close-ty.px]="closeTranslateY"
       role="dialog"
       aria-modal="false"
       [attr.aria-labelledby]="titleId"
@@ -39,6 +46,7 @@
       }
 
       <div class="card-surface">
+        <div class="card-content">
         <div class="onboarding-header">
           @if (activeSteps.length > 1) {
             <div class="progress-track" aria-hidden="true">
@@ -65,7 +73,8 @@
           </button>
         </div>
 
-        @if (step.illustration === 'minimap') {
+        @for (visual of stepIllustrations(step); track visual) {
+          @if (visual === 'minimap') {
           <div class="tour-visual visual-minimap" aria-hidden="true">
             <div class="mini-minimap-frame">
               <div class="mini-minimap-ruler">
@@ -97,7 +106,7 @@
               </div>
             </div>
           </div>
-        } @else if (step.illustration === 'time_range') {
+        } @else if (visual === 'time_range') {
           <div class="tour-visual visual-time-range" aria-hidden="true">
             <div class="mini-timeline-frame">
               <div class="mini-track-row">
@@ -124,7 +133,7 @@
               </div>
             </div>
           </div>
-        } @else if (step.illustration === 'bookmarks') {
+        } @else if (visual === 'bookmarks') {
           <div class="tour-visual visual-bookmarks" aria-hidden="true">
             <div class="mini-timeline-frame">
               <div class="mini-track-row">
@@ -146,7 +155,7 @@
               </div>
             </div>
           </div>
-        } @else if (step.illustration === 'hlo_arrows') {
+        } @else if (visual === 'hlo_arrows') {
           <div class="tour-visual visual-hlo-arrows" aria-hidden="true">
             <div class="mini-hlo-frame">
               <svg class="mini-hlo-svg" viewBox="0 0 280 90" fill="none">
@@ -168,16 +177,90 @@
               </svg>
             </div>
           </div>
-        } @else if (step.illustration === 'annotations') {
+        } @else if (visual === 'color_palette') {
+          <div class="tour-visual visual-color-palette" aria-hidden="true">
+            <div class="mini-palette-split">
+              <div class="mini-palette-layer light-side">
+                <div class="mini-palette-ruler">
+                  <span class="mini-palette-tick"></span>
+                  <span class="mini-palette-tick"></span>
+                  <span class="mini-palette-tick"></span>
+                  <span class="mini-palette-tick"></span>
+                </div>
+                <div class="mini-palette-lane">
+                  <span class="mini-palette-slice p1 c-a"></span>
+                  <span class="mini-palette-slice p2 c-b"></span>
+                  <span class="mini-palette-slice p3 c-c"></span>
+                </div>
+                <div class="mini-palette-lane">
+                  <span class="mini-palette-slice p4 c-b"></span>
+                  <span class="mini-palette-slice p5 c-a"></span>
+                  <span class="mini-palette-slice p6 c-c"></span>
+                </div>
+                <div class="mini-palette-lane">
+                  <span class="mini-palette-slice p7 c-c"></span>
+                  <span class="mini-palette-slice p8 c-a"></span>
+                  <span class="mini-palette-slice p9 c-b"></span>
+                </div>
+              </div>
+              <div class="mini-palette-layer dark-side">
+                <div class="mini-palette-ruler">
+                  <span class="mini-palette-tick"></span>
+                  <span class="mini-palette-tick"></span>
+                  <span class="mini-palette-tick"></span>
+                  <span class="mini-palette-tick"></span>
+                </div>
+                <div class="mini-palette-lane">
+                  <span class="mini-palette-slice p1 c-a"></span>
+                  <span class="mini-palette-slice p2 c-b"></span>
+                  <span class="mini-palette-slice p3 c-c"></span>
+                </div>
+                <div class="mini-palette-lane">
+                  <span class="mini-palette-slice p4 c-b"></span>
+                  <span class="mini-palette-slice p5 c-a"></span>
+                  <span class="mini-palette-slice p6 c-c"></span>
+                </div>
+                <div class="mini-palette-lane">
+                  <span class="mini-palette-slice p7 c-c"></span>
+                  <span class="mini-palette-slice p8 c-a"></span>
+                  <span class="mini-palette-slice p9 c-b"></span>
+                </div>
+              </div>
+              <div class="mini-palette-divider"></div>
+            </div>
+            <div class="mini-palette-swatches">
+              <span class="mini-palette-pill catapult">
+                <span class="mini-palette-dot d1"></span>
+                <span class="mini-palette-dot d2"></span>
+                <span class="mini-palette-dot d3"></span>
+              </span>
+              <span class="mini-palette-pill default-theme">
+                <span class="mini-palette-dot d1"></span>
+                <span class="mini-palette-dot d2"></span>
+                <span class="mini-palette-dot d3"></span>
+              </span>
+              <span class="mini-palette-pill dracula">
+                <span class="mini-palette-dot d1"></span>
+                <span class="mini-palette-dot d2"></span>
+                <span class="mini-palette-dot d3"></span>
+              </span>
+              <span class="mini-palette-pill monokai">
+                <span class="mini-palette-dot d1"></span>
+                <span class="mini-palette-dot d2"></span>
+                <span class="mini-palette-dot d3"></span>
+              </span>
+            </div>
+          </div>
+        } @else if (visual === 'annotations') {
           <div class="tour-visual visual-annotations" aria-hidden="true">
             <div class="mini-annotations-frame">
               <div class="mini-ann-row">
-                <span class="mini-ann-chip range">fusion.55</span>
-                <span class="mini-ann-tag">Jump to event</span>
+                <span class="mini-ann-chip range">120 us - 180 us</span>
+                <span class="mini-ann-tag">Auto-synced</span>
               </div>
               <div class="mini-ann-row">
-                <span class="mini-ann-chip bookmark">Session note</span>
-                <span class="mini-ann-tag">Saved in this browser</span>
+                <span class="mini-ann-chip bookmark">Bookmark &#64; 2.4 ms</span>
+                <span class="mini-ann-tag">Restored on reload</span>
               </div>
               <div class="mini-ann-kinds">
                 <span class="mini-ann-kind">Event</span>
@@ -188,6 +271,40 @@
               </div>
             </div>
           </div>
+        } @else if (visual === 'nav_speed') {
+          <div class="tour-visual visual-nav-speed" aria-hidden="true">
+            <div class="mini-speed-frame">
+              <div class="mini-speed-row">
+                <span class="mini-speed-label">Pan (A/D)</span>
+                <span class="mini-speed-track">
+                  <span class="mini-speed-fill pan"></span>
+                  <span class="mini-speed-thumb pan"></span>
+                </span>
+                <span class="mini-speed-val">1.5x</span>
+              </div>
+              <div class="mini-speed-row">
+                <span class="mini-speed-label">Zoom (W/S)</span>
+                <span class="mini-speed-track">
+                  <span class="mini-speed-fill zoom"></span>
+                  <span class="mini-speed-thumb zoom"></span>
+                </span>
+                <span class="mini-speed-val">2.0x</span>
+              </div>
+              <div class="mini-speed-row">
+                <span class="mini-speed-label">Wheel</span>
+                <span class="mini-speed-track">
+                  <span class="mini-speed-fill wheel"></span>
+                  <span class="mini-speed-thumb wheel"></span>
+                </span>
+                <span class="mini-speed-val">1.0x</span>
+              </div>
+              <div class="mini-speed-toggles">
+                <span class="mini-speed-pill active">Smooth Navigation</span>
+                <span class="mini-speed-pill active">Hold Acceleration</span>
+              </div>
+            </div>
+          </div>
+          }
         }
 
         <div class="onboarding-eyebrow-row">
@@ -272,6 +389,7 @@
             (click)="next()">
             {{isLast ? 'Got it' : 'Next'}}
           </button>
+        </div>
         </div>
       </div>
     </div>

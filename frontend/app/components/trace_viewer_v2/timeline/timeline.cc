@@ -79,7 +79,42 @@ void StripLeadingPercent(std::string& name) {
 }
 
 constexpr absl::string_view kEllipsis = "...";
+constexpr absl::string_view kOverlayPillSeparator = " \xC2\xB7 ";
 constexpr size_t kEventTextStackBufferSize = 512;
+
+Pixel OverlayPillChromeWidth(bool has_close_button) {
+  return has_close_button
+             ? (2.0f * kOverlayPillPaddingX + kCloseButtonPadding +
+                kCloseButtonSize)
+             : (2.0f * kOverlayPillPaddingX);
+}
+
+ImVec2 ComputeOverlayPillSize(const ImVec2& text_size, bool has_close_button) {
+  const Pixel pill_w = text_size.x + OverlayPillChromeWidth(has_close_button);
+  const Pixel content_h =
+      std::max(text_size.y, has_close_button ? kCloseButtonSize : 0.0f);
+  const Pixel pill_h = content_h + 2.0f * kOverlayPillPaddingY;
+  return ImVec2(pill_w, pill_h);
+}
+
+bool IsNonEmptyRect(const ImRect& r) {
+  return r.Max.x > r.Min.x && r.Max.y > r.Min.y;
+}
+
+ImRect ClampRectToArea(const ImRect& r, const ImRect& area) {
+  return ImRect(ImVec2(std::max(r.Min.x, area.Min.x),
+                       std::max(r.Min.y, area.Min.y)),
+                ImVec2(std::min(r.Max.x, area.Max.x),
+                       std::min(r.Max.y, area.Max.y)));
+}
+
+ImRect ClampedCloseButtonRect(const ImVec2& button_pos,
+                              const ImRect& interactive_area) {
+  return ClampRectToArea(
+      ImRect(button_pos, ImVec2(button_pos.x + kCloseButtonSize,
+                                button_pos.y + kCloseButtonSize)),
+      interactive_area);
+}
 // Space reserved for "..." plus the trailing NUL terminator.
 constexpr size_t kEllipsisAndNulSize = kEllipsis.size() + 1;
 
@@ -2819,6 +2854,13 @@ void Timeline::SetVisibleRange(const TimeRange& range, bool animate) {
   if (redraw_callback_) redraw_callback_();
 }
 
+void Timeline::ShowTimeRange(TimeRange range) {
+  if (data_time_range_.duration() <= 0.0) return;
+  ConstrainTimeRange(range);
+  SetVisibleRange(range, /*animate=*/true);
+  EmitViewportChanged(range);
+}
+
 bool Timeline::IsValidViewRange(const TimeRange& range) {
   return std::isfinite(range.start()) && std::isfinite(range.end()) &&
          range.duration() > 0.0;
@@ -2919,7 +2961,9 @@ void Timeline::ShowVisitedView(VisitedView view) {
   observed_view_during_drag_ = false;
   observed_view_flushed_ = false;
   pending_navigation_event_id_.reset();
+  pending_counter_reveal_.reset();
   event_index_to_scroll_to_ = -1;
+  group_index_to_scroll_to_ = -1;
   if (smooth_navigation_enabled_) {
     visible_range_ = view.range;
   } else {
@@ -3360,6 +3404,22 @@ void Timeline::RestoreScrollAnchor(const std::optional<ScrollAnchor>& anchor) {
 }
 
 void Timeline::CaptureSelectionStateIfNeeded() {
+  if (!saved_counter_selection_.has_value() && selected_group_index_ >= 0 &&
+      selected_group_index_ < static_cast<int>(timeline_data_.groups.size()) &&
+      selected_counter_index_ >= 0) {
+    const Group& group = timeline_data_.groups[selected_group_index_];
+    if (group.type == Group::Type::kCounter) {
+      const auto it =
+          timeline_data_.counter_data_by_group_index.find(selected_group_index_);
+      if (it != timeline_data_.counter_data_by_group_index.end() &&
+          static_cast<size_t>(selected_counter_index_) <
+              it->second.timestamps.size()) {
+        saved_counter_selection_ = PendingCounterReveal{
+            group.name, it->second.timestamps[selected_counter_index_],
+            group.pid, group_index_to_scroll_to_ == selected_group_index_};
+      }
+    }
+  }
   if (saved_selection_state_.has_value()) {
     return;
   }
@@ -3496,8 +3556,10 @@ void Timeline::ReleaseTimelineEntriesPreservingStateInternal(
   // `saved_selection_state_`, which holds the identity captured above for the
   // next `UpdateTimelineData()`.
   selected_event_index_ = -1;
+  ClearCounterSelection(/*clear_saved=*/false);
   hovered_event_index_ = -1;
   event_index_to_scroll_to_ = -1;
+  group_index_to_scroll_to_ = -1;
   dependencies_ = {};
   for (SearchResult& result : search_results_) {
     result.loaded_index = -1;
@@ -3648,6 +3710,9 @@ void Timeline::UpdateTimelineData(
   std::optional<SavedSelectionState> saved_selection =
       std::move(saved_selection_state_);
   saved_selection_state_.reset();
+  std::optional<PendingCounterReveal> saved_counter =
+      std::move(saved_counter_selection_);
+  saved_counter_selection_.reset();
   const bool had_selected_event = saved_selection.has_value();
   const bool had_selected_event_dependencies =
       had_selected_event && saved_selection->has_dependencies;
@@ -3743,6 +3808,13 @@ void Timeline::UpdateTimelineData(
   CompactTimelineDataToMipOverview(precomputed_retained_bytes);
   UploadGpuFlameInstances();
 
+  if (!pending_counter_reveal_.has_value() &&
+      !pending_navigation_event_id_.has_value() &&
+      selected_event_index_ == -1 && saved_counter.has_value()) {
+    RestoreSavedCounterSelection(*saved_counter);
+  }
+  MaybeResolvePendingCounterReveal();
+
   // Resolves the dependencies again if the same op is still selected, unless a
   // selection handler already set them for the new selection during
   // `ZoomEvent`. This runs after the compaction above, so the resolved event
@@ -3757,7 +3829,7 @@ void Timeline::UpdateTimelineData(
     EmitSelectedEventDependencies();
   }
 
-  if (is_incremental_loading_) {
+  if (is_incremental_loading_ && group_index_to_scroll_to_ == -1) {
     should_restore_scroll_ = true;
   }
 
@@ -4224,6 +4296,7 @@ void Timeline::MarkCurrentDataAsFullOverview(
               entry_budget, OverviewCompactionMode::kMarkFullOverview,
               budget.retained_bytes)) {
         UploadGpuFlameInstances();
+        minimap_schedule_dirty_ = true;
       }
     }
   }
@@ -4232,6 +4305,10 @@ void Timeline::MarkCurrentDataAsFullOverview(
   overview_full_trace_loaded_ = full_trace_loaded_;
   overview_is_compacted_ = is_compacted_;
   overview_window_at_full_resolution_ = window_at_full_resolution_;
+  if (minimap_schedule_dirty_) {
+    SyncMinimapState();
+  }
+  MaybeResolvePendingCounterReveal();
 }
 
 void Timeline::RemapSavedOverviewPyramids(absl::Span<const int> level_shift) {
@@ -4294,6 +4371,13 @@ bool Timeline::RestoreSavedFullOverview() {
       window_at_full_resolution_ = overview_window_at_full_resolution_;
       promote_full_fidelity_flags();
       ClearLoadedActiveTracks();
+      // Park `pending_counter_reveal_` across restore so
+      // `InitializeLastFetchRequestRange` / `set_is_incremental_loading(false)`
+      // do not resolve prematurely and synchronous `kCancelFetchData` cannot
+      // clear it via `CancelPendingRefetch()`.
+      std::optional<PendingCounterReveal> deferred_counter_reveal =
+          std::move(pending_counter_reveal_);
+      pending_counter_reveal_.reset();
       InitializeLastFetchRequestRange(data_time_range_);
       set_is_incremental_loading(false);
       if (had_in_flight_refetch) {
@@ -4302,6 +4386,8 @@ bool Timeline::RestoreSavedFullOverview() {
       if (had_in_flight_refetch && event_callback_) {
         event_callback_(kCancelFetchData, EventData{});
       }
+      pending_counter_reveal_ = std::move(deferred_counter_reveal);
+      MaybeResolvePendingCounterReveal();
       if (redraw_callback_) redraw_callback_();
       return true;
     }
@@ -4375,55 +4461,72 @@ bool Timeline::RestoreSavedFullOverview() {
   saved_full_overview_.reset();
   is_full_overview_data_ = true;
   stash_full_overview_on_next_update_ = false;
-  set_is_incremental_loading(false);
-  if (had_in_flight_refetch || was_loading_non_overview) {
-    last_refetch_cancelled_by_overview_restore_ = true;
-  }
-  should_restore_scroll_ = true;
-  const bool had_dependencies =
-      dependencies_.event_index >= 0 ||
-      (saved_selection_state_.has_value() &&
-       saved_selection_state_->has_dependencies);
-  dependencies_ = {};
-  SetSelectedEventIndex(-1);
-  event_index_to_scroll_to_ = -1;
-  selected_event_indices_.clear();
-  matching_event_indices_.clear();
-  if (had_dependencies) {
-    EmitSelectedEventDependencies();
-  }
-  if (!search_query_lower_.empty()) {
-    if (search_results_.empty()) {
-      RecomputeSearchResults();
-    } else {
-      ReconcileSearchResultsAndSelection(
-          /*saved_selection=*/std::nullopt, /*update_result_levels=*/true);
+  // Park `pending_counter_reveal_` across the restore body so intermediate
+  // state resets (ClearCounterSelection, group_index_to_scroll_to_ = -1,
+  // InitializeLastFetchRequestRange) finish first and synchronous
+  // kCancelFetchData callbacks cannot clear it via CancelPendingRefetch().
+  std::optional<PendingCounterReveal> deferred_counter_reveal =
+      std::move(pending_counter_reveal_);
+  pending_counter_reveal_.reset();
+  {
+    ScopedMinimapSyncDefer minimap_defer(*this);
+    set_is_incremental_loading(false);
+    if (had_in_flight_refetch || was_loading_non_overview) {
+      last_refetch_cancelled_by_overview_restore_ = true;
     }
+    should_restore_scroll_ = true;
+    const bool had_dependencies =
+        dependencies_.event_index >= 0 ||
+        (saved_selection_state_.has_value() &&
+         saved_selection_state_->has_dependencies);
+    dependencies_ = {};
+    SetSelectedEventIndex(-1);
+    ClearCounterSelection();
+    event_index_to_scroll_to_ = -1;
+    group_index_to_scroll_to_ = -1;
+    selected_event_indices_.clear();
+    matching_event_indices_.clear();
+    if (had_dependencies) {
+      EmitSelectedEventDependencies();
+    }
+    if (!search_query_lower_.empty()) {
+      if (search_results_.empty()) {
+        RecomputeSearchResults();
+      } else {
+        ReconcileSearchResultsAndSelection(
+            /*saved_selection=*/std::nullopt, /*update_result_levels=*/true);
+      }
+    }
+    if (data_time_range_.duration() > 0) {
+      InitializeLastFetchRequestRange(data_time_range_);
+    } else {
+      ClearRefetchTrackingState();
+    }
+    if (cached_trace_colors_version_ != palette_.GetTraceVersion()) {
+      RefreshMipAndEntryColorsOnPaletteChange();
+    } else {
+      UploadGpuFlameInstances();
+    }
+    if (had_in_flight_refetch && event_callback_) {
+      event_callback_(kCancelFetchData, EventData{});
+    }
+    minimap_schedule_dirty_ = true;
   }
-  if (data_time_range_.duration() > 0) {
-    InitializeLastFetchRequestRange(data_time_range_);
-  } else {
-    ClearRefetchTrackingState();
-  }
-  if (cached_trace_colors_version_ != palette_.GetTraceVersion()) {
-    RefreshMipAndEntryColorsOnPaletteChange();
-  } else {
-    UploadGpuFlameInstances();
-  }
-  if (had_in_flight_refetch && event_callback_) {
-    event_callback_(kCancelFetchData, EventData{});
-  }
+  pending_counter_reveal_ = std::move(deferred_counter_reveal);
+  MaybeResolvePendingCounterReveal();
   if (redraw_callback_) redraw_callback_();
   return true;
 }
 
 void Timeline::CancelPendingRefetch() {
+  pending_counter_reveal_.reset();
   RestorePreRefetchState();
   last_failed_fetch_.reset();
   set_is_incremental_loading(false);
 }
 
 void Timeline::FailPendingRefetch() {
+  pending_counter_reveal_.reset();
   const bool had_pending_refetch =
       is_refetch_in_flight_ || pending_refetch_state_.has_value();
   const TimeRange failed_range = last_fetch_request_range_;
@@ -4490,13 +4593,13 @@ void Timeline::ResetForNewDataset() {
 
   // Selection and hover.
   SetSelectedEventIndex(-1);
-  selected_group_index_ = -1;
-  selected_counter_index_ = -1;
+  ClearCounterSelection();
   selected_event_indices_.clear();
   selected_counter_points_.clear();
   hovered_event_index_ = -1;
   last_reported_hovered_event_index_ = -1;
   event_index_to_scroll_to_ = -1;
+  group_index_to_scroll_to_ = -1;
 
   // Search.
   search_query_lower_.clear();
@@ -4504,14 +4607,23 @@ void Timeline::ResetForNewDataset() {
   matching_event_indices_.clear();
   current_search_result_index_ = -1;
   pending_navigation_event_id_.reset();
+  pending_counter_reveal_.reset();
 
   // Time-range selection, bookmarks and in-progress interaction.
   selected_time_ranges_.clear();
+  selected_time_range_labels_.clear();
   time_range_undo_stack_.clear();
   time_range_redo_stack_.clear();
   current_selected_time_range_.reset();
   time_range_resizing_state_.reset();
   bookmarks_.clear();
+  bookmark_labels_.clear();
+  occupied_overlay_pill_rects_.clear();
+  overlay_pill_hit_targets_.clear();
+  pressed_overlay_pill_.reset();
+  overlay_pill_pressed_ = false;
+  overlay_pill_hovered_this_frame_ = false;
+  pointer_over_overlay_pill_ = false;
   selection_start_pos_.reset();
   selection_end_pos_.reset();
   is_dragging_ = false;
@@ -4523,9 +4635,32 @@ void Timeline::ResetForNewDataset() {
   current_play_time_ = -1.0;
 
   // Data and layout caches.
+  hidden_track_names_.clear();
+  pinned_track_names_.clear();
+  header_hidden_expanded_ = false;
+  header_all_expanded_ = true;
+  header_pinned_expanded_ = true;
   ReleaseContainer(mip_local_color_lut_);
   mip_local_color_lut_group_ = nullptr;
   ClearSavedFullOverview();
+  // Zero data ranges and reset minimap tracking before SetTimelineData({}) so
+  // the reset does not emit a stale minimap update using the prior dataset's
+  // bounds.
+  fetched_data_time_range_ = TimeRange::Zero();
+  data_time_range_ = TimeRange::Zero();
+  last_fetch_request_range_ = TimeRange::Zero();
+  initial_auto_visible_range_.reset();
+  minimap_dragging_ = false;
+  minimap_streaming_active_ = false;
+  has_minimap_schedule_ = false;
+  minimap_schedule_dirty_ = true;
+  last_minimap_data_start_ = -1.0;
+  last_minimap_data_end_ = -1.0;
+  last_minimap_visible_start_ = -1.0;
+  last_minimap_visible_end_ = -1.0;
+  last_minimap_label_width_ = -1.0f;
+  last_minimap_palette_version_ = std::numeric_limits<uint64_t>::max();
+  last_minimap_trace_version_ = std::numeric_limits<uint64_t>::max();
   SetTimelineData({});
   ReleaseContainer(dynamic_raw_scratch_);
   ReleaseContainer(dynamic_instant_scratch_);
@@ -4546,12 +4681,6 @@ void Timeline::ResetForNewDataset() {
   counter_metadata_.clear();
   observed_track_levels_.Clear();
 
-  // A zero visible range makes the next ProcessTraceEvents fit the new
-  // dataset to width.
-  fetched_data_time_range_ = TimeRange::Zero();
-  data_time_range_ = TimeRange::Zero();
-  last_fetch_request_range_ = TimeRange::Zero();
-  initial_auto_visible_range_.reset();
   view_history_.Clear();
   observed_view_ = TimeRange::Zero();
   observed_view_since_ = absl::InfinitePast();
@@ -4559,6 +4688,14 @@ void Timeline::ResetForNewDataset() {
   observed_view_flushed_ = false;
   pending_history_scroll_view_.reset();
   SetVisibleRange(TimeRange::Zero());
+  if ((!event_tooltip_enabled_ || minimap_enabled_) && event_callback_) {
+    EventData clear_payload;
+    clear_payload.try_emplace("dataStartUs", 0.0);
+    clear_payload.try_emplace("dataEndUs", 0.0);
+    clear_payload.try_emplace("visibleStartUs", 0.0);
+    clear_payload.try_emplace("visibleEndUs", 0.0);
+    event_callback_(kMinimapUpdated, clear_payload);
+  }
   ReportViewHistoryChanges();
 }
 
@@ -4594,12 +4731,16 @@ void Timeline::Draw() {
   hovered_bundle_ = -1;
   hovered_counter_value_ = 0.0;
   event_clicked_this_frame_ = false;
+  overlay_pill_hovered_this_frame_ = false;
   if (ImGui::IsMouseClicked(0)) {
     close_button_pressed_ = false;
+    overlay_pill_pressed_ = false;
+    pressed_overlay_pill_.reset();
     // If a blur-and-refocus click arrives before a frame without the button
     // held, cancel the stale interaction before pre-draw panning runs.
     if (is_dragging_) CancelActiveMouseInteraction();
   }
+  pointer_over_overlay_pill_ = IsPointerOverOverlayPill();
   bool is_resizer_hovered = false;
   bool needs_layout_update = false;
   motion_in_progress_ = false;
@@ -4851,7 +4992,8 @@ void Timeline::Draw() {
   // The performance impact is fine because HandleKeyboard/HandleWheel() only
   // performs lightweight checks and calculations.
   std::optional<Pixel> pending_press_origin_x;
-  bool is_interacting = is_resizing_label_column_ || is_dragging_track();
+  bool is_interacting =
+      is_resizing_label_column_ || is_dragging_track() || minimap_dragging_;
   if (!is_resizing_label_column_) {
     is_interacting |= HandleKeyboard();
     is_interacting |= HandleWheel();
@@ -4913,12 +5055,17 @@ void Timeline::Draw() {
   // elements like tooltips.
   DrawFlows(current_timeline_width_, tracks_start_screen_pos.y);
   DrawDependencyArrows(current_timeline_width_, tracks_start_screen_pos.y);
+  occupied_overlay_pill_rects_.clear();
+  overlay_pill_hit_targets_.clear();
   DrawSelectedTimeRanges(current_timeline_width_, px_per_time_unit_val);
   DrawBookmarks(current_timeline_width_, px_per_time_unit_val);
-  // A press on a close button of the overlay only closes: it does not start a
-  // pan, a selection or a resize as well.
+  ProcessOverlayPillInteractions();
+  // A press on a close button or editable overlay pill does not start a pan,
+  // a selection or a resize as well.
   if (pending_press_origin_x.has_value()) {
-    if (!close_button_pressed_) HandleMouseDown(*pending_press_origin_x);
+    if (!close_button_pressed_ && !overlay_pill_pressed_) {
+      HandleMouseDown(*pending_press_origin_x);
+    }
   }
   DrawSelectionRectangle();
 
@@ -4973,6 +5120,11 @@ void Timeline::Draw() {
   DrawToast(bounds_notification_message_, bounds_notification_timer_,
             bounds_toast_offset);
 
+  if (overlay_pill_hovered_this_frame_) {
+    hovered_event_index_ = -1;
+    hovered_group_index_ = -1;
+    hovered_bundle_ = -1;
+  }
   if (hovered_event_index_ != -1) {
     hovered_group_index_ = -1;
     hovered_bundle_ = -1;
@@ -5002,8 +5154,11 @@ void Timeline::Draw() {
     pending_history_scroll_view_.reset();
     UpdateLevelPositions(timeline_data_);
     if (redraw_callback_) redraw_callback_();
-  } else if (motion_in_progress_ && redraw_callback_) {
-    // Keep rendering frames until all motion has settled.
+  } else if ((motion_in_progress_ ||
+              IsPointerOverOverlayPill() != pointer_over_overlay_pill_) &&
+             redraw_callback_) {
+    // Keep rendering frames until all motion settles and pill hover state
+    // matches the freshly rebuilt overlay hit targets.
     redraw_callback_();
   }
 }
@@ -6081,7 +6236,9 @@ void Timeline::RevealEvent(int event_index) {
       !AreViewRangesClose(*target_range, observed_view_)) {
     FlushObservedViewIfSettled();
   }
+  pending_counter_reveal_.reset();
   SetSelectedEventIndex(event_index);
+  ClearCounterSelection();
   event_index_to_scroll_to_ = event_index;
   ExpandRelatedTracks(event_index);
 
@@ -6159,7 +6316,9 @@ void Timeline::ZoomEvent(int event_index) {
   if (!AreViewRangesClose(new_range, observed_view_)) {
     FlushObservedViewIfSettled();
   }
+  pending_counter_reveal_.reset();
   SetSelectedEventIndex(event_index);
+  ClearCounterSelection();
   event_index_to_scroll_to_ = event_index;
   ExpandRelatedTracks(event_index);
 
@@ -6263,6 +6422,63 @@ std::optional<TimeRange> Timeline::GetSelectionTimeRange() const {
   return std::nullopt;
 }
 
+void Timeline::ExpandGroupAndAncestors(int group_index) {
+  if (group_index < 0 ||
+      static_cast<size_t>(group_index) >= timeline_data_.groups.size()) {
+    return;
+  }
+  bool changed = false;
+  std::vector<int> groups_to_save;
+  if (!timeline_data_.groups[group_index].expanded) {
+    timeline_data_.groups[group_index].expanded = true;
+    changed = true;
+    // A track that cannot be collapsed looks the same in both states, so its
+    // new state is not saved: it would replace a state that the user chose.
+    if (IsGroupExpandable(group_index, timeline_data_)) {
+      groups_to_save.push_back(group_index);
+    }
+  }
+  int current_nesting = timeline_data_.groups[group_index].nesting_level;
+  int process_group_index =
+      current_nesting == kProcessNestingLevel ? group_index : -1;
+  for (int i = group_index - 1; i >= 0 && current_nesting > 0; --i) {
+    if (timeline_data_.groups[i].nesting_level < current_nesting) {
+      if (!timeline_data_.groups[i].expanded) {
+        timeline_data_.groups[i].expanded = true;
+        changed = true;
+        groups_to_save.push_back(i);
+      }
+      current_nesting = timeline_data_.groups[i].nesting_level;
+      if (process_group_index == -1 &&
+          current_nesting == kProcessNestingLevel) {
+        process_group_index = i;
+      }
+    }
+  }
+  if (track_management_enabled_) {
+    bool* header_expanded = &header_all_expanded_;
+    if (process_group_index != -1) {
+      const std::string& process_name =
+          timeline_data_.groups[process_group_index].name;
+      if (hidden_track_names_.contains(process_name)) {
+        header_expanded = &header_hidden_expanded_;
+      } else if (pinned_track_names_.contains(process_name)) {
+        header_expanded = &header_pinned_expanded_;
+      }
+    }
+    if (!*header_expanded) {
+      *header_expanded = true;
+      changed = true;
+    }
+  }
+  if (changed) {
+    pending_history_scroll_view_.reset();
+    SaveExpandedStates(groups_to_save);
+    UpdateLevelPositions(timeline_data_);
+    if (redraw_callback_) redraw_callback_();
+  }
+}
+
 void Timeline::ExpandRelatedTracks(int event_index) {
   if (event_index < 0) return;
   const int level =
@@ -6277,37 +6493,205 @@ void Timeline::ExpandRelatedTracks(int event_index) {
       break;
     }
   }
+  ExpandGroupAndAncestors(group_index);
+}
 
-  if (group_index != -1) {
-    bool changed = false;
-    std::vector<int> groups_to_save;
-    if (!timeline_data_.groups[group_index].expanded) {
-      timeline_data_.groups[group_index].expanded = true;
-      changed = true;
-      // A track that cannot be collapsed looks the same in both states, so its
-      // new state is not saved: it would replace a state that the user chose.
-      if (IsGroupExpandable(group_index, timeline_data_)) {
-        groups_to_save.push_back(group_index);
-      }
+void Timeline::EmitCounterSampleSelected(int group_index, size_t sample_index,
+                                         const CounterData& data, double val,
+                                         std::optional<int64_t> bundle) const {
+  if (!event_callback_) return;
+  const std::string& name = timeline_data_.groups[group_index].name;
+  const Microseconds sample_ts = data.timestamps[sample_index];
+  EventData event_data;
+  event_data.try_emplace(kEventSelectedIndex, -1);
+  event_data.try_emplace(kEventSelectedName, name);
+  if (!event_tooltip_enabled_) {
+    const int64_t resolved_bundle = bundle.value_or(
+        static_cast<int64_t>(std::floor(std::max(0.0, sample_ts))));
+    PopulateCounterSelectedScheduleDetails(
+        group_index, sample_index, static_cast<Microseconds>(resolved_bundle),
+        event_data);
+  } else {
+    event_data.try_emplace(kEventSelectedIsCounter, true);
+    event_data.try_emplace(kEventSelectedStart, sample_ts);
+    event_data.try_emplace(kEventSelectedStartFormatted,
+                           FormatRulerLabel(sample_ts, /*tick_interval=*/0.0));
+    event_data.try_emplace(kEventSelectedDuration, 0.0);
+    event_data.try_emplace(kEventSelectedDurationFormatted,
+                           FormatDuration(0.0, time_axis_unit_));
+    event_data.try_emplace(
+        kEventSelectedPid,
+        static_cast<double>(timeline_data_.groups[group_index].pid));
+    event_data.try_emplace(kEventSelectedCounterValue, val);
+    event_data.try_emplace(kEventSelectedCounterValueFormatted,
+                           FormatCounterValue(val, data.unit));
+  }
+  event_callback_(kEventSelected, event_data);
+}
+
+bool Timeline::RevealCounterSample(absl::string_view name, Microseconds time_us,
+                                   std::optional<ProcessId> pid) {
+  return RevealCounterSampleInternal(name, time_us, pid, /*allow_defer=*/true);
+}
+
+int Timeline::FindCounterGroupIndex(absl::string_view name,
+                                    std::optional<ProcessId> pid) const {
+  int fallback_empty_group = -1;
+  for (size_t i = 0; i < timeline_data_.groups.size(); ++i) {
+    const Group& group = timeline_data_.groups[i];
+    if (group.type != Group::Type::kCounter || group.name != name) continue;
+    if (pid.has_value()) {
+      if (group.pid != *pid) continue;
+      return static_cast<int>(i);
     }
-    int current_nesting = timeline_data_.groups[group_index].nesting_level;
-    for (int i = group_index - 1; i >= 0 && current_nesting > 0; --i) {
-      if (timeline_data_.groups[i].nesting_level < current_nesting) {
-        if (!timeline_data_.groups[i].expanded) {
-          timeline_data_.groups[i].expanded = true;
-          changed = true;
-          groups_to_save.push_back(i);
-        }
-        current_nesting = timeline_data_.groups[i].nesting_level;
-      }
+    const auto it =
+        timeline_data_.counter_data_by_group_index.find(static_cast<int>(i));
+    if (it != timeline_data_.counter_data_by_group_index.end() &&
+        !it->second.timestamps.empty() && !it->second.values.empty()) {
+      return static_cast<int>(i);
     }
-    if (changed) {
-      pending_history_scroll_view_.reset();
-      SaveExpandedStates(groups_to_save);
-      UpdateLevelPositions(timeline_data_);
-      if (redraw_callback_) redraw_callback_();
+    if (fallback_empty_group == -1) {
+      fallback_empty_group = static_cast<int>(i);
     }
   }
+  return fallback_empty_group;
+}
+
+namespace {
+
+constexpr Microseconds kCounterTimestampToleranceUs = 1.0;
+
+std::optional<size_t> FindNearestCounterSampleIndex(const CounterData& data,
+                                                    Microseconds time_us) {
+  if (data.timestamps.empty() || data.values.empty()) return std::nullopt;
+  // Use upper_bound so exact matches on duplicate timestamps pick the last
+  // sample at `time_us`, matching DrawCounterTooltip's sample-and-hold lookup.
+  const auto upper = absl::c_upper_bound(data.timestamps, time_us);
+  size_t best_idx = 0;
+  if (upper == data.timestamps.end()) {
+    best_idx = data.timestamps.size() - 1;
+  } else if (upper == data.timestamps.begin()) {
+    best_idx = 0;
+  } else {
+    const auto prev = std::prev(upper);
+    best_idx = (std::abs(*upper - time_us) < std::abs(*prev - time_us))
+                   ? static_cast<size_t>(upper - data.timestamps.begin())
+                   : static_cast<size_t>(prev - data.timestamps.begin());
+  }
+  if (best_idx >= data.values.size()) return std::nullopt;
+  return best_idx;
+}
+
+}  // namespace
+
+void Timeline::RestoreSavedCounterSelection(const PendingCounterReveal& saved) {
+  const int matched_group = FindCounterGroupIndex(saved.name, saved.pid);
+  if (matched_group == -1) return;
+  const auto it =
+      timeline_data_.counter_data_by_group_index.find(matched_group);
+  if (it == timeline_data_.counter_data_by_group_index.end()) return;
+  const std::optional<size_t> best_idx =
+      FindNearestCounterSampleIndex(it->second, saved.time_us);
+  if (!best_idx.has_value()) return;
+  const Microseconds sample_ts = it->second.timestamps[*best_idx];
+  if (std::abs(sample_ts - saved.time_us) >= kCounterTimestampToleranceUs) {
+    return;
+  }
+  selected_group_index_ = matched_group;
+  selected_counter_index_ = static_cast<int>(*best_idx);
+  selected_counter_bundle_ =
+      static_cast<int64_t>(std::floor(std::max(0.0, sample_ts)));
+  if (saved.pending_scroll) {
+    group_index_to_scroll_to_ = matched_group;
+  }
+}
+
+bool Timeline::RevealCounterSampleInternal(absl::string_view name,
+                                           Microseconds time_us,
+                                           std::optional<ProcessId> pid,
+                                           bool allow_defer) {
+  if (!std::isfinite(time_us)) return false;
+
+  const int matched_group = FindCounterGroupIndex(name, pid);
+  const bool in_data_range =
+      data_time_range_.duration() > 0.0 &&
+      data_time_range_.Contains(TimeRange{time_us, time_us});
+  const bool defer_for_incremental_load =
+      is_incremental_loading_ &&
+      (!is_refetch_in_flight_ || data_time_range_.duration() <= 0.0 ||
+       in_data_range);
+  const bool needs_fetch_or_inflight =
+      is_refetch_in_flight_ ||
+      (last_fetch_request_range_.duration() > 0.0 &&
+       !last_fetch_request_range_.Contains(TimeRange{time_us, time_us}));
+  if (allow_defer && incremental_fetch_enabled_ && !full_trace_loaded_ &&
+      (defer_for_incremental_load ||
+       (matched_group != -1 && in_data_range && needs_fetch_or_inflight))) {
+    pending_counter_reveal_ =
+        PendingCounterReveal{std::string(name), time_us, pid};
+    pending_navigation_event_id_.reset();
+    if (in_data_range) {
+      FocusTimeRange({time_us, time_us});
+    }
+    if (redraw_callback_) redraw_callback_();
+    return true;
+  }
+  if (matched_group == -1) return false;
+
+  const auto it =
+      timeline_data_.counter_data_by_group_index.find(matched_group);
+  if (it == timeline_data_.counter_data_by_group_index.end()) {
+    return false;
+  }
+  const CounterData& data = it->second;
+  const std::optional<size_t> best_idx =
+      FindNearestCounterSampleIndex(data, time_us);
+  if (!best_idx.has_value()) return false;
+
+  pending_counter_reveal_.reset();
+  pending_navigation_event_id_.reset();
+  FlushObservedViewIfSettled();
+  selected_group_index_ = matched_group;
+  selected_counter_index_ = static_cast<int>(*best_idx);
+  const Microseconds sample_ts = data.timestamps[*best_idx];
+  selected_counter_bundle_ =
+      static_cast<int64_t>(std::floor(std::max(0.0, sample_ts)));
+  SetSelectedEventIndex(-1);
+  selected_event_indices_.clear();
+  selected_counter_points_.clear();
+  ExpandGroupAndAncestors(matched_group);
+  event_index_to_scroll_to_ = -1;
+  group_index_to_scroll_to_ = matched_group;
+  FocusTimeRange({sample_ts, sample_ts});
+  EmitCounterSampleSelected(matched_group, *best_idx, data,
+                            data.values[*best_idx]);
+  if (redraw_callback_) redraw_callback_();
+  return true;
+}
+
+void Timeline::MaybeResolvePendingCounterReveal() {
+  if (!pending_counter_reveal_.has_value() || is_incremental_loading_) return;
+  const Microseconds target_time = pending_counter_reveal_->time_us;
+  const bool target_in_loaded_window =
+      full_trace_loaded_ || last_fetch_request_range_.duration() <= 0.0 ||
+      last_fetch_request_range_.Contains(TimeRange{target_time, target_time});
+  if (!target_in_loaded_window) {
+    if (data_time_range_.duration() > 0.0 &&
+        !data_time_range_.Contains(TimeRange{target_time, target_time})) {
+      if (!last_fetch_request_range_.Contains(data_time_range_)) {
+        pending_counter_reveal_.reset();
+        return;
+      }
+      // Fall through to resolve to the nearest sample when the entire data
+      // range is already covered.
+    } else {
+      return;
+    }
+  }
+  const PendingCounterReveal pending = std::move(*pending_counter_reveal_);
+  pending_counter_reveal_.reset();
+  RevealCounterSampleInternal(pending.name, pending.time_us, pending.pid,
+                              /*allow_defer=*/false);
 }
 
 ExpandedStateMap Timeline::GetExpandedStatesToRestore() const {
@@ -6963,19 +7347,21 @@ void Timeline::DrawEvent(int group_index, int event_index,
     bool is_hovered = false;
     // As the shapes for instant events are triangles, we need to check for
     // hover in a different way than regular events.
-    if (is_instant) {
-      // Even if the instant event is triangular, to solve the "fat finger"
-      // problem, we still want to check for hover in a rectangle around the
-      // triangle.
-      is_hovered = ImGui::IsMouseHoveringRect(
-          ImVec2(rect.left - kInstantEventChevronHalfWidth, rect.top),
-          ImVec2(rect.left + kInstantEventChevronHalfWidth,
-                 rect.top + kInstantEventChevronHeight));
-    } else {
-      is_hovered =
-          ImGui::IsMouseHoveringRect(ImVec2(rect.left, rect.top),
-                                     ImVec2(rect.right + kEventPaddingRight,
-                                            rect.bottom + kEventPaddingBottom));
+    if (!pointer_over_overlay_pill_) {
+      if (is_instant) {
+        // Even if the instant event is triangular, to solve the "fat finger"
+        // problem, we still want to check for hover in a rectangle around the
+        // triangle.
+        is_hovered = ImGui::IsMouseHoveringRect(
+            ImVec2(rect.left - kInstantEventChevronHalfWidth, rect.top),
+            ImVec2(rect.left + kInstantEventChevronHalfWidth,
+                   rect.top + kInstantEventChevronHeight));
+      } else {
+        is_hovered = ImGui::IsMouseHoveringRect(
+            ImVec2(rect.left, rect.top),
+            ImVec2(rect.right + kEventPaddingRight,
+                   rect.bottom + kEventPaddingBottom));
+      }
     }
 
     const Pixel corner_rounding =
@@ -7051,6 +7437,7 @@ void Timeline::DrawEvent(int group_index, int event_index,
         const bool is_click = IsReleaseAClick();
         if (is_click) {
           event_clicked_this_frame_ = true;
+          pending_counter_reveal_.reset();
 
           // If shift is held down, select/deselect the time range of the event.
           if (ImGui::GetIO().KeyShift) {
@@ -7067,11 +7454,9 @@ void Timeline::DrawEvent(int group_index, int event_index,
           selected_counter_points_.clear();
 
           if (selected_event_index_ != event_index || had_multi_selection) {
+            ClearCounterSelection();
             selected_group_index_ = group_index;
             SetSelectedEventIndex(event_index);
-            // Deselect any selected counter event.
-            selected_counter_index_ = -1;
-            selected_counter_bundle_ = -1;
 
             EmitEventSelected(event_index);
           }
@@ -7391,13 +7776,15 @@ void Timeline::DrawCounterTooltip(int group_index, const CounterData& data,
       const bool is_click = IsReleaseAClick();
       if (is_click) {
         event_clicked_this_frame_ = true;
+        pending_counter_reveal_.reset();
         const int64_t clicked_bundle =
             static_cast<int64_t>(std::floor(std::max(0.0, mouse_time)));
         const bool had_multi_selection = !selected_event_indices_.empty() ||
                                          !selected_counter_points_.empty();
         selected_event_indices_.clear();
         selected_counter_points_.clear();
-        if (selected_group_index_ != group_index ||
+        if (selected_event_index_ != -1 ||
+            selected_group_index_ != group_index ||
             selected_counter_index_ != static_cast<int>(index) ||
             (!event_tooltip_enabled_ &&
              selected_counter_bundle_ != clicked_bundle) ||
@@ -7410,19 +7797,8 @@ void Timeline::DrawCounterTooltip(int group_index, const CounterData& data,
 
           // Emit an event to notify the application that a counter event was
           // selected.
-          const std::string& name = timeline_data_.groups[group_index].name;
-          EventData event_data;
-          // We pass -1 for the event index to indicate that no flame event is
-          // selected.
-          event_data.try_emplace(kEventSelectedIndex, -1);
-          event_data.try_emplace(kEventSelectedName, name);
-          if (!event_tooltip_enabled_) {
-            PopulateCounterSelectedScheduleDetails(
-                group_index, index, static_cast<Microseconds>(clicked_bundle),
-                event_data);
-          }
-
-          event_callback_(kEventSelected, event_data);
+          EmitCounterSampleSelected(group_index, index, data, val,
+                                    clicked_bundle);
         }
       }
     }
@@ -7457,8 +7833,10 @@ void Timeline::DrawCounterTrack(int group_index, const CounterData& data,
   // draw solid bars in the default counter color.
   const CounterTrackColors* const colors = GetCounterTrackColors(group_index);
 
-  // If all counter values are the same, draw a 1px thin rectangle
-  // at the base to avoid division by zero.
+  const float y_ratio = value_range > 0.0 ? (height / value_range) : 0.0f;
+
+  // If all counter values are the same, draw a 1px thin rectangle at the base
+  // instead of bars, while still allowing selection dots and tooltip clicks.
   if (value_range == 0) {
     const Pixel y = y_base - 1.0f;
     const Pixel x_start =
@@ -7468,82 +7846,79 @@ void Timeline::DrawCounterTrack(int group_index, const CounterData& data,
     draw_list->AddRectFilled(
         ImVec2(x_start, y), ImVec2(x_end, y_base),
         colors != nullptr ? colors->stroke : kCounterTrackColor);
-    return;
-  }
+  } else {
+    CounterBarPainter painter(draw_list, colors, y_base, height);
 
-  const float y_ratio = height / value_range;
+    // Bars outside of the clip rect are not visible, so they are skipped.
+    const Pixel clip_left = draw_list->GetClipRectMin().x;
+    const Pixel clip_right = draw_list->GetClipRectMax().x;
 
-  CounterBarPainter painter(draw_list, colors, y_base, height);
+    const Microseconds vis_start = visible_range().start();
+    const Microseconds vis_end = visible_range().end();
 
-  // Bars outside of the clip rect are not visible, so they are skipped.
-  const Pixel clip_left = draw_list->GetClipRectMin().x;
-  const Pixel clip_right = draw_list->GetClipRectMax().x;
+    const std::vector<Microseconds>::const_iterator it_start =
+        absl::c_lower_bound(data.timestamps, vis_start);
+    const size_t start_idx =
+        (it_start == data.timestamps.begin())
+            ? 0
+            : static_cast<size_t>(it_start - data.timestamps.begin() - 1);
 
-  const Microseconds vis_start = visible_range().start();
-  const Microseconds vis_end = visible_range().end();
+    const std::vector<Microseconds>::const_iterator it_end =
+        absl::c_upper_bound(data.timestamps, vis_end);
+    const size_t end_idx =
+        std::min(static_cast<size_t>(it_end - data.timestamps.begin()) + 1,
+                 data.timestamps.size() - 1);
 
-  const std::vector<Microseconds>::const_iterator it_start =
-      absl::c_lower_bound(data.timestamps, vis_start);
-  const size_t start_idx =
-      (it_start == data.timestamps.begin())
-          ? 0
-          : static_cast<size_t>(it_start - data.timestamps.begin() - 1);
+    constexpr Pixel kCounterMinBarWidthPx = 1.0f;
+    Pixel pending_x1 = 0.0f;
+    Pixel pending_x2 = 0.0f;
+    Pixel pending_min_y = y_base;
+    bool has_pending = false;
 
-  const std::vector<Microseconds>::const_iterator it_end =
-      absl::c_upper_bound(data.timestamps, vis_end);
-  const size_t end_idx =
-      std::min(static_cast<size_t>(it_end - data.timestamps.begin()) + 1,
-               data.timestamps.size() - 1);
+    for (size_t i = start_idx; i < end_idx; ++i) {
+      Pixel x1 = TimeToScreenX(data.timestamps[i], pos.x, px_per_time_unit_val);
+      Pixel x2 =
+          TimeToScreenX(data.timestamps[i + 1], pos.x, px_per_time_unit_val);
+      if (x2 < clip_left) continue;
+      if (x1 > clip_right) break;
+      const Pixel y = ComputeCounterValueY(data.values[i], data.min_value,
+                                           pos.y, height, y_ratio);
 
-  constexpr Pixel kCounterMinBarWidthPx = 1.0f;
-  Pixel pending_x1 = 0.0f;
-  Pixel pending_x2 = 0.0f;
-  Pixel pending_min_y = y_base;
-  bool has_pending = false;
-
-  for (size_t i = start_idx; i < end_idx; ++i) {
-    Pixel x1 = TimeToScreenX(data.timestamps[i], pos.x, px_per_time_unit_val);
-    Pixel x2 =
-        TimeToScreenX(data.timestamps[i + 1], pos.x, px_per_time_unit_val);
-    if (x2 < clip_left) continue;
-    if (x1 > clip_right) break;
-    const Pixel y = ComputeCounterValueY(data.values[i], data.min_value, pos.y,
-                                         height, y_ratio);
-
-    if (x2 - x1 < kCounterMinBarWidthPx) {
-      if (has_pending && x1 < pending_x1 + kCounterMinBarWidthPx) {
-        pending_x2 = std::max(pending_x2, x2);
-        pending_min_y = std::min(pending_min_y, y);
-      } else {
-        if (has_pending) {
-          painter.DrawBar(pending_x1, pending_x2, pending_min_y);
+      if (x2 - x1 < kCounterMinBarWidthPx) {
+        if (has_pending && x1 < pending_x1 + kCounterMinBarWidthPx) {
+          pending_x2 = std::max(pending_x2, x2);
+          pending_min_y = std::min(pending_min_y, y);
+        } else {
+          if (has_pending) {
+            painter.DrawBar(pending_x1, pending_x2, pending_min_y);
+          }
+          pending_x1 = x1;
+          pending_x2 = x1 + kCounterMinBarWidthPx;
+          pending_min_y = y;
+          has_pending = true;
         }
-        pending_x1 = x1;
-        pending_x2 = x1 + kCounterMinBarWidthPx;
-        pending_min_y = y;
-        has_pending = true;
+        continue;
       }
-      continue;
-    }
 
+      if (has_pending) {
+        painter.DrawBar(pending_x1, pending_x2, pending_min_y);
+        has_pending = false;
+      }
+
+      painter.DrawBar(x1, x2, y);
+    }
     if (has_pending) {
       painter.DrawBar(pending_x1, pending_x2, pending_min_y);
-      has_pending = false;
     }
 
-    painter.DrawBar(x1, x2, y);
-  }
-  if (has_pending) {
-    painter.DrawBar(pending_x1, pending_x2, pending_min_y);
-  }
-
-  // For the last point, draw a 1px wide bar to show its value.
-  if (!data.timestamps.empty()) {
-    Pixel x =
-        TimeToScreenX(data.timestamps.back(), pos.x, px_per_time_unit_val);
-    const Pixel y = ComputeCounterValueY(data.values.back(), data.min_value,
-                                         pos.y, height, y_ratio);
-    painter.DrawBar(x, x + 1.0f, y);
+    // For the last point, draw a 1px wide bar to show its value.
+    if (!data.timestamps.empty()) {
+      Pixel x =
+          TimeToScreenX(data.timestamps.back(), pos.x, px_per_time_unit_val);
+      const Pixel y = ComputeCounterValueY(data.values.back(), data.min_value,
+                                           pos.y, height, y_ratio);
+      painter.DrawBar(x, x + 1.0f, y);
+    }
   }
 
   // Draw selected points from rectangle selection.
@@ -7601,7 +7976,7 @@ void Timeline::DrawCounterTrack(int group_index, const CounterData& data,
                          /*thickness=*/kSelectedBorderThickness);
   }
 
-  if (ImGui::IsWindowHovered()) {
+  if (ImGui::IsWindowHovered() && !pointer_over_overlay_pill_) {
     DrawCounterTooltip(group_index, data, px_per_time_unit_val, pos, height,
                        y_ratio, draw_list);
   }
@@ -8127,7 +8502,7 @@ void Timeline::DrawUtilizationAreaChart(int group_index, int start_level,
   }
 
   // Draw tooltips when hovering over the chart.
-  if (ImGui::IsWindowHovered()) {
+  if (ImGui::IsWindowHovered() && !pointer_over_overlay_pill_) {
     const ImVec2 mouse_pos = ImGui::GetMousePos();
     if (mouse_pos.x >= pos.x && mouse_pos.x < pos.x + timeline_width &&
         mouse_pos.y >= pos.y && mouse_pos.y < pos.y + group_height) {
@@ -8426,6 +8801,7 @@ void Timeline::DrawSelectedTimeRange(const TimeRange& range,
     if (time_range_x_start >= timeline_x_start) {
       bool is_hovering_start = false;
       if (range_index.has_value() && !is_dragging_ &&
+          !pointer_over_overlay_pill_ &&
           std::abs(ImGui::GetMousePos().x - time_range_x_start) <=
               kSelectionEdgeThreshold &&
           ImGui::IsMouseHoveringRect(
@@ -8464,6 +8840,7 @@ void Timeline::DrawSelectedTimeRange(const TimeRange& range,
     if (time_range_x_end <= timeline_x_start + timeline_width) {
       bool is_hovering_end = false;
       if (range_index.has_value() && !is_dragging_ &&
+          !pointer_over_overlay_pill_ &&
           std::abs(ImGui::GetMousePos().x - time_range_x_end) <=
               kSelectionEdgeThreshold &&
           ImGui::IsMouseHoveringRect(
@@ -8497,36 +8874,91 @@ void Timeline::DrawSelectedTimeRange(const TimeRange& range,
       }
     }
 
-    const std::string text = FormatDuration(range.duration(), time_axis_unit_);
-    const ImVec2 text_size = ImGui::CalcTextSize(text.c_str());
-    const ImU32 kTextColor =
-        palette_.GetColor(ColorPalette::Key::kForeground).value_or(kBlackColor);
-
-    // Move the text to the top, below the ruler.
-    const Pixel text_y = rect_y_min + kSelectedTimeRangeTextTopPadding;
-    const Pixel text_x = clipped_x_start +
-                         (clipped_x_end - clipped_x_start - text_size.x) / 2.0f;
-    const ImVec2 text_pos(text_x, text_y);
-
+    const std::string duration_text =
+        FormatDuration(range.duration(), time_axis_unit_);
+    absl::string_view display_label;
+    if (show_delete_button) {
+      const TimeRange label_lookup_range =
+          (time_range_resizing_state_.has_value() &&
+           range_index.has_value() &&
+           time_range_resizing_state_->range_index == *range_index)
+              ? time_range_resizing_state_->original_range
+              : range;
+      display_label = GetSelectedTimeRangeDisplayLabel(label_lookup_range);
+    }
     const ImRect visible_range_rect(ImVec2(clipped_x_start, rect_y_min),
                                     ImVec2(clipped_x_end, rect_y_max));
     const ImRect full_range_rect(ImVec2(time_range_x_start, rect_y_min),
                                  ImVec2(time_range_x_end, rect_y_max));
+    const Pixel pill_chrome_w = OverlayPillChromeWidth(show_delete_button);
+    const Pixel max_text_width =
+        std::max(0.0f, visible_range_rect.GetWidth() - pill_chrome_w);
+    const std::string text =
+        FitOverlayPillText(display_label, duration_text, max_text_width);
+    const ImVec2 text_size = ImGui::CalcTextSize(text.c_str());
+    const ImU32 kTextColor =
+        palette_.GetColor(ColorPalette::Key::kForeground).value_or(kBlackColor);
+    const ImU32 pill_bg_base =
+        palette_.GetColor(ColorPalette::Key::kBackground).value_or(kWhiteColor);
+    const ImU32 pill_bg = (pill_bg_base & 0x00FFFFFF) | (0xEB << 24);
+    const ImU32 pill_border = palette_.GetColor(ColorPalette::Key::kRulerLine)
+                                  .value_or(kOutlineVariantColor);
+
+    const ImVec2 pill_size =
+        ComputeOverlayPillSize(text_size, show_delete_button);
+    const Pixel pill_w = pill_size.x;
+    const Pixel pill_h = pill_size.y;
+    const Pixel base_pill_y =
+        rect_y_min + kSelectedTimeRangeTextTopPadding - kOverlayPillPaddingY;
+    const Pixel pill_left =
+        clipped_x_start + (visible_range_rect.GetWidth() - pill_w) * 0.5f;
+    const bool pill_fits = visible_range_rect.GetWidth() >= pill_w;
+    const Pixel resolved_pill_y =
+        pill_fits
+            ? ResolveOverlayPillY(base_pill_y, pill_left, pill_w, pill_h)
+            : (show_delete_button
+                   ? ResolveOverlayPillY(
+                         base_pill_y,
+                         visible_range_rect.GetCenter().x -
+                             kCloseButtonSize * 0.5f,
+                         kCloseButtonSize, pill_h)
+                   : base_pill_y);
 
     if (show_delete_button) {
-      const DeleteButtonLayout layout = GetDeleteButtonLayout(
-          text_size, text_pos, visible_range_rect, full_range_rect);
-
-      if (layout.text_fits) {
-        draw_list->AddText(text_pos, kTextColor, text.c_str());
+      const ImRect interactive_area = GetInteractiveOverlayArea();
+      if (pill_fits) {
+        const OverlayPillLayout pill_layout = ComputeOverlayPillLayout(
+            pill_left, resolved_pill_y, text_size, /*has_close_button=*/true);
+        OverlayPillHitTarget target = BuildOverlayPillTarget(
+            pill_layout, interactive_area, text, pill_bg, kTextColor,
+            pill_border, kCloseButtonColor, kCloseButtonHoverColor);
+        target.kind = OverlayPillHitTarget::Kind::kTimeRange;
+        target.range = range;
+        overlay_pill_hit_targets_.push_back(std::move(target));
+      } else {
+        const ImVec2 fallback_text_pos(
+            pill_left + kOverlayPillPaddingX,
+            resolved_pill_y + kOverlayPillPaddingY);
+        const DeleteButtonLayout layout = GetDeleteButtonLayout(
+            text_size, fallback_text_pos, visible_range_rect, full_range_rect);
+        OverlayPillHitTarget target;
+        target.kind = OverlayPillHitTarget::Kind::kTimeRange;
+        target.range = range;
+        target.button_pos = layout.button_pos;
+        target.close_bg_color = kCloseButtonColor;
+        target.close_hover_color = kCloseButtonHoverColor;
+        target.close_rect =
+            ClampedCloseButtonRect(layout.button_pos, interactive_area);
+        target.pill_rect = target.close_rect;
+        target.has_label_rect = false;
+        target.has_pill_box = false;
+        overlay_pill_hit_targets_.push_back(std::move(target));
       }
-
-      DrawDeleteButton(draw_list, layout.button_pos, layout.hover_rect, range);
-    } else {
-      bool text_fits = visible_range_rect.GetWidth() > text_size.x;
-      if (text_fits) {
-        draw_list->AddText(text_pos, kTextColor, text.c_str());
-      }
+    } else if (pill_fits) {
+      const OverlayPillLayout pill_layout = ComputeOverlayPillLayout(
+          pill_left, resolved_pill_y, text_size, /*has_close_button=*/false);
+      DrawOverlayPillBox(draw_list, pill_layout, text, pill_bg, kTextColor,
+                         pill_border);
     }
   }
 }
@@ -8538,8 +8970,11 @@ DeleteButtonLayout Timeline::GetDeleteButtonLayout(
   ImRect hover_rect;
   bool text_fits = false;
 
-  // Check if text fits in the visible range.
-  if (visible_range_rect.GetWidth() > text_size.x) {
+  // Check if the full pill (text + close button + horizontal padding) fits in
+  // the visible range.
+  const Pixel pill_width =
+      ComputeOverlayPillSize(text_size, /*has_close_button=*/true).x;
+  if (visible_range_rect.GetWidth() >= pill_width) {
     text_fits = true;
     // Position the button to the right of the text.
     button_pos = ImVec2(text_pos.x + text_size.x + kCloseButtonPadding,
@@ -8576,39 +9011,13 @@ DeleteButtonLayout Timeline::GetDeleteButtonLayout(
   return {button_pos, hover_rect, text_fits};
 }
 
-void Timeline::DrawDeleteButton(ImDrawList* draw_list, const ImVec2& button_pos,
-                                const ImRect& hover_rect,
-                                const TimeRange& range) {
-  if (DrawCloseButton(draw_list, button_pos, hover_rect)) {
-    RemoveSelectedTimeRange(range);
-    if (current_selected_time_range_ &&
-        *current_selected_time_range_ == range) {
-      current_selected_time_range_.reset();
-    }
-  }
-}
-
-bool Timeline::DrawCloseButton(ImDrawList* draw_list, const ImVec2& button_pos,
-                               const ImRect& hover_rect) {
+void Timeline::DrawCloseButtonVisual(ImDrawList* draw_list,
+                                     const ImVec2& button_pos, ImU32 bg_color,
+                                     ImU32 hover_color, bool hovered) const {
   const Pixel button_size = kCloseButtonSize;
-  const ImVec2 button_min = button_pos;
-  const ImVec2 button_max(button_pos.x + button_size,
-                          button_pos.y + button_size);
-
-  bool clicked = false;
-  ImU32 button_color = kCloseButtonColor;
-
-  if (ImGui::IsMouseHoveringRect(button_min, button_max)) {
-    button_color = kCloseButtonHoverColor;
-    ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
-    if (ImGui::IsMouseClicked(0)) {
-      clicked = true;
-      close_button_pressed_ = true;
-    }
-  }
-
-  const ImVec2 center(button_min.x + button_size / 2.0f,
-                      button_min.y + button_size / 2.0f);
+  const ImU32 button_color = hovered ? hover_color : bg_color;
+  const ImVec2 center(button_pos.x + button_size / 2.0f,
+                      button_pos.y + button_size / 2.0f);
   draw_list->AddCircleFilled(center, button_size / 2.0f, button_color);
 
   const Pixel x_radius = button_size * 0.25f;
@@ -8618,7 +9027,223 @@ bool Timeline::DrawCloseButton(ImDrawList* draw_list, const ImVec2& button_pos,
   draw_list->AddLine(ImVec2(center.x - x_radius, center.y + x_radius),
                      ImVec2(center.x + x_radius, center.y - x_radius),
                      kWhiteColor);
-  return clicked;
+}
+
+ImRect Timeline::GetInteractiveOverlayArea() const {
+  ImRect area = GetTimelineArea();
+  const Pixel splitter_overlap = std::max(0.0f, kSplitterWidth - kSplitterOffset);
+  area.Min.x = std::min(area.Max.x, area.Min.x + splitter_overlap);
+  return area;
+}
+
+Timeline::OverlayPillHitTarget Timeline::BuildOverlayPillTarget(
+    const OverlayPillLayout& layout, const ImRect& interactive_area,
+    std::string text, ImU32 fill_color, ImU32 text_color,
+    std::optional<ImU32> border_color, ImU32 close_bg_color,
+    ImU32 close_hover_color) const {
+  OverlayPillHitTarget target;
+  target.visual_layout = layout;
+  target.pill_text = std::move(text);
+  target.fill_color = fill_color;
+  target.text_color = text_color;
+  target.border_color = border_color;
+  target.has_pill_box = true;
+  target.button_pos = layout.close_button_pos;
+  target.close_bg_color = close_bg_color;
+  target.close_hover_color = close_hover_color;
+  target.pill_rect = ClampRectToArea(layout.pill_rect, interactive_area);
+  target.label_rect = ClampRectToArea(
+      ImRect(layout.pill_rect.Min,
+             ImVec2(layout.close_button_pos.x, layout.pill_rect.Max.y)),
+      interactive_area);
+  target.close_rect =
+      ClampedCloseButtonRect(layout.close_button_pos, interactive_area);
+  target.anchor_pos = layout.pill_rect.Min;
+  target.has_label_rect = true;
+  return target;
+}
+
+void Timeline::EmitEditAnnotationLabel(
+    const OverlayPillHitTarget& target) const {
+  if (!event_callback_) return;
+  EventData payload;
+  if (target.kind == OverlayPillHitTarget::Kind::kTimeRange) {
+    payload.try_emplace(std::string(kEditAnnotationKind),
+                        std::string(kEditAnnotationKindTimeRange));
+    payload.try_emplace(std::string(kSelectedTimeRangeStart),
+                        target.range.start());
+    payload.try_emplace(std::string(kSelectedTimeRangeEnd), target.range.end());
+    payload.try_emplace(std::string(kEditAnnotationLabelText),
+                        std::string(GetSelectedTimeRangeLabel(target.range)));
+  } else {
+    payload.try_emplace(std::string(kEditAnnotationKind),
+                        std::string(kEditAnnotationKindBookmark));
+    payload.try_emplace(std::string(kBookmarkTime), target.bookmark_time);
+    payload.try_emplace(std::string(kEditAnnotationLabelText),
+                        std::string(GetBookmarkLabel(target.bookmark_time)));
+  }
+  payload.try_emplace(std::string(kEditAnnotationScreenX),
+                      static_cast<double>(target.anchor_pos.x));
+  payload.try_emplace(std::string(kEditAnnotationScreenY),
+                      static_cast<double>(target.anchor_pos.y));
+  event_callback_(kEditAnnotationLabel, payload);
+}
+
+bool Timeline::IsPointerOverOverlayPill() const {
+  return HitTestOverlayPills(/*clip=*/false).any_hovered;
+}
+
+Timeline::OverlayPillHoverState Timeline::HitTestOverlayPills(bool clip) const {
+  OverlayPillHoverState state;
+  if (is_dragging_ || is_resizing_label_column_ || is_dragging_track()) {
+    return state;
+  }
+  // Walk front-to-back (reverse draw order) so only the topmost rendered pill
+  // handles hover and clicks; opaque pills occlude anything behind them.
+  for (int i = static_cast<int>(overlay_pill_hit_targets_.size()) - 1; i >= 0;
+       --i) {
+    const OverlayPillHitTarget& target = overlay_pill_hit_targets_[i];
+    if (IsNonEmptyRect(target.close_rect) &&
+        ImGui::IsMouseHoveringRect(target.close_rect.Min,
+                                   target.close_rect.Max, clip)) {
+      state.close_idx = i;
+      state.any_hovered = true;
+      break;
+    }
+    if (annotation_label_editing_enabled_ && target.has_label_rect &&
+        IsNonEmptyRect(target.label_rect) &&
+        ImGui::IsMouseHoveringRect(target.label_rect.Min,
+                                   target.label_rect.Max, clip)) {
+      state.label_idx = i;
+      state.pill_idx = i;
+      state.any_hovered = true;
+      break;
+    }
+    if (IsNonEmptyRect(target.pill_rect) &&
+        ImGui::IsMouseHoveringRect(target.pill_rect.Min,
+                                   target.pill_rect.Max, clip)) {
+      if (annotation_label_editing_enabled_) {
+        state.pill_idx = i;
+        state.any_hovered = true;
+        break;
+      }
+      if (target.has_pill_box) {
+        // Keep opaque front pills occluding hidden back close buttons while
+        // allowing underlying track clicks to pass through.
+        break;
+      }
+    }
+  }
+  return state;
+}
+
+void Timeline::DrawOverlayPills(int hovered_close_idx) const {
+  // Draw each pill's box, text, and close button together in forward order
+  // clipped to `timeline_area` so front pills cleanly occlude back close
+  // buttons.
+  const ImRect timeline_area = GetTimelineArea();
+  ImDrawList* const draw_list = ImGui::GetWindowDrawList();
+  draw_list->PushClipRect(timeline_area.Min, timeline_area.Max,
+                          /*intersect_with_current_clip_rect=*/true);
+  for (int i = 0; i < static_cast<int>(overlay_pill_hit_targets_.size()); ++i) {
+    const OverlayPillHitTarget& target = overlay_pill_hit_targets_[i];
+    if (target.has_pill_box) {
+      DrawOverlayPillBox(draw_list, target.visual_layout, target.pill_text,
+                         target.fill_color, target.text_color,
+                         target.border_color);
+    }
+    DrawCloseButtonVisual(draw_list, target.button_pos, target.close_bg_color,
+                          target.close_hover_color, i == hovered_close_idx);
+  }
+  draw_list->PopClipRect();
+}
+
+void Timeline::DispatchOverlayPillAction(
+    const std::optional<OverlayPillHitTarget>& delete_target,
+    const std::optional<OverlayPillHitTarget>& edit_target) {
+  if (delete_target.has_value()) {
+    if (delete_target->kind == OverlayPillHitTarget::Kind::kTimeRange) {
+      RemoveSelectedTimeRange(delete_target->range);
+      if (current_selected_time_range_ &&
+          *current_selected_time_range_ == delete_target->range) {
+        current_selected_time_range_.reset();
+      }
+    } else {
+      RemoveBookmark(delete_target->bookmark_time);
+    }
+  } else if (edit_target.has_value()) {
+    EmitEditAnnotationLabel(*edit_target);
+  }
+}
+
+void Timeline::ProcessOverlayPillInteractions() {
+  if (overlay_pill_hit_targets_.empty()) {
+    if (!ImGui::IsMouseDown(0)) {
+      pressed_overlay_pill_.reset();
+    }
+    return;
+  }
+
+  const OverlayPillHoverState hover = HitTestOverlayPills();
+  if (hover.any_hovered) {
+    overlay_pill_hovered_this_frame_ = true;
+  }
+  DrawOverlayPills(hover.close_idx);
+
+  const ImGuiIO& io = ImGui::GetIO();
+  const bool unmodified =
+      !io.KeyShift && !io.KeyCtrl && !io.KeySuper && !io.KeyAlt;
+
+  std::optional<OverlayPillHitTarget> delete_target;
+  std::optional<OverlayPillHitTarget> edit_target;
+
+  if (hover.close_idx != -1) {
+    ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+    if (ImGui::IsMouseClicked(0)) {
+      close_button_pressed_ = true;
+      delete_target = overlay_pill_hit_targets_[hover.close_idx];
+    }
+  } else if (hover.label_idx != -1 && unmodified) {
+    ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+    if (ImGui::IsMouseClicked(0)) {
+      const OverlayPillHitTarget& target =
+          overlay_pill_hit_targets_[hover.label_idx];
+      overlay_pill_pressed_ = true;
+      pressed_overlay_pill_ = PressedOverlayPill{
+          .kind = target.kind,
+          .range = target.range,
+          .bookmark_time = target.bookmark_time,
+      };
+    }
+  } else if (hover.pill_idx != -1) {
+    // Consume clicks in pill chrome/padding or modifier-clicks on the pill so
+    // they do not leak into underlying track clicks or drags.
+    if (ImGui::IsMouseClicked(0)) {
+      overlay_pill_pressed_ = true;
+    }
+  }
+
+  if (ImGui::IsMouseReleased(0) && pressed_overlay_pill_.has_value()) {
+    const PressedOverlayPill pressed = *pressed_overlay_pill_;
+    pressed_overlay_pill_.reset();
+    if (unmodified && !HasMovedBeyondClickDistance() && hover.label_idx != -1) {
+      const OverlayPillHitTarget& hovered =
+          overlay_pill_hit_targets_[hover.label_idx];
+      const bool same_target =
+          hovered.kind == pressed.kind &&
+          (pressed.kind == OverlayPillHitTarget::Kind::kTimeRange
+               ? AreOverlayRangesClose(hovered.range, pressed.range)
+               : AreOverlayTimesClose(hovered.bookmark_time,
+                                      pressed.bookmark_time));
+      if (same_target) {
+        edit_target = hovered;
+      }
+    }
+  } else if (!ImGui::IsMouseDown(0) && !ImGui::IsMouseReleased(0)) {
+    pressed_overlay_pill_.reset();
+  }
+
+  DispatchOverlayPillAction(delete_target, edit_target);
 }
 
 bool Timeline::DrawTrackManagementButtons(int group_index, const Group& group,
@@ -8719,7 +9344,7 @@ bool Timeline::DrawHideButton(int group_index, Pixel height,
       hidden_track_names_.erase(it);
       toggled = true;
     } else {
-      if (all_processes_count_ > 1) {
+      if (all_processes_count_ + pinned_processes_count_ > 1) {
         // An empty section has no header row to toggle, so "Hidden" starts
         // collapsed when it gets its first process.
         if (hidden_processes_count_ == 0) header_hidden_expanded_ = false;
@@ -8954,19 +9579,21 @@ bool Timeline::HandleKeyboard() {
 
   // Undo / redo edits to selected time ranges ('Ctrl/Cmd+Z',
   // 'Ctrl/Cmd+Shift+Z', or non-macOS 'Ctrl+Y').
-  const bool has_primary_mod = io.KeyCtrl != io.KeySuper;
-  if (has_primary_mod && !io.KeyShift && !io.KeyAlt &&
-      ImGui::IsKeyPressed(ImGuiKey_Z, /*repeat=*/false)) {
-    if (UndoSelectedTimeRangeEdit()) {
-      is_interacting = true;
-    }
-  } else if (!io.KeyAlt &&
-             ((has_primary_mod && io.KeyShift &&
-               ImGui::IsKeyPressed(ImGuiKey_Z, /*repeat=*/false)) ||
-              (io.KeyCtrl && !io.KeySuper && !io.KeyShift &&
-               ImGui::IsKeyPressed(ImGuiKey_Y, /*repeat=*/false)))) {
-    if (RedoSelectedTimeRangeEdit()) {
-      is_interacting = true;
+  if (canvas_undo_redo_enabled_) {
+    const bool has_primary_mod = io.KeyCtrl != io.KeySuper;
+    if (has_primary_mod && !io.KeyShift && !io.KeyAlt &&
+        ImGui::IsKeyPressed(ImGuiKey_Z, /*repeat=*/false)) {
+      if (UndoSelectedTimeRangeEdit()) {
+        is_interacting = true;
+      }
+    } else if (!io.KeyAlt &&
+               ((has_primary_mod && io.KeyShift &&
+                 ImGui::IsKeyPressed(ImGuiKey_Z, /*repeat=*/false)) ||
+                (io.KeyCtrl && !io.KeySuper && !io.KeyShift &&
+                 ImGui::IsKeyPressed(ImGuiKey_Y, /*repeat=*/false)))) {
+      if (RedoSelectedTimeRangeEdit()) {
+        is_interacting = true;
+      }
     }
   }
 
@@ -9059,25 +9686,39 @@ bool Timeline::HandleWheel() {
 }
 
 // Checks if there is a pending request to vertically scroll to a specific
-// event, and sets next window scroll to make it visible if it's out of view.
+// event or group, and sets next window scroll to make it visible if it's out of
+// view.
 void Timeline::ProcessPendingScroll() {
-  // Check if there is a pending request to scroll to an event.
-  if (event_index_to_scroll_to_ < 0 ||
-      static_cast<size_t>(event_index_to_scroll_to_) >=
+  Pixel y_top = 0.0f;
+  Pixel y_bottom = 0.0f;
+  if (event_index_to_scroll_to_ >= 0 &&
+      static_cast<size_t>(event_index_to_scroll_to_) <
           timeline_data_.total_events()) {
+    const int level =
+        timeline_data_.GetEntryLevelSafe(event_index_to_scroll_to_);
+    if (level < 0 ||
+        static_cast<size_t>(level) >= visible_level_offsets_.size()) {
+      return;
+    }
+    const Pixel y_center = visible_level_offsets_[level];
+    y_top = y_center - kEventHeight * 0.5f;
+    y_bottom = y_center + kEventHeight * 0.5f;
+  } else if (group_index_to_scroll_to_ >= 0 &&
+             static_cast<size_t>(group_index_to_scroll_to_) <
+                 timeline_data_.groups.size()) {
+    const size_t group_idx = static_cast<size_t>(group_index_to_scroll_to_);
+    if (group_idx >= group_offsets_.size() ||
+        group_idx >= group_heights_.size()) {
+      return;
+    }
+    y_top = group_offsets_[group_idx];
+    y_bottom = y_top + group_heights_[group_idx];
+  } else {
     event_index_to_scroll_to_ = -1;
+    group_index_to_scroll_to_ = -1;
     return;
   }
 
-  const int level = timeline_data_.GetEntryLevelSafe(event_index_to_scroll_to_);
-  if (level < 0 ||
-      static_cast<size_t>(level) >= visible_level_offsets_.size()) {
-    return;
-  }
-
-  Pixel y_center = visible_level_offsets_[level];
-  Pixel y_top = y_center - kEventHeight * 0.5f;
-  Pixel y_bottom = y_center + kEventHeight * 0.5f;
   Pixel window_height = ImGui::GetWindowHeight();
   Pixel current_scroll_y = ImGui::GetScrollY();
 
@@ -9113,6 +9754,7 @@ void Timeline::ProcessPendingScroll() {
 
   // Reset request flag to prevent repeated scrolling.
   event_index_to_scroll_to_ = -1;
+  group_index_to_scroll_to_ = -1;
 }
 
 void Timeline::HandleEventDeselection() {
@@ -9121,19 +9763,19 @@ void Timeline::HandleEventDeselection() {
   const bool has_rectangle_selection =
       (!selected_event_indices_.empty() || !selected_counter_points_.empty());
 
-  // If an event was selected, and the user clicks on an empty area
-  // (i.e., not on any event), deselect the event.
-  if ((has_single_selection || has_rectangle_selection) &&
+  // If an event was selected (or a deferred counter reveal is pending), and the
+  // user clicks on an empty area (i.e., not on any event), clear it.
+  if ((has_single_selection || has_rectangle_selection ||
+       pending_counter_reveal_.has_value()) &&
       ImGui::IsMouseReleased(0) &&
       ImGui::IsWindowHovered(ImGuiHoveredFlags_ChildWindows) &&
       !event_clicked_this_frame_) {
     const bool is_click = IsReleaseAClick();
     if (is_click) {
+      pending_counter_reveal_.reset();
       if (has_single_selection) {
         SetSelectedEventIndex(-1);
-        selected_group_index_ = -1;
-        selected_counter_index_ = -1;
-        selected_counter_bundle_ = -1;
+        ClearCounterSelection();
 
         EventData event_data;
         event_data.try_emplace(kEventSelectedIndex, -1);
@@ -9372,9 +10014,9 @@ bool Timeline::HasMovedBeyondClickDistance() const {
 }
 
 bool Timeline::IsReleaseAClick() const {
-  // Releasing a press that a close button took is not a click on what is
-  // under the button.
-  if (close_button_pressed_) return false;
+  // Releasing a press that a close button or overlay pill took is not a click
+  // on what is under the overlay.
+  if (close_button_pressed_ || overlay_pill_pressed_) return false;
   // Neither is the end of a drag, even when the pointer is back near where the
   // drag started.
   if (HasMovedBeyondClickDistance()) return false;
@@ -9384,6 +10026,7 @@ bool Timeline::IsReleaseAClick() const {
 
 void Timeline::HandleMouseRelease() {
   if (ImGui::IsMouseReleased(0)) {
+    std::optional<std::pair<TimeRange, TimeRange>> resized_range;
     if (HasMovedBeyondClickDistance() &&
         time_range_resizing_state_.has_value() &&
         time_range_resizing_state_->range_index <
@@ -9392,8 +10035,21 @@ void Timeline::HandleMouseRelease() {
       if (selected_time_ranges_[idx] !=
           time_range_resizing_state_->original_range) {
         std::vector<TimeRange> previous = selected_time_ranges_;
-        previous[idx] = time_range_resizing_state_->original_range;
-        RecordTimeRangeUndoState(std::move(previous));
+        std::vector<StoredLabeledTimeRange> previous_labels =
+            selected_time_range_labels_;
+        const TimeRange original_range =
+            time_range_resizing_state_->original_range;
+        for (StoredLabeledTimeRange& entry : selected_time_range_labels_) {
+          if (AreOverlayRangesClose(entry.range, original_range)) {
+            entry.range = selected_time_ranges_[idx];
+            break;
+          }
+        }
+        previous[idx] = original_range;
+        RecordTimeRangeUndoState(std::move(previous),
+                                 std::move(previous_labels));
+        resized_range =
+            std::make_pair(original_range, selected_time_ranges_[idx]);
       }
     }
     is_dragging_ = false;
@@ -9403,6 +10059,9 @@ void Timeline::HandleMouseRelease() {
     // starts even if no follow-up Draw() runs before the next navigation.
     if (observed_view_during_drag_) {
       UpdateViewHistory();
+    }
+    if (resized_range.has_value()) {
+      EmitSelectedTimeRangesChanged(resized_range);
     }
 
     HandleSelectionOrTimeRangeAddition();
@@ -9494,41 +10153,526 @@ bool Timeline::HandleSelectionOrTimeRangeAddition() {
 }
 
 void Timeline::RecordTimeRangeUndoState() {
-  RecordTimeRangeUndoState(selected_time_ranges_);
+  if (!canvas_undo_redo_enabled_) return;
+  RecordTimeRangeUndoState(selected_time_ranges_, selected_time_range_labels_);
 }
 
 void Timeline::RecordTimeRangeUndoState(
-    std::vector<TimeRange> previous_ranges) {
+    std::vector<TimeRange> previous_ranges,
+    std::vector<StoredLabeledTimeRange> previous_labels) {
+  if (!canvas_undo_redo_enabled_) return;
   if (time_range_undo_stack_.size() == kMaxTimeRangeUndoSteps) {
     time_range_undo_stack_.pop_front();
   }
-  time_range_undo_stack_.push_back(std::move(previous_ranges));
+  time_range_undo_stack_.push_back(
+      {std::move(previous_ranges), std::move(previous_labels)});
   time_range_redo_stack_.clear();
 }
 
-bool Timeline::StepTimeRangeHistory(
-    std::deque<std::vector<TimeRange>>& from_stack,
-    std::deque<std::vector<TimeRange>>& to_stack) {
+bool Timeline::StepTimeRangeHistory(std::deque<TimeRangeUndoState>& from_stack,
+                                    std::deque<TimeRangeUndoState>& to_stack) {
   if (from_stack.empty()) return false;
   // `RecordTimeRangeUndoState()` caps `undo` at `kMaxTimeRangeUndoSteps` and
   // clears `redo`, so `undo.size() + redo.size() <= kMaxTimeRangeUndoSteps`
   // holds across every undo/redo swap.
-  to_stack.push_back(std::move(selected_time_ranges_));
-  selected_time_ranges_ = std::move(from_stack.back());
+  std::vector<StoredLabeledTimeRange> previous_labels =
+      selected_time_range_labels_;
+  to_stack.push_back({std::move(selected_time_ranges_), previous_labels});
+  TimeRangeUndoState restored = std::move(from_stack.back());
   from_stack.pop_back();
+  selected_time_ranges_ = std::move(restored.ranges);
   if (current_selected_time_range_.has_value() ||
       (is_selecting_ && mouse_mode_ != MouseMode::kSelect)) {
     CancelActiveMouseInteraction();
   }
+  std::optional<std::pair<TimeRange, TimeRange>> resized_range;
+  const std::vector<TimeRange>& previous = to_stack.back().ranges;
+  if (previous.size() == selected_time_ranges_.size()) {
+    size_t diff_count = 0;
+    size_t diff_idx = 0;
+    for (size_t i = 0; i < previous.size(); ++i) {
+      if (previous[i] != selected_time_ranges_[i]) {
+        ++diff_count;
+        diff_idx = i;
+      }
+    }
+    if (diff_count == 1) {
+      resized_range =
+          std::make_pair(previous[diff_idx], selected_time_ranges_[diff_idx]);
+    }
+  }
+  // Reconcile labels per range so newer label edits on unrelated ranges are
+  // preserved while resized ranges migrate and restored ranges recover labels.
+  const bool resize_source_survives =
+      resized_range.has_value() &&
+      !AreOverlayRangesClose(resized_range->first, resized_range->second) &&
+      absl::c_any_of(selected_time_ranges_, [&](const TimeRange& r) {
+        return AreOverlayRangesClose(r, resized_range->first);
+      });
+  std::vector<StoredLabeledTimeRange> merged_labels;
+  merged_labels.reserve(previous_labels.size() + restored.labels.size());
+  for (StoredLabeledTimeRange& entry : previous_labels) {
+    if (resized_range.has_value() &&
+        AreOverlayRangesClose(entry.range, resized_range->first)) {
+      if (!resize_source_survives) {
+        entry.range = resized_range->second;
+        merged_labels.push_back(std::move(entry));
+      }
+    } else if (absl::c_any_of(selected_time_ranges_, [&](const TimeRange& r) {
+                 return AreOverlayRangesClose(r, entry.range);
+               })) {
+      merged_labels.push_back(std::move(entry));
+    }
+  }
+  for (StoredLabeledTimeRange& entry : restored.labels) {
+    const bool in_ranges = absl::c_any_of(
+        selected_time_ranges_, [&](const TimeRange& r) {
+          return AreOverlayRangesClose(r, entry.range);
+        });
+    const bool is_colliding_endpoint =
+        resize_source_survives && resized_range.has_value() &&
+        (AreOverlayRangesClose(resized_range->first, entry.range) ||
+         AreOverlayRangesClose(resized_range->second, entry.range));
+    const bool existed_before =
+        !is_colliding_endpoint &&
+        (absl::c_any_of(previous,
+                        [&](const TimeRange& r) {
+                          return AreOverlayRangesClose(r, entry.range);
+                        }) ||
+         (resized_range.has_value() &&
+          AreOverlayRangesClose(resized_range->second, entry.range)));
+    const bool already_labeled = absl::c_any_of(
+        merged_labels, [&](const StoredLabeledTimeRange& e) {
+          return AreOverlayRangesClose(e.range, entry.range);
+        });
+    if (in_ranges && !existed_before && !already_labeled) {
+      merged_labels.push_back(std::move(entry));
+    }
+  }
+  selected_time_range_labels_ = std::move(merged_labels);
+  EmitSelectedTimeRangesChanged(resized_range);
+  if (redraw_callback_) redraw_callback_();
+  return true;
+}
+
+void Timeline::FocusTimeRange(const TimeRange& range) {
+  if (!std::isfinite(range.start()) || !std::isfinite(range.end())) return;
+  if (data_time_range_.duration() <= 0.0) return;
+  const Microseconds start = std::min(range.start(), range.end());
+  const Microseconds end = std::max(range.start(), range.end());
+  const Microseconds duration = end - start;
+  TimeRange target;
+  if (duration > 0.0) {
+    const Microseconds pad = duration * 0.15;
+    target = TimeRange(start - pad, end + pad);
+  } else {
+    const Microseconds current_dur = visible_range_.target().duration();
+    const Microseconds half = current_dur > 0.0 ? current_dur * 0.5 : 500.0;
+    const Microseconds center =
+        std::clamp(start, data_time_range_.start(), data_time_range_.end());
+    target = TimeRange(center - half, center + half);
+  }
+  ConstrainTimeRange(target);
+  SetVisibleRange(target, /*animate=*/true);
+  EmitViewportChanged(target);
+}
+
+namespace {
+
+bool MatchesOverlayRange(const TimeRange& a, const TimeRange& b,
+                         Microseconds tolerance) {
+  return std::abs(a.start() - b.start()) <= tolerance &&
+         std::abs(a.end() - b.end()) <= tolerance;
+}
+
+bool HasCommittedRangeMatching(
+    absl::Span<const TimeRange> ranges, const TimeRange& target,
+    Microseconds tolerance,
+    std::optional<std::pair<size_t, TimeRange>> active_resize) {
+  for (size_t i = 0; i < ranges.size(); ++i) {
+    const TimeRange candidate =
+        (active_resize.has_value() && active_resize->first == i)
+            ? active_resize->second
+            : ranges[i];
+    if (MatchesOverlayRange(candidate, target, tolerance)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+}  // namespace
+
+std::string Timeline::NormalizeOverlayLabelPrefix(absl::string_view label) {
+  // Collapse whitespace/newlines, trim ends, and stop scanning once one
+  // non-whitespace code point appears past `kMaxOverlayCanvasLabelChars`.
+  std::string cleaned;
+  cleaned.reserve(
+      std::min<size_t>(label.size(), kMaxOverlayCanvasLabelChars * 4 + 3));
+  bool prev_space = true;
+  bool truncated = false;
+  size_t code_points = 0;
+  size_t i = 0;
+  while (i < label.size()) {
+    const char ch = label[i];
+    if (ch == '\r' || ch == '\n' || ch == '\t' || ch == ' ') {
+      if (!prev_space && code_points < kMaxOverlayCanvasLabelChars) {
+        cleaned.push_back(' ');
+        ++code_points;
+        prev_space = true;
+      }
+      ++i;
+      continue;
+    }
+    if (code_points >= kMaxOverlayCanvasLabelChars) {
+      truncated = true;
+      break;
+    }
+    const size_t start = i;
+    ++i;
+    while (i < label.size() &&
+           (static_cast<unsigned char>(label[i]) & 0xC0) == 0x80) {
+      ++i;
+    }
+    cleaned.append(label.data() + start, i - start);
+    ++code_points;
+    prev_space = false;
+  }
+  while (!cleaned.empty() && cleaned.back() == ' ') {
+    cleaned.pop_back();
+  }
+  if (truncated && !cleaned.empty()) {
+    cleaned.append(kEllipsis.data(), kEllipsis.size());
+  }
+  return cleaned;
+}
+
+std::string Timeline::FormatOverlayPillText(absl::string_view label,
+                                            absl::string_view time_text) {
+  const std::string prefix = NormalizeOverlayLabelPrefix(label);
+  if (prefix.empty()) {
+    return std::string(time_text);
+  }
+  return absl::StrCat(prefix, kOverlayPillSeparator, time_text);
+}
+
+std::string Timeline::FitOverlayPillText(absl::string_view display_label,
+                                         absl::string_view time_text,
+                                         Pixel max_text_width) const {
+  if (display_label.empty() || max_text_width <= 0.0f ||
+      GetTextSize(time_text).x > max_text_width) {
+    return std::string(time_text);
+  }
+  std::string candidate;
+  candidate.reserve(display_label.size() + kEllipsis.size() +
+                    kOverlayPillSeparator.size() + time_text.size());
+  candidate.assign(display_label.data(), display_label.size());
+  candidate.append(kOverlayPillSeparator.data(), kOverlayPillSeparator.size());
+  candidate.append(time_text.data(), time_text.size());
+  if (GetTextSize(candidate).x <= max_text_width) {
+    return candidate;
+  }
+  // If even "... · <time>" cannot fit, no truncated prefix can fit either.
+  candidate.assign(kEllipsis.data(), kEllipsis.size());
+  candidate.append(kOverlayPillSeparator.data(), kOverlayPillSeparator.size());
+  candidate.append(time_text.data(), time_text.size());
+  if (GetTextSize(candidate).x > max_text_width) {
+    return std::string(time_text);
+  }
+  // Shrink the label prefix by UTF-8 code points until it fits alongside
+  // `time_text`, falling back to `time_text` alone before hiding the pill.
+  absl::string_view base = display_label;
+  if (absl::EndsWith(base, kEllipsis)) {
+    base.remove_suffix(kEllipsis.size());
+  }
+  size_t len = base.size();
+  while (len > 0) {
+    --len;
+    while (len > 0 &&
+           (static_cast<unsigned char>(base[len]) & 0xC0) == 0x80) {
+      --len;
+    }
+    absl::string_view prefix = base.substr(0, len);
+    while (!prefix.empty() && prefix.back() == ' ') {
+      prefix.remove_suffix(1);
+    }
+    if (prefix.empty()) break;
+    candidate.assign(prefix.data(), prefix.size());
+    candidate.append(kEllipsis.data(), kEllipsis.size());
+    candidate.append(kOverlayPillSeparator.data(),
+                     kOverlayPillSeparator.size());
+    candidate.append(time_text.data(), time_text.size());
+    if (GetTextSize(candidate).x <= max_text_width) {
+      return candidate;
+    }
+  }
+  return std::string(time_text);
+}
+
+Pixel Timeline::ResolveOverlayPillY(Pixel base_y, Pixel pill_left, Pixel pill_w,
+                                    Pixel pill_h) {
+  constexpr int kMaxPillRows = 4;
+  constexpr Pixel kRowGap = 2.0f;
+  Pixel y = base_y;
+  for (int row = 0; row < kMaxPillRows - 1; ++row) {
+    const bool collides = absl::c_any_of(
+        occupied_overlay_pill_rects_, [&](const ImRect& existing) {
+          return pill_left < existing.Max.x &&
+                 pill_left + pill_w > existing.Min.x &&
+                 y < existing.Max.y && y + pill_h > existing.Min.y;
+        });
+    if (!collides) break;
+    y += pill_h + kRowGap;
+  }
+  occupied_overlay_pill_rects_.emplace_back(
+      ImVec2(pill_left, y), ImVec2(pill_left + pill_w, y + pill_h));
+  return y;
+}
+
+Timeline::OverlayPillLayout Timeline::ComputeOverlayPillLayout(
+    Pixel pill_left, Pixel pill_y, const ImVec2& text_size,
+    bool has_close_button) const {
+  const ImVec2 pill_size = ComputeOverlayPillSize(text_size, has_close_button);
+  const Pixel pill_w = pill_size.x;
+  const Pixel pill_h = pill_size.y;
+  const ImRect pill_rect(ImVec2(pill_left, pill_y),
+                         ImVec2(pill_left + pill_w, pill_y + pill_h));
+  const ImVec2 text_pos(pill_left + kOverlayPillPaddingX,
+                        pill_y + (pill_h - text_size.y) * 0.5f);
+  const ImVec2 close_button_pos(
+      text_pos.x + text_size.x + kCloseButtonPadding,
+      pill_y + (pill_h - kCloseButtonSize) * 0.5f);
+  return {pill_rect, text_pos, close_button_pos};
+}
+
+void Timeline::DrawOverlayPillBox(ImDrawList* draw_list,
+                                  const OverlayPillLayout& layout,
+                                  absl::string_view text, ImU32 fill_color,
+                                  ImU32 text_color,
+                                  std::optional<ImU32> border_color) const {
+  draw_list->AddRectFilled(layout.pill_rect.Min, layout.pill_rect.Max,
+                           fill_color, kOverlayPillRounding);
+  if (border_color.has_value()) {
+    draw_list->AddRect(layout.pill_rect.Min, layout.pill_rect.Max,
+                       *border_color, kOverlayPillRounding);
+  }
+  draw_list->AddText(layout.text_pos, text_color, text.data(),
+                     text.data() + text.size());
+}
+
+bool Timeline::AreOverlayRangesClose(const TimeRange& a, const TimeRange& b) {
+  const Microseconds a_start = std::min(a.start(), a.end());
+  const Microseconds a_end = std::max(a.start(), a.end());
+  const Microseconds b_start = std::min(b.start(), b.end());
+  const Microseconds b_end = std::max(b.start(), b.end());
+  return std::abs(a_start - b_start) <= kOverlayMatchTolerance &&
+         std::abs(a_end - b_end) <= kOverlayMatchTolerance;
+}
+
+bool Timeline::AreOverlayTimesClose(Microseconds a, Microseconds b) {
+  return std::abs(a - b) <= kOverlayMatchTolerance;
+}
+
+const Timeline::StoredLabeledTimeRange* Timeline::FindLabeledTimeRange(
+    const TimeRange& range) const {
+  for (const StoredLabeledTimeRange& entry : selected_time_range_labels_) {
+    if (AreOverlayRangesClose(entry.range, range)) {
+      return &entry;
+    }
+  }
+  return nullptr;
+}
+
+const Timeline::StoredLabeledBookmark* Timeline::FindLabeledBookmark(
+    Microseconds time) const {
+  for (const StoredLabeledBookmark& entry : bookmark_labels_) {
+    if (AreOverlayTimesClose(entry.time, time)) {
+      return &entry;
+    }
+  }
+  return nullptr;
+}
+
+void Timeline::SetSelectedTimeRangeLabels(
+    std::vector<LabeledTimeRange> labels) {
+  selected_time_range_labels_.clear();
+  selected_time_range_labels_.reserve(labels.size());
+  for (LabeledTimeRange& entry : labels) {
+    if (entry.label.empty() || !std::isfinite(entry.range.start()) ||
+        !std::isfinite(entry.range.end())) {
+      continue;
+    }
+    const TimeRange normalized(
+        std::min(entry.range.start(), entry.range.end()),
+        std::max(entry.range.start(), entry.range.end()));
+    if (normalized.duration() <= 0.0) continue;
+    std::string display_label = NormalizeOverlayLabelPrefix(entry.label);
+    if (display_label.empty()) continue;
+    selected_time_range_labels_.push_back(
+        {normalized, std::move(entry.label), std::move(display_label)});
+  }
+  if (redraw_callback_) redraw_callback_();
+}
+
+absl::string_view Timeline::GetSelectedTimeRangeLabel(
+    const TimeRange& range) const {
+  const StoredLabeledTimeRange* entry = FindLabeledTimeRange(range);
+  return entry ? absl::string_view(entry->label) : absl::string_view();
+}
+
+absl::string_view Timeline::GetSelectedTimeRangeDisplayLabel(
+    const TimeRange& range) const {
+  const StoredLabeledTimeRange* entry = FindLabeledTimeRange(range);
+  return entry ? absl::string_view(entry->display_label) : absl::string_view();
+}
+
+void Timeline::SetBookmarkLabels(std::vector<LabeledBookmark> labels) {
+  bookmark_labels_.clear();
+  bookmark_labels_.reserve(labels.size());
+  for (LabeledBookmark& entry : labels) {
+    if (entry.label.empty() || !std::isfinite(entry.time)) continue;
+    std::string display_label = NormalizeOverlayLabelPrefix(entry.label);
+    if (display_label.empty()) continue;
+    bookmark_labels_.push_back(
+        {entry.time, std::move(entry.label), std::move(display_label)});
+  }
+  if (redraw_callback_) redraw_callback_();
+}
+
+absl::string_view Timeline::GetBookmarkLabel(Microseconds time) const {
+  const StoredLabeledBookmark* entry = FindLabeledBookmark(time);
+  return entry ? absl::string_view(entry->label) : absl::string_view();
+}
+
+absl::string_view Timeline::GetBookmarkDisplayLabel(Microseconds time) const {
+  const StoredLabeledBookmark* entry = FindLabeledBookmark(time);
+  return entry ? absl::string_view(entry->display_label) : absl::string_view();
+}
+
+void Timeline::PruneSelectedTimeRangeLabelsFor(const TimeRange& removed_range) {
+  const bool still_present =
+      absl::c_any_of(selected_time_ranges_, [&](const TimeRange& r) {
+        return AreOverlayRangesClose(r, removed_range);
+      });
+  if (still_present) return;
+  selected_time_range_labels_.erase(
+      std::remove_if(selected_time_range_labels_.begin(),
+                     selected_time_range_labels_.end(),
+                     [&](const StoredLabeledTimeRange& e) {
+                       return AreOverlayRangesClose(e.range, removed_range);
+                     }),
+      selected_time_range_labels_.end());
+}
+
+void Timeline::PruneBookmarkLabelsFor(Microseconds removed_time) {
+  const bool still_present = absl::c_any_of(bookmarks_, [&](Microseconds b) {
+    return AreOverlayTimesClose(b, removed_time);
+  });
+  if (still_present) return;
+  bookmark_labels_.erase(
+      std::remove_if(bookmark_labels_.begin(), bookmark_labels_.end(),
+                     [&](const StoredLabeledBookmark& e) {
+                       return AreOverlayTimesClose(e.time, removed_time);
+                     }),
+      bookmark_labels_.end());
+}
+
+void Timeline::SetSelectedTimeRangesSilent(std::vector<TimeRange> ranges) {
+  if (time_range_resizing_state_.has_value() ||
+      current_selected_time_range_.has_value() ||
+      (is_selecting_ && mouse_mode_ != MouseMode::kSelect)) {
+    CancelActiveMouseInteraction();
+  }
+  selected_time_ranges_.clear();
+  selected_time_ranges_.reserve(ranges.size());
+  for (const TimeRange& r : ranges) {
+    if (!std::isfinite(r.start()) || !std::isfinite(r.end())) continue;
+    const TimeRange normalized(std::min(r.start(), r.end()),
+                               std::max(r.start(), r.end()));
+    if (normalized.duration() > 0.0) {
+      selected_time_ranges_.push_back(normalized);
+    }
+  }
+  selected_time_range_labels_.erase(
+      std::remove_if(
+          selected_time_range_labels_.begin(),
+          selected_time_range_labels_.end(),
+          [&](const StoredLabeledTimeRange& entry) {
+            return !absl::c_any_of(selected_time_ranges_,
+                                   [&](const TimeRange& r) {
+                                     return AreOverlayRangesClose(r,
+                                                                  entry.range);
+                                   });
+          }),
+      selected_time_range_labels_.end());
+  time_range_undo_stack_.clear();
+  time_range_redo_stack_.clear();
+  if (redraw_callback_) redraw_callback_();
+}
+bool Timeline::RestoreSelectedTimeRange(const TimeRange& range) {
+  if (!std::isfinite(range.start()) || !std::isfinite(range.end())) {
+    return false;
+  }
+  const TimeRange normalized(std::min(range.start(), range.end()),
+                             std::max(range.start(), range.end()));
+  if (normalized.duration() <= 0.0) return false;
+  const auto active_resize =
+      time_range_resizing_state_.has_value()
+          ? std::make_optional(
+                std::make_pair(time_range_resizing_state_->range_index,
+                               time_range_resizing_state_->original_range))
+          : std::nullopt;
+  if (HasCommittedRangeMatching(selected_time_ranges_, normalized,
+                                kOverlayMatchTolerance, active_resize)) {
+    return false;
+  }
+  CancelTimeRangeResize();
+  selected_time_ranges_.push_back(normalized);
+  time_range_undo_stack_.clear();
+  time_range_redo_stack_.clear();
+  if (redraw_callback_) redraw_callback_();
+  return true;
+}
+
+bool Timeline::RemoveSelectedTimeRangeByBounds(const TimeRange& range) {
+  if (!std::isfinite(range.start()) || !std::isfinite(range.end())) {
+    return false;
+  }
+  const TimeRange normalized(std::min(range.start(), range.end()),
+                             std::max(range.start(), range.end()));
+  const auto active_resize =
+      time_range_resizing_state_.has_value()
+          ? std::make_optional(
+                std::make_pair(time_range_resizing_state_->range_index,
+                               time_range_resizing_state_->original_range))
+          : std::nullopt;
+  if (!HasCommittedRangeMatching(selected_time_ranges_, normalized,
+                                 kOverlayMatchTolerance, active_resize)) {
+    return false;
+  }
+  CancelTimeRangeResize();
+  const auto new_end = std::remove_if(
+      selected_time_ranges_.begin(), selected_time_ranges_.end(),
+      [&](const TimeRange& r) {
+        return MatchesOverlayRange(r, normalized, kOverlayMatchTolerance);
+      });
+  if (new_end == selected_time_ranges_.end()) return false;
+  selected_time_ranges_.erase(new_end, selected_time_ranges_.end());
+  time_range_undo_stack_.clear();
+  time_range_redo_stack_.clear();
+  PruneSelectedTimeRangeLabelsFor(range);
+  if (redraw_callback_) redraw_callback_();
+  return true;
+}
+
+bool Timeline::CancelActiveTimeRangeResize() {
+  if (!CancelTimeRangeResize()) return false;
   if (redraw_callback_) redraw_callback_();
   return true;
 }
 
 bool Timeline::UndoSelectedTimeRangeEdit() {
-  if (CancelTimeRangeResize()) {
-    if (redraw_callback_) redraw_callback_();
-    return true;
-  }
+  if (CancelActiveTimeRangeResize()) return true;
   return StepTimeRangeHistory(time_range_undo_stack_, time_range_redo_stack_);
 }
 
@@ -9544,6 +10688,7 @@ void Timeline::AppendSelectedTimeRange(const TimeRange& range) {
   CancelTimeRangeResize();
   RecordTimeRangeUndoState();
   selected_time_ranges_.push_back(range);
+  EmitSelectedTimeRangesChanged();
 }
 
 bool Timeline::RemoveSelectedTimeRange(const TimeRange& range) {
@@ -9552,6 +10697,8 @@ bool Timeline::RemoveSelectedTimeRange(const TimeRange& range) {
   if (it == selected_time_ranges_.end()) return false;
   RecordTimeRangeUndoState();
   selected_time_ranges_.erase(it);
+  PruneSelectedTimeRangeLabelsFor(range);
+  EmitSelectedTimeRangesChanged();
   return true;
 }
 
@@ -9566,6 +10713,51 @@ void Timeline::ClearSelectedTimeRanges() {
   if (selected_time_ranges_.empty()) return;
   RecordTimeRangeUndoState();
   selected_time_ranges_.clear();
+  selected_time_range_labels_.clear();
+  EmitSelectedTimeRangesChanged();
+}
+
+void Timeline::EmitSelectedTimeRangesChanged(
+    std::optional<std::pair<TimeRange, TimeRange>> resized_range) const {
+  if (!event_callback_) return;
+  std::vector<EventData> ranges;
+  ranges.reserve(selected_time_ranges_.size());
+  for (const TimeRange& r : selected_time_ranges_) {
+    EventData item;
+    item.try_emplace(std::string(kSelectedTimeRangeStart), r.start());
+    item.try_emplace(std::string(kSelectedTimeRangeEnd), r.end());
+    ranges.push_back(std::move(item));
+  }
+  EventData payload;
+  payload.try_emplace(std::string(kSelectedTimeRangesList), std::move(ranges));
+  if (resized_range.has_value()) {
+    EventData resized;
+    resized.try_emplace(std::string(kSelectedTimeRangeResizedFromStart),
+                        resized_range->first.start());
+    resized.try_emplace(std::string(kSelectedTimeRangeResizedFromEnd),
+                        resized_range->first.end());
+    resized.try_emplace(std::string(kSelectedTimeRangeResizedToStart),
+                        resized_range->second.start());
+    resized.try_emplace(std::string(kSelectedTimeRangeResizedToEnd),
+                        resized_range->second.end());
+    payload.try_emplace(std::string(kSelectedTimeRangeResized),
+                        std::move(resized));
+  }
+  event_callback_(kSelectedTimeRangesChanged, payload);
+}
+
+void Timeline::EmitBookmarksChanged() const {
+  if (!event_callback_) return;
+  std::vector<EventData> items;
+  items.reserve(bookmarks_.size());
+  for (const Microseconds b : bookmarks_) {
+    EventData item;
+    item.try_emplace(std::string(kBookmarkTime), b);
+    items.push_back(std::move(item));
+  }
+  EventData payload;
+  payload.try_emplace(std::string(kBookmarksList), std::move(items));
+  event_callback_(kBookmarksChanged, payload);
 }
 
 ImRect Timeline::GetTimelineArea() const {
@@ -9594,6 +10786,7 @@ TimeRange Timeline::ComputeFetchRange(const TimeRange& visible_range) const {
 void Timeline::InitializeLastFetchRequestRange(const TimeRange& visible_range) {
   last_fetch_request_range_ = ComputeFetchRange(visible_range);
   ClearRefetchTrackingState();
+  MaybeResolvePendingCounterReveal();
 }
 
 void Timeline::ForEachActiveTrackForFetch(
@@ -10171,8 +11364,10 @@ void Timeline::SetSearchResults(const ParsedTraceEvents& search_results) {
 
 void Timeline::NavigateToSearchResult(const SearchResult& result) {
   if (result.loaded_index != -1) {
+    pending_counter_reveal_.reset();
     ZoomEvent(result.loaded_index);
   } else {
+    pending_counter_reveal_.reset();
     pending_navigation_event_id_ = result.event_id;
     const Microseconds start = result.start_time;
     const Microseconds event_duration = result.duration;
@@ -10212,10 +11407,9 @@ void Timeline::FindSelectedEvents(const ImRect& selection_rect) {
   selected_event_indices_.clear();
   selected_event_indices_.reserve(total_events);
   selected_counter_points_.clear();
+  pending_counter_reveal_.reset();
   SetSelectedEventIndex(-1);
-  selected_group_index_ = -1;
-  selected_counter_index_ = -1;
-  selected_counter_bundle_ = -1;
+  ClearCounterSelection();
 
   const ImRect timeline_area = GetTimelineArea();
   const Pixel screen_x_offset = timeline_area.Min.x;
@@ -10501,53 +11695,67 @@ void Timeline::DrawBookmarks(Pixel timeline_width,
 
   const ImRect timeline_area = GetTimelineArea();
   const Pixel screen_x_offset = timeline_area.Min.x;
-  ImDrawList* draw_list = ImGui::GetForegroundDrawList();
-  std::optional<Microseconds> bookmark_to_delete;
+  ImDrawList* draw_list = ImGui::GetWindowDrawList();
+  // Clip bookmark lines and pills to `timeline_area` (clear of ##LabelResizer
+  // and scrollbars) without painting over ImGui foreground tooltips.
+  draw_list->PushClipRect(timeline_area.Min, timeline_area.Max,
+                          /*intersect_with_current_clip_rect=*/true);
   const Microseconds tick_interval =
       CalculateTickInfo(px_per_time_unit_val).tick_interval;
+
+  const Pixel line_top_y =
+      std::max(timeline_area.Min.y, ruler_screen_y_ + kRulerHeight);
+  const Pixel base_pill_y =
+      line_top_y + kSelectedTimeRangeTextTopPadding - kOverlayPillPaddingY;
+  const Pixel available_w =
+      std::max(0.0f, timeline_area.GetWidth() - 4.0f);
+  const Pixel pill_chrome_w = OverlayPillChromeWidth(/*has_close_button=*/true);
+  const ImRect interactive_area = GetInteractiveOverlayArea();
 
   for (const Microseconds time : bookmarks_) {
     const Pixel x = TimeToScreenX(time, screen_x_offset, px_per_time_unit_val);
 
     if (x < timeline_area.Min.x || x > timeline_area.Max.x) continue;
 
-    // Draw vertical line
-    draw_list->AddLine(ImVec2(x, timeline_area.Min.y),
-                       ImVec2(x, timeline_area.Max.y), kBookmarkColor,
-                       kBookmarkThickness);
+    // Draw vertical bookmark line starting right below the ruler, with a subtle
+    // 3px tick touching the bottom edge of the ruler.
+    draw_list->AddLine(
+        ImVec2(x, std::max(timeline_area.Min.y, line_top_y - 3.0f)),
+        ImVec2(x, timeline_area.Max.y), kBookmarkColor, kBookmarkThickness);
 
-    // Draw label (timestamp)
-    const std::string label =
+    // Draw rounded rose pill with timestamp (plus optional user note) below the
+    // ruler, matching Selected Time Range font and vertical alignment.
+    const std::string time_text =
         time_axis_unit_ == TimeAxisUnit::kUnitless
             ? absl::StrCat("Bundle ",
                            FormatRulerLabel(std::floor(time), tick_interval))
             : FormatRulerLabel(time, tick_interval);
-    ImGui::PushFont(fonts::label_small);
+    const std::string label = FitOverlayPillText(
+        GetBookmarkDisplayLabel(time), time_text,
+        std::max(0.0f, available_w - pill_chrome_w));
     const ImVec2 label_size = ImGui::CalcTextSize(label.c_str());
-    const ImVec2 label_pos = ImVec2(
-        x + kBookmarkLabelPadding, timeline_area.Min.y + kBookmarkLabelPadding);
-    draw_list->AddText(label_pos, kBookmarkColor, label.c_str());
-
-    // Unified Delete Button logic (matches TimeRange selection behavior)
-    const ImVec2 button_pos =
-        ImVec2(label_pos.x + label_size.x + kBookmarkLabelPadding, label_pos.y);
-    const ImRect button_rect(button_pos,
-                             ImVec2(button_pos.x + kCloseButtonSize,
-                                    button_pos.y + kCloseButtonSize));
-
-    // Hover area includes label and button
-    const ImRect hover_rect(label_pos, button_rect.Max);
-
-    if (DrawCloseButton(draw_list, button_pos, hover_rect)) {
-      bookmark_to_delete = time;
+    const ImVec2 pill_size =
+        ComputeOverlayPillSize(label_size, /*has_close_button=*/true);
+    const Pixel pill_w = pill_size.x;
+    const Pixel pill_h = pill_size.y;
+    Pixel pill_left = x + kBookmarkLabelPadding;
+    if (pill_left + pill_w > timeline_area.Max.x) {
+      pill_left = std::max(timeline_area.Min.x + 2.0f,
+                           x - kBookmarkLabelPadding - pill_w);
     }
-
-    ImGui::PopFont();
+    const Pixel pill_y =
+        ResolveOverlayPillY(base_pill_y, pill_left, pill_w, pill_h);
+    const OverlayPillLayout pill_layout = ComputeOverlayPillLayout(
+        pill_left, pill_y, label_size, /*has_close_button=*/true);
+    OverlayPillHitTarget target = BuildOverlayPillTarget(
+        pill_layout, interactive_area, label, kBookmarkColor, kWhiteColor,
+        /*border_color=*/std::nullopt, kBookmarkCloseBgColor,
+        kBookmarkCloseHoverColor);
+    target.kind = OverlayPillHitTarget::Kind::kBookmark;
+    target.bookmark_time = time;
+    overlay_pill_hit_targets_.push_back(std::move(target));
   }
-
-  if (bookmark_to_delete) {
-    RemoveBookmark(*bookmark_to_delete);
-  }
+  draw_list->PopClipRect();
 }
 
 void Timeline::AddBookmark(Microseconds time) {
@@ -10562,6 +11770,7 @@ void Timeline::AddBookmark(Microseconds time) {
   if (it == bookmarks_.end()) {
     bookmarks_.push_back(time);
     absl::c_sort(bookmarks_);
+    EmitBookmarksChanged();
     if (redraw_callback_) redraw_callback_();
   }
 }
@@ -10571,8 +11780,65 @@ void Timeline::RemoveBookmark(Microseconds time) {
   auto it = absl::c_find(bookmarks_, time);
   if (it != bookmarks_.end()) {
     bookmarks_.erase(it);
+    PruneBookmarkLabelsFor(time);
+    EmitBookmarksChanged();
     if (redraw_callback_) redraw_callback_();
   }
+}
+
+void Timeline::SetBookmarksSilent(std::vector<Microseconds> bookmarks) {
+  if (!bookmarks_enabled_) return;
+  bookmarks_.clear();
+  bookmarks_.reserve(bookmarks.size());
+  for (const Microseconds t : bookmarks) {
+    if (std::isfinite(t)) {
+      bookmarks_.push_back(t);
+    }
+  }
+  absl::c_sort(bookmarks_);
+  std::vector<Microseconds> deduped;
+  deduped.reserve(bookmarks_.size());
+  for (const Microseconds t : bookmarks_) {
+    if (deduped.empty() ||
+        std::abs(t - deduped.back()) > kOverlayMatchTolerance) {
+      deduped.push_back(t);
+    }
+  }
+  bookmarks_ = std::move(deduped);
+  bookmark_labels_.erase(
+      std::remove_if(bookmark_labels_.begin(), bookmark_labels_.end(),
+                     [&](const StoredLabeledBookmark& entry) {
+                       return !absl::c_any_of(bookmarks_, [&](Microseconds t) {
+                         return AreOverlayTimesClose(t, entry.time);
+                       });
+                     }),
+      bookmark_labels_.end());
+  if (redraw_callback_) redraw_callback_();
+}
+
+bool Timeline::RestoreBookmark(Microseconds time) {
+  if (!bookmarks_enabled_ || !std::isfinite(time)) return false;
+  const bool exists = absl::c_any_of(bookmarks_, [&](Microseconds b) {
+    return std::abs(b - time) <= kOverlayMatchTolerance;
+  });
+  if (exists) return false;
+  bookmarks_.push_back(time);
+  absl::c_sort(bookmarks_);
+  if (redraw_callback_) redraw_callback_();
+  return true;
+}
+
+bool Timeline::RemoveBookmarkByTime(Microseconds time) {
+  if (!bookmarks_enabled_ || !std::isfinite(time)) return false;
+  const auto new_end =
+      std::remove_if(bookmarks_.begin(), bookmarks_.end(), [&](Microseconds b) {
+        return std::abs(b - time) <= kOverlayMatchTolerance;
+      });
+  if (new_end == bookmarks_.end()) return false;
+  bookmarks_.erase(new_end, bookmarks_.end());
+  PruneBookmarkLabelsFor(time);
+  if (redraw_callback_) redraw_callback_();
+  return true;
 }
 
 void Timeline::set_track_reordering_enabled(bool enabled) {
@@ -10593,6 +11859,12 @@ void Timeline::ResetTrackOrder() {
   track_order_.Clear();
   ApplyTrackOrderChange(/*animate=*/false);
   NotifyTrackOrderChanged();
+}
+
+void Timeline::SetTrackManagementEnabled(bool enabled) {
+  if (track_management_enabled_ == enabled) return;
+  track_management_enabled_ = enabled;
+  ApplyTrackOrderChange(/*animate=*/false);
 }
 
 void Timeline::ApplyTrackOrderChange(bool animate) {

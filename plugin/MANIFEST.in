@@ -2,3 +2,11 @@ include README.md
 include requirements.in
 recursive-include xprof/skills *.md
 recursive-include skills *.md
+recursive-include xprof/xloop/testdata *.jsonl
+include xprof/xloop/testdata/*.json
+include xprof/xloop/testdata/kineto/*.json
+include xprof/xloop/scoring/default_policy.textproto
+recursive-include xprof/xloop/scoring/testdata *.json
+recursive-include xprof/xloop/deploy *
+exclude xprof/xloop/deploy/*_test.py
+exclude xprof/xloop/deploy/BUILD

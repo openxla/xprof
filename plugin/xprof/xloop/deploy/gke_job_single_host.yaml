@@ -1,0 +1,101 @@
+# Runs one XLoop item file on one GKE TPU node (single host).
+#
+# One pod requests every TPU chip of its node, and XLoop splits the chips
+# between its own workers. GKE gives the TPU chips of a node to one container
+# only (TPU7x is the exception, see gke_tpu7x_two_container_pod.yaml).
+#
+# Before you apply it:
+#   1. Create the namespace and put the item file in a ConfigMap there:
+#        kubectl create namespace xloop
+#        kubectl -n xloop create configmap xloop-items --from-file=items.json
+#      A ConfigMap holds at most 1 MiB. For larger items, add them to the
+#      image or mount a bucket.
+#   2. Let the Kubernetes service account `xloop-runner` in the namespace
+#      write to your bucket with Workload Identity Federation for GKE.
+#      `--output_uri` copies the results, the output items and the traces to
+#      the bucket, because the pod file system goes away with the pod.
+#   3. Set the image, the node selector and the chip count for your node pool.
+#      Pin the image by digest (from `docker inspect` or Artifact
+#      Registry), so that every run uses the same engine. The chip count must
+#      equal the number of chips on the node, which is the product of the
+#      topology. Examples:
+#        tpu-v6e-slice: 1x1 = 1, 2x2 = 4, 2x4 = 8
+#        tpu-v5-lite-podslice: 2x2 = 4
+#        tpu7x: 2x2x1 = 4
+#
+# The pod runs as a non-root user with a read-only root file system and no
+# capabilities. The engine writes only under /tmp, an emptyDir volume, and
+# HOME points there too. If your node image gives the TPU device nodes to root
+# only, `xloop doctor` finds no chips: then remove `runAsNonRoot`, `runAsUser`
+# and `runAsGroup`.
+#
+#   kubectl apply -f gke_job_single_host.yaml
+#   kubectl -n xloop logs -f job/xloop-single-host
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: xloop-single-host
+  namespace: xloop
+spec:
+  backoffLimit: 0
+  template:
+    spec:
+      restartPolicy: Never
+      serviceAccountName: xloop-runner
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        seccompProfile:
+          type: RuntimeDefault
+      nodeSelector:
+        cloud.google.com/gke-tpu-accelerator: tpu-v6e-slice
+        cloud.google.com/gke-tpu-topology: 2x2
+      containers:
+        - name: xloop
+          # Replace with the digest of the image you built.
+          image: REGION-docker.pkg.dev/PROJECT/REPOSITORY/xloop:VERSION@sha256:0000000000000000000000000000000000000000000000000000000000000000
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          command:
+            - bash
+            - -c
+            - |
+              set -euo pipefail
+              # Logs the host checks. Does not stop the run.
+              xloop doctor
+              xloop run /items/items.json /tmp/xloop_run \
+                --output_uri="gs://BUCKET/xloop/${POD_NAME}"
+          env:
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: HOME
+              value: /tmp
+          resources:
+            requests:
+              google.com/tpu: 4
+            limits:
+              google.com/tpu: 4
+          volumeMounts:
+            - name: items
+              mountPath: /items
+              readOnly: true
+            - name: tmp
+              mountPath: /tmp
+            - name: dshm
+              mountPath: /dev/shm
+      volumes:
+        - name: items
+          configMap:
+            name: xloop-items
+        - name: tmp
+          emptyDir: {}
+        - name: dshm
+          emptyDir:
+            medium: Memory

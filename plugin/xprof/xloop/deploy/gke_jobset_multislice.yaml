@@ -1,0 +1,151 @@
+# Runs one XLoop item file across two GKE TPU slices (multi-slice).
+#
+# `replicas` is the number of slices. Each slice is one node pool, and the
+# exclusive-topology annotation keeps the pods of a slice on one node pool.
+# GKE sets TPU_WORKER_ID, TPU_WORKER_HOSTNAMES and the MEGASCALE_* variables in
+# every pod, so `xloop run --multihost` needs no addresses. The Service gives
+# each pod a stable DNS name and declares the TCP port of the engine's
+# rendezvous service (8483 on the first host).
+#
+# The item must declare its mesh with `dcn_size` on the axis that spans the
+# slices. For two slices of 16 chips, a data axis of size 32 with dcn_size 2
+# puts 16 devices of the axis in each slice. An item with dcn_size > 1 on a
+# single slice fails with a user error.
+#
+# This example is two v6e 4x4 slices: 2 x 4 hosts x 4 chips. Set the node
+# selector, `replicas`, `parallelism`, `completions`, `google.com/tpu`, the
+# image and the bucket for your node pools, as in gke_jobset_multihost.yaml.
+# Every host must run the same engine, so pin the image by digest.
+# Keep the Service name, the JobSet name and `network.subdomain` the same.
+# Create the Secret of the rendezvous service once, before the first run:
+#   kubectl create secret generic xloop-multihost-token -n xloop \
+#     --from-literal=token="$(openssl rand -hex 32)"
+# Every pod reads it as XLOOP_MULTIHOST_TOKEN. Without it, `xloop run
+# --multihost` stops: the service listens on all interfaces of the first
+# host.
+#
+# The pods use host networking, as in the GKE multi-slice guide, so the hosts
+# must reach each other over TCP. Port 8080 is the coordinator port of the
+# multi-slice runtime. The pods run as a non-root user with a read-only root
+# file system and no capabilities, as in gke_job_single_host.yaml. This is
+# enough for JAX items. For PyTorch items, host networking also lets the
+# torch_tpu slice builder on each host reach the other hosts on its ports.
+# Binding those ports does not need privileged mode. This manifest has not run
+# PyTorch items on a cluster yet.
+#
+#   kubectl apply -f gke_jobset_multislice.yaml
+#   kubectl -n xloop delete -f gke_jobset_multislice.yaml   # Both objects.
+apiVersion: v1
+kind: Service
+metadata:
+  name: xloop-multislice
+  namespace: xloop
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: true
+  selector:
+    jobset.sigs.k8s.io/jobset-name: xloop-multislice
+  ports:
+    - name: xloop-control
+      port: 8483
+      targetPort: 8483
+---
+apiVersion: jobset.x-k8s.io/v1alpha2
+kind: JobSet
+metadata:
+  name: xloop-multislice
+  namespace: xloop
+  annotations:
+    alpha.jobset.sigs.k8s.io/exclusive-topology: cloud.google.com/gke-nodepool
+spec:
+  network:
+    enableDNSHostnames: true
+    subdomain: xloop-multislice
+  failurePolicy:
+    maxRestarts: 0
+  replicatedJobs:
+    - name: slice
+      replicas: 2
+      template:
+        spec:
+          parallelism: 4
+          completions: 4
+          backoffLimit: 0
+          template:
+            spec:
+              restartPolicy: Never
+              serviceAccountName: xloop-runner
+              securityContext:
+                runAsNonRoot: true
+                runAsUser: 1000
+                runAsGroup: 1000
+                seccompProfile:
+                  type: RuntimeDefault
+              hostNetwork: true
+              dnsPolicy: ClusterFirstWithHostNet
+              nodeSelector:
+                cloud.google.com/gke-tpu-accelerator: tpu-v6e-slice
+                cloud.google.com/gke-tpu-topology: 4x4
+              containers:
+                - name: xloop
+                  # Replace with the digest of the image you built.
+                  image: REGION-docker.pkg.dev/PROJECT/REPOSITORY/xloop:VERSION@sha256:0000000000000000000000000000000000000000000000000000000000000000
+                  securityContext:
+                    allowPrivilegeEscalation: false
+                    readOnlyRootFilesystem: true
+                    capabilities:
+                      drop:
+                        - ALL
+                  ports:
+                    - name: xloop-control
+                      containerPort: 8483
+                    - containerPort: 8471
+                    - containerPort: 8080
+                    - containerPort: 8431
+                  command:
+                    - bash
+                    - -c
+                    - |
+                      set -euo pipefail
+                      # Logs the host checks. Does not stop the run. No
+                      # profiler check: one host alone must not start the TPU
+                      # runtime of a multi-host slice.
+                      xloop doctor --nosmoke
+                      xloop run /items/items.json /tmp/xloop_run --multihost \
+                        --output_uri="gs://BUCKET/xloop/${JOBSET_NAME}"
+                  env:
+                    - name: JOBSET_NAME
+                      valueFrom:
+                        fieldRef:
+                          fieldPath: metadata.labels['jobset.sigs.k8s.io/jobset-name']
+                    - name: HOME
+                      value: /tmp
+                    # The secret of the rendezvous service. See the
+                    # header for how to create it.
+                    - name: XLOOP_MULTIHOST_TOKEN
+                      valueFrom:
+                        secretKeyRef:
+                          name: xloop-multihost-token
+                          key: token
+                  resources:
+                    requests:
+                      google.com/tpu: 4
+                    limits:
+                      google.com/tpu: 4
+                  volumeMounts:
+                    - name: items
+                      mountPath: /items
+                      readOnly: true
+                    - name: tmp
+                      mountPath: /tmp
+                    - name: dshm
+                      mountPath: /dev/shm
+              volumes:
+                - name: items
+                  configMap:
+                    name: xloop-items
+                - name: tmp
+                  emptyDir: {}
+                - name: dshm
+                  emptyDir:
+                    medium: Memory

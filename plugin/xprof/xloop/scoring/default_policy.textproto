@@ -1,0 +1,33 @@
+# proto-file: third_party/xprof/plugin/xprof/protobuf/xloop_item.proto
+# proto-message: xprof.xloop.ScoringPolicy
+#
+# The neutral XLoop scoring policy. `scoring_lib.score` uses it when the caller
+# gives no policy. It names no eval: an eval that needs other rules keeps its
+# own policy file and names it in the request.
+#
+# - Speedup: the median of the paired per-sample ratios of each scored config,
+#   against the reference, then the geometric mean over the scored configs.
+# - Gates: every sample of every scored config must match the reference
+#   outputs. ULP and SQNR are reported, not gated.
+# - Failure: `passed` is false, and the speedup and reward stay unset.
+# - Reward: none.
+
+schema: "scoring_policy.v1"
+name: "xloop-neutral-default"
+version: "1"
+samples {
+  min_pairs: 10
+  max_pairs: 100
+  warmups_per_block: 2
+}
+gates {
+  allclose: true
+}
+estimator: ESTIMATOR_MEDIAN_PAIRED_RATIO
+basis: BASIS_REFERENCE
+config_combine: CONFIG_COMBINE_GEOMEAN_EQUAL_WEIGHT
+score_from_ci_low: false
+cross_normalization: CROSS_NORMALIZATION_NONE
+reward {
+  formula: "none"
+}

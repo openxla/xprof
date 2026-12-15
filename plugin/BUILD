@@ -38,6 +38,12 @@ sh_binary(
         "@org_xprof//plugin/xprof/convert:all_libs",
         "@org_xprof//plugin/xprof/integration_tests/tpu/tensorflow:tpu_tf2_keras_xla",
         "@org_xprof//plugin/xprof/protobuf:protos_all",
+        "@org_xprof//plugin/xprof/xloop:testdata_files",
+        "@org_xprof//plugin/xprof/xloop:xloop_cli",
+        "@org_xprof//plugin/xprof/xloop:xloop_worker",
+        "@org_xprof//plugin/xprof/xloop/deploy:deploy_files",
+        "@org_xprof//plugin/xprof/xloop/scoring:scoring_lib",
+        "@org_xprof//plugin/xprof/xloop/scoring:testdata_files",
         "@org_xprof//plugin/xprof/xparity:xparity_cli_lib",
         # `sqnr` loads it at run time for PyTorch tensors. It has no PyTorch
         # dependency here.

@@ -188,6 +188,19 @@ TEST_PACKAGES = [
     'jax',
     'pandas',
 ]
+# Dependencies required only by the XLoop Engine, which executes JAX functions,
+# PyTorch modules and Pallas kernels. Declared as the `[xloop]` extra rather
+# than a hard dependency: the rest of XProf reads profiles that some other
+# process produced, and should stay installable without a JAX toolchain.
+# Install with `pip install xprof[xloop]`, plus the `jax[tpu]` for the host.
+#
+# torch_tpu, which runs PyTorch items, needs Python 3.11 or newer, so its
+# marker leaves it out on 3.10, where only JAX items can run. It also needs
+# libtpu 0.0.50 or newer, which the host's `jax[tpu]` must provide.
+XLOOP_PACKAGES = [
+    'jax',
+    'torch_tpu; python_version >= "3.11"',
+]
 PACKAGE_DATA = {
     'xprof': [
         'static/**',
@@ -199,9 +212,24 @@ PACKAGE_DATA = {
         'convert/events_db/python/libpywrap_events_db_c_api.so',
         'convert/events_db/python/libpywrap_events_db_c_api.pyd',
         'skills/**',
+        'xloop/testdata/*.json',
+        'xloop/testdata/*.jsonl',
+        'xloop/testdata/kineto/*.json',
+        'xloop/deploy/*',
+        'xloop/scoring/default_policy.textproto',
+        'xloop/scoring/testdata/*.json',
         'cli/internal/oss/hlo_descriptor_set.pb',
     ],
 }
+# Namespace packages that do not ship. The test data that a wheel needs is
+# package data of `xprof` (see PACKAGE_DATA). The reference fixture
+# directories under xloop/testdata hold Python files that only source-tree
+# tests read, so they do not ship.
+EXCLUDED_NAMESPACE_PACKAGES = [
+    'xprof.static',
+    'xprof.xloop.testdata',
+    'xprof.xloop.testdata.*',
+]
 ENTRY_POINTS = {
     'tensorboard_plugins': [
         'profile = xprof.profile_plugin_loader:ProfilePluginLoader',
@@ -210,6 +238,7 @@ ENTRY_POINTS = {
         'xprof = xprof.cli.xprof_cli:main',
         'xprof-install-skills = xprof.cli.tools.install_skills_tool:main',
         'xparity = xprof.xparity.xparity_cli:main',
+        'xloop = xprof.xloop.xloop_cli:main',
     ],
 }
 
@@ -262,7 +291,7 @@ def get_setup_kwargs() -> dict[str, Any]:
           setuptools.find_packages()
           + setuptools.find_namespace_packages(
               include=['xprof.*'],
-              exclude=['xprof.static'],
+              exclude=EXCLUDED_NAMESPACE_PACKAGES,
           )
       ),
       'package_data': PACKAGE_DATA,
@@ -271,7 +300,7 @@ def get_setup_kwargs() -> dict[str, Any]:
       'cmdclass': cmdclass,
       'python_requires': '>= 3.10',
       'install_requires': REQUIRED_PACKAGES,
-      'extras_require': {'test': TEST_PACKAGES},
+      'extras_require': {'test': TEST_PACKAGES, 'xloop': XLOOP_PACKAGES},
       # PyPI package information.
       'classifiers': classifiers,
       'keywords': 'jax pytorch xla tensorflow tensorboard xprof profile plugin',

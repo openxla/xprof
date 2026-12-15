@@ -132,6 +132,33 @@ if [ -d "${ROOT_RUNFILE_DIR}/skills" ]; then
   fi
 fi
 
+# Copy the XLoop calibration items. The wheel ships them so that `xloop run`
+# can run them from an installed package. calibration_test.py is not shipped.
+mkdir -p xloop/testdata
+cp -L "${PLUGIN_RUNFILE_DIR}"/xprof/xloop/testdata/*.json \
+  "${PLUGIN_RUNFILE_DIR}"/xprof/xloop/testdata/*.jsonl xloop/testdata/
+mkdir -p xloop/testdata/kineto
+cp -L "${PLUGIN_RUNFILE_DIR}"/xprof/xloop/testdata/kineto/*.json \
+  xloop/testdata/kineto/
+
+# Copy the default XLoop scoring policy. scoring_lib reads it as package data.
+mkdir -p xloop/scoring
+cp -L "${PLUGIN_RUNFILE_DIR}"/xprof/xloop/scoring/default_policy.textproto \
+  xloop/scoring/
+# The scoring tests read these fixtures from the installed package.
+mkdir -p xloop/scoring/testdata
+cp -L "${PLUGIN_RUNFILE_DIR}"/xprof/xloop/scoring/testdata/*.json \
+  xloop/scoring/testdata/
+
+# Copy the XLoop deploy recipes (Dockerfile, cluster manifests, launch
+# scripts), without their tests.
+xloop_deploy_dir="${PLUGIN_RUNFILE_DIR}/xprof/xloop/deploy"
+if [[ -d "${xloop_deploy_dir}" ]]; then
+  mkdir -p xloop/deploy
+  find -L "${xloop_deploy_dir}" -maxdepth 1 -type f ! -name '*.py' \
+    ! -name 'BUILD' -exec cp -L {} xloop/deploy/ \;
+fi
+
 mkdir -p static
 cd static
 cp -L "$PLUGIN_RUNFILE_DIR/xprof/static/index.html" .

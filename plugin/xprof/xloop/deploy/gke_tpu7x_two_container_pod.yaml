@@ -1,0 +1,157 @@
+# Runs two independent XLoop processes on one GKE TPU7x node, one per NUMA
+# node, with 2 chips each.
+#
+# GKE normally gives all TPU chips of a node to one container. TPU7x on GKE
+# 1.34.1-gke.1100000 or later also lets several containers of one pod take 2
+# chips each, from one NUMA node. The node pool needs this kubelet
+# configuration (pass it with `--system-config-from-file` when you create or
+# update the node pool):
+#
+#   kubeletConfig:
+#     cpuManagerPolicy: static
+#     topologyManager:
+#       policy: best-effort
+#       scope: container
+#
+# Without the container scope, the Topology Manager does not align each
+# container to one NUMA node.
+#
+# Each TPU7x chip has 2 TensorCores, so each container sees 4 JAX devices.
+# The two containers see different chips, so they do not share leases. A
+# PyTorch item that uses a whole chip needs WORLD_SIZE=2 per chip. The engine
+# starts those processes itself. Pin the image by digest, so that both
+# containers run the same engine.
+#
+# Create the namespace and the service account as in gke_job_single_host.yaml.
+# The ConfigMap holds one item file per container:
+#   kubectl -n xloop create configmap xloop-items \
+#     --from-file=items_a.json --from-file=items_b.json
+# The containers run as a non-root user with a read-only root file system, as
+# described there.
+#
+# Each container asks for whole CPUs and the same requests as limits, so the
+# pod gets the Guaranteed QoS class. Only then does the static CPU manager give
+# each container its own cores, which the Topology Manager places on the NUMA
+# node of its chips. Set the CPU and memory to about half of what the node can
+# allocate (`kubectl describe node`). Each container's /dev/shm is a memory
+# volume with a size limit, and its use counts toward the container's memory.
+#
+#   kubectl apply -f gke_tpu7x_two_container_pod.yaml
+apiVersion: v1
+kind: Pod
+metadata:
+  name: xloop-tpu7x-two-containers
+  namespace: xloop
+spec:
+  restartPolicy: Never
+  serviceAccountName: xloop-runner
+  securityContext:
+    runAsNonRoot: true
+    runAsUser: 1000
+    runAsGroup: 1000
+    seccompProfile:
+      type: RuntimeDefault
+  nodeSelector:
+    cloud.google.com/gke-tpu-accelerator: tpu7x
+    cloud.google.com/gke-tpu-topology: 2x2x1
+  containers:
+    - name: xloop-numa0
+      # Replace with the digest of the image you built.
+      image: REGION-docker.pkg.dev/PROJECT/REPOSITORY/xloop:VERSION@sha256:0000000000000000000000000000000000000000000000000000000000000000
+      securityContext:
+        allowPrivilegeEscalation: false
+        readOnlyRootFilesystem: true
+        capabilities:
+          drop:
+            - ALL
+      command:
+        - bash
+        - -c
+        - |
+          set -euo pipefail
+          # Logs the host checks. Does not stop the run.
+          xloop doctor
+          xloop run /items/items_a.json /tmp/xloop_run \
+            --output_uri="gs://BUCKET/xloop/${POD_NAME}/numa0"
+      env:
+        - name: POD_NAME
+          valueFrom:
+            fieldRef:
+              fieldPath: metadata.name
+        - name: HOME
+          value: /tmp
+      resources:
+        requests:
+          cpu: "32"
+          memory: 128Gi
+          google.com/tpu: 2
+        limits:
+          cpu: "32"
+          memory: 128Gi
+          google.com/tpu: 2
+      volumeMounts:
+        - name: items
+          mountPath: /items
+          readOnly: true
+        - name: tmp-numa0
+          mountPath: /tmp
+        - name: dshm-numa0
+          mountPath: /dev/shm
+    - name: xloop-numa1
+      # Replace with the digest of the image you built.
+      image: REGION-docker.pkg.dev/PROJECT/REPOSITORY/xloop:VERSION@sha256:0000000000000000000000000000000000000000000000000000000000000000
+      securityContext:
+        allowPrivilegeEscalation: false
+        readOnlyRootFilesystem: true
+        capabilities:
+          drop:
+            - ALL
+      command:
+        - bash
+        - -c
+        - |
+          set -euo pipefail
+          # Logs the host checks. Does not stop the run.
+          xloop doctor
+          xloop run /items/items_b.json /tmp/xloop_run \
+            --output_uri="gs://BUCKET/xloop/${POD_NAME}/numa1"
+      env:
+        - name: POD_NAME
+          valueFrom:
+            fieldRef:
+              fieldPath: metadata.name
+        - name: HOME
+          value: /tmp
+      resources:
+        requests:
+          cpu: "32"
+          memory: 128Gi
+          google.com/tpu: 2
+        limits:
+          cpu: "32"
+          memory: 128Gi
+          google.com/tpu: 2
+      volumeMounts:
+        - name: items
+          mountPath: /items
+          readOnly: true
+        - name: tmp-numa1
+          mountPath: /tmp
+        - name: dshm-numa1
+          mountPath: /dev/shm
+  volumes:
+    - name: items
+      configMap:
+        name: xloop-items
+    - name: tmp-numa0
+      emptyDir: {}
+    - name: tmp-numa1
+      emptyDir: {}
+    - name: dshm-numa0
+      emptyDir:
+        medium: Memory
+        sizeLimit: 16Gi
+    - name: dshm-numa1
+      emptyDir:
+        medium: Memory
+        sizeLimit: 16Gi

@@ -17,6 +17,7 @@ import warnings
 from absl.testing import absltest
 from absl.testing import parameterized
 from packaging import metadata as packaging_metadata
+from packaging import requirements
 from packaging import version as packaging_version
 import setuptools
 from setuptools import command as setuptools_command
@@ -205,6 +206,58 @@ class SetupTest(parameterized.TestCase):
   def test_package_data_contains_skills(self):
     self.assertIn('xprof', setup.PACKAGE_DATA)
     self.assertIn('skills/**', setup.PACKAGE_DATA['xprof'])
+
+  def test_package_data_contains_xloop_testdata(self):
+    # calibration_test.py reads this fixture from the installed package.
+    self.assertIn('xloop/testdata/*.jsonl', setup.PACKAGE_DATA['xprof'])
+
+  def test_package_data_contains_xloop_json_testdata(self):
+    # sqnr_report_lib and kineto_xspace_lib tests read these fixtures from the
+    # installed package.
+    self.assertIn('xloop/testdata/*.json', setup.PACKAGE_DATA['xprof'])
+    self.assertIn('xloop/testdata/kineto/*.json', setup.PACKAGE_DATA['xprof'])
+
+  def test_pip_build_scripts_stage_the_xloop_scoring_testdata(self):
+    # setup.py lists these files, but the wheel holds only what the build
+    # script copies into its staging directory.
+    plugin_dir = os.path.dirname(os.path.abspath(setup.__file__))
+    scripts = [
+        os.path.join(plugin_dir, name)
+        for name in ('build_pip_package.sh', 'build_pip_package.sh.opensource')
+    ]
+    scripts = [path for path in scripts if os.path.isfile(path)]
+    if not scripts:
+      self.skipTest('the pip build scripts are not in the runfiles')
+    for path in scripts:
+      with self.subTest(script=os.path.basename(path)):
+        with open(path) as f:
+          self.assertRegex(f.read(), r'xloop/scoring/testdata/\*\.json')
+
+  def test_xloop_testdata_is_not_a_package(self):
+    # The reference fixtures are Python files that only source-tree tests
+    # read. As packages, they would ship as modules in the wheel.
+    self.assertIn('xprof.xloop.testdata', setup.EXCLUDED_NAMESPACE_PACKAGES)
+    self.assertIn('xprof.xloop.testdata.*', setup.EXCLUDED_NAMESPACE_PACKAGES)
+
+  def test_package_data_contains_xloop_deploy_files(self):
+    # Container and cluster recipes for `xloop`, shipped with the wheel.
+    self.assertIn('xloop/deploy/*', setup.PACKAGE_DATA['xprof'])
+
+  def test_xloop_extra_installs_jax_and_torch_tpu(self):
+    self.assertEqual(
+        setup.XLOOP_PACKAGES,
+        ['jax', 'torch_tpu; python_version >= "3.11"'],
+    )
+
+  def test_xloop_extra_markers_are_valid(self):
+    for requirement in setup.XLOOP_PACKAGES:
+      parsed = requirements.Requirement(requirement)
+      if parsed.name == 'torch_tpu':
+        self.assertIsNotNone(parsed.marker)
+        self.assertFalse(parsed.marker.evaluate({'python_version': '3.10'}))
+        self.assertTrue(parsed.marker.evaluate({'python_version': '3.11'}))
+      else:
+        self.assertIsNone(parsed.marker)
 
   def test_package_data_contains_hlo_descriptor_set(self):
     self.assertIn(
@@ -639,7 +692,7 @@ class SetupTest(parameterized.TestCase):
         if classifier.startswith('License ::')
     ])
     self.assertEqual(parsed.name, 'xprof')
-    self.assertEqual(parsed.provides_extra, ['test'])
+    self.assertEqual(parsed.provides_extra, ['test', 'xloop'])
     self.assertNotEmpty(parsed.requires_dist)
     self.assertNotEmpty(parsed.description)
     self.assertNotEqual(parsed.description.strip(), 'XProf Profiler Plugin')

@@ -1,0 +1,590 @@
+{
+  "artifact_uris": [
+    "/tmp/run/out/items.json"
+  ],
+  "blame": "BLAME_NONE",
+  "engine_build": "xloop-engine 2.24.3",
+  "item": {
+    "custom_code": "import jax.numpy as jnp\n\n\ndef get_model_identifier():\n  def f(x):\n    return jnp.dot(x, x)\n\n  return f\n",
+    "execution_report": {
+      "custom_outputs_match_reference": true,
+      "execution_status": "EXECUTE_SUCCESS",
+      "gmean_speedup_over_reference": 1.0058845,
+      "median_speedup_over_reference": 1.0058845,
+      "speedup_lower_bound": 0.9032498,
+      "speedup_noise_band": 0.1,
+      "speedup_upper_bound": 1.13514,
+      "verdict": "VERDICT_NO_CHANGE"
+    },
+    "execution_results": {
+      "n256": {
+        "custom_role_result": {
+          "input_sha256": "d3106b7f7d8e77dcc7c94b01e56b07c37c253ffdae52c4e64f25a00463dbd1b0",
+          "timing_notes": [
+            "block 0: no device plane holds 'XLA Modules' events",
+            "block 0 cannot be aligned with its 5 samples; no block is used, so that samples stay paired by position",
+            "timing_suspect: wall-clock times hold host dispatch and host noise, not device time; use them as a smoke test only",
+            "adaptive samples: 10 round(s), 100 pairs, interval half-width 0.1153, target 0.1000"
+          ],
+          "timing_source": "TIMING_SOURCE_WALL_CLOCK"
+        },
+        "environment": {
+          "accelerator_type": "",
+          "device_count": 1,
+          "device_kind": "cpu",
+          "host_name": "host",
+          "jax_version": "0.12.2",
+          "jaxlib_version": "",
+          "libtpu_version": "",
+          "platform": "cpu",
+          "platform_version": "cpu",
+          "python_version": "3.14.8",
+          "topology": "",
+          "xprof_version": ""
+        },
+        "execution_status": "EXECUTE_SUCCESS",
+        "reference_role_result": {
+          "input_sha256": "d3106b7f7d8e77dcc7c94b01e56b07c37c253ffdae52c4e64f25a00463dbd1b0",
+          "timing_notes": [
+            "block 0: no device plane holds 'XLA Modules' events",
+            "block 0 cannot be aligned with its 5 samples; no block is used, so that samples stay paired by position",
+            "timing_suspect: wall-clock times hold host dispatch and host noise, not device time; use them as a smoke test only",
+            "adaptive samples: 10 round(s), 100 pairs, interval half-width 0.1153, target 0.1000"
+          ],
+          "timing_source": "TIMING_SOURCE_WALL_CLOCK"
+        },
+        "sample_execution_results": [
+          {
+            "custom_execution_time": 223.70998,
+            "custom_outputs_match_reference": true,
+            "reference_execution_time": 222.35
+          },
+          {
+            "custom_execution_time": 279.14,
+            "custom_outputs_match_reference": true,
+            "reference_execution_time": 283.49
+          },
+          {
+            "custom_execution_time": 369.87103,
+            "custom_outputs_match_reference": true,
+            "reference_execution_time": 210.67
+          },
+          {
+            "custom_execution_time": 269.26102,
+            "custom_outputs_match_reference": true,
+            "reference_execution_time": 714.24
+          },
+          {
+            "custom_execution_time": 216.23,
+            "custom_outputs_match_reference": true,
+            "reference_execution_time": 312.41
+          },
+          {
+            "custom_execution_time": 281.81995,
+            "custom_outputs_match_reference": true,
+            "reference_execution_time": 201.26003
+          },
+          {
+            "custom_execution_time": 511.55,
+            "custom_outputs_match_reference": true,
+            "reference_execution_time": 116.21002
+          },
+          {
+            "custom_execution_time": 213.88004,
+            "custom_outputs_match_reference": true,
+            "reference_execution_time": 217.74002
+          },
+          {
+            "custom_execution_time": 156.60999,
+            "custom_outputs_match_reference": true,
+            "reference_execution_time": 181.16995
+          },
+          {
+            "custom_execution_time": 110.88897,
+            "custom_outputs_match_reference": true,
+            "reference_execution_time": 104.030014
+          },
+          {
+            "custom_execution_time": 124.85997,
+            "custom_outputs_match_reference": true,
+            "reference_execution_time": 132.70998
+          },
+          {
+            "custom_execution_time": 205.81001,
+            "custom_outputs_match_reference": true,
+            "reference_execution_time": 123.360016
+          },
+          {
+            "custom_execution_time": 142.58002,
+            "custom_outputs_match_reference": true,
+            "reference_execution_time": 125.35101
+          },
+          {
+            "custom_execution_time": 158.27,
+            "custom_outputs_match_reference": true,
+            "reference_execution_time": 128.56
+          },
+          {
+            "custom_execution_time": 102.96004,
+            "custom_outputs_match_reference": true,
+            "reference_execution_time": 209.72005
+          },
+          {
+            "custom_execution_time": 200.44,
+            "custom_outputs_match_reference": true,
+            "reference_execution_time": 132.07999
+          },
+          {
+            "custom_execution_time": 175.87003,
+            "custom_outputs_match_reference": true,
+            "reference_execution_time": 167.45
+          },
+          {
+            "custom_execution_time": 127.91006,
+            "custom_outputs_match_reference": true,
+            "reference_execution_time": 164.13
+          },
+          {
+            "custom_execution_time": 129.12001,
+            "custom_outputs_match_reference": true,
+            "reference_execution_time": 193.869
+          },
+          {
+            "custom_execution_time": 126.589966,
+            "custom_outputs_match_reference": true,
+            "reference_execution_time": 314.10995
+          },
+          {
+            "custom_execution_time": 201.94002,
+            "custom_outputs_match_reference": true,
+            "reference_execution_time": 191.3
+          },
+          {
+            "custom_execution_time": 158.69003,
+            "custom_outputs_match_reference": true,
+            "reference_execution_time": 107.4
+          },
+          {
+            "custom_execution_time": 273.19003,
+            "custom_outputs_match_reference": true,
+            "reference_execution_time": 218.99101
+          },
+          {
+            "custom_execution_time": 145.33003,
+            "custom_outputs_match_reference": true,
+            "reference_execution_time": 194.90999
+          },
+          {
+            "custom_execution_time": 135.22997,
+            "custom_outputs_match_reference": true,
+            "reference_execution_time": 119.82001
+          },
+          {
+            "custom_execution_time": 130.39098,
+            "custom_outputs_match_reference": true,
+            "reference_execution_time": 236.97998
+          },
+          {
+            "custom_execution_time": 110.20003,
+            "custom_outputs_match_reference": true,
+            "reference_execution_time": 180.89998
+          },
+          {
+            "custom_execution_time": 117.479996,
+            "custom_outputs_match_reference": true,
+            "reference_execution_time": 217.25003
+          },
+          {
+            "custom_execution_time": 98.59999,
+            "custom_outputs_match_reference": true,
+            "reference_execution_time": 180.97
+          },
+          {
+            "custom_execution_time": 212.62996,
+            "custom_outputs_match_reference": true,
+            "reference_execution_time": 287.16998
+          },
+          {
+            "custom_execution_time": 198.57997,
+            "custom_outputs_match_reference": true,
+            "reference_execution_time": 164.23001
+          },
+          {
+            "custom_execution_time": 224.36003,
+            "custom_outputs_match_reference": true,
+            "reference_execution_time": 167.57002
+          },
+          {
+            "custom_execution_time": 187.33997,
+            "custom_outputs_match_reference": true,
+            "reference_execution_time": 311.77997
+          },
+          {
+            "custom_execution_time": 198.649,
+            "custom_outputs_match_reference": true,
+            "reference_execution_time": 146.40001
+          },
+          {
+            "custom_execution_time": 154.1,
+            "custom_outputs_match_reference": true,
+            "reference_execution_time": 170.30898
+          },
+          {
+            "custom_execution_time": 150.44998,
+            "custom_outputs_match_reference": true,
+            "reference_execution_time": 149.89003
+          },
+          {
+            "custom_execution_time": 232.87,
+            "custom_outputs_match_reference": true,
+            "reference_execution_time": 264.34003
+          },
+          {
+            "custom_execution_time": 217.88,
+            "custom_outputs_match_reference": true,
+            "reference_execution_time": 329.82004
+          },
+          {
+            "custom_execution_time": 253.1,
+            "custom_outputs_match_reference": true,
+            "reference_execution_time": 267.09
+          },
+          {
+            "custom_execution_time": 221.16,
+            "custom_outputs_match_reference": true,
+            "reference_execution_time": 291.43
+          },
+          {
+            "custom_execution_time": 134.20999,
+            "custom_outputs_match_reference": true,
+            "reference_execution_time": 113.75995
+          },
+          {
+            "custom_execution_time": 308.04996,
+            "custom_outputs_match_reference": true,
+            "reference_execution_time": 381.69998
+          },
+          {
+            "custom_execution_time": 285.53,
+            "custom_outputs_match_reference": true,
+            "reference_execution_time": 192.80002
+          },
+          {
+            "custom_execution_time": 266.5,
+            "custom_outputs_match_reference": true,
+            "reference_execution_time": 231.47005
+          },
+          {
+            "custom_execution_time": 160.26001,
+            "custom_outputs_match_reference": true,
+            "reference_execution_time": 124.969986
+          },
+          {
+            "custom_execution_time": 129.07002,
+            "custom_outputs_match_reference": true,
+            "reference_execution_time": 222.95996
+          },
+          {
+            "custom_execution_time": 225.12994,
+            "custom_outputs_match_reference": true,
+            "reference_execution_time": 128.16
+          },
+          {
+            "custom_execution_time": 287.84998,
+            "custom_outputs_match_reference": true,
+            "reference_execution_time": 202.46999
+          },
+          {
+            "custom_execution_time": 179.25003,
+            "custom_outputs_match_reference": true,
+            "reference_execution_time": 189.32
+          },
+          {
+            "custom_execution_time": 181.84999,
+            "custom_outputs_match_reference": true,
+            "reference_execution_time": 138.89
+          },
+          {
+            "custom_execution_time": 240.27098,
+            "custom_outputs_match_reference": true,
+            "reference_execution_time": 296.44998
+          },
+          {
+            "custom_execution_time": 312.91995,
+            "custom_outputs_match_reference": true,
+            "reference_execution_time": 373.25
+          },
+          {
+            "custom_execution_time": 139.59,
+            "custom_outputs_match_reference": true,
+            "reference_execution_time": 307.15002
+          },
+          {
+            "custom_execution_time": 241.35004,
+            "custom_outputs_match_reference": true,
+            "reference_execution_time": 342.65
+          },
+          {
+            "custom_execution_time": 208.73994,
+            "custom_outputs_match_reference": true,
+            "reference_execution_time": 227.09998
+          },
+          {
+            "custom_execution_time": 219.12001,
+            "custom_outputs_match_reference": true,
+            "reference_execution_time": 121.71001
+          },
+          {
+            "custom_execution_time": 220.23997,
+            "custom_outputs_match_reference": true,
+            "reference_execution_time": 117.16998
+          },
+          {
+            "custom_execution_time": 134.44998,
+            "custom_outputs_match_reference": true,
+            "reference_execution_time": 297.72003
+          },
+          {
+            "custom_execution_time": 203.51004,
+            "custom_outputs_match_reference": true,
+            "reference_execution_time": 224.05002
+          },
+          {
+            "custom_execution_time": 285.86,
+            "custom_outputs_match_reference": true,
+            "reference_execution_time": 166.96
+          },
+          {
+            "custom_execution_time": 191.91002,
+            "custom_outputs_match_reference": true,
+            "reference_execution_time": 177.98
+          },
+          {
+            "custom_execution_time": 153.51997,
+            "custom_outputs_match_reference": true,
+            "reference_execution_time": 256.08997
+          },
+          {
+            "custom_execution_time": 131.27998,
+            "custom_outputs_match_reference": true,
+            "reference_execution_time": 276.06003
+          },
+          {
+            "custom_execution_time": 167.34999,
+            "custom_outputs_match_reference": true,
+            "reference_execution_time": 310.29102
+          },
+          {
+            "custom_execution_time": 218.70004,
+            "custom_outputs_match_reference": true,
+            "reference_execution_time": 276.74
+          },
+          {
+            "custom_execution_time": 225.08,
+            "custom_outputs_match_reference": true,
+            "reference_execution_time": 258.13004
+          },
+          {
+            "custom_execution_time": 200.78,
+            "custom_outputs_match_reference": true,
+            "reference_execution_time": 153.27002
+          },
+          {
+            "custom_execution_time": 217.22098,
+            "custom_outputs_match_reference": true,
+            "reference_execution_time": 205.11
+          },
+          {
+            "custom_execution_time": 250.52,
+            "custom_outputs_match_reference": true,
+            "reference_execution_time": 212.79999
+          },
+          {
+            "custom_execution_time": 207.55,
+            "custom_outputs_match_reference": true,
+            "reference_execution_time": 145.95996
+          },
+          {
+            "custom_execution_time": 105.18997,
+            "custom_outputs_match_reference": true,
+            "reference_execution_time": 123.91003
+          },
+          {
+            "custom_execution_time": 205.97002,
+            "custom_outputs_match_reference": true,
+            "reference_execution_time": 232.53995
+          },
+          {
+            "custom_execution_time": 110.99997,
+            "custom_outputs_match_reference": true,
+            "reference_execution_time": 204.23997
+          },
+          {
+            "custom_execution_time": 203.62,
+            "custom_outputs_match_reference": true,
+            "reference_execution_time": 130.35
+          },
+          {
+            "custom_execution_time": 158.45004,
+            "custom_outputs_match_reference": true,
+            "reference_execution_time": 112.22
+          },
+          {
+            "custom_execution_time": 227.00005,
+            "custom_outputs_match_reference": true,
+            "reference_execution_time": 203.02
+          },
+          {
+            "custom_execution_time": 226.60901,
+            "custom_outputs_match_reference": true,
+            "reference_execution_time": 138.82999
+          },
+          {
+            "custom_execution_time": 125.05002,
+            "custom_outputs_match_reference": true,
+            "reference_execution_time": 156.90999
+          },
+          {
+            "custom_execution_time": 217.60999,
+            "custom_outputs_match_reference": true,
+            "reference_execution_time": 114.67998
+          },
+          {
+            "custom_execution_time": 3543.641,
+            "custom_outputs_match_reference": true,
+            "reference_execution_time": 150.53998
+          },
+          {
+            "custom_execution_time": 198.55,
+            "custom_outputs_match_reference": true,
+            "reference_execution_time": 249.06999
+          },
+          {
+            "custom_execution_time": 113.97002,
+            "custom_outputs_match_reference": true,
+            "reference_execution_time": 231.83
+          },
+          {
+            "custom_execution_time": 104.24998,
+            "custom_outputs_match_reference": true,
+            "reference_execution_time": 207.74
+          },
+          {
+            "custom_execution_time": 103.34002,
+            "custom_outputs_match_reference": true,
+            "reference_execution_time": 282.92996
+          },
+          {
+            "custom_execution_time": 201.31999,
+            "custom_outputs_match_reference": true,
+            "reference_execution_time": 111.72
+          },
+          {
+            "custom_execution_time": 123.02998,
+            "custom_outputs_match_reference": true,
+            "reference_execution_time": 103.849976
+          },
+          {
+            "custom_execution_time": 150.41005,
+            "custom_outputs_match_reference": true,
+            "reference_execution_time": 92.42899
+          },
+          {
+            "custom_execution_time": 318.63,
+            "custom_outputs_match_reference": true,
+            "reference_execution_time": 196.45097
+          },
+          {
+            "custom_execution_time": 221.20995,
+            "custom_outputs_match_reference": true,
+            "reference_execution_time": 113.11
+          },
+          {
+            "custom_execution_time": 165.45999,
+            "custom_outputs_match_reference": true,
+            "reference_execution_time": 109.44001
+          },
+          {
+            "custom_execution_time": 254.00996,
+            "custom_outputs_match_reference": true,
+            "reference_execution_time": 113.399994
+          },
+          {
+            "custom_execution_time": 133.80003,
+            "custom_outputs_match_reference": true,
+            "reference_execution_time": 208.34099
+          },
+          {
+            "custom_execution_time": 228.93999,
+            "custom_outputs_match_reference": true,
+            "reference_execution_time": 206.79
+          },
+          {
+            "custom_execution_time": 123.81998,
+            "custom_outputs_match_reference": true,
+            "reference_execution_time": 232.76004
+          },
+          {
+            "custom_execution_time": 182.4,
+            "custom_outputs_match_reference": true,
+            "reference_execution_time": 172.85999
+          },
+          {
+            "custom_execution_time": 205.74004,
+            "custom_outputs_match_reference": true,
+            "reference_execution_time": 241.18001
+          },
+          {
+            "custom_execution_time": 123.07102,
+            "custom_outputs_match_reference": true,
+            "reference_execution_time": 114.36897
+          },
+          {
+            "custom_execution_time": 99.42998,
+            "custom_outputs_match_reference": true,
+            "reference_execution_time": 109.53
+          },
+          {
+            "custom_execution_time": 105.990036,
+            "custom_outputs_match_reference": true,
+            "reference_execution_time": 101.329994
+          },
+          {
+            "custom_execution_time": 99.02002,
+            "custom_outputs_match_reference": true,
+            "reference_execution_time": 112.63002
+          }
+        ]
+      }
+    },
+    "id": "sum_of_squares",
+    "input_generation_configs": {
+      "n256": {
+        "input_generation_code": "import jax\nimport jax.numpy as jnp\n\n\ndef get_input_generator():\n  def generate(key):\n    return (jax.random.normal(key, (256,), jnp.float32),), {}\n\n  return generate\n",
+        "name": "n256"
+      }
+    },
+    "kernel_type": "JAX",
+    "name": "sum_of_squares",
+    "reference_code": "import jax.numpy as jnp\n\n\ndef get_model_identifier():\n  def f(x):\n    return jnp.sum(x * x)\n\n  return f\n"
+  },
+  "policy_sha256": "d7f561575665559bceff47d42ac0898741a2368615f72864c331a75c5e18d10c",
+  "schema": "kernel_result.v1",
+  "score": {
+    "gate_failures": [
+      "timing_invalid: config 'n256' reference timing source is TIMING_SOURCE_WALL_CLOCK, not TIMING_SOURCE_TRACE",
+      "timing_invalid: config 'n256' custom timing source is TIMING_SOURCE_WALL_CLOCK, not TIMING_SOURCE_TRACE"
+    ],
+    "metrics": {
+      "config/n256/allclose": 1.0,
+      "config/n256/gates_passed": 0.0,
+      "config/n256/pairs": 100.0,
+      "config/n256/report_only": 0.0,
+      "config/n256/speedup": 1.005884508130096,
+      "infra": 1.0
+    },
+    "passed": false,
+    "policy_name": "xloop-neutral-default",
+    "policy_version": "1"
+  }
+}

@@ -1,0 +1,1666 @@
+/* Copyright 2026 The XProf Authors. All Rights Reserved.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+==============================================================================*/
+
+// XLoop Engine benchmark item.
+//
+// The field numbers, field names, enum value names and time units match a
+// second schema for the same item, so that the binary form of an item reads
+// the same in both. A few names differ, and each is marked with "Name
+// difference" below. Numbers that hold data of a type this file cannot carry
+// are reserved, and a parser keeps their bytes as unknown fields. Every
+// singular field has explicit presence, as in the second schema, so an
+// explicit zero value survives a pass through both.
+//
+// All execution times are in microseconds.
+
+syntax = "proto3";
+
+package xprof.xloop;
+
+// NOTE: deliberately not LITE_RUNTIME. The engine round-trips these messages
+// through proto3 JSON (google.protobuf.json_format), which needs the full
+// runtime's reflection support.
+
+option cc_enable_arenas = true;
+option java_multiple_files = true;
+
+// A change to a message or enum here must keep the binary form the same as
+// the second schema described above.
+
+// Outcome of parsing, compiling or executing one piece of code.
+enum CodeStatus {
+  UNKNOWN_STATUS = 0;
+  COMPILE_ERROR = 1;
+  EXECUTE_ERROR = 2;
+  PARSE_SUCCESS = 3;
+  EXECUTE_SUCCESS = 4;
+
+  // Not run: no accelerator became free before the lease timeout. The host
+  // was busy. The same run can succeed later.
+  BUSY = 5;
+
+  // The task ran longer than the worker timeout and was stopped.
+  TIMEOUT = 6;
+}
+
+// Framework the item is written against.
+enum KernelType {
+  UNKNOWN_TYPE = 0;
+  TORCH = 1;
+  JAX = 2;
+}
+
+// What a code generator is asked to do with the item.
+enum TaskType {
+  TASK_TYPE_UNSPECIFIED = 0;
+
+  // Generate a new implementation given the reference code.
+  TASK_TYPE_COMPLETE_REWRITE = 1;
+
+  // Generate a new implementation given both the reference and the optimized
+  // code, based on the optimized code.
+  TASK_TYPE_PARTIAL_REWRITE_REFERENCE_AND_OPTIMIZED = 2;
+
+  // Generate a new implementation given only the optimized code.
+  TASK_TYPE_PARTIAL_REWRITE_OPTIMIZED_ONLY = 3;
+
+  // Generate a new implementation given the reference code and partially
+  // masked optimized code ("fill in the middle"). The masked code is under the
+  // key "masked_code" in the task specific metadata.
+  TASK_TYPE_PARTIAL_REWRITE_FIM = 4;
+}
+
+// One exchange with a model.
+message ModelInference {
+  optional string prompt = 1;
+  optional string response = 2;
+  optional string model_server_url = 3;
+}
+
+// Free-form key-value metadata for one task.
+message TaskSpecificMetadata {
+  map<string, string> metadata = 1;
+}
+
+// Auxiliary Python modules required to run the main kernel code.
+//
+// The engine materializes these to disk beside the kernel before importing
+// it, which is how a kernel that spans several modules executes in an
+// isolated worker.
+message AuxiliaryModules {
+  // Fully qualified Python module name -> source code of that module.
+  map<string, string> modules = 1;
+}
+
+// One axis of a device mesh.
+message MeshAxis {
+  // How JAX shards over the axis, as jax.sharding.AxisType.
+  enum Type {
+    TYPE_UNSPECIFIED = 0;
+    TYPE_AUTO = 1;
+    TYPE_EXPLICIT = 2;
+  }
+
+  optional string name = 1;
+
+  // The total length of the axis that the item code sees: `mesh.shape[name]`,
+  // as returned by `get_mesh_axes()` and passed to `jax.make_mesh`. The
+  // product over all axes is the expected global device count.
+  optional int32 size = 2;
+
+  optional Type type = 3;
+
+  // The number of slices that the axis spans over the data-center network.
+  // 0 or 1 means the axis stays within one slice. When set, it divides `size`,
+  // and the part of the axis within a slice is `size / dcn_size`.
+  optional int32 dcn_size = 4;
+}
+
+// The device mesh of an input generation config.
+message MeshSpec {
+  // The order fixes the device assignment, as in jax.make_mesh.
+  repeated MeshAxis axes = 1;
+}
+
+// One input-generation program, plus the tolerances that apply when comparing
+// outputs produced from its inputs.
+message InputGenerationConfig {
+  // The engine reads the input shardings from `get_input_shardings()` in
+  // `input_generation_code`.
+  reserved 7;
+  reserved "input_shardings";
+
+  optional string name = 1;
+
+  // Source of a module defining `get_input_generator()` and, optionally,
+  // `get_init_inputs()`.
+  optional string input_generation_code = 2;
+
+  // Absolute/relative tolerance for output comparison. Unset means defer to
+  // the input-generation module's `get_atol()` / `get_rtol()`, and failing
+  // that to the engine default of 1e-5.
+  optional float atol = 3;
+  optional float rtol = 4;
+
+  AuxiliaryModules auxiliary_modules = 5;
+
+  // The mesh declared by `get_mesh_axes()` and `get_mesh_axis_types()` in
+  // `input_generation_code`. Unset for a single-device config. Tools can read
+  // the mesh from here without running the code.
+  MeshSpec mesh = 6;
+}
+
+// A hardware/compiler configuration the item can be executed under.
+message ExecutionEnvironment {
+  // A compiler environment message of a type this file does not define. A
+  // JSON or text item that sets it by name loads, with a warning, without it.
+  reserved 1;
+  reserved "tpu_compilation_environment";
+
+  // Requested accelerator shapes, e.g. "2x2".
+  repeated string slice_shapes = 2;
+
+  // Compiler flags to apply, in `--flag=value` form. On a TPU VM these are
+  // passed through LIBTPU_INIT_ARGS.
+  repeated string xla_flags = 3;
+
+  // Environment variables to set in the worker before the framework loads,
+  // keyed by name.
+  map<string, string> env = 4;
+}
+
+// How the engine lays out and hands inputs to the compiled function.
+enum InputLayout {
+  // The engine default: inputs keep the layout they were generated with.
+  INPUT_LAYOUT_UNSPECIFIED = 0;
+
+  // The compiler chooses the input layouts, and inputs are relaid out to match
+  // once, outside the timed region.
+  INPUT_LAYOUT_AUTO = 1;
+}
+
+// Per-item options for how inputs are passed to each implementation.
+message InputOptions {
+  // Names of arguments whose buffers may be donated to the computation.
+  repeated string donate_argnames = 1;
+
+  optional InputLayout layout = 2;
+}
+
+// How the engine runs a PyTorch item. Ignored for other kernel types.
+message TorchOptions {
+  // How each role is compiled.
+  enum CompileMode {
+    // The engine default, which is COMPILE_MODE_COMPILED.
+    COMPILE_MODE_UNSPECIFIED = 0;
+
+    // Each role runs under torch.compile.
+    COMPILE_MODE_COMPILED = 1;
+
+    // Each role runs without compiling. Its times are for information only.
+    COMPILE_MODE_EAGER = 2;
+  }
+
+  // How the candidate gets the reference weights.
+  enum WeightTransfer {
+    // The engine picks, in this order: WEIGHT_TRANSFER_TRANSFORM_STATE if the
+    // candidate defines `transform_state`, then WEIGHT_TRANSFER_STRICT_LOAD,
+    // then WEIGHT_TRANSFER_SAME_SEED.
+    WEIGHT_TRANSFER_UNSPECIFIED = 0;
+
+    // The candidate loads the reference state dict strictly.
+    WEIGHT_TRANSFER_STRICT_LOAD = 1;
+
+    // The candidate's `transform_state(reference_state_dict)` maps the
+    // reference state to a state that the candidate loads strictly.
+    WEIGHT_TRANSFER_TRANSFORM_STATE = 2;
+
+    // The candidate is built under the same random seed as the reference.
+    WEIGHT_TRANSFER_SAME_SEED = 3;
+  }
+
+  // An earlier draft of this schema held the compile mode and the weight
+  // transfer as strings in these fields.
+  reserved 1, 4;
+
+  // Passed to torch.compile: the role must compile to one graph. Unset means
+  // true. Set it to false to allow graph breaks.
+  optional bool fullgraph = 2;
+
+  // The oldest torch_tpu version that the item supports, e.g. "0.3.0", as a
+  // PEP 440 version. The run fails when the installed torch_tpu is older.
+  optional string min_torch_tpu_version = 3;
+
+  // How each role is compiled.
+  optional CompileMode compile_mode = 5;
+
+  // How the candidate gets the reference weights.
+  optional WeightTransfer weight_transfer = 6;
+
+  // The random seed for `reset_parameters()`. When set, the engine builds each
+  // module, seeds torch with this value, and calls `reset_parameters()` on
+  // every submodule that defines it, in `modules()` order. Roles with the same
+  // parameter shapes then start from the same weights, whatever their
+  // constructors draw. Unset means no reset.
+  optional int64 weight_seed = 7;
+
+  // A directory that the worker of a role puts first on the import path
+  // before it loads the role's code, keyed by role name ("reference",
+  // "custom" or "optimized"). Use it to run a block of a source tree that
+  // imports other modules of the tree. Each path must be an absolute path of
+  // a directory on the host. A `--role_path` of the caller for the same role
+  // takes its place.
+  map<string, string> role_import_roots = 8;
+}
+
+// The software and hardware a result was measured on. Recorded so that two
+// results can be checked for comparability before their times are compared.
+message RunEnvironment {
+  // The unit that one worker process drives.
+  enum DeviceScope {
+    // Not recorded.
+    DEVICE_SCOPE_UNSPECIFIED = 0;
+
+    // A whole chip, with all of its TensorCores.
+    DEVICE_SCOPE_CHIP = 1;
+
+    // One TensorCore of a chip that has several, e.g. TPU7x.
+    DEVICE_SCOPE_TENSORCORE = 2;
+  }
+
+  // An earlier draft of this schema held the device scope as a string here.
+  reserved 16;
+
+  optional string host_name = 1;
+  optional string python_version = 2;
+  optional string jax_version = 3;
+  optional string jaxlib_version = 4;
+  optional string libtpu_version = 5;
+  optional string xprof_version = 6;
+
+  // Backend platform as reported by JAX, e.g. "tpu" or "cpu".
+  optional string platform = 7;
+
+  // Runtime version string reported by the backend.
+  optional string platform_version = 8;
+
+  // Device kind as reported by JAX, e.g. "TPU v6 lite".
+  optional string device_kind = 9;
+  optional int32 device_count = 10;
+
+  // Accelerator type of the host, e.g. "v6e-8", when the environment
+  // provides it.
+  optional string accelerator_type = 11;
+
+  // Grid of device coordinates, e.g. "2x4x1".
+  optional string topology = 12;
+
+  // Compiler flags in effect for the run.
+  repeated string xla_flags = 13;
+
+  optional string torch_version = 14;
+  optional string torch_tpu_version = 15;
+
+  // The NUMA node that the worker process ran on, when known.
+  optional int32 numa_node = 17;
+
+  // The number of processes in the run.
+  optional int32 process_count = 18;
+
+  // The number of slices in the run.
+  optional int32 slice_count = 19;
+
+  // The unit that one worker process drives.
+  optional DeviceScope device_scope = 20;
+}
+
+// Measurements from a single sample (one set of generated inputs).
+message SampleExecutionResult {
+  // Time of one execution of each role, in microseconds.
+  optional float reference_execution_time = 1;
+  optional float custom_execution_time = 2;
+  optional float optimized_execution_time = 3;
+
+  // Times of the parts of one execution that a trace matcher picked out, in
+  // microseconds, keyed by matcher name. "total_exec_time" is the whole
+  // execution.
+  map<string, float> reference_trace_matched_execution_times = 4;
+  map<string, float> custom_trace_matched_execution_times = 5;
+  map<string, float> optimized_trace_matched_execution_times = 6;
+
+  // Whether the candidate's outputs of this sample match the reference
+  // outputs. Unset when they were not checked.
+  optional bool custom_outputs_match_reference = 7;
+  optional bool optimized_outputs_match_reference = 8;
+
+  // A low-level report on the execution of each role, as text.
+  optional string reference_runtime_llo_report = 9;
+  optional string custom_runtime_llo_report = 10;
+  optional string optimized_runtime_llo_report = 11;
+
+  // Per-device execution times in microseconds, keyed by device id. Populated
+  // when the run spans more than one device. The sample's
+  // `*_execution_time` is then the time that the engine scores: from the
+  // latest device start for a synchronized run, else the largest of these.
+  map<string, float> reference_device_execution_times = 12;
+  map<string, float> custom_device_execution_times = 13;
+  map<string, float> optimized_device_execution_times = 14;
+}
+
+// How far a role's outputs are from the reference outputs, in units in the
+// last place (ULPs) of the reference dtype, over every sample and output leaf
+// of one input-generation config.
+//
+// For information only, unless `enforced`: a run that picks the ulp check
+// measures every element, and a sample over its limit does not match the
+// reference. NaN and infinite elements have no useful ULP distance: they are
+// counted and left out of the distances.
+message UlpReport {
+  // How much of the outputs the report measured.
+  enum Status {
+    // Not recorded.
+    STATUS_UNSPECIFIED = 0;
+
+    // Every output leaf was measured.
+    STATUS_OK = 1;
+
+    // Only some output leaves were measured. `detail` says why the others
+    // were not.
+    STATUS_PARTIAL = 2;
+
+    // No output leaf was measured. `detail` says why.
+    STATUS_NOT_MEASURED = 3;
+
+    // The report failed. `detail` holds the error.
+    STATUS_ERROR = 4;
+  }
+
+  // Where the distances were computed.
+  enum MeasuredOn {
+    // Not recorded.
+    MEASURED_ON_UNSPECIFIED = 0;
+
+    // On the host, from copies of the outputs.
+    MEASURED_ON_HOST = 1;
+  }
+
+  // An earlier draft of this schema held the status as a string here.
+  reserved 1;
+
+  // Why a leaf was not measured, or why the report failed.
+  optional string detail = 2;
+
+  // Largest and median distance over the finite elements of the measured
+  // leaves. Unset when no leaf was measured.
+  optional int64 max_ulp = 3;
+  optional double median_ulp = 4;
+
+  // The ULP contract for `dtype`, the reference dtype of the leaf that has
+  // `max_ulp`.
+  optional int64 contract_ulp = 5;
+  optional string dtype = 6;
+
+  // No measured element is over its leaf's contract.
+  optional bool within_contract = 7;
+
+  // Every leaf was measured and is identical bit for bit.
+  optional bool bit_identical = 8;
+
+  // Leaves whose dtype differs from the reference dtype. A floating-point
+  // leaf is still measured, in the reference dtype.
+  optional int64 dtype_mismatch_count = 9;
+
+  // NaN and infinite elements in the outputs and in the reference outputs.
+  optional int64 nan_count = 10;
+  optional int64 inf_count = 11;
+  optional int64 reference_nan_count = 12;
+  optional int64 reference_inf_count = 13;
+
+  // Elements where the outputs and the reference do not have the same NaN or
+  // the same infinity.
+  optional int64 non_finite_mismatch_count = 14;
+
+  // Where `max_ulp` occurs: the sample, the leaf in the flattened output
+  // tree, and the index in that leaf. Set when `max_ulp` is not 0.
+  optional int64 worst_sample = 15;
+  optional int64 worst_leaf = 16;
+  repeated int64 worst_index = 17;
+
+  // The reference and output values at that element.
+  optional double worst_reference_value = 18;
+  optional double worst_output_value = 19;
+
+  // Leaves compared over every sample, and how many were measured.
+  optional int64 leaves_total = 20;
+  optional int64 leaves_measured = 21;
+
+  // How much of the outputs the report measured.
+  optional Status status = 22;
+
+  // The number of samples, and how many had at least one measured leaf.
+  optional int64 samples_total = 23;
+  optional int64 samples_measured = 24;
+
+  // The element budget of the report left a leaf unmeasured.
+  optional bool truncated = 25;
+
+  // The largest `|output - reference| / (atol + rtol * |reference|)` of a
+  // measured leaf. Set only when the item has scalar `atol` and `rtol` and
+  // the ratio is bounded.
+  optional double max_tolerance_ratio = 26;
+
+  // The largest distance of the worst leaf: the leaf furthest over its
+  // contract.
+  optional int64 worst_max_ulp = 27;
+
+  // Where the distances were computed.
+  optional MeasuredOn measured_on = 28;
+
+  // Counts of the distances in named buckets: "0", "1", "2", "3-4", "5-8",
+  // "9-16", "17-256" and ">256".
+  map<string, int64> histogram = 29;
+
+  // The run picked the ulp check: every element was measured, and a sample
+  // over its limit, or with NaN or infinity in other places, does not match.
+  optional bool enforced = 30;
+
+  // The limit of float leaves, when the run set one. Unset means xparity's
+  // contract of each leaf's dtype. Integer leaves have a limit of 0.
+  optional int64 max_ulp_limit = 31;
+
+  // Where the limit came from: "contract", "item" (`MAX_ULP`) or "flag"
+  // (`--max_ulp`).
+  optional string limit_source = 32;
+
+  // Every sample of an enforced report passed.
+  optional bool passed = 33;
+
+  // The run asked for a sampled ulp check (`--sampled_check_elements`): a
+  // leaf over its share of `sampled_check_elements` was measured on a strided
+  // sample, and the elements between the samples were not compared. Unset
+  // means every element was measured. `detail` says this too.
+  optional bool sampled = 34;
+
+  // The element budget of the sampled check, when `sampled` is true.
+  optional int64 sampled_check_elements = 35;
+}
+
+// The SQNR report of a role's outputs against the reference outputs, over
+// every checked sample and output leaf of one input-generation config. The
+// metrics and checks are xparity's `sqnr` module: a leaf's floor is "auto"
+// (from the output dtype) or an explicit dB value, and a strict report also
+// runs xparity's checks beyond the floor.
+//
+// For information only, unless `enforced`: then a sample whose report fails
+// does not match the reference.
+message SqnrReport {
+  // Whether the report could be measured.
+  enum Status {
+    // Not recorded.
+    STATUS_UNSPECIFIED = 0;
+
+    // Every sample was measured or skipped.
+    STATUS_OK = 1;
+
+    // The outputs could not be paired, or a sample could not be measured.
+    STATUS_ERROR = 2;
+  }
+
+  // A floor that some leaf used, and where it came from.
+  message Threshold {
+    // The floor in dB.
+    optional double threshold_db = 1;
+
+    // "explicit", "default", or "auto:" and the dtype that set it.
+    optional string threshold_source = 2;
+  }
+
+  // Whether the report could be measured.
+  optional Status status = 1;
+
+  // The worst status of the leaves.
+  optional RoleResult.OutputsSqnrStatus sqnr_status = 2;
+
+  // Every leaf passed its floor and, when `strict`, xparity's other checks.
+  optional bool passed = 3;
+
+  // A failed report made the failed samples mismatch.
+  optional bool enforced = 4;
+
+  // The lowest finite SQNR of a leaf, in dB. Unset when no leaf has one.
+  optional double sqnr_db = 5;
+
+  // The floor of the leaf with the lowest SQNR, and its source. Without such
+  // a leaf, the highest leaf floor, else the floor of the run.
+  optional double threshold_db = 6;
+  optional string threshold_source = 7;
+
+  // Each different leaf floor, in ascending order.
+  repeated Threshold thresholds = 8;
+
+  // The sample and the leaf of `sqnr_db`. The sample is an index into the
+  // ascending list of samples that both the role and the reference kept, not
+  // a sample position. The leaf is "" for an output that is one array, else
+  // "[i]" for leaf i of the flattened output.
+  optional int64 worst_sample = 9;
+  optional string worst_leaf = 10;
+
+  // The gate math of xparity's checks, e.g. "derived".
+  optional string gate_math = 11;
+
+  // The reference and output bytes that a report-only run measures. Unset
+  // when every leaf is measured.
+  optional int64 budget_bytes = 12;
+
+  // Samples, and leaves over every sample: in total, not skipped for the
+  // byte budget, and skipped for it.
+  optional int64 samples_total = 13;
+  optional int64 leaves_total = 14;
+  optional int64 leaves_measured = 15;
+  optional int64 leaves_skipped = 16;
+
+  // Why the report failed, and what it noted, at most 20 each.
+  repeated string failed_reasons = 17;
+  repeated string warnings = 18;
+
+  // The floor that the run asked for: "auto" or a dB value.
+  optional string min_db = 19;
+
+  // Where the floor and the enforcement came from: "default", "flag", "env",
+  // "policy" or "item" (the item's `CORRECTNESS` or `MIN_SQNR_DB`).
+  optional string floor_source = 20;
+
+  // The report ran xparity's checks beyond the floor.
+  optional bool strict = 21;
+
+  // The environment variable that set the floor, when `floor_source` is
+  // "env".
+  optional string floor_env = 22;
+}
+
+// What one role recorded in one input-generation config: where its times came
+// from, how the trace was cut into samples, and how close its outputs are to
+// the reference outputs.
+message RoleResult {
+  // Where the per-sample times came from.
+  enum TimingSource {
+    // Not recorded.
+    TIMING_SOURCE_UNSPECIFIED = 0;
+
+    // Device durations read from the profile that the run emitted.
+    TIMING_SOURCE_TRACE = 1;
+
+    // Host-side measurements around the dispatch. This is a fallback. It
+    // includes host dispatch, which costs ~160us on a v6e against ~2.5us of
+    // compute for a 1024-cube matmul, so it cannot resolve a microbenchmark.
+    TIMING_SOURCE_WALL_CLOCK = 2;
+
+    // A timing integrity check failed, or the roles of the config did not all
+    // have the same source. The per-sample times are 0, and
+    // `ExecutionResult.error_message` says why.
+    TIMING_SOURCE_INVALID = 3;
+  }
+
+  // How the trace times were cut into samples.
+  enum TimingMode {
+    // Not recorded.
+    TIMING_MODE_UNSPECIFIED = 0;
+
+    // A sample is one execution of one XLA module.
+    TIMING_MODE_MODULE = 1;
+
+    // A sample is the sum of every module between two engine separators.
+    TIMING_MODE_WINDOW = 2;
+  }
+
+  // Where the per-sample times came from. A consumer that compares runs must
+  // check for TIMING_SOURCE_TRACE before it trusts a speedup.
+  optional TimingSource timing_source = 1;
+
+  // How the trace times were cut into samples. Set when `timing_source` is
+  // TIMING_SOURCE_TRACE.
+  optional TimingMode timing_mode = 2;
+
+  // The device that set the per-sample times most often. Set when
+  // `timing_source` is TIMING_SOURCE_TRACE. With one device, this is that
+  // device.
+  optional string timing_device = 3;
+
+  // The XLA modules whose executions were timed, without their program ids,
+  // e.g. "jit__matmul". Set when `timing_source` is TIMING_SOURCE_TRACE. Other
+  // modules in the trace, such as input moves that run before a sharded
+  // computation, are not counted as samples.
+  repeated string timing_modules = 4;
+
+  // Why the trace did not give a full timing, one reason per entry: for
+  // example a device left out because its execution count does not match the
+  // samples, or a trace that cannot be read. Empty when every device that ran
+  // the module was used.
+  repeated string timing_notes = 5;
+
+  // The number of XLA module executions in one sample. Set in window mode.
+  optional int32 modules_per_sample = 6;
+
+  // The engine's own modules that window mode left out of the samples, by
+  // name without program ids, sorted, each name once.
+  repeated string engine_modules = 7;
+
+  // The median duration of the separators between samples, in microseconds.
+  optional float separator_median_us = 8;
+
+  // The median of the per-sample wall-clock time over the per-sample device
+  // time.
+  optional float wall_to_device_ratio = 9;
+
+  // SHA-256 of the generated inputs. Within one run, roles that got the same
+  // inputs have the same digest. Without host-made inputs, the digest is keyed
+  // by a random value per task, so it changes from run to run. With host-made
+  // inputs, it is the unkeyed digest of those inputs, the same in every run
+  // with the same seed.
+  optional string input_sha256 = 10;
+
+  // How the SQNR report of the outputs against the reference outputs ended:
+  // the worst status of its leaves, from xparity's `sqnr` module. The values
+  // other than OK and UNSPECIFIED say why a leaf has no finite dB.
+  enum OutputsSqnrStatus {
+    // Not recorded.
+    OUTPUTS_SQNR_STATUS_UNSPECIFIED = 0;
+
+    // The worst leaf has a finite SQNR in `outputs_sqnr_db` (xparity "ok").
+    OUTPUTS_SQNR_STATUS_OK = 1;
+
+    // Every compared float element matches exactly (xparity "exact").
+    OUTPUTS_SQNR_STATUS_IDENTICAL = 2;
+
+    // The outputs have a NaN or an infinity that the reference outputs do not
+    // have at the same place (xparity "non_finite_mismatch").
+    OUTPUTS_SQNR_STATUS_NON_FINITE_MISMATCH = 3;
+
+    // Every compared reference value is 0 (xparity "zero_signal"). The leaf
+    // passes only when every output magnitude is within the scalar `atol`.
+    OUTPUTS_SQNR_STATUS_ZERO_SIGNAL = 4;
+
+    // No finite element was left to compare, for example in empty or all-NaN
+    // leaves (xparity "no_finite_elements").
+    OUTPUTS_SQNR_STATUS_NO_FINITE_VALUES = 5;
+
+    // An earlier status for structures, shapes or dtypes that differ. The
+    // statuses below replace it, and new runs do not write it. Records from
+    // earlier engines may still hold it, so it stays readable.
+    OUTPUTS_SQNR_STATUS_NOT_COMPARABLE = 6 [deprecated = true];
+
+    // Every integer or boolean element matches (xparity "discrete_exact").
+    OUTPUTS_SQNR_STATUS_DISCRETE_EXACT = 7;
+
+    // A report-only run did not measure the leaf, because its bytes were over
+    // the report's byte budget (xparity "skipped_over_budget"). It passes.
+    OUTPUTS_SQNR_STATUS_SKIPPED_OVER_BUDGET = 8;
+
+    // An integer or boolean element differs (xparity "discrete_mismatch").
+    OUTPUTS_SQNR_STATUS_DISCRETE_MISMATCH = 9;
+
+    // The output and reference shapes differ (xparity "shape_mismatch").
+    OUTPUTS_SQNR_STATUS_SHAPE_MISMATCH = 10;
+
+    // The dtypes cannot be compared, or the output float has fewer mantissa
+    // bits than the reference float (xparity "dtype_mismatch").
+    OUTPUTS_SQNR_STATUS_DTYPE_MISMATCH = 11;
+
+    // The output structures differ (xparity "tree_mismatch").
+    OUTPUTS_SQNR_STATUS_TREE_MISMATCH = 12;
+
+    // The report could not be measured (xparity "error").
+    OUTPUTS_SQNR_STATUS_ERROR = 13;
+  }
+
+  // The lowest finite SQNR of a leaf of the outputs against the reference
+  // outputs, in dB: `SqnrReport.sqnr_db`. Set only when the run measured the
+  // SQNR report and a leaf has a finite value. Unset for the reference role.
+  optional float outputs_sqnr_db = 11;
+
+  // How far the outputs are from the reference outputs, in ULPs. Set only when
+  // the run asks for it (`xloop run --xparity_ulp`) or picks the ulp check.
+  // For information only, unless `UlpReport.enforced`.
+  UlpReport outputs_ulp = 12;
+
+  // The worst leaf status of the SQNR report: `SqnrReport.sqnr_status`. Set
+  // only when the run measured the report. Unset for the reference role.
+  optional OutputsSqnrStatus outputs_sqnr_status = 13;
+
+  // The TensorCores that ran the role's modules in the trace, e.g.
+  // "/device:TPU:0". Set for trace times.
+  repeated string active_tensor_cores = 14;
+
+  // The named scopes that the run asked to time, in the order asked, then
+  // the scopes that the run found by `scope_min_fraction`, sorted by name.
+  repeated ScopeMeasurement scope_measurements = 15;
+
+  // The run also timed every scope that ran for at least this fraction of
+  // the median sample time. Unset when it did not.
+  optional float scope_min_fraction = 16;
+
+  // How far the outputs are from the float64 oracle of the reference.
+  OracleError oracle_error = 17;
+
+  // How the outputs compare with the golden outputs of the `BaselineRecord`.
+  // Set when the item has a baseline.
+  GoldenCompare golden_compare = 18;
+
+  // The SQNR report of the outputs. Set only when the run asks for it
+  // (`xloop run --xparity_sqnr`, an enforced floor, or a policy SQNR gate).
+  SqnrReport outputs_sqnr = 19;
+
+  // The numeric checks that decided whether the outputs match the reference:
+  // "allclose", "ulp" and "sqnr", each of which must pass. The exact checks
+  // (structure, shapes, dtypes, integer, bool and key equality, and NaN and
+  // infinity places) run whatever the set. Empty when the item set
+  // `CORRECTNESS = 'none'`. Unset for the reference role and for results of
+  // earlier engines, which used "allclose".
+  repeated string correctness_checks = 20;
+
+  // Where `correctness_checks` came from: "default", "item" (`CORRECTNESS`)
+  // or "flag" (`--correctness_checks`).
+  optional string correctness_checks_source = 21;
+}
+
+// The per-sample time of one named scope of a role's trace.
+message ScopeMeasurement {
+  // Whether the scope has times, or why not.
+  enum Status {
+    // Not recorded.
+    STATUS_UNSPECIFIED = 0;
+
+    // The scope has a time for every sample.
+    STATUS_OK = 1;
+
+    // No event of the scope was found.
+    STATUS_NOT_FOUND = 2;
+
+    // An event of the scope crosses a sample bound.
+    STATUS_NOT_NESTED = 3;
+
+    // The scope ran in some samples only.
+    STATUS_PARTIAL_SAMPLES = 4;
+
+    // The scope ran on some devices only.
+    STATUS_NOT_ON_ALL_DEVICES = 5;
+
+    // The trace has no line of named scopes.
+    STATUS_NO_SCOPE_LINE = 6;
+
+    // The matcher is not a valid regular expression.
+    STATUS_BAD_MATCHER = 7;
+  }
+
+  // One device's time for each sample.
+  message DeviceTimes {
+    // In microseconds.
+    repeated float times_us = 1;
+  }
+
+  // The exact scope name, or a regular expression after "re:", as the run
+  // asked for it. For a found scope, its name.
+  optional string matcher = 1;
+
+  // Whether the scope has times, or why not.
+  optional Status status = 2;
+
+  // The time of each sample in microseconds: the slowest device's time,
+  // without the time of `barrier-cores` events. Empty unless `status` is
+  // `STATUS_OK`.
+  repeated float times_us = 3;
+
+  // Each device's time for each sample, keyed by TensorCore id.
+  map<string, DeviceTimes> per_device_us = 4;
+
+  // The run found the scope by `RoleResult.scope_min_fraction`. It did not
+  // ask for it by name.
+  optional bool discovered = 5;
+}
+
+// Everything observed for one input-generation config.
+message ExecutionResult {
+  // The raw request and response of a remote execution service, of types
+  // this file does not define. A JSON or text item that sets them by name
+  // loads, with a warning, without them.
+  reserved 3, 4;
+  reserved "execute_code_request", "execute_code_response";
+
+  // An earlier draft of this schema held role-keyed maps in 11, 13 to 16 and
+  // 19 to 25. Their values are now in the `*_role_result` fields. It also held
+  // the leased chips and device nodes as comma-separated strings in 17 and 18.
+  reserved 11, 13 to 25;
+  reserved "timing_source", "timing_device", "timing_module", "timing_notes",
+      "outputs_ulp", "leased_chip", "leased_device_path", "timing_mode",
+      "modules_per_sample", "engine_modules", "separator_median_us",
+      "wall_to_device_ratio", "input_sha256", "outputs_sqnr_db";
+
+  // Name difference: the other schema prefixes this name and
+  // `error_message` with the name of its execution service.
+  optional CodeStatus execution_status = 1;
+  optional string error_message = 2;
+
+  repeated SampleExecutionResult sample_execution_results = 5;
+
+  // Hardware utilization metrics from the profile (e.g. HBM bandwidth, ICI,
+  // ALU, idleness), keyed by metric name.
+  map<string, float> reference_utilization_metrics = 6;
+  map<string, float> custom_utilization_metrics = 7;
+  map<string, float> optimized_utilization_metrics = 8;
+
+  // Absolute path or file:// URL to the execution log.
+  optional string execution_log_path = 9;
+
+  // Captured contents of the execution log.
+  optional string execution_log_content = 10;
+
+  // The software and hardware the times were measured on.
+  RunEnvironment environment = 12;
+
+  // What each role recorded. Set for each role that ran.
+  RoleResult reference_role_result = 26;
+  RoleResult custom_role_result = 27;
+  RoleResult optimized_role_result = 28;
+
+  // The chips that the chip broker leased for this config: their PCI slots,
+  // the same in every process on the host. Empty when no broker was used.
+  repeated string leased_chips = 29;
+
+  // The device nodes that pinned the worker to `leased_chips`, e.g.
+  // "/dev/vfio/12". Empty when no broker was used, or for synthetic chips.
+  repeated string leased_device_paths = 30;
+}
+
+// Aggregate across all input-generation configs. When a request marks configs
+// `ROLE_REPORT_ONLY`, the report covers only the scored configs. The others
+// keep their results in `XLoopItem.execution_results`.
+message ExecutionReport {
+  // The speedup verdict of the custom role against the reference.
+  enum Verdict {
+    // No verdict, because there are no paired samples.
+    VERDICT_UNSPECIFIED = 0;
+
+    // The whole paired interval is above the noise band:
+    // `speedup_lower_bound` > 1 + `speedup_noise_band`.
+    VERDICT_FASTER = 1;
+
+    // The whole paired interval is below the noise band:
+    // `speedup_upper_bound` < 1 / (1 + `speedup_noise_band`).
+    VERDICT_SLOWER = 2;
+
+    // The speedup cannot be told apart from run-to-run noise.
+    VERDICT_NO_CHANGE = 3;
+
+    // No speedup may be reported: a config failed, its timing is invalid, or
+    // the outputs of a candidate do not match the reference. `verdict_note`
+    // says why.
+    VERDICT_INVALID = 4;
+  }
+
+  // An earlier draft of this schema held the verdict as a string in 11, and
+  // role-keyed maps in 15 and 17.
+  reserved 11, 15, 17;
+  reserved "outputs_max_ulp", "outputs_min_sqnr_db";
+
+  // Name difference: the other schema prefixes this name with the name of its
+  // execution service.
+  optional CodeStatus execution_status = 5;
+
+  // Whether every checked sample of the candidate matches the reference.
+  // Unset when the candidate's outputs were not checked.
+  optional bool custom_outputs_match_reference = 4;
+  optional bool optimized_outputs_match_reference = 9;
+  optional float gmean_speedup_over_reference = 1;
+  optional float gmean_speedup_over_optimized = 7;
+  optional float gmean_speedup_optimized_over_reference = 8;
+
+  // Mean of the per-sample trace-matched times, in microseconds, keyed by
+  // matcher name.
+  map<string, float> reference_trace_matched_execution_times = 2;
+  map<string, float> custom_trace_matched_execution_times = 3;
+  map<string, float> optimized_trace_matched_execution_times = 6;
+
+  // Relative half-width of the band around 1.0 inside which
+  // `median_speedup_over_reference` is indistinguishable from run-to-run
+  // noise, e.g. 0.02 for +/-2%.
+  optional float speedup_noise_band = 10;
+
+  // Distribution-free 95% interval on the median of the per-sample
+  // reference-over-custom ratios. It comes from the order statistics of the
+  // ratios, so it is not symmetric and a few slow samples move it little.
+  // Unset when there are fewer than 6 paired samples.
+  optional float speedup_lower_bound = 12;
+  optional float speedup_upper_bound = 13;
+
+  // Why `verdict` is VERDICT_NO_CHANGE although the speedup is outside
+  // `speedup_noise_band`, or why it is VERDICT_INVALID. Empty otherwise.
+  optional string verdict_note = 14;
+
+  // Median of the per-sample reference-over-custom ratios, pooled over the
+  // configs with the same weight for each config. This is the point estimate
+  // that matches `speedup_lower_bound` and `speedup_upper_bound`, and the one
+  // that `verdict` uses. Unlike `gmean_speedup_over_reference`, a few very
+  // slow samples move it little.
+  optional float median_speedup_over_reference = 16;
+
+  // The speedup verdict of the custom role against the reference.
+  optional Verdict verdict = 18;
+
+  // The largest `UlpReport.max_ulp` of the role over the configs. Set only
+  // when the role has a measured ULP report.
+  optional int64 custom_outputs_max_ulp = 19;
+  optional int64 optimized_outputs_max_ulp = 20;
+
+  // The smallest `RoleResult.outputs_sqnr_db` of the role over the configs
+  // whose SQNR status is `OUTPUTS_SQNR_STATUS_OK`. A NaN value is left out.
+  optional float custom_outputs_min_sqnr_db = 21;
+  optional float optimized_outputs_min_sqnr_db = 22;
+
+  // The worst `RoleResult.outputs_sqnr_status` of the role over the configs,
+  // in xparity's order of statuses: error is the worst, discrete exact the
+  // best.
+  optional RoleResult.OutputsSqnrStatus custom_outputs_sqnr_status = 23;
+  optional RoleResult.OutputsSqnrStatus optimized_outputs_sqnr_status = 24;
+
+  // The custom role against the `BaselineRecord` of the item. Set when the
+  // item has a baseline.
+  CrossPlatform cross_platform = 25;
+
+  // Every config of the role with an SQNR report passed it. Set only when
+  // some config has a report.
+  optional bool custom_outputs_sqnr_passed = 26;
+  optional bool optimized_outputs_sqnr_passed = 27;
+
+  // The custom role against the reference in one config. The rules are the
+  // same as for the item's verdict, but only this config's paired samples
+  // count.
+  message ConfigSpeedup {
+    // Median of this config's per-sample reference-over-custom ratios.
+    optional float median_speedup_over_reference = 1;
+
+    // Distribution-free interval on that median, at the same confidence as
+    // the item's interval. Unset when there are too few paired samples.
+    optional float speedup_lower_bound = 2;
+    optional float speedup_upper_bound = 3;
+
+    // The larger of this config's spread band and the chip's noise band.
+    optional float speedup_noise_band = 4;
+
+    // The speed verdict of this config, by the rule of the item's verdict.
+    optional Verdict verdict = 5;
+
+    // Why `verdict` is VERDICT_NO_CHANGE although the speedup is outside the
+    // band, or why it is VERDICT_INVALID. Empty otherwise.
+    optional string verdict_note = 6;
+
+    // Number of usable paired samples.
+    optional int32 paired_samples = 7;
+
+    // False for a config that the request marks ROLE_REPORT_ONLY: it is
+    // reported here but does not count in the item's verdict.
+    optional bool scored = 8;
+  }
+
+  // The speedup of each config, keyed by config name. Set for every config
+  // in `XLoopItem.execution_results` when the custom role and the reference
+  // ran. Empty when the custom role did not run. When `verdict` is
+  // VERDICT_INVALID, every config's verdict is VERDICT_INVALID too.
+  map<string, ConfigSpeedup> config_speedups = 28;
+}
+
+// A single benchmark: up to three implementations of the same computation,
+// the programs that generate their inputs, and the results of running them.
+message XLoopItem {
+  // 12 and 13 hold messages of types this file does not define. 41 records a
+  // revision of a source tree that is not public. A JSON or text item that
+  // sets them by name loads, with a warning, without them.
+  reserved 12, 13, 41;
+  reserved "execute_code_request", "execute_code_response",
+      "base_changelist_number";
+
+  optional string id = 1;
+  optional string name = 2;
+  optional KernelType kernel_type = 3;
+  optional TaskType task_type = 36;
+
+  // The dataset split that the item belongs to, e.g. "train" or "test".
+  optional string split = 6;
+
+  // Task specific metadata, keyed by task name.
+  map<string, TaskSpecificMetadata> task_specific_metadata = 26;
+
+  // The baseline implementation, and the correctness oracle. This is the code
+  // to be optimized.
+  //
+  // Each `*_code` field holds source text, not a path. The entry point is the
+  // module's `get_model_identifier()`.
+  optional string reference_code = 4;
+  AuxiliaryModules reference_auxiliary_modules = 42;
+
+  // The implementation under test, usually machine generated.
+  optional string custom_code = 5;
+  AuxiliaryModules custom_auxiliary_modules = 43;
+
+  // A known-good optimized implementation, used for headroom analysis.
+  optional string optimized_code = 23;
+  AuxiliaryModules optimized_auxiliary_modules = 44;
+
+  // Input-generation programs keyed by config name. An item is executed once
+  // per config.
+  map<string, InputGenerationConfig> input_generation_configs = 27;
+
+  // Configurations to execute under. Each entry pairs compiler flags with
+  // compatible accelerator shapes.
+  repeated ExecutionEnvironment execution_environments = 47;
+
+  // How inputs are passed to each implementation.
+  InputOptions input_options = 48;
+
+  // How a PyTorch item is run.
+  TorchOptions torch_options = 49;
+
+  // The numerics oracle: an implementation of the same computation that the
+  // engine runs on the same inputs as the timed roles, where
+  // `oracle_device` says. When set, the error and the SQNR of each role
+  // (`RoleResult.oracle_error`) are measured against its outputs, and not
+  // against the reference. The entry point is the module's
+  // `get_model_identifier()`. For a JAX item, it must return a function. For a
+  // PyTorch item, it returns a module or a callable, which gets the reference
+  // weights as a candidate does. PyTorch items on one host only.
+  optional string oracle_code = 52;
+
+  // Where and in which precision the oracle (`oracle_code`, else the
+  // reference) runs. Unset picks the mode from the dtypes of the reference's
+  // outputs; see `OracleDevice`.
+  optional OracleDevice oracle_device = 53;
+
+  // Where the pinned `BaselineRecord` of the item is, and the SHA-256 of its
+  // bytes. Set for an item that is graded against a kernel on another
+  // platform.
+  optional string baseline_uri = 50;
+  optional string baseline_sha256 = 51;
+
+  // The model server that generated `custom_code`.
+  optional string model_server = 7;
+
+  // The model exchange that generated `custom_code`.
+  ModelInference model_inference = 19;
+
+  // A second model exchange that reviewed the result, and its findings keyed
+  // by aspect.
+  ModelInference critique_inference = 30;
+  map<string, string> critique_report = 31;
+
+  // Per-input-generation-config results, keyed by config name.
+  //
+  // Name difference: the other schema prefixes the names of fields 32 and 33
+  // with the name of its execution service.
+  map<string, ExecutionResult> execution_results = 33;
+
+  // Aggregate across all configs.
+  ExecutionReport execution_report = 32;
+
+  // Deprecated: the name of the entry point in each `*_code`. The engine
+  // calls `get_model_identifier()` instead.
+  optional string reference_model_identifier = 37 [deprecated = true];
+  optional string custom_model_identifier = 38 [deprecated = true];
+  optional string optimized_model_identifier = 39 [deprecated = true];
+
+  // Deprecated: per-item results from before `execution_results`.
+  //
+  // Name difference for field 20: the other schema prefixes it with the name
+  // of its execution service.
+  optional CodeStatus execution_status = 20 [deprecated = true];
+  repeated float reference_execution_times = 14 [deprecated = true];
+  repeated float custom_execution_times = 15 [deprecated = true];
+  repeated float optimized_execution_times = 24 [deprecated = true];
+  map<string, float> reference_trace_matched_execution_times = 21
+      [deprecated = true];
+  map<string, float> custom_trace_matched_execution_times = 22
+      [deprecated = true];
+  map<string, float> optimized_trace_matched_execution_times = 25
+      [deprecated = true];
+  optional bool custom_outputs_match_reference = 16 [deprecated = true];
+  optional CodeStatus reference_code_status = 8 [deprecated = true];
+  optional CodeStatus custom_code_status = 9 [deprecated = true];
+  optional CodeStatus input_generation_code_status = 28 [deprecated = true];
+  optional CodeStatus optimized_code_status = 35 [deprecated = true];
+  optional string reference_compile_error_message = 10 [deprecated = true];
+  optional string custom_compile_error_message = 11 [deprecated = true];
+  optional string optimized_compile_error_message = 34 [deprecated = true];
+  map<string, string> input_generation_compile_error_message = 29
+      [deprecated = true];
+}
+
+// A batch of items, so a whole suite is one file.
+message XLoopItems {
+  repeated XLoopItem items = 1;
+}
+
+// One input-generation config that a request asks to run, and how its result
+// counts.
+message ConfigSelector {
+  // How the result of the config counts.
+  enum Role {
+    // Not recorded. Read as ROLE_SCORED.
+    ROLE_UNSPECIFIED = 0;
+
+    // The config counts toward the score.
+    ROLE_SCORED = 1;
+
+    // The config runs and is reported, but does not count toward the score.
+    ROLE_REPORT_ONLY = 2;
+  }
+
+  // A key of `XLoopItem.input_generation_configs`.
+  optional string name = 1;
+
+  // How the result of the config counts.
+  optional Role role = 2;
+}
+
+// A request to run one candidate against one pinned item. Schema
+// "xloop_request.v1".
+message XLoopRequest {
+  // What the run is for.
+  enum Purpose {
+    // Not recorded.
+    PURPOSE_UNSPECIFIED = 0;
+
+    // Grade the candidate. The result can be scored.
+    PURPOSE_GRADE = 1;
+
+    // Try the candidate. The result is for information only.
+    PURPOSE_PROBE = 2;
+
+    // Run the baseline kernel and write a `BaselineRecord`. There is no
+    // candidate.
+    PURPOSE_CAPTURE = 3;
+  }
+
+  // The kind of accelerator that the run asks for.
+  enum Platform {
+    // Not recorded.
+    PLATFORM_UNSPECIFIED = 0;
+    PLATFORM_TPU = 1;
+    PLATFORM_GPU = 2;
+    PLATFORM_CPU = 3;
+  }
+
+  // "xloop_request.v1".
+  optional string schema = 1;
+
+  // The idempotency key of the request.
+  optional string request_id = 2;
+
+  // Where the item is: an XLoopItem in proto3 JSON, without `custom_code`.
+  optional string item_uri = 3;
+
+  // SHA-256 of the bytes at `item_uri`.
+  optional string item_sha256 = 4;
+
+  // The configs to run. Empty means every config, each one ROLE_SCORED.
+  repeated ConfigSelector configs = 5;
+
+  // Where the candidate source file is. Empty for PURPOSE_CAPTURE.
+  optional string candidate_uri = 6;
+
+  // SHA-256 of the bytes at `candidate_uri`.
+  optional string candidate_sha256 = 7;
+
+  // What the run is for.
+  optional Purpose purpose = 8;
+
+  // Where the `ScoringPolicy` textproto is. Empty means the engine default.
+  optional string policy_uri = 9;
+
+  // SHA-256 of the bytes at `policy_uri`.
+  optional string policy_sha256 = 10;
+
+  // The kind of accelerator that the run asks for.
+  optional Platform platform = 11;
+
+  // The accelerator, e.g. "tpu7x", "v6e", "h100" or "l4".
+  optional string accelerator = 12;
+
+  // The digest of the container image that runs the engine.
+  optional string image_digest = 13;
+
+  // The tenant that sent the request.
+  optional string tenant = 14;
+
+  // The slice shape that the run asks for, e.g. "2x2". It picks the entry of
+  // `XLoopItem.execution_environments` that lists it. Empty means the
+  // engine default.
+  optional string slice_shape = 15;
+}
+
+// The score of a result under one `ScoringPolicy`.
+message ScoreRecord {
+  // The name and version of the policy.
+  optional string policy_name = 1;
+  optional string policy_version = 2;
+
+  // Every gate of the policy passed.
+  optional bool passed = 3;
+
+  // The speedup, by the estimator and the basis of the policy, and its 95%
+  // interval.
+  optional double speedup = 4;
+  optional double speedup_ci_low = 5;
+  optional double speedup_ci_high = 6;
+
+  // The reward, by the reward formula of the policy.
+  optional double reward = 7;
+
+  // Other named metrics, e.g. a headroom score or a cross-platform ratio.
+  map<string, double> metrics = 8;
+
+  // The gates that failed, one per entry.
+  repeated string gate_failures = 9;
+}
+
+// The result of one `XLoopRequest`. Schema "kernel_result.v1".
+message KernelResult {
+  // Who is responsible for a failed run.
+  enum Blame {
+    // Not recorded.
+    BLAME_UNSPECIFIED = 0;
+
+    // The run did not fail.
+    BLAME_NONE = 1;
+
+    // The candidate caused the failure.
+    BLAME_CANDIDATE = 2;
+
+    // The infrastructure caused the failure.
+    BLAME_INFRA = 3;
+  }
+
+  // "kernel_result.v1".
+  optional string schema = 1;
+
+  // The request, as received.
+  XLoopRequest request = 2;
+
+  // The item, with the result fields filled in.
+  XLoopItem item = 3;
+
+  // Who is responsible for a failed run, and why. Only the scored configs
+  // decide `blame`. A failed `ROLE_REPORT_ONLY` config adds a line
+  // `<config>: report-only, does not count in the score: <who>: <reason>` to
+  // `blame_detail`, where `<who>` is "infrastructure" or "candidate".
+  optional Blame blame = 4;
+  optional string blame_detail = 5;
+
+  // Findings of the integrity checks, one per entry.
+  repeated string integrity_findings = 6;
+
+  // The version or build label of the engine.
+  optional string engine_build = 7;
+
+  // SHA-256 of the candidate, item, policy and baseline bytes that the run
+  // read.
+  optional string candidate_sha256 = 8;
+  optional string item_sha256 = 9;
+  optional string policy_sha256 = 10;
+  optional string baseline_sha256 = 11;
+
+  // The score. Set when a policy was applied.
+  ScoreRecord score = 12;
+
+  // Where the traces are, when they were kept.
+  optional string xprof_uri = 13;
+
+  // Other files that the run wrote.
+  repeated string artifact_uris = 14;
+
+  // The outcome as the service reports it, e.g. "OK", "REJECTED",
+  // "USER_ERROR", "CORRECTNESS_MISMATCH" or "INFRA_ERROR". Empty when no
+  // service ran the request.
+  optional string service_status = 15;
+
+  // The same request may succeed if it is sent again.
+  optional bool retryable = 16;
+
+  // The id of the performance record that the service stored.
+  optional string perf_id = 17;
+}
+
+// How far outputs are from the outputs of a float64 oracle.
+message OracleError {
+  // The largest absolute and relative error.
+  optional double max_abs = 1;
+  optional double max_rel = 2;
+
+  // Signal-to-quantization-noise ratio against the oracle, in dB.
+  optional double sqnr_db = 3;
+
+  // The distance in ULPs.
+  UlpReport ulp = 4;
+
+  // The oracle, e.g. "float64-reference".
+  optional string oracle = 5;
+
+  // Where and in which precision the oracle ran. Unset in a result from
+  // before the field existed, whose oracle ran on the CPU in float64.
+  optional OracleDevice device = 6;
+}
+
+// Where and in which precision the numerics oracle runs.
+enum OracleDevice {
+  // Not set. The engine picks the mode: `ORACLE_DEVICE_CPU_F64` when every
+  // floating-point output of the reference is float32 or wider (complex64 and
+  // complex128 count as wide), or when no output is floating-point, else
+  // `ORACLE_DEVICE_F32_HIGHEST`. A run with a baseline record or a host-prep
+  // item always uses `ORACLE_DEVICE_CPU_F64`.
+  ORACLE_DEVICE_UNSPECIFIED = 0;
+
+  // On the device that the roles run on, with floating-point inputs below
+  // 32 bits widened to float32, and matrix products and convolutions at the
+  // highest precision. Needs no host-made inputs, so it also runs on several
+  // hosts: each host runs the oracle in its own child.
+  ORACLE_DEVICE_F32_HIGHEST = 1;
+
+  // On the host CPU, in float64 (complex128 for complex inputs). A JAX item
+  // then runs on host-made inputs, on one host.
+  ORACLE_DEVICE_CPU_F64 = 2;
+}
+
+// How the outputs of a role compare with the golden outputs of a
+// `BaselineRecord`.
+message GoldenCompare {
+  // The outputs match the goldens within the item tolerances.
+  optional bool outputs_match = 1;
+
+  // The largest absolute and relative difference.
+  optional double max_abs = 2;
+  optional double max_rel = 3;
+
+  // Signal-to-quantization-noise ratio against the goldens, in dB.
+  optional double sqnr_db = 4;
+
+  // The distance in ULPs.
+  UlpReport ulp = 5;
+
+  // `RoleResult.input_sha256` equals `BaselineConfig.input_digest`.
+  optional bool input_digest_match = 6;
+
+  // The error of the baseline kernel against the float64 oracle, copied from
+  // `BaselineConfig.baseline_vs_oracle` at grade time.
+  OracleError baseline_oracle_error = 7;
+}
+
+// How a cross-platform time ratio is normalized.
+enum CrossNormalization {
+  // Not recorded. Read as CROSS_NORMALIZATION_NONE.
+  CROSS_NORMALIZATION_UNSPECIFIED = 0;
+
+  // The raw ratio of the median times.
+  CROSS_NORMALIZATION_NONE = 1;
+
+  // The ratio per chip.
+  CROSS_NORMALIZATION_PER_CHIP = 2;
+
+  // The ratio per dollar of accelerator cost.
+  CROSS_NORMALIZATION_PER_DOLLAR = 3;
+}
+
+// The candidate time against the baseline time on another platform.
+message CrossPlatform {
+  // The platform and accelerator of the baseline, e.g. PLATFORM_GPU and
+  // "h100".
+  optional XLoopRequest.Platform baseline_platform = 1;
+  optional string baseline_accelerator = 2;
+
+  // The median time of the baseline and of the candidate, in microseconds.
+  optional double baseline_median_us = 3;
+  optional double candidate_median_us = 4;
+
+  // `baseline_median_us / candidate_median_us`. Above 1 means that the
+  // candidate is faster.
+  optional double ratio = 5;
+
+  // Unpaired bootstrap 95% interval on `ratio`.
+  optional double ratio_ci_low = 6;
+  optional double ratio_ci_high = 7;
+
+  // How `ratio` is normalized.
+  optional CrossNormalization normalization = 8;
+}
+
+// The baseline of one input-generation config.
+message BaselineConfig {
+  // A key of `XLoopItem.input_generation_configs`.
+  optional string name = 1;
+
+  // SHA-256 of the inputs, made on the host. The bits are the same on every
+  // platform.
+  optional string input_digest = 2;
+
+  // Where the golden outputs are, with leaf names, dtypes and shapes.
+  optional string golden_outputs_uri = 3;
+
+  // SHA-256 of the bytes at `golden_outputs_uri`.
+  optional string golden_outputs_sha256 = 4;
+
+  // The baseline device time of each sample, in microseconds.
+  repeated float device_us = 5;
+
+  // The error of the baseline kernel against the float64 oracle.
+  OracleError baseline_vs_oracle = 6;
+}
+
+// A baseline kernel on another platform, captured once and pinned. Schema
+// "baseline_record.v1".
+message BaselineRecord {
+  // "baseline_record.v1".
+  optional string schema = 1;
+
+  // The platform and accelerator, e.g. PLATFORM_GPU and "h100".
+  optional XLoopRequest.Platform platform = 2;
+  optional string accelerator = 3;
+
+  // Where the baseline kernel source is, and its SHA-256.
+  optional string kernel_source_uri = 4;
+  optional string kernel_source_sha256 = 5;
+
+  // The repository, commit, path and license of the baseline kernel.
+  optional string provenance = 6;
+
+  // The baseline of each config.
+  repeated BaselineConfig configs = 7;
+
+  // The `XLoopRequest.request_id` of the capture run.
+  optional string capture_request_id = 8;
+
+  // The version or build label of the engine that captured the record.
+  optional string engine_build = 9;
+
+  // The software and hardware of the capture run.
+  RunEnvironment environment = 10;
+}
+
+// How a result is scored. Schema "scoring_policy.v1".
+message ScoringPolicy {
+  // How the per-sample ratios become one speedup.
+  enum Estimator {
+    // Not recorded. Read as ESTIMATOR_MEDIAN_PAIRED_RATIO.
+    ESTIMATOR_UNSPECIFIED = 0;
+
+    // The median of the paired per-sample ratios.
+    ESTIMATOR_MEDIAN_PAIRED_RATIO = 1;
+
+    // The geometric mean of the paired per-sample ratios.
+    ESTIMATOR_GEOMEAN_PAIRED_RATIO = 2;
+  }
+
+  // What the candidate is compared with.
+  enum Basis {
+    // Not recorded. Read as BASIS_REFERENCE.
+    BASIS_UNSPECIFIED = 0;
+
+    // The reference role.
+    BASIS_REFERENCE = 1;
+
+    // The optimized role.
+    BASIS_OPTIMIZED = 2;
+
+    // The `BaselineRecord` of the item.
+    BASIS_BASELINE_RECORD = 3;
+  }
+
+  // How the configs become one score.
+  enum ConfigCombine {
+    // Not recorded. Read as CONFIG_COMBINE_GEOMEAN_EQUAL_WEIGHT.
+    CONFIG_COMBINE_UNSPECIFIED = 0;
+
+    // The geometric mean over the configs, with the same weight for each.
+    CONFIG_COMBINE_GEOMEAN_EQUAL_WEIGHT = 1;
+
+    // The samples of all configs, pooled.
+    CONFIG_COMBINE_POOLED_SAMPLES = 2;
+  }
+
+  // How many samples to take.
+  message SampleBounds {
+    // The least and the most paired samples. The defaults are 10 and 100.
+    optional int32 min_pairs = 1;
+    optional int32 max_pairs = 2;
+
+    // The warmup runs before each block of samples. The default is 2.
+    optional int32 warmups_per_block = 3;
+
+    // Stop adding pairs when the interval half-width is below this. The
+    // default is the noise band.
+    optional double ci_target = 4;
+  }
+
+  // The checks that a candidate must pass.
+  message Gates {
+    // The outputs must match the reference within the item tolerances. The
+    // default is true.
+    optional bool allclose = 1;
+
+    // The largest ULP distance allowed. Unset means no ULP gate.
+    optional int64 max_ulp = 2;
+
+    // An SQNR gate with this explicit floor, in dB: the run measures the SQNR
+    // report, enforced and strict, and the gate passes only when the report
+    // passes. Unset means no explicit floor.
+    optional double min_sqnr_db = 3;
+
+    // An item on one chip must use one TensorCore.
+    optional bool single_core = 4;
+
+    // The candidate oracle error must be at most this times the baseline
+    // oracle error, plus `golden_error_abs_floor`. Both errors are
+    // `OracleError.max_abs`. The default is 2.0.
+    optional double golden_error_ratio_max = 5;
+
+    // A ULP report must be present. The default is false.
+    optional bool require_ulp_report = 6;
+
+    // The absolute error that the oracle-error gate always allows. The
+    // default is 0.
+    optional double golden_error_abs_floor = 7;
+
+    // An SQNR gate with the automatic floor of each output leaf's dtype, as
+    // `min_sqnr_db` does with an explicit one. Do not set both.
+    optional bool min_sqnr_db_auto = 8;
+
+    // A relative SQNR gate, in dB. The SQNR of the candidate against the
+    // oracle (`RoleResult.oracle_error.sqnr_db`) may be at most this much
+    // below the SQNR of the reference against the same oracle. The oracle is
+    // `XLoopItem.oracle_code`, or the reference when the item has none, run
+    // where `XLoopItem.oracle_device` says. Two roles measured against
+    // different oracles fail the gate. A measured drop beyond the limit also
+    // makes the candidate's outputs wrong: the result blames the candidate.
+    // Unset means no relative gate.
+    optional double max_sqnr_drop_db_vs_reference = 9;
+  }
+
+  // What a failed or timed-out run gets.
+  message Failure {
+    // The speedup and the reward of a failed run, e.g. 0.0.
+    optional double speedup_on_failure = 1;
+    optional double reward_on_failure = 2;
+
+    // The time limit of a run, in seconds.
+    optional double timeout_s = 3;
+
+    // A timeout is blamed on the infrastructure when the reference is slow.
+    // The default is true.
+    optional bool timeout_is_infra_if_reference_slow = 4;
+  }
+
+  // How the speedup becomes a reward.
+  message Reward {
+    // The name of the formula: "none", "headroom_log" or "target_ratio".
+    optional string formula = 1;
+
+    // The parameters of the formula, by name.
+    map<string, double> params = 2;
+  }
+
+  // "scoring_policy.v1".
+  optional string schema = 1;
+
+  // The name and version of the policy.
+  optional string name = 2;
+  optional string version = 3;
+
+  // How many samples to take.
+  SampleBounds samples = 4;
+
+  // The checks that a candidate must pass.
+  Gates gates = 5;
+
+  // What a failed or timed-out run gets.
+  Failure failure = 6;
+
+  // How the per-sample ratios become one speedup.
+  optional Estimator estimator = 7;
+
+  // What the candidate is compared with.
+  optional Basis basis = 8;
+
+  // How the configs become one score.
+  optional ConfigCombine config_combine = 9;
+
+  // Score from the low end of the interval, not from the point estimate.
+  optional bool score_from_ci_low = 10;
+
+  // The target speedup of each config, by config name.
+  map<string, double> config_targets = 11;
+
+  // How the speedup becomes a reward.
+  Reward reward = 12;
+
+  // How a cross-platform ratio is normalized.
+  optional CrossNormalization cross_normalization = 13;
+
+  // The noise band. The default is the engine rule, clamped to [0.02, 0.10].
+  optional double noise_band = 14;
+
+  // The smallest noise band of a chip family, keyed by family: "v6e",
+  // "tpu7x", or the accelerator name of `XLoopRequest.accelerator`. The
+  // verdict uses at least this band for a result measured on that family,
+  // even when `noise_band` or the engine rule gives a narrower one. A family
+  // that is not listed uses the engine default for it, which comes from
+  // repeated runs of a kernel against itself.
+  map<string, double> chip_noise_bands = 15;
+}
+

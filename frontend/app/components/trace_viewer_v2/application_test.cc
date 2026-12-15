@@ -8,15 +8,19 @@
 #include <cstddef>
 #include <cstdint>
 #include <string>
+#include <utility>
+#include <vector>
 
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 #include "absl/algorithm/container.h"
 #include "absl/strings/string_view.h"
 #include "imgui.h"
+#include "frontend/app/components/trace_viewer_v2/color/colors.h"
 #include "frontend/app/components/trace_viewer_v2/imgui_webgpu_backend.h"
 #include "frontend/app/components/trace_viewer_v2/timeline/constants.h"
 #include "frontend/app/components/trace_viewer_v2/timeline/timeline.h"
+#include "frontend/app/components/trace_viewer_v2/trace_helper/trace_event.h"
 
 namespace traceviewer {
 namespace {
@@ -264,6 +268,100 @@ TEST_F(ApplicationTest, NavigationPreferenceSettersSafeWhenUninitialized) {
   app.SetSmoothNavigationEnabled(false);
   app.SetNavigationAccelerationEnabled(false);
   app.SetMouseWheelZoomSpeed(0.01f);
+}
+
+TEST_F(ApplicationTest, ZoomMipMultiSliceOverflowDoesNotLeakDynamicGpuSlots) {
+  ImGui::CreateContext();
+  ImGuiIO& io = ImGui::GetIO();
+  io.DisplaySize = ImVec2(1920.0f, 800.0f);
+  io.DeltaTime = 0.1f;
+  io.Fonts->Build();
+
+  ImGui_ImplWGPU_SetHeadlessFlameBatchMode(true);
+  ImGui_ImplWGPU_ResetDynamicFlameInstances();
+
+  ColorPalette palette = ColorPalette::Default();
+  Timeline timeline(palette);
+
+  FlameChartTimelineData data;
+  data.all_levels_start_sorted = true;
+  data.interned_string_pool = {"", "wasm_zoom_op"};
+  data.groups = {
+      Group{.type = Group::Type::kFlame,
+            .name = "Process 1",
+            .start_level = 0,
+            .nesting_level = kProcessNestingLevel,
+            .expanded = true,
+            .child_indices = {1},
+            .level_count = 1,
+            .has_children = true,
+            .pid = 1},
+      Group{.type = Group::Type::kFlame,
+            .name = "Thread 1",
+            .start_level = 0,
+            .nesting_level = kThreadNestingLevel,
+            .expanded = true,
+            .parent_index = 0,
+            .level_count = 1,
+            .pid = 1,
+            .tid = 1,
+            .local_name_ids = {1u},
+            .name_offset = 0},
+  };
+
+  constexpr int kNumEvents = 24000;
+  data.ReservePacked(kNumEvents);
+  for (int i = 0; i < kNumEvents; ++i) {
+    data.packed_start_ps_.PushBack(static_cast<uint64_t>(i) * 2'500'000ULL);
+    data.packed_total_ps_.PushBack(1'500'000ULL);
+    data.compact_name_u16_.push_back(0u);
+  }
+  data.level_offsets = {0, kNumEvents};
+
+  timeline.set_data_time_range({0.0, 60000.0});
+  timeline.SetTimelineData(std::move(data));
+
+  auto draw_frame = [&]() {
+    ImGui::NewFrame();
+    timeline.Draw();
+    ImGui::Render();
+  };
+
+  // 1. Single-slice zero-copy fast path under WASM (chunk 0 only of 8,192-bin
+  // tier at 1000px viewport).
+  io.DisplaySize = ImVec2(1000.0f, 800.0f);
+  timeline.SetVisibleRange({0.0, 6000.0}, /*animate=*/false);
+  draw_frame();
+  EXPECT_EQ(timeline.zoom_mip_cache_misses_for_test(), 1u);
+  EXPECT_GT(ImGui_ImplWGPU_GetDynamicFlameInstanceCount(), 500u);
+  EXPECT_LE(ImGui_ImplWGPU_GetDynamicFlameInstanceCount(), 1024u);
+  EXPECT_EQ(timeline.dynamic_raw_flame_instances_count_for_test(), 0u);
+
+  // 2. Multi-slice coalesced success path (~2,048 tiles across 2 chunks).
+  io.DisplaySize = ImVec2(1920.0f, 800.0f);
+  ImGui_ImplWGPU_ResetDynamicFlameInstances();
+  timeline.SetVisibleRange({0.0, 15000.0}, /*animate=*/false);
+  draw_frame();
+  const size_t two_chunk_count = ImGui_ImplWGPU_GetDynamicFlameInstanceCount();
+  EXPECT_GT(two_chunk_count, 1800u);
+  EXPECT_LT(two_chunk_count, 2300u);
+
+  // 3. Multi-slice overflow must not leak slice-0 slots when slice 0 (~1,024)
+  // fits in remaining headroom (1,200) but the combined 2-chunk draw (~2,048)
+  // exceeds `kMaxDynamicGpuFlameInstances`.
+  ImGui_ImplWGPU_ResetDynamicFlameInstances();
+  constexpr size_t kPrefillCount = kMaxDynamicGpuFlameInstances - 1200;
+  std::vector<ImGui_ImplWGPU_FlameInstance> prefill(kPrefillCount);
+  ASSERT_EQ(ImGui_ImplWGPU_AppendDynamicFlameInstances(prefill.data(),
+                                                       prefill.size()),
+            0u);
+  ASSERT_EQ(ImGui_ImplWGPU_GetDynamicFlameInstanceCount(), kPrefillCount);
+
+  draw_frame();
+  EXPECT_EQ(ImGui_ImplWGPU_GetDynamicFlameInstanceCount(), kPrefillCount);
+  EXPECT_TRUE(timeline.emitted_gpu_flame_batches_for_test().empty());
+
+  ImGui_ImplWGPU_SetHeadlessFlameBatchMode(false);
 }
 
 TEST_F(ApplicationTest, HeadlessWebGpuFlameBufferTracksOffsetsCapsAndBatches) {

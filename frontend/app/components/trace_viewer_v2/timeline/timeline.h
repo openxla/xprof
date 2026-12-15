@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <iterator>
 #include <limits>
+#include <list>
 #include <map>
 #include <optional>
 #include <string>
@@ -19,6 +20,7 @@
 #include "absl/base/nullability.h"
 #include "absl/container/flat_hash_map.h"
 #include "absl/container/flat_hash_set.h"
+#include "absl/container/inlined_vector.h"
 #include "absl/functional/any_invocable.h"
 #include "absl/functional/function_ref.h"
 #include "absl/strings/str_cat.h"
@@ -1867,6 +1869,9 @@ class Timeline {
   void set_max_dynamic_gpu_flame_instances_for_test(size_t max_instances) {
     max_dynamic_gpu_flame_instances_for_test_ = max_instances;
   }
+  uint32_t dynamic_flame_test_offset_for_test() const {
+    return dynamic_flame_test_offset_;
+  }
   const std::vector<GpuFlameBatch>& emitted_gpu_flame_batches_for_test() const {
     return emitted_gpu_flame_batches_;
   }
@@ -1977,6 +1982,7 @@ class Timeline {
       UploadGpuFlameInstances();
     }
   }
+  void build_level_mip_pyramids_for_test() { BuildLevelMipPyramids(); }
   size_t mip_local_color_lut_capacity_for_test() const {
     return mip_local_color_lut_.capacity();
   }
@@ -2055,6 +2061,20 @@ class Timeline {
                                        ImDrawList* absl_nonnull draw_list);
   ImU32 get_event_color_for_test(int event_index) const {
     return GetEventColor(event_index);
+  }
+  size_t zoom_mip_cache_bytes_for_test() const {
+    return zoom_mip_cached_bytes_;
+  }
+  size_t zoom_mip_cache_hits_for_test() const { return zoom_mip_cache_hits_; }
+  size_t zoom_mip_cache_misses_for_test() const {
+    return zoom_mip_cache_misses_;
+  }
+  void set_max_zoom_mip_cache_bytes_for_test(size_t max_bytes) {
+    max_zoom_mip_cache_bytes_ = max_bytes;
+    ClearZoomMipCache();
+  }
+  bool build_zoom_mip_chunk_for_test(int lvl, int zoom_tier, int chunk_idx) {
+    return GetOrBuildZoomMipChunk(lvl, zoom_tier, chunk_idx) != nullptr;
   }
   void clear_host_gpu_flame_instances_for_test();
   void ExpandAllGroupsForTest() {
@@ -2839,6 +2859,31 @@ class Timeline {
   // dense tracks stay O(viewport) rather than O(N).
   static constexpr size_t kMaxRawEventsForLevelUtilization =
       8 * static_cast<size_t>(kMipBinCounts[0]);
+  static constexpr size_t kMinEventsForZoomMip = 256;
+  static constexpr int kZoomMipChunkBins = 1024;
+  static constexpr int kNumZoomMipTiers = 7;
+  static constexpr std::array<int, kNumZoomMipTiers> kZoomMipBinCounts = {
+      262144, 131072, 65536, 32768, 16384, 8192, 4096};
+  static_assert(kZoomMipChunkBins > 0);
+  static_assert(kNumZoomMipTiers > 0 && kNumZoomMipTiers <= 16);
+  static_assert([]() constexpr {
+    for (int t = 0; t < kNumZoomMipTiers; ++t) {
+      if (kZoomMipBinCounts[t] <= 0 ||
+          kZoomMipBinCounts[t] % kZoomMipChunkBins != 0) {
+        return false;
+      }
+      if (t > 0 && kZoomMipBinCounts[t - 1] <= kZoomMipBinCounts[t]) {
+        return false;
+      }
+    }
+    return kZoomMipBinCounts[0] / kZoomMipChunkBins <= 0xFFFF;
+  }());
+  static constexpr size_t kMaxZoomMipCacheBytes = 8u * 1024u * 1024u;
+  // Maximum number of zoom-MIP chunks selected or drawn for a single level.
+  static constexpr size_t kMaxZoomMipChunksPerLevelDraw = 16u;
+  // Cap remembered oversized chunk keys so tiny cache budgets cannot grow the
+  // rejection set unboundedly before `ClearZoomMipCache()`.
+  static constexpr size_t kMaxZoomMipOversizedKeys = 256u;
   std::vector<LevelMipPyramid> level_mip_pyramids_;
 
   struct CachedGpuFlameInstance {
@@ -2867,6 +2912,46 @@ class Timeline {
     };
   }
 
+  struct ZoomMipCacheKey {
+    int lvl = 0;
+    int zoom_tier = 0;
+    int chunk_idx = 0;
+
+    bool operator==(const ZoomMipCacheKey& other) const {
+      return lvl == other.lvl && zoom_tier == other.zoom_tier &&
+             chunk_idx == other.chunk_idx;
+    }
+
+    template <typename H>
+    friend H AbslHashValue(H h, const ZoomMipCacheKey& k) {
+      return H::combine(std::move(h), k.lvl, k.zoom_tier, k.chunk_idx);
+    }
+  };
+
+  struct ZoomMipEntry {
+    static constexpr size_t kEntryOverheadBytes = 96;
+    ZoomMipCacheKey key;
+    bool max_end_monotonic = true;
+    Microseconds max_dom_dur = 0.0;
+    std::vector<LevelMipTile> tiles;
+    std::vector<CachedGpuFlameInstance> gpu_instances;
+    std::vector<uint16_t> text_candidate_indices;
+
+    size_t ByteFootprint() const {
+      return kEntryOverheadBytes + tiles.capacity() * sizeof(LevelMipTile) +
+             gpu_instances.capacity() * sizeof(CachedGpuFlameInstance) +
+             text_candidate_indices.capacity() * sizeof(uint16_t);
+    }
+  };
+  std::list<ZoomMipEntry> zoom_mip_lru_;
+  absl::flat_hash_map<ZoomMipCacheKey, std::list<ZoomMipEntry>::iterator>
+      zoom_mip_map_;
+  absl::flat_hash_set<ZoomMipCacheKey> zoom_mip_oversized_keys_;
+  size_t max_zoom_mip_cache_bytes_ = kMaxZoomMipCacheBytes;
+  size_t zoom_mip_cached_bytes_ = 0;
+  size_t zoom_mip_cache_hits_ = 0;
+  size_t zoom_mip_cache_misses_ = 0;
+  std::vector<LevelMipTile> zoom_visible_tiles_scratch_;
   std::vector<ImU32> mip_local_color_lut_;
   const Group* mip_local_color_lut_group_ = nullptr;
   uint64_t mip_local_color_lut_palette_version_ =
@@ -2880,10 +2965,13 @@ class Timeline {
   struct MipTileDrawRequest {
     int group_index = -1;
     int global_level = -1;
-    const Group* group = nullptr;
+    const Group* absl_nullable group = nullptr;
     absl::Span<const LevelMipTile> tiles;
     absl::Span<const Microseconds> prefix_max_ends;
     uint32_t static_gpu_offset = UINT32_MAX;
+    // Requires `prefix_max_ends` to be empty so every visible tile satisfies
+    // `tile.max_end >= visible_start_time`.
+    bool stream_to_dynamic_gpu = false;
     Microseconds level_max_duration = 0.0;
     bool raw_events_compacted = false;
     size_t first_idx = 0;
@@ -2897,7 +2985,13 @@ class Timeline {
     Pixel padding_bottom = 0.0f;
     Microseconds visible_start_time = 0.0;
     Microseconds visible_end_time = 0.0;
-    ImDrawList* draw_list = nullptr;
+    ImDrawList* absl_nullable draw_list = nullptr;
+    bool tiles_already_clipped = false;
+  };
+  struct ZoomMipChunkDrawRequest {
+    MipTileDrawRequest tile_request;
+    LevelEventsView events;
+    Microseconds max_bin_w = 0.0;
   };
   struct DynamicGpuLevelDrawRequest {
     int group_index = -1;
@@ -2936,14 +3030,90 @@ class Timeline {
     size_t num_levels = 0;
   };
   StaticGpuUploadBounds GetStaticGpuUploadBounds() const;
+  struct MipRowGeometry {
+    Pixel y_top = 0.0f;
+    Pixel y_bottom = 0.0f;
+    ImVec2 mouse_pos{};
+    bool row_hovered_y = false;
+  };
+
+  static MipRowGeometry ComputeMipRowGeometry(
+      const MipTileDrawRequest& request);
+  void UpdateHoveredMipTile(const LevelMipTile& tile,
+                            const MipTileDrawRequest& request, Pixel mouse_x,
+                            HoveredTileState& hovered) const;
+  bool PassesMipTileReductionGate(const MipTileDrawRequest& request,
+                                  size_t visible_tile_count,
+                                  bool use_dynamic_gpu_threshold) const;
   absl::Span<const ImU32> EnsureMipLocalColorLut(
       const MipColorLookupOptions& options);
+  void ClearZoomMipCache();
+  // Context for scanning packed level columns and resolving colors when
+  // building static or zoom-chunk MIP tiles.
+  struct MipLevelScanContext {
+    uint64_t origin_ps = 0;
+    bool level_non_overlapping = false;
+    absl::Span<const PackedUint48Column::OverflowEntry> start_ov;
+    absl::Span<const EscapeCodedPsColumn::OverflowEntry> dur_ov;
+    const PackedUint48Column::OverflowEntry* it_s = nullptr;
+    const EscapeCodedPsColumn::OverflowEntry* it_d = nullptr;
+    bool can_use_group_names = false;
+    bool wide_names = false;
+    size_t group_start_idx = 0;
+    size_t group_name_offset = 0;
+    absl::Span<const ImU32> colors;
+    absl::Span<const ImU32> local_color_lut;
+  };
+  MipLevelScanContext MakeMipLevelScanContext(
+      int lvl, const Group* absl_nullable lvl_group, size_t scan_begin,
+      const LevelMipPyramid& pyramid);
+  ZoomMipEntry BuildZoomMipEntry(const ZoomMipCacheKey& key,
+                                 const LevelMipPyramid& pyramid);
+  // Inserts `new_entry` into the zoom-MIP LRU cache, tracking oversized keys
+  // and keeping `pinned_front_count` MRU entries pinned against self-eviction.
+  const ZoomMipEntry* absl_nullable InsertZoomMipEntry(
+      ZoomMipEntry new_entry, size_t pinned_front_count);
+  // Returns the cached or newly built zoom-MIP chunk, or nullptr if ineligible
+  // or exceeding `max_zoom_mip_cache_bytes_` while keeping `pinned_front_count`
+  // MRU entries pinned against self-eviction.
+  const ZoomMipEntry* absl_nullable GetOrBuildZoomMipChunk(
+      int lvl, int zoom_tier, int chunk_idx, size_t pinned_front_count = 0);
   void DrawMipSelectedAndHoveredOverlays(const MipTileDrawRequest& request,
                                          const HoveredTileState& hovered);
   size_t CountOverlappingEventsUpTo(int global_level, size_t first_idx,
                                     size_t last_idx,
                                     Microseconds visible_start_time,
                                     size_t limit) const;
+  enum class MonotonicZoomGpuResult {
+    kRendered,
+    kRejected,
+    kFallbackToTiles,
+  };
+  struct ZoomMipChunkSelection {
+    int zoom_tier = -1;
+    int c_vis_first = 0;
+    int c_vis_last = 0;
+    absl::InlinedVector<int, kMaxZoomMipChunksPerLevelDraw> chunk_indices;
+  };
+  struct ZoomMipChunkSlice {
+    const ZoomMipEntry* entry = nullptr;
+    size_t first_tile = 0;
+    size_t last_tile = 0;
+  };
+  ZoomMipChunkSelection SelectZoomMipChunks(
+      const LevelMipPyramid& pyramid,
+      const ZoomMipChunkDrawRequest& request) const;
+  MonotonicZoomGpuResult TryDrawMonotonicZoomMipChunksGpu(
+      const ZoomMipChunkDrawRequest& request,
+      const ZoomMipChunkSelection& selection,
+      absl::Span<const ZoomMipEntry* const> entries);
+  void DrawZoomMipSliceTextCandidates(
+      const ZoomMipChunkDrawRequest& request,
+      absl::Span<const ZoomMipChunkSlice> slices, int hovered_dom_idx);
+  void CollectZoomVisibleTiles(const ZoomMipChunkDrawRequest& request,
+                               const ZoomMipChunkSelection& selection,
+                               absl::Span<const ZoomMipEntry* const> entries);
+  bool TryDrawZoomMipChunksForLevel(const ZoomMipChunkDrawRequest& request);
   bool TryDrawMipTilesForLevel(const MipTileDrawRequest& request);
   // Returns a non-owning pointer invalidated by subsequent mutations to
   // `process_utilization_pyramids_`.

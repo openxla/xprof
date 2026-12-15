@@ -12,6 +12,7 @@
 #include "absl/algorithm/container.h"
 #include "absl/base/nullability.h"
 #include "absl/base/optimization.h"
+#include "absl/container/inlined_vector.h"
 #include "absl/functional/function_ref.h"
 #include "absl/log/check.h"
 #include "absl/strings/string_view.h"
@@ -553,21 +554,6 @@ inline VisibleLevelRange FindVisibleLevelRange(bool contiguous,
   };
 }
 
-struct MipLevelScanContext {
-  uint64_t origin_ps = 0;
-  bool level_non_overlapping = false;
-  absl::Span<const PackedUint48Column::OverflowEntry> start_ov;
-  absl::Span<const EscapeCodedPsColumn::OverflowEntry> dur_ov;
-  const PackedUint48Column::OverflowEntry* it_s = nullptr;
-  const EscapeCodedPsColumn::OverflowEntry* it_d = nullptr;
-  bool can_use_group_names = false;
-  bool wide_names = false;
-  size_t group_start_idx = 0;
-  size_t group_name_offset = 0;
-  absl::Span<const ImU32> colors;
-  absl::Span<const ImU32> local_color_lut;
-};
-
 struct PackedOverflowCursors {
   absl::Span<const PackedUint48Column::OverflowEntry> start_ov;
   absl::Span<const EscapeCodedPsColumn::OverflowEntry> dur_ov;
@@ -594,37 +580,117 @@ inline PackedOverflowCursors InitPackedOverflowCursors(
   };
 }
 
-inline MipLevelScanContext BuildMipLevelScanContext(
-    const FlameChartTimelineData& data, int lvl, const Group* lvl_group,
-    size_t scan_begin, bool can_use_group_names, bool wide_names,
-    absl::Span<const ImU32> entry_colors,
-    absl::Span<const ImU32> local_color_lut) {
-  DCHECK_GE(lvl, 0);
-  const PackedOverflowCursors cursors =
-      InitPackedOverflowCursors(data, scan_begin);
-  return MipLevelScanContext{
-      .origin_ps = data.time_origin_ps,
-      .level_non_overlapping =
-          static_cast<size_t>(lvl) < data.level_stats.size() &&
-          data.level_stats[lvl].non_overlapping,
-      .start_ov = cursors.start_ov,
-      .dur_ov = cursors.dur_ov,
-      .it_s = cursors.it_s,
-      .it_d = cursors.it_d,
-      .can_use_group_names = can_use_group_names,
-      .wide_names = wide_names,
-      .group_start_idx =
-          can_use_group_names ? data.level_offsets[lvl_group->start_level] : 0,
-      .group_name_offset = can_use_group_names ? lvl_group->name_offset : 0,
-      .colors = entry_colors,
-      .local_color_lut = local_color_lut,
+inline Timeline::GpuFlameBatch MakeMipGpuFlameBatch(
+    uint32_t first_instance, uint32_t instance_count,
+    Microseconds visible_start_us, double px_per_time_unit, ImVec2 pos,
+    Pixel timeline_width, Pixel y_top, Pixel y_bottom, bool is_dynamic) {
+  return Timeline::GpuFlameBatch{
+      .first_instance = first_instance,
+      .instance_count = instance_count,
+      .visible_start_us = visible_start_us,
+      .px_per_us = static_cast<float>(px_per_time_unit),
+      .screen_x_offset = pos.x,
+      .timeline_width = timeline_width,
+      .y_top = y_top,
+      .y_bottom = y_bottom,
+      .min_width_px = kEventMinimumDrawWidth,
+      .padding_right_px = 0.0f,
+      .alpha_multiplier = 1.0f,
+      .is_dynamic = is_dynamic,
   };
 }
 
-struct MipBuilderState {
-  bool active = false;
-  int num_bins = 0;
-  double inv_bin_width = 0.0;
+// Returns the visible `[first, last)` tile range for a monotonic zoom-MIP
+// chunk. Strictly interior visible chunks include every tile without searching.
+inline internal::TileSliceRange VisibleZoomChunkTileRange(
+    absl::Span<const Timeline::LevelMipTile> tiles, int chunk_idx,
+    int c_vis_first, int c_vis_last, Microseconds visible_start_time,
+    Microseconds visible_end_time) {
+  if (chunk_idx > c_vis_first && chunk_idx < c_vis_last) {
+    return internal::TileSliceRange{.first = 0, .last = tiles.size()};
+  }
+  return internal::FindVisibleTileRange(tiles, visible_start_time,
+                                        visible_end_time);
+}
+
+// Computes the opaque blended tile color from weighted RGB channel sums.
+inline ImU32 BlendTileColor(double r_sum, double g_sum, double b_sum,
+                            double weight_sum) {
+  const uint32_t r =
+      static_cast<uint32_t>(std::clamp(r_sum / weight_sum, 0.0, 255.0));
+  const uint32_t g =
+      static_cast<uint32_t>(std::clamp(g_sum / weight_sum, 0.0, 255.0));
+  const uint32_t b =
+      static_cast<uint32_t>(std::clamp(b_sum / weight_sum, 0.0, 255.0));
+  return IM_COL32(r, g, b, 255);
+}
+
+struct PageBinRunResult {
+  size_t run_end = 0;
+  uint64_t last_rel_ps = 0;
+  uint64_t last_end_rel_ps = 0;
+  uint64_t dur_sum_ps = 0;
+};
+
+// Consumes a contiguous, overflow-free, non-overlapping page run falling within
+// `safe_end_rel_ps` and updates `run_accum`. Returns `run_end == run_begin` if
+// no events in the run qualify.
+template <typename ScanCtx>
+inline PageBinRunResult ConsumeNonOverlappingPageBinRun(
+    size_t page_base_idx, size_t run_begin, uint32_t page_end_idx,
+    uint64_t safe_end_rel_ps, const uint32_t* lo_ptr, const uint16_t* hi_ptr,
+    const uint32_t* dur_ptr, const PageColorLookup& color_lookup,
+    ScanCtx& scan_ctx,
+    absl::FunctionRef<ImU32(int)> fallback_color_fn,
+    PageBinRunAccum& run_accum) {
+  const size_t ov_end = NextOverflowFreePageEnd(
+      page_base_idx, run_begin, page_end_idx, scan_ctx.start_ov,
+      scan_ctx.dur_ov, scan_ctx.it_s, scan_ctx.it_d);
+  const size_t run_end =
+      FindPageBinRunEnd(lo_ptr, hi_ptr, run_begin, ov_end, safe_end_rel_ps);
+  if (run_end <= run_begin) {
+    return PageBinRunResult{.run_end = run_begin};
+  }
+  const size_t last_k = run_end - 1;
+  const uint64_t first_rel_ps = ReadInlineRelPs(lo_ptr, hi_ptr, run_begin);
+  const uint64_t last_rel_ps = ReadInlineRelPs(lo_ptr, hi_ptr, last_k);
+  const uint64_t last_end_rel_ps = last_rel_ps + dur_ptr[last_k];
+  DCHECK_GE(last_end_rel_ps, first_rel_ps);
+  const uint64_t span_cap_ps = last_end_rel_ps - first_rel_ps;
+  const uint64_t dur_sum_ps = AccumulateNonOverlappingPageBinRun(
+      page_base_idx, run_begin, run_end, span_cap_ps, dur_ptr, color_lookup,
+      fallback_color_fn, run_accum);
+  DCHECK_LE(last_end_rel_ps,
+            std::numeric_limits<uint64_t>::max() - scan_ctx.origin_ps);
+  return PageBinRunResult{
+      .run_end = run_end,
+      .last_rel_ps = last_rel_ps,
+      .last_end_rel_ps = last_end_rel_ps,
+      .dur_sum_ps = dur_sum_ps,
+  };
+}
+
+// Returns the first offset in `events` whose clamped bin is `>= target_bin`,
+// assuming `events` is sorted by event start time.
+inline size_t FindFirstEventIndexAtOrAfterBin(
+    const FlameChartTimelineData& data, LevelEventsView events,
+    Microseconds level_min_ts, double inv_bin_width, int num_bins,
+    int target_bin) {
+  const size_t total_events = data.total_events();
+  return events.PartitionPoint([&](int ev_idx) {
+    if (ev_idx < 0 || static_cast<size_t>(ev_idx) >= total_events) {
+      return false;
+    }
+    const Microseconds s_mid = data.EntryStartUs(static_cast<size_t>(ev_idx));
+    return ClampBinIndex((s_mid - level_min_ts) * inv_bin_width, num_bins) <
+           target_bin;
+  });
+}
+
+// Shared tile-accumulation state used by both static MIP pyramids and dynamic
+// zoom-MIP chunks so occupancy, dominant-event, and color-blending rules stay
+// defined in one place.
+struct MipTileAccumCore {
   int current_bin = -1;
   Microseconds dom_dur = -1.0;
   double occ_dur = 0.0;
@@ -633,23 +699,6 @@ struct MipBuilderState {
   double g_sum = 0.0;
   double b_sum = 0.0;
 };
-
-inline void FinalizeMipBuilderTile(
-    Timeline::LevelMipPyramid& pyramid,
-    MipBuilderState states[Timeline::LevelMipPyramid::kNumMipLevels], int m) {
-  Timeline::LevelMipLevel& mip = pyramid.levels[m];
-  if (mip.tiles.empty()) return;
-  Timeline::LevelMipTile& tile = mip.tiles.back();
-  const MipBuilderState& st = states[m];
-  tile.total_occupied_dur = static_cast<float>(st.occ_dur);
-  const uint32_t r =
-      static_cast<uint32_t>(std::clamp(st.r_sum / st.weight_sum, 0.0, 255.0));
-  const uint32_t g =
-      static_cast<uint32_t>(std::clamp(st.g_sum / st.weight_sum, 0.0, 255.0));
-  const uint32_t b =
-      static_cast<uint32_t>(std::clamp(st.b_sum / st.weight_sum, 0.0, 255.0));
-  tile.blended_color = IM_COL32(r, g, b, 255);
-}
 
 struct MipTileContribution {
   Microseconds min_start = 0.0;
@@ -665,48 +714,315 @@ struct MipTileContribution {
   double b_sum = 0.0;
 };
 
+inline void FinalizeMipTileCore(const MipTileAccumCore& core,
+                                std::vector<Timeline::LevelMipTile>& tiles) {
+  if (tiles.empty()) return;
+  Timeline::LevelMipTile& tile = tiles.back();
+  tile.total_occupied_dur = static_cast<float>(core.occ_dur);
+  tile.blended_color =
+      BlendTileColor(core.r_sum, core.g_sum, core.b_sum, core.weight_sum);
+}
+
+// Appends or merges `contrib` into `tiles` using `core`, invoking
+// `on_finalize_previous()` before starting a new bin. Returns true when
+// `contrib.dominant_event_index` becomes the dominant event of the active tile.
+template <typename OnFinalizeFn>
+inline bool AccumulateMipTileCore(int bin, const MipTileContribution& contrib,
+                                  MipTileAccumCore& core,
+                                  std::vector<Timeline::LevelMipTile>& tiles,
+                                  OnFinalizeFn&& on_finalize_previous) {
+  if (bin != core.current_bin) {
+    on_finalize_previous();
+    core.current_bin = bin;
+    core.dom_dur = contrib.dominant_dur;
+    core.occ_dur = std::max(0.0, contrib.occupied_dur);
+    core.weight_sum = contrib.weight_sum;
+    core.r_sum = contrib.r_sum;
+    core.g_sum = contrib.g_sum;
+    core.b_sum = contrib.b_sum;
+    tiles.push_back(Timeline::LevelMipTile{
+        .min_start = contrib.min_start,
+        .max_end = contrib.max_end,
+        .dominant_event_index = contrib.dominant_event_index,
+        .total_occupied_dur = static_cast<float>(core.occ_dur),
+        .count = contrib.count,
+        .blended_color = contrib.initial_color,
+    });
+    return true;
+  }
+  Timeline::LevelMipTile& tile = tiles.back();
+  const Microseconds prev_end = tile.max_end;
+  tile.max_end = std::max(tile.max_end, contrib.max_end);
+  if (contrib.min_start >= prev_end) {
+    core.occ_dur += contrib.occupied_dur;
+  } else if (contrib.max_end > prev_end) {
+    core.occ_dur += std::min(contrib.occupied_dur, contrib.max_end - prev_end);
+  }
+  tile.count += contrib.count;
+  core.weight_sum += contrib.weight_sum;
+  core.r_sum += contrib.r_sum;
+  core.g_sum += contrib.g_sum;
+  core.b_sum += contrib.b_sum;
+  if (contrib.dominant_dur > core.dom_dur) {
+    core.dom_dur = contrib.dominant_dur;
+    tile.dominant_event_index = contrib.dominant_event_index;
+    return true;
+  }
+  return false;
+}
+
+struct ZoomMipAccumState {
+  std::vector<Timeline::LevelMipTile> tiles;
+  std::vector<uint16_t> text_candidate_indices;
+  Microseconds min_text_dom_dur = 0.0;
+  size_t visible_event_count = 0;
+  int chunk_bins = 0;
+  MipTileAccumCore core;
+  Microseconds max_dom_dur = 0.0;
+  Microseconds prev_finalized_max_end =
+      -std::numeric_limits<Microseconds>::infinity();
+  bool max_end_monotonic = true;
+};
+
+inline void FinalizeZoomMipTile(ZoomMipAccumState& acc) {
+  if (acc.tiles.empty()) return;
+  FinalizeMipTileCore(acc.core, acc.tiles);
+  const Timeline::LevelMipTile& tile = acc.tiles.back();
+  if (tile.max_end < acc.prev_finalized_max_end) {
+    acc.max_end_monotonic = false;
+  }
+  acc.prev_finalized_max_end = tile.max_end;
+  if (acc.core.dom_dur > acc.max_dom_dur) {
+    acc.max_dom_dur = acc.core.dom_dur;
+  }
+  if (acc.core.dom_dur >= acc.min_text_dom_dur &&
+      acc.tiles.size() - 1 <= std::numeric_limits<uint16_t>::max()) {
+    acc.text_candidate_indices.push_back(
+        static_cast<uint16_t>(acc.tiles.size() - 1));
+  }
+}
+
+// Appends or merges a single event into `acc`, returning true when `idx`
+// becomes the dominant event of the active tile.
+inline bool AddEventToZoomMipAccum(ZoomMipAccumState& acc, int idx,
+                                   Microseconds s, Microseconds d, int bin,
+                                   const ResolvedEventColor& resolved_color) {
+  if (acc.tiles.empty()) {
+    // NOMUTANTS(SBR): Capacity pre-reservation hint only; does not alter
+    // elements.
+    acc.tiles.reserve(std::min<size_t>(static_cast<size_t>(acc.chunk_bins),
+                                       acc.visible_event_count));
+  }
+  const double w = std::max(d, 1e-3);
+  const MipTileContribution contrib{
+      .min_start = s,
+      .max_end = s + d,
+      .occupied_dur = d,
+      .dominant_dur = d,
+      .dominant_event_index = idx,
+      .count = 1,
+      .initial_color = resolved_color.color,
+      .weight_sum = w,
+      .r_sum = resolved_color.r * w,
+      .g_sum = resolved_color.g * w,
+      .b_sum = resolved_color.b * w,
+  };
+  return AccumulateMipTileCore(bin, contrib, acc.core, acc.tiles,
+                               [&]() { FinalizeZoomMipTile(acc); });
+}
+
+inline void AccumulateZoomMipEvent(
+    ZoomMipAccumState& acc, const FlameChartTimelineData& data, int idx,
+    Microseconds s, int bin, absl::FunctionRef<ImU32(int)> fallback_color_fn) {
+  const Microseconds d =
+      ClampNonNegativeDuration(data.EntryTotalUs(static_cast<size_t>(idx)));
+  const ResolvedEventColor resolved_color =
+      UnpackResolvedEventColor(fallback_color_fn(idx));
+  AddEventToZoomMipAccum(acc, idx, s, d, bin, resolved_color);
+}
+
+template <typename ScanCtx>
+void BuildZoomMipChunkPackedFastPath(
+    const FlameChartTimelineData& data, size_t scan_begin, size_t lvl_end,
+    int bin_begin, int bin_end, int num_bins, Microseconds level_min_ts,
+    double bin_width_us, double inv_bin_width, ScanCtx& scan_ctx,
+    absl::FunctionRef<ImU32(int)> fallback_color_fn, ZoomMipAccumState& acc) {
+  DCHECK(data.all_levels_start_sorted);
+  WideColorCache color_cache;
+  uint64_t prev_rel_ps = 0;
+  uint64_t safe_bin_end_rel_ps = 0;
+  uint64_t dom_dur_ps = 0;
+
+  for (size_t idx = scan_begin; idx < lvl_end;) {
+    const size_t p = idx >> PagedPodArray<uint32_t>::kPageBits;
+    const size_t off = idx & PagedPodArray<uint32_t>::kPageMask;
+    const size_t max_take =
+        std::min(lvl_end - idx, PagedPodArray<uint32_t>::kPageSize - off);
+    const CompactNamePageSlice name_slice = ResolveCompactNamePageSlice(
+        scan_ctx.can_use_group_names, scan_ctx.wide_names, idx,
+        scan_ctx.group_start_idx, scan_ctx.group_name_offset,
+        data.compact_name_u16_, data.compact_name_u32_, max_take);
+    const size_t take = name_slice.take;
+    const PageColorLookup color_lookup{
+        .name_u16_ptr = name_slice.name_u16_ptr,
+        .name_u32_ptr = name_slice.name_u32_ptr,
+        .local_color_lut = scan_ctx.local_color_lut,
+        .colors = scan_ctx.colors,
+    };
+    const uint32_t* lo_ptr = data.packed_start_ps_.lo32().PageData(p) + off;
+    const uint16_t* hi_ptr = data.packed_start_ps_.hi16().PageData(p) + off;
+    const uint32_t* dur_ptr =
+        data.packed_total_ps_.inline_ps().PageData(p) + off;
+    const uint32_t page_end_idx = static_cast<uint32_t>(idx + take);
+    const bool fast_non_overlapping_level = scan_ctx.level_non_overlapping;
+
+    auto try_consume_zoom_bin_run = [&](size_t from_j) -> size_t {
+      PageBinRunAccum run_accum{
+          .dom_dur_ps = dom_dur_ps,
+          .dom_idx = acc.tiles.back().dominant_event_index,
+          .weight_sum = acc.core.weight_sum,
+          .r_sum = acc.core.r_sum,
+          .g_sum = acc.core.g_sum,
+          .b_sum = acc.core.b_sum,
+      };
+      const PageBinRunResult res = ConsumeNonOverlappingPageBinRun(
+          idx, from_j, page_end_idx, safe_bin_end_rel_ps, lo_ptr, hi_ptr,
+          dur_ptr, color_lookup, scan_ctx, fallback_color_fn, run_accum);
+      if (res.run_end <= from_j) {
+        return from_j;
+      }
+      dom_dur_ps = run_accum.dom_dur_ps;
+      acc.tiles.back().dominant_event_index = run_accum.dom_idx;
+      acc.core.weight_sum = run_accum.weight_sum;
+      acc.core.r_sum = run_accum.r_sum;
+      acc.core.g_sum = run_accum.g_sum;
+      acc.core.b_sum = run_accum.b_sum;
+      const Microseconds last_e =
+          static_cast<double>(scan_ctx.origin_ps + res.last_end_rel_ps) / 1e6;
+      prev_rel_ps = res.last_rel_ps;
+      acc.tiles.back().max_end = std::max(acc.tiles.back().max_end, last_e);
+      acc.tiles.back().count += static_cast<uint32_t>(res.run_end - from_j);
+      acc.core.occ_dur += static_cast<double>(res.dur_sum_ps) / 1e6;
+      acc.core.dom_dur = static_cast<double>(dom_dur_ps) / 1e6;
+      return res.run_end;
+    };
+
+    size_t j = 0;
+    if (fast_non_overlapping_level && acc.core.current_bin >= bin_begin) {
+      DCHECK(!acc.tiles.empty());
+      j = try_consume_zoom_bin_run(0);
+    }
+
+    for (; j < take; ++j) {
+      const uint32_t cur_idx = static_cast<uint32_t>(idx + j);
+      const uint64_t rel_ps = ReadEventRelPs(lo_ptr, hi_ptr, j, cur_idx,
+                                             scan_ctx.start_ov, scan_ctx.it_s);
+      const uint64_t abs_s_ps = scan_ctx.origin_ps + rel_ps;
+      // Match `FlameChartTimelineData::EntryStartUs` (`/ 1e6`) bit-for-bit so
+      // chunk selection and packed chunk building never disagree by 1 ULP on a
+      // chunk boundary.
+      const Microseconds s = static_cast<double>(abs_s_ps) / 1e6;
+      int bin = acc.core.current_bin;
+      if (acc.core.current_bin < bin_begin || rel_ps < prev_rel_ps ||
+          rel_ps >= safe_bin_end_rel_ps) {
+        bin = ClampBinIndex((s - level_min_ts) * inv_bin_width, num_bins);
+        if (bin >= bin_end) {
+          return;
+        }
+        if (bin < bin_begin) {
+          continue;
+        }
+        safe_bin_end_rel_ps = ComputeSafeBinEndRelPs(
+            bin, num_bins, level_min_ts, bin_width_us, scan_ctx.origin_ps);
+      }
+      prev_rel_ps = rel_ps;
+
+      const uint64_t dur_ps =
+          ReadEventDurPs(dur_ptr, j, cur_idx, scan_ctx.dur_ov, scan_ctx.it_d);
+      const Microseconds d = static_cast<double>(dur_ps) / 1e6;
+      const ResolvedEventColor resolved_color = ResolvePageEventColor(
+          j, cur_idx, color_lookup, fallback_color_fn, color_cache);
+      if (AddEventToZoomMipAccum(acc, static_cast<int>(cur_idx), s, d, bin,
+                                 resolved_color)) {
+        dom_dur_ps = dur_ps;
+      }
+      if (fast_non_overlapping_level && j + 1 < take) {
+        j = try_consume_zoom_bin_run(j + 1) - 1;
+      }
+    }
+    idx += take;
+  }
+}
+
+void BuildZoomMipChunkFallback(const FlameChartTimelineData& data,
+                               LevelEventsView events, int chunk_idx,
+                               int bin_begin, int bin_end, int num_bins,
+                               Microseconds level_min_ts, double inv_bin_width,
+                               absl::FunctionRef<ImU32(int)> fallback_color_fn,
+                               ZoomMipAccumState& acc) {
+  DCHECK(data.all_levels_start_sorted);
+  const size_t total_events = data.total_events();
+  size_t scan_offset = 0;
+  if (chunk_idx > 0) {
+    scan_offset = FindFirstEventIndexAtOrAfterBin(
+        data, events, level_min_ts, inv_bin_width, num_bins, bin_begin);
+  }
+  const auto process_event = [&](int idx) -> bool {
+    const Microseconds s = data.EntryStartUs(static_cast<size_t>(idx));
+    const int bin = ClampBinIndex((s - level_min_ts) * inv_bin_width, num_bins);
+    if (bin >= bin_end) {
+      return false;
+    }
+    if (bin < bin_begin) {
+      return true;
+    }
+    AccumulateZoomMipEvent(acc, data, idx, s, bin, fallback_color_fn);
+    return true;
+  };
+  if (events.is_contiguous()) {
+    const size_t scan_begin = events.start_index() + scan_offset;
+    const size_t scan_end =
+        std::min(events.start_index() + events.size(), total_events);
+    for (size_t i = scan_begin; i < scan_end; ++i) {
+      if (!process_event(static_cast<int>(i))) {
+        break;
+      }
+    }
+  } else {
+    const absl::Span<const int> indices = events.raw_span();
+    for (size_t k = scan_offset; k < indices.size(); ++k) {
+      const int idx = indices[k];
+      if (idx < 0 || static_cast<size_t>(idx) >= total_events) {
+        continue;
+      }
+      if (!process_event(idx)) {
+        break;
+      }
+    }
+  }
+}
+
+struct MipBuilderState {
+  bool active = false;
+  int num_bins = 0;
+  double inv_bin_width = 0.0;
+  MipTileAccumCore core;
+};
+
+inline void FinalizeMipBuilderTile(
+    Timeline::LevelMipPyramid& pyramid,
+    MipBuilderState states[Timeline::LevelMipPyramid::kNumMipLevels], int m) {
+  FinalizeMipTileCore(states[m].core, pyramid.levels[m].tiles);
+}
+
 inline void AccumulateMipTileContribution(
     int bin, const MipTileContribution& contrib,
     Timeline::LevelMipPyramid& pyramid,
     MipBuilderState states[Timeline::LevelMipPyramid::kNumMipLevels], int m) {
-  MipBuilderState& st = states[m];
-  Timeline::LevelMipLevel& mip = pyramid.levels[m];
-  if (bin != st.current_bin) {
-    FinalizeMipBuilderTile(pyramid, states, m);
-    st.current_bin = bin;
-    st.dom_dur = contrib.dominant_dur;
-    st.occ_dur = contrib.occupied_dur;
-    st.weight_sum = contrib.weight_sum;
-    st.r_sum = contrib.r_sum;
-    st.g_sum = contrib.g_sum;
-    st.b_sum = contrib.b_sum;
-    mip.tiles.push_back(Timeline::LevelMipTile{
-        .min_start = contrib.min_start,
-        .max_end = contrib.max_end,
-        .dominant_event_index = contrib.dominant_event_index,
-        .total_occupied_dur = static_cast<float>(st.occ_dur),
-        .count = contrib.count,
-        .blended_color = contrib.initial_color,
-    });
-    return;
-  }
-  Timeline::LevelMipTile& tile = mip.tiles.back();
-  const Microseconds prev_end = tile.max_end;
-  tile.max_end = std::max(tile.max_end, contrib.max_end);
-  if (contrib.min_start >= prev_end) {
-    st.occ_dur += contrib.occupied_dur;
-  } else if (contrib.max_end > prev_end) {
-    st.occ_dur += std::min(contrib.occupied_dur, contrib.max_end - prev_end);
-  }
-  tile.count += contrib.count;
-  st.weight_sum += contrib.weight_sum;
-  st.r_sum += contrib.r_sum;
-  st.g_sum += contrib.g_sum;
-  st.b_sum += contrib.b_sum;
-  if (contrib.dominant_dur > st.dom_dur) {
-    st.dom_dur = contrib.dominant_dur;
-    tile.dominant_event_index = contrib.dominant_event_index;
-  }
+  MipTileAccumCore& core = states[m].core;
+  std::vector<Timeline::LevelMipTile>& tiles = pyramid.levels[m].tiles;
+  AccumulateMipTileCore(bin, contrib, core, tiles,
+                        [&]() { FinalizeMipTileCore(core, tiles); });
 }
 
 int InitMipBuilderStates(
@@ -881,25 +1197,12 @@ struct PackedMipBatchAccumulator {
     count = 0;
   }
 
+  template <typename ScanCtx>
   inline size_t TryConsumePageBinRun(
       size_t page_base_idx, size_t run_begin, uint32_t page_end_idx,
       const uint32_t* lo_ptr, const uint16_t* hi_ptr, const uint32_t* dur_ptr,
-      const PageColorLookup& color_lookup, MipLevelScanContext& scan_ctx,
+      const PageColorLookup& color_lookup, ScanCtx& scan_ctx,
       absl::FunctionRef<ImU32(int)> fallback_color_fn) {
-    const size_t ov_end = NextOverflowFreePageEnd(
-        page_base_idx, run_begin, page_end_idx, scan_ctx.start_ov,
-        scan_ctx.dur_ov, scan_ctx.it_s, scan_ctx.it_d);
-    const size_t run_end =
-        FindPageBinRunEnd(lo_ptr, hi_ptr, run_begin, ov_end, safe_end_rel_ps);
-    if (run_end <= run_begin) {
-      return run_begin;
-    }
-    const size_t last_k = run_end - 1;
-    const uint64_t first_rel_ps = ReadInlineRelPs(lo_ptr, hi_ptr, run_begin);
-    const uint64_t last_rel_ps = ReadInlineRelPs(lo_ptr, hi_ptr, last_k);
-    const uint64_t last_end_rel_ps = last_rel_ps + dur_ptr[last_k];
-    DCHECK_GE(last_end_rel_ps, first_rel_ps);
-    const uint64_t span_cap_ps = last_end_rel_ps - first_rel_ps;
     PageBinRunAccum run_accum{
         .dom_dur_ps = dom_dur_ps,
         .dom_idx = dom_idx,
@@ -908,24 +1211,27 @@ struct PackedMipBatchAccumulator {
         .g_sum = g_sum,
         .b_sum = b_sum,
     };
-    const uint64_t run_dur_sum_ps = AccumulateNonOverlappingPageBinRun(
-        page_base_idx, run_begin, run_end, span_cap_ps, dur_ptr, color_lookup,
-        fallback_color_fn, run_accum);
+    const PageBinRunResult res = ConsumeNonOverlappingPageBinRun(
+        page_base_idx, run_begin, page_end_idx, safe_end_rel_ps, lo_ptr, hi_ptr,
+        dur_ptr, color_lookup, scan_ctx, fallback_color_fn, run_accum);
+    if (res.run_end <= run_begin) {
+      return run_begin;
+    }
     dom_dur_ps = run_accum.dom_dur_ps;
     dom_idx = run_accum.dom_idx;
     weight_sum = run_accum.weight_sum;
     r_sum = run_accum.r_sum;
     g_sum = run_accum.g_sum;
     b_sum = run_accum.b_sum;
-    DCHECK_LE(last_end_rel_ps,
+    DCHECK_LE(res.last_end_rel_ps,
               std::numeric_limits<uint64_t>::max() - origin_ps);
-    const uint64_t last_end_abs_ps = origin_ps + last_end_rel_ps;
-    prev_rel_ps = last_rel_ps;
+    const uint64_t last_end_abs_ps = origin_ps + res.last_end_rel_ps;
+    prev_rel_ps = res.last_rel_ps;
     max_end_abs_ps = std::max(max_end_abs_ps, last_end_abs_ps);
-    occ_dur_ps += run_dur_sum_ps;
+    occ_dur_ps += res.dur_sum_ps;
     dom_dur = static_cast<double>(dom_dur_ps) * 1e-6;
-    count += static_cast<uint32_t>(run_end - run_begin);
-    return run_end;
+    count += static_cast<uint32_t>(res.run_end - run_begin);
+    return res.run_end;
   }
 
   inline void AddEvent(
@@ -1013,10 +1319,11 @@ struct PackedMipBatchAccumulator {
   }
 };
 
+template <typename ScanCtx>
 void BuildMipPyramidPackedFastPath(
     const FlameChartTimelineData& data, size_t contig_start, size_t contig_end,
     Microseconds level_min_ts, Microseconds span, int num_bins0,
-    MipLevelScanContext& scan_ctx,
+    ScanCtx& scan_ctx,
     absl::FunctionRef<ImU32(int)> fallback_color_fn,
     Timeline::LevelMipPyramid& pyramid,
     MipBuilderState states[Timeline::LevelMipPyramid::kNumMipLevels]) {
@@ -1956,6 +2263,7 @@ bool Timeline::ShouldEagerlyBuildMipPyramids() const {
 }
 
 void Timeline::RecolorMipAndEntryColorsOnPaletteChange() {
+  ClearZoomMipCache();
   RebuildEntryColors();
   RecolorSavedFullOverviewIfNeeded();
   const int num_levels = timeline_data_.total_levels();
@@ -1986,6 +2294,7 @@ void Timeline::RefreshMipAndEntryColorsOnPaletteChange() {
 
 void Timeline::BuildLevelMipPyramids() {
   mip_local_color_lut_group_ = nullptr;
+  ClearZoomMipCache();
   const int num_levels = timeline_data_.total_levels();
   level_mip_pyramids_.clear();
   level_mip_pyramids_.resize(num_levels);
@@ -2024,6 +2333,16 @@ void Timeline::EnsureLevelMipPyramid(int lvl) {
   }
 }
 
+void Timeline::ClearZoomMipCache() {
+  zoom_mip_map_.clear();
+  zoom_mip_lru_.clear();
+  zoom_mip_oversized_keys_.clear();
+  zoom_mip_cached_bytes_ = 0;
+  zoom_mip_cache_hits_ = 0;
+  zoom_mip_cache_misses_ = 0;
+  internal::ReleaseContainer(zoom_visible_tiles_scratch_);
+}
+
 absl::Span<const ImU32> Timeline::EnsureMipLocalColorLut(
     const MipColorLookupOptions& options) {
   if (!options.can_use_group_names || options.wide_names ||
@@ -2047,6 +2366,202 @@ absl::Span<const ImU32> Timeline::EnsureMipLocalColorLut(
   mip_local_color_lut_group_ = options.group;
   mip_local_color_lut_palette_version_ = palette_version;
   return absl::MakeConstSpan(mip_local_color_lut_);
+}
+
+Timeline::MipLevelScanContext Timeline::MakeMipLevelScanContext(
+    int lvl, const Group* absl_nullable lvl_group, size_t scan_begin,
+    const LevelMipPyramid& pyramid) {
+  DCHECK_GE(lvl, 0);
+  const bool trace_colors_match =
+      cached_trace_colors_version_ == palette_.GetTraceVersion();
+  const bool can_use_group_names = CanUseCompactGroupNames(
+      timeline_data_, lvl_group, trace_colors_match, entry_colors_);
+  const bool wide_names = can_use_group_names && lvl_group->wide_name_ids;
+  const absl::Span<const ImU32> local_color_lut =
+      EnsureMipLocalColorLut(MipColorLookupOptions{
+          .can_use_group_names = can_use_group_names,
+          .wide_names = wide_names,
+          .group = lvl_group,
+      });
+  const PackedOverflowCursors cursors =
+      InitPackedOverflowCursors(timeline_data_, scan_begin);
+  return MipLevelScanContext{
+      .origin_ps = timeline_data_.time_origin_ps,
+      .level_non_overlapping =
+          static_cast<size_t>(lvl) < timeline_data_.level_stats.size() &&
+          timeline_data_.level_stats[lvl].non_overlapping &&
+          pyramid.raw_prefix_max_ends.empty(),
+      .start_ov = cursors.start_ov,
+      .dur_ov = cursors.dur_ov,
+      .it_s = cursors.it_s,
+      .it_d = cursors.it_d,
+      .can_use_group_names = can_use_group_names,
+      .wide_names = wide_names,
+      .group_start_idx =
+          can_use_group_names
+              ? timeline_data_.level_offsets[lvl_group->start_level]
+              : 0,
+      .group_name_offset = can_use_group_names ? lvl_group->name_offset : 0,
+      .colors = entry_colors_,
+      .local_color_lut = local_color_lut,
+  };
+}
+
+Timeline::ZoomMipEntry Timeline::BuildZoomMipEntry(
+    const ZoomMipCacheKey& key, const LevelMipPyramid& pyramid) {
+  const int num_bins = kZoomMipBinCounts[key.zoom_tier];
+  const Microseconds level_min_ts = pyramid.level_min_ts;
+  const Microseconds span = pyramid.level_max_ts - level_min_ts;
+  const double bin_width_us = span / static_cast<double>(num_bins);
+  const double inv_bin_width = static_cast<double>(num_bins) / span;
+  const int bin_begin = key.chunk_idx * kZoomMipChunkBins;
+  const int bin_end = bin_begin + kZoomMipChunkBins;
+  const size_t total_events = timeline_data_.total_events();
+  const Group* lvl_group = timeline_data_.FindGroupForLevel(key.lvl);
+  const auto fallback_color_fn = [this, lvl_group](int event_idx) -> ImU32 {
+    return GetEventColor(lvl_group, event_idx);
+  };
+
+  ZoomMipAccumState acc;
+  acc.min_text_dom_dur =
+      (static_cast<double>(kMinTextWidth) / kMaxMipBinWidthPx) * 0.99 *
+      bin_width_us;
+  acc.visible_event_count = pyramid.visible_event_count;
+  acc.chunk_bins = kZoomMipChunkBins;
+
+  if (timeline_data_.HasContiguousLevelOrder()) {
+    DCHECK_LT(key.lvl,
+              static_cast<int>(timeline_data_.level_offsets.size()) - 1);
+    const size_t lvl_start = timeline_data_.level_offsets[key.lvl];
+    const size_t lvl_end =
+        std::min(timeline_data_.level_offsets[key.lvl + 1], total_events);
+    DCHECK_GT(lvl_end, lvl_start);
+    const LevelEventsView events(lvl_start, lvl_end);
+    if (pyramid.level_max_ts < kMaxPackedFastPathEndUs &&
+        timeline_data_.packed_start_ps_.size() == total_events &&
+        timeline_data_.packed_total_ps_.size() == total_events) {
+      size_t scan_begin = lvl_start;
+      if (key.chunk_idx > 0) {
+        scan_begin = lvl_start + FindFirstEventIndexAtOrAfterBin(
+                                     timeline_data_, events, level_min_ts,
+                                     inv_bin_width, num_bins, bin_begin);
+      }
+      MipLevelScanContext scan_ctx =
+          MakeMipLevelScanContext(key.lvl, lvl_group, scan_begin, pyramid);
+      BuildZoomMipChunkPackedFastPath(timeline_data_, scan_begin, lvl_end,
+                                      bin_begin, bin_end, num_bins,
+                                      level_min_ts, bin_width_us, inv_bin_width,
+                                      scan_ctx, fallback_color_fn, acc);
+    } else {
+      BuildZoomMipChunkFallback(timeline_data_, events, key.chunk_idx,
+                                bin_begin, bin_end, num_bins, level_min_ts,
+                                inv_bin_width, fallback_color_fn, acc);
+    }
+  } else {
+    BuildZoomMipChunkFallback(
+        timeline_data_, LevelEventsView(timeline_data_.level_events(key.lvl)),
+        key.chunk_idx, bin_begin, bin_end, num_bins, level_min_ts,
+        inv_bin_width, fallback_color_fn, acc);
+  }
+  FinalizeZoomMipTile(acc);
+  DCHECK_LE(acc.tiles.size(), static_cast<size_t>(kZoomMipChunkBins));
+  acc.tiles.shrink_to_fit();
+
+  const bool can_use_monotonic_gpu_fast_path = acc.max_end_monotonic;
+  std::vector<CachedGpuFlameInstance> gpu_instances;
+  if (can_use_monotonic_gpu_fast_path) {
+    acc.text_candidate_indices.shrink_to_fit();
+    gpu_instances.reserve(acc.tiles.size());
+    for (const LevelMipTile& tile : acc.tiles) {
+      gpu_instances.push_back(MakeGpuFlameInstance(tile.min_start, tile.max_end,
+                                                   tile.blended_color));
+    }
+  } else {
+    internal::ReleaseContainer(acc.text_candidate_indices);
+  }
+
+  return ZoomMipEntry{
+      .key = key,
+      .max_end_monotonic = acc.max_end_monotonic,
+      .max_dom_dur = acc.max_dom_dur,
+      .tiles = std::move(acc.tiles),
+      .gpu_instances = std::move(gpu_instances),
+      .text_candidate_indices = std::move(acc.text_candidate_indices),
+  };
+}
+
+const Timeline::ZoomMipEntry* absl_nullable Timeline::InsertZoomMipEntry(
+    ZoomMipEntry new_entry, size_t pinned_front_count) {
+  const ZoomMipCacheKey key = new_entry.key;
+  const size_t entry_bytes = new_entry.ByteFootprint();
+  if (entry_bytes > max_zoom_mip_cache_bytes_) {
+    if (zoom_mip_oversized_keys_.size() < kMaxZoomMipOversizedKeys) {
+      zoom_mip_oversized_keys_.insert(key);
+    }
+    return nullptr;
+  }
+
+  // Verify the new entry fits alongside the `pinned_front_count` MRU entries
+  // before evicting any unpinned entries.
+  const size_t effective_pinned_count =
+      std::min(pinned_front_count, zoom_mip_lru_.size());
+  size_t pinned_bytes = 0;
+  std::list<ZoomMipEntry>::const_iterator pinned_it = zoom_mip_lru_.begin();
+  for (size_t i = 0; i < effective_pinned_count; ++i, ++pinned_it) {
+    pinned_bytes += pinned_it->ByteFootprint();
+  }
+  if (pinned_bytes > max_zoom_mip_cache_bytes_ ||
+      entry_bytes > max_zoom_mip_cache_bytes_ - pinned_bytes) {
+    return nullptr;
+  }
+
+  while (zoom_mip_lru_.size() > effective_pinned_count &&
+         zoom_mip_cached_bytes_ > max_zoom_mip_cache_bytes_ - entry_bytes) {
+    const ZoomMipEntry& victim = zoom_mip_lru_.back();
+    zoom_mip_cached_bytes_ -= victim.ByteFootprint();
+    zoom_mip_map_.erase(victim.key);
+    zoom_mip_lru_.pop_back();
+  }
+  DCHECK_LE(zoom_mip_cached_bytes_, max_zoom_mip_cache_bytes_ - entry_bytes);
+  zoom_mip_lru_.push_front(std::move(new_entry));
+  zoom_mip_map_.insert_or_assign(key, zoom_mip_lru_.begin());
+  zoom_mip_cached_bytes_ += entry_bytes;
+  return &zoom_mip_lru_.front();
+}
+
+const Timeline::ZoomMipEntry* absl_nullable Timeline::GetOrBuildZoomMipChunk(
+    int lvl, int zoom_tier, int chunk_idx, size_t pinned_front_count) {
+  if (!timeline_data_.all_levels_start_sorted || lvl < 0 ||
+      static_cast<size_t>(lvl) >= level_mip_pyramids_.size() || zoom_tier < 0 ||
+      zoom_tier >= kNumZoomMipTiers) {
+    return nullptr;
+  }
+  const LevelMipPyramid& pyramid = level_mip_pyramids_[lvl];
+  if (!pyramid.has_pyramid || pyramid.raw_events_compacted ||
+      !pyramid.is_built) {
+    return nullptr;
+  }
+  const int num_bins = kZoomMipBinCounts[zoom_tier];
+  const int num_chunks = num_bins / kZoomMipChunkBins;
+  const Microseconds span = pyramid.level_max_ts - pyramid.level_min_ts;
+  if (chunk_idx < 0 || chunk_idx >= num_chunks) {
+    return nullptr;
+  }
+  DCHECK(std::isfinite(span) && span > 0.0);
+
+  const ZoomMipCacheKey key{
+      .lvl = lvl, .zoom_tier = zoom_tier, .chunk_idx = chunk_idx};
+  if (const auto it = zoom_mip_map_.find(key); it != zoom_mip_map_.end()) {
+    ++zoom_mip_cache_hits_;
+    zoom_mip_lru_.splice(zoom_mip_lru_.begin(), zoom_mip_lru_, it->second);
+    return &(*it->second);
+  }
+  if (zoom_mip_oversized_keys_.contains(key)) {
+    return nullptr;
+  }
+  ++zoom_mip_cache_misses_;
+  return InsertZoomMipEntry(BuildZoomMipEntry(key, pyramid),
+                            pinned_front_count);
 }
 
 void Timeline::BuildLevelMipPyramidForLevel(int lvl,
@@ -2114,22 +2629,8 @@ void Timeline::BuildLevelMipPyramidForLevel(int lvl,
         }
         DCHECK_GE(contig_end, contig_start);
         actual_visible_count = contig_end - contig_start;
-        const bool can_use_group_names = CanUseCompactGroupNames(
-            timeline_data_, lvl_group,
-            cached_trace_colors_version_ == palette_.GetTraceVersion(),
-            entry_colors_);
-        const bool wide_names = can_use_group_names && lvl_group->wide_name_ids;
-        const absl::Span<const ImU32> local_color_lut =
-            EnsureMipLocalColorLut(MipColorLookupOptions{
-                .can_use_group_names = can_use_group_names,
-                .wide_names = wide_names,
-                .group = lvl_group,
-            });
-        MipLevelScanContext scan_ctx = BuildMipLevelScanContext(
-            timeline_data_, lvl, lvl_group, contig_start, can_use_group_names,
-            wide_names, entry_colors_, local_color_lut);
-        scan_ctx.level_non_overlapping = scan_ctx.level_non_overlapping &&
-                                         pyramid.raw_prefix_max_ends.empty();
+        MipLevelScanContext scan_ctx =
+            MakeMipLevelScanContext(lvl, lvl_group, contig_start, pyramid);
         BuildMipPyramidPackedFastPath(
             timeline_data_, contig_start, contig_end, level_min_ts, span,
             kMipBinCounts[0], scan_ctx, fallback_color_fn, pyramid, states);
@@ -2491,6 +2992,7 @@ bool Timeline::CompactTimelineDataToMipOverviewInternal(
   }
 
   mip_local_color_lut_group_ = nullptr;
+  ClearZoomMipCache();
   MaterializeAllLevelMipPyramidsForOverview();
 
   // When compaction is triggered by the retained-byte budget (including when
@@ -2903,6 +3405,64 @@ void Timeline::DrawMipSelectedAndHoveredOverlays(
   }
 }
 
+Timeline::MipRowGeometry Timeline::ComputeMipRowGeometry(
+    const MipTileDrawRequest& request) {
+  const Pixel y_top =
+      request.pos.y +
+      request.level_in_group * (request.event_height + request.padding_bottom);
+  const Pixel y_bottom = y_top + request.event_height;
+  const ImVec2 mouse_pos = ImGui::GetMousePos();
+  return MipRowGeometry{
+      .y_top = y_top,
+      .y_bottom = y_bottom,
+      .mouse_pos = mouse_pos,
+      .row_hovered_y = mouse_pos.y >= y_top &&
+                       mouse_pos.y < y_bottom + request.padding_bottom,
+  };
+}
+
+void Timeline::UpdateHoveredMipTile(const LevelMipTile& tile,
+                                    const MipTileDrawRequest& request,
+                                    Pixel mouse_x,
+                                    HoveredTileState& hovered) const {
+  const int dom_idx = tile.dominant_event_index;
+  if (dom_idx < 0) {
+    return;
+  }
+  DCHECK_LT(static_cast<size_t>(dom_idx), timeline_data_.total_events());
+  UpdateHoveredTile(dom_idx, tile.min_start, tile.max_end, request.pos,
+                    request.max.x, request.px_per_time_unit, mouse_x, hovered);
+}
+
+bool Timeline::PassesMipTileReductionGate(
+    const MipTileDrawRequest& request, size_t visible_tile_count,
+    bool use_dynamic_gpu_threshold) const {
+  if (request.raw_events_compacted) {
+    return true;
+  }
+  DCHECK_GE(request.global_level, 0);
+  DCHECK_LT(static_cast<size_t>(request.global_level),
+            level_mip_pyramids_.size());
+  if (visible_tile_count == 0) {
+    return false;
+  }
+  const size_t tile_threshold =
+      use_dynamic_gpu_threshold ? visible_tile_count : visible_tile_count * 2;
+  size_t actual_visible_events = request.visible_count;
+  const bool non_monotonic_raw =
+      !level_mip_pyramids_[request.global_level].raw_prefix_max_ends.empty();
+  if (non_monotonic_raw) {
+    DCHECK_LT(request.first_idx, request.last_idx);
+    const size_t needed_events =
+        std::max(kMinVisibleEventsForMipDraw, tile_threshold) + 1;
+    actual_visible_events = CountOverlappingEventsUpTo(
+        request.global_level, request.first_idx, request.last_idx,
+        request.visible_start_time, needed_events);
+  }
+  return actual_visible_events > kMinVisibleEventsForMipDraw &&
+         tile_threshold < actual_visible_events;
+}
+
 size_t Timeline::CountOverlappingEventsUpTo(int global_level, size_t first_idx,
                                             size_t last_idx,
                                             Microseconds visible_start_time,
@@ -2938,74 +3498,379 @@ size_t Timeline::CountOverlappingEventsUpTo(int global_level, size_t first_idx,
   return count;
 }
 
+void Timeline::DrawZoomMipSliceTextCandidates(
+    const ZoomMipChunkDrawRequest& request,
+    absl::Span<const ZoomMipChunkSlice> slices, int hovered_dom_idx) {
+  const MipTileDrawRequest& tr = request.tile_request;
+  for (const ZoomMipChunkSlice& s : slices) {
+    if (s.entry->max_dom_dur * tr.px_per_time_unit < kMinTextWidth) {
+      continue;
+    }
+    const auto cand_before = [](uint16_t cand, size_t bound) {
+      return static_cast<size_t>(cand) < bound;
+    };
+    const std::vector<uint16_t>::const_iterator cand_begin =
+        absl::c_lower_bound(s.entry->text_candidate_indices, s.first_tile,
+                            cand_before);
+    const std::vector<uint16_t>::const_iterator cand_end = std::lower_bound(
+        cand_begin, s.entry->text_candidate_indices.end(), s.last_tile,
+        cand_before);
+    for (std::vector<uint16_t>::const_iterator it = cand_begin; it != cand_end;
+         ++it) {
+      const size_t ti = static_cast<size_t>(*it);
+      const int dom_idx = s.entry->tiles[ti].dominant_event_index;
+      DCHECK_GE(dom_idx, 0);
+      DCHECK_LT(static_cast<size_t>(dom_idx), timeline_data_.total_events());
+      if (dom_idx == selected_event_index_ || dom_idx == hovered_dom_idx) {
+        continue;
+      }
+      const Microseconds dom_dur = timeline_data_.EntryTotalUs(dom_idx);
+      if (dom_dur * tr.px_per_time_unit < kMinTextWidth) {
+        continue;
+      }
+      const Microseconds dom_start = timeline_data_.EntryStartUs(dom_idx);
+      const EventRect rect =
+          CalculateEventRect(dom_start, dom_start + dom_dur, tr.pos.x, tr.pos.y,
+                             tr.px_per_time_unit, tr.level_in_group, tr.max.x,
+                             tr.event_height, tr.padding_bottom);
+      DrawEventTextOnly(dom_idx, rect, tr.draw_list, tr.group);
+    }
+  }
+}
+
+Timeline::ZoomMipChunkSelection Timeline::SelectZoomMipChunks(
+    const LevelMipPyramid& pyramid,
+    const ZoomMipChunkDrawRequest& request) const {
+  if (!timeline_data_.all_levels_start_sorted) {
+    return {};
+  }
+  const MipTileDrawRequest& tr = request.tile_request;
+  const Microseconds span = pyramid.level_max_ts - pyramid.level_min_ts;
+  DCHECK(std::isfinite(span) && span > 0.0);
+  int zoom_tier = -1;
+  for (int t = kNumZoomMipTiers - 1; t >= 0; --t) {
+    const Microseconds bw = span / static_cast<double>(kZoomMipBinCounts[t]);
+    if (bw <= request.max_bin_w) {
+      zoom_tier = t;
+      break;
+    }
+  }
+  if (zoom_tier < 0) {
+    return {};
+  }
+
+  const int num_bins = kZoomMipBinCounts[zoom_tier];
+  const int num_chunks = num_bins / kZoomMipChunkBins;
+  const double inv_bin_width = static_cast<double>(num_bins) / span;
+  const auto bin_for_time = [&](Microseconds ts) {
+    return ClampBinIndex((ts - pyramid.level_min_ts) * inv_bin_width, num_bins);
+  };
+  const int c_vis_first =
+      bin_for_time(tr.visible_start_time) / kZoomMipChunkBins;
+  const int c_vis_last = std::max(
+      c_vis_first, bin_for_time(tr.visible_end_time) / kZoomMipChunkBins);
+  DCHECK_LT(c_vis_last, num_chunks);
+  const size_t vis_chunk_count =
+      static_cast<size_t>(c_vis_last - c_vis_first + 1);
+  if (vis_chunk_count > kMaxZoomMipChunksPerLevelDraw) {
+    return {};
+  }
+
+  ZoomMipChunkSelection selection{
+      .zoom_tier = zoom_tier,
+      .c_vis_first = c_vis_first,
+      .c_vis_last = c_vis_last,
+  };
+  if (c_vis_first > 0 && pyramid.level_max_duration > 0.0) {
+    const int pre_bin_limit = c_vis_first * kZoomMipChunkBins;
+    const size_t total_events = timeline_data_.total_events();
+    const auto event_before_bin = [&](int ev, int bin_limit) {
+      return ev >= 0 && static_cast<size_t>(ev) < total_events &&
+             bin_for_time(timeline_data_.EntryStartUs(
+                 static_cast<size_t>(ev))) < bin_limit;
+    };
+    for (size_t k = tr.first_idx; k < tr.last_idx;) {
+      const int ev_idx = request.events[k];
+      if (ev_idx < 0 || static_cast<size_t>(ev_idx) >= total_events) {
+        ++k;
+        continue;
+      }
+      const int bin = bin_for_time(
+          timeline_data_.EntryStartUs(static_cast<size_t>(ev_idx)));
+      if (bin >= pre_bin_limit) {
+        break;
+      }
+      const int c = bin / kZoomMipChunkBins;
+      if (selection.chunk_indices.empty() ||
+          selection.chunk_indices.back() != c) {
+        if (selection.chunk_indices.size() + vis_chunk_count >=
+            kMaxZoomMipChunksPerLevelDraw) {
+          return {};
+        }
+        selection.chunk_indices.push_back(c);
+      }
+      const int next_chunk_bin = (c + 1) * kZoomMipChunkBins;
+      size_t next_k = k + 1;
+      if (next_k < tr.last_idx &&
+          event_before_bin(request.events[next_k], next_chunk_bin)) {
+        const size_t search_start = next_k + 1;
+        next_k =
+            search_start +
+            request.events.Subrange(search_start, tr.last_idx - search_start)
+                .PartitionPoint([&](int candidate_ev) {
+                  return event_before_bin(candidate_ev, next_chunk_bin);
+                });
+      }
+      k = next_k;
+    }
+  }
+  for (int c = c_vis_first; c <= c_vis_last; ++c) {
+    selection.chunk_indices.push_back(c);
+  }
+  return selection;
+}
+
+Timeline::MonotonicZoomGpuResult Timeline::TryDrawMonotonicZoomMipChunksGpu(
+    const ZoomMipChunkDrawRequest& request,
+    const ZoomMipChunkSelection& selection,
+    absl::Span<const ZoomMipEntry* const> entries) {
+  const MipTileDrawRequest& tr = request.tile_request;
+  absl::InlinedVector<ZoomMipChunkSlice, kMaxZoomMipChunksPerLevelDraw> slices;
+  slices.reserve(entries.size());
+  size_t total_visible_tiles = 0;
+  for (size_t idx = 0; idx < entries.size(); ++idx) {
+    const int c = selection.chunk_indices[idx];
+    const ZoomMipEntry* entry = entries[idx];
+    if (entry->tiles.empty()) {
+      continue;
+    }
+    const internal::TileSliceRange range = VisibleZoomChunkTileRange(
+        entry->tiles, c, selection.c_vis_first, selection.c_vis_last,
+        tr.visible_start_time, tr.visible_end_time);
+    if (range.last > range.first) {
+      slices.push_back(ZoomMipChunkSlice{.entry = entry,
+                                         .first_tile = range.first,
+                                         .last_tile = range.last});
+      total_visible_tiles += (range.last - range.first);
+    }
+  }
+  if (!PassesMipTileReductionGate(tr, total_visible_tiles,
+                                  /*use_dynamic_gpu_threshold=*/true)) {
+    return MonotonicZoomGpuResult::kRejected;
+  }
+
+  uint32_t first_inst = UINT32_MAX;
+  const auto append_slices_to_scratch = [&]() {
+    dynamic_raw_scratch_.clear();
+    dynamic_raw_scratch_.reserve(total_visible_tiles);
+    for (const ZoomMipChunkSlice& s : slices) {
+      dynamic_raw_scratch_.insert(
+          dynamic_raw_scratch_.end(),
+          s.entry->gpu_instances.begin() + static_cast<ptrdiff_t>(s.first_tile),
+          s.entry->gpu_instances.begin() + static_cast<ptrdiff_t>(s.last_tile));
+    }
+  };
+#ifdef __EMSCRIPTEN__
+  if (slices.size() == 1) {
+    const ZoomMipChunkSlice& s = slices.front();
+    first_inst = AppendDynamicGpuFlameInstances(
+        absl::MakeConstSpan(s.entry->gpu_instances)
+            .subspan(s.first_tile, s.last_tile - s.first_tile));
+  } else {
+    append_slices_to_scratch();
+    first_inst = AppendDynamicGpuFlameInstances(dynamic_raw_scratch_);
+  }
+#else
+  if (total_visible_tiles <= max_dynamic_gpu_flame_instances_for_test_ &&
+      dynamic_flame_test_offset_ <=
+          max_dynamic_gpu_flame_instances_for_test_ - total_visible_tiles) {
+    append_slices_to_scratch();
+    first_inst = AppendDynamicGpuFlameInstances(dynamic_raw_scratch_);
+  }
+#endif
+  if (first_inst == UINT32_MAX) {
+    return MonotonicZoomGpuResult::kFallbackToTiles;
+  }
+
+  const MipRowGeometry row = ComputeMipRowGeometry(tr);
+  AddGpuFlameBatch(tr.draw_list,
+                   MakeMipGpuFlameBatch(
+                       first_inst, static_cast<uint32_t>(total_visible_tiles),
+                       tr.visible_start_time, tr.px_per_time_unit, tr.pos,
+                       tr.max.x, row.y_top, row.y_bottom,
+                       /*is_dynamic=*/true));
+
+  HoveredTileState hovered;
+  if (row.row_hovered_y) {
+    for (const ZoomMipChunkSlice& s : slices) {
+      for (size_t ti = s.first_tile; ti < s.last_tile; ++ti) {
+        UpdateHoveredMipTile(s.entry->tiles[ti], tr, row.mouse_pos.x, hovered);
+      }
+    }
+  }
+
+  if (tr.level_max_duration * tr.px_per_time_unit >= kMinTextWidth) {
+    DrawZoomMipSliceTextCandidates(request, slices, hovered.dom_idx);
+  }
+
+  DrawMipSelectedAndHoveredOverlays(tr, hovered);
+  return MonotonicZoomGpuResult::kRendered;
+}
+
+void Timeline::CollectZoomVisibleTiles(
+    const ZoomMipChunkDrawRequest& request,
+    const ZoomMipChunkSelection& selection,
+    absl::Span<const ZoomMipEntry* const> entries) {
+  DCHECK(timeline_data_.all_levels_start_sorted);
+  const MipTileDrawRequest& tr = request.tile_request;
+  zoom_visible_tiles_scratch_.clear();
+  for (size_t idx = 0; idx < entries.size(); ++idx) {
+    const int c = selection.chunk_indices[idx];
+    const ZoomMipEntry* entry = entries[idx];
+    if (entry->tiles.empty()) {
+      continue;
+    }
+    if (entry->max_end_monotonic ||
+        (c > selection.c_vis_first && c < selection.c_vis_last)) {
+      const internal::TileSliceRange range = VisibleZoomChunkTileRange(
+          entry->tiles, c, selection.c_vis_first, selection.c_vis_last,
+          tr.visible_start_time, tr.visible_end_time);
+      zoom_visible_tiles_scratch_.insert(
+          zoom_visible_tiles_scratch_.end(),
+          entry->tiles.begin() + static_cast<ptrdiff_t>(range.first),
+          entry->tiles.begin() + static_cast<ptrdiff_t>(range.last));
+    } else {
+      for (const LevelMipTile& tile : entry->tiles) {
+        if (tile.max_end >= tr.visible_start_time &&
+            tile.min_start <= tr.visible_end_time) {
+          zoom_visible_tiles_scratch_.push_back(tile);
+        }
+      }
+    }
+  }
+}
+
+bool Timeline::TryDrawZoomMipChunksForLevel(
+    const ZoomMipChunkDrawRequest& request) {
+  if (!timeline_data_.all_levels_start_sorted) {
+    return false;
+  }
+  const MipTileDrawRequest& tr = request.tile_request;
+  DCHECK_GE(tr.global_level, 0);
+  DCHECK_LT(static_cast<size_t>(tr.global_level), level_mip_pyramids_.size());
+  const ZoomMipChunkSelection selection =
+      SelectZoomMipChunks(level_mip_pyramids_[tr.global_level], request);
+  if (selection.chunk_indices.empty()) {
+    return false;
+  }
+  absl::InlinedVector<const ZoomMipEntry*, kMaxZoomMipChunksPerLevelDraw>
+      entries;
+  entries.reserve(selection.chunk_indices.size());
+  bool all_monotonic = true;
+  for (const int c : selection.chunk_indices) {
+    const ZoomMipEntry* entry =
+        GetOrBuildZoomMipChunk(tr.global_level, selection.zoom_tier, c,
+                               /*pinned_front_count=*/entries.size());
+    if (entry == nullptr) {
+      return false;
+    }
+    entries.push_back(entry);
+    if (!entry->max_end_monotonic) {
+      all_monotonic = false;
+    }
+  }
+
+  bool gpu_append_failed = false;
+  if (all_monotonic && IsGpuFlameBatchingAvailable()) {
+    const MonotonicZoomGpuResult gpu_result =
+        TryDrawMonotonicZoomMipChunksGpu(request, selection, entries);
+    if (gpu_result == MonotonicZoomGpuResult::kRendered) {
+      return true;
+    }
+    if (gpu_result == MonotonicZoomGpuResult::kRejected) {
+      return false;
+    }
+    gpu_append_failed = true;
+  }
+
+  CollectZoomVisibleTiles(request, selection, entries);
+  MipTileDrawRequest tile_request = tr;
+  tile_request.tiles = zoom_visible_tiles_scratch_;
+  tile_request.prefix_max_ends = {};
+  tile_request.static_gpu_offset = UINT32_MAX;
+  tile_request.stream_to_dynamic_gpu = !gpu_append_failed;
+  tile_request.raw_events_compacted = false;
+  tile_request.tiles_already_clipped = true;
+  return TryDrawMipTilesForLevel(tile_request);
+}
+
 bool Timeline::TryDrawMipTilesForLevel(const MipTileDrawRequest& request) {
-  const internal::TileSliceRange range = internal::FindVisibleTileRange(
-      request.tiles, request.visible_start_time, request.visible_end_time,
-      request.prefix_max_ends);
+  internal::TileSliceRange range{.first = 0, .last = request.tiles.size()};
+  if (!request.tiles_already_clipped) {
+    range = internal::FindVisibleTileRange(
+        request.tiles, request.visible_start_time, request.visible_end_time,
+        request.prefix_max_ends);
+  }
   const absl::Span<const LevelMipTile> visible_tiles =
       request.tiles.subspan(range.first, range.last - range.first);
-  DCHECK(request.global_level >= 0 &&
-         static_cast<size_t>(request.global_level) <
-             level_mip_pyramids_.size());
-  const bool non_monotonic_raw =
-      !level_mip_pyramids_[request.global_level].raw_prefix_max_ends.empty();
   size_t actual_visible_tiles = visible_tiles.size();
-  size_t actual_visible_events = request.visible_count;
-  if (!request.raw_events_compacted && non_monotonic_raw) {
+  if (!request.raw_events_compacted && !request.prefix_max_ends.empty()) {
     actual_visible_tiles = 0;
     for (const LevelMipTile& tile : visible_tiles) {
       if (tile.max_end >= request.visible_start_time) {
         ++actual_visible_tiles;
       }
     }
-    DCHECK_LT(request.first_idx, request.last_idx);
-    const size_t needed_events =
-        std::max(kMinVisibleEventsForMipDraw, actual_visible_tiles * 2) + 1;
-    actual_visible_events = CountOverlappingEventsUpTo(
-        request.global_level, request.first_idx, request.last_idx,
-        request.visible_start_time, needed_events);
   }
-  if (!request.raw_events_compacted &&
-      (actual_visible_events <= kMinVisibleEventsForMipDraw ||
-       actual_visible_tiles * 2 >= actual_visible_events)) {
+  const bool dynamic_gpu_mip =
+      request.stream_to_dynamic_gpu && IsGpuFlameBatchingAvailable();
+  if (!PassesMipTileReductionGate(request, actual_visible_tiles,
+                                  dynamic_gpu_mip)) {
     return false;
   }
 
-  const Pixel y_top =
-      request.pos.y +
-      request.level_in_group * (request.event_height + request.padding_bottom);
-  const Pixel y_bottom = y_top + request.event_height;
-  const ImVec2 mouse_pos = ImGui::GetMousePos();
-  const bool row_hovered_y =
-      mouse_pos.y >= y_top && mouse_pos.y < y_bottom + request.padding_bottom;
+  const MipRowGeometry row = ComputeMipRowGeometry(request);
 
   const size_t total_events = timeline_data_.total_events();
   HoveredTileState hovered;
-  if (!visible_tiles.empty() && IsGpuFlameBatchingAvailable() &&
-      request.static_gpu_offset != UINT32_MAX) {
-    const uint32_t first_inst =
-        request.static_gpu_offset + static_cast<uint32_t>(range.first);
-    const uint32_t batch_instance_count =
-        static_cast<uint32_t>(visible_tiles.size());
-    AddGpuFlameBatch(
-        request.draw_list,
-        GpuFlameBatch{
-            .first_instance = first_inst,
-            .instance_count = batch_instance_count,
-            .visible_start_us = request.visible_start_time,
-            .px_per_us = static_cast<float>(request.px_per_time_unit),
-            .screen_x_offset = request.pos.x,
-            .timeline_width = request.max.x,
-            .y_top = y_top,
-            .y_bottom = y_bottom,
-            .min_width_px = kEventMinimumDrawWidth,
-            .padding_right_px = 0.0f,
-            .alpha_multiplier = 1.0f,
-            .is_dynamic = false,
-        });
+  uint32_t first_inst = UINT32_MAX;
+  uint32_t batch_instance_count = 0;
+  bool is_dynamic = false;
+  if (!visible_tiles.empty() && IsGpuFlameBatchingAvailable()) {
+    if (request.stream_to_dynamic_gpu) {
+      dynamic_raw_scratch_.clear();
+      dynamic_raw_scratch_.reserve(visible_tiles.size());
+      for (const LevelMipTile& tile : visible_tiles) {
+        DCHECK_GE(tile.max_end, request.visible_start_time);
+        dynamic_raw_scratch_.push_back(MakeGpuFlameInstance(
+            tile.min_start, tile.max_end, tile.blended_color));
+      }
+      batch_instance_count = static_cast<uint32_t>(dynamic_raw_scratch_.size());
+      DCHECK_GT(batch_instance_count, 0u);
+      first_inst = AppendDynamicGpuFlameInstances(dynamic_raw_scratch_);
+      if (first_inst == UINT32_MAX &&
+          !PassesMipTileReductionGate(request, actual_visible_tiles,
+                                      /*use_dynamic_gpu_threshold=*/false)) {
+        return false;
+      }
+      is_dynamic = true;
+    } else if (request.static_gpu_offset != UINT32_MAX) {
+      first_inst =
+          request.static_gpu_offset + static_cast<uint32_t>(range.first);
+      batch_instance_count = static_cast<uint32_t>(visible_tiles.size());
+    }
+  }
+
+  if (first_inst != UINT32_MAX && batch_instance_count > 0) {
+    AddGpuFlameBatch(request.draw_list,
+                     MakeMipGpuFlameBatch(first_inst, batch_instance_count,
+                                          request.visible_start_time,
+                                          request.px_per_time_unit, request.pos,
+                                          request.max.x, row.y_top,
+                                          row.y_bottom, is_dynamic));
     const bool can_draw_text =
         request.level_max_duration * request.px_per_time_unit >= kMinTextWidth;
-    if (row_hovered_y || can_draw_text) {
+    if (row.row_hovered_y || can_draw_text) {
       for (const LevelMipTile& tile : visible_tiles) {
         if (tile.max_end < request.visible_start_time) {
           continue;
@@ -3014,10 +3879,8 @@ bool Timeline::TryDrawMipTilesForLevel(const MipTileDrawRequest& request) {
         if (dom_idx < 0 || static_cast<size_t>(dom_idx) >= total_events) {
           continue;
         }
-        if (row_hovered_y) {
-          UpdateHoveredTile(dom_idx, tile.min_start, tile.max_end, request.pos,
-                            request.max.x, request.px_per_time_unit,
-                            mouse_pos.x, hovered);
+        if (row.row_hovered_y) {
+          UpdateHoveredMipTile(tile, request, row.mouse_pos.x, hovered);
         }
         const bool passes_occ_prefilter =
             !timeline_data_.all_levels_start_sorted ||
@@ -3085,8 +3948,8 @@ bool Timeline::TryDrawMipTilesForLevel(const MipTileDrawRequest& request) {
       right = std::min(right, request.pos.x + request.max.x);
       if (right <= left) continue;
 
-      if (has_valid_dom && row_hovered_y && mouse_pos.x >= left &&
-          mouse_pos.x <= right) {
+      if (has_valid_dom && row.row_hovered_y && row.mouse_pos.x >= left &&
+          row.mouse_pos.x <= right) {
         hovered.dom_idx = dom_idx;
         hovered.left = left;
         hovered.right = right;
@@ -3097,8 +3960,8 @@ bool Timeline::TryDrawMipTilesForLevel(const MipTileDrawRequest& request) {
               ? tile.blended_color
               : (has_valid_dom ? GetEventColor(request.group, dom_idx) : 0u);
       last_mip_right = std::max(last_mip_right, right);
-      request.draw_list->AddRectFilled(ImVec2(left, y_top),
-                                       ImVec2(right, y_bottom), color,
+      request.draw_list->AddRectFilled(ImVec2(left, row.y_top),
+                                       ImVec2(right, row.y_bottom), color,
                                        kCornerRounding, kImDrawFlags);
     }
   }

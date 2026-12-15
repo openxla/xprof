@@ -3140,6 +3140,7 @@ void Timeline::ReleaseTimelineEntriesPreservingStateInternal(
     bool preserve_groups) {
   observed_track_levels_.SyncSingleTecExpandedStates(timeline_data_.groups);
   CaptureSelectionStateIfNeeded();
+  ClearZoomMipCache();
   const size_t entry_count = GetEntryCount();
   const bool should_try_stash = stash_full_overview_on_next_update_ &&
                                 incremental_fetch_enabled_ &&
@@ -4084,6 +4085,7 @@ bool Timeline::RestoreSavedFullOverview() {
   // A track drag refers to tracks by their indices in the current data.
   CancelTrackDrag();
   mip_local_color_lut_group_ = nullptr;
+  ClearZoomMipCache();
   UpdateLevelPositions(saved_full_overview_->data);
   timeline_data_.ReleaseEntryMemory();
   timeline_data_ = std::move(saved_full_overview_->data);
@@ -6868,8 +6870,8 @@ void Timeline::DrawEventsForLevel(int group_index,
   const LevelEventsView events = is_contiguous
                                      ? timeline_data_.LevelEvents(global_level)
                                      : LevelEventsView(event_indices);
-
   const size_t total_events = timeline_data_.total_events();
+
   const Microseconds visible_start_time = PixelToTime(0, px_per_time_unit);
   const Microseconds visible_end_time = PixelToTime(max.x, px_per_time_unit);
 
@@ -6899,29 +6901,41 @@ void Timeline::DrawEventsForLevel(int group_index,
       const Microseconds max_bin_w = kMaxMipBinWidthPx * us_per_px;
       const int selected_mip = pyramid.SelectMipLevel(
           max_bin_w, LevelMipPyramid::CompactedMipFallback::kFinestNonEmpty);
+      MipTileDrawRequest mip_request{
+          .group_index = group_index,
+          .global_level = global_level,
+          .group = grp,
+          .level_max_duration = pyramid.level_max_duration,
+          .raw_events_compacted = pyramid.raw_events_compacted,
+          .first_idx = first_idx,
+          .last_idx = last_idx,
+          .visible_count = visible_count,
+          .px_per_time_unit = px_per_time_unit,
+          .level_in_group = level_in_group,
+          .pos = pos,
+          .max = max,
+          .event_height = event_height,
+          .padding_bottom = padding_bottom,
+          .visible_start_time = visible_start_time,
+          .visible_end_time = visible_end_time,
+          .draw_list = draw_list,
+      };
       if (selected_mip >= 0) {
-        if (TryDrawMipTilesForLevel(MipTileDrawRequest{
-                .group_index = group_index,
-                .global_level = global_level,
-                .group = grp,
-                .tiles = pyramid.levels[selected_mip].tiles,
-                .prefix_max_ends = pyramid.levels[selected_mip].prefix_max_ends,
-                .static_gpu_offset =
-                    pyramid.levels[selected_mip].gpu_instance_offset,
-                .level_max_duration = pyramid.level_max_duration,
-                .raw_events_compacted = pyramid.raw_events_compacted,
-                .first_idx = first_idx,
-                .last_idx = last_idx,
-                .visible_count = visible_count,
-                .px_per_time_unit = px_per_time_unit,
-                .level_in_group = level_in_group,
-                .pos = pos,
-                .max = max,
-                .event_height = event_height,
-                .padding_bottom = padding_bottom,
-                .visible_start_time = visible_start_time,
-                .visible_end_time = visible_end_time,
-                .draw_list = draw_list,
+        mip_request.tiles = pyramid.levels[selected_mip].tiles;
+        mip_request.prefix_max_ends =
+            pyramid.levels[selected_mip].prefix_max_ends;
+        mip_request.static_gpu_offset =
+            pyramid.levels[selected_mip].gpu_instance_offset;
+        if (TryDrawMipTilesForLevel(mip_request)) {
+          return;
+        }
+      } else if (timeline_data_.all_levels_start_sorted &&
+                 pyramid.visible_event_count >= kMinEventsForZoomMip) {
+        DCHECK(!pyramid.raw_events_compacted);
+        if (TryDrawZoomMipChunksForLevel(ZoomMipChunkDrawRequest{
+                .tile_request = mip_request,
+                .events = events,
+                .max_bin_w = max_bin_w,
             })) {
           return;
         }
@@ -6947,6 +6961,7 @@ void Timeline::DrawEventsForLevel(int group_index,
       })) {
     return;
   }
+
   Pixel last_drawn_right = -std::numeric_limits<Pixel>::infinity();
   Pixel last_instant_px_col = -std::numeric_limits<Pixel>::infinity();
   for (size_t k = first_idx; k < last_idx; ++k) {

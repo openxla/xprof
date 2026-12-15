@@ -36,10 +36,14 @@ namespace testing {
 namespace {
 
 using ::testing::_;
+using ::testing::AllOf;
 using ::testing::Contains;
+using ::testing::Each;
 using ::testing::ElementsAre;
 using ::testing::EndsWith;
+using ::testing::Field;
 using ::testing::IsEmpty;
+using ::testing::Le;
 using ::testing::Pair;
 
 struct QuadXRange {
@@ -242,9 +246,15 @@ void LoadTimelineForGpuDraw(Timeline& timeline, FlameChartTimelineData data,
 }
 
 const std::vector<Timeline::GpuFlameBatch>& LoadAndDrawGpu(
-    Timeline& timeline, FlameChartTimelineData data, TimeRange range) {
-  LoadTimelineForGpuDraw(timeline, std::move(data), range, range);
+    Timeline& timeline, FlameChartTimelineData data, TimeRange data_range,
+    TimeRange visible_range) {
+  LoadTimelineForGpuDraw(timeline, std::move(data), data_range, visible_range);
   return DrawFrameAndGetBatches(timeline);
+}
+
+const std::vector<Timeline::GpuFlameBatch>& LoadAndDrawGpu(
+    Timeline& timeline, FlameChartTimelineData data, TimeRange range) {
+  return LoadAndDrawGpu(timeline, std::move(data), range, range);
 }
 
 void ForceCompactOverview(TestTimeline& timeline) {
@@ -344,14 +354,16 @@ void AppendUniformPackedEvents(
   }
 }
 
-void PushPackedEvent(FlameChartTimelineData& data, uint64_t start_ps,
-                     uint64_t dur_ps,
-                     std::optional<uint16_t> u16_lid = std::nullopt) {
+int PushPackedEvent(FlameChartTimelineData& data, uint64_t start_ps,
+                    uint64_t dur_ps,
+                    std::optional<uint16_t> u16_lid = std::nullopt) {
+  const int idx = static_cast<int>(data.total_events());
   data.packed_start_ps_.PushBack(start_ps);
   data.packed_total_ps_.PushBack(dur_ps);
   if (u16_lid.has_value()) {
     data.compact_name_u16_.push_back(*u16_lid);
   }
+  return idx;
 }
 
 void AppendUnpackedEvents(FlameChartTimelineData& data, int count, double start,
@@ -660,6 +672,74 @@ FlameChartTimelineData MakeTwoSiblingProcessesData(SiblingStorageKind storage) {
     }
   }
   data.level_offsets = {0, 300, 600};
+  return data;
+}
+
+constexpr size_t kMaxZoomMipCacheBytes = 8u * 1024u * 1024u;
+
+void AppendLegacyUniformEvents(FlameChartTimelineData& data, int count,
+                               absl::string_view name, double first_start_us,
+                               double step_us, double dur_us,
+                               bool populate_csr = false) {
+  for (int i = 0; i < count; ++i) {
+    const int idx = static_cast<int>(data.entry_start_times.size());
+    data.entry_names.emplace_back(name);
+    data.entry_levels.push_back(0);
+    data.entry_start_times.push_back(first_start_us +
+                                     static_cast<double>(i) * step_us);
+    data.entry_total_times.push_back(dur_us);
+    if (populate_csr) {
+      data.level_event_indices.push_back(idx);
+    }
+  }
+}
+
+FlameChartTimelineData MakeSingleThreadZoomTimeline(
+    absl::string_view thread_name, std::vector<std::string> string_pool = {},
+    bool all_levels_start_sorted = true) {
+  FlameChartTimelineData data;
+  data.all_levels_start_sorted = all_levels_start_sorted;
+  data.interned_string_pool = std::move(string_pool);
+  Group proc = MakeProcessGroup("Process 1", 0, 1, /*expanded=*/true, 1);
+  proc.has_children = true;
+  proc.child_indices = {1};
+  Group thread = MakeThreadGroup(thread_name, 0, 0, 1, /*expanded=*/true, 1, 1);
+  if (data.interned_string_pool.size() > 1) {
+    thread.local_name_ids.reserve(data.interned_string_pool.size() - 1);
+    for (uint32_t i = 1; i < data.interned_string_pool.size(); ++i) {
+      thread.local_name_ids.push_back(i);
+    }
+    thread.name_offset = 0;
+  }
+  data.groups = {std::move(proc), std::move(thread)};
+  return data;
+}
+
+FlameChartTimelineData MakeStandardZoomTimeline(
+    int events_per_level = 12000, uint64_t start_step_ps = 5'000'000ULL,
+    uint64_t dur_ps = 2'000'000ULL, absl::string_view op_name = "zoom_op",
+    int num_levels = 1) {
+  return MakePackedProcessTimeline(PackedProcessSpec{
+      .num_levels = num_levels,
+      .events_per_level = events_per_level,
+      .start_step_ps = start_step_ps,
+      .dur_ps = dur_ps,
+      .string_pool = {"", std::string(op_name)},
+  });
+}
+
+FlameChartTimelineData MakeGapPackedTimeline(absl::string_view thread_name,
+                                             absl::string_view op_name) {
+  FlameChartTimelineData data =
+      MakeSingleThreadZoomTimeline(thread_name, {"", std::string(op_name)});
+  constexpr int kHalf = 6000;
+  data.ReservePacked(kHalf * 2);
+  // First half in [0, 6000 us], empty gap in (6000, 54000 us), second half in
+  // [54000, 60000 us].
+  AppendUniformPackedEvents(data, kHalf, 0ULL, 1'000'000ULL, 500'000ULL, 0u);
+  AppendUniformPackedEvents(data, kHalf, 54'000'000'000ULL, 1'000'000ULL,
+                            500'000ULL, 0u);
+  data.level_offsets = {0, data.total_events()};
   return data;
 }
 
@@ -1467,6 +1547,36 @@ TEST(TimelineTest,
   }
 }
 
+TEST_F(RealTimelineImGuiFixture, ZoomMipCacheCapsMemoryAtEightMiBWithEviction) {
+  ImGui::GetIO().DisplaySize = ImVec2(1920.0f, 1600.0f);
+
+  // 20 tracks * 131,072 events across [0, 327680.0] us (2.5 us stride, 2.0 us
+  // dur). At a 5% window [0, 16384.0] us on ~1650 px (~9.9 us/px), coarse 2048
+  // bins (160 us/bin) are too wide while 32,768-bin zoom MIPs (10 us/bin <=
+  // 12.4 us) match, allocating 1 MiB per track; 20 tracks would be 20 MiB
+  // uncapped, so LRU eviction must cap ZoomMipCache at <= 8 MiB.
+  FlameChartTimelineData data = MakePackedProcessTimeline(PackedProcessSpec{
+      .num_levels = 20,
+      .events_per_level = 131072,
+      .start_step_ps = 2'500'000ULL,
+      .dur_ps = 2'000'000ULL,
+      .string_pool = {"", "dense_op"},
+      .thread_prefix = "Track ",
+  });
+
+  timeline_.set_force_gpu_flame_batch_mode_for_test(true);
+  const std::vector<Timeline::GpuFlameBatch>& batches = LoadAndDrawGpu(
+      timeline_, std::move(data), {0.0, 327680.0}, {0.0, 16384.0});
+
+  EXPECT_GT(timeline_.zoom_mip_cache_bytes_for_test(), 0u);
+  EXPECT_LE(timeline_.zoom_mip_cache_bytes_for_test(), kMaxZoomMipCacheBytes);
+  ASSERT_FALSE(batches.empty());
+  EXPECT_THAT(
+      batches,
+      Each(AllOf(Field(&Timeline::GpuFlameBatch::is_dynamic, true),
+                 Field(&Timeline::GpuFlameBatch::instance_count, Le(2000u)))));
+}
+
 TEST_F(RealTimelineImGuiFixture,
        RestoreSavedFullOverviewReuploadsFromPyramidsWhenHostInstancesCleared) {
   auto make_data = [](int num_events, double span_us) {
@@ -1535,6 +1645,171 @@ TEST_F(RealTimelineImGuiFixture,
 
   DrawFrameAndGetBatches(timeline_);
   EXPECT_GT(ImGui::GetDrawData()->TotalVtxCount, unselected_vtx);
+}
+
+TEST_F(RealTimelineImGuiFixture,
+       ZoomMipChunkCachePansFiftyTracksWithoutThrashingAndCapsAtEightMiB) {
+  ImGui::GetIO().DisplaySize = ImVec2(1000.0f, 1600.0f);
+
+  // 50 visible tracks * 32,768 events across [0, 327680.0] us (10 us stride).
+  // Under unchunked full-level zoom MIPs, 50 tracks > 8 MiB caused 100% cyclic
+  // Belady eviction on every pan frame. With 1024-bin spatial chunks, all 5
+  // pan frames across [0.15, 0.31] fit inside <= 8 MiB with 0 warm misses, and
+  // sweeping across the entire trace (> 12 MiB total chunks) enforces the <= 8
+  // MiB LRU cap.
+  constexpr int kNumTracks = 50;
+  FlameChartTimelineData data = MakePackedProcessTimeline(PackedProcessSpec{
+      .num_levels = kNumTracks,
+      .events_per_level = 32768,
+      .start_step_ps = 10'000'000ULL,
+      .dur_ps = 8'000'000ULL,
+      .string_pool = {"", "dense_op"},
+      .thread_prefix = "Track ",
+  });
+
+  constexpr double kSpanUs = 327680.0;
+  constexpr double kZoomSpanUs = kSpanUs * 0.08;
+  timeline_.set_force_gpu_flame_batch_mode_for_test(true);
+  timeline_.set_data_time_range({0.0, kSpanUs});
+  timeline_.SetTimelineData(std::move(data));
+
+  auto pan_five_frames = [&]() {
+    for (int f = 0; f < 5; ++f) {
+      const double win_start = (0.15 + 0.02 * static_cast<double>(f)) * kSpanUs;
+      timeline_.SetVisibleRange({win_start, win_start + kZoomSpanUs});
+      DrawFrameAndGetBatches(timeline_);
+    }
+  };
+  pan_five_frames();
+
+  EXPECT_GT(timeline_.zoom_mip_cache_bytes_for_test(), 0u);
+  EXPECT_LE(timeline_.zoom_mip_cache_bytes_for_test(), kMaxZoomMipCacheBytes);
+  EXPECT_EQ(timeline_.emitted_gpu_flame_batches_for_test().size(),
+            static_cast<size_t>(kNumTracks));
+  const size_t misses_after_cold_pan =
+      timeline_.zoom_mip_cache_misses_for_test();
+  const size_t hits_before_warm_pan = timeline_.zoom_mip_cache_hits_for_test();
+
+  // Re-panning the exact same 5 frames across 50 tracks must achieve 100% cache
+  // hits (0 new misses).
+  pan_five_frames();
+  EXPECT_EQ(timeline_.zoom_mip_cache_misses_for_test(), misses_after_cold_pan);
+  EXPECT_GT(timeline_.zoom_mip_cache_hits_for_test(), hits_before_warm_pan);
+
+  // Sweeping across all disjoint 8% windows (> 12 MiB of total chunk volume)
+  // must stay strictly bounded by kMaxZoomMipCacheBytes.
+  for (int w = 0; w < 12; ++w) {
+    const double win_start = (0.08 * static_cast<double>(w)) * kSpanUs;
+    timeline_.SetVisibleRange({win_start, win_start + kZoomSpanUs});
+    DrawFrameAndGetBatches(timeline_);
+    EXPECT_LE(timeline_.zoom_mip_cache_bytes_for_test(), kMaxZoomMipCacheBytes)
+        << "at sweep window " << w;
+  }
+}
+
+TEST_F(RealTimelineImGuiFixture,
+       ZoomMipChunkCachePreservesLongParentEventStraddlingAcrossManyChunks) {
+  ImGui::GetIO().DisplaySize = ImVec2(1920.0f, 800.0f);
+
+  FlameChartTimelineData data = MakeSingleThreadZoomTimeline(
+      "Thread 1", {"", "root_span", "tail_micro_op"});
+
+  // Event 0 starts in chunk 0 at 10 us and spans all the way to 295,000 us
+  // (chunk 28 of 32), followed by 16,000 fine 2-us events in [295001, 327001]
+  // us so visible_tiles * 2 < visible_count triggers chunked ZoomMipCache MIP
+  // rendering at [290000, 306384] us without scanning empty chunks 1..27.
+  data.ReservePacked(16001);
+  PushPackedEvent(data, 10ULL * 1'000'000ULL, 294'990ULL * 1'000'000ULL, 0u);
+  AppendUniformPackedEvents(data, 16000, 295'001ULL * 1'000'000ULL,
+                            2'000'000ULL, 1'500'000ULL, 1u);
+  data.level_offsets = {0, data.total_events()};
+
+  timeline_.set_force_gpu_flame_batch_mode_for_test(true);
+  const std::vector<Timeline::GpuFlameBatch>& batches = LoadAndDrawGpu(
+      timeline_, std::move(data), {0.0, 327680.0}, {290000.0, 306384.0});
+
+  ASSERT_EQ(batches.size(), 1u);
+  EXPECT_TRUE(batches[0].is_dynamic);
+  ASSERT_GT(timeline_.dynamic_raw_flame_instances_count_for_test(), 1u);
+  // Prove TryDrawZoomMipChunksForLevel rendered ~1,142 MIP tiles rather than
+  // falling back to the 5,693 visible raw events.
+  EXPECT_LT(timeline_.dynamic_raw_flame_instances_count_for_test(), 1500u);
+  // First dynamic GPU instance must be the straddling parent from chunk 0
+  // starting at ~10 us and ending at ~295,000 us.
+  const InstanceSpan first_inst = DynamicInstanceSpan(timeline_, 0);
+  EXPECT_NEAR(first_inst.start, 10.0, 1e-2);
+  EXPECT_NEAR(first_inst.end, 295000.0, 1.0);
+  // Only chunk 0 + visible chunks [28..29] should have been built (<= 4 misses,
+  // skipping empty intermediate chunks 1..27).
+  EXPECT_LE(timeline_.zoom_mip_cache_misses_for_test(), 4u);
+}
+
+TEST_F(RealTimelineImGuiFixture,
+       ZoomMipCachePathologicalSpanningSlicesDoNotThrashOrUseAfterFree) {
+  ImGui::GetIO().DisplaySize = ImVec2(1920.0f, 800.0f);
+
+  for (const bool start_sorted : {false, true}) {
+    SCOPED_TRACE(absl::StrCat("start_sorted=", start_sorted));
+    FlameChartTimelineData data = MakeSingleThreadZoomTimeline(
+        "Spanning Thread", {"", "spanning_op"}, start_sorted);
+
+    // Populate 262,144 overlapping slices spanning to 262,144 us so zooming
+    // into the final [260144, 262144] us window selects zoom_tier = 0 (262,144
+    // bins = 256 chunks) while every preceding chunk overlaps the viewport.
+    constexpr int kNumEvents = 262144;
+    data.ReservePacked(kNumEvents);
+    for (int i = 0; i < kNumEvents; ++i) {
+      PushPackedEvent(data, static_cast<uint64_t>(i) * 1'000'000ULL,
+                      static_cast<uint64_t>(kNumEvents - i) * 1'000'000ULL, 0u);
+    }
+    data.level_offsets = {0, data.total_events()};
+
+    timeline_.set_force_gpu_flame_batch_mode_for_test(true);
+    const std::vector<Timeline::GpuFlameBatch>& batches = LoadAndDrawGpu(
+        timeline_, std::move(data), {0.0, 262144.0}, {260144.0, 262144.0});
+
+    // Per-level chunk cap skips building >16 ZoomMipCache chunks and falls
+    // back cleanly to dynamic GPU raw-event emission.
+    EXPECT_EQ(timeline_.zoom_mip_cache_misses_for_test(), 0u);
+    ASSERT_EQ(batches.size(), 1u);
+    EXPECT_TRUE(batches[0].is_dynamic);
+    EXPECT_GT(timeline_.dynamic_raw_flame_instances_count_for_test(), 0u);
+  }
+}
+
+TEST_F(RealTimelineImGuiFixture,
+       ZoomMipCachePinnedEntriesPreventSelfEvictionUnderTightBudget) {
+  ImGui::GetIO().DisplaySize = ImVec2(1920.0f, 800.0f);
+
+  FlameChartTimelineData data =
+      MakeSingleThreadZoomTimeline("Pinned Thread", {"", "pinned_op"});
+
+  // Populate 12,000 events over [0, 60000] us where every chunk 0..3 starts a
+  // long slice overlapping [30000, 45000] us, so chunk_indices = {0..5} (6 <=
+  // kMaxZoomMipChunksPerLevelDraw = 16) enters TryDrawZoomMipChunksForLevel.
+  constexpr int kNumEvents = 12000;
+  data.ReservePacked(kNumEvents);
+  for (int i = 0; i < kNumEvents; ++i) {
+    const uint64_t dur_ps =
+        (i % 1500 == 0) ? (static_cast<uint64_t>(60000 - i * 5) * 1'000'000ULL)
+                        : 2'000'000ULL;
+    PushPackedEvent(data, static_cast<uint64_t>(i) * 5'000'000ULL, dur_ps, 0u);
+  }
+  data.level_offsets = {0, data.total_events()};
+
+  timeline_.set_force_gpu_flame_batch_mode_for_test(true);
+  // 110 KiB fits 3 full 1024-tile non-monotonic chunks (~32 KiB each without
+  // dead gpu_instances/text_candidate_indices), forcing chunk 3 to hit the
+  // pinned_front_count guard inside GetOrBuildZoomMipChunk without UAF.
+  timeline_.set_max_zoom_mip_cache_bytes_for_test(110u * 1024u);
+  const std::vector<Timeline::GpuFlameBatch>& batches = LoadAndDrawGpu(
+      timeline_, std::move(data), {0.0, 60000.0}, {30000.0, 45000.0});
+
+  EXPECT_EQ(timeline_.zoom_mip_cache_misses_for_test(), 4u);
+  EXPECT_LE(timeline_.zoom_mip_cache_bytes_for_test(), 110u * 1024u);
+  ASSERT_EQ(batches.size(), 1u);
+  EXPECT_TRUE(batches[0].is_dynamic);
+  EXPECT_GT(timeline_.dynamic_raw_flame_instances_count_for_test(), 0u);
 }
 
 TEST_F(RealTimelineImGuiFixture,
@@ -1654,6 +1929,29 @@ TEST_F(RealTimelineImGuiFixture,
   timeline_.SetTimelineData(std::move(zoomed_extra));
   ASSERT_EQ(timeline_.level_mip_pyramids_for_test().size(), 4u);
   EXPECT_FALSE(timeline_.level_mip_pyramids_for_test()[3].has_pyramid);
+}
+
+TEST_F(RealTimelineImGuiFixture,
+       ZoomMipCacheDynamicGpuRendersModerateDensityLevelWithoutTwoXThreshold) {
+  ImGui::GetIO().DisplaySize = ImVec2(1920.0f, 800.0f);
+
+  // Populate 12,000 events spaced every 5 us over [0, 60000] us so that at
+  // [0, 15000] us (25% zoom), visible_count = 3,000 and ZoomMipCache selects
+  // the 8,192-bin tier (~2,048 visible tiles, satisfying visible_tiles <
+  // visible_count while 2 * visible_tiles >= visible_count).
+  timeline_.set_force_gpu_flame_batch_mode_for_test(true);
+  const std::vector<Timeline::GpuFlameBatch>& batches =
+      LoadAndDrawGpu(timeline_,
+                     MakeStandardZoomTimeline(12000, 5'000'000ULL, 2'000'000ULL,
+                                              "moderate_op"),
+                     {0.0, 60000.0}, {0.0, 15000.0});
+
+  ASSERT_EQ(batches.size(), 1u);
+  EXPECT_TRUE(batches[0].is_dynamic);
+  const size_t emitted_instances =
+      timeline_.dynamic_raw_flame_instances_count_for_test();
+  EXPECT_GT(emitted_instances, 1800u);
+  EXPECT_LT(emitted_instances, 2300u);
 }
 
 TEST_F(
@@ -1879,6 +2177,39 @@ TEST_F(RealTimelineImGuiFixture,
       }
     }
   }
+
+  // Also exercise ZoomMip chunk building on the wide-name track and verify
+  // emitted GPU flame instances carry the exact wide-name colors.
+  const FlameChartTimelineData& loaded_data = timeline_.timeline_data();
+  const ImU32 expected_wide_a =
+      GetColorForId(loaded_data.interned_string_pool[wide_id_a], trace_colors);
+  const ImU32 expected_wide_b =
+      GetColorForId(loaded_data.interned_string_pool[wide_id_b], trace_colors);
+  timeline_.set_force_gpu_flame_batch_mode_for_test(true);
+  timeline_.SetVisibleRange({1.0, kEndUs * 0.25}, /*animate=*/false);
+  const std::vector<Timeline::GpuFlameBatch>& wide_batches_q1 =
+      DrawFrameAndGetBatches(timeline_);
+  ASSERT_EQ(wide_batches_q1.size(), 2u);
+  EXPECT_TRUE(wide_batches_q1[0].is_dynamic);
+  EXPECT_TRUE(wide_batches_q1[1].is_dynamic);
+  EXPECT_GT(timeline_.zoom_mip_cache_misses_for_test(), 0u);
+  EXPECT_GT(timeline_.zoom_mip_cache_bytes_for_test(), 0u);
+  ASSERT_GT(timeline_.dynamic_raw_flame_instances_count_for_test(), 0u);
+  // Level 1 is drawn second so dynamic_raw_scratch_ holds Level 1's first
+  // quarter (uniform wide_id_b).
+  EXPECT_EQ(timeline_.dynamic_raw_flame_instance_color_for_test(0),
+            expected_wide_b);
+  EXPECT_NE(timeline_.dynamic_raw_flame_instance_color_for_test(0), color0);
+
+  // Also verify Level 1's last quarter emits uniform wide_id_a instances.
+  timeline_.SetVisibleRange({kEndUs * 0.75, kEndUs}, /*animate=*/false);
+  const std::vector<Timeline::GpuFlameBatch>& wide_batches_q4 =
+      DrawFrameAndGetBatches(timeline_);
+  ASSERT_EQ(wide_batches_q4.size(), 2u);
+  ASSERT_GT(timeline_.dynamic_raw_flame_instances_count_for_test(), 0u);
+  EXPECT_EQ(timeline_.dynamic_raw_flame_instance_color_for_test(0),
+            expected_wide_a);
+  EXPECT_NE(timeline_.dynamic_raw_flame_instance_color_for_test(0), color0);
 }
 
 TEST_F(RealTimelineImGuiFixture,
@@ -4039,6 +4370,9 @@ TEST_F(MockTimelineImGuiFixture,
 
   const ImVec2 pos(100.0f, 50.0f);
   const ImVec2 max(1000.0f, 500.0f);
+  // Disable zoom-MIP caching so DrawEventsForLevelBase exercises the dynamic
+  // GPU raw-event galloping path directly.
+  timeline_.set_max_zoom_mip_cache_bytes_for_test(0);
   // 1. Full 400-event run coalesces into a single [0.0, 399.5] us instance.
   {
     timeline_.set_force_gpu_flame_batch_mode_for_test(true);
@@ -4334,6 +4668,281 @@ TEST_F(MockTimelineImGuiFixture,
         ImVec2(test_case.width, 20.0f), 16.0f, 2.0f);
     EXPECT_EQ(timeline_.dynamic_raw_flame_instances_count_for_test(),
               test_case.expected_instances);
+  }
+}
+
+TEST_F(RealTimelineImGuiFixture,
+       ZoomMipFastPathHoverOverlayNonMonotonicAndGuardEdges) {
+  ImGui::GetIO().DisplaySize = ImVec2(1920.0f, 800.0f);
+
+  // Part A: Multi-page (>1024) strictly non-overlapping packed level with 1,500
+  // events inside bin 0 (spanning page boundary idx=1024) + >UINT32_MAX dom dur
+  // + >48-bit start overflow + bin-boundary safety-margin event: exercises
+  // BuildMipPyramidPackedFastPath & BuildZoomMipChunkPackedFastPath page-start
+  // fast runs, AccumulateNonOverlappingPageBinRun >UINT32_MAX, and start_ov
+  // lower_bound.
+  {
+    // Put 65,500 events on level 0 so level 1 begins at index 65,500 and its
+    // 200 head events in bin 0 cross PagedPodArray::kPageSize (65,536) mid-bin,
+    // exercising page-start fast runs in both BuildMipPyramidPackedFastPath and
+    // BuildZoomMipChunkPackedFastPath in <2 ms!
+    constexpr size_t kPadEvents = 65500;
+    constexpr size_t kHeadEvents = 200;
+    constexpr size_t kTailEvents = 4800;
+    constexpr size_t kLvl1Events = kHeadEvents + kTailEvents;
+    constexpr uint64_t kLargeRelPs = (1ULL << 49);
+    FlameChartTimelineData dense;
+    dense.time_origin_ps = 1'000'000ULL;
+    dense.all_levels_start_sorted = true;
+    dense.interned_string_pool = {"", "DenseA", "DenseB"};
+    Group p = MakeProcessGroup("DenseProc", 0, 2, /*expanded=*/true, 1);
+    p.has_children = true;
+    p.child_indices = {1, 2};
+    Group t0 = MakeThreadGroup("PadThread", 0, 0, 1, /*expanded=*/true, 1, 10);
+    t0.local_name_ids = {1u};
+    t0.name_offset = 0;
+    Group t1 =
+        MakeThreadGroup("DenseThread", 0, 1, 1, /*expanded=*/true, 1, 11);
+    t1.local_name_ids = {1u, 2u};
+    t1.name_offset = kPadEvents;
+    dense.groups = {p, t0, t1};
+    dense.ReservePacked(kPadEvents + kLvl1Events);
+    AppendUniformPackedEvents(dense, static_cast<int>(kPadEvents), 0ULL,
+                              1'000'000ULL, 500'000ULL, 0u);
+    // Level 1 Event 0: > UINT32_MAX duration (5,000 us) in bin 0; events
+    // 1..199 stay inside bin 0 across index 65,536!
+    PushPackedEvent(dense, 0ULL, 5'000'000'000ULL, 0u);
+    for (size_t i = 1; i < kHeadEvents; ++i) {
+      PushPackedEvent(dense, 5'001'000'000ULL + i * 2'000'000ULL, 1'000'000ULL,
+                      static_cast<uint16_t>(i & 1u));
+    }
+    // Tail events include one right inside bin-0's 16-ps safety margin and a
+    // final >48-bit start overflow event.
+    const uint64_t bin0_edge_ps =
+        static_cast<uint64_t>(
+            (static_cast<double>(kLargeRelPs + 1'000'000ULL) / 2048.0)) -
+        4ULL;
+    PushPackedEvent(dense, bin0_edge_ps, 1'000'000ULL, 0u);
+    const uint64_t tail_step =
+        (kLargeRelPs - bin0_edge_ps - 10'000'000ULL) / kTailEvents;
+    AppendUniformPackedEvents(dense, static_cast<int>(kTailEvents - 2),
+                              bin0_edge_ps + 10'000'000ULL + tail_step,
+                              tail_step, 1'000'000ULL, 1u);
+    PushPackedEvent(dense, kLargeRelPs, 1'000'000ULL, 0u);
+    dense.level_offsets = {0, kPadEvents, dense.total_events()};
+    dense.level_stats = {
+        {.min_start_ps = dense.time_origin_ps,
+         .max_end_ps = dense.time_origin_ps + kPadEvents * 1'000'000ULL,
+         .count = static_cast<uint32_t>(kPadEvents),
+         .non_overlapping = true},
+        {.min_start_ps = dense.time_origin_ps,
+         .max_end_ps = dense.time_origin_ps + kLargeRelPs + 1'000'000ULL,
+         .count = static_cast<uint32_t>(kLvl1Events),
+         .non_overlapping = true},
+    };
+    const double span_us =
+        static_cast<double>(dense.time_origin_ps + kLargeRelPs) * 1e-6 + 2.0;
+    timeline_.set_force_gpu_flame_batch_mode_for_test(true);
+    // Zoom into ~25% of trace -> selects 8192-bin zoom tier on level 1 with
+    // bin0 ~68.7ms so all 200 head events cross page boundary 65,536!
+    const std::vector<Timeline::GpuFlameBatch>& dense_batches = LoadAndDrawGpu(
+        timeline_, std::move(dense), {1.0, span_us}, {1.0, span_us * 0.25});
+    ASSERT_GE(dense_batches.size(), 1u);
+
+    // Zoom in so visible_events_count > kMaxRawEventsForLevelUtilization in
+    // AccumulateLevelUtilizationForTest (hitting SelectLevelUtilizationMip
+    // fallback to MIP tier 0).
+    timeline_.SetVisibleRange({1.0, 65000.0}, /*animate=*/false);
+    const std::vector<Pixel> dense_util =
+        timeline_.AccumulateLevelUtilizationForTest(
+            0, /*px_per_time_unit_val=*/1.0, 200);
+    EXPECT_EQ(dense_util.size(), 200u);
+  }
+
+  // Part B: Non-monotonic raw level with monotonic zoom-MIP chunks (event 0 has
+  // dur 7.5us > 5us step -> raw_prefix_max_ends non-empty, while staying within
+  // zoom tile 0 so all_monotonic == true!) + hover over selected event + text
+  // skip. Non-zero origin (> total span) exercises `(s - level_min_ts)`.
+  constexpr uint64_t kPartBOriginPs = 100'000'000'000ULL;
+  constexpr double kPartBOriginUs = 100000.0;
+  FlameChartTimelineData packed = MakePackedProcessTimeline(PackedProcessSpec{
+      .num_levels = 1,
+      .events_per_level = 12000,
+      .time_origin_ps = kPartBOriginPs,
+      .start_step_ps = 5'000'000ULL,
+      .dur_ps = 2'000'000ULL,
+      .override_dur_index = 0,
+      .override_dur_ps = 7'100'000ULL,
+      .string_pool = {"", "OpA", "OpB"},
+  });
+  timeline_.set_force_gpu_flame_batch_mode_for_test(true);
+  timeline_.set_data_time_range({kPartBOriginUs, kPartBOriginUs + 60000.0});
+  timeline_.SetVisibleRange({kPartBOriginUs, kPartBOriginUs + 15000.0},
+                            /*animate=*/false);
+  timeline_.SetTimelineData(std::move(packed));
+  timeline_.set_selected_event_index_for_test(0);
+  DrawFrameAndGetBatches(timeline_);
+  ASSERT_EQ(timeline_.emitted_gpu_flame_batches_for_test().size(), 1u);
+  EXPECT_FLOAT_EQ(
+      timeline_.emitted_gpu_flame_batches_for_test()[0].padding_right_px, 0.0f);
+  const size_t part_b_count =
+      timeline_.dynamic_raw_flame_instances_count_for_test();
+  EXPECT_GT(part_b_count, 1800u);
+  EXPECT_LT(part_b_count, 2300u);
+  EXPECT_NEAR(DynamicInstanceSpan(timeline_, 0).start, kPartBOriginUs, 20.0);
+  EXPECT_GT(DynamicInstanceSpan(timeline_, part_b_count - 1).end,
+            kPartBOriginUs + 14500.0);
+  // Populated chunk tiles exceed overhead-only ZoomMipEntry bytes (4 KiB).
+  EXPECT_GT(timeline_.zoom_mip_cache_bytes_for_test(), 4096u);
+  const float row0_mid_y =
+      (timeline_.emitted_gpu_flame_batches_for_test()[0].y_top +
+       timeline_.emitted_gpu_flame_batches_for_test()[0].y_bottom) *
+      0.5f;
+  ImGui::GetIO().AddMousePosEvent(timeline_.GetLabelWidth() + 1.0f, row0_mid_y);
+  const std::vector<Timeline::GpuFlameBatch>& hovered_zoom_batches =
+      DrawFrameAndGetBatches(timeline_);
+  ASSERT_EQ(hovered_zoom_batches.size(), 1u);
+  EXPECT_TRUE(hovered_zoom_batches[0].is_dynamic);
+
+  // Coarse MIP hover over selected event.
+  timeline_.SetVisibleRange({kPartBOriginUs, kPartBOriginUs + 60000.0},
+                            /*animate=*/false);
+  ImGui::GetIO().AddMousePosEvent(timeline_.GetLabelWidth() + 1.0f, row0_mid_y);
+  DrawFrameAndGetBatches(timeline_);
+  EXPECT_EQ(timeline_.emitted_gpu_flame_batches_for_test().size(), 1u);
+  EXPECT_FALSE(timeline_.emitted_gpu_flame_batches_for_test()[0].is_dynamic);
+
+  // Gap chunk (empty entry->tiles in TryDrawZoomMipChunksForLevel) +
+  // vis_chunk_count > 16 fallback.
+  {
+    const std::vector<Timeline::GpuFlameBatch>& gap_batches =
+        LoadAndDrawGpu(timeline_, MakeGapPackedTimeline("GapThread", "GapOp"),
+                       {0.0, 60000.0}, {0.0, 15000.0});
+    ASSERT_EQ(gap_batches.size(), 1u);
+    EXPECT_TRUE(gap_batches[0].is_dynamic);
+    EXPECT_GT(timeline_.zoom_mip_cache_misses_for_test(), 0u);
+    EXPECT_GT(timeline_.dynamic_raw_flame_instances_count_for_test(), 0u);
+    EXPECT_LT(timeline_.dynamic_raw_flame_instances_count_for_test(), 1200u);
+    // Very wide screen / narrow bin tier forcing > 16 chunks visible.
+    const size_t misses_before_wide =
+        timeline_.zoom_mip_cache_misses_for_test();
+    ImGui::GetIO().DisplaySize = ImVec2(24000.0f, 800.0f);
+    timeline_.SetVisibleRange({0.0, 15000.0}, /*animate=*/false);
+    const std::vector<Timeline::GpuFlameBatch>& wide_batches =
+        DrawFrameAndGetBatches(timeline_);
+    ASSERT_EQ(wide_batches.size(), 1u);
+    EXPECT_TRUE(wide_batches[0].is_dynamic);
+    EXPECT_EQ(timeline_.zoom_mip_cache_misses_for_test(), misses_before_wide);
+    ImGui::GetIO().DisplaySize = ImVec2(1920.0f, 800.0f);
+  }
+
+  // Small level (< kMinVisibleEventsForMipDraw) for dynamic GPU hover +
+  // duplicate-pixel-column instants.
+  FlameChartTimelineData dyn = MakeSingleThreadZoomTimeline("DynThread");
+  dyn.entry_names = {"Inst0", "Inst1", "WideEvent", "WideEvent2"};
+  dyn.entry_start_times = {10.0, 10.0001, 20.0, 40.0};
+  dyn.entry_total_times = {0.0, 0.0, 30.0, 15.0};
+  dyn.entry_levels = {0, 0, 0, 0};
+  dyn.level_offsets = {0, 4};
+  timeline_.set_data_time_range({0.0, 100.0});
+  timeline_.SetVisibleRange({0.0, 100.0}, /*animate=*/false);
+  timeline_.SetTimelineData(std::move(dyn));
+  timeline_.set_selected_event_index_for_test(-1);
+  // Place mouse directly over WideEvent (t in [20, 50] => ~20%-50% across).
+  ImGui::GetIO().AddMousePosEvent(timeline_.GetLabelWidth() + 500.0f, 68.0f);
+  const std::vector<Timeline::GpuFlameBatch>& dyn_batches =
+      DrawFrameAndGetBatches(timeline_);
+  ASSERT_EQ(dyn_batches.size(), 1u);
+  EXPECT_EQ(dyn_batches[0].instance_count, 2u);
+  EXPECT_EQ(timeline_.dynamic_instant_scratch_for_test().size(), 2u);
+
+  // Part C: Non-monotonic sorted zoom-MIP chunk (!all_monotonic with GPU mode)
+  // -> enters TryDrawMipTilesForLevel stream_to_dynamic_gpu=true AND CPU
+  // fallback; also covers contiguous non-packed zoom MIP, CSR zoom MIP (with
+  // OOB index), unsorted-level zoom-MIP bypass, and tiny zoom-MIP cache budget
+  // returning nullptr.
+  FlameChartTimelineData non_mono = MakePackedProcessTimeline(PackedProcessSpec{
+      .num_levels = 1,
+      .events_per_level = 12000,
+      .start_step_ps = 5'000'000ULL,
+      .dur_ps = 2'000'000ULL,
+      .override_dur_index = 10,
+      .override_dur_ps = 20'000'000'000ULL,
+      .all_levels_start_sorted = true,
+      .string_pool = {"", "NonMonoOp"},
+  });
+  const std::vector<Timeline::GpuFlameBatch>& nm_gpu = LoadAndDrawGpu(
+      timeline_, std::move(non_mono), {0.0, 60000.0}, {10000.0, 25000.0});
+  EXPECT_EQ(nm_gpu.size(), 1u);
+  EXPECT_GT(timeline_.zoom_mip_cache_misses_for_test(), 0u);
+  timeline_.set_force_gpu_flame_batch_mode_for_test(false);
+  const std::vector<Timeline::GpuFlameBatch>& nm_cpu =
+      DrawFrameAndGetBatches(timeline_);
+  EXPECT_TRUE(nm_cpu.empty());
+  EXPECT_GT(ImGui::GetDrawData()->TotalVtxCount, 0);
+  // Tiny zoom cache budget (< 1 chunk) forces GetOrBuildZoomMipChunk nullptr.
+  timeline_.set_max_zoom_mip_cache_bytes_for_test(16);
+  timeline_.set_force_gpu_flame_batch_mode_for_test(true);
+  const std::vector<Timeline::GpuFlameBatch>& tiny_batches =
+      DrawFrameAndGetBatches(timeline_);
+  EXPECT_EQ(timeline_.zoom_mip_cache_bytes_for_test(), 0u);
+  EXPECT_GT(timeline_.zoom_mip_cache_misses_for_test(), 0u);
+  ASSERT_EQ(tiny_batches.size(), 1u);
+  EXPECT_TRUE(tiny_batches[0].is_dynamic);
+  EXPECT_GT(timeline_.dynamic_raw_flame_instances_count_for_test(), 2500u);
+  timeline_.set_max_zoom_mip_cache_bytes_for_test(kMaxZoomMipCacheBytes);
+
+  // Contiguous non-packed & CSR zoom-MIP on sorted levels, and zoom-MIP bypass
+  // (0 chunk builds/misses across draws and pans) on unsorted levels.
+  struct ZoomFallbackCase {
+    bool contiguous;
+    bool sorted;
+  };
+  for (const ZoomFallbackCase tc :
+       {ZoomFallbackCase{.contiguous = true, .sorted = true},
+        ZoomFallbackCase{.contiguous = false, .sorted = false},
+        ZoomFallbackCase{.contiguous = false, .sorted = true},
+        ZoomFallbackCase{.contiguous = true, .sorted = false}}) {
+    SCOPED_TRACE(
+        absl::StrCat("contiguous=", tc.contiguous, ", sorted=", tc.sorted));
+    FlameChartTimelineData zdata =
+        MakeSingleThreadZoomTimeline("ZoomThread", {}, tc.sorted);
+    constexpr int kN = 12000;
+    zdata.entry_names.assign(kN, "zop");
+    zdata.entry_levels.assign(kN, 0);
+    zdata.entry_start_times.reserve(kN);
+    zdata.entry_total_times.reserve(kN);
+    for (int i = 0; i < kN; ++i) {
+      int idx = i;
+      if (!tc.sorted && i == 100) idx = kN - 1;
+      if (!tc.sorted && i == kN - 1) idx = 100;
+      zdata.entry_start_times.push_back(static_cast<double>(idx) * 5.0);
+      zdata.entry_total_times.push_back(2.0 + (i % 5));
+      if (!tc.contiguous) {
+        if (i == kN / 2) {
+          zdata.level_event_indices.push_back(999999);  // OOB CSR mid guard.
+        }
+        zdata.level_event_indices.push_back(i);
+      }
+    }
+    zdata.level_offsets = {0, tc.contiguous ? static_cast<size_t>(kN)
+                                            : zdata.level_event_indices.size()};
+    const std::vector<Timeline::GpuFlameBatch>& zbatches = LoadAndDrawGpu(
+        timeline_, std::move(zdata), {0.0, 60000.0}, {15000.0, 30000.0});
+    ASSERT_EQ(zbatches.size(), 1u);
+    EXPECT_TRUE(zbatches[0].is_dynamic);
+    if (tc.sorted) {
+      EXPECT_GT(timeline_.zoom_mip_cache_misses_for_test(), 0u);
+      EXPECT_GT(timeline_.dynamic_raw_flame_instances_count_for_test(), 1800u);
+      EXPECT_LT(timeline_.dynamic_raw_flame_instances_count_for_test(), 2300u);
+    } else {
+      EXPECT_EQ(timeline_.zoom_mip_cache_misses_for_test(), 0u);
+      EXPECT_EQ(timeline_.zoom_mip_cache_bytes_for_test(), 0u);
+      EXPECT_GT(timeline_.dynamic_raw_flame_instances_count_for_test(), 2500u);
+      timeline_.SetVisibleRange({20000.0, 35000.0}, /*animate=*/false);
+      ASSERT_EQ(DrawFrameAndGetBatches(timeline_).size(), 1u);
+      EXPECT_EQ(timeline_.zoom_mip_cache_misses_for_test(), 0u);
+    }
   }
 }
 
@@ -8428,6 +9037,1552 @@ TEST_F(RealTimelineImGuiFixture,
     ASSERT_FALSE(tl.level_mip_pyramids_for_test()[0].has_pyramid);
     tl.ensure_process_utilization_pyramids_for_test();
     EXPECT_TRUE(tl.process_utilization_pyramids_for_test().empty());
+  }
+}
+
+TEST_F(RealTimelineImGuiFixture,
+       ZoomMipAndCoarseMipEmptyVisibleTilesFallbackToRawEvents) {
+  // Construct an unsorted level over [0, 6,000,001] us where the single bin
+  // straddling `visible_end_time` starts with an event strictly past
+  // `visible_end_time`, followed by 201 visible events earlier in the same bin.
+  // Zoom-MIP bypasses unsorted levels (`!all_levels_start_sorted`) with zero
+  // chunk builds and falls through to raw event rendering; coarse-MIP keeps the
+  // initial `min_start`, yields zero visible tiles while 201 raw events are
+  // visible, and must return false to draw raw events rather than leaving the
+  // row blank.
+  constexpr double kSpanUs = 6'000'001.0;
+  auto make_boundary_unsorted_data = [&](double bin_width_us,
+                                         double exact_vis_end_us) {
+    FlameChartTimelineData data = MakeSingleThreadZoomTimeline(
+        "UnsortedBoundaryThread", {}, /*all_levels_start_sorted=*/false);
+    constexpr int kNumEvents = 12000;
+    const double bin_idx = std::floor(exact_vis_end_us / bin_width_us);
+    const double bin_start_us = bin_idx * bin_width_us;
+    const double bin_end_us = (bin_idx + 1.0) * bin_width_us;
+    const double past_end_us =
+        std::min(bin_end_us - 1.0, exact_vis_end_us + 50.0);
+    // Event 0 establishes level_min_ts = 0.0; events 1..11796 lie before
+    // visible_start_time (1,500,000 us) so visible_count exceeds
+    // kMinVisibleEventsForMipDraw and coarse MIP keeps monotonic min_start up
+    // to the boundary bin.
+    AppendLegacyUniformEvents(data, 1, "uop", 0.0, 0.0, 1.0);
+    AppendLegacyUniformEvents(data, kNumEvents - 204, "uop", 1.0, 80.0, 10.0);
+    // Boundary bin opens with min_start > visible_end_time, followed by 201
+    // visible events earlier in the same bin, then final event at 6,000,000 us.
+    AppendLegacyUniformEvents(data, 1, "uop", past_end_us, 0.0, 1.0);
+    AppendLegacyUniformEvents(data, 201, "uop", bin_start_us + 10.0, 1.0, 1.0);
+    AppendLegacyUniformEvents(data, 1, "uop", 6'000'000.0, 0.0, 1.0);
+    data.level_offsets = {0, static_cast<size_t>(kNumEvents)};
+    return data;
+  };
+
+  struct ProbeResult {
+    bool single_batch = false;
+    double exact_end = 0.0;
+  };
+  auto probe_exact_visible_end = [&](double vis_start,
+                                     double vis_end) -> ProbeResult {
+    FlameChartTimelineData probe =
+        MakeSingleThreadZoomTimeline("ProbeThread", {});
+    probe.entry_names = {"p0", "p1"};
+    probe.entry_levels = {0, 0};
+    probe.entry_start_times = {vis_start + 100.0, vis_end - 100.0};
+    probe.entry_total_times = {50.0, 50.0};
+    probe.level_offsets = {0, 2};
+    timeline_.set_force_gpu_flame_batch_mode_for_test(true);
+    const std::vector<Timeline::GpuFlameBatch>& probe_batches = LoadAndDrawGpu(
+        timeline_, std::move(probe), {0.0, kSpanUs}, {vis_start, vis_end});
+    if (probe_batches.size() != 1u) {
+      return {.single_batch = false, .exact_end = vis_end};
+    }
+    return {
+        .single_batch = true,
+        .exact_end = probe_batches[0].visible_start_us +
+                     static_cast<double>(probe_batches[0].timeline_width) /
+                         static_cast<double>(probe_batches[0].px_per_us),
+    };
+  };
+
+  struct EmptyTileCase {
+    absl::string_view name;
+    float display_width;
+    int bin_count;
+    double bin_offset_us;
+    bool verify_zoom_and_cpu;
+  };
+  constexpr std::array<EmptyTileCase, 2> kCases = {{
+      // Zoom-MIP fallback (DisplaySize 1920 -> 8,192-bin zoom tier).
+      {"ZoomMip", 1920.0f, 8192, 450.0, true},
+      // Coarse-MIP (DisplaySize 500 -> 2,048-bin coarse MIP level 0).
+      {"CoarseMip", 500.0f, 2048, 1500.0, false},
+  }};
+  for (const EmptyTileCase& tc : kCases) {
+    SCOPED_TRACE(tc.name);
+    ImGui::GetIO().DisplaySize = ImVec2(tc.display_width, 800.0f);
+    const double bin_width = kSpanUs / static_cast<double>(tc.bin_count);
+    const ProbeResult init_probe =
+        probe_exact_visible_end(1'500'000.0, 3'000'000.0);
+    ASSERT_TRUE(init_probe.single_batch);
+    const double target_end =
+        std::floor(3'000'000.0 / bin_width) * bin_width + tc.bin_offset_us;
+    const double vis_end = target_end - (init_probe.exact_end - 3'000'000.0);
+    const ProbeResult exact_probe =
+        probe_exact_visible_end(1'500'000.0, vis_end);
+    ASSERT_TRUE(exact_probe.single_batch);
+
+    timeline_.set_force_gpu_flame_batch_mode_for_test(true);
+    const std::vector<Timeline::GpuFlameBatch>& gpu_batches = LoadAndDrawGpu(
+        timeline_,
+        make_boundary_unsorted_data(bin_width, exact_probe.exact_end),
+        {0.0, kSpanUs}, {1'500'000.0, vis_end});
+    if (tc.verify_zoom_and_cpu) {
+      EXPECT_EQ(timeline_.zoom_mip_cache_misses_for_test(), 0u);
+      EXPECT_EQ(timeline_.zoom_mip_cache_bytes_for_test(), 0u);
+    }
+    ASSERT_EQ(gpu_batches.size(), 1u);
+    EXPECT_TRUE(gpu_batches[0].is_dynamic);
+    ASSERT_GE(timeline_.dynamic_raw_flame_instances_count_for_test(), 1u);
+    EXPECT_LT(DynamicInstanceSpan(timeline_, 0).start, exact_probe.exact_end);
+
+    if (tc.verify_zoom_and_cpu) {
+      timeline_.set_force_gpu_flame_batch_mode_for_test(false);
+      timeline_.SetVisibleRange({2'000'000.0, 2'500'000.0}, /*animate=*/false);
+      DrawFrameAndGetBatches(timeline_);
+      const int empty_gap_vtx = ImGui::GetDrawData()->TotalVtxCount;
+      timeline_.SetVisibleRange({1'500'000.0, vis_end}, /*animate=*/false);
+      DrawFrameAndGetBatches(timeline_);
+      EXPECT_GT(ImGui::GetDrawData()->TotalVtxCount, empty_gap_vtx);
+      EXPECT_EQ(timeline_.zoom_mip_cache_misses_for_test(), 0u);
+    }
+  }
+  ImGui::GetIO().DisplaySize = ImVec2(1920.0f, 800.0f);
+}
+
+TEST_F(RealTimelineImGuiFixture,
+       ZoomMipMultiSliceDynamicGpuOverflowDoesNotLeakSlotsOrRetryGpu) {
+  ImGui::GetIO().DisplaySize = ImVec2(1920.0f, 800.0f);
+
+  // 24,000 non-overlapping events over [0, 60000] us -> viewing [0, 15000] us
+  // yields 2 zoom-MIP chunks (~2,048 visible tiles vs 6,000 visible events,
+  // satisfying the 2x CPU tile-reduction threshold). Capping the dynamic GPU
+  // buffer at 1,200 slots (< 2,048, > 1,024) must fail atomically with zero
+  // leaked slots and disable stream_to_dynamic_gpu on fallback so CPU MIP
+  // renders cleanly without issuing a doomed GPU retry.
+  timeline_.set_force_gpu_flame_batch_mode_for_test(true);
+  timeline_.set_max_dynamic_gpu_flame_instances_for_test(1200u);
+  const std::vector<Timeline::GpuFlameBatch>& batches =
+      LoadAndDrawGpu(timeline_,
+                     MakeStandardZoomTimeline(24000, 2'500'000ULL, 1'500'000ULL,
+                                              "overflow_op"),
+                     {0.0, 60000.0}, {0.0, 15000.0});
+  EXPECT_GT(timeline_.zoom_mip_cache_misses_for_test(), 0u);
+  EXPECT_EQ(timeline_.dynamic_flame_test_offset_for_test(), 0u);
+  EXPECT_TRUE(batches.empty());
+  EXPECT_GT(ImGui::GetDrawData()->TotalVtxCount, 0);
+
+  // Also verify moderate density (12,000 events: ~2,048 tiles vs ~3,000 events,
+  // failing the 2x CPU threshold when stream_to_dynamic_gpu is disabled after
+  // GPU append failure) rejects MIP and falls through to raw event rendering
+  // (>2,800 raw instances attempted rather than 2,048 MIP tiles), which also
+  // respects the shared 1,200-slot dynamic GPU cap and falls back cleanly to
+  // CPU raw drawing without leaking slots.
+  timeline_.SetTimelineData(MakeStandardZoomTimeline(
+      12000, 5'000'000ULL, 2'000'000ULL, "moderate_overflow_op"));
+  const std::vector<Timeline::GpuFlameBatch>& mod_batches =
+      DrawFrameAndGetBatches(timeline_);
+  EXPECT_TRUE(mod_batches.empty());
+  EXPECT_EQ(timeline_.dynamic_flame_test_offset_for_test(), 0u);
+  EXPECT_GT(timeline_.dynamic_raw_flame_instances_count_for_test(), 2800u);
+  EXPECT_GT(ImGui::GetDrawData()->TotalVtxCount, 0);
+}
+
+TEST_F(RealTimelineImGuiFixture,
+       ZoomMipNonMonotonicDynamicGpuOverflowReGatesToRaw) {
+  ImGui::GetIO().DisplaySize = ImVec2(1920.0f, 800.0f);
+
+  // Non-monotonic lookback chunk (tile 0 spans [0, 30000] us followed by short
+  // events) bypasses TryDrawMonotonicZoomMipChunksGpu and enters
+  // TryDrawMipTilesForLevel with stream_to_dynamic_gpu=true. Viewing
+  // [15000, 29000] us yields ~1,900 visible tiles vs ~2,800 visible events
+  // (passes 1x dynamic threshold, fails 2x CPU threshold). Capping the dynamic
+  // GPU buffer at 1,200 slots must re-gate at 2x on overflow and fall through
+  // to raw rendering (>2,500 attempted raw instances) instead of drawing lossy
+  // CPU MIP tiles.
+  timeline_.set_force_gpu_flame_batch_mode_for_test(true);
+  timeline_.set_max_dynamic_gpu_flame_instances_for_test(1200u);
+  FlameChartTimelineData non_mono_lookback =
+      MakePackedProcessTimeline(PackedProcessSpec{
+          .num_levels = 1,
+          .events_per_level = 12000,
+          .start_step_ps = 5'000'000ULL,
+          .dur_ps = 2'000'000ULL,
+          .override_dur_index = 0,
+          .override_dur_ps = 30'000'000'000ULL,
+          .string_pool = {"", "nm_overflow_op"},
+      });
+  const std::vector<Timeline::GpuFlameBatch>& batches =
+      LoadAndDrawGpu(timeline_, std::move(non_mono_lookback), {0.0, 60000.0},
+                     {15000.0, 29000.0});
+  EXPECT_GT(timeline_.zoom_mip_cache_misses_for_test(), 0u);
+  EXPECT_TRUE(batches.empty());
+  EXPECT_EQ(timeline_.dynamic_flame_test_offset_for_test(), 0u);
+  EXPECT_GT(timeline_.dynamic_raw_flame_instances_count_for_test(), 2500u);
+  EXPECT_GT(ImGui::GetDrawData()->TotalVtxCount, 0);
+}
+
+TEST_F(RealTimelineImGuiFixture,
+       ClearZoomMipCacheInvalidatesOnPaletteResetRestoreAndCompaction) {
+  ImGui::GetIO().DisplaySize = ImVec2(1920.0f, 800.0f);
+  auto make_recolor_data = []() {
+    return MakeStandardZoomTimeline(12000, 5'000'000ULL, 2'500'000ULL,
+                                    "recolor_op");
+  };
+
+  timeline_.set_incremental_fetch_enabled(true);
+  timeline_.set_force_gpu_flame_batch_mode_for_test(true);
+  timeline_.set_data_time_range({0.0, 60000.0});
+  timeline_.SetVisibleRange({0.0, 15000.0}, /*animate=*/false);
+  timeline_.SetTimelineData(make_recolor_data());
+  timeline_.MarkCurrentDataAsFullOverview();
+
+  ASSERT_EQ(DrawFrameAndGetBatches(timeline_).size(), 1u);
+  ASSERT_GT(timeline_.zoom_mip_cache_bytes_for_test(), 0u);
+  ASSERT_GT(timeline_.zoom_mip_cache_misses_for_test(), 0u);
+  ASSERT_GT(timeline_.dynamic_raw_flame_instances_count_for_test(), 0u);
+  const uint32_t initial_color =
+      timeline_.dynamic_raw_flame_instance_color_for_test(0);
+
+  // 1. Palette change must invalidate cached zoom-MIP entries and recolor
+  // rebuilt GPU instances.
+  const ImU32 replacement_color = (initial_color == kRed80) ? kGreen80 : kRed80;
+  for (size_t i = 0; i < color_palette_.GetTraceColors().size(); ++i) {
+    ASSERT_TRUE(color_palette_.SetTraceColor(i, replacement_color).ok());
+  }
+  ASSERT_EQ(DrawFrameAndGetBatches(timeline_).size(), 1u);
+  EXPECT_GT(timeline_.zoom_mip_cache_bytes_for_test(), 0u);
+  EXPECT_EQ(timeline_.zoom_mip_cache_hits_for_test(), 0u);
+  EXPECT_GT(timeline_.zoom_mip_cache_misses_for_test(), 0u);
+  ASSERT_GT(timeline_.dynamic_raw_flame_instances_count_for_test(), 0u);
+  EXPECT_EQ(timeline_.dynamic_raw_flame_instance_color_for_test(0),
+            replacement_color);
+
+  // 2. PrepareForFilteredRefetch + ReleaseTimelineEntriesPreservingState clears
+  // the zoom-MIP cache.
+  timeline_.PrepareForFilteredRefetch();
+  timeline_.ReleaseTimelineEntriesPreservingState();
+  EXPECT_EQ(timeline_.zoom_mip_cache_bytes_for_test(), 0u);
+  EXPECT_EQ(timeline_.zoom_mip_cache_misses_for_test(), 0u);
+
+  // 3. RestoreSavedFullOverview must clear zoom-MIP entries built on a zoomed
+  // dataset.
+  timeline_.SetVisibleRange({0.0, 15000.0}, /*animate=*/false);
+  timeline_.SetTimelineData(make_recolor_data());
+  ASSERT_EQ(DrawFrameAndGetBatches(timeline_).size(), 1u);
+  ASSERT_GT(timeline_.zoom_mip_cache_bytes_for_test(), 0u);
+  ASSERT_TRUE(timeline_.RestoreSavedFullOverview());
+  EXPECT_EQ(timeline_.zoom_mip_cache_bytes_for_test(), 0u);
+  EXPECT_EQ(timeline_.zoom_mip_cache_misses_for_test(), 0u);
+
+  // 4. ResetForNewDataset clears zoom-MIP entries and hit/miss counters.
+  timeline_.SetVisibleRange({0.0, 15000.0}, /*animate=*/false);
+  ASSERT_EQ(DrawFrameAndGetBatches(timeline_).size(), 1u);
+  ASSERT_EQ(DrawFrameAndGetBatches(timeline_).size(), 1u);
+  ASSERT_GT(timeline_.zoom_mip_cache_bytes_for_test(), 0u);
+  ASSERT_GT(timeline_.zoom_mip_cache_hits_for_test(), 0u);
+  timeline_.ResetForNewDataset();
+  EXPECT_EQ(timeline_.zoom_mip_cache_bytes_for_test(), 0u);
+  EXPECT_EQ(timeline_.zoom_mip_cache_hits_for_test(), 0u);
+  EXPECT_EQ(timeline_.zoom_mip_cache_misses_for_test(), 0u);
+
+  // 5. Direct SetTimelineData clears zoom-MIP entries, and compaction clears
+  // them as well.
+  ASSERT_EQ(LoadAndDrawGpu(timeline_, make_recolor_data(), {0.0, 60000.0},
+                           {0.0, 15000.0})
+                .size(),
+            1u);
+  ASSERT_GT(timeline_.zoom_mip_cache_bytes_for_test(), 0u);
+  timeline_.SetTimelineData(make_recolor_data());
+  EXPECT_EQ(timeline_.zoom_mip_cache_bytes_for_test(), 0u);
+  ASSERT_EQ(DrawFrameAndGetBatches(timeline_).size(), 1u);
+  ASSERT_GT(timeline_.zoom_mip_cache_bytes_for_test(), 0u);
+  timeline_.set_is_compacted(true);
+  timeline_.set_max_uncompacted_overview_entries_for_test(16);
+  timeline_.MarkCurrentDataAsFullOverview();
+  EXPECT_EQ(timeline_.zoom_mip_cache_bytes_for_test(), 0u);
+}
+
+TEST_F(RealTimelineImGuiFixture,
+       ZoomMipChunkValidationGuardsRejectInvalidInputs) {
+  // Level 0: 12,000 events (valid pyramid, eligible for zoom-MIP).
+  // Level 1: 10 events (< kMinEventsForMipPyramid = 64 -> !has_pyramid).
+  FlameChartTimelineData data;
+  data.all_levels_start_sorted = true;
+  data.interned_string_pool = {"", "guard_op"};
+  Group proc = MakeProcessGroup("Proc", 0, 2, /*expanded=*/true, 1);
+  proc.has_children = true;
+  proc.child_indices = {1, 2};
+  Group t0 = MakeThreadGroup("ValidLvl", 0, 0, 1, /*expanded=*/true, 1, 10);
+  t0.local_name_ids = {1u};
+  t0.name_offset = 0;
+  Group t1 = MakeThreadGroup("SmallLvl", 0, 1, 1, /*expanded=*/true, 1, 11);
+  t1.local_name_ids = {1u};
+  t1.name_offset = 12000;
+  data.groups = {std::move(proc), std::move(t0), std::move(t1)};
+  data.ReservePacked(12010);
+  AppendUniformPackedEvents(data, 12000, 0ULL, 5'000'000ULL, 2'000'000ULL, 0u);
+  AppendUniformPackedEvents(data, 10, 0ULL, 5'000'000ULL, 2'000'000ULL, 0u);
+  data.level_offsets = {0, 12000, 12010};
+
+  timeline_.set_data_time_range({0.0, 60000.0});
+  timeline_.SetVisibleRange({0.0, 60000.0}, /*animate=*/false);
+  timeline_.SetTimelineData(std::move(data));
+  timeline_.ensure_level_mip_pyramid_for_test(0);
+  timeline_.ensure_level_mip_pyramid_for_test(1);
+
+  struct InvalidChunkCase {
+    absl::string_view name;
+    int lvl;
+    int zoom_tier;
+    int chunk_idx;
+  };
+  constexpr std::array<InvalidChunkCase, 7> kInvalidCases = {{
+      {"NegativeLevel", -1, 6, 0},
+      {"LevelOutOfRange", 2, 6, 0},
+      {"NegativeZoomTier", 0, -1, 0},
+      {"ZoomTierOutOfRange", 0, 7, 0},
+      {"LevelWithoutPyramid", 1, 6, 0},
+      {"NegativeChunkIdx", 0, 6, -1},
+      {"ChunkIdxOutOfRange", 0, 6, 4},
+  }};
+  for (const InvalidChunkCase& tc : kInvalidCases) {
+    SCOPED_TRACE(tc.name);
+    EXPECT_FALSE(timeline_.build_zoom_mip_chunk_for_test(tc.lvl, tc.zoom_tier,
+                                                         tc.chunk_idx));
+  }
+  // Valid request succeeds and populates the zoom-MIP cache.
+  EXPECT_TRUE(timeline_.build_zoom_mip_chunk_for_test(0, 6, 0));
+  EXPECT_GT(timeline_.zoom_mip_cache_bytes_for_test(), 0u);
+
+  // Compacted level must be rejected by raw_events_compacted guard.
+  timeline_.set_incremental_fetch_enabled(true);
+  timeline_.set_is_compacted(true);
+  timeline_.set_max_uncompacted_overview_entries_for_test(16);
+  timeline_.MarkCurrentDataAsFullOverview();
+  ASSERT_TRUE(timeline_.is_level_raw_events_compacted_for_test(0));
+  EXPECT_FALSE(timeline_.build_zoom_mip_chunk_for_test(0, 6, 0));
+}
+
+TEST_F(RealTimelineImGuiFixture,
+       ZoomMipSelectionDeepZoomInstantEventsAndLookbackEdges) {
+  ImGui::GetIO().DisplaySize = ImVec2(1920.0f, 800.0f);
+  timeline_.set_force_gpu_flame_batch_mode_for_test(true);
+
+  // Part A: Deep zoom where even the finest zoom tier (262,144 bins -> 0.229 us
+  // bin width over 60,000 us) exceeds max_bin_w -> zoom_tier == -1 falls back
+  // to raw dynamic GPU events with zero zoom-MIP cache misses.
+  {
+    FlameChartTimelineData deep =
+        MakeSingleThreadZoomTimeline("DeepZoomThread", {"", "deep_op"});
+    deep.ReservePacked(12000);
+    AppendUniformPackedEvents(deep, 200, 1'000'000'000ULL, 2'000ULL, 1'000ULL,
+                              0u);
+    AppendUniformPackedEvents(deep, 11800, 2'000'000'000ULL, 5'000'000ULL,
+                              1'000'000ULL, 0u);
+    deep.level_offsets = {0, deep.total_events()};
+    const std::vector<Timeline::GpuFlameBatch>& batches = LoadAndDrawGpu(
+        timeline_, std::move(deep), {0.0, 61000.0}, {1000.0, 1000.5});
+    EXPECT_EQ(timeline_.zoom_mip_cache_misses_for_test(), 0u);
+    ASSERT_EQ(batches.size(), 1u);
+    EXPECT_TRUE(batches[0].is_dynamic);
+    EXPECT_GT(timeline_.dynamic_raw_flame_instances_count_for_test(), 0u);
+  }
+
+  // Part B: Instant events (dur == 0 -> level_max_duration == 0.0) with
+  // c_vis_first > 0 skips straddling-parent lookback cleanly.
+  {
+    const std::vector<Timeline::GpuFlameBatch>& batches = LoadAndDrawGpu(
+        timeline_,
+        MakeStandardZoomTimeline(12000, 5'000'000ULL, 0ULL, "instant_op"),
+        {0.0, 60000.0}, {15000.0, 30000.0});
+    EXPECT_GT(timeline_.zoom_mip_cache_misses_for_test(), 0u);
+    ASSERT_EQ(batches.size(), 1u);
+    EXPECT_TRUE(batches[0].is_dynamic);
+  }
+
+  // Part C: Sorted CSR lookback with OOB (-1 and 999999) entries at loop head,
+  // lookahead slot, and PartitionPoint midpoints, plus duplicate chunk dedup,
+  // final-element lookback exit (next_k == last_idx), and negative OOB in
+  // FindFirstEventIndexAtOrAfterBin / BuildZoomMipChunkFallback.
+  {
+    FlameChartTimelineData csr =
+        MakeSingleThreadZoomTimeline("CsrLookbackThread", {},
+                                     /*all_levels_start_sorted=*/true);
+    constexpr int kChunk0Count = 10;
+    constexpr int kChunk1Count = 1;
+    constexpr int kChunk2Count = 178;
+    constexpr int kTailCount = 11800;
+    // Chunk 0 ([0, 18]), lone chunk-1 straddling event at 8,000 us, chunk 2
+    // ([16000, 16354]), lone chunk-3 event at 24,000 us, and tail > 46,000 us.
+    AppendLegacyUniformEvents(csr, kChunk0Count, "csr_op", 0.0, 2.0, 35000.0);
+    AppendLegacyUniformEvents(csr, kChunk1Count, "csr_op", 8000.0, 0.0,
+                              25000.0);
+    AppendLegacyUniformEvents(csr, kChunk2Count, "csr_op", 16000.0, 2.0,
+                              20000.0);
+    AppendLegacyUniformEvents(csr, 1, "csr_op", 24000.0, 0.0, 12000.0);
+    AppendLegacyUniformEvents(csr, kTailCount, "csr_op", 46000.0, 1.2, 1.0);
+
+    // Build sorted CSR with valid first/last slots so BuildLevelMipPyramid
+    // constructs the pyramid, and injected OOB (-1 / 999999) slots after
+    // index 0:
+    //   [0]=0, [1]=-1, [2]=999999, [3]=1, [4]=999999,
+    //   [5..12]=2..9, [13]=10 (lone chunk 1), [14..194]=11..188 with -1 at
+    //   lookahead-OOB PartitionPoint midpoint (99) and chunk-0 midpoint (101),
+    //   and 999999 at chunk-2 midpoint (106), [195]=189 (chunk 3 at
+    //   last_idx - 1), then tail.
+    std::vector<int>& idx = csr.level_event_indices;
+    idx = {0, -1, 999999, 1, 999999};
+    constexpr size_t kMid0 = 99;
+    constexpr size_t kMid1 = 101;
+    constexpr size_t kMid2 = 106;
+    int next_ev = 2;
+    while (next_ev < kChunk0Count + kChunk1Count + kChunk2Count) {
+      if (idx.size() == kMid0 || idx.size() == kMid1) {
+        idx.push_back(-1);
+      } else if (idx.size() == kMid2) {
+        idx.push_back(999999);
+      } else {
+        idx.push_back(next_ev++);
+      }
+    }
+    idx.push_back(kChunk0Count + kChunk1Count + kChunk2Count);
+    for (int i = 0; i < kTailCount; ++i) {
+      idx.push_back(kChunk0Count + kChunk1Count + kChunk2Count + 1 + i);
+    }
+    csr.level_offsets = {0, idx.size()};
+
+    const std::vector<Timeline::GpuFlameBatch>& lookback_batches =
+        LoadAndDrawGpu(timeline_, std::move(csr), {0.0, 61000.0},
+                       {31000.0, 45000.0});
+    ASSERT_EQ(lookback_batches.size(), 1u);
+    EXPECT_TRUE(lookback_batches[0].is_dynamic);
+    EXPECT_GT(timeline_.zoom_mip_cache_misses_for_test(), 0u);
+    bool found_chunk1_tile = false;
+    const size_t lookback_insts =
+        timeline_.dynamic_raw_flame_instances_count_for_test();
+    for (size_t i = 0; i < lookback_insts; ++i) {
+      const double start_us = DynamicInstanceSpan(timeline_, i).start;
+      if (start_us >= 7990.0 && start_us <= 8010.0) {
+        found_chunk1_tile = true;
+        break;
+      }
+    }
+    EXPECT_TRUE(found_chunk1_tile);
+  }
+
+  // Part D: Monotonic zoom-MIP fast path early returns:
+  //   1) non_monotonic_raw with actual_visible_events <= 128 AND a non-empty
+  //      chunk whose tiles all clip out (tl == tf).
+  {
+    FlameChartTimelineData sparse =
+        MakeSingleThreadZoomTimeline("SparseClipThread", {"", "sp_op"});
+    constexpr int kN = 12000;
+    sparse.ReservePacked(kN);
+    // Events 0..1 straddle [0, 25000] inside bin 0 so chunk 0 produces 1
+    // visible tile while actual_visible_events == 2 (<= 128, > 1 tile),
+    // exercising actual_visible_events <= kMinVisibleEventsForMipDraw directly.
+    PushPackedEvent(sparse, 0ULL, 25'000'000'000ULL, 0u);
+    PushPackedEvent(sparse, 500ULL, 25'000'000'000ULL, 0u);
+    // Events 2..200 stay in bin 0 ([0.002, 0.200] us) so chunk 0 stays
+    // monotonic while visible_count > 128; events 201..400 sit in chunk 2
+    // ([15000, 16000] us) and clip out (tl == tf); remaining events > 26000 us.
+    AppendUniformPackedEvents(sparse, 199, 2'000ULL, 1'000ULL, 500ULL, 0u);
+    AppendUniformPackedEvents(sparse, 200, 15'000'000'000ULL, 4'000'000ULL,
+                              1'000'000ULL, 0u);
+    AppendUniformPackedEvents(sparse, kN - 401, 26'000'000'000ULL, 3'000'000ULL,
+                              1'000'000ULL, 0u);
+    sparse.level_offsets = {0, sparse.total_events()};
+    const std::vector<Timeline::GpuFlameBatch>& batches = LoadAndDrawGpu(
+        timeline_, std::move(sparse), {0.0, 61000.0}, {18000.0, 22000.0});
+    ASSERT_EQ(batches.size(), 1u);
+    EXPECT_TRUE(batches[0].is_dynamic);
+    EXPECT_FLOAT_EQ(batches[0].padding_right_px, kEventPaddingRight);
+    // Fell back to raw GPU draw emitting both straddling events.
+    EXPECT_EQ(timeline_.dynamic_raw_flame_instances_count_for_test(), 2u);
+  }
+
+  //   2) Sorted CSR gap containing 200 OOB indices -> visible_count > 128,
+  //      all_monotonic == true, total_visible_tiles == 0 -> returns false.
+  //      Selecting an unindexed event on level 0 inside the gap distinguishes
+  //      returning false (falls through to raw loop, skipping OOB indices) from
+  //      returning true (which would run DrawMipSelectedAndHoveredOverlays and
+  //      emit vertices for the selected event).
+  {
+    FlameChartTimelineData oob_gap = MakeSingleThreadZoomTimeline(
+        "OobGapThread", {}, /*all_levels_start_sorted=*/true);
+    constexpr int kHalf = 6000;
+    AppendLegacyUniformEvents(oob_gap, kHalf, "gap_op", 0.0, 1.0, 0.5,
+                              /*populate_csr=*/true);
+    for (int i = 0; i < 200; ++i) {
+      oob_gap.level_event_indices.push_back((i & 1) ? 999999 : -1);
+    }
+    AppendLegacyUniformEvents(oob_gap, kHalf, "gap_op", 50000.0, 1.0, 0.5,
+                              /*populate_csr=*/true);
+    oob_gap.level_offsets = {0, oob_gap.level_event_indices.size()};
+    const int orphan_sel_idx =
+        static_cast<int>(oob_gap.entry_start_times.size());
+    AppendLegacyUniformEvents(oob_gap, 1, "orphan_selected_gap_event", 20000.0,
+                              0.0, 2000.0, /*populate_csr=*/false);
+
+    timeline_.set_selected_event_index_for_test(-1);
+    const std::vector<Timeline::GpuFlameBatch>& batches = LoadAndDrawGpu(
+        timeline_, std::move(oob_gap), {0.0, 60000.0}, {15000.0, 30000.0});
+    EXPECT_GT(timeline_.zoom_mip_cache_misses_for_test(), 0u);
+    EXPECT_TRUE(batches.empty());
+    const int vtx_no_sel = ImGui::GetDrawData()->TotalVtxCount;
+
+    timeline_.set_selected_event_index_for_test(orphan_sel_idx);
+    EXPECT_TRUE(DrawFrameAndGetBatches(timeline_).empty());
+    EXPECT_EQ(ImGui::GetDrawData()->TotalVtxCount, vtx_no_sel);
+    timeline_.set_selected_event_index_for_test(-1);
+  }
+}
+
+TEST_F(RealTimelineImGuiFixture, ZoomMipPackedAndTextRenderingEdgeBranches) {
+  ImGui::GetIO().DisplaySize = ImVec2(1920.0f, 800.0f);
+  timeline_.set_force_gpu_flame_batch_mode_for_test(true);
+
+  // Part A: Unsorted levels (`all_levels_start_sorted = false`) bypass
+  // zoom-MIP chunk building completely (0 chunk builds/misses across direct
+  // lookup, repeated frames, and pans) to avoid O(N) full-level scans and
+  // unbounded tile growth.
+  {
+    FlameChartTimelineData unsorted_bounce = MakeSingleThreadZoomTimeline(
+        "UnsortedBounceThread", {}, /*all_levels_start_sorted=*/false);
+    constexpr size_t kBounce = 12000;
+    unsorted_bounce.entry_names.assign(kBounce + 1, "bounce_op");
+    unsorted_bounce.entry_levels.assign(kBounce + 1, 0);
+    unsorted_bounce.entry_start_times.reserve(kBounce + 1);
+    unsorted_bounce.entry_total_times.reserve(kBounce + 1);
+    for (size_t i = 0; i < kBounce; ++i) {
+      unsorted_bounce.entry_start_times.push_back((i & 1u) ? 20.0 : 0.0);
+      unsorted_bounce.entry_total_times.push_back(100.0);
+    }
+    unsorted_bounce.entry_start_times.push_back(60000.0);
+    unsorted_bounce.entry_total_times.push_back(10.0);
+    unsorted_bounce.level_offsets = {0, kBounce + 1};
+    timeline_.set_data_time_range({0.0, 60020.0});
+    timeline_.SetVisibleRange({0.0, 15000.0}, /*animate=*/false);
+    timeline_.SetTimelineData(std::move(unsorted_bounce));
+    timeline_.ensure_level_mip_pyramid_for_test(0);
+    EXPECT_FALSE(timeline_.build_zoom_mip_chunk_for_test(0, 5, 0));
+    EXPECT_EQ(timeline_.zoom_mip_cache_misses_for_test(), 0u);
+    EXPECT_EQ(timeline_.zoom_mip_cache_bytes_for_test(), 0u);
+
+    ASSERT_EQ(DrawFrameAndGetBatches(timeline_).size(), 1u);
+    ASSERT_EQ(DrawFrameAndGetBatches(timeline_).size(), 1u);
+    timeline_.SetVisibleRange({10.0, 15010.0}, /*animate=*/false);
+    ASSERT_EQ(DrawFrameAndGetBatches(timeline_).size(), 1u);
+    EXPECT_EQ(timeline_.zoom_mip_cache_misses_for_test(), 0u);
+    EXPECT_EQ(timeline_.zoom_mip_cache_bytes_for_test(), 0u);
+  }
+
+  // Part B: Packed fast-path edge flags:
+  //   1) Empty group `local_name_ids` (`can_use_group_names == false`) on a
+  //      sorted packed track falls back to `entry_name_indices` color lookup,
+  //      while an unsorted packed track bypasses zoom-MIP with 0 misses and
+  //      renders raw events cleanly.
+  {
+    FlameChartTimelineData sorted_no_lut = MakeSingleThreadZoomTimeline(
+        "SortedNoLutThread", {}, /*all_levels_start_sorted=*/true);
+    sorted_no_lut.interned_string_pool = {"", "pb_op"};
+    // Leave groups[1].local_name_ids empty so can_use_group_names == false.
+    constexpr int kN = 12000;
+    sorted_no_lut.packed_start_ps_.Reserve(kN);
+    sorted_no_lut.packed_total_ps_.Reserve(kN);
+    sorted_no_lut.entry_name_indices.assign(kN, 1u);
+    for (int i = 0; i < kN; ++i) {
+      sorted_no_lut.packed_start_ps_.PushBack(static_cast<uint64_t>(i) *
+                                              5'000'000ULL);
+      sorted_no_lut.packed_total_ps_.PushBack(2'000'000ULL);
+    }
+    sorted_no_lut.level_offsets = {0, static_cast<size_t>(kN)};
+    const std::vector<Timeline::GpuFlameBatch>& sorted_batches = LoadAndDrawGpu(
+        timeline_, std::move(sorted_no_lut), {0.0, 61000.0}, {0.0, 15000.0});
+    ASSERT_EQ(sorted_batches.size(), 1u);
+    EXPECT_TRUE(sorted_batches[0].is_dynamic);
+    EXPECT_GT(timeline_.zoom_mip_cache_misses_for_test(), 0u);
+
+    FlameChartTimelineData packed_unsorted = MakeSingleThreadZoomTimeline(
+        "PackedUnsortedThread", {}, /*all_levels_start_sorted=*/false);
+    packed_unsorted.interned_string_pool = {"", "pb_op"};
+    packed_unsorted.packed_start_ps_.Reserve(kN);
+    packed_unsorted.packed_total_ps_.Reserve(kN);
+    packed_unsorted.entry_name_indices.assign(kN, 1u);
+    for (int i = 0; i < kN; ++i) {
+      int slot = i + 5;
+      if (i == 0) {
+        slot = 2000;
+      } else if (i == 1) {
+        slot = 1000;
+      } else if (i == 2) {
+        slot = 0;
+      } else if (slot == 1000 || slot == 2000) {
+        slot = kN + 5 + (slot == 2000 ? 1 : 0);
+      }
+      packed_unsorted.packed_start_ps_.PushBack(static_cast<uint64_t>(slot) *
+                                                5'000'000ULL);
+      packed_unsorted.packed_total_ps_.PushBack(2'000'000ULL);
+    }
+    packed_unsorted.level_offsets = {0, static_cast<size_t>(kN)};
+    const std::vector<Timeline::GpuFlameBatch>& unsorted_batches =
+        LoadAndDrawGpu(timeline_, std::move(packed_unsorted), {0.0, 61000.0},
+                       {0.0, 15000.0});
+    ASSERT_EQ(unsorted_batches.size(), 1u);
+    EXPECT_TRUE(unsorted_batches[0].is_dynamic);
+    EXPECT_EQ(timeline_.zoom_mip_cache_misses_for_test(), 0u);
+    double min_emitted_start = std::numeric_limits<double>::max();
+    const size_t pb_count =
+        timeline_.dynamic_raw_flame_instances_count_for_test();
+    for (size_t i = 0; i < pb_count; ++i) {
+      min_emitted_start =
+          std::min(min_emitted_start, DynamicInstanceSpan(timeline_, i).start);
+    }
+    EXPECT_LT(min_emitted_start, 5.0);
+  }
+
+  //   2) level_stats.non_overlapping == true with non-empty raw_prefix_max_ends
+  //      disables fast_non_overlapping_level in GetOrBuildZoomMipChunk; event 1
+  //      (500 us) overlaps event 2 (1 us) inside bin 0 so entering the
+  //      non-overlapping bin-run path would truncate tile 0 max_end to ~11 us.
+  {
+    FlameChartTimelineData overlap_hint =
+        MakePackedProcessTimeline(PackedProcessSpec{
+            .num_levels = 1,
+            .events_per_level = 24000,
+            .start_step_ps = 2'000'000ULL,
+            .dur_ps = 1'000'000ULL,
+            .override_dur_index = 1,
+            .override_dur_ps = 500'000'000ULL,
+            .populate_level_stats = true,
+            .non_overlapping = true,
+            .string_pool = {"", "hint_op"},
+        });
+    const std::vector<Timeline::GpuFlameBatch>& batches = LoadAndDrawGpu(
+        timeline_, std::move(overlap_hint), {0.0, 48000.0}, {0.0, 12000.0});
+    ASSERT_EQ(batches.size(), 1u);
+    EXPECT_TRUE(batches[0].is_dynamic);
+    ASSERT_GT(timeline_.dynamic_raw_flame_instances_count_for_test(), 1000u);
+    EXPECT_GT(DynamicInstanceSpan(timeline_, 0).end, 490.0);
+  }
+
+  //   3) packed_start_ps_ populated without packed_total_ps_ (uses legacy
+  //      entry_total_times -> falls back to contiguous non-packed loop).
+  {
+    FlameChartTimelineData half_packed = MakeSingleThreadZoomTimeline(
+        "HalfPackedThread", {}, /*all_levels_start_sorted=*/true);
+    constexpr int kN = 12000;
+    half_packed.packed_start_ps_.Reserve(kN);
+    half_packed.entry_total_times.assign(kN, 2.0);
+    half_packed.entry_names.assign(kN, "hp_op");
+    for (int i = 0; i < kN; ++i) {
+      half_packed.packed_start_ps_.PushBack(static_cast<uint64_t>(i) *
+                                            5'000'000ULL);
+    }
+    half_packed.level_offsets = {0, static_cast<size_t>(kN)};
+    const std::vector<Timeline::GpuFlameBatch>& batches = LoadAndDrawGpu(
+        timeline_, std::move(half_packed), {0.0, 60000.0}, {0.0, 15000.0});
+    ASSERT_EQ(batches.size(), 1u);
+    EXPECT_TRUE(batches[0].is_dynamic);
+    EXPECT_GT(timeline_.dynamic_raw_flame_instances_count_for_test(), 1800u);
+  }
+
+  //   4) Mixed wide-name (compact_name_u32_) and narrow-name
+  //   (compact_name_u16_)
+  //      tracks in one trace plus an ungrouped packed level (lvl_group == null)
+  //      ensure `wide_names = can_use_group_names && lvl_group->wide_name_ids`
+  //      neither misreads compact_name_u32_ for narrow tracks nor dereferences
+  //      null groups.
+  {
+    constexpr size_t kPerLvl = 16384;
+    FlameChartTimelineData mixed;
+    mixed.all_levels_start_sorted = true;
+    mixed.interned_string_pool = {"", "narrow_track_op"};
+    const ColorPalette default_palette = ColorPalette::Default();
+    const absl::Span<const ImU32> trace_colors =
+        default_palette.GetTraceColors();
+    const ImU32 expected_narrow =
+        GetColorForId(mixed.interned_string_pool[1], trace_colors);
+    uint32_t wide_gid = 2;
+    while (GetColorForId(absl::StrCat("wide_track_op_", wide_gid),
+                         trace_colors) == expected_narrow) {
+      mixed.interned_string_pool.push_back(
+          absl::StrCat("wide_track_op_", wide_gid));
+      ++wide_gid;
+    }
+    mixed.interned_string_pool.push_back(
+        absl::StrCat("wide_track_op_", wide_gid));
+    const ImU32 expected_wide =
+        GetColorForId(mixed.interned_string_pool[wide_gid], trace_colors);
+    ASSERT_NE(expected_narrow, expected_wide);
+
+    Group proc = MakeProcessGroup("MixedProc", 0, 2, /*expanded=*/true, 1);
+    proc.has_children = true;
+    proc.child_indices = {1, 2};
+    Group wide_thread =
+        MakeThreadGroup("WideTrack", 0, 0, 1, /*expanded=*/true, 1, 10);
+    wide_thread.wide_name_ids = true;
+    wide_thread.local_name_ids.clear();
+    wide_thread.name_offset = 0;
+    Group narrow_thread =
+        MakeThreadGroup("NarrowTrack", 0, 1, 1, /*expanded=*/true, 1, 11);
+    narrow_thread.wide_name_ids = false;
+    narrow_thread.local_name_ids = {1u};
+    narrow_thread.name_offset = 0;
+    mixed.groups = {proc, wide_thread, narrow_thread};
+
+    mixed.ReservePacked(kPerLvl * 2);
+    mixed.compact_name_u32_.reserve(kPerLvl);
+    for (size_t i = 0; i < kPerLvl; ++i) {
+      mixed.packed_start_ps_.PushBack(static_cast<uint64_t>(i) * 4'000'000ULL);
+      mixed.packed_total_ps_.PushBack(2'000'000ULL);
+      mixed.compact_name_u32_.push_back(wide_gid);
+    }
+    for (size_t i = 0; i < kPerLvl; ++i) {
+      mixed.packed_start_ps_.PushBack(static_cast<uint64_t>(i) * 4'000'000ULL);
+      mixed.packed_total_ps_.PushBack(2'000'000ULL);
+      mixed.compact_name_u16_.push_back(0u);
+    }
+    mixed.level_offsets = {0, kPerLvl, kPerLvl * 2};
+
+    const double end_us = static_cast<double>(kPerLvl) * 4.0;
+    const std::vector<Timeline::GpuFlameBatch>& batches = LoadAndDrawGpu(
+        timeline_, std::move(mixed), {0.0, end_us}, {0.0, end_us * 0.25});
+    ASSERT_EQ(batches.size(), 2u);
+    EXPECT_TRUE(batches[0].is_dynamic);
+    EXPECT_TRUE(batches[1].is_dynamic);
+    EXPECT_GT(timeline_.zoom_mip_cache_misses_for_test(), 0u);
+    EXPECT_LT(batches[1].instance_count, 2500u);
+    ASSERT_GT(timeline_.dynamic_raw_flame_instances_count_for_test(), 0u);
+    // Level 1 (narrow track) draws second so dynamic_raw_scratch_ holds its
+    // zoom-MIP instances.
+    EXPECT_EQ(timeline_.dynamic_raw_flame_instance_color_for_test(0),
+              expected_narrow);
+    EXPECT_NE(timeline_.dynamic_raw_flame_instance_color_for_test(0),
+              expected_wide);
+
+    // Ungrouped packed level (FindGroupForLevel returns nullptr): building a
+    // zoom-MIP chunk must short-circuit before dereferencing lvl_group.
+    FlameChartTimelineData ungrouped;
+    ungrouped.all_levels_start_sorted = true;
+    ungrouped.interned_string_pool = {"", "ungrouped_op"};
+    ungrouped.ReservePacked(kPerLvl);
+    ungrouped.entry_name_indices.assign(kPerLvl, 1u);
+    AppendUniformPackedEvents(ungrouped, static_cast<int>(kPerLvl), 0ULL,
+                              4'000'000ULL, 2'000'000ULL, 0u);
+    ungrouped.level_offsets = {0, kPerLvl};
+    timeline_.set_data_time_range({0.0, end_us});
+    timeline_.SetTimelineData(std::move(ungrouped));
+    timeline_.ensure_level_mip_pyramid_for_test(0);
+    EXPECT_TRUE(timeline_.build_zoom_mip_chunk_for_test(0, 5, 0));
+  }
+
+  // Part C: Monotonic zoom-MIP text candidate filtering (exact slice boundary
+  // candidates at ti == s.tf and ti == s.tl - 1, sub-threshold kMinTextWidth
+  // pre-check, selected skip, hovered skip, drawn text, overlays) and mouse
+  // positioned below row (mouse_pos.y >= y_bottom + padding_bottom).
+  {
+    FlameChartTimelineData txt = MakeSingleThreadZoomTimeline(
+        "TextCandThread", {"", "zoom_cand_label_check_0123456789"});
+    int selected_idx = -1;
+    int hovered_idx = -1;
+    // Build strictly non-overlapping events across [0, 60000] us so
+    // all_monotonic == true while placing 8 text candidates around [10000,
+    // 22000] us (chunks 1 and 2 of 8,192-bin tier): left-clipped, exact
+    // ti == s.tf, selected, hovered, < kMinTextWidth, exact ti == s.tl - 1,
+    // right-clipped, and a single calibration label in [44000, 56000].
+    struct SpecialEvent {
+      uint64_t start_ps;
+      uint64_t dur_ps;
+      uint64_t step_ps;
+      int* out_idx;
+    };
+    const std::array<SpecialEvent, 8> specials = {{
+        {8'000'000'000ULL, 200'000'000ULL, 205'000'000ULL, nullptr},
+        {9'800'000'000ULL, 2'000'000'000ULL, 2'005'000'000ULL, nullptr},
+        {12'000'000'000ULL, 2'000'000'000ULL, 2'005'000'000ULL, &selected_idx},
+        {14'200'000'000ULL, 2'000'000'000ULL, 2'005'000'000ULL, &hovered_idx},
+        {16'500'000'000ULL, 32'000'000ULL, 35'000'000ULL, nullptr},
+        {20'200'000'000ULL, 2'000'000'000ULL, 2'005'000'000ULL, nullptr},
+        {22'400'000'000ULL, 200'000'000ULL, 205'000'000ULL, nullptr},
+        {46'000'000'000ULL, 2'000'000'000ULL, 2'005'000'000ULL, nullptr},
+    }};
+    txt.ReservePacked(13000);
+    size_t next_special = 0;
+    for (uint64_t cur_ps = 0; cur_ps < 60'000'000'000ULL;) {
+      if (next_special < specials.size() &&
+          cur_ps >= specials[next_special].start_ps) {
+        const SpecialEvent& sp = specials[next_special++];
+        const int idx = PushPackedEvent(txt, cur_ps, sp.dur_ps, 0u);
+        if (sp.out_idx != nullptr) {
+          *sp.out_idx = idx;
+        }
+        cur_ps += sp.step_ps;
+      } else {
+        PushPackedEvent(txt, cur_ps, 2'000'000ULL, 0u);
+        cur_ps += 5'000'000ULL;
+      }
+    }
+    ASSERT_GE(selected_idx, 0);
+    ASSERT_GE(hovered_idx, 0);
+    txt.level_offsets = {0, txt.total_events()};
+
+    timeline_.set_data_time_range({0.0, 60000.0});
+    timeline_.SetTimelineData(std::move(txt));
+    timeline_.set_selected_event_index_for_test(-1);
+    ImGui::GetIO().AddMousePosEvent(0.0f, 700.0f);
+
+    // Baseline window [30000, 42000] has identical width/chrome and 0 wide text
+    // candidates; [44000, 56000] has exactly 1 identical label for calibration.
+    timeline_.SetVisibleRange({30000.0, 42000.0}, /*animate=*/false);
+    ASSERT_EQ(DrawFrameAndGetBatches(timeline_).size(), 1u);
+    const int vtx_no_text = ImGui::GetDrawData()->TotalVtxCount;
+
+    timeline_.SetVisibleRange({44000.0, 56000.0}, /*animate=*/false);
+    ASSERT_EQ(DrawFrameAndGetBatches(timeline_).size(), 1u);
+    const int one_label_vtx = ImGui::GetDrawData()->TotalVtxCount - vtx_no_text;
+    ASSERT_GT(one_label_vtx, 80);
+
+    // Window [10000, 22000] with no selection/hover must draw all 4 wide text
+    // labels (including exact boundary candidates at ti == s.tf and
+    // ti == s.tl - 1).
+    timeline_.SetVisibleRange({10000.0, 22000.0}, /*animate=*/false);
+    const std::vector<Timeline::GpuFlameBatch>& plain_batches =
+        DrawFrameAndGetBatches(timeline_);
+    ASSERT_EQ(plain_batches.size(), 1u);
+    const int vtx_plain = ImGui::GetDrawData()->TotalVtxCount;
+    const int four_labels_delta = vtx_plain - vtx_no_text;
+    EXPECT_GT(four_labels_delta, 3 * one_label_vtx + one_label_vtx / 2);
+    EXPECT_LT(four_labels_delta, 4 * one_label_vtx + one_label_vtx / 2);
+
+    // Selecting 12000 skips its DrawEventTextOnly pass and draws its overlay
+    // via DrawMipSelectedAndHoveredOverlays (adds rect/border only, not a
+    // second copy of the label).
+    timeline_.set_selected_event_index_for_test(selected_idx);
+    const std::vector<Timeline::GpuFlameBatch>& sel_batches =
+        DrawFrameAndGetBatches(timeline_);
+    ASSERT_EQ(sel_batches.size(), 1u);
+    const int vtx_sel = ImGui::GetDrawData()->TotalVtxCount;
+    EXPECT_GT(vtx_sel, vtx_plain);
+    EXPECT_LT(vtx_sel - vtx_plain, one_label_vtx);
+
+    // Hovering 14200 (with no selection) skips its DrawEventTextOnly pass and
+    // draws its hover overlay without duplicating its label.
+    const Timeline::GpuFlameBatch b = sel_batches[0];
+    const float row_mid_y = (b.y_top + b.y_bottom) * 0.5f;
+    const float hover_x =
+        b.screen_x_offset +
+        static_cast<float>((14700.0 - b.visible_start_us) * b.px_per_us);
+    timeline_.set_selected_event_index_for_test(-1);
+    ImGui::GetIO().AddMousePosEvent(hover_x, row_mid_y);
+    const std::vector<Timeline::GpuFlameBatch>& hover_batches =
+        DrawFrameAndGetBatches(timeline_);
+    ASSERT_EQ(hover_batches.size(), 1u);
+    EXPECT_TRUE(hover_batches[0].is_dynamic);
+    const int vtx_hov = ImGui::GetDrawData()->TotalVtxCount;
+    EXPECT_GT(vtx_hov, vtx_plain);
+    EXPECT_LT(vtx_hov - vtx_plain, one_label_vtx);
+
+    // Move mouse strictly below the row (mouse_pos.y >= y_bottom + padding).
+    timeline_.set_selected_event_index_for_test(selected_idx);
+    ImGui::GetIO().AddMousePosEvent(hover_x, b.y_bottom + 40.0f);
+    const std::vector<Timeline::GpuFlameBatch>& below_batches =
+        DrawFrameAndGetBatches(timeline_);
+    ASSERT_EQ(below_batches.size(), 1u);
+    EXPECT_TRUE(below_batches[0].is_dynamic);
+    timeline_.set_selected_event_index_for_test(-1);
+  }
+
+  // Part D: Non-monotonic sorted zoom-MIP fallback hitting
+  // TryDrawMipTilesForLevel dynamic GPU buffer overflow falls back cleanly to
+  // CPU MIP tiles.
+  {
+    FlameChartTimelineData nm = MakePackedProcessTimeline(PackedProcessSpec{
+        .num_levels = 1,
+        .events_per_level = 24000,
+        .start_step_ps = 2'500'000ULL,
+        .dur_ps = 1'500'000ULL,
+        .override_dur_index = 10,
+        .override_dur_ps = 20'000'000'000ULL,
+        .all_levels_start_sorted = true,
+        .string_pool = {"", "nm_overflow_op"},
+    });
+    timeline_.set_max_dynamic_gpu_flame_instances_for_test(100u);
+    const std::vector<Timeline::GpuFlameBatch>& batches = LoadAndDrawGpu(
+        timeline_, std::move(nm), {0.0, 60000.0}, {10000.0, 25000.0});
+    EXPECT_GT(timeline_.zoom_mip_cache_misses_for_test(), 0u);
+    EXPECT_EQ(timeline_.dynamic_flame_test_offset_for_test(), 0u);
+    EXPECT_TRUE(batches.empty());
+    EXPECT_GT(ImGui::GetDrawData()->TotalVtxCount, 0);
+    timeline_.set_max_dynamic_gpu_flame_instances_for_test(
+        std::numeric_limits<size_t>::max());
+  }
+}
+
+TEST_F(RealTimelineImGuiFixture,
+       ZoomMipTierBoundariesCacheKeysLruAndEvictionAccounting) {
+  ImGui::GetIO().DisplaySize = ImVec2(1920.0f, 800.0f);
+  timeline_.set_force_gpu_flame_batch_mode_for_test(true);
+
+  // Part A: Finest zoom tier (zoom_tier == 0, 262,144 bins) must be selectable.
+  // With span ~ 499,000 us: tier 1 (131,072 bins) has bw ~ 3.81 us and tier 0
+  // (262,144 bins) has bw ~ 1.90 us. Viewing [0, 3500] at 1920 px gives
+  // max_bin_w ~ 2.57 us (between 1.90 and 3.81 us), selecting zoom_tier == 0.
+  {
+    FlameChartTimelineData tier0 =
+        MakeSingleThreadZoomTimeline("Tier0Thread", {"", "t0_op"});
+    tier0.ReservePacked(12000);
+    AppendUniformPackedEvents(tier0, 5000, 0ULL, 700'000ULL, 300'000ULL, 0u);
+    AppendUniformPackedEvents(tier0, 7000, 3'500'000'000ULL, 71'000'000ULL,
+                              1'000'000ULL, 0u);
+    tier0.level_offsets = {0, tier0.total_events()};
+    const std::vector<Timeline::GpuFlameBatch>& batches = LoadAndDrawGpu(
+        timeline_, std::move(tier0), {0.0, 502000.0}, {0.0, 3500.0});
+    ASSERT_EQ(batches.size(), 1u);
+    EXPECT_TRUE(batches[0].is_dynamic);
+    EXPECT_GT(timeline_.zoom_mip_cache_misses_for_test(), 0u);
+    EXPECT_LT(timeline_.dynamic_raw_flame_instances_count_for_test(), 2500u);
+  }
+
+  // Exact IEEE-754 equality `bw == max_bin_w` (1.25 == 1.25) on zoom_tier 0:
+  // span = 327,680 us / 262,144 bins = 1.25 us, and viewing [0, exact_width]
+  // yields px_per_time_unit == 1.0, us_per_px == 1.0, and max_bin_w == 1.25.
+  {
+    timeline_.SetVisibleRange({0.0, 1024.0}, /*animate=*/false);
+    const double exact_width = timeline_.px_per_time_unit() * 1024.0;
+    ASSERT_GT(exact_width, 0.0);
+    FlameChartTimelineData eq_bw =
+        MakeSingleThreadZoomTimeline("ExactBwThread", {"", "eq_op"});
+    eq_bw.ReservePacked(2001);
+    AppendUniformPackedEvents(eq_bw, 2000, 0ULL, 500'000ULL, 250'000ULL, 0u);
+    PushPackedEvent(eq_bw, 327'679'000'000ULL, 1'000'000ULL, 0u);
+    eq_bw.level_offsets = {0, eq_bw.total_events()};
+    const std::vector<Timeline::GpuFlameBatch>& batches = LoadAndDrawGpu(
+        timeline_, std::move(eq_bw), {0.0, 327680.0}, {0.0, exact_width});
+    ASSERT_EQ(batches.size(), 1u);
+    EXPECT_DOUBLE_EQ(timeline_.px_per_time_unit(), 1.0);
+    EXPECT_GT(timeline_.zoom_mip_cache_misses_for_test(), 0u);
+    EXPECT_LT(timeline_.dynamic_raw_flame_instances_count_for_test(), 1200u);
+  }
+
+  // Part B: Exact vis_chunk_count == 17 (> 16) cap, exact pre_bin_limit
+  // boundary (bin == pre_bin_limit must not duplicate c_vis_first), and tier
+  // bit separation in cache keys.
+  {
+    timeline_.set_data_time_range({0.0, 60000.0});
+    timeline_.SetTimelineData(
+        MakeStandardZoomTimeline(12000, 5'000'000ULL, 2'000'000ULL, "key_op"));
+
+    // At DisplaySize(16000, 800), [0, 15200] gives max_bin_w ~ 1.20 us,
+    // selecting 65,536-bin tier (bw = 0.916 us, chunk_w = 937.5 us) with
+    // c_vis_first=0 and c_vis_last=16 -> exact 17 chunks (> 16), skipping MIP.
+    ImGui::GetIO().DisplaySize = ImVec2(16000.0f, 800.0f);
+    timeline_.SetVisibleRange({0.0, 15200.0}, /*animate=*/false);
+    ASSERT_EQ(DrawFrameAndGetBatches(timeline_).size(), 1u);
+    EXPECT_EQ(timeline_.zoom_mip_cache_misses_for_test(), 0u);
+    ImGui::GetIO().DisplaySize = ImVec2(1920.0f, 800.0f);
+
+    // Event at 7,500 us lands in bin 1024 == pre_bin_limit for c_vis_first=1.
+    // Cold draw must have zero cache hits (no duplicate c_vis_first).
+    timeline_.SetVisibleRange({7500.0, 22500.0}, /*animate=*/false);
+    const std::vector<Timeline::GpuFlameBatch>& pre_batches =
+        DrawFrameAndGetBatches(timeline_);
+    ASSERT_EQ(pre_batches.size(), 1u);
+    EXPECT_FLOAT_EQ(pre_batches[0].padding_right_px, 0.0f);
+    EXPECT_EQ(timeline_.zoom_mip_cache_hits_for_test(), 0u);
+    ASSERT_GT(timeline_.zoom_mip_cache_misses_for_test(), 0u);
+
+    // Zooming to tier 4 (16,384 bins) chunk 0 must miss rather than colliding
+    // with tier 5 chunk 0.
+    timeline_.SetVisibleRange({0.0, 15000.0}, /*animate=*/false);
+    ASSERT_EQ(DrawFrameAndGetBatches(timeline_).size(), 1u);
+    const size_t hits_before_zoom = timeline_.zoom_mip_cache_hits_for_test();
+    const size_t misses_before_zoom =
+        timeline_.zoom_mip_cache_misses_for_test();
+    timeline_.SetVisibleRange({0.0, 7000.0}, /*animate=*/false);
+    const std::vector<Timeline::GpuFlameBatch>& tier4_batches =
+        DrawFrameAndGetBatches(timeline_);
+    ASSERT_EQ(tier4_batches.size(), 1u);
+    EXPECT_FLOAT_EQ(tier4_batches[0].padding_right_px, 0.0f);
+    EXPECT_EQ(timeline_.zoom_mip_cache_hits_for_test(), hits_before_zoom);
+    EXPECT_GT(timeline_.zoom_mip_cache_misses_for_test(), misses_before_zoom);
+
+    // Exact 17-chunk sorted lookback boundary (15 lookback chunks 0..14 plus
+    // vis_chunk_count == 2 chunks 15..16 at tier 3, span = 32,768 us, bw = 1
+    // us, chunk_w = 1,024 us): the 15th lookback chunk hits
+    // `chunk_indices.size() + vis_chunk_count == 14 + 2 == 16 >= 16` and must
+    // abort with 0 misses rather than admitting 17 chunks under `>`.
+    FlameChartTimelineData cap17 =
+        MakeSingleThreadZoomTimeline("LookbackCap17Thread", {"", "cap17_op"});
+    cap17.ReservePacked(516);
+    PushPackedEvent(cap17, 0ULL, 16'000'000'000ULL, 0u);
+    for (int c = 1; c < 15; ++c) {
+      const uint64_t start_ps =
+          (static_cast<uint64_t>(c) * 1024ULL + 512ULL) * 1'000'000ULL;
+      PushPackedEvent(cap17, start_ps, 16'000'000'000ULL - start_ps, 0u);
+    }
+    AppendUniformPackedEvents(cap17, 500, 15'400'000'000ULL, 3'000'000ULL,
+                              1'000'000ULL, 0u);
+    PushPackedEvent(cap17, 32'767'000'000ULL, 1'000'000ULL, 0u);
+    cap17.level_offsets = {0, cap17.total_events()};
+    const std::vector<Timeline::GpuFlameBatch>& cap_batches = LoadAndDrawGpu(
+        timeline_, std::move(cap17), {0.0, 32768.0}, {15400.0, 17300.0});
+    ASSERT_EQ(cap_batches.size(), 1u);
+    EXPECT_EQ(timeline_.zoom_mip_cache_misses_for_test(), 0u);
+  }
+
+  // Part C: Distinct levels must not collide in ZoomMipCacheKey.
+  {
+    const std::vector<Timeline::GpuFlameBatch>& batches = LoadAndDrawGpu(
+        timeline_,
+        MakeStandardZoomTimeline(12000, 5'000'000ULL, 2'000'000ULL, "lvl_op",
+                                 /*num_levels=*/2),
+        {0.0, 60000.0}, {0.0, 15000.0});
+    ASSERT_EQ(batches.size(), 2u);
+    EXPECT_EQ(timeline_.zoom_mip_cache_hits_for_test(), 0u);
+    EXPECT_GE(timeline_.zoom_mip_cache_misses_for_test(), 4u);
+  }
+
+  // Part D: Negative-origin level (level_min_ts = -100,000 us) on chunk_idx > 0
+  // verifies `(s_mid - level_min_ts)` in FindFirstEventIndexAtOrAfterBin.
+  {
+    FlameChartTimelineData neg = MakeSingleThreadZoomTimeline(
+        "NegOriginThread", {}, /*all_levels_start_sorted=*/true);
+    AppendLegacyUniformEvents(neg, 12000, "neg_op", -100000.0, 5.0, 2.0);
+    neg.level_offsets = {0, 12000};
+    const std::vector<Timeline::GpuFlameBatch>& batches = LoadAndDrawGpu(
+        timeline_, std::move(neg), {-100000.0, -40000.0}, {-85000.0, -70000.0});
+    ASSERT_EQ(batches.size(), 1u);
+    EXPECT_FLOAT_EQ(batches[0].padding_right_px, 0.0f);
+    EXPECT_GT(timeline_.dynamic_raw_flame_instances_count_for_test(), 1800u);
+    EXPECT_LT(timeline_.dynamic_raw_flame_instances_count_for_test(), 2500u);
+    EXPECT_NEAR(DynamicInstanceSpan(timeline_, 0).start, -85000.0, 20.0);
+  }
+
+  // Part E: LRU splice promotion on cache hit, victim byte subtraction on
+  // eviction, and oversized-entry early return preserving existing entries.
+  {
+    timeline_.set_data_time_range({0.0, 60000.0});
+    timeline_.SetTimelineData(
+        MakeStandardZoomTimeline(12000, 5'000'000ULL, 2'000'000ULL, "lru_op"));
+    timeline_.ensure_level_mip_pyramid_for_test(0);
+
+    ASSERT_TRUE(timeline_.build_zoom_mip_chunk_for_test(0, 5, 0));
+    const size_t one_chunk_bytes = timeline_.zoom_mip_cache_bytes_for_test();
+    ASSERT_GT(one_chunk_bytes, 4096u);
+    const size_t two_chunk_budget = one_chunk_bytes * 2u + 512u;
+    timeline_.set_max_zoom_mip_cache_bytes_for_test(two_chunk_budget);
+
+    ASSERT_TRUE(timeline_.build_zoom_mip_chunk_for_test(0, 5, 0));
+    ASSERT_TRUE(timeline_.build_zoom_mip_chunk_for_test(0, 5, 1));
+    EXPECT_EQ(timeline_.zoom_mip_cache_misses_for_test(), 2u);
+    EXPECT_EQ(timeline_.zoom_mip_cache_hits_for_test(), 0u);
+    // Touch chunk 0 -> promotes chunk 0 to MRU so chunk 1 becomes LRU victim.
+    ASSERT_TRUE(timeline_.build_zoom_mip_chunk_for_test(0, 5, 0));
+    EXPECT_EQ(timeline_.zoom_mip_cache_hits_for_test(), 1u);
+    // Loading chunk 2 evicts chunk 1 (subtracting its bytes) while retaining 0.
+    ASSERT_TRUE(timeline_.build_zoom_mip_chunk_for_test(0, 5, 2));
+    EXPECT_LE(timeline_.zoom_mip_cache_bytes_for_test(), two_chunk_budget);
+    ASSERT_TRUE(timeline_.build_zoom_mip_chunk_for_test(0, 5, 0));
+    EXPECT_EQ(timeline_.zoom_mip_cache_hits_for_test(), 2u);
+    EXPECT_EQ(timeline_.zoom_mip_cache_misses_for_test(), 3u);
+    timeline_.set_max_zoom_mip_cache_bytes_for_test(kMaxZoomMipCacheBytes);
+
+    // Oversized dense chunk (> budget) must return false BEFORE evicting an
+    // existing small empty-gap chunk.
+    timeline_.SetTimelineData(MakeGapPackedTimeline("GapLruThread", "gl_op"));
+    timeline_.ensure_level_mip_pyramid_for_test(0);
+    timeline_.set_max_zoom_mip_cache_bytes_for_test(2048u);
+    ASSERT_TRUE(timeline_.build_zoom_mip_chunk_for_test(0, 5, 2));
+    const size_t small_bytes = timeline_.zoom_mip_cache_bytes_for_test();
+    ASSERT_GT(small_bytes, 0u);
+    EXPECT_FALSE(timeline_.build_zoom_mip_chunk_for_test(0, 5, 0));
+    EXPECT_EQ(timeline_.zoom_mip_cache_bytes_for_test(), small_bytes);
+    timeline_.set_max_zoom_mip_cache_bytes_for_test(kMaxZoomMipCacheBytes);
+  }
+
+  // Part F: 200 visible events in 200 distinct bins (total_visible_tiles ==
+  // actual_visible_events > 128) must reject zoom-MIP and fall back to
+  // TryDrawDynamicGpuEventsForLevel (which routes the selected event to
+  // dynamic_instant_scratch_ and emits 199 GPU instances instead of 200 tiles).
+  {
+    FlameChartTimelineData one_per_bin =
+        MakeSingleThreadZoomTimeline("OnePerBinThread", {"", "opb_op"});
+    constexpr int kPre = 5900;
+    one_per_bin.ReservePacked(12000);
+    AppendUniformPackedEvents(one_per_bin, kPre, 0ULL, 2'000'000ULL,
+                              1'000'000ULL, 0u);
+    AppendUniformPackedEvents(one_per_bin, 200, 15'000'000'000ULL,
+                              50'000'000ULL, 2'000'000ULL, 0u);
+    AppendUniformPackedEvents(one_per_bin, 5900, 30'000'000'000ULL,
+                              5'000'000ULL, 1'000'000ULL, 0u);
+    one_per_bin.level_offsets = {0, one_per_bin.total_events()};
+    timeline_.set_data_time_range({0.0, 60000.0});
+    timeline_.SetVisibleRange({15000.0, 26000.0}, /*animate=*/false);
+    timeline_.SetTimelineData(std::move(one_per_bin));
+    timeline_.set_selected_event_index_for_test(kPre);
+    const std::vector<Timeline::GpuFlameBatch>& batches =
+        DrawFrameAndGetBatches(timeline_);
+    EXPECT_GT(timeline_.zoom_mip_cache_misses_for_test(), 0u);
+    ASSERT_EQ(batches.size(), 1u);
+    EXPECT_EQ(batches[0].instance_count, 199u);
+    timeline_.set_selected_event_index_for_test(-1);
+  }
+
+  // Part G: Unbuilt pyramid (`!is_built`) rejection in GetOrBuildZoomMipChunk,
+  // cache hit/miss tracking, and `BuildLevelMipPyramids()` clearing both cached
+  // zoom chunks and `mip_local_color_lut_group_`.
+  {
+    timeline_.set_data_time_range({0.0, 100000.0});
+    // Use > kEagerMipEventThreshold (16,384) events so BuildLevelMipPyramids()
+    // stays lazy and does not immediately repopulate `mip_local_color_lut_`.
+    timeline_.SetTimelineData(
+        MakeStandardZoomTimeline(20000, 5'000'000ULL, 2'000'000ULL, "ep_op"));
+    EXPECT_FALSE(timeline_.build_zoom_mip_chunk_for_test(0, 5, 0));
+    EXPECT_EQ(timeline_.zoom_mip_cache_hits_for_test(), 0u);
+    EXPECT_EQ(timeline_.zoom_mip_cache_misses_for_test(), 0u);
+
+    timeline_.ensure_level_mip_pyramid_for_test(0);
+    ASSERT_TRUE(timeline_.build_zoom_mip_chunk_for_test(0, 5, 0));
+    ASSERT_GT(timeline_.zoom_mip_cache_bytes_for_test(), 0u);
+    EXPECT_EQ(timeline_.zoom_mip_cache_misses_for_test(), 1u);
+    EXPECT_EQ(timeline_.zoom_mip_cache_hits_for_test(), 0u);
+    EXPECT_TRUE(timeline_.has_mip_local_color_lut_group_for_test());
+
+    ASSERT_TRUE(timeline_.build_zoom_mip_chunk_for_test(0, 5, 0));
+    EXPECT_EQ(timeline_.zoom_mip_cache_hits_for_test(), 1u);
+    EXPECT_EQ(timeline_.zoom_mip_cache_misses_for_test(), 1u);
+
+    // Clearing `is_built` without rebuilding must reject GetOrBuildZoomMipChunk
+    // rather than caching stale pyramid bounds.
+    timeline_.mutable_level_mip_pyramids_for_test()[0].is_built = false;
+    EXPECT_FALSE(timeline_.build_zoom_mip_chunk_for_test(0, 5, 0));
+    EXPECT_EQ(timeline_.zoom_mip_cache_hits_for_test(), 1u);
+    EXPECT_EQ(timeline_.zoom_mip_cache_misses_for_test(), 1u);
+
+    // Direct BuildLevelMipPyramids() must clear zoom chunks and the local LUT
+    // group pointer.
+    timeline_.build_level_mip_pyramids_for_test();
+    EXPECT_EQ(timeline_.zoom_mip_cache_bytes_for_test(), 0u);
+    EXPECT_EQ(timeline_.zoom_mip_cache_hits_for_test(), 0u);
+    EXPECT_EQ(timeline_.zoom_mip_cache_misses_for_test(), 0u);
+    EXPECT_FALSE(timeline_.has_mip_local_color_lut_group_for_test());
+  }
+}
+
+TEST_F(RealTimelineImGuiFixture,
+       ZoomMipBoundaryUlpOversizedRememberedPinnedPreservationAndLutRetention) {
+  ImGui::GetIO().DisplaySize = ImVec2(1920.0f, 800.0f);
+  timeline_.set_force_gpu_flame_batch_mode_for_test(true);
+
+  // Part A: IEEE-754 1-ULP chunk-boundary agreement between `EntryStartUs`
+  // (`/ 1e6`) and `BuildZoomMipChunkPackedFastPath`. At `span_ps =
+  // 58,720,256,000` (58,720.256 us) and `num_bins = 8,192`, an event at
+  // `abs_s_ps = 7,340,032,000` satisfies `double(abs_s_ps) * 1e-6 <
+  // double(abs_s_ps) / 1e6`, placing it in bin 1024 (chunk 1 `bin_begin`)
+  // under `/ 1e6` but bin 1023 (dropped by chunk 1) under `* 1e-6`.
+  {
+    constexpr uint64_t kSpanPs = 58'720'256'000ULL;
+    constexpr uint64_t kBoundaryStartPs = 7'340'032'000ULL;
+    constexpr double kBoundaryStartUs =
+        static_cast<double>(kBoundaryStartPs) / 1e6;
+    constexpr double kSpanUs = static_cast<double>(kSpanPs) / 1e6;
+
+    FlameChartTimelineData ulp =
+        MakeSingleThreadZoomTimeline("UlpBoundaryThread", {"", "ulp_op"});
+    ulp.ReservePacked(12000);
+    // Chunk 0 events strictly before the chunk 1 boundary so chunk 0 is not
+    // selected when viewing `[kBoundaryStartUs, kBoundaryStartUs + 15000.0]`.
+    AppendUniformPackedEvents(ulp, 1000, 0ULL, 7'000'000ULL, 1'000'000ULL, 0u);
+    // Isolated event directly on the chunk 1 `bin_begin` (bin 1024) boundary.
+    PushPackedEvent(ulp, kBoundaryStartPs, 1'000'000ULL, 0u);
+    // Dense chunk 1..3 events starting strictly after bin 1024 (`+ 20 us`).
+    AppendUniformPackedEvents(ulp, 10998, kBoundaryStartPs + 20'000'000ULL,
+                              4'600'000ULL, 1'000'000ULL, 0u);
+    // Final anchor establishing exact `level_max_ts = kSpanUs`.
+    PushPackedEvent(ulp, kSpanPs - 1'000'000ULL, 1'000'000ULL, 0u);
+    ulp.level_offsets = {0, ulp.total_events()};
+
+    const std::vector<Timeline::GpuFlameBatch>& batches =
+        LoadAndDrawGpu(timeline_, std::move(ulp), {0.0, kSpanUs},
+                       {kBoundaryStartUs, kBoundaryStartUs + 15000.0});
+    ASSERT_EQ(batches.size(), 1u);
+    EXPECT_FLOAT_EQ(batches[0].padding_right_px, 0.0f);
+    ASSERT_GT(timeline_.dynamic_raw_flame_instances_count_for_test(), 1000u);
+    const InstanceSpan first_tile = DynamicInstanceSpan(timeline_, 0);
+    EXPECT_NEAR(first_tile.start, kBoundaryStartUs, 0.05);
+    EXPECT_NEAR(first_tile.end, kBoundaryStartUs + 1.0, 0.05);
+  }
+
+  // Part B: Oversized chunk keys are remembered until `ClearZoomMipCache()`
+  // so repeated frames/lookups do not rebuild and discard the same chunk.
+  {
+    timeline_.SetTimelineData(
+        MakeGapPackedTimeline("OversizedMemoThread", "om"));
+    timeline_.ensure_level_mip_pyramid_for_test(0);
+    timeline_.set_max_zoom_mip_cache_bytes_for_test(2048u);
+    ASSERT_TRUE(timeline_.build_zoom_mip_chunk_for_test(0, 5, 2));
+    const size_t small_bytes = timeline_.zoom_mip_cache_bytes_for_test();
+    ASSERT_GT(small_bytes, 0u);
+    EXPECT_EQ(timeline_.zoom_mip_cache_misses_for_test(), 1u);
+
+    // First attempt builds, rejects, and remembers chunk 0 as oversized.
+    EXPECT_FALSE(timeline_.build_zoom_mip_chunk_for_test(0, 5, 0));
+    EXPECT_EQ(timeline_.zoom_mip_cache_bytes_for_test(), small_bytes);
+    EXPECT_EQ(timeline_.zoom_mip_cache_misses_for_test(), 2u);
+
+    // Subsequent attempts short-circuit without rebuilding or incrementing
+    // misses until `ClearZoomMipCache()` clears the rejection set.
+    EXPECT_FALSE(timeline_.build_zoom_mip_chunk_for_test(0, 5, 0));
+    EXPECT_FALSE(timeline_.build_zoom_mip_chunk_for_test(0, 5, 0));
+    EXPECT_EQ(timeline_.zoom_mip_cache_misses_for_test(), 2u);
+    EXPECT_EQ(timeline_.zoom_mip_cache_bytes_for_test(), small_bytes);
+
+    timeline_.set_max_zoom_mip_cache_bytes_for_test(kMaxZoomMipCacheBytes);
+    EXPECT_TRUE(timeline_.build_zoom_mip_chunk_for_test(0, 5, 0));
+    EXPECT_EQ(timeline_.zoom_mip_cache_misses_for_test(), 1u);
+  }
+
+  // Part C: Pinned-entry overflow checks fit against `pinned_bytes` BEFORE
+  // evicting pre-existing unpinned entries in the LRU.
+  {
+    FlameChartTimelineData data;
+    data.all_levels_start_sorted = true;
+    data.interned_string_pool = {"", "pin_op"};
+    Group proc = MakeProcessGroup("PinProc", 0, 2, /*expanded=*/true, 1);
+    proc.has_children = true;
+    proc.child_indices = {1, 2};
+    Group t0 = MakeThreadGroup("PinnedLvl0", 0, 0, 1, /*expanded=*/true, 1, 10);
+    t0.local_name_ids = {1u};
+    t0.name_offset = 0;
+    // Keep level 1 collapsed so Draw() only requests level 0 chunks.
+    Group t1 = MakeThreadGroup("GapLvl1", 0, 1, 1, /*expanded=*/false, 1, 11);
+    t1.local_name_ids = {1u};
+    t1.name_offset = 12000;
+    data.groups = {std::move(proc), std::move(t0), std::move(t1)};
+    data.ReservePacked(24000);
+    // Level 0: 12,000 events where chunks 0..3 start long straddling slices
+    // (~32.8 KiB non-monotonic chunk each; 3 chunks = ~98.6 KiB, 4 = ~131 KiB).
+    for (int i = 0; i < 12000; ++i) {
+      const uint64_t dur_ps =
+          (i % 1500 == 0)
+              ? (static_cast<uint64_t>(60000 - i * 5) * 1'000'000ULL)
+              : 2'000'000ULL;
+      PushPackedEvent(data, static_cast<uint64_t>(i) * 5'000'000ULL, dur_ps,
+                      0u);
+    }
+    // Level 1: 12,000 events with an empty gap across chunk 2 ([15000, 22500])
+    // so chunk (lvl=1, tier=5, chunk=2) has tiny footprint (~96 B).
+    AppendUniformPackedEvents(data, 6000, 0ULL, 1'000'000ULL, 500'000ULL, 0u);
+    AppendUniformPackedEvents(data, 6000, 48'000'000'000ULL, 2'000'000ULL,
+                              500'000ULL, 0u);
+    data.level_offsets = {0, 12000, 24000};
+
+    timeline_.set_data_time_range({0.0, 60000.0});
+    timeline_.SetVisibleRange({30000.0, 45000.0}, /*animate=*/false);
+    timeline_.SetTimelineData(std::move(data));
+    timeline_.ensure_level_mip_pyramid_for_test(0);
+    timeline_.ensure_level_mip_pyramid_for_test(1);
+
+    // Budget fits 3 pinned level-0 chunks (~98.6 KiB) + unpinned level-1 gap
+    // chunk (~96 B), but NOT 4 pinned level-0 chunks (~131.5 KiB).
+    timeline_.set_max_zoom_mip_cache_bytes_for_test(110u * 1024u);
+    ASSERT_TRUE(timeline_.build_zoom_mip_chunk_for_test(1, 5, 2));
+    ASSERT_EQ(timeline_.zoom_mip_cache_misses_for_test(), 1u);
+
+    const std::vector<Timeline::GpuFlameBatch>& batches =
+        DrawFrameAndGetBatches(timeline_);
+    ASSERT_EQ(batches.size(), 1u);
+    EXPECT_EQ(timeline_.zoom_mip_cache_misses_for_test(), 5u);
+    EXPECT_LE(timeline_.zoom_mip_cache_bytes_for_test(), 110u * 1024u);
+
+    // The pre-existing unpinned level-1 chunk must still be cached (a hit, not
+    // evicted before noticing that chunk 3 couldn't fit with pinned chunks).
+    ASSERT_TRUE(timeline_.build_zoom_mip_chunk_for_test(1, 5, 2));
+    EXPECT_EQ(timeline_.zoom_mip_cache_hits_for_test(), 1u);
+    EXPECT_EQ(timeline_.zoom_mip_cache_misses_for_test(), 5u);
+    timeline_.set_max_zoom_mip_cache_bytes_for_test(kMaxZoomMipCacheBytes);
+  }
+
+  // Part D: `ClearZoomMipCache()` (invoked via
+  // `set_max_zoom_mip_cache_bytes_for_test`) must NOT implicitly invalidate
+  // `mip_local_color_lut_group_`.
+  {
+    timeline_.set_data_time_range({0.0, 100000.0});
+    timeline_.SetTimelineData(
+        MakeStandardZoomTimeline(20000, 5'000'000ULL, 2'000'000ULL, "lut_op"));
+    timeline_.ensure_level_mip_pyramid_for_test(0);
+    ASSERT_TRUE(timeline_.build_zoom_mip_chunk_for_test(0, 5, 0));
+    ASSERT_TRUE(timeline_.has_mip_local_color_lut_group_for_test());
+    timeline_.set_max_zoom_mip_cache_bytes_for_test(kMaxZoomMipCacheBytes);
+    EXPECT_EQ(timeline_.zoom_mip_cache_bytes_for_test(), 0u);
+    EXPECT_TRUE(timeline_.has_mip_local_color_lut_group_for_test());
+  }
+}
+
+TEST_F(
+    RealTimelineImGuiFixture,
+    ZoomMipSkipsDeadGpuAndTextVectorsForNonMonotonicChunksAndRejectsUnsorted) {
+  ImGui::GetIO().DisplaySize = ImVec2(1920.0f, 800.0f);
+  timeline_.set_force_gpu_flame_batch_mode_for_test(true);
+
+  // 1. Baseline monotonic sorted chunk caches both `tiles` and `gpu_instances`
+  // (+ `text_candidate_indices`).
+  timeline_.set_data_time_range({0.0, 60000.0});
+  timeline_.SetTimelineData(MakePackedProcessTimeline(PackedProcessSpec{
+      .num_levels = 1,
+      .events_per_level = 12000,
+      .start_step_ps = 5'000'000ULL,
+      .dur_ps = 2'000'000ULL,
+      .all_levels_start_sorted = true,
+      .string_pool = {"", "mono_fp_op"},
+  }));
+  ASSERT_TRUE(timeline_.build_zoom_mip_chunk_for_test(0, 5, 0));
+  const size_t monotonic_bytes = timeline_.zoom_mip_cache_bytes_for_test();
+  ASSERT_GT(monotonic_bytes, 50000u);
+
+  // 2. Sorted non-monotonic chunk (event 0 spans 30,000 us) must skip
+  // `gpu_instances` and `text_candidate_indices`, saving >= 20 B/tile (~20 KiB
+  // on a 1,024-tile chunk), while still rendering cleanly via fallback.
+  timeline_.SetTimelineData(MakePackedProcessTimeline(PackedProcessSpec{
+      .num_levels = 1,
+      .events_per_level = 12000,
+      .start_step_ps = 5'000'000ULL,
+      .dur_ps = 2'000'000ULL,
+      .override_dur_index = 0,
+      .override_dur_ps = 30'000'000'000ULL,
+      .all_levels_start_sorted = true,
+      .string_pool = {"", "nonmono_fp_op"},
+  }));
+  ASSERT_TRUE(timeline_.build_zoom_mip_chunk_for_test(0, 5, 0));
+  const size_t non_monotonic_bytes = timeline_.zoom_mip_cache_bytes_for_test();
+  EXPECT_GT(non_monotonic_bytes, 0u);
+  EXPECT_LT(non_monotonic_bytes + 16384u, monotonic_bytes);
+  timeline_.SetVisibleRange({0.0, 15000.0}, /*animate=*/false);
+  const std::vector<Timeline::GpuFlameBatch>& non_mono_batches =
+      DrawFrameAndGetBatches(timeline_);
+  ASSERT_EQ(non_mono_batches.size(), 1u);
+  EXPECT_TRUE(non_mono_batches[0].is_dynamic);
+
+  // 3. Unsorted dataset (`all_levels_start_sorted = false`) must skip zoom-MIP
+  // chunk building completely (0 misses, 0 cached bytes) and render via dynamic
+  // raw GPU events across frames and pans.
+  timeline_.SetTimelineData(MakePackedProcessTimeline(PackedProcessSpec{
+      .num_levels = 1,
+      .events_per_level = 12000,
+      .start_step_ps = 5'000'000ULL,
+      .dur_ps = 2'000'000ULL,
+      .all_levels_start_sorted = false,
+      .string_pool = {"", "unsorted_fp_op"},
+  }));
+  EXPECT_FALSE(timeline_.build_zoom_mip_chunk_for_test(0, 5, 0));
+  EXPECT_EQ(timeline_.zoom_mip_cache_bytes_for_test(), 0u);
+  EXPECT_EQ(timeline_.zoom_mip_cache_misses_for_test(), 0u);
+  timeline_.SetVisibleRange({0.0, 15000.0}, /*animate=*/false);
+  const std::vector<Timeline::GpuFlameBatch>& unsorted_batches =
+      DrawFrameAndGetBatches(timeline_);
+  ASSERT_EQ(unsorted_batches.size(), 1u);
+  EXPECT_TRUE(unsorted_batches[0].is_dynamic);
+  EXPECT_EQ(timeline_.zoom_mip_cache_bytes_for_test(), 0u);
+  EXPECT_EQ(timeline_.zoom_mip_cache_misses_for_test(), 0u);
+  timeline_.SetVisibleRange({10000.0, 25000.0}, /*animate=*/false);
+  ASSERT_EQ(DrawFrameAndGetBatches(timeline_).size(), 1u);
+  EXPECT_EQ(timeline_.zoom_mip_cache_misses_for_test(), 0u);
+}
+
+TEST_F(RealTimelineImGuiFixture,
+       ZoomMipExactBinBoundariesColorBlendingMaxEndAndMonotonicity) {
+  ImGui::GetIO().DisplaySize = ImVec2(1920.0f, 800.0f);
+  timeline_.set_force_gpu_flame_batch_mode_for_test(true);
+
+  // Part A: Exact 1.0 us bins (8,192 bins over [0, 8192] us) across packed
+  // non-overlapping, contiguous non-packed, and CSR storage modes. Two
+  // differently-colored events per bin verify bin_begin inclusion, bin_end
+  // exclusion (no duplicate tile at bin 2048), per-bin max_end merge, and
+  // blended RGB color on both interior and final tiles of a chunk.
+  const size_t palette_sz = color_palette_.GetTraceColors().size();
+  for (size_t i = 0; i < palette_sz; ++i) {
+    ASSERT_TRUE(
+        color_palette_
+            .SetTraceColor(i, IM_COL32(static_cast<int>((i * 37) & 255),
+                                       static_cast<int>((i * 73) & 255),
+                                       static_cast<int>((i * 113) & 255), 255))
+            .ok());
+  }
+  enum class StorageKind { kPackedNonOverlapping, kContiguousLegacy, kCsr };
+  for (const StorageKind kind :
+       {StorageKind::kPackedNonOverlapping, StorageKind::kContiguousLegacy,
+        StorageKind::kCsr}) {
+    SCOPED_TRACE(static_cast<int>(kind));
+    constexpr int kBins = 8192;
+    constexpr int kEvents = kBins * 2;
+    FlameChartTimelineData data = MakeSingleThreadZoomTimeline(
+        "BinThread",
+        kind == StorageKind::kPackedNonOverlapping
+            ? std::vector<std::string>{"", "BlendAlpha", "BlendBeta"}
+            : std::vector<std::string>{});
+    if (kind == StorageKind::kPackedNonOverlapping) {
+      data.ReservePacked(kEvents);
+      for (int b = 0; b < kBins; ++b) {
+        const uint64_t base_ps = static_cast<uint64_t>(b) * 1'000'000ULL;
+        PushPackedEvent(data, base_ps + 100'000ULL, 200'000ULL, 0u);
+        PushPackedEvent(data, base_ps + 300'000ULL,
+                        b == kBins - 1 ? 700'000ULL : 500'000ULL, 1u);
+      }
+      data.level_stats = {{.min_start_ps = 100'000ULL,
+                           .max_end_ps = 8'192'000'000ULL,
+                           .count = static_cast<uint32_t>(kEvents),
+                           .non_overlapping = true}};
+    } else {
+      data.entry_names.reserve(kEvents);
+      data.entry_levels.assign(kEvents, 0);
+      data.entry_start_times.reserve(kEvents);
+      data.entry_total_times.reserve(kEvents);
+      for (int b = 0; b < kBins; ++b) {
+        const double base_us = static_cast<double>(b);
+        data.entry_names.push_back("BlendAlpha");
+        data.entry_start_times.push_back(base_us + 0.1);
+        data.entry_total_times.push_back(0.2);
+        data.entry_names.push_back("BlendBeta");
+        data.entry_start_times.push_back(base_us + 0.3);
+        data.entry_total_times.push_back(b == kBins - 1 ? 0.7 : 0.5);
+      }
+      if (kind == StorageKind::kCsr) {
+        data.level_event_indices.reserve(kEvents);
+        for (int i = 0; i < kEvents; ++i) {
+          data.level_event_indices.push_back(i);
+        }
+      }
+    }
+    data.level_offsets = {0, static_cast<size_t>(kEvents)};
+
+    const std::vector<Timeline::GpuFlameBatch>& batches = LoadAndDrawGpu(
+        timeline_, std::move(data), {0.0, 8192.0}, {1024.0, 2600.0});
+    ASSERT_EQ(batches.size(), 1u);
+    EXPECT_FLOAT_EQ(batches[0].padding_right_px, 0.0f);
+    const size_t count = timeline_.dynamic_raw_flame_instances_count_for_test();
+    ASSERT_GT(count, 1025u);
+
+    // Tile 0 must be exact bin_begin (1024) with merged max_end 1024.8.
+    const InstanceSpan tile0 = DynamicInstanceSpan(timeline_, 0);
+    EXPECT_NEAR(tile0.start, 1024.1, 0.05);
+    EXPECT_NEAR(tile0.end, 1024.8, 0.05);
+
+    // Both interior tile 0 and chunk-1's final tile (index 1023, bin 2047)
+    // must hold blended RGB distinct from the first event's unblended color.
+    const ImU32 ev0_color = timeline_.get_event_color_for_test(0);
+    const ImU32 ev1_color = timeline_.get_event_color_for_test(1);
+    ASSERT_NE(ev0_color, ev1_color);
+    EXPECT_NE(timeline_.dynamic_raw_flame_instance_color_for_test(0),
+              ev0_color);
+    EXPECT_NE(timeline_.dynamic_raw_flame_instance_color_for_test(1023),
+              ev0_color);
+
+    // Bin 2048 (chunk 1 bin_end / chunk 2 bin_begin) must appear exactly once.
+    int count_at_2048 = 0;
+    for (size_t i = 0; i < count; ++i) {
+      const double start_us = DynamicInstanceSpan(timeline_, i).start;
+      if (start_us >= 2047.9 && start_us <= 2048.5) {
+        ++count_at_2048;
+      }
+    }
+    EXPECT_EQ(count_at_2048, 1);
+  }
+
+  // Part B: Scalar AddEventToZoomMipAccum must update dominant_event_index when
+  // a later event in the same bin has larger duration.
+  {
+    FlameChartTimelineData dom = MakeSingleThreadZoomTimeline(
+        "ScalarDomThread", {}, /*all_levels_start_sorted=*/true);
+    AppendLegacyUniformEvents(dom, 1, "s", 0.0, 0.0, 1.0);
+    AppendLegacyUniformEvents(
+        dom, 1, "dominant_wide_scalar_kernel_label_for_vertex_check", 1.0, 0.0,
+        2000.0);
+    AppendLegacyUniformEvents(dom, 11998, "s", 2020.0, 5.0, 2.0);
+    dom.level_offsets = {0, 12000};
+    timeline_.set_data_time_range({0.0, 62100.0});
+    timeline_.SetTimelineData(std::move(dom));
+
+    timeline_.SetVisibleRange({30000.0, 42000.0}, /*animate=*/false);
+    ASSERT_EQ(DrawFrameAndGetBatches(timeline_).size(), 1u);
+    const int vtx_base = ImGui::GetDrawData()->TotalVtxCount;
+
+    timeline_.SetVisibleRange({0.0, 12000.0}, /*animate=*/false);
+    const std::vector<Timeline::GpuFlameBatch>& batches =
+        DrawFrameAndGetBatches(timeline_);
+    ASSERT_EQ(batches.size(), 1u);
+    EXPECT_FLOAT_EQ(batches[0].padding_right_px, 0.0f);
+    EXPECT_GT(ImGui::GetDrawData()->TotalVtxCount, vtx_base + 50);
+  }
+
+  // Part C: Sorted level with non-monotonic lookback chunk (tile 0 spans
+  // [0, 30000] followed by short tiles in chunk 0) must set
+  // max_end_monotonic=false and all_monotonic=false so tile 0 is not dropped
+  // by monotonic binary search when viewing [15000, 29000].
+  {
+    FlameChartTimelineData non_mono_lookback =
+        MakePackedProcessTimeline(PackedProcessSpec{
+            .num_levels = 1,
+            .events_per_level = 12000,
+            .start_step_ps = 5'000'000ULL,
+            .dur_ps = 2'000'000ULL,
+            .override_dur_index = 0,
+            .override_dur_ps = 30'000'000'000ULL,
+            .string_pool = {"", "nm_lb_op"},
+        });
+    const std::vector<Timeline::GpuFlameBatch>& batches =
+        LoadAndDrawGpu(timeline_, std::move(non_mono_lookback), {0.0, 60000.0},
+                       {15000.0, 29000.0});
+    ASSERT_EQ(batches.size(), 1u);
+    EXPECT_FLOAT_EQ(batches[0].padding_right_px, 0.0f);
+    ASSERT_GT(timeline_.dynamic_raw_flame_instances_count_for_test(), 1800u);
+    const InstanceSpan tile0 = DynamicInstanceSpan(timeline_, 0);
+    EXPECT_NEAR(tile0.start, 0.0, 1.0);
+    EXPECT_NEAR(tile0.end, 30000.0, 1.0);
+  }
+
+  // Part D: Sorted non-monotonic chunk containing tiles starting strictly past
+  // `visible_end_time` (28,000 us > 25,000 us) must filter them out via
+  // `tile.min_start <= visible_end_time` in `CollectZoomVisibleTiles`'s
+  // non-monotonic linear scan.
+  {
+    FlameChartTimelineData non_mono_clip =
+        MakeSingleThreadZoomTimeline("NonMonoClipEndThread", {"", "nmc_op"},
+                                     /*all_levels_start_sorted=*/true);
+    constexpr int kN = 12000;
+    non_mono_clip.ReservePacked(kN);
+    for (int i = 0; i < kN; ++i) {
+      const uint64_t s_ps = static_cast<uint64_t>(i) * 5'000'000ULL;
+      // Make chunk 3 ([22500, 30000)) non-monotonic by giving the event at
+      // 22,500 us a 10,000 us duration so later tiles in chunk 3 (including
+      // those past 25,000 us) go through the linear clip loop.
+      const uint64_t dur_ps = (i == 4500) ? 10'000'000'000ULL : 2'000'000ULL;
+      PushPackedEvent(non_mono_clip, s_ps, dur_ps, 0u);
+    }
+    non_mono_clip.level_offsets = {0, non_mono_clip.total_events()};
+    const std::vector<Timeline::GpuFlameBatch>& batches =
+        LoadAndDrawGpu(timeline_, std::move(non_mono_clip), {0.0, 60000.0},
+                       {10000.0, 25000.0});
+    ASSERT_EQ(batches.size(), 1u);
+    EXPECT_FLOAT_EQ(batches[0].padding_right_px, 0.0f);
+    const size_t nmc_count =
+        timeline_.dynamic_raw_flame_instances_count_for_test();
+    ASSERT_GT(nmc_count, 1800u);
+    double max_emitted_start = std::numeric_limits<double>::lowest();
+    for (size_t i = 0; i < nmc_count; ++i) {
+      max_emitted_start =
+          std::max(max_emitted_start, DynamicInstanceSpan(timeline_, i).start);
+    }
+    EXPECT_LT(max_emitted_start, 26000.0);
   }
 }
 

@@ -659,6 +659,10 @@ void Application::SetVisibleFlowCategories(
       emscripten::vecFromJSArray<int>(category_ids));
 }
 
+void Application::SetCanvasUndoRedoEnabled(bool enabled) {
+  traceviewer::SetCanvasUndoRedoEnabled(enabled);
+}
+
 bool Application::IsFeatureEnabled(const std::string& name) {
   auto it = feature_flags_cache_.find(name);
   if (it != feature_flags_cache_.end()) {

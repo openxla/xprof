@@ -203,6 +203,9 @@ button.comments-cancel-btn.mat-mdc-button {
 
 .comments-op-chip,
 .comments-op-tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
   align-self: flex-start;
   padding: 2px 7px;
   border: 1px solid var(--mat-sys-outline-variant, #d2e3fc);
@@ -210,9 +213,18 @@ button.comments-cancel-btn.mat-mdc-button {
   background: var(--mat-sys-primary-container, #f4f8ff);
   color: var(--mat-sys-on-primary-container, #1967d2);
   font: 11px monospace;
+  text-align: left;
   box-sizing: border-box;
   max-width: 100%;
   overflow-wrap: anywhere;
+}
+
+.comments-anchor-icon {
+  width: 14px;
+  height: 14px;
+  font-size: 14px;
+  line-height: 14px;
+  flex-shrink: 0;
 }
 
 .comments-op-chip {

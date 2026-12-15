@@ -676,16 +676,24 @@ TEST_F(InputHandlerTest,
   SetOpenCdkModalForTest(0);
 }
 
-EM_JS(void, SetOnboardingTourModalForTest, (int open), {
+EM_JS(void, SetOnboardingTourModalForTest, (int open, int closing), {
   let host = document.getElementById('test-onboarding-tour');
   if (open) {
     if (!host) {
       host = document.createElement('feature-onboarding-tour');
       host.id = 'test-onboarding-tour';
+      const root = document.createElement('div');
+      root.className = closing ? 'tour-root closing' : 'tour-root';
       const dialog = document.createElement('div');
       dialog.setAttribute('role', 'dialog');
-      host.appendChild(dialog);
+      root.appendChild(dialog);
+      host.appendChild(root);
       document.body.appendChild(host);
+    } else {
+      const root = host.querySelector('.tour-root');
+      if (root) {
+        root.className = closing ? 'tour-root closing' : 'tour-root';
+      }
     }
   } else if (host) {
     host.remove();
@@ -719,7 +727,7 @@ TEST_F(InputHandlerTest,
   ASSERT_TRUE(ImGui::IsKeyDown(ImGuiKey_A));
   io.WantCaptureKeyboard = true;
 
-  SetOnboardingTourModalForTest(/*open=*/1);
+  SetOnboardingTourModalForTest(/*open=*/1, /*closing=*/0);
   EXPECT_FALSE(HandleKeyUp(0, &shortcut_event, nullptr));
   RunFrame();
   EXPECT_FALSE(ImGui::IsKeyDown(ImGuiKey_A));
@@ -731,10 +739,14 @@ TEST_F(InputHandlerTest,
   EXPECT_FALSE(HandleKeyDown(0, &undo_event, nullptr));
   EXPECT_FALSE(HandleKeyDown(0, &nav_event, nullptr));
 
-  // Removing the tour element restores normal keyboard capture.
-  SetOnboardingTourModalForTest(/*open=*/0);
+  // Once `.closing` is added, the tour no longer blocks keyboard shortcuts.
+  SetOnboardingTourModalForTest(/*open=*/1, /*closing=*/1);
   EXPECT_TRUE(HandleKeyDown(0, &undo_event, nullptr));
   EXPECT_TRUE(HandleKeyDown(0, &nav_event, nullptr));
+
+  // Removing the tour element also restores normal keyboard capture.
+  SetOnboardingTourModalForTest(/*open=*/0, /*closing=*/0);
+  EXPECT_TRUE(HandleKeyDown(0, &undo_event, nullptr));
 }
 
 TEST_F(InputHandlerTest,

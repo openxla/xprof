@@ -194,6 +194,35 @@ EMSCRIPTEN_KEEPALIVE void SetTrackReorderingEnabled(bool enabled) {
   Application::Instance().SetTrackReorderingEnabled(enabled);
 }
 
+EMSCRIPTEN_KEEPALIVE void SetTrackManagementEnabled(bool enabled) {
+  Application::Instance().SetTrackManagementEnabled(enabled);
+}
+
+EMSCRIPTEN_KEEPALIVE void SetBookmarksEnabled(bool enabled) {
+  auto& app = Application::Instance();
+  if (app.IsInitialized()) {
+    app.timeline().set_bookmarks_enabled(enabled);
+    app.RequestRedraw();
+  }
+}
+
+EMSCRIPTEN_KEEPALIVE void SetMinimapEnabled(bool enabled) {
+  auto& app = Application::Instance();
+  if (app.IsInitialized()) {
+    app.timeline().set_minimap_enabled(enabled);
+  }
+}
+
+EMSCRIPTEN_KEEPALIVE void SetMinimapDragging(bool dragging) {
+  auto& app = Application::Instance();
+  if (app.IsInitialized()) {
+    app.timeline().set_minimap_dragging(dragging);
+    if (!dragging) {
+      app.RequestRedraw();
+    }
+  }
+}
+
 EMSCRIPTEN_KEEPALIVE void SetTrackOrderStorageKey(const std::string& key) {
   Application::Instance().SetTrackOrderStorageKey(key);
 }
@@ -341,6 +370,10 @@ EMSCRIPTEN_BINDINGS(traceviewer) {
   emscripten::function("SetSelectedEventTimeRangeEnabled",
                        &SetSelectedEventTimeRangeEnabled);
   emscripten::function("SetTrackReorderingEnabled", &SetTrackReorderingEnabled);
+  emscripten::function("SetTrackManagementEnabled", &SetTrackManagementEnabled);
+  emscripten::function("SetBookmarksEnabled", &SetBookmarksEnabled);
+  emscripten::function("SetMinimapEnabled", &SetMinimapEnabled);
+  emscripten::function("SetMinimapDragging", &SetMinimapDragging);
   emscripten::function("SetTrackOrderStorageKey", &SetTrackOrderStorageKey);
   emscripten::function("SetExpandAllProcessesByDefault",
                        &SetExpandAllProcessesByDefault);

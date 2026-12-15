@@ -88,6 +88,20 @@ cc_test(
     ],
 )
 
+cc_library(
+    name = "view_history",
+    hdrs = ["view_history.h"],
+)
+
+cc_test(
+    name = "view_history_test",
+    srcs = ["view_history_test.cc"],
+    deps = [
+        ":view_history",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
 wasm_cc_library(
     name = "packed_timeline_storage",
     srcs = ["packed_timeline_storage.cc"],
@@ -112,6 +126,14 @@ cc_test(
     ],
 )
 
+cc_library(
+    name = "expanded_state_key",
+    hdrs = ["expanded_state_key.h"],
+    deps = [
+        "@com_google_absl//absl/container:flat_hash_map",
+    ],
+)
+
 wasm_cc_library(
     name = "timeline",
     srcs = [
@@ -129,10 +151,12 @@ wasm_cc_library(
     deps = [
         ":constants",
         ":draw_helpers",
+        ":expanded_state_key",
         ":motion",
         ":packed_timeline_storage",
         ":time_range",
         ":track_order",
+        ":view_history",
         "@com_google_absl//absl/algorithm:container",
         "@com_google_absl//absl/base:core_headers",
         "@com_google_absl//absl/base:nullability",
@@ -146,6 +170,7 @@ wasm_cc_library(
         "@com_google_absl//absl/log:check",
         "@com_google_absl//absl/strings",
         "@com_google_absl//absl/strings:str_format",
+        "@com_google_absl//absl/time",
         "@com_google_absl//absl/types:span",
         "@imgui",
         "@org_xprof//frontend/app/components/trace_viewer_v2:animation",
@@ -201,6 +226,7 @@ cc_test(
         "@com_github_nlohmann_json//:json",
         "@com_google_absl//absl/container:flat_hash_map",
         "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/time",
         "@com_google_absl//absl/types:span",
         "@com_google_googletest//:gtest_main",
         "@imgui",
@@ -288,7 +314,7 @@ wasm_cc_library(
     srcs = ["saved_expanded_states.cc"],
     hdrs = ["saved_expanded_states.h"],
     deps = [
-        ":timeline",
+        ":expanded_state_key",
         "@com_google_absl//absl/container:flat_hash_set",
         "@com_google_absl//absl/strings",
         "@com_google_absl//absl/strings:string_view",
@@ -300,8 +326,8 @@ cc_test(
     srcs = ["saved_expanded_states_test.cc"],
     deps = [
         ":constants",
+        ":expanded_state_key",
         ":saved_expanded_states",
-        ":timeline",
         "@com_google_absl//absl/strings",
         "@com_google_absl//absl/strings:string_view",
         "@com_google_googletest//:gtest_main",

@@ -50,6 +50,7 @@ button.comments-icon-btn.mat-mdc-icon-button {
   flex: 1;
   gap: 10px;
   overflow-y: auto;
+  overscroll-behavior: none;
   padding: 10px 12px;
 }
 

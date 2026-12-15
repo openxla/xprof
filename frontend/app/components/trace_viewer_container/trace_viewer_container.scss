@@ -648,6 +648,7 @@ canvas.emscripten {
 
   &.pinned .tooltip-editor-body {
     overflow: auto;
+    overscroll-behavior: none;
   }
 
   .truncated-label {
@@ -1391,6 +1392,7 @@ button.overflow-menu-btn.mat-mdc-icon-button {
   background-color: var(--mat-sys-surface);
   box-sizing: border-box;
   overflow: auto;
+  overscroll-behavior: none;
   border-radius: 16px;
 
   &:focus {
@@ -1657,6 +1659,7 @@ button.overflow-menu-btn.mat-mdc-icon-button {
       // host area with overflow:hidden, so the scroll must live on this inner
       // element which we fully control.
       overflow-y: auto;
+      overscroll-behavior: none;
     }
 
     .detail-row {

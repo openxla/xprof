@@ -17,8 +17,11 @@ namespace traceviewer {
 
 namespace {
 
+bool g_canvas_undo_redo_enabled = true;
+
 ImGuiKey TranslateKey(absl::string_view code) {
   if (code == "KeyA") return ImGuiKey_A;
+  if (code == "KeyB") return ImGuiKey_B;
   if (code == "KeyD") return ImGuiKey_D;
   if (code == "KeyE") return ImGuiKey_E;
   if (code == "KeyS") return ImGuiKey_S;
@@ -39,7 +42,21 @@ ImGuiKey TranslateKey(absl::string_view code) {
   if (code == "Digit4") return ImGuiKey_4;
   if (code == "Escape") return ImGuiKey_Escape;
   if (code == "Tab") return ImGuiKey_Tab;
+  if (code == "KeyY") return ImGuiKey_Y;
+  if (code == "KeyZ") return ImGuiKey_Z;
   return ImGuiKey_None;
+}
+
+bool IsUndoShortcut(const EmscriptenKeyboardEvent* event) {
+  return (event->ctrlKey || event->metaKey) && !event->shiftKey &&
+         !event->altKey && absl::string_view(event->code) == "KeyZ";
+}
+
+bool IsRedoShortcut(const EmscriptenKeyboardEvent* event) {
+  if (!(event->ctrlKey || event->metaKey) || event->altKey) return false;
+  const absl::string_view code(event->code);
+  return (event->shiftKey && code == "KeyZ") ||
+         (!event->shiftKey && code == "KeyY");
 }
 
 void UpdateModifierKeys(const EmscriptenKeyboardEvent* event) {
@@ -201,6 +218,24 @@ EM_BOOL HandleKeyDown(int, const EmscriptenKeyboardEvent* event, void*) {
   Scheduler::Instance().RequestRedraw();
   UpdateModifierKeys(event);
 
+  // Ctrl/Cmd+Z undoes and Ctrl/Cmd+Shift+Z or Ctrl/Cmd+Y redoes time-range
+  // edits on the timeline, unless disabled (when the host owns unified
+  // undo/redo) or a text field has focus / DOM text is selected.
+  if (IsUndoShortcut(event) || IsRedoShortcut(event)) {
+    if (!g_canvas_undo_redo_enabled || HasDOMSelectionOrActiveInput()) {
+      return false;
+    }
+    if (!event->repeat) {
+      // Queue a press and a release so the key cannot stick if the OS drops
+      // the keyup event while Cmd is held (macOS).
+      ImGuiIO& io = ImGui::GetIO();
+      const ImGuiKey key = TranslateKey(event->code);
+      io.AddKeyEvent(key, true);
+      io.AddKeyEvent(key, false);
+    }
+    return true;
+  }
+
   // If Cmd/Ctrl modifier shortcuts (e.g. Cmd+R, Cmd+C, Cmd+V, Cmd+F)
   // are pressed, return false to allow browser native behaviors.
   if (event->ctrlKey || event->metaKey) {
@@ -223,6 +258,12 @@ EM_BOOL HandleKeyDown(int, const EmscriptenKeyboardEvent* event, void*) {
   ImGuiKey key = TranslateKey(event->code);
   if (key != ImGuiKey_None) {
     ImGui::GetIO().AddKeyEvent(key, true);
+  }
+  // Alt+Left and Alt+Right go back and forward between views of the trace, so
+  // the browser must not go back or forward between pages as well.
+  if (event->altKey &&
+      (key == ImGuiKey_LeftArrow || key == ImGuiKey_RightArrow)) {
+    return true;
   }
   return ImGui::GetIO().WantCaptureKeyboard;
 }
@@ -345,5 +386,11 @@ EM_BOOL HandleWindowBlur(int, const EmscriptenFocusEvent* event, void*) {
   io.ClearInputMouse();
   return EM_FALSE;
 }
+
+void SetCanvasUndoRedoEnabled(bool enabled) {
+  g_canvas_undo_redo_enabled = enabled;
+}
+
+bool IsCanvasUndoRedoEnabled() { return g_canvas_undo_redo_enabled; }
 
 }  // namespace traceviewer

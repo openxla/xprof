@@ -109,23 +109,9 @@
           [attr.aria-checked]="currentMouseMode === MouseMode.TIMING"
           (click)="setMouseMode(MouseMode.TIMING)"
           matTooltip="Measure (4)"
-          [matTooltipDisabled]="showTimingOnboarding"
           aria-label="Measure mode">
           <mat-icon fontSet="material-symbols-outlined" aria-hidden="true">fit_width</mat-icon>
         </button>
-        <!-- Coach Mark Bubble -->
-        <div *ngIf="showTimingOnboarding" class="coach-mark-bubble" role="dialog" aria-labelledby="coach-mark-title">
-          <div class="coach-mark-title" id="coach-mark-title">Measure mode</div>
-          <div class="coach-mark-content">
-            Click and drag on the timeline to measure a time range. In other modes, hold <kbd>Shift</kbd> while you drag or click to measure.
-            <br><br>Tip: Press <kbd>4</kbd> to switch to this mode.
-          </div>
-          <div class="coach-mark-actions">
-            <button type="button" mat-button class="coach-mark-button" (click)="dismissTimingOnboarding()">Got it</button>
-          </div>
-          <!-- Arrow -->
-          <div class="coach-mark-arrow"></div>
-        </div>
       </div>
     </div>
 
@@ -189,8 +175,6 @@
       <span class="loading-status">{{loadingStatusText}}</span>
     </div>
 
-    <trace-viewer-customization-panel></trace-viewer-customization-panel>
-
     <div class="toolbar-trailing-actions">
       <button
         type="button"
@@ -205,6 +189,9 @@
         <mat-icon fontSet="material-symbols-outlined" aria-hidden="true">help</mat-icon>
       </button>
       <trace-viewer-help-dialog></trace-viewer-help-dialog>
+      <button *ngIf="useTraceViewerV2 && enableFeatureOnboarding" type="button" mat-icon-button class="toolbar-action-btn trace-tour-button" [class.pulsing]="isTourButtonPulsing" (click)="replayFeatureOnboarding()" matTooltip="Take the tour" aria-label="Take the tour">
+        <mat-icon aria-hidden="true">tour</mat-icon>
+      </button>
       <button *ngIf="useTraceViewerV2" type="button" mat-icon-button class="toolbar-action-btn shortcuts-guide-btn" (click)="openHelpDialog()" matTooltip="Keyboard shortcuts (?)" aria-label="Keyboard shortcuts">
         <mat-icon fontSet="material-symbols-outlined" aria-hidden="true">keyboard</mat-icon>
       </button>
@@ -257,8 +244,12 @@
           @if (rightSidePanelEnabled && activeRightSidePanelTab === commentsTabId) {
             <comments-panel
               [sessionId]="commentsSessionId"
+              [revision]="annotationsRevision"
               [anchor]="commentAnchor"
-              (locateEvent)="revealEvent($event)"
+              [getCurrentViewRange]="getCurrentViewRangeFn"
+              (locateAnnotation)="locateAnnotation($event)"
+              (deleteAnnotation)="onDeleteAnnotation($event)"
+              (commentsChanged)="onCommentsChanged($event)"
               (openCountChange)="setOpenCommentCount($event)"
               (closePanel)="activeRightSidePanelTabChange.emit(null)">
             </comments-panel>
@@ -295,7 +286,11 @@
                   <div class="split-area-inner">
                     <ng-container
                       *ngIf="useTraceViewerV2 && selectedEventJson; else flatLeftDetails">
-                      <div class="json-event-details">
+                      <div
+                        #jsonDetails
+                        class="json-event-details"
+                        (mouseup)="onJsonDetailsSelectionChange(jsonDetails)"
+                        (keyup)="onJsonDetailsSelectionChange(jsonDetails)">
                         <div
                           #jsonStickySentinel
                           class="json-sticky-sentinel"
@@ -303,7 +298,16 @@
                         <div
                           class="json-event-details-title"
                           [class.is-sticky]="isJsonTitleStuck">
-                          Event details
+                          <span>Event details</span>
+                          <button
+                            *ngIf="selectedJsonSnippet && rightSidePanelEnabled && commentsSessionId"
+                            type="button"
+                            class="annotate-json-selection-btn"
+                            (mousedown)="$event.preventDefault()"
+                            (click)="annotateJsonSelection($event)">
+                            <mat-icon aria-hidden="true">add_comment</mat-icon>
+                            <span>Annotate selection</span>
+                          </button>
                         </div>
                         <ngx-json-viewer [json]="selectedEventJson" [depth]="3">
                         </ngx-json-viewer>
@@ -314,6 +318,15 @@
                       <div class="detail-row" *ngFor="let prop of leftSideProperties; trackBy: trackByProperty">
                         <span class="detail-label">{{prop.property}}:</span>
                         <span class="detail-value">{{prop.value}}</span>
+                        <button
+                          *ngIf="rightSidePanelEnabled && commentsSessionId"
+                          type="button"
+                          class="annotate-row-btn"
+                          matTooltip="Annotate this field"
+                          [attr.aria-label]="'Annotate field ' + prop.property"
+                          (click)="annotateDetailField(prop.property, prop.value, $event)">
+                          <mat-icon aria-hidden="true">add_comment</mat-icon>
+                        </button>
                       </div>
                     </ng-template>
                   </div>
@@ -422,6 +435,15 @@
                         </span>
                         <span class="detail-value hlo-preview" *ngIf="isPropCollapsed(prop)">{{getPropPreview(prop)}}</span>
                         <span class="detail-value" *ngIf="!isPropCollapsed(prop)">{{prop.value}}</span>
+                        <button
+                          *ngIf="rightSidePanelEnabled && commentsSessionId"
+                          type="button"
+                          class="annotate-row-btn"
+                          matTooltip="Annotate this field"
+                          [attr.aria-label]="'Annotate field ' + prop.property"
+                          (click)="annotateDetailField(prop.property, prop.value, $event)">
+                          <mat-icon aria-hidden="true">add_comment</mat-icon>
+                        </button>
                       </div>
                       <ng-container *ngIf="prop.property === 'HLO Text' && miniGraph">
                         <ng-container *ngTemplateOutlet="hloMiniGraphTemplate"></ng-container>
@@ -440,6 +462,15 @@
                           (keydown.space)="navigateToFlowEvent(flow, $event)">
                           {{flow.name}}<span *ngIf="flow.startUsFormatted" class="flow-event-timestamp"> ({{flow.startUsFormatted}})</span>
                         </span>
+                        <button
+                          *ngIf="rightSidePanelEnabled && commentsSessionId"
+                          type="button"
+                          class="annotate-row-btn"
+                          matTooltip="Annotate this flow"
+                          [attr.aria-label]="'Annotate incoming flow ' + flow.name"
+                          (click)="annotateFlow(flow, 'incoming', $event)">
+                          <mat-icon aria-hidden="true">add_comment</mat-icon>
+                        </button>
                       </div>
                       <div class="detail-row flow-event-row flow-event-overflow" *ngIf="inboundOverflowCount > 0">
                         <span class="detail-label"></span>
@@ -457,6 +488,15 @@
                           (keydown.space)="navigateToFlowEvent(flow, $event)">
                           {{flow.name}}<span *ngIf="flow.startUsFormatted" class="flow-event-timestamp"> ({{flow.startUsFormatted}})</span>
                         </span>
+                        <button
+                          *ngIf="rightSidePanelEnabled && commentsSessionId"
+                          type="button"
+                          class="annotate-row-btn"
+                          matTooltip="Annotate this flow"
+                          [attr.aria-label]="'Annotate outgoing flow ' + flow.name"
+                          (click)="annotateFlow(flow, 'outgoing', $event)">
+                          <mat-icon aria-hidden="true">add_comment</mat-icon>
+                        </button>
                       </div>
                       <div class="detail-row flow-event-row flow-event-overflow" *ngIf="outboundOverflowCount > 0">
                         <span class="detail-label"></span>
@@ -567,6 +607,13 @@
       (activeTabChange)="activeRightSidePanelTabChange.emit($event)">
     </right-side-panel-rail>
   </div>
+  <feature-onboarding-tour
+    [steps]="onboardingSteps"
+    [open]="showFeatureOnboarding"
+    [replayAll]="isReplayOnboarding"
+    (closed)="onFeatureOnboardingClosed()"
+    (actionClick)="onFeatureOnboardingAction($event)">
+  </feature-onboarding-tour>
 </div>
 <div [hidden]="useTraceViewerV2" class="trace-viewer-component">
   <iframe #tvIframe [src]="url | safe" onload="focus();"></iframe>

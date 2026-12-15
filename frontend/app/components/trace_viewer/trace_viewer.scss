@@ -574,6 +574,7 @@ mat-divider {
   flex: 1;
   padding: 20px 28px 24px 28px;
   overflow-y: auto;
+  overscroll-behavior: none;
   display: flex;
   flex-direction: column;
 }

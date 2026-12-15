@@ -251,7 +251,8 @@ int HasOpenModalDialog() {
     if (document.querySelector('.cdk-overlay-container [role="dialog"]')) {
       return 1;
     }
-    if (document.querySelector('feature-onboarding-tour [role="dialog"]')) {
+    if (document.querySelector(
+            'feature-onboarding-tour .tour-root:not(.closing) [role="dialog"]')) {
       return 1;
     }
     return 0;

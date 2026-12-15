@@ -619,6 +619,17 @@ EMSCRIPTEN_BINDINGS(trace_event_parser) {
                       if (!app.IsInitialized()) return;
                       app.timeline().set_view_history_enabled(enabled);
                     }))
+      .function("showTimeRange",
+                emscripten::optional_override([](traceviewer::Application& app,
+                                                 Microseconds start_us,
+                                                 Microseconds end_us) {
+                  if (!app.IsInitialized() || !std::isfinite(start_us) ||
+                      !std::isfinite(end_us)) {
+                    return;
+                  }
+                  app.timeline().ShowTimeRange(
+                      {std::min(start_us, end_us), std::max(start_us, end_us)});
+                }))
       .function("selectEvent",
                 emscripten::optional_override(
                     [](traceviewer::Application& app, int event_index) {

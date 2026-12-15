@@ -140,6 +140,48 @@ iframe {
   flex-direction: column;
 }
 
+.canvas-label-editor {
+  position: absolute;
+  z-index: 30;
+  display: inline-flex;
+  flex-direction: column;
+  align-items: stretch;
+  max-width: 226px;
+  padding: 2px;
+  border-radius: 8px;
+  background: var(--mat-sys-surface-container-lowest, #fff);
+  border: 1.5px solid var(--mat-sys-primary, #0b57d0);
+  box-shadow: 0 4px 14px
+    color-mix(in srgb, var(--mat-sys-shadow, #000) 24%, transparent);
+
+  &.bookmark {
+    border-color: #c2185b;
+  }
+}
+
+.canvas-label-editor-error {
+  padding: 2px 6px 4px;
+  color: var(--mat-sys-error, #b3261e);
+  font-family: 'Google Sans Text', 'Google Sans', Roboto, sans-serif;
+  font-size: 11px;
+  line-height: 15px;
+}
+
+.canvas-label-editor-input {
+  width: 210px;
+  min-height: 22px;
+  max-height: 66px;
+  padding: 2px 6px;
+  border: none;
+  outline: none;
+  resize: none;
+  background: transparent;
+  color: var(--mat-sys-on-surface, #1f1f1f);
+  font-family: 'Google Sans Text', 'Google Sans', Roboto, sans-serif;
+  font-size: 12px;
+  line-height: 18px;
+}
+
 canvas {
   width: 100%;
   height: 100%;
@@ -1096,11 +1138,6 @@ button.search-clear-btn.mat-mdc-icon-button {
   border-radius: calc(var(--tv-toolbar-control-size) / 2);
 }
 
-.timing-button-wrapper {
-  position: relative;
-  display: inline-flex;
-}
-
 // Icon buttons of the toolbar: the pointer modes, the zoom controls and the
 // view actions. The Material ripple is replaced with a flat state layer so
 // that the buttons fit the 36px toolbar.
@@ -1189,6 +1226,37 @@ button.toolbar-action-btn.mat-mdc-icon-button {
   }
 }
 
+button.toolbar-action-btn.trace-tour-button.mat-mdc-icon-button.pulsing {
+  color: var(--mat-sys-primary, #0b57d0);
+
+  @media (prefers-reduced-motion: no-preference) {
+    animation: trace-tour-button-pulse 900ms cubic-bezier(0.05, 0.7, 0.1, 1)
+      180ms backwards;
+  }
+}
+
+@keyframes trace-tour-button-pulse {
+  0% {
+    box-shadow: 0 0 0 0
+      color-mix(in srgb, var(--mat-sys-primary, #0b57d0) 45%, transparent);
+    transform: scale(1);
+  }
+
+  30% {
+    background-color: color-mix(
+      in srgb,
+      var(--mat-sys-primary, #0b57d0) 14%,
+      transparent
+    );
+    transform: scale(1.14);
+  }
+
+  100% {
+    box-shadow: 0 0 0 14px transparent;
+    transform: scale(1);
+  }
+}
+
 .navigation-actions-container,
 .toolbar-trailing-actions,
 .fullscreen-container {
@@ -1231,7 +1299,17 @@ button.overflow-menu-btn.mat-mdc-icon-button {
   display: none;
 }
 
-@container tv-toolbar (max-width: 760px) {
+@container tv-toolbar (max-width: 880px) {
+  .incremental-loading .loading-status {
+    display: none;
+  }
+
+  .incremental-loading {
+    padding: 0 7px;
+  }
+}
+
+@container tv-toolbar (max-width: 840px) {
   .navigation-actions-container,
   .navigation-actions-container + .toolbar-divider,
   .mouse-mode-container + .toolbar-divider {
@@ -1240,14 +1318,6 @@ button.overflow-menu-btn.mat-mdc-icon-button {
 
   button.overflow-menu-btn.mat-mdc-icon-button {
     display: inline-flex;
-  }
-
-  .incremental-loading .loading-status {
-    display: none;
-  }
-
-  .incremental-loading {
-    padding: 0 7px;
   }
 }
 
@@ -1465,6 +1535,10 @@ button.overflow-menu-btn.mat-mdc-icon-button {
         position: sticky;
         top: 0;
         z-index: 1;
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
         // Full-bleed opaque header: the scroll container drops its top padding
         // (see .split-area-left .split-area-inner) so the pinned title sits
         // flush at the very top, while the negative side margins cancel the
@@ -1491,6 +1565,31 @@ button.overflow-menu-btn.mat-mdc-icon-button {
         &.is-sticky {
           border-bottom-color: var(--mat-sys-outline-variant);
           box-shadow: 0 4px 8px rgba(0, 0, 0, 0.15);
+        }
+
+        .annotate-json-selection-btn {
+          display: inline-flex;
+          align-items: center;
+          flex-shrink: 0;
+          gap: 4px;
+          margin: -3px 0;
+          padding: 2px 8px;
+          border: 1px solid var(--mat-sys-outline-variant);
+          border-radius: 12px;
+          background: var(--mat-sys-primary-container);
+          color: var(--mat-sys-on-primary-container);
+          font-size: 11px;
+          font-weight: 500;
+          line-height: 16px;
+          white-space: nowrap;
+          cursor: pointer;
+
+          mat-icon {
+            width: 14px;
+            height: 14px;
+            font-size: 14px;
+            line-height: 14px;
+          }
         }
       }
 
@@ -1561,17 +1660,79 @@ button.overflow-menu-btn.mat-mdc-icon-button {
     }
 
     .detail-row {
+      position: relative;
       display: flex;
       align-items: flex-start;
       margin-bottom: 8px;
       font-size: 13px;
       line-height: 1.4;
 
+      .annotate-row-btn {
+        position: absolute;
+        top: 0;
+        right: 2px;
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        width: 20px;
+        height: 20px;
+        padding: 0;
+        border: none;
+        border-radius: 4px;
+        background: var(--mat-sys-surface);
+        color: var(--mat-sys-on-surface-variant);
+        cursor: pointer;
+        opacity: 0;
+        pointer-events: none;
+
+        mat-icon {
+          width: 14px;
+          height: 14px;
+          font-size: 14px;
+          line-height: 14px;
+        }
+
+        &:focus-visible,
+        &:hover {
+          opacity: 1;
+          pointer-events: auto;
+          color: var(--mat-sys-primary);
+          background: var(--mat-sys-surface-container-high);
+        }
+      }
+
+      &:hover .annotate-row-btn,
+      &.flow-event-row:focus-within .annotate-row-btn,
+      .annotate-row-btn:focus-visible {
+        opacity: 1;
+        pointer-events: auto;
+      }
+
+      &.flow-event-row:has(> .annotate-row-btn) {
+        padding-right: 24px;
+      }
+
       .detail-label {
         font-weight: 600;
         width: 150px;
         flex-shrink: 0;
         color: var(--mat-sys-on-surface-variant);
+
+        &:has(> .annotate-row-btn) {
+          position: sticky;
+          top: 0;
+          display: inline-flex;
+          align-items: center;
+          gap: 4px;
+          padding-right: 6px;
+          box-sizing: border-box;
+
+          > .annotate-row-btn {
+            position: static;
+            margin-left: auto;
+            flex-shrink: 0;
+          }
+        }
       }
 
       .detail-value {
@@ -1924,88 +2085,6 @@ button.overflow-menu-btn.mat-mdc-icon-button {
   mat-progress-bar {
     width: 40%;
   }
-}
-
-// Feature callout shown the first time Measure mode is used.
-.coach-mark-bubble {
-  position: absolute;
-  top: 44px;
-  right: -12px;
-  z-index: 1000;
-  width: 296px;
-  padding: 16px 16px 8px;
-  box-sizing: border-box;
-  background: var(--mat-sys-primary);
-  color: var(--mat-sys-on-primary);
-  border-radius: 12px;
-  box-shadow:
-    0 4px 8px 3px
-      color-mix(in srgb, var(--mat-sys-shadow, #000) 15%, transparent),
-    0 1px 3px color-mix(in srgb, var(--mat-sys-shadow, #000) 30%, transparent);
-  font-family: 'Google Sans Text', 'Google Sans', Roboto, sans-serif;
-  text-align: left;
-  animation: coachMarkIn 200ms cubic-bezier(0.2, 0, 0, 1);
-
-  kbd {
-    display: inline-block;
-    min-width: 12px;
-    padding: 0 5px;
-    border: 1px solid
-      color-mix(in srgb, var(--mat-sys-on-primary) 50%, transparent);
-    border-radius: 4px;
-    font-family: 'Google Sans Mono', 'Roboto Mono', monospace;
-    font-size: 11px;
-    line-height: 16px;
-    text-align: center;
-  }
-}
-
-@keyframes coachMarkIn {
-  from {
-    opacity: 0;
-    transform: translateY(-4px);
-  }
-
-  to {
-    opacity: 1;
-    transform: translateY(0);
-  }
-}
-
-.coach-mark-title {
-  margin-bottom: 4px;
-  font-family: 'Google Sans', Roboto, sans-serif;
-  font-size: 16px;
-  font-weight: 500;
-  line-height: 24px;
-}
-
-.coach-mark-content {
-  font-size: 14px;
-  line-height: 20px;
-  letter-spacing: 0.1px;
-}
-
-.coach-mark-actions {
-  display: flex;
-  justify-content: flex-end;
-  margin-top: 8px;
-}
-
-button.coach-mark-button.mat-mdc-button {
-  color: var(--mat-sys-on-primary);
-  font-weight: 500;
-}
-
-.coach-mark-arrow {
-  position: absolute;
-  top: -6px;
-  right: 24px;
-  width: 12px;
-  height: 12px;
-  background: var(--mat-sys-primary);
-  border-radius: 2px;
-  transform: rotate(45deg);
 }
 
 .source-code-snippet-wrapper {

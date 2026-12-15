@@ -51,9 +51,30 @@ import {
   MouseModeStatusConfig,
 } from 'org_xprof/frontend/app/components/trace_viewer_v2/shortcuts';
 import {
+  type AnnotationAnchor,
+  type BookmarkAnnotationAnchor,
+  bookmarksMatch,
+  type CanvasSyncResult,
   type CommentAnchor,
+  type CommentAnchorEvent,
+  type CommentsChangeEvent,
   CommentsPanel,
+  type CommentThread,
+  type CounterAnnotationAnchor,
+  extractCanvasAnnotationLabels,
+  formatAnnotationLabel,
+  getThreadAnchor,
   loadOpenCommentCount,
+  loadStoredComments,
+  rangesMatch,
+  type RegionAnnotationAnchor,
+  type ResizedCanvasRange,
+  saveStoredComments,
+  syncCanvasBookmarksWithResult,
+  syncCanvasTimeRangesWithResult,
+  type TimeRangeAnnotationAnchor,
+  truncateAnnotationSnippet,
+  updateCanvasAnnotationNoteWithResult,
 } from './comments_panel';
 import {
   type FeatureOnboardingStep,
@@ -78,10 +99,20 @@ import {
   formatHloArgsForJsonTree,
   prettyPrintHloStackTrace,
 } from './hlo_pretty_printer';
+import {ButtonKeyboardActivationDirective} from './button_keyboard_activation';
 import {
   RightSidePanelRail,
   type RightSidePanelTab,
 } from './right_side_panel_rail';
+import {
+  flattenUndoTimeRanges,
+  threadsEqual,
+  type TraceUndoSnapshot,
+  TraceUndoStack,
+  undoBookmarksEqual,
+  type UndoTimeRange,
+  undoTimeRangesEqual,
+} from './trace_undo_stack';
 // Imported outside copybara strip block so shared helpers are available in OSS builds.
 import {
   formatTimeUs,
@@ -154,10 +185,15 @@ export const MIN_DRAWER_SIZE_PERCENT = 10;
 /** ID of the Comments tab, which is built into the right side panel. */
 export const COMMENTS_TAB_ID = 'comments';
 
+/** ID of the Trace Colors onboarding tour step shared with host components. */
+export const COLOR_PALETTE_ONBOARDING_STEP_ID = 'color_palette';
+
+const SETTINGS_BUTTON_SELECTOR = 'button[aria-label="Settings"]';
+
 const COMMENTS_TAB: RightSidePanelTab = {
   id: COMMENTS_TAB_ID,
   icon: 'chat_bubble_outline',
-  label: 'Comments',
+  label: 'Annotations',
   badgeCount: 0,
   badgeTone: 'info',
 };
@@ -169,6 +205,32 @@ const COMMENTS_TAB: RightSidePanelTab = {
 function toCommentAnchor(
   event: SelectedEvent | null | undefined,
 ): CommentAnchor | null {
+  if (event?.isCounter) {
+    const startUs = event.startUs;
+    const counterValue = event.counterValue;
+    if (
+      typeof startUs !== 'number' ||
+      !Number.isFinite(startUs) ||
+      typeof counterValue !== 'number' ||
+      !Number.isFinite(counterValue)
+    ) {
+      return null;
+    }
+    const anchor: CounterAnnotationAnchor = {
+      kind: 'counter',
+      name: event.name,
+      timeUs: startUs,
+      value: counterValue,
+      valueFormatted: event.counterValueFormatted ?? String(counterValue),
+      ...(typeof event.pid === 'number' && Number.isFinite(event.pid)
+        ? {pid: event.pid}
+        : {}),
+    };
+    return {
+      label: formatAnnotationLabel(anchor),
+      annotation: anchor,
+    };
+  }
   // Only a single timeline event has a time. A selection of several events
   // does not, and a comment on it is anchored to the trace view instead.
   if (
@@ -198,6 +260,81 @@ function detectMacPlatform(): boolean {
   return /mac|iphone|ipad|ipod/i.test(platform);
 }
 
+interface ParsedBoxSelectionPayload {
+  isBoxSelection: boolean;
+  anchor: RegionAnnotationAnchor | null;
+}
+
+/**
+ * Parses an `events_selected_data` JSON payload once, identifying whether it
+ * came from a Select-mode box selection (carrying `metrics`, `rawEvents`, or
+ * `counters` rather than a StaticKernelViewer Timing-mode range summary) and
+ * extracting its `RegionAnnotationAnchor` when available.
+ */
+function parseSelectModeBoxSelection(
+  dataString?: string,
+): ParsedBoxSelectionPayload {
+  if (!dataString) return {isBoxSelection: false, anchor: null};
+  try {
+    const parsed: unknown = JSON.parse(dataString);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return {isBoxSelection: false, anchor: null};
+    }
+    const obj = parsed as Record<string, unknown>;
+    const isBoxSelection =
+      'metrics' in obj || 'rawEvents' in obj || 'counters' in obj;
+    if (!isBoxSelection) {
+      return {isBoxSelection: false, anchor: null};
+    }
+    const startUs = obj['selectionStartUs'];
+    const extentUs = obj['selectionExtentUs'];
+    if (
+      typeof startUs !== 'number' ||
+      !Number.isFinite(startUs) ||
+      typeof extentUs !== 'number' ||
+      !Number.isFinite(extentUs) ||
+      extentUs < 0
+    ) {
+      return {isBoxSelection: true, anchor: null};
+    }
+    let eventCount = 0;
+    const metrics = obj['metrics'];
+    if (Array.isArray(metrics)) {
+      for (const item of metrics) {
+        if (item && typeof item === 'object') {
+          const count = (item as Record<string, unknown>)['count'];
+          if (
+            typeof count === 'number' &&
+            Number.isFinite(count) &&
+            Number.isInteger(count) &&
+            count > 0
+          ) {
+            eventCount += count;
+          }
+        }
+      }
+    }
+    const counters = obj['counters'];
+    if (Array.isArray(counters)) {
+      eventCount += counters.length;
+    }
+    if (extentUs === 0 && eventCount === 0) {
+      return {isBoxSelection: true, anchor: null};
+    }
+    return {
+      isBoxSelection: true,
+      anchor: {
+        kind: 'region',
+        startUs,
+        endUs: startUs + extentUs,
+        eventCount,
+      },
+    };
+  } catch {
+    return {isBoxSelection: false, anchor: null};
+  }
+}
+
 /**
  * Returns whether `event` is the browser shortcut for "find in page": Cmd+F on
  * macOS, or Ctrl+F on other platforms.
@@ -214,6 +351,28 @@ function isFindInPageShortcut(event: KeyboardEvent, isMac: boolean): boolean {
   );
 }
 
+/**
+ * Classifies a keyboard event as unified Undo (`Ctrl/Cmd+Z`), Redo
+ * (`Ctrl/Cmd+Shift+Z` or non-macOS `Ctrl+Y`), or neither.
+ */
+function getUndoRedoShortcut(
+  event: KeyboardEvent,
+  isMac: boolean,
+): 'undo' | 'redo' | null {
+  if (event.altKey) return null;
+  const hasPrimaryMod = isMac
+    ? event.metaKey && !event.ctrlKey
+    : event.ctrlKey && !event.metaKey;
+  const key = event.key.toLowerCase();
+  if (hasPrimaryMod && !event.shiftKey && key === 'z') return 'undo';
+  if (
+    (hasPrimaryMod && event.shiftKey && key === 'z') ||
+    (!isMac && event.ctrlKey && !event.metaKey && !event.shiftKey && key === 'y')
+  ) {
+    return 'redo';
+  }
+  return null;
+}
 /** Returns whether the user currently has a non-empty DOM text selection. */
 function hasNonEmptyDomSelection(): boolean {
   const selection = window.getSelection();
@@ -313,6 +472,9 @@ export declare interface EntrySelectedEventDetail {
   trackName?: string;
   inboundFlows?: FlowEventDetail[];
   outboundFlows?: FlowEventDetail[];
+  isCounter?: boolean;
+  counterValue?: number;
+  counterValueFormatted?: string;
 }
 
 // Type guard for the 'EntrySelected' custom event.
@@ -360,6 +522,9 @@ export interface SelectedEvent {
   source?: string;
   inboundFlows?: FlowEventDetail[];
   outboundFlows?: FlowEventDetail[];
+  isCounter?: boolean;
+  counterValue?: number;
+  counterValueFormatted?: string;
   /**
    * The event as returned by the backend event details response, rendered as
    * is in the details panel.
@@ -497,6 +662,150 @@ export function isMouseModeChangedEvent(
   );
 }
 
+/** Event emitted when the timeline's view back/forward availability changes. */
+export const VIEW_HISTORY_CHANGED_EVENT_NAME = 'view_history_changed';
+
+/** Detail for view history changed event. */
+export declare interface ViewHistoryChangedEventDetail {
+  canGoBack: boolean;
+  canGoForward: boolean;
+}
+
+/** Type guard for ViewHistoryChangedEvent. */
+export function isViewHistoryChangedEvent(
+  event: Event,
+): event is CustomEvent<ViewHistoryChangedEventDetail> {
+  return !!(
+    event instanceof CustomEvent &&
+    event.detail &&
+    typeof event.detail.canGoBack === 'boolean' &&
+    typeof event.detail.canGoForward === 'boolean'
+  );
+}
+
+/** Event emitted by WASM when the user edits selected time ranges on canvas. */
+export const SELECTED_TIME_RANGES_CHANGED_EVENT_NAME =
+  'selected_time_ranges_changed';
+
+/** Detail for `selected_time_ranges_changed`. */
+export declare interface SelectedTimeRangesChangedEventDetail {
+  ranges: ReadonlyArray<{startUs: number; endUs: number}>;
+  resizedRange?: ResizedCanvasRange;
+}
+
+/** Type guard for `selected_time_ranges_changed`. */
+export function isSelectedTimeRangesChangedEvent(
+  event: Event,
+): event is CustomEvent<SelectedTimeRangesChangedEventDetail> {
+  if (!(event instanceof CustomEvent) || !event.detail) return false;
+  const detail = event.detail as Record<string, unknown>;
+  const ranges = detail['ranges'];
+  const resized = detail['resizedRange'];
+  const validResized =
+    resized === undefined ||
+    (typeof resized === 'object' &&
+      resized !== null &&
+      typeof (resized as Record<string, unknown>)['fromStartUs'] === 'number' &&
+      typeof (resized as Record<string, unknown>)['fromEndUs'] === 'number' &&
+      typeof (resized as Record<string, unknown>)['toStartUs'] === 'number' &&
+      typeof (resized as Record<string, unknown>)['toEndUs'] === 'number');
+  return (
+    validResized &&
+    Array.isArray(ranges) &&
+    ranges.every(
+      (r) =>
+        r &&
+        typeof r === 'object' &&
+        typeof (r as Record<string, unknown>)['startUs'] === 'number' &&
+        typeof (r as Record<string, unknown>)['endUs'] === 'number',
+    )
+  );
+}
+
+/** Event emitted by WASM when the user adds or removes a bookmark on canvas. */
+export const BOOKMARKS_CHANGED_EVENT_NAME = 'bookmarks_changed';
+
+/** Event emitted by WASM when `Application::ResetDataset()` clears dataset state. */
+export const DATASET_RESET_EVENT_NAME = 'dataset_reset';
+
+/** Detail for `bookmarks_changed`. */
+export declare interface BookmarksChangedEventDetail {
+  bookmarks: ReadonlyArray<{timeUs: number}>;
+}
+
+/** Type guard for `bookmarks_changed`. */
+export function isBookmarksChangedEvent(
+  event: Event,
+): event is CustomEvent<BookmarksChangedEventDetail> {
+  if (!(event instanceof CustomEvent) || !event.detail) return false;
+  const bookmarks = (event.detail as Record<string, unknown>)['bookmarks'];
+  return (
+    Array.isArray(bookmarks) &&
+    bookmarks.every(
+      (b) =>
+        b &&
+        typeof b === 'object' &&
+        typeof (b as Record<string, unknown>)['timeUs'] === 'number',
+    )
+  );
+}
+
+/** Event emitted by WASM when clicking a canvas time-range or bookmark pill. */
+export const EDIT_ANNOTATION_LABEL_EVENT_NAME = 'edit_annotation_label';
+
+/** Detail for `edit_annotation_label` targeting a canvas time range. */
+export declare interface EditTimeRangeAnnotationLabelEventDetail {
+  kind: 'time_range';
+  startUs: number;
+  endUs: number;
+  label?: string;
+  screenX?: number;
+  screenY?: number;
+}
+
+/** Detail for `edit_annotation_label` targeting a canvas bookmark. */
+export declare interface EditBookmarkAnnotationLabelEventDetail {
+  kind: 'bookmark';
+  timeUs: number;
+  label?: string;
+  screenX?: number;
+  screenY?: number;
+}
+
+/** Detail for `edit_annotation_label`. */
+export type EditAnnotationLabelEventDetail =
+  | EditTimeRangeAnnotationLabelEventDetail
+  | EditBookmarkAnnotationLabelEventDetail;
+
+/** State of the floating inline canvas label editor. */
+export interface CanvasLabelEditorState {
+  readonly anchor: TimeRangeAnnotationAnchor | BookmarkAnnotationAnchor;
+  readonly leftPx: number;
+  readonly topPx: number;
+  text: string;
+  saveFailed?: boolean;
+}
+
+/** Type guard for `edit_annotation_label`. */
+export function isEditAnnotationLabelEvent(
+  event: Event,
+): event is CustomEvent<EditAnnotationLabelEventDetail> {
+  if (!(event instanceof CustomEvent) || !event.detail) return false;
+  const d = event.detail as Record<string, unknown>;
+  if (d['kind'] === 'time_range') {
+    return (
+      typeof d['startUs'] === 'number' &&
+      Number.isFinite(d['startUs']) &&
+      typeof d['endUs'] === 'number' &&
+      Number.isFinite(d['endUs'])
+    );
+  }
+  if (d['kind'] === 'bookmark') {
+    return typeof d['timeUs'] === 'number' && Number.isFinite(d['timeUs']);
+  }
+  return false;
+}
+
 /** `localStorage` key of the mouse mode that the user chose last. */
 const MOUSE_MODE_STORAGE_KEY = 'xprof_trace_viewer_mouse_mode';
 
@@ -537,6 +846,12 @@ const TUTORIALS = Object.freeze([
 
 // The interval at which to rotate the tutorials.
 const TUTORIAL_ROTATION_INTERVAL_MS = 3_000;
+
+/**
+ * Duration (ms) to keep `.pulsing` on the toolbar Tour button after the tour
+ * shrinks into it, matching the CSS pulse delay (180ms) + duration (900ms).
+ */
+const TOUR_BUTTON_PULSE_MS = 1_100;
 
 declare interface TrackView extends Element {
   onEndPanScan_(event: Event): void;
@@ -592,6 +907,7 @@ declare interface TfTraceViewer {
     MatTooltipModule,
     NgxJsonViewerModule,
     CommentsPanel,
+    ButtonKeyboardActivationDirective,
     RightSidePanelRail,
   ],
 })
@@ -629,13 +945,24 @@ export class TraceViewerContainer
   /** Whether the timeline overview minimap bar is enabled via feature flag. */
   enableMinimap = false;
 
+  /**
+   * Opts a host (such as a live-streaming host) out of the built-in overview
+   * minimap bar even when `enable_minimap` defaults to true.
+   */
+  @Input() disableMinimap = false;
+
   /** Projected minimap from hosts like StaticKernelViewer (avoids rendering a duplicate). */
   @ContentChild(KernelMinimap) projectedMinimap?: KernelMinimap;
 
   onMinimapVisibleRangeChange(range: {startUs: number; endUs: number}): void {
+    this.commitCanvasLabelEdit();
     this.traceViewerModule?.application
       ?.instance()
       ?.setVisibleRange?.(range.startUs, range.endUs);
+  }
+
+  onMinimapDraggingChange(dragging: boolean): void {
+    this.traceViewerModule?.SetMinimapDragging?.(dragging);
   }
 
   onMinimapSelectEvent(eventIndex: number): void {
@@ -677,6 +1004,9 @@ export class TraceViewerContainer
   get enableSourceCodeTooltip(): boolean {
     return this.readFeatureFlag('enable_source_code_tooltip');
   }
+
+  /** Whether the `bookmarks` feature flag is enabled for this session. */
+  protected bookmarksEnabled = getDefaultFeatureFlag('bookmarks');
 
   /** Toggles the fullscreen mode for the trace viewer component. */
   toggleFullscreen(): void {
@@ -1012,6 +1342,160 @@ export class TraceViewerContainer
       );
   }
 
+  protected composerFocusRequest = 0;
+  private commentAnchorOverride: CommentAnchor | null = null;
+
+  /**
+   * Opens the Annotations tab pre-anchored to `anchor` and requests composer
+   * focus.
+   */
+  protected openAnnotationsWithAnchor(anchor: AnnotationAnchor): void {
+    this.commentAnchorOverride = {
+      label: formatAnnotationLabel(anchor),
+      annotation: anchor,
+    };
+    this.commentAnchor = this.commentAnchorOverride;
+    this.composerFocusRequest += 1;
+    if (this.activeRightSidePanelTab !== COMMENTS_TAB_ID) {
+      this.activeRightSidePanelTabChange.emit(COMMENTS_TAB_ID);
+    }
+    this.cdRef.markForCheck();
+  }
+
+  /** Resets any explicit sub-event anchor override back to the selected event. */
+  protected clearCommentAnchorOverride(): void {
+    if (!this.commentAnchorOverride) return;
+    this.commentAnchorOverride = null;
+    this.commentAnchor = this.resolveSelectionCommentAnchor();
+    this.cdRef.markForCheck();
+  }
+
+  private resolveSelectionCommentAnchor(
+    eventAnchor: CommentAnchor | null = toCommentAnchor(this.selectedEvent),
+  ): CommentAnchor | null {
+    return (
+      eventAnchor ??
+      (this.selectedEvent && this.selectedRegionAnchor
+        ? {
+            label: formatAnnotationLabel(this.selectedRegionAnchor),
+            annotation: this.selectedRegionAnchor,
+          }
+        : null)
+    );
+  }
+
+  /**
+   * Opens the Annotations panel anchored to an incoming or outgoing flow row
+   * of the currently selected event.
+   */
+  annotateFlow(
+    flow: FlowEventDetail,
+    direction: 'incoming' | 'outgoing',
+    event?: Event,
+  ): void {
+    event?.preventDefault();
+    event?.stopPropagation();
+    const current = toCommentAnchor(this.selectedEvent)?.event;
+    if (!current) return;
+    const peer: CommentAnchorEvent = {
+      name: flow.name,
+      startUs: flow.startUs,
+      durationUs: flow.durationUs,
+      ...(flow.pid !== undefined ? {pid: flow.pid} : {}),
+    };
+    const anchor: AnnotationAnchor =
+      direction === 'incoming'
+        ? {kind: 'flow', direction, fromEvent: peer, toEvent: current}
+        : {kind: 'flow', direction, fromEvent: current, toEvent: peer};
+    this.openAnnotationsWithAnchor(anchor);
+  }
+
+  /**
+   * Opens the Annotations panel anchored to a property row in the details view.
+   */
+  annotateDetailField(
+    field: string | undefined,
+    value: unknown,
+    event?: Event,
+  ): void {
+    event?.preventDefault();
+    event?.stopPropagation();
+    const current = toCommentAnchor(this.selectedEvent)?.event;
+    if (!current || !field) return;
+    const rawSnippet =
+      typeof value === 'string' || typeof value === 'number'
+        ? String(value).trim()
+        : '';
+    const singleLine =
+      field === 'Stack Trace'
+        ? rawSnippet.split('\n', 1)[0].trim()
+        : rawSnippet.replace(/\s+/g, ' ').trim();
+    const snippet = truncateAnnotationSnippet(singleLine);
+    this.openAnnotationsWithAnchor({
+      kind: 'detail_field',
+      event: current,
+      field,
+      ...(snippet ? {snippet} : {}),
+    });
+  }
+
+  /** Tracks highlighted text inside the JSON details tree for annotation. */
+  private updateJsonSelectionSnippet(): void {
+    const container = this.jsonViewerContent?.nativeElement;
+    if (
+      !container ||
+      !this.rightSidePanelEnabled ||
+      !this.commentsSessionId ||
+      !toCommentAnchor(this.selectedEvent)?.event
+    ) {
+      this.setSelectedJsonSnippet('');
+      return;
+    }
+    const selection = window.getSelection();
+    let nextSnippet = '';
+    if (
+      selection &&
+      !selection.isCollapsed &&
+      selection.anchorNode &&
+      selection.focusNode &&
+      container.contains(selection.anchorNode) &&
+      container.contains(selection.focusNode)
+    ) {
+      nextSnippet = truncateAnnotationSnippet(
+        selection.toString().replace(/\s+/g, ' '),
+      );
+    }
+    this.setSelectedJsonSnippet(nextSnippet);
+  }
+
+  private setSelectedJsonSnippet(nextSnippet: string): void {
+    const visibilityChanged =
+      Boolean(nextSnippet) !== Boolean(this.selectedJsonSnippet);
+    this.selectedJsonSnippet = nextSnippet;
+    if (visibilityChanged) {
+      this.ngZone.run(() => {
+        this.cdRef.markForCheck();
+      });
+    }
+  }
+
+  /** Opens the Annotations panel anchored to the selected JSON snippet. */
+  annotateJsonSelection(event?: Event): void {
+    event?.preventDefault();
+    event?.stopPropagation();
+    const snippet = this.selectedJsonSnippet.trim();
+    const current = toCommentAnchor(this.selectedEvent)?.event;
+    if (!current || !snippet) return;
+    this.selectedJsonSnippet = '';
+    window.getSelection()?.removeAllRanges();
+    this.openAnnotationsWithAnchor({
+      kind: 'detail_field',
+      event: current,
+      field: 'JSON',
+      snippet,
+    });
+  }
+
   /**
    * Selects the timeline event with the given name and time and brings it into
    * view. The event is identified by name and time, not by index, because its
@@ -1025,6 +1509,476 @@ export class TraceViewerContainer
       ?.revealEvent?.(-1, event.name, event.startUs, event.durationUs);
   }
 
+  /** Navigates the timeline to the target described by `anchor`. */
+  locateAnnotation(anchor: AnnotationAnchor): void {
+    switch (anchor.kind) {
+      case 'event':
+        this.revealEvent(anchor.event);
+        return;
+      case 'flow':
+        this.revealEvent(
+          anchor.direction === 'incoming' ? anchor.fromEvent : anchor.toEvent,
+        );
+        return;
+      case 'detail_field':
+        this.revealEvent(anchor.event);
+        return;
+      case 'view': {
+        const start = Math.min(anchor.startUs, anchor.endUs);
+        const end = Math.max(anchor.startUs, anchor.endUs);
+        const app = this.traceViewerModule?.application?.instance?.();
+        if (app?.showTimeRange) {
+          app.showTimeRange(start, end);
+        } else {
+          app?.setVisibleRange?.(start, end);
+        }
+        return;
+      }
+      case 'time_range':
+      case 'region': {
+        this.traceViewerModule?.application
+          ?.instance()
+          ?.focusTimeRange?.(anchor.startUs, anchor.endUs);
+        return;
+      }
+      case 'bookmark': {
+        this.traceViewerModule?.application
+          ?.instance()
+          ?.focusTimeRange?.(anchor.timeUs, anchor.timeUs);
+        return;
+      }
+      case 'counter': {
+        const app = this.traceViewerModule?.application?.instance();
+        const revealed =
+          app?.revealCounterSample !== undefined
+            ? app.revealCounterSample(
+                anchor.name,
+                anchor.timeUs,
+                anchor.pid ?? -1,
+              )
+            : false;
+        if (!revealed) {
+          if (app?.focusTimeRange !== undefined) {
+            app.focusTimeRange(anchor.timeUs, anchor.timeUs);
+          } else {
+            const halfWindow = 500;
+            app?.setVisibleRange?.(
+              anchor.timeUs - halfWindow,
+              anchor.timeUs + halfWindow,
+            );
+          }
+        }
+        return;
+      }
+      default: {
+        const exhaustive: never = anchor;
+        return exhaustive;
+      }
+    }
+  }
+
+  private readonly traceUndoStack = new TraceUndoStack();
+  private currentCanvasRanges: readonly UndoTimeRange[] = [];
+  private currentCanvasBookmarks: readonly number[] = [];
+  private suppressCanvasSyncEvent = false;
+  protected canvasLabelEditor: CanvasLabelEditorState | null = null;
+  private canvasLabelEditorFocusTimer: ReturnType<typeof setTimeout> | null =
+    null;
+  private canvasContainerResizeObserver?: ResizeObserver;
+
+  private clearCanvasLabelEditorFocusTimer(): void {
+    if (this.canvasLabelEditorFocusTimer !== null) {
+      clearTimeout(this.canvasLabelEditorFocusTimer);
+      this.canvasLabelEditorFocusTimer = null;
+    }
+  }
+
+  private syncCanvasAnnotationLabels(threads?: readonly CommentThread[]): void {
+    const app = this.traceViewerModule?.application?.instance();
+    if (!app) return;
+    const list =
+      threads ??
+      (this.rightSidePanelEnabled && this.commentsSessionId
+        ? loadStoredComments(this.commentsSessionId)
+        : []);
+    const {rangeBounds, rangeLabels, bookmarkTimes, bookmarkLabels} =
+      extractCanvasAnnotationLabels(list);
+    app.setSelectedTimeRangeLabels?.(rangeBounds, rangeLabels);
+    app.setBookmarkLabels?.(bookmarkTimes, bookmarkLabels);
+  }
+
+  protected commitCanvasLabelEdit(): void {
+    this.clearCanvasLabelEditorFocusTimer();
+    const editor = this.canvasLabelEditor;
+    if (!editor) return;
+    this.canvasLabelEditor = null;
+    if (this.rightSidePanelEnabled && this.commentsSessionId) {
+      const result = updateCanvasAnnotationNoteWithResult(
+        this.commentsSessionId,
+        editor.anchor,
+        editor.text,
+        {beforeThreads: this.commentsPanel?.currentThreads()},
+      );
+      if (!result.changed) {
+        this.cdRef.markForCheck();
+        return;
+      }
+      if (!result.saved) {
+        if (this.commentsPanel) {
+          this.commentsPanel.applyExternalThreads(
+            this.commentsPanel.currentThreads(),
+            /* saveFailed= */ true,
+          );
+        }
+        this.canvasLabelEditor = {...editor, saveFailed: true};
+        this.cdRef.markForCheck();
+        return;
+      }
+      this.traceUndoStack.record(
+        {
+          ranges: this.currentCanvasRanges,
+          bookmarks: this.currentCanvasBookmarks,
+          threads: result.previous,
+        },
+        {
+          ranges: this.currentCanvasRanges,
+          bookmarks: this.currentCanvasBookmarks,
+          threads: result.threads,
+        },
+      );
+      this.applySavedAnnotationThreads(result.threads);
+      return;
+    }
+    this.cdRef.markForCheck();
+  }
+
+  protected cancelCanvasLabelEdit(): void {
+    this.clearCanvasLabelEditorFocusTimer();
+    if (!this.canvasLabelEditor) return;
+    this.canvasLabelEditor = null;
+    this.cdRef.markForCheck();
+  }
+
+  protected onCanvasLabelEditorKeydown(event: KeyboardEvent): void {
+    if (event.isComposing) return;
+    if (event.key === 'Enter' && !event.shiftKey) {
+      event.preventDefault();
+      event.stopPropagation();
+      this.commitCanvasLabelEdit();
+    } else if (event.key === 'Escape') {
+      event.preventDefault();
+      event.stopPropagation();
+      this.cancelCanvasLabelEdit();
+    }
+  }
+
+  private get isAnnotationsStorageActive(): boolean {
+    return this.rightSidePanelEnabled && Boolean(this.commentsSessionId);
+  }
+
+  private resetTraceUndoState(): void {
+    this.traceUndoStack.clear();
+    this.currentCanvasRanges = [];
+    this.currentCanvasBookmarks = [];
+  }
+
+  private applySavedAnnotationThreads(threads: readonly CommentThread[]): void {
+    if (this.commentsPanel) {
+      this.commentsPanel.applyExternalThreads(threads, /* saveFailed= */ false);
+    } else {
+      this.annotationsRevision += 1;
+    }
+    this.setOpenCommentCount(threads.filter((c) => !c.resolved).length);
+    this.syncCanvasAnnotationLabels(threads);
+    this.cdRef.markForCheck();
+  }
+
+  private syncCanvasUndoRedoMode(): void {
+    // TraceViewerContainer owns v2 undo/redo and keeps native canvas undo off.
+    this.traceViewerModule?.application
+      ?.instance()
+      ?.setCanvasUndoRedoEnabled?.(false);
+    this.traceViewerModule?.SetAnnotationLabelEditingEnabled?.(
+      this.useTraceViewerV2 && this.isAnnotationsStorageActive,
+    );
+  }
+
+  /** Removes the matching canvas primitive when deleted from the Annotations panel. */
+  onDeleteAnnotation(anchor: AnnotationAnchor): void {
+    const app = this.traceViewerModule?.application?.instance();
+    if (!app) return;
+    this.suppressCanvasSyncEvent = true;
+    try {
+      if (anchor.kind === 'time_range') {
+        app.removeSelectedTimeRange?.(anchor.startUs, anchor.endUs);
+      } else if (anchor.kind === 'bookmark') {
+        app.removeBookmark?.(anchor.timeUs);
+      }
+    } finally {
+      this.suppressCanvasSyncEvent = false;
+    }
+  }
+
+  private removeCanvasRangeFromMirror(
+    ranges: readonly UndoTimeRange[],
+    startUs: number,
+    endUs: number,
+  ): readonly UndoTimeRange[] {
+    const target = {startUs, endUs};
+    return ranges.filter((r) => !rangesMatch(r, target));
+  }
+
+  private addCanvasRangeToMirror(
+    ranges: readonly UndoTimeRange[],
+    startUs: number,
+    endUs: number,
+  ): readonly UndoTimeRange[] {
+    const targetStart = Math.min(startUs, endUs);
+    const targetEnd = Math.max(startUs, endUs);
+    if (targetEnd <= targetStart) return ranges;
+    const target = {startUs: targetStart, endUs: targetEnd};
+    return ranges.some((r) => rangesMatch(r, target))
+      ? ranges
+      : [...ranges, target];
+  }
+
+  private removeCanvasBookmarkFromMirror(
+    bookmarks: readonly number[],
+    timeUs: number,
+  ): readonly number[] {
+    const target = {timeUs};
+    return bookmarks.filter((b) => !bookmarksMatch({timeUs: b}, target));
+  }
+
+  private addCanvasBookmarkToMirror(
+    bookmarks: readonly number[],
+    timeUs: number,
+  ): readonly number[] {
+    if (!Number.isFinite(timeUs)) return bookmarks;
+    const target = {timeUs};
+    if (bookmarks.some((b) => bookmarksMatch({timeUs: b}, target))) {
+      return bookmarks;
+    }
+    return [...bookmarks, timeUs].sort((a, b) => a - b);
+  }
+
+  /** Records user-initiated Annotations panel edits in the unified undo stack. */
+  onCommentsChanged(event: CommentsChangeEvent): void {
+    if (!this.useTraceViewerV2 || !this.isAnnotationsStorageActive) {
+      return;
+    }
+    const beforeRanges = this.currentCanvasRanges;
+    const beforeBookmarks = this.currentCanvasBookmarks;
+    let nextRanges = beforeRanges;
+    let nextBookmarks = beforeBookmarks;
+    if (event.deletedAnchor?.kind === 'time_range') {
+      nextRanges = this.removeCanvasRangeFromMirror(
+        beforeRanges,
+        event.deletedAnchor.startUs,
+        event.deletedAnchor.endUs,
+      );
+    } else if (event.deletedAnchor?.kind === 'bookmark') {
+      nextBookmarks = this.removeCanvasBookmarkFromMirror(
+        beforeBookmarks,
+        event.deletedAnchor.timeUs,
+      );
+    } else if (event.resolvedAnchor) {
+      const {anchor, resolved} = event.resolvedAnchor;
+      if (anchor.kind === 'time_range') {
+        nextRanges = resolved
+          ? this.removeCanvasRangeFromMirror(
+              beforeRanges,
+              anchor.startUs,
+              anchor.endUs,
+            )
+          : this.addCanvasRangeToMirror(
+              beforeRanges,
+              anchor.startUs,
+              anchor.endUs,
+            );
+      } else if (anchor.kind === 'bookmark') {
+        nextBookmarks = resolved
+          ? this.removeCanvasBookmarkFromMirror(beforeBookmarks, anchor.timeUs)
+          : this.addCanvasBookmarkToMirror(beforeBookmarks, anchor.timeUs);
+      }
+    }
+    this.currentCanvasRanges = nextRanges;
+    this.currentCanvasBookmarks = nextBookmarks;
+    this.traceUndoStack.record(
+      {
+        ranges: beforeRanges,
+        bookmarks: beforeBookmarks,
+        threads: event.previous,
+      },
+      {
+        ranges: nextRanges,
+        bookmarks: nextBookmarks,
+        threads: event.current,
+      },
+    );
+    this.cancelCanvasLabelEdit();
+    this.syncCanvasAnnotationLabels(event.current);
+  }
+
+  private applyTraceUndoRedo(isRedo: boolean): void {
+    if (
+      !isRedo &&
+      this.traceViewerModule?.application
+        ?.instance()
+        ?.cancelActiveTimeRangeResize?.()
+    ) {
+      return;
+    }
+    if (isRedo ? !this.traceUndoStack.canRedo : !this.traceUndoStack.canUndo) {
+      return;
+    }
+    const currentThreads = this.isAnnotationsStorageActive
+      ? (this.commentsPanel?.currentThreads() ??
+        loadStoredComments(this.commentsSessionId))
+      : [];
+    const currentSnapshot: TraceUndoSnapshot = {
+      ranges: this.currentCanvasRanges,
+      bookmarks: this.currentCanvasBookmarks,
+      threads: currentThreads,
+    };
+    const snapshot = isRedo
+      ? this.traceUndoStack.redo(currentSnapshot)
+      : this.traceUndoStack.undo(currentSnapshot);
+    if (!snapshot) return;
+    let saved = true;
+    const threadsChanged =
+      this.isAnnotationsStorageActive &&
+      !threadsEqual(currentThreads, snapshot.threads);
+    if (threadsChanged) {
+      saved = saveStoredComments(this.commentsSessionId, snapshot.threads);
+      if (!saved && !this.commentsPanel) {
+        if (isRedo) {
+          this.traceUndoStack.undo(snapshot);
+        } else {
+          this.traceUndoStack.redo(snapshot);
+        }
+        return;
+      }
+    }
+    this.cancelCanvasLabelEdit();
+    const rangesChanged = !undoTimeRangesEqual(
+      this.currentCanvasRanges,
+      snapshot.ranges,
+    );
+    const bookmarksChanged = !undoBookmarksEqual(
+      this.currentCanvasBookmarks,
+      snapshot.bookmarks,
+    );
+    this.currentCanvasRanges = snapshot.ranges;
+    this.currentCanvasBookmarks = snapshot.bookmarks;
+    if (rangesChanged || bookmarksChanged) {
+      const app = this.traceViewerModule?.application?.instance();
+      this.suppressCanvasSyncEvent = true;
+      try {
+        if (rangesChanged) {
+          app?.setSelectedTimeRanges?.(flattenUndoTimeRanges(snapshot.ranges));
+        }
+        if (bookmarksChanged) {
+          app?.setBookmarks?.(snapshot.bookmarks);
+        }
+      } finally {
+        this.suppressCanvasSyncEvent = false;
+      }
+    }
+    if (this.isAnnotationsStorageActive) {
+      if (this.commentsPanel) {
+        this.commentsPanel.applyExternalThreads(snapshot.threads, !saved);
+      } else if (threadsChanged && saved) {
+        this.annotationsRevision += 1;
+      }
+      if (this.commentsPanel || saved) {
+        this.setOpenCommentCount(
+          snapshot.threads.filter((c) => !c.resolved).length,
+        );
+        this.syncCanvasAnnotationLabels(snapshot.threads);
+      }
+    } else {
+      this.syncCanvasAnnotationLabels([]);
+    }
+    this.cdRef.markForCheck();
+  }
+
+  /**
+   * Syncs canvas overlay visibility when a time-range or bookmark annotation
+   * is resolved or reopened in the Annotations panel.
+   */
+  onResolveAnnotation(event: {
+    readonly anchor: AnnotationAnchor;
+    readonly resolved: boolean;
+  }): void {
+    const app = this.traceViewerModule?.application?.instance();
+    if (!app) return;
+    const {anchor, resolved} = event;
+    this.suppressCanvasSyncEvent = true;
+    try {
+      if (anchor.kind === 'time_range') {
+        if (resolved) {
+          app.removeSelectedTimeRange?.(anchor.startUs, anchor.endUs);
+        } else {
+          app.restoreSelectedTimeRange?.(anchor.startUs, anchor.endUs);
+        }
+      } else if (anchor.kind === 'bookmark') {
+        if (resolved) {
+          app.removeBookmark?.(anchor.timeUs);
+        } else {
+          app.restoreBookmark?.(anchor.timeUs);
+        }
+      }
+    } finally {
+      this.suppressCanvasSyncEvent = false;
+    }
+  }
+
+  /**
+   * Restores open time-range and bookmark annotations for the active session
+   * onto the WASM canvas once per dataset load (on first `STREAMING_DATA` or
+   * `IDLE`).
+   */
+  private restoreCanvasAnnotations(): boolean {
+    if (
+      !this.rightSidePanelEnabled ||
+      !this.commentsSessionId ||
+      !this.datasetReadyForAnnotationRestore
+    ) {
+      return false;
+    }
+    const app = this.traceViewerModule?.application?.instance();
+    if (!app) return false;
+    if (this.restoredAnnotationsSessionId === this.commentsSessionId) {
+      return false;
+    }
+    this.restoredAnnotationsSessionId = this.commentsSessionId;
+    const restoredRanges: UndoTimeRange[] = [...this.currentCanvasRanges];
+    const restoredBookmarks: number[] = [...this.currentCanvasBookmarks];
+    const stored = loadStoredComments(this.commentsSessionId);
+    for (const thread of stored) {
+      if (thread.resolved) continue;
+      const anchor = getThreadAnchor(thread);
+      if (anchor?.kind === 'time_range') {
+        if (app.restoreSelectedTimeRange?.(anchor.startUs, anchor.endUs)) {
+          restoredRanges.push({
+            startUs: Math.min(anchor.startUs, anchor.endUs),
+            endUs: Math.max(anchor.startUs, anchor.endUs),
+          });
+        }
+      } else if (anchor?.kind === 'bookmark') {
+        if (app.restoreBookmark?.(anchor.timeUs)) {
+          restoredBookmarks.push(anchor.timeUs);
+        }
+      }
+    }
+    restoredBookmarks.sort((a, b) => a - b);
+    this.currentCanvasRanges = restoredRanges;
+    this.currentCanvasBookmarks = restoredBookmarks;
+    this.traceUndoStack.clear();
+    this.syncCanvasAnnotationLabels(stored);
+    return true;
+  }
   @Input() set rawEvents(data: RawEventItem[] | null | undefined) {
     this.rawEventsDataSource.data = data ?? [];
   }
@@ -1035,6 +1989,8 @@ export class TraceViewerContainer
   @Input() enableFeatureOnboarding = false;
   /** Whether the host can resolve HLO operands and consumers via Graph Viewer. */
   @Input() hloDependencyArrowsAvailable = true;
+  /** Whether the host provides a settings dialog step in the tour. */
+  @Input() includeColorPaletteOnboarding = false;
   /** Emits the step id when the user clicks an onboarding step's action button. */
   @Output() readonly onboardingAction = new EventEmitter<string>();
   /** Tabs of the host. They are shown after the built-in Comments tab. */
@@ -1053,6 +2009,36 @@ export class TraceViewerContainer
   protected railTabs: readonly RightSidePanelTab[] = [COMMENTS_TAB];
   /** What a new comment is anchored to: the selected event, if there is one. */
   protected commentAnchor: CommentAnchor | null = null;
+  /** Supplies the visible viewport range when annotating the current view. */
+  protected readonly getCurrentViewRangeFn = ():
+    | {readonly startUs: number; readonly endUs: number}
+    | undefined => {
+    if (!this.datasetReadyForAnnotationRestore) return undefined;
+    const range = this.traceViewerModule?.application
+      ?.instance()
+      ?.getVisibleRange?.();
+    return range && range.endUs > range.startUs ? range : undefined;
+  };
+  /** Returns whether a canvas time-range or bookmark anchor is still active on canvas. */
+  protected readonly isCanvasAnchorActiveFn = (
+    anchor: TimeRangeAnnotationAnchor | BookmarkAnnotationAnchor,
+  ): boolean => {
+    if (anchor.kind === 'time_range') {
+      return this.currentCanvasRanges.some((r) => rangesMatch(r, anchor));
+    }
+    return this.currentCanvasBookmarks.some((b) =>
+      bookmarksMatch({timeUs: b}, anchor),
+    );
+  };
+  /** Bumped when canvas edits update stored annotations outside the panel. */
+  protected annotationsRevision = 0;
+  @ViewChild('jsonViewerContent')
+  jsonViewerContent?: ElementRef<HTMLElement>;
+  /** Currently highlighted text snippet inside the JSON details tree. */
+  protected selectedJsonSnippet = '';
+  private selectedRegionAnchor: RegionAnnotationAnchor | null = null;
+  private restoredAnnotationsSessionId = '';
+  private datasetReadyForAnnotationRestore = false;
   private openCommentCount = 0;
 
   get isRightSidePanelOpen(): boolean {
@@ -1216,18 +2202,32 @@ export class TraceViewerContainer
 
   readonly MouseMode = MouseMode;
   currentMouseMode: MouseMode = loadSavedMouseMode();
+  canGoToPreviousView = false;
+  canGoToNextView = false;
 
   get currentMouseModeConfig(): MouseModeStatusConfig | undefined {
     return getMouseModeStatusConfig(this.currentMouseMode);
   }
 
-  showTimingOnboarding = false;
   showFeatureOnboarding = false;
+  isReplayOnboarding = false;
+  isTourButtonPulsing = false;
   onboardingSteps: readonly FeatureOnboardingStep[] = [];
   private hasTriggeredFeatureOnboarding = false;
   private hasReachedIdle = false;
+  private canvasShowsPreviousSession = false;
+  /**
+   * Set when Settings opens mid-tour with remaining steps so the host's
+   * `onSettingsDialogClosed()` callback can resume the remaining steps.
+   */
+  private resumeTourAfterSettings = false;
+  private pendingReplayResumeSteps: readonly FeatureOnboardingStep[] | null =
+    null;
+  private tourButtonPulseTimer?: ReturnType<typeof setTimeout>;
   private readonly TIMING_PROMPTED_STORAGE_KEY =
     'trace_viewer_timing_prompted_v2';
+  private readonly COLOR_PALETTE_PROMPTED_STORAGE_KEY =
+    'trace_viewer_palette_prompted';
   searchQuery = '';
   hoveredEventRequest$ = new Subject<SelectedEvent>();
   search$ = new Subject<string>();
@@ -1291,6 +2291,7 @@ export class TraceViewerContainer
 
     this.enableTimelinePlayer = this.readFeatureFlag('enable_timeline_player');
     this.enableMinimap = this.readFeatureFlag('enable_minimap');
+    this.bookmarksEnabled = this.readFeatureFlag('bookmarks');
 
     this.handleTimelineRedrawRequest =
       this.handleTimelineRedrawRequest.bind(this);
@@ -1318,10 +2319,50 @@ export class TraceViewerContainer
       MOUSE_MODE_CHANGED_EVENT_NAME,
       this.mouseModeChangedEventListener,
     );
+    window.addEventListener(
+      VIEW_HISTORY_CHANGED_EVENT_NAME,
+      this.viewHistoryChangedEventListener,
+    );
+    window.addEventListener(
+      SELECTED_TIME_RANGES_CHANGED_EVENT_NAME,
+      this.selectedTimeRangesChangedEventListener,
+    );
+    window.addEventListener(
+      BOOKMARKS_CHANGED_EVENT_NAME,
+      this.bookmarksChangedEventListener,
+    );
+    window.addEventListener(
+      DATASET_RESET_EVENT_NAME,
+      this.datasetResetEventListener,
+    );
+    window.addEventListener(
+      EDIT_ANNOTATION_LABEL_EVENT_NAME,
+      this.editAnnotationLabelEventListener,
+    );
     document.addEventListener(
       'fullscreenchange',
       this.fullscreenChangeEventListener,
     );
+    this.ngZone.runOutsideAngular(() => {
+      fromEvent(document, 'selectionchange')
+        .pipe(takeUntil(this.destroyed))
+        .subscribe(() => {
+          this.updateJsonSelectionSnippet();
+        });
+      const commitOnViewportEvent = () => {
+        if (this.canvasLabelEditor !== null) {
+          this.ngZone.run(() => {
+            this.commitCanvasLabelEdit();
+          });
+        }
+      };
+      fromEvent(window, 'viewport-changed')
+        .pipe(takeUntil(this.destroyed))
+        .subscribe(commitOnViewportEvent);
+      fromEvent(window, 'resize')
+        .pipe(takeUntil(this.destroyed))
+        .subscribe(commitOnViewportEvent);
+    });
     window.addEventListener(
       EVENT_HOVERED_EVENT_NAME,
       this.eventHoveredEventListener,
@@ -1333,6 +2374,31 @@ export class TraceViewerContainer
   }
 
   ngAfterViewInit() {
+    const canvasContainer =
+      this.el.nativeElement.querySelector('.canvas-container');
+    if (canvasContainer && typeof ResizeObserver !== 'undefined') {
+      let lastWidth: number | null = null;
+      let lastHeight: number | null = null;
+      this.ngZone.runOutsideAngular(() => {
+        this.canvasContainerResizeObserver = new ResizeObserver((entries) => {
+          const rect = entries[0]?.contentRect;
+          if (!rect) return;
+          const width = Math.round(rect.width);
+          const height = Math.round(rect.height);
+          const resized =
+            lastWidth !== null &&
+            (width !== lastWidth || height !== lastHeight);
+          lastWidth = width;
+          lastHeight = height;
+          if (resized && this.canvasLabelEditor !== null) {
+            this.ngZone.run(() => {
+              this.commitCanvasLabelEdit();
+            });
+          }
+        });
+        this.canvasContainerResizeObserver.observe(canvasContainer);
+      });
+    }
 
     window.addEventListener('keydown', this.keyDownEventListener);
     if (this.useTraceViewerV2) {
@@ -1343,6 +2409,10 @@ export class TraceViewerContainer
   }
 
   ngOnDestroy() {
+    clearTimeout(this.tourButtonPulseTimer);
+    this.clearCanvasLabelEditorFocusTimer();
+    this.canvasLabelEditor = null;
+    this.canvasContainerResizeObserver?.disconnect();
     this.stickyTitleObserver?.disconnect();
     window.removeEventListener(
       'timeline-player-redraw-request',
@@ -1367,6 +2437,26 @@ export class TraceViewerContainer
     window.removeEventListener(
       MOUSE_MODE_CHANGED_EVENT_NAME,
       this.mouseModeChangedEventListener,
+    );
+    window.removeEventListener(
+      VIEW_HISTORY_CHANGED_EVENT_NAME,
+      this.viewHistoryChangedEventListener,
+    );
+    window.removeEventListener(
+      SELECTED_TIME_RANGES_CHANGED_EVENT_NAME,
+      this.selectedTimeRangesChangedEventListener,
+    );
+    window.removeEventListener(
+      BOOKMARKS_CHANGED_EVENT_NAME,
+      this.bookmarksChangedEventListener,
+    );
+    window.removeEventListener(
+      DATASET_RESET_EVENT_NAME,
+      this.datasetResetEventListener,
+    );
+    window.removeEventListener(
+      EDIT_ANNOTATION_LABEL_EVENT_NAME,
+      this.editAnnotationLabelEventListener,
     );
     document.removeEventListener(
       'fullscreenchange',
@@ -1398,6 +2488,27 @@ export class TraceViewerContainer
       // `currentMouseMode`.
       this.currentMouseMode = loadSavedMouseMode();
     }
+    if (changes['traceViewerModule']) {
+      this.awaitingLoadAfterDatasetReset = false;
+      // A new WASM module starts with an empty view history.
+      this.canGoToPreviousView = false;
+      this.canGoToNextView = false;
+      this.restoredAnnotationsSessionId = '';
+      this.datasetReadyForAnnotationRestore = false;
+      this.resetTraceUndoState();
+    }
+    if (changes['rightSidePanelEnabled']) {
+      this.traceUndoStack.clear();
+    }
+    if (
+      changes['useTraceViewerV2'] ||
+      changes['traceViewerModule'] ||
+      changes['rightSidePanelEnabled'] ||
+      changes['commentsSessionId']
+    ) {
+      this.cancelCanvasLabelEdit();
+      this.syncCanvasUndoRedoMode();
+    }
     if (
       this.useTraceViewerV2 &&
       (isEnteringV2 || changes['traceViewerModule'])
@@ -1408,17 +2519,27 @@ export class TraceViewerContainer
         ?.instance()
         ?.setMouseMode?.(this.currentMouseMode);
     }
-    if (
-      (changes['enableFeatureOnboarding'] && !this.enableFeatureOnboarding) ||
-      (changes['useTraceViewerV2'] && !this.useTraceViewerV2)
-    ) {
+    if (changes['useTraceViewerV2'] && !this.useTraceViewerV2) {
       if (this.showFeatureOnboarding) {
         this.hasTriggeredFeatureOnboarding = false;
       }
       this.showFeatureOnboarding = false;
-      if (changes['useTraceViewerV2'] && !this.useTraceViewerV2) {
-        this.hasReachedIdle = false;
+      this.isReplayOnboarding = false;
+      this.hasReachedIdle = false;
+      this.cancelCanvasLabelEdit();
+      this.resumeTourAfterSettings = false;
+      this.pendingReplayResumeSteps = null;
+    } else if (
+      changes['enableFeatureOnboarding'] &&
+      !this.enableFeatureOnboarding
+    ) {
+      // Hosts bind `[enableFeatureOnboarding]="!settingsDialogRef"` while
+      // Settings is open, so keep `resumeTourAfterSettings` intact.
+      if (this.showFeatureOnboarding) {
+        this.hasTriggeredFeatureOnboarding = false;
       }
+      this.showFeatureOnboarding = false;
+      this.isReplayOnboarding = false;
     } else if (
       (changes['enableFeatureOnboarding'] && this.enableFeatureOnboarding) ||
       isEnteringV2
@@ -1466,6 +2587,9 @@ export class TraceViewerContainer
     if (changes['rightSidePanelTabs']) {
       this.updateRailTabs();
     }
+    if (changes['commentsSessionId']?.previousValue) {
+      this.canvasShowsPreviousSession = true;
+    }
     if (
       changes['commentsSessionId'] ||
       changes['rightSidePanelEnabled'] ||
@@ -1473,17 +2597,71 @@ export class TraceViewerContainer
       // which includes comments that it could not store.
       changes['activeRightSidePanelTab']?.previousValue === COMMENTS_TAB_ID
     ) {
+      if (changes['commentsSessionId']) {
+        this.restoredAnnotationsSessionId = '';
+        // Wait for the new session's dataset load to reach STREAMING_DATA or
+        // IDLE before painting its annotations onto the canvas.
+        this.datasetReadyForAnnotationRestore = false;
+        this.awaitingLoadAfterDatasetReset = false;
+        this.selectedRegionAnchor = null;
+        this.resetTraceUndoState();
+      }
+      if (
+        changes['commentsSessionId'] ||
+        !this.rightSidePanelEnabled ||
+        (changes['activeRightSidePanelTab']?.previousValue ===
+          COMMENTS_TAB_ID &&
+          this.activeRightSidePanelTab !== COMMENTS_TAB_ID)
+      ) {
+        this.composerFocusRequest = 0;
+        if (!this.rightSidePanelEnabled) {
+          this.selectedRegionAnchor = null;
+        }
+        this.clearCommentAnchorOverride();
+        this.commentAnchor = this.resolveSelectionCommentAnchor();
+      }
       // Comments are only read from storage while the panel is enabled.
       this.setOpenCommentCount(
         this.rightSidePanelEnabled
           ? loadOpenCommentCount(this.commentsSessionId)
           : 0,
       );
+      if (
+        (changes['rightSidePanelEnabled'] && !this.rightSidePanelEnabled) ||
+        changes['commentsSessionId']
+      ) {
+        this.syncCanvasAnnotationLabels([]);
+      } else if (
+        changes['rightSidePanelEnabled'] &&
+        this.rightSidePanelEnabled
+      ) {
+        const restored = this.restoreCanvasAnnotations();
+        if (!restored && this.datasetReadyForAnnotationRestore) {
+          this.syncCanvasAnnotationLabels();
+        }
+      } else if (
+        changes['activeRightSidePanelTab']?.previousValue === COMMENTS_TAB_ID &&
+        this.activeRightSidePanelTab !== COMMENTS_TAB_ID &&
+        this.rightSidePanelEnabled &&
+        this.datasetReadyForAnnotationRestore
+      ) {
+        this.syncCanvasAnnotationLabels();
+      }
     }
     if (changes['selectedEvent']) {
-      this.commentAnchor = toCommentAnchor(this.selectedEvent);
+      this.selectedJsonSnippet = '';
+      const eventAnchor = toCommentAnchor(this.selectedEvent);
+      if (!this.selectedEvent || eventAnchor) {
+        this.selectedRegionAnchor = null;
+      }
       const prevId = getSelectedEventId(changes['selectedEvent'].previousValue);
       const currId = getSelectedEventId(changes['selectedEvent'].currentValue);
+      if (currId === undefined || currId !== prevId) {
+        this.commentAnchorOverride = null;
+      }
+      this.commentAnchor =
+        this.commentAnchorOverride ??
+        this.resolveSelectionCommentAnchor(eventAnchor);
       if (currId !== undefined && currId !== prevId) {
         this.isHloTextCollapsed = true;
         this.isStackTraceCollapsed = true;
@@ -1543,11 +2721,37 @@ export class TraceViewerContainer
     } else if (event.ts !== undefined) {
       fields.push(['ts', event.ts]);
     }
-    if (typeof event.dur === 'number') {
+    if (typeof event.dur === 'number' && !event.isCounter) {
       const {value, unit} = splitTimeUs(event.dur);
       fields.push([`dur (${unit})`, value]);
-    } else if (event.dur !== undefined) {
+    } else if (event.dur !== undefined && !event.isCounter) {
       fields.push(['dur', event.dur]);
+    }
+    if (event.counterValueFormatted !== undefined) {
+      const match = event.counterValueFormatted.match(
+        /^\s*([+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?)\s*(.*?)\s*$/,
+      );
+      const parsedNum = match ? Number(match[1]) : Number.NaN;
+      if (match && Number.isFinite(parsedNum)) {
+        const unit = match[2];
+        if (unit) {
+          fields.push([`value (${unit})`, parsedNum]);
+        } else {
+          const numericValue =
+            typeof event.counterValue === 'number' &&
+            Number.isFinite(event.counterValue)
+              ? event.counterValue
+              : parsedNum;
+          fields.push(['value', numericValue]);
+        }
+      } else {
+        fields.push(['value', event.counterValueFormatted]);
+      }
+    } else if (
+      typeof event.counterValue === 'number' &&
+      Number.isFinite(event.counterValue)
+    ) {
+      fields.push(['value', event.counterValue]);
     }
     fields.push(['ph', event.ph]);
 
@@ -1572,8 +2776,38 @@ export class TraceViewerContainer
   };
 
   private handleV2KeyDown(event: KeyboardEvent): void {
-    if (this.showFeatureOnboarding) return;
     if (isEditableKeyboardEventTarget(event)) return;
+    if (this.showFeatureOnboarding) {
+      if (
+        event.key === ';' &&
+        !event.ctrlKey &&
+        !event.metaKey &&
+        !event.altKey &&
+        !this.hasOpenModalDialog()
+      ) {
+        this.toggleSettings.emit();
+        event.preventDefault();
+      }
+      return;
+    }
+
+    if (
+      !event.defaultPrevented &&
+      !event.isComposing &&
+      !this.showLoadingOverlay &&
+      this.traceViewerV2LoadingStatus !== TraceViewerV2LoadingStatus.ERROR &&
+      !this.hasOpenModalDialog() &&
+      !this.isContainerHidden()
+    ) {
+      const undoRedoAction = getUndoRedoShortcut(event, this.isMacPlatform);
+      if (undoRedoAction) {
+        if (!event.repeat) {
+          this.applyTraceUndoRedo(undoRedoAction === 'redo');
+        }
+        event.preventDefault();
+        return;
+      }
+    }
 
     // The browser's own find cannot see what is drawn on the canvas, so its
     // shortcut goes to the search box when focus is on the timeline. Text
@@ -1637,6 +2871,9 @@ export class TraceViewerContainer
     }
   }
   @ViewChild(TimelinePlayer) timelinePlayer?: TimelinePlayer;
+  @ViewChild(CommentsPanel) commentsPanel?: CommentsPanel;
+  @ViewChild(FeatureOnboardingTour)
+  featureOnboardingTour?: FeatureOnboardingTour;
 
   onPlay() {
     if (!this.traceViewerModule || !this.timelinePlayer) return;
@@ -1695,18 +2932,54 @@ export class TraceViewerContainer
 
     this.updateLoadingStatus(event.detail);
     if (event.detail.status === TraceViewerV2LoadingStatus.IDLE) {
+      this.canvasShowsPreviousSession = false;
       const app = this.traceViewerModule?.application?.instance?.();
-      const hasLoadedDataset =
+      this.hasReachedIdle =
         typeof app?.getDataTimeRange !== 'function' ||
         app.getDataTimeRange() !== undefined;
-      this.hasReachedIdle = hasLoadedDataset;
+      const hasLoadedDataset =
+        app != null &&
+        (typeof app.getDataTimeRange !== 'function' ||
+          app.getDataTimeRange() !== undefined);
+      this.hasReachedIdle =
+        this.hasReachedIdle && !this.awaitingLoadAfterDatasetReset;
+      if (hasLoadedDataset && !this.awaitingLoadAfterDatasetReset) {
+        this.datasetReadyForAnnotationRestore = true;
+        this.syncCanvasUndoRedoMode();
+        this.restoreCanvasAnnotations();
+      } else {
+        this.datasetReadyForAnnotationRestore = false;
+        this.restoredAnnotationsSessionId = '';
+      }
       this.maybeTriggerFeatureOnboarding();
-    } else if (event.detail.status !== TraceViewerV2LoadingStatus.STREAMING_DATA) {
+    } else if (
+      event.detail.status === TraceViewerV2LoadingStatus.STREAMING_DATA
+    ) {
+      // Restore as soon as the first frame becomes interactive so edits made
+      // during progressive streaming cannot wipe saved unnoted annotations.
+      this.canvasShowsPreviousSession = false;
+      this.awaitingLoadAfterDatasetReset = false;
+      this.datasetReadyForAnnotationRestore = true;
+      this.syncCanvasUndoRedoMode();
+      this.restoreCanvasAnnotations();
+    } else {
       if (this.showFeatureOnboarding) {
         this.hasTriggeredFeatureOnboarding = false;
       }
+      if (
+        event.detail.status === TraceViewerV2LoadingStatus.LOADING_DATA ||
+        event.detail.status === TraceViewerV2LoadingStatus.PROCESSING_DATA
+      ) {
+        this.awaitingLoadAfterDatasetReset = false;
+      }
       this.hasReachedIdle = false;
+      this.datasetReadyForAnnotationRestore = false;
+      this.restoredAnnotationsSessionId = '';
       this.showFeatureOnboarding = false;
+      this.isReplayOnboarding = false;
+      this.cancelCanvasLabelEdit();
+      this.resumeTourAfterSettings = false;
+      this.pendingReplayResumeSteps = null;
     }
     this.cdRef.markForCheck();
   };
@@ -1717,8 +2990,163 @@ export class TraceViewerContainer
     }
   };
 
+  private awaitingLoadAfterDatasetReset = false;
+
+  private readonly datasetResetEventListener = () => {
+    this.cancelCanvasLabelEdit();
+    this.resetTraceUndoState();
+    this.restoredAnnotationsSessionId = '';
+    this.datasetReadyForAnnotationRestore = false;
+    this.awaitingLoadAfterDatasetReset = true;
+  };
+
+  private readonly viewHistoryChangedEventListener = (e: Event) => {
+    if (isViewHistoryChangedEvent(e)) {
+      this.canGoToPreviousView = e.detail.canGoBack;
+      this.canGoToNextView = e.detail.canGoForward;
+      this.cdRef.markForCheck();
+    }
+  };
+
+  private recordCanvasOverlaySync(
+    before: {
+      readonly ranges: readonly UndoTimeRange[];
+      readonly bookmarks: readonly number[];
+    },
+    after: {
+      readonly ranges: readonly UndoTimeRange[];
+      readonly bookmarks: readonly number[];
+    },
+    syncAnnotations: (
+      beforeThreads: readonly CommentThread[] | undefined,
+    ) => CanvasSyncResult,
+  ): void {
+    if (!this.isAnnotationsStorageActive) {
+      this.traceUndoStack.record(
+        {...before, threads: []},
+        {...after, threads: []},
+      );
+      return;
+    }
+    if (this.restoredAnnotationsSessionId !== this.commentsSessionId) return;
+    const result = syncAnnotations(this.commentsPanel?.currentThreads());
+    this.traceUndoStack.record(
+      {...before, threads: result.previous},
+      {...after, threads: result.threads},
+    );
+    if (!result.saved) return;
+    this.applySavedAnnotationThreads(result.threads);
+  }
+  private readonly selectedTimeRangesChangedEventListener = (e: Event) => {
+    if (
+      this.suppressCanvasSyncEvent ||
+      !this.useTraceViewerV2 ||
+      this.canvasShowsPreviousSession ||
+      !isSelectedTimeRangesChangedEvent(e)
+    ) {
+      return;
+    }
+    const beforeRanges = this.currentCanvasRanges;
+    const beforeBookmarks = this.currentCanvasBookmarks;
+    const nextRanges: UndoTimeRange[] = e.detail.ranges.map((r) => ({
+      startUs: Math.min(r.startUs, r.endUs),
+      endUs: Math.max(r.startUs, r.endUs),
+    }));
+    this.currentCanvasRanges = nextRanges;
+
+    this.recordCanvasOverlaySync(
+      {ranges: beforeRanges, bookmarks: beforeBookmarks},
+      {ranges: nextRanges, bookmarks: beforeBookmarks},
+      (beforeThreads) =>
+        syncCanvasTimeRangesWithResult(this.commentsSessionId, e.detail.ranges, {
+          resizedRange: e.detail.resizedRange,
+          beforeThreads,
+        }),
+    );
+  };
+
+  private readonly bookmarksChangedEventListener = (e: Event) => {
+    if (
+      this.suppressCanvasSyncEvent ||
+      !this.useTraceViewerV2 ||
+      this.canvasShowsPreviousSession ||
+      !isBookmarksChangedEvent(e)
+    ) {
+      return;
+    }
+    const beforeRanges = this.currentCanvasRanges;
+    const beforeBookmarks = this.currentCanvasBookmarks;
+    const nextBookmarks = e.detail.bookmarks
+      .map((b) => b.timeUs)
+      .filter((t) => Number.isFinite(t))
+      .sort((a, b) => a - b);
+    this.currentCanvasBookmarks = nextBookmarks;
+
+    this.recordCanvasOverlaySync(
+      {ranges: beforeRanges, bookmarks: beforeBookmarks},
+      {ranges: beforeRanges, bookmarks: nextBookmarks},
+      (beforeThreads) =>
+        syncCanvasBookmarksWithResult(
+          this.commentsSessionId,
+          e.detail.bookmarks,
+          {beforeThreads},
+        ),
+    );
+  };
+
+  private readonly editAnnotationLabelEventListener = (e: Event) => {
+    if (
+      !this.useTraceViewerV2 ||
+      !this.rightSidePanelEnabled ||
+      !this.commentsSessionId ||
+      this.canvasShowsPreviousSession ||
+      this.restoredAnnotationsSessionId !== this.commentsSessionId ||
+      !isEditAnnotationLabelEvent(e)
+    ) {
+      return;
+    }
+    const d = e.detail;
+    const anchor: TimeRangeAnnotationAnchor | BookmarkAnnotationAnchor =
+      d.kind === 'time_range'
+        ? {
+            kind: 'time_range',
+            startUs: Math.min(d.startUs, d.endUs),
+            endUs: Math.max(d.startUs, d.endUs),
+          }
+        : {kind: 'bookmark', timeUs: d.timeUs};
+    const containerEl = this.el.nativeElement.querySelector(
+      '.canvas-container',
+    ) as HTMLElement | null;
+    const canvasEl = containerEl?.querySelector('canvas') as HTMLElement | null;
+    const offsetLeft = canvasEl?.offsetLeft ?? 0;
+    const offsetTop = canvasEl?.offsetTop ?? 0;
+    const maxLeft = Math.max(8, (containerEl?.clientWidth ?? 640) - 240);
+    const leftPx = Math.max(
+      8,
+      Math.min(maxLeft, offsetLeft + (d.screenX ?? 24)),
+    );
+    const topPx = Math.max(4, offsetTop + (d.screenY ?? 24) - 4);
+    this.clearCanvasLabelEditorFocusTimer();
+    this.canvasLabelEditor = {
+      anchor,
+      leftPx: Math.round(leftPx),
+      topPx: Math.round(topPx),
+      text: d.label ?? '',
+    };
+    this.cdRef.markForCheck();
+    this.canvasLabelEditorFocusTimer = setTimeout(() => {
+      this.canvasLabelEditorFocusTimer = null;
+      const inputEl = this.el.nativeElement.querySelector(
+        '.canvas-label-editor-input',
+      ) as HTMLTextAreaElement | null;
+      inputEl?.focus();
+      inputEl?.select();
+    });
+  };
+
   private readonly fullscreenChangeEventListener = () => {
     this.isFullscreen = !!document.fullscreenElement;
+    this.commitCanvasLabelEdit();
   };
 
   private readonly eventHoveredEventListener = (e: Event) => {
@@ -1747,13 +3175,20 @@ export class TraceViewerContainer
     if (!isEntrySelectedEvent(e)) {
       return;
     }
+    this.selectedRegionAnchor = null;
+    if (this.commentAnchor?.annotation?.kind === 'region') {
+      this.commentAnchor = null;
+      this.cdRef.markForCheck();
+    }
     this.selectedEventIndex = e.detail.eventIndex;
     this.selectedEventPresentInTimeline = e.detail.eventIndex !== -1;
     this.resolvedOperandNames = undefined;
     this.resolvedConsumerNames = undefined;
     this.updateSearchResultCountText();
+    const isCounterSelection = e.detail.isCounter === true;
+    const isValidSelection = e.detail.eventIndex !== -1 || isCounterSelection;
     this.hasSelectedEvent = e.detail.eventIndex !== -1;
-    if (e.detail.eventIndex === -1) {
+    if (!isValidSelection) {
       this.eventSelected.emit(null);
     } else {
       this.eventSelected.emit(e.detail);
@@ -1781,7 +3216,39 @@ export class TraceViewerContainer
 
   private readonly eventsSelectedEventListener = (e: Event) => {
     if (isEventsSelectedEvent(e)) {
+      const boxSelection = parseSelectModeBoxSelection(
+        e.detail.events_selected_data,
+      );
+      if (boxSelection.isBoxSelection) {
+        this.hasSelectedEvent = false;
+      }
+      if (this.rightSidePanelEnabled && this.commentsSessionId) {
+        this.selectedRegionAnchor = boxSelection.anchor;
+        if (this.selectedRegionAnchor) {
+          this.commentAnchor = {
+            label: formatAnnotationLabel(this.selectedRegionAnchor),
+            annotation: this.selectedRegionAnchor,
+          };
+        } else if (this.commentAnchor?.annotation?.kind === 'region') {
+          this.commentAnchor = toCommentAnchor(this.selectedEvent);
+        }
+      }
       this.eventsSelected.emit(e.detail);
+      this.cdRef.markForCheck();
+    } else if (
+      e instanceof CustomEvent &&
+      e.detail &&
+      typeof e.detail === 'object' &&
+      !Array.isArray(e.detail) &&
+      Object.keys(e.detail as Record<string, unknown>).length === 0
+    ) {
+      // WASM emits an empty `{}` detail when a box selection is cleared (including
+      // dragging an empty selection box while a single event was selected).
+      this.selectedRegionAnchor = null;
+      this.hasSelectedEvent = false;
+      this.commentAnchor = null;
+      this.eventsSelected.emit(null);
+      this.cdRef.markForCheck();
     } else {
       console.warn(
         'TraceViewerContainer: Received event but failed type guard',
@@ -1901,17 +3368,97 @@ export class TraceViewerContainer
     this.onSearchEvent('');
   }
 
-  dismissTimingOnboarding(): void {
-    this.showTimingOnboarding = false;
-    window.localStorage.setItem(this.TIMING_PROMPTED_STORAGE_KEY, 'true');
+  private hasRemainingOnboardingSteps(): boolean {
+    return Boolean(
+      this.featureOnboardingTour && !this.featureOnboardingTour.isLast,
+    );
   }
 
-  onFeatureOnboardingClosed(): void {
+  replayFeatureOnboarding(): void {
+    this.onboardingSteps = this.buildEnabledOnboardingSteps();
+    if (this.onboardingSteps.length === 0) return;
+    // Exit fullscreen first so sibling header targets (e.g. Settings button)
+    // and modal dialogs remain reachable and visible above the tour.
+    if (document.fullscreenElement && typeof document.exitFullscreen === 'function') {
+      void document.exitFullscreen().catch(() => {});
+    }
+    this.hasTriggeredFeatureOnboarding = true;
+    this.resumeTourAfterSettings = false;
+    this.pendingReplayResumeSteps = null;
+    clearTimeout(this.tourButtonPulseTimer);
+    this.isTourButtonPulsing = false;
+    this.isReplayOnboarding = true;
+    this.showFeatureOnboarding = true;
+    this.cdRef.markForCheck();
+  }
+
+  onFeatureOnboardingClosed(shouldPulse = true): void {
+    if (!shouldPulse && this.isReplayOnboarding) {
+      const remaining =
+        this.featureOnboardingTour?.remainingStepsAfterCurrent ?? [];
+      this.pendingReplayResumeSteps = remaining.length > 0 ? remaining : null;
+    } else {
+      this.pendingReplayResumeSteps = null;
+    }
     this.showFeatureOnboarding = false;
+    this.isReplayOnboarding = false;
+    clearTimeout(this.tourButtonPulseTimer);
+    if (shouldPulse) {
+      this.isTourButtonPulsing = true;
+      this.tourButtonPulseTimer = setTimeout(() => {
+        this.isTourButtonPulsing = false;
+        this.cdRef.markForCheck();
+      }, TOUR_BUTTON_PULSE_MS);
+    } else {
+      this.isTourButtonPulsing = false;
+    }
+    this.cdRef.markForCheck();
   }
 
   onFeatureOnboardingAction(step: FeatureOnboardingStep): void {
+    this.resumeTourAfterSettings = this.hasRemainingOnboardingSteps();
     this.onboardingAction.emit(step.id);
+  }
+
+  /**
+   * Resumes remaining onboarding steps when Settings closes after being opened
+   * mid-tour (via a step action button, Settings button, or `;`), including
+   * replayed tours whose steps were already marked seen.
+   */
+  onSettingsDialogClosed(): void {
+    const shouldResume = this.resumeTourAfterSettings;
+    this.resumeTourAfterSettings = false;
+    // Re-arm when resuming mid-tour (including replayed tours); otherwise still
+    // invoke `maybeTriggerFeatureOnboarding()` in case Settings was open when
+    // IDLE arrived.
+    if (shouldResume) {
+      this.hasTriggeredFeatureOnboarding = false;
+    }
+    this.maybeTriggerFeatureOnboarding();
+    if (this.showFeatureOnboarding) {
+      this.cdRef.markForCheck();
+    }
+  }
+
+  /**
+   * Dismisses an active onboarding tour immediately (marking the current step
+   * seen) before opening a modal dialog such as Settings, and returns the
+   * active step id if one was visible.
+   */
+  dismissFeatureOnboarding(): string | null {
+    const hasRemainingSteps = this.hasRemainingOnboardingSteps();
+    const activeStepId =
+      this.featureOnboardingTour?.dismissCurrentStep() ?? null;
+    if (activeStepId !== null && hasRemainingSteps) {
+      this.resumeTourAfterSettings = true;
+    }
+    if (this.showFeatureOnboarding) {
+      this.showFeatureOnboarding = false;
+      this.isReplayOnboarding = false;
+      this.cancelCanvasLabelEdit();
+      this.cdRef.markForCheck();
+    }
+    return activeStepId;
   }
 
   private maybeTriggerFeatureOnboarding(): void {
@@ -1926,6 +3473,14 @@ export class TraceViewerContainer
       return;
     }
     this.hasTriggeredFeatureOnboarding = true;
+    const replaySteps = this.pendingReplayResumeSteps;
+    this.pendingReplayResumeSteps = null;
+    if (replaySteps && replaySteps.length > 0) {
+      this.onboardingSteps = replaySteps;
+      this.isReplayOnboarding = true;
+      this.showFeatureOnboarding = true;
+      return;
+    }
     if (this.onboardingSteps.length === 0) {
       this.onboardingSteps = this.buildEnabledOnboardingSteps();
     }
@@ -1940,12 +3495,39 @@ export class TraceViewerContainer
    */
   protected buildEnabledOnboardingSteps(): FeatureOnboardingStep[] {
     const steps: FeatureOnboardingStep[] = [];
+    if (this.enableMinimap && !this.disableMinimap && !this.projectedMinimap) {
+      steps.push({
+        id: 'minimap',
+        eyebrow: 'Overview Minimap',
+        isNew: true,
+        title: 'Overview Minimap',
+        body: 'Drag the lens to pan, drag its edges to zoom, or click Fit to reset to the full timeline.',
+        placement: 'bottom',
+        targetSelector: 'kernel-minimap',
+        illustration: 'minimap',
+      });
+    }
     if (this.rightSidePanelEnabled && Boolean(this.commentsSessionId)) {
+      const bookmarksEnabled = this.readFeatureFlag('bookmarks');
       steps.push({
         id: 'right_side_panel',
-        eyebrow: 'Right Side Panel',
-        title: 'Right Side Panel & Comments',
-        body: 'Use the companion rail on the right to open the Comments panel and pin local notes (saved in this browser) to trace events.',
+        version: 2,
+        eyebrow: 'Annotations',
+        isNew: true,
+        title: 'Right Side Panel & Annotations',
+        body: 'Open the Annotations panel to keep local notes (saved in this browser) and jump back to any spot in the trace:',
+        details: [
+          bookmarksEnabled
+            ? 'Time ranges and bookmarks appear automatically, stay two-way synced, and restore on reload.'
+            : 'Time ranges appear automatically, stay two-way synced, and restore on reload.',
+          'Anchor notes to events, box-selected regions, counter samples, or the current view.',
+          'Hover flow/details rows or highlight JSON text in Event details to annotate them.',
+        ],
+        shortcuts: [
+          {label: 'Undo', keys: ['Ctrl/Cmd', 'Z']},
+          {label: 'Redo', keys: ['Ctrl/Cmd', 'Shift', 'Z']},
+        ],
+        illustration: 'annotations',
         placement: 'left',
         targetSelector: `.rsp-rail-btn[data-tab-id="${COMMENTS_TAB_ID}"]`,
         spotlightPadding: 8,
@@ -1958,10 +3540,71 @@ export class TraceViewerContainer
       steps.push({
         id: 'hlo_dependency_arrows',
         eyebrow: 'HLO Dependencies',
+        isNew: true,
         title: 'HLO Dependency Arrows',
-        body: 'Click an XLA op to see arrows pointing from its operands and to its consumers on the timeline.',
+        body: 'Click an XLA op to see teal arrows from its operands above and orange arrows to its consumers below.',
         placement: 'bottom',
         illustration: 'hlo_arrows',
+      });
+    }
+    if (this.readFeatureFlag('enable_track_management')) {
+      steps.push({
+        id: 'track_management',
+        eyebrow: 'Track Controls',
+        isNew: true,
+        title: 'Expand/Collapse All & Track Controls',
+        body: 'Use the ALL header at the top to expand or collapse all processes, and drag the column divider to resize track names. Hover any process row to pin, hide, or drag to reorder it.',
+        placement: 'right',
+        targetSelector: '.canvas-container canvas, canvas',
+        spotlightRegion: 'left-labels',
+      });
+    }
+    if (this.readFeatureFlag('bookmarks')) {
+      steps.push({
+        id: 'bookmarks',
+        eyebrow: 'Bookmarks',
+        isNew: true,
+        title: 'Bookmarks',
+        body: 'Hover over the timeline and press B to drop a vertical bookmark at that timestamp. Click its × button to remove it.',
+        shortcuts: [
+          {label: 'Bookmark', keys: ['B']},
+          {label: 'Undo', keys: ['Ctrl/Cmd', 'Z']},
+          {label: 'Redo', keys: ['Ctrl/Cmd', 'Shift', 'Z']},
+        ],
+        placement: 'bottom',
+        illustration: 'bookmarks',
+      });
+    }
+    steps.push({
+      id: 'timing_measure',
+      eyebrow: 'Measure Mode',
+      title: 'Measure Multi Time Ranges',
+      body: 'Click and drag on the timeline to measure multiple time ranges, and drag any edge to resize.',
+      shortcuts: [
+        {label: 'Measure', keys: ['4']},
+        {label: 'Measure in Pan/Zoom', keys: ['Shift', 'Drag']},
+        {label: 'Undo', keys: ['Ctrl/Cmd', 'Z']},
+        {label: 'Redo', keys: ['Ctrl/Cmd', 'Shift', 'Z']},
+      ],
+      placement: 'bottom',
+      targetSelector: 'button[aria-label="Measure mode"]',
+      spotlightPadding: 8,
+      illustration: 'time_range',
+      legacySeenKey: this.TIMING_PROMPTED_STORAGE_KEY,
+    });
+    if (this.includeColorPaletteOnboarding) {
+      steps.push({
+        id: COLOR_PALETTE_ONBOARDING_STEP_ID,
+        eyebrow: 'Settings',
+        title: 'Navigation Speed & Trace Colors',
+        body: 'Tune panning and zoom speeds (General) or switch light & dark preset and custom palettes (Colors) anytime in Settings.',
+        shortcuts: [{label: 'Settings', keys: [';']}],
+        placement: 'bottom',
+        targetSelector: SETTINGS_BUTTON_SELECTOR,
+        spotlightPadding: 8,
+        illustrations: ['nav_speed', 'color_palette'],
+        actionLabel: 'Open Settings',
+        legacySeenKey: this.COLOR_PALETTE_PROMPTED_STORAGE_KEY,
       });
     }
     return steps;
@@ -1991,14 +3634,6 @@ export class TraceViewerContainer
     if (this.useTraceViewerV2) {
       this.traceViewerModule?.application.instance().setMouseMode(mode);
       saveMouseMode(mode);
-    }
-    if (mode === MouseMode.TIMING) {
-      const prompted = window.localStorage.getItem(
-        this.TIMING_PROMPTED_STORAGE_KEY,
-      );
-      if (!prompted) {
-        this.showTimingOnboarding = true;
-      }
     }
     // Sync focus to the corresponding button
     switch (mode) {
@@ -2036,6 +3671,23 @@ export class TraceViewerContainer
   zoomToSelection(): void {
     if (!this.hasSelectedEvent) return;
     this.traceViewerModule?.application?.instance().zoomToSelection?.();
+  }
+
+  /** Modifier key label shown in Previous/Next view tooltips and menu. */
+  get viewHistoryModifierLabel(): string {
+    return this.isMacPlatform ? 'Option' : 'Alt';
+  }
+
+  /** Shows the view that the user visited before the current one. */
+  goToPreviousView(): void {
+    if (!this.canGoToPreviousView) return;
+    this.traceViewerModule?.application?.instance().goToPreviousView?.();
+  }
+
+  /** Shows the view that the user visited after the current one. */
+  goToNextView(): void {
+    if (!this.canGoToNextView) return;
+    this.traceViewerModule?.application?.instance().goToNextView?.();
   }
 
   /**
@@ -2133,6 +3785,10 @@ export class TraceViewerContainer
 
   private hasOpenModalDialog(): boolean {
     return hasOpenOverlayDialog(this.el.nativeElement);
+  }
+
+  private isContainerHidden(): boolean {
+    return this.el.nativeElement.closest('.hidden-content') !== null;
   }
 
   private isFocusInFindableTextPanel(): boolean {

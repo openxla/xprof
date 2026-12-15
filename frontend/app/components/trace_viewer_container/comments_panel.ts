@@ -27,6 +27,7 @@ import {
   input,
   linkedSignal,
   output,
+  untracked,
   viewChild,
 } from '@angular/core';
 import {FormsModule} from '@angular/forms';
@@ -35,6 +36,8 @@ import {MatIconModule} from '@angular/material/icon';
 import {MatMenuModule} from '@angular/material/menu';
 import {MatTooltipModule} from '@angular/material/tooltip';
 import {ButtonKeyboardActivationDirective} from './button_keyboard_activation';
+
+import {formatTimeUs} from './time_utils';
 
 /** Which threads the Comments panel lists. */
 export type CommentFilter = 'open' | 'resolved';
@@ -80,12 +83,99 @@ export declare interface CommentAnchorEvent {
   readonly trackName?: string;
 }
 
-/** What a new comment is anchored to: the event selected on the timeline. */
-export interface CommentAnchor {
-  /** Name shown on the comment, e.g. the HLO op name of the event. */
-  readonly label: string;
+/**
+ * Typed anchor for a timeline annotation.
+ *
+ * Part of the JSON stored in `localStorage`, so each variant is a `declare
+ * interface` to keep its property names from being renamed by the compiler.
+ */
+export declare interface EventAnnotationAnchor {
+  readonly kind: 'event';
   readonly event: CommentAnchorEvent;
 }
+
+/** Selected time range on the timeline. */
+export declare interface TimeRangeAnnotationAnchor {
+  readonly kind: 'time_range';
+  readonly startUs: number;
+  readonly endUs: number;
+}
+
+/** Vertical bookmark dropped at a timestamp on the timeline. */
+export declare interface BookmarkAnnotationAnchor {
+  readonly kind: 'bookmark';
+  readonly timeUs: number;
+}
+
+/** Visible viewport time range captured when posting with nothing selected. */
+export declare interface ViewAnnotationAnchor {
+  readonly kind: 'view';
+  readonly startUs: number;
+  readonly endUs: number;
+}
+
+/** Flow edge between two timeline events picked from the details drawer. */
+export declare interface FlowAnnotationAnchor {
+  readonly kind: 'flow';
+  readonly direction: 'incoming' | 'outgoing';
+  readonly fromEvent: CommentAnchorEvent;
+  readonly toEvent: CommentAnchorEvent;
+}
+
+/** Specific field or selected JSON snippet in an event's details view. */
+export declare interface DetailFieldAnnotationAnchor {
+  readonly kind: 'detail_field';
+  readonly event: CommentAnchorEvent;
+  readonly field: string;
+  readonly snippet?: string;
+}
+
+/** Box-selected time span in Select mode. */
+export declare interface RegionAnnotationAnchor {
+  readonly kind: 'region';
+  readonly startUs: number;
+  readonly endUs: number;
+  readonly eventCount: number;
+}
+
+/** Counter sample clicked on a counter track. */
+export declare interface CounterAnnotationAnchor {
+  readonly kind: 'counter';
+  readonly name: string;
+  readonly timeUs: number;
+  readonly value: number;
+  readonly valueFormatted: string;
+  readonly pid?: number;
+}
+
+/** Discriminated union of all annotation anchor targets. */
+export type AnnotationAnchor =
+  | EventAnnotationAnchor
+  | TimeRangeAnnotationAnchor
+  | BookmarkAnnotationAnchor
+  | ViewAnnotationAnchor
+  | FlowAnnotationAnchor
+  | DetailFieldAnnotationAnchor
+  | RegionAnnotationAnchor
+  | CounterAnnotationAnchor;
+
+/** Discriminant tag of an `AnnotationAnchor`. */
+export type AnnotationAnchorKind = AnnotationAnchor['kind'];
+
+/** What a new comment or annotation is anchored to. */
+export type CommentAnchor =
+  | {
+      /** Name shown on the annotation, e.g. the HLO op name of the event. */
+      readonly label: string;
+      readonly event: CommentAnchorEvent;
+      readonly annotation?: never;
+    }
+  | {
+      /** Name shown on the annotation, e.g. a formatted range or flow label. */
+      readonly label: string;
+      readonly annotation: AnnotationAnchor;
+      readonly event?: never;
+    };
 
 /**
  * Timeline comment thread anchored to an operation or trace view.
@@ -101,6 +191,8 @@ export declare interface CommentThread {
   readonly anchorOp: string;
   /** The event the comment is anchored to, if it is anchored to one. */
   readonly anchorEvent?: CommentAnchorEvent;
+  /** Typed annotation anchor; takes precedence over legacy `anchorEvent`. */
+  readonly anchor?: AnnotationAnchor;
   readonly text: string;
   readonly resolved: boolean;
   readonly replies: readonly CommentReply[];
@@ -165,34 +257,242 @@ function isCommentReply(value: unknown): value is CommentReply {
   );
 }
 
+function isFiniteNumber(value: unknown): value is number {
+  return typeof value === 'number' && Number.isFinite(value);
+}
+
 function isCommentAnchorEvent(value: unknown): value is CommentAnchorEvent {
   if (!value || typeof value !== 'object') return false;
   const e = value as Record<string, unknown>;
   return (
     typeof e['name'] === 'string' &&
-    typeof e['startUs'] === 'number' &&
-    typeof e['durationUs'] === 'number' &&
-    (e['pid'] === undefined || typeof e['pid'] === 'number') &&
+    isFiniteNumber(e['startUs']) &&
+    isFiniteNumber(e['durationUs']) &&
+    (e['pid'] === undefined || isFiniteNumber(e['pid'])) &&
     (e['trackName'] === undefined || typeof e['trackName'] === 'string')
   );
 }
 
-function isCommentThread(value: unknown): value is CommentThread {
+function isAnnotationAnchor(value: unknown): value is AnnotationAnchor {
   if (!value || typeof value !== 'object') return false;
+  const a = value as Record<string, unknown>;
+  switch (a['kind']) {
+    case 'event':
+      return isCommentAnchorEvent(a['event']);
+    case 'time_range':
+    case 'view':
+      return (
+        isFiniteNumber(a['startUs']) &&
+        isFiniteNumber(a['endUs']) &&
+        a['startUs'] < a['endUs']
+      );
+    case 'bookmark':
+      return isFiniteNumber(a['timeUs']);
+    case 'flow':
+      return (
+        (a['direction'] === 'incoming' || a['direction'] === 'outgoing') &&
+        isCommentAnchorEvent(a['fromEvent']) &&
+        isCommentAnchorEvent(a['toEvent'])
+      );
+    case 'detail_field':
+      return (
+        isCommentAnchorEvent(a['event']) &&
+        typeof a['field'] === 'string' &&
+        (a['snippet'] === undefined || typeof a['snippet'] === 'string')
+      );
+    case 'region':
+      return (
+        isFiniteNumber(a['startUs']) &&
+        isFiniteNumber(a['endUs']) &&
+        a['startUs'] <= a['endUs'] &&
+        isFiniteNumber(a['eventCount']) &&
+        Number.isInteger(a['eventCount']) &&
+        a['eventCount'] >= 0
+      );
+    case 'counter':
+      return (
+        typeof a['name'] === 'string' &&
+        isFiniteNumber(a['timeUs']) &&
+        isFiniteNumber(a['value']) &&
+        typeof a['valueFormatted'] === 'string' &&
+        (a['pid'] === undefined || isFiniteNumber(a['pid']))
+      );
+    default:
+      return false;
+  }
+}
+
+function parseStoredCommentThread(value: unknown): CommentThread | undefined {
+  if (!value || typeof value !== 'object') return undefined;
   const t = value as Record<string, unknown>;
-  return (
-    typeof t['id'] === 'number' &&
-    typeof t['author'] === 'string' &&
-    typeof t['initials'] === 'string' &&
-    typeof t['createdAtMs'] === 'number' &&
-    typeof t['anchorOp'] === 'string' &&
-    (t['anchorEvent'] === undefined ||
-      isCommentAnchorEvent(t['anchorEvent'])) &&
-    typeof t['text'] === 'string' &&
-    typeof t['resolved'] === 'boolean' &&
-    Array.isArray(t['replies']) &&
-    t['replies'].every(isCommentReply)
-  );
+  if (
+    typeof t['id'] !== 'number' ||
+    typeof t['author'] !== 'string' ||
+    typeof t['initials'] !== 'string' ||
+    typeof t['createdAtMs'] !== 'number' ||
+    typeof t['anchorOp'] !== 'string' ||
+    (t['anchorEvent'] !== undefined &&
+      !isCommentAnchorEvent(t['anchorEvent'])) ||
+    typeof t['text'] !== 'string' ||
+    typeof t['resolved'] !== 'boolean' ||
+    !Array.isArray(t['replies']) ||
+    !t['replies'].every(isCommentReply)
+  ) {
+    return undefined;
+  }
+  const anchor = isAnnotationAnchor(t['anchor']) ? t['anchor'] : undefined;
+  const anchorEvent = isCommentAnchorEvent(t['anchorEvent'])
+    ? t['anchorEvent']
+    : undefined;
+  return {
+    id: t['id'],
+    author: t['author'],
+    initials: t['initials'],
+    createdAtMs: t['createdAtMs'],
+    anchorOp: t['anchorOp'],
+    ...(anchorEvent ? {anchorEvent} : {}),
+    ...(anchor ? {anchor} : {}),
+    text: t['text'],
+    resolved: t['resolved'],
+    replies: t['replies'],
+  };
+}
+
+/**
+ * Returns the typed anchor of `thread`, synthesizing an `'event'` anchor from
+ * legacy `anchorEvent` records when `anchor` is absent.
+ */
+export function getThreadAnchor(
+  thread: CommentThread,
+): AnnotationAnchor | undefined {
+  if (thread.anchor) return thread.anchor;
+  if (thread.anchorEvent) {
+    return {kind: 'event', event: thread.anchorEvent};
+  }
+  return undefined;
+}
+
+/** Normalizes reversed range bounds and rejects anchors failing validation. */
+function normalizeAnnotationAnchor(
+  anchor: AnnotationAnchor,
+): AnnotationAnchor | undefined {
+  let candidate: AnnotationAnchor = anchor;
+  if (
+    (anchor.kind === 'time_range' ||
+      anchor.kind === 'view' ||
+      anchor.kind === 'region') &&
+    anchor.startUs > anchor.endUs
+  ) {
+    candidate = {...anchor, startUs: anchor.endUs, endUs: anchor.startUs};
+  }
+  return isAnnotationAnchor(candidate) ? candidate : undefined;
+}
+
+/** Formats two range endpoints with enough precision to keep them distinct. */
+function formatDistinctRangeEndpoints(
+  startUs: number,
+  endUs: number,
+): [string, string] {
+  const spanUs = Math.abs(endUs - startUs);
+  let minDigits = 2;
+  if (spanUs > 0) {
+    const maxAbs = Math.max(Math.abs(startUs), Math.abs(endUs));
+    const unitScale = maxAbs >= 1_000_000 ? 1_000_000 : maxAbs >= 1_000 ? 1_000 : 1;
+    const needed = Math.ceil(-Math.log10(spanUs / unitScale));
+    if (Number.isFinite(needed)) {
+      minDigits = Math.min(6, Math.max(2, needed));
+    }
+  }
+  for (let digits = minDigits; digits <= 6; digits++) {
+    const startStr = formatTimeUs(startUs, digits);
+    const endStr = formatTimeUs(endUs, digits);
+    if (startUs === endUs || startStr !== endStr) {
+      return [startStr, endStr];
+    }
+  }
+  return [formatTimeUs(startUs, 6), formatTimeUs(endUs, 6)];
+}
+
+/** Maximum displayed character length of an inline detail/JSON snippet. */
+export const MAX_SNIPPET_LENGTH = 48;
+
+/**
+ * Truncates an annotation snippet to `MAX_SNIPPET_LENGTH` characters, appending
+ * `'...'` when trimmed so persisted `localStorage` entries stay bounded.
+ */
+export function truncateAnnotationSnippet(text: string): string {
+  const trimmed = text.trim();
+  if (trimmed.length <= MAX_SNIPPET_LENGTH) return trimmed;
+  return `${trimmed.slice(0, MAX_SNIPPET_LENGTH - 3)}...`;
+}
+
+/** Returns a concise automatic label describing `anchor`. */
+export function formatAnnotationLabel(anchor: AnnotationAnchor): string {
+  switch (anchor.kind) {
+    case 'event':
+      return anchor.event.name;
+    case 'time_range': {
+      const start = Math.min(anchor.startUs, anchor.endUs);
+      const end = Math.max(anchor.startUs, anchor.endUs);
+      const [startStr, endStr] = formatDistinctRangeEndpoints(start, end);
+      return `${startStr} - ${endStr} (${formatTimeUs(end - start)})`;
+    }
+    case 'bookmark':
+      return `Bookmark @ ${formatTimeUs(anchor.timeUs, 4)}`;
+    case 'view': {
+      const start = Math.min(anchor.startUs, anchor.endUs);
+      const end = Math.max(anchor.startUs, anchor.endUs);
+      const [startStr, endStr] = formatDistinctRangeEndpoints(start, end);
+      return `View ${startStr} - ${endStr} (${formatTimeUs(end - start)})`;
+    }
+    case 'flow':
+      return `${anchor.fromEvent.name} -> ${anchor.toEvent.name}`;
+    case 'detail_field': {
+      const base = `${anchor.event.name} · ${anchor.field}`;
+      if (!anchor.snippet) return base;
+      const snippet = truncateAnnotationSnippet(anchor.snippet);
+      return snippet ? `${base}: ${snippet}` : base;
+    }
+    case 'region': {
+      const start = Math.min(anchor.startUs, anchor.endUs);
+      const end = Math.max(anchor.startUs, anchor.endUs);
+      const [startStr, endStr] = formatDistinctRangeEndpoints(start, end);
+      const unit = anchor.eventCount === 1 ? 'event' : 'events';
+      return `${startStr} - ${endStr} (${anchor.eventCount} ${unit})`;
+    }
+    case 'counter':
+      return `${anchor.name} @ ${formatTimeUs(anchor.timeUs, 4)} = ${anchor.valueFormatted}`;
+    default: {
+      const exhaustive: never = anchor;
+      return exhaustive;
+    }
+  }
+}
+
+/** Returns the Material icon name for an annotation anchor kind. */
+export function annotationAnchorIcon(kind: AnnotationAnchorKind): string {
+  switch (kind) {
+    case 'event':
+      return 'chat_bubble_outline';
+    case 'time_range':
+      return 'fit_width';
+    case 'bookmark':
+      return 'flag';
+    case 'view':
+      return 'grid_view';
+    case 'flow':
+      return 'arrow_forward';
+    case 'detail_field':
+      return 'description';
+    case 'region':
+      return 'view_timeline';
+    case 'counter':
+      return 'monitoring';
+    default: {
+      const exhaustive: never = kind;
+      return exhaustive;
+    }
+  }
 }
 
 /** Loads persisted comments for a trace session from localStorage. */
@@ -203,7 +503,13 @@ export function loadStoredComments(sessionId: string): CommentThread[] {
   try {
     const parsed: unknown = JSON.parse(raw);
     if (!Array.isArray(parsed)) return [];
-    return parsed.filter(isCommentThread);
+    const threads: CommentThread[] = [];
+    for (const item of parsed) {
+      const thread = parseStoredCommentThread(item);
+      if (thread) threads.push(thread);
+    }
+    observeThreadIds(threads);
+    return threads;
   } catch {
     return [];
   }
@@ -215,7 +521,7 @@ export function loadOpenCommentCount(sessionId: string): number {
 }
 
 /** Stores the comments of a trace session. Returns whether they were stored. */
-function saveStoredComments(
+export function saveStoredComments(
   sessionId: string,
   comments: readonly CommentThread[],
 ): boolean {
@@ -223,6 +529,439 @@ function saveStoredComments(
   if (!key) return false;
   if (comments.length === 0) return removeStorageItem(key);
   return writeStorageItem(key, JSON.stringify(comments));
+}
+
+/** Microsecond tolerance when matching canvas time ranges and bookmarks. */
+export const CANVAS_MATCH_TOLERANCE_US = 1e-6;
+
+/** Canvas-originated time range payload emitted from WASM. */
+export declare interface CanvasTimeRangeInput {
+  readonly startUs: number;
+  readonly endUs: number;
+}
+
+/** Canvas-originated bookmark payload emitted from WASM. */
+export declare interface CanvasBookmarkInput {
+  readonly timeUs: number;
+}
+
+/** Explicit old -> new bounds from a canvas time-range edge resize commit. */
+export declare interface ResizedCanvasRange {
+  readonly fromStartUs: number;
+  readonly fromEndUs: number;
+  readonly toStartUs: number;
+  readonly toEndUs: number;
+}
+
+/** Result of syncing canvas-originated overlays into persisted annotations. */
+export interface CanvasSyncResult {
+  readonly saved: boolean;
+  readonly previous: CommentThread[];
+  readonly threads: CommentThread[];
+}
+
+/** Returns whether two time ranges match within canvas floating-point tolerance. */
+export function rangesMatch(
+  a: {readonly startUs: number; readonly endUs: number},
+  b: {readonly startUs: number; readonly endUs: number},
+): boolean {
+  const aStart = Math.min(a.startUs, a.endUs);
+  const aEnd = Math.max(a.startUs, a.endUs);
+  const bStart = Math.min(b.startUs, b.endUs);
+  const bEnd = Math.max(b.startUs, b.endUs);
+  return (
+    Math.abs(aStart - bStart) <= CANVAS_MATCH_TOLERANCE_US &&
+    Math.abs(aEnd - bEnd) <= CANVAS_MATCH_TOLERANCE_US
+  );
+}
+
+/** Returns whether two bookmarks match within canvas floating-point tolerance. */
+export function bookmarksMatch(
+  a: {readonly timeUs: number},
+  b: {readonly timeUs: number},
+): boolean {
+  return Math.abs(a.timeUs - b.timeUs) <= CANVAS_MATCH_TOLERANCE_US;
+}
+
+function isCanvasAnchor(
+  anchor: AnnotationAnchor | undefined,
+): anchor is TimeRangeAnnotationAnchor | BookmarkAnnotationAnchor {
+  return anchor?.kind === 'time_range' || anchor?.kind === 'bookmark';
+}
+
+/** Returns whether two canvas-backed anchors refer to the same overlay. */
+export function canvasAnchorsMatch(
+  a: AnnotationAnchor,
+  b: AnnotationAnchor,
+): boolean {
+  if (a.kind === 'time_range' && b.kind === 'time_range') {
+    return rangesMatch(a, b);
+  }
+  if (a.kind === 'bookmark' && b.kind === 'bookmark') {
+    return bookmarksMatch(a, b);
+  }
+  return false;
+}
+
+function createCanvasThread(
+  id: number,
+  anchor: TimeRangeAnnotationAnchor | BookmarkAnnotationAnchor,
+  text = '',
+): CommentThread {
+  return {
+    id,
+    author: 'You',
+    initials: 'ME',
+    createdAtMs: Date.now(),
+    anchorOp: formatAnnotationLabel(anchor),
+    anchor,
+    text,
+    resolved: false,
+    replies: [],
+  };
+}
+
+function applyResizedCanvasRange(
+  threads: readonly CommentThread[],
+  resizeInfo: ResizedCanvasRange | undefined,
+  normalizedRanges: readonly TimeRangeAnnotationAnchor[],
+): CommentThread[] {
+  if (
+    !resizeInfo ||
+    !Number.isFinite(resizeInfo.fromStartUs) ||
+    !Number.isFinite(resizeInfo.fromEndUs) ||
+    !Number.isFinite(resizeInfo.toStartUs) ||
+    !Number.isFinite(resizeInfo.toEndUs)
+  ) {
+    return [...threads];
+  }
+  const fromBounds = {
+    startUs: Math.min(resizeInfo.fromStartUs, resizeInfo.fromEndUs),
+    endUs: Math.max(resizeInfo.fromStartUs, resizeInfo.fromEndUs),
+  };
+  const toBounds = {
+    startUs: Math.min(resizeInfo.toStartUs, resizeInfo.toEndUs),
+    endUs: Math.max(resizeInfo.toStartUs, resizeInfo.toEndUs),
+  };
+  if (toBounds.endUs <= toBounds.startUs) return [...threads];
+  const fromStillPresent = normalizedRanges.some((r) =>
+    rangesMatch(r, fromBounds),
+  );
+  const hasNotedMatch = threads.some((thread) => {
+    if (thread.resolved) return false;
+    const anchor = getThreadAnchor(thread);
+    return (
+      anchor?.kind === 'time_range' &&
+      rangesMatch(anchor, fromBounds) &&
+      (Boolean(thread.text) || thread.replies.length > 0)
+    );
+  });
+  let updatedResize = false;
+  return threads.map((thread) => {
+    if (thread.resolved) return thread;
+    const anchor = getThreadAnchor(thread);
+    if (anchor?.kind !== 'time_range' || !rangesMatch(anchor, fromBounds)) {
+      return thread;
+    }
+    if (fromStillPresent) {
+      if (updatedResize) return thread;
+      if (hasNotedMatch && !thread.text && thread.replies.length === 0) {
+        return thread;
+      }
+      updatedResize = true;
+    }
+    const nextAnchor: TimeRangeAnnotationAnchor = {
+      kind: 'time_range',
+      startUs: toBounds.startUs,
+      endUs: toBounds.endUs,
+    };
+    return {
+      ...thread,
+      anchor: nextAnchor,
+      anchorOp: formatAnnotationLabel(nextAnchor),
+    };
+  });
+}
+
+function syncCanvasAnchors<
+  T extends TimeRangeAnnotationAnchor | BookmarkAnnotationAnchor,
+>(
+  sessionId: string,
+  normalizedAnchors: readonly T[],
+  isAnchor: (a: AnnotationAnchor | undefined) => a is T,
+  anchorsMatch: (a: T, b: T) => boolean,
+  options?: {
+    readonly beforeThreads?: readonly CommentThread[];
+    readonly transformCurrent?: (
+      threads: readonly CommentThread[],
+    ) => CommentThread[];
+  },
+): CanvasSyncResult {
+  if (!sessionId) return {saved: false, previous: [], threads: []};
+  const current = options?.beforeThreads
+    ? [...options.beforeThreads]
+    : loadStoredComments(sessionId);
+  observeThreadIds(current);
+  const transformed = options?.transformCurrent
+    ? options.transformCurrent(current)
+    : current;
+  const kept = transformed.flatMap((thread) => {
+    if (thread.resolved) return [thread];
+    const anchor = getThreadAnchor(thread);
+    if (!isAnchor(anchor)) return [thread];
+    if (normalizedAnchors.some((item) => anchorsMatch(anchor, item))) {
+      return [thread];
+    }
+    // Closing a noted canvas mark resolves its thread so a reload does not
+    // resurrect it; Reopen restores the mark onto the canvas.
+    return thread.text || thread.replies.length > 0
+      ? [{...thread, resolved: true}]
+      : [];
+  });
+  const added: CommentThread[] = [];
+  for (const anchor of normalizedAnchors) {
+    const matchesOpen = (thread: CommentThread): boolean => {
+      if (thread.resolved) return false;
+      const existing = getThreadAnchor(thread);
+      return isAnchor(existing) && anchorsMatch(existing, anchor);
+    };
+    if (!kept.some(matchesOpen) && !added.some(matchesOpen)) {
+      added.push(createCanvasThread(allocateThreadId(current), anchor));
+    }
+  }
+  const updated = trimStoredThreads([...added.reverse(), ...kept]);
+  const saved = saveStoredComments(sessionId, updated);
+  return {
+    saved,
+    previous: current,
+    threads: saved
+      ? updated
+      : options?.beforeThreads
+        ? current
+        : loadStoredComments(sessionId),
+  };
+}
+function isAutoListedCanvasThread(thread: CommentThread): boolean {
+  if (thread.text || thread.replies.length > 0) return false;
+  return isCanvasAnchor(getThreadAnchor(thread));
+}
+
+/**
+ * Enforces `MAX_STORED_THREADS` while retaining user-authored threads (with
+ * text or replies) ahead of unmodified auto-listed canvas entries.
+ */
+function trimStoredThreads(threads: readonly CommentThread[]): CommentThread[] {
+  if (threads.length <= MAX_STORED_THREADS) return [...threads];
+  let excess = threads.length - MAX_STORED_THREADS;
+  const dropIndices = new Set<number>();
+  // First drop oldest unmodified auto-listed canvas entries (from the end).
+  for (let i = threads.length - 1; i >= 0 && excess > 0; i--) {
+    if (isAutoListedCanvasThread(threads[i])) {
+      dropIndices.add(i);
+      excess -= 1;
+    }
+  }
+  // If still over the cap, drop oldest remaining entries.
+  for (let i = threads.length - 1; i >= 0 && excess > 0; i--) {
+    if (!dropIndices.has(i)) {
+      dropIndices.add(i);
+      excess -= 1;
+    }
+  }
+  return threads.filter((_, idx) => !dropIndices.has(idx));
+}
+
+/**
+ * Syncs canvas-originated selected time ranges into the session's stored
+ * annotations, returning save status alongside pre- and post-sync snapshots.
+ */
+export function syncCanvasTimeRangesWithResult(
+  sessionId: string,
+  ranges: readonly CanvasTimeRangeInput[],
+  options?: {
+    readonly resizedRange?: ResizedCanvasRange;
+    readonly beforeThreads?: readonly CommentThread[];
+  },
+): CanvasSyncResult {
+  const normalized: TimeRangeAnnotationAnchor[] = ranges
+    .filter((r) => Number.isFinite(r.startUs) && Number.isFinite(r.endUs))
+    .map((r): TimeRangeAnnotationAnchor => ({
+      kind: 'time_range',
+      startUs: Math.min(r.startUs, r.endUs),
+      endUs: Math.max(r.startUs, r.endUs),
+    }))
+    .filter((r) => r.endUs > r.startUs);
+  return syncCanvasAnchors<TimeRangeAnnotationAnchor>(
+    sessionId,
+    normalized,
+    (a): a is TimeRangeAnnotationAnchor => a?.kind === 'time_range',
+    rangesMatch,
+    {
+      beforeThreads: options?.beforeThreads,
+      transformCurrent: (threads) =>
+        applyResizedCanvasRange(threads, options?.resizedRange, normalized),
+    },
+  );
+}
+
+/**
+ * Syncs canvas-originated selected time ranges into the session's stored
+ * annotations. Adds auto-named entries for new ranges and removes unmodified
+ * auto-listed entries whose ranges were closed on the canvas.
+ */
+export function syncCanvasTimeRanges(
+  sessionId: string,
+  ranges: readonly CanvasTimeRangeInput[],
+  options?: {
+    readonly resizedRange?: ResizedCanvasRange;
+    readonly beforeThreads?: readonly CommentThread[];
+  },
+): CommentThread[] {
+  return syncCanvasTimeRangesWithResult(sessionId, ranges, options).threads;
+}
+
+/**
+ * Syncs canvas-originated bookmarks into the session's stored annotations,
+ * returning save status alongside pre- and post-sync snapshots.
+ */
+export function syncCanvasBookmarksWithResult(
+  sessionId: string,
+  bookmarks: readonly CanvasBookmarkInput[],
+  options?: {
+    readonly beforeThreads?: readonly CommentThread[];
+  },
+): CanvasSyncResult {
+  const normalized: BookmarkAnnotationAnchor[] = bookmarks
+    .filter((b) => Number.isFinite(b.timeUs))
+    .map((b): BookmarkAnnotationAnchor => ({
+      kind: 'bookmark',
+      timeUs: b.timeUs,
+    }));
+  return syncCanvasAnchors<BookmarkAnnotationAnchor>(
+    sessionId,
+    normalized,
+    (a): a is BookmarkAnnotationAnchor => a?.kind === 'bookmark',
+    bookmarksMatch,
+    {
+      beforeThreads: options?.beforeThreads,
+    },
+  );
+}
+
+/**
+ * Syncs canvas-originated bookmarks into the session's stored annotations.
+ * Adds auto-named entries for new bookmarks and removes unmodified auto-listed
+ * entries whose bookmarks were deleted on the canvas.
+ */
+export function syncCanvasBookmarks(
+  sessionId: string,
+  bookmarks: readonly CanvasBookmarkInput[],
+  options?: {readonly beforeThreads?: readonly CommentThread[]},
+): CommentThread[] {
+  return syncCanvasBookmarksWithResult(sessionId, bookmarks, options).threads;
+}
+
+/** Parallel arrays of canvas labels ready for WASM embind setters. */
+export interface CanvasAnnotationLabels {
+  readonly rangeBounds: number[];
+  readonly rangeLabels: string[];
+  readonly bookmarkTimes: number[];
+  readonly bookmarkLabels: string[];
+}
+
+/** Extracts user note labels for all open canvas time ranges and bookmarks. */
+export function extractCanvasAnnotationLabels(
+  threads: readonly CommentThread[],
+): CanvasAnnotationLabels {
+  const rangeBounds: number[] = [];
+  const rangeLabels: string[] = [];
+  const bookmarkTimes: number[] = [];
+  const bookmarkLabels: string[] = [];
+  for (const thread of threads) {
+    if (thread.resolved) continue;
+    const label = thread.text.trim();
+    if (!label) continue;
+    const anchor = getThreadAnchor(thread);
+    if (anchor?.kind === 'time_range') {
+      rangeBounds.push(
+        Math.min(anchor.startUs, anchor.endUs),
+        Math.max(anchor.startUs, anchor.endUs),
+      );
+      rangeLabels.push(label);
+    } else if (anchor?.kind === 'bookmark') {
+      bookmarkTimes.push(anchor.timeUs);
+      bookmarkLabels.push(label);
+    }
+  }
+  return {rangeBounds, rangeLabels, bookmarkTimes, bookmarkLabels};
+}
+
+/** Result of updating an annotation note from a canvas pill editor. */
+export interface CanvasNoteUpdateResult {
+  readonly changed: boolean;
+  readonly saved: boolean;
+  readonly previous: readonly CommentThread[];
+  readonly threads: CommentThread[];
+}
+
+/**
+ * Updates (or creates) the stored annotation note for a canvas time range or
+ * bookmark anchor, returning whether anything changed and whether storage
+ * succeeded. Skips writes when no matching open thread exists and `nextText` is
+ * empty, or when the existing thread already holds the same trimmed text.
+ */
+export function updateCanvasAnnotationNoteWithResult(
+  sessionId: string,
+  anchor: TimeRangeAnnotationAnchor | BookmarkAnnotationAnchor,
+  nextText: string,
+  options?: {readonly beforeThreads?: readonly CommentThread[]},
+): CanvasNoteUpdateResult {
+  if (!sessionId) {
+    return {changed: false, saved: false, previous: [], threads: []};
+  }
+  const trimmed = nextText.trim();
+  const current = options?.beforeThreads
+    ? [...options.beforeThreads]
+    : loadStoredComments(sessionId);
+  const matchesAnchor = (thread: CommentThread): boolean => {
+    if (thread.resolved) return false;
+    const existing = getThreadAnchor(thread);
+    return existing !== undefined && canvasAnchorsMatch(existing, anchor);
+  };
+  // Prefer the first open thread with a non-empty note to match
+  // `extractCanvasAnnotationLabels`, falling back to the first open match.
+  const notedIdx = current.findIndex(
+    (thread) => matchesAnchor(thread) && thread.text.trim().length > 0,
+  );
+  const matchIdx = notedIdx >= 0 ? notedIdx : current.findIndex(matchesAnchor);
+  if (
+    (matchIdx < 0 && !trimmed) ||
+    (matchIdx >= 0 && current[matchIdx].text === trimmed)
+  ) {
+    return {changed: false, saved: true, previous: current, threads: current};
+  }
+  let updated: CommentThread[];
+  if (matchIdx >= 0) {
+    updated = current.map((thread, idx) =>
+      idx === matchIdx ? {...thread, text: trimmed} : thread,
+    );
+  } else {
+    updated = trimStoredThreads([
+      createCanvasThread(allocateThreadId(current), anchor, trimmed),
+      ...current,
+    ]);
+  }
+  const saved = saveStoredComments(sessionId, updated);
+  return {
+    changed: true,
+    saved,
+    previous: current,
+    threads: saved
+      ? updated
+      : options?.beforeThreads
+        ? current
+        : loadStoredComments(sessionId),
+  };
 }
 
 /** Formats how long before `nowMs` the time `timeMs` was, e.g. '5m ago'. */
@@ -234,15 +973,45 @@ export function formatTimeAgo(timeMs: number, nowMs: number): string {
   return `${Math.floor(elapsedMs / DAY_MS)}d ago`;
 }
 
-function maxThreadId(comments: readonly CommentThread[]): number {
-  let max = 0;
+let lastAllocatedThreadId = 0;
+
+function observeThreadIds(comments: readonly CommentThread[]): void {
+  for (const thread of comments) {
+    if (thread.id > lastAllocatedThreadId) {
+      lastAllocatedThreadId = thread.id;
+    }
+    for (const reply of thread.replies) {
+      if (reply.id > lastAllocatedThreadId) {
+        lastAllocatedThreadId = reply.id;
+      }
+    }
+  }
+}
+
+function allocateThreadId(comments: readonly CommentThread[]): number {
+  let max = lastAllocatedThreadId;
   for (const thread of comments) {
     if (thread.id > max) max = thread.id;
     for (const reply of thread.replies) {
       if (reply.id > max) max = reply.id;
     }
   }
-  return max;
+  lastAllocatedThreadId = max + 1;
+  return lastAllocatedThreadId;
+}
+
+/** Payload emitted when a canvas-backed annotation is resolved or reopened. */
+export interface ResolveAnnotationEvent {
+  readonly anchor: AnnotationAnchor;
+  readonly resolved: boolean;
+}
+
+/** Payload emitted whenever a user action mutates the session's annotations. */
+export interface CommentsChangeEvent {
+  readonly previous: readonly CommentThread[];
+  readonly current: readonly CommentThread[];
+  readonly deletedAnchor?: AnnotationAnchor;
+  readonly resolvedAnchor?: ResolveAnnotationEvent;
 }
 
 /** Comments tab of the right side panel of `TraceViewerContainer`. */
@@ -265,16 +1034,46 @@ function maxThreadId(comments: readonly CommentThread[]): number {
 export class CommentsPanel {
   /** ID of the trace session. A trace without one cannot have comments. */
   readonly sessionId = input('');
+  /** Monotonic revision counter bumped when storage changes outside the panel. */
+  readonly revision = input(0);
+  /** Whether the bookmarks feature flag is enabled (controls empty-state hint). */
+  readonly bookmarksEnabled = input(false);
+  /** Monotonic counter bumped when the host wants to focus the composer. */
+  readonly focusComposerRequest = input(0);
   /** What a new comment is anchored to, or null for the trace view itself. */
   readonly anchor = input<CommentAnchor | null>(null);
-  /** Emits the event a comment is anchored to when the user locates it. */
-  readonly locateEvent = output<CommentAnchorEvent>();
+  /** Returns the current visible time range when posting with no selection. */
+  readonly getCurrentViewRange = input<
+    | (() => {readonly startUs: number; readonly endUs: number} | undefined)
+    | undefined
+  >(undefined);
+  /** Returns whether a canvas time-range or bookmark anchor is still on canvas. */
+  readonly isCanvasAnchorActive = input<
+    | ((
+        anchor: TimeRangeAnnotationAnchor | BookmarkAnnotationAnchor,
+      ) => boolean)
+    | undefined
+  >(undefined);
+  /** Emits the typed anchor of an annotation when the user locates it. */
+  readonly locateAnnotation = output<AnnotationAnchor>();
+  /** Emits the typed anchor of an annotation deleted from the panel. */
+  readonly deleteAnnotation = output<AnnotationAnchor>();
+  /**
+   * Emits when a canvas-backed annotation (`time_range` or `bookmark`) is
+   * resolved or reopened so the host can hide/restore its canvas overlay.
+   */
+  readonly resolveAnnotation = output<ResolveAnnotationEvent>();
+  /** Emits before/after threads whenever a user action edits annotations. */
+  readonly commentsChanged = output<CommentsChangeEvent>();
   readonly openCountChange = output<number>();
+  /** Emits right after a new annotation is posted from the composer. */
+  readonly commentPosted = output<void>();
   readonly closePanel = output<void>();
 
-  protected readonly comments = linkedSignal<readonly CommentThread[]>(() =>
-    loadStoredComments(this.sessionId()),
-  );
+  protected readonly comments = linkedSignal<readonly CommentThread[]>(() => {
+    this.revision();
+    return loadStoredComments(this.sessionId());
+  });
   protected readonly filterOptions = FILTER_OPTIONS;
   protected readonly filter = linkedSignal<string, CommentFilter>({
     source: this.sessionId,
@@ -287,9 +1086,10 @@ export class CommentsPanel {
     computation: () => '',
   });
   /** Whether the last change could not be stored. */
-  protected readonly saveFailed = linkedSignal<string, boolean>({
-    source: this.sessionId,
-    computation: () => false,
+  protected readonly saveFailed = linkedSignal<boolean>(() => {
+    this.sessionId();
+    this.revision();
+    return false;
   });
   /** ID of the thread that asks to confirm its deletion. */
   protected readonly deletingId = linkedSignal<string, number | undefined>({
@@ -304,6 +1104,15 @@ export class CommentsPanel {
     source: this.sessionId,
     computation: () => '',
   });
+  protected readonly editingId = linkedSignal<string, number | undefined>({
+    source: this.sessionId,
+    computation: () => undefined,
+  });
+  protected readonly editText = linkedSignal<string, string>({
+    source: this.sessionId,
+    computation: () => '',
+  });
+  private editOriginalText = '';
 
   protected readonly openCount = computed(
     () => this.comments().filter((c) => !c.resolved).length,
@@ -322,6 +1131,8 @@ export class CommentsPanel {
     },
   );
 
+  private readonly composerInput =
+    viewChild<ElementRef<HTMLTextAreaElement>>('composerInput');
   private readonly replyInput =
     viewChild<ElementRef<HTMLInputElement>>('replyInput');
   private readonly host = inject<ElementRef<HTMLElement>>(ElementRef);
@@ -333,6 +1144,55 @@ export class CommentsPanel {
     effect(() => {
       this.replyInput()?.nativeElement.focus();
     });
+    // Move focus into the composer whenever the host opens Annotations for a
+    // specific anchor (flow, detail field, or JSON selection).
+    effect(() => {
+      const req = this.focusComposerRequest();
+      if (req <= 0) return;
+      const focusComposer = (el: HTMLTextAreaElement | undefined) => {
+        if (!el) return;
+        // Avoid horizontal scroll while MatDrawer is still translated off-screen.
+        el.focus({preventScroll: true});
+        const body = this.host.nativeElement.querySelector(
+          '.comments-body',
+        ) as HTMLElement | null;
+        if (body) body.scrollTop = 0;
+      };
+      const existing = untracked(() => this.composerInput()?.nativeElement);
+      if (existing) {
+        focusComposer(existing);
+        return;
+      }
+      afterNextRender(
+        () => {
+          focusComposer(this.composerInput()?.nativeElement);
+        },
+        {injector: this.injector},
+      );
+    });
+    // Clear open delete/reply prompts if an external revision removed their
+    // thread (preventing stale prompts from attaching to a reused thread ID).
+    effect(() => {
+      const current = this.comments();
+      const delId = this.deletingId();
+      if (delId !== undefined && !current.some((c) => c.id === delId)) {
+        this.deletingId.set(undefined);
+      }
+      const repId = this.replyingId();
+      if (repId !== undefined && !current.some((c) => c.id === repId)) {
+        this.replyingId.set(undefined);
+        this.replyText.set('');
+      }
+      const editId = this.editingId();
+      if (editId !== undefined) {
+        const edited = current.find((c) => c.id === editId);
+        if (!edited || edited.text !== this.editOriginalText) {
+          this.editingId.set(undefined);
+          this.editText.set('');
+          this.editOriginalText = '';
+        }
+      }
+    });
   }
 
   /** Formats how long ago a comment or reply was written. */
@@ -340,10 +1200,28 @@ export class CommentsPanel {
     return formatTimeAgo(createdAtMs, Date.now());
   }
 
+  /** Returns the current in-memory threads displayed by the panel. */
+  currentThreads(): readonly CommentThread[] {
+    return this.comments();
+  }
+
+  /**
+   * Applies externally restored threads (for example from unified undo/redo)
+   * directly without round-tripping through `localStorage`.
+   */
+  applyExternalThreads(
+    threads: readonly CommentThread[],
+    saveFailed: boolean,
+  ): void {
+    this.comments.set(threads);
+    this.saveFailed.set(saveFailed);
+  }
+
   protected setFilter(filter: CommentFilter): void {
     if (filter === this.filter()) return;
     // Other threads come into view, so boxes opened on a thread must go.
     this.closeReplyBox();
+    this.cancelEditNote();
     this.deletingId.set(undefined);
     this.filter.set(filter);
   }
@@ -362,29 +1240,90 @@ export class CommentsPanel {
     this.draftText.set('');
     // The new thread is open, so leave the resolved threads to show it.
     this.setFilter('open');
+    const anchorInput = this.anchor();
+    const rawAnchor: AnnotationAnchor | undefined =
+      anchorInput?.annotation ??
+      (anchorInput?.event
+        ? {kind: 'event', event: anchorInput.event}
+        : undefined);
+    let typedAnchor = rawAnchor
+      ? normalizeAnnotationAnchor(rawAnchor)
+      : undefined;
+    let anchorOp = this.anchorLabel();
+    if (!anchorInput && !typedAnchor) {
+      const viewRange = this.getCurrentViewRange()?.();
+      if (
+        viewRange &&
+        Number.isFinite(viewRange.startUs) &&
+        Number.isFinite(viewRange.endUs) &&
+        viewRange.endUs > viewRange.startUs
+      ) {
+        typedAnchor = {
+          kind: 'view',
+          startUs: viewRange.startUs,
+          endUs: viewRange.endUs,
+        };
+        anchorOp = formatAnnotationLabel(typedAnchor);
+      }
+    }
+    const anchorEvent =
+      typedAnchor?.kind === 'event' ? typedAnchor.event : undefined;
     this.commitComments([
       {
-        id: maxThreadId(current) + 1,
+        id: allocateThreadId(current),
         author: 'You',
         initials: 'ME',
         createdAtMs: Date.now(),
-        anchorOp: this.anchorLabel(),
-        anchorEvent: this.anchor()?.event,
+        anchorOp,
+        ...(anchorEvent ? {anchorEvent} : {}),
+        ...(typedAnchor ? {anchor: typedAnchor} : {}),
         text,
         resolved: false,
         replies: [],
       },
       ...current,
     ]);
+    this.commentPosted.emit();
   }
 
+  protected readonly visibleCommentItems = computed(() =>
+    this.visibleComments().map((thread) => {
+      const anchor = getThreadAnchor(thread);
+      return {
+        thread,
+        anchor,
+        chipLabel:
+          thread.anchorOp || (anchor ? formatAnnotationLabel(anchor) : ''),
+        chipIcon: anchor ? annotationAnchorIcon(anchor.kind) : undefined,
+      };
+    }),
+  );
+
   protected locate(thread: CommentThread): void {
-    if (thread.anchorEvent) this.locateEvent.emit(thread.anchorEvent);
+    const anchor = getThreadAnchor(thread);
+    if (!anchor) return;
+    this.locateAnnotation.emit(anchor);
+  }
+
+  private hasOtherOpenThreadWithSameCanvasAnchor(
+    thread: CommentThread,
+    anchor: AnnotationAnchor,
+    threads: readonly CommentThread[],
+  ): boolean {
+    if (!isCanvasAnchor(anchor)) {
+      return false;
+    }
+    return threads.some((other) => {
+      if (other.id === thread.id || other.resolved) return false;
+      const otherAnchor = getThreadAnchor(other);
+      return isCanvasAnchor(otherAnchor) && canvasAnchorsMatch(anchor, otherAnchor);
+    });
   }
 
   protected toggleResolve(thread: CommentThread, event: Event): void {
     // Resolving or reopening moves the thread out of the current view.
     if (this.replyingId() === thread.id) this.closeReplyBox();
+    if (this.editingId() === thread.id) this.cancelEditNote();
     if (this.deletingId() === thread.id) this.deletingId.set(undefined);
     const index = this.visibleComments().findIndex((c) => c.id === thread.id);
     // Only the focus that leaves the view with the thread is moved. E.g. the
@@ -394,23 +1333,141 @@ export class CommentsPanel {
     const card =
       button instanceof HTMLElement ? button.closest('.comments-card') : null;
     const hadFocus = card?.contains(document.activeElement) ?? false;
-    this.commitComments(
-      this.comments().map((c) =>
-        c.id === thread.id ? {...c, resolved: !c.resolved} : c,
-      ),
+    const nextResolved = !thread.resolved;
+    const updated = this.comments().map((c) =>
+      c.id === thread.id ? {...c, resolved: nextResolved} : c,
     );
+    const anchor = getThreadAnchor(thread);
+    const shouldSyncCanvas = Boolean(
+      anchor &&
+        (anchor.kind === 'time_range' || anchor.kind === 'bookmark') &&
+        (!nextResolved ||
+          !this.hasOtherOpenThreadWithSameCanvasAnchor(
+            thread,
+            anchor,
+            updated,
+          )),
+    );
+    const resolvedAnchor =
+      shouldSyncCanvas && anchor ? {anchor, resolved: nextResolved} : undefined;
+    this.commitComments(updated, {resolvedAnchor});
+    if (resolvedAnchor) {
+      this.resolveAnnotation.emit(resolvedAnchor);
+    }
     if (hadFocus) this.focusAfterThreadLeft(index);
+  }
+
+  protected startDelete(thread: CommentThread): void {
+    if (this.editingId() === thread.id) this.cancelEditNote();
+    this.deletingId.set(thread.id);
   }
 
   protected deleteThread(thread: CommentThread): void {
     this.deletingId.set(undefined);
     if (this.replyingId() === thread.id) this.closeReplyBox();
-    this.commitComments(this.comments().filter((c) => c.id !== thread.id));
+    if (this.editingId() === thread.id) this.cancelEditNote();
+    const remaining = this.comments().filter((c) => c.id !== thread.id);
+    const anchor = getThreadAnchor(thread);
+    const shouldDeleteCanvas = Boolean(
+      anchor &&
+        !thread.resolved &&
+        !this.hasOtherOpenThreadWithSameCanvasAnchor(thread, anchor, remaining),
+    );
+    this.commitComments(remaining, {
+      deletedAnchor: shouldDeleteCanvas && anchor ? anchor : undefined,
+    });
+    if (shouldDeleteCanvas && anchor) {
+      this.deleteAnnotation.emit(anchor);
+    }
   }
 
   protected startReply(threadId: number): void {
+    this.cancelEditNote();
     this.replyingId.set(threadId);
     this.replyText.set('');
+  }
+
+  protected canClearNote(thread: CommentThread): boolean {
+    const anchor = getThreadAnchor(thread);
+    if (!isCanvasAnchor(anchor)) return false;
+    if (thread.replies.length > 0) return true;
+    if (thread.resolved) return false;
+    return this.isCanvasAnchorActive()?.(anchor) ?? true;
+  }
+
+  protected canSaveEditNote(thread: CommentThread): boolean {
+    return this.canClearNote(thread) || this.editText().trim().length > 0;
+  }
+
+  protected startEditNote(thread: CommentThread): void {
+    this.closeReplyBox();
+    this.deletingId.set(undefined);
+    this.editingId.set(thread.id);
+    this.editText.set(thread.text);
+    this.editOriginalText = thread.text;
+    afterNextRender(
+      () => {
+        const inputEl =
+          this.host.nativeElement.querySelector<HTMLTextAreaElement>(
+            '.comments-edit-note-input',
+          );
+        inputEl?.focus();
+        inputEl?.select();
+      },
+      {injector: this.injector},
+    );
+  }
+
+  protected cancelEditNote(restoreFocusThreadId?: number): void {
+    this.editingId.set(undefined);
+    this.editText.set('');
+    this.editOriginalText = '';
+    if (restoreFocusThreadId !== undefined) {
+      this.focusEditButton(restoreFocusThreadId);
+    }
+  }
+
+  protected onEditNoteEscape(event: Event, thread: CommentThread): void {
+    if (event instanceof KeyboardEvent && event.isComposing) return;
+    event.stopPropagation();
+    this.cancelEditNote(thread.id);
+  }
+
+  protected onEditNoteEnter(event: Event, thread: CommentThread): void {
+    if (
+      event instanceof KeyboardEvent &&
+      (event.isComposing || event.shiftKey)
+    ) {
+      return;
+    }
+    event.preventDefault();
+    this.saveEditNote(thread);
+  }
+
+  protected saveEditNote(thread: CommentThread): void {
+    const nextText = this.editText().trim();
+    if (!nextText && !this.canClearNote(thread)) {
+      return;
+    }
+    this.cancelEditNote(thread.id);
+    if (nextText === thread.text) return;
+    this.commitComments(
+      this.comments().map((c) =>
+        c.id === thread.id ? {...c, text: nextText} : c,
+      ),
+    );
+  }
+
+  private focusEditButton(threadId: number): void {
+    afterNextRender(
+      () => {
+        const target = this.host.nativeElement.querySelector<HTMLElement>(
+          `.comments-edit-note-btn[data-thread-id="${threadId}"], .comments-add-note-btn[data-thread-id="${threadId}"]`,
+        );
+        target?.focus();
+      },
+      {injector: this.injector},
+    );
   }
 
   /** Closes the reply box and moves the focus to the thread's Reply link. */
@@ -435,7 +1492,7 @@ export class CommentsPanel {
     const text = this.replyText().trim();
     if (!text) return;
     const reply: CommentReply = {
-      id: maxThreadId(this.comments()) + 1,
+      id: allocateThreadId(this.comments()),
       author: 'You',
       createdAtMs: Date.now(),
       text,
@@ -493,12 +1550,21 @@ export class CommentsPanel {
     );
   }
 
-  private commitComments(updated: readonly CommentThread[]): void {
+  private commitComments(
+    updated: readonly CommentThread[],
+    meta?: Pick<CommentsChangeEvent, 'deletedAnchor' | 'resolvedAnchor'>,
+  ): void {
+    const previous = this.comments();
     // Threads beyond the limit are dropped here, not only from storage, so
     // that the panel never shows a thread that is not stored.
-    const kept = updated.slice(0, MAX_STORED_THREADS);
+    const kept = trimStoredThreads(updated);
     this.comments.set(kept);
     this.saveFailed.set(!saveStoredComments(this.sessionId(), kept));
     this.openCountChange.emit(this.openCount());
+    this.commentsChanged.emit({
+      previous,
+      current: kept,
+      ...meta,
+    });
   }
 }

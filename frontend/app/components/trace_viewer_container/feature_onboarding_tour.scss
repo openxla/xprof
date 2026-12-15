@@ -1,3 +1,5 @@
+// Must match ONBOARDING_CLOSE_DURATION_MS in feature_onboarding_tour.ts.
+$close-duration: 320ms;
 $arrow-size: 14px;
 $card-width: 340px;
 $card-radius: 18px;
@@ -26,6 +28,10 @@ $card-radius: 18px;
   pointer-events: none;
   font-family: 'Google Sans Text', 'Google Sans', Roboto, sans-serif;
   color: var(--mat-sys-on-surface);
+
+  &.closing * {
+    pointer-events: none;
+  }
 }
 
 .sr-only {
@@ -48,9 +54,12 @@ $card-radius: 18px;
   background: color-mix(in srgb, var(--mat-sys-scrim) 42%, transparent);
   backdrop-filter: blur(1.5px) saturate(85%);
   pointer-events: auto;
-
   @include motion {
     transition: opacity 200ms ease;
+  }
+
+  .closing & {
+    opacity: 0;
   }
 }
 
@@ -65,6 +74,14 @@ $card-radius: 18px;
     0 0 0 6px color-mix(in srgb, var(--mat-sys-primary) 20%, transparent),
     0 0 24px 4px color-mix(in srgb, var(--mat-sys-primary) 24%, transparent);
   pointer-events: none;
+
+  @include motion {
+    transition: opacity 180ms ease;
+  }
+
+  .closing & {
+    opacity: 0;
+  }
 
   &::after {
     content: '';
@@ -102,11 +119,18 @@ $card-radius: 18px;
   pointer-events: auto;
   text-align: left;
   outline: none;
+  transform: translate(0, 0) scale(1);
+  will-change: transform;
 
   @include motion {
     transition:
       left 220ms cubic-bezier(0.2, 0, 0, 1),
-      top 220ms cubic-bezier(0.2, 0, 0, 1);
+      top 220ms cubic-bezier(0.2, 0, 0, 1),
+      transform $close-duration cubic-bezier(0.2, 0, 0, 1);
+  }
+
+  .closing & {
+    transform: translate(var(--close-tx, 0px), var(--close-ty, 0px)) scale(0.1);
   }
 
   &.no-transition {
@@ -116,7 +140,7 @@ $card-radius: 18px;
 
 .card-surface {
   position: relative;
-  padding: 12px 16px 16px;
+  overflow: hidden;
   box-sizing: border-box;
   max-height: calc(100vh - 24px);
   overflow-y: auto;
@@ -130,7 +154,26 @@ $card-radius: 18px;
       color-mix(in srgb, var(--mat-sys-outline-variant) 75%, transparent);
 
   @include motion {
+    transition:
+      border-radius 260ms cubic-bezier(0.2, 0, 0, 1),
+      background-color 200ms ease,
+      opacity 140ms linear;
     animation: tourCardIn 220ms cubic-bezier(0.2, 0, 0, 1) backwards;
+  }
+
+  // Morphs into a tinted pill and fades as the card lands on the Tour button.
+  .closing & {
+    border-radius: 999px;
+    background: color-mix(
+      in srgb,
+      var(--mat-sys-primary) 22%,
+      var(--mat-sys-surface-container-lowest)
+    );
+    opacity: 0;
+    transition-delay:
+      0ms,
+      0ms,
+      $close-duration - 140ms;
   }
 
   kbd {
@@ -146,6 +189,16 @@ $card-radius: 18px;
     font-weight: 500;
     line-height: 16px;
     text-align: center;
+  }
+}
+
+.card-content {
+  padding: 12px 16px 16px;
+  box-sizing: border-box;
+  transition: opacity 120ms ease;
+
+  .closing & {
+    opacity: 0;
   }
 }
 
@@ -172,6 +225,11 @@ $card-radius: 18px;
   background: var(--mat-sys-surface-container-lowest);
   transform: rotate(45deg);
   pointer-events: none;
+  transition: opacity 120ms ease;
+
+  .closing & {
+    opacity: 0;
+  }
 
   .onboarding-card[data-side='bottom'] & {
     top: -$arrow-size * 0.5;

@@ -78,6 +78,7 @@ import {
   formatHloArgsForJsonTree,
   prettyPrintHloStackTrace,
 } from './hlo_pretty_printer';
+import {ButtonKeyboardActivationDirective} from './button_keyboard_activation';
 import {
   RightSidePanelRail,
   type RightSidePanelTab,
@@ -543,6 +544,12 @@ const TUTORIALS = Object.freeze([
 // The interval at which to rotate the tutorials.
 const TUTORIAL_ROTATION_INTERVAL_MS = 3_000;
 
+/**
+ * Duration (ms) to keep `.pulsing` on the toolbar Tour button after the tour
+ * shrinks into it, matching the CSS pulse delay (180ms) + duration (900ms).
+ */
+const TOUR_BUTTON_PULSE_MS = 1_100;
+
 declare interface TrackView extends Element {
   onEndPanScan_(event: Event): void;
   onEndSelection_(event: Event): void;
@@ -597,6 +604,7 @@ declare interface TfTraceViewer {
     MatTooltipModule,
     NgxJsonViewerModule,
     CommentsPanel,
+    ButtonKeyboardActivationDirective,
     RightSidePanelRail,
   ],
 })
@@ -1239,6 +1247,8 @@ export class TraceViewerContainer
   }
 
   showFeatureOnboarding = false;
+  isReplayOnboarding = false;
+  isTourButtonPulsing = false;
   onboardingSteps: readonly FeatureOnboardingStep[] = [];
   private hasTriggeredFeatureOnboarding = false;
   private hasReachedIdle = false;
@@ -1247,6 +1257,9 @@ export class TraceViewerContainer
    * `onSettingsDialogClosed()` callback can resume the remaining steps.
    */
   private resumeTourAfterSettings = false;
+  private pendingReplayResumeSteps: readonly FeatureOnboardingStep[] | null =
+    null;
+  private tourButtonPulseTimer?: ReturnType<typeof setTimeout>;
   private readonly TIMING_PROMPTED_STORAGE_KEY =
     'trace_viewer_timing_prompted_v2';
   private readonly COLOR_PALETTE_PROMPTED_STORAGE_KEY =
@@ -1366,6 +1379,7 @@ export class TraceViewerContainer
   }
 
   ngOnDestroy() {
+    clearTimeout(this.tourButtonPulseTimer);
     this.stickyTitleObserver?.disconnect();
     window.removeEventListener(
       'timeline-player-redraw-request',
@@ -1436,8 +1450,10 @@ export class TraceViewerContainer
         this.hasTriggeredFeatureOnboarding = false;
       }
       this.showFeatureOnboarding = false;
+      this.isReplayOnboarding = false;
       this.hasReachedIdle = false;
       this.resumeTourAfterSettings = false;
+      this.pendingReplayResumeSteps = null;
     } else if (
       changes['enableFeatureOnboarding'] &&
       !this.enableFeatureOnboarding
@@ -1448,6 +1464,7 @@ export class TraceViewerContainer
         this.hasTriggeredFeatureOnboarding = false;
       }
       this.showFeatureOnboarding = false;
+      this.isReplayOnboarding = false;
     } else if (
       (changes['enableFeatureOnboarding'] && this.enableFeatureOnboarding) ||
       isEnteringV2
@@ -1750,7 +1767,9 @@ export class TraceViewerContainer
       }
       this.hasReachedIdle = false;
       this.showFeatureOnboarding = false;
+      this.isReplayOnboarding = false;
       this.resumeTourAfterSettings = false;
+      this.pendingReplayResumeSteps = null;
     }
     this.cdRef.markForCheck();
   };
@@ -1951,8 +1970,45 @@ export class TraceViewerContainer
     );
   }
 
-  onFeatureOnboardingClosed(): void {
+  replayFeatureOnboarding(): void {
+    this.onboardingSteps = this.buildEnabledOnboardingSteps();
+    if (this.onboardingSteps.length === 0) return;
+    // Exit fullscreen first so sibling header targets (e.g. Settings button)
+    // and modal dialogs remain reachable and visible above the tour.
+    if (document.fullscreenElement && typeof document.exitFullscreen === 'function') {
+      void document.exitFullscreen().catch(() => {});
+    }
+    this.hasTriggeredFeatureOnboarding = true;
+    this.resumeTourAfterSettings = false;
+    this.pendingReplayResumeSteps = null;
+    clearTimeout(this.tourButtonPulseTimer);
+    this.isTourButtonPulsing = false;
+    this.isReplayOnboarding = true;
+    this.showFeatureOnboarding = true;
+    this.cdRef.markForCheck();
+  }
+
+  onFeatureOnboardingClosed(shouldPulse = true): void {
+    if (!shouldPulse && this.isReplayOnboarding) {
+      const remaining =
+        this.featureOnboardingTour?.remainingStepsAfterCurrent ?? [];
+      this.pendingReplayResumeSteps = remaining.length > 0 ? remaining : null;
+    } else {
+      this.pendingReplayResumeSteps = null;
+    }
     this.showFeatureOnboarding = false;
+    this.isReplayOnboarding = false;
+    clearTimeout(this.tourButtonPulseTimer);
+    if (shouldPulse) {
+      this.isTourButtonPulsing = true;
+      this.tourButtonPulseTimer = setTimeout(() => {
+        this.isTourButtonPulsing = false;
+        this.cdRef.markForCheck();
+      }, TOUR_BUTTON_PULSE_MS);
+    } else {
+      this.isTourButtonPulsing = false;
+    }
+    this.cdRef.markForCheck();
   }
 
   onFeatureOnboardingAction(step: FeatureOnboardingStep): void {
@@ -1961,15 +2017,16 @@ export class TraceViewerContainer
   }
 
   /**
-   * Resumes remaining unseen onboarding steps when Settings closes after being
-   * opened mid-tour (via a step action button, Settings button, or `;`).
+   * Resumes remaining onboarding steps when Settings closes after being opened
+   * mid-tour (via a step action button, Settings button, or `;`), including
+   * replayed tours whose steps were already marked seen.
    */
   onSettingsDialogClosed(): void {
     const shouldResume = this.resumeTourAfterSettings;
     this.resumeTourAfterSettings = false;
-    // Re-arm when resuming mid-tour; otherwise still invoke
-    // `maybeTriggerFeatureOnboarding()` in case Settings was open when IDLE
-    // arrived (without re-triggering for users who already saw the tour).
+    // Re-arm when resuming mid-tour (including replayed tours); otherwise still
+    // invoke `maybeTriggerFeatureOnboarding()` in case Settings was open when
+    // IDLE arrived.
     if (shouldResume) {
       this.hasTriggeredFeatureOnboarding = false;
     }
@@ -1993,6 +2050,7 @@ export class TraceViewerContainer
     }
     if (this.showFeatureOnboarding) {
       this.showFeatureOnboarding = false;
+      this.isReplayOnboarding = false;
       this.cdRef.markForCheck();
     }
     return activeStepId;
@@ -2010,6 +2068,14 @@ export class TraceViewerContainer
       return;
     }
     this.hasTriggeredFeatureOnboarding = true;
+    const replaySteps = this.pendingReplayResumeSteps;
+    this.pendingReplayResumeSteps = null;
+    if (replaySteps && replaySteps.length > 0) {
+      this.onboardingSteps = replaySteps;
+      this.isReplayOnboarding = true;
+      this.showFeatureOnboarding = true;
+      return;
+    }
     if (this.onboardingSteps.length === 0) {
       this.onboardingSteps = this.buildEnabledOnboardingSteps();
     }

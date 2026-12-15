@@ -36,6 +36,8 @@ import {MatMenuModule} from '@angular/material/menu';
 import {MatTooltipModule} from '@angular/material/tooltip';
 import {ButtonKeyboardActivationDirective} from './button_keyboard_activation';
 
+import {formatTimeUs} from './time_utils';
+
 /** Which threads the Comments panel lists. */
 export type CommentFilter = 'open' | 'resolved';
 
@@ -80,12 +82,99 @@ export declare interface CommentAnchorEvent {
   readonly trackName?: string;
 }
 
-/** What a new comment is anchored to: the event selected on the timeline. */
-export interface CommentAnchor {
-  /** Name shown on the comment, e.g. the HLO op name of the event. */
-  readonly label: string;
+/**
+ * Typed anchor for a timeline annotation.
+ *
+ * Part of the JSON stored in `localStorage`, so each variant is a `declare
+ * interface` to keep its property names from being renamed by the compiler.
+ */
+export declare interface EventAnnotationAnchor {
+  readonly kind: 'event';
   readonly event: CommentAnchorEvent;
 }
+
+/** Selected time range on the timeline. */
+export declare interface TimeRangeAnnotationAnchor {
+  readonly kind: 'time_range';
+  readonly startUs: number;
+  readonly endUs: number;
+}
+
+/** Vertical bookmark dropped at a timestamp on the timeline. */
+export declare interface BookmarkAnnotationAnchor {
+  readonly kind: 'bookmark';
+  readonly timeUs: number;
+}
+
+/** Visible viewport time range captured when posting with nothing selected. */
+export declare interface ViewAnnotationAnchor {
+  readonly kind: 'view';
+  readonly startUs: number;
+  readonly endUs: number;
+}
+
+/** Flow edge between two timeline events picked from the details drawer. */
+export declare interface FlowAnnotationAnchor {
+  readonly kind: 'flow';
+  readonly direction: 'incoming' | 'outgoing';
+  readonly fromEvent: CommentAnchorEvent;
+  readonly toEvent: CommentAnchorEvent;
+}
+
+/** Specific field or selected JSON snippet in an event's details view. */
+export declare interface DetailFieldAnnotationAnchor {
+  readonly kind: 'detail_field';
+  readonly event: CommentAnchorEvent;
+  readonly field: string;
+  readonly snippet?: string;
+}
+
+/** Box-selected time span in Select mode. */
+export declare interface RegionAnnotationAnchor {
+  readonly kind: 'region';
+  readonly startUs: number;
+  readonly endUs: number;
+  readonly eventCount: number;
+}
+
+/** Counter sample clicked on a counter track. */
+export declare interface CounterAnnotationAnchor {
+  readonly kind: 'counter';
+  readonly name: string;
+  readonly timeUs: number;
+  readonly value: number;
+  readonly valueFormatted: string;
+  readonly pid?: number;
+}
+
+/** Discriminated union of all annotation anchor targets. */
+export type AnnotationAnchor =
+  | EventAnnotationAnchor
+  | TimeRangeAnnotationAnchor
+  | BookmarkAnnotationAnchor
+  | ViewAnnotationAnchor
+  | FlowAnnotationAnchor
+  | DetailFieldAnnotationAnchor
+  | RegionAnnotationAnchor
+  | CounterAnnotationAnchor;
+
+/** Discriminant tag of an `AnnotationAnchor`. */
+export type AnnotationAnchorKind = AnnotationAnchor['kind'];
+
+/** What a new comment or annotation is anchored to. */
+export type CommentAnchor =
+  | {
+      /** Name shown on the annotation, e.g. the HLO op name of the event. */
+      readonly label: string;
+      readonly event: CommentAnchorEvent;
+      readonly annotation?: never;
+    }
+  | {
+      /** Name shown on the annotation, e.g. a formatted range or flow label. */
+      readonly label: string;
+      readonly annotation: AnnotationAnchor;
+      readonly event?: never;
+    };
 
 /**
  * Timeline comment thread anchored to an operation or trace view.
@@ -101,6 +190,8 @@ export declare interface CommentThread {
   readonly anchorOp: string;
   /** The event the comment is anchored to, if it is anchored to one. */
   readonly anchorEvent?: CommentAnchorEvent;
+  /** Typed annotation anchor; takes precedence over legacy `anchorEvent`. */
+  readonly anchor?: AnnotationAnchor;
   readonly text: string;
   readonly resolved: boolean;
   readonly replies: readonly CommentReply[];
@@ -165,34 +256,237 @@ function isCommentReply(value: unknown): value is CommentReply {
   );
 }
 
+function isFiniteNumber(value: unknown): value is number {
+  return typeof value === 'number' && Number.isFinite(value);
+}
+
 function isCommentAnchorEvent(value: unknown): value is CommentAnchorEvent {
   if (!value || typeof value !== 'object') return false;
   const e = value as Record<string, unknown>;
   return (
     typeof e['name'] === 'string' &&
-    typeof e['startUs'] === 'number' &&
-    typeof e['durationUs'] === 'number' &&
-    (e['pid'] === undefined || typeof e['pid'] === 'number') &&
+    isFiniteNumber(e['startUs']) &&
+    isFiniteNumber(e['durationUs']) &&
+    (e['pid'] === undefined || isFiniteNumber(e['pid'])) &&
     (e['trackName'] === undefined || typeof e['trackName'] === 'string')
   );
 }
 
-function isCommentThread(value: unknown): value is CommentThread {
+function isAnnotationAnchor(value: unknown): value is AnnotationAnchor {
   if (!value || typeof value !== 'object') return false;
+  const a = value as Record<string, unknown>;
+  switch (a['kind']) {
+    case 'event':
+      return isCommentAnchorEvent(a['event']);
+    case 'time_range':
+    case 'view':
+      return (
+        isFiniteNumber(a['startUs']) &&
+        isFiniteNumber(a['endUs']) &&
+        a['startUs'] < a['endUs']
+      );
+    case 'bookmark':
+      return isFiniteNumber(a['timeUs']);
+    case 'flow':
+      return (
+        (a['direction'] === 'incoming' || a['direction'] === 'outgoing') &&
+        isCommentAnchorEvent(a['fromEvent']) &&
+        isCommentAnchorEvent(a['toEvent'])
+      );
+    case 'detail_field':
+      return (
+        isCommentAnchorEvent(a['event']) &&
+        typeof a['field'] === 'string' &&
+        (a['snippet'] === undefined || typeof a['snippet'] === 'string')
+      );
+    case 'region':
+      return (
+        isFiniteNumber(a['startUs']) &&
+        isFiniteNumber(a['endUs']) &&
+        a['startUs'] <= a['endUs'] &&
+        isFiniteNumber(a['eventCount']) &&
+        Number.isInteger(a['eventCount']) &&
+        a['eventCount'] >= 0
+      );
+    case 'counter':
+      return (
+        typeof a['name'] === 'string' &&
+        isFiniteNumber(a['timeUs']) &&
+        isFiniteNumber(a['value']) &&
+        typeof a['valueFormatted'] === 'string' &&
+        (a['pid'] === undefined || isFiniteNumber(a['pid']))
+      );
+    default:
+      return false;
+  }
+}
+
+function parseStoredCommentThread(value: unknown): CommentThread | undefined {
+  if (!value || typeof value !== 'object') return undefined;
   const t = value as Record<string, unknown>;
-  return (
-    typeof t['id'] === 'number' &&
-    typeof t['author'] === 'string' &&
-    typeof t['initials'] === 'string' &&
-    typeof t['createdAtMs'] === 'number' &&
-    typeof t['anchorOp'] === 'string' &&
-    (t['anchorEvent'] === undefined ||
-      isCommentAnchorEvent(t['anchorEvent'])) &&
-    typeof t['text'] === 'string' &&
-    typeof t['resolved'] === 'boolean' &&
-    Array.isArray(t['replies']) &&
-    t['replies'].every(isCommentReply)
-  );
+  if (
+    typeof t['id'] !== 'number' ||
+    typeof t['author'] !== 'string' ||
+    typeof t['initials'] !== 'string' ||
+    typeof t['createdAtMs'] !== 'number' ||
+    typeof t['anchorOp'] !== 'string' ||
+    (t['anchorEvent'] !== undefined &&
+      !isCommentAnchorEvent(t['anchorEvent'])) ||
+    typeof t['text'] !== 'string' ||
+    typeof t['resolved'] !== 'boolean' ||
+    !Array.isArray(t['replies']) ||
+    !t['replies'].every(isCommentReply)
+  ) {
+    return undefined;
+  }
+  const anchor = isAnnotationAnchor(t['anchor']) ? t['anchor'] : undefined;
+  const anchorEvent = isCommentAnchorEvent(t['anchorEvent'])
+    ? t['anchorEvent']
+    : undefined;
+  return {
+    id: t['id'],
+    author: t['author'],
+    initials: t['initials'],
+    createdAtMs: t['createdAtMs'],
+    anchorOp: t['anchorOp'],
+    ...(anchorEvent ? {anchorEvent} : {}),
+    ...(anchor ? {anchor} : {}),
+    text: t['text'],
+    resolved: t['resolved'],
+    replies: t['replies'],
+  };
+}
+
+/**
+ * Returns the typed anchor of `thread`, synthesizing an `'event'` anchor from
+ * legacy `anchorEvent` records when `anchor` is absent.
+ */
+export function getThreadAnchor(
+  thread: CommentThread,
+): AnnotationAnchor | undefined {
+  if (thread.anchor) return thread.anchor;
+  if (thread.anchorEvent) {
+    return {kind: 'event', event: thread.anchorEvent};
+  }
+  return undefined;
+}
+
+/** Normalizes reversed range bounds and rejects anchors failing validation. */
+function normalizeAnnotationAnchor(
+  anchor: AnnotationAnchor,
+): AnnotationAnchor | undefined {
+  let candidate: AnnotationAnchor = anchor;
+  if (
+    (anchor.kind === 'time_range' ||
+      anchor.kind === 'view' ||
+      anchor.kind === 'region') &&
+    anchor.startUs > anchor.endUs
+  ) {
+    candidate = {...anchor, startUs: anchor.endUs, endUs: anchor.startUs};
+  }
+  return isAnnotationAnchor(candidate) ? candidate : undefined;
+}
+
+/** Formats two range endpoints with enough precision to keep them distinct. */
+function formatDistinctRangeEndpoints(
+  startUs: number,
+  endUs: number,
+): [string, string] {
+  const spanUs = Math.abs(endUs - startUs);
+  let minDigits = 2;
+  if (spanUs > 0) {
+    const maxAbs = Math.max(Math.abs(startUs), Math.abs(endUs));
+    const unitScale = maxAbs >= 1_000_000 ? 1_000_000 : maxAbs >= 1_000 ? 1_000 : 1;
+    const needed = Math.ceil(-Math.log10(spanUs / unitScale));
+    if (Number.isFinite(needed)) {
+      minDigits = Math.min(6, Math.max(2, needed));
+    }
+  }
+  for (let digits = minDigits; digits <= 6; digits++) {
+    const startStr = formatTimeUs(startUs, digits);
+    const endStr = formatTimeUs(endUs, digits);
+    if (startUs === endUs || startStr !== endStr) {
+      return [startStr, endStr];
+    }
+  }
+  return [formatTimeUs(startUs, 6), formatTimeUs(endUs, 6)];
+}
+
+/** Maximum displayed character length of an inline detail/JSON snippet. */
+export const MAX_SNIPPET_LENGTH = 48;
+
+/** Returns a concise automatic label describing `anchor`. */
+export function formatAnnotationLabel(anchor: AnnotationAnchor): string {
+  switch (anchor.kind) {
+    case 'event':
+      return anchor.event.name;
+    case 'time_range': {
+      const start = Math.min(anchor.startUs, anchor.endUs);
+      const end = Math.max(anchor.startUs, anchor.endUs);
+      const [startStr, endStr] = formatDistinctRangeEndpoints(start, end);
+      return `${startStr} - ${endStr} (${formatTimeUs(end - start)})`;
+    }
+    case 'bookmark':
+      return `Bookmark @ ${formatTimeUs(anchor.timeUs, 4)}`;
+    case 'view': {
+      const start = Math.min(anchor.startUs, anchor.endUs);
+      const end = Math.max(anchor.startUs, anchor.endUs);
+      const [startStr, endStr] = formatDistinctRangeEndpoints(start, end);
+      return `View ${startStr} - ${endStr} (${formatTimeUs(end - start)})`;
+    }
+    case 'flow':
+      return `${anchor.fromEvent.name} -> ${anchor.toEvent.name}`;
+    case 'detail_field': {
+      const base = `${anchor.event.name} · ${anchor.field}`;
+      if (!anchor.snippet) return base;
+      const trimmed = anchor.snippet.trim();
+      if (!trimmed) return base;
+      const snippet =
+        trimmed.length > MAX_SNIPPET_LENGTH
+          ? `${trimmed.slice(0, MAX_SNIPPET_LENGTH - 3)}...`
+          : trimmed;
+      return `${base}: ${snippet}`;
+    }
+    case 'region': {
+      const start = Math.min(anchor.startUs, anchor.endUs);
+      const end = Math.max(anchor.startUs, anchor.endUs);
+      const [startStr, endStr] = formatDistinctRangeEndpoints(start, end);
+      const unit = anchor.eventCount === 1 ? 'event' : 'events';
+      return `${startStr} - ${endStr} (${anchor.eventCount} ${unit})`;
+    }
+    case 'counter':
+      return `${anchor.name} @ ${formatTimeUs(anchor.timeUs, 4)} = ${anchor.valueFormatted}`;
+    default: {
+      const exhaustive: never = anchor;
+      return exhaustive;
+    }
+  }
+}
+
+/** Returns the Material icon name for an annotation anchor kind. */
+export function annotationAnchorIcon(kind: AnnotationAnchorKind): string {
+  switch (kind) {
+    case 'event':
+      return 'chat_bubble_outline';
+    case 'time_range':
+      return 'fit_width';
+    case 'bookmark':
+      return 'flag';
+    case 'view':
+      return 'grid_view';
+    case 'flow':
+      return 'arrow_forward';
+    case 'detail_field':
+      return 'description';
+    case 'region':
+      return 'view_timeline';
+    case 'counter':
+      return 'monitoring';
+    default: {
+      const exhaustive: never = kind;
+      return exhaustive;
+    }
+  }
 }
 
 /** Loads persisted comments for a trace session from localStorage. */
@@ -203,7 +497,12 @@ export function loadStoredComments(sessionId: string): CommentThread[] {
   try {
     const parsed: unknown = JSON.parse(raw);
     if (!Array.isArray(parsed)) return [];
-    return parsed.filter(isCommentThread);
+    const threads: CommentThread[] = [];
+    for (const item of parsed) {
+      const thread = parseStoredCommentThread(item);
+      if (thread) threads.push(thread);
+    }
+    return threads;
   } catch {
     return [];
   }
@@ -362,6 +661,17 @@ export class CommentsPanel {
     this.draftText.set('');
     // The new thread is open, so leave the resolved threads to show it.
     this.setFilter('open');
+    const anchorInput = this.anchor();
+    const rawAnchor: AnnotationAnchor | undefined =
+      anchorInput?.annotation ??
+      (anchorInput?.event
+        ? {kind: 'event', event: anchorInput.event}
+        : undefined);
+    const typedAnchor = rawAnchor
+      ? normalizeAnnotationAnchor(rawAnchor)
+      : undefined;
+    const anchorEvent =
+      typedAnchor?.kind === 'event' ? typedAnchor.event : undefined;
     this.commitComments([
       {
         id: maxThreadId(current) + 1,
@@ -369,7 +679,8 @@ export class CommentsPanel {
         initials: 'ME',
         createdAtMs: Date.now(),
         anchorOp: this.anchorLabel(),
-        anchorEvent: this.anchor()?.event,
+        ...(anchorEvent ? {anchorEvent} : {}),
+        ...(typedAnchor ? {anchor: typedAnchor} : {}),
         text,
         resolved: false,
         replies: [],

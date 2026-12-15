@@ -31,6 +31,7 @@ from etils import epath
 
 
 EVENTS_TABLE: Final[str] = "events"
+PERF_COUNTERS_TABLE: Final[str] = "perf_counters"
 
 
 class ArrowCompressionType(enum.Enum):
@@ -77,7 +78,8 @@ class TableExport:
   """Description of a single table to export from an XSpace trace file.
 
   Attributes:
-    table_name: Name of the table to export (e.g. `EVENTS_TABLE`).
+    table_name: Name of the table to export (e.g. `EVENTS_TABLE` or
+      `PERF_COUNTERS_TABLE`).
     output_path: Destination path for the generated `.parquet` file.
     skip_if_empty: If True, omit writing a Parquet file when the table has zero
       records. A pre-existing file at `output_path` may still be overwritten and
@@ -371,6 +373,7 @@ __all__ = [
     # go/keep-sorted start
     "ArrowCompressionType",
     "EVENTS_TABLE",
+    "PERF_COUNTERS_TABLE",
     "ParquetExportOptions",
     "TableExport",
     "xspace_to_parquet",

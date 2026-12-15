@@ -34,7 +34,7 @@ EXPORT_C void XProfEventsDbFreeString(char* str);
 
 // Describes a single table to export from an XSpace trace file.
 typedef struct XProfEventsDbTableExport {
-  const char* table_name;   // in: table identifier (e.g. "events")
+  const char* table_name;   // in: table identifier ("events", "perf_counters")
   const char* output_path;  // in: destination path for the `.parquet` file
   bool skip_if_empty;       // in: omit output if zero records are written
   uint64_t record_count;    // out: number of records written to this table

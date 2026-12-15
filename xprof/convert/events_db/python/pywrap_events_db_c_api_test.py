@@ -28,6 +28,10 @@ from xprof.convert.events_db.python import pywrap_events_db_c_api as events_db
 _TEST_DATA_PATH = (
     "org_xprof/xprof/convert/events_db/python/test_data/test.xplane.pb"
 )
+_PERF_COUNTERS_TEST_DATA_PATH = (
+    "org_xprof/xprof/convert/events_db/python/test_data/"
+    "perf_counters.xplane.pb"
+)
 
 
 class ParquetExportOptionsTest(parameterized.TestCase):
@@ -247,6 +251,13 @@ def _test_xspace_path() -> str:
   return path
 
 
+@functools.cache
+def _perf_counters_xspace_path() -> str:
+  path = runfiles.Create().Rlocation(_PERF_COUNTERS_TEST_DATA_PATH)
+  assert path is not None
+  return path
+
+
 class TableExportTest(parameterized.TestCase):
 
   def test_defaults_and_frozen(self):
@@ -442,6 +453,105 @@ class XSpaceToParquetTablesTest(parameterized.TestCase):
           ),
       )
     self.assertFalse(os.path.exists(output_path))
+
+  def test_perf_counters_table_export_with_counters(self):
+    tmpdir = self.create_tempdir().full_path
+    events_solo = os.path.join(tmpdir, "events_solo.parquet")
+    counters_solo = os.path.join(tmpdir, "counters_solo.parquet")
+    events_both = os.path.join(tmpdir, "events_both.parquet")
+    counters_both = os.path.join(tmpdir, "counters_both.parquet")
+    opts = events_db.ParquetExportOptions(
+        compression_type=events_db.ArrowCompressionType.UNCOMPRESSED
+    )
+
+    (solo_events_count,) = events_db.xspace_to_parquet_tables(
+        input_path=_perf_counters_xspace_path(),
+        tables=(
+            events_db.TableExport(
+                table_name=events_db.EVENTS_TABLE,
+                output_path=events_solo,
+            ),
+        ),
+        options=opts,
+    )
+    (solo_counters_count,) = events_db.xspace_to_parquet_tables(
+        input_path=_perf_counters_xspace_path(),
+        tables=(
+            events_db.TableExport(
+                table_name=events_db.PERF_COUNTERS_TABLE,
+                output_path=counters_solo,
+                skip_if_empty=True,
+            ),
+        ),
+        options=opts,
+    )
+    combined_counts = events_db.xspace_to_parquet_tables(
+        input_path=_perf_counters_xspace_path(),
+        tables=(
+            events_db.TableExport(
+                table_name=events_db.EVENTS_TABLE,
+                output_path=events_both,
+            ),
+            events_db.TableExport(
+                table_name=events_db.PERF_COUNTERS_TABLE,
+                output_path=counters_both,
+                skip_if_empty=True,
+            ),
+        ),
+        options=opts,
+    )
+
+    self.assertEqual(solo_counters_count, 2)
+    self.assertEqual(combined_counts, (solo_events_count, solo_counters_count))
+    with open(counters_both, "rb") as f:
+      content = f.read()
+    self.assertTrue(content.startswith(b"PAR1"))
+    self.assertTrue(content.endswith(b"PAR1"))
+    self.assertIn(b"cpu_utilization", content)
+    self.assertIn(b"sm_cycles", content)
+
+  def test_perf_counters_skipped_when_absent(self):
+    tmpdir = self.create_tempdir().full_path
+    events_path = os.path.join(tmpdir, "events.parquet")
+    counters_path = os.path.join(tmpdir, "counters.parquet")
+    counts = events_db.xspace_to_parquet_tables(
+        input_path=_test_xspace_path(),
+        tables=(
+            events_db.TableExport(
+                table_name=events_db.EVENTS_TABLE,
+                output_path=events_path,
+            ),
+            events_db.TableExport(
+                table_name=events_db.PERF_COUNTERS_TABLE,
+                output_path=counters_path,
+                skip_if_empty=True,
+            ),
+        ),
+    )
+    self.assertLen(counts, 2)
+    self.assertGreater(counts[0], 0)
+    self.assertEqual(counts[1], 0)
+    self.assertTrue(os.path.exists(events_path))
+    self.assertFalse(os.path.exists(counters_path))
+
+  def test_rejects_duplicate_output_path_across_tables(self):
+    shared_out = os.path.join(self.create_tempdir().full_path, "same.parquet")
+    with self.assertRaisesRegex(RuntimeError, "Duplicate output_path"):
+      events_db.xspace_to_parquet_tables(
+          input_path=_perf_counters_xspace_path(),
+          tables=(
+              events_db.TableExport(
+                  table_name=events_db.EVENTS_TABLE,
+                  output_path=shared_out,
+              ),
+              events_db.TableExport(
+                  table_name=events_db.PERF_COUNTERS_TABLE,
+                  output_path=shared_out,
+                  skip_if_empty=True,
+              ),
+          ),
+      )
+    self.assertFalse(os.path.exists(shared_out))
 
 
 if __name__ == "__main__":

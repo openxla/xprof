@@ -12,6 +12,7 @@ limitations under the License.
 
 #include "xprof/convert/events_db/python/pywrap_events_db_c_api.h"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -35,6 +36,7 @@ limitations under the License.
 #include "xla/tsl/platform/statusor.h"
 #include "tsl/profiler/protobuf/xplane.pb.h"
 #include "xprof/convert/events_db/parquet_record_consumer.h"
+#include "xprof/convert/events_db/perf_counter_parser.h"
 #include "xprof/convert/events_db/record_consumer.h"  // IWYU pragma: keep
 #include "xprof/convert/events_db/schema.h"
 #include "xprof/convert/events_db/xspace_parser.h"
@@ -43,21 +45,37 @@ limitations under the License.
 namespace {
 
 constexpr char kEventsTableName[] = "events";
+constexpr char kPerfCountersTableName[] = "perf_counters";
 
 enum class TableKind {
   kEvents,
+  kPerfCounters,
 };
 
 struct TableRequest {
   TableKind kind;
   std::string_view output_path;
   bool skip_if_empty;
+  size_t input_index;
 };
 
 absl::StatusOr<TableKind> ParseTableName(absl::string_view table_name) {
   if (table_name == kEventsTableName) return TableKind::kEvents;
+  if (table_name == kPerfCountersTableName) return TableKind::kPerfCounters;
   return absl::InvalidArgumentError(
       absl::StrCat("Unknown table_name: '", table_name, "'."));
+}
+
+// Tables that mutate `XSpace` in place (such as `events`, which runs event
+// grouping) must execute after read-only tables.
+bool MutatesXSpace(TableKind kind) {
+  switch (kind) {
+    case TableKind::kPerfCounters:
+      return false;
+    case TableKind::kEvents:
+      return true;
+  }
+  return true;
 }
 
 // Returns a heap-allocated copy of the status message, or nullptr if ok.
@@ -124,6 +142,33 @@ absl::StatusOr<uint64_t> ExportEventsTable(
   return record_count;
 }
 
+absl::StatusOr<uint64_t> ExportPerfCountersTable(
+    const tensorflow::profiler::XSpace& xspace, std::string_view output_path,
+    const xprof::events_db::ParquetExportOptions& options, bool skip_if_empty) {
+  if (skip_if_empty && !xprof::events_db::HasPerfCounterEvents(xspace)) {
+    return 0;
+  }
+  uint64_t record_count = 0;
+  {
+    xprof::events_db::Schema schema;
+    const std::vector<xprof::events_db::ColumnSpec> columns =
+        xprof::events_db::PerfCounterColumns(schema);
+    TF_ASSIGN_OR_RETURN(
+        xprof::events_db::ParquetRecordConsumer consumer,
+        xprof::events_db::ParquetRecordConsumer::Build(
+            columns, absl::string_view(output_path.data(), output_path.size()),
+            options));
+    TF_RETURN_IF_ERROR(
+        xprof::events_db::ParsePerfCounters(xspace, schema, consumer).status());
+    record_count = consumer.record_count();
+  }
+  if (skip_if_empty && record_count == 0) {
+    TF_RETURN_IF_ERROR(
+        tsl::Env::Default()->DeleteFile(std::string(output_path)));
+  }
+  return record_count;
+}
+
 absl::Status XProfEventsDbXSpaceToParquetTablesImpl(
     const char* input_path, XProfEventsDbTableExport* tables,
     uint32_t num_tables, uint32_t batch_size, const char* compression_type,
@@ -167,7 +212,8 @@ absl::Status XProfEventsDbXSpaceToParquetTablesImpl(
       return absl::InvalidArgumentError(
           absl::StrCat("Duplicate table_name: '", entry.table_name, "'."));
     }
-    requests.push_back(TableRequest{kind, output_path, entry.skip_if_empty});
+    requests.push_back(TableRequest{kind, output_path, entry.skip_if_empty,
+                                    static_cast<size_t>(i)});
   }
 
   TF_ASSIGN_OR_RETURN(
@@ -178,8 +224,11 @@ absl::Status XProfEventsDbXSpaceToParquetTablesImpl(
   tensorflow::profiler::XSpace xspace;
   TF_RETURN_IF_ERROR(xprof::ReadBinaryProto(input_path, &xspace));
 
-  for (size_t i = 0; i < requests.size(); ++i) {
-    const TableRequest& req = requests[i];
+  std::stable_partition(
+      requests.begin(), requests.end(),
+      [](const TableRequest& req) { return !MutatesXSpace(req.kind); });
+
+  for (const TableRequest& req : requests) {
     uint64_t record_count = 0;
     switch (req.kind) {
       case TableKind::kEvents: {
@@ -189,8 +238,15 @@ absl::Status XProfEventsDbXSpaceToParquetTablesImpl(
                               req.skip_if_empty));
         break;
       }
+      case TableKind::kPerfCounters: {
+        TF_ASSIGN_OR_RETURN(
+            record_count,
+            ExportPerfCountersTable(xspace, req.output_path, options,
+                                    req.skip_if_empty));
+        break;
+      }
     }
-    tables[i].record_count = record_count;
+    tables[req.input_index].record_count = record_count;
   }
 
   return absl::OkStatus();

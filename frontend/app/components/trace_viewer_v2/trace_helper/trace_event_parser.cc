@@ -601,6 +601,56 @@ EMSCRIPTEN_BINDINGS(trace_event_parser) {
               timeline.ZoomEvent(selected_event_index);
             }
           }))
+      // Same as Alt+Left and Alt+Right: go back and forward between the views
+      // that the user visited. They do nothing if there is no such view.
+      .function("goToPreviousView", emscripten::optional_override(
+                                        [](traceviewer::Application& app) {
+                                          app.timeline().GoToPreviousView();
+                                        }))
+      .function("goToNextView", emscripten::optional_override(
+                                    [](traceviewer::Application& app) {
+                                      app.timeline().GoToNextView();
+                                    }))
+      .function(
+          "getVisibleRange",
+          emscripten::optional_override([](traceviewer::Application& app) {
+            const traceviewer::TimeRange range = app.timeline().visible_range();
+            emscripten::val obj = emscripten::val::object();
+            obj.set("startUs", range.start());
+            obj.set("endUs", range.end());
+            return obj;
+          }))
+      .function("focusTimeRange",
+                emscripten::optional_override([](traceviewer::Application& app,
+                                                 Microseconds start_us,
+                                                 Microseconds end_us) {
+                  app.timeline().FocusTimeRange(
+                      {std::min(start_us, end_us), std::max(start_us, end_us)});
+                }))
+      .function("restoreSelectedTimeRange",
+                emscripten::optional_override([](traceviewer::Application& app,
+                                                 Microseconds start_us,
+                                                 Microseconds end_us) {
+                  return app.timeline().RestoreSelectedTimeRange(
+                      {std::min(start_us, end_us), std::max(start_us, end_us)});
+                }))
+      .function("removeSelectedTimeRange",
+                emscripten::optional_override([](traceviewer::Application& app,
+                                                 Microseconds start_us,
+                                                 Microseconds end_us) {
+                  return app.timeline().RemoveSelectedTimeRangeByBounds(
+                      {std::min(start_us, end_us), std::max(start_us, end_us)});
+                }))
+      .function("restoreBookmark",
+                emscripten::optional_override(
+                    [](traceviewer::Application& app, Microseconds time_us) {
+                      return app.timeline().RestoreBookmark(time_us);
+                    }))
+      .function("removeBookmark",
+                emscripten::optional_override(
+                    [](traceviewer::Application& app, Microseconds time_us) {
+                      return app.timeline().RemoveBookmarkByTime(time_us);
+                    }))
       .function("selectEvent",
                 emscripten::optional_override(
                     [](traceviewer::Application& app, int event_index) {

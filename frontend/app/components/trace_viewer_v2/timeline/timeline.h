@@ -1125,6 +1125,9 @@ class Timeline {
   // Animation is useful for smoothing out transitions caused by user actions
   // like zooming to a selection.
   void SetVisibleRange(const TimeRange& range, bool animate = false);
+  // Animates to `range` (clamped to the loaded data range, without extra
+  // padding) and emits `kViewportChanged` so the host URL/state stays in sync.
+  void ShowTimeRange(TimeRange range);
   const TimeRange& visible_range() const { return *visible_range_; }
   const TimeRange& visible_range_target() const {
     return visible_range_.target();

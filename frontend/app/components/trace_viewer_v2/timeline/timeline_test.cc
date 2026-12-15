@@ -22166,6 +22166,7 @@ TEST(TimelineTest,
                          kEventsForPyramid);
 
   timeline.SetTimelineData(std::move(overview_data));
+  timeline.ensure_process_utilization_pyramids_for_test();
   timeline.MarkCurrentDataAsFullOverview();
   EXPECT_THAT(timeline.process_utilization_pyramid_level_ranges_for_test(),
               ElementsAre(Pair(1, 2)));
@@ -30598,19 +30599,20 @@ TEST(TimelineTest, ProcessUtilizationPyramidsHandleInvalidAndDegenerateSpans) {
                        /*dur=*/std::numeric_limits<double>::denorm_min());
 
   timeline.SetTimelineData(std::move(data));
-
-  // Proc 0 (levels 0..3) and Proc 2 (levels 4..5, empty bins due to bin_w==0)
-  // are present; Proc 1 (levels 3..4, proc_max_ts <= proc_min_ts) is skipped.
   EXPECT_THAT(timeline.process_utilization_pyramid_level_ranges_for_test(),
-              ElementsAre(Pair(0, 3), Pair(4, 5)));
+              IsEmpty());
+  timeline.ensure_process_utilization_pyramids_for_test();
+
+  // Proc 0 (levels 0..3) is present; Proc 1 (levels 3..4,
+  // proc_max_ts <= proc_min_ts) and Proc 2 (levels 4..5, subnormal bin_w==0)
+  // are skipped.
+  EXPECT_THAT(timeline.process_utilization_pyramid_level_ranges_for_test(),
+              ElementsAre(Pair(0, 3)));
   const std::vector<Timeline::ProcessUtilizationPyramid>& pyramids =
       timeline.process_utilization_pyramids_for_test();
-  ASSERT_EQ(pyramids.size(), 2u);
+  ASSERT_EQ(pyramids.size(), 1u);
   for (const Timeline::ProcessUtilizationMip& mip : pyramids[0].levels) {
     EXPECT_THAT(mip.occupied_us_bins, Not(IsEmpty()));
-  }
-  for (const Timeline::ProcessUtilizationMip& mip : pyramids[1].levels) {
-    EXPECT_THAT(mip.occupied_us_bins, IsEmpty());
   }
 }
 
@@ -30805,6 +30807,9 @@ TEST_F(RealTimelineImGuiFixture,
     }
     timeline_.SetTimelineData(std::move(boundary));
     EXPECT_THAT(timeline_.process_utilization_pyramid_level_ranges_for_test(),
+                IsEmpty());
+    timeline_.ensure_process_utilization_pyramids_for_test();
+    EXPECT_THAT(timeline_.process_utilization_pyramid_level_ranges_for_test(),
                 ElementsAre(Pair(1, 2)));
   }
 
@@ -30840,6 +30845,8 @@ TEST_F(RealTimelineImGuiFixture,
 
     timeline_.set_data_time_range({0.0, 100000.0});
     timeline_.SetTimelineData(std::move(util));
+    EXPECT_THAT(timeline_.process_utilization_pyramids_for_test(), IsEmpty());
+    timeline_.ensure_process_utilization_pyramids_for_test();
 
     ASSERT_EQ(timeline_.process_utilization_pyramids_for_test().size(), 1u);
     const Timeline::ProcessUtilizationMip& coarse =

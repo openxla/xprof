@@ -255,5 +255,43 @@ TEST(TimelineMipSimdWasmTest,
   }
 }
 
+TEST(TimelineMipSimdWasmTest,
+     ProcessUtilizationPackedSimdMatchesUnpackedFallback) {
+  ColorPalette palette = ColorPalette::Default();
+  PackedAndUnpackedPair fixture = BuildSimdParityFixture();
+
+  Timeline packed_tl(palette);
+  packed_tl.SetTimelineData(std::move(fixture.packed));
+  packed_tl.ensure_process_utilization_pyramids_for_test();
+
+  Timeline unpacked_tl(palette);
+  unpacked_tl.SetTimelineData(std::move(fixture.unpacked));
+  unpacked_tl.ensure_process_utilization_pyramids_for_test();
+
+  ASSERT_EQ(packed_tl.process_utilization_pyramids_for_test().size(), 1u);
+  ASSERT_EQ(unpacked_tl.process_utilization_pyramids_for_test().size(), 1u);
+  const Timeline::ProcessUtilizationPyramid& packed_pyr =
+      packed_tl.process_utilization_pyramids_for_test()[0];
+  const Timeline::ProcessUtilizationPyramid& unpacked_pyr =
+      unpacked_tl.process_utilization_pyramids_for_test()[0];
+
+  for (int m = 0; m < Timeline::LevelMipPyramid::kNumMipLevels; ++m) {
+    const std::vector<float>& p_bins = packed_pyr.levels[m].occupied_us_bins;
+    const std::vector<float>& u_bins = unpacked_pyr.levels[m].occupied_us_bins;
+    ASSERT_EQ(p_bins.size(), u_bins.size()) << "tier " << m;
+    for (size_t b = 0; b < p_bins.size(); ++b) {
+      EXPECT_FLOAT_EQ(p_bins[b], u_bins[b]) << "tier " << m << " bin " << b;
+    }
+  }
+  EXPECT_FLOAT_EQ(
+      packed_pyr.levels[0].occupied_us_bins[0],
+      static_cast<float>(static_cast<double>(fixture.bin0_expected_dur_ps) *
+                         1e-6));
+  EXPECT_FLOAT_EQ(
+      packed_pyr.levels[0].occupied_us_bins[1],
+      static_cast<float>(static_cast<double>(fixture.bin1_expected_dur_ps) *
+                         1e-6));
+}
+
 }  // namespace
 }  // namespace traceviewer

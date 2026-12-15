@@ -242,6 +242,7 @@ struct PageBinRunAccum {
   double b_sum = 0.0;
 };
 
+template <bool kTrackMax = true>
 inline DurationMaxScanResult ScanNonOverlappingDurations(
     const uint32_t* dur_ptr, size_t run_begin, size_t run_end) {
   DurationMaxScanResult result{.dom_k = run_begin};
@@ -250,7 +251,7 @@ inline DurationMaxScanResult ScanNonOverlappingDurations(
   if (run_end - k >= 8) {
     v128_t sum0 = wasm_i64x2_splat(0);
     v128_t sum1 = wasm_i64x2_splat(0);
-    v128_t vmax = wasm_u32x4_splat(0);
+    [[maybe_unused]] v128_t vmax = wasm_u32x4_splat(0);
     for (; k + 8 <= run_end; k += 8) {
       const v128_t v0 = wasm_v128_load(dur_ptr + k);
       const v128_t v1 = wasm_v128_load(dur_ptr + k + 4);
@@ -258,17 +259,19 @@ inline DurationMaxScanResult ScanNonOverlappingDurations(
       sum1 = wasm_i64x2_add(sum1, wasm_u64x2_extend_high_u32x4(v0));
       sum0 = wasm_i64x2_add(sum0, wasm_u64x2_extend_low_u32x4(v1));
       sum1 = wasm_i64x2_add(sum1, wasm_u64x2_extend_high_u32x4(v1));
-      const v128_t v01_max = wasm_u32x4_max(v0, v1);
-      if (ABSL_PREDICT_FALSE(
-              wasm_v128_any_true(wasm_u32x4_gt(v01_max, vmax)))) {
-        for (size_t m = 0; m < 8; ++m) {
-          const uint32_t dv = dur_ptr[k + m];
-          if (dv > result.max_dur) {
-            result.max_dur = dv;
-            result.dom_k = k + m;
+      if constexpr (kTrackMax) {
+        const v128_t v01_max = wasm_u32x4_max(v0, v1);
+        if (ABSL_PREDICT_FALSE(
+                wasm_v128_any_true(wasm_u32x4_gt(v01_max, vmax)))) {
+          for (size_t m = 0; m < 8; ++m) {
+            const uint32_t dv = dur_ptr[k + m];
+            if (dv > result.max_dur) {
+              result.max_dur = dv;
+              result.dom_k = k + m;
+            }
           }
+          vmax = wasm_u32x4_splat(result.max_dur);
         }
-        vmax = wasm_u32x4_splat(result.max_dur);
       }
     }
     const v128_t sum_vec = wasm_i64x2_add(sum0, sum1);
@@ -280,9 +283,11 @@ inline DurationMaxScanResult ScanNonOverlappingDurations(
   for (; k < run_end; ++k) {
     const uint32_t dv = dur_ptr[k];
     result.dur_sum_ps += dv;
-    if (dv > result.max_dur) {
-      result.max_dur = dv;
-      result.dom_k = k;
+    if constexpr (kTrackMax) {
+      if (dv > result.max_dur) {
+        result.max_dur = dv;
+        result.dom_k = k;
+      }
     }
   }
   return result;
@@ -563,33 +568,49 @@ struct MipLevelScanContext {
   absl::Span<const ImU32> local_color_lut;
 };
 
+struct PackedOverflowCursors {
+  absl::Span<const PackedUint48Column::OverflowEntry> start_ov;
+  absl::Span<const EscapeCodedPsColumn::OverflowEntry> dur_ov;
+  const PackedUint48Column::OverflowEntry* it_s = nullptr;
+  const EscapeCodedPsColumn::OverflowEntry* it_d = nullptr;
+};
+
+inline PackedOverflowCursors InitPackedOverflowCursors(
+    const FlameChartTimelineData& data, size_t scan_begin) {
+  const absl::Span<const PackedUint48Column::OverflowEntry> start_ov =
+      data.packed_start_ps_.overflow();
+  const absl::Span<const EscapeCodedPsColumn::OverflowEntry> dur_ov =
+      data.packed_total_ps_.overflow();
+  return PackedOverflowCursors{
+      .start_ov = start_ov,
+      .dur_ov = dur_ov,
+      .it_s = absl::c_lower_bound(start_ov, static_cast<uint32_t>(scan_begin),
+                                  [](const PackedUint48Column::OverflowEntry& e,
+                                     uint32_t k) { return e.index < k; }),
+      .it_d =
+          absl::c_lower_bound(dur_ov, static_cast<uint32_t>(scan_begin),
+                              [](const EscapeCodedPsColumn::OverflowEntry& e,
+                                 uint32_t k) { return e.index < k; }),
+  };
+}
+
 inline MipLevelScanContext BuildMipLevelScanContext(
     const FlameChartTimelineData& data, int lvl, const Group* lvl_group,
     size_t scan_begin, bool can_use_group_names, bool wide_names,
     absl::Span<const ImU32> entry_colors,
     absl::Span<const ImU32> local_color_lut) {
   DCHECK_GE(lvl, 0);
-  const absl::Span<const PackedUint48Column::OverflowEntry> start_ov =
-      data.packed_start_ps_.overflow();
-  const absl::Span<const EscapeCodedPsColumn::OverflowEntry> dur_ov =
-      data.packed_total_ps_.overflow();
-  const PackedUint48Column::OverflowEntry* it_s =
-      absl::c_lower_bound(start_ov, static_cast<uint32_t>(scan_begin),
-                          [](const PackedUint48Column::OverflowEntry& e,
-                             uint32_t k) { return e.index < k; });
-  const EscapeCodedPsColumn::OverflowEntry* it_d =
-      absl::c_lower_bound(dur_ov, static_cast<uint32_t>(scan_begin),
-                          [](const EscapeCodedPsColumn::OverflowEntry& e,
-                             uint32_t k) { return e.index < k; });
+  const PackedOverflowCursors cursors =
+      InitPackedOverflowCursors(data, scan_begin);
   return MipLevelScanContext{
       .origin_ps = data.time_origin_ps,
       .level_non_overlapping =
           static_cast<size_t>(lvl) < data.level_stats.size() &&
           data.level_stats[lvl].non_overlapping,
-      .start_ov = start_ov,
-      .dur_ov = dur_ov,
-      .it_s = it_s,
-      .it_d = it_d,
+      .start_ov = cursors.start_ov,
+      .dur_ov = cursors.dur_ov,
+      .it_s = cursors.it_s,
+      .it_d = cursors.it_d,
       .can_use_group_names = can_use_group_names,
       .wide_names = wide_names,
       .group_start_idx =
@@ -1649,6 +1670,218 @@ void RemapEntryBitset(const CompactionIndexRemapper& remapper,
   bitset = std::move(remapped);
 }
 
+struct ProcessRangeBounds {
+  Microseconds min_ts = std::numeric_limits<Microseconds>::max();
+  Microseconds max_ts = std::numeric_limits<Microseconds>::lowest();
+  size_t event_count = 0;
+};
+
+template <typename Fn>
+inline void ForEachValidLevelEventIndex(const FlameChartTimelineData& data,
+                                        int lvl, Fn&& fn) {
+  if (data.HasContiguousLevelOrder()) {
+    const size_t lvl_start = data.level_offsets[lvl];
+    const size_t lvl_end = data.level_offsets[lvl + 1];
+    for (size_t idx = lvl_start; idx < lvl_end; ++idx) {
+      fn(idx);
+    }
+    return;
+  }
+  const size_t total_events = data.total_events();
+  for (int idx : data.level_events(lvl)) {
+    if (static_cast<size_t>(idx) >= total_events) {
+      continue;
+    }
+    fn(static_cast<size_t>(idx));
+  }
+}
+
+inline bool IsFlameProcessGroup(const Group& group) {
+  return group.nesting_level == kProcessNestingLevel &&
+         group.type == Group::Type::kFlame;
+}
+
+int FindProcessGroupIndexForRange(const FlameChartTimelineData& data,
+                                  int proc_start, int proc_end) {
+  for (size_t group_index = 0; group_index < data.groups.size();
+       ++group_index) {
+    const Group& group = data.groups[group_index];
+    if (!IsFlameProcessGroup(group) || group.start_level != proc_start) {
+      continue;
+    }
+    if (internal::GetProcessEndLevel(data, group_index) == proc_end) {
+      return static_cast<int>(group_index);
+    }
+  }
+  return -1;
+}
+
+ProcessRangeBounds CollectProcessRangeBounds(
+    const FlameChartTimelineData& data,
+    absl::Span<const Timeline::LevelMipPyramid> level_mip_pyramids,
+    int proc_start, int proc_end) {
+  ProcessRangeBounds bounds;
+  const auto record_event = [&](size_t idx) {
+    const Microseconds s = data.EntryStartUs(idx);
+    if (!std::isfinite(s)) {
+      return;
+    }
+    ++bounds.event_count;
+    bounds.min_ts = std::min(bounds.min_ts, s);
+    bounds.max_ts = std::max(
+        bounds.max_ts, s + ClampNonNegativeDuration(data.EntryTotalUs(idx)));
+  };
+  for (int lvl = proc_start; lvl < proc_end; ++lvl) {
+    if (static_cast<size_t>(lvl) < data.level_stats.size()) {
+      const FlameChartTimelineData::LevelStats& ls = data.level_stats[lvl];
+      if (ls.count == data.LevelEventCount(lvl)) {
+        if (ls.count > 0) {
+          bounds.event_count += ls.count;
+          bounds.min_ts = std::min(bounds.min_ts,
+                                   static_cast<double>(ls.min_start_ps) * 1e-6);
+          bounds.max_ts = std::max(bounds.max_ts,
+                                   static_cast<double>(ls.max_end_ps) * 1e-6);
+        }
+        continue;
+      }
+    }
+    if (static_cast<size_t>(lvl) < level_mip_pyramids.size()) {
+      const Timeline::LevelMipPyramid& lpyr = level_mip_pyramids[lvl];
+      if (lpyr.has_pyramid && !lpyr.raw_events_compacted && lpyr.is_built &&
+          lpyr.visible_event_count > 0) {
+        bounds.event_count += lpyr.visible_event_count;
+        bounds.min_ts = std::min(bounds.min_ts, lpyr.level_min_ts);
+        bounds.max_ts = std::max(bounds.max_ts, lpyr.level_max_ts);
+        continue;
+      }
+    }
+    ForEachValidLevelEventIndex(data, lvl, record_event);
+  }
+  return bounds;
+}
+
+template <typename AccumulateSpanFn>
+inline void AccumulateNonOverlappingProcessPage(
+    size_t page_base_idx, size_t take, uint32_t page_end_idx,
+    const uint32_t* lo_ptr, const uint16_t* hi_ptr, const uint32_t* dur_ptr,
+    uint64_t origin_ps, Microseconds proc_min_ts, double bw0, double inv_bw0,
+    int num_bins0, PackedOverflowCursors& cursors, std::vector<float>& bins0,
+    AccumulateSpanFn&& accumulate_span) {
+  for (size_t j = 0; j < take; ++j) {
+    const uint32_t cur_idx = static_cast<uint32_t>(page_base_idx + j);
+    const uint64_t inline_rel_ps = ReadInlineRelPs(lo_ptr, hi_ptr, j);
+    const uint32_t dur_raw = dur_ptr[j];
+    if (ABSL_PREDICT_FALSE(inline_rel_ps ==
+                               PackedUint48Column::kEscapeSentinel ||
+                           dur_raw == EscapeCodedPsColumn::kEscapeSentinel)) {
+      const uint64_t rel_ps = ReadEventRelPs(lo_ptr, hi_ptr, j, cur_idx,
+                                             cursors.start_ov, cursors.it_s);
+      const uint64_t dur_ps =
+          ReadEventDurPs(dur_ptr, j, cur_idx, cursors.dur_ov, cursors.it_d);
+      if (dur_ps != 0) {
+        accumulate_span(static_cast<double>(origin_ps + rel_ps) * 1e-6,
+                        static_cast<double>(dur_ps) * 1e-6);
+      }
+      continue;
+    }
+    const Microseconds s =
+        static_cast<double>(origin_ps + inline_rel_ps) * 1e-6;
+    const int b0 = ClampBinIndex((s - proc_min_ts) * inv_bw0, num_bins0);
+    const Microseconds b0_end = proc_min_ts + (b0 + 1) * bw0;
+    const uint64_t safe_end_rel_ps =
+        ComputeSafeBinEndRelPs(b0, num_bins0, proc_min_ts, bw0, origin_ps);
+    const size_t ov_end = NextOverflowFreePageEnd(
+        page_base_idx, j + 1, page_end_idx, cursors.start_ov, cursors.dur_ov,
+        cursors.it_s, cursors.it_d);
+    const size_t run_end =
+        FindPageBinRunEnd(lo_ptr, hi_ptr, j + 1, ov_end, safe_end_rel_ps);
+    if (run_end <= j + 1) {
+      if (dur_raw != 0) {
+        accumulate_span(s, static_cast<double>(dur_raw) * 1e-6);
+      }
+      continue;
+    }
+    const size_t last_k = run_end - 1;
+    const uint64_t last_rel_ps = ReadInlineRelPs(lo_ptr, hi_ptr, last_k);
+    const Microseconds last_s =
+        static_cast<double>(origin_ps + last_rel_ps) * 1e-6;
+    const Microseconds last_d = static_cast<double>(dur_ptr[last_k]) * 1e-6;
+    const bool last_fits_in_bin = (last_s + last_d <= b0_end);
+    const size_t simd_end_k = last_fits_in_bin ? last_k : (last_k - 1);
+    const uint64_t simd_end_rel_ps =
+        (last_fits_in_bin ? last_rel_ps
+                          : ReadInlineRelPs(lo_ptr, hi_ptr, simd_end_k)) +
+        dur_ptr[simd_end_k];
+    // NOMUTANTS(ROR): Defensive uint64 underflow guard; sorted
+    // non-overlapping inputs guarantee end >= start.
+    const uint64_t span_cap_ps = simd_end_rel_ps >= inline_rel_ps
+                                     ? (simd_end_rel_ps - inline_rel_ps)
+                                     : std::numeric_limits<uint64_t>::max();
+    const uint64_t sum_ps =
+        std::min(ScanNonOverlappingDurations</*kTrackMax=*/false>(
+                     dur_ptr, j, simd_end_k + 1)
+                     .dur_sum_ps,
+                 span_cap_ps);
+    bins0[b0] += static_cast<float>(static_cast<double>(sum_ps) * 1e-6);
+    if (!last_fits_in_bin) {
+      accumulate_span(last_s, last_d);
+    }
+    j = last_k;
+  }
+}
+
+template <typename AccumulateSpanFn>
+void AccumulateProcessUtilizationPackedFastPath(
+    const FlameChartTimelineData& data, int proc_start, int proc_end,
+    Microseconds proc_min_ts, double bw0, double inv_bw0, int num_bins0,
+    std::vector<float>& bins0, AccumulateSpanFn&& accumulate_span) {
+  DCHECK_GE(proc_start, 0);
+  DCHECK_LT(proc_start, proc_end);
+  DCHECK_LT(static_cast<size_t>(proc_end), data.level_offsets.size());
+  PackedOverflowCursors cursors =
+      InitPackedOverflowCursors(data, data.level_offsets[proc_start]);
+  const uint64_t origin_ps = data.time_origin_ps;
+  for (int lvl = proc_start; lvl < proc_end; ++lvl) {
+    const size_t lvl_begin = data.level_offsets[lvl];
+    const size_t lvl_end = data.level_offsets[lvl + 1];
+    if (lvl_begin >= lvl_end) continue;
+    const bool level_non_overlapping =
+        static_cast<size_t>(lvl) < data.level_stats.size() &&
+        data.level_stats[lvl].non_overlapping;
+    for (size_t idx = lvl_begin; idx < lvl_end;) {
+      const size_t p = idx >> PagedPodArray<uint32_t>::kPageBits;
+      const size_t off = idx & PagedPodArray<uint32_t>::kPageMask;
+      const size_t take =
+          std::min(lvl_end - idx, PagedPodArray<uint32_t>::kPageSize - off);
+      const uint32_t* lo_ptr = data.packed_start_ps_.lo32().PageData(p) + off;
+      const uint16_t* hi_ptr = data.packed_start_ps_.hi16().PageData(p) + off;
+      const uint32_t* dur_ptr =
+          data.packed_total_ps_.inline_ps().PageData(p) + off;
+      const uint32_t page_end_idx = static_cast<uint32_t>(idx + take);
+      if (data.all_levels_start_sorted && level_non_overlapping) {
+        AccumulateNonOverlappingProcessPage(
+            idx, take, page_end_idx, lo_ptr, hi_ptr, dur_ptr, origin_ps,
+            proc_min_ts, bw0, inv_bw0, num_bins0, cursors, bins0,
+            accumulate_span);
+        idx += take;
+        continue;
+      }
+      for (size_t j = 0; j < take; ++j) {
+        const uint32_t dur_raw = dur_ptr[j];
+        if (dur_raw == 0) continue;
+        const uint32_t cur_idx = static_cast<uint32_t>(idx + j);
+        const uint64_t dur_ps =
+            ReadEventDurPs(dur_ptr, j, cur_idx, cursors.dur_ov, cursors.it_d);
+        const uint64_t rel_ps = ReadEventRelPs(lo_ptr, hi_ptr, j, cur_idx,
+                                               cursors.start_ov, cursors.it_s);
+        accumulate_span(static_cast<double>(origin_ps + rel_ps) * 1e-6,
+                        static_cast<double>(dur_ps) * 1e-6);
+      }
+      idx += take;
+    }
+  }
+}
+
 }  // namespace
 
 void Timeline::RecolorSavedFullOverviewPyramids() {
@@ -1756,18 +1989,21 @@ void Timeline::BuildLevelMipPyramids() {
   const int num_levels = timeline_data_.total_levels();
   level_mip_pyramids_.clear();
   level_mip_pyramids_.resize(num_levels);
-  process_utilization_pyramids_.clear();
+  process_utilization_all_built_ = false;
   gpu_mip_upload_dirty_ = true;
   if (num_levels == 0) {
+    internal::ReleaseContainer(process_utilization_pyramids_);
+    internal::ReleaseContainer(process_utilization_index_by_range_);
     return;
   }
+  process_utilization_pyramids_.clear();
+  process_utilization_index_by_range_.clear();
   if (timeline_data_.total_events() > 0 && ShouldEagerlyBuildMipPyramids()) {
     for (int lvl = 0; lvl < num_levels; ++lvl) {
       BuildLevelMipPyramidForLevel(lvl);
     }
   }
 
-  BuildProcessUtilizationPyramids();
   BorrowOverviewMipPyramids();
 }
 
@@ -2296,6 +2532,13 @@ bool Timeline::CompactTimelineDataToMipOverviewInternal(
 
   const CompactionIndexRemapper remapper =
       CompactionIndexRemapper::Build(&kept.kept_bits, old_n);
+  // Materialize all process utilization pyramids before
+  // `CompactDenseAndPackedColumns` drops raw events from compacted levels: once
+  // any level is compacted, lazy `EnsureProcessUtilizationPyramidForRange`
+  // returns `nullptr` for ranges containing it.
+  if (!process_utilization_all_built_) {
+    BuildProcessUtilizationPyramids();
+  }
   CompactDenseAndPackedColumns(timeline_data_, entry_colors_, kept.kept_bits,
                                old_n, remapper.new_n);
   CompactSparseMetadataAndRuns(timeline_data_, remapper);
@@ -2352,30 +2595,97 @@ bool Timeline::CompactTimelineDataToMipOverviewInternal(
   return true;
 }
 
+void Timeline::RebuildProcessUtilizationIndex() {
+  process_utilization_index_by_range_.clear();
+  process_utilization_index_by_range_.reserve(
+      process_utilization_pyramids_.size());
+  for (size_t i = 0; i < process_utilization_pyramids_.size(); ++i) {
+    const ProcessUtilizationPyramid& proc_pyr =
+        process_utilization_pyramids_[i];
+    process_utilization_index_by_range_.insert_or_assign(
+        {proc_pyr.start_level, proc_pyr.end_level}, static_cast<int>(i));
+  }
+}
+
+const Timeline::ProcessUtilizationPyramid* absl_nullable
+Timeline::EnsureProcessUtilizationPyramidForRange(int proc_start,
+                                                  int proc_end) {
+  const std::pair<int, int> range_key{proc_start, proc_end};
+  const absl::flat_hash_map<std::pair<int, int>, int>::const_iterator it =
+      process_utilization_index_by_range_.find(range_key);
+  if (it != process_utilization_index_by_range_.end()) {
+    if (it->second < 0) {
+      return nullptr;
+    }
+    DCHECK_LT(static_cast<size_t>(it->second),
+              process_utilization_pyramids_.size());
+    return &process_utilization_pyramids_[it->second];
+  }
+  if (process_utilization_all_built_) {
+    return nullptr;
+  }
+  // Mark as negative-cached (-1) before early returns; updated below on
+  // success.
+  const auto [inserted_it, inserted] =
+      process_utilization_index_by_range_.try_emplace(range_key, -1);
+  DCHECK(inserted);
+  const int clamped_start = std::max(0, proc_start);
+  const int clamped_end =
+      std::min(proc_end, static_cast<int>(level_mip_pyramids_.size()));
+  // Compacted levels retain only MIP representatives (not full raw events),
+  // so process pyramids cannot be built lazily afterward;
+  // `CompactTimelineDataToMipOverviewInternal` builds them eagerly before
+  // compaction runs.
+  for (int lvl = clamped_start; lvl < clamped_end; ++lvl) {
+    if (level_mip_pyramids_[lvl].raw_events_compacted) {
+      return nullptr;
+    }
+  }
+  std::optional<ProcessUtilizationPyramid> process_pyramid =
+      BuildProcessUtilizationPyramidForRange(proc_start, proc_end);
+  if (!process_pyramid.has_value()) {
+    return nullptr;
+  }
+  const int group_index =
+      FindProcessGroupIndexForRange(timeline_data_, proc_start, proc_end);
+  if (group_index >= 0) {
+    process_pyramid->group_index = group_index;
+  }
+  const int pyramid_index =
+      static_cast<int>(process_utilization_pyramids_.size());
+  process_utilization_pyramids_.push_back(*std::move(process_pyramid));
+  inserted_it->second = pyramid_index;
+  return &process_utilization_pyramids_.back();
+}
+
 void Timeline::BuildProcessUtilizationPyramids() {
+  process_utilization_all_built_ = true;
   process_utilization_pyramids_.clear();
-  const int num_levels = timeline_data_.total_levels();
-  if (num_levels == 0 || timeline_data_.total_events() == 0) {
+  process_utilization_index_by_range_.clear();
+  if (timeline_data_.total_levels() == 0 ||
+      timeline_data_.total_events() == 0) {
     return;
   }
 
   for (size_t group_index = 0; group_index < timeline_data_.groups.size();
        ++group_index) {
     const Group& group = timeline_data_.groups[group_index];
-    if (group.nesting_level != kProcessNestingLevel ||
-        group.type != Group::Type::kFlame) {
+    if (!IsFlameProcessGroup(group)) {
       continue;
     }
 
     const int process_end_level =
         internal::GetProcessEndLevel(timeline_data_, group_index);
-
     std::optional<ProcessUtilizationPyramid> process_pyramid =
         BuildProcessUtilizationPyramidForRange(group.start_level,
                                                process_end_level);
     if (process_pyramid.has_value()) {
       process_pyramid->group_index = static_cast<int>(group_index);
+      const int pyramid_index =
+          static_cast<int>(process_utilization_pyramids_.size());
       process_utilization_pyramids_.push_back(*std::move(process_pyramid));
+      process_utilization_index_by_range_.insert_or_assign(
+          {group.start_level, process_end_level}, pyramid_index);
     }
   }
 }
@@ -2383,96 +2693,91 @@ void Timeline::BuildProcessUtilizationPyramids() {
 std::optional<Timeline::ProcessUtilizationPyramid>
 Timeline::BuildProcessUtilizationPyramidForRange(int proc_start,
                                                  int proc_end) const {
-  if (proc_end <= proc_start) return std::nullopt;
+  const int start_lvl = std::max(0, proc_start);
+  const int end_lvl = std::min(proc_end, timeline_data_.total_levels());
 
-  const size_t total_events = timeline_data_.total_events();
-  Microseconds proc_min_ts = std::numeric_limits<Microseconds>::max();
-  Microseconds proc_max_ts = std::numeric_limits<Microseconds>::lowest();
-  size_t proc_event_count = 0;
-
-  for (int lvl = proc_start; lvl < proc_end; ++lvl) {
-    const LevelEventsView events = timeline_data_.LevelEvents(lvl);
-    if (events.empty()) continue;
-    proc_event_count += events.size();
-    for (size_t k = 0; k < events.size(); ++k) {
-      const int idx = events[k];
-      if (idx < 0 || static_cast<size_t>(idx) >= total_events) {
-        continue;
-      }
-      const Microseconds s = timeline_data_.EntryStartUs(idx);
-      const Microseconds d = timeline_data_.EntryTotalUs(idx);
-      if (!std::isfinite(s) || !std::isfinite(d)) {
-        continue;
-      }
-      const Microseconds end = s + ClampNonNegativeDuration(d);
-      if (!std::isfinite(end)) {
-        continue;
-      }
-      proc_min_ts = std::min(proc_min_ts, s);
-      proc_max_ts = std::max(proc_max_ts, end);
-    }
+  const ProcessRangeBounds bounds = CollectProcessRangeBounds(
+      timeline_data_, level_mip_pyramids_, start_lvl, end_lvl);
+  if (bounds.event_count < kMinEventsForProcessUtilizationPyramid) {
+    return std::nullopt;
   }
 
-  const Microseconds proc_span = proc_max_ts - proc_min_ts;
-  if (proc_event_count < kMinEventsForProcessUtilizationPyramid ||
-      !std::isfinite(proc_span) || proc_span <= 0.0) {
+  const Microseconds proc_span = bounds.max_ts - bounds.min_ts;
+  const int num_bins0 = kMipBinCounts[0];
+  const double bw0 = proc_span / static_cast<double>(num_bins0);
+  // NOMUTANTS(ROR): Guards against float divide-by-zero UB when `bw0 == 0.0`;
+  // IEEE-754 `1.0 / 0.0 == +inf` is also rejected by `!std::isfinite(inv_bw0)`.
+  const double inv_bw0 = (bw0 > 0.0) ? (1.0 / bw0) : 0.0;
+  if (!std::isfinite(inv_bw0) || inv_bw0 <= 0.0) {
     return std::nullopt;
   }
 
   ProcessUtilizationPyramid proc_pyr;
   proc_pyr.start_level = proc_start;
   proc_pyr.end_level = proc_end;
-
   for (int m = 0; m < LevelMipPyramid::kNumMipLevels; ++m) {
-    PopulateProcessUtilizationMipLevel(proc_start, proc_end, proc_min_ts,
-                                       proc_span, kMipBinCounts[m],
-                                       proc_pyr.levels[m]);
+    const int num_bins = kMipBinCounts[m];
+    ProcessUtilizationMip& pmip = proc_pyr.levels[m];
+    pmip.min_ts = bounds.min_ts;
+    pmip.bin_width_us = proc_span / static_cast<double>(num_bins);
+    pmip.occupied_us_bins.assign(num_bins, 0.0f);
   }
-  return proc_pyr;
-}
 
-void Timeline::PopulateProcessUtilizationMipLevel(
-    int proc_start, int proc_end, Microseconds proc_min_ts,
-    Microseconds proc_span, int num_bins, ProcessUtilizationMip& pmip) const {
-  if (num_bins <= 0) return;
-  const Microseconds bin_w = proc_span / static_cast<double>(num_bins);
-  if (!std::isfinite(bin_w) || bin_w <= 0.0) return;
-  const double inv_bin_w = 1.0 / bin_w;
-  if (!std::isfinite(inv_bin_w) || inv_bin_w <= 0.0) return;
-
-  pmip.min_ts = proc_min_ts;
-  pmip.bin_width_us = bin_w;
-  pmip.occupied_us_bins.assign(num_bins, 0.0f);
-
-  const size_t total_events = timeline_data_.total_events();
-
-  for (int lvl = proc_start; lvl < proc_end; ++lvl) {
-    const LevelEventsView events = timeline_data_.LevelEvents(lvl);
-    for (size_t k = 0; k < events.size(); ++k) {
-      const int idx = events[k];
-      if (idx < 0 || static_cast<size_t>(idx) >= total_events) continue;
-      const Microseconds s = timeline_data_.EntryStartUs(idx);
-      const Microseconds d = timeline_data_.EntryTotalUs(idx);
-      if (!std::isfinite(s) || !std::isfinite(d) || !(d > 0.0)) continue;
-      const Microseconds e = s + d;
-      if (!std::isfinite(e)) continue;
-      const int b0 =
-          ClampBinIndex(std::floor((s - proc_min_ts) * inv_bin_w), num_bins);
-      const int b1 = ClampBinIndex(
-          std::ceil((e - proc_min_ts) * inv_bin_w - 1e-9), num_bins);
-      if (b0 == b1) {
-        pmip.occupied_us_bins[b0] += static_cast<float>(d);
-        continue;
-      }
-      for (int b = b0; b <= b1; ++b) {
-        const Microseconds bs = proc_min_ts + b * bin_w;
-        const Microseconds ov = std::min(e, bs + bin_w) - std::max(s, bs);
-        if (ov > 0.0) {
-          pmip.occupied_us_bins[b] += static_cast<float>(ov);
-        }
+  const int max_b0 = num_bins0 - 1;
+  std::vector<float>& bins0 = proc_pyr.levels[0].occupied_us_bins;
+  const auto accumulate_span = [&](Microseconds s, Microseconds d) {
+    // NOMUTANTS(ROR): Early-exit fast path for `d == 0.0`; adding 0.0f is a
+    // no-op.
+    const bool non_positive_duration = (d <= 0.0);
+    if (!std::isfinite(s) || !std::isfinite(d) || non_positive_duration) {
+      return;
+    }
+    const Microseconds e = s + d;
+    const Microseconds rel_s = s - bounds.min_ts;
+    const int b0 = ClampBinIndex(rel_s * inv_bw0, num_bins0);
+    const Microseconds b0_end = bounds.min_ts + (b0 + 1) * bw0;
+    if (e <= b0_end || b0 == max_b0) {
+      bins0[b0] += static_cast<float>(d);
+      return;
+    }
+    const Microseconds rel_e = e - bounds.min_ts;
+    const int b1 = std::max(b0, ClampBinIndex(rel_e * inv_bw0, num_bins0));
+    for (int b = b0; b <= b1; ++b) {
+      const Microseconds bs = bounds.min_ts + b * bw0;
+      const Microseconds ov = std::min(e, bs + bw0) - std::max(s, bs);
+      if (ov > 0.0) {
+        bins0[b] += static_cast<float>(ov);
       }
     }
+  };
+
+  if (timeline_data_.HasContiguousLevelOrder() &&
+      timeline_data_.packed_start_ps_.size() == timeline_data_.total_events() &&
+      timeline_data_.packed_total_ps_.size() == timeline_data_.total_events()) {
+    AccumulateProcessUtilizationPackedFastPath(
+        timeline_data_, start_lvl, end_lvl, bounds.min_ts, bw0, inv_bw0,
+        num_bins0, bins0, accumulate_span);
+  } else {
+    for (int lvl = start_lvl; lvl < end_lvl; ++lvl) {
+      ForEachValidLevelEventIndex(timeline_data_, lvl, [&](size_t idx) {
+        accumulate_span(timeline_data_.EntryStartUs(idx),
+                        timeline_data_.EntryTotalUs(idx));
+      });
+    }
   }
+
+  static_assert(kMipDownscaleFactor == 4);
+  for (int m = 1; m < LevelMipPyramid::kNumMipLevels; ++m) {
+    const std::vector<float>& prev = proc_pyr.levels[m - 1].occupied_us_bins;
+    std::vector<float>& cur = proc_pyr.levels[m].occupied_us_bins;
+    const int cur_n = kMipBinCounts[m];
+    for (int i = 0; i < cur_n; ++i) {
+      const int base = i * kMipDownscaleFactor;
+      cur[i] =
+          (prev[base] + prev[base + 1]) + (prev[base + 2] + prev[base + 3]);
+    }
+  }
+  return proc_pyr;
 }
 
 bool Timeline::UpdateHoveredTile(int dom_idx, Microseconds min_start,

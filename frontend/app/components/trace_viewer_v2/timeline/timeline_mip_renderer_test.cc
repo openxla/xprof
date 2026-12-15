@@ -13,6 +13,7 @@
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 #include "absl/algorithm/container.h"
+#include "absl/container/flat_hash_map.h"
 #include "absl/container/flat_hash_set.h"
 #include "absl/strings/match.h"
 #include "absl/strings/str_cat.h"
@@ -39,6 +40,7 @@ using ::testing::Contains;
 using ::testing::ElementsAre;
 using ::testing::EndsWith;
 using ::testing::IsEmpty;
+using ::testing::Pair;
 
 struct QuadXRange {
   float min_x;
@@ -430,6 +432,237 @@ int DrawFrameTotalVtxCount(Timeline& tl) {
   return draw_data != nullptr ? draw_data->TotalVtxCount : 0;
 }
 
+// Appends a collapsed process group and a single child thread group.
+void AppendCollapsedProcess(FlameChartTimelineData& data,
+                            absl::string_view process_name,
+                            absl::string_view thread_name, int start_level,
+                            int level_count, ProcessId pid,
+                            size_t name_offset = 0) {
+  const int proc_idx = static_cast<int>(data.groups.size());
+  Group process = MakeProcessGroup(process_name, start_level, level_count,
+                                   /*expanded=*/false, pid);
+  process.has_children = true;
+  process.child_indices = {proc_idx + 1};
+  Group thread =
+      MakeThreadGroup(thread_name, proc_idx, start_level, level_count,
+                      /*expanded=*/false, pid, static_cast<ThreadId>(pid * 10));
+  thread.local_name_ids = {1u};
+  thread.name_offset = name_offset;
+  data.groups.push_back(std::move(process));
+  data.groups.push_back(std::move(thread));
+}
+
+void PushPackedNamedEvent(FlameChartTimelineData& data, uint64_t rel_ps,
+                          uint64_t dur_ps) {
+  PushPackedEvent(data, rel_ps, dur_ps, /*u16_lid=*/0u);
+}
+
+void AttachCollapsedProcessGroups(FlameChartTimelineData& data,
+                                  absl::string_view process_name,
+                                  int num_levels,
+                                  absl::string_view thread_prefix = "Stream ") {
+  Group process = MakeProcessGroup(process_name, /*start_level=*/0, num_levels,
+                                   /*expanded=*/false, /*pid=*/1);
+  process.has_children = true;
+  data.groups.clear();
+  data.groups.reserve(num_levels + 1);
+  for (int lvl = 0; lvl < num_levels; ++lvl) {
+    process.child_indices.push_back(lvl + 1);
+  }
+  data.groups.push_back(std::move(process));
+  for (int lvl = 0; lvl < num_levels; ++lvl) {
+    data.groups.push_back(MakeThreadGroup(
+        absl::StrCat(thread_prefix, lvl), /*parent_index=*/0, lvl,
+        /*level_count=*/1, /*expanded=*/false, /*pid=*/1,
+        static_cast<ThreadId>(10 + lvl)));
+  }
+}
+
+double SumOccupiedBinsUs(absl::Span<const float> bins) {
+  double total_us = 0.0;
+  for (float value : bins) total_us += static_cast<double>(value);
+  return total_us;
+}
+
+double ProcessPyramidOccupiedUs(const Timeline& timeline, size_t index = 0) {
+  return SumOccupiedBinsUs(timeline.process_utilization_pyramids_for_test()
+                               .at(index)
+                               .levels[0]
+                               .occupied_us_bins);
+}
+
+enum class CompactionMode { kForceCompact, kAllowUncompacted };
+
+void ConfigureCompactionPolicy(Timeline& timeline, CompactionMode mode) {
+  const bool force_compact = (mode == CompactionMode::kForceCompact);
+  timeline.set_full_fidelity_mode(false);
+  timeline.set_incremental_fetch_enabled(true);
+  timeline.set_max_uncompacted_overview_entries_for_test(force_compact ? 0
+                                                                       : 10000);
+  timeline.set_max_uncompacted_overview_bytes_for_test(
+      force_compact ? 0 : 100 * 1024 * 1024);
+  timeline.set_is_compacted(force_compact);
+}
+
+void LoadTimelineWithRange(Timeline& timeline, FlameChartTimelineData data,
+                           TimeRange range) {
+  timeline.set_data_time_range(range);
+  timeline.SetVisibleRange(range, /*animate=*/false);
+  timeline.SetTimelineData(std::move(data));
+}
+
+// Computes per-level overlap bins directly from raw entries as a brute-force
+// reference oracle for process utilization pyramids.
+std::vector<float> ComputeReferenceProcessUtilizationBins(
+    const FlameChartTimelineData& data, int num_levels, Microseconds min_ts,
+    Microseconds span, int num_bins) {
+  const double bin_width = span / static_cast<double>(num_bins);
+  const double inv_bin_width = 1.0 / bin_width;
+  const int max_bin = num_bins - 1;
+  std::vector<float> expected_bins(num_bins, 0.0f);
+  for (int lvl = 0; lvl < num_levels; ++lvl) {
+    const LevelEventsView events = data.LevelEvents(lvl);
+    for (size_t k = 0; k < events.size(); ++k) {
+      const int idx = events[k];
+      const Microseconds start = data.entry_start_times[idx];
+      const Microseconds end = start + data.entry_total_times[idx];
+      const int first_bin = std::clamp(
+          static_cast<int>(std::floor((start - min_ts) * inv_bin_width)), 0,
+          max_bin);
+      const int last_bin = std::clamp(
+          static_cast<int>(std::ceil((end - min_ts) * inv_bin_width - 1e-9)),
+          first_bin, max_bin);
+      for (int bin = first_bin; bin <= last_bin; ++bin) {
+        const Microseconds bin_start = min_ts + bin * bin_width;
+        const Microseconds overlap =
+            std::min(end, bin_start + bin_width) - std::max(start, bin_start);
+        if (overlap > 0.0) expected_bins[bin] += static_cast<float>(overlap);
+      }
+    }
+  }
+  return expected_bins;
+}
+
+enum class OracleDataKind { kDyadic, kNonDyadic };
+
+// Builds a two-level process timeline for oracle parity checks: level 0 has
+// 250 events (reuses LevelMipPyramid bounds, including an interior long event
+// at index 10) and level 1 has 100 events (falls back to raw scanning).
+FlameChartTimelineData MakeTwoLevelOracleData(OracleDataKind kind) {
+  const bool dyadic = (kind == OracleDataKind::kDyadic);
+  FlameChartTimelineData data;
+  data.interned_string_pool = {"", "ProcOp"};
+  data.level_offsets = {0, 250, 350};
+  auto push = [&](uint16_t level, Microseconds start, Microseconds dur) {
+    const int idx = static_cast<int>(data.entry_start_times.size());
+    data.entry_levels.push_back(level);
+    data.entry_start_times.push_back(start);
+    data.entry_total_times.push_back(dur);
+    data.entry_name_indices.push_back(1);
+    data.level_event_indices.push_back(idx);
+  };
+  for (int i = 0; i < 250; ++i) {
+    const Microseconds start = dyadic ? (50.0 + i * 17.25) : (50.1 + i * 17.3);
+    const Microseconds dur =
+        (i == 10)
+            ? (dyadic ? 5000.0 : 5000.7)
+            : ((i % 11 == 0)
+                   ? (dyadic ? 45.5 : 45.7)
+                   : (dyadic ? (0.5 + (i % 7) * 1.25) : (0.3 + (i % 7) * 1.1)));
+    push(0, start, dur);
+  }
+  for (int i = 0; i < 100; ++i) {
+    const Microseconds start = dyadic ? (80.0 + i * 31.0) : (80.2 + i * 31.3);
+    const Microseconds dur =
+        (i % 5 == 0) ? (dyadic ? 62.0 : 62.4) : (dyadic ? 3.75 : 3.7);
+    push(1, start, dur);
+  }
+  AttachCollapsedProcessGroups(data, "Device 0", /*num_levels=*/2);
+  return data;
+}
+
+struct EventRun {
+  int count = 0;
+  Microseconds start_us = 0.0;
+  Microseconds step_us = 0.0;
+  Microseconds duration_us = 0.0;
+};
+
+FlameChartTimelineData MakeSingleLevelRunsData(
+    absl::string_view process_name, absl::Span<const EventRun> runs) {
+  FlameChartTimelineData data;
+  AttachCollapsedProcessGroups(data, process_name, /*num_levels=*/1,
+                               /*thread_prefix=*/"T");
+  size_t total = 0;
+  for (const EventRun& run : runs) total += static_cast<size_t>(run.count);
+  data.entry_names.assign(total, "op");
+  data.entry_levels.assign(total, 0);
+  data.entry_start_times.reserve(total);
+  data.entry_total_times.reserve(total);
+  for (const EventRun& run : runs) {
+    for (int i = 0; i < run.count; ++i) {
+      data.entry_start_times.push_back(run.start_us +
+                                       static_cast<double>(i) * run.step_us);
+      data.entry_total_times.push_back(run.duration_us);
+    }
+  }
+  data.level_offsets = {0, total};
+  return data;
+}
+
+// Populates CSR indices with out-of-range sentinels at bisection midpoints
+// (5000, 10001, 15002 for N=20000) while keeping valid front/back endpoints so
+// LevelMipPyramid builds and both PartitionPoint passes exercise out-of-range
+// guards without truncating valid events.
+void AttachCorruptCsrMidpointSentinels(FlameChartTimelineData& data,
+                                       size_t num_events) {
+  data.level_event_indices.reserve(num_events + 3);
+  for (size_t i = 0; i < num_events; ++i) {
+    const size_t pos = data.level_event_indices.size();
+    if (pos == 5000 || pos == 15002) {
+      data.level_event_indices.push_back(-1);
+    } else if (pos == 10001) {
+      data.level_event_indices.push_back(static_cast<int>(num_events));
+    }
+    data.level_event_indices.push_back(static_cast<int>(i));
+  }
+  data.level_offsets = {0, data.level_event_indices.size()};
+}
+
+enum class SiblingStorageKind { kPacked, kUnpacked };
+
+// Builds two sibling single-level collapsed processes (P0 on [0, 1), P1 on
+// [1, 2)), each with 300 events at [i * 10, i * 10 + 5] us.
+FlameChartTimelineData MakeTwoSiblingProcessesData(SiblingStorageKind storage) {
+  const bool packed = (storage == SiblingStorageKind::kPacked);
+  FlameChartTimelineData data;
+  data.interned_string_pool = {"", "op"};
+  AppendCollapsedProcess(data, "P0", "T0", /*start_level=*/0, /*level_count=*/1,
+                         /*pid=*/1, /*name_offset=*/0);
+  AppendCollapsedProcess(data, "P1", "T1", /*start_level=*/1, /*level_count=*/1,
+                         /*pid=*/2, /*name_offset=*/packed ? 300 : 0);
+  if (packed) {
+    data.ReservePacked(600);
+    for (int lvl = 0; lvl < 2; ++lvl) {
+      for (int i = 0; i < 300; ++i) {
+        PushPackedNamedEvent(data, static_cast<uint64_t>(i) * 10'000'000ULL,
+                             5'000'000ULL);
+      }
+    }
+  } else {
+    for (int lvl = 0; lvl < 2; ++lvl) {
+      for (int i = 0; i < 300; ++i) {
+        data.entry_levels.push_back(static_cast<uint16_t>(lvl));
+        data.entry_start_times.push_back(static_cast<double>(i) * 10.0);
+        data.entry_total_times.push_back(5.0);
+        data.entry_name_indices.push_back(1);
+      }
+    }
+  }
+  data.level_offsets = {0, 300, 600};
+  return data;
+}
+
 TEST_F(MockTimelineImGuiFixture,
        BuildLevelMipPyramidsTileForTileParityWithDirectMultiPassScan) {
   FlameChartTimelineData data;
@@ -664,6 +897,142 @@ TEST_F(
           << "m=" << m << " tile=" << t;
       EXPECT_EQ(actual.tiles[t].blended_color, expected.tiles[t].blended_color)
           << "m=" << m << " tile=" << t;
+    }
+  }
+}
+
+TEST_F(MockTimelineImGuiFixture,
+       ProcessUtilizationPyramidBuildsLazilyOnceAcrossProcessLevels) {
+  FlameChartTimelineData data;
+  data.interned_string_pool = {"", "ProcOp"};
+  data.level_offsets = {0, 300, 600};
+  for (int lvl = 0; lvl < 2; ++lvl) {
+    for (int i = 0; i < 300; ++i) {
+      const int idx = static_cast<int>(data.entry_start_times.size());
+      data.entry_levels.push_back(static_cast<uint16_t>(lvl));
+      data.entry_start_times.push_back(i * 10.0 + lvl * 5.0);
+      data.entry_total_times.push_back(5.0);
+      data.entry_name_indices.push_back(1);
+      data.level_event_indices.push_back(idx);
+    }
+  }
+  AttachCollapsedProcessGroups(data, "Device 0", /*num_levels=*/2);
+
+  timeline_.SetTimelineData(std::move(data));
+  timeline_.set_data_time_range({0.0, 3000.0});
+  timeline_.SetVisibleRange({0.0, 3000.0}, /*animate=*/false);
+
+  const std::vector<Timeline::LevelMipPyramid>& pyramids =
+      timeline_.level_mip_pyramids_for_test();
+  ASSERT_EQ(pyramids.size(), 2u);
+  EXPECT_TRUE(pyramids[0].has_pyramid);
+  EXPECT_TRUE(pyramids[1].has_pyramid);
+  // Process utilization pyramids must be deferred until first draw/query.
+  EXPECT_TRUE(timeline_.process_utilization_pyramids_for_test().empty());
+
+  std::vector<Pixel> bins;
+  EXPECT_TRUE(timeline_.TryAccumulateProcessUtilizationForTest(
+      /*start_level=*/0, /*end_level=*/2, /*px_per_time_unit_val=*/0.1,
+      /*num_bins=*/300, bins));
+  EXPECT_TRUE(timeline_.TryAccumulateProcessUtilizationForTest(
+      /*start_level=*/0, /*end_level=*/2, /*px_per_time_unit_val=*/0.1,
+      /*num_bins=*/300, bins));
+  EXPECT_THAT(timeline_.process_utilization_pyramid_level_ranges_for_test(),
+              ElementsAre(Pair(0, 2)));
+  ASSERT_EQ(timeline_.process_utilization_pyramids_for_test().size(), 1u);
+  const Timeline::ProcessUtilizationPyramid& built_pyr =
+      timeline_.process_utilization_pyramids_for_test()[0];
+  EXPECT_EQ(built_pyr.group_index, 0);
+  EXPECT_NEAR(SumOccupiedBinsUs(built_pyr.levels[0].occupied_us_bins), 3000.0,
+              1e-2);
+  EXPECT_GT(SumOccupiedBinsUs(bins), 0.0);
+
+  SimulateFrame();
+  ImGui::Render();
+  EXPECT_NE(ImGui::GetDrawData(), nullptr);
+}
+
+TEST_F(MockTimelineImGuiFixture,
+       ProcessUtilizationPyramid4To1DownsamplingMatchesBruteForceOracle) {
+  constexpr std::array<int, 3> kBinCounts = {2048, 512, 128};
+
+  // 1 & 2. Dyadic and non-dyadic timestamps/durations (including multi-bin
+  // spanning events and an interior long event): dyadic m = 0 is bit-identical
+  // to the brute-force overlap computation, non-dyadic m = 0 matches within
+  // <= 2 float ULPs, and m = 1, 2 match within <= 8 float ULPs.
+  for (const OracleDataKind kind :
+       {OracleDataKind::kDyadic, OracleDataKind::kNonDyadic}) {
+    const bool dyadic = (kind == OracleDataKind::kDyadic);
+    const absl::string_view label = dyadic ? "dyadic" : "non-dyadic";
+    timeline_.SetTimelineData(MakeTwoLevelOracleData(kind));
+    timeline_.ensure_level_mip_pyramid_for_test(0);
+    timeline_.ensure_level_mip_pyramid_for_test(1);
+    timeline_.ensure_process_utilization_pyramids_for_test();
+
+    const std::vector<Timeline::ProcessUtilizationPyramid>& pyramids =
+        timeline_.process_utilization_pyramids_for_test();
+    ASSERT_EQ(pyramids.size(), 1u) << label;
+    const Timeline::ProcessUtilizationPyramid& actual = pyramids[0];
+    const FlameChartTimelineData& timeline_data = timeline_.timeline_data();
+    Microseconds min_ts = std::numeric_limits<Microseconds>::max();
+    Microseconds max_ts = std::numeric_limits<Microseconds>::lowest();
+    for (size_t i = 0; i < timeline_data.entry_start_times.size(); ++i) {
+      min_ts = std::min(min_ts, timeline_data.entry_start_times[i]);
+      max_ts = std::max(max_ts, timeline_data.entry_start_times[i] +
+                                    timeline_data.entry_total_times[i]);
+    }
+    const Microseconds span = max_ts - min_ts;
+
+    for (int m = 0; m < 3; ++m) {
+      const int num_bins = kBinCounts[m];
+      const double bin_width = span / static_cast<double>(num_bins);
+      const std::vector<float> expected_bins =
+          ComputeReferenceProcessUtilizationBins(
+              timeline_data, /*num_levels=*/2, min_ts, span, num_bins);
+      ASSERT_EQ(actual.levels[m].occupied_us_bins.size(),
+                static_cast<size_t>(num_bins))
+          << label;
+      EXPECT_DOUBLE_EQ(actual.levels[m].min_ts, min_ts) << label;
+      EXPECT_DOUBLE_EQ(actual.levels[m].bin_width_us, bin_width) << label;
+      const float ulp_mult = (m == 0) ? 2.0f : 8.0f;
+      for (int b = 0; b < num_bins; ++b) {
+        if (dyadic && m == 0) {
+          EXPECT_EQ(actual.levels[m].occupied_us_bins[b], expected_bins[b])
+              << label << " m=" << m << " b=" << b;
+        } else {
+          const float tol = ulp_mult * std::numeric_limits<float>::epsilon() *
+                            std::max(1.0f, expected_bins[b]);
+          EXPECT_NEAR(actual.levels[m].occupied_us_bins[b], expected_bins[b],
+                      tol)
+              << label << " m=" << m << " b=" << b;
+        }
+      }
+    }
+  }
+
+  // 3. When every event fits inside its finest m=0 bin and durations are exact
+  // dyadic floats, m=0-then-4:1 downsampling is bit-identical to the old
+  // per-level overlap computation across all 3 levels (m = 0, 1, 2).
+  timeline_.SetTimelineData(MakeSingleLevelRunsData(
+      "Device 0", {{.count = 255, .step_us = 8.0, .duration_us = 0.5},
+                   {.count = 1, .start_us = 2047.5, .duration_us = 0.5}}));
+  timeline_.ensure_process_utilization_pyramids_for_test();
+  const std::vector<Timeline::ProcessUtilizationPyramid>& exact_pyramids =
+      timeline_.process_utilization_pyramids_for_test();
+  ASSERT_EQ(exact_pyramids.size(), 1u);
+  const FlameChartTimelineData& exact_data_view = timeline_.timeline_data();
+  constexpr Microseconds kExactMinTs = 0.0;
+  constexpr Microseconds kExactSpan = 256.0 * 8.0;
+  for (int m = 0; m < 3; ++m) {
+    const int num_bins = kBinCounts[m];
+    const std::vector<float> expected_bins =
+        ComputeReferenceProcessUtilizationBins(exact_data_view,
+                                               /*num_levels=*/1, kExactMinTs,
+                                               kExactSpan, num_bins);
+    for (int b = 0; b < num_bins; ++b) {
+      EXPECT_EQ(exact_pyramids[0].levels[m].occupied_us_bins[b],
+                expected_bins[b])
+          << "exact m=" << m << " b=" << b;
     }
   }
 }
@@ -1070,6 +1439,34 @@ TEST_F(RealTimelineImGuiFixture,
   EXPECT_FALSE(batches.empty());
 }
 
+TEST(TimelineTest,
+     ProcessUtilizationPyramidsUseLevelStatsWithoutBuildingOffscreenMips) {
+  ColorPalette palette = ColorPalette::Default();
+  Timeline timeline(palette);
+
+  constexpr int kNumLevels = 20;
+  constexpr int kEventsPerLevel = 1000;
+  FlameChartTimelineData data = MakePackedProcessTimeline(PackedProcessSpec{
+      .num_levels = kNumLevels,
+      .events_per_level = kEventsPerLevel,
+      .start_step_ps = 10'000'000ULL,
+      .dur_ps = 5'000'000ULL,
+      .populate_level_stats = true,
+  });
+
+  LoadTimelineWithRange(timeline, std::move(data), {0.0, 10000.0});
+  timeline.ensure_process_utilization_pyramids_for_test();
+
+  ASSERT_EQ(timeline.process_utilization_pyramids_for_test().size(), 1u);
+  EXPECT_NEAR(ProcessPyramidOccupiedUs(timeline),
+              static_cast<double>(kNumLevels * kEventsPerLevel) * 5.0, 10.0);
+
+  for (int lvl = 0; lvl < kNumLevels; ++lvl) {
+    EXPECT_FALSE(timeline.level_mip_pyramids_for_test()[lvl].has_pyramid)
+        << "level " << lvl;
+  }
+}
+
 TEST_F(RealTimelineImGuiFixture,
        RestoreSavedFullOverviewReuploadsFromPyramidsWhenHostInstancesCleared) {
   auto make_data = [](int num_events, double span_us) {
@@ -1357,6 +1754,13 @@ TEST_F(
   EXPECT_EQ(lvl1_tile0.dominant_event_index, static_cast<int>(level0_end + 2));
   EXPECT_EQ(lvl1_tile0.count, static_cast<uint32_t>(kBin0Events));
   EXPECT_NEAR(lvl1_tile0.total_occupied_dur, 699.0f, 1e-2f);
+
+  timeline_.ensure_process_utilization_pyramids_for_test();
+  const std::vector<Timeline::ProcessUtilizationPyramid>& proc_pyramids =
+      timeline_.process_utilization_pyramids_for_test();
+  ASSERT_EQ(proc_pyramids.size(), 1u);
+  EXPECT_NEAR(SumOccupiedBinsUs(proc_pyramids[0].levels[0].occupied_us_bins),
+              709.0 + 2699.0, 1e-1);
 }
 
 TEST_F(RealTimelineImGuiFixture,
@@ -3934,6 +4338,180 @@ TEST_F(MockTimelineImGuiFixture,
 }
 
 TEST_F(RealTimelineImGuiFixture,
+       ProcessUtilizationPyramidLazyCacheOverflowAndAreaChart) {
+  // Part A: Empty timeline -> BuildProcessUtilizationPyramids early return.
+  timeline_.SetTimelineData(FlameChartTimelineData{});
+  timeline_.ensure_process_utilization_pyramids_for_test();
+  EXPECT_TRUE(timeline_.process_utilization_pyramids_for_test().empty());
+
+  // Part B: Two sibling processes, packed >48-bit start & >32-bit duration
+  // overflow entries, non-overlapping run crossing b0_end, empty level, and
+  // overlapping level with 0-dur event.
+  FlameChartTimelineData data;
+  data.time_origin_ps = 1'000'000ULL;
+  data.all_levels_start_sorted = true;
+  data.interned_string_pool = {"", "OvOp"};
+  AppendCollapsedProcess(data, "Proc0", "T0", /*start_level=*/0,
+                         /*level_count=*/3, /*pid=*/1);
+  AppendCollapsedProcess(data, "Proc1", "T1", /*start_level=*/3,
+                         /*level_count=*/1, /*pid=*/2);
+
+  // Level 0: non-overlapping with >48-bit start overflow, >32-bit dur overflow,
+  // and a dense bin run whose last event crosses b0_end. With kLargeRelPs at
+  // 2^49 ps (~562,949,953 us), bw0 is ~274,877.9 us, so loop index i = 33
+  // ([274000, 275000] us rel) straddles b0_end (~274,878.9 us) and exercises
+  // the !last_fits_in_bin split tail.
+  constexpr uint64_t kLargeRelPs = (1ULL << 49);
+  constexpr uint64_t kLargeDurPs = 5'000'000'000ULL;  // > UINT32_MAX (~4.29B).
+  for (int i = 0; i < 5; ++i) {
+    PushPackedEvent(data, static_cast<uint64_t>(i) * 100'000'000ULL,
+                    50'000'000ULL);
+  }
+  PushPackedEvent(data, 900'000'000ULL, 200'000'000ULL);
+  // Overflow dur (> UINT32_MAX) and overflow start (> 48-bit).
+  PushPackedEvent(data, 2'000'000'000ULL, kLargeDurPs);
+  for (int i = 0; i < 252; ++i) {
+    PushPackedEvent(
+        data, 10'000'000'000ULL + static_cast<uint64_t>(i) * 8'000'000'000ULL,
+        1'000'000'000ULL);
+  }
+  PushPackedEvent(data, kLargeRelPs, 1'000'000ULL);
+  const size_t lvl0_end = data.total_events();
+  // Level 1: empty level.
+  // Level 2: overlapping with 0-dur event + normal events.
+  for (int i = 0; i < 10; ++i) {
+    PushPackedEvent(data, static_cast<uint64_t>(i) * 10'000'000ULL,
+                    i == 0 ? 0ULL : 15'000'000ULL);
+  }
+  const size_t lvl2_end = data.total_events();
+  // Level 3 (Proc1): 2 events (< 256) so negative-cache hit is triggered.
+  PushPackedEvent(data, 0ULL, 1'000'000ULL);
+  PushPackedEvent(data, 2'000'000ULL, 1'000'000ULL);
+  const size_t lvl3_end = data.total_events();
+  data.level_offsets = {0, lvl0_end, lvl0_end, lvl2_end, lvl3_end};
+  data.level_stats = {
+      {.min_start_ps = data.time_origin_ps,
+       .max_end_ps = data.time_origin_ps + kLargeRelPs + 1'000'000ULL,
+       .count = static_cast<uint32_t>(lvl0_end),
+       .non_overlapping = true},
+      {.min_start_ps = 0, .max_end_ps = 0, .count = 0, .non_overlapping = true},
+      {.min_start_ps = data.time_origin_ps,
+       .max_end_ps = data.time_origin_ps + 105'000'000ULL,
+       .count = 10u,
+       .non_overlapping = false},
+      {.min_start_ps = data.time_origin_ps,
+       .max_end_ps = data.time_origin_ps + 3'000'000ULL,
+       .count = 2u,
+       .non_overlapping = true},
+  };
+  const double max_us =
+      static_cast<double>(data.time_origin_ps + kLargeRelPs) * 1e-6 + 10.0;
+  LoadTimelineWithRange(timeline_, std::move(data), {1.0, max_us});
+
+  // Lazy EnsureProcessUtilizationPyramidForRange: unbuilt -> build -> cache
+  // hit; small Proc1 [3,4) -> negative cache hit in
+  // `process_utilization_index_by_range_`; empty range [2,2) -> miss.
+  // Total Proc0 occupancy: 5*50 + 200 + 5000 + 252*1000 + 1 + 9*15 = 257586 us.
+  constexpr double kExpectedProc0OccupiedUs = 257586.0;
+  std::vector<Pixel> bins;
+  EXPECT_TRUE(timeline_.TryAccumulateProcessUtilizationForTest(
+      0, 3, 100.0 / max_us, 100, bins));
+  ASSERT_EQ(timeline_.process_utilization_pyramids_for_test().size(), 1u);
+  const Timeline::ProcessUtilizationPyramid& proc0_pyr =
+      timeline_.process_utilization_pyramids_for_test()[0];
+  const std::vector<float>& proc0_bins0 = proc0_pyr.levels[0].occupied_us_bins;
+  // Empty level 1 level_stats (min_start_ps=0) must not pull min_ts below 1.0.
+  EXPECT_DOUBLE_EQ(proc0_pyr.levels[0].min_ts, 1.0);
+  EXPECT_NEAR(SumOccupiedBinsUs(proc0_bins0), kExpectedProc0OccupiedUs, 1.0);
+  // 48-bit start overflow event (kLargeRelPs, dur=1us) must land in final bin.
+  EXPECT_FLOAT_EQ(proc0_bins0[2047], 1.0f);
+  EXPECT_GT(proc0_bins0[1], 100.0f);
+  EXPECT_GT(SumOccupiedBinsUs(bins), 0.0);
+  EXPECT_TRUE(timeline_.TryAccumulateProcessUtilizationForTest(
+      0, 3, 100.0 / max_us, 100, bins));
+  EXPECT_FALSE(timeline_.TryAccumulateProcessUtilizationForTest(
+      3, 4, 100.0 / max_us, 100, bins));
+  EXPECT_FALSE(timeline_.TryAccumulateProcessUtilizationForTest(
+      3, 4, 100.0 / max_us, 100, bins));
+  EXPECT_FALSE(timeline_.TryAccumulateProcessUtilizationForTest(
+      2, 2, 100.0 / max_us, 100, bins));
+  // Trigger BuildProcessUtilizationPyramids across 2 sibling processes (when
+  // !process_utilization_all_built_), then query an unbuilt subrange [0, 1)
+  // (which has >=256 events) while all_built==true -> must return false without
+  // building.
+  timeline_.ensure_process_utilization_pyramids_for_test();
+  ASSERT_EQ(timeline_.process_utilization_pyramids_for_test().size(), 1u);
+  EXPECT_NEAR(ProcessPyramidOccupiedUs(timeline_), kExpectedProc0OccupiedUs,
+              1.0);
+  EXPECT_FALSE(timeline_.TryAccumulateProcessUtilizationForTest(
+      0, 1, 100.0 / max_us, 100, bins));
+  EXPECT_EQ(timeline_.process_utilization_pyramids_for_test().size(), 1u);
+  // DrawUtilizationAreaChartForTest exercises process pyramid + coalesced bars.
+  ImGui::NewFrame();
+  timeline_.Draw();
+  ImDrawList draw_list(ImGui::GetDrawListSharedData());
+  draw_list._ResetForNewFrame();
+  draw_list.PushClipRectFullScreen();
+  timeline_.DrawUtilizationAreaChartForTest(
+      0, 0, 3, 100.0 / max_us, ImVec2(0.0f, 0.0f), 20.0f, &draw_list);
+  EXPECT_GT(draw_list.VtxBuffer.Size, 0);
+  // Also trigger fallback path in DrawUtilizationAreaChart (Proc1 has < 256).
+  timeline_.DrawUtilizationAreaChartForTest(
+      2, 3, 4, 100.0 / max_us, ImVec2(0.0f, 0.0f), 20.0f, &draw_list);
+  ImGui::Render();
+
+  // Part C: Contiguous non-packed & CSR process (3,000 events > 2,048 so
+  // levels[0].tiles is non-empty -> exercises AccumulateLevelUtilization on
+  // both contiguous and CSR levels).
+  for (const bool contiguous : {true, false}) {
+    constexpr int kNumEvents = 3000;
+    FlameChartTimelineData unpacked_data = MakeSingleLevelRunsData(
+        "P", {{.count = kNumEvents, .step_us = 10.0, .duration_us = 5.0}});
+    if (!contiguous) {
+      unpacked_data.level_event_indices.reserve(kNumEvents + 1);
+      for (int i = 0; i < kNumEvents; ++i) {
+        if (i == kNumEvents / 2) {
+          unpacked_data.level_event_indices.push_back(999999);
+        }
+        unpacked_data.level_event_indices.push_back(i);
+      }
+      unpacked_data.level_offsets = {0,
+                                     unpacked_data.level_event_indices.size()};
+    }
+    LoadTimelineWithRange(timeline_, std::move(unpacked_data), {0.0, 30000.0});
+    // Force building process pyramid without prebuilt level MIPs or
+    // level_stats.
+    timeline_.ensure_process_utilization_pyramids_for_test();
+    ASSERT_EQ(timeline_.process_utilization_pyramids_for_test().size(), 1u);
+    // Zoom in past finest MIP (2048 bins -> bw=14.6us; px_per_us=1.0 -> max=2)
+    // so AccumulateLevelUtilization runs on both contiguous & CSR levels.
+    timeline_.SetVisibleRange({100.0, 300.0}, /*animate=*/false);
+    const std::vector<Pixel> zoomed_bins =
+        timeline_.AccumulateLevelUtilizationForTest(0, 1.0, 200);
+    EXPECT_EQ(zoomed_bins.size(), 200u);
+    EXPECT_GT(zoomed_bins[0], 0.0f);
+  }
+
+  // Non-finite span (-1e308 to +1e308 -> +inf) returns nullopt.
+  {
+    FlameChartTimelineData inf_span =
+        MakeSingleLevelRunsData("IP", {{.count = 300, .duration_us = 1.0}});
+    inf_span.entry_start_times[0] = -1e308;
+    inf_span.entry_start_times[299] = 1e308;
+    timeline_.SetTimelineData(std::move(inf_span));
+    timeline_.ensure_process_utilization_pyramids_for_test();
+    EXPECT_TRUE(timeline_.process_utilization_pyramids_for_test().empty());
+  }
+
+  // Zero-span process returns nullopt in
+  // BuildProcessUtilizationPyramidForRange.
+  timeline_.SetTimelineData(
+      MakeSingleLevelRunsData("ZP", {{.count = 300, .start_us = 10.0}}));
+  timeline_.ensure_process_utilization_pyramids_for_test();
+  EXPECT_TRUE(timeline_.process_utilization_pyramids_for_test().empty());
+}
+
+TEST_F(RealTimelineImGuiFixture,
        CompactionEdgesPaletteRefreshAndStandaloneEpochGuards) {
   // Part A: CompactTimelineDataToMipOverview early return when within budget
   // (with full_fidelity_mode disabled so budget check runs).
@@ -3988,6 +4566,17 @@ TEST_F(RealTimelineImGuiFixture,
     EXPECT_EQ(compacted.GetEntryName(compacted.groups[2],
                                      compacted.LevelEventRange(1).first),
               "op");
+    // Compacted level zoomed past finest MIP exercises
+    // AccumulateLevelUtilization compacted branch: event 1 ([10, 15] us) was
+    // evicted by compaction, so pixel 12 is non-zero only via the compacted MIP
+    // fallback.
+    ASSERT_TRUE(timeline_.is_level_raw_events_compacted_for_test(0));
+    timeline_.SetVisibleRange({0.0, 200.0}, /*animate=*/false);
+    const std::vector<Pixel> compacted_bins =
+        timeline_.AccumulateLevelUtilizationForTest(0, 1.0, 200);
+    ASSERT_EQ(compacted_bins.size(), 200u);
+    EXPECT_GT(compacted_bins[12], 0.0f);
+    EXPECT_GT(SumOccupiedBinsUs(compacted_bins), 60.0);
   }
 
   // Part C: PopulateLevelRawPrefixMaxEnds & BuildLevelMipPyramidForLevel edge
@@ -6017,6 +6606,7 @@ TEST_F(RealTimelineImGuiFixture,
   d.entry_total_times[3] = std::numeric_limits<double>::infinity();
   d.groups = MakeSingleThreadProcessGroups("UtilProcThread", 1);
   tl.SetTimelineData(std::move(d));
+  tl.ensure_process_utilization_pyramids_for_test();
   ASSERT_EQ(tl.process_utilization_pyramids_for_test().size(), 1u);
   const Timeline::ProcessUtilizationMip& coarse =
       tl.process_utilization_pyramids_for_test()[0].levels[2];
@@ -6036,10 +6626,13 @@ TEST_F(RealTimelineImGuiFixture,
   FlameChartTimelineData all_non_finite = MakeUnpackedLevelData(
       /*count=*/300, /*step_us=*/10.0, /*duration_us=*/5.0,
       /*populate_csr=*/false, /*name=*/"InfUtilOp");
+  absl::c_fill(all_non_finite.entry_start_times,
+               std::numeric_limits<double>::quiet_NaN());
   absl::c_fill(all_non_finite.entry_total_times,
                std::numeric_limits<double>::infinity());
   all_non_finite.groups = MakeSingleThreadProcessGroups("InfProcThread", 1);
   tl.SetTimelineData(std::move(all_non_finite));
+  tl.ensure_process_utilization_pyramids_for_test();
   EXPECT_THAT(tl.process_utilization_pyramids_for_test(), IsEmpty());
 }
 
@@ -6750,6 +7343,1092 @@ TEST(FindVisibleTileRangeTest, RespectsIncludeStartEqualAndPrefixMaxEnds) {
                                      internal::TileStartBoundary::kExclusive);
   EXPECT_EQ(nm_exclusive.first, 4u);
   EXPECT_EQ(nm_exclusive.last, 4u);
+}
+
+TEST_F(RealTimelineImGuiFixture,
+       ProcessUtilizationPyramidHandlesCompactedFlagAndOverviewRestore) {
+  // 1. Server-downsampled trace sets is_compacted=true without locally
+  // compacting raw events: lazy pyramid construction must still succeed.
+  timeline_.set_full_fidelity_mode(false);
+  timeline_.set_incremental_fetch_enabled(false);
+  timeline_.set_is_compacted(true);
+  LoadTimelineWithRange(timeline_,
+                        MakePackedProcessTimeline(PackedProcessSpec{
+                            .num_levels = 1, .events_per_level = 300}),
+                        {0.0, 3000.0});
+  ASSERT_TRUE(timeline_.is_compacted());
+  ASSERT_FALSE(timeline_.is_level_raw_events_compacted_for_test(0));
+  ASSERT_TRUE(timeline_.process_utilization_pyramids_for_test().empty());
+  std::vector<Pixel> bins;
+  EXPECT_TRUE(timeline_.TryAccumulateProcessUtilizationForTest(
+      /*start_level=*/0, /*end_level=*/1, /*px_per_time_unit_val=*/0.1,
+      /*num_bins=*/300, bins));
+  ASSERT_EQ(timeline_.process_utilization_pyramids_for_test().size(), 1u);
+  EXPECT_NEAR(ProcessPyramidOccupiedUs(timeline_), 1500.0, 1e-2);
+  EXPECT_GT(SumOccupiedBinsUs(bins), 0.0);
+
+  // 2. Local compaction builds pre-compaction pyramids and marks levels
+  // raw_events_compacted. Stashing and restoring SavedFullOverview must retain
+  // process_utilization_all_built so post-restore rebuild calls do not clobber
+  // pre-compaction pyramids with compacted raw data.
+  ConfigureCompactionPolicy(timeline_, CompactionMode::kForceCompact);
+  timeline_.SetTimelineData(MakePackedProcessTimeline(
+      PackedProcessSpec{.num_levels = 2, .events_per_level = 300}));
+  ASSERT_TRUE(timeline_.is_level_raw_events_compacted_for_test(0));
+  ASSERT_EQ(timeline_.process_utilization_pyramids_for_test().size(), 1u);
+  const double pre_compaction_sum = ProcessPyramidOccupiedUs(timeline_);
+  EXPECT_NEAR(pre_compaction_sum, 3000.0, 1e-2);
+
+  timeline_.MarkCurrentDataAsFullOverview();
+  timeline_.PrepareForFilteredRefetch();
+  timeline_.ReleaseTimelineEntriesPreservingState();
+  ASSERT_TRUE(timeline_.HasSavedFullOverview());
+  // Load a zoomed slice (resets process_utilization_pyramids_,
+  // process_utilization_index_by_range_, and process_utilization_all_built_),
+  // then restore the compacted overview. Both TryAccumulate and
+  // ensure_process_utilization_pyramids_for_test must preserve the exact
+  // pre-compaction pyramid.
+  ConfigureCompactionPolicy(timeline_, CompactionMode::kAllowUncompacted);
+  timeline_.SetTimelineData(MakePackedProcessTimeline(
+      PackedProcessSpec{.num_levels = 2, .events_per_level = 10}));
+  ASSERT_TRUE(timeline_.RestoreSavedFullOverview());
+  EXPECT_TRUE(timeline_.TryAccumulateProcessUtilizationForTest(
+      /*start_level=*/0, /*end_level=*/2, /*px_per_time_unit_val=*/0.1,
+      /*num_bins=*/300, bins));
+  timeline_.ensure_process_utilization_pyramids_for_test();
+  ASSERT_EQ(timeline_.process_utilization_pyramids_for_test().size(), 1u);
+  EXPECT_NEAR(ProcessPyramidOccupiedUs(timeline_), pre_compaction_sum, 1e-2);
+
+  // 2b. RestoreSavedFullOverview clears zoomed-slice negative cache entries so
+  // an overview process that had <256 events in the zoomed slice can still be
+  // built lazily after zoom-out.
+  {
+    TestTimeline restore_timeline(color_palette_);
+    ConfigureCompactionPolicy(restore_timeline,
+                              CompactionMode::kAllowUncompacted);
+    restore_timeline.set_full_fidelity_mode(true);
+    LoadTimelineWithRange(
+        restore_timeline,
+        MakeTwoSiblingProcessesData(SiblingStorageKind::kUnpacked),
+        {0.0, 3000.0});
+    restore_timeline.MarkCurrentDataAsFullOverview();
+    // Build only P1 [1, 2) before stashing ->
+    // process_utilization_all_built_=false.
+    EXPECT_TRUE(restore_timeline.TryAccumulateProcessUtilizationForTest(
+        1, 2, 0.1, 300, bins));
+    restore_timeline.PrepareForFilteredRefetch();
+    restore_timeline.ReleaseTimelineEntriesPreservingState();
+    ASSERT_TRUE(restore_timeline.HasSavedFullOverview());
+    // Zoomed slice has only 2 events in P0 [0, 1) -> negative-caches (0, 1).
+    restore_timeline.SetTimelineData(
+        MakeSingleLevelRunsData("P0", {{.count = 2, .duration_us = 1.0}}));
+    EXPECT_FALSE(restore_timeline.TryAccumulateProcessUtilizationForTest(
+        0, 1, 0.1, 300, bins));
+    // Restoring overview must clear negative cache so P0 [0, 1) builds.
+    ASSERT_TRUE(restore_timeline.RestoreSavedFullOverview());
+    EXPECT_TRUE(restore_timeline.TryAccumulateProcessUtilizationForTest(
+        0, 1, 0.1, 300, bins));
+  }
+
+  // 3. When a zoomed slice borrows a raw_events_compacted MIP pyramid on an
+  // empty level, EnsureProcessUtilizationPyramidForRange rejects ranges
+  // overlapping that compacted level without blocking uncompacted siblings.
+  timeline_.PrepareForFilteredRefetch();
+  timeline_.ReleaseTimelineEntriesPreservingState();
+  FlameChartTimelineData zoomed = MakePackedProcessTimeline(PackedProcessSpec{
+      .num_levels = 2,
+      .events_per_level = 300,
+      .time_origin_ps = 10'000'000ULL,
+  });
+  // Empty level 0 borrows the overview pyramid (raw_events_compacted = true,
+  // level_min_ts = 0.0); level 1 retains 600 uncompacted events starting at
+  // 10.0 us (`level_offsets.back() == 600`).
+  zoomed.level_offsets = {0, 0, 600};
+  zoomed.groups[2].name_offset = 0;
+  ConfigureCompactionPolicy(timeline_, CompactionMode::kAllowUncompacted);
+  timeline_.SetLoadedActiveTracks({{1, 2}});
+  timeline_.SetTimelineData(std::move(zoomed));
+  ASSERT_TRUE(timeline_.is_level_raw_events_compacted_for_test(0));
+  ASSERT_FALSE(timeline_.is_level_raw_events_compacted_for_test(1));
+  EXPECT_FALSE(timeline_.TryAccumulateProcessUtilizationForTest(
+      /*start_level=*/0, /*end_level=*/2, /*px_per_time_unit_val=*/0.1,
+      /*num_bins=*/300, bins));
+  // Verify the compacted-overlapping range was negative-cached on the first
+  // call: clearing raw_events_compacted must not trigger a rebuild on retry.
+  timeline_.mutable_level_mip_pyramids_for_test()[0].raw_events_compacted =
+      false;
+  EXPECT_FALSE(timeline_.TryAccumulateProcessUtilizationForTest(
+      /*start_level=*/0, /*end_level=*/2, /*px_per_time_unit_val=*/0.1,
+      /*num_bins=*/300, bins));
+  timeline_.mutable_level_mip_pyramids_for_test()[0].raw_events_compacted =
+      true;
+  EXPECT_TRUE(timeline_.TryAccumulateProcessUtilizationForTest(
+      /*start_level=*/1, /*end_level=*/2, /*px_per_time_unit_val=*/0.1,
+      /*num_bins=*/300, bins));
+  // Calling BuildProcessUtilizationPyramids across the range with a borrowed
+  // compacted level exercises skipping raw_events_compacted in
+  // CollectProcessRangeBounds: min_ts must stay 10.0 (not 0.0 from borrowed
+  // level 0).
+  timeline_.ensure_process_utilization_pyramids_for_test();
+  ASSERT_EQ(timeline_.process_utilization_pyramids_for_test().size(), 1u);
+  EXPECT_DOUBLE_EQ(
+      timeline_.process_utilization_pyramids_for_test()[0].levels[0].min_ts,
+      10.0);
+
+  // 4. Reloading new data after negative-caching (0, 1) on a small timeline
+  // must clear `process_utilization_attempted_ranges_` so
+  // EnsureProcessUtilizationPyramidForRange builds on the new data.
+  {
+    TestTimeline reload_timeline(color_palette_);
+    LoadTimelineWithRange(
+        reload_timeline,
+        MakeSingleLevelRunsData("SmallP", {{.count = 10, .duration_us = 1.0}}),
+        {0.0, 3000.0});
+    EXPECT_FALSE(reload_timeline.TryAccumulateProcessUtilizationForTest(
+        0, 1, 0.1, 300, bins));
+    reload_timeline.SetTimelineData(MakePackedProcessTimeline(
+        PackedProcessSpec{.num_levels = 1, .events_per_level = 300}));
+    EXPECT_TRUE(reload_timeline.TryAccumulateProcessUtilizationForTest(
+        0, 1, 0.1, 300, bins));
+  }
+}
+
+TEST_F(RealTimelineImGuiFixture,
+       ProcessUtilizationPyramidSubnormalSpansAndClampedMalformedDurations) {
+  // 1. Subnormal reciprocal overflow (span = 1e-307 -> bw0 > 0, inv_bw0 = +inf)
+  // and bin-width underflow (span = denorm_min -> bw0 == 0) must reject cleanly
+  // without NaN cast UB or WASM traps.
+  for (const double tiny_span :
+       {1e-307, std::numeric_limits<double>::denorm_min()}) {
+    LoadTimelineWithRange(
+        timeline_,
+        MakeSingleLevelRunsData(
+            "TinyP", {{.count = 259}, {.count = 1, .duration_us = tiny_span}}),
+        {0.0, 1.0});
+    std::vector<Pixel> bins;
+    EXPECT_FALSE(timeline_.TryAccumulateProcessUtilizationForTest(
+        /*start_level=*/0, /*end_level=*/1, /*px_per_time_unit_val=*/1.0,
+        /*num_bins=*/100, bins))
+        << "tiny_span=" << tiny_span;
+    EXPECT_TRUE(timeline_.process_utilization_pyramids_for_test().empty())
+        << "tiny_span=" << tiny_span;
+  }
+
+  // 2. Malformed +inf and negative durations must clamp consistently whether
+  // process bounds are collected via raw record_event (levels < 129 events so
+  // LevelMipPyramid is inactive) or via LevelMipPyramid (single 300-event
+  // level).
+  auto make_malformed_data = [](int num_levels, int per_level) {
+    FlameChartTimelineData data;
+    AttachCollapsedProcessGroups(data, "MalformedP", num_levels,
+                                 /*thread_prefix=*/"T");
+    data.level_offsets = {0};
+    for (int lvl = 0; lvl < num_levels; ++lvl) {
+      for (int i = 0; i < per_level; ++i) {
+        data.entry_names.push_back("op");
+        data.entry_levels.push_back(static_cast<uint16_t>(lvl));
+        const int global_i = lvl * per_level + i;
+        data.entry_start_times.push_back(static_cast<double>(global_i) * 10.0);
+        if (global_i == 5) {
+          data.entry_total_times.push_back(
+              std::numeric_limits<double>::infinity());
+        } else if (global_i == num_levels * per_level - 1) {
+          data.entry_total_times.push_back(-50.0);
+        } else {
+          data.entry_total_times.push_back(5.0);
+        }
+      }
+      data.level_offsets.push_back(data.entry_start_times.size());
+    }
+    return data;
+  };
+
+  // 3 levels x 100 events (< 129 per level): LevelMipPyramid stays inactive so
+  // CollectProcessRangeBounds executes raw record_event directly.
+  TestTimeline without_level_mip(color_palette_);
+  without_level_mip.SetTimelineData(make_malformed_data(3, 100));
+  ASSERT_FALSE(without_level_mip.level_mip_pyramids_for_test()[0].has_pyramid);
+  without_level_mip.ensure_process_utilization_pyramids_for_test();
+  ASSERT_EQ(without_level_mip.process_utilization_pyramids_for_test().size(),
+            1u);
+
+  TestTimeline with_level_mip(color_palette_);
+  with_level_mip.SetTimelineData(make_malformed_data(1, 300));
+  with_level_mip.ensure_level_mip_pyramid_for_test(0);
+  ASSERT_TRUE(with_level_mip.level_mip_pyramids_for_test()[0].has_pyramid);
+  with_level_mip.ensure_process_utilization_pyramids_for_test();
+  ASSERT_EQ(with_level_mip.process_utilization_pyramids_for_test().size(), 1u);
+
+  const Timeline::ProcessUtilizationMip& raw_scan_mip =
+      without_level_mip.process_utilization_pyramids_for_test()[0].levels[0];
+  const Timeline::ProcessUtilizationMip& level_mip_backed =
+      with_level_mip.process_utilization_pyramids_for_test()[0].levels[0];
+  EXPECT_DOUBLE_EQ(raw_scan_mip.min_ts, 0.0);
+  EXPECT_DOUBLE_EQ(raw_scan_mip.min_ts, level_mip_backed.min_ts);
+  EXPECT_DOUBLE_EQ(raw_scan_mip.bin_width_us, 2990.0 / 2048.0);
+  EXPECT_DOUBLE_EQ(raw_scan_mip.bin_width_us, level_mip_backed.bin_width_us);
+  EXPECT_NEAR(SumOccupiedBinsUs(raw_scan_mip.occupied_us_bins), 298.0 * 5.0,
+              1e-2);
+  EXPECT_NEAR(SumOccupiedBinsUs(level_mip_backed.occupied_us_bins), 298.0 * 5.0,
+              1e-2);
+}
+
+TEST_F(RealTimelineImGuiFixture,
+       AccumulateLevelUtilizationDenseFallbackHandlesCorruptCsrAndOverlaps) {
+  // 1. Dense uncompacted contiguous, positive corrupt-CSR, and negative
+  // corrupt-CSR levels (> 8 * 2048 events, 10% duty cycle: [base+i*10, +1]).
+  // When visible_events_count > 8 * 2048, selected_mip=0 spreads uniform ~0.1
+  // density across idle pixel 5 (whereas raw accumulation yields bins[5]==0.0
+  // and bins[0]==1.0). The negative-timestamp case ensures out-of-range CSR
+  // sentinels in the upper-bound PartitionPoint return true rather than falling
+  // through to EntryStartUs(invalid) == 0.0 > visible_end == -1.0.
+  struct DenseFallbackCase {
+    absl::string_view label;
+    bool contiguous;
+    Microseconds start_base;
+    Microseconds range_end;
+    bool check_narrow_and_mid;
+  };
+  constexpr std::array<DenseFallbackCase, 3> kDenseCases = {{
+      {"contiguous", true, 0.0, 200000.0, true},
+      {"corrupt_csr", false, 0.0, 200000.0, true},
+      {"neg_corrupt_csr", false, -200010.0, -1.0, false},
+  }};
+  constexpr int kDenseEventCount = 20000;
+  for (const DenseFallbackCase& test_case : kDenseCases) {
+    FlameChartTimelineData data = MakeSingleLevelRunsData(
+        test_case.label, {{.count = kDenseEventCount,
+                           .start_us = test_case.start_base,
+                           .step_us = 10.0,
+                           .duration_us = 1.0}});
+    if (!test_case.contiguous) {
+      AttachCorruptCsrMidpointSentinels(data, kDenseEventCount);
+    }
+    LoadTimelineWithRange(timeline_, std::move(data),
+                          {test_case.start_base, test_case.range_end});
+
+    // Full range: 20,000 visible events > 8 * 2048 -> selected_mip = 0.
+    const std::vector<Pixel> dense_bins =
+        timeline_.AccumulateLevelUtilizationForTest(0, 1.0, 200);
+    ASSERT_EQ(dense_bins.size(), 200u) << test_case.label;
+    EXPECT_GT(dense_bins[5], 0.0f) << test_case.label;
+    EXPECT_LT(dense_bins[0], 0.5f) << test_case.label;
+
+    if (test_case.check_narrow_and_mid) {
+      // Narrow range: 20 visible events <= 8 * 2048 -> raw scan.
+      timeline_.SetVisibleRange({0.0, 200.0}, /*animate=*/false);
+      const std::vector<Pixel> narrow_bins =
+          timeline_.AccumulateLevelUtilizationForTest(0, 1.0, 200);
+      ASSERT_EQ(narrow_bins.size(), 200u) << test_case.label;
+      EXPECT_FLOAT_EQ(narrow_bins[0], 1.0f) << test_case.label;
+      EXPECT_FLOAT_EQ(narrow_bins[5], 0.0f) << test_case.label;
+
+      // Mid-range query on corrupt CSR exercises lower-bound PartitionPoint
+      // out-of-range guards.
+      if (!test_case.contiguous) {
+        timeline_.SetVisibleRange({100000.0, 100200.0}, /*animate=*/false);
+        const std::vector<Pixel> mid_bins =
+            timeline_.AccumulateLevelUtilizationForTest(0, 1.0, 200);
+        ASSERT_EQ(mid_bins.size(), 200u);
+        EXPECT_FLOAT_EQ(mid_bins[0], 1.0f);
+      }
+    }
+  }
+
+  // 2. Exact threshold boundary (8 * 2048 = 16384 vs 16385 visible events)
+  // pins `>`, threshold `8`, `end <= visible_start`, `!(visible_end < start)`,
+  // and `start + ClampNonNegativeDuration(dur)`.
+  {
+    timeline_.set_data_time_range({0.0, 163850.0});
+    timeline_.SetTimelineData(MakeSingleLevelRunsData(
+        "ThreshP", {{.count = 16385, .step_us = 10.0, .duration_us = 1.0}}));
+    // Event 16384 starts at exactly visible_end (163840.0): count = 16385 >
+    // 16384 -> MIP level-0 fallback triggers.
+    timeline_.SetVisibleRange({0.0, 163840.0}, /*animate=*/false);
+    EXPECT_GT(timeline_.AccumulateLevelUtilizationForTest(0, 1.0, 200)[5],
+              0.0f);
+    // Event 0 ends at 1.0 > visible_start=0.5: count = 16385 > 16384 -> MIP.
+    timeline_.SetVisibleRange({0.5, 163840.0}, /*animate=*/false);
+    EXPECT_GT(timeline_.AccumulateLevelUtilizationForTest(0, 1.0, 200)[5],
+              0.0f);
+    // Event 0 ends at exactly visible_start (1.0): count = 16384 == 8*2048 ->
+    // stays on raw scan (pixel 5 inside idle gap [1, 10) is 0.0).
+    timeline_.SetVisibleRange({1.0, 163840.0}, /*animate=*/false);
+    const std::vector<Pixel> at_exact =
+        timeline_.AccumulateLevelUtilizationForTest(0, 1.0, 200);
+    EXPECT_FLOAT_EQ(at_exact[5], 0.0f);
+    EXPECT_FLOAT_EQ(at_exact[9], 1.0f);
+  }
+
+  // 3. Overlapping spans with non-monotonic end times: raw_prefix_max_ends
+  // prevents undercounting the 10,001 long spans [0, 60000] when querying
+  // [50000, 56000]. MIP level-0 caps per-tile density <= 1.0 (bins[0] <= 5.0),
+  // whereas an O(N) raw fallback would accumulate >= 10001.0 in bins[0].
+  timeline_.set_data_time_range({0.0, 60000.0});
+  timeline_.SetVisibleRange({50000.0, 56000.0}, /*animate=*/false);
+  timeline_.SetTimelineData(MakeSingleLevelRunsData(
+      "OverlapP",
+      {{.count = 10001, .start_us = 0.0, .duration_us = 60000.0},
+       {.count = 10001,
+        .start_us = 10000.0,
+        .step_us = 1.0,
+        .duration_us = 1.0},
+       {.count = 2, .start_us = 55000.0, .step_us = 1.0, .duration_us = 1.0}}));
+  const std::vector<Pixel> overlap_bins =
+      timeline_.AccumulateLevelUtilizationForTest(0, 1.0, 200);
+  ASSERT_EQ(overlap_bins.size(), 200u);
+  EXPECT_GT(overlap_bins[0], 0.0f);
+  EXPECT_LE(overlap_bins[0], 5.0f);
+
+  // 4. Overlapping boundary pinning absl::c_upper_bound (strictly >
+  // visible_start vs lower_bound >= visible_start): event 0 ends at exactly
+  // visible_start (50000.0) followed by 16,384 shorter events (populating
+  // raw_prefix_max_ends with 50000.0 across indices 0..16384) and 16 events at
+  // [55000, 56000]. upper_bound skips the first 16,385 events (count=16 <=
+  // 16384 -> raw scan -> bin 500 >= 15.0f), whereas lower_bound would count all
+  // 16,401 events (> 16384) and trigger MIP fallback (capping bin 500 <= 2.0f).
+  timeline_.set_data_time_range({0.0, 56000.0});
+  timeline_.SetTimelineData(MakeSingleLevelRunsData(
+      "UbP", {{.count = 1, .start_us = 0.0, .duration_us = 50000.0},
+              {.count = 16384, .start_us = 0.0, .duration_us = 100.0},
+              {.count = 16, .start_us = 55000.0, .duration_us = 1000.0}}));
+  // bw0 = 56000 / 2048 = 27.34 us; px_per_us = 0.1 -> max_bw = 20.0 < 27.34 so
+  // SelectMipLevel returns -1 and AccumulateLevelUtilization checks raw budget.
+  timeline_.SetVisibleRange({50000.0, 56000.0}, /*animate=*/false);
+  const std::vector<Pixel> upper_bound_bins =
+      timeline_.AccumulateLevelUtilizationForTest(0, 0.1, 600);
+  ASSERT_EQ(upper_bound_bins.size(), 600u);
+  // t=55000 maps to x = (55000 - 50000) * 0.1 = 500.
+  EXPECT_GE(upper_bound_bins[500], 15.0f);
+
+  // 5. Dense unsorted level (`!all_levels_start_sorted`): 8,000 overlapping
+  // events in [0, 10] followed by 9,000 late events at [100000, 100005] and 6
+  // trailing [0, 10] events. Without the `all_levels_start_sorted` guard,
+  // `PartitionPoint` under-counts to 8,000 (<= 16,384) and stays on raw scan
+  // (accumulating 8,000.0 in bin 0); with the guard, MIP level-0 fallback
+  // triggers and caps bin 0 density <= 5.0.
+  {
+    FlameChartTimelineData unsorted = MakeSingleLevelRunsData(
+        "UnsortedDenseP",
+        {{.count = 8000, .start_us = 0.0, .duration_us = 10.0},
+         {.count = 9000, .start_us = 100000.0, .duration_us = 5.0},
+         {.count = 6, .start_us = 0.0, .duration_us = 10.0}});
+    unsorted.all_levels_start_sorted = false;
+    timeline_.set_data_time_range({0.0, 200000.0});
+    timeline_.SetTimelineData(std::move(unsorted));
+    timeline_.SetVisibleRange({0.0, 1000.0}, /*animate=*/false);
+    const std::vector<Pixel> unsorted_bins =
+        timeline_.AccumulateLevelUtilizationForTest(0, 1.0, 200);
+    ASSERT_EQ(unsorted_bins.size(), 200u);
+    EXPECT_GT(unsorted_bins[0], 0.0f);
+    EXPECT_LE(unsorted_bins[0], 5.0f);
+  }
+}
+
+TEST_F(RealTimelineImGuiFixture,
+       ProcessUtilizationCompactedMipAndGroupCacheEdges) {
+  // 1. Compacted level fallback selects the exact finest available MIP level:
+  // place event 0 at [0, 5] and event 1 at [35, 40] (separate bins in the
+  // finest active MIP, merged in the next coarser MIP), with remaining events
+  // starting at 50 us. Pixel 20 (t=20 us) is 0.0 ONLY when the finest active
+  // MIP (m=0 for 2500 events, m=1 for 600 events) is chosen instead of coarser.
+  for (const int events_per_level : {2500, 600}) {
+    FlameChartTimelineData data = MakePackedProcessTimeline(PackedProcessSpec{
+        .num_levels = 1, .events_per_level = 0, .expanded = false});
+    data.ReservePacked(static_cast<size_t>(events_per_level));
+    PushPackedNamedEvent(data, 0ULL, 5'000'000ULL);
+    PushPackedNamedEvent(data, 35'000'000ULL, 5'000'000ULL);
+    for (int i = 2; i < events_per_level; ++i) {
+      PushPackedNamedEvent(
+          data, 50'000'000ULL + static_cast<uint64_t>(i - 2) * 10'000'000ULL,
+          5'000'000ULL);
+    }
+    data.level_offsets = {0, static_cast<size_t>(events_per_level)};
+    ConfigureCompactionPolicy(timeline_, CompactionMode::kForceCompact);
+    timeline_.SetTimelineData(std::move(data));
+    ASSERT_TRUE(timeline_.is_level_raw_events_compacted_for_test(0));
+    timeline_.SetVisibleRange({0.0, 200.0}, /*animate=*/false);
+    const std::vector<Pixel> bins =
+        timeline_.AccumulateLevelUtilizationForTest(0, 1.0, 200);
+    ASSERT_EQ(bins.size(), 200u);
+    EXPECT_GT(bins[2], 0.0f) << "n=" << events_per_level;
+    EXPECT_FLOAT_EQ(bins[20], 0.0f) << "n=" << events_per_level;
+  }
+
+  // 2. CompactTimelineDataToMipOverviewInternal with 2 sibling processes when
+  // !process_utilization_all_built_ (only P0 lazily built -> compaction must
+  // still build both P0 & P1) and when process_utilization_all_built_ (both
+  // already built).
+  for (const bool prebuild_all : {false, true}) {
+    TestTimeline timeline(color_palette_);
+    ConfigureCompactionPolicy(timeline, CompactionMode::kAllowUncompacted);
+    LoadTimelineWithRange(
+        timeline, MakeTwoSiblingProcessesData(SiblingStorageKind::kPacked),
+        {0.0, 3000.0});
+    std::vector<Pixel> bins;
+    if (prebuild_all) {
+      timeline.ensure_process_utilization_pyramids_for_test();
+    } else {
+      EXPECT_TRUE(timeline.TryAccumulateProcessUtilizationForTest(0, 1, 0.1,
+                                                                  300, bins));
+    }
+    ConfigureCompactionPolicy(timeline, CompactionMode::kForceCompact);
+    timeline.CompactTimelineDataToMipOverview();
+    ASSERT_EQ(timeline.process_utilization_pyramids_for_test().size(), 2u);
+    EXPECT_NEAR(ProcessPyramidOccupiedUs(timeline, /*index=*/1), 1500.0, 1e-2);
+  }
+
+  // 3. Non-empty levels with zero total events hits early return in
+  // BuildProcessUtilizationPyramids; 255 events (< kMinEvents=256) returns
+  // nullopt (pinning the exact 256 threshold).
+  {
+    FlameChartTimelineData zero_events;
+    zero_events.level_offsets = {0, 0};
+    timeline_.set_is_compacted(false);
+    timeline_.SetTimelineData(std::move(zero_events));
+    timeline_.ensure_process_utilization_pyramids_for_test();
+    EXPECT_TRUE(timeline_.process_utilization_pyramids_for_test().empty());
+
+    timeline_.SetTimelineData(MakeSingleLevelRunsData(
+        "BelowMinP", {{.count = 255, .step_us = 10.0, .duration_us = 5.0}}));
+    timeline_.ensure_process_utilization_pyramids_for_test();
+    EXPECT_TRUE(timeline_.process_utilization_pyramids_for_test().empty());
+  }
+
+  // 4. Cache lookup with matching start_level & differing end_level,
+  // non-flame kProcessNestingLevel group skipped (even with matching range),
+  // GetProcessEndLevel mismatch, SelectMipLevel returning -1 when zoomed past
+  // finest bin, and SelectMipLevel selecting coarsest m=2 when zoomed out.
+  {
+    FlameChartTimelineData data = MakePackedProcessTimeline(
+        PackedProcessSpec{.num_levels = 2, .events_per_level = 300});
+    Group counter_proc = MakeProcessGroup("CounterProc", 0, 0, false, 99);
+    counter_proc.type = Group::Type::kCounter;
+    data.groups.insert(data.groups.begin(), counter_proc);
+    ConfigureCompactionPolicy(timeline_, CompactionMode::kAllowUncompacted);
+    LoadTimelineWithRange(timeline_, std::move(data), {0.0, 3000.0});
+    std::vector<Pixel> bins;
+    EXPECT_TRUE(
+        timeline_.TryAccumulateProcessUtilizationForTest(0, 2, 0.1, 300, bins));
+    // Zoomed past finest bin (~1.46 us) -> SelectMipLevel returns -1.
+    EXPECT_FALSE(timeline_.TryAccumulateProcessUtilizationForTest(0, 2, 100.0,
+                                                                  300, bins));
+    // Same start_level=0, different end_level=1 -> misses cache and group scan.
+    EXPECT_TRUE(
+        timeline_.TryAccumulateProcessUtilizationForTest(0, 1, 0.1, 300, bins));
+    ASSERT_EQ(timeline_.process_utilization_pyramids_for_test().size(), 2u);
+    EXPECT_EQ(timeline_.process_utilization_pyramids_for_test()[0].group_index,
+              1);
+    EXPECT_EQ(timeline_.process_utilization_pyramids_for_test()[1].group_index,
+              -1);
+
+    // Non-flame process group whose GetProcessEndLevel matches [0, 1) must
+    // still be skipped (group_index remains -1).
+    FlameChartTimelineData counter_only = MakePackedProcessTimeline(
+        PackedProcessSpec{.num_levels = 1, .events_per_level = 300});
+    counter_only.groups[0].type = Group::Type::kCounter;
+    timeline_.SetTimelineData(std::move(counter_only));
+    EXPECT_TRUE(
+        timeline_.TryAccumulateProcessUtilizationForTest(0, 1, 0.1, 300, bins));
+    ASSERT_EQ(timeline_.process_utilization_pyramids_for_test().size(), 1u);
+    EXPECT_EQ(timeline_.process_utilization_pyramids_for_test()[0].group_index,
+              -1);
+
+    // SelectMipLevel chooses coarsest m=2 (bw2=20us) over m=1 (bw1=5us): 255
+    // events inside [0, 4] us and 1 event at [2559, 2560] us leave [10, 15] us
+    // empty in m=1 (bin 2) but covered by bin 0 of m=2 ([0, 20) us).
+    LoadTimelineWithRange(
+        timeline_,
+        MakeSingleLevelRunsData(
+            "CoarseP", {{.count = 255, .step_us = 0.01, .duration_us = 1.0},
+                        {.count = 1, .start_us = 2559.0, .duration_us = 1.0}}),
+        {0.0, 2560.0});
+    // bw2 = 2560/128 = 20us; px_per_us = 0.125 -> max_bw = 2.5/0.125 = 20us ->
+    // selects m=2, making pixel 1 ([8, 16) us) positive only on m=2.
+    EXPECT_TRUE(timeline_.TryAccumulateProcessUtilizationForTest(0, 1, 0.125,
+                                                                 320, bins));
+    ASSERT_GE(bins.size(), 2u);
+    EXPECT_GT(bins[1], 0.0f);
+  }
+}
+
+TEST_F(RealTimelineImGuiFixture, ProcessUtilizationCsrAndPackedFastPathEdges) {
+  // 1. CSR fallback in both CollectProcessRangeBounds and
+  // BuildProcessUtilizationPyramidForRange (3 levels * 100 events < 129 so
+  // level MIPs stay inactive) with < 0 and >= total_events CSR indices, unique
+  // min_ts on idx==0 (pins idx < 0 vs idx <= 0), NaN start time, and stale
+  // level_stats count mismatch.
+  {
+    FlameChartTimelineData csr;
+    AttachCollapsedProcessGroups(csr, "CsrP", /*num_levels=*/3,
+                                 /*thread_prefix=*/"T");
+    csr.level_offsets = {0};
+    for (int lvl = 0; lvl < 3; ++lvl) {
+      for (int i = 0; i < 100; ++i) {
+        const int idx = static_cast<int>(csr.entry_start_times.size());
+        csr.entry_names.push_back("op");
+        csr.entry_levels.push_back(static_cast<uint16_t>(lvl));
+        const double start =
+            (lvl == 0 && i == 0)
+                ? 50.0
+                : ((lvl == 0 && i == 10)
+                       ? std::numeric_limits<double>::quiet_NaN()
+                       : 100.0 + static_cast<double>(i) * 10.0);
+        csr.entry_start_times.push_back(start);
+        csr.entry_total_times.push_back(5.0);
+        if (lvl == 0 && i == 2) csr.level_event_indices.push_back(-1);
+        if (lvl == 0 && i == 4) csr.level_event_indices.push_back(300);
+        csr.level_event_indices.push_back(idx);
+      }
+      csr.level_offsets.push_back(csr.level_event_indices.size());
+    }
+    // Stale level_stats count mismatch on level 0 forces fallback past stats.
+    csr.level_stats = {{.min_start_ps = 0, .max_end_ps = 1000, .count = 1}};
+    timeline_.SetTimelineData(std::move(csr));
+    timeline_.ensure_process_utilization_pyramids_for_test();
+    ASSERT_EQ(timeline_.process_utilization_pyramids_for_test().size(), 1u);
+    const Timeline::ProcessUtilizationMip& csr_mip0 =
+        timeline_.process_utilization_pyramids_for_test()[0].levels[0];
+    EXPECT_DOUBLE_EQ(csr_mip0.min_ts, 50.0);
+    EXPECT_NEAR(SumOccupiedBinsUs(csr_mip0.occupied_us_bins), 299.0 * 5.0,
+                1e-2);
+  }
+
+  // 2. Non-finite -inf start time with valid level_stats pins !isfinite(s) in
+  // accumulate_span (without it, e = -inf <= b0_end would falsely add 5.0 us).
+  {
+    FlameChartTimelineData neg_inf_start = MakeSingleLevelRunsData(
+        "NegInfS", {{.count = 260, .step_us = 10.0, .duration_us = 5.0}});
+    neg_inf_start.entry_start_times[10] =
+        -std::numeric_limits<double>::infinity();
+    neg_inf_start.level_stats = {
+        {.min_start_ps = 0, .max_end_ps = 2'600'000'000ULL, .count = 260u}};
+    timeline_.SetTimelineData(std::move(neg_inf_start));
+    timeline_.ensure_process_utilization_pyramids_for_test();
+    ASSERT_EQ(timeline_.process_utilization_pyramids_for_test().size(), 1u);
+    EXPECT_NEAR(ProcessPyramidOccupiedUs(timeline_), 259.0 * 5.0, 1e-2);
+  }
+
+  // 3. Contiguous partially packed (packed_start_ps_ present, packed_total_ps_
+  // empty -> legacy entry_total_times fallback).
+  {
+    FlameChartTimelineData half_packed;
+    AttachCollapsedProcessGroups(half_packed, "HalfP", /*num_levels=*/1,
+                                 /*thread_prefix=*/"T");
+    half_packed.packed_start_ps_.Reserve(260);
+    for (int i = 0; i < 260; ++i) {
+      half_packed.packed_start_ps_.PushBack(static_cast<uint64_t>(i) *
+                                            10'000'000ULL);
+      half_packed.entry_total_times.push_back(4.0);
+      half_packed.entry_names.push_back("op");
+      half_packed.entry_levels.push_back(0);
+    }
+    half_packed.level_offsets = {0, 260};
+    timeline_.SetTimelineData(std::move(half_packed));
+    timeline_.ensure_process_utilization_pyramids_for_test();
+    ASSERT_EQ(timeline_.process_utilization_pyramids_for_test().size(), 1u);
+    EXPECT_NEAR(ProcessPyramidOccupiedUs(timeline_), 260.0 * 4.0, 1e-2);
+  }
+
+  // 4. Packed fast-path edge branches:
+  // - level 0 (sorted, non-overlapping): single-event run straddling b0_end at
+  //   j=0 (guards run_end <= j + 1 underflow), 2-event run spilling into an
+  //   empty bin 3 (guards last_fits_in_bin), unsorted pair triggering
+  //   span_cap_ps underflow guard, zero-duration isolated event, and 2-event
+  //   run in bin 2047 (max_b0) with rounding s+d > b0_end.
+  // - level 1 (overlapping): max_b0 rounding event via accumulate_span.
+  {
+    constexpr uint64_t kOriginPs = 1'000'000ULL;
+    constexpr uint64_t kBigSpanPs = 3'000'000'000'014ULL;
+    constexpr uint64_t kEndDurPs = 333'333ULL;
+    constexpr uint64_t kBigEndRelPs = kBigSpanPs - kEndDurPs;
+    FlameChartTimelineData packed;
+    AttachCollapsedProcessGroups(packed, "PackedEdgeP", /*num_levels=*/2,
+                                 /*thread_prefix=*/"T");
+    packed.time_origin_ps = kOriginPs;
+    packed.all_levels_start_sorted = true;
+    packed.interned_string_pool = {"", "op"};
+    // Event j=0 alone in bin 0 straddling b0_end (~1464.8 us) into bin 1.
+    PushPackedNamedEvent(packed, 1'000'000'000ULL, 1'000'000'000ULL);
+    // 2-event run in bin 2 ([2929.7, 4394.5) us), 2nd event spills into bin 3.
+    PushPackedNamedEvent(packed, 3'000'000'000ULL, 100'000'000ULL);
+    PushPackedNamedEvent(packed, 4'000'000'000ULL, 1'000'000'000ULL);
+    // Unsorted pair in bin 6 ([8789, 10253) us): triggers span_cap_ps guard.
+    PushPackedNamedEvent(packed, 9'050'000'000ULL, 10'000'000ULL);
+    PushPackedNamedEvent(packed, 9'010'000'000ULL, 1'000'000ULL);
+    // Single-event isolated bin with dur_raw == 0.
+    PushPackedNamedEvent(packed, 20'000'000'000ULL, 0ULL);
+    // 255 filler events across interior bins.
+    for (int i = 0; i < 255; ++i) {
+      PushPackedNamedEvent(
+          packed,
+          100'000'000'000ULL + static_cast<uint64_t>(i) * 10'000'000'000ULL,
+          1'000'000'000ULL);
+    }
+    // Two events in bin 2047 (max_b0), second ending slightly past b0_end.
+    PushPackedNamedEvent(packed, kBigEndRelPs - 500'000ULL, 100'000ULL);
+    PushPackedNamedEvent(packed, kBigEndRelPs, kEndDurPs);
+    const size_t lvl0_end = packed.total_events();
+    // Level 1: overlapping max_b0 rounding event via accumulate_span.
+    PushPackedNamedEvent(packed, kBigEndRelPs, kEndDurPs);
+    const size_t lvl1_end = packed.total_events();
+    packed.level_offsets = {0, lvl0_end, lvl1_end};
+    packed.level_stats = {
+        {.min_start_ps = kOriginPs,
+         .max_end_ps = kOriginPs + kBigSpanPs,
+         .count = static_cast<uint32_t>(lvl0_end),
+         .non_overlapping = true},
+        {.min_start_ps = kOriginPs,
+         .max_end_ps = kOriginPs + kBigSpanPs,
+         .count = 1u,
+         .non_overlapping = false},
+    };
+    timeline_.SetTimelineData(std::move(packed));
+    timeline_.ensure_process_utilization_pyramids_for_test();
+    ASSERT_EQ(timeline_.process_utilization_pyramids_for_test().size(), 1u);
+    const std::vector<float>& edge_bins =
+        timeline_.process_utilization_pyramids_for_test()[0]
+            .levels[0]
+            .occupied_us_bins;
+    // Bin 3 is otherwise empty and receives spillover only from bin 2's tail.
+    EXPECT_GT(edge_bins[3], 500.0f);
+    const double expected_us = 1000.0 + 100.0 + 1000.0 + 10.0 + 1.0 + 255000.0 +
+                               0.1 +
+                               2.0 * (static_cast<double>(kEndDurPs) * 1e-6);
+    EXPECT_NEAR(SumOccupiedBinsUs(edge_bins), expected_us, 1.0);
+  }
+
+  // 5. Packed overflow start with zero duration and unsorted non-overlapping
+  // fallback (all_levels_start_sorted=false with non_overlapping=true).
+  for (const bool sorted : {true, false}) {
+    FlameChartTimelineData data = MakePackedProcessTimeline(PackedProcessSpec{
+        .num_levels = 1,
+        .events_per_level = 259,
+        .time_origin_ps = 1'000'000ULL,
+        .start_step_ps = 10'000'000ULL,
+        .dur_ps = 2'000'000ULL,
+        .expanded = false,
+        .all_levels_start_sorted = sorted,
+        .populate_level_stats = true,
+        .non_overlapping = true,
+    });
+    constexpr uint64_t kOvStartPs = (1ULL << 49);
+    PushPackedNamedEvent(data, kOvStartPs, 0ULL);
+    data.level_offsets[1] = 260;
+    data.level_stats[0].max_end_ps = data.time_origin_ps + kOvStartPs;
+    data.level_stats[0].count = 260u;
+    timeline_.SetTimelineData(std::move(data));
+    timeline_.ensure_process_utilization_pyramids_for_test();
+    ASSERT_EQ(timeline_.process_utilization_pyramids_for_test().size(), 1u);
+    EXPECT_NEAR(ProcessPyramidOccupiedUs(timeline_), 259.0 * 2.0, 0.05)
+        << "sorted=" << sorted;
+  }
+}
+
+TEST_F(RealTimelineImGuiFixture, CollectProcessRangeBoundsHonorsMipGuards) {
+  constexpr Microseconds kSentinelMinTs = 50.0;
+  constexpr Microseconds kSentinelMaxTs = 4050.0;
+  constexpr Microseconds kRawMinTs = 100.0;
+  constexpr Microseconds kRawSpanUs = 2995.0;
+  constexpr double kBins0 = 2048.0;
+
+  const auto reload_with_sentinel_mip = [&]() -> Timeline::LevelMipPyramid& {
+    LoadTimelineWithRange(
+        timeline_,
+        MakeSingleLevelRunsData("MipGuardP", {{.count = 300,
+                                               .start_us = 100.0,
+                                               .step_us = 10.0,
+                                               .duration_us = 5.0}}),
+        {100.0, 3100.0});
+    timeline_.ensure_level_mip_pyramid_for_test(0);
+    Timeline::LevelMipPyramid& lpyr =
+        timeline_.mutable_level_mip_pyramids_for_test().at(0);
+    lpyr.level_min_ts = kSentinelMinTs;
+    lpyr.level_max_ts = kSentinelMaxTs;
+    return lpyr;
+  };
+
+  // 1. Valid built LevelMipPyramid with positive count uses fast path bounds
+  // directly.
+  ASSERT_TRUE(reload_with_sentinel_mip().is_built);
+  timeline_.ensure_process_utilization_pyramids_for_test();
+  ASSERT_EQ(timeline_.process_utilization_pyramids_for_test().size(), 1u);
+  {
+    const Timeline::ProcessUtilizationMip& mip0 =
+        timeline_.process_utilization_pyramids_for_test()[0].levels[0];
+    EXPECT_DOUBLE_EQ(mip0.min_ts, kSentinelMinTs);
+    EXPECT_NEAR(mip0.bin_width_us, (kSentinelMaxTs - kSentinelMinTs) / kBins0,
+                1e-9);
+  }
+
+  // 2. Unbuilt LevelMipPyramid (`is_built == false`) skips LevelMipPyramid and
+  // falls back to raw event bounds.
+  reload_with_sentinel_mip().is_built = false;
+  timeline_.ensure_process_utilization_pyramids_for_test();
+  ASSERT_EQ(timeline_.process_utilization_pyramids_for_test().size(), 1u);
+  {
+    const Timeline::ProcessUtilizationMip& mip0 =
+        timeline_.process_utilization_pyramids_for_test()[0].levels[0];
+    EXPECT_DOUBLE_EQ(mip0.min_ts, kRawMinTs);
+    EXPECT_NEAR(mip0.bin_width_us, kRawSpanUs / kBins0, 1e-9);
+  }
+
+  // 3. Zero visible_event_count rejects LevelMipPyramid (falls back to 300 raw
+  // events), whereas visible_event_count == 1 accepts it (<256 -> no pyramid).
+  reload_with_sentinel_mip().visible_event_count = 0;
+  timeline_.ensure_process_utilization_pyramids_for_test();
+  ASSERT_EQ(timeline_.process_utilization_pyramids_for_test().size(), 1u);
+  {
+    const Timeline::ProcessUtilizationMip& mip0 =
+        timeline_.process_utilization_pyramids_for_test()[0].levels[0];
+    EXPECT_DOUBLE_EQ(mip0.min_ts, kRawMinTs);
+    EXPECT_NEAR(mip0.bin_width_us, kRawSpanUs / kBins0, 1e-9);
+  }
+  reload_with_sentinel_mip().visible_event_count = 1;
+  timeline_.ensure_process_utilization_pyramids_for_test();
+  EXPECT_TRUE(timeline_.process_utilization_pyramids_for_test().empty());
+
+  // 4. Truncated level_mip_pyramids_ safely skips the pyramid lookup and falls
+  // back to raw event bounds without out-of-bounds indexing.
+  reload_with_sentinel_mip();
+  timeline_.mutable_level_mip_pyramids_for_test().clear();
+  timeline_.ensure_process_utilization_pyramids_for_test();
+  ASSERT_EQ(timeline_.process_utilization_pyramids_for_test().size(), 1u);
+  {
+    const Timeline::ProcessUtilizationMip& mip0 =
+        timeline_.process_utilization_pyramids_for_test()[0].levels[0];
+    EXPECT_DOUBLE_EQ(mip0.min_ts, kRawMinTs);
+    EXPECT_NEAR(mip0.bin_width_us, kRawSpanUs / kBins0, 1e-9);
+  }
+}
+
+TEST_F(RealTimelineImGuiFixture,
+       AccumulateLevelUtilizationSkewedTwoTileLevelStaysOnRawScan) {
+  // A skewed level with 2,500 events occupying only 2 MIP level-0 tiles must
+  // stay on exact raw scan when zoomed into a small 17-event cluster (17 >
+  // 8 * 2 tiles, but 17 <= 8 * 2048 fixed raw-scan budget).
+  LoadTimelineWithRange(
+      timeline_,
+      MakeSingleLevelRunsData(
+          "SkewedTwoTileP",
+          {{.count = 2483, .start_us = 0.0, .duration_us = 100.0},
+           {.count = 17, .start_us = 55000.0, .duration_us = 1000.0}}),
+      {0.0, 56000.0});
+  timeline_.ensure_level_mip_pyramid_for_test(0);
+  ASSERT_EQ(timeline_.level_mip_pyramids_for_test()[0].levels[0].tiles.size(),
+            2u);
+
+  // bw0 = 56000 / 2048 = 27.34 us; px_per_us = 0.1 -> max_bw = 20.0 < 27.34
+  // so SelectMipLevel returns -1 and visible-event counting runs.
+  timeline_.SetVisibleRange({50000.0, 56000.0}, /*animate=*/false);
+  const std::vector<Pixel> bins =
+      timeline_.AccumulateLevelUtilizationForTest(0, 0.1, 600);
+  ASSERT_EQ(bins.size(), 600u);
+  // Exact raw scan accumulates all 17 overlapping events at x = 500 (t=55000);
+  // MIP level-0 fallback would cap per-tile density <= 1.0 (bins[500] <= 2.0).
+  EXPECT_GE(bins[500], 16.0f);
+}
+
+TEST_F(RealTimelineImGuiFixture,
+       LazyProcessUtilizationPyramidRemapsOnOverviewRestoreAndAllowsSibling) {
+  TestTimeline tl(color_palette_);
+  ConfigureCompactionPolicy(tl, CompactionMode::kAllowUncompacted);
+  tl.set_data_time_range({0.0, 3000.0});
+  tl.set_fetched_data_time_range({0.0, 3000.0});
+  tl.SetVisibleRange({0.0, 3000.0}, /*animate=*/false);
+
+  // Overview contains:
+  // - Process 0 (group 0, level 0, 300 events)
+  // - Empty Process 1 (group 2, 0 child tracks, shares start_level=1 with P2)
+  // - Process 2 (group 3, level 1, 300 events, dur=5.0 -> 1500 us)
+  // - Process 3 (group 5, level 2, 300 events, dur=4.0 -> 1200 us)
+  FlameChartTimelineData overview_data;
+  overview_data.interned_string_pool = {"", "op"};
+  overview_data.groups = {
+      MakeProcessGroup("Process 0", /*start_level=*/0, /*level_count=*/1,
+                       /*expanded=*/true, /*pid=*/1),
+      MakeThreadGroup("Thread 0", /*parent_index=*/0, /*start_level=*/0,
+                      /*level_count=*/1, /*expanded=*/true, /*pid=*/1,
+                      /*tid=*/1),
+      MakeProcessGroup("Empty Process 1", /*start_level=*/1, /*level_count=*/0,
+                       /*expanded=*/true, /*pid=*/2),
+      MakeProcessGroup("Process 2", /*start_level=*/1, /*level_count=*/1,
+                       /*expanded=*/true, /*pid=*/3),
+      MakeThreadGroup("Thread 2", /*parent_index=*/3, /*start_level=*/1,
+                      /*level_count=*/1, /*expanded=*/true, /*pid=*/3,
+                      /*tid=*/2),
+      MakeProcessGroup("Process 3", /*start_level=*/2, /*level_count=*/1,
+                       /*expanded=*/true, /*pid=*/4),
+      MakeThreadGroup("Thread 3", /*parent_index=*/5, /*start_level=*/2,
+                      /*level_count=*/1, /*expanded=*/true, /*pid=*/4,
+                      /*tid=*/3),
+  };
+  constexpr int kEventsPerLevel = 300;
+  constexpr std::array<double, 3> kDurations = {3.0, 5.0, 4.0};
+  for (int lvl = 0; lvl < 3; ++lvl) {
+    for (int i = 0; i < kEventsPerLevel; ++i) {
+      overview_data.entry_levels.push_back(static_cast<uint16_t>(lvl));
+      overview_data.entry_start_times.push_back(static_cast<double>(i) * 10.0);
+      overview_data.entry_total_times.push_back(kDurations[lvl]);
+      overview_data.entry_name_indices.push_back(1u);
+    }
+  }
+  overview_data.level_offsets = {0, 300, 600, 900};
+
+  tl.SetTimelineData(std::move(overview_data));
+  ASSERT_TRUE(tl.process_utilization_pyramids_for_test().empty());
+
+  // Lazily build only Process 2 [1, 2) before stashing (all_built remains
+  // false).
+  std::vector<Pixel> bins;
+  ASSERT_TRUE(tl.TryAccumulateProcessUtilizationForTest(1, 2, 0.1, 300, bins));
+  ASSERT_EQ(tl.process_utilization_pyramids_for_test().size(), 1u);
+  EXPECT_EQ(tl.process_utilization_pyramids_for_test()[0].group_index, 3);
+  EXPECT_FALSE(tl.process_utilization_all_built_for_test());
+  const double p2_occ = ProcessPyramidOccupiedUs(tl, /*index=*/0);
+  EXPECT_NEAR(p2_occ, 1500.0, 1e-2);
+
+  // Stash overview and load a zoomed slice where Process 0 grows to 4 levels.
+  tl.MarkCurrentDataAsFullOverview();
+  tl.PrepareForFilteredRefetch();
+  FlameChartTimelineData zoomed_data;
+  zoomed_data.groups = {
+      MakeProcessGroup("Process 0", /*start_level=*/0, /*level_count=*/4,
+                       /*expanded=*/true, /*pid=*/1),
+      MakeThreadGroup("Thread 0", /*parent_index=*/0, /*start_level=*/0,
+                      /*level_count=*/4, /*expanded=*/true, /*pid=*/1,
+                      /*tid=*/1),
+  };
+  zoomed_data.level_offsets.assign(5, 0);
+  tl.SetTimelineData(std::move(zoomed_data));
+  ASSERT_TRUE(tl.HasSavedFullOverview());
+
+  // Restore overview: Process 2 must stay bound to group 3 and shift to [4, 5)
+  // rather than misbinding to Empty Process 1 as [4, 4), while all_built
+  // remains false.
+  ASSERT_TRUE(tl.RestoreSavedFullOverview());
+  EXPECT_EQ(tl.timeline_data().groups[3].start_level, 4);
+  EXPECT_EQ(tl.timeline_data().groups[5].start_level, 5);
+  EXPECT_FALSE(tl.process_utilization_all_built_for_test());
+  EXPECT_THAT(tl.process_utilization_pyramid_level_ranges_for_test(),
+              ElementsAre(Pair(4, 5)));
+  ASSERT_EQ(tl.process_utilization_pyramids_for_test().size(), 1u);
+  EXPECT_EQ(tl.process_utilization_pyramids_for_test()[0].group_index, 3);
+
+  // Post-restore query on shifted Process 2 [4, 5) must hit the existing cached
+  // pyramid without rebuilding or duplicating it.
+  EXPECT_TRUE(tl.TryAccumulateProcessUtilizationForTest(4, 5, 0.1, 300, bins));
+  ASSERT_EQ(tl.process_utilization_pyramids_for_test().size(), 1u);
+  EXPECT_NEAR(ProcessPyramidOccupiedUs(tl, /*index=*/0), p2_occ, 1e-2);
+
+  // Unbuilt sibling Process 3 must still build lazily at its shifted range
+  // [5, 6).
+  EXPECT_TRUE(tl.TryAccumulateProcessUtilizationForTest(5, 6, 0.1, 300, bins));
+  ASSERT_EQ(tl.process_utilization_pyramids_for_test().size(), 2u);
+  EXPECT_EQ(tl.process_utilization_pyramids_for_test()[1].group_index, 5);
+  EXPECT_THAT(tl.process_utilization_pyramid_level_ranges_for_test(),
+              ElementsAre(Pair(4, 5), Pair(5, 6)));
+  EXPECT_NEAR(ProcessPyramidOccupiedUs(tl, /*index=*/1), 1200.0, 1e-2);
+}
+
+TEST_F(RealTimelineImGuiFixture,
+       ProcessUtilizationCacheCleanupOnEntryReleaseAndReset) {
+  const size_t empty_map_capacity =
+      absl::flat_hash_map<std::pair<int, int>, int>().capacity();
+  std::vector<Pixel> bins;
+
+  // 1. Standalone ReleaseTimelineEntriesPreservingState() without stashing must
+  // release both process_utilization_pyramids_ and the range index and reset
+  // process_utilization_all_built_.
+  {
+    TestTimeline tl(color_palette_);
+    ConfigureCompactionPolicy(tl, CompactionMode::kAllowUncompacted);
+    LoadTimelineWithRange(
+        tl, MakeTwoSiblingProcessesData(SiblingStorageKind::kUnpacked),
+        {0.0, 3000.0});
+    ASSERT_TRUE(
+        tl.TryAccumulateProcessUtilizationForTest(0, 1, 0.1, 300, bins));
+    // Populate a negative-cached range entry so the hash map allocates heap
+    // storage beyond any inline SOO capacity.
+    EXPECT_FALSE(
+        tl.TryAccumulateProcessUtilizationForTest(9, 10, 0.1, 300, bins));
+    ASSERT_GT(tl.process_utilization_pyramids_for_test().capacity(), 0u);
+    ASSERT_EQ(tl.process_utilization_index_size_for_test(), 2u);
+    ASSERT_GT(tl.process_utilization_index_capacity_for_test(),
+              empty_map_capacity);
+
+    tl.ReleaseTimelineEntriesPreservingState();
+    EXPECT_TRUE(tl.process_utilization_pyramids_for_test().empty());
+    EXPECT_EQ(tl.process_utilization_pyramids_for_test().capacity(), 0u);
+    EXPECT_EQ(tl.process_utilization_index_size_for_test(), 0u);
+    EXPECT_EQ(tl.process_utilization_index_capacity_for_test(),
+              empty_map_capacity);
+    EXPECT_FALSE(tl.process_utilization_all_built_for_test());
+  }
+
+  // 2. Stashing ReleaseTimelineEntriesPreservingState() must reset live flags
+  // and release live range index entries while RestoreSavedFullOverview()
+  // rebuilds the range index for restored pyramids without duplicating them.
+  {
+    TestTimeline tl(color_palette_);
+    ConfigureCompactionPolicy(tl, CompactionMode::kAllowUncompacted);
+    LoadTimelineWithRange(
+        tl, MakeTwoSiblingProcessesData(SiblingStorageKind::kUnpacked),
+        {0.0, 3000.0});
+    ASSERT_TRUE(
+        tl.TryAccumulateProcessUtilizationForTest(0, 1, 0.1, 300, bins));
+    EXPECT_FALSE(
+        tl.TryAccumulateProcessUtilizationForTest(9, 10, 0.1, 300, bins));
+    ASSERT_GT(tl.process_utilization_index_capacity_for_test(),
+              empty_map_capacity);
+    tl.MarkCurrentDataAsFullOverview();
+    tl.PrepareForFilteredRefetch();
+    tl.ReleaseTimelineEntriesPreservingState();
+    ASSERT_TRUE(tl.HasSavedFullOverview());
+    EXPECT_TRUE(tl.process_utilization_pyramids_for_test().empty());
+    EXPECT_EQ(tl.process_utilization_index_size_for_test(), 0u);
+    EXPECT_EQ(tl.process_utilization_index_capacity_for_test(),
+              empty_map_capacity);
+    EXPECT_FALSE(tl.process_utilization_all_built_for_test());
+
+    ASSERT_TRUE(tl.RestoreSavedFullOverview());
+    EXPECT_EQ(tl.process_utilization_pyramids_for_test().size(), 1u);
+    EXPECT_EQ(tl.process_utilization_index_size_for_test(), 1u);
+    EXPECT_FALSE(tl.process_utilization_all_built_for_test());
+    EXPECT_TRUE(
+        tl.TryAccumulateProcessUtilizationForTest(0, 1, 0.1, 300, bins));
+    EXPECT_EQ(tl.process_utilization_pyramids_for_test().size(), 1u);
+  }
+
+  // 3. Loading a new uncompacted trace after a compacted trace must reset
+  // process_utilization_all_built_ in BuildLevelMipPyramids() so stashing and
+  // restoring still permits lazy process utilization construction.
+  {
+    TestTimeline tl(color_palette_);
+    ConfigureCompactionPolicy(tl, CompactionMode::kForceCompact);
+    LoadTimelineWithRange(
+        tl, MakeTwoSiblingProcessesData(SiblingStorageKind::kPacked),
+        {0.0, 3000.0});
+    ASSERT_TRUE(tl.process_utilization_all_built_for_test());
+
+    ConfigureCompactionPolicy(tl, CompactionMode::kAllowUncompacted);
+    LoadTimelineWithRange(
+        tl, MakeTwoSiblingProcessesData(SiblingStorageKind::kUnpacked),
+        {0.0, 3000.0});
+    EXPECT_FALSE(tl.process_utilization_all_built_for_test());
+    EXPECT_EQ(tl.process_utilization_index_size_for_test(), 0u);
+
+    tl.MarkCurrentDataAsFullOverview();
+    tl.PrepareForFilteredRefetch();
+    tl.ReleaseTimelineEntriesPreservingState();
+    ASSERT_TRUE(tl.HasSavedFullOverview());
+    ASSERT_TRUE(tl.RestoreSavedFullOverview());
+    EXPECT_FALSE(tl.process_utilization_all_built_for_test());
+    EXPECT_TRUE(
+        tl.TryAccumulateProcessUtilizationForTest(0, 1, 0.1, 300, bins));
+    EXPECT_EQ(tl.process_utilization_pyramids_for_test().size(), 1u);
+  }
+
+  // 4. ResetForNewDataset() must release backing memory for both
+  // process_utilization_pyramids_ and the range index and reset flags.
+  {
+    TestTimeline tl(color_palette_);
+    ConfigureCompactionPolicy(tl, CompactionMode::kAllowUncompacted);
+    LoadTimelineWithRange(
+        tl, MakeTwoSiblingProcessesData(SiblingStorageKind::kUnpacked),
+        {0.0, 3000.0});
+    ASSERT_TRUE(
+        tl.TryAccumulateProcessUtilizationForTest(0, 1, 0.1, 300, bins));
+    EXPECT_FALSE(
+        tl.TryAccumulateProcessUtilizationForTest(9, 10, 0.1, 300, bins));
+    ASSERT_GT(tl.process_utilization_pyramids_for_test().capacity(), 0u);
+    ASSERT_EQ(tl.process_utilization_index_size_for_test(), 2u);
+    ASSERT_GT(tl.process_utilization_index_capacity_for_test(),
+              empty_map_capacity);
+
+    tl.ResetForNewDataset();
+    EXPECT_TRUE(tl.process_utilization_pyramids_for_test().empty());
+    EXPECT_EQ(tl.process_utilization_pyramids_for_test().capacity(), 0u);
+    EXPECT_EQ(tl.process_utilization_index_size_for_test(), 0u);
+    EXPECT_EQ(tl.process_utilization_index_capacity_for_test(),
+              empty_map_capacity);
+    EXPECT_FALSE(tl.process_utilization_all_built_for_test());
+  }
+}
+
+TEST_F(RealTimelineImGuiFixture,
+       CollectProcessRangeBoundsIgnoresNonFiniteStartsUniformly) {
+  // 1. Without level_stats and with <129 events per level (no LevelMipPyramid),
+  // CollectProcessRangeBounds scans raw events via record_event. -inf, +inf,
+  // and NaN starts must all be ignored uniformly without poisoning bounds.
+  {
+    FlameChartTimelineData data;
+    AttachCollapsedProcessGroups(data, "NonFiniteStartP", /*num_levels=*/3,
+                                 /*thread_prefix=*/"T");
+    data.level_offsets = {0};
+    for (int lvl = 0; lvl < 3; ++lvl) {
+      for (int i = 0; i < 100; ++i) {
+        const int global_i = lvl * 100 + i;
+        data.entry_names.push_back("op");
+        data.entry_levels.push_back(static_cast<uint16_t>(lvl));
+        double start = 100.0 + static_cast<double>(global_i) * 10.0;
+        if (lvl == 0 && i == 5) {
+          start = -std::numeric_limits<double>::infinity();
+        } else if (lvl == 1 && i == 5) {
+          start = std::numeric_limits<double>::infinity();
+        } else if (lvl == 2 && i == 5) {
+          start = std::numeric_limits<double>::quiet_NaN();
+        }
+        data.entry_start_times.push_back(start);
+        data.entry_total_times.push_back(5.0);
+      }
+      data.level_offsets.push_back(data.entry_start_times.size());
+    }
+    TestTimeline tl(color_palette_);
+    tl.SetTimelineData(std::move(data));
+    ASSERT_FALSE(tl.level_mip_pyramids_for_test()[0].has_pyramid);
+    tl.ensure_process_utilization_pyramids_for_test();
+    ASSERT_EQ(tl.process_utilization_pyramids_for_test().size(), 1u);
+    const Timeline::ProcessUtilizationMip& mip0 =
+        tl.process_utilization_pyramids_for_test()[0].levels[0];
+    EXPECT_DOUBLE_EQ(mip0.min_ts, 100.0);
+    EXPECT_DOUBLE_EQ(mip0.bin_width_us, 2995.0 / 2048.0);
+    EXPECT_NEAR(SumOccupiedBinsUs(mip0.occupied_us_bins), 297.0 * 5.0, 1e-2);
+  }
+
+  // 2. Non-finite starts must not count toward
+  // kMinEventsForProcessUtilizationPyramid (256): 255 finite events + 5
+  // non-finite starts (260 raw) must produce no pyramid.
+  {
+    FlameChartTimelineData data;
+    AttachCollapsedProcessGroups(data, "NonFiniteCountP", /*num_levels=*/3,
+                                 /*thread_prefix=*/"T");
+    data.level_offsets = {0};
+    constexpr std::array<int, 3> kCounts = {90, 90, 80};
+    int global_i = 0;
+    for (int lvl = 0; lvl < 3; ++lvl) {
+      for (int i = 0; i < kCounts[lvl]; ++i, ++global_i) {
+        data.entry_names.push_back("op");
+        data.entry_levels.push_back(static_cast<uint16_t>(lvl));
+        double start = 100.0 + static_cast<double>(global_i) * 10.0;
+        if (global_i == 0 || global_i == 1) {
+          start = -std::numeric_limits<double>::infinity();
+        } else if (global_i == 2 || global_i == 3) {
+          start = std::numeric_limits<double>::infinity();
+        } else if (global_i == 4) {
+          start = std::numeric_limits<double>::quiet_NaN();
+        }
+        data.entry_start_times.push_back(start);
+        data.entry_total_times.push_back(5.0);
+      }
+      data.level_offsets.push_back(data.entry_start_times.size());
+    }
+    TestTimeline tl(color_palette_);
+    tl.SetTimelineData(std::move(data));
+    ASSERT_FALSE(tl.level_mip_pyramids_for_test()[0].has_pyramid);
+    tl.ensure_process_utilization_pyramids_for_test();
+    EXPECT_TRUE(tl.process_utilization_pyramids_for_test().empty());
+  }
 }
 
 }  // namespace

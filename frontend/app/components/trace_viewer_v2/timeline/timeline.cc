@@ -3200,6 +3200,7 @@ void Timeline::ReleaseTimelineEntriesPreservingStateInternal(
         .level_mip_pyramids = std::move(level_mip_pyramids_),
         .process_utilization_pyramids =
             std::move(process_utilization_pyramids_),
+        .process_utilization_all_built = process_utilization_all_built_,
         .fetched_data_time_range =
             overview_fetched_data_time_range_ != TimeRange::Zero()
                 ? overview_fetched_data_time_range_
@@ -3231,6 +3232,8 @@ void Timeline::ReleaseTimelineEntriesPreservingStateInternal(
   ReleaseContainer(gpu_flame_instances_);
   ReleaseContainer(mip_local_color_lut_);
   mip_local_color_lut_group_ = nullptr;
+  ReleaseContainer(process_utilization_index_by_range_);
+  process_utilization_all_built_ = false;
   stash_full_overview_on_next_update_ = false;
   is_full_overview_data_ = false;
   // Clear dangling selection directly without resetting
@@ -4094,6 +4097,9 @@ bool Timeline::RestoreSavedFullOverview() {
   level_mip_pyramids_ = std::move(saved_full_overview_->level_mip_pyramids);
   process_utilization_pyramids_ =
       std::move(saved_full_overview_->process_utilization_pyramids);
+  RebuildProcessUtilizationIndex();
+  process_utilization_all_built_ =
+      saved_full_overview_->process_utilization_all_built;
   fetched_data_time_range_ = saved_full_overview_->fetched_data_time_range;
   if (saved_full_overview_->data_time_range != TimeRange::Zero()) {
     data_time_range_ = saved_full_overview_->data_time_range;
@@ -4191,6 +4197,31 @@ Timeline::process_utilization_pyramid_level_ranges_for_test() const {
     ranges.emplace_back(pyramid.start_level, pyramid.end_level);
   }
   return ranges;
+}
+
+void Timeline::ensure_process_utilization_pyramids_for_test() {
+  if (!process_utilization_all_built_) {
+    BuildProcessUtilizationPyramids();
+  }
+}
+
+bool Timeline::TryAccumulateProcessUtilizationForTest(
+    int start_level, int end_level, double px_per_time_unit_val, int num_bins,
+    std::vector<Pixel>& out_bins) {
+  utilization_bins_.assign(num_bins, 0.0f);
+  const bool ok = TryAccumulateProcessUtilization(
+      start_level, end_level, px_per_time_unit_val, num_bins);
+  out_bins.assign(utilization_bins_.begin(),
+                  utilization_bins_.begin() + num_bins);
+  return ok;
+}
+
+void Timeline::DrawUtilizationAreaChartForTest(
+    int group_index, int start_level, int end_level,
+    double px_per_time_unit_val, const ImVec2& pos, Pixel group_height,
+    ImDrawList* absl_nonnull draw_list) {
+  DrawUtilizationAreaChart(group_index, start_level, end_level,
+                           px_per_time_unit_val, pos, group_height, draw_list);
 }
 
 void Timeline::ResetForNewDataset() {
@@ -6866,15 +6897,8 @@ void Timeline::DrawEventsForLevel(int group_index,
       const LevelMipPyramid& pyramid = level_mip_pyramids_[global_level];
       const Microseconds us_per_px = 1.0 / px_per_time_unit;
       const Microseconds max_bin_w = kMaxMipBinWidthPx * us_per_px;
-      int selected_mip = pyramid.SelectMipLevel(max_bin_w);
-      if (selected_mip < 0 && pyramid.raw_events_compacted) {
-        for (int m = 0; m < LevelMipPyramid::kNumMipLevels; ++m) {
-          if (!pyramid.levels[m].tiles.empty()) {
-            selected_mip = m;
-            break;
-          }
-        }
-      }
+      const int selected_mip = pyramid.SelectMipLevel(
+          max_bin_w, LevelMipPyramid::CompactedMipFallback::kFinestNonEmpty);
       if (selected_mip >= 0) {
         if (TryDrawMipTilesForLevel(MipTileDrawRequest{
                 .group_index = group_index,
@@ -7439,16 +7463,9 @@ void Timeline::DrawFlameGroupPreview(int start_level, int end_level,
       EnsureLevelMipPyramid(level);
       const LevelMipPyramid& pyramid = level_mip_pyramids_[level];
       const Microseconds us_per_px = 1.0 / px_per_time_unit_val;
-      int selected_mip =
-          pyramid.SelectMipLevel(kMaxPreviewMipBinWidthPx * us_per_px);
-      if (selected_mip < 0 && pyramid.raw_events_compacted) {
-        for (int m = 0; m < LevelMipPyramid::kNumMipLevels; ++m) {
-          if (!pyramid.levels[m].tiles.empty()) {
-            selected_mip = m;
-            break;
-          }
-        }
-      }
+      const int selected_mip = pyramid.SelectMipLevel(
+          kMaxPreviewMipBinWidthPx * us_per_px,
+          LevelMipPyramid::CompactedMipFallback::kFinestNonEmpty);
       if (selected_mip >= 0) {
         const std::vector<LevelMipTile>& tiles =
             pyramid.levels[selected_mip].tiles;
@@ -7591,17 +7608,10 @@ bool Timeline::TryAccumulateProcessUtilization(int start_level, int end_level,
                                                double px_per_time_unit_val,
                                                int num_bins) {
   if (px_per_time_unit_val <= 0.0) return false;
-  const Microseconds us_per_px = 1.0 / px_per_time_unit_val;
-
-  const ProcessUtilizationPyramid* matching_pyr = nullptr;
-  for (const auto& proc_pyr : process_utilization_pyramids_) {
-    if (proc_pyr.start_level == start_level &&
-        proc_pyr.end_level == end_level) {
-      matching_pyr = &proc_pyr;
-      break;
-    }
-  }
+  const ProcessUtilizationPyramid* matching_pyr =
+      EnsureProcessUtilizationPyramidForRange(start_level, end_level);
   if (matching_pyr == nullptr) return false;
+  const Microseconds us_per_px = 1.0 / px_per_time_unit_val;
 
   const int selected_mip = matching_pyr->SelectMipLevel(
       kMaxProcessUtilizationMipBinWidthPx * us_per_px);
@@ -7640,24 +7650,59 @@ bool Timeline::TryAccumulateProcessUtilization(int start_level, int end_level,
   return true;
 }
 
+Timeline::LevelUtilizationMipSelection Timeline::SelectLevelUtilizationMip(
+    int level, const LevelMipPyramid& pyramid, LevelEventsView events,
+    Microseconds visible_start, Microseconds visible_end,
+    Microseconds max_bin_width_us) const {
+  LevelUtilizationMipSelection selection;
+  selection.selected_mip = pyramid.SelectMipLevel(
+      max_bin_width_us, LevelMipPyramid::CompactedMipFallback::kFinestNonEmpty);
+  if (selection.selected_mip >= 0 || pyramid.raw_events_compacted) {
+    return selection;
+  }
+  if (pyramid.levels[0].tiles.empty()) {
+    return selection;
+  }
+  const size_t first = FindFirstVisibleEventIndex(level, events, visible_start,
+                                                  /*include_equal=*/false);
+  selection.first_visible_index = first;
+  const size_t total_events = timeline_data_.total_events();
+  const size_t visible_events_count =
+      timeline_data_.all_levels_start_sorted
+          ? events.Subrange(first).PartitionPoint([&](int event_index) {
+              if (static_cast<size_t>(event_index) >= total_events) {
+                return true;
+              }
+              return !(visible_end < timeline_data_.EntryStartUs(event_index));
+            })
+          : (events.size() - first);
+  if (visible_events_count > kMaxRawEventsForLevelUtilization) {
+    selection.selected_mip = 0;
+  }
+  return selection;
+}
+
 void Timeline::AccumulateLevelUtilization(int level,
                                           double px_per_time_unit_val,
                                           int num_bins) {
   const Microseconds visible_start = visible_range().start();
   const Microseconds visible_end = visible_range().end();
+  const LevelEventsView events = timeline_data_.LevelEvents(level);
+  std::optional<size_t> cached_first;
 
   if (px_per_time_unit_val > 0.0 && level >= 0 &&
       static_cast<size_t>(level) < level_mip_pyramids_.size()) {
     EnsureLevelMipPyramid(level);
     const LevelMipPyramid& pyramid = level_mip_pyramids_[level];
-    const Microseconds us_per_px = 1.0 / px_per_time_unit_val;
-    const int selected_mip =
-        pyramid.SelectMipLevel(kMaxPreviewMipBinWidthPx * us_per_px);
-    if (selected_mip >= 0) {
+    const LevelUtilizationMipSelection selection = SelectLevelUtilizationMip(
+        level, pyramid, events, visible_start, visible_end,
+        kMaxPreviewMipBinWidthPx / px_per_time_unit_val);
+    cached_first = selection.first_visible_index;
+    if (selection.selected_mip >= 0) {
       const std::vector<LevelMipTile>& tiles =
-          pyramid.levels[selected_mip].tiles;
+          pyramid.levels[selection.selected_mip].tiles;
       const internal::TileSliceRange range = internal::FindVisibleTileRange(
-          pyramid.levels[selected_mip], visible_start, visible_end,
+          pyramid.levels[selection.selected_mip], visible_start, visible_end,
           internal::TileStartBoundary::kExclusive);
       for (size_t idx = range.first; idx < range.last; ++idx) {
         const LevelMipTile& tile = tiles[idx];
@@ -7677,9 +7722,13 @@ void Timeline::AccumulateLevelUtilization(int level,
     }
   }
 
-  const LevelEventsView events = timeline_data_.LevelEvents(level);
-  const size_t first = FindFirstVisibleEventIndex(level, events, visible_start,
-                                                  /*include_equal=*/false);
+  // Use ternary (not `value_or`) so `FindFirstVisibleEventIndex` is not
+  // evaluated eagerly when `cached_first` is already populated.
+  const size_t first =
+      cached_first.has_value()
+          ? *cached_first
+          : FindFirstVisibleEventIndex(level, events, visible_start,
+                                       /*include_equal=*/false);
 
   const size_t total_events = timeline_data_.total_events();
   for (size_t k = first; k < events.size(); ++k) {

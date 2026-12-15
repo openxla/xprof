@@ -1943,11 +1943,26 @@ class Timeline {
     // when end times are non-monotonic. Empty on monotonic tracks.
     std::vector<Microseconds> raw_prefix_max_ends;
 
-    int SelectMipLevel(Microseconds max_bin_width_us) const {
+    enum class CompactedMipFallback {
+      kNone,
+      kFinestNonEmpty,
+    };
+
+    int SelectMipLevel(Microseconds max_bin_width_us,
+                       CompactedMipFallback compacted_fallback =
+                           CompactedMipFallback::kNone) const {
       for (int m = kNumMipLevels - 1; m >= 0; --m) {
         const LevelMipLevel& mip = levels[m];
         if (!mip.tiles.empty() && mip.bin_width_us <= max_bin_width_us) {
           return m;
+        }
+      }
+      if (compacted_fallback == CompactedMipFallback::kFinestNonEmpty &&
+          raw_events_compacted) {
+        for (int m = 0; m < kNumMipLevels; ++m) {
+          if (!levels[m].tiles.empty()) {
+            return m;
+          }
         }
       }
       return -1;
@@ -1981,6 +1996,9 @@ class Timeline {
         .group = group,
     });
   }
+  std::vector<LevelMipPyramid>& mutable_level_mip_pyramids_for_test() {
+    return level_mip_pyramids_;
+  }
   struct ProcessUtilizationMip {
     Microseconds min_ts = 0.0;
     Microseconds bin_width_us = 0.0;
@@ -1990,7 +2008,7 @@ class Timeline {
     int group_index = -1;
     int start_level = -1;
     int end_level = -1;
-    ProcessUtilizationMip levels[LevelMipPyramid::kNumMipLevels];
+    std::array<ProcessUtilizationMip, LevelMipPyramid::kNumMipLevels> levels;
 
     int SelectMipLevel(Microseconds max_bin_width_us) const {
       for (int m = LevelMipPyramid::kNumMipLevels - 1; m >= 0; --m) {
@@ -2003,6 +2021,7 @@ class Timeline {
       return -1;
     }
   };
+  void ensure_process_utilization_pyramids_for_test();
   std::vector<Pixel> AccumulateLevelUtilizationForTest(
       int level, double px_per_time_unit_val, int num_bins) {
     utilization_bins_.assign(num_bins, 0.0f);
@@ -2016,6 +2035,24 @@ class Timeline {
   process_utilization_pyramids_for_test() const {
     return process_utilization_pyramids_;
   }
+  size_t process_utilization_index_size_for_test() const {
+    return process_utilization_index_by_range_.size();
+  }
+  size_t process_utilization_index_capacity_for_test() const {
+    return process_utilization_index_by_range_.capacity();
+  }
+  bool process_utilization_all_built_for_test() const {
+    return process_utilization_all_built_;
+  }
+  bool TryAccumulateProcessUtilizationForTest(int start_level, int end_level,
+                                              double px_per_time_unit_val,
+                                              int num_bins,
+                                              std::vector<Pixel>& out_bins);
+  void DrawUtilizationAreaChartForTest(int group_index, int start_level,
+                                       int end_level,
+                                       double px_per_time_unit_val,
+                                       const ImVec2& pos, Pixel group_height,
+                                       ImDrawList* absl_nonnull draw_list);
   ImU32 get_event_color_for_test(int event_index) const {
     return GetEventColor(event_index);
   }
@@ -2540,6 +2577,14 @@ class Timeline {
   bool TryAccumulateProcessUtilization(int start_level, int end_level,
                                        double px_per_time_unit_val,
                                        int num_bins);
+  struct LevelUtilizationMipSelection {
+    int selected_mip = -1;
+    std::optional<size_t> first_visible_index;
+  };
+  LevelUtilizationMipSelection SelectLevelUtilizationMip(
+      int level, const LevelMipPyramid& pyramid, LevelEventsView events,
+      Microseconds visible_start, Microseconds visible_end,
+      Microseconds max_bin_width_us) const;
   void AccumulateLevelUtilization(int level, double px_per_time_unit_val,
                                   int num_bins);
 
@@ -2783,20 +2828,18 @@ class Timeline {
   static constexpr double kMaxPreviewMipBinWidthPx = 2.0;
   static constexpr double kMaxProcessUtilizationMipBinWidthPx = 2.5;
   static constexpr size_t kMinEventsForProcessUtilizationPyramid = 256;
+  static constexpr int kMipDownscaleFactor = 4;
   static constexpr int kMipBinCounts[LevelMipPyramid::kNumMipLevels] = {
       2048, 512, 128};
-  static_assert(kMipBinCounts[0] == 4 * kMipBinCounts[1]);
-  static_assert(kMipBinCounts[1] == 4 * kMipBinCounts[2]);
+  static_assert(kMipBinCounts[0] == kMipDownscaleFactor * kMipBinCounts[1]);
+  static_assert(kMipBinCounts[1] == kMipDownscaleFactor * kMipBinCounts[2]);
+  static_assert(kMipBinCounts[LevelMipPyramid::kNumMipLevels - 1] > 0);
+  // Cap raw per-event scans in `AccumulateLevelUtilization` to 8x the finest
+  // MIP bin count (16,384 events) before falling back to MIP tier 0 so zoomed
+  // dense tracks stay O(viewport) rather than O(N).
+  static constexpr size_t kMaxRawEventsForLevelUtilization =
+      8 * static_cast<size_t>(kMipBinCounts[0]);
   std::vector<LevelMipPyramid> level_mip_pyramids_;
-
-  void BuildProcessUtilizationPyramids();
-  std::optional<ProcessUtilizationPyramid>
-  BuildProcessUtilizationPyramidForRange(int proc_start, int proc_end) const;
-  void PopulateProcessUtilizationMipLevel(int proc_start, int proc_end,
-                                          Microseconds proc_min_ts,
-                                          Microseconds proc_span, int num_bins,
-                                          ProcessUtilizationMip& pmip) const;
-  std::vector<ProcessUtilizationPyramid> process_utilization_pyramids_;
 
   struct CachedGpuFlameInstance {
     float start_hi = 0.0f;
@@ -2902,6 +2945,21 @@ class Timeline {
                                     Microseconds visible_start_time,
                                     size_t limit) const;
   bool TryDrawMipTilesForLevel(const MipTileDrawRequest& request);
+  // Returns a non-owning pointer invalidated by subsequent mutations to
+  // `process_utilization_pyramids_`.
+  const ProcessUtilizationPyramid* absl_nullable
+  EnsureProcessUtilizationPyramidForRange(int proc_start, int proc_end);
+  void RebuildProcessUtilizationIndex();
+  void BuildProcessUtilizationPyramids();
+  std::optional<ProcessUtilizationPyramid>
+  BuildProcessUtilizationPyramidForRange(int proc_start, int proc_end) const;
+  std::vector<ProcessUtilizationPyramid> process_utilization_pyramids_;
+  // Maps `(start_level, end_level)` to an index in
+  // `process_utilization_pyramids_`, or `-1` if that range was attempted and
+  // yielded no pyramid.
+  absl::flat_hash_map<std::pair<int, int>, int>
+      process_utilization_index_by_range_;
+  bool process_utilization_all_built_ = false;
   uint32_t ComputeMaxCoarseMipInstances() const;
   static void AppendMipTileInstances(absl::Span<const LevelMipTile> tiles,
                                      std::vector<CachedGpuFlameInstance>& dest);
@@ -2949,6 +3007,7 @@ class Timeline {
     uint64_t cached_trace_colors_version = std::numeric_limits<uint64_t>::max();
     std::vector<LevelMipPyramid> level_mip_pyramids;
     std::vector<ProcessUtilizationPyramid> process_utilization_pyramids;
+    bool process_utilization_all_built = false;
     TimeRange fetched_data_time_range = TimeRange::Zero();
     TimeRange data_time_range = TimeRange::Zero();
     bool full_trace_loaded = false;

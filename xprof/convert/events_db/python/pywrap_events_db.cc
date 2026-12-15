@@ -40,6 +40,7 @@ limitations under the License.
 #include "third_party/nanobind/include/nanobind/stl/variant.h"
 #include "tsl/profiler/protobuf/xplane.pb.h"
 #include "xprof/convert/events_db/parquet_record_consumer.h"
+#include "xprof/convert/events_db/perf_counter_parser.h"
 #include "xprof/convert/events_db/record_consumer.h"
 #include "xprof/convert/events_db/schema.h"
 #include "xprof/convert/events_db/xspace_parser.h"
@@ -415,6 +416,50 @@ static_assert(std::is_constructible_v<RecordConsumerRef, PyRecordConsumer&>);
 static_assert(
     std::is_constructible_v<RecordConsumerRef, const PyRecordConsumer&>);
 
+// Runs `parse` and returns its `ParseStatus`, throwing `std::runtime_error` if
+// it fails. If `finalize` is false, `parse` receives a consumer that is left
+// unfinalized so multiple parses can stream into it.
+//
+// Releases the GIL while `parse` runs so multithreaded parser worker threads
+// can acquire the GIL in InvokeConsume without deadlocking.
+template <typename ParseFn>
+ParseStatus RunParse(RecordConsumerRef consumer, bool finalize,
+                     ParseFn&& parse) {
+  const RecordConsumerRef effective_consumer =
+      finalize ? consumer : consumer.WithoutFinalize();
+  absl::StatusOr<ParseStatus> parse_status;
+  {
+    nb::gil_scoped_release nogil;
+    parse_status = parse(effective_consumer);
+  }
+  if (parse_status.ok()) return *parse_status;
+  throw std::runtime_error(std::string(parse_status.status().message()));
+}
+
+// Like `RunParse`, but first deserializes `bytes` as a binary XSpace protobuf
+// and passes the resulting `XSpace` to `parse`. The `XSpace` is deserialized
+// and destroyed while the GIL is released.
+template <typename ParseFn>
+ParseStatus RunParseBytes(nb::bytes bytes, RecordConsumerRef consumer,
+                          bool finalize, ParseFn&& parse) {
+  const void* data = bytes.data();
+  const size_t size = bytes.size();
+  if (size > static_cast<size_t>(std::numeric_limits<int>::max())) {
+    throw std::runtime_error(
+        "XSpace protobuf buffer exceeds maximum supported size.");
+  }
+  return RunParse(
+      consumer, finalize,
+      [&](RecordConsumerRef effective_consumer) -> absl::StatusOr<ParseStatus> {
+        tensorflow::profiler::XSpace xspace;
+        if (!xspace.ParseFromArray(data, static_cast<int>(size))) {
+          return absl::InvalidArgumentError(
+              "Failed to parse binary XSpace protobuf.");
+        }
+        return parse(xspace, effective_consumer);
+      });
+}
+
 }  // namespace
 }  // namespace xprof::events_db
 
@@ -532,7 +577,7 @@ struct type_caster<arrow::Compression::type> {
           {arrow::Compression::LZO, "LZO"},
           {arrow::Compression::BZ2, "BZ2"},
           {arrow::Compression::LZ4_HADOOP, "LZ4_HADOOP"},
-      };
+  };
 };
 
 template <>
@@ -700,6 +745,20 @@ NB_MODULE(pywrap_events_db, m) {
       "schema"_a,
       "Registers the standard trace-event fields in `schema` and returns their "
       "ordered list of `ColumnSpec` entries.");
+
+  m.def(
+      "perf_counter_columns",
+      [](Schema& schema) -> nb::list {
+        const std::vector<ColumnSpec> columns = PerfCounterColumns(schema);
+        nb::list result;
+        for (const ColumnSpec& col : columns) {
+          result.append(col);
+        }
+        return result;
+      },
+      "schema"_a,
+      "Registers the standard performance counter fields in `schema` and "
+      "returns their ordered list of `ColumnSpec` entries.");
 
   // Bind Schema
   nb::class_<Schema>(
@@ -971,22 +1030,14 @@ NB_MODULE(pywrap_events_db, m) {
         return oss.str();
       });
 
-  // Expose parse_xspace_file and parse_xspace_bytes.
-  // Releases the GIL during execution so multithreaded parser worker threads
-  // can acquire the GIL in InvokeConsume without deadlocking.
+  // Expose the XSpace and performance counter parsers.
   m.def(
       "parse_xspace_file",
-      [](std::string_view file_path, Schema& schema,
-         RecordConsumerRef consumer, bool finalize) -> ParseStatus {
-        const RecordConsumerRef effective_consumer =
-            finalize ? consumer : consumer.WithoutFinalize();
-        absl::StatusOr<ParseStatus> parse_status;
-        {
-          nb::gil_scoped_release nogil;
-          parse_status = ParseXSpace(file_path, schema, effective_consumer);
-        }
-        if (parse_status.ok()) return *parse_status;
-        throw std::runtime_error(std::string(parse_status.status().message()));
+      [](std::string_view file_path, Schema& schema, RecordConsumerRef consumer,
+         bool finalize) -> ParseStatus {
+        return RunParse(consumer, finalize, [&](RecordConsumerRef ref) {
+          return ParseXSpace(file_path, schema, ref);
+        });
       },
       "file_path"_a, "schema"_a, "consumer"_a, nb::kw_only(),
       "finalize"_a = true,
@@ -998,25 +1049,51 @@ NB_MODULE(pywrap_events_db, m) {
       "parse_xspace_bytes",
       [](nb::bytes bytes, Schema& schema, RecordConsumerRef consumer,
          bool finalize) -> ParseStatus {
-        const RecordConsumerRef effective_consumer =
-            finalize ? consumer : consumer.WithoutFinalize();
-        const void* data = bytes.data();
-        const size_t size = bytes.size();
-        tensorflow::profiler::XSpace xspace;
-        absl::StatusOr<ParseStatus> parse_status;
-        {
-          nb::gil_scoped_release nogil;
-          if (!xspace.ParseFromArray(data, size))
-            throw std::runtime_error("Failed to parse binary XSpace protobuf.");
-          parse_status = ParseXSpace(xspace, schema, effective_consumer);
-        }
-        if (parse_status.ok()) return *parse_status;
-        throw std::runtime_error(std::string(parse_status.status().message()));
+        return RunParseBytes(
+            bytes, consumer, finalize,
+            [&](tensorflow::profiler::XSpace& xspace, RecordConsumerRef ref) {
+              return ParseXSpace(xspace, schema, ref);
+            });
       },
       "bytes"_a, "schema"_a, "consumer"_a, nb::kw_only(), "finalize"_a = true,
       "Parses an in-memory binary XSpace protobuf buffer into the record "
       "consumer. If finalize is False, leaves consumer unfinalized so multiple "
       "parses can stream into it.");
+
+  m.def(
+      "parse_perf_counters_file",
+      [](std::string_view file_path, Schema& schema, RecordConsumerRef consumer,
+         bool finalize) -> ParseStatus {
+        return RunParse(consumer, finalize, [&](RecordConsumerRef ref) {
+          return ParsePerfCounters(
+              absl::string_view(file_path.data(), file_path.size()), schema,
+              ref);
+        });
+      },
+      "file_path"_a, "schema"_a, "consumer"_a, nb::kw_only(),
+      "finalize"_a = true,
+      "Parses performance counter samples from an XSpace binary protobuf file "
+      "into the record consumer. If finalize is False, leaves consumer "
+      "unfinalized so multiple parses can stream into it. To stream into a "
+      "`ParquetRecordConsumer`, construct it with "
+      "`perf_counter_columns(schema)`.");
+
+  m.def(
+      "parse_perf_counters_bytes",
+      [](nb::bytes bytes, Schema& schema, RecordConsumerRef consumer,
+         bool finalize) -> ParseStatus {
+        return RunParseBytes(bytes, consumer, finalize,
+                             [&](const tensorflow::profiler::XSpace& xspace,
+                                 RecordConsumerRef ref) {
+                               return ParsePerfCounters(xspace, schema, ref);
+                             });
+      },
+      "bytes"_a, "schema"_a, "consumer"_a, nb::kw_only(), "finalize"_a = true,
+      "Parses performance counter samples from an in-memory binary XSpace "
+      "protobuf buffer into the record consumer. If finalize is False, leaves "
+      "consumer unfinalized so multiple parses can stream into it. To stream "
+      "into a `ParquetRecordConsumer`, construct it with "
+      "`perf_counter_columns(schema)`.");
 
   // Test helper for `arrow::Compression::type` `type_caster`.
   m.def("_test_roundtrip_arrow_compression",
@@ -1046,7 +1123,8 @@ NB_MODULE(pywrap_events_db, m) {
           },
           "schema"_a, "file_path"_a, "options"_a.none() = nb::none(),
           nb::call_guard<nb::gil_scoped_release>(),
-          "Constructs a ParquetRecordConsumer with the given schema and "
+          "Constructs a ParquetRecordConsumer that writes the standard "
+          "trace-event columns, registering their fields in `schema`, to the "
           "destination path.")
       .def(
           "__init__",

@@ -59,7 +59,8 @@ Parquet Exporting & Streaming:
   in Python.
 
   - Direct Zero-GIL C++ Streaming:
-    When passed to `parse_xspace_file` or `parse_xspace_bytes`, the C++ parser
+    When passed to `parse_xspace_file`, `parse_xspace_bytes`,
+    `parse_perf_counters_file`, or `parse_perf_counters_bytes`, the C++ parser
     detects `ParquetRecordConsumer` and streams records directly into batched
     Parquet row groups across multiple worker threads without acquiring the
     Python GIL.
@@ -75,6 +76,22 @@ Parquet Exporting & Streaming:
             events_db.ParquetExportOptions(
                 batch_size=65536,
                 compression_type=events_db.ArrowCompressionType.SNAPPY)))
+    ```
+
+  - Choosing Columns:
+    `ParquetRecordConsumer(schema, ...)` always writes the standard trace-event
+    columns, so use it only with `parse_xspace_file` and `parse_xspace_bytes`.
+    Performance counter records use different fields: to export them, pass
+    `perf_counter_columns(schema)` instead of `schema`. Otherwise parsing
+    succeeds but the file has the trace-event columns, almost all of them null.
+
+    ```py
+    schema = events_db.Schema()
+    events_db.parse_perf_counters_file(
+        "trace.xplane.pb",
+        schema,
+        events_db.ParquetRecordConsumer(
+            events_db.perf_counter_columns(schema), "perf_counters.parquet"))
     ```
 """
 
@@ -99,8 +116,11 @@ Record = pywrap_events_db.Record
 RecordConsumerRef = pywrap_events_db.RecordConsumerRef
 Schema = pywrap_events_db.Schema
 StepControl = pywrap_events_db.StepControl
+parse_perf_counters_bytes = pywrap_events_db.parse_perf_counters_bytes
+parse_perf_counters_file = pywrap_events_db.parse_perf_counters_file
 parse_xspace_bytes = pywrap_events_db.parse_xspace_bytes
 parse_xspace_file = pywrap_events_db.parse_xspace_file
+perf_counter_columns = pywrap_events_db.perf_counter_columns
 trace_event_columns = pywrap_events_db.trace_event_columns
 # go/keep-sorted end
 
@@ -199,8 +219,11 @@ __all__ = [
     "RecordConsumerRef",
     "Schema",
     "StepControl",
+    "parse_perf_counters_bytes",
+    "parse_perf_counters_file",
     "parse_xspace_bytes",
     "parse_xspace_file",
+    "perf_counter_columns",
     "trace_event_columns",
     # go/keep-sorted end
 ]

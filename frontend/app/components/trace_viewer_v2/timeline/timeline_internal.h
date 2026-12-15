@@ -2,6 +2,7 @@
 #define THIRD_PARTY_XPROF_FRONTEND_APP_COMPONENTS_TRACE_VIEWER_V2_TIMELINE_TIMELINE_INTERNAL_H_
 
 #include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <vector>
@@ -94,6 +95,152 @@ inline int GetProcessEndLevel(const FlameChartTimelineData& data,
     }
   }
   return num_levels;
+}
+
+// Clamps a floating-point bin coordinate into `[0, num_bins - 1]` before
+// converting to `int`, preventing signed overflow UB and WASM
+// `i32.trunc_f64_s` traps on NaN or out-of-range timestamps.
+inline int ClampBinIndex(double raw_bin, int num_bins) {
+  if (num_bins <= 1 || std::isnan(raw_bin) || raw_bin <= 0.0) {
+    return 0;
+  }
+  const double max_bin = static_cast<double>(num_bins - 1);
+  if (raw_bin >= max_bin) {
+    return num_bins - 1;
+  }
+  return static_cast<int>(raw_bin);
+}
+
+inline uint64_t ReadInlineRelPs(const uint32_t* lo_ptr, const uint16_t* hi_ptr,
+                                size_t k) {
+  return (static_cast<uint64_t>(hi_ptr[k]) << 32) | lo_ptr[k];
+}
+
+inline size_t NextOverflowFreePageEnd(
+    size_t idx, size_t from_j, uint32_t page_end_idx,
+    absl::Span<const PackedUint48Column::OverflowEntry> start_ov,
+    absl::Span<const EscapeCodedPsColumn::OverflowEntry> dur_ov,
+    const PackedUint48Column::OverflowEntry*& it_s,
+    const EscapeCodedPsColumn::OverflowEntry*& it_d) {
+  const uint32_t min_idx = static_cast<uint32_t>(idx + from_j);
+  while (it_s != start_ov.end() && it_s->index < min_idx) ++it_s;
+  while (it_d != dur_ov.end() && it_d->index < min_idx) ++it_d;
+  uint32_t next_ov = page_end_idx;
+  if (it_s != start_ov.end() && it_s->index < next_ov) next_ov = it_s->index;
+  if (it_d != dur_ov.end() && it_d->index < next_ov) next_ov = it_d->index;
+  return static_cast<size_t>(next_ov - idx);
+}
+
+inline uint64_t ReadEventRelPs(
+    const uint32_t* lo_ptr, const uint16_t* hi_ptr, size_t j, uint32_t cur_idx,
+    absl::Span<const PackedUint48Column::OverflowEntry> start_ov,
+    const PackedUint48Column::OverflowEntry*& it_s) {
+  uint64_t rel_ps = ReadInlineRelPs(lo_ptr, hi_ptr, j);
+  if (ABSL_PREDICT_FALSE(rel_ps == PackedUint48Column::kEscapeSentinel)) {
+    while (it_s != start_ov.end() && it_s->index < cur_idx) ++it_s;
+    if (it_s != start_ov.end() && it_s->index == cur_idx) {
+      rel_ps = it_s->rel_ps;
+      ++it_s;
+    }
+  }
+  return rel_ps;
+}
+
+inline uint64_t ReadEventDurPs(
+    const uint32_t* dur_ptr, size_t j, uint32_t cur_idx,
+    absl::Span<const EscapeCodedPsColumn::OverflowEntry> dur_ov,
+    const EscapeCodedPsColumn::OverflowEntry*& it_d) {
+  const uint32_t dur_raw = dur_ptr[j];
+  uint64_t dur_ps = dur_raw;
+  if (ABSL_PREDICT_FALSE(dur_raw == EscapeCodedPsColumn::kEscapeSentinel)) {
+    while (it_d != dur_ov.end() && it_d->index < cur_idx) ++it_d;
+    if (it_d != dur_ov.end() && it_d->index == cur_idx) {
+      dur_ps = it_d->duration_ps;
+      ++it_d;
+    }
+  }
+  return dur_ps;
+}
+
+inline bool CanUseCompactGroupNames(const FlameChartTimelineData& data,
+                                    const Group* lvl_group,
+                                    bool trace_colors_match,
+                                    absl::Span<const ImU32> entry_colors) {
+  return trace_colors_match && data.entry_name_indices.empty() &&
+         !data.interned_string_pool.empty() && !entry_colors.empty() &&
+         lvl_group != nullptr && lvl_group->type == Group::Type::kFlame &&
+         !lvl_group->has_children && lvl_group->child_indices.empty() &&
+         (!lvl_group->local_name_ids.empty() || lvl_group->wide_name_ids) &&
+         lvl_group->start_level >= 0 &&
+         static_cast<size_t>(lvl_group->start_level) <
+             data.level_offsets.size();
+}
+
+// Half-open tile index slice `[first, last)` within a MIP tile span.
+struct TileSliceRange {
+  size_t first = 0;
+  size_t last = 0;
+};
+
+// Controls whether tiles with `max_end == visible_start_time` are included or
+// skipped by `FindVisibleTileRange`.
+enum class TileStartBoundary {
+  kInclusive,
+  kExclusive,
+};
+
+// Returns the half-open slice `[first, last)` of tiles potentially overlapping
+// `[visible_start_time, visible_end_time]` using `prefix_max_ends` when
+// non-monotonic. `start_boundary` controls whether tiles with
+// `max_end == visible_start_time` are included (`kInclusive`, default) or
+// skipped (`kExclusive`).
+inline TileSliceRange FindVisibleTileRange(
+    absl::Span<const Timeline::LevelMipTile> tiles,
+    Microseconds visible_start_time, Microseconds visible_end_time,
+    absl::Span<const Microseconds> prefix_max_ends = {},
+    TileStartBoundary start_boundary = TileStartBoundary::kInclusive) {
+  const bool include_start_equal =
+      (start_boundary == TileStartBoundary::kInclusive);
+  size_t first = 0;
+  if (!prefix_max_ends.empty() && prefix_max_ends.size() == tiles.size()) {
+    const absl::Span<const Microseconds>::const_iterator tf_it =
+        include_start_equal
+            ? std::lower_bound(prefix_max_ends.begin(), prefix_max_ends.end(),
+                               visible_start_time)
+            : std::upper_bound(prefix_max_ends.begin(), prefix_max_ends.end(),
+                               visible_start_time);
+    first = static_cast<size_t>(tf_it - prefix_max_ends.begin());
+  } else {
+    const absl::Span<const Timeline::LevelMipTile>::const_iterator tf_it =
+        std::lower_bound(
+            tiles.begin(), tiles.end(), visible_start_time,
+            [include_start_equal](const Timeline::LevelMipTile& tile,
+                                  Microseconds time) {
+              return include_start_equal ? (tile.max_end < time)
+                                         : (tile.max_end <= time);
+            });
+    first = static_cast<size_t>(tf_it - tiles.begin());
+  }
+  const absl::Span<const Timeline::LevelMipTile> tail = tiles.subspan(first);
+  const absl::Span<const Timeline::LevelMipTile>::const_iterator tl_it =
+      std::upper_bound(
+          tail.begin(), tail.end(), visible_end_time,
+          [](Microseconds time, const Timeline::LevelMipTile& tile) {
+            return time < tile.min_start;
+          });
+  return TileSliceRange{
+      .first = first,
+      .last = first + static_cast<size_t>(tl_it - tail.begin()),
+  };
+}
+
+// Overload for `LevelMipLevel`, sharing the `kInclusive` default.
+inline TileSliceRange FindVisibleTileRange(
+    const Timeline::LevelMipLevel& mip, Microseconds visible_start_time,
+    Microseconds visible_end_time,
+    TileStartBoundary start_boundary = TileStartBoundary::kInclusive) {
+  return FindVisibleTileRange(mip.tiles, visible_start_time, visible_end_time,
+                              mip.prefix_max_ends, start_boundary);
 }
 
 }  // namespace traceviewer::internal

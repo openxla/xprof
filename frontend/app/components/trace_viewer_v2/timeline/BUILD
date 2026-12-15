@@ -1,6 +1,6 @@
 # load("//third_party/bazel_rules/rules_cc/cc:cc_library.bzl", "cc_library")
 # load("//third_party/bazel_rules/rules_cc/cc:cc_test.bzl", "cc_test")
-load("@org_xprof//frontend/app/components/trace_viewer_v2:build_defs.bzl", "wasm_cc_library")
+load("@org_xprof//frontend/app/components/trace_viewer_v2:build_defs.bzl", "wasm_cc_library", "wasm_cc_test")
 
 package(default_visibility = [
     "@org_xprof//frontend/app/components/trace_viewer_v2:__subpackages__",
@@ -117,7 +117,6 @@ wasm_cc_library(
     srcs = [
         "timeline.cc",
         "timeline_hlo_dependencies.cc",
-        "timeline_internal.h",
         "timeline_mip_renderer.cc",
         "timeline_player_sync.cc",
         "timeline_schedule_sync.cc",
@@ -125,6 +124,7 @@ wasm_cc_library(
     hdrs = [
         "timeline.h",
         "timeline_hlo_dependencies.h",
+        "timeline_internal.h",
     ],
     deps = [
         ":constants",
@@ -243,6 +243,7 @@ cc_test(
         ":timeline",
         ":timeline_test_fixture",
         "@com_google_absl//absl/algorithm:container",
+        "@com_google_absl//absl/container:flat_hash_set",
         "@com_google_absl//absl/strings",
         "@com_google_absl//absl/strings:string_view",
         "@com_google_absl//absl/types:span",
@@ -251,6 +252,18 @@ cc_test(
         "@org_xprof//frontend/app/components/trace_viewer_v2:event_data",
         "@org_xprof//frontend/app/components/trace_viewer_v2/color:colors",
         "@org_xprof//frontend/app/components/trace_viewer_v2/trace_helper:trace_event",
+    ],
+)
+
+cc_test(
+    name = "timeline_mip_simd_native_test",
+    srcs = ["timeline_mip_simd_wasm_test.cc"],
+    deps = [
+        ":constants",
+        ":timeline",
+        "@com_google_googletest//:gtest_main",
+        "@imgui",
+        "@org_xprof//frontend/app/components/trace_viewer_v2/color:colors",
     ],
 )
 

@@ -631,11 +631,13 @@ TEST_F(TimelineCompactionImGuiFixture,
             Timeline::kDefaultMaxUncompactedOverviewBytes);
 
   // Under the default entry / 1.5 GiB memory budget, an 80-event overview
-  // stays uncompacted at full resolution.
+  // stays uncompacted at full resolution and keeps MIP pyramids lazy.
   timeline_.set_is_compacted(true);
   timeline_.SetTimelineData(make_dense_data(80));
   EXPECT_FALSE(timeline_.is_compacted());
   EXPECT_TRUE(timeline_.window_at_full_resolution());
+  ASSERT_EQ(timeline_.level_mip_pyramids_for_test().size(), 1u);
+  EXPECT_FALSE(timeline_.level_mip_pyramids_for_test()[0].has_pyramid);
 
   // Under the default budget, a 300-event overview stays uncompacted at full
   // resolution.
@@ -2571,14 +2573,19 @@ TEST_F(TimelineCompactionImGuiFixture,
   timeline_.SetTimelineData(std::move(interned));
   EXPECT_EQ(timeline_.get_event_color_for_test(-1), empty_color);
 
-  // 1b. Exact kMinEventsForMipPyramid (64) boundary builds a pyramid, while 63
-  // does not.
+  // 1b. Exact kMinEventsForMipPyramid (64) boundary builds a pyramid on
+  // compacted data, while 63 does not.
+  timeline_.set_incremental_fetch_enabled(false);
+  timeline_.set_is_compacted(true);
   timeline_.SetTimelineData(MakeSingleLevelUnpackedData({.count = 63}));
+  timeline_.ensure_level_mip_pyramid_for_test(0);
   ASSERT_EQ(timeline_.level_mip_pyramids_for_test().size(), 1u);
   EXPECT_FALSE(timeline_.level_mip_pyramids_for_test()[0].has_pyramid);
   timeline_.SetTimelineData(MakeSingleLevelUnpackedData({.count = 64}));
+  timeline_.ensure_level_mip_pyramid_for_test(0);
   ASSERT_EQ(timeline_.level_mip_pyramids_for_test().size(), 1u);
   EXPECT_TRUE(timeline_.level_mip_pyramids_for_test()[0].has_pyramid);
+  timeline_.set_is_compacted(false);
 
   // 2. Level with >= 64 invalid (-1) event indices skips MIP pyramid creation.
   FlameChartTimelineData invalid_indices;
@@ -2891,7 +2898,7 @@ TEST_F(TimelineCompactionImGuiFixture,
   timeline_.set_incremental_fetch_enabled(true);
   timeline_.set_is_compacted(false);
   timeline_.set_full_trace_loaded(true);
-  timeline_.SetTimelineData(MakeSingleLevelUnpackedData({.count = 80}));
+  timeline_.SetTimelineData(MakeSingleLevelUnpackedData({.count = 200}));
   const size_t exact_bytes = timeline_.EstimateRetainedEntryBytes();
   ASSERT_GT(exact_bytes, 1u);
   timeline_.set_max_uncompacted_overview_bytes_for_test(exact_bytes);
@@ -2899,14 +2906,14 @@ TEST_F(TimelineCompactionImGuiFixture,
       Timeline::OverviewBudgetCompaction::kCompactIfOverBudget);
   EXPECT_FALSE(timeline_.is_compacted());
   EXPECT_TRUE(timeline_.full_trace_loaded());
-  EXPECT_EQ(timeline_.GetEntryCount(), 80u);
+  EXPECT_EQ(timeline_.GetEntryCount(), 200u);
 
   timeline_.set_max_uncompacted_overview_bytes_for_test(exact_bytes - 1);
   timeline_.MarkCurrentDataAsFullOverview(
       Timeline::OverviewBudgetCompaction::kCompactIfOverBudget);
   EXPECT_TRUE(timeline_.is_compacted());
   EXPECT_FALSE(timeline_.full_trace_loaded());
-  EXPECT_LT(timeline_.GetEntryCount(), 80u);
+  EXPECT_LT(timeline_.GetEntryCount(), 200u);
 
   // 2. Uncompactable over-budget overview (< 64 events): clears
   // full_trace_loaded_ without setting is_compacted_ (`kept.size() == old_n`).
@@ -2956,12 +2963,12 @@ TEST_F(TimelineCompactionImGuiFixture,
 
 TEST_F(TimelineCompactionImGuiFixture,
        MipPyramidTileMergesOverlappingNestedAndDisjointOccupiedDuration) {
-  // 64-event level where bin 0 merges [0, 10), overlapping [6, 14), nested
-  // [7, 9), and disjoint [15, 18), while the remaining 60 events start at
-  // >= 200.0 so they fall in later bins. Union occupied duration is
-  // (14 - 0) + (18 - 15) = 17.0.
+  // 130-event level (> coarsest kMipBinCounts[2] == 128) where bin 0 merges
+  // [0, 10), overlapping [6, 14), nested [7, 9), and disjoint [15, 18), while
+  // the remaining 126 events start at >= 200.0 so they fall in later bins.
+  // Union occupied duration is (14 - 0) + (18 - 15) = 17.0.
   FlameChartTimelineData data = MakeSingleLevelUnpackedData(
-      {.count = 64, .op_name = "mip_op", .step = 50.0, .duration = 1.0});
+      {.count = 130, .op_name = "mip_op", .step = 50.0, .duration = 1.0});
   data.entry_start_times[0] = 0.0;
   data.entry_total_times[0] = 10.0;
   data.entry_start_times[1] = 6.0;
@@ -2972,6 +2979,7 @@ TEST_F(TimelineCompactionImGuiFixture,
   data.entry_total_times[3] = 3.0;
 
   timeline_.SetTimelineData(std::move(data));
+  timeline_.ensure_level_mip_pyramid_for_test(0);
 
   ASSERT_EQ(timeline_.level_mip_pyramids_for_test().size(), 1u);
   const Timeline::LevelMipPyramid& pyramid =
@@ -3936,12 +3944,12 @@ TEST(
   timeline.set_is_compacted(false);
   timeline.set_full_trace_loaded(true);
   timeline.SetTimelineData(std::move(data));
-  ASSERT_FALSE(timeline.level_mip_pyramids_for_test()[0].has_pyramid);
-  ASSERT_TRUE(timeline.level_mip_pyramids_for_test()[4].has_pyramid);
-  ASSERT_TRUE(timeline.level_mip_pyramids_for_test()[5].has_pyramid);
 
   timeline.MarkCurrentDataAsFullOverview(
       Timeline::OverviewBudgetCompaction::kCompactIfOverBudget);
+  ASSERT_FALSE(timeline.level_mip_pyramids_for_test()[0].has_pyramid);
+  ASSERT_TRUE(timeline.level_mip_pyramids_for_test()[4].has_pyramid);
+  ASSERT_TRUE(timeline.level_mip_pyramids_for_test()[5].has_pyramid);
   EXPECT_TRUE(timeline.is_compacted());
   EXPECT_FALSE(timeline.full_trace_loaded());
   EXPECT_FALSE(timeline.is_level_raw_events_compacted_for_test(4));
@@ -3984,11 +3992,11 @@ TEST(TimelineCompactionTest,
   live_tl.set_is_compacted(false);
   live_tl.set_full_trace_loaded(true);
   live_tl.SetTimelineData(make_short_plus_one_pyramid_data());
-  ASSERT_FALSE(live_tl.level_mip_pyramids_for_test()[0].has_pyramid);
-  ASSERT_TRUE(live_tl.level_mip_pyramids_for_test()[4].has_pyramid);
 
   live_tl.MarkCurrentDataAsFullOverview(
       Timeline::OverviewBudgetCompaction::kCompactIfOverBudget);
+  ASSERT_FALSE(live_tl.level_mip_pyramids_for_test()[0].has_pyramid);
+  ASSERT_TRUE(live_tl.level_mip_pyramids_for_test()[4].has_pyramid);
   EXPECT_TRUE(live_tl.is_compacted());
   EXPECT_FALSE(live_tl.full_trace_loaded());
   EXPECT_TRUE(live_tl.is_level_raw_events_compacted_for_test(4));
@@ -4050,6 +4058,9 @@ TEST(TimelineCompactionTest,
     timeline.set_max_uncompacted_overview_entries_for_test(1200);
     timeline.set_is_compacted(false);
     timeline.SetTimelineData(make_tiered_data(/*collapsed_filler=*/1000));
+    for (int lvl = 0; lvl < 4; ++lvl) {
+      timeline.ensure_level_mip_pyramid_for_test(lvl);
+    }
     const auto& pre_pyramids = timeline.level_mip_pyramids_for_test();
     ASSERT_FALSE(pre_pyramids[0].levels[0].tiles.empty());
     ASSERT_TRUE(pre_pyramids[1].levels[0].tiles.empty());
@@ -4215,6 +4226,43 @@ TEST(TimelineCompactionTest,
   EXPECT_THAT(timeline, HasOverviewFlags(kCompactedOverview));
   ASSERT_TRUE(timeline.RestoreSavedFullOverview());
   EXPECT_THAT(timeline, HasOverviewFlags(kCompactedOverview));
+}
+
+TEST(TimelineCompactionTest,
+     CompactionReleasesRawPrefixMaxEndsCapacityWhenKeptEventsBecomeMonotonic) {
+  FlameChartTimelineData data = MakeSingleLevelUnpackedData(
+      {.count = 300, .start_offset = 0.0, .step = 10.0, .duration = 5.0});
+  // Event 0 ([0, 15]) encloses event 1 ([10, 12], end 12 < 15) inside bin 0,
+  // making the pre-compaction level non-monotonic; after compaction drops
+  // buried non-dominant event 1, the surviving kept events are monotonic and
+  // must release prefix-max capacity.
+  data.entry_total_times[0] = 15.0;
+  data.entry_start_times[1] = 10.0;
+  data.entry_total_times[1] = 2.0;
+
+  ColorPalette palette = ColorPalette::Default();
+  Timeline timeline(palette);
+  timeline.set_incremental_fetch_enabled(true);
+  timeline.set_max_uncompacted_overview_entries_for_test(0);
+  timeline.set_max_uncompacted_overview_bytes_for_test(0);
+  timeline.set_is_compacted(false);
+  timeline.SetTimelineData(std::move(data));
+  ASSERT_EQ(
+      timeline.level_mip_pyramids_for_test()[0].raw_prefix_max_ends.size(),
+      300u);
+  ASSERT_GE(
+      timeline.level_mip_pyramids_for_test()[0].raw_prefix_max_ends.capacity(),
+      300u);
+
+  timeline.set_is_compacted(true);
+  timeline.MarkCurrentDataAsFullOverview(
+      Timeline::OverviewBudgetCompaction::kCompactIfOverBudget);
+  ASSERT_TRUE(timeline.is_level_raw_events_compacted_for_test(0));
+  EXPECT_TRUE(
+      timeline.level_mip_pyramids_for_test()[0].raw_prefix_max_ends.empty());
+  EXPECT_EQ(
+      timeline.level_mip_pyramids_for_test()[0].raw_prefix_max_ends.capacity(),
+      0u);
 }
 }  // namespace
 }  // namespace testing

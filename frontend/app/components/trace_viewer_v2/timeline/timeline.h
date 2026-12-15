@@ -1892,28 +1892,30 @@ class Timeline {
            dynamic_instant_scratch_.capacity() +
            dynamic_text_scratch_.capacity();
   }
-  std::array<float, 4> dynamic_raw_flame_instance_times_for_test(
-      size_t index) const {
-    const CachedGpuFlameInstance& inst = dynamic_raw_scratch_.at(index);
-    return {inst.start_hi, inst.start_lo, inst.end_hi, inst.end_lo};
-  }
   uint32_t dynamic_raw_flame_instance_color_for_test(size_t index) const {
     return dynamic_raw_scratch_.at(index).color;
   }
+
   void draw_event_name_for_test(absl::string_view event_name,
                                 const EventRect& rect,
                                 ImDrawList* absl_nonnull draw_list,
                                 ImU32 text_color) const {
     DrawEventName(event_name, rect, draw_list, text_color);
   }
+  std::array<float, 4> dynamic_raw_flame_instance_times_for_test(
+      size_t index) const {
+    const CachedGpuFlameInstance& inst = dynamic_raw_scratch_.at(index);
+    return {inst.start_hi, inst.start_lo, inst.end_hi, inst.end_lo};
+  }
   struct LevelMipTile {
     Microseconds min_start = 0.0;
     Microseconds max_end = 0.0;
-    Microseconds total_occupied_dur = 0.0;
     int dominant_event_index = -1;
+    float total_occupied_dur = 0.0f;
     uint32_t count = 0;
     ImU32 blended_color = 0;
   };
+  static_assert(sizeof(LevelMipTile) == 32);
   struct LevelMipLevel {
     Microseconds bin_width_us = 0.0;
     std::vector<LevelMipTile> tiles;
@@ -1928,6 +1930,14 @@ class Timeline {
     bool has_pyramid = false;
     bool raw_events_compacted = false;
     bool has_instant_events = false;
+    bool is_built = false;
+    // Tiles and `has_pyramid` are only valid after the level has been built or
+    // compacted.
+    bool IsMaterialized() const { return is_built || raw_events_compacted; }
+    Microseconds level_min_ts = 0.0;
+    Microseconds level_max_ts = 0.0;
+    Microseconds level_max_duration = 0.0;
+    size_t visible_event_count = 0;
     LevelMipLevel levels[kNumMipLevels];
     // Monotonic prefix maximum of rect end times on this track, populated only
     // when end times are non-monotonic. Empty on monotonic tracks.
@@ -1943,6 +1953,34 @@ class Timeline {
       return -1;
     }
   };
+  const std::vector<LevelMipPyramid>& level_mip_pyramids_for_test() const {
+    return level_mip_pyramids_;
+  }
+  void ensure_level_mip_pyramid_for_test(int lvl) {
+    EnsureLevelMipPyramid(lvl);
+    if (gpu_mip_upload_dirty_ && IsGpuFlameBatchingAvailable()) {
+      UploadGpuFlameInstances();
+    }
+  }
+  size_t mip_local_color_lut_capacity_for_test() const {
+    return mip_local_color_lut_.capacity();
+  }
+  bool has_mip_local_color_lut_group_for_test() const {
+    return mip_local_color_lut_group_ != nullptr;
+  }
+  std::optional<uint64_t> saved_full_overview_trace_colors_version_for_test()
+      const {
+    if (!saved_full_overview_.has_value()) return std::nullopt;
+    return saved_full_overview_->cached_trace_colors_version;
+  }
+  absl::Span<const ImU32> ensure_mip_local_color_lut_for_test(
+      bool can_use_group_names, bool wide_names, const Group* group) {
+    return EnsureMipLocalColorLut(MipColorLookupOptions{
+        .can_use_group_names = can_use_group_names,
+        .wide_names = wide_names,
+        .group = group,
+    });
+  }
   struct ProcessUtilizationMip {
     Microseconds min_ts = 0.0;
     Microseconds bin_width_us = 0.0;
@@ -1965,9 +2003,6 @@ class Timeline {
       return -1;
     }
   };
-  const std::vector<LevelMipPyramid>& level_mip_pyramids_for_test() const {
-    return level_mip_pyramids_;
-  }
   std::vector<Pixel> AccumulateLevelUtilizationForTest(
       int level, double px_per_time_unit_val, int num_bins) {
     utilization_bins_.assign(num_bins, 0.0f);
@@ -1977,6 +2012,10 @@ class Timeline {
   }
   std::vector<std::pair<int, int>>
   process_utilization_pyramid_level_ranges_for_test() const;
+  const std::vector<ProcessUtilizationPyramid>&
+  process_utilization_pyramids_for_test() const {
+    return process_utilization_pyramids_;
+  }
   ImU32 get_event_color_for_test(int event_index) const {
     return GetEventColor(event_index);
   }
@@ -1999,10 +2038,6 @@ class Timeline {
   void AddGpuFlameBatchForTest(ImDrawList* absl_nullable draw_list,
                                const GpuFlameBatch& batch) {
     AddGpuFlameBatch(draw_list, batch);
-  }
-  const std::vector<ProcessUtilizationPyramid>&
-  process_utilization_pyramids_for_test() const {
-    return process_utilization_pyramids_;
   }
   size_t FindFirstVisibleEventIndexForTest(int global_level,
                                            LevelEventsView events,
@@ -2382,8 +2417,8 @@ class Timeline {
   // stale, marking its cached GPU flame instances dirty for upload on restore.
   void RecolorSavedFullOverviewIfNeeded();
 
-  // Recolors cached overview MIP pyramids after palette updates.
-  // Precondition: `saved_full_overview_.has_value()`.
+  // Rebuilds or recolors `saved_full_overview_->level_mip_pyramids` against
+  // the refreshed `saved_full_overview_->entry_colors` and current palette.
   void RecolorSavedFullOverviewPyramids();
 
   // Borrows overview MIP pyramids (and accent colors for unloaded tracks) from
@@ -2609,6 +2644,7 @@ class Timeline {
   ImRect GetTimelineArea() const;
 
   void RebuildEntryColors();
+  bool ShouldEagerlyBuildMipPyramids() const;
   void BuildLevelMipPyramids();
   // Returns the 0-based offset within `events` at or after which a rect can
   // end at (`include_equal`) or strictly after `min_end_time`, remaining exact
@@ -2665,6 +2701,10 @@ class Timeline {
   int ReconcileSearchResultsAndSelection(
       const std::optional<SavedSelectionState>& saved_selection,
       bool update_result_levels);
+  void BuildLevelMipPyramidForLevel(int lvl,
+                                    bool force_coarse_downscale = false);
+  void MaterializeAllLevelMipPyramidsForOverview();
+  void EnsureLevelMipPyramid(int lvl);
   void UploadGpuFlameInstances();
   bool IsGpuFlameBatchingAvailable() const;
   void AddGpuFlameBatch(ImDrawList* absl_nullable draw_list,
@@ -2737,6 +2777,7 @@ class Timeline {
   std::vector<float> utilization_bins_;
 
   static constexpr size_t kMinEventsForMipPyramid = 64;
+  static constexpr size_t kEagerMipEventThreshold = 16384;
   static constexpr size_t kMinVisibleEventsForMipDraw = 128;
   static constexpr double kMaxMipBinWidthPx = 1.25;
   static constexpr double kMaxPreviewMipBinWidthPx = 2.0;
@@ -2744,6 +2785,8 @@ class Timeline {
   static constexpr size_t kMinEventsForProcessUtilizationPyramid = 256;
   static constexpr int kMipBinCounts[LevelMipPyramid::kNumMipLevels] = {
       2048, 512, 128};
+  static_assert(kMipBinCounts[0] == 4 * kMipBinCounts[1]);
+  static_assert(kMipBinCounts[1] == 4 * kMipBinCounts[2]);
   std::vector<LevelMipPyramid> level_mip_pyramids_;
 
   void BuildProcessUtilizationPyramids();
@@ -2781,6 +2824,38 @@ class Timeline {
     };
   }
 
+  std::vector<ImU32> mip_local_color_lut_;
+  const Group* mip_local_color_lut_group_ = nullptr;
+  uint64_t mip_local_color_lut_palette_version_ =
+      std::numeric_limits<uint64_t>::max();
+
+  struct MipColorLookupOptions {
+    bool can_use_group_names = false;
+    bool wide_names = false;
+    const Group* group = nullptr;
+  };
+  struct MipTileDrawRequest {
+    int group_index = -1;
+    int global_level = -1;
+    const Group* group = nullptr;
+    absl::Span<const LevelMipTile> tiles;
+    absl::Span<const Microseconds> prefix_max_ends;
+    uint32_t static_gpu_offset = UINT32_MAX;
+    Microseconds level_max_duration = 0.0;
+    bool raw_events_compacted = false;
+    size_t first_idx = 0;
+    size_t last_idx = 0;
+    size_t visible_count = 0;
+    double px_per_time_unit = 0.0;
+    int level_in_group = 0;
+    ImVec2 pos{};
+    ImVec2 max{};
+    Pixel event_height = 0.0f;
+    Pixel padding_bottom = 0.0f;
+    Microseconds visible_start_time = 0.0;
+    Microseconds visible_end_time = 0.0;
+    ImDrawList* draw_list = nullptr;
+  };
   struct DynamicGpuLevelDrawRequest {
     int group_index = -1;
     int global_level = -1;
@@ -2818,9 +2893,19 @@ class Timeline {
     size_t num_levels = 0;
   };
   StaticGpuUploadBounds GetStaticGpuUploadBounds() const;
+  absl::Span<const ImU32> EnsureMipLocalColorLut(
+      const MipColorLookupOptions& options);
+  void DrawMipSelectedAndHoveredOverlays(const MipTileDrawRequest& request,
+                                         const HoveredTileState& hovered);
+  size_t CountOverlappingEventsUpTo(int global_level, size_t first_idx,
+                                    size_t last_idx,
+                                    Microseconds visible_start_time,
+                                    size_t limit) const;
+  bool TryDrawMipTilesForLevel(const MipTileDrawRequest& request);
   uint32_t ComputeMaxCoarseMipInstances() const;
   static void AppendMipTileInstances(absl::Span<const LevelMipTile> tiles,
                                      std::vector<CachedGpuFlameInstance>& dest);
+  void AppendLevelMipToGpu(int lvl);
   bool CanGallopLevel(int global_level, LevelEventsView events) const;
   size_t GallopSubpixelRunEnd(size_t base, size_t start_k, size_t upper,
                               Microseconds col_limit,

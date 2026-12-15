@@ -18433,18 +18433,18 @@ TEST_F(MockTimelineImGuiFixture,
                          .expanded = true,
                          .level_count = 1});
 
-  constexpr int kNumEvents = 300;
+  constexpr int kNumEvents = 600;
   data.level_offsets = {0, kNumEvents};
   data.level_event_indices.reserve(kNumEvents);
   for (int i = 0; i < kNumEvents; ++i) {
     data.level_event_indices.push_back(i);
     data.entry_names.push_back(absl::StrCat("ev_", i));
     data.entry_levels.push_back(0);
-    // In bin 0 ([0.0, ~23.4)):
+    // In bin 0 ([0.0, ~11.7)):
     // i=0: [0.0, 2.0] (non-dominant, dur=2.0)
     // i=1: [5.0, 9.0] (dominant, dur=4.0)
     // i=2: [10.0, 11.0] (non-dominant, dur=1.0)
-    double start = i * 10.0;
+    double start = 50.0 + i * 4.0;
     double dur = 1.0;
     if (i == 0) {
       start = 0.0;
@@ -18452,6 +18452,9 @@ TEST_F(MockTimelineImGuiFixture,
     } else if (i == 1) {
       start = 5.0;
       dur = 4.0;
+    } else if (i == 2) {
+      start = 10.0;
+      dur = 1.0;
     }
     data.entry_start_times.push_back(start);
     data.entry_total_times.push_back(dur);
@@ -25536,13 +25539,13 @@ TEST_F(RealTimelineImGuiFixture,
                            .pid = 1,
                            .tid = 3});
 
-    // Level 0 (non-monotonic, >= 64 rects so MIP pyramids are built):
-    //   - Event 0: long enclosing rect [0, 10000]
-    //   - Events 1..79: short rects [100 * i, 100 * i + 20]
-    //   - Event 40 overrides to [4000, 12000] so max end exceeds
+    // Level 0 (non-monotonic, > 128 rects so coarse MIP level 2 is built):
+    //   - Event 0: long enclosing rect [0, 20000]
+    //   - Events 1..159: short rects [100 * i, 100 * i + 20]
+    //   - Event 40 overrides to [4000, 22000] so max end exceeds
     //     `indices.back()`
-    // Level 1 (monotonic, 80 rects): [100 * i, 100 * i + 20]
-    constexpr int kCountPerLevel = 80;
+    // Level 1 (monotonic, 160 rects): [100 * i, 100 * i + 20]
+    constexpr int kCountPerLevel = 160;
     data.level_offsets = {0, kCountPerLevel, 2 * kCountPerLevel};
     for (int i = 0; i < kCountPerLevel; ++i) {
       data.level_event_indices.push_back(i);
@@ -25550,10 +25553,10 @@ TEST_F(RealTimelineImGuiFixture,
       data.entry_levels.push_back(0);
       if (i == 0) {
         data.entry_start_times.push_back(0.0);
-        data.entry_total_times.push_back(10000.0);
+        data.entry_total_times.push_back(20000.0);
       } else if (i == 40) {
         data.entry_start_times.push_back(4000.0);
-        data.entry_total_times.push_back(8000.0);
+        data.entry_total_times.push_back(18000.0);
       } else {
         data.entry_start_times.push_back(static_cast<double>(i) * 100.0);
         data.entry_total_times.push_back(20.0);
@@ -25571,21 +25574,21 @@ TEST_F(RealTimelineImGuiFixture,
     return data;
   };
 
-  timeline_.set_data_time_range({0.0, 12000.0});
+  timeline_.set_data_time_range({0.0, 22000.0});
   timeline_.SetTimelineData(make_data(/*expanded=*/true));
 
   const auto& pyramids = timeline_.level_mip_pyramids_for_test();
   ASSERT_EQ(pyramids.size(), 2u);
   EXPECT_TRUE(pyramids[0].has_pyramid);
-  EXPECT_EQ(pyramids[0].raw_prefix_max_ends.size(), 80u);
-  EXPECT_DOUBLE_EQ(pyramids[0].raw_prefix_max_ends.back(), 12000.0);
+  EXPECT_EQ(pyramids[0].raw_prefix_max_ends.size(), 160u);
+  EXPECT_DOUBLE_EQ(pyramids[0].raw_prefix_max_ends.back(), 22000.0);
   EXPECT_FALSE(pyramids[0].levels[2].prefix_max_ends.empty());
   // Monotonic track allocates neither raw nor MIP prefix_max_ends.
   EXPECT_TRUE(pyramids[1].raw_prefix_max_ends.empty());
   EXPECT_TRUE(pyramids[1].levels[2].prefix_max_ends.empty());
-  // MIP bin width on level 0 reflects the true 12000 us span (not 7920 us from
+  // MIP bin width on level 0 reflects the true 22000 us span (not 15920 us from
   // `indices.back()`).
-  EXPECT_GT(pyramids[0].levels[2].bin_width_us, 10000.0 / 40.0);
+  EXPECT_GT(pyramids[0].levels[2].bin_width_us, 20000.0 / 128.0);
 
   // Phase 1 (raw GPU path): zoom into [6050, 6080] where only enclosing rects
   // on level 0 overlap.
@@ -25602,9 +25605,9 @@ TEST_F(RealTimelineImGuiFixture,
   const std::array<float, 4> raw_inst0 =
       timeline_.dynamic_raw_flame_instance_times_for_test(0);
   EXPECT_DOUBLE_EQ(static_cast<double>(raw_inst0[0]) + raw_inst0[1], 0.0);
-  EXPECT_DOUBLE_EQ(static_cast<double>(raw_inst0[2]) + raw_inst0[3], 10000.0);
+  EXPECT_DOUBLE_EQ(static_cast<double>(raw_inst0[2]) + raw_inst0[3], 20000.0);
 
-  // Phase 2 (MIP paths exercising `FindFirstVisibleTileIterator`):
+  // Phase 2 (MIP paths exercising `internal::FindVisibleTileRange`):
   // 2a. Compacted overview forces MIP drawing in `DrawEventsForLevel` even when
   // zoomed into [6050, 6080]; tile 0 ([0, 10000]) must remain the first tile.
   timeline_.set_max_uncompacted_overview_entries_for_test(64);
@@ -25623,8 +25626,12 @@ TEST_F(RealTimelineImGuiFixture,
   ASSERT_GE(timeline_.emitted_gpu_flame_batches_for_test().size(), 1u);
   EXPECT_EQ(timeline_.emitted_gpu_flame_batches_for_test()[0].first_instance,
             mip_pyramids[0].levels[2].gpu_instance_offset);
-  EXPECT_GT(timeline_.emitted_gpu_flame_batches_for_test()[0].instance_count,
-            0u);
+  EXPECT_LE(timeline_.emitted_gpu_flame_batches_for_test()[0].instance_count,
+            static_cast<uint32_t>(mip_pyramids[0].levels[2].tiles.size()));
+  EXPECT_GE(timeline_.emitted_gpu_flame_batches_for_test()[0].instance_count,
+            1u);
+  EXPECT_DOUBLE_EQ(mip_pyramids[0].levels[2].tiles[0].min_start, 0.0);
+  EXPECT_GE(mip_pyramids[0].levels[2].tiles[0].max_end, 10000.0);
 
   // 2b. MIP-scale utilization over [2000, 3800] (where bin_width_us = 300 us <=
   // 2.0 * (1800 / 8) = 450 us selects MIP level 2): tile 0 ([0, 10000], density
@@ -25651,8 +25658,10 @@ TEST_F(RealTimelineImGuiFixture,
   ASSERT_GE(timeline_.emitted_gpu_flame_batches_for_test().size(), 1u);
   EXPECT_EQ(timeline_.emitted_gpu_flame_batches_for_test()[0].first_instance,
             preview_pyramids[0].levels[2].gpu_instance_offset);
-  EXPECT_GT(timeline_.emitted_gpu_flame_batches_for_test()[0].instance_count,
-            0u);
+  EXPECT_LE(timeline_.emitted_gpu_flame_batches_for_test()[0].instance_count,
+            static_cast<uint32_t>(preview_pyramids[0].levels[2].tiles.size()));
+  EXPECT_GE(timeline_.emitted_gpu_flame_batches_for_test()[0].instance_count,
+            1u);
 
   timeline_.set_force_gpu_flame_batch_mode_for_test(false);
   ImGui::NewFrame();
@@ -25665,7 +25674,8 @@ TEST_F(RealTimelineImGuiFixture,
     }
   }
   ASSERT_NE(preview_window, nullptr);
-  EXPECT_FALSE(preview_window->DrawList->VtxBuffer.empty());
+  EXPECT_GE(preview_window->DrawList->VtxBuffer.Size, 4);
+  EXPECT_EQ(preview_window->DrawList->VtxBuffer.Size % 4, 0);
   ImGui::EndFrame();
 }
 
@@ -25695,7 +25705,7 @@ TEST_F(RealTimelineImGuiFixture,
     // marker at i == 2 and shorter rects afterwards. Level 1 is monotonic with
     // a leading NaN-duration marker so it must stay sparse (0 extra prefix
     // bytes).
-    constexpr int kCount = 80;
+    constexpr int kCount = 160;
     data.level_offsets = {0, kCount, 2 * kCount};
     for (int i = 0; i < kCount; ++i) {
       data.level_event_indices.push_back(i);
@@ -25707,7 +25717,7 @@ TEST_F(RealTimelineImGuiFixture,
             std::numeric_limits<Microseconds>::quiet_NaN());
       } else if (i == 1) {
         data.entry_start_times.push_back(0.0);
-        data.entry_total_times.push_back(10000.0);
+        data.entry_total_times.push_back(20000.0);
       } else if (i == 2) {
         data.entry_start_times.push_back(50.0);
         data.entry_total_times.push_back(
@@ -25730,19 +25740,19 @@ TEST_F(RealTimelineImGuiFixture,
     return data;
   };
 
-  timeline_.set_data_time_range({0.0, 10000.0});
+  timeline_.set_data_time_range({0.0, 20000.0});
   timeline_.SetTimelineData(make_data(/*expanded=*/true));
 
   const auto& pyramids = timeline_.level_mip_pyramids_for_test();
   ASSERT_EQ(pyramids.size(), 2u);
   EXPECT_TRUE(pyramids[0].has_pyramid);
-  ASSERT_EQ(pyramids[0].raw_prefix_max_ends.size(), 80u);
+  ASSERT_EQ(pyramids[0].raw_prefix_max_ends.size(), 160u);
   EXPECT_DOUBLE_EQ(pyramids[0].raw_prefix_max_ends[0], 0.0);
-  EXPECT_DOUBLE_EQ(pyramids[0].raw_prefix_max_ends.back(), 10000.0);
+  EXPECT_DOUBLE_EQ(pyramids[0].raw_prefix_max_ends.back(), 20000.0);
   ASSERT_FALSE(pyramids[0].levels[2].tiles.empty());
-  EXPECT_DOUBLE_EQ(pyramids[0].levels[2].tiles[0].max_end, 10000.0);
+  EXPECT_DOUBLE_EQ(pyramids[0].levels[2].tiles[0].max_end, 20000.0);
   ASSERT_FALSE(pyramids[0].levels[2].prefix_max_ends.empty());
-  EXPECT_DOUBLE_EQ(pyramids[0].levels[2].prefix_max_ends.back(), 10000.0);
+  EXPECT_DOUBLE_EQ(pyramids[0].levels[2].prefix_max_ends.back(), 20000.0);
   // Monotonic track with a NaN-duration marker keeps sparse prefix arrays
   // empty.
   EXPECT_TRUE(pyramids[1].raw_prefix_max_ends.empty());
@@ -25774,7 +25784,7 @@ TEST_F(RealTimelineImGuiFixture,
   const std::array<float, 4> raw_inst0 =
       timeline_.dynamic_raw_flame_instance_times_for_test(0);
   EXPECT_DOUBLE_EQ(static_cast<double>(raw_inst0[0]) + raw_inst0[1], 0.0);
-  EXPECT_DOUBLE_EQ(static_cast<double>(raw_inst0[2]) + raw_inst0[3], 10000.0);
+  EXPECT_DOUBLE_EQ(static_cast<double>(raw_inst0[2]) + raw_inst0[3], 20000.0);
 
   // Utilization raw-event scan zoomed past the off-screen NaN marker at t = 50
   // must record only `while.2682` (1.0f per bin), without phantom occupancy.
@@ -26039,7 +26049,7 @@ TEST_F(
 
   FlameChartTimelineData overview;
   overview.groups = make_groups();
-  constexpr int kCount = 80;
+  constexpr int kCount = 160;
   overview.level_offsets = {0, kCount};
   for (int i = 0; i < kCount; ++i) {
     overview.level_event_indices.push_back(i);
@@ -26047,10 +26057,10 @@ TEST_F(
     overview.entry_levels.push_back(0);
     if (i == 0) {
       overview.entry_start_times.push_back(0.0);
-      overview.entry_total_times.push_back(10000.0);
+      overview.entry_total_times.push_back(20000.0);
     } else if (i == 40) {
       overview.entry_start_times.push_back(4000.0);
-      overview.entry_total_times.push_back(8000.0);
+      overview.entry_total_times.push_back(18000.0);
     } else {
       overview.entry_start_times.push_back(static_cast<double>(i) * 100.0);
       overview.entry_total_times.push_back(20.0);
@@ -26058,8 +26068,8 @@ TEST_F(
     overview.entry_self_times.push_back(overview.entry_total_times.back());
   }
 
-  timeline_.set_data_time_range({0.0, 12000.0});
-  timeline_.SetVisibleRange({0.0, 12000.0});
+  timeline_.set_data_time_range({0.0, 22000.0});
+  timeline_.SetVisibleRange({0.0, 22000.0});
   timeline_.SetTimelineData(std::move(overview));
   timeline_.MarkCurrentDataAsFullOverview();
 
@@ -26080,7 +26090,7 @@ TEST_F(
   EXPECT_TRUE(pyramids[0].raw_prefix_max_ends.empty());
   ASSERT_FALSE(pyramids[0].levels[2].tiles.empty());
   ASSERT_FALSE(pyramids[0].levels[2].prefix_max_ends.empty());
-  EXPECT_DOUBLE_EQ(pyramids[0].levels[2].prefix_max_ends.back(), 12000.0);
+  EXPECT_DOUBLE_EQ(pyramids[0].levels[2].prefix_max_ends.back(), 22000.0);
 
   timeline_.set_force_gpu_flame_batch_mode_for_test(true);
   timeline_.SetVisibleRange({6050.0, 6080.0});
@@ -30177,7 +30187,7 @@ TEST_F(RealTimelineImGuiFixture,
                                  /*pid=*/1, /*tid=*/10)};
   data.groups[0].has_children = true;
   data.groups[0].child_indices = {1};
-  AppendUniformInternedLevel(data, /*count=*/80, /*step_us=*/10.0,
+  AppendUniformInternedLevel(data, /*count=*/200, /*step_us=*/10.0,
                              /*dur_us=*/5.0, /*op_name=*/"alpha_op");
   timeline_.SetTimelineData(std::move(data));
 
@@ -30369,13 +30379,17 @@ TEST_F(RealTimelineImGuiFixture,
 
 TEST_F(RealTimelineImGuiFixture,
        UploadGpuFlameInstancesHandlesRawLimitEmptyBufferAndZeroBlendedColor) {
-  // 1. >400,000 raw events on a single level omits raw GPU instances while
-  // still uploading MIP tile instances.
+  // 1. >400,000 raw events on a single level defers MIP construction above the
+  // eager threshold until first visible draw, then uploads coarse MIP tiles
+  // only (never raw GPU instances).
   {
     constexpr size_t kOverLimitEvents = 400001;
     timeline_.SetTimelineData(MakeSingleThreadInternedData(
         kOverLimitEvents, /*step_us=*/2.0, /*dur_us=*/1.0));
     ASSERT_EQ(timeline_.level_mip_pyramids_for_test().size(), 1u);
+    EXPECT_EQ(timeline_.gpu_flame_instances_count_for_test(), 0u);
+    timeline_.SetVisibleRange({0.0, 800002.0});
+    SimulateFrame();
     size_t expected_mip_tiles = 0;
     for (const Timeline::LevelMipLevel& mip :
          timeline_.level_mip_pyramids_for_test()[0].levels) {
@@ -30640,19 +30654,19 @@ TEST_F(RealTimelineImGuiFixture,
                                       /*start_level=*/0, /*level_count=*/1,
                                       /*expanded=*/true, /*pid=*/1,
                                       /*tid=*/10)};
-    // 64 events across [0, 3200]: bin_width = 100.0 (32 bins).
+    // 256 events across [0, 12800]: bin_width = 100.0 (128 coarsest bins).
     // Bin 0 has [0, 200] and [10, 20] (raw non-monotonic -> raw_prefix_max_ends
-    // populated); Bin 1 has [100, 200] (equal max_end == 200.0); Bins 2..31
-    // increase monotonically past 200.0.
+    // populated); Bin 1 has [100, 200] and [150, 170] (equal max_end == 200.0);
+    // Bins 2..127 increase monotonically past 200.0.
     tile_eq.entry_start_times = {0.0, 10.0, 100.0};
     tile_eq.entry_total_times = {200.0, 10.0, 100.0};
     tile_eq.entry_name_indices = {1u, 1u, 1u};
-    for (int i = 3; i < 64; ++i) {
+    for (int i = 3; i < 256; ++i) {
       tile_eq.entry_start_times.push_back(static_cast<double>(i) * 50.0);
-      tile_eq.entry_total_times.push_back(20.0);
+      tile_eq.entry_total_times.push_back(i == 255 ? 50.0 : 20.0);
       tile_eq.entry_name_indices.push_back(1u);
     }
-    tile_eq.level_offsets = {0, 64};
+    tile_eq.level_offsets = {0, 256};
     timeline_.SetTimelineData(std::move(tile_eq));
     const Timeline::LevelMipPyramid& pyr =
         timeline_.level_mip_pyramids_for_test()[0];
@@ -30753,6 +30767,9 @@ TEST_F(RealTimelineImGuiFixture,
     timeline_.set_incremental_fetch_enabled(false);
     timeline_.SetTimelineData(std::move(exact_limit));
     ASSERT_EQ(timeline_.level_mip_pyramids_for_test().size(), 1u);
+    EXPECT_EQ(timeline_.gpu_flame_instances_count_for_test(), 0u);
+    timeline_.SetVisibleRange({0.0, 800000.0});
+    SimulateFrame();
     size_t expected_mip_tiles = 0;
     for (const Timeline::LevelMipLevel& mip :
          timeline_.level_mip_pyramids_for_test()[0].levels) {

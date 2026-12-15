@@ -443,6 +443,10 @@ inline constexpr absl::string_view kCollapseAllTrackTooltip =
     "Collapse all tracks";
 inline constexpr absl::string_view kExpandAllTrackTooltip = "Expand all tracks";
 inline constexpr char kAllHeaderName[] = "All";
+inline constexpr char kCannotGoBackNotification[] =
+    "Cannot go back: no earlier view.";
+inline constexpr char kCannotGoForwardNotification[] =
+    "Cannot go forward: no later view.";
 inline constexpr char kCannotHideLastProcessNotification[] =
     "Cannot hide the last visible process.";
 inline constexpr char kDragToReorderTooltip[] = "Drag to reorder";

@@ -1874,8 +1874,9 @@ def _config_outputs_mismatch(
 def config_speedup(
     result: xloop_item_pb2.ExecutionResult,
     chip_band: float,
+    role: str = "custom",
 ) -> xloop_item_pb2.ExecutionReport.ConfigSpeedup:
-  """Judges the custom role against the reference in one config.
+  """Judges a candidate role against the reference in one config.
 
   The rules are those of the item's verdict, on this config's paired samples
   only. The band is the larger of this config's spread band
@@ -1885,12 +1886,13 @@ def config_speedup(
   Args:
     result: The config's result.
     chip_band: The noise band of the chip (`chip_noise_band`).
+    role: The candidate role, "custom" or "optimized".
 
   Returns:
     The config's speedup. Without paired samples only `paired_samples` is set.
   """
   ref = sample_times(result, input_utils.REFERENCE_ROLE)
-  code = sample_times(result, "custom")
+  code = sample_times(result, role)
   logs = _paired_log_ratios(ref, code)
   out = xloop_item_pb2.ExecutionReport.ConfigSpeedup(paired_samples=len(logs))
   if not logs:
@@ -1918,40 +1920,56 @@ def _fill_config_speedups(
     chip_noise_bands: Mapping[str, float] | None,
     scored: collections.abc.Collection[str] | None,
     max_sqnr_drop_db: float | None,
+    role: str = "custom",
 ) -> None:
-  """Sets `report.config_speedups` from every config of the item.
+  """Sets the per-config speedups of a candidate role from every config.
 
-  A config gets an entry when the custom role and the reference ran in the
-  item. A config that fails its own gate (`_config_gate`), whose custom
-  outputs do not match, which fails the relative SQNR gate, or in which the
-  two roles did not both run is `VERDICT_INVALID` with no speed fields. When
-  the item's verdict is `VERDICT_INVALID`, every config is too.
+  For the custom role this sets `report.config_speedups`, and for the
+  optimized role `report.optimized_config_speedups`. A config gets an entry
+  when the role and the reference ran in the item. A config that fails its
+  own gate (`_config_gate`), whose outputs of the role do not match, in which
+  the two roles did not both run or, for the custom role, which fails the
+  relative SQNR gate, is `VERDICT_INVALID` with no speed fields. When the
+  role's verdict over the item (`report.verdict` for the custom role,
+  `report.optimized_speedup.verdict` for the optimized role) is
+  `VERDICT_INVALID`, every config is too.
 
   Args:
-    report: The item's report, with its verdict set.
+    report: The item's report, with the role's verdict over the item set.
     item: The item, with every config, including the report-only ones.
     chip_noise_bands: See `aggregate_report`.
     scored: See `aggregate_report`.
-    max_sqnr_drop_db: See `aggregate_report`.
+    max_sqnr_drop_db: See `aggregate_report`. The gate applies to the custom
+      role only.
+    role: The candidate role, "custom" or "optimized".
   """
   if not (
-      _ran_anywhere(item, "custom")
+      _ran_anywhere(item, role)
       and _ran_anywhere(item, input_utils.REFERENCE_ROLE)
   ):
     return
+  if role == "custom":
+    entries = report.config_speedups
+    item_verdict, item_note = report.verdict, report.verdict_note
+  else:
+    entries = report.optimized_config_speedups
+    item_verdict = report.optimized_speedup.verdict
+    item_note = report.optimized_speedup.verdict_note
+    # The relative SQNR gate compares the custom role only.
+    max_sqnr_drop_db = None
   chip_band = chip_noise_band(item_chip_family(item), chip_noise_bands)
-  item_invalid = report.verdict == VERDICT_INVALID
+  item_invalid = item_verdict == VERDICT_INVALID
   for name in sorted(item.execution_results):
     result = item.execution_results[name]
     reasons = []
     if item_invalid:
-      reasons.append(f"The item is invalid: {report.verdict_note}")
+      reasons.append(f"The item is invalid: {item_note}")
     else:
       reasons.extend(_config_gate(name, result))
-      if not {"custom", input_utils.REFERENCE_ROLE} <= _roles_that_ran(result):
-        reasons.append("the custom role and the reference did not both run")
-      elif _config_outputs_mismatch(result, "custom"):
-        reasons.append("the custom outputs do not match the reference")
+      if not {role, input_utils.REFERENCE_ROLE} <= _roles_that_ran(result):
+        reasons.append(f"the {role} role and the reference did not both run")
+      elif _config_outputs_mismatch(result, role):
+        reasons.append(f"the {role} outputs do not match the reference")
       if max_sqnr_drop_db is not None:
         detail = sqnr_drop_failure(result, max_sqnr_drop_db)
         if detail:
@@ -1966,9 +1984,9 @@ def _fill_config_speedups(
           ),
       )
     else:
-      entry = config_speedup(result, chip_band)
+      entry = config_speedup(result, chip_band, role)
     entry.scored = scored is None or name in scored
-    report.config_speedups[name].CopyFrom(entry)
+    entries[name].CopyFrom(entry)
 
 
 def aggregate_report(
@@ -2015,12 +2033,15 @@ def aggregate_report(
     maps hold the mean over all samples of each matcher's positive time, in
     microseconds. `config_speedups` judges each config, report-only configs
     included, by the same rules (see `_fill_config_speedups`). It is set on
-    every path, also when no config is scored.
+    every path, also when no config is scored. `optimized_speedup` and
+    `optimized_config_speedups` judge the optimized role against the
+    reference in the same way (see `_optimized_speedup`).
   """
   report = _item_report(item, chip_noise_bands, scored, max_sqnr_drop_db)
-  _fill_config_speedups(
-      report, item, chip_noise_bands, scored, max_sqnr_drop_db
-  )
+  for role in ("custom", "optimized"):
+    _fill_config_speedups(
+        report, item, chip_noise_bands, scored, max_sqnr_drop_db, role
+    )
   return report
 
 
@@ -2030,7 +2051,7 @@ def _item_report(
     scored: collections.abc.Collection[str] | None,
     max_sqnr_drop_db: float | None,
 ) -> xloop_item_pb2.ExecutionReport:
-  """Implements `aggregate_report`, without `config_speedups`.
+  """Implements `aggregate_report`, without the per-config speedups.
 
   Args:
     item: See `aggregate_report`.
@@ -2039,7 +2060,8 @@ def _item_report(
     max_sqnr_drop_db: See `aggregate_report`.
 
   Returns:
-    The item's report, with `config_speedups` empty.
+    The item's report, with `config_speedups` and `optimized_config_speedups`
+    empty.
   """
   if scored is not None and not set(item.execution_results) <= set(scored):
     covered = xloop_item_pb2.XLoopItem()
@@ -2078,6 +2100,11 @@ def _item_report(
       for role, matched in correct.items()
       if matched is not None and not matched
   }
+  optimized = _optimized_speedup(
+      item, gate, "optimized" in incorrect, chip_noise_bands
+  )
+  if optimized is not None:
+    report.optimized_speedup.CopyFrom(optimized)
   samples_mismatch = "custom" in incorrect
   if drop_failures:
     incorrect.add("custom")
@@ -2106,15 +2133,86 @@ def _item_report(
     report.verdict_note = "No speedup: " + "; ".join(gate) + "."
     return report
 
-  paired = _paired_times(item, "reference", "custom")
-  logs = _equal_weight_log_ratios(paired)
-  if not logs:
+  pooled = _pooled_speedup(item, "custom", chip_noise_bands)
+  if not pooled.paired_samples:
     return report
+  report.median_speedup_over_reference = pooled.median_speedup_over_reference
+  report.speedup_noise_band = pooled.speedup_noise_band
+  report.verdict = pooled.verdict
+  if pooled.verdict_note:
+    report.verdict_note = pooled.verdict_note
+  if pooled.HasField("speedup_lower_bound"):
+    report.speedup_lower_bound = pooled.speedup_lower_bound
+    report.speedup_upper_bound = pooled.speedup_upper_bound
+  return report
+
+
+def _optimized_speedup(
+    item: xloop_item_pb2.XLoopItem,
+    base_gate: _Sequence[str],
+    optimized_incorrect: bool,
+    chip_noise_bands: Mapping[str, float] | None,
+) -> xloop_item_pb2.ExecutionReport.ConfigSpeedup | None:
+  """Judges the optimized role against the reference over the item.
+
+  The rules are those of the custom role's verdict: no speedup when a config
+  fails its gate (`_speedup_gate`) or the optimized outputs do not match the
+  reference, else the statistics of `_pooled_speedup`.
+
+  Args:
+    item: The item, with the scored configs only.
+    base_gate: The reasons of `_speedup_gate(item)`.
+    optimized_incorrect: Whether the optimized outputs do not match.
+    chip_noise_bands: See `aggregate_report`.
+
+  Returns:
+    The speedup, or None when the optimized role or the reference did not
+    run in any config.
+  """
+  if not (
+      _ran_anywhere(item, "optimized")
+      and _ran_anywhere(item, input_utils.REFERENCE_ROLE)
+  ):
+    return None
+  gate = list(base_gate)
+  if optimized_incorrect:
+    gate.append("the optimized outputs do not match the reference")
+  if gate:
+    return xloop_item_pb2.ExecutionReport.ConfigSpeedup(
+        verdict=VERDICT_INVALID,
+        verdict_note="No speedup: " + "; ".join(gate) + ".",
+    )
+  return _pooled_speedup(item, "optimized", chip_noise_bands)
+
+
+def _pooled_speedup(
+    item: xloop_item_pb2.XLoopItem,
+    role: str,
+    chip_noise_bands: Mapping[str, float] | None,
+) -> xloop_item_pb2.ExecutionReport.ConfigSpeedup:
+  """Judges a candidate role against the reference on the pooled samples.
+
+  The median is that of the paired ratios pooled over the configs with the
+  same weight for each config (`_equal_weight_log_ratios`). The band comes
+  from the spread of the paired ratios within each config, so it measures
+  noise and not the difference in size between configs. It is never below
+  the band of the chip that the item ran on.
+
+  Args:
+    item: The item, with the configs to pool.
+    role: The candidate role, "custom" or "optimized".
+    chip_noise_bands: See `aggregate_report`.
+
+  Returns:
+    The speedup. `paired_samples` is the number of pooled ratios. Without
+    paired samples only `paired_samples` is set.
+  """
+  paired = _paired_times(item, input_utils.REFERENCE_ROLE, role)
+  logs = _equal_weight_log_ratios(paired)
+  out = xloop_item_pb2.ExecutionReport.ConfigSpeedup(paired_samples=len(logs))
+  if not logs:
+    return out
   median = math.exp(statistics.median(logs))
-  report.median_speedup_over_reference = median
-  # The band comes from the spread of the paired ratios within each config,
-  # so it measures noise and not the difference in size between configs. It
-  # is never below the band of the chip that the item ran on.
   judgement = _judge(
       median,
       max(
@@ -2124,13 +2222,14 @@ def _item_report(
       _interval_from_logs(logs, SPEEDUP_INTERVAL_CONFIDENCE),
       len(logs),
   )
-  report.speedup_noise_band = judgement.noise_band
-  report.verdict = judgement.verdict
+  out.median_speedup_over_reference = median
+  out.speedup_noise_band = judgement.noise_band
+  out.verdict = judgement.verdict
   if judgement.note:
-    report.verdict_note = judgement.note
+    out.verdict_note = judgement.note
   if judgement.interval is not None:
-    report.speedup_lower_bound, report.speedup_upper_bound = judgement.interval
-  return report
+    out.speedup_lower_bound, out.speedup_upper_bound = judgement.interval
+  return out
 
 
 def _fill_mean_trace_matched_times(
@@ -2515,9 +2614,13 @@ def _row(cells: _Sequence[str], widths: _Sequence[int]) -> str:
 
 
 def _report_field(
-    report: xloop_item_pb2.ExecutionReport, field: str
+    report: (
+        xloop_item_pb2.ExecutionReport
+        | xloop_item_pb2.ExecutionReport.ConfigSpeedup
+    ),
+    field: str,
 ) -> float | None:
-  """Returns a report field, or None when it is not set."""
+  """Returns a field of a report message, or None when it is not set."""
   return getattr(report, field) if report.HasField(field) else None
 
 
@@ -2529,8 +2632,10 @@ def format_summary(items: _Sequence[xloop_item_pb2.XLoopItem]) -> str:
 
   Returns:
     A plain-text table. Empty string if there is nothing to report. When any
-    item has optimized code, `opt correct` and `custom vs opt` columns are
-    added. A `max ULP` column, for the custom role, and an `opt max ULP`
+    item has optimized code, `opt correct`, `opt verdict` and `custom vs opt`
+    columns are added. `opt vs ref` is the median of
+    `optimized_speedup`, or the geometric mean in a report without it.
+    A `max ULP` column, for the custom role, and an `opt max ULP`
     column, for the optimized role, are added when any item has a ULP report
     for that role, and `SQNR` and `opt SQNR` columns when any item has an
     SQNR report for that role.
@@ -2557,14 +2662,20 @@ def format_summary(items: _Sequence[xloop_item_pb2.XLoopItem]) -> str:
       "custom vs ref",
       "verdict",
       "opt vs ref",
-      *(("custom vs opt",) if with_optimized else ()),
+      *(("opt verdict", "custom vs opt") if with_optimized else ()),
   )
   rows: list[tuple[str, ...]] = []
   for item in items:
     report = item.execution_report
-    if not report.HasField("verdict") and item.execution_results:
+    recorded = report.HasField("verdict") or report.HasField(
+        "optimized_speedup"
+    )
+    if not recorded and item.execution_results:
       # Reports written before the verdict was recorded are derived here,
-      # from the same gates and statistics as `aggregate_report`.
+      # from the same gates and statistics as `aggregate_report`. A report
+      # with only the optimized speedup (no paired custom samples in the
+      # scored configs) is kept, because it was computed with the scored
+      # configs and the chip noise bands that this call does not have.
       report = aggregate_report(item)
     invalid = report.verdict == VERDICT_INVALID
     speedup = None
@@ -2576,6 +2687,22 @@ def format_summary(items: _Sequence[xloop_item_pb2.XLoopItem]) -> str:
           report, "median_speedup_over_reference"
       ) or _report_field(report, "gmean_speedup_over_reference")
       custom_vs_opt = _report_field(report, "gmean_speedup_over_optimized")
+    optimized = report.optimized_speedup
+    opt_speedup = _report_field(
+        report, "gmean_speedup_optimized_over_reference"
+    )
+    if report.HasField("optimized_speedup"):
+      # Reports written before the optimized speedup was recorded show the
+      # geometric mean.
+      opt_speedup = None
+      if optimized.verdict != VERDICT_INVALID:
+        opt_speedup = _report_field(optimized, "median_speedup_over_reference")
+    optimized_cells: tuple[str, ...] = ()
+    if with_optimized:
+      optimized_cells = (
+          verdict_label(optimized.verdict) or "-",
+          _fmt_speedup(custom_vs_opt),
+      )
 
     rows.append((
         item.name or item.id or "(unnamed)",
@@ -2592,10 +2719,8 @@ def format_summary(items: _Sequence[xloop_item_pb2.XLoopItem]) -> str:
         *((_sqnr_cell(item, "optimized"),) if with_opt_sqnr else ()),
         _fmt_speedup(speedup),
         verdict_label(report.verdict) or "-",
-        _fmt_speedup(
-            _report_field(report, "gmean_speedup_optimized_over_reference")
-        ),
-        *((_fmt_speedup(custom_vs_opt),) if with_optimized else ()),
+        _fmt_speedup(opt_speedup),
+        *optimized_cells,
     ))
 
   widths = [
@@ -2664,24 +2789,34 @@ def format_detail(item: xloop_item_pb2.XLoopItem) -> str:
               item.execution_report.config_speedups[config_name]
           )
       )
+    if config_name in item.execution_report.optimized_config_speedups:
+      lines.append(
+          _config_speedup_line(
+              item.execution_report.optimized_config_speedups[config_name],
+              "optimized speedup",
+          )
+      )
 
   return "\n".join(lines)
 
 
 def _config_speedup_line(
     entry: xloop_item_pb2.ExecutionReport.ConfigSpeedup,
+    name: str = "speedup",
 ) -> str:
   """Renders one config's speedup for `format_detail`.
 
   Args:
-    entry: The config's `ExecutionReport.config_speedups` entry.
+    entry: The config's `ExecutionReport.config_speedups` or
+      `optimized_config_speedups` entry.
+    name: The label of the line, "speedup" for the custom role.
 
   Returns:
     For example "    speedup: 1.23x [1.15, 1.31] faster (band 8.0%, 20
     pairs)", or "    speedup: invalid: <note>". A report-only config reads
     "speedup (report-only):".
   """
-  label = "speedup:" if entry.scored else "speedup (report-only):"
+  label = f"{name}:" if entry.scored else f"{name} (report-only):"
   if entry.verdict == VERDICT_INVALID:
     return f"    {label} invalid: {entry.verdict_note}"
   interval = (

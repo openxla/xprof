@@ -2393,6 +2393,9 @@ def _item_summary(
   `outputs_sqnr_status` holds the worst SQNR status of each candidate with an
   SQNR report, e.g. "exact", which has no value in `outputs_min_sqnr_db`.
   `outputs_sqnr_passed` says whether each such candidate passed its reports.
+  `optimized_speedup` holds the optimized role against the reference over the
+  item (see `_speedup_record`), or null when that role did not run, and
+  `optimized_config_speedups` the same for each config.
 
   Args:
     output_dir: The run's output directory.
@@ -2431,6 +2434,15 @@ def _item_summary(
       "gmean_speedup_optimized_over_reference": (
           report.gmean_speedup_optimized_over_reference
       ),
+      "optimized_speedup": (
+          _speedup_record(report.optimized_speedup)
+          if report.HasField("optimized_speedup")
+          else None
+      ),
+      "optimized_config_speedups": {
+          name: _speedup_record(entry)
+          for name, entry in sorted(report.optimized_config_speedups.items())
+      },
       "outputs_max_ulp": _role_values(report, candidates, "outputs_max_ulp"),
       "outputs_min_sqnr_db": _role_values(
           report, candidates, "outputs_min_sqnr_db"
@@ -2455,9 +2467,46 @@ def _item_summary(
   }
 
 
-def _optional_field(report: xloop_item_pb2.ExecutionReport, field: str) -> Any:
-  """Returns a report field, or None when it is not set."""
+def _optional_field(
+    report: (
+        xloop_item_pb2.ExecutionReport
+        | xloop_item_pb2.ExecutionReport.ConfigSpeedup
+    ),
+    field: str,
+) -> Any:
+  """Returns a field of a report message, or None when it is not set."""
   return getattr(report, field) if report.HasField(field) else None
+
+
+def _speedup_record(
+    entry: xloop_item_pb2.ExecutionReport.ConfigSpeedup,
+) -> dict[str, Any]:
+  """Condenses a `ConfigSpeedup` into a JSON-friendly record.
+
+  Args:
+    entry: The speedup of a candidate role against the reference.
+
+  Returns:
+    `median_speedup_over_reference`, `speedup_lower_bound`,
+    `speedup_upper_bound` and `speedup_noise_band` (null when not set),
+    `verdict` (as in `_item_summary`), `verdict_note`, `paired_samples` and
+    `scored` (null when not set).
+  """
+  return {
+      **{
+          field: _optional_field(entry, field)
+          for field in (
+              "median_speedup_over_reference",
+              "speedup_lower_bound",
+              "speedup_upper_bound",
+              "speedup_noise_band",
+          )
+      },
+      "verdict": summarize_results_lib.verdict_label(entry.verdict),
+      "verdict_note": entry.verdict_note,
+      "paired_samples": entry.paired_samples,
+      "scored": _optional_field(entry, "scored"),
+  }
 
 
 def _role_values(

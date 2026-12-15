@@ -729,6 +729,27 @@ class RunExecutionTest(absltest.TestCase):
     self.assertTrue(item.execution_report.custom_outputs_match_reference)
     self.assertGreater(item.execution_report.gmean_speedup_over_reference, 0.0)
 
+  def test_a_reference_copy_in_the_optimized_role_is_an_a_a_run(self):
+    item = _item("aa")
+    item.optimized_code = item.reference_code
+
+    [item] = xloop_lib.run_execution(
+        [item], self._config(run_optimized_code=True)
+    )
+
+    report = item.execution_report
+    self.assertTrue(report.optimized_outputs_match_reference)
+    optimized = report.optimized_speedup
+    entry = report.optimized_config_speedups["default"]
+    # CPU times are noisy, so only the structure is checked: two samples are
+    # too few for an interval, so the verdict is no change.
+    for speedup in (optimized, entry):
+      self.assertEqual(speedup.paired_samples, 2)
+      self.assertGreater(speedup.median_speedup_over_reference, 0.0)
+      self.assertFalse(speedup.HasField("speedup_lower_bound"))
+      self.assertEqual(speedup.verdict, summarize_results_lib.VERDICT_NO_CHANGE)
+    self.assertTrue(entry.scored)
+
   def test_the_report_counts_only_the_scored_configs(self):
     fast = xloop_item_pb2.ExecutionResult(
         execution_status=xloop_item_pb2.CodeStatus.EXECUTE_SUCCESS

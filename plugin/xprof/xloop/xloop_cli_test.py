@@ -370,6 +370,64 @@ class CliTest(parameterized.TestCase):
         payload["items"][0]["trace_dirs"], {"c0/reference": trace_dir}
     )
 
+  def test_run_reports_the_optimized_speedup(self):
+    speedup = xloop_item_pb2.ExecutionReport.ConfigSpeedup
+    item = xloop_item_pb2.XLoopItem(name="aa")
+    report = item.execution_report
+    report.optimized_speedup.CopyFrom(
+        speedup(
+            median_speedup_over_reference=1.0,
+            speedup_lower_bound=0.5,
+            speedup_upper_bound=2.0,
+            speedup_noise_band=0.25,
+            verdict=xloop_item_pb2.ExecutionReport.VERDICT_NO_CHANGE,
+            paired_samples=8,
+        )
+    )
+    report.optimized_config_speedups["c0"].CopyFrom(
+        speedup(
+            verdict=xloop_item_pb2.ExecutionReport.VERDICT_INVALID,
+            verdict_note="No speedup: x.",
+            scored=False,
+        )
+    )
+    plain = xloop_item_pb2.XLoopItem(name="plain")
+    self.run.return_value = xloop_lib.RunOutcome(items=[item, plain], busy=[])
+
+    payload = xloop_cli.xloop_run(self.item_path, self.output_dir)
+
+    record, plain_record = payload["items"]
+    self.assertEqual(
+        record["optimized_speedup"],
+        {
+            "median_speedup_over_reference": 1.0,
+            "speedup_lower_bound": 0.5,
+            "speedup_upper_bound": 2.0,
+            "speedup_noise_band": 0.25,
+            "verdict": "no change",
+            "verdict_note": "",
+            "paired_samples": 8,
+            "scored": None,
+        },
+    )
+    self.assertEqual(
+        record["optimized_config_speedups"],
+        {
+            "c0": {
+                "median_speedup_over_reference": None,
+                "speedup_lower_bound": None,
+                "speedup_upper_bound": None,
+                "speedup_noise_band": None,
+                "verdict": "invalid",
+                "verdict_note": "No speedup: x.",
+                "paired_samples": 0,
+                "scored": False,
+            }
+        },
+    )
+    self.assertIsNone(plain_record["optimized_speedup"])
+    self.assertEqual(plain_record["optimized_config_speedups"], {})
+
   def test_numeric_looking_string_flags_stay_strings(self):
     self.addCleanup(os.chdir, os.getcwd())
     os.chdir(self.tmp)

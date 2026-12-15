@@ -983,11 +983,12 @@ message ExecutionReport {
   optional bool custom_outputs_sqnr_passed = 26;
   optional bool optimized_outputs_sqnr_passed = 27;
 
-  // The custom role against the reference in one config. The rules are the
-  // same as for the item's verdict, but only this config's paired samples
-  // count.
+  // A candidate role against the reference in one config, or over the
+  // configs of the item. The rules are the same as for the item's verdict.
+  // In `config_speedups` and `optimized_config_speedups`, only the config's
+  // paired samples count.
   message ConfigSpeedup {
-    // Median of this config's per-sample reference-over-custom ratios.
+    // Median of the per-sample reference-over-candidate ratios.
     optional float median_speedup_over_reference = 1;
 
     // Distribution-free interval on that median, at the same confidence as
@@ -1009,7 +1010,8 @@ message ExecutionReport {
     optional int32 paired_samples = 7;
 
     // False for a config that the request marks ROLE_REPORT_ONLY: it is
-    // reported here but does not count in the item's verdict.
+    // reported here but does not count in the item's verdict. Unset in
+    // `optimized_speedup`.
     optional bool scored = 8;
   }
 
@@ -1018,6 +1020,21 @@ message ExecutionReport {
   // ran. Empty when the custom role did not run. When `verdict` is
   // VERDICT_INVALID, every config's verdict is VERDICT_INVALID too.
   map<string, ConfigSpeedup> config_speedups = 28;
+
+  // The optimized role against the reference over the scored configs, by
+  // the same rules and statistics as `median_speedup_over_reference`,
+  // `speedup_lower_bound`, `speedup_upper_bound`, `speedup_noise_band` and
+  // `verdict` for the custom role. `paired_samples` counts the pooled
+  // ratios. Set when the optimized role and the reference ran. For example,
+  // a copy of the reference in the optimized role measures run-to-run noise
+  // (an A/A run) in the same job.
+  ConfigSpeedup optimized_speedup = 29;
+
+  // The speedup of the optimized role in each config, keyed by config name,
+  // by the rules of `config_speedups`. Set for every config when the
+  // optimized role and the reference ran. When `optimized_speedup` is
+  // VERDICT_INVALID, every config's verdict is VERDICT_INVALID too.
+  map<string, ConfigSpeedup> optimized_config_speedups = 30;
 }
 
 // A single benchmark: up to three implementations of the same computation,

@@ -42,6 +42,7 @@ different buffers without a flush: that is cache residency, not timing error.
 from __future__ import annotations
 
 from collections.abc import Iterator
+from collections.abc import Mapping
 from collections.abc import Sequence
 import contextlib
 import functools
@@ -228,6 +229,7 @@ def run_role_block(
     runtime: eval_torch_tpu_lib.Runtime | None = None,
     work_dir: str | None = None,
     check_determinism: bool | None = None,
+    item_hooks: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
   """Runs `eval_torch_tpu_lib.run_role_block` with the CUDA runtime.
 
@@ -254,6 +256,8 @@ def run_role_block(
     runtime: Defaults to `cuda_runtime()`.
     work_dir: Where to write the separator file.
     check_determinism: Whether to run the first warmup sample twice.
+    item_hooks: The global names of the executed input generation code, for
+      `CORRECTNESS`, or None.
 
   Returns:
     The result of `eval_torch_tpu_lib.run_role_block`.
@@ -276,4 +280,5 @@ def run_role_block(
       runtime=runtime or cuda_runtime(),
       work_dir=work_dir,
       check_determinism=check_determinism,
+      item_hooks=item_hooks,
   )

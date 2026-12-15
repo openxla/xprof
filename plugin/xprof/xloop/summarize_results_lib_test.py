@@ -2481,6 +2481,184 @@ class ConfigSpeedupTest(parameterized.TestCase):
     )
 
 
+def _three_role_result(
+    triples: list[tuple[float, float, float]], optimized_match: bool = True
+) -> xloop_item_pb2.ExecutionResult:
+  """Builds a result from (reference, custom, optimized) times in us."""
+  out = _result([(reference, custom) for reference, custom, _ in triples])
+  for sample, (_, _, optimized) in zip(
+      out.sample_execution_results, triples, strict=True
+  ):
+    sample.optimized_execution_time = optimized
+    sample.optimized_outputs_match_reference = optimized_match
+  return out
+
+
+# Twelve samples whose paired ratios spread, so that the interval and the
+# band are not trivial.
+_SPREAD = [
+    (10.0 + i, 5.0 + (i % 5) * 0.3, 5.0 + (i % 5) * 0.3) for i in range(12)
+]
+
+
+class OptimizedSpeedupTest(absltest.TestCase):
+  """`optimized_speedup` and `optimized_config_speedups`."""
+
+  def test_an_exact_reference_copy_is_no_change_around_one(self):
+    copy = [(10.0 + i % 3, 5.0, 10.0 + i % 3) for i in range(8)]
+    item = _item_with(a=_three_role_result(copy))
+
+    report = summarize_results_lib.aggregate_report(item)
+
+    for entry in (
+        report.optimized_speedup,
+        report.optimized_config_speedups["a"],
+    ):
+      self.assertEqual(entry.median_speedup_over_reference, 1.0)
+      self.assertLessEqual(entry.speedup_lower_bound, 1.0)
+      self.assertGreaterEqual(entry.speedup_upper_bound, 1.0)
+      self.assertEqual(entry.verdict, summarize_results_lib.VERDICT_NO_CHANGE)
+      self.assertEqual(entry.paired_samples, 8)
+    self.assertFalse(report.optimized_speedup.HasField("scored"))
+    self.assertTrue(report.optimized_config_speedups["a"].scored)
+    # The custom role keeps its own verdict.
+    self.assertEqual(report.verdict, summarize_results_lib.VERDICT_FASTER)
+
+  def test_the_optimized_numbers_equal_the_custom_path(self):
+    # The optimized role has the custom role's times, so both must get the
+    # same numbers from the same statistics.
+    item = _item_with(
+        a=_three_role_result(_SPREAD),
+        b=_three_role_result([(r * 2, c, o) for r, c, o in _SPREAD[:9]]),
+    )
+
+    report = summarize_results_lib.aggregate_report(item, {"": 0.01})
+
+    optimized = report.optimized_speedup
+    self.assertEqual(
+        optimized.median_speedup_over_reference,
+        report.median_speedup_over_reference,
+    )
+    self.assertEqual(optimized.speedup_lower_bound, report.speedup_lower_bound)
+    self.assertEqual(optimized.speedup_upper_bound, report.speedup_upper_bound)
+    self.assertEqual(optimized.speedup_noise_band, report.speedup_noise_band)
+    self.assertEqual(optimized.verdict, report.verdict)
+    self.assertEqual(optimized.verdict_note, report.verdict_note)
+    self.assertEqual(
+        dict(report.optimized_config_speedups), dict(report.config_speedups)
+    )
+    self.assertLen(report.optimized_config_speedups, 2)
+
+  def test_wrong_optimized_outputs_get_no_speedup(self):
+    item = _item_with(
+        a=_three_role_result(_SPREAD, optimized_match=False),
+    )
+
+    report = summarize_results_lib.aggregate_report(item)
+
+    optimized = report.optimized_speedup
+    self.assertEqual(optimized.verdict, summarize_results_lib.VERDICT_INVALID)
+    self.assertIn("optimized outputs do not match", optimized.verdict_note)
+    self.assertFalse(optimized.HasField("median_speedup_over_reference"))
+    entry = report.optimized_config_speedups["a"]
+    self.assertEqual(entry.verdict, summarize_results_lib.VERDICT_INVALID)
+    self.assertStartsWith(entry.verdict_note, "The item is invalid: ")
+    # The custom role is not affected.
+    self.assertNotEqual(report.verdict, summarize_results_lib.VERDICT_INVALID)
+
+  def test_a_failed_config_voids_the_optimized_speedup(self):
+    bad = _three_role_result(_SPREAD)
+    bad.execution_status = xloop_item_pb2.CodeStatus.EXECUTE_ERROR
+    item = _item_with(a=_three_role_result(_SPREAD), bad=bad)
+
+    report = summarize_results_lib.aggregate_report(item)
+
+    self.assertEqual(
+        report.optimized_speedup.verdict, summarize_results_lib.VERDICT_INVALID
+    )
+    self.assertEqual(report.verdict, summarize_results_lib.VERDICT_INVALID)
+
+  def test_a_report_only_config_is_listed_but_not_pooled(self):
+    item = _item_with(
+        a=_three_role_result([(10.0, 5.0, 10.0)] * 8),
+        extra=_three_role_result([(10.0, 5.0, 5.0)] * 8),
+    )
+
+    report = summarize_results_lib.aggregate_report(item, scored=["a"])
+
+    self.assertEqual(
+        report.optimized_speedup.median_speedup_over_reference, 1.0
+    )
+    extra = report.optimized_config_speedups["extra"]
+    self.assertFalse(extra.scored)
+    self.assertEqual(extra.median_speedup_over_reference, 2.0)
+
+  def test_without_an_optimized_role_nothing_is_set(self):
+    report = summarize_results_lib.aggregate_report(
+        _item_with(a=_result([(2.0, 1.0)] * 8))
+    )
+
+    self.assertFalse(report.HasField("optimized_speedup"))
+    self.assertEmpty(report.optimized_config_speedups)
+
+  def test_the_summary_and_the_detail_show_the_optimized_role(self):
+    item = _item_with(
+        a=_three_role_result(
+            [(10.0 + i % 3, 5.0, 10.0 + i % 3) for i in range(8)]
+        )
+    )
+    item.optimized_code = "copy of the reference"
+    item.execution_report.CopyFrom(summarize_results_lib.aggregate_report(item))
+
+    header, _, row = summarize_results_lib.format_summary([item]).splitlines()
+    detail = summarize_results_lib.format_detail(item).splitlines()
+
+    self.assertIn("opt verdict", header)
+    self.assertIn("no change", row)
+    self.assertTrue(
+        any(
+            line.startswith(
+                "    optimized speedup: 1.00x [1.00, 1.00] no change"
+            )
+            for line in detail
+        ),
+        detail,
+    )
+
+  def test_the_summary_keeps_a_report_with_only_the_optimized_speedup(self):
+    item = _item_with(a=_three_role_result(_SPREAD))
+    item.optimized_code = "copy of the reference"
+    item.execution_report.CopyFrom(summarize_results_lib.aggregate_report(item))
+    # A report with no custom verdict, for example when the custom role has
+    # no paired samples in the scored configs. The summary must show the
+    # recorded optimized speedup, not a new one from all configs.
+    item.execution_report.ClearField("verdict")
+    optimized = item.execution_report.optimized_speedup
+    optimized.median_speedup_over_reference = 7.5
+    optimized.verdict = summarize_results_lib.VERDICT_FASTER
+
+    _, _, row = summarize_results_lib.format_summary([item]).splitlines()
+
+    self.assertIn("7.50x", row)
+    self.assertIn("faster", row)
+
+  def test_the_optimized_fields_survive_json_and_text(self):
+    report = summarize_results_lib.aggregate_report(
+        _item_with(a=_three_role_result(_SPREAD))
+    )
+
+    as_json = json_format.MessageToJson(report)
+    from_json = json_format.Parse(as_json, xloop_item_pb2.ExecutionReport())
+    from_text = text_format.Parse(
+        text_format.MessageToString(report), xloop_item_pb2.ExecutionReport()
+    )
+
+    self.assertIn("optimizedSpeedup", as_json)
+    self.assertIn("optimizedConfigSpeedups", as_json)
+    for parsed in (from_json, from_text):
+      self.assertEqual(parsed, report)
+
+
 class ConfigGateTest(absltest.TestCase):
 
   def test_the_item_gate_keeps_its_reasons(self):

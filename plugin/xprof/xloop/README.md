@@ -176,6 +176,20 @@ Each result records how to read its numbers:
     config is slower" as a hard gate must allow for it. The engine keeps the
     same 95% confidence for the item and for each config, so that the two
     verdicts follow the same rule.
+*   `execution_report.optimized_speedup` holds the optimized role against
+    the reference over the scored configs, and
+    `execution_report.optimized_config_speedups` the same for each config.
+    The fields, the statistics and the rules are those of the custom role:
+    the median paired speedup (reference time over optimized time), its 95%
+    interval, its noise band, which is never below the chip's band, and its
+    verdict. A config that failed or has invalid timing, or optimized
+    outputs that do not match, make the optimized speedup invalid. The
+    custom role's verdict does not change. They are set when the optimized
+    role ran, for example for an A/A run with a copy of the reference in the
+    optimized role: that run measures the noise of the job, and its verdict
+    is expected to be no change. The summary table prints the median in
+    `opt vs ref` and the verdict in `opt verdict`. The `xloop run` JSON has
+    `optimized_speedup` and `optimized_config_speedups`.
 *   `correct` (and `opt correct`) is `pass`, `FAIL`, or `SKIPPED` when the
     outputs were not checked, for example because the item asks for no
     check. A skipped check leaves `*_outputs_match_reference` unset in the
@@ -335,6 +349,9 @@ How the engine runs a PyTorch item:
 *   On more than one slice, the separator times of a PyTorch item include
     the cross-slice network, so the separator time check between roles is
     skipped, with a note.
+*   The output checks are those of a JAX item (see
+    [Output checks](#output-checks)), including `CORRECTNESS = "none"` in the
+    input generation code.
 
 ### Example: a PyTorch reference and a Pallas candidate
 
@@ -613,8 +630,10 @@ The set comes from, in this order:
     MIN_SQNR_DB = 60  # Optional: the floor of the sqnr check, or "auto".
     ```
 
-    `CORRECTNESS = "none"` turns the comparison of values off. The structure,
-    shapes and dtypes are still compared.
+    `CORRECTNESS = "none"` turns the comparison of values off, for JAX and
+    PyTorch items. The structure, shapes and dtypes are still compared. The
+    engine uses the value that the reference's process reads, so a candidate
+    cannot turn the comparison off.
 3.  Else `allclose` alone.
 
 Anything that enforces SQNR adds `sqnr` to the item's set: `--min_sqnr_db`,

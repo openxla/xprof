@@ -978,6 +978,10 @@ DEFAULT_CHECKS = (CHECK_ALLCLOSE,)
 # The `CORRECTNESS` value that turns the comparison of output values off.
 CORRECTNESS_NONE = "none"
 
+# The single values of `CORRECTNESS`. A list of checks from `CHECKS` is also
+# valid.
+CORRECTNESS_MODES = (CHECK_ALLCLOSE, CORRECTNESS_NONE)
+
 # The hooks of the input generation code that pick the set, the ULP limit and
 # the SQNR floor.
 CORRECTNESS_HOOK = "CORRECTNESS"
@@ -1218,6 +1222,40 @@ def item_checks(code: str) -> ItemChecks:
       max_ulp=max_ulp,
       min_sqnr_db=min_sqnr_db,
   )
+
+
+def values_compared_from_hooks(hooks: _Mapping[str, Any] | None) -> bool:
+  """Reads `CORRECTNESS` from the globals of the executed input code.
+
+  A role's child process calls this for every kind of item. The worker uses
+  only the value of the reference's child, so a candidate cannot turn the
+  value comparison off. The parent reads the set of checks from the code
+  itself (`item_checks`), so this function checks only the form of the value.
+
+  Args:
+    hooks: The global names of the executed input generation code, or None when
+      there are none.
+
+  Returns:
+    False for `CORRECTNESS = 'none'`: the output values are not compared, only
+    their structure, shapes and dtypes. True for all other valid values, and
+    when `hooks` is None or does not set `CORRECTNESS`.
+
+  Raises:
+    ValueError: If `CORRECTNESS` is not one of `CORRECTNESS_MODES` or a list
+      of checks from `CHECKS`.
+  """
+  mode = (hooks or {}).get(CORRECTNESS_HOOK, CHECK_ALLCLOSE)
+  if mode == CORRECTNESS_NONE:
+    return False
+  try:
+    parse_checks(mode, CORRECTNESS_HOOK)
+  except ValueError as e:
+    raise ValueError(
+        f"{CORRECTNESS_HOOK} must be one of {CORRECTNESS_MODES} or a list of"
+        f" checks from {list(CHECKS)}, not {mode!r}"
+    ) from e
+  return True
 
 
 @dataclasses.dataclass(frozen=True)

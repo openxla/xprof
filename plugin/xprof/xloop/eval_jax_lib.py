@@ -2235,7 +2235,7 @@ sharding_mismatch = integrity_lib.sharding_mismatch
 check_same_weight_digest = integrity_lib.check_same_weight_digest
 
 # The values of `CORRECTNESS` in the input generation code.
-CORRECTNESS_MODES = ("allclose", "none")
+CORRECTNESS_MODES = compare_lib.CORRECTNESS_MODES
 
 
 def item_config_from_hooks(
@@ -2273,17 +2273,7 @@ def item_config_from_hooks(
         "check_output_sharding must be a bool or a callable returning bool,"
         f" got {type(check_sharding).__name__}"
     )
-  mode = hooks.get("CORRECTNESS", "allclose")
-  if mode != compare_lib.CORRECTNESS_NONE:
-    # A check name or a list of them (`compare_lib.item_checks`). The parent
-    # reads the set from the code itself, so only its form is checked here.
-    try:
-      compare_lib.parse_checks(mode, "CORRECTNESS")
-    except ValueError as e:
-      raise ValueError(
-          f"CORRECTNESS must be one of {CORRECTNESS_MODES} or a list of"
-          f" checks from {list(compare_lib.CHECKS)}, not {mode!r}"
-      ) from e
+  check_correctness = compare_lib.values_compared_from_hooks(hooks)
   rngs = call_hook("get_rngs")
   return ItemConfig(
       input_memory_spaces=call_hook("get_input_memory_spaces"),
@@ -2294,7 +2284,7 @@ def item_config_from_hooks(
           "post_process_outputs_fn",
       ),
       check_output_sharding=check_sharding,
-      check_correctness=mode != "none",
+      check_correctness=check_correctness,
       rngs=None if rngs is None else dict(rngs),
   )
 

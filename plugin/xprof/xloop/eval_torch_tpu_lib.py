@@ -2701,6 +2701,7 @@ def run_role_block(
     runtime: Runtime | None = None,
     work_dir: str | None = None,
     check_determinism: bool | None = None,
+    item_hooks: _Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
   """Compiles, warms up and times one block of one role, in this process.
 
@@ -2734,6 +2735,8 @@ def run_role_block(
       removed afterwards.
     check_determinism: Whether to run the first warmup sample twice and fail on
       different bits. Defaults to True for the reference role.
+    item_hooks: The global names of the executed input generation code, for
+      `CORRECTNESS` (see `compare_lib.values_compared_from_hooks`), or None.
 
   Returns:
     `per_sample_sec`, `active_sec`, `warmup_sec`, `compilation_sec`,
@@ -2745,11 +2748,15 @@ def run_role_block(
     position of the block), `trace_path`, `input_sha256` (per position),
     `skip_jit` (False),
     `timing_mode`, `device_ids`, `compile_mode`, `weight_transfer`,
-    `separator_parity` (see `separator_parity`), `env_effective` and `notes`.
+    `separator_parity` (see `separator_parity`), `correctness_not_applicable`
+    (True for `CORRECTNESS = 'none'`: the worker then compares only the
+    structure, shapes and dtypes, if this is the reference role),
+    `env_effective` and `notes`.
 
   Raises:
     ValueError: If `timing_mode` is not "window", `positions` is not within
-      `actual_keys`, or the first block has no warmup sample.
+      `actual_keys`, the first block has no warmup sample, or `CORRECTNESS` in
+      `item_hooks` is not valid.
     EnvironmentError: If the environment check of the runtime fails.
     UserError: If the role breaks the item contract.
     TimingIntegrityError: If the block cannot be timed.
@@ -2761,6 +2768,8 @@ def run_role_block(
         f"role {role}: positions {positions} are not within the"
         f" {len(actual_keys)} timed samples"
     )
+  # Before any work, so that a value that is not valid fails at once.
+  values_compared = compare_lib.values_compared_from_hooks(item_hooks)
   notes: list[str] = []
   all_warmup_keys = list(warmup_keys)
   warmup_keys = all_warmup_keys[:num_warmups]
@@ -2851,6 +2860,7 @@ def run_role_block(
       "separator_parity": separator_parity(
           distributed=distributed, num_slices=slices_from_env()
       ),
+      "correctness_not_applicable": not values_compared,
       "env_effective": effective_environment(),
       "notes": notes,
   }

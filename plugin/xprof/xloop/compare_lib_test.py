@@ -465,6 +465,26 @@ class CheckSetTest(parameterized.TestCase):
     with self.assertRaisesRegex(ValueError, message):
       compare_lib.item_checks(code)
 
+  @parameterized.parameters(
+      (None, True),
+      ({}, True),
+      ({"CORRECTNESS": "allclose"}, True),
+      ({"CORRECTNESS": ["allclose", "sqnr"]}, True),
+      ({"CORRECTNESS": "none"}, False),
+  )
+  def test_values_compared_from_hooks(self, hooks, expected):
+    self.assertEqual(compare_lib.values_compared_from_hooks(hooks), expected)
+
+  @parameterized.parameters(
+      ({"CORRECTNESS": "close"},),
+      ({"CORRECTNESS": ["sqnr", "close"]},),
+      ({"CORRECTNESS": None},),
+      ({"CORRECTNESS": []},),
+  )
+  def test_values_compared_from_hooks_rejects(self, hooks):
+    with self.assertRaisesRegex(ValueError, "CORRECTNESS must be one of"):
+      compare_lib.values_compared_from_hooks(hooks)
+
   def test_item_checks_leaves_code_that_does_not_parse_to_the_child(self):
     # Too complex for the parser: it raises MemoryError, not SyntaxError. The
     # child that runs the code reports it.

@@ -51,8 +51,10 @@
             }
           }
         </span>
-      } @else {
+      } @else if (row.html !== undefined) {
         <span class="code" [innerHTML]="row.html"></span>
+      } @else {
+        <span class="code">{{ row.text ?? '' }}</span>
       }
     </div>
   }

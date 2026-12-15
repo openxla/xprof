@@ -501,7 +501,7 @@
             </div>
 
             <ng-template #metricsTable>
-              <table mat-table matSort class="event-detail-table" [dataSource]="metricsDataSource">
+              <table mat-table matSort #metricsSort="matSort" [matSortActive]="metricsSortState.active" [matSortDirection]="metricsSortState.direction" (matSortChange)="onMetricsSortChange($event)" class="event-detail-table" [dataSource]="metricsDataSource">
                 <ng-container *ngFor="let col of metricsColumns" [matColumnDef]="col">
                   <th mat-header-cell *matHeaderCellDef mat-sort-header style="resize: horizontal; overflow: hidden; padding-right: 16px;">
                     {{ getColumnHeader(col) }}
@@ -532,7 +532,7 @@
             </ng-template>
 
             <ng-template #countersTable>
-              <table mat-table matSort class="event-detail-table" [dataSource]="countersDataSource">
+              <table mat-table matSort #countersSort="matSort" [matSortActive]="countersSortState.active" [matSortDirection]="countersSortState.direction" (matSortChange)="onCountersSortChange($event)" class="event-detail-table" [dataSource]="countersDataSource">
                 <ng-container *ngFor="let col of counterColumns" [matColumnDef]="col">
                   <th mat-header-cell *matHeaderCellDef mat-sort-header style="resize: horizontal; overflow: hidden; padding-right: 16px;">
                     {{ getColumnHeader(col) }}

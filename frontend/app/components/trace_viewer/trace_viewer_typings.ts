@@ -197,6 +197,10 @@ export declare interface SelectedEvent {
   kernelViewerLinkHtml?: string;
   stepGroupLinkHtml?: string;
   trackName?: string;
+  trackType?: 'counter';
+  counterValue?: number;
+  counterSeries?: string;
+  counterUnit?: string;
   /**
    * The event as returned by the backend event details response, rendered as
    * is in the details panel.

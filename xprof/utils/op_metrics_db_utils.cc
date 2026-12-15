@@ -453,6 +453,12 @@ void SetIdleOp(uint64_t idle_time_ps, OpMetrics& metrics) {
 
 void AddIdleOp(OpMetricsDb& db) {
   uint64_t idle_time_ps = IdleTimePs(db);
+  for (OpMetrics& metrics : *db.mutable_metrics_db()) {
+    if (IsIdleOp(metrics)) {
+      SetIdleOp(idle_time_ps, metrics);
+      return;
+    }
+  }
   SetIdleOp(idle_time_ps, *db.add_metrics_db());
 }
 

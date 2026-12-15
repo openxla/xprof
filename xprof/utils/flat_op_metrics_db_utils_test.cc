@@ -1145,6 +1145,171 @@ TEST_F(XEventsFlatOpMetricsDbBuilderTest,
   EXPECT_EQ(db.total_op_time_ps(), 350);
 }
 
+TEST(FlatOpMetricsDbUtilsTest,
+     SetIdleOpSetsDeterministicOpIdForTopLevelAndPreservesOtherFields) {
+  FlatOpMetrics idle_op;
+  idle_op.set_core_type(FlatOpMetrics::TENSOR_CORE);
+
+  SetIdleOp(/*idle_time_ps=*/250, idle_op);
+
+  EXPECT_EQ(idle_op.op_id(), StableOpId(/*hlo_module_id=*/0, kIdle));
+  EXPECT_EQ(idle_op.parent_op_id(), 0);
+  EXPECT_EQ(idle_op.core_type(), FlatOpMetrics::TENSOR_CORE);
+  EXPECT_EQ(idle_op.hlo_name(), kIdle);
+  EXPECT_EQ(idle_op.category(), kIdle);
+  EXPECT_EQ(idle_op.occurrences(), 0);
+  EXPECT_EQ(idle_op.time_ps(), 250);
+  EXPECT_EQ(idle_op.self_time_ps(), 250);
+}
+
+TEST(FlatOpMetricsDbUtilsTest, SetIdleOpPreservesNestedOpIdAndParent) {
+  FlatOpMetrics idle_op;
+  idle_op.set_op_id(99);
+  idle_op.set_parent_op_id(42);
+
+  SetIdleOp(/*idle_time_ps=*/250, idle_op);
+
+  EXPECT_EQ(idle_op.op_id(), 99);
+  EXPECT_EQ(idle_op.parent_op_id(), 42);
+  EXPECT_EQ(idle_op.hlo_name(), kIdle);
+  EXPECT_EQ(idle_op.category(), kIdle);
+  EXPECT_EQ(idle_op.occurrences(), 0);
+  EXPECT_EQ(idle_op.time_ps(), 250);
+  EXPECT_EQ(idle_op.self_time_ps(), 250);
+}
+
+TEST(FlatOpMetricsDbUtilsTest,
+     AddIdleOpUpdatesTopLevelIdleInPlaceAndPreservesNestedIdle) {
+  FlatOpMetricsDb db;
+  db.set_total_op_time_ps(500);
+  db.set_total_time_ps(700);
+
+  FlatOpMetrics* op1 = db.add_op_instances();
+  op1->set_op_id(1);
+  op1->set_parent_op_id(0);
+  op1->set_hlo_name("op1");
+  op1->set_category("dense");
+  op1->set_occurrences(1);
+  op1->set_time_ps(500);
+  op1->set_self_time_ps(500);
+
+  FlatOpMetrics* nested_idle = db.add_op_instances();
+  nested_idle->set_op_id(99);
+  nested_idle->set_parent_op_id(42);
+  nested_idle->set_hlo_name(kIdle);
+  nested_idle->set_category(kIdle);
+  nested_idle->set_occurrences(0);
+  nested_idle->set_time_ps(100);
+  nested_idle->set_self_time_ps(100);
+
+  // Leave top_level_idle.op_id unset (0) to verify in-place updates backfill
+  // the deterministic idle op_id.
+  FlatOpMetrics* top_level_idle = db.add_op_instances();
+  top_level_idle->set_parent_op_id(0);
+  top_level_idle->set_hlo_name(kIdle);
+  top_level_idle->set_category(kIdle);
+  top_level_idle->set_occurrences(0);
+  top_level_idle->set_time_ps(200);
+  top_level_idle->set_self_time_ps(200);
+
+  SetTotalTimePs(db, 900);
+  AddIdleOp(db);
+
+  ASSERT_EQ(db.op_instances_size(), 3);
+  EXPECT_EQ(db.op_instances(0).hlo_name(), "op1");
+  EXPECT_EQ(db.op_instances(0).time_ps(), 500);
+  EXPECT_EQ(db.op_instances(0).self_time_ps(), 500);
+
+  EXPECT_EQ(db.op_instances(1).op_id(), 99);
+  EXPECT_EQ(db.op_instances(1).parent_op_id(), 42);
+  EXPECT_EQ(db.op_instances(1).hlo_name(), kIdle);
+  EXPECT_EQ(db.op_instances(1).category(), kIdle);
+  EXPECT_EQ(db.op_instances(1).time_ps(), 100);
+  EXPECT_EQ(db.op_instances(1).self_time_ps(), 100);
+
+  EXPECT_EQ(db.op_instances(2).parent_op_id(), 0);
+  EXPECT_EQ(db.op_instances(2).hlo_name(), kIdle);
+  EXPECT_EQ(db.op_instances(2).category(), kIdle);
+  EXPECT_EQ(db.op_instances(2).occurrences(), 0);
+  EXPECT_EQ(db.op_instances(2).time_ps(), 400);
+  EXPECT_EQ(db.op_instances(2).self_time_ps(), 400);
+  EXPECT_EQ(db.op_instances(2).op_id(), StableOpId(/*hlo_module_id=*/0, kIdle));
+}
+
+TEST(FlatOpMetricsDbUtilsTest,
+     AddIdleOpAppendsTopLevelIdleWhenOnlyNestedIdleExists) {
+  FlatOpMetricsDb db;
+  db.set_total_op_time_ps(500);
+  db.set_total_time_ps(900);
+
+  FlatOpMetrics* op1 = db.add_op_instances();
+  op1->set_op_id(1);
+  op1->set_parent_op_id(0);
+  op1->set_hlo_name("op1");
+  op1->set_category("dense");
+  op1->set_occurrences(1);
+  op1->set_time_ps(500);
+  op1->set_self_time_ps(500);
+
+  FlatOpMetrics* nested_idle = db.add_op_instances();
+  nested_idle->set_op_id(99);
+  nested_idle->set_parent_op_id(42);
+  nested_idle->set_hlo_name(kIdle);
+  nested_idle->set_category(kIdle);
+  nested_idle->set_occurrences(0);
+  nested_idle->set_time_ps(100);
+  nested_idle->set_self_time_ps(100);
+
+  AddIdleOp(db);
+
+  ASSERT_EQ(db.op_instances_size(), 3);
+  EXPECT_EQ(db.op_instances(1).op_id(), 99);
+  EXPECT_EQ(db.op_instances(1).parent_op_id(), 42);
+  EXPECT_EQ(db.op_instances(1).time_ps(), 100);
+  EXPECT_EQ(db.op_instances(1).self_time_ps(), 100);
+
+  const FlatOpMetrics& appended_idle = db.op_instances(2);
+  EXPECT_EQ(appended_idle.parent_op_id(), 0);
+  EXPECT_EQ(appended_idle.hlo_name(), kIdle);
+  EXPECT_EQ(appended_idle.category(), kIdle);
+  EXPECT_EQ(appended_idle.occurrences(), 0);
+  EXPECT_EQ(appended_idle.time_ps(), 400);
+  EXPECT_EQ(appended_idle.self_time_ps(), 400);
+  EXPECT_EQ(appended_idle.op_id(), StableOpId(/*hlo_module_id=*/0, kIdle));
+}
+
+TEST(FlatOpMetricsDbUtilsTest,
+     AddIdleOpUpdatesExistingIdleToZeroWhenTotalEqualsOpTime) {
+  FlatOpMetricsDb db;
+  db.set_total_op_time_ps(500);
+  db.set_total_time_ps(700);
+
+  FlatOpMetrics* op1 = db.add_op_instances();
+  op1->set_op_id(1);
+  op1->set_parent_op_id(0);
+  op1->set_hlo_name("op1");
+  op1->set_category("dense");
+  op1->set_occurrences(1);
+  op1->set_time_ps(500);
+  op1->set_self_time_ps(500);
+
+  AddIdleOp(db);
+  ASSERT_EQ(db.op_instances_size(), 2);
+  EXPECT_EQ(db.op_instances(1).time_ps(), 200);
+
+  SetTotalTimePs(db, 500);
+  AddIdleOp(db);
+
+  ASSERT_EQ(db.op_instances_size(), 2);
+  const FlatOpMetrics& idle_op = db.op_instances(1);
+  EXPECT_EQ(idle_op.parent_op_id(), 0);
+  EXPECT_EQ(idle_op.op_id(), StableOpId(/*hlo_module_id=*/0, kIdle));
+  EXPECT_EQ(idle_op.hlo_name(), kIdle);
+  EXPECT_EQ(idle_op.category(), kIdle);
+  EXPECT_EQ(idle_op.occurrences(), 0);
+  EXPECT_EQ(idle_op.time_ps(), 0);
+  EXPECT_EQ(idle_op.self_time_ps(), 0);
+}
 }  // namespace
 }  // namespace profiler
 }  // namespace tensorflow

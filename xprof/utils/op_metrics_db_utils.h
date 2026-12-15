@@ -154,8 +154,9 @@ uint64_t IdleTimePs(const OpMetricsDb& db);
 // time spent without any op execution.
 void SetIdleOp(uint64_t idle_time_ps, OpMetrics& metrics);
 
-// Adds an OpMetrics record representing idle time, i.e., the amount of time
-// spent without any op execution.
+// Adds an OpMetrics record representing idle time, or updates the existing
+// idle record in place from IdleTimePs(db), i.e., the amount of time spent
+// without any op execution.
 // REQUIRED: All ops must have been added to the database and the total time
 // must have been set.
 void AddIdleOp(OpMetricsDb& db);

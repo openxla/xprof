@@ -675,6 +675,90 @@ TEST(OpMetricsDbTest, XEventsOpMetricsDbBuilderFinalizeResetsBuilder) {
   EXPECT_EQ(builder.Finalize().metrics_db_size(), 0);
 }
 
+TEST(OpMetricsDbTest, AddIdleOpUpdatesExistingIdleOpInPlace) {
+  XEventsOpMetricsDbBuilder builder;
+  OpMetrics non_idle;
+  non_idle.set_hlo_module_id(1);
+  non_idle.set_name("op1");
+  non_idle.set_category("convolution");
+  non_idle.set_provenance("mod/op1:Conv2D");
+  non_idle.set_occurrences(1);
+  non_idle.set_time_ps(300);
+  non_idle.set_self_time_ps(300);
+  builder.AddOpMetric(non_idle, {/*program_id=*/1, /*symbol_id=*/1});
+
+  OpMetricsDb db = builder.Finalize(/*total_time=*/500);
+  ASSERT_EQ(db.metrics_db_size(), 2);
+  EXPECT_EQ(db.metrics_db(0).name(), "op1");
+  EXPECT_EQ(db.metrics_db(1).name(), kIdle);
+  EXPECT_EQ(db.metrics_db(1).time_ps(), 200);
+
+  SetTotalTimePs(db, 900);
+  AddIdleOp(db);
+  ASSERT_EQ(db.metrics_db_size(), 2);
+  EXPECT_EQ(db.metrics_db(1).time_ps(), 600);
+  EXPECT_EQ(db.metrics_db(1).self_time_ps(), 600);
+
+  SetTotalTimePs(db, 1000);
+  AddIdleOp(db);
+  ASSERT_EQ(db.metrics_db_size(), 2);
+  EXPECT_EQ(db.metrics_db(0).name(), "op1");
+  EXPECT_EQ(db.metrics_db(0).category(), "convolution");
+  EXPECT_EQ(db.metrics_db(0).time_ps(), 300);
+  EXPECT_EQ(db.metrics_db(0).self_time_ps(), 300);
+
+  const OpMetrics& idle_op = db.metrics_db(1);
+  EXPECT_EQ(idle_op.name(), kIdle);
+  EXPECT_EQ(idle_op.category(), kIdle);
+  EXPECT_EQ(idle_op.occurrences(), 0);
+  EXPECT_EQ(idle_op.time_ps(), 700);
+  EXPECT_EQ(idle_op.self_time_ps(), 700);
+
+  OpMetricsDb tf_db =
+      CreateTfMetricsDbFromDeviceOpMetricsDb(db, /*with_idle=*/true);
+  ASSERT_EQ(tf_db.metrics_db_size(), 2);
+  const OpMetrics* tf_idle = nullptr;
+  int idle_count = 0;
+  for (const OpMetrics& op : tf_db.metrics_db()) {
+    if (IsIdleOp(op)) {
+      tf_idle = &op;
+      ++idle_count;
+    }
+  }
+  EXPECT_EQ(idle_count, 1);
+  ASSERT_NE(tf_idle, nullptr);
+  EXPECT_EQ(tf_idle->time_ps(), 700);
+  EXPECT_EQ(tf_idle->self_time_ps(), 700);
+  EXPECT_EQ(tf_idle->self_time_ps(),
+            db.total_time_ps() - db.total_op_time_ps());
+}
+
+TEST(OpMetricsDbTest, AddIdleOpUpdatesExistingIdleToZeroWhenTotalEqualsOpTime) {
+  XEventsOpMetricsDbBuilder builder;
+  OpMetrics non_idle;
+  non_idle.set_hlo_module_id(1);
+  non_idle.set_name("op1");
+  non_idle.set_category("convolution");
+  non_idle.set_occurrences(1);
+  non_idle.set_time_ps(300);
+  non_idle.set_self_time_ps(300);
+  builder.AddOpMetric(non_idle, {/*program_id=*/1, /*symbol_id=*/1});
+
+  OpMetricsDb db = builder.Finalize(/*total_time=*/500);
+  ASSERT_EQ(db.metrics_db_size(), 2);
+  EXPECT_EQ(db.metrics_db(1).time_ps(), 200);
+
+  SetTotalTimePs(db, 300);
+  AddIdleOp(db);
+
+  ASSERT_EQ(db.metrics_db_size(), 2);
+  const OpMetrics& idle_op = db.metrics_db(1);
+  EXPECT_EQ(idle_op.name(), kIdle);
+  EXPECT_EQ(idle_op.category(), kIdle);
+  EXPECT_EQ(idle_op.occurrences(), 0);
+  EXPECT_EQ(idle_op.time_ps(), 0);
+  EXPECT_EQ(idle_op.self_time_ps(), 0);
+}
 }  // namespace
 }  // namespace profiler
 }  // namespace tensorflow

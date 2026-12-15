@@ -152,8 +152,9 @@ inline uint64_t TotalTimePs(const FlatOpMetricsDb& db,
   return exclude_idle ? db.total_op_time_ps() : db.total_time_ps();
 }
 
-// Adds a FlatOpMetrics record representing idle time, i.e., the amount of time
-// spent without any op execution.
+// Adds a top-level FlatOpMetrics record representing idle time, or updates the
+// existing top-level (parent_op_id == 0) idle record in place from
+// IdleTimePs(db), i.e., the amount of time spent without any op execution.
 // REQUIRED: All ops must have been added to the database and the total time
 // must have been set.
 void AddIdleOp(FlatOpMetricsDb& db);
@@ -165,8 +166,11 @@ uint64_t IdleTimePs(const FlatOpMetricsDb& db);
 // total_op_time_ps) during which no op was executing, in [0.0, 1.0].
 double IdleTimeRatio(const FlatOpMetricsDb& db);
 
-// Populates a FlatOpMetrics record representing idle time, i.e., the amount of
-// time spent without any op execution.
+// Populates core idle fields (`hlo_name`, `category`, `occurrences`, `time_ps`,
+// `self_time_ps`) of a FlatOpMetrics record in place without clearing other
+// existing fields. For top-level idle records (`parent_op_id == 0`), also sets
+// `op_id` to `StableOpId(/*hlo_module_id=*/0, kIdle)`; for nested child idle
+// records (`parent_op_id != 0`), leaves `op_id` untouched.
 void SetIdleOp(uint64_t idle_time_ps, FlatOpMetrics& idle_op);
 
 // Converts from the device flat op metrics to Tf-op metrics.

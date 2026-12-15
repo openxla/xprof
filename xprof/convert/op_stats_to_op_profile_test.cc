@@ -27,6 +27,7 @@ limitations under the License.
 #include "plugin/xprof/protobuf/op_metrics.pb.h"
 #include "plugin/xprof/protobuf/op_profile.pb.h"
 #include "plugin/xprof/protobuf/op_stats.pb.h"
+#include "xprof/utils/op_metrics_db_utils.h"
 
 namespace tensorflow {
 namespace profiler {
@@ -551,6 +552,59 @@ TEST(OpStatsToOpProfileTest, NumChildrenIsCountBeforePruning) {
   EXPECT_EQ(program_category.num_children(), 5);
   EXPECT_EQ(program_category.children(0).name(), "conv_op_5");
   EXPECT_EQ(program_category.children(1).name(), "conv_op_4");
+}
+
+TEST(OpStatsToOpProfileTest,
+     RepeatedAddIdleOpConservesRootTimeAcrossGroupings) {
+  OpStats op_stats;
+  PerfEnv& perf_env = *op_stats.mutable_perf_env();
+  perf_env.set_peak_tera_flops_per_second(10.0);
+  perf_env.add_peak_bws_giga_bytes_per_second(100.0);
+  perf_env.add_peak_bws_giga_bytes_per_second(100.0);
+  perf_env.add_peak_bws_giga_bytes_per_second(100.0);
+  (*op_stats.mutable_program_id_to_name_map())[1] = "prog_a";
+
+  OpMetricsDb& db = *op_stats.mutable_device_op_metrics_db();
+  db.set_total_op_time_ps(600);
+  OpMetrics op = CreateOpMetrics("op1", 600, "convolution");
+  op.set_hlo_module_id(1);
+  op.set_provenance("mod/op1");
+  *db.add_metrics_db() = op;
+
+  SetTotalTimePs(db, 800);
+  AddIdleOp(db);
+  SetTotalTimePs(db, 1000);
+  AddIdleOp(db);
+
+  op_profile::Profile by_program_profile;
+  ConvertOpStatsToOpProfile(op_stats, HardwareType::TPU, by_program_profile,
+                            100, OpProfileGrouping::kByProgram);
+  op_profile::Profile by_category_profile;
+  ConvertOpStatsToOpProfile(op_stats, HardwareType::TPU, by_category_profile,
+                            100, OpProfileGrouping::kByCategory);
+  op_profile::Profile by_provenance_profile;
+  ConvertOpStatsToOpProfile(op_stats, HardwareType::TPU, by_provenance_profile,
+                            100, OpProfileGrouping::kByProvenance);
+
+  for (const Node* root :
+       {&by_program_profile.by_program(), &by_category_profile.by_category(),
+        &by_provenance_profile.by_provenance()}) {
+    SCOPED_TRACE(root->name());
+    EXPECT_EQ(root->metrics().raw_time(), 1000);
+    int idle_count = 0;
+    uint64_t idle_raw_time = 0;
+    uint64_t children_raw_time_sum = 0;
+    for (const Node& child : root->children()) {
+      children_raw_time_sum += child.metrics().raw_time();
+      if (child.name() == kIdle) {
+        ++idle_count;
+        idle_raw_time = child.metrics().raw_time();
+      }
+    }
+    EXPECT_EQ(idle_count, 1);
+    EXPECT_EQ(idle_raw_time, 400);
+    EXPECT_EQ(children_raw_time_sum, 1000);
+  }
 }
 
 }  // namespace

@@ -549,6 +549,14 @@ FlatOpMetricsDb XEventsFlatOpMetricsDbBuilder::FinalizeSorted(
 
 void AddIdleOp(FlatOpMetricsDb& db) {
   uint64_t idle_time_ps = IdleTimePs(db);
+  // Update only the top-level device idle record (parent_op_id == 0) so nested
+  // child idle records attributed under a parent op remain intact.
+  for (FlatOpMetrics& op : *db.mutable_op_instances()) {
+    if (IsIdleOp(op) && op.parent_op_id() == 0) {
+      SetIdleOp(idle_time_ps, op);
+      return;
+    }
+  }
   SetIdleOp(idle_time_ps, *db.add_op_instances());
 }
 
@@ -563,6 +571,13 @@ double IdleTimeRatio(const FlatOpMetricsDb& db) {
 }
 
 void SetIdleOp(uint64_t idle_time_ps, FlatOpMetrics& idle_op) {
+  // Assign a deterministic non-zero op_id for top-level idle records matching
+  // post-symbolization idle records so downstream flat DB combiners merge them
+  // consistently across hosts, while leaving caller-assigned nested op_ids
+  // untouched.
+  if (idle_op.parent_op_id() == 0) {
+    idle_op.set_op_id(StableOpId(/*hlo_module_id=*/0, kIdle));
+  }
   idle_op.set_hlo_name(kIdle);
   idle_op.set_category(kIdle);
   idle_op.set_occurrences(0);

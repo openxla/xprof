@@ -35,9 +35,13 @@ limitations under the License.
 #include "tsl/profiler/protobuf/xplane.pb.h"
 #include "xprof/convert/data_table_utils.h"
 #include "xprof/convert/xplane_to_op_stats.h"
+#include "plugin/xprof/protobuf/flat_op_metrics.pb.h"
+#include "plugin/xprof/protobuf/op_metrics.pb.h"
 #include "plugin/xprof/protobuf/op_stats.pb.h"
 #include "plugin/xprof/protobuf/tf_stats.pb.h"
+#include "xprof/utils/flat_op_metrics_db_utils.h"
 #include "xprof/utils/kernel_stats_utils.h"
+#include "xprof/utils/op_metrics_db_utils.h"
 
 namespace tensorflow {
 namespace profiler {
@@ -466,6 +470,72 @@ TEST(OpStatsToTfStats, HostOpsKeepGlobalRankAndIndependentCumulativeFraction) {
   EXPECT_NE(json.find("Host_cumulative_total_self_time_percent"),
             std::string::npos);
 }
+
+class OpStatsToTfStatsRepeatedAddIdleOpTest
+    : public ::testing::TestWithParam<bool> {};
+
+TEST_P(OpStatsToTfStatsRepeatedAddIdleOpTest, ConservesDeviceSelfTimeFraction) {
+  const bool use_flat = GetParam();
+  OpStats op_stats;
+  op_stats.mutable_run_environment()->set_device_type("TPU");
+
+  if (use_flat) {
+    FlatOpMetricsDb& flat_db = *op_stats.mutable_flat_device_op_metrics_db();
+    flat_db.set_total_op_time_ps(600000);
+    FlatOpMetrics* flat_op = flat_db.add_op_instances();
+    flat_op->set_op_id(1);
+    flat_op->set_hlo_name("op_a");
+    flat_op->set_category("dense");
+    flat_op->set_provenance("op_a:dense");
+    flat_op->set_occurrences(1);
+    flat_op->set_time_ps(600000);
+    flat_op->set_self_time_ps(600000);
+    SetTotalTimePs(flat_db, 800000);
+    AddIdleOp(flat_db);
+    SetTotalTimePs(flat_db, 1000000);
+    AddIdleOp(flat_db);
+  } else {
+    OpMetricsDb& legacy_db = *op_stats.mutable_device_op_metrics_db();
+    legacy_db.set_total_op_time_ps(600000);
+    OpMetrics* legacy_op = legacy_db.add_metrics_db();
+    legacy_op->set_name("op_a");
+    legacy_op->set_category("dense");
+    legacy_op->set_provenance("op_a:dense");
+    legacy_op->set_occurrences(1);
+    legacy_op->set_time_ps(600000);
+    legacy_op->set_self_time_ps(600000);
+    SetTotalTimePs(legacy_db, 800000);
+    AddIdleOp(legacy_db);
+    SetTotalTimePs(legacy_db, 1000000);
+    AddIdleOp(legacy_db);
+  }
+
+  const TfStatsDatabase tf_stats = ConvertOpStatsToTfStats(op_stats, use_flat);
+  ASSERT_EQ(tf_stats.with_idle().tf_stats_record_size(), 2);
+
+  const TfStatsRecord& op_record = tf_stats.with_idle().tf_stats_record(0);
+  EXPECT_EQ(op_record.op_name(), "op_a");
+  EXPECT_DOUBLE_EQ(op_record.total_self_time_in_us(), 0.6);
+  EXPECT_DOUBLE_EQ(op_record.device_total_self_time_as_fraction(), 0.6);
+  EXPECT_DOUBLE_EQ(op_record.device_cumulative_total_self_time_as_fraction(),
+                   0.6);
+
+  const TfStatsRecord& idle_record = tf_stats.with_idle().tf_stats_record(1);
+  EXPECT_EQ(idle_record.op_name(), kIdle);
+  EXPECT_EQ(idle_record.op_type(), kIdle);
+  EXPECT_DOUBLE_EQ(idle_record.total_self_time_in_us(), 0.4);
+  EXPECT_DOUBLE_EQ(idle_record.device_total_self_time_as_fraction(), 0.4);
+  EXPECT_DOUBLE_EQ(idle_record.device_cumulative_total_self_time_as_fraction(),
+                   1.0);
+}
+
+INSTANTIATE_TEST_SUITE_P(LegacyAndFlatMetrics,
+                         OpStatsToTfStatsRepeatedAddIdleOpTest,
+                         ::testing::Bool(),
+                         [](const ::testing::TestParamInfo<bool>& info) {
+                           return info.param ? "FlatMetrics" : "LegacyMetrics";
+                         });
+
 }  // namespace
 }  // namespace profiler
 }  // namespace tensorflow

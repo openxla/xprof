@@ -2094,7 +2094,6 @@ cc_library(
         "@org_xprof//xprof/utils:kernel_stats_utils",
         "@org_xprof//xprof/utils:step_intersection",
         "@xla//xla/tsl/platform:logging",
-        "@xla//xla/tsl/platform:types",
     ],
 )
 
@@ -2109,10 +2108,10 @@ cc_test(
         "//plugin/xprof/protobuf:steps_db_proto_cc",
         "//third_party/protobuf/util:differencer",
         "@com_google_absl//absl/container:flat_hash_map",
+        "@com_google_absl//absl/strings:string_view",
         "@com_google_googletest//:gtest",
         "@com_google_googletest//:gtest_main",
         "@org_xprof//xprof/utils:step_intersection",
-        "@xla//xla/tsl/platform:types",
         "@xla//xla/tsl/util/proto:proto_matchers",
     ],
 )

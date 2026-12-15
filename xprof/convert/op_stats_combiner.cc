@@ -18,11 +18,11 @@ limitations under the License.
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <string>
+#include <utility>
 #include <vector>
 
 #include "absl/container/flat_hash_map.h"
-#include "absl/log/check.h"
-#include "xla/tsl/platform/types.h"
 #include "xprof/convert/flat_op_metrics_db_combiner.h"
 #include "xprof/convert/op_metrics_db_combiner.h"
 #include "xprof/convert/xplane_to_tf_functions.h"
@@ -87,57 +87,76 @@ void CombineStepDatabase(
   }
 }
 
-void CombinePowerMetrics(const RunEnvironment& src, RunEnvironment* dst) {
-  if (!src.has_power_metrics() ||
-      src.power_metrics().power_component_metrics().empty()) {
-    return;
+// Merges all fields of `src` into `dst` except `avg_power`, which the caller
+// averages across hosts.
+void MergePowerComponentMetrics(const PowerComponentMetrics& src,
+                                PowerComponentMetrics& dst) {
+  dst.set_max_power(std::max(dst.max_power(), src.max_power()));
+  dst.set_max_moving_avg_power_100us(std::max(
+      dst.max_moving_avg_power_100us(), src.max_moving_avg_power_100us()));
+  dst.set_max_moving_avg_power_1ms(
+      std::max(dst.max_moving_avg_power_1ms(), src.max_moving_avg_power_1ms()));
+  dst.set_max_moving_avg_power_10ms(std::max(dst.max_moving_avg_power_10ms(),
+                                             src.max_moving_avg_power_10ms()));
+  dst.set_max_moving_avg_power_1s(
+      std::max(dst.max_moving_avg_power_1s(), src.max_moving_avg_power_1s()));
+  if (dst.timescale_us() == 0) {
+    dst.set_timescale_us(src.timescale_us());
   }
-  if (!dst->has_power_metrics() ||
-      dst->power_metrics().power_component_metrics().empty()) {
-    // If the destination has no power metrics yet, initialize them from the
-    // source.
-    *dst->mutable_power_metrics() = src.power_metrics();
-    return;
-  }
-  const size_t src_hosts = src.hostnames_size();
-  const size_t dst_hosts = dst->hostnames_size();
-  const double src_weight = src_hosts * 1.0 / (src_hosts + dst_hosts);
-  const double dst_weight = dst_hosts * 1.0 / (src_hosts + dst_hosts);
-  // Always assume src/dst have the same number of power components.
-  DCHECK_EQ(src.power_metrics().power_component_metrics_size(),
-            dst->power_metrics().power_component_metrics_size());
-  // TODO: b/433825238 - Optimize nested loop by using a map to quickly look up
-  // destination metrics.
-  for (const auto& src_metric : src.power_metrics().power_component_metrics()) {
-    for (auto& dst_metric :
-         *dst->mutable_power_metrics()->mutable_power_component_metrics()) {
-      if (src_metric.component_name() != dst_metric.component_name()) continue;
-      dst_metric.set_max_power(
-          std::max(src_metric.max_power(), dst_metric.max_power()));
-      dst_metric.set_avg_power(src_metric.avg_power() * src_weight +
-                               dst_metric.avg_power() * dst_weight);
-      dst_metric.set_max_moving_avg_power_100us(
-          std::max(src_metric.max_moving_avg_power_100us(),
-                   dst_metric.max_moving_avg_power_100us()));
-      dst_metric.set_max_moving_avg_power_1ms(
-          std::max(src_metric.max_moving_avg_power_1ms(),
-                   dst_metric.max_moving_avg_power_1ms()));
-      dst_metric.set_max_moving_avg_power_10ms(
-          std::max(src_metric.max_moving_avg_power_10ms(),
-                   dst_metric.max_moving_avg_power_10ms()));
-      dst_metric.set_max_moving_avg_power_1s(
-          std::max(src_metric.max_moving_avg_power_1s(),
-                   dst_metric.max_moving_avg_power_1s()));
-      dst_metric.set_sample_count(dst_metric.sample_count() +
-                                  src_metric.sample_count());
+  dst.set_sample_count(dst.sample_count() + src.sample_count());
+}
+
+// Combines `power_metrics` across all inputs into `dst`:
+// - `avg_power` from each input is weighted by `max(1, hostnames_size())`, so
+//   an input with no host names counts as one host. Inputs that do not report
+//   a component add no weight to it.
+// - `max_power` and all four `max_moving_avg_power_*` fields take the max
+//   across hosts.
+// - `sample_count` is summed.
+// - `timescale_us` keeps the first non-zero value seen (if hosts report
+//   different values, the result depends on input order).
+// - Components are matched by `component_name` and keep the order they first
+//   appear in. Leaves `dst` unchanged when no input reports power components;
+//   otherwise replaces any `power_component_metrics` already on `dst`.
+void CombinePowerMetrics(const std::vector<OpStatsInfo>& all_op_stats_info,
+                         RunEnvironment* dst) {
+  struct PowerAccum {
+    PowerComponentMetrics merged;
+    double weighted_avg_sum = 0.0;
+    double total_weight = 0.0;
+  };
+  std::vector<PowerAccum> accums;
+  absl::flat_hash_map<std::string, size_t> component_index;
+
+  for (const OpStatsInfo& op_stats_info : all_op_stats_info) {
+    const RunEnvironment& src = op_stats_info.op_stats->run_environment();
+    const double weight =
+        static_cast<double>(std::max<size_t>(1, src.hostnames_size()));
+    for (const PowerComponentMetrics& metric :
+         src.power_metrics().power_component_metrics()) {
+      auto [it, inserted] =
+          component_index.try_emplace(metric.component_name(), accums.size());
+      if (inserted) {
+        accums.push_back({.merged = metric});
+      } else {
+        MergePowerComponentMetrics(metric, accums[it->second].merged);
+      }
+      PowerAccum& accum = accums[it->second];
+      accum.weighted_avg_sum += metric.avg_power() * weight;
+      accum.total_weight += weight;
     }
+  }
+
+  if (accums.empty()) return;
+  PowerMetrics* dst_power = dst->mutable_power_metrics();
+  dst_power->clear_power_component_metrics();
+  for (PowerAccum& accum : accums) {
+    accum.merged.set_avg_power(accum.weighted_avg_sum / accum.total_weight);
+    *dst_power->add_power_component_metrics() = std::move(accum.merged);
   }
 }
 
 void CombineRunEnvironment(const RunEnvironment& src, RunEnvironment* dst) {
-  // Combine power metrics before adding new source hosts to the destination,
-  // ensuring correct weights for average power calculations.
-  CombinePowerMetrics(src, dst);
   dst->mutable_hostnames()->insert(src.hostnames().begin(),
                                    src.hostnames().end());
   dst->set_host_count(dst->hostnames_size());
@@ -402,6 +421,9 @@ void CombineAllOpStats(const std::vector<OpStatsInfo>& all_op_stats_info,
   // keeps only the top kernel reports with long kernel duration.
   SortAndKeepTopKDurationKernelReportsInDb(
       combined_op_stats->mutable_kernel_stats_db());
+
+  CombinePowerMetrics(all_op_stats_info,
+                      combined_op_stats->mutable_run_environment());
 
   CombinePerformanceCounterResults(
       all_op_stats_info,

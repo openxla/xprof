@@ -22,8 +22,8 @@ limitations under the License.
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 #include "absl/container/flat_hash_map.h"
+#include "absl/strings/string_view.h"
 #include "google/protobuf/util/message_differencer.h"
-#include "xla/tsl/platform/types.h"
 #include "xla/tsl/util/proto/proto_matchers.h"
 #include "plugin/xprof/protobuf/hardware_types.pb.h"
 #include "plugin/xprof/protobuf/op_stats.pb.h"
@@ -376,6 +376,188 @@ TEST(PerformanceCounterResultTest, ParsesBytesWrittenWithOldSchema) {
   EXPECT_DOUBLE_EQ(
       op_stats.performance_counter_result().matrix_unit_utilization_percent(),
       0.0);
+}
+
+OpStats MakePowerOpStats(const std::vector<std::string>& hostnames,
+                         double max_power, double avg_power) {
+  OpStats stats;
+  for (const std::string& host : hostnames) {
+    stats.mutable_run_environment()->mutable_hostnames()->insert({host, true});
+  }
+  PowerComponentMetrics* metric = stats.mutable_run_environment()
+                                      ->mutable_power_metrics()
+                                      ->add_power_component_metrics();
+  metric->set_component_name("HBM");
+  metric->set_max_power(max_power);
+  metric->set_avg_power(avg_power);
+  return stats;
+}
+
+OpStats CombinePowerOpStats(const std::vector<const OpStats*>& inputs) {
+  std::vector<OpStatsInfo> infos;
+  infos.reserve(inputs.size());
+  for (uint32_t i = 0; i < inputs.size(); ++i) {
+    infos.emplace_back(inputs[i], TPU, i);
+  }
+  OpStats dst;
+  CombineAllOpStats(infos, EmptyStepIntersection(), &dst);
+  return dst;
+}
+
+TEST(CombineAllOpStatsTest, CombinePowerMetricsThreeZeroAndMixedHostnames) {
+  // Three hosts with empty hostnames average equally without NaN:
+  // (30 + 60 + 90) / 3 = 60.
+  {
+    OpStats s1 = MakePowerOpStats({}, 100, 30);
+    OpStats s2 = MakePowerOpStats({}, 110, 60);
+    OpStats s3 = MakePowerOpStats({}, 120, 90);
+    OpStats dst = CombinePowerOpStats({&s1, &s2, &s3});
+    EXPECT_THAT(dst.run_environment().power_metrics(), EqualsProto(R"pb(
+                  power_component_metrics {
+                    component_name: "HBM"
+                    max_power: 120
+                    avg_power: 60
+                  }
+                )pb"));
+  }
+
+  // Mixed: 2-host entry (avg 100) + 0-hostname entry (weight 1, avg 40) -> 80,
+  // regardless of input order. The larger max_power wins in both orders.
+  {
+    OpStats populated = MakePowerOpStats({"h1", "h2"}, 150, 100);
+    OpStats empty_hosts = MakePowerOpStats({}, 90, 40);
+    OpStats dst_ab = CombinePowerOpStats({&populated, &empty_hosts});
+    OpStats dst_ba = CombinePowerOpStats({&empty_hosts, &populated});
+    constexpr absl::string_view kExpectedMixed = R"pb(
+      power_component_metrics {
+        component_name: "HBM"
+        max_power: 150
+        avg_power: 80
+      }
+    )pb";
+    EXPECT_THAT(dst_ab.run_environment().power_metrics(),
+                EqualsProto(kExpectedMixed));
+    EXPECT_THAT(dst_ba.run_environment().power_metrics(),
+                EqualsProto(kExpectedMixed));
+  }
+}
+
+TEST(CombineAllOpStatsTest, CombinePowerMetricsPreservesAuxiliaryFields) {
+  OpStats s1 = MakePowerOpStats({"h1"}, 100.0, 50.0);
+  PowerComponentMetrics* m1 = s1.mutable_run_environment()
+                                  ->mutable_power_metrics()
+                                  ->mutable_power_component_metrics(0);
+  m1->set_timescale_us(0);
+  m1->set_sample_count(10);
+  m1->set_max_moving_avg_power_100us(95.0);
+  m1->set_max_moving_avg_power_1ms(80.0);
+  m1->set_max_moving_avg_power_10ms(70.0);
+  m1->set_max_moving_avg_power_1s(60.0);
+
+  OpStats s2 = MakePowerOpStats({"h2"}, 120.0, 70.0);
+  PowerComponentMetrics* m2 = s2.mutable_run_environment()
+                                  ->mutable_power_metrics()
+                                  ->mutable_power_component_metrics(0);
+  m2->set_timescale_us(1000);
+  m2->set_sample_count(25);
+  m2->set_max_moving_avg_power_100us(90.0);
+  m2->set_max_moving_avg_power_1ms(85.0);
+  m2->set_max_moving_avg_power_10ms(75.0);
+  m2->set_max_moving_avg_power_1s(55.0);
+
+  // Each host has the larger value for some max field, so both input orders
+  // check every std::max and the first non-zero `timescale_us`.
+  const OpStats forward = CombinePowerOpStats({&s1, &s2});
+  const OpStats reverse = CombinePowerOpStats({&s2, &s1});
+  constexpr absl::string_view kExpected = R"pb(
+    power_component_metrics {
+      component_name: "HBM"
+      max_power: 120
+      avg_power: 60
+      max_moving_avg_power_100us: 95
+      max_moving_avg_power_1ms: 85
+      max_moving_avg_power_10ms: 75
+      timescale_us: 1000
+      sample_count: 35
+      max_moving_avg_power_1s: 60
+    }
+  )pb";
+  EXPECT_THAT(forward.run_environment().power_metrics(),
+              EqualsProto(kExpected));
+  EXPECT_THAT(reverse.run_environment().power_metrics(),
+              EqualsProto(kExpected));
+}
+
+TEST(CombineAllOpStatsTest, CombinePowerMetricsMatchesComponentsByName) {
+  // h1 reports HBM and Core, h2 and h3 report only Core, h4 has no power
+  // metrics, and h5 has power metrics without components.
+  OpStats s1 = MakePowerOpStats({"h1"}, 100.0, 40.0);
+  PowerComponentMetrics* core1 = s1.mutable_run_environment()
+                                     ->mutable_power_metrics()
+                                     ->add_power_component_metrics();
+  core1->set_component_name("Core");
+  core1->set_max_power(50.0);
+  core1->set_avg_power(20.0);
+
+  OpStats s2 = MakePowerOpStats({"h2", "h3"}, 70.0, 80.0);
+  s2.mutable_run_environment()
+      ->mutable_power_metrics()
+      ->mutable_power_component_metrics(0)
+      ->set_component_name("Core");
+
+  OpStats no_power;
+  no_power.mutable_run_environment()->mutable_hostnames()->insert({"h4", true});
+
+  OpStats no_components;
+  no_components.mutable_run_environment()->mutable_hostnames()->insert(
+      {"h5", true});
+  no_components.mutable_run_environment()->mutable_power_metrics();
+
+  // HBM comes only from h1 (avg 40). Core averages h1 (weight 1, avg 20) and
+  // h2/h3 (weight 2, avg 80): (20 + 2 * 80) / 3 = 60. Inputs without a
+  // component add no weight to it.
+  OpStats dst = CombinePowerOpStats({&s1, &no_power, &s2, &no_components});
+  EXPECT_THAT(dst.run_environment().power_metrics(), EqualsProto(R"pb(
+                power_component_metrics {
+                  component_name: "HBM"
+                  max_power: 100
+                  avg_power: 40
+                }
+                power_component_metrics {
+                  component_name: "Core"
+                  max_power: 70
+                  avg_power: 60
+                }
+              )pb"));
+
+  // Components keep the order they first appear in.
+  OpStats reversed = CombinePowerOpStats({&no_components, &s2, &no_power, &s1});
+  EXPECT_THAT(reversed.run_environment().power_metrics(), EqualsProto(R"pb(
+                power_component_metrics {
+                  component_name: "Core"
+                  max_power: 70
+                  avg_power: 60
+                }
+                power_component_metrics {
+                  component_name: "HBM"
+                  max_power: 100
+                  avg_power: 40
+                }
+              )pb"));
+}
+
+TEST(CombineAllOpStatsTest,
+     CombinePowerMetricsLeavesUnsetWhenNoHostHasComponents) {
+  OpStats no_power;
+  no_power.mutable_run_environment()->mutable_hostnames()->insert({"h1", true});
+
+  OpStats no_components;
+  no_components.mutable_run_environment()->mutable_hostnames()->insert(
+      {"h2", true});
+  no_components.mutable_run_environment()->mutable_power_metrics();
+
+  OpStats dst = CombinePowerOpStats({&no_power, &no_components});
+  EXPECT_FALSE(dst.run_environment().has_power_metrics());
 }
 
 }  // namespace

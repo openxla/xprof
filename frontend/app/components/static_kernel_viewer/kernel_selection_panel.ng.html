@@ -441,6 +441,12 @@
               </div>
             </div>
 
+            <ng-container *ngIf="c.schedulePosition as pos">
+              <ng-container
+                *ngTemplateOutlet="schedulePositionRow; context: {$implicit: pos}"
+              ></ng-container>
+            </ng-container>
+
             <div class="counter-meta-grid">
               <div
                 class="prop-row"
@@ -600,7 +606,7 @@
         </ng-template>
       </section>
 
-      <!-- Pillar 2: VLIW 8-Lane Occupancy, Static Utilization & Attributes / Position -->
+      <!-- Pillar 2: VLIW 8-Lane Occupancy, Static Utilization & Attributes -->
       <section class="prop-column panel-card">
         <div *ngIf="c.bundleStrip as strip" class="vliw-block">
           <div class="pillar-meta-row">
@@ -675,15 +681,6 @@
         </div>
 
         <div
-          *ngIf="c.kind === 'counter' && c.schedulePosition as pos"
-          class="prop-grid pillar-meta-props"
-        >
-          <ng-container
-            *ngTemplateOutlet="schedulePositionRow; context: {$implicit: pos}"
-          ></ng-container>
-        </div>
-
-        <div
           *ngIf="c.kind !== 'counter' && (c.spillsLabel || c.extraAttributes)"
           class="prop-grid pillar-meta-props"
         >
@@ -704,7 +701,6 @@
           *ngIf="
             !c.bundleStrip &&
             !c.utilizationBars &&
-            !(c.kind === 'counter' && c.schedulePosition) &&
             !(c.kind !== 'counter' && (c.spillsLabel || c.extraAttributes))
           "
           class="empty-hint"

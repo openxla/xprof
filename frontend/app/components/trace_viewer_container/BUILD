@@ -22,15 +22,19 @@ xprof_ng_module(
 xprof_ng_module(
     name = "trace_viewer_container",
     srcs = [
+        "feature_onboarding_tour.ts",
         "hlo_mini_graph.ts",
         "hlo_pretty_printer.ts",
         "right_side_panel_rail.ts",
+        "trace_undo_stack.ts",
         "trace_viewer_container.ts",
         "trace_viewer_utils.ts",
     ],
     assets = [
+        ":feature_onboarding_tour_css",
         ":right_side_panel_rail_css",
         ":trace_viewer_container_css",
+        "feature_onboarding_tour.ng.html",
         "right_side_panel_rail.ng.html",
         "trace_viewer_container.ng.html",
     ],
@@ -68,6 +72,13 @@ xprof_ng_module(
 sass_binary(
     name = "comments_panel_css",
     src = "comments_panel.scss",
+    # stack = True,
+    sourcemap = False,
+)
+
+sass_binary(
+    name = "feature_onboarding_tour_css",
+    src = "feature_onboarding_tour.scss",
     # stack = True,
     sourcemap = False,
 )

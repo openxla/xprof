@@ -5143,9 +5143,6 @@ void DataProvider::IncrementalState::FlushTimeline(Timeline& timeline,
 
   timeline.UpdateTimelineData([&]() {
     trace_info.consume_cached_tracks = is_finishing;
-    trace_info.expand_all_processes_by_default =
-        provider.expand_all_processes_by_default_;
-    trace_info.default_collapsed_tracks = &provider.default_collapsed_tracks_;
     FlameChartTimelineData new_timeline_data = CreateTimelineData(
         trace_info, sorted_pids, GetTop5FlowCategories(flow_category_counts),
         time_bounds, base_expanded_states, timeline.GetPalette(),
@@ -5220,10 +5217,6 @@ void DataProvider::BeginIncrementalLoad(Timeline& timeline) {
     timeline.set_initial_auto_visible_range(std::nullopt);
   }
   incremental_state_->initial_data_time_range = timeline.data_time_range();
-  incremental_state_->trace_info.expand_all_processes_by_default =
-      expand_all_processes_by_default_;
-  incremental_state_->trace_info.default_collapsed_tracks =
-      &default_collapsed_tracks_;
   CopyMetadataToTraceInfo(incremental_state_->trace_info);
   incremental_state_->trace_info.cached_sync_tracks =
       &incremental_state_->cached_sync_tracks;

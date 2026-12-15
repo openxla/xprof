@@ -1,0 +1,307 @@
+@if (currentStep; as step) {
+  <div class="tour-root" [class.closing]="closing">
+    <div
+      class="tour-backdrop"
+      [style.clip-path]="backdropClipPath"
+      aria-hidden="true"></div>
+
+    @if (spotlightRect; as rect) {
+      <div
+        class="tour-ring"
+        [style.left.px]="rect.left"
+        [style.top.px]="rect.top"
+        [style.width.px]="rect.width"
+        [style.height.px]="rect.height"
+        aria-hidden="true"></div>
+    }
+
+    <div
+      #cardEl
+      class="onboarding-card"
+      [attr.data-side]="cardLayout.side"
+      [style.left.px]="cardLayout.left"
+      [style.top.px]="cardLayout.top"
+      [style.--arrow-offset.px]="cardLayout.arrowOffset"
+      [style.--close-tx.px]="closeTranslateX"
+      [style.--close-ty.px]="closeTranslateY"
+      role="dialog"
+      aria-labelledby="feature-onboarding-title">
+      @if (cardLayout.side !== 'none') {
+        <div class="onboarding-arrow" aria-hidden="true"></div>
+      }
+
+      <div class="card-surface">
+        <div class="card-content">
+        <div class="onboarding-header">
+          @if (activeSteps.length > 1) {
+            <div class="progress-track" aria-hidden="true">
+              @for (item of activeSteps; track item.id; let i = $index) {
+                <span
+                  class="progress-segment"
+                  [class.done]="i < currentIndex"
+                  [class.current]="i === currentIndex"></span>
+              }
+            </div>
+            <span class="onboarding-counter">
+              {{currentIndex + 1}} of {{activeSteps.length}}
+            </span>
+          } @else {
+            <span class="onboarding-spacer"></span>
+          }
+          <button
+            type="button"
+            mat-icon-button
+            class="onboarding-close-btn"
+            aria-label="Dismiss tutorial"
+            (click)="skip()">
+            <mat-icon fontSet="material-symbols-outlined" aria-hidden="true">close</mat-icon>
+          </button>
+        </div>
+
+        @if (step.illustration === 'minimap') {
+          <div class="tour-visual visual-minimap" aria-hidden="true">
+            <div class="mini-minimap-frame">
+              <div class="mini-minimap-ruler">
+                <span>0 s</span><span>2 s</span><span>4 s</span><span>6 s</span>
+              </div>
+              <div class="mini-minimap-lanes">
+                <div class="mini-lane">
+                  <span class="mini-bar b1"></span>
+                  <span class="mini-bar b2"></span>
+                  <span class="mini-bar b3"></span>
+                </div>
+                <div class="mini-lane">
+                  <span class="mini-bar b4"></span>
+                  <span class="mini-bar b5"></span>
+                </div>
+                <div class="mini-lane">
+                  <span class="mini-bar b6"></span>
+                  <span class="mini-bar b7"></span>
+                  <span class="mini-bar b8"></span>
+                </div>
+                <div class="mini-lens">
+                  <span class="mini-lens-handle left"></span>
+                  <span class="mini-lens-handle right"></span>
+                </div>
+              </div>
+              <div class="mini-minimap-footer">
+                <span class="mini-fit-pill">Fit</span>
+                <span class="mini-hint-pill">Drag lens to pan · drag edges to zoom</span>
+              </div>
+            </div>
+          </div>
+        } @else if (step.illustration === 'time_range') {
+          <div class="tour-visual visual-time-range" aria-hidden="true">
+            <div class="mini-timeline-frame">
+              <div class="mini-track-row">
+                <span class="mini-track-label">TPU:0</span>
+                <span class="mini-slice s1"></span>
+                <span class="mini-slice s2"></span>
+                <span class="mini-slice s3"></span>
+              </div>
+              <div class="mini-track-row">
+                <span class="mini-track-label">Ops</span>
+                <span class="mini-slice s4"></span>
+                <span class="mini-slice s5"></span>
+              </div>
+              <div class="mini-range range-first">
+                <span class="mini-range-pill">1.4 ms ×</span>
+              </div>
+              <div class="mini-range range-second">
+                <span class="mini-range-pill">2.1 ms ×</span>
+                <span class="mini-range-edge"></span>
+              </div>
+              <div class="mini-range-footer">
+                <span class="mini-kbd-chip">Shift + Drag</span>
+                <span class="mini-kbd-chip">Ctrl/Cmd + Z</span>
+              </div>
+            </div>
+          </div>
+        } @else if (step.illustration === 'bookmarks') {
+          <div class="tour-visual visual-bookmarks" aria-hidden="true">
+            <div class="mini-timeline-frame">
+              <div class="mini-track-row">
+                <span class="mini-track-label">TPU:0</span>
+                <span class="mini-slice s1"></span>
+                <span class="mini-slice s2"></span>
+                <span class="mini-slice s3"></span>
+              </div>
+              <div class="mini-track-row">
+                <span class="mini-track-label">Ops</span>
+                <span class="mini-slice s4"></span>
+                <span class="mini-slice s5"></span>
+              </div>
+              <div class="mini-bookmark-line">
+                <span class="mini-bookmark-badge">6.02 s ×</span>
+              </div>
+              <div class="mini-range-footer">
+                <span class="mini-kbd-chip">B</span>
+                <span class="mini-kbd-chip">Ctrl/Cmd + Z</span>
+              </div>
+            </div>
+          </div>
+        } @else if (step.illustration === 'hlo_arrows') {
+          <div class="tour-visual visual-hlo-arrows" aria-hidden="true">
+            <div class="mini-hlo-frame">
+              <svg class="mini-hlo-svg" viewBox="0 0 280 90" fill="none">
+                <!-- Matches C++ RouteDependencyArrow: teal operand arrow runs above, orange consumer arrow runs below. -->
+                <rect x="8" y="34" width="66" height="20" rx="4" class="hlo-node operand" />
+                <text x="41" y="47" text-anchor="middle" class="hlo-lbl">operand</text>
+                <rect x="104" y="34" width="72" height="20" rx="4" class="hlo-node selected" />
+                <text x="140" y="47" text-anchor="middle" class="hlo-lbl selected">fusion.55</text>
+                <rect x="206" y="34" width="66" height="20" rx="4" class="hlo-node consumer" />
+                <text x="239" y="47" text-anchor="middle" class="hlo-lbl">consumer</text>
+                <!-- Teal (#0B7285) operand arrow above the bars -->
+                <path d="M 41 34 V 18 Q 41 12 47 12 H 124 Q 130 12 130 18 V 31" class="hlo-arrow operand-arrow" />
+                <polygon points="130,34 126.5,28.5 133.5,28.5" class="hlo-arrowhead operand-head" />
+                <text x="86" y="9" text-anchor="middle" class="hlo-legend operand-text">Operand</text>
+                <!-- Orange (#D9480F) consumer arrow below the bars -->
+                <path d="M 150 54 V 70 Q 150 76 156 76 H 233 Q 239 76 239 70 V 57" class="hlo-arrow consumer-arrow" />
+                <polygon points="239,54 235.5,59.5 242.5,59.5" class="hlo-arrowhead consumer-head" />
+                <text x="195" y="87" text-anchor="middle" class="hlo-legend consumer-text">Consumer</text>
+              </svg>
+            </div>
+          </div>
+        } @else if (step.illustration === 'annotations') {
+          <div class="tour-visual visual-annotations" aria-hidden="true">
+            <div class="mini-annotations-frame">
+              <div class="mini-ann-row">
+                <span class="mini-ann-chip range">4.2 s – 7.85 s</span>
+                <span class="mini-ann-tag">Auto-synced</span>
+              </div>
+              <div class="mini-ann-row">
+                <span class="mini-ann-chip bookmark">Bookmark &#64; 6.02 s</span>
+                <span class="mini-ann-tag">Restored on reload</span>
+              </div>
+              <div class="mini-ann-kinds">
+                <span class="mini-ann-kind">Event</span>
+                <span class="mini-ann-kind">View</span>
+                <span class="mini-ann-kind">Region</span>
+                <span class="mini-ann-kind">Counter</span>
+                <span class="mini-ann-kind">Flow · JSON</span>
+              </div>
+            </div>
+          </div>
+        } @else if (step.illustration === 'nav_speed') {
+          <div class="tour-visual visual-nav-speed" aria-hidden="true">
+            <div class="mini-speed-frame">
+              <div class="mini-speed-row">
+                <span class="mini-speed-label">Pan (A/D)</span>
+                <span class="mini-speed-track">
+                  <span class="mini-speed-fill pan"></span>
+                  <span class="mini-speed-thumb pan"></span>
+                </span>
+                <span class="mini-speed-val">1.5x</span>
+              </div>
+              <div class="mini-speed-row">
+                <span class="mini-speed-label">Zoom (W/S)</span>
+                <span class="mini-speed-track">
+                  <span class="mini-speed-fill zoom"></span>
+                  <span class="mini-speed-thumb zoom"></span>
+                </span>
+                <span class="mini-speed-val">2.0x</span>
+              </div>
+              <div class="mini-speed-row">
+                <span class="mini-speed-label">Wheel</span>
+                <span class="mini-speed-track">
+                  <span class="mini-speed-fill wheel"></span>
+                  <span class="mini-speed-thumb wheel"></span>
+                </span>
+                <span class="mini-speed-val">1.0x</span>
+              </div>
+              <div class="mini-speed-toggles">
+                <span class="mini-speed-pill active">Smooth Navigation</span>
+                <span class="mini-speed-pill">Hold Acceleration</span>
+              </div>
+            </div>
+          </div>
+        }
+
+        <div class="onboarding-eyebrow-row">
+          <span class="onboarding-eyebrow">
+            {{step.eyebrow || 'New in Trace Viewer'}}
+          </span>
+          @if (step.isNew) {
+            <span class="onboarding-new-badge">NEW</span>
+          }
+        </div>
+        <div class="onboarding-title" id="feature-onboarding-title">
+          {{step.title}}
+        </div>
+        <div class="onboarding-body">
+          {{step.body}}
+          @if (step.details && step.details.length > 0) {
+            <ul class="onboarding-details">
+              @for (item of step.details; track item) {
+                <li>{{item}}</li>
+              }
+            </ul>
+          }
+          @if (step.shortcuts && step.shortcuts.length > 0) {
+            <div class="onboarding-shortcuts">
+              @for (hint of step.shortcuts; track hint.label) {
+                <span class="onboarding-shortcut-item">
+                  <span class="onboarding-shortcut-keys">
+                    @for (key of hint.keys; track $index; let last = $last) {
+                      <kbd>{{key}}</kbd>
+                      @if (!last) {
+                        <span class="onboarding-key-plus">+</span>
+                      }
+                    }
+                  </span>
+                  <span class="onboarding-shortcut-label">{{hint.label}}</span>
+                </span>
+              }
+            </div>
+          } @else if (step.shortcut) {
+            <span class="onboarding-shortcut">
+              Shortcut: <kbd>{{step.shortcut}}</kbd>
+            </span>
+          }
+        </div>
+
+        @if (step.actionLabel) {
+          <div class="onboarding-secondary-action">
+            <button
+              type="button"
+              mat-stroked-button
+              class="onboarding-action-pill"
+              (click)="triggerAction()">
+              {{step.actionLabel}}
+            </button>
+          </div>
+        }
+
+        <div class="onboarding-actions">
+          @if (activeSteps.length > 1) {
+            <button
+              type="button"
+              mat-button
+              class="onboarding-skip-btn"
+              (click)="skip()">
+              Skip
+            </button>
+          }
+          <span class="onboarding-spacer"></span>
+          @if (!isFirst) {
+            <button
+              type="button"
+              mat-stroked-button
+              class="onboarding-back-btn"
+              (click)="previous()">
+              Back
+            </button>
+          }
+          <button
+            type="button"
+            mat-flat-button
+            class="onboarding-primary-btn"
+            (click)="next()">
+            {{isLast ? 'Got it' : 'Next'}}
+          </button>
+        </div>
+        </div>
+      </div>
+    </div>
+  </div>
+}

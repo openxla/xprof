@@ -6,6 +6,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <iterator>
 #include <limits>
 #include <list>
@@ -25,6 +26,8 @@
 #include "absl/functional/function_ref.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
+#include "absl/time/clock.h"
+#include "absl/time/time.h"
 #include "absl/types/span.h"
 #include "imgui.h"
 #include "imgui_internal.h"
@@ -34,10 +37,12 @@
 #include "frontend/app/components/trace_viewer_v2/color/counter_colors.h"
 #include "frontend/app/components/trace_viewer_v2/event_data.h"
 #include "frontend/app/components/trace_viewer_v2/timeline/constants.h"
+#include "frontend/app/components/trace_viewer_v2/timeline/expanded_state_key.h"  // IWYU pragma: export
 #include "frontend/app/components/trace_viewer_v2/timeline/packed_timeline_storage.h"  // IWYU pragma: export
 #include "frontend/app/components/trace_viewer_v2/timeline/time_range.h"
 #include "frontend/app/components/trace_viewer_v2/timeline/timeline_hlo_dependencies.h"
 #include "frontend/app/components/trace_viewer_v2/timeline/track_order.h"
+#include "frontend/app/components/trace_viewer_v2/timeline/view_history.h"
 #include "frontend/app/components/trace_viewer_v2/trace_helper/trace_event.h"
 
 namespace traceviewer {
@@ -90,52 +95,6 @@ struct CounterData {
   std::string event_stats;
   CounterUnit unit = CounterUnit::kNone;
 };
-
-// Represents a stable key for identifying a group/track across data reloads.
-struct GroupKey {
-  int nesting_level = 0;
-  std::string name;
-  std::string parent_name;
-
-  bool operator==(const GroupKey& other) const {
-    return nesting_level == other.nesting_level && name == other.name &&
-           parent_name == other.parent_name;
-  }
-
-  bool operator!=(const GroupKey& other) const { return !(*this == other); }
-
-  bool operator<(const GroupKey& other) const {
-    return std::tie(nesting_level, name, parent_name) <
-           std::tie(other.nesting_level, other.name, other.parent_name);
-  }
-
-  template <typename H>
-  friend H AbslHashValue(H h, const GroupKey& k) {
-    return H::combine(std::move(h), k.nesting_level, k.name, k.parent_name);
-  }
-};
-
-// Key for preserving group expansion state across reloads, isolating sync
-// tracks from same-named async tracks.
-struct ExpandedStateKey {
-  GroupKey group;
-  bool is_async = false;
-
-  bool operator==(const ExpandedStateKey& other) const {
-    return group == other.group && is_async == other.is_async;
-  }
-
-  bool operator!=(const ExpandedStateKey& other) const {
-    return !(*this == other);
-  }
-
-  template <typename H>
-  friend H AbslHashValue(H h, const ExpandedStateKey& k) {
-    return H::combine(std::move(h), k.group, k.is_async);
-  }
-};
-
-using ExpandedStateMap = absl::flat_hash_map<ExpandedStateKey, bool>;
 
 // Represents a grouping of timeline tracks, such as processes, threads, or
 // counters.
@@ -1160,9 +1119,54 @@ class Timeline {
     return visible_range_.target();
   }
 
+  // Shows the view that the user visited before the current one, like the
+  // Back button of a browser. A view is a visible time range on which the
+  // user stayed for a moment; the ranges that a pan or a zoom only passes
+  // through are not views. Returns false if there is no earlier view.
+  bool GoToPreviousView();
+  // Shows the view that the user visited after the current one, that is,
+  // the view that `GoToPreviousView()` left. Returns false if there is no
+  // later view.
+  bool GoToNextView();
+  // Whether `GoToPreviousView()` and `GoToNextView()` would show another view.
+  bool CanGoToPreviousView() const;
+  bool CanGoToNextView() const;
+  // Replaces the clock that measures how long the user stays on a view.
+  void set_clock_for_test(absl::AnyInvocable<absl::Time()> clock) {
+    clock_ = std::move(clock);
+  }
+
   void AddSelectedTimeRange(const TimeRange& range) {
     selected_time_ranges_.push_back(range);
   }
+  // Smoothly frames `range` in the viewport (with padding for spans, or
+  // centering the current zoom level for point timestamps such as bookmarks).
+  void FocusTimeRange(const TimeRange& range);
+  // Replaces `selected_time_ranges_` without recording an undo step or emitting
+  // a change event (used by host-coordinated unified undo/redo).
+  void SetSelectedTimeRangesSilent(std::vector<TimeRange> ranges);
+  // Optional user note/label attached to a selected time range on the canvas.
+  struct LabeledTimeRange {
+    TimeRange range;
+    std::string label;
+  };
+  // Replaces all canvas labels for selected time ranges and requests a redraw.
+  void SetSelectedTimeRangeLabels(std::vector<LabeledTimeRange> labels);
+  absl::string_view GetSelectedTimeRangeLabel(const TimeRange& range) const;
+  // Restores a saved selected time range without recording an undo step or
+  // emitting a change event. Returns false if an equivalent range already
+  // exists.
+  bool RestoreSelectedTimeRange(const TimeRange& range);
+  // Removes the first selected time range matching `range` within
+  // floating-point tolerance, recording an undo step and emitting a change
+  // event.
+  bool RemoveSelectedTimeRangeByBounds(const TimeRange& range);
+  // Undoes the last user edit to `selected_time_ranges_` (adding, closing, or
+  // clearing ranges). Returns false if there is no edit to undo.
+  bool UndoSelectedTimeRangeEdit();
+  // Reapplies the last undone edit to `selected_time_ranges_`. Returns false if
+  // there is no edit to redo.
+  bool RedoSelectedTimeRangeEdit();
   const std::vector<TimeRange>& selected_time_ranges() const {
     return selected_time_ranges_;
   }
@@ -1402,6 +1406,23 @@ class Timeline {
 
   // Removes the specified bookmark.
   void RemoveBookmark(Microseconds time);
+  // Replaces `bookmarks_` without emitting a change event (used by
+  // host-coordinated unified undo/redo).
+  void SetBookmarksSilent(std::vector<Microseconds> bookmarks);
+  // Optional user note/label attached to a bookmark on the canvas.
+  struct LabeledBookmark {
+    Microseconds time;
+    std::string label;
+  };
+  // Replaces all canvas labels for bookmarks and requests a redraw.
+  void SetBookmarkLabels(std::vector<LabeledBookmark> labels);
+  absl::string_view GetBookmarkLabel(Microseconds time) const;
+  // Restores a saved bookmark without pixel-threshold deduplication or emitting
+  // a change event. Returns false if an equivalent bookmark already exists.
+  bool RestoreBookmark(Microseconds time);
+  // Removes the first bookmark matching `time` within floating-point tolerance
+  // and emits a change event.
+  bool RemoveBookmarkByTime(Microseconds time);
 
   const std::vector<Microseconds>& bookmarks() const { return bookmarks_; }
   // Enables motion in the track sidebar: expand / collapse transitions that
@@ -1685,6 +1706,11 @@ class Timeline {
 
   // Expands the minimum necessary tracks to make the event visible.
   void ExpandRelatedTracks(int event_index);
+  // Selects the counter sample nearest to `time_us` on the counter track
+  // matching `name` (preferring `pid` when given), expands its parent tracks,
+  // scrolls to it, centers the viewport, and emits `kEventSelected`.
+  bool RevealCounterSample(absl::string_view name, Microseconds time_us,
+                           std::optional<ProcessId> pid = std::nullopt);
 
   // Calculates the screen coordinates of the rectangle for an event.
   EventRect CalculateEventRect(Microseconds start, Microseconds end,
@@ -2302,7 +2328,11 @@ class Timeline {
   // prior to a layout rebuild so `RestoreScrollAnchor()` can compensate
   // `last_scroll_y_`. Returns `std::nullopt` when no concrete anchor is in
   // view.
-  std::optional<ScrollAnchor> CaptureScrollAnchor() const;
+  std::optional<ScrollAnchor> CaptureScrollAnchor() const {
+    return CaptureScrollAnchor(last_scroll_y_);
+  }
+  // Like `CaptureScrollAnchor()`, for the tracks scrolled to `scroll_y`.
+  std::optional<ScrollAnchor> CaptureScrollAnchor(Pixel scroll_y) const;
   // Restores `last_scroll_y_` after a layout rebuild using a 4-tier fallback:
   // exact track key (or visible alternate single/multi TEC layout key), parent
   // or grandparent track key, nearest preceding visible track, or clamped
@@ -2360,6 +2390,39 @@ class Timeline {
   void ShowNavigationWarningNotification(absl::string_view message);
 
  private:
+  // The number of views that `view_history_` keeps.
+  static constexpr size_t kMaxVisitedViews = 50;
+
+  // A view that the user visited.
+  struct VisitedView {
+    // The visible time range.
+    TimeRange range;
+    // The vertical scroll offset of the tracks, and the track that was at the
+    // top of them. Showing the view again scrolls to that track, wherever it
+    // is by then, or to the offset if there was no such track.
+    Pixel scroll_y = 0.0f;
+    std::optional<ScrollAnchor> scroll_anchor;
+  };
+
+  // Adds the view that the user leaves to `view_history_` if the user
+  // stayed on it long enough. Called once per frame.
+  void UpdateViewHistory();
+  // Makes the view that shows `range`, with the tracks scrolled to `scroll_y`,
+  // the current view of `view_history_`. If the current view shows `range`
+  // already, only its scroll position changes. Ignores a range that shows
+  // nothing.
+  void VisitView(const TimeRange& range, Pixel scroll_y);
+  // Shows `view`, which is the current view of `view_history_`.
+  void ShowVisitedView(const VisitedView& view);
+  // Whether the screen shows a view other than the current view of
+  // `view_history_`. Going back or forward then adds the view on screen to
+  // the history first.
+  bool IsAwayFromCurrentVisitedView() const;
+  // Emits `kViewHistoryChanged` if `CanGoToPreviousView()` or
+  // `CanGoToNextView()` has changed since the last event. Called once per
+  // frame.
+  void ReportViewHistoryChanges();
+
   // Draws the timeline ruler UI (background, horizontal line, labels, ticks).
   void DrawRulerUI(const TickInfo& info, Pixel timeline_width);
 
@@ -2678,13 +2741,28 @@ class Timeline {
   void HandleMouseDown(Pixel timeline_origin_x);
   void HandleMouseDrag(Pixel timeline_origin_x);
   void HandleMouseRelease();
+  // Returns whether releasing the left mouse button now would end a click on
+  // the timeline rather than a drag: no close button took the press, and the
+  // pointer has stayed within the click distance of where the button was
+  // pressed (if that position was recorded).
+  bool IsReleaseAClick() const;
 
-  // Helper to handle bookmark addition upon mouse release.
-  // Returns true if a bookmark was successfully added.
-  bool HandleBookmarkAddition(bool is_click);
   // Helper to handle selection or time range addition upon mouse release.
   // Returns true if a selection was made or a time range was added.
   bool HandleSelectionOrTimeRangeAddition();
+
+  // Helpers that mutate `selected_time_ranges_` in response to user actions.
+  void RecordTimeRangeUndoState();
+  void RecordTimeRangeUndoState(std::vector<TimeRange> previous_ranges);
+  void AppendSelectedTimeRange(const TimeRange& range);
+  bool RemoveSelectedTimeRange(const TimeRange& range);
+  void ToggleSelectedTimeRange(const TimeRange& range);
+  void ClearSelectedTimeRanges();
+  void ExpandGroupAndAncestors(int group_index);
+  void EmitCounterSampleSelected(int group_index, size_t sample_index,
+                                 const CounterData& data, double val) const;
+  void EmitSelectedTimeRangesChanged() const;
+  void EmitBookmarksChanged() const;
 
   // Computes the bounding time range of the active selection, handling either
   // multiple selection (via selected_event_indices_) or single selection
@@ -2703,7 +2781,12 @@ class Timeline {
 
   // Draws a generic close (x) button. Returns true if the button was clicked.
   bool DrawCloseButton(ImDrawList* draw_list, const ImVec2& button_pos,
-                       const ImRect& hover_rect);
+                       const ImRect& hover_rect,
+                       ImU32 bg_color = kCloseButtonColor,
+                       ImU32 hover_color = kCloseButtonHoverColor);
+
+  static std::string FormatOverlayPillText(absl::string_view label,
+                                           absl::string_view time_text);
 
   // Helper to calculate the timeline area.
   ImRect GetTimelineArea() const;
@@ -3358,6 +3441,20 @@ class Timeline {
   // While unchanged, suppresses unprompted post-load refetches on the overview;
   // cleared once the viewport moves or a new dataset loads.
   std::optional<TimeRange> initial_auto_visible_range_;
+  // The views on which the user stayed, for `GoToPreviousView()` and
+  // `GoToNextView()`.
+  ViewHistory<VisitedView> view_history_{kMaxVisitedViews};
+  // The target of `visible_range_` as of the last frame, and the time since
+  // which it has been the target.
+  TimeRange observed_view_ = TimeRange::Zero();
+  absl::Time observed_view_since_ = absl::InfinitePast();
+  // The vertical scroll offset of the tracks as of the last frame.
+  Pixel observed_scroll_y_ = 0.0f;
+  // What the last `kViewHistoryChanged` event said.
+  bool reported_can_go_back_ = false;
+  bool reported_can_go_forward_ = false;
+  // Tells the time for `observed_view_since_`.
+  absl::AnyInvocable<absl::Time()> clock_ = [] { return absl::Now(); };
 
   // The index of the group of the currently selected event (flame or counter),
   // or -1 if no event is selected.
@@ -3379,6 +3476,17 @@ class Timeline {
   // handled it. Releasing that press is then not a click on the timeline under
   // the button.
   bool close_button_pressed_ = false;
+  // Set by `HandleMouse()` when the left mouse button was pressed over the
+  // timeline in this frame: the x position where the timeline starts. `Draw()`
+  // starts the mouse interaction from it only after the overlay was drawn, so
+  // that a press on a close button of the overlay does not also start one.
+  std::optional<Pixel> pending_press_origin_x_;
+  // Whether the pointer has moved farther than the click distance from where
+  // the left mouse button was pressed on the timeline. Set while the button
+  // is held and kept until the next press, so that a drag which returns to
+  // its start is still a drag. Until it is set, the press can still become a
+  // click, and no time range is resized or drawn.
+  bool moved_beyond_click_distance_ = false;
 
   // Whether the user is currently dragging the mouse on the timeline.
   bool is_dragging_ = false;
@@ -3402,6 +3510,8 @@ class Timeline {
   struct TimeRangeResizingState {
     size_t range_index;
     bool is_start_edge;
+    // The range before the resize started, for undo and Escape cancellation.
+    TimeRange original_range;
   };
   std::optional<TimeRangeResizingState> time_range_resizing_state_;
 
@@ -3442,9 +3552,20 @@ class Timeline {
 
   // The index of the event to scroll to in the next Draw call.
   int event_index_to_scroll_to_ = -1;
+  // The index of the group (e.g. a counter track) to scroll to in Draw().
+  int group_index_to_scroll_to_ = -1;
 
+  // The maximum number of edits to `selected_time_ranges_` that can be undone.
+  static constexpr size_t kMaxTimeRangeUndoSteps = 50;
   std::vector<TimeRange> selected_time_ranges_;
+  // Snapshots of `selected_time_ranges_` taken before each user edit, oldest
+  // first.
+  std::deque<std::vector<TimeRange>> time_range_undo_stack_;
+  // Snapshots pushed on undo so `RedoSelectedTimeRangeEdit()` can reapply them.
+  std::deque<std::vector<TimeRange>> time_range_redo_stack_;
   std::vector<Microseconds> bookmarks_;
+  std::vector<LabeledTimeRange> selected_time_range_labels_;
+  std::vector<LabeledBookmark> bookmark_labels_;
 
   std::optional<ImVec2> selection_start_pos_;
   std::optional<ImVec2> selection_end_pos_;

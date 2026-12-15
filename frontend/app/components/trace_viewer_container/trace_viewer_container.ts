@@ -1,5 +1,4 @@
 import 'org_xprof/frontend/app/common/interfaces/window';
-import 'org_xprof/frontend/app/components/trace_viewer_v2/customization_panel';
 import 'org_xprof/frontend/app/components/trace_viewer_v2/help_dialog';
 
 import {CommonModule} from '@angular/common';
@@ -52,10 +51,21 @@ import {
   MouseModeStatusConfig,
 } from 'org_xprof/frontend/app/components/trace_viewer_v2/shortcuts';
 import {
+  type AnnotationAnchor,
   type CommentAnchor,
   CommentsPanel,
+  getThreadAnchor,
   loadOpenCommentCount,
+  loadStoredComments,
+  syncCanvasBookmarks,
+  syncCanvasTimeRanges,
 } from './comments_panel';
+import {
+  type FeatureOnboardingStep,
+  FeatureOnboardingTour,
+  filterUnseenOnboardingSteps,
+  ONBOARDING_DISABLED_STORAGE_KEY,
+} from './feature_onboarding_tour';
 import {
   type AdjacentNodeInfo,
   type AdjacentNodesResponse,
@@ -115,17 +125,22 @@ export {
 export type {
   AdjacentNodeInfo,
   AdjacentNodesResponse,
+  FeatureOnboardingStep,
   HloMiniGraph,
   HloMiniGraphEdge,
   HloMiniGraphInput,
   HloMiniGraphNode,
   HloMiniGraphNodeRole,
+  ONBOARDING_DISABLED_STORAGE_KEY,
   RightSidePanelTab,
   SelectedEventDependenciesDetail,
   ValidatedMiniGraphAdjacentNodes,
 };
 
-const DEPRECATED_STORAGE_KEYS = ['trace_viewer_timing_prompted'];
+const DEPRECATED_STORAGE_KEYS = [
+  'trace_viewer_timing_prompted',
+  'xprof_ff_enable_customization',
+];
 
 /** Default height percentage for the drawer (bottom panel). */
 export const DEFAULT_DRAWER_SIZE_PERCENT = 30;
@@ -142,7 +157,7 @@ export const COMMENTS_TAB_ID = 'comments';
 const COMMENTS_TAB: RightSidePanelTab = {
   id: COMMENTS_TAB_ID,
   icon: 'chat_bubble_outline',
-  label: 'Comments',
+  label: 'Annotations',
   badgeCount: 0,
   badgeTone: 'info',
 };
@@ -172,6 +187,19 @@ function toCommentAnchor(
       trackName: event.trackName,
     },
   };
+}
+
+/**
+ * Returns whether `event` is the browser shortcut for "find in page": Ctrl+F,
+ * or Cmd+F on macOS.
+ */
+function isFindInPageShortcut(event: KeyboardEvent): boolean {
+  return (
+    (event.ctrlKey || event.metaKey) &&
+    !event.altKey &&
+    !event.shiftKey &&
+    event.key.toLowerCase() === 'f'
+  );
 }
 
 function clearDeprecatedStorageKeys(): void {
@@ -449,6 +477,58 @@ export function isMouseModeChangedEvent(
   );
 }
 
+/** Event emitted by WASM when the user edits selected time ranges on canvas. */
+export const SELECTED_TIME_RANGES_CHANGED_EVENT_NAME =
+  'selected_time_ranges_changed';
+
+/** Detail for `selected_time_ranges_changed`. */
+export declare interface SelectedTimeRangesChangedEventDetail {
+  ranges: ReadonlyArray<{startUs: number; endUs: number}>;
+}
+
+/** Type guard for `selected_time_ranges_changed`. */
+export function isSelectedTimeRangesChangedEvent(
+  event: Event,
+): event is CustomEvent<SelectedTimeRangesChangedEventDetail> {
+  if (!(event instanceof CustomEvent) || !event.detail) return false;
+  const ranges = (event.detail as Record<string, unknown>)['ranges'];
+  return (
+    Array.isArray(ranges) &&
+    ranges.every(
+      (r) =>
+        r &&
+        typeof r === 'object' &&
+        typeof (r as Record<string, unknown>)['startUs'] === 'number' &&
+        typeof (r as Record<string, unknown>)['endUs'] === 'number',
+    )
+  );
+}
+
+/** Event emitted by WASM when the user adds or removes a bookmark on canvas. */
+export const BOOKMARKS_CHANGED_EVENT_NAME = 'bookmarks_changed';
+
+/** Detail for `bookmarks_changed`. */
+export declare interface BookmarksChangedEventDetail {
+  bookmarks: ReadonlyArray<{timeUs: number}>;
+}
+
+/** Type guard for `bookmarks_changed`. */
+export function isBookmarksChangedEvent(
+  event: Event,
+): event is CustomEvent<BookmarksChangedEventDetail> {
+  if (!(event instanceof CustomEvent) || !event.detail) return false;
+  const bookmarks = (event.detail as Record<string, unknown>)['bookmarks'];
+  return (
+    Array.isArray(bookmarks) &&
+    bookmarks.every(
+      (b) =>
+        b &&
+        typeof b === 'object' &&
+        typeof (b as Record<string, unknown>)['timeUs'] === 'number',
+    )
+  );
+}
+
 /** `localStorage` key of the mouse mode that the user chose last. */
 const MOUSE_MODE_STORAGE_KEY = 'xprof_trace_viewer_mouse_mode';
 
@@ -490,6 +570,12 @@ const TUTORIALS = Object.freeze([
 // The interval at which to rotate the tutorials.
 const TUTORIAL_ROTATION_INTERVAL_MS = 3_000;
 
+/**
+ * Duration (ms) to keep `.pulsing` on the toolbar Tour button after the tour
+ * shrinks into it, matching the CSS pulse delay (180ms) + duration (900ms).
+ */
+const TOUR_BUTTON_PULSE_MS = 1_100;
+
 declare interface TrackView extends Element {
   onEndPanScan_(event: Event): void;
   onEndSelection_(event: Event): void;
@@ -525,6 +611,7 @@ declare interface TfTraceViewer {
   imports: [
     AngularSplitModule,
     CommonModule,
+    FeatureOnboardingTour,
     KernelMinimap,
     MatIconModule,
     MatProgressBarModule,
@@ -976,12 +1063,120 @@ export class TraceViewerContainer
       ?.revealEvent?.(-1, event.name, event.startUs, event.durationUs);
   }
 
+  /** Navigates the timeline to the target described by `anchor`. */
+  locateAnnotation(anchor: AnnotationAnchor): void {
+    switch (anchor.kind) {
+      case 'event':
+        this.revealEvent(anchor.event);
+        return;
+      case 'flow':
+        this.revealEvent(
+          anchor.direction === 'incoming' ? anchor.fromEvent : anchor.toEvent,
+        );
+        return;
+      case 'detail_field':
+        this.revealEvent(anchor.event);
+        return;
+      case 'view':
+        this.traceViewerModule?.application
+          ?.instance()
+          ?.setVisibleRange?.(anchor.startUs, anchor.endUs);
+        return;
+      case 'time_range':
+      case 'region': {
+        const app = this.traceViewerModule?.application?.instance();
+        if (app?.focusTimeRange) {
+          app.focusTimeRange(anchor.startUs, anchor.endUs);
+        } else {
+          const start = Math.min(anchor.startUs, anchor.endUs);
+          const end = Math.max(anchor.startUs, anchor.endUs);
+          const pad = Math.max((end - start) * 0.15, 1);
+          app?.setVisibleRange?.(Math.max(0, start - pad), end + pad);
+        }
+        return;
+      }
+      case 'bookmark': {
+        const app = this.traceViewerModule?.application?.instance();
+        if (app?.focusTimeRange) {
+          app.focusTimeRange(anchor.timeUs, anchor.timeUs);
+        } else {
+          const halfWindow = 500;
+          app?.setVisibleRange?.(
+            Math.max(0, anchor.timeUs - halfWindow),
+            anchor.timeUs + halfWindow,
+          );
+        }
+        return;
+      }
+      case 'counter': {
+        const halfWindow = 500;
+        this.traceViewerModule?.application
+          ?.instance()
+          ?.setVisibleRange?.(
+            Math.max(0, anchor.timeUs - halfWindow),
+            anchor.timeUs + halfWindow,
+          );
+        return;
+      }
+      default: {
+        const exhaustive: never = anchor;
+        return exhaustive;
+      }
+    }
+  }
+
+  /** Removes the matching canvas primitive when deleted from the Annotations panel. */
+  onDeleteAnnotation(anchor: AnnotationAnchor): void {
+    const app = this.traceViewerModule?.application?.instance();
+    if (!app) return;
+    if (anchor.kind === 'time_range') {
+      app.removeSelectedTimeRange?.(anchor.startUs, anchor.endUs);
+    } else if (anchor.kind === 'bookmark') {
+      app.removeBookmark?.(anchor.timeUs);
+    }
+  }
+
+  /**
+   * Restores open time-range and bookmark annotations for the active session
+   * onto the WASM canvas once per session after loading reaches IDLE.
+   */
+  private restoreCanvasAnnotations(): void {
+    if (
+      !this.rightSidePanelEnabled ||
+      !this.commentsSessionId ||
+      !this.hasReachedIdle
+    ) {
+      return;
+    }
+    const app = this.traceViewerModule?.application?.instance();
+    if (!app) return;
+    if (this.restoredAnnotationsSessionId === this.commentsSessionId) return;
+    this.restoredAnnotationsSessionId = this.commentsSessionId;
+    for (const thread of loadStoredComments(this.commentsSessionId)) {
+      if (thread.resolved) continue;
+      const anchor = getThreadAnchor(thread);
+      if (anchor?.kind === 'time_range') {
+        app.restoreSelectedTimeRange?.(anchor.startUs, anchor.endUs);
+      } else if (anchor?.kind === 'bookmark') {
+        app.restoreBookmark?.(anchor.timeUs);
+      }
+    }
+  }
+
   @Input() set rawEvents(data: RawEventItem[] | null | undefined) {
     this.rawEventsDataSource.data = data ?? [];
   }
   @Input() customDrawerOpen = false;
   @Input() rightSidePanelOpen = false;
   @Input() rightSidePanelEnabled = false;
+  /** Whether to show the one-time onboarding tour for newly enabled features. */
+  @Input() enableFeatureOnboarding = false;
+  /** Whether the host provides a navigation-speed settings step in the tour. */
+  @Input() includeNavigationSpeedOnboarding = false;
+  /** Whether the host provides a trace-colors settings dialog step in the tour. */
+  @Input() includeColorPaletteOnboarding = false;
+  /** Emits the step id when the user clicks an onboarding step's action button. */
+  @Output() readonly onboardingAction = new EventEmitter<string>();
   /** Tabs of the host. They are shown after the built-in Comments tab. */
   @Input() rightSidePanelTabs: readonly RightSidePanelTab[] = [];
   @Input() activeRightSidePanelTab: string | null = null;
@@ -998,6 +1193,9 @@ export class TraceViewerContainer
   protected railTabs: readonly RightSidePanelTab[] = [COMMENTS_TAB];
   /** What a new comment is anchored to: the selected event, if there is one. */
   protected commentAnchor: CommentAnchor | null = null;
+  /** Bumped when canvas edits update stored annotations outside the panel. */
+  protected annotationsRevision = 0;
+  private restoredAnnotationsSessionId = '';
   private openCommentCount = 0;
 
   get isRightSidePanelOpen(): boolean {
@@ -1164,9 +1362,17 @@ export class TraceViewerContainer
     return getMouseModeStatusConfig(this.currentMouseMode);
   }
 
-  showTimingOnboarding = false;
+  showFeatureOnboarding = false;
+  isReplayOnboarding = false;
+  isTourButtonPulsing = false;
+  onboardingSteps: readonly FeatureOnboardingStep[] = [];
+  private hasTriggeredFeatureOnboarding = false;
+  private hasReachedIdle = false;
+  private tourButtonPulseTimer?: ReturnType<typeof setTimeout>;
   private readonly TIMING_PROMPTED_STORAGE_KEY =
     'trace_viewer_timing_prompted_v2';
+  private readonly COLOR_PALETTE_PROMPTED_STORAGE_KEY =
+    'trace_viewer_palette_prompted';
   searchQuery = '';
   hoveredEventRequest$ = new Subject<SelectedEvent>();
   search$ = new Subject<string>();
@@ -1257,6 +1463,14 @@ export class TraceViewerContainer
       MOUSE_MODE_CHANGED_EVENT_NAME,
       this.mouseModeChangedEventListener,
     );
+    window.addEventListener(
+      SELECTED_TIME_RANGES_CHANGED_EVENT_NAME,
+      this.selectedTimeRangesChangedEventListener,
+    );
+    window.addEventListener(
+      BOOKMARKS_CHANGED_EVENT_NAME,
+      this.bookmarksChangedEventListener,
+    );
     document.addEventListener(
       'fullscreenchange',
       this.fullscreenChangeEventListener,
@@ -1282,6 +1496,7 @@ export class TraceViewerContainer
   }
 
   ngOnDestroy() {
+    clearTimeout(this.tourButtonPulseTimer);
     this.stickyTitleObserver?.disconnect();
     window.removeEventListener(
       'timeline-player-redraw-request',
@@ -1306,6 +1521,14 @@ export class TraceViewerContainer
     window.removeEventListener(
       MOUSE_MODE_CHANGED_EVENT_NAME,
       this.mouseModeChangedEventListener,
+    );
+    window.removeEventListener(
+      SELECTED_TIME_RANGES_CHANGED_EVENT_NAME,
+      this.selectedTimeRangesChangedEventListener,
+    );
+    window.removeEventListener(
+      BOOKMARKS_CHANGED_EVENT_NAME,
+      this.bookmarksChangedEventListener,
     );
     document.removeEventListener(
       'fullscreenchange',
@@ -1337,6 +1560,9 @@ export class TraceViewerContainer
       // `currentMouseMode`.
       this.currentMouseMode = loadSavedMouseMode();
     }
+    if (changes['traceViewerModule']) {
+      this.restoredAnnotationsSessionId = '';
+    }
     if (
       this.useTraceViewerV2 &&
       (isEnteringV2 || changes['traceViewerModule'])
@@ -1346,6 +1572,9 @@ export class TraceViewerContainer
       this.traceViewerModule?.application
         ?.instance()
         ?.setMouseMode?.(this.currentMouseMode);
+    }
+    if (changes['enableFeatureOnboarding'] && this.enableFeatureOnboarding) {
+      this.maybeTriggerFeatureOnboarding();
     }
     if (
       changes['rightSidePanelEnabled'] &&
@@ -1377,12 +1606,16 @@ export class TraceViewerContainer
       // which includes comments that it could not store.
       changes['activeRightSidePanelTab']?.previousValue === COMMENTS_TAB_ID
     ) {
+      if (changes['commentsSessionId']) {
+        this.restoredAnnotationsSessionId = '';
+      }
       // Comments are only read from storage while the panel is enabled.
       this.setOpenCommentCount(
         this.rightSidePanelEnabled
           ? loadOpenCommentCount(this.commentsSessionId)
           : 0,
       );
+      this.restoreCanvasAnnotations();
     }
     if (changes['selectedEvent']) {
       this.commentAnchor = toCommentAnchor(this.selectedEvent);
@@ -1479,7 +1712,10 @@ export class TraceViewerContainer
     const el = event.target as HTMLElement;
     if (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA') return;
 
-    if (event.key === '/') {
+    // The browser's own find cannot see what is drawn on the canvas, so its
+    // shortcut goes to the search box as well. The help dialog keeps it.
+    const isFind = isFindInPageShortcut(event) && !this.isHelpDialogOpen();
+    if (event.key === '/' || isFind) {
       this.searchBox?.nativeElement?.focus();
       this.searchBox?.nativeElement?.select();
       event.preventDefault();
@@ -1584,6 +1820,11 @@ export class TraceViewerContainer
     }
 
     this.updateLoadingStatus(event.detail);
+    if (event.detail.status === TraceViewerV2LoadingStatus.IDLE) {
+      this.hasReachedIdle = true;
+      this.maybeTriggerFeatureOnboarding();
+      this.restoreCanvasAnnotations();
+    }
     this.cdRef.markForCheck();
   };
 
@@ -1591,6 +1832,40 @@ export class TraceViewerContainer
     if (isMouseModeChangedEvent(e)) {
       this.setMouseMode(e.detail.mouseMode);
     }
+  };
+
+  private readonly selectedTimeRangesChangedEventListener = (e: Event) => {
+    if (
+      !this.rightSidePanelEnabled ||
+      !this.commentsSessionId ||
+      !isSelectedTimeRangesChangedEvent(e)
+    ) {
+      return;
+    }
+    const updated = syncCanvasTimeRanges(
+      this.commentsSessionId,
+      e.detail.ranges,
+    );
+    this.annotationsRevision += 1;
+    this.setOpenCommentCount(updated.filter((c) => !c.resolved).length);
+    this.cdRef.markForCheck();
+  };
+
+  private readonly bookmarksChangedEventListener = (e: Event) => {
+    if (
+      !this.rightSidePanelEnabled ||
+      !this.commentsSessionId ||
+      !isBookmarksChangedEvent(e)
+    ) {
+      return;
+    }
+    const updated = syncCanvasBookmarks(
+      this.commentsSessionId,
+      e.detail.bookmarks,
+    );
+    this.annotationsRevision += 1;
+    this.setOpenCommentCount(updated.filter((c) => !c.resolved).length);
+    this.cdRef.markForCheck();
   };
 
   private readonly fullscreenChangeEventListener = () => {
@@ -1777,9 +2052,160 @@ export class TraceViewerContainer
     this.onSearchEvent('');
   }
 
-  dismissTimingOnboarding(): void {
-    this.showTimingOnboarding = false;
-    window.localStorage.setItem(this.TIMING_PROMPTED_STORAGE_KEY, 'true');
+  replayFeatureOnboarding(): void {
+    this.onboardingSteps = this.buildEnabledOnboardingSteps();
+    if (this.onboardingSteps.length === 0) return;
+    clearTimeout(this.tourButtonPulseTimer);
+    this.isTourButtonPulsing = false;
+    this.isReplayOnboarding = true;
+    this.showFeatureOnboarding = true;
+    this.cdRef.markForCheck();
+  }
+
+  onFeatureOnboardingClosed(): void {
+    this.showFeatureOnboarding = false;
+    this.isReplayOnboarding = false;
+    this.isTourButtonPulsing = true;
+    clearTimeout(this.tourButtonPulseTimer);
+    this.tourButtonPulseTimer = setTimeout(() => {
+      this.isTourButtonPulsing = false;
+      this.cdRef.markForCheck();
+    }, TOUR_BUTTON_PULSE_MS);
+    this.cdRef.markForCheck();
+  }
+
+  onFeatureOnboardingAction(step: FeatureOnboardingStep): void {
+    this.onboardingAction.emit(step.id);
+  }
+
+  private maybeTriggerFeatureOnboarding(): void {
+    if (
+      !this.hasReachedIdle ||
+      !this.useTraceViewerV2 ||
+      !this.enableFeatureOnboarding ||
+      this.hasTriggeredFeatureOnboarding
+    ) {
+      return;
+    }
+    this.hasTriggeredFeatureOnboarding = true;
+    if (this.onboardingSteps.length === 0) {
+      this.onboardingSteps = this.buildEnabledOnboardingSteps();
+    }
+    if (filterUnseenOnboardingSteps(this.onboardingSteps).length > 0) {
+      this.showFeatureOnboarding = true;
+    }
+  }
+
+  /**
+   * Builds the ordered onboarding steps for features that are active in this
+   * session. Steps are registered by each feature's default-on launch CL.
+   */
+  protected buildEnabledOnboardingSteps(): FeatureOnboardingStep[] {
+    const steps: FeatureOnboardingStep[] = [];
+    if (this.enableMinimap && !this.projectedMinimap) {
+      steps.push({
+        id: 'minimap',
+        eyebrow: 'Overview Minimap',
+        isNew: true,
+        title: 'Overview Minimap',
+        body: 'Drag the lens to pan, drag its edges to zoom, or click Fit to reset to the full timeline.',
+        placement: 'bottom',
+        targetSelector: 'kernel-minimap',
+        illustration: 'minimap',
+      });
+    }
+    if (this.rightSidePanelEnabled) {
+      steps.push({
+        id: 'right_side_panel',
+        eyebrow: 'Annotations',
+        isNew: true,
+        title: 'Right Side Panel & Annotations',
+        body: 'Use the companion rail on the right to open the Annotations panel and keep notes on events, time ranges, and bookmarks.',
+        placement: 'left',
+        targetSelector:
+          '.rsp-rail-btn[aria-label="Annotations"], .rsp-rail-btn[aria-label="Comments"]',
+        spotlightPadding: 8,
+      });
+    }
+    if (this.readFeatureFlag('enable_hlo_dependency_arrows')) {
+      steps.push({
+        id: 'hlo_dependency_arrows',
+        eyebrow: 'HLO Dependencies',
+        isNew: true,
+        title: 'HLO Dependency Arrows',
+        body: 'Click an XLA op to see teal arrows from its operands above and orange arrows to its consumers below.',
+        placement: 'bottom',
+        illustration: 'hlo_arrows',
+      });
+    }
+    if (this.readFeatureFlag('enable_track_management')) {
+      steps.push({
+        id: 'track_management',
+        eyebrow: 'Track Controls',
+        title: 'Expand/Collapse All & Track Controls',
+        body: 'Use the ALL header at the top to expand or collapse all processes, and drag the column divider to resize track names. Hover any process row to pin, hide, or drag to reorder it.',
+        placement: 'right',
+        targetSelector: '.canvas-container canvas, canvas',
+        spotlightRegion: 'left-labels',
+      });
+    }
+    if (this.readFeatureFlag('bookmarks')) {
+      steps.push({
+        id: 'bookmarks',
+        eyebrow: 'Bookmarks',
+        isNew: true,
+        title: 'Bookmarks',
+        body: 'Hover over the timeline and press B to drop a vertical bookmark at that timestamp. Click its × button to remove it.',
+        shortcut: 'B',
+        placement: 'bottom',
+        illustration: 'bookmarks',
+      });
+    }
+    steps.push({
+      id: 'timing_measure',
+      eyebrow: 'Measure Mode',
+      title: 'Measure Multi Time Ranges',
+      body: 'Click and drag on the timeline to measure multiple time ranges, and drag any edge to resize.',
+      shortcuts: [
+        {label: 'Measure', keys: ['4']},
+        {label: 'Any mode', keys: ['Shift', 'Drag']},
+        {label: 'Undo', keys: ['Ctrl/Cmd', 'Z']},
+        {label: 'Redo', keys: ['Ctrl/Cmd', 'Shift', 'Z']},
+      ],
+      placement: 'bottom',
+      targetSelector: 'button[aria-label="Measure mode"]',
+      spotlightPadding: 8,
+      illustration: 'time_range',
+      legacySeenKey: this.TIMING_PROMPTED_STORAGE_KEY,
+    });
+    if (this.includeNavigationSpeedOnboarding) {
+      steps.push({
+        id: 'navigation_speed',
+        eyebrow: 'Navigation Speed',
+        title: 'Adjust Pan & Zoom Speed',
+        body: 'Tune panning speed (A/D), keyboard & wheel zoom speed, smooth navigation, and key-hold acceleration in Settings.',
+        shortcuts: [{label: 'Settings', keys: [';']}],
+        placement: 'bottom',
+        targetSelector: 'button[aria-label="Settings"]',
+        spotlightPadding: 8,
+        illustration: 'nav_speed',
+        actionLabel: 'Open Speed Settings',
+      });
+    }
+    if (this.includeColorPaletteOnboarding) {
+      steps.push({
+        id: 'color_palette',
+        eyebrow: 'Trace Colors',
+        title: 'Updated Trace Colors',
+        body: 'We refreshed the Trace Viewer colors for better clarity. You can switch back to the V1 classics anytime in Settings.',
+        placement: 'bottom',
+        targetSelector: 'button[aria-label="Settings"]',
+        spotlightPadding: 8,
+        actionLabel: 'Open Settings',
+        legacySeenKey: this.COLOR_PALETTE_PROMPTED_STORAGE_KEY,
+      });
+    }
+    return steps;
   }
 
   blurActiveElement(): void {
@@ -1796,14 +2222,6 @@ export class TraceViewerContainer
     if (this.useTraceViewerV2) {
       this.traceViewerModule?.application.instance().setMouseMode(mode);
       saveMouseMode(mode);
-    }
-    if (mode === MouseMode.TIMING) {
-      const prompted = window.localStorage.getItem(
-        this.TIMING_PROMPTED_STORAGE_KEY,
-      );
-      if (!prompted) {
-        this.showTimingOnboarding = true;
-      }
     }
     // Sync focus to the corresponding button
     switch (mode) {
@@ -1923,11 +2341,11 @@ export class TraceViewerContainer
     this.searchResultCountText = formatSearchResultCount(index, count);
   }
 
-  openCustomizationPanel(): void {
-    const panel = this.el.nativeElement.querySelector(
-      'trace-viewer-customization-panel',
-    ) as {openDialog?: () => void} | null;
-    panel?.openDialog?.();
+  private isHelpDialogOpen(): boolean {
+    const dialog = this.el.nativeElement.querySelector(
+      'trace-viewer-help-dialog',
+    ) as (HTMLElement & {open?: boolean}) | null;
+    return dialog?.open === true;
   }
 
   openHelpDialog(): void {

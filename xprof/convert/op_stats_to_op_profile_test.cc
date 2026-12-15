@@ -607,6 +607,44 @@ TEST(OpStatsToOpProfileTest,
   }
 }
 
+TEST(OpStatsToOpProfileTest, DeterministicTieBreakingForEqualMetrics) {
+  OpStats op_stats;
+  PerfEnv& perf_env = *op_stats.mutable_perf_env();
+  perf_env.set_peak_tera_flops_per_second(10.0);
+  perf_env.add_peak_bws_giga_bytes_per_second(100.0);
+  perf_env.add_peak_bws_giga_bytes_per_second(100.0);
+  perf_env.add_peak_bws_giga_bytes_per_second(100.0);
+
+  OpMetricsDb& db = *op_stats.mutable_device_op_metrics_db();
+  db.set_total_time_ps(1000);
+  db.set_total_op_time_ps(1000);
+
+  // Two fusion ops with equal time, inserted in reverse name order, and fused
+  // children with equal (zero) flops inserted in reverse name order.
+  OpMetrics fusion_b = CreateOpMetrics("fusion.2", 500, "loop fusion");
+  *fusion_b.mutable_children()->add_metrics_db() =
+      CreateOpMetrics("op_z", 0, "bitcast");
+  *fusion_b.mutable_children()->add_metrics_db() =
+      CreateOpMetrics("op_a", 0, "bitcast");
+  *db.add_metrics_db() = fusion_b;
+
+  OpMetrics fusion_a = CreateOpMetrics("fusion.1", 500, "loop fusion");
+  *db.add_metrics_db() = fusion_a;
+
+  op_profile::Profile profile;
+  ConvertOpStatsToOpProfile(op_stats, HardwareType::TPU, profile, 100,
+                            OpProfileGrouping::kByCategory);
+
+  ASSERT_EQ(profile.by_category().children_size(), 1);
+  const Node& category = profile.by_category().children(0);
+  ASSERT_EQ(category.children_size(), 2);
+  EXPECT_EQ(category.children(0).name(), "fusion.1");
+  EXPECT_EQ(category.children(1).name(), "fusion.2");
+  ASSERT_EQ(category.children(1).children_size(), 2);
+  EXPECT_EQ(category.children(1).children(0).name(), "op_a");
+  EXPECT_EQ(category.children(1).children(1).name(), "op_z");
+}
+
 }  // namespace
 }  // namespace profiler
 }  // namespace tensorflow

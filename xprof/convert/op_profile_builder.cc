@@ -16,9 +16,11 @@ limitations under the License.
 #include "xprof/convert/op_profile_builder.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <string>
+#include <tuple>
 #include <vector>
 
 #include "absl/base/nullability.h"
@@ -147,18 +149,32 @@ void SortAndPruneChildren(int k, int level, Node* root) {
   k = level > 0 ? root->children_size() : k;
 
   if (root->children_size() > 1) {
-    if (root->has_xla() && IsFusion(root->xla().category())) {
-      // Sort the children under fusion node by raw flops.
-      *root->mutable_children() =
-          TopKChildren(root, k, [](const Node* a, const Node* b) {
-            return a->metrics().raw_flops() > b->metrics().raw_flops();
-          }).children();
-    } else {
-      *root->mutable_children() =
-          TopKChildren(root, k, [](const Node* a, const Node* b) {
-            return a->metrics().raw_time() > b->metrics().raw_time();
-          }).children();
-    }
+    const bool sort_by_flops =
+        root->has_xla() && IsFusion(root->xla().category());
+    *root->mutable_children() =
+        TopKChildren(root, k, [sort_by_flops](const Node* a, const Node* b) {
+          const double metric_a = sort_by_flops ? a->metrics().raw_flops()
+                                                : a->metrics().raw_time();
+          const double metric_b = sort_by_flops ? b->metrics().raw_flops()
+                                                : b->metrics().raw_time();
+          const bool a_is_nan = std::isnan(metric_a);
+          const bool b_is_nan = std::isnan(metric_b);
+          if (a_is_nan != b_is_nan) {
+            return !a_is_nan;
+          }
+          if (!a_is_nan) {
+            if (metric_a > metric_b) {
+              return true;
+            }
+            if (metric_b > metric_a) {
+              return false;
+            }
+          }
+          return std::forward_as_tuple(a->name(), a->xla().expression(),
+                                       a->xla().program_id()) <
+                 std::forward_as_tuple(b->name(), b->xla().expression(),
+                                       b->xla().program_id());
+        }).children();
   }
 }
 

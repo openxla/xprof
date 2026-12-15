@@ -1125,6 +1125,9 @@ class Timeline {
   // Animation is useful for smoothing out transitions caused by user actions
   // like zooming to a selection.
   void SetVisibleRange(const TimeRange& range, bool animate = false);
+  // Animates to `range` (clamped to the loaded data range, without extra
+  // padding) and emits `kViewportChanged` so the host URL/state stays in sync.
+  void ShowTimeRange(TimeRange range);
   const TimeRange& visible_range() const { return *visible_range_; }
   const TimeRange& visible_range_target() const {
     return visible_range_.target();
@@ -1152,6 +1155,17 @@ class Timeline {
   void AddSelectedTimeRange(const TimeRange& range) {
     selected_time_ranges_.push_back(range);
   }
+  // Smoothly frames `range` in the viewport (with padding for spans, or
+  // centering the current zoom level for point timestamps such as bookmarks).
+  void FocusTimeRange(const TimeRange& range);
+  // Silently restores a saved selected time range without emitting a change
+  // event, clearing existing undo/redo history when a range is added. Returns
+  // false if an equivalent range already exists.
+  bool RestoreSelectedTimeRange(const TimeRange& range);
+  // Silently removes all selected time ranges matching `range` within
+  // floating-point tolerance without emitting a change event, clearing existing
+  // undo/redo history when any range is removed.
+  bool RemoveSelectedTimeRangeByBounds(const TimeRange& range);
   // Undoes the last user edit to `selected_time_ranges_` (adding, closing, or
   // clearing ranges). Returns false if there is no edit to undo.
   bool UndoSelectedTimeRangeEdit();
@@ -1411,6 +1425,12 @@ class Timeline {
 
   // Removes the specified bookmark.
   void RemoveBookmark(Microseconds time);
+  // Restores a saved bookmark without pixel-threshold deduplication or emitting
+  // a change event. Returns false if an equivalent bookmark already exists.
+  bool RestoreBookmark(Microseconds time);
+  // Silently removes all bookmarks matching `time` within floating-point
+  // tolerance without emitting a change event.
+  bool RemoveBookmarkByTime(Microseconds time);
 
   const std::vector<Microseconds>& bookmarks() const { return bookmarks_; }
   // Enables motion in the track sidebar: expand / collapse transitions that
@@ -2821,6 +2841,19 @@ class Timeline {
   void ToggleSelectedTimeRange(const TimeRange& range);
   void ClearSelectedTimeRanges();
 
+  // Notifies JS hosts (such as the Annotations panel) of user-driven edits to
+  // `selected_time_ranges_` or `bookmarks_` (add, remove, clear, undo, redo,
+  // and edge-resize commit). Programmatic dataset resets (`ResetForNewDataset`)
+  // and test-only/restoration helpers (`AddSelectedTimeRange`) intentionally
+  // skip these notifications so switching datasets or restoring state is not
+  // echoed back as a user edit. When `resized_range` is set (old -> new bounds
+  // from an edge-resize commit), the payload includes `resizedRange` so hosts
+  // can update an existing noted range in place even across edge crossovers.
+  void EmitSelectedTimeRangesChanged(
+      std::optional<std::pair<TimeRange, TimeRange>> resized_range =
+          std::nullopt) const;
+  void EmitBookmarksChanged() const;
+
   // Computes the bounding time range of the active selection, handling either
   // multiple selection (via selected_event_indices_) or single selection
   // (via selected_event_index_). Returns std::nullopt if no event is selected.
@@ -3613,6 +3646,8 @@ class Timeline {
 
   // The maximum number of edits to `selected_time_ranges_` that can be undone.
   static constexpr size_t kMaxTimeRangeUndoSteps = 50;
+  // Tolerance in microseconds when matching stored overlay ranges/bookmarks.
+  static constexpr Microseconds kOverlayMatchTolerance = 1e-6;
   std::vector<TimeRange> selected_time_ranges_;
   // Snapshots of `selected_time_ranges_` taken before each user edit, oldest
   // first.

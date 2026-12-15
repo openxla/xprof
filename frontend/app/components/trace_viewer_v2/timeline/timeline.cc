@@ -2819,6 +2819,13 @@ void Timeline::SetVisibleRange(const TimeRange& range, bool animate) {
   if (redraw_callback_) redraw_callback_();
 }
 
+void Timeline::ShowTimeRange(TimeRange range) {
+  if (data_time_range_.duration() <= 0.0) return;
+  ConstrainTimeRange(range);
+  SetVisibleRange(range, /*animate=*/true);
+  EmitViewportChanged(range);
+}
+
 bool Timeline::IsValidViewRange(const TimeRange& range) {
   return std::isfinite(range.start()) && std::isfinite(range.end()) &&
          range.duration() > 0.0;
@@ -9418,6 +9425,7 @@ bool Timeline::IsReleaseAClick() const {
 
 void Timeline::HandleMouseRelease() {
   if (ImGui::IsMouseReleased(0)) {
+    std::optional<std::pair<TimeRange, TimeRange>> resized_range;
     if (HasMovedBeyondClickDistance() &&
         time_range_resizing_state_.has_value() &&
         time_range_resizing_state_->range_index <
@@ -9426,8 +9434,12 @@ void Timeline::HandleMouseRelease() {
       if (selected_time_ranges_[idx] !=
           time_range_resizing_state_->original_range) {
         std::vector<TimeRange> previous = selected_time_ranges_;
-        previous[idx] = time_range_resizing_state_->original_range;
+        const TimeRange original_range =
+            time_range_resizing_state_->original_range;
+        previous[idx] = original_range;
         RecordTimeRangeUndoState(std::move(previous));
+        resized_range =
+            std::make_pair(original_range, selected_time_ranges_[idx]);
       }
     }
     is_dragging_ = false;
@@ -9437,6 +9449,9 @@ void Timeline::HandleMouseRelease() {
     // starts even if no follow-up Draw() runs before the next navigation.
     if (observed_view_during_drag_) {
       UpdateViewHistory();
+    }
+    if (resized_range.has_value()) {
+      EmitSelectedTimeRangesChanged(resized_range);
     }
 
     HandleSelectionOrTimeRangeAddition();
@@ -9554,6 +9569,126 @@ bool Timeline::StepTimeRangeHistory(
       (is_selecting_ && mouse_mode_ != MouseMode::kSelect)) {
     CancelActiveMouseInteraction();
   }
+  std::optional<std::pair<TimeRange, TimeRange>> resized_range;
+  const std::vector<TimeRange>& previous = to_stack.back();
+  if (previous.size() == selected_time_ranges_.size()) {
+    size_t diff_count = 0;
+    size_t diff_idx = 0;
+    for (size_t i = 0; i < previous.size(); ++i) {
+      if (previous[i] != selected_time_ranges_[i]) {
+        ++diff_count;
+        diff_idx = i;
+      }
+    }
+    if (diff_count == 1) {
+      resized_range =
+          std::make_pair(previous[diff_idx], selected_time_ranges_[diff_idx]);
+    }
+  }
+  EmitSelectedTimeRangesChanged(resized_range);
+  if (redraw_callback_) redraw_callback_();
+  return true;
+}
+
+void Timeline::FocusTimeRange(const TimeRange& range) {
+  if (!std::isfinite(range.start()) || !std::isfinite(range.end())) return;
+  if (data_time_range_.duration() <= 0.0) return;
+  const Microseconds start = std::min(range.start(), range.end());
+  const Microseconds end = std::max(range.start(), range.end());
+  const Microseconds duration = end - start;
+  TimeRange target;
+  if (duration > 0.0) {
+    const Microseconds pad = duration * 0.15;
+    target = TimeRange(start - pad, end + pad);
+  } else {
+    const Microseconds current_dur = visible_range_.target().duration();
+    const Microseconds half = current_dur > 0.0 ? current_dur * 0.5 : 500.0;
+    const Microseconds center =
+        std::clamp(start, data_time_range_.start(), data_time_range_.end());
+    target = TimeRange(center - half, center + half);
+  }
+  ConstrainTimeRange(target);
+  SetVisibleRange(target, /*animate=*/true);
+  EmitViewportChanged(target);
+}
+
+namespace {
+
+bool MatchesOverlayRange(const TimeRange& a, const TimeRange& b,
+                         Microseconds tolerance) {
+  return std::abs(a.start() - b.start()) <= tolerance &&
+         std::abs(a.end() - b.end()) <= tolerance;
+}
+
+bool HasCommittedRangeMatching(
+    absl::Span<const TimeRange> ranges, const TimeRange& target,
+    Microseconds tolerance,
+    std::optional<std::pair<size_t, TimeRange>> active_resize) {
+  for (size_t i = 0; i < ranges.size(); ++i) {
+    const TimeRange candidate =
+        (active_resize.has_value() && active_resize->first == i)
+            ? active_resize->second
+            : ranges[i];
+    if (MatchesOverlayRange(candidate, target, tolerance)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+}  // namespace
+
+bool Timeline::RestoreSelectedTimeRange(const TimeRange& range) {
+  if (!std::isfinite(range.start()) || !std::isfinite(range.end())) {
+    return false;
+  }
+  const TimeRange normalized(std::min(range.start(), range.end()),
+                             std::max(range.start(), range.end()));
+  if (normalized.duration() <= 0.0) return false;
+  const auto active_resize =
+      time_range_resizing_state_.has_value()
+          ? std::make_optional(
+                std::make_pair(time_range_resizing_state_->range_index,
+                               time_range_resizing_state_->original_range))
+          : std::nullopt;
+  if (HasCommittedRangeMatching(selected_time_ranges_, normalized,
+                                kOverlayMatchTolerance, active_resize)) {
+    return false;
+  }
+  CancelTimeRangeResize();
+  selected_time_ranges_.push_back(normalized);
+  time_range_undo_stack_.clear();
+  time_range_redo_stack_.clear();
+  if (redraw_callback_) redraw_callback_();
+  return true;
+}
+
+bool Timeline::RemoveSelectedTimeRangeByBounds(const TimeRange& range) {
+  if (!std::isfinite(range.start()) || !std::isfinite(range.end())) {
+    return false;
+  }
+  const TimeRange normalized(std::min(range.start(), range.end()),
+                             std::max(range.start(), range.end()));
+  const auto active_resize =
+      time_range_resizing_state_.has_value()
+          ? std::make_optional(
+                std::make_pair(time_range_resizing_state_->range_index,
+                               time_range_resizing_state_->original_range))
+          : std::nullopt;
+  if (!HasCommittedRangeMatching(selected_time_ranges_, normalized,
+                                 kOverlayMatchTolerance, active_resize)) {
+    return false;
+  }
+  CancelTimeRangeResize();
+  const auto new_end = std::remove_if(
+      selected_time_ranges_.begin(), selected_time_ranges_.end(),
+      [&](const TimeRange& r) {
+        return MatchesOverlayRange(r, normalized, kOverlayMatchTolerance);
+      });
+  if (new_end == selected_time_ranges_.end()) return false;
+  selected_time_ranges_.erase(new_end, selected_time_ranges_.end());
+  time_range_undo_stack_.clear();
+  time_range_redo_stack_.clear();
   if (redraw_callback_) redraw_callback_();
   return true;
 }
@@ -9578,6 +9713,7 @@ void Timeline::AppendSelectedTimeRange(const TimeRange& range) {
   CancelTimeRangeResize();
   RecordTimeRangeUndoState();
   selected_time_ranges_.push_back(range);
+  EmitSelectedTimeRangesChanged();
 }
 
 bool Timeline::RemoveSelectedTimeRange(const TimeRange& range) {
@@ -9586,6 +9722,7 @@ bool Timeline::RemoveSelectedTimeRange(const TimeRange& range) {
   if (it == selected_time_ranges_.end()) return false;
   RecordTimeRangeUndoState();
   selected_time_ranges_.erase(it);
+  EmitSelectedTimeRangesChanged();
   return true;
 }
 
@@ -9600,6 +9737,50 @@ void Timeline::ClearSelectedTimeRanges() {
   if (selected_time_ranges_.empty()) return;
   RecordTimeRangeUndoState();
   selected_time_ranges_.clear();
+  EmitSelectedTimeRangesChanged();
+}
+
+void Timeline::EmitSelectedTimeRangesChanged(
+    std::optional<std::pair<TimeRange, TimeRange>> resized_range) const {
+  if (!event_callback_) return;
+  std::vector<EventData> ranges;
+  ranges.reserve(selected_time_ranges_.size());
+  for (const TimeRange& r : selected_time_ranges_) {
+    EventData item;
+    item.try_emplace(std::string(kSelectedTimeRangeStart), r.start());
+    item.try_emplace(std::string(kSelectedTimeRangeEnd), r.end());
+    ranges.push_back(std::move(item));
+  }
+  EventData payload;
+  payload.try_emplace(std::string(kSelectedTimeRangesList), std::move(ranges));
+  if (resized_range.has_value()) {
+    EventData resized;
+    resized.try_emplace(std::string(kSelectedTimeRangeResizedFromStart),
+                        resized_range->first.start());
+    resized.try_emplace(std::string(kSelectedTimeRangeResizedFromEnd),
+                        resized_range->first.end());
+    resized.try_emplace(std::string(kSelectedTimeRangeResizedToStart),
+                        resized_range->second.start());
+    resized.try_emplace(std::string(kSelectedTimeRangeResizedToEnd),
+                        resized_range->second.end());
+    payload.try_emplace(std::string(kSelectedTimeRangeResized),
+                        std::move(resized));
+  }
+  event_callback_(kSelectedTimeRangesChanged, payload);
+}
+
+void Timeline::EmitBookmarksChanged() const {
+  if (!event_callback_) return;
+  std::vector<EventData> items;
+  items.reserve(bookmarks_.size());
+  for (const Microseconds b : bookmarks_) {
+    EventData item;
+    item.try_emplace(std::string(kBookmarkTime), b);
+    items.push_back(std::move(item));
+  }
+  EventData payload;
+  payload.try_emplace(std::string(kBookmarksList), std::move(items));
+  event_callback_(kBookmarksChanged, payload);
 }
 
 ImRect Timeline::GetTimelineArea() const {
@@ -10596,6 +10777,7 @@ void Timeline::AddBookmark(Microseconds time) {
   if (it == bookmarks_.end()) {
     bookmarks_.push_back(time);
     absl::c_sort(bookmarks_);
+    EmitBookmarksChanged();
     if (redraw_callback_) redraw_callback_();
   }
 }
@@ -10605,8 +10787,33 @@ void Timeline::RemoveBookmark(Microseconds time) {
   auto it = absl::c_find(bookmarks_, time);
   if (it != bookmarks_.end()) {
     bookmarks_.erase(it);
+    EmitBookmarksChanged();
     if (redraw_callback_) redraw_callback_();
   }
+}
+
+bool Timeline::RestoreBookmark(Microseconds time) {
+  if (!bookmarks_enabled_ || !std::isfinite(time)) return false;
+  const bool exists = absl::c_any_of(bookmarks_, [&](Microseconds b) {
+    return std::abs(b - time) <= kOverlayMatchTolerance;
+  });
+  if (exists) return false;
+  bookmarks_.push_back(time);
+  absl::c_sort(bookmarks_);
+  if (redraw_callback_) redraw_callback_();
+  return true;
+}
+
+bool Timeline::RemoveBookmarkByTime(Microseconds time) {
+  if (!bookmarks_enabled_ || !std::isfinite(time)) return false;
+  const auto new_end =
+      std::remove_if(bookmarks_.begin(), bookmarks_.end(), [&](Microseconds b) {
+        return std::abs(b - time) <= kOverlayMatchTolerance;
+      });
+  if (new_end == bookmarks_.end()) return false;
+  bookmarks_.erase(new_end, bookmarks_.end());
+  if (redraw_callback_) redraw_callback_();
+  return true;
 }
 
 void Timeline::set_track_reordering_enabled(bool enabled) {

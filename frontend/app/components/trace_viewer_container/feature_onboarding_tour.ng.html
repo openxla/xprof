@@ -1,5 +1,10 @@
 @if (currentStep; as step) {
-  <div #tourRoot class="tour-root" popover="manual">
+  <div
+    #tourRoot
+    class="tour-root"
+    popover="manual"
+    [class.closing]="closing"
+    [attr.inert]="closing ? '' : null">
     <span class="sr-only" aria-live="polite">
       @if (activeSteps.length > 1) {
         Step {{currentIndex + 1}} of {{activeSteps.length}}:
@@ -30,6 +35,8 @@
       [style.left.px]="cardLayout.left"
       [style.top.px]="cardLayout.top"
       [style.--arrow-offset.px]="cardLayout.arrowOffset"
+      [style.--close-tx.px]="closeTranslateX"
+      [style.--close-ty.px]="closeTranslateY"
       role="dialog"
       aria-modal="false"
       [attr.aria-labelledby]="titleId"
@@ -39,6 +46,7 @@
       }
 
       <div class="card-surface">
+        <div class="card-content">
         <div class="onboarding-header">
           @if (activeSteps.length > 1) {
             <div class="progress-track" aria-hidden="true">
@@ -381,6 +389,7 @@
             (click)="next()">
             {{isLast ? 'Got it' : 'Next'}}
           </button>
+        </div>
         </div>
       </div>
     </div>

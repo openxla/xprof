@@ -1,10 +1,13 @@
 #include "xprof/convert/model_tracker.h"
 
+#include <cstddef>
 #include <string>
 
+#include "absl/strings/ascii.h"
 #include "absl/strings/match.h"
 #include "absl/strings/str_split.h"
 #include "absl/strings/string_view.h"
+#include "absl/strings/strip.h"
 #include "xla/service/hlo.pb.h"
 #include "xla/tsl/profiler/convert/xla_op_utils.h"
 #include "xla/tsl/profiler/utils/tf_op_utils.h"
@@ -25,6 +28,42 @@ bool IsBertTfOp(absl::string_view op_name) {
 
 bool IsLambTfOp(absl::string_view op_name) {
   return absl::StrContains(op_name, "LAMB");
+}
+
+bool IsPyTorchAutogradBackwardScope(absl::string_view scope) {
+  // Matches PyTorch C++ autograd node names like "AddmmBackward0" while
+  // rejecting inference module names like "BackwardLSTM" or "[BackwardBlock]".
+  size_t digit_count = 0;
+  while (digit_count < scope.size() &&
+         absl::ascii_isdigit(scope[scope.size() - 1 - digit_count])) {
+    ++digit_count;
+  }
+  if (digit_count == 0) return false;
+  absl::string_view without_digits =
+      scope.substr(0, scope.size() - digit_count);
+  constexpr absl::string_view kBackwardSuffix = "Backward";
+  return without_digits.size() > kBackwardSuffix.size() &&
+         absl::EndsWith(without_digits, kBackwardSuffix);
+}
+
+bool IsPyTorchFusedOptimizerScope(absl::string_view scope) {
+  absl::string_view base =
+      absl::StripSuffix(absl::StripPrefix(scope, "_"), "_");
+  return base == "fused_adam" || base == "fused_adamw" || base == "fused_sgd" ||
+         base == "fused_adagrad";
+}
+
+bool IsPyTorchTrainingOpName(absl::string_view op_name) {
+  for (absl::string_view scope : absl::StrSplit(op_name, '/')) {
+    scope = absl::StripSuffix(scope, ":");
+    if (absl::EndsWith(scope, "_backward") ||
+        absl::StrContains(scope, "_backward_") ||
+        IsPyTorchFusedOptimizerScope(scope) ||
+        IsPyTorchAutogradBackwardScope(scope)) {
+      return true;
+    }
+  }
+  return false;
 }
 
 }  // namespace
@@ -70,6 +109,11 @@ void ModelTracker::ProcessJaxOp(absl::string_view op_name,
   }
 }
 
+void ModelTracker::ProcessPyTorchOp(absl::string_view op_name,
+                                    absl::string_view op_type) {
+  has_pytorch_training_op_ = true;
+}
+
 void ModelTracker::ProcessOpName(absl::string_view op_name) {
   if (!has_bert_tf_op_ && IsBertTfOp(op_name)) {
     has_bert_tf_op_ = true;
@@ -89,7 +133,7 @@ bool ModelTracker::IsTraining() const { return HasGradients(); }
 
 bool ModelTracker::HasGradients() const {
   return has_tf_gradients_op_ || has_tf_gradient_tape_op_ ||
-         has_jax_transpose_namescope_;
+         has_jax_transpose_namescope_ || has_pytorch_training_op_;
 }
 
 ModelTracker::Framework ModelTracker::GetFramework() const {
@@ -126,6 +170,8 @@ void ModelTracker::ProcessOp(absl::string_view op_name,
                              absl::string_view op_type) {
   if (IsTfOpType(op_type) && IsTfOpName(op_name)) {
     ProcessTfOp(op_name, op_type);
+  } else if (IsPyTorchTrainingOpName(op_name)) {
+    ProcessPyTorchOp(op_name, op_type);
   } else if (IsJaxOpNameAndType(op_name, op_type)) {
     ProcessJaxOp(op_name, op_type);
   } else if (op_type.empty()) {

@@ -66,6 +66,8 @@ class ModelTracker {
                            absl::string_view op_type);
   virtual void ProcessJaxOp(absl::string_view op_name,
                             absl::string_view op_type = "");
+  virtual void ProcessPyTorchOp(absl::string_view op_name,
+                                absl::string_view op_type = "");
 
   // TensorFlow
   bool has_tf_op_ = false;
@@ -84,6 +86,9 @@ class ModelTracker {
   // JAX
   bool has_jax_op_ = false;
   bool has_jax_transpose_namescope_ = false;
+
+  // PyTorch
+  bool has_pytorch_training_op_ = false;
 
   // XLA
   bool has_all_reduce_op_ = false;

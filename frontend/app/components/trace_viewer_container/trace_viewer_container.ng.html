@@ -109,23 +109,9 @@
           [attr.aria-checked]="currentMouseMode === MouseMode.TIMING"
           (click)="setMouseMode(MouseMode.TIMING)"
           matTooltip="Measure (4)"
-          [matTooltipDisabled]="showTimingOnboarding"
           aria-label="Measure mode">
           <mat-icon fontSet="material-symbols-outlined" aria-hidden="true">fit_width</mat-icon>
         </button>
-        <!-- Coach Mark Bubble -->
-        <div *ngIf="showTimingOnboarding" class="coach-mark-bubble" role="dialog" aria-labelledby="coach-mark-title">
-          <div class="coach-mark-title" id="coach-mark-title">Measure mode</div>
-          <div class="coach-mark-content">
-            Click and drag on the timeline to measure a time range. In other modes, hold <kbd>Shift</kbd> while you drag or click to measure.
-            <br><br>Tip: Press <kbd>4</kbd> to switch to this mode.
-          </div>
-          <div class="coach-mark-actions">
-            <button type="button" mat-button class="coach-mark-button" (click)="dismissTimingOnboarding()">Got it</button>
-          </div>
-          <!-- Arrow -->
-          <div class="coach-mark-arrow"></div>
-        </div>
       </div>
     </div>
 
@@ -189,8 +175,6 @@
       <span class="loading-status">{{loadingStatusText}}</span>
     </div>
 
-    <trace-viewer-customization-panel></trace-viewer-customization-panel>
-
     <div class="toolbar-trailing-actions">
       <button
         type="button"
@@ -205,6 +189,9 @@
         <mat-icon fontSet="material-symbols-outlined" aria-hidden="true">help</mat-icon>
       </button>
       <trace-viewer-help-dialog></trace-viewer-help-dialog>
+      <button *ngIf="useTraceViewerV2 && enableFeatureOnboarding" type="button" mat-icon-button class="toolbar-action-btn trace-tour-button" [class.pulsing]="isTourButtonPulsing" (click)="replayFeatureOnboarding()" matTooltip="Take the tour" aria-label="Take the tour">
+        <mat-icon aria-hidden="true">tour</mat-icon>
+      </button>
       <button *ngIf="useTraceViewerV2" type="button" mat-icon-button class="toolbar-action-btn shortcuts-guide-btn" (click)="openHelpDialog()" matTooltip="Keyboard shortcuts (?)" aria-label="Keyboard shortcuts">
         <mat-icon fontSet="material-symbols-outlined" aria-hidden="true">keyboard</mat-icon>
       </button>
@@ -257,8 +244,10 @@
           @if (rightSidePanelEnabled && activeRightSidePanelTab === commentsTabId) {
             <comments-panel
               [sessionId]="commentsSessionId"
+              [revision]="annotationsRevision"
               [anchor]="commentAnchor"
-              (locateEvent)="revealEvent($event)"
+              (locateAnnotation)="locateAnnotation($event)"
+              (deleteAnnotation)="onDeleteAnnotation($event)"
               (openCountChange)="setOpenCommentCount($event)"
               (closePanel)="activeRightSidePanelTabChange.emit(null)">
             </comments-panel>
@@ -567,6 +556,13 @@
       (activeTabChange)="activeRightSidePanelTabChange.emit($event)">
     </right-side-panel-rail>
   </div>
+  <feature-onboarding-tour
+    [steps]="onboardingSteps"
+    [open]="showFeatureOnboarding"
+    [replayAll]="isReplayOnboarding"
+    (closed)="onFeatureOnboardingClosed()"
+    (actionClick)="onFeatureOnboardingAction($event)">
+  </feature-onboarding-tour>
 </div>
 <div [hidden]="useTraceViewerV2" class="trace-viewer-component">
   <iframe #tvIframe [src]="url | safe" onload="focus();"></iframe>

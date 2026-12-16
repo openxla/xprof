@@ -112,6 +112,14 @@ cc_test(
     ],
 )
 
+cc_library(
+    name = "expanded_state_key",
+    hdrs = ["expanded_state_key.h"],
+    deps = [
+        "@com_google_absl//absl/container:flat_hash_map",
+    ],
+)
+
 wasm_cc_library(
     name = "timeline",
     srcs = [
@@ -129,6 +137,7 @@ wasm_cc_library(
     deps = [
         ":constants",
         ":draw_helpers",
+        ":expanded_state_key",
         ":motion",
         ":packed_timeline_storage",
         ":time_range",
@@ -288,7 +297,7 @@ wasm_cc_library(
     srcs = ["saved_expanded_states.cc"],
     hdrs = ["saved_expanded_states.h"],
     deps = [
-        ":timeline",
+        ":expanded_state_key",
         "@com_google_absl//absl/container:flat_hash_set",
         "@com_google_absl//absl/strings",
         "@com_google_absl//absl/strings:string_view",
@@ -300,8 +309,8 @@ cc_test(
     srcs = ["saved_expanded_states_test.cc"],
     deps = [
         ":constants",
+        ":expanded_state_key",
         ":saved_expanded_states",
-        ":timeline",
         "@com_google_absl//absl/strings",
         "@com_google_absl//absl/strings:string_view",
         "@com_google_googletest//:gtest_main",

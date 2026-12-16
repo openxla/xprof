@@ -8,7 +8,7 @@
 #include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
 #include "frontend/app/components/trace_viewer_v2/timeline/constants.h"
-#include "frontend/app/components/trace_viewer_v2/timeline/timeline.h"
+#include "frontend/app/components/trace_viewer_v2/timeline/expanded_state_key.h"
 
 namespace traceviewer {
 namespace {
@@ -27,7 +27,8 @@ ExpandedStateKey ProcessKey(absl::string_view name) {
 // `process_name`.
 ExpandedStateKey ThreadKey(absl::string_view process_name,
                            absl::string_view name) {
-  return {MakeThreadGroupKey(process_name, name), /*is_async=*/false};
+  return {{kThreadNestingLevel, std::string(name), std::string(process_name)},
+          /*is_async=*/false};
 }
 
 TEST(SavedExpandedStatesTest, HasNoStatesByDefault) {
@@ -86,9 +87,9 @@ TEST(SavedExpandedStatesTest, SerializeWritesOneLinePerTrack) {
   SavedExpandedStates saved;
   saved.Update({{ProcessKey("host TPU:0"), false}});
   saved.Update({{ThreadKey("host TPU:0", "XLA Ops"), true}});
-  saved.Update({{{MakeThreadGroupKey("host TPU:0", "Requests"),
-                  /*is_async=*/true},
-                 false}});
+  saved.Update(
+      {{{{kThreadNestingLevel, "Requests", "host TPU:0"}, /*is_async=*/true},
+        false}});
 
   EXPECT_EQ(saved.Serialize(),
             "1\t0\t0\thost TPU:0\t\n"

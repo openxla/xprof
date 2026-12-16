@@ -34,6 +34,7 @@
 #include "frontend/app/components/trace_viewer_v2/color/counter_colors.h"
 #include "frontend/app/components/trace_viewer_v2/event_data.h"
 #include "frontend/app/components/trace_viewer_v2/timeline/constants.h"
+#include "frontend/app/components/trace_viewer_v2/timeline/expanded_state_key.h"  // IWYU pragma: export
 #include "frontend/app/components/trace_viewer_v2/timeline/packed_timeline_storage.h"  // IWYU pragma: export
 #include "frontend/app/components/trace_viewer_v2/timeline/time_range.h"
 #include "frontend/app/components/trace_viewer_v2/timeline/timeline_hlo_dependencies.h"
@@ -90,52 +91,6 @@ struct CounterData {
   std::string event_stats;
   CounterUnit unit = CounterUnit::kNone;
 };
-
-// Represents a stable key for identifying a group/track across data reloads.
-struct GroupKey {
-  int nesting_level = 0;
-  std::string name;
-  std::string parent_name;
-
-  bool operator==(const GroupKey& other) const {
-    return nesting_level == other.nesting_level && name == other.name &&
-           parent_name == other.parent_name;
-  }
-
-  bool operator!=(const GroupKey& other) const { return !(*this == other); }
-
-  bool operator<(const GroupKey& other) const {
-    return std::tie(nesting_level, name, parent_name) <
-           std::tie(other.nesting_level, other.name, other.parent_name);
-  }
-
-  template <typename H>
-  friend H AbslHashValue(H h, const GroupKey& k) {
-    return H::combine(std::move(h), k.nesting_level, k.name, k.parent_name);
-  }
-};
-
-// Key for preserving group expansion state across reloads, isolating sync
-// tracks from same-named async tracks.
-struct ExpandedStateKey {
-  GroupKey group;
-  bool is_async = false;
-
-  bool operator==(const ExpandedStateKey& other) const {
-    return group == other.group && is_async == other.is_async;
-  }
-
-  bool operator!=(const ExpandedStateKey& other) const {
-    return !(*this == other);
-  }
-
-  template <typename H>
-  friend H AbslHashValue(H h, const ExpandedStateKey& k) {
-    return H::combine(std::move(h), k.group, k.is_async);
-  }
-};
-
-using ExpandedStateMap = absl::flat_hash_map<ExpandedStateKey, bool>;
 
 // Represents a grouping of timeline tracks, such as processes, threads, or
 // counters.

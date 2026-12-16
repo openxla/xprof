@@ -20,21 +20,15 @@
           the DuckDB Python package, which comes with XProf: run it in the Python environment where
           you installed XProf, or install DuckDB with <code>pip install duckdb</code>.
         </p>
-        <div class="code-container">
-          <pre class="code-block"><code data-test-id="duckdb-command">{{duckDbCommand}}</code></pre>
-          @if (canCopy) {
-            <button
-              mat-icon-button
-              class="copy-button"
-              type="button"
-              (click)="copyText(duckDbCommand, 'command')"
-              matTooltip="Copy command"
-              aria-label="Copy command"
-              data-test-id="copy-command-button">
-              <mat-icon>{{copiedKey === 'command' ? 'check' : 'content_copy'}}</mat-icon>
-            </button>
-          }
-        </div>
+        <ng-container
+          [ngTemplateOutlet]="codeSnippet"
+          [ngTemplateOutletContext]="{
+            $implicit: duckDbCommand,
+            copyKey: 'command',
+            copyLabel: 'Copy command',
+            codeTestId: 'duckdb-command',
+            copyButtonTestId: 'copy-command-button'
+          }"></ng-container>
       </section>
 
       <section class="snippet-section">
@@ -46,22 +40,63 @@
           query lists, such as <code>gpu:0</code> and <code>device</code> on GPUs. Other DuckDB clients
           can read the Parquet files at this path:
         </p>
-        <div class="code-container">
-          <pre class="code-block"><code data-test-id="parquet-path">{{sessionPath}}</code></pre>
-          @if (canCopy) {
-            <button
-              mat-icon-button
-              class="copy-button"
-              type="button"
-              (click)="copyText(sessionPath, 'path')"
-              matTooltip="Copy Parquet path"
-              aria-label="Copy Parquet path"
-              data-test-id="copy-path-button">
-              <mat-icon>{{copiedKey === 'path' ? 'check' : 'content_copy'}}</mat-icon>
-            </button>
-          }
-        </div>
+        <ng-container
+          [ngTemplateOutlet]="codeSnippet"
+          [ngTemplateOutletContext]="{
+            $implicit: sessionPath,
+            copyKey: 'path',
+            copyLabel: 'Copy Parquet path',
+            codeTestId: 'parquet-path',
+            copyButtonTestId: 'copy-path-button'
+          }"></ng-container>
       </section>
+
+      @if (perfCounterSessionPath) {
+        <section class="perf-counter-section" data-test-id="perf-counter-section">
+          <mat-divider></mat-divider>
+          <header class="section-header">
+            <h2>Performance Counters</h2>
+            <p class="subtitle">
+              Query and analyze this profile's performance counter samples with SQL.
+            </p>
+          </header>
+
+          <section class="snippet-section">
+            <h3>1. Run the example queries</h3>
+            <p class="step-text">
+              Run this command in the same environment to inspect the performance counter schema and
+              summarize samples per host, device, counter, and unit:
+            </p>
+            <ng-container
+              [ngTemplateOutlet]="codeSnippet"
+              [ngTemplateOutletContext]="{
+                $implicit: perfCounterDuckDbCommand,
+                copyKey: 'perf-counter-command',
+                copyLabel: 'Copy performance counter command',
+                codeTestId: 'perf-counter-duckdb-command',
+                copyButtonTestId: 'copy-perf-counter-command-button'
+              }"></ng-container>
+          </section>
+
+          <section class="snippet-section">
+            <h3>2. Write your own queries</h3>
+            <p class="step-text">
+              Edit the SQL between <code>&lt;&lt;'SQL'</code> and the final <code>SQL</code> line,
+              then run the command again. Other DuckDB clients can read the performance counter
+              Parquet files at this path:
+            </p>
+            <ng-container
+              [ngTemplateOutlet]="codeSnippet"
+              [ngTemplateOutletContext]="{
+                $implicit: perfCounterSessionPath,
+                copyKey: 'perf-counter-path',
+                copyLabel: 'Copy performance counter Parquet path',
+                codeTestId: 'perf-counter-parquet-path',
+                copyButtonTestId: 'copy-perf-counter-path-button'
+              }"></ng-container>
+          </section>
+        </section>
+      }
 
       <footer class="docs-footer">
         <mat-divider></mat-divider>
@@ -85,3 +120,28 @@
     </div>
   }
 </div>
+
+<!-- A code block with a button that copies it, shared by the snippets above. -->
+<ng-template
+  #codeSnippet
+  let-text
+  let-copyKey="copyKey"
+  let-copyLabel="copyLabel"
+  let-codeTestId="codeTestId"
+  let-copyButtonTestId="copyButtonTestId">
+  <div class="code-container">
+    <pre class="code-block"><code [attr.data-test-id]="codeTestId">{{text}}</code></pre>
+    @if (canCopy) {
+      <button
+        mat-icon-button
+        class="copy-button"
+        type="button"
+        (click)="copyText(text, copyKey)"
+        [matTooltip]="copyLabel"
+        [attr.aria-label]="copyLabel"
+        [attr.data-test-id]="copyButtonTestId">
+        <mat-icon>{{copiedKey === copyKey ? 'check' : 'content_copy'}}</mat-icon>
+      </button>
+    }
+  </div>
+</ng-template>

@@ -1,3 +1,4 @@
+import {NgTemplateOutlet} from '@angular/common';
 import {
   ChangeDetectionStrategy,
   ChangeDetectorRef,
@@ -35,6 +36,7 @@ import {
 export interface EventsDbResponse {
   readonly sessionPath: string;
   readonly totalHosts: number;
+  readonly perfCounterSessionPath?: string;
 }
 
 const COPY_FEEDBACK_MS = 1500;
@@ -54,6 +56,26 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
+function hasControlChar(value: string): boolean {
+  for (let i = 0; i < value.length; i++) {
+    const code = value.charCodeAt(i);
+    if (code <= 0x1f || (code >= 0x7f && code <= 0x9f)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function parseParquetPath(value: unknown): string | undefined {
+  // The page puts the path in a shell heredoc, where line breaks or terminal
+  // control characters (C0/DEL/C1) could break out of bracketed paste or the
+  // heredoc and run arbitrary shell commands when pasted.
+  if (typeof value !== 'string' || !value || hasControlChar(value)) {
+    return undefined;
+  }
+  return value;
+}
+
 /** Parses and validates the JSON payload returned by `/data?tag=events_db`. */
 export function parseEventsDbResponse(
   raw: unknown,
@@ -69,14 +91,8 @@ export function parseEventsDbResponse(
   if (!isRecord(candidate)) {
     return undefined;
   }
-  const sessionPath = candidate['session_path'];
-  // The page puts the path in a shell heredoc, where a line break could end the
-  // heredoc early and run the rest of the pasted command.
-  if (
-    typeof sessionPath !== 'string' ||
-    !sessionPath ||
-    /[\r\n]/.test(sessionPath)
-  ) {
+  const sessionPath = parseParquetPath(candidate['session_path']);
+  if (sessionPath === undefined) {
     return undefined;
   }
   const totalHosts =
@@ -84,7 +100,12 @@ export function parseEventsDbResponse(
     Number.isFinite(candidate['total_hosts'])
       ? candidate['total_hosts']
       : 0;
-  return {sessionPath, totalHosts};
+  const perfCounterSessionPath = parseParquetPath(
+    candidate['perf_counter_session_path'],
+  );
+  return perfCounterSessionPath !== undefined
+    ? {sessionPath, totalHosts, perfCounterSessionPath}
+    : {sessionPath, totalHosts};
 }
 
 function escapeSqlLiteral(value: string): string {
@@ -137,15 +158,66 @@ function buildDuckDbSqlExamples(parquetGlob: string): string {
   ].join('\n');
 }
 
-/** Returns a bash command that runs the example queries, read from a heredoc. */
-function buildDuckDbCommand(parquetGlob: string): string {
+/**
+ * Returns example DuckDB queries over the Performance Counter Parquet files at
+ * `parquetGlob`.
+ */
+function buildPerfCounterDuckDbSqlExamples(parquetGlob: string): string {
+  const source = escapeSqlLiteral(parquetGlob);
+  return [
+    '-- Inspect the Performance Counter Parquet schema:',
+    `DESCRIBE SELECT * FROM read_parquet('${source}', union_by_name=true);`,
+    '',
+    '-- Summarize samples per host (one file each), device, counter, and unit:',
+    'WITH samples AS (',
+    '  SELECT',
+    '    filename,',
+    '    device,',
+    '    counter_name,',
+    '    unit,',
+    '    COALESCE(',
+    '      double_value,',
+    '      CAST(uint64_value AS DOUBLE),',
+    '      CAST(int64_value AS DOUBLE)',
+    '    ) AS value',
+    `  FROM read_parquet('${source}', union_by_name=true, filename=true)`,
+    ')',
+    'SELECT',
+    '  filename,',
+    '  device,',
+    '  counter_name,',
+    '  unit,',
+    '  COUNT(*) AS num_samples,',
+    '  MIN(value) AS min_value,',
+    '  AVG(value) AS avg_value,',
+    '  MAX(value) AS max_value',
+    'FROM samples',
+    'GROUP BY filename, device, counter_name, unit',
+    'ORDER BY filename, device, counter_name, unit;',
+  ].join('\n');
+}
+
+function wrapDuckDbCommand(sql: string): string {
   return [
     "python3 -c '",
     RUN_SQL_PYTHON_SCRIPT,
     "' <<'SQL'",
-    buildDuckDbSqlExamples(parquetGlob),
+    sql,
     'SQL',
   ].join('\n');
+}
+
+/** Returns a bash command that runs the example queries, read from a heredoc. */
+function buildDuckDbCommand(parquetGlob: string): string {
+  return wrapDuckDbCommand(buildDuckDbSqlExamples(parquetGlob));
+}
+
+/**
+ * Returns a bash command that runs the performance counter example queries,
+ * read from a heredoc.
+ */
+function buildPerfCounterDuckDbCommand(parquetGlob: string): string {
+  return wrapDuckDbCommand(buildPerfCounterDuckDbSqlExamples(parquetGlob));
 }
 
 /** Component explaining how to query the Events DB Parquet files of a run. */
@@ -160,6 +232,7 @@ function buildDuckDbCommand(parquetGlob: string): string {
     MatDividerModule,
     MatIconModule,
     MatTooltipModule,
+    NgTemplateOutlet,
   ],
 })
 export class EventsDb implements OnDestroy {
@@ -176,6 +249,8 @@ export class EventsDb implements OnDestroy {
 
   protected sessionPath = '';
   protected duckDbCommand = '';
+  protected perfCounterSessionPath = '';
+  protected perfCounterDuckDbCommand = '';
   protected totalHosts = 0;
   protected hasError = false;
   /** The Clipboard API is only available in secure contexts. */
@@ -214,6 +289,11 @@ export class EventsDb implements OnDestroy {
         this.duckDbCommand = parsed
           ? buildDuckDbCommand(parsed.sessionPath)
           : '';
+        this.perfCounterSessionPath = parsed?.perfCounterSessionPath ?? '';
+        this.perfCounterDuckDbCommand =
+          parsed?.perfCounterSessionPath !== undefined
+            ? buildPerfCounterDuckDbCommand(parsed.perfCounterSessionPath)
+            : '';
         this.totalHosts = parsed?.totalHosts ?? 0;
         this.hasError = !parsed;
         this.cdr.markForCheck();

@@ -1062,8 +1062,45 @@ def test_events_db_shows_query_instructions(
   expect(ready.locator("[data-test-id='duckdb-command']")).to_contain_text(
       f"read_parquet('{path}'"
   )
+  expect(
+      ready.locator("[data-test-id='perf-counter-section']")
+  ).to_have_count(0)
   expect(ready.locator("footer a")).to_have_count(2)
   assert_healthy(page, browser_errors, "events_db")
+
+
+def test_events_db_shows_perf_counters_when_present(
+    page: Page,
+    server_url: str,
+    tmp_path: pathlib.Path,
+    browser_errors: BrowserErrors,
+) -> None:
+  """Verifies Events DB shows performance counter queries when counters exist."""
+  # A synthesized trace keeps this test independent of the staged demo runs.
+  run_dir = tmp_path / "perf-counters"
+  ui_helpers.write_perf_counters_trace(run_dir / "host-0.xplane.pb")
+  page.goto(
+      build_tool_url(server_url, str(run_dir), run_dir.name, "events_db"),
+      wait_until="domcontentloaded",
+  )
+
+  ready = page.locator("events-db [data-test-id='events-db-ready']")
+  expect(ready).to_be_visible(timeout=60000)
+
+  section = ready.locator("[data-test-id='perf-counter-section']")
+  expect(section).to_be_visible(timeout=10000)
+  expect(section.locator("h2")).to_have_text("Performance Counters")
+  expect(section.locator("h3")).to_have_text(
+      ["1. Run the example queries", "2. Write your own queries"]
+  )
+  perf_path = section.locator(
+      "[data-test-id='perf-counter-parquet-path']"
+  ).inner_text()
+  assert perf_path.endswith(".perf_counters.parquet"), perf_path
+  expect(
+      section.locator("[data-test-id='perf-counter-duckdb-command']")
+  ).to_contain_text(f"read_parquet('{perf_path}'")
+  assert_healthy(page, browser_errors, "events_db_perf_counters")
 
 
 def test_static_kernel_viewer_rail_and_empty_state(

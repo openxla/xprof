@@ -897,6 +897,49 @@ planes {
 }
 """
 
+_PERF_COUNTERS_XSPACE_TEXTPROTO = """
+planes {
+  id: 1
+  name: "/device:TPU:0"
+  lines {
+    id: 1
+    name: "XLA Ops"
+    events { metadata_id: 1 offset_ps: 1000 duration_ps: 5000 }
+  }
+  lines {
+    id: 2
+    name: "_counters_"
+    events {
+      metadata_id: 2
+      offset_ps: 1000
+      stats { metadata_id: 3 double_value: 42.5 }
+    }
+    events {
+      metadata_id: 2
+      offset_ps: 3000
+      stats { metadata_id: 3 double_value: 43.0 }
+    }
+  }
+  event_metadata { key: 1 value { id: 1 name: "noop" } }
+  event_metadata { key: 2 value { id: 2 name: "Power Meter(W)" } }
+  stat_metadata { key: 1 value { id: 1 name: "device_id" } }
+  stat_metadata { key: 2 value { id: 2 name: "device_type_string" } }
+  stat_metadata { key: 3 value { id: 3 name: "power" } }
+  stats { metadata_id: 1 int64_value: 0 }
+  stats { metadata_id: 2 str_value: "TPU v6 Lite" }
+}
+planes {
+  id: 2
+  name: "/host:CPU"
+  lines {
+    id: 1
+    name: "MainThread"
+    events { metadata_id: 1 offset_ps: 0 duration_ps: 5000 }
+  }
+  event_metadata { key: 1 value { id: 1 name: "TrainStep" } }
+}
+"""
+
 _DCN_COLLECTIVE_INFO_DESCRIPTOR_TEXTPROTO = """
 name: "dcn_collective_info.proto"
 package: "tensorflow.profiler"
@@ -1362,6 +1405,15 @@ def write_empty_memory_trace(path: pathlib.Path) -> None:
     path: Destination `.xplane.pb` file path.
   """
   _write_xspace_textproto(path, _EMPTY_MEMORY_XSPACE_TEXTPROTO)
+
+
+def write_perf_counters_trace(path: pathlib.Path) -> None:
+  """Writes a minimal TPU trace with performance counter samples to `path`.
+
+  Args:
+    path: Destination `.xplane.pb` file path.
+  """
+  _write_xspace_textproto(path, _PERF_COUNTERS_XSPACE_TEXTPROTO)
 
 
 @functools.cache

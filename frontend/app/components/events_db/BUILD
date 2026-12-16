@@ -12,6 +12,7 @@ xprof_ng_module(
         "events_db.ng.html",
     ],
     deps = [
+        "//:node_modules/@angular/common",
         "//:node_modules/@angular/core",
         "//:node_modules/@angular/router",
         "//:node_modules/@ngrx/store",

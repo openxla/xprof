@@ -97,6 +97,14 @@
   }
 }
 
+.perf-counter-section {
+  margin-top: 24px;
+
+  .section-header {
+    margin-top: 24px;
+  }
+}
+
 // Sets the links that are about the whole page apart from the last step.
 .docs-footer {
   color: common.$content-secondary-color;

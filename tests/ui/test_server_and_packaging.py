@@ -205,6 +205,24 @@ class ServerAndPackagingContractTest(unittest.TestCase):
       cls._httpd = None
     super().tearDownClass()
 
+  def _fetch_json(self, endpoint: str, **params: str) -> Any:
+    """Returns the decoded JSON response of a profile plugin `endpoint`."""
+    self.assertIsNotNone(
+        self.server_url,
+        f"XProf server URL must be available for testing: {self._setup_error}",
+    )
+    query = urllib.parse.urlencode(params)
+    base = self.server_url.rstrip("/")
+    url = f"{base}/data/plugin/profile/{endpoint}?{query}"
+    with urllib.request.urlopen(url, timeout=10.0) as resp:
+      raw = resp.read()
+      if (
+          raw.startswith(b"\x1f\x8b")
+          or resp.headers.get("Content-Encoding") == "gzip"
+      ):
+        raw = gzip.decompress(raw)
+    return json.loads(raw.decode("utf-8"))
+
   def test_runtime_js_serves_javascript_mime(self) -> None:
     """Verifies that runtime.js is served with javascript MIME type."""
     self.assertIsNotNone(
@@ -356,18 +374,7 @@ class ServerAndPackagingContractTest(unittest.TestCase):
       self.assertEqual(list(mega_dir.glob("*.dcn_collective_stats.pb")), [])
       self.assertFalse((mega_dir / "cache_version.txt").exists())
 
-      def fetch_json(endpoint: str, **params: str) -> Any:
-        query = urllib.parse.urlencode(params)
-        base = self.server_url.rstrip("/")
-        url = f"{base}/data/plugin/profile/{endpoint}?{query}"
-        with urllib.request.urlopen(url, timeout=10.0) as resp:
-          raw = resp.read()
-          if (
-              raw.startswith(b"\x1f\x8b")
-              or resp.headers.get("Content-Encoding") == "gzip"
-          ):
-            raw = gzip.decompress(raw)
-        return json.loads(raw.decode("utf-8"))
+      fetch_json = self._fetch_json
 
       tools = fetch_json(
           "run_tools", run="megascale-2host", session_path=str(mega_dir)
@@ -505,6 +512,31 @@ class ServerAndPackagingContractTest(unittest.TestCase):
       self.assertEqual(serving_data[0].get("p", {}).get("hasBatching"), "true")
       self.assertEqual(
           invariants.check_poison_tokens(json.dumps(serving_data)), []
+      )
+
+  def test_events_db_exports_perf_counters_of_synthesized_trace(self) -> None:
+    """Verifies the synthesized counter trace yields both Parquet tables."""
+    with tempfile.TemporaryDirectory() as tmp:
+      run_dir = pathlib.Path(tmp) / "perf-counters"
+      ui_helpers.write_perf_counters_trace(run_dir / "host-0.xplane.pb")
+
+      session = self._fetch_json(
+          "data",
+          run=run_dir.name,
+          tag="events_db",
+          session_path=str(run_dir),
+      )
+
+      self.assertEqual(
+          (session["session_path"], session["perf_counter_session_path"]),
+          (
+              os.path.join(session["session_root"], "*.events.parquet"),
+              os.path.join(session["session_root"], "*.perf_counters.parquet"),
+          ),
+      )
+      self.assertEqual(
+          sorted(p.name for p in run_dir.glob("*.parquet")),
+          ["host-0.events.parquet", "host-0.perf_counters.parquet"],
       )
 
   def test_no_server_cache_files_checked_into_demo_traces(self) -> None:

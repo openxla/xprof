@@ -139,9 +139,21 @@ def write_empty_event_file(logdir):
   open(os.path.join(logdir, 'events.out.tfevents.profile-empty'), 'a').close()
 
 
-def _write_fake_parquet(input_path: str, output_path: str) -> None:
+def _write_fake_parquet(
+    input_path: str, events_path: str, perf_counters_path: str
+) -> int:
+  del input_path, perf_counters_path  # Unused.
+  epath.Path(events_path).write_bytes(b'parquet')
+  return 0
+
+
+def _write_fake_parquet_with_counters(
+    input_path: str, events_path: str, perf_counters_path: str
+) -> int:
   del input_path  # Unused.
-  epath.Path(output_path).write_bytes(b'parquet')
+  epath.Path(events_path).write_bytes(b'events-parquet')
+  epath.Path(perf_counters_path).write_bytes(b'counters-parquet')
+  return 3
 
 
 class EventsDbPluginTest(parameterized.TestCase):
@@ -203,9 +215,12 @@ class EventsDbPluginTest(parameterized.TestCase):
     )
 
   def _parquet_files(self, directory: str) -> list[str]:
-    return sorted(
-        p.name for p in epath.Path(directory).glob('*.events.parquet')
-    )
+    pattern = f'*{profile_plugin._EVENTS_PARQUET_SUFFIX}'
+    return sorted(p.name for p in epath.Path(directory).glob(pattern))
+
+  def _perf_counter_parquet_files(self, directory: str) -> list[str]:
+    pattern = f'*{profile_plugin._PERF_COUNTERS_PARQUET_SUFFIX}'
+    return sorted(p.name for p in epath.Path(directory).glob(pattern))
 
   def testRunTools_includesEventsDb(self):
     tools = self.plugin.run_tools_imp(
@@ -357,29 +372,242 @@ class EventsDbPluginTest(parameterized.TestCase):
     xplane_path = epath.Path('gs://bucket/run1/host0.xplane.pb')
 
     profile_plugin._write_events_parquet(
-        'host0', xplane_path, os.path.join(self.run_dir, 'host0.events.parquet')
+        'host0',
+        xplane_path,
+        os.path.join(self.run_dir, 'host0.events.parquet'),
+        os.path.join(self.run_dir, 'host0.perf_counters.parquet'),
     )
 
-    self.mock_convert.assert_called_once_with(str(xplane_path), mock.ANY)
+    self.mock_convert.assert_called_once_with(
+        str(xplane_path), mock.ANY, mock.ANY
+    )
+
+  def testDataImpl_writesPerfCounterFilesAndReturnsGlobWhenPresent(self):
+    self.mock_convert.side_effect = _write_fake_parquet_with_counters
+
+    data, _, _ = self.plugin.data_impl(self._events_db_request())
+    run_dir = os.path.abspath(self.run_dir)
+    self.assertEqual(
+        json.loads(data)['perf_counter_session_path'],
+        os.path.join(run_dir, '*.perf_counters.parquet'),
+    )
+    self.assertEqual(
+        self._perf_counter_parquet_files(self.run_dir),
+        ['host0.perf_counters.parquet', 'host1.perf_counters.parquet'],
+    )
+
+    # Cached reuse preserves perf_counter_session_path without reconverting.
+    self.mock_convert.reset_mock()
+    cached_data, _, _ = self.plugin.data_impl(self._events_db_request())
+    self.mock_convert.assert_not_called()
+    self.assertEqual(
+        json.loads(cached_data)['perf_counter_session_path'],
+        os.path.join(run_dir, '*.perf_counters.parquet'),
+    )
+
+  def testDataImpl_returnsPerfCounterGlobWhenOnlySomeHostsHaveCounters(self):
+    def write_counters_for_host0_only(
+        input_path: str, events_path: str, perf_counters_path: str
+    ) -> int:
+      epath.Path(events_path).write_bytes(b'events-parquet')
+      if os.path.basename(input_path) != 'host0.xplane.pb':
+        return 0
+      epath.Path(perf_counters_path).write_bytes(b'counters-parquet')
+      return 3
+
+    self.mock_convert.side_effect = write_counters_for_host0_only
+    expected_glob = os.path.join(
+        os.path.abspath(self.run_dir), '*.perf_counters.parquet'
+    )
+
+    data, _, _ = self.plugin.data_impl(self._events_db_request())
+    self.assertEqual(
+        json.loads(data)['perf_counter_session_path'], expected_glob
+    )
+    self.assertEqual(
+        self._perf_counter_parquet_files(self.run_dir),
+        ['host0.perf_counters.parquet'],
+    )
+
+    # Cached reuse still returns the glob although host1, the last host
+    # checked, has no performance counter file.
+    self.mock_convert.reset_mock()
+    cached_data, _, _ = self.plugin.data_impl(self._events_db_request())
+    self.mock_convert.assert_not_called()
+    self.assertEqual(
+        json.loads(cached_data)['perf_counter_session_path'], expected_glob
+    )
+
+  def testDataImpl_omitsPerfCounterFileWhenCountZero(self):
+    preexisting_paths = []
+
+    def write_empty_counters(
+        input_path: str, events_path: str, perf_counters_path: str
+    ) -> int:
+      del input_path
+      preexisting_paths.append(
+          (os.path.exists(events_path), os.path.exists(perf_counters_path))
+      )
+      epath.Path(events_path).write_bytes(b'events-parquet')
+      epath.Path(perf_counters_path).write_bytes(b'empty-counters')
+      return 0
+
+    self.mock_convert.side_effect = write_empty_counters
+    data, _, _ = self.plugin.data_impl(self._events_db_request())
+    self.assertEqual(preexisting_paths, [(False, False), (False, False)])
+    self.assertNotIn('perf_counter_session_path', json.loads(data))
+    self.assertEqual(self._perf_counter_parquet_files(self.run_dir), [])
+    self.assertEqual(list(epath.Path(self.run_dir).glob('.*')), [])
+
+  def testDataImpl_removesStalePerfCounterFileOnRegenerationWhenEmpty(self):
+    self.mock_convert.side_effect = _write_fake_parquet_with_counters
+    self.plugin.data_impl(self._events_db_request())
+    self.assertEqual(
+        self._perf_counter_parquet_files(self.run_dir),
+        ['host0.perf_counters.parquet', 'host1.perf_counters.parquet'],
+    )
+
+    self.mock_convert.side_effect = _write_fake_parquet
+    data, _, _ = self.plugin.data_impl(
+        self._events_db_request('use_saved_result=false')
+    )
+    self.assertNotIn('perf_counter_session_path', json.loads(data))
+    self.assertEqual(self._perf_counter_parquet_files(self.run_dir), [])
+
+  @parameterized.named_parameters(
+      ('Missing', None),
+      ('Outdated', str(profile_plugin._EVENTS_DB_CACHE_VERSION - 1)),
+      ('Malformed', 'invalid'),
+  )
+  def testDataImpl_regeneratesOnceThenReusesWhenEventsDbCacheStampIs(
+      self, stamp
+  ):
+    # Simulate an older cache directory that has cache_version.txt and
+    # *.events.parquet, but a missing, outdated, or malformed
+    # events_db_cache_version.txt.
+    epath.Path(self.run_dir, profile_plugin.CACHE_VERSION_FILE).write_text(
+        profile_plugin.version.__version__
+    )
+    if stamp is not None:
+      epath.Path(
+          self.run_dir, profile_plugin.EVENTS_DB_CACHE_VERSION_FILE
+      ).write_text(stamp)
+    for host in ('host0', 'host1'):
+      epath.Path(self.run_dir, f'{host}.events.parquet').write_bytes(b'old')
+
+    self.mock_convert.side_effect = _write_fake_parquet_with_counters
+    data, _, _ = self.plugin.data_impl(self._events_db_request())
+    self.assertEqual(self.mock_convert.call_count, 2)
+    self.assertIsNotNone(json.loads(data)['perf_counter_session_path'])
+    self.assertEqual(
+        epath.Path(
+            self.run_dir, profile_plugin.EVENTS_DB_CACHE_VERSION_FILE
+        ).read_text(),
+        str(profile_plugin._EVENTS_DB_CACHE_VERSION),
+    )
+
+    # Second call reuses the regenerated cache.
+    self.mock_convert.reset_mock()
+    self.plugin.data_impl(self._events_db_request())
+    self.mock_convert.assert_not_called()
+
+  def testDataImpl_failedConversionLeavesNoPartialOrTempFiles(self):
+    def fail_after_writing(
+        input_path: str, events_path: str, perf_counters_path: str
+    ) -> int:
+      del input_path
+      epath.Path(events_path).write_bytes(b'partial-events')
+      epath.Path(perf_counters_path).write_bytes(b'partial-counters')
+      raise RuntimeError('corrupt XSpace')
+
+    self.mock_convert.side_effect = fail_after_writing
+    with self.assertRaisesRegex(ValueError, 'host0.*corrupt XSpace'):
+      self.plugin.data_impl(self._events_db_request())
+
+    self.assertEqual(self._parquet_files(self.run_dir), [])
+    self.assertEqual(self._perf_counter_parquet_files(self.run_dir), [])
+    self.assertEqual(list(epath.Path(self.run_dir).glob('.*')), [])
+
+  @absltest.skipUnless(hasattr(os, 'symlink'), 'Requires symlink support.')
+  def testEventsDbCacheVersion_rejectsSymlinkReadAndReplacesWithoutClobbering(
+      self,
+  ):
+    target_path = os.path.join(self.create_tempdir().full_path, 'target.txt')
+    epath.Path(target_path).write_text('999')
+    version_path = os.path.join(
+        self.run_dir, profile_plugin.EVENTS_DB_CACHE_VERSION_FILE
+    )
+    os.symlink(target_path, version_path)
+
+    self.assertFalse(
+        self.plugin._has_valid_events_db_cache_version(self.run_dir)
+    )
+
+    self.plugin._write_events_db_cache_version_file(self.run_dir)
+
+    self.assertEqual(epath.Path(target_path).read_text(), '999')
+    self.assertFalse(os.path.islink(version_path))
+    self.assertEqual(
+        epath.Path(version_path).read_text(),
+        str(profile_plugin._EVENTS_DB_CACHE_VERSION),
+    )
+    self.assertEqual(list(epath.Path(self.run_dir).glob('.*')), [])
+
+  @parameterized.named_parameters(
+      ('ParentDirectory', '../escape'),
+      ('CurrentDirectoryPrefix', './escape'),
+      ('NestedPath', 'sub/escape'),
+  )
+  def testDataImpl_rejectsUnsafeHostName(self, host_name):
+    self.enter_context(
+        mock.patch.object(
+            profile_plugin,
+            '_parse_filename',
+            autospec=True,
+            spec_set=True,
+            return_value=(host_name, 'xplane.pb'),
+        )
+    )
+    with self.assertRaisesRegex(ValueError, 'Invalid host name'):
+      self.plugin.data_impl(self._events_db_request())
+
+    self.mock_convert.assert_not_called()
 
 
 class ConvertXSpaceToParquetTest(absltest.TestCase):
 
-  def test_converts_with_zstd_level_3(self):
+  def test_converts_both_tables_with_zstd_level_3(self):
     events_db_api = profile_plugin.pywrap_events_db_c_api
-    mock_xspace_to_parquet = self.enter_context(
+    mock_xspace_to_parquet_tables = self.enter_context(
         mock.patch.object(
-            events_db_api, 'xspace_to_parquet', autospec=True, spec_set=True
+            events_db_api,
+            'xspace_to_parquet_tables',
+            autospec=True,
+            spec_set=True,
+            return_value=(10, 4),
         )
     )
 
-    profile_plugin._convert_xspace_to_parquet(
-        'host0.xplane.pb', 'host0.events.parquet'
+    perf_count = profile_plugin._convert_xspace_to_parquet(
+        'host0.xplane.pb',
+        'host0.events.parquet',
+        'host0.perf_counters.parquet',
     )
 
-    mock_xspace_to_parquet.assert_called_once_with(
+    self.assertEqual(perf_count, 4)
+    mock_xspace_to_parquet_tables.assert_called_once_with(
         input_path='host0.xplane.pb',
-        output_path='host0.events.parquet',
+        tables=(
+            events_db_api.TableExport(
+                table_name=events_db_api.EVENTS_TABLE,
+                output_path='host0.events.parquet',
+            ),
+            events_db_api.TableExport(
+                table_name=events_db_api.PERF_COUNTERS_TABLE,
+                output_path='host0.perf_counters.parquet',
+                skip_if_empty=True,
+            ),
+        ),
         options=events_db_api.ParquetExportOptions(
             compression_type=events_db_api.ArrowCompressionType.ZSTD,
             compression_level=3,

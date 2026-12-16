@@ -100,6 +100,10 @@ CAPTURE_ROUTE = '/capture_profile'
 LOCAL_ROUTE = '/local'
 CONFIG_ROUTE = '/config'
 CACHE_VERSION_FILE = 'cache_version.txt'
+EVENTS_DB_CACHE_VERSION_FILE = 'events_db_cache_version.txt'
+_EVENTS_DB_CACHE_VERSION = 2
+_EVENTS_PARQUET_SUFFIX = '.events.parquet'
+_PERF_COUNTERS_PARQUET_SUFFIX = '.perf_counters.parquet'
 GENERATE_CACHE_ROUTE = '/generate_cache'
 CROSS_ORIGIN_VARY_HEADER = (
     'Origin, Sec-Fetch-Site, Sec-Fetch-Mode, Sec-Fetch-Dest'
@@ -881,90 +885,127 @@ def _get_bool_arg(
   return arg_str.lower() == 'true'
 
 
-def _convert_xspace_to_parquet(input_path: str, output_path: str) -> None:
-  """Converts a single XSpace protobuf file to ZSTD-compressed Parquet."""
-  pywrap_events_db_c_api.xspace_to_parquet(
+def _convert_xspace_to_parquet(
+    input_path: str, events_path: str, perf_counters_path: str
+) -> int:
+  """Converts a single XSpace file to ZSTD-compressed Parquet tables.
+
+  Reads `input_path` once and exports the trace events table and (when
+  non-empty) the performance counters table.
+
+  Args:
+    input_path: Path to the input `.xplane.pb` file.
+    events_path: Destination path for the trace events Parquet file.
+    perf_counters_path: Destination path for the performance counters Parquet
+      file (skipped when empty).
+
+  Returns:
+    The number of performance counter records written.
+  """
+  _, perf_counter_count = pywrap_events_db_c_api.xspace_to_parquet_tables(
       input_path=input_path,
-      output_path=output_path,
+      tables=(
+          pywrap_events_db_c_api.TableExport(
+              table_name=pywrap_events_db_c_api.EVENTS_TABLE,
+              output_path=events_path,
+          ),
+          pywrap_events_db_c_api.TableExport(
+              table_name=pywrap_events_db_c_api.PERF_COUNTERS_TABLE,
+              output_path=perf_counters_path,
+              skip_if_empty=True,
+          ),
+      ),
       options=pywrap_events_db_c_api.ParquetExportOptions(
           compression_type=pywrap_events_db_c_api.ArrowCompressionType.ZSTD,
           compression_level=3,
       ),
   )
+  return perf_counter_count
 
 
 def _write_events_parquet(
-    host_name: str, xplane_path: epath.Path, parquet_path: str
+    host_name: str,
+    xplane_path: epath.Path,
+    parquet_path: str,
+    perf_counters_parquet_path: str,
 ) -> None:
-  """Converts one host's XSpace file to an Events DB Parquet file.
+  """Converts one host's XSpace file to Events DB Parquet files.
 
-  The Parquet file is written to a temporary file and then renamed, so a failed
-  conversion never leaves a partial `parquet_path`. The converter reads local
-  and `gs://` files directly, so only files on other remote file systems are
-  first copied to a local temporary file.
+  Both tables are written to temporary files from one read of `xplane_path` and
+  then renamed, so a failed conversion never leaves partial output. The
+  performance counters file is renamed (or any stale copy deleted) before
+  `parquet_path` is renamed last, keeping `parquet_path` as the per-host
+  completion marker. The converter reads local and `gs://` files directly, so
+  only files on other remote file systems are first copied to a local temporary
+  file.
 
   Args:
     host_name: The host name, used in temporary file names and error messages.
     xplane_path: The host's `.xplane.pb` file.
-    parquet_path: The local path of the Parquet file to write.
+    parquet_path: The local path of the events Parquet file to write.
+    perf_counters_parquet_path: The local path of the performance counters
+      Parquet file to write when counters are present.
 
   Raises:
     OSError: If a file cannot be read or written.
     ValueError: If converting the XSpace to Parquet fails.
   """
   output_dir = os.path.dirname(parquet_path)
-  with tempfile.NamedTemporaryFile(
-      dir=output_dir,
-      prefix=f'.{host_name}.events.parquet.',
-      suffix='.tmp',
-      delete=False,
-  ) as tmp_file:
-    tmp_path = tmp_file.name
+  with tempfile.TemporaryDirectory(
+      dir=output_dir, prefix=f'.{host_name}.events_db.'
+  ) as tmp_dir:
+    events_tmp_path = os.path.join(tmp_dir, 'events.parquet')
+    perf_counters_tmp_path = os.path.join(tmp_dir, 'perf_counters.parquet')
 
-  staged_input_path: str | None = None
-  try:
     input_path = str(xplane_path)
     if '://' in input_path and not input_path.startswith('gs://'):
-      with tempfile.NamedTemporaryFile(
-          dir=output_dir,
-          prefix=f'.{host_name}.xplane.',
-          suffix='.pb',
-          delete=False,
-      ) as staged_file:
-        staged_input_path = staged_file.name
-        with xplane_path.open('rb') as remote_file:
-          shutil.copyfileobj(remote_file, staged_file)
+      staged_input_path = os.path.join(tmp_dir, 'input.xplane.pb')
+      with (
+          xplane_path.open('rb') as remote_file,
+          open(staged_input_path, 'wb') as staged_file,
+      ):
+        shutil.copyfileobj(remote_file, staged_file)
       input_path = staged_input_path
 
     try:
-      _convert_xspace_to_parquet(input_path, tmp_path)
+      perf_counter_count = _convert_xspace_to_parquet(
+          input_path, events_tmp_path, perf_counters_tmp_path
+      )
     except RuntimeError as e:
       raise ValueError(
           f'Failed to convert host {host_name} to Events DB Parquet: {e}'
       ) from e
-    os.replace(tmp_path, parquet_path)
-  finally:
-    if os.path.exists(tmp_path):
-      os.unlink(tmp_path)
-    if staged_input_path is not None and os.path.exists(staged_input_path):
-      os.unlink(staged_input_path)
+
+    if perf_counter_count > 0:
+      os.replace(perf_counters_tmp_path, perf_counters_parquet_path)
+    else:
+      try:
+        os.unlink(perf_counters_parquet_path)
+      except FileNotFoundError:
+        pass
+    os.replace(events_tmp_path, parquet_path)
 
 
 @dataclasses.dataclass(frozen=True)
 class _EventsDbSession:
   """Location of the Events DB Parquet files generated for a run.
 
-  The fields are serialized as the JSON response of `/data?tag=events_db`.
+  The non-None fields are serialized as the JSON response of
+  `/data?tag=events_db`.
 
   Attributes:
-    session_path: A glob matching every host's Parquet file.
+    session_path: A glob matching every host's events Parquet file.
     session_root: The directory containing the Parquet files.
-    total_hosts: The number of hosts, each with one Parquet file.
+    total_hosts: The number of hosts, each with one events Parquet file.
+    perf_counter_session_path: A glob matching performance counter Parquet files
+      when at least one host has counters, or None otherwise (omitted from the
+      JSON response).
   """
 
   session_path: str
   session_root: str
   total_hosts: int
+  perf_counter_session_path: str | None = None
 
 
 def _generate_csv_filename(request: wrappers.Request) -> str:
@@ -2132,13 +2173,76 @@ class ProfilePlugin(base_plugin.TBPlugin):  # pyrefly: ignore[invalid-inheritanc
       logger.warning('Cannot read cache version file', exc_info=True)
       return False
 
+  def _has_valid_events_db_cache_version(self, directory: str) -> bool:
+    """Returns True if `directory` has an up-to-date Events DB cache stamp."""
+    version_path = os.path.join(directory, EVENTS_DB_CACHE_VERSION_FILE)
+    if os.path.islink(version_path):
+      logger.warning(
+          'Refusing to read symlink Events DB cache version file: %s',
+          version_path,
+      )
+      return False
+    nofollow = getattr(os, 'O_NOFOLLOW', 0)
+    try:
+      # `open` owns the descriptor returned by `opener` and closes it even when
+      # `version_path` cannot be read as a file (e.g., it is a directory).
+      with open(
+          version_path,
+          'r',
+          encoding='utf-8',
+          opener=lambda path, flags: os.open(path, flags | nofollow),
+      ) as f:
+        return int(f.read().strip()) >= _EVENTS_DB_CACHE_VERSION
+    except (FileNotFoundError, ValueError):
+      logger.info(
+          'Events DB cache version file missing or invalid, invalidating'
+          ' Events DB cache.'
+      )
+      return False
+    except OSError:
+      logger.warning(
+          'Cannot read Events DB cache version file', exc_info=True
+      )
+      return False
+
+  def _write_events_db_cache_version_file(self, directory: str) -> None:
+    """Writes the current Events DB cache version stamp to `directory`."""
+    version_path = os.path.join(directory, EVENTS_DB_CACHE_VERSION_FILE)
+    tmp_path: str | None = None
+    try:
+      with tempfile.NamedTemporaryFile(
+          mode='w',
+          encoding='utf-8',
+          dir=directory,
+          prefix=f'.{EVENTS_DB_CACHE_VERSION_FILE}.',
+          suffix='.tmp',
+          delete=False,
+      ) as f:
+        tmp_path = f.name
+        f.write(str(_EVENTS_DB_CACHE_VERSION))
+      os.replace(tmp_path, version_path)
+      tmp_path = None
+    except OSError:
+      logger.warning(
+          'Cannot write Events DB cache version file to %s',
+          directory,
+          exc_info=True,
+      )
+    finally:
+      if tmp_path is not None:
+        try:
+          os.unlink(tmp_path)
+        except OSError:
+          pass
+
   def _events_db_data_impl(
       self, *, run_dir: str, run: str, use_saved_result: bool
   ) -> _EventsDbSession:
     """Generates or reuses per-host Events DB Parquet files for a run.
 
     Converts every host's `.xplane.pb` file in `run_dir` to
-    `<host>.events.parquet`, skipping `.xplane.riegeli` files because the
+    `<host>.events.parquet` and (when counters are present)
+    `<host>.perf_counters.parquet`, skipping `.xplane.riegeli` files because the
     converter reads binary protos only. The files go to `run_dir` when it is a
     local, writable, non-demo directory, and to a per-user temporary directory
     otherwise.
@@ -2147,7 +2251,8 @@ class ProfilePlugin(base_plugin.TBPlugin):  # pyrefly: ignore[invalid-inheritanc
       run_dir: The profile run directory containing the `.xplane.pb` files.
       run: The frontend run name, used in error messages.
       use_saved_result: Whether existing Parquet files may be reused. They are
-        reused only if the cache version in the output directory is current.
+        reused only if both the plugin and Events DB cache versions in the
+        output directory are current.
 
     Returns:
       The location of the Parquet files.
@@ -2156,7 +2261,7 @@ class ProfilePlugin(base_plugin.TBPlugin):  # pyrefly: ignore[invalid-inheritanc
       FileNotFoundError: If `run_dir` has no `.xplane.pb` files.
       OSError: If `run_dir` cannot be read or a Parquet file cannot be written.
       ValueError: If converting a host's XSpace to Parquet fails, or a host
-        name would place its Parquet file outside the output directory.
+        name is not a single safe filename component.
     """
     xplane_paths = {}
     for basename in self._get_xplane_basenames(run_dir):
@@ -2169,28 +2274,46 @@ class ProfilePlugin(base_plugin.TBPlugin):  # pyrefly: ignore[invalid-inheritanc
       raise FileNotFoundError(f'No .xplane.pb file found for run: {run}')
 
     output_dir = self._resolve_events_db_output_dir(run_dir)
-    cache_valid = self._has_valid_cache_version(output_dir)
-    use_saved_result = use_saved_result and cache_valid
+    plugin_cache_valid = self._has_valid_cache_version(output_dir)
+    events_db_cache_valid = self._has_valid_events_db_cache_version(output_dir)
+    use_saved_result = (
+        use_saved_result and plugin_cache_valid and events_db_cache_valid
+    )
 
     wrote_any = False
+    has_perf_counters = False
     for host_name, xplane_path in sorted(xplane_paths.items()):
-      parquet_path = os.path.abspath(
-          os.path.join(output_dir, f'{host_name}.events.parquet')
-      )
-      if os.path.commonpath([output_dir, parquet_path]) != output_dir:
+      if not _is_safe_filename_component(host_name):
         raise ValueError(f'Invalid host name for Events DB output: {host_name}')
-      if use_saved_result and os.path.exists(parquet_path):
-        continue
-      _write_events_parquet(host_name, xplane_path, parquet_path)
-      wrote_any = True
+      parquet_path = os.path.join(
+          output_dir, f'{host_name}{_EVENTS_PARQUET_SUFFIX}'
+      )
+      perf_counters_parquet_path = os.path.join(
+          output_dir, f'{host_name}{_PERF_COUNTERS_PARQUET_SUFFIX}'
+      )
+      if not (use_saved_result and os.path.exists(parquet_path)):
+        _write_events_parquet(
+            host_name, xplane_path, parquet_path, perf_counters_parquet_path
+        )
+        wrote_any = True
+      if os.path.exists(perf_counters_parquet_path):
+        has_perf_counters = True
 
-    if wrote_any or not cache_valid:
+    if wrote_any or not plugin_cache_valid:
       self._write_cache_version_file(output_dir)
+    if wrote_any or not events_db_cache_valid:
+      self._write_events_db_cache_version_file(output_dir)
 
+    perf_counter_session_path = (
+        os.path.join(output_dir, f'*{_PERF_COUNTERS_PARQUET_SUFFIX}')
+        if has_perf_counters
+        else None
+    )
     return _EventsDbSession(
-        session_path=os.path.join(output_dir, '*.events.parquet'),
+        session_path=os.path.join(output_dir, f'*{_EVENTS_PARQUET_SUFFIX}'),
         session_root=output_dir,
         total_hosts=len(xplane_paths),
+        perf_counter_session_path=perf_counter_session_path,
     )
 
   def data_impl(
@@ -2250,7 +2373,12 @@ class ProfilePlugin(base_plugin.TBPlugin):  # pyrefly: ignore[invalid-inheritanc
       session = self._events_db_data_impl(
           run_dir=run_dir, run=run or '', use_saved_result=use_saved_result
       )
-      return json.dumps(dataclasses.asdict(session)), 'application/json', None
+      payload = {
+          key: value
+          for key, value in dataclasses.asdict(session).items()
+          if value is not None
+      }
+      return json.dumps(payload), 'application/json', None
 
     # Check if the cache file exists and if the cache file version is less
     # than the current plugin version, clear the cache.

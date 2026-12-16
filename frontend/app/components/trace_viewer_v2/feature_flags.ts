@@ -25,21 +25,14 @@ const FEATURE_FLAG_CONFIGS = [
   {
     id: 'bookmarks',
     name: 'Enable Bookmarks',
-    description: 'Enable adding bookmarks with Ctrl/Meta + Click.',
-    default: false,
+    description: 'Enable adding bookmarks at the pointer time with B.',
+    default: true,
   },
   {
     id: 'enable_track_management',
     name: 'Enable Track Management',
     description: 'Enable the track management feature in Trace Viewer.',
-    default: false,
-  },
-  {
-    id: 'enable_customization',
-    name: 'Enable User Customization',
-    description:
-      'Enable user customization of timeline settings, including zooming/panning speed, color palettes, and shortcuts, etc.',
-    default: false,
+    default: true,
   },
   {
     id: 'enable_gm3',
@@ -59,20 +52,20 @@ const FEATURE_FLAG_CONFIGS = [
     name: 'Enable HLO Dependency Arrows',
     description:
       'Draw arrows between the selected HLO op and its operands and consumers.',
-    default: false,
+    default: true,
   },
   {
     id: 'enable_minimap',
     name: 'Enable Minimap',
     description: 'Enable the timeline overview minimap bar in Trace Viewer.',
-    default: false,
+    default: true,
   },
   {
     id: 'enable_right_side_panel',
     name: 'Enable Right Side Panel',
     description:
       'Enable the collapsible right side panel and companion rail in Trace Viewer.',
-    default: false,
+    default: true,
   },
 ] as const;
 

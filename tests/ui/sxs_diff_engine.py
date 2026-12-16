@@ -320,8 +320,24 @@ class SxsDiffEngine:
       background_color: tuple[int, int, int, int] = (255, 255, 255, 255),
       mask_boxes_a: tuple[tuple[int, int, int, int], ...] = (),
       mask_boxes_b: tuple[tuple[int, int, int, int], ...] = (),
+      *,
+      include_report_images: bool = True,
   ) -> VisualDiff:
-    """Computes perceptual pixel difference between two PNG screenshots."""
+    """Computes perceptual pixel difference between two PNG screenshots.
+
+    Args:
+      img_bytes_a: Baseline screenshot PNG bytes.
+      img_bytes_b: Candidate screenshot PNG bytes.
+      background_color: Opaque RGBA canvas background for alpha flattening.
+      mask_boxes_a: Bounding boxes excluded from visual diffing on baseline.
+      mask_boxes_b: Bounding boxes excluded from visual diffing on candidate.
+      include_report_images: When False, skips PNG encoding of heatmaps and
+        annotated screenshots when the visual diff is within budget and has no
+        geometry or mask errors.
+
+    Returns:
+      VisualDiff summarizing pixel divergence and optional report image bytes.
+    """
     if not img_bytes_a and not img_bytes_b:
       return VisualDiff(
           diff_ratio=0.0,
@@ -330,8 +346,12 @@ class SxsDiffEngine:
           base_png_bytes=b"",
           candidate_png_bytes=b"",
       )
+    identical_bytes = img_bytes_a == img_bytes_b
     img_a, err_a = _decode_rgba(img_bytes_a)
-    img_b, err_b = _decode_rgba(img_bytes_b)
+    if identical_bytes:
+      img_b, err_b = img_a, err_a
+    else:
+      img_b, err_b = _decode_rgba(img_bytes_b)
     if img_a is None or img_b is None:
       err_msg = err_a or err_b
       total_bytes = max(len(img_bytes_a), len(img_bytes_b))
@@ -348,13 +368,39 @@ class SxsDiffEngine:
     dimension_mismatch = (
         f"{img_a.size} vs {img_b.size}" if img_a.size != img_b.size else None
     )
-    # Screenshots leave transparent pixels wherever the page did not paint, and
-    # two runs may differ in extent. Flattening both onto identically sized
-    # opaque canvases makes alpha and trailing padding comparable pixel-wise.
     target_size = (
         max(img_a.width, img_b.width),
         max(img_a.height, img_b.height),
     )
+    total_pixels = target_size[0] * target_size[1]
+    clamped_a = _clamp_boxes(mask_boxes_a, target_size[0], target_size[1])
+    clamped_b = _clamp_boxes(mask_boxes_b, target_size[0], target_size[1])
+    max_masked_area = max(
+        _box_union_area(clamped_a, target_size),
+        _box_union_area(clamped_b, target_size),
+    )
+    mask_error = None
+    if max_masked_area > 0.5 * total_pixels:
+      mask_error = (
+          f"Mask covers >50% of page ({max_masked_area}/{total_pixels} px)"
+      )
+
+    if identical_bytes and mask_error is None and not include_report_images:
+      return VisualDiff(
+          diff_ratio=0.0,
+          total_pixels=total_pixels,
+          diff_pixels=0,
+          heatmap_png_bytes=None,
+          dimension_mismatch=None,
+          base_png_bytes=img_bytes_a,
+          candidate_png_bytes=img_bytes_b,
+          spatial_digest="",
+          mask_error=None,
+      )
+
+    # Screenshots leave transparent pixels wherever the page did not paint, and
+    # two runs may differ in extent. Flattening both onto identically sized
+    # opaque canvases makes alpha and trailing padding comparable pixel-wise.
     flat_a = Image.new("RGBA", target_size, background_color)
     flat_a.alpha_composite(img_a)
     flat_b = Image.new("RGBA", target_size, background_color)
@@ -371,19 +417,7 @@ class SxsDiffEngine:
         lambda level: 255 if level > _MIN_CHANNEL_DELTA else 0
     )
 
-    total_pixels = target_size[0] * target_size[1]
-    clamped_a = _clamp_boxes(mask_boxes_a, target_size[0], target_size[1])
-    clamped_b = _clamp_boxes(mask_boxes_b, target_size[0], target_size[1])
-    max_masked_area = max(
-        _box_union_area(clamped_a, target_size),
-        _box_union_area(clamped_b, target_size),
-    )
-    mask_error = None
-    if max_masked_area > 0.5 * total_pixels:
-      mask_error = (
-          f"Mask covers >50% of page ({max_masked_area}/{total_pixels} px)"
-      )
-    else:
+    if mask_error is None:
       mask_draw = ImageDraw.Draw(mask)
       for x0, y0, x1, y1 in (*clamped_a, *clamped_b):
         mask_draw.rectangle([x0, y0, x1 - 1, y1 - 1], fill=0)
@@ -396,6 +430,28 @@ class SxsDiffEngine:
     # still fails the waypoint: it travels in dimension_mismatch.
     diff_pixels = mask.histogram()[255]
     diff_ratio = diff_pixels / total_pixels if total_pixels else 0.0
+    spatial_digest = (
+        hashlib.sha256(mask.tobytes()).hexdigest() if diff_pixels > 0 else ""
+    )
+
+    needs_report_images = (
+        include_report_images
+        or diff_ratio > _MAX_VISUAL_DIFF_RATIO
+        or bool(dimension_mismatch)
+        or bool(mask_error)
+    )
+    if not needs_report_images:
+      return VisualDiff(
+          diff_ratio=diff_ratio,
+          total_pixels=total_pixels,
+          diff_pixels=diff_pixels,
+          heatmap_png_bytes=None,
+          dimension_mismatch=dimension_mismatch,
+          base_png_bytes=img_bytes_a,
+          candidate_png_bytes=img_bytes_b,
+          spatial_digest=spatial_digest,
+          mask_error=mask_error,
+      )
 
     # Alpha-blend red highlight over candidate render where pixels diverged,
     # preserving candidate RGB details underneath and full 255 alpha opacity.
@@ -415,9 +471,6 @@ class SxsDiffEngine:
         _annotate_masked_regions(img_b, _clamp_boxes(mask_boxes_b, *img_b.size))
         if clamped_b
         else img_bytes_b
-    )
-    spatial_digest = (
-        hashlib.sha256(mask.tobytes()).hexdigest() if diff_pixels > 0 else ""
     )
     return VisualDiff(
         diff_ratio=diff_ratio,
@@ -593,6 +646,14 @@ class SxsDiffEngine:
 
   def compute_dom_diff(self, html_a: str, html_b: str) -> DomDiff:
     """Computes line-by-line DOM structural differences."""
+    if html_a == html_b:
+      return DomDiff(
+          has_changes=False,
+          unified_diff="",
+          added_lines=0,
+          deleted_lines=0,
+          diff_digest=hashlib.sha256(b"").hexdigest(),
+      )
     clean_a = self.sanitize_dom(html_a).splitlines(keepends=True)
     clean_b = self.sanitize_dom(html_b).splitlines(keepends=True)
     diff_lines = list(
@@ -698,13 +759,23 @@ class SxsDiffEngine:
       requests_b: list[dict[str, object]],
       mask_boxes_a: tuple[tuple[int, int, int, int], ...] = (),
       mask_boxes_b: tuple[tuple[int, int, int, int], ...] = (),
+      *,
+      include_report_images: bool = True,
   ) -> WaypointDiff:
     """Evaluates multi-modal waypoint deltas with diff hashing."""
-    visual = self.compute_visual_diff(
-        img_a, img_b, mask_boxes_a=mask_boxes_a, mask_boxes_b=mask_boxes_b
-    )
     dom = self.compute_dom_diff(html_a, html_b)
     network = self.compute_network_diff(requests_a, requests_b)
+    visual = self.compute_visual_diff(
+        img_a,
+        img_b,
+        mask_boxes_a=mask_boxes_a,
+        mask_boxes_b=mask_boxes_b,
+        include_report_images=include_report_images
+        or (
+            (dom.has_changes or network.has_changes)
+            and bool(mask_boxes_a or mask_boxes_b)
+        ),
+    )
 
     hasher = hashlib.sha256()
     hasher.update(f"{journey_name}:{waypoint_name}:".encode("utf-8"))

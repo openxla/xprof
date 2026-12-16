@@ -601,6 +601,142 @@ EMSCRIPTEN_BINDINGS(trace_event_parser) {
               timeline.ZoomEvent(selected_event_index);
             }
           }))
+      // Same as Alt+Left and Alt+Right: go back and forward between the views
+      // that the user visited. They do nothing if there is no such view.
+      .function("goToPreviousView", emscripten::optional_override(
+                                        [](traceviewer::Application& app) {
+                                          app.timeline().GoToPreviousView();
+                                        }))
+      .function("goToNextView", emscripten::optional_override(
+                                    [](traceviewer::Application& app) {
+                                      app.timeline().GoToNextView();
+                                    }))
+      .function(
+          "getVisibleRange",
+          emscripten::optional_override([](traceviewer::Application& app) {
+            const traceviewer::TimeRange range = app.timeline().visible_range();
+            emscripten::val obj = emscripten::val::object();
+            obj.set("startUs", range.start());
+            obj.set("endUs", range.end());
+            return obj;
+          }))
+      .function("focusTimeRange",
+                emscripten::optional_override([](traceviewer::Application& app,
+                                                 Microseconds start_us,
+                                                 Microseconds end_us) {
+                  app.timeline().FocusTimeRange(
+                      {std::min(start_us, end_us), std::max(start_us, end_us)});
+                }))
+      .function("restoreSelectedTimeRange",
+                emscripten::optional_override([](traceviewer::Application& app,
+                                                 Microseconds start_us,
+                                                 Microseconds end_us) {
+                  return app.timeline().RestoreSelectedTimeRange(
+                      {std::min(start_us, end_us), std::max(start_us, end_us)});
+                }))
+      .function("removeSelectedTimeRange",
+                emscripten::optional_override([](traceviewer::Application& app,
+                                                 Microseconds start_us,
+                                                 Microseconds end_us) {
+                  return app.timeline().RemoveSelectedTimeRangeByBounds(
+                      {std::min(start_us, end_us), std::max(start_us, end_us)});
+                }))
+      .function("restoreBookmark",
+                emscripten::optional_override(
+                    [](traceviewer::Application& app, Microseconds time_us) {
+                      return app.timeline().RestoreBookmark(time_us);
+                    }))
+      .function("removeBookmark",
+                emscripten::optional_override(
+                    [](traceviewer::Application& app, Microseconds time_us) {
+                      return app.timeline().RemoveBookmarkByTime(time_us);
+                    }))
+      .function(
+          "setSelectedTimeRanges",
+          emscripten::optional_override([](traceviewer::Application& app,
+                                           const emscripten::val& flat_bounds) {
+            if (!flat_bounds.isArray()) return;
+            const std::vector<double> values =
+                emscripten::vecFromJSArray<double>(flat_bounds);
+            std::vector<traceviewer::TimeRange> ranges;
+            ranges.reserve(values.size() / 2);
+            for (size_t i = 0; i + 1 < values.size(); i += 2) {
+              const double start = values[i];
+              const double end = values[i + 1];
+              if (std::isfinite(start) && std::isfinite(end)) {
+                ranges.emplace_back(std::min(start, end), std::max(start, end));
+              }
+            }
+            app.timeline().SetSelectedTimeRangesSilent(std::move(ranges));
+          }))
+      .function(
+          "setBookmarks",
+          emscripten::optional_override([](traceviewer::Application& app,
+                                           const emscripten::val& times_val) {
+            if (!times_val.isArray()) return;
+            const std::vector<double> raw =
+                emscripten::vecFromJSArray<double>(times_val);
+            std::vector<Microseconds> times;
+            times.reserve(raw.size());
+            for (const double t : raw) {
+              if (std::isfinite(t)) times.push_back(t);
+            }
+            app.timeline().SetBookmarksSilent(std::move(times));
+          }))
+      .function("setCanvasUndoRedoEnabled",
+                &traceviewer::Application::SetCanvasUndoRedoEnabled)
+      .function(
+          "setSelectedTimeRangeLabels",
+          emscripten::optional_override([](traceviewer::Application& app,
+                                           const emscripten::val& flat_bounds,
+                                           const emscripten::val& labels_val) {
+            if (!flat_bounds.isArray() || !labels_val.isArray()) return;
+            const std::vector<double> bounds =
+                emscripten::vecFromJSArray<double>(flat_bounds);
+            const std::vector<std::string> texts =
+                emscripten::vecFromJSArray<std::string>(labels_val);
+            const size_t count = std::min(bounds.size() / 2, texts.size());
+            std::vector<traceviewer::Timeline::LabeledTimeRange> entries;
+            entries.reserve(count);
+            for (size_t i = 0; i < count; ++i) {
+              const double s = bounds[i * 2];
+              const double e = bounds[i * 2 + 1];
+              if (std::isfinite(s) && std::isfinite(e) && !texts[i].empty()) {
+                entries.push_back({{std::min(s, e), std::max(s, e)}, texts[i]});
+              }
+            }
+            app.timeline().SetSelectedTimeRangeLabels(std::move(entries));
+          }))
+      .function(
+          "setBookmarkLabels",
+          emscripten::optional_override([](traceviewer::Application& app,
+                                           const emscripten::val& times_val,
+                                           const emscripten::val& labels_val) {
+            if (!times_val.isArray() || !labels_val.isArray()) return;
+            const std::vector<double> times =
+                emscripten::vecFromJSArray<double>(times_val);
+            const std::vector<std::string> texts =
+                emscripten::vecFromJSArray<std::string>(labels_val);
+            const size_t count = std::min(times.size(), texts.size());
+            std::vector<traceviewer::Timeline::LabeledBookmark> entries;
+            entries.reserve(count);
+            for (size_t i = 0; i < count; ++i) {
+              if (std::isfinite(times[i]) && !texts[i].empty()) {
+                entries.push_back({times[i], texts[i]});
+              }
+            }
+            app.timeline().SetBookmarkLabels(std::move(entries));
+          }))
+      .function(
+          "revealCounterSample",
+          emscripten::optional_override([](traceviewer::Application& app,
+                                           const std::string& name,
+                                           Microseconds time_us, int pid) {
+            const std::optional<ProcessId> maybe_pid =
+                pid >= 0 ? std::optional<ProcessId>(static_cast<ProcessId>(pid))
+                         : std::nullopt;
+            return app.timeline().RevealCounterSample(name, time_us, maybe_pid);
+          }))
       .function("selectEvent",
                 emscripten::optional_override(
                     [](traceviewer::Application& app, int event_index) {

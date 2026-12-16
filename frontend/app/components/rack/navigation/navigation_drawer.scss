@@ -56,7 +56,15 @@
   flex: 1;
   min-height: 0;
   padding: var(--spacing-3, 12px) 0;
-  overflow-y: auto;
+  overflow: hidden auto;
+  scrollbar-width: none;
+  -ms-overflow-style: none;
+}
+
+.drawer-content::-webkit-scrollbar {
+  display: none;
+  width: 0;
+  height: 0;
 }
 
 .drawer-footer {

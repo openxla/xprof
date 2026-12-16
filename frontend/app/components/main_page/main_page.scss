@@ -21,12 +21,18 @@ mat-sidenav {
   @include common.border-right-gray;
 
   &.new-nav-sidenav {
+    border-right: none;
     transition: width
       var(
         --rack-nav-transition,
         var(--motion-duration-short, 150ms)
           var(--motion-easing-standard, cubic-bezier(0.2, 0, 0, 1))
       );
+
+    rack-navigation-drawer {
+      width: 100%;
+      min-width: 0;
+    }
   }
 }
 

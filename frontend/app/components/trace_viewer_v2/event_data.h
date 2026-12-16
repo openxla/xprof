@@ -66,6 +66,12 @@ inline constexpr absl::string_view kViewportChangedMax = "max_ms";
 inline constexpr absl::string_view kMouseModeChanged = "mouse_mode_changed";
 inline constexpr absl::string_view kMouseModeKey = "mouseMode";
 
+// Constants for view history changed event, which tells whether the timeline
+// can go back or forward between the views that the user visited.
+inline constexpr absl::string_view kViewHistoryChanged = "view_history_changed";
+inline constexpr absl::string_view kViewHistoryCanGoBack = "canGoBack";
+inline constexpr absl::string_view kViewHistoryCanGoForward = "canGoForward";
+
 // Constants for schedule minimap updated event.
 inline constexpr absl::string_view kMinimapUpdated = "minimap_updated";
 
@@ -76,6 +82,18 @@ inline constexpr absl::string_view kSelectedEventDependenciesOperands =
     "operandNames";
 inline constexpr absl::string_view kSelectedEventDependenciesConsumers =
     "consumerNames";
+
+// Constants for selected time ranges changed event.
+inline constexpr absl::string_view kSelectedTimeRangesChanged =
+    "selected_time_ranges_changed";
+inline constexpr absl::string_view kSelectedTimeRangesList = "ranges";
+inline constexpr absl::string_view kSelectedTimeRangeStart = "startUs";
+inline constexpr absl::string_view kSelectedTimeRangeEnd = "endUs";
+
+// Constants for bookmarks changed event.
+inline constexpr absl::string_view kBookmarksChanged = "bookmarks_changed";
+inline constexpr absl::string_view kBookmarksList = "bookmarks";
+inline constexpr absl::string_view kBookmarkTime = "timeUs";
 
 }  // namespace traceviewer
 

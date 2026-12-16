@@ -28,6 +28,7 @@ import glob
 import logging
 import os
 import tempfile
+import types
 from typing import Any
 
 from xprof.convert import csv_writer
@@ -41,6 +42,30 @@ from xprof.convert import _pywrap_profiler_plugin
 logger = logging.getLogger('tensorboard')
 
 _ALL_HOSTS = 'ALL_HOSTS'
+
+# Maps legacy or alternate client tool tags (keys) to canonical XProf tool names
+# in `profile_plugin.XPLANE_TOOLS` (values), so `xspace_to_tool_data` dispatch
+# branches and `XPLANE_TOOLS_*` host sets only need canonical names.
+TOOL_ALIASES = types.MappingProxyType({
+    'hlo_op_stats': 'hlo_stats',
+    'hlo_op_profile': 'op_profile',
+    'input_pipeline': 'input_pipeline_analyzer',
+    'tensorflow_stats': 'framework_op_stats',
+})
+
+
+def canonical_tool_name(tool: str) -> str:
+  """Resolves a legacy or alternate tool name to its canonical XProf name."""
+  return TOOL_ALIASES.get(tool, tool)
+
+
+def parse_bool_option(value: Any) -> bool:
+  """Parses a boolean tool option from a bool, string, or scalar."""
+  if isinstance(value, bool):
+    return value
+  if isinstance(value, str):
+    return value.lower() in ('true', '1')
+  return bool(value)
 
 
 def process_raw_trace(raw_trace: bytes) -> str:
@@ -206,17 +231,19 @@ def xspace_to_tool_data(
   Returns:
     Returns a string of tool data and the content type for the response.
   """
-  if xspace_wrapper_func is None and _is_profile_data_or_session(xspace_paths):
-    return profile_data_to_tool_data(xspace_paths, tool, params)
-
-  if xspace_wrapper_func is None:
-    xspace_wrapper_func = _pywrap_profiler_plugin.xspace_to_tools_data
   if tool.endswith('^'):
     old_tool = tool
     tool = tool[:-1]  # Remove the trailing '^'
     logger.warning(
         'Received old tool format: %s; mapped to new format: %s', old_tool, tool
     )
+  tool = canonical_tool_name(tool)
+
+  if xspace_wrapper_func is None and _is_profile_data_or_session(xspace_paths):
+    return profile_data_to_tool_data(xspace_paths, tool, params)
+
+  if xspace_wrapper_func is None:
+    xspace_wrapper_func = _pywrap_profiler_plugin.xspace_to_tools_data
   data = None
   content_type = 'application/json'
   options = {}
@@ -274,16 +301,15 @@ def xspace_to_tool_data(
     raw_data, success = xspace_wrapper_func(xspace_paths, tool, options)
     if success:
       data = raw_data
-  elif tool == 'hlo_op_profile':
-    options['group_by'] = params.get('group_by', 'program')
-    raw_data, success = xspace_wrapper_func(xspace_paths, tool, options)
-    if success:
-      data = raw_data
-  elif tool in ('hlo_stats', 'hlo_op_stats'):
-    json_data, success = xspace_wrapper_func(xspace_paths, 'hlo_stats', options)
+  elif tool == 'hlo_stats':
+    json_data, success = xspace_wrapper_func(xspace_paths, tool, options)
     if success:
       data = json_data
   elif tool == 'roofline_model':
+    if params.get('apply_time_scale_multiplier') is not None:
+      options['apply_time_scale_multiplier'] = parse_bool_option(
+          params['apply_time_scale_multiplier']
+      )
     json_data, success = xspace_wrapper_func(xspace_paths, tool, options)
     if success:
       data = json_data
@@ -299,7 +325,7 @@ def xspace_to_tool_data(
       data_type = options.get('type', '')
       if data_type in download_hlo_types:
         content_type = 'application/octet-stream'
-      if data_type == graph_html_type:
+      if data_type == graph_html_type and options.get('format') == 'html':
         content_type = 'text/html'
     else:
       # TODO(tf-profiler) Handle errors for other tools as well,
@@ -339,6 +365,9 @@ def xspace_to_tool_data(
         raw_data = raw_data.decode('utf-8', errors='replace')
       raise ValueError(raw_data)
   elif tool == 'inference_profile':
+    for key in ('session_id', 'request_column', 'batch_column'):
+      if params.get(key):
+        options[key] = params[key]
     json_data, success = xspace_wrapper_func(xspace_paths, tool, options)
     if success:
       data = json_data

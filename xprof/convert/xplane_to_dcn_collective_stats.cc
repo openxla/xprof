@@ -200,9 +200,11 @@ absl::StatusOr<bool> ConvertMultiXSpaceToDcnCollectiveStats(
 
 absl::StatusOr<DcnSlackAnalysis> GetDcnSlackAnalysisByHostName(
     const SessionSnapshot& session_snapshot, const std::string hostname) {
-  if (!xprof::IsSafeFilenameComponent(hostname) ||
-      (hostname != kAllHostsIdentifier &&
-       !session_snapshot.HasHost(hostname))) {
+  const bool is_valid_host =
+      (hostname.empty() && session_snapshot.HasHost("")) ||
+      (xprof::IsSafeFilenameComponent(hostname) &&
+       (hostname == kAllHostsIdentifier || session_snapshot.HasHost(hostname)));
+  if (!is_valid_host) {
     return absl::InvalidArgumentError("Invalid hostname.");
   }
   TF_ASSIGN_OR_RETURN(bool has_dcn_collective_stats,

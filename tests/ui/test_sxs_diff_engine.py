@@ -17,6 +17,7 @@
 import contextlib
 import dataclasses
 import enum
+import hashlib
 import io
 import json
 import os
@@ -1862,6 +1863,458 @@ class SxsDiffEngineTest(unittest.TestCase):
       empty_html = pathlib.Path(empty_path).read_text(encoding="utf-8")
       self.assertIn("NO WAYPOINTS EVALUATED", empty_html)
       self.assertIn("badge badge-fail", empty_html)
+
+  def test_include_report_images_false_fast_path_and_edge_cases(self):
+    """Verifies opt-in fast-path skips unused PNGs while preserving edge cases."""
+    engine = SxsDiffEngine(approved_manifest_path="")
+    img_grey = _create_test_image((128, 128, 128), size=(40, 40))
+    img_red = _create_test_image((250, 0, 0), size=(40, 40))
+
+    # Byte-identical valid PNGs skip heatmap encoding while keeping metrics.
+    fast_same = engine.compute_visual_diff(
+        img_grey, img_grey, include_report_images=False
+    )
+    full_same = engine.compute_visual_diff(
+        img_grey, img_grey, include_report_images=True
+    )
+    self.assertEqual(fast_same.diff_ratio, 0.0)
+    self.assertEqual(fast_same.total_pixels, full_same.total_pixels)
+    self.assertIsNone(fast_same.heatmap_png_bytes)
+    self.assertEqual(fast_same.base_png_bytes, img_grey)
+    self.assertEqual(fast_same.candidate_png_bytes, img_grey)
+    self.assertIsNotNone(full_same.heatmap_png_bytes)
+
+    # Non-identical sub-threshold PNGs (1/1600 = 0.000625 <= 0.001) skip
+    # heatmap encoding under include_report_images=False while preserving
+    # metrics and spatial digest.
+    near_grey_img = Image.new("RGB", (40, 40), (128, 128, 128))
+    near_grey_img.putpixel((0, 0), (250, 0, 0))
+    near_grey_buf = io.BytesIO()
+    near_grey_img.save(near_grey_buf, format="PNG")
+    img_near_grey = near_grey_buf.getvalue()
+    self.assertNotEqual(img_near_grey, img_grey)
+    sub_thresh = engine.compute_visual_diff(
+        img_grey, img_near_grey, include_report_images=False
+    )
+    self.assertEqual(sub_thresh.diff_pixels, 1)
+    self.assertAlmostEqual(sub_thresh.diff_ratio, 1 / 1600)
+    self.assertIsNone(sub_thresh.dimension_mismatch)
+    self.assertIsNone(sub_thresh.mask_error)
+    self.assertIsNone(sub_thresh.heatmap_png_bytes)
+    self.assertEqual(sub_thresh.base_png_bytes, img_grey)
+    self.assertEqual(sub_thresh.candidate_png_bytes, img_near_grey)
+    self.assertTrue(sub_thresh.spatial_digest)
+
+    # Empty-bytes guard must remain ahead of byte-identical handling.
+    fast_empty = engine.compute_visual_diff(
+        b"", b"", include_report_images=False
+    )
+    self.assertEqual(fast_empty.total_pixels, 0)
+    self.assertEqual(fast_empty.diff_ratio, 0.0)
+    self.assertIsNone(fast_empty.dimension_mismatch)
+    self.assertIsNone(fast_empty.decode_error)
+
+    # Identical corrupt bytes must still report decode_error.
+    fast_corrupt = engine.compute_visual_diff(
+        b"not_a_png", b"not_a_png", include_report_images=False
+    )
+    self.assertIsNotNone(fast_corrupt.decode_error)
+    self.assertEqual(fast_corrupt.diff_ratio, 1.0)
+
+    # Real visual divergence falls through and renders heatmap + exact hash.
+    wp_fast_diff = engine.evaluate_waypoint(
+        journey_name="j",
+        waypoint_name="w",
+        img_a=img_grey,
+        img_b=img_red,
+        html_a="<div>A</div>",
+        html_b="<div>A</div>",
+        requests_a=[],
+        requests_b=[],
+        include_report_images=False,
+    )
+    wp_full_diff = engine.evaluate_waypoint(
+        journey_name="j",
+        waypoint_name="w",
+        img_a=img_grey,
+        img_b=img_red,
+        html_a="<div>A</div>",
+        html_b="<div>A</div>",
+        requests_a=[],
+        requests_b=[],
+        include_report_images=True,
+    )
+    self.assertEqual(wp_fast_diff.diff_hash, wp_full_diff.diff_hash)
+    self.assertIsNotNone(wp_fast_diff.visual.heatmap_png_bytes)
+
+    # mask_error (>50% masked) must fall through and render heatmap even when
+    # baseline and candidate PNG bytes are identical.
+    fast_mask_err = engine.compute_visual_diff(
+        img_grey,
+        img_grey,
+        mask_boxes_a=((0, 0, 40, 30),),
+        include_report_images=False,
+    )
+    self.assertIn("Mask covers >50% of page", fast_mask_err.mask_error or "")
+    self.assertIsNotNone(fast_mask_err.heatmap_png_bytes)
+
+    # DOM-only divergence with masks produces annotated screenshots in one pass.
+    with mock.patch.object(
+        engine, "compute_visual_diff", wraps=engine.compute_visual_diff
+    ) as spy_visual:
+      wp_dom_masked = engine.evaluate_waypoint(
+          journey_name="j",
+          waypoint_name="w",
+          img_a=img_grey,
+          img_b=img_grey,
+          html_a="<div>before</div>",
+          html_b="<div>after</div>",
+          requests_a=[],
+          requests_b=[],
+          mask_boxes_a=((5, 5, 15, 15),),
+          include_report_images=False,
+      )
+    spy_visual.assert_called_once()
+    self.assertEqual(wp_dom_masked.verdict, "CHANGED")
+    self.assertNotEqual(wp_dom_masked.visual.base_png_bytes, img_grey)
+
+    # Identical HTML fast-path matches empty SHA-256 without sanitize_dom.
+    with mock.patch.object(
+        engine, "sanitize_dom", side_effect=AssertionError("should skip")
+    ):
+      dom_fast = engine.compute_dom_diff("<div>same</div>", "<div>same</div>")
+    self.assertFalse(dom_fast.has_changes)
+    self.assertEqual(
+        dom_fast.diff_digest, hashlib.sha256(b"").hexdigest()
+    )
+
+  def test_shard_merge_orders_canonically_drops_same_pngs_and_fails_closed(
+      self,
+  ):
+    """Verifies shard serialization, canonical merge, skips, and INCOMPLETE."""
+    engine = SxsDiffEngine(approved_manifest_path="")
+    img_a = _create_test_image((20, 20, 20), size=(30, 30))
+    img_b = _create_test_image((240, 10, 10), size=(30, 30))
+    wp_same = engine.evaluate_waypoint(
+        journey_name="j_same",
+        waypoint_name="00_overview",
+        img_a=img_a,
+        img_b=img_a,
+        html_a="<div>same</div>",
+        html_b="<div>same</div>",
+        requests_a=[],
+        requests_b=[],
+    )
+    wp_diff = engine.evaluate_waypoint(
+        journey_name="j_diff",
+        waypoint_name="00_overview",
+        img_a=img_a,
+        img_b=img_b,
+        html_a="<div>a</div>",
+        html_b="<div>b</div>",
+        requests_a=[],
+        requests_b=[],
+    )
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+      shard_dir = pathlib.Path(tmpdir) / "shards"
+      sxs_report_generator.write_expected_journeys(
+          shard_dir, ["j_same", "j_skip", "j_diff"]
+      )
+      # Write out of order to verify canonical ordering in merged HTML.
+      diff_shard = sxs_report_generator.write_journey_shard(
+          shard_dir, "j_diff", [wp_diff], is_ab_comparison=True
+      )
+      same_shard = sxs_report_generator.write_journey_shard(
+          shard_dir, "j_same", [wp_same], is_ab_comparison=True
+      )
+      sxs_report_generator.write_journey_shard(
+          shard_dir,
+          "j_skip",
+          (),
+          is_ab_comparison=True,
+          status="skipped",
+          skip_reason="fixture absent",
+      )
+
+      same_json = json.loads(same_shard.read_text(encoding="utf-8"))
+      self.assertIsNone(same_json["waypoints"][0]["visual"]["base_png_bytes"])
+      self.assertIsNone(
+          same_json["waypoints"][0]["visual"]["heatmap_png_bytes"]
+      )
+      diff_json = json.loads(diff_shard.read_text(encoding="utf-8"))
+      self.assertIsInstance(
+          diff_json["waypoints"][0]["visual"]["base_png_bytes"], str
+      )
+      self.assertIsInstance(
+          diff_json["waypoints"][0]["visual"]["heatmap_png_bytes"], str
+      )
+
+      out_html = str(pathlib.Path(tmpdir) / "merged.html")
+      rc = sxs_report_generator.main(
+          ["--merge-shards", str(shard_dir), "--output", out_html]
+      )
+      self.assertEqual(rc, 0)
+      rendered = pathlib.Path(out_html).read_text(encoding="utf-8")
+      self.assertIn("DIFF DETECTED", rendered)
+      self.assertLess(rendered.index("j_same:"), rendered.index("j_diff:"))
+      self.assertNotIn("INCOMPLETE", rendered)
+
+      # Delete one expected shard (simulating a worker crash) -> fail closed.
+      diff_shard.unlink()
+      incomplete_html = str(pathlib.Path(tmpdir) / "incomplete.html")
+      with mock.patch.object(sys, "stderr", new_callable=io.StringIO) as err:
+        rc_fail = sxs_report_generator.main(
+            ["--merge-shards", str(shard_dir), "--output", incomplete_html]
+        )
+      self.assertEqual(rc_fail, 1)
+      self.assertIn("j_diff", err.getvalue())
+      incomplete_rendered = pathlib.Path(incomplete_html).read_text(
+          encoding="utf-8"
+      )
+      self.assertIn("badge badge-fail", incomplete_rendered)
+      self.assertIn("INCOMPLETE", incomplete_rendered)
+      self.assertIn("j_diff", incomplete_rendered)
+
+      # Completed shard with empty waypoints -> fail closed as INCOMPLETE.
+      sxs_report_generator.write_journey_shard(
+          shard_dir, "j_diff", (), is_ab_comparison=True, status="completed"
+      )
+      empty_wp_html = str(pathlib.Path(tmpdir) / "empty_wp.html")
+      with mock.patch.object(sys, "stderr", new_callable=io.StringIO) as err:
+        rc_empty_wp = sxs_report_generator.main(
+            ["--merge-shards", str(shard_dir), "--output", empty_wp_html]
+        )
+      self.assertEqual(rc_empty_wp, 1)
+      self.assertIn("j_diff (empty shard)", err.getvalue())
+
+      # Corrupt non-base64 PNG payload -> fail closed as INCOMPLETE.
+      diff_json["waypoints"][0]["visual"]["base_png_bytes"] = "!!!!"
+      diff_shard.write_text(json.dumps(diff_json), encoding="utf-8")
+      corrupt_b64_html = str(pathlib.Path(tmpdir) / "corrupt_b64.html")
+      with mock.patch.object(sys, "stderr", new_callable=io.StringIO) as err:
+        rc_corrupt_b64 = sxs_report_generator.main(
+            ["--merge-shards", str(shard_dir), "--output", corrupt_b64_html]
+        )
+      self.assertEqual(rc_corrupt_b64, 1)
+      self.assertIn("j_diff (corrupt shard)", err.getvalue())
+
+      # Missing expected_journeys.json -> fail closed even if shards exist.
+      (shard_dir / sxs_report_generator.EXPECTED_JOURNEYS_FILENAME).unlink()
+      missing_exp_html = str(pathlib.Path(tmpdir) / "missing_expected.html")
+      with mock.patch.object(sys, "stderr", new_callable=io.StringIO):
+        rc_missing = sxs_report_generator.main(
+            ["--merge-shards", str(shard_dir), "--output", missing_exp_html]
+        )
+      self.assertEqual(rc_missing, 1)
+      self.assertIn(
+          "INCOMPLETE",
+          pathlib.Path(missing_exp_html).read_text(encoding="utf-8"),
+      )
+
+  def test_shard_merge_missing_is_approved_defaults_false_and_publishes(self):
+    """Verifies omitted shard defaults (is_approved/is_ab) and publishing."""
+    engine = SxsDiffEngine(approved_manifest_path="")
+    img_a = _create_test_image((20, 20, 20), size=(30, 30))
+    img_b = _create_test_image((240, 10, 10), size=(30, 30))
+    wp_diff = engine.evaluate_waypoint(
+        journey_name="j_diff",
+        waypoint_name="00_overview",
+        img_a=img_a,
+        img_b=img_b,
+        html_a="<div>a</div>",
+        html_b="<div>b</div>",
+        requests_a=[],
+        requests_b=[],
+    )
+    with tempfile.TemporaryDirectory() as tmpdir:
+      shard_dir = pathlib.Path(tmpdir) / "shards"
+      artifacts_dir = pathlib.Path(tmpdir) / "undeclared_outputs"
+      artifacts_dir.mkdir()
+      sxs_report_generator.write_expected_journeys(shard_dir, ["j_diff"])
+      diff_shard = sxs_report_generator.write_journey_shard(
+          shard_dir, "j_diff", [wp_diff], is_ab_comparison=True
+      )
+      payload = json.loads(diff_shard.read_text(encoding="utf-8"))
+      payload["waypoints"][0].pop("is_approved")
+      payload.pop("is_ab_comparison")
+      diff_shard.write_text(json.dumps(payload), encoding="utf-8")
+
+      # pylint: disable=protected-access
+      restored = sxs_report_generator._waypoint_from_dict(
+          payload["waypoints"][0]
+      )
+      # pylint: enable=protected-access
+      self.assertIs(restored.is_approved, False)
+
+      out_html = str(pathlib.Path(tmpdir) / "merged_out.html")
+      with mock.patch.dict(
+          os.environ,
+          {"TEST_UNDECLARED_OUTPUTS_DIR": str(artifacts_dir)},
+          clear=False,
+      ):
+        os.environ.pop("XPROF_BASELINE_SERVER_URL", None)
+        report_path, failures = sxs_report_generator.merge_sxs_shards(
+            shard_dir, out_html
+        )
+      self.assertEqual(failures, [])
+      rendered = pathlib.Path(report_path).read_text(encoding="utf-8")
+      self.assertIn("DIFF DETECTED", rendered)
+      self.assertIn("Author Action Required", rendered)
+      self.assertNotIn("Single-Server Reproducibility Drift", rendered)
+      self.assertNotIn("AUTHOR APPROVED", rendered)
+      published = artifacts_dir / "merged_out.html"
+      self.assertTrue(published.is_file())
+      self.assertEqual(published.read_text(encoding="utf-8"), rendered)
+
+  def test_shard_merge_cleans_stale_shards_and_rejects_mismatched_run_id(self):
+    """Verifies stale shard cleanup and run_id nonce enforcement on merge."""
+    engine = SxsDiffEngine(approved_manifest_path="")
+    img_a = _create_test_image((20, 20, 20), size=(30, 30))
+    wp_same = engine.evaluate_waypoint(
+        journey_name="j_same",
+        waypoint_name="00_overview",
+        img_a=img_a,
+        img_b=img_a,
+        html_a="<div>same</div>",
+        html_b="<div>same</div>",
+        requests_a=[],
+        requests_b=[],
+    )
+    with tempfile.TemporaryDirectory() as tmpdir:
+      shard_dir = pathlib.Path(tmpdir) / "shards"
+      stale_path = sxs_report_generator.write_journey_shard(
+          shard_dir, "j_same", [wp_same], is_ab_comparison=True, run_id="old-1"
+      )
+      self.assertTrue(stale_path.is_file())
+
+      # Writing expected journeys removes pre-existing shard_*.json files.
+      sxs_report_generator.write_expected_journeys(
+          shard_dir, ["j_same"], run_id="run-new"
+      )
+      self.assertFalse(stale_path.exists())
+      cleaned_html = str(pathlib.Path(tmpdir) / "cleaned.html")
+      with mock.patch.object(sys, "stderr", new_callable=io.StringIO) as err:
+        rc_cleaned = sxs_report_generator.main(
+            ["--merge-shards", str(shard_dir), "--output", cleaned_html]
+        )
+      self.assertEqual(rc_cleaned, 1)
+      self.assertIn("j_same", err.getvalue())
+      self.assertIn(
+          "INCOMPLETE", pathlib.Path(cleaned_html).read_text(encoding="utf-8")
+      )
+
+      # Stale shard with mismatched run_id planted after collection is rejected.
+      sxs_report_generator.write_journey_shard(
+          shard_dir, "j_same", [wp_same], is_ab_comparison=True, run_id="old-2"
+      )
+      mismatch_html = str(pathlib.Path(tmpdir) / "mismatch.html")
+      with mock.patch.object(sys, "stderr", new_callable=io.StringIO):
+        rc_mismatch = sxs_report_generator.main(
+            ["--merge-shards", str(shard_dir), "--output", mismatch_html]
+        )
+      self.assertEqual(rc_mismatch, 1)
+      self.assertIn(
+          "INCOMPLETE", pathlib.Path(mismatch_html).read_text(encoding="utf-8")
+      )
+
+      # Shard omitting run_id entirely is also rejected when run_id is expected.
+      shard_file = next(shard_dir.glob("shard_*.json"))
+      data = json.loads(shard_file.read_text(encoding="utf-8"))
+      data.pop("run_id", None)
+      shard_file.write_text(json.dumps(data), encoding="utf-8")
+      missing_nonce_html = str(pathlib.Path(tmpdir) / "missing_nonce.html")
+      with mock.patch.object(sys, "stderr", new_callable=io.StringIO):
+        rc_missing_nonce = sxs_report_generator.main(
+            ["--merge-shards", str(shard_dir), "--output", missing_nonce_html]
+        )
+      self.assertEqual(rc_missing_nonce, 1)
+      self.assertIn(
+          "INCOMPLETE",
+          pathlib.Path(missing_nonce_html).read_text(encoding="utf-8"),
+      )
+
+  def test_shard_merge_fails_closed_on_duplicate_journey_ids_and_shards(self):
+    """Verifies duplicate expected journey IDs and duplicate shards fail."""
+    engine = SxsDiffEngine(approved_manifest_path="")
+    img_a = _create_test_image((20, 20, 20), size=(30, 30))
+    wp_same = engine.evaluate_waypoint(
+        journey_name="j_same",
+        waypoint_name="00_overview",
+        img_a=img_a,
+        img_b=img_a,
+        html_a="<div>same</div>",
+        html_b="<div>same</div>",
+        requests_a=[],
+        requests_b=[],
+    )
+    with tempfile.TemporaryDirectory() as tmpdir:
+      shard_dir = pathlib.Path(tmpdir) / "shards"
+      sxs_report_generator.write_expected_journeys(
+          shard_dir, ["j_same", "j_same"], run_id="dup-run"
+      )
+      shard_file = sxs_report_generator.write_journey_shard(
+          shard_dir, "j_same", [wp_same], is_ab_comparison=True
+      )
+      dup_id_html = str(pathlib.Path(tmpdir) / "dup_id.html")
+      with mock.patch.object(sys, "stderr", new_callable=io.StringIO) as err:
+        rc_dup_id = sxs_report_generator.main(
+            ["--merge-shards", str(shard_dir), "--output", dup_id_html]
+        )
+      self.assertEqual(rc_dup_id, 1)
+      self.assertIn("j_same (duplicate journey id)", err.getvalue())
+      dup_rendered = pathlib.Path(dup_id_html).read_text(encoding="utf-8")
+      self.assertIn("INCOMPLETE", dup_rendered)
+      self.assertIn("1 Waypoints Evaluated", dup_rendered)
+
+      # Two distinct shard files claiming the same journey_id fail closed.
+      sxs_report_generator.write_expected_journeys(
+          shard_dir, ["j_same"], run_id="dup-shard-run"
+      )
+      shard_file = sxs_report_generator.write_journey_shard(
+          shard_dir, "j_same", [wp_same], is_ab_comparison=True
+      )
+      (shard_dir / "shard_extra_copy.json").write_text(
+          shard_file.read_text(encoding="utf-8"), encoding="utf-8"
+      )
+      dup_shard_html = str(pathlib.Path(tmpdir) / "dup_shard.html")
+      with mock.patch.object(sys, "stderr", new_callable=io.StringIO) as err:
+        rc_dup_shard = sxs_report_generator.main(
+            ["--merge-shards", str(shard_dir), "--output", dup_shard_html]
+        )
+      self.assertEqual(rc_dup_shard, 1)
+      self.assertIn("j_same (duplicate shard)", err.getvalue())
+      self.assertIn(
+          "INCOMPLETE", pathlib.Path(dup_shard_html).read_text(encoding="utf-8")
+      )
+
+  def test_shard_merge_all_skipped_exits_nonzero_with_no_waypoints_badge(self):
+    """Verifies all-skipped runs render NO WAYPOINTS EVALUATED and exit 1."""
+    with tempfile.TemporaryDirectory() as tmpdir:
+      shard_dir = pathlib.Path(tmpdir) / "shards"
+      sxs_report_generator.write_expected_journeys(
+          shard_dir, ["j_skip_1", "j_skip_2"]
+      )
+      for jid in ("j_skip_1", "j_skip_2"):
+        sxs_report_generator.write_journey_shard(
+            shard_dir,
+            jid,
+            (),
+            is_ab_comparison=True,
+            status="skipped",
+            skip_reason="fixture absent",
+        )
+      skipped_html = str(pathlib.Path(tmpdir) / "all_skipped.html")
+      with mock.patch.object(sys, "stderr", new_callable=io.StringIO) as err:
+        rc = sxs_report_generator.main(
+            ["--merge-shards", str(shard_dir), "--output", skipped_html]
+        )
+      self.assertEqual(rc, 1)
+      self.assertIn("ERROR: SxS shard merge failed:", err.getvalue())
+      self.assertIn("0 waypoints evaluated", err.getvalue())
+      rendered = pathlib.Path(skipped_html).read_text(encoding="utf-8")
+      self.assertIn("badge badge-fail", rendered)
+      self.assertIn("NO WAYPOINTS EVALUATED", rendered)
 
 
 if __name__ == "__main__":

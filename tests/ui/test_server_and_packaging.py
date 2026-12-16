@@ -1647,10 +1647,15 @@ class HarnessInvariantsAndConftestTest(unittest.TestCase):
     fake_pytest.Item = object
     fake_pytest.CallInfo = _StubCallInfo
     fake_pytest.FixtureRequest = object
+    fake_pytest.Config = object
+    fake_pytest.Session = object
 
     fake_report_mod: Any = types.ModuleType("tests.ui.sxs_report_generator")
+    fake_report_mod.SHARD_DIR_ENV = "XPROF_SXS_SHARD_DIR"
     fake_report_mod.generate_sxs_html_report = mock.MagicMock()
     fake_report_mod.publish_report_artifact = mock.MagicMock()
+    fake_report_mod.write_expected_journeys = mock.MagicMock()
+    fake_report_mod.write_journey_shard = mock.MagicMock()
     fake_journeys_mod: Any = types.ModuleType("tests.ui.test_user_journeys")
     fake_journeys_mod.dispatch_action = mock.MagicMock()
     fake_journeys_mod.JOURNEY_SCENARIOS = ()
@@ -1821,9 +1826,28 @@ class HarnessInvariantsAndConftestTest(unittest.TestCase):
       self.addCleanup(synth_gen.close)
       staged_dir = pathlib.Path(next(synth_gen))
       linked = staged_dir / "demo_run" / "host.xplane.pb"
-      self.assertTrue(linked.is_symlink())
-      self.assertEqual(linked.resolve(), trace_file.resolve())
+      self.assertFalse(linked.is_symlink())
+      self.assertTrue(linked.is_file())
+      self.assertTrue(os.path.samefile(linked, trace_file))
+      self.assertEqual(linked.read_bytes(), trace_file.read_bytes())
       self.assertTrue((staged_dir / "multi-host").is_dir())
+
+      # Verify OSError (e.g. EXDEV or Docker EPERM) falls back to shutil.copy2.
+      fallback_dst = tmp_dir / "fallback_copy_dst"
+      fallback_dst.mkdir()
+      with mock.patch.object(
+          ui_helpers.os,
+          "link",
+          side_effect=PermissionError("hardlinks disallowed"),
+      ):
+        # pylint: disable=protected-access
+        conftest_mod._stage_traces(src_dir, fallback_dst)
+        # pylint: enable=protected-access
+      copied = fallback_dst / "demo_run" / "host.xplane.pb"
+      self.assertFalse(copied.is_symlink())
+      self.assertTrue(copied.is_file())
+      self.assertFalse(os.path.samefile(copied, trace_file))
+      self.assertEqual(copied.read_bytes(), trace_file.read_bytes())
       resolver = conftest_mod.resolve_run_dir(
           str(src_dir), str(staged_dir), lambda name: f"resolved_{name}"
       )
@@ -2122,6 +2146,477 @@ class HarnessInvariantsAndConftestTest(unittest.TestCase):
       )
       rendering_mod._assert_matches_golden(fake_page, golden_name)
     # pylint: enable=protected-access
+
+  def test_conftest_dev_shm_lpt_scheduler_and_sxs_sharding(self) -> None:
+    """Tests /dev/shm Chromium flag, LPT bucketing, and SxS shard hooks."""
+    conftest_mod = self._load_isolated_conftest()
+    sxs_mod = self._load_isolated_ui_module("test_journey_sxs.py", conftest_mod)
+
+    # /dev/shm < 512 MiB adds --disable-dev-shm-usage; >= 512 MiB omits it.
+    small_shm = types.SimpleNamespace(f_frsize=4096, f_blocks=16384)  # 64 MiB
+    large_shm = types.SimpleNamespace(f_frsize=4096, f_blocks=524288)  # 2 GiB
+    with (
+        mock.patch.object(conftest_mod.sys, "platform", "linux"),
+        mock.patch.object(
+            conftest_mod.os, "statvfs", return_value=small_shm, create=True
+        ),
+    ):
+      small_args = conftest_mod.browser_type_launch_args({"args": []})
+    self.assertIn("--disable-dev-shm-usage", small_args["args"])
+
+    with (
+        mock.patch.object(conftest_mod.sys, "platform", "linux"),
+        mock.patch.object(
+            conftest_mod.os, "statvfs", return_value=large_shm, create=True
+        ),
+    ):
+      large_args = conftest_mod.browser_type_launch_args({"args": []})
+    self.assertNotIn("--disable-dev-shm-usage", large_args["args"])
+
+    # LPT packing handles Playwright browser prefixes (chromium-/firefox-/
+    # webkit-) and @sxs suffixes, balancing 7 journeys across 4 & 6 workers.
+    journey_ids = [
+        "triage.pipeline_and_hardware_bounds",
+        "memory.cross_hardware_tpu_to_v6e",
+        "compiler.graph_and_multihost_scale",
+        "compute.op_profile_and_stats",
+        "routing.popstate_resilience_loop",
+        "distributed.host_retention_and_trace",
+        "full_spectrum.multimodal_endurance",
+    ]
+    nodeids = [
+        "tests/ui/test_journey_sxs.py::"
+        f"test_journey_capture_is_reproducible[chromium-{jid}]@sxs"
+        for jid in journey_ids
+    ]
+    # pylint: disable=protected-access
+    self.assertEqual(
+        conftest_mod._extract_sxs_journey_id(
+            "tests/ui/test_journey_sxs.py::"
+            "test_journey_capture_is_reproducible[chromium-j.one]@sxs"
+        ),
+        "j.one",
+    )
+    self.assertEqual(
+        conftest_mod._extract_sxs_journey_id(
+            "tests/ui/test_journey_sxs.py::"
+            "test_journey_capture_is_reproducible[firefox-j.two]"
+        ),
+        "j.two",
+    )
+    self.assertEqual(
+        conftest_mod._extract_sxs_journey_id(
+            "tests/ui/test_journey_sxs.py::"
+            "test_journey_capture_is_reproducible[webkit-j.three]@sxs"
+        ),
+        "j.three",
+    )
+    self.assertEqual(
+        conftest_mod._extract_sxs_journey_id(
+            "tests/ui/test_journey_sxs.py::"
+            "test_journey_capture_is_reproducible[j.four]@sxs"
+        ),
+        "j.four",
+    )
+    self.assertIsNone(
+        conftest_mod._extract_sxs_journey_id(
+            "tests/ui/test_user_journeys.py::test_journey[chromium-j.one]"
+        )
+    )
+    buckets_4w = conftest_mod._pack_lpt_buckets(nodeids, 4)
+    self.assertEqual(len(buckets_4w), 4)
+    flattened_4w: list[int] = []
+    for bucket in buckets_4w:
+      flattened_4w.extend(bucket)
+    self.assertCountEqual(flattened_4w, list(range(len(nodeids))))
+    weights = conftest_mod._SXS_JOURNEY_WEIGHTS
+    loads_4w = [
+        sum(weights[journey_ids[idx]] for idx in bucket)
+        for bucket in buckets_4w
+    ]
+    self.assertAlmostEqual(max(loads_4w), 205.8, places=1)
+    # Heaviest journeys must not collide in the same worker bucket.
+    full_idx = journey_ids.index("full_spectrum.multimodal_endurance")
+    compute_idx = journey_ids.index("compute.op_profile_and_stats")
+    self.assertTrue(
+        all(not (full_idx in b and compute_idx in b) for b in buckets_4w)
+    )
+
+    buckets_6w = conftest_mod._pack_lpt_buckets(nodeids, 6)
+    loads_6w = [
+        sum(weights[journey_ids[idx]] for idx in bucket)
+        for bucket in buckets_6w
+    ]
+    self.assertAlmostEqual(max(loads_6w), 150.3, places=1)
+    self.assertEqual(conftest_mod._pack_lpt_buckets(nodeids, 0), [])
+    # pylint: enable=protected-access
+
+    # Scheduler hook stays inactive when XPROF_SXS_SHARD_DIR is unset.
+    with mock.patch.dict(os.environ, {}, clear=False):
+      os.environ.pop("XPROF_SXS_SHARD_DIR", None)
+      self.assertIsNone(conftest_mod.pytest_xdist_make_scheduler(None, None))
+
+    # Exercise _LptSxsScheduler.schedule() with stubbed xdist LoadScheduling.
+    class _FakeLoadScheduling:
+      """Minimal stub matching xdist.scheduler.load.LoadScheduling."""
+
+      def __init__(self, config: Any, log: Any) -> None:
+        self.config = config
+        self.log = log
+        self.collection_is_completed = True
+        self.collection: list[str] | None = None
+        self.pending: list[int] = []
+        self.node2collection: dict[Any, list[str]] = {}
+        self.node2pending: dict[Any, list[int]] = {}
+        self.rescheduled = False
+
+      @property
+      def nodes(self) -> list[Any]:
+        return list(self.node2pending.keys())
+
+      def _check_nodes_have_same_collection(self) -> bool:
+        return True
+
+      def schedule(self) -> None:
+        self.rescheduled = True
+
+    fake_xdist_load: Any = types.ModuleType("xdist.scheduler.load")
+    fake_xdist_load.LoadScheduling = _FakeLoadScheduling
+    fake_xdist_sched: Any = types.ModuleType("xdist.scheduler")
+    fake_xdist_sched.load = fake_xdist_load
+    fake_xdist: Any = types.ModuleType("xdist")
+    fake_xdist.scheduler = fake_xdist_sched
+
+    with (
+        mock.patch.dict(
+            sys.modules,
+            {
+                "xdist": fake_xdist,
+                "xdist.scheduler": fake_xdist_sched,
+                "xdist.scheduler.load": fake_xdist_load,
+            },
+        ),
+        mock.patch.dict(os.environ, {"XPROF_SXS_SHARD_DIR": "/tmp/sxs"}),
+    ):
+      sched = conftest_mod.pytest_xdist_make_scheduler(
+          object(), mock.MagicMock()
+      )
+      self.assertIsNotNone(sched)
+      workers = [mock.MagicMock() for _ in range(4)]
+      for worker in workers:
+        sched.node2pending[worker] = []
+        sched.node2collection[worker] = list(nodeids)
+      sched.schedule()
+      for worker, expected_bucket in zip(workers, buckets_4w, strict=True):
+        worker.send_runtest_some.assert_called_once_with(expected_bucket)
+        worker.shutdown.assert_called_once()
+      # Second schedule() call delegates to super().schedule().
+      sched.schedule()
+      self.assertTrue(sched.rescheduled)
+
+      # Empty collection still shuts down every active worker without hanging.
+      empty_sched = conftest_mod.pytest_xdist_make_scheduler(
+          object(), mock.MagicMock()
+      )
+      empty_workers = [mock.MagicMock() for _ in range(2)]
+      for worker in empty_workers:
+        empty_sched.node2pending[worker] = []
+        empty_sched.node2collection[worker] = []
+      empty_sched.schedule()
+      for worker in empty_workers:
+        worker.send_runtest_some.assert_not_called()
+        worker.shutdown.assert_called_once()
+
+      # Zero nodes / empty node2collection returns cleanly (no StopIteration).
+      no_node_sched = conftest_mod.pytest_xdist_make_scheduler(
+          object(), mock.MagicMock()
+      )
+      no_node_sched.schedule()
+      self.assertIsNone(no_node_sched.collection)
+
+    # Both collection hooks record expected journeys on controller / -n 0 only.
+    with tempfile.TemporaryDirectory() as tmp:
+      shard_dir = os.path.join(tmp, "shards")
+      with mock.patch.dict(
+          os.environ, {"XPROF_SXS_SHARD_DIR": shard_dir}, clear=False
+      ):
+        os.environ.pop("PYTEST_XDIST_WORKER", None)
+        conftest_mod.sxs_report_generator.write_expected_journeys.reset_mock()
+        conftest_mod.pytest_xdist_node_collection_finished(None, nodeids)
+        conftest_mod.sxs_report_generator.write_expected_journeys.assert_called_once_with(
+            shard_dir, journey_ids
+        )
+
+        # Multiple workers sharing one controller config write once only, and
+        # multi-browser duplicate IDs are preserved for fail-closed merge.
+        conftest_mod.sxs_report_generator.write_expected_journeys.reset_mock()
+        shared_config = types.SimpleNamespace()
+        node_gw0 = types.SimpleNamespace(config=shared_config)
+        node_gw1 = types.SimpleNamespace(config=shared_config)
+        dup_nodeids = [
+            "tests/ui/test_journey_sxs.py::test_x[chromium-j_dup]",
+            "tests/ui/test_journey_sxs.py::test_x[firefox-j_dup]",
+        ]
+        conftest_mod.pytest_xdist_node_collection_finished(
+            node_gw0, dup_nodeids
+        )
+        conftest_mod.pytest_xdist_node_collection_finished(
+            node_gw1, dup_nodeids
+        )
+        conftest_mod.sxs_report_generator.write_expected_journeys.assert_called_once_with(
+            shard_dir, ["j_dup", "j_dup"]
+        )
+
+        # Empty/non-SxS collection still writes expected_journeys=[] once to
+        # clear stale shards and force fail-closed merge.
+        conftest_mod.sxs_report_generator.write_expected_journeys.reset_mock()
+        empty_cfg = types.SimpleNamespace()
+        conftest_mod.pytest_xdist_node_collection_finished(
+            types.SimpleNamespace(config=empty_cfg),
+            ["tests/ui/test_other.py::test_non_sxs"],
+        )
+        conftest_mod.pytest_xdist_node_collection_finished(
+            types.SimpleNamespace(config=empty_cfg),
+            ["tests/ui/test_other.py::test_non_sxs"],
+        )
+        conftest_mod.sxs_report_generator.write_expected_journeys.assert_called_once_with(
+            shard_dir, []
+        )
+
+        conftest_mod.sxs_report_generator.write_expected_journeys.reset_mock()
+        fake_session = types.SimpleNamespace(
+            items=[types.SimpleNamespace(nodeid=n) for n in nodeids]
+        )
+        conftest_mod.pytest_collection_finish(fake_session)
+        conftest_mod.sxs_report_generator.write_expected_journeys.assert_called_once_with(
+            shard_dir, journey_ids
+        )
+
+      def _fake_config(dist_mode: str) -> Any:
+        return types.SimpleNamespace(
+            getoption=lambda name, default=None: (
+                dist_mode if name == "dist" else default
+            )
+        )
+
+      # sxs_collector in -n 0 mode (no worker, no shard dir) writes report.
+      with mock.patch.dict(
+          os.environ, {"XPROF_SXS_REPORT_DIR": tmp}, clear=False
+      ):
+        os.environ.pop("XPROF_SXS_SHARD_DIR", None)
+        os.environ.pop("PYTEST_XDIST_WORKER", None)
+        sxs_mod.generate_sxs_html_report.reset_mock()
+        gen_serial = sxs_mod.sxs_collector(
+            _fake_config("no"),
+            tmp,
+            "http://127.0.0.1:8001",
+            "http://127.0.0.1:8000",
+        )
+        next(gen_serial)
+        with self.assertRaises(StopIteration):
+          next(gen_serial)
+        sxs_mod.generate_sxs_html_report.assert_called_once()
+
+      # sxs_collector under --dist=loadgroup (pytest.ini default) writes report.
+      with mock.patch.dict(
+          os.environ,
+          {"PYTEST_XDIST_WORKER": "gw0", "XPROF_SXS_REPORT_DIR": tmp},
+          clear=False,
+      ):
+        os.environ.pop("XPROF_SXS_SHARD_DIR", None)
+        sxs_mod.generate_sxs_html_report.reset_mock()
+        gen_loadgroup = sxs_mod.sxs_collector(
+            _fake_config("loadgroup"),
+            tmp,
+            "http://127.0.0.1:8001",
+            "http://127.0.0.1:8000",
+        )
+        next(gen_loadgroup)
+        with self.assertRaises(StopIteration):
+          next(gen_loadgroup)
+        sxs_mod.generate_sxs_html_report.assert_called_once()
+
+      # sxs_collector under --dist=load without shard dir fails fast.
+      with mock.patch.dict(
+          os.environ,
+          {"PYTEST_XDIST_WORKER": "gw0", "XPROF_SXS_REPORT_DIR": tmp},
+          clear=False,
+      ):
+        os.environ.pop("XPROF_SXS_SHARD_DIR", None)
+        sxs_mod.generate_sxs_html_report.reset_mock()
+        gen_unsafe = sxs_mod.sxs_collector(
+            _fake_config("load"),
+            tmp,
+            "http://127.0.0.1:8001",
+            "http://127.0.0.1:8000",
+        )
+        with self.assertRaisesRegex(RuntimeError, "XPROF_SXS_SHARD_DIR"):
+          next(gen_unsafe)
+        sxs_mod.generate_sxs_html_report.assert_not_called()
+
+      # Worker process must NOT write expected_journeys.json.
+      with mock.patch.dict(
+          os.environ,
+          {"XPROF_SXS_SHARD_DIR": shard_dir, "PYTEST_XDIST_WORKER": "gw0"},
+          clear=False,
+      ):
+        conftest_mod.sxs_report_generator.write_expected_journeys.reset_mock()
+        conftest_mod.pytest_collection_finish(fake_session)
+        conftest_mod.sxs_report_generator.write_expected_journeys.assert_not_called()
+
+        # sxs_collector must skip HTML report write in shard mode.
+        sxs_mod.generate_sxs_html_report.reset_mock()
+        collector_gen = sxs_mod.sxs_collector(
+            _fake_config("load"),
+            tmp,
+            "http://127.0.0.1:8001",
+            "http://127.0.0.1:8000",
+        )
+        next(collector_gen)
+        with self.assertRaises(StopIteration):
+          next(collector_gen)
+        sxs_mod.generate_sxs_html_report.assert_not_called()
+
+        # Missing fixture writes a "skipped" shard before invoking pytest.skip.
+        run_dir = pathlib.Path(tmp) / "present_run"
+        run_dir.mkdir()
+        sxs_mod.write_journey_shard.reset_mock()
+        sxs_mod.pytest.skip.side_effect = RuntimeError("skipped_marker")
+        missing_scenario = types.SimpleNamespace(
+            id="missing.fixture",
+            fixture="present_run",
+            initial_tool="overview_page",
+            steps=(),
+        )
+        with (
+            mock.patch.object(
+                sxs_mod,
+                "resolve_scenario_runs",
+                return_value=types.SimpleNamespace(
+                    id="missing.fixture",
+                    fixture="absent_run",
+                    initial_tool="overview_page",
+                    steps=(),
+                ),
+            ),
+            self.assertRaisesRegex(RuntimeError, "skipped_marker"),
+        ):
+          sxs_mod.test_journey_capture_is_reproducible(
+              mock.MagicMock(),
+              "http://127.0.0.1:8001",
+              "http://127.0.0.1:8000",
+              tmp,
+              [],
+              missing_scenario,
+          )
+        sxs_mod.write_journey_shard.assert_called_once()
+        self.assertEqual(
+            sxs_mod.write_journey_shard.call_args.kwargs["status"], "skipped"
+        )
+
+        # Divergent journey writes shard before raising AssertionError and uses
+        # include_report_images=False.
+        sxs_mod.write_journey_shard.reset_mock()
+        present_scenario = types.SimpleNamespace(
+            id="divergent.journey",
+            fixture="present_run",
+            initial_tool="overview_page",
+            steps=(),
+        )
+        base_cap = journey_capture.WaypointCapture(
+            name="00_overview_page",
+            png_bytes=b"",
+            html="<div>before</div>",
+            requests=[],
+            stabilized=True,
+        )
+        cand_cap = journey_capture.WaypointCapture(
+            name="00_overview_page",
+            png_bytes=b"",
+            html="<div>after</div>",
+            requests=[],
+            stabilized=True,
+        )
+        eval_calls: list[dict[str, Any]] = []
+        orig_eval = sxs_diff_engine.SxsDiffEngine.evaluate_waypoint
+
+        def _spy_eval(
+            engine_self: Any, *args: Any, **kwargs: Any
+        ) -> sxs_diff_engine.WaypointDiff:
+          eval_calls.append(kwargs)
+          return orig_eval(engine_self, *args, **kwargs)
+
+        with (
+            mock.patch.object(
+                sxs_mod,
+                "resolve_scenario_runs",
+                return_value=present_scenario,
+            ),
+            mock.patch.object(
+                sxs_mod,
+                "_walk_journey",
+                side_effect=[[base_cap], [cand_cap]],
+            ),
+            mock.patch.object(
+                sxs_diff_engine.SxsDiffEngine,
+                "evaluate_waypoint",
+                autospec=True,
+                side_effect=_spy_eval,
+            ),
+            self.assertRaisesRegex(AssertionError, "DIFF DETECTED"),
+        ):
+          sxs_mod.test_journey_capture_is_reproducible(
+              mock.MagicMock(),
+              "http://127.0.0.1:8001",
+              "http://127.0.0.1:8000",
+              tmp,
+              [],
+              present_scenario,
+          )
+        self.assertEqual(len(eval_calls), 1)
+        self.assertFalse(eval_calls[0]["include_report_images"])
+        sxs_mod.write_journey_shard.assert_called_once()
+        self.assertEqual(
+            sxs_mod.write_journey_shard.call_args.args[1], "divergent.journey"
+        )
+
+  def test_stage_synthesized_runs_gpu_trace_link_and_copy_fallback(self):
+    """Verifies stage_synthesized_runs hard-links or copies GPU trace."""
+    with tempfile.TemporaryDirectory() as tmpdir:
+      root = pathlib.Path(tmpdir)
+      repo_root = root / "repo"
+      gpu_src = (
+          repo_root / "convert" / "test_xplanes" / "gpu_training_2.xplane.pb"
+      )
+      gpu_src.parent.mkdir(parents=True)
+      gpu_bytes = b"fake-gpu-xplane-payload"
+      gpu_src.write_bytes(gpu_bytes)
+
+      with mock.patch.object(
+          ui_helpers,
+          "_CONTAINER_GPU_TRACE",
+          root / "absent_container_gpu.xplane.pb",
+      ):
+        staged_link = root / "staged_link"
+        staged_link.mkdir()
+        ui_helpers.stage_synthesized_runs(staged_link, repo_root)
+        linked_gpu = staged_link / "gpu-training" / "gpu-node-1.xplane.pb"
+        self.assertTrue(linked_gpu.is_file())
+        self.assertFalse(linked_gpu.is_symlink())
+        self.assertTrue(os.path.samefile(linked_gpu, gpu_src))
+        self.assertEqual(linked_gpu.read_bytes(), gpu_bytes)
+
+        staged_copy = root / "staged_copy"
+        staged_copy.mkdir()
+        with mock.patch.object(
+            ui_helpers.os, "link", side_effect=OSError("cross-device link")
+        ):
+          ui_helpers.stage_synthesized_runs(staged_copy, repo_root)
+        copied_gpu = staged_copy / "gpu-training" / "gpu-node-1.xplane.pb"
+        self.assertTrue(copied_gpu.is_file())
+        self.assertFalse(copied_gpu.is_symlink())
+        self.assertFalse(os.path.samefile(copied_gpu, gpu_src))
+        self.assertEqual(copied_gpu.read_bytes(), gpu_bytes)
 
 
 if __name__ == "__main__":

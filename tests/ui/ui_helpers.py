@@ -1598,6 +1598,29 @@ def write_megascale_trace(
   path.write_bytes(mega_space.SerializeToString())
 
 
+_CONTAINER_GPU_TRACE = pathlib.Path(
+    "/tmp/convert_test_xplanes/gpu_training_2.xplane.pb"
+)
+
+
+def link_or_copy(src: pathlib.Path, dst: pathlib.Path) -> None:
+  """Hard-links `src` to `dst`, falling back to copying on `OSError`.
+
+  Prefers hard links so `realpath()` stays inside the staged directory
+  (satisfying the worker server's allowed-root check), falling back to
+  `shutil.copy2` across filesystems (`EXDEV`) or under container hardlink
+  restrictions.
+
+  Args:
+    src: Resolved source file path.
+    dst: Destination file path inside the staged directory.
+  """
+  try:
+    os.link(src, dst)
+  except OSError:
+    shutil.copy2(src, dst)
+
+
 def stage_synthesized_runs(
     staged_dir: pathlib.Path, repo_root: pathlib.Path | None = None
 ) -> None:
@@ -1620,9 +1643,7 @@ def stage_synthesized_runs(
       None,
   )
 
-  gpu_candidates: list[pathlib.Path] = [
-      pathlib.Path("/tmp/convert_test_xplanes/gpu_training_2.xplane.pb"),
-  ]
+  gpu_candidates: list[pathlib.Path] = [_CONTAINER_GPU_TRACE]
   if repo_root is not None:
     gpu_candidates.append(
         repo_root / "convert" / "test_xplanes" / "gpu_training_2.xplane.pb"
@@ -1637,9 +1658,8 @@ def stage_synthesized_runs(
   for gpu_trace in gpu_candidates:
     if gpu_trace.is_file() and not (staged_dir / "gpu-training").exists():
       (staged_dir / "gpu-training").mkdir(parents=True, exist_ok=True)
-      (staged_dir / "gpu-training" / "gpu-node-1.xplane.pb").symlink_to(
-          gpu_trace.resolve()
-      )
+      dst_gpu = staged_dir / "gpu-training" / "gpu-node-1.xplane.pb"
+      link_or_copy(gpu_trace.resolve(), dst_gpu)
       break
 
   if not (staged_dir / "tpu-serving").exists():

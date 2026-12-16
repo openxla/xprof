@@ -1089,13 +1089,19 @@ def test_events_db_shows_perf_counters_when_present(
 
   section = ready.locator("[data-test-id='perf-counter-section']")
   expect(section).to_be_visible(timeout=10000)
-  expect(section.locator("h2")).to_have_text("Performance Counters")
+  expect(section.locator("mat-panel-title")).to_have_text(
+      "Performance Counters"
+  )
+  header = section.locator("mat-expansion-panel-header")
+  expect(header).to_have_attribute("aria-expanded", "false")
+  header.click()
+  expect(header).to_have_attribute("aria-expanded", "true")
   expect(section.locator("h3")).to_have_text(
       ["1. Run the example queries", "2. Write your own queries"]
   )
-  perf_path = section.locator(
-      "[data-test-id='perf-counter-parquet-path']"
-  ).inner_text()
+  perf_path_el = section.locator("[data-test-id='perf-counter-parquet-path']")
+  expect(perf_path_el).to_be_visible(timeout=10000)
+  perf_path = perf_path_el.inner_text()
   assert perf_path.endswith(".perf_counters.parquet"), perf_path
   expect(
       section.locator("[data-test-id='perf-counter-duckdb-command']")

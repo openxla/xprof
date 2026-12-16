@@ -3,7 +3,7 @@
     <div class="events-db-content" data-test-id="events-db-ready">
       <header class="section-header">
         <h2>Events DB</h2>
-        <p class="subtitle">Query and analyze this profile's trace events with SQL.</p>
+        <p class="subtitle">Query and analyze this profile's exported Parquet tables with SQL.</p>
         @if (totalHosts > 0) {
           <p class="status" data-test-id="events-db-status">
             <mat-icon class="status-icon">check_circle</mat-icon>
@@ -13,68 +13,31 @@
         }
       </header>
 
-      <section class="snippet-section">
-        <h3>1. Run the example queries</h3>
-        <p class="step-text">
-          Paste this command into a terminal (bash or zsh) on the machine that runs XProf. It needs
-          the DuckDB Python package, which comes with XProf: run it in the Python environment where
-          you installed XProf, or install DuckDB with <code>pip install duckdb</code>.
-        </p>
-        <ng-container
-          [ngTemplateOutlet]="codeSnippet"
-          [ngTemplateOutletContext]="{
-            $implicit: duckDbCommand,
-            copyKey: 'command',
-            copyLabel: 'Copy command',
-            codeTestId: 'duckdb-command',
-            copyButtonTestId: 'copy-command-button'
-          }"></ng-container>
-      </section>
-
-      <section class="snippet-section">
-        <h3>2. Write your own queries</h3>
-        <p class="step-text">
-          Edit the SQL between <code>&lt;&lt;'SQL'</code> and the final <code>SQL</code> line, then
-          run the command again. The first query lists all columns. The last two filter on device
-          <code>TPU:0</code> and its <code>XLA Ops</code> line: change both to values that the second
-          query lists, such as <code>gpu:0</code> and <code>device</code> on GPUs. Other DuckDB clients
-          can read the Parquet files at this path:
-        </p>
-        <ng-container
-          [ngTemplateOutlet]="codeSnippet"
-          [ngTemplateOutletContext]="{
-            $implicit: sessionPath,
-            copyKey: 'path',
-            copyLabel: 'Copy Parquet path',
-            codeTestId: 'parquet-path',
-            copyButtonTestId: 'copy-path-button'
-          }"></ng-container>
-      </section>
-
-      @if (perfCounterSessionPath) {
-        <section class="perf-counter-section" data-test-id="perf-counter-section">
-          <mat-divider></mat-divider>
-          <header class="section-header">
-            <h2>Performance Counters</h2>
-            <p class="subtitle">
-              Query and analyze this profile's performance counter samples with SQL.
-            </p>
-          </header>
+      <mat-accordion class="db-sections" multi>
+        <mat-expansion-panel [expanded]="true" data-test-id="trace-events-section">
+          <mat-expansion-panel-header>
+            <mat-panel-title>Trace Events</mat-panel-title>
+            <mat-panel-description>
+              Query this profile's trace events with SQL
+            </mat-panel-description>
+          </mat-expansion-panel-header>
 
           <section class="snippet-section">
             <h3>1. Run the example queries</h3>
             <p class="step-text">
-              Run this command in the same environment to inspect the performance counter schema and
-              summarize samples per host, device, counter, and unit:
+              Paste this command into a terminal (bash or zsh) on the machine that runs XProf. It
+              needs the DuckDB Python package, which comes with XProf: run it in the Python
+              environment where you installed XProf, or install DuckDB with
+              <code>pip install duckdb</code>.
             </p>
             <ng-container
               [ngTemplateOutlet]="codeSnippet"
               [ngTemplateOutletContext]="{
-                $implicit: perfCounterDuckDbCommand,
-                copyKey: 'perf-counter-command',
-                copyLabel: 'Copy performance counter command',
-                codeTestId: 'perf-counter-duckdb-command',
-                copyButtonTestId: 'copy-perf-counter-command-button'
+                $implicit: duckDbCommand,
+                copyKey: 'command',
+                copyLabel: 'Copy command',
+                codeTestId: 'duckdb-command',
+                copyButtonTestId: 'copy-command-button'
               }"></ng-container>
           </section>
 
@@ -82,21 +45,70 @@
             <h3>2. Write your own queries</h3>
             <p class="step-text">
               Edit the SQL between <code>&lt;&lt;'SQL'</code> and the final <code>SQL</code> line,
-              then run the command again. Other DuckDB clients can read the performance counter
-              Parquet files at this path:
+              then run the command again. The first query lists all columns. The last two filter on
+              device <code>TPU:0</code> and its <code>XLA Ops</code> line: change both to values
+              that the second query lists, such as <code>gpu:0</code> and <code>device</code> on
+              GPUs. Other DuckDB clients can read the Parquet files at this path:
             </p>
             <ng-container
               [ngTemplateOutlet]="codeSnippet"
               [ngTemplateOutletContext]="{
-                $implicit: perfCounterSessionPath,
-                copyKey: 'perf-counter-path',
-                copyLabel: 'Copy performance counter Parquet path',
-                codeTestId: 'perf-counter-parquet-path',
-                copyButtonTestId: 'copy-perf-counter-path-button'
+                $implicit: sessionPath,
+                copyKey: 'path',
+                copyLabel: 'Copy Parquet path',
+                codeTestId: 'parquet-path',
+                copyButtonTestId: 'copy-path-button'
               }"></ng-container>
           </section>
-        </section>
-      }
+        </mat-expansion-panel>
+
+        @if (perfCounterSessionPath) {
+          <mat-expansion-panel [expanded]="false" data-test-id="perf-counter-section">
+            <mat-expansion-panel-header>
+              <mat-panel-title>Performance Counters</mat-panel-title>
+              <mat-panel-description>
+                Query this profile's performance counter samples with SQL
+              </mat-panel-description>
+            </mat-expansion-panel-header>
+
+            <section class="snippet-section">
+              <h3>1. Run the example queries</h3>
+              <p class="step-text">
+                Run this command like the Trace Events one (in a terminal on the machine that runs
+                XProf, in the Python environment with DuckDB) to inspect the performance counter
+                schema and summarize samples per host, device, counter, and unit:
+              </p>
+              <ng-container
+                [ngTemplateOutlet]="codeSnippet"
+                [ngTemplateOutletContext]="{
+                  $implicit: perfCounterDuckDbCommand,
+                  copyKey: 'perf-counter-command',
+                  copyLabel: 'Copy performance counter command',
+                  codeTestId: 'perf-counter-duckdb-command',
+                  copyButtonTestId: 'copy-perf-counter-command-button'
+                }"></ng-container>
+            </section>
+
+            <section class="snippet-section">
+              <h3>2. Write your own queries</h3>
+              <p class="step-text">
+                Edit the SQL between <code>&lt;&lt;'SQL'</code> and the final <code>SQL</code> line,
+                then run the command again. Other DuckDB clients can read the performance counter
+                Parquet files at this path:
+              </p>
+              <ng-container
+                [ngTemplateOutlet]="codeSnippet"
+                [ngTemplateOutletContext]="{
+                  $implicit: perfCounterSessionPath,
+                  copyKey: 'perf-counter-path',
+                  copyLabel: 'Copy performance counter Parquet path',
+                  codeTestId: 'perf-counter-parquet-path',
+                  copyButtonTestId: 'copy-perf-counter-path-button'
+                }"></ng-container>
+            </section>
+          </mat-expansion-panel>
+        }
+      </mat-accordion>
 
       <footer class="docs-footer">
         <mat-divider></mat-divider>

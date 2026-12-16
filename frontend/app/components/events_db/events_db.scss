@@ -97,11 +97,22 @@
   }
 }
 
-.perf-counter-section {
-  margin-top: 24px;
+.db-sections {
+  display: block;
+  margin: 16px 0;
 
-  .section-header {
-    margin-top: 24px;
+  mat-panel-title {
+    flex-grow: 0;
+    font-weight: 500;
+    min-width: 180px;
+  }
+
+  .snippet-section:first-of-type {
+    margin-top: 0;
+  }
+
+  .snippet-section:last-of-type {
+    margin-bottom: 0;
   }
 }
 

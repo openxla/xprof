@@ -84,27 +84,33 @@ message HtvThreadHints {
   int64 total_event_count = 5;
 }
 
-// Associates a logical workload role or stage group (e.g. an MPMD stage) with
-// its sorted global_core_id values.
+// Deprecated: Unused. Multi-slice workloads do not have globally unique
+// `global_core_id` values across slices; roles are resolved per host on the
+// backend and carried directly in `HtvProcessHints.role`.
 message HtvRoleDevices {
+  option deprecated = true;
+
   string role = 1;
   repeated int32 device_ids = 2;
 }
 
-// Per-process hints emitted per host and joined in Trace Viewer V2 WASM.
+// Per-process hints emitted by the backend for Hierarchical Trace Viewer.
 message HtvProcessHints {
-  // Global TensorCore IDs (`core_details.global_core_id`) on TPU processes.
-  repeated int32 device_ids = 1;
-  // Logical role-to-device mappings (e.g. MPMD stage groups) emitted on
-  // `/device:CUSTOM:Macro Stages`.
-  repeated HtvRoleDevices role_devices = 2;
-  // Host session bounds (`Task Environment` plane) in picoseconds for computing
-  // cross-host `[min profile_stop, max profile_stop]` collection overhead.
-  optional uint64 profile_start_ps = 3;
-  optional uint64 profile_stop_ps = 4;
+  // Deprecated: Unused; roles are resolved on the backend in `role`.
+  repeated int32 device_ids = 1 [deprecated = true];
+  // Deprecated: Unused; roles are resolved on the backend in `role`.
+  repeated HtvRoleDevices role_devices = 2 [deprecated = true];
+  // Deprecated: Unused; profiler flush intervals are emitted on the backend
+  // in the `Macro Stages` overview plane.
+  optional uint64 profile_start_ps = 3 [deprecated = true];
+  optional uint64 profile_stop_ps = 4 [deprecated = true];
   // True on a cluster overview process so the UI pins it sticky at the top
   // of the timeline.
   bool pinned = 5;
+  // Display name of the logical workload role that this process belongs to.
+  // Processes sharing a role are grouped under one collapsible role header,
+  // ordered by `sort_index`.
+  string role = 6;
 }
 
 // Describes a thread that appears in the trace.

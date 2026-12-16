@@ -90,7 +90,6 @@ import {
   getTagsState,
 } from 'org_xprof/frontend/app/store/selectors';
 import {
-  COLOR_PALETTE_PROMPTED_STORAGE_KEY,
   COLOR_PALETTE_STORAGE_KEY,
   COLOR_PALETTES,
   CUSTOM_CALL_HLO_CATEGORY,
@@ -485,7 +484,6 @@ export class TraceViewer implements OnInit, AfterViewInit, OnDestroy {
   flowCategories: FlowCategory[] = [];
   allFlowCategories: FlowCategory[] = [];
   selectedFlowCategoryIds = new Set<number>();
-  showColorOnboarding = false;
 
   featureFlags: FeatureFlagWithValue[] = loadFeatureFlagsFromStorage();
 
@@ -555,30 +553,6 @@ export class TraceViewer implements OnInit, AfterViewInit, OnDestroy {
   /** @visibleForTesting */
   reload(): void {
     window.location.reload();
-  }
-
-  get enableCustomization(): boolean {
-    if (
-      window.getFeatureFlag &&
-      window.getFeatureFlag('enable_customization')
-    ) {
-      return true;
-    }
-    try {
-      if (
-        window.localStorage.getItem('xprof_ff_enable_customization') === 'true'
-      ) {
-        return true;
-      }
-    } catch (e) {
-      // ignore
-    }
-    const flag = this.featureFlags.find((f) => f.id === 'enable_customization');
-    return flag?.value ?? false;
-  }
-
-  openCustomizationSettings(): void {
-    this.container?.openCustomizationPanel();
   }
 
   /**
@@ -919,7 +893,6 @@ export class TraceViewer implements OnInit, AfterViewInit, OnDestroy {
       }
       this.currentJsonUrl = '';
       this.update(this.navigationEvent);
-      this.setupColorOnboarding();
     } finally {
       this.isInitializing = false;
     }
@@ -1292,22 +1265,37 @@ export class TraceViewer implements OnInit, AfterViewInit, OnDestroy {
     this.selectedEvent = {
       eventIndex: event.eventIndex,
       name,
+      ...(event.isCounter ? {ph: 'C'} : {}),
       pid,
       ts: startUs,
-      dur: durationUs,
+      dur: event.isCounter ? undefined : durationUs,
       startUs,
-      durationUs,
+      durationUs: event.isCounter ? undefined : durationUs,
       startUsFormatted,
-      durationUsFormatted,
+      durationUsFormatted: event.isCounter ? undefined : durationUsFormatted,
       trackName,
       inboundFlows: event.inboundFlows,
       outboundFlows: event.outboundFlows,
       hloModule: hloModuleName,
       hloOpName,
+      isCounter: event.isCounter,
+      counterValue: event.counterValue,
+      counterValueFormatted: event.counterValueFormatted,
     };
 
     const properties: SelectedEventProperty[] = [];
     properties.push({property: 'Name', value: name});
+    if (event.isCounter) {
+      properties.push({property: 'Timestamp', value: startUsFormatted});
+      if (event.counterValueFormatted !== undefined) {
+        properties.push({
+          property: 'Value',
+          value: event.counterValueFormatted,
+        });
+      }
+      this.selectedEventProperties = properties;
+      return;
+    }
     properties.push({property: 'Start Time', value: startUsFormatted});
     properties.push({property: 'Duration', value: durationUsFormatted});
     if (hloModuleName) {
@@ -2457,43 +2445,12 @@ export class TraceViewer implements OnInit, AfterViewInit, OnDestroy {
 
   // END Support of color palettes selection
 
-  setupColorOnboarding() {
-    // Show onboarding coach mark for new color palette if not prompted yet
-    let prompted: string | null = null;
-    try {
-      prompted = window.localStorage.getItem(
-        COLOR_PALETTE_PROMPTED_STORAGE_KEY,
-      );
-    } catch {}
-    if (!prompted) {
-      const loadingStatusListener = (event: Event) => {
-        const customEvent = event as CustomEvent;
-        if (
-          customEvent.detail &&
-          customEvent.detail.status === TraceViewerV2LoadingStatus.IDLE
-        ) {
-          setTimeout(() => {
-            if (!this.destroyed.isStopped) {
-              this.showColorOnboarding = true;
-            }
-          }, 2000); // Delay 2 seconds after load complete
-          window.removeEventListener(
-            LOADING_STATUS_UPDATE_EVENT_NAME,
-            loadingStatusListener,
-          );
-        }
-      };
-      window.addEventListener(
-        LOADING_STATUS_UPDATE_EVENT_NAME,
-        loadingStatusListener,
-      );
+  onOnboardingAction(stepId: string): void {
+    if (stepId === 'color_palette') {
+      this.openSettings(SettingsTab.COLOR);
+    } else if (stepId === 'navigation_speed') {
+      this.openSettings(SettingsTab.GENERAL);
     }
-  }
-  dismissColorOnboarding() {
-    this.showColorOnboarding = false;
-    try {
-      window.localStorage.setItem(COLOR_PALETTE_PROMPTED_STORAGE_KEY, 'true');
-    } catch {}
   }
 }
 function getHloNameAndModule(properties: SelectedEventProperty[]): {

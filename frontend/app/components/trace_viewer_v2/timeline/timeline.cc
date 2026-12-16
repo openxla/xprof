@@ -32,6 +32,7 @@
 #include "absl/strings/str_cat.h"
 #include "absl/strings/str_format.h"
 #include "absl/strings/string_view.h"
+#include "absl/time/time.h"
 #include "absl/types/span.h"
 #include "imgui.h"
 #include "imgui_internal.h"
@@ -62,6 +63,10 @@ namespace {
 
 using ::traceviewer::internal::GetProcessEndLevel;
 using ::traceviewer::internal::ReleaseContainer;
+
+// How long the visible time range has to stay the same to count as a view
+// that the user visited.
+constexpr absl::Duration kViewVisitDuration = absl::Milliseconds(500);
 
 void StripLeadingPercent(std::string& name) {
   if (absl::StartsWith(name, "%")) {
@@ -621,6 +626,14 @@ float GetSpeedMultiplier(const ImGuiIO& io, ImGuiKey key, float shift_factor,
   }
 
   return multiplier;
+}
+
+// Returns whether `pos` is too far from `press_pos`, where the mouse button
+// was pressed, for releasing the button at `pos` to be a click.
+bool IsBeyondClickDistance(const ImVec2& pos, const ImVec2& press_pos) {
+  const float dx = pos.x - press_pos.x;
+  const float dy = pos.y - press_pos.y;
+  return dx * dx + dy * dy > kClickDistanceThresholdSquared;
 }
 
 // Extracts process sort indices from metadata events in search results.
@@ -2797,6 +2810,101 @@ void Timeline::SetVisibleRange(const TimeRange& range, bool animate) {
   if (redraw_callback_) redraw_callback_();
 }
 
+void Timeline::UpdateViewHistory() {
+  // The view that the user leaves keeps the scroll offset of the frame before:
+  // a jump can change the range and scroll the tracks at once.
+  const Pixel left_scroll_y = std::exchange(observed_scroll_y_, last_scroll_y_);
+  const TimeRange& view = visible_range_target();
+  if (view == observed_view_) return;
+  const absl::Time now = clock_();
+  // While a trace loads, the visible range follows the data that arrives.
+  // These ranges are not views that the user chose.
+  const bool is_loading_trace =
+      is_incremental_loading_ && !is_refetch_in_flight_;
+  if (!is_loading_trace && now - observed_view_since_ >= kViewVisitDuration) {
+    VisitView(observed_view_, left_scroll_y);
+  }
+  observed_view_ = view;
+  observed_view_since_ = now;
+}
+
+void Timeline::VisitView(const TimeRange& range, Pixel scroll_y) {
+  // An empty range shows nothing.
+  if (range.duration() <= 0) return;
+  VisitedView view{range, scroll_y, CaptureScrollAnchor(scroll_y)};
+  const VisitedView* current = view_history_.current();
+  if (current != nullptr && current->range == range) {
+    // Scrolling does not make a new view. The view keeps its last position.
+    view_history_.ReplaceCurrent(std::move(view));
+  } else {
+    view_history_.Visit(std::move(view));
+  }
+}
+
+void Timeline::ShowVisitedView(const VisitedView& view) {
+  // Showing a visited view again is not a new visit.
+  observed_view_ = view.range;
+  SetVisibleRange(view.range, /*animate=*/true);
+  // `RestoreScrollAnchor()` keeps this offset if the view has no anchor or the
+  // track of its anchor is gone.
+  last_scroll_y_ = view.scroll_y;
+  RestoreScrollAnchor(view.scroll_anchor);
+  should_restore_scroll_ = true;
+  observed_scroll_y_ = last_scroll_y_;
+  EmitViewportChanged(view.range);
+}
+
+bool Timeline::GoToPreviousView() {
+  // The view on screen is not in the history yet if the user just got to it.
+  VisitView(visible_range_target(), last_scroll_y_);
+  const VisitedView* view = view_history_.GoBack();
+  if (view == nullptr) return false;
+  ShowVisitedView(*view);
+  return true;
+}
+
+bool Timeline::GoToNextView() {
+  // Moving on from a visited view drops the views after it, so that there
+  // is no next view then.
+  VisitView(visible_range_target(), last_scroll_y_);
+  const VisitedView* view = view_history_.GoForward();
+  if (view == nullptr) return false;
+  ShowVisitedView(*view);
+  return true;
+}
+
+bool Timeline::IsAwayFromCurrentVisitedView() const {
+  const TimeRange& view = visible_range_target();
+  const VisitedView* current = view_history_.current();
+  return current != nullptr && view.duration() > 0 && current->range != view;
+}
+
+bool Timeline::CanGoToPreviousView() const {
+  // Going back from a view that is not in the history yet adds it first, and
+  // then shows the view that was the current one until then.
+  return view_history_.CanGoBack() || IsAwayFromCurrentVisitedView();
+}
+
+bool Timeline::CanGoToNextView() const {
+  // Adding the view on screen to the history drops the views after it.
+  return view_history_.CanGoForward() && !IsAwayFromCurrentVisitedView();
+}
+
+void Timeline::ReportViewHistoryChanges() {
+  const bool can_go_back = CanGoToPreviousView();
+  const bool can_go_forward = CanGoToNextView();
+  if (!event_callback_ || (can_go_back == reported_can_go_back_ &&
+                           can_go_forward == reported_can_go_forward_)) {
+    return;
+  }
+  reported_can_go_back_ = can_go_back;
+  reported_can_go_forward_ = can_go_forward;
+  EventData event_data;
+  event_data.try_emplace(kViewHistoryCanGoBack, can_go_back);
+  event_data.try_emplace(kViewHistoryCanGoForward, can_go_forward);
+  event_callback_(kViewHistoryChanged, event_data);
+}
+
 // As a client-side stopgap, accumulate bounds per
 // (pid, counter_name) so counter tracks do not shrink vertically during pan and
 // zoom. Note that bounds will still step once when a new extreme scrolls into
@@ -2929,7 +3037,8 @@ int Timeline::VisibleGroupIndex(const Group* group) const {
   return group_index;
 }
 
-std::optional<Timeline::ScrollAnchor> Timeline::CaptureScrollAnchor() const {
+std::optional<Timeline::ScrollAnchor> Timeline::CaptureScrollAnchor(
+    Pixel scroll_y) const {
   if (flattened_groups_.empty()) {
     return std::nullopt;
   }
@@ -2946,15 +3055,14 @@ std::optional<Timeline::ScrollAnchor> Timeline::CaptureScrollAnchor() const {
   // virtual headers or invisible so no anchor can be captured, making
   // short-circuiting a semantic no-op.
   if (first_concrete_track == nullptr ||
-      last_scroll_y_ < GetGroupTop(first_concrete_track)) {
+      scroll_y < GetGroupTop(first_concrete_track)) {
     return std::nullopt;
   }
 
-  auto it =
-      std::lower_bound(flattened_groups_.begin(), flattened_groups_.end(),
-                       last_scroll_y_, [this](const Group* group, Pixel y) {
-                         return this->GetGroupBottom(group) <= y;
-                       });
+  auto it = std::lower_bound(flattened_groups_.begin(), flattened_groups_.end(),
+                             scroll_y, [this](const Group* group, Pixel y) {
+                               return this->GetGroupBottom(group) <= y;
+                             });
 
   // Advance past virtual headers and invisible groups to anchor on a concrete
   // visible track.
@@ -2990,7 +3098,7 @@ std::optional<Timeline::ScrollAnchor> Timeline::CaptureScrollAnchor() const {
           GetScopedGroupKey(timeline_data_.groups, grandparent_index);
     }
   }
-  anchor.local_pixel_offset = last_scroll_y_ - GetGroupTop(anchor_group);
+  anchor.local_pixel_offset = scroll_y - GetGroupTop(anchor_group);
   return anchor;
 }
 
@@ -4130,6 +4238,7 @@ bool Timeline::RestoreSavedFullOverview() {
   dependencies_ = {};
   SetSelectedEventIndex(-1);
   event_index_to_scroll_to_ = -1;
+  group_index_to_scroll_to_ = -1;
   selected_event_indices_.clear();
   matching_event_indices_.clear();
   if (had_dependencies) {
@@ -4240,6 +4349,7 @@ void Timeline::ResetForNewDataset() {
   hovered_event_index_ = -1;
   last_reported_hovered_event_index_ = -1;
   event_index_to_scroll_to_ = -1;
+  group_index_to_scroll_to_ = -1;
 
   // Search.
   search_query_lower_.clear();
@@ -4250,6 +4360,8 @@ void Timeline::ResetForNewDataset() {
 
   // Time-range selection, bookmarks and in-progress interaction.
   selected_time_ranges_.clear();
+  time_range_undo_stack_.clear();
+  time_range_redo_stack_.clear();
   current_selected_time_range_.reset();
   time_range_resizing_state_.reset();
   bookmarks_.clear();
@@ -4292,6 +4404,8 @@ void Timeline::ResetForNewDataset() {
   data_time_range_ = TimeRange::Zero();
   last_fetch_request_range_ = TimeRange::Zero();
   initial_auto_visible_range_.reset();
+  view_history_.Clear();
+  observed_view_ = TimeRange::Zero();
   SetVisibleRange(TimeRange::Zero());
 }
 
@@ -4320,12 +4434,17 @@ void Timeline::Draw() {
   if (needs_gpu_mip_upload) {
     UploadGpuFlameInstances();
   }
+  UpdateViewHistory();
+  ReportViewHistoryChanges();
   hovered_event_index_ = -1;
   hovered_group_index_ = -1;
   hovered_bundle_ = -1;
   hovered_counter_value_ = 0.0;
   event_clicked_this_frame_ = false;
-  if (ImGui::IsMouseClicked(0)) close_button_pressed_ = false;
+  if (ImGui::IsMouseClicked(0)) {
+    close_button_pressed_ = false;
+    moved_beyond_click_distance_ = false;
+  }
   bool is_resizer_hovered = false;
   bool needs_layout_update = false;
   motion_in_progress_ = false;
@@ -4632,6 +4751,12 @@ void Timeline::Draw() {
   DrawDependencyArrows(current_timeline_width_, tracks_start_screen_pos.y);
   DrawSelectedTimeRanges(current_timeline_width_, px_per_time_unit_val);
   DrawBookmarks(current_timeline_width_, px_per_time_unit_val);
+  // A press on a close button of the overlay only closes: it does not start a
+  // pan, a selection or a resize as well.
+  if (pending_press_origin_x_.has_value()) {
+    if (!close_button_pressed_) HandleMouseDown(*pending_press_origin_x_);
+    pending_press_origin_x_.reset();
+  }
   DrawSelectionRectangle();
 
   // =========================================================================
@@ -5368,8 +5493,6 @@ bool Timeline::HandleProcessTrackHeaderClick(
   }
   // Releasing the mouse to drop a dragged track is not a click.
   if (is_dragging_track()) return false;
-  // Neither is releasing a press on a close button drawn over the header.
-  if (close_button_pressed_) return false;
 
   const Pixel timeline_start_x = tracks_start_screen_pos.x + label_width_;
   const Pixel timeline_end_x =
@@ -5392,15 +5515,7 @@ bool Timeline::HandleProcessTrackHeaderClick(
   // bookmarks).
   if (ImGui::IsMouseReleased(0) && !ImGui::GetIO().KeyCtrl &&
       !ImGui::GetIO().KeySuper) {
-    bool is_click = true;
-    if (selection_start_pos_) {
-      const float dx = ImGui::GetIO().MousePos.x - selection_start_pos_->x;
-      const float dy = ImGui::GetIO().MousePos.y - selection_start_pos_->y;
-      const float distance_squared = dx * dx + dy * dy;
-      if (distance_squared > kClickDistanceThresholdSquared) {
-        is_click = false;
-      }
-    }
+    const bool is_click = IsReleaseAClick();
     if (is_click) {
       BeginExpandToggleMotion(group_index, group.expanded);
       group.expanded = !group.expanded;
@@ -5963,6 +6078,40 @@ std::optional<TimeRange> Timeline::GetSelectionTimeRange() const {
   return std::nullopt;
 }
 
+void Timeline::ExpandGroupAndAncestors(int group_index) {
+  if (group_index < 0 ||
+      static_cast<size_t>(group_index) >= timeline_data_.groups.size()) {
+    return;
+  }
+  bool changed = false;
+  std::vector<int> groups_to_save;
+  if (!timeline_data_.groups[group_index].expanded) {
+    timeline_data_.groups[group_index].expanded = true;
+    changed = true;
+    // A track that cannot be collapsed looks the same in both states, so its
+    // new state is not saved: it would replace a state that the user chose.
+    if (IsGroupExpandable(group_index, timeline_data_)) {
+      groups_to_save.push_back(group_index);
+    }
+  }
+  int current_nesting = timeline_data_.groups[group_index].nesting_level;
+  for (int i = group_index - 1; i >= 0 && current_nesting > 0; --i) {
+    if (timeline_data_.groups[i].nesting_level < current_nesting) {
+      if (!timeline_data_.groups[i].expanded) {
+        timeline_data_.groups[i].expanded = true;
+        changed = true;
+        groups_to_save.push_back(i);
+      }
+      current_nesting = timeline_data_.groups[i].nesting_level;
+    }
+  }
+  if (changed) {
+    SaveExpandedStates(groups_to_save);
+    UpdateLevelPositions(timeline_data_);
+    if (redraw_callback_) redraw_callback_();
+  }
+}
+
 void Timeline::ExpandRelatedTracks(int event_index) {
   if (event_index < 0) return;
   const int level =
@@ -5977,36 +6126,82 @@ void Timeline::ExpandRelatedTracks(int event_index) {
       break;
     }
   }
+  ExpandGroupAndAncestors(group_index);
+}
 
-  if (group_index != -1) {
-    bool changed = false;
-    std::vector<int> groups_to_save;
-    if (!timeline_data_.groups[group_index].expanded) {
-      timeline_data_.groups[group_index].expanded = true;
-      changed = true;
-      // A track that cannot be collapsed looks the same in both states, so its
-      // new state is not saved: it would replace a state that the user chose.
-      if (IsGroupExpandable(group_index, timeline_data_)) {
-        groups_to_save.push_back(group_index);
-      }
+void Timeline::EmitCounterSampleSelected(int group_index, size_t sample_index,
+                                         const CounterData& data,
+                                         double val) const {
+  if (!event_callback_) return;
+  const std::string& name = timeline_data_.groups[group_index].name;
+  const Microseconds sample_ts = data.timestamps[sample_index];
+  EventData event_data;
+  event_data.try_emplace(kEventSelectedIndex, -1);
+  event_data.try_emplace(kEventSelectedName, name);
+  event_data.try_emplace(kEventSelectedIsCounter, true);
+  event_data.try_emplace(kEventSelectedStart, sample_ts);
+  event_data.try_emplace(kEventSelectedStartFormatted,
+                         FormatRulerLabel(sample_ts, /*tick_interval=*/0.0));
+  event_data.try_emplace(kEventSelectedDuration, 0.0);
+  event_data.try_emplace(kEventSelectedDurationFormatted,
+                         FormatDuration(0.0, time_axis_unit_));
+  event_data.try_emplace(
+      kEventSelectedPid,
+      static_cast<double>(timeline_data_.groups[group_index].pid));
+  event_data.try_emplace(kEventSelectedCounterValue, val);
+  event_data.try_emplace(kEventSelectedCounterValueFormatted,
+                         FormatCounterValue(val, data.unit));
+  event_callback_(kEventSelected, event_data);
+}
+
+bool Timeline::RevealCounterSample(absl::string_view name, Microseconds time_us,
+                                   std::optional<ProcessId> pid) {
+  int matched_group = -1;
+  for (size_t i = 0; i < timeline_data_.groups.size(); ++i) {
+    const Group& group = timeline_data_.groups[i];
+    if (group.type != Group::Type::kCounter || group.name != name) continue;
+    if (pid.has_value() && group.pid == *pid) {
+      matched_group = static_cast<int>(i);
+      break;
     }
-    int current_nesting = timeline_data_.groups[group_index].nesting_level;
-    for (int i = group_index - 1; i >= 0 && current_nesting > 0; --i) {
-      if (timeline_data_.groups[i].nesting_level < current_nesting) {
-        if (!timeline_data_.groups[i].expanded) {
-          timeline_data_.groups[i].expanded = true;
-          changed = true;
-          groups_to_save.push_back(i);
-        }
-        current_nesting = timeline_data_.groups[i].nesting_level;
-      }
-    }
-    if (changed) {
-      SaveExpandedStates(groups_to_save);
-      UpdateLevelPositions(timeline_data_);
-      if (redraw_callback_) redraw_callback_();
+    if (matched_group == -1) {
+      matched_group = static_cast<int>(i);
     }
   }
+  if (matched_group == -1) return false;
+  const auto it =
+      timeline_data_.counter_data_by_group_index.find(matched_group);
+  if (it == timeline_data_.counter_data_by_group_index.end() ||
+      it->second.timestamps.empty()) {
+    return false;
+  }
+  const CounterData& data = it->second;
+  const auto upper = absl::c_lower_bound(data.timestamps, time_us);
+  size_t best_idx = 0;
+  if (upper == data.timestamps.end()) {
+    best_idx = data.timestamps.size() - 1;
+  } else if (upper == data.timestamps.begin()) {
+    best_idx = 0;
+  } else {
+    const auto prev = std::prev(upper);
+    best_idx = (std::abs(*upper - time_us) < std::abs(*prev - time_us))
+                   ? static_cast<size_t>(upper - data.timestamps.begin())
+                   : static_cast<size_t>(prev - data.timestamps.begin());
+  }
+
+  selected_group_index_ = matched_group;
+  selected_counter_index_ = static_cast<int>(best_idx);
+  SetSelectedEventIndex(-1);
+  selected_event_indices_.clear();
+  selected_counter_points_.clear();
+  ExpandGroupAndAncestors(matched_group);
+  group_index_to_scroll_to_ = matched_group;
+  const Microseconds sample_ts = data.timestamps[best_idx];
+  FocusTimeRange({sample_ts, sample_ts});
+  EmitCounterSampleSelected(matched_group, best_idx, data,
+                            data.values[best_idx]);
+  if (redraw_callback_) redraw_callback_();
+  return true;
 }
 
 ExpandedStateMap Timeline::GetExpandedStatesToRestore() const {
@@ -6744,16 +6939,8 @@ void Timeline::DrawEvent(int group_index, int event_index,
 
       // ImGui uses 0 to represent the left mouse button, as defined in the
       // ImGuiMouseButton enum. We check if the left mouse button was clicked.
-      if (ImGui::IsMouseReleased(0) && !close_button_pressed_) {
-        bool is_click = true;
-        if (selection_start_pos_) {
-          const float dx = ImGui::GetIO().MousePos.x - selection_start_pos_->x;
-          const float dy = ImGui::GetIO().MousePos.y - selection_start_pos_->y;
-          const float distance_squared = dx * dx + dy * dy;
-          if (distance_squared > kClickDistanceThresholdSquared) {
-            is_click = false;
-          }
-        }
+      if (ImGui::IsMouseReleased(0)) {
+        const bool is_click = IsReleaseAClick();
         if (is_click) {
           event_clicked_this_frame_ = true;
 
@@ -6761,15 +6948,9 @@ void Timeline::DrawEvent(int group_index, int event_index,
           if (ImGui::GetIO().KeyShift) {
             const Microseconds start = timeline_data_.EntryStartUs(event_index);
             const Microseconds end = start + event_duration;
-            TimeRange selected_time_range(start, end);
-            auto it = absl::c_find(selected_time_ranges_, selected_time_range);
             // Click on the event to select, and click on the same event to
             // de-select.
-            if (it != selected_time_ranges_.end()) {
-              selected_time_ranges_.erase(it);
-            } else {
-              selected_time_ranges_.push_back(selected_time_range);
-            }
+            ToggleSelectedTimeRange(TimeRange(start, end));
           }
 
           const bool had_multi_selection = !selected_event_indices_.empty() ||
@@ -7098,16 +7279,8 @@ void Timeline::DrawCounterTooltip(int group_index, const CounterData& data,
 
     // ImGui uses 0 to represent the left mouse button, as defined in the
     // ImGuiMouseButton enum. We check if the left mouse button was clicked.
-    if (ImGui::IsMouseReleased(0) && !close_button_pressed_) {
-      bool is_click = true;
-      if (selection_start_pos_) {
-        const float dx = ImGui::GetIO().MousePos.x - selection_start_pos_->x;
-        const float dy = ImGui::GetIO().MousePos.y - selection_start_pos_->y;
-        const float distance_squared = dx * dx + dy * dy;
-        if (distance_squared > kClickDistanceThresholdSquared) {
-          is_click = false;
-        }
-      }
+    if (ImGui::IsMouseReleased(0)) {
+      const bool is_click = IsReleaseAClick();
       if (is_click) {
         event_clicked_this_frame_ = true;
         const int64_t clicked_bundle =
@@ -7129,19 +7302,18 @@ void Timeline::DrawCounterTooltip(int group_index, const CounterData& data,
 
           // Emit an event to notify the application that a counter event was
           // selected.
-          const std::string& name = timeline_data_.groups[group_index].name;
-          EventData event_data;
-          // We pass -1 for the event index to indicate that no flame event is
-          // selected.
-          event_data.try_emplace(kEventSelectedIndex, -1);
-          event_data.try_emplace(kEventSelectedName, name);
           if (!event_tooltip_enabled_) {
+            const std::string& name = timeline_data_.groups[group_index].name;
+            EventData event_data;
+            event_data.try_emplace(kEventSelectedIndex, -1);
+            event_data.try_emplace(kEventSelectedName, name);
             PopulateCounterSelectedScheduleDetails(
                 group_index, index, static_cast<Microseconds>(clicked_bundle),
                 event_data);
+            event_callback_(kEventSelected, event_data);
+          } else {
+            EmitCounterSampleSelected(group_index, index, data, val);
           }
-
-          event_callback_(kEventSelected, event_data);
         }
       }
     }
@@ -8297,10 +8469,7 @@ void Timeline::DrawDeleteButton(ImDrawList* draw_list, const ImVec2& button_pos,
                                 const ImRect& hover_rect,
                                 const TimeRange& range) {
   if (DrawCloseButton(draw_list, button_pos, hover_rect)) {
-    auto it = absl::c_find(selected_time_ranges_, range);
-    if (it != selected_time_ranges_.end()) {
-      selected_time_ranges_.erase(it);
-    }
+    RemoveSelectedTimeRange(range);
     if (current_selected_time_range_ &&
         *current_selected_time_range_ == range) {
       current_selected_time_range_.reset();
@@ -8542,9 +8711,25 @@ bool Timeline::HandleKeyboard() {
   const ImGuiIO& io = ImGui::GetIO();
   bool is_interacting = false;
 
+  // Go back or forward between visited views ('Alt+<-' or 'Alt+->'). With Alt,
+  // the two arrow keys neither pan nor select another event (see below).
+  if (io.KeyAlt && ImGui::IsKeyPressed(ImGuiKey_LeftArrow, /*repeat=*/false)) {
+    if (!GoToPreviousView()) {
+      ShowNavigationWarningNotification(kCannotGoBackNotification);
+    }
+    is_interacting = true;
+  }
+  if (io.KeyAlt && ImGui::IsKeyPressed(ImGuiKey_RightArrow, /*repeat=*/false)) {
+    if (!GoToNextView()) {
+      ShowNavigationWarningNotification(kCannotGoForwardNotification);
+    }
+    is_interacting = true;
+  }
+
   // Pan left ('a', or LeftArrow when no event is selected)
   if (ImGui::IsKeyDown(ImGuiKey_A) ||
-      (selected_event_index_ == -1 && ImGui::IsKeyDown(ImGuiKey_LeftArrow))) {
+      (selected_event_index_ == -1 && !io.KeyAlt &&
+       ImGui::IsKeyDown(ImGuiKey_LeftArrow))) {
     ImGuiKey key =
         ImGui::IsKeyDown(ImGuiKey_A) ? ImGuiKey_A : ImGuiKey_LeftArrow;
     float multiplier = GetSpeedMultiplier(io, key, kShiftPanAccelerateFactor,
@@ -8556,7 +8741,8 @@ bool Timeline::HandleKeyboard() {
   }
   // Pan right ('d', 'e', or RightArrow when no event is selected)
   if (ImGui::IsKeyDown(ImGuiKey_D) || ImGui::IsKeyDown(ImGuiKey_E) ||
-      (selected_event_index_ == -1 && ImGui::IsKeyDown(ImGuiKey_RightArrow))) {
+      (selected_event_index_ == -1 && !io.KeyAlt &&
+       ImGui::IsKeyDown(ImGuiKey_RightArrow))) {
     ImGuiKey key =
         ImGui::IsKeyDown(ImGuiKey_D)
             ? ImGuiKey_D
@@ -8605,6 +8791,11 @@ bool Timeline::HandleKeyboard() {
         is_selecting_ = false;
       }
       if (time_range_resizing_state_.has_value()) {
+        const size_t idx = time_range_resizing_state_->range_index;
+        if (idx < selected_time_ranges_.size()) {
+          selected_time_ranges_[idx] =
+              time_range_resizing_state_->original_range;
+        }
         time_range_resizing_state_.reset();
       }
 
@@ -8634,27 +8825,52 @@ bool Timeline::HandleKeyboard() {
     is_interacting = true;
   }
 
+  // Add a bookmark at the pointer's time ('b').
+  if (bookmarks_enabled_ && !io.KeyCtrl && !io.KeySuper && !io.KeyAlt &&
+      ImGui::IsKeyPressed(ImGuiKey_B, /*repeat=*/false)) {
+    const ImRect timeline_area = GetTimelineArea();
+    if (ImGui::IsMouseHoveringRect(timeline_area.Min, timeline_area.Max)) {
+      const Microseconds time = PixelToTime(
+          ImGui::GetMousePos().x - timeline_area.Min.x, px_per_time_unit());
+      AddBookmark(time);
+      is_interacting = true;
+    }
+  }
+
+  // Undo / redo edits to selected time ranges ('Ctrl/Cmd+Z',
+  // 'Ctrl/Cmd+Shift+Z', 'Ctrl/Cmd+Y').
+  const bool is_ctrl_or_cmd = io.KeyCtrl || io.KeySuper;
+  if (is_ctrl_or_cmd && !io.KeyShift && !io.KeyAlt &&
+      ImGui::IsKeyPressed(ImGuiKey_Z, /*repeat=*/false)) {
+    UndoSelectedTimeRangeEdit();
+    if (redraw_callback_) redraw_callback_();
+    is_interacting = true;
+  } else if (is_ctrl_or_cmd && !io.KeyAlt &&
+             ((io.KeyShift &&
+               ImGui::IsKeyPressed(ImGuiKey_Z, /*repeat=*/false)) ||
+              (!io.KeyShift &&
+               ImGui::IsKeyPressed(ImGuiKey_Y, /*repeat=*/false)))) {
+    RedoSelectedTimeRangeEdit();
+    if (redraw_callback_) redraw_callback_();
+    is_interacting = true;
+  }
+
   // Mark interest range ('m')
   if (ImGui::IsKeyPressed(ImGuiKey_M)) {
     const std::optional<TimeRange> target_range = GetSelectionTimeRange();
     if (target_range.has_value()) {
-      auto it = absl::c_find(selected_time_ranges_, *target_range);
-      if (it != selected_time_ranges_.end()) {
-        selected_time_ranges_.erase(it);
-      } else {
-        selected_time_ranges_.push_back(*target_range);
-      }
+      ToggleSelectedTimeRange(*target_range);
       is_interacting = true;
     } else if (!selected_time_ranges_.empty()) {
       // When no event is selected, pressing 'm' clears all marked interest
       // ranges.
-      selected_time_ranges_.clear();
+      ClearSelectedTimeRanges();
       is_interacting = true;
     }
   }
 
   // Select previous event ('<-' when event selected, or 'Shift+Tab')
-  if ((selected_event_index_ != -1 &&
+  if ((selected_event_index_ != -1 && !io.KeyAlt &&
        ImGui::IsKeyPressed(ImGuiKey_LeftArrow)) ||
       (ImGui::IsKeyPressed(ImGuiKey_Tab) && io.KeyShift)) {
     SelectPreviousEvent();
@@ -8662,7 +8878,7 @@ bool Timeline::HandleKeyboard() {
   }
 
   // Select next event ('->' when event selected, or 'Tab')
-  if ((selected_event_index_ != -1 &&
+  if ((selected_event_index_ != -1 && !io.KeyAlt &&
        ImGui::IsKeyPressed(ImGuiKey_RightArrow)) ||
       (ImGui::IsKeyPressed(ImGuiKey_Tab) && !io.KeyShift)) {
     SelectNextEvent();
@@ -8729,15 +8945,21 @@ bool Timeline::HandleWheel() {
 // Checks if there is a pending request to vertically scroll to a specific
 // event, and sets next window scroll to make it visible if it's out of view.
 void Timeline::ProcessPendingScroll() {
-  // Check if there is a pending request to scroll to an event.
-  if (event_index_to_scroll_to_ < 0 ||
-      static_cast<size_t>(event_index_to_scroll_to_) >=
+  int level = -1;
+  if (event_index_to_scroll_to_ >= 0 &&
+      static_cast<size_t>(event_index_to_scroll_to_) <
           timeline_data_.total_events()) {
+    level = timeline_data_.GetEntryLevelSafe(event_index_to_scroll_to_);
+  } else if (group_index_to_scroll_to_ >= 0 &&
+             static_cast<size_t>(group_index_to_scroll_to_) <
+                 timeline_data_.groups.size()) {
+    level = timeline_data_.groups[group_index_to_scroll_to_].start_level;
+  } else {
     event_index_to_scroll_to_ = -1;
+    group_index_to_scroll_to_ = -1;
     return;
   }
 
-  const int level = timeline_data_.GetEntryLevelSafe(event_index_to_scroll_to_);
   if (level < 0 ||
       static_cast<size_t>(level) >= visible_level_offsets_.size()) {
     return;
@@ -8780,6 +9002,7 @@ void Timeline::ProcessPendingScroll() {
 
   // Reset request flag to prevent repeated scrolling.
   event_index_to_scroll_to_ = -1;
+  group_index_to_scroll_to_ = -1;
 }
 
 void Timeline::HandleEventDeselection() {
@@ -8793,16 +9016,8 @@ void Timeline::HandleEventDeselection() {
   if ((has_single_selection || has_rectangle_selection) &&
       ImGui::IsMouseReleased(0) &&
       ImGui::IsWindowHovered(ImGuiHoveredFlags_ChildWindows) &&
-      !event_clicked_this_frame_ && !close_button_pressed_) {
-    bool is_click = true;
-    if (selection_start_pos_) {
-      const float dx = ImGui::GetIO().MousePos.x - selection_start_pos_->x;
-      const float dy = ImGui::GetIO().MousePos.y - selection_start_pos_->y;
-      const float distance_squared = dx * dx + dy * dy;
-      if (distance_squared > kClickDistanceThresholdSquared) {
-        is_click = false;
-      }
-    }
+      !event_clicked_this_frame_) {
+    const bool is_click = IsReleaseAClick();
     if (is_click) {
       if (has_single_selection) {
         SetSelectedEventIndex(-1);
@@ -8866,8 +9081,10 @@ bool Timeline::HandleMouse() {
     return false;
   }
 
-  if (is_mouse_over_timeline) {
-    HandleMouseDown(timeline_area.Min.x);
+  // The press itself is handled later in `Draw()`, once the overlay, which is
+  // drawn after the tracks, had the chance to take it.
+  if (is_mouse_over_timeline && ImGui::IsMouseClicked(0)) {
+    pending_press_origin_x_ = timeline_area.Min.x;
   }
 
   if (is_dragging_) {
@@ -8898,10 +9115,10 @@ void Timeline::HandleMouseDown(Pixel timeline_origin_x) {
             TimeToScreenX(range.end(), timeline_origin_x, px_per_time);
 
         if (std::abs(io.MousePos.x - x_start) <= kSelectionEdgeThreshold) {
-          time_range_resizing_state_ = {i, /*is_start_edge=*/true};
+          time_range_resizing_state_ = {i, /*is_start_edge=*/true, range};
           return;
         } else if (std::abs(io.MousePos.x - x_end) <= kSelectionEdgeThreshold) {
-          time_range_resizing_state_ = {i, /*is_start_edge=*/false};
+          time_range_resizing_state_ = {i, /*is_start_edge=*/false, range};
           return;
         }
       }
@@ -8930,9 +9147,16 @@ void Timeline::HandleMouseDrag(Pixel timeline_origin_x) {
   // ImGuiMouseButton enum. We check if the left mouse button was clicked.
   if (ImGui::IsMouseDown(0)) {
     ImGuiIO& io = ImGui::GetIO();
+    if (selection_start_pos_.has_value() &&
+        IsBeyondClickDistance(io.MousePos, *selection_start_pos_)) {
+      moved_beyond_click_distance_ = true;
+    }
     if (time_range_resizing_state_.has_value() &&
         time_range_resizing_state_->range_index <
             selected_time_ranges_.size()) {
+      // Within the click distance the press can still become a click on what
+      // is under the edge, so the range stays as it is.
+      if (!moved_beyond_click_distance_) return;
       const double px_per_time = px_per_time_unit();
       Microseconds current_time =
           PixelToTime(io.MousePos.x - timeline_origin_x, px_per_time);
@@ -8970,7 +9194,9 @@ void Timeline::HandleMouseDrag(Pixel timeline_origin_x) {
     } else if (is_selecting_) {
       if (mouse_mode_ == MouseMode::kSelect) {
         selection_end_pos_ = io.MousePos;
-      } else {
+      } else if (moved_beyond_click_distance_) {
+        // Only a drag draws a time range: a click whose pointer moved a little
+        // must not leave a sliver.
         const double px_per_time = px_per_time_unit();
         Microseconds current_time =
             PixelToTime(io.MousePos.x - timeline_origin_x, px_per_time);
@@ -9029,34 +9255,37 @@ void Timeline::DrawToast(absl::string_view message, float& timer,
                      message.data() + message.size());
 }
 
+bool Timeline::IsReleaseAClick() const {
+  // Releasing a press that a close button took is not a click on what is
+  // under the button.
+  if (close_button_pressed_) return false;
+  // Neither is the end of a drag, even when the pointer is back near where the
+  // drag started.
+  if (moved_beyond_click_distance_) return false;
+  return !selection_start_pos_.has_value() ||
+         !IsBeyondClickDistance(ImGui::GetIO().MousePos, *selection_start_pos_);
+}
+
 void Timeline::HandleMouseRelease() {
   if (ImGui::IsMouseReleased(0)) {
+    if (time_range_resizing_state_.has_value() &&
+        time_range_resizing_state_->range_index <
+            selected_time_ranges_.size()) {
+      const size_t idx = time_range_resizing_state_->range_index;
+      if (selected_time_ranges_[idx] !=
+          time_range_resizing_state_->original_range) {
+        std::vector<TimeRange> previous = selected_time_ranges_;
+        previous[idx] = time_range_resizing_state_->original_range;
+        RecordTimeRangeUndoState(std::move(previous));
+        EmitSelectedTimeRangesChanged();
+      }
+    }
     is_dragging_ = false;
     is_selecting_ = false;
     time_range_resizing_state_.reset();
 
-    bool is_click = false;
-    // The position is invalid when the button was released outside the canvas:
-    // that is a cancelled drag, not a click.
-    if (selection_start_pos_ && ImGui::IsMousePosValid() &&
-        !close_button_pressed_) {
-      const float dx = ImGui::GetIO().MousePos.x - selection_start_pos_->x;
-      const float dy = ImGui::GetIO().MousePos.y - selection_start_pos_->y;
-      const float distance_squared = dx * dx + dy * dy;
-      if (distance_squared <= kClickDistanceThresholdSquared) {
-        is_click = true;
-      }
-    }
-
-    // If a bookmark was handled (e.g., added via Ctrl+Click), bypass
-    // selection or time range additions. This prevents accidentally adding
-    // tiny time ranges if the user slightly moved the mouse (within
-    // threshold) during the click.
-    if (!HandleBookmarkAddition(is_click)) {
-      HandleSelectionOrTimeRangeAddition();
-      if (redraw_callback_)
-        redraw_callback_();  // Trigger redraw to show points
-    }
+    HandleSelectionOrTimeRangeAddition();
+    if (redraw_callback_) redraw_callback_();  // Trigger redraw to show points
 
     selection_start_pos_.reset();
     selection_end_pos_.reset();
@@ -9075,27 +9304,10 @@ void Timeline::HandleMouseRelease() {
   }
 }
 
-bool Timeline::HandleBookmarkAddition(bool is_click) {
-  if (bookmarks_enabled_ && is_click &&
-      (ImGui::GetIO().KeyCtrl || ImGui::GetIO().KeySuper)) {
-    const ImRect timeline_area = GetTimelineArea();
-    if (ImGui::IsMouseHoveringRect(timeline_area.Min, timeline_area.Max)) {
-      const Microseconds time = PixelToTime(
-          ImGui::GetMousePos().x - timeline_area.Min.x, px_per_time_unit());
-      AddBookmark(time);
-      return true;
-    }
-  }
-  return false;
-}
-
 bool Timeline::HandleSelectionOrTimeRangeAddition() {
   if (mouse_mode_ == MouseMode::kSelect && selection_start_pos_ &&
       selection_end_pos_) {
-    const float dx = selection_end_pos_->x - selection_start_pos_->x;
-    const float dy = selection_end_pos_->y - selection_start_pos_->y;
-    const float distance_squared = dx * dx + dy * dy;
-    if (distance_squared > kClickDistanceThresholdSquared) {
+    if (IsBeyondClickDistance(*selection_end_pos_, *selection_start_pos_)) {
       ImRect selection_rect =
           ImRect(std::min(selection_start_pos_->x, selection_end_pos_->x),
                  std::min(selection_start_pos_->y, selection_end_pos_->y),
@@ -9112,7 +9324,7 @@ bool Timeline::HandleSelectionOrTimeRangeAddition() {
     }
   } else if (current_selected_time_range_ &&
              current_selected_time_range_->duration() > 0) {
-    selected_time_ranges_.push_back(*current_selected_time_range_);
+    AppendSelectedTimeRange(*current_selected_time_range_);
     if (!event_tooltip_enabled_ && event_callback_) {
       const Microseconds start_us = current_selected_time_range_->start();
       const Microseconds dur_us = current_selected_time_range_->duration();
@@ -9127,6 +9339,149 @@ bool Timeline::HandleSelectionOrTimeRangeAddition() {
     return true;
   }
   return false;
+}
+
+void Timeline::RecordTimeRangeUndoState() {
+  RecordTimeRangeUndoState(selected_time_ranges_);
+}
+
+void Timeline::RecordTimeRangeUndoState(
+    std::vector<TimeRange> previous_ranges) {
+  if (time_range_undo_stack_.size() == kMaxTimeRangeUndoSteps) {
+    time_range_undo_stack_.pop_front();
+  }
+  time_range_undo_stack_.push_back(std::move(previous_ranges));
+  time_range_redo_stack_.clear();
+}
+
+void Timeline::FocusTimeRange(const TimeRange& range) {
+  const Microseconds start = std::min(range.start(), range.end());
+  const Microseconds end = std::max(range.start(), range.end());
+  const Microseconds duration = end - start;
+  const Microseconds pad =
+      duration > 0.0 ? std::max(duration * 0.15, 1.0)
+                     : std::max(visible_range_->duration() * 0.25, 500.0);
+  SetVisibleRange({std::max(0.0, start - pad), end + pad}, /*animate=*/true);
+  if (redraw_callback_) redraw_callback_();
+}
+
+bool Timeline::RestoreSelectedTimeRange(const TimeRange& range) {
+  constexpr Microseconds kMatchTolerance = 1e-6;
+  const TimeRange normalized(std::min(range.start(), range.end()),
+                             std::max(range.start(), range.end()));
+  if (normalized.duration() <= 0.0) return false;
+  const bool exists =
+      absl::c_any_of(selected_time_ranges_, [&](const TimeRange& existing) {
+        return std::abs(existing.start() - normalized.start()) <=
+                   kMatchTolerance &&
+               std::abs(existing.end() - normalized.end()) <= kMatchTolerance;
+      });
+  if (exists) return false;
+  selected_time_ranges_.push_back(normalized);
+  if (redraw_callback_) redraw_callback_();
+  return true;
+}
+
+bool Timeline::RemoveSelectedTimeRangeByBounds(const TimeRange& range) {
+  constexpr Microseconds kMatchTolerance = 1e-6;
+  const Microseconds start = std::min(range.start(), range.end());
+  const Microseconds end = std::max(range.start(), range.end());
+  auto it = absl::c_find_if(selected_time_ranges_, [&](const TimeRange& r) {
+    return std::abs(r.start() - start) <= kMatchTolerance &&
+           std::abs(r.end() - end) <= kMatchTolerance;
+  });
+  if (it == selected_time_ranges_.end()) return false;
+  const TimeRange matched = *it;
+  const bool removed = RemoveSelectedTimeRange(matched);
+  if (removed && redraw_callback_) redraw_callback_();
+  return removed;
+}
+
+bool Timeline::UndoSelectedTimeRangeEdit() {
+  if (time_range_undo_stack_.empty()) return false;
+  if (time_range_redo_stack_.size() == kMaxTimeRangeUndoSteps) {
+    time_range_redo_stack_.pop_front();
+  }
+  time_range_redo_stack_.push_back(std::move(selected_time_ranges_));
+  selected_time_ranges_ = std::move(time_range_undo_stack_.back());
+  time_range_undo_stack_.pop_back();
+  time_range_resizing_state_.reset();
+  current_selected_time_range_.reset();
+  EmitSelectedTimeRangesChanged();
+  if (redraw_callback_) redraw_callback_();
+  return true;
+}
+
+bool Timeline::RedoSelectedTimeRangeEdit() {
+  if (time_range_redo_stack_.empty()) return false;
+  if (time_range_undo_stack_.size() == kMaxTimeRangeUndoSteps) {
+    time_range_undo_stack_.pop_front();
+  }
+  time_range_undo_stack_.push_back(std::move(selected_time_ranges_));
+  selected_time_ranges_ = std::move(time_range_redo_stack_.back());
+  time_range_redo_stack_.pop_back();
+  time_range_resizing_state_.reset();
+  current_selected_time_range_.reset();
+  EmitSelectedTimeRangesChanged();
+  if (redraw_callback_) redraw_callback_();
+  return true;
+}
+
+void Timeline::AppendSelectedTimeRange(const TimeRange& range) {
+  RecordTimeRangeUndoState();
+  selected_time_ranges_.push_back(range);
+  EmitSelectedTimeRangesChanged();
+}
+
+bool Timeline::RemoveSelectedTimeRange(const TimeRange& range) {
+  auto it = absl::c_find(selected_time_ranges_, range);
+  if (it == selected_time_ranges_.end()) return false;
+  RecordTimeRangeUndoState();
+  selected_time_ranges_.erase(it);
+  EmitSelectedTimeRangesChanged();
+  return true;
+}
+
+void Timeline::ToggleSelectedTimeRange(const TimeRange& range) {
+  if (!RemoveSelectedTimeRange(range)) {
+    AppendSelectedTimeRange(range);
+  }
+}
+
+void Timeline::ClearSelectedTimeRanges() {
+  if (selected_time_ranges_.empty()) return;
+  RecordTimeRangeUndoState();
+  selected_time_ranges_.clear();
+  EmitSelectedTimeRangesChanged();
+}
+
+void Timeline::EmitSelectedTimeRangesChanged() const {
+  if (!event_callback_) return;
+  std::vector<EventData> ranges;
+  ranges.reserve(selected_time_ranges_.size());
+  for (const TimeRange& r : selected_time_ranges_) {
+    EventData item;
+    item.try_emplace(std::string(kSelectedTimeRangeStart), r.start());
+    item.try_emplace(std::string(kSelectedTimeRangeEnd), r.end());
+    ranges.push_back(std::move(item));
+  }
+  EventData payload;
+  payload.try_emplace(std::string(kSelectedTimeRangesList), std::move(ranges));
+  event_callback_(kSelectedTimeRangesChanged, payload);
+}
+
+void Timeline::EmitBookmarksChanged() const {
+  if (!event_callback_) return;
+  std::vector<EventData> items;
+  items.reserve(bookmarks_.size());
+  for (const Microseconds b : bookmarks_) {
+    EventData item;
+    item.try_emplace(std::string(kBookmarkTime), b);
+    items.push_back(std::move(item));
+  }
+  EventData payload;
+  payload.try_emplace(std::string(kBookmarksList), std::move(items));
+  event_callback_(kBookmarksChanged, payload);
 }
 
 ImRect Timeline::GetTimelineArea() const {
@@ -10123,6 +10478,7 @@ void Timeline::AddBookmark(Microseconds time) {
   if (it == bookmarks_.end()) {
     bookmarks_.push_back(time);
     absl::c_sort(bookmarks_);
+    EmitBookmarksChanged();
     if (redraw_callback_) redraw_callback_();
   }
 }
@@ -10132,8 +10488,35 @@ void Timeline::RemoveBookmark(Microseconds time) {
   auto it = absl::c_find(bookmarks_, time);
   if (it != bookmarks_.end()) {
     bookmarks_.erase(it);
+    EmitBookmarksChanged();
     if (redraw_callback_) redraw_callback_();
   }
+}
+
+bool Timeline::RestoreBookmark(Microseconds time) {
+  if (!bookmarks_enabled_) return false;
+  constexpr Microseconds kMatchTolerance = 1e-6;
+  const bool exists = absl::c_any_of(bookmarks_, [&](Microseconds b) {
+    return std::abs(b - time) <= kMatchTolerance;
+  });
+  if (exists) return false;
+  bookmarks_.push_back(time);
+  absl::c_sort(bookmarks_);
+  if (redraw_callback_) redraw_callback_();
+  return true;
+}
+
+bool Timeline::RemoveBookmarkByTime(Microseconds time) {
+  if (!bookmarks_enabled_) return false;
+  constexpr Microseconds kMatchTolerance = 1e-6;
+  auto it = absl::c_find_if(bookmarks_, [&](Microseconds b) {
+    return std::abs(b - time) <= kMatchTolerance;
+  });
+  if (it == bookmarks_.end()) return false;
+  bookmarks_.erase(it);
+  EmitBookmarksChanged();
+  if (redraw_callback_) redraw_callback_();
+  return true;
 }
 
 void Timeline::set_track_reordering_enabled(bool enabled) {

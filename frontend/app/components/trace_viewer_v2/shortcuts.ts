@@ -30,11 +30,16 @@ export const ShortcutKey = {
   ZERO: '0',
   ARROW_LEFT: '←',
   ARROW_RIGHT: '→',
+  ALT_ARROW_LEFT: 'Alt+←',
+  ALT_ARROW_RIGHT: 'Alt+→',
   // General Shortcuts
   SPACE: 'Space',
   SLASH: '/',
+  CTRL_OR_CMD_F: 'Ctrl/Cmd+F',
+  CTRL_OR_CMD_Z: 'Ctrl/Cmd+Z',
   ENTER: 'Enter',
   SHIFT_ENTER: 'Shift+Enter',
+  B: 'B',
   M: 'M',
   SEMICOLON: ';',
   QUESTION: '?',
@@ -279,6 +284,11 @@ export const TRACE_VIEWER_SHORTCUTS: ShortcutSection[] = [
           icon: 'refresh',
         },
       },
+      {
+        description: 'Previous / next view',
+        keys: [ShortcutKey.ALT_ARROW_LEFT, ShortcutKey.ALT_ARROW_RIGHT],
+        separator: KeySeparator.OR,
+      },
     ],
   },
   {
@@ -383,6 +393,10 @@ export const TRACE_VIEWER_SHORTCUTS: ShortcutSection[] = [
           icon: 'click',
         },
       },
+      {
+        description: 'Undo time range edit',
+        keys: [ShortcutKey.CTRL_OR_CMD_Z],
+      },
     ],
   },
   {
@@ -391,7 +405,8 @@ export const TRACE_VIEWER_SHORTCUTS: ShortcutSection[] = [
     items: [
       {
         description: 'Search events',
-        keys: [ShortcutKey.SLASH],
+        keys: [ShortcutKey.SLASH, ShortcutKey.CTRL_OR_CMD_F],
+        separator: KeySeparator.OR,
         mouseControl: {
           label: 'Click search bar',
           icon: 'search',
@@ -421,6 +436,10 @@ export const TRACE_VIEWER_SHORTCUTS: ShortcutSection[] = [
           label: 'Click bookmark icon',
           icon: 'click',
         },
+      },
+      {
+        description: 'Add bookmark at pointer',
+        keys: [ShortcutKey.B],
       },
       {
         description: 'Open Settings',

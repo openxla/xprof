@@ -199,7 +199,6 @@ wasm_cc_binary(
 ts_library(
     name = "app_bundle_ts",
     srcs = [
-        "customization_panel.ts",
         "feature_flags.ts",
         "help_dialog.ts",
         "main.ts",

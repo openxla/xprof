@@ -25,6 +25,7 @@
 #include "absl/strings/match.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
+#include "absl/time/time.h"
 #include "absl/types/span.h"
 #include "imgui.h"
 #include "imgui_internal.h"
@@ -2687,6 +2688,20 @@ TEST_F(MockTimelineImGuiFixture,
   SimulateFrame();
 }
 
+TEST_F(MockTimelineImGuiFixture, HandleKeyboard_AltLeftArrow_DoesNotPan) {
+  ImGui::GetIO().AddKeyEvent(ImGuiMod_Alt, true);
+  ImGui::GetIO().AddKeyEvent(ImGuiKey_LeftArrow, true);
+  EXPECT_CALL(timeline_, Pan).Times(0);
+  SimulateFrame();
+}
+
+TEST_F(MockTimelineImGuiFixture, HandleKeyboard_AltRightArrow_DoesNotPan) {
+  ImGui::GetIO().AddKeyEvent(ImGuiMod_Alt, true);
+  ImGui::GetIO().AddKeyEvent(ImGuiKey_RightArrow, true);
+  EXPECT_CALL(timeline_, Pan).Times(0);
+  SimulateFrame();
+}
+
 TEST_F(MockTimelineImGuiFixture, HandleKeyboard_Comma_ZoomsIn) {
   ImGui::GetIO().AddKeyEvent(ImGuiKey_Comma, true);
   EXPECT_CALL(timeline_,
@@ -2848,6 +2863,42 @@ TEST_F(MockTimelineImGuiFixture, HandleKeyboard_SelectNextAndPrevShortcuts) {
   ImGui::GetIO().AddKeyEvent(ImGuiKey_LeftArrow, true);
   SimulateFrame();
   EXPECT_EQ(timeline_.selected_event_index(), 0);
+}
+
+TEST_F(MockTimelineImGuiFixture,
+       HandleKeyboard_AltRightArrow_KeepsSelectedEvent) {
+  FlameChartTimelineData data = CreateTimelineData({
+      {.name = "event_0", .start_time = 100.0, .total_time = 50.0, .level = 0},
+      {.name = "event_1", .start_time = 200.0, .total_time = 50.0, .level = 0},
+  });
+  data.level_offsets = {0, 2};
+  data.level_event_indices = {0, 1};
+  timeline_.SetTimelineData(std::move(data));
+  timeline_.RevealEvent(0);
+
+  ImGui::GetIO().AddKeyEvent(ImGuiMod_Alt, true);
+  ImGui::GetIO().AddKeyEvent(ImGuiKey_RightArrow, true);
+  SimulateFrame();
+
+  EXPECT_EQ(timeline_.selected_event_index(), 0);
+}
+
+TEST_F(MockTimelineImGuiFixture,
+       HandleKeyboard_AltLeftArrow_KeepsSelectedEvent) {
+  FlameChartTimelineData data = CreateTimelineData({
+      {.name = "event_0", .start_time = 100.0, .total_time = 50.0, .level = 0},
+      {.name = "event_1", .start_time = 200.0, .total_time = 50.0, .level = 0},
+  });
+  data.level_offsets = {0, 2};
+  data.level_event_indices = {0, 1};
+  timeline_.SetTimelineData(std::move(data));
+  timeline_.RevealEvent(1);
+
+  ImGui::GetIO().AddKeyEvent(ImGuiMod_Alt, true);
+  ImGui::GetIO().AddKeyEvent(ImGuiKey_LeftArrow, true);
+  SimulateFrame();
+
+  EXPECT_EQ(timeline_.selected_event_index(), 1);
 }
 
 TEST_F(MockTimelineImGuiFixture, HandleKeyboard_TabAndShiftTabSelectEvents) {
@@ -4479,8 +4530,9 @@ TEST_F(MockTimelineImGuiFixture, ClickAndPressShiftMidDragContinuesPanning) {
   io.MousePos = ImVec2(GetTimelineStartX() + 50.0f, 50.0f);
   io.AddMouseButtonEvent(0, true);
 
-  EXPECT_CALL(timeline_, Pan(0.0f, _));
-  EXPECT_CALL(timeline_, Scroll(0.0f));
+  // The press frame only starts the drag: nothing is panned or scrolled yet.
+  EXPECT_CALL(timeline_, Pan(_, _)).Times(0);
+  EXPECT_CALL(timeline_, Scroll(_)).Times(0);
   SimulateFrame();
 
   // Press Shift key mid-drag.
@@ -5324,9 +5376,10 @@ TEST_F(MockTimelineImGuiFixture, PanWithMouseDrag) {
   // Press mouse button without shift.
   io.AddMouseButtonEvent(0, true);
 
-  // In the first frame of a drag, MouseDelta will be zero.
-  EXPECT_CALL(timeline_, Pan(0.0f, _));
-  EXPECT_CALL(timeline_, Scroll(0.0f));
+  // The first frame of a drag only starts it: nothing is panned or scrolled
+  // yet.
+  EXPECT_CALL(timeline_, Pan(_, _)).Times(0);
+  EXPECT_CALL(timeline_, Scroll(_)).Times(0);
 
   SimulateFrame();  // This will call HandleMouse and set is_dragging_ to true
 
@@ -5354,163 +5407,152 @@ TEST_F(MockTimelineImGuiFixture, HandleMouseRelease_WithoutMouseDown) {
 }
 
 TEST_F(MockTimelineImGuiFixture, HandleMouseRelease_SmallDragThreshold) {
-  timeline_.set_bookmarks_enabled(true);
-  timeline_.set_data_time_range({0.0, 1000.0});
-  timeline_.SetVisibleRange({0.0, 1000.0});
-  ImGuiIO& io = ImGui::GetIO();
-
-  // Case 1: Exact threshold (5px -> distance_squared 25)
-  io.MousePos = ImVec2(GetTimelineStartX() + 100.0f, 50.0f);
-  io.AddMouseButtonEvent(0, true);
-  SimulateFrame();
-
-  // Drag by exactly 5px
-  io.AddMousePosEvent(GetTimelineStartX() + 105.0f, 50.0f);
-  SimulateFrame();
-
-  io.AddKeyEvent(ImGuiMod_Ctrl, true);
-  io.AddMouseButtonEvent(0, false);
-  SimulateFrame();
-
-  // Distance is 5, threshold is <= 25, so this is a click.
-  EXPECT_FALSE(timeline_.bookmarks().empty());
-  timeline_.RemoveBookmark(timeline_.bookmarks()[0]);
-
-  // Case 2: Just above threshold
-  io.MousePos = ImVec2(GetTimelineStartX() + 100.0f, 50.0f);
-  io.AddMouseButtonEvent(0, true);
-  SimulateFrame();
-
-  io.AddMousePosEvent(GetTimelineStartX() + 110.0f,
-                      60.0f);  // 10px drag each way
-  SimulateFrame();
-
-  io.AddKeyEvent(ImGuiMod_Ctrl, true);
-  io.AddMouseButtonEvent(0, false);
-  SimulateFrame();
-
-  // Distance > 5, not a click.
-  EXPECT_TRUE(timeline_.bookmarks().empty());
-
-  io.AddKeyEvent(ImGuiMod_Ctrl, false);
-}
-
-TEST_F(MockTimelineImGuiFixture, AddBookmark_CtrlClick) {
-  timeline_.set_bookmarks_enabled(true);
-  timeline_.set_data_time_range({0.0, 1000.0});
-  timeline_.SetVisibleRange({0.0, 1000.0});
-  ImGuiIO& io = ImGui::GetIO();
-
-  // Click at some X in timeline area.
-  float click_x = GetTimelineStartX() + 100.0f;
-  io.MousePos = ImVec2(click_x, 50.0f);
-  io.AddMouseButtonEvent(0, true);
-  SimulateFrame();
-
-  io.AddKeyEvent(ImGuiMod_Ctrl, true);
-  io.AddMouseButtonEvent(0, false);
-  SimulateFrame();
-
-  EXPECT_FALSE(timeline_.bookmarks().empty());
-}
-
-TEST_F(MockTimelineImGuiFixture, AddBookmark_MetaClick) {
-  timeline_.set_bookmarks_enabled(true);
-  timeline_.set_data_time_range({0.0, 1000.0});
-  timeline_.SetVisibleRange({0.0, 1000.0});
-  ImGuiIO& io = ImGui::GetIO();
-
-  // Click at some X in timeline area.
-  float click_x = GetTimelineStartX() + 100.0f;
-  io.MousePos = ImVec2(click_x, 50.0f);
-  io.AddMouseButtonEvent(0, true);
-  SimulateFrame();
-
-  io.AddKeyEvent(ImGuiMod_Super, true);
-  io.AddMouseButtonEvent(0, false);
-  SimulateFrame();
-
-  EXPECT_FALSE(timeline_.bookmarks().empty());
-}
-
-TEST_F(MockTimelineImGuiFixture, HandleBookmarkAddition_OutsideTimeline) {
-  timeline_.set_bookmarks_enabled(true);
-  timeline_.set_data_time_range({0.0, 1000.0});
-  timeline_.SetVisibleRange({0.0, 1000.0});
-  ImGuiIO& io = ImGui::GetIO();
-
-  // Click OUTSIDE timeline area (e.g., in the label column).
-  float click_x = GetTimelineStartX() - 10.0f;
-  io.MousePos = ImVec2(click_x, 50.0f);
-  io.AddMouseButtonEvent(0, true);
-  SimulateFrame();
-
-  io.AddKeyEvent(ImGuiMod_Ctrl, true);
-  io.AddMouseButtonEvent(0, false);
-  SimulateFrame();
-
-  EXPECT_TRUE(timeline_.bookmarks().empty());
-}
-
-TEST_F(MockTimelineImGuiFixture, HandleBookmarkAddition_NoModifier) {
-  timeline_.set_bookmarks_enabled(true);
-  timeline_.set_data_time_range({0.0, 1000.0});
-  timeline_.SetVisibleRange({0.0, 1000.0});
-  ImGuiIO& io = ImGui::GetIO();
-
-  // Click without Ctrl or Meta.
-  float click_x = GetTimelineStartX() + 100.0f;
-  io.MousePos = ImVec2(click_x, 50.0f);
-  io.AddMouseButtonEvent(0, true);
-  SimulateFrame();
-
-  io.AddMouseButtonEvent(0, false);
-  SimulateFrame();
-
-  EXPECT_TRUE(timeline_.bookmarks().empty());
-}
-
-TEST_F(MockTimelineImGuiFixture, HandleBookmarkAddition_Disabled) {
-  timeline_.set_bookmarks_enabled(false);
-  timeline_.set_data_time_range({0.0, 1000.0});
-  timeline_.SetVisibleRange({0.0, 1000.0});
-  ImGuiIO& io = ImGui::GetIO();
-
-  // Ctrl + Click while disabled.
-  float click_x = GetTimelineStartX() + 100.0f;
-  io.MousePos = ImVec2(click_x, 50.0f);
-  io.AddMouseButtonEvent(0, true);
-  SimulateFrame();
-
-  io.AddKeyEvent(ImGuiMod_Ctrl, true);
-  io.AddMouseButtonEvent(0, false);
-  SimulateFrame();
-
-  EXPECT_TRUE(timeline_.bookmarks().empty());
-}
-
-TEST_F(MockTimelineImGuiFixture, HandleBookmarkAddition_BypassesTinyTimeRange) {
-  timeline_.set_bookmarks_enabled(true);
   timeline_.set_data_time_range({0.0, 1000.0});
   timeline_.SetVisibleRange({0.0, 1000.0});
   timeline_.set_mouse_mode(MouseMode::kTiming);
   ImGuiIO& io = ImGui::GetIO();
 
-  float click_x = GetTimelineStartX() + 100.0f;
-  io.MousePos = ImVec2(click_x, 50.0f);
+  // Case 1: Exact threshold (5px -> distance_squared 25) stays a click and
+  // adds no time range.
+  io.MousePos = ImVec2(GetTimelineStartX() + 100.0f, 50.0f);
   io.AddMouseButtonEvent(0, true);
   SimulateFrame();
 
-  // Drag slightly by 2 pixels (within kClickDistanceThresholdSquared = 25.0f)
-  io.AddMousePosEvent(click_x + 2.0f, 50.0f);
+  io.AddMousePosEvent(GetTimelineStartX() + 105.0f, 50.0f);
   SimulateFrame();
 
-  io.AddKeyEvent(ImGuiMod_Ctrl, true);
   io.AddMouseButtonEvent(0, false);
   SimulateFrame();
 
-  EXPECT_FALSE(timeline_.bookmarks().empty());
   EXPECT_TRUE(timeline_.selected_time_ranges().empty());
+
+  // Case 2: Beyond threshold (> 5px) is a drag and commits a time range.
+  io.MousePos = ImVec2(GetTimelineStartX() + 100.0f, 50.0f);
+  io.AddMouseButtonEvent(0, true);
+  SimulateFrame();
+
+  io.AddMousePosEvent(GetTimelineStartX() + 110.0f, 60.0f);
+  SimulateFrame();
+
+  io.AddMouseButtonEvent(0, false);
+  SimulateFrame();
+
+  EXPECT_EQ(timeline_.selected_time_ranges().size(), 1);
+}
+
+TEST_F(MockTimelineImGuiFixture, AddBookmark_KeyBAddsAtPointerTime) {
+  timeline_.set_bookmarks_enabled(true);
+  timeline_.set_data_time_range({0.0, 1000.0});
+  timeline_.SetVisibleRange({0.0, 1000.0});
+  ImGuiIO& io = ImGui::GetIO();
+
+  // Position the pointer inside the timeline area and press B.
+  const float pointer_x = GetTimelineStartX() + 100.0f;
+  io.MousePos = ImVec2(pointer_x, 50.0f);
+  SimulateFrame();
+
+  io.AddKeyEvent(ImGuiKey_B, true);
+  SimulateFrame();
+
+  ASSERT_EQ(timeline_.bookmarks().size(), 1);
+  EXPECT_NEAR(timeline_.bookmarks()[0],
+              timeline_.PixelToTime(100.0f, timeline_.px_per_time_unit()),
+              1e-6);
+}
+
+TEST_F(MockTimelineImGuiFixture, AddBookmark_KeyBOutsideTimelineIgnored) {
+  timeline_.set_bookmarks_enabled(true);
+  timeline_.set_data_time_range({0.0, 1000.0});
+  timeline_.SetVisibleRange({0.0, 1000.0});
+  ImGuiIO& io = ImGui::GetIO();
+
+  // Pointer in the label column (outside the timeline area).
+  io.MousePos = ImVec2(GetTimelineStartX() - 10.0f, 50.0f);
+  SimulateFrame();
+
+  io.AddKeyEvent(ImGuiKey_B, true);
+  SimulateFrame();
+
+  EXPECT_TRUE(timeline_.bookmarks().empty());
+}
+
+TEST_F(MockTimelineImGuiFixture, AddBookmark_KeyBDisabledIgnored) {
+  timeline_.set_bookmarks_enabled(false);
+  timeline_.set_data_time_range({0.0, 1000.0});
+  timeline_.SetVisibleRange({0.0, 1000.0});
+  ImGuiIO& io = ImGui::GetIO();
+
+  io.MousePos = ImVec2(GetTimelineStartX() + 100.0f, 50.0f);
+  SimulateFrame();
+
+  io.AddKeyEvent(ImGuiKey_B, true);
+  SimulateFrame();
+
+  EXPECT_TRUE(timeline_.bookmarks().empty());
+}
+
+TEST_F(MockTimelineImGuiFixture, AddBookmark_KeyBWithModifierIgnored) {
+  timeline_.set_bookmarks_enabled(true);
+  timeline_.set_data_time_range({0.0, 1000.0});
+  timeline_.SetVisibleRange({0.0, 1000.0});
+  ImGuiIO& io = ImGui::GetIO();
+
+  io.MousePos = ImVec2(GetTimelineStartX() + 100.0f, 50.0f);
+  SimulateFrame();
+
+  for (ImGuiKey mod : {ImGuiMod_Ctrl, ImGuiMod_Super, ImGuiMod_Alt}) {
+    io.AddKeyEvent(mod, true);
+    io.AddKeyEvent(ImGuiKey_B, true);
+    SimulateFrame();
+    io.AddKeyEvent(ImGuiKey_B, false);
+    io.AddKeyEvent(mod, false);
+    SimulateFrame();
+  }
+
+  EXPECT_TRUE(timeline_.bookmarks().empty());
+}
+
+TEST_F(MockTimelineImGuiFixture, AddBookmark_HeldKeyBAddsOnlyOnce) {
+  timeline_.set_bookmarks_enabled(true);
+  timeline_.set_data_time_range({0.0, 1000.0});
+  timeline_.SetVisibleRange({0.0, 1000.0});
+  ImGuiIO& io = ImGui::GetIO();
+
+  io.MousePos = ImVec2(GetTimelineStartX() + 100.0f, 50.0f);
+  SimulateFrame();
+
+  io.AddKeyEvent(ImGuiKey_B, true);
+  SimulateFrame();
+  ASSERT_EQ(timeline_.bookmarks().size(), 1);
+
+  // Move the pointer while B stays held: key repeat must not drop more
+  // bookmarks.
+  io.MousePos = ImVec2(GetTimelineStartX() + 300.0f, 50.0f);
+  for (int frame = 0; frame < 10; ++frame) SimulateFrame();
+
+  EXPECT_EQ(timeline_.bookmarks().size(), 1);
+}
+
+TEST_F(MockTimelineImGuiFixture, AddBookmark_CtrlAndMetaClickDoNotAddBookmark) {
+  timeline_.set_bookmarks_enabled(true);
+  timeline_.set_data_time_range({0.0, 1000.0});
+  timeline_.SetVisibleRange({0.0, 1000.0});
+  ImGuiIO& io = ImGui::GetIO();
+
+  const float click_x = GetTimelineStartX() + 100.0f;
+  for (ImGuiKey mod : {ImGuiMod_Ctrl, ImGuiMod_Super}) {
+    io.MousePos = ImVec2(click_x, 50.0f);
+    io.AddKeyEvent(mod, true);
+    io.AddMouseButtonEvent(0, true);
+    SimulateFrame();
+
+    io.AddMouseButtonEvent(0, false);
+    SimulateFrame();
+    io.AddKeyEvent(mod, false);
+    SimulateFrame();
+  }
+
+  EXPECT_TRUE(timeline_.bookmarks().empty());
 }
 
 TEST_F(MockTimelineImGuiFixture, DrawBookmarks_DeletesBookmark) {
@@ -6000,6 +6042,146 @@ TEST_F(RealTimelineImGuiFixture, ClickCounterEventSetsSelectionIndices) {
   EXPECT_EQ(timeline_.selected_event_index(), -1);
   EXPECT_EQ(timeline_.selected_group_index(), 0);
   EXPECT_EQ(timeline_.selected_counter_index(), 1);
+}
+
+TEST_F(RealTimelineImGuiFixture, ClickCounterEventEmitsCounterSampleDetails) {
+  EventData received;
+  int received_count = 0;
+  timeline_.set_event_callback(
+      [&](absl::string_view type, const EventData& data) {
+        if (type == kEventSelected) {
+          received = data;
+          ++received_count;
+        }
+      });
+
+  FlameChartTimelineData data;
+  data.groups.push_back({.type = Group::Type::kCounter,
+                         .name = "HBM Usage",
+                         .start_level = 0,
+                         .nesting_level = 0,
+                         .expanded = true,
+                         .pid = 7});
+  CounterData counter_data;
+  counter_data.timestamps = {10.0, 20.0, 30.0};
+  counter_data.values = {0.0, 1024.0, 512.0};
+  counter_data.min_value = 0.0;
+  counter_data.max_value = 1024.0;
+  counter_data.unit = CounterUnit::kBytes;
+  data.counter_data_by_group_index[0] = std::move(counter_data);
+
+  timeline_.SetTimelineData(std::move(data));
+  timeline_.SetVisibleRange({0.0, 100.0});
+
+  ImGui::NewFrame();
+  timeline_.Draw();
+  ImGuiWindow* counter_window = nullptr;
+  for (ImGuiWindow* w : ImGui::GetCurrentContext()->Windows) {
+    if (std::string(w->Name).find("TimelineChild_HBM Usage_0") !=
+        std::string::npos) {
+      counter_window = w;
+      break;
+    }
+  }
+  ASSERT_NE(counter_window, nullptr);
+  ImVec2 target_pos = counter_window->Pos;
+  target_pos.x += counter_window->Size.x * 0.25f;
+  target_pos.y += counter_window->Size.y * 0.5f;
+  ImGui::EndFrame();
+
+  ImGui::GetIO().MousePos = target_pos;
+  ImGui::GetIO().MouseDown[0] = true;
+  SimulateFrame();
+  ImGui::GetIO().MouseDown[0] = false;
+  SimulateFrame();
+
+  ASSERT_EQ(received_count, 1);
+  EXPECT_EQ(std::any_cast<int>(received.at(std::string(kEventSelectedIndex))),
+            -1);
+  EXPECT_TRUE(
+      std::any_cast<bool>(received.at(std::string(kEventSelectedIsCounter))));
+  EXPECT_DOUBLE_EQ(
+      std::any_cast<double>(received.at(std::string(kEventSelectedStart))),
+      20.0);
+  EXPECT_DOUBLE_EQ(std::any_cast<double>(
+                       received.at(std::string(kEventSelectedCounterValue))),
+                   1024.0);
+  EXPECT_EQ(std::any_cast<std::string>(
+                received.at(std::string(kEventSelectedCounterValueFormatted))),
+            "1.0\xC2\xA0KiB");
+  EXPECT_DOUBLE_EQ(
+      std::any_cast<double>(received.at(std::string(kEventSelectedPid))), 7.0);
+}
+
+TEST_F(RealTimelineImGuiFixture,
+       RevealCounterSampleExpandsParentSelectsNearestSampleAndMatchesPid) {
+  EventData received;
+  int received_count = 0;
+  timeline_.set_event_callback(
+      [&](absl::string_view type, const EventData& data) {
+        if (type == kEventSelected) {
+          received = data;
+          ++received_count;
+        }
+      });
+
+  FlameChartTimelineData data;
+  data.groups.push_back({.type = Group::Type::kFlame,
+                         .name = "TPU:0",
+                         .start_level = 0,
+                         .nesting_level = 1,
+                         .expanded = false,
+                         .pid = 1});
+  data.groups.push_back({.type = Group::Type::kCounter,
+                         .name = "HBM Usage",
+                         .start_level = 1,
+                         .nesting_level = 2,
+                         .expanded = true,
+                         .pid = 1});
+  data.groups.push_back({.type = Group::Type::kFlame,
+                         .name = "TPU:1",
+                         .start_level = 2,
+                         .nesting_level = 1,
+                         .expanded = false,
+                         .pid = 2});
+  data.groups.push_back({.type = Group::Type::kCounter,
+                         .name = "HBM Usage",
+                         .start_level = 3,
+                         .nesting_level = 2,
+                         .expanded = true,
+                         .pid = 2});
+  CounterData c1;
+  c1.timestamps = {10.0, 100.0};
+  c1.values = {1.0, 2.0};
+  c1.min_value = 0.0;
+  c1.max_value = 2.0;
+  data.counter_data_by_group_index[1] = std::move(c1);
+  CounterData c2;
+  c2.timestamps = {500.0, 1000.0, 1500.0};
+  c2.values = {10.0, 20.0, 30.0};
+  c2.min_value = 0.0;
+  c2.max_value = 30.0;
+  data.counter_data_by_group_index[3] = std::move(c2);
+
+  timeline_.SetTimelineData(std::move(data));
+  timeline_.SetVisibleRange({0.0, 2000.0});
+  SimulateFrame();
+
+  EXPECT_FALSE(timeline_.RevealCounterSample("Missing", 500.0));
+  EXPECT_TRUE(timeline_.RevealCounterSample("HBM Usage", 1040.0,
+                                            /*pid=*/ProcessId{2}));
+
+  EXPECT_EQ(timeline_.selected_group_index(), 3);
+  EXPECT_EQ(timeline_.selected_counter_index(), 1);
+  EXPECT_TRUE(timeline_.timeline_data().groups[2].expanded);
+  EXPECT_FALSE(timeline_.timeline_data().groups[0].expanded);
+  EXPECT_EQ(received_count, 1);
+  EXPECT_DOUBLE_EQ(
+      std::any_cast<double>(received.at(std::string(kEventSelectedStart))),
+      1000.0);
+  EXPECT_DOUBLE_EQ(std::any_cast<double>(
+                       received.at(std::string(kEventSelectedCounterValue))),
+                   20.0);
 }
 
 TEST_F(RealTimelineImGuiFixture, ClickEmptyAreaClearsSelectionIndices) {
@@ -11705,19 +11887,24 @@ TEST_F(TimelineImGuiFixture,
   io.AddMouseButtonEvent(0, false);
   SimulateFrame();
 
-  // Clicking and moving on the same frame in MouseMode::kPan (exercising the
-  // HandleMouseDrag fallback path) must also snap without animation lag.
+  // Switching from MouseMode::kZoom to MouseMode::kPan in the middle of a drag
+  // (exercising the HandleMouseDrag fallback path, because the pan was not
+  // applied before drawing while the frame started in MouseMode::kZoom) must
+  // also snap without animation lag.
   Animation::ClearAll();
-  timeline_.set_mouse_mode(MouseMode::kPan);
+  timeline_.set_mouse_mode(MouseMode::kZoom);
   timeline_.SetVisibleRange({1000.0, 2000.0}, /*animate=*/false);
   io.AddMousePosEvent(tracks_x + 200.0f, start_y);
   SimulateFrame();
+  io.AddMouseButtonEvent(0, true);
+  SimulateFrame();
   io.ConfigInputTrickleEventQueue = false;
   io.AddMousePosEvent(tracks_x + 160.0f, start_y);
-  io.AddMouseButtonEvent(0, true);
+  io.AddKeyEvent(ImGuiKey_2, true);
   ImGui::NewFrame();
   timeline_.Draw();
   ImGui::EndFrame();
+  io.AddKeyEvent(ImGuiKey_2, false);
 
   EXPECT_GT(timeline_.visible_range().start(), 1000.0);
   EXPECT_EQ(timeline_.visible_range(), timeline_.visible_range_target());
@@ -11734,6 +11921,34 @@ TEST_F(TimelineImGuiFixture,
   EXPECT_NE(timeline_.visible_range(), timeline_.visible_range_target());
   EXPECT_TRUE(Animation::HasActiveAnimations());
   io.AddKeyEvent(ImGuiKey_D, false);
+}
+
+TEST_F(TimelineImGuiFixture, MovementInPressFrameDoesNotPan) {
+  ImGuiIO& io = ImGui::GetIO();
+  SimulateFrame();  // Init window.
+  timeline_.set_data_time_range({0.0, 10000.0});
+  timeline_.SetVisibleRange({1000.0, 2000.0}, /*animate=*/false);
+  ImGuiWindow* window = ImGui::FindWindowByName("Timeline viewer");
+  ASSERT_NE(window, nullptr);
+  const float tracks_x = GetTimelineStartX();
+  const float start_y = window->DC.CursorStartPos.y + kRulerHeight + 20.0f;
+  io.AddMousePosEvent(tracks_x + 200.0f, start_y);
+  SimulateFrame();
+
+  // The pointer moves and the button is pressed in the same frame: the
+  // movement came before the press, so it is not part of the drag.
+  io.ConfigInputTrickleEventQueue = false;
+  io.AddMousePosEvent(tracks_x + 160.0f, start_y);
+  io.AddMouseButtonEvent(0, true);
+  SimulateFrame();
+
+  EXPECT_EQ(timeline_.visible_range(), TimeRange(1000.0, 2000.0));
+
+  // The movement after the press pans.
+  io.AddMousePosEvent(tracks_x + 120.0f, start_y);
+  SimulateFrame();
+
+  EXPECT_GT(timeline_.visible_range().start(), 1000.0);
 }
 
 TEST_F(TimelineImGuiFixture, PanModeCursor) {
@@ -12981,6 +13196,20 @@ class TimeRangeDeleteButtonTest : public RealTimelineImGuiFixture {
     io.AddMouseButtonEvent(0, false);
     SimulateFrame();
   }
+
+  // Presses the left mouse button at `from`, moves the pointer by `delta_x`
+  // and releases the button there.
+  void PressAndDrag(const ImVec2& from, float delta_x) {
+    ImGuiIO& io = ImGui::GetIO();
+    io.AddMousePosEvent(from.x, from.y);
+    SimulateFrame();
+    io.AddMouseButtonEvent(0, true);
+    SimulateFrame();
+    io.AddMousePosEvent(from.x + delta_x, from.y);
+    SimulateFrame();
+    io.AddMouseButtonEvent(0, false);
+    SimulateFrame();
+  }
 };
 
 TEST_F(TimeRangeDeleteButtonTest, ClickDoesNotToggleProcessUnderButton) {
@@ -13059,6 +13288,920 @@ TEST_F(TimeRangeDeleteButtonTest, CtrlClickDoesNotAddBookmark) {
 
   EXPECT_THAT(timeline_.selected_time_ranges(), IsEmpty());
   EXPECT_THAT(timeline_.bookmarks(), IsEmpty());
+}
+
+TEST_F(TimeRangeDeleteButtonTest, PressDoesNotStartResizeOfAnotherRange) {
+  // 16 px wide: too narrow for its label, so its button is centered in it and
+  // reaches into the 5 px resize zones of both of its edges.
+  timeline_.AddSelectedTimeRange({40.0, 41.6});
+  const ImVec2 other_button_center = SelectTimeRangeAndGetDeleteButtonCenter();
+  // On the button of the narrow range, 3 px to the right of its start edge.
+  const ImVec2 press_pos(GetTimelineStartX() + 403.0f, other_button_center.y);
+
+  PressAndDrag(press_pos, /*delta_x=*/100.0f);
+
+  // The narrow range is gone and the other range has not been resized.
+  ASSERT_EQ(timeline_.selected_time_ranges().size(), 1);
+  EXPECT_DOUBLE_EQ(timeline_.selected_time_ranges()[0].start(), 5.0);
+  EXPECT_DOUBLE_EQ(timeline_.selected_time_ranges()[0].end(), 25.0);
+}
+
+TEST_F(TimeRangeDeleteButtonTest, PressThenDragDoesNotPan) {
+  const ImVec2 button_center = SelectTimeRangeAndGetDeleteButtonCenter();
+  // Leaves room to pan in both directions.
+  timeline_.set_data_time_range({-1000.0, 1000.0});
+
+  PressAndDrag(button_center, /*delta_x=*/100.0f);
+
+  EXPECT_THAT(timeline_.selected_time_ranges(), IsEmpty());
+  EXPECT_DOUBLE_EQ(timeline_.visible_range().start(), 0.0);
+  EXPECT_DOUBLE_EQ(timeline_.visible_range().end(), 165.5);
+}
+
+TEST_F(TimeRangeDeleteButtonTest, PressThenDragInTimingModeDoesNotAddRange) {
+  timeline_.set_mouse_mode(MouseMode::kTiming);
+  const ImVec2 button_center = SelectTimeRangeAndGetDeleteButtonCenter();
+
+  PressAndDrag(button_center, /*delta_x=*/100.0f);
+
+  EXPECT_THAT(timeline_.selected_time_ranges(), IsEmpty());
+}
+
+TEST_F(TimeRangeDeleteButtonTest, PressInSelectModeKeepsBoxSelection) {
+  // The event is to the right of the time range, away from the button.
+  SetThreadWithEvent(/*start=*/100.0, /*duration=*/10.0);
+  timeline_.set_mouse_mode(MouseMode::kSelect);
+  const ImVec2 button_center = SelectTimeRangeAndGetDeleteButtonCenter();
+  timeline_.selected_event_indices_for_test().insert(0);
+
+  Click(button_center);
+
+  EXPECT_THAT(timeline_.selected_time_ranges(), IsEmpty());
+  EXPECT_EQ(timeline_.selected_event_indices_for_test().size(), 1);
+}
+
+// Fixture for mouse gestures on the timeline, which are either a click or a
+// drag: a press that stays within the click distance does not resize or draw a
+// time range, and a press that moves farther does not end as a click.
+class TimelineClickOrDragTest : public TimeRangeDeleteButtonTest {
+ protected:
+  // Shows 10 px per microsecond, selects the time range [5, 25] us and returns
+  // a y position inside the first row below the ruler.
+  float SelectTimeRangeAndGetFirstRowY() {
+    return SelectTimeRangeAndGetDeleteButtonCenter().y;
+  }
+
+  // Returns the x position of `time` at 10 px per microsecond.
+  float TimeToX(Microseconds time) const {
+    return GetTimelineStartX() + static_cast<float>(time * 10.0);
+  }
+
+  // Presses the left mouse button at the first position of `path`, moves the
+  // pointer through the other positions, one frame each, and releases the
+  // button at the last one. Repeating a position holds the button for a frame
+  // without moving the pointer.
+  void PressMoveRelease(const std::vector<ImVec2>& path) {
+    ImGuiIO& io = ImGui::GetIO();
+    io.AddMousePosEvent(path[0].x, path[0].y);
+    SimulateFrame();
+    io.AddMouseButtonEvent(0, true);
+    SimulateFrame();
+    for (size_t i = 1; i < path.size(); ++i) {
+      io.AddMousePosEvent(path[i].x, path[i].y);
+      SimulateFrame();
+    }
+    io.AddMouseButtonEvent(0, false);
+    SimulateFrame();
+  }
+
+  // Expects that the only selected time range is still [5, 25] us.
+  void ExpectTimeRangeUnchanged() {
+    ASSERT_EQ(timeline_.selected_time_ranges().size(), 1);
+    EXPECT_DOUBLE_EQ(timeline_.selected_time_ranges()[0].start(), 5.0);
+    EXPECT_DOUBLE_EQ(timeline_.selected_time_ranges()[0].end(), 25.0);
+  }
+};
+
+TEST_F(TimelineClickOrDragTest, HeldPressOnRangeEdgeDoesNotResize) {
+  const float row_y = SelectTimeRangeAndGetFirstRowY();
+  // 3 px to the right of the start edge, inside its 5 px resize zone.
+  const ImVec2 pos(TimeToX(5.0) + 3.0f, row_y);
+
+  PressMoveRelease({pos, pos});
+
+  ExpectTimeRangeUnchanged();
+}
+
+TEST_F(TimelineClickOrDragTest,
+       MoveWithinClickDistanceOnRangeEdgeDoesNotResize) {
+  const float row_y = SelectTimeRangeAndGetFirstRowY();
+  const ImVec2 edge(TimeToX(5.0), row_y);
+
+  PressMoveRelease({edge, ImVec2(edge.x + 4.0f, row_y)});
+
+  ExpectTimeRangeUnchanged();
+}
+
+TEST_F(TimelineClickOrDragTest, ResizeFollowsPointerBackToWhereItStarted) {
+  const float row_y = SelectTimeRangeAndGetFirstRowY();
+  const ImVec2 edge(TimeToX(5.0), row_y);
+
+  // Drags the start edge by 100 px, then back to 2 px from where it was.
+  PressMoveRelease(
+      {edge, ImVec2(edge.x + 100.0f, row_y), ImVec2(edge.x + 2.0f, row_y)});
+
+  ASSERT_EQ(timeline_.selected_time_ranges().size(), 1);
+  EXPECT_NEAR(timeline_.selected_time_ranges()[0].start(), 5.2, 1e-6);
+  EXPECT_DOUBLE_EQ(timeline_.selected_time_ranges()[0].end(), 25.0);
+}
+
+TEST_F(TimelineClickOrDragTest, ClickOnProcessHeaderInResizeZoneOnlyToggles) {
+  SetExpandedProcess();
+  const float row_y = SelectTimeRangeAndGetFirstRowY();
+  // On the header row of the process, 3 px to the right of the start edge.
+  const ImVec2 pos(TimeToX(5.0) + 3.0f, row_y);
+
+  PressMoveRelease({pos, pos});
+
+  EXPECT_FALSE(timeline_.timeline_data().groups[0].expanded);
+  ExpectTimeRangeUnchanged();
+}
+
+TEST_F(TimelineClickOrDragTest, ClickOnEventInResizeZoneOnlySelects) {
+  SetThreadWithEvent(/*start=*/0.0, /*duration=*/100.0);
+  const float row_y = SelectTimeRangeAndGetFirstRowY();
+  // On the event, 3 px to the right of the start edge.
+  const ImVec2 pos(TimeToX(5.0) + 3.0f, row_y);
+
+  PressMoveRelease({pos, pos});
+
+  EXPECT_EQ(timeline_.selected_event_index(), 0);
+  ExpectTimeRangeUnchanged();
+}
+
+TEST_F(TimelineClickOrDragTest, ClickInTimingModeDoesNotAddRange) {
+  timeline_.set_mouse_mode(MouseMode::kTiming);
+  const float row_y = SelectTimeRangeAndGetFirstRowY();
+  // Away from the selected time range.
+  const ImVec2 pos(TimeToX(60.0), row_y);
+
+  // The pointer moves by 3 px during the click.
+  PressMoveRelease({pos, ImVec2(pos.x + 3.0f, row_y)});
+
+  ExpectTimeRangeUnchanged();
+}
+
+TEST_F(TimelineClickOrDragTest, ShiftClickOnEventAddsOnlyRangeOfEvent) {
+  SetThreadWithEvent(/*start=*/40.0, /*duration=*/20.0);
+  const float row_y = SelectTimeRangeAndGetFirstRowY();
+  ImGui::GetIO().AddKeyEvent(ImGuiMod_Shift, true);
+  const ImVec2 pos(TimeToX(50.0), row_y);
+
+  // The pointer moves by 2 px during the click.
+  PressMoveRelease({pos, ImVec2(pos.x + 2.0f, row_y)});
+
+  EXPECT_EQ(timeline_.selected_event_index(), 0);
+  ASSERT_EQ(timeline_.selected_time_ranges().size(), 2);
+  EXPECT_DOUBLE_EQ(timeline_.selected_time_ranges()[1].start(), 40.0);
+  EXPECT_DOUBLE_EQ(timeline_.selected_time_ranges()[1].end(), 60.0);
+}
+
+TEST_F(TimelineClickOrDragTest, DragBackToWhereItStartedIsNotAClick) {
+  SetThreadWithEvent(/*start=*/0.0, /*duration=*/100.0);
+  const float row_y = SelectTimeRangeAndGetFirstRowY();
+  // On the event, away from the selected time range.
+  const ImVec2 pos(TimeToX(60.0), row_y);
+
+  PressMoveRelease(
+      {pos, ImVec2(pos.x + 100.0f, row_y), ImVec2(pos.x + 1.0f, row_y)});
+
+  EXPECT_EQ(timeline_.selected_event_index(), -1);
+}
+
+TEST_F(TimelineClickOrDragTest, ClickAfterDragIsAClick) {
+  SetThreadWithEvent(/*start=*/0.0, /*duration=*/100.0);
+  const float row_y = SelectTimeRangeAndGetFirstRowY();
+  const ImVec2 pos(TimeToX(60.0), row_y);
+  PressMoveRelease({pos, ImVec2(pos.x + 100.0f, row_y)});
+  ASSERT_EQ(timeline_.selected_event_index(), -1);
+
+  PressMoveRelease({pos, pos});
+
+  EXPECT_EQ(timeline_.selected_event_index(), 0);
+}
+
+// Fixture for undoing user edits to selected time ranges.
+class TimelineTimeRangeUndoTest : public TimelineClickOrDragTest {
+ protected:
+  void PressKeyM() {
+    ImGuiIO& io = ImGui::GetIO();
+    io.AddKeyEvent(ImGuiKey_M, true);
+    SimulateFrame();
+    io.AddKeyEvent(ImGuiKey_M, false);
+    SimulateFrame();
+  }
+
+  // Drags a new time range from `start_time` to `end_time` in Measure mode.
+  void DragTimeRange(Microseconds start_time, Microseconds end_time) {
+    timeline_.set_mouse_mode(MouseMode::kTiming);
+    const ImVec2 from(TimeToX(start_time), kRulerHeight + 10.0f);
+    const ImVec2 to(TimeToX(end_time), kRulerHeight + 10.0f);
+    PressMoveRelease({from, to});
+  }
+};
+
+TEST_F(TimelineTimeRangeUndoTest, UndoWithoutEditsReturnsFalse) {
+  EXPECT_FALSE(timeline_.UndoSelectedTimeRangeEdit());
+}
+
+TEST_F(TimelineTimeRangeUndoTest, UndoRemovesRangeAddedByDrag) {
+  timeline_.SetVisibleRange({0.0, 165.5});
+  timeline_.set_data_time_range({0.0, 165.5});
+  SimulateFrame();
+
+  DragTimeRange(10.0, 30.0);
+  ASSERT_EQ(timeline_.selected_time_ranges().size(), 1);
+
+  EXPECT_TRUE(timeline_.UndoSelectedTimeRangeEdit());
+  EXPECT_THAT(timeline_.selected_time_ranges(), IsEmpty());
+  EXPECT_FALSE(timeline_.UndoSelectedTimeRangeEdit());
+}
+
+TEST_F(TimelineTimeRangeUndoTest, UndoRestoresRangeClosedByDeleteButton) {
+  const ImVec2 button_center = SelectTimeRangeAndGetDeleteButtonCenter();
+  timeline_.AddSelectedTimeRange({40.0, 60.0});
+  SimulateFrame();
+
+  Click(button_center);
+  ASSERT_THAT(timeline_.selected_time_ranges(),
+              ElementsAre(TimeRange{40.0, 60.0}));
+
+  EXPECT_TRUE(timeline_.UndoSelectedTimeRangeEdit());
+  EXPECT_THAT(timeline_.selected_time_ranges(),
+              ElementsAre(TimeRange{5.0, 25.0}, TimeRange{40.0, 60.0}));
+}
+
+TEST_F(TimelineTimeRangeUndoTest, UndoReversesShiftClickToggleAddAndRemove) {
+  SetThreadWithEvent(/*start=*/40.0, /*duration=*/20.0);
+  const float row_y = SelectTimeRangeAndGetFirstRowY();
+  const ImVec2 pos(TimeToX(50.0), row_y);
+
+  // Shift+click adds the event's range.
+  ImGui::GetIO().AddKeyEvent(ImGuiMod_Shift, true);
+  PressMoveRelease({pos, pos});
+  ASSERT_THAT(timeline_.selected_time_ranges(),
+              ElementsAre(TimeRange{5.0, 25.0}, TimeRange{40.0, 60.0}));
+
+  // A second Shift+click removes it.
+  PressMoveRelease({pos, pos});
+  ImGui::GetIO().AddKeyEvent(ImGuiMod_Shift, false);
+  ASSERT_THAT(timeline_.selected_time_ranges(),
+              ElementsAre(TimeRange{5.0, 25.0}));
+
+  // First undo brings it back; second undo removes it again.
+  EXPECT_TRUE(timeline_.UndoSelectedTimeRangeEdit());
+  EXPECT_THAT(timeline_.selected_time_ranges(),
+              ElementsAre(TimeRange{5.0, 25.0}, TimeRange{40.0, 60.0}));
+
+  EXPECT_TRUE(timeline_.UndoSelectedTimeRangeEdit());
+  EXPECT_THAT(timeline_.selected_time_ranges(),
+              ElementsAre(TimeRange{5.0, 25.0}));
+}
+
+TEST_F(TimelineTimeRangeUndoTest, UndoReversesKeyMToggleAndClearAll) {
+  SetThreadWithEvent(/*start=*/40.0, /*duration=*/20.0);
+  timeline_.SetVisibleRange({0.0, 165.5});
+  timeline_.set_data_time_range({0.0, 165.5});
+  timeline_.AddSelectedTimeRange({5.0, 25.0});
+  timeline_.set_selected_event_index_for_test(0);
+  SimulateFrame();
+
+  // Key M with event selected adds [40, 60].
+  PressKeyM();
+  ASSERT_THAT(timeline_.selected_time_ranges(),
+              ElementsAre(TimeRange{5.0, 25.0}, TimeRange{40.0, 60.0}));
+
+  // Key M with nothing selected clears all ranges.
+  timeline_.set_selected_event_index_for_test(-1);
+  PressKeyM();
+  ASSERT_THAT(timeline_.selected_time_ranges(), IsEmpty());
+
+  // Pressing M again when empty adds no extra undo step.
+  PressKeyM();
+
+  EXPECT_TRUE(timeline_.UndoSelectedTimeRangeEdit());
+  EXPECT_THAT(timeline_.selected_time_ranges(),
+              ElementsAre(TimeRange{5.0, 25.0}, TimeRange{40.0, 60.0}));
+
+  EXPECT_TRUE(timeline_.UndoSelectedTimeRangeEdit());
+  EXPECT_THAT(timeline_.selected_time_ranges(),
+              ElementsAre(TimeRange{5.0, 25.0}));
+  EXPECT_FALSE(timeline_.UndoSelectedTimeRangeEdit());
+}
+
+TEST_F(TimelineTimeRangeUndoTest, UndoKeepsAtMost50Edits) {
+  SetThreadWithEvent(/*start=*/40.0, /*duration=*/20.0);
+  timeline_.SetVisibleRange({0.0, 165.5});
+  timeline_.set_data_time_range({0.0, 165.5});
+  timeline_.set_selected_event_index_for_test(0);
+  SimulateFrame();
+
+  // 51 toggles: odd counts leave [40, 60] present, even counts empty.
+  for (int i = 0; i < 51; ++i) {
+    PressKeyM();
+  }
+  ASSERT_THAT(timeline_.selected_time_ranges(),
+              ElementsAre(TimeRange{40.0, 60.0}));
+
+  for (int i = 0; i < 50; ++i) {
+    EXPECT_TRUE(timeline_.UndoSelectedTimeRangeEdit()) << "step " << i;
+  }
+  EXPECT_FALSE(timeline_.UndoSelectedTimeRangeEdit());
+  // The oldest edit (adding [40, 60] from empty) was dropped, so the state
+  // after 50 undos is right after edit #1: [40, 60] is still present.
+  EXPECT_THAT(timeline_.selected_time_ranges(),
+              ElementsAre(TimeRange{40.0, 60.0}));
+}
+
+TEST_F(TimelineTimeRangeUndoTest, ResetForNewDatasetClearsUndoHistory) {
+  timeline_.SetVisibleRange({0.0, 165.5});
+  timeline_.set_data_time_range({0.0, 165.5});
+  SimulateFrame();
+
+  DragTimeRange(10.0, 30.0);
+  ASSERT_EQ(timeline_.selected_time_ranges().size(), 1);
+
+  timeline_.ResetForNewDataset();
+
+  EXPECT_FALSE(timeline_.UndoSelectedTimeRangeEdit());
+  EXPECT_THAT(timeline_.selected_time_ranges(), IsEmpty());
+}
+
+TEST_F(TimelineTimeRangeUndoTest, CtrlAndCmdZUndoLastTimeRangeEdit) {
+  timeline_.SetVisibleRange({0.0, 165.5});
+  timeline_.set_data_time_range({0.0, 165.5});
+  SimulateFrame();
+
+  DragTimeRange(10.0, 30.0);
+  DragTimeRange(50.0, 70.0);
+  ASSERT_EQ(timeline_.selected_time_ranges().size(), 2);
+
+  ImGuiIO& io = ImGui::GetIO();
+  io.AddKeyEvent(ImGuiMod_Ctrl, true);
+  io.AddKeyEvent(ImGuiKey_Z, true);
+  SimulateFrame();
+  io.AddKeyEvent(ImGuiKey_Z, false);
+  io.AddKeyEvent(ImGuiMod_Ctrl, false);
+  SimulateFrame();
+  EXPECT_THAT(timeline_.selected_time_ranges(),
+              ElementsAre(TimeRange{10.0, 30.0}));
+
+  io.AddKeyEvent(ImGuiMod_Super, true);
+  io.AddKeyEvent(ImGuiKey_Z, true);
+  SimulateFrame();
+  io.AddKeyEvent(ImGuiKey_Z, false);
+  io.AddKeyEvent(ImGuiMod_Super, false);
+  SimulateFrame();
+  EXPECT_THAT(timeline_.selected_time_ranges(), IsEmpty());
+}
+
+TEST_F(TimelineTimeRangeUndoTest, PlainZAndShiftOrAltCtrlZDoNotUndo) {
+  timeline_.SetVisibleRange({0.0, 165.5});
+  timeline_.set_data_time_range({0.0, 165.5});
+  SimulateFrame();
+
+  DragTimeRange(10.0, 30.0);
+  ASSERT_EQ(timeline_.selected_time_ranges().size(), 1);
+
+  ImGuiIO& io = ImGui::GetIO();
+  // Plain Z.
+  io.AddKeyEvent(ImGuiKey_Z, true);
+  SimulateFrame();
+  io.AddKeyEvent(ImGuiKey_Z, false);
+  SimulateFrame();
+
+  // Ctrl+Shift+Z.
+  io.AddKeyEvent(ImGuiMod_Ctrl, true);
+  io.AddKeyEvent(ImGuiMod_Shift, true);
+  io.AddKeyEvent(ImGuiKey_Z, true);
+  SimulateFrame();
+  io.AddKeyEvent(ImGuiKey_Z, false);
+  io.AddKeyEvent(ImGuiMod_Shift, false);
+  io.AddKeyEvent(ImGuiMod_Ctrl, false);
+  SimulateFrame();
+
+  // Ctrl+Alt+Z.
+  io.AddKeyEvent(ImGuiMod_Ctrl, true);
+  io.AddKeyEvent(ImGuiMod_Alt, true);
+  io.AddKeyEvent(ImGuiKey_Z, true);
+  SimulateFrame();
+  io.AddKeyEvent(ImGuiKey_Z, false);
+  io.AddKeyEvent(ImGuiMod_Alt, false);
+  io.AddKeyEvent(ImGuiMod_Ctrl, false);
+  SimulateFrame();
+
+  EXPECT_THAT(timeline_.selected_time_ranges(),
+              ElementsAre(TimeRange{10.0, 30.0}));
+}
+
+TEST_F(TimelineTimeRangeUndoTest, UndoRestoresRangeBeforeEdgeResize) {
+  SetThreadWithEvent(/*start=*/0.0, /*duration=*/100.0);
+  const float row_y = SelectTimeRangeAndGetFirstRowY();
+  // `SelectTimeRangeAndGetFirstRowY()` seeded [5, 25]. Drag its end edge from
+  // 25 us to 60 us.
+  PressMoveRelease(
+      {ImVec2(TimeToX(25.0), row_y), ImVec2(TimeToX(60.0), row_y)});
+  ASSERT_EQ(timeline_.selected_time_ranges().size(), 1);
+  ASSERT_NEAR(timeline_.selected_time_ranges()[0].end(), 60.0, 1e-3);
+
+  // Drag its start edge from 5 us to 15 us.
+  PressMoveRelease({ImVec2(TimeToX(5.0), row_y), ImVec2(TimeToX(15.0), row_y)});
+  ASSERT_NEAR(timeline_.selected_time_ranges()[0].start(), 15.0, 1e-3);
+
+  // First undo restores [5, 60]; second undo restores [5, 25].
+  EXPECT_TRUE(timeline_.UndoSelectedTimeRangeEdit());
+  EXPECT_DOUBLE_EQ(timeline_.selected_time_ranges()[0].start(), 5.0);
+  EXPECT_NEAR(timeline_.selected_time_ranges()[0].end(), 60.0, 1e-3);
+
+  EXPECT_TRUE(timeline_.UndoSelectedTimeRangeEdit());
+  EXPECT_THAT(timeline_.selected_time_ranges(),
+              ElementsAre(TimeRange{5.0, 25.0}));
+  EXPECT_FALSE(timeline_.UndoSelectedTimeRangeEdit());
+}
+
+TEST_F(TimelineTimeRangeUndoTest, ResizeBackToOriginalRangeAddsNoUndoStep) {
+  SetThreadWithEvent(/*start=*/0.0, /*duration=*/100.0);
+  const float row_y = SelectTimeRangeAndGetFirstRowY();
+
+  // Drag end edge away from 25 us and right back to 25 us before release.
+  PressMoveRelease({ImVec2(TimeToX(25.0), row_y), ImVec2(TimeToX(50.0), row_y),
+                    ImVec2(TimeToX(25.0), row_y)});
+
+  EXPECT_THAT(timeline_.selected_time_ranges(),
+              ElementsAre(TimeRange{5.0, 25.0}));
+  EXPECT_FALSE(timeline_.UndoSelectedTimeRangeEdit());
+}
+
+TEST_F(TimelineTimeRangeUndoTest, RedoReappliesUndoneEditsAndClearsOnNewEdit) {
+  timeline_.SetVisibleRange({0.0, 165.5});
+  timeline_.set_data_time_range({0.0, 165.5});
+  SimulateFrame();
+
+  EXPECT_FALSE(timeline_.RedoSelectedTimeRangeEdit());
+
+  DragTimeRange(10.0, 30.0);
+  DragTimeRange(50.0, 80.0);
+  ASSERT_EQ(timeline_.selected_time_ranges().size(), 2);
+
+  EXPECT_TRUE(timeline_.UndoSelectedTimeRangeEdit());
+  EXPECT_EQ(timeline_.selected_time_ranges().size(), 1);
+  EXPECT_TRUE(timeline_.UndoSelectedTimeRangeEdit());
+  EXPECT_THAT(timeline_.selected_time_ranges(), IsEmpty());
+
+  // Redo brings both ranges back in order.
+  EXPECT_TRUE(timeline_.RedoSelectedTimeRangeEdit());
+  EXPECT_EQ(timeline_.selected_time_ranges().size(), 1);
+  EXPECT_TRUE(timeline_.RedoSelectedTimeRangeEdit());
+  EXPECT_EQ(timeline_.selected_time_ranges().size(), 2);
+  EXPECT_FALSE(timeline_.RedoSelectedTimeRangeEdit());
+
+  // Undoing and making a fresh edit discards the redo branch.
+  EXPECT_TRUE(timeline_.UndoSelectedTimeRangeEdit());
+  DragTimeRange(90.0, 110.0);
+  EXPECT_FALSE(timeline_.RedoSelectedTimeRangeEdit());
+}
+
+TEST_F(TimelineTimeRangeUndoTest, CtrlShiftZAndCtrlYRedoTimeRangeEdit) {
+  timeline_.SetVisibleRange({0.0, 165.5});
+  timeline_.set_data_time_range({0.0, 165.5});
+  SimulateFrame();
+
+  DragTimeRange(10.0, 30.0);
+  DragTimeRange(50.0, 80.0);
+  ASSERT_EQ(timeline_.selected_time_ranges().size(), 2);
+
+  ASSERT_TRUE(timeline_.UndoSelectedTimeRangeEdit());
+  ASSERT_TRUE(timeline_.UndoSelectedTimeRangeEdit());
+  ASSERT_THAT(timeline_.selected_time_ranges(), IsEmpty());
+
+  ImGuiIO& io = ImGui::GetIO();
+  // Ctrl+Shift+Z redoes the first range.
+  io.AddKeyEvent(ImGuiMod_Ctrl, true);
+  io.AddKeyEvent(ImGuiMod_Shift, true);
+  io.AddKeyEvent(ImGuiKey_Z, true);
+  SimulateFrame();
+  io.AddKeyEvent(ImGuiKey_Z, false);
+  io.AddKeyEvent(ImGuiMod_Shift, false);
+  io.AddKeyEvent(ImGuiMod_Ctrl, false);
+  SimulateFrame();
+  EXPECT_EQ(timeline_.selected_time_ranges().size(), 1);
+
+  // Ctrl+Y redoes the second range.
+  io.AddKeyEvent(ImGuiMod_Ctrl, true);
+  io.AddKeyEvent(ImGuiKey_Y, true);
+  SimulateFrame();
+  io.AddKeyEvent(ImGuiKey_Y, false);
+  io.AddKeyEvent(ImGuiMod_Ctrl, false);
+  SimulateFrame();
+  EXPECT_EQ(timeline_.selected_time_ranges().size(), 2);
+}
+
+TEST_F(TimelineTimeRangeUndoTest,
+       SilentRangeAndBookmarkSettersReplaceWithoutEmittingEvents) {
+  timeline_.set_bookmarks_enabled(true);
+  int emitted_events = 0;
+  timeline_.set_event_callback([&](absl::string_view type, const EventData&) {
+    if (type == kSelectedTimeRangesChanged || type == kBookmarksChanged) {
+      ++emitted_events;
+    }
+  });
+
+  timeline_.SetSelectedTimeRangesSilent(
+      {{10.0, 30.0}, {50.0, 70.0}, {5.0, 5.0}});
+  EXPECT_THAT(timeline_.selected_time_ranges(),
+              ElementsAre(TimeRange{10.0, 30.0}, TimeRange{50.0, 70.0}));
+
+  timeline_.SetBookmarksSilent({90.0, 20.0});
+  EXPECT_THAT(timeline_.bookmarks(), ElementsAre(20.0, 90.0));
+  EXPECT_EQ(emitted_events, 0);
+}
+
+TEST_F(TimelineTimeRangeUndoTest, EscapeDuringResizeRestoresRangeWithoutUndo) {
+  SetThreadWithEvent(/*start=*/0.0, /*duration=*/100.0);
+  const float row_y = SelectTimeRangeAndGetFirstRowY();
+  ImGuiIO& io = ImGui::GetIO();
+
+  io.AddMousePosEvent(TimeToX(25.0), row_y);
+  SimulateFrame();
+  io.AddMouseButtonEvent(0, true);
+  SimulateFrame();
+  io.AddMousePosEvent(TimeToX(60.0), row_y);
+  SimulateFrame();
+  ASSERT_NEAR(timeline_.selected_time_ranges()[0].end(), 60.0, 1e-3);
+
+  io.AddKeyEvent(ImGuiKey_Escape, true);
+  SimulateFrame();
+  io.AddKeyEvent(ImGuiKey_Escape, false);
+  io.AddMouseButtonEvent(0, false);
+  SimulateFrame();
+
+  EXPECT_THAT(timeline_.selected_time_ranges(),
+              ElementsAre(TimeRange{5.0, 25.0}));
+  EXPECT_FALSE(timeline_.UndoSelectedTimeRangeEdit());
+}
+
+// Fixture for the history of visited views. The clock of the timeline only
+// advances when a test lets the user stay on a view.
+class TimelineViewHistoryTest : public RealTimelineImGuiFixture {
+ protected:
+  void SetUp() override {
+    RealTimelineImGuiFixture::SetUp();
+    // A trace is loaded.
+    timeline_.set_is_incremental_loading(false);
+    timeline_.set_clock_for_test([this] { return now_; });
+    timeline_.set_event_callback([this](absl::string_view type,
+                                        const EventData& data) {
+      if (type == kViewportChanged) ++viewport_changed_count_;
+      if (type == kViewHistoryChanged) {
+        view_history_changes_.emplace_back(
+            std::any_cast<bool>(data.at(std::string(kViewHistoryCanGoBack))),
+            std::any_cast<bool>(
+                data.at(std::string(kViewHistoryCanGoForward))));
+      }
+    });
+  }
+
+  // Shows `range` like a pan or a zoom does, and draws a frame.
+  void MoveTo(const TimeRange& range) {
+    timeline_.SetVisibleRange(range);
+    SimulateFrame();
+  }
+
+  // Shows `range` and lets the user stay on it for a second.
+  void MoveToAndStay(const TimeRange& range) {
+    MoveTo(range);
+    now_ += absl::Seconds(1);
+  }
+
+  // Expects that the timeline shows, or is on its way to, [`start`, `end`].
+  void ExpectViewTarget(Microseconds start, Microseconds end) {
+    EXPECT_DOUBLE_EQ(timeline_.visible_range_target().start(), start);
+    EXPECT_DOUBLE_EQ(timeline_.visible_range_target().end(), end);
+  }
+
+  // Presses `key` while Alt is held, and draws a frame. Both keys stay down.
+  void PressWithAlt(ImGuiKey key) {
+    ImGui::GetIO().AddKeyEvent(ImGuiMod_Alt, true);
+    ImGui::GetIO().AddKeyEvent(key, true);
+    SimulateFrame();
+  }
+
+  absl::Time now_ = absl::UnixEpoch();
+  // The number of `kViewportChanged` events that the timeline emitted.
+  int viewport_changed_count_ = 0;
+  // What the `kViewHistoryChanged` events of the timeline said, as pairs of
+  // "can go back" and "can go forward".
+  std::vector<std::pair<bool, bool>> view_history_changes_;
+};
+
+TEST_F(TimelineViewHistoryTest, GoToPreviousViewShowsViewUserStayedOn) {
+  MoveToAndStay({0.0, 100.0});
+  MoveToAndStay({20.0, 40.0});
+
+  EXPECT_TRUE(timeline_.GoToPreviousView());
+
+  ExpectViewTarget(0.0, 100.0);
+  EXPECT_EQ(viewport_changed_count_, 1);
+}
+
+TEST_F(TimelineViewHistoryTest, GoToNextViewShowsViewThatGoToPreviousViewLeft) {
+  MoveToAndStay({0.0, 100.0});
+  MoveToAndStay({20.0, 40.0});
+  ASSERT_TRUE(timeline_.GoToPreviousView());
+  SimulateFrame();
+
+  EXPECT_TRUE(timeline_.GoToNextView());
+
+  ExpectViewTarget(20.0, 40.0);
+  EXPECT_EQ(viewport_changed_count_, 2);
+}
+
+TEST_F(TimelineViewHistoryTest, GoToPreviousViewWalksThroughEarlierViews) {
+  MoveToAndStay({0.0, 100.0});
+  MoveToAndStay({20.0, 40.0});
+  MoveToAndStay({25.0, 30.0});
+
+  EXPECT_TRUE(timeline_.GoToPreviousView());
+  ExpectViewTarget(20.0, 40.0);
+  SimulateFrame();
+  EXPECT_TRUE(timeline_.GoToPreviousView());
+  ExpectViewTarget(0.0, 100.0);
+}
+
+TEST_F(TimelineViewHistoryTest, GoToPreviousViewSkipsRangesUserPassedThrough) {
+  MoveToAndStay({0.0, 100.0});
+  // A pan or a zoom passes through this range without a stop.
+  MoveTo({10.0, 60.0});
+  MoveToAndStay({20.0, 40.0});
+
+  EXPECT_TRUE(timeline_.GoToPreviousView());
+
+  ExpectViewTarget(0.0, 100.0);
+}
+
+TEST_F(TimelineViewHistoryTest, GoToPreviousViewWithoutEarlierViewKeepsView) {
+  MoveToAndStay({0.0, 100.0});
+
+  EXPECT_FALSE(timeline_.GoToPreviousView());
+
+  ExpectViewTarget(0.0, 100.0);
+  EXPECT_EQ(viewport_changed_count_, 0);
+}
+
+TEST_F(TimelineViewHistoryTest, GoToNextViewWithoutLaterViewKeepsView) {
+  MoveToAndStay({0.0, 100.0});
+  MoveToAndStay({20.0, 40.0});
+
+  EXPECT_FALSE(timeline_.GoToNextView());
+
+  ExpectViewTarget(20.0, 40.0);
+  EXPECT_EQ(viewport_changed_count_, 0);
+}
+
+TEST_F(TimelineViewHistoryTest, MovingOnAfterGoToPreviousViewDropsLaterViews) {
+  MoveToAndStay({0.0, 100.0});
+  MoveToAndStay({20.0, 40.0});
+  ASSERT_TRUE(timeline_.GoToPreviousView());
+  SimulateFrame();
+  now_ += absl::Seconds(1);
+  MoveToAndStay({50.0, 70.0});
+
+  EXPECT_FALSE(timeline_.GoToNextView());
+  ExpectViewTarget(50.0, 70.0);
+
+  EXPECT_TRUE(timeline_.GoToPreviousView());
+  ExpectViewTarget(0.0, 100.0);
+}
+
+TEST_F(TimelineViewHistoryTest, RangesShownWhileTraceLoadsAreNotViews) {
+  timeline_.set_is_incremental_loading(true);
+  MoveToAndStay({0.0, 10.0});
+  MoveToAndStay({0.0, 50.0});
+  timeline_.set_is_incremental_loading(false);
+  MoveToAndStay({20.0, 40.0});
+
+  EXPECT_TRUE(timeline_.GoToPreviousView());
+  ExpectViewTarget(0.0, 50.0);
+  SimulateFrame();
+  EXPECT_FALSE(timeline_.GoToPreviousView());
+}
+
+TEST_F(TimelineViewHistoryTest, RangeUserStaysOnDuringRefetchIsView) {
+  // Only the first 2 s of 10 s are loaded, so that showing the last second
+  // makes the timeline fetch data for it.
+  timeline_.set_data_time_range({0.0, 10000000.0});
+  timeline_.set_fetched_data_time_range({0.0, 2000000.0});
+  timeline_.set_is_incremental_loading(false);
+  MoveToAndStay({9000000.0, 10000000.0});
+  ASSERT_TRUE(timeline_.is_incremental_loading());
+  MoveToAndStay({8000000.0, 9000000.0});
+
+  EXPECT_TRUE(timeline_.GoToPreviousView());
+
+  ExpectViewTarget(9000000.0, 10000000.0);
+}
+
+TEST_F(TimelineViewHistoryTest, ResetForNewDatasetForgetsViews) {
+  MoveToAndStay({0.0, 100.0});
+  MoveToAndStay({20.0, 40.0});
+
+  timeline_.ResetForNewDataset();
+  timeline_.set_is_incremental_loading(false);
+  MoveToAndStay({0.0, 50.0});
+
+  EXPECT_FALSE(timeline_.GoToPreviousView());
+  ExpectViewTarget(0.0, 50.0);
+}
+
+TEST_F(TimelineViewHistoryTest, AltLeftArrowGoesToPreviousView) {
+  MoveToAndStay({0.0, 100.0});
+  MoveToAndStay({20.0, 40.0});
+
+  PressWithAlt(ImGuiKey_LeftArrow);
+
+  ExpectViewTarget(0.0, 100.0);
+  EXPECT_EQ(timeline_.get_bounds_notification_message_for_test(), "");
+}
+
+TEST_F(TimelineViewHistoryTest, AltRightArrowGoesToNextView) {
+  MoveToAndStay({0.0, 100.0});
+  MoveToAndStay({20.0, 40.0});
+  ASSERT_TRUE(timeline_.GoToPreviousView());
+  SimulateFrame();
+
+  PressWithAlt(ImGuiKey_RightArrow);
+
+  ExpectViewTarget(20.0, 40.0);
+  EXPECT_EQ(timeline_.get_bounds_notification_message_for_test(), "");
+}
+
+TEST_F(TimelineViewHistoryTest, HeldAltLeftArrowGoesBackOneView) {
+  MoveToAndStay({0.0, 100.0});
+  MoveToAndStay({20.0, 40.0});
+  MoveToAndStay({25.0, 30.0});
+
+  PressWithAlt(ImGuiKey_LeftArrow);
+  // One second, which is longer than the delay before a held key repeats.
+  for (int frame = 0; frame < 10; ++frame) SimulateFrame();
+
+  ExpectViewTarget(20.0, 40.0);
+}
+
+TEST_F(TimelineViewHistoryTest, HeldAltRightArrowGoesForwardOneView) {
+  MoveToAndStay({0.0, 100.0});
+  MoveToAndStay({20.0, 40.0});
+  MoveToAndStay({25.0, 30.0});
+  ASSERT_TRUE(timeline_.GoToPreviousView());
+  SimulateFrame();
+  ASSERT_TRUE(timeline_.GoToPreviousView());
+  SimulateFrame();
+
+  PressWithAlt(ImGuiKey_RightArrow);
+  // One second, which is longer than the delay before a held key repeats.
+  for (int frame = 0; frame < 10; ++frame) SimulateFrame();
+
+  ExpectViewTarget(20.0, 40.0);
+}
+
+TEST_F(TimelineViewHistoryTest, AltLeftArrowWithoutEarlierViewNotifiesUser) {
+  MoveToAndStay({20.0, 40.0});
+
+  PressWithAlt(ImGuiKey_LeftArrow);
+
+  ExpectViewTarget(20.0, 40.0);
+  EXPECT_EQ(timeline_.get_bounds_notification_message_for_test(),
+            kCannotGoBackNotification);
+  EXPECT_GT(timeline_.get_bounds_notification_timer_for_test(), 0.0f);
+}
+
+TEST_F(TimelineViewHistoryTest, AltRightArrowWithoutLaterViewNotifiesUser) {
+  MoveToAndStay({20.0, 40.0});
+
+  PressWithAlt(ImGuiKey_RightArrow);
+
+  ExpectViewTarget(20.0, 40.0);
+  EXPECT_EQ(timeline_.get_bounds_notification_message_for_test(),
+            kCannotGoForwardNotification);
+  EXPECT_GT(timeline_.get_bounds_notification_timer_for_test(), 0.0f);
+}
+
+TEST_F(TimelineViewHistoryTest, CannotGoBackOrForwardOnFirstView) {
+  MoveToAndStay({0.0, 100.0});
+
+  EXPECT_FALSE(timeline_.CanGoToPreviousView());
+  EXPECT_FALSE(timeline_.CanGoToNextView());
+}
+
+TEST_F(TimelineViewHistoryTest, CanGoBackOnceUserLeavesVisitedView) {
+  MoveToAndStay({0.0, 100.0});
+
+  // The user has not stayed on the new view yet.
+  MoveTo({20.0, 40.0});
+
+  EXPECT_TRUE(timeline_.CanGoToPreviousView());
+  EXPECT_FALSE(timeline_.CanGoToNextView());
+  EXPECT_TRUE(timeline_.GoToPreviousView());
+}
+
+TEST_F(TimelineViewHistoryTest, CannotGoBackFromViewThatFollowsNoVisitedView) {
+  // The user leaves the first view before it counts as visited.
+  MoveTo({0.0, 100.0});
+  MoveTo({20.0, 40.0});
+
+  EXPECT_FALSE(timeline_.CanGoToPreviousView());
+  EXPECT_FALSE(timeline_.GoToPreviousView());
+}
+
+TEST_F(TimelineViewHistoryTest, CannotGoBackFromEmptyRangeToOnlyVisitedView) {
+  MoveToAndStay({0.0, 100.0});
+
+  // An empty range is not a view, so going back would not add it to the
+  // history first.
+  MoveTo(TimeRange::Zero());
+
+  EXPECT_FALSE(timeline_.CanGoToPreviousView());
+  EXPECT_FALSE(timeline_.GoToPreviousView());
+}
+
+TEST_F(TimelineViewHistoryTest, CanGoForwardAfterGoingBack) {
+  MoveToAndStay({0.0, 100.0});
+  MoveToAndStay({20.0, 40.0});
+  ASSERT_TRUE(timeline_.GoToPreviousView());
+  SimulateFrame();
+
+  EXPECT_FALSE(timeline_.CanGoToPreviousView());
+  EXPECT_TRUE(timeline_.CanGoToNextView());
+}
+
+TEST_F(TimelineViewHistoryTest, CannotGoForwardOnceUserMovesOnAfterGoingBack) {
+  MoveToAndStay({0.0, 100.0});
+  MoveToAndStay({20.0, 40.0});
+  ASSERT_TRUE(timeline_.GoToPreviousView());
+  SimulateFrame();
+
+  MoveTo({50.0, 70.0});
+
+  EXPECT_TRUE(timeline_.CanGoToPreviousView());
+  EXPECT_FALSE(timeline_.CanGoToNextView());
+  EXPECT_FALSE(timeline_.GoToNextView());
+}
+
+TEST_F(TimelineViewHistoryTest, ReportsWhenBackAndForwardBecomePossible) {
+  MoveToAndStay({0.0, 100.0});
+  ASSERT_THAT(view_history_changes_, IsEmpty());
+
+  MoveToAndStay({20.0, 40.0});
+  EXPECT_THAT(view_history_changes_, ElementsAre(Pair(true, false)));
+
+  ASSERT_TRUE(timeline_.GoToPreviousView());
+  SimulateFrame();
+  EXPECT_THAT(view_history_changes_,
+              ElementsAre(Pair(true, false), Pair(false, true)));
+
+  ASSERT_TRUE(timeline_.GoToNextView());
+  SimulateFrame();
+  EXPECT_THAT(
+      view_history_changes_,
+      ElementsAre(Pair(true, false), Pair(false, true), Pair(true, false)));
+}
+
+TEST_F(TimelineViewHistoryTest, ReportsOnlyChanges) {
+  MoveToAndStay({0.0, 100.0});
+  MoveToAndStay({20.0, 40.0});
+  // More frames and more views do not change what is possible.
+  SimulateFrame();
+  MoveToAndStay({50.0, 70.0});
+  ASSERT_THAT(view_history_changes_, ElementsAre(Pair(true, false)));
+
+  // Going back from the third view makes both directions possible, in every
+  // frame from then on.
+  ASSERT_TRUE(timeline_.GoToPreviousView());
+  SimulateFrame();
+  SimulateFrame();
+
+  EXPECT_THAT(view_history_changes_,
+              ElementsAre(Pair(true, false), Pair(true, true)));
+}
+
+TEST_F(TimelineViewHistoryTest, ReportsThatNewDatasetHasNoViewsToGoTo) {
+  MoveToAndStay({0.0, 100.0});
+  MoveToAndStay({20.0, 40.0});
+
+  timeline_.ResetForNewDataset();
+  SimulateFrame();
+
+  EXPECT_THAT(view_history_changes_,
+              ElementsAre(Pair(true, false), Pair(false, false)));
 }
 
 TEST_F(MockTimelineImGuiFixture, FindFirstVisibleAncestorIndex_SelfCollapse) {
@@ -17190,6 +18333,201 @@ TEST_F(RealTimelineImGuiFixture,
 
   EXPECT_LE(tracks_window->Scroll.y, tracks_window->ScrollMax.y);
   EXPECT_FLOAT_EQ(timeline_.last_scroll_y_for_test(), tracks_window->Scroll.y);
+}
+
+// Fixture for the scroll position of visited views. The tracks are much taller
+// than the window, so that they can be scrolled.
+class TimelineViewHistoryScrollTest : public TimelineViewHistoryTest {
+ protected:
+  void SetUp() override {
+    TimelineViewHistoryTest::SetUp();
+    ImGui::GetIO().DisplaySize = ImVec2(800.0f, 200.0f);
+    timeline_.SetTimelineData(TallTimelineData());
+  }
+
+  // One process with a thread of `first_thread_levels` levels, a thread of
+  // `second_thread_levels` levels (group 2) and a tall thread (group 3).
+  static FlameChartTimelineData TallTimelineData(int first_thread_levels = 1,
+                                                 int second_thread_levels = 1) {
+    const int tall_thread_start = first_thread_levels + second_thread_levels;
+    return MakeTimelineData(
+        {MakeProcessGroup("Process A"),
+         MakeThreadGroup("Thread A.1", /*parent_index=*/0, /*start_level=*/0,
+                         /*level_count=*/first_thread_levels),
+         MakeThreadGroup("Thread A.2", /*parent_index=*/0,
+                         /*start_level=*/first_thread_levels,
+                         /*level_count=*/second_thread_levels),
+         MakeThreadGroup("Padding", /*parent_index=*/0,
+                         /*start_level=*/tall_thread_start,
+                         /*level_count=*/50)},
+        /*num_levels=*/tall_thread_start + 50);
+  }
+
+  // Returns the scroll offset that puts the track at `group_index` at the top
+  // of the tracks area.
+  Pixel TrackTop(int group_index) const {
+    return timeline_.GetGroupTop(
+        &timeline_.timeline_data().groups[group_index]);
+  }
+
+  // Scrolls the tracks to `scroll_y`, like the mouse wheel does.
+  void ScrollTo(Pixel scroll_y) {
+    ImGuiWindow* const tracks_window = FindTracksWindow();
+    ASSERT_NE(tracks_window, nullptr);
+    timeline_.set_last_scroll_y_for_test(scroll_y);
+    tracks_window->Scroll.y = scroll_y;
+    StepImGuiFrames(timeline_, 2);
+  }
+
+  // Draws the frames that apply a pending scroll, and returns the scroll
+  // offset of the tracks after them.
+  Pixel DrawFramesAndGetScroll() {
+    StepImGuiFrames(timeline_, 2);
+    return FindTracksWindow()->Scroll.y;
+  }
+};
+
+TEST_F(TimelineViewHistoryScrollTest,
+       GoToPreviousViewScrollsToWhereUserLeftView) {
+  MoveTo({0.0, 100.0});
+  const Pixel scroll_of_first_view = TrackTop(2);
+  ScrollTo(scroll_of_first_view);
+  now_ += absl::Seconds(1);
+  MoveToAndStay({20.0, 40.0});
+  ScrollTo(TrackTop(3) + 30.0f);
+
+  ASSERT_TRUE(timeline_.GoToPreviousView());
+
+  EXPECT_FLOAT_EQ(DrawFramesAndGetScroll(), scroll_of_first_view);
+}
+
+TEST_F(TimelineViewHistoryScrollTest, GoToNextViewScrollsToWhereUserLeftView) {
+  MoveTo({0.0, 100.0});
+  ScrollTo(TrackTop(2));
+  now_ += absl::Seconds(1);
+  MoveToAndStay({20.0, 40.0});
+  const Pixel scroll_of_second_view = TrackTop(3) + 30.0f;
+  ScrollTo(scroll_of_second_view);
+  ASSERT_TRUE(timeline_.GoToPreviousView());
+  StepImGuiFrames(timeline_, 2);
+
+  ASSERT_TRUE(timeline_.GoToNextView());
+
+  EXPECT_FLOAT_EQ(DrawFramesAndGetScroll(), scroll_of_second_view);
+}
+
+TEST_F(TimelineViewHistoryScrollTest, ViewKeepsScrollPositionOfLastVisit) {
+  MoveToAndStay({0.0, 100.0});
+  MoveToAndStay({20.0, 40.0});
+  ASSERT_TRUE(timeline_.GoToPreviousView());
+  StepImGuiFrames(timeline_, 2);
+  // The user scrolls the first view to another place and leaves it again.
+  const Pixel new_scroll_of_first_view = TrackTop(3) + 30.0f;
+  ScrollTo(new_scroll_of_first_view);
+  ASSERT_TRUE(timeline_.GoToNextView());
+  StepImGuiFrames(timeline_, 2);
+
+  ASSERT_TRUE(timeline_.GoToPreviousView());
+
+  EXPECT_FLOAT_EQ(DrawFramesAndGetScroll(), new_scroll_of_first_view);
+}
+
+TEST_F(TimelineViewHistoryScrollTest, ScrollingAddsNoView) {
+  MoveToAndStay({0.0, 100.0});
+  ASSERT_FALSE(timeline_.GoToPreviousView());
+  ScrollTo(TrackTop(3));
+  now_ += absl::Seconds(1);
+
+  EXPECT_FALSE(timeline_.GoToPreviousView());
+}
+
+TEST_F(TimelineViewHistoryScrollTest,
+       JumpThatAlsoScrollsKeepsScrollPositionOfViewItLeaves) {
+  MoveTo({0.0, 100.0});
+  const Pixel scroll_of_first_view = TrackTop(2);
+  ScrollTo(scroll_of_first_view);
+  now_ += absl::Seconds(1);
+  // A jump, for example to a search result, changes the range and scrolls to
+  // another track before the next frame is drawn.
+  timeline_.SetVisibleRange({20.0, 40.0});
+  timeline_.set_scroll_offset_for_test(TrackTop(3) + 30.0f);
+  StepImGuiFrames(timeline_, 2);
+  now_ += absl::Seconds(1);
+
+  ASSERT_TRUE(timeline_.GoToPreviousView());
+
+  EXPECT_FLOAT_EQ(DrawFramesAndGetScroll(), scroll_of_first_view);
+}
+
+TEST_F(TimelineViewHistoryScrollTest,
+       JumpThatAlsoScrollsLeavesViewAnchoredToItsTopTrack) {
+  MoveTo({0.0, 100.0});
+  ScrollTo(TrackTop(2));
+  now_ += absl::Seconds(1);
+  // The jump scrolls to the track below "Thread A.2".
+  timeline_.SetVisibleRange({20.0, 40.0});
+  timeline_.set_scroll_offset_for_test(TrackTop(3) + 30.0f);
+  StepImGuiFrames(timeline_, 2);
+  now_ += absl::Seconds(1);
+  // "Thread A.2" gets taller, which moves the track below it down.
+  const Pixel old_top_of_track_below = TrackTop(3);
+  timeline_.SetTimelineData(TallTimelineData(/*first_thread_levels=*/1,
+                                             /*second_thread_levels=*/4));
+  StepImGuiFrames(timeline_, 2);
+  ASSERT_GT(TrackTop(3), old_top_of_track_below);
+
+  ASSERT_TRUE(timeline_.GoToPreviousView());
+
+  EXPECT_FLOAT_EQ(DrawFramesAndGetScroll(), TrackTop(2));
+}
+
+TEST_F(TimelineViewHistoryScrollTest,
+       LeavingShownViewBeforeNextFrameKeepsItsScrollPosition) {
+  MoveTo({0.0, 100.0});
+  const Pixel scroll_of_first_view = TrackTop(2);
+  ScrollTo(scroll_of_first_view);
+  now_ += absl::Seconds(1);
+  MoveToAndStay({20.0, 40.0});
+  ScrollTo(TrackTop(3) + 30.0f);
+  ASSERT_TRUE(timeline_.GoToPreviousView());
+  // The user moves on before a frame has shown the first view again.
+  MoveToAndStay({50.0, 70.0});
+
+  ASSERT_TRUE(timeline_.GoToPreviousView());
+
+  EXPECT_FLOAT_EQ(DrawFramesAndGetScroll(), scroll_of_first_view);
+}
+
+TEST_F(TimelineViewHistoryScrollTest,
+       GoToPreviousViewScrollsToTrackThatMovedSince) {
+  MoveTo({0.0, 100.0});
+  const Pixel old_track_top = TrackTop(2);
+  ScrollTo(old_track_top);
+  now_ += absl::Seconds(1);
+  MoveToAndStay({20.0, 40.0});
+  // The track above "Thread A.2" gets taller, which moves "Thread A.2" down.
+  timeline_.SetTimelineData(TallTimelineData(/*first_thread_levels=*/6));
+  StepImGuiFrames(timeline_, 2);
+  ASSERT_GT(TrackTop(2), old_track_top);
+
+  ASSERT_TRUE(timeline_.GoToPreviousView());
+
+  EXPECT_FLOAT_EQ(DrawFramesAndGetScroll(), TrackTop(2));
+}
+
+TEST_F(TimelineViewHistoryScrollTest,
+       GoToPreviousViewScrollsBackAboveFirstTrack) {
+  // With track management, a header row sits above the first track, so the
+  // top of the tracks area has no track that a scroll position can follow.
+  timeline_.set_track_management_enabled(true);
+  timeline_.SetTimelineData(TallTimelineData());
+  MoveToAndStay({0.0, 100.0});
+  MoveToAndStay({20.0, 40.0});
+  ScrollTo(TrackTop(3) + 30.0f);
+
+  ASSERT_TRUE(timeline_.GoToPreviousView());
+
+  EXPECT_FLOAT_EQ(DrawFramesAndGetScroll(), 0.0f);
 }
 
 TEST(TimelineTest,
@@ -31184,6 +32522,181 @@ TEST_F(RealTimelineImGuiFixture,
   ImGui::Render();
 
   EXPECT_GT(timeline_.DefaultExpandViewportHeight(), 1000.0f);
+}
+
+TEST_F(TimelineTimeRangeUndoTest,
+       EmitsSelectedTimeRangesChangedOnAddCloseUndoAndResize) {
+  std::vector<std::vector<TimeRange>> emitted;
+  timeline_.set_event_callback([&](absl::string_view type,
+                                   const EventData& data) {
+    if (type != kSelectedTimeRangesChanged) return;
+    const auto& list = std::any_cast<const std::vector<EventData>&>(
+        data.at(std::string(kSelectedTimeRangesList)));
+    std::vector<TimeRange> ranges;
+    for (const EventData& item : list) {
+      ranges.emplace_back(std::any_cast<Microseconds>(
+                              item.at(std::string(kSelectedTimeRangeStart))),
+                          std::any_cast<Microseconds>(
+                              item.at(std::string(kSelectedTimeRangeEnd))));
+    }
+    emitted.push_back(std::move(ranges));
+  });
+
+  timeline_.SetVisibleRange({0.0, 165.5});
+  timeline_.set_data_time_range({0.0, 165.5});
+  SimulateFrame();
+
+  DragTimeRange(10.0, 30.0);
+  ASSERT_EQ(emitted.size(), 1);
+  ASSERT_EQ(emitted.back().size(), 1);
+  EXPECT_NEAR(emitted.back()[0].start(), 10.0, 1.0);
+  EXPECT_NEAR(emitted.back()[0].end(), 30.0, 1.0);
+
+  // Undo emits the emptied list.
+  ASSERT_TRUE(timeline_.UndoSelectedTimeRangeEdit());
+  ASSERT_EQ(emitted.size(), 2);
+  EXPECT_THAT(emitted.back(), IsEmpty());
+
+  // ResetForNewDataset does not emit a user deletion.
+  timeline_.AddSelectedTimeRange({5.0, 15.0});
+  timeline_.ResetForNewDataset();
+  EXPECT_EQ(emitted.size(), 2);
+}
+
+TEST_F(TimelineTimeRangeUndoTest,
+       EmitsSelectedTimeRangesChangedOnCloseAndResize) {
+  std::vector<std::vector<TimeRange>> emitted;
+  timeline_.set_event_callback([&](absl::string_view type,
+                                   const EventData& data) {
+    if (type != kSelectedTimeRangesChanged) return;
+    const auto& list = std::any_cast<const std::vector<EventData>&>(
+        data.at(std::string(kSelectedTimeRangesList)));
+    std::vector<TimeRange> ranges;
+    for (const EventData& item : list) {
+      ranges.emplace_back(std::any_cast<Microseconds>(
+                              item.at(std::string(kSelectedTimeRangeStart))),
+                          std::any_cast<Microseconds>(
+                              item.at(std::string(kSelectedTimeRangeEnd))));
+    }
+    emitted.push_back(std::move(ranges));
+  });
+
+  const ImVec2 button_center = SelectTimeRangeAndGetDeleteButtonCenter();
+  Click(button_center);
+  ASSERT_EQ(emitted.size(), 1);
+  EXPECT_THAT(emitted.back(), IsEmpty());
+
+  // Add a range, then resize its end edge from 30.0 to 50.0.
+  DragTimeRange(10.0, 30.0);
+  ASSERT_EQ(emitted.size(), 2);
+  const double before_end = emitted.back()[0].end();
+  const ImVec2 edge_pos(TimeToX(before_end), kRulerHeight + 40.0f);
+  const ImVec2 target_pos(TimeToX(before_end + 20.0), kRulerHeight + 40.0f);
+  PressMoveRelease({edge_pos, target_pos});
+  ASSERT_EQ(emitted.size(), 3);
+  ASSERT_EQ(emitted.back().size(), 1);
+  EXPECT_GT(emitted.back()[0].end(), before_end + 10.0);
+}
+
+TEST_F(RealTimelineImGuiFixture, EmitsBookmarksChangedOnAddAndRemove) {
+  timeline_.set_bookmarks_enabled(true);
+  timeline_.SetVisibleRange({0.0, 100.0});
+  timeline_.set_data_time_range({0.0, 100.0});
+  SimulateFrame();
+
+  std::vector<std::vector<Microseconds>> emitted;
+  timeline_.set_event_callback(
+      [&](absl::string_view type, const EventData& data) {
+        if (type != kBookmarksChanged) return;
+        const auto& list = std::any_cast<const std::vector<EventData>&>(
+            data.at(std::string(kBookmarksList)));
+        std::vector<Microseconds> times;
+        for (const EventData& item : list) {
+          times.push_back(
+              std::any_cast<Microseconds>(item.at(std::string(kBookmarkTime))));
+        }
+        emitted.push_back(std::move(times));
+      });
+
+  timeline_.AddBookmark(25.0);
+  timeline_.AddBookmark(10.0);
+  // Duplicate nearby bookmark does not emit again.
+  timeline_.AddBookmark(25.0);
+  ASSERT_EQ(emitted.size(), 2);
+  EXPECT_THAT(emitted[0], ElementsAre(25.0));
+  EXPECT_THAT(emitted[1], ElementsAre(10.0, 25.0));
+
+  timeline_.RemoveBookmark(25.0);
+  ASSERT_EQ(emitted.size(), 3);
+  EXPECT_THAT(emitted[2], ElementsAre(10.0));
+
+  // ResetForNewDataset does not emit a user deletion.
+  timeline_.ResetForNewDataset();
+  EXPECT_EQ(emitted.size(), 3);
+}
+
+TEST_F(RealTimelineImGuiFixture, FocusTimeRangeFramesSpanAndCentersPoint) {
+  timeline_.SetVisibleRange({0.0, 2000.0});
+  timeline_.set_data_time_range({0.0, 10000.0});
+  SimulateFrame();
+
+  timeline_.FocusTimeRange({1000.0, 2000.0});
+  EXPECT_DOUBLE_EQ(timeline_.visible_range_target().start(), 850.0);
+  EXPECT_DOUBLE_EQ(timeline_.visible_range_target().end(), 2150.0);
+
+  // Point timestamp centers using the current zoom level.
+  timeline_.SetVisibleRange({0.0, 2000.0});
+  timeline_.FocusTimeRange({5000.0, 5000.0});
+  EXPECT_DOUBLE_EQ(timeline_.visible_range_target().start(), 4500.0);
+  EXPECT_DOUBLE_EQ(timeline_.visible_range_target().end(), 5500.0);
+}
+
+TEST_F(RealTimelineImGuiFixture,
+       RestoreAndRemoveSelectedTimeRangeHandlesToleranceAndDeduplication) {
+  int emitted_count = 0;
+  timeline_.set_event_callback([&](absl::string_view type, const EventData&) {
+    if (type == kSelectedTimeRangesChanged) ++emitted_count;
+  });
+
+  EXPECT_TRUE(timeline_.RestoreSelectedTimeRange({100.0, 200.0}));
+  // Duplicate within tolerance is ignored; restore neither emits nor records
+  // undo.
+  EXPECT_FALSE(timeline_.RestoreSelectedTimeRange({100.0 + 1e-7, 200.0}));
+  EXPECT_FALSE(timeline_.RestoreSelectedTimeRange({100.0, 100.0}));
+  EXPECT_EQ(emitted_count, 0);
+  EXPECT_FALSE(timeline_.UndoSelectedTimeRangeEdit());
+  ASSERT_THAT(timeline_.selected_time_ranges(),
+              ElementsAre(TimeRange{100.0, 200.0}));
+
+  EXPECT_TRUE(timeline_.RemoveSelectedTimeRangeByBounds({100.0 + 5e-7, 200.0}));
+  EXPECT_FALSE(timeline_.RemoveSelectedTimeRangeByBounds({100.0, 200.0}));
+  EXPECT_EQ(emitted_count, 1);
+  EXPECT_THAT(timeline_.selected_time_ranges(), IsEmpty());
+  // Undo brings the removed range back.
+  EXPECT_TRUE(timeline_.UndoSelectedTimeRangeEdit());
+  EXPECT_THAT(timeline_.selected_time_ranges(),
+              ElementsAre(TimeRange{100.0, 200.0}));
+}
+
+TEST_F(RealTimelineImGuiFixture,
+       RestoreAndRemoveBookmarkHandlesToleranceAndDeduplication) {
+  timeline_.set_bookmarks_enabled(true);
+  int emitted_count = 0;
+  timeline_.set_event_callback([&](absl::string_view type, const EventData&) {
+    if (type == kBookmarksChanged) ++emitted_count;
+  });
+
+  EXPECT_TRUE(timeline_.RestoreBookmark(50.0));
+  // Very close distinct bookmarks both survive zoomed-out reload.
+  EXPECT_TRUE(timeline_.RestoreBookmark(50.01));
+  EXPECT_FALSE(timeline_.RestoreBookmark(50.0 + 1e-7));
+  EXPECT_EQ(emitted_count, 0);
+  EXPECT_THAT(timeline_.bookmarks(), ElementsAre(50.0, 50.01));
+
+  EXPECT_TRUE(timeline_.RemoveBookmarkByTime(50.0 + 5e-7));
+  EXPECT_FALSE(timeline_.RemoveBookmarkByTime(999.0));
+  EXPECT_EQ(emitted_count, 1);
+  EXPECT_THAT(timeline_.bookmarks(), ElementsAre(50.01));
 }
 }  // namespace
 }  // namespace testing

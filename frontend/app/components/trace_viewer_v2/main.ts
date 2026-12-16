@@ -519,6 +519,26 @@ declare global {
       resetView?(): void;
       /** Zooms to the selected event. Does nothing if none is selected. */
       zoomToSelection?(): void;
+      /**
+       * Shows the view that the user visited before the current one. Does
+       * nothing if there is none.
+       */
+      goToPreviousView?(): void;
+      /**
+       * Shows the view that the user visited after the current one, which is
+       * the view that `goToPreviousView()` left. Does nothing if there is none.
+       */
+      goToNextView?(): void;
+      /** Smoothly frames a time range (or centers a point timestamp when start == end). */
+      focusTimeRange?(startUs: number, endUs: number): void;
+      /** Restores a saved selected time range without recording undo or emitting change events. */
+      restoreSelectedTimeRange?(startUs: number, endUs: number): boolean;
+      /** Removes the selected time range matching [startUs, endUs]. */
+      removeSelectedTimeRange?(startUs: number, endUs: number): boolean;
+      /** Restores a saved bookmark without emitting change events. */
+      restoreBookmark?(timeUs: number): boolean;
+      /** Removes the bookmark at `timeUs`. */
+      removeBookmark?(timeUs: number): boolean;
     };
   };
 }

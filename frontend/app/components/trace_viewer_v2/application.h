@@ -65,6 +65,7 @@ class Application {
   }
 
   void SetVisibleFlowCategories(const emscripten::val& category_ids);
+  void SetCanvasUndoRedoEnabled(bool enabled);
 
   void Resize(float dpr, int width, int height);
 

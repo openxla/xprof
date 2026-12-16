@@ -114,17 +114,17 @@ TEST_F(ApplicationTest, IsFeatureEnabledCachesValue) {
   EXPECT_EQ(EM_ASM_INT({ return window.getFeatureFlagCallCount; }), 1);
 }
 
-TEST_F(ApplicationTest, EnableCustomizationFlagReadsFromJs) {
+TEST_F(ApplicationTest, EnableTrackManagementFlagReadsFromJs) {
   Application& app = Application::Instance();
   app.Shutdown();
 
   EM_ASM({
     window.getFeatureFlag = (name) => {
-      return name === 'enable_customization';
+      return name === 'enable_track_management';
     };
   });
 
-  EXPECT_TRUE(app.IsFeatureEnabled("enable_customization"));
+  EXPECT_TRUE(app.IsFeatureEnabled("enable_track_management"));
 }
 
 TEST_F(ApplicationTest, NavigationMethodsSafeWhenUninitialized) {

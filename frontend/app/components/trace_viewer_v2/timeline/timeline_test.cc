@@ -762,10 +762,9 @@ TEST(TimelineTest, CalculateTickInfoUnitlessAlignsToAbsolutePositions) {
   EXPECT_DOUBLE_EQ(info.first_tick_time, 100.0);
   EXPECT_EQ(timeline.FormatRulerLabel(info.first_tick_time, info.tick_interval),
             "100");
-  EXPECT_EQ(
-      timeline.FormatRulerLabel(info.first_tick_time + info.tick_interval,
-                                info.tick_interval),
-      "110");
+  EXPECT_EQ(timeline.FormatRulerLabel(info.first_tick_time + info.tick_interval,
+                                      info.tick_interval),
+            "110");
 
   FlameChartTimelineData data;
   data.groups.push_back({.name = "Ops", .start_level = 0, .expanded = true});
@@ -2667,8 +2666,7 @@ TEST_F(MockTimelineImGuiFixture, HandleKeyboard_KeyD_PansRight) {
   SimulateFrame();
 }
 
-TEST_F(MockTimelineImGuiFixture,
-       HandleKeyboard_LeftArrow_PansWhenNoSelection) {
+TEST_F(MockTimelineImGuiFixture, HandleKeyboard_LeftArrow_PansWhenNoSelection) {
   timeline_.RevealEvent(-1);  // Ensure no event is selected
   ImGui::GetIO().AddKeyEvent(ImGuiKey_LeftArrow, true);
   EXPECT_CALL(timeline_, Pan(FloatEq(-timeline_.panning_speed() *
@@ -7579,8 +7577,7 @@ TEST_F(RealTimelineImGuiFixture, RulerHeightAndProcessHeaderAlignment) {
   float min_header_text_y = std::numeric_limits<float>::max();
   bool found_header_text = false;
   for (const auto& vtx : timeline_window->DrawList->VtxBuffer) {
-    if (vtx.col == text_col &&
-        vtx.pos.y >= ruler_start_screen_y &&
+    if (vtx.col == text_col && vtx.pos.y >= ruler_start_screen_y &&
         vtx.pos.y < ruler_start_screen_y + kRulerHeight) {
       if (vtx.pos.y < min_header_text_y) {
         min_header_text_y = vtx.pos.y;
@@ -7589,9 +7586,8 @@ TEST_F(RealTimelineImGuiFixture, RulerHeightAndProcessHeaderAlignment) {
     }
   }
   EXPECT_TRUE(found_header_text) << "Process header text not found in ruler";
-  EXPECT_NEAR(
-      min_header_text_y - ruler_start_screen_y, expected_vertical_offset,
-      3.0f);
+  EXPECT_NEAR(min_header_text_y - ruler_start_screen_y,
+              expected_vertical_offset, 3.0f);
 
   ImGui::EndFrame();
 }
@@ -7904,10 +7900,9 @@ TEST_F(RealTimelineImGuiFixture,
                          .expanded = true});
   data.level_offsets = {0, 2};
   data.level_event_indices = {0, 1};
-  AddEvents(
-      data,
-      {{.name = "ev0", .start = 0.0, .dur = 50.0, .level = 0, .id = 1},
-       {.name = "ev1", .start = 50.0, .dur = 50.0, .level = 0, .id = 2}});
+  AddEvents(data,
+            {{.name = "ev0", .start = 0.0, .dur = 50.0, .level = 0, .id = 1},
+             {.name = "ev1", .start = 50.0, .dur = 50.0, .level = 0, .id = 2}});
   timeline_.SetTimelineData(std::move(data));
   timeline_.SetVisibleRange({0.0, 100.0});
 
@@ -7986,8 +7981,7 @@ TEST_F(RealTimelineImGuiFixture,
   ASSERT_NE(track_window, nullptr);
   const float x = track_window->Pos.x + 50.0f;
   const float level0_top = track_window->Pos.y;
-  const float border_y =
-      level0_top + kEventHeight + 0.5f * kEventPaddingBottom;
+  const float border_y = level0_top + kEventHeight + 0.5f * kEventPaddingBottom;
   const float level1_top = level0_top + kEventHeight + kEventPaddingBottom;
 
   // 1. Hover inside the level 0 event.
@@ -9165,9 +9159,8 @@ TEST_F(RealTimelineImGuiFixture, SelectingEventDrawsNoTimeRangeByDefault) {
   ImGui::EndFrame();
 }
 
-TEST_F(
-    RealTimelineImGuiFixture,
-    SelectedEventTimeRangeNotDuplicatedWhenAlreadyInSelectedTimeRanges) {
+TEST_F(RealTimelineImGuiFixture,
+       SelectedEventTimeRangeNotDuplicatedWhenAlreadyInSelectedTimeRanges) {
   FlameChartTimelineData data;
   data.groups.push_back({.name = "Group 1",
                          .start_level = 0,
@@ -13902,8 +13895,8 @@ TEST_F(RealTimelineImGuiFixture,
   reset_timeline();
 
   const float label_width = timeline_.GetLabelWidth();
-  const float hide_center_x = HideButtonCenterX(label_width);  // 228.0f
-  const float pin_center_x = PinButtonCenterX(label_width);    // 204.0f
+  const float hide_center_x = HideButtonCenterX(label_width);      // 228.0f
+  const float pin_center_x = PinButtonCenterX(label_width);        // 204.0f
   const float midpoint_x = (pin_center_x + hide_center_x) * 0.5f;  // 216.0f
   const float row_y = 75.0f;  // Process A row center in "All" section
 
@@ -14129,6 +14122,1500 @@ TEST_F(RealTimelineImGuiFixture, PinAndUnpinTrackWorksWell) {
   io.MousePos = ImVec2(PinButtonCenterX(timeline_.GetLabelWidth()), 75.0f);
   SimulateFrame();
   EXPECT_EQ(ImGui::GetMouseCursor(), ImGuiMouseCursor_Hand);
+}
+
+TEST_F(RealTimelineImGuiFixture,
+       UndoPinTrackRestoresUnpinnedStateAndShowsConfirmation) {
+  FlameChartTimelineData data;
+  data.entry_levels = {0};
+  data.entry_total_times = {10.0};
+  data.entry_self_times = {10.0};
+  data.entry_start_times = {0.0};
+  data.entry_names = {"event"};
+  data.groups = {
+      {Group::Type::kFlame, "Process A", "", 0, kProcessNestingLevel, true}};
+  data.level_offsets = {0, 1};
+  data.level_event_indices = {0};
+  timeline_.set_track_management_enabled(true);
+  timeline_.set_minimap_enabled(true);
+  int minimap_schedule_updates = 0;
+  timeline_.set_event_callback(
+      [&](absl::string_view type, const EventData& detail) {
+        if (type == kMinimapUpdated && detail.contains("bins")) {
+          ++minimap_schedule_updates;
+        }
+      });
+  timeline_.set_data_time_range({0.0, 10.0});
+  timeline_.SetVisibleRange({0.0, 10.0});
+  timeline_.SetTimelineData(data);
+
+  SimulateFrame();
+
+  ImGuiIO& io = ImGui::GetIO();
+  io.MousePos = ImVec2(PinButtonCenterX(timeline_.GetLabelWidth()), 75.0f);
+  SimulateFrame();
+  io.AddMouseButtonEvent(0, true);
+  SimulateFrame();
+  io.AddMouseButtonEvent(0, false);
+  SimulateFrame();
+
+  ASSERT_TRUE(timeline_.pinned_track_names_.contains("Process A"));
+  EXPECT_TRUE(timeline_.has_pending_undo_action_for_test());
+  EXPECT_EQ(timeline_.get_bounds_notification_message_for_test(),
+            absl::StrCat(kPinnedProcessNotificationPrefix, "Process A"));
+  EXPECT_GT(timeline_.get_bounds_notification_timer_for_test(),
+            kActionableToastDurationSeconds - 0.5f);
+
+  const int minimap_updates_before_undo = minimap_schedule_updates;
+
+  // Hover the "Undo" button in the snackbar.
+  const ImRect undo_rect = timeline_.get_undo_button_rect_for_test();
+  ASSERT_GT(undo_rect.GetWidth(), 0.0f);
+  io.MousePos = undo_rect.GetCenter();
+  SimulateFrame();
+  EXPECT_EQ(ImGui::GetMouseCursor(), ImGuiMouseCursor_Hand);
+
+  // Click "Undo".
+  io.AddMouseButtonEvent(0, true);
+  SimulateFrame();
+  io.AddMouseButtonEvent(0, false);
+  SimulateFrame();
+
+  EXPECT_FALSE(timeline_.pinned_track_names_.contains("Process A"));
+  EXPECT_FALSE(timeline_.has_pending_undo_action_for_test());
+  EXPECT_EQ(timeline_.get_bounds_notification_message_for_test(),
+            absl::StrCat(kUnpinnedProcessNotificationPrefix, "Process A"));
+  EXPECT_FLOAT_EQ(timeline_.get_bounds_notification_timer_for_test(),
+                  kToastDurationSeconds);
+  EXPECT_GT(minimap_schedule_updates, minimap_updates_before_undo);
+}
+
+TEST_F(RealTimelineImGuiFixture,
+       UndoUnpinTrackRestoresPinnedStateAndShowsConfirmation) {
+  FlameChartTimelineData data;
+  data.entry_levels = {0};
+  data.entry_total_times = {10.0};
+  data.entry_self_times = {10.0};
+  data.entry_start_times = {0.0};
+  data.entry_names = {"event"};
+  data.groups = {
+      {Group::Type::kFlame, "Process A", "", 0, kProcessNestingLevel, true}};
+  data.level_offsets = {0, 1};
+  data.level_event_indices = {0};
+  timeline_.set_track_management_enabled(true);
+  timeline_.pinned_track_names_.insert("Process A");
+  timeline_.SetTimelineData(data);
+
+  SimulateFrame();
+
+  ImGuiIO& io = ImGui::GetIO();
+  io.MousePos = ImVec2(PinButtonCenterX(timeline_.GetLabelWidth()), 75.0f);
+  SimulateFrame();
+  io.AddMouseButtonEvent(0, true);
+  SimulateFrame();
+  io.AddMouseButtonEvent(0, false);
+  SimulateFrame();
+
+  ASSERT_FALSE(timeline_.pinned_track_names_.contains("Process A"));
+  EXPECT_TRUE(timeline_.has_pending_undo_action_for_test());
+  EXPECT_EQ(timeline_.get_bounds_notification_message_for_test(),
+            absl::StrCat(kUnpinnedProcessNotificationPrefix, "Process A"));
+
+  // Click "Undo" in the snackbar.
+  io.MousePos = timeline_.get_undo_button_rect_for_test().GetCenter();
+  SimulateFrame();
+  io.AddMouseButtonEvent(0, true);
+  SimulateFrame();
+  io.AddMouseButtonEvent(0, false);
+  SimulateFrame();
+
+  EXPECT_TRUE(timeline_.pinned_track_names_.contains("Process A"));
+  EXPECT_FALSE(timeline_.has_pending_undo_action_for_test());
+  EXPECT_EQ(timeline_.get_bounds_notification_message_for_test(),
+            absl::StrCat(kPinnedProcessNotificationPrefix, "Process A"));
+}
+
+TEST_F(RealTimelineImGuiFixture,
+       UndoHideTrackRestoresVisibleStateAndShowsConfirmation) {
+  FlameChartTimelineData data;
+  data.entry_levels = {0, 1};
+  data.entry_total_times = {10.0, 10.0};
+  data.entry_self_times = {10.0, 10.0};
+  data.entry_start_times = {0.0, 0.0};
+  data.entry_names = {"event1", "event2"};
+  data.groups = {
+      {Group::Type::kFlame, "Process A", "", 0, kProcessNestingLevel, true},
+      {Group::Type::kFlame, "Process B", "", 1, kProcessNestingLevel, true}};
+  data.level_offsets = {0, 1, 2};
+  data.level_event_indices = {0, 1};
+  timeline_.set_track_management_enabled(true);
+  timeline_.SetTimelineData(data);
+
+  SimulateFrame();
+
+  ImGuiIO& io = ImGui::GetIO();
+  io.MousePos = ImVec2(HideButtonCenterX(timeline_.GetLabelWidth()), 75.0f);
+  SimulateFrame();
+  io.AddMouseButtonEvent(0, true);
+  SimulateFrame();
+  io.AddMouseButtonEvent(0, false);
+  SimulateFrame();
+
+  ASSERT_TRUE(timeline_.hidden_track_names_.contains("Process A"));
+  EXPECT_TRUE(timeline_.has_pending_undo_action_for_test());
+  EXPECT_EQ(timeline_.get_bounds_notification_message_for_test(),
+            absl::StrCat(kHiddenProcessNotificationPrefix, "Process A"));
+
+  // Click "Undo" in the snackbar.
+  io.MousePos = timeline_.get_undo_button_rect_for_test().GetCenter();
+  SimulateFrame();
+  io.AddMouseButtonEvent(0, true);
+  SimulateFrame();
+  io.AddMouseButtonEvent(0, false);
+  SimulateFrame();
+
+  EXPECT_FALSE(timeline_.hidden_track_names_.contains("Process A"));
+  EXPECT_FALSE(timeline_.has_pending_undo_action_for_test());
+  EXPECT_EQ(timeline_.get_bounds_notification_message_for_test(),
+            absl::StrCat(kUnhiddenProcessNotificationPrefix, "Process A"));
+}
+
+TEST_F(RealTimelineImGuiFixture,
+       UndoUnhideTrackRestoresHiddenStateAndShowsConfirmation) {
+  FlameChartTimelineData data;
+  data.entry_levels = {0, 1};
+  data.entry_total_times = {10.0, 10.0};
+  data.entry_self_times = {10.0, 10.0};
+  data.entry_start_times = {0.0, 0.0};
+  data.entry_names = {"event1", "event2"};
+  data.groups = {
+      {Group::Type::kFlame, "Process A", "", 0, kProcessNestingLevel, true},
+      {Group::Type::kFlame, "Process B", "", 1, kProcessNestingLevel, true}};
+  data.level_offsets = {0, 1, 2};
+  data.level_event_indices = {0, 1};
+  timeline_.set_track_management_enabled(true);
+  timeline_.set_header_hidden_expanded_for_test(true);
+  timeline_.hidden_track_names_.insert("Process A");
+  timeline_.SetTimelineData(data);
+
+  SimulateFrame();
+
+  ImGuiIO& io = ImGui::GetIO();
+  // Unhide Process A from the expanded "Hidden" section (Y = 72.0f).
+  io.MousePos = ImVec2(HideButtonCenterX(timeline_.GetLabelWidth()), 72.0f);
+  SimulateFrame();
+  io.AddMouseButtonEvent(0, true);
+  SimulateFrame();
+  io.AddMouseButtonEvent(0, false);
+  SimulateFrame();
+
+  ASSERT_FALSE(timeline_.hidden_track_names_.contains("Process A"));
+  EXPECT_TRUE(timeline_.has_pending_undo_action_for_test());
+  EXPECT_EQ(timeline_.get_bounds_notification_message_for_test(),
+            absl::StrCat(kUnhiddenProcessNotificationPrefix, "Process A"));
+
+  // Click "Undo" in the snackbar.
+  io.MousePos = timeline_.get_undo_button_rect_for_test().GetCenter();
+  SimulateFrame();
+  io.AddMouseButtonEvent(0, true);
+  SimulateFrame();
+  io.AddMouseButtonEvent(0, false);
+  SimulateFrame();
+
+  EXPECT_TRUE(timeline_.hidden_track_names_.contains("Process A"));
+  EXPECT_FALSE(timeline_.has_pending_undo_action_for_test());
+  EXPECT_EQ(timeline_.get_bounds_notification_message_for_test(),
+            absl::StrCat(kHiddenProcessNotificationPrefix, "Process A"));
+}
+
+TEST_F(RealTimelineImGuiFixture,
+       HoveringToastPausesFadeOutTimerStopsRedrawsAndRestoresOpacity) {
+  FlameChartTimelineData data;
+  data.entry_levels = {0};
+  data.entry_total_times = {10.0};
+  data.entry_self_times = {10.0};
+  data.entry_start_times = {0.0};
+  data.entry_names = {"event"};
+  data.groups = {
+      {Group::Type::kFlame, "Process A", "", 0, kProcessNestingLevel, true}};
+  data.level_offsets = {0, 1};
+  data.level_event_indices = {0};
+  timeline_.set_track_management_enabled(true);
+  timeline_.set_animations_enabled(false);
+  timeline_.SetTimelineData(data);
+
+  int redraw_calls = 0;
+  timeline_.set_redraw_callback([&]() { ++redraw_calls; });
+
+  SimulateFrame();
+
+  ImGuiIO& io = ImGui::GetIO();
+  io.MousePos = ImVec2(PinButtonCenterX(timeline_.GetLabelWidth()), 75.0f);
+  SimulateFrame();
+  io.AddMouseButtonEvent(0, true);
+  SimulateFrame();
+  io.AddMouseButtonEvent(0, false);
+  SimulateFrame();
+
+  const float timer_after_pin =
+      timeline_.get_bounds_notification_timer_for_test();
+  ASSERT_GT(timer_after_pin, kActionableToastDurationSeconds - 0.5f);
+  ASSERT_TRUE(timeline_.has_pending_undo_action_for_test());
+
+  // Hover over the toast and advance 1.5 seconds: timer must stay paused and
+  // no continuous redraw should be requested.
+  io.MousePos = timeline_.get_bounds_toast_rect_for_test().GetCenter();
+  io.DeltaTime = 1.5f;
+  redraw_calls = 0;
+  SimulateFrame();
+  EXPECT_FLOAT_EQ(timeline_.get_bounds_notification_timer_for_test(),
+                  timer_after_pin);
+  EXPECT_TRUE(timeline_.has_pending_undo_action_for_test());
+  EXPECT_EQ(redraw_calls, 0);
+
+  // Move mouse away until the toast enters its fade-out window (< 0.5s).
+  io.MousePos = ImVec2(10.0f, 10.0f);
+  io.DeltaTime = timer_after_pin - 0.2f;
+  redraw_calls = 0;
+  SimulateFrame();
+  ASSERT_GT(timeline_.get_bounds_notification_timer_for_test(), 0.0f);
+  ASSERT_LT(timeline_.get_bounds_notification_timer_for_test(),
+            kToastFadeOutDurationSeconds);
+  EXPECT_GT(redraw_calls, 0);
+
+  // Re-entering the toast during fade-out restores full opacity without
+  // spinning the redraw loop.
+  io.MousePos = timeline_.get_bounds_toast_rect_for_test().GetCenter();
+  io.DeltaTime = 0.1f;
+  redraw_calls = 0;
+  SimulateFrame();
+  EXPECT_FLOAT_EQ(timeline_.get_bounds_notification_timer_for_test(),
+                  kToastFadeOutDurationSeconds);
+  EXPECT_EQ(redraw_calls, 0);
+
+  // Move mouse away from the toast: timer resumes counting down and expires.
+  io.MousePos = ImVec2(10.0f, 10.0f);
+  io.DeltaTime = kToastFadeOutDurationSeconds + 0.5f;
+  SimulateFrame();
+  EXPECT_LE(timeline_.get_bounds_notification_timer_for_test(), 0.0f);
+  EXPECT_FALSE(timeline_.has_pending_undo_action_for_test());
+}
+
+TEST_F(RealTimelineImGuiFixture,
+       StackedBoundsToastShiftsAboveCopyToastAndKeepsUndoClickable) {
+  FlameChartTimelineData data;
+  data.entry_levels = {0};
+  data.entry_total_times = {10.0};
+  data.entry_self_times = {10.0};
+  data.entry_start_times = {0.0};
+  data.entry_names = {"event"};
+  data.groups = {
+      {Group::Type::kFlame, "Process A", "", 0, kProcessNestingLevel, true}};
+  data.level_offsets = {0, 1};
+  data.level_event_indices = {0};
+  timeline_.set_track_management_enabled(true);
+  timeline_.SetTimelineData(data);
+
+  SimulateFrame();
+
+  // Pin Process A to show the bounds/Undo toast on its own.
+  ImGuiIO& io = ImGui::GetIO();
+  io.MousePos = ImVec2(PinButtonCenterX(timeline_.GetLabelWidth()), 75.0f);
+  SimulateFrame();
+  io.AddMouseButtonEvent(0, true);
+  SimulateFrame();
+  io.AddMouseButtonEvent(0, false);
+  SimulateFrame();
+
+  ASSERT_TRUE(timeline_.pinned_track_names_.contains("Process A"));
+  ASSERT_GT(timeline_.get_bounds_notification_timer_for_test(),
+            kActionableToastDurationSeconds - 0.5f);
+  ASSERT_LE(timeline_.get_copy_notification_timer_for_test(), 0.0f);
+  const ImRect unstacked_bounds_rect =
+      timeline_.get_bounds_toast_rect_for_test();
+  const ImRect unstacked_undo_rect = timeline_.get_undo_button_rect_for_test();
+
+  // Right-click the pinned Process A label to trigger the copy toast as well.
+  io.MousePos = ImVec2(80.0f, 75.0f);
+  SimulateFrame();
+  io.AddMouseButtonEvent(ImGuiMouseButton_Right, true);
+  SimulateFrame();
+  io.AddMouseButtonEvent(ImGuiMouseButton_Right, false);
+  SimulateFrame();
+
+  ASSERT_EQ(timeline_.get_copied_track_name_for_test(), "Process A");
+  ASSERT_GT(timeline_.get_copy_notification_timer_for_test(), 1.5f);
+  ASSERT_GT(timeline_.get_bounds_notification_timer_for_test(), 4.0f);
+
+  const ImRect stacked_bounds_rect = timeline_.get_bounds_toast_rect_for_test();
+  const ImRect stacked_undo_rect = timeline_.get_undo_button_rect_for_test();
+  EXPECT_FLOAT_EQ(stacked_bounds_rect.Min.y,
+                  unstacked_bounds_rect.Min.y - kToastStackSpacing);
+  EXPECT_FLOAT_EQ(stacked_undo_rect.Min.y,
+                  unstacked_undo_rect.Min.y - kToastStackSpacing);
+
+  // Hovering the stacked bounds toast pauses its timer while the copy toast
+  // underneath continues counting down.
+  const float bounds_timer_before_hover =
+      timeline_.get_bounds_notification_timer_for_test();
+  const float copy_timer_before_hover =
+      timeline_.get_copy_notification_timer_for_test();
+  io.MousePos = stacked_bounds_rect.GetCenter();
+  io.DeltaTime = 0.5f;
+  SimulateFrame();
+  EXPECT_FLOAT_EQ(timeline_.get_bounds_notification_timer_for_test(),
+                  bounds_timer_before_hover);
+  EXPECT_LT(timeline_.get_copy_notification_timer_for_test(),
+            copy_timer_before_hover);
+
+  // Hovering the copy toast at the base offset pauses its timer while the
+  // stacked bounds toast continues counting down.
+  const float bounds_timer_before_copy_hover =
+      timeline_.get_bounds_notification_timer_for_test();
+  const float copy_timer_before_copy_hover =
+      timeline_.get_copy_notification_timer_for_test();
+  io.MousePos = unstacked_bounds_rect.GetCenter();
+  io.DeltaTime = 0.5f;
+  SimulateFrame();
+  EXPECT_FLOAT_EQ(timeline_.get_copy_notification_timer_for_test(),
+                  copy_timer_before_copy_hover);
+  EXPECT_LT(timeline_.get_bounds_notification_timer_for_test(),
+            bounds_timer_before_copy_hover);
+
+  // Clicking the stacked Undo button still reverts the pin action.
+  io.DeltaTime = 0.1f;
+  io.MousePos = stacked_undo_rect.GetCenter();
+  SimulateFrame();
+  io.AddMouseButtonEvent(0, true);
+  SimulateFrame();
+  io.AddMouseButtonEvent(0, false);
+  SimulateFrame();
+
+  EXPECT_FALSE(timeline_.pinned_track_names_.contains("Process A"));
+}
+
+TEST_F(RealTimelineImGuiFixture,
+       CannotHideLastProcessNotificationClearsPendingUndoAction) {
+  FlameChartTimelineData data;
+  data.entry_levels = {0};
+  data.entry_total_times = {10.0};
+  data.entry_self_times = {10.0};
+  data.entry_start_times = {0.0};
+  data.entry_names = {"event"};
+  data.groups = {
+      {Group::Type::kFlame, "Process A", "", 0, kProcessNestingLevel, true}};
+  data.level_offsets = {0, 1};
+  data.level_event_indices = {0};
+  timeline_.set_track_management_enabled(true);
+  timeline_.SetTimelineData(data);
+
+  SimulateFrame();
+
+  ImGuiIO& io = ImGui::GetIO();
+  io.MousePos = ImVec2(PinButtonCenterX(timeline_.GetLabelWidth()), 75.0f);
+  SimulateFrame();
+  io.AddMouseButtonEvent(0, true);
+  SimulateFrame();
+  io.AddMouseButtonEvent(0, false);
+  SimulateFrame();
+  ASSERT_TRUE(timeline_.has_pending_undo_action_for_test());
+
+  // Attempting to hide the last visible process shows a warning toast without
+  // an Undo action.
+  io.MousePos = ImVec2(HideButtonCenterX(timeline_.GetLabelWidth()), 75.0f);
+  SimulateFrame();
+  io.AddMouseButtonEvent(0, true);
+  SimulateFrame();
+  io.AddMouseButtonEvent(0, false);
+  SimulateFrame();
+
+  EXPECT_EQ(timeline_.get_bounds_notification_message_for_test(),
+            kCannotHideLastProcessNotification);
+  EXPECT_FALSE(timeline_.has_pending_undo_action_for_test());
+}
+
+TEST_F(RealTimelineImGuiFixture,
+       NavigationWarningNotificationDoesNotClobberPendingUndoAction) {
+  FlameChartTimelineData data;
+  data.entry_levels = {0};
+  data.entry_total_times = {10.0};
+  data.entry_self_times = {10.0};
+  data.entry_start_times = {0.0};
+  data.entry_names = {"event"};
+  data.groups = {
+      {Group::Type::kFlame, "Process A", "", 0, kProcessNestingLevel, true}};
+  data.level_offsets = {0, 1};
+  data.level_event_indices = {0};
+  timeline_.set_track_management_enabled(true);
+  timeline_.SetTimelineData(data);
+
+  SimulateFrame();
+
+  ImGuiIO& io = ImGui::GetIO();
+  io.MousePos = ImVec2(PinButtonCenterX(timeline_.GetLabelWidth()), 75.0f);
+  SimulateFrame();
+  io.AddMouseButtonEvent(0, true);
+  SimulateFrame();
+  io.AddMouseButtonEvent(0, false);
+  SimulateFrame();
+  ASSERT_TRUE(timeline_.has_pending_undo_action_for_test());
+  const std::string expected_msg =
+      absl::StrCat(kPinnedProcessNotificationPrefix, "Process A");
+  ASSERT_EQ(timeline_.get_bounds_notification_message_for_test(), expected_msg);
+
+  // Triggering a transient navigation warning (zooming out past the full trace)
+  // while the Undo snackbar is active must not overwrite the snackbar or clear
+  // the pending undo action.
+  timeline_.Zoom(2.0f);
+  EXPECT_TRUE(timeline_.has_pending_undo_action_for_test());
+  EXPECT_EQ(timeline_.get_bounds_notification_message_for_test(), expected_msg);
+
+  // Once the Undo snackbar expires, navigation warnings display normally.
+  io.MousePos = ImVec2(10.0f, 10.0f);
+  io.DeltaTime = kActionableToastDurationSeconds + 0.5f;
+  SimulateFrame();
+  ASSERT_FALSE(timeline_.has_pending_undo_action_for_test());
+
+  timeline_.Zoom(2.0f);
+  EXPECT_EQ(timeline_.get_bounds_notification_message_for_test(),
+            "Cannot zoom out further: showing the entire trace.");
+  EXPECT_FLOAT_EQ(timeline_.get_bounds_notification_timer_for_test(),
+                  kToastDurationSeconds);
+}
+
+TEST_F(RealTimelineImGuiFixture,
+       ClickingPinAndUndoDoesNotDeselectSelectedTimelineEvent) {
+  FlameChartTimelineData data;
+  data.entry_levels = {0};
+  data.entry_total_times = {10.0};
+  data.entry_self_times = {10.0};
+  data.entry_start_times = {0.0};
+  data.entry_names = {"event"};
+  data.groups = {
+      {Group::Type::kFlame, "Process A", "", 0, kProcessNestingLevel, true}};
+  data.level_offsets = {0, 1};
+  data.level_event_indices = {0};
+  timeline_.set_track_management_enabled(true);
+  timeline_.SetTimelineData(data);
+
+  SimulateFrame();
+
+  // Select the event BEFORE clicking Pin to verify selection survives the full
+  // PressedOnClick mouse-down and mouse-up sequence.
+  timeline_.set_selected_event_index_for_test(0);
+  ASSERT_EQ(timeline_.selected_event_index(), 0);
+
+  ImGuiIO& io = ImGui::GetIO();
+  io.MousePos = ImVec2(PinButtonCenterX(timeline_.GetLabelWidth()), 75.0f);
+  SimulateFrame();
+  io.AddMouseButtonEvent(0, true);
+  SimulateFrame();
+  io.AddMouseButtonEvent(0, false);
+  SimulateFrame();
+
+  EXPECT_EQ(timeline_.selected_event_index(), 0);
+  ASSERT_TRUE(timeline_.pinned_track_names_.contains("Process A"));
+  ASSERT_TRUE(timeline_.has_pending_undo_action_for_test());
+
+  // Click "Undo" in the snackbar and verify the selected event stays selected.
+  io.MousePos = timeline_.get_undo_button_rect_for_test().GetCenter();
+  SimulateFrame();
+  io.AddMouseButtonEvent(0, true);
+  SimulateFrame();
+  io.AddMouseButtonEvent(0, false);
+  SimulateFrame();
+
+  EXPECT_EQ(timeline_.selected_event_index(), 0);
+  EXPECT_FALSE(timeline_.pinned_track_names_.contains("Process A"));
+}
+
+TEST_F(RealTimelineImGuiFixture,
+       HidingTrackIntoCollapsedSectionDoesNotDeselectSelectedEvent) {
+  FlameChartTimelineData data;
+  data.entry_levels = {0, 1};
+  data.entry_total_times = {10.0, 10.0};
+  data.entry_self_times = {10.0, 10.0};
+  data.entry_start_times = {0.0, 0.0};
+  data.entry_names = {"event1", "event2"};
+  data.groups = {
+      {Group::Type::kFlame, "Process A", "", 0, kProcessNestingLevel, true},
+      {Group::Type::kFlame, "Process B", "", 1, kProcessNestingLevel, true}};
+  data.level_offsets = {0, 1, 2};
+  data.level_event_indices = {0, 1};
+  timeline_.set_track_management_enabled(true);
+  timeline_.SetTimelineData(data);
+
+  SimulateFrame();
+  timeline_.set_selected_event_index_for_test(1);
+  ASSERT_EQ(timeline_.selected_event_index(), 1);
+
+  // Clicking Hide moves Process A into the collapsed "Hidden" section on
+  // mouse-down; the subsequent mouse-up must still preserve event selection.
+  ImGuiIO& io = ImGui::GetIO();
+  io.MousePos = ImVec2(HideButtonCenterX(timeline_.GetLabelWidth()), 75.0f);
+  SimulateFrame();
+  io.AddMouseButtonEvent(0, true);
+  SimulateFrame();
+  io.AddMouseButtonEvent(0, false);
+  SimulateFrame();
+
+  EXPECT_TRUE(timeline_.hidden_track_names_.contains("Process A"));
+  EXPECT_EQ(timeline_.selected_event_index(), 1);
+}
+
+TEST_F(RealTimelineImGuiFixture,
+       DraggingPastThresholdAndReleasingOverUndoDoesNotTriggerUndo) {
+  FlameChartTimelineData data;
+  data.entry_levels = {0};
+  data.entry_total_times = {10.0};
+  data.entry_self_times = {10.0};
+  data.entry_start_times = {0.0};
+  data.entry_names = {"event"};
+  data.groups = {
+      {Group::Type::kFlame, "Process A", "", 0, kProcessNestingLevel, true}};
+  data.level_offsets = {0, 1};
+  data.level_event_indices = {0};
+  timeline_.set_track_management_enabled(true);
+  timeline_.SetTimelineData(data);
+
+  SimulateFrame();
+
+  ImGuiIO& io = ImGui::GetIO();
+  io.MousePos = ImVec2(PinButtonCenterX(timeline_.GetLabelWidth()), 75.0f);
+  SimulateFrame();
+  io.AddMouseButtonEvent(0, true);
+  SimulateFrame();
+  io.AddMouseButtonEvent(0, false);
+  SimulateFrame();
+
+  ASSERT_TRUE(timeline_.pinned_track_names_.contains("Process A"));
+  ASSERT_TRUE(timeline_.has_pending_undo_action_for_test());
+
+  const ImRect toast_rect = timeline_.get_bounds_toast_rect_for_test();
+  const ImRect undo_rect = timeline_.get_undo_button_rect_for_test();
+  ASSERT_GT(undo_rect.GetWidth(), 0.0f);
+
+  const ImVec2 undo_center = undo_rect.GetCenter();
+  const ImVec2 drag_start(toast_rect.Min.x + 8.0f, undo_center.y);
+  ASSERT_GT(undo_center.x - drag_start.x, io.MouseDragThreshold);
+
+  // Press on the left side of the toast, drag past the threshold onto "Undo",
+  // and release: Undo must neither show a Hand cursor nor trigger.
+  io.MousePos = drag_start;
+  SimulateFrame();
+  io.AddMouseButtonEvent(0, true);
+  SimulateFrame();
+  io.MousePos = undo_center;
+  SimulateFrame();
+  EXPECT_NE(ImGui::GetMouseCursor(), ImGuiMouseCursor_Hand);
+  io.AddMouseButtonEvent(0, false);
+  SimulateFrame();
+
+  EXPECT_TRUE(timeline_.pinned_track_names_.contains("Process A"));
+  EXPECT_TRUE(timeline_.has_pending_undo_action_for_test());
+  EXPECT_EQ(timeline_.get_bounds_notification_message_for_test(),
+            absl::StrCat(kPinnedProcessNotificationPrefix, "Process A"));
+}
+
+TEST_F(RealTimelineImGuiFixture,
+       ToastSuppressesHoverAndClickOnUnderlyingEvent) {
+  FlameChartTimelineData data;
+  data.groups = {
+      {.type = Group::Type::kFlame,
+       .name = "Process A",
+       .start_level = 0,
+       .nesting_level = kProcessNestingLevel,
+       .expanded = true,
+       .child_indices = {1},
+       .has_children = true,
+       .pid = 1},
+      {.type = Group::Type::kFlame,
+       .name = "Thread A",
+       .start_level = 0,
+       .nesting_level = kThreadNestingLevel,
+       .expanded = true,
+       .parent_index = 0,
+       .pid = 1},
+  };
+  data.level_offsets = {0, 1};
+  data.level_event_indices = {0};
+  data.entry_names = {"event"};
+  data.entry_levels = {0};
+  data.entry_start_times = {0.0};
+  data.entry_total_times = {100.0};
+  data.entry_self_times = {100.0};
+  data.entry_event_ids = {1};
+  timeline_.set_track_management_enabled(true);
+  timeline_.SetTimelineData(std::move(data));
+  timeline_.SetVisibleRange({0.0, 100.0});
+
+  int hovered_event = -1;
+  timeline_.set_event_callback(
+      [&](absl::string_view type, const EventData& detail) {
+        if (type == kEventHovered) {
+          hovered_event = std::any_cast<int>(detail.at(kEventSelectedIndex));
+        }
+      });
+
+  SimulateFrame();
+
+  // Pin Process A to show the bounds/Undo toast.
+  ImGuiIO& io = ImGui::GetIO();
+  io.MousePos = ImVec2(PinButtonCenterX(timeline_.GetLabelWidth()), 75.0f);
+  SimulateFrame();
+  io.AddMouseButtonEvent(0, true);
+  SimulateFrame();
+  io.AddMouseButtonEvent(0, false);
+  SimulateFrame();
+  ASSERT_TRUE(timeline_.pinned_track_names_.contains("Process A"));
+  ASSERT_TRUE(timeline_.has_pending_undo_action_for_test());
+
+  // Size the viewport so the toast sits directly over Thread A's event.
+  ImGuiWindow* track_window = FindWindowContaining("TimelineChild_Thread A_1");
+  ASSERT_NE(track_window, nullptr);
+  const float event_center_y = track_window->Pos.y + kEventHeight * 0.5f;
+  const ImRect initial_toast_rect = timeline_.get_bounds_toast_rect_for_test();
+  io.DisplaySize.y += event_center_y - initial_toast_rect.GetCenter().y;
+  io.MousePos = ImVec2(-1000.0f, -1000.0f);
+  SimulateFrame();
+
+  const ImRect toast_rect = timeline_.get_bounds_toast_rect_for_test();
+  const ImRect undo_rect = timeline_.get_undo_button_rect_for_test();
+  const ImVec2 target_pos(toast_rect.Min.x + 8.0f, toast_rect.GetCenter().y);
+  ASSERT_TRUE(toast_rect.Contains(target_pos));
+  ASSERT_FALSE(undo_rect.Contains(target_pos));
+
+  // Hovering and clicking on the toast over the event must suppress both hover
+  // and click on the underlying event.
+  io.MousePos = target_pos;
+  ImGui::NewFrame();
+  timeline_.Draw();
+  track_window = FindWindowContaining("TimelineChild_Thread A_1");
+  ASSERT_NE(track_window, nullptr);
+  EXPECT_EQ(hovered_event, -1);
+  EXPECT_FALSE(HasVertexWithColor(*track_window, kHoverMaskColor));
+  EXPECT_FALSE(IsTooltipShown());
+  ImGui::EndFrame();
+
+  io.AddMouseButtonEvent(0, true);
+  SimulateFrame();
+  io.AddMouseButtonEvent(0, false);
+  SimulateFrame();
+  EXPECT_EQ(timeline_.selected_event_index(), -1);
+
+  // Once the toast expires, hovering and clicking the same coordinate reaches
+  // the underlying event.
+  io.MousePos = ImVec2(-1000.0f, -1000.0f);
+  io.DeltaTime = kActionableToastDurationSeconds + 0.5f;
+  SimulateFrame();
+  ASSERT_LE(timeline_.get_bounds_notification_timer_for_test(), 0.0f);
+
+  io.DeltaTime = 0.1f;
+  io.MousePos = target_pos;
+  ImGui::NewFrame();
+  timeline_.Draw();
+  track_window = FindWindowContaining("TimelineChild_Thread A_1");
+  ASSERT_NE(track_window, nullptr);
+  EXPECT_EQ(hovered_event, 0);
+  EXPECT_TRUE(HasVertexWithColor(*track_window, kHoverMaskColor));
+  EXPECT_TRUE(IsTooltipShown());
+  ImGui::EndFrame();
+
+  io.AddMouseButtonEvent(0, true);
+  SimulateFrame();
+  io.AddMouseButtonEvent(0, false);
+  SimulateFrame();
+  EXPECT_EQ(timeline_.selected_event_index(), 0);
+}
+
+TEST_F(RealTimelineImGuiFixture, ToastSuppressesHoverOnUnderlyingTrackRow) {
+  FlameChartTimelineData data;
+  data.groups = {
+      {.type = Group::Type::kFlame,
+       .name = "Process A",
+       .start_level = 0,
+       .nesting_level = kProcessNestingLevel,
+       .expanded = true,
+       .pid = 1},
+      {.type = Group::Type::kFlame,
+       .name = "Process B",
+       .start_level = 1,
+       .nesting_level = kProcessNestingLevel,
+       .expanded = true,
+       .pid = 2},
+  };
+  data.level_offsets = {0, 1, 2};
+  data.level_event_indices = {0, 1};
+  data.entry_names = {"event1", "event2"};
+  data.entry_levels = {0, 1};
+  data.entry_start_times = {0.0, 0.0};
+  data.entry_total_times = {10.0, 10.0};
+  data.entry_self_times = {10.0, 10.0};
+  timeline_.set_track_management_enabled(true);
+  timeline_.SetTimelineData(std::move(data));
+
+  SimulateFrame();
+
+  // Pin Process A to show the bounds/Undo toast while Process B remains
+  // unpinned and unhidden in the "All" section.
+  ImGuiIO& io = ImGui::GetIO();
+  io.MousePos = ImVec2(PinButtonCenterX(timeline_.GetLabelWidth()), 75.0f);
+  SimulateFrame();
+  io.AddMouseButtonEvent(0, true);
+  SimulateFrame();
+  io.AddMouseButtonEvent(0, false);
+  SimulateFrame();
+  ASSERT_TRUE(timeline_.pinned_track_names_.contains("Process A"));
+  ASSERT_TRUE(timeline_.has_pending_undo_action_for_test());
+
+  // Size the viewport so the toast sits directly over Process B's row.
+  ImGuiWindow* tracks_window = FindWindowContaining("Timeline viewer/Tracks");
+  ASSERT_NE(tracks_window, nullptr);
+  const Group& process_b = timeline_.timeline_data().groups[1];
+  const float process_b_top =
+      tracks_window->Pos.y + timeline_.GetGroupTop(&process_b);
+  const float process_b_bottom = process_b_top + kProcessTrackHeight;
+  const float process_b_center_y = process_b_top + kProcessTrackHeight * 0.5f;
+  const ImRect initial_toast_rect = timeline_.get_bounds_toast_rect_for_test();
+  io.DisplaySize.y += process_b_center_y - initial_toast_rect.GetCenter().y;
+  io.MousePos = ImVec2(-1000.0f, -1000.0f);
+  SimulateFrame();
+
+  const ImRect toast_rect = timeline_.get_bounds_toast_rect_for_test();
+  const ImVec2 target_pos(toast_rect.Min.x + 8.0f, toast_rect.GetCenter().y);
+  ASSERT_TRUE(toast_rect.Contains(target_pos));
+
+  // Unpinned, unhidden process tracks only draw their pin icon when
+  // IsTrackRowHovered() is true.
+  auto has_pin_icon_for_process_b = [&]() {
+    ImGuiWindow* tracks = FindWindowContaining("Timeline viewer/Tracks");
+    if (tracks == nullptr) return false;
+    const float pin_x = PinButtonCenterX(timeline_.GetLabelWidth());
+    for (const ImDrawVert& vtx : tracks->DrawList->VtxBuffer) {
+      if (vtx.pos.x >= pin_x - 8.0f && vtx.pos.x <= pin_x + 8.0f &&
+          vtx.pos.y >= process_b_top && vtx.pos.y <= process_b_bottom) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  // Hovering the toast over Process B must suppress row hover.
+  io.MousePos = target_pos;
+  ImGui::NewFrame();
+  timeline_.Draw();
+  EXPECT_FALSE(has_pin_icon_for_process_b());
+  ImGui::EndFrame();
+
+  // Once the toast expires, hovering the same coordinate reveals Process B's
+  // row-hover pin icon.
+  io.MousePos = ImVec2(-1000.0f, -1000.0f);
+  io.DeltaTime = kActionableToastDurationSeconds + 0.5f;
+  SimulateFrame();
+  ASSERT_LE(timeline_.get_bounds_notification_timer_for_test(), 0.0f);
+
+  io.DeltaTime = 0.1f;
+  io.MousePos = target_pos;
+  ImGui::NewFrame();
+  timeline_.Draw();
+  EXPECT_TRUE(has_pin_icon_for_process_b());
+  ImGui::EndFrame();
+}
+
+TEST_F(RealTimelineImGuiFixture,
+       ToastSuppressesClickOnUnderlyingProcessHeader) {
+  FlameChartTimelineData data;
+  data.groups = {
+      {.type = Group::Type::kFlame,
+       .name = "Process A",
+       .start_level = 0,
+       .nesting_level = kProcessNestingLevel,
+       .expanded = true,
+       .pid = 1},
+      {.type = Group::Type::kFlame,
+       .name = "Process B",
+       .start_level = 1,
+       .nesting_level = kProcessNestingLevel,
+       .expanded = true,
+       .child_indices = {2},
+       .has_children = true,
+       .pid = 2},
+      {.type = Group::Type::kFlame,
+       .name = "Thread B",
+       .start_level = 1,
+       .nesting_level = kThreadNestingLevel,
+       .expanded = true,
+       .parent_index = 1,
+       .pid = 2},
+  };
+  data.level_offsets = {0, 1, 2};
+  data.level_event_indices = {0, 1};
+  data.entry_names = {"event1", "event2"};
+  data.entry_levels = {0, 1};
+  data.entry_start_times = {0.0, 0.0};
+  data.entry_total_times = {10.0, 10.0};
+  data.entry_self_times = {10.0, 10.0};
+  timeline_.set_track_management_enabled(true);
+  timeline_.set_mouse_mode(MouseMode::kSelect);
+  timeline_.SetTimelineData(std::move(data));
+
+  SimulateFrame();
+
+  // Pin Process A to show the bounds/Undo toast while expandable Process B
+  // stays in the "All" section.
+  ImGuiIO& io = ImGui::GetIO();
+  io.MousePos = ImVec2(PinButtonCenterX(timeline_.GetLabelWidth()), 75.0f);
+  SimulateFrame();
+  io.AddMouseButtonEvent(0, true);
+  SimulateFrame();
+  io.AddMouseButtonEvent(0, false);
+  SimulateFrame();
+  ASSERT_TRUE(timeline_.pinned_track_names_.contains("Process A"));
+  ASSERT_TRUE(timeline_.has_pending_undo_action_for_test());
+
+  // Size the viewport so the toast sits directly over Process B's header row.
+  ImGuiWindow* tracks_window = FindWindowContaining("Timeline viewer/Tracks");
+  ASSERT_NE(tracks_window, nullptr);
+  const Group& process_b = timeline_.timeline_data().groups[1];
+  const float process_b_center_y = tracks_window->Pos.y +
+                                   timeline_.GetGroupTop(&process_b) +
+                                   kProcessTrackHeight * 0.5f;
+  const ImRect initial_toast_rect = timeline_.get_bounds_toast_rect_for_test();
+  io.DisplaySize.y += process_b_center_y - initial_toast_rect.GetCenter().y;
+  io.MousePos = ImVec2(-1000.0f, -1000.0f);
+  SimulateFrame();
+
+  const ImRect toast_rect = timeline_.get_bounds_toast_rect_for_test();
+  const ImRect undo_rect = timeline_.get_undo_button_rect_for_test();
+  const ImVec2 target_pos(toast_rect.Min.x + 8.0f, toast_rect.GetCenter().y);
+  ASSERT_TRUE(toast_rect.Contains(target_pos));
+  ASSERT_FALSE(undo_rect.Contains(target_pos));
+  ASSERT_TRUE(timeline_.timeline_data().groups[1].expanded);
+
+  // Clicking on the toast over Process B's header must not toggle expansion.
+  io.MousePos = target_pos;
+  SimulateFrame();
+  io.AddMouseButtonEvent(0, true);
+  SimulateFrame();
+  io.AddMouseButtonEvent(0, false);
+  SimulateFrame();
+  EXPECT_TRUE(timeline_.timeline_data().groups[1].expanded);
+
+  // Once the toast expires, clicking the same coordinate collapses Process B.
+  io.MousePos = ImVec2(-1000.0f, -1000.0f);
+  io.DeltaTime = kActionableToastDurationSeconds + 0.5f;
+  SimulateFrame();
+  ASSERT_LE(timeline_.get_bounds_notification_timer_for_test(), 0.0f);
+
+  io.DeltaTime = 0.1f;
+  io.MousePos = target_pos;
+  SimulateFrame();
+  io.AddMouseButtonEvent(0, true);
+  SimulateFrame();
+  io.AddMouseButtonEvent(0, false);
+  SimulateFrame();
+  EXPECT_FALSE(timeline_.timeline_data().groups[1].expanded);
+}
+
+TEST_F(RealTimelineImGuiFixture, UndoUnhideSucceedsWhenAnotherProcessIsPinned) {
+  FlameChartTimelineData data;
+  data.entry_levels = {0, 1};
+  data.entry_total_times = {10.0, 10.0};
+  data.entry_self_times = {10.0, 10.0};
+  data.entry_start_times = {0.0, 0.0};
+  data.entry_names = {"event1", "event2"};
+  data.groups = {
+      {Group::Type::kFlame, "Process A", "", 0, kProcessNestingLevel, true},
+      {Group::Type::kFlame, "Process B", "", 1, kProcessNestingLevel, true}};
+  data.level_offsets = {0, 1, 2};
+  data.level_event_indices = {0, 1};
+  timeline_.set_track_management_enabled(true);
+  timeline_.set_header_hidden_expanded_for_test(true);
+  timeline_.hidden_track_names_.insert("Process A");
+  // Process B is pinned, so unhiding Process A leaves 2 visible processes
+  // (1 in "All" and 1 in "Pinned").
+  timeline_.pinned_track_names_.insert("Process B");
+  timeline_.SetTimelineData(data);
+
+  SimulateFrame();
+
+  ImGuiIO& io = ImGui::GetIO();
+  // Unhide Process A from the expanded "Hidden" section (Y = 72.0f).
+  io.MousePos = ImVec2(HideButtonCenterX(timeline_.GetLabelWidth()), 72.0f);
+  SimulateFrame();
+  io.AddMouseButtonEvent(0, true);
+  SimulateFrame();
+  io.AddMouseButtonEvent(0, false);
+  SimulateFrame();
+
+  ASSERT_FALSE(timeline_.hidden_track_names_.contains("Process A"));
+  ASSERT_TRUE(timeline_.has_pending_undo_action_for_test());
+  ASSERT_EQ(timeline_.get_bounds_notification_message_for_test(),
+            absl::StrCat(kUnhiddenProcessNotificationPrefix, "Process A"));
+
+  // Clicking "Undo" must re-hide Process A because Process B remains visible in
+  // the Pinned section.
+  io.MousePos = timeline_.get_undo_button_rect_for_test().GetCenter();
+  SimulateFrame();
+  io.AddMouseButtonEvent(0, true);
+  SimulateFrame();
+  io.AddMouseButtonEvent(0, false);
+  SimulateFrame();
+
+  EXPECT_TRUE(timeline_.hidden_track_names_.contains("Process A"));
+  EXPECT_FALSE(timeline_.has_pending_undo_action_for_test());
+  EXPECT_EQ(timeline_.get_bounds_notification_message_for_test(),
+            absl::StrCat(kHiddenProcessNotificationPrefix, "Process A"));
+}
+
+TEST_F(RealTimelineImGuiFixture,
+       UndoUnhideLastVisibleProcessShowsWarningAndKeepsTrackVisible) {
+  FlameChartTimelineData data;
+  data.entry_levels = {0};
+  data.entry_total_times = {10.0};
+  data.entry_self_times = {10.0};
+  data.entry_start_times = {0.0};
+  data.entry_names = {"event1"};
+  data.groups = {
+      {Group::Type::kFlame, "Process A", "", 0, kProcessNestingLevel, true}};
+  data.level_offsets = {0, 1};
+  data.level_event_indices = {0};
+  timeline_.set_track_management_enabled(true);
+  timeline_.set_header_hidden_expanded_for_test(true);
+  timeline_.hidden_track_names_.insert("Process A");
+  timeline_.SetTimelineData(data);
+
+  SimulateFrame();
+
+  ImGuiIO& io = ImGui::GetIO();
+  // Unhide the sole process from the expanded "Hidden" section (Y = 72.0f).
+  io.MousePos = ImVec2(HideButtonCenterX(timeline_.GetLabelWidth()), 72.0f);
+  SimulateFrame();
+  io.AddMouseButtonEvent(0, true);
+  SimulateFrame();
+  io.AddMouseButtonEvent(0, false);
+  SimulateFrame();
+
+  ASSERT_FALSE(timeline_.hidden_track_names_.contains("Process A"));
+  ASSERT_TRUE(timeline_.has_pending_undo_action_for_test());
+  ASSERT_EQ(timeline_.get_bounds_notification_message_for_test(),
+            absl::StrCat(kUnhiddenProcessNotificationPrefix, "Process A"));
+
+  // Clicking "Undo" must refuse to re-hide Process A because no other process
+  // is visible.
+  io.MousePos = timeline_.get_undo_button_rect_for_test().GetCenter();
+  SimulateFrame();
+  io.AddMouseButtonEvent(0, true);
+  SimulateFrame();
+  io.AddMouseButtonEvent(0, false);
+  SimulateFrame();
+
+  EXPECT_FALSE(timeline_.hidden_track_names_.contains("Process A"));
+  EXPECT_FALSE(timeline_.has_pending_undo_action_for_test());
+  EXPECT_EQ(timeline_.get_bounds_notification_message_for_test(),
+            kCannotHideLastProcessNotification);
+}
+
+TEST_F(RealTimelineImGuiFixture,
+       ToastOverTrackRowSuppressesRowHighlightLabelAndResizer) {
+  FlameChartTimelineData data;
+  data.entry_levels = {0, 1};
+  data.entry_total_times = {10.0, 10.0};
+  data.entry_self_times = {10.0, 10.0};
+  data.entry_start_times = {0.0, 0.0};
+  data.entry_names = {"proc_event", "thread_event"};
+  data.groups = {
+      {.type = Group::Type::kFlame,
+       .name = "Process A",
+       .start_level = 0,
+       .nesting_level = kProcessNestingLevel,
+       .expanded = true,
+       .parent_index = -1,
+       .child_indices = {1},
+       .has_children = true},
+      {.type = Group::Type::kFlame,
+       .name = "Thread 1",
+       .start_level = 1,
+       .nesting_level = kThreadNestingLevel,
+       .expanded = true,
+       .parent_index = 0}};
+  data.level_offsets = {0, 1, 2};
+  data.level_event_indices = {0, 1};
+  timeline_.set_track_management_enabled(true);
+  timeline_.SetTimelineData(data);
+
+  SimulateFrame();
+
+  // Pin Process A so the bottom Undo toast is displayed.
+  ImGuiIO& io = ImGui::GetIO();
+  io.MousePos = ImVec2(PinButtonCenterX(timeline_.GetLabelWidth()), 75.0f);
+  SimulateFrame();
+  io.AddMouseButtonEvent(0, true);
+  SimulateFrame();
+  io.AddMouseButtonEvent(0, false);
+  SimulateFrame();
+  ASSERT_TRUE(timeline_.has_pending_undo_action_for_test());
+
+  ImGui::NewFrame();
+  timeline_.Draw();
+  ImGuiWindow* thread_window = FindWindowContaining("TimelineChild_Thread 1_1");
+  ASSERT_NE(thread_window, nullptr);
+  const float thread_mid_y =
+      thread_window->Pos.y + thread_window->Size.y * 0.5f;
+  const float toast_bottom_offset =
+      io.DisplaySize.y -
+      timeline_.get_bounds_toast_rect_for_test().GetCenter().y;
+  ImGui::EndFrame();
+
+  // Vertically align the toast center with Thread 1.
+  io.DisplaySize.y = thread_mid_y + toast_bottom_offset;
+  SimulateFrame();
+  const ImRect canvas_toast_rect = timeline_.get_bounds_toast_rect_for_test();
+  ASSERT_GE(canvas_toast_rect.GetCenter().y, thread_window->Pos.y);
+  ASSERT_LE(canvas_toast_rect.GetCenter().y,
+            thread_window->Pos.y + thread_window->Size.y);
+
+  const ImU32 foreground_color =
+      color_palette_.GetColor(ColorPalette::Key::kForeground)
+          .value_or(kBlackColor);
+  const ImU32 row_focus_color =
+      WithOpacityForTest(foreground_color, kTrackCanvasRowFocusOpacity);
+  auto tracks_has_color = [&](ImU32 color) {
+    ImGuiWindow* tracks_window = FindWindowContaining("Tracks");
+    EXPECT_NE(tracks_window, nullptr);
+    if (tracks_window == nullptr) return false;
+    for (const ImDrawVert& vtx : tracks_window->DrawList->VtxBuffer) {
+      if (vtx.col == color) return true;
+    }
+    return false;
+  };
+
+  // Sanity check: hovering Thread 1's canvas beside the toast highlights it.
+  io.MousePos =
+      ImVec2(canvas_toast_rect.Max.x + 20.0f, canvas_toast_rect.GetCenter().y);
+  ImGui::NewFrame();
+  timeline_.Draw();
+  EXPECT_TRUE(tracks_has_color(row_focus_color));
+  ImGui::EndFrame();
+
+  // Hovering the toast over the same track canvas suppresses row highlighting.
+  io.MousePos = canvas_toast_rect.GetCenter();
+  ImGui::NewFrame();
+  timeline_.Draw();
+  EXPECT_FALSE(tracks_has_color(row_focus_color));
+  ImGui::EndFrame();
+
+  // Center the toast over the label column: clicking does not copy the label.
+  const Pixel initial_label_width = timeline_.GetLabelWidth();
+  io.DisplaySize.x = initial_label_width;
+  SimulateFrame();
+  const ImRect label_toast_rect = timeline_.get_bounds_toast_rect_for_test();
+  ASSERT_LT(label_toast_rect.GetCenter().x,
+            initial_label_width - kSplitterOffset);
+  io.MousePos = label_toast_rect.GetCenter();
+  SimulateFrame();
+  EXPECT_NE(ImGui::GetMouseCursor(), ImGuiMouseCursor_TextInput);
+  io.AddMouseButtonEvent(0, true);
+  SimulateFrame();
+  io.AddMouseButtonEvent(0, false);
+  SimulateFrame();
+  EXPECT_TRUE(timeline_.get_copied_track_name_for_test().empty());
+
+  // Center the toast over the label resizer: dragging does not resize labels.
+  io.DisplaySize.x = initial_label_width * 2.0f;
+  SimulateFrame();
+  const ImRect resizer_toast_rect = timeline_.get_bounds_toast_rect_for_test();
+  ASSERT_TRUE(resizer_toast_rect.Contains(
+      ImVec2(initial_label_width, resizer_toast_rect.GetCenter().y)));
+  io.MousePos = ImVec2(initial_label_width, resizer_toast_rect.GetCenter().y);
+  SimulateFrame();
+  EXPECT_NE(ImGui::GetMouseCursor(), ImGuiMouseCursor_ResizeEW);
+  io.AddMouseButtonEvent(0, true);
+  SimulateFrame();
+  io.MousePos =
+      ImVec2(initial_label_width + 25.0f, resizer_toast_rect.GetCenter().y);
+  SimulateFrame();
+  io.AddMouseButtonEvent(0, false);
+  SimulateFrame();
+  EXPECT_FLOAT_EQ(timeline_.GetLabelWidth(), initial_label_width);
+}
+
+TEST_F(RealTimelineImGuiFixture,
+       ClickingUndoOverCounterTrackDoesNotSelectCounterOrClearEvent) {
+  FlameChartTimelineData data;
+  data.entry_levels = {0};
+  data.entry_total_times = {100.0};
+  data.entry_self_times = {100.0};
+  data.entry_start_times = {0.0};
+  data.entry_names = {"event"};
+  data.groups = {
+      {.type = Group::Type::kFlame,
+       .name = "Process A",
+       .start_level = 0,
+       .nesting_level = kProcessNestingLevel,
+       .expanded = true,
+       .parent_index = -1,
+       .child_indices = {1},
+       .has_children = true},
+      {.type = Group::Type::kCounter,
+       .name = "Counter 1",
+       .start_level = 1,
+       .nesting_level = kThreadNestingLevel,
+       .expanded = true,
+       .parent_index = 0}};
+  CounterData counter_data;
+  counter_data.timestamps = {0.0, 100.0};
+  counter_data.values = {5.0, 5.0};
+  counter_data.min_value = 0.0;
+  counter_data.max_value = 10.0;
+  data.counter_data_by_group_index[1] = std::move(counter_data);
+  data.level_offsets = {0, 1, 1};
+  data.level_event_indices = {0};
+  timeline_.set_track_management_enabled(true);
+  timeline_.SetTimelineData(std::move(data));
+  timeline_.SetVisibleRange({0.0, 100.0});
+
+  SimulateFrame();
+
+  ImGuiIO& io = ImGui::GetIO();
+  io.MousePos = ImVec2(PinButtonCenterX(timeline_.GetLabelWidth()), 75.0f);
+  SimulateFrame();
+  io.AddMouseButtonEvent(0, true);
+  SimulateFrame();
+  io.AddMouseButtonEvent(0, false);
+  SimulateFrame();
+  ASSERT_TRUE(timeline_.has_pending_undo_action_for_test());
+
+  ImGui::NewFrame();
+  timeline_.Draw();
+  ImGuiWindow* counter_window = FindWindowContaining("TimelineChild_Counter 1_1");
+  ASSERT_NE(counter_window, nullptr);
+  const float counter_mid_y =
+      counter_window->Pos.y + counter_window->Size.y * 0.5f;
+  const float undo_bottom_offset =
+      io.DisplaySize.y -
+      timeline_.get_undo_button_rect_for_test().GetCenter().y;
+  ImGui::EndFrame();
+
+  // Vertically align the Undo button on top of the counter track.
+  io.DisplaySize.y = counter_mid_y + undo_bottom_offset;
+  SimulateFrame();
+  const ImVec2 undo_center =
+      timeline_.get_undo_button_rect_for_test().GetCenter();
+  const ImRect counter_rect(
+      counter_window->Pos,
+      ImVec2(counter_window->Pos.x + counter_window->Size.x,
+             counter_window->Pos.y + counter_window->Size.y));
+  ASSERT_TRUE(counter_rect.Contains(undo_center));
+
+  timeline_.set_selected_event_index_for_test(0);
+  io.MousePos = undo_center;
+  SimulateFrame();
+  io.AddMouseButtonEvent(0, true);
+  SimulateFrame();
+  io.AddMouseButtonEvent(0, false);
+  SimulateFrame();
+
+  EXPECT_FALSE(timeline_.pinned_track_names_.contains("Process A"));
+  EXPECT_EQ(timeline_.selected_event_index(), 0);
+  EXPECT_EQ(timeline_.selected_counter_index(), -1);
+}
+
+TEST_F(RealTimelineImGuiFixture, ReleasingDragOverUndoDoesNotTriggerUndo) {
+  FlameChartTimelineData data;
+  data.entry_levels = {0};
+  data.entry_total_times = {10.0};
+  data.entry_self_times = {10.0};
+  data.entry_start_times = {0.0};
+  data.entry_names = {"event"};
+  data.groups = {
+      {Group::Type::kFlame, "Process A", "", 0, kProcessNestingLevel, true}};
+  data.level_offsets = {0, 1};
+  data.level_event_indices = {0};
+  timeline_.set_track_management_enabled(true);
+  timeline_.SetTimelineData(data);
+
+  SimulateFrame();
+
+  ImGuiIO& io = ImGui::GetIO();
+  io.MousePos = ImVec2(PinButtonCenterX(timeline_.GetLabelWidth()), 75.0f);
+  SimulateFrame();
+  io.AddMouseButtonEvent(0, true);
+  SimulateFrame();
+  io.AddMouseButtonEvent(0, false);
+  SimulateFrame();
+  ASSERT_TRUE(timeline_.has_pending_undo_action_for_test());
+
+  // Disable ImGui's drag-distance filter so this exercises the active-drag
+  // and press-origination guards rather than distance thresholding.
+  io.MouseDragThreshold = 1000.0f;
+  const ImRect toast_rect = timeline_.get_bounds_toast_rect_for_test();
+  const ImRect undo_rect = timeline_.get_undo_button_rect_for_test();
+  io.MousePos = ImVec2(toast_rect.Max.x + 4.0f, toast_rect.GetCenter().y);
+  SimulateFrame();
+  io.AddMouseButtonEvent(0, true);
+  SimulateFrame();
+  io.MousePos = undo_rect.GetCenter();
+  SimulateFrame();
+  EXPECT_NE(ImGui::GetMouseCursor(), ImGuiMouseCursor_Hand);
+  io.AddMouseButtonEvent(0, false);
+  SimulateFrame();
+
+  EXPECT_TRUE(timeline_.pinned_track_names_.contains("Process A"));
+  EXPECT_TRUE(timeline_.has_pending_undo_action_for_test());
+}
+
+TEST_F(RealTimelineImGuiFixture,
+       PressingJustOutsideUndoWithinDragThresholdDoesNotTriggerUndo) {
+  FlameChartTimelineData data;
+  data.entry_levels = {0};
+  data.entry_total_times = {10.0};
+  data.entry_self_times = {10.0};
+  data.entry_start_times = {0.0};
+  data.entry_names = {"event"};
+  data.groups = {
+      {Group::Type::kFlame, "Process A", "", 0, kProcessNestingLevel, true}};
+  data.level_offsets = {0, 1};
+  data.level_event_indices = {0};
+  timeline_.set_track_management_enabled(true);
+  timeline_.SetTimelineData(data);
+
+  SimulateFrame();
+
+  ImGuiIO& io = ImGui::GetIO();
+  io.MousePos = ImVec2(PinButtonCenterX(timeline_.GetLabelWidth()), 75.0f);
+  SimulateFrame();
+  io.AddMouseButtonEvent(0, true);
+  SimulateFrame();
+  io.AddMouseButtonEvent(0, false);
+  SimulateFrame();
+  ASSERT_TRUE(timeline_.has_pending_undo_action_for_test());
+
+  const ImRect toast_rect = timeline_.get_bounds_toast_rect_for_test();
+  const ImRect undo_rect = timeline_.get_undo_button_rect_for_test();
+  const ImVec2 outside_pos(undo_rect.Min.x - 2.0f, undo_rect.GetCenter().y);
+  const ImVec2 inside_pos(undo_rect.Min.x + 2.0f, undo_rect.GetCenter().y);
+  ASSERT_TRUE(toast_rect.Contains(outside_pos));
+  ASSERT_FALSE(undo_rect.Contains(outside_pos));
+  ASSERT_TRUE(undo_rect.Contains(inside_pos));
+  ASSERT_LT(inside_pos.x - outside_pos.x, io.MouseDragThreshold);
+
+  // Pressing just outside Undo (within MouseDragThreshold) and releasing inside
+  // Undo must not trigger Undo.
+  io.MousePos = outside_pos;
+  SimulateFrame();
+  io.AddMouseButtonEvent(0, true);
+  SimulateFrame();
+  io.MousePos = inside_pos;
+  SimulateFrame();
+  EXPECT_NE(ImGui::GetMouseCursor(), ImGuiMouseCursor_Hand);
+  io.AddMouseButtonEvent(0, false);
+  SimulateFrame();
+
+  EXPECT_TRUE(timeline_.pinned_track_names_.contains("Process A"));
+  EXPECT_TRUE(timeline_.has_pending_undo_action_for_test());
+}
+
+TEST_F(RealTimelineImGuiFixture,
+       PinClickSpawningUndoUnderCursorDoesNotImmediatelyUndoOnRelease) {
+  FlameChartTimelineData data;
+  data.entry_levels = {0};
+  data.entry_total_times = {10.0};
+  data.entry_self_times = {10.0};
+  data.entry_start_times = {0.0};
+  data.entry_names = {"event"};
+  data.groups = {
+      {Group::Type::kFlame, "Process A", "", 0, kProcessNestingLevel, true}};
+  data.level_offsets = {0, 1};
+  data.level_event_indices = {0};
+  timeline_.set_track_management_enabled(true);
+  timeline_.SetTimelineData(data);
+
+  SimulateFrame();
+
+  // First measure where the Undo button lands relative to the viewport so we
+  // can size a small viewport whose Undo button spawns directly under the Pin
+  // button cursor.
+  ImGuiIO& io = ImGui::GetIO();
+  const ImVec2 pin_pos(PinButtonCenterX(timeline_.GetLabelWidth()), 75.0f);
+  io.MousePos = pin_pos;
+  SimulateFrame();
+  io.AddMouseButtonEvent(0, true);
+  SimulateFrame();
+  io.AddMouseButtonEvent(0, false);
+  SimulateFrame();
+  ASSERT_TRUE(timeline_.has_pending_undo_action_for_test());
+
+  const ImRect measured_undo = timeline_.get_undo_button_rect_for_test();
+  const float undo_center_offset_from_viewport_center_x =
+      measured_undo.GetCenter().x - io.DisplaySize.x * 0.5f;
+  const float undo_center_offset_from_viewport_bottom_y =
+      io.DisplaySize.y - measured_undo.GetCenter().y;
+
+  // Reset state and resize viewport so clicking Pin spawns the Undo button
+  // directly beneath `pin_pos`.
+  timeline_.pinned_track_names_.clear();
+  timeline_.ResetForNewDataset();
+  timeline_.SetTimelineData(data);
+  io.DisplaySize.x =
+      (pin_pos.x - undo_center_offset_from_viewport_center_x) * 2.0f;
+  io.DisplaySize.y = pin_pos.y + undo_center_offset_from_viewport_bottom_y;
+  io.MousePos = ImVec2(-1000.0f, -1000.0f);
+  io.DeltaTime = kActionableToastDurationSeconds + 1.0f;
+  SimulateFrame();
+  io.DeltaTime = 0.1f;
+
+  // Press Pin (PressedOnClick spawns toast immediately on mouse-down), then
+  // release at the same cursor position: Undo must NOT fire.
+  io.MousePos = pin_pos;
+  SimulateFrame();
+  io.AddMouseButtonEvent(0, true);
+  SimulateFrame();
+  ASSERT_TRUE(timeline_.pinned_track_names_.contains("Process A"));
+  ASSERT_TRUE(timeline_.has_pending_undo_action_for_test());
+  ASSERT_TRUE(timeline_.get_undo_button_rect_for_test().Contains(pin_pos));
+
+  io.AddMouseButtonEvent(0, false);
+  SimulateFrame();
+
+  EXPECT_TRUE(timeline_.pinned_track_names_.contains("Process A"));
+  EXPECT_TRUE(timeline_.has_pending_undo_action_for_test());
+}
+
+TEST_F(RealTimelineImGuiFixture,
+       SameFrameCopyToastExpiryKeepsStackedBoundsUndoClickable) {
+  FlameChartTimelineData data;
+  data.entry_levels = {0};
+  data.entry_total_times = {10.0};
+  data.entry_self_times = {10.0};
+  data.entry_start_times = {0.0};
+  data.entry_names = {"event"};
+  data.groups = {
+      {Group::Type::kFlame, "Process A", "", 0, kProcessNestingLevel, true}};
+  data.level_offsets = {0, 1};
+  data.level_event_indices = {0};
+  timeline_.set_track_management_enabled(true);
+  timeline_.SetTimelineData(data);
+
+  SimulateFrame();
+
+  // Pin Process A to show the Undo snackbar, then right-click its label to
+  // stack it above the copy toast.
+  ImGuiIO& io = ImGui::GetIO();
+  io.MousePos = ImVec2(PinButtonCenterX(timeline_.GetLabelWidth()), 75.0f);
+  SimulateFrame();
+  io.AddMouseButtonEvent(0, true);
+  SimulateFrame();
+  io.AddMouseButtonEvent(0, false);
+  SimulateFrame();
+
+  io.MousePos = ImVec2(80.0f, 75.0f);
+  SimulateFrame();
+  io.AddMouseButtonEvent(ImGuiMouseButton_Right, true);
+  SimulateFrame();
+  io.AddMouseButtonEvent(ImGuiMouseButton_Right, false);
+  SimulateFrame();
+  ASSERT_GT(timeline_.get_copy_notification_timer_for_test(), 0.0f);
+
+  const ImVec2 stacked_undo_center =
+      timeline_.get_undo_button_rect_for_test().GetCenter();
+
+  // Press on the stacked Undo button while both toasts are active, advancing
+  // the copy toast timer so it sits just above 0.0f.
+  io.MousePos = stacked_undo_center;
+  const float remaining_copy_time =
+      timeline_.get_copy_notification_timer_for_test();
+  io.DeltaTime = remaining_copy_time - 0.05f;
+  SimulateFrame();
+  ASSERT_GT(timeline_.get_copy_notification_timer_for_test(), 0.0f);
+
+  io.DeltaTime = 0.01f;
+  io.AddMouseButtonEvent(0, true);
+  SimulateFrame();
+  ASSERT_GT(timeline_.get_copy_notification_timer_for_test(), 0.0f);
+
+  // Release on the exact frame the copy toast expires: BoundsToastOffset must
+  // match IsMouseOverToast() so the stacked Undo click still succeeds.
+  io.DeltaTime = 0.1f;
+  io.AddMouseButtonEvent(0, false);
+  SimulateFrame();
+
+  EXPECT_LE(timeline_.get_copy_notification_timer_for_test(), 0.0f);
+  EXPECT_FALSE(timeline_.pinned_track_names_.contains("Process A"));
+  EXPECT_FALSE(timeline_.has_pending_undo_action_for_test());
+}
+
+TEST_F(RealTimelineImGuiFixture, ToastSuppressesTimelinePanDragUnderneath) {
+  FlameChartTimelineData data;
+  data.entry_levels = {0};
+  data.entry_total_times = {100.0};
+  data.entry_self_times = {100.0};
+  data.entry_start_times = {0.0};
+  data.entry_names = {"event"};
+  data.groups = {
+      {Group::Type::kFlame, "Process A", "", 0, kProcessNestingLevel, true}};
+  data.level_offsets = {0, 1};
+  data.level_event_indices = {0};
+  timeline_.set_track_management_enabled(true);
+  timeline_.set_mouse_mode(MouseMode::kPan);
+  timeline_.SetTimelineData(data);
+  timeline_.SetVisibleRange({20.0, 80.0});
+
+  SimulateFrame();
+
+  ImGuiIO& io = ImGui::GetIO();
+  io.MousePos = ImVec2(PinButtonCenterX(timeline_.GetLabelWidth()), 75.0f);
+  SimulateFrame();
+  io.AddMouseButtonEvent(0, true);
+  SimulateFrame();
+  io.AddMouseButtonEvent(0, false);
+  SimulateFrame();
+  ASSERT_TRUE(timeline_.has_pending_undo_action_for_test());
+
+  const ImRect toast_rect = timeline_.get_bounds_toast_rect_for_test();
+  const ImVec2 drag_start(toast_rect.Min.x + 8.0f, toast_rect.GetCenter().y);
+  ASSERT_GT(drag_start.x, timeline_.GetLabelWidth());
+  const TimeRange range_before = timeline_.visible_range();
+
+  io.MousePos = drag_start;
+  SimulateFrame();
+  io.AddMouseButtonEvent(0, true);
+  SimulateFrame();
+  io.MousePos = ImVec2(drag_start.x + 50.0f, drag_start.y);
+  SimulateFrame();
+  io.AddMouseButtonEvent(0, false);
+  SimulateFrame();
+
+  EXPECT_EQ(timeline_.visible_range(), range_before);
+}
+
+TEST_F(RealTimelineImGuiFixture, ResetForNewDatasetClearsPendingUndoAction) {
+  FlameChartTimelineData data;
+  data.entry_levels = {0};
+  data.entry_total_times = {10.0};
+  data.entry_self_times = {10.0};
+  data.entry_start_times = {0.0};
+  data.entry_names = {"event"};
+  data.groups = {
+      {Group::Type::kFlame, "Process A", "", 0, kProcessNestingLevel, true}};
+  data.level_offsets = {0, 1};
+  data.level_event_indices = {0};
+  timeline_.set_track_management_enabled(true);
+  timeline_.SetTimelineData(data);
+
+  SimulateFrame();
+
+  ImGuiIO& io = ImGui::GetIO();
+  io.MousePos = ImVec2(PinButtonCenterX(timeline_.GetLabelWidth()), 75.0f);
+  SimulateFrame();
+  io.AddMouseButtonEvent(0, true);
+  SimulateFrame();
+  io.AddMouseButtonEvent(0, false);
+  SimulateFrame();
+  ASSERT_TRUE(timeline_.has_pending_undo_action_for_test());
+
+  timeline_.ResetForNewDataset();
+  EXPECT_FALSE(timeline_.has_pending_undo_action_for_test());
 }
 
 TEST_F(RealTimelineImGuiFixture,
@@ -16780,8 +18267,7 @@ TEST_F(MockTimelineImGuiFixture, Draw_ZeroTrackOffsetsHandledSafely) {
   ImGui::EndFrame();
 }
 
-TEST_F(MockTimelineImGuiFixture,
-       DrawButtons_ZeroHeightHandledSafely) {
+TEST_F(MockTimelineImGuiFixture, DrawButtons_ZeroHeightHandledSafely) {
   FlameChartTimelineData data;
   Group group;
   group.name = "Test Track";
@@ -19315,12 +20801,11 @@ TEST(TimelineTest, CompactTimelineDataSkipsFullLoadsAndCompactsOverviews) {
   EXPECT_TRUE(timeline.is_level_raw_events_compacted_for_test(0));
 
   bool fetch_requested = false;
-  timeline.set_event_callback(
-      [&](absl::string_view type, const EventData&) {
-        if (type == kFetchData) {
-          fetch_requested = true;
-        }
-      });
+  timeline.set_event_callback([&](absl::string_view type, const EventData&) {
+    if (type == kFetchData) {
+      fetch_requested = true;
+    }
+  });
   timeline.set_data_time_range({0.0, 5000.0});
   timeline.set_fetched_data_time_range({0.0, 5000.0});
   timeline.set_is_incremental_loading(false);
@@ -19477,28 +20962,26 @@ TEST(TimelineTest,
   EXPECT_EQ(timeline.timeline_data().entry_start_times.size(), 3u);
 
   int fetch_count = 0;
-  timeline.set_event_callback(
-      [&](absl::string_view type, const EventData&) {
-        if (type == kFetchData) {
-          ++fetch_count;
-          // Simulate serving a narrow zoomed-in slice where "host1 CPU" is
-          // subsequently expanded by the user.
-          FlameChartTimelineData zoomed_data =
-              make_overview_data(/*cpu_expanded=*/true);
-          zoomed_data.entry_names.push_back("fine_op_2");
-          zoomed_data.entry_levels.push_back(0);
-          zoomed_data.entry_start_times.push_back(100.0);
-          zoomed_data.entry_total_times.push_back(50.0);
-          zoomed_data.entry_self_times.push_back(50.0);
-          zoomed_data.entry_event_ids.push_back(4);
-          zoomed_data.level_offsets = {0, 3, 4};
-          zoomed_data.level_event_indices = {0, 3, 1, 2};
-          timeline.UpdateTimelineData(
-              [&]() { return std::move(zoomed_data); });
-          timeline.set_fetched_data_time_range({0.0, 1000.0});
-          timeline.set_is_incremental_loading(false);
-        }
-      });
+  timeline.set_event_callback([&](absl::string_view type, const EventData&) {
+    if (type == kFetchData) {
+      ++fetch_count;
+      // Simulate serving a narrow zoomed-in slice where "host1 CPU" is
+      // subsequently expanded by the user.
+      FlameChartTimelineData zoomed_data =
+          make_overview_data(/*cpu_expanded=*/true);
+      zoomed_data.entry_names.push_back("fine_op_2");
+      zoomed_data.entry_levels.push_back(0);
+      zoomed_data.entry_start_times.push_back(100.0);
+      zoomed_data.entry_total_times.push_back(50.0);
+      zoomed_data.entry_self_times.push_back(50.0);
+      zoomed_data.entry_event_ids.push_back(4);
+      zoomed_data.level_offsets = {0, 3, 4};
+      zoomed_data.level_event_indices = {0, 3, 1, 2};
+      timeline.UpdateTimelineData([&]() { return std::move(zoomed_data); });
+      timeline.set_fetched_data_time_range({0.0, 1000.0});
+      timeline.set_is_incremental_loading(false);
+    }
+  });
 
   // 1. Zoom in to [0, 300]: PrepareForFilteredRefetch() stashes the full
   // overview when UpdateTimelineData runs.
@@ -19811,9 +21294,9 @@ TEST_F(RealTimelineImGuiFixture,
   const float duration_based_right_px =
       shader_delta_us(long_inst[0], long_inst[1]) * px_per_us +
       static_cast<float>(kLongDur) * px_per_us;
-  EXPECT_GT(std::abs(duration_based_right_px -
-                     cpu_edge_px(kLongStart + kLongDur)),
-            1.0);
+  EXPECT_GT(
+      std::abs(duration_based_right_px - cpu_edge_px(kLongStart + kLongDur)),
+      1.0);
 
   // The GPU batch draws both slices, so instanced mode omits both 4-vertex
   // CPU rectangles. No slice falls back to a CPU rectangle.
@@ -20546,41 +22029,41 @@ TEST_F(TrackReorderTest, ReorderingInsideHiddenSection) {
 TEST_F(TrackReorderTest, HiddenProcessDoesNotPreemptVisibleProcessInMinimap) {
   timeline_.set_minimap_enabled(true);
   timeline_.set_track_management_enabled(true);
-  FlameChartTimelineData data = BuildMinimapTestData(
-      {{.name = "P_hidden",
-        .start_level = 0,
-        .nesting_level = kProcessNestingLevel,
-        .expanded = true,
-        .has_children = true},
-       {.name = "Regions",
-        .start_level = 0,
-        .nesting_level = 2,
-        .expanded = true},
-       {.name = "L_hidden",
-        .start_level = 1,
-        .nesting_level = 2,
-        .expanded = true},
-       {.name = "P_visible",
-        .start_level = 2,
-        .nesting_level = kProcessNestingLevel,
-        .expanded = true,
-        .has_children = true},
-       {.name = "Regions",
-        .start_level = 2,
-        .nesting_level = 2,
-        .expanded = true},
-       {.name = "L_visible",
-        .start_level = 3,
-        .nesting_level = 2,
-        .expanded = true}},
-      {
-          {},
-          {{"hidden_reg", 0.0, 100.0}},
-          {{"hidden_lane", 0.0, 50.0}},
-          {},
-          {{"visible_reg", 0.0, 100.0}},
-          {{"visible_lane", 50.0, 50.0}},
-      });
+  FlameChartTimelineData data =
+      BuildMinimapTestData({{.name = "P_hidden",
+                             .start_level = 0,
+                             .nesting_level = kProcessNestingLevel,
+                             .expanded = true,
+                             .has_children = true},
+                            {.name = "Regions",
+                             .start_level = 0,
+                             .nesting_level = 2,
+                             .expanded = true},
+                            {.name = "L_hidden",
+                             .start_level = 1,
+                             .nesting_level = 2,
+                             .expanded = true},
+                            {.name = "P_visible",
+                             .start_level = 2,
+                             .nesting_level = kProcessNestingLevel,
+                             .expanded = true,
+                             .has_children = true},
+                            {.name = "Regions",
+                             .start_level = 2,
+                             .nesting_level = 2,
+                             .expanded = true},
+                            {.name = "L_visible",
+                             .start_level = 3,
+                             .nesting_level = 2,
+                             .expanded = true}},
+                           {
+                               {},
+                               {{"hidden_reg", 0.0, 100.0}},
+                               {{"hidden_lane", 0.0, 50.0}},
+                               {},
+                               {{"visible_reg", 0.0, 100.0}},
+                               {{"visible_lane", 50.0, 50.0}},
+                           });
 
   std::vector<EventData> minimap_updates;
   timeline_.set_event_callback(
@@ -20612,19 +22095,19 @@ TEST_F(TrackReorderTest, HiddenProcessDoesNotPreemptVisibleProcessInMinimap) {
 
 TEST_F(TrackReorderTest, TopmostTrackWinsForSpecialMinimapRibbons) {
   timeline_.set_minimap_enabled(true);
-  FlameChartTimelineData data = BuildMinimapTestData(
-      {{.name = "Regions",
-        .start_level = 0,
-        .nesting_level = 1,
-        .expanded = true},
-       {.name = "Regions",
-        .start_level = 1,
-        .nesting_level = 1,
-        .expanded = true}},
-      {
-          {{"reg_top", 0.0, 50.0}},
-          {{"reg_bottom", 50.0, 50.0}},
-      });
+  FlameChartTimelineData data =
+      BuildMinimapTestData({{.name = "Regions",
+                             .start_level = 0,
+                             .nesting_level = 1,
+                             .expanded = true},
+                            {.name = "Regions",
+                             .start_level = 1,
+                             .nesting_level = 1,
+                             .expanded = true}},
+                           {
+                               {{"reg_top", 0.0, 50.0}},
+                               {{"reg_bottom", 50.0, 50.0}},
+                           });
 
   std::vector<EventData> minimap_updates;
   timeline_.set_event_callback(
@@ -20655,9 +22138,8 @@ TEST_F(TrackReorderTest, TopmostTrackWinsForSpecialMinimapRibbons) {
   const auto& regions_after = std::any_cast<const std::vector<EventData>&>(
       minimap_updates.back().at("regions"));
   ASSERT_FALSE(regions_after.empty());
-  EXPECT_EQ(
-      std::any_cast<std::string>(regions_after[0].at(kEventSelectedName)),
-      "reg_bottom");
+  EXPECT_EQ(std::any_cast<std::string>(regions_after[0].at(kEventSelectedName)),
+            "reg_bottom");
 }
 
 TEST(TimelineTest,

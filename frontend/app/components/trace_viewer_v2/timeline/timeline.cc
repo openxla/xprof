@@ -1006,10 +1006,9 @@ struct IconButtonState {
 // standard hover delay.
 IconButtonState TrackIconButton(
     const char* id, Pixel row_height, bool active, absl::string_view tooltip,
-    ImU32 foreground_color,
-    absl::FunctionRef<float(ImGuiID, bool)> hover_fade,
-    Pixel hit_offset_x = 0.0f,
-    std::optional<Pixel> hit_width = std::nullopt) {
+    ImU32 foreground_color, absl::FunctionRef<float(ImGuiID, bool)> hover_fade,
+    Pixel hit_offset_x = 0.0f, std::optional<Pixel> hit_width = std::nullopt,
+    bool interactive = true) {
   IconButtonState state;
   const ImVec2 cursor = ImGui::GetCursorScreenPos();
   const Pixel button_height = std::min(row_height, kTrackIconButtonSize);
@@ -1018,15 +1017,23 @@ IconButtonState TrackIconButton(
   state.center = ImVec2(min.x + kTrackIconButtonSize * 0.5f,
                         std::floor(cursor.y + row_height * 0.5f));
   ImGui::SetCursorScreenPos(ImVec2(min.x + hit_offset_x, min.y));
-  ImGui::PushItemFlag(ImGuiItemFlags_NoNav, true);
   const ImVec2 button_size(hit_width.value_or(kTrackIconButtonSize),
                            button_height);
-  state.clicked = ImGui::InvisibleButton(
-      id, button_size, ImGuiButtonFlags_PressedOnClick);
-  ImGui::PopItemFlag();
-  state.hovered = ImGui::IsItemHovered();
-  const bool pressed = ImGui::IsItemActive();
-  state.emphasis = hover_fade(ImGui::GetItemID(), state.hovered);
+  bool pressed = false;
+  ImGuiID item_id = 0;
+  if (interactive) {
+    ImGui::PushItemFlag(ImGuiItemFlags_NoNav, true);
+    state.clicked = ImGui::InvisibleButton(
+        id, button_size, ImGuiButtonFlags_PressedOnClick);
+    ImGui::PopItemFlag();
+    state.hovered = ImGui::IsItemHovered();
+    pressed = ImGui::IsItemActive();
+    item_id = ImGui::GetItemID();
+  } else {
+    ImGui::Dummy(button_size);
+    item_id = ImGui::GetID(id);
+  }
+  state.emphasis = hover_fade(item_id, state.hovered);
 
   ImDrawList* const draw_list = ImGui::GetWindowDrawList();
   const Pixel radius = button_height * 0.5f;
@@ -1055,6 +1062,79 @@ ImU32 TrackIconColor(const IconButtonState& state, bool active,
   return WithOpacity(
       foreground_color,
       kTrackMutedTextOpacity + (1.0f - kTrackMutedTextOpacity) * emphasis);
+}
+
+// Screen-space rectangles for a bottom-centered notification toast and its
+// optional "Undo" action button.
+struct ToastLayout {
+  ImRect toast_rect;
+  std::optional<ImRect> undo_button_rect;
+};
+
+ToastLayout CalculateToastLayout(absl::string_view message, Pixel base_y_offset,
+                                 bool has_undo = false) {
+  const ImGuiViewport* main_viewport = ImGui::GetMainViewport();
+  const ImVec2 text_size =
+      ImGui::CalcTextSize(message.data(), message.data() + message.size());
+  Pixel width = text_size.x + kToastPaddingX * 2.0f;
+  const Pixel height = text_size.y + kToastPaddingY * 2.0f;
+  ImVec2 undo_size(0.0f, 0.0f);
+  if (has_undo) {
+    const absl::string_view undo_label(kUndoLabel);
+    undo_size = ImGui::CalcTextSize(undo_label.data(),
+                                    undo_label.data() + undo_label.size());
+    width = kToastPaddingX + text_size.x + kToastActionSpacing + undo_size.x +
+            kToastButtonPaddingX * 2.0f + kToastRightPaddingWithAction;
+  }
+
+  const ImVec2 toast_pos(
+      main_viewport->Pos.x + (main_viewport->Size.x - width) * 0.5f,
+      main_viewport->Pos.y + main_viewport->Size.y - height - base_y_offset);
+  ToastLayout layout{
+      .toast_rect = ImRect(toast_pos,
+                           ImVec2(toast_pos.x + width, toast_pos.y + height)),
+  };
+  if (has_undo) {
+    const Pixel button_min_x =
+        toast_pos.x + kToastPaddingX + text_size.x + kToastActionSpacing;
+    const Pixel button_min_y =
+        toast_pos.y + kToastPaddingY - kToastButtonPaddingY;
+    layout.undo_button_rect = ImRect(
+        ImVec2(button_min_x, button_min_y),
+        ImVec2(button_min_x + undo_size.x + kToastButtonPaddingX * 2.0f,
+               button_min_y + undo_size.y + kToastButtonPaddingY * 2.0f));
+  }
+  return layout;
+}
+
+absl::string_view TrackManagementNotificationPrefix(
+    internal::TrackManagementActionType action_type) {
+  switch (action_type) {
+    case internal::TrackManagementActionType::kPin:
+      return kPinnedProcessNotificationPrefix;
+    case internal::TrackManagementActionType::kUnpin:
+      return kUnpinnedProcessNotificationPrefix;
+    case internal::TrackManagementActionType::kHide:
+      return kHiddenProcessNotificationPrefix;
+    case internal::TrackManagementActionType::kUnhide:
+      return kUnhiddenProcessNotificationPrefix;
+  }
+  return "";
+}
+
+internal::TrackManagementActionType InvertTrackManagementAction(
+    internal::TrackManagementActionType action_type) {
+  switch (action_type) {
+    case internal::TrackManagementActionType::kPin:
+      return internal::TrackManagementActionType::kUnpin;
+    case internal::TrackManagementActionType::kUnpin:
+      return internal::TrackManagementActionType::kPin;
+    case internal::TrackManagementActionType::kHide:
+      return internal::TrackManagementActionType::kUnhide;
+    case internal::TrackManagementActionType::kUnhide:
+      return internal::TrackManagementActionType::kHide;
+  }
+  return action_type;
 }
 
 // Checks if a group is one of the virtual headers (Hidden or All).
@@ -4278,6 +4358,10 @@ void Timeline::ResetForNewDataset() {
   group_accent_colors_.clear();
   counter_track_colors_.clear();
   copied_track_group_index_ = -1;
+  pending_undo_action_.reset();
+  is_mouse_over_toast_ = false;
+  is_undo_button_pressed_ = false;
+  suppress_deselection_until_mouse_release_ = false;
   layout_transition_ = LayoutTransition();
   animate_next_layout_ = false;
   chevron_openness_.clear();
@@ -4324,7 +4408,12 @@ void Timeline::Draw() {
   hovered_group_index_ = -1;
   hovered_bundle_ = -1;
   hovered_counter_value_ = 0.0;
-  event_clicked_this_frame_ = false;
+  is_mouse_over_toast_ = IsMouseOverToast();
+  event_clicked_this_frame_ = is_mouse_over_toast_;
+  // Snapshot drag state before per-frame handlers clear it on mouse release so
+  // ending a drag over the toast's Undo button cannot trigger an undo.
+  const bool had_active_pointer_drag =
+      is_dragging_ || is_resizing_label_column_ || is_dragging_track();
   if (ImGui::IsMouseClicked(0)) close_button_pressed_ = false;
   bool is_resizer_hovered = false;
   bool needs_layout_update = false;
@@ -4539,19 +4628,24 @@ void Timeline::Draw() {
     ImGui::Dummy(ImVec2(content_region_avail_width, 1.0f));
 
     // Handle label resizing manually since we removed the table
+    const ImVec2 resizer_size(kSplitterWidth, group_offsets_.back());
     ImGui::SetCursorPos(ImVec2(
         tracks_start_pos.x + label_width_ - kSplitterOffset,
         tracks_start_pos.y));
-    ImGui::InvisibleButton("##LabelResizer",
-                           ImVec2(kSplitterWidth, group_offsets_.back()));
-    if (ImGui::IsItemActive()) {
-      label_width_ += ImGui::GetIO().MouseDelta.x;
-      label_width_ = std::max(10.0f, label_width_);
-      is_resizing_label_column_ = true;
+    if (!is_mouse_over_toast_ || is_resizing_label_column_) {
+      ImGui::InvisibleButton("##LabelResizer", resizer_size);
+      if (ImGui::IsItemActive()) {
+        label_width_ += ImGui::GetIO().MouseDelta.x;
+        label_width_ = std::max(10.0f, label_width_);
+        is_resizing_label_column_ = true;
+      } else {
+        is_resizing_label_column_ = false;
+      }
+      is_resizer_hovered = !is_mouse_over_toast_ && ImGui::IsItemHovered();
     } else {
+      ImGui::Dummy(resizer_size);
       is_resizing_label_column_ = false;
     }
-    is_resizer_hovered = ImGui::IsItemHovered();
     if (is_resizer_hovered) {
       ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeEW);
       if (!is_resizing_label_column_) {
@@ -4675,15 +4769,29 @@ void Timeline::Draw() {
 
   ImGui::EndChild();
 
-  DrawToast(absl::StrCat("Copied track name: ", copied_track_name_),
-            copy_notification_timer_, 32.0f);
-
-  float bounds_toast_offset = 32.0f;
+  // Capture before DrawToast decrements `copy_notification_timer_` so
+  // same-frame hit-testing and rendering agree on the frame the copy toast
+  // expires, while still stacking immediately if a copy toast is triggered
+  // mid-frame.
+  const Pixel bounds_toast_offset = BoundsToastOffset();
   if (copy_notification_timer_ > 0.0f) {
-    bounds_toast_offset += 48.0f;
+    DrawToast(CopyNotificationMessage(), copy_notification_timer_,
+              kToastBaseOffset);
   }
-  DrawToast(bounds_notification_message_, bounds_notification_timer_,
-            bounds_toast_offset);
+
+  const bool allow_undo_interaction =
+      !had_active_pointer_drag && !is_dragging_ && !is_resizing_label_column_ &&
+      !is_dragging_track();
+  if (DrawToast(bounds_notification_message_, bounds_notification_timer_,
+                bounds_toast_offset, pending_undo_action_.has_value(),
+                allow_undo_interaction)) {
+    if (UndoTrackManagementAction()) {
+      needs_layout_update = true;
+    }
+  } else if (bounds_notification_timer_ <= 0.0f) {
+    pending_undo_action_.reset();
+    is_undo_button_pressed_ = false;
+  }
 
   if (hovered_event_index_ != -1) {
     hovered_group_index_ = -1;
@@ -4708,8 +4816,6 @@ void Timeline::Draw() {
   ImGui::PopStyleVar();  // WindowRounding
   ImGui::End();          // Timeline viewer
 
-  SyncMinimapState();
-
   if (needs_layout_update) {
     UpdateLevelPositions(timeline_data_);
     if (redraw_callback_) redraw_callback_();
@@ -4717,6 +4823,8 @@ void Timeline::Draw() {
     // Keep rendering frames until all motion has settled.
     redraw_callback_();
   }
+
+  SyncMinimapState();
 }
 
 bool Timeline::DrawHeaderRow(const Group* group_ptr,
@@ -4760,13 +4868,16 @@ bool Timeline::DrawHeaderRow(const Group* group_ptr,
   bool hovered = false;
   if (hit_right > row_min.x && row_max.y > row_min.y) {
     ImGui::SetCursorScreenPos(row_min);
-    // Rows are pointer targets only; keyboard arrows navigate the timeline.
-    ImGui::PushItemFlag(ImGuiItemFlags_NoNav, true);
-    toggled = ImGui::InvisibleButton(
-        "##section_header",
-        ImVec2(hit_right - row_min.x, row_max.y - row_min.y));
-    ImGui::PopItemFlag();
-    hovered = ImGui::IsItemHovered();
+    const ImVec2 header_size(hit_right - row_min.x, row_max.y - row_min.y);
+    if (!is_mouse_over_toast_) {
+      // Rows are pointer targets only; keyboard arrows navigate the timeline.
+      ImGui::PushItemFlag(ImGuiItemFlags_NoNav, true);
+      toggled = ImGui::InvisibleButton("##section_header", header_size);
+      ImGui::PopItemFlag();
+      hovered = ImGui::IsItemHovered();
+    } else {
+      ImGui::Dummy(header_size);
+    }
   }
   if (toggled) {
     BeginExpandToggleMotion(header_id, *expanded);
@@ -4775,9 +4886,7 @@ bool Timeline::DrawHeaderRow(const Group* group_ptr,
   }
   // Include the Collapse/Expand All button area so the header row stays
   // highlighted while the pointer moves onto the trailing button.
-  const bool tracks_window_hovered =
-      ImGui::IsWindowHovered(ImGuiHoveredFlags_ChildWindows) && !is_dragging_ &&
-      !is_resizing_label_column_ && !is_dragging_track();
+  const bool tracks_window_hovered = IsTracksWindowHoveredForRow();
   const bool row_hovered =
       hovered || (trailing_width > 0.0f && tracks_window_hovered &&
                   ImGui::IsMouseHoveringRect(
@@ -4831,9 +4940,12 @@ bool Timeline::DrawHeaderRow(const Group* group_ptr,
     const IconButtonState btn = TrackIconButton(
         "##collapse_expand_all", row_max.y - row_min.y, /*active=*/false,
         state.all_expanded ? kCollapseAllTrackTooltip : kExpandAllTrackTooltip,
-        foreground_color, [this](ImGuiID id, bool is_hovered) {
+        foreground_color,
+        [this](ImGuiID id, bool is_hovered) {
           return HoverFade(id, is_hovered);
-        });
+        },
+        /*hit_offset_x=*/0.0f, /*hit_width=*/std::nullopt,
+        /*interactive=*/!is_mouse_over_toast_);
     {
       ScopedBodyLargeFont body_large_font;
       DrawCollapseExpandAllIcon(
@@ -4897,7 +5009,7 @@ void Timeline::CopyTrackName(int group_index) {
   traceviewer::CopyToClipboard(name);
   copied_track_name_ = name;
   copied_track_group_index_ = group_index;
-  copy_notification_timer_ = 2.0f;
+  copy_notification_timer_ = kToastDurationSeconds;
 }
 
 ImU32 Timeline::GetGroupAccentColor(int group_index) const {
@@ -5080,22 +5192,24 @@ bool Timeline::DrawTrackRow(int group_index, const ImVec2& tracks_start_pos,
   ImGui::SetCursorScreenPos(ImVec2(row_left, row_top));
   bool row_right_clicked = false;
   if (hit_right > row_left && row_height > 0.0f) {
-    // Rows are pointer targets only; keyboard arrows navigate the timeline.
-    ImGui::PushItemFlag(ImGuiItemFlags_NoNav, true);
-    row_clicked = ImGui::InvisibleButton(
-        "##track_label", ImVec2(hit_right - row_left, row_height));
-    ImGui::PopItemFlag();
-    row_hovered = ImGui::IsItemHovered();
-    row_right_clicked = ImGui::IsItemClicked(ImGuiMouseButton_Right);
-    row_hovered_for_tooltip =
-        ImGui::IsItemHovered(ImGuiHoveredFlags_ForTooltip);
+    const ImVec2 label_size(hit_right - row_left, row_height);
+    if (!is_mouse_over_toast_) {
+      // Rows are pointer targets only; keyboard arrows navigate the timeline.
+      ImGui::PushItemFlag(ImGuiItemFlags_NoNav, true);
+      row_clicked = ImGui::InvisibleButton("##track_label", label_size);
+      ImGui::PopItemFlag();
+      row_hovered = ImGui::IsItemHovered();
+      row_right_clicked = ImGui::IsItemClicked(ImGuiMouseButton_Right);
+      row_hovered_for_tooltip =
+          ImGui::IsItemHovered(ImGuiHoveredFlags_ForTooltip);
+    } else {
+      ImGui::Dummy(label_size);
+    }
   }
   // Include the icon buttons area so the row stays highlighted while the
   // pointer moves onto the pin / hide buttons or the drag handle. Rows do not
   // react to the pointer while a track is dragged over them.
-  const bool tracks_window_hovered =
-      ImGui::IsWindowHovered(ImGuiHoveredFlags_ChildWindows) && !is_dragging_ &&
-      !is_resizing_label_column_ && !is_dragging_track();
+  const bool tracks_window_hovered = IsTracksWindowHoveredForRow();
   const bool label_area_hovered =
       row_hovered ||
       (trailing_buttons_width > 0.0f && tracks_window_hovered &&
@@ -5201,12 +5315,15 @@ bool Timeline::DrawTrackRow(int group_index, const ImVec2& tracks_start_pos,
   }
   if (copied_track_group_index_ == group_index) {
     // The copy flash fades out (or, without motion, shows briefly).
-    const float flash = animations_enabled_
-                            ? std::clamp((copy_notification_timer_ -
-                                          (2.0f - kMotionCopyFlashSeconds)) /
-                                             kMotionCopyFlashSeconds,
-                                         0.0f, 1.0f)
-                            : (copy_notification_timer_ > 1.8f ? 1.0f : 0.0f);
+    const float flash =
+        animations_enabled_
+            ? std::clamp(
+                  (copy_notification_timer_ -
+                   (kToastDurationSeconds - kMotionCopyFlashSeconds)) /
+                      kMotionCopyFlashSeconds,
+                  0.0f, 1.0f)
+            : (copy_notification_timer_ > kToastDurationSeconds - 0.2f ? 1.0f
+                                                                       : 0.0f);
     if (flash > 0.0f) {
       DrawRowPill(draw_list, ImVec2(row_left, pill_top),
                   ImVec2(label_right, pill_bottom),
@@ -5367,7 +5484,7 @@ bool Timeline::HandleProcessTrackHeaderClick(
     return false;
   }
   // Releasing the mouse to drop a dragged track is not a click.
-  if (is_dragging_track()) return false;
+  if (is_dragging_track() || is_mouse_over_toast_) return false;
   // Neither is releasing a press on a close button drawn over the header.
   if (close_button_pressed_) return false;
 
@@ -5746,10 +5863,83 @@ void Timeline::EmitMouseModeChanged() {
   event_callback_(kMouseModeChanged, event_data);
 }
 
-void Timeline::ShowNavigationWarningNotification(absl::string_view message) {
+void Timeline::ShowToastNotification(
+    absl::string_view message, float duration,
+    std::optional<UndoableTrackAction> undo_action) {
   bounds_notification_message_ = std::string(message);
-  bounds_notification_timer_ = 2.0f;
+  bounds_notification_timer_ = duration;
+  pending_undo_action_ = std::move(undo_action);
+  is_undo_button_pressed_ = false;
   if (redraw_callback_) redraw_callback_();
+}
+
+void Timeline::ShowNavigationWarningNotification(absl::string_view message) {
+  // Do not let transient navigation warnings clobber an active actionable Undo
+  // snackbar.
+  if (bounds_notification_timer_ > 0.0f && pending_undo_action_.has_value()) {
+    return;
+  }
+  ShowToastNotification(message, kToastDurationSeconds);
+}
+
+void Timeline::ShowTrackManagementNotification(
+    internal::TrackManagementActionType action_type,
+    absl::string_view track_name) {
+  ShowToastNotification(
+      absl::StrCat(TrackManagementNotificationPrefix(action_type), track_name),
+      kActionableToastDurationSeconds,
+      UndoableTrackAction{action_type, std::string(track_name)});
+}
+
+bool Timeline::ApplyTrackManagementAction(
+    internal::TrackManagementActionType action_type,
+    absl::string_view track_name) {
+  switch (action_type) {
+    case internal::TrackManagementActionType::kPin:
+      // An empty section has no header row to toggle, so "Pinned" starts
+      // expanded when it gets its first process.
+      if (pinned_processes_count_ == 0) header_pinned_expanded_ = true;
+      pinned_track_names_.emplace(track_name);
+      return true;
+    case internal::TrackManagementActionType::kUnpin:
+      pinned_track_names_.erase(track_name);
+      return true;
+    case internal::TrackManagementActionType::kHide:
+      if (VisibleProcessCount() > 1) {
+        // An empty section has no header row to toggle, so "Hidden" starts
+        // collapsed when it gets its first process.
+        if (hidden_processes_count_ == 0) header_hidden_expanded_ = false;
+        hidden_track_names_.emplace(track_name);
+        return true;
+      }
+      ShowToastNotification(kCannotHideLastProcessNotification,
+                            kToastDurationSeconds);
+      return false;
+    case internal::TrackManagementActionType::kUnhide:
+      hidden_track_names_.erase(track_name);
+      return true;
+  }
+  return false;
+}
+
+bool Timeline::UndoTrackManagementAction() {
+  if (!pending_undo_action_.has_value()) return false;
+  const UndoableTrackAction action = *std::move(pending_undo_action_);
+  pending_undo_action_.reset();
+  is_undo_button_pressed_ = false;
+
+  const internal::TrackManagementActionType inverse_action =
+      InvertTrackManagementAction(action.type);
+  if (!ApplyTrackManagementAction(inverse_action, action.track_name)) {
+    return false;
+  }
+
+  ShowToastNotification(
+      absl::StrCat(TrackManagementNotificationPrefix(inverse_action),
+                   action.track_name),
+      kToastDurationSeconds);
+  minimap_schedule_dirty_ = true;
+  return true;
 }
 
 void Timeline::RevealEvent(int event_index) {
@@ -6660,19 +6850,21 @@ void Timeline::DrawEvent(int group_index, int event_index,
     bool is_hovered = false;
     // As the shapes for instant events are triangles, we need to check for
     // hover in a different way than regular events.
-    if (is_instant) {
-      // Even if the instant event is triangular, to solve the "fat finger"
-      // problem, we still want to check for hover in a rectangle around the
-      // triangle.
-      is_hovered = ImGui::IsMouseHoveringRect(
-          ImVec2(rect.left - kInstantEventChevronHalfWidth, rect.top),
-          ImVec2(rect.left + kInstantEventChevronHalfWidth,
-                 rect.top + kInstantEventChevronHeight));
-    } else {
-      is_hovered =
-          ImGui::IsMouseHoveringRect(ImVec2(rect.left, rect.top),
-                                     ImVec2(rect.right + kEventPaddingRight,
-                                            rect.bottom + kEventPaddingBottom));
+    if (!is_mouse_over_toast_) {
+      if (is_instant) {
+        // Even if the instant event is triangular, to solve the "fat finger"
+        // problem, we still want to check for hover in a rectangle around the
+        // triangle.
+        is_hovered = ImGui::IsMouseHoveringRect(
+            ImVec2(rect.left - kInstantEventChevronHalfWidth, rect.top),
+            ImVec2(rect.left + kInstantEventChevronHalfWidth,
+                   rect.top + kInstantEventChevronHeight));
+      } else {
+        is_hovered = ImGui::IsMouseHoveringRect(
+            ImVec2(rect.left, rect.top),
+            ImVec2(rect.right + kEventPaddingRight,
+                   rect.bottom + kEventPaddingBottom));
+      }
     }
 
     const Pixel corner_rounding =
@@ -7320,7 +7512,7 @@ void Timeline::DrawCounterTrack(int group_index, const CounterData& data,
                          /*thickness=*/kSelectedBorderThickness);
   }
 
-  if (ImGui::IsWindowHovered()) {
+  if (!is_mouse_over_toast_ && ImGui::IsWindowHovered()) {
     DrawCounterTooltip(group_index, data, px_per_time_unit_val, pos, height,
                        y_ratio, draw_list);
   }
@@ -7846,7 +8038,7 @@ void Timeline::DrawUtilizationAreaChart(int group_index, int start_level,
   }
 
   // Draw tooltips when hovering over the chart.
-  if (ImGui::IsWindowHovered()) {
+  if (!is_mouse_over_toast_ && ImGui::IsWindowHovered()) {
     const ImVec2 mouse_pos = ImGui::GetMousePos();
     if (mouse_pos.x >= pos.x && mouse_pos.x < pos.x + timeline_width &&
         mouse_pos.y >= pos.y && mouse_pos.y < pos.y + group_height) {
@@ -8142,7 +8334,7 @@ void Timeline::DrawSelectedTimeRange(const TimeRange& range,
     // Only draw the border if the edge of the time range is visible.
     if (time_range_x_start >= timeline_x_start) {
       bool is_hovering_start = false;
-      if (range_index.has_value() && !is_dragging_ &&
+      if (range_index.has_value() && !is_dragging_ && !is_mouse_over_toast_ &&
           std::abs(ImGui::GetMousePos().x - time_range_x_start) <=
               kSelectionEdgeThreshold &&
           ImGui::IsMouseHoveringRect(
@@ -8180,7 +8372,7 @@ void Timeline::DrawSelectedTimeRange(const TimeRange& range,
     }
     if (time_range_x_end <= timeline_x_start + timeline_width) {
       bool is_hovering_end = false;
-      if (range_index.has_value() && !is_dragging_ &&
+      if (range_index.has_value() && !is_dragging_ && !is_mouse_over_toast_ &&
           std::abs(ImGui::GetMousePos().x - time_range_x_end) <=
               kSelectionEdgeThreshold &&
           ImGui::IsMouseHoveringRect(
@@ -8318,7 +8510,8 @@ bool Timeline::DrawCloseButton(ImDrawList* draw_list, const ImVec2& button_pos,
   bool clicked = false;
   ImU32 button_color = kCloseButtonColor;
 
-  if (ImGui::IsMouseHoveringRect(button_min, button_max)) {
+  if (!is_mouse_over_toast_ &&
+      ImGui::IsMouseHoveringRect(button_min, button_max)) {
     button_color = kCloseButtonHoverColor;
     ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
     if (ImGui::IsMouseClicked(0)) {
@@ -8377,10 +8570,10 @@ bool Timeline::DrawTrackManagementButtons(int group_index, const Group& group,
                     /*hit_offset_x=*/0.0f, effective_hit_width)) {
     needs_layout_update = true;
     minimap_schedule_dirty_ = true;
-    ShowNavigationWarningNotification(
-        is_pinned
-            ? absl::StrCat(kUnpinnedProcessNotificationPrefix, group.name)
-            : absl::StrCat(kPinnedProcessNotificationPrefix, group.name));
+    ShowTrackManagementNotification(
+        is_pinned ? internal::TrackManagementActionType::kUnpin
+                  : internal::TrackManagementActionType::kPin,
+        group.name);
   }
 
   // Position and draw Hide button
@@ -8395,10 +8588,10 @@ bool Timeline::DrawTrackManagementButtons(int group_index, const Group& group,
     // old state:
     // If it WAS hidden (true), it is now UNHIDDEN.
     // If it WAS visible (false), it is now HIDDEN.
-    ShowNavigationWarningNotification(
-        is_track_hidden
-            ? absl::StrCat(kUnhiddenProcessNotificationPrefix, group.name)
-            : absl::StrCat(kHiddenProcessNotificationPrefix, group.name));
+    ShowTrackManagementNotification(
+        is_track_hidden ? internal::TrackManagementActionType::kUnhide
+                        : internal::TrackManagementActionType::kHide,
+        group.name);
   }
 
   return needs_layout_update;
@@ -8406,7 +8599,7 @@ bool Timeline::DrawTrackManagementButtons(int group_index, const Group& group,
 
 bool Timeline::IsTrackRowHovered(int group_index) const {
   // Rows do not react to the pointer while a track is dragged over them.
-  if (is_dragging_track()) return false;
+  if (is_dragging_track() || is_mouse_over_toast_) return false;
   const Pixel content_region_avail_width =
       ImGui::GetWindowWidth() - ImGui::GetStyle().ScrollbarSize;
   const Pixel row_top =
@@ -8430,25 +8623,16 @@ bool Timeline::DrawHideButton(int group_index, Pixel height,
       is_track_hidden ? kUnhideTrackTooltip : kHideTrackTooltip,
       foreground_color,
       [this](ImGuiID id, bool hovered) { return HoverFade(id, hovered); },
-      hit_offset_x, hit_width);
+      hit_offset_x, hit_width, /*interactive=*/!is_mouse_over_toast_);
 
   bool toggled = false;
   if (state.clicked) {
-    auto it = hidden_track_names_.find(group.name);
-    if (it != hidden_track_names_.end()) {
-      hidden_track_names_.erase(it);
-      toggled = true;
-    } else {
-      if (all_processes_count_ > 1) {
-        // An empty section has no header row to toggle, so "Hidden" starts
-        // collapsed when it gets its first process.
-        if (hidden_processes_count_ == 0) header_hidden_expanded_ = false;
-        hidden_track_names_.insert(group.name);
-        toggled = true;
-      } else {
-        ShowNavigationWarningNotification(kCannotHideLastProcessNotification);
-      }
-    }
+    suppress_deselection_until_mouse_release_ = true;
+    const internal::TrackManagementActionType action =
+        hidden_track_names_.contains(group.name)
+            ? internal::TrackManagementActionType::kUnhide
+            : internal::TrackManagementActionType::kHide;
+    toggled = ApplyTrackManagementAction(action, group.name);
   }
 
   // The button is only revealed on row hover, unless the track is hidden.
@@ -8474,19 +8658,15 @@ bool Timeline::DrawPinButton(int group_index, Pixel height, bool is_pinned,
       "##pin", height, is_pinned,
       is_pinned ? kUnpinTrackTooltip : kPinTrackTooltip, foreground_color,
       [this](ImGuiID id, bool hovered) { return HoverFade(id, hovered); },
-      hit_offset_x, hit_width);
+      hit_offset_x, hit_width, /*interactive=*/!is_mouse_over_toast_);
 
   bool toggled = false;
   if (state.clicked) {
-    if (is_pinned) {
-      pinned_track_names_.erase(group.name);
-    } else {
-      // An empty section has no header row to toggle, so "Pinned" starts
-      // expanded when it gets its first process.
-      if (pinned_processes_count_ == 0) header_pinned_expanded_ = true;
-      pinned_track_names_.insert(group.name);
-    }
-    toggled = true;
+    suppress_deselection_until_mouse_release_ = true;
+    const internal::TrackManagementActionType action =
+        is_pinned ? internal::TrackManagementActionType::kUnpin
+                  : internal::TrackManagementActionType::kPin;
+    toggled = ApplyTrackManagementAction(action, group.name);
   }
 
   // The button is only revealed on row hover, unless the track is pinned.
@@ -8793,7 +8973,8 @@ void Timeline::HandleEventDeselection() {
   if ((has_single_selection || has_rectangle_selection) &&
       ImGui::IsMouseReleased(0) &&
       ImGui::IsWindowHovered(ImGuiHoveredFlags_ChildWindows) &&
-      !event_clicked_this_frame_ && !close_button_pressed_) {
+      !event_clicked_this_frame_ && !close_button_pressed_ &&
+      !suppress_deselection_until_mouse_release_) {
     bool is_click = true;
     if (selection_start_pos_) {
       const float dx = ImGui::GetIO().MousePos.x - selection_start_pos_->x;
@@ -8830,11 +9011,15 @@ void Timeline::HandleEventDeselection() {
       if (redraw_callback_) redraw_callback_();
     }
   }
+  if (!ImGui::IsMouseDown(0)) {
+    suppress_deselection_until_mouse_release_ = false;
+  }
 }
 
 bool Timeline::HandleMouse() {
   const ImRect timeline_area = GetTimelineArea();
   const bool is_mouse_over_timeline =
+      !is_mouse_over_toast_ &&
       ImGui::IsMouseHoveringRect(timeline_area.Min, timeline_area.Max);
 
   if (time_range_resizing_state_.has_value()) {
@@ -8994,39 +9179,138 @@ void Timeline::HandleMouseDrag(Pixel timeline_origin_x) {
   }
 }
 
-void Timeline::DrawToast(absl::string_view message, float& timer,
-                         float base_y_offset) {
-  if (timer <= 0.0f) return;
+bool Timeline::IsTracksWindowHoveredForRow() const {
+  return ImGui::IsWindowHovered(ImGuiHoveredFlags_ChildWindows) &&
+         !is_mouse_over_toast_ && !is_dragging_ && !is_resizing_label_column_ &&
+         !is_dragging_track();
+}
 
-  timer -= ImGui::GetIO().DeltaTime;
-  if (redraw_callback_) redraw_callback_();
+ImRect Timeline::get_undo_button_rect_for_test() const {
+  if (bounds_notification_timer_ <= 0.0f || !pending_undo_action_.has_value()) {
+    return ImRect();
+  }
+  return CalculateToastLayout(bounds_notification_message_, BoundsToastOffset(),
+                              /*has_undo=*/true)
+      .undo_button_rect.value_or(ImRect());
+}
 
-  const ImGuiViewport* main_viewport = ImGui::GetMainViewport();
+ImRect Timeline::get_bounds_toast_rect_for_test() const {
+  if (bounds_notification_timer_ <= 0.0f) return ImRect();
+  return CalculateToastLayout(bounds_notification_message_, BoundsToastOffset(),
+                              pending_undo_action_.has_value())
+      .toast_rect;
+}
+
+Pixel Timeline::BoundsToastOffset() const {
+  return copy_notification_timer_ > 0.0f
+             ? kToastBaseOffset + kToastStackSpacing
+             : kToastBaseOffset;
+}
+
+std::string Timeline::CopyNotificationMessage() const {
+  return absl::StrCat(kCopiedTrackNameNotificationPrefix, copied_track_name_);
+}
+
+bool Timeline::IsMouseOverToast() const {
+  if (!ImGui::IsMousePosValid()) return false;
+  if (copy_notification_timer_ > 0.0f) {
+    const ToastLayout copy_layout = CalculateToastLayout(
+        CopyNotificationMessage(), kToastBaseOffset, /*has_undo=*/false);
+    if (ImGui::IsMouseHoveringRect(copy_layout.toast_rect.Min,
+                                   copy_layout.toast_rect.Max,
+                                   /*clip=*/false)) {
+      return true;
+    }
+  }
+  if (bounds_notification_timer_ > 0.0f) {
+    const ToastLayout bounds_layout =
+        CalculateToastLayout(bounds_notification_message_, BoundsToastOffset(),
+                             pending_undo_action_.has_value());
+    if (ImGui::IsMouseHoveringRect(bounds_layout.toast_rect.Min,
+                                   bounds_layout.toast_rect.Max,
+                                   /*clip=*/false)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool Timeline::DrawToast(absl::string_view message, float& timer,
+                         Pixel base_y_offset, bool has_undo,
+                         bool allow_undo_interaction) {
+  if (timer <= 0.0f) return false;
+
+  const ToastLayout layout =
+      CalculateToastLayout(message, base_y_offset, has_undo);
+  const ImRect& toast_rect = layout.toast_rect;
+  const bool is_toast_hovered =
+      ImGui::IsMousePosValid() &&
+      ImGui::IsMouseHoveringRect(toast_rect.Min, toast_rect.Max,
+                                 /*clip=*/false);
+
+  if (!is_toast_hovered) {
+    timer -= ImGui::GetIO().DeltaTime;
+    if (redraw_callback_) redraw_callback_();
+  } else if (timer < kToastFadeOutDurationSeconds) {
+    // Entering a toast during its fade-out restores full opacity.
+    timer = kToastFadeOutDurationSeconds;
+  }
+
   ImDrawList* draw_list = ImGui::GetForegroundDrawList();
 
-  const ImVec2 text_size =
-      ImGui::CalcTextSize(message.data(), message.data() + message.size());
-  const ImVec2 padding(16.0f, 8.0f);
-  const ImVec2 toast_size(text_size.x + padding.x * 2.0f,
-                          text_size.y + padding.y * 2.0f);
-
-  const ImVec2 toast_pos(
-      main_viewport->Pos.x + (main_viewport->Size.x - toast_size.x) * 0.5f,
-      main_viewport->Pos.y + main_viewport->Size.y - toast_size.y -
-          base_y_offset);
-
   // Fade out at the end.
-  const float alpha = std::max(0.0f, std::min(1.0f, timer * 2.0f));
+  const float alpha =
+      std::clamp(timer / kToastFadeOutDurationSeconds, 0.0f, 1.0f);
   const ImU32 bg_color =
-      IM_COL32(32, 33, 36, (int)(230.0f * alpha));  // Dark grey
-  const ImU32 text_color = IM_COL32(255, 255, 255, (int)(255.0f * alpha));
+      IM_COL32(32, 33, 36, static_cast<int>(230.0f * alpha));  // Dark grey
+  const ImU32 text_color =
+      IM_COL32(255, 255, 255, static_cast<int>(255.0f * alpha));
 
-  draw_list->AddRectFilled(
-      toast_pos, ImVec2(toast_pos.x + toast_size.x, toast_pos.y + toast_size.y),
-      bg_color, kToastCornerRounding);
-  draw_list->AddText(ImVec2(toast_pos.x + padding.x, toast_pos.y + padding.y),
+  draw_list->AddRectFilled(toast_rect.Min, toast_rect.Max, bg_color,
+                           kToastCornerRounding);
+  draw_list->AddText(ImVec2(toast_rect.Min.x + kToastPaddingX,
+                            toast_rect.Min.y + kToastPaddingY),
                      text_color, message.data(),
                      message.data() + message.size());
+
+  bool undo_clicked = false;
+  if (has_undo && layout.undo_button_rect.has_value()) {
+    const ImRect& undo_button_rect = *layout.undo_button_rect;
+    const bool mouse_over_undo =
+        allow_undo_interaction && ImGui::IsMousePosValid() &&
+        ImGui::IsMouseHoveringRect(undo_button_rect.Min, undo_button_rect.Max,
+                                   /*clip=*/false);
+    // Require `is_mouse_over_toast_` so a click on a PressedOnClick track
+    // button that newly spawns a toast under the cursor cannot arm Undo.
+    if (is_mouse_over_toast_ && mouse_over_undo && ImGui::IsMouseClicked(0)) {
+      is_undo_button_pressed_ = true;
+    }
+    const bool show_undo_hover =
+        mouse_over_undo && (!ImGui::IsMouseDown(0) || is_undo_button_pressed_);
+    if (show_undo_hover) {
+      ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+      const float highlight_opacity =
+          (is_undo_button_pressed_ ? kIconButtonPressedOpacity
+                                   : kIconButtonHoverOpacity) *
+          alpha;
+      draw_list->AddRectFilled(undo_button_rect.Min, undo_button_rect.Max,
+                               WithOpacity(kBlue80, highlight_opacity),
+                               kToastCornerRounding);
+    }
+    if (is_undo_button_pressed_ && mouse_over_undo &&
+        ImGui::IsMouseReleased(0) && !ImGui::IsMouseDragPastThreshold(0)) {
+      undo_clicked = true;
+    }
+    if (!ImGui::IsMouseDown(0)) {
+      is_undo_button_pressed_ = false;
+    }
+    const absl::string_view undo_label(kUndoLabel);
+    draw_list->AddText(ImVec2(undo_button_rect.Min.x + kToastButtonPaddingX,
+                              toast_rect.Min.y + kToastPaddingY),
+                       WithOpacity(kBlue80, alpha), undo_label.data(),
+                       undo_label.data() + undo_label.size());
+  }
+  return undo_clicked;
 }
 
 void Timeline::HandleMouseRelease() {
@@ -10275,23 +10559,31 @@ void Timeline::DrawTrackReorderHandle(int group_index, Pixel row_height) {
   const ImVec2 cursor = ImGui::GetCursorScreenPos();
   const ImVec2 min(std::floor(cursor.x), std::floor(cursor.y));
   ImGui::SetCursorScreenPos(min);
-  // Rows are pointer targets only; keyboard arrows navigate the timeline.
-  ImGui::PushItemFlag(ImGuiItemFlags_NoNav, true);
-  ImGui::InvisibleButton("##reorder_handle",
-                         ImVec2(kTrackIconButtonSize, row_height));
-  ImGui::PopItemFlag();
-  const ImGuiID handle_id = ImGui::GetItemID();
-  const bool hovered = ImGui::IsItemHovered();
-  const bool pressed = ImGui::IsItemActive();
-  if (pressed || ImGui::IsItemDeactivated()) {
-    // Pressing or releasing the handle must not clear the event selection.
-    event_clicked_this_frame_ = true;
+  const ImVec2 handle_size(kTrackIconButtonSize, row_height);
+  const bool is_drag_source = IsTrackDragSource(group_index);
+  ImGuiID handle_id = 0;
+  bool hovered = false;
+  bool pressed = false;
+  if (!is_mouse_over_toast_ || is_drag_source) {
+    // Rows are pointer targets only; keyboard arrows navigate the timeline.
+    ImGui::PushItemFlag(ImGuiItemFlags_NoNav, true);
+    ImGui::InvisibleButton("##reorder_handle", handle_size);
+    ImGui::PopItemFlag();
+    handle_id = ImGui::GetItemID();
+    hovered = !is_mouse_over_toast_ && ImGui::IsItemHovered();
+    pressed = ImGui::IsItemActive();
+    if (pressed || ImGui::IsItemDeactivated()) {
+      // Pressing or releasing the handle must not clear the event selection.
+      event_clicked_this_frame_ = true;
+    }
+  } else {
+    ImGui::Dummy(handle_size);
+    handle_id = ImGui::GetID("##reorder_handle");
   }
   if (pressed && !is_dragging_track() &&
       ImGui::IsMouseDragging(ImGuiMouseButton_Left)) {
     BeginTrackDrag(group_index, handle_id);
   }
-  const bool is_drag_source = IsTrackDragSource(group_index);
   const float emphasis = HoverFade(handle_id, hovered || is_drag_source);
   if (hovered && !is_dragging_track()) {
     ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeNS);

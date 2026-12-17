@@ -7,6 +7,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <utility>
 #include <vector>
@@ -37,6 +38,7 @@ class ApplicationTest : public ::testing::Test {
   }
 
   void TearDown() override {
+    Application::Instance().Shutdown();
     ImGui_ImplWGPU_SetHeadlessFlameBatchMode(false);
     EM_ASM({ window.localStorage.clear(); });
     // Ensure we don't leave ImGui context behind if a test fails.
@@ -126,6 +128,93 @@ TEST_F(ApplicationTest, NavigationMethodsSafeWhenUninitialized) {
   app.NavigateToPrevSearchResult();
   app.RevealEvent(0);
   app.SelectAdjacentEvent("operand", /*is_operand=*/true);
+}
+
+TEST_F(ApplicationTest, RevealEventByIdentityFindsNoEventWhenUninitialized) {
+  Application& app = Application::Instance();
+  app.Shutdown();
+
+  // The page gets the outcome as a string.
+  EXPECT_TRUE(EM_ASM_INT({
+    const outcome = Module.RevealEventByIdentity("fusion.1", 10, 2, -1, "");
+    return outcome == "not_found";
+  }));
+}
+
+TEST_F(ApplicationTest, RevealEventByIdentityDelegatesAndValidatesPid) {
+  Application& app = Application::Instance();
+  auto timeline = std::make_unique<Timeline>(app.GetPalette());
+  FlameChartTimelineData data;
+  data.groups = {
+      {.name = "XLA Ops",
+       .start_level = 0,
+       .nesting_level = kThreadNestingLevel,
+       .expanded = true,
+       .level_count = 1,
+       .pid = 0},
+      {.name = "XLA Ops",
+       .start_level = 1,
+       .nesting_level = kThreadNestingLevel,
+       .expanded = true,
+       .level_count = 1,
+       .pid = 2},
+      {.name = "Steps",
+       .start_level = 2,
+       .nesting_level = kThreadNestingLevel,
+       .expanded = true,
+       .level_count = 1,
+       .pid = 2},
+  };
+  data.level_offsets = {0, 1, 2, 3};
+  data.level_event_indices = {0, 1, 2};
+  data.entry_names = {"fusion.1", "fusion.1", "fusion.1"};
+  data.entry_start_times = {10.0, 10.0, 10.0};
+  data.entry_total_times = {2.0, 2.0, 2.0};
+  data.entry_levels = {0, 1, 2};
+  timeline->SetTimelineData(std::move(data));
+  timeline->set_data_time_range({0.0, 100.0});
+  app.set_timeline_for_test(std::move(timeline));
+
+  // Negative wildcard pid + empty track_name matches all 3 -> "ambiguous".
+  EXPECT_TRUE(EM_ASM_INT({
+    return Module.RevealEventByIdentity("fusion.1", 10, 2, -1, "") ===
+           "ambiguous";
+  }));
+  // Explicit pid 0 finds the unique event on process 0.
+  EXPECT_TRUE(EM_ASM_INT({
+    return Module.RevealEventByIdentity("fusion.1", 10, 2, 0, "") === "found";
+  }));
+  EXPECT_EQ(app.timeline().selected_event_index(), 0);
+  // Explicit pid 2 + track_name "Steps" disambiguates between the two pid 2
+  // tracks.
+  EXPECT_TRUE(EM_ASM_INT({
+    return Module.RevealEventByIdentity("fusion.1", 10, 2, 2, "Steps") ===
+           "found";
+  }));
+  EXPECT_EQ(app.timeline().selected_event_index(), 2);
+  // Missing event returns "not_found".
+  EXPECT_TRUE(EM_ASM_INT({
+    return Module.RevealEventByIdentity("missing", 10, 2, -1, "") ===
+           "not_found";
+  }));
+  // Non-finite, fractional (positive and negative), and out-of-range pids are
+  // rejected as "not_found" rather than treated as wildcards or truncated.
+  EXPECT_TRUE(EM_ASM_INT({
+    return Module.RevealEventByIdentity("fusion.1", 10, 2, NaN, "") ===
+               "not_found" &&
+           Module.RevealEventByIdentity("fusion.1", 10, 2, Infinity, "") ===
+               "not_found" &&
+           Module.RevealEventByIdentity("fusion.1", 10, 2, -Infinity, "") ===
+               "not_found" &&
+           Module.RevealEventByIdentity("fusion.1", 10, 2, 0.5, "") ===
+               "not_found" &&
+           Module.RevealEventByIdentity("fusion.1", 10, 2, 2.5, "") ===
+               "not_found" &&
+           Module.RevealEventByIdentity("fusion.1", 10, 2, -0.5, "") ===
+               "not_found" &&
+           Module.RevealEventByIdentity("fusion.1", 10, 2, 1e30, "") ===
+               "not_found";
+  }));
 }
 
 TEST_F(ApplicationTest, SaveAndLoadTrackOrderUseSeparateKeysPerViewer) {

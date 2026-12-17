@@ -25,4 +25,7 @@ sass_binary(
     name = "buffer_allocation_timeline_css",
     src = "buffer_allocation_timeline.scss",
     sourcemap = False,
+    deps = [
+        "@org_xprof//frontend/app/components/memory_viewer:dark_mode",
+    ],
 )

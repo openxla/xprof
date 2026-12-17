@@ -202,12 +202,10 @@ function createMiniGraphNode(
   const tooltipDetail = entry.shape
     ? `${entry.opcode}, ${entry.shape}`
     : entry.opcode;
-  let tooltip = `%${entry.name} (${tooltipDetail})`;
-  if (!clickable) {
-    tooltip = `${tooltip} — No matching event in loaded timeline`;
-  } else if (role !== 'selected') {
-    tooltip = `${tooltip} — Click to focus on ${role} event`;
-  }
+  const action = clickable
+    ? `Click to focus on ${role} event`
+    : 'No matching event in loaded timeline';
+  const tooltip = `%${entry.name} (${tooltipDetail}) — ${action}`;
   return {
     name: entry.name,
     displayName: formatNodeDisplayName(entry.name),

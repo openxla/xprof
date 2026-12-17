@@ -1947,6 +1947,11 @@ export class TraceViewerContainer
   @Input() rightSidePanelEnabled = false;
   /** Whether to show the one-time onboarding tour for newly enabled features. */
   @Input() enableFeatureOnboarding = false;
+  /**
+   * Temporarily suppresses the onboarding tour overlay (for example, while a
+   * host Settings dialog is open) without unmounting the toolbar tour button.
+   */
+  @Input() suppressFeatureOnboarding = false;
   /** Whether the host can resolve HLO operands and consumers via Graph Viewer. */
   @Input() hloDependencyArrowsAvailable = true;
   /** Whether the host provides a settings dialog step in the tour. */
@@ -2494,11 +2499,7 @@ export class TraceViewerContainer
       }
     }
     if (changes['useTraceViewerV2'] && !this.useTraceViewerV2) {
-      if (this.showFeatureOnboarding) {
-        this.hasTriggeredFeatureOnboarding = false;
-      }
-      this.showFeatureOnboarding = false;
-      this.isReplayOnboarding = false;
+      this.pauseFeatureOnboarding();
       this.hasReachedIdle = false;
       this.cancelCanvasLabelEdit();
       this.resumeTourAfterSettings = false;
@@ -2507,15 +2508,19 @@ export class TraceViewerContainer
       changes['enableFeatureOnboarding'] &&
       !this.enableFeatureOnboarding
     ) {
-      // Hosts bind `[enableFeatureOnboarding]="!settingsDialogRef"` while
-      // Settings is open, so keep `resumeTourAfterSettings` intact.
-      if (this.showFeatureOnboarding) {
-        this.hasTriggeredFeatureOnboarding = false;
-      }
-      this.showFeatureOnboarding = false;
-      this.isReplayOnboarding = false;
+      this.pauseFeatureOnboarding();
+      this.resumeTourAfterSettings = false;
+      this.pendingReplayResumeSteps = null;
     } else if (
-      (changes['enableFeatureOnboarding'] && this.enableFeatureOnboarding) ||
+      changes['suppressFeatureOnboarding'] &&
+      this.suppressFeatureOnboarding
+    ) {
+      // Keep `resumeTourAfterSettings` and `pendingReplayResumeSteps` intact
+      // during transient suppression (e.g. while Settings is open).
+      this.pauseFeatureOnboarding();
+    } else if (
+      changes['enableFeatureOnboarding'] ||
+      changes['suppressFeatureOnboarding'] ||
       isEnteringV2 ||
       (arrowsChanged && this.hloDependencyArrowsAvailable)
     ) {
@@ -3348,6 +3353,19 @@ export class TraceViewerContainer
     this.onSearchEvent('');
   }
 
+  /** Returns whether the onboarding overlay is allowed to display. */
+  protected get isFeatureOnboardingActive(): boolean {
+    return this.enableFeatureOnboarding && !this.suppressFeatureOnboarding;
+  }
+
+  private pauseFeatureOnboarding(): void {
+    if (this.showFeatureOnboarding) {
+      this.hasTriggeredFeatureOnboarding = false;
+    }
+    this.showFeatureOnboarding = false;
+    this.isReplayOnboarding = false;
+  }
+
   private hasRemainingOnboardingSteps(): boolean {
     return Boolean(
       this.featureOnboardingTour && !this.featureOnboardingTour.isLast,
@@ -3355,6 +3373,7 @@ export class TraceViewerContainer
   }
 
   replayFeatureOnboarding(): void {
+    if (!this.isFeatureOnboardingActive) return;
     this.onboardingSteps = this.buildEnabledOnboardingSteps();
     if (this.onboardingSteps.length === 0) return;
     // Exit fullscreen first so sibling header targets (e.g. Settings button)
@@ -3479,7 +3498,7 @@ export class TraceViewerContainer
     if (
       !this.showFeatureOnboarding ||
       !this.useTraceViewerV2 ||
-      !this.enableFeatureOnboarding
+      !this.isFeatureOnboardingActive
     ) {
       // Rebuild from live inputs once the tour starts (e.g. after switching
       // from v1 to v2 or populating `commentsSessionId`).
@@ -3503,7 +3522,7 @@ export class TraceViewerContainer
       !this.hasReachedIdle ||
       this.traceViewerV2LoadingStatus !== TraceViewerV2LoadingStatus.IDLE ||
       !this.useTraceViewerV2 ||
-      !this.enableFeatureOnboarding ||
+      !this.isFeatureOnboardingActive ||
       this.hasTriggeredFeatureOnboarding ||
       hasOpenOverlayDialog(this.el.nativeElement, /* includeMenus= */ true)
     ) {

@@ -162,6 +162,60 @@ export function combineMinimapAnnotationMarkers(
 export const MIN_RANGE_BAND_WIDTH_PX = 4;
 /** Horizontal pixel proximity within which point/narrow markers cluster. */
 export const MARKER_CLUSTER_RADIUS_PX = 6;
+/** Hit-test tolerance in CSS pixels for hovering or clicking a pin/cluster. */
+export const MARKER_HIT_TOLERANCE_PX = 7;
+const RANGE_BAND_HIT_PADDING_PX = 2;
+/** Shared badge/marker geometry used by both canvas rendering and hit-testing. */
+const CLUSTER_BADGE_WIDTH_PX = 13;
+const CLUSTER_BADGE_WIDE_WIDTH_PX = 16;
+const CLUSTER_BADGE_HOVER_EXTRA_PX = 2;
+/** Hovered bookmark diamond radius in CSS pixels (shared with renderer). */
+export const BOOKMARK_HOVER_RADIUS_PX = 5.5;
+/** Hovered annotation dot radius in CSS pixels (shared with renderer). */
+export const ANNOTATION_HOVER_RADIUS_PX = 5;
+/** Hovered narrow-range half-width in CSS pixels (shared with renderer). */
+export const NARROW_RANGE_HOVER_HALF_WIDTH_PX = 4.5;
+/** Unhovered marker halo stroke width in CSS pixels (shared with renderer). */
+export const MARKER_HALO_LINE_WIDTH_PX = 2;
+/** Hovered marker halo stroke width in CSS pixels (shared with renderer). */
+export const MARKER_HOVER_HALO_LINE_WIDTH_PX = 2.5;
+const MARKER_MAX_SINGLE_HALF_WIDTH_PX = Math.max(
+  BOOKMARK_HOVER_RADIUS_PX,
+  ANNOTATION_HOVER_RADIUS_PX,
+  NARROW_RANGE_HOVER_HALF_WIDTH_PX + 1,
+);
+
+/** Visual width in CSS pixels of a multi-marker cluster badge. */
+export function clusterBadgeWidthPx(count: number, isHovered: boolean): number {
+  return (
+    (count > 9 ? CLUSTER_BADGE_WIDE_WIDTH_PX : CLUSTER_BADGE_WIDTH_PX) +
+    (isHovered ? CLUSTER_BADGE_HOVER_EXTRA_PX : 0)
+  );
+}
+
+/** Edge clamping margin in CSS pixels so markers and badges stay inside the track. */
+export function markerClampMarginPx(count: number, isHovered: boolean): number {
+  const haloHalf =
+    (isHovered ? MARKER_HOVER_HALO_LINE_WIDTH_PX : MARKER_HALO_LINE_WIDTH_PX) *
+    0.5;
+  if (count > 1) {
+    return Math.ceil(clusterBadgeWidthPx(count, isHovered) * 0.5 + haloHalf);
+  }
+  return Math.ceil(MARKER_MAX_SINGLE_HALF_WIDTH_PX + haloHalf);
+}
+
+/** Returns the rendered horizontal center after clamping inside `[0, trackWidthPx]`. */
+export function clampClusterCenterX(
+  xPx: number,
+  count: number,
+  trackWidthPx: number,
+  isHovered: boolean,
+): number {
+  const margin = markerClampMarginPx(count, isHovered);
+  const clampedMin = Math.min(margin, trackWidthPx * 0.5);
+  const clampedMax = Math.max(trackWidthPx - margin, trackWidthPx * 0.5);
+  return Math.min(Math.max(xPx, clampedMin), clampedMax);
+}
 
 /** Visual classification of a projected point marker or cluster. */
 export type ProjectedClusterKind =
@@ -198,12 +252,20 @@ export interface ProjectedMinimapMarkers {
    * narrower overlapping bands paint on top and stay visible/clickable.
    */
   readonly rangeBands: readonly ProjectedRangeBand[];
+  /** Track width in CSS pixels used during projection (for edge-clamp hit-testing). */
+  readonly trackWidthPx?: number;
 }
+
+/** Hit-test result when the pointer is over an overlay marker or cluster. */
+export type MinimapOverlayHitTarget =
+  | {readonly type: 'cluster'; readonly cluster: ProjectedMarkerCluster}
+  | {readonly type: 'range'; readonly band: ProjectedRangeBand};
 
 /** Shared empty projection to avoid allocations when no markers are visible. */
 export const EMPTY_PROJECTED_MARKERS: ProjectedMinimapMarkers = Object.freeze({
   clusters: Object.freeze([]),
   rangeBands: Object.freeze([]),
+  trackWidthPx: 0,
 });
 
 /** Returns the stable overlay target key for a projected point/cluster. */
@@ -285,7 +347,56 @@ function clusterProjectedPoints(
     });
     i = j;
   }
-  return clusters;
+  return mergeEdgeClampedClusters(clusters, clusterRadiusPx, trackWidthPx);
+}
+
+/**
+ * Merges adjacent clusters whose edge-clamped visual centers fall within
+ * `clusterRadiusPx`, so edge markers shifted inward by `clampClusterCenterX`
+ * combine into a clickable cluster badge instead of occluding each other.
+ */
+function mergeEdgeClampedClusters(
+  clusters: readonly ProjectedMarkerCluster[],
+  clusterRadiusPx: number,
+  trackWidthPx: number,
+): ProjectedMarkerCluster[] {
+  if (clusters.length <= 1 || clusterRadiusPx <= 0 || !(trackWidthPx > 0)) {
+    return [...clusters];
+  }
+  const merged: ProjectedMarkerCluster[] = [clusters[0]];
+  for (let i = 1; i < clusters.length; i++) {
+    let current = clusters[i];
+    while (merged.length > 0) {
+      const prev = merged[merged.length - 1];
+      const prevClampedX = clampClusterCenterX(
+        prev.xPx,
+        prev.markers.length,
+        trackWidthPx,
+        false,
+      );
+      const curClampedX = clampClusterCenterX(
+        current.xPx,
+        current.markers.length,
+        trackWidthPx,
+        false,
+      );
+      if (Math.abs(curClampedX - prevClampedX) > clusterRadiusPx) {
+        break;
+      }
+      const combinedMarkers = [...prev.markers, ...current.markers];
+      const combinedX = (prevClampedX + curClampedX) * 0.5;
+      current = {
+        id: `cluster:${combinedMarkers[0].id}:${combinedMarkers.length}`,
+        xPx: combinedX,
+        leftPercent: (combinedX / trackWidthPx) * 100,
+        kind: classifyClusterKind(combinedMarkers),
+        markers: combinedMarkers,
+      };
+      merged.pop();
+    }
+    merged.push(current);
+  }
+  return merged;
 }
 
 /** Projects markers onto `[dataStartUs, dataEndUs]` with bounded pixel clustering. */
@@ -350,5 +461,75 @@ export function projectMinimapMarkers(
   return {
     clusters: clusterProjectedPoints(points, clusterRadiusPx, trackWidthPx),
     rangeBands,
+    trackWidthPx,
   };
+}
+
+/** Optional settings for `hitTestMinimapMarkers`. */
+export interface HitTestMinimapMarkersOptions {
+  /**
+   * Horizontal hit-test tolerance in CSS pixels. Defaults to
+   * `MARKER_HIT_TOLERANCE_PX` (widened to the unhovered badge half-width for
+   * multi-marker badges when omitted).
+   */
+  readonly tolerancePx?: number;
+  /** Whether to fall back to range bands when no pin/cluster matches. */
+  readonly includeRangeBands?: boolean;
+}
+
+/**
+ * Hit-tests nearest pin/cluster within `tolerancePx`, then narrowest range band
+ * when `includeRangeBands` is true.
+ */
+export function hitTestMinimapMarkers(
+  projected: ProjectedMinimapMarkers,
+  pointerX: number,
+  options: HitTestMinimapMarkersOptions = {},
+): MinimapOverlayHitTarget | undefined {
+  if (!Number.isFinite(pointerX)) return undefined;
+  const {tolerancePx, includeRangeBands = true} = options;
+  const trackWidthPx = projected.trackWidthPx ?? 0;
+  let bestCluster: ProjectedMarkerCluster | undefined;
+  let bestDist = Infinity;
+  for (const cluster of projected.clusters) {
+    const count = cluster.markers.length;
+    const centerX =
+      trackWidthPx > 0
+        ? clampClusterCenterX(cluster.xPx, count, trackWidthPx, false)
+        : cluster.xPx;
+    const badgeHalfWidthPx =
+      count > 1 ? clusterBadgeWidthPx(count, false) * 0.5 : 0;
+    const hitRadiusPx =
+      tolerancePx !== undefined
+        ? tolerancePx
+        : Math.max(MARKER_HIT_TOLERANCE_PX, badgeHalfWidthPx);
+    const dist = Math.abs(centerX - pointerX);
+    if (dist <= hitRadiusPx && dist <= bestDist) {
+      bestCluster = cluster;
+      bestDist = dist;
+    }
+  }
+  if (bestCluster) return {type: 'cluster', cluster: bestCluster};
+  if (!includeRangeBands) return undefined;
+  let narrowest: ProjectedRangeBand | undefined;
+  for (const band of projected.rangeBands) {
+    if (
+      pointerX >= band.startPx - RANGE_BAND_HIT_PADDING_PX &&
+      pointerX <= band.endPx + RANGE_BAND_HIT_PADDING_PX &&
+      (!narrowest || band.widthPx <= narrowest.widthPx)
+    ) {
+      narrowest = band;
+    }
+  }
+  return narrowest ? {type: 'range', band: narrowest} : undefined;
+}
+
+/** Returns a stable identity key for a hit target (or `undefined`). */
+export function getOverlayHitTargetId(
+  target: MinimapOverlayHitTarget | undefined,
+): string | undefined {
+  if (!target) return undefined;
+  return target.type === 'cluster'
+    ? clusterHitTargetId(target.cluster)
+    : rangeBandHitTargetId(target.band);
 }

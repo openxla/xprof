@@ -1,4 +1,4 @@
-load("//defs:defs.bzl", "sass_binary", "xprof_ng_module")
+load("//defs:defs.bzl", "sass_binary", "sass_library", "xprof_ng_module")
 
 package(default_visibility = ["//frontend:internal"])
 
@@ -35,6 +35,11 @@ xprof_ng_module(
     ],
 )
 
+sass_library(
+    name = "dark_mode",
+    srcs = ["_dark_mode.scss"],
+)
+
 sass_binary(
     name = "memory_viewer_css",
     src = "memory_viewer.scss",
@@ -42,6 +47,7 @@ sass_binary(
     sourcemap = False,
     # strict_deps = False,
     deps = [
+        ":dark_mode",
         "@org_xprof//frontend/app/styles:common",
     ],
 )

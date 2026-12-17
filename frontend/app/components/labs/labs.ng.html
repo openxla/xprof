@@ -284,17 +284,17 @@
             <div class="chart-container">
               @if (hasPlaygroundChart()) {
                 <!-- Active Chart State -->
-                <div class="active-chart-state" style="width: 100%; height: 100%; display: flex; flex-direction: column; align-items: center; justify-content: center;">
-                  <h4 style="margin: 0 0 16px 0; font-size: 13px; font-weight: 600; color: #202124;">TPU 0 Instruction Compilation Overhead</h4>
-                  <div style="width: 100%; height: 240px; border-left: 1px solid #dadce0; border-bottom: 1px solid #dadce0; position: relative; display: flex; align-items: flex-end; justify-content: space-around; padding-top: 20px;">
-                    <div style="width: 24px; height: 40%; background-color: #c2e7ff; border-top: 2px solid #0b57d0; border-radius: 4px 4px 0 0;"></div>
-                    <div style="width: 24px; height: 65%; background-color: #c2e7ff; border-top: 2px solid #0b57d0; border-radius: 4px 4px 0 0;"></div>
-                    <div style="width: 24px; height: 30%; background-color: #c2e7ff; border-top: 2px solid #0b57d0; border-radius: 4px 4px 0 0;"></div>
-                    <div style="width: 24px; height: 85%; background-color: #c2e7ff; border-top: 2px solid #0b57d0; border-radius: 4px 4px 0 0;"></div>
-                    <div style="width: 24px; height: 50%; background-color: #c2e7ff; border-top: 2px solid #0b57d0; border-radius: 4px 4px 0 0;"></div>
-                    <div style="width: 24px; height: 95%; background-color: #c2e7ff; border-top: 2px solid #0b57d0; border-radius: 4px 4px 0 0;"></div>
+                <div class="active-chart-state">
+                  <h4 class="active-chart-title">TPU 0 Instruction Compilation Overhead</h4>
+                  <div class="active-chart-bars">
+                    <div class="active-chart-bar" style="height: 40%;"></div>
+                    <div class="active-chart-bar" style="height: 65%;"></div>
+                    <div class="active-chart-bar" style="height: 30%;"></div>
+                    <div class="active-chart-bar" style="height: 85%;"></div>
+                    <div class="active-chart-bar" style="height: 50%;"></div>
+                    <div class="active-chart-bar" style="height: 95%;"></div>
                   </div>
-                  <div style="width: 100%; display: flex; justify-content: space-between; font-size: 10px; color: #5f6368; margin-top: 8px;">
+                  <div class="active-chart-axis">
                     <span>0s</span><span>1s</span><span>2s</span><span>3s</span><span>4s</span><span>5s</span>
                   </div>
                 </div>

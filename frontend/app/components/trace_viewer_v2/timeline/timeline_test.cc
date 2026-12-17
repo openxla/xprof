@@ -4553,8 +4553,9 @@ TEST(TimelineConstantsTest, CalculateTrackManagementButtonWidth) {
   EXPECT_EQ(Timeline::CalculateTrackManagementButtonWidth(1), 34.0f);
   // 2 buttons (pin + hide, overlapping): 32px + 24px + 2px margin = 58px.
   EXPECT_EQ(Timeline::CalculateTrackManagementButtonWidth(2), 58.0f);
-  // 3 buttons (pin + hide + drag handle): 32px + 56px + 2px margin = 90px.
-  EXPECT_EQ(Timeline::CalculateTrackManagementButtonWidth(3), 90.0f);
+  // 3 buttons (pin + hide + drag handle, equally spaced):
+  // 32px + 2 * 24px + 2px margin = 82px.
+  EXPECT_EQ(Timeline::CalculateTrackManagementButtonWidth(3), 82.0f);
 }
 
 // =============================================================================
@@ -24174,6 +24175,20 @@ std::vector<EventData> CaptureMinimapUpdates(Timeline& timeline,
   return updates;
 }
 
+// Returns a pointer into `updates` for the first lane's cell colors from the
+// first lanes+bins minimap update, or nullptr if no such update or lane exists.
+const std::vector<std::string>* FindFirstLaneCells(
+    const std::vector<EventData>& updates) {
+  const auto it = absl::c_find_if(updates, [](const EventData& u) {
+    return u.contains("lanes") && u.contains("bins");
+  });
+  if (it == updates.end()) return nullptr;
+  const auto& lanes =
+      std::any_cast<const std::vector<EventData>&>(it->at("lanes"));
+  if (lanes.empty()) return nullptr;
+  return &std::any_cast<const std::vector<std::string>&>(lanes[0].at("cells"));
+}
+
 // Formats an ImU32 color as the CSS `#rrggbb` string sent to the minimap.
 std::string CssHex(ImU32 color) {
   return absl::StrCat("#", absl::Hex(color & 0xFF, absl::kZeroPad2),
@@ -24310,19 +24325,106 @@ TEST(TimelineTest, MinimapStridedSamplingCoversOver4096EventsPerLevel) {
 
   const std::vector<EventData> updates =
       CaptureMinimapUpdates(timeline, std::move(data), {0.0, 205000.0});
-  ASSERT_FALSE(updates.empty());
-  const auto it = absl::c_find_if(updates, [](const EventData& u) {
-    return u.contains("lanes") && u.contains("bins");
-  });
-  ASSERT_NE(it, updates.end());
-  const auto& lanes =
-      std::any_cast<const std::vector<EventData>&>(it->at("lanes"));
-  ASSERT_FALSE(lanes.empty());
-  const auto& cells =
-      std::any_cast<const std::vector<std::string>&>(lanes[0].at("cells"));
-  ASSERT_FALSE(cells.empty());
+  const std::vector<std::string>* cells = FindFirstLaneCells(updates);
+  ASSERT_NE(cells, nullptr);
+  ASSERT_FALSE(cells->empty());
   // The last cell sits well inside the 200 ms tail span and must be non-empty.
-  EXPECT_FALSE(cells.back().empty());
+  EXPECT_FALSE(cells->back().empty());
+}
+
+TEST(TimelineTest, MinimapStridedSamplingClampsLevelWeightPerCell) {
+  // 320 lane cells over 102400 us => each cell is 320 us wide and each
+  // sampling bucket (> 4096 events) is 25 us wide.
+  constexpr double kCellWidth = 320.0;
+  constexpr double kTotalSpan = kCellWidth * 320.0;
+  ColorPalette palette = ColorPalette::Default();
+  ASSERT_TRUE(palette.SetTraceColors({0xff000000u, 0xffffffffu}).ok());
+  auto capture_with_level0 =
+      [&](std::vector<std::tuple<std::string, double, double>> level0) {
+        Timeline timeline(palette);
+        timeline.set_minimap_enabled(true);
+        FlameChartTimelineData data = BuildMinimapTestData(
+            {{.type = Group::Type::kFlame,
+              .name = "TPU:0",
+              .start_level = 0,
+              .nesting_level = 0,
+              .expanded = true}},
+            {std::move(level0), {{"full_b", 0.0, kCellWidth}}});
+        return CaptureMinimapUpdates(timeline, std::move(data),
+                                     {0.0, kTotalSpan});
+      };
+
+  // Bucket 0 samples 4096 events with weight 4096 * (1/16) = 256 us, and a
+  // second event adds 128 us in the same cell (384 us total). Clamping caps
+  // level 0 cumulatively at kCellWidth (320 us) to match full_b's 320 us.
+  std::vector<std::tuple<std::string, double, double>> dense;
+  dense.reserve(4097);
+  dense.push_back({"dense_a", 0.0, 1.0 / 16.0});
+  for (int i = 0; i < 4095; ++i) {
+    dense.push_back(
+        {"dense_a", 1.0 + static_cast<double>(i) / 256.0, 1.0 / 256.0});
+  }
+  dense.push_back({"dense_a", 25.0, 128.0});
+  const std::vector<EventData> strided_updates =
+      capture_with_level0(std::move(dense));
+  const std::vector<std::string>* strided_cells =
+      FindFirstLaneCells(strided_updates);
+  ASSERT_NE(strided_cells, nullptr);
+  ASSERT_FALSE(strided_cells->empty());
+
+  const std::vector<EventData> reference_updates =
+      capture_with_level0({{"dense_a", 0.0, kCellWidth}});
+  const std::vector<std::string>* reference_cells =
+      FindFirstLaneCells(reference_updates);
+  ASSERT_NE(reference_cells, nullptr);
+  ASSERT_FALSE(reference_cells->empty());
+
+  EXPECT_EQ(reference_cells->front(), "#808080ff");
+  EXPECT_EQ(strided_cells->front(), reference_cells->front());
+}
+
+TEST(TimelineTest, MinimapStridedSamplingScalesNarrowButNotWideScopeTiles) {
+  ColorPalette palette = ColorPalette::Default();
+  ASSERT_TRUE(palette.SetTraceColors({0xff000000u, 0xffffffffu}).ok());
+  Timeline timeline(palette);
+  timeline.set_minimap_enabled(true);
+  // 4099 events over 220000 us => ~53.71 us sampling bucket and 343.75 us
+  // scope resolution. The 4096 narrow_step events collapse into one sample
+  // (count 4096, weight 32 us) that merges with other_step (count 1, weight
+  // 32 us) into an equal black/white blend.
+  std::vector<std::tuple<std::string, double, double>> steps;
+  steps.reserve(4099);
+  for (int i = 0; i < 4096; ++i) {
+    steps.push_back(
+        {"narrow_step", static_cast<double>(i) / 128.0, 1.0 / 128.0});
+  }
+  steps.push_back({"other_step", 64.0, 32.0});
+  // Pair wide_step with a shorter event in the same sampling bucket so the
+  // sampler visits wide_step with stride 2; because wide_step exceeds
+  // scope_resolution, it stays unscaled (count == 1, omitted key).
+  steps.push_back({"wide_step", 10000.0, 200000.0});
+  steps.push_back({"inner_step", 10010.0, 10.0});
+  FlameChartTimelineData data =
+      BuildMinimapTestData({{.type = Group::Type::kFlame,
+                             .name = "Steps",
+                             .start_level = 0,
+                             .nesting_level = 0,
+                             .expanded = true}},
+                           {std::move(steps)});
+
+  const auto updates =
+      CaptureMinimapUpdates(timeline, std::move(data), {0.0, 220000.0});
+  const auto it = absl::c_find_if(
+      updates, [](const EventData& u) { return u.contains("regions"); });
+  ASSERT_NE(it, updates.end());
+  const auto& regions =
+      std::any_cast<const std::vector<EventData>&>(it->at("regions"));
+  ASSERT_EQ(regions.size(), 2u);
+  ASSERT_TRUE(regions[0].contains("count"));
+  EXPECT_EQ(std::any_cast<int>(regions[0].at("count")), 4097);
+  EXPECT_EQ(std::any_cast<std::string>(regions[0].at("color")), "#808080");
+  EXPECT_EQ(std::any_cast<std::string>(regions[1].at("name")), "wide_step");
+  EXPECT_FALSE(regions[1].contains("count"));
 }
 
 TEST(TimelineTest, MinimapKeepsOverviewOnEmptyZoomedRefetch) {
@@ -25730,9 +25832,7 @@ class RepeatTrackActionTest : public TrackReorderTest {
     Load(MakeProcessesData(expanded, count));
   }
 
-  float HideX() const {
-    return HandleX() - kTrackIconButtonSize - kTrackIconButtonGap;
-  }
+  float HideX() const { return HandleX() - kTrackManagementButtonSpacing; }
   float PinX() const { return HideX() - kTrackManagementButtonSpacing; }
 
   void ClickWithoutMoving() {
@@ -26311,8 +26411,7 @@ TEST_F(TrackReorderTest, LastProcessKeepsHideButtonLeftOfDisabledHandle) {
   EXPECT_TRUE(timeline_.timeline_data().groups[3].expanded);
   EXPECT_EQ(timeline_.selected_event_index(), 0);
 
-  MovePointer(HandleX() - kTrackIconButtonSize - kTrackIconButtonGap,
-              RowCenterY(3));
+  MovePointer(HandleX() - kTrackManagementButtonSpacing, RowCenterY(3));
   ImGui::GetIO().AddMouseButtonEvent(ImGuiMouseButton_Left, true);
   SimulateFrame();
   ReleaseMouse();
@@ -26584,14 +26683,166 @@ TEST_F(TrackReorderTest, HandleIsRightOfPinAndHideButtons) {
 
   MovePointer(HandleX(), RowCenterY(3));
   EXPECT_EQ(ImGui::GetMouseCursor(), ImGuiMouseCursor_ResizeNS);
-  // The hide button moved left by one button to make room for the handle.
-  MovePointer(HandleX() - kTrackIconButtonSize - kTrackIconButtonGap,
-              RowCenterY(3));
+  // The hide button sits `kTrackManagementButtonSpacing` left of the handle,
+  // matching the distance between the pin and hide buttons.
+  MovePointer(HandleX() - kTrackManagementButtonSpacing, RowCenterY(3));
   EXPECT_EQ(ImGui::GetMouseCursor(), ImGuiMouseCursor_Hand);
   ImGui::GetIO().AddMouseButtonEvent(ImGuiMouseButton_Left, true);
   SimulateFrame();
   ReleaseMouse();
   EXPECT_TRUE(timeline_.hidden_track_names_.contains("P2"));
+}
+
+TEST_F(TrackReorderTest,
+       PinHideAndHandleAreEquallySpacedWithMidpointHitResolution) {
+  auto load_two_processes = [&]() {
+    timeline_.pinned_track_names_.clear();
+    timeline_.hidden_track_names_.clear();
+    timeline_.set_track_management_enabled(true);
+    Load(TwoProcessesData());
+  };
+  load_two_processes();
+
+  const float handle_center_x = HandleX();
+  const float hide_center_x = handle_center_x - kTrackManagementButtonSpacing;
+  const float pin_center_x = hide_center_x - kTrackManagementButtonSpacing;
+  const float pin_hide_midpoint_x = (pin_center_x + hide_center_x) * 0.5f;
+  const float hide_handle_midpoint_x = (hide_center_x + handle_center_x) * 0.5f;
+  const float process_y = RowCenterY(3);
+
+  // Just left of the pin/hide midpoint hits the pin button.
+  MovePointer(pin_hide_midpoint_x - 1.0f, process_y);
+  EXPECT_EQ(ImGui::GetMouseCursor(), ImGuiMouseCursor_Hand);
+  ImGui::GetIO().AddMouseButtonEvent(ImGuiMouseButton_Left, true);
+  SimulateFrame();
+  ReleaseMouse();
+  EXPECT_TRUE(timeline_.pinned_track_names_.contains("P2"));
+  EXPECT_FALSE(timeline_.hidden_track_names_.contains("P2"));
+
+  load_two_processes();
+
+  // At the pin/hide midpoint tie-breaks to the hide button.
+  MovePointer(pin_hide_midpoint_x, process_y);
+  EXPECT_EQ(ImGui::GetMouseCursor(), ImGuiMouseCursor_Hand);
+  ImGui::GetIO().AddMouseButtonEvent(ImGuiMouseButton_Left, true);
+  SimulateFrame();
+  ReleaseMouse();
+  EXPECT_TRUE(timeline_.hidden_track_names_.contains("P2"));
+  EXPECT_FALSE(timeline_.pinned_track_names_.contains("P2"));
+
+  load_two_processes();
+
+  // Just left of the hide/handle midpoint still hits the hide button.
+  MovePointer(hide_handle_midpoint_x - 1.0f, process_y);
+  EXPECT_EQ(ImGui::GetMouseCursor(), ImGuiMouseCursor_Hand);
+  ImGui::GetIO().AddMouseButtonEvent(ImGuiMouseButton_Left, true);
+  SimulateFrame();
+  ReleaseMouse();
+  EXPECT_TRUE(timeline_.hidden_track_names_.contains("P2"));
+  EXPECT_FALSE(timeline_.pinned_track_names_.contains("P2"));
+
+  load_two_processes();
+
+  // At the hide/handle midpoint tie-breaks to the reorder handle.
+  MovePointer(hide_handle_midpoint_x, process_y);
+  EXPECT_EQ(ImGui::GetMouseCursor(), ImGuiMouseCursor_ResizeNS);
+
+  // Thread tracks have no pin/hide buttons, so the drag handle keeps its full
+  // hit width on the left side.
+  MovePointer(handle_center_x - kTrackIconButtonSize * 0.5f + 1.0f,
+              RowCenterY(1));
+  EXPECT_EQ(ImGui::GetMouseCursor(), ImGuiMouseCursor_ResizeNS);
+}
+
+TEST_F(TrackReorderTest, NonReorderableProcessButtonLayoutAndHitResolution) {
+  FlameChartTimelineData data;
+  data.groups = {
+      CreateProcessGroup("P1", 0, {1}), CreateThreadGroup("t1", 0),
+      CreateProcessGroup("P2", 1, {3}), CreateThreadGroup("t2", 1),
+      CreateProcessGroup("P3", 2, {5}), CreateThreadGroup("t3", 2),
+  };
+  data.level_offsets.assign(4, 0);
+
+  // Case 1: With track reordering enabled, pinning P1 leaves it alone in the
+  // Pinned section. It still shows a disabled drag handle at the rightmost
+  // slot so Pin and Hide stay aligned with reorderable siblings P2 and P3.
+  auto load_with_p1_pinned = [&](bool reordering_enabled) {
+    timeline_.pinned_track_names_ = {"P1"};
+    timeline_.hidden_track_names_.clear();
+    timeline_.set_track_management_enabled(true);
+    timeline_.set_track_reordering_enabled(reordering_enabled);
+    timeline_.SetTimelineData(data);
+    SimulateFrame();
+  };
+  load_with_p1_pinned(/*reordering_enabled=*/true);
+
+  const float handle_center_x = HandleX();
+  const float hide_with_handle_x =
+      handle_center_x - kTrackManagementButtonSpacing;
+  const float pin_with_handle_x =
+      hide_with_handle_x - kTrackManagementButtonSpacing;
+  const float pin_hide_mid_x = (pin_with_handle_x + hide_with_handle_x) * 0.5f;
+  const float hide_handle_mid_x = (hide_with_handle_x + handle_center_x) * 0.5f;
+  const float p1_y = RowCenterY(0);
+
+  // P1's disabled handle sits at the rightmost slot (does not show ResizeNS
+  // and does not activate hide or unpin).
+  MovePointer(hide_handle_mid_x, p1_y);
+  EXPECT_NE(ImGui::GetMouseCursor(), ImGuiMouseCursor_ResizeNS);
+  EXPECT_NE(ImGui::GetMouseCursor(), ImGuiMouseCursor_Hand);
+  ImGui::GetIO().AddMouseButtonEvent(ImGuiMouseButton_Left, true);
+  SimulateFrame();
+  ReleaseMouse();
+  EXPECT_TRUE(timeline_.pinned_track_names_.contains("P1"));
+  EXPECT_FALSE(timeline_.hidden_track_names_.contains("P1"));
+
+  // Just left of the hide/disabled-handle midpoint hits P1's hide button.
+  MovePointer(hide_handle_mid_x - 1.0f, p1_y);
+  EXPECT_EQ(ImGui::GetMouseCursor(), ImGuiMouseCursor_Hand);
+  ImGui::GetIO().AddMouseButtonEvent(ImGuiMouseButton_Left, true);
+  SimulateFrame();
+  ReleaseMouse();
+  EXPECT_TRUE(timeline_.hidden_track_names_.contains("P1"));
+
+  load_with_p1_pinned(/*reordering_enabled=*/true);
+
+  // Just left of the pin/hide midpoint hits P1's unpin button.
+  MovePointer(pin_hide_mid_x - 1.0f, p1_y);
+  EXPECT_EQ(ImGui::GetMouseCursor(), ImGuiMouseCursor_Hand);
+  ImGui::GetIO().AddMouseButtonEvent(ImGuiMouseButton_Left, true);
+  SimulateFrame();
+  ReleaseMouse();
+  EXPECT_FALSE(timeline_.pinned_track_names_.contains("P1"));
+  EXPECT_FALSE(timeline_.hidden_track_names_.contains("P1"));
+
+  // Case 2: With track reordering disabled, P1 has no drag handle at all, so
+  // Hide occupies the rightmost slot with its full right hit extent and Pin
+  // sits `kTrackManagementButtonSpacing` to its left.
+  load_with_p1_pinned(/*reordering_enabled=*/false);
+
+  const float label_width = timeline_.GetLabelWidth();
+  const float hide_center_x = HideButtonCenterX(label_width);
+  const float pin_center_x = PinButtonCenterX(label_width);
+  const float midpoint_x = (pin_center_x + hide_center_x) * 0.5f;
+  const float p1_no_reorder_y = RowCenterY(0);
+
+  MovePointer(midpoint_x - 1.0f, p1_no_reorder_y);
+  EXPECT_EQ(ImGui::GetMouseCursor(), ImGuiMouseCursor_Hand);
+  ImGui::GetIO().AddMouseButtonEvent(ImGuiMouseButton_Left, true);
+  SimulateFrame();
+  ReleaseMouse();
+  EXPECT_FALSE(timeline_.pinned_track_names_.contains("P1"));
+  EXPECT_FALSE(timeline_.hidden_track_names_.contains("P1"));
+
+  load_with_p1_pinned(/*reordering_enabled=*/false);
+
+  MovePointer(hide_center_x + kTrackIconButtonSize * 0.5f - 1.0f,
+              p1_no_reorder_y);
+  EXPECT_EQ(ImGui::GetMouseCursor(), ImGuiMouseCursor_Hand);
+  ImGui::GetIO().AddMouseButtonEvent(ImGuiMouseButton_Left, true);
+  SimulateFrame();
+  ReleaseMouse();
+  EXPECT_TRUE(timeline_.hidden_track_names_.contains("P1"));
 }
 
 TEST_F(TrackReorderTest, DropAnimatesTracksToTheirNewPlaces) {

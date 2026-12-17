@@ -1,6 +1,7 @@
 /** CSS for a program order chart view component. */
 
 @use 'frontend/app/styles/common';
+@use '../dark_mode';
 
 :host {
   display: block;
@@ -29,4 +30,22 @@
   left: 0;
   width: 100%;
   height: 380px;
+}
+
+@include dark_mode.dark-mode {
+  a {
+    color: var(--mat-sys-primary);
+  }
+
+  ::ng-deep {
+    svg text:not(g.google-visualization-tooltip text) {
+      fill: var(--mat-sys-on-surface-variant);
+    }
+
+    div.google-visualization-tooltip {
+      background-color: var(--mat-sys-surface-container-highest);
+      border-color: var(--mat-sys-outline-variant);
+      color: var(--mat-sys-on-surface);
+    }
+  }
 }

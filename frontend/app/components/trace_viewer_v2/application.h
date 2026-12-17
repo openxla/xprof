@@ -6,6 +6,7 @@
 #include <memory>
 #include <string>
 #include <unordered_map>
+#include <utility>
 
 #include "emscripten/val.h"
 #include "absl/base/no_destructor.h"
@@ -274,6 +275,9 @@ class Application {
       timeline_->SelectAdjacentEvent(op_name, is_operand);
       RequestRedraw();
     }
+  }
+  void set_timeline_for_test(std::unique_ptr<Timeline> timeline) {
+    timeline_ = std::move(timeline);
   }
 
  private:

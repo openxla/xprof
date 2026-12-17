@@ -19,6 +19,7 @@ import {
 import * as utils from 'org_xprof/frontend/app/common/utils/utils';
 
 const CONTAINER_COLOR = '#ffffff';
+const WHITE_CONTAINER_COLOR = /^#(?:fff|ffffff)$/i;
 const LABEL_COLOR = '#000000';
 const HOVER_SHADOW_COLOR = 'rgba(0, 0, 0, 0.45)';
 const HOVER_SHADOW_BLUR = 10;
@@ -410,8 +411,9 @@ export class BufferAllocationTimeline
     const maxRawY = this.toRawY(0);
 
     // First draw containers (background allocations), then draw inner logical buffers
+    // Leave default white containers transparent so theme changes need no redraw.
     for (const block of this.layoutBlocks) {
-      if (!block.isContainer) {
+      if (!block.isContainer || WHITE_CONTAINER_COLOR.test(block.color)) {
         continue;
       }
       if (this.isBlockVisible(block, minRawX, maxRawX, minRawY, maxRawY)) {

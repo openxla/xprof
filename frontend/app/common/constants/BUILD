@@ -8,6 +8,14 @@ ts_library(
 )
 
 ts_library(
+    name = "dark_chart_palette",
+    srcs = ["dark_chart_palette.ts"],
+    deps = [
+        "//:node_modules/@types/google.visualization",
+    ],
+)
+
+ts_library(
     name = "constants",
     srcs = [
         "constants.ts",

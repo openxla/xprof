@@ -5,6 +5,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <optional>
+#include <type_traits>
 
 #include "absl/strings/match.h"
 #include "absl/strings/str_cat.h"
@@ -58,6 +60,20 @@ uint64_t ParseFlowIdString(absl::string_view id_str) {
   }
   const uint64_t fp = tsl::Fingerprint64(id_str);
   return fp != 0 ? fp : 1;
+}
+
+bool ParseProcessId(double pid, std::optional<ProcessId>& out) {
+  static_assert(std::is_same_v<ProcessId, uint64_t>);
+  constexpr double kTwoPow64 = 0x1p64;
+  if (!std::isfinite(pid) || std::trunc(pid) != pid || pid >= kTwoPow64) {
+    return false;
+  }
+  if (pid < 0.0) {
+    out = std::nullopt;
+    return true;
+  }
+  out = static_cast<ProcessId>(pid);
+  return true;
 }
 
 }  // namespace traceviewer

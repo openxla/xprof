@@ -1,0 +1,189 @@
+/**
+ * @license
+ * Copyright 2026 The OpenXLA Authors.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+// Global dark-mode surface styles for shared Material cards, Google Charts
+// tables and HTML tooltips, and diff status indicators. Included once at the
+// application stylesheet root after legacy Material themes rather than from
+// shared component partials, avoiding per-component dead CSS duplication.
+
+@use '@angular/material' as mat;
+
+/// Emits baseline diff indicator colors and dark-mode surface styles for
+/// shared cards, visualization tables, HTML tooltips, and diff indicators.
+@mixin dark-theme-surfaces {
+  .xprof-diff-zero {
+    color: grey;
+  }
+
+  .xprof-diff-neutral {
+    color: black;
+  }
+
+  .xprof-diff-better {
+    color: green;
+  }
+
+  .xprof-diff-worse {
+    color: red;
+  }
+
+  // Root-anchored dark surface overrides plus `[data-theme='dark']` subtrees.
+  // Two invariants are load-bearing:
+  // 1. `.dark-theme` is anchored to `html`/`body` (never bare `.dark-theme`) so
+  //    legacy Overview Page cards carrying `class="dark-theme"` stay untouched
+  //    in Light mode.
+  // 2. `:is(...)` inherits the `(0, 1, 1)` prefix specificity from
+  //    `html.dark-theme`, giving descendant rules `(0, 2, 1)` so they beat both
+  //    encapsulated component classes `(0, 2, 0)` and dynamically loaded Google
+  //    Charts `.google-visualization-table .gradient` `(0, 2, 0)`.
+  :is(html.dark-theme, body.dark-theme, html.dark, [data-theme='dark']) {
+    @include mat.card-overrides(
+      (
+        elevated-container-color: var(--mat-sys-surface-container-low),
+        outlined-container-color: var(--mat-sys-surface),
+        outlined-outline-color: var(--mat-sys-outline-variant),
+        filled-container-color: var(--mat-sys-surface-container-highest),
+        subtitle-text-color: var(--mat-sys-on-surface-variant),
+      )
+    );
+
+    mat-card {
+      color: var(--mat-sys-on-surface);
+    }
+
+    .primary-content,
+    .google-visualization-tooltip-item,
+    .xprof-diff-neutral {
+      color: var(--mat-sys-on-surface);
+    }
+
+    .description,
+    .xprof-diff-zero {
+      color: var(--mat-sys-on-surface-variant);
+    }
+
+    .xprof-diff-better {
+      color: var(--mat-sys-success);
+    }
+
+    .xprof-diff-worse {
+      color: var(--mat-sys-error);
+    }
+
+    .google-visualization-table-tr-head,
+    .google-visualization-table-th,
+    .google-visualization-table-table th,
+    .google-chart-table-header-cell {
+      background-color: var(--mat-sys-surface-container-high);
+      background-image: none;
+      border-color: var(--mat-sys-outline-variant);
+      color: var(--mat-sys-on-surface);
+    }
+
+    .google-visualization-table-table,
+    .google-visualization-table-tr-even,
+    .google-visualization-table-tr-odd,
+    .google-visualization-table-td,
+    .google-visualization-table-table td,
+    .google-chart-table-table-cell {
+      background-color: var(--mat-sys-surface-container-low);
+      border-color: var(--mat-sys-outline-variant);
+      color: var(--mat-sys-on-surface);
+    }
+
+    .google-visualization-table-tr-over,
+    .google-visualization-table-tr-over td {
+      background-color: var(--mat-sys-surface-container-high);
+    }
+
+    .google-visualization-table-tr-sel,
+    .google-visualization-table-tr-sel td {
+      background-color: var(--mat-sys-primary-container);
+      color: var(--mat-sys-on-primary-container);
+    }
+
+    // Google Charts paints the pagination bar, its arrow buttons, and the page
+    // links with light `.gradient` and sprite images.
+    .google-visualization-table-div-page,
+    .google-visualization-table-div-page [role='button'],
+    .google-visualization-table-page-number {
+      background-color: var(--mat-sys-surface-container-high);
+      background-image: none;
+      border-color: var(--mat-sys-outline-variant);
+      color: var(--mat-sys-on-surface);
+    }
+
+    // Closure CustomButton draws borders on nested outer/inner boxes rather
+    // than on `[role='button']` itself; preserve focused outlines.
+    .google-visualization-table-div-page
+      [role='button']:not(.goog-custom-button-focused)
+      .goog-custom-button-outer-box,
+    .google-visualization-table-div-page
+      [role='button']:not(.goog-custom-button-focused)
+      .goog-custom-button-inner-box {
+      border-color: var(--mat-sys-outline-variant);
+    }
+
+    .google-visualization-table-div-page
+      .goog-custom-button-disabled
+      .goog-custom-button-outer-box,
+    .google-visualization-table-div-page
+      .goog-custom-button-disabled
+      .goog-custom-button-inner-box {
+      // stylelint-disable-next-line declaration-no-important -- Override Closure custombutton.css `!important` #999 disabled border.
+      border-color: var(--mat-sys-outline-variant) !important;
+    }
+
+    .google-visualization-table-page-prev,
+    .google-visualization-table-page-next {
+      color: var(--mat-sys-on-surface);
+    }
+
+    .google-visualization-table-page-number:hover {
+      background-color: var(--mat-sys-surface-container-highest);
+    }
+
+    .google-visualization-table-page-number.current {
+      background-color: var(--mat-sys-primary-container);
+      color: var(--mat-sys-on-primary-container);
+    }
+
+    .google-visualization-tooltip {
+      background-color: var(--mat-sys-surface-container-highest);
+      border-color: var(--mat-sys-outline-variant);
+      color: var(--mat-sys-on-surface);
+    }
+
+    .google-visualization-tooltip-item > span {
+      // stylelint-disable-next-line declaration-no-important -- Override inline black color set by Google Charts HTML tooltips.
+      color: var(--mat-sys-on-surface) !important;
+    }
+  }
+
+  // Keep card subtitle color aligned with `--mat-sys-on-surface-variant` when
+  // `.xprof-gm3` is active on the document root or a descendant shell.
+  :is(html.dark-theme, body.dark-theme, html.dark, [data-theme='dark'])
+    .xprof-gm3,
+  html.xprof-gm3 body.dark-theme,
+  .xprof-gm3 [data-theme='dark'] {
+    @include mat.card-overrides(
+      (
+        subtitle-text-color: var(--mat-sys-on-surface-variant),
+      )
+    );
+  }
+}

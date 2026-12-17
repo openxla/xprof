@@ -50,6 +50,7 @@
 #include "frontend/app/components/trace_viewer_v2/timeline/motion.h"
 #include "frontend/app/components/trace_viewer_v2/timeline/packed_timeline_storage.h"
 #include "frontend/app/components/trace_viewer_v2/timeline/time_range.h"
+#include "frontend/app/components/trace_viewer_v2/timeline/timeline_event_lookup.h"
 #include "frontend/app/components/trace_viewer_v2/timeline/timeline_hlo_dependencies.h"
 #include "frontend/app/components/trace_viewer_v2/timeline/timeline_internal.h"
 #include "frontend/app/components/trace_viewer_v2/timeline/track_order.h"
@@ -1004,6 +1005,18 @@ bool DrawTextWithEllipsis(ImFont* font, absl::string_view text, ImU32 color,
   ImGui::PopFont();
   return truncated;
 }
+
+// Distance from the splitter (`tracks_start_pos.x + label_width_`) to the left
+// edge of the rightmost track icon button.
+constexpr Pixel kTrackRightmostButtonOffset =
+    kSplitterOffset + kTrackIconButtonMarginRight + kTrackIconButtonSize;
+// Adjacent 32x32 track icon buttons (pin, hide, and reorder drag handle) share
+// an overlapping hit layout with `kTrackManagementButtonSpacing` between
+// centers, splitting the overlap symmetrically at the midpoint boundary.
+constexpr Pixel kTrackIconButtonHalfOverlap =
+    (kTrackIconButtonSize - kTrackManagementButtonSpacing) * 0.5f;
+constexpr Pixel kTrackIconEdgeButtonHitWidth =
+    kTrackIconButtonSize - kTrackIconButtonHalfOverlap;
 
 // Returns the width reserved on the right side of a label row for
 // `button_count` icon buttons (the pin and hide buttons and the drag handle).
@@ -2172,19 +2185,11 @@ FlameChartTimelineData::GetEntryArgs(size_t index) const {
 
 Pixel Timeline::CalculateTrackManagementButtonWidth(int button_count) {
   if (button_count <= 0) return 0.0f;
-  if (button_count == 1) {
-    return kTrackIconButtonSize + kTrackIconButtonMarginRight;
-  }
-  // When 2 buttons are present (pin and hide), they overlap with
-  // `kTrackManagementButtonSpacing` between centers.
-  const Pixel management_pair_width =
-      kTrackIconButtonSize + kTrackManagementButtonSpacing;
-  if (button_count == 2) {
-    return management_pair_width + kTrackIconButtonMarginRight;
-  }
-  // When 3 buttons are present (pin, hide, and reorder drag handle):
-  return (button_count - 2) * (kTrackIconButtonSize + kTrackIconButtonGap) +
-         management_pair_width + kTrackIconButtonMarginRight;
+  // Adjacent track icon buttons (pin, hide, and reorder drag handle) share an
+  // overlapping layout with `kTrackManagementButtonSpacing` between centers.
+  return kTrackIconButtonSize +
+         (button_count - 1) * kTrackManagementButtonSpacing +
+         kTrackIconButtonMarginRight;
 }
 
 int Timeline::GetNextGroupStartLevel(const FlameChartTimelineData& data,
@@ -3614,6 +3619,7 @@ void Timeline::ReleaseTimelineEntriesPreservingState() {
 
 void Timeline::ReleaseTimelineEntriesPreservingStateInternal(
     bool preserve_groups) {
+  ++data_epoch_;
   observed_track_levels_.SyncSingleTecExpandedStates(timeline_data_.groups);
   CaptureSelectionStateIfNeeded();
   ClearZoomMipCache();
@@ -4599,6 +4605,7 @@ bool Timeline::RestoreSavedFullOverview() {
   mip_local_color_lut_group_ = nullptr;
   ClearZoomMipCache();
   UpdateLevelPositions(saved_full_overview_->data);
+  ++data_epoch_;
   timeline_data_.ReleaseEntryMemory();
   timeline_data_ = std::move(saved_full_overview_->data);
   timeline_data_.RebuildLevelToGroupIndex();
@@ -4769,6 +4776,7 @@ void Timeline::ResetForNewDataset() {
   selected_counter_points_.clear();
   hovered_event_index_ = -1;
   last_reported_hovered_event_index_ = -1;
+  temporary_highlights_.clear();
   event_index_to_scroll_to_ = -1;
   group_index_to_scroll_to_ = -1;
 
@@ -5246,6 +5254,7 @@ void Timeline::Draw() {
   overlay_pill_hit_targets_.clear();
   DrawSelectedTimeRanges(current_timeline_width_, px_per_time_unit_val);
   DrawBookmarks(current_timeline_width_, px_per_time_unit_val);
+  DrawTemporaryHighlight(current_timeline_width_, tracks_start_screen_pos.y);
   ProcessOverlayPillInteractions();
   // A press on a close button or editable overlay pill does not start a pan,
   // a selection or a resize as well.
@@ -5990,12 +5999,17 @@ bool Timeline::DrawTrackRow(int group_index, const ImVec2& tracks_start_pos,
     needs_layout_update = true;
   }
   if (ShouldShowTrackReorderHandle(group_index)) {
-    // The drag handle is the rightmost icon button of the label column.
+    // The drag handle is the rightmost icon button of the label column. When a
+    // hide button sits to its left on a process row, trim the shared overlap so
+    // clicks resolve to the nearest glyph center at the midpoint boundary.
+    const bool has_left_button = HasTrackManagementButtons(group_index);
     ImGui::SetCursorPos(
-        ImVec2(tracks_start_pos.x + label_width_ - kSplitterOffset -
-                   kTrackIconButtonMarginRight - kTrackIconButtonSize,
+        ImVec2(tracks_start_pos.x + label_width_ - kTrackRightmostButtonOffset,
                tracks_start_pos.y + group_offsets_[group_index]));
-    DrawTrackReorderHandle(group_index, first_line_height);
+    DrawTrackReorderHandle(
+        group_index, first_line_height,
+        /*hit_offset_x=*/has_left_button ? kTrackIconButtonHalfOverlap : 0.0f,
+        has_left_button ? kTrackIconEdgeButtonHitWidth : kTrackIconButtonSize);
   }
 
   ImGui::SetCursorPos(ImVec2(tracks_start_pos.x + label_width_,
@@ -6528,31 +6542,68 @@ void Timeline::RevealEvent(int index, absl::string_view name,
   // Tolerance in microseconds to accommodate floating-point conversion jitter
   // across the JavaScript/WASM boundary (e.g. double precision differences).
   constexpr Microseconds kTimestampToleranceUs = 1.0;
+  // Per-level candidate cap for the second look at levels where the default cap
+  // of `FindEventByIdentity` hid a match.
+  constexpr size_t kMaxFallbackCandidatesPerLevel = 4096;
 
-  const size_t n = timeline_data_.TimedEventCount();
-
-  auto matches_identity = [&](size_t i) {
-    if (std::abs(timeline_data_.EntryStartUs(i) - start_us) >=
-        kTimestampToleranceUs) {
-      return false;
-    }
-    const Microseconds entry_dur = timeline_data_.EntryTotalUs(i);
-    const bool durations_match =
-        (std::isnan(entry_dur) && std::isnan(duration_us)) ||
-        (entry_dur <= 0.0 && duration_us <= 0.0) ||
-        std::abs(entry_dur - duration_us) < kTimestampToleranceUs;
-    return durations_match && GetEventName(static_cast<int>(i)) == name;
-  };
+  const EventIdentity identity = {
+      .name = name, .start_us = start_us, .duration_us = duration_us};
 
   int target_index = -1;
-  if (index >= 0 && static_cast<size_t>(index) < n &&
-      matches_identity(static_cast<size_t>(index))) {
+  if (MatchesEventIdentity(timeline_data_, index, identity,
+                           kTimestampToleranceUs)) {
     target_index = index;
   } else {
-    for (size_t i = 0; i < n; ++i) {
-      if (matches_identity(i)) {
-        target_index = static_cast<int>(i);
-        break;
+    // Try tight tolerance first so busy unrelated levels do not overflow the
+    // per-level candidate cap over a wide 1 us window.
+    EventLookupResult result = FindEventByIdentity(timeline_data_, identity);
+    if (result.status == EventLookupStatus::kNotFound) {
+      result =
+          FindEventByIdentity(timeline_data_, identity, kTimestampToleranceUs);
+    }
+    // Look for an exact match first, so that a burst of earlier near events
+    // cannot use up the cap before the events at `start_us` are inspected.
+    if (result.exact_candidates_truncated &&
+        !MatchesEventIdentity(timeline_data_, result.first_match_index,
+                              identity, /*tolerance_us=*/0.0)) {
+      const EventLookupResult exact_result =
+          FindEventByIdentity(timeline_data_, identity, /*tolerance_us=*/0.0,
+                              kMaxFallbackCandidatesPerLevel);
+      if (exact_result.first_match_index != -1) result = exact_result;
+    }
+    if (result.first_match_index == -1 && result.near_candidates_truncated) {
+      result =
+          FindEventByIdentity(timeline_data_, identity, kTimestampToleranceUs,
+                              kMaxFallbackCandidatesPerLevel);
+    }
+    // Preserve first-match tie-breaking for legacy 4-arg callers (e.g. flow
+    // navigation on integer-us traces that omit pid/track).
+    target_index = result.first_match_index;
+
+    const bool has_level_index =
+        timeline_data_.total_levels() > 0 &&
+        (timeline_data_.HasContiguousLevelOrder() ||
+         (timeline_data_.level_event_indices.size() ==
+              timeline_data_.total_events() &&
+          timeline_data_.level_offsets.back() ==
+              timeline_data_.total_events()));
+    if (target_index == -1 &&
+        !(timeline_data_.all_levels_start_sorted && has_level_index)) {
+      // Fallback for unsorted or unindexed data that FindEventByIdentity
+      // skips. Prefers an exact match over an earlier near match.
+      const int timed_event_count =
+          static_cast<int>(timeline_data_.TimedEventCount());
+      for (int i = 0; i < timed_event_count; ++i) {
+        if (!MatchesEventIdentity(timeline_data_, i, identity,
+                                  kTimestampToleranceUs)) {
+          continue;
+        }
+        if (MatchesEventIdentity(timeline_data_, i, identity,
+                                 /*tolerance_us=*/0.0)) {
+          target_index = i;
+          break;
+        }
+        if (target_index == -1) target_index = i;
       }
     }
   }
@@ -6562,6 +6613,16 @@ void Timeline::RevealEvent(int index, absl::string_view name,
   } else {
     ShowNavigationWarningNotification("Event not found");
   }
+}
+
+EventLookupStatus Timeline::RevealEventByIdentity(
+    const EventIdentity& identity) {
+  const EventLookupResult result =
+      FindEventByIdentity(timeline_data_, identity);
+  if (result.status == EventLookupStatus::kFound) {
+    RevealEvent(result.event_index);
+  }
+  return result.status;
 }
 
 void Timeline::ZoomEvent(int event_index) {
@@ -9722,32 +9783,30 @@ bool Timeline::DrawTrackManagementButtons(int group_index, const Group& group,
 
   // The buttons are right-aligned in the label column with a small margin
   // before the splitter: [pin] spacing [hide] margin | splitter, or
-  // [pin] spacing [hide] gap [drag handle] margin | splitter when reordering
-  // is on, even for a disabled handle. The pin and hide buttons share an
+  // [pin] spacing [hide] spacing [drag handle] margin | splitter when
+  // reordering is on, even for a disabled handle. Adjacent buttons share an
   // overlapping hit layout with glyph centers `kTrackManagementButtonSpacing`
   // apart.
-  const Pixel drag_handle_width =
-      ShouldShowTrackReorderHandle(group_index)
-          ? kTrackIconButtonSize + kTrackIconButtonGap
-          : 0.0f;
+  const bool has_drag_handle = ShouldShowTrackReorderHandle(group_index);
+  const Pixel drag_handle_offset =
+      has_drag_handle ? kTrackManagementButtonSpacing : 0.0f;
   const Pixel row_y = tracks_start_pos.y + group_offsets_[group_index];
-  const Pixel hide_x = tracks_start_pos.x + label_width_ - kSplitterOffset -
-                       kTrackIconButtonMarginRight - kTrackIconButtonSize -
-                       drag_handle_width;
+  const Pixel hide_x = tracks_start_pos.x + label_width_ -
+                       kTrackRightmostButtonOffset - drag_handle_offset;
   const Pixel pin_x = hide_x - kTrackManagementButtonSpacing;
 
-  // The overlap between the two 32x32 hit targets resolves deterministically
-  // to the nearest glyph center at the midpoint boundary.
-  const Pixel overlap = kTrackIconButtonSize - kTrackManagementButtonSpacing;
-  const Pixel half_overlap = overlap * 0.5f;
-  const Pixel effective_hit_width = kTrackIconButtonSize - half_overlap;
+  // When the reorder drag handle sits to the right of hide, hide trims both
+  // sides symmetrically, leaving a hit width of
+  // `kTrackManagementButtonSpacing`.
+  const Pixel hide_hit_width = has_drag_handle ? kTrackManagementButtonSpacing
+                                               : kTrackIconEdgeButtonHitWidth;
 
   // Position and draw Pin button
   ImGui::SetCursorPos(ImVec2(pin_x, row_y));
   const bool is_pinned = pinned_track_names_.contains(group.name);
   const bool is_track_hidden = hidden_track_names_.contains(group.name);
   if (DrawPinButton(group_index, centereable_height, is_pinned,
-                    /*hit_offset_x=*/0.0f, effective_hit_width)) {
+                    /*hit_offset_x=*/0.0f, kTrackIconEdgeButtonHitWidth)) {
     if (!is_pinned && !is_track_hidden) {
       DeferTrackPlacement(group_index, &header_pinned_);
     }
@@ -9762,7 +9821,8 @@ bool Timeline::DrawTrackManagementButtons(int group_index, const Group& group,
   // Position and draw Hide button
   ImGui::SetCursorPos(ImVec2(hide_x, row_y));
   if (DrawHideButton(group_index, centereable_height, is_track_hidden,
-                     /*hit_offset_x=*/half_overlap, effective_hit_width)) {
+                     /*hit_offset_x=*/kTrackIconButtonHalfOverlap,
+                     hide_hit_width)) {
     if (!is_track_hidden) DeferTrackPlacement(group_index, &header_hidden_);
     needs_layout_update = true;
     minimap_schedule_dirty_ = true;
@@ -12578,16 +12638,19 @@ int Timeline::TrailingButtonCount(int group_index) const {
          (ShouldShowTrackReorderHandle(group_index) ? 1 : 0);
 }
 
-void Timeline::DrawTrackReorderHandle(int group_index, Pixel row_height) {
+void Timeline::DrawTrackReorderHandle(int group_index, Pixel row_height,
+                                      Pixel hit_offset_x,
+                                      std::optional<Pixel> hit_width) {
   if (row_height <= 0.0f) return;
   const bool enabled = IsGroupReorderable(group_index);
   const ImVec2 cursor = ImGui::GetCursorScreenPos();
   const ImVec2 min(std::floor(cursor.x), std::floor(cursor.y));
-  ImGui::SetCursorScreenPos(min);
+  ImGui::SetCursorScreenPos(ImVec2(min.x + hit_offset_x, min.y));
   // Rows are pointer targets only; keyboard arrows navigate the timeline.
   ImGui::PushItemFlag(ImGuiItemFlags_NoNav, true);
-  ImGui::InvisibleButton("##reorder_handle",
-                         ImVec2(kTrackIconButtonSize, row_height));
+  ImGui::InvisibleButton(
+      "##reorder_handle",
+      ImVec2(hit_width.value_or(kTrackIconButtonSize), row_height));
   ImGui::PopItemFlag();
   const ImGuiID handle_id = ImGui::GetItemID();
   const bool hovered = ImGui::IsItemHovered();
@@ -12621,6 +12684,7 @@ void Timeline::DrawTrackReorderHandle(int group_index, Pixel row_height) {
       palette_.GetColor(ColorPalette::Key::kForeground).value_or(kBlackColor);
   const ImVec2 center(min.x + kTrackIconButtonSize * 0.5f,
                       min.y + row_height * 0.5f);
+  ScopedBodyLargeFont font_scope;
   if (!enabled) {
     DrawDragHandleIcon(
         draw_list, center.x, center.y,

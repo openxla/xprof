@@ -53,6 +53,7 @@ export class HostOp implements OnChanges, OnInit {
     },
     width: 1000,
     height: 400,
+    backgroundColor: {fill: 'transparent'},
   };
 
   dataInfo: ChartDataInfo = {

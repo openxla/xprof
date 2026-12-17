@@ -108,6 +108,17 @@ inline constexpr float kRoleHeaderTintOpacity = 0.12f;
 inline constexpr ImU32 kCounterHoverColor = kBlue80;
 inline constexpr ImU32 kHoverMaskColor = kTransparentWhiteColor;
 inline constexpr ImU32 kSelectedBorderColor = kBlueColor;
+// The temporary highlight (see Timeline::SetTemporaryHighlight()) is amber,
+// which nothing else on the timeline uses: a ring around a visible event, and
+// a subtle translucent column with soft edges over time-range, counter, or
+// off-track/unmatched targets.
+inline constexpr ImU32 kTemporaryHighlightColor = IM_COL32(255, 193, 7, 255);
+inline constexpr ImU32 kTemporaryHighlightColumnColor =
+    IM_COL32(255, 193, 7, 24);
+inline constexpr ImU32 kTemporaryHighlightColumnEdgeColor =
+    IM_COL32(255, 193, 7, 110);
+// A dark line around the ring keeps it visible on a light background.
+inline constexpr ImU32 kTemporaryHighlightOutlineColor = IM_COL32(0, 0, 0, 140);
 inline constexpr Pixel kCounterHoverThickness = 3.5f;
 // The arrows between the selected HLO op and its operands and consumers run
 // up or down from a bar, along a lane outside the rows involved, and up or
@@ -183,17 +194,8 @@ inline constexpr Pixel kTrackCollapsedStackSpacing = 2.0f;
 inline constexpr Pixel kTrackCountChipHeight = 14.0f;
 // The horizontal padding inside the count chip.
 inline constexpr Pixel kTrackCountChipPaddingX = 5.0f;
-// The vertical distance between the centers of the three lines of the drag
-// handle icon.
-inline constexpr Pixel kTrackDragHandleLineSpacing = 4.0f;
-// The thickness of each line of the drag handle icon.
-inline constexpr Pixel kTrackDragHandleLineThickness = 2.0f;
-// The width of the lines of the drag handle icon.
-inline constexpr Pixel kTrackDragHandleLineWidth = 12.0f;
 // The height of the drop shadow cast below process headers.
 inline constexpr Pixel kTrackHeaderShadowHeight = 4.0f;
-// The gap between adjacent icon buttons (pin, hide, and drag handle).
-inline constexpr Pixel kTrackIconButtonGap = 0.0f;
 // The margin between the rightmost icon button and the label column's edge.
 inline constexpr Pixel kTrackIconButtonMarginRight = 2.0f;
 // The size of the square icon buttons (pin, hide, and drag handle) and their
@@ -207,7 +209,7 @@ inline constexpr Pixel kTrackLabelPaddingLeft = 6.0f;
 // The space between the end of a label row's content and the splitter.
 inline constexpr Pixel kTrackLabelPaddingRight = 8.0f;
 // The distance between the centers of adjacent track management icon buttons
-// (pin and hide).
+// (pin, hide, and reorder drag handle).
 inline constexpr Pixel kTrackManagementButtonSpacing = 24.0f;
 // While a track is dragged within this distance of the top or bottom edge of
 // the tracks area, the tracks scroll towards that edge.

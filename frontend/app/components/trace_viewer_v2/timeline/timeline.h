@@ -2491,8 +2491,11 @@ class Timeline {
   // pin and hide buttons of processes, and the drag handle.
   int TrailingButtonCount(int group_index) const;
   // Draws the drag handle of a track row, `row_height` tall, with the cursor at
-  // its top-left, and starts a drag once the pointer drags it.
-  void DrawTrackReorderHandle(int group_index, Pixel row_height);
+  // its top-left, and starts a drag once the pointer drags it. `hit_offset_x`
+  // and `hit_width` trim the hit rect when an adjacent icon button overlaps.
+  void DrawTrackReorderHandle(int group_index, Pixel row_height,
+                              Pixel hit_offset_x = 0.0f,
+                              std::optional<Pixel> hit_width = std::nullopt);
   // Starts dragging the track at `group_index` by the handle `handle_id`.
   void BeginTrackDrag(int group_index, ImGuiID handle_id);
   // Advances an in-progress track drag: auto-scrolls, updates and draws the

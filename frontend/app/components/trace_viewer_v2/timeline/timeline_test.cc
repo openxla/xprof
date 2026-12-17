@@ -4454,8 +4454,9 @@ TEST(TimelineConstantsTest, CalculateTrackManagementButtonWidth) {
   EXPECT_EQ(Timeline::CalculateTrackManagementButtonWidth(1), 34.0f);
   // 2 buttons (pin + hide, overlapping): 32px + 24px + 2px margin = 58px.
   EXPECT_EQ(Timeline::CalculateTrackManagementButtonWidth(2), 58.0f);
-  // 3 buttons (pin + hide + drag handle): 32px + 56px + 2px margin = 90px.
-  EXPECT_EQ(Timeline::CalculateTrackManagementButtonWidth(3), 90.0f);
+  // 3 buttons (pin + hide + drag handle, equally spaced):
+  // 32px + 2 * 24px + 2px margin = 82px.
+  EXPECT_EQ(Timeline::CalculateTrackManagementButtonWidth(3), 82.0f);
 }
 
 // =============================================================================
@@ -20229,14 +20230,75 @@ TEST_F(TrackReorderTest, HandleIsRightOfPinAndHideButtons) {
 
   MovePointer(HandleX(), RowCenterY(3));
   EXPECT_EQ(ImGui::GetMouseCursor(), ImGuiMouseCursor_ResizeNS);
-  // The hide button moved left by one button to make room for the handle.
-  MovePointer(HandleX() - kTrackIconButtonSize - kTrackIconButtonGap,
-              RowCenterY(3));
+  // The hide button sits `kTrackManagementButtonSpacing` left of the handle,
+  // matching the distance between the pin and hide buttons.
+  MovePointer(HandleX() - kTrackManagementButtonSpacing, RowCenterY(3));
   EXPECT_EQ(ImGui::GetMouseCursor(), ImGuiMouseCursor_Hand);
   ImGui::GetIO().AddMouseButtonEvent(ImGuiMouseButton_Left, true);
   SimulateFrame();
   ReleaseMouse();
   EXPECT_TRUE(timeline_.hidden_track_names_.contains("P2"));
+}
+
+TEST_F(TrackReorderTest,
+       PinHideAndHandleAreEquallySpacedWithMidpointHitResolution) {
+  auto load_two_processes = [&]() {
+    timeline_.pinned_track_names_.clear();
+    timeline_.hidden_track_names_.clear();
+    timeline_.set_track_management_enabled(true);
+    Load(TwoProcessesData());
+  };
+  load_two_processes();
+
+  const float handle_center_x = HandleX();
+  const float hide_center_x = handle_center_x - kTrackManagementButtonSpacing;
+  const float pin_center_x = hide_center_x - kTrackManagementButtonSpacing;
+  const float pin_hide_midpoint_x = (pin_center_x + hide_center_x) * 0.5f;
+  const float hide_handle_midpoint_x = (hide_center_x + handle_center_x) * 0.5f;
+  const float process_y = RowCenterY(3);
+
+  // Just left of the pin/hide midpoint hits the pin button.
+  MovePointer(pin_hide_midpoint_x - 1.0f, process_y);
+  EXPECT_EQ(ImGui::GetMouseCursor(), ImGuiMouseCursor_Hand);
+  ImGui::GetIO().AddMouseButtonEvent(ImGuiMouseButton_Left, true);
+  SimulateFrame();
+  ReleaseMouse();
+  EXPECT_TRUE(timeline_.pinned_track_names_.contains("P2"));
+  EXPECT_FALSE(timeline_.hidden_track_names_.contains("P2"));
+
+  load_two_processes();
+
+  // At the pin/hide midpoint tie-breaks to the hide button.
+  MovePointer(pin_hide_midpoint_x, process_y);
+  EXPECT_EQ(ImGui::GetMouseCursor(), ImGuiMouseCursor_Hand);
+  ImGui::GetIO().AddMouseButtonEvent(ImGuiMouseButton_Left, true);
+  SimulateFrame();
+  ReleaseMouse();
+  EXPECT_TRUE(timeline_.hidden_track_names_.contains("P2"));
+  EXPECT_FALSE(timeline_.pinned_track_names_.contains("P2"));
+
+  load_two_processes();
+
+  // Just left of the hide/handle midpoint still hits the hide button.
+  MovePointer(hide_handle_midpoint_x - 1.0f, process_y);
+  EXPECT_EQ(ImGui::GetMouseCursor(), ImGuiMouseCursor_Hand);
+  ImGui::GetIO().AddMouseButtonEvent(ImGuiMouseButton_Left, true);
+  SimulateFrame();
+  ReleaseMouse();
+  EXPECT_TRUE(timeline_.hidden_track_names_.contains("P2"));
+  EXPECT_FALSE(timeline_.pinned_track_names_.contains("P2"));
+
+  load_two_processes();
+
+  // At the hide/handle midpoint tie-breaks to the reorder handle.
+  MovePointer(hide_handle_midpoint_x, process_y);
+  EXPECT_EQ(ImGui::GetMouseCursor(), ImGuiMouseCursor_ResizeNS);
+
+  // Thread tracks have no pin/hide buttons, so the drag handle keeps its full
+  // hit width on the left side.
+  MovePointer(handle_center_x - kTrackIconButtonSize * 0.5f + 1.0f,
+              RowCenterY(1));
+  EXPECT_EQ(ImGui::GetMouseCursor(), ImGuiMouseCursor_ResizeNS);
 }
 
 TEST_F(TrackReorderTest, DropAnimatesTracksToTheirNewPlaces) {

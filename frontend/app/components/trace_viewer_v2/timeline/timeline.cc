@@ -2060,19 +2060,11 @@ FlameChartTimelineData::GetEntryArgs(size_t index) const {
 
 Pixel Timeline::CalculateTrackManagementButtonWidth(int button_count) {
   if (button_count <= 0) return 0.0f;
-  if (button_count == 1) {
-    return kTrackIconButtonSize + kTrackIconButtonMarginRight;
-  }
-  // When 2 buttons are present (pin and hide), they overlap with
-  // `kTrackManagementButtonSpacing` between centers.
-  const Pixel management_pair_width =
-      kTrackIconButtonSize + kTrackManagementButtonSpacing;
-  if (button_count == 2) {
-    return management_pair_width + kTrackIconButtonMarginRight;
-  }
-  // When 3 buttons are present (pin, hide, and reorder drag handle):
-  return (button_count - 2) * (kTrackIconButtonSize + kTrackIconButtonGap) +
-         management_pair_width + kTrackIconButtonMarginRight;
+  // Adjacent track icon buttons (pin, hide, and reorder drag handle) share an
+  // overlapping layout with `kTrackManagementButtonSpacing` between centers.
+  return kTrackIconButtonSize +
+         (button_count - 1) * kTrackManagementButtonSpacing +
+         kTrackIconButtonMarginRight;
 }
 
 int Timeline::GetNextGroupStartLevel(const FlameChartTimelineData& data,
@@ -5330,12 +5322,21 @@ bool Timeline::DrawTrackRow(int group_index, const ImVec2& tracks_start_pos,
     needs_layout_update = true;
   }
   if (IsGroupReorderable(group_index)) {
-    // The drag handle is the rightmost icon button of the label column.
+    // The drag handle is the rightmost icon button of the label column. When a
+    // hide button sits to its left on a process row, trim the shared overlap so
+    // clicks resolve to the nearest glyph center at the midpoint boundary.
+    const bool has_left_button = track_management_enabled_ && is_process;
+    const Pixel half_overlap =
+        has_left_button
+            ? (kTrackIconButtonSize - kTrackManagementButtonSpacing) * 0.5f
+            : 0.0f;
     ImGui::SetCursorPos(
         ImVec2(tracks_start_pos.x + label_width_ - kSplitterOffset -
                    kTrackIconButtonMarginRight - kTrackIconButtonSize,
                tracks_start_pos.y + group_offsets_[group_index]));
-    DrawTrackReorderHandle(group_index, first_line_height);
+    DrawTrackReorderHandle(group_index, first_line_height,
+                           /*hit_offset_x=*/half_overlap,
+                           kTrackIconButtonSize - half_overlap);
   }
 
   ImGui::SetCursorPos(ImVec2(tracks_start_pos.x + label_width_,
@@ -8351,30 +8352,31 @@ bool Timeline::DrawTrackManagementButtons(int group_index, const Group& group,
 
   // The buttons are right-aligned in the label column with a small margin
   // before the splitter: [pin] spacing [hide] margin | splitter, or
-  // [pin] spacing [hide] gap [drag handle] margin | splitter for reorderable
-  // processes. The pin and hide buttons share an overlapping hit layout where
-  // glyph centers sit `kTrackManagementButtonSpacing` apart.
-  const Pixel drag_handle_width =
-      IsGroupReorderable(group_index)
-          ? kTrackIconButtonSize + kTrackIconButtonGap
-          : 0.0f;
+  // [pin] spacing [hide] spacing [drag handle] margin | splitter for
+  // reorderable processes. Adjacent buttons share an overlapping hit layout
+  // where glyph centers sit `kTrackManagementButtonSpacing` apart.
+  const bool is_reorderable = IsGroupReorderable(group_index);
+  const Pixel drag_handle_offset =
+      is_reorderable ? kTrackManagementButtonSpacing : 0.0f;
   const Pixel row_y = tracks_start_pos.y + group_offsets_[group_index];
   const Pixel hide_x = tracks_start_pos.x + label_width_ - kSplitterOffset -
                        kTrackIconButtonMarginRight - kTrackIconButtonSize -
-                       drag_handle_width;
+                       drag_handle_offset;
   const Pixel pin_x = hide_x - kTrackManagementButtonSpacing;
 
-  // The overlap between the two 32x32 hit targets resolves deterministically
-  // to the nearest glyph center at the midpoint boundary.
+  // Adjacent 32x32 hit targets overlap symmetrically so each click resolves
+  // deterministically to the nearest glyph center at the midpoint boundary.
   const Pixel overlap = kTrackIconButtonSize - kTrackManagementButtonSpacing;
   const Pixel half_overlap = overlap * 0.5f;
-  const Pixel effective_hit_width = kTrackIconButtonSize - half_overlap;
+  const Pixel edge_hit_width = kTrackIconButtonSize - half_overlap;
+  const Pixel hide_hit_width =
+      is_reorderable ? kTrackIconButtonSize - overlap : edge_hit_width;
 
   // Position and draw Pin button
   ImGui::SetCursorPos(ImVec2(pin_x, row_y));
   const bool is_pinned = pinned_track_names_.contains(group.name);
   if (DrawPinButton(group_index, centereable_height, is_pinned,
-                    /*hit_offset_x=*/0.0f, effective_hit_width)) {
+                    /*hit_offset_x=*/0.0f, edge_hit_width)) {
     needs_layout_update = true;
     minimap_schedule_dirty_ = true;
     ShowNavigationWarningNotification(
@@ -8387,7 +8389,7 @@ bool Timeline::DrawTrackManagementButtons(int group_index, const Group& group,
   ImGui::SetCursorPos(ImVec2(hide_x, row_y));
   const bool is_track_hidden = hidden_track_names_.contains(group.name);
   if (DrawHideButton(group_index, centereable_height, is_track_hidden,
-                     /*hit_offset_x=*/half_overlap, effective_hit_width)) {
+                     /*hit_offset_x=*/half_overlap, hide_hit_width)) {
     needs_layout_update = true;
     minimap_schedule_dirty_ = true;
     // The state was toggled inside DrawHideButton, so we should check the
@@ -10270,15 +10272,18 @@ int Timeline::TrailingButtonCount(int group_index) const {
          (IsGroupReorderable(group_index) ? 1 : 0);
 }
 
-void Timeline::DrawTrackReorderHandle(int group_index, Pixel row_height) {
+void Timeline::DrawTrackReorderHandle(int group_index, Pixel row_height,
+                                      Pixel hit_offset_x,
+                                      std::optional<Pixel> hit_width) {
   if (row_height <= 0.0f) return;
   const ImVec2 cursor = ImGui::GetCursorScreenPos();
   const ImVec2 min(std::floor(cursor.x), std::floor(cursor.y));
-  ImGui::SetCursorScreenPos(min);
+  ImGui::SetCursorScreenPos(ImVec2(min.x + hit_offset_x, min.y));
   // Rows are pointer targets only; keyboard arrows navigate the timeline.
   ImGui::PushItemFlag(ImGuiItemFlags_NoNav, true);
-  ImGui::InvisibleButton("##reorder_handle",
-                         ImVec2(kTrackIconButtonSize, row_height));
+  ImGui::InvisibleButton(
+      "##reorder_handle",
+      ImVec2(hit_width.value_or(kTrackIconButtonSize), row_height));
   ImGui::PopItemFlag();
   const ImGuiID handle_id = ImGui::GetItemID();
   const bool hovered = ImGui::IsItemHovered();
@@ -10318,6 +10323,7 @@ void Timeline::DrawTrackReorderHandle(int group_index, Pixel row_height) {
     DrawIconButtonStateLayer(draw_list, center, radius, pressed, emphasis,
                              foreground_color);
   }
+  ScopedBodyLargeFont font_scope;
   DrawDragHandleIcon(
       draw_list, center.x, center.y,
       is_drag_source

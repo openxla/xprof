@@ -1,0 +1,75 @@
+:host {
+  display: block;
+  width: 100%;
+  height: 100%;
+  container: empty-drawer / size;
+  // Preserve an intrinsic height when embedded in an auto-height ancestor so
+  // size containment does not collapse the empty drawer to 0px.
+  contain-intrinsic-height: 140px;
+}
+
+.empty-drawer-state {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: safe center;
+  height: 100%;
+  // Default top clearance leaves room for a split-gutter drag handle above the
+  // drawer. Hosts that already provide top spacing (e.g. a drawer header) or
+  // reuse this component outside a split drawer can override
+  // --empty-drawer-top-clearance with a CSS length (e.g. 0px).
+  padding: calc(8px + var(--empty-drawer-top-clearance, 16px)) 16px 8px;
+  box-sizing: border-box;
+  text-align: center;
+  user-select: none;
+  color: var(--mat-sys-on-surface);
+}
+
+.empty-drawer-illustration {
+  width: 148px;
+  height: auto;
+  margin-bottom: 8px;
+  pointer-events: none;
+  flex-shrink: 0;
+}
+
+.empty-drawer-cursor {
+  fill: var(--mat-sys-surface);
+}
+
+.empty-drawer-title {
+  font-size: 12.5px;
+  font-weight: 500;
+  line-height: 1.375;
+  color: var(--mat-sys-on-surface);
+}
+
+.empty-drawer-subtitle {
+  margin-top: 2px;
+  font-size: 12px;
+  font-weight: 400;
+  line-height: 1.375;
+  color: var(--mat-sys-on-surface-variant);
+}
+
+// Hide the illustration instead of shrinking it when the drawer is too short
+// to fit the fixed-size SVG and text with clearance for the drag handle, and
+// tighten vertical padding so the text fits cleanly in compact drawers.
+@container empty-drawer (max-height: 120px) {
+  .empty-drawer-state {
+    padding: calc(2px + min(var(--empty-drawer-top-clearance, 16px), 10px))
+      16px 2px;
+  }
+
+  .empty-drawer-illustration {
+    display: none;
+  }
+}
+
+// Hide the subtitle in ultra-compact drawers so the title fits without
+// triggering a scrollbar on an overflowing outer container.
+@container empty-drawer (max-height: 52px) {
+  .empty-drawer-subtitle {
+    display: none;
+  }
+}

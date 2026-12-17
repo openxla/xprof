@@ -4,6 +4,7 @@ import 'org_xprof/frontend/app/components/trace_viewer_v2/help_dialog';
 
 import {CommonModule} from '@angular/common';
 import {
+  afterNextRender,
   AfterViewInit,
   ChangeDetectionStrategy,
   ChangeDetectorRef,
@@ -13,6 +14,7 @@ import {
   ElementRef,
   EventEmitter,
   inject,
+  Injector,
   Input,
   NgZone,
   OnChanges,
@@ -980,6 +982,8 @@ export class TraceViewerContainer
     this.rawEventsDataSource.data = data ?? [];
   }
   @Input() customDrawerOpen = false;
+  /** Whether the event details drawer is currently collapsed. */
+  isDrawerCollapsed = false;
   @Input() rightSidePanelOpen = false;
   @Input() rightSidePanelEnabled = false;
   /** Tabs of the host. They are shown after the built-in Comments tab. */
@@ -1021,7 +1025,18 @@ export class TraceViewerContainer
   }
 
   get isDrawerVisible(): boolean {
-    return Boolean(this.selectedEvent) || this.customDrawerOpen;
+    return (
+      (Boolean(this.selectedEvent) && !this.isDrawerCollapsed) ||
+      this.customDrawerOpen
+    );
+  }
+
+  get isCollapsedDrawerBarVisible(): boolean {
+    return (
+      Boolean(this.selectedEvent) &&
+      !this.customDrawerOpen &&
+      this.isDrawerCollapsed
+    );
   }
 
   rawEventsDataSource = new MatTableDataSource<RawEventItem>();
@@ -1191,6 +1206,9 @@ export class TraceViewerContainer
   private readonly destroyed = new ReplaySubject<void>(1);
   private readonly ngZone = inject(NgZone);
   private readonly el: ElementRef = inject(ElementRef);
+  private readonly injector = inject(Injector);
+  /** Drawer toggle button on which Space is held down; released to click. */
+  private armedDrawerToggleButton?: HTMLButtonElement;
 
   constructor() {
     this.search$
@@ -1389,10 +1407,13 @@ export class TraceViewerContainer
       const prevId = getSelectedEventId(changes['selectedEvent'].previousValue);
       const currId = getSelectedEventId(changes['selectedEvent'].currentValue);
       if (currId !== undefined && currId !== prevId) {
+        this.isDrawerCollapsed = false;
         this.isHloTextCollapsed = true;
         this.isStackTraceCollapsed = true;
       }
       if (!this.selectedEvent) {
+        this.isDrawerCollapsed = false;
+        this.armedDrawerToggleButton = undefined;
         this.selectedEventIndex = -1;
         this.selectedEventPresentInTimeline = true;
         this.resolvedOperandNames = undefined;
@@ -1632,9 +1653,120 @@ export class TraceViewerContainer
     if (e.detail.eventIndex === -1) {
       this.eventSelected.emit(null);
     } else {
+      this.expandDrawer();
       this.eventSelected.emit(e.detail);
     }
   };
+
+  /** Collapses the event details drawer while keeping the selected event. */
+  collapseDrawer(): void {
+    if (
+      !this.selectedEvent ||
+      this.customDrawerOpen ||
+      this.isDrawerCollapsed
+    ) {
+      return;
+    }
+    const shouldRestoreFocus = this.isElementFocused('.drawer-collapse-btn');
+    this.armedDrawerToggleButton = undefined;
+    this.isDrawerCollapsed = true;
+    this.updateSplitSizes();
+    if (shouldRestoreFocus) {
+      this.focusDrawerToggleButton('.drawer-expand-btn');
+    }
+  }
+
+  /** Expands a previously collapsed event details drawer. */
+  expandDrawer(): void {
+    if (this.customDrawerOpen || !this.isDrawerCollapsed) {
+      return;
+    }
+    const shouldRestoreFocus = this.isElementFocused('.drawer-expand-btn');
+    this.armedDrawerToggleButton = undefined;
+    this.isDrawerCollapsed = false;
+    this.updateSplitSizes();
+    if (shouldRestoreFocus) {
+      this.focusDrawerToggleButton('.drawer-collapse-btn');
+    }
+  }
+
+  /**
+   * Clicks a focused drawer toggle button on Enter.
+   *
+   * While the Trace Viewer v2 canvas has the keyboard, its capture-phase
+   * window listener prevents the default action of keys, which suppresses the
+   * native click on focused buttons.
+   */
+  protected onDrawerToggleKeydownEnter(event: Event): void {
+    const button = event.currentTarget;
+    if (!(button instanceof HTMLButtonElement)) return;
+    event.preventDefault();
+    event.stopPropagation();
+    if (button.disabled) return;
+    if (event instanceof KeyboardEvent && event.repeat) return;
+    button.click();
+  }
+
+  /**
+   * Arms a drawer toggle button on Space keydown while keeping Space from
+   * scrolling or reaching page-level keyboard shortcuts.
+   */
+  protected onDrawerToggleKeydownSpace(event: Event): void {
+    const button = event.currentTarget;
+    if (!(button instanceof HTMLButtonElement)) return;
+    event.preventDefault();
+    event.stopPropagation();
+    this.armedDrawerToggleButton = button.disabled ? undefined : button;
+  }
+
+  /**
+   * Clicks a drawer toggle button on Space keyup only if Space was pressed on
+   * the same button without losing focus in between.
+   */
+  protected onDrawerToggleKeyupSpace(event: Event): void {
+    const armedButton = this.armedDrawerToggleButton;
+    this.armedDrawerToggleButton = undefined;
+    const button = event.currentTarget;
+    if (!(button instanceof HTMLButtonElement)) return;
+    event.preventDefault();
+    event.stopPropagation();
+    if (button !== armedButton || button.disabled) return;
+    button.click();
+  }
+
+  /** Disarms a Space-held drawer toggle button if it loses focus. */
+  protected onDrawerToggleFocusOut(event: Event): void {
+    if (event.currentTarget === this.armedDrawerToggleButton) {
+      this.armedDrawerToggleButton = undefined;
+    }
+  }
+
+  private isElementFocused(selector: string): boolean {
+    const host = this.el.nativeElement;
+    if (!(host instanceof HTMLElement)) return false;
+    const target = host.querySelector(selector);
+    return (
+      target instanceof HTMLElement && target.contains(document.activeElement)
+    );
+  }
+
+  /**
+   * Focuses the counterpart drawer toggle button once it renders so keyboard
+   * users do not lose focus to document.body when the active button unmounts.
+   */
+  private focusDrawerToggleButton(selector: string): void {
+    afterNextRender(
+      () => {
+        const host = this.el.nativeElement;
+        if (!(host instanceof HTMLElement)) return;
+        const target = host.querySelector(selector);
+        if (target instanceof HTMLElement) {
+          target.focus();
+        }
+      },
+      {injector: this.injector},
+    );
+  }
 
   private readonly selectedEventDependenciesEventListener = (e: Event) => {
     if (!isSelectedEventDependenciesEvent(e)) {
@@ -1657,6 +1789,7 @@ export class TraceViewerContainer
 
   private readonly eventsSelectedEventListener = (e: Event) => {
     if (isEventsSelectedEvent(e)) {
+      this.expandDrawer();
       this.eventsSelected.emit(e.detail);
     } else {
       console.warn(

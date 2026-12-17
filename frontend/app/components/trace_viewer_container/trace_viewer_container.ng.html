@@ -287,7 +287,23 @@
         <div [hidden]="!customDrawerOpen" class="custom-drawer-container">
           <ng-content select="[drawerOverlay]"></ng-content>
         </div>
-        <div *ngIf="selectedEvent && !customDrawerOpen" #drawer class="drawer">
+        <div *ngIf="selectedEvent && !customDrawerOpen && !isDrawerCollapsed" #drawer class="drawer">
+          <div class="drawer-header">
+            <button
+              mat-icon-button
+              type="button"
+              class="drawer-toggle-btn drawer-collapse-btn"
+              (click)="collapseDrawer()"
+              (keydown.enter)="onDrawerToggleKeydownEnter($event)"
+              (keydown.space)="onDrawerToggleKeydownSpace($event)"
+              (keyup.space)="onDrawerToggleKeyupSpace($event)"
+              (focusout)="onDrawerToggleFocusOut($event)"
+              matTooltip="Collapse details panel"
+              aria-label="Collapse details panel"
+              aria-expanded="true">
+              <mat-icon aria-hidden="true">arrow_drop_down</mat-icon>
+            </button>
+          </div>
           <div class="event-detail-table-container">
             <div *ngIf="isSingleEventTable()" class="single-event-details">
               <as-split direction="horizontal" style="width: 100%;">
@@ -557,6 +573,29 @@
         </div>
       </as-split-area>
     </as-split>
+    <div
+      *ngIf="isCollapsedDrawerBarVisible"
+      class="collapsed-drawer-bar"
+      (click)="expandDrawer()">
+      <span class="collapsed-drawer-title">
+        <span class="collapsed-drawer-label">Event details</span>
+        <span *ngIf="selectedEvent?.name" class="collapsed-drawer-name">{{selectedEvent?.name}}</span>
+      </span>
+      <button
+        mat-icon-button
+        type="button"
+        class="drawer-toggle-btn drawer-expand-btn"
+        (click)="expandDrawer(); $event.stopPropagation()"
+        (keydown.enter)="onDrawerToggleKeydownEnter($event)"
+        (keydown.space)="onDrawerToggleKeydownSpace($event)"
+        (keyup.space)="onDrawerToggleKeyupSpace($event)"
+        (focusout)="onDrawerToggleFocusOut($event)"
+        matTooltip="Expand details panel"
+        aria-label="Expand details panel"
+        aria-expanded="false">
+        <mat-icon aria-hidden="true">arrow_drop_up</mat-icon>
+      </button>
+    </div>
   </div>
       </mat-drawer-content>
     </mat-drawer-container>

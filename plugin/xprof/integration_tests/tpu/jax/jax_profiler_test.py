@@ -93,6 +93,7 @@ class JaxProfilerTest(absltest.TestCase):
     run_jax_workload()
     profile_data = jax.profiler.stop_trace()
 
+    self.assertIsNotNone(session)
     self.assertIsNotNone(profile_data)
     self.assertIs(profile_data, session.profile_data)
     plane_names = [plane.name for plane in profile_data.planes]

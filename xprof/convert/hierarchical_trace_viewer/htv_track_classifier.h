@@ -11,6 +11,10 @@ namespace htv {
 // (`/device:CUSTOM:Macro Stages`).
 inline constexpr absl::string_view kMacroStagesPlaneSuffix = "Macro Stages";
 
+// Returns true if `plane_name` is the rendered Macro Stages custom plane
+// (`/device:CUSTOM:Macro Stages`).
+bool IsMacroStagesPlane(absl::string_view plane_name);
+
 // Whether a host thread emitted stage annotations and should be promoted from
 // `TRACK_TIER_T2` to `TRACK_TIER_T1`.
 enum class HostThreadPinState {

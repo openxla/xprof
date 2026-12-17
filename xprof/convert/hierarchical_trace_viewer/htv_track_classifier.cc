@@ -27,12 +27,17 @@ int TrackTierRank(TrackTier tier) {
 
 }  // namespace
 
+bool IsMacroStagesPlane(absl::string_view plane_name) {
+  absl::string_view custom_suffix = plane_name;
+  return absl::ConsumePrefix(&custom_suffix,
+                             tsl::profiler::kCustomPlanePrefix) &&
+         custom_suffix == kMacroStagesPlaneSuffix;
+}
+
 TrackTier ClassifyHtvTrackTier(absl::string_view plane_name,
                                absl::string_view line_name,
                                HostThreadPinState pin_state) {
-  absl::string_view custom_suffix = plane_name;
-  if (absl::ConsumePrefix(&custom_suffix, tsl::profiler::kCustomPlanePrefix) &&
-      custom_suffix == kMacroStagesPlaneSuffix) {
+  if (IsMacroStagesPlane(plane_name)) {
     return TRACK_TIER_T0;
   }
 

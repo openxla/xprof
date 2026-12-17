@@ -14,6 +14,9 @@ namespace {
 TEST(HtvTrackClassifierTest, ClassifiesMacroStagesAndTpuT0Tracks) {
   const std::string macro_stages_plane =
       absl::StrCat(tsl::profiler::kCustomPlanePrefix, kMacroStagesPlaneSuffix);
+  EXPECT_TRUE(IsMacroStagesPlane(macro_stages_plane));
+  EXPECT_FALSE(IsMacroStagesPlane("/device:TPU:0"));
+  EXPECT_FALSE(IsMacroStagesPlane("/host:Macro Stages"));
   EXPECT_EQ(ClassifyHtvTrackTier(macro_stages_plane, "Steps",
                                  HostThreadPinState::kUnpinned),
             TRACK_TIER_T0);

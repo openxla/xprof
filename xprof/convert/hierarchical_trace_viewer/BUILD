@@ -22,6 +22,43 @@ cc_library(
     ],
 )
 
+cc_library(
+    name = "htv_t0_builder",
+    srcs = ["htv_t0_builder.cc"],
+    hdrs = ["htv_t0_builder.h"],
+    deps = [
+        ":htv_track_classifier",
+        "//plugin/xprof/protobuf:trace_data_response_proto_cc",
+        "@com_google_absl//absl/algorithm:container",
+        "@com_google_absl//absl/container:btree",
+        "@com_google_absl//absl/container:flat_hash_map",
+        "@com_google_absl//absl/container:flat_hash_set",
+        "@com_google_absl//absl/numeric:int128",
+        "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/strings:string_view",
+        "@tsl//tsl/profiler/protobuf:xplane_proto_cc",
+        "@xla//xla/tsl/profiler/utils:xplane_builder",
+        "@xla//xla/tsl/profiler/utils:xplane_schema",
+        "@xla//xla/tsl/profiler/utils:xplane_utils",
+        "@xla//xla/tsl/profiler/utils:xplane_visitor",
+    ],
+)
+
+cc_test(
+    name = "htv_t0_builder_test",
+    srcs = ["htv_t0_builder_test.cc"],
+    deps = [
+        ":htv_t0_builder",
+        "//net/proto2/contrib/parse_proto:parse_text_proto",
+        "@com_google_absl//absl/strings:string_view",
+        "@com_google_googletest//:gtest_main",
+        "@tsl//tsl/profiler/protobuf:xplane_proto_cc",
+        "@xla//xla/tsl/profiler/utils:xplane_schema",
+        "@xla//xla/tsl/profiler/utils:xplane_utils",
+        "@xla//xla/tsl/profiler/utils:xplane_visitor",
+    ],
+)
+
 cc_test(
     name = "htv_track_classifier_test",
     srcs = ["htv_track_classifier_test.cc"],

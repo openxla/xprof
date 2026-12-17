@@ -51,6 +51,7 @@ from tests.ui.journey_capture import capture_waypoint
 from tests.ui.journey_capture import NetworkRecorder
 from tests.ui.journey_capture import settled_tool_url_pattern
 from tests.ui.journey_capture import WaypointCapture
+from tests.ui.sxs_diff_engine import is_empty_session_fixture
 from tests.ui.sxs_diff_engine import make_run_resolver
 from tests.ui.sxs_diff_engine import resolve_profile_logdir
 from tests.ui.sxs_diff_engine import resolve_scenario_runs
@@ -63,6 +64,7 @@ from tests.ui.test_user_journeys import dispatch_action
 from tests.ui.test_user_journeys import JOURNEY_SCENARIOS
 from tests.ui.test_user_journeys import JourneyScenario
 from tests.ui.ui_helpers import build_tool_url
+from tests.ui.ui_helpers import open_empty_session
 from tests.ui.ui_helpers import URL_SETTLE_TIMEOUT_MS
 
 pytestmark = pytest.mark.xdist_group("sxs")
@@ -238,15 +240,18 @@ def _walk_journey(
 
     # Font requests aborted above fail with net::ERR_FAILED console errors.
     with tracker.ignoring("net::ERR_FAILED", url_pattern="fonts.g"):
-      session_path = os.path.join(logdir, scenario.fixture)
-      url = build_tool_url(
-          server_url, session_path, scenario.fixture, scenario.initial_tool
-      )
-      page.goto(url, wait_until="domcontentloaded")
-      expect(page).to_have_url(
-          settled_tool_url_pattern(scenario.initial_tool),
-          timeout=URL_SETTLE_TIMEOUT_MS,
-      )
+      if is_empty_session_fixture(scenario.fixture):
+        open_empty_session(page, server_url)
+      else:
+        session_path = os.path.join(logdir, scenario.fixture)
+        url = build_tool_url(
+            server_url, session_path, scenario.fixture, scenario.initial_tool
+        )
+        page.goto(url, wait_until="domcontentloaded")
+        expect(page).to_have_url(
+            settled_tool_url_pattern(scenario.initial_tool),
+            timeout=URL_SETTLE_TIMEOUT_MS,
+        )
       init_name = names[0]
       captures.append(capture_waypoint(page, recorder, init_name))
       print(f"  [{scenario.id}] Captured {init_name}", flush=True)
@@ -394,11 +399,12 @@ def test_journey_capture_is_reproducible(
       make_run_resolver(synthesized_logdir),
       logdir=synthesized_logdir,
   )
-  session_path = os.path.join(synthesized_logdir, scenario.fixture)
-  if not os.path.exists(session_path):
-    pytest.skip(
-        f"Fixture '{scenario.fixture}' not present in {synthesized_logdir}"
-    )
+  if not is_empty_session_fixture(scenario.fixture):
+    session_path = os.path.join(synthesized_logdir, scenario.fixture)
+    if not os.path.exists(session_path):
+      pytest.skip(
+          f"Fixture '{scenario.fixture}' not present in {synthesized_logdir}"
+      )
 
   is_ab_comparison = baseline_server_url.rstrip("/") != server_url.rstrip("/")
   _clear_tools_cache(synthesized_logdir)

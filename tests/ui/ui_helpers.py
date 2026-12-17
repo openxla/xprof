@@ -14,6 +14,7 @@
 # ==============================================================================
 """Shared Playwright UI interaction helpers for XProf frontend tests."""
 
+import atexit
 from collections.abc import Iterator
 from collections.abc import Mapping
 from collections.abc import Sequence
@@ -28,6 +29,7 @@ import os
 import pathlib
 import re
 import shutil
+import tempfile
 from typing import Any
 import urllib.error
 import urllib.parse
@@ -54,6 +56,15 @@ sync_api = invariants.sync_api
 # not about how quickly it got there, so the bound only needs to be long enough
 # to distinguish a slow load from a navigation that never happened.
 URL_SETTLE_TIMEOUT_MS = 30000
+NEW_NAV_DRAWER_EXPANDED_WIDTH_PX = 240
+NEW_NAV_DRAWER_COLLAPSED_WIDTH_PX = 64
+_DRAWER_COLLAPSED_CLASS_RE = re.compile(r"\bcollapsed\b")
+NEW_NAV_TRUTHY_VALUES = frozenset({"true", "1"})
+_NEW_NAV_URL_RE = re.compile(
+    rf"[?&]new_nav=(?:{'|'.join(sorted(NEW_NAV_TRUTHY_VALUES))})(?:[&#]|$)"
+)
+_ANY_ATTR_RE = re.compile(r".*")
+_NEW_NAV_DRAWER_STATES = frozenset({"", "toggle", "collapsed", "expanded"})
 RUN_TOOLS_ROUTE_RE = re.compile(
     r"^[^?#]*/data/plugin/profile/run_tools(?:[?#]|$)"
 )
@@ -178,6 +189,176 @@ def ensure_sidenav_open(page: sync_api.Page) -> None:
   sync_api.expect(
       page.locator("mat-sidenav.mat-drawer-opened:has(sidenav)")
   ).to_be_visible(timeout=5000)
+
+
+@functools.cache
+def _default_empty_session_dir() -> str:
+  """Returns a process-scoped empty directory outside profile logdirs."""
+  temp_dir = tempfile.TemporaryDirectory(prefix="xprof_empty_session_")
+  atexit.register(temp_dir.cleanup)
+  return temp_dir.name
+
+
+def assert_new_nav_drawer_state(
+    page: sync_api.Page, *, collapsed: bool
+) -> None:
+  """Asserts `?new_nav=true` drawer class, width, and ARIA expanded state.
+
+  Args:
+    page: Playwright page showing XProf with `?new_nav=true`.
+    collapsed: Expected collapsed state (`True` for 64px rail, `False` for
+      240px expanded drawer).
+  """
+  drawer = page.locator("rack-navigation-drawer")
+  sidenav = page.locator("mat-sidenav.new-nav-sidenav")
+  group_header = drawer.locator(
+      "rack-navigation-group button.group-header"
+  ).first
+  expected_width = (
+      f"{NEW_NAV_DRAWER_COLLAPSED_WIDTH_PX}px"
+      if collapsed
+      else f"{NEW_NAV_DRAWER_EXPANDED_WIDTH_PX}px"
+  )
+  sync_api.expect(drawer).to_be_visible(timeout=20000)
+  if collapsed:
+    sync_api.expect(drawer).to_have_class(
+        _DRAWER_COLLAPSED_CLASS_RE, timeout=5000
+    )
+    sync_api.expect(drawer).to_have_attribute(
+        "collapsed", _ANY_ATTR_RE, timeout=5000
+    )
+    sync_api.expect(drawer).to_have_css("width", expected_width, timeout=5000)
+    sync_api.expect(sidenav).to_have_css("width", expected_width, timeout=5000)
+    sync_api.expect(group_header).to_be_hidden(timeout=5000)
+  else:
+    sync_api.expect(drawer).not_to_have_class(
+        _DRAWER_COLLAPSED_CLASS_RE, timeout=5000
+    )
+    sync_api.expect(drawer).not_to_have_attribute(
+        "collapsed", _ANY_ATTR_RE, timeout=5000
+    )
+    sync_api.expect(drawer).to_have_css("width", expected_width, timeout=5000)
+    sync_api.expect(sidenav).to_have_css("width", expected_width, timeout=5000)
+    sync_api.expect(group_header).to_be_visible(timeout=5000)
+    sync_api.expect(group_header).to_have_attribute(
+        "aria-expanded", "true", timeout=5000
+    )
+
+
+def open_tool_with_new_nav(
+    page: sync_api.Page,
+    server_url: str,
+    session_path: str,
+    run: str,
+    tag: str = "overview_page",
+    **extra_params: str,
+) -> None:
+  """Navigates to an XProf tool with `?new_nav=true` and verifies the drawer.
+
+  Args:
+    page: Playwright page to navigate.
+    server_url: Base URL of the XProf server.
+    session_path: Path to the profile session directory.
+    run: Profile run name.
+    tag: XProf tool tag to open.
+    **extra_params: Additional query parameters merged into the URL.
+  """
+  params = {**extra_params, "new_nav": "true"}
+  dest_url = build_tool_url(server_url, session_path, run, tag, **params)
+  page.goto(dest_url, wait_until="domcontentloaded")
+  sync_api.expect(page).to_have_url(
+      journey_capture.settled_tool_url_pattern(tag),
+      timeout=URL_SETTLE_TIMEOUT_MS,
+  )
+  sync_api.expect(page).to_have_url(
+      _NEW_NAV_URL_RE, timeout=URL_SETTLE_TIMEOUT_MS
+  )
+  drawer = page.locator("rack-navigation-drawer")
+  sync_api.expect(drawer.locator("rack-navigation-group").first).to_be_visible(
+      timeout=20000
+  )
+  assert_new_nav_drawer_state(page, collapsed=False)
+
+
+def toggle_new_nav_drawer(
+    page: sync_api.Page, target_state: str = "toggle"
+) -> None:
+  """Toggles the `?new_nav=true` drawer to `collapsed`, `expanded`, or flips it.
+
+  Args:
+    page: Playwright page showing XProf with `?new_nav=true`.
+    target_state: Desired state (`"collapsed"`, `"expanded"`, `"toggle"`, or
+      `""`).
+
+  Raises:
+    ValueError: If `target_state` is not a supported drawer state.
+  """
+  normalized = target_state.strip().lower()
+  if normalized not in _NEW_NAV_DRAWER_STATES:
+    raise ValueError(
+        f"Unsupported new nav drawer target state: {target_state!r}."
+        " Expected 'collapsed', 'expanded', or 'toggle'."
+    )
+  drawer = page.locator("rack-navigation-drawer")
+  sync_api.expect(drawer).to_be_visible(timeout=20000)
+  drawer_classes = drawer.get_attribute("class") or ""
+  is_collapsed = bool(_DRAWER_COLLAPSED_CLASS_RE.search(drawer_classes))
+  if normalized in ("", "toggle"):
+    want_collapsed = not is_collapsed
+  else:
+    want_collapsed = normalized == "collapsed"
+  if want_collapsed != is_collapsed:
+    toggle_btn = page.locator("button.sidenav-toggle-button")
+    sync_api.expect(toggle_btn).to_be_visible(timeout=5000)
+    toggle_btn.click()
+    try:
+      page.mouse.move(0, 0)
+    except invariants.PlaywrightError as err:
+      logging.debug("Ignored mouse reset error after drawer toggle: %s", err)
+  assert_new_nav_drawer_state(page, collapsed=want_collapsed)
+
+
+def open_empty_session(
+    page: sync_api.Page,
+    server_url: str,
+    empty_dir: str | pathlib.Path | None = None,
+    *,
+    new_nav: bool = False,
+) -> str:
+  """Navigates to an empty session directory and asserts `empty-page` renders.
+
+  Args:
+    page: Playwright page to navigate.
+    server_url: Base URL of the XProf server.
+    empty_dir: Optional empty directory path. When omitted, uses a reusable
+      process-scoped temporary directory outside profile logdirs.
+    new_nav: Whether to include `new_nav=true` in the navigation URL.
+
+  Returns:
+    The empty session directory path used for navigation.
+  """
+  session_dir = (
+      _default_empty_session_dir()
+      if empty_dir is None
+      else str(pathlib.Path(empty_dir))
+  )
+  extra_params = {"new_nav": "true"} if new_nav else {}
+  dest_url = build_tool_url(
+      server_url, session_dir, "empty", "overview_page", **extra_params
+  )
+  page.goto(dest_url, wait_until="domcontentloaded")
+  empty_page = page.locator("empty-page")
+  sync_api.expect(empty_page).to_be_visible(timeout=URL_SETTLE_TIMEOUT_MS)
+  sync_api.expect(empty_page).to_contain_text(
+      "No profile data was found.", timeout=10000
+  )
+  sync_api.expect(
+      empty_page.locator("button:has-text('CAPTURE PROFILE')").first
+  ).to_be_visible(timeout=10000)
+  sync_api.expect(page.locator("mat-progress-bar")).to_have_count(
+      0, timeout=10000
+  )
+  return session_dir
 
 
 def _select_option(

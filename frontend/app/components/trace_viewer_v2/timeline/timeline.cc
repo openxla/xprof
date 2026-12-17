@@ -7156,8 +7156,7 @@ void Timeline::DrawCounterTooltip(int group_index, const CounterData& data,
 void Timeline::DrawCounterTrack(int group_index, const CounterData& data,
                                 double px_per_time_unit_val, const ImVec2& pos,
                                 Pixel height) {
-  // At least two timestamps are required to draw a line segment.
-  if (data.timestamps.size() < 2) return;
+  if (data.timestamps.empty()) return;
 
   ImDrawList* const draw_list = ImGui::GetWindowDrawList();
 
@@ -7176,16 +7175,25 @@ void Timeline::DrawCounterTrack(int group_index, const CounterData& data,
   // draw solid bars in the default counter color.
   const CounterTrackColors* const colors = GetCounterTrackColors(group_index);
 
+  // A counter holds its value until its next sample, and every sample up to the
+  // end of the loaded data is known. So the value of the last sample is drawn
+  // until there, and at least 1px wide. This also draws a track that has a
+  // single sample, e.g. when the visible range is within one long-held value.
+  const Pixel x_last =
+      TimeToScreenX(data.timestamps.back(), pos.x, px_per_time_unit_val);
+  const Pixel x_hold_end = std::max(
+      x_last + 1.0f, TimeToScreenX(std::max(fetched_data_time_range_.end(),
+                                            last_fetch_request_range_.end()),
+                                   pos.x, px_per_time_unit_val));
+
   // If all counter values are the same, draw a 1px thin rectangle
   // at the base to avoid division by zero.
   if (value_range == 0) {
     const Pixel y = y_base - 1.0f;
     const Pixel x_start =
         TimeToScreenX(data.timestamps.front(), pos.x, px_per_time_unit_val);
-    const Pixel x_end =
-        TimeToScreenX(data.timestamps.back(), pos.x, px_per_time_unit_val);
     draw_list->AddRectFilled(
-        ImVec2(x_start, y), ImVec2(x_end, y_base),
+        ImVec2(x_start, y), ImVec2(x_hold_end, y_base),
         colors != nullptr ? colors->stroke : kCounterTrackColor);
     return;
   }
@@ -7256,13 +7264,11 @@ void Timeline::DrawCounterTrack(int group_index, const CounterData& data,
     painter.DrawBar(pending_x1, pending_x2, pending_min_y);
   }
 
-  // For the last point, draw a 1px wide bar to show its value.
-  if (!data.timestamps.empty()) {
-    Pixel x =
-        TimeToScreenX(data.timestamps.back(), pos.x, px_per_time_unit_val);
+  // Draw the value of the last sample until the end of the loaded data.
+  {
     const Pixel y = ComputeCounterValueY(data.values.back(), data.min_value,
                                          pos.y, height, y_ratio);
-    painter.DrawBar(x, x + 1.0f, y);
+    painter.DrawBar(x_last, x_hold_end, y);
   }
 
   // Draw selected points from rectangle selection.

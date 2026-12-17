@@ -49,6 +49,8 @@ struct TraceTrackMetadata {
 
 struct TraceEventLite {
   uint64_t timestamp_ps = 0;
+  // For a counter event, LiteTraceEventsByLevel() sets this to the time for
+  // which its value is held.
   uint64_t duration_ps = 0;
   uint64_t flow_id = UINT64_MAX;
   const tsl::profiler::XLine* line = nullptr;
@@ -234,13 +236,19 @@ void MaybeInternTraceArgument(
   }
 }
 
+// Creates a counter event. `span` begins at the time of the sample and lasts
+// for as long as its value is held, or has no duration if that is not known.
 template <typename HashFn = std::hash<absl::string_view>, typename RawDataType>
 void CreateCounterEvent(absl::string_view name, uint32_t device_id,
-                        uint64_t timestamp_ps, const RawDataType& raw_data,
+                        const tsl::profiler::Timespan& span,
+                        const RawDataType& raw_data,
                         std::optional<int64_t> serial, TraceEvent* event) {
   event->set_name(name.data(), name.size());
   event->set_device_id(device_id);
-  event->set_timestamp_ps(timestamp_ps);
+  event->set_timestamp_ps(span.begin_ps());
+  if (span.duration_ps() > 0) {
+    event->set_duration_ps(span.duration_ps());
+  }
   DCHECK(raw_data.has_args());
   DCHECK_EQ(raw_data.args().arg_size(), 1);
   DCHECK(raw_data.args().arg(0).has_uint_value() ||

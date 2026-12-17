@@ -1555,10 +1555,15 @@ bool StepIncrementalTraceEvents(size_t max_events_per_step,
           batch.flow_events.push_back(ev);
         }
         for (const CounterEvent& counter : session.cached_counter_events) {
-          const auto first_it = std::lower_bound(
-              counter.timestamps.begin(), counter.timestamps.end(), min_ts_us);
+          auto first_it = std::lower_bound(counter.timestamps.begin(),
+                                           counter.timestamps.end(), min_ts_us);
           const auto last_it =
               std::upper_bound(first_it, counter.timestamps.end(), max_ts_us);
+          // A counter holds its value until its next sample, so the last sample
+          // before the range gives the value at its start.
+          if (first_it != counter.timestamps.begin()) {
+            --first_it;
+          }
           if (first_it == last_it) continue;
           const size_t first_idx =
               static_cast<size_t>(first_it - counter.timestamps.begin());

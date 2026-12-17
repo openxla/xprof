@@ -14,7 +14,9 @@ limitations under the License.
 ==============================================================================*/
 #include "xprof/convert/trace_viewer/trace_events.h"
 
+#include <cstddef>
 #include <cstdint>
+#include <map>
 #include <memory>
 #include <optional>
 #include <string>
@@ -40,8 +42,10 @@ namespace tensorflow::profiler {
 namespace {
 
 using ::google::protobuf::contrib::parse_proto::ParseTextProtoOrDie;
+using ::testing::ElementsAre;
 using ::testing::Eq;
 using ::testing::EqualsProto;
+using ::testing::Pair;
 using ::testing::proto::WhenDeserializedAs;
 using ::tsl::profiler::Timespan;
 
@@ -775,6 +779,152 @@ TEST(TraceEventsLoadTest,
     EXPECT_FALSE(loaded.trace().has_max_timestamp_ps());
     EXPECT_EQ(loaded.NumEvents(), 3);
   }
+}
+
+constexpr uint64_t kPsPerMs = 1000000000;
+
+// Adds an event of the "State" counter of device 1.
+void AddStateCounterEvent(uint64_t timestamp_ps, uint64_t value,
+                          TestTraceEventsContainer* container) {
+  RawData raw_data;
+  TraceEventArguments::Argument* arg = raw_data.mutable_args()->add_arg();
+  arg->set_name("State");
+  arg->set_uint_value(value);
+  container->AddCounterEvent("State", /*device_id=*/1, timestamp_ps, raw_data);
+}
+
+// Builds a 5.1 s trace with a counter that changes at 1 ms, 100 ms, 101 ms and
+// 5000 ms: its third value follows the second one closely and is then held for
+// most of the trace.
+TestTraceEventsContainer MakeHeldCounterTraceContainer() {
+  TestTraceEventsContainer container =
+      MakeTestTraceContainerWithDeviceAndResource();
+  container.AddCompleteEvent("Run", /*resource_id=*/2, /*device_id=*/1,
+                             Timespan::FromEndPoints(0, 5100 * kPsPerMs));
+  AddStateCounterEvent(1 * kPsPerMs, /*value=*/3, &container);
+  AddStateCounterEvent(100 * kPsPerMs, /*value=*/1, &container);
+  AddStateCounterEvent(101 * kPsPerMs, /*value=*/0, &container);
+  AddStateCounterEvent(5000 * kPsPerMs, /*value=*/1, &container);
+  return container;
+}
+
+// Loads the events in [start_ms, end_ms] at `resolution` and returns the
+// timestamps of the loaded counter events in milliseconds.
+std::vector<uint64_t> LoadCounterTimestampsMs(
+    const TraceEventsLevelDbFilePaths& file_paths, uint64_t start_ms,
+    uint64_t end_ms, double resolution) {
+  TestTraceEventsContainer loaded;
+  auto visibility = std::make_unique<TraceVisibilityFilter>(
+      TraceViewerVisibility::Window::FromEndPoints(start_ms * kPsPerMs,
+                                                   end_ms * kPsPerMs),
+      resolution);
+  EXPECT_OK(loaded.LoadFromLevelDbTable(file_paths, /*filter=*/nullptr,
+                                        std::move(visibility)));
+  std::vector<uint64_t> timestamps_ms;
+  loaded.ForAllEvents([&timestamps_ms](const TraceEvent& event) {
+    if (!event.has_resource_id()) {
+      timestamps_ms.push_back(event.timestamp_ps() / kPsPerMs);
+    }
+  });
+  return timestamps_ms;
+}
+
+TEST(TraceEventsCounterTest, CounterEventsAreHeldUntilNextEvent) {
+  const TestTraceEventsContainer container = MakeHeldCounterTraceContainer();
+
+  const std::vector<std::vector<const TraceEvent*>> events_by_level =
+      container.GetTraceEventsByLevel();
+
+  // Maps the timestamp of each counter event to its level and its duration.
+  std::map<uint64_t, std::pair<size_t, uint64_t>> counter_levels_and_durations;
+  for (size_t level = 0; level < events_by_level.size(); ++level) {
+    for (const TraceEvent* event : events_by_level[level]) {
+      if (!event->has_resource_id()) {
+        counter_levels_and_durations[event->timestamp_ps() / kPsPerMs] = {
+            level, event->duration_ps() / kPsPerMs};
+      }
+    }
+  }
+  // The event at 101 ms is at the coarsest level because its value is held for
+  // more than 1 s, although it is only 1 ms after the previous event. The last
+  // event is held until the end of the trace.
+  EXPECT_THAT(counter_levels_and_durations,
+              ElementsAre(Pair(1, Pair(0, 99)), Pair(100, Pair(2, 1)),
+                          Pair(101, Pair(0, 4899)), Pair(5000, Pair(0, 100))));
+}
+
+TEST(TraceEventsCounterTest, SetCounterHoldDurationsHandlesEqualTimestamps) {
+  TraceEvent first;
+  first.set_timestamp_ps(100);
+  TraceEvent second;
+  second.set_timestamp_ps(100);
+  TraceEvent third;
+  third.set_timestamp_ps(300);
+  TraceEventTrack track = {&first, &second, &third};
+
+  SetCounterHoldDurations(/*trace_end_ps=*/300, &track);
+
+  // Events with the same timestamp are held until the next later event, so
+  // that their order does not depend on their duration.
+  EXPECT_EQ(first.duration_ps(), 200);
+  EXPECT_EQ(second.duration_ps(), 200);
+  EXPECT_FALSE(third.has_duration_ps());
+}
+
+TEST(TraceEventsCounterTest, SetCounterHoldDurationsSkipsAsyncEvents) {
+  TraceEvent first;
+  first.set_timestamp_ps(100);
+  first.set_duration_ps(10);
+  first.set_flow_id(1);
+  TraceEvent second;
+  second.set_timestamp_ps(300);
+  second.set_duration_ps(20);
+  second.set_flow_id(2);
+  TraceEventTrack track = {&first, &second};
+
+  SetCounterHoldDurations(/*trace_end_ps=*/1000, &track);
+
+  EXPECT_EQ(first.duration_ps(), 10);
+  EXPECT_EQ(second.duration_ps(), 20);
+}
+
+TEST(TraceEventsLoadTest, DownsamplingKeepsLongHeldCounterValue) {
+  absl::StatusOr<TraceEventsLevelDbFilePaths> file_paths =
+      StoreTraceContainerToLevelDbTables(::testing::TempDir(),
+                                         "held_counter_downsampling",
+                                         MakeHeldCounterTraceContainer());
+  ASSERT_OK(file_paths);
+
+  // At 510 ms per sample, the event at 100 ms is too close to the first one,
+  // and so is the event at 101 ms. But the latter sets the value for most of
+  // the trace, so it is kept.
+  EXPECT_THAT(LoadCounterTimestampsMs(*file_paths, /*start_ms=*/0,
+                                      /*end_ms=*/5100, /*resolution=*/10),
+              ElementsAre(1, 101, 5000));
+  EXPECT_THAT(LoadCounterTimestampsMs(*file_paths, /*start_ms=*/0,
+                                      /*end_ms=*/5100, /*resolution=*/1000),
+              ElementsAre(1, 100, 101, 5000));
+}
+
+TEST(TraceEventsLoadTest, WindowWithinHeldCounterValueLoadsItsEvent) {
+  absl::StatusOr<TraceEventsLevelDbFilePaths> file_paths =
+      StoreTraceContainerToLevelDbTables(::testing::TempDir(),
+                                         "held_counter_window",
+                                         MakeHeldCounterTraceContainer());
+  ASSERT_OK(file_paths);
+
+  // A window without counter events gets the event that set the value held in
+  // the window.
+  EXPECT_THAT(LoadCounterTimestampsMs(*file_paths, /*start_ms=*/10,
+                                      /*end_ms=*/50, /*resolution=*/0),
+              ElementsAre(1));
+  EXPECT_THAT(LoadCounterTimestampsMs(*file_paths, /*start_ms=*/2000,
+                                      /*end_ms=*/2001, /*resolution=*/1000),
+              ElementsAre(101));
+  // A window with a counter event also gets the value held when it begins.
+  EXPECT_THAT(LoadCounterTimestampsMs(*file_paths, /*start_ms=*/4999,
+                                      /*end_ms=*/5001, /*resolution=*/1000),
+              ElementsAre(101, 5000));
 }
 
 }  // namespace

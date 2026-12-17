@@ -567,9 +567,8 @@ void ConvertLiteTraceEventToFullTraceEvent(
       event_name = it->second;
     }
     if (HasValidCounterArg(*raw_data)) {
-      CreateCounterEvent(event_name, metadata.device_id,
-                         lite_event.timestamp_ps, *raw_data, serial,
-                         full_event);
+      CreateCounterEvent(event_name, metadata.device_id, span, *raw_data,
+                         serial, full_event);
     }
   } else if (special_args.flow) {
     if (special_args.is_async_event) {

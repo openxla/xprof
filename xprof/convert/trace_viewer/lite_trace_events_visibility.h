@@ -47,6 +47,11 @@ class TraceViewerVisibilityLite {
       bool found = (iter != last_counter_timestamp_ps_.end());
       bool visible =
           !found || ((event.timestamp_ps - iter->second) >= resolution_ps_);
+      // A counter sample is also visible if its value is held for long enough,
+      // however close it is to the last visible sample.
+      if (!visible && !event.is_async) {
+        visible = (span.duration_ps() >= resolution_ps_);
+      }
       if (visible) {
         if (found) {
           iter->second = event.timestamp_ps;

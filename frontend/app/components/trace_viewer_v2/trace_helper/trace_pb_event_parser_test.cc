@@ -3441,6 +3441,88 @@ TEST_F(TracePbEventParserTest,
   EXPECT_TRUE(found_counter);
 }
 
+TEST_F(TracePbEventParserTest, CachedRefetchKeepsCounterValueHeldIntoWindow) {
+  xprof::TraceDataResponse f0;
+  f0.add_interned_strings("");
+  f0.add_interned_strings("sync_op");
+  f0.add_interned_strings("state");
+  f0.set_full_timespan_start_ps(0ULL);
+  f0.set_full_timespan_end_ps(100000000000ULL);
+
+  auto* proc = f0.mutable_metadata()->add_processes();
+  proc->set_id(1);
+  proc->set_name("host:0 /device:TPU:0");
+  auto* th = proc->add_threads();
+  th->set_id(10);
+  th->set_name("XLA Ops");
+
+  // Complete events every 0.15 ms until 6 ms: enough events to exceed
+  // max_uncompacted_overview_entries (16) so the initial load caches the block
+  // store.
+  auto* sync_series = f0.add_complete_events();
+  sync_series->mutable_metadata()->set_process_id(1);
+  sync_series->mutable_metadata()->set_thread_id(10);
+  for (int i = 0; i < 40; ++i) {
+    sync_series->add_deltas(150000000ULL);
+    sync_series->add_durations(50000000ULL);
+    sync_series->add_name_refs(1);
+    sync_series->add_event_metadata();
+  }
+
+  // Counter series with points at 1 ms, 2 ms and 90 ms (values 10.0, 20.0 and
+  // 30.0).
+  auto* counter_series = f0.add_counter_events();
+  counter_series->mutable_metadata()->set_process_id(1);
+  counter_series->mutable_metadata()->set_name_ref(2);
+  counter_series->add_deltas(1000000000ULL);
+  counter_series->add_event_metadata()->set_counter_value_double(10.0);
+  counter_series->add_deltas(1000000000ULL);
+  counter_series->add_event_metadata()->set_counter_value_double(20.0);
+  counter_series->add_deltas(88000000000ULL);
+  counter_series->add_event_metadata()->set_counter_value_double(30.0);
+
+  std::string serialized;
+  ASSERT_TRUE(f0.SerializeToString(&serialized));
+  const std::string c0 =
+      *tensorflow::profiler::ZstdCompression::Compress(serialized);
+
+  timeline_.set_max_uncompacted_overview_entries_for_test(16);
+  BeginIncrementalTraceEvents(emscripten::val::undefined(), data_provider_,
+                              timeline_);
+  AppendCompressedTraceEventsIncremental(reinterpret_cast<uintptr_t>(c0.data()),
+                                         c0.size());
+  while (StepIncrementalTraceEvents(20000, data_provider_, timeline_)) {
+  }
+  EXPECT_FALSE(FinishIncrementalTraceEvents(data_provider_, timeline_));
+  ASSERT_TRUE(HasCachedTraceEventsIncremental());
+
+  // Zoomed cached refetch over [3.0, 5.0] ms, which has no counter points. The
+  // counter holds the value of the last point before the window, so that point
+  // is kept.
+  emscripten::val zoom_range = emscripten::val::array();
+  zoom_range.set(0, 3.0);
+  zoom_range.set(1, 5.0);
+  BeginIncrementalTraceEvents(zoom_range, data_provider_, timeline_);
+  while (StepIncrementalTraceEvents(5000, data_provider_, timeline_)) {
+  }
+  FinishIncrementalTraceEvents(data_provider_, timeline_);
+
+  bool found_counter = false;
+  for (const auto& group : timeline_.timeline_data().groups) {
+    if (group.type == Group::Type::kCounter && group.name == "state") {
+      found_counter = true;
+      const auto& counters =
+          timeline_.timeline_data().counter_data_by_group_index;
+      const auto it = counters.find(
+          static_cast<int>(&group - timeline_.timeline_data().groups.data()));
+      ASSERT_NE(it, counters.end());
+      EXPECT_THAT(it->second.timestamps, ::testing::ElementsAre(2000.0));
+      EXPECT_THAT(it->second.values, ::testing::ElementsAre(20.0));
+    }
+  }
+  EXPECT_TRUE(found_counter);
+}
+
 TEST_F(TracePbEventParserTest,
        NetworkRefetchesWithWindowSpecificStringTablesPreserveEventNames) {
   auto build_window_response = [](absl::string_view name_1,

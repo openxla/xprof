@@ -695,6 +695,18 @@ std::vector<std::vector<const TraceEvent*>> GetEventsByLevel(
 // Assigns serials to events with duplicate timestamps globally.
 void MaybeAddEventUniqueId(const std::vector<TraceEvent*>& all_events);
 
+// Sets the duration of every counter event in `track` to the time for which its
+// value is held: until the next event with a later timestamp, or until
+// `trace_end_ps` for the last one. `track` must be sorted by timestamp. Does
+// nothing if `track` has async events, which have their own duration.
+//
+// A counter is drawn as a step function, so an event matters at a resolution
+// if its value is held for long enough, however close it is to the previous
+// event, and it matters to every time range that begins before the next event.
+// With this duration, the visibility checks treat both cases as they do for
+// any other event that has a duration.
+void SetCounterHoldDurations(uint64_t trace_end_ps, TraceEventTrack* track);
+
 // Return the minimum duration an event can have in `level`.
 uint64_t LayerResolutionPs(unsigned level);
 
@@ -1135,6 +1147,10 @@ class TraceEventsContainerBase {
 
     ForAllMutableTracks([&](uint32_t device_id, ResourceValue resource_id,
                             TraceEventTrack* events) {
+      // Counter events are in the tracks that have a name instead of an id.
+      if (std::holds_alternative<absl::string_view>(resource_id)) {
+        SetCounterHoldDurations(trace_.max_timestamp_ps(), events);
+      }
       event_tracks.push_back(events);
     });
 

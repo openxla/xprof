@@ -5,6 +5,7 @@ import gzip
 import io
 import json
 import os
+from typing import Any
 from unittest import mock
 import urllib.parse
 
@@ -283,6 +284,72 @@ class ServerTest(parameterized.TestCase):
               allowed_hosts=('a.example.com', '*.b.example.com', '*'),
           ),
       ),
+      (
+          'no_worker_service_address',
+          {
+              'logdir': None,
+              'port': 1234,
+              'grpc_port': 50051,
+              'worker_service_address': None,
+              'hide_capture_profile_button': False,
+              'src_prefix': '',
+              'max_concurrent_worker_requests': 1,
+              'enable_tab_name_label': False,
+          },
+          server.ServerConfig(
+              logdir=None,
+              port=1234,
+              grpc_port=50051,
+              worker_service_address=None,
+              hide_capture_profile_button=False,
+              src_prefix='',
+              max_concurrent_worker_requests=1,
+          ),
+      ),
+      (
+          'whitespace_worker_service_address',
+          {
+              'logdir': None,
+              'port': 1234,
+              'grpc_port': 50051,
+              'worker_service_address': '   ',
+              'hide_capture_profile_button': False,
+              'src_prefix': '',
+              'max_concurrent_worker_requests': 1,
+              'enable_tab_name_label': False,
+          },
+          server.ServerConfig(
+              logdir=None,
+              port=1234,
+              grpc_port=50051,
+              worker_service_address=None,
+              hide_capture_profile_button=False,
+              src_prefix='',
+              max_concurrent_worker_requests=1,
+          ),
+      ),
+      (
+          'trimmed_worker_service_address',
+          {
+              'logdir': None,
+              'port': 1234,
+              'grpc_port': 50051,
+              'worker_service_address': ' 10.0.0.1:50051 ',
+              'hide_capture_profile_button': False,
+              'src_prefix': '',
+              'max_concurrent_worker_requests': 1,
+              'enable_tab_name_label': False,
+          },
+          server.ServerConfig(
+              logdir=None,
+              port=1234,
+              grpc_port=50051,
+              worker_service_address='10.0.0.1:50051',
+              hide_capture_profile_button=False,
+              src_prefix='',
+              max_concurrent_worker_requests=1,
+          ),
+      ),
   )
   def test_start_server(self, mock_args_dict, expected_config):
     # Arrange
@@ -295,59 +362,47 @@ class ServerTest(parameterized.TestCase):
     self.mock_launch_server.assert_called_once_with(expected_config)
 
   @parameterized.named_parameters(
-      ('unset', {}, '127.0.0.1:50051'),
-      ('empty', {'XPROF_WORKER_HOST': ''}, '127.0.0.1:50051'),
-      ('whitespace', {'XPROF_WORKER_HOST': '  \t '}, '127.0.0.1:50051'),
-      ('ipv4_wildcard', {'XPROF_WORKER_HOST': '0.0.0.0'}, '127.0.0.1:50051'),
-      ('ipv6_wildcard', {'XPROF_WORKER_HOST': '::'}, '[::1]:50051'),
-      ('ipv6_wildcard_bracketed', {'XPROF_WORKER_HOST': '[::]'}, '[::1]:50051'),
-      (
-          'ipv6_wildcard_expanded',
-          {'XPROF_WORKER_HOST': '0:0:0:0:0:0:0:0'},
-          '[::1]:50051',
-      ),
-      ('ipv6_loopback', {'XPROF_WORKER_HOST': '::1'}, '[::1]:50051'),
-      (
-          'ipv6_loopback_bracketed',
-          {'XPROF_WORKER_HOST': '[::1]'},
-          '[::1]:50051',
-      ),
-      ('specific_ipv4', {'XPROF_WORKER_HOST': ' 10.1.2.3 '}, '10.1.2.3:50051'),
-      ('hostname', {'XPROF_WORKER_HOST': 'localhost'}, 'localhost:50051'),
-      (
-          'ipv6_zone_id',
-          {'XPROF_WORKER_HOST': 'fe80::1%eth0'},
-          '[fe80::1%eth0]:50051',
-      ),
-      (
-          'bracketed_non_ipv6',
-          {'XPROF_WORKER_HOST': '[not-ipv6]'},
-          '[not-ipv6]:50051',
-      ),
+      ('bool_true', True),
+      ('bool_false', False),
+      ('int_zero', 0),
   )
-  def test_start_server_default_worker_service_address(
-      self, env_vars, expected_address
+  def test_start_server_rejects_non_string_worker_service_address(
+      self, invalid_address: Any
   ):
+    args: dict[str, Any] = {
+        'logdir': '/tmp/log',
+        'port': 1234,
+        'grpc_port': 50051,
+        'worker_service_address': invalid_address,
+        'hide_capture_profile_button': False,
+    }
+    with self.assertRaisesRegex(
+        ValueError, 'worker_service_address flag requires a string'
+    ):
+      server.start_server(**args)
+
+  def test_start_server_ignores_xprof_worker_host_when_address_unset(self):
     self.mock_path_exists_return = True
 
-    with mock.patch.dict(os.environ, env_vars, clear=True):
+    with mock.patch.dict(
+        os.environ, {'XPROF_WORKER_HOST': '10.1.2.3'}, clear=False
+    ):
       server.start_server(
-          logdir='/tmp/log',
-          port=5678,
+          logdir=None,
+          port=1234,
           grpc_port=50051,
           worker_service_address=None,
       )
 
     self.mock_launch_server.assert_called_once_with(
         server.ServerConfig(
-            logdir='/tmp/log',
-            port=5678,
+            logdir=None,
+            port=1234,
             grpc_port=50051,
-            worker_service_address=expected_address,
+            worker_service_address=None,
             hide_capture_profile_button=False,
             src_prefix=None,
             max_concurrent_worker_requests=1,
-            enable_tab_name_label=False,
         )
     )
 
@@ -565,6 +620,9 @@ class ServerTest(parameterized.TestCase):
     self.assertEqual(exit_code, 0)
     self.mock_launch_server.assert_called_once()
     self.assertEqual(self.mock_launch_server.call_args[0][0].host, '127.0.0.1')
+    self.assertIsNone(
+        self.mock_launch_server.call_args[0][0].worker_service_address
+    )
 
   def test_main_launches_server_custom_host(self):
     self.mock_path_exists_return = True
@@ -793,6 +851,53 @@ class LaunchServerTest(absltest.TestCase):
           8791,
           allowed_hosts=('proxy.example.com',),
       )
+
+  def _assert_launch_server_skips_stubs(self, worker_service_address):
+    call_order = []
+    with (
+        mock.patch.object(
+            server._pywrap_profiler_plugin,
+            'start_grpc_server',
+            autospec=True,
+            side_effect=lambda port, max_concurrent_requests, logdir=None: (
+                call_order.append(
+                    ('start_grpc', (port, max_concurrent_requests, logdir))
+                )
+            ),
+        ),
+        mock.patch.object(
+            server._pywrap_profiler_plugin,
+            'initialize_stubs',
+            autospec=True,
+            side_effect=lambda worker_service_addresses: call_order.append(
+                ('init_stubs', worker_service_addresses)
+            ),
+        ),
+        mock.patch.object(server, 'DataProvider', autospec=True),
+        mock.patch.object(server, 'TBContext', autospec=True),
+        mock.patch.object(server, 'ProfilePluginLoader', autospec=True),
+        mock.patch.object(server, 'run_server', autospec=True),
+    ):
+      config = server.ServerConfig(
+          logdir='/tmp/log',
+          port=8791,
+          grpc_port=50051,
+          worker_service_address=worker_service_address,
+          hide_capture_profile_button=False,
+          src_prefix=None,
+          max_concurrent_worker_requests=1,
+      )
+      server._launch_server(config)
+
+    self.assertEqual(call_order, [('start_grpc', (50051, 1, '/tmp/log'))])
+
+  def test_launch_server_skips_stubs_when_worker_address_unset(self):
+    """Ensures standalone server does not initialize loopback worker stubs."""
+    self._assert_launch_server_skips_stubs(None)
+
+  def test_launch_server_skips_stubs_when_worker_address_empty(self):
+    """Ensures standalone server does not initialize stubs for empty address."""
+    self._assert_launch_server_skips_stubs('')
 
 
 def _respond_with(body):

@@ -52,7 +52,6 @@ ProfilePluginLoader = profile_plugin_loader.ProfilePluginLoader
 
 _DEFAULT_HOST = "127.0.0.1"
 _HOST_ENV_VAR = "XPROF_HOST"
-_WORKER_HOST_ENV_VAR = "XPROF_WORKER_HOST"
 _ALLOWED_HOSTS_ENV_VAR = "XPROF_ALLOWED_HOSTS"
 _DEFAULT_GRPC_PORT = 50051
 _INVALID_REQUEST_HOST_RE = re.compile(
@@ -119,6 +118,35 @@ def _is_unspecified_ip(
   """Returns True if ip is an unspecified/wildcard IP (0.0.0.0 or ::)."""
   mapped = getattr(ip, "ipv4_mapped", None)
   return ip.is_unspecified or bool(mapped and mapped.is_unspecified)
+
+
+def _normalize_worker_service_address(
+    worker_service_address: str | None,
+) -> str | None:
+  """Validates and normalizes the optional worker service address.
+
+  Args:
+    worker_service_address: Optional comma-separated worker address string, or
+      None when worker stub registration is disabled.
+
+  Returns:
+    The stripped worker address string, or None if `worker_service_address` is
+    None or blank/whitespace-only (unlike `_normalize_bind_host` and
+    `_normalize_allowed_hosts`, which reject blank strings).
+
+  Raises:
+    ValueError: If `worker_service_address` is provided and is not a `str` (or
+      is a `bool`).
+  """
+  if worker_service_address is None:
+    return None
+  if isinstance(worker_service_address, bool) or not isinstance(
+      worker_service_address, str
+  ):
+    raise ValueError(
+        "The --worker_service_address flag requires a string value."
+    )
+  return worker_service_address.strip() or None
 
 
 def _normalize_bind_host(host: str) -> str:
@@ -317,7 +345,7 @@ class ServerConfig:
   logdir: Optional[str]
   port: int
   grpc_port: int
-  worker_service_address: str
+  worker_service_address: Optional[str]
   hide_capture_profile_button: bool
   src_prefix: Optional[str]
   max_concurrent_worker_requests: int
@@ -475,9 +503,10 @@ def _launch_server(
   """Initializes and launches the main XProf server.
 
   This function sets up the necessary components for the XProf server based on
-  the provided configuration. It starts the gRPC worker service if distributed
-  processing is enabled, creates the TensorBoard context, loads the profile
-  plugin, and finally starts the web server to handle HTTP requests.
+  the provided configuration. It starts the gRPC worker server, registers client
+  worker stubs when `config.worker_service_address` is set, creates the
+  TensorBoard context, loads the profile plugin, and finally starts the web
+  server to handle HTTP requests.
 
   Args:
     config: The ServerConfig object containing all server settings.
@@ -485,7 +514,8 @@ def _launch_server(
   _pywrap_profiler_plugin.start_grpc_server(
       config.grpc_port, config.max_concurrent_worker_requests, config.logdir
   )
-  _pywrap_profiler_plugin.initialize_stubs(config.worker_service_address)
+  if config.worker_service_address:
+    _pywrap_profiler_plugin.initialize_stubs(config.worker_service_address)
 
   context = TBContext(
       config.logdir, DataProvider(config.logdir), TBContext.Flags(False)
@@ -498,35 +528,6 @@ def _launch_server(
   run_server(
       plugin, config.host, config.port, allowed_hosts=config.allowed_hosts
   )
-
-
-def _default_worker_service_address(grpc_port: int) -> str:
-  """Returns the default in-process worker gRPC address for `grpc_port`."""
-  host = (os.environ.get(_WORKER_HOST_ENV_VAR) or "").strip()
-  if not host:
-    return f"127.0.0.1:{grpc_port}"
-  if host.startswith("[") and host.endswith("]"):
-    inner = host[1:-1]
-    try:
-      ipv6 = ipaddress.IPv6Address(inner)
-    except ValueError:
-      return f"{host}:{grpc_port}"
-    return (
-        f"[::1]:{grpc_port}" if ipv6.is_unspecified else f"{host}:{grpc_port}"
-    )
-  try:
-    ip = ipaddress.ip_address(host)
-  except ValueError:
-    if ":" in host and not host.startswith("["):
-      return f"[{host}]:{grpc_port}"
-    return f"{host}:{grpc_port}"
-  if ip.is_unspecified:
-    return (
-        f"[::1]:{grpc_port}" if ip.version == 6 else f"127.0.0.1:{grpc_port}"
-    )
-  if ip.version == 6:
-    return f"[{host}]:{grpc_port}"
-  return f"{host}:{grpc_port}"
 
 
 def start_server(
@@ -550,17 +551,17 @@ def start_server(
     )
   normalized_host = _normalize_bind_host(host)
   normalized_allowed_hosts = _normalize_allowed_hosts(allowed_hosts)
+  normalized_worker_service_address = _normalize_worker_service_address(
+      worker_service_address
+  )
   target_logdir = logdir if logdir is not None else default_logdir
   resolved_logdir = get_abs_path(target_logdir) if target_logdir else None
-
-  if worker_service_address is None:
-    worker_service_address = _default_worker_service_address(grpc_port)
 
   config = ServerConfig(
       logdir=resolved_logdir,
       port=port,
       grpc_port=grpc_port,
-      worker_service_address=worker_service_address,
+      worker_service_address=normalized_worker_service_address,
       hide_capture_profile_button=hide_capture_profile_button,
       enable_tab_name_label=enable_tab_name_label,
       src_prefix=src_prefix,

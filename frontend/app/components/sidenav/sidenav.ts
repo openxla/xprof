@@ -27,6 +27,8 @@ import {
 import {NavigationEvent} from 'org_xprof/frontend/app/common/interfaces/navigation_event';
 import {RunToolsMap} from 'org_xprof/frontend/app/common/interfaces/tool';
 import {
+  cleanParentHash,
+  getParentLocationParams,
   getSessionIdFromParams,
   resolveHostFromParams,
 } from 'org_xprof/frontend/app/common/utils/utils';
@@ -57,24 +59,20 @@ function normalizeRouteParamValue(
   return key === 'hosts' ? value.join(',') : (value[value.length - 1] ?? '');
 }
 
-/** Extracts query parameters from window.parent location search. */
-export function getParentLocationParams(): Map<string, string> {
-  const parentParams = new Map<string, string>();
-  try {
-    if (window.parent?.location?.search) {
-      const urlParams = new URLSearchParams(window.parent.location.search);
-      for (const [key, value] of urlParams) {
-        parentParams.set(key, value);
-      }
-      const parentHosts = urlParams.getAll('hosts');
-      if (parentHosts.length > 0) {
-        parentParams.set('hosts', parentHosts.join(','));
-      }
+const MAX_MULTI_HOSTS = 10;
+/** Warning shown when the user tries to apply more than `MAX_MULTI_HOSTS`. */
+export const MAX_MULTI_HOSTS_WARNING = `Warning: Maximum ${MAX_MULTI_HOSTS} selected hosts allowed. Loading the first ${MAX_MULTI_HOSTS} hosts in alphabetical order.`;
+
+/** Trims, deduplicates, and sorts a list of hostnames. */
+function sanitizeHostList(hosts: readonly string[]): string[] {
+  const uniqueHosts = new Set<string>();
+  for (const host of hosts) {
+    const trimmed = host.trim();
+    if (trimmed) {
+      uniqueHosts.add(trimmed);
     }
-  } catch {
-    // In case window.parent access is blocked by cross-origin iframe security
   }
-  return parentParams;
+  return [...uniqueHosts].sort();
 }
 
 /** Interface for normalized navigation parameters. */
@@ -593,14 +591,9 @@ export class SideNav implements OnInit, OnDestroy {
 
     if (this.multiHostEnabledTools.includes(tag)) {
       if (hostsParam) {
-        let hostsList = hostsParam.split(',');
-        if (hostsList.length > 10) {
-          hostsList = hostsList.slice(0, 10);
-        }
-        this.selectedHostsInternal = hostsList;
+        this.selectedHostsInternal = sanitizeHostList(hostsParam.split(','));
       }
-      this.selectedHostsPending = [...this.selectedHostsInternal];
-      this.updateAllHostsSelectedState();
+      this.resetPendingHosts();
     } else {
       this.selectedHostInternal = host;
     }
@@ -930,8 +923,7 @@ export class SideNav implements OnInit, OnDestroy {
     if (isChangingToMultiHost) {
       this.hosts = await this.getHostsForSelectedTag();
       this.selectedHostsInternal = this.hosts.length > 0 ? [this.hosts[0]] : [];
-      this.selectedHostsPending = [...this.selectedHostsInternal];
-      this.updateAllHostsSelectedState();
+      this.resetPendingHosts();
 
       await this.syncHloModuleList();
 
@@ -1049,14 +1041,13 @@ export class SideNav implements OnInit, OnDestroy {
     this.hosts = await this.getHostsForSelectedTag();
 
     if (this.isMultiHostsEnabled) {
-      this.selectedHostsInternal = this.selectedHostsInternal.filter((host) =>
-        this.hosts.includes(host),
-      );
+      this.selectedHostsInternal = sanitizeHostList(this.selectedHostsInternal)
+        .filter((host) => this.hosts.includes(host))
+        .slice(0, MAX_MULTI_HOSTS);
       if (this.selectedHostsInternal.length === 0 && this.hosts.length > 0) {
         this.selectedHostsInternal = [this.hosts[0]];
       }
-      this.selectedHostsPending = [...this.selectedHostsInternal];
-      this.updateAllHostsSelectedState();
+      this.resetPendingHosts();
     } else {
       if (
         !this.hosts.includes(this.selectedHostInternal) &&
@@ -1094,16 +1085,28 @@ export class SideNav implements OnInit, OnDestroy {
       this.selectedHostsPending.length === this.hosts.length;
   }
 
-  onSubmitHosts() {
-    this.store.dispatch(setErrorMessageStateAction({errorMessage: ''}));
-    if (this.selectedHostsPending.length > 10) {
-      alert(
-        'Warning: Maximum 10 selected hosts allowed. Loading the first 10 hosts in alphabetical order.',
-      );
-      this.selectedHostsPending = this.selectedHostsPending.slice(0, 10);
-      this.updateAllHostsSelectedState();
+  private resetPendingHosts(): void {
+    this.selectedHostsPending = [...this.selectedHostsInternal];
+    this.updateAllHostsSelectedState();
+  }
+
+  onMultiHostSelectOpenedChange(opened: boolean): void {
+    if (!opened) {
+      this.resetPendingHosts();
     }
-    this.selectedHostsInternal = [...this.selectedHostsPending];
+  }
+
+  onSubmitHosts() {
+    const normalizedHosts = sanitizeHostList(this.selectedHostsPending);
+    if (normalizedHosts.length === 0) {
+      return;
+    }
+    this.store.dispatch(setErrorMessageStateAction({errorMessage: ''}));
+    if (normalizedHosts.length > MAX_MULTI_HOSTS) {
+      alert(MAX_MULTI_HOSTS_WARNING);
+    }
+    this.selectedHostsInternal = normalizedHosts.slice(0, MAX_MULTI_HOSTS);
+    this.resetPendingHosts();
     this.navigateTools();
   }
 
@@ -1137,6 +1140,7 @@ export class SideNav implements OnInit, OnDestroy {
       const queryParams: {
         [key: string]: string | string[] | boolean | undefined;
       } = {...navigationEvent, ...extraQueryParams};
+      delete queryParams['firstLoad'];
       // A standalone route has no sidebar tool, so record the route itself.
       if (STANDALONE_NON_SIDENAV_ROUTES.includes(this.selectedTagInternal)) {
         queryParams['tag'] = this.selectedTagInternal;
@@ -1155,10 +1159,11 @@ export class SideNav implements OnInit, OnDestroy {
 
       // Get current path to avoid changing the base URL
       const pathname = window.parent?.location?.pathname ?? '';
+      const hash = cleanParentHash(window.parent?.location?.hash ?? '');
 
       // Use the custom serialization helper
       const queryString = serializeQueryParams(queryParams);
-      const url = pathname + queryString;
+      const url = pathname + queryString + hash;
 
       if (replace) {
         window.parent?.history?.replaceState({}, '', url);

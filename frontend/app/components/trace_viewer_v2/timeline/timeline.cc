@@ -4325,7 +4325,12 @@ void Timeline::Draw() {
   hovered_bundle_ = -1;
   hovered_counter_value_ = 0.0;
   event_clicked_this_frame_ = false;
-  if (ImGui::IsMouseClicked(0)) close_button_pressed_ = false;
+  if (ImGui::IsMouseClicked(0)) {
+    close_button_pressed_ = false;
+    // If a blur-and-refocus click arrives before a frame without the button
+    // held, cancel the stale interaction before pre-draw panning runs.
+    if (is_dragging_) CancelActiveMouseInteraction();
+  }
   bool is_resizer_hovered = false;
   bool needs_layout_update = false;
   motion_in_progress_ = false;
@@ -4571,12 +4576,15 @@ void Timeline::Draw() {
   // interaction.
   // The performance impact is fine because HandleKeyboard/HandleWheel() only
   // performs lightweight checks and calculations.
+  std::optional<Pixel> pending_press_origin_x;
   bool is_interacting = is_resizing_label_column_ || is_dragging_track();
   if (!is_resizing_label_column_) {
     is_interacting |= HandleKeyboard();
     is_interacting |= HandleWheel();
     // The mouse is busy dragging the track, not panning or selecting.
-    if (!is_dragging_track()) is_interacting |= HandleMouse();
+    if (!is_dragging_track()) {
+      is_interacting |= HandleMouse(pending_press_origin_x);
+    }
   }
 
   // We call MaybeRequestData() to check if we need to fetch more data.
@@ -4632,6 +4640,11 @@ void Timeline::Draw() {
   DrawDependencyArrows(current_timeline_width_, tracks_start_screen_pos.y);
   DrawSelectedTimeRanges(current_timeline_width_, px_per_time_unit_val);
   DrawBookmarks(current_timeline_width_, px_per_time_unit_val);
+  // A press on a close button of the overlay only closes: it does not start a
+  // pan, a selection or a resize as well.
+  if (pending_press_origin_x.has_value()) {
+    if (!close_button_pressed_) HandleMouseDown(*pending_press_origin_x);
+  }
   DrawSelectionRectangle();
 
   // =========================================================================
@@ -8832,7 +8845,7 @@ void Timeline::HandleEventDeselection() {
   }
 }
 
-bool Timeline::HandleMouse() {
+bool Timeline::HandleMouse(std::optional<Pixel>& pending_press_origin_x) {
   const ImRect timeline_area = GetTimelineArea();
   const bool is_mouse_over_timeline =
       ImGui::IsMouseHoveringRect(timeline_area.Min, timeline_area.Max);
@@ -8866,8 +8879,10 @@ bool Timeline::HandleMouse() {
     return false;
   }
 
-  if (is_mouse_over_timeline) {
-    HandleMouseDown(timeline_area.Min.x);
+  // The press itself is handled later in `Draw()`, once the overlay, which is
+  // drawn after the tracks, had the chance to take it.
+  if (is_mouse_over_timeline && ImGui::IsMouseClicked(0)) {
+    pending_press_origin_x = timeline_area.Min.x;
   }
 
   if (is_dragging_) {
@@ -8876,7 +8891,7 @@ bool Timeline::HandleMouse() {
     return true;
   }
 
-  return false;
+  return pending_press_origin_x.has_value();
 }
 
 void Timeline::HandleMouseDown(Pixel timeline_origin_x) {
@@ -9065,14 +9080,18 @@ void Timeline::HandleMouseRelease() {
     // Only called while is_dragging_, so a button that is up without a release
     // transition means the mouse state was cleared (e.g. on window blur):
     // cancel the in-flight interaction without committing it.
-    is_dragging_ = false;
-    is_selecting_ = false;
-    time_range_resizing_state_.reset();
-    selection_start_pos_.reset();
-    selection_end_pos_.reset();
-    current_selected_time_range_.reset();
+    CancelActiveMouseInteraction();
     if (redraw_callback_) redraw_callback_();
   }
+}
+
+void Timeline::CancelActiveMouseInteraction() {
+  is_dragging_ = false;
+  is_selecting_ = false;
+  time_range_resizing_state_.reset();
+  selection_start_pos_.reset();
+  selection_end_pos_.reset();
+  current_selected_time_range_.reset();
 }
 
 bool Timeline::HandleBookmarkAddition(bool is_click) {

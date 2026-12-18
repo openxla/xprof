@@ -4479,8 +4479,9 @@ TEST_F(MockTimelineImGuiFixture, ClickAndPressShiftMidDragContinuesPanning) {
   io.MousePos = ImVec2(GetTimelineStartX() + 50.0f, 50.0f);
   io.AddMouseButtonEvent(0, true);
 
-  EXPECT_CALL(timeline_, Pan(0.0f, _));
-  EXPECT_CALL(timeline_, Scroll(0.0f));
+  // The press frame only starts the drag: nothing is panned or scrolled yet.
+  EXPECT_CALL(timeline_, Pan(_, _)).Times(0);
+  EXPECT_CALL(timeline_, Scroll(_)).Times(0);
   SimulateFrame();
 
   // Press Shift key mid-drag.
@@ -5324,9 +5325,10 @@ TEST_F(MockTimelineImGuiFixture, PanWithMouseDrag) {
   // Press mouse button without shift.
   io.AddMouseButtonEvent(0, true);
 
-  // In the first frame of a drag, MouseDelta will be zero.
-  EXPECT_CALL(timeline_, Pan(0.0f, _));
-  EXPECT_CALL(timeline_, Scroll(0.0f));
+  // The first frame of a drag only starts it: nothing is panned or scrolled
+  // yet.
+  EXPECT_CALL(timeline_, Pan(_, _)).Times(0);
+  EXPECT_CALL(timeline_, Scroll(_)).Times(0);
 
   SimulateFrame();  // This will call HandleMouse and set is_dragging_ to true
 
@@ -11705,19 +11707,24 @@ TEST_F(TimelineImGuiFixture,
   io.AddMouseButtonEvent(0, false);
   SimulateFrame();
 
-  // Clicking and moving on the same frame in MouseMode::kPan (exercising the
-  // HandleMouseDrag fallback path) must also snap without animation lag.
+  // Switching from MouseMode::kZoom to MouseMode::kPan in the middle of a drag
+  // (exercising the HandleMouseDrag fallback path, because the pan was not
+  // applied before drawing while the frame started in MouseMode::kZoom) must
+  // also snap without animation lag.
   Animation::ClearAll();
-  timeline_.set_mouse_mode(MouseMode::kPan);
+  timeline_.set_mouse_mode(MouseMode::kZoom);
   timeline_.SetVisibleRange({1000.0, 2000.0}, /*animate=*/false);
   io.AddMousePosEvent(tracks_x + 200.0f, start_y);
   SimulateFrame();
+  io.AddMouseButtonEvent(0, true);
+  SimulateFrame();
   io.ConfigInputTrickleEventQueue = false;
   io.AddMousePosEvent(tracks_x + 160.0f, start_y);
-  io.AddMouseButtonEvent(0, true);
+  io.AddKeyEvent(ImGuiKey_2, true);
   ImGui::NewFrame();
   timeline_.Draw();
   ImGui::EndFrame();
+  io.AddKeyEvent(ImGuiKey_2, false);
 
   EXPECT_GT(timeline_.visible_range().start(), 1000.0);
   EXPECT_EQ(timeline_.visible_range(), timeline_.visible_range_target());
@@ -11734,6 +11741,34 @@ TEST_F(TimelineImGuiFixture,
   EXPECT_NE(timeline_.visible_range(), timeline_.visible_range_target());
   EXPECT_TRUE(Animation::HasActiveAnimations());
   io.AddKeyEvent(ImGuiKey_D, false);
+}
+
+TEST_F(TimelineImGuiFixture, MovementInPressFrameDoesNotPan) {
+  ImGuiIO& io = ImGui::GetIO();
+  SimulateFrame();  // Init window.
+  timeline_.set_data_time_range({0.0, 10000.0});
+  timeline_.SetVisibleRange({1000.0, 2000.0}, /*animate=*/false);
+  ImGuiWindow* window = ImGui::FindWindowByName("Timeline viewer");
+  ASSERT_NE(window, nullptr);
+  const float tracks_x = GetTimelineStartX();
+  const float start_y = window->DC.CursorStartPos.y + kRulerHeight + 20.0f;
+  io.AddMousePosEvent(tracks_x + 200.0f, start_y);
+  SimulateFrame();
+
+  // The pointer moves and the button is pressed in the same frame: the
+  // movement came before the press, so it is not part of the drag.
+  io.ConfigInputTrickleEventQueue = false;
+  io.AddMousePosEvent(tracks_x + 160.0f, start_y);
+  io.AddMouseButtonEvent(0, true);
+  SimulateFrame();
+
+  EXPECT_EQ(timeline_.visible_range(), TimeRange(1000.0, 2000.0));
+
+  // The movement after the press pans.
+  io.AddMousePosEvent(tracks_x + 120.0f, start_y);
+  SimulateFrame();
+
+  EXPECT_GT(timeline_.visible_range().start(), 1000.0);
 }
 
 TEST_F(TimelineImGuiFixture, PanModeCursor) {
@@ -12981,6 +13016,20 @@ class TimeRangeDeleteButtonTest : public RealTimelineImGuiFixture {
     io.AddMouseButtonEvent(0, false);
     SimulateFrame();
   }
+
+  // Presses the left mouse button at `from`, moves the pointer by `delta_x`
+  // and releases the button there.
+  void PressAndDrag(const ImVec2& from, float delta_x) {
+    ImGuiIO& io = ImGui::GetIO();
+    io.AddMousePosEvent(from.x, from.y);
+    SimulateFrame();
+    io.AddMouseButtonEvent(0, true);
+    SimulateFrame();
+    io.AddMousePosEvent(from.x + delta_x, from.y);
+    SimulateFrame();
+    io.AddMouseButtonEvent(0, false);
+    SimulateFrame();
+  }
 };
 
 TEST_F(TimeRangeDeleteButtonTest, ClickDoesNotToggleProcessUnderButton) {
@@ -13059,6 +13108,56 @@ TEST_F(TimeRangeDeleteButtonTest, CtrlClickDoesNotAddBookmark) {
 
   EXPECT_THAT(timeline_.selected_time_ranges(), IsEmpty());
   EXPECT_THAT(timeline_.bookmarks(), IsEmpty());
+}
+
+TEST_F(TimeRangeDeleteButtonTest, PressDoesNotStartResizeOfAnotherRange) {
+  // 16 px wide: too narrow for its label, so its button is centered in it and
+  // reaches into the 5 px resize zones of both of its edges.
+  timeline_.AddSelectedTimeRange({40.0, 41.6});
+  const ImVec2 other_button_center = SelectTimeRangeAndGetDeleteButtonCenter();
+  // On the button of the narrow range, 3 px to the right of its start edge.
+  const ImVec2 press_pos(GetTimelineStartX() + 403.0f, other_button_center.y);
+
+  PressAndDrag(press_pos, /*delta_x=*/100.0f);
+
+  // The narrow range is gone and the other range has not been resized.
+  ASSERT_EQ(timeline_.selected_time_ranges().size(), 1);
+  EXPECT_DOUBLE_EQ(timeline_.selected_time_ranges()[0].start(), 5.0);
+  EXPECT_DOUBLE_EQ(timeline_.selected_time_ranges()[0].end(), 25.0);
+}
+
+TEST_F(TimeRangeDeleteButtonTest, PressThenDragDoesNotPan) {
+  const ImVec2 button_center = SelectTimeRangeAndGetDeleteButtonCenter();
+  // Leaves room to pan in both directions.
+  timeline_.set_data_time_range({-1000.0, 1000.0});
+
+  PressAndDrag(button_center, /*delta_x=*/100.0f);
+
+  EXPECT_THAT(timeline_.selected_time_ranges(), IsEmpty());
+  EXPECT_DOUBLE_EQ(timeline_.visible_range().start(), 0.0);
+  EXPECT_DOUBLE_EQ(timeline_.visible_range().end(), 165.5);
+}
+
+TEST_F(TimeRangeDeleteButtonTest, PressThenDragInTimingModeDoesNotAddRange) {
+  timeline_.set_mouse_mode(MouseMode::kTiming);
+  const ImVec2 button_center = SelectTimeRangeAndGetDeleteButtonCenter();
+
+  PressAndDrag(button_center, /*delta_x=*/100.0f);
+
+  EXPECT_THAT(timeline_.selected_time_ranges(), IsEmpty());
+}
+
+TEST_F(TimeRangeDeleteButtonTest, PressInSelectModeKeepsBoxSelection) {
+  // The event is to the right of the time range, away from the button.
+  SetThreadWithEvent(/*start=*/100.0, /*duration=*/10.0);
+  timeline_.set_mouse_mode(MouseMode::kSelect);
+  const ImVec2 button_center = SelectTimeRangeAndGetDeleteButtonCenter();
+  timeline_.selected_event_indices_for_test().insert(0);
+
+  Click(button_center);
+
+  EXPECT_THAT(timeline_.selected_time_ranges(), IsEmpty());
+  EXPECT_EQ(timeline_.selected_event_indices_for_test().size(), 1);
 }
 
 TEST_F(MockTimelineImGuiFixture, FindFirstVisibleAncestorIndex_SelfCollapse) {

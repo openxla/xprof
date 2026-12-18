@@ -2628,11 +2628,16 @@ class Timeline {
 
   // Handles mouse input for creating curtains.
   // Returns true if any interaction occurred.
-  bool HandleMouse();
+  // Handles mouse hover, drag, and release. When a new left-button press lands
+  // over the timeline, writes the timeline's x origin into
+  // `pending_press_origin_x` so `Draw()` can start the interaction after the
+  // overlay has had a chance to handle close-button presses.
+  bool HandleMouse(std::optional<Pixel>& pending_press_origin_x);
 
   void HandleMouseDown(Pixel timeline_origin_x);
   void HandleMouseDrag(Pixel timeline_origin_x);
   void HandleMouseRelease();
+  void CancelActiveMouseInteraction();
 
   // Helper to handle bookmark addition upon mouse release.
   // Returns true if a bookmark was successfully added.

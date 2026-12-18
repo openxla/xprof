@@ -17,9 +17,11 @@
 
 import ctypes
 import os
+import types
 from unittest import mock
 
 from absl.testing import absltest
+from absl.testing import parameterized
 
 from xprof.convert import (
     raw_to_tool_data,
@@ -30,7 +32,7 @@ from xprof.protobuf import (
 from xprof.convert import _pywrap_profiler_plugin
 
 
-class RawToToolDataTest(absltest.TestCase):
+class RawToToolDataTest(parameterized.TestCase):
   """Tests for the raw_to_tool_data module."""
 
   def test_using_old_tool_format_maps_to_new_format(self):
@@ -620,6 +622,16 @@ class RawToToolDataTest(absltest.TestCase):
     self.assertLen(called_paths, 1)
     self.assertTrue(called_paths[0].endswith("test.xplane.riegeli"))
 
+  def test_canonical_tool_name_resolves_aliases_and_passes_through_others(self):
+    for alias, canonical in raw_to_tool_data.TOOL_ALIASES.items():
+      self.assertEqual(raw_to_tool_data.canonical_tool_name(alias), canonical)
+      self.assertEqual(
+          raw_to_tool_data.canonical_tool_name(canonical), canonical
+      )
+    self.assertEqual(
+        raw_to_tool_data.canonical_tool_name("overview_page"), "overview_page"
+    )
+
   def test_xspace_to_tool_data_hlo_op_stats_alias_maps_to_hlo_stats(self):
     """Verifies hlo_op_stats alias dispatches hlo_stats to C++ wrapper."""
     wrapper_func = mock.MagicMock(return_value=('{"rows":[]}', True))
@@ -637,6 +649,77 @@ class RawToToolDataTest(absltest.TestCase):
         ["/path/to/xspace"],
         "hlo_stats",
         {"use_saved_result": True},
+    )
+
+  def test_xspace_to_tool_data_hlo_op_profile_alias_forwards_serving_metadata(
+      self,
+  ):
+    wrapper_func = mock.create_autospec(
+        _pywrap_profiler_plugin.xspace_to_tools_data,
+        return_value=('{"byProgram":{}}', True),
+    )
+
+    data, content_type = raw_to_tool_data.xspace_to_tool_data(
+        xspace_paths=["/path/to/xspace"],
+        tool="hlo_op_profile",
+        params={"group_by": "category", "program_serving_metadata": True},
+        xspace_wrapper_func=wrapper_func,
+    )
+
+    self.assertEqual(data, '{"byProgram":{}}')
+    self.assertEqual(content_type, "application/json")
+    wrapper_func.assert_called_once_with(
+        ["/path/to/xspace"],
+        "op_profile",
+        {
+            "use_saved_result": True,
+            "group_by": "category",
+            "program_serving_metadata": True,
+        },
+    )
+
+  @parameterized.named_parameters(
+      ("input_pipeline", "input_pipeline", "input_pipeline_analyzer"),
+      ("tensorflow_stats", "tensorflow_stats", "framework_op_stats"),
+  )
+  def test_xspace_to_tool_data_normalizes_alias(self, alias, canonical):
+    wrapper_func = mock.create_autospec(
+        _pywrap_profiler_plugin.xspace_to_tools_data,
+        return_value=('{"ok":true}', True),
+    )
+
+    data, content_type = raw_to_tool_data.xspace_to_tool_data(
+        xspace_paths=["/path/to/xspace"],
+        tool=alias,
+        params={},
+        xspace_wrapper_func=wrapper_func,
+    )
+
+    self.assertEqual(data, '{"ok":true}')
+    self.assertEqual(content_type, "application/json")
+    wrapper_func.assert_called_once_with(
+        ["/path/to/xspace"], canonical, {"use_saved_result": True}
+    )
+
+  def test_xspace_to_tool_data_normalizes_alias_before_profile_data_dispatch(
+      self,
+  ):
+    fake_profile_data = types.SimpleNamespace(
+        export_profile_data=lambda _: None
+    )
+    with mock.patch.object(
+        raw_to_tool_data,
+        "profile_data_to_tool_data",
+        return_value=("{}", "application/json"),
+        autospec=True,
+    ) as mock_dispatch:
+      raw_to_tool_data.xspace_to_tool_data(
+          xspace_paths=fake_profile_data,
+          tool="hlo_op_profile",
+          params={"program_serving_metadata": True},
+      )
+    mock_dispatch.assert_called_once_with(
+        fake_profile_data, "op_profile", {"program_serving_metadata": True}
     )
 
   def test_xspace_to_tool_data_perf_counters_forwards_show_zeros(self):

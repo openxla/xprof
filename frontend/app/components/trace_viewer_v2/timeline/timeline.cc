@@ -68,6 +68,10 @@ using ::traceviewer::internal::ReleaseContainer;
 // that the user visited.
 constexpr absl::Duration kViewVisitDuration = absl::Milliseconds(500);
 
+// Sub-pixel tolerance used to distinguish ImGui scroll rounding from a real
+// user scroll away from a restored history view.
+constexpr Pixel kHistoryScrollTolerancePx = 0.5f;
+
 void StripLeadingPercent(std::string& name) {
   if (absl::StartsWith(name, "%")) {
     name.erase(0, 1);
@@ -2801,6 +2805,9 @@ void Timeline::set_smooth_navigation_enabled(bool enabled) {
 }
 
 void Timeline::SetVisibleRange(const TimeRange& range, bool animate) {
+  if (!AreViewRangesClose(range, observed_view_)) {
+    FlushObservedViewIfSettled();
+  }
   if (animate && smooth_navigation_enabled_) {
     visible_range_ = range;
   } else {
@@ -2826,61 +2833,124 @@ bool Timeline::AreViewRangesClose(const TimeRange& a, const TimeRange& b) {
          std::fabs(a.end() - b.end()) <= tol;
 }
 
+bool Timeline::HasScrolledFromRestoredView() const {
+  return std::fabs(last_scroll_y_ - restored_view_scroll_y_) >
+         kHistoryScrollTolerancePx;
+}
+
+bool Timeline::IsPendingHistoryScrollUnscrolled(const TimeRange& range) const {
+  return pending_history_scroll_view_.has_value() &&
+         AreViewRangesClose(range, pending_history_scroll_view_->range) &&
+         (should_restore_scroll_ || !HasScrolledFromRestoredView());
+}
+
+void Timeline::ClearPendingHistoryScrollIfScrolled() {
+  if (pending_history_scroll_view_.has_value() && !should_restore_scroll_ &&
+      HasScrolledFromRestoredView()) {
+    pending_history_scroll_view_.reset();
+  }
+}
+
+void Timeline::RestoreScrollAnchorForReload(
+    const std::optional<ScrollAnchor>& fallback_anchor) {
+  if (IsPendingHistoryScrollUnscrolled(visible_range_target())) {
+    last_scroll_y_ = pending_history_scroll_view_->scroll_y;
+    RestoreScrollAnchor(pending_history_scroll_view_->scroll_anchor);
+    should_restore_scroll_ = true;
+    restored_view_scroll_y_ = last_scroll_y_;
+  } else {
+    pending_history_scroll_view_.reset();
+    RestoreScrollAnchor(fallback_anchor);
+  }
+}
+
+void Timeline::FlushObservedViewIfSettled() {
+  if (!observed_view_flushed_ && !IsLoadingTrace() &&
+      !observed_view_during_drag_ &&
+      clock_() - observed_view_since_ >= kViewVisitDuration) {
+    if (!IsPendingHistoryScrollUnscrolled(observed_view_)) {
+      VisitView(observed_view_, last_scroll_y_);
+    }
+    observed_view_flushed_ = true;
+  }
+}
+
 void Timeline::UpdateViewHistory() {
   if (!view_history_enabled_) return;
   const TimeRange& view = visible_range_target();
   if (AreViewRangesClose(view, observed_view_)) {
+    observed_view_flushed_ = false;
     if (observed_view_during_drag_ && !is_dragging_) {
       observed_view_during_drag_ = false;
       observed_view_since_ = clock_();
     }
+    ClearPendingHistoryScrollIfScrolled();
     return;
   }
   const absl::Time now = clock_();
-  // While a trace loads, the visible range follows the data that arrives.
-  // These ranges are not views that the user chose. Also skip pauses held
-  // mid-drag while the mouse button is still down.
-  if (!IsLoadingTrace() && !observed_view_during_drag_ &&
-      now - observed_view_since_ >= kViewVisitDuration) {
-    VisitView(observed_view_);
-  }
+  FlushObservedViewIfSettled();
+  pending_history_scroll_view_.reset();
   observed_view_ = view;
   observed_view_since_ = now;
   observed_view_during_drag_ = is_dragging_;
+  observed_view_flushed_ = false;
 }
 
-void Timeline::VisitView(const TimeRange& view) {
+void Timeline::VisitView(const TimeRange& range, Pixel scroll_y) {
   if (!view_history_enabled_) return;
   // An empty or non-finite range shows nothing.
-  if (!IsValidViewRange(view)) return;
-  const TimeRange* current = view_history_.current();
-  if (current == nullptr || !AreViewRangesClose(*current, view)) {
-    view_history_.Visit(view);
+  if (!IsValidViewRange(range)) return;
+  VisitedView view{range, scroll_y, CaptureScrollAnchor(scroll_y)};
+  const VisitedView* current = view_history_.current();
+  if (current != nullptr && AreViewRangesClose(current->range, range)) {
+    // Scrolling does not make a new view. The view keeps its last position.
+    view_history_.ReplaceCurrent(std::move(view));
+  } else {
+    view_history_.Visit(std::move(view));
   }
 }
 
-void Timeline::ShowVisitedView(const TimeRange& view) {
+void Timeline::ShowVisitedView(const VisitedView& view) {
   // Showing a visited view again is not a new visit.
-  observed_view_ = view;
+  observed_view_ = view.range;
   observed_view_since_ = clock_();
   observed_view_during_drag_ = false;
+  observed_view_flushed_ = false;
   pending_navigation_event_id_.reset();
-  SetVisibleRange(view, /*animate=*/true);
-  EmitViewportChanged(view);
+  event_index_to_scroll_to_ = -1;
+  SetVisibleRange(view.range, /*animate=*/true);
+  // Finish any active accordion transition before restoring the anchor so
+  // group offsets are settled and monotonic.
+  FinishLayoutTransition();
+  // `RestoreScrollAnchor()` keeps this offset if the view has no anchor or the
+  // track of its anchor is gone.
+  last_scroll_y_ = view.scroll_y;
+  RestoreScrollAnchor(view.scroll_anchor);
+  should_restore_scroll_ = true;
+  pending_history_scroll_view_ = view;
+  restored_view_scroll_y_ = last_scroll_y_;
+  EmitViewportChanged(view.range);
 }
 
 bool Timeline::GoToPreviousView() {
   if (!view_history_enabled_ || IsLoadingTrace()) return false;
   UpdateViewHistory();
-  const TimeRange* current = view_history_.current();
+  const VisitedView* current = view_history_.current();
   if (current == nullptr) return false;
   const TimeRange& target = visible_range_target();
   const bool away_from_current =
-      IsValidViewRange(target) && !AreViewRangesClose(*current, target);
+      IsValidViewRange(target) && !AreViewRangesClose(current->range, target);
   if (!away_from_current && !view_history_.CanGoBack()) return false;
   // The view on screen is not in the history yet if the user just got to it.
-  if (away_from_current) VisitView(target);
-  const TimeRange* view = view_history_.GoBack();
+  // When still on `current`, only update its saved scroll position if the user
+  // actually scrolled away from the restored position.
+  const bool user_scrolled_current =
+      !pending_history_scroll_view_.has_value() ||
+      HasScrolledFromRestoredView();
+  if (away_from_current || user_scrolled_current) {
+    VisitView(target, last_scroll_y_);
+  }
+  const VisitedView* view = view_history_.GoBack();
   if (view == nullptr) return false;
   ShowVisitedView(*view);
   return true;
@@ -2890,15 +2960,23 @@ bool Timeline::GoToNextView() {
   if (!view_history_enabled_ || IsLoadingTrace()) return false;
   UpdateViewHistory();
   if (!view_history_.CanGoForward()) return false;
-  const TimeRange* current = view_history_.current();
+  const VisitedView* current = view_history_.current();
   const TimeRange& target = visible_range_target();
-  if (current != nullptr && IsValidViewRange(target) &&
-      !AreViewRangesClose(*current, target)) {
+  const bool away_from_current = current != nullptr &&
+                                 IsValidViewRange(target) &&
+                                 !AreViewRangesClose(current->range, target);
+  if (away_from_current) {
     // Do not permanently record a transient view or discard forward history on
     // a no-op GoToNextView().
     return false;
   }
-  const TimeRange* view = view_history_.GoForward();
+  const bool user_scrolled_current =
+      !pending_history_scroll_view_.has_value() ||
+      HasScrolledFromRestoredView();
+  if (user_scrolled_current) {
+    VisitView(target, last_scroll_y_);
+  }
+  const VisitedView* view = view_history_.GoForward();
   if (view == nullptr) return false;
   ShowVisitedView(*view);
   return true;
@@ -3036,10 +3114,42 @@ int Timeline::VisibleGroupIndex(const Group* group) const {
   return group_index;
 }
 
-std::optional<Timeline::ScrollAnchor> Timeline::CaptureScrollAnchor() const {
+std::optional<Timeline::ScrollAnchor> Timeline::CaptureScrollAnchor(
+    Pixel scroll_y) const {
   if (flattened_groups_.empty()) {
     return std::nullopt;
   }
+
+  // During an accordion transition, `group_offsets_` holds mid-animation
+  // non-monotonic coordinates; use the settled final layout instead.
+  const bool use_final_layout =
+      layout_transition_.active &&
+      layout_transition_.final_group_offsets.size() == group_offsets_.size() &&
+      layout_transition_.final_group_heights.size() == group_heights_.size();
+  auto settled_top = [this, use_final_layout](const Group* group) -> Pixel {
+    if (!use_final_layout || group == nullptr) return GetGroupTop(group);
+    if (group == &header_hidden_) return layout_transition_.to_header_offsets[0];
+    if (group == &header_pinned_) return layout_transition_.to_header_offsets[1];
+    if (group == &header_all_) return layout_transition_.to_header_offsets[2];
+    const int idx = GetGroupIndex(group);
+    return idx >= 0 ? layout_transition_.final_group_offsets[idx] : 0.0f;
+  };
+  auto settled_bottom = [this, use_final_layout](const Group* group) -> Pixel {
+    if (!use_final_layout || group == nullptr) return GetGroupBottom(group);
+    if (group == &header_hidden_) {
+      return layout_transition_.to_header_offsets[0] + HeaderRowHeight(group);
+    }
+    if (group == &header_pinned_) {
+      return layout_transition_.to_header_offsets[1] + HeaderRowHeight(group);
+    }
+    if (group == &header_all_) {
+      return layout_transition_.to_header_offsets[2] + kVirtualHeaderHeight;
+    }
+    const int idx = GetGroupIndex(group);
+    return idx >= 0 ? layout_transition_.final_group_offsets[idx] +
+                          layout_transition_.final_group_heights[idx]
+                    : 0.0f;
+  };
 
   const Group* first_concrete_track = nullptr;
   for (const Group* group : flattened_groups_) {
@@ -3053,15 +3163,15 @@ std::optional<Timeline::ScrollAnchor> Timeline::CaptureScrollAnchor() const {
   // virtual headers or invisible so no anchor can be captured, making
   // short-circuiting a semantic no-op.
   if (first_concrete_track == nullptr ||
-      last_scroll_y_ < GetGroupTop(first_concrete_track)) {
+      scroll_y < settled_top(first_concrete_track)) {
     return std::nullopt;
   }
 
-  auto it =
-      std::lower_bound(flattened_groups_.begin(), flattened_groups_.end(),
-                       last_scroll_y_, [this](const Group* group, Pixel y) {
-                         return this->GetGroupBottom(group) <= y;
-                       });
+  auto it = std::lower_bound(flattened_groups_.begin(), flattened_groups_.end(),
+                             scroll_y, [&settled_bottom](const Group* group,
+                                                         Pixel y) {
+                               return settled_bottom(group) <= y;
+                             });
 
   // Advance past virtual headers and invisible groups to anchor on a concrete
   // visible track.
@@ -3097,7 +3207,7 @@ std::optional<Timeline::ScrollAnchor> Timeline::CaptureScrollAnchor() const {
           GetScopedGroupKey(timeline_data_.groups, grandparent_index);
     }
   }
-  anchor.local_pixel_offset = last_scroll_y_ - GetGroupTop(anchor_group);
+  anchor.local_pixel_offset = scroll_y - settled_top(anchor_group);
   return anchor;
 }
 
@@ -3554,7 +3664,7 @@ void Timeline::UpdateTimelineData(
   }
   BuildLevelMipPyramids();
 
-  RestoreScrollAnchor(scroll_anchor);
+  RestoreScrollAnchorForReload(scroll_anchor);
 
   // Reconcile loaded_index for all search results (and active selection if
   // search navigation is not overriding it) against the new timeline_data_.
@@ -4197,7 +4307,7 @@ bool Timeline::RestoreSavedFullOverview() {
   timeline_data_.ReleaseEntryMemory();
   timeline_data_ = std::move(saved_full_overview_->data);
   timeline_data_.RebuildLevelToGroupIndex();
-  RestoreScrollAnchor(scroll_anchor);
+  RestoreScrollAnchorForReload(scroll_anchor);
   entry_colors_ = std::move(saved_full_overview_->entry_colors);
   group_accent_colors_ = std::move(saved_full_overview_->group_accent_colors);
   cached_trace_colors_version_ =
@@ -4404,6 +4514,8 @@ void Timeline::ResetForNewDataset() {
   observed_view_ = TimeRange::Zero();
   observed_view_since_ = absl::InfinitePast();
   observed_view_during_drag_ = false;
+  observed_view_flushed_ = false;
+  pending_history_scroll_view_.reset();
   SetVisibleRange(TimeRange::Zero());
 }
 
@@ -4537,6 +4649,7 @@ void Timeline::Draw() {
   // instead.
   const Pixel total_tracks_height =
       group_offsets_.empty() ? 0.0f : group_offsets_.back();
+  const bool restored_scroll_this_frame = should_restore_scroll_;
   if (should_restore_scroll_) {
     // Pass the updated content height and target scroll offset *before*
     // `BeginChild("Tracks")` so ImGui commits the scroll on this frame rather
@@ -4552,6 +4665,9 @@ void Timeline::Draw() {
 
   ImGui::BeginChild("Tracks", ImVec2(0, 0), 0,
                     ImGuiWindowFlags_NoScrollWithMouse);
+  if (restored_scroll_this_frame && pending_history_scroll_view_.has_value()) {
+    restored_view_scroll_y_ = ImGui::GetScrollY();
+  }
 
   // We set cursor to 0,0 locally
   const ImVec2 tracks_start_pos = ImGui::GetCursorPos();
@@ -4723,6 +4839,7 @@ void Timeline::Draw() {
   if (!should_restore_scroll_) {
     ProcessPendingScroll();
     last_scroll_y_ = ImGui::GetScrollY();
+    ClearPendingHistoryScrollIfScrolled();
   }
   ImGui::EndChild();
 
@@ -4838,6 +4955,7 @@ void Timeline::Draw() {
   SyncMinimapState();
 
   if (needs_layout_update) {
+    pending_history_scroll_view_.reset();
     UpdateLevelPositions(timeline_data_);
     if (redraw_callback_) redraw_callback_();
   } else if (motion_in_progress_ && redraw_callback_) {
@@ -5881,10 +5999,6 @@ void Timeline::RevealEvent(int event_index) {
     return;
   }
 
-  SetSelectedEventIndex(event_index);
-  event_index_to_scroll_to_ = event_index;
-  ExpandRelatedTracks(event_index);
-
   const Microseconds start = timeline_data_.EntryStartUs(event_index);
   Microseconds event_duration = timeline_data_.EntryTotalUs(event_index);
   // Marker entries or zero duration events.
@@ -5908,12 +6022,27 @@ void Timeline::RevealEvent(int event_index) {
         std::max(min_entry_time_window, time_per_px * min_visible_width_px);
   }
 
+  std::optional<TimeRange> target_range;
   if (time_left > end) {
     double delta = time_left - end + min_entry_time_window;
-    SetVisibleRange({time_left - delta, time_right - delta}, /*animate=*/true);
+    target_range = TimeRange{time_left - delta, time_right - delta};
   } else if (time_right < start) {
     double delta = start - time_right + min_entry_time_window;
-    SetVisibleRange({time_left + delta, time_right + delta}, /*animate=*/true);
+    target_range = TimeRange{time_left + delta, time_right + delta};
+  }
+
+  // Capture the pre-jump view scroll anchor before expanding tracks mutates
+  // the layout, only when this reveal will actually navigate to a new range.
+  if (target_range.has_value() &&
+      !AreViewRangesClose(*target_range, observed_view_)) {
+    FlushObservedViewIfSettled();
+  }
+  SetSelectedEventIndex(event_index);
+  event_index_to_scroll_to_ = event_index;
+  ExpandRelatedTracks(event_index);
+
+  if (target_range.has_value()) {
+    SetVisibleRange(*target_range, /*animate=*/true);
   }
 
   EmitEventSelected(event_index);
@@ -5967,10 +6096,6 @@ void Timeline::ZoomEvent(int event_index) {
     return;
   }
 
-  SetSelectedEventIndex(event_index);
-  event_index_to_scroll_to_ = event_index;
-  ExpandRelatedTracks(event_index);
-
   const Microseconds start = timeline_data_.EntryStartUs(event_index);
   const Microseconds event_duration = timeline_data_.EntryTotalUs(event_index);
   // When navigating to an event, set the visible duration to 2.5 times the
@@ -5984,6 +6109,15 @@ void Timeline::ZoomEvent(int event_index) {
   const Microseconds center = start + event_duration / 2.0;
   TimeRange new_range = {center - duration / 2.0, center + duration / 2.0};
   ConstrainTimeRange(new_range);
+
+  // Capture the pre-jump view scroll anchor before expanding tracks mutates
+  // the layout, only when this zoom will actually navigate to a new range.
+  if (!AreViewRangesClose(new_range, observed_view_)) {
+    FlushObservedViewIfSettled();
+  }
+  SetSelectedEventIndex(event_index);
+  event_index_to_scroll_to_ = event_index;
+  ExpandRelatedTracks(event_index);
 
   SetVisibleRange(new_range, /*animate=*/true);
 
@@ -6124,6 +6258,7 @@ void Timeline::ExpandRelatedTracks(int event_index) {
       }
     }
     if (changed) {
+      pending_history_scroll_view_.reset();
       SaveExpandedStates(groups_to_save);
       UpdateLevelPositions(timeline_data_);
       if (redraw_callback_) redraw_callback_();
@@ -6188,6 +6323,7 @@ void Timeline::SaveExpandedStates(absl::Span<const int> group_indices) {
 }
 
 void Timeline::HideTrack(absl::string_view name) {
+  pending_history_scroll_view_.reset();
   hidden_track_names_.insert(std::string(name));
   UpdateLevelPositions(timeline_data_);
   if (redraw_callback_) redraw_callback_();
@@ -6254,6 +6390,7 @@ void Timeline::Scroll(Pixel pixel_amount) {
   // If the pixel amount is 0, we don't need to scroll.
   if (pixel_amount == 0.0) return;
 
+  pending_history_scroll_view_.reset();
   ImGui::SetScrollY(ImGui::GetScrollY() + pixel_amount);
 }
 
@@ -8899,6 +9036,7 @@ void Timeline::ProcessPendingScroll() {
 
   // Trigger scroll if target position changed.
   if (target_scroll_y != current_scroll_y) {
+    pending_history_scroll_view_.reset();
     ImGui::SetScrollY(target_scroll_y);
     // Request a redraw to ensure the UI updates immediately after scrolling.
     if (redraw_callback_) redraw_callback_();
@@ -10317,6 +10455,7 @@ void Timeline::ResetTrackOrder() {
 void Timeline::ApplyTrackOrderChange(bool animate) {
   // A track drag refers to the tracks by their display positions.
   CancelTrackDrag();
+  pending_history_scroll_view_.reset();
   if (timeline_data_.groups.empty()) {
     UpdateReorderableGroups(timeline_data_);
   } else {

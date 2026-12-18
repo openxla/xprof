@@ -77,6 +77,12 @@ class ViewHistory {
     return views_.empty() ? nullptr : &views_[position_];
   }
 
+  // Replaces the current view with `view`, without changing the views before
+  // and after it. Does nothing if no view was visited.
+  void ReplaceCurrent(View view) {
+    if (!views_.empty()) views_[position_] = std::move(view);
+  }
+
   // Forgets all views.
   void Clear() {
     views_.clear();

@@ -172,6 +172,28 @@ TEST(ViewHistoryTest, MovedFromHistoryIsEmptyAndSafe) {
   EXPECT_THAT(moved_constructed.GoBack(), IsNull());
 }
 
+TEST(ViewHistoryTest, ReplaceCurrentKeepsViewsBeforeAndAfter) {
+  ViewHistory<int> history(/*max_size=*/3);
+  history.Visit(1);
+  history.Visit(2);
+  history.Visit(3);
+  ASSERT_THAT(history.GoBack(), Pointee(2));
+
+  history.ReplaceCurrent(20);
+
+  EXPECT_THAT(history.current(), Pointee(20));
+  EXPECT_THAT(history.GoBack(), Pointee(1));
+  EXPECT_THAT(history.GoForward(), Pointee(20));
+  EXPECT_THAT(history.GoForward(), Pointee(3));
+}
+
+TEST(ViewHistoryTest, ReplaceCurrentInNewHistoryAddsNoView) {
+  ViewHistory<int> history(/*max_size=*/3);
+
+  history.ReplaceCurrent(1);
+
+  EXPECT_THAT(history.current(), IsNull());
+}
 TEST(ViewHistoryTest, HoldsMoveOnlyViews) {
   ViewHistory<std::unique_ptr<int>> history(/*max_size=*/2);
   history.Visit(std::make_unique<int>(1));

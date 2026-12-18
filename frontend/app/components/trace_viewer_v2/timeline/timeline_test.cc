@@ -17969,6 +17969,388 @@ TEST_F(RealTimelineImGuiFixture,
   EXPECT_FLOAT_EQ(timeline_.last_scroll_y_for_test(), tracks_window->Scroll.y);
 }
 
+// Fixture for the scroll position of visited views. The tracks are much taller
+// than the window, so that they can be scrolled.
+class TimelineViewHistoryScrollTest : public TimelineViewHistoryTest {
+ protected:
+  void SetUp() override {
+    TimelineViewHistoryTest::SetUp();
+    ImGui::GetIO().DisplaySize = ImVec2(800.0f, 200.0f);
+    timeline_.SetTimelineData(TallTimelineData());
+  }
+
+  // One process with a thread of `first_thread_levels` levels, a thread of
+  // `second_thread_levels` levels (group 2) and a tall thread (group 3).
+  static FlameChartTimelineData TallTimelineData(int first_thread_levels = 1,
+                                                 int second_thread_levels = 1) {
+    const int tall_thread_start = first_thread_levels + second_thread_levels;
+    return MakeTimelineData(
+        {MakeProcessGroup("Process A"),
+         MakeThreadGroup("Thread A.1", /*parent_index=*/0, /*start_level=*/0,
+                         /*level_count=*/first_thread_levels),
+         MakeThreadGroup("Thread A.2", /*parent_index=*/0,
+                         /*start_level=*/first_thread_levels,
+                         /*level_count=*/second_thread_levels),
+         MakeThreadGroup("Padding", /*parent_index=*/0,
+                         /*start_level=*/tall_thread_start,
+                         /*level_count=*/50)},
+        /*num_levels=*/tall_thread_start + 50);
+  }
+
+  // Returns the scroll offset that puts the track at `group_index` at the top
+  // of the tracks area.
+  Pixel TrackTop(int group_index) const {
+    return timeline_.GetGroupTop(
+        &timeline_.timeline_data().groups[group_index]);
+  }
+
+  // Scrolls the tracks to `scroll_y`, like the mouse wheel does.
+  void ScrollTo(Pixel scroll_y) {
+    ImGuiWindow* const tracks_window = FindTracksWindow();
+    ASSERT_NE(tracks_window, nullptr);
+    timeline_.set_last_scroll_y_for_test(scroll_y);
+    tracks_window->Scroll.y = scroll_y;
+    StepImGuiFrames(timeline_, 2);
+  }
+
+  // Draws the frames that apply a pending scroll, and returns the scroll
+  // offset of the tracks after them.
+  Pixel DrawFramesAndGetScroll() {
+    StepImGuiFrames(timeline_, 2);
+    return FindTracksWindow()->Scroll.y;
+  }
+};
+
+TEST_F(TimelineViewHistoryScrollTest,
+       GoToPreviousViewScrollsToWhereUserLeftView) {
+  MoveTo({0.0, 100.0});
+  const Pixel scroll_of_first_view = TrackTop(2);
+  ScrollTo(scroll_of_first_view);
+  now_ += absl::Seconds(1);
+  MoveToAndStay({20.0, 40.0});
+  ScrollTo(TrackTop(3) + 30.0f);
+
+  ASSERT_TRUE(timeline_.GoToPreviousView());
+
+  EXPECT_FLOAT_EQ(DrawFramesAndGetScroll(), scroll_of_first_view);
+}
+
+TEST_F(TimelineViewHistoryScrollTest, GoToNextViewScrollsToWhereUserLeftView) {
+  MoveTo({0.0, 100.0});
+  ScrollTo(TrackTop(2));
+  now_ += absl::Seconds(1);
+  MoveToAndStay({20.0, 40.0});
+  const Pixel scroll_of_second_view = TrackTop(3) + 30.0f;
+  ScrollTo(scroll_of_second_view);
+  ASSERT_TRUE(timeline_.GoToPreviousView());
+  StepImGuiFrames(timeline_, 2);
+
+  ASSERT_TRUE(timeline_.GoToNextView());
+
+  EXPECT_FLOAT_EQ(DrawFramesAndGetScroll(), scroll_of_second_view);
+}
+
+TEST_F(TimelineViewHistoryScrollTest, ViewKeepsScrollPositionOfLastVisit) {
+  MoveToAndStay({0.0, 100.0});
+  MoveToAndStay({20.0, 40.0});
+  ASSERT_TRUE(timeline_.GoToPreviousView());
+  StepImGuiFrames(timeline_, 2);
+  // The user scrolls the first view to another place and leaves it again.
+  const Pixel new_scroll_of_first_view = TrackTop(3) + 30.0f;
+  ScrollTo(new_scroll_of_first_view);
+  ASSERT_TRUE(timeline_.GoToNextView());
+  StepImGuiFrames(timeline_, 2);
+
+  ASSERT_TRUE(timeline_.GoToPreviousView());
+
+  EXPECT_FLOAT_EQ(DrawFramesAndGetScroll(), new_scroll_of_first_view);
+}
+
+TEST_F(TimelineViewHistoryScrollTest, ScrollingAddsNoView) {
+  MoveToAndStay({0.0, 100.0});
+  ASSERT_FALSE(timeline_.GoToPreviousView());
+  ScrollTo(TrackTop(3));
+  now_ += absl::Seconds(1);
+
+  EXPECT_FALSE(timeline_.GoToPreviousView());
+}
+
+TEST_F(TimelineViewHistoryScrollTest,
+       JumpThatAlsoScrollsKeepsScrollPositionOfViewItLeaves) {
+  MoveTo({0.0, 100.0});
+  const Pixel scroll_of_first_view = TrackTop(2);
+  ScrollTo(scroll_of_first_view);
+  now_ += absl::Seconds(1);
+  // A jump, for example to a search result, changes the range and scrolls to
+  // another track before the next frame is drawn.
+  timeline_.SetVisibleRange({20.0, 40.0});
+  timeline_.set_scroll_offset_for_test(TrackTop(3) + 30.0f);
+  StepImGuiFrames(timeline_, 2);
+  now_ += absl::Seconds(1);
+
+  ASSERT_TRUE(timeline_.GoToPreviousView());
+
+  EXPECT_FLOAT_EQ(DrawFramesAndGetScroll(), scroll_of_first_view);
+}
+
+TEST_F(TimelineViewHistoryScrollTest,
+       JumpThatAlsoScrollsLeavesViewAnchoredToItsTopTrack) {
+  MoveTo({0.0, 100.0});
+  ScrollTo(TrackTop(2));
+  now_ += absl::Seconds(1);
+  // The jump scrolls to the track below "Thread A.2".
+  timeline_.SetVisibleRange({20.0, 40.0});
+  timeline_.set_scroll_offset_for_test(TrackTop(3) + 30.0f);
+  StepImGuiFrames(timeline_, 2);
+  now_ += absl::Seconds(1);
+  // "Thread A.2" gets taller, which moves the track below it down.
+  const Pixel old_top_of_track_below = TrackTop(3);
+  timeline_.SetTimelineData(TallTimelineData(/*first_thread_levels=*/1,
+                                             /*second_thread_levels=*/4));
+  StepImGuiFrames(timeline_, 2);
+  ASSERT_GT(TrackTop(3), old_top_of_track_below);
+
+  ASSERT_TRUE(timeline_.GoToPreviousView());
+
+  EXPECT_FLOAT_EQ(DrawFramesAndGetScroll(), TrackTop(2));
+}
+
+TEST_F(TimelineViewHistoryScrollTest,
+       LeavingShownViewBeforeNextFrameKeepsItsScrollPosition) {
+  MoveTo({0.0, 100.0});
+  const Pixel scroll_of_first_view = TrackTop(2);
+  ScrollTo(scroll_of_first_view);
+  now_ += absl::Seconds(1);
+  MoveToAndStay({20.0, 40.0});
+  ScrollTo(TrackTop(3) + 30.0f);
+  ASSERT_TRUE(timeline_.GoToPreviousView());
+  // The user moves on before a frame has shown the first view again.
+  MoveToAndStay({50.0, 70.0});
+
+  ASSERT_TRUE(timeline_.GoToPreviousView());
+
+  EXPECT_FLOAT_EQ(DrawFramesAndGetScroll(), scroll_of_first_view);
+}
+
+TEST_F(TimelineViewHistoryScrollTest,
+       GoToPreviousViewScrollsToTrackThatMovedSince) {
+  MoveTo({0.0, 100.0});
+  const Pixel old_track_top = TrackTop(2);
+  ScrollTo(old_track_top);
+  now_ += absl::Seconds(1);
+  MoveToAndStay({20.0, 40.0});
+  // The track above "Thread A.2" gets taller, which moves "Thread A.2" down.
+  timeline_.SetTimelineData(TallTimelineData(/*first_thread_levels=*/6));
+  StepImGuiFrames(timeline_, 2);
+  ASSERT_GT(TrackTop(2), old_track_top);
+
+  ASSERT_TRUE(timeline_.GoToPreviousView());
+
+  EXPECT_FLOAT_EQ(DrawFramesAndGetScroll(), TrackTop(2));
+}
+
+TEST_F(TimelineViewHistoryScrollTest,
+       ReloadBetweenViewsPreservesAnchorWithoutStaleScrollOffset) {
+  MoveTo({0.0, 100.0});
+  ScrollTo(TrackTop(2));
+  now_ += absl::Seconds(1);
+
+  // Move to a new view and receive a layout rebuild before the next frame.
+  timeline_.SetVisibleRange({20.0, 40.0});
+  timeline_.SetTimelineData(TallTimelineData(/*first_thread_levels=*/6));
+  StepImGuiFrames(timeline_, 2);
+  now_ += absl::Seconds(1);
+
+  ASSERT_TRUE(timeline_.GoToPreviousView());
+  EXPECT_FLOAT_EQ(DrawFramesAndGetScroll(), TrackTop(2));
+}
+
+TEST_F(TimelineViewHistoryScrollTest,
+       RefetchAfterGoToPreviousViewReappliesPendingHistoryScrollAnchor) {
+  MoveTo({0.0, 100.0});
+  ScrollTo(TrackTop(2));
+  now_ += absl::Seconds(1);
+  MoveToAndStay({20.0, 40.0});
+  ScrollTo(TrackTop(3) + 30.0f);
+
+  // Step back before the refetch arrives so pending_history_scroll_view_ is
+  // armed and re-applied by RestoreScrollAnchorForReload() on UpdateTimelineData.
+  ASSERT_TRUE(timeline_.GoToPreviousView());
+  const Pixel old_track_top = TrackTop(2);
+  timeline_.UpdateTimelineData(
+      [] { return TallTimelineData(/*first_thread_levels=*/6); });
+  StepImGuiFrames(timeline_, 2);
+  ASSERT_GT(TrackTop(2), old_track_top);
+
+  EXPECT_FLOAT_EQ(DrawFramesAndGetScroll(), TrackTop(2));
+}
+
+TEST_F(TimelineViewHistoryScrollTest,
+       ScrollingAwayClearsPendingHistoryScrollAnchorBeforeRefetch) {
+  MoveTo({0.0, 100.0});
+  ScrollTo(TrackTop(2));
+  now_ += absl::Seconds(1);
+  MoveToAndStay({20.0, 40.0});
+  ScrollTo(TrackTop(3) + 30.0f);
+
+  ASSERT_TRUE(timeline_.GoToPreviousView());
+  StepImGuiFrames(timeline_, 2);
+  ASSERT_FLOAT_EQ(FindTracksWindow()->Scroll.y, TrackTop(2));
+
+  // User scrolls down to Padding after stepping back; a later refetch must keep
+  // the user's new scroll position instead of snapping back to Thread A.2.
+  ScrollTo(TrackTop(3) + 120.0f);
+  const Pixel user_scroll_y = FindTracksWindow()->Scroll.y;
+  ASSERT_GT(user_scroll_y, TrackTop(2) + 50.0f);
+
+  timeline_.UpdateTimelineData(
+      [] { return TallTimelineData(/*first_thread_levels=*/4); });
+  EXPECT_GT(DrawFramesAndGetScroll(), TrackTop(2) + 50.0f);
+}
+
+TEST_F(TimelineViewHistoryScrollTest,
+       ShorterLayoutClampingDoesNotOverwriteSavedAnchorOnUnscrolledStepping) {
+  MoveTo({0.0, 100.0});
+  const Pixel deep_scroll = TrackTop(3) + 200.0f;
+  ScrollTo(deep_scroll);
+  now_ += absl::Seconds(1);
+  MoveToAndStay({20.0, 40.0});
+
+  // Replace with a short layout whose max scroll is 0, step back (clamped) and
+  // forward without scrolling, then restore the tall layout on step back.
+  FlameChartTimelineData short_data = MakeTimelineData(
+      {MakeProcessGroup("Process A"),
+       MakeThreadGroup("Thread A.1", /*parent_index=*/0, /*start_level=*/0,
+                       /*level_count=*/1),
+       MakeThreadGroup("Thread A.2", /*parent_index=*/0, /*start_level=*/1,
+                       /*level_count=*/1),
+       MakeThreadGroup("Padding", /*parent_index=*/0, /*start_level=*/2,
+                       /*level_count=*/1)},
+      /*num_levels=*/3);
+  timeline_.SetTimelineData(std::move(short_data));
+  StepImGuiFrames(timeline_, 2);
+
+  ASSERT_TRUE(timeline_.GoToPreviousView());
+  StepImGuiFrames(timeline_, 2);
+  ASSERT_TRUE(timeline_.GoToNextView());
+  StepImGuiFrames(timeline_, 2);
+  ASSERT_TRUE(timeline_.GoToPreviousView());
+  timeline_.UpdateTimelineData([] { return TallTimelineData(); });
+
+  EXPECT_FLOAT_EQ(DrawFramesAndGetScroll(), deep_scroll);
+}
+
+TEST_F(TimelineViewHistoryScrollTest,
+       RevealEventFlushesSettledViewBeforeExpandingCollapsedTracks) {
+  FlameChartTimelineData data = MakeTimelineData(
+      {MakeProcessGroup("Process 0"),
+       MakeThreadGroup("Thread 0.1", /*parent_index=*/0, /*start_level=*/0,
+                       /*level_count=*/6),
+       MakeProcessGroup("Process 1"),
+       MakeThreadGroup("Thread 1.1", /*parent_index=*/2, /*start_level=*/6,
+                       /*level_count=*/1),
+       MakeThreadGroup("Padding", /*parent_index=*/2, /*start_level=*/7,
+                       /*level_count=*/50)},
+      /*num_levels=*/57);
+  data.groups[0].expanded = false;
+  AddEvents(data, {{.name = "op", .start = 50.0, .dur = 10.0, .level = 0}});
+  timeline_.SetTimelineData(std::move(data));
+  MoveTo({0.0, 20.0});
+  const Pixel collapsed_thread1_top = TrackTop(3);
+  ScrollTo(collapsed_thread1_top);
+  now_ += absl::Seconds(1);
+
+  // RevealEvent() expands Process 0 (shifting Thread 1.1 downward) and jumps to
+  // the event. FlushObservedViewIfSettled() must capture Thread 1.1's anchor
+  // before ExpandRelatedTracks() mutates layout.
+  timeline_.RevealEvent(/*event_index=*/0);
+  StepImGuiFrames(timeline_, 2);
+  now_ += absl::Seconds(1);
+  StepImGuiFrames(timeline_, 2);
+  ASSERT_TRUE(timeline_.timeline_data().groups[0].expanded);
+  ASSERT_GT(TrackTop(3), collapsed_thread1_top);
+
+  ASSERT_TRUE(timeline_.GoToPreviousView());
+  EXPECT_FLOAT_EQ(DrawFramesAndGetScroll(), TrackTop(3));
+}
+
+TEST_F(TimelineViewHistoryScrollTest,
+       CaptureScrollAnchorDuringActiveLayoutTransitionUsesSettledPositions) {
+  timeline_.SetTimelineData(MakeTimelineData(
+      {MakeProcessGroup("Process 0"),
+       MakeThreadGroup("Thread 0.1", /*parent_index=*/0, /*start_level=*/0,
+                       /*level_count=*/6),
+       MakeProcessGroup("Process 1"),
+       MakeThreadGroup("Thread 1.1", /*parent_index=*/2, /*start_level=*/6,
+                       /*level_count=*/1),
+       MakeThreadGroup("Padding", /*parent_index=*/2, /*start_level=*/7,
+                       /*level_count=*/50)},
+      /*num_levels=*/57));
+  // Measure Thread 1.1's settled top when Process 0 is collapsed, then restore
+  // Process 0 expanded so collapsing it with animations creates a real delta.
+  ClickFirstTrackName([this] { SimulateFrame(); });
+  StepImGuiFrames(timeline_, 2);
+  const Pixel settled_thread1_top = TrackTop(3);
+  ClickFirstTrackName([this] { SimulateFrame(); });
+  StepImGuiFrames(timeline_, 2);
+  const Pixel expanded_thread1_top = TrackTop(3);
+  ASSERT_GT(expanded_thread1_top, settled_thread1_top + 40.0f);
+
+  timeline_.set_animations_enabled(true);
+  ImGui::GetIO().DeltaTime = 1.0f / 60.0f;
+  MoveTo({0.0, 100.0});
+  StepImGuiFrames(timeline_, 2);
+
+  // Collapse Process 0 to start an animated layout transition. While the
+  // transition is active, scroll to `settled_thread1_top` (still inside
+  // Thread 0.1 in the animated layout, but Thread 1.1 in the settled layout)
+  // and leave View 1 so CaptureScrollAnchor() must use settled positions.
+  ClickFirstTrackName([this] { SimulateFrame(); });
+  ASSERT_TRUE(timeline_.is_layout_transition_active());
+  ScrollTo(settled_thread1_top);
+  ASSERT_TRUE(timeline_.is_layout_transition_active());
+  now_ += absl::Seconds(1);
+  MoveToAndStay({20.0, 40.0});
+  for (int i = 0; i < 60 && timeline_.is_layout_transition_active(); ++i) {
+    SimulateFrame();
+  }
+  ASSERT_FALSE(timeline_.is_layout_transition_active());
+
+  // Re-expand Process 0 so Thread 1.1 moves back down to expanded_thread1_top:
+  // stepping back must follow Thread 1.1 rather than Thread 0.1.
+  timeline_.set_animations_enabled(false);
+  timeline_.SetTimelineData(MakeTimelineData(
+      {MakeProcessGroup("Process 0"),
+       MakeThreadGroup("Thread 0.1", /*parent_index=*/0, /*start_level=*/0,
+                       /*level_count=*/6),
+       MakeProcessGroup("Process 1"),
+       MakeThreadGroup("Thread 1.1", /*parent_index=*/2, /*start_level=*/6,
+                       /*level_count=*/1),
+       MakeThreadGroup("Padding", /*parent_index=*/2, /*start_level=*/7,
+                       /*level_count=*/50)},
+      /*num_levels=*/57));
+  StepImGuiFrames(timeline_, 2);
+  ASSERT_FLOAT_EQ(TrackTop(3), expanded_thread1_top);
+
+  ASSERT_TRUE(timeline_.GoToPreviousView());
+  EXPECT_FLOAT_EQ(DrawFramesAndGetScroll(), expanded_thread1_top);
+}
+
+TEST_F(TimelineViewHistoryScrollTest,
+       GoToPreviousViewScrollsBackAboveFirstTrack) {
+  // With track management, a header row sits above the first track, so the
+  // top of the tracks area has no track that a scroll position can follow.
+  timeline_.set_track_management_enabled(true);
+  timeline_.SetTimelineData(TallTimelineData());
+  MoveToAndStay({0.0, 100.0});
+  MoveToAndStay({20.0, 40.0});
+  ScrollTo(TrackTop(3) + 30.0f);
+
+  ASSERT_TRUE(timeline_.GoToPreviousView());
+
+  EXPECT_FLOAT_EQ(DrawFramesAndGetScroll(), 0.0f);
+}
+
 TEST(TimelineTest,
      ScrollRestorationDistinguishesDuplicateThreadNamesAcrossProcesses) {
   ColorPalette palette = ColorPalette::Default();

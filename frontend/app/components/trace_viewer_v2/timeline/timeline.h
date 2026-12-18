@@ -1376,6 +1376,8 @@ class Timeline {
       observed_view_ = TimeRange::Zero();
       observed_view_since_ = absl::InfinitePast();
       observed_view_during_drag_ = false;
+      observed_view_flushed_ = false;
+      pending_history_scroll_view_.reset();
     }
   }
   bool view_history_enabled() const { return view_history_enabled_; }
@@ -2292,12 +2294,29 @@ class Timeline {
   // prior to a layout rebuild so `RestoreScrollAnchor()` can compensate
   // `last_scroll_y_`. Returns `std::nullopt` when no concrete anchor is in
   // view.
-  std::optional<ScrollAnchor> CaptureScrollAnchor() const;
+  std::optional<ScrollAnchor> CaptureScrollAnchor() const {
+    return CaptureScrollAnchor(last_scroll_y_);
+  }
+  // Like `CaptureScrollAnchor()`, for the tracks scrolled to `scroll_y`.
+  std::optional<ScrollAnchor> CaptureScrollAnchor(Pixel scroll_y) const;
   // Restores `last_scroll_y_` after a layout rebuild using a 4-tier fallback:
   // exact track key (or visible alternate single/multi TEC layout key), parent
   // or grandparent track key, nearest preceding visible track, or clamped
   // scroll offset.
   void RestoreScrollAnchor(const std::optional<ScrollAnchor>& anchor);
+  // Returns whether `last_scroll_y_` has drifted from `restored_view_scroll_y_`
+  // beyond sub-pixel ImGui rounding tolerance.
+  bool HasScrolledFromRestoredView() const;
+  // Returns whether a pending history view restore still applies to `range`
+  // without the user having scrolled away.
+  bool IsPendingHistoryScrollUnscrolled(const TimeRange& range) const;
+  // Clears `pending_history_scroll_view_` if the scroll restore has settled and
+  // the user has scrolled away from the restored position.
+  void ClearPendingHistoryScrollIfScrolled();
+  // Reapplies `pending_history_scroll_view_` across a data reload when it still
+  // applies, or clears it and falls back to `fallback_anchor`.
+  void RestoreScrollAnchorForReload(
+      const std::optional<ScrollAnchor>& fallback_anchor);
 
   // Applies snapping to selected time ranges for the given range.
   void ApplySnapping(TimeRange& range);
@@ -2362,14 +2381,30 @@ class Timeline {
   // Returns true when `a` and `b` represent the same view within sub-pixel
   // convergence tolerance.
   static bool AreViewRangesClose(const TimeRange& a, const TimeRange& b);
+  // A view that the user visited.
+  struct VisitedView {
+    // The visible time range.
+    TimeRange range;
+    // The vertical scroll offset of the tracks, and the track that was at the
+    // top of them. Showing the view again scrolls to that track, wherever it
+    // is by then, or to the offset if there was no such track.
+    Pixel scroll_y = 0.0f;
+    std::optional<ScrollAnchor> scroll_anchor;
+  };
+
+  // Records `observed_view_` with the current scroll position if the user
+  // stayed on it long enough and it has not already been flushed.
+  void FlushObservedViewIfSettled();
   // Adds the view that the user leaves to `view_history_` if the user
   // stayed on it long enough. Called once per frame.
   void UpdateViewHistory();
-  // Makes `view` the current view of `view_history_`, unless it is that
-  // already or shows nothing.
-  void VisitView(const TimeRange& view);
+  // Makes the view that shows `range`, with the tracks scrolled to `scroll_y`,
+  // the current view of `view_history_`. If the current view shows `range`
+  // already, only its scroll position changes. Ignores a range that shows
+  // nothing.
+  void VisitView(const TimeRange& range, Pixel scroll_y);
   // Shows `view`, which is the current view of `view_history_`.
-  void ShowVisitedView(const TimeRange& view);
+  void ShowVisitedView(const VisitedView& view);
 
   // Draws the timeline ruler UI (background, horizontal line, labels, ticks).
   void DrawRulerUI(const TickInfo& info, Pixel timeline_width);
@@ -3388,10 +3423,10 @@ class Timeline {
   // event stepping (and wipe forward view history).
   bool alt_left_arrow_consumed_ = false;
   bool alt_right_arrow_consumed_ = false;
-  // The visible time ranges on which the user stayed, for
-  // `GoToPreviousView()` and `GoToNextView()`.
+  // The views on which the user stayed, for `GoToPreviousView()` and
+  // `GoToNextView()`.
   bool view_history_enabled_ = true;
-  ViewHistory<TimeRange> view_history_{kMaxVisitedViews};
+  ViewHistory<VisitedView> view_history_{kMaxVisitedViews};
   // The target of `visible_range_` as of the last frame, and the time since
   // which it has been the target.
   TimeRange observed_view_ = TimeRange::Zero();
@@ -3399,6 +3434,13 @@ class Timeline {
   // True when `observed_view_` was reached while a mouse drag was active, so
   // pausing mid-drag does not record an intermediate view.
   bool observed_view_during_drag_ = false;
+  // True once `observed_view_` has already been flushed before a layout-mutating
+  // navigation, preventing duplicate recording on the next `Draw()`.
+  bool observed_view_flushed_ = false;
+  // Target view from `ShowVisitedView()` kept across refetches/overview
+  // restores until the user scrolls or navigates to a different range.
+  std::optional<VisitedView> pending_history_scroll_view_;
+  Pixel restored_view_scroll_y_ = 0.0f;
   // Tells the time for `observed_view_since_`.
   absl::AnyInvocable<absl::Time()> clock_ = [] { return absl::Now(); };
 

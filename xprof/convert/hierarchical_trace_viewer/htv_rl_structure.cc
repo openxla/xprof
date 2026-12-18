@@ -1,35 +1,55 @@
 #include "xprof/convert/hierarchical_trace_viewer/htv_rl_structure.h"
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "absl/algorithm/container.h"
 #include "absl/base/nullability.h"
 #include "absl/container/flat_hash_map.h"
+#include "absl/numeric/int128.h"
 #include "absl/strings/ascii.h"
+#include "absl/strings/str_cat.h"
+#include "absl/strings/str_format.h"
 #include "absl/strings/string_view.h"
 #include "absl/types/span.h"
+#include "xla/tsl/profiler/utils/math_utils.h"
 #include "xla/tsl/profiler/utils/tpu_xplane_utils.h"
+#include "xla/tsl/profiler/utils/xplane_builder.h"
 #include "xla/tsl/profiler/utils/xplane_schema.h"
 #include "xla/tsl/profiler/utils/xplane_utils.h"
+#include "xla/tsl/profiler/utils/xplane_visitor.h"
 #include "tsl/profiler/protobuf/xplane.pb.h"
 #include "xprof/convert/hierarchical_trace_viewer/htv_t0_builder.h"
+#include "xprof/convert/hierarchical_trace_viewer/htv_track_classifier.h"
 
 namespace xprof {
 namespace htv {
 namespace {
 
 using ::tensorflow::profiler::XEvent;
+using ::tensorflow::profiler::XEventMetadata;
 using ::tensorflow::profiler::XLine;
 using ::tensorflow::profiler::XPlane;
 using ::tensorflow::profiler::XSpace;
+using ::tensorflow::profiler::XStat;
+using ::tensorflow::profiler::XStatMetadata;
+using ::tsl::profiler::NanoToPico;
+using ::tsl::profiler::XEventBuilder;
+using ::tsl::profiler::XLineBuilder;
+using ::tsl::profiler::XPlaneBuilder;
+using ::tsl::profiler::XPlaneVisitor;
+using ::tsl::profiler::XStatVisitor;
 
 constexpr absl::string_view kColocatedPlacement = "colocated";
 constexpr absl::string_view kDisaggregatedPlacement = "disaggregated";
+constexpr absl::string_view kProfilerFlushName = "Profiler Flush";
 
 constexpr std::array<absl::string_view, 6> kSamplerKeywords = {
     "decode", "prefill", "generate", "sample", "sampler", "run_model"};
@@ -41,6 +61,7 @@ constexpr absl::string_view kWeakTrainerKeyword = "update";
 // Upper bound (exclusive) for timestamps, offsets and durations read from the
 // input, so that sums in nanoseconds or picoseconds cannot overflow int64.
 constexpr int64_t kMaxTimeValue = int64_t{1} << 62;
+constexpr int64_t kPicoPerNano = 1000;
 
 constexpr size_t kNumRlRoles = static_cast<size_t>(HtvRlRole::kOther) + 1;
 
@@ -72,7 +93,8 @@ struct HostInfo {
   // First TensorCore plane (lowest core id), if any.
   const XPlane* absl_nullable tensor_core = nullptr;
   int tensor_core_id = 0;
-  bool has_rl_stages = false;
+  std::optional<int64_t> profile_stop_ns;
+  std::vector<HtvStageLine> stage_lines;
 };
 
 const XLine* absl_nullable FindXlaModulesLine(const XPlane& plane) {
@@ -80,17 +102,37 @@ const XLine* absl_nullable FindXlaModulesLine(const XPlane& plane) {
                                          tsl::profiler::kXlaModuleLineName);
 }
 
-bool HasValidStageEvents(const HtvRlSummary& summary) {
-  for (const HtvStageLine& line : summary.stage_lines) {
-    if (!IsValidTime(line.timestamp_ns)) continue;
-    for (const HtvStageEvent& event : line.events) {
-      if (!event.stage.empty() && IsValidTime(event.offset_ps) &&
-          IsValidTime(event.duration_ps)) {
-        return true;
-      }
-    }
+absl::int128 StartPs(int64_t line_timestamp_ns, const HtvStageEvent& event) {
+  return absl::int128(line_timestamp_ns) * kPicoPerNano + event.offset_ps;
+}
+
+// Reads a positive `profile_stop_time` stat from `space`'s Task Environment
+// plane, rejecting non-integer, non-positive, and out-of-range values.
+std::optional<int64_t> ReadProfileStopNs(const XSpace& space) {
+  const XPlane* env =
+      tsl::profiler::FindPlaneWithName(space, tsl::profiler::kTaskEnvPlaneName);
+  if (env == nullptr) {
+    return std::nullopt;
   }
-  return false;
+  const XPlaneVisitor visitor(env, {}, {tsl::profiler::FindTaskEnvStatType});
+  std::optional<XStatVisitor> stat =
+      visitor.GetStat(tsl::profiler::kEnvProfileStopTime);
+  if (!stat.has_value()) {
+    return std::nullopt;
+  }
+  if (stat->ValueCase() == XStat::kInt64Value) {
+    const int64_t stop_ns = stat->IntValue();
+    return stop_ns > 0 && stop_ns < kMaxTimeValue
+               ? std::optional<int64_t>(stop_ns)
+               : std::nullopt;
+  }
+  if (stat->ValueCase() == XStat::kUint64Value) {
+    const uint64_t stop_ns = stat->UintValue();
+    return stop_ns > 0 && stop_ns < static_cast<uint64_t>(kMaxTimeValue)
+               ? std::optional<int64_t>(static_cast<int64_t>(stop_ns))
+               : std::nullopt;
+  }
+  return std::nullopt;
 }
 
 HostInfo ReadHost(const HtvHostInput& input) {
@@ -106,13 +148,31 @@ HostInfo ReadHost(const HtvHostInput& input) {
         host.tensor_core_id = *core_id;
       }
     }
+    host.profile_stop_ns = ReadProfileStopNs(space);
   }
   if (input.rl_summary == nullptr) {
     return host;
   }
   host.host_kind = input.rl_summary->host_kind;
   host.placement = input.rl_summary->rl_placement;
-  host.has_rl_stages = HasValidStageEvents(*input.rl_summary);
+  for (const HtvStageLine& src_line : input.rl_summary->stage_lines) {
+    if (!IsValidTime(src_line.timestamp_ns)) {
+      continue;
+    }
+    HtvStageLine filtered;
+    filtered.name = src_line.name;
+    filtered.timestamp_ns = src_line.timestamp_ns;
+    for (const HtvStageEvent& event : src_line.events) {
+      if (event.stage.empty() || !IsValidTime(event.offset_ps) ||
+          !IsValidTime(event.duration_ps)) {
+        continue;
+      }
+      filtered.events.push_back(event);
+    }
+    if (!filtered.events.empty()) {
+      host.stage_lines.push_back(std::move(filtered));
+    }
+  }
   return host;
 }
 
@@ -129,6 +189,24 @@ absl::string_view ResolvePlacement(absl::Span<const HostInfo> hosts) {
     }
   }
   return placement;
+}
+
+// Selects the single host contributing stage rows: the first Coordinator with
+// RL stages, else the first host with RL stages.
+const HostInfo* absl_nullable SelectStageHost(
+    absl::Span<const HostInfo> hosts) {
+  const HostInfo* stage_host = nullptr;
+  for (const HostInfo& host : hosts) {
+    if (host.stage_lines.empty()) {
+      continue;
+    }
+    if (stage_host == nullptr ||
+        (host.host_kind == HtvHostKind::kCoordinator &&
+         stage_host->host_kind != HtvHostKind::kCoordinator)) {
+      stage_host = &host;
+    }
+  }
+  return stage_host;
 }
 
 // Number of XLA module events matching each role's keywords.
@@ -238,6 +316,117 @@ HtvRlRole ClassifyHostRole(const HostInfo& host, absl::string_view placement) {
   return HtvRlRole::kOther;
 }
 
+void AddModulesLine(const HostInfo& host, HtvRlRole role, int64_t line_id,
+                    XPlaneBuilder& plane) {
+  const XLine* src_line = FindXlaModulesLine(*host.tensor_core);
+  if (src_line == nullptr || src_line->events().empty()) {
+    return;
+  }
+  XLineBuilder line = plane.GetOrCreateLine(line_id);
+  line.SetName(absl::StrFormat(
+      "%s (TPU:%d)", absl::AsciiStrToLower(HtvRlRoleDisplayName(role)),
+      host.tensor_core_id));
+  line.SetTimestampNs(src_line->timestamp_ns());
+  for (const XEvent& src_event : src_line->events()) {
+    auto it = host.tensor_core->event_metadata().find(src_event.metadata_id());
+    if (it == host.tensor_core->event_metadata().end()) {
+      continue;
+    }
+    XEventMetadata& metadata =
+        *plane.GetOrCreateEventMetadata(it->second.name());
+    if (metadata.display_name().empty()) {
+      metadata.set_display_name(it->second.display_name());
+    }
+    XEventBuilder event = line.AddEvent(metadata);
+    event.SetOffsetPs(src_event.offset_ps());
+    event.SetDurationPs(src_event.duration_ps());
+  }
+}
+
+void AddStageLines(const HostInfo& host, int64_t& next_line_id,
+                   XPlaneBuilder& plane) {
+  std::vector<std::pair<absl::int128, const HtvStageLine*>> lines;
+  lines.reserve(host.stage_lines.size());
+  for (const HtvStageLine& line : host.stage_lines) {
+    absl::int128 first_start_ps =
+        StartPs(line.timestamp_ns, line.events.front());
+    for (const HtvStageEvent& event : line.events) {
+      first_start_ps =
+          std::min(first_start_ps, StartPs(line.timestamp_ns, event));
+    }
+    lines.emplace_back(first_start_ps, &line);
+  }
+  absl::c_stable_sort(
+      lines, [](const auto& a, const auto& b) { return a.first < b.first; });
+  const XStatMetadata& rl_step_stat =
+      *plane.GetOrCreateStatMetadata(kRlStepStatName);
+  int thread_index = 1;
+  for (const auto& [unused_start_ps, src_line] : lines) {
+    XLineBuilder line = plane.GetOrCreateLine(next_line_id++);
+    line.SetName(absl::StrCat("Host - Thread ", thread_index++));
+    line.SetTimestampNs(src_line->timestamp_ns);
+    for (const HtvStageEvent& src_event : src_line->events) {
+      XEventBuilder event = line.AddEvent(*plane.GetOrCreateEventMetadata(
+          absl::StrFormat("%s (step=%d)", src_event.stage, src_event.rl_step)));
+      event.SetOffsetPs(src_event.offset_ps);
+      event.SetDurationPs(src_event.duration_ps);
+      event.AddStatValue(rl_step_stat, src_event.rl_step);
+    }
+  }
+}
+
+void AddProfilerFlushLine(absl::Span<const HostInfo> hosts, int64_t line_id,
+                          XPlaneBuilder& plane) {
+  std::optional<int64_t> min_stop_ns;
+  std::optional<int64_t> max_stop_ns;
+  for (const HostInfo& host : hosts) {
+    if (!host.profile_stop_ns.has_value()) {
+      continue;
+    }
+    min_stop_ns = std::min(min_stop_ns.value_or(*host.profile_stop_ns),
+                           *host.profile_stop_ns);
+    max_stop_ns = std::max(max_stop_ns.value_or(*host.profile_stop_ns),
+                           *host.profile_stop_ns);
+  }
+  if (!min_stop_ns.has_value() || *max_stop_ns <= *min_stop_ns ||
+      *max_stop_ns - *min_stop_ns >
+          std::numeric_limits<int64_t>::max() / kPicoPerNano) {
+    return;
+  }
+  XLineBuilder line = plane.GetOrCreateLine(line_id);
+  line.SetName(kProfilerFlushName);
+  line.SetTimestampNs(*min_stop_ns);
+  XEventBuilder event =
+      line.AddEvent(*plane.GetOrCreateEventMetadata(kProfilerFlushName));
+  event.SetOffsetPs(0);
+  event.SetDurationPs(
+      NanoToPico(static_cast<uint64_t>(*max_stop_ns - *min_stop_ns)));
+}
+
+XPlane BuildMacroStagesPlane(
+    absl::Span<const HostInfo> hosts,
+    const std::array<const HostInfo*, kNumRlRoles>& first_host_by_role,
+    const HostInfo* absl_nullable stage_host) {
+  XPlane macro_stages;
+  XPlaneBuilder plane(&macro_stages);
+  plane.SetName(
+      absl::StrCat(tsl::profiler::kCustomPlanePrefix, kMacroStagesPlaneSuffix));
+  int64_t next_line_id = 1;
+  static constexpr std::array<HtvRlRole, 3> kMacroStageTpuRoles = {
+      HtvRlRole::kTrainer, HtvRlRole::kSampler, HtvRlRole::kTrainerAndSampler};
+  for (HtvRlRole role : kMacroStageTpuRoles) {
+    if (const HostInfo* host = first_host_by_role[static_cast<size_t>(role)];
+        host != nullptr) {
+      AddModulesLine(*host, role, next_line_id++, plane);
+    }
+  }
+  if (stage_host != nullptr) {
+    AddStageLines(*stage_host, next_line_id, plane);
+  }
+  AddProfilerFlushLine(hosts, next_line_id++, plane);
+  return macro_stages;
+}
+
 }  // namespace
 
 absl::string_view HtvRlRoleDisplayName(HtvRlRole role) {
@@ -271,10 +460,10 @@ HtvRlStructure BuildRlStructure(absl::Span<const HtvHostInput> hosts) {
   });
 
   const absl::string_view placement = ResolvePlacement(infos);
-  const bool has_stage_host = absl::c_any_of(
-      infos, [](const HostInfo& host) { return host.has_rl_stages; });
+  const HostInfo* stage_host = SelectStageHost(infos);
 
   HtvRlStructure result;
+  std::array<const HostInfo*, kNumRlRoles> first_host_by_role = {};
   std::array<int, kNumRlRoles> num_hosts_by_role = {};
   for (const HostInfo& host : infos) {
     const HtvRlRole role = ClassifyHostRole(host, placement);
@@ -283,6 +472,13 @@ HtvRlStructure BuildRlStructure(absl::Span<const HtvHostInput> hosts) {
     }
     result.host_index_in_role.emplace(
         host.hostname, num_hosts_by_role[static_cast<size_t>(role)]++);
+    if (host.tensor_core != nullptr &&
+        first_host_by_role[static_cast<size_t>(role)] == nullptr) {
+      if (const XLine* modules = FindXlaModulesLine(*host.tensor_core);
+          modules != nullptr && !modules->events().empty()) {
+        first_host_by_role[static_cast<size_t>(role)] = &host;
+      }
+    }
   }
 
   const bool has_trainer =
@@ -299,7 +495,7 @@ HtvRlStructure BuildRlStructure(absl::Span<const HtvHostInput> hosts) {
   const bool has_tpu_roles =
       (has_trainer && has_sampler) ||
       (has_trainer_and_sampler && (!placement.empty() || has_coordinator));
-  if (!has_stage_host && !has_tpu_roles) {
+  if (stage_host == nullptr && !has_tpu_roles) {
     return HtvRlStructure();
   }
 
@@ -308,6 +504,8 @@ HtvRlStructure BuildRlStructure(absl::Span<const HtvHostInput> hosts) {
       result.role_order.push_back(static_cast<HtvRlRole>(i));
     }
   }
+  result.macro_stages =
+      BuildMacroStagesPlane(infos, first_host_by_role, stage_host);
   return result;
 }
 

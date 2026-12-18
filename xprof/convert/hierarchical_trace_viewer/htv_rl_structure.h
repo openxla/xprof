@@ -1,8 +1,10 @@
 #ifndef THIRD_PARTY_XPROF_CONVERT_HIERARCHICAL_TRACE_VIEWER_HTV_RL_STRUCTURE_H_
 #define THIRD_PARTY_XPROF_CONVERT_HIERARCHICAL_TRACE_VIEWER_HTV_RL_STRUCTURE_H_
 
-// Cross-host RL role inference for the Hierarchical Trace Viewer (HTV).
+// Cross-host RL role inference and Macro Stages synthesis for the Hierarchical
+// Trace Viewer (HTV).
 
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -38,6 +40,8 @@ struct HtvHostInput {
 };
 
 struct HtvRlStructure {
+  // "/device:CUSTOM:Macro Stages" plane; nullopt when no RL signal was found.
+  std::optional<tensorflow::profiler::XPlane> macro_stages;
   // hostname -> inferred role.
   absl::flat_hash_map<std::string, HtvRlRole> host_roles;
   // Roles present in the session, in `HtvRlRole` declaration (UI) order.
@@ -46,14 +50,21 @@ struct HtvRlStructure {
   absl::flat_hash_map<std::string, int> host_index_in_role;
 };
 
-// Infers the cross-host RL role grouping of a session from the T0 spaces and RL
-// summaries of its hosts.
-// - TPU hosts are classified by token-bounded keywords in the XLA module names
-//   of their first TensorCore. A host matching both roles yields
-//   `kTrainerAndSampler`, unless the placement annotation says "disaggregated"
-//   (then the role with more matching module events wins); a "colocated"
-//   placement annotation makes every TPU host `kTrainerAndSampler`.
-// - Non-TPU hosts are classified by their `HtvHostKind`.
+// Builds the cross-host RL structure of a session from the T0 spaces and RL
+// summaries of its hosts:
+// - Roles are assigned per host. TPU hosts are classified by token-bounded
+//   keywords in the XLA module names of their first TensorCore. A host matching
+//   both roles yields `kTrainerAndSampler`, unless the placement annotation
+//   says "disaggregated" (then the role with more matching module events wins);
+//   a "colocated" placement annotation makes every TPU host
+//   `kTrainerAndSampler`. Other hosts are classified by their `HtvHostKind`.
+// - The Macro Stages plane has one "<role> (TPU:<core>)" line per classified
+//   RL TPU role (`kTrainer`, `kSampler`, `kTrainerAndSampler`, omitting
+//   `kTpuWorker`) using the first host in that role with non-empty XLA Modules,
+//   one "Host - Thread <k>" line per RL stage thread from a single stage host
+//   (the first Coordinator with stages, otherwise the first host with stages;
+//   events named "<stage> (step=<step>)"), and a "Profiler Flush" line spanning
+//   the earliest to the latest profile stop time across hosts.
 // Returns an empty structure when the session shows no RL signal: no valid RL
 // stage events, no disaggregated Trainer+Sampler TPU pair, and no
 // `kTrainerAndSampler` host backed by a placement annotation or Coordinator.

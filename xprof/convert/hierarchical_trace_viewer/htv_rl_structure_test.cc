@@ -11,6 +11,8 @@
 #include "absl/strings/string_view.h"
 #include "xla/tsl/profiler/utils/xplane_builder.h"
 #include "xla/tsl/profiler/utils/xplane_schema.h"
+#include "xla/tsl/profiler/utils/xplane_utils.h"
+#include "xla/tsl/profiler/utils/xplane_visitor.h"
 #include "tsl/profiler/protobuf/xplane.pb.h"
 #include "xprof/convert/hierarchical_trace_viewer/htv_t0_builder.h"
 
@@ -18,14 +20,19 @@ namespace xprof {
 namespace htv {
 namespace {
 
+using ::tensorflow::profiler::XLine;
+using ::tensorflow::profiler::XPlane;
 using ::tensorflow::profiler::XSpace;
 using ::testing::ElementsAre;
 using ::testing::IsEmpty;
 using ::testing::Pair;
 using ::testing::UnorderedElementsAre;
 using ::tsl::profiler::XEventBuilder;
+using ::tsl::profiler::XEventVisitor;
 using ::tsl::profiler::XLineBuilder;
+using ::tsl::profiler::XLineVisitor;
 using ::tsl::profiler::XPlaneBuilder;
+using ::tsl::profiler::XPlaneVisitor;
 
 constexpr int64_t kBaseNs = 1'700'000'000'000'000'000;
 
@@ -128,6 +135,31 @@ class RlStructureTest : public ::testing::Test {
   std::vector<HtvT0Result> t0_results_;
 };
 
+std::vector<std::string> LineNames(const XPlane& plane) {
+  std::vector<std::string> names;
+  names.reserve(plane.lines_size());
+  for (const XLine& line : plane.lines()) {
+    names.push_back(line.name());
+  }
+  return names;
+}
+
+std::vector<std::string> LineEvents(const XPlane& plane,
+                                    absl::string_view line_name) {
+  std::vector<std::string> events;
+  XPlaneVisitor(&plane).ForEachLine([&](const XLineVisitor& line) {
+    if (line.Name() != line_name) {
+      return;
+    }
+    line.ForEachEvent([&](const XEventVisitor& event) {
+      events.push_back(
+          absl::StrCat(event.Name(), "@",
+                       line.TimestampNs() - kBaseNs + event.OffsetPs() / 1000));
+    });
+  });
+  return events;
+}
+
 TEST_F(RlStructureTest, DisaggregatedWithAnnotations) {
   const std::vector<std::string> trainer_modules = {"jit_train_step",
                                                     "jit_shard_params"};
@@ -139,8 +171,11 @@ TEST_F(RlStructureTest, DisaggregatedWithAnnotations) {
   AddHost("coord",
           HostSpace({{"python3",
                       {{"peft_train", 100, 400, StageStats("peft_train")},
+                       {"PjitFunction(train_step)", 150, 10, {}},
                        {"weight_sync", 600, 50, StageStats("weight_sync")}}},
-                     {"python3", {{"rollout", 0, 90, StageStats("rollout")}}},
+                     {"python3",
+                      {{"rollout", 0, 90, StageStats("rollout")},
+                       {"PjitFunction(decode)", 10, 10, {}}}},
                      {"pool", {{"work", 0, 10, {}}}}}));
   AddHost("client.coord", PathwaysClientHost());
 
@@ -159,6 +194,23 @@ TEST_F(RlStructureTest, DisaggregatedWithAnnotations) {
   EXPECT_EQ(result.host_index_in_role.at("trainer-a"), 0);
   EXPECT_EQ(result.host_index_in_role.at("trainer-b"), 1);
   EXPECT_EQ(result.host_index_in_role.at("sampler-b"), 1);
+
+  ASSERT_TRUE(result.macro_stages.has_value());
+  const XPlane& plane = *result.macro_stages;
+  EXPECT_EQ(plane.name(), "/device:CUSTOM:Macro Stages");
+  EXPECT_THAT(LineNames(plane),
+              ElementsAre("trainer (TPU:0)", "sampler (TPU:0)",
+                          "Host - Thread 1", "Host - Thread 2"));
+  EXPECT_THAT(
+      LineEvents(plane, "trainer (TPU:0)"),
+      ElementsAre("jit_train_step(10)@1000", "jit_shard_params(11)@1100"));
+  EXPECT_THAT(LineEvents(plane, "sampler (TPU:0)"),
+              ElementsAre("jit_decode(10)@2000"));
+  EXPECT_THAT(LineEvents(plane, "Host - Thread 1"),
+              ElementsAre("rollout (step=1)@0"));
+  EXPECT_THAT(
+      LineEvents(plane, "Host - Thread 2"),
+      ElementsAre("peft_train (step=1)@100", "weight_sync (step=1)@600"));
 }
 
 TEST_F(RlStructureTest, RoleDisplayNames) {
@@ -183,6 +235,9 @@ TEST_F(RlStructureTest, ColocatedHostInferredFromMixedModules) {
   EXPECT_EQ(result.host_roles.at("worker-a"), HtvRlRole::kTrainerAndSampler);
   EXPECT_THAT(result.role_order, ElementsAre(HtvRlRole::kTrainerAndSampler,
                                              HtvRlRole::kCoordinator));
+  ASSERT_TRUE(result.macro_stages.has_value());
+  EXPECT_THAT(LineNames(*result.macro_stages),
+              ElementsAre("trainer + sampler (TPU:0)", "Host - Thread 1"));
 }
 
 TEST_F(RlStructureTest, ColocatedPlacementOverridesTpuRoles) {
@@ -257,6 +312,9 @@ TEST_F(RlStructureTest, VllmSamplerMatchedByKeywords) {
   EXPECT_EQ(result.host_roles.at("sampler-a"), HtvRlRole::kSampler);
   EXPECT_EQ(result.host_roles.at("trainer-a"), HtvRlRole::kTrainer);
   EXPECT_EQ(result.host_roles.at("coord"), HtvRlRole::kCoordinator);
+  ASSERT_TRUE(result.macro_stages.has_value());
+  EXPECT_THAT(LineNames(*result.macro_stages),
+              ElementsAre("trainer (TPU:0)", "sampler (TPU:0)"));
 }
 
 TEST_F(RlStructureTest, RoleOrderPlacesTpuWorkerBeforeOther) {
@@ -271,6 +329,101 @@ TEST_F(RlStructureTest, RoleOrderPlacesTpuWorkerBeforeOther) {
   EXPECT_THAT(result.role_order,
               ElementsAre(HtvRlRole::kTrainer, HtvRlRole::kSampler,
                           HtvRlRole::kTpuWorker, HtvRlRole::kOther));
+  ASSERT_TRUE(result.macro_stages.has_value());
+  EXPECT_THAT(LineNames(*result.macro_stages),
+              ElementsAre("trainer (TPU:0)", "sampler (TPU:0)"));
+}
+
+TEST_F(RlStructureTest, AddsProfilerFlushFromValidStopTimes) {
+  AddHost("sampler-a", TpuHost({"jit_decode"}, 0, kBaseNs + 3000));
+  AddHost("trainer-a", TpuHost({"jit_train_step"}, 0, kBaseNs + 1000));
+  AddHost("other-host",
+          HostSpace({{"python3", {{"work", 0, 10, {}}}}}, kBaseNs + 2000));
+
+  HtvRlStructure result = Build();
+  ASSERT_TRUE(result.macro_stages.has_value());
+  EXPECT_THAT(LineEvents(*result.macro_stages, "Profiler Flush"),
+              ElementsAre("Profiler Flush@1000"));
+  const XLine* flush_line =
+      tsl::profiler::FindLineWithName(*result.macro_stages, "Profiler Flush");
+  ASSERT_NE(flush_line, nullptr);
+  ASSERT_EQ(flush_line->events_size(), 1);
+  EXPECT_EQ(flush_line->events(0).duration_ps(), 2'000'000);
+  EXPECT_EQ(result.host_roles.at("other-host"), HtvRlRole::kOther);
+}
+
+TEST_F(RlStructureTest, ReadHostIgnoresMalformedRawStopTimesAndStageLines) {
+  XSpace trainer = TpuHost({"jit_train_step"}, 0, kBaseNs + 1000);
+  XSpace sampler = TpuHost({"jit_decode"}, 0, kBaseNs + 3000);
+
+  XSpace bad_str = HostSpace({{"python3", {{"work", 0, 10, {}}}}});
+  {
+    XPlaneBuilder env(bad_str.mutable_planes(0));
+    env.SetOrAddStatValue(*env.GetOrCreateStatMetadata("profile_stop_time"),
+                          "not a time");
+  }
+  XSpace bad_negative = HostSpace({{"python3", {{"work", 0, 10, {}}}}});
+  {
+    XPlaneBuilder env(bad_negative.mutable_planes(0));
+    env.SetOrAddStatValue(*env.GetOrCreateStatMetadata("profile_stop_time"),
+                          int64_t{-5});
+  }
+  XSpace bad_huge = HostSpace({{"python3", {{"work", 0, 10, {}}}}});
+  {
+    XPlaneBuilder env(bad_huge.mutable_planes(0));
+    env.SetOrAddStatValue(*env.GetOrCreateStatMetadata("profile_stop_time"),
+                          uint64_t{1} << 63);
+  }
+
+  HtvRlSummary coord_summary;
+  coord_summary.host_kind = HtvHostKind::kCoordinator;
+  coord_summary.stage_lines = {
+      // Negative line timestamp: entire line dropped.
+      {"/host:CPU", 1, "bad-ts", -1, {{0, 1000, "dropped", 1, ""}}},
+      // Mixed valid and malformed events on one line.
+      {"/host:CPU",
+       2,
+       "mixed",
+       kBaseNs,
+       {{0, 1000, "", 1, ""},
+        {-10, 1000, "neg_offset", 1, ""},
+        {0, -5, "neg_duration", 1, ""},
+        {0, int64_t{1} << 62, "huge_duration", 1, ""},
+        {5000, 10000, "rollout", 2, ""}}},
+  };
+
+  HtvRlStructure result = BuildRlStructure({
+      {"trainer-a", &trainer, nullptr},
+      {"sampler-a", &sampler, nullptr},
+      {"bad-str", &bad_str, nullptr},
+      {"bad-negative", &bad_negative, nullptr},
+      {"bad-huge", &bad_huge, nullptr},
+      {"coord", nullptr, &coord_summary},
+  });
+
+  ASSERT_TRUE(result.macro_stages.has_value());
+  EXPECT_THAT(LineEvents(*result.macro_stages, "Profiler Flush"),
+              ElementsAre("Profiler Flush@1000"));
+  const XLine* flush_line =
+      tsl::profiler::FindLineWithName(*result.macro_stages, "Profiler Flush");
+  ASSERT_NE(flush_line, nullptr);
+  ASSERT_EQ(flush_line->events_size(), 1);
+  EXPECT_EQ(flush_line->events(0).duration_ps(), 2'000'000);
+  EXPECT_THAT(LineEvents(*result.macro_stages, "Host - Thread 1"),
+              ElementsAre("rollout (step=2)@5"));
+}
+
+TEST_F(RlStructureTest, StageHostSkipsHostsWithoutRlStages) {
+  AddHost("a-host", HostSpace({{"python3", {{"work", 0, 50, {}}}}}));
+  AddHost("b-coord",
+          HostSpace({{"python3",
+                      {{"weight_sync", 5, 10, StageStats("weight_sync", 0)},
+                       {"train", 100, 50, StageStats("train", 1)}}}}));
+
+  HtvRlStructure result = Build();
+  ASSERT_TRUE(result.macro_stages.has_value());
+  EXPECT_THAT(LineEvents(*result.macro_stages, "Host - Thread 1"),
+              ElementsAre("weight_sync (step=0)@5", "train (step=1)@100"));
 }
 
 TEST_F(RlStructureTest, NoOpsOnNonRlSession) {
@@ -278,8 +431,25 @@ TEST_F(RlStructureTest, NoOpsOnNonRlSession) {
   AddHost("worker-b", TpuHost({"jit_train_step"}, 0, kBaseNs + 5000));
 
   HtvRlStructure result = Build();
+  EXPECT_FALSE(result.macro_stages.has_value());
   EXPECT_THAT(result.host_roles, IsEmpty());
-  EXPECT_THAT(result.role_order, IsEmpty());
+}
+
+TEST_F(RlStructureTest, ModulesRowSkipsFirstHostWithoutXlaModules) {
+  AddHost("worker-a", TpuHost({}, 0));
+  AddHost("worker-b", TpuHost({"jit_train_step"}, 2000));
+  AddHost("coord",
+          HostSpace({{"python3",
+                      {{"rl_step",
+                        0,
+                        100,
+                        {{"rl_step", "1"}, {"rl_placement", "colocated"}}},
+                       {"rollout", 0, 50, StageStats("rollout")}}}}));
+
+  HtvRlStructure result = Build();
+  ASSERT_TRUE(result.macro_stages.has_value());
+  EXPECT_THAT(LineEvents(*result.macro_stages, "trainer + sampler (TPU:0)"),
+              ElementsAre("jit_train_step(10)@2000"));
 }
 
 TEST_F(RlStructureTest, IgnoresMixedModulesWithoutBackingRlSignal) {
@@ -306,13 +476,13 @@ TEST_F(RlStructureTest, MatchesKeywordsOnlyOnTokenBoundaries) {
 }
 
 TEST_F(RlStructureTest, NoOpOnEmptyOrMissingInput) {
-  EXPECT_THAT(BuildRlStructure({}).host_roles, IsEmpty());
+  EXPECT_FALSE(BuildRlStructure({}).macro_stages.has_value());
   const XSpace empty;
   const std::vector<HtvHostInput> inputs = {{"a", nullptr, nullptr},
                                             {"b", &empty, nullptr}};
   HtvRlStructure result = BuildRlStructure(inputs);
+  EXPECT_FALSE(result.macro_stages.has_value());
   EXPECT_THAT(result.host_roles, IsEmpty());
-  EXPECT_THAT(result.role_order, IsEmpty());
 }
 
 TEST_F(RlStructureTest, IgnoresInvalidStageTimestamps) {

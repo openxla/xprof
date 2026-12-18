@@ -1,8 +1,10 @@
 import {
   ChangeDetectionStrategy,
   Component,
+  computed,
   inject,
   OnDestroy,
+  signal,
 } from '@angular/core';
 import {ActivatedRoute, Params} from '@angular/router';
 import {Store} from '@ngrx/store';
@@ -10,7 +12,12 @@ import {Throbber} from 'org_xprof/frontend/app/common/classes/throbber';
 import {MemoryViewerPreprocessResult} from 'org_xprof/frontend/app/common/interfaces/data_table';
 import {NavigationEvent} from 'org_xprof/frontend/app/common/interfaces/navigation_event';
 import {
+  buildModuleServingDisplayMaps,
+  type NormalizedServingMetadata,
+} from 'org_xprof/frontend/app/common/utils/serving_metadata_utils';
+import {
   createSessionIdResolver,
+  extractProgramIdFromHloModuleName,
   getSessionIdFromParams,
   resolveHostFromParams,
   setLoadingState,
@@ -21,11 +28,22 @@ import {
   DATA_SERVICE_INTERFACE_TOKEN,
   DataServiceV2Interface,
 } from 'org_xprof/frontend/app/services/data_service_v2/data_service_v2_interface';
+import {
+  buildServingMetadataKey,
+  ProgramServingMetadataService,
+} from 'org_xprof/frontend/app/services/data_service_v2/program_serving_metadata_service';
 import {setCurrentToolStateAction} from 'org_xprof/frontend/app/store/actions';
-import {combineLatest, ReplaySubject, Subscription} from 'rxjs';
-import {takeUntil} from 'rxjs/operators';
+import {combineLatest, EMPTY, ReplaySubject, Subject, Subscription} from 'rxjs';
+import {catchError, finalize, switchMap, takeUntil} from 'rxjs/operators';
 
 const ROUTE_SESSION_PARAM_KEYS = new Set(['sessionId', 'run', 'session_id']);
+
+interface ServingMetadataRequest {
+  readonly key: string;
+  readonly sessionId: string;
+  readonly host: string;
+  readonly bypassCache: boolean;
+}
 
 /** A memory viewer component. */
 @Component({
@@ -40,13 +58,21 @@ export class MemoryViewer implements OnDestroy {
   private readonly dataService: DataServiceV2Interface = inject(
     DATA_SERVICE_INTERFACE_TOKEN,
   );
+  private readonly programServingMetadataService = inject(
+    ProgramServingMetadataService,
+  );
   private readonly route = inject(ActivatedRoute);
   private readonly store = inject(Store<{}>);
   private readonly communicationService = inject(CommunicationService);
   /** Handles on-destroy Subject, used to unsubscribe. */
   private readonly destroyed = new ReplaySubject<void>(1);
+  private readonly servingMetadataRequest$ = new Subject<
+    ServingMetadataRequest | undefined
+  >();
   private moduleListSubscription?: Subscription;
   private moduleDataSubscription?: Subscription;
+  private servingMetadataKey?: string;
+  private activeServingMetadataRequest?: ServingMetadataRequest;
   private initialLoadPending = false;
   sessionId = '';
   private loadedSessionId = '';
@@ -54,7 +80,16 @@ export class MemoryViewer implements OnDestroy {
   loading = false;
   private readonly throbber = new Throbber(this.tool);
   memoryViewerPreprocessResult: MemoryViewerPreprocessResult | null = null;
-  moduleList: string[] = [];
+  private readonly moduleListSignal = signal<string[]>([]);
+  private readonly servingMetadataByProgramId = signal<
+    ReadonlyMap<string, NormalizedServingMetadata>
+  >(new Map());
+  private readonly moduleServingDisplayMaps = computed(() =>
+    buildModuleServingDisplayMaps(
+      this.moduleListSignal(),
+      this.servingMetadataByProgramId(),
+    ),
+  );
   selectedModule = '';
   firstLoadModuleIndex = 0;
   firstLoadMemorySpaceColor = '0';
@@ -65,7 +100,50 @@ export class MemoryViewer implements OnDestroy {
    */
   selectedMemorySpaceColor = '0';
 
+  /** The HLO module list. */
+  get moduleList(): string[] {
+    return this.moduleListSignal();
+  }
+  set moduleList(value: string[]) {
+    this.moduleListSignal.set([...value]);
+  }
+
+  get moduleSecondaryLabels(): ReadonlyMap<string, string> {
+    return this.moduleServingDisplayMaps().secondaryLabels;
+  }
+
+  get moduleTooltips(): ReadonlyMap<string, string> {
+    return this.moduleServingDisplayMaps().tooltips;
+  }
+
   constructor() {
+    this.servingMetadataRequest$
+      .pipe(
+        switchMap((request) => {
+          if (!request) {
+            return EMPTY;
+          }
+          return this.programServingMetadataService
+            .getServingMetadata(request.sessionId, request.host, {
+              bypassCache: request.bypassCache,
+            })
+            .pipe(
+              catchError((error: unknown) => {
+                console.error('Error loading program serving metadata:', error);
+                return EMPTY;
+              }),
+              finalize(() => {
+                if (this.activeServingMetadataRequest === request) {
+                  this.activeServingMetadataRequest = undefined;
+                }
+              }),
+            );
+        }),
+        takeUntil(this.destroyed),
+      )
+      .subscribe((metadata) => {
+        this.servingMetadataByProgramId.set(metadata);
+      });
     // TODO - b/552140753: Deprecate matrix params in route.params in favor of route.queryParams.
     const resolveSessionId = createSessionIdResolver();
     let prevRouteParams: Params | undefined;
@@ -186,7 +264,49 @@ export class MemoryViewer implements OnDestroy {
     setLoadingState(false, this.store);
   }
 
+  private resetServingMetadataState(cancelInFlight = true): void {
+    this.servingMetadataKey = undefined;
+    this.activeServingMetadataRequest = undefined;
+    this.servingMetadataByProgramId.set(new Map());
+    if (cancelInFlight) {
+      this.servingMetadataRequest$.next(undefined);
+    }
+  }
+
+  private loadProgramServingMetadata(bypassCache: boolean): void {
+    if (!this.sessionId) {
+      this.resetServingMetadataState();
+      return;
+    }
+    if (
+      !this.moduleList.some((moduleName) =>
+        Boolean(extractProgramIdFromHloModuleName(moduleName)),
+      )
+    ) {
+      this.resetServingMetadataState();
+      return;
+    }
+    const key = buildServingMetadataKey(this.sessionId, this.host);
+    if (!bypassCache && this.activeServingMetadataRequest?.key === key) {
+      return;
+    }
+    if (bypassCache) {
+      this.resetServingMetadataState(/* cancelInFlight= */ false);
+    }
+    const request: ServingMetadataRequest = {
+      key,
+      sessionId: this.sessionId,
+      host: this.host,
+      bypassCache,
+    };
+    this.servingMetadataKey = key;
+    this.activeServingMetadataRequest = request;
+    this.servingMetadataRequest$.next(request);
+  }
+
   load() {
+    // Capture cache-bypass flag before primary tool calls consume it.
+    const bypassCache = this.dataService.isCacheBypassEnabled();
     // Note that there could be 1-2 api calls depend on the session id
     // the latency measurement will cover all period
     // as measurement and loading stops only if:
@@ -198,9 +318,16 @@ export class MemoryViewer implements OnDestroy {
     setLoadingState(true, this.store, 'Loading memory viewer data');
     this.throbber.setActive(false);
     this.throbber.start();
+    const servingKey = buildServingMetadataKey(this.sessionId, this.host);
     if (this.sessionId !== this.loadedSessionId) {
+      this.resetServingMetadataState();
       this.moduleList = [];
       this.loadedSessionId = this.sessionId;
+    } else if (
+      this.servingMetadataKey !== undefined &&
+      servingKey !== this.servingMetadataKey
+    ) {
+      this.resetServingMetadataState();
     }
     // For xsymbol session, There is only 1 module so there is no need to call
     // getModuleList before calling the analysis code.
@@ -214,6 +341,7 @@ export class MemoryViewer implements OnDestroy {
     } else if (this.moduleList.length > 0) {
       this.resolveSelectedModuleAndMemorySpace();
       this.loadModule(this.selectedModule, this.selectedMemorySpaceColor);
+      this.loadProgramServingMetadata(bypassCache);
     } else {
       this.moduleListSubscription = this.dataService
         .getModuleList(this.sessionId)
@@ -231,6 +359,7 @@ export class MemoryViewer implements OnDestroy {
                 this.selectedModule,
                 this.selectedMemorySpaceColor,
               );
+              this.loadProgramServingMetadata(bypassCache);
             } else {
               this.clearLoadedState();
             }
@@ -248,6 +377,7 @@ export class MemoryViewer implements OnDestroy {
     } else {
       this.abortInitialLoad();
     }
+    this.resetServingMetadataState();
     this.loading = false;
     this.moduleList = [];
     this.selectedModule = '';

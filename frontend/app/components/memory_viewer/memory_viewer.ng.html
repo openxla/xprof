@@ -4,6 +4,8 @@
         [moduleList]="moduleList"
         [firstLoadSelectedModule]="selectedModule"
         [firstLoadSelectedMemorySpaceColor]="selectedMemorySpaceColor"
+        [moduleSecondaryLabels]="moduleSecondaryLabels"
+        [moduleTooltips]="moduleTooltips"
         (changed)="update($event)"
       ></memory-viewer-control>
       <buffer-details [selectedModule]="selectedModule" [sessionId]="sessionId"></buffer-details>

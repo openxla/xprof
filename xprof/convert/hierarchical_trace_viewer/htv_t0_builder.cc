@@ -13,6 +13,7 @@
 #include "absl/algorithm/container.h"
 #include "absl/container/flat_hash_map.h"
 #include "absl/numeric/int128.h"
+#include "absl/strings/ascii.h"
 #include "absl/strings/match.h"
 #include "absl/strings/numbers.h"
 #include "absl/strings/str_cat.h"
@@ -48,6 +49,9 @@ using ::tsl::profiler::XStatVisitor;
 constexpr absl::int128 kPicoPerNano = 1000;
 constexpr absl::string_view kMegascaleTracePlaneName =
     "/device:CUSTOM:Megascale Trace";
+constexpr absl::string_view kFallbackSamplerStage = "sampler";
+constexpr absl::string_view kFallbackTrainStage = "train";
+constexpr absl::string_view kFallbackWeightSyncStage = "sync_sampler_weights";
 
 // Custom stat-type enum for XPlaneVisitor so AddHostPlane can check stat types
 // by integer ID instead of comparing strings on every host event.
@@ -56,6 +60,8 @@ enum RlStatType : int64_t {
   kRlStepStat,
   kRlRoleStat,
   kRlPlacementStat,
+  kStepNumStat,
+  kIsRootStat,
 };
 
 std::optional<int64_t> FindRlStatType(absl::string_view name) {
@@ -63,7 +69,32 @@ std::optional<int64_t> FindRlStatType(absl::string_view name) {
   if (name == kRlStepStatName) return kRlStepStat;
   if (name == kRlRoleStatName) return kRlRoleStat;
   if (name == kRlPlacementStatName) return kRlPlacementStat;
+  if (name ==
+      tsl::profiler::GetStatTypeStr(tsl::profiler::StatType::kStepNum)) {
+    return kStepNumStat;
+  }
+  if (name == tsl::profiler::GetStatTypeStr(tsl::profiler::StatType::kIsRoot)) {
+    return kIsRootStat;
+  }
   return std::nullopt;
+}
+
+// Strips a trailing " <digits>" suffix from formatted StepTraceAnnotation names
+// (e.g. "sampler 12" -> "sampler").
+absl::string_view StripTrailingStepNumber(absl::string_view name) {
+  const size_t space = name.rfind(' ');
+  if (space == absl::string_view::npos || space + 1 == name.size()) {
+    return name;
+  }
+  for (char c : name.substr(space + 1)) {
+    if (!absl::ascii_isdigit(static_cast<unsigned char>(c))) return name;
+  }
+  return name.substr(0, space);
+}
+
+bool IsFallbackRlStepStage(absl::string_view label) {
+  return label == kFallbackSamplerStage || label == kFallbackTrainStage ||
+         label == kFallbackWeightSyncStage;
 }
 
 // Clamps 128-bit timestamp math back to int64_t so malformed or
@@ -133,16 +164,19 @@ bool IsHostThreadPlane(absl::string_view plane_name) {
 
 struct ParsedRlEvent {
   std::optional<HtvStageEvent> stage_event;
+  std::optional<HtvStageEvent> fallback_stage_event;
   std::string rl_placement;
 };
 
 // Extracts RL stage and placement stats from a host event. Accepts integer as
 // well as numeric string/ref `rl_step` values because Python TraceMe
-// annotations encode numeric metadata as strings or string refs.
+// annotations encode numeric metadata as strings or string refs. Also extracts
+// fallback `StepTraceAnnotation` roots as candidate RL stages.
 ParsedRlEvent ParseRlEvent(const XEventVisitor& event) {
   std::string stage;
   std::optional<int64_t> rl_step;
   std::string role;
+  bool is_step_root = false;
   ParsedRlEvent result;
 
   event.ForEachStat([&](const XStatVisitor& stat) {
@@ -174,6 +208,10 @@ ParsedRlEvent ParseRlEvent(const XEventVisitor& event) {
           result.rl_placement = std::move(value);
         }
         break;
+      case kStepNumStat:
+      case kIsRootStat:
+        is_step_root = true;
+        break;
     }
   });
 
@@ -181,6 +219,13 @@ ParsedRlEvent ParseRlEvent(const XEventVisitor& event) {
     result.stage_event =
         HtvStageEvent{event.OffsetPs(), event.DurationPs(), std::move(stage),
                       *rl_step, std::move(role)};
+  } else if (is_step_root) {
+    const absl::string_view label = StripTrailingStepNumber(event.Name());
+    if (IsFallbackRlStepStage(label)) {
+      result.fallback_stage_event = HtvStageEvent{
+          event.OffsetPs(), event.DurationPs(), std::string(label),
+          /*rl_step=*/0, /*role=*/""};
+    }
   }
   return result;
 }
@@ -300,6 +345,10 @@ void HtvT0Builder::ShiftBufferedLinesToEpoch() {
         raw.line_timestamp_ns =
             AbsoluteLineNs(raw.line_timestamp_ns, profile_start_ns_);
       }
+      for (RawStageEvent& raw : state.fallback_stage_events) {
+        raw.line_timestamp_ns =
+            AbsoluteLineNs(raw.line_timestamp_ns, profile_start_ns_);
+      }
     }
   }
 }
@@ -405,7 +454,10 @@ void HtvT0Builder::AddHostPlane(const XPlane& src, int64_t profile_start_ns) {
   const bool has_rl_stats =
       visitor.GetStatMetadataByType(kRlStageStat) != nullptr ||
       visitor.GetStatMetadataByType(kRlStepStat) != nullptr ||
-      visitor.GetStatMetadataByType(kRlPlacementStat) != nullptr;
+      visitor.GetStatMetadataByType(kRlPlacementStat) != nullptr ||
+      (!has_explicit_rl_stages_ &&
+       (visitor.GetStatMetadataByType(kStepNumStat) != nullptr ||
+        visitor.GetStatMetadataByType(kIsRootStat) != nullptr));
   auto& lines = host_lines_[src.name()];
   visitor.ForEachLine([&](const XLineVisitor& line) {
     if (line.NumEvents() == 0) return;
@@ -428,10 +480,16 @@ void HtvT0Builder::AddHostPlane(const XPlane& src, int64_t profile_start_ns) {
       if (!parsed.rl_placement.empty()) {
         rl_placement_ = std::move(parsed.rl_placement);
       }
-      if (!parsed.stage_event.has_value()) return;
-      has_coordinator_signal_ = true;
-      state.stage_events.push_back(
-          RawStageEvent{line_ns, *std::move(parsed.stage_event)});
+      if (parsed.stage_event.has_value()) {
+        has_explicit_rl_stages_ = true;
+        has_coordinator_signal_ = true;
+        state.stage_events.push_back(
+            RawStageEvent{line_ns, *std::move(parsed.stage_event)});
+      } else if (!has_explicit_rl_stages_ &&
+                 parsed.fallback_stage_event.has_value()) {
+        state.fallback_stage_events.push_back(
+            RawStageEvent{line_ns, *std::move(parsed.fallback_stage_event)});
+      }
     });
   });
 }
@@ -448,6 +506,78 @@ void HtvT0Builder::SortRawStageEvents(std::vector<RawStageEvent>& events) {
                       [](const RawStageEvent& a, const RawStageEvent& b) {
                         return a.StartPs() < b.StartPs();
                       });
+}
+
+std::optional<std::vector<absl::int128>>
+HtvT0Builder::CollectFallbackRlStepBoundaries() const {
+  bool has_sync = false;
+  bool has_sampler = false;
+  bool has_train = false;
+  std::vector<absl::int128> sync_ends;
+  std::vector<absl::int128> train_ends;
+  for (const auto& [plane_name, lines] : host_lines_) {
+    for (const auto& [line_id, state] : lines) {
+      for (const RawStageEvent& raw : state.fallback_stage_events) {
+        const absl::string_view stage = raw.event.stage;
+        if (stage == kFallbackWeightSyncStage) {
+          has_sync = true;
+          if (raw.event.duration_ps > 0) sync_ends.push_back(raw.EndPs());
+        } else if (stage == kFallbackSamplerStage) {
+          has_sampler = true;
+        } else if (stage == kFallbackTrainStage) {
+          has_train = true;
+          if (raw.event.duration_ps > 0) train_ends.push_back(raw.EndPs());
+        }
+      }
+    }
+  }
+  // Only activate fallback when host step roots look like an RL loop (avoid
+  // pinning plain SFT training loops that only emit `train`).
+  if (!has_sync && !(has_sampler && has_train)) return std::nullopt;
+  std::vector<absl::int128> boundaries =
+      !sync_ends.empty() ? std::move(sync_ends) : std::move(train_ends);
+  absl::c_sort(boundaries);
+  return boundaries;
+}
+
+std::vector<HtvT0Builder::RawStageEvent>
+HtvT0Builder::MergeFallbackStagesByRlStep(
+    std::vector<RawStageEvent> events,
+    const std::vector<absl::int128>& boundaries) {
+  SortRawStageEvents(events);
+  std::vector<RawStageEvent> merged;
+  merged.reserve(events.size());
+  for (RawStageEvent& raw : events) {
+    const absl::int128 start_ps = raw.StartPs();
+    raw.event.rl_step = static_cast<int64_t>(
+        absl::c_upper_bound(boundaries, start_ps) - boundaries.begin());
+    if (!merged.empty() && merged.back().event.stage == raw.event.stage &&
+        merged.back().event.rl_step == raw.event.rl_step) {
+      RawStageEvent& last = merged.back();
+      const absl::int128 curr_end = raw.EndPs();
+      if (curr_end > last.EndPs()) {
+        last.event.duration_ps = ClampToInt64(curr_end - last.StartPs());
+      }
+    } else {
+      merged.push_back(std::move(raw));
+    }
+  }
+  return merged;
+}
+
+void HtvT0Builder::PromoteFallbackStagesIfNeeded() {
+  if (has_explicit_rl_stages_) return;
+  std::optional<std::vector<absl::int128>> boundaries =
+      CollectFallbackRlStepBoundaries();
+  if (!boundaries.has_value()) return;
+  has_coordinator_signal_ = true;
+  for (auto& [plane_name, lines] : host_lines_) {
+    for (auto& [line_id, state] : lines) {
+      if (state.fallback_stage_events.empty()) continue;
+      state.stage_events = MergeFallbackStagesByRlStep(
+          std::move(state.fallback_stage_events), *boundaries);
+    }
+  }
 }
 
 HtvHostKind HtvT0Builder::ClassifyHostKind() const {
@@ -501,6 +631,7 @@ void HtvT0Builder::FinishHostPlanes(HtvT0Result& result) {
 
 HtvT0Result HtvT0Builder::Finish() && {
   FinishDevicePlanes();
+  PromoteFallbackStagesIfNeeded();
   HtvT0Result result;
   result.rl_summary.host_kind = ClassifyHostKind();
   result.rl_summary.rl_placement = std::move(rl_placement_);

@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -21,8 +22,11 @@
 namespace xprof {
 namespace htv {
 
-// Host event stats emitted by RL stage annotations. An event is an RL stage
-// event only if it has both a non-empty `stage` and a numeric `rl_step`.
+// Host event stats emitted by RL stage annotations. An event is an explicit RL
+// stage event if it has both a non-empty `stage` and a numeric `rl_step`. When
+// a host has no explicit RL stage events, `StepTraceAnnotation` roots
+// (`sampler`, `train`, `sync_sampler_weights`) serve as a fallback if they form
+// an RL loop (`sync_sampler_weights`, or both `sampler` and `train`).
 inline constexpr absl::string_view kStageStatName = "stage";
 inline constexpr absl::string_view kRlStepStatName = "rl_step";
 inline constexpr absl::string_view kRlRoleStatName = "rl_role";
@@ -154,6 +158,10 @@ class HtvT0Builder {
     // `ShiftBufferedLinesToEpoch()` runs.
     std::vector<int64_t> pre_task_env_timestamps_ns;
     std::vector<RawStageEvent> stage_events;
+    // Candidate fallback `StepTraceAnnotation` roots buffered until Finish() so
+    // they activate only when no explicit RL stages exist and the host shows
+    // an RL loop.
+    std::vector<RawStageEvent> fallback_stage_events;
   };
 
   tsl::profiler::XPlaneBuilder& GetOrCreateOutputPlane(
@@ -164,8 +172,14 @@ class HtvT0Builder {
   void AddHostPlane(const tensorflow::profiler::XPlane& src,
                     int64_t profile_start_ns);
   static void SortRawStageEvents(std::vector<RawStageEvent>& events);
+  static std::vector<RawStageEvent> MergeFallbackStagesByRlStep(
+      std::vector<RawStageEvent> events,
+      const std::vector<absl::int128>& boundaries);
   static HtvStageLine TakeStageLine(absl::string_view plane_name,
                                     int64_t line_id, HostLineState state);
+  std::optional<std::vector<absl::int128>> CollectFallbackRlStepBoundaries()
+      const;
+  void PromoteFallbackStagesIfNeeded();
   HtvHostKind ClassifyHostKind() const;
   void ShiftBufferedLinesToEpoch();
   void FinishDevicePlanes();
@@ -185,6 +199,7 @@ class HtvT0Builder {
   bool has_gpu_plane_ = false;
   bool has_megascale_plane_ = false;
   bool has_coordinator_signal_ = false;
+  bool has_explicit_rl_stages_ = false;
 };
 
 }  // namespace htv

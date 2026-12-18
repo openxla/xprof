@@ -1051,6 +1051,379 @@ TEST(HtvT0BuilderTest,
   EXPECT_THAT(PinnedLineIdsByPlane(huge_step_result.rl_summary), IsEmpty());
 }
 
+TEST(HtvT0BuilderTest, FallsBackToStepTraceAnnotations) {
+  // RL traces without explicit `stage`/`rl_step` annotations emit
+  // StepTraceAnnotation("sampler"),
+  // StepTraceAnnotation("sync_sampler_weights"), and
+  // StepTraceAnnotation("train") with `step_num` / `_r` stats. First chunk
+  // arrives before Task Environment to verify fallback shifting.
+  const XSpace chunk1 = ParseTextProtoOrDie(R"pb(
+    planes {
+      name: "/host:CPU"
+      event_metadata {
+        key: 1
+        value { id: 1 name: "sync_sampler_weights 0" }
+      }
+      event_metadata {
+        key: 2
+        value { id: 2 name: "sampler 0" }
+      }
+      event_metadata {
+        key: 3
+        value { id: 3 name: "sampler 1" }
+      }
+      event_metadata {
+        key: 4
+        value { id: 4 name: "background" }
+      }
+      stat_metadata {
+        key: 1
+        value { id: 1 name: "step_num" }
+      }
+      lines {
+        id: 10
+        name: "train_rl.py"
+        timestamp_ns: 100
+        events {
+          metadata_id: 1
+          offset_ps: 0
+          duration_ps: 50000
+          stats { metadata_id: 1 int64_value: 0 }
+        }
+      }
+      lines {
+        id: 20
+        name: "train_rl.py"
+        timestamp_ns: 200
+        events {
+          metadata_id: 2
+          offset_ps: 0
+          duration_ps: 30000
+          stats { metadata_id: 1 int64_value: 0 }
+        }
+        events {
+          metadata_id: 3
+          offset_ps: 40000
+          duration_ps: 20000
+          stats { metadata_id: 1 int64_value: 1 }
+        }
+      }
+      lines {
+        id: 30
+        name: "pool-1"
+        events { metadata_id: 4 }
+      }
+    }
+  )pb");
+  const XSpace chunk2 = ParseTextProtoOrDie(R"pb(
+    planes {
+      name: "Task Environment"
+      stat_metadata {
+        key: 1
+        value { id: 1 name: "profile_start_time" }
+      }
+      stats { metadata_id: 1 uint64_value: 1700000000000000000 }
+    }
+    planes {
+      name: "/host:CPU"
+      event_metadata {
+        key: 1
+        value { id: 1 name: "sampler 2" }
+      }
+      event_metadata {
+        key: 2
+        value { id: 2 name: "train 0" }
+      }
+      stat_metadata {
+        key: 1
+        value { id: 1 name: "_r" }
+      }
+      lines {
+        id: 20
+        name: "train_rl.py"
+        timestamp_ns: 1700000000000000300
+        events {
+          metadata_id: 1
+          offset_ps: 0
+          duration_ps: 25000
+          stats { metadata_id: 1 int64_value: 1 }
+        }
+      }
+      lines {
+        id: 10
+        name: "train_rl.py"
+        timestamp_ns: 1700000000000000400
+        events {
+          metadata_id: 2
+          offset_ps: 0
+          duration_ps: 80000
+          stats { metadata_id: 1 int64_value: 1 }
+        }
+      }
+    }
+  )pb");
+
+  HtvT0Result result = BuildT0({chunk1, chunk2});
+  EXPECT_EQ(result.rl_summary.host_kind, HtvHostKind::kCoordinator);
+  EXPECT_THAT(PinnedLineIdsByPlane(result.rl_summary),
+              UnorderedElementsAre(Pair("/host:CPU", ElementsAre(10, 20))));
+
+  const XPlane* host = FindPlaneWithName(result.space, kHostThreadsPlaneName);
+  ASSERT_NE(host, nullptr);
+  EXPECT_THAT(LineNames(*host),
+              ElementsAre("train_rl.py", "train_rl.py", "+1 threads"));
+
+  ASSERT_EQ(result.rl_summary.stage_lines.size(), 2);
+  // Line 10: sync_sampler_weights (step=0, ends at +150ns) and train (step=1).
+  const HtvStageLine& line10 = result.rl_summary.stage_lines[0];
+  EXPECT_EQ(line10.line_id, 10);
+  EXPECT_EQ(line10.timestamp_ns, 1'700'000'000'000'000'100);
+  ASSERT_EQ(line10.events.size(), 2);
+  EXPECT_EQ(line10.events[0].stage, "sync_sampler_weights");
+  EXPECT_EQ(line10.events[0].rl_step, 0);
+  EXPECT_EQ(line10.events[1].stage, "train");
+  EXPECT_EQ(line10.events[1].rl_step, 1);
+  EXPECT_EQ(line10.events[1].offset_ps, 300'000);
+  EXPECT_EQ(line10.events[1].duration_ps, 80'000);
+
+  // Line 20: all 3 sampler micro-batches after sync_sampler_weights merge into
+  // one span (200ns..325ns -> offset 0, duration 125_000 ps) at step 1.
+  const HtvStageLine& line20 = result.rl_summary.stage_lines[1];
+  EXPECT_EQ(line20.line_id, 20);
+  EXPECT_EQ(line20.timestamp_ns, 1'700'000'000'000'000'200);
+  ASSERT_EQ(line20.events.size(), 1);
+  EXPECT_EQ(line20.events[0].stage, "sampler");
+  EXPECT_EQ(line20.events[0].rl_step, 1);
+  EXPECT_EQ(line20.events[0].offset_ps, 0);
+  EXPECT_EQ(line20.events[0].duration_ps, 125'000);
+
+  // Plain SFT training loop with only `train` StepTraceAnnotation does not
+  // activate RL fallback pinning or coordinator classification.
+  const XSpace plain_train = ParseTextProtoOrDie(R"pb(
+    planes {
+      name: "/host:CPU"
+      event_metadata {
+        key: 1
+        value { id: 1 name: "train 0" }
+      }
+      stat_metadata {
+        key: 1
+        value { id: 1 name: "step_num" }
+      }
+      lines {
+        id: 1
+        name: "train.py"
+        events {
+          metadata_id: 1
+          duration_ps: 50000
+          stats { metadata_id: 1 int64_value: 0 }
+        }
+      }
+    }
+  )pb");
+  HtvT0Result sft = BuildT0({plain_train});
+  EXPECT_EQ(sft.rl_summary.host_kind, HtvHostKind::kUnknown);
+  EXPECT_THAT(sft.rl_summary.stage_lines, IsEmpty());
+  EXPECT_THAT(PinnedLineIdsByPlane(sft.rl_summary), IsEmpty());
+
+  // Explicit `stage` + `rl_step` annotations suppress fallback events.
+  const XSpace explicit_plus_fallback = ParseTextProtoOrDie(R"pb(
+    planes {
+      name: "/host:CPU"
+      event_metadata {
+        key: 1
+        value { id: 1 name: "sync_sampler_weights 0" }
+      }
+      event_metadata {
+        key: 2
+        value { id: 2 name: "rollout" }
+      }
+      stat_metadata {
+        key: 1
+        value { id: 1 name: "step_num" }
+      }
+      stat_metadata {
+        key: 2
+        value { id: 2 name: "stage" }
+      }
+      stat_metadata {
+        key: 3
+        value { id: 3 name: "rl_step" }
+      }
+      lines {
+        id: 1
+        name: "fallback_only_thread"
+        events {
+          metadata_id: 1
+          duration_ps: 50000
+          stats { metadata_id: 1 int64_value: 0 }
+        }
+      }
+      lines {
+        id: 2
+        name: "explicit_thread"
+        events {
+          metadata_id: 2
+          duration_ps: 80000
+          stats { metadata_id: 2 str_value: "rollout" }
+          stats { metadata_id: 3 int64_value: 3 }
+        }
+      }
+    }
+  )pb");
+  HtvT0Result explicit_wins = BuildT0({explicit_plus_fallback});
+  EXPECT_THAT(PinnedLineIdsByPlane(explicit_wins.rl_summary),
+              UnorderedElementsAre(Pair("/host:CPU", ElementsAre(2))));
+  ASSERT_EQ(explicit_wins.rl_summary.stage_lines.size(), 1);
+  EXPECT_EQ(explicit_wins.rl_summary.stage_lines[0].events[0].stage, "rollout");
+  EXPECT_EQ(explicit_wins.rl_summary.stage_lines[0].events[0].rl_step, 3);
+}
+
+TEST(HtvT0BuilderTest, FallbackInfersStepsFromTrainBoundariesWithoutSync) {
+  // Without `sync_sampler_weights`, seeing both `sampler` and `train` activates
+  // fallback and infers RL steps from `train` end boundaries.
+  const XSpace sampler_and_train = ParseTextProtoOrDie(R"pb(
+    planes {
+      name: "/host:CPU"
+      event_metadata {
+        key: 1
+        value { id: 1 name: "sampler 0" }
+      }
+      event_metadata {
+        key: 2
+        value { id: 2 name: "train 0" }
+      }
+      event_metadata {
+        key: 3
+        value { id: 3 name: "sampler 1" }
+      }
+      event_metadata {
+        key: 4
+        value { id: 4 name: "sampler 2" }
+      }
+      event_metadata {
+        key: 5
+        value { id: 5 name: "train 1" }
+      }
+      stat_metadata {
+        key: 1
+        value { id: 1 name: "step_num" }
+      }
+      lines {
+        id: 10
+        name: "train_rl.py"
+        timestamp_ns: 100
+        events {
+          metadata_id: 2
+          offset_ps: 40000
+          duration_ps: 60000
+          stats { metadata_id: 1 int64_value: 0 }
+        }
+        events {
+          metadata_id: 5
+          offset_ps: 200000
+          duration_ps: 50000
+          stats { metadata_id: 1 int64_value: 1 }
+        }
+      }
+      lines {
+        id: 20
+        name: "train_rl.py"
+        timestamp_ns: 100
+        events {
+          metadata_id: 1
+          offset_ps: 0
+          duration_ps: 30000
+          stats { metadata_id: 1 int64_value: 0 }
+        }
+        events {
+          metadata_id: 3
+          offset_ps: 110000
+          duration_ps: 20000
+          stats { metadata_id: 1 int64_value: 1 }
+        }
+        events {
+          metadata_id: 4
+          offset_ps: 140000
+          duration_ps: 30000
+          stats { metadata_id: 1 int64_value: 2 }
+        }
+      }
+    }
+  )pb");
+
+  HtvT0Result result = BuildT0({sampler_and_train});
+  EXPECT_EQ(result.rl_summary.host_kind, HtvHostKind::kCoordinator);
+  EXPECT_THAT(PinnedLineIdsByPlane(result.rl_summary),
+              UnorderedElementsAre(Pair("/host:CPU", ElementsAre(10, 20))));
+  ASSERT_EQ(result.rl_summary.stage_lines.size(), 2);
+
+  // Train boundaries are at 100ns+100ns (200ns) and 100ns+250ns (350ns).
+  const HtvStageLine& train_line = result.rl_summary.stage_lines[0];
+  EXPECT_EQ(train_line.line_id, 10);
+  ASSERT_EQ(train_line.events.size(), 2);
+  EXPECT_EQ(train_line.events[0].stage, "train");
+  EXPECT_EQ(train_line.events[0].rl_step, 0);
+  EXPECT_EQ(train_line.events[1].stage, "train");
+  EXPECT_EQ(train_line.events[1].rl_step, 1);
+
+  const HtvStageLine& sampler_line = result.rl_summary.stage_lines[1];
+  EXPECT_EQ(sampler_line.line_id, 20);
+  ASSERT_EQ(sampler_line.events.size(), 2);
+  EXPECT_EQ(sampler_line.events[0].stage, "sampler");
+  EXPECT_EQ(sampler_line.events[0].rl_step, 0);
+  EXPECT_EQ(sampler_line.events[0].offset_ps, 0);
+  EXPECT_EQ(sampler_line.events[0].duration_ps, 30'000);
+  // sampler 1 (110..130ns) and sampler 2 (140..170ns) merge at rl_step=1.
+  EXPECT_EQ(sampler_line.events[1].stage, "sampler");
+  EXPECT_EQ(sampler_line.events[1].rl_step, 1);
+  EXPECT_EQ(sampler_line.events[1].offset_ps, 110'000);
+  EXPECT_EQ(sampler_line.events[1].duration_ps, 60'000);
+}
+
+TEST(HtvT0BuilderTest, FallbackIgnoresSamplerOnlyTrace) {
+  // Non-RL sampling/eval loops emitting only `sampler` do not activate RL
+  // fallback pinning or Coordinator classification.
+  const XSpace sampler_only = ParseTextProtoOrDie(R"pb(
+    planes {
+      name: "/host:CPU"
+      event_metadata {
+        key: 1
+        value { id: 1 name: "sampler 0" }
+      }
+      event_metadata {
+        key: 2
+        value { id: 2 name: "sampler 1" }
+      }
+      stat_metadata {
+        key: 1
+        value { id: 1 name: "step_num" }
+      }
+      lines {
+        id: 1
+        name: "eval.py"
+        events {
+          metadata_id: 1
+          offset_ps: 0
+          duration_ps: 30000
+          stats { metadata_id: 1 int64_value: 0 }
+        }
+        events {
+          metadata_id: 2
+          offset_ps: 40000
+          duration_ps: 20000
+          stats { metadata_id: 1 int64_value: 1 }
+        }
+      }
+    }
+  )pb");
+
+  HtvT0Result result = BuildT0({sampler_only});
+  EXPECT_EQ(result.rl_summary.host_kind, HtvHostKind::kUnknown);
+  EXPECT_THAT(result.rl_summary.stage_lines, IsEmpty());
+  EXPECT_THAT(PinnedLineIdsByPlane(result.rl_summary), IsEmpty());
+}
+
 }  // namespace
 }  // namespace htv
 }  // namespace xprof

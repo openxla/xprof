@@ -17245,7 +17245,8 @@ TEST_F(DataProviderTest, ProcessTraceEventsExpandsProcessesToFillViewport) {
                                    .ts = 10.0,
                                    .dur = 5.0});
   }
-  timeline_.set_tracks_window_height_for_test(140.0f);
+  // Reserve 140 px after the "All" section header (kVirtualHeaderHeight).
+  timeline_.set_tracks_window_height_for_test(140.0f + kVirtualHeaderHeight);
 
   data_provider_.ProcessTraceEvents(parsed, timeline_);
 

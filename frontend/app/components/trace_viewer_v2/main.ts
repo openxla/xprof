@@ -357,6 +357,11 @@ declare global {
    * spanning it. Off by default; the Kernel Viewer turns it on.
    */
   SetSelectedEventTimeRangeEnabled?(enabled: boolean): void;
+  /**
+   * Enables or disables track management (section headers and pin/hide
+   * buttons).
+   */
+  SetTrackManagementEnabled?(enabled: boolean): void;
   /** Enables or disables reordering tracks by their drag handle. */
   SetTrackReorderingEnabled?(enabled: boolean): void;
   /**

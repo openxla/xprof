@@ -32,7 +32,7 @@ const FEATURE_FLAG_CONFIGS = [
     id: 'enable_track_management',
     name: 'Enable Track Management',
     description: 'Enable the track management feature in Trace Viewer.',
-    default: false,
+    default: true,
   },
   {
     id: 'enable_customization',

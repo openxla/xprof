@@ -189,6 +189,10 @@ EMSCRIPTEN_KEEPALIVE void SetSelectedEventTimeRangeEnabled(bool enabled) {
   Application::Instance().SetSelectedEventTimeRangeEnabled(enabled);
 }
 
+EMSCRIPTEN_KEEPALIVE void SetTrackManagementEnabled(bool enabled) {
+  Application::Instance().SetTrackManagementEnabled(enabled);
+}
+
 EMSCRIPTEN_KEEPALIVE void SetTrackReorderingEnabled(bool enabled) {
   Application::Instance().SetTrackReorderingEnabled(enabled);
 }
@@ -339,6 +343,7 @@ EMSCRIPTEN_BINDINGS(traceviewer) {
   emscripten::function("SetEventTooltipEnabled", &SetEventTooltipEnabled);
   emscripten::function("SetSelectedEventTimeRangeEnabled",
                        &SetSelectedEventTimeRangeEnabled);
+  emscripten::function("SetTrackManagementEnabled", &SetTrackManagementEnabled);
   emscripten::function("SetTrackReorderingEnabled", &SetTrackReorderingEnabled);
   emscripten::function("SetTrackOrderStorageKey", &SetTrackOrderStorageKey);
   emscripten::function("SetExpandAllProcessesByDefault",

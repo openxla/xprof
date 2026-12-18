@@ -164,6 +164,14 @@ class Application {
   static constexpr absl::string_view kDefaultTrackOrderStorageKey =
       "xprof_trace_viewer_track_order";
 
+  // Enables or disables track management (section headers and pin/hide
+  // buttons). See `Timeline::set_track_management_enabled()`.
+  void SetTrackManagementEnabled(bool enabled) {
+    if (timeline_) {
+      timeline_->set_track_management_enabled(enabled);
+    }
+  }
+
   // Enables or disables reordering tracks by their drag handle. See
   // `Timeline::set_track_reordering_enabled()`.
   void SetTrackReorderingEnabled(bool enabled) {

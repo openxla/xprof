@@ -206,6 +206,7 @@ TEST_F(ApplicationTest, TrackOrderMethodsAreSafeWhenUninitialized) {
   EXPECT_FALSE(app.IsInitialized());
 
   app.SetTrackOrderStorageKey("xprof_kernel_viewer_track_order");
+  app.SetTrackManagementEnabled(false);
   app.SetTrackReorderingEnabled(true);
   app.RestoreSavedTrackOrder();
 }

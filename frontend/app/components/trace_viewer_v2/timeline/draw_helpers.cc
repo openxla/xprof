@@ -14,6 +14,7 @@
 #define ICON_VISIBLE_BUTTON "\xee\x80\x84"       // U+E004 (decimal 57348)
 #define ICON_COLLAPSE_ALL_BUTTON "\xee\x80\x85"  // U+E005 (decimal 57349)
 #define ICON_EXPAND_ALL_BUTTON "\xee\x80\x86"    // U+E006 (decimal 57350)
+#define ICON_REORDER_BUTTON "\xee\x80\x87"       // U+E007 (decimal 57351)
 
 namespace traceviewer {
 namespace {
@@ -67,17 +68,8 @@ void DrawCollapseExpandAllIcon(ImDrawList* draw_list, Pixel center_x,
 
 void DrawDragHandleIcon(ImDrawList* draw_list, Pixel center_x, Pixel center_y,
                         ImU32 icon_col) {
-  // Whole-pixel edges keep the lines crisp.
-  const Pixel left = std::round(center_x - kTrackDragHandleLineWidth * 0.5f);
-  const Pixel right = left + kTrackDragHandleLineWidth;
-  const Pixel middle_top =
-      std::round(center_y - kTrackDragHandleLineThickness * 0.5f);
-  for (int line = -1; line <= 1; ++line) {
-    const Pixel top = middle_top + line * kTrackDragHandleLineSpacing;
-    draw_list->AddRectFilled(ImVec2(left, top),
-                             ImVec2(right, top + kTrackDragHandleLineThickness),
-                             icon_col, kTrackDragHandleLineThickness * 0.5f);
-  }
+  DrawCenteredGlyph(draw_list, ICON_REORDER_BUTTON, center_x, center_y,
+                    icon_col);
 }
 
 }  // namespace traceviewer

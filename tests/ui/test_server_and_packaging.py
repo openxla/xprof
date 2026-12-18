@@ -15,6 +15,7 @@
 """Tests for server HTTP protocol, packaging integrity, and cleanliness."""
 
 from collections.abc import Callable
+import dataclasses
 import email.message
 import gzip
 import importlib.util
@@ -35,6 +36,8 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from wsgiref import simple_server
+
+from PIL import Image
 
 # pylint: disable=g-import-not-at-top,g-importing-member
 try:
@@ -2122,6 +2125,147 @@ class HarnessInvariantsAndConftestTest(unittest.TestCase):
       )
       rendering_mod._assert_matches_golden(fake_page, golden_name)
     # pylint: enable=protected-access
+
+  def test_journey_sxs_blocking_gate_approval_and_stale_hash_invalidation(
+      self,
+  ) -> None:
+    """Verifies SxS A/B blocking gate, manifest approval, and hash expiry."""
+
+    @dataclasses.dataclass(frozen=True)
+    class _Scenario:
+      id: str
+      fixture: str
+      initial_tool: str
+      steps: tuple[Any, ...] = ()
+
+    def _solid_png(rgb: tuple[int, int, int]) -> bytes:
+      buf = io.BytesIO()
+      Image.new("RGB", (32, 32), color=rgb).save(buf, format="PNG")
+      return buf.getvalue()
+
+    conftest_mod = self._load_isolated_conftest()
+    sxs_mod = self._load_isolated_ui_module("test_journey_sxs.py", conftest_mod)
+
+    scenario = _Scenario(
+        id="triage.overview_gate",
+        fixture="tpu-training",
+        initial_tool="overview_page",
+    )
+    base_capture = journey_capture.WaypointCapture(
+        name="00_overview_page",
+        png_bytes=_solid_png((100, 100, 100)),
+        html="<div>Baseline</div>",
+        requests=[],
+    )
+    cand_v1_capture = journey_capture.WaypointCapture(
+        name="00_overview_page",
+        png_bytes=_solid_png((200, 110, 100)),
+        html="<div>Candidate v1</div>",
+        requests=[],
+    )
+    cand_v2_capture = journey_capture.WaypointCapture(
+        name="00_overview_page",
+        png_bytes=_solid_png((100, 200, 220)),
+        html="<div>Candidate v2</div>",
+        requests=[],
+    )
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+      (pathlib.Path(tmpdir) / "tpu_training").mkdir()
+      manifest_path = os.path.join(tmpdir, "approved_manifest.json")
+      browser = mock.MagicMock()
+
+      def _write_manifest(diff_hash: str, rationale: str) -> None:
+        pathlib.Path(manifest_path).write_text(
+            json.dumps(
+                {
+                    "approved_diffs": {
+                        "triage.overview_gate:00_overview_page": {
+                            "decision": "INTENTIONAL",
+                            "diff_hash": diff_hash,
+                            "rationale": rationale,
+                        }
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+
+      def _run_gate(
+          cand_capture: journey_capture.WaypointCapture,
+          collector: list[sxs_diff_engine.WaypointDiff],
+          *,
+          baseline_url: str = "http://127.0.0.1:8790",
+          candidate_url: str = "http://127.0.0.1:8791",
+      ) -> None:
+        with (
+            mock.patch.object(
+                sxs_diff_engine,
+                "get_default_manifest_path",
+                return_value=manifest_path,
+            ),
+            mock.patch.object(
+                sxs_mod,
+                "_walk_journey",
+                side_effect=[[base_capture], [cand_capture]],
+            ),
+        ):
+          sxs_mod.test_journey_capture_is_reproducible(
+              browser,
+              candidate_url,
+              baseline_url,
+              tmpdir,
+              collector,
+              scenario,
+          )
+
+      # 1. Unapproved A/B UI change blocks with the A/B Certification banner.
+      collector_v1: list[sxs_diff_engine.WaypointDiff] = []
+      with self.assertRaises(AssertionError) as ctx_v1:
+        _run_gate(cand_v1_capture, collector_v1)
+      self.assertIn(
+          "VISUAL / DOM / NETWORK DIFF DETECTED", str(ctx_v1.exception)
+      )
+      self.assertIn("A/B Certification Gate", str(ctx_v1.exception))
+      self.assertEqual(len(collector_v1), 1)
+      self.assertEqual(collector_v1[0].verdict, "CHANGED")
+      hash_v1 = collector_v1[0].diff_hash
+
+      # 2. Certifying diff_hash in approved_manifest.json turns the gate green.
+      _write_manifest(hash_v1, "Approved v1 UI update")
+      approved_v1: list[sxs_diff_engine.WaypointDiff] = []
+      _run_gate(cand_v1_capture, approved_v1)
+      self.assertEqual(len(approved_v1), 1)
+      self.assertEqual(approved_v1[0].verdict, "APPROVED")
+
+      # 3. A subsequent UI edit invalidates the stale diff_hash and re-blocks.
+      collector_v2: list[sxs_diff_engine.WaypointDiff] = []
+      with self.assertRaises(AssertionError) as ctx_v2:
+        _run_gate(cand_v2_capture, collector_v2)
+      self.assertIn("A/B Certification Gate", str(ctx_v2.exception))
+      self.assertEqual(len(collector_v2), 1)
+      self.assertEqual(collector_v2[0].verdict, "CHANGED")
+      hash_v2 = collector_v2[0].diff_hash
+      self.assertNotEqual(hash_v2, hash_v1)
+
+      # 4. Re-certifying unblocks A/B, while single-server mode still blocks.
+      _write_manifest(hash_v2, "Approved v2 UI update")
+      approved_v2: list[sxs_diff_engine.WaypointDiff] = []
+      _run_gate(cand_v2_capture, approved_v2)
+      self.assertEqual(len(approved_v2), 1)
+      self.assertEqual(approved_v2[0].verdict, "APPROVED")
+
+      single_collector: list[sxs_diff_engine.WaypointDiff] = []
+      with self.assertRaises(AssertionError) as ctx_single:
+        _run_gate(
+            cand_v2_capture,
+            single_collector,
+            baseline_url="http://127.0.0.1:8791",
+            candidate_url="http://127.0.0.1:8791",
+        )
+      self.assertIn(
+          "Single-Server Reproducibility Gate", str(ctx_single.exception)
+      )
 
 
 if __name__ == "__main__":

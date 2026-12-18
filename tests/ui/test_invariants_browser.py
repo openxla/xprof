@@ -22,10 +22,14 @@ import pathlib
 from PIL import Image
 from playwright.sync_api import expect
 from playwright.sync_api import Page
+import pytest
 
 from tests.ui.conftest import BrowserErrors
+from tests.ui.invariants import assert_gm3_light_tokens
+from tests.ui.invariants import check_gm3_light_tokens
 from tests.ui.invariants import check_no_horizontal_overflow
 from tests.ui.invariants import check_no_sidenav_overlap
+from tests.ui.invariants import GM3_LIGHT_MODE_TOKENS
 from tests.ui.invariants import run_cell_invariants
 from tests.ui.invariants import run_dom_invariants
 from tests.ui.sxs_diff_engine import SxsDiffEngine
@@ -195,3 +199,115 @@ def test_sxs_report_interactive_tabs_modes_slider_and_approval(
       == wp_diff.diff_hash
   )
   browser_errors.assert_clean("sxs_report_interactive")
+
+
+def _gm3_root_style_block(
+    overrides: dict[str, str] | None = None,
+    omit: set[str] | None = None,
+    extra_declarations: dict[str, str] | None = None,
+) -> str:
+  """Builds a `:root` CSS block declaring GM3 Light Mode tokens."""
+  tokens = dict(GM3_LIGHT_MODE_TOKENS)
+  for token in omit or set():
+    tokens.pop(token, None)
+  if overrides:
+    tokens.update(overrides)
+  lines = [f"{k}: {v};" for k, v in (extra_declarations or {}).items()]
+  lines.extend(f"{k}: {v};" for k, v in tokens.items())
+  return "<style>:root { " + " ".join(lines) + " }</style>"
+
+
+def test_gm3_light_tokens_invariant_in_chromium(
+    page: Page, browser_errors: BrowserErrors
+) -> None:
+  """Verifies GM3 Light Mode token fidelity and negative failure modes."""
+  # Positive: all 48 tokens present across shorthand hex, rgb(), and var().
+  healthy_style = _gm3_root_style_block(
+      overrides={
+          "--mat-sys-surface": "#fff",
+          "--mat-sys-shadow": "#000",
+          "--mat-sys-primary": "rgb(11, 87, 208)",
+          "--mat-sys-outline": "var(--test-outline-alias)",
+      },
+      extra_declarations={"--test-outline-alias": "#747775"},
+  )
+  page.set_content(f"<html><head>{healthy_style}</head><body>OK</body></html>")
+  assert not check_gm3_light_tokens(page)
+  assert_gm3_light_tokens(page)
+
+  # Negative 1: missing required token fails deterministically.
+  missing_style = _gm3_root_style_block(omit={"--mat-sys-primary"})
+  page.set_content(f"<html><head>{missing_style}</head><body>OK</body></html>")
+  missing_v = check_gm3_light_tokens(page)
+  assert any(
+      "--mat-sys-primary" in v and "missing" in v for v in missing_v
+  ), f"Expected missing token violation, got {missing_v}"
+  with pytest.raises(AssertionError, match="--mat-sys-primary"):
+    assert_gm3_light_tokens(page)
+
+  # Negative 2: altered hex value fails with actual vs. expected hex.
+  wrong_hex_style = _gm3_root_style_block(
+      overrides={"--mat-sys-surface": "#131314"}
+  )
+  page.set_content(
+      f"<html><head>{wrong_hex_style}</head><body>OK</body></html>"
+  )
+  wrong_v = check_gm3_light_tokens(page)
+  assert any(
+      "--mat-sys-surface" in v and "#131314" in v and "#ffffff" in v
+      for v in wrong_v
+  ), f"Expected hex mismatch violation, got {wrong_v}"
+  with pytest.raises(AssertionError, match="--mat-sys-surface"):
+    assert_gm3_light_tokens(page)
+
+  # Negative 3: unresolved var() becomes guaranteed-invalid empty in Chromium.
+  broken_var_style = _gm3_root_style_block(
+      overrides={"--mat-sys-outline": "var(--nonexistent-gm3-token)"}
+  )
+  page.set_content(
+      f"<html><head>{broken_var_style}</head><body>OK</body></html>"
+  )
+  unresolved_v = check_gm3_light_tokens(page)
+  assert any(
+      "--mat-sys-outline" in v and "unresolved" in v for v in unresolved_v
+  ), f"Expected unresolved var() violation, got {unresolved_v}"
+  with pytest.raises(AssertionError, match="--mat-sys-outline"):
+    assert_gm3_light_tokens(page)
+
+  # Negative 4: invalid non-color / inherited-color token fails dual-sentinel
+  # resolution without accepting browser-inherited fallback colors.
+  invalid_color_style = _gm3_root_style_block(
+      overrides={
+          "--mat-sys-outline-variant": "not-a-color",
+          "--mat-sys-on-surface": "currentColor",
+      }
+  )
+  page.set_content(
+      f"<html><head>{invalid_color_style}</head><body>OK</body></html>"
+  )
+  invalid_v = check_gm3_light_tokens(page)
+  assert any(
+      "--mat-sys-outline-variant" in v and "failed to resolve" in v
+      for v in invalid_v
+  ), f"Expected invalid color violation, got {invalid_v}"
+  assert any(
+      "--mat-sys-on-surface" in v and "failed to resolve" in v
+      for v in invalid_v
+  ), f"Expected currentColor violation, got {invalid_v}"
+  with pytest.raises(AssertionError, match="--mat-sys-outline-variant"):
+    assert_gm3_light_tokens(page)
+
+  # Negative 5: body-scoped override is caught against Light Mode expectations.
+  page.set_content(
+      f"<html><head>{healthy_style}</head>"
+      '<body style="--mat-sys-error: #0000ff">OK</body></html>'
+  )
+  body_v = check_gm3_light_tokens(page)
+  assert any(
+      "--mat-sys-error" in v and "#0000ff" in v and "#b3261e" in v
+      for v in body_v
+  ), f"Expected body override violation, got {body_v}"
+  with pytest.raises(AssertionError, match="--mat-sys-error"):
+    assert_gm3_light_tokens(page)
+
+  browser_errors.assert_clean("gm3_light_tokens_invariant")

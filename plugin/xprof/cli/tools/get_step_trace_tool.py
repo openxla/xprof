@@ -638,9 +638,15 @@ def _parse_overview_page(
   outfeed_avg = _safe_float(
       all_p.get("tc_outfeed_ms_average", all_p.get("sc_outfeed_ms_average"))
   )
-  idle_avg = _safe_float(
-      all_p.get("tc_idle_ms_average", all_p.get("sc_idle_ms_average"))
-  )
+  tc_idle = all_p.get("tc_idle_ms_average")
+  if tc_idle is not None:
+    # Fold host transfer into idle/other so it is not attributed to compute
+    # below (matching _IP_OTHER_COLS).
+    idle_avg = _safe_float(tc_idle) + _safe_float(
+        all_p.get("host_transfer_ms_average")
+    )
+  else:
+    idle_avg = _safe_float(all_p.get("sc_idle_ms_average"))
   comp_avg = max(0.0, step_time - infeed_avg - outfeed_avg - idle_avg)
   infeed_pct = round(infeed_avg / step_time * 100, 2) if step_time > 0 else 0.0
 

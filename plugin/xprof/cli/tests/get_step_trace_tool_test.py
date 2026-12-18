@@ -468,6 +468,114 @@ class GetStepTraceToolTest(parameterized.TestCase):
         result["summary"]["compute_time_ms_average"], 40.0, places=2
     )
 
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="tc_idle_folds_host_transfer",
+          overview_props={
+              "steptime_ms_average": "50.0",
+              "tc_infeed_ms_average": "5.0",
+              "tc_outfeed_ms_average": "1.0",
+              "tc_idle_ms_average": "4.0",
+              "host_transfer_ms_average": "6.0",
+          },
+          expected_summary={
+              "step_time_ms_average": 50.0,
+              "compute_time_ms_average": 34.0,
+              "compute_percent": 68.0,
+              "infeed_time_ms_average": 5.0,
+              "outfeed_time_ms_average": 1.0,
+              "idle_time_ms_average": 10.0,
+              "idle_percent": 20.0,
+          },
+      ),
+      dict(
+          testcase_name="tc_zero_idle_still_folds_host_transfer",
+          overview_props={
+              "steptime_ms_average": "50.0",
+              "tc_infeed_ms_average": "5.0",
+              "tc_outfeed_ms_average": "1.0",
+              "tc_idle_ms_average": "0.0",
+              "host_transfer_ms_average": "6.0",
+          },
+          expected_summary={
+              "step_time_ms_average": 50.0,
+              "compute_time_ms_average": 38.0,
+              "compute_percent": 76.0,
+              "infeed_time_ms_average": 5.0,
+              "outfeed_time_ms_average": 1.0,
+              "idle_time_ms_average": 6.0,
+              "idle_percent": 12.0,
+          },
+      ),
+      dict(
+          testcase_name="sc_idle_ignores_host_transfer",
+          overview_props={
+              "steptime_ms_average": "50.0",
+              "sc_infeed_ms_average": "5.0",
+              "sc_outfeed_ms_average": "1.0",
+              "sc_idle_ms_average": "4.0",
+              "host_transfer_ms_average": "6.0",
+          },
+          expected_summary={
+              "step_time_ms_average": 50.0,
+              "compute_time_ms_average": 40.0,
+              "compute_percent": 80.0,
+              "infeed_time_ms_average": 5.0,
+              "outfeed_time_ms_average": 1.0,
+              "idle_time_ms_average": 4.0,
+              "idle_percent": 8.0,
+          },
+      ),
+  )
+  def test_get_step_trace_overview_fallback_host_transfer_handling(
+      self, overview_props, expected_summary
+  ):
+    def side_effect(tool_name, *_args, **_kwargs):
+      if tool_name == "overview_page.json":
+        return (None, json.dumps([{"p": overview_props}]).encode("utf-8"))
+      return (None, b"")
+
+    self.mock_client.fetch.side_effect = side_effect
+
+    result = json.loads(get_step_trace_tool.get_step_trace("test_session"))
+
+    summary = result["summary"]
+    self.assertAlmostEqual(
+        summary["step_time_ms_average"],
+        expected_summary["step_time_ms_average"],
+        places=2,
+    )
+    self.assertAlmostEqual(
+        summary["compute_time_ms_average"],
+        expected_summary["compute_time_ms_average"],
+        places=2,
+    )
+    self.assertAlmostEqual(
+        summary["compute_percent"],
+        expected_summary["compute_percent"],
+        places=2,
+    )
+    self.assertAlmostEqual(
+        summary["infeed_time_ms_average"],
+        expected_summary["infeed_time_ms_average"],
+        places=2,
+    )
+    self.assertAlmostEqual(
+        summary["outfeed_time_ms_average"],
+        expected_summary["outfeed_time_ms_average"],
+        places=2,
+    )
+    self.assertAlmostEqual(
+        summary["idle_time_ms_average"],
+        expected_summary["idle_time_ms_average"],
+        places=2,
+    )
+    self.assertAlmostEqual(
+        summary["idle_percent"],
+        expected_summary["idle_percent"],
+        places=2,
+    )
+
   def test_get_step_trace_from_overview_page_fallback_with_step_rows(self):
     def side_effect(tool_name, *_args, **_kwargs):
       if tool_name in ("pod_viewer.json", "input_pipeline.json"):

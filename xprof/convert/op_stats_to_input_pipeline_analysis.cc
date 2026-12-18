@@ -528,14 +528,67 @@ std::string DatasetIntroDoc() {
   return "https://www.tensorflow.org/guide/data";
 }
 
-struct WaitForScV0Breakdown {
-  uint64_t DurationPs() const {
-    return scv0_infeed_duration_ps + scv0_compute_duration_ps;
-  }
+// Selection key for choosing the representative non-SparseCore core for a
+// single step's mutually exclusive breakdown: prefers larger step duration,
+// then larger input wait (TcPlusScV0InfeedDurationPs), then smaller core_id.
+struct CoreSelectionKey {
+  uint64_t duration_ps = 0;
+  uint64_t input_wait_ps = 0;
+  uint32_t core_id = 0;
 
-  uint64_t scv0_infeed_duration_ps = 0;
-  uint64_t scv0_compute_duration_ps = 0;
+  bool IsBetterThan(const CoreSelectionKey& other) const {
+    if (duration_ps != other.duration_ps) {
+      return duration_ps > other.duration_ps;
+    }
+    if (input_wait_ps != other.input_wait_ps) {
+      return input_wait_ps > other.input_wait_ps;
+    }
+    return core_id < other.core_id;
+  }
 };
+
+// Mutually exclusive TPU step-time breakdown components extracted from the
+// non-SparseCore core selected by CoreSelectionKey for a single step.
+struct MaxDurationCoreBreakdown {
+  CoreSelectionKey key;
+  uint64_t tc_compute_ps = 0;
+  uint64_t scv0_compute_ps = 0;
+  uint64_t scv0_infeed_ps = 0;
+  uint64_t tc_infeed_ps = 0;
+  uint64_t tc_outfeed_ps = 0;
+  uint64_t host_transfer_ps = 0;
+  uint64_t tc_idle_ps = 0;
+};
+
+MaxDurationCoreBreakdown ExtractCoreBreakdown(const CoreSelectionKey& key,
+                                              const TpuStepBreakdown& tpu) {
+  const uint64_t scv0_infeed_ps = ScV0InfeedDurationPs(tpu);
+  const uint64_t scv0_compute_ps = ScV0ComputeDurationPs(tpu);
+  const uint64_t tc_infeed_ps = tpu.infeed_duration_ps();
+  const uint64_t tc_outfeed_ps = tpu.host_outfeed_ps();
+  const uint64_t host_transfer_ps = HostSendRecvDurationPs(tpu);
+  // Partition duration_ps directly across the emitted mutually exclusive
+  // fields: trim inconsistent single-core overflow from tc_idle_ps (clamping
+  // at 0) before assigning any remainder to tc_compute_ps.
+  const uint64_t non_idle_wait_ps = scv0_compute_ps + scv0_infeed_ps +
+                                    tc_infeed_ps + tc_outfeed_ps +
+                                    host_transfer_ps;
+  const uint64_t remaining_ps = key.duration_ps > non_idle_wait_ps
+                                    ? key.duration_ps - non_idle_wait_ps
+                                    : 0;
+  const uint64_t tc_idle_ps = std::min(tpu.tc_idle_ps(), remaining_ps);
+  const uint64_t tc_compute_ps = remaining_ps - tc_idle_ps;
+  MaxDurationCoreBreakdown breakdown;
+  breakdown.key = key;
+  breakdown.tc_compute_ps = tc_compute_ps;
+  breakdown.scv0_compute_ps = scv0_compute_ps;
+  breakdown.scv0_infeed_ps = scv0_infeed_ps;
+  breakdown.tc_infeed_ps = tc_infeed_ps;
+  breakdown.tc_outfeed_ps = tc_outfeed_ps;
+  breakdown.host_transfer_ps = host_transfer_ps;
+  breakdown.tc_idle_ps = tc_idle_ps;
+  return breakdown;
+}
 
 struct TcInfeed {
   std::optional<uint32_t> core_id;
@@ -889,13 +942,34 @@ class MinMap {
   absl::flat_hash_map<uint64_t /*id*/, uint64_t /*min*/> min_map_;
 };
 
+// Returns the maximum per-core TensorCore idle duration across non-SparseCore
+// cores in `per_core_step_info`. Reads per-core breakdowns directly so the
+// reattribution ratio tracks the largest per-core idle rather than only the
+// longest-duration core returned by ComputeTpuPerStepDataAcrossCores().
+uint64_t MaxTensorCoreIdlePs(const PerCoreStepInfo& per_core_step_info) {
+  uint64_t max_core_idle_ps = 0;
+  TpuStepBreakdown tpu;
+  GenericStepBreakdown generic;
+  for (const auto& [core_id, step_info] :
+       per_core_step_info.step_info_per_core()) {
+    if (core_id >= kSparseCoreIndexStart) continue;
+    if (step_info.step_breakdown().UnpackTo(&tpu)) {
+      max_core_idle_ps = std::max(max_core_idle_ps, tpu.tc_idle_ps());
+    } else if (step_info.step_breakdown().UnpackTo(&generic)) {
+      if (auto it = generic.category_ps().find(kIdle);
+          it != generic.category_ps().end()) {
+        max_core_idle_ps = std::max(max_core_idle_ps, it->second);
+      }
+    }
+  }
+  return max_core_idle_ps;
+}
+
 // Adjusts idle time to host overhead in step_db for steps in host_step_events.
 // WARNING: HasTpuInfeedOp must be checked before calling this function, as it
 // should only be applied when there is no TPU infeed op.
-void FixTpuStepAnalysis(
-    const StepEvents& host_step_events, StepDatabaseResult& step_db,
-    const tsl::protobuf::Map<uint32_t, tensorflow::profiler::CoreDetails>&
-        core_details_map) {
+void FixTpuStepAnalysis(const StepEvents& host_step_events,
+                        StepDatabaseResult& step_db) {
   for (PerCoreStepInfo& per_core_step_info :
        *(step_db.mutable_step_sequence())) {
     uint32_t step_num = per_core_step_info.step_num();
@@ -914,12 +988,13 @@ void FixTpuStepAnalysis(
     if (total_input_ps == 0) {
       continue;  // no host input events.
     }
-    PerTpuStepDetails tpu_step_data =
-        ComputeTpuPerStepDataAcrossCores(per_core_step_info, core_details_map);
-    double tc_idle_ms = tpu_step_data.tc_idle_time_ms();
+    uint64_t max_core_idle_ps = MaxTensorCoreIdlePs(per_core_step_info);
+    if (max_core_idle_ps == 0) {
+      continue;  // No TC idle time to reattribute to host input.
+    }
     double adjusted_input_ratio =
-        std::min(tsl::profiler::SafeDivide(
-                     tsl::profiler::PicoToMilli(total_input_ps), tc_idle_ms),
+        std::min(static_cast<double>(total_input_ps) /
+                     static_cast<double>(max_core_idle_ps),
                  1.0);
     static const std::string& kInfeedString =
         *new std::string(xla::HloOpcodeString(xla::HloOpcode::kInfeed));
@@ -968,11 +1043,7 @@ PerTpuStepDetails ComputeTpuPerStepDataAcrossCores(
       ComputePerStepAllReduceBreakdownAcrossCores(coreid_stepinfo_map);
 
   tsl::Stat<double> infeed_percent_stats;
-  tsl::Stat<uint64_t> step_stats_in_ps;
-  tsl::Stat<uint64_t> optimal_step_time_ps;
   tsl::Stat<uint64_t> tc_active_time_ps;
-  // Take the average TC outfeed time in result.
-  tsl::Stat<uint64_t> tc_outfeed_time_in_ps;
   tsl::Stat<uint64_t> sc_compute_time_ps;
   tsl::Stat<uint64_t> sc_active_time_ps;
   tsl::Stat<uint64_t> sc_step_stats_in_ps;
@@ -980,11 +1051,10 @@ PerTpuStepDetails ComputeTpuPerStepDataAcrossCores(
   tsl::Stat<uint64_t> sc_infeed_time_in_ps;
   tsl::Stat<uint64_t> sc_idle_time_in_ps;
 
-  tsl::Stat<uint64_t> host_send_recv_time_ps;
-
-  // For the core with the max wait-for-scv0 duration, breakdown to compute and
-  // infeed time.
-  WaitForScV0Breakdown max_wait_for_scv0;
+  // Mutually exclusive breakdown from the non-SparseCore core with the maximum
+  // step duration (breaking ties by larger TcPlusScV0InfeedDurationPs, then
+  // smallest core_id).
+  std::optional<MaxDurationCoreBreakdown> max_duration_core;
 
   TcInfeed max_infeed;
 
@@ -1093,13 +1163,18 @@ PerTpuStepDetails ComputeTpuPerStepDataAcrossCores(
             generic_step_breakdown, step_info.duration_ps(), tpu);
       }
     }
-    step_stats_in_ps.UpdateStat(step_info.duration_ps());
-    if (tpu.wait_for_scv0_duration_ps() > max_wait_for_scv0.DurationPs()) {
-      max_wait_for_scv0.scv0_infeed_duration_ps = ScV0InfeedDurationPs(tpu);
-      max_wait_for_scv0.scv0_compute_duration_ps = ScV0ComputeDurationPs(tpu);
+    if (core_id >= kSparseCoreIndexStart) {
+      continue;
     }
-
-    tc_outfeed_time_in_ps.UpdateStat(tpu.host_outfeed_ps());
+    const uint64_t input_wait_ps = TcPlusScV0InfeedDurationPs(tpu);
+    CoreSelectionKey candidate_key;
+    candidate_key.duration_ps = step_info.duration_ps();
+    candidate_key.input_wait_ps = input_wait_ps;
+    candidate_key.core_id = core_id;
+    if (!max_duration_core.has_value() ||
+        candidate_key.IsBetterThan(max_duration_core->key)) {
+      max_duration_core = ExtractCoreBreakdown(candidate_key, tpu);
+    }
 
     const AllReduceBreakdown& breakdown = all_reduce_breakdown[core_id];
     if (breakdown.DurationPs() > max_all_reduce.DurationPs()) {
@@ -1107,21 +1182,11 @@ PerTpuStepDetails ComputeTpuPerStepDataAcrossCores(
     }
 
     infeed_percent_stats.UpdateStat(
-        100.0 * tsl::profiler::SafeDivide(TcPlusScV0InfeedDurationPs(tpu),
-                                          step_info.duration_ps()));
-    // The optimal step time is the actual step time minus the time tensor
-    // core spends waiting for host or sparsecorev0 (but not other tensor
-    // cores).
-    uint64_t wait_for_host_or_scv0_ps = WaitForHostOrScV0DurationPs(tpu);
-    uint64_t core_optimal_step_ps =
-        step_info.duration_ps() > wait_for_host_or_scv0_ps
-            ? step_info.duration_ps() - wait_for_host_or_scv0_ps
-            : 0;
-    optimal_step_time_ps.UpdateStat(core_optimal_step_ps);
+        100.0 *
+        tsl::profiler::SafeDivide(input_wait_ps, step_info.duration_ps()));
     uint64_t core_tc_active_ps =
         std::min(step_info.duration_ps(), tpu.tc_busy_ps());
     tc_active_time_ps.UpdateStat(core_tc_active_ps);
-    host_send_recv_time_ps.UpdateStat(HostSendRecvDurationPs(tpu));
 
     if (tpu.infeed_duration_ps() > max_infeed.duration_ps) {
       max_infeed.core_id = core_id;
@@ -1129,31 +1194,26 @@ PerTpuStepDetails ComputeTpuPerStepDataAcrossCores(
     }
   }
 
-  if (!tc_outfeed_time_in_ps.empty()) {
-    per_step_data.set_tc_outfeed_time_ms(
-        tsl::profiler::PicoToMilli(tc_outfeed_time_in_ps.avg()));
-  }
-  // The TC compute time is the minimum of the optimal step time across cores.
-  if (!optimal_step_time_ps.empty()) {
+  if (max_duration_core.has_value()) {
     per_step_data.set_tc_compute_time_ms(
-        tsl::profiler::PicoToMilli(optimal_step_time_ps.min()));
+        tsl::profiler::PicoToMilli(max_duration_core->tc_compute_ps));
+    per_step_data.set_scv0_compute_time_ms(
+        tsl::profiler::PicoToMilli(max_duration_core->scv0_compute_ps));
+    per_step_data.set_scv0_infeed_time_ms(
+        tsl::profiler::PicoToMilli(max_duration_core->scv0_infeed_ps));
+    per_step_data.set_tc_infeed_time_ms(
+        tsl::profiler::PicoToMilli(max_duration_core->tc_infeed_ps));
+    per_step_data.set_tc_outfeed_time_ms(
+        tsl::profiler::PicoToMilli(max_duration_core->tc_outfeed_ps));
+    per_step_data.set_host_transfer_ms(
+        tsl::profiler::PicoToMilli(max_duration_core->host_transfer_ps));
+    per_step_data.set_tc_idle_time_ms(
+        tsl::profiler::PicoToMilli(max_duration_core->tc_idle_ps));
   }
   if (!tc_active_time_ps.empty()) {
     per_step_data.set_tc_active_time_ms(
         tsl::profiler::PicoToMilli(tc_active_time_ps.avg()));
   }
-  if (!host_send_recv_time_ps.empty()) {
-    per_step_data.set_host_transfer_ms(
-        tsl::profiler::PicoToMilli(host_send_recv_time_ps.max()));
-  }
-  // TODO(b/153730997): Use the maximum step time.
-  // The infeed time is the step time across cores minus all other times.
-  // Previously, we used the maximum step time but changed to use the minimum
-  // step time to work around b/153730997.
-  // Uses the max TC infeed duration across cores as the step's TC infeed
-  // duration.
-  per_step_data.set_tc_infeed_time_ms(
-      tsl::profiler::PicoToMilli(max_infeed.duration_ps));
   if (max_infeed.core_id.has_value()) {
     per_step_data.set_coreid_max_infeed_time(max_infeed.core_id.value());
     if (core_details_map.contains(max_infeed.core_id.value())) {
@@ -1162,22 +1222,6 @@ PerTpuStepDetails ComputeTpuPerStepDataAcrossCores(
       per_step_data.set_max_infeed_time_core_name(absl::StrCat(
           core_details.hostname(), ":", core_details.device_ordinal()));
     }
-  }
-
-  per_step_data.set_scv0_compute_time_ms(
-      tsl::profiler::PicoToMilli(max_wait_for_scv0.scv0_compute_duration_ps));
-  per_step_data.set_scv0_infeed_time_ms(
-      tsl::profiler::PicoToMilli(max_wait_for_scv0.scv0_infeed_duration_ps));
-
-  // The TC idle time is the time TC spends waiting for the host but not
-  // waiting for input.
-  if (!step_stats_in_ps.empty()) {
-    per_step_data.set_tc_idle_time_ms(
-        tsl::profiler::PicoToMilli(step_stats_in_ps.min()) -
-        NonIdleTimeMs(per_step_data));
-  }
-  if (per_step_data.tc_idle_time_ms() < 0) {
-    per_step_data.set_tc_idle_time_ms(0);
   }
 
   per_step_data.set_all_reduce_compute_time_ms(
@@ -1287,37 +1331,30 @@ bool HasTpuInfeedOp(const FlatOpMetricsDb& flat_op_metrics_db) {
 }
 
 template <typename OpMetricsDbType>
-void MayFixTpuStepAnalysisImpl(
-    const StepEvents& host_step_events,
-    const OpMetricsDbType& device_op_metrics_db, StepDatabaseResult& step_db,
-    const tsl::protobuf::Map<uint32_t, tensorflow::profiler::CoreDetails>&
-        core_details_map) {
+void MayFixTpuStepAnalysisImpl(const StepEvents& host_step_events,
+                               const OpMetricsDbType& device_op_metrics_db,
+                               StepDatabaseResult& step_db) {
   if (HasTpuInfeedOp(device_op_metrics_db)) return;
 
-  FixTpuStepAnalysis(host_step_events, step_db, core_details_map);
+  FixTpuStepAnalysis(host_step_events, step_db);
 }
 
-void MayFixTpuStepAnalysis(
-    const StepEvents& host_step_events, const OpMetricsDb& device_op_metrics_db,
-    StepDatabaseResult& step_db,
-    const tsl::protobuf::Map<uint32_t, tensorflow::profiler::CoreDetails>&
-        core_details_map) {
-  MayFixTpuStepAnalysisImpl(host_step_events, device_op_metrics_db, step_db,
-                            core_details_map);
+void MayFixTpuStepAnalysis(const StepEvents& host_step_events,
+                           const OpMetricsDb& device_op_metrics_db,
+                           StepDatabaseResult& step_db) {
+  MayFixTpuStepAnalysisImpl(host_step_events, device_op_metrics_db, step_db);
 }
 
-void MayFixTpuStepAnalysis(
-    const StepEvents& host_step_events,
-    const FlatOpMetricsDb& flat_op_metrics_db, StepDatabaseResult& step_db,
-    const tsl::protobuf::Map<uint32_t, tensorflow::profiler::CoreDetails>&
-        core_details_map) {
-  MayFixTpuStepAnalysisImpl(host_step_events, flat_op_metrics_db, step_db,
-                            core_details_map);
+void MayFixTpuStepAnalysis(const StepEvents& host_step_events,
+                           const FlatOpMetricsDb& flat_op_metrics_db,
+                           StepDatabaseResult& step_db) {
+  MayFixTpuStepAnalysisImpl(host_step_events, flat_op_metrics_db, step_db);
 }
 
 TpuBottleneckAnalysis ComputeTpuBottleneckAnalysis(
     bool all_cores_profiled, const InputPipelineAnalysisResult& result) {
   double total_step_time_ms = 0;
+  double total_compute_time_ms = 0;
   double total_infeed_time_ms = 0;
   double total_tc_outfeed_time_ms = 0;
   double total_scv0_compute_time_ms = 0;
@@ -1334,7 +1371,8 @@ TpuBottleneckAnalysis ComputeTpuBottleneckAnalysis(
       DCHECK(false);
       return analysis;
     }
-    total_step_time_ms += StepTimeMs(details);
+    total_step_time_ms += TpuStepDurationMs(details);
+    total_compute_time_ms += ComputeTimeMs(details);
     total_infeed_time_ms += InfeedTimeMs(details);
     total_tc_outfeed_time_ms += details.tc_outfeed_time_ms();
     total_scv0_compute_time_ms += details.scv0_compute_time_ms();
@@ -1392,8 +1430,7 @@ TpuBottleneckAnalysis ComputeTpuBottleneckAnalysis(
   ScV0Analysis(scv0_percent, &scv0_classification, &scv0_statement);
 
   // compute_percent includes both TC and ScV0 compute.
-  double compute_percent = std::max(
-      0.0, 100.0 - infeed_percent - tc_outfeed_percent - tc_idle_percent);
+  double compute_percent = 100.0 * total_compute_time_ms / total_step_time_ms;
 
   analysis.set_compute_percent(compute_percent);
   analysis.set_input_percent(infeed_percent);
@@ -1997,8 +2034,7 @@ DataTable GenerateTpuInputPipelineAnalysisDataTable(
     std::string tooltip = absl::StrCat(
         "step ", details.step_number(),
         ":\nTime waiting for input data = ", ThreeDigits(InfeedTimeMs(details)),
-        " ms, Step time = ",
-        ThreeDigits(StepTimeMs(details) - AllReduceTimeMs(details)), " ms");
+        " ms, Step time = ", ThreeDigits(TpuStepDurationMs(details)), " ms");
     TableRow* row = data_table.AddRow();
     row->AddTextCell(absl::StrCat(details.step_number()));
     row->AddNumberCell(details.tc_compute_time_ms());

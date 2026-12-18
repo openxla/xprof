@@ -56,8 +56,17 @@ using PerCoreAllReduceBreakdown =
 PerCoreAllReduceBreakdown ComputePerStepAllReduceBreakdownAcrossCores(
     const PerCoreStepInfo& coreid_stepinfo_map);
 
-// Computes the fields in PerStepData by considering the different StepInfos
-// of the same step across cores.
+// Aggregates per-core step breakdowns for a single TPU step into
+// PerTpuStepDetails. The mutually exclusive step-time breakdown components
+// (tc_compute_time_ms, scv0_compute_time_ms, scv0_infeed_time_ms,
+// tc_infeed_time_ms, tc_outfeed_time_ms, host_transfer_ms, and
+// tc_idle_time_ms) are taken from the non-SparseCore core with the maximum
+// step duration (breaking ties by larger TC + SCv0 input wait, then smallest
+// core_id), so they reflect a single core and match ComputeStepTimeSummaryInMs
+// without attributing cross-core skew to idle time. Cross-core summary fields
+// (tc_active_time_ms, coreid_max_infeed_time, max_infeed_time_core_name,
+// infeed_percent_*, overlapping all-reduce fields, and SparseCore fields)
+// continue to aggregate across cores.
 PerTpuStepDetails ComputeTpuPerStepDataAcrossCores(
     const PerCoreStepInfo& coreid_stepinfo_map,
     const tsl::protobuf::Map<uint32_t, tensorflow::profiler::CoreDetails>&
@@ -88,15 +97,13 @@ InputPipelineAnalysisRecommendation GenerateRecommendation();
 // For TPU, we may have mis-regarded some host overhead as idle time.
 // This function checks if this is the case using host_step_events. If this is,
 // it will do the correction in op_stats.
-void MayFixTpuStepAnalysis(
-    const StepEvents& host_step_events, const OpMetricsDb& device_op_metrics_db,
-    StepDatabaseResult& step_db,
-    const tsl::protobuf::Map<uint32_t, CoreDetails>& core_details_map);
+void MayFixTpuStepAnalysis(const StepEvents& host_step_events,
+                           const OpMetricsDb& device_op_metrics_db,
+                           StepDatabaseResult& step_db);
 
-void MayFixTpuStepAnalysis(
-    const StepEvents& host_step_events,
-    const FlatOpMetricsDb& flat_op_metrics_db, StepDatabaseResult& step_db,
-    const tsl::protobuf::Map<uint32_t, CoreDetails>& core_details_map);
+void MayFixTpuStepAnalysis(const StepEvents& host_step_events,
+                           const FlatOpMetricsDb& flat_op_metrics_db,
+                           StepDatabaseResult& step_db);
 
 // Returns a struct that describes the performance bottleneck of the
 // program executed on TPU.

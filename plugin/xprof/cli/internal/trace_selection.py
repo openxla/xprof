@@ -196,16 +196,21 @@ def format_step_time_warning(
   host_phrase = (
       f"all {num_hosts} hosts" if num_hosts is not None else "all hosts"
   )
-  idle_clause = ""
+  breakdown_sentence = ""
   if "steptime_ms_average" in fields:
-    idle_clause = (
-        ", while TPU breakdown averages such as tc_idle_ms_average use the"
-        " per-step minimum across all cores on all hosts, which can mask a"
-        " single-host straggler"
+    breakdown_sentence = (
+        " Mutually exclusive TPU breakdown fields (TensorCore compute,"
+        " SparseCoreV0 compute/infeed, tc_infeed_ms_average,"
+        " tc_outfeed_ms_average, host_transfer_ms_average, and"
+        " tc_idle_ms_average) are taken from the single non-SparseCore core"
+        f" with the maximum duration on each step across {host_phrase}"
+        " (breaking ties by larger input wait, then smallest core ID), rather"
+        " than from a cross-host mean or a fixed host."
     )
   return (
       f"{prefix} the per-step maximum across all non-SparseCore cores on"
-      f" {host_phrase}, not a per-host value or cross-host mean{idle_clause}."
+      f" {host_phrase}, not a per-host value or cross-host mean."
+      f"{breakdown_sentence}"
       " Inspect per_host_step_time_ms or run once per host with --host=<name>"
       " for per-host step time. get_step_trace averages per-core step times"
       " across hosts when pod_viewer data is available, but falls back to"
@@ -220,13 +225,11 @@ def add_step_time_scope(
         "steptime_ms_standard_deviation",
     ),
 ) -> dict[str, Any]:
-  """Marks the step-time fields of a merged multi-trace result.
+  """Marks the step-time fields of a merged multi-trace capture.
 
-  In the XProf all-hosts view, `ComputeStepTimeSummaryInMs` takes each step's
-  duration from the slowest non-SparseCore core across all hosts, while TPU
-  per-step breakdown averages (`tc_idle_ms_average`) use the minimum step
-  duration across all cores on all hosts. For a combined capture, this adds
-  `step_time_scope` and a tool-specific warning. Other captures are returned
+  For a combined capture covering at least two traces with non-empty `fields`,
+  sets `step_time_scope` to `"per_step_max_across_hosts"` and appends the
+  warning built by `format_step_time_warning`. Other captures are returned
   unchanged.
 
   Args:

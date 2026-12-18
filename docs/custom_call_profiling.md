@@ -2,9 +2,12 @@
 
 XLA Custom Calls allow you to execute custom kernels or operations that are not
 natively supported by XLA. To gain visibility into the performance of these
-custom calls within the [Trace Viewer](trace_viewer.md), you can use specific
-XLA flags to enable detailed tracing and LLO (Low-Level Optimizer) debug
-information.
+custom calls within the [Trace Viewer](trace_viewer.md) and static
+[Kernel Viewer](kernel_viewer.md), you can use specific XLA flags to enable
+detailed tracing and LLO (Low-Level Optimizer) debug information. For an
+overview of how Kernel Viewer, runtime LLO tracing, and fine-grained performance
+counters work together, see
+[Kernel Profiling and Visibility](kernel_profiling_and_visibility.md).
 
 > **Requires `xprof >= 2.24.0`**: Low Level Optimizer (LLO) analysis and
 > custom call profiling, including the CLI analysis tools (`get_kernel_stats`,

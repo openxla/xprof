@@ -56,12 +56,16 @@ toc:
     path: /xprof/xprof_demo
   - title: Capturing profiles
     path: /xprof/capturing_profiles
-  - title: Custom Call Profiling
-    path: /xprof/custom_call_profiling
+  - title: Kernel profiling and visibility
+    section:
+    - title: Overview
+      path: /xprof/kernel_profiling_and_visibility
+    - title: Custom Call Profiling (Runtime LLO Tracing)
+      path: /xprof/custom_call_profiling
+    - title: Fine-Grained Performance Counters
+      path: /xprof/kernel-profiling
   - title: Tracking Tensor Lifetimes and Identifying Memory Leaks
     path: /xprof/memory_leaks
-  - title: XProf Kernel User Guide
-    path: /xprof/kernel-profiling
 - title: Framework-specific profiling
   section:
   - title: JAX

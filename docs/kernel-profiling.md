@@ -1,18 +1,18 @@
-# XProf Kernel User Guide
+# Fine-Grained Performance Counters
 
-XProf Kernel is a product suite designed for Pallas Kernel authoring and
-performance optimization. It enhances visibility and understanding of
-"custom-calls" runtime performance—areas that typically remain "black boxes"
-within XProf event tracing.
+Fine-grained runtime performance counters expose hardware activity inside Pallas
+kernels and XLA custom calls—areas that otherwise appear as opaque blocks in
+XProf traces.
 
-XProf currently offers features like
-[custom call profiling](./custom_call_profiling.md), which traces static TPU
-bundles to link Low-level Optimizer (LLO) instructions back to traced events.
-While this provides lightweight tracing, it lacks visibility into the detailed
-runtime behavior of various TPU components. XProf Kernel fills this gap by
-enabling the profiling of fine-grained runtime performance counters. This guide
-explains how to trigger, collect, and visualize these counters in a time-series
-format within the Trace Viewer.
+XProf also offers static schedule visualization in the
+[Kernel Viewer](kernel_viewer.md) and runtime instruction tracing via
+[Custom Call Profiling](custom_call_profiling.md) (see
+[Kernel Profiling and Visibility](kernel_profiling_and_visibility.md) for how
+all three features fit together). While static schedules show compiled bundles
+and runtime LLO tracing records which instructions executed, neither directly
+measures runtime hardware stalls across TPU components. This guide explains how
+to trigger, collect, and visualize fine-grained runtime performance counters in
+a time-series format within the Trace Viewer.
 
 > **Note:** This advanced feature is available for Ironwood (TPU7x) and
 > subsequent versions.

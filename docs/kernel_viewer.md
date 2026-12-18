@@ -109,6 +109,7 @@ top bar to replay it anytime.
 
 ## Related Documentation
 
+*   [Kernel Profiling and Visibility](kernel_profiling_and_visibility.md)
 *   [Custom Call Profiling](custom_call_profiling.md)
 *   [Fine-Grained Performance Counters](kernel-profiling.md)
 *   [Trace Viewer](trace_viewer.md)

@@ -59,6 +59,7 @@ from tests.ui.sxs_diff_engine import waypoint_names
 from tests.ui.sxs_diff_engine import WaypointDiff
 from tests.ui.sxs_report_generator import generate_sxs_html_report
 from tests.ui.sxs_report_generator import publish_report_artifact
+from tests.ui.test_user_journeys import ActionType
 from tests.ui.test_user_journeys import dispatch_action
 from tests.ui.test_user_journeys import JOURNEY_SCENARIOS
 from tests.ui.test_user_journeys import JourneyScenario
@@ -264,7 +265,14 @@ def _walk_journey(
             page.locator(f":is({step.expected_selector}):visible").first
         ).to_be_visible(timeout=20000)
         step_name = names[idx]
-        captures.append(capture_waypoint(page, recorder, step_name))
+        captures.append(
+            capture_waypoint(
+                page,
+                recorder,
+                step_name,
+                reset_pointer=step.action != ActionType.HOVER_KERNEL_EVENT,
+            )
+        )
         print(f"  [{scenario.id}] Captured {step_name}", flush=True)
 
     if assert_browser_clean:

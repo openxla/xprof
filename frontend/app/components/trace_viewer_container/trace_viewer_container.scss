@@ -1519,33 +1519,30 @@ button.overflow-menu-btn.mat-mdc-icon-button {
       color: var(--mat-sys-on-surface);
     }
 
-    .split-area-left {
-      box-sizing: border-box;
-      padding: 4px;
-      overflow: visible;
-      // Prevent flex child intrinsic width from forcing the container to widen.
-      min-width: 0;
-
-      .split-area-inner {
-        background-color: var(--mat-sys-surface);
-        // Drop the top padding so the sticky "Event details" title (a
-        // descendant) can sit flush against the top edge of this scroll
-        // container.
-        padding-top: 0;
-      }
-    }
-
+    .split-area-left,
     .split-area-right {
       box-sizing: border-box;
       padding: 4px;
-      overflow: visible;
-      // Prevent flex child intrinsic width from forcing the container to widen.
+      // Override angular-split's default overflow-y: auto so .split-area-inner
+      // owns scrolling without a duplicate outer scrollbar, and clamp flex/grid
+      // automatic minimum sizing so CSS Grid (angular-split v18+) does not
+      // expand the 1fr row to full content height.
+      overflow: hidden;
       min-width: 0;
+      min-height: 0;
+    }
 
-      .split-area-inner {
-        background-color: var(--mat-sys-surface-container);
-        padding: 8px;
-      }
+    .split-area-left .split-area-inner {
+      background-color: var(--mat-sys-surface);
+      // Drop the top padding so the sticky "Event details" title (a
+      // descendant) can sit flush against the top edge of this scroll
+      // container.
+      padding-top: 0;
+    }
+
+    .split-area-right .split-area-inner {
+      background-color: var(--mat-sys-surface-container);
+      padding: 8px;
     }
 
     .split-area-inner {

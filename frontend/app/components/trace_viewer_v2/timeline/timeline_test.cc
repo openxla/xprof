@@ -13452,6 +13452,222 @@ TEST_F(TimelineClickOrDragTest,
   EXPECT_EQ(timeline_.selected_event_index(), 0);
 }
 
+// Fixture for undoing user edits to selected time ranges.
+class TimelineTimeRangeUndoTest : public TimelineClickOrDragTest {
+ protected:
+  void PressKeyM() {
+    ImGuiIO& io = ImGui::GetIO();
+    io.AddKeyEvent(ImGuiKey_M, true);
+    SimulateFrame();
+    io.AddKeyEvent(ImGuiKey_M, false);
+    SimulateFrame();
+  }
+
+  // Drags a new time range from `start_time` to `end_time` in Measure mode.
+  void DragTimeRange(Microseconds start_time, Microseconds end_time) {
+    timeline_.set_mouse_mode(MouseMode::kTiming);
+    const ImVec2 from(TimeToX(start_time), kRulerHeight + 10.0f);
+    const ImVec2 to(TimeToX(end_time), kRulerHeight + 10.0f);
+    PressMoveRelease({from, to});
+  }
+};
+
+TEST_F(TimelineTimeRangeUndoTest, UndoWithoutEditsReturnsFalse) {
+  EXPECT_FALSE(timeline_.UndoSelectedTimeRangeEdit());
+}
+
+TEST_F(TimelineTimeRangeUndoTest, UndoRemovesRangeAddedByDrag) {
+  timeline_.SetVisibleRange({0.0, 165.5});
+  timeline_.set_data_time_range({0.0, 165.5});
+  SimulateFrame();
+
+  DragTimeRange(10.0, 30.0);
+  ASSERT_EQ(timeline_.selected_time_ranges().size(), 1);
+
+  EXPECT_TRUE(timeline_.UndoSelectedTimeRangeEdit());
+  EXPECT_THAT(timeline_.selected_time_ranges(), IsEmpty());
+  EXPECT_FALSE(timeline_.UndoSelectedTimeRangeEdit());
+}
+
+TEST_F(TimelineTimeRangeUndoTest, UndoRequestsRedrawOnlyWhenItRestoresRanges) {
+  timeline_.SetVisibleRange({0.0, 165.5});
+  timeline_.set_data_time_range({0.0, 165.5});
+  SimulateFrame();
+  int redraw_calls = 0;
+  timeline_.set_redraw_callback([&redraw_calls]() { ++redraw_calls; });
+
+  // Nothing to undo: no redraw is requested.
+  EXPECT_FALSE(timeline_.UndoSelectedTimeRangeEdit());
+  EXPECT_EQ(redraw_calls, 0);
+
+  DragTimeRange(10.0, 30.0);
+  ASSERT_EQ(timeline_.selected_time_ranges().size(), 1);
+  redraw_calls = 0;
+
+  EXPECT_TRUE(timeline_.UndoSelectedTimeRangeEdit());
+  EXPECT_GT(redraw_calls, 0);
+}
+
+TEST_F(TimelineTimeRangeUndoTest, UndoDuringRangeDragDiscardsRangeInProgress) {
+  timeline_.SetVisibleRange({0.0, 165.5});
+  timeline_.set_data_time_range({0.0, 165.5});
+  SimulateFrame();
+
+  DragTimeRange(10.0, 30.0);
+  ASSERT_EQ(timeline_.selected_time_ranges().size(), 1);
+
+  // Start dragging a second range and undo before releasing the button.
+  ImGuiIO& io = ImGui::GetIO();
+  const float row_y = kRulerHeight + 10.0f;
+  io.AddMousePosEvent(TimeToX(50.0), row_y);
+  SimulateFrame();
+  io.AddMouseButtonEvent(0, true);
+  SimulateFrame();
+  io.AddMousePosEvent(TimeToX(70.0), row_y);
+  SimulateFrame();
+
+  EXPECT_TRUE(timeline_.UndoSelectedTimeRangeEdit());
+  EXPECT_THAT(timeline_.selected_time_ranges(), IsEmpty());
+
+  // The rest of the gesture does not add the range that was being dragged.
+  io.AddMousePosEvent(TimeToX(90.0), row_y);
+  SimulateFrame();
+  io.AddMouseButtonEvent(0, false);
+  SimulateFrame();
+  EXPECT_THAT(timeline_.selected_time_ranges(), IsEmpty());
+  EXPECT_FALSE(timeline_.UndoSelectedTimeRangeEdit());
+}
+
+TEST_F(TimelineTimeRangeUndoTest, UndoRestoresRangeClosedByDeleteButton) {
+  const ImVec2 button_center = SelectTimeRangeAndGetDeleteButtonCenter();
+  timeline_.AddSelectedTimeRange({40.0, 60.0});
+  SimulateFrame();
+
+  Click(button_center);
+  ASSERT_THAT(timeline_.selected_time_ranges(),
+              ElementsAre(TimeRange{40.0, 60.0}));
+
+  EXPECT_TRUE(timeline_.UndoSelectedTimeRangeEdit());
+  EXPECT_THAT(timeline_.selected_time_ranges(),
+              ElementsAre(TimeRange{5.0, 25.0}, TimeRange{40.0, 60.0}));
+}
+
+TEST_F(TimelineTimeRangeUndoTest, UndoReversesShiftClickToggleAddAndRemove) {
+  SetThreadWithEvent(/*start=*/40.0, /*duration=*/20.0);
+  const float row_y = SelectTimeRangeAndGetFirstRowY();
+  const ImVec2 pos(TimeToX(50.0), row_y);
+
+  // Shift+click adds the event's range.
+  ImGui::GetIO().AddKeyEvent(ImGuiMod_Shift, true);
+  PressMoveRelease({pos, pos});
+  ASSERT_THAT(timeline_.selected_time_ranges(),
+              ElementsAre(TimeRange{5.0, 25.0}, TimeRange{40.0, 60.0}));
+
+  // A second Shift+click removes it.
+  PressMoveRelease({pos, pos});
+  ImGui::GetIO().AddKeyEvent(ImGuiMod_Shift, false);
+  ASSERT_THAT(timeline_.selected_time_ranges(),
+              ElementsAre(TimeRange{5.0, 25.0}));
+
+  // First undo brings it back; second undo removes it again.
+  EXPECT_TRUE(timeline_.UndoSelectedTimeRangeEdit());
+  EXPECT_THAT(timeline_.selected_time_ranges(),
+              ElementsAre(TimeRange{5.0, 25.0}, TimeRange{40.0, 60.0}));
+
+  EXPECT_TRUE(timeline_.UndoSelectedTimeRangeEdit());
+  EXPECT_THAT(timeline_.selected_time_ranges(),
+              ElementsAre(TimeRange{5.0, 25.0}));
+}
+
+TEST_F(TimelineTimeRangeUndoTest, UndoReversesKeyMToggleAndClearAll) {
+  SetThreadWithEvent(/*start=*/40.0, /*duration=*/20.0);
+  timeline_.SetVisibleRange({0.0, 165.5});
+  timeline_.set_data_time_range({0.0, 165.5});
+  timeline_.AddSelectedTimeRange({5.0, 25.0});
+  timeline_.set_selected_event_index_for_test(0);
+  SimulateFrame();
+
+  // Key M with event selected adds [40, 60].
+  PressKeyM();
+  ASSERT_THAT(timeline_.selected_time_ranges(),
+              ElementsAre(TimeRange{5.0, 25.0}, TimeRange{40.0, 60.0}));
+
+  // Key M with nothing selected clears all ranges.
+  timeline_.set_selected_event_index_for_test(-1);
+  PressKeyM();
+  ASSERT_THAT(timeline_.selected_time_ranges(), IsEmpty());
+
+  // Pressing M again when empty adds no extra undo step.
+  PressKeyM();
+
+  EXPECT_TRUE(timeline_.UndoSelectedTimeRangeEdit());
+  EXPECT_THAT(timeline_.selected_time_ranges(),
+              ElementsAre(TimeRange{5.0, 25.0}, TimeRange{40.0, 60.0}));
+
+  EXPECT_TRUE(timeline_.UndoSelectedTimeRangeEdit());
+  EXPECT_THAT(timeline_.selected_time_ranges(),
+              ElementsAre(TimeRange{5.0, 25.0}));
+  EXPECT_FALSE(timeline_.UndoSelectedTimeRangeEdit());
+}
+
+TEST_F(TimelineTimeRangeUndoTest, HeldKeyMRecordsOnlySingleUndoStep) {
+  SetThreadWithEvent(/*start=*/40.0, /*duration=*/20.0);
+  timeline_.SetVisibleRange({0.0, 165.5});
+  timeline_.set_data_time_range({0.0, 165.5});
+  timeline_.set_selected_event_index_for_test(0);
+  SimulateFrame();
+
+  ImGuiIO& io = ImGui::GetIO();
+  io.AddKeyEvent(ImGuiKey_M, true);
+  for (int frame = 0; frame < 10; ++frame) SimulateFrame();
+  io.AddKeyEvent(ImGuiKey_M, false);
+  SimulateFrame();
+
+  EXPECT_THAT(timeline_.selected_time_ranges(),
+              ElementsAre(TimeRange{40.0, 60.0}));
+  EXPECT_TRUE(timeline_.UndoSelectedTimeRangeEdit());
+  EXPECT_THAT(timeline_.selected_time_ranges(), IsEmpty());
+  EXPECT_FALSE(timeline_.UndoSelectedTimeRangeEdit());
+}
+
+TEST_F(TimelineTimeRangeUndoTest, UndoKeepsAtMost50Edits) {
+  SetThreadWithEvent(/*start=*/40.0, /*duration=*/20.0);
+  timeline_.SetVisibleRange({0.0, 165.5});
+  timeline_.set_data_time_range({0.0, 165.5});
+  timeline_.set_selected_event_index_for_test(0);
+  SimulateFrame();
+
+  // 51 toggles: odd counts leave [40, 60] present, even counts empty.
+  for (int i = 0; i < 51; ++i) {
+    PressKeyM();
+  }
+  ASSERT_THAT(timeline_.selected_time_ranges(),
+              ElementsAre(TimeRange{40.0, 60.0}));
+
+  for (int i = 0; i < 50; ++i) {
+    EXPECT_TRUE(timeline_.UndoSelectedTimeRangeEdit()) << "step " << i;
+  }
+  EXPECT_FALSE(timeline_.UndoSelectedTimeRangeEdit());
+  // The oldest edit (adding [40, 60] from empty) was dropped, so the state
+  // after 50 undos is right after edit #1: [40, 60] is still present.
+  EXPECT_THAT(timeline_.selected_time_ranges(),
+              ElementsAre(TimeRange{40.0, 60.0}));
+}
+
+TEST_F(TimelineTimeRangeUndoTest, ResetForNewDatasetClearsUndoHistory) {
+  timeline_.SetVisibleRange({0.0, 165.5});
+  timeline_.set_data_time_range({0.0, 165.5});
+  SimulateFrame();
+
+  DragTimeRange(10.0, 30.0);
+  ASSERT_EQ(timeline_.selected_time_ranges().size(), 1);
+
+  timeline_.ResetForNewDataset();
+
+  EXPECT_FALSE(timeline_.UndoSelectedTimeRangeEdit());
+  EXPECT_THAT(timeline_.selected_time_ranges(), IsEmpty());
+}
+
 // Fixture for the history of visited views. The clock of the timeline only
 // advances when a test lets the user stay on a view.
 class TimelineViewHistoryTest : public RealTimelineImGuiFixture {

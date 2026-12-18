@@ -4504,6 +4504,7 @@ void Timeline::ResetForNewDataset() {
 
   // Time-range selection, bookmarks and in-progress interaction.
   selected_time_ranges_.clear();
+  time_range_undo_stack_.clear();
   current_selected_time_range_.reset();
   time_range_resizing_state_.reset();
   bookmarks_.clear();
@@ -8944,7 +8945,7 @@ bool Timeline::HandleKeyboard() {
   }
 
   // Mark interest range ('m')
-  if (ImGui::IsKeyPressed(ImGuiKey_M)) {
+  if (ImGui::IsKeyPressed(ImGuiKey_M, /*repeat=*/false)) {
     const std::optional<TimeRange> target_range = GetSelectionTimeRange();
     if (target_range.has_value()) {
       ToggleSelectedTimeRange(*target_range);
@@ -9438,13 +9439,35 @@ bool Timeline::HandleSelectionOrTimeRangeAddition() {
   return false;
 }
 
+void Timeline::RecordTimeRangeUndoState() {
+  if (time_range_undo_stack_.size() == kMaxTimeRangeUndoSteps) {
+    time_range_undo_stack_.pop_front();
+  }
+  time_range_undo_stack_.push_back(selected_time_ranges_);
+}
+
+bool Timeline::UndoSelectedTimeRangeEdit() {
+  if (time_range_undo_stack_.empty()) return false;
+  selected_time_ranges_ = std::move(time_range_undo_stack_.back());
+  time_range_undo_stack_.pop_back();
+  if (time_range_resizing_state_.has_value() ||
+      current_selected_time_range_.has_value() ||
+      (is_selecting_ && mouse_mode_ != MouseMode::kSelect)) {
+    CancelActiveMouseInteraction();
+  }
+  if (redraw_callback_) redraw_callback_();
+  return true;
+}
+
 void Timeline::AppendSelectedTimeRange(const TimeRange& range) {
+  RecordTimeRangeUndoState();
   selected_time_ranges_.push_back(range);
 }
 
 bool Timeline::RemoveSelectedTimeRange(const TimeRange& range) {
   auto it = absl::c_find(selected_time_ranges_, range);
   if (it == selected_time_ranges_.end()) return false;
+  RecordTimeRangeUndoState();
   selected_time_ranges_.erase(it);
   return true;
 }
@@ -9455,7 +9478,11 @@ void Timeline::ToggleSelectedTimeRange(const TimeRange& range) {
   }
 }
 
-void Timeline::ClearSelectedTimeRanges() { selected_time_ranges_.clear(); }
+void Timeline::ClearSelectedTimeRanges() {
+  if (selected_time_ranges_.empty()) return;
+  RecordTimeRangeUndoState();
+  selected_time_ranges_.clear();
+}
 
 ImRect Timeline::GetTimelineArea() const {
   const ImVec2 window_pos = ImGui::GetWindowPos();

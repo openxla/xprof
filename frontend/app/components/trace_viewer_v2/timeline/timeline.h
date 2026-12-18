@@ -6,6 +6,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <iterator>
 #include <limits>
 #include <list>
@@ -1135,9 +1136,14 @@ class Timeline {
     clock_ = std::move(clock);
   }
 
+  // Appends a range directly without recording undo history or emitting change
+  // events; intended for tests.
   void AddSelectedTimeRange(const TimeRange& range) {
     selected_time_ranges_.push_back(range);
   }
+  // Undoes the last user edit to `selected_time_ranges_` (adding, closing, or
+  // clearing ranges). Returns false if there is no edit to undo.
+  bool UndoSelectedTimeRangeEdit();
   const std::vector<TimeRange>& selected_time_ranges() const {
     return selected_time_ranges_;
   }
@@ -2758,6 +2764,7 @@ class Timeline {
   bool HandleSelectionOrTimeRangeAddition();
 
   // Helpers that mutate `selected_time_ranges_` in response to user actions.
+  void RecordTimeRangeUndoState();
   void AppendSelectedTimeRange(const TimeRange& range);
   bool RemoveSelectedTimeRange(const TimeRange& range);
   void ToggleSelectedTimeRange(const TimeRange& range);
@@ -3551,7 +3558,12 @@ class Timeline {
   // The index of the event to scroll to in the next Draw call.
   int event_index_to_scroll_to_ = -1;
 
+  // The maximum number of edits to `selected_time_ranges_` that can be undone.
+  static constexpr size_t kMaxTimeRangeUndoSteps = 50;
   std::vector<TimeRange> selected_time_ranges_;
+  // Snapshots of `selected_time_ranges_` taken before each user edit, oldest
+  // first.
+  std::deque<std::vector<TimeRange>> time_range_undo_stack_;
   std::vector<Microseconds> bookmarks_;
 
   std::optional<ImVec2> selection_start_pos_;

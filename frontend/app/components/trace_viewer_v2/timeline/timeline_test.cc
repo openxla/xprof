@@ -5407,163 +5407,186 @@ TEST_F(MockTimelineImGuiFixture, HandleMouseRelease_WithoutMouseDown) {
 }
 
 TEST_F(MockTimelineImGuiFixture, HandleMouseRelease_SmallDragThreshold) {
-  timeline_.set_bookmarks_enabled(true);
-  timeline_.set_data_time_range({0.0, 1000.0});
-  timeline_.SetVisibleRange({0.0, 1000.0});
-  ImGuiIO& io = ImGui::GetIO();
-
-  // Case 1: Exact threshold (5px -> distance_squared 25)
-  io.MousePos = ImVec2(GetTimelineStartX() + 100.0f, 50.0f);
-  io.AddMouseButtonEvent(0, true);
-  SimulateFrame();
-
-  // Drag by exactly 5px
-  io.AddMousePosEvent(GetTimelineStartX() + 105.0f, 50.0f);
-  SimulateFrame();
-
-  io.AddKeyEvent(ImGuiMod_Ctrl, true);
-  io.AddMouseButtonEvent(0, false);
-  SimulateFrame();
-
-  // Distance is 5, threshold is <= 25, so this is a click.
-  EXPECT_FALSE(timeline_.bookmarks().empty());
-  timeline_.RemoveBookmark(timeline_.bookmarks()[0]);
-
-  // Case 2: Just above threshold
-  io.MousePos = ImVec2(GetTimelineStartX() + 100.0f, 50.0f);
-  io.AddMouseButtonEvent(0, true);
-  SimulateFrame();
-
-  io.AddMousePosEvent(GetTimelineStartX() + 110.0f,
-                      60.0f);  // 10px drag each way
-  SimulateFrame();
-
-  io.AddKeyEvent(ImGuiMod_Ctrl, true);
-  io.AddMouseButtonEvent(0, false);
-  SimulateFrame();
-
-  // Distance > 5, not a click.
-  EXPECT_TRUE(timeline_.bookmarks().empty());
-
-  io.AddKeyEvent(ImGuiMod_Ctrl, false);
-}
-
-TEST_F(MockTimelineImGuiFixture, AddBookmark_CtrlClick) {
-  timeline_.set_bookmarks_enabled(true);
-  timeline_.set_data_time_range({0.0, 1000.0});
-  timeline_.SetVisibleRange({0.0, 1000.0});
-  ImGuiIO& io = ImGui::GetIO();
-
-  // Click at some X in timeline area.
-  float click_x = GetTimelineStartX() + 100.0f;
-  io.MousePos = ImVec2(click_x, 50.0f);
-  io.AddMouseButtonEvent(0, true);
-  SimulateFrame();
-
-  io.AddKeyEvent(ImGuiMod_Ctrl, true);
-  io.AddMouseButtonEvent(0, false);
-  SimulateFrame();
-
-  EXPECT_FALSE(timeline_.bookmarks().empty());
-}
-
-TEST_F(MockTimelineImGuiFixture, AddBookmark_MetaClick) {
-  timeline_.set_bookmarks_enabled(true);
-  timeline_.set_data_time_range({0.0, 1000.0});
-  timeline_.SetVisibleRange({0.0, 1000.0});
-  ImGuiIO& io = ImGui::GetIO();
-
-  // Click at some X in timeline area.
-  float click_x = GetTimelineStartX() + 100.0f;
-  io.MousePos = ImVec2(click_x, 50.0f);
-  io.AddMouseButtonEvent(0, true);
-  SimulateFrame();
-
-  io.AddKeyEvent(ImGuiMod_Super, true);
-  io.AddMouseButtonEvent(0, false);
-  SimulateFrame();
-
-  EXPECT_FALSE(timeline_.bookmarks().empty());
-}
-
-TEST_F(MockTimelineImGuiFixture, HandleBookmarkAddition_OutsideTimeline) {
-  timeline_.set_bookmarks_enabled(true);
-  timeline_.set_data_time_range({0.0, 1000.0});
-  timeline_.SetVisibleRange({0.0, 1000.0});
-  ImGuiIO& io = ImGui::GetIO();
-
-  // Click OUTSIDE timeline area (e.g., in the label column).
-  float click_x = GetTimelineStartX() - 10.0f;
-  io.MousePos = ImVec2(click_x, 50.0f);
-  io.AddMouseButtonEvent(0, true);
-  SimulateFrame();
-
-  io.AddKeyEvent(ImGuiMod_Ctrl, true);
-  io.AddMouseButtonEvent(0, false);
-  SimulateFrame();
-
-  EXPECT_TRUE(timeline_.bookmarks().empty());
-}
-
-TEST_F(MockTimelineImGuiFixture, HandleBookmarkAddition_NoModifier) {
-  timeline_.set_bookmarks_enabled(true);
-  timeline_.set_data_time_range({0.0, 1000.0});
-  timeline_.SetVisibleRange({0.0, 1000.0});
-  ImGuiIO& io = ImGui::GetIO();
-
-  // Click without Ctrl or Meta.
-  float click_x = GetTimelineStartX() + 100.0f;
-  io.MousePos = ImVec2(click_x, 50.0f);
-  io.AddMouseButtonEvent(0, true);
-  SimulateFrame();
-
-  io.AddMouseButtonEvent(0, false);
-  SimulateFrame();
-
-  EXPECT_TRUE(timeline_.bookmarks().empty());
-}
-
-TEST_F(MockTimelineImGuiFixture, HandleBookmarkAddition_Disabled) {
-  timeline_.set_bookmarks_enabled(false);
-  timeline_.set_data_time_range({0.0, 1000.0});
-  timeline_.SetVisibleRange({0.0, 1000.0});
-  ImGuiIO& io = ImGui::GetIO();
-
-  // Ctrl + Click while disabled.
-  float click_x = GetTimelineStartX() + 100.0f;
-  io.MousePos = ImVec2(click_x, 50.0f);
-  io.AddMouseButtonEvent(0, true);
-  SimulateFrame();
-
-  io.AddKeyEvent(ImGuiMod_Ctrl, true);
-  io.AddMouseButtonEvent(0, false);
-  SimulateFrame();
-
-  EXPECT_TRUE(timeline_.bookmarks().empty());
-}
-
-TEST_F(MockTimelineImGuiFixture, HandleBookmarkAddition_BypassesTinyTimeRange) {
-  timeline_.set_bookmarks_enabled(true);
   timeline_.set_data_time_range({0.0, 1000.0});
   timeline_.SetVisibleRange({0.0, 1000.0});
   timeline_.set_mouse_mode(MouseMode::kTiming);
   ImGuiIO& io = ImGui::GetIO();
 
-  float click_x = GetTimelineStartX() + 100.0f;
-  io.MousePos = ImVec2(click_x, 50.0f);
+  // Case 1: Exact threshold (5px -> distance_squared 25) stays a click and
+  // adds no time range.
+  io.MousePos = ImVec2(GetTimelineStartX() + 100.0f, 50.0f);
   io.AddMouseButtonEvent(0, true);
   SimulateFrame();
 
-  // Drag slightly by 2 pixels (within kClickDistanceThresholdSquared = 25.0f)
-  io.AddMousePosEvent(click_x + 2.0f, 50.0f);
+  io.AddMousePosEvent(GetTimelineStartX() + 105.0f, 50.0f);
   SimulateFrame();
 
-  io.AddKeyEvent(ImGuiMod_Ctrl, true);
   io.AddMouseButtonEvent(0, false);
   SimulateFrame();
 
-  EXPECT_FALSE(timeline_.bookmarks().empty());
   EXPECT_TRUE(timeline_.selected_time_ranges().empty());
+
+  // Case 2: Beyond threshold (> 5px) is a drag and commits a time range.
+  io.MousePos = ImVec2(GetTimelineStartX() + 100.0f, 50.0f);
+  io.AddMouseButtonEvent(0, true);
+  SimulateFrame();
+
+  io.AddMousePosEvent(GetTimelineStartX() + 110.0f, 60.0f);
+  SimulateFrame();
+
+  io.AddMouseButtonEvent(0, false);
+  SimulateFrame();
+
+  EXPECT_EQ(timeline_.selected_time_ranges().size(), 1);
+}
+
+TEST_F(MockTimelineImGuiFixture, AddBookmark_KeyBAddsAtPointerTime) {
+  timeline_.set_bookmarks_enabled(true);
+  timeline_.set_data_time_range({0.0, 1000.0});
+  timeline_.SetVisibleRange({0.0, 1000.0});
+  ImGuiIO& io = ImGui::GetIO();
+
+  // Position the pointer inside the timeline area and press B.
+  const float pointer_x = GetTimelineStartX() + 100.0f;
+  io.MousePos = ImVec2(pointer_x, 50.0f);
+  SimulateFrame();
+
+  io.AddKeyEvent(ImGuiKey_B, true);
+  SimulateFrame();
+
+  ASSERT_EQ(timeline_.bookmarks().size(), 1);
+  EXPECT_NEAR(timeline_.bookmarks()[0],
+              timeline_.PixelToTime(100.0f, timeline_.px_per_time_unit()),
+              1e-6);
+}
+
+TEST_F(MockTimelineImGuiFixture, AddBookmark_KeyBOutsideTimelineIgnored) {
+  timeline_.set_bookmarks_enabled(true);
+  timeline_.set_data_time_range({0.0, 1000.0});
+  timeline_.SetVisibleRange({0.0, 1000.0});
+  ImGuiIO& io = ImGui::GetIO();
+
+  // Pointer in the label column (outside the timeline area).
+  io.MousePos = ImVec2(GetTimelineStartX() - 10.0f, 50.0f);
+  SimulateFrame();
+
+  io.AddKeyEvent(ImGuiKey_B, true);
+  SimulateFrame();
+
+  EXPECT_TRUE(timeline_.bookmarks().empty());
+}
+
+TEST_F(MockTimelineImGuiFixture, AddBookmark_KeyBDisabledIgnored) {
+  timeline_.set_bookmarks_enabled(false);
+  timeline_.set_data_time_range({0.0, 1000.0});
+  timeline_.SetVisibleRange({0.0, 1000.0});
+  ImGuiIO& io = ImGui::GetIO();
+
+  io.MousePos = ImVec2(GetTimelineStartX() + 100.0f, 50.0f);
+  SimulateFrame();
+
+  io.AddKeyEvent(ImGuiKey_B, true);
+  SimulateFrame();
+
+  EXPECT_TRUE(timeline_.bookmarks().empty());
+}
+
+TEST_F(MockTimelineImGuiFixture, AddBookmark_KeyBWithModifierIgnored) {
+  timeline_.set_bookmarks_enabled(true);
+  timeline_.set_data_time_range({0.0, 1000.0});
+  timeline_.SetVisibleRange({0.0, 1000.0});
+  ImGuiIO& io = ImGui::GetIO();
+
+  io.MousePos = ImVec2(GetTimelineStartX() + 100.0f, 50.0f);
+  SimulateFrame();
+
+  for (ImGuiKey mod : {ImGuiMod_Ctrl, ImGuiMod_Super, ImGuiMod_Alt}) {
+    io.AddKeyEvent(mod, true);
+    io.AddKeyEvent(ImGuiKey_B, true);
+    SimulateFrame();
+    io.AddKeyEvent(ImGuiKey_B, false);
+    io.AddKeyEvent(mod, false);
+    SimulateFrame();
+  }
+
+  EXPECT_TRUE(timeline_.bookmarks().empty());
+}
+
+TEST_F(MockTimelineImGuiFixture, AddBookmark_HeldKeyBAddsOnlyOnce) {
+  timeline_.set_bookmarks_enabled(true);
+  timeline_.set_data_time_range({0.0, 1000.0});
+  timeline_.SetVisibleRange({0.0, 1000.0});
+  ImGuiIO& io = ImGui::GetIO();
+
+  io.MousePos = ImVec2(GetTimelineStartX() + 100.0f, 50.0f);
+  SimulateFrame();
+
+  io.AddKeyEvent(ImGuiKey_B, true);
+  SimulateFrame();
+  ASSERT_EQ(timeline_.bookmarks().size(), 1);
+
+  // Move the pointer while B stays held: key repeat must not drop more
+  // bookmarks.
+  io.MousePos = ImVec2(GetTimelineStartX() + 300.0f, 50.0f);
+  for (int frame = 0; frame < 10; ++frame) SimulateFrame();
+
+  EXPECT_EQ(timeline_.bookmarks().size(), 1);
+}
+
+TEST_F(MockTimelineImGuiFixture, AddBookmark_KeyBOverRulerAddsAtPointerTime) {
+  timeline_.set_bookmarks_enabled(true);
+  timeline_.set_data_time_range({0.0, 1000.0});
+  timeline_.SetVisibleRange({0.0, 1000.0});
+  ImGuiIO& io = ImGui::GetIO();
+
+  const float pointer_x = GetTimelineStartX() + 100.0f;
+  // Position inside the ruler band (y = 5 px, above kRulerHeight).
+  io.MousePos = ImVec2(pointer_x, 5.0f);
+  SimulateFrame();
+
+  io.AddKeyEvent(ImGuiKey_B, true);
+  SimulateFrame();
+
+  ASSERT_EQ(timeline_.bookmarks().size(), 1);
+  EXPECT_NEAR(timeline_.bookmarks()[0],
+              timeline_.PixelToTime(100.0f, timeline_.px_per_time_unit()),
+              1e-6);
+}
+
+TEST_F(MockTimelineImGuiFixture, AddBookmark_KeyBWithZeroPxPerTimeIgnored) {
+  timeline_.set_bookmarks_enabled(true);
+  timeline_.SetVisibleRange(TimeRange::Zero());
+  ImGuiIO& io = ImGui::GetIO();
+
+  io.MousePos = ImVec2(GetTimelineStartX() + 100.0f, 50.0f);
+  SimulateFrame();
+
+  io.AddKeyEvent(ImGuiKey_B, true);
+  SimulateFrame();
+
+  EXPECT_TRUE(timeline_.bookmarks().empty());
+}
+
+TEST_F(MockTimelineImGuiFixture, AddBookmark_CtrlAndMetaClickDoNotAddBookmark) {
+  timeline_.set_bookmarks_enabled(true);
+  timeline_.set_data_time_range({0.0, 1000.0});
+  timeline_.SetVisibleRange({0.0, 1000.0});
+  ImGuiIO& io = ImGui::GetIO();
+
+  const float click_x = GetTimelineStartX() + 100.0f;
+  for (ImGuiKey mod : {ImGuiMod_Ctrl, ImGuiMod_Super}) {
+    io.MousePos = ImVec2(click_x, 50.0f);
+    io.AddKeyEvent(mod, true);
+    io.AddMouseButtonEvent(0, true);
+    SimulateFrame();
+
+    io.AddMouseButtonEvent(0, false);
+    SimulateFrame();
+    io.AddKeyEvent(mod, false);
+    SimulateFrame();
+  }
+
+  EXPECT_TRUE(timeline_.bookmarks().empty());
 }
 
 TEST_F(MockTimelineImGuiFixture, DrawBookmarks_DeletesBookmark) {
@@ -13150,17 +13173,6 @@ TEST_F(TimeRangeDeleteButtonTest, ClickDoesNotSelectCounterUnderButton) {
   EXPECT_EQ(timeline_.selected_counter_index(), -1);
 }
 
-TEST_F(TimeRangeDeleteButtonTest, CtrlClickDoesNotAddBookmark) {
-  timeline_.set_bookmarks_enabled(true);
-  const ImVec2 button_center = SelectTimeRangeAndGetDeleteButtonCenter();
-  ImGui::GetIO().AddKeyEvent(ImGuiMod_Ctrl, true);
-
-  Click(button_center);
-
-  EXPECT_THAT(timeline_.selected_time_ranges(), IsEmpty());
-  EXPECT_THAT(timeline_.bookmarks(), IsEmpty());
-}
-
 TEST_F(TimeRangeDeleteButtonTest, PressDoesNotStartResizeOfAnotherRange) {
   // 16 px wide: too narrow for its label, so its button is centered in it and
   // reaches into the 5 px resize zones of both of its edges.
@@ -13284,6 +13296,20 @@ TEST_F(TimelineClickOrDragTest, ResizeFollowsPointerBackToWhereItStarted) {
   ASSERT_EQ(timeline_.selected_time_ranges().size(), 1);
   EXPECT_NEAR(timeline_.selected_time_ranges()[0].start(), 5.2, 1e-6);
   EXPECT_DOUBLE_EQ(timeline_.selected_time_ranges()[0].end(), 25.0);
+}
+
+TEST_F(TimelineClickOrDragTest, CtrlClickOnProcessHeaderTogglesExpand) {
+  timeline_.set_bookmarks_enabled(true);
+  SetExpandedProcess();
+  const float row_y = SelectTimeRangeAndGetFirstRowY();
+  const ImVec2 pos(TimeToX(60.0), row_y);
+
+  ImGui::GetIO().AddKeyEvent(ImGuiMod_Ctrl, true);
+  PressMoveRelease({pos, pos});
+  ImGui::GetIO().AddKeyEvent(ImGuiMod_Ctrl, false);
+
+  EXPECT_FALSE(timeline_.timeline_data().groups[0].expanded);
+  EXPECT_TRUE(timeline_.bookmarks().empty());
 }
 
 TEST_F(TimelineClickOrDragTest, ClickOnProcessHeaderInResizeZoneOnlyToggles) {

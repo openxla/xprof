@@ -25,6 +25,12 @@ EM_BOOL HandleKeyUp(int eventType, const EmscriptenKeyboardEvent* keyEvent,
 EM_BOOL HandleMouseMove(int eventType, const EmscriptenMouseEvent* mouseEvent,
                         void* userData);
 
+// Handles mouse leave events on the canvas. Invalidates the hover position
+// when no mouse button is held so stale exit coordinates are not reused by
+// keyboard shortcuts while leaving active off-canvas drags untouched.
+EM_BOOL HandleMouseLeave(int eventType, const EmscriptenMouseEvent* mouseEvent,
+                         void* userData);
+
 // Handles mouse down events on the canvas. Also seeds the mouse position from
 // the event, so that a click without a preceding mouse move (e.g. right after
 // the mouse state was cleared on window blur) lands where the pointer is.

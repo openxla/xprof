@@ -487,6 +487,8 @@ void Application::Initialize() {
   // terminate cleanly.
   emscripten_set_mousemove_callback(kCanvasTarget, /*user_data=*/this,
                                     /*use_capture=*/true, HandleMouseMove);
+  emscripten_set_mouseleave_callback(kCanvasTarget, /*user_data=*/this,
+                                     /*use_capture=*/true, HandleMouseLeave);
   emscripten_set_mousedown_callback(kCanvasTarget, /*user_data=*/this,
                                     /*use_capture=*/true, HandleMouseDown);
   emscripten_set_mouseup_callback(kWindowTarget, /*user_data=*/this,
@@ -513,6 +515,8 @@ void Application::Shutdown() {
                                 /*use_capture=*/true, nullptr);
   emscripten_set_mousemove_callback(kCanvasTarget, /*user_data=*/nullptr,
                                     /*use_capture=*/true, nullptr);
+  emscripten_set_mouseleave_callback(kCanvasTarget, /*user_data=*/nullptr,
+                                     /*use_capture=*/true, nullptr);
   emscripten_set_mousedown_callback(kCanvasTarget, /*user_data=*/nullptr,
                                     /*use_capture=*/true, nullptr);
   emscripten_set_mouseup_callback(kWindowTarget, /*user_data=*/nullptr,

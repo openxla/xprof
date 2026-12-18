@@ -25,7 +25,7 @@ const FEATURE_FLAG_CONFIGS = [
   {
     id: 'bookmarks',
     name: 'Enable Bookmarks',
-    description: 'Enable adding bookmarks with Ctrl/Meta + Click.',
+    description: 'Enable adding bookmarks at the pointer time with B.',
     default: false,
   },
   {

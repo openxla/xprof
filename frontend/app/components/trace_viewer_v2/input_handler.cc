@@ -19,6 +19,7 @@ namespace {
 
 ImGuiKey TranslateKey(absl::string_view code) {
   if (code == "KeyA") return ImGuiKey_A;
+  if (code == "KeyB") return ImGuiKey_B;
   if (code == "KeyD") return ImGuiKey_D;
   if (code == "KeyE") return ImGuiKey_E;
   if (code == "KeyS") return ImGuiKey_S;
@@ -304,6 +305,20 @@ EM_BOOL HandleMouseMove(int, const EmscriptenMouseEvent* event, void*) {
   ReconcileReleasedMouseButtons(event->buttons, io);
   io.AddMousePosEvent(event->targetX, event->targetY);
   return io.WantCaptureMouse;
+}
+
+EM_BOOL HandleMouseLeave(int, const EmscriptenMouseEvent* event, void*) {
+  if (event == nullptr || ImGui::GetCurrentContext() == nullptr) {
+    return EM_FALSE;
+  }
+  // Clear stale hover position when no mouse button is held so keyboard
+  // shortcuts (such as 'B' for bookmarks) do not act on the exit coordinates
+  // after leaving the canvas, while preserving active drags off-canvas.
+  if (event->buttons == 0) {
+    Scheduler::Instance().RequestRedraw();
+    ImGui::GetIO().AddMousePosEvent(-FLT_MAX, -FLT_MAX);
+  }
+  return EM_FALSE;
 }
 
 EM_BOOL HandleMouseDown(int, const EmscriptenMouseEvent* event, void*) {

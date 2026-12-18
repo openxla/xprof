@@ -5670,10 +5670,8 @@ bool Timeline::HandleProcessTrackHeaderClick(
     return false;
   }
 
-  // Check for mouse click release. Ignore if Ctrl/Super is held (used for
-  // bookmarks).
-  if (ImGui::IsMouseReleased(0) && !ImGui::GetIO().KeyCtrl &&
-      !ImGui::GetIO().KeySuper) {
+  // Check for mouse click release.
+  if (ImGui::IsMouseReleased(0)) {
     const bool is_click = IsReleaseAClick();
     if (is_click) {
       BeginExpandToggleMotion(group_index, group.expanded);
@@ -8935,6 +8933,25 @@ bool Timeline::HandleKeyboard() {
     is_interacting = true;
   }
 
+  // Add a bookmark at the pointer's time ('b').
+  if (bookmarks_enabled_ && !io.KeyCtrl && !io.KeySuper && !io.KeyAlt &&
+      ImGui::IsKeyPressed(ImGuiKey_B, /*repeat=*/false)) {
+    const double px_per_time = px_per_time_unit();
+    const ImRect timeline_area = GetTimelineArea();
+    // Include the top ruler band alongside the tracks area so hovering a ruler
+    // tick and pressing 'B' places a bookmark at that timestamp.
+    const ImVec2 hover_min(timeline_area.Min.x,
+                           std::min(timeline_area.Min.y, ruler_screen_y_));
+    if (px_per_time > 0 &&
+        ImGui::IsMouseHoveringRect(hover_min, timeline_area.Max,
+                                   /*clip=*/false)) {
+      const Microseconds time = PixelToTime(
+          ImGui::GetMousePos().x - timeline_area.Min.x, px_per_time);
+      AddBookmark(time);
+      is_interacting = true;
+    }
+  }
+
   // Mark interest range ('m')
   if (ImGui::IsKeyPressed(ImGuiKey_M)) {
     const std::optional<TimeRange> target_range = GetSelectionTimeRange();
@@ -9363,23 +9380,8 @@ void Timeline::HandleMouseRelease() {
       UpdateViewHistory();
     }
 
-    // The position is invalid when the button was released outside the canvas:
-    // that is a cancelled drag, not a click.
-    const bool is_click = selection_start_pos_.has_value() &&
-                          ImGui::IsMousePosValid() && IsReleaseAClick();
-
-    // If a bookmark was handled (e.g., added via Ctrl+Click), bypass
-    // selection or time range additions. This prevents accidentally adding
-    // tiny time ranges if the user slightly moved the mouse (within
-    // threshold) during the click.
-    if (!HandleBookmarkAddition(is_click)) {
-      HandleSelectionOrTimeRangeAddition();
-      if (redraw_callback_)
-        redraw_callback_();  // Trigger redraw to show points
-    } else if (!event_clicked_this_frame_ && cleared_multi_selection_on_press_) {
-      cleared_multi_selection_on_press_ = false;
-      CalculateAndEmitMetrics();
-    }
+    HandleSelectionOrTimeRangeAddition();
+    if (redraw_callback_) redraw_callback_();  // Trigger redraw to show points
 
     selection_start_pos_.reset();
     selection_end_pos_.reset();
@@ -9409,20 +9411,6 @@ void Timeline::CancelActiveMouseInteraction() {
   if (emit_cleared_selection) {
     CalculateAndEmitMetrics();
   }
-}
-
-bool Timeline::HandleBookmarkAddition(bool is_click) {
-  if (bookmarks_enabled_ && is_click &&
-      (ImGui::GetIO().KeyCtrl || ImGui::GetIO().KeySuper)) {
-    const ImRect timeline_area = GetTimelineArea();
-    if (ImGui::IsMouseHoveringRect(timeline_area.Min, timeline_area.Max)) {
-      const Microseconds time = PixelToTime(
-          ImGui::GetMousePos().x - timeline_area.Min.x, px_per_time_unit());
-      AddBookmark(time);
-      return true;
-    }
-  }
-  return false;
 }
 
 bool Timeline::HandleSelectionOrTimeRangeAddition() {

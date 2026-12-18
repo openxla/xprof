@@ -200,6 +200,7 @@ TEST_F(InputHandlerTest, HandleKeyDownTranslatesShortcutKeys) {
 
   const TestCase test_cases[] = {
       {"KeyA", ImGuiKey_A},
+      {"KeyB", ImGuiKey_B},
       {"KeyD", ImGuiKey_D},
       {"KeyE", ImGuiKey_E},
       {"KeyS", ImGuiKey_S},
@@ -457,6 +458,32 @@ TEST_F(InputHandlerTest,
   ClearDOMSelectionForTest();
 
   EXPECT_FALSE(handled);
+}
+
+TEST_F(InputHandlerTest,
+       HandleMouseLeaveInvalidatesPositionOnlyWhenNoButtonHeld) {
+  ImGuiIO& io = ImGui::GetIO();
+  MovePointer(120, 80);
+  io.DeltaTime = 1.0f / 60.0f;
+  ImGui::NewFrame();
+  ASSERT_FLOAT_EQ(io.MousePos.x, 120.0f);
+  ImGui::EndFrame();
+
+  // Leaving while a button is held (active drag) keeps the pointer position.
+  EmscriptenMouseEvent drag_leave = {};
+  drag_leave.buttons = 1;
+  EXPECT_FALSE(HandleMouseLeave(0, &drag_leave, nullptr));
+  ImGui::NewFrame();
+  EXPECT_FLOAT_EQ(io.MousePos.x, 120.0f);
+  ImGui::EndFrame();
+
+  // Leaving with no buttons held invalidates the stale hover position.
+  EmscriptenMouseEvent idle_leave = {};
+  idle_leave.buttons = 0;
+  EXPECT_FALSE(HandleMouseLeave(0, &idle_leave, nullptr));
+  ImGui::NewFrame();
+  EXPECT_FALSE(ImGui::IsMousePosValid());
+  ImGui::EndFrame();
 }
 
 TEST_F(InputHandlerTest,

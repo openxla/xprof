@@ -2753,9 +2753,6 @@ class Timeline {
   // pressed (if that position was recorded).
   bool IsReleaseAClick() const;
 
-  // Helper to handle bookmark addition upon mouse release.
-  // Returns true if a bookmark was successfully added.
-  bool HandleBookmarkAddition(bool is_click);
   // Helper to handle selection or time range addition upon mouse release.
   // Returns true if a selection was made or a time range was added.
   bool HandleSelectionOrTimeRangeAddition();

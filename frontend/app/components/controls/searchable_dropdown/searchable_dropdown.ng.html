@@ -1,12 +1,30 @@
 <mat-form-field appearance="outline" class="full-width">
   <mat-label>{{label}}</mat-label>
+  <!-- Use panelWidth=null for content-driven overlay sizing when badges are
+       shown; keep 'auto' (trigger width) for plain dropdowns. -->
   <mat-select
-    panelClass="panel-override"
-    [(value)]="selectedItem"
-    [disabled]="!itemList.length"
+    [panelClass]="
+      hasSecondaryLabels()
+        ? 'panel-override searchable-dropdown-panel'
+        : 'panel-override'
+    "
+    [panelWidth]="hasSecondaryLabels() ? null : 'auto'"
+    [value]="selectedItem"
+    [disabled]="!options().length"
     (openedChange)="onOpenedChange($event)"
-    (selectionChange)="emitSelectionChange()"
+    (selectionChange)="emitSelectionChange($event.value)"
   >
+    <mat-select-trigger>
+      <span
+        class="select-trigger-content"
+        [matTooltip]="selectedOption().tooltip"
+      >
+        <span class="option-label">{{ selectedOption().value }}</span>
+        @if (selectedOption().secondaryLabel; as secondaryLabel) {
+          <span class="option-secondary-label">{{ secondaryLabel }}</span>
+        }
+      </span>
+    </mat-select-trigger>
     <div
       #searchBox
       class="search-box"
@@ -19,7 +37,7 @@
         role="combobox"
         placeholder="Filter"
         [attr.aria-label]="filterAriaLabel"
-        [attr.aria-expanded]="isPanelOpen"
+        [attr.aria-expanded]="isPanelOpen()"
         [attr.aria-controls]="panelId"
         [attr.aria-activedescendant]="activeOptionId"
         [value]="filterText"
@@ -29,16 +47,28 @@
         autocomplete="off"
       >
     </div>
-    <mat-option
-      *ngFor="let item of itemList; let i = index"
-      [value]="item"
-      [disabled]="!itemMatches[i]"
-      [style.display]="itemMatches[i] ? '' : 'none'"
-    >
-      {{ item }}
-    </mat-option>
-    <div class="no-matches" *ngIf="!hasMatchingItems">
-      {{ noMatchesText }}
-    </div>
+    @for (option of options(); track option.trackKey; let i = $index) {
+      <mat-option
+        [value]="option.value"
+        [disabled]="!itemMatches()[i]"
+        [style.display]="itemMatches()[i] ? '' : 'none'"
+        [matTooltip]="option.tooltip"
+      >
+        <span
+          class="option-content"
+          [class.with-secondary-labels]="hasSecondaryLabels()"
+        >
+          <span class="option-label">{{ option.value }}</span>
+          @if (option.secondaryLabel; as secondaryLabel) {
+            <span class="option-secondary-label">{{ secondaryLabel }}</span>
+          }
+        </span>
+      </mat-option>
+    }
+    @if (!hasMatchingItems()) {
+      <div class="no-matches">
+        {{ noMatchesText }}
+      </div>
+    }
   </mat-select>
 </mat-form-field>

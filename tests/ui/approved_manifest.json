@@ -14,21 +14,21 @@
     },
     "compiler.graph_and_multihost_scale:02_switch_tool_Graph Viewer": {
       "decision": "INTENTIONAL",
-      "diff_hash": "21f3646baa563fad",
-      "rationale": "Intentional rewording of one inline script comment in static/index.html (runtime.js fallback note); comment text only, 0 pixel or network diff.",
-      "timestamp": "2026-12-13T02:52:11.869761+00:00"
+      "diff_hash": "b5458b4c90b0a87c",
+      "rationale": "Intentional SearchableDropdown trigger markup (<mat-select-trigger> wrapper for optional secondary badges/tooltips) and bound [panelClass] attribute in Memory Viewer and Graph Viewer; DOM structure only (+1/-1 lines), 0 pixel or network diff.",
+      "timestamp": "2026-12-17T16:33:00+00:00"
     },
     "compiler.graph_and_multihost_scale:03_select_module_jit_train_step": {
       "decision": "INTENTIONAL",
-      "diff_hash": "74498023011287c8",
-      "rationale": "Intentional rewording of one inline script comment in static/index.html (runtime.js fallback note); comment text only, 0 pixel or network diff.",
-      "timestamp": "2026-12-13T02:52:11.869761+00:00"
+      "diff_hash": "9354582602d50c2e",
+      "rationale": "Intentional SearchableDropdown trigger markup (<mat-select-trigger> wrapper for optional secondary badges/tooltips) and bound [panelClass] attribute in Memory Viewer and Graph Viewer; DOM structure only (+1/-1 lines), 0 pixel or network diff.",
+      "timestamp": "2026-12-17T16:33:00+00:00"
     },
     "compiler.graph_and_multihost_scale:04_plot_graph_node_fusion.": {
       "decision": "INTENTIONAL",
-      "diff_hash": "932c2c9239b65c9e",
-      "rationale": "Intentional rewording of one inline script comment in static/index.html (runtime.js fallback note); comment text only, 0 pixel or network diff.",
-      "timestamp": "2026-12-13T02:52:11.869761+00:00"
+      "diff_hash": "fb4e51bbad5538ad",
+      "rationale": "Intentional SearchableDropdown trigger markup (<mat-select-trigger> wrapper for optional secondary badges/tooltips) and bound [panelClass] attribute in Memory Viewer and Graph Viewer; DOM structure only (+1/-1 lines), 0 pixel or network diff.",
+      "timestamp": "2026-12-17T16:33:00+00:00"
     },
     "compiler.graph_and_multihost_scale:05_goto_v6e-4-training/overview_page": {
       "decision": "INTENTIONAL",
@@ -164,9 +164,9 @@
     },
     "full_spectrum.multimodal_endurance:02_switch_tool_Memory Viewer": {
       "decision": "INTENTIONAL",
-      "diff_hash": "774af7d785027c35",
-      "rationale": "Intentional rewording of one inline script comment in static/index.html (runtime.js fallback note); comment text only, 0 pixel or network diff.",
-      "timestamp": "2026-12-13T02:52:11.869761+00:00"
+      "diff_hash": "be2b2386a18d691d",
+      "rationale": "Intentional SearchableDropdown trigger markup (<mat-select-trigger> wrapper for optional secondary badges/tooltips) and bound [panelClass] attribute in Memory Viewer and Graph Viewer; DOM structure only (+1/-1 lines), 0 pixel or network diff.",
+      "timestamp": "2026-12-17T16:33:00+00:00"
     },
     "full_spectrum.multimodal_endurance:03_switch_tool_Trace Viewer": {
       "decision": "INTENTIONAL",
@@ -188,21 +188,21 @@
     },
     "full_spectrum.multimodal_endurance:06_switch_tool_Graph Viewer": {
       "decision": "INTENTIONAL",
-      "diff_hash": "d8b85959d15bf6f5",
-      "rationale": "Intentional rewording of one inline script comment in static/index.html (runtime.js fallback note); comment text only, 0 pixel or network diff.",
-      "timestamp": "2026-12-13T02:52:11.869761+00:00"
+      "diff_hash": "594b5e2fbad7a46a",
+      "rationale": "Intentional SearchableDropdown trigger markup (<mat-select-trigger> wrapper for optional secondary badges/tooltips) and bound [panelClass] attribute in Memory Viewer and Graph Viewer; DOM structure only (+1/-1 lines), 0 pixel or network diff.",
+      "timestamp": "2026-12-17T16:33:00+00:00"
     },
     "full_spectrum.multimodal_endurance:07_select_module_jit_train_step": {
       "decision": "INTENTIONAL",
-      "diff_hash": "039b9b7ee6899091",
-      "rationale": "Intentional rewording of one inline script comment in static/index.html (runtime.js fallback note); comment text only, 0 pixel or network diff.",
-      "timestamp": "2026-12-13T02:52:11.869761+00:00"
+      "diff_hash": "5c682b96e074ea71",
+      "rationale": "Intentional SearchableDropdown trigger markup (<mat-select-trigger> wrapper for optional secondary badges/tooltips) and bound [panelClass] attribute in Memory Viewer and Graph Viewer; DOM structure only (+1/-1 lines), 0 pixel or network diff.",
+      "timestamp": "2026-12-17T16:33:00+00:00"
     },
     "full_spectrum.multimodal_endurance:08_plot_graph_node_fusion.": {
       "decision": "INTENTIONAL",
-      "diff_hash": "106afdc0432a8c0a",
-      "rationale": "Intentional rewording of one inline script comment in static/index.html (runtime.js fallback note); comment text only, 0 pixel or network diff.",
-      "timestamp": "2026-12-13T02:52:11.869761+00:00"
+      "diff_hash": "7acbccabcc0217d7",
+      "rationale": "Intentional SearchableDropdown trigger markup (<mat-select-trigger> wrapper for optional secondary badges/tooltips) and bound [panelClass] attribute in Memory Viewer and Graph Viewer; DOM structure only (+1/-1 lines), 0 pixel or network diff.",
+      "timestamp": "2026-12-17T16:33:00+00:00"
     },
     "full_spectrum.multimodal_endurance:09_switch_tool_Input Pipeline Analysis": {
       "decision": "INTENTIONAL",
@@ -242,9 +242,9 @@
     },
     "memory.cross_hardware_tpu_to_v6e:04_switch_tool_Memory Viewer": {
       "decision": "INTENTIONAL",
-      "diff_hash": "251490fa3ff6e94e",
-      "rationale": "Intentional rewording of one inline script comment in static/index.html (runtime.js fallback note); comment text only, 0 pixel or network diff.",
-      "timestamp": "2026-12-13T02:52:11.869761+00:00"
+      "diff_hash": "39271709d68afe55",
+      "rationale": "Intentional SearchableDropdown trigger markup (<mat-select-trigger> wrapper for optional secondary badges/tooltips) and bound [panelClass] attribute in Memory Viewer and Graph Viewer; DOM structure only (+1/-1 lines), 0 pixel or network diff.",
+      "timestamp": "2026-12-17T16:33:00+00:00"
     },
     "memory.cross_hardware_tpu_to_v6e:05_goto_v6e-4-training/overview_page": {
       "decision": "INTENTIONAL",

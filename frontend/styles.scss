@@ -223,3 +223,15 @@ op-profile .control .mat-slide-toggle-thumb {
   background-color: rgba(0, 0, 0, 0.5);
   box-shadow: 0 0 1px rgba(255, 255, 255, 0.5);
 }
+
+// CDK select overlays render outside component view encapsulation. Stretching
+// Material's inner mat-option > span wrapper (width: 100%; min-width: 0) lets
+// .option-label ellipsize without clipping .option-secondary-label.
+.searchable-dropdown-panel {
+  max-width: min(640px, calc(100vw - 32px));
+
+  mat-option > span:has(> .option-content) {
+    width: 100%;
+    min-width: 0;
+  }
+}

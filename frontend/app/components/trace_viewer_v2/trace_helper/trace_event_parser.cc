@@ -82,8 +82,6 @@ TimeAxisUnit ParseTimeAxisUnit(const emscripten::val& value) {
 // Optional string key of a counter event declaring how its values are shown.
 // Missing or unrecognized values mean plain numbers.
 constexpr char kCounterUnit[] = "unit";
-constexpr absl::string_view kCounterUnitFraction = "fraction";
-constexpr absl::string_view kCounterUnitBytes = "bytes";
 
 CounterUnit ParseCounterUnit(const emscripten::val& value) {
   if (!value.isString()) return CounterUnit::kNone;

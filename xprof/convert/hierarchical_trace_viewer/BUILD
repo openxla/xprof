@@ -23,6 +23,40 @@ cc_library(
 )
 
 cc_library(
+    name = "htv_rl_structure",
+    srcs = ["htv_rl_structure.cc"],
+    hdrs = ["htv_rl_structure.h"],
+    deps = [
+        ":htv_t0_builder",
+        "@com_google_absl//absl/algorithm:container",
+        "@com_google_absl//absl/base:nullability",
+        "@com_google_absl//absl/container:flat_hash_map",
+        "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/strings:string_view",
+        "@com_google_absl//absl/types:span",
+        "@tsl//tsl/profiler/protobuf:xplane_proto_cc",
+        "@xla//xla/tsl/profiler/utils:tpu_xplane_utils",
+        "@xla//xla/tsl/profiler/utils:xplane_schema",
+        "@xla//xla/tsl/profiler/utils:xplane_utils",
+    ],
+)
+
+cc_test(
+    name = "htv_rl_structure_test",
+    srcs = ["htv_rl_structure_test.cc"],
+    deps = [
+        ":htv_rl_structure",
+        ":htv_t0_builder",
+        "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/strings:string_view",
+        "@com_google_googletest//:gtest_main",
+        "@tsl//tsl/profiler/protobuf:xplane_proto_cc",
+        "@xla//xla/tsl/profiler/utils:xplane_builder",
+        "@xla//xla/tsl/profiler/utils:xplane_schema",
+    ],
+)
+
+cc_library(
     name = "htv_t0_builder",
     srcs = ["htv_t0_builder.cc"],
     hdrs = ["htv_t0_builder.h"],

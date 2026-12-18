@@ -30,9 +30,25 @@ confirmed the trace carries LLO data.
     xprof get_llo_static_analysis <trace_or_dir> --mode=list_ops
     ```
 
-2.  Pick a module with `--hlo_op=<substring>`. It matches the HLO instruction
-    name or the kernel name, and the report covers the first module that
-    matches. Without `--hlo_op`, every module matches.
+2.  Pick a module with `--hlo_op`. The tool uses three rules, in this order:
+
+    1.  A module whose key (`<hlo_module_id>:<hlo_instruction_name>`, with a
+        `#<n>` suffix on the second and later modules that share a key) is
+        the value.
+    2.  Else the modules whose HLO instruction name or HLO module name is the
+        value.
+    3.  Else the modules whose HLO instruction name or kernel name contains
+        the value.
+
+    The report covers the first selected module, in the order of the trace,
+    and that order is the same on every run. Without `--hlo_op`, every module
+    matches.
+
+    These rules and the selection fields below need `xprof` 2.24.4 or later,
+    or `xprof-nightly` 2.25.3a20261209 or later. Older wheels, such as `xprof`
+    2.24.2 and 2.24.3, report on the first module whose HLO instruction name or
+    kernel name contains the value. They do not accept a module key and do not
+    return the selection fields.
 
     ```bash
     xprof get_llo_static_analysis <trace_or_dir> --mode=bundle_util \
@@ -40,19 +56,24 @@ confirmed the trace carries LLO data.
     ```
 
     When more than one module matches, `data` also has `matched_module_count`,
-    `selected_module_key` (`<hlo_module_id>:<hlo_instruction_name>`) and
-    `module_selection_hint`. `hlo_instruction_name` in `data` names the module
-    that the report covers. Every mode except `list_ops` returns it, also when
-    only one module matches. A substring can match other kernels
-    (`custom-call.1` also matches `custom-call.12`), so check
-    `hlo_instruction_name` before you attribute the numbers.
+    `selected_module_key` and `module_selection_hint`. `hlo_instruction_name`
+    in `data` names the module that the report covers. Every mode except
+    `list_ops` returns it, also when only one module matches. A full name
+    selects only that module: `custom-call.1` does not also select
+    `custom-call.12`. A partial name, such as `custom-call`, matches every
+    module that contains it, so check `hlo_instruction_name` before you
+    attribute the numbers.
 
-    To get another module, rerun with a more specific `--hlo_op`. Sometimes no
-    part of the HLO name can select the module, for example when
-    `custom-call.12` comes before `custom-call.1`. Then try a part of the
-    module's `kernel_name` (from `get_llo_analysis`), because `--hlo_op` also
-    matches kernel names. If no value selects the module, name the module that
-    the report covers, and say that the filter cannot select the other one.
+    To get another module, rerun with its full HLO instruction name. If
+    modules in different HLO modules share that name, pass the key of the one
+    you want, `<hlo_module_id>:<hlo_instruction_name>`. An HLO module name
+    matches every LLO module in that HLO module, and the report covers the
+    first one, so it may not be the kernel you want. Only modules that share
+    the whole key get a `#<n>` suffix: pass
+    `<hlo_module_id>:<hlo_instruction_name>#2` for the second of them. The
+    tool returns the key only for the module that the report covers, and
+    `list_ops` gives names without keys. So pass a key only when you already
+    know the HLO module id, for example from an earlier report on that module.
 
 3.  Read `data` from the JSON payload. `get_llo_dump_analysis` is an alias that
     takes the same arguments.
@@ -67,13 +88,14 @@ confirmed the trace carries LLO data.
 | `opcodes` | Which instructions dominate? | `top_opcodes`, `categories`, `total_instructions` |
 | `register_pressure` | Where are the most registers live? | `peak_by_register_type`, `hottest_bundles` |
 | `spills` | Does the kernel spill, and where? | `summary` (`total_spill_bytes`, `static_spill_bundles`, ...), `allocations`, `spill_fill_instructions` |
-| `bdi_stalls` | Which instructions carry bundle dependency interlock codes? | `code_histogram`, `instructions[]` (`bundle`, `codes`, `region`) |
+| `bdi_stalls` | Which instructions carry bundle-packer dependency (`bdi`) keys? | `code_histogram`, `instructions[]` (`bundle`, `codes`, `region`) |
 | `target_info` | What target was it compiled for? | `key_fields`, `catalog_only_fields` |
 | `source_for_bundle` | Which source lines produced bundle N? | `sources[].frames`, `region_path` (pass `--bundle=<N>`) |
 
-`bdi_stalls` reports the compiler's raw single-letter interlock codes
-(`O`, `R`, `A`, `H`, `F`, `B`) as they appear in the schedule; do not invent
-descriptions for them.
+`bdi_stalls` reports the letters (`O`, `R`, `A`, `H`, `F`, `B`) of the
+compiler's bundle-packer dependency keys from the `bdi` annotation in the
+schedule. `code_histogram` counts the instructions that carry each key, not
+cycles.
 
 In `region_tree`, a loop or predicated region node spans its present
 subregions, from the lowest `start_bundleno` to the highest `limit_bundleno`.

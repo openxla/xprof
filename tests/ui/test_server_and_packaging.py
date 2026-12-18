@@ -2123,6 +2123,136 @@ class HarnessInvariantsAndConftestTest(unittest.TestCase):
       rendering_mod._assert_matches_golden(fake_page, golden_name)
     # pylint: enable=protected-access
 
+  def test_conftest_context_blocks_external_fonts(self) -> None:
+    """Verifies conftest.context registers the shared Google Fonts blocker."""
+    conftest_mod = self._load_isolated_conftest()
+    routes: list[tuple[Any, Any]] = []
+    fixture_ctx = types.SimpleNamespace(
+        route=lambda pattern, handler: routes.append((pattern, handler)),
+    )
+
+    self.assertIs(conftest_mod.context(fixture_ctx), fixture_ctx)
+    self.assertEqual(len(routes), 1)
+    pattern, handler = routes[0]
+    self.assertIs(pattern, journey_capture.EXTERNAL_FONTS_ROUTE_RE)
+    # pylint: disable=protected-access
+    self.assertIs(handler, journey_capture._fulfill_external_font_route)
+    # pylint: enable=protected-access
+
+  def test_walk_journey_blocks_external_fonts(self) -> None:
+    """Verifies _walk_journey blocks fonts and no longer ignores font errors."""
+    conftest_mod = self._load_isolated_conftest()
+    sxs_mod = self._load_isolated_ui_module("test_journey_sxs.py", conftest_mod)
+
+    class _FakeContext:
+      """Minimal Playwright BrowserContext double for _walk_journey tests."""
+
+      def __init__(self) -> None:
+        self.routes: list[tuple[Any, Any]] = []
+        self.init_scripts: list[str] = []
+        self.listeners: dict[str, list[Callable[[Any], None]]] = {}
+        self.closed = False
+        self.page = mock.MagicMock()
+        self.page.url = "http://127.0.0.1:8000/?tag=overview_page"
+        self.page.on.side_effect = (
+            lambda event, cb: self.listeners.setdefault(event, []).append(cb)
+        )
+
+      def route(self, pattern: Any, handler: Any) -> None:
+        self.routes.append((pattern, handler))
+
+      def add_init_script(self, script: str) -> None:
+        self.init_scripts.append(script)
+
+      def new_page(self) -> Any:
+        return self.page
+
+      def close(self) -> None:
+        self.closed = True
+
+    scenario = types.SimpleNamespace(
+        id="smoke",
+        fixture="run1",
+        initial_tool="overview_page",
+        steps=(),
+    )
+    fake_capture = journey_capture.WaypointCapture(
+        name="00_overview_page",
+        png_bytes=b"\x89PNG",
+        html="<html></html>",
+        requests=[],
+        stabilized=True,
+    )
+
+    sxs_ctx = _FakeContext()
+    fake_browser = types.SimpleNamespace(
+        new_context=lambda viewport: sxs_ctx,
+    )
+    with mock.patch.object(
+        sxs_mod, "capture_waypoint", autospec=True, return_value=fake_capture
+    ):
+      # pylint: disable=protected-access
+      captures = sxs_mod._walk_journey(
+          fake_browser,
+          "http://127.0.0.1:8000",
+          "/tmp/logdir",
+          scenario,
+          ["00_overview_page"],
+      )
+      # pylint: enable=protected-access
+    self.assertEqual(captures, [fake_capture])
+    self.assertTrue(sxs_ctx.closed)
+    self.assertEqual(len(sxs_ctx.routes), 1)
+    sxs_pattern, sxs_handler = sxs_ctx.routes[0]
+    self.assertIs(sxs_pattern, journey_capture.EXTERNAL_FONTS_ROUTE_RE)
+    # pylint: disable=protected-access
+    self.assertIs(sxs_handler, journey_capture._fulfill_external_font_route)
+    # pylint: enable=protected-access
+
+    # Verify _walk_journey no longer suppresses font net::ERR_FAILED console
+    # errors now that tracker.ignoring(..., url_pattern="fonts.g") is gone.
+    err_ctx = _FakeContext()
+    err_browser = types.SimpleNamespace(
+        new_context=lambda viewport: err_ctx,
+    )
+
+    def _emit_font_console_error(*args: Any, **kwargs: Any) -> Any:
+      del args, kwargs
+      for cb in err_ctx.listeners.get("console", ()):
+        cb(
+            types.SimpleNamespace(
+                type="error",
+                text="Failed to load resource: net::ERR_FAILED",
+                location={
+                    "url": "https://fonts.googleapis.com/css2?family=Roboto"
+                },
+            )
+        )
+      return fake_capture
+
+    with (
+        mock.patch.object(
+            sxs_mod,
+            "capture_waypoint",
+            autospec=True,
+            side_effect=_emit_font_console_error,
+        ),
+        mock.patch.object(
+            sxs_mod, "dump_failure_artifacts_for_page", autospec=True
+        ),
+    ):
+      with self.assertRaisesRegex(AssertionError, r"net::ERR_FAILED"):
+        # pylint: disable=protected-access
+        sxs_mod._walk_journey(
+            err_browser,
+            "http://127.0.0.1:8000",
+            "/tmp/logdir",
+            scenario,
+            ["00_overview_page"],
+        )
+        # pylint: enable=protected-access
+    self.assertTrue(err_ctx.closed)
+
 
 if __name__ == "__main__":
   if absltest is not None:

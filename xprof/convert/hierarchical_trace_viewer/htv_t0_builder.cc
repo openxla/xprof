@@ -1,16 +1,20 @@
 #include "xprof/convert/hierarchical_trace_viewer/htv_t0_builder.h"
 
 #include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <limits>
 #include <memory>
 #include <optional>
 #include <string>
 #include <utility>
+#include <vector>
 
 #include "absl/algorithm/container.h"
+#include "absl/container/flat_hash_map.h"
 #include "absl/numeric/int128.h"
 #include "absl/strings/match.h"
+#include "absl/strings/numbers.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
 #include "xla/tsl/profiler/utils/xplane_builder.h"
@@ -42,18 +46,43 @@ using ::tsl::profiler::XStatsBuilder;
 using ::tsl::profiler::XStatVisitor;
 
 constexpr absl::int128 kPicoPerNano = 1000;
+constexpr absl::string_view kMegascaleTracePlaneName =
+    "/device:CUSTOM:Megascale Trace";
 
+// Custom stat-type enum for XPlaneVisitor so AddHostPlane can check stat types
+// by integer ID instead of comparing strings on every host event.
+enum RlStatType : int64_t {
+  kRlStageStat = 1,
+  kRlStepStat,
+  kRlRoleStat,
+  kRlPlacementStat,
+};
+
+std::optional<int64_t> FindRlStatType(absl::string_view name) {
+  if (name == kStageStatName) return kRlStageStat;
+  if (name == kRlStepStatName) return kRlStepStat;
+  if (name == kRlRoleStatName) return kRlRoleStat;
+  if (name == kRlPlacementStatName) return kRlPlacementStat;
+  return std::nullopt;
+}
+
+// Clamps 128-bit timestamp math back to int64_t so malformed or
+// mismatched-epoch inputs never trigger signed-overflow UB or wrap around.
 int64_t ClampToInt64(absl::int128 value) {
   return static_cast<int64_t>(
       std::clamp<absl::int128>(value, std::numeric_limits<int64_t>::min(),
                                std::numeric_limits<int64_t>::max()));
 }
 
-int64_t AbsoluteLineNs(const XLineVisitor& line, int64_t profile_start_ns) {
-  return ClampToInt64(absl::int128(line.TimestampNs()) +
-                      HtvLineBaseNs(line.TimestampNs(), profile_start_ns));
+// Converts a chunk-relative line timestamp to absolute Unix epoch ns (or leaves
+// already-absolute epoch timestamps unchanged; see `HtvLineBaseNs`).
+int64_t AbsoluteLineNs(int64_t line_timestamp_ns, int64_t profile_start_ns) {
+  return ClampToInt64(absl::int128(line_timestamp_ns) +
+                      HtvLineBaseNs(line_timestamp_ns, profile_start_ns));
 }
 
+// Rebases an event offset from `src_line_ns` to `dst_line_ns` using 128-bit
+// arithmetic because `(epoch_ns - 0) * 1000` (~1.7e21 ps) overflows int64_t.
 int64_t RebaseOffsetPs(int64_t offset_ps, int64_t src_line_ns,
                        int64_t dst_line_ns) {
   const absl::int128 delta_ns =
@@ -77,6 +106,9 @@ void MoveLineStartAndRebaseEvents(XLineBuilder& line, int64_t new_start_ns) {
   }
 }
 
+// Reads a positive timestamp from an XStat. Task Environment bounds may be
+// stored as either int64 or uint64 depending on the producer; <= 0 and
+// non-integer stats are treated as absent/invalid.
 std::optional<int64_t> ReadPositiveInt64(const XStat& stat) {
   if (stat.value_case() == XStat::kInt64Value) {
     return stat.int64_value() > 0 ? std::optional<int64_t>(stat.int64_value())
@@ -97,6 +129,60 @@ std::optional<int64_t> ReadPositiveInt64(const XStat& stat) {
 bool IsHostThreadPlane(absl::string_view plane_name) {
   return absl::StartsWith(plane_name, tsl::profiler::kHostThreadsPlaneName) ||
          absl::StartsWith(plane_name, tsl::profiler::kPythonTracerPlaneName);
+}
+
+struct ParsedRlEvent {
+  std::optional<HtvStageEvent> stage_event;
+  std::string rl_placement;
+};
+
+// Extracts RL stage and placement stats from a host event. Accepts integer as
+// well as numeric string/ref `rl_step` values because Python TraceMe
+// annotations encode numeric metadata as strings or string refs.
+ParsedRlEvent ParseRlEvent(const XEventVisitor& event) {
+  std::string stage;
+  std::optional<int64_t> rl_step;
+  std::string role;
+  ParsedRlEvent result;
+
+  event.ForEachStat([&](const XStatVisitor& stat) {
+    if (!stat.Type().has_value()) return;
+    switch (*stat.Type()) {
+      case kRlStageStat:
+        stage = stat.ToString();
+        break;
+      case kRlStepStat:
+        if (stat.ValueCase() == XStat::kInt64Value) {
+          rl_step = stat.IntValue();
+        } else if (stat.ValueCase() == XStat::kUint64Value) {
+          if (stat.UintValue() <=
+              static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
+            rl_step = static_cast<int64_t>(stat.UintValue());
+          }
+        } else if (int64_t parsed = 0;
+                   (stat.ValueCase() == XStat::kStrValue ||
+                    stat.ValueCase() == XStat::kRefValue) &&
+                   absl::SimpleAtoi(stat.StrOrRefValue(), &parsed)) {
+          rl_step = parsed;
+        }
+        break;
+      case kRlRoleStat:
+        role = stat.ToString();
+        break;
+      case kRlPlacementStat:
+        if (std::string value = stat.ToString(); !value.empty()) {
+          result.rl_placement = std::move(value);
+        }
+        break;
+    }
+  });
+
+  if (!stage.empty() && rl_step.has_value()) {
+    result.stage_event =
+        HtvStageEvent{event.OffsetPs(), event.DurationPs(), std::move(stage),
+                      *rl_step, std::move(role)};
+  }
+  return result;
 }
 
 // Copies `event` into `dst_line`, translating its offset from `src_line_ns`
@@ -135,7 +221,35 @@ void CopyEvent(const XEventVisitor& event, int64_t src_line_ns,
   });
 }
 
+// Appends a "+<count> <unit>" placeholder line at `kHtvPlaceholderLineId` when
+// `count > 0`, unless a real line already occupies that ID.
+void AddPlaceholderLineIfAbsent(XPlaneBuilder& plane, size_t count,
+                                absl::string_view unit) {
+  if (count == 0) return;
+  bool has_placeholder_id = false;
+  plane.ForEachLine([&](const XLineBuilder& line) {
+    if (line.Id() == kHtvPlaceholderLineId) has_placeholder_id = true;
+  });
+  if (has_placeholder_id) return;
+  plane.GetOrCreateLine(kHtvPlaceholderLineId)
+      .SetName(absl::StrCat("+", count, " ", unit));
+}
+
 }  // namespace
+
+absl::flat_hash_map<std::string, std::vector<int64_t>> PinnedLineIdsByPlane(
+    const HtvRlSummary& summary) {
+  absl::flat_hash_map<std::string, std::vector<int64_t>> result;
+  for (const HtvStageLine& line : summary.stage_lines) {
+    result[line.plane_name].push_back(line.line_id);
+  }
+  for (auto& [plane_name, line_ids] : result) {
+    absl::c_sort(line_ids);
+    line_ids.erase(std::unique(line_ids.begin(), line_ids.end()),
+                   line_ids.end());
+  }
+  return result;
+}
 
 int64_t HtvProfileStartNs(const XSpace& space) {
   const XPlane* task_env =
@@ -160,6 +274,36 @@ XPlaneBuilder& HtvT0Builder::GetOrCreateOutputPlane(const XPlane& src) {
   return *builder;
 }
 
+void HtvT0Builder::ShiftBufferedLinesToEpoch() {
+  for (XPlane& plane : *space_.mutable_planes()) {
+    for (XLine& line : *plane.mutable_lines()) {
+      line.set_timestamp_ns(
+          AbsoluteLineNs(line.timestamp_ns(), profile_start_ns_));
+    }
+  }
+  for (auto& [plane_name, lines] : host_lines_) {
+    for (auto& [line_id, state] : lines) {
+      // Shift every pre-Task-Env timestamp individually before taking the min
+      // so an earlier non-stage epoch chunk is not lost behind a smaller
+      // unshifted normalized timestamp.
+      if (!state.pre_task_env_timestamps_ns.empty()) {
+        int64_t earliest = AbsoluteLineNs(
+            state.pre_task_env_timestamps_ns.front(), profile_start_ns_);
+        for (int64_t ts : state.pre_task_env_timestamps_ns) {
+          earliest = std::min(earliest, AbsoluteLineNs(ts, profile_start_ns_));
+        }
+        state.timestamp_ns = earliest;
+        state.pre_task_env_timestamps_ns.clear();
+        state.pre_task_env_timestamps_ns.shrink_to_fit();
+      }
+      for (RawStageEvent& raw : state.stage_events) {
+        raw.line_timestamp_ns =
+            AbsoluteLineNs(raw.line_timestamp_ns, profile_start_ns_);
+      }
+    }
+  }
+}
+
 void HtvT0Builder::AddSpace(const XSpace& chunk) {
   for (const std::string& hostname : chunk.hostnames()) {
     if (!absl::c_linear_search(space_.hostnames(), hostname)) {
@@ -172,18 +316,8 @@ void HtvT0Builder::AddSpace(const XSpace& chunk) {
     profile_start_ns_ = first_start
                             ? chunk_start_ns
                             : std::min(profile_start_ns_, chunk_start_ns);
-    if (first_start) {
-      for (XPlane& plane : *space_.mutable_planes()) {
-        for (XLine& line : *plane.mutable_lines()) {
-          if (const int64_t base_ns =
-                  HtvLineBaseNs(line.timestamp_ns(), profile_start_ns_);
-              base_ns > 0) {
-            line.set_timestamp_ns(
-                ClampToInt64(absl::int128(line.timestamp_ns()) + base_ns));
-          }
-        }
-      }
-    }
+    // Backfill epoch timestamps if device/host chunks arrived before Task Env.
+    if (first_start) ShiftBufferedLinesToEpoch();
   }
   const int64_t profile_start_ns =
       chunk_start_ns > 0 ? chunk_start_ns : profile_start_ns_;
@@ -196,7 +330,7 @@ void HtvT0Builder::AddSpace(const XSpace& chunk) {
     } else if (tsl::profiler::IsDevicePlane(plane)) {
       AddDevicePlane(plane, profile_start_ns);
     } else if (IsHostThreadPlane(plane.name())) {
-      AddHostPlane(plane);
+      AddHostPlane(plane, profile_start_ns);
     }
   }
 }
@@ -224,6 +358,13 @@ void HtvT0Builder::AddTaskEnvPlane(const XPlane& src) {
 }
 
 void HtvT0Builder::AddDevicePlane(const XPlane& src, int64_t profile_start_ns) {
+  if (absl::StartsWith(src.name(), tsl::profiler::kTpuPlanePrefix)) {
+    has_tpu_plane_ = true;
+  } else if (absl::StartsWith(src.name(), tsl::profiler::kGpuPlanePrefix)) {
+    has_gpu_plane_ = true;
+  } else if (src.name() == kMegascaleTracePlaneName) {
+    has_megascale_plane_ = true;
+  }
   XPlaneBuilder& dst = GetOrCreateOutputPlane(src);
   XPlaneVisitor visitor(&src);
   visitor.ForEachStat([&](const XStatVisitor& stat) {
@@ -237,7 +378,8 @@ void HtvT0Builder::AddDevicePlane(const XPlane& src, int64_t profile_start_ns) {
       deferred_device_lines_[src.name()].insert(line.Id());
       return;
     }
-    const int64_t line_ns = AbsoluteLineNs(line, profile_start_ns);
+    const int64_t line_ns =
+        AbsoluteLineNs(line.TimestampNs(), profile_start_ns);
     std::optional<XLineBuilder> dst_line;
     line.ForEachEvent([&](const XEventVisitor& event) {
       if (event.Name().empty()) return;
@@ -255,42 +397,117 @@ void HtvT0Builder::AddDevicePlane(const XPlane& src, int64_t profile_start_ns) {
   });
 }
 
-void HtvT0Builder::AddHostPlane(const XPlane& src) {
-  auto& line_ids = host_line_ids_[src.name()];
-  XPlaneVisitor(&src).ForEachLine([&](const XLineVisitor& line) {
+void HtvT0Builder::AddHostPlane(const XPlane& src, int64_t profile_start_ns) {
+  if (absl::StartsWith(src.name(), tsl::profiler::kPythonTracerPlaneName)) {
+    has_coordinator_signal_ = true;
+  }
+  const XPlaneVisitor visitor(&src, {}, {FindRlStatType});
+  const bool has_rl_stats =
+      visitor.GetStatMetadataByType(kRlStageStat) != nullptr ||
+      visitor.GetStatMetadataByType(kRlStepStat) != nullptr ||
+      visitor.GetStatMetadataByType(kRlPlacementStat) != nullptr;
+  auto& lines = host_lines_[src.name()];
+  visitor.ForEachLine([&](const XLineVisitor& line) {
     if (line.NumEvents() == 0) return;
-    if (line_ids.empty()) GetOrCreateOutputPlane(src);
-    line_ids.insert(line.Id());
+    if (lines.empty()) GetOrCreateOutputPlane(src);
+    const int64_t line_ns =
+        AbsoluteLineNs(line.TimestampNs(), profile_start_ns);
+    auto [it, inserted] = lines.try_emplace(line.Id());
+    HostLineState& state = it->second;
+    if (state.name.empty()) state.name = std::string(line.Name());
+    state.timestamp_ns =
+        inserted ? line_ns : std::min(state.timestamp_ns, line_ns);
+    if (profile_start_ns == 0) {
+      state.pre_task_env_timestamps_ns.push_back(line_ns);
+    }
+    if (!has_rl_stats) return;
+
+    line.ForEachEvent([&](const XEventVisitor& event) {
+      if (event.RawEvent().stats().empty()) return;
+      ParsedRlEvent parsed = ParseRlEvent(event);
+      if (!parsed.rl_placement.empty()) {
+        rl_placement_ = std::move(parsed.rl_placement);
+      }
+      if (!parsed.stage_event.has_value()) return;
+      has_coordinator_signal_ = true;
+      state.stage_events.push_back(
+          RawStageEvent{line_ns, *std::move(parsed.stage_event)});
+    });
   });
 }
 
 void HtvT0Builder::FinishDevicePlanes() {
   for (const auto& [plane_name, line_ids] : deferred_device_lines_) {
+    AddPlaceholderLineIfAbsent(*plane_builders_[plane_name], line_ids.size(),
+                               "tracks");
+  }
+}
+
+void HtvT0Builder::SortRawStageEvents(std::vector<RawStageEvent>& events) {
+  absl::c_stable_sort(events,
+                      [](const RawStageEvent& a, const RawStageEvent& b) {
+                        return a.StartPs() < b.StartPs();
+                      });
+}
+
+HtvHostKind HtvT0Builder::ClassifyHostKind() const {
+  if (has_tpu_plane_) return HtvHostKind::kTpuWorker;
+  if (has_gpu_plane_) return HtvHostKind::kUnknown;
+  if (has_coordinator_signal_) return HtvHostKind::kCoordinator;
+  if (has_megascale_plane_) return HtvHostKind::kPathwaysClient;
+  return HtvHostKind::kUnknown;
+}
+
+HtvStageLine HtvT0Builder::TakeStageLine(absl::string_view plane_name,
+                                         int64_t line_id, HostLineState state) {
+  // Sort by absolute start picoseconds (128-bit to avoid epoch overflow),
+  // then rebase offsets relative to `state.timestamp_ns`.
+  std::vector<RawStageEvent>& raw = state.stage_events;
+  SortRawStageEvents(raw);
+  HtvStageLine stage_line;
+  stage_line.plane_name = std::string(plane_name);
+  stage_line.line_id = line_id;
+  stage_line.name = std::move(state.name);
+  stage_line.timestamp_ns = state.timestamp_ns;
+  stage_line.events.reserve(raw.size());
+  for (RawStageEvent& item : raw) {
+    item.event.offset_ps = RebaseOffsetPs(
+        item.event.offset_ps, item.line_timestamp_ns, state.timestamp_ns);
+    stage_line.events.push_back(std::move(item.event));
+  }
+  return stage_line;
+}
+
+void HtvT0Builder::FinishHostPlanes(HtvT0Result& result) {
+  // Single sorted pass over `host_lines_` emits pinned T1 line headers and
+  // `rl_summary.stage_lines` together so they stay 1:1.
+  for (auto& [plane_name, lines] : host_lines_) {
+    if (lines.empty()) continue;
     XPlaneBuilder& plane = *plane_builders_[plane_name];
-    bool has_placeholder_id = false;
-    plane.ForEachLine([&](const XLineBuilder& line) {
-      if (line.Id() == kHtvPlaceholderLineId) has_placeholder_id = true;
-    });
-    if (has_placeholder_id) continue;
-    plane.GetOrCreateLine(kHtvPlaceholderLineId)
-        .SetName(absl::StrCat("+", line_ids.size(), " tracks"));
+    size_t num_pinned = 0;
+    for (auto& [line_id, state] : lines) {
+      if (state.stage_events.empty()) continue;
+      ++num_pinned;
+
+      XLineBuilder t1_line = plane.GetOrCreateLine(line_id);
+      t1_line.SetName(state.name);
+      t1_line.SetTimestampNs(state.timestamp_ns);
+      result.rl_summary.stage_lines.push_back(
+          TakeStageLine(plane_name, line_id, std::move(state)));
+    }
+    AddPlaceholderLineIfAbsent(plane, lines.size() - num_pinned, "threads");
   }
 }
 
-void HtvT0Builder::FinishHostPlanes() {
-  for (const auto& [plane_name, line_ids] : host_line_ids_) {
-    if (line_ids.empty()) continue;
-    plane_builders_[plane_name]
-        ->GetOrCreateLine(kHtvPlaceholderLineId)
-        .SetName(absl::StrCat("+", line_ids.size(), " threads"));
-  }
-}
-
-XSpace HtvT0Builder::Finish() && {
+HtvT0Result HtvT0Builder::Finish() && {
   FinishDevicePlanes();
-  FinishHostPlanes();
+  HtvT0Result result;
+  result.rl_summary.host_kind = ClassifyHostKind();
+  result.rl_summary.rl_placement = std::move(rl_placement_);
+  FinishHostPlanes(result);
   tsl::profiler::SortXSpace(&space_);
-  return std::move(space_);
+  result.space = std::move(space_);
+  return result;
 }
 
 }  // namespace htv

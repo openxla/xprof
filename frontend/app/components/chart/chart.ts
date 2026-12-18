@@ -58,6 +58,7 @@ export class Chart implements OnChanges, OnInit {
   private readonly elementRef: ElementRef = inject(ElementRef);
   private readonly destroyRef = inject(DestroyRef);
   private isSmallScreen = window.innerWidth < 960;
+  private unsubscribeUpdateListener?: () => void;
 
   @HostListener('window:resize')
   onResize() {
@@ -69,23 +70,35 @@ export class Chart implements OnChanges, OnInit {
   }
 
   ngOnInit() {
+    this.destroyRef.onDestroy(() => {
+      this.clearUpdateEventListener();
+    });
     this.loadGoogleChart();
   }
 
   ngOnChanges(changes: SimpleChanges) {
-    if (changes['dataInfo'] && this.dataInfo && this.dataInfo.dataProvider) {
+    if (changes['dataInfo']) {
       const previousInfo = changes['dataInfo'].previousValue as
         | ChartDataInfo
         | undefined;
-      // Clear a provider only when this chart filled it before, so a provider
-      // shared through `data: null` keeps data deferred until charts load.
-      const clearsOwnData =
-        previousInfo?.dataProvider === this.dataInfo.dataProvider &&
-        Boolean(previousInfo?.data);
-      if (this.dataInfo.data || clearsOwnData) {
-        this.dataInfo.dataProvider.parseData(this.dataInfo.data);
+      const providerChanged =
+        previousInfo?.dataProvider !== this.dataInfo?.dataProvider;
+      if (providerChanged) {
+        this.clearUpdateEventListener();
       }
-      this.dataInfo.dataProvider.setFilters(this.dataInfo.filters || []);
+      if (this.dataInfo && this.dataInfo.dataProvider) {
+        if (providerChanged && this.chart) {
+          this.initDataProvider();
+        } else {
+          // Clear a provider only when this chart filled it before, so a
+          // provider shared through `data: null` keeps deferred data.
+          const clearsOwnData = !providerChanged && Boolean(previousInfo?.data);
+          if (this.dataInfo.data || clearsOwnData) {
+            this.dataInfo.dataProvider.parseData(this.dataInfo.data);
+          }
+          this.dataInfo.dataProvider.setFilters(this.dataInfo.filters || []);
+        }
+      }
     }
     this.draw();
   }
@@ -221,7 +234,13 @@ export class Chart implements OnChanges, OnInit {
     }
   }
 
+  private clearUpdateEventListener() {
+    this.unsubscribeUpdateListener?.();
+    this.unsubscribeUpdateListener = undefined;
+  }
+
   initDataProvider() {
+    this.clearUpdateEventListener();
     if (!this.dataInfo || !this.dataInfo.dataProvider) {
       return;
     }
@@ -236,9 +255,10 @@ export class Chart implements OnChanges, OnInit {
       this.dataInfo.dataProvider.flushPendingData?.();
     }
     this.dataInfo.dataProvider.setFilters(this.dataInfo.filters || []);
-    this.dataInfo.dataProvider.setUpdateEventListener(() => {
-      this.draw();
-    });
+    this.unsubscribeUpdateListener =
+      this.dataInfo.dataProvider.setUpdateEventListener(() => {
+        this.draw();
+      });
   }
 }
 

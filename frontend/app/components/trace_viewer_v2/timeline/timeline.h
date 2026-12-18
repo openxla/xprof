@@ -2638,6 +2638,11 @@ class Timeline {
   void HandleMouseDrag(Pixel timeline_origin_x);
   void HandleMouseRelease();
   void CancelActiveMouseInteraction();
+  // Returns whether releasing the left mouse button now would end a click on
+  // the timeline rather than a drag: no close button took the press, and the
+  // pointer is within the click distance of where the button was pressed (if
+  // that position was recorded).
+  bool IsReleaseAClick() const;
 
   // Helper to handle bookmark addition upon mouse release.
   // Returns true if a bookmark was successfully added.

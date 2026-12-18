@@ -623,6 +623,14 @@ float GetSpeedMultiplier(const ImGuiIO& io, ImGuiKey key, float shift_factor,
   return multiplier;
 }
 
+// Returns whether `pos` is too far from `press_pos`, where the mouse button
+// was pressed, for releasing the button at `pos` to be a click.
+bool IsBeyondClickDistance(const ImVec2& pos, const ImVec2& press_pos) {
+  const float dx = pos.x - press_pos.x;
+  const float dy = pos.y - press_pos.y;
+  return dx * dx + dy * dy > kClickDistanceThresholdSquared;
+}
+
 // Extracts process sort indices from metadata events in search results.
 absl::flat_hash_map<ProcessId, uint32_t> GetProcessSortIndices(
     const ParsedTraceEvents& search_results) {
@@ -5381,8 +5389,6 @@ bool Timeline::HandleProcessTrackHeaderClick(
   }
   // Releasing the mouse to drop a dragged track is not a click.
   if (is_dragging_track()) return false;
-  // Neither is releasing a press on a close button drawn over the header.
-  if (close_button_pressed_) return false;
 
   const Pixel timeline_start_x = tracks_start_screen_pos.x + label_width_;
   const Pixel timeline_end_x =
@@ -5405,15 +5411,7 @@ bool Timeline::HandleProcessTrackHeaderClick(
   // bookmarks).
   if (ImGui::IsMouseReleased(0) && !ImGui::GetIO().KeyCtrl &&
       !ImGui::GetIO().KeySuper) {
-    bool is_click = true;
-    if (selection_start_pos_) {
-      const float dx = ImGui::GetIO().MousePos.x - selection_start_pos_->x;
-      const float dy = ImGui::GetIO().MousePos.y - selection_start_pos_->y;
-      const float distance_squared = dx * dx + dy * dy;
-      if (distance_squared > kClickDistanceThresholdSquared) {
-        is_click = false;
-      }
-    }
+    const bool is_click = IsReleaseAClick();
     if (is_click) {
       BeginExpandToggleMotion(group_index, group.expanded);
       group.expanded = !group.expanded;
@@ -6757,16 +6755,8 @@ void Timeline::DrawEvent(int group_index, int event_index,
 
       // ImGui uses 0 to represent the left mouse button, as defined in the
       // ImGuiMouseButton enum. We check if the left mouse button was clicked.
-      if (ImGui::IsMouseReleased(0) && !close_button_pressed_) {
-        bool is_click = true;
-        if (selection_start_pos_) {
-          const float dx = ImGui::GetIO().MousePos.x - selection_start_pos_->x;
-          const float dy = ImGui::GetIO().MousePos.y - selection_start_pos_->y;
-          const float distance_squared = dx * dx + dy * dy;
-          if (distance_squared > kClickDistanceThresholdSquared) {
-            is_click = false;
-          }
-        }
+      if (ImGui::IsMouseReleased(0)) {
+        const bool is_click = IsReleaseAClick();
         if (is_click) {
           event_clicked_this_frame_ = true;
 
@@ -7111,16 +7101,8 @@ void Timeline::DrawCounterTooltip(int group_index, const CounterData& data,
 
     // ImGui uses 0 to represent the left mouse button, as defined in the
     // ImGuiMouseButton enum. We check if the left mouse button was clicked.
-    if (ImGui::IsMouseReleased(0) && !close_button_pressed_) {
-      bool is_click = true;
-      if (selection_start_pos_) {
-        const float dx = ImGui::GetIO().MousePos.x - selection_start_pos_->x;
-        const float dy = ImGui::GetIO().MousePos.y - selection_start_pos_->y;
-        const float distance_squared = dx * dx + dy * dy;
-        if (distance_squared > kClickDistanceThresholdSquared) {
-          is_click = false;
-        }
-      }
+    if (ImGui::IsMouseReleased(0)) {
+      const bool is_click = IsReleaseAClick();
       if (is_click) {
         event_clicked_this_frame_ = true;
         const int64_t clicked_bundle =
@@ -8806,16 +8788,8 @@ void Timeline::HandleEventDeselection() {
   if ((has_single_selection || has_rectangle_selection) &&
       ImGui::IsMouseReleased(0) &&
       ImGui::IsWindowHovered(ImGuiHoveredFlags_ChildWindows) &&
-      !event_clicked_this_frame_ && !close_button_pressed_) {
-    bool is_click = true;
-    if (selection_start_pos_) {
-      const float dx = ImGui::GetIO().MousePos.x - selection_start_pos_->x;
-      const float dy = ImGui::GetIO().MousePos.y - selection_start_pos_->y;
-      const float distance_squared = dx * dx + dy * dy;
-      if (distance_squared > kClickDistanceThresholdSquared) {
-        is_click = false;
-      }
-    }
+      !event_clicked_this_frame_) {
+    const bool is_click = IsReleaseAClick();
     if (is_click) {
       if (has_single_selection) {
         SetSelectedEventIndex(-1);
@@ -9044,24 +9018,24 @@ void Timeline::DrawToast(absl::string_view message, float& timer,
                      message.data() + message.size());
 }
 
+bool Timeline::IsReleaseAClick() const {
+  // Releasing a press that a close button took is not a click on what is
+  // under the button.
+  if (close_button_pressed_) return false;
+  return !selection_start_pos_.has_value() ||
+         !IsBeyondClickDistance(ImGui::GetIO().MousePos, *selection_start_pos_);
+}
+
 void Timeline::HandleMouseRelease() {
   if (ImGui::IsMouseReleased(0)) {
     is_dragging_ = false;
     is_selecting_ = false;
     time_range_resizing_state_.reset();
 
-    bool is_click = false;
     // The position is invalid when the button was released outside the canvas:
     // that is a cancelled drag, not a click.
-    if (selection_start_pos_ && ImGui::IsMousePosValid() &&
-        !close_button_pressed_) {
-      const float dx = ImGui::GetIO().MousePos.x - selection_start_pos_->x;
-      const float dy = ImGui::GetIO().MousePos.y - selection_start_pos_->y;
-      const float distance_squared = dx * dx + dy * dy;
-      if (distance_squared <= kClickDistanceThresholdSquared) {
-        is_click = true;
-      }
-    }
+    const bool is_click = selection_start_pos_.has_value() &&
+                          ImGui::IsMousePosValid() && IsReleaseAClick();
 
     // If a bookmark was handled (e.g., added via Ctrl+Click), bypass
     // selection or time range additions. This prevents accidentally adding
@@ -9111,10 +9085,7 @@ bool Timeline::HandleBookmarkAddition(bool is_click) {
 bool Timeline::HandleSelectionOrTimeRangeAddition() {
   if (mouse_mode_ == MouseMode::kSelect && selection_start_pos_ &&
       selection_end_pos_) {
-    const float dx = selection_end_pos_->x - selection_start_pos_->x;
-    const float dy = selection_end_pos_->y - selection_start_pos_->y;
-    const float distance_squared = dx * dx + dy * dy;
-    if (distance_squared > kClickDistanceThresholdSquared) {
+    if (IsBeyondClickDistance(*selection_end_pos_, *selection_start_pos_)) {
       ImRect selection_rect =
           ImRect(std::min(selection_start_pos_->x, selection_end_pos_->x),
                  std::min(selection_start_pos_->y, selection_end_pos_->y),

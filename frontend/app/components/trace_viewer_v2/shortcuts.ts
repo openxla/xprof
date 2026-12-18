@@ -30,6 +30,8 @@ export const ShortcutKey = {
   ZERO: '0',
   ARROW_LEFT: '←',
   ARROW_RIGHT: '→',
+  ALT_ARROW_LEFT: 'Alt/Option+←',
+  ALT_ARROW_RIGHT: 'Alt/Option+→',
   // General Shortcuts
   SPACE: 'Space',
   SLASH: '/',
@@ -279,6 +281,11 @@ export const TRACE_VIEWER_SHORTCUTS: ShortcutSection[] = [
           label: 'Double Click Header',
           icon: 'refresh',
         },
+      },
+      {
+        description: 'Previous / next view',
+        keys: [ShortcutKey.ALT_ARROW_LEFT, ShortcutKey.ALT_ARROW_RIGHT],
+        separator: KeySeparator.OR,
       },
     ],
   },

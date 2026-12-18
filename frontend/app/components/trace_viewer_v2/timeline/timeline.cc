@@ -8648,9 +8648,36 @@ bool Timeline::HandleKeyboard() {
   const ImGuiIO& io = ImGui::GetIO();
   bool is_interacting = false;
 
+  // Go back or forward between visited views ('Alt+<-' or 'Alt+->'). With Alt,
+  // the two arrow keys neither pan nor select another event (see below), and
+  // releasing Alt before the arrow keeps the key suppressed until release.
+  if (!ImGui::IsKeyDown(ImGuiKey_LeftArrow)) {
+    alt_left_arrow_consumed_ = false;
+  }
+  if (!ImGui::IsKeyDown(ImGuiKey_RightArrow)) {
+    alt_right_arrow_consumed_ = false;
+  }
+  const bool alt_only =
+      io.KeyAlt && !io.KeyShift && !io.KeyCtrl && !io.KeySuper;
+  if (alt_only && ImGui::IsKeyPressed(ImGuiKey_LeftArrow, /*repeat=*/false)) {
+    alt_left_arrow_consumed_ = true;
+    if (!GoToPreviousView()) {
+      ShowNavigationWarningNotification(kCannotGoBackNotification);
+    }
+    is_interacting = true;
+  }
+  if (alt_only && ImGui::IsKeyPressed(ImGuiKey_RightArrow, /*repeat=*/false)) {
+    alt_right_arrow_consumed_ = true;
+    if (!GoToNextView()) {
+      ShowNavigationWarningNotification(kCannotGoForwardNotification);
+    }
+    is_interacting = true;
+  }
+
   // Pan left ('a', or LeftArrow when no event is selected)
   if (ImGui::IsKeyDown(ImGuiKey_A) ||
-      (selected_event_index_ == -1 && ImGui::IsKeyDown(ImGuiKey_LeftArrow))) {
+      (selected_event_index_ == -1 && !io.KeyAlt && !alt_left_arrow_consumed_ &&
+       ImGui::IsKeyDown(ImGuiKey_LeftArrow))) {
     ImGuiKey key =
         ImGui::IsKeyDown(ImGuiKey_A) ? ImGuiKey_A : ImGuiKey_LeftArrow;
     float multiplier = GetSpeedMultiplier(io, key, kShiftPanAccelerateFactor,
@@ -8662,7 +8689,8 @@ bool Timeline::HandleKeyboard() {
   }
   // Pan right ('d', 'e', or RightArrow when no event is selected)
   if (ImGui::IsKeyDown(ImGuiKey_D) || ImGui::IsKeyDown(ImGuiKey_E) ||
-      (selected_event_index_ == -1 && ImGui::IsKeyDown(ImGuiKey_RightArrow))) {
+      (selected_event_index_ == -1 && !io.KeyAlt &&
+       !alt_right_arrow_consumed_ && ImGui::IsKeyDown(ImGuiKey_RightArrow))) {
     ImGuiKey key =
         ImGui::IsKeyDown(ImGuiKey_D)
             ? ImGuiKey_D
@@ -8751,7 +8779,7 @@ bool Timeline::HandleKeyboard() {
   }
 
   // Select previous event ('<-' when event selected, or 'Shift+Tab')
-  if ((selected_event_index_ != -1 &&
+  if ((selected_event_index_ != -1 && !io.KeyAlt && !alt_left_arrow_consumed_ &&
        ImGui::IsKeyPressed(ImGuiKey_LeftArrow)) ||
       (ImGui::IsKeyPressed(ImGuiKey_Tab) && io.KeyShift)) {
     SelectPreviousEvent();
@@ -8759,7 +8787,8 @@ bool Timeline::HandleKeyboard() {
   }
 
   // Select next event ('->' when event selected, or 'Tab')
-  if ((selected_event_index_ != -1 &&
+  if ((selected_event_index_ != -1 && !io.KeyAlt &&
+       !alt_right_arrow_consumed_ &&
        ImGui::IsKeyPressed(ImGuiKey_RightArrow)) ||
       (ImGui::IsKeyPressed(ImGuiKey_Tab) && !io.KeyShift)) {
     SelectNextEvent();

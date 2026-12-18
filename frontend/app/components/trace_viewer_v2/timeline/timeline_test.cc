@@ -2688,6 +2688,20 @@ TEST_F(MockTimelineImGuiFixture,
   SimulateFrame();
 }
 
+TEST_F(MockTimelineImGuiFixture, HandleKeyboard_AltLeftArrow_DoesNotPan) {
+  ImGui::GetIO().AddKeyEvent(ImGuiMod_Alt, true);
+  ImGui::GetIO().AddKeyEvent(ImGuiKey_LeftArrow, true);
+  EXPECT_CALL(timeline_, Pan).Times(0);
+  SimulateFrame();
+}
+
+TEST_F(MockTimelineImGuiFixture, HandleKeyboard_AltRightArrow_DoesNotPan) {
+  ImGui::GetIO().AddKeyEvent(ImGuiMod_Alt, true);
+  ImGui::GetIO().AddKeyEvent(ImGuiKey_RightArrow, true);
+  EXPECT_CALL(timeline_, Pan).Times(0);
+  SimulateFrame();
+}
+
 TEST_F(MockTimelineImGuiFixture, HandleKeyboard_Comma_ZoomsIn) {
   ImGui::GetIO().AddKeyEvent(ImGuiKey_Comma, true);
   EXPECT_CALL(timeline_,
@@ -2849,6 +2863,42 @@ TEST_F(MockTimelineImGuiFixture, HandleKeyboard_SelectNextAndPrevShortcuts) {
   ImGui::GetIO().AddKeyEvent(ImGuiKey_LeftArrow, true);
   SimulateFrame();
   EXPECT_EQ(timeline_.selected_event_index(), 0);
+}
+
+TEST_F(MockTimelineImGuiFixture,
+       HandleKeyboard_AltRightArrow_KeepsSelectedEvent) {
+  FlameChartTimelineData data = CreateTimelineData({
+      {.name = "event_0", .start_time = 100.0, .total_time = 50.0, .level = 0},
+      {.name = "event_1", .start_time = 200.0, .total_time = 50.0, .level = 0},
+  });
+  data.level_offsets = {0, 2};
+  data.level_event_indices = {0, 1};
+  timeline_.SetTimelineData(std::move(data));
+  timeline_.RevealEvent(0);
+
+  ImGui::GetIO().AddKeyEvent(ImGuiMod_Alt, true);
+  ImGui::GetIO().AddKeyEvent(ImGuiKey_RightArrow, true);
+  SimulateFrame();
+
+  EXPECT_EQ(timeline_.selected_event_index(), 0);
+}
+
+TEST_F(MockTimelineImGuiFixture,
+       HandleKeyboard_AltLeftArrow_KeepsSelectedEvent) {
+  FlameChartTimelineData data = CreateTimelineData({
+      {.name = "event_0", .start_time = 100.0, .total_time = 50.0, .level = 0},
+      {.name = "event_1", .start_time = 200.0, .total_time = 50.0, .level = 0},
+  });
+  data.level_offsets = {0, 2};
+  data.level_event_indices = {0, 1};
+  timeline_.SetTimelineData(std::move(data));
+  timeline_.RevealEvent(1);
+
+  ImGui::GetIO().AddKeyEvent(ImGuiMod_Alt, true);
+  ImGui::GetIO().AddKeyEvent(ImGuiKey_LeftArrow, true);
+  SimulateFrame();
+
+  EXPECT_EQ(timeline_.selected_event_index(), 1);
 }
 
 TEST_F(MockTimelineImGuiFixture, HandleKeyboard_TabAndShiftTabSelectEvents) {
@@ -13409,6 +13459,13 @@ class TimelineViewHistoryTest : public RealTimelineImGuiFixture {
     EXPECT_DOUBLE_EQ(timeline_.visible_range_target().end(), end);
   }
 
+  // Presses `key` while Alt is held, and draws a frame. Both keys stay down.
+  void PressWithAlt(ImGuiKey key) {
+    ImGui::GetIO().AddKeyEvent(ImGuiMod_Alt, true);
+    ImGui::GetIO().AddKeyEvent(key, true);
+    SimulateFrame();
+  }
+
   absl::Time now_ = absl::UnixEpoch();
   // The number of `kViewportChanged` events that the timeline emitted.
   int viewport_changed_count_ = 0;
@@ -13670,6 +13727,115 @@ TEST_F(TimelineViewHistoryTest, DisabledViewHistoryDoesNotRecordOrNavigate) {
 
   EXPECT_FALSE(timeline_.GoToPreviousView());
   EXPECT_FALSE(timeline_.GoToNextView());
+}
+
+TEST_F(TimelineViewHistoryTest, AltLeftArrowGoesToPreviousView) {
+  MoveToAndStay({0.0, 100.0});
+  MoveToAndStay({20.0, 40.0});
+
+  PressWithAlt(ImGuiKey_LeftArrow);
+
+  ExpectViewTarget(0.0, 100.0);
+  EXPECT_EQ(timeline_.get_bounds_notification_message_for_test(), "");
+}
+
+TEST_F(TimelineViewHistoryTest, AltRightArrowGoesToNextView) {
+  MoveToAndStay({0.0, 100.0});
+  MoveToAndStay({20.0, 40.0});
+  ASSERT_TRUE(timeline_.GoToPreviousView());
+  SimulateFrame();
+
+  PressWithAlt(ImGuiKey_RightArrow);
+
+  ExpectViewTarget(20.0, 40.0);
+  EXPECT_EQ(timeline_.get_bounds_notification_message_for_test(), "");
+}
+
+TEST_F(TimelineViewHistoryTest, HeldAltLeftArrowGoesBackOneView) {
+  MoveToAndStay({0.0, 100.0});
+  MoveToAndStay({20.0, 40.0});
+  MoveToAndStay({25.0, 30.0});
+
+  PressWithAlt(ImGuiKey_LeftArrow);
+  // One second, which is longer than the delay before a held key repeats.
+  for (int frame = 0; frame < 10; ++frame) SimulateFrame();
+
+  ExpectViewTarget(20.0, 40.0);
+}
+
+TEST_F(TimelineViewHistoryTest, HeldAltRightArrowGoesForwardOneView) {
+  MoveToAndStay({0.0, 100.0});
+  MoveToAndStay({20.0, 40.0});
+  MoveToAndStay({25.0, 30.0});
+  ASSERT_TRUE(timeline_.GoToPreviousView());
+  SimulateFrame();
+  ASSERT_TRUE(timeline_.GoToPreviousView());
+  SimulateFrame();
+
+  PressWithAlt(ImGuiKey_RightArrow);
+  // One second, which is longer than the delay before a held key repeats.
+  for (int frame = 0; frame < 10; ++frame) SimulateFrame();
+
+  ExpectViewTarget(20.0, 40.0);
+}
+
+TEST_F(TimelineViewHistoryTest,
+       ReleasingAltBeforeArrowDoesNotPanOrWipeForwardHistory) {
+  timeline_.set_data_time_range({0.0, 200.0});
+  MoveToAndStay({50.0, 150.0});
+  MoveToAndStay({70.0, 90.0});
+
+  PressWithAlt(ImGuiKey_LeftArrow);
+  ExpectViewTarget(50.0, 150.0);
+
+  // Release Alt while LeftArrow is still held down.
+  ImGui::GetIO().AddKeyEvent(ImGuiMod_Alt, false);
+  SimulateFrame();
+  ExpectViewTarget(50.0, 150.0);
+
+  // Releasing LeftArrow clears the latch; forward history must remain intact.
+  ImGui::GetIO().AddKeyEvent(ImGuiKey_LeftArrow, false);
+  SimulateFrame();
+  EXPECT_TRUE(timeline_.GoToNextView());
+  ExpectViewTarget(70.0, 90.0);
+}
+
+TEST_F(TimelineViewHistoryTest, AltShiftArrowDoesNotNavigateHistory) {
+  MoveToAndStay({0.0, 100.0});
+  MoveToAndStay({20.0, 40.0});
+
+  ImGuiIO& io = ImGui::GetIO();
+  io.AddKeyEvent(ImGuiMod_Alt, true);
+  io.AddKeyEvent(ImGuiMod_Shift, true);
+  io.AddKeyEvent(ImGuiKey_LeftArrow, true);
+  SimulateFrame();
+  io.AddKeyEvent(ImGuiKey_LeftArrow, false);
+  io.AddKeyEvent(ImGuiMod_Shift, false);
+  io.AddKeyEvent(ImGuiMod_Alt, false);
+
+  ExpectViewTarget(20.0, 40.0);
+}
+
+TEST_F(TimelineViewHistoryTest, AltLeftArrowWithoutEarlierViewNotifiesUser) {
+  MoveToAndStay({20.0, 40.0});
+
+  PressWithAlt(ImGuiKey_LeftArrow);
+
+  ExpectViewTarget(20.0, 40.0);
+  EXPECT_EQ(timeline_.get_bounds_notification_message_for_test(),
+            kCannotGoBackNotification);
+  EXPECT_GT(timeline_.get_bounds_notification_timer_for_test(), 0.0f);
+}
+
+TEST_F(TimelineViewHistoryTest, AltRightArrowWithoutLaterViewNotifiesUser) {
+  MoveToAndStay({20.0, 40.0});
+
+  PressWithAlt(ImGuiKey_RightArrow);
+
+  ExpectViewTarget(20.0, 40.0);
+  EXPECT_EQ(timeline_.get_bounds_notification_message_for_test(),
+            kCannotGoForwardNotification);
+  EXPECT_GT(timeline_.get_bounds_notification_timer_for_test(), 0.0f);
 }
 
 TEST_F(MockTimelineImGuiFixture, FindFirstVisibleAncestorIndex_SelfCollapse) {

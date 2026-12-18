@@ -160,7 +160,8 @@ ImVec2 NormalizeWheelDelta(const EmscriptenWheelEvent& event,
 
 }  // namespace
 
-// Returns true if an input element has focus or DOM text is selected.
+// Returns true if an input element (including inside open Shadow DOM) has focus
+// or DOM text is selected.
 int HasDOMSelectionOrActiveInput() {
   return EM_ASM_INT({
     const selection = window.getSelection() || document.getSelection();
@@ -173,11 +174,39 @@ int HasDOMSelectionOrActiveInput() {
         return 1;
       }
     }
-    const activeElement = document.activeElement;
+    let activeElement = document.activeElement;
+    while (activeElement && activeElement.shadowRoot &&
+           activeElement.shadowRoot.activeElement) {
+      activeElement = activeElement.shadowRoot.activeElement;
+    }
     if (!activeElement) return 0;
     const tagName = activeElement.tagName.toLowerCase();
     return tagName === 'input' || tagName === 'textarea' ||
            activeElement.isContentEditable ? 1 : 0;
+  });
+}
+
+// Returns true if a modal dialog (help, preferences, or Angular CDK dialog) is
+// currently open so keyboard shortcuts do not act on the timeline behind it.
+int HasOpenModalDialog() {
+  return EM_ASM_INT({
+    const helpDialog = document.querySelector('trace-viewer-help-dialog');
+    if (helpDialog && helpDialog.open === true) {
+      return 1;
+    }
+    const customPanel =
+        document.querySelector('trace-viewer-customization-panel');
+    if (customPanel && customPanel.shadowRoot) {
+      const mdDialog = customPanel.shadowRoot.querySelector('md-dialog');
+      if (mdDialog &&
+          (mdDialog.open === true || mdDialog.hasAttribute('open'))) {
+        return 1;
+      }
+    }
+    if (document.querySelector('.cdk-overlay-container [role="dialog"]')) {
+      return 1;
+    }
+    return 0;
   });
 }
 
@@ -207,9 +236,9 @@ EM_BOOL HandleKeyDown(int, const EmscriptenKeyboardEvent* event, void*) {
     return false;
   }
 
-  // If a native input element has focus or DOM text is selected, do not let
-  // ImGui capture the keyboard or trigger canvas redraws.
-  if (HasDOMSelectionOrActiveInput()) {
+  // If a native input element has focus, DOM text is selected, or a modal
+  // dialog is open, do not let ImGui capture the keyboard.
+  if (HasDOMSelectionOrActiveInput() || HasOpenModalDialog()) {
     return false;
   }
 
@@ -223,6 +252,12 @@ EM_BOOL HandleKeyDown(int, const EmscriptenKeyboardEvent* event, void*) {
   ImGuiKey key = TranslateKey(event->code);
   if (key != ImGuiKey_None) {
     ImGui::GetIO().AddKeyEvent(key, true);
+  }
+  // Alt+Left and Alt+Right go back and forward between views of the trace, so
+  // the browser must not go back or forward between pages as well.
+  if (event->altKey && !event->shiftKey &&
+      (key == ImGuiKey_LeftArrow || key == ImGuiKey_RightArrow)) {
+    return true;
   }
   return ImGui::GetIO().WantCaptureKeyboard;
 }
@@ -249,6 +284,9 @@ EM_BOOL HandleKeyUp(int, const EmscriptenKeyboardEvent* event, void*) {
   ImGuiKey key = TranslateKey(event->code);
   if (key != ImGuiKey_None) {
     ImGui::GetIO().AddKeyEvent(key, false);
+  }
+  if (HasOpenModalDialog()) {
+    return false;
   }
   return ImGui::GetIO().WantCaptureKeyboard;
 }

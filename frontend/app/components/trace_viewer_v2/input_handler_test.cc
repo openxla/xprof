@@ -267,6 +267,44 @@ TEST_F(InputHandlerTest, HandleKeyDownReturnsFalseWhenModifierKeysArePressed) {
 
   EXPECT_FALSE(handled);
 }
+
+TEST_F(InputHandlerTest, HandleKeyDownKeepsAltArrowKeysFromBrowser) {
+  ASSERT_FALSE(ImGui::GetIO().WantCaptureKeyboard);
+  for (const char* code : {"ArrowLeft", "ArrowRight"}) {
+    EmscriptenKeyboardEvent event;
+    memset(&event, 0, sizeof(event));
+    event.altKey = true;
+    strncpy(event.code, code, sizeof(event.code) - 1);
+
+    EXPECT_TRUE(HandleKeyDown(0, &event, nullptr))
+        << "Failed for code: " << code;
+  }
+}
+
+TEST_F(InputHandlerTest, HandleKeyDownLeavesOtherAltKeysToBrowser) {
+  ASSERT_FALSE(ImGui::GetIO().WantCaptureKeyboard);
+  for (const char* code : {"ArrowUp", "ArrowDown", "KeyD"}) {
+    EmscriptenKeyboardEvent event;
+    memset(&event, 0, sizeof(event));
+    event.altKey = true;
+    strncpy(event.code, code, sizeof(event.code) - 1);
+
+    EXPECT_FALSE(HandleKeyDown(0, &event, nullptr))
+        << "Failed for code: " << code;
+  }
+}
+
+TEST_F(InputHandlerTest, HandleKeyDownLeavesArrowKeysWithoutAltToBrowser) {
+  ASSERT_FALSE(ImGui::GetIO().WantCaptureKeyboard);
+  for (const char* code : {"ArrowLeft", "ArrowRight"}) {
+    EmscriptenKeyboardEvent event;
+    memset(&event, 0, sizeof(event));
+    strncpy(event.code, code, sizeof(event.code) - 1);
+
+    EXPECT_FALSE(HandleKeyDown(0, &event, nullptr))
+        << "Failed for code: " << code;
+  }
+}
 EM_JS(void, SetDOMSelectionForTest, (const char* selectedText), {
   const range = document.createRange();
   let span = document.getElementById('test-selection-span');
@@ -297,6 +335,122 @@ TEST_F(InputHandlerTest, HandleKeyDownReturnsFalseWhenDOMTextIsSelected) {
   EmscriptenKeyboardEvent event;
   memset(&event, 0, sizeof(event));
   strncpy(event.code, "KeyA", sizeof(event.code) - 1);
+
+  EM_BOOL handled = HandleKeyDown(0, &event, nullptr);
+
+  ClearDOMSelectionForTest();
+
+  EXPECT_FALSE(handled);
+}
+
+TEST_F(InputHandlerTest, HandleKeyDownLeavesAltShiftArrowKeysToBrowser) {
+  ASSERT_FALSE(ImGui::GetIO().WantCaptureKeyboard);
+  for (const char* code : {"ArrowLeft", "ArrowRight"}) {
+    EmscriptenKeyboardEvent event;
+    memset(&event, 0, sizeof(event));
+    event.altKey = true;
+    event.shiftKey = true;
+    strncpy(event.code, code, sizeof(event.code) - 1);
+
+    EXPECT_FALSE(HandleKeyDown(0, &event, nullptr))
+        << "Failed for code: " << code;
+  }
+}
+
+EM_JS(void, FocusShadowInputForTest, (), {
+  let host = document.getElementById('test-shadow-input-host');
+  if (!host) {
+    host = document.createElement('div');
+    host.id = 'test-shadow-input-host';
+    const shadow = host.attachShadow({mode: 'open'});
+    const input = document.createElement('input');
+    shadow.appendChild(input);
+    document.body.appendChild(host);
+  }
+  host.shadowRoot.querySelector('input').focus();
+});
+
+EM_JS(void, ClearShadowInputForTest, (), {
+  const host = document.getElementById('test-shadow-input-host');
+  if (host) host.remove();
+});
+
+TEST_F(InputHandlerTest,
+       HandleKeyDownLeavesAltArrowKeysToBrowserInShadowInput) {
+  FocusShadowInputForTest();
+
+  EmscriptenKeyboardEvent event;
+  memset(&event, 0, sizeof(event));
+  event.altKey = true;
+  strncpy(event.code, "ArrowLeft", sizeof(event.code) - 1);
+
+  EM_BOOL handled = HandleKeyDown(0, &event, nullptr);
+  ClearShadowInputForTest();
+
+  EXPECT_FALSE(handled);
+}
+
+EM_JS(void, SetOpenCdkModalForTest, (int open), {
+  let overlay = document.getElementById('test-cdk-overlay');
+  if (open) {
+    if (!overlay) {
+      overlay = document.createElement('div');
+      overlay.id = 'test-cdk-overlay';
+      overlay.className = 'cdk-overlay-container';
+      const dialog = document.createElement('div');
+      dialog.setAttribute('role', 'dialog');
+      overlay.appendChild(dialog);
+      document.body.appendChild(overlay);
+    }
+  } else if (overlay) {
+    overlay.remove();
+  }
+});
+
+TEST_F(InputHandlerTest,
+       HandleKeyDownLeavesAltArrowKeysToBrowserWhenModalDialogOpen) {
+  SetOpenCdkModalForTest(1);
+
+  EmscriptenKeyboardEvent event;
+  memset(&event, 0, sizeof(event));
+  event.altKey = true;
+  strncpy(event.code, "ArrowLeft", sizeof(event.code) - 1);
+
+  EM_BOOL handled = HandleKeyDown(0, &event, nullptr);
+  SetOpenCdkModalForTest(0);
+
+  EXPECT_FALSE(handled);
+}
+
+TEST_F(InputHandlerTest,
+       HandleKeyUpReleasesKeyWithoutCapturingWhenModalDialogOpen) {
+  ImGuiIO& io = ImGui::GetIO();
+  io.AddKeyEvent(ImGuiKey_A, true);
+  RunFrame();
+  ASSERT_TRUE(ImGui::IsKeyDown(ImGuiKey_A));
+  io.WantCaptureKeyboard = true;
+  ASSERT_TRUE(io.WantCaptureKeyboard);
+
+  SetOpenCdkModalForTest(1);
+  EmscriptenKeyboardEvent event;
+  memset(&event, 0, sizeof(event));
+  strncpy(event.code, "KeyA", sizeof(event.code) - 1);
+  EM_BOOL handled = HandleKeyUp(0, &event, nullptr);
+  SetOpenCdkModalForTest(0);
+
+  EXPECT_FALSE(handled);
+  RunFrame();
+  EXPECT_FALSE(ImGui::IsKeyDown(ImGuiKey_A));
+}
+
+TEST_F(InputHandlerTest,
+       HandleKeyDownLeavesAltArrowKeysToBrowserWhenDOMTextIsSelected) {
+  SetDOMSelectionForTest("sample selected text");
+
+  EmscriptenKeyboardEvent event;
+  memset(&event, 0, sizeof(event));
+  event.altKey = true;
+  strncpy(event.code, "ArrowLeft", sizeof(event.code) - 1);
 
   EM_BOOL handled = HandleKeyDown(0, &event, nullptr);
 

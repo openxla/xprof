@@ -3383,6 +3383,11 @@ class Timeline {
   // While unchanged, suppresses unprompted post-load refetches on the overview;
   // cleared once the viewport moves or a new dataset loads.
   std::optional<TimeRange> initial_auto_visible_range_;
+  // Latches that an arrow key was consumed by Alt+Arrow view navigation, so
+  // releasing Alt before releasing the arrow does not trigger arrow panning or
+  // event stepping (and wipe forward view history).
+  bool alt_left_arrow_consumed_ = false;
+  bool alt_right_arrow_consumed_ = false;
   // The visible time ranges on which the user stayed, for
   // `GoToPreviousView()` and `GoToNextView()`.
   bool view_history_enabled_ = true;

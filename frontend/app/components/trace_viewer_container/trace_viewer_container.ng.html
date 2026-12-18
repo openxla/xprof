@@ -253,7 +253,8 @@
         <div
           class="right-panel-card"
           role="complementary"
-          aria-label="Right Side Panel">
+          aria-label="Right Side Panel"
+          tabindex="-1">
           @if (rightSidePanelEnabled && activeRightSidePanelTab === commentsTabId) {
             <comments-panel
               [sessionId]="commentsSessionId"
@@ -277,17 +278,17 @@
             (visibleRangeChange)="onMinimapVisibleRangeChange($event)"
             (selectEvent)="onMinimapSelectEvent($event)">
           </kernel-minimap>
-          <canvas class="emscripten" id="canvas" oncontextmenu="event.preventDefault()" (mousedown)="blurActiveElement()"></canvas>
+          <canvas class="emscripten" id="canvas" oncontextmenu="event.preventDefault()" (mousedown)="blurActiveElement($event)"></canvas>
           <!-- The host can overlay the timeline, e.g. with a tooltip. -->
           <ng-content select="[canvasOverlay]"></ng-content>
           <timeline-player *ngIf="enableTimelinePlayer" (play)="onPlay()" (pause)="onPause()" (seek)="onSeek($event)" (speedChange)="onSpeedChange($event)" style="flex-shrink: 0;"></timeline-player>
         </div>
       </as-split-area>
       <as-split-area [size]="detailHeightPercent" [minSize]="isDrawerVisible ? minDrawerSizePercent : 0" [visible]="isDrawerVisible">
-        <div [hidden]="!customDrawerOpen" class="custom-drawer-container">
+        <div [hidden]="!customDrawerOpen" class="custom-drawer-container" tabindex="-1">
           <ng-content select="[drawerOverlay]"></ng-content>
         </div>
-        <div *ngIf="selectedEvent && !customDrawerOpen" #drawer class="drawer">
+        <div *ngIf="selectedEvent && !customDrawerOpen" #drawer class="drawer" tabindex="-1">
           <div class="event-detail-table-container">
             <div *ngIf="isSingleEventTable()" class="single-event-details">
               <as-split direction="horizontal" style="width: 100%;">

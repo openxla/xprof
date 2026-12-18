@@ -85,6 +85,10 @@ $search-bar-height: 56px;
   border-radius: 12px;
   background: var(--mat-sys-surface, #fff);
   overflow: hidden;
+
+  &:focus {
+    outline: none;
+  }
 }
 
 .main-content-area {
@@ -1304,6 +1308,10 @@ button.overflow-menu-btn.mat-mdc-icon-button {
   &[hidden] {
     display: none;
   }
+
+  &:focus {
+    outline: none;
+  }
 }
 
 .drawer {
@@ -1314,6 +1322,10 @@ button.overflow-menu-btn.mat-mdc-icon-button {
   box-sizing: border-box;
   overflow: auto;
   border-radius: 16px;
+
+  &:focus {
+    outline: none;
+  }
 
   .event-detail-table-container {
     width: 100%;

@@ -305,6 +305,24 @@ const mouseMeasureIcon = html`<svg
 </svg>`;
 
 /**
+ * Matches a shortcut key label against a lower-cased search query, expanding
+ * slash-separated modifier pairs such as "Ctrl/Cmd+F" so queries like "ctrl+f"
+ * and "cmd+f" both match.
+ */
+function matchesShortcutKeyQuery(key: string, query: string): boolean {
+  const lower = key.toLowerCase();
+  if (lower.includes(query)) return true;
+  const slashCombo = lower.match(/^([^+/]+)\/([^+/]+)\+(.+)$/);
+  if (slashCombo) {
+    const [, first, second, rest] = slashCombo;
+    return (
+      `${first}+${rest}`.includes(query) || `${second}+${rest}`.includes(query)
+    );
+  }
+  return false;
+}
+
+/**
  * A Web Component (GM3) dialog displaying keyboard shortcuts and controls
  * for Trace Viewer v2 with unified table layout, categories, and search filtering.
  */
@@ -741,7 +759,7 @@ export class TraceViewerHelpDialog extends LitElement {
         } else {
           const descMatches = item.description.toLowerCase().includes(query);
           const keysMatch = item.keys.some((k) =>
-            k.toLowerCase().includes(query),
+            matchesShortcutKeyQuery(k, query),
           );
           const mouseMatches =
             item.mouseControl?.label.toLowerCase().includes(query) ?? false;

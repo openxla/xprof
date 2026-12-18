@@ -174,6 +174,60 @@ function toCommentAnchor(
   };
 }
 
+/** Returns whether the current browser platform is macOS or iOS. */
+function detectMacPlatform(): boolean {
+  if (typeof navigator === 'undefined') return false;
+  const nav = navigator as Navigator & {userAgentData?: {platform?: string}};
+  const platform =
+    nav.userAgentData?.platform || nav.platform || nav.userAgent || '';
+  return /mac|iphone|ipad|ipod/i.test(platform);
+}
+
+/**
+ * Returns whether `event` is the browser shortcut for "find in page": Cmd+F on
+ * macOS, or Ctrl+F on other platforms.
+ */
+function isFindInPageShortcut(event: KeyboardEvent, isMac: boolean): boolean {
+  const hasPrimaryModifier = isMac
+    ? event.metaKey && !event.ctrlKey
+    : event.ctrlKey && !event.metaKey;
+  return (
+    hasPrimaryModifier &&
+    !event.altKey &&
+    !event.shiftKey &&
+    event.key.toLowerCase() === 'f'
+  );
+}
+
+/**
+ * Returns whether the event originated from an editable element, including one
+ * inside an open Shadow DOM.
+ */
+function isEditableKeyboardEventTarget(event: KeyboardEvent): boolean {
+  const path =
+    typeof event.composedPath === 'function' ? event.composedPath() : [];
+  const targets = path.length > 0 ? path : [event.target];
+  for (const node of targets) {
+    if (!(node instanceof HTMLElement)) continue;
+    if (
+      node.tagName === 'INPUT' ||
+      node.tagName === 'TEXTAREA' ||
+      node.isContentEditable
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/** Returns whether the user currently has a non-empty DOM text selection. */
+function hasNonEmptyDomSelection(): boolean {
+  const selection = window.getSelection();
+  return Boolean(
+    selection && selection.rangeCount > 0 && !selection.isCollapsed,
+  );
+}
+
 function clearDeprecatedStorageKeys(): void {
   for (const key of DEPRECATED_STORAGE_KEYS) {
     window.localStorage.removeItem(key);
@@ -1476,13 +1530,26 @@ export class TraceViewerContainer
   };
 
   private handleV2KeyDown(event: KeyboardEvent): void {
-    const el = event.target as HTMLElement;
-    if (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA') return;
+    if (isEditableKeyboardEventTarget(event)) return;
 
+    // The browser's own find cannot see what is drawn on the canvas, so its
+    // shortcut goes to the search box when focus is on the timeline. Text
+    // panels, open dialogs, and active DOM selections keep browser find.
+    const isFind =
+      !event.defaultPrevented &&
+      this.traceViewerV2LoadingStatus !== TraceViewerV2LoadingStatus.ERROR &&
+      isFindInPageShortcut(event, this.isMacPlatform) &&
+      !this.hasOpenModalDialog() &&
+      !hasNonEmptyDomSelection() &&
+      !this.isFocusInFindableTextPanel();
     if (event.key === '/') {
       this.searchBox?.nativeElement?.focus();
       this.searchBox?.nativeElement?.select();
       event.preventDefault();
+    } else if (isFind) {
+      if (this.focusSearchBox()) {
+        event.preventDefault();
+      }
     } else if (event.key === '?') {
       this.openHelpDialog();
       event.preventDefault();
@@ -1782,10 +1849,20 @@ export class TraceViewerContainer
     window.localStorage.setItem(this.TIMING_PROMPTED_STORAGE_KEY, 'true');
   }
 
-  blurActiveElement(): void {
+  blurActiveElement(event?: MouseEvent): void {
     const el = document.activeElement;
-    if (el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement) {
+    if (
+      (el instanceof HTMLElement || el instanceof SVGElement) &&
+      el !== document.body &&
+      el !== document.documentElement
+    ) {
       el.blur();
+    }
+    if (!event || event.button === 0) {
+      const selection = window.getSelection();
+      if (selection && !selection.isCollapsed) {
+        selection.removeAllRanges();
+      }
     }
   }
 
@@ -1930,16 +2007,73 @@ export class TraceViewerContainer
     panel?.openDialog?.();
   }
 
+  /** Whether the user is on macOS, where Cmd is the primary modifier and Alt is Option. */
+  isMacPlatform = detectMacPlatform();
+
+  private getHelpDialog():
+    | (HTMLElement & {
+        openDialog?: () => void;
+        closeDialog?: () => void;
+        open?: boolean;
+      })
+    | null {
+    return this.el.nativeElement.querySelector('trace-viewer-help-dialog');
+  }
+
+  private isHelpDialogOpen(): boolean {
+    return this.getHelpDialog()?.open === true;
+  }
+
+  private hasOpenModalDialog(): boolean {
+    if (this.isHelpDialogOpen()) return true;
+    const panel = this.el.nativeElement.querySelector(
+      'trace-viewer-customization-panel',
+    );
+    const panelDialog = panel?.shadowRoot?.querySelector('md-dialog') as
+      | (HTMLElement & {open?: boolean})
+      | null
+      | undefined;
+    if (panelDialog?.open === true || panelDialog?.hasAttribute('open')) {
+      return true;
+    }
+    return (
+      document.querySelector('.cdk-overlay-container [role="dialog"]') !== null
+    );
+  }
+
+  private isFocusInFindableTextPanel(): boolean {
+    const active = document.activeElement;
+    if (
+      !active ||
+      active === document.body ||
+      active === document.documentElement
+    ) {
+      return false;
+    }
+    const host = this.el.nativeElement as HTMLElement;
+    if (!host.contains(active)) {
+      return true;
+    }
+    return Boolean(
+      active.closest('.drawer, .custom-drawer-container, .right-panel-drawer'),
+    );
+  }
+
+  private focusSearchBox(): boolean {
+    const input = this.searchBox?.nativeElement;
+    if (!input || input.disabled || input.getClientRects().length === 0) {
+      return false;
+    }
+    input.focus();
+    if (document.activeElement !== input) {
+      return false;
+    }
+    input.select();
+    return true;
+  }
+
   openHelpDialog(): void {
-    const dialog = this.el.nativeElement.querySelector(
-      'trace-viewer-help-dialog',
-    ) as
-      | (HTMLElement & {
-          openDialog?: () => void;
-          closeDialog?: () => void;
-          open?: boolean;
-        })
-      | null;
+    const dialog = this.getHelpDialog();
     // Call openDialog() or closeDialog() on the upgraded Lit web component instance if available;
     // fallback to setting the \`open\` property directly if custom element definition
     // upgrade is still pending.

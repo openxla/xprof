@@ -33,6 +33,7 @@ export const ShortcutKey = {
   // General Shortcuts
   SPACE: 'Space',
   SLASH: '/',
+  CTRL_OR_CMD_F: 'Ctrl/Cmd+F',
   ENTER: 'Enter',
   SHIFT_ENTER: 'Shift+Enter',
   M: 'M',
@@ -391,7 +392,8 @@ export const TRACE_VIEWER_SHORTCUTS: ShortcutSection[] = [
     items: [
       {
         description: 'Search events',
-        keys: [ShortcutKey.SLASH],
+        keys: [ShortcutKey.SLASH, ShortcutKey.CTRL_OR_CMD_F],
+        separator: KeySeparator.OR,
         mouseControl: {
           label: 'Click search bar',
           icon: 'search',

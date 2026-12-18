@@ -32,6 +32,7 @@
 #include "absl/strings/str_cat.h"
 #include "absl/strings/str_format.h"
 #include "absl/strings/string_view.h"
+#include "absl/time/time.h"
 #include "absl/types/span.h"
 #include "imgui.h"
 #include "imgui_internal.h"
@@ -62,6 +63,10 @@ namespace {
 
 using ::traceviewer::internal::GetProcessEndLevel;
 using ::traceviewer::internal::ReleaseContainer;
+
+// How long the visible time range has to stay the same to count as a view
+// that the user visited.
+constexpr absl::Duration kViewVisitDuration = absl::Milliseconds(500);
 
 void StripLeadingPercent(std::string& name) {
   if (absl::StartsWith(name, "%")) {
@@ -2805,6 +2810,100 @@ void Timeline::SetVisibleRange(const TimeRange& range, bool animate) {
   if (redraw_callback_) redraw_callback_();
 }
 
+bool Timeline::IsValidViewRange(const TimeRange& range) {
+  return std::isfinite(range.start()) && std::isfinite(range.end()) &&
+         range.duration() > 0.0;
+}
+
+bool Timeline::AreViewRangesClose(const TimeRange& a, const TimeRange& b) {
+  if (!std::isfinite(a.start()) || !std::isfinite(a.end()) ||
+      !std::isfinite(b.start()) || !std::isfinite(b.end())) {
+    return false;
+  }
+  const double tol = std::max(AnimationConvergenceTolerance(a),
+                              AnimationConvergenceTolerance(b));
+  return std::fabs(a.start() - b.start()) <= tol &&
+         std::fabs(a.end() - b.end()) <= tol;
+}
+
+void Timeline::UpdateViewHistory() {
+  if (!view_history_enabled_) return;
+  const TimeRange& view = visible_range_target();
+  if (AreViewRangesClose(view, observed_view_)) {
+    if (observed_view_during_drag_ && !is_dragging_) {
+      observed_view_during_drag_ = false;
+      observed_view_since_ = clock_();
+    }
+    return;
+  }
+  const absl::Time now = clock_();
+  // While a trace loads, the visible range follows the data that arrives.
+  // These ranges are not views that the user chose. Also skip pauses held
+  // mid-drag while the mouse button is still down.
+  if (!IsLoadingTrace() && !observed_view_during_drag_ &&
+      now - observed_view_since_ >= kViewVisitDuration) {
+    VisitView(observed_view_);
+  }
+  observed_view_ = view;
+  observed_view_since_ = now;
+  observed_view_during_drag_ = is_dragging_;
+}
+
+void Timeline::VisitView(const TimeRange& view) {
+  if (!view_history_enabled_) return;
+  // An empty or non-finite range shows nothing.
+  if (!IsValidViewRange(view)) return;
+  const TimeRange* current = view_history_.current();
+  if (current == nullptr || !AreViewRangesClose(*current, view)) {
+    view_history_.Visit(view);
+  }
+}
+
+void Timeline::ShowVisitedView(const TimeRange& view) {
+  // Showing a visited view again is not a new visit.
+  observed_view_ = view;
+  observed_view_since_ = clock_();
+  observed_view_during_drag_ = false;
+  pending_navigation_event_id_.reset();
+  SetVisibleRange(view, /*animate=*/true);
+  EmitViewportChanged(view);
+}
+
+bool Timeline::GoToPreviousView() {
+  if (!view_history_enabled_ || IsLoadingTrace()) return false;
+  UpdateViewHistory();
+  const TimeRange* current = view_history_.current();
+  if (current == nullptr) return false;
+  const TimeRange& target = visible_range_target();
+  const bool away_from_current =
+      IsValidViewRange(target) && !AreViewRangesClose(*current, target);
+  if (!away_from_current && !view_history_.CanGoBack()) return false;
+  // The view on screen is not in the history yet if the user just got to it.
+  if (away_from_current) VisitView(target);
+  const TimeRange* view = view_history_.GoBack();
+  if (view == nullptr) return false;
+  ShowVisitedView(*view);
+  return true;
+}
+
+bool Timeline::GoToNextView() {
+  if (!view_history_enabled_ || IsLoadingTrace()) return false;
+  UpdateViewHistory();
+  if (!view_history_.CanGoForward()) return false;
+  const TimeRange* current = view_history_.current();
+  const TimeRange& target = visible_range_target();
+  if (current != nullptr && IsValidViewRange(target) &&
+      !AreViewRangesClose(*current, target)) {
+    // Do not permanently record a transient view or discard forward history on
+    // a no-op GoToNextView().
+    return false;
+  }
+  const TimeRange* view = view_history_.GoForward();
+  if (view == nullptr) return false;
+  ShowVisitedView(*view);
+  return true;
+}
+
 // As a client-side stopgap, accumulate bounds per
 // (pid, counter_name) so counter tracks do not shrink vertically during pan and
 // zoom. Note that bounds will still step once when a new extreme scrolls into
@@ -4301,6 +4400,10 @@ void Timeline::ResetForNewDataset() {
   data_time_range_ = TimeRange::Zero();
   last_fetch_request_range_ = TimeRange::Zero();
   initial_auto_visible_range_.reset();
+  view_history_.Clear();
+  observed_view_ = TimeRange::Zero();
+  observed_view_since_ = absl::InfinitePast();
+  observed_view_during_drag_ = false;
   SetVisibleRange(TimeRange::Zero());
 }
 
@@ -4329,6 +4432,7 @@ void Timeline::Draw() {
   if (needs_gpu_mip_upload) {
     UploadGpuFlameInstances();
   }
+  UpdateViewHistory();
   hovered_event_index_ = -1;
   hovered_group_index_ = -1;
   hovered_bundle_ = -1;
@@ -5748,6 +5852,7 @@ void Timeline::EmitEventHovered(int event_index, float mouse_x, float mouse_y) {
 }
 
 void Timeline::EmitViewportChanged(const TimeRange& range) {
+  if (!event_callback_) return;
   EventData range_obj;
   range_obj[kViewportChangedMin] = range.start();
   range_obj[kViewportChangedMax] = range.end();
@@ -9046,6 +9151,11 @@ void Timeline::HandleMouseRelease() {
     is_dragging_ = false;
     is_selecting_ = false;
     time_range_resizing_state_.reset();
+    // Observe the landed view immediately on drag end so its post-release dwell
+    // starts even if no follow-up Draw() runs before the next navigation.
+    if (observed_view_during_drag_) {
+      UpdateViewHistory();
+    }
 
     // The position is invalid when the button was released outside the canvas:
     // that is a cancelled drag, not a click.
@@ -9087,6 +9197,9 @@ void Timeline::CancelActiveMouseInteraction() {
   selection_start_pos_.reset();
   selection_end_pos_.reset();
   current_selected_time_range_.reset();
+  if (observed_view_during_drag_) {
+    UpdateViewHistory();
+  }
   if (emit_cleared_selection) {
     CalculateAndEmitMetrics();
   }

@@ -25,6 +25,8 @@
 #include "absl/functional/function_ref.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
+#include "absl/time/clock.h"
+#include "absl/time/time.h"
 #include "absl/types/span.h"
 #include "imgui.h"
 #include "imgui_internal.h"
@@ -39,6 +41,7 @@
 #include "frontend/app/components/trace_viewer_v2/timeline/time_range.h"
 #include "frontend/app/components/trace_viewer_v2/timeline/timeline_hlo_dependencies.h"
 #include "frontend/app/components/trace_viewer_v2/timeline/track_order.h"
+#include "frontend/app/components/trace_viewer_v2/timeline/view_history.h"
 #include "frontend/app/components/trace_viewer_v2/trace_helper/trace_event.h"
 
 namespace traceviewer {
@@ -1115,6 +1118,20 @@ class Timeline {
     return visible_range_.target();
   }
 
+  // Shows the view that the user visited before the current one, like the
+  // Back button of a browser. A view is a visible time range on which the
+  // user stayed for a moment; the ranges that a pan or a zoom only passes
+  // through are not views. Returns false if there is no earlier view.
+  bool GoToPreviousView();
+  // Shows the view that the user visited after the current one, that is,
+  // the view that `GoToPreviousView()` left. Returns false if there is no
+  // later view.
+  bool GoToNextView();
+  // Replaces the clock that measures how long the user stays on a view.
+  void set_clock_for_test(absl::AnyInvocable<absl::Time()> clock) {
+    clock_ = std::move(clock);
+  }
+
   void AddSelectedTimeRange(const TimeRange& range) {
     selected_time_ranges_.push_back(range);
   }
@@ -1352,6 +1369,17 @@ class Timeline {
   void set_bookmarks_enabled(bool enabled) { bookmarks_enabled_ = enabled; }
   bool bookmarks_enabled() const { return bookmarks_enabled_; }
 
+  void set_view_history_enabled(bool enabled) {
+    view_history_enabled_ = enabled;
+    if (!enabled) {
+      view_history_.Clear();
+      observed_view_ = TimeRange::Zero();
+      observed_view_since_ = absl::InfinitePast();
+      observed_view_during_drag_ = false;
+    }
+  }
+  bool view_history_enabled() const { return view_history_enabled_; }
+
   // Adds a bookmark at the specified time if one doesn't already exist nearby.
   void AddBookmark(Microseconds time);
 
@@ -1564,10 +1592,11 @@ class Timeline {
   MouseMode mouse_mode() const { return mouse_mode_; }
 
   void set_is_incremental_loading(bool is_incremental_loading) {
-    is_incremental_loading_ = is_incremental_loading;
     if (!is_incremental_loading) {
+      UpdateViewHistory();
       is_refetch_in_flight_ = false;
     }
+    is_incremental_loading_ = is_incremental_loading;
   }
   bool is_incremental_loading() const { return is_incremental_loading_; }
 
@@ -2321,6 +2350,27 @@ class Timeline {
   void ShowNavigationWarningNotification(absl::string_view message);
 
  private:
+  // The number of views that `view_history_` keeps.
+  static constexpr size_t kMaxVisitedViews = 50;
+
+  // Returns true while the trace is still undergoing initial incremental load.
+  bool IsLoadingTrace() const {
+    return is_incremental_loading_ && !is_refetch_in_flight_;
+  }
+  // Returns true when `range` has finite bounds and a strictly positive span.
+  static bool IsValidViewRange(const TimeRange& range);
+  // Returns true when `a` and `b` represent the same view within sub-pixel
+  // convergence tolerance.
+  static bool AreViewRangesClose(const TimeRange& a, const TimeRange& b);
+  // Adds the view that the user leaves to `view_history_` if the user
+  // stayed on it long enough. Called once per frame.
+  void UpdateViewHistory();
+  // Makes `view` the current view of `view_history_`, unless it is that
+  // already or shows nothing.
+  void VisitView(const TimeRange& view);
+  // Shows `view`, which is the current view of `view_history_`.
+  void ShowVisitedView(const TimeRange& view);
+
   // Draws the timeline ruler UI (background, horizontal line, labels, ticks).
   void DrawRulerUI(const TickInfo& info, Pixel timeline_width);
 
@@ -3333,6 +3383,19 @@ class Timeline {
   // While unchanged, suppresses unprompted post-load refetches on the overview;
   // cleared once the viewport moves or a new dataset loads.
   std::optional<TimeRange> initial_auto_visible_range_;
+  // The visible time ranges on which the user stayed, for
+  // `GoToPreviousView()` and `GoToNextView()`.
+  bool view_history_enabled_ = true;
+  ViewHistory<TimeRange> view_history_{kMaxVisitedViews};
+  // The target of `visible_range_` as of the last frame, and the time since
+  // which it has been the target.
+  TimeRange observed_view_ = TimeRange::Zero();
+  absl::Time observed_view_since_ = absl::InfinitePast();
+  // True when `observed_view_` was reached while a mouse drag was active, so
+  // pausing mid-drag does not record an intermediate view.
+  bool observed_view_during_drag_ = false;
+  // Tells the time for `observed_view_since_`.
+  absl::AnyInvocable<absl::Time()> clock_ = [] { return absl::Now(); };
 
   // The index of the group of the currently selected event (flame or counter),
   // or -1 if no event is selected.

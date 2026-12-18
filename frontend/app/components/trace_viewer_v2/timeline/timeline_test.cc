@@ -25,6 +25,7 @@
 #include "absl/strings/match.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
+#include "absl/time/time.h"
 #include "absl/types/span.h"
 #include "imgui.h"
 #include "imgui_internal.h"
@@ -13373,6 +13374,302 @@ TEST_F(TimelineClickOrDragTest,
 
   EXPECT_EQ(timeline_.visible_range_target(), before);
   EXPECT_EQ(timeline_.selected_event_index(), 0);
+}
+
+// Fixture for the history of visited views. The clock of the timeline only
+// advances when a test lets the user stay on a view.
+class TimelineViewHistoryTest : public RealTimelineImGuiFixture {
+ protected:
+  void SetUp() override {
+    RealTimelineImGuiFixture::SetUp();
+    // A trace is loaded.
+    timeline_.set_is_incremental_loading(false);
+    timeline_.set_clock_for_test([this] { return now_; });
+    timeline_.set_event_callback(
+        [this](absl::string_view type, const EventData&) {
+          if (type == kViewportChanged) ++viewport_changed_count_;
+        });
+  }
+
+  // Shows `range` like a pan or a zoom does, and draws a frame.
+  void MoveTo(const TimeRange& range) {
+    timeline_.SetVisibleRange(range);
+    SimulateFrame();
+  }
+
+  // Shows `range` and lets the user stay on it for a second.
+  void MoveToAndStay(const TimeRange& range) {
+    MoveTo(range);
+    now_ += absl::Seconds(1);
+  }
+
+  // Expects that the timeline shows, or is on its way to, [`start`, `end`].
+  void ExpectViewTarget(Microseconds start, Microseconds end) {
+    EXPECT_DOUBLE_EQ(timeline_.visible_range_target().start(), start);
+    EXPECT_DOUBLE_EQ(timeline_.visible_range_target().end(), end);
+  }
+
+  absl::Time now_ = absl::UnixEpoch();
+  // The number of `kViewportChanged` events that the timeline emitted.
+  int viewport_changed_count_ = 0;
+};
+
+TEST_F(TimelineViewHistoryTest, GoToPreviousViewShowsViewUserStayedOn) {
+  MoveToAndStay({0.0, 100.0});
+  MoveToAndStay({20.0, 40.0});
+
+  EXPECT_TRUE(timeline_.GoToPreviousView());
+
+  ExpectViewTarget(0.0, 100.0);
+  EXPECT_EQ(viewport_changed_count_, 1);
+}
+
+TEST_F(TimelineViewHistoryTest, GoToNextViewShowsViewThatGoToPreviousViewLeft) {
+  MoveToAndStay({0.0, 100.0});
+  MoveToAndStay({20.0, 40.0});
+  ASSERT_TRUE(timeline_.GoToPreviousView());
+  SimulateFrame();
+
+  EXPECT_TRUE(timeline_.GoToNextView());
+
+  ExpectViewTarget(20.0, 40.0);
+  EXPECT_EQ(viewport_changed_count_, 2);
+}
+
+TEST_F(TimelineViewHistoryTest, GoToPreviousViewWalksThroughEarlierViews) {
+  MoveToAndStay({0.0, 100.0});
+  MoveToAndStay({20.0, 40.0});
+  MoveToAndStay({25.0, 30.0});
+
+  EXPECT_TRUE(timeline_.GoToPreviousView());
+  ExpectViewTarget(20.0, 40.0);
+  SimulateFrame();
+  EXPECT_TRUE(timeline_.GoToPreviousView());
+  ExpectViewTarget(0.0, 100.0);
+}
+
+TEST_F(TimelineViewHistoryTest, GoToPreviousViewSkipsRangesUserPassedThrough) {
+  MoveToAndStay({0.0, 100.0});
+  // A pan or a zoom passes through this range without a stop.
+  MoveTo({10.0, 60.0});
+  MoveToAndStay({20.0, 40.0});
+
+  EXPECT_TRUE(timeline_.GoToPreviousView());
+
+  ExpectViewTarget(0.0, 100.0);
+}
+
+TEST_F(TimelineViewHistoryTest, GoToPreviousViewWithoutEarlierViewKeepsView) {
+  MoveToAndStay({0.0, 100.0});
+
+  EXPECT_FALSE(timeline_.GoToPreviousView());
+
+  ExpectViewTarget(0.0, 100.0);
+  EXPECT_EQ(viewport_changed_count_, 0);
+}
+
+TEST_F(TimelineViewHistoryTest, GoToNextViewWithoutLaterViewKeepsView) {
+  MoveToAndStay({0.0, 100.0});
+  MoveToAndStay({20.0, 40.0});
+
+  EXPECT_FALSE(timeline_.GoToNextView());
+
+  ExpectViewTarget(20.0, 40.0);
+  EXPECT_EQ(viewport_changed_count_, 0);
+}
+
+TEST_F(TimelineViewHistoryTest, MovingOnAfterGoToPreviousViewDropsLaterViews) {
+  MoveToAndStay({0.0, 100.0});
+  MoveToAndStay({20.0, 40.0});
+  ASSERT_TRUE(timeline_.GoToPreviousView());
+  SimulateFrame();
+  now_ += absl::Seconds(1);
+  MoveToAndStay({50.0, 70.0});
+
+  EXPECT_FALSE(timeline_.GoToNextView());
+  ExpectViewTarget(50.0, 70.0);
+
+  EXPECT_TRUE(timeline_.GoToPreviousView());
+  ExpectViewTarget(0.0, 100.0);
+}
+
+TEST_F(TimelineViewHistoryTest, RangesShownWhileTraceLoadsAreNotViews) {
+  timeline_.set_is_incremental_loading(true);
+  MoveToAndStay({0.0, 10.0});
+  MoveToAndStay({0.0, 50.0});
+  timeline_.set_is_incremental_loading(false);
+  MoveToAndStay({20.0, 40.0});
+
+  EXPECT_TRUE(timeline_.GoToPreviousView());
+  ExpectViewTarget(0.0, 50.0);
+  SimulateFrame();
+  EXPECT_FALSE(timeline_.GoToPreviousView());
+}
+
+TEST_F(TimelineViewHistoryTest, RangeUserStaysOnDuringRefetchIsView) {
+  // Only the first 2 s of 10 s are loaded, so that showing the last second
+  // makes the timeline fetch data for it.
+  timeline_.set_data_time_range({0.0, 10000000.0});
+  timeline_.set_fetched_data_time_range({0.0, 2000000.0});
+  timeline_.set_is_incremental_loading(false);
+  MoveToAndStay({9000000.0, 10000000.0});
+  ASSERT_TRUE(timeline_.is_incremental_loading());
+  MoveToAndStay({8000000.0, 9000000.0});
+
+  EXPECT_TRUE(timeline_.GoToPreviousView());
+
+  ExpectViewTarget(9000000.0, 10000000.0);
+}
+
+TEST_F(TimelineViewHistoryTest, ResetForNewDatasetForgetsViews) {
+  MoveToAndStay({0.0, 100.0});
+  MoveToAndStay({20.0, 40.0});
+
+  timeline_.ResetForNewDataset();
+  timeline_.set_is_incremental_loading(false);
+  MoveToAndStay({0.0, 50.0});
+
+  EXPECT_FALSE(timeline_.GoToPreviousView());
+  ExpectViewTarget(0.0, 50.0);
+}
+
+TEST_F(TimelineViewHistoryTest, GoToPreviousViewDuringLoadingDoesNotRecord) {
+  timeline_.set_is_incremental_loading(true);
+  MoveToAndStay({0.0, 10.0});
+  EXPECT_FALSE(timeline_.GoToPreviousView());
+  EXPECT_FALSE(timeline_.GoToNextView());
+
+  timeline_.SetVisibleRange({0.0, 50.0});
+  timeline_.set_is_incremental_loading(false);
+  SimulateFrame();
+  now_ += absl::Seconds(1);
+  MoveToAndStay({20.0, 40.0});
+
+  EXPECT_TRUE(timeline_.GoToPreviousView());
+  ExpectViewTarget(0.0, 50.0);
+  SimulateFrame();
+  EXPECT_FALSE(timeline_.GoToPreviousView());
+}
+
+TEST_F(TimelineViewHistoryTest, SubPixelJitterDoesNotWipeForwardHistory) {
+  MoveToAndStay({1000000.0, 1000010.0});
+  MoveToAndStay({20.0, 40.0});
+  ASSERT_TRUE(timeline_.GoToPreviousView());
+  SimulateFrame();
+
+  // Simulate floating-point clamp drift smaller than convergence tolerance.
+  timeline_.SetVisibleRange({1000000.0, 1000010.0 - 1e-9});
+  EXPECT_TRUE(timeline_.GoToNextView());
+  ExpectViewTarget(20.0, 40.0);
+}
+
+TEST_F(TimelineViewHistoryTest, FlushesSettledViewBeforeNavigatingWithoutDraw) {
+  MoveToAndStay({0.0, 100.0});
+  // Move without an intervening Draw(), then navigate back immediately.
+  timeline_.SetVisibleRange({20.0, 40.0});
+
+  EXPECT_TRUE(timeline_.GoToPreviousView());
+  ExpectViewTarget(0.0, 100.0);
+  EXPECT_TRUE(timeline_.GoToNextView());
+  ExpectViewTarget(20.0, 40.0);
+}
+
+TEST_F(TimelineViewHistoryTest, GoToPreviousViewSafeWithNullEventCallback) {
+  MoveToAndStay({0.0, 100.0});
+  MoveToAndStay({20.0, 40.0});
+  timeline_.set_event_callback(nullptr);
+
+  EXPECT_TRUE(timeline_.GoToPreviousView());
+  ExpectViewTarget(0.0, 100.0);
+}
+
+TEST_F(TimelineViewHistoryTest,
+       MidDragPauseIsIgnoredAndPostReleaseDwellRecordsFinalView) {
+  timeline_.set_data_time_range({0.0, 500.0});
+  timeline_.set_mouse_mode(MouseMode::kPan);
+  MoveToAndStay({0.0, 100.0});
+  SimulateFrame();
+
+  const float start_x = GetTimelineStartX() + 300.0f;
+  ImGui::GetIO().MousePos = ImVec2(start_x, 100.0f);
+  ImGui::GetIO().MouseDown[0] = true;
+  SimulateFrame();
+
+  // Drag to an intermediate view, let UpdateViewHistory() observe mid_range,
+  // and hold the mouse button down for > 500 ms.
+  ImGui::GetIO().MousePos = ImVec2(start_x - 100.0f, 100.0f);
+  SimulateFrame();
+  const TimeRange mid_range = timeline_.visible_range_target();
+  ASSERT_GT(mid_range.start(), 0.0);
+  SimulateFrame();
+  now_ += absl::Seconds(1);
+  SimulateFrame();
+
+  // Continue dragging to the final view, observe it, hold >= 500 ms before
+  // release, then release.
+  ImGui::GetIO().MousePos = ImVec2(start_x - 200.0f, 100.0f);
+  SimulateFrame();
+  const TimeRange final_range = timeline_.visible_range_target();
+  ASSERT_GT(final_range.start(), mid_range.start());
+  SimulateFrame();
+  now_ += absl::Seconds(1);
+  SimulateFrame();
+
+  // Releasing starts the post-release dwell timer immediately without needing
+  // an extra Draw() frame before the next navigation.
+  ImGui::GetIO().MouseDown[0] = false;
+  SimulateFrame();
+
+  // Dwell >= 500 ms after release and leave directly (no extra Draw() between
+  // release and SetVisibleRange) so only the final range is recorded.
+  now_ += absl::Seconds(1);
+  MoveToAndStay({200.0, 300.0});
+
+  EXPECT_TRUE(timeline_.GoToPreviousView());
+  ExpectViewTarget(final_range.start(), final_range.end());
+  EXPECT_TRUE(timeline_.GoToPreviousView());
+  ExpectViewTarget(0.0, 100.0);
+}
+
+TEST_F(TimelineViewHistoryTest, PreReleaseHoldDoesNotSatisfyPostReleaseDwell) {
+  timeline_.set_data_time_range({0.0, 500.0});
+  timeline_.set_mouse_mode(MouseMode::kPan);
+  MoveToAndStay({0.0, 100.0});
+  SimulateFrame();
+
+  const float start_x = GetTimelineStartX() + 300.0f;
+  ImGui::GetIO().MousePos = ImVec2(start_x, 100.0f);
+  ImGui::GetIO().MouseDown[0] = true;
+  SimulateFrame();
+
+  // Drag to a new view, observe it, and hold > 500 ms while dragging.
+  ImGui::GetIO().MousePos = ImVec2(start_x - 150.0f, 100.0f);
+  SimulateFrame();
+  const TimeRange dragged_range = timeline_.visible_range_target();
+  ASSERT_GT(dragged_range.start(), 0.0);
+  SimulateFrame();
+  now_ += absl::Seconds(1);
+  SimulateFrame();
+
+  // Release and navigate away after only 200 ms (< 500 ms): the pre-release
+  // hold must not satisfy the post-release dwell requirement.
+  ImGui::GetIO().MouseDown[0] = false;
+  SimulateFrame();
+  now_ += absl::Milliseconds(200);
+  MoveToAndStay({200.0, 300.0});
+
+  EXPECT_TRUE(timeline_.GoToPreviousView());
+  ExpectViewTarget(0.0, 100.0);
+  EXPECT_FALSE(timeline_.GoToPreviousView());
+}
+
+TEST_F(TimelineViewHistoryTest, DisabledViewHistoryDoesNotRecordOrNavigate) {
+  timeline_.set_view_history_enabled(false);
+  MoveToAndStay({0.0, 100.0});
+  MoveToAndStay({20.0, 40.0});
+
+  EXPECT_FALSE(timeline_.GoToPreviousView());
+  EXPECT_FALSE(timeline_.GoToNextView());
 }
 
 TEST_F(MockTimelineImGuiFixture, FindFirstVisibleAncestorIndex_SelfCollapse) {

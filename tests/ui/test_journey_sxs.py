@@ -34,12 +34,15 @@ Execution:
 """
 
 from collections.abc import Iterator
+import dataclasses
 import getpass
 import hashlib
 import os
 import pathlib
 import re
+import sys
 import tempfile
+import time
 
 from playwright.sync_api import Browser
 from playwright.sync_api import expect
@@ -64,6 +67,13 @@ from tests.ui.test_user_journeys import JOURNEY_SCENARIOS
 from tests.ui.test_user_journeys import JourneyScenario
 from tests.ui.ui_helpers import build_tool_url
 from tests.ui.ui_helpers import URL_SETTLE_TIMEOUT_MS
+
+# pylint: disable=g-import-not-at-top
+try:
+  import resource
+except ImportError:
+  resource = None  # pyrefly: ignore[assignment]
+# pylint: enable=g-import-not-at-top
 
 pytestmark = pytest.mark.xdist_group("sxs")
 
@@ -135,6 +145,30 @@ def _clear_tools_cache(logdir: str) -> None:
         pass
 
 
+def _peak_rss_mb() -> float | None:
+  """Returns process peak RSS in MiB on POSIX platforms, or None."""
+  if resource is None:
+    return None
+  max_rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+  divisor = 1024 * 1024 if sys.platform == "darwin" else 1024
+  return max_rss / divisor
+
+
+def _compact_for_report(diff: WaypointDiff) -> WaypointDiff:
+  """Drops PNG payloads from identical waypoints before retaining them."""
+  if diff.verdict != "SAME":
+    return diff
+  return dataclasses.replace(
+      diff,
+      visual=dataclasses.replace(
+          diff.visual,
+          base_png_bytes=None,
+          candidate_png_bytes=None,
+          heatmap_png_bytes=None,
+      ),
+  )
+
+
 @pytest.fixture(scope="session")
 def sxs_collector(
     synthesized_logdir: str,
@@ -145,6 +179,7 @@ def sxs_collector(
   _clear_tools_cache(synthesized_logdir)
   collected: list[WaypointDiff] = []
   is_ab_comparison = baseline_server_url.rstrip("/") != server_url.rstrip("/")
+  session_start = time.monotonic()
   try:
     yield collected
   finally:
@@ -160,7 +195,13 @@ def sxs_collector(
         os.environ.get("TEST_UNDECLARED_OUTPUTS_DIR"),
         artifact_name=_REPORT_FILENAME,
     )
-    print(f"\nSxS report: {report_path}")
+    elapsed = time.monotonic() - session_start
+    rss_mb = _peak_rss_mb()
+    rss_note = f", peak RSS {rss_mb:.1f} MiB" if rss_mb is not None else ""
+    print(
+        f"\nSxS report: {report_path} ({len(collected)} waypoints,"
+        f" {elapsed:.1f}s{rss_note})"
+    )
 
 
 def _walk_journey(
@@ -276,6 +317,11 @@ def _walk_journey(
     )
     raise
   finally:
+    if page is not None:
+      try:
+        page.close()
+      except Exception:  # pylint: disable=broad-exception-caught
+        pass
     context.close()
 
 
@@ -400,6 +446,7 @@ def test_journey_capture_is_reproducible(
         f"Fixture '{scenario.fixture}' not present in {synthesized_logdir}"
     )
 
+  journey_start = time.monotonic()
   is_ab_comparison = baseline_server_url.rstrip("/") != server_url.rstrip("/")
   _clear_tools_cache(synthesized_logdir)
   baseline = _walk_journey(
@@ -448,7 +495,15 @@ def test_journey_capture_is_reproducible(
       )
       for before, after in zip(baseline, candidate, strict=True)
   ]
-  sxs_collector.extend(diffs)
+  sxs_collector.extend(_compact_for_report(d) for d in diffs)
+  elapsed = time.monotonic() - journey_start
+  rss_mb = _peak_rss_mb()
+  rss_note = f", peak RSS {rss_mb:.1f} MiB" if rss_mb is not None else ""
+  print(
+      f"  [{scenario.id}] Completed {len(diffs)} waypoints in"
+      f" {elapsed:.1f}s{rss_note}",
+      flush=True,
+  )
 
   diverged = [
       _describe_divergence(d, before, after)

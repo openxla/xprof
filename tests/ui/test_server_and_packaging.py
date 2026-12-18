@@ -2090,8 +2090,12 @@ class HarnessInvariantsAndConftestTest(unittest.TestCase):
     self.assertTrue(chromium_opts["headless"])
     self.assertIn("--existing-flag", chromium_opts["args"])
     self.assertEqual(chromium_opts["args"].count("--enable-unsafe-webgpu"), 1)
-    for flag in conftest_mod.CHROMIUM_WEBGPU_ARGS:
+    for flag in (
+        *conftest_mod.CHROMIUM_WEBGPU_ARGS,
+        *conftest_mod.CHROMIUM_MEMORY_ARGS,
+    ):
       self.assertIn(flag, chromium_opts["args"])
+    self.assertIn("--disable-dev-shm-usage", chromium_opts["args"])
     self.assertEqual(firefox_opts, {"headless": True})
     self.assertIn(
         ("ImGui_ImplWGPU_", "trace_viewer_v2.js"),
@@ -2122,6 +2126,100 @@ class HarnessInvariantsAndConftestTest(unittest.TestCase):
       )
       rendering_mod._assert_matches_golden(fake_page, golden_name)
     # pylint: enable=protected-access
+
+  def test_sxs_memory_compaction_and_page_cleanup(self) -> None:
+    """Verifies SAME PNG compaction, peak RSS helper, and page teardown."""
+    conftest_mod = self._load_isolated_conftest()
+    sxs_mod = self._load_isolated_ui_module("test_journey_sxs.py", conftest_mod)
+
+    empty_dom = sxs_diff_engine.DomDiff(
+        has_changes=False, unified_diff="", added_lines=0, deleted_lines=0
+    )
+    empty_net = sxs_diff_engine.NetworkDiff(
+        has_changes=False, request_count_a=0, request_count_b=0
+    )
+    same_wp = sxs_diff_engine.WaypointDiff(
+        journey_name="endurance",
+        waypoint_name="00_overview",
+        visual=sxs_diff_engine.VisualDiff(
+            diff_ratio=0.0,
+            total_pixels=100,
+            diff_pixels=0,
+            base_png_bytes=b"base",
+            candidate_png_bytes=b"cand",
+            heatmap_png_bytes=b"heat",
+        ),
+        dom=empty_dom,
+        network=empty_net,
+        diff_hash="h_same",
+    )
+    changed_wp = sxs_diff_engine.WaypointDiff(
+        journey_name="endurance",
+        waypoint_name="01_trace",
+        visual=sxs_diff_engine.VisualDiff(
+            diff_ratio=0.1,
+            total_pixels=100,
+            diff_pixels=10,
+            base_png_bytes=b"base",
+            candidate_png_bytes=b"cand",
+            heatmap_png_bytes=b"heat",
+        ),
+        dom=empty_dom,
+        network=empty_net,
+        diff_hash="h_changed",
+    )
+    approved_wp = sxs_diff_engine.WaypointDiff(
+        journey_name="endurance",
+        waypoint_name="02_approved",
+        visual=changed_wp.visual,
+        dom=empty_dom,
+        network=empty_net,
+        diff_hash="h_approved",
+        is_approved=True,
+    )
+
+    # pylint: disable=protected-access
+    compacted_same = sxs_mod._compact_for_report(same_wp)
+    self.assertIsNone(compacted_same.visual.base_png_bytes)
+    self.assertIsNone(compacted_same.visual.candidate_png_bytes)
+    self.assertIsNone(compacted_same.visual.heatmap_png_bytes)
+
+    self.assertIs(sxs_mod._compact_for_report(changed_wp), changed_wp)
+    self.assertIs(sxs_mod._compact_for_report(approved_wp), approved_wp)
+
+    rss_mb = sxs_mod._peak_rss_mb()
+    if sxs_mod.resource is not None:
+      self.assertIsNotNone(rss_mb)
+      self.assertGreater(rss_mb, 0.0)
+    with mock.patch.object(sxs_mod, "resource", None):
+      self.assertIsNone(sxs_mod._peak_rss_mb())
+
+    events: list[str] = []
+    fake_page = mock.MagicMock()
+    fake_page.goto.side_effect = RuntimeError("nav boom")
+    fake_page.close.side_effect = lambda: events.append("page.close")
+    fake_context = mock.MagicMock()
+    fake_context.new_page.return_value = fake_page
+    fake_context.close.side_effect = lambda: events.append("context.close")
+    fake_browser = mock.MagicMock()
+    fake_browser.new_context.return_value = fake_context
+    scenario = types.SimpleNamespace(
+        id="endurance",
+        fixture="tpu-training",
+        initial_tool="overview_page",
+        steps=(),
+    )
+    with mock.patch.object(sxs_mod, "dump_failure_artifacts_for_page"):
+      with self.assertRaisesRegex(RuntimeError, "nav boom"):
+        sxs_mod._walk_journey(
+            fake_browser,
+            "http://127.0.0.1:8791",
+            "/tmp",
+            scenario,
+            ["00_overview_page"],
+        )
+    # pylint: enable=protected-access
+    self.assertEqual(events, ["page.close", "context.close"])
 
 
 if __name__ == "__main__":

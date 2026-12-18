@@ -4265,6 +4265,7 @@ void Timeline::ResetForNewDataset() {
   selection_end_pos_.reset();
   is_dragging_ = false;
   is_selecting_ = false;
+  cleared_multi_selection_on_press_ = false;
 
   // Timeline player.
   is_playing_ = false;
@@ -4379,7 +4380,8 @@ void Timeline::Draw() {
                                  mouse_mode_ != MouseMode::kZoom;
   if (pan_drag_applied_this_frame_) {
     is_mouse_drag_panning_ = true;
-    Pan(-ImGui::GetIO().MouseDelta.x, /*warn_at_boundary=*/true);
+    Pan(-ImGui::GetIO().MouseDelta.x,
+        /*warn_at_boundary=*/HasMovedBeyondClickDistance());
     is_mouse_drag_panning_ = false;
   }
 
@@ -5416,6 +5418,10 @@ bool Timeline::HandleProcessTrackHeaderClick(
       BeginExpandToggleMotion(group_index, group.expanded);
       group.expanded = !group.expanded;
       SaveExpandedStates({group_index});
+      if (cleared_multi_selection_on_press_) {
+        cleared_multi_selection_on_press_ = false;
+        CalculateAndEmitMetrics();
+      }
       event_clicked_this_frame_ = true;
       return true;
     }
@@ -8596,16 +8602,7 @@ bool Timeline::HandleKeyboard() {
   // Cancel selection or resize
   if (ImGui::IsKeyPressed(ImGuiKey_Escape)) {
     if (is_selecting_ || time_range_resizing_state_.has_value()) {
-      if (is_selecting_) {
-        is_selecting_ = false;
-      }
-      if (time_range_resizing_state_.has_value()) {
-        time_range_resizing_state_.reset();
-      }
-
-      // Common cancel actions
-      is_dragging_ = false;
-      current_selected_time_range_.reset();
+      CancelActiveMouseInteraction();
     }
   }
 
@@ -8666,19 +8663,19 @@ bool Timeline::HandleKeyboard() {
 
   // Mouse Mode shortcuts
   if (ImGui::IsKeyPressed(ImGuiKey_1)) {
-    mouse_mode_ = MouseMode::kSelect;
+    set_mouse_mode(MouseMode::kSelect);
     EmitMouseModeChanged();
   }
   if (ImGui::IsKeyPressed(ImGuiKey_2)) {
-    mouse_mode_ = MouseMode::kPan;
+    set_mouse_mode(MouseMode::kPan);
     EmitMouseModeChanged();
   }
   if (ImGui::IsKeyPressed(ImGuiKey_3)) {
-    mouse_mode_ = MouseMode::kZoom;
+    set_mouse_mode(MouseMode::kZoom);
     EmitMouseModeChanged();
   }
   if (ImGui::IsKeyPressed(ImGuiKey_4)) {
-    mouse_mode_ = MouseMode::kTiming;
+    set_mouse_mode(MouseMode::kTiming);
     EmitMouseModeChanged();
   }
 
@@ -8873,6 +8870,7 @@ void Timeline::HandleMouseDown(Pixel timeline_origin_x) {
   // ImGuiMouseButton enum. We check if the left mouse button was clicked.
   if (ImGui::IsMouseClicked(0) && !event_clicked_this_frame_) {
     is_dragging_ = true;
+    cleared_multi_selection_on_press_ = false;
     ImGuiIO& io = ImGui::GetIO();
     selection_start_pos_ = io.MousePos;
 
@@ -8899,6 +8897,8 @@ void Timeline::HandleMouseDown(Pixel timeline_origin_x) {
     if (mouse_mode_ == MouseMode::kSelect && !is_selecting_) {
       is_selecting_ = true;
       selection_end_pos_ = io.MousePos;
+      cleared_multi_selection_on_press_ =
+          !selected_event_indices_.empty() || !selected_counter_points_.empty();
       selected_event_indices_.clear();
       selected_counter_points_.clear();
     } else if (mouse_mode_ != MouseMode::kSelect) {
@@ -8922,6 +8922,9 @@ void Timeline::HandleMouseDrag(Pixel timeline_origin_x) {
     if (time_range_resizing_state_.has_value() &&
         time_range_resizing_state_->range_index <
             selected_time_ranges_.size()) {
+      // Within the click distance the press can still become a click on what
+      // is under the edge, so the range stays as it is.
+      if (!HasMovedBeyondClickDistance()) return;
       const double px_per_time = px_per_time_unit();
       Microseconds current_time =
           PixelToTime(io.MousePos.x - timeline_origin_x, px_per_time);
@@ -8959,7 +8962,9 @@ void Timeline::HandleMouseDrag(Pixel timeline_origin_x) {
     } else if (is_selecting_) {
       if (mouse_mode_ == MouseMode::kSelect) {
         selection_end_pos_ = io.MousePos;
-      } else {
+      } else if (HasMovedBeyondClickDistance()) {
+        // Only a drag draws a time range: a click whose pointer moved a little
+        // must not leave a sliver.
         const double px_per_time = px_per_time_unit();
         Microseconds current_time =
             PixelToTime(io.MousePos.x - timeline_origin_x, px_per_time);
@@ -8969,13 +8974,15 @@ void Timeline::HandleMouseDrag(Pixel timeline_origin_x) {
         ApplySnapping(*current_selected_time_range_);
       }
     } else if (mouse_mode_ == MouseMode::kZoom) {
-      Zoom(std::exp(io.MouseDelta.y * kMouseDragZoomSpeed));
+      if (HasMovedBeyondClickDistance()) {
+        Zoom(std::exp(io.MouseDelta.y * kMouseDragZoomSpeed));
+      }
     } else {
       if (!pan_drag_applied_this_frame_) {
-        // Pass warn_at_boundary = true so deliberate mouse dragging past the
-        // boundary triggers a boundary warning toast notification.
+        // Warn at the boundary only once the drag passes click jitter distance.
         is_mouse_drag_panning_ = true;
-        Pan(-io.MouseDelta.x, /*warn_at_boundary=*/true);
+        Pan(-io.MouseDelta.x,
+            /*warn_at_boundary=*/HasMovedBeyondClickDistance());
         is_mouse_drag_panning_ = false;
       }
       Scroll(-io.MouseDelta.y);
@@ -9018,10 +9025,18 @@ void Timeline::DrawToast(absl::string_view message, float& timer,
                      message.data() + message.size());
 }
 
+bool Timeline::HasMovedBeyondClickDistance() const {
+  return ImGui::GetIO().MouseDragMaxDistanceSqr[ImGuiMouseButton_Left] >
+         kClickDistanceThresholdSquared;
+}
+
 bool Timeline::IsReleaseAClick() const {
   // Releasing a press that a close button took is not a click on what is
   // under the button.
   if (close_button_pressed_) return false;
+  // Neither is the end of a drag, even when the pointer is back near where the
+  // drag started.
+  if (HasMovedBeyondClickDistance()) return false;
   return !selection_start_pos_.has_value() ||
          !IsBeyondClickDistance(ImGui::GetIO().MousePos, *selection_start_pos_);
 }
@@ -9045,11 +9060,15 @@ void Timeline::HandleMouseRelease() {
       HandleSelectionOrTimeRangeAddition();
       if (redraw_callback_)
         redraw_callback_();  // Trigger redraw to show points
+    } else if (!event_clicked_this_frame_ && cleared_multi_selection_on_press_) {
+      cleared_multi_selection_on_press_ = false;
+      CalculateAndEmitMetrics();
     }
 
     selection_start_pos_.reset();
     selection_end_pos_.reset();
     current_selected_time_range_.reset();
+    cleared_multi_selection_on_press_ = false;
   } else if (!ImGui::IsMouseDown(0)) {
     // Only called while is_dragging_, so a button that is up without a release
     // transition means the mouse state was cleared (e.g. on window blur):
@@ -9060,12 +9079,17 @@ void Timeline::HandleMouseRelease() {
 }
 
 void Timeline::CancelActiveMouseInteraction() {
+  const bool emit_cleared_selection = cleared_multi_selection_on_press_;
   is_dragging_ = false;
   is_selecting_ = false;
+  cleared_multi_selection_on_press_ = false;
   time_range_resizing_state_.reset();
   selection_start_pos_.reset();
   selection_end_pos_.reset();
   current_selected_time_range_.reset();
+  if (emit_cleared_selection) {
+    CalculateAndEmitMetrics();
+  }
 }
 
 bool Timeline::HandleBookmarkAddition(bool is_click) {
@@ -9096,8 +9120,10 @@ bool Timeline::HandleSelectionOrTimeRangeAddition() {
       if (redraw_callback_)
         redraw_callback_();  // Trigger redraw to show points
       return true;
-    } else if (!event_clicked_this_frame_) {
-      // Simple click in Select mode clears rectangle selection in UI.
+    } else if (!event_clicked_this_frame_ &&
+               (IsReleaseAClick() || cleared_multi_selection_on_press_)) {
+      // Simple click in Select mode (or a drag back within click distance that
+      // already cleared a prior multi-selection on press) clears UI metrics.
       CalculateAndEmitMetrics();
     }
   } else if (current_selected_time_range_ &&

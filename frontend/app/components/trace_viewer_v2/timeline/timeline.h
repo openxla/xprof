@@ -1554,7 +1554,13 @@ class Timeline {
   // zooming behavior.
   virtual void Zoom(float zoom_factor);
 
-  void set_mouse_mode(MouseMode mode) { mouse_mode_ = mode; }
+  void set_mouse_mode(MouseMode mode) {
+    if (mode != mouse_mode_ &&
+        (is_selecting_ || cleared_multi_selection_on_press_)) {
+      CancelActiveMouseInteraction();
+    }
+    mouse_mode_ = mode;
+  }
   MouseMode mouse_mode() const { return mouse_mode_; }
 
   void set_is_incremental_loading(bool is_incremental_loading) {
@@ -2638,10 +2644,14 @@ class Timeline {
   void HandleMouseDrag(Pixel timeline_origin_x);
   void HandleMouseRelease();
   void CancelActiveMouseInteraction();
+  // Returns whether the left mouse button has moved past the click distance
+  // since it was pressed.
+  bool HasMovedBeyondClickDistance() const;
+
   // Returns whether releasing the left mouse button now would end a click on
   // the timeline rather than a drag: no close button took the press, and the
-  // pointer is within the click distance of where the button was pressed (if
-  // that position was recorded).
+  // pointer has stayed within the click distance of where the button was
+  // pressed (if that position was recorded).
   bool IsReleaseAClick() const;
 
   // Helper to handle bookmark addition upon mouse release.
@@ -3363,6 +3373,9 @@ class Timeline {
   // If false, the drag operation is a pan/scroll.
   // This flag is latched at the start of the drag.
   bool is_selecting_ = false;
+  // Whether the current Select-mode press cleared a prior multi-selection so a
+  // drag that ends back within click distance still emits the cleared metrics.
+  bool cleared_multi_selection_on_press_ = false;
   // Whether the user is currently resizing an existing time range.
   struct TimeRangeResizingState {
     size_t range_index;

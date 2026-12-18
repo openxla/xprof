@@ -13160,6 +13160,221 @@ TEST_F(TimeRangeDeleteButtonTest, PressInSelectModeKeepsBoxSelection) {
   EXPECT_EQ(timeline_.selected_event_indices_for_test().size(), 1);
 }
 
+// Fixture for mouse gestures on the timeline, which are either a click or a
+// drag: a press that stays within the click distance does not resize or draw a
+// time range, and a press that moves farther does not end as a click.
+class TimelineClickOrDragTest : public TimeRangeDeleteButtonTest {
+ protected:
+  // Shows 10 px per microsecond, selects the time range [5, 25] us and returns
+  // a y position inside the first row below the ruler.
+  float SelectTimeRangeAndGetFirstRowY() {
+    return SelectTimeRangeAndGetDeleteButtonCenter().y;
+  }
+
+  // Returns the x position of `time` at 10 px per microsecond.
+  float TimeToX(Microseconds time) const {
+    return GetTimelineStartX() + static_cast<float>(time * 10.0);
+  }
+
+  // Presses the left mouse button at the first position of `path`, moves the
+  // pointer through the other positions, one frame each, and releases the
+  // button at the last one. Repeating a position holds the button for a frame
+  // without moving the pointer.
+  void PressMoveRelease(const std::vector<ImVec2>& path) {
+    ImGuiIO& io = ImGui::GetIO();
+    io.AddMousePosEvent(path[0].x, path[0].y);
+    SimulateFrame();
+    io.AddMouseButtonEvent(0, true);
+    SimulateFrame();
+    for (size_t i = 1; i < path.size(); ++i) {
+      io.AddMousePosEvent(path[i].x, path[i].y);
+      SimulateFrame();
+    }
+    io.AddMouseButtonEvent(0, false);
+    SimulateFrame();
+  }
+
+  // Expects that the only selected time range is still [5, 25] us.
+  void ExpectTimeRangeUnchanged() {
+    ASSERT_EQ(timeline_.selected_time_ranges().size(), 1);
+    EXPECT_DOUBLE_EQ(timeline_.selected_time_ranges()[0].start(), 5.0);
+    EXPECT_DOUBLE_EQ(timeline_.selected_time_ranges()[0].end(), 25.0);
+  }
+};
+
+TEST_F(TimelineClickOrDragTest, HeldPressOnRangeEdgeDoesNotResize) {
+  const float row_y = SelectTimeRangeAndGetFirstRowY();
+  // 3 px to the right of the start edge, inside its 5 px resize zone.
+  const ImVec2 pos(TimeToX(5.0) + 3.0f, row_y);
+
+  PressMoveRelease({pos, pos});
+
+  ExpectTimeRangeUnchanged();
+}
+
+TEST_F(TimelineClickOrDragTest,
+       MoveWithinClickDistanceOnRangeEdgeDoesNotResize) {
+  const float row_y = SelectTimeRangeAndGetFirstRowY();
+  const ImVec2 edge(TimeToX(5.0), row_y);
+
+  PressMoveRelease({edge, ImVec2(edge.x + 4.0f, row_y)});
+
+  ExpectTimeRangeUnchanged();
+}
+
+TEST_F(TimelineClickOrDragTest, ResizeFollowsPointerBackToWhereItStarted) {
+  const float row_y = SelectTimeRangeAndGetFirstRowY();
+  const ImVec2 edge(TimeToX(5.0), row_y);
+
+  // Drags the start edge by 100 px, then back to 2 px from where it was.
+  PressMoveRelease(
+      {edge, ImVec2(edge.x + 100.0f, row_y), ImVec2(edge.x + 2.0f, row_y)});
+
+  ASSERT_EQ(timeline_.selected_time_ranges().size(), 1);
+  EXPECT_NEAR(timeline_.selected_time_ranges()[0].start(), 5.2, 1e-6);
+  EXPECT_DOUBLE_EQ(timeline_.selected_time_ranges()[0].end(), 25.0);
+}
+
+TEST_F(TimelineClickOrDragTest, ClickOnProcessHeaderInResizeZoneOnlyToggles) {
+  SetExpandedProcess();
+  const float row_y = SelectTimeRangeAndGetFirstRowY();
+  // On the header row of the process, 3 px to the right of the start edge.
+  const ImVec2 pos(TimeToX(5.0) + 3.0f, row_y);
+
+  PressMoveRelease({pos, pos});
+
+  EXPECT_FALSE(timeline_.timeline_data().groups[0].expanded);
+  ExpectTimeRangeUnchanged();
+}
+
+TEST_F(TimelineClickOrDragTest, ClickOnEventInResizeZoneOnlySelects) {
+  SetThreadWithEvent(/*start=*/0.0, /*duration=*/100.0);
+  const float row_y = SelectTimeRangeAndGetFirstRowY();
+  // On the event, 3 px to the right of the start edge.
+  const ImVec2 pos(TimeToX(5.0) + 3.0f, row_y);
+
+  PressMoveRelease({pos, pos});
+
+  EXPECT_EQ(timeline_.selected_event_index(), 0);
+  ExpectTimeRangeUnchanged();
+}
+
+TEST_F(TimelineClickOrDragTest, ClickInTimingModeDoesNotAddRange) {
+  timeline_.set_mouse_mode(MouseMode::kTiming);
+  const float row_y = SelectTimeRangeAndGetFirstRowY();
+  // Away from the selected time range.
+  const ImVec2 pos(TimeToX(60.0), row_y);
+
+  // The pointer moves by 3 px during the click.
+  PressMoveRelease({pos, ImVec2(pos.x + 3.0f, row_y)});
+
+  ExpectTimeRangeUnchanged();
+}
+
+TEST_F(TimelineClickOrDragTest, ShiftClickOnEventAddsOnlyRangeOfEvent) {
+  SetThreadWithEvent(/*start=*/40.0, /*duration=*/20.0);
+  const float row_y = SelectTimeRangeAndGetFirstRowY();
+  ImGui::GetIO().AddKeyEvent(ImGuiMod_Shift, true);
+  const ImVec2 pos(TimeToX(50.0), row_y);
+
+  // The pointer moves by 2 px during the click.
+  PressMoveRelease({pos, ImVec2(pos.x + 2.0f, row_y)});
+
+  EXPECT_EQ(timeline_.selected_event_index(), 0);
+  ASSERT_EQ(timeline_.selected_time_ranges().size(), 2);
+  EXPECT_DOUBLE_EQ(timeline_.selected_time_ranges()[1].start(), 40.0);
+  EXPECT_DOUBLE_EQ(timeline_.selected_time_ranges()[1].end(), 60.0);
+}
+
+TEST_F(TimelineClickOrDragTest, DragBackToWhereItStartedIsNotAClick) {
+  SetThreadWithEvent(/*start=*/0.0, /*duration=*/100.0);
+  const float row_y = SelectTimeRangeAndGetFirstRowY();
+  // On the event, away from the selected time range.
+  const ImVec2 pos(TimeToX(60.0), row_y);
+
+  PressMoveRelease(
+      {pos, ImVec2(pos.x + 100.0f, row_y), ImVec2(pos.x + 1.0f, row_y)});
+
+  EXPECT_EQ(timeline_.selected_event_index(), -1);
+}
+
+TEST_F(TimelineClickOrDragTest, ClickAfterDragIsAClick) {
+  SetThreadWithEvent(/*start=*/0.0, /*duration=*/100.0);
+  const float row_y = SelectTimeRangeAndGetFirstRowY();
+  const ImVec2 pos(TimeToX(60.0), row_y);
+  PressMoveRelease({pos, ImVec2(pos.x + 100.0f, row_y)});
+  ASSERT_EQ(timeline_.selected_event_index(), -1);
+
+  PressMoveRelease({pos, pos});
+
+  EXPECT_EQ(timeline_.selected_event_index(), 0);
+}
+
+TEST_F(TimelineClickOrDragTest, SelectModeDragBackToStartDoesNotClearSelection) {
+  SetThreadWithEvent(/*start=*/0.0, /*duration=*/100.0);
+  timeline_.set_mouse_mode(MouseMode::kSelect);
+  const float row_y = SelectTimeRangeAndGetFirstRowY();
+  const ImVec2 pos(TimeToX(60.0), row_y);
+  // First click selects the event.
+  PressMoveRelease({pos, pos});
+  ASSERT_EQ(timeline_.selected_event_index(), 0);
+
+  int events_selected_emits = 0;
+  timeline_.set_event_callback(
+      [&](absl::string_view type, const EventData&) {
+        if (type == kEventsSelected) ++events_selected_emits;
+      });
+  // Dragging far away and returning within 5 px cancels without clearing the
+  // single-event selection in the details panel.
+  PressMoveRelease(
+      {pos, ImVec2(pos.x + 100.0f, row_y), ImVec2(pos.x + 1.0f, row_y)});
+
+  EXPECT_EQ(timeline_.selected_event_index(), 0);
+  EXPECT_EQ(events_selected_emits, 0);
+}
+
+TEST_F(TimelineClickOrDragTest,
+       SelectModeDragBackToStartClearsActiveMultiSelection) {
+  SetThreadWithEvent(/*start=*/0.0, /*duration=*/100.0);
+  timeline_.set_mouse_mode(MouseMode::kSelect);
+  const float row_y = SelectTimeRangeAndGetFirstRowY();
+  const ImVec2 start_pos(TimeToX(10.0), row_y - 5.0f);
+  const ImVec2 end_pos(TimeToX(90.0), row_y + 5.0f);
+  // Drag a selection box over the event to establish an active multi-selection.
+  PressMoveRelease({start_pos, end_pos});
+  ASSERT_FALSE(timeline_.selected_event_indices_for_test().empty());
+
+  int empty_events_selected_emits = 0;
+  timeline_.set_event_callback(
+      [&](absl::string_view type, const EventData& data) {
+        if (type == kEventsSelected && data.empty()) {
+          ++empty_events_selected_emits;
+        }
+      });
+  // Dragging far away and returning within 5 px clears the prior multi-selection
+  // and still notifies listeners with an empty kEventsSelected payload.
+  PressMoveRelease({start_pos, ImVec2(start_pos.x + 100.0f, start_pos.y),
+                    ImVec2(start_pos.x + 1.0f, start_pos.y)});
+
+  EXPECT_TRUE(timeline_.selected_event_indices_for_test().empty());
+  EXPECT_EQ(empty_events_selected_emits, 1);
+}
+
+TEST_F(TimelineClickOrDragTest,
+       ZoomModeClickJitterDoesNotZoomOrShowBoundaryToast) {
+  SetThreadWithEvent(/*start=*/0.0, /*duration=*/100.0);
+  timeline_.set_mouse_mode(MouseMode::kZoom);
+  const float row_y = SelectTimeRangeAndGetFirstRowY();
+  const TimeRange before = timeline_.visible_range_target();
+  const ImVec2 pos(TimeToX(50.0), row_y);
+
+  // Move vertically by 3 px (below the 5 px drag threshold) while clicking.
+  PressMoveRelease({pos, ImVec2(pos.x, pos.y + 3.0f)});
+
+  EXPECT_EQ(timeline_.visible_range_target(), before);
+  EXPECT_EQ(timeline_.selected_event_index(), 0);
+}
+
 TEST_F(MockTimelineImGuiFixture, FindFirstVisibleAncestorIndex_SelfCollapse) {
   FlameChartTimelineData data;
   data.level_offsets.assign(6, 0);

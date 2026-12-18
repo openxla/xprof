@@ -18,6 +18,8 @@ export declare interface MetricsItem {
   wallTimeUs: number;
   selfTimeUs: number;
   avgWallDurationUs: number;
+  minWallDurationUs?: number;
+  maxWallDurationUs?: number;
 }
 
 /** Represents an item in the counters array of events selection data. */
@@ -44,14 +46,5 @@ export declare interface EventsSelectedData {
   rawEvents?: RawEventItem[];
 }
 
-/** Represents an aggregated event property with specific metrics. */
-export interface AggregatedEventProperty extends SelectedEventProperty {
-  name?: string;
-  eventIndex?: number;
-  startUs?: number;
-  durationUs?: number;
-  occurrences?: number;
-  wallDuration?: number;
-  selfTime?: number;
-  avgWallDuration?: number;
-}
+/** Represents a parsed event selection row (including metrics and counters). */
+export type AggregatedEventProperty = SelectedEventProperty;

@@ -27,6 +27,9 @@ toc:
     path: /xprof/trace_viewer
   - title: Graph Viewer
     path: /xprof/graph_viewer
+  - title: Kernel Viewer
+    path: /xprof/kernel_viewer
+    status: new
   - title: HLO Op Profile
     path: /xprof/hlo_op_profile
   - title: GPU Kernel Stats

@@ -21,6 +21,8 @@
             class="full-width"
             [itemList]="moduleListOptions"
             [selectedItem]="selectedModule"
+            [itemSecondaryLabels]="moduleSecondaryLabels"
+            [itemTooltips]="moduleTooltips"
             (selectionChange)="onModuleSelectionChange($event)"
             [label]="'XLA Modules (' + (loadingModuleList ? 'loading...' : moduleList.length) + ')'"
           >

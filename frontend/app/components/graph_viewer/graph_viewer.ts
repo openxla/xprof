@@ -3,11 +3,13 @@ import 'org_xprof/frontend/app/common/interfaces/window';
 import {
   ChangeDetectionStrategy,
   Component,
+  computed,
   ElementRef,
   inject,
   Injector,
   NgZone,
   OnDestroy,
+  signal,
   ViewChild,
 } from '@angular/core';
 import {MatSnackBar} from '@angular/material/snack-bar';
@@ -30,6 +32,12 @@ import {
   GraphTypeObject,
   GraphViewerQueryParams,
 } from 'org_xprof/frontend/app/common/interfaces/graph_viewer';
+import {
+  buildServingMetadataByProgramId,
+  formatServingBadge,
+  formatServingTooltip,
+  type NormalizedServingMetadata,
+} from 'org_xprof/frontend/app/common/utils/serving_metadata_utils';
 import * as utils from 'org_xprof/frontend/app/common/utils/utils';
 import {OpProfileData} from 'org_xprof/frontend/app/components/op_profile/op_profile_data';
 import {
@@ -47,13 +55,15 @@ import {getTagsState} from 'org_xprof/frontend/app/store/selectors';
 import {Node} from 'org_xprof/frontend/app/common/interfaces/op_profile.jsonpb_decls';
 import {
   combineLatest,
+  EMPTY,
   firstValueFrom,
   merge,
+  of,
   ReplaySubject,
   Subject,
   Subscription,
 } from 'rxjs';
-import {defaultIfEmpty, takeUntil} from 'rxjs/operators';
+import {catchError, defaultIfEmpty, switchMap, takeUntil} from 'rxjs/operators';
 import {locationReplace} from 'safevalues/dom';
 
 const GRAPH_HTML_THRESHOLD = 1000000; // bytes
@@ -65,6 +75,12 @@ interface DefaultGraphOption {
   moduleName: string;
   opName: string;
   tooltip: string;
+}
+
+interface ServingMetadataRequest {
+  readonly sessionId: string;
+  readonly host: string;
+  readonly params: Map<string, string>;
 }
 
 function createDefaultGraphTypes(): GraphTypeObject[] {
@@ -89,6 +105,8 @@ export class GraphViewer implements OnDestroy {
   private readonly destroyed = new ReplaySubject<void>(1);
   private readonly routeChanged$ = new Subject<void>();
   private readonly graphTypeChanged$ = new Subject<void>();
+  private readonly servingMetadataRequest$ =
+    new Subject<ServingMetadataRequest | null>();
   private readonly routeOrDestroy$ = merge(this.routeChanged$, this.destroyed);
   private readonly graphTypeOrDestroy$ = merge(
     this.graphTypeChanged$,
@@ -98,6 +116,7 @@ export class GraphViewer implements OnDestroy {
   private isDestroyed = false;
   private routeLoadToken = 0;
   private graphTypeLoadToken = 0;
+  private servingMetadataKey?: string;
   private defaultGraphOptionsSubscription?: Subscription;
   private tryRenderTimerId?: ReturnType<typeof setTimeout>;
   private checkHtmlLoadedTimerId?: ReturnType<typeof setTimeout>;
@@ -107,9 +126,39 @@ export class GraphViewer implements OnDestroy {
 
   sessionId = '';
   host = '';
-  /** The hlo module list. */
-  moduleList: string[] = [];
-  selectedModule = '';
+  private readonly moduleListSignal = signal<string[]>([]);
+  private readonly selectedModuleSignal = signal('');
+  private readonly servingMetadataByProgramId = signal<
+    ReadonlyMap<string, NormalizedServingMetadata>
+  >(new Map());
+  private readonly moduleListOptionsSignal = computed<string[]>(() => {
+    const modules = this.moduleListSignal();
+    if (modules.length > 0) {
+      return modules;
+    }
+    const selected = this.selectedModuleSignal();
+    return selected ? [selected] : [];
+  });
+  private readonly moduleServingDisplayMaps = computed(() => {
+    const secondaryLabels = new Map<string, string>();
+    const tooltips = new Map<string, string>();
+    const metadataByProgramId = this.servingMetadataByProgramId();
+    if (metadataByProgramId.size === 0) {
+      return {secondaryLabels, tooltips};
+    }
+    for (const moduleName of this.moduleListOptionsSignal()) {
+      const programId = utils.extractProgramIdFromHloModuleName(moduleName);
+      const metadata = programId
+        ? metadataByProgramId.get(programId)
+        : undefined;
+      if (!metadata) {
+        continue;
+      }
+      secondaryLabels.set(moduleName, formatServingBadge(metadata));
+      tooltips.set(moduleName, formatServingTooltip(metadata));
+    }
+    return {secondaryLabels, tooltips};
+  });
   opName = '';
   programId = '';
   graphWidth = 1;
@@ -174,6 +223,36 @@ export class GraphViewer implements OnDestroy {
       .subscribe((tags: string[]) => {
         this.tags = tags ?? [];
       });
+    this.servingMetadataRequest$
+      .pipe(
+        switchMap((request) => {
+          if (!request) {
+            return EMPTY;
+          }
+          return this.dataService
+            .getOpProfileData(request.sessionId, request.host, request.params)
+            .pipe(
+              catchError((error) => {
+                console.error('Error loading program serving metadata:', error);
+                return of(null);
+              }),
+            );
+        }),
+        takeUntil(this.destroyed),
+      )
+      .subscribe((data) => {
+        const opProfile = data as OpProfileProto | null;
+        if (!opProfile) {
+          // DataServiceV2 maps HTTP errors to null, so clear the cache key to
+          // allow retries while keeping empty objects ({}) cached.
+          this.servingMetadataKey = undefined;
+        }
+        this.servingMetadataByProgramId.set(
+          buildServingMetadataByProgramId(
+            opProfile?.byProgramExcludeIdle ?? opProfile?.byProgram,
+          ),
+        );
+      });
     const resolveSessionId = utils.createSessionIdResolver();
     combineLatest([this.route.params, this.route.queryParams])
       .pipe(takeUntil(this.destroyed))
@@ -192,13 +271,18 @@ export class GraphViewer implements OnDestroy {
         // TODO(xprof) apply the same early return logic for other tools, or
         // verify why an empty run string is send through the observable.
         if (!this.sessionId) {
+          this.resetServingMetadataState();
           this.loadingModuleList = false;
           this.loadingOpProfile = false;
           this.throbber.setActive(false);
           return;
         }
         this.loadDefaultGraphOptionsFromOpProfile(graphTypeToken);
-        await this.initData(routeToken, graphTypeToken);
+        // Start initData first so deep-linked op-profile loads consume cache
+        // bypass params before serving metadata while keeping both in flight.
+        const initDataPromise = this.initData(routeToken, graphTypeToken);
+        this.loadProgramServingMetadata();
+        await initDataPromise;
         if (
           this.isStaleRouteLoad(routeToken) ||
           this.isStaleGraphTypeLoad(graphTypeToken)
@@ -266,13 +350,11 @@ export class GraphViewer implements OnDestroy {
   private resetSessionScopedState() {
     this.graphTypes = createDefaultGraphTypes();
     this.moduleList = [];
-    this.opProfile = null;
-    this.rootNode = undefined;
+    this.resetOpProfileState();
+    this.resetServingMetadataState();
     this.defaultGraphOptions = [];
     this.updateSourceInfo(null);
     this.data.update(undefined);
-    this.loadingOpProfile = false;
-    this.store.dispatch(setOpProfileRootNodeAction({rootNode: null}));
     this.store.dispatch(
       setActiveOpProfileNodeAction({activeOpProfileNode: null}),
     );
@@ -309,6 +391,33 @@ export class GraphViewer implements OnDestroy {
     }
   }
 
+  /** The hlo module list. */
+  get moduleList(): string[] {
+    return this.moduleListSignal();
+  }
+  set moduleList(value: string[]) {
+    this.moduleListSignal.set([...value]);
+  }
+
+  get selectedModule(): string {
+    return this.selectedModuleSignal();
+  }
+  set selectedModule(value: string) {
+    this.selectedModuleSignal.set(value);
+  }
+
+  get moduleListOptions(): string[] {
+    return this.moduleListOptionsSignal();
+  }
+
+  get moduleSecondaryLabels(): ReadonlyMap<string, string> {
+    return this.moduleServingDisplayMaps().secondaryLabels;
+  }
+
+  get moduleTooltips(): ReadonlyMap<string, string> {
+    return this.moduleServingDisplayMaps().tooltips;
+  }
+
   async loadModuleList(loadToken = this.graphTypeLoadToken) {
     // Graph Viewer initial loading complete: module list loaded
     this.throbber.setActive(false);
@@ -342,11 +451,14 @@ export class GraphViewer implements OnDestroy {
               module.includes(this.selectedModule),
             ) || this.selectedModule;
         }
+      } else {
+        this.moduleList = [];
       }
       this.loadingModuleList = false;
     } catch (error) {
       if (this.isStaleGraphTypeLoad(loadToken)) return;
       this.throbber.setActive(false);
+      this.moduleList = [];
       this.loadingModuleList = false;
       // Handle error appropriately
       console.error('Error loading module list:', error);
@@ -475,6 +587,41 @@ export class GraphViewer implements OnDestroy {
     }
   }
 
+  private resetOpProfileState(): void {
+    this.opProfile = null;
+    this.rootNode = undefined;
+    this.store.dispatch(setOpProfileRootNodeAction({rootNode: null}));
+    this.loadingOpProfile = false;
+  }
+
+  private resetServingMetadataState(): void {
+    this.servingMetadataKey = undefined;
+    this.servingMetadataByProgramId.set(new Map());
+    this.servingMetadataRequest$.next(null);
+  }
+
+  private loadProgramServingMetadata(): void {
+    const key = `${this.sessionId}\0${this.host}`;
+    if (key === this.servingMetadataKey) {
+      return;
+    }
+    this.resetServingMetadataState();
+    this.servingMetadataKey = key;
+    const params = new Map<string, string>();
+    // Prune child op subtrees to keep the response lightweight; the backend
+    // still includes all top-level program nodes carrying serving metadata.
+    params.set('op_profile_limit', '1');
+    params.set('use_xplane', '1');
+    // Pin program grouping so forwarded query params cannot drop program trees.
+    params.set('group_by', 'program');
+    params.set('program_serving_metadata', 'true');
+    this.servingMetadataRequest$.next({
+      sessionId: this.sessionId,
+      host: this.host,
+      params,
+    });
+  }
+
   async loadHloOpProfileData(loadToken = this.routeLoadToken) {
     this.loadingOpProfile = true;
     const params = new Map<string, string>();
@@ -488,30 +635,31 @@ export class GraphViewer implements OnDestroy {
           .pipe(takeUntil(this.routeOrDestroy$), defaultIfEmpty(null)),
       );
       if (this.isStaleRouteLoad(loadToken)) return;
-      if (data) {
-        this.opProfile = data as OpProfileProto | null;
-        if (this.opProfile) {
-          this.store.dispatch(
-            setProfilingDeviceTypeAction({
-              deviceType: this.opProfile.deviceType,
-            }),
-          );
-        }
-        // The root node will be ONLY used to calculate the TimeFraction
-        // and this info will be used to
-        // determine the FLOPS utilization of a node. However, unlike hlo op
-        // profile, users can't speicify the root node. To have a consistent
-        // result, use the default root node in hlo op profile.
-        this.rootNode = this.opProfile!.byProgramExcludeIdle;
-        this.store.dispatch(
-          setOpProfileRootNodeAction({rootNode: this.rootNode}),
-        );
+      const opProfile = data as OpProfileProto | null;
+      if (!opProfile) {
+        this.resetOpProfileState();
+        return;
       }
+      this.opProfile = opProfile;
+      this.store.dispatch(
+        setProfilingDeviceTypeAction({
+          deviceType: opProfile.deviceType,
+        }),
+      );
+      // The root node will be ONLY used to calculate the TimeFraction
+      // and this info will be used to
+      // determine the FLOPS utilization of a node. However, unlike hlo op
+      // profile, users can't speicify the root node. To have a consistent
+      // result, use the default root node in hlo op profile.
+      this.rootNode = opProfile.byProgramExcludeIdle;
+      this.store.dispatch(
+        setOpProfileRootNodeAction({rootNode: this.rootNode}),
+      );
       this.loadingOpProfile = false;
       this.injectRuntimeData();
     } catch (error) {
       if (this.isStaleRouteLoad(loadToken)) return;
-      this.loadingOpProfile = false;
+      this.resetOpProfileState();
       console.error('Error loading HLO op profile data:', error);
     }
   }
@@ -873,16 +1021,6 @@ export class GraphViewer implements OnDestroy {
     this.symbolType = '';
   }
 
-  get moduleListOptions() {
-    if (this.moduleList.length > 0) {
-      return this.moduleList;
-    } else if (this.selectedModule) {
-      return [this.selectedModule];
-    } else {
-      return [];
-    }
-  }
-
   validToPlot() {
     // Parameter and ROOT node is not identified as an op in the HLO Graph
     if (this.isParameterOrRootOpName()) {
@@ -1131,6 +1269,7 @@ export class GraphViewer implements OnDestroy {
     ++this.graphTypeLoadToken;
     this.clearPollingTimers();
     // Unsubscribes all pending subscriptions.
+    this.servingMetadataRequest$.complete();
     this.graphTypeChanged$.next();
     this.graphTypeChanged$.complete();
     this.routeChanged$.next();

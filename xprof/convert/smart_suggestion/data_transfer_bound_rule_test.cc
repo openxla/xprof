@@ -41,7 +41,7 @@ TEST(DataTransferBoundRuleTest, MeetsConditions) {
   auto mock_tool_data_provider = std::make_unique<MockToolDataProvider>();
   InputPipelineAnalysisResult result;
   // Scenario: Input bound, and high enqueue time
-  result.set_input_percent(20.0);  // Input bound
+  result.set_input_percent(30.0);  // Input bound
   result.mutable_input_time_breakdown()->set_enqueue_us(40.0);
   result.mutable_input_time_breakdown()->set_demanded_file_read_us(10.0);
 
@@ -56,14 +56,14 @@ TEST(DataTransferBoundRuleTest, MeetsConditions) {
   EXPECT_THAT(suggestion, IsOkAndHolds(testing::Not(Eq(std::nullopt))));
   EXPECT_EQ((*suggestion)->rule_name(), "DataTransferBoundRule");
   EXPECT_THAT((*suggestion)->suggestion_text(),
-              testing::HasSubstr("16.0% of the total step time"));
+              testing::HasSubstr("24.0% of the total step time"));
 }
 
 TEST(DataTransferBoundRuleTest, NotInputBound) {
   auto mock_tool_data_provider = std::make_unique<MockToolDataProvider>();
   InputPipelineAnalysisResult result;
   // Scenario: Not input bound
-  result.set_input_percent(5.0);  // Not input bound
+  result.set_input_percent(20.0);  // Not input bound
   result.mutable_input_time_breakdown()->set_enqueue_us(40.0);
   result.mutable_input_time_breakdown()->set_demanded_file_read_us(10.0);
 
@@ -82,7 +82,7 @@ TEST(DataTransferBoundRuleTest, InputBoundButNotDataTransferBound) {
   auto mock_tool_data_provider = std::make_unique<MockToolDataProvider>();
   InputPipelineAnalysisResult result;
   // Scenario: Input bound, but low enqueue time
-  result.set_input_percent(20.0);                               // Input bound
+  result.set_input_percent(30.0);                               // Input bound
   result.mutable_input_time_breakdown()->set_enqueue_us(10.0);  // Low enqueue
   result.mutable_input_time_breakdown()->set_demanded_file_read_us(90.0);
 

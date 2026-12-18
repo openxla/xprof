@@ -36,7 +36,7 @@ inline constexpr double kMxuUtilizationHighThreshold = 70.0;
 // Thresholds for input percentage of step time for bottleneck classification.
 // If input percentage is higher than kInfeedPercentageThreshold, it is
 // considered input bound.
-inline constexpr double kInfeedPercentageThreshold = 10.0;
+inline constexpr double kInfeedPercentageThreshold = 20.0;
 
 // Threshold for collective op percentage of step time for bottleneck
 // classification.

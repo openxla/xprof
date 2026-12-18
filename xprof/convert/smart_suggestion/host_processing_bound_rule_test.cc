@@ -41,7 +41,7 @@ TEST(HostProcessingBoundRuleTest, MeetsConditions) {
   auto mock_tool_data_provider = std::make_unique<MockToolDataProvider>();
   InputPipelineAnalysisResult result;
   // Scenario: Input bound, and high non-enqueue time
-  result.set_input_percent(20.0);  // Input bound
+  result.set_input_percent(30.0);  // Input bound
   result.mutable_input_time_breakdown()->set_enqueue_us(10.0);
   // High non-enqueue
   result.mutable_input_time_breakdown()->set_demanded_file_read_us(90.0);
@@ -57,14 +57,14 @@ TEST(HostProcessingBoundRuleTest, MeetsConditions) {
   EXPECT_THAT(suggestion, IsOkAndHolds(testing::Not(Eq(std::nullopt))));
   EXPECT_EQ((*suggestion)->rule_name(), "HostProcessingBoundRule");
   EXPECT_THAT((*suggestion)->suggestion_text(),
-              testing::HasSubstr("18.0% of the total step time"));
+              testing::HasSubstr("27.0% of the total step time"));
 }
 
 TEST(HostProcessingBoundRuleTest, NotInputBound) {
   auto mock_tool_data_provider = std::make_unique<MockToolDataProvider>();
   InputPipelineAnalysisResult result;
   // Scenario: Not input bound
-  result.set_input_percent(5.0);  // Not input bound
+  result.set_input_percent(20.0);  // Not input bound
   result.mutable_input_time_breakdown()->set_enqueue_us(10.0);
   result.mutable_input_time_breakdown()->set_demanded_file_read_us(90.0);
 
@@ -83,7 +83,7 @@ TEST(HostProcessingBoundRuleTest, InputBoundButNotHostProcessingBound) {
   auto mock_tool_data_provider = std::make_unique<MockToolDataProvider>();
   InputPipelineAnalysisResult result;
   // Scenario: Input bound, but low non-enqueue time
-  result.set_input_percent(20.0);  // Input bound
+  result.set_input_percent(30.0);  // Input bound
   result.mutable_input_time_breakdown()->set_enqueue_us(90.0);
   // Low non-enqueue
   result.mutable_input_time_breakdown()->set_demanded_file_read_us(10.0);

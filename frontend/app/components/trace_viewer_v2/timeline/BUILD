@@ -88,6 +88,20 @@ cc_test(
     ],
 )
 
+cc_library(
+    name = "view_history",
+    hdrs = ["view_history.h"],
+)
+
+cc_test(
+    name = "view_history_test",
+    srcs = ["view_history_test.cc"],
+    deps = [
+        ":view_history",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
 wasm_cc_library(
     name = "packed_timeline_storage",
     srcs = ["packed_timeline_storage.cc"],

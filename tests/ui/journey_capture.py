@@ -117,8 +117,22 @@ MASK_SELECTORS: tuple[str, ...] = (
     ".version-label",
 )
 
-_SESSION_PATH_RE = re.compile(r"(?<=\bsession_path=)[^&\"'\s<>]*")
+_SESSION_PATH_RE = re.compile(r"(?<=\bsession_path=)(?:<masked>|[^&#\"'\s<>]*)")
+_ENCODED_SESSION_PATH_RE = re.compile(
+    r"((?:^|[?&;=\"']|%3[fF]|%26)session_path%3[dD])"
+    r"(?:<masked>|(?:(?!%26|%23)[^&#\"'\s<>])*)"
+)
+_TEMP_LOGDIR_RE = re.compile(
+    r"(xprof_(?:logdir|synth)_)(?:<masked>|[A-Za-z0-9_-]+)"
+)
 _LOCALHOST_ORIGIN_RE = re.compile(r"https?://(?:localhost|127\.0\.0\.1):[0-9]+")
+
+
+def mask_session_paths(text: str) -> str:
+  """Masks raw and percent-encoded session_path values and temp logdirs."""
+  masked = _SESSION_PATH_RE.sub("<masked>", text)
+  masked = _ENCODED_SESSION_PATH_RE.sub(r"\1<masked>", masked)
+  return _TEMP_LOGDIR_RE.sub(r"\1<masked>", masked)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -148,7 +162,7 @@ def _relative_url(url: str) -> str:
     The normalized path and query components, without scheme, host, or port.
   """
   parts = urllib.parse.urlsplit(url)
-  query = _SESSION_PATH_RE.sub("<masked>", parts.query)
+  query = mask_session_paths(parts.query)
   return urllib.parse.urlunsplit(("", "", parts.path, query, ""))
 
 
@@ -265,12 +279,7 @@ _NORMALIZED_HTML_JS = """(maskSelectors) => {
         .map(a => [a.name, a.value])
         .sort((x, y) => x[0] < y[0] ? -1 : x[0] > y[0] ? 1 : 0);
     for (const [name] of attrs) el.removeAttribute(name);
-    for (const [name, value] of attrs) {
-      const cleanedVal = value
-          .replace(/https?:\\/\\/(?:localhost|127\\.0\\.0\\.1):[0-9]+/g, '')
-          .replace(/(?<=\\bsession_path=)[^&"'\\s<>]*/g, '<masked>');
-      el.setAttribute(name, cleanedVal);
-    }
+    for (const [name, value] of attrs) el.setAttribute(name, value);
     // Google Charts and Angular Material number generated elements from
     // page-global counters, so async render order shifts the suffixes across
     // walks without changing the structure or content of the page. For
@@ -321,7 +330,7 @@ def normalize_generated_attr_ids(value: str) -> str:
 def _normalized_html(page: Any) -> str:
   """Returns the document serialized with attributes in a stable order."""
   raw = page.evaluate(_NORMALIZED_HTML_JS, list(MASK_SELECTORS))
-  return _SESSION_PATH_RE.sub("<masked>", _LOCALHOST_ORIGIN_RE.sub("", raw))
+  return mask_session_paths(_LOCALHOST_ORIGIN_RE.sub("", raw))
 
 
 # Reports whether every Angular testability on the page has drained its pending

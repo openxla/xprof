@@ -90,6 +90,17 @@ def _evaluate(
   )
 
 
+def _trace_dom(logdir_name: str, label: str) -> str:
+  """Returns a Trace Viewer DOM snippet containing an encoded session_path."""
+  return (
+      f'<app><button aria-label="{label}" mattooltip="{label}"></button>'
+      '<iframe src="/data/plugin/profile/trace_viewer_index.html'
+      "?is_streaming=true&amp;trace_data_url=%2Fdata%2Fplugin%2Fprofile"
+      f"%2Fdata%3Fsession_path%3D%2Ftmp%2F{logdir_name}%2Fdemo%2Fplugins"
+      '%2Fprofile%2Ftpu-training%26run%3Dtpu-training"></iframe></app>'
+  )
+
+
 def _render_report(
     diffs: list[WaypointDiff],
     template_dir: pathlib.Path | None = None,
@@ -459,6 +470,67 @@ class SxsDiffEngineTest(unittest.TestCase):
     )
     cleaned = engine.sanitize_dom(dom)
     self.assertIn("<div>keep me</div>", cleaned)
+
+  def test_sanitize_dom_masks_session_path_and_temp_logdirs(self):
+    """Verifies raw and encoded session_path and temp logdirs are masked."""
+    engine = SxsDiffEngine()
+    dom = (
+        '<iframe src="/data/plugin/profile/trace_viewer_index.html'
+        "?is_streaming=true&amp;trace_data_url=%2Fdata%2Fplugin%2Fprofile"
+        "%2Fdata%3Fsession_path%3D%2Ftmp%2Fxprof_logdir_ohc4lghc%2Fdemo"
+        "%2Fplugins%2Fprofile%2Ftpu-training%26run%3Dtpu-training"
+        '&amp;llo_debug=false"></iframe>'
+        '<a href="/overview?session_path=/tmp/xprof_logdir_az_g4w9c/demo'
+        '&amp;run=tpu-training"></a>'
+        '<a href="/trace?u=x%26session_path%3d%2ftmp%2fxprof_synth_abc1'
+        '%23frag"></a>'
+        "<div>/tmp/xprof_logdir_az_g4w9c/demo</div>"
+        "<div>%2Ftmp%2Fxprof_synth_9z8y%2Fdemo</div>"
+    )
+    cleaned = engine.sanitize_dom(dom)
+    self.assertIn(
+        "%3Fsession_path%3D<masked>%26run%3Dtpu-training",
+        cleaned,
+    )
+    self.assertIn(
+        'href="/overview?session_path=<masked>&amp;run=tpu-training"', cleaned
+    )
+    self.assertIn('href="/trace?u=x%26session_path%3d<masked>%23frag"', cleaned)
+    self.assertIn("<div>/tmp/xprof_logdir_<masked>/demo</div>", cleaned)
+    self.assertIn("<div>%2Ftmp%2Fxprof_synth_<masked>%2Fdemo</div>", cleaned)
+    self.assertNotIn("ohc4lghc", cleaned)
+    self.assertNotIn("az_g4w9c", cleaned)
+    self.assertNotIn("abc1", cleaned)
+    self.assertNotIn("9z8y", cleaned)
+    self.assertEqual(engine.sanitize_dom(cleaned), cleaned)
+
+  def test_diff_hash_stable_across_different_temp_logdirs(self):
+    """Verifies distinct temp logdirs produce identical waypoint diff_hash."""
+    engine = SxsDiffEngine()
+    img = _create_test_image((200, 200, 200))
+
+    diff_run1 = _evaluate(
+        engine,
+        img,
+        html_a=_trace_dom("xprof_logdir_az_g4w9c", "Reset to default"),
+        html_b=_trace_dom("xprof_logdir_az_g4w9c", "Reset filter"),
+        journey="triage.pipeline_and_hardware_bounds",
+        waypoint="11_switch_tool_Trace Viewer",
+    )
+    diff_run2 = _evaluate(
+        engine,
+        img,
+        html_a=_trace_dom("xprof_logdir_ohc4lghc", "Reset to default"),
+        html_b=_trace_dom("xprof_logdir_ohc4lghc", "Reset filter"),
+        journey="triage.pipeline_and_hardware_bounds",
+        waypoint="11_switch_tool_Trace Viewer",
+    )
+
+    self.assertTrue(diff_run1.dom.has_changes)
+    self.assertTrue(diff_run2.dom.has_changes)
+    self.assertEqual(diff_run1.diff_hash, diff_run2.diff_hash)
+    self.assertNotIn("az_g4w9c", diff_run1.dom.unified_diff)
+    self.assertNotIn("ohc4lghc", diff_run2.dom.unified_diff)
 
   def test_compute_network_diff_normalizes_query_params(self):
     """Verifies query parameters are normalized order-independently."""

@@ -7049,15 +7049,9 @@ void Timeline::DrawEvent(int group_index, int event_index,
           if (ImGui::GetIO().KeyShift) {
             const Microseconds start = timeline_data_.EntryStartUs(event_index);
             const Microseconds end = start + event_duration;
-            TimeRange selected_time_range(start, end);
-            auto it = absl::c_find(selected_time_ranges_, selected_time_range);
             // Click on the event to select, and click on the same event to
             // de-select.
-            if (it != selected_time_ranges_.end()) {
-              selected_time_ranges_.erase(it);
-            } else {
-              selected_time_ranges_.push_back(selected_time_range);
-            }
+            ToggleSelectedTimeRange(TimeRange(start, end));
           }
 
           const bool had_multi_selection = !selected_event_indices_.empty() ||
@@ -8577,10 +8571,7 @@ void Timeline::DrawDeleteButton(ImDrawList* draw_list, const ImVec2& button_pos,
                                 const ImRect& hover_rect,
                                 const TimeRange& range) {
   if (DrawCloseButton(draw_list, button_pos, hover_rect)) {
-    auto it = absl::c_find(selected_time_ranges_, range);
-    if (it != selected_time_ranges_.end()) {
-      selected_time_ranges_.erase(it);
-    }
+    RemoveSelectedTimeRange(range);
     if (current_selected_time_range_ &&
         *current_selected_time_range_ == range) {
       current_selected_time_range_.reset();
@@ -8956,17 +8947,12 @@ bool Timeline::HandleKeyboard() {
   if (ImGui::IsKeyPressed(ImGuiKey_M)) {
     const std::optional<TimeRange> target_range = GetSelectionTimeRange();
     if (target_range.has_value()) {
-      auto it = absl::c_find(selected_time_ranges_, *target_range);
-      if (it != selected_time_ranges_.end()) {
-        selected_time_ranges_.erase(it);
-      } else {
-        selected_time_ranges_.push_back(*target_range);
-      }
+      ToggleSelectedTimeRange(*target_range);
       is_interacting = true;
     } else if (!selected_time_ranges_.empty()) {
       // When no event is selected, pressing 'm' clears all marked interest
       // ranges.
-      selected_time_ranges_.clear();
+      ClearSelectedTimeRanges();
       is_interacting = true;
     }
   }
@@ -9435,7 +9421,7 @@ bool Timeline::HandleSelectionOrTimeRangeAddition() {
     }
   } else if (current_selected_time_range_ &&
              current_selected_time_range_->duration() > 0) {
-    selected_time_ranges_.push_back(*current_selected_time_range_);
+    AppendSelectedTimeRange(*current_selected_time_range_);
     if (!event_tooltip_enabled_ && event_callback_) {
       const Microseconds start_us = current_selected_time_range_->start();
       const Microseconds dur_us = current_selected_time_range_->duration();
@@ -9451,6 +9437,25 @@ bool Timeline::HandleSelectionOrTimeRangeAddition() {
   }
   return false;
 }
+
+void Timeline::AppendSelectedTimeRange(const TimeRange& range) {
+  selected_time_ranges_.push_back(range);
+}
+
+bool Timeline::RemoveSelectedTimeRange(const TimeRange& range) {
+  auto it = absl::c_find(selected_time_ranges_, range);
+  if (it == selected_time_ranges_.end()) return false;
+  selected_time_ranges_.erase(it);
+  return true;
+}
+
+void Timeline::ToggleSelectedTimeRange(const TimeRange& range) {
+  if (!RemoveSelectedTimeRange(range)) {
+    AppendSelectedTimeRange(range);
+  }
+}
+
+void Timeline::ClearSelectedTimeRanges() { selected_time_ranges_.clear(); }
 
 ImRect Timeline::GetTimelineArea() const {
   const ImVec2 window_pos = ImGui::GetWindowPos();

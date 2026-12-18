@@ -29,6 +29,14 @@ class TraceViewerVisibilityLite {
 
     tsl::profiler::Timespan span(event.timestamp_ps, event.duration_ps);
     if (!visible_span_.Overlaps(span)) return false;
+    // The next sample of a counter replaces its value, so a counter sample from
+    // before the visible span is not visible if its value is held only until
+    // the visible span begins.
+    if (IsCounterSample(event, metadata) &&
+        span.begin_ps() < visible_span_.begin_ps() &&
+        span.end_ps() <= visible_span_.begin_ps()) {
+      return false;
+    }
 
     if (resolution_ps_ == 0) return true;
 
@@ -47,6 +55,13 @@ class TraceViewerVisibilityLite {
       bool found = (iter != last_counter_timestamp_ps_.end());
       bool visible =
           !found || ((event.timestamp_ps - iter->second) >= resolution_ps_);
+      // A counter sample is also visible if its value is held for long enough,
+      // however close it is to the last visible sample, or if it replaces the
+      // value of the last visible sample at the same timestamp.
+      if (!visible && IsCounterSample(event, metadata)) {
+        visible = (span.duration_ps() >= resolution_ps_) ||
+                  (event.timestamp_ps == iter->second);
+      }
       if (visible) {
         if (found) {
           iter->second = event.timestamp_ps;

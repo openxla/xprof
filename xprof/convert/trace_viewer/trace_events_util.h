@@ -15,8 +15,10 @@ limitations under the License.
 #ifndef THIRD_PARTY_XPROF_CONVERT_TRACE_VIEWER_TRACE_EVENTS_UTIL_H_
 #define THIRD_PARTY_XPROF_CONVERT_TRACE_VIEWER_TRACE_EVENTS_UTIL_H_
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <type_traits>
 #include <utility>
@@ -48,9 +50,42 @@ inline absl::string_view ResourceName(const Trace& trace,
   return ResourceName(trace, event.device_id(), event.resource_id());
 }
 
+// Returns whether `event` is a counter event: an event that sets the value of
+// a counter, which is held until the next counter event of that counter. It
+// has no resource, and neither has an async event, which has a flow instead.
+//
+// `counter_hold_duration_ps` is for counter events only.
+inline bool IsCounterEvent(const TraceEvent& event) {
+  return !event.has_resource_id() && !event.has_flow_id();
+}
+
+// Returns the time in picoseconds for which the value of the counter event
+// `event` is held, or 0 if it is not known. `counter_hold_duration_ps` is
+// signed, and a negative value, which no hold has, also gives 0.
+inline uint64_t CounterHoldDurationPs(const TraceEvent& event) {
+  return static_cast<uint64_t>(
+      std::max<int64_t>(0, event.counter_hold_duration_ps()));
+}
+
+// Sets the time in picoseconds for which the value of the counter event
+// `event` is held to `duration_ps`, or clears it if `duration_ps` is 0, which
+// means that the time is not known. `counter_hold_duration_ps` is signed, so
+// a longer time than it can represent is set to the longest one that it can.
+inline void SetCounterHoldDurationPs(uint64_t duration_ps, TraceEvent* event) {
+  if (duration_ps == 0) {
+    event->clear_counter_hold_duration_ps();
+    return;
+  }
+  constexpr uint64_t kMaxHoldDurationPs = std::numeric_limits<int64_t>::max();
+  event->set_counter_hold_duration_ps(
+      static_cast<int64_t>(std::min(duration_ps, kMaxHoldDurationPs)));
+}
+
 // Functor that compares trace events for sorting.
 // Trace events are sorted by timestamp_ps (ascending) and duration_ps
 // (descending) so nested events are sorted from outer to innermost.
+// Events that are otherwise equal are sorted by serial (ascending), which is
+// the order in which they were stored.
 struct TraceEventsComparator {
   bool operator()(const TraceEvent* a, const TraceEvent* b) const {
     if (a->timestamp_ps() != b->timestamp_ps()) {
@@ -69,7 +104,12 @@ struct TraceEventsComparator {
         return a->resource_id() < b->resource_id();
       }
     }
-    return a->name() < b->name();
+    if (a->name() != b->name()) {
+      return a->name() < b->name();
+    }
+    // The events of a counter that have the same timestamp need this: the last
+    // one sets the value, and they can be merged from different zoom levels.
+    return a->serial() < b->serial();
   }
 };
 
@@ -99,8 +139,17 @@ inline bool IsCompleteFlow(const TraceEventFlow& flow) {
          flow.back()->flow_entry_type() == TraceEvent::FLOW_END;
 }
 
+// The latest timestamp in picoseconds that is on the timeline of a trace. A
+// profile starts at or after 0, so this is enough for a profile of up to 106
+// days. A later timestamp is not a time of the profile. A negative timestamp,
+// such as that of an event before the start of the profile, is such a
+// timestamp once it is stored as an unsigned integer.
+inline constexpr uint64_t kMaxTimestampPs =
+    std::numeric_limits<uint64_t>::max() / 2;
+
 // Updates the timestamps of a Trace to ensure it includes the given
-// tsl::profiler::Timespan.
+// tsl::profiler::Timespan. A bound of the span that is after `kMaxTimestampPs`
+// is ignored.
 void ExpandTraceSpan(const tsl::profiler::Timespan& span, Trace* trace);
 
 // Nway-merge implementation.

@@ -23,6 +23,7 @@
 #include "xla/tsl/profiler/utils/xplane_visitor.h"
 #include "tsl/profiler/lib/context_types.h"
 #include "tsl/profiler/protobuf/xplane.pb.h"
+#include "xprof/convert/trace_viewer/trace_events_util.h"
 #include "plugin/xprof/protobuf/trace_events.pb.h"
 
 namespace tensorflow {
@@ -49,6 +50,10 @@ struct TraceTrackMetadata {
 
 struct TraceEventLite {
   uint64_t timestamp_ps = 0;
+  // For a counter event, this is the time for which its value is held, not a
+  // duration. It is 0 until LiteTraceEventsByLevel() sets it. A counter event
+  // is still an instant: this does not order it among the events that have its
+  // timestamp.
   uint64_t duration_ps = 0;
   uint64_t flow_id = UINT64_MAX;
   const tsl::profiler::XLine* line = nullptr;
@@ -58,6 +63,14 @@ struct TraceEventLite {
   uint8_t flow_entry_type = 0;
   bool is_async = false;
 };
+
+// Returns whether `event`, in the track that has `metadata`, is a sample of a
+// counter. The `duration_ps` of a counter sample is the time for which its
+// value is held, not a duration.
+inline bool IsCounterSample(const TraceEventLite& event,
+                            const TraceTrackMetadata& metadata) {
+  return metadata.resource_id == UINT32_MAX && !event.is_async;
+}
 
 struct DmaFlowMetadata {
   uint64_t kilobytes = 0;
@@ -132,12 +145,19 @@ struct TraceEventLiteComparator {
     if (a->timestamp_ps != b->timestamp_ps) {
       return a->timestamp_ps < b->timestamp_ps;
     }
-    if (a->duration_ps != b->duration_ps) {
-      return a->duration_ps > b->duration_ps;
-    }
 
     const auto* meta_a = a->metadata;
     const auto* meta_b = b->metadata;
+
+    // A counter sample is ordered as an instant: its `duration_ps` is the time
+    // for which its value is held.
+    const uint64_t duration_ps_a =
+        IsCounterSample(*a, *meta_a) ? 0 : a->duration_ps;
+    const uint64_t duration_ps_b =
+        IsCounterSample(*b, *meta_b) ? 0 : b->duration_ps;
+    if (duration_ps_a != duration_ps_b) {
+      return duration_ps_a > duration_ps_b;
+    }
 
     if (meta_a->device_id != meta_b->device_id) {
       return meta_a->device_id < meta_b->device_id;
@@ -234,17 +254,30 @@ void MaybeInternTraceArgument(
   }
 }
 
+// Returns whether `raw_data` has the single unsigned integer or floating-point
+// value that a counter event requires.
+template <typename RawDataType>
+bool HasValidCounterArg(const RawDataType& raw_data) {
+  if (!raw_data.has_args() || raw_data.args().arg_size() != 1) {
+    return false;
+  }
+  const auto& arg = raw_data.args().arg(0);
+  return arg.has_uint_value() || arg.has_double_value();
+}
+
+// Creates a counter event. `span` begins at the time of the sample and lasts
+// for as long as its value is held, or has no duration if that is not known.
+// `raw_data` must satisfy HasValidCounterArg().
 template <typename HashFn = std::hash<absl::string_view>, typename RawDataType>
 void CreateCounterEvent(absl::string_view name, uint32_t device_id,
-                        uint64_t timestamp_ps, const RawDataType& raw_data,
+                        const tsl::profiler::Timespan& span,
+                        const RawDataType& raw_data,
                         std::optional<int64_t> serial, TraceEvent* event) {
   event->set_name(name.data(), name.size());
   event->set_device_id(device_id);
-  event->set_timestamp_ps(timestamp_ps);
-  DCHECK(raw_data.has_args());
-  DCHECK_EQ(raw_data.args().arg_size(), 1);
-  DCHECK(raw_data.args().arg(0).has_uint_value() ||
-         raw_data.args().arg(0).has_double_value());
+  event->set_timestamp_ps(span.begin_ps());
+  SetCounterHoldDurationPs(span.duration_ps(), event);
+  DCHECK(HasValidCounterArg(raw_data));
   raw_data.SerializePartialToString(event->mutable_raw_data());
   if (serial && *serial > 0) {
     event->set_serial(static_cast<uint32_t>(*serial));

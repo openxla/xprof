@@ -23,6 +23,7 @@ limitations under the License.
 #include "absl/log/check.h"
 #include "absl/log/log.h"
 #include "xla/tsl/profiler/utils/timespan.h"
+#include "xprof/convert/trace_viewer/trace_events_util.h"
 #include "xprof/convert/trace_viewer/trace_options.h"
 #include "xprof/convert/trace_viewer/trace_utils.h"
 #include "plugin/xprof/protobuf/trace_events.pb.h"
@@ -69,10 +70,21 @@ TraceViewerVisibility::TraceViewerVisibility(
                             resolution_ps) {}
 
 bool TraceViewerVisibility::Visible(const TraceEvent& event) {
+  // A counter event lasts for as long as its value is held.
+  const bool is_counter = IsCounterEvent(event);
   // Events outside the visible window (including empty windows) are not
   // visible.
-  tsl::profiler::Timespan span(event.timestamp_ps(), event.duration_ps());
+  const uint64_t duration_ps =
+      is_counter ? CounterHoldDurationPs(event) : event.duration_ps();
+  tsl::profiler::Timespan span(event.timestamp_ps(), duration_ps);
   if (!window_.Overlaps(span)) return false;
+  // The next event of a counter replaces its value, so a counter event from
+  // before the window is not visible if its value is held only until the
+  // window begins.
+  if (is_counter && span.begin_ps() < window_.BeginPs() &&
+      span.end_ps() <= window_.BeginPs()) {
+    return false;
+  }
 
   // If resolution is zero, no downsampling.
   if (resolution_ps_ == 0) return true;
@@ -91,6 +103,14 @@ bool TraceViewerVisibility::VisibleAtResolution(const TraceEvent& event) {
     bool found = (iter != last_counter_timestamp_ps_.end());
     bool visible =
         !found || ((event.timestamp_ps() - iter->second) >= resolution_ps_);
+    // A counter event is also visible if its value is held for long enough,
+    // however close it is to the last visible one, or if it replaces the value
+    // of the last visible one at the same timestamp. Async events share this
+    // branch but are not counter events.
+    if (!visible && IsCounterEvent(event)) {
+      visible = (CounterHoldDurationPs(event) >= resolution_ps_) ||
+                (event.timestamp_ps() == iter->second);
+    }
     if (visible) {
       if (found) {
         iter->second = event.timestamp_ps();

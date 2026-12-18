@@ -167,6 +167,13 @@ message TraceEvent {
   // Events without duration are called instant events.
   optional uint64 duration_ps = 7;
 
+  // For a counter event, the time in picoseconds for which its value is held:
+  // until the next event of the same counter that has a later timestamp, or
+  // until the end of the trace for the last event. Not set if it is not known,
+  // or if an event of the same counter at the same timestamp replaces the
+  // value.
+  optional int64 counter_hold_duration_ps = 15;
+
   // Storage for additional details, e.g. the raw data that led to this
   // TraceEvent. These are stored as raw data so that we don't pay the
   // deserialization cost (memory and runtime) if the data isn't used.

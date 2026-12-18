@@ -695,6 +695,33 @@ std::vector<std::vector<const TraceEvent*>> GetEventsByLevel(
 // Assigns serials to events with duplicate timestamps globally.
 void MaybeAddEventUniqueId(const std::vector<TraceEvent*>& all_events);
 
+// Returns whether the track that has `resource_id` is the track of a counter.
+// Such a track has the name of its counter instead of the id of a resource.
+inline bool IsCounterTrack(ResourceValue resource_id) {
+  return std::holds_alternative<absl::string_view>(resource_id);
+}
+
+// Sorts `track`, which has `resource_id`, in the order of
+// TraceEventsComparator. In the track of a counter, the events that have the
+// same timestamp keep their order: the last one of them sets the value of the
+// counter. Every sort of a track must go through this function, so that no
+// unstable sort is used on the track of a counter.
+void SortTrack(ResourceValue resource_id, TraceEventTrack* track);
+
+// Sets `counter_hold_duration_ps` of every counter event in `track` to the time
+// for which its value is held: until the next counter event, or until
+// `trace_end_ps` for the last one. Of several counter events with the same
+// timestamp, the last one replaces the others, which get no hold duration. A
+// counter event after `kMaxTimestampPs` does not end the time for which
+// another one is held. Sorts `track` if it is not sorted. Async events in
+// `track` are not counter events and are left as they are.
+//
+// A counter is drawn as a step function, so an event matters at a resolution
+// if its value is held for long enough, however close it is to the previous
+// event, and it matters to every time range that begins before the next event.
+// The visibility checks use the hold duration for both cases.
+void SetCounterHoldDurations(uint64_t trace_end_ps, TraceEventTrack* track);
+
 // Return the minimum duration an event can have in `level`.
 uint64_t LayerResolutionPs(unsigned level);
 
@@ -1135,6 +1162,9 @@ class TraceEventsContainerBase {
 
     ForAllMutableTracks([&](uint32_t device_id, ResourceValue resource_id,
                             TraceEventTrack* events) {
+      if (IsCounterTrack(resource_id)) {
+        SetCounterHoldDurations(trace_.max_timestamp_ps(), events);
+      }
       event_tracks.push_back(events);
     });
 

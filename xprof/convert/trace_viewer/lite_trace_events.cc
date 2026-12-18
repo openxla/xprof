@@ -293,11 +293,50 @@ void SortUnsortedTracks(TraceEventLiteContainer* container) {
   sort_tracks(container->counter_events);
 }
 
+// Sets the duration of every counter sample to the time for which its value is
+// held: until the next sample of the same counter, or until the end of the
+// trace for the last sample. Of several samples with the same timestamp, the
+// last one replaces the others, which are held for no time. A sample after
+// `kMaxTimestampPs` is held for no time and does not end the time for which
+// another sample is held. The tracks must be sorted.
+//
+// A counter is drawn as a step function, so a sample matters at a resolution if
+// its value is held for long enough, however close it is to the previous
+// sample, and it matters to every time range that begins before the next
+// sample. With this duration, the visibility checks treat both cases as they
+// do for any other event that has a duration.
+void SetCounterHoldDurations(TraceEventLiteContainer* container) {
+  const uint64_t trace_end_ps = container->trace.max_timestamp_ps();
+  for (auto& [metadata, events] : container->counter_events) {
+    // Walks the samples from the last one. The value of a sample is held until
+    // the next sample, so a sample that the next one replaces at the same
+    // timestamp is held for no time.
+    std::optional<uint64_t> next_timestamp_ps;
+    for (size_t i = events.size(); i > 0; --i) {
+      TraceEventLite& event = events[i - 1];
+      // Async events are in these tracks too, and have their own duration.
+      if (!IsCounterSample(event, metadata)) {
+        continue;
+      }
+      const uint64_t hold_end_ps = next_timestamp_ps.value_or(trace_end_ps);
+      event.duration_ps = hold_end_ps > event.timestamp_ps
+                              ? hold_end_ps - event.timestamp_ps
+                              : 0;
+      // A sample after `kMaxTimestampPs` is not on the timeline of the trace,
+      // so it does not end the time for which the previous sample is held.
+      if (event.timestamp_ps <= kMaxTimestampPs) {
+        next_timestamp_ps = event.timestamp_ps;
+      }
+    }
+  }
+}
+
 }  // namespace
 
 std::vector<std::vector<const TraceEventLite*>> LiteTraceEventsByLevel(
     TraceEventLiteContainer* container) {
   SortUnsortedTracks(container);
+  SetCounterHoldDurations(container);
 
   std::vector<TraceEventLite*> all_events;
   all_events.reserve(NumEvents(*container));

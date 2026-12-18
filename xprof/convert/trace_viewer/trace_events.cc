@@ -23,6 +23,7 @@ limitations under the License.
 #include <iterator>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 #include <variant>
@@ -138,6 +139,14 @@ void ExtractMetadataKeys(const TraceEvent& event, const Trace& trace,
     }
   }
 }
+
+// Sorts `track`, which is the track of a counter, with a stable sort.
+void SortCounterTrack(TraceEventTrack* track) {
+  if (!absl::c_is_sorted(*track, TraceEventsComparator())) {
+    absl::c_stable_sort(*track, TraceEventsComparator());
+  }
+}
+
 }  // namespace
 
 // Mark events with duplicated timestamp with different serial. This is to
@@ -156,14 +165,44 @@ void MaybeAddEventUniqueId(const std::vector<TraceEvent*>& all_events) {
   }
 }
 
-TraceEvent::EventType GetTraceEventType(const TraceEvent& event) {
-  if (event.has_resource_id()) {
-    return TraceEvent::EVENT_TYPE_COMPLETE;
-  } else if (event.has_flow_id()) {
-    return TraceEvent::EVENT_TYPE_ASYNC;
+void SortTrack(ResourceValue resource_id, TraceEventTrack* track) {
+  if (IsCounterTrack(resource_id)) {
+    SortCounterTrack(track);
   } else {
+    absl::c_sort(*track, TraceEventsComparator());
+  }
+}
+
+void SetCounterHoldDurations(uint64_t trace_end_ps, TraceEventTrack* track) {
+  SortCounterTrack(track);
+  // Walks the events from the last one. The value of a counter event is held
+  // until the next counter event, so an event that the next one replaces at
+  // the same timestamp is held for no time.
+  std::optional<uint64_t> next_timestamp_ps;
+  for (size_t i = track->size(); i > 0; --i) {
+    TraceEvent* event = (*track)[i - 1];
+    // An async event is in the track of the counter that has its name.
+    if (!IsCounterEvent(*event)) {
+      continue;
+    }
+    const uint64_t timestamp_ps = event->timestamp_ps();
+    const uint64_t hold_end_ps = next_timestamp_ps.value_or(trace_end_ps);
+    SetCounterHoldDurationPs(
+        hold_end_ps > timestamp_ps ? hold_end_ps - timestamp_ps : 0, event);
+    // An event after `kMaxTimestampPs` is not on the timeline of the trace, so
+    // it does not end the time for which the previous event is held.
+    if (timestamp_ps <= kMaxTimestampPs) {
+      next_timestamp_ps = timestamp_ps;
+    }
+  }
+}
+
+TraceEvent::EventType GetTraceEventType(const TraceEvent& event) {
+  if (IsCounterEvent(event)) {
     return TraceEvent::EVENT_TYPE_COUNTER;
   }
+  return event.has_resource_id() ? TraceEvent::EVENT_TYPE_COMPLETE
+                                 : TraceEvent::EVENT_TYPE_ASYNC;
 }
 
 bool ReadTraceMetadata(tsl::table::Iterator* iterator,

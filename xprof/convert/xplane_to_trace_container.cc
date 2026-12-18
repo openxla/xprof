@@ -26,8 +26,8 @@ limitations under the License.
 
 #include "absl/algorithm/container.h"
 #include "absl/base/optimization.h"
-#include "absl/strings/match.h"
 #include "absl/container/flat_hash_map.h"
+#include "absl/strings/match.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
 #include "google/protobuf/arena.h"
@@ -161,13 +161,6 @@ SpecialArguments ConvertXStatsToTraceEventArguments(
   return special_args;
 }
 
-// Counter events require a single uint64 or double stat value.
-bool HasValidCounterArg(const RawData& raw_data) {
-  if (!raw_data.has_args() || raw_data.args().arg_size() != 1) return false;
-  const TraceEventArguments::Argument& arg = raw_data.args().arg(0);
-  return arg.has_uint_value() || arg.has_double_value();
-}
-
 void ConvertXLineToTraceEventsContainer(uint32_t device_id,
                                         const XLineVisitor& line,
                                         TraceEventsContainer* container) {
@@ -242,7 +235,7 @@ void SortTracks(TraceEventsContainer* container) {
                                      ResourceValue resource_id,
                                      TraceEventTrack* events) {
     sort_executor.Execute(
-        [events] { absl::c_sort(*events, TraceEventsComparator()); });
+        [resource_id, events] { SortTrack(resource_id, events); });
   });
   sort_executor.JoinAll();
 }
@@ -342,7 +335,10 @@ void ConvertXPlaneToLiteTraceEventsContainer(
 
       tensorflow::profiler::TraceEventLite lite_event;
       lite_event.timestamp_ps = event_visitor.TimestampPs();
-      lite_event.duration_ps = event_visitor.DurationPs();
+      // A counter event is an instant, whatever duration it is recorded with.
+      // Its `duration_ps` is the time for which its value is held, which is
+      // not known yet.
+      lite_event.duration_ps = is_counter_line ? 0 : event_visitor.DurationPs();
       lite_event.line = &line;
       lite_event.flow_id = UINT64_MAX;
       lite_event.event_idx = event_idx;
@@ -567,9 +563,8 @@ void ConvertLiteTraceEventToFullTraceEvent(
       event_name = it->second;
     }
     if (HasValidCounterArg(*raw_data)) {
-      CreateCounterEvent(event_name, metadata.device_id,
-                         lite_event.timestamp_ps, *raw_data, serial,
-                         full_event);
+      CreateCounterEvent(event_name, metadata.device_id, span, *raw_data,
+                         serial, full_event);
     }
   } else if (special_args.flow) {
     if (special_args.is_async_event) {

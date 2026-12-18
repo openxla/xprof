@@ -20,6 +20,8 @@ limitations under the License.
 
 #include <gtest/gtest.h>
 #include "xla/tsl/profiler/utils/timespan.h"
+#include "xprof/convert/trace_viewer/lite_trace_events.h"
+#include "xprof/convert/trace_viewer/lite_trace_events_visibility.h"
 #include "xprof/convert/trace_viewer/trace_options.h"
 #include "plugin/xprof/protobuf/trace_events.pb.h"
 
@@ -47,6 +49,23 @@ TraceEvent Counter(uint64_t time_ps) {
   TraceEvent event;
   event.set_device_id(kDeviceId);
   event.set_timestamp_ps(time_ps);
+  return event;
+}
+
+// Returns a counter event whose value is held for the duration of `span`.
+TraceEvent HeldCounter(Timespan span) {
+  TraceEvent event = Counter(span.begin_ps());
+  event.set_counter_hold_duration_ps(static_cast<int64_t>(span.duration_ps()));
+  return event;
+}
+
+// Returns an async event. Like a counter event, it has no resource.
+TraceEvent Async(Timespan span, uint64_t flow_id) {
+  TraceEvent event;
+  event.set_flow_id(flow_id);
+  event.set_device_id(kDeviceId);
+  event.set_timestamp_ps(span.begin_ps());
+  event.set_duration_ps(span.duration_ps());
   return event;
 }
 
@@ -90,6 +109,183 @@ TEST(TraceViewerVisibilityTest, DISABLED_CounterEventsDownsampling) {
   EXPECT_TRUE(v.Visible(Counter(1100)));
   EXPECT_TRUE(v.Visible(Counter(2000)));
   EXPECT_FALSE(v.Visible(Counter(2001)));
+}
+
+TEST(TraceViewerVisibilityTest, CounterEventHeldIntoVisibleSpanIsVisible) {
+  TraceViewerVisibility v(Timespan(1000, 1000));
+
+  // A counter event before the visible span is visible if its value is still
+  // held after the span begins. The next event of the counter replaces the
+  // value when the hold ends.
+  EXPECT_FALSE(v.Visible(HeldCounter(Timespan(500, 499))));
+  EXPECT_FALSE(v.Visible(HeldCounter(Timespan(500, 500))));
+  EXPECT_TRUE(v.Visible(HeldCounter(Timespan(500, 501))));
+  EXPECT_TRUE(v.Visible(HeldCounter(Timespan(500, 5000))));
+  // A counter event within the visible span is visible, however long its value
+  // is held.
+  EXPECT_TRUE(v.Visible(HeldCounter(Timespan(1000, 0))));
+  EXPECT_TRUE(v.Visible(HeldCounter(Timespan(2000, 100))));
+  EXPECT_FALSE(v.Visible(HeldCounter(Timespan(2001, 100))));
+}
+
+TEST(TraceViewerVisibilityTest, CounterEventReplacedAtStartOfSpanIsNotVisible) {
+  TraceViewerVisibility v(Timespan(1000, 1000), 100);
+
+  // The value of the first event is replaced when the visible span begins. If
+  // it were visible, it would hide the second event, which is too close to it
+  // and is not held for long enough.
+  EXPECT_FALSE(v.Visible(HeldCounter(Timespan(990, 10))));
+  EXPECT_TRUE(v.Visible(HeldCounter(Timespan(1000, 90))));
+}
+
+TEST(TraceViewerVisibilityTest, CounterEventsDownsamplingKeepsLongHeldValues) {
+  TraceViewerVisibility v(Timespan(1000, 1000), 100);
+
+  // First event is always visible.
+  EXPECT_TRUE(v.Visible(HeldCounter(Timespan(1000, 10))));
+  // Next visible event must be held for >= resolution_ps or its distance from
+  // the previous visible event must be >= resolution_ps.
+  EXPECT_FALSE(v.Visible(HeldCounter(Timespan(1010, 10))));
+  EXPECT_TRUE(v.Visible(HeldCounter(Timespan(1020, 100))));
+  EXPECT_FALSE(v.Visible(HeldCounter(Timespan(1119, 1))));
+  EXPECT_TRUE(v.Visible(HeldCounter(Timespan(1120, 1))));
+}
+
+TEST(TraceViewerVisibilityTest, CounterEventReplacingVisibleOneIsVisible) {
+  TraceViewerVisibility v(Timespan(1000, 1000), 100);
+
+  // The second event replaces the value of the first one at the same
+  // timestamp. The first one is visible, so the second one must be too,
+  // although its value is not held for long enough.
+  EXPECT_TRUE(v.Visible(Counter(1000)));
+  EXPECT_TRUE(v.Visible(HeldCounter(Timespan(1000, 50))));
+  EXPECT_FALSE(v.Visible(HeldCounter(Timespan(1050, 10))));
+}
+
+TEST(TraceViewerVisibilityTest, CounterEventWithNegativeHoldDurationIsNotHeld) {
+  TraceViewerVisibility v(Timespan(1000, 1000), 100);
+  TraceEvent event = Counter(1010);
+  event.set_counter_hold_duration_ps(-1);
+
+  // A negative hold duration is not a long one: the event is too close to the
+  // first one to be visible.
+  EXPECT_TRUE(v.Visible(Counter(1000)));
+  EXPECT_FALSE(v.Visible(event));
+}
+
+TEST(TraceViewerVisibilityTest, AsyncEventsDownsamplingIgnoresDuration) {
+  TraceViewerVisibility v(Timespan(1000, 1000), 100);
+
+  // First event is always visible.
+  EXPECT_TRUE(v.Visible(Async(Timespan(1000, 10), 1)));
+  // Unlike a counter event, a long async event is not visible if it is too
+  // close to the previous visible event.
+  EXPECT_FALSE(v.Visible(Async(Timespan(1020, 500), 2)));
+  EXPECT_TRUE(v.Visible(Async(Timespan(1100, 10), 3)));
+}
+
+TEST(TraceViewerVisibilityTest, AsyncEventUntilStartOfSpanIsVisible) {
+  TraceViewerVisibility v(Timespan(1000, 1000));
+
+  // Unlike the value of a counter event, an async event is not replaced when
+  // it ends.
+  EXPECT_TRUE(v.Visible(Async(Timespan(700, 300), 1)));
+}
+
+// Returns the metadata of the track of a counter, which has no resource.
+TraceTrackMetadata LiteCounterTrack() {
+  TraceTrackMetadata metadata;
+  metadata.device_id = kDeviceId;
+  return metadata;
+}
+
+// Returns a counter sample whose value is held for the duration of `span`.
+TraceEventLite LiteHeldCounter(Timespan span) {
+  TraceEventLite event;
+  event.timestamp_ps = span.begin_ps();
+  event.duration_ps = span.duration_ps();
+  return event;
+}
+
+// Returns the metadata of a track of async events.
+TraceTrackMetadata LiteAsyncTrack() {
+  TraceTrackMetadata metadata;
+  metadata.device_id = kDeviceId;
+  metadata.resource_id = 0;
+  return metadata;
+}
+
+TraceEventLite LiteAsync(Timespan span, uint64_t flow_id) {
+  TraceEventLite event;
+  event.timestamp_ps = span.begin_ps();
+  event.duration_ps = span.duration_ps();
+  event.flow_id = flow_id;
+  event.is_async = true;
+  return event;
+}
+
+TEST(TraceViewerVisibilityLiteTest, CounterSampleHeldIntoVisibleSpanIsVisible) {
+  TraceViewerVisibilityLite v(Timespan(1000, 1000));
+  const TraceTrackMetadata track = LiteCounterTrack();
+
+  // A counter sample before the visible span is visible if its value is still
+  // held after the span begins. The next sample of the counter replaces the
+  // value when the hold ends.
+  EXPECT_FALSE(v.Visible(LiteHeldCounter(Timespan(500, 499)), track));
+  EXPECT_FALSE(v.Visible(LiteHeldCounter(Timespan(500, 500)), track));
+  EXPECT_TRUE(v.Visible(LiteHeldCounter(Timespan(500, 501)), track));
+  // A counter sample within the visible span is visible, however long its
+  // value is held.
+  EXPECT_TRUE(v.Visible(LiteHeldCounter(Timespan(1000, 0)), track));
+  EXPECT_TRUE(v.Visible(LiteHeldCounter(Timespan(2000, 100)), track));
+  EXPECT_FALSE(v.Visible(LiteHeldCounter(Timespan(2001, 100)), track));
+}
+
+TEST(TraceViewerVisibilityLiteTest,
+     CounterSamplesDownsamplingKeepsLongHeldValues) {
+  TraceViewerVisibilityLite v(Timespan(1000, 1000), 100);
+  const TraceTrackMetadata track = LiteCounterTrack();
+
+  // First sample is always visible.
+  EXPECT_TRUE(v.Visible(LiteHeldCounter(Timespan(1000, 10)), track));
+  // Next visible sample must be held for >= resolution_ps or its distance from
+  // the previous visible sample must be >= resolution_ps.
+  EXPECT_FALSE(v.Visible(LiteHeldCounter(Timespan(1010, 10)), track));
+  EXPECT_TRUE(v.Visible(LiteHeldCounter(Timespan(1020, 100)), track));
+  EXPECT_FALSE(v.Visible(LiteHeldCounter(Timespan(1119, 1)), track));
+  EXPECT_TRUE(v.Visible(LiteHeldCounter(Timespan(1120, 1)), track));
+}
+
+TEST(TraceViewerVisibilityLiteTest, CounterSampleReplacingVisibleOneIsVisible) {
+  TraceViewerVisibilityLite v(Timespan(1000, 1000), 100);
+  const TraceTrackMetadata track = LiteCounterTrack();
+
+  // The second sample replaces the value of the first one at the same
+  // timestamp. The first one is visible, so the second one must be too,
+  // although its value is not held for long enough.
+  EXPECT_TRUE(v.Visible(LiteHeldCounter(Timespan(1000, 0)), track));
+  EXPECT_TRUE(v.Visible(LiteHeldCounter(Timespan(1000, 50)), track));
+  EXPECT_FALSE(v.Visible(LiteHeldCounter(Timespan(1050, 10)), track));
+}
+
+TEST(TraceViewerVisibilityLiteTest, AsyncEventsDownsamplingIgnoresDuration) {
+  TraceViewerVisibilityLite v(Timespan(1000, 1000), 100);
+  const TraceTrackMetadata track = LiteAsyncTrack();
+
+  // First event is always visible.
+  EXPECT_TRUE(v.Visible(LiteAsync(Timespan(1000, 10), 1), track));
+  // Unlike a counter sample, a long async event is not visible if it is too
+  // close to the previous visible event.
+  EXPECT_FALSE(v.Visible(LiteAsync(Timespan(1020, 500), 2), track));
+  EXPECT_TRUE(v.Visible(LiteAsync(Timespan(1100, 10), 3), track));
+}
+
+TEST(TraceViewerVisibilityLiteTest, AsyncEventUntilStartOfSpanIsVisible) {
+  TraceViewerVisibilityLite v(Timespan(1000, 1000));
+
+  // Unlike the value of a counter sample, an async event is not replaced when
+  // it ends.
+  EXPECT_TRUE(v.Visible(LiteAsync(Timespan(700, 300), 1), LiteAsyncTrack()));
 }
 
 TEST(TraceViewerVisibilityTest, CompleteEventsDownsampling) {

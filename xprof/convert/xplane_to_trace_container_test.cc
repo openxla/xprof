@@ -13,8 +13,12 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
+#include "xprof/convert/xplane_to_trace_container.h"
+
 #include <cstddef>
 #include <cstdint>
+#include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -23,24 +27,40 @@ limitations under the License.
 #include <gtest/gtest.h>
 #include "absl/container/flat_hash_map.h"
 #include "absl/log/check.h"
+#include "absl/status/status.h"
+#include "absl/status/status_matchers.h"
 #include "absl/strings/match.h"
+#include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
 #include "absl/strings/substitute.h"
 #include "google/protobuf/arena.h"
+#include "xla/tsl/platform/env.h"
+#include "xla/tsl/platform/file_system.h"
 #include "xla/tsl/profiler/utils/math_utils.h"
 #include "xla/tsl/profiler/utils/trace_utils.h"
 #include "xla/tsl/profiler/utils/xplane_schema.h"
 #include "xla/tsl/profiler/utils/xplane_visitor.h"
 #include "xprof/convert/file_utils.h"
 #include "xprof/convert/trace_viewer/lite_trace_events.h"
-#include "xprof/convert/xplane_to_trace_container.h"
+#include "xprof/convert/trace_viewer/trace_events.h"
+#include "xprof/convert/trace_viewer/trace_events_test_utils.h"
+#include "xprof/convert/trace_viewer/trace_events_util.h"
 #include "xprof/utils/tensorflow_utils.h"
 
 namespace tensorflow {
 namespace profiler {
 namespace {
 
+using ::absl_testing::IsOkAndHolds;
+using ::testing::AllOf;
+using ::testing::Each;
+using ::testing::ElementsAre;
+using ::testing::Eq;
+using ::testing::Field;
+using ::testing::FieldsAre;
+using ::testing::Optional;
 using ::testing::Pair;
+using ::testing::SizeIs;
 using ::testing::UnorderedElementsAre;
 
 TEST(XPlaneToTraceContainerTest, CounterLine) {
@@ -630,6 +650,460 @@ TEST(XPlaneToTraceContainerTest,
     }
   }
   EXPECT_EQ(num_lite_hbm_events, 1);
+}
+
+// Returns a 5.1 s trace with a counter that changes at 1 ms, 100 ms, 101 ms and
+// 5000 ms: its third value follows the second one closely and is then held for
+// most of the trace.
+XSpace MakeHeldCounterXSpace() {
+  XSpace xspace;
+  CHECK_OK(ParseTextFormatFromString(
+      R"pb(
+        planes {
+          name: "/device:GPU:0"
+          lines {
+            name: "_counters_"
+            events {
+              metadata_id: 100
+              offset_ps: 1000000000
+              stats { metadata_id: 200 uint64_value: 3 }
+            }
+            events {
+              metadata_id: 100
+              offset_ps: 100000000000
+              stats { metadata_id: 200 uint64_value: 1 }
+            }
+            events {
+              metadata_id: 100
+              offset_ps: 101000000000
+              stats { metadata_id: 200 uint64_value: 0 }
+            }
+            events {
+              metadata_id: 100
+              offset_ps: 5000000000000
+              stats { metadata_id: 200 uint64_value: 1 }
+            }
+          }
+          lines {
+            id: 14
+            name: "Stream #14"
+            events { metadata_id: 10 offset_ps: 0 duration_ps: 5100000000000 }
+          }
+          event_metadata {
+            key: 10
+            value: { id: 10 name: "Run" }
+          }
+          event_metadata {
+            key: 100
+            value: { id: 100 name: "State" }
+          }
+          stat_metadata {
+            key: 200
+            value: { id: 200 name: "state" }
+          }
+        }
+      )pb",
+      &xspace));
+  return xspace;
+}
+
+// The level at which a lite counter event is stored and the time for which its
+// value is held, both as a lite event and once converted to a full event.
+struct LiteCounterEventPlacement {
+  uint64_t timestamp_ms;
+  size_t level;
+  uint64_t lite_hold_duration_ms;
+  // Not set if the full event has no hold duration.
+  std::optional<uint64_t> full_hold_duration_ms;
+  // A counter event is an instant event, so the full event has no duration.
+  bool full_event_has_duration;
+};
+
+// Converts `xspace` to lite trace events and returns the placement of each of
+// its counter events.
+std::vector<LiteCounterEventPlacement> PlaceLiteCounterEvents(
+    const XSpace& xspace) {
+  TraceEventLiteContainer lite_container;
+  ConvertXSpaceToLiteTraceEventsContainer("localhost", xspace, &lite_container);
+  const std::vector<std::vector<const TraceEventLite*>> events_by_level =
+      LiteTraceEventsByLevel(&lite_container);
+
+  std::vector<LiteCounterEventPlacement> placements;
+  google::protobuf::Arena arena;
+  absl::flat_hash_map<uint64_t, std::string> local_name_table;
+  for (size_t level = 0; level < events_by_level.size(); ++level) {
+    for (const TraceEventLite* lite_event : events_by_level[level]) {
+      const TraceTrackMetadata& metadata = *lite_event->metadata;
+      // Counter events are the events without a resource.
+      if (metadata.resource_id != UINT32_MAX) {
+        continue;
+      }
+      tsl::profiler::XEventVisitor visitor(
+          metadata.plane_visitor.get(), lite_event->line,
+          &lite_event->line->events(lite_event->event_idx));
+      TraceEvent full_event;
+      ConvertLiteTraceEventToFullTraceEvent(visitor, *lite_event,
+                                            lite_container, &local_name_table,
+                                            &full_event, &arena);
+      placements.push_back({
+          .timestamp_ms = lite_event->timestamp_ps / kPicosPerMilli,
+          .level = level,
+          .lite_hold_duration_ms = lite_event->duration_ps / kPicosPerMilli,
+          .full_hold_duration_ms =
+              full_event.has_counter_hold_duration_ps()
+                  ? std::make_optional(
+                        static_cast<uint64_t>(
+                            full_event.counter_hold_duration_ps()) /
+                        kPicosPerMilli)
+                  : std::nullopt,
+          .full_event_has_duration = full_event.has_duration_ps(),
+      });
+    }
+  }
+  return placements;
+}
+
+TEST(XPlaneToTraceContainerTest, LiteCounterEventsAreHeldUntilNextEvent) {
+  // The event at 101 ms is at the coarsest level because its value is held for
+  // more than 1 s, although it is only 1 ms after the previous event. The last
+  // event is held until the end of the trace.
+  EXPECT_THAT(
+      PlaceLiteCounterEvents(MakeHeldCounterXSpace()),
+      UnorderedElementsAre(FieldsAre(1, 0, 99, Optional(99), false),
+                           FieldsAre(100, 2, 1, Optional(1), false),
+                           FieldsAre(101, 0, 4899, Optional(4899), false),
+                           FieldsAre(5000, 0, 100, Optional(100), false)));
+}
+
+TEST(XPlaneToTraceContainerTest,
+     LiteCounterEventsOutOfOrderAreHeldUntilNextEvent) {
+  XSpace xspace = MakeHeldCounterXSpace();
+  // Reverses the order in which the four counter events are recorded.
+  XLine* counter_line = xspace.mutable_planes(0)->mutable_lines(0);
+  ASSERT_EQ(counter_line->events_size(), 4);
+  counter_line->mutable_events()->SwapElements(0, 3);
+  counter_line->mutable_events()->SwapElements(1, 2);
+
+  // Each value is held until the next event in time, whatever the order in
+  // which the events are recorded.
+  EXPECT_THAT(
+      PlaceLiteCounterEvents(xspace),
+      UnorderedElementsAre(FieldsAre(1, 0, 99, Optional(99), false),
+                           FieldsAre(100, 2, 1, Optional(1), false),
+                           FieldsAre(101, 0, 4899, Optional(4899), false),
+                           FieldsAre(5000, 0, 100, Optional(100), false)));
+}
+
+TEST(XPlaneToTraceContainerTest,
+     LiteCounterEventAtEndOfTraceHasNoHoldDuration) {
+  XSpace xspace = MakeHeldCounterXSpace();
+  // Moves the last counter event to the end of the trace.
+  XLine* counter_line = xspace.mutable_planes(0)->mutable_lines(0);
+  ASSERT_EQ(counter_line->events_size(), 4);
+  counter_line->mutable_events(3)->set_offset_ps(5100 * kPicosPerMilli);
+
+  EXPECT_THAT(
+      PlaceLiteCounterEvents(xspace),
+      UnorderedElementsAre(FieldsAre(1, 0, 99, Optional(99), false),
+                           FieldsAre(100, 2, 1, Optional(1), false),
+                           FieldsAre(101, 0, 4999, Optional(4999), false),
+                           FieldsAre(5100, 0, 0, Eq(std::nullopt), false)));
+}
+
+TEST(XPlaneToTraceContainerTest,
+     CounterEventsRecordedOutOfOrderHoldLastOfEqualTimestamps) {
+  XSpace xspace = MakeHeldCounterXSpace();
+  // Replaces the counter events with two events at each of 1000 timestamps,
+  // values 0 then 1, recorded from the last timestamp to the first one. These
+  // are enough events for an unstable sort to reorder the ones that have the
+  // same timestamp.
+  XLine* counter_line = xspace.mutable_planes(0)->mutable_lines(0);
+  counter_line->clear_events();
+  constexpr uint64_t kNumTimestamps = 1000;
+  for (uint64_t timestamp_ms = kNumTimestamps; timestamp_ms > 0;
+       --timestamp_ms) {
+    for (const uint64_t value : {0, 1}) {
+      XEvent* event = counter_line->add_events();
+      event->set_metadata_id(100);
+      event->set_offset_ps(timestamp_ms * kPicosPerMilli);
+      XStat* stat = event->add_stats();
+      stat->set_metadata_id(200);
+      stat->set_uint64_value(value);
+    }
+  }
+
+  TraceEventsContainer container;
+  ConvertXSpaceToTraceEventsContainer("localhost", xspace, &container);
+  const std::vector<std::vector<const TraceEvent*>> events_by_level =
+      container.GetTraceEventsByLevel();
+
+  // The second event recorded at each timestamp replaces the value of the
+  // first one, so it is the one whose value is held.
+  std::vector<uint64_t> held_values;
+  std::vector<uint64_t> replaced_values;
+  for (const std::vector<const TraceEvent*>& events : events_by_level) {
+    for (const TraceEvent* event : events) {
+      if (!IsCounterEvent(*event)) {
+        continue;
+      }
+      RawData raw_data;
+      ASSERT_TRUE(raw_data.ParseFromString(event->raw_data()));
+      const uint64_t value = raw_data.args().arg(0).uint_value();
+      if (event->has_counter_hold_duration_ps()) {
+        held_values.push_back(value);
+      } else {
+        replaced_values.push_back(value);
+      }
+    }
+  }
+  EXPECT_THAT(held_values, AllOf(SizeIs(kNumTimestamps), Each(1)));
+  EXPECT_THAT(replaced_values, AllOf(SizeIs(kNumTimestamps), Each(0)));
+}
+
+// The time for which the value of a lite counter event is held.
+struct LiteCounterEventHold {
+  // The index of the event in the line that records it.
+  uint32_t event_idx;
+  uint64_t hold_duration_ms;
+};
+
+TEST(XPlaneToTraceContainerTest,
+     LiteCounterEventsWithEqualTimestampsHoldLastOne) {
+  XSpace xspace = MakeHeldCounterXSpace();
+  XLine* counter_line = xspace.mutable_planes(0)->mutable_lines(0);
+  ASSERT_EQ(counter_line->events_size(), 4);
+  // Moves the second counter event to the time of the first one, 1 ms, so that
+  // it replaces the value of the first one.
+  counter_line->mutable_events(1)->set_offset_ps(
+      counter_line->events(0).offset_ps());
+  // The counter events are recorded with a duration, which is not the time for
+  // which their value is held.
+  for (XEvent& event : *counter_line->mutable_events()) {
+    event.set_duration_ps(7 * kPicosPerMilli);
+  }
+
+  TraceEventLiteContainer lite_container;
+  ConvertXSpaceToLiteTraceEventsContainer("localhost", xspace, &lite_container);
+  const std::vector<std::vector<const TraceEventLite*>> events_by_level =
+      LiteTraceEventsByLevel(&lite_container);
+
+  ASSERT_EQ(lite_container.counter_events.size(), 1);
+  std::vector<LiteCounterEventHold> holds;
+  for (const TraceEventLite& event :
+       lite_container.counter_events.begin()->second) {
+    holds.push_back({.event_idx = event.event_idx,
+                     .hold_duration_ms = event.duration_ps / kPicosPerMilli});
+  }
+  // Only the second of the two events at 1 ms is held, until the event at
+  // 101 ms.
+  EXPECT_THAT(holds, ElementsAre(FieldsAre(0, 0), FieldsAre(1, 100),
+                                 FieldsAre(2, 4899), FieldsAre(3, 100)));
+  EXPECT_THAT(
+      PlaceLiteCounterEvents(xspace),
+      Each(Field("full_event_has_duration",
+                 &LiteCounterEventPlacement::full_event_has_duration, false)));
+}
+
+// Returns MakeHeldCounterXSpace() with its counter events recorded with a
+// duration of 500 ms. That of the last one, at 5000 ms, ends after the rest of
+// the trace, which ends at 5100 ms.
+XSpace MakeHeldCounterXSpaceWithCounterEventDurations() {
+  XSpace xspace = MakeHeldCounterXSpace();
+  for (XEvent& event :
+       *xspace.mutable_planes(0)->mutable_lines(0)->mutable_events()) {
+    event.set_duration_ps(500 * kPicosPerMilli);
+  }
+  return xspace;
+}
+
+TEST(XPlaneToTraceContainerTest,
+     LiteCounterEventRecordedWithDurationIsAnInstant) {
+  const XSpace xspace = MakeHeldCounterXSpaceWithCounterEventDurations();
+
+  TraceEventLiteContainer lite_container;
+  ConvertXSpaceToLiteTraceEventsContainer("localhost", xspace, &lite_container);
+
+  // The duration with which a counter event is recorded is not the time for
+  // which its value is held, which is not known until the events are assigned
+  // to levels, and it does not extend the trace.
+  ASSERT_EQ(lite_container.counter_events.size(), 1);
+  EXPECT_THAT(lite_container.counter_events.begin()->second,
+              Each(Field("duration_ps", &TraceEventLite::duration_ps, 0)));
+  EXPECT_EQ(lite_container.trace.max_timestamp_ps(), 5100 * kPicosPerMilli);
+}
+
+TEST(XPlaneToTraceContainerTest,
+     LiteCounterEventsRecordedWithDurationAreHeldUntilNextEvent) {
+  // The events are placed as they are without their durations: the last one is
+  // held until the end of the rest of the trace.
+  EXPECT_THAT(
+      PlaceLiteCounterEvents(MakeHeldCounterXSpaceWithCounterEventDurations()),
+      UnorderedElementsAre(FieldsAre(1, 0, 99, Optional(99), false),
+                           FieldsAre(100, 2, 1, Optional(1), false),
+                           FieldsAre(101, 0, 4899, Optional(4899), false),
+                           FieldsAre(5000, 0, 100, Optional(100), false)));
+}
+
+TEST(XPlaneToTraceContainerTest, LiteComparatorOrdersCounterEventsAsInstants) {
+  TraceEventLiteContainer container;
+  container.name_table[1] = "State";
+  TraceTrackMetadata counter_track;
+  counter_track.name_ref = 1;
+  // Two events of a counter at the same time. The second one replaces the
+  // value of the first one, so only the second one is held.
+  TraceEventLite first;
+  first.timestamp_ps = 1000;
+  first.metadata = &counter_track;
+  first.event_idx = 0;
+  TraceEventLite second = first;
+  second.event_idx = 1;
+  second.duration_ps = 500;
+
+  // The events stay in the order in which they are recorded: the time for which
+  // a value is held is not a duration, which would order the second one first.
+  const TraceEventLiteComparator comparator(container);
+  EXPECT_TRUE(comparator(first, second));
+  EXPECT_FALSE(comparator(second, first));
+}
+
+TEST(XPlaneToTraceContainerTest, LiteAsyncEventsKeepTheirDuration) {
+  // Two async events and a counter that has their name.
+  XSpace xspace;
+  CHECK_OK(ParseTextFormatFromString(
+      R"pb(
+        planes {
+          name: "/host:CPU"
+          lines {
+            id: 1
+            name: "Thread 1"
+            events {
+              metadata_id: 1
+              offset_ps: 1000000000
+              duration_ps: 2000000000
+              stats { metadata_id: 10 uint64_value: 1 }
+              stats { metadata_id: 11 int64_value: 1 }
+            }
+            events {
+              metadata_id: 1
+              offset_ps: 10000000000
+              duration_ps: 3000000000
+              stats { metadata_id: 10 uint64_value: 2 }
+              stats { metadata_id: 11 int64_value: 1 }
+            }
+          }
+          lines {
+            name: "_counters_"
+            events {
+              metadata_id: 1
+              offset_ps: 5000000000
+              stats { metadata_id: 12 uint64_value: 3 }
+            }
+          }
+          event_metadata {
+            key: 1
+            value: { id: 1 name: "Transfer" }
+          }
+          stat_metadata {
+            key: 10
+            value: { id: 10 name: "flow" }
+          }
+          stat_metadata {
+            key: 11
+            value: { id: 11 name: "_a" }
+          }
+          stat_metadata {
+            key: 12
+            value: { id: 12 name: "state" }
+          }
+        }
+      )pb",
+      &xspace));
+
+  TraceEventLiteContainer lite_container;
+  ConvertXSpaceToLiteTraceEventsContainer("localhost", xspace, &lite_container);
+  const std::vector<std::vector<const TraceEventLite*>> events_by_level =
+      LiteTraceEventsByLevel(&lite_container);
+
+  // The async events last for their own duration. Only the value of the counter
+  // event is held, until the end of the trace at 13 ms.
+  std::vector<uint64_t> async_durations_ms;
+  std::vector<uint64_t> counter_hold_durations_ms;
+  for (const auto& [metadata, events] : lite_container.counter_events) {
+    for (const TraceEventLite& event : events) {
+      if (event.is_async) {
+        async_durations_ms.push_back(event.duration_ps / kPicosPerMilli);
+      } else {
+        counter_hold_durations_ms.push_back(event.duration_ps / kPicosPerMilli);
+      }
+    }
+  }
+  EXPECT_THAT(async_durations_ms, ElementsAre(2, 3));
+  EXPECT_THAT(counter_hold_durations_ms, ElementsAre(8));
+}
+
+TEST(XPlaneToTraceContainerTest,
+     StoredLiteCounterEventsAreLoadedWhereTheirValueIsHeld) {
+  const XSpace xspace = MakeHeldCounterXSpace();
+  TraceEventLiteContainer lite_container;
+  ConvertXSpaceToLiteTraceEventsContainer("localhost", xspace, &lite_container);
+
+  const std::string base =
+      absl::StrCat(::testing::TempDir(), "/held_lite_counter");
+  const TraceEventsLevelDbFilePaths file_paths = {
+      .trace_events_file_path = absl::StrCat(base, "_events.ldb"),
+      .trace_events_metadata_file_path = absl::StrCat(base, "_metadata.ldb"),
+      .trace_events_prefix_trie_file_path = absl::StrCat(base, "_trie.ldb"),
+  };
+  std::unique_ptr<tsl::WritableFile> events_file;
+  std::unique_ptr<tsl::WritableFile> metadata_file;
+  std::unique_ptr<tsl::WritableFile> trie_file;
+  tsl::Env* env = tsl::Env::Default();
+  CHECK_OK(
+      env->NewWritableFile(file_paths.trace_events_file_path, &events_file));
+  CHECK_OK(env->NewWritableFile(file_paths.trace_events_metadata_file_path,
+                                &metadata_file));
+  CHECK_OK(env->NewWritableFile(file_paths.trace_events_prefix_trie_file_path,
+                                &trie_file));
+  CHECK_OK(StoreLiteEventsAsLevelDbTables(
+      &lite_container,
+      [&lite_container](
+          const tsl::profiler::XEventVisitor& event_visitor,
+          const TraceEventLite& lite_event,
+          absl::flat_hash_map<uint64_t, std::string>* local_name_table,
+          TraceEvent* full_event, google::protobuf::Arena* arena) {
+        ConvertLiteTraceEventToFullTraceEvent(event_visitor, lite_event,
+                                              lite_container, local_name_table,
+                                              full_event, arena);
+        return absl::OkStatus();
+      },
+      events_file, metadata_file, trie_file));
+
+  // At 510 ms per sample, the event at 100 ms is too close to the first one,
+  // and so is the event at 101 ms. But the latter sets the value for most of
+  // the trace, so it is kept.
+  EXPECT_THAT(LoadCounterTimestampsMs<TraceEventsContainer>(
+                  file_paths, /*start_ms=*/0, /*end_ms=*/5100,
+                  /*resolution=*/10),
+              IsOkAndHolds(ElementsAre(1, 101, 5000)));
+  EXPECT_THAT(LoadCounterTimestampsMs<TraceEventsContainer>(
+                  file_paths, /*start_ms=*/0, /*end_ms=*/5100,
+                  /*resolution=*/1000),
+              IsOkAndHolds(ElementsAre(1, 100, 101, 5000)));
+  // A window without counter events gets the event that set the value held in
+  // the window.
+  EXPECT_THAT(LoadCounterTimestampsMs<TraceEventsContainer>(
+                  file_paths, /*start_ms=*/10, /*end_ms=*/50,
+                  /*resolution=*/0),
+              IsOkAndHolds(ElementsAre(1)));
+  EXPECT_THAT(LoadCounterTimestampsMs<TraceEventsContainer>(
+                  file_paths, /*start_ms=*/2000, /*end_ms=*/2001,
+                  /*resolution=*/1000),
+              IsOkAndHolds(ElementsAre(101)));
+  // A window with a counter event also gets the value held when it begins.
+  EXPECT_THAT(LoadCounterTimestampsMs<TraceEventsContainer>(
+                  file_paths, /*start_ms=*/4999, /*end_ms=*/5001,
+                  /*resolution=*/1000),
+              IsOkAndHolds(ElementsAre(101, 5000)));
 }
 
 TEST(XPlaneToTraceContainerTest,

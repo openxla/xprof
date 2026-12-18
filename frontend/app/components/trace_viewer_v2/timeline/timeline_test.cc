@@ -13668,6 +13668,83 @@ TEST_F(TimelineTimeRangeUndoTest, ResetForNewDatasetClearsUndoHistory) {
   EXPECT_THAT(timeline_.selected_time_ranges(), IsEmpty());
 }
 
+TEST_F(TimelineTimeRangeUndoTest, CtrlAndCmdZUndoLastTimeRangeEdit) {
+  timeline_.SetVisibleRange({0.0, 165.5});
+  timeline_.set_data_time_range({0.0, 165.5});
+  SimulateFrame();
+
+  DragTimeRange(10.0, 30.0);
+  DragTimeRange(50.0, 70.0);
+  ASSERT_EQ(timeline_.selected_time_ranges().size(), 2);
+
+  ImGuiIO& io = ImGui::GetIO();
+  io.AddKeyEvent(ImGuiMod_Ctrl, true);
+  io.AddKeyEvent(ImGuiKey_Z, true);
+  SimulateFrame();
+  io.AddKeyEvent(ImGuiKey_Z, false);
+  io.AddKeyEvent(ImGuiMod_Ctrl, false);
+  SimulateFrame();
+  EXPECT_THAT(timeline_.selected_time_ranges(),
+              ElementsAre(TimeRange{10.0, 30.0}));
+
+  io.AddKeyEvent(ImGuiMod_Super, true);
+  io.AddKeyEvent(ImGuiKey_Z, true);
+  SimulateFrame();
+  io.AddKeyEvent(ImGuiKey_Z, false);
+  io.AddKeyEvent(ImGuiMod_Super, false);
+  SimulateFrame();
+  EXPECT_THAT(timeline_.selected_time_ranges(), IsEmpty());
+}
+
+TEST_F(TimelineTimeRangeUndoTest, PlainZAndShiftOrAltCtrlZDoNotUndo) {
+  timeline_.SetVisibleRange({0.0, 165.5});
+  timeline_.set_data_time_range({0.0, 165.5});
+  SimulateFrame();
+
+  DragTimeRange(10.0, 30.0);
+  ASSERT_EQ(timeline_.selected_time_ranges().size(), 1);
+
+  ImGuiIO& io = ImGui::GetIO();
+  // Plain Z.
+  io.AddKeyEvent(ImGuiKey_Z, true);
+  SimulateFrame();
+  io.AddKeyEvent(ImGuiKey_Z, false);
+  SimulateFrame();
+
+  // Ctrl+Cmd+Z.
+  io.AddKeyEvent(ImGuiMod_Ctrl, true);
+  io.AddKeyEvent(ImGuiMod_Super, true);
+  io.AddKeyEvent(ImGuiKey_Z, true);
+  SimulateFrame();
+  io.AddKeyEvent(ImGuiKey_Z, false);
+  io.AddKeyEvent(ImGuiMod_Super, false);
+  io.AddKeyEvent(ImGuiMod_Ctrl, false);
+  SimulateFrame();
+
+  // Ctrl+Shift+Z.
+  io.AddKeyEvent(ImGuiMod_Ctrl, true);
+  io.AddKeyEvent(ImGuiMod_Shift, true);
+  io.AddKeyEvent(ImGuiKey_Z, true);
+  SimulateFrame();
+  io.AddKeyEvent(ImGuiKey_Z, false);
+  io.AddKeyEvent(ImGuiMod_Shift, false);
+  io.AddKeyEvent(ImGuiMod_Ctrl, false);
+  SimulateFrame();
+
+  // Ctrl+Alt+Z.
+  io.AddKeyEvent(ImGuiMod_Ctrl, true);
+  io.AddKeyEvent(ImGuiMod_Alt, true);
+  io.AddKeyEvent(ImGuiKey_Z, true);
+  SimulateFrame();
+  io.AddKeyEvent(ImGuiKey_Z, false);
+  io.AddKeyEvent(ImGuiMod_Alt, false);
+  io.AddKeyEvent(ImGuiMod_Ctrl, false);
+  SimulateFrame();
+
+  EXPECT_THAT(timeline_.selected_time_ranges(),
+              ElementsAre(TimeRange{10.0, 30.0}));
+}
+
 // Fixture for the history of visited views. The clock of the timeline only
 // advances when a test lets the user stay on a view.
 class TimelineViewHistoryTest : public RealTimelineImGuiFixture {

@@ -8944,6 +8944,14 @@ bool Timeline::HandleKeyboard() {
     }
   }
 
+  // Undo the last edit to selected time ranges ('Ctrl+Z' / 'Cmd+Z').
+  if ((io.KeyCtrl != io.KeySuper) && !io.KeyShift && !io.KeyAlt &&
+      ImGui::IsKeyPressed(ImGuiKey_Z, /*repeat=*/false)) {
+    if (UndoSelectedTimeRangeEdit()) {
+      is_interacting = true;
+    }
+  }
+
   // Mark interest range ('m')
   if (ImGui::IsKeyPressed(ImGuiKey_M, /*repeat=*/false)) {
     const std::optional<TimeRange> target_range = GetSelectionTimeRange();

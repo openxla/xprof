@@ -43,6 +43,32 @@ ImGuiKey TranslateKey(absl::string_view code) {
   return ImGuiKey_None;
 }
 
+bool IsMacPlatform() {
+  // clang-format off
+  static const bool kIsMac = EM_ASM_INT({
+    const platform =
+        (navigator.userAgentData && navigator.userAgentData.platform) ||
+        navigator.platform || navigator.userAgent || "";
+    return /mac|iphone|ipad|ipod/i.test(platform) ? 1 : 0;
+  }) != 0;
+  // clang-format on
+  return kIsMac;
+}
+
+bool HasPrimaryModifier(const EmscriptenKeyboardEvent* event) {
+  return IsMacPlatform() ? (event->metaKey && !event->ctrlKey)
+                         : (event->ctrlKey && !event->metaKey);
+}
+
+bool IsUndoShortcut(const EmscriptenKeyboardEvent* event) {
+  if (event->shiftKey || event->altKey ||
+      (event->ctrlKey == event->metaKey)) {
+    return false;
+  }
+  const absl::string_view key(event->key);
+  return (key == "z" || key == "Z") && HasPrimaryModifier(event);
+}
+
 void UpdateModifierKeys(const EmscriptenKeyboardEvent* event) {
   ImGuiIO& io = ImGui::GetIO();
     io.AddKeyEvent(ImGuiKey_ModCtrl, event->ctrlKey);
@@ -159,12 +185,32 @@ ImVec2 NormalizeWheelDelta(const EmscriptenWheelEvent& event,
   return ImVec2(to_finite_float(wheel_x), to_finite_float(wheel_y));
 }
 
+// Returns true if an editable element (including inside open Shadow DOM) has
+// focus. Unlike `HasDOMSelectionOrActiveInput`, this ignores read-only DOM text
+// selections so shortcuts like Ctrl/Cmd+Z still work after copying text from
+// the details panel.
+bool HasActiveEditableInput() {
+  // clang-format off
+  return EM_ASM_INT({
+    let activeElement = document.activeElement;
+    while (activeElement && activeElement.shadowRoot &&
+           activeElement.shadowRoot.activeElement) {
+      activeElement = activeElement.shadowRoot.activeElement;
+    }
+    if (!activeElement) return 0;
+    const tagName = activeElement.tagName.toLowerCase();
+    return tagName === 'input' || tagName === 'textarea' ||
+           activeElement.isContentEditable ? 1 : 0;
+  }) != 0;
+  // clang-format on
+}
+
 }  // namespace
 
 // Returns true if an input element (including inside open Shadow DOM) has focus
 // or DOM text is selected.
 int HasDOMSelectionOrActiveInput() {
-  return EM_ASM_INT({
+  const int has_selection = EM_ASM_INT({
     const selection = window.getSelection() || document.getSelection();
     if (selection) {
       if (selection.type === 'Range') {
@@ -175,16 +221,9 @@ int HasDOMSelectionOrActiveInput() {
         return 1;
       }
     }
-    let activeElement = document.activeElement;
-    while (activeElement && activeElement.shadowRoot &&
-           activeElement.shadowRoot.activeElement) {
-      activeElement = activeElement.shadowRoot.activeElement;
-    }
-    if (!activeElement) return 0;
-    const tagName = activeElement.tagName.toLowerCase();
-    return tagName === 'input' || tagName === 'textarea' ||
-           activeElement.isContentEditable ? 1 : 0;
+    return 0;
   });
+  return (has_selection || HasActiveEditableInput()) ? 1 : 0;
 }
 
 // Returns true if a modal dialog (help, preferences, or Angular CDK dialog) is
@@ -230,6 +269,22 @@ int HasOpenModalDialog() {
 EM_BOOL HandleKeyDown(int, const EmscriptenKeyboardEvent* event, void*) {
   Scheduler::Instance().RequestRedraw();
   UpdateModifierKeys(event);
+
+  // Ctrl+Z (Cmd+Z on macOS) undoes the last time-range edit on the timeline,
+  // unless an editable field has focus or a modal dialog is open.
+  if (IsUndoShortcut(event)) {
+    if (HasActiveEditableInput() || HasOpenModalDialog()) {
+      return false;
+    }
+    if (!event->repeat) {
+      // Queue a press and a release so the key cannot stick if the OS drops
+      // the keyup event while Cmd is held (macOS).
+      ImGuiIO& io = ImGui::GetIO();
+      io.AddKeyEvent(ImGuiKey_Z, true);
+      io.AddKeyEvent(ImGuiKey_Z, false);
+    }
+    return true;
+  }
 
   // If Cmd/Ctrl modifier shortcuts (e.g. Cmd+R, Cmd+C, Cmd+V, Cmd+F)
   // are pressed, return false to allow browser native behaviors.

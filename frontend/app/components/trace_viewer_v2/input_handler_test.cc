@@ -486,6 +486,155 @@ TEST_F(InputHandlerTest,
   ImGui::EndFrame();
 }
 
+// clang-format off
+EM_JS(int, IsMacPlatformForTest, (), {
+  const platform =
+      (navigator.userAgentData && navigator.userAgentData.platform) ||
+      navigator.platform || navigator.userAgent || "";
+  return /mac|iphone|ipad|ipod/i.test(platform) ? 1 : 0;
+});
+// clang-format on
+
+TEST_F(InputHandlerTest,
+       HandleKeyDownKeepsCtrlAndCmdZFromBrowserAndTricklesRelease) {
+  ImGuiIO& io = ImGui::GetIO();
+  const bool is_mac = IsMacPlatformForTest() != 0;
+  EmscriptenKeyboardEvent event;
+  memset(&event, 0, sizeof(event));
+  event.ctrlKey = !is_mac;
+  event.metaKey = is_mac;
+  strncpy(event.code, "KeyZ", sizeof(event.code) - 1);
+  strncpy(event.key, "z", sizeof(event.key) - 1);
+
+  EXPECT_TRUE(HandleKeyDown(0, &event, nullptr));
+
+  // Frame 1 sees Z pressed; Frame 2 drains the synthetic release so Z does
+  // not stick if keyup is dropped.
+  io.DeltaTime = 1.0f / 60.0f;
+  ImGui::NewFrame();
+  EXPECT_TRUE(ImGui::IsKeyPressed(ImGuiKey_Z, /*repeat=*/false));
+  ImGui::EndFrame();
+
+  ImGui::NewFrame();
+  EXPECT_FALSE(ImGui::IsKeyDown(ImGuiKey_Z));
+  ImGui::EndFrame();
+
+  // Wrong-platform modifier and Ctrl+Cmd+Z are left to the browser.
+  EmscriptenKeyboardEvent wrong_mod = event;
+  wrong_mod.ctrlKey = is_mac;
+  wrong_mod.metaKey = !is_mac;
+  EXPECT_FALSE(HandleKeyDown(0, &wrong_mod, nullptr));
+
+  EmscriptenKeyboardEvent both_mods = event;
+  both_mods.ctrlKey = true;
+  both_mods.metaKey = true;
+  EXPECT_FALSE(HandleKeyDown(0, &both_mods, nullptr));
+}
+
+TEST_F(InputHandlerTest, HandleKeyDownMatchesLogicalKeyZForNonQwertyLayouts) {
+  const bool is_mac = IsMacPlatformForTest() != 0;
+  // On AZERTY, physical KeyZ sends logical 'w' (Ctrl+W closes tab).
+  EmscriptenKeyboardEvent azerty_w;
+  memset(&azerty_w, 0, sizeof(azerty_w));
+  azerty_w.ctrlKey = !is_mac;
+  azerty_w.metaKey = is_mac;
+  strncpy(azerty_w.code, "KeyZ", sizeof(azerty_w.code) - 1);
+  strncpy(azerty_w.key, "w", sizeof(azerty_w.key) - 1);
+  EXPECT_FALSE(HandleKeyDown(0, &azerty_w, nullptr));
+
+  // Logical 'z' at physical KeyW (AZERTY) matches undo.
+  EmscriptenKeyboardEvent azerty_z;
+  memset(&azerty_z, 0, sizeof(azerty_z));
+  azerty_z.ctrlKey = !is_mac;
+  azerty_z.metaKey = is_mac;
+  strncpy(azerty_z.code, "KeyW", sizeof(azerty_z.code) - 1);
+  strncpy(azerty_z.key, "z", sizeof(azerty_z.key) - 1);
+  EXPECT_TRUE(HandleKeyDown(0, &azerty_z, nullptr));
+  ImGui::GetIO().DeltaTime = 1.0f / 60.0f;
+  ImGui::NewFrame();
+  EXPECT_TRUE(ImGui::IsKeyPressed(ImGuiKey_Z, /*repeat=*/false));
+  ImGui::EndFrame();
+  ImGui::NewFrame();
+  ImGui::EndFrame();
+}
+
+TEST_F(InputHandlerTest, HandleKeyDownLeavesCtrlShiftAndAltZToBrowser) {
+  const bool is_mac = IsMacPlatformForTest() != 0;
+  for (bool use_alt : {false, true}) {
+    EmscriptenKeyboardEvent event;
+    memset(&event, 0, sizeof(event));
+    event.ctrlKey = !is_mac;
+    event.metaKey = is_mac;
+    event.shiftKey = !use_alt;
+    event.altKey = use_alt;
+    strncpy(event.code, "KeyZ", sizeof(event.code) - 1);
+    strncpy(event.key, "z", sizeof(event.key) - 1);
+
+    EXPECT_FALSE(HandleKeyDown(0, &event, nullptr));
+  }
+}
+
+TEST_F(InputHandlerTest, HandleKeyDownIgnoresRepeatCtrlZ) {
+  ImGuiIO& io = ImGui::GetIO();
+  const bool is_mac = IsMacPlatformForTest() != 0;
+  EmscriptenKeyboardEvent event;
+  memset(&event, 0, sizeof(event));
+  event.ctrlKey = !is_mac;
+  event.metaKey = is_mac;
+  event.repeat = true;
+  strncpy(event.code, "KeyZ", sizeof(event.code) - 1);
+  strncpy(event.key, "z", sizeof(event.key) - 1);
+
+  EXPECT_TRUE(HandleKeyDown(0, &event, nullptr));
+
+  io.DeltaTime = 1.0f / 60.0f;
+  ImGui::NewFrame();
+  EXPECT_FALSE(ImGui::IsKeyDown(ImGuiKey_Z));
+  ImGui::EndFrame();
+}
+
+TEST_F(InputHandlerTest,
+       HandleKeyDownLeavesCtrlZToBrowserInShadowInputAndModalDialog) {
+  const bool is_mac = IsMacPlatformForTest() != 0;
+  EmscriptenKeyboardEvent event;
+  memset(&event, 0, sizeof(event));
+  event.ctrlKey = !is_mac;
+  event.metaKey = is_mac;
+  strncpy(event.code, "KeyZ", sizeof(event.code) - 1);
+  strncpy(event.key, "z", sizeof(event.key) - 1);
+
+  FocusShadowInputForTest();
+  EXPECT_FALSE(HandleKeyDown(0, &event, nullptr));
+  ClearShadowInputForTest();
+
+  SetOpenCdkModalForTest(1);
+  EXPECT_FALSE(HandleKeyDown(0, &event, nullptr));
+  SetOpenCdkModalForTest(0);
+}
+
+TEST_F(InputHandlerTest,
+       HandleKeyDownAllowsCtrlZWhenReadOnlyDOMTextIsSelected) {
+  const bool is_mac = IsMacPlatformForTest() != 0;
+  SetDOMSelectionForTest("sample selected text");
+
+  EmscriptenKeyboardEvent event;
+  memset(&event, 0, sizeof(event));
+  event.ctrlKey = !is_mac;
+  event.metaKey = is_mac;
+  strncpy(event.code, "KeyZ", sizeof(event.code) - 1);
+  strncpy(event.key, "z", sizeof(event.key) - 1);
+
+  EM_BOOL handled = HandleKeyDown(0, &event, nullptr);
+  ClearDOMSelectionForTest();
+
+  EXPECT_TRUE(handled);
+  ImGui::GetIO().DeltaTime = 1.0f / 60.0f;
+  ImGui::NewFrame();
+  ImGui::EndFrame();
+  ImGui::NewFrame();
+  ImGui::EndFrame();
+}
+
 TEST_F(InputHandlerTest,
        HandleMouseDownAndUpMapDomButtonsAndAllowDefaultOnMouseUp) {
   ImGuiIO& io = ImGui::GetIO();

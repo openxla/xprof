@@ -36,6 +36,7 @@ export const ShortcutKey = {
   SPACE: 'Space',
   SLASH: '/',
   CTRL_OR_CMD_F: 'Ctrl/Cmd+F',
+  CTRL_OR_CMD_Z: 'Ctrl/Cmd+Z',
   ENTER: 'Enter',
   SHIFT_ENTER: 'Shift+Enter',
   M: 'M',
@@ -390,6 +391,10 @@ export const TRACE_VIEWER_SHORTCUTS: ShortcutSection[] = [
           label: 'Click background',
           icon: 'click',
         },
+      },
+      {
+        description: 'Undo time range edit',
+        keys: [ShortcutKey.CTRL_OR_CMD_Z],
       },
     ],
   },

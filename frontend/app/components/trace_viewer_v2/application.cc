@@ -25,6 +25,7 @@
 #include "absl/time/clock.h"
 #include "absl/time/time.h"
 #include "imgui.h"
+#include "imgui_internal.h"
 #include "frontend/app/components/trace_viewer_v2/animation.h"
 #include "frontend/app/components/trace_viewer_v2/canvas_state.h"
 #include "frontend/app/components/trace_viewer_v2/color/colors.h"
@@ -577,10 +578,14 @@ void Application::Draw() {
   platform_->RenderFrame();
   frame_active_ = false;
 
-  // Schedule one follow-up frame after mouse button transitions so trickled
-  // ImGui input events drain and post-drag state (e.g., deferred incremental
-  // data fetches) settles immediately.
-  if (Animation::HasActiveAnimations() || has_mouse_transition) {
+  // Schedule a follow-up frame after mouse button transitions or while trickled
+  // ImGui input events remain queued (e.g. rapid synthetic Ctrl/Cmd+Z pairs) so
+  // input drains and post-drag state settles immediately.
+  const bool has_queued_input =
+      ImGui::GetCurrentContext() != nullptr &&
+      !ImGui::GetCurrentContext()->InputEventsQueue.empty();
+  if (Animation::HasActiveAnimations() || has_mouse_transition ||
+      has_queued_input) {
     RequestRedraw();
   }
 }

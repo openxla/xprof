@@ -722,8 +722,15 @@ size_t ProcessOverviewSampledSeriesSlice(
     if (burst_dom_name_ref < interned_strings.size()) {
       ev.name = interned_strings[burst_dom_name_ref];
     }
-    ev.serial = burst_dom_serial;
-    ev.has_serial = burst_has_serial;
+    if (burst_count == 1) {
+      ev.serial = burst_dom_serial;
+      ev.has_serial = burst_has_serial;
+    } else {
+      // Synthetic coalesced bursts do not match a single backend row; omit
+      // serial so detail lookups do not query with a stretched duration.
+      ev.serial = 0;
+      ev.has_serial = false;
+    }
     if (burst_group_id >= 0) {
       ev.group_id = burst_group_id;
       ev.has_group_id = true;

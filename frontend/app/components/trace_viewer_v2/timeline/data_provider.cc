@@ -644,6 +644,9 @@ void AppendEventToTimelineData(
         trace_info.name_interner.Intern(event->name));
   }
   data.entry_event_ids.push_back(GetEffectiveEventId(*event));
+  if (event->has_serial) {
+    data.serial_present_runs.Append(entry_idx, 1);
+  }
   const bool has_wide_serial =
       event->has_serial &&
       event->serial > std::numeric_limits<uint32_t>::max();
@@ -1239,8 +1242,8 @@ void MoveSparseMapEntry(absl::flat_hash_map<Key, Value>& map, Key from,
 
 // Moves hash-map sparse per-entry metadata from `from_idx` to `to_idx` in
 // `entries`, clearing any stale sparse metadata previously stored at `to_idx`.
-// `sparse_entry_group_ids` and `non_zero_uids_by_event_index` are relocated in
-// bulk during compaction to avoid O(runs) / O(uids) per-burst vector edits.
+// `sparse_entry_group_ids` is relocated in bulk during compaction; coalesced
+// bursts drop UIDs instead of relocating them.
 void RelocateSparseEntryMetadata(FlameChartTimelineData& entries,
                                  size_t from_idx, size_t to_idx) {
   MoveSparseMapEntry(entries.flow_ids_by_event_index,
@@ -1473,45 +1476,23 @@ GroupIdRuns RemapGroupIdRunsAfterCompaction(
   return remapped;
 }
 
-// Rebuilds `existing` into compacted entry indices using `old_to_new` and
-// `sorted_relocations` (sorted by `kept_idx` ascending) in a single
-// O(U + K log U) merge pass without per-burst vector shifts.
+// Rebuilds `existing` into compacted entry indices using `old_to_new`, dropping
+// entries whose `kRawArgHasUid` flag was cleared by burst coalescing.
 SparseUidColumn RemapSparseUidColumnAfterCompaction(
     const SparseUidColumn& existing, absl::Span<const int32_t> old_to_new,
-    absl::Span<const GroupIdRelocation> sorted_relocations) {
+    absl::Span<const uint8_t> compacted_raw_arg_flags) {
   const absl::Span<const uint32_t> old_indices = existing.indices();
   const absl::Span<const uint32_t> old_uids = existing.uids();
   SparseUidColumn remapped;
-  const auto emit_relocated = [&](const GroupIdRelocation& reloc) {
-    if (reloc.kept_idx >= old_to_new.size() || old_to_new[reloc.kept_idx] < 0) {
-      return;
-    }
-    if (const std::optional<uint32_t> uid = existing.Find(reloc.source_idx);
-        uid.has_value()) {
-      remapped.Append(static_cast<uint32_t>(old_to_new[reloc.kept_idx]), *uid);
-    }
-  };
-  size_t reloc_idx = 0;
   for (size_t i = 0; i < old_indices.size(); ++i) {
     const uint32_t old_idx = old_indices[i];
-    while (reloc_idx < sorted_relocations.size() &&
-           sorted_relocations[reloc_idx].kept_idx < old_idx) {
-      emit_relocated(sorted_relocations[reloc_idx]);
-      ++reloc_idx;
-    }
-    if (reloc_idx < sorted_relocations.size() &&
-        sorted_relocations[reloc_idx].kept_idx == old_idx) {
-      emit_relocated(sorted_relocations[reloc_idx]);
-      ++reloc_idx;
-      continue;
-    }
     if (old_idx < old_to_new.size() && old_to_new[old_idx] >= 0) {
-      remapped.Append(static_cast<uint32_t>(old_to_new[old_idx]), old_uids[i]);
+      const uint32_t new_idx = static_cast<uint32_t>(old_to_new[old_idx]);
+      if ((compacted_raw_arg_flags[new_idx] &
+           CachedThreadTrack::kRawArgHasUid) != 0) {
+        remapped.Append(new_idx, old_uids[i]);
+      }
     }
-  }
-  while (reloc_idx < sorted_relocations.size()) {
-    emit_relocated(sorted_relocations[reloc_idx]);
-    ++reloc_idx;
   }
   return remapped;
 }
@@ -1556,6 +1537,7 @@ int CoalesceBurstInSubBucket(
   Microseconds burst_end = best_end;
   Microseconds child_time = child_time_of(best_idx);
   size_t first_pos = best_pos;
+  bool coalesced = false;
   for (size_t pos = best_pos; pos > sub_start; --pos) {
     const int cand = level_vec[pos - 1];
     const Microseconds c_start = entries.entry_start_times[cand];
@@ -1567,6 +1549,7 @@ int CoalesceBurstInSubBucket(
     burst_start = c_start;
     child_time += child_time_of(cand);
     first_pos = pos - 1;
+    coalesced = true;
   }
   for (size_t pos = best_pos + 1; pos < sub_end; ++pos) {
     const int cand = level_vec[pos];
@@ -1579,6 +1562,7 @@ int CoalesceBurstInSubBucket(
     }
     burst_end = std::min(c_end, bounds.max_ts);
     child_time += child_time_of(cand);
+    coalesced = true;
   }
   Microseconds max_end = bounds.max_ts;
   if (sub_end < level_vec.size()) {
@@ -1592,17 +1576,30 @@ int CoalesceBurstInSubBucket(
     }
   }
   burst_end = std::max(burst_start, std::min(burst_end, max_end));
+  if (!coalesced && burst_end == best_end) {
+    return best_idx;
+  }
   // Reuse `level_vec[first_pos]` (at `burst_start`) to preserve sort order.
   const int kept_idx = level_vec[first_pos];
   const Microseconds coalesced_dur = burst_end - burst_start;
   if (kept_idx != best_idx) {
     CopyCachedTrackEntryMetadata(cached, best_idx, kept_idx);
     RelocateSparseEntryMetadata(entries, best_idx, kept_idx);
-    if (!entries.sparse_entry_group_ids.empty() ||
-        !entries.non_zero_uids_by_event_index.empty()) {
+    if (!entries.sparse_entry_group_ids.empty()) {
       group_id_relocations.push_back(
           {.kept_idx = static_cast<uint32_t>(kept_idx),
            .source_idx = static_cast<uint32_t>(best_idx)});
+    }
+  }
+  if (coalesced) {
+    cached.raw_arg_flags[kept_idx] &= ~CachedThreadTrack::kRawArgHasUid;
+    if (const auto it =
+            entries.sparse_entry_args.find(static_cast<size_t>(kept_idx));
+        it != entries.sparse_entry_args.end()) {
+      it->second.erase("uid");
+      if (it->second.empty()) {
+        entries.sparse_entry_args.erase(it);
+      }
     }
   }
   entries.entry_total_times[kept_idx] = coalesced_dur;
@@ -1860,12 +1857,21 @@ bool EraseUnkeptCachedTrackEntries(
   }
   if (!entries.non_zero_uids_by_event_index.empty()) {
     entries.non_zero_uids_by_event_index = RemapSparseUidColumnAfterCompaction(
-        entries.non_zero_uids_by_event_index, old_to_new, group_id_relocations);
+        entries.non_zero_uids_by_event_index, old_to_new, cached.raw_arg_flags);
   }
   if (!entries.sparse_entry_group_ids.empty()) {
     entries.sparse_entry_group_ids = RemapGroupIdRunsAfterCompaction(
         entries.sparse_entry_group_ids, old_to_new, out_idx,
         group_id_relocations);
+  }
+  if (!entries.serial_present_runs.empty()) {
+    IndexRuns remapped;
+    for (size_t i = 0; i < cached.raw_arg_flags.size(); ++i) {
+      if ((cached.raw_arg_flags[i] & CachedThreadTrack::kRawArgHasUid) != 0) {
+        remapped.Append(i, 1);
+      }
+    }
+    entries.serial_present_runs = std::move(remapped);
   }
 
   return true;
@@ -2094,6 +2100,8 @@ void AppendCachedThreadTrackToTimelineData(
 
   data.non_zero_uids_by_event_index.AppendShifted(
       src.non_zero_uids_by_event_index, static_cast<uint32_t>(base_entry_idx));
+  data.serial_present_runs.AppendShiftedRuns(src.serial_present_runs,
+                                             base_entry_idx);
   for (const auto& [rel_idx, flow_id] : src.flow_ids_by_event_index) {
     data.flow_ids_by_event_index[base_entry_int + rel_idx] = flow_id;
   }
@@ -2229,6 +2237,7 @@ std::vector<TraceEvent> RestoreAndTruncateCachedTrackFrom(
     e.sparse_entry_args.erase(i);
   }
   e.non_zero_uids_by_event_index.TruncateFrom(static_cast<uint32_t>(start_idx));
+  e.serial_present_runs.TruncateFrom(start_idx);
   e.sparse_entry_group_ids.TruncateFrom(start_idx);
   if (start_idx == 0) {
     cached = CachedThreadTrack{};

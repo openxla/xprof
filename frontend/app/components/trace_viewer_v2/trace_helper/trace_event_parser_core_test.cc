@@ -1251,6 +1251,17 @@ TEST(TraceEventParserCoreTest,
   EXPECT_EQ(result.flame_events[0].name, "parent_step");
   EXPECT_DOUBLE_EQ(result.flame_events[0].ts, 1000.0);
   EXPECT_DOUBLE_EQ(result.flame_events[0].dur, 2000.0);
+  EXPECT_TRUE(result.flame_events[0].has_serial);
+  EXPECT_EQ(result.flame_events[0].serial, 1u);
+  bool saw_coalesced_burst = false;
+  for (size_t i = 1; i < result.flame_events.size(); ++i) {
+    if (result.flame_events[i].dur > 0.5) {
+      saw_coalesced_burst = true;
+      EXPECT_FALSE(result.flame_events[i].has_serial);
+      EXPECT_EQ(result.flame_events[i].serial, 0u);
+    }
+  }
+  EXPECT_TRUE(saw_coalesced_burst);
 }
 
 TEST(TraceEventParserCoreTest,

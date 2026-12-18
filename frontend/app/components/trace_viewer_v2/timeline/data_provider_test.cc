@@ -15420,8 +15420,8 @@ TEST_F(DataProviderTest, IncrementalAndNonIncrementalBranchCoverageEdges) {
   }
 
   // 2. RemapSparseUidColumnAfterCompaction: compact a track whose events all
-  // carry non-zero serials so coalesced relocations hit both kept_idx ==
-  // old_idx and trailing UIDs after all relocations.
+  // carry non-zero serials and verify unmerged spans retain their UIDs while
+  // coalesced burst envelopes drop both HasSerial and UIDs.
   {
     DataProvider dp;
     Timeline tl(palette_);
@@ -15445,14 +15445,27 @@ TEST_F(DataProviderTest, IncrementalAndNonIncrementalBranchCoverageEdges) {
     EXPECT_TRUE(dp.was_compacted());
     const FlameChartTimelineData& compacted_data = tl.timeline_data();
     EXPECT_FALSE(compacted_data.non_zero_uids_by_event_index.empty());
-    ASSERT_EQ(compacted_data.non_zero_uids_by_event_index.size(),
+    EXPECT_LT(compacted_data.non_zero_uids_by_event_index.size(),
               compacted_data.total_events());
+    size_t coalesced_count = 0;
+    size_t unmerged_count = 0;
     for (size_t i = 0; i < compacted_data.total_events(); ++i) {
-      const uint32_t expected_uid =
-          static_cast<uint32_t>(compacted_data.entry_event_ids[i] - 1 + 100);
-      EXPECT_EQ(compacted_data.non_zero_uids_by_event_index.Find(i),
-                expected_uid);
+      if (compacted_data.EntryTotalUs(i) > 1.5) {
+        ++coalesced_count;
+        EXPECT_FALSE(compacted_data.HasSerial(i));
+        EXPECT_EQ(compacted_data.non_zero_uids_by_event_index.Find(i),
+                  std::nullopt);
+      } else {
+        ++unmerged_count;
+        const uint32_t expected_uid =
+            static_cast<uint32_t>(compacted_data.entry_event_ids[i] - 1 + 100);
+        EXPECT_TRUE(compacted_data.HasSerial(i));
+        EXPECT_EQ(compacted_data.non_zero_uids_by_event_index.Find(i),
+                  expected_uid);
+      }
     }
+    EXPECT_GT(coalesced_count, 0u);
+    EXPECT_GT(unmerged_count, 0u);
   }
 
   // 3. IngestFlowAndCounterEvents: async flow, synthetic open-span tid flow,
@@ -16100,6 +16113,273 @@ TEST_F(DataProviderTest,
   EXPECT_EQ(data.GetEntryArgs(1).at("uid"), absl::StrCat(kWideSerial));
   EXPECT_EQ(data.GetEntryArgs(1).at("extra"), "v");
   EXPECT_TRUE(data.flow_ids_by_event_index.empty());
+}
+
+TEST_F(DataProviderTest,
+       SerialPresentRunsPreservedAcrossIncrementalMergeAndTruncation) {
+  data_provider_.BeginIncrementalLoad(timeline_);
+  ParsedTraceEvents batch1;
+  batch1.flame_events.push_back(CreateProcessEvent(1, "P1"));
+  batch1.flame_events.push_back(CreateThreadEvent(1, 1, "T1"));
+  TraceEvent ev0 = MakeSpan(Phase::kComplete, 1, 1, 1, "op0", 10.0, 5.0);
+  ev0.has_serial = true;
+  ev0.serial = 0;
+  TraceEvent ev_no_serial =
+      MakeSpan(Phase::kComplete, 2, 1, 1, "burst", 20.0, 5.0);
+  ev_no_serial.has_serial = false;
+  TraceEvent ev_tail =
+      MakeSpan(Phase::kComplete, 3, 1, 1, "op_tail", 30.0, 5.0);
+  ev_tail.has_serial = true;
+  ev_tail.serial = 0;
+  batch1.flame_events.push_back(std::move(ev0));
+  batch1.flame_events.push_back(std::move(ev_no_serial));
+  batch1.flame_events.push_back(std::move(ev_tail));
+  data_provider_.AppendTraceEventsIncremental(std::move(batch1), timeline_);
+
+  // Batch 2 arrives out-of-order at ts=25.0 with has_serial=false, forcing
+  // cached-track suffix truncation (clearing the stale serial run at index 2)
+  // and reconstruction of `op_tail` at index 3.
+  ParsedTraceEvents batch2;
+  TraceEvent ev_mid = MakeSpan(Phase::kComplete, 4, 1, 1, "op_mid", 25.0, 3.0);
+  ev_mid.has_serial = false;
+  batch2.flame_events.push_back(std::move(ev_mid));
+  data_provider_.MarkFinishingIncrementalLoad();
+  ASSERT_TRUE(data_provider_.AppendTraceEventsIncremental(std::move(batch2),
+                                                          timeline_));
+  data_provider_.FinishIncrementalLoad();
+
+  const FlameChartTimelineData& data = timeline_.timeline_data();
+  ASSERT_EQ(data.total_events(), 4u);
+  EXPECT_EQ(data.GetEntryName(0), "op0");
+  EXPECT_TRUE(data.HasSerial(0));
+  EXPECT_EQ(data.GetEntryName(1), "burst");
+  EXPECT_FALSE(data.HasSerial(1));
+  EXPECT_EQ(data.GetEntryName(2), "op_mid");
+  EXPECT_FALSE(data.HasSerial(2));
+  EXPECT_EQ(data.GetEntryName(3), "op_tail");
+  EXPECT_TRUE(data.HasSerial(3));
+  EXPECT_TRUE(data.non_zero_uids_by_event_index.empty());
+}
+
+TEST_F(DataProviderTest,
+       SerialPresentRunsRemappedAndClearedForCoalescedBurstsOnCompaction) {
+  data_provider_.BeginIncrementalLoad(timeline_);
+  ParsedTraceEvents batch;
+  constexpr int kBurstCount = 270000;
+  constexpr uint64_t kWideSerial =
+      (uint64_t{1} << 33) + 42;  // Stored in sparse_entry_args["uid"].
+  batch.flame_events.reserve(kBurstCount + 5);
+  batch.flame_events.push_back(CreateProcessEvent(1, "TPU:0"));
+  batch.flame_events.push_back(CreateThreadEvent(1, 1, "T1"));
+  // Isolated events separated by wide gaps survive compaction unmerged.
+  TraceEvent isolated_zero =
+      MakeSpan(Phase::kComplete, 1, 1, 1, "isolated_zero", 0.0, 10.0);
+  isolated_zero.has_serial = true;
+  isolated_zero.serial = 0;
+  batch.flame_events.push_back(std::move(isolated_zero));
+
+  TraceEvent isolated_wide =
+      MakeSpan(Phase::kComplete, 2, 1, 1, "isolated_wide", 50000.0, 10.0);
+  isolated_wide.has_serial = true;
+  isolated_wide.serial = kWideSerial;
+  batch.flame_events.push_back(std::move(isolated_wide));
+
+  // Tightly packed 0.5 us spans across zero, non-zero 32-bit, and wide 64-bit
+  // serials coalesce into expanded burst envelopes and must omit all UIDs.
+  for (int i = 0; i < kBurstCount; ++i) {
+    std::string name;
+    uint64_t serial = 0;
+    if (i < 90000) {
+      name = "burst_zero";
+      serial = 0;
+    } else if (i < 180000) {
+      name = "burst_u32";
+      serial = static_cast<uint64_t>(i + 1);
+    } else if (i < 200000) {
+      name = "burst_wide_extra";
+      serial = kWideSerial + static_cast<uint64_t>(i);
+    } else {
+      name = "burst_wide";
+      serial = kWideSerial + static_cast<uint64_t>(i);
+    }
+    TraceEvent ev = MakeSpan(Phase::kComplete, i + 3, 1, 1, name,
+                             100000.0 + static_cast<double>(i) * 0.6, 0.5);
+    ev.has_serial = true;
+    ev.serial = serial;
+    if (name == "burst_wide_extra") {
+      ev.args["extra"] = "v";
+    }
+    batch.flame_events.push_back(std::move(ev));
+  }
+  data_provider_.AppendTraceEventsIncremental(std::move(batch), timeline_,
+                                              TimelineFlushMode::kDeferFlush);
+  ASSERT_TRUE(data_provider_.was_compacted());
+
+  // Out-of-order batch forces ReconstructCachedTraceEvent over the compacted
+  // bursts; coalesced non-zero/wide bursts must not regain HasSerial.
+  ParsedTraceEvents batch_ooo;
+  TraceEvent ooo =
+      MakeSpan(Phase::kComplete, 999999, 1, 1, "ooo_op", 154000.0, 0.2);
+  ooo.has_serial = true;
+  ooo.serial = 555;
+  batch_ooo.flame_events.push_back(std::move(ooo));
+  data_provider_.MarkFinishingIncrementalLoad();
+  data_provider_.AppendTraceEventsIncremental(std::move(batch_ooo), timeline_);
+  data_provider_.FinishIncrementalLoad();
+
+  const FlameChartTimelineData& data = timeline_.timeline_data();
+  bool saw_isolated_zero = false;
+  bool saw_isolated_wide = false;
+  bool saw_burst_zero = false;
+  bool saw_burst_u32 = false;
+  bool saw_burst_wide_extra = false;
+  bool saw_burst_wide = false;
+  for (size_t i = 0; i < data.total_events(); ++i) {
+    const absl::string_view name = data.GetEntryName(i);
+    if (name == "isolated_zero") {
+      saw_isolated_zero = true;
+      EXPECT_DOUBLE_EQ(data.EntryTotalUs(i), 10.0);
+      EXPECT_TRUE(data.HasSerial(i));
+      EXPECT_EQ(data.non_zero_uids_by_event_index.Find(i), std::nullopt);
+    } else if (name == "isolated_wide") {
+      saw_isolated_wide = true;
+      EXPECT_DOUBLE_EQ(data.EntryTotalUs(i), 10.0);
+      EXPECT_TRUE(data.HasSerial(i));
+      EXPECT_EQ(data.GetEntryArgs(i).at("uid"), absl::StrCat(kWideSerial));
+    } else if (data.EntryTotalUs(i) > 0.6) {
+      if (name == "burst_zero") {
+        saw_burst_zero = true;
+      } else if (name == "burst_u32") {
+        saw_burst_u32 = true;
+      } else if (name == "burst_wide_extra") {
+        saw_burst_wide_extra = true;
+        EXPECT_FALSE(data.HasSerial(i));
+        EXPECT_EQ(data.non_zero_uids_by_event_index.Find(i), std::nullopt);
+        const auto args = data.GetEntryArgs(i);
+        EXPECT_FALSE(args.contains("uid"));
+        EXPECT_EQ(args.at("extra"), "v");
+        continue;
+      } else if (name == "burst_wide") {
+        saw_burst_wide = true;
+      } else {
+        continue;
+      }
+      EXPECT_FALSE(data.HasSerial(i));
+      EXPECT_EQ(data.non_zero_uids_by_event_index.Find(i), std::nullopt);
+      EXPECT_EQ(data.sparse_entry_args.find(i), data.sparse_entry_args.end());
+      EXPECT_FALSE(data.GetEntryArgs(i).contains("uid"));
+    }
+  }
+  EXPECT_TRUE(saw_isolated_zero);
+  EXPECT_TRUE(saw_isolated_wide);
+  EXPECT_TRUE(saw_burst_zero);
+  EXPECT_TRUE(saw_burst_u32);
+  EXPECT_TRUE(saw_burst_wide_extra);
+  EXPECT_TRUE(saw_burst_wide);
+}
+
+TEST_F(
+    DataProviderTest,
+    UnmergedNonDyadicSpanInMultiEventSubBucketRetainsSerialAndUidOnCompaction) {
+  data_provider_.BeginIncrementalLoad(timeline_);
+  ParsedTraceEvents batch;
+  constexpr int kPairCount = 60;
+  constexpr int kBackgroundCount = 264000;
+  constexpr uint64_t kWideSerial = (uint64_t{1} << 33) + 77;
+  batch.flame_events.reserve(kPairCount * 2 + kBackgroundCount + 2);
+  batch.flame_events.push_back(CreateProcessEvent(1, "TPU:0"));
+  batch.flame_events.push_back(CreateThreadEvent(1, 1, "T1"));
+
+  // Each pair places a non-dyadic 0.3 us span at `100000.0 + k * 20.0` (where
+  // `(best_start + 0.3) - best_start != 0.3` in IEEE-754 double) alongside a
+  // shorter 0.1 us neighbor 3.0 us later: within one ~4.87 us bucket so pairs
+  // share a multi-event sub-bucket, yet separated by 2.7 us > max_coalesce_gap
+  // (~2.43 us) so no merge occurs.
+  for (int k = 0; k < kPairCount; ++k) {
+    const double base_ts = 100000.0 + static_cast<double>(k) * 20.0;
+    std::string name;
+    std::string neighbor_name;
+    uint64_t serial = 0;
+    if (k % 3 == 0) {
+      name = "non_dyadic_zero";
+      neighbor_name = "neighbor_zero";
+      serial = 0;
+    } else if (k % 3 == 1) {
+      name = "non_dyadic_u32";
+      neighbor_name = "neighbor_u32";
+      serial = static_cast<uint64_t>(100 + k);
+    } else {
+      name = "non_dyadic_wide";
+      neighbor_name = "neighbor_wide";
+      serial = kWideSerial + static_cast<uint64_t>(k);
+    }
+    TraceEvent rep =
+        MakeSpan(Phase::kComplete, k * 2 + 1, 1, 1, name, base_ts, 0.3);
+    rep.has_serial = true;
+    rep.serial = serial;
+    batch.flame_events.push_back(std::move(rep));
+
+    TraceEvent neighbor = MakeSpan(Phase::kComplete, k * 2 + 2, 1, 1,
+                                   neighbor_name, base_ts + 3.0, 0.1);
+    neighbor.has_serial = true;
+    neighbor.serial = static_cast<uint64_t>(500 + k);
+    batch.flame_events.push_back(std::move(neighbor));
+  }
+  for (int i = 0; i < kBackgroundCount; ++i) {
+    TraceEvent bg = MakeSpan(Phase::kComplete, 1000 + i, 1, 1, "bg_op",
+                             200000.0 + static_cast<double>(i) * 2.0, 0.2);
+    bg.has_serial = true;
+    bg.serial = 0;
+    batch.flame_events.push_back(std::move(bg));
+  }
+  data_provider_.MarkFinishingIncrementalLoad();
+  data_provider_.AppendTraceEventsIncremental(std::move(batch), timeline_);
+  data_provider_.FinishIncrementalLoad();
+
+  ASSERT_TRUE(data_provider_.was_compacted());
+  const FlameChartTimelineData& data = timeline_.timeline_data();
+  int kept_zero = 0;
+  int kept_u32 = 0;
+  int kept_wide = 0;
+  int kept_neighbors_zero = 0;
+  int kept_neighbors_u32 = 0;
+  int kept_neighbors_wide = 0;
+  for (size_t i = 0; i < data.total_events(); ++i) {
+    const absl::string_view name = data.GetEntryName(i);
+    if (name == "non_dyadic_zero") {
+      ++kept_zero;
+      EXPECT_EQ(data.EntryTotalUs(i), 0.3);
+      EXPECT_TRUE(data.HasSerial(i));
+      EXPECT_EQ(data.non_zero_uids_by_event_index.Find(i), std::nullopt);
+    } else if (name == "non_dyadic_u32") {
+      ++kept_u32;
+      const uint32_t k =
+          static_cast<uint32_t>((data.entry_event_ids[i] - 1) / 2);
+      EXPECT_EQ(data.EntryTotalUs(i), 0.3);
+      EXPECT_TRUE(data.HasSerial(i));
+      EXPECT_EQ(data.non_zero_uids_by_event_index.Find(i), 100u + k);
+    } else if (name == "non_dyadic_wide") {
+      ++kept_wide;
+      const uint64_t k = (data.entry_event_ids[i] - 1) / 2;
+      EXPECT_EQ(data.EntryTotalUs(i), 0.3);
+      EXPECT_TRUE(data.HasSerial(i));
+      EXPECT_EQ(data.GetEntryArgs(i).at("uid"), absl::StrCat(kWideSerial + k));
+    } else if (name == "neighbor_zero") {
+      ++kept_neighbors_zero;
+    } else if (name == "neighbor_u32") {
+      ++kept_neighbors_u32;
+    } else if (name == "neighbor_wide") {
+      ++kept_neighbors_wide;
+    }
+  }
+  EXPECT_EQ(kept_zero, kPairCount / 3);
+  EXPECT_EQ(kept_u32, kPairCount / 3);
+  EXPECT_EQ(kept_wide, kPairCount / 3);
+  // Dropped 0.1 us neighbors prove each serial category's 0.3 us pair partners
+  // went through CoalesceBurstInSubBucket with sub_end - sub_start >= 2.
+  EXPECT_LT(kept_neighbors_zero, kPairCount / 3);
+  EXPECT_LT(kept_neighbors_u32, kPairCount / 3);
+  EXPECT_LT(kept_neighbors_wide, kPairCount / 3);
 }
 
 TEST_F(DataProviderTest,

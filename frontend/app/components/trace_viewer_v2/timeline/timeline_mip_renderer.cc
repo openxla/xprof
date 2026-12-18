@@ -1784,6 +1784,8 @@ void CompactSparseMetadataAndRuns(FlameChartTimelineData& data,
                      [](const IndexRuns::Run& run) { return run.value; });
   RemapCompactedRuns(data.sparse_entry_hlo_op_indices, remapper,
                      [](const IndexRuns::Run& run) { return run.value; });
+  RemapCompactedRuns(data.serial_present_runs, remapper,
+                     [](const IndexRuns::Run& run) { return run.value; });
 
   if (!data.sparse_self_times.empty()) {
     SparseSelfTimes remapped;

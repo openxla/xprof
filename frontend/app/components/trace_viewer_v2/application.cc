@@ -525,6 +525,12 @@ void Application::Shutdown() {
                                  /*use_capture=*/true, nullptr);
 
   // Clean up and release memory.
+  if (timeline_ != nullptr) {
+    EventData event_data;
+    event_data.try_emplace(kViewHistoryCanGoBack, false);
+    event_data.try_emplace(kViewHistoryCanGoForward, false);
+    EventManager::Instance().DispatchEvent(kViewHistoryChanged, event_data);
+  }
   feature_flags_cache_.clear();
   track_order_storage_key_ = std::string(kDefaultTrackOrderStorageKey);
   data_provider_.Reset();

@@ -1127,6 +1127,9 @@ class Timeline {
   // the view that `GoToPreviousView()` left. Returns false if there is no
   // later view.
   bool GoToNextView();
+  // Whether `GoToPreviousView()` and `GoToNextView()` would show another view.
+  bool CanGoToPreviousView() const;
+  bool CanGoToNextView() const;
   // Replaces the clock that measures how long the user stays on a view.
   void set_clock_for_test(absl::AnyInvocable<absl::Time()> clock) {
     clock_ = std::move(clock);
@@ -1379,6 +1382,7 @@ class Timeline {
       observed_view_flushed_ = false;
       pending_history_scroll_view_.reset();
     }
+    ReportViewHistoryChanges();
   }
   bool view_history_enabled() const { return view_history_enabled_; }
 
@@ -1599,6 +1603,7 @@ class Timeline {
       is_refetch_in_flight_ = false;
     }
     is_incremental_loading_ = is_incremental_loading;
+    ReportViewHistoryChanges();
   }
   bool is_incremental_loading() const { return is_incremental_loading_; }
 
@@ -2403,8 +2408,17 @@ class Timeline {
   // already, only its scroll position changes. Ignores a range that shows
   // nothing.
   void VisitView(const TimeRange& range, Pixel scroll_y);
-  // Shows `view`, which is the current view of `view_history_`.
-  void ShowVisitedView(const VisitedView& view);
+  // Shows `view`, which is the current view of `view_history_`. Passed by value
+  // so re-entrant `view_history_changed` listeners cannot dangle the entry.
+  void ShowVisitedView(VisitedView view);
+  // Whether the screen shows a view other than the current view of
+  // `view_history_`. Going back or forward then adds the view on screen to
+  // the history first.
+  bool IsAwayFromCurrentVisitedView() const;
+  // Emits `kViewHistoryChanged` if `CanGoToPreviousView()` or
+  // `CanGoToNextView()` has changed since the last event. Called once per
+  // frame.
+  void ReportViewHistoryChanges();
 
   // Draws the timeline ruler UI (background, horizontal line, labels, ticks).
   void DrawRulerUI(const TickInfo& info, Pixel timeline_width);
@@ -3441,6 +3455,9 @@ class Timeline {
   // restores until the user scrolls or navigates to a different range.
   std::optional<VisitedView> pending_history_scroll_view_;
   Pixel restored_view_scroll_y_ = 0.0f;
+  // What the last `kViewHistoryChanged` event said.
+  bool reported_can_go_back_ = false;
+  bool reported_can_go_forward_ = false;
   // Tells the time for `observed_view_since_`.
   absl::AnyInvocable<absl::Time()> clock_ = [] { return absl::Now(); };
 

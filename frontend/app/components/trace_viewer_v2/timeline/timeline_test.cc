@@ -13435,10 +13435,16 @@ class TimelineViewHistoryTest : public RealTimelineImGuiFixture {
     // A trace is loaded.
     timeline_.set_is_incremental_loading(false);
     timeline_.set_clock_for_test([this] { return now_; });
-    timeline_.set_event_callback(
-        [this](absl::string_view type, const EventData&) {
-          if (type == kViewportChanged) ++viewport_changed_count_;
-        });
+    timeline_.set_event_callback([this](absl::string_view type,
+                                        const EventData& data) {
+      if (type == kViewportChanged) ++viewport_changed_count_;
+      if (type == kViewHistoryChanged) {
+        view_history_changes_.emplace_back(
+            std::any_cast<bool>(data.at(std::string(kViewHistoryCanGoBack))),
+            std::any_cast<bool>(
+                data.at(std::string(kViewHistoryCanGoForward))));
+      }
+    });
   }
 
   // Shows `range` like a pan or a zoom does, and draws a frame.
@@ -13469,6 +13475,9 @@ class TimelineViewHistoryTest : public RealTimelineImGuiFixture {
   absl::Time now_ = absl::UnixEpoch();
   // The number of `kViewportChanged` events that the timeline emitted.
   int viewport_changed_count_ = 0;
+  // What the `kViewHistoryChanged` events of the timeline said, as pairs of
+  // "can go back" and "can go forward".
+  std::vector<std::pair<bool, bool>> view_history_changes_;
 };
 
 TEST_F(TimelineViewHistoryTest, GoToPreviousViewShowsViewUserStayedOn) {
@@ -13836,6 +13845,133 @@ TEST_F(TimelineViewHistoryTest, AltRightArrowWithoutLaterViewNotifiesUser) {
   EXPECT_EQ(timeline_.get_bounds_notification_message_for_test(),
             kCannotGoForwardNotification);
   EXPECT_GT(timeline_.get_bounds_notification_timer_for_test(), 0.0f);
+}
+
+TEST_F(TimelineViewHistoryTest, CannotGoBackOrForwardOnFirstView) {
+  MoveToAndStay({0.0, 100.0});
+
+  EXPECT_FALSE(timeline_.CanGoToPreviousView());
+  EXPECT_FALSE(timeline_.CanGoToNextView());
+}
+
+TEST_F(TimelineViewHistoryTest, CanGoBackOnceUserLeavesVisitedView) {
+  MoveToAndStay({0.0, 100.0});
+
+  // The user has not stayed on the new view yet.
+  MoveTo({20.0, 40.0});
+
+  EXPECT_TRUE(timeline_.CanGoToPreviousView());
+  EXPECT_FALSE(timeline_.CanGoToNextView());
+  EXPECT_TRUE(timeline_.GoToPreviousView());
+}
+
+TEST_F(TimelineViewHistoryTest, CannotGoBackFromViewThatFollowsNoVisitedView) {
+  // The user leaves the first view before it counts as visited.
+  MoveTo({0.0, 100.0});
+  MoveTo({20.0, 40.0});
+
+  EXPECT_FALSE(timeline_.CanGoToPreviousView());
+  EXPECT_FALSE(timeline_.GoToPreviousView());
+}
+
+TEST_F(TimelineViewHistoryTest, CannotGoBackFromEmptyRangeToOnlyVisitedView) {
+  MoveToAndStay({0.0, 100.0});
+
+  // An empty range is not a view, so going back would not add it to the
+  // history first.
+  MoveTo(TimeRange::Zero());
+
+  EXPECT_FALSE(timeline_.CanGoToPreviousView());
+  EXPECT_FALSE(timeline_.GoToPreviousView());
+}
+
+TEST_F(TimelineViewHistoryTest, CanGoForwardAfterGoingBack) {
+  MoveToAndStay({0.0, 100.0});
+  MoveToAndStay({20.0, 40.0});
+  ASSERT_TRUE(timeline_.GoToPreviousView());
+  SimulateFrame();
+
+  EXPECT_FALSE(timeline_.CanGoToPreviousView());
+  EXPECT_TRUE(timeline_.CanGoToNextView());
+}
+
+TEST_F(TimelineViewHistoryTest, CannotGoForwardOnceUserMovesOnAfterGoingBack) {
+  MoveToAndStay({0.0, 100.0});
+  MoveToAndStay({20.0, 40.0});
+  ASSERT_TRUE(timeline_.GoToPreviousView());
+  SimulateFrame();
+
+  MoveTo({50.0, 70.0});
+
+  EXPECT_TRUE(timeline_.CanGoToPreviousView());
+  EXPECT_FALSE(timeline_.CanGoToNextView());
+  EXPECT_FALSE(timeline_.GoToNextView());
+}
+
+TEST_F(TimelineViewHistoryTest, ReportsWhenBackAndForwardBecomePossible) {
+  MoveToAndStay({0.0, 100.0});
+  ASSERT_THAT(view_history_changes_, IsEmpty());
+
+  MoveToAndStay({20.0, 40.0});
+  EXPECT_THAT(view_history_changes_, ElementsAre(Pair(true, false)));
+
+  ASSERT_TRUE(timeline_.GoToPreviousView());
+  EXPECT_THAT(view_history_changes_,
+              ElementsAre(Pair(true, false), Pair(false, true)));
+
+  ASSERT_TRUE(timeline_.GoToNextView());
+  EXPECT_THAT(
+      view_history_changes_,
+      ElementsAre(Pair(true, false), Pair(false, true), Pair(true, false)));
+}
+
+TEST_F(TimelineViewHistoryTest, ReportsOnlyChanges) {
+  MoveToAndStay({0.0, 100.0});
+  MoveToAndStay({20.0, 40.0});
+  // More frames and more views do not change what is possible.
+  SimulateFrame();
+  MoveToAndStay({50.0, 70.0});
+  ASSERT_THAT(view_history_changes_, ElementsAre(Pair(true, false)));
+
+  // Going back from the third view makes both directions possible, in every
+  // frame from then on.
+  ASSERT_TRUE(timeline_.GoToPreviousView());
+  SimulateFrame();
+  SimulateFrame();
+
+  EXPECT_THAT(view_history_changes_,
+              ElementsAre(Pair(true, false), Pair(true, true)));
+}
+
+TEST_F(TimelineViewHistoryTest, PredicatesReturnFalseDuringTraceLoading) {
+  MoveToAndStay({0.0, 100.0});
+  MoveToAndStay({20.0, 40.0});
+  MoveToAndStay({30.0, 35.0});
+  ASSERT_TRUE(timeline_.GoToPreviousView());
+  ASSERT_TRUE(timeline_.CanGoToPreviousView());
+  ASSERT_TRUE(timeline_.CanGoToNextView());
+  view_history_changes_.clear();
+
+  timeline_.set_is_incremental_loading(true);
+  EXPECT_FALSE(timeline_.CanGoToPreviousView());
+  EXPECT_FALSE(timeline_.CanGoToNextView());
+  EXPECT_THAT(view_history_changes_, ElementsAre(Pair(false, false)));
+
+  timeline_.set_is_incremental_loading(false);
+  EXPECT_TRUE(timeline_.CanGoToPreviousView());
+  EXPECT_TRUE(timeline_.CanGoToNextView());
+  EXPECT_THAT(view_history_changes_,
+              ElementsAre(Pair(false, false), Pair(true, true)));
+}
+
+TEST_F(TimelineViewHistoryTest, ReportsThatNewDatasetHasNoViewsToGoTo) {
+  MoveToAndStay({0.0, 100.0});
+  MoveToAndStay({20.0, 40.0});
+
+  timeline_.ResetForNewDataset();
+
+  EXPECT_THAT(view_history_changes_,
+              ElementsAre(Pair(true, false), Pair(false, false)));
 }
 
 TEST_F(MockTimelineImGuiFixture, FindFirstVisibleAncestorIndex_SelfCollapse) {

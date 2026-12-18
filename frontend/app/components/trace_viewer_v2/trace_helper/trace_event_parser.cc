@@ -601,6 +601,24 @@ EMSCRIPTEN_BINDINGS(trace_event_parser) {
               timeline.ZoomEvent(selected_event_index);
             }
           }))
+      // Same as Alt+Left and Alt+Right: go back and forward between the views
+      // that the user visited. They do nothing if there is no such view.
+      .function("goToPreviousView", emscripten::optional_override(
+                                        [](traceviewer::Application& app) {
+                                          if (!app.IsInitialized()) return;
+                                          app.timeline().GoToPreviousView();
+                                        }))
+      .function("goToNextView", emscripten::optional_override(
+                                    [](traceviewer::Application& app) {
+                                      if (!app.IsInitialized()) return;
+                                      app.timeline().GoToNextView();
+                                    }))
+      .function("setViewHistoryEnabled",
+                emscripten::optional_override(
+                    [](traceviewer::Application& app, bool enabled) {
+                      if (!app.IsInitialized()) return;
+                      app.timeline().set_view_history_enabled(enabled);
+                    }))
       .function("selectEvent",
                 emscripten::optional_override(
                     [](traceviewer::Application& app, int event_index) {

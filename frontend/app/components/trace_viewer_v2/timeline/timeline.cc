@@ -2813,6 +2813,7 @@ void Timeline::SetVisibleRange(const TimeRange& range, bool animate) {
   } else {
     visible_range_.snap_to(range);
   }
+  ReportViewHistoryChanges();
   SyncMinimapState();
   if (redraw_callback_) redraw_callback_();
 }
@@ -2910,7 +2911,7 @@ void Timeline::VisitView(const TimeRange& range, Pixel scroll_y) {
   }
 }
 
-void Timeline::ShowVisitedView(const VisitedView& view) {
+void Timeline::ShowVisitedView(VisitedView view) {
   // Showing a visited view again is not a new visit.
   observed_view_ = view.range;
   observed_view_since_ = clock_();
@@ -2918,7 +2919,11 @@ void Timeline::ShowVisitedView(const VisitedView& view) {
   observed_view_flushed_ = false;
   pending_navigation_event_id_.reset();
   event_index_to_scroll_to_ = -1;
-  SetVisibleRange(view.range, /*animate=*/true);
+  if (smooth_navigation_enabled_) {
+    visible_range_ = view.range;
+  } else {
+    visible_range_.snap_to(view.range);
+  }
   // Finish any active accordion transition before restoring the anchor so
   // group offsets are settled and monotonic.
   FinishLayoutTransition();
@@ -2929,17 +2934,19 @@ void Timeline::ShowVisitedView(const VisitedView& view) {
   should_restore_scroll_ = true;
   pending_history_scroll_view_ = view;
   restored_view_scroll_y_ = last_scroll_y_;
+  SyncMinimapState();
+  if (redraw_callback_) redraw_callback_();
   EmitViewportChanged(view.range);
+  // Emit `view_history_changed` last so a re-entrant listener cannot see
+  // partially restored scroll state or get overwritten after returning.
+  ReportViewHistoryChanges();
 }
 
 bool Timeline::GoToPreviousView() {
   if (!view_history_enabled_ || IsLoadingTrace()) return false;
   UpdateViewHistory();
-  const VisitedView* current = view_history_.current();
-  if (current == nullptr) return false;
-  const TimeRange& target = visible_range_target();
-  const bool away_from_current =
-      IsValidViewRange(target) && !AreViewRangesClose(current->range, target);
+  if (view_history_.current() == nullptr) return false;
+  const bool away_from_current = IsAwayFromCurrentVisitedView();
   if (!away_from_current && !view_history_.CanGoBack()) return false;
   // The view on screen is not in the history yet if the user just got to it.
   // When still on `current`, only update its saved scroll position if the user
@@ -2948,7 +2955,7 @@ bool Timeline::GoToPreviousView() {
       !pending_history_scroll_view_.has_value() ||
       HasScrolledFromRestoredView();
   if (away_from_current || user_scrolled_current) {
-    VisitView(target, last_scroll_y_);
+    VisitView(visible_range_target(), last_scroll_y_);
   }
   const VisitedView* view = view_history_.GoBack();
   if (view == nullptr) return false;
@@ -2960,12 +2967,7 @@ bool Timeline::GoToNextView() {
   if (!view_history_enabled_ || IsLoadingTrace()) return false;
   UpdateViewHistory();
   if (!view_history_.CanGoForward()) return false;
-  const VisitedView* current = view_history_.current();
-  const TimeRange& target = visible_range_target();
-  const bool away_from_current = current != nullptr &&
-                                 IsValidViewRange(target) &&
-                                 !AreViewRangesClose(current->range, target);
-  if (away_from_current) {
+  if (IsAwayFromCurrentVisitedView()) {
     // Do not permanently record a transient view or discard forward history on
     // a no-op GoToNextView().
     return false;
@@ -2974,12 +2976,47 @@ bool Timeline::GoToNextView() {
       !pending_history_scroll_view_.has_value() ||
       HasScrolledFromRestoredView();
   if (user_scrolled_current) {
-    VisitView(target, last_scroll_y_);
+    VisitView(visible_range_target(), last_scroll_y_);
   }
   const VisitedView* view = view_history_.GoForward();
   if (view == nullptr) return false;
   ShowVisitedView(*view);
   return true;
+}
+
+bool Timeline::IsAwayFromCurrentVisitedView() const {
+  const TimeRange& view = visible_range_target();
+  const VisitedView* current = view_history_.current();
+  return current != nullptr && IsValidViewRange(view) &&
+         !AreViewRangesClose(current->range, view);
+}
+
+bool Timeline::CanGoToPreviousView() const {
+  if (!view_history_enabled_ || IsLoadingTrace()) return false;
+  // Going back from a view that is not in the history yet adds it first, and
+  // then shows the view that was the current one until then.
+  return view_history_.CanGoBack() || IsAwayFromCurrentVisitedView();
+}
+
+bool Timeline::CanGoToNextView() const {
+  if (!view_history_enabled_ || IsLoadingTrace()) return false;
+  // Adding the view on screen to the history drops the views after it.
+  return view_history_.CanGoForward() && !IsAwayFromCurrentVisitedView();
+}
+
+void Timeline::ReportViewHistoryChanges() {
+  const bool can_go_back = CanGoToPreviousView();
+  const bool can_go_forward = CanGoToNextView();
+  if (!event_callback_ || (can_go_back == reported_can_go_back_ &&
+                           can_go_forward == reported_can_go_forward_)) {
+    return;
+  }
+  reported_can_go_back_ = can_go_back;
+  reported_can_go_forward_ = can_go_forward;
+  EventData event_data;
+  event_data.try_emplace(kViewHistoryCanGoBack, can_go_back);
+  event_data.try_emplace(kViewHistoryCanGoForward, can_go_forward);
+  event_callback_(kViewHistoryChanged, event_data);
 }
 
 // As a client-side stopgap, accumulate bounds per
@@ -4517,6 +4554,7 @@ void Timeline::ResetForNewDataset() {
   observed_view_flushed_ = false;
   pending_history_scroll_view_.reset();
   SetVisibleRange(TimeRange::Zero());
+  ReportViewHistoryChanges();
 }
 
 void Timeline::Draw() {
@@ -4545,6 +4583,7 @@ void Timeline::Draw() {
     UploadGpuFlameInstances();
   }
   UpdateViewHistory();
+  ReportViewHistoryChanges();
   hovered_event_index_ = -1;
   hovered_group_index_ = -1;
   hovered_bundle_ = -1;

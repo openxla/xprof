@@ -519,6 +519,22 @@ declare global {
       resetView?(): void;
       /** Zooms to the selected event. Does nothing if none is selected. */
       zoomToSelection?(): void;
+      /**
+       * Shows the view that the user visited before the current one. Does
+       * nothing if there is none.
+       */
+      goToPreviousView?(): void;
+      /**
+       * Shows the view that the user visited after the current one, which is
+       * the view that `goToPreviousView()` left. Does nothing if there is none.
+       */
+      goToNextView?(): void;
+      /**
+       * Enables or disables recording and navigating view history. Live
+       * streaming hosts disable it so rolling auto-follow windows do not fill
+       * the history stack.
+       */
+      setViewHistoryEnabled?(enabled: boolean): void;
     };
   };
 }

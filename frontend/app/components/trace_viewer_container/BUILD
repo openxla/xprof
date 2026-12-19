@@ -3,6 +3,11 @@ load("//defs:defs.bzl", "sass_binary", "xprof_ng_module")
 package(default_visibility = ["//frontend:internal"])
 
 xprof_ng_module(
+    name = "time_utils",
+    srcs = ["time_utils.ts"],
+)
+
+xprof_ng_module(
     name = "comments_panel",
     srcs = [
         "button_keyboard_activation.ts",
@@ -13,6 +18,7 @@ xprof_ng_module(
         "comments_panel.ng.html",
     ],
     deps = [
+        ":time_utils",
         "//:node_modules/@angular/core",
         "//:node_modules/@angular/forms",
         "@org_xprof//frontend/app/common/angular:angular_material_button",
@@ -45,6 +51,7 @@ xprof_ng_module(
     ],
     deps = [
         ":comments_panel",
+        ":time_utils",
         "//:node_modules/@angular/common",
         "//:node_modules/@angular/core",
         "//:node_modules/@angular/forms",

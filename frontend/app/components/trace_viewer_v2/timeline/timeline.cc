@@ -9213,10 +9213,10 @@ void Timeline::HandleMouseDown(Pixel timeline_origin_x) {
             TimeToScreenX(range.end(), timeline_origin_x, px_per_time);
 
         if (std::abs(io.MousePos.x - x_start) <= kSelectionEdgeThreshold) {
-          time_range_resizing_state_ = {i, /*is_start_edge=*/true};
+          time_range_resizing_state_ = {i, /*is_start_edge=*/true, range};
           return;
         } else if (std::abs(io.MousePos.x - x_end) <= kSelectionEdgeThreshold) {
-          time_range_resizing_state_ = {i, /*is_start_edge=*/false};
+          time_range_resizing_state_ = {i, /*is_start_edge=*/false, range};
           return;
         }
       }
@@ -9371,6 +9371,18 @@ bool Timeline::IsReleaseAClick() const {
 
 void Timeline::HandleMouseRelease() {
   if (ImGui::IsMouseReleased(0)) {
+    if (HasMovedBeyondClickDistance() &&
+        time_range_resizing_state_.has_value() &&
+        time_range_resizing_state_->range_index <
+            selected_time_ranges_.size()) {
+      const size_t idx = time_range_resizing_state_->range_index;
+      if (selected_time_ranges_[idx] !=
+          time_range_resizing_state_->original_range) {
+        std::vector<TimeRange> previous = selected_time_ranges_;
+        previous[idx] = time_range_resizing_state_->original_range;
+        RecordTimeRangeUndoState(std::move(previous));
+      }
+    }
     is_dragging_ = false;
     is_selecting_ = false;
     time_range_resizing_state_.reset();
@@ -9398,10 +9410,10 @@ void Timeline::HandleMouseRelease() {
 
 void Timeline::CancelActiveMouseInteraction() {
   const bool emit_cleared_selection = cleared_multi_selection_on_press_;
+  CancelTimeRangeResize();
   is_dragging_ = false;
   is_selecting_ = false;
   cleared_multi_selection_on_press_ = false;
-  time_range_resizing_state_.reset();
   selection_start_pos_.reset();
   selection_end_pos_.reset();
   current_selected_time_range_.reset();
@@ -9411,6 +9423,22 @@ void Timeline::CancelActiveMouseInteraction() {
   if (emit_cleared_selection) {
     CalculateAndEmitMetrics();
   }
+}
+
+bool Timeline::CancelTimeRangeResize() {
+  if (!time_range_resizing_state_.has_value()) return false;
+  bool reverted = false;
+  const size_t idx = time_range_resizing_state_->range_index;
+  if (idx < selected_time_ranges_.size() &&
+      selected_time_ranges_[idx] !=
+          time_range_resizing_state_->original_range) {
+    selected_time_ranges_[idx] = time_range_resizing_state_->original_range;
+    reverted = true;
+  }
+  time_range_resizing_state_.reset();
+  is_dragging_ = false;
+  selection_start_pos_.reset();
+  return reverted;
 }
 
 bool Timeline::HandleSelectionOrTimeRangeAddition() {
@@ -9453,18 +9481,26 @@ bool Timeline::HandleSelectionOrTimeRangeAddition() {
 }
 
 void Timeline::RecordTimeRangeUndoState() {
+  RecordTimeRangeUndoState(selected_time_ranges_);
+}
+
+void Timeline::RecordTimeRangeUndoState(
+    std::vector<TimeRange> previous_ranges) {
   if (time_range_undo_stack_.size() == kMaxTimeRangeUndoSteps) {
     time_range_undo_stack_.pop_front();
   }
-  time_range_undo_stack_.push_back(selected_time_ranges_);
+  time_range_undo_stack_.push_back(std::move(previous_ranges));
 }
 
 bool Timeline::UndoSelectedTimeRangeEdit() {
+  if (CancelTimeRangeResize()) {
+    if (redraw_callback_) redraw_callback_();
+    return true;
+  }
   if (time_range_undo_stack_.empty()) return false;
   selected_time_ranges_ = std::move(time_range_undo_stack_.back());
   time_range_undo_stack_.pop_back();
-  if (time_range_resizing_state_.has_value() ||
-      current_selected_time_range_.has_value() ||
+  if (current_selected_time_range_.has_value() ||
       (is_selecting_ && mouse_mode_ != MouseMode::kSelect)) {
     CancelActiveMouseInteraction();
   }
@@ -9473,11 +9509,13 @@ bool Timeline::UndoSelectedTimeRangeEdit() {
 }
 
 void Timeline::AppendSelectedTimeRange(const TimeRange& range) {
+  CancelTimeRangeResize();
   RecordTimeRangeUndoState();
   selected_time_ranges_.push_back(range);
 }
 
 bool Timeline::RemoveSelectedTimeRange(const TimeRange& range) {
+  CancelTimeRangeResize();
   auto it = absl::c_find(selected_time_ranges_, range);
   if (it == selected_time_ranges_.end()) return false;
   RecordTimeRangeUndoState();
@@ -9492,6 +9530,7 @@ void Timeline::ToggleSelectedTimeRange(const TimeRange& range) {
 }
 
 void Timeline::ClearSelectedTimeRanges() {
+  CancelTimeRangeResize();
   if (selected_time_ranges_.empty()) return;
   RecordTimeRangeUndoState();
   selected_time_ranges_.clear();

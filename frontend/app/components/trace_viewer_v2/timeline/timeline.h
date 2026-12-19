@@ -2772,7 +2772,9 @@ class Timeline {
   bool HandleSelectionOrTimeRangeAddition();
 
   // Helpers that mutate `selected_time_ranges_` in response to user actions.
+  bool CancelTimeRangeResize();
   void RecordTimeRangeUndoState();
+  void RecordTimeRangeUndoState(std::vector<TimeRange> previous_ranges);
   void AppendSelectedTimeRange(const TimeRange& range);
   bool RemoveSelectedTimeRange(const TimeRange& range);
   void ToggleSelectedTimeRange(const TimeRange& range);
@@ -3525,6 +3527,8 @@ class Timeline {
   struct TimeRangeResizingState {
     size_t range_index;
     bool is_start_edge;
+    // The range before the resize started, for undo and Escape cancellation.
+    TimeRange original_range;
   };
   std::optional<TimeRangeResizingState> time_range_resizing_state_;
 

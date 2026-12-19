@@ -9553,9 +9553,10 @@ TEST_F(TimelineDragSelectionTest, ClearedMouseInputCancelsTimeRangeResize) {
   io.ClearInputMouse();
   SimulateFrame();
 
-  // The range keeps the size it had, and hovering an empty area away from its
-  // edges no longer shows the resize cursor.
-  EXPECT_DOUBLE_EQ(timeline_.selected_time_ranges()[0].end(), 30.0);
+  // The in-progress resize is cancelled so the original range [5, 25] is
+  // restored, and hovering an empty area away from its edges no longer shows
+  // the resize cursor.
+  EXPECT_DOUBLE_EQ(timeline_.selected_time_ranges()[0].end(), 25.0);
   io.AddKeyEvent(ImGuiMod_Shift, false);
   io.AddMousePosEvent(GetTimelineStartX() + 800.0f, kEmptyAreaY);
   SimulateFrame();
@@ -9570,7 +9571,7 @@ TEST_F(TimelineDragSelectionTest, ClearedMouseInputCancelsTimeRangeResize) {
   SimulateFrame();
   ASSERT_EQ(timeline_.selected_time_ranges().size(), 1);
   EXPECT_DOUBLE_EQ(timeline_.selected_time_ranges()[0].start(), 5.0);
-  EXPECT_DOUBLE_EQ(timeline_.selected_time_ranges()[0].end(), 30.0);
+  EXPECT_DOUBLE_EQ(timeline_.selected_time_ranges()[0].end(), 25.0);
 }
 
 // Losing the window focus while Shift+dragging a time range discards the range
@@ -13815,6 +13816,179 @@ TEST_F(TimelineTimeRangeUndoTest, PlainZAndShiftOrAltCtrlZDoNotUndo) {
 
   EXPECT_THAT(timeline_.selected_time_ranges(),
               ElementsAre(TimeRange{10.0, 30.0}));
+}
+
+TEST_F(TimelineTimeRangeUndoTest, UndoRestoresRangeBeforeEdgeResize) {
+  SetThreadWithEvent(/*start=*/0.0, /*duration=*/100.0);
+  const float row_y = SelectTimeRangeAndGetFirstRowY();
+  // `SelectTimeRangeAndGetFirstRowY()` seeded [5, 25]. Drag its end edge from
+  // 25 us to 60 us.
+  PressMoveRelease(
+      {ImVec2(TimeToX(25.0), row_y), ImVec2(TimeToX(60.0), row_y)});
+  ASSERT_EQ(timeline_.selected_time_ranges().size(), 1);
+  ASSERT_NEAR(timeline_.selected_time_ranges()[0].end(), 60.0, 1e-3);
+
+  // Drag its start edge from 5 us to 15 us.
+  PressMoveRelease({ImVec2(TimeToX(5.0), row_y), ImVec2(TimeToX(15.0), row_y)});
+  ASSERT_NEAR(timeline_.selected_time_ranges()[0].start(), 15.0, 1e-3);
+
+  // First undo restores [5, 60]; second undo restores [5, 25].
+  EXPECT_TRUE(timeline_.UndoSelectedTimeRangeEdit());
+  EXPECT_DOUBLE_EQ(timeline_.selected_time_ranges()[0].start(), 5.0);
+  EXPECT_NEAR(timeline_.selected_time_ranges()[0].end(), 60.0, 1e-3);
+
+  EXPECT_TRUE(timeline_.UndoSelectedTimeRangeEdit());
+  EXPECT_THAT(timeline_.selected_time_ranges(),
+              ElementsAre(TimeRange{5.0, 25.0}));
+  EXPECT_FALSE(timeline_.UndoSelectedTimeRangeEdit());
+}
+
+TEST_F(TimelineTimeRangeUndoTest, ResizeBackToOriginalRangeAddsNoUndoStep) {
+  SetThreadWithEvent(/*start=*/0.0, /*duration=*/100.0);
+  const float row_y = SelectTimeRangeAndGetFirstRowY();
+
+  // Drag end edge away from 25 us and right back to 25 us before release.
+  PressMoveRelease({ImVec2(TimeToX(25.0), row_y), ImVec2(TimeToX(50.0), row_y),
+                    ImVec2(TimeToX(25.0), row_y)});
+
+  EXPECT_THAT(timeline_.selected_time_ranges(),
+              ElementsAre(TimeRange{5.0, 25.0}));
+  EXPECT_FALSE(timeline_.UndoSelectedTimeRangeEdit());
+}
+
+TEST_F(TimelineTimeRangeUndoTest,
+       WindowBlurDuringResizeRestoresRangeWithoutUndo) {
+  SetThreadWithEvent(/*start=*/0.0, /*duration=*/100.0);
+  const float row_y = SelectTimeRangeAndGetFirstRowY();
+  ImGuiIO& io = ImGui::GetIO();
+
+  io.AddMousePosEvent(TimeToX(25.0), row_y);
+  SimulateFrame();
+  io.AddMouseButtonEvent(0, true);
+  SimulateFrame();
+  io.AddMousePosEvent(TimeToX(60.0), row_y);
+  SimulateFrame();
+  ASSERT_NEAR(timeline_.selected_time_ranges()[0].end(), 60.0, 1e-3);
+
+  // Simulate window blur clearing mouse state without a mouse-up transition.
+  io.ClearInputMouse();
+  SimulateFrame();
+
+  EXPECT_THAT(timeline_.selected_time_ranges(),
+              ElementsAre(TimeRange{5.0, 25.0}));
+  EXPECT_FALSE(timeline_.UndoSelectedTimeRangeEdit());
+}
+
+TEST_F(TimelineTimeRangeUndoTest,
+       UndoDuringActiveResizeRevertsUncommittedResizeFirst) {
+  SetThreadWithEvent(/*start=*/0.0, /*duration=*/100.0);
+  const float row_y = SelectTimeRangeAndGetFirstRowY();
+  ImGuiIO& io = ImGui::GetIO();
+
+  io.AddMousePosEvent(TimeToX(25.0), row_y);
+  SimulateFrame();
+  io.AddMouseButtonEvent(0, true);
+  SimulateFrame();
+  io.AddMousePosEvent(TimeToX(60.0), row_y);
+  SimulateFrame();
+  ASSERT_NEAR(timeline_.selected_time_ranges()[0].end(), 60.0, 1e-3);
+
+  EXPECT_TRUE(timeline_.UndoSelectedTimeRangeEdit());
+  io.AddMouseButtonEvent(0, false);
+  SimulateFrame();
+
+  EXPECT_THAT(timeline_.selected_time_ranges(),
+              ElementsAre(TimeRange{5.0, 25.0}));
+  EXPECT_FALSE(timeline_.UndoSelectedTimeRangeEdit());
+}
+
+TEST_F(TimelineTimeRangeUndoTest,
+       ShiftClickMarkedEventInResizeZoneDoesNotCorruptUndo) {
+  SetThreadWithEvent(/*start=*/5.0, /*duration=*/20.0);
+  const float row_y = SelectTimeRangeAndGetFirstRowY();
+  timeline_.AddSelectedTimeRange({40.0, 60.0});
+  SimulateFrame();
+
+  // Shift+click right inside the resize threshold of the end edge of [5, 25]
+  // removes [5, 25] cleanly.
+  ImGui::GetIO().AddKeyEvent(ImGuiMod_Shift, true);
+  const ImVec2 edge_pos(TimeToX(25.0) - 3.0f, row_y);
+  PressMoveRelease({edge_pos, edge_pos});
+  ImGui::GetIO().AddKeyEvent(ImGuiMod_Shift, false);
+  ASSERT_THAT(timeline_.selected_time_ranges(),
+              ElementsAre(TimeRange{40.0, 60.0}));
+
+  EXPECT_TRUE(timeline_.UndoSelectedTimeRangeEdit());
+  EXPECT_THAT(timeline_.selected_time_ranges(),
+              ElementsAre(TimeRange{5.0, 25.0}, TimeRange{40.0, 60.0}));
+  EXPECT_FALSE(timeline_.UndoSelectedTimeRangeEdit());
+}
+
+TEST_F(TimelineTimeRangeUndoTest, EscapeDuringResizeRestoresRangeWithoutUndo) {
+  SetThreadWithEvent(/*start=*/0.0, /*duration=*/100.0);
+  const float row_y = SelectTimeRangeAndGetFirstRowY();
+  ImGuiIO& io = ImGui::GetIO();
+
+  io.AddMousePosEvent(TimeToX(25.0), row_y);
+  SimulateFrame();
+  io.AddMouseButtonEvent(0, true);
+  SimulateFrame();
+  io.AddMousePosEvent(TimeToX(60.0), row_y);
+  SimulateFrame();
+  ASSERT_NEAR(timeline_.selected_time_ranges()[0].end(), 60.0, 1e-3);
+
+  io.AddKeyEvent(ImGuiKey_Escape, true);
+  SimulateFrame();
+  io.AddKeyEvent(ImGuiKey_Escape, false);
+  io.AddMouseButtonEvent(0, false);
+  SimulateFrame();
+
+  EXPECT_THAT(timeline_.selected_time_ranges(),
+              ElementsAre(TimeRange{5.0, 25.0}));
+  EXPECT_FALSE(timeline_.UndoSelectedTimeRangeEdit());
+}
+
+TEST_F(TimelineTimeRangeUndoTest,
+       PressingMMidResizeCancelsResizeAndClearsDragState) {
+  SetThreadWithEvent(/*start=*/5.0, /*duration=*/20.0);
+  const float row_y = SelectTimeRangeAndGetFirstRowY();
+  // Click the event so pressing M toggles its range while we drag-resize
+  // another range, and so we can verify label-column deselection afterwards.
+  const ImVec2 event_pos(TimeToX(15.0), row_y);
+  PressMoveRelease({event_pos, event_pos});
+  ASSERT_EQ(timeline_.selected_event_index(), 0);
+  timeline_.AddSelectedTimeRange({40.0, 60.0});
+  SimulateFrame();
+
+  // Start an active resize of [40, 60]'s right edge well past the 5 px threshold.
+  ImGuiIO& io = ImGui::GetIO();
+  io.AddMousePosEvent(TimeToX(60.0), row_y);
+  SimulateFrame();
+  io.AddMouseButtonEvent(0, true);
+  SimulateFrame();
+  io.AddMousePosEvent(TimeToX(80.0), row_y);
+  SimulateFrame();
+  ASSERT_EQ(timeline_.selected_time_ranges().size(), 2);
+  ASSERT_NEAR(timeline_.selected_time_ranges()[1].end(), 80.0, 1e-3);
+
+  // Press M mid-resize: CancelTimeRangeResize() restores [40, 60] and clears
+  // drag/selection state before removing the selected event's range [5, 25].
+  PressKeyM();
+  io.AddMouseButtonEvent(0, false);
+  SimulateFrame();
+
+  EXPECT_THAT(timeline_.selected_time_ranges(),
+              ElementsAre(TimeRange{40.0, 60.0}));
+  EXPECT_TRUE(timeline_.UndoSelectedTimeRangeEdit());
+  EXPECT_THAT(timeline_.selected_time_ranges(),
+              ElementsAre(TimeRange{5.0, 25.0}, TimeRange{40.0, 60.0}));
+
+  // Clicking empty space in the label column (outside GetTimelineArea()) still
+  // counts as a click and deselects the event because selection_start_pos_ was
+  // cleared when CancelTimeRangeResize() aborted the active drag.
+  const ImVec2 label_col_pos(5.0f, row_y + 100.0f);
+  PressMoveRelease({label_col_pos, label_col_pos});
+  EXPECT_EQ(timeline_.selected_event_index(), -1);
 }
 
 // Fixture for the history of visited views. The clock of the timeline only

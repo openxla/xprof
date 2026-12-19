@@ -1951,6 +1951,17 @@ export class TraceViewerContainer
         spotlightPadding: 8,
       });
     }
+    if (this.readFeatureFlag('bookmarks')) {
+      steps.push({
+        id: 'bookmarks',
+        eyebrow: 'Bookmarks',
+        title: 'Bookmarks',
+        body: 'Hover over the timeline and press B to drop a vertical bookmark at that timestamp. Click its × button to remove it.',
+        shortcut: 'B',
+        placement: 'bottom',
+        illustration: 'bookmarks',
+      });
+    }
     if (
       this.readFeatureFlag('enable_hlo_dependency_arrows') &&
       this.hloDependencyArrowsAvailable

@@ -194,6 +194,14 @@ EMSCRIPTEN_KEEPALIVE void SetTrackReorderingEnabled(bool enabled) {
   Application::Instance().SetTrackReorderingEnabled(enabled);
 }
 
+EMSCRIPTEN_KEEPALIVE void SetBookmarksEnabled(bool enabled) {
+  auto& app = Application::Instance();
+  if (app.IsInitialized()) {
+    app.timeline().set_bookmarks_enabled(enabled);
+    app.RequestRedraw();
+  }
+}
+
 EMSCRIPTEN_KEEPALIVE void SetTrackOrderStorageKey(const std::string& key) {
   Application::Instance().SetTrackOrderStorageKey(key);
 }
@@ -341,6 +349,7 @@ EMSCRIPTEN_BINDINGS(traceviewer) {
   emscripten::function("SetSelectedEventTimeRangeEnabled",
                        &SetSelectedEventTimeRangeEnabled);
   emscripten::function("SetTrackReorderingEnabled", &SetTrackReorderingEnabled);
+  emscripten::function("SetBookmarksEnabled", &SetBookmarksEnabled);
   emscripten::function("SetTrackOrderStorageKey", &SetTrackOrderStorageKey);
   emscripten::function("SetExpandAllProcessesByDefault",
                        &SetExpandAllProcessesByDefault);

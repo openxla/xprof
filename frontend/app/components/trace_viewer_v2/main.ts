@@ -359,6 +359,8 @@ declare global {
   SetSelectedEventTimeRangeEnabled?(enabled: boolean): void;
   /** Enables or disables reordering tracks by their drag handle. */
   SetTrackReorderingEnabled?(enabled: boolean): void;
+  /** Enables or disables adding and rendering timeline bookmarks. */
+  SetBookmarksEnabled?(enabled: boolean): void;
   /**
    * Sets the `localStorage` key used for saving and restoring the track order
    * (`xprof_trace_viewer_track_order` by default), and immediately restores

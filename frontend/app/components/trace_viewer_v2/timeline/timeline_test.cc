@@ -4499,6 +4499,49 @@ TEST_F(MockTimelineImGuiFixture, DrawHideButton_Erase) {
   ImGui::EndFrame();
 }
 
+TEST_F(MockTimelineImGuiFixture, DrawHideButton_AllowsHideWhenOtherPinned) {
+  timeline_.set_track_management_enabled(true);
+  timeline_.SetPinnedTrackNames({"group2"});
+  FlameChartTimelineData data;
+  data.groups = {{.name = "group", .nesting_level = kProcessNestingLevel},
+                 {.name = "group2", .nesting_level = kProcessNestingLevel}};
+  timeline_.SetTimelineData(data);
+
+  // Frame 1: Register window and layout.
+  ImGui::NewFrame();
+  ImGui::SetNextWindowPos(ImVec2(0.0f, 0.0f));
+  ImGui::SetNextWindowSize(ImVec2(1000.0f, 1000.0f));
+  ImGui::Begin("TestWindow");
+  ImGui::SetCursorScreenPos(ImVec2(100.0f, 100.0f));
+  timeline_.CallDrawHideButton(0, 20.0f, /*is_track_hidden=*/false);
+  ImGui::End();
+  ImGui::EndFrame();
+
+  // Frame 2: Clicking hide on "group" succeeds because "group2" is visible
+  // in the Pinned section.
+  ImGuiIO& io = ImGui::GetIO();
+  io.AddMousePosEvent(105.0f, 105.0f);
+  io.AddMouseButtonEvent(0, true);
+
+  ImGui::NewFrame();
+  ImGui::SetNextWindowPos(ImVec2(0.0f, 0.0f));
+  ImGui::SetNextWindowSize(ImVec2(1000.0f, 1000.0f));
+  ImGui::Begin("TestWindow");
+  ImGui::SetCursorScreenPos(ImVec2(100.0f, 100.0f));
+
+  EXPECT_TRUE(
+      timeline_.CallDrawHideButton(0, 20.0f, /*is_track_hidden=*/false));
+  EXPECT_TRUE(timeline_.GetHiddenTrackNames().contains("group"));
+
+  ImGui::End();
+  ImGui::EndFrame();
+
+  // ResetForNewDataset clears transient hidden and pinned process state.
+  timeline_.ResetForNewDataset();
+  EXPECT_TRUE(timeline_.GetHiddenTrackNames().empty());
+  EXPECT_TRUE(timeline_.GetPinnedTrackNames().empty());
+}
+
 TEST(TimelineConstantsTest, CalculateTrackManagementButtonWidth) {
   EXPECT_EQ(Timeline::CalculateTrackManagementButtonWidth(0), 0.0f);
   // 1 button (drag handle only): 32px + 2px margin = 34px.
@@ -6075,6 +6118,533 @@ TEST_F(RealTimelineImGuiFixture, ClickCounterEventSetsSelectionIndices) {
 
   EXPECT_EQ(timeline_.selected_event_index(), -1);
   EXPECT_EQ(timeline_.selected_group_index(), 0);
+  EXPECT_EQ(timeline_.selected_counter_index(), 1);
+}
+
+TEST_F(RealTimelineImGuiFixture, ClickCounterEventEmitsCounterSampleDetails) {
+  EventData received;
+  int received_count = 0;
+  timeline_.set_event_callback(
+      [&](absl::string_view type, const EventData& data) {
+        if (type == kEventSelected) {
+          received = data;
+          ++received_count;
+        }
+      });
+
+  FlameChartTimelineData data;
+  data.groups.push_back({.type = Group::Type::kCounter,
+                         .name = "HBM Usage",
+                         .start_level = 0,
+                         .nesting_level = 0,
+                         .expanded = true,
+                         .pid = 7});
+  CounterData counter_data;
+  counter_data.timestamps = {10.0, 20.0, 30.0};
+  counter_data.values = {0.0, 1024.0, 512.0};
+  counter_data.min_value = 0.0;
+  counter_data.max_value = 1024.0;
+  counter_data.unit = CounterUnit::kBytes;
+  data.counter_data_by_group_index[0] = std::move(counter_data);
+
+  timeline_.SetTimelineData(std::move(data));
+  timeline_.SetVisibleRange({0.0, 100.0});
+
+  ImGui::NewFrame();
+  timeline_.Draw();
+  ImGuiWindow* counter_window = nullptr;
+  for (ImGuiWindow* w : ImGui::GetCurrentContext()->Windows) {
+    if (absl::StrContains(w->Name, "TimelineChild_HBM Usage_0")) {
+      counter_window = w;
+      break;
+    }
+  }
+  ASSERT_NE(counter_window, nullptr);
+  ImVec2 target_pos = counter_window->Pos;
+  target_pos.x += counter_window->Size.x * 0.25f;
+  target_pos.y += counter_window->Size.y * 0.5f;
+  ImGui::EndFrame();
+
+  ImGui::GetIO().MousePos = target_pos;
+  ImGui::GetIO().MouseDown[0] = true;
+  SimulateFrame();
+  ImGui::GetIO().MouseDown[0] = false;
+  SimulateFrame();
+
+  ASSERT_EQ(received_count, 1);
+  EXPECT_EQ(std::any_cast<int>(received.at(std::string(kEventSelectedIndex))),
+            -1);
+  EXPECT_TRUE(
+      std::any_cast<bool>(received.at(std::string(kEventSelectedIsCounter))));
+  EXPECT_DOUBLE_EQ(
+      std::any_cast<double>(received.at(std::string(kEventSelectedStart))),
+      20.0);
+  EXPECT_DOUBLE_EQ(std::any_cast<double>(
+                       received.at(std::string(kEventSelectedCounterValue))),
+                   1024.0);
+  EXPECT_EQ(std::any_cast<std::string>(
+                received.at(std::string(kEventSelectedCounterValueFormatted))),
+            "1.0\xC2\xA0KiB");
+  EXPECT_DOUBLE_EQ(
+      std::any_cast<double>(received.at(std::string(kEventSelectedPid))), 7.0);
+}
+
+TEST_F(RealTimelineImGuiFixture,
+       ClickConstantValueCounterEventEmitsCounterSampleDetails) {
+  EventData received;
+  int received_count = 0;
+  timeline_.set_event_callback(
+      [&](absl::string_view type, const EventData& data) {
+        if (type == kEventSelected) {
+          received = data;
+          ++received_count;
+        }
+      });
+
+  FlameChartTimelineData data;
+  data.groups.push_back({.type = Group::Type::kCounter,
+                         .name = "Flat Counter",
+                         .start_level = 0,
+                         .nesting_level = 0,
+                         .expanded = true,
+                         .pid = 3});
+  CounterData counter_data;
+  counter_data.timestamps = {10.0, 20.0, 30.0};
+  counter_data.values = {5.0, 5.0, 5.0};
+  counter_data.min_value = 5.0;
+  counter_data.max_value = 5.0;
+  data.counter_data_by_group_index[0] = std::move(counter_data);
+
+  timeline_.SetTimelineData(std::move(data));
+  timeline_.SetVisibleRange({0.0, 100.0});
+
+  ImGui::NewFrame();
+  timeline_.Draw();
+  ImGuiWindow* counter_window = nullptr;
+  for (ImGuiWindow* w : ImGui::GetCurrentContext()->Windows) {
+    if (absl::StrContains(w->Name, "TimelineChild_Flat Counter_0")) {
+      counter_window = w;
+      break;
+    }
+  }
+  ASSERT_NE(counter_window, nullptr);
+  ImVec2 target_pos = counter_window->Pos;
+  target_pos.x += counter_window->Size.x * 0.25f;
+  target_pos.y += counter_window->Size.y * 0.5f;
+  ImGui::EndFrame();
+
+  ImGui::GetIO().MousePos = target_pos;
+  ImGui::GetIO().MouseDown[0] = true;
+  SimulateFrame();
+  ImGui::GetIO().MouseDown[0] = false;
+  SimulateFrame();
+
+  ASSERT_EQ(received_count, 1);
+  EXPECT_EQ(timeline_.selected_counter_index(), 1);
+  EXPECT_TRUE(
+      std::any_cast<bool>(received.at(std::string(kEventSelectedIsCounter))));
+  EXPECT_DOUBLE_EQ(
+      std::any_cast<double>(received.at(std::string(kEventSelectedStart))),
+      20.0);
+  EXPECT_DOUBLE_EQ(std::any_cast<double>(
+                       received.at(std::string(kEventSelectedCounterValue))),
+                   5.0);
+  EXPECT_DOUBLE_EQ(
+      std::any_cast<double>(received.at(std::string(kEventSelectedPid))), 3.0);
+}
+
+TEST_F(RealTimelineImGuiFixture,
+       RevealCounterSampleExpandsParentSelectsNearestSampleAndMatchesPid) {
+  EventData received;
+  int received_count = 0;
+  timeline_.set_event_callback(
+      [&](absl::string_view type, const EventData& data) {
+        if (type == kEventSelected) {
+          received = data;
+          ++received_count;
+        }
+      });
+
+  FlameChartTimelineData data;
+  data.groups.push_back({.type = Group::Type::kFlame,
+                         .name = "TPU:0",
+                         .start_level = 0,
+                         .nesting_level = 1,
+                         .expanded = false,
+                         .pid = 1});
+  data.groups.push_back({.type = Group::Type::kCounter,
+                         .name = "HBM Usage",
+                         .start_level = 1,
+                         .nesting_level = 2,
+                         .expanded = true,
+                         .pid = 1});
+  data.groups.push_back({.type = Group::Type::kFlame,
+                         .name = "TPU:1",
+                         .start_level = 2,
+                         .nesting_level = 1,
+                         .expanded = false,
+                         .pid = 2});
+  data.groups.push_back({.type = Group::Type::kCounter,
+                         .name = "HBM Usage",
+                         .start_level = 3,
+                         .nesting_level = 2,
+                         .expanded = true,
+                         .pid = 2});
+  data.level_offsets = {0, 0, 0, 0, 0};
+  CounterData c1;
+  c1.timestamps = {10.0, 100.0};
+  c1.values = {1.0, 2.0};
+  c1.min_value = 0.0;
+  c1.max_value = 2.0;
+  data.counter_data_by_group_index[1] = std::move(c1);
+  CounterData c2;
+  c2.timestamps = {500.0, 1000.0, 1000.0, 1500.0};
+  c2.values = {10.0, 20.0, 25.0, 30.0};
+  c2.min_value = 0.0;
+  c2.max_value = 30.0;
+  data.counter_data_by_group_index[3] = std::move(c2);
+
+  timeline_.set_incremental_fetch_enabled(false);
+  timeline_.set_is_incremental_loading(false);
+  timeline_.SetTimelineData(std::move(data));
+  timeline_.set_data_time_range({0.0, 2000.0});
+  timeline_.SetVisibleRange({0.0, 400.0});
+  SimulateFrame();
+
+  EXPECT_FALSE(timeline_.RevealCounterSample("Missing", 500.0));
+  EXPECT_FALSE(timeline_.RevealCounterSample(
+      "HBM Usage", std::numeric_limits<double>::quiet_NaN()));
+  // Exact pid mismatch does not silently fall back to another process's track.
+  EXPECT_FALSE(timeline_.RevealCounterSample("HBM Usage", 500.0,
+                                             /*pid=*/ProcessId{99}));
+  EXPECT_TRUE(timeline_.RevealCounterSample("HBM Usage", 1000.0,
+                                            /*pid=*/ProcessId{2}));
+
+  EXPECT_EQ(timeline_.selected_group_index(), 3);
+  // Picks the last sample on duplicate timestamps, matching DrawCounterTooltip.
+  EXPECT_EQ(timeline_.selected_counter_index(), 2);
+  EXPECT_TRUE(timeline_.timeline_data().groups[2].expanded);
+  EXPECT_FALSE(timeline_.timeline_data().groups[0].expanded);
+  EXPECT_EQ(received_count, 1);
+  EXPECT_DOUBLE_EQ(
+      std::any_cast<double>(received.at(std::string(kEventSelectedStart))),
+      1000.0);
+  EXPECT_DOUBLE_EQ(std::any_cast<double>(
+                       received.at(std::string(kEventSelectedCounterValue))),
+                   25.0);
+  // Viewport centers around the revealed sample (keeping 400 us width).
+  EXPECT_DOUBLE_EQ(timeline_.visible_range_target().start(), 800.0);
+  EXPECT_DOUBLE_EQ(timeline_.visible_range_target().end(), 1200.0);
+
+  // Run frames so ProcessPendingScroll runs without crashing or clipping.
+  SimulateFrame();
+  SimulateFrame();
+  EXPECT_GE(timeline_.last_scroll_y_for_test(), 0.0f);
+}
+
+TEST_F(RealTimelineImGuiFixture,
+       RevealCounterSampleScrollsTallCounterListAndExpandsHiddenSection) {
+  timeline_.set_track_management_enabled(true);
+  FlameChartTimelineData data;
+  // Create enough expanded filler processes to push the target counter track
+  // below the test viewport so ProcessPendingScroll must scroll down.
+  for (int i = 0; i < 30; ++i) {
+    data.groups.push_back({.type = Group::Type::kFlame,
+                           .name = absl::StrCat("Proc ", i),
+                           .start_level = i,
+                           .nesting_level = 1,
+                           .expanded = true,
+                           .pid = static_cast<ProcessId>(i + 1)});
+  }
+  data.groups.push_back({.type = Group::Type::kFlame,
+                         .name = "HiddenTPU",
+                         .start_level = 30,
+                         .nesting_level = 1,
+                         .expanded = false,
+                         .pid = 100});
+  data.groups.push_back({.type = Group::Type::kCounter,
+                         .name = "HBM Usage",
+                         .start_level = 31,
+                         .nesting_level = 2,
+                         .expanded = true,
+                         .pid = 100});
+  data.groups.push_back({.type = Group::Type::kFlame,
+                         .name = "BottomTPU",
+                         .start_level = 32,
+                         .nesting_level = 1,
+                         .expanded = false,
+                         .pid = 101});
+  data.groups.push_back({.type = Group::Type::kCounter,
+                         .name = "Bottom Counter",
+                         .start_level = 33,
+                         .nesting_level = 2,
+                         .expanded = true,
+                         .pid = 101});
+  CounterData c;
+  c.timestamps = {100.0, 500.0};
+  c.values = {10.0, 20.0};
+  c.min_value = 0.0;
+  c.max_value = 20.0;
+  data.counter_data_by_group_index[31] = c;
+  data.counter_data_by_group_index[33] = std::move(c);
+
+  timeline_.set_incremental_fetch_enabled(false);
+  timeline_.set_is_incremental_loading(false);
+  timeline_.SetTimelineData(std::move(data));
+  timeline_.set_data_time_range({0.0, 1000.0});
+  timeline_.SetVisibleRange({0.0, 1000.0});
+  timeline_.HideTrack("HiddenTPU");
+  SimulateFrame();
+  ASSERT_GT(timeline_.group_visible().size(), 31u);
+  EXPECT_FALSE(timeline_.group_visible()[31]);
+
+  // Revealing a counter under a hidden process expands the Hidden section and
+  // its parent process even when level_offsets is empty.
+  EXPECT_TRUE(timeline_.RevealCounterSample("HBM Usage", 500.0,
+                                            /*pid=*/ProcessId{100}));
+  EXPECT_TRUE(timeline_.timeline_data().groups[30].expanded);
+  SimulateFrame();
+  EXPECT_EQ(timeline_.selected_group_index(), 31);
+  ASSERT_GT(timeline_.group_visible().size(), 31u);
+  EXPECT_TRUE(timeline_.group_visible()[30]);
+  EXPECT_TRUE(timeline_.group_visible()[31]);
+
+  // Revealing a counter far below the viewport scrolls vertically using
+  // group_offsets_ / group_heights_ even when level_offsets is empty.
+  EXPECT_TRUE(timeline_.RevealCounterSample("Bottom Counter", 500.0,
+                                            /*pid=*/ProcessId{101}));
+  SimulateFrame();
+  SimulateFrame();
+  EXPECT_EQ(timeline_.selected_group_index(), 33);
+  EXPECT_GT(timeline_.last_scroll_y_for_test(), 0.0f);
+}
+
+TEST_F(RealTimelineImGuiFixture,
+       RevealCounterSampleResolvesWhenIncrementalInitialLoadCompletes) {
+  auto make_data = [](bool include_late_sample) {
+    FlameChartTimelineData data;
+    data.groups.push_back({.type = Group::Type::kFlame,
+                           .name = "TPU:0",
+                           .start_level = 0,
+                           .nesting_level = kProcessNestingLevel,
+                           .expanded = true,
+                           .has_children = true,
+                           .pid = ProcessId{10}});
+    data.groups.push_back({.type = Group::Type::kCounter,
+                           .name = "HBM Usage",
+                           .start_level = 0,
+                           .nesting_level = kThreadNestingLevel,
+                           .expanded = true,
+                           .pid = ProcessId{10}});
+    CounterData c;
+    c.timestamps = {100.0};
+    c.values = {1.0};
+    if (include_late_sample) {
+      c.timestamps.push_back(800.0);
+      c.values.push_back(9.0);
+    }
+    data.counter_data_by_group_index[1] = std::move(c);
+    return data;
+  };
+
+  timeline_.set_incremental_fetch_enabled(true);
+  timeline_.set_is_incremental_loading(true);
+  timeline_.set_full_trace_loaded(false);
+  timeline_.set_data_time_range({0.0, 1000.0});
+  timeline_.set_fetched_data_time_range({0.0, 300.0});
+  timeline_.UpdateTimelineData([&] { return make_data(false); });
+  timeline_.SetVisibleRange({0.0, 1000.0});
+  SimulateFrame();
+
+  // Target timestamp 800.0 is outside Frame 1's partial fetched range [0, 300],
+  // so RevealCounterSample defers selection until the load completes.
+  EXPECT_TRUE(timeline_.RevealCounterSample("HBM Usage", 800.0,
+                                            /*pid=*/ProcessId{10}));
+  EXPECT_EQ(timeline_.selected_group_index(), -1);
+  EXPECT_EQ(timeline_.selected_counter_index(), -1);
+
+  // Mirror FinishIncrementalTraceEvents(): UpdateTimelineData() runs before
+  // InitializeLastFetchRequestRange(), set_full_trace_loaded(),
+  // MarkCurrentDataAsFullOverview(), and set_is_incremental_loading(false).
+  timeline_.UpdateTimelineData([&] { return make_data(true); });
+  EXPECT_EQ(timeline_.selected_counter_index(), -1);
+  timeline_.InitializeLastFetchRequestRange({0.0, 1000.0});
+  timeline_.set_full_trace_loaded(true);
+  timeline_.MarkCurrentDataAsFullOverview();
+  timeline_.set_is_incremental_loading(false);
+
+  EXPECT_EQ(timeline_.selected_group_index(), 1);
+  EXPECT_EQ(timeline_.selected_counter_index(), 1);
+}
+
+TEST_F(RealTimelineImGuiFixture,
+       RevealCounterSamplePendingCancelledByRefetchCancelAndFail) {
+  auto make_data = [](bool include_late_sample) {
+    FlameChartTimelineData data;
+    data.groups.push_back({.type = Group::Type::kFlame,
+                           .name = "TPU:0",
+                           .start_level = 0,
+                           .nesting_level = kProcessNestingLevel,
+                           .expanded = true,
+                           .has_children = true,
+                           .pid = ProcessId{10}});
+    data.groups.push_back({.type = Group::Type::kCounter,
+                           .name = "HBM Usage",
+                           .start_level = 0,
+                           .nesting_level = kThreadNestingLevel,
+                           .expanded = true,
+                           .pid = ProcessId{10}});
+    CounterData counter;
+    counter.timestamps.push_back(100.0);
+    counter.values.push_back(1.0);
+    if (include_late_sample) {
+      counter.timestamps.push_back(800.0);
+      counter.values.push_back(9.0);
+    }
+    data.counter_data_by_group_index[1] = std::move(counter);
+    return data;
+  };
+
+  timeline_.set_incremental_fetch_enabled(true);
+  timeline_.set_full_trace_loaded(false);
+  timeline_.set_data_time_range({0.0, 1000.0});
+  timeline_.set_fetched_data_time_range({0.0, 300.0});
+  timeline_.InitializeLastFetchRequestRange({0.0, 300.0});
+  timeline_.SetTimelineData(make_data(false));
+  timeline_.SetVisibleRange({0.0, 1000.0});
+  SimulateFrame();
+
+  // Reveal outside fetched range defers, then CancelPendingRefetch drops it.
+  EXPECT_TRUE(timeline_.RevealCounterSample("HBM Usage", 800.0,
+                                            /*pid=*/ProcessId{10}));
+  EXPECT_EQ(timeline_.selected_counter_index(), -1);
+  timeline_.CancelPendingRefetch();
+  timeline_.set_fetched_data_time_range({0.0, 1000.0});
+  timeline_.UpdateTimelineData([&] { return make_data(true); });
+  EXPECT_EQ(timeline_.selected_counter_index(), -1);
+
+  // FailPendingRefetch drops the pending reveal so a later covering update does
+  // not jump to the newly loaded sample at index 1.
+  timeline_.set_fetched_data_time_range({0.0, 300.0});
+  timeline_.InitializeLastFetchRequestRange({0.0, 300.0});
+  timeline_.SetTimelineData(make_data(false));
+  EXPECT_TRUE(timeline_.RevealCounterSample("HBM Usage", 800.0,
+                                            /*pid=*/ProcessId{10}));
+  timeline_.FailPendingRefetch();
+  timeline_.set_fetched_data_time_range({0.0, 1000.0});
+  timeline_.UpdateTimelineData([&] { return make_data(true); });
+  EXPECT_NE(timeline_.selected_counter_index(), 1);
+}
+
+TEST_F(RealTimelineImGuiFixture,
+       RevealCounterSampleSurvivesUnloadedTrackRefetchAfterExpandingProcess) {
+  auto make_data = [](bool include_thread_event) {
+    FlameChartTimelineData data;
+    data.groups.push_back({.type = Group::Type::kFlame,
+                           .name = "TPU:0",
+                           .start_level = 0,
+                           .nesting_level = kProcessNestingLevel,
+                           .expanded = false,
+                           .has_children = true,
+                           .pid = ProcessId{10}});
+    data.groups.push_back({.type = Group::Type::kFlame,
+                           .name = "XLA Ops",
+                           .start_level = 0,
+                           .nesting_level = kThreadNestingLevel,
+                           .expanded = true,
+                           .pid = ProcessId{10},
+                           .tid = ThreadId{1}});
+    data.groups.push_back({.type = Group::Type::kCounter,
+                           .name = "HBM Usage",
+                           .start_level = 0,
+                           .nesting_level = kThreadNestingLevel,
+                           .expanded = true,
+                           .pid = ProcessId{10}});
+    if (include_thread_event) {
+      data.level_offsets = {0, 1};
+      data.level_event_indices = {0};
+      data.entry_names = {"op"};
+      data.entry_levels = {0};
+      data.entry_start_times = {100.0};
+      data.entry_total_times = {50.0};
+    }
+    CounterData c;
+    c.timestamps = {100.0, 500.0};
+    c.values = {1.0, 4.0};
+    data.counter_data_by_group_index[2] = std::move(c);
+    return data;
+  };
+
+  timeline_.set_incremental_fetch_enabled(true);
+  timeline_.set_is_incremental_loading(false);
+  timeline_.set_full_trace_loaded(false);
+  timeline_.set_data_time_range({0.0, 1000.0});
+  timeline_.InitializeLastFetchRequestRange({0.0, 1000.0});
+  timeline_.SetLoadedActiveTracks({});
+  timeline_.SetTimelineData(make_data(/*include_thread_event=*/false));
+  timeline_.SetVisibleRange({0.0, 1000.0});
+  SimulateFrame();
+
+  // Reveal expands the collapsed process and selects sample 1 (500.0).
+  EXPECT_TRUE(timeline_.RevealCounterSample("HBM Usage", 500.0,
+                                            /*pid=*/ProcessId{10}));
+  ASSERT_EQ(timeline_.selected_group_index(), 2);
+  ASSERT_EQ(timeline_.selected_counter_index(), 1);
+
+  // Committing the unloaded-track refetch via UpdateTimelineData() preserves
+  // the selected counter sample.
+  timeline_.UpdateTimelineData(
+      [&] { return make_data(/*include_thread_event=*/true); });
+  EXPECT_EQ(timeline_.selected_group_index(), 2);
+  EXPECT_EQ(timeline_.selected_counter_index(), 1);
+}
+
+TEST_F(RealTimelineImGuiFixture,
+       RevealCounterSampleDefersMissingTrackAndCoveringRangeDuringStreaming) {
+  auto make_full_data = [] {
+    FlameChartTimelineData data;
+    data.groups.push_back({.type = Group::Type::kFlame,
+                           .name = "TPU:0",
+                           .start_level = 0,
+                           .nesting_level = kProcessNestingLevel,
+                           .expanded = true,
+                           .has_children = true,
+                           .pid = ProcessId{10}});
+    data.groups.push_back({.type = Group::Type::kCounter,
+                           .name = "HBM Usage",
+                           .start_level = 0,
+                           .nesting_level = kThreadNestingLevel,
+                           .expanded = true,
+                           .pid = ProcessId{10}});
+    CounterData c;
+    c.timestamps = {100.0, 500.0};
+    c.values = {1.0, 8.0};
+    data.counter_data_by_group_index[1] = std::move(c);
+    return data;
+  };
+
+  // Case 1: Counter track not yet present on Frame 1 during incremental load.
+  timeline_.set_incremental_fetch_enabled(true);
+  timeline_.set_is_incremental_loading(true);
+  timeline_.set_full_trace_loaded(false);
+  timeline_.set_data_time_range({0.0, 1000.0});
+  timeline_.set_fetched_data_time_range({0.0, 1000.0});
+  timeline_.UpdateTimelineData([] { return FlameChartTimelineData{}; });
+  timeline_.SetVisibleRange({0.0, 1000.0});
+
+  EXPECT_TRUE(timeline_.RevealCounterSample("HBM Usage", 500.0,
+                                            /*pid=*/ProcessId{10}));
+  EXPECT_EQ(timeline_.selected_group_index(), -1);
+  EXPECT_EQ(timeline_.selected_counter_index(), -1);
+
+  // Intermediate flush while still streaming does not prematurely resolve even
+  // though last_fetch_request_range_ already covers 500.0.
+  timeline_.UpdateTimelineData(make_full_data);
+  EXPECT_EQ(timeline_.selected_counter_index(), -1);
+
+  // Completing incremental load resolves the deferred counter reveal.
+  timeline_.set_is_incremental_loading(false);
+  EXPECT_EQ(timeline_.selected_group_index(), 1);
   EXPECT_EQ(timeline_.selected_counter_index(), 1);
 }
 
@@ -9529,7 +10099,10 @@ TEST_F(TimelineDragSelectionTest, ClickCloseButtonRemovesSelectedTimeRange) {
   // text_y = ruler_screen_y_ + kRulerHeight + kSelectedTimeRangeTextTopPadding
   // In this test setup, ruler_screen_y_ seems to be 0.
   const float range_start_x = GetTimelineStartX() + kSelectionStartOffset;
-  const float text_x = range_start_x + (200.0f - text_size.x) / 2.0f;
+  const float pill_w = text_size.x + kCloseButtonPadding + kCloseButtonSize +
+                       2.0f * kOverlayPillPaddingX;
+  const float text_x =
+      range_start_x + (200.0f - pill_w) / 2.0f + kOverlayPillPaddingX;
   const float text_y = kRulerHeight + kSelectedTimeRangeTextTopPadding;
 
   const float button_x = text_x + text_size.x + kCloseButtonPadding;
@@ -13220,11 +13793,13 @@ class TimeRangeDeleteButtonTest : public RealTimelineImGuiFixture {
     timeline_.set_data_time_range({0.0, 165.5});
     timeline_.AddSelectedTimeRange({5.0, 25.0});
     SimulateFrame();
-    // The range starts 50 px into the timeline and is 200 px wide. Its duration
-    // label is centered in it, and the button follows the label.
+    // The range starts 50 px into the timeline and is 200 px wide. Its full
+    // pill (duration label + close button + padding) is centered in it.
     const ImVec2 label_size = ImGui::CalcTextSize("20\xc2\xa0us");
-    const float label_x =
-        GetTimelineStartX() + 50.0f + (200.0f - label_size.x) / 2.0f;
+    const float pill_w = label_size.x + kCloseButtonPadding + kCloseButtonSize +
+                         2.0f * kOverlayPillPaddingX;
+    const float label_x = GetTimelineStartX() + 50.0f +
+                          (200.0f - pill_w) / 2.0f + kOverlayPillPaddingX;
     return ImVec2(
         label_x + label_size.x + kCloseButtonPadding + kCloseButtonSize / 2.0f,
         kRulerHeight + kSelectedTimeRangeTextTopPadding + label_size.y / 2.0f);
@@ -13821,6 +14396,55 @@ TEST_F(TimelineTimeRangeUndoTest, ResetForNewDatasetClearsUndoHistory) {
   EXPECT_THAT(timeline_.selected_time_ranges(), IsEmpty());
 }
 
+TEST_F(TimelineTimeRangeUndoTest,
+       RestoreAndRemoveClearUndoRedoOnlyWhenMutating) {
+  timeline_.SetVisibleRange({0.0, 165.5});
+  timeline_.set_data_time_range({0.0, 165.5});
+  SimulateFrame();
+
+  DragTimeRange(10.0, 30.0);
+  DragTimeRange(50.0, 70.0);
+  ASSERT_EQ(timeline_.selected_time_ranges().size(), 2);
+  ASSERT_TRUE(timeline_.UndoSelectedTimeRangeEdit());
+  const TimeRange first = timeline_.selected_time_ranges()[0];
+
+  // Duplicate restore and non-matching remove preserve undo/redo history.
+  EXPECT_FALSE(timeline_.RestoreSelectedTimeRange(first));
+  EXPECT_FALSE(timeline_.RemoveSelectedTimeRangeByBounds({90.0, 100.0}));
+  EXPECT_TRUE(timeline_.RedoSelectedTimeRangeEdit());
+  ASSERT_TRUE(timeline_.UndoSelectedTimeRangeEdit());
+
+  // Mutating restore clears both undo and redo stacks.
+  EXPECT_TRUE(timeline_.RestoreSelectedTimeRange({80.0, 100.0}));
+  EXPECT_FALSE(timeline_.UndoSelectedTimeRangeEdit());
+  EXPECT_FALSE(timeline_.RedoSelectedTimeRangeEdit());
+
+  // Re-seed undo/redo and verify mutating remove clears both stacks.
+  DragTimeRange(110.0, 120.0);
+  DragTimeRange(130.0, 140.0);
+  ASSERT_TRUE(timeline_.UndoSelectedTimeRangeEdit());
+  EXPECT_TRUE(timeline_.RemoveSelectedTimeRangeByBounds({80.0, 100.0}));
+  EXPECT_FALSE(timeline_.UndoSelectedTimeRangeEdit());
+  EXPECT_FALSE(timeline_.RedoSelectedTimeRangeEdit());
+
+  // Active edge resize: matches original_range, ignores transient drag preview.
+  const float row_y = kRulerHeight + 10.0f;
+  ImGuiIO& io = ImGui::GetIO();
+  io.AddMousePosEvent(TimeToX(first.end()), row_y);
+  SimulateFrame();
+  io.AddMouseButtonEvent(0, true);
+  SimulateFrame();
+  io.AddMousePosEvent(TimeToX(first.end() + 10.0), row_y);
+  SimulateFrame();
+  const TimeRange transient = timeline_.selected_time_ranges()[0];
+  ASSERT_GT(std::abs(transient.end() - first.end()), 1.0);
+  EXPECT_FALSE(timeline_.RemoveSelectedTimeRangeByBounds(transient));
+  EXPECT_FALSE(timeline_.RestoreSelectedTimeRange(first));
+  EXPECT_TRUE(timeline_.RemoveSelectedTimeRangeByBounds(first));
+  io.AddMouseButtonEvent(0, false);
+  SimulateFrame();
+}
+
 TEST_F(TimelineTimeRangeUndoTest, CtrlAndCmdZUndoLastTimeRangeEdit) {
   timeline_.SetVisibleRange({0.0, 165.5});
   timeline_.set_data_time_range({0.0, 165.5});
@@ -14226,6 +14850,498 @@ TEST_F(TimelineTimeRangeUndoTest, CtrlShiftZAndCtrlYRedoTimeRangeEdit) {
   ASSERT_THAT(timeline_.selected_time_ranges(), ElementsAre(first));
   press_chord({ImGuiMod_Ctrl, ImGuiKey_Y});
   EXPECT_THAT(timeline_.selected_time_ranges(), ElementsAre(first, second));
+}
+
+TEST_F(TimelineTimeRangeUndoTest,
+       SilentRangeAndBookmarkSettersReplaceWithoutEmittingEvents) {
+  SetThreadWithEvent(/*start=*/0.0, /*duration=*/100.0);
+  timeline_.set_bookmarks_enabled(false);
+  timeline_.SetBookmarksSilent({20.0});
+  EXPECT_TRUE(timeline_.bookmarks().empty());
+
+  timeline_.set_bookmarks_enabled(true);
+  // Seed prior ranges via user drag actions so both undo and redo stacks are
+  // non-empty before verifying replacement and stack clearing.
+  timeline_.SetVisibleRange({0.0, 100.0});
+  timeline_.set_data_time_range({0.0, 100.0});
+  SimulateFrame();
+  DragTimeRange(10.0, 20.0);
+  DragTimeRange(30.0, 40.0);
+  ASSERT_TRUE(timeline_.UndoSelectedTimeRangeEdit());
+  ASSERT_EQ(timeline_.selected_time_ranges().size(), 1);
+  timeline_.AddBookmark(5.0);
+  ASSERT_THAT(timeline_.bookmarks(), ElementsAre(5.0));
+
+  int emitted_events = 0;
+  int redraw_calls = 0;
+  timeline_.set_event_callback([&](absl::string_view type, const EventData&) {
+    if (type == kSelectedTimeRangesChanged || type == kBookmarksChanged) {
+      ++emitted_events;
+    }
+  });
+  timeline_.set_redraw_callback([&]() { ++redraw_calls; });
+
+  timeline_.SetSelectedTimeRangesSilent(
+      {{10.0, 30.0},
+       {50.0, 70.0},
+       {5.0, 5.0},
+       {0.0, std::numeric_limits<double>::infinity()},
+       {std::numeric_limits<double>::quiet_NaN(), 20.0}});
+  EXPECT_THAT(timeline_.selected_time_ranges(),
+              ElementsAre(TimeRange{10.0, 30.0}, TimeRange{50.0, 70.0}));
+  EXPECT_FALSE(timeline_.UndoSelectedTimeRangeEdit());
+  EXPECT_FALSE(timeline_.RedoSelectedTimeRangeEdit());
+  EXPECT_GT(redraw_calls, 0);
+
+  const int redraws_before_bookmarks = redraw_calls;
+  timeline_.SetBookmarksSilent({90.0, 20.0, 20.0 + 1e-7,
+                                std::numeric_limits<double>::quiet_NaN(),
+                                std::numeric_limits<double>::infinity()});
+  EXPECT_THAT(timeline_.bookmarks(), ElementsAre(20.0, 90.0));
+  EXPECT_GT(redraw_calls, redraws_before_bookmarks);
+  EXPECT_EQ(emitted_events, 0);
+
+  // Disabling canvas undo/redo clears existing history and stops
+  // Timeline::HandleKeyboard from cancelling an active edge resize via Ctrl+Z
+  // or recording time-range undo history.
+  timeline_.SetSelectedTimeRangesSilent({});
+  DragTimeRange(10.0, 20.0);
+  DragTimeRange(30.0, 40.0);
+  ASSERT_TRUE(timeline_.UndoSelectedTimeRangeEdit());
+  timeline_.set_canvas_undo_redo_enabled(false);
+  EXPECT_FALSE(timeline_.UndoSelectedTimeRangeEdit());
+  EXPECT_FALSE(timeline_.RedoSelectedTimeRangeEdit());
+  timeline_.SetBookmarksSilent({});
+  SetThreadWithEvent(/*start=*/0.0, /*duration=*/100.0);
+  const float row_y = SelectTimeRangeAndGetFirstRowY();
+  timeline_.SetSelectedTimeRangesSilent({{5.0, 25.0}});
+  SimulateFrame();
+  ImGuiIO& io = ImGui::GetIO();
+  io.AddMousePosEvent(TimeToX(25.0), row_y);
+  SimulateFrame();
+  io.AddMouseButtonEvent(0, true);
+  SimulateFrame();
+  io.AddMousePosEvent(TimeToX(60.0), row_y);
+  SimulateFrame();
+  ASSERT_NEAR(timeline_.selected_time_ranges()[0].end(), 60.0, 1e-3);
+  io.AddKeyEvent(ImGuiMod_Ctrl, true);
+  io.AddKeyEvent(ImGuiKey_Z, true);
+  SimulateFrame();
+  io.AddKeyEvent(ImGuiKey_Z, false);
+  io.AddKeyEvent(ImGuiMod_Ctrl, false);
+  SimulateFrame();
+  EXPECT_NEAR(timeline_.selected_time_ranges()[0].end(), 60.0, 1e-3);
+  io.AddMouseButtonEvent(0, false);
+  SimulateFrame();
+  EXPECT_NEAR(timeline_.selected_time_ranges()[0].end(), 60.0, 1e-3);
+  EXPECT_FALSE(timeline_.UndoSelectedTimeRangeEdit());
+
+  // SetSelectedTimeRangesSilent during an active edge resize cancels the drag.
+  timeline_.SetSelectedTimeRangesSilent({{5.0, 25.0}});
+  SimulateFrame();
+  io.AddMousePosEvent(TimeToX(25.0), row_y);
+  SimulateFrame();
+  io.AddMouseButtonEvent(0, true);
+  SimulateFrame();
+  io.AddMousePosEvent(TimeToX(45.0), row_y);
+  SimulateFrame();
+  timeline_.SetSelectedTimeRangesSilent({{10.0, 30.0}});
+  io.AddMousePosEvent(TimeToX(80.0), row_y);
+  SimulateFrame();
+  io.AddMouseButtonEvent(0, false);
+  SimulateFrame();
+  EXPECT_THAT(timeline_.selected_time_ranges(),
+              ElementsAre(TimeRange{10.0, 30.0}));
+
+  // SetSelectedTimeRangesSilent during an in-progress range draw cancels it.
+  timeline_.set_mouse_mode(MouseMode::kTiming);
+  io.AddMousePosEvent(TimeToX(15.0), row_y);
+  SimulateFrame();
+  io.AddMouseButtonEvent(0, true);
+  SimulateFrame();
+  io.AddMousePosEvent(TimeToX(35.0), row_y);
+  SimulateFrame();
+  timeline_.SetSelectedTimeRangesSilent({{50.0, 70.0}});
+  io.AddMousePosEvent(TimeToX(85.0), row_y);
+  SimulateFrame();
+  io.AddMouseButtonEvent(0, false);
+  SimulateFrame();
+  EXPECT_THAT(timeline_.selected_time_ranges(),
+              ElementsAre(TimeRange{50.0, 70.0}));
+}
+TEST_F(TimelineTimeRangeUndoTest,
+       CancelActiveTimeRangeResizeRevertsChangedResizeAndEndsDrag) {
+  SetThreadWithEvent(/*start=*/0.0, /*duration=*/100.0);
+  const float row_y = SelectTimeRangeAndGetFirstRowY();
+  int redraw_calls = 0;
+  timeline_.set_redraw_callback([&]() { ++redraw_calls; });
+
+  // Returns false when no resize is active.
+  EXPECT_FALSE(timeline_.CancelActiveTimeRangeResize());
+  EXPECT_EQ(redraw_calls, 0);
+
+  // Active resize with changed bounds reverts range, ends drag, and redraws.
+  ImGuiIO& io = ImGui::GetIO();
+  io.AddMousePosEvent(TimeToX(25.0), row_y);
+  SimulateFrame();
+  io.AddMouseButtonEvent(0, true);
+  SimulateFrame();
+  io.AddMousePosEvent(TimeToX(60.0), row_y);
+  SimulateFrame();
+  ASSERT_NEAR(timeline_.selected_time_ranges()[0].end(), 60.0, 1e-3);
+
+  const int redraws_before_cancel = redraw_calls;
+  EXPECT_TRUE(timeline_.CancelActiveTimeRangeResize());
+  EXPECT_GT(redraw_calls, redraws_before_cancel);
+  EXPECT_THAT(timeline_.selected_time_ranges(),
+              ElementsAre(TimeRange{5.0, 25.0}));
+  // Drag is ended: moving the mouse while button stays down no longer resizes.
+  io.AddMousePosEvent(TimeToX(70.0), row_y);
+  SimulateFrame();
+  io.AddMouseButtonEvent(0, false);
+  SimulateFrame();
+  EXPECT_THAT(timeline_.selected_time_ranges(),
+              ElementsAre(TimeRange{5.0, 25.0}));
+
+  // Active resize whose bounds still match the original returns false yet ends
+  // the drag.
+  io.AddMousePosEvent(TimeToX(25.0), row_y);
+  SimulateFrame();
+  io.AddMouseButtonEvent(0, true);
+  SimulateFrame();
+  EXPECT_FALSE(timeline_.CancelActiveTimeRangeResize());
+  io.AddMousePosEvent(TimeToX(75.0), row_y);
+  SimulateFrame();
+  io.AddMouseButtonEvent(0, false);
+  SimulateFrame();
+  EXPECT_THAT(timeline_.selected_time_ranges(),
+              ElementsAre(TimeRange{5.0, 25.0}));
+}
+
+TEST(TimelineTest, FormatOverlayPillTextNormalizesWhitespaceAndUtf8Truncation) {
+  struct PillTextAccess : public Timeline {
+    using Timeline::FormatOverlayPillText;
+  };
+  EXPECT_EQ(PillTextAccess::FormatOverlayPillText("", "10 ms"), "10 ms");
+  EXPECT_EQ(PillTextAccess::FormatOverlayPillText("  \t\r\n  ", "10 ms"),
+            "10 ms");
+  EXPECT_EQ(
+      PillTextAccess::FormatOverlayPillText("  AllReduce\n\t stall  ", "10 ms"),
+      "AllReduce stall \xC2\xB7 10 ms");
+  // Truncates at kMaxOverlayCanvasLabelChars (24) UTF-8 code points cleanly.
+  EXPECT_EQ(PillTextAccess::FormatOverlayPillText(
+                "123456789012345678901234567890", "5 ms"),
+            "123456789012345678901234... \xC2\xB7 5 ms");
+  // Multi-byte UTF-8 characters (25 two-byte chars) are not split mid-sequence.
+  const std::string twenty_five_e_acute =
+      "\xC3\xA9\xC3\xA9\xC3\xA9\xC3\xA9\xC3\xA9"
+      "\xC3\xA9\xC3\xA9\xC3\xA9\xC3\xA9\xC3\xA9"
+      "\xC3\xA9\xC3\xA9\xC3\xA9\xC3\xA9\xC3\xA9"
+      "\xC3\xA9\xC3\xA9\xC3\xA9\xC3\xA9\xC3\xA9"
+      "\xC3\xA9\xC3\xA9\xC3\xA9\xC3\xA9\xC3\xA9";
+  const std::string twenty_four_e_acute = twenty_five_e_acute.substr(0, 48);
+  EXPECT_EQ(PillTextAccess::FormatOverlayPillText(twenty_five_e_acute, "2 ms"),
+            absl::StrCat(twenty_four_e_acute, "... \xC2\xB7 2 ms"));
+}
+
+TEST(TimelineTest, FitOverlayPillTextShrinksOnUtf8BoundariesAndFallsBack) {
+  class FixedWidthTimeline : public Timeline {
+   public:
+    using Timeline::FitOverlayPillText;
+    using Timeline::Timeline;
+
+   protected:
+    // Each UTF-8 code point renders as 10 px wide for deterministic fitting.
+    ImVec2 GetTextSize(absl::string_view text) const override {
+      int code_points = 0;
+      for (unsigned char c : text) {
+        if ((c & 0xC0) != 0x80) ++code_points;
+      }
+      return ImVec2(static_cast<float>(code_points) * 10.0f, 12.0f);
+    }
+  };
+  ColorPalette palette = ColorPalette::Default();
+  FixedWidthTimeline timeline(palette);
+
+  // Full label + separator + time fits easily when max_text_width is generous.
+  EXPECT_EQ(timeline.FitOverlayPillText("Warmup", "5 ms", 200.0f),
+            "Warmup \xC2\xB7 5 ms");
+
+  // Constraining width shrinks on UTF-8 code-point boundaries and strips
+  // trailing spaces / prior ellipsis. "caf\xC3\xA9... \xC2\xB7 5 ms" = 14 cp = 140 px.
+  EXPECT_EQ(timeline.FitOverlayPillText("caf\xC3\xA9 stall...", "5 ms", 145.0f),
+            "caf\xC3\xA9... \xC2\xB7 5 ms");
+
+  // When even a 1-char prefix + "... \xC2\xB7 5 ms" (11 cp = 110 px) cannot fit,
+  // falls back to bare time_text.
+  EXPECT_EQ(timeline.FitOverlayPillText("Warmup", "5 ms", 80.0f), "5 ms");
+}
+
+TEST_F(RealTimelineImGuiFixture,
+       DrawBookmarksRendersBelowRulerFlipsNearRightEdgeStaggersAndCloses) {
+  timeline_.set_bookmarks_enabled(true);
+  timeline_.set_data_time_range({0.0, 100.0});
+  timeline_.SetVisibleRange({0.0, 100.0});
+  timeline_.SetBookmarksSilent({20.0, 21.0, 98.0});
+  timeline_.SetBookmarkLabels(
+      {{20.0, "First"}, {21.0, "Second"}, {98.0, "Edge"}});
+
+  ImGui::NewFrame();
+  timeline_.Draw();
+  ImDrawList* overlay = GetSelectionOverlayDrawList();
+  ASSERT_NE(overlay, nullptr);
+
+  // Collect all bookmark-colored pill bounding rects rendered below the ruler.
+  // Exclude the tall vertical bookmark lines (height > 60 px) by grouping
+  // contiguous short bookmark-colored triangles from IdxBuffer.
+  std::vector<ImRect> pill_rects;
+  const ImU32 bookmark_rgb = kBookmarkColor & 0x00FFFFFF;
+  std::optional<ImRect> current_pill;
+  auto flush_pill = [&]() {
+    if (current_pill.has_value() && current_pill->GetWidth() > 10.0f &&
+        current_pill->GetHeight() > 10.0f) {
+      pill_rects.push_back(*current_pill);
+    }
+    current_pill.reset();
+  };
+  for (int t = 0; t + 2 < overlay->IdxBuffer.Size; t += 3) {
+    const ImDrawVert& v0 = overlay->VtxBuffer[overlay->IdxBuffer[t]];
+    const ImDrawVert& v1 = overlay->VtxBuffer[overlay->IdxBuffer[t + 1]];
+    const ImDrawVert& v2 = overlay->VtxBuffer[overlay->IdxBuffer[t + 2]];
+    const bool is_bm = (v0.col & 0x00FFFFFF) == bookmark_rgb &&
+                       (v1.col & 0x00FFFFFF) == bookmark_rgb &&
+                       (v2.col & 0x00FFFFFF) == bookmark_rgb;
+    if (!is_bm) {
+      flush_pill();
+      continue;
+    }
+    const float tri_min_x = std::min({v0.pos.x, v1.pos.x, v2.pos.x});
+    const float tri_max_x = std::max({v0.pos.x, v1.pos.x, v2.pos.x});
+    const float tri_min_y = std::min({v0.pos.y, v1.pos.y, v2.pos.y});
+    const float tri_max_y = std::max({v0.pos.y, v1.pos.y, v2.pos.y});
+    // Skip tall vertical bookmark line triangles.
+    if (tri_max_y - tri_min_y > 60.0f) {
+      flush_pill();
+      continue;
+    }
+    const ImRect tri_rect(ImVec2(tri_min_x, tri_min_y),
+                          ImVec2(tri_max_x, tri_max_y));
+    if (current_pill.has_value()) {
+      current_pill->Add(tri_rect);
+    } else {
+      current_pill = tri_rect;
+    }
+  }
+  flush_pill();
+  ImGui::EndFrame();
+
+  ASSERT_GE(pill_rects.size(), 3);
+  for (const ImRect& r : pill_rects) {
+    EXPECT_GE(r.Min.y, kRulerHeight - 1.0f);
+  }
+  // Overlapping pills at 20.0 and 21.0 stagger onto distinct vertical rows.
+  EXPECT_GT(pill_rects[1].Min.y, pill_rects[0].Min.y + 5.0f);
+  // Bookmark near the right edge (98.0) flips its pill to the left of its line.
+  const float edge_x =
+      GetTimelineStartX() +
+      98.0f * static_cast<float>(timeline_.px_per_time_unit());
+  EXPECT_LT(pill_rects.back().Max.x, edge_x + 2.0f);
+
+  // Clicking the first bookmark pill's close button deletes it without panning.
+  const TimeRange range_before = timeline_.visible_range_target();
+  const ImVec2 close_center(
+      pill_rects[0].Max.x - kOverlayPillPaddingX - kCloseButtonSize * 0.5f,
+      pill_rects[0].GetCenter().y);
+  ImGui::GetIO().MousePos = close_center;
+  SimulateFrame();
+  ImGui::GetIO().MouseDown[0] = true;
+  SimulateFrame();
+  ImGui::GetIO().MouseDown[0] = false;
+  SimulateFrame();
+
+  EXPECT_THAT(timeline_.bookmarks(), ElementsAre(21.0, 98.0));
+  EXPECT_EQ(timeline_.visible_range_target(), range_before);
+}
+
+TEST(TimelineTest, GetDeleteButtonLayoutRequiresFullPillWidth) {
+  ColorPalette palette = ColorPalette::Default();
+  Timeline timeline(palette);
+  const ImVec2 text_size(50.0f, 14.0f);
+  const ImVec2 text_pos(100.0f, 200.0f);
+  // Width 60 > text_size.x (50) but < full pill width (50 + pad + close + 2*padX).
+  const ImRect narrow_rect(100.0f, 0.0f, 160.0f, 300.0f);
+  const ImRect full_rect(0.0f, 0.0f, 300.0f, 300.0f);
+
+  auto layout = timeline.GetDeleteButtonLayout(text_size, text_pos, narrow_rect,
+                                               full_rect);
+  EXPECT_FALSE(layout.text_fits);
+  EXPECT_FLOAT_EQ(layout.button_pos.x,
+                  narrow_rect.GetCenter().x - kCloseButtonSize / 2.0f);
+}
+
+TEST_F(TimelineTimeRangeUndoTest,
+       TimeRangeAndBookmarkLabelsMatchAndSurviveEdgeResize) {
+  SetThreadWithEvent(/*start=*/0.0, /*duration=*/100.0);
+  const float row_y = SelectTimeRangeAndGetFirstRowY();
+  timeline_.set_bookmarks_enabled(true);
+  timeline_.AddBookmark(40.0);
+
+  timeline_.SetSelectedTimeRangeLabels({{{5.0, 25.0}, "AllReduce stall"}});
+  timeline_.SetBookmarkLabels({{40.0, "Step start"}});
+  EXPECT_EQ(timeline_.GetSelectedTimeRangeLabel({5.0, 25.0}),
+            "AllReduce stall");
+  EXPECT_EQ(timeline_.GetBookmarkLabel(40.0), "Step start");
+
+  // Resizing the end edge actually moves the range and preserves its label.
+  PressMoveRelease(
+      {ImVec2(TimeToX(25.0), row_y), ImVec2(TimeToX(60.0), row_y)});
+  ASSERT_EQ(timeline_.selected_time_ranges().size(), 1);
+  const TimeRange resized = timeline_.selected_time_ranges()[0];
+  EXPECT_GT(resized.end(), 50.0);
+  EXPECT_EQ(timeline_.GetSelectedTimeRangeLabel({5.0, 25.0}), "");
+  EXPECT_EQ(timeline_.GetSelectedTimeRangeLabel(resized), "AllReduce stall");
+
+  // Undoing and redoing the resize restores the label with the range bounds.
+  EXPECT_TRUE(timeline_.UndoSelectedTimeRangeEdit());
+  ASSERT_EQ(timeline_.selected_time_ranges().size(), 1);
+  EXPECT_EQ(timeline_.GetSelectedTimeRangeLabel({5.0, 25.0}),
+            "AllReduce stall");
+  EXPECT_TRUE(timeline_.RedoSelectedTimeRangeEdit());
+  EXPECT_EQ(timeline_.GetSelectedTimeRangeLabel(resized), "AllReduce stall");
+
+  // Removing a bookmark prunes its label.
+  timeline_.RemoveBookmark(40.0);
+  EXPECT_EQ(timeline_.GetBookmarkLabel(40.0), "");
+
+  // ResetForNewDataset clears canvas labels for both ranges and bookmarks.
+  timeline_.AddBookmark(55.0);
+  timeline_.SetBookmarkLabels({{55.0, "Before reset"}});
+  ASSERT_EQ(timeline_.GetBookmarkLabel(55.0), "Before reset");
+  timeline_.ResetForNewDataset();
+  EXPECT_EQ(timeline_.GetSelectedTimeRangeLabel(resized), "");
+  EXPECT_EQ(timeline_.GetBookmarkLabel(55.0), "");
+}
+
+TEST_F(TimelineTimeRangeUndoTest,
+       ClickingCanvasTimeRangeOrBookmarkPillEmitsEditAnnotationLabel) {
+  SetThreadWithEvent(/*start=*/0.0, /*duration=*/165.5);
+  timeline_.SetVisibleRange({0.0, 165.5});
+  timeline_.set_data_time_range({0.0, 165.5});
+  timeline_.AddSelectedTimeRange({20.0, 60.0});
+  timeline_.SetSelectedTimeRangeLabels({{{20.0, 60.0}, "Stall"}});
+  timeline_.set_bookmarks_enabled(true);
+  timeline_.AddBookmark(80.0);
+  timeline_.SetBookmarkLabels({{80.0, "Peak"}});
+
+  std::vector<EventData> edit_events;
+  int selected_events = 0;
+  timeline_.set_event_callback(
+      [&](absl::string_view type, const EventData& payload) {
+        if (type == kEditAnnotationLabel) {
+          edit_events.push_back(payload);
+        } else if (type == kEventSelected) {
+          ++selected_events;
+        }
+      });
+
+  SimulateFrame();
+  const float pill_y = kRulerHeight + kSelectedTimeRangeTextTopPadding + 6.0f;
+  ImGuiIO& io = ImGui::GetIO();
+
+  // Disabled by default: clicking the pill does not emit edit_annotation_label.
+  io.AddMousePosEvent(TimeToX(40.0), pill_y);
+  SimulateFrame();
+  io.AddMouseButtonEvent(0, true);
+  SimulateFrame();
+  io.AddMouseButtonEvent(0, false);
+  SimulateFrame();
+  EXPECT_TRUE(edit_events.empty());
+
+  // Enable annotation label editing, clear prior selection by clicking empty
+  // canvas, and reset selection count so Ctrl+Click click-through is caught.
+  timeline_.set_annotation_label_editing_enabled(true);
+  io.AddMousePosEvent(TimeToX(95.0), kRulerHeight + 120.0f);
+  SimulateFrame();
+  io.AddMouseButtonEvent(0, true);
+  SimulateFrame();
+  io.AddMouseButtonEvent(0, false);
+  SimulateFrame();
+  ASSERT_EQ(timeline_.selected_event_index(), -1);
+  selected_events = 0;
+
+  // Modifier-click (Ctrl+Click) must NOT emit edit_annotation_label or select
+  // the underlying event.
+  io.AddKeyEvent(ImGuiMod_Ctrl, true);
+  io.AddMousePosEvent(TimeToX(40.0), pill_y);
+  SimulateFrame();
+  io.AddMouseButtonEvent(0, true);
+  SimulateFrame();
+  io.AddMouseButtonEvent(0, false);
+  SimulateFrame();
+  io.AddKeyEvent(ImGuiMod_Ctrl, false);
+  SimulateFrame();
+  EXPECT_TRUE(edit_events.empty());
+  EXPECT_EQ(selected_events, 0);
+  EXPECT_EQ(timeline_.selected_event_index(), -1);
+
+  // Unmodified click emits edit_annotation_label on release (not press) and
+  // suppresses underlying event selection.
+  io.AddMousePosEvent(TimeToX(40.0), pill_y);
+  SimulateFrame();
+  io.AddMouseButtonEvent(0, true);
+  SimulateFrame();
+  EXPECT_TRUE(edit_events.empty());
+  io.AddMouseButtonEvent(0, false);
+  SimulateFrame();
+
+  ASSERT_EQ(edit_events.size(), 1);
+  EXPECT_EQ(std::any_cast<std::string>(
+                edit_events[0].at(std::string(kEditAnnotationKind))),
+            "time_range");
+  EXPECT_DOUBLE_EQ(std::any_cast<double>(edit_events[0].at(
+                       std::string(kSelectedTimeRangeStart))),
+                   20.0);
+  EXPECT_DOUBLE_EQ(std::any_cast<double>(edit_events[0].at(
+                       std::string(kSelectedTimeRangeEnd))),
+                   60.0);
+  EXPECT_EQ(std::any_cast<std::string>(
+                edit_events[0].at(std::string(kEditAnnotationLabelText))),
+            "Stall");
+  EXPECT_GT(std::any_cast<double>(
+                edit_events[0].at(std::string(kEditAnnotationScreenX))),
+            0.0);
+  EXPECT_GE(std::any_cast<double>(
+                edit_events[0].at(std::string(kEditAnnotationScreenY))),
+            kRulerHeight);
+  EXPECT_EQ(selected_events, 0);
+  // Clicking the label must not delete the time range.
+  EXPECT_EQ(timeline_.selected_time_ranges().size(), 1);
+
+  // Click the Bookmark pill text just right of 80.0 below the ruler.
+  io.AddMousePosEvent(TimeToX(80.0) + 18.0f, pill_y);
+  SimulateFrame();
+  io.AddMouseButtonEvent(0, true);
+  SimulateFrame();
+  io.AddMouseButtonEvent(0, false);
+  SimulateFrame();
+
+  ASSERT_EQ(edit_events.size(), 2);
+  EXPECT_EQ(std::any_cast<std::string>(
+                edit_events[1].at(std::string(kEditAnnotationKind))),
+            "bookmark");
+  EXPECT_DOUBLE_EQ(
+      std::any_cast<double>(edit_events[1].at(std::string(kBookmarkTime))),
+      80.0);
+  EXPECT_EQ(std::any_cast<std::string>(
+                edit_events[1].at(std::string(kEditAnnotationLabelText))),
+            "Peak");
+  EXPECT_GT(std::any_cast<double>(
+                edit_events[1].at(std::string(kEditAnnotationScreenX))),
+            0.0);
+  EXPECT_GE(std::any_cast<double>(
+                edit_events[1].at(std::string(kEditAnnotationScreenY))),
+            kRulerHeight);
+  EXPECT_EQ(timeline_.bookmarks().size(), 1);
 }
 
 TEST_F(TimelineTimeRangeUndoTest,
@@ -21170,6 +22286,344 @@ std::string CssHex(ImU32 color) {
   return absl::StrCat("#", absl::Hex(color & 0xFF, absl::kZeroPad2),
                       absl::Hex((color >> 8) & 0xFF, absl::kZeroPad2),
                       absl::Hex((color >> 16) & 0xFF, absl::kZeroPad2));
+}
+
+TEST(TimelineTest, MinimapScopedDeferAndMidStreamScheduleDeferral) {
+  ColorPalette palette = ColorPalette::Default();
+  Timeline timeline(palette);
+  timeline.set_minimap_enabled(true);
+  int minimap_updates = 0;
+  int schedule_rebuilds = 0;
+  timeline.set_event_callback(
+      [&](absl::string_view type, const EventData& detail) {
+        if (type == kMinimapUpdated) {
+          ++minimap_updates;
+          if (detail.contains("lanes")) {
+            ++schedule_rebuilds;
+          }
+        }
+      });
+
+  auto make_data = [](double extra_end) {
+    return BuildMinimapTestData(
+        {{.type = Group::Type::kFlame,
+          .name = "TPU:0",
+          .start_level = 0,
+          .nesting_level = 0,
+          .expanded = true}},
+        {{{"op1", 0.0, 200.0}, {"op2", 200.0, extra_end}}});
+  };
+
+  // ScopedMinimapSyncDefer coalesces data + range updates into a single emit.
+  timeline.set_is_incremental_loading(true);
+  {
+    Timeline::ScopedMinimapSyncDefer defer(timeline);
+    timeline.set_data_time_range({0.0, 1000.0});
+    timeline.set_fetched_data_time_range({0.0, 1000.0});
+    timeline.SetTimelineData(make_data(300.0));
+    timeline.SetVisibleRange({0.0, 1000.0});
+    EXPECT_EQ(minimap_updates, 0);
+  }
+  EXPECT_EQ(minimap_updates, 1);
+  EXPECT_EQ(schedule_rebuilds, 1);
+
+  // Subsequent mid-stream flushes with unchanged bounds defer schedule rebuilds
+  // while still allowing lightweight viewport updates.
+  {
+    Timeline::ScopedMinimapSyncDefer defer(timeline);
+    timeline.UpdateTimelineData([&] { return make_data(600.0); });
+    timeline.SetVisibleRange({100.0, 900.0});
+  }
+  EXPECT_EQ(schedule_rebuilds, 1);
+
+  // Completing incremental loading flushes the deferred schedule rebuild once.
+  timeline.set_is_incremental_loading(false);
+  EXPECT_EQ(schedule_rebuilds, 2);
+}
+
+TEST(TimelineTest, MinimapPaletteChangeDeferredOnPartialFetchAndResetClears) {
+  ColorPalette palette = ColorPalette::Default();
+  Timeline timeline(palette);
+  timeline.set_minimap_enabled(true);
+  timeline.set_is_incremental_loading(false);
+  std::vector<EventData> updates;
+  timeline.set_event_callback(
+      [&](absl::string_view type, const EventData& detail) {
+        if (type == kMinimapUpdated) {
+          updates.push_back(detail);
+        }
+      });
+
+  {
+    Timeline::ScopedMinimapSyncDefer defer(timeline);
+    timeline.set_data_time_range({0.0, 1000.0});
+    timeline.set_fetched_data_time_range({0.0, 1000.0});
+    timeline.SetTimelineData(BuildMinimapTestData(
+        {{.type = Group::Type::kFlame,
+          .name = "TPU:0",
+          .start_level = 0,
+          .nesting_level = 0,
+          .expanded = true}},
+        {{{"op1", 0.0, 500.0}}}));
+    timeline.SetVisibleRange({0.0, 1000.0});
+  }
+  ASSERT_FALSE(updates.empty());
+  EXPECT_TRUE(updates.back().contains("lanes"));
+  updates.clear();
+
+  // Partial fetch (<80% of full range): palette change defers schedule rebuild.
+  timeline.set_fetched_data_time_range({0.0, 200.0});
+  ASSERT_TRUE(palette.FromPreset("Dracula").ok());
+  timeline.SetVisibleRange({0.0, 200.0});
+  ASSERT_FALSE(updates.empty());
+  EXPECT_FALSE(updates.back().contains("lanes"));
+  updates.clear();
+
+  // Once full range is fetched again, the deferred palette rebuild runs.
+  timeline.set_fetched_data_time_range({0.0, 1000.0});
+  timeline.SetVisibleRange({0.0, 1000.0});
+  ASSERT_FALSE(updates.empty());
+  EXPECT_TRUE(updates.back().contains("lanes"));
+  updates.clear();
+
+  // ResetForNewDataset zeroes bounds and emits a (0, 0, 0, 0) clear payload.
+  timeline.ResetForNewDataset();
+  ASSERT_EQ(updates.size(), 1);
+  EXPECT_EQ(std::any_cast<double>(updates.back().at("dataStartUs")), 0.0);
+  EXPECT_EQ(std::any_cast<double>(updates.back().at("dataEndUs")), 0.0);
+  EXPECT_EQ(std::any_cast<double>(updates.back().at("visibleStartUs")), 0.0);
+  EXPECT_EQ(std::any_cast<double>(updates.back().at("visibleEndUs")), 0.0);
+}
+
+TEST(TimelineTest, MinimapStridedSamplingCoversOver4096EventsPerLevel) {
+  ColorPalette palette = ColorPalette::Default();
+  Timeline timeline(palette);
+  timeline.set_minimap_enabled(true);
+  std::vector<std::tuple<std::string, double, double>> dense_level;
+  dense_level.reserve(5002);
+  for (int i = 0; i < 5001; ++i) {
+    dense_level.push_back({"op", static_cast<double>(i), 0.8});
+  }
+  // Place a long span at odd index 5001 after the dense burst so index-based
+  // striding (stride = 2) would drop it.
+  dense_level.push_back({"long_op", 5001.0, 200000.0});
+  FlameChartTimelineData data = BuildMinimapTestData(
+      {{.type = Group::Type::kFlame,
+        .name = "TPU:0",
+        .start_level = 0,
+        .nesting_level = 0,
+        .expanded = true}},
+      {dense_level});
+
+  const std::vector<EventData> updates =
+      CaptureMinimapUpdates(timeline, std::move(data), {0.0, 205000.0});
+  ASSERT_FALSE(updates.empty());
+  const auto it = absl::c_find_if(updates, [](const EventData& u) {
+    return u.contains("lanes") && u.contains("bins");
+  });
+  ASSERT_NE(it, updates.end());
+  const auto& lanes =
+      std::any_cast<const std::vector<EventData>&>(it->at("lanes"));
+  ASSERT_FALSE(lanes.empty());
+  const auto& cells =
+      std::any_cast<const std::vector<std::string>&>(lanes[0].at("cells"));
+  ASSERT_FALSE(cells.empty());
+  // The last cell sits well inside the 200 ms tail span and must be non-empty.
+  EXPECT_FALSE(cells.back().empty());
+}
+
+TEST(TimelineTest, MinimapKeepsOverviewOnEmptyZoomedRefetch) {
+  ColorPalette palette = ColorPalette::Default();
+  Timeline timeline(palette);
+  timeline.set_minimap_enabled(true);
+  FlameChartTimelineData overview = BuildMinimapTestData(
+      {{.type = Group::Type::kFlame,
+        .name = "TPU:0",
+        .start_level = 0,
+        .nesting_level = 0,
+        .expanded = true}},
+      {{{"op", 10.0, 90.0}}});
+
+  std::vector<EventData> updates;
+  timeline.set_event_callback(
+      [&](absl::string_view type, const EventData& detail) {
+        if (type == kMinimapUpdated) {
+          updates.push_back(detail);
+        }
+      });
+
+  timeline.set_data_time_range({0.0, 100.0});
+  timeline.set_fetched_data_time_range({0.0, 100.0});
+  timeline.SetTimelineData(std::move(overview));
+  timeline.set_is_incremental_loading(false);
+  timeline.MarkCurrentDataAsFullOverview();
+  ASSERT_FALSE(updates.empty());
+
+  // Zoomed refetch with no events while the saved overview is stashed must not
+  // overwrite the minimap schedule with empty lanes.
+  updates.clear();
+  timeline.PrepareForFilteredRefetch();
+  FlameChartTimelineData empty_slice;
+  empty_slice.groups.push_back({.type = Group::Type::kFlame,
+                                .name = "TPU:0",
+                                .start_level = 0,
+                                .nesting_level = 0,
+                                .expanded = true});
+  empty_slice.level_offsets = {0, 0};
+  timeline.SetTimelineData(std::move(empty_slice));
+  timeline.set_is_incremental_loading(false);
+
+  const int schedule_updates = absl::c_count_if(
+      updates, [](const EventData& u) { return u.contains("lanes"); });
+  EXPECT_EQ(schedule_updates, 0);
+
+  // Restoring the saved overview rebuilds the schedule at most once.
+  updates.clear();
+  ASSERT_TRUE(timeline.RestoreSavedFullOverview());
+  const int restore_schedule_updates = absl::c_count_if(
+      updates, [](const EventData& u) { return u.contains("lanes"); });
+  EXPECT_EQ(restore_schedule_updates, 1);
+}
+
+TEST(TimelineTest, ShowTimeRangeEmitsViewportChangedWithoutPadding) {
+  ColorPalette palette = ColorPalette::Default();
+  Timeline timeline(palette);
+  timeline.set_data_time_range({0.0, 1000.0});
+  timeline.SetVisibleRange({0.0, 1000.0});
+
+  std::vector<EventData> viewport_events;
+  timeline.set_event_callback(
+      [&](absl::string_view type, const EventData& detail) {
+        if (type == kViewportChanged) {
+          viewport_events.push_back(detail);
+        }
+      });
+
+  timeline.ShowTimeRange({100.0, 400.0});
+  EXPECT_DOUBLE_EQ(timeline.visible_range_target().start(), 100.0);
+  EXPECT_DOUBLE_EQ(timeline.visible_range_target().end(), 400.0);
+  ASSERT_EQ(viewport_events.size(), 1);
+  const auto& range_obj = std::any_cast<const EventData&>(
+      viewport_events[0].at(std::string(kViewportChangedRange)));
+  EXPECT_DOUBLE_EQ(
+      std::any_cast<double>(range_obj.at(std::string(kViewportChangedMin))),
+      100.0);
+  EXPECT_DOUBLE_EQ(
+      std::any_cast<double>(range_obj.at(std::string(kViewportChangedMax))),
+      400.0);
+}
+
+TEST_F(RealTimelineImGuiFixture, MinimapDraggingSuppressesRefetchInDraw) {
+  FlameChartTimelineData data;
+  data.groups.push_back({.type = Group::Type::kFlame,
+                         .name = "TPU:0",
+                         .start_level = 0,
+                         .nesting_level = 0,
+                         .expanded = true});
+  data.level_offsets = {0, 1};
+  data.level_event_indices = {0};
+  data.entry_names = {"op"};
+  data.entry_levels = {0};
+  data.entry_start_times = {0.0};
+  data.entry_total_times = {100.0};
+
+  int fetch_requests = 0;
+  timeline_.set_event_callback([&](absl::string_view type, const EventData&) {
+    if (type == kFetchData) ++fetch_requests;
+  });
+  timeline_.set_incremental_fetch_enabled(true);
+  timeline_.set_is_incremental_loading(false);
+  timeline_.set_full_trace_loaded(false);
+  timeline_.set_data_time_range({0.0, 10000.0});
+  timeline_.set_fetched_data_time_range({0.0, 1000.0});
+  timeline_.InitializeLastFetchRequestRange({0.0, 1000.0});
+  timeline_.SetTimelineData(std::move(data));
+  timeline_.SetVisibleRange({0.0, 1000.0});
+  SimulateFrame();
+  fetch_requests = 0;
+
+  // Move outside fetched range while dragging the minimap: refetch suppressed.
+  timeline_.set_minimap_dragging(true);
+  timeline_.SetVisibleRange({5000.0, 6000.0});
+  SimulateFrame();
+  EXPECT_EQ(fetch_requests, 0);
+
+  // Releasing the minimap drag allows the deferred refetch to fire.
+  timeline_.set_minimap_dragging(false);
+  SimulateFrame();
+  EXPECT_GE(fetch_requests, 1);
+}
+
+TEST_F(RealTimelineImGuiFixture,
+       SetTrackManagementEnabledRebuildsLayoutAndSyncsMinimapPostLoad) {
+  FlameChartTimelineData data;
+  data.groups.push_back({.type = Group::Type::kFlame,
+                         .name = "TPU:0",
+                         .start_level = 0,
+                         .nesting_level = kProcessNestingLevel,
+                         .expanded = true});
+  data.groups.push_back({.type = Group::Type::kFlame,
+                         .name = "TPU:1",
+                         .start_level = 1,
+                         .nesting_level = kProcessNestingLevel,
+                         .expanded = true});
+  data.level_offsets = {0, 1, 2};
+  data.level_event_indices = {0, 1};
+  data.entry_names = {"op0", "op1"};
+  data.entry_levels = {0, 1};
+  data.entry_start_times = {0.0, 10.0};
+  data.entry_total_times = {50.0, 50.0};
+
+  int redraws = 0;
+  int minimap_schedule_updates = 0;
+  std::vector<std::string> last_lane_names;
+  timeline_.set_redraw_callback([&] { ++redraws; });
+  timeline_.set_event_callback(
+      [&](absl::string_view type, const EventData& detail) {
+        if (type == kMinimapUpdated && detail.contains("lanes")) {
+          ++minimap_schedule_updates;
+          last_lane_names.clear();
+          const auto& lanes =
+              std::any_cast<const std::vector<EventData>&>(detail.at("lanes"));
+          for (const EventData& lane : lanes) {
+            last_lane_names.push_back(
+                std::any_cast<std::string>(lane.at("name")));
+          }
+        }
+      });
+  timeline_.set_minimap_enabled(true);
+  timeline_.set_is_incremental_loading(false);
+  timeline_.set_track_management_enabled(true);
+  timeline_.set_data_time_range({0.0, 100.0});
+  timeline_.SetTimelineData(std::move(data));
+  timeline_.SetVisibleRange({0.0, 100.0});
+  timeline_.HideTrack("TPU:0");
+  SimulateFrame();
+  const size_t rows_with_tm = timeline_.flattened_group_count_for_test();
+  ASSERT_GT(rows_with_tm, 2);
+  redraws = 0;
+  minimap_schedule_updates = 0;
+
+  // Disabling post-load rebuilds layout, syncs minimap, and triggers a redraw.
+  timeline_.SetTrackManagementEnabled(false);
+  EXPECT_FALSE(timeline_.track_management_enabled());
+  EXPECT_EQ(redraws, 1);
+  EXPECT_EQ(minimap_schedule_updates, 1);
+  EXPECT_EQ(timeline_.flattened_group_count_for_test(), 2);
+  EXPECT_THAT(last_lane_names, ::testing::ElementsAre("TPU:0", "TPU:1"));
+
+  // Calling again with the same value is a no-op.
+  timeline_.SetTrackManagementEnabled(false);
+  EXPECT_EQ(redraws, 1);
+  EXPECT_EQ(minimap_schedule_updates, 1);
+
+  // Re-enabling restores virtual section headers, syncs minimap, and redraws.
+  timeline_.SetTrackManagementEnabled(true);
+  EXPECT_TRUE(timeline_.track_management_enabled());
+  EXPECT_EQ(redraws, 2);
+  EXPECT_EQ(minimap_schedule_updates, 2);
+  EXPECT_EQ(timeline_.flattened_group_count_for_test(), rows_with_tm);
+  EXPECT_THAT(last_lane_names, ::testing::ElementsAre("TPU:1", "TPU:0"));
 }
 
 TEST(TimelineTest, MinimapScopeRowsMirrorCanvasLevelsAndMergeTinyEvents) {
@@ -33331,6 +34785,294 @@ TEST_F(RealTimelineImGuiFixture,
   ImGui::Render();
 
   EXPECT_GT(timeline_.DefaultExpandViewportHeight(), 1000.0f);
+}
+
+std::vector<TimeRange> DecodeSelectedTimeRanges(const EventData& data) {
+  const auto& list = std::any_cast<const std::vector<EventData>&>(
+      data.at(std::string(kSelectedTimeRangesList)));
+  std::vector<TimeRange> ranges;
+  ranges.reserve(list.size());
+  for (const EventData& item : list) {
+    ranges.emplace_back(std::any_cast<Microseconds>(
+                            item.at(std::string(kSelectedTimeRangeStart))),
+                        std::any_cast<Microseconds>(
+                            item.at(std::string(kSelectedTimeRangeEnd))));
+  }
+  return ranges;
+}
+
+std::vector<Microseconds> DecodeBookmarks(const EventData& data) {
+  const auto& list = std::any_cast<const std::vector<EventData>&>(
+      data.at(std::string(kBookmarksList)));
+  std::vector<Microseconds> times;
+  times.reserve(list.size());
+  for (const EventData& item : list) {
+    times.push_back(
+        std::any_cast<Microseconds>(item.at(std::string(kBookmarkTime))));
+  }
+  return times;
+}
+
+TEST_F(TimelineTimeRangeUndoTest,
+       EmitsSelectedTimeRangesChangedOnAddUndoRedoClearToggleAndReset) {
+  std::vector<std::vector<TimeRange>> emitted;
+  timeline_.set_event_callback(
+      [&](absl::string_view type, const EventData& data) {
+        if (type != kSelectedTimeRangesChanged) return;
+        emitted.push_back(DecodeSelectedTimeRanges(data));
+      });
+
+  timeline_.SetVisibleRange({0.0, 165.5});
+  timeline_.set_data_time_range({0.0, 165.5});
+  SimulateFrame();
+
+  DragTimeRange(10.0, 30.0);
+  ASSERT_EQ(emitted.size(), 1);
+  ASSERT_EQ(emitted.back().size(), 1);
+  EXPECT_NEAR(emitted.back()[0].start(), 10.0, 1.0);
+  EXPECT_NEAR(emitted.back()[0].end(), 30.0, 1.0);
+
+  // Undo emits the emptied list.
+  ASSERT_TRUE(timeline_.UndoSelectedTimeRangeEdit());
+  ASSERT_EQ(emitted.size(), 2);
+  EXPECT_THAT(emitted.back(), IsEmpty());
+
+  // Redo restores the range and emits again.
+  ASSERT_TRUE(timeline_.RedoSelectedTimeRangeEdit());
+  ASSERT_EQ(emitted.size(), 3);
+  ASSERT_EQ(emitted.back().size(), 1);
+
+  // Pressing M with no selected event clears ranges and emits.
+  ImGui::GetIO().AddKeyEvent(ImGuiKey_M, true);
+  SimulateFrame();
+  ImGui::GetIO().AddKeyEvent(ImGuiKey_M, false);
+  SimulateFrame();
+  ASSERT_EQ(emitted.size(), 4);
+  EXPECT_THAT(emitted.back(), IsEmpty());
+
+  // Pressing M with a selected event toggles its time range on, then off.
+  FlameChartTimelineData data;
+  data.groups = {{.name = "Thread", .start_level = 0, .expanded = true}};
+  data.level_offsets = {0, 1};
+  data.level_event_indices = {0};
+  data.entry_levels = {0};
+  data.entry_start_times = {20.0};
+  data.entry_total_times = {15.0};
+  data.entry_names = {"op"};
+  timeline_.SetTimelineData(std::move(data));
+  timeline_.RevealEvent(0);
+  SimulateFrame();
+
+  ImGui::GetIO().AddKeyEvent(ImGuiKey_M, true);
+  SimulateFrame();
+  ImGui::GetIO().AddKeyEvent(ImGuiKey_M, false);
+  SimulateFrame();
+  ASSERT_EQ(emitted.size(), 5);
+  EXPECT_THAT(emitted.back(), ElementsAre(TimeRange(20.0, 35.0)));
+
+  ImGui::GetIO().AddKeyEvent(ImGuiKey_M, true);
+  SimulateFrame();
+  ImGui::GetIO().AddKeyEvent(ImGuiKey_M, false);
+  SimulateFrame();
+  ASSERT_EQ(emitted.size(), 6);
+  EXPECT_THAT(emitted.back(), IsEmpty());
+
+  // ResetForNewDataset does not emit a user deletion.
+  timeline_.AddSelectedTimeRange({5.0, 15.0});
+  timeline_.ResetForNewDataset();
+  EXPECT_EQ(emitted.size(), 6);
+}
+
+TEST_F(TimelineTimeRangeUndoTest,
+       EmitsSelectedTimeRangesChangedOnCloseAndResize) {
+  std::vector<std::vector<TimeRange>> emitted;
+  std::optional<std::pair<TimeRange, TimeRange>> last_resized;
+  timeline_.set_event_callback(
+      [&](absl::string_view type, const EventData& data) {
+        if (type != kSelectedTimeRangesChanged) return;
+        emitted.push_back(DecodeSelectedTimeRanges(data));
+        if (auto it = data.find(std::string(kSelectedTimeRangeResized));
+            it != data.end()) {
+          const auto& r = std::any_cast<const EventData&>(it->second);
+          last_resized = {
+              TimeRange(std::any_cast<Microseconds>(r.at(
+                            std::string(kSelectedTimeRangeResizedFromStart))),
+                        std::any_cast<Microseconds>(r.at(
+                            std::string(kSelectedTimeRangeResizedFromEnd)))),
+              TimeRange(std::any_cast<Microseconds>(r.at(
+                            std::string(kSelectedTimeRangeResizedToStart))),
+                        std::any_cast<Microseconds>(r.at(
+                            std::string(kSelectedTimeRangeResizedToEnd))))};
+        } else {
+          last_resized.reset();
+        }
+      });
+
+  const ImVec2 button_center = SelectTimeRangeAndGetDeleteButtonCenter();
+  Click(button_center);
+  ASSERT_EQ(emitted.size(), 1);
+  EXPECT_THAT(emitted.back(), IsEmpty());
+  EXPECT_FALSE(last_resized.has_value());
+
+  // Add a range, then resize its end edge from 30.0 to 50.0.
+  DragTimeRange(10.0, 30.0);
+  ASSERT_EQ(emitted.size(), 2);
+  const TimeRange before_range = emitted.back()[0];
+  const ImVec2 edge_pos(TimeToX(before_range.end()), kRulerHeight + 40.0f);
+  const ImVec2 target_pos(TimeToX(before_range.end() + 20.0),
+                          kRulerHeight + 40.0f);
+  PressMoveRelease({edge_pos, target_pos});
+  ASSERT_EQ(emitted.size(), 3);
+  ASSERT_EQ(emitted.back().size(), 1);
+  const TimeRange resized_range = emitted.back()[0];
+  EXPECT_GT(resized_range.end(), before_range.end() + 10.0);
+  ASSERT_TRUE(last_resized.has_value());
+  EXPECT_EQ(last_resized->first, before_range);
+  EXPECT_EQ(last_resized->second, resized_range);
+
+  // Undoing the resize emits resizedRange in reverse (resized -> before).
+  ASSERT_TRUE(timeline_.UndoSelectedTimeRangeEdit());
+  ASSERT_EQ(emitted.size(), 4);
+  ASSERT_TRUE(last_resized.has_value());
+  EXPECT_EQ(last_resized->first, resized_range);
+  EXPECT_EQ(last_resized->second, before_range);
+
+  // Redoing the resize emits resizedRange forward (before -> resized).
+  ASSERT_TRUE(timeline_.RedoSelectedTimeRangeEdit());
+  ASSERT_EQ(emitted.size(), 5);
+  ASSERT_TRUE(last_resized.has_value());
+  EXPECT_EQ(last_resized->first, before_range);
+  EXPECT_EQ(last_resized->second, resized_range);
+}
+
+TEST_F(RealTimelineImGuiFixture, EmitsBookmarksChangedOnAddAndRemove) {
+  timeline_.set_bookmarks_enabled(true);
+  timeline_.SetVisibleRange({0.0, 100.0});
+  timeline_.set_data_time_range({0.0, 100.0});
+  SimulateFrame();
+
+  std::vector<std::vector<Microseconds>> emitted;
+  timeline_.set_event_callback(
+      [&](absl::string_view type, const EventData& data) {
+        if (type != kBookmarksChanged) return;
+        emitted.push_back(DecodeBookmarks(data));
+      });
+
+  timeline_.AddBookmark(25.0);
+  timeline_.AddBookmark(10.0);
+  // Duplicate nearby bookmark does not emit again.
+  timeline_.AddBookmark(25.0);
+  ASSERT_EQ(emitted.size(), 2);
+  EXPECT_THAT(emitted[0], ElementsAre(25.0));
+  EXPECT_THAT(emitted[1], ElementsAre(10.0, 25.0));
+
+  timeline_.RemoveBookmark(25.0);
+  ASSERT_EQ(emitted.size(), 3);
+  EXPECT_THAT(emitted[2], ElementsAre(10.0));
+
+  // ResetForNewDataset does not emit a user deletion.
+  timeline_.ResetForNewDataset();
+  EXPECT_EQ(emitted.size(), 3);
+}
+
+TEST_F(RealTimelineImGuiFixture, FocusTimeRangeFramesSpanAndCentersPoint) {
+  int viewport_changed_count = 0;
+  timeline_.set_event_callback([&](absl::string_view type, const EventData&) {
+    if (type == kViewportChanged) ++viewport_changed_count;
+  });
+
+  // No-op when data_time_range_ is empty or bounds are non-finite.
+  timeline_.FocusTimeRange({100.0, 200.0});
+  EXPECT_EQ(timeline_.visible_range_target(), TimeRange::Zero());
+  EXPECT_EQ(viewport_changed_count, 0);
+
+  timeline_.SetVisibleRange({0.0, 2000.0});
+  timeline_.set_data_time_range({0.0, 10000.0});
+  SimulateFrame();
+
+  timeline_.FocusTimeRange({1000.0, 2000.0});
+  EXPECT_DOUBLE_EQ(timeline_.visible_range_target().start(), 850.0);
+  EXPECT_DOUBLE_EQ(timeline_.visible_range_target().end(), 2150.0);
+  EXPECT_EQ(viewport_changed_count, 1);
+
+  // Point timestamp centers while preserving current target zoom width.
+  timeline_.SetVisibleRange({0.0, 2000.0});
+  timeline_.FocusTimeRange({5000.0, 5000.0});
+  EXPECT_DOUBLE_EQ(timeline_.visible_range_target().start(), 4000.0);
+  EXPECT_DOUBLE_EQ(timeline_.visible_range_target().end(), 6000.0);
+  EXPECT_EQ(viewport_changed_count, 2);
+
+  // Focusing near the end shifts inside data_time_range_ without shrinking.
+  timeline_.FocusTimeRange({9800.0, 9800.0});
+  EXPECT_DOUBLE_EQ(timeline_.visible_range_target().start(), 8000.0);
+  EXPECT_DOUBLE_EQ(timeline_.visible_range_target().end(), 10000.0);
+
+  // Non-finite inputs are ignored.
+  timeline_.FocusTimeRange({std::numeric_limits<double>::quiet_NaN(), 5000.0});
+  EXPECT_DOUBLE_EQ(timeline_.visible_range_target().start(), 8000.0);
+
+  // Far-out-of-range point timestamps clamp before offsetting by `half` so
+  // ULP rounding cannot collapse the visible range to zero width.
+  timeline_.FocusTimeRange({1e20, 1e20});
+  EXPECT_DOUBLE_EQ(timeline_.visible_range_target().start(), 8000.0);
+  EXPECT_DOUBLE_EQ(timeline_.visible_range_target().end(), 10000.0);
+}
+
+TEST_F(RealTimelineImGuiFixture,
+       RestoreAndRemoveSelectedTimeRangeHandlesToleranceAndDeduplication) {
+  int emitted_count = 0;
+  timeline_.set_event_callback([&](absl::string_view type, const EventData&) {
+    if (type == kSelectedTimeRangesChanged) ++emitted_count;
+  });
+
+  EXPECT_FALSE(timeline_.RestoreSelectedTimeRange(
+      {std::numeric_limits<double>::quiet_NaN(), 200.0}));
+  EXPECT_FALSE(timeline_.RestoreSelectedTimeRange(
+      {100.0, std::numeric_limits<double>::infinity()}));
+  EXPECT_TRUE(timeline_.RestoreSelectedTimeRange({100.0, 200.0}));
+  // Duplicate within tolerance is ignored; restore neither emits nor records
+  // undo.
+  EXPECT_FALSE(timeline_.RestoreSelectedTimeRange({100.0 + 1e-7, 200.0}));
+  EXPECT_FALSE(timeline_.RestoreSelectedTimeRange({100.0, 100.0}));
+  EXPECT_EQ(emitted_count, 0);
+  EXPECT_FALSE(timeline_.UndoSelectedTimeRangeEdit());
+  ASSERT_THAT(timeline_.selected_time_ranges(),
+              ElementsAre(TimeRange{100.0, 200.0}));
+
+  // Duplicate copies on the canvas are all removed silently without echo.
+  timeline_.AddSelectedTimeRange({100.0, 200.0});
+  ASSERT_EQ(timeline_.selected_time_ranges().size(), 2);
+  EXPECT_TRUE(timeline_.RemoveSelectedTimeRangeByBounds({100.0 + 5e-7, 200.0}));
+  EXPECT_FALSE(timeline_.RemoveSelectedTimeRangeByBounds({100.0, 200.0}));
+  EXPECT_EQ(emitted_count, 0);
+  EXPECT_THAT(timeline_.selected_time_ranges(), IsEmpty());
+  EXPECT_FALSE(timeline_.UndoSelectedTimeRangeEdit());
+}
+
+TEST_F(RealTimelineImGuiFixture,
+       RestoreAndRemoveBookmarkHandlesToleranceAndDeduplication) {
+  timeline_.set_bookmarks_enabled(true);
+  int emitted_count = 0;
+  timeline_.set_event_callback([&](absl::string_view type, const EventData&) {
+    if (type == kBookmarksChanged) ++emitted_count;
+  });
+
+  EXPECT_FALSE(
+      timeline_.RestoreBookmark(std::numeric_limits<double>::quiet_NaN()));
+  EXPECT_FALSE(
+      timeline_.RestoreBookmark(std::numeric_limits<double>::infinity()));
+  EXPECT_TRUE(timeline_.RestoreBookmark(50.0));
+  // Very close distinct bookmarks both survive zoomed-out reload.
+  EXPECT_TRUE(timeline_.RestoreBookmark(50.01));
+  EXPECT_FALSE(timeline_.RestoreBookmark(50.0 + 1e-7));
+  EXPECT_EQ(emitted_count, 0);
+  EXPECT_THAT(timeline_.bookmarks(), ElementsAre(50.0, 50.01));
+
+  // Host-driven removal is silent (does not echo bookmarks_changed).
+  EXPECT_TRUE(timeline_.RemoveBookmarkByTime(50.0 + 5e-7));
+  EXPECT_FALSE(timeline_.RemoveBookmarkByTime(999.0));
+  EXPECT_EQ(emitted_count, 0);
+  EXPECT_THAT(timeline_.bookmarks(), ElementsAre(50.01));
 }
 }  // namespace
 }  // namespace testing

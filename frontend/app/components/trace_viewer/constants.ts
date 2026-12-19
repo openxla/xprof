@@ -235,12 +235,6 @@ export const COLOR_PALETTE_STORAGE_KEY = 'trace_viewer_palette';
 export const DEFAULT_PALETTE = 'Catapult';
 
 /**
- * The key to store whether the user has been prompted about the new color palette.
- */
-export const COLOR_PALETTE_PROMPTED_STORAGE_KEY =
-  'trace_viewer_palette_prompted';
-
-/**
  * Local storage prefix for feature flag keys.
  */
 export const FEATURE_FLAG_STORAGE_PREFIX = 'xprof_ff_';

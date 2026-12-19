@@ -1,4 +1,7 @@
-import {AdjacentNodesResponse} from 'org_xprof/frontend/app/components/trace_viewer_container/trace_viewer_container';
+import {
+  AdjacentNodesResponse,
+  type FlowEventDetail,
+} from 'org_xprof/frontend/app/components/trace_viewer_container/trace_viewer_container';
 
 /** Enum for a filter operator type. */
 export enum FilterOperatorType {
@@ -169,6 +172,7 @@ export declare interface ViewportChangedEventDetail {
  * The full detail of a selected event, including arguments and process name.
  */
 export declare interface SelectedEvent {
+  eventIndex?: number;
   name: string;
   ph: string;
   pid: number;
@@ -197,6 +201,11 @@ export declare interface SelectedEvent {
   kernelViewerLinkHtml?: string;
   stepGroupLinkHtml?: string;
   trackName?: string;
+  inboundFlows?: FlowEventDetail[];
+  outboundFlows?: FlowEventDetail[];
+  isCounter?: boolean;
+  counterValue?: number;
+  counterValueFormatted?: string;
   /**
    * The event as returned by the backend event details response, rendered as
    * is in the details panel.

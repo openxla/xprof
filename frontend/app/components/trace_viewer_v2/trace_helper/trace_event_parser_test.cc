@@ -12,6 +12,7 @@
 #include <gtest/gtest.h>
 #include "tsl/platform/fingerprint.h"
 #include "tsl/profiler/lib/context_types.h"
+#include "frontend/app/components/trace_viewer_v2/application.h"
 #include "frontend/app/components/trace_viewer_v2/color/colors.h"
 #include "frontend/app/components/trace_viewer_v2/timeline/data_provider.h"
 #include "frontend/app/components/trace_viewer_v2/timeline/time_range.h"
@@ -992,6 +993,165 @@ TEST(TraceEventParserTest,
     EXPECT_FALSE(timeline.is_compacted());
     EXPECT_TRUE(timeline.window_at_full_resolution());
   }
+}
+
+TEST(TraceEventParserTest,
+     EmbindGetProcessNamesReturnsFullProcessNamesAndResets) {
+  DataProvider& provider = Application::Instance().data_provider();
+  provider.Reset();
+
+  emscripten::val trace_data = ParseJson(R"({
+    "traceEvents": [
+      {
+        "ph": "M",
+        "name": "process_name",
+        "pid": 1,
+        "tid": 0,
+        "args": {"name": "hostNameA /device:TPU:0"}
+      },
+      {
+        "ph": "M",
+        "name": "process_name",
+        "pid": 2,
+        "tid": 0,
+        "args": {"name": "hostNameB"}
+      }
+    ]
+  })");
+  ParsedTraceEvents parsed =
+      ParseTraceEvents(trace_data, emscripten::val::null());
+  ColorPalette palette = ColorPalette::Default();
+  Timeline timeline(palette);
+  provider.ProcessTraceEvents(parsed, timeline);
+
+  emscripten::val dp = emscripten::val::module_property("application")
+                           .call<emscripten::val>("instance")
+                           .call<emscripten::val>("dataProvider");
+  emscripten::val names = dp.call<emscripten::val>("getProcessNames");
+  emscripten::val keys =
+      emscripten::val::global("Object").call<emscripten::val>("keys", names);
+
+  EXPECT_EQ(keys["length"].as<int>(), 2);
+  EXPECT_EQ(names["1"].as<std::string>(), "hostNameA /device:TPU:0");
+  EXPECT_EQ(names["2"].as<std::string>(), "hostNameB");
+
+  dp.call<void>("reset");
+  emscripten::val names_after_reset =
+      dp.call<emscripten::val>("getProcessNames");
+  emscripten::val keys_after_reset =
+      emscripten::val::global("Object").call<emscripten::val>(
+          "keys", names_after_reset);
+  EXPECT_EQ(keys_after_reset["length"].as<int>(), 0);
+}
+
+TEST(TraceEventParserTest,
+     EmbindGetProcessNamesTrimsAndExcludesEmptyAndSyntheticNames) {
+  DataProvider& provider = Application::Instance().data_provider();
+  provider.Reset();
+
+  emscripten::val trace_data = ParseJson(R"({
+    "traceEvents": [
+      {
+        "ph": "M",
+        "name": "process_name",
+        "pid": 1,
+        "tid": 0,
+        "args": {"name": "hostNameA /device:TPU:0"}
+      },
+      {
+        "ph": "M",
+        "name": "process_name",
+        "pid": 2,
+        "tid": 0,
+        "args": {"name": "hostNameB"}
+      },
+      {
+        "ph": "M",
+        "name": "process_name",
+        "pid": 3,
+        "tid": 0,
+        "args": {"name": "Host CPUs"}
+      },
+      {
+        "ph": "M",
+        "name": "process_name",
+        "pid": 4,
+        "tid": 0,
+        "args": {"name": "Async XLA Ops"}
+      },
+      {
+        "ph": "M",
+        "name": "process_name",
+        "pid": 5,
+        "tid": 0,
+        "args": {"name": "Async Workers"}
+      },
+      {
+        "ph": "M",
+        "name": "process_name",
+        "pid": 6,
+        "tid": 0,
+        "args": {"name": "Data motion layers utilization"}
+      },
+      {
+        "ph": "M",
+        "name": "process_name",
+        "pid": 7,
+        "tid": 0,
+        "args": {"name": "/device:TPU:0"}
+      },
+      {
+        "ph": "M",
+        "name": "process_name",
+        "pid": 8,
+        "tid": 0,
+        "args": {"name": "/host:CPU"}
+      },
+      {
+        "ph": "M",
+        "name": "process_name",
+        "pid": 9,
+        "tid": 0,
+        "args": {"name": " /device:TPU:1 "}
+      },
+      {
+        "ph": "M",
+        "name": "process_name",
+        "pid": 10,
+        "tid": 0,
+        "args": {"name": "   "}
+      },
+      {
+        "ph": "M",
+        "name": "process_name",
+        "pid": 11,
+        "tid": 0,
+        "args": {"name": " Async XLA Ops "}
+      }
+    ]
+  })");
+  ParsedTraceEvents parsed =
+      ParseTraceEvents(trace_data, emscripten::val::null());
+  ColorPalette palette = ColorPalette::Default();
+  Timeline timeline(palette);
+  provider.ProcessTraceEvents(parsed, timeline);
+
+  emscripten::val dp = emscripten::val::module_property("application")
+                           .call<emscripten::val>("instance")
+                           .call<emscripten::val>("dataProvider");
+  emscripten::val names = dp.call<emscripten::val>("getProcessNames");
+  emscripten::val keys =
+      emscripten::val::global("Object").call<emscripten::val>("keys", names);
+
+  EXPECT_EQ(keys["length"].as<int>(), 6);
+  EXPECT_EQ(names["1"].as<std::string>(), "hostNameA /device:TPU:0");
+  EXPECT_EQ(names["2"].as<std::string>(), "hostNameB");
+  EXPECT_EQ(names["3"].as<std::string>(), "Host CPUs");
+  EXPECT_EQ(names["7"].as<std::string>(), "/device:TPU:0");
+  EXPECT_EQ(names["8"].as<std::string>(), "/host:CPU");
+  EXPECT_EQ(names["9"].as<std::string>(), "/device:TPU:1");
+
+  dp.call<void>("reset");
 }
 }  // namespace
 }  // namespace traceviewer

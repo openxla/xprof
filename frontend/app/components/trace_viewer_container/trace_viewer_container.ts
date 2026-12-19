@@ -157,6 +157,8 @@ export const COMMENTS_TAB_ID = 'comments';
 /** ID of the Trace Colors onboarding tour step shared with host components. */
 export const COLOR_PALETTE_ONBOARDING_STEP_ID = 'color_palette';
 
+const SETTINGS_BUTTON_SELECTOR = 'button[aria-label="Settings"]';
+
 const COMMENTS_TAB: RightSidePanelTab = {
   id: COMMENTS_TAB_ID,
   icon: 'chat_bubble_outline',
@@ -1048,7 +1050,7 @@ export class TraceViewerContainer
   @Input() enableFeatureOnboarding = false;
   /** Whether the host can resolve HLO operands and consumers via Graph Viewer. */
   @Input() hloDependencyArrowsAvailable = true;
-  /** Whether the host provides a trace-colors settings dialog step in the tour. */
+  /** Whether the host provides a settings dialog step in the tour. */
   @Input() includeColorPaletteOnboarding = false;
   /** Emits the step id when the user clicks an onboarding step's action button. */
   @Output() readonly onboardingAction = new EventEmitter<string>();
@@ -1240,6 +1242,11 @@ export class TraceViewerContainer
   onboardingSteps: readonly FeatureOnboardingStep[] = [];
   private hasTriggeredFeatureOnboarding = false;
   private hasReachedIdle = false;
+  /**
+   * Set when Settings opens mid-tour with remaining steps so the host's
+   * `onSettingsDialogClosed()` callback can resume the remaining steps.
+   */
+  private resumeTourAfterSettings = false;
   private readonly TIMING_PROMPTED_STORAGE_KEY =
     'trace_viewer_timing_prompted_v2';
   private readonly COLOR_PALETTE_PROMPTED_STORAGE_KEY =
@@ -1424,17 +1431,23 @@ export class TraceViewerContainer
         ?.instance()
         ?.setMouseMode?.(this.currentMouseMode);
     }
-    if (
-      (changes['enableFeatureOnboarding'] && !this.enableFeatureOnboarding) ||
-      (changes['useTraceViewerV2'] && !this.useTraceViewerV2)
-    ) {
+    if (changes['useTraceViewerV2'] && !this.useTraceViewerV2) {
       if (this.showFeatureOnboarding) {
         this.hasTriggeredFeatureOnboarding = false;
       }
       this.showFeatureOnboarding = false;
-      if (changes['useTraceViewerV2'] && !this.useTraceViewerV2) {
-        this.hasReachedIdle = false;
+      this.hasReachedIdle = false;
+      this.resumeTourAfterSettings = false;
+    } else if (
+      changes['enableFeatureOnboarding'] &&
+      !this.enableFeatureOnboarding
+    ) {
+      // Hosts bind `[enableFeatureOnboarding]="!settingsDialogRef"` while
+      // Settings is open, so keep `resumeTourAfterSettings` intact.
+      if (this.showFeatureOnboarding) {
+        this.hasTriggeredFeatureOnboarding = false;
       }
+      this.showFeatureOnboarding = false;
     } else if (
       (changes['enableFeatureOnboarding'] && this.enableFeatureOnboarding) ||
       isEnteringV2
@@ -1737,6 +1750,7 @@ export class TraceViewerContainer
       }
       this.hasReachedIdle = false;
       this.showFeatureOnboarding = false;
+      this.resumeTourAfterSettings = false;
     }
     this.cdRef.markForCheck();
   };
@@ -1931,12 +1945,38 @@ export class TraceViewerContainer
     this.onSearchEvent('');
   }
 
+  private hasRemainingOnboardingSteps(): boolean {
+    return Boolean(
+      this.featureOnboardingTour && !this.featureOnboardingTour.isLast,
+    );
+  }
+
   onFeatureOnboardingClosed(): void {
     this.showFeatureOnboarding = false;
   }
 
   onFeatureOnboardingAction(step: FeatureOnboardingStep): void {
+    this.resumeTourAfterSettings = this.hasRemainingOnboardingSteps();
     this.onboardingAction.emit(step.id);
+  }
+
+  /**
+   * Resumes remaining unseen onboarding steps when Settings closes after being
+   * opened mid-tour (via a step action button, Settings button, or `;`).
+   */
+  onSettingsDialogClosed(): void {
+    const shouldResume = this.resumeTourAfterSettings;
+    this.resumeTourAfterSettings = false;
+    // Re-arm when resuming mid-tour; otherwise still invoke
+    // `maybeTriggerFeatureOnboarding()` in case Settings was open when IDLE
+    // arrived (without re-triggering for users who already saw the tour).
+    if (shouldResume) {
+      this.hasTriggeredFeatureOnboarding = false;
+    }
+    this.maybeTriggerFeatureOnboarding();
+    if (this.showFeatureOnboarding) {
+      this.cdRef.markForCheck();
+    }
   }
 
   /**
@@ -1945,8 +1985,12 @@ export class TraceViewerContainer
    * active step id if one was visible.
    */
   dismissFeatureOnboarding(): string | null {
+    const hasRemainingSteps = this.hasRemainingOnboardingSteps();
     const activeStepId =
       this.featureOnboardingTour?.dismissCurrentStep() ?? null;
+    if (activeStepId !== null && hasRemainingSteps) {
+      this.resumeTourAfterSettings = true;
+    }
     if (this.showFeatureOnboarding) {
       this.showFeatureOnboarding = false;
       this.cdRef.markForCheck();
@@ -2062,13 +2106,14 @@ export class TraceViewerContainer
     if (this.includeColorPaletteOnboarding) {
       steps.push({
         id: COLOR_PALETTE_ONBOARDING_STEP_ID,
-        eyebrow: 'Trace Colors',
-        title: 'Customize Trace Colors',
-        body: 'Switch between light & dark preset palettes (Catapult, Dracula, Monokai, and more) or define custom colors anytime in Settings.',
+        eyebrow: 'Settings',
+        title: 'Navigation Speed & Trace Colors',
+        body: 'Tune panning and zoom speeds (General) or switch light & dark preset and custom palettes (Colors) anytime in Settings.',
+        shortcuts: [{label: 'Settings', keys: [';']}],
         placement: 'bottom',
-        targetSelector: 'button[aria-label="Settings"]',
+        targetSelector: SETTINGS_BUTTON_SELECTOR,
         spotlightPadding: 8,
-        illustration: 'color_palette',
+        illustrations: ['nav_speed', 'color_palette'],
         actionLabel: 'Open Settings',
         legacySeenKey: this.COLOR_PALETTE_PROMPTED_STORAGE_KEY,
       });

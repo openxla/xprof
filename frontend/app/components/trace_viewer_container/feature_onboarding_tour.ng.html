@@ -65,7 +65,8 @@
           </button>
         </div>
 
-        @if (step.illustration === 'minimap') {
+        @for (visual of stepIllustrations(step); track visual) {
+          @if (visual === 'minimap') {
           <div class="tour-visual visual-minimap" aria-hidden="true">
             <div class="mini-minimap-frame">
               <div class="mini-minimap-ruler">
@@ -97,7 +98,7 @@
               </div>
             </div>
           </div>
-        } @else if (step.illustration === 'time_range') {
+        } @else if (visual === 'time_range') {
           <div class="tour-visual visual-time-range" aria-hidden="true">
             <div class="mini-timeline-frame">
               <div class="mini-track-row">
@@ -124,7 +125,7 @@
               </div>
             </div>
           </div>
-        } @else if (step.illustration === 'bookmarks') {
+        } @else if (visual === 'bookmarks') {
           <div class="tour-visual visual-bookmarks" aria-hidden="true">
             <div class="mini-timeline-frame">
               <div class="mini-track-row">
@@ -146,7 +147,7 @@
               </div>
             </div>
           </div>
-        } @else if (step.illustration === 'hlo_arrows') {
+        } @else if (visual === 'hlo_arrows') {
           <div class="tour-visual visual-hlo-arrows" aria-hidden="true">
             <div class="mini-hlo-frame">
               <svg class="mini-hlo-svg" viewBox="0 0 280 90" fill="none">
@@ -168,7 +169,7 @@
               </svg>
             </div>
           </div>
-        } @else if (step.illustration === 'color_palette') {
+        } @else if (visual === 'color_palette') {
           <div class="tour-visual visual-color-palette" aria-hidden="true">
             <div class="mini-palette-split">
               <div class="mini-palette-layer light-side">
@@ -242,7 +243,7 @@
               </span>
             </div>
           </div>
-        } @else if (step.illustration === 'annotations') {
+        } @else if (visual === 'annotations') {
           <div class="tour-visual visual-annotations" aria-hidden="true">
             <div class="mini-annotations-frame">
               <div class="mini-ann-row">
@@ -262,6 +263,40 @@
               </div>
             </div>
           </div>
+        } @else if (visual === 'nav_speed') {
+          <div class="tour-visual visual-nav-speed" aria-hidden="true">
+            <div class="mini-speed-frame">
+              <div class="mini-speed-row">
+                <span class="mini-speed-label">Pan (A/D)</span>
+                <span class="mini-speed-track">
+                  <span class="mini-speed-fill pan"></span>
+                  <span class="mini-speed-thumb pan"></span>
+                </span>
+                <span class="mini-speed-val">1.5x</span>
+              </div>
+              <div class="mini-speed-row">
+                <span class="mini-speed-label">Zoom (W/S)</span>
+                <span class="mini-speed-track">
+                  <span class="mini-speed-fill zoom"></span>
+                  <span class="mini-speed-thumb zoom"></span>
+                </span>
+                <span class="mini-speed-val">2.0x</span>
+              </div>
+              <div class="mini-speed-row">
+                <span class="mini-speed-label">Wheel</span>
+                <span class="mini-speed-track">
+                  <span class="mini-speed-fill wheel"></span>
+                  <span class="mini-speed-thumb wheel"></span>
+                </span>
+                <span class="mini-speed-val">1.0x</span>
+              </div>
+              <div class="mini-speed-toggles">
+                <span class="mini-speed-pill active">Smooth Navigation</span>
+                <span class="mini-speed-pill active">Hold Acceleration</span>
+              </div>
+            </div>
+          </div>
+          }
         }
 
         <div class="onboarding-eyebrow-row">

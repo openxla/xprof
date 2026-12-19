@@ -73,7 +73,8 @@ export type OnboardingIllustration =
   | 'bookmarks'
   | 'hlo_arrows'
   | 'color_palette'
-  | 'annotations';
+  | 'annotations'
+  | 'nav_speed';
 
 /** One step of the multi-step "New in Trace Viewer" onboarding tour. */
 export interface FeatureOnboardingStep {
@@ -102,6 +103,8 @@ export interface FeatureOnboardingStep {
   readonly spotlightPadding?: number;
   /** Optional looping micro-illustration displayed above the title. */
   readonly illustration?: OnboardingIllustration;
+  /** Optional stacked looping micro-illustrations displayed above the title. */
+  readonly illustrations?: readonly OnboardingIllustration[];
   /** Optional action button label (e.g. "Open Settings"). */
   readonly actionLabel?: string;
   /** Legacy `localStorage` key that also counts as having seen this step. */
@@ -497,6 +500,15 @@ export class FeatureOnboardingTour implements OnChanges, OnDestroy {
     return this.currentIndex >= this.activeSteps.length - 1;
   }
 
+  protected stepIllustrations(
+    step: FeatureOnboardingStep,
+  ): readonly OnboardingIllustration[] {
+    if (step.illustrations && step.illustrations.length > 0) {
+      return step.illustrations;
+    }
+    return step.illustration ? [step.illustration] : [];
+  }
+
   ngOnChanges(changes: SimpleChanges): void {
     if (changes['open'] || changes['steps']) {
       if (this.open) {
@@ -819,9 +831,10 @@ export class FeatureOnboardingTour implements OnChanges, OnDestroy {
     const nextSpotlight = this.resolveSpotlightRect(step, vw, vh);
     const nextBackdrop = buildSpotlightBackdropPath(vw, vh, nextSpotlight);
     const measuredWidth = this.cardEl?.nativeElement.offsetWidth || CARD_WIDTH_PX;
+    const visualCount = this.stepIllustrations(step).length;
     const measuredHeight =
       this.cardEl?.nativeElement.offsetHeight ||
-      (step.illustration ? 340 : 210) +
+      (visualCount > 0 ? 210 + visualCount * 130 : 210) +
         (step.details ? step.details.length * 24 : 0) +
         (step.shortcuts ? 34 : 0);
     const nextCardLayout = computeTourCardLayout(

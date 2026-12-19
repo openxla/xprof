@@ -267,6 +267,10 @@ $card-radius: 18px;
   position: relative;
   height: 122px;
   margin-bottom: 12px;
+
+  & + .tour-visual {
+    margin-top: -4px;
+  }
   padding: 10px;
   box-sizing: border-box;
   overflow: hidden;
@@ -1045,6 +1049,195 @@ $card-radius: 18px;
   color: var(--mat-sys-on-surface-variant);
   font-size: 9px;
   font-weight: 500;
+}
+
+// Navigation Speed sliders preview illustration.
+.mini-speed-frame {
+  position: relative;
+  z-index: 1;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: 5px;
+  height: 100%;
+  padding: 7px 10px;
+  box-sizing: border-box;
+  border-radius: 8px;
+  background: var(--mat-sys-surface-container-lowest);
+  box-shadow:
+    0 2px 6px color-mix(in srgb, var(--mat-sys-shadow) 10%, transparent),
+    inset 0 0 0 1px
+      color-mix(in srgb, var(--mat-sys-outline-variant) 55%, transparent);
+}
+
+.mini-speed-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: 15px;
+}
+
+.mini-speed-label {
+  width: 60px;
+  flex: none;
+  font-size: 9px;
+  font-weight: 600;
+  color: var(--mat-sys-on-surface-variant);
+  white-space: nowrap;
+}
+
+.mini-speed-track {
+  position: relative;
+  flex: 1;
+  height: 4px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--mat-sys-primary) 16%, transparent);
+}
+
+.mini-speed-fill {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 0;
+  border-radius: 999px;
+  background: var(--mat-sys-primary);
+
+  &.pan {
+    width: 48%;
+
+    @include motion {
+      animation: miniSpeedFillPan 4.8s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+    }
+  }
+
+  &.zoom {
+    width: 64%;
+
+    @include motion {
+      animation: miniSpeedFillZoom 4.8s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+    }
+  }
+
+  &.wheel {
+    width: 34%;
+  }
+}
+
+.mini-speed-thumb {
+  position: absolute;
+  top: 50%;
+  width: 10px;
+  height: 10px;
+  margin: -5px 0 0 -5px;
+  border-radius: 50%;
+  background: var(--mat-sys-primary);
+  box-shadow: 0 0 0 2px var(--mat-sys-surface-container-lowest);
+
+  &.pan {
+    left: 48%;
+
+    @include motion {
+      animation: miniSpeedThumbPan 4.8s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+    }
+  }
+
+  &.zoom {
+    left: 64%;
+
+    @include motion {
+      animation: miniSpeedThumbZoom 4.8s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+    }
+  }
+
+  &.wheel {
+    left: 34%;
+  }
+}
+
+.mini-speed-val {
+  width: 26px;
+  flex: none;
+  text-align: right;
+  font-family: 'Google Sans Mono', 'Roboto Mono', monospace;
+  font-size: 9px;
+  font-weight: 600;
+  color: var(--mat-sys-primary);
+}
+
+.mini-speed-toggles {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  padding-top: 3px;
+  border-top: 1px dashed
+    color-mix(in srgb, var(--mat-sys-outline-variant) 70%, transparent);
+}
+
+.mini-speed-pill {
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: var(--mat-sys-surface-container);
+  color: var(--mat-sys-on-surface-variant);
+  font-size: 8.5px;
+  font-weight: 600;
+  white-space: nowrap;
+
+  &.active {
+    background: color-mix(in srgb, var(--mat-sys-primary) 13%, transparent);
+    color: var(--mat-sys-primary);
+  }
+}
+
+@keyframes miniSpeedFillPan {
+  0%,
+  18%,
+  100% {
+    width: 40%;
+  }
+
+  46%,
+  68% {
+    width: 72%;
+  }
+}
+
+@keyframes miniSpeedThumbPan {
+  0%,
+  18%,
+  100% {
+    left: 40%;
+  }
+
+  46%,
+  68% {
+    left: 72%;
+  }
+}
+
+@keyframes miniSpeedFillZoom {
+  0%,
+  34%,
+  100% {
+    width: 68%;
+  }
+
+  62%,
+  84% {
+    width: 44%;
+  }
+}
+
+@keyframes miniSpeedThumbZoom {
+  0%,
+  34%,
+  100% {
+    left: 68%;
+  }
+
+  62%,
+  84% {
+    left: 44%;
+  }
 }
 
 .onboarding-eyebrow-row {

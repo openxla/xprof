@@ -2364,6 +2364,7 @@ export class TraceViewer implements OnInit, AfterViewInit, OnDestroy {
       }
       this.loadGeneralSettings();
       this.loadCustomColors();
+      this.container?.onSettingsDialogClosed();
     });
   }
 

@@ -83,6 +83,26 @@ inline constexpr absl::string_view kSelectedEventDependenciesOperands =
 inline constexpr absl::string_view kSelectedEventDependenciesConsumers =
     "consumerNames";
 
+// Constants for selected time ranges changed event.
+inline constexpr absl::string_view kSelectedTimeRangesChanged =
+    "selected_time_ranges_changed";
+inline constexpr absl::string_view kSelectedTimeRangesList = "ranges";
+inline constexpr absl::string_view kSelectedTimeRangeStart = "startUs";
+inline constexpr absl::string_view kSelectedTimeRangeEnd = "endUs";
+inline constexpr absl::string_view kSelectedTimeRangeResized = "resizedRange";
+inline constexpr absl::string_view kSelectedTimeRangeResizedFromStart =
+    "fromStartUs";
+inline constexpr absl::string_view kSelectedTimeRangeResizedFromEnd =
+    "fromEndUs";
+inline constexpr absl::string_view kSelectedTimeRangeResizedToStart =
+    "toStartUs";
+inline constexpr absl::string_view kSelectedTimeRangeResizedToEnd = "toEndUs";
+
+// Constants for bookmarks changed event.
+inline constexpr absl::string_view kBookmarksChanged = "bookmarks_changed";
+inline constexpr absl::string_view kBookmarksList = "bookmarks";
+inline constexpr absl::string_view kBookmarkTime = "timeUs";
+
 }  // namespace traceviewer
 
 #endif  // THIRD_PARTY_XPROF_FRONTEND_APP_COMPONENTS_TRACE_VIEWER_V2_EVENT_DATA_H_

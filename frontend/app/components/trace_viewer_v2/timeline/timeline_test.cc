@@ -33713,6 +33713,194 @@ TEST_F(RealTimelineImGuiFixture,
 
   EXPECT_GT(timeline_.DefaultExpandViewportHeight(), 1000.0f);
 }
+
+std::vector<TimeRange> DecodeSelectedTimeRanges(const EventData& data) {
+  const auto& list = std::any_cast<const std::vector<EventData>&>(
+      data.at(std::string(kSelectedTimeRangesList)));
+  std::vector<TimeRange> ranges;
+  ranges.reserve(list.size());
+  for (const EventData& item : list) {
+    ranges.emplace_back(std::any_cast<Microseconds>(
+                            item.at(std::string(kSelectedTimeRangeStart))),
+                        std::any_cast<Microseconds>(
+                            item.at(std::string(kSelectedTimeRangeEnd))));
+  }
+  return ranges;
+}
+
+std::vector<Microseconds> DecodeBookmarks(const EventData& data) {
+  const auto& list = std::any_cast<const std::vector<EventData>&>(
+      data.at(std::string(kBookmarksList)));
+  std::vector<Microseconds> times;
+  times.reserve(list.size());
+  for (const EventData& item : list) {
+    times.push_back(
+        std::any_cast<Microseconds>(item.at(std::string(kBookmarkTime))));
+  }
+  return times;
+}
+
+TEST_F(TimelineTimeRangeUndoTest,
+       EmitsSelectedTimeRangesChangedOnAddUndoRedoClearToggleAndReset) {
+  std::vector<std::vector<TimeRange>> emitted;
+  timeline_.set_event_callback(
+      [&](absl::string_view type, const EventData& data) {
+        if (type != kSelectedTimeRangesChanged) return;
+        emitted.push_back(DecodeSelectedTimeRanges(data));
+      });
+
+  timeline_.SetVisibleRange({0.0, 165.5});
+  timeline_.set_data_time_range({0.0, 165.5});
+  SimulateFrame();
+
+  DragTimeRange(10.0, 30.0);
+  ASSERT_EQ(emitted.size(), 1);
+  ASSERT_EQ(emitted.back().size(), 1);
+  EXPECT_NEAR(emitted.back()[0].start(), 10.0, 1.0);
+  EXPECT_NEAR(emitted.back()[0].end(), 30.0, 1.0);
+
+  // Undo emits the emptied list.
+  ASSERT_TRUE(timeline_.UndoSelectedTimeRangeEdit());
+  ASSERT_EQ(emitted.size(), 2);
+  EXPECT_THAT(emitted.back(), IsEmpty());
+
+  // Redo restores the range and emits again.
+  ASSERT_TRUE(timeline_.RedoSelectedTimeRangeEdit());
+  ASSERT_EQ(emitted.size(), 3);
+  ASSERT_EQ(emitted.back().size(), 1);
+
+  // Pressing M with no selected event clears ranges and emits.
+  ImGui::GetIO().AddKeyEvent(ImGuiKey_M, true);
+  SimulateFrame();
+  ImGui::GetIO().AddKeyEvent(ImGuiKey_M, false);
+  SimulateFrame();
+  ASSERT_EQ(emitted.size(), 4);
+  EXPECT_THAT(emitted.back(), IsEmpty());
+
+  // Pressing M with a selected event toggles its time range on, then off.
+  FlameChartTimelineData data;
+  data.groups = {{.name = "Thread", .start_level = 0, .expanded = true}};
+  data.level_offsets = {0, 1};
+  data.level_event_indices = {0};
+  data.entry_levels = {0};
+  data.entry_start_times = {20.0};
+  data.entry_total_times = {15.0};
+  data.entry_names = {"op"};
+  timeline_.SetTimelineData(std::move(data));
+  timeline_.RevealEvent(0);
+  SimulateFrame();
+
+  ImGui::GetIO().AddKeyEvent(ImGuiKey_M, true);
+  SimulateFrame();
+  ImGui::GetIO().AddKeyEvent(ImGuiKey_M, false);
+  SimulateFrame();
+  ASSERT_EQ(emitted.size(), 5);
+  EXPECT_THAT(emitted.back(), ElementsAre(TimeRange(20.0, 35.0)));
+
+  ImGui::GetIO().AddKeyEvent(ImGuiKey_M, true);
+  SimulateFrame();
+  ImGui::GetIO().AddKeyEvent(ImGuiKey_M, false);
+  SimulateFrame();
+  ASSERT_EQ(emitted.size(), 6);
+  EXPECT_THAT(emitted.back(), IsEmpty());
+
+  // ResetForNewDataset does not emit a user deletion.
+  timeline_.AddSelectedTimeRange({5.0, 15.0});
+  timeline_.ResetForNewDataset();
+  EXPECT_EQ(emitted.size(), 6);
+}
+
+TEST_F(TimelineTimeRangeUndoTest,
+       EmitsSelectedTimeRangesChangedOnCloseAndResize) {
+  std::vector<std::vector<TimeRange>> emitted;
+  std::optional<std::pair<TimeRange, TimeRange>> last_resized;
+  timeline_.set_event_callback(
+      [&](absl::string_view type, const EventData& data) {
+        if (type != kSelectedTimeRangesChanged) return;
+        emitted.push_back(DecodeSelectedTimeRanges(data));
+        if (auto it = data.find(std::string(kSelectedTimeRangeResized));
+            it != data.end()) {
+          const auto& r = std::any_cast<const EventData&>(it->second);
+          last_resized = {
+              TimeRange(std::any_cast<Microseconds>(r.at(
+                            std::string(kSelectedTimeRangeResizedFromStart))),
+                        std::any_cast<Microseconds>(r.at(
+                            std::string(kSelectedTimeRangeResizedFromEnd)))),
+              TimeRange(std::any_cast<Microseconds>(r.at(
+                            std::string(kSelectedTimeRangeResizedToStart))),
+                        std::any_cast<Microseconds>(r.at(
+                            std::string(kSelectedTimeRangeResizedToEnd))))};
+        } else {
+          last_resized.reset();
+        }
+      });
+
+  const ImVec2 button_center = SelectTimeRangeAndGetDeleteButtonCenter();
+  Click(button_center);
+  ASSERT_EQ(emitted.size(), 1);
+  EXPECT_THAT(emitted.back(), IsEmpty());
+  EXPECT_FALSE(last_resized.has_value());
+
+  // Add a range, then resize its end edge from 30.0 to 50.0.
+  DragTimeRange(10.0, 30.0);
+  ASSERT_EQ(emitted.size(), 2);
+  const TimeRange before_range = emitted.back()[0];
+  const ImVec2 edge_pos(TimeToX(before_range.end()), kRulerHeight + 40.0f);
+  const ImVec2 target_pos(TimeToX(before_range.end() + 20.0),
+                          kRulerHeight + 40.0f);
+  PressMoveRelease({edge_pos, target_pos});
+  ASSERT_EQ(emitted.size(), 3);
+  ASSERT_EQ(emitted.back().size(), 1);
+  const TimeRange resized_range = emitted.back()[0];
+  EXPECT_GT(resized_range.end(), before_range.end() + 10.0);
+  ASSERT_TRUE(last_resized.has_value());
+  EXPECT_EQ(last_resized->first, before_range);
+  EXPECT_EQ(last_resized->second, resized_range);
+
+  // Undoing the resize emits resizedRange in reverse (resized -> before).
+  ASSERT_TRUE(timeline_.UndoSelectedTimeRangeEdit());
+  ASSERT_EQ(emitted.size(), 4);
+  ASSERT_TRUE(last_resized.has_value());
+  EXPECT_EQ(last_resized->first, resized_range);
+  EXPECT_EQ(last_resized->second, before_range);
+
+  // Redoing the resize emits resizedRange forward (before -> resized).
+  ASSERT_TRUE(timeline_.RedoSelectedTimeRangeEdit());
+  ASSERT_EQ(emitted.size(), 5);
+  ASSERT_TRUE(last_resized.has_value());
+  EXPECT_EQ(last_resized->first, before_range);
+  EXPECT_EQ(last_resized->second, resized_range);
+}
+
+TEST_F(RealTimelineImGuiFixture, EmitsBookmarksChangedOnAddAndRemove) {
+  timeline_.set_bookmarks_enabled(true);
+  timeline_.SetVisibleRange({0.0, 100.0});
+  timeline_.set_data_time_range({0.0, 100.0});
+  SimulateFrame();
+
+  std::vector<std::vector<Microseconds>> emitted;
+  timeline_.set_event_callback(
+      [&](absl::string_view type, const EventData& data) {
+        if (type != kBookmarksChanged) return;
+        emitted.push_back(DecodeBookmarks(data));
+      });
+
+  timeline_.AddBookmark(25.0);
+  timeline_.AddBookmark(10.0);
+  // Duplicate nearby bookmark does not emit again.
+  timeline_.AddBookmark(25.0);
+  ASSERT_EQ(emitted.size(), 2);
+  EXPECT_THAT(emitted[0], ElementsAre(25.0));
+  EXPECT_THAT(emitted[1], ElementsAre(10.0, 25.0));
+
+  timeline_.RemoveBookmark(25.0);
+  ASSERT_EQ(emitted.size(), 3);
+  EXPECT_THAT(emitted[2], ElementsAre(10.0));
+
+  // ResetForNewDataset does not emit a user deletion.
+  timeline_.ResetForNewDataset();
+  EXPECT_EQ(emitted.size(), 3);
+}
 }  // namespace
 }  // namespace testing
 }  // namespace traceviewer

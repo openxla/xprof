@@ -2824,6 +2824,19 @@ class Timeline {
   void ToggleSelectedTimeRange(const TimeRange& range);
   void ClearSelectedTimeRanges();
 
+  // Notifies JS hosts (such as the Annotations panel) of user-driven edits to
+  // `selected_time_ranges_` or `bookmarks_` (add, remove, clear, undo, redo,
+  // and edge-resize commit). Programmatic dataset resets (`ResetForNewDataset`)
+  // and test-only/restoration helpers (`AddSelectedTimeRange`) intentionally
+  // skip these notifications so switching datasets or restoring state is not
+  // echoed back as a user edit. When `resized_range` is set (old -> new bounds
+  // from an edge-resize commit), the payload includes `resizedRange` so hosts
+  // can update an existing noted range in place even across edge crossovers.
+  void EmitSelectedTimeRangesChanged(
+      std::optional<std::pair<TimeRange, TimeRange>> resized_range =
+          std::nullopt) const;
+  void EmitBookmarksChanged() const;
+
   // Computes the bounding time range of the active selection, handling either
   // multiple selection (via selected_event_indices_) or single selection
   // (via selected_event_index_). Returns std::nullopt if no event is selected.

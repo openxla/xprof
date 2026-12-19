@@ -9425,6 +9425,7 @@ bool Timeline::IsReleaseAClick() const {
 
 void Timeline::HandleMouseRelease() {
   if (ImGui::IsMouseReleased(0)) {
+    std::optional<std::pair<TimeRange, TimeRange>> resized_range;
     if (HasMovedBeyondClickDistance() &&
         time_range_resizing_state_.has_value() &&
         time_range_resizing_state_->range_index <
@@ -9433,8 +9434,12 @@ void Timeline::HandleMouseRelease() {
       if (selected_time_ranges_[idx] !=
           time_range_resizing_state_->original_range) {
         std::vector<TimeRange> previous = selected_time_ranges_;
-        previous[idx] = time_range_resizing_state_->original_range;
+        const TimeRange original_range =
+            time_range_resizing_state_->original_range;
+        previous[idx] = original_range;
         RecordTimeRangeUndoState(std::move(previous));
+        resized_range =
+            std::make_pair(original_range, selected_time_ranges_[idx]);
       }
     }
     is_dragging_ = false;
@@ -9444,6 +9449,9 @@ void Timeline::HandleMouseRelease() {
     // starts even if no follow-up Draw() runs before the next navigation.
     if (observed_view_during_drag_) {
       UpdateViewHistory();
+    }
+    if (resized_range.has_value()) {
+      EmitSelectedTimeRangesChanged(resized_range);
     }
 
     HandleSelectionOrTimeRangeAddition();
@@ -9561,6 +9569,23 @@ bool Timeline::StepTimeRangeHistory(
       (is_selecting_ && mouse_mode_ != MouseMode::kSelect)) {
     CancelActiveMouseInteraction();
   }
+  std::optional<std::pair<TimeRange, TimeRange>> resized_range;
+  const std::vector<TimeRange>& previous = to_stack.back();
+  if (previous.size() == selected_time_ranges_.size()) {
+    size_t diff_count = 0;
+    size_t diff_idx = 0;
+    for (size_t i = 0; i < previous.size(); ++i) {
+      if (previous[i] != selected_time_ranges_[i]) {
+        ++diff_count;
+        diff_idx = i;
+      }
+    }
+    if (diff_count == 1) {
+      resized_range =
+          std::make_pair(previous[diff_idx], selected_time_ranges_[diff_idx]);
+    }
+  }
+  EmitSelectedTimeRangesChanged(resized_range);
   if (redraw_callback_) redraw_callback_();
   return true;
 }
@@ -9585,6 +9610,7 @@ void Timeline::AppendSelectedTimeRange(const TimeRange& range) {
   CancelTimeRangeResize();
   RecordTimeRangeUndoState();
   selected_time_ranges_.push_back(range);
+  EmitSelectedTimeRangesChanged();
 }
 
 bool Timeline::RemoveSelectedTimeRange(const TimeRange& range) {
@@ -9593,6 +9619,7 @@ bool Timeline::RemoveSelectedTimeRange(const TimeRange& range) {
   if (it == selected_time_ranges_.end()) return false;
   RecordTimeRangeUndoState();
   selected_time_ranges_.erase(it);
+  EmitSelectedTimeRangesChanged();
   return true;
 }
 
@@ -9607,6 +9634,50 @@ void Timeline::ClearSelectedTimeRanges() {
   if (selected_time_ranges_.empty()) return;
   RecordTimeRangeUndoState();
   selected_time_ranges_.clear();
+  EmitSelectedTimeRangesChanged();
+}
+
+void Timeline::EmitSelectedTimeRangesChanged(
+    std::optional<std::pair<TimeRange, TimeRange>> resized_range) const {
+  if (!event_callback_) return;
+  std::vector<EventData> ranges;
+  ranges.reserve(selected_time_ranges_.size());
+  for (const TimeRange& r : selected_time_ranges_) {
+    EventData item;
+    item.try_emplace(std::string(kSelectedTimeRangeStart), r.start());
+    item.try_emplace(std::string(kSelectedTimeRangeEnd), r.end());
+    ranges.push_back(std::move(item));
+  }
+  EventData payload;
+  payload.try_emplace(std::string(kSelectedTimeRangesList), std::move(ranges));
+  if (resized_range.has_value()) {
+    EventData resized;
+    resized.try_emplace(std::string(kSelectedTimeRangeResizedFromStart),
+                        resized_range->first.start());
+    resized.try_emplace(std::string(kSelectedTimeRangeResizedFromEnd),
+                        resized_range->first.end());
+    resized.try_emplace(std::string(kSelectedTimeRangeResizedToStart),
+                        resized_range->second.start());
+    resized.try_emplace(std::string(kSelectedTimeRangeResizedToEnd),
+                        resized_range->second.end());
+    payload.try_emplace(std::string(kSelectedTimeRangeResized),
+                        std::move(resized));
+  }
+  event_callback_(kSelectedTimeRangesChanged, payload);
+}
+
+void Timeline::EmitBookmarksChanged() const {
+  if (!event_callback_) return;
+  std::vector<EventData> items;
+  items.reserve(bookmarks_.size());
+  for (const Microseconds b : bookmarks_) {
+    EventData item;
+    item.try_emplace(std::string(kBookmarkTime), b);
+    items.push_back(std::move(item));
+  }
+  EventData payload;
+  payload.try_emplace(std::string(kBookmarksList), std::move(items));
+  event_callback_(kBookmarksChanged, payload);
 }
 
 ImRect Timeline::GetTimelineArea() const {
@@ -10603,6 +10674,7 @@ void Timeline::AddBookmark(Microseconds time) {
   if (it == bookmarks_.end()) {
     bookmarks_.push_back(time);
     absl::c_sort(bookmarks_);
+    EmitBookmarksChanged();
     if (redraw_callback_) redraw_callback_();
   }
 }
@@ -10612,6 +10684,7 @@ void Timeline::RemoveBookmark(Microseconds time) {
   auto it = absl::c_find(bookmarks_, time);
   if (it != bookmarks_.end()) {
     bookmarks_.erase(it);
+    EmitBookmarksChanged();
     if (redraw_callback_) redraw_callback_();
   }
 }

@@ -31,10 +31,21 @@
     <mat-form-field>
       <mat-label>Profiling duration(ms)</mat-label>
       <input
+        #durationInput
         matInput
         type="number"
+        min="1"
+        [max]="maxInt32"
+        step="1"
+        [errorStateMatcher]="durationErrorStateMatcher"
         [(ngModel)]="duration"
+        (input)="onNumericInput()"
       />
+      @if (!isDurationValid()) {
+        <mat-error class="validation-error">
+          Must be an integer between 1 and {{ maxInt32 }}
+        </mat-error>
+      }
     </mat-form-field>
   </div>
 
@@ -99,10 +110,21 @@
         <mat-form-field>
           <mat-label>Automatically retry N times when no trace event is collected</mat-label>
           <input
+            #numRetryInput
             matInput
             type="number"
+            min="0"
+            [max]="maxNumRetry"
+            step="1"
+            [errorStateMatcher]="numRetryErrorStateMatcher"
             [(ngModel)]="numRetry"
+            (input)="onNumericInput()"
           />
+          @if (!isNumRetryValid()) {
+            <mat-error class="validation-error">
+              Must be an integer between 0 and {{ maxNumRetry }}
+            </mat-error>
+          }
         </mat-form-field>
       </div>
 
@@ -110,10 +132,21 @@
         <mat-form-field>
           <mat-label>Delay the start of profiling (milliseconds)</mat-label>
           <input
+            #delayInput
             matInput
             type="number"
+            min="0"
+            [max]="maxInt32"
+            step="1"
+            [errorStateMatcher]="delayErrorStateMatcher"
             [(ngModel)]="delay"
+            (input)="onNumericInput()"
           />
+          @if (!isDelayValid()) {
+            <mat-error class="validation-error">
+              Must be an integer between 0 and {{ maxInt32 }}
+            </mat-error>
+          }
         </mat-form-field>
       </div>
 
@@ -135,7 +168,7 @@
 </mat-dialog-content>
 
 <mat-dialog-actions>
-  <button mat-raised-button [disabled]="!serviceAddr" (click)="captureProfile()">
+  <button class="capture-btn" mat-raised-button [disabled]="!isFormValid()" (click)="captureProfile()">
     {{ captureButtonLabel | uppercase }}
   </button>
   <button mat-raised-button (click)="close()">

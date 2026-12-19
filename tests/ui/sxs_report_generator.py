@@ -19,6 +19,7 @@ import html
 import json
 import os
 import pathlib
+import re
 import shutil
 import string
 
@@ -31,6 +32,28 @@ except ModuleNotFoundError as sub_err:
   import sxs_diff_engine
 
 _NETWORK_ITEM_HTML = '<li class="network-item network-item-mismatch">{}</li>'
+_RGB_CHANNEL = r"(?:\d+(?:\.\d+)?|\.\d+)%?"
+_ALPHA_VALUE = r"(?:\d+(?:\.\d+)?|\.\d+)%?"
+_COLOR_VALUE_RE = re.compile(
+    r"^(?:"
+    r"#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{4}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})"
+    r"|rgba?\(\s*"
+    + _RGB_CHANNEL
+    + r"(?:\s*,\s*"
+    + _RGB_CHANNEL
+    + r"\s*,\s*"
+    + _RGB_CHANNEL
+    + r"(?:\s*,\s*"
+    + _ALPHA_VALUE
+    + r")?|\s+"
+    + _RGB_CHANNEL
+    + r"\s+"
+    + _RGB_CHANNEL
+    + r"(?:\s*/\s*"
+    + _ALPHA_VALUE
+    + r")?)\s*\)"
+    r")$"
+)
 
 
 def _get_default_template_dir() -> pathlib.Path:
@@ -137,7 +160,7 @@ def _render_img_or_fallback(
 def _has_pixel_delta_view(waypoint: sxs_diff_engine.WaypointDiff) -> bool:
   """Returns whether `waypoint` renders the full 3-mode visual delta section."""
   return (
-      waypoint.visual.diff_ratio > sxs_diff_engine.MAX_VISUAL_DIFF_RATIO
+      waypoint.visual.exceeds_pixel_budget
       or bool(waypoint.visual.dimension_mismatch)
       or bool(waypoint.visual.decode_error)
       or bool(waypoint.visual.mask_error)
@@ -184,6 +207,72 @@ def _render_visual_diff(
   )
 
 
+def _format_token_value(value: str | None) -> str:
+  """Formats a CSS token value with a color swatch, or an em-dash when unset."""
+  if value is None:
+    return '<span class="meta-info">&mdash;</span>'
+  escaped = html.escape(value)
+  swatch = ""
+  if _COLOR_VALUE_RE.match(value):
+    swatch = (
+        f'<span class="token-swatch"'
+        f' style="background-color: {escaped};"></span>'
+    )
+  return f"{swatch}<code>{escaped}</code>"
+
+
+def _render_style_token_diff(
+    templates: _TemplateRegistry,
+    style_tokens: sxs_diff_engine.StyleTokenDiff,
+) -> str:
+  """Renders a compact baseline-to-candidate table of changed GM3 tokens."""
+  rows: list[str] = []
+  for key in sorted(style_tokens.changed):
+    base_val, cand_val = style_tokens.changed[key]
+    rows.append(
+        "        <tr>"
+        f"<td><code>{html.escape(key)}</code></td>"
+        '<td><span class="token-badge token-badge-changed">Changed</span></td>'
+        f"<td>{_format_token_value(base_val)}</td>"
+        f"<td>{_format_token_value(cand_val)}</td>"
+        "</tr>"
+    )
+  for key in sorted(style_tokens.added):
+    rows.append(
+        "        <tr>"
+        f"<td><code>{html.escape(key)}</code></td>"
+        '<td><span class="token-badge token-badge-added">Added</span></td>'
+        f"<td>{_format_token_value(None)}</td>"
+        f"<td>{_format_token_value(style_tokens.added[key])}</td>"
+        "</tr>"
+    )
+  for key in sorted(style_tokens.removed):
+    rows.append(
+        "        <tr>"
+        f"<td><code>{html.escape(key)}</code></td>"
+        '<td><span class="token-badge token-badge-removed">Removed</span></td>'
+        f"<td>{_format_token_value(style_tokens.removed[key])}</td>"
+        f"<td>{_format_token_value(None)}</td>"
+        "</tr>"
+    )
+
+  summary_parts: list[str] = []
+  if style_tokens.changed:
+    summary_parts.append(f"{len(style_tokens.changed)} changed")
+  if style_tokens.added:
+    summary_parts.append(f"{len(style_tokens.added)} added")
+  if style_tokens.removed:
+    summary_parts.append(f"{len(style_tokens.removed)} removed")
+
+  tmpl = string.Template(
+      templates.get_section("style_token_diff_section.html")
+  )
+  return tmpl.safe_substitute(
+      summary=html.escape(", ".join(summary_parts)),
+      token_rows="\n".join(rows),
+  )
+
+
 def _render_screenshot_context(
     templates: _TemplateRegistry,
     waypoint: sxs_diff_engine.WaypointDiff,
@@ -195,6 +284,8 @@ def _render_screenshot_context(
     reasons.append("DOM changed")
   if waypoint.network.has_changes:
     reasons.append("network changed")
+  if waypoint.style_tokens.has_changes:
+    reasons.append("style tokens changed")
   reasons.append("pixels within noise budget")
 
   tmpl = string.Template(
@@ -263,13 +354,19 @@ def _render_waypoint_card(
   if waypoint.dom.unified_diff:
     sections.append(_render_dom_diff(templates, waypoint.dom))
 
+  if waypoint.style_tokens.has_changes:
+    sections.append(
+        _render_style_token_diff(templates, waypoint.style_tokens)
+    )
+
   # A waypoint that did not come back SAME is one a reviewer has to make a
   # call on, so the rendered pages are always shown. The full visual section
   # carries five base64 PNGs (baseline and candidate twice each, plus the
   # heatmap), which across 46 waypoints was most of a 28 MB report, so it is
   # reserved for waypoints with a measured pixel delta. A waypoint that
-  # diverged only on DOM or network gets the two-image side-by-side instead:
-  # the reviewer still sees both pages, at a fifth of the payload.
+  # diverged only on DOM, network, or style tokens gets the two-image
+  # side-by-side instead: the reviewer still sees both pages, at a fifth of the
+  # payload.
   if waypoint.verdict != "SAME":
     if _has_pixel_delta_view(waypoint):
       sections.append(_render_visual_diff(templates, waypoint.visual, card_id))

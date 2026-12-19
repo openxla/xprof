@@ -65,7 +65,7 @@ const FEATURE_FLAG_CONFIGS = [
     name: 'Enable Right Side Panel',
     description:
       'Enable the collapsible right side panel and companion rail in Trace Viewer.',
-    default: false,
+    default: true,
   },
 ] as const;
 

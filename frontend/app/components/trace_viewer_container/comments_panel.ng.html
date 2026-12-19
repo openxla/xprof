@@ -19,7 +19,7 @@
     <div class="comments-empty">
       <mat-icon class="comments-empty-icon" aria-hidden="true">chat_bubble_outline</mat-icon>
       <div class="comments-empty-title">Comments are not available</div>
-      <div class="comments-muted">Comments are saved per session, and this trace has no session.</div>
+      <div class="comments-muted">Comments are saved only in this browser. This trace has no session.</div>
     </div>
   } @else {
     <div class="comments-composer">
@@ -33,7 +33,7 @@
         (keydown.enter)="onComposerEnter($event)"
         aria-label="Add a comment"></textarea>
       <div class="comments-composer-foot">
-        <span class="comments-muted">Enter to post</span>
+        <span class="comments-muted">Enter to post · saved in this browser</span>
         <button
           mat-flat-button
           class="comments-send-btn"
@@ -73,14 +73,11 @@
           @for (option of filterOptions; track option.filter) {
             <button
               mat-menu-item
+              xprofButtonKeyboardActivation
               type="button"
               role="menuitemradio"
               [attr.aria-checked]="filter() === option.filter"
-              (click)="setFilter(option.filter)"
-              (keydown.enter)="activateFocusedButton($event)"
-              (keydown.space)="holdButtonKey($event)"
-              (keyup.space)="releaseButtonKey($event)"
-              (focusout)="disarmButton($event)">
+              (click)="setFilter(option.filter)">
               <mat-icon aria-hidden="true">{{filter() === option.filter ? 'check' : ''}}</mat-icon>
               <span>{{option.label}}</span>
             </button>

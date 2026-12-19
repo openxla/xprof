@@ -4,6 +4,7 @@
       type="button"
       mat-icon-button
       class="rsp-rail-btn"
+      [attr.data-tab-id]="tab.id"
       [class.active]="activeTab === tab.id"
       [attr.aria-pressed]="activeTab === tab.id"
       (click)="onSelectTab(tab.id)"

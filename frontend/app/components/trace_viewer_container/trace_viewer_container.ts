@@ -1058,7 +1058,9 @@ export class TraceViewerContainer
   get isRightSidePanelOpen(): boolean {
     return (
       this.rightSidePanelOpen ||
-      (this.rightSidePanelEnabled && this.activeRightSidePanelTab !== null)
+      (this.rightSidePanelEnabled &&
+        this.activeRightSidePanelTab !== null &&
+        (Boolean(this.commentsSessionId) || this.rightSidePanelTabs.length > 0))
     );
   }
 
@@ -1436,9 +1438,14 @@ export class TraceViewerContainer
         }
       }
     }
+    const hasRightSidePanel =
+      this.rightSidePanelEnabled &&
+      (Boolean(this.commentsSessionId) || this.rightSidePanelTabs.length > 0);
     if (
-      changes['rightSidePanelEnabled'] &&
-      !this.rightSidePanelEnabled &&
+      (changes['rightSidePanelEnabled'] ||
+        changes['commentsSessionId'] ||
+        changes['rightSidePanelTabs']) &&
+      !hasRightSidePanel &&
       this.activeRightSidePanelTab !== null
     ) {
       // A tab that stays active would reopen by itself when the panel is
@@ -1448,10 +1455,10 @@ export class TraceViewerContainer
         .pipe(takeUntil(this.destroyed))
         .subscribe(() => {
           // The panel may have been enabled again in the meantime.
-          if (
-            !this.rightSidePanelEnabled &&
-            this.activeRightSidePanelTab !== null
-          ) {
+          const stillHidden =
+            !this.rightSidePanelEnabled ||
+            (!this.commentsSessionId && this.rightSidePanelTabs.length === 0);
+          if (stillHidden && this.activeRightSidePanelTab !== null) {
             this.activeRightSidePanelTabChange.emit(null);
           }
         });
@@ -1933,6 +1940,17 @@ export class TraceViewerContainer
    */
   protected buildEnabledOnboardingSteps(): FeatureOnboardingStep[] {
     const steps: FeatureOnboardingStep[] = [];
+    if (this.rightSidePanelEnabled && Boolean(this.commentsSessionId)) {
+      steps.push({
+        id: 'right_side_panel',
+        eyebrow: 'Right Side Panel',
+        title: 'Right Side Panel & Comments',
+        body: 'Use the companion rail on the right to open the Comments panel and pin local notes (saved in this browser) to trace events.',
+        placement: 'left',
+        targetSelector: `.rsp-rail-btn[data-tab-id="${COMMENTS_TAB_ID}"]`,
+        spotlightPadding: 8,
+      });
+    }
     if (
       this.readFeatureFlag('enable_hlo_dependency_arrows') &&
       this.hloDependencyArrowsAvailable

@@ -560,7 +560,7 @@
       </mat-drawer-content>
     </mat-drawer-container>
     <right-side-panel-rail
-      *ngIf="rightSidePanelEnabled"
+      *ngIf="rightSidePanelEnabled && (!!commentsSessionId || rightSidePanelTabs.length > 0)"
       [tabs]="railTabs"
       [activeTab]="activeRightSidePanelTab"
       (activeTabChange)="activeRightSidePanelTabChange.emit($event)">

@@ -25,6 +25,7 @@ import {
 import {MatButtonModule} from '@angular/material/button';
 import {MatIconModule} from '@angular/material/icon';
 import {MatTooltipModule} from '@angular/material/tooltip';
+import {ButtonKeyboardActivationDirective} from './button_keyboard_activation';
 
 /** Tab metadata displayed on the far-right companion rail. */
 export interface RightSidePanelTab {
@@ -45,6 +46,7 @@ export interface RightSidePanelTab {
   changeDetection: ChangeDetectionStrategy.OnPush,
   templateUrl: './right_side_panel_rail.ng.html',
   styleUrls: ['./right_side_panel_rail.scss'],
+  hostDirectives: [ButtonKeyboardActivationDirective],
   imports: [MatButtonModule, MatIconModule, MatTooltipModule],
 })
 export class RightSidePanelRail {

@@ -4,7 +4,10 @@ package(default_visibility = ["//frontend:internal"])
 
 xprof_ng_module(
     name = "comments_panel",
-    srcs = ["comments_panel.ts"],
+    srcs = [
+        "button_keyboard_activation.ts",
+        "comments_panel.ts",
+    ],
     assets = [
         ":comments_panel_css",
         "comments_panel.ng.html",

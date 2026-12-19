@@ -34,6 +34,7 @@ import {MatButtonModule} from '@angular/material/button';
 import {MatIconModule} from '@angular/material/icon';
 import {MatMenuModule} from '@angular/material/menu';
 import {MatTooltipModule} from '@angular/material/tooltip';
+import {ButtonKeyboardActivationDirective} from './button_keyboard_activation';
 
 /** Which threads the Comments panel lists. */
 export type CommentFilter = 'open' | 'resolved';
@@ -251,13 +252,9 @@ function maxThreadId(comments: readonly CommentThread[]): number {
   templateUrl: './comments_panel.ng.html',
   styleUrls: ['./comments_panel.scss'],
   changeDetection: ChangeDetectionStrategy.OnPush,
-  host: {
-    '(keydown.enter)': 'activateFocusedButton($event)',
-    '(keydown.space)': 'holdButtonKey($event)',
-    '(keyup.space)': 'releaseButtonKey($event)',
-    '(focusout)': 'disarmButton($event)',
-  },
+  hostDirectives: [ButtonKeyboardActivationDirective],
   imports: [
+    ButtonKeyboardActivationDirective,
     FormsModule,
     MatButtonModule,
     MatIconModule,
@@ -336,62 +333,6 @@ export class CommentsPanel {
     effect(() => {
       this.replyInput()?.nativeElement.focus();
     });
-  }
-
-  /** The button on which Space is held down. Its release clicks the button. */
-  private armedButton: HTMLButtonElement | undefined;
-
-  /**
-   * Clicks the focused button on Enter.
-   *
-   * While the Trace Viewer v2 canvas has the keyboard, it prevents the default
-   * action of keys in the capture phase of the window. For a focused button
-   * that default action is the click, so the click is done here instead.
-   */
-  protected activateFocusedButton(event: Event): void {
-    const button = event.target;
-    if (!(button instanceof HTMLButtonElement)) return;
-    // The click below replaces the default action of the key, and the key
-    // must not reach the keyboard shortcuts of the page.
-    event.preventDefault();
-    event.stopPropagation();
-    if (button.disabled) return;
-    if (event instanceof KeyboardEvent && event.repeat) return;
-    button.click();
-  }
-
-  /**
-   * Keeps Space that is pressed on a button from scrolling the panel and from
-   * the keyboard shortcuts of the page. The button is clicked when the key is
-   * released.
-   */
-  protected holdButtonKey(event: Event): void {
-    const button = event.target;
-    if (!(button instanceof HTMLButtonElement)) return;
-    event.preventDefault();
-    event.stopPropagation();
-    this.armedButton = button.disabled ? undefined : button;
-  }
-
-  /**
-   * Clicks the button on which Space is released, like the default action of
-   * the key does: only if Space was also pressed on that button, and the
-   * button kept the focus in between.
-   */
-  protected releaseButtonKey(event: Event): void {
-    const armedButton = this.armedButton;
-    this.armedButton = undefined;
-    const button = event.target;
-    if (!(button instanceof HTMLButtonElement)) return;
-    event.preventDefault();
-    event.stopPropagation();
-    if (button !== armedButton || button.disabled) return;
-    button.click();
-  }
-
-  /** Space that is held down does not click a button that lost the focus. */
-  protected disarmButton(event: Event): void {
-    if (event.target === this.armedButton) this.armedButton = undefined;
   }
 
   /** Formats how long ago a comment or reply was written. */

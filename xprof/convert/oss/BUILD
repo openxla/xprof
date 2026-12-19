@@ -4,6 +4,9 @@ exports_files(
 )
 
 exports_files(
-    ["url_utils.cc"],
+    [
+        "url_utils.cc",
+        "url_utils_test.cc",
+    ],
     visibility = ["@org_xprof//xprof/convert:__pkg__"],
 )

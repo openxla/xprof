@@ -42,6 +42,7 @@ using ::google::protobuf::contrib::parse_proto::ParseTextProtoOrDie;
 using ::tensorflow::profiler::SessionSnapshot;
 using ::tensorflow::profiler::ToolOptions;
 using ::tensorflow::profiler::XSpace;
+using ::testing::HasSubstr;
 
 class UnifiedGraphViewerProcessorTest : public testing::Test {
  protected:
@@ -428,6 +429,78 @@ TEST_F(UnifiedGraphViewerProcessorTest,
   EXPECT_THAT(txt_with_meta,
               ::testing::AllOf(::testing::HasSubstr("fusion.1"),
                                ::testing::HasSubstr("source_op_meta")));
+}
+
+TEST_F(UnifiedGraphViewerProcessorTest, HandleContentTypesByTypeAndFormat) {
+  xla::HloProto dummy_hlo = ParseTextProtoOrDie(R"pb(
+    hlo_module {
+      name: "my_module"
+      entry_computation_name: "entry"
+      entry_computation_id: 1
+      host_program_shape { result { element_type: F32 } }
+      computations {
+        name: "entry"
+        id: 1
+        root_id: 10
+        instructions {
+          name: "constant.1"
+          opcode: "constant"
+          id: 10
+          shape {
+            element_type: F32
+            layout {}
+          }
+          literal {
+            shape {
+              element_type: F32
+              layout {}
+            }
+            f32s: 1.0
+          }
+        }
+        program_shape { result { element_type: F32 } }
+      }
+    }
+  )pb");
+  ASSERT_OK(WriteBinaryProto(
+      file::JoinPath(session_dir_, "my_module.hlo_proto.pb"), dummy_hlo));
+  std::string xspace_path = file::JoinPath(session_dir_, "test_host.xplane.pb");
+  ASSERT_OK(WriteBinaryProto(xspace_path, XSpace()));
+  ASSERT_OK_AND_ASSIGN(
+      SessionSnapshot snapshot,
+      SessionSnapshot::Create({xspace_path}, /*xspaces=*/std::nullopt));
+
+  struct TestCase {
+    const char* type;
+    const char* format;
+    const char* mime;
+    const char* substr;
+  };
+  static constexpr TestCase kCases[] = {
+      {"adj_nodes", "", "application/json", "\"constant.1\""},
+      {"graph", "html", "text/html", ""},
+      {"graph", "dot", "text/plain", "digraph"},
+      {"pb", "", "application/octet-stream", "constant.1"},
+      {"short_txt", "html", "text/plain", ""},
+  };
+  for (const TestCase& test_case : kCases) {
+    SCOPED_TRACE(std::string(test_case.type) + "/" + test_case.format);
+    ToolOptions options = {{"module_name", std::string("my_module")},
+                           {"node_name", std::string("constant.1")},
+                           {"graph_width", std::string("1")},
+                           {"type", std::string(test_case.type)}};
+    if (*test_case.format != '\0') {
+      options["format"] = std::string(test_case.format);
+    }
+    auto processor = UnifiedProfileProcessorFactory::GetInstance().Create(
+        "graph_viewer", options);
+    ASSERT_NE(processor, nullptr);
+    ASSERT_OK(processor->ProcessSession(snapshot, options));
+    EXPECT_EQ(processor->GetContentType(), test_case.mime);
+    if (*test_case.substr != '\0') {
+      EXPECT_THAT(processor->GetData(), HasSubstr(test_case.substr));
+    }
+  }
 }
 
 }  // namespace

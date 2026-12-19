@@ -1154,6 +1154,7 @@ class ProfilePluginTest(absltest.TestCase):
         'trace_viewer_options': {
             'resolution': '10000',
             'full_dma': True,
+            'overlay': True,
             'start_time_ms': '100',
             'end_time_ms': '200',
             'search_metadata': False,
@@ -1168,6 +1169,7 @@ class ProfilePluginTest(absltest.TestCase):
                 tool='trace_viewer@',
                 host='host1',
                 full_dma='true',
+                overlay='true',
                 resolution='10000',
                 start_time_ms='100',
                 end_time_ms='200',

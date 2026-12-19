@@ -471,5 +471,88 @@ INSTANTIATE_TEST_SUITE_P(
       return info.param.test_name;
     });
 
+class TestStreamingProcessor : public ProfileProcessor {
+ public:
+  bool SupportsStreaming() const override { return true; }
+  absl::StatusOr<std::string> Map(const SessionSnapshot& session_snapshot,
+                                  const std::string& hostname,
+                                  const XSpace& xspace) override {
+    return absl::UnimplementedError("not used");
+  }
+  absl::Status Reduce(
+      const SessionSnapshot& session_snapshot,
+      const std::vector<std::string>& map_output_files) override {
+    return absl::UnimplementedError("not used");
+  }
+  absl::Status ProcessSession(
+      const SessionSnapshot& session_snapshot,
+      const tensorflow::profiler::ToolOptions& options) override {
+    EmitStreamingChunk("frame1", "application/octet-stream");
+    EmitStreamingChunk("frame2", "application/octet-stream");
+    return absl::OkStatus();
+  }
+};
+
+TEST(ProfileProcessorStreamWriterTest, EmitsStreamingChunks) {
+  TestStreamingProcessor processor;
+  EXPECT_TRUE(processor.SupportsStreaming());
+  EXPECT_FALSE(processor.HasStreamedResponse());
+
+  std::vector<std::pair<std::string, std::string>> chunks;
+  processor.SetStreamWriter(
+      [&](absl::string_view data, absl::string_view content_type) {
+        chunks.emplace_back(std::string(data), std::string(content_type));
+      });
+  ASSERT_OK_AND_ASSIGN(
+      SessionSnapshot empty_snapshot,
+      SessionSnapshot::Create({"/tmp/host0.xplane.pb"}, std::nullopt));
+  EXPECT_OK(processor.ProcessSession(empty_snapshot, {}));
+  EXPECT_TRUE(processor.HasStreamedResponse());
+  EXPECT_EQ(processor.StreamedContentType(), "application/octet-stream");
+  EXPECT_THAT(chunks,
+              ::testing::ElementsAre(
+                  std::make_pair(std::string("frame1"),
+                                 std::string("application/octet-stream")),
+                  std::make_pair(std::string("frame2"),
+                                 std::string("application/octet-stream"))));
+}
+
+class NonStreamingTestProcessor : public ProfileProcessor {
+ public:
+  absl::StatusOr<std::string> Map(const SessionSnapshot& session_snapshot,
+                                  const std::string& hostname,
+                                  const XSpace& xspace) override {
+    return absl::UnimplementedError("not used");
+  }
+  absl::Status Reduce(
+      const SessionSnapshot& session_snapshot,
+      const std::vector<std::string>& map_output_files) override {
+    return absl::UnimplementedError("not used");
+  }
+  bool TryEmit(absl::string_view data, absl::string_view content_type) {
+    return EmitStreamingChunk(data, content_type);
+  }
+};
+
+TEST(ProfileProcessorStreamWriterTest, DefaultsAndNegativeEmitStreamingChunk) {
+  NonStreamingTestProcessor processor;
+  EXPECT_FALSE(processor.SupportsStreaming());
+  EXPECT_FALSE(processor.HasStreamedResponse());
+
+  // Returns false when no StreamWriter is registered.
+  EXPECT_FALSE(processor.TryEmit("frame", "application/octet-stream"));
+  EXPECT_FALSE(processor.HasStreamedResponse());
+
+  std::vector<std::pair<std::string, std::string>> chunks;
+  processor.SetStreamWriter(
+      [&](absl::string_view data, absl::string_view content_type) {
+        chunks.emplace_back(std::string(data), std::string(content_type));
+      });
+  // Returns false when payload is empty.
+  EXPECT_FALSE(processor.TryEmit("", "application/octet-stream"));
+  EXPECT_FALSE(processor.HasStreamedResponse());
+  EXPECT_TRUE(chunks.empty());
+}
+
 }  // namespace
 }  // namespace xprof

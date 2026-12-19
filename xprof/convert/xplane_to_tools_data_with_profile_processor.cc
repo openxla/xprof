@@ -22,7 +22,6 @@
 #include "xla/tsl/platform/errors.h"
 #include "xla/tsl/platform/statusor.h"
 #include "xla/tsl/platform/threadpool.h"
-#include "tsl/platform/path.h"
 #include "xprof/convert/profile_processor.h"
 #include "xprof/convert/profile_processor_factory.h"
 #include "xprof/convert/repository.h"
@@ -42,19 +41,11 @@ namespace profiler {
 namespace {
 using xprof::UnifiedProfileProcessor;
 
-constexpr absl::string_view kXplaneFileName = ".xplane.pb";
-
-std::string GetXSpaceFilePath(const SessionSnapshot& session_snapshot,
-                              const std::string& hostname) {
-  return tsl::io::JoinPath(session_snapshot.GetSessionRunDir(),
-                           hostname + kXplaneFileName.data());
-}
-
 xprof::pywrap::WorkerProfileDataRequest CreateWorkerProfileDataRequest(
-    const std::string& xspace_path, const absl::string_view tool_name,
+    absl::string_view xspace_path, const absl::string_view tool_name,
     const ToolOptions& options) {
   ::xprof::pywrap::WorkerProfileDataRequest request;
-  request.mutable_origin_request()->set_session_id(xspace_path);
+  request.mutable_origin_request()->set_session_id(std::string(xspace_path));
   request.mutable_origin_request()->set_tool_name(std::string(tool_name));
   for (const auto& option : options) {
     const auto& [key, value] = option;
@@ -72,7 +63,7 @@ xprof::pywrap::WorkerProfileDataRequest CreateWorkerProfileDataRequest(
   return request;
 }
 
-absl::StatusOr<std::string> CallWorkerService(const std::string& xspace_path,
+absl::StatusOr<std::string> CallWorkerService(absl::string_view xspace_path,
                                               const absl::string_view tool_name,
                                               const ToolOptions& options) {
   ::xprof::pywrap::WorkerProfileDataRequest request =
@@ -112,12 +103,11 @@ absl::StatusOr<std::vector<std::string>> RunWorkerMap(
     tsl::thread::ThreadPool thread_pool(tsl::Env::Default(), __FUNCTION__,
                                         num_hosts);
     for (int i = 0; i < num_hosts; ++i) {
-      thread_pool.Schedule([&session_snapshot, tool_name, &options,
-                            &map_outputs, i] {
-        std::string hostname = session_snapshot.GetHostname(i);
-        std::string xspace_path = GetXSpaceFilePath(session_snapshot, hostname);
-        map_outputs[i] = CallWorkerService(xspace_path, tool_name, options);
-      });
+      thread_pool.Schedule(
+          [&session_snapshot, tool_name, &options, &map_outputs, i] {
+            absl::string_view xspace_path = session_snapshot.GetXSpacePath(i);
+            map_outputs[i] = CallWorkerService(xspace_path, tool_name, options);
+          });
     }
   }
 

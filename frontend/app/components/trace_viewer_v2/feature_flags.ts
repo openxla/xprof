@@ -26,13 +26,13 @@ const FEATURE_FLAG_CONFIGS = [
     id: 'bookmarks',
     name: 'Enable Bookmarks',
     description: 'Enable adding bookmarks at the pointer time with B.',
-    default: false,
+    default: true,
   },
   {
     id: 'enable_track_management',
     name: 'Enable Track Management',
     description: 'Enable the track management feature in Trace Viewer.',
-    default: false,
+    default: true,
   },
   {
     id: 'enable_gm3',
@@ -58,7 +58,7 @@ const FEATURE_FLAG_CONFIGS = [
     id: 'enable_minimap',
     name: 'Enable Minimap',
     description: 'Enable the timeline overview minimap bar in Trace Viewer.',
-    default: false,
+    default: true,
   },
   {
     id: 'enable_right_side_panel',

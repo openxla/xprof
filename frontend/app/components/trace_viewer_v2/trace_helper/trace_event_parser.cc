@@ -619,6 +619,79 @@ EMSCRIPTEN_BINDINGS(trace_event_parser) {
                       if (!app.IsInitialized()) return;
                       app.timeline().set_view_history_enabled(enabled);
                     }))
+      .function("showTimeRange",
+                emscripten::optional_override([](traceviewer::Application& app,
+                                                 Microseconds start_us,
+                                                 Microseconds end_us) {
+                  if (!app.IsInitialized() || !std::isfinite(start_us) ||
+                      !std::isfinite(end_us)) {
+                    return;
+                  }
+                  app.timeline().ShowTimeRange(
+                      {std::min(start_us, end_us), std::max(start_us, end_us)});
+                }))
+      .function(
+          "getVisibleRange",
+          emscripten::optional_override([](traceviewer::Application& app) {
+            if (!app.IsInitialized()) {
+              return emscripten::val::undefined();
+            }
+            const traceviewer::TimeRange range =
+                app.timeline().visible_range_target();
+            emscripten::val obj = emscripten::val::object();
+            obj.set("startUs", range.start());
+            obj.set("endUs", range.end());
+            return obj;
+          }))
+      .function("focusTimeRange",
+                emscripten::optional_override([](traceviewer::Application& app,
+                                                 Microseconds start_us,
+                                                 Microseconds end_us) {
+                  if (!app.IsInitialized() || !std::isfinite(start_us) ||
+                      !std::isfinite(end_us)) {
+                    return;
+                  }
+                  app.timeline().FocusTimeRange(
+                      {std::min(start_us, end_us), std::max(start_us, end_us)});
+                }))
+      .function("restoreSelectedTimeRange",
+                emscripten::optional_override([](traceviewer::Application& app,
+                                                 Microseconds start_us,
+                                                 Microseconds end_us) {
+                  if (!app.IsInitialized() || !std::isfinite(start_us) ||
+                      !std::isfinite(end_us)) {
+                    return false;
+                  }
+                  return app.timeline().RestoreSelectedTimeRange(
+                      {std::min(start_us, end_us), std::max(start_us, end_us)});
+                }))
+      .function("removeSelectedTimeRange",
+                emscripten::optional_override([](traceviewer::Application& app,
+                                                 Microseconds start_us,
+                                                 Microseconds end_us) {
+                  if (!app.IsInitialized() || !std::isfinite(start_us) ||
+                      !std::isfinite(end_us)) {
+                    return false;
+                  }
+                  return app.timeline().RemoveSelectedTimeRangeByBounds(
+                      {std::min(start_us, end_us), std::max(start_us, end_us)});
+                }))
+      .function("restoreBookmark",
+                emscripten::optional_override(
+                    [](traceviewer::Application& app, Microseconds time_us) {
+                      if (!app.IsInitialized() || !std::isfinite(time_us)) {
+                        return false;
+                      }
+                      return app.timeline().RestoreBookmark(time_us);
+                    }))
+      .function("removeBookmark",
+                emscripten::optional_override(
+                    [](traceviewer::Application& app, Microseconds time_us) {
+                      if (!app.IsInitialized() || !std::isfinite(time_us)) {
+                        return false;
+                      }
+                      return app.timeline().RemoveBookmarkByTime(time_us);
+                    }))
       .function("selectEvent",
                 emscripten::optional_override(
                     [](traceviewer::Application& app, int event_index) {

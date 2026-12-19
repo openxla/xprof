@@ -2819,6 +2819,13 @@ void Timeline::SetVisibleRange(const TimeRange& range, bool animate) {
   if (redraw_callback_) redraw_callback_();
 }
 
+void Timeline::ShowTimeRange(TimeRange range) {
+  if (data_time_range_.duration() <= 0.0) return;
+  ConstrainTimeRange(range);
+  SetVisibleRange(range, /*animate=*/true);
+  EmitViewportChanged(range);
+}
+
 bool Timeline::IsValidViewRange(const TimeRange& range) {
   return std::isfinite(range.start()) && std::isfinite(range.end()) &&
          range.duration() > 0.0;
@@ -4224,6 +4231,7 @@ void Timeline::MarkCurrentDataAsFullOverview(
               entry_budget, OverviewCompactionMode::kMarkFullOverview,
               budget.retained_bytes)) {
         UploadGpuFlameInstances();
+        minimap_schedule_dirty_ = true;
       }
     }
   }
@@ -4232,6 +4240,9 @@ void Timeline::MarkCurrentDataAsFullOverview(
   overview_full_trace_loaded_ = full_trace_loaded_;
   overview_is_compacted_ = is_compacted_;
   overview_window_at_full_resolution_ = window_at_full_resolution_;
+  if (minimap_schedule_dirty_) {
+    SyncMinimapState();
+  }
 }
 
 void Timeline::RemapSavedOverviewPyramids(absl::Span<const int> level_shift) {
@@ -4375,43 +4386,47 @@ bool Timeline::RestoreSavedFullOverview() {
   saved_full_overview_.reset();
   is_full_overview_data_ = true;
   stash_full_overview_on_next_update_ = false;
-  set_is_incremental_loading(false);
-  if (had_in_flight_refetch || was_loading_non_overview) {
-    last_refetch_cancelled_by_overview_restore_ = true;
-  }
-  should_restore_scroll_ = true;
-  const bool had_dependencies =
-      dependencies_.event_index >= 0 ||
-      (saved_selection_state_.has_value() &&
-       saved_selection_state_->has_dependencies);
-  dependencies_ = {};
-  SetSelectedEventIndex(-1);
-  event_index_to_scroll_to_ = -1;
-  selected_event_indices_.clear();
-  matching_event_indices_.clear();
-  if (had_dependencies) {
-    EmitSelectedEventDependencies();
-  }
-  if (!search_query_lower_.empty()) {
-    if (search_results_.empty()) {
-      RecomputeSearchResults();
-    } else {
-      ReconcileSearchResultsAndSelection(
-          /*saved_selection=*/std::nullopt, /*update_result_levels=*/true);
+  {
+    ScopedMinimapSyncDefer minimap_defer(*this);
+    set_is_incremental_loading(false);
+    if (had_in_flight_refetch || was_loading_non_overview) {
+      last_refetch_cancelled_by_overview_restore_ = true;
     }
-  }
-  if (data_time_range_.duration() > 0) {
-    InitializeLastFetchRequestRange(data_time_range_);
-  } else {
-    ClearRefetchTrackingState();
-  }
-  if (cached_trace_colors_version_ != palette_.GetTraceVersion()) {
-    RefreshMipAndEntryColorsOnPaletteChange();
-  } else {
-    UploadGpuFlameInstances();
-  }
-  if (had_in_flight_refetch && event_callback_) {
-    event_callback_(kCancelFetchData, EventData{});
+    should_restore_scroll_ = true;
+    const bool had_dependencies =
+        dependencies_.event_index >= 0 ||
+        (saved_selection_state_.has_value() &&
+         saved_selection_state_->has_dependencies);
+    dependencies_ = {};
+    SetSelectedEventIndex(-1);
+    event_index_to_scroll_to_ = -1;
+    selected_event_indices_.clear();
+    matching_event_indices_.clear();
+    if (had_dependencies) {
+      EmitSelectedEventDependencies();
+    }
+    if (!search_query_lower_.empty()) {
+      if (search_results_.empty()) {
+        RecomputeSearchResults();
+      } else {
+        ReconcileSearchResultsAndSelection(
+            /*saved_selection=*/std::nullopt, /*update_result_levels=*/true);
+      }
+    }
+    if (data_time_range_.duration() > 0) {
+      InitializeLastFetchRequestRange(data_time_range_);
+    } else {
+      ClearRefetchTrackingState();
+    }
+    if (cached_trace_colors_version_ != palette_.GetTraceVersion()) {
+      RefreshMipAndEntryColorsOnPaletteChange();
+    } else {
+      UploadGpuFlameInstances();
+    }
+    if (had_in_flight_refetch && event_callback_) {
+      event_callback_(kCancelFetchData, EventData{});
+    }
+    minimap_schedule_dirty_ = true;
   }
   if (redraw_callback_) redraw_callback_();
   return true;
@@ -4523,9 +4538,32 @@ void Timeline::ResetForNewDataset() {
   current_play_time_ = -1.0;
 
   // Data and layout caches.
+  hidden_track_names_.clear();
+  pinned_track_names_.clear();
+  header_hidden_expanded_ = false;
+  header_all_expanded_ = true;
+  header_pinned_expanded_ = true;
   ReleaseContainer(mip_local_color_lut_);
   mip_local_color_lut_group_ = nullptr;
   ClearSavedFullOverview();
+  // Zero data ranges and reset minimap tracking before SetTimelineData({}) so
+  // the reset does not emit a stale minimap update using the prior dataset's
+  // bounds.
+  fetched_data_time_range_ = TimeRange::Zero();
+  data_time_range_ = TimeRange::Zero();
+  last_fetch_request_range_ = TimeRange::Zero();
+  initial_auto_visible_range_.reset();
+  minimap_dragging_ = false;
+  minimap_streaming_active_ = false;
+  has_minimap_schedule_ = false;
+  minimap_schedule_dirty_ = true;
+  last_minimap_data_start_ = -1.0;
+  last_minimap_data_end_ = -1.0;
+  last_minimap_visible_start_ = -1.0;
+  last_minimap_visible_end_ = -1.0;
+  last_minimap_label_width_ = -1.0f;
+  last_minimap_palette_version_ = std::numeric_limits<uint64_t>::max();
+  last_minimap_trace_version_ = std::numeric_limits<uint64_t>::max();
   SetTimelineData({});
   ReleaseContainer(dynamic_raw_scratch_);
   ReleaseContainer(dynamic_instant_scratch_);
@@ -4546,12 +4584,6 @@ void Timeline::ResetForNewDataset() {
   counter_metadata_.clear();
   observed_track_levels_.Clear();
 
-  // A zero visible range makes the next ProcessTraceEvents fit the new
-  // dataset to width.
-  fetched_data_time_range_ = TimeRange::Zero();
-  data_time_range_ = TimeRange::Zero();
-  last_fetch_request_range_ = TimeRange::Zero();
-  initial_auto_visible_range_.reset();
   view_history_.Clear();
   observed_view_ = TimeRange::Zero();
   observed_view_since_ = absl::InfinitePast();
@@ -4559,6 +4591,14 @@ void Timeline::ResetForNewDataset() {
   observed_view_flushed_ = false;
   pending_history_scroll_view_.reset();
   SetVisibleRange(TimeRange::Zero());
+  if ((!event_tooltip_enabled_ || minimap_enabled_) && event_callback_) {
+    EventData clear_payload;
+    clear_payload.try_emplace("dataStartUs", 0.0);
+    clear_payload.try_emplace("dataEndUs", 0.0);
+    clear_payload.try_emplace("visibleStartUs", 0.0);
+    clear_payload.try_emplace("visibleEndUs", 0.0);
+    event_callback_(kMinimapUpdated, clear_payload);
+  }
   ReportViewHistoryChanges();
 }
 
@@ -4851,7 +4891,8 @@ void Timeline::Draw() {
   // The performance impact is fine because HandleKeyboard/HandleWheel() only
   // performs lightweight checks and calculations.
   std::optional<Pixel> pending_press_origin_x;
-  bool is_interacting = is_resizing_label_column_ || is_dragging_track();
+  bool is_interacting =
+      is_resizing_label_column_ || is_dragging_track() || minimap_dragging_;
   if (!is_resizing_label_column_) {
     is_interacting |= HandleKeyboard();
     is_interacting |= HandleWheel();
@@ -8719,7 +8760,7 @@ bool Timeline::DrawHideButton(int group_index, Pixel height,
       hidden_track_names_.erase(it);
       toggled = true;
     } else {
-      if (all_processes_count_ > 1) {
+      if (all_processes_count_ + pinned_processes_count_ > 1) {
         // An empty section has no header row to toggle, so "Hidden" starts
         // collapsed when it gets its first process.
         if (hidden_processes_count_ == 0) header_hidden_expanded_ = false;
@@ -9384,6 +9425,7 @@ bool Timeline::IsReleaseAClick() const {
 
 void Timeline::HandleMouseRelease() {
   if (ImGui::IsMouseReleased(0)) {
+    std::optional<std::pair<TimeRange, TimeRange>> resized_range;
     if (HasMovedBeyondClickDistance() &&
         time_range_resizing_state_.has_value() &&
         time_range_resizing_state_->range_index <
@@ -9392,8 +9434,12 @@ void Timeline::HandleMouseRelease() {
       if (selected_time_ranges_[idx] !=
           time_range_resizing_state_->original_range) {
         std::vector<TimeRange> previous = selected_time_ranges_;
-        previous[idx] = time_range_resizing_state_->original_range;
+        const TimeRange original_range =
+            time_range_resizing_state_->original_range;
+        previous[idx] = original_range;
         RecordTimeRangeUndoState(std::move(previous));
+        resized_range =
+            std::make_pair(original_range, selected_time_ranges_[idx]);
       }
     }
     is_dragging_ = false;
@@ -9403,6 +9449,9 @@ void Timeline::HandleMouseRelease() {
     // starts even if no follow-up Draw() runs before the next navigation.
     if (observed_view_during_drag_) {
       UpdateViewHistory();
+    }
+    if (resized_range.has_value()) {
+      EmitSelectedTimeRangesChanged(resized_range);
     }
 
     HandleSelectionOrTimeRangeAddition();
@@ -9520,6 +9569,126 @@ bool Timeline::StepTimeRangeHistory(
       (is_selecting_ && mouse_mode_ != MouseMode::kSelect)) {
     CancelActiveMouseInteraction();
   }
+  std::optional<std::pair<TimeRange, TimeRange>> resized_range;
+  const std::vector<TimeRange>& previous = to_stack.back();
+  if (previous.size() == selected_time_ranges_.size()) {
+    size_t diff_count = 0;
+    size_t diff_idx = 0;
+    for (size_t i = 0; i < previous.size(); ++i) {
+      if (previous[i] != selected_time_ranges_[i]) {
+        ++diff_count;
+        diff_idx = i;
+      }
+    }
+    if (diff_count == 1) {
+      resized_range =
+          std::make_pair(previous[diff_idx], selected_time_ranges_[diff_idx]);
+    }
+  }
+  EmitSelectedTimeRangesChanged(resized_range);
+  if (redraw_callback_) redraw_callback_();
+  return true;
+}
+
+void Timeline::FocusTimeRange(const TimeRange& range) {
+  if (!std::isfinite(range.start()) || !std::isfinite(range.end())) return;
+  if (data_time_range_.duration() <= 0.0) return;
+  const Microseconds start = std::min(range.start(), range.end());
+  const Microseconds end = std::max(range.start(), range.end());
+  const Microseconds duration = end - start;
+  TimeRange target;
+  if (duration > 0.0) {
+    const Microseconds pad = duration * 0.15;
+    target = TimeRange(start - pad, end + pad);
+  } else {
+    const Microseconds current_dur = visible_range_.target().duration();
+    const Microseconds half = current_dur > 0.0 ? current_dur * 0.5 : 500.0;
+    const Microseconds center =
+        std::clamp(start, data_time_range_.start(), data_time_range_.end());
+    target = TimeRange(center - half, center + half);
+  }
+  ConstrainTimeRange(target);
+  SetVisibleRange(target, /*animate=*/true);
+  EmitViewportChanged(target);
+}
+
+namespace {
+
+bool MatchesOverlayRange(const TimeRange& a, const TimeRange& b,
+                         Microseconds tolerance) {
+  return std::abs(a.start() - b.start()) <= tolerance &&
+         std::abs(a.end() - b.end()) <= tolerance;
+}
+
+bool HasCommittedRangeMatching(
+    absl::Span<const TimeRange> ranges, const TimeRange& target,
+    Microseconds tolerance,
+    std::optional<std::pair<size_t, TimeRange>> active_resize) {
+  for (size_t i = 0; i < ranges.size(); ++i) {
+    const TimeRange candidate =
+        (active_resize.has_value() && active_resize->first == i)
+            ? active_resize->second
+            : ranges[i];
+    if (MatchesOverlayRange(candidate, target, tolerance)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+}  // namespace
+
+bool Timeline::RestoreSelectedTimeRange(const TimeRange& range) {
+  if (!std::isfinite(range.start()) || !std::isfinite(range.end())) {
+    return false;
+  }
+  const TimeRange normalized(std::min(range.start(), range.end()),
+                             std::max(range.start(), range.end()));
+  if (normalized.duration() <= 0.0) return false;
+  const auto active_resize =
+      time_range_resizing_state_.has_value()
+          ? std::make_optional(
+                std::make_pair(time_range_resizing_state_->range_index,
+                               time_range_resizing_state_->original_range))
+          : std::nullopt;
+  if (HasCommittedRangeMatching(selected_time_ranges_, normalized,
+                                kOverlayMatchTolerance, active_resize)) {
+    return false;
+  }
+  CancelTimeRangeResize();
+  selected_time_ranges_.push_back(normalized);
+  time_range_undo_stack_.clear();
+  time_range_redo_stack_.clear();
+  if (redraw_callback_) redraw_callback_();
+  return true;
+}
+
+bool Timeline::RemoveSelectedTimeRangeByBounds(const TimeRange& range) {
+  if (!std::isfinite(range.start()) || !std::isfinite(range.end())) {
+    return false;
+  }
+  const TimeRange normalized(std::min(range.start(), range.end()),
+                             std::max(range.start(), range.end()));
+  const auto active_resize =
+      time_range_resizing_state_.has_value()
+          ? std::make_optional(
+                std::make_pair(time_range_resizing_state_->range_index,
+                               time_range_resizing_state_->original_range))
+          : std::nullopt;
+  if (!HasCommittedRangeMatching(selected_time_ranges_, normalized,
+                                 kOverlayMatchTolerance, active_resize)) {
+    return false;
+  }
+  CancelTimeRangeResize();
+  const auto new_end = std::remove_if(
+      selected_time_ranges_.begin(), selected_time_ranges_.end(),
+      [&](const TimeRange& r) {
+        return MatchesOverlayRange(r, normalized, kOverlayMatchTolerance);
+      });
+  if (new_end == selected_time_ranges_.end()) return false;
+  selected_time_ranges_.erase(new_end, selected_time_ranges_.end());
+  time_range_undo_stack_.clear();
+  time_range_redo_stack_.clear();
   if (redraw_callback_) redraw_callback_();
   return true;
 }
@@ -9544,6 +9713,7 @@ void Timeline::AppendSelectedTimeRange(const TimeRange& range) {
   CancelTimeRangeResize();
   RecordTimeRangeUndoState();
   selected_time_ranges_.push_back(range);
+  EmitSelectedTimeRangesChanged();
 }
 
 bool Timeline::RemoveSelectedTimeRange(const TimeRange& range) {
@@ -9552,6 +9722,7 @@ bool Timeline::RemoveSelectedTimeRange(const TimeRange& range) {
   if (it == selected_time_ranges_.end()) return false;
   RecordTimeRangeUndoState();
   selected_time_ranges_.erase(it);
+  EmitSelectedTimeRangesChanged();
   return true;
 }
 
@@ -9566,6 +9737,50 @@ void Timeline::ClearSelectedTimeRanges() {
   if (selected_time_ranges_.empty()) return;
   RecordTimeRangeUndoState();
   selected_time_ranges_.clear();
+  EmitSelectedTimeRangesChanged();
+}
+
+void Timeline::EmitSelectedTimeRangesChanged(
+    std::optional<std::pair<TimeRange, TimeRange>> resized_range) const {
+  if (!event_callback_) return;
+  std::vector<EventData> ranges;
+  ranges.reserve(selected_time_ranges_.size());
+  for (const TimeRange& r : selected_time_ranges_) {
+    EventData item;
+    item.try_emplace(std::string(kSelectedTimeRangeStart), r.start());
+    item.try_emplace(std::string(kSelectedTimeRangeEnd), r.end());
+    ranges.push_back(std::move(item));
+  }
+  EventData payload;
+  payload.try_emplace(std::string(kSelectedTimeRangesList), std::move(ranges));
+  if (resized_range.has_value()) {
+    EventData resized;
+    resized.try_emplace(std::string(kSelectedTimeRangeResizedFromStart),
+                        resized_range->first.start());
+    resized.try_emplace(std::string(kSelectedTimeRangeResizedFromEnd),
+                        resized_range->first.end());
+    resized.try_emplace(std::string(kSelectedTimeRangeResizedToStart),
+                        resized_range->second.start());
+    resized.try_emplace(std::string(kSelectedTimeRangeResizedToEnd),
+                        resized_range->second.end());
+    payload.try_emplace(std::string(kSelectedTimeRangeResized),
+                        std::move(resized));
+  }
+  event_callback_(kSelectedTimeRangesChanged, payload);
+}
+
+void Timeline::EmitBookmarksChanged() const {
+  if (!event_callback_) return;
+  std::vector<EventData> items;
+  items.reserve(bookmarks_.size());
+  for (const Microseconds b : bookmarks_) {
+    EventData item;
+    item.try_emplace(std::string(kBookmarkTime), b);
+    items.push_back(std::move(item));
+  }
+  EventData payload;
+  payload.try_emplace(std::string(kBookmarksList), std::move(items));
+  event_callback_(kBookmarksChanged, payload);
 }
 
 ImRect Timeline::GetTimelineArea() const {
@@ -10562,6 +10777,7 @@ void Timeline::AddBookmark(Microseconds time) {
   if (it == bookmarks_.end()) {
     bookmarks_.push_back(time);
     absl::c_sort(bookmarks_);
+    EmitBookmarksChanged();
     if (redraw_callback_) redraw_callback_();
   }
 }
@@ -10571,8 +10787,33 @@ void Timeline::RemoveBookmark(Microseconds time) {
   auto it = absl::c_find(bookmarks_, time);
   if (it != bookmarks_.end()) {
     bookmarks_.erase(it);
+    EmitBookmarksChanged();
     if (redraw_callback_) redraw_callback_();
   }
+}
+
+bool Timeline::RestoreBookmark(Microseconds time) {
+  if (!bookmarks_enabled_ || !std::isfinite(time)) return false;
+  const bool exists = absl::c_any_of(bookmarks_, [&](Microseconds b) {
+    return std::abs(b - time) <= kOverlayMatchTolerance;
+  });
+  if (exists) return false;
+  bookmarks_.push_back(time);
+  absl::c_sort(bookmarks_);
+  if (redraw_callback_) redraw_callback_();
+  return true;
+}
+
+bool Timeline::RemoveBookmarkByTime(Microseconds time) {
+  if (!bookmarks_enabled_ || !std::isfinite(time)) return false;
+  const auto new_end =
+      std::remove_if(bookmarks_.begin(), bookmarks_.end(), [&](Microseconds b) {
+        return std::abs(b - time) <= kOverlayMatchTolerance;
+      });
+  if (new_end == bookmarks_.end()) return false;
+  bookmarks_.erase(new_end, bookmarks_.end());
+  if (redraw_callback_) redraw_callback_();
+  return true;
 }
 
 void Timeline::set_track_reordering_enabled(bool enabled) {
@@ -10593,6 +10834,12 @@ void Timeline::ResetTrackOrder() {
   track_order_.Clear();
   ApplyTrackOrderChange(/*animate=*/false);
   NotifyTrackOrderChanged();
+}
+
+void Timeline::SetTrackManagementEnabled(bool enabled) {
+  if (track_management_enabled_ == enabled) return;
+  track_management_enabled_ = enabled;
+  ApplyTrackOrderChange(/*animate=*/false);
 }
 
 void Timeline::ApplyTrackOrderChange(bool animate) {

@@ -98,35 +98,19 @@
         aria-label="Zoom mode">
         <mat-icon fontSet="material-symbols-outlined" aria-hidden="true">height</mat-icon>
       </button>
-      <div class="timing-button-wrapper">
-        <button
-          #timingBtn
-          type="button"
-          mat-icon-button
-          role="radio"
-          class="mode-btn"
-          [class.active]="currentMouseMode === MouseMode.TIMING"
-          [attr.aria-checked]="currentMouseMode === MouseMode.TIMING"
-          (click)="setMouseMode(MouseMode.TIMING)"
-          matTooltip="Measure (4)"
-          [matTooltipDisabled]="showTimingOnboarding"
-          aria-label="Measure mode">
-          <mat-icon fontSet="material-symbols-outlined" aria-hidden="true">fit_width</mat-icon>
-        </button>
-        <!-- Coach Mark Bubble -->
-        <div *ngIf="showTimingOnboarding" class="coach-mark-bubble" role="dialog" aria-labelledby="coach-mark-title">
-          <div class="coach-mark-title" id="coach-mark-title">Measure mode</div>
-          <div class="coach-mark-content">
-            Click and drag on the timeline to measure a time range. In other modes, hold <kbd>Shift</kbd> while you drag or click to measure.
-            <br><br>Tip: Press <kbd>4</kbd> to switch to this mode.
-          </div>
-          <div class="coach-mark-actions">
-            <button type="button" mat-button class="coach-mark-button" (click)="dismissTimingOnboarding()">Got it</button>
-          </div>
-          <!-- Arrow -->
-          <div class="coach-mark-arrow"></div>
-        </div>
-      </div>
+      <button
+        #timingBtn
+        type="button"
+        mat-icon-button
+        role="radio"
+        class="mode-btn"
+        [class.active]="currentMouseMode === MouseMode.TIMING"
+        [attr.aria-checked]="currentMouseMode === MouseMode.TIMING"
+        (click)="setMouseMode(MouseMode.TIMING)"
+        matTooltip="Measure (4)"
+        aria-label="Measure mode">
+        <mat-icon fontSet="material-symbols-outlined" aria-hidden="true">fit_width</mat-icon>
+      </button>
     </div>
 
     <span class="toolbar-divider" aria-hidden="true"></span>
@@ -203,6 +187,9 @@
         <mat-icon fontSet="material-symbols-outlined" aria-hidden="true">help</mat-icon>
       </button>
       <trace-viewer-help-dialog></trace-viewer-help-dialog>
+      <button *ngIf="useTraceViewerV2 && enableFeatureOnboarding" type="button" mat-icon-button xprofButtonKeyboardActivation class="toolbar-action-btn trace-tour-button" [class.pulsing]="isTourButtonPulsing" [disabled]="showLoadingOverlay" (click)="replayFeatureOnboarding()" matTooltip="Take the tour" aria-label="Take the tour">
+        <mat-icon fontSet="material-symbols-outlined" aria-hidden="true">tour</mat-icon>
+      </button>
       <button *ngIf="useTraceViewerV2" type="button" mat-icon-button class="toolbar-action-btn shortcuts-guide-btn" (click)="openHelpDialog()" matTooltip="Keyboard shortcuts (?)" aria-label="Keyboard shortcuts">
         <mat-icon fontSet="material-symbols-outlined" aria-hidden="true">keyboard</mat-icon>
       </button>
@@ -256,8 +243,15 @@
           @if (rightSidePanelEnabled && activeRightSidePanelTab === commentsTabId) {
             <comments-panel
               [sessionId]="commentsSessionId"
+              [revision]="annotationsRevision"
+              [bookmarksEnabled]="bookmarksEnabled"
+              [focusComposerRequest]="composerFocusRequest"
               [anchor]="commentAnchor"
-              (locateEvent)="revealEvent($event)"
+              [getCurrentViewRange]="getCurrentViewRangeFn"
+              (locateAnnotation)="locateAnnotation($event)"
+              (deleteAnnotation)="onDeleteAnnotation($event)"
+              (resolveAnnotation)="onResolveAnnotation($event)"
+              (commentPosted)="clearCommentAnchorOverride()"
               (openCountChange)="setOpenCommentCount($event)"
               (closePanel)="activeRightSidePanelTabChange.emit(null)">
             </comments-panel>
@@ -272,8 +266,9 @@
         <div class="canvas-container" #canvasContainer>
           <ng-content select="[canvasTopBar]"></ng-content>
           <kernel-minimap
-            *ngIf="enableMinimap && !projectedMinimap"
+            *ngIf="enableMinimap && !disableMinimap && !projectedMinimap"
             (visibleRangeChange)="onMinimapVisibleRangeChange($event)"
+            (draggingChange)="onMinimapDraggingChange($event)"
             (selectEvent)="onMinimapSelectEvent($event)">
           </kernel-minimap>
           <canvas class="emscripten" id="canvas" oncontextmenu="event.preventDefault()" (mousedown)="blurActiveElement($event)"></canvas>
@@ -418,6 +413,16 @@
                             [title]="isStackTraceCollapsed ? 'Expand stack trace' : 'Collapse stack trace'">
                             <mat-icon>{{isStackTraceCollapsed ? 'keyboard_arrow_down' : 'keyboard_arrow_up'}}</mat-icon>
                           </button>
+                          <button
+                            *ngIf="rightSidePanelEnabled && commentsSessionId"
+                            type="button"
+                            xprofButtonKeyboardActivation
+                            class="annotate-row-btn"
+                            matTooltip="Annotate this field"
+                            [attr.aria-label]="'Annotate field ' + prop.property"
+                            (click)="annotateDetailField(prop.property, prop.value, $event)">
+                            <mat-icon aria-hidden="true">add_comment</mat-icon>
+                          </button>
                         </span>
                         <span class="detail-value hlo-preview" *ngIf="isPropCollapsed(prop)">{{getPropPreview(prop)}}</span>
                         <span class="detail-value" *ngIf="!isPropCollapsed(prop)">{{prop.value}}</span>
@@ -439,6 +444,16 @@
                           (keydown.space)="navigateToFlowEvent(flow, $event)">
                           {{flow.name}}<span *ngIf="flow.startUsFormatted" class="flow-event-timestamp"> ({{flow.startUsFormatted}})</span>
                         </span>
+                        <button
+                          *ngIf="rightSidePanelEnabled && commentsSessionId"
+                          type="button"
+                          xprofButtonKeyboardActivation
+                          class="annotate-row-btn"
+                          matTooltip="Annotate this flow"
+                          [attr.aria-label]="'Annotate incoming flow ' + flow.name"
+                          (click)="annotateFlow(flow, 'incoming', $event)">
+                          <mat-icon aria-hidden="true">add_comment</mat-icon>
+                        </button>
                       </div>
                       <div class="detail-row flow-event-row flow-event-overflow" *ngIf="inboundOverflowCount > 0">
                         <span class="detail-label"></span>
@@ -456,6 +471,16 @@
                           (keydown.space)="navigateToFlowEvent(flow, $event)">
                           {{flow.name}}<span *ngIf="flow.startUsFormatted" class="flow-event-timestamp"> ({{flow.startUsFormatted}})</span>
                         </span>
+                        <button
+                          *ngIf="rightSidePanelEnabled && commentsSessionId"
+                          type="button"
+                          xprofButtonKeyboardActivation
+                          class="annotate-row-btn"
+                          matTooltip="Annotate this flow"
+                          [attr.aria-label]="'Annotate outgoing flow ' + flow.name"
+                          (click)="annotateFlow(flow, 'outgoing', $event)">
+                          <mat-icon aria-hidden="true">add_comment</mat-icon>
+                        </button>
                       </div>
                       <div class="detail-row flow-event-row flow-event-overflow" *ngIf="outboundOverflowCount > 0">
                         <span class="detail-label"></span>
@@ -569,7 +594,9 @@
   <feature-onboarding-tour
     [steps]="onboardingSteps"
     [open]="useTraceViewerV2 && enableFeatureOnboarding && showFeatureOnboarding"
-    (closed)="onFeatureOnboardingClosed()"
+    [replayAll]="isReplayOnboarding"
+    closeTargetSelector=".trace-tour-button"
+    (closed)="onFeatureOnboardingClosed($event)"
     (actionClick)="onFeatureOnboardingAction($event)">
   </feature-onboarding-tour>
 </div>

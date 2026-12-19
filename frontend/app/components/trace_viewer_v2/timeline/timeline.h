@@ -1077,6 +1077,9 @@ class Timeline {
   void set_track_management_enabled_for_test(bool enabled) {
     track_management_enabled_ = enabled;
   }
+  size_t flattened_group_count_for_test() const {
+    return flattened_groups_.size();
+  }
 
 
   // The provided callback is stored and invoked during the lifetime of this
@@ -1122,6 +1125,9 @@ class Timeline {
   // Animation is useful for smoothing out transitions caused by user actions
   // like zooming to a selection.
   void SetVisibleRange(const TimeRange& range, bool animate = false);
+  // Animates to `range` (clamped to the loaded data range, without extra
+  // padding) and emits `kViewportChanged` so the host URL/state stays in sync.
+  void ShowTimeRange(TimeRange range);
   const TimeRange& visible_range() const { return *visible_range_; }
   const TimeRange& visible_range_target() const {
     return visible_range_.target();
@@ -1149,6 +1155,17 @@ class Timeline {
   void AddSelectedTimeRange(const TimeRange& range) {
     selected_time_ranges_.push_back(range);
   }
+  // Smoothly frames `range` in the viewport (with padding for spans, or
+  // centering the current zoom level for point timestamps such as bookmarks).
+  void FocusTimeRange(const TimeRange& range);
+  // Silently restores a saved selected time range without emitting a change
+  // event, clearing existing undo/redo history when a range is added. Returns
+  // false if an equivalent range already exists.
+  bool RestoreSelectedTimeRange(const TimeRange& range);
+  // Silently removes all selected time ranges matching `range` within
+  // floating-point tolerance without emitting a change event, clearing existing
+  // undo/redo history when any range is removed.
+  bool RemoveSelectedTimeRangeByBounds(const TimeRange& range);
   // Undoes the last user edit to `selected_time_ranges_` (adding, closing, or
   // clearing ranges). Returns false if there is no edit to undo.
   bool UndoSelectedTimeRangeEdit();
@@ -1408,6 +1425,12 @@ class Timeline {
 
   // Removes the specified bookmark.
   void RemoveBookmark(Microseconds time);
+  // Restores a saved bookmark without pixel-threshold deduplication or emitting
+  // a change event. Returns false if an equivalent bookmark already exists.
+  bool RestoreBookmark(Microseconds time);
+  // Silently removes all bookmarks matching `time` within floating-point
+  // tolerance without emitting a change event.
+  bool RemoveBookmarkByTime(Microseconds time);
 
   const std::vector<Microseconds>& bookmarks() const { return bookmarks_; }
   // Enables motion in the track sidebar: expand / collapse transitions that
@@ -1425,6 +1448,9 @@ class Timeline {
   void set_track_management_enabled(bool enabled) {
     track_management_enabled_ = enabled;
   }
+  // Updates track management state and immediately rebuilds flattened track
+  // layout and minimap state if the flag changed.
+  void SetTrackManagementEnabled(bool enabled);
   bool track_management_enabled() const { return track_management_enabled_; }
 
   // Enables reordering tracks by dragging the drag handle (three stacked lines)
@@ -1500,6 +1526,30 @@ class Timeline {
     }
   }
   bool minimap_enabled() const { return minimap_enabled_; }
+
+  // Suppresses incremental refetch requests while the user is actively
+  // dragging the minimap viewport lens or handles.
+  void set_minimap_dragging(bool dragging) { minimap_dragging_ = dragging; }
+  bool minimap_dragging() const { return minimap_dragging_; }
+
+  // RAII guard that defers `SyncMinimapState()` until a batch update has
+  // committed both timeline data and its updated fetched/data time ranges.
+  class ScopedMinimapSyncDefer {
+   public:
+    explicit ScopedMinimapSyncDefer(Timeline& timeline) : timeline_(timeline) {
+      ++timeline_.minimap_sync_defer_depth_;
+    }
+    ~ScopedMinimapSyncDefer() {
+      if (--timeline_.minimap_sync_defer_depth_ == 0) {
+        timeline_.SyncMinimapState();
+      }
+    }
+    ScopedMinimapSyncDefer(const ScopedMinimapSyncDefer&) = delete;
+    ScopedMinimapSyncDefer& operator=(const ScopedMinimapSyncDefer&) = delete;
+
+   private:
+    Timeline& timeline_;
+  };
 
   // Whether hovering a flame-chart event, counter track, or process utilization
   // chart shows the built-in ImGui tooltip. Hosts that draw their own tooltip
@@ -1619,7 +1669,12 @@ class Timeline {
       UpdateViewHistory();
       is_refetch_in_flight_ = false;
     }
+    const bool was_streaming = is_incremental_loading_;
     is_incremental_loading_ = is_incremental_loading;
+    minimap_streaming_active_ = is_incremental_loading;
+    if (was_streaming && !is_incremental_loading && minimap_schedule_dirty_) {
+      SyncMinimapState();
+    }
     ReportViewHistoryChanges();
   }
   bool is_incremental_loading() const { return is_incremental_loading_; }
@@ -1663,7 +1718,8 @@ class Timeline {
 
   // Returns the timeline to its pre-first-load state (data, ranges, selection,
   // search, bookmarks, scroll) so a different dataset can be loaded. Host
-  // toggles and per-name track preferences are kept.
+  // toggles and persisted track order and expanded states are kept, while
+  // transient pin/hide and section-header expansion states are cleared.
   void ResetForNewDataset();
 
   // Returns the cross-slice high-water marks of maximum observed level counts
@@ -2785,6 +2841,19 @@ class Timeline {
   void ToggleSelectedTimeRange(const TimeRange& range);
   void ClearSelectedTimeRanges();
 
+  // Notifies JS hosts (such as the Annotations panel) of user-driven edits to
+  // `selected_time_ranges_` or `bookmarks_` (add, remove, clear, undo, redo,
+  // and edge-resize commit). Programmatic dataset resets (`ResetForNewDataset`)
+  // and test-only/restoration helpers (`AddSelectedTimeRange`) intentionally
+  // skip these notifications so switching datasets or restoring state is not
+  // echoed back as a user edit. When `resized_range` is set (old -> new bounds
+  // from an edge-resize commit), the payload includes `resizedRange` so hosts
+  // can update an existing noted range in place even across edge crossovers.
+  void EmitSelectedTimeRangesChanged(
+      std::optional<std::pair<TimeRange, TimeRange>> resized_range =
+          std::nullopt) const;
+  void EmitBookmarksChanged() const;
+
   // Computes the bounding time range of the active selection, handling either
   // multiple selection (via selected_event_indices_) or single selection
   // (via selected_event_index_). Returns std::nullopt if no event is selected.
@@ -3577,6 +3646,8 @@ class Timeline {
 
   // The maximum number of edits to `selected_time_ranges_` that can be undone.
   static constexpr size_t kMaxTimeRangeUndoSteps = 50;
+  // Tolerance in microseconds when matching stored overlay ranges/bookmarks.
+  static constexpr Microseconds kOverlayMatchTolerance = 1e-6;
   std::vector<TimeRange> selected_time_ranges_;
   // Snapshots of `selected_time_ranges_` taken before each user edit, oldest
   // first.
@@ -3666,6 +3737,9 @@ class Timeline {
 
   bool minimap_schedule_dirty_ = true;
   bool has_minimap_schedule_ = false;
+  bool minimap_streaming_active_ = false;
+  bool minimap_dragging_ = false;
+  int minimap_sync_defer_depth_ = 0;
   Microseconds last_minimap_data_start_ = -1.0;
   Microseconds last_minimap_data_end_ = -1.0;
   Microseconds last_minimap_visible_start_ = -1.0;

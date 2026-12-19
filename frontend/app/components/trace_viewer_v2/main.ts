@@ -359,6 +359,17 @@ declare global {
   SetSelectedEventTimeRangeEnabled?(enabled: boolean): void;
   /** Enables or disables reordering tracks by their drag handle. */
   SetTrackReorderingEnabled?(enabled: boolean): void;
+  /** Enables or disables process-level track management headers and buttons. */
+  SetTrackManagementEnabled?(enabled: boolean): void;
+  /** Enables or disables adding and rendering timeline bookmarks. */
+  SetBookmarksEnabled?(enabled: boolean): void;
+  /** Enables or disables timeline overview minimap updates. */
+  SetMinimapEnabled?(enabled: boolean): void;
+  /**
+   * Notifies the timeline whether the user is actively dragging the minimap
+   * lens or resize handles, suppressing intermediate refetch requests.
+   */
+  SetMinimapDragging?(dragging: boolean): void;
   /**
    * Sets the `localStorage` key used for saving and restoring the track order
    * (`xprof_trace_viewer_track_order` by default), and immediately restores
@@ -535,6 +546,33 @@ declare global {
        * the history stack.
        */
       setViewHistoryEnabled?(enabled: boolean): void;
+      /**
+       * Smoothly navigates to `[startUs, endUs]` without extra padding and
+       * emits a viewport-changed event so host URL state stays in sync.
+       */
+      showTimeRange?(startUs: number, endUs: number): void;
+      /** Returns the current target visible timeline range in microseconds. */
+      getVisibleRange?(): {startUs: number; endUs: number} | undefined;
+      /** Smoothly frames a time range (or centers a point timestamp when start == end). */
+      focusTimeRange?(startUs: number, endUs: number): void;
+      /**
+       * Restores a saved selected time range without recording undo or emitting
+       * change events. Clears existing undo/redo history when a range is added.
+       */
+      restoreSelectedTimeRange?(startUs: number, endUs: number): boolean;
+      /**
+       * Removes all selected time ranges matching [startUs, endUs] within
+       * tolerance (1e-6 us) without emitting change events. Clears existing
+       * undo/redo history when any range is removed.
+       */
+      removeSelectedTimeRange?(startUs: number, endUs: number): boolean;
+      /** Restores a saved bookmark without emitting change events. */
+      restoreBookmark?(timeUs: number): boolean;
+      /**
+       * Removes all bookmarks matching `timeUs` within tolerance (1e-6 us)
+       * without emitting change events.
+       */
+      removeBookmark?(timeUs: number): boolean;
     };
   };
 }

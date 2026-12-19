@@ -2805,6 +2805,7 @@ bool DataProvider::ProcessPrepackedTraceEventsInternal(
 
   TimeBounds build_bounds;
   size_t emitted_events = 0;
+  Timeline::ScopedMinimapSyncDefer minimap_defer(timeline);
   timeline.UpdateTimelineData([&]() -> FlameChartTimelineData {
     PackedTimelineBuildState build = CreatePackedTimelineBuildState(
         interned_strings_count, origin_est.min_observed_start_ps,

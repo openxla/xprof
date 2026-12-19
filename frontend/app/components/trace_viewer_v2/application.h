@@ -172,6 +172,13 @@ class Application {
     }
   }
 
+  // Enables or disables process-level track management (Pinned/Hidden/All
+  // headers and pin/hide row buttons). Independent of track reordering.
+  void SetTrackManagementEnabled(bool enabled) {
+    if (timeline_) {
+      timeline_->SetTrackManagementEnabled(enabled);
+    }
+  }
   // Expands every process track by default instead of only the first process.
   void SetExpandAllProcessesByDefault(bool enabled) {
     data_provider_.set_expand_all_processes_by_default(enabled);

@@ -39,6 +39,7 @@ export const ShortcutKey = {
   CTRL_OR_CMD_Z: 'Ctrl/Cmd+Z',
   ENTER: 'Enter',
   SHIFT_ENTER: 'Shift+Enter',
+  B: 'B',
   M: 'M',
   SEMICOLON: ';',
   QUESTION: '?',
@@ -429,12 +430,12 @@ export const TRACE_VIEWER_SHORTCUTS: ShortcutSection[] = [
         },
       },
       {
-        description: 'Bookmark selection',
+        description: 'Mark / clear selected time range',
         keys: [ShortcutKey.M],
-        mouseControl: {
-          label: 'Click bookmark icon',
-          icon: 'click',
-        },
+      },
+      {
+        description: 'Add bookmark at pointer',
+        keys: [ShortcutKey.B],
       },
       {
         description: 'Open Settings',

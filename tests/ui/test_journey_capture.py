@@ -57,6 +57,7 @@ class _FakePage:
     self._evaluate_results = list(evaluate_results or [])
     self._default_result = default_result
     self.waits: list[int] = []
+    self.evaluate_calls: list[tuple[str, object]] = []
 
   def on(self, event: str, handler: object) -> None:
     self.handlers.setdefault(event, []).append(handler)
@@ -67,7 +68,7 @@ class _FakePage:
         handler(payload)
 
   def evaluate(self, script: str, arg: object = None) -> object:
-    del script, arg
+    self.evaluate_calls.append((script, arg))
     if not self._evaluate_results:
       if self._default_result == "drift":
         return f"<html>drift-{len(self.waits)}</html>"
@@ -79,6 +80,89 @@ class _FakePage:
 
   def wait_for_timeout(self, ms: int) -> None:
     self.waits.append(ms)
+
+
+class _FakeMouse:
+  """Minimal Playwright Mouse double."""
+
+  def move(self, x: float, y: float) -> None:
+    del x, y
+
+
+class _FakeLocator:
+  """Minimal Playwright Locator double recording its CSS selector."""
+
+  def __init__(self, selector: str):
+    self.selector = selector
+
+  def all(self) -> list[object]:
+    return []
+
+
+class _FakeExpectation:
+  """Minimal Playwright expect() assertion double."""
+
+  def __init__(
+      self,
+      locator: _FakeLocator,
+      calls: list[tuple[str, int, int]],
+      error: Exception | None = None,
+  ):
+    self._locator = locator
+    self._calls = calls
+    self._error = error
+
+  def to_have_count(self, count: int, timeout: int) -> None:
+    self._calls.append((self._locator.selector, count, timeout))
+    if self._error is not None:
+      raise self._error
+
+
+class _FakeSyncApi:
+  """Minimal playwright.sync_api double recording expect() calls."""
+
+  def __init__(self, error: Exception | None = None):
+    self.calls: list[tuple[str, int, int]] = []
+    self._error = error
+
+  def expect(self, locator: _FakeLocator) -> _FakeExpectation:
+    return _FakeExpectation(locator, self.calls, self._error)
+
+
+class _FakeCapturePage(_FakePage):
+  """Page double for capture_waypoint tests."""
+
+  def __init__(self):
+    super().__init__(
+        evaluate_results=[
+            None,  # blur
+            True,
+            True,  # angular stable
+            [0, True],
+            [0, True],
+            [0, True],  # chart loader
+            [1, 0],  # charts render
+            None,  # raf SVG settle
+            "ready",  # fonts.ready
+            "<html>settled</html>",
+            "<html>settled</html>",
+            "<html>settled</html>",  # dom quiescence
+            [[10, 20, 110, 44], [0, 860, 120, 890]],  # mask_boxes
+        ],
+        default_result="<html>settled</html>",
+    )
+    self.mouse = _FakeMouse()
+    self.screenshot_calls: list[dict[str, object]] = []
+
+  def wait_for_load_state(self, state: str, timeout: int) -> None:
+    del state, timeout
+
+  def locator(self, selector: str) -> _FakeLocator:
+    return _FakeLocator(selector)
+
+  def screenshot(self, **kwargs: object) -> bytes:
+    self.screenshot_calls.append(kwargs)
+    return b"\x89PNG\r\n\x1a\nfake"
 
 
 # pylint: disable=protected-access
@@ -251,6 +335,19 @@ class JourneyCaptureTest(unittest.TestCase):
     # 1. Instant settle after two consecutive True samples.
     instant_page = _FakePage([True, True])
     self.assertTrue(journey_capture._wait_for_angular_stable(instant_page))
+    self.assertEqual(
+        instant_page.evaluate_calls,
+        [
+            (
+                journey_capture._ANGULAR_IS_STABLE_JS,
+                journey_capture._HOST_SPINNER_SELECTOR,
+            ),
+            (
+                journey_capture._ANGULAR_IS_STABLE_JS,
+                journey_capture._HOST_SPINNER_SELECTOR,
+            ),
+        ],
+    )
 
     # 2. Unbootstrapped <app> host page (False -> False -> True -> True) polls
     # under the main stability deadline until Angular testabilities settle.
@@ -298,6 +395,27 @@ class JourneyCaptureTest(unittest.TestCase):
 
     # 6. Placeholder about:blank iframes are excluded from iframe bypass.
     self.assertIn("about:blank", journey_capture._ANGULAR_IS_STABLE_JS)
+    # 7. Hidden spinners (e.g., a visibility: hidden mat-spinner kept mounted
+    # in the header) must not keep Angular stability polling until timeout.
+    self.assertTrue(
+        journey_capture._ANGULAR_IS_STABLE_JS.startswith("(spinnerSelector) =>")
+    )
+    self.assertIn(
+        "window.getComputedStyle", journey_capture._ANGULAR_IS_STABLE_JS
+    )
+    self.assertIn(
+        "cs.visibility === 'hidden'", journey_capture._ANGULAR_IS_STABLE_JS
+    )
+    self.assertIn(
+        "cs.visibility === 'collapse'", journey_capture._ANGULAR_IS_STABLE_JS
+    )
+    self.assertIn(
+        "cs.display === 'none'", journey_capture._ANGULAR_IS_STABLE_JS
+    )
+    self.assertIn(
+        "const hasActiveSpinner = hasVisibleMatch(spinnerSelector);",
+        journey_capture._ANGULAR_IS_STABLE_JS,
+    )
 
   def test_nested_doc_is_painted_rejects_empty_body_and_about_blank(self):
     """Verifies empty body children and about:blank are rejected."""
@@ -626,55 +744,44 @@ class JourneyCaptureTest(unittest.TestCase):
       self,
   ):
     """Verifies capture_waypoint takes one unmasked PNG and records boxes."""
-    screenshot_calls: list[dict[str, object]] = []
-
-    class _CapturePage(_FakePage):
-      """Page double recording screenshot kwargs and mask-box evaluation."""
-
-      def __init__(self):
-        super().__init__(
-            evaluate_results=[
-                None,  # blur
-                True,
-                True,  # angular stable
-                [0, True],
-                [0, True],
-                [0, True],  # chart loader
-                [1, 0],  # charts render
-                None,  # raf SVG settle
-                "ready",  # fonts.ready
-                "<html>settled</html>",
-                "<html>settled</html>",
-                "<html>settled</html>",  # dom quiescence
-                [[10, 20, 110, 44], [0, 860, 120, 890]],  # mask_boxes
-            ],
-            default_result="<html>settled</html>",
-        )
-        self.mouse = mock.MagicMock()
-
-      def wait_for_load_state(self, state: str, timeout: int) -> None:
-        del state, timeout
-
-      def locator(self, selector: str) -> object:
-        del selector
-        loc = mock.MagicMock()
-        loc.all.return_value = []
-        return loc
-
-      def screenshot(self, **kwargs: object) -> bytes:
-        screenshot_calls.append(kwargs)
-        return b"\x89PNG\r\n\x1a\nfake"
-
-    page = _CapturePage()
+    page = _FakeCapturePage()
     recorder = journey_capture.NetworkRecorder(page)
     with mock.patch.object(journey_capture, "sync_api", None):
       wp = journey_capture.capture_waypoint(page, recorder, "00_overview_page")
 
-    self.assertEqual(len(screenshot_calls), 1)
-    self.assertNotIn("mask", screenshot_calls[0])
-    self.assertNotIn("mask_color", screenshot_calls[0])
+    self.assertEqual(len(page.screenshot_calls), 1)
+    self.assertNotIn("mask", page.screenshot_calls[0])
+    self.assertNotIn("mask_color", page.screenshot_calls[0])
     self.assertTrue(wp.stabilized)
     self.assertEqual(wp.mask_boxes, ((10, 20, 110, 44), (0, 860, 120, 890)))
+
+  def test_capture_waypoint_waits_for_visible_host_spinners_to_clear(self):
+    page = _FakeCapturePage()
+    recorder = journey_capture.NetworkRecorder(page)
+    fake_sync_api = _FakeSyncApi()
+    with mock.patch.object(journey_capture, "sync_api", fake_sync_api):
+      wp = journey_capture.capture_waypoint(page, recorder, "00_overview_page")
+
+    self.assertTrue(wp.stabilized)
+    self.assertEqual(wp.unsettled_reasons, ())
+    self.assertEqual(
+        fake_sync_api.calls,
+        [(f":is({journey_capture._HOST_SPINNER_SELECTOR}):visible", 0, 15000)],
+    )
+
+  def test_capture_waypoint_records_timeout_when_spinner_persists(self):
+    page = _FakeCapturePage()
+    recorder = journey_capture.NetworkRecorder(page)
+    fake_sync_api = _FakeSyncApi(error=AssertionError("spinner still visible"))
+    with mock.patch.object(journey_capture, "sync_api", fake_sync_api):
+      wp = journey_capture.capture_waypoint(page, recorder, "00_overview_page")
+
+    self.assertFalse(wp.stabilized)
+    self.assertEqual(wp.unsettled_reasons, ("loading_indicators_timeout",))
+    self.assertEqual(
+        fake_sync_api.calls,
+        [(f":is({journey_capture._HOST_SPINNER_SELECTOR}):visible", 0, 15000)],
+    )
 
 
 if __name__ == "__main__":

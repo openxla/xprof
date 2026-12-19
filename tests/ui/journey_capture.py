@@ -332,10 +332,19 @@ def _normalized_html(page: Any) -> str:
 # reached so Trace Viewer's in-zone interval(3000) tutorial rotation does not
 # block until the 15s timeout.
 #
+# Host-level loading indicators checked when short-circuiting Angular stability
+# for iframe-hosted tools. Permanently mounted hidden spinners (such as the
+# header Capture Profile button's visibility: hidden mat-spinner) must be
+# ignored via computed visibility rather than treated as active loaders.
+_HOST_SPINNER_SELECTOR = (
+    ".mat-mdc-progress-spinner, mat-spinner, .loading-spinner, "
+    "mat-progress-bar, .mat-mdc-progress-bar, .loading-message"
+)
+
 # Sampling is driven from Python rather than from a timer inside this snippet,
 # because a timer scheduled here would itself be a pending task in whichever
 # zone it lands in and could keep the page from ever reporting stable.
-_ANGULAR_IS_STABLE_JS = """() => {
+_ANGULAR_IS_STABLE_JS = """(spinnerSelector) => {
   if (typeof window.getAllAngularTestabilities !== 'function') {
     return document.querySelector('app') !== null ? false : null;
   }
@@ -344,20 +353,32 @@ _ANGULAR_IS_STABLE_JS = """() => {
     return document.querySelector('app') !== null ? false : null;
   }
   if (testabilities.every(t => t.isStable())) return true;
-  const hasVisibleSourcedIframe = Array.from(document.querySelectorAll('iframe')).some(
+  const isVisible = el => {
+    const cs = window.getComputedStyle(el);
+    if (cs.display === 'none' || cs.visibility === 'hidden' ||
+        cs.visibility === 'collapse') {
+      return false;
+    }
+    if (el.offsetParent === null && cs.position !== 'fixed') {
+      return false;
+    }
+    const r = el.getBoundingClientRect();
+    return r.width > 0 && r.height > 0;
+  };
+  const hasVisibleMatch = selector =>
+      Array.from(document.querySelectorAll(selector)).some(isVisible);
+  const hasVisibleSourcedIframe = Array.from(
+      document.querySelectorAll('iframe')
+  ).some(
       f => {
         const src = (f.getAttribute('src') || '').trim();
-        return f.offsetParent !== null &&
-               f.getBoundingClientRect().width > 0 &&
+        return isVisible(f) &&
                Boolean(src) &&
                src.toLowerCase() !== 'about:blank';
       }
   );
   if (hasVisibleSourcedIframe) {
-    const hasActiveSpinner = document.querySelector(
-        '.mat-mdc-progress-spinner, mat-spinner, .loading-spinner, ' +
-        'mat-progress-bar, .mat-mdc-progress-bar, .loading-message'
-    );
+    const hasActiveSpinner = hasVisibleMatch(spinnerSelector);
     if (!hasActiveSpinner) return true;
   }
   return false;
@@ -385,7 +406,7 @@ def _wait_for_angular_stable(page: Any) -> bool:
   stable_count = 0
   while time.monotonic() < deadline:
     try:
-      is_stable = page.evaluate(_ANGULAR_IS_STABLE_JS)
+      is_stable = page.evaluate(_ANGULAR_IS_STABLE_JS, _HOST_SPINNER_SELECTOR)
     except _PlaywrightError:
       stable_count = 0
       page.wait_for_timeout(_ANGULAR_STABLE_POLL_MS)
@@ -839,11 +860,7 @@ def capture_waypoint(
   if sync_api is not None:
     try:
       sync_api.expect(
-          page.locator(
-              ":is(.mat-mdc-progress-spinner, mat-spinner, .loading-spinner,"
-              " mat-progress-bar, .mat-mdc-progress-bar,"
-              " .loading-message):visible"
-          )
+          page.locator(f":is({_HOST_SPINNER_SELECTOR}):visible")
       ).to_have_count(0, timeout=15000)
     except (_PlaywrightError, AssertionError):
       logging.warning(

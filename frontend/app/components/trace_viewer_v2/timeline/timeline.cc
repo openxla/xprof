@@ -4508,6 +4508,7 @@ void Timeline::ResetForNewDataset() {
   // Time-range selection, bookmarks and in-progress interaction.
   selected_time_ranges_.clear();
   time_range_undo_stack_.clear();
+  time_range_redo_stack_.clear();
   current_selected_time_range_.reset();
   time_range_resizing_state_.reset();
   bookmarks_.clear();
@@ -8949,10 +8950,20 @@ bool Timeline::HandleKeyboard() {
     }
   }
 
-  // Undo the last edit to selected time ranges ('Ctrl+Z' / 'Cmd+Z').
-  if ((io.KeyCtrl != io.KeySuper) && !io.KeyShift && !io.KeyAlt &&
+  // Undo / redo edits to selected time ranges ('Ctrl/Cmd+Z',
+  // 'Ctrl/Cmd+Shift+Z', or non-macOS 'Ctrl+Y').
+  const bool has_primary_mod = io.KeyCtrl != io.KeySuper;
+  if (has_primary_mod && !io.KeyShift && !io.KeyAlt &&
       ImGui::IsKeyPressed(ImGuiKey_Z, /*repeat=*/false)) {
     if (UndoSelectedTimeRangeEdit()) {
+      is_interacting = true;
+    }
+  } else if (!io.KeyAlt &&
+             ((has_primary_mod && io.KeyShift &&
+               ImGui::IsKeyPressed(ImGuiKey_Z, /*repeat=*/false)) ||
+              (io.KeyCtrl && !io.KeySuper && !io.KeyShift &&
+               ImGui::IsKeyPressed(ImGuiKey_Y, /*repeat=*/false)))) {
+    if (RedoSelectedTimeRangeEdit()) {
       is_interacting = true;
     }
   }
@@ -9490,6 +9501,25 @@ void Timeline::RecordTimeRangeUndoState(
     time_range_undo_stack_.pop_front();
   }
   time_range_undo_stack_.push_back(std::move(previous_ranges));
+  time_range_redo_stack_.clear();
+}
+
+bool Timeline::StepTimeRangeHistory(
+    std::deque<std::vector<TimeRange>>& from_stack,
+    std::deque<std::vector<TimeRange>>& to_stack) {
+  if (from_stack.empty()) return false;
+  // `RecordTimeRangeUndoState()` caps `undo` at `kMaxTimeRangeUndoSteps` and
+  // clears `redo`, so `undo.size() + redo.size() <= kMaxTimeRangeUndoSteps`
+  // holds across every undo/redo swap.
+  to_stack.push_back(std::move(selected_time_ranges_));
+  selected_time_ranges_ = std::move(from_stack.back());
+  from_stack.pop_back();
+  if (current_selected_time_range_.has_value() ||
+      (is_selecting_ && mouse_mode_ != MouseMode::kSelect)) {
+    CancelActiveMouseInteraction();
+  }
+  if (redraw_callback_) redraw_callback_();
+  return true;
 }
 
 bool Timeline::UndoSelectedTimeRangeEdit() {
@@ -9497,15 +9527,15 @@ bool Timeline::UndoSelectedTimeRangeEdit() {
     if (redraw_callback_) redraw_callback_();
     return true;
   }
-  if (time_range_undo_stack_.empty()) return false;
-  selected_time_ranges_ = std::move(time_range_undo_stack_.back());
-  time_range_undo_stack_.pop_back();
-  if (current_selected_time_range_.has_value() ||
-      (is_selecting_ && mouse_mode_ != MouseMode::kSelect)) {
+  return StepTimeRangeHistory(time_range_undo_stack_, time_range_redo_stack_);
+}
+
+bool Timeline::RedoSelectedTimeRangeEdit() {
+  if (time_range_redo_stack_.empty()) return false;
+  if (time_range_resizing_state_.has_value()) {
     CancelActiveMouseInteraction();
   }
-  if (redraw_callback_) redraw_callback_();
-  return true;
+  return StepTimeRangeHistory(time_range_redo_stack_, time_range_undo_stack_);
 }
 
 void Timeline::AppendSelectedTimeRange(const TimeRange& range) {

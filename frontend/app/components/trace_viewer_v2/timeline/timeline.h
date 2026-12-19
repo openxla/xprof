@@ -1152,6 +1152,9 @@ class Timeline {
   // Undoes the last user edit to `selected_time_ranges_` (adding, closing, or
   // clearing ranges). Returns false if there is no edit to undo.
   bool UndoSelectedTimeRangeEdit();
+  // Reapplies the last undone edit to `selected_time_ranges_`. Returns false if
+  // there is no edit to redo.
+  bool RedoSelectedTimeRangeEdit();
   const std::vector<TimeRange>& selected_time_ranges() const {
     return selected_time_ranges_;
   }
@@ -2773,6 +2776,8 @@ class Timeline {
 
   // Helpers that mutate `selected_time_ranges_` in response to user actions.
   bool CancelTimeRangeResize();
+  bool StepTimeRangeHistory(std::deque<std::vector<TimeRange>>& from_stack,
+                            std::deque<std::vector<TimeRange>>& to_stack);
   void RecordTimeRangeUndoState();
   void RecordTimeRangeUndoState(std::vector<TimeRange> previous_ranges);
   void AppendSelectedTimeRange(const TimeRange& range);
@@ -3576,6 +3581,8 @@ class Timeline {
   // Snapshots of `selected_time_ranges_` taken before each user edit, oldest
   // first.
   std::deque<std::vector<TimeRange>> time_range_undo_stack_;
+  // Snapshots pushed on undo so `RedoSelectedTimeRangeEdit()` can reapply them.
+  std::deque<std::vector<TimeRange>> time_range_redo_stack_;
   std::vector<Microseconds> bookmarks_;
 
   std::optional<ImVec2> selection_start_pos_;

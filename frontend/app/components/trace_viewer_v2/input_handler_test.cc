@@ -5,6 +5,7 @@
 
 #include <cstdint>
 #include <limits>
+#include <vector>
 
 #include <gtest/gtest.h>
 #include "imgui.h"
@@ -558,19 +559,82 @@ TEST_F(InputHandlerTest, HandleKeyDownMatchesLogicalKeyZForNonQwertyLayouts) {
   ImGui::EndFrame();
 }
 
-TEST_F(InputHandlerTest, HandleKeyDownLeavesCtrlShiftAndAltZToBrowser) {
+TEST_F(InputHandlerTest, HandleKeyDownQueuesRedoShortcutsAndReleasesNextFrame) {
+  ImGuiIO& io = ImGui::GetIO();
   const bool is_mac = IsMacPlatformForTest() != 0;
-  for (bool use_alt : {false, true}) {
+  struct RedoCase {
+    bool ctrl;
+    bool meta;
+    bool shift;
+    const char* code;
+    const char* key;
+    ImGuiKey expected_key;
+  };
+  std::vector<RedoCase> cases = {
+      {!is_mac, is_mac, true, "KeyZ", "Z", ImGuiKey_Z},
+  };
+  if (!is_mac) {
+    cases.push_back({true, false, false, "KeyY", "y", ImGuiKey_Y});
+  }
+  for (const RedoCase& c : cases) {
     EmscriptenKeyboardEvent event;
     memset(&event, 0, sizeof(event));
-    event.ctrlKey = !is_mac;
-    event.metaKey = is_mac;
-    event.shiftKey = !use_alt;
-    event.altKey = use_alt;
-    strncpy(event.code, "KeyZ", sizeof(event.code) - 1);
-    strncpy(event.key, "z", sizeof(event.key) - 1);
+    event.ctrlKey = c.ctrl;
+    event.metaKey = c.meta;
+    event.shiftKey = c.shift;
+    strncpy(event.code, c.code, sizeof(event.code) - 1);
+    strncpy(event.key, c.key, sizeof(event.key) - 1);
 
-    EXPECT_FALSE(HandleKeyDown(0, &event, nullptr));
+    EXPECT_TRUE(HandleKeyDown(0, &event, nullptr));
+
+    io.DeltaTime = 1.0f / 60.0f;
+    ImGui::NewFrame();
+    EXPECT_TRUE(ImGui::IsKeyPressed(c.expected_key, /*repeat=*/false));
+    ImGui::EndFrame();
+
+    ImGui::NewFrame();
+    EXPECT_FALSE(ImGui::IsKeyDown(c.expected_key));
+    ImGui::EndFrame();
+  }
+}
+
+TEST_F(InputHandlerTest, HandleKeyDownLeavesInvalidRedoModifiersToBrowser) {
+  const bool is_mac = IsMacPlatformForTest() != 0;
+  struct RejectedCase {
+    bool ctrl;
+    bool meta;
+    bool shift;
+    bool alt;
+    const char* code;
+    const char* key;
+  };
+  const RejectedCase kCases[] = {
+      // Alt+undo/redo combos.
+      {!is_mac, is_mac, false, true, "KeyZ", "z"},
+      {!is_mac, is_mac, true, true, "KeyZ", "Z"},
+      {true, false, false, true, "KeyY", "y"},
+      // Shift+Y is not redo.
+      {true, false, true, false, "KeyY", "Y"},
+      // Cmd+Y belongs to browser History on macOS and is ignored everywhere.
+      {false, true, false, false, "KeyY", "y"},
+      // Ctrl+Cmd together.
+      {true, true, true, false, "KeyZ", "Z"},
+      {true, true, false, false, "KeyY", "y"},
+      // Non-QWERTY Dvorak: physical KeyY sends logical 'f' (Ctrl+F).
+      {!is_mac, is_mac, false, false, "KeyY", "f"},
+  };
+  for (const RejectedCase& c : kCases) {
+    EmscriptenKeyboardEvent event;
+    memset(&event, 0, sizeof(event));
+    event.ctrlKey = c.ctrl;
+    event.metaKey = c.meta;
+    event.shiftKey = c.shift;
+    event.altKey = c.alt;
+    strncpy(event.code, c.code, sizeof(event.code) - 1);
+    strncpy(event.key, c.key, sizeof(event.key) - 1);
+
+    EXPECT_FALSE(HandleKeyDown(0, &event, nullptr))
+        << "code=" << c.code << " key=" << c.key;
   }
 }
 

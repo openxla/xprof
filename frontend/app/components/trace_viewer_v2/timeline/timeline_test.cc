@@ -13733,11 +13733,14 @@ TEST_F(TimelineTimeRangeUndoTest, ResetForNewDatasetClearsUndoHistory) {
   SimulateFrame();
 
   DragTimeRange(10.0, 30.0);
-  ASSERT_EQ(timeline_.selected_time_ranges().size(), 1);
+  DragTimeRange(50.0, 70.0);
+  ASSERT_EQ(timeline_.selected_time_ranges().size(), 2);
+  ASSERT_TRUE(timeline_.UndoSelectedTimeRangeEdit());
 
   timeline_.ResetForNewDataset();
 
   EXPECT_FALSE(timeline_.UndoSelectedTimeRangeEdit());
+  EXPECT_FALSE(timeline_.RedoSelectedTimeRangeEdit());
   EXPECT_THAT(timeline_.selected_time_ranges(), IsEmpty());
 }
 
@@ -13783,6 +13786,8 @@ TEST_F(TimelineTimeRangeUndoTest, PlainZAndShiftOrAltCtrlZDoNotUndo) {
   SimulateFrame();
   io.AddKeyEvent(ImGuiKey_Z, false);
   SimulateFrame();
+  EXPECT_THAT(timeline_.selected_time_ranges(),
+              ElementsAre(TimeRange{10.0, 30.0}));
 
   // Ctrl+Cmd+Z.
   io.AddKeyEvent(ImGuiMod_Ctrl, true);
@@ -13793,6 +13798,8 @@ TEST_F(TimelineTimeRangeUndoTest, PlainZAndShiftOrAltCtrlZDoNotUndo) {
   io.AddKeyEvent(ImGuiMod_Super, false);
   io.AddKeyEvent(ImGuiMod_Ctrl, false);
   SimulateFrame();
+  EXPECT_THAT(timeline_.selected_time_ranges(),
+              ElementsAre(TimeRange{10.0, 30.0}));
 
   // Ctrl+Shift+Z.
   io.AddKeyEvent(ImGuiMod_Ctrl, true);
@@ -13803,6 +13810,8 @@ TEST_F(TimelineTimeRangeUndoTest, PlainZAndShiftOrAltCtrlZDoNotUndo) {
   io.AddKeyEvent(ImGuiMod_Shift, false);
   io.AddKeyEvent(ImGuiMod_Ctrl, false);
   SimulateFrame();
+  EXPECT_THAT(timeline_.selected_time_ranges(),
+              ElementsAre(TimeRange{10.0, 30.0}));
 
   // Ctrl+Alt+Z.
   io.AddKeyEvent(ImGuiMod_Ctrl, true);
@@ -13989,6 +13998,202 @@ TEST_F(TimelineTimeRangeUndoTest,
   const ImVec2 label_col_pos(5.0f, row_y + 100.0f);
   PressMoveRelease({label_col_pos, label_col_pos});
   EXPECT_EQ(timeline_.selected_event_index(), -1);
+}
+
+TEST_F(TimelineTimeRangeUndoTest, RedoReappliesUndoneEditsAndClearsOnNewEdit) {
+  timeline_.SetVisibleRange({0.0, 165.5});
+  timeline_.set_data_time_range({0.0, 165.5});
+  SimulateFrame();
+
+  EXPECT_FALSE(timeline_.RedoSelectedTimeRangeEdit());
+
+  DragTimeRange(10.0, 30.0);
+  ASSERT_EQ(timeline_.selected_time_ranges().size(), 1);
+  const TimeRange first = timeline_.selected_time_ranges()[0];
+  DragTimeRange(50.0, 80.0);
+  ASSERT_EQ(timeline_.selected_time_ranges().size(), 2);
+  const TimeRange second = timeline_.selected_time_ranges()[1];
+
+  EXPECT_TRUE(timeline_.UndoSelectedTimeRangeEdit());
+  EXPECT_THAT(timeline_.selected_time_ranges(), ElementsAre(first));
+  EXPECT_TRUE(timeline_.UndoSelectedTimeRangeEdit());
+  EXPECT_THAT(timeline_.selected_time_ranges(), IsEmpty());
+
+  // Redo brings both ranges back in exact order.
+  EXPECT_TRUE(timeline_.RedoSelectedTimeRangeEdit());
+  EXPECT_THAT(timeline_.selected_time_ranges(), ElementsAre(first));
+  EXPECT_TRUE(timeline_.RedoSelectedTimeRangeEdit());
+  EXPECT_THAT(timeline_.selected_time_ranges(), ElementsAre(first, second));
+  EXPECT_FALSE(timeline_.RedoSelectedTimeRangeEdit());
+
+  // Undoing and making a fresh edit discards the redo branch.
+  EXPECT_TRUE(timeline_.UndoSelectedTimeRangeEdit());
+  DragTimeRange(90.0, 110.0);
+  EXPECT_FALSE(timeline_.RedoSelectedTimeRangeEdit());
+}
+
+TEST_F(TimelineTimeRangeUndoTest, RedoDuringActiveResizeRestoresOriginalFirst) {
+  SetThreadWithEvent(/*start=*/0.0, /*duration=*/100.0);
+  const float row_y = SelectTimeRangeAndGetFirstRowY();
+  DragTimeRange(40.0, 60.0);
+  ASSERT_EQ(timeline_.selected_time_ranges().size(), 2);
+  const TimeRange second = timeline_.selected_time_ranges()[1];
+  ASSERT_TRUE(timeline_.UndoSelectedTimeRangeEdit());
+  ASSERT_THAT(timeline_.selected_time_ranges(),
+              ElementsAre(TimeRange{5.0, 25.0}));
+
+  // Start resizing [5, 25] to [5, 80], then redo mid-drag.
+  ImGuiIO& io = ImGui::GetIO();
+  io.AddMousePosEvent(TimeToX(25.0), row_y);
+  SimulateFrame();
+  io.AddMouseButtonEvent(0, true);
+  SimulateFrame();
+  io.AddMousePosEvent(TimeToX(80.0), row_y);
+  SimulateFrame();
+  ASSERT_NEAR(timeline_.selected_time_ranges()[0].end(), 80.0, 1e-3);
+
+  EXPECT_TRUE(timeline_.RedoSelectedTimeRangeEdit());
+  io.AddMouseButtonEvent(0, false);
+  SimulateFrame();
+  EXPECT_THAT(timeline_.selected_time_ranges(),
+              ElementsAre(TimeRange{5.0, 25.0}, second));
+
+  // Undoing the redo must restore the committed [5, 25], NOT the uncommitted
+  // mid-drag [5, 80].
+  EXPECT_TRUE(timeline_.UndoSelectedTimeRangeEdit());
+  EXPECT_THAT(timeline_.selected_time_ranges(),
+              ElementsAre(TimeRange{5.0, 25.0}));
+}
+
+TEST_F(TimelineTimeRangeUndoTest, EmptyRedoDuringActiveResizeLeavesDragIntact) {
+  SetThreadWithEvent(/*start=*/0.0, /*duration=*/100.0);
+  const float row_y = SelectTimeRangeAndGetFirstRowY();
+  ASSERT_THAT(timeline_.selected_time_ranges(),
+              ElementsAre(TimeRange{5.0, 25.0}));
+
+  ImGuiIO& io = ImGui::GetIO();
+  io.AddMousePosEvent(TimeToX(25.0), row_y);
+  SimulateFrame();
+  io.AddMouseButtonEvent(0, true);
+  SimulateFrame();
+  io.AddMousePosEvent(TimeToX(70.0), row_y);
+  SimulateFrame();
+  ASSERT_NEAR(timeline_.selected_time_ranges()[0].end(), 70.0, 1e-3);
+
+  // With an empty redo stack, Redo is a no-op and must keep the active drag.
+  EXPECT_FALSE(timeline_.RedoSelectedTimeRangeEdit());
+  EXPECT_NEAR(timeline_.selected_time_ranges()[0].end(), 70.0, 1e-3);
+  io.AddMouseButtonEvent(0, false);
+  SimulateFrame();
+  EXPECT_NEAR(timeline_.selected_time_ranges()[0].end(), 70.0, 1e-3);
+}
+
+TEST_F(TimelineTimeRangeUndoTest, CtrlShiftZAndCtrlYRedoTimeRangeEdit) {
+  timeline_.SetVisibleRange({0.0, 165.5});
+  timeline_.set_data_time_range({0.0, 165.5});
+  SimulateFrame();
+
+  DragTimeRange(10.0, 30.0);
+  ASSERT_EQ(timeline_.selected_time_ranges().size(), 1);
+  const TimeRange first = timeline_.selected_time_ranges()[0];
+  DragTimeRange(50.0, 80.0);
+  ASSERT_EQ(timeline_.selected_time_ranges().size(), 2);
+  const TimeRange second = timeline_.selected_time_ranges()[1];
+
+  ASSERT_TRUE(timeline_.UndoSelectedTimeRangeEdit());
+  ASSERT_TRUE(timeline_.UndoSelectedTimeRangeEdit());
+  ASSERT_THAT(timeline_.selected_time_ranges(), IsEmpty());
+
+  ImGuiIO& io = ImGui::GetIO();
+  auto press_chord = [&](std::initializer_list<ImGuiKey> keys) {
+    for (ImGuiKey key : keys) {
+      io.AddKeyEvent(key, true);
+    }
+    SimulateFrame();
+    for (auto it = std::rbegin(keys); it != std::rend(keys); ++it) {
+      io.AddKeyEvent(*it, false);
+    }
+    SimulateFrame();
+  };
+
+  // Plain Y, Shift+Z, Cmd+Y, Ctrl+Shift+Y, Ctrl+Cmd+Y, Ctrl+Cmd+Shift+Z, and
+  // Ctrl+Alt+Shift+Z must not redo.
+  press_chord({ImGuiKey_Y});
+  EXPECT_THAT(timeline_.selected_time_ranges(), IsEmpty());
+  press_chord({ImGuiMod_Shift, ImGuiKey_Z});
+  EXPECT_THAT(timeline_.selected_time_ranges(), IsEmpty());
+  press_chord({ImGuiMod_Super, ImGuiKey_Y});
+  EXPECT_THAT(timeline_.selected_time_ranges(), IsEmpty());
+  press_chord({ImGuiMod_Ctrl, ImGuiMod_Shift, ImGuiKey_Y});
+  EXPECT_THAT(timeline_.selected_time_ranges(), IsEmpty());
+  press_chord({ImGuiMod_Ctrl, ImGuiMod_Super, ImGuiKey_Y});
+  EXPECT_THAT(timeline_.selected_time_ranges(), IsEmpty());
+  press_chord({ImGuiMod_Ctrl, ImGuiMod_Super, ImGuiMod_Shift, ImGuiKey_Z});
+  EXPECT_THAT(timeline_.selected_time_ranges(), IsEmpty());
+  press_chord({ImGuiMod_Ctrl, ImGuiMod_Alt, ImGuiMod_Shift, ImGuiKey_Z});
+  EXPECT_THAT(timeline_.selected_time_ranges(), IsEmpty());
+  // Holding Ctrl alone, without Y, must not redo either.
+  press_chord({ImGuiMod_Ctrl});
+  EXPECT_THAT(timeline_.selected_time_ranges(), IsEmpty());
+
+  // Cmd+Shift+Z redoes the first range.
+  press_chord({ImGuiMod_Super, ImGuiMod_Shift, ImGuiKey_Z});
+  EXPECT_THAT(timeline_.selected_time_ranges(), ElementsAre(first));
+
+  // Ctrl+Shift+Z redoes the second range.
+  press_chord({ImGuiMod_Ctrl, ImGuiMod_Shift, ImGuiKey_Z});
+  EXPECT_THAT(timeline_.selected_time_ranges(), ElementsAre(first, second));
+
+  // Undo once and verify Ctrl+Y also redoes the second range.
+  ASSERT_TRUE(timeline_.UndoSelectedTimeRangeEdit());
+  ASSERT_THAT(timeline_.selected_time_ranges(), ElementsAre(first));
+  press_chord({ImGuiMod_Ctrl, ImGuiKey_Y});
+  EXPECT_THAT(timeline_.selected_time_ranges(), ElementsAre(first, second));
+}
+
+TEST_F(TimelineTimeRangeUndoTest,
+       CommittedEdgeResizeClearsRedoWhileEscapeCancelledResizePreservesIt) {
+  SetThreadWithEvent(/*start=*/0.0, /*duration=*/100.0);
+  const float row_y = SelectTimeRangeAndGetFirstRowY();
+  DragTimeRange(40.0, 60.0);
+  ASSERT_EQ(timeline_.selected_time_ranges().size(), 2);
+  const TimeRange second = timeline_.selected_time_ranges()[1];
+  ASSERT_TRUE(timeline_.UndoSelectedTimeRangeEdit());
+  ASSERT_THAT(timeline_.selected_time_ranges(),
+              ElementsAre(TimeRange{5.0, 25.0}));
+
+  // Starting an edge resize and cancelling with Escape preserves the redo step.
+  ImGuiIO& io = ImGui::GetIO();
+  io.AddMousePosEvent(TimeToX(25.0), row_y);
+  SimulateFrame();
+  io.AddMouseButtonEvent(0, true);
+  SimulateFrame();
+  io.AddMousePosEvent(TimeToX(70.0), row_y);
+  SimulateFrame();
+  ASSERT_EQ(timeline_.selected_time_ranges().size(), 1);
+  ASSERT_NEAR(timeline_.selected_time_ranges()[0].end(), 70.0, 1e-3);
+
+  io.AddKeyEvent(ImGuiKey_Escape, true);
+  SimulateFrame();
+  io.AddKeyEvent(ImGuiKey_Escape, false);
+  io.AddMouseButtonEvent(0, false);
+  SimulateFrame();
+  ASSERT_THAT(timeline_.selected_time_ranges(),
+              ElementsAre(TimeRange{5.0, 25.0}));
+
+  EXPECT_TRUE(timeline_.RedoSelectedTimeRangeEdit());
+  EXPECT_THAT(timeline_.selected_time_ranges(),
+              ElementsAre(TimeRange{5.0, 25.0}, second));
+
+  // Undo back to [5, 25] and commit an edge resize: the redo stack is cleared.
+  ASSERT_TRUE(timeline_.UndoSelectedTimeRangeEdit());
+  ASSERT_THAT(timeline_.selected_time_ranges(),
+              ElementsAre(TimeRange{5.0, 25.0}));
+  PressMoveRelease(
+      {ImVec2(TimeToX(25.0), row_y), ImVec2(TimeToX(70.0), row_y)});
+  ASSERT_EQ(timeline_.selected_time_ranges().size(), 1);
+  ASSERT_NEAR(timeline_.selected_time_ranges()[0].end(), 70.0, 1e-3);
+  EXPECT_FALSE(timeline_.RedoSelectedTimeRangeEdit());
 }
 
 // Fixture for the history of visited views. The clock of the timeline only

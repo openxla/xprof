@@ -69,6 +69,18 @@ bool IsUndoShortcut(const EmscriptenKeyboardEvent* event) {
   return (key == "z" || key == "Z") && HasPrimaryModifier(event);
 }
 
+bool IsRedoShortcut(const EmscriptenKeyboardEvent* event) {
+  if (event->altKey) return false;
+  const absl::string_view key(event->key);
+  if (HasPrimaryModifier(event) && event->shiftKey &&
+      (key == "z" || key == "Z")) {
+    return true;
+  }
+  // Ctrl+Y is Windows/Linux redo; leave macOS Cmd+Y to browser History.
+  return !IsMacPlatform() && event->ctrlKey && !event->metaKey &&
+         !event->shiftKey && (key == "y" || key == "Y");
+}
+
 void UpdateModifierKeys(const EmscriptenKeyboardEvent* event) {
   ImGuiIO& io = ImGui::GetIO();
     io.AddKeyEvent(ImGuiKey_ModCtrl, event->ctrlKey);
@@ -270,18 +282,23 @@ EM_BOOL HandleKeyDown(int, const EmscriptenKeyboardEvent* event, void*) {
   Scheduler::Instance().RequestRedraw();
   UpdateModifierKeys(event);
 
-  // Ctrl+Z (Cmd+Z on macOS) undoes the last time-range edit on the timeline,
-  // unless an editable field has focus or a modal dialog is open.
-  if (IsUndoShortcut(event)) {
+  // Ctrl/Cmd+Z undoes and Ctrl/Cmd+Shift+Z or Ctrl+Y (non-macOS) redoes
+  // time-range edits on the timeline, unless an editable field has focus or a
+  // modal dialog is open.
+  if (IsUndoShortcut(event) || IsRedoShortcut(event)) {
     if (HasActiveEditableInput() || HasOpenModalDialog()) {
       return false;
     }
     if (!event->repeat) {
       // Queue a press and a release so the key cannot stick if the OS drops
-      // the keyup event while Cmd is held (macOS).
+      // the keyup event while Cmd is held (macOS). Map from logical `event->key`
+      // so non-QWERTY keyboard layouts work cleanly.
       ImGuiIO& io = ImGui::GetIO();
-      io.AddKeyEvent(ImGuiKey_Z, true);
-      io.AddKeyEvent(ImGuiKey_Z, false);
+      const absl::string_view logical_key(event->key);
+      const ImGuiKey key =
+          (logical_key == "y" || logical_key == "Y") ? ImGuiKey_Y : ImGuiKey_Z;
+      io.AddKeyEvent(key, true);
+      io.AddKeyEvent(key, false);
     }
     return true;
   }

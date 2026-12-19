@@ -147,8 +147,8 @@ def logdir() -> Iterator[str]:
     Path to the profile log directory for the session.
 
   Raises:
-    RuntimeError: If `XPROF_STAGE_SYNTHETIC_RUNS=1` and `gpu-training` is
-      absent.
+    RuntimeError: If `XPROF_STAGE_SYNTHETIC_RUNS=1` and `gpu-training` or
+      `kernel-viewer` is absent.
   """
   source_dir = _source_logdir()
   if (
@@ -169,14 +169,17 @@ def logdir() -> Iterator[str]:
         or os.environ.get("XPROF_STAGE_SYNTHETIC_RUNS") == "1"
     ):
       ui_helpers.stage_synthesized_runs(staged, _find_repo_root())
-      if (
-          os.environ.get("XPROF_STAGE_SYNTHETIC_RUNS") == "1"
-          and not (staged / "gpu-training").is_dir()
-      ):
-        raise RuntimeError(
-            "XPROF_STAGE_SYNTHETIC_RUNS=1 requires gpu-training fixture"
-            " (convert/test_xplanes/gpu_training_2.xplane.pb)."
-        )
+      if os.environ.get("XPROF_STAGE_SYNTHETIC_RUNS") == "1":
+        if not (staged / "gpu-training").is_dir():
+          raise RuntimeError(
+              "XPROF_STAGE_SYNTHETIC_RUNS=1 requires gpu-training fixture"
+              " (convert/test_xplanes/gpu_training_2.xplane.pb)."
+          )
+        if not list((staged / "kernel-viewer").glob("*.xplane.pb")):
+          raise RuntimeError(
+              "XPROF_STAGE_SYNTHETIC_RUNS=1 requires kernel-viewer fixture"
+              " (*.xplane.pb)."
+          )
     yield str(staged)
 
 

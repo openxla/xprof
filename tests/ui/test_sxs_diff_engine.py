@@ -54,6 +54,21 @@ generate_sxs_html_report = sxs_report_generator.generate_sxs_html_report
 publish_report_artifact = sxs_report_generator.publish_report_artifact
 
 
+@dataclasses.dataclass(frozen=True)
+class _FakeStep:
+  action: str
+  target: str
+  expected_selector: str
+
+
+@dataclasses.dataclass(frozen=True)
+class _FakeScenario:
+  id: str
+  fixture: str
+  initial_tool: str
+  steps: tuple[_FakeStep, ...]
+
+
 def _create_test_image(
     color: tuple[int, int, int] | tuple[int, int, int, int],
     size: tuple[int, int] = (50, 50),
@@ -1443,20 +1458,6 @@ class SxsDiffEngineTest(unittest.TestCase):
 
   def test_resolve_scenario_runs_maps_fixture_goto_and_hosts(self):
     """Verifies run and host resolution across logdir layouts."""
-
-    @dataclasses.dataclass(frozen=True)
-    class _Step:
-      action: str
-      target: str
-      expected_selector: str
-
-    @dataclasses.dataclass(frozen=True)
-    class _Scenario:
-      id: str
-      fixture: str
-      initial_tool: str
-      steps: tuple[_Step, ...]
-
     with tempfile.TemporaryDirectory() as tmp:
       run_dir = pathlib.Path(tmp) / "plugins" / "profile" / "tpu_training"
       run_dir.mkdir(parents=True)
@@ -1466,22 +1467,22 @@ class SxsDiffEngineTest(unittest.TestCase):
       self.assertEqual(resolver("tpu-training"), "tpu_training")
       self.assertEqual(resolver("v6e-4-training"), "tpu_training")
 
-      scenario = _Scenario(
+      scenario = _FakeScenario(
           id="compiler",
           fixture="tpu-training",
           initial_tool="overview_page",
           steps=(
-              _Step(
+              _FakeStep(
                   action="switch_tool",
                   target="overview_page",
                   expected_selector="overview-page",
               ),
-              _Step(
+              _FakeStep(
                   action="goto",
                   target="v6e-4-training/hlo_stats",
                   expected_selector="hlo-stats",
               ),
-              _Step(
+              _FakeStep(
                   action="select_host",
                   target="t1v-n-9bfa07b4-w-0",
                   expected_selector="overview-page",
@@ -1514,12 +1515,12 @@ class SxsDiffEngineTest(unittest.TestCase):
       self.assertEqual(multi_resolver("gpu_profile"), "gpu-profile")
       self.assertEqual(multi_resolver("tpu-training"), "tpu_training")
 
-      slashless = _Scenario(
+      slashless = _FakeScenario(
           id="slashless",
           fixture="gpu_profile",
           initial_tool="overview_page",
           steps=(
-              _Step(
+              _FakeStep(
                   action="goto",
                   target="overview_page",
                   expected_selector="overview-page",
@@ -1531,6 +1532,68 @@ class SxsDiffEngineTest(unittest.TestCase):
       )
       self.assertEqual(resolved_slashless.fixture, "gpu-profile")
       self.assertEqual(resolved_slashless.steps[0].target, "overview_page")
+
+  def test_resolve_scenario_runs_supports_kernel_viewer_alongside_tpu_runs(
+      self,
+  ):
+    """Verifies kernel-viewer resolves cleanly alongside TPU training runs."""
+    with tempfile.TemporaryDirectory() as tmp:
+      profile_root = pathlib.Path(tmp) / "plugins" / "profile"
+      for run_name, host_name in (
+          ("tpu-training", "tpu-worker-0"),
+          ("v6e-4-training", "v6e-worker-0"),
+          ("kernel-viewer", "kernel-node-0"),
+      ):
+        run_dir = profile_root / run_name
+        run_dir.mkdir(parents=True)
+        (run_dir / f"{host_name}.xplane.pb").write_bytes(b"")
+
+      resolver = sxs_diff_engine.make_run_resolver(tmp)
+      self.assertEqual(resolver("kernel-viewer"), "kernel-viewer")
+      self.assertEqual(resolver("kernel_viewer"), "kernel-viewer")
+      self.assertEqual(resolver("tpu-training"), "tpu-training")
+      self.assertEqual(resolver("v6e-4-training"), "v6e-4-training")
+
+      scenario = _FakeScenario(
+          id="kernel.static_kernel_viewer_workflow",
+          fixture="kernel_viewer",
+          initial_tool="kernel_viewer",
+          steps=(
+              _FakeStep(
+                  action="select_host",
+                  target="fallback-host",
+                  expected_selector="static-kernel-viewer",
+              ),
+              _FakeStep(
+                  action="goto",
+                  target="tpu-training/overview_page",
+                  expected_selector="overview-page",
+              ),
+              _FakeStep(
+                  action="goto",
+                  target="kernel-viewer/kernel_viewer",
+                  expected_selector="static-kernel-viewer",
+              ),
+              _FakeStep(
+                  action="select_host",
+                  target="kernel-node-0",
+                  expected_selector="static-kernel-viewer",
+              ),
+          ),
+      )
+      resolved = sxs_diff_engine.resolve_scenario_runs(
+          scenario, resolver, logdir=tmp
+      )
+      self.assertEqual(resolved.fixture, "kernel-viewer")
+      self.assertEqual(
+          [step.target for step in resolved.steps],
+          [
+              "kernel-node-0",
+              "tpu-training/overview_page",
+              "kernel-viewer/kernel_viewer",
+              "kernel-node-0",
+          ],
+      )
 
   def test_waypoint_names_are_identical_across_environments(self):
     """Waypoint names must not vary with the runs present in the logdir."""

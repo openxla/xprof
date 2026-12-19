@@ -328,6 +328,71 @@ TEST(Repository, GetSanitizedXSpaceSanitizesCorruptFileError) {
                              Not(HasSubstr(secret_dir)))));
 }
 
+TEST(Repository, HasCacheFilePrefersAllHostsOverNoHost) {
+  using ::absl_testing::IsOk;
+  using ::absl_testing::IsOkAndHolds;
+  using ::testing::Pair;
+
+  tsl::Env* env = tsl::Env::Default();
+  std::string run_dir =
+      tsl::io::JoinPath(::testing::TempDir(), "has_cache_file_precedence");
+  ASSERT_THAT(env->RecursivelyCreateDir(run_dir), IsOk());
+
+  absl::StatusOr<SessionSnapshot> snapshot =
+      SessionSnapshot::Create({tsl::io::JoinPath(run_dir, "host0.xplane.pb")},
+                              /*xspaces=*/std::nullopt);
+  ASSERT_THAT(snapshot, IsOk());
+
+  EXPECT_THAT(snapshot->HasCacheFile(StoredDataType::OP_STATS),
+              IsOkAndHolds(Pair(false, "")));
+
+  OpStats empty_stats;
+  ASSERT_THAT(snapshot->WriteBinaryProto(StoredDataType::OP_STATS,
+                                         kNoHostIdentifier, empty_stats),
+              IsOk());
+  EXPECT_THAT(snapshot->HasCacheFile(StoredDataType::OP_STATS),
+              IsOkAndHolds(Pair(true, "")));
+
+  ASSERT_THAT(snapshot->WriteBinaryProto(StoredDataType::OP_STATS,
+                                         kAllHostsIdentifier, empty_stats),
+              IsOk());
+  EXPECT_THAT(
+      snapshot->HasCacheFile(StoredDataType::OP_STATS),
+      IsOkAndHolds(
+          Pair(true, tsl::io::JoinPath(run_dir, "ALL_HOSTS.op_stats_v2.pb"))));
+}
+
+TEST(Repository, GetHostDataFilePathMatchesExactBasename) {
+  using ::absl_testing::IsOk;
+  using ::absl_testing::IsOkAndHolds;
+  using ::testing::Optional;
+  using ::testing::Pair;
+
+  tsl::Env* env = tsl::Env::Default();
+  std::string run_dir =
+      tsl::io::JoinPath(::testing::TempDir(), "host_data_exact_basename");
+  ASSERT_THAT(env->RecursivelyCreateDir(run_dir), IsOk());
+
+  absl::StatusOr<SessionSnapshot> snapshot = SessionSnapshot::Create(
+      {tsl::io::JoinPath(run_dir, "worker_NO_HOST.xplane.pb")},
+      /*xspaces=*/std::nullopt);
+  ASSERT_THAT(snapshot, IsOk());
+
+  OpStats stats;
+  ASSERT_THAT(snapshot->WriteBinaryProto(StoredDataType::OP_STATS,
+                                         "worker_NO_HOST", stats),
+              IsOk());
+  EXPECT_THAT(snapshot->GetHostDataFilePath(StoredDataType::OP_STATS,
+                                            kNoHostIdentifier),
+              IsOkAndHolds(Eq(std::nullopt)));
+  EXPECT_THAT(snapshot->HasCacheFile(StoredDataType::OP_STATS),
+              IsOkAndHolds(Pair(false, "")));
+  EXPECT_THAT(
+      snapshot->GetHostDataFilePath(StoredDataType::OP_STATS, "worker_NO_HOST"),
+      IsOkAndHolds(Optional(
+          tsl::io::JoinPath(run_dir, "worker_NO_HOST.op_stats_v2.pb"))));
+}
+
 }  // namespace
 }  // namespace profiler
 }  // namespace tensorflow

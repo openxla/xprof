@@ -154,6 +154,10 @@ class TableRow {
   TableRow& AddBooleanCell(bool value);
   TableRow& AddFormattedNumberCell(double value,
                                    absl::string_view formatted_value);
+  // Appends a null NumberValue serialized as JSON null (unlike null text or
+  // boolean cells, which serialize as ""), using `formatted_value` for JSON
+  // "f" and GetCellValueStr(). Returns *this.
+  TableRow& AddNullNumberCell(absl::string_view formatted_value);
   TableRow& AddFormattedTextCell(absl::string_view value,
                                  absl::string_view formatted_value);
   TableRow& AddHexCell(uint64_t value);

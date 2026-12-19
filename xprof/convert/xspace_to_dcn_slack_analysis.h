@@ -115,6 +115,12 @@ class DcnTracker {
 
   void ProcessTopology(const tensorflow::profiler::Topology& topology);
 
+  // Returns the host-local core index for `dcn_device_id` (1:1 chip lookup
+  // when megacore/single-TC, or `2 * index_on_host + (dcn_device_id % 2)` from
+  // chip `dcn_device_id / 2` otherwise, without falling back to the 1:1 lookup
+  // on a miss), or `dcn_device_id` itself if unmapped or negative.
+  int GetLocalIndex(int dcn_device_id) const;
+
  private:
   DcnSlackAnalysis slack_analysis_;
   absl::flat_hash_map<std::string, DcnOpState> rendezvous_to_op_map_;
@@ -138,9 +144,6 @@ class DcnTracker {
   std::optional<DcnHostEvent> GetCollectiveHostEvent(
       int core_id, std::string_view rendezvous_name,
       tsl::profiler::Timespan timespan);
-
-  // GetLocalIndex when available, else return the global_device_id itself.
-  int GetLocalIndex(int dcn_device_id);
 
   // Get number of replica group
   int GetReplicaGroupSize(const std::string& rendezvous_name,

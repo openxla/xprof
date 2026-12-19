@@ -15,18 +15,24 @@ limitations under the License.
 
 #include "xprof/convert/xplane_to_dcn_collective_stats.h"
 
+#include <cstddef>
+#include <cstdint>
 #include <string>
 #include <utility>
+#include <vector>
 
 #include "absl/algorithm/container.h"
+#include "absl/log/log.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/match.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
 #include "google/protobuf/arena.h"
+#include "xla/tsl/platform/env.h"
 #include "xla/tsl/platform/errors.h"
 #include "xla/tsl/platform/statusor.h"
+#include "xla/tsl/profiler/utils/tpu_xplane_utils.h"
 #include "xla/tsl/profiler/utils/xplane_schema.h"
 #include "xla/tsl/profiler/utils/xplane_utils.h"
 #include "xla/tsl/profiler/utils/xplane_visitor.h"
@@ -56,31 +62,131 @@ absl::StatusOr<std::pair<bool, std::string>> HasDcnCollectiveStatsCacheFile(
   return has_cache_file;
 }
 
+// Returns true if `hostname` is a safe single filename component, or `""` when
+// `session_snapshot` explicitly contains a hostless XSpace entry (for example,
+// `.xplane.pb`).
+bool IsSafeOrHostlessHostname(const SessionSnapshot& session_snapshot,
+                              absl::string_view hostname) {
+  return xprof::IsSafeFilenameComponent(hostname) ||
+         (hostname.empty() && session_snapshot.HasHost(""));
+}
+
 absl::Status WriteDcnCollectiveStatsProto(
     const SessionSnapshot& session_snapshot, absl::string_view hostname,
     const DcnSlackAnalysis& dcn_slack_analysis) {
+  if (!IsSafeOrHostlessHostname(session_snapshot, hostname)) {
+    return absl::InvalidArgumentError("Invalid hostname.");
+  }
   return xprof::SanitizeFilesystemStatus(
       WriteBinaryProto(session_snapshot, StoredDataType::DCN_COLLECTIVE_STATS,
                        hostname, dcn_slack_analysis),
       "Failed to write DCN collective stats file.");
 }
 
+// Returns whether MegaScale per-slice device IDs map 1:1 to global chip IDs
+// (DcnTracker's `is_megacore=true` mode) rather than 2 logical TensorCores per
+// chip (`2 * global_chip_id + core`). Both dual-TC megacore chips (e.g., TPU
+// v4/v5p in megacore mode) and single-TC chips (e.g., TPU v5e/v6e) use 1:1
+// chip-ID numbering, yet TPU v4/v5p captures emit one `/device:TPU:<ordinal>`
+// plane per physical TensorCore (`2 * chips_per_host` planes) even in megacore
+// mode, so physical plane count alone cannot distinguish megacore from
+// split-core dual-TC runs.
+//
+// First returns `true` whenever `num_tensor_core_planes != 2 * chips_per_host`
+// (including single-TC chips, partial captures, and non-positive bounds). When
+// the plane count matches `2 * chips_per_host`, inspects TensorCore plane stats
+// via a plain `XPlaneVisitor` (`ForEachStat`, avoiding event/stat type map
+// builds):
+// - If `StatType::kUsesMegaCore` is present and `true` on any plane, returns
+//   `true`. If present and `false` on all planes carrying it, returns `false`.
+// - If `StatType::kUsesMegaCore` is absent, returns `true` when any plane sets
+//   `StatType::kDevHasMegacore = true` (preserving 1:1 megacore behavior when
+//   runtime megacore mode is not recorded) or when neither stat is present;
+//   otherwise returns `false` (dual-TC non-megacore chips such as TPU v7x).
+//
+// Caveats: assumes all chips on the host were profiled (a partial capture with
+// fewer than 2 * chips_per_host planes defaults to true), and relies on
+// FindTensorCorePlanes over the XSpace returned by GetSanitizedXSpace (which
+// only sanitizes filesystem error statuses, not plane contents).
+bool UsesOneLogicalDevicePerChip(const XSpace& xspace,
+                                 const Topology* topology) {
+  if (topology == nullptr) {
+    return true;
+  }
+  const TopologyDimension& bounds = topology->chips_per_host_bounds();
+  // Non-positive z is rejected below since rem_yz / bounds.y() >= 1.
+  if (bounds.x() <= 0 || bounds.y() <= 0) {
+    return true;
+  }
+  const std::vector<const XPlane*> tensor_core_planes =
+      tsl::profiler::FindTensorCorePlanes(xspace);
+  const size_t num_tensor_core_planes = tensor_core_planes.size();
+  if (num_tensor_core_planes == 0 || num_tensor_core_planes % 2 != 0) {
+    return true;
+  }
+  const int64_t half_planes = static_cast<int64_t>(num_tensor_core_planes / 2);
+  if (half_planes % bounds.x() != 0) {
+    return true;
+  }
+  const int64_t rem_yz = half_planes / bounds.x();
+  if (rem_yz % bounds.y() != 0 || (rem_yz / bounds.y()) != bounds.z()) {
+    return true;
+  }
+
+  const absl::string_view uses_megacore_name =
+      tsl::profiler::GetStatTypeStr(tsl::profiler::StatType::kUsesMegaCore);
+  const absl::string_view dev_has_megacore_name =
+      tsl::profiler::GetStatTypeStr(tsl::profiler::StatType::kDevHasMegacore);
+  bool saw_uses_megacore = false;
+  bool any_uses_megacore = false;
+  bool saw_dev_has_megacore = false;
+  bool any_dev_has_megacore = false;
+  for (const XPlane* plane : tensor_core_planes) {
+    const tsl::profiler::XPlaneVisitor visitor(plane);
+    visitor.ForEachStat([&](const tsl::profiler::XStatVisitor& stat) {
+      const absl::string_view name = stat.Name();
+      if (name == uses_megacore_name) {
+        saw_uses_megacore = true;
+        if (stat.BoolValue()) {
+          any_uses_megacore = true;
+        }
+      } else if (name == dev_has_megacore_name) {
+        saw_dev_has_megacore = true;
+        if (stat.BoolValue()) {
+          any_dev_has_megacore = true;
+        }
+      }
+    });
+    if (any_uses_megacore) {
+      return true;
+    }
+  }
+  return !saw_uses_megacore && (!saw_dev_has_megacore || any_dev_has_megacore);
+}
+
 absl::StatusOr<bool> GetDcnCollectiveStatsFromMultiXSpaceAndSaveToFile(
     const SessionSnapshot& session_snapshot) {
+  for (size_t idx = 0; idx < session_snapshot.XSpaceSize(); ++idx) {
+    const std::string hostname = session_snapshot.GetHostname(idx);
+    if (!IsSafeOrHostlessHostname(session_snapshot, hostname) ||
+        hostname == kNoHostIdentifier || hostname == kAllHostsIdentifier) {
+      return absl::InvalidArgumentError("Invalid hostname.");
+    }
+  }
   DcnSlackAnalysisCombiner combiner;
+  bool has_any_dcn_stats = false;
+  std::vector<std::string> empty_hosts;
   for (int idx = 0; idx < session_snapshot.XSpaceSize(); idx++) {
     std::string hostname = session_snapshot.GetHostname(idx);
     google::protobuf::Arena arena;
     TF_ASSIGN_OR_RETURN(XSpace * xspace,
                         GetSanitizedXSpace(session_snapshot, idx, &arena));
 
-    // The profile does not have dcn collective stats.
     if (!HasDcnCollectiveStatsInXSpace(*xspace)) {
-      DcnSlackAnalysis dcnSlackAnalysis;
-      TF_RETURN_IF_ERROR(WriteDcnCollectiveStatsProto(
-          session_snapshot, kNoHostIdentifier, dcnSlackAnalysis));
-      return false;
+      empty_hosts.push_back(std::move(hostname));
+      continue;
     }
+    has_any_dcn_stats = true;
 
     const XPlane* dcn_host_plane = tsl::profiler::FindPlaneWithName(
         *xspace, "/device:CUSTOM:Megascale Trace");
@@ -104,8 +210,9 @@ absl::StatusOr<bool> GetDcnCollectiveStatsFromMultiXSpaceAndSaveToFile(
           });
     }
 
-    DcnSlackAnalysis dcnSlackAnalysis =
-        ConvertXSpaceToDcnSlackAnalysis(*xspace, dcn_host_plane, topology_ptr);
+    DcnSlackAnalysis dcnSlackAnalysis = ConvertXSpaceToDcnSlackAnalysis(
+        *xspace, dcn_host_plane, topology_ptr,
+        UsesOneLogicalDevicePerChip(*xspace, topology_ptr));
 
     TF_RETURN_IF_ERROR(WriteDcnCollectiveStatsProto(session_snapshot, hostname,
                                                     dcnSlackAnalysis));
@@ -113,9 +220,37 @@ absl::StatusOr<bool> GetDcnCollectiveStatsFromMultiXSpaceAndSaveToFile(
     combiner.Combine(dcnSlackAnalysis);
   }
 
+  if (!has_any_dcn_stats) {
+    DcnSlackAnalysis empty_analysis;
+    TF_RETURN_IF_ERROR(WriteDcnCollectiveStatsProto(
+        session_snapshot, kNoHostIdentifier, empty_analysis));
+    return false;
+  }
+
+  DcnSlackAnalysis empty_analysis;
+  for (const std::string& hostname : empty_hosts) {
+    TF_RETURN_IF_ERROR(WriteDcnCollectiveStatsProto(session_snapshot, hostname,
+                                                    empty_analysis));
+  }
+
   DcnSlackAnalysis dcnSlackAnalysis = combiner.Finalize();
   TF_RETURN_IF_ERROR(WriteDcnCollectiveStatsProto(
       session_snapshot, kAllHostsIdentifier, dcnSlackAnalysis));
+
+  // Best-effort removal of any stale NO_HOST sentinel (e.g. written by a
+  // concurrent older replica during a rolling rollout).
+  if (absl::StatusOr<std::string> no_host_path = GetHostDataFilePath(
+          session_snapshot, StoredDataType::DCN_COLLECTIVE_STATS,
+          kNoHostIdentifier);
+      no_host_path.ok() &&
+      tsl::Env::Default()->FileExists(*no_host_path).ok()) {
+    absl::Status delete_status = tsl::Env::Default()->DeleteFile(*no_host_path);
+    if (!delete_status.ok() && !absl::IsNotFound(delete_status)) {
+      LOG(WARNING) << "Failed to delete stale NO_HOST DCN collective stats "
+                      "cache file: "
+                   << delete_status;
+    }
+  }
 
   // The profile has dcn collective stats.
   return true;
@@ -200,7 +335,7 @@ absl::StatusOr<bool> ConvertMultiXSpaceToDcnCollectiveStats(
 
 absl::StatusOr<DcnSlackAnalysis> GetDcnSlackAnalysisByHostName(
     const SessionSnapshot& session_snapshot, const std::string hostname) {
-  if (!xprof::IsSafeFilenameComponent(hostname) ||
+  if (!IsSafeOrHostlessHostname(session_snapshot, hostname) ||
       (hostname != kAllHostsIdentifier &&
        !session_snapshot.HasHost(hostname))) {
     return absl::InvalidArgumentError("Invalid hostname.");

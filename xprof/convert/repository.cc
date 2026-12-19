@@ -218,7 +218,7 @@ absl::StatusOr<std::optional<std::string>> SessionSnapshot::GetHostDataFilePath(
                       GetHostDataFileName(data_type, host));
 
   for (const std::string& path : results) {
-    if (absl::EndsWith(path, filename)) {
+    if (tsl::io::Basename(path) == filename) {
       return ::tsl::profiler::ProfilerJoinPath(GetSessionRunDir(), filename);
     }
   }
@@ -230,17 +230,17 @@ absl::StatusOr<std::pair<bool, std::string>> SessionSnapshot::HasCacheFile(
     const StoredDataType data_type) const {
   std::optional<std::string> filepath;
   TF_ASSIGN_OR_RETURN(filepath,
-                      GetHostDataFilePath(data_type, kNoHostIdentifier));
-  if (filepath) {
-    // cache file is present but file contains no data_type events
-    return std::pair<bool, std::string>(true, std::string());
-  }
-
-  TF_ASSIGN_OR_RETURN(filepath,
                       GetHostDataFilePath(data_type, kAllHostsIdentifier));
   if (filepath) {
     // cache file is present and file contains data_type events
     return std::pair<bool, std::string>(true, filepath.value());
+  }
+
+  TF_ASSIGN_OR_RETURN(filepath,
+                      GetHostDataFilePath(data_type, kNoHostIdentifier));
+  if (filepath) {
+    // cache file is present but file contains no data_type events
+    return std::pair<bool, std::string>(true, std::string());
   }
 
   // no cache file present

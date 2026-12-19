@@ -28,7 +28,13 @@ using tensorflow::profiler::DcnSlackSummary;
 
 class DcnSlackAnalysisCombiner {
  private:
-  absl::flat_hash_map<std::string, DcnSlackSummary> slack_summary_;
+  struct CombinedSummary {
+    DcnSlackSummary summary;
+    double weighted_host_stall_us = 0.0;
+    double total_host_events_count = 0.0;
+  };
+
+  absl::flat_hash_map<std::string, CombinedSummary> slack_summary_;
 
  public:
   // Combine the DCN Slack Summary in the DcnSlackAnalysis.

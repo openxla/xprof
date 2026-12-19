@@ -127,7 +127,8 @@ def json_to_csv_string(json_data: Any) -> str:
       if isinstance(cell, dict):
         val = cell.get("v")
         if val is None:
-          row_values.append("")
+          formatted = cell.get("f")
+          row_values.append(str(formatted) if formatted is not None else "")
         else:
           row_values.append(str(val))
       else:

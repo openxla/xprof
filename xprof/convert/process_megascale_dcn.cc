@@ -14,7 +14,6 @@ limitations under the License.
 ==============================================================================*/
 #include "xprof/convert/process_megascale_dcn.h"
 
-#include <climits>
 #include <string>
 #include <vector>
 
@@ -40,7 +39,7 @@ DataTable GetMegaScaleDataTable(const DcnSlackAnalysis& dcn_slack_analysis) {
       {"send_op_name", "string", "Send Op Name"},
       {"transfer_type", "string", "Transfer Type"},
       {"slack_time", "number", "Slack Time (ms)"},
-      {"host_stall", "string", "Host Stall (ms)"},
+      {"host_stall", "number", "Host Stall (ms)"},
       {"observed_duration", "number", "Observed Duration (ms)"},
       {"send_stall", "number", "Send Stall (ms)"},
       {"send_done_stall", "number", "SendDone Stall (ms)"},
@@ -65,9 +64,9 @@ DataTable GetMegaScaleDataTable(const DcnSlackAnalysis& dcn_slack_analysis) {
     row->AddTextCell(slack.transfer_type());
     row->AddNumberCell(MicroToMilli(slack.slack_us()));
     if (slack.host_events_count() > 0) {
-      row->AddTextCell(absl::StrCat(MicroToMilli(slack.host_stall_us())));
+      row->AddNumberCell(MicroToMilli(slack.host_stall_us()));
     } else {
-      row->AddTextCell("-");
+      row->AddNullNumberCell("-");
     }
     row->AddNumberCell(MicroToMilli(slack.observed_duration_us()));
     row->AddNumberCell(MicroToMilli(slack.send_duration_us()));
@@ -80,7 +79,13 @@ DataTable GetMegaScaleDataTable(const DcnSlackAnalysis& dcn_slack_analysis) {
     row->AddNumberCell(slack.occurrences());
     row->AddBytesCell(slack.bytes_transmitted_over_network());
     if (slack.slack_us() == 0) {
-      row->AddNumberCell(INT_MAX);
+      if (slack.bytes_transmitted_over_network() == 0) {
+        row->AddNumberCell(0.0);
+      } else {
+        // Emit JSON null formatted as "Infinity" to avoid bogus numeric
+        // sentinels in JSON/CSV; note gviz sorts null numbers as smallest.
+        row->AddNullNumberCell("Infinity");
+      }
     } else {
       row->AddNumberCell(
           SafeDivide(slack.bytes_transmitted_over_network(), slack.slack_us()) *

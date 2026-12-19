@@ -14,11 +14,13 @@ limitations under the License.
 ==============================================================================*/
 #include "xprof/convert/trace_viewer/trace_events_to_json.h"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <string>
 #include <string_view>
 #include <utility>
+#include <vector>
 
 #include "absl/container/btree_map.h"
 #include "absl/strings/match.h"
@@ -110,15 +112,20 @@ std::string ProtoString(const tsl::protobuf::Message& pb) {
 
 absl::btree_map<uint64_t, uint64_t> BuildStackFrameReferences(
     const Trace& trace) {
-  const auto& name_table = trace.name_table();
-  absl::btree_map<uint64_t, uint64_t> output;
-  for (const auto& [fp, name] : name_table) {
-    if (!absl::StartsWith(name, "@@")) continue;
-    output[fp] = 0;
+  std::vector<std::pair<absl::string_view, uint64_t>> frames;
+  for (const auto& [fp, name] : trace.name_table()) {
+    if (!absl::StartsWith(name, "@@")) {
+      continue;
+    }
+    frames.emplace_back(name, fp);
   }
+  // Order by frame name rather than raw fingerprint so stack frame IDs do not
+  // depend on std::hash implementation differences (e.g. libstdc++ vs libc++).
+  std::sort(frames.begin(), frames.end());
+  absl::btree_map<uint64_t, uint64_t> output;
   uint64_t sf = 1;
-  for (auto& it : output) {
-    it.second = sf++;
+  for (const auto& frame : frames) {
+    output[frame.second] = sf++;
   }
   return output;
 }

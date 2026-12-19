@@ -566,6 +566,12 @@
       (activeTabChange)="activeRightSidePanelTabChange.emit($event)">
     </right-side-panel-rail>
   </div>
+  <feature-onboarding-tour
+    [steps]="onboardingSteps"
+    [open]="useTraceViewerV2 && enableFeatureOnboarding && showFeatureOnboarding"
+    (closed)="onFeatureOnboardingClosed()"
+    (actionClick)="onFeatureOnboardingAction($event)">
+  </feature-onboarding-tour>
 </div>
 <div [hidden]="useTraceViewerV2" class="trace-viewer-component">
   <iframe #tvIframe [src]="url | safe" onload="focus();"></iframe>

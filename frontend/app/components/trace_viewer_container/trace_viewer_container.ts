@@ -56,6 +56,12 @@ import {
   loadOpenCommentCount,
 } from './comments_panel';
 import {
+  type FeatureOnboardingStep,
+  FeatureOnboardingTour,
+  filterUnseenOnboardingSteps,
+  ONBOARDING_DISABLED_STORAGE_KEY,
+} from './feature_onboarding_tour';
+import {
   type AdjacentNodeInfo,
   type AdjacentNodesResponse,
   buildHloMiniGraph,
@@ -76,8 +82,13 @@ import {
   RightSidePanelRail,
   type RightSidePanelTab,
 } from './right_side_panel_rail';
-// Imported outside copybara strip block so formatTimeUs is available in OSS builds.
-import {formatTimeUs, splitTimeUs} from './trace_viewer_utils';
+// Imported outside copybara strip block so shared helpers are available in OSS builds.
+import {
+  formatTimeUs,
+  hasOpenOverlayDialog,
+  isEditableKeyboardEventTarget,
+  splitTimeUs,
+} from './trace_viewer_utils';
 
 import {
   isLoadingStatusUpdateEvent,
@@ -106,6 +117,7 @@ import {debounceTime, distinctUntilChanged, takeUntil} from 'rxjs/operators';
 
 export {
   buildHloMiniGraph,
+  ONBOARDING_DISABLED_STORAGE_KEY,
   parseAdjacentNodeInfo,
   parseMiniGraphAdjacentNodes,
   RightSidePanelRail,
@@ -122,6 +134,7 @@ export type {
   RightSidePanelTab,
   SelectedEventDependenciesDetail,
   ValidatedMiniGraphAdjacentNodes,
+  FeatureOnboardingStep,
 };
 
 const DEPRECATED_STORAGE_KEYS = [
@@ -199,27 +212,6 @@ function isFindInPageShortcut(event: KeyboardEvent, isMac: boolean): boolean {
     !event.shiftKey &&
     event.key.toLowerCase() === 'f'
   );
-}
-
-/**
- * Returns whether the event originated from an editable element, including one
- * inside an open Shadow DOM.
- */
-function isEditableKeyboardEventTarget(event: KeyboardEvent): boolean {
-  const path =
-    typeof event.composedPath === 'function' ? event.composedPath() : [];
-  const targets = path.length > 0 ? path : [event.target];
-  for (const node of targets) {
-    if (!(node instanceof HTMLElement)) continue;
-    if (
-      node.tagName === 'INPUT' ||
-      node.tagName === 'TEXTAREA' ||
-      node.isContentEditable
-    ) {
-      return true;
-    }
-  }
-  return false;
 }
 
 /** Returns whether the user currently has a non-empty DOM text selection. */
@@ -581,6 +573,7 @@ declare interface TfTraceViewer {
   imports: [
     AngularSplitModule,
     CommonModule,
+    FeatureOnboardingTour,
     KernelMinimap,
     MatIconModule,
     MatProgressBarModule,
@@ -1038,6 +1031,10 @@ export class TraceViewerContainer
   @Input() customDrawerOpen = false;
   @Input() rightSidePanelOpen = false;
   @Input() rightSidePanelEnabled = false;
+  /** Whether to show the one-time onboarding tour for newly enabled features. */
+  @Input() enableFeatureOnboarding = false;
+  /** Emits the step id when the user clicks an onboarding step's action button. */
+  @Output() readonly onboardingAction = new EventEmitter<string>();
   /** Tabs of the host. They are shown after the built-in Comments tab. */
   @Input() rightSidePanelTabs: readonly RightSidePanelTab[] = [];
   @Input() activeRightSidePanelTab: string | null = null;
@@ -1221,6 +1218,10 @@ export class TraceViewerContainer
   }
 
   showTimingOnboarding = false;
+  showFeatureOnboarding = false;
+  onboardingSteps: readonly FeatureOnboardingStep[] = [];
+  private hasTriggeredFeatureOnboarding = false;
+  private hasReachedIdle = false;
   private readonly TIMING_PROMPTED_STORAGE_KEY =
     'trace_viewer_timing_prompted_v2';
   searchQuery = '';
@@ -1404,6 +1405,23 @@ export class TraceViewerContainer
         ?.setMouseMode?.(this.currentMouseMode);
     }
     if (
+      (changes['enableFeatureOnboarding'] && !this.enableFeatureOnboarding) ||
+      (changes['useTraceViewerV2'] && !this.useTraceViewerV2)
+    ) {
+      if (this.showFeatureOnboarding) {
+        this.hasTriggeredFeatureOnboarding = false;
+      }
+      this.showFeatureOnboarding = false;
+      if (changes['useTraceViewerV2'] && !this.useTraceViewerV2) {
+        this.hasReachedIdle = false;
+      }
+    } else if (
+      (changes['enableFeatureOnboarding'] && this.enableFeatureOnboarding) ||
+      isEnteringV2
+    ) {
+      this.maybeTriggerFeatureOnboarding();
+    }
+    if (
       changes['rightSidePanelEnabled'] &&
       !this.rightSidePanelEnabled &&
       this.activeRightSidePanelTab !== null
@@ -1532,6 +1550,7 @@ export class TraceViewerContainer
   };
 
   private handleV2KeyDown(event: KeyboardEvent): void {
+    if (this.showFeatureOnboarding) return;
     if (isEditableKeyboardEventTarget(event)) return;
 
     // The browser's own find cannot see what is drawn on the canvas, so its
@@ -1653,6 +1672,20 @@ export class TraceViewerContainer
     }
 
     this.updateLoadingStatus(event.detail);
+    if (event.detail.status === TraceViewerV2LoadingStatus.IDLE) {
+      const app = this.traceViewerModule?.application?.instance?.();
+      const hasLoadedDataset =
+        typeof app?.getDataTimeRange !== 'function' ||
+        app.getDataTimeRange() !== undefined;
+      this.hasReachedIdle = hasLoadedDataset;
+      this.maybeTriggerFeatureOnboarding();
+    } else if (event.detail.status !== TraceViewerV2LoadingStatus.STREAMING_DATA) {
+      if (this.showFeatureOnboarding) {
+        this.hasTriggeredFeatureOnboarding = false;
+      }
+      this.hasReachedIdle = false;
+      this.showFeatureOnboarding = false;
+    }
     this.cdRef.markForCheck();
   };
 
@@ -1851,6 +1884,42 @@ export class TraceViewerContainer
     window.localStorage.setItem(this.TIMING_PROMPTED_STORAGE_KEY, 'true');
   }
 
+  onFeatureOnboardingClosed(): void {
+    this.showFeatureOnboarding = false;
+  }
+
+  onFeatureOnboardingAction(step: FeatureOnboardingStep): void {
+    this.onboardingAction.emit(step.id);
+  }
+
+  private maybeTriggerFeatureOnboarding(): void {
+    if (
+      !this.hasReachedIdle ||
+      this.traceViewerV2LoadingStatus !== TraceViewerV2LoadingStatus.IDLE ||
+      !this.useTraceViewerV2 ||
+      !this.enableFeatureOnboarding ||
+      this.hasTriggeredFeatureOnboarding ||
+      hasOpenOverlayDialog(this.el.nativeElement, /* includeMenus= */ true)
+    ) {
+      return;
+    }
+    this.hasTriggeredFeatureOnboarding = true;
+    if (this.onboardingSteps.length === 0) {
+      this.onboardingSteps = this.buildEnabledOnboardingSteps();
+    }
+    if (filterUnseenOnboardingSteps(this.onboardingSteps).length > 0) {
+      this.showFeatureOnboarding = true;
+    }
+  }
+
+  /**
+   * Builds the ordered onboarding steps for features that are active in this
+   * session. Steps are registered by each feature's default-on launch CL.
+   */
+  protected buildEnabledOnboardingSteps(): FeatureOnboardingStep[] {
+    return [];
+  }
+
   blurActiveElement(event?: MouseEvent): void {
     const el = document.activeElement;
     if (
@@ -2015,15 +2084,8 @@ export class TraceViewerContainer
     return this.el.nativeElement.querySelector('trace-viewer-help-dialog');
   }
 
-  private isHelpDialogOpen(): boolean {
-    return this.getHelpDialog()?.open === true;
-  }
-
   private hasOpenModalDialog(): boolean {
-    if (this.isHelpDialogOpen()) return true;
-    return (
-      document.querySelector('.cdk-overlay-container [role="dialog"]') !== null
-    );
+    return hasOpenOverlayDialog(this.el.nativeElement);
   }
 
   private isFocusInFindableTextPanel(): boolean {

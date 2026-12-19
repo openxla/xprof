@@ -328,6 +328,7 @@ try {
   window.localStorage.setItem('use_trace_viewer_v2', 'true');
   window.localStorage.setItem('trace_viewer_palette_prompted', 'true');
   window.localStorage.setItem('trace_viewer_timing_prompted_v2', 'true');
+  window.localStorage.setItem('xprof_onboarding_disabled', 'true');
 } catch (e) {}
 new MutationObserver(() => {
   const c = document.getElementById('canvas');

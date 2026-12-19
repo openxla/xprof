@@ -676,6 +676,67 @@ TEST_F(InputHandlerTest,
   SetOpenCdkModalForTest(0);
 }
 
+EM_JS(void, SetOnboardingTourModalForTest, (int open), {
+  let host = document.getElementById('test-onboarding-tour');
+  if (open) {
+    if (!host) {
+      host = document.createElement('feature-onboarding-tour');
+      host.id = 'test-onboarding-tour';
+      const dialog = document.createElement('div');
+      dialog.setAttribute('role', 'dialog');
+      host.appendChild(dialog);
+      document.body.appendChild(host);
+    }
+  } else if (host) {
+    host.remove();
+  }
+});
+
+TEST_F(InputHandlerTest,
+       HandleKeyDownAndKeyUpDeferToBrowserWhileOnboardingTourOpen) {
+  const bool is_mac = IsMacPlatformForTest() != 0;
+  EmscriptenKeyboardEvent shortcut_event;
+  memset(&shortcut_event, 0, sizeof(shortcut_event));
+  strncpy(shortcut_event.code, "KeyA", sizeof(shortcut_event.code) - 1);
+
+  EmscriptenKeyboardEvent undo_event;
+  memset(&undo_event, 0, sizeof(undo_event));
+  undo_event.ctrlKey = !is_mac;
+  undo_event.metaKey = is_mac;
+  strncpy(undo_event.code, "KeyZ", sizeof(undo_event.code) - 1);
+  strncpy(undo_event.key, "z", sizeof(undo_event.key) - 1);
+
+  EmscriptenKeyboardEvent nav_event;
+  memset(&nav_event, 0, sizeof(nav_event));
+  nav_event.altKey = true;
+  strncpy(nav_event.code, "ArrowLeft", sizeof(nav_event.code) - 1);
+
+  // Hold KeyA down before opening the tour to verify HandleKeyUp still clears
+  // ImGui key state without capturing.
+  ImGuiIO& io = ImGui::GetIO();
+  io.AddKeyEvent(ImGuiKey_A, true);
+  RunFrame();
+  ASSERT_TRUE(ImGui::IsKeyDown(ImGuiKey_A));
+  io.WantCaptureKeyboard = true;
+
+  SetOnboardingTourModalForTest(/*open=*/1);
+  EXPECT_FALSE(HandleKeyUp(0, &shortcut_event, nullptr));
+  RunFrame();
+  EXPECT_FALSE(ImGui::IsKeyDown(ImGuiKey_A));
+
+  io.WantCaptureKeyboard = true;  // RunFrame() recomputed it.
+  EXPECT_FALSE(HandleKeyDown(0, &shortcut_event, nullptr));
+  RunFrame();
+  EXPECT_FALSE(ImGui::IsKeyDown(ImGuiKey_A));
+  EXPECT_FALSE(HandleKeyDown(0, &undo_event, nullptr));
+  EXPECT_FALSE(HandleKeyDown(0, &nav_event, nullptr));
+
+  // Removing the tour element restores normal keyboard capture.
+  SetOnboardingTourModalForTest(/*open=*/0);
+  EXPECT_TRUE(HandleKeyDown(0, &undo_event, nullptr));
+  EXPECT_TRUE(HandleKeyDown(0, &nav_event, nullptr));
+}
+
 TEST_F(InputHandlerTest,
        HandleKeyDownAllowsCtrlZWhenReadOnlyDOMTextIsSelected) {
   const bool is_mac = IsMacPlatformForTest() != 0;

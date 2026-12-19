@@ -2449,7 +2449,10 @@ export class TraceViewer implements OnInit, AfterViewInit, OnDestroy {
           customEvent.detail.status === TraceViewerV2LoadingStatus.IDLE
         ) {
           setTimeout(() => {
-            if (!this.destroyed.isStopped) {
+            if (
+              !this.destroyed.isStopped &&
+              !this.container?.showFeatureOnboarding
+            ) {
               this.showColorOnboarding = true;
             }
           }, 2000); // Delay 2 seconds after load complete
@@ -2465,6 +2468,14 @@ export class TraceViewer implements OnInit, AfterViewInit, OnDestroy {
       );
     }
   }
+  /**
+   * Whether the multi-step feature onboarding tour may appear. Suppresses the
+   * tour while the legacy color palette notice or the Settings dialog is open.
+   */
+  get canShowFeatureOnboarding(): boolean {
+    return !this.showColorOnboarding && !this.settingsDialogRef;
+  }
+
   dismissColorOnboarding() {
     this.showColorOnboarding = false;
     try {

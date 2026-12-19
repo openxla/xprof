@@ -86,3 +86,42 @@ export function formatTimeUs(valueUs: number, maxFractionDigits = 2): string {
   return `${value} ${unit}`;
 }
 
+/**
+ * Returns whether the event originated from an editable element, including one
+ * inside an open Shadow DOM.
+ */
+export function isEditableKeyboardEventTarget(event: KeyboardEvent): boolean {
+  const path =
+    typeof event.composedPath === 'function' ? event.composedPath() : [];
+  const targets = path.length > 0 ? path : [event.target];
+  for (const node of targets) {
+    if (!(node instanceof HTMLElement)) continue;
+    if (
+      node.tagName === 'INPUT' ||
+      node.tagName === 'TEXTAREA' ||
+      node.isContentEditable
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Returns whether the Trace Viewer help dialog or an Angular CDK overlay dialog
+ * (and optionally a CDK menu) is currently open.
+ */
+export function hasOpenOverlayDialog(
+  helpDialogRoot: ParentNode = document,
+  includeMenus = false,
+): boolean {
+  const helpDialog = helpDialogRoot.querySelector(
+    'trace-viewer-help-dialog',
+  ) as (HTMLElement & {open?: boolean}) | null;
+  if (helpDialog?.open === true) return true;
+  const selector = includeMenus
+    ? '.cdk-overlay-container [role="dialog"], .cdk-overlay-container [role="menu"]'
+    : '.cdk-overlay-container [role="dialog"]';
+  return document.querySelector(selector) !== null;
+}
+

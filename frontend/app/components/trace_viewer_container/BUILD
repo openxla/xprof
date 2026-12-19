@@ -23,6 +23,7 @@ xprof_ng_module(
     name = "trace_viewer_container",
     srcs = [
         "empty_drawer_state.ts",
+        "feature_onboarding_tour.ts",
         "hlo_mini_graph.ts",
         "hlo_pretty_printer.ts",
         "right_side_panel_rail.ts",
@@ -31,9 +32,11 @@ xprof_ng_module(
     ],
     assets = [
         ":empty_drawer_state_css",
+        ":feature_onboarding_tour_css",
         ":right_side_panel_rail_css",
         ":trace_viewer_container_css",
         "empty_drawer_state.ng.html",
+        "feature_onboarding_tour.ng.html",
         "right_side_panel_rail.ng.html",
         "trace_viewer_container.ng.html",
     ],
@@ -78,6 +81,13 @@ sass_binary(
 sass_binary(
     name = "empty_drawer_state_css",
     src = "empty_drawer_state.scss",
+    sourcemap = False,
+)
+
+sass_binary(
+    name = "feature_onboarding_tour_css",
+    src = "feature_onboarding_tour.scss",
+    # stack = True,
     sourcemap = False,
 )
 

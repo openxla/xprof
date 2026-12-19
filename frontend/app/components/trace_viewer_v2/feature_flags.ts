@@ -52,7 +52,7 @@ const FEATURE_FLAG_CONFIGS = [
     name: 'Enable HLO Dependency Arrows',
     description:
       'Draw arrows between the selected HLO op and its operands and consumers.',
-    default: false,
+    default: true,
   },
   {
     id: 'enable_minimap',

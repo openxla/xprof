@@ -87,6 +87,7 @@ import {SOURCE_CODE_SERVICE_INTERFACE_TOKEN} from 'org_xprof/frontend/app/servic
 import {
   getCurrentRun,
   getHostsState,
+  getRunToolsMap,
   getTagsState,
 } from 'org_xprof/frontend/app/store/selectors';
 import {
@@ -329,6 +330,11 @@ export class TraceViewer implements OnInit, AfterViewInit, OnDestroy {
   sourceCodeServiceIsAvailable = false;
   hostList: string[] = [];
   private tags: string[] = [];
+  private hasGraphViewerTool = false;
+
+  get hloDependencyArrowsAvailable(): boolean {
+    return !this.isUploadMode && this.hasGraphViewerTool;
+  }
   enableFastMode = extractFastModeFromQueryParams({
     searchParams: this.dataService.getSearchParams?.(),
   });
@@ -695,6 +701,18 @@ export class TraceViewer implements OnInit, AfterViewInit, OnDestroy {
         this.update(this.navigationEvent);
       });
 
+    combineLatest([
+      this.store.select(getRunToolsMap),
+      this.store.select(getCurrentRun),
+    ])
+      .pipe(takeUntil(this.destroyed))
+      .subscribe(([runToolsMap, currentRun]) => {
+        const run = currentRun || this.navigationEvent.run || '';
+        const tools: readonly string[] = runToolsMap?.[run] ?? [];
+        this.hasGraphViewerTool = tools.some((tool: string) =>
+          tool.startsWith('graph_viewer'),
+        );
+      });
     this.store
       .select(getTagsState)
       .pipe(
@@ -843,6 +861,7 @@ export class TraceViewer implements OnInit, AfterViewInit, OnDestroy {
           this.advanceDatasetGeneration();
           this.resetPerDatasetState();
           this.currentJsonUrl = '';
+          this.isUploadMode = true;
           // The uploaded trace does not belong to the session shown before.
           this.commentsSessionId = '';
           this.updateFlowCategories();
@@ -902,6 +921,7 @@ export class TraceViewer implements OnInit, AfterViewInit, OnDestroy {
   }
 
   update(event: NavigationEvent): void {
+    this.isUploadMode = false;
     if (event.run) {
       this.sessionId = event.run;
     } else if ((event as Record<string, string>)['sessionId']) {

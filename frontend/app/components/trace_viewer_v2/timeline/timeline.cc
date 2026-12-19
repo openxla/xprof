@@ -8350,11 +8350,13 @@ void Timeline::DrawDependencyArrows(Pixel timeline_width,
   if (px_per_time <= 0) return;
 
   const Pixel timeline_x_start = ImGui::GetItemRectMin().x + label_width_;
-  // Drawn like the flow lines: on the foreground draw list, clipped to the
-  // timeline area of the current window.
-  ImDrawList* const draw_list = ImGui::GetForegroundDrawList();
+  // Drawn onto the SelectionOverlay window draw list so ImGui hover tooltips
+  // stay on top, clipped below the sticky ruler.
+  ImDrawList* const draw_list = ImGui::GetWindowDrawList();
   const ImVec2 window_pos = ImGui::GetWindowPos();
-  draw_list->PushClipRect(ImVec2(window_pos.x + label_width_, window_pos.y),
+  const Pixel clip_top =
+      std::max(window_pos.y, ruler_screen_y_ + kRulerHeight);
+  draw_list->PushClipRect(ImVec2(window_pos.x + label_width_, clip_top),
                           ImVec2(window_pos.x + ImGui::GetWindowWidth(),
                                  window_pos.y + ImGui::GetWindowHeight()),
                           /*intersect_with_current_clip_rect=*/true);

@@ -126,6 +126,7 @@ export {
 export type {
   AdjacentNodeInfo,
   AdjacentNodesResponse,
+  FeatureOnboardingStep,
   HloMiniGraph,
   HloMiniGraphEdge,
   HloMiniGraphInput,
@@ -134,7 +135,6 @@ export type {
   RightSidePanelTab,
   SelectedEventDependenciesDetail,
   ValidatedMiniGraphAdjacentNodes,
-  FeatureOnboardingStep,
 };
 
 const DEPRECATED_STORAGE_KEYS = [
@@ -1033,6 +1033,8 @@ export class TraceViewerContainer
   @Input() rightSidePanelEnabled = false;
   /** Whether to show the one-time onboarding tour for newly enabled features. */
   @Input() enableFeatureOnboarding = false;
+  /** Whether the host can resolve HLO operands and consumers via Graph Viewer. */
+  @Input() hloDependencyArrowsAvailable = true;
   /** Emits the step id when the user clicks an onboarding step's action button. */
   @Output() readonly onboardingAction = new EventEmitter<string>();
   /** Tabs of the host. They are shown after the built-in Comments tab. */
@@ -1420,6 +1422,19 @@ export class TraceViewerContainer
       isEnteringV2
     ) {
       this.maybeTriggerFeatureOnboarding();
+    } else if (changes['hloDependencyArrowsAvailable']) {
+      if (this.hloDependencyArrowsAvailable && !this.showFeatureOnboarding) {
+        this.hasTriggeredFeatureOnboarding = false;
+        this.maybeTriggerFeatureOnboarding();
+      } else if (!this.hloDependencyArrowsAvailable) {
+        this.onboardingSteps = this.buildEnabledOnboardingSteps();
+        if (
+          this.showFeatureOnboarding &&
+          filterUnseenOnboardingSteps(this.onboardingSteps).length === 0
+        ) {
+          this.showFeatureOnboarding = false;
+        }
+      }
     }
     if (
       changes['rightSidePanelEnabled'] &&
@@ -1917,7 +1932,21 @@ export class TraceViewerContainer
    * session. Steps are registered by each feature's default-on launch CL.
    */
   protected buildEnabledOnboardingSteps(): FeatureOnboardingStep[] {
-    return [];
+    const steps: FeatureOnboardingStep[] = [];
+    if (
+      this.readFeatureFlag('enable_hlo_dependency_arrows') &&
+      this.hloDependencyArrowsAvailable
+    ) {
+      steps.push({
+        id: 'hlo_dependency_arrows',
+        eyebrow: 'HLO Dependencies',
+        title: 'HLO Dependency Arrows',
+        body: 'Click an XLA op to see arrows pointing from its operands and to its consumers on the timeline.',
+        placement: 'bottom',
+        illustration: 'hlo_arrows',
+      });
+    }
+    return steps;
   }
 
   blurActiveElement(event?: MouseEvent): void {

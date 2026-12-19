@@ -9277,6 +9277,83 @@ TEST_F(RealTimelineImGuiFixture,
   ImGui::EndFrame();
 }
 
+TEST_F(RealTimelineImGuiFixture,
+       DrawDependencyArrowsRendersOnSelectionOverlayClippedBelowRuler) {
+  FlameChartTimelineData data;
+  data.groups.push_back({.type = Group::Type::kFlame,
+                         .name = "TPU:0",
+                         .start_level = 0,
+                         .nesting_level = 0,
+                         .expanded = true});
+  data.level_offsets = {0, 3};
+  data.level_event_indices = {0, 1, 2};
+  data.entry_names = {"producer", "selected", "consumer"};
+  data.entry_levels = {0, 0, 0};
+  data.entry_start_times = {10.0, 30.0, 50.0};
+  data.entry_total_times = {10.0, 10.0, 10.0};
+  timeline_.set_track_management_enabled(false);
+  timeline_.SetTimelineData(std::move(data));
+  timeline_.set_data_time_range({0.0, 100.0});
+  timeline_.SetVisibleRange({0.0, 100.0});
+  timeline_.set_hlo_dependency_arrows_enabled(true);
+  SimulateFrame();
+
+  // Select the middle event ("selected" at [30, 40]) and attach dependencies.
+  const float selected_x =
+      GetTimelineStartX() +
+      35.0f * static_cast<float>(timeline_.px_per_time_unit());
+  ImGui::GetIO().MousePos = ImVec2(selected_x, kFirstEventY);
+  ImGui::GetIO().MouseDown[0] = true;
+  SimulateFrame();
+  ImGui::GetIO().MouseDown[0] = false;
+  SimulateFrame();
+  ASSERT_EQ(timeline_.selected_event_index(), 1);
+  timeline_.SetSelectedEventDependencies({"producer"}, {"consumer"});
+
+  ImGui::NewFrame();
+  timeline_.Draw();
+  ImDrawList* overlay_draw_list = GetSelectionOverlayDrawList();
+  ASSERT_NE(overlay_draw_list, nullptr);
+  ImDrawList* foreground_draw_list =
+      ImGui::GetForegroundDrawList(ImGui::GetMainViewport());
+  ASSERT_NE(foreground_draw_list, nullptr);
+
+  const ImU32 producer_color =
+      ColorPalette::Default()
+          .GetColor(ColorPalette::Key::kHloProducerArrow)
+          .value_or(kHloProducerArrowColor);
+  const ImU32 consumer_color =
+      ColorPalette::Default()
+          .GetColor(ColorPalette::Key::kHloConsumerArrow)
+          .value_or(kHloConsumerArrowColor);
+
+  bool found_producer_in_overlay = false;
+  bool found_consumer_in_overlay = false;
+  for (const ImDrawCmd& cmd : overlay_draw_list->CmdBuffer) {
+    bool cmd_has_producer = false;
+    bool cmd_has_consumer = false;
+    for (unsigned int i = 0; i < cmd.ElemCount; ++i) {
+      const ImDrawIdx idx = overlay_draw_list->IdxBuffer[cmd.IdxOffset + i];
+      const ImU32 col = overlay_draw_list->VtxBuffer[cmd.VtxOffset + idx].col;
+      if (col == producer_color) cmd_has_producer = true;
+      if (col == consumer_color) cmd_has_consumer = true;
+    }
+    if (cmd_has_producer || cmd_has_consumer) {
+      EXPECT_GE(cmd.ClipRect.y, kRulerHeight - 0.5f);
+      found_producer_in_overlay |= cmd_has_producer;
+      found_consumer_in_overlay |= cmd_has_consumer;
+    }
+  }
+  EXPECT_TRUE(found_producer_in_overlay);
+  EXPECT_TRUE(found_consumer_in_overlay);
+
+  for (const ImDrawVert& vtx : foreground_draw_list->VtxBuffer) {
+    EXPECT_NE(vtx.col, producer_color);
+    EXPECT_NE(vtx.col, consumer_color);
+  }
+  ImGui::EndFrame();
+}
+
 TEST_F(RealTimelineImGuiFixture, SelectingEventDrawsNoTimeRangeByDefault) {
   FlameChartTimelineData data;
   data.groups.push_back({.name = "Group 1",

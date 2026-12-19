@@ -359,6 +359,8 @@ declare global {
   SetSelectedEventTimeRangeEnabled?(enabled: boolean): void;
   /** Enables or disables reordering tracks by their drag handle. */
   SetTrackReorderingEnabled?(enabled: boolean): void;
+  /** Enables or disables process-level track management headers and buttons. */
+  SetTrackManagementEnabled?(enabled: boolean): void;
   /** Enables or disables adding and rendering timeline bookmarks. */
   SetBookmarksEnabled?(enabled: boolean): void;
   /** Enables or disables timeline overview minimap updates. */

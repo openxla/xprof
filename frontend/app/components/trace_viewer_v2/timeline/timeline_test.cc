@@ -4499,6 +4499,49 @@ TEST_F(MockTimelineImGuiFixture, DrawHideButton_Erase) {
   ImGui::EndFrame();
 }
 
+TEST_F(MockTimelineImGuiFixture, DrawHideButton_AllowsHideWhenOtherPinned) {
+  timeline_.set_track_management_enabled(true);
+  timeline_.SetPinnedTrackNames({"group2"});
+  FlameChartTimelineData data;
+  data.groups = {{.name = "group", .nesting_level = kProcessNestingLevel},
+                 {.name = "group2", .nesting_level = kProcessNestingLevel}};
+  timeline_.SetTimelineData(data);
+
+  // Frame 1: Register window and layout.
+  ImGui::NewFrame();
+  ImGui::SetNextWindowPos(ImVec2(0.0f, 0.0f));
+  ImGui::SetNextWindowSize(ImVec2(1000.0f, 1000.0f));
+  ImGui::Begin("TestWindow");
+  ImGui::SetCursorScreenPos(ImVec2(100.0f, 100.0f));
+  timeline_.CallDrawHideButton(0, 20.0f, /*is_track_hidden=*/false);
+  ImGui::End();
+  ImGui::EndFrame();
+
+  // Frame 2: Clicking hide on "group" succeeds because "group2" is visible
+  // in the Pinned section.
+  ImGuiIO& io = ImGui::GetIO();
+  io.AddMousePosEvent(105.0f, 105.0f);
+  io.AddMouseButtonEvent(0, true);
+
+  ImGui::NewFrame();
+  ImGui::SetNextWindowPos(ImVec2(0.0f, 0.0f));
+  ImGui::SetNextWindowSize(ImVec2(1000.0f, 1000.0f));
+  ImGui::Begin("TestWindow");
+  ImGui::SetCursorScreenPos(ImVec2(100.0f, 100.0f));
+
+  EXPECT_TRUE(
+      timeline_.CallDrawHideButton(0, 20.0f, /*is_track_hidden=*/false));
+  EXPECT_TRUE(timeline_.GetHiddenTrackNames().contains("group"));
+
+  ImGui::End();
+  ImGui::EndFrame();
+
+  // ResetForNewDataset clears transient hidden and pinned process state.
+  timeline_.ResetForNewDataset();
+  EXPECT_TRUE(timeline_.GetHiddenTrackNames().empty());
+  EXPECT_TRUE(timeline_.GetPinnedTrackNames().empty());
+}
+
 TEST(TimelineConstantsTest, CalculateTrackManagementButtonWidth) {
   EXPECT_EQ(Timeline::CalculateTrackManagementButtonWidth(0), 0.0f);
   // 1 button (drag handle only): 32px + 2px margin = 34px.
@@ -21408,6 +21451,78 @@ TEST_F(RealTimelineImGuiFixture, MinimapDraggingSuppressesRefetchInDraw) {
   timeline_.set_minimap_dragging(false);
   SimulateFrame();
   EXPECT_GE(fetch_requests, 1);
+}
+
+TEST_F(RealTimelineImGuiFixture,
+       SetTrackManagementEnabledRebuildsLayoutAndSyncsMinimapPostLoad) {
+  FlameChartTimelineData data;
+  data.groups.push_back({.type = Group::Type::kFlame,
+                         .name = "TPU:0",
+                         .start_level = 0,
+                         .nesting_level = kProcessNestingLevel,
+                         .expanded = true});
+  data.groups.push_back({.type = Group::Type::kFlame,
+                         .name = "TPU:1",
+                         .start_level = 1,
+                         .nesting_level = kProcessNestingLevel,
+                         .expanded = true});
+  data.level_offsets = {0, 1, 2};
+  data.level_event_indices = {0, 1};
+  data.entry_names = {"op0", "op1"};
+  data.entry_levels = {0, 1};
+  data.entry_start_times = {0.0, 10.0};
+  data.entry_total_times = {50.0, 50.0};
+
+  int redraws = 0;
+  int minimap_schedule_updates = 0;
+  std::vector<std::string> last_lane_names;
+  timeline_.set_redraw_callback([&] { ++redraws; });
+  timeline_.set_event_callback(
+      [&](absl::string_view type, const EventData& detail) {
+        if (type == kMinimapUpdated && detail.contains("lanes")) {
+          ++minimap_schedule_updates;
+          last_lane_names.clear();
+          const auto& lanes =
+              std::any_cast<const std::vector<EventData>&>(detail.at("lanes"));
+          for (const EventData& lane : lanes) {
+            last_lane_names.push_back(
+                std::any_cast<std::string>(lane.at("name")));
+          }
+        }
+      });
+  timeline_.set_minimap_enabled(true);
+  timeline_.set_is_incremental_loading(false);
+  timeline_.set_track_management_enabled(true);
+  timeline_.set_data_time_range({0.0, 100.0});
+  timeline_.SetTimelineData(std::move(data));
+  timeline_.SetVisibleRange({0.0, 100.0});
+  timeline_.HideTrack("TPU:0");
+  SimulateFrame();
+  const size_t rows_with_tm = timeline_.flattened_group_count_for_test();
+  ASSERT_GT(rows_with_tm, 2);
+  redraws = 0;
+  minimap_schedule_updates = 0;
+
+  // Disabling post-load rebuilds layout, syncs minimap, and triggers a redraw.
+  timeline_.SetTrackManagementEnabled(false);
+  EXPECT_FALSE(timeline_.track_management_enabled());
+  EXPECT_EQ(redraws, 1);
+  EXPECT_EQ(minimap_schedule_updates, 1);
+  EXPECT_EQ(timeline_.flattened_group_count_for_test(), 2);
+  EXPECT_THAT(last_lane_names, ::testing::ElementsAre("TPU:0", "TPU:1"));
+
+  // Calling again with the same value is a no-op.
+  timeline_.SetTrackManagementEnabled(false);
+  EXPECT_EQ(redraws, 1);
+  EXPECT_EQ(minimap_schedule_updates, 1);
+
+  // Re-enabling restores virtual section headers, syncs minimap, and redraws.
+  timeline_.SetTrackManagementEnabled(true);
+  EXPECT_TRUE(timeline_.track_management_enabled());
+  EXPECT_EQ(redraws, 2);
+  EXPECT_EQ(minimap_schedule_updates, 2);
+  EXPECT_EQ(timeline_.flattened_group_count_for_test(), rows_with_tm);
+  EXPECT_THAT(last_lane_names, ::testing::ElementsAre("TPU:1", "TPU:0"));
 }
 
 TEST(TimelineTest, MinimapScopeRowsMirrorCanvasLevelsAndMergeTinyEvents) {

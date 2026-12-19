@@ -1804,8 +1804,10 @@ export class StaticKernelViewer implements OnInit, AfterViewInit, OnDestroy {
         this.traceViewerModule?.SetTrackOrderStorageKey?.(
           TRACK_ORDER_STORAGE_KEY,
         );
-        // Kernel lanes can always be reordered; in the Trace Viewer, reordering
-        // is behind the `enable_track_management` feature flag.
+        // Kernel Viewer keeps its own top-level sections without Trace Viewer's
+        // PROCESS/ALL/Pinned/Hidden headers, while still allowing lane
+        // reordering.
+        this.traceViewerModule?.SetTrackManagementEnabled?.(false);
         this.traceViewerModule?.SetTrackReorderingEnabled?.(true);
         // Collapse nested source-scope rows to single summary lines and expand
         // the `Memory` and `Utilization` counter sections by default.

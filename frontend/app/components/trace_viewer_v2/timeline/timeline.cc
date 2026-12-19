@@ -4531,6 +4531,11 @@ void Timeline::ResetForNewDataset() {
   current_play_time_ = -1.0;
 
   // Data and layout caches.
+  hidden_track_names_.clear();
+  pinned_track_names_.clear();
+  header_hidden_expanded_ = false;
+  header_all_expanded_ = true;
+  header_pinned_expanded_ = true;
   ReleaseContainer(mip_local_color_lut_);
   mip_local_color_lut_group_ = nullptr;
   ClearSavedFullOverview();
@@ -8748,7 +8753,7 @@ bool Timeline::DrawHideButton(int group_index, Pixel height,
       hidden_track_names_.erase(it);
       toggled = true;
     } else {
-      if (all_processes_count_ > 1) {
+      if (all_processes_count_ + pinned_processes_count_ > 1) {
         // An empty section has no header row to toggle, so "Hidden" starts
         // collapsed when it gets its first process.
         if (hidden_processes_count_ == 0) header_hidden_expanded_ = false;
@@ -10622,6 +10627,12 @@ void Timeline::ResetTrackOrder() {
   track_order_.Clear();
   ApplyTrackOrderChange(/*animate=*/false);
   NotifyTrackOrderChanged();
+}
+
+void Timeline::SetTrackManagementEnabled(bool enabled) {
+  if (track_management_enabled_ == enabled) return;
+  track_management_enabled_ = enabled;
+  ApplyTrackOrderChange(/*animate=*/false);
 }
 
 void Timeline::ApplyTrackOrderChange(bool animate) {

@@ -1961,6 +1961,17 @@ export class TraceViewerContainer
         illustration: 'minimap',
       });
     }
+    if (this.readFeatureFlag('enable_track_management')) {
+      steps.push({
+        id: 'track_management',
+        eyebrow: 'Track Management',
+        title: 'Track Management',
+        body: 'Hover over any process track to pin, hide, or drag to reorder it. Use the All header to expand or collapse all processes.',
+        placement: 'right',
+        targetSelector: '.canvas-container canvas, canvas',
+        spotlightRegion: 'left-labels',
+      });
+    }
     if (this.rightSidePanelEnabled && Boolean(this.commentsSessionId)) {
       steps.push({
         id: 'right_side_panel',

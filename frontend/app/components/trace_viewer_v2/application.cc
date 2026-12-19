@@ -194,6 +194,10 @@ EMSCRIPTEN_KEEPALIVE void SetTrackReorderingEnabled(bool enabled) {
   Application::Instance().SetTrackReorderingEnabled(enabled);
 }
 
+EMSCRIPTEN_KEEPALIVE void SetTrackManagementEnabled(bool enabled) {
+  Application::Instance().SetTrackManagementEnabled(enabled);
+}
+
 EMSCRIPTEN_KEEPALIVE void SetBookmarksEnabled(bool enabled) {
   auto& app = Application::Instance();
   if (app.IsInitialized()) {
@@ -366,6 +370,7 @@ EMSCRIPTEN_BINDINGS(traceviewer) {
   emscripten::function("SetSelectedEventTimeRangeEnabled",
                        &SetSelectedEventTimeRangeEnabled);
   emscripten::function("SetTrackReorderingEnabled", &SetTrackReorderingEnabled);
+  emscripten::function("SetTrackManagementEnabled", &SetTrackManagementEnabled);
   emscripten::function("SetBookmarksEnabled", &SetBookmarksEnabled);
   emscripten::function("SetMinimapEnabled", &SetMinimapEnabled);
   emscripten::function("SetMinimapDragging", &SetMinimapDragging);

@@ -1077,6 +1077,9 @@ class Timeline {
   void set_track_management_enabled_for_test(bool enabled) {
     track_management_enabled_ = enabled;
   }
+  size_t flattened_group_count_for_test() const {
+    return flattened_groups_.size();
+  }
 
 
   // The provided callback is stored and invoked during the lifetime of this
@@ -1425,6 +1428,9 @@ class Timeline {
   void set_track_management_enabled(bool enabled) {
     track_management_enabled_ = enabled;
   }
+  // Updates track management state and immediately rebuilds flattened track
+  // layout and minimap state if the flag changed.
+  void SetTrackManagementEnabled(bool enabled);
   bool track_management_enabled() const { return track_management_enabled_; }
 
   // Enables reordering tracks by dragging the drag handle (three stacked lines)
@@ -1692,7 +1698,8 @@ class Timeline {
 
   // Returns the timeline to its pre-first-load state (data, ranges, selection,
   // search, bookmarks, scroll) so a different dataset can be loaded. Host
-  // toggles and per-name track preferences are kept.
+  // toggles and persisted track order and expanded states are kept, while
+  // transient pin/hide and section-header expansion states are cleared.
   void ResetForNewDataset();
 
   // Returns the cross-slice high-water marks of maximum observed level counts

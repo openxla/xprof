@@ -116,9 +116,9 @@
     },
     "compute.op_profile_and_stats:10_switch_tool_Roofline Model": {
       "decision": "INTENTIONAL",
-      "diff_hash": "ae02029f9d3cca49",
-      "rationale": "Intentional rewording of one inline script comment in static/index.html (runtime.js fallback note); comment text only, 0 pixel or network diff.",
-      "timestamp": "2026-12-13T02:52:11.869761+00:00"
+      "diff_hash": "58b8cc96434f54bf",
+      "rationale": "Intentional Roofline Model help-note rewording in Section 1 and Section 2 ('mouse over a point' -> 'click a point'); 1505 px (0.1306%) text-only diff, 0 network or other layout diffs.",
+      "timestamp": "2026-12-19T19:40:00+00:00"
     },
     "distributed.host_retention_and_trace:00_hlo_stats": {
       "decision": "INTENTIONAL",
@@ -158,9 +158,9 @@
     },
     "full_spectrum.multimodal_endurance:01_switch_tool_Roofline Model": {
       "decision": "INTENTIONAL",
-      "diff_hash": "2654dcf5c24bda16",
-      "rationale": "Intentional rewording of one inline script comment in static/index.html (runtime.js fallback note); comment text only, 0 pixel or network diff.",
-      "timestamp": "2026-12-13T02:52:11.869761+00:00"
+      "diff_hash": "bcba09fc003e6f6c",
+      "rationale": "Intentional Roofline Model help-note rewording in Section 1 and Section 2 ('mouse over a point' -> 'click a point'); 1505 px (0.1306%) text-only diff, 0 network or other layout diffs.",
+      "timestamp": "2026-12-19T19:40:00+00:00"
     },
     "full_spectrum.multimodal_endurance:02_switch_tool_Memory Viewer": {
       "decision": "INTENTIONAL",
@@ -266,9 +266,9 @@
     },
     "memory.cross_hardware_tpu_to_v6e:08_switch_tool_Roofline Model": {
       "decision": "INTENTIONAL",
-      "diff_hash": "953c672bb7261509",
-      "rationale": "Intentional rewording of one inline script comment in static/index.html (runtime.js fallback note); comment text only, 0 pixel or network diff.",
-      "timestamp": "2026-12-13T02:52:11.869761+00:00"
+      "diff_hash": "21bdcd6dd634b4ac",
+      "rationale": "Intentional Roofline Model help-note rewording in Section 1 and Section 2 ('mouse over a point' -> 'click a point'); 1505 px (0.1306%) text-only diff, 0 network or other layout diffs.",
+      "timestamp": "2026-12-19T19:40:00+00:00"
     },
     "memory.cross_hardware_tpu_to_v6e:09_goto_v6e-4-training/overview_page": {
       "decision": "INTENTIONAL",
@@ -374,15 +374,15 @@
     },
     "triage.pipeline_and_hardware_bounds:09_switch_tool_Roofline Model": {
       "decision": "INTENTIONAL",
-      "diff_hash": "5c93f8b207388356",
-      "rationale": "Intentional rewording of one inline script comment in static/index.html (runtime.js fallback note); comment text only, 0 pixel or network diff.",
-      "timestamp": "2026-12-13T02:52:11.869761+00:00"
+      "diff_hash": "c916a96ebe24bfac",
+      "rationale": "Intentional Roofline Model help-note rewording in Section 1 and Section 2 ('mouse over a point' -> 'click a point'); 1505 px (0.1306%) text-only diff, 0 network or other layout diffs.",
+      "timestamp": "2026-12-19T19:40:00+00:00"
     },
     "triage.pipeline_and_hardware_bounds:10_select_category_filter_convolution fusion": {
       "decision": "INTENTIONAL",
-      "diff_hash": "8dc0888ccd845741",
-      "rationale": "Intentional rewording of one inline script comment in static/index.html (runtime.js fallback note); comment text only, 0 pixel or network diff.",
-      "timestamp": "2026-12-13T02:52:11.869761+00:00"
+      "diff_hash": "c0e4ba9bd662266f",
+      "rationale": "Intentional Roofline Model help-note rewording in Section 1 and Section 2 ('mouse over a point' -> 'click a point'); 1505 px (0.1306%) text-only diff, 0 network or other layout diffs.",
+      "timestamp": "2026-12-19T19:40:00+00:00"
     },
     "triage.pipeline_and_hardware_bounds:11_switch_tool_Trace Viewer": {
       "decision": "INTENTIONAL",

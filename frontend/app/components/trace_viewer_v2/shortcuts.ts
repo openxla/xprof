@@ -37,8 +37,11 @@ export const ShortcutKey = {
   SLASH: '/',
   CTRL_OR_CMD_F: 'Ctrl/Cmd+F',
   CTRL_OR_CMD_Z: 'Ctrl/Cmd+Z',
+  CTRL_OR_CMD_SHIFT_Z: 'Ctrl/Cmd+Shift+Z',
+  CTRL_Y: 'Ctrl+Y',
   ENTER: 'Enter',
   SHIFT_ENTER: 'Shift+Enter',
+  B: 'B',
   M: 'M',
   SEMICOLON: ';',
   QUESTION: '?',
@@ -393,8 +396,13 @@ export const TRACE_VIEWER_SHORTCUTS: ShortcutSection[] = [
         },
       },
       {
-        description: 'Undo time range edit',
+        description: 'Undo last edit',
         keys: [ShortcutKey.CTRL_OR_CMD_Z],
+      },
+      {
+        description: 'Redo last edit',
+        keys: [ShortcutKey.CTRL_OR_CMD_SHIFT_Z, ShortcutKey.CTRL_Y],
+        separator: KeySeparator.OR,
       },
     ],
   },
@@ -429,12 +437,12 @@ export const TRACE_VIEWER_SHORTCUTS: ShortcutSection[] = [
         },
       },
       {
-        description: 'Bookmark selection',
+        description: 'Mark / clear selected time range',
         keys: [ShortcutKey.M],
-        mouseControl: {
-          label: 'Click bookmark icon',
-          icon: 'click',
-        },
+      },
+      {
+        description: 'Add bookmark at pointer',
+        keys: [ShortcutKey.B],
       },
       {
         description: 'Open Settings',

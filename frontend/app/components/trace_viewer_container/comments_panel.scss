@@ -203,6 +203,9 @@ button.comments-cancel-btn.mat-mdc-button {
 
 .comments-op-chip,
 .comments-op-tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
   align-self: flex-start;
   padding: 2px 7px;
   border: 1px solid var(--mat-sys-outline-variant, #d2e3fc);
@@ -210,21 +213,92 @@ button.comments-cancel-btn.mat-mdc-button {
   background: var(--mat-sys-primary-container, #f4f8ff);
   color: var(--mat-sys-on-primary-container, #1967d2);
   font: 11px monospace;
+  text-align: left;
   box-sizing: border-box;
   max-width: 100%;
   overflow-wrap: anywhere;
+}
+
+.comments-anchor-icon {
+  width: 14px;
+  height: 14px;
+  font-size: 14px;
+  line-height: 14px;
+  flex-shrink: 0;
 }
 
 .comments-op-chip {
   cursor: pointer;
 }
 
+.comments-text-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 4px;
+}
+
 .comments-text {
+  flex: 1;
+  min-width: 0;
   color: var(--mat-sys-on-surface, #202124);
   line-height: 1.4;
   overflow-wrap: anywhere;
   // Keeps the line breaks of a comment written on several lines.
   white-space: pre-wrap;
+}
+
+textarea.comments-edit-note-input {
+  min-height: 44px;
+  resize: vertical;
+  font-family: inherit;
+  line-height: 1.4;
+}
+
+button.comments-edit-note-btn.mat-mdc-icon-button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  color: var(--mat-sys-on-surface-variant, #5f6368);
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 120ms ease;
+
+  ::ng-deep .mat-mdc-button-touch-target {
+    display: none;
+  }
+
+  mat-icon {
+    width: 16px;
+    height: 16px;
+    font-size: 16px;
+    line-height: 16px;
+  }
+}
+
+.comments-card:hover .comments-edit-note-btn,
+.comments-card:focus-within .comments-edit-note-btn {
+  opacity: 1;
+  pointer-events: auto;
+}
+
+.comments-add-note-btn {
+  align-self: flex-start;
+  padding: 0;
+  border: none;
+  background: transparent;
+  color: var(--mat-sys-on-surface-variant, #5f6368);
+  font-family: inherit;
+  font-size: 11.5px;
+  font-style: italic;
+  cursor: pointer;
+
+  &:hover {
+    color: var(--mat-sys-primary, #1a73e8);
+  }
 }
 
 .comments-reply {

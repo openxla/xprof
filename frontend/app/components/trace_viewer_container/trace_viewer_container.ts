@@ -629,6 +629,12 @@ export class TraceViewerContainer
   /** Whether the timeline overview minimap bar is enabled via feature flag. */
   enableMinimap = false;
 
+  /**
+   * Opts a host (such as a live-streaming host) out of the built-in overview
+   * minimap bar even when `enable_minimap` defaults to true.
+   */
+  @Input() disableMinimap = false;
+
   /** Projected minimap from hosts like StaticKernelViewer (avoids rendering a duplicate). */
   @ContentChild(KernelMinimap) projectedMinimap?: KernelMinimap;
 
@@ -636,6 +642,10 @@ export class TraceViewerContainer
     this.traceViewerModule?.application
       ?.instance()
       ?.setVisibleRange?.(range.startUs, range.endUs);
+  }
+
+  onMinimapDraggingChange(dragging: boolean): void {
+    this.traceViewerModule?.SetMinimapDragging?.(dragging);
   }
 
   onMinimapSelectEvent(eventIndex: number): void {
@@ -1940,6 +1950,17 @@ export class TraceViewerContainer
    */
   protected buildEnabledOnboardingSteps(): FeatureOnboardingStep[] {
     const steps: FeatureOnboardingStep[] = [];
+    if (this.enableMinimap && !this.disableMinimap && !this.projectedMinimap) {
+      steps.push({
+        id: 'minimap',
+        eyebrow: 'Overview Minimap',
+        title: 'Overview Minimap',
+        body: 'Drag the lens to pan, drag its edges to zoom, or click Fit to reset to the full timeline.',
+        placement: 'bottom',
+        targetSelector: 'kernel-minimap',
+        illustration: 'minimap',
+      });
+    }
     if (this.rightSidePanelEnabled && Boolean(this.commentsSessionId)) {
       steps.push({
         id: 'right_side_panel',

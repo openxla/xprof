@@ -21172,6 +21172,244 @@ std::string CssHex(ImU32 color) {
                       absl::Hex((color >> 16) & 0xFF, absl::kZeroPad2));
 }
 
+TEST(TimelineTest, MinimapScopedDeferAndMidStreamScheduleDeferral) {
+  ColorPalette palette = ColorPalette::Default();
+  Timeline timeline(palette);
+  timeline.set_minimap_enabled(true);
+  int minimap_updates = 0;
+  int schedule_rebuilds = 0;
+  timeline.set_event_callback(
+      [&](absl::string_view type, const EventData& detail) {
+        if (type == kMinimapUpdated) {
+          ++minimap_updates;
+          if (detail.contains("lanes")) {
+            ++schedule_rebuilds;
+          }
+        }
+      });
+
+  auto make_data = [](double extra_end) {
+    return BuildMinimapTestData(
+        {{.type = Group::Type::kFlame,
+          .name = "TPU:0",
+          .start_level = 0,
+          .nesting_level = 0,
+          .expanded = true}},
+        {{{"op1", 0.0, 200.0}, {"op2", 200.0, extra_end}}});
+  };
+
+  // ScopedMinimapSyncDefer coalesces data + range updates into a single emit.
+  timeline.set_is_incremental_loading(true);
+  {
+    Timeline::ScopedMinimapSyncDefer defer(timeline);
+    timeline.set_data_time_range({0.0, 1000.0});
+    timeline.set_fetched_data_time_range({0.0, 1000.0});
+    timeline.SetTimelineData(make_data(300.0));
+    timeline.SetVisibleRange({0.0, 1000.0});
+    EXPECT_EQ(minimap_updates, 0);
+  }
+  EXPECT_EQ(minimap_updates, 1);
+  EXPECT_EQ(schedule_rebuilds, 1);
+
+  // Subsequent mid-stream flushes with unchanged bounds defer schedule rebuilds
+  // while still allowing lightweight viewport updates.
+  {
+    Timeline::ScopedMinimapSyncDefer defer(timeline);
+    timeline.UpdateTimelineData([&] { return make_data(600.0); });
+    timeline.SetVisibleRange({100.0, 900.0});
+  }
+  EXPECT_EQ(schedule_rebuilds, 1);
+
+  // Completing incremental loading flushes the deferred schedule rebuild once.
+  timeline.set_is_incremental_loading(false);
+  EXPECT_EQ(schedule_rebuilds, 2);
+}
+
+TEST(TimelineTest, MinimapPaletteChangeDeferredOnPartialFetchAndResetClears) {
+  ColorPalette palette = ColorPalette::Default();
+  Timeline timeline(palette);
+  timeline.set_minimap_enabled(true);
+  timeline.set_is_incremental_loading(false);
+  std::vector<EventData> updates;
+  timeline.set_event_callback(
+      [&](absl::string_view type, const EventData& detail) {
+        if (type == kMinimapUpdated) {
+          updates.push_back(detail);
+        }
+      });
+
+  {
+    Timeline::ScopedMinimapSyncDefer defer(timeline);
+    timeline.set_data_time_range({0.0, 1000.0});
+    timeline.set_fetched_data_time_range({0.0, 1000.0});
+    timeline.SetTimelineData(BuildMinimapTestData(
+        {{.type = Group::Type::kFlame,
+          .name = "TPU:0",
+          .start_level = 0,
+          .nesting_level = 0,
+          .expanded = true}},
+        {{{"op1", 0.0, 500.0}}}));
+    timeline.SetVisibleRange({0.0, 1000.0});
+  }
+  ASSERT_FALSE(updates.empty());
+  EXPECT_TRUE(updates.back().contains("lanes"));
+  updates.clear();
+
+  // Partial fetch (<80% of full range): palette change defers schedule rebuild.
+  timeline.set_fetched_data_time_range({0.0, 200.0});
+  ASSERT_TRUE(palette.FromPreset("Dracula").ok());
+  timeline.SetVisibleRange({0.0, 200.0});
+  ASSERT_FALSE(updates.empty());
+  EXPECT_FALSE(updates.back().contains("lanes"));
+  updates.clear();
+
+  // Once full range is fetched again, the deferred palette rebuild runs.
+  timeline.set_fetched_data_time_range({0.0, 1000.0});
+  timeline.SetVisibleRange({0.0, 1000.0});
+  ASSERT_FALSE(updates.empty());
+  EXPECT_TRUE(updates.back().contains("lanes"));
+  updates.clear();
+
+  // ResetForNewDataset zeroes bounds and emits a (0, 0, 0, 0) clear payload.
+  timeline.ResetForNewDataset();
+  ASSERT_EQ(updates.size(), 1);
+  EXPECT_EQ(std::any_cast<double>(updates.back().at("dataStartUs")), 0.0);
+  EXPECT_EQ(std::any_cast<double>(updates.back().at("dataEndUs")), 0.0);
+  EXPECT_EQ(std::any_cast<double>(updates.back().at("visibleStartUs")), 0.0);
+  EXPECT_EQ(std::any_cast<double>(updates.back().at("visibleEndUs")), 0.0);
+}
+
+TEST(TimelineTest, MinimapStridedSamplingCoversOver4096EventsPerLevel) {
+  ColorPalette palette = ColorPalette::Default();
+  Timeline timeline(palette);
+  timeline.set_minimap_enabled(true);
+  std::vector<std::tuple<std::string, double, double>> dense_level;
+  dense_level.reserve(5002);
+  for (int i = 0; i < 5001; ++i) {
+    dense_level.push_back({"op", static_cast<double>(i), 0.8});
+  }
+  // Place a long span at odd index 5001 after the dense burst so index-based
+  // striding (stride = 2) would drop it.
+  dense_level.push_back({"long_op", 5001.0, 200000.0});
+  FlameChartTimelineData data = BuildMinimapTestData(
+      {{.type = Group::Type::kFlame,
+        .name = "TPU:0",
+        .start_level = 0,
+        .nesting_level = 0,
+        .expanded = true}},
+      {dense_level});
+
+  const std::vector<EventData> updates =
+      CaptureMinimapUpdates(timeline, std::move(data), {0.0, 205000.0});
+  ASSERT_FALSE(updates.empty());
+  const auto it = absl::c_find_if(updates, [](const EventData& u) {
+    return u.contains("lanes") && u.contains("bins");
+  });
+  ASSERT_NE(it, updates.end());
+  const auto& lanes =
+      std::any_cast<const std::vector<EventData>&>(it->at("lanes"));
+  ASSERT_FALSE(lanes.empty());
+  const auto& cells =
+      std::any_cast<const std::vector<std::string>&>(lanes[0].at("cells"));
+  ASSERT_FALSE(cells.empty());
+  // The last cell sits well inside the 200 ms tail span and must be non-empty.
+  EXPECT_FALSE(cells.back().empty());
+}
+
+TEST(TimelineTest, MinimapKeepsOverviewOnEmptyZoomedRefetch) {
+  ColorPalette palette = ColorPalette::Default();
+  Timeline timeline(palette);
+  timeline.set_minimap_enabled(true);
+  FlameChartTimelineData overview = BuildMinimapTestData(
+      {{.type = Group::Type::kFlame,
+        .name = "TPU:0",
+        .start_level = 0,
+        .nesting_level = 0,
+        .expanded = true}},
+      {{{"op", 10.0, 90.0}}});
+
+  std::vector<EventData> updates;
+  timeline.set_event_callback(
+      [&](absl::string_view type, const EventData& detail) {
+        if (type == kMinimapUpdated) {
+          updates.push_back(detail);
+        }
+      });
+
+  timeline.set_data_time_range({0.0, 100.0});
+  timeline.set_fetched_data_time_range({0.0, 100.0});
+  timeline.SetTimelineData(std::move(overview));
+  timeline.set_is_incremental_loading(false);
+  timeline.MarkCurrentDataAsFullOverview();
+  ASSERT_FALSE(updates.empty());
+
+  // Zoomed refetch with no events while the saved overview is stashed must not
+  // overwrite the minimap schedule with empty lanes.
+  updates.clear();
+  timeline.PrepareForFilteredRefetch();
+  FlameChartTimelineData empty_slice;
+  empty_slice.groups.push_back({.type = Group::Type::kFlame,
+                                .name = "TPU:0",
+                                .start_level = 0,
+                                .nesting_level = 0,
+                                .expanded = true});
+  empty_slice.level_offsets = {0, 0};
+  timeline.SetTimelineData(std::move(empty_slice));
+  timeline.set_is_incremental_loading(false);
+
+  const int schedule_updates = absl::c_count_if(
+      updates, [](const EventData& u) { return u.contains("lanes"); });
+  EXPECT_EQ(schedule_updates, 0);
+
+  // Restoring the saved overview rebuilds the schedule at most once.
+  updates.clear();
+  ASSERT_TRUE(timeline.RestoreSavedFullOverview());
+  const int restore_schedule_updates = absl::c_count_if(
+      updates, [](const EventData& u) { return u.contains("lanes"); });
+  EXPECT_EQ(restore_schedule_updates, 1);
+}
+
+TEST_F(RealTimelineImGuiFixture, MinimapDraggingSuppressesRefetchInDraw) {
+  FlameChartTimelineData data;
+  data.groups.push_back({.type = Group::Type::kFlame,
+                         .name = "TPU:0",
+                         .start_level = 0,
+                         .nesting_level = 0,
+                         .expanded = true});
+  data.level_offsets = {0, 1};
+  data.level_event_indices = {0};
+  data.entry_names = {"op"};
+  data.entry_levels = {0};
+  data.entry_start_times = {0.0};
+  data.entry_total_times = {100.0};
+
+  int fetch_requests = 0;
+  timeline_.set_event_callback([&](absl::string_view type, const EventData&) {
+    if (type == kFetchData) ++fetch_requests;
+  });
+  timeline_.set_incremental_fetch_enabled(true);
+  timeline_.set_is_incremental_loading(false);
+  timeline_.set_full_trace_loaded(false);
+  timeline_.set_data_time_range({0.0, 10000.0});
+  timeline_.set_fetched_data_time_range({0.0, 1000.0});
+  timeline_.InitializeLastFetchRequestRange({0.0, 1000.0});
+  timeline_.SetTimelineData(std::move(data));
+  timeline_.SetVisibleRange({0.0, 1000.0});
+  SimulateFrame();
+  fetch_requests = 0;
+
+  // Move outside fetched range while dragging the minimap: refetch suppressed.
+  timeline_.set_minimap_dragging(true);
+  timeline_.SetVisibleRange({5000.0, 6000.0});
+  SimulateFrame();
+  EXPECT_EQ(fetch_requests, 0);
+
+  // Releasing the minimap drag allows the deferred refetch to fire.
+  timeline_.set_minimap_dragging(false);
+  SimulateFrame();
+  EXPECT_GE(fetch_requests, 1);
+}
+
 TEST(TimelineTest, MinimapScopeRowsMirrorCanvasLevelsAndMergeTinyEvents) {
   ColorPalette palette = ColorPalette::Default();
   Timeline timeline(palette);

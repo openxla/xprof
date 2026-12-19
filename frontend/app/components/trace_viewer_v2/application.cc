@@ -202,6 +202,23 @@ EMSCRIPTEN_KEEPALIVE void SetBookmarksEnabled(bool enabled) {
   }
 }
 
+EMSCRIPTEN_KEEPALIVE void SetMinimapEnabled(bool enabled) {
+  auto& app = Application::Instance();
+  if (app.IsInitialized()) {
+    app.timeline().set_minimap_enabled(enabled);
+  }
+}
+
+EMSCRIPTEN_KEEPALIVE void SetMinimapDragging(bool dragging) {
+  auto& app = Application::Instance();
+  if (app.IsInitialized()) {
+    app.timeline().set_minimap_dragging(dragging);
+    if (!dragging) {
+      app.RequestRedraw();
+    }
+  }
+}
+
 EMSCRIPTEN_KEEPALIVE void SetTrackOrderStorageKey(const std::string& key) {
   Application::Instance().SetTrackOrderStorageKey(key);
 }
@@ -350,6 +367,8 @@ EMSCRIPTEN_BINDINGS(traceviewer) {
                        &SetSelectedEventTimeRangeEnabled);
   emscripten::function("SetTrackReorderingEnabled", &SetTrackReorderingEnabled);
   emscripten::function("SetBookmarksEnabled", &SetBookmarksEnabled);
+  emscripten::function("SetMinimapEnabled", &SetMinimapEnabled);
+  emscripten::function("SetMinimapDragging", &SetMinimapDragging);
   emscripten::function("SetTrackOrderStorageKey", &SetTrackOrderStorageKey);
   emscripten::function("SetExpandAllProcessesByDefault",
                        &SetExpandAllProcessesByDefault);

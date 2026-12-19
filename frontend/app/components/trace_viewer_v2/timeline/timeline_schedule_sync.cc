@@ -74,15 +74,57 @@ void ForEachLevelEventFrom(const FlameChartTimelineData& data, int level,
   }
 }
 
-// Invokes `fn(int idx)` for every valid event on `level` without allocating.
+// Invokes `fn(int idx, size_t weight)` for events on `level`. When the level
+// exceeds `max_samples`, advances by time bucket using `PartitionPoint` so wide
+// spans after dense bursts are never skipped and `weight` reflects the exact
+// number of events represented (`next_i - i`).
 template <typename Fn>
-void ForEachLevelEvent(const FlameChartTimelineData& data, int level, Fn&& fn) {
+void ForEachSampledLevelEvent(const FlameChartTimelineData& data, int level,
+                              Microseconds data_start, Microseconds data_end,
+                              size_t max_samples, Fn&& fn) {
   const size_t num_entries = data.TimedEventCount();
   const LevelEventsView events = data.LevelEvents(level);
-  for (size_t i = 0; i < events.size(); ++i) {
+  const size_t count = events.size();
+  if (count == 0) return;
+  const Microseconds bucket_width =
+      (max_samples > 0 && count > max_samples && data_end > data_start)
+          ? (data_end - data_start) / static_cast<double>(max_samples)
+          : 0.0;
+  if (bucket_width <= 0.0) {
+    for (size_t i = 0; i < count; ++i) {
+      const int idx = events[i];
+      if (idx < 0 || static_cast<size_t>(idx) >= num_entries) continue;
+      fn(idx, size_t{1});
+    }
+    return;
+  }
+  for (size_t i = 0; i < count;) {
     const int idx = events[i];
-    if (idx < 0 || static_cast<size_t>(idx) >= num_entries) continue;
-    fn(idx);
+    if (idx < 0 || static_cast<size_t>(idx) >= num_entries) {
+      ++i;
+      continue;
+    }
+    const Microseconds s = data.EntryStartUs(idx);
+    const Microseconds e = s + data.EntryTotalUs(idx);
+    const Microseconds next_time = std::max(s + bucket_width, e);
+    size_t next_i =
+        i + 1 + events.Subrange(i + 1).PartitionPoint([&](int candidate) {
+          return candidate >= 0 &&
+                 static_cast<size_t>(candidate) < num_entries &&
+                 data.EntryStartUs(candidate) < next_time;
+        });
+    // Avoid skipping a wide event that starts inside the bucket and extends
+    // past `next_time`.
+    if (next_i > i + 1) {
+      const int last_idx = events[next_i - 1];
+      if (last_idx >= 0 && static_cast<size_t>(last_idx) < num_entries &&
+          data.EntryStartUs(last_idx) + data.EntryTotalUs(last_idx) >
+              next_time) {
+        --next_i;
+      }
+    }
+    fn(idx, next_i - i);
+    i = next_i;
   }
 }
 
@@ -1016,10 +1058,11 @@ void Timeline::PopulateMultiSelectionScheduleDetails(
 }
 
 void Timeline::SyncMinimapState() {
-  if ((event_tooltip_enabled_ && !minimap_enabled_) || !event_callback_) {
+  if (minimap_sync_defer_depth_ > 0 ||
+      (event_tooltip_enabled_ && !minimap_enabled_) || !event_callback_) {
     return;
   }
-  if (data_time_range_.duration() <= 0.0 &&
+  if (event_tooltip_enabled_ && data_time_range_.duration() <= 0.0 &&
       fetched_data_time_range_.duration() <= 0.0) {
     return;
   }
@@ -1040,11 +1083,23 @@ void Timeline::SyncMinimapState() {
       palette_.GetVersion() != last_minimap_palette_version_ ||
       palette_.GetTraceVersion() != last_minimap_trace_version_;
   const bool fetched_covers_full_range =
-      fetched_data_time_range_.duration() <= 0.0 ||
-      fetched_data_time_range_.duration() >= (data_end - data_start) * 0.8;
+      !saved_full_overview_.has_value() &&
+      (fetched_data_time_range_.duration() <= 0.0 ||
+       fetched_data_time_range_.duration() >= (data_end - data_start) * 0.8);
+  // Defer redundant mid-stream minimap schedule rebuilds once an initial
+  // summary is visible; `set_is_incremental_loading(false)` flushes
+  // `minimap_schedule_dirty_` once loading finishes.
+  const bool defer_mid_stream_schedule =
+      event_tooltip_enabled_ && minimap_streaming_active_ &&
+      has_minimap_schedule_;
   const bool include_schedule =
-      !has_minimap_schedule_ || data_bounds_changed || palette_changed ||
-      (minimap_schedule_dirty_ && fetched_covers_full_range);
+      !has_minimap_schedule_ || data_bounds_changed ||
+      (!defer_mid_stream_schedule &&
+       (palette_changed || minimap_schedule_dirty_) &&
+       fetched_covers_full_range);
+  if (palette_changed && !include_schedule) {
+    minimap_schedule_dirty_ = true;
+  }
   const bool viewport_changed =
       std::abs(visible_start - last_minimap_visible_start_) > 1e-3 ||
       std::abs(visible_end - last_minimap_visible_end_) > 1e-3 ||
@@ -1059,8 +1114,6 @@ void Timeline::SyncMinimapState() {
   last_minimap_visible_start_ = visible_start;
   last_minimap_visible_end_ = visible_end;
   last_minimap_label_width_ = label_width_;
-  last_minimap_palette_version_ = palette_.GetVersion();
-  last_minimap_trace_version_ = palette_.GetTraceVersion();
 
   EventData payload;
   payload.try_emplace("dataStartUs", data_start);
@@ -1077,6 +1130,8 @@ void Timeline::SyncMinimapState() {
   if (include_schedule) {
     minimap_schedule_dirty_ = false;
     has_minimap_schedule_ = true;
+    last_minimap_palette_version_ = palette_.GetVersion();
+    last_minimap_trace_version_ = palette_.GetTraceVersion();
     PopulateMinimapScheduleSummary(data_start, data_end, payload);
   }
 
@@ -1260,6 +1315,7 @@ void Timeline::PopulateMinimapScheduleSummary(Microseconds data_start,
       lane_cell_width / kLaneCellCoverageSlots;
   std::vector<MinimapLaneCell> unit_cells(num_units * kNumMinimapLaneCells);
 
+  constexpr size_t kMaxMinimapSampledEventsPerLevel = 4096;
   for (size_t u = 0; u < num_units; ++u) {
     const int g_idx = unit_group_indices[u];
     const Group& g = timeline_data_.groups[g_idx];
@@ -1269,38 +1325,48 @@ void Timeline::PopulateMinimapScheduleSummary(Microseconds data_start,
                   start_lvl + kMaxLevelsPerUnitGroup});
     MinimapLaneCell* cells = &unit_cells[u * kNumMinimapLaneCells];
     for (int lvl = start_lvl; lvl < end_lvl; ++lvl) {
-      ForEachLevelEvent(timeline_data_, lvl, [&](int idx) {
-        const Microseconds s =
-            std::max(data_start, timeline_data_.EntryStartUs(idx));
-        const Microseconds e =
-            std::min(data_end, timeline_data_.EntryStartUs(idx) +
-                                   timeline_data_.EntryTotalUs(idx));
-        if (e <= s) return;
-        const ImU32 color = GetEventColor(&g, idx);
-        const int c0 =
-            std::clamp(static_cast<int>((s - data_start) / lane_cell_width), 0,
-                       kNumMinimapLaneCells - 1);
-        const int c1 = std::clamp(
-            static_cast<int>((e - data_start - 1e-9) / lane_cell_width), 0,
-            kNumMinimapLaneCells - 1);
-        for (int c = c0; c <= c1; ++c) {
-          const Microseconds cell_s = data_start + c * lane_cell_width;
-          const Microseconds lo = std::max(s, cell_s);
-          const Microseconds hi = std::min(e, cell_s + lane_cell_width);
-          if (hi <= lo) continue;
-          MinimapLaneCell& cell = cells[c];
-          cell.color.Add(color, hi - lo);
-          const int k0 =
-              std::clamp(static_cast<int>((lo - cell_s) / coverage_slot_width),
-                         0, kLaneCellCoverageSlots - 1);
-          const int k1 = std::clamp(
-              static_cast<int>((hi - cell_s - 1e-9) / coverage_slot_width), 0,
-              kLaneCellCoverageSlots - 1);
-          for (int k = k0; k <= k1; ++k) {
-            cell.coverage_slots |= static_cast<uint8_t>(1u << k);
-          }
-        }
-      });
+      std::array<double, kNumMinimapLaneCells> level_weight{};
+      ForEachSampledLevelEvent(
+          timeline_data_, lvl, data_start, data_end,
+          kMaxMinimapSampledEventsPerLevel,
+          [&](int idx, size_t stride) {
+            const Microseconds s =
+                std::max(data_start, timeline_data_.EntryStartUs(idx));
+            const Microseconds e =
+                std::min(data_end, timeline_data_.EntryStartUs(idx) +
+                                       timeline_data_.EntryTotalUs(idx));
+            if (e <= s) return;
+            const ImU32 color = GetEventColor(&g, idx);
+            const int c0 = std::clamp(
+                static_cast<int>((s - data_start) / lane_cell_width), 0,
+                kNumMinimapLaneCells - 1);
+            const int c1 = std::clamp(
+                static_cast<int>((e - data_start - 1e-9) / lane_cell_width), 0,
+                kNumMinimapLaneCells - 1);
+            for (int c = c0; c <= c1; ++c) {
+              const Microseconds cell_s = data_start + c * lane_cell_width;
+              const Microseconds lo = std::max(s, cell_s);
+              const Microseconds hi = std::min(e, cell_s + lane_cell_width);
+              if (hi <= lo) continue;
+              MinimapLaneCell& cell = cells[c];
+              const double remaining = lane_cell_width - level_weight[c];
+              if (remaining > 0.0) {
+                const double w = std::min(
+                    remaining, (hi - lo) * static_cast<double>(stride));
+                level_weight[c] += w;
+                cell.color.Add(color, w);
+              }
+              const int k0 = std::clamp(
+                  static_cast<int>((lo - cell_s) / coverage_slot_width), 0,
+                  kLaneCellCoverageSlots - 1);
+              const int k1 = std::clamp(
+                  static_cast<int>((hi - cell_s - 1e-9) / coverage_slot_width),
+                  0, kLaneCellCoverageSlots - 1);
+              for (int k = k0; k <= k1; ++k) {
+                cell.coverage_slots |= static_cast<uint8_t>(1u << k);
+              }
+            }
+          });
     }
   }
 
@@ -1334,52 +1400,58 @@ void Timeline::PopulateMinimapScheduleSummary(Microseconds data_start,
       const int depth = lvl - start_lvl;
       const size_t row_begin = tiles.size();
       bool has_open_tile = false;
-      ForEachLevelEvent(timeline_data_, lvl, [&](int idx) {
-        const Microseconds s = timeline_data_.EntryStartUs(idx);
-        const Microseconds d = timeline_data_.EntryTotalUs(idx);
-        const Microseconds e = s + d;
-        if (e <= data_start || s >= data_end || d <= 0.0) return;
-        const absl::string_view evt_name = GetEventName(&grp, idx);
-        const int b0 =
-            std::clamp(static_cast<int>((std::max(data_start, s) - data_start) /
-                                        bin_width),
-                       0, kNumMinimapBins - 1);
-        const int b1 = std::clamp(
-            static_cast<int>((std::min(data_end, e) - data_start - 1e-9) /
-                             bin_width),
-            0, kNumMinimapBins - 1);
-        for (int b = b0; b <= b1; ++b) {
-          if (prefer_innermost || bin_names[b].empty()) {
-            bin_names[b] = evt_name;
-          }
-        }
-        if (depth >= max_rows) return;
-        const ImU32 event_color = GetEventColor(&grp, idx);
-        const bool is_narrow = d < scope_resolution;
-        if (is_narrow && has_open_tile) {
-          ScopeTile& open = tiles.back();
-          if (s - open.end_us <= scope_resolution &&
-              e - open.start_us <= max_scope_tile_span) {
-            open.end_us = std::max(open.end_us, e);
-            ++open.count;
-            open.color.Add(event_color, d);
-            if (d > open.dominant_duration) {
-              open.dominant_duration = d;
-              open.event_index = idx;
+      ForEachSampledLevelEvent(
+          timeline_data_, lvl, data_start, data_end,
+          kMaxMinimapSampledEventsPerLevel,
+          [&](int idx, size_t stride) {
+            const Microseconds s = timeline_data_.EntryStartUs(idx);
+            const Microseconds d = timeline_data_.EntryTotalUs(idx);
+            const Microseconds e = s + d;
+            if (e <= data_start || s >= data_end || d <= 0.0) return;
+            const absl::string_view evt_name = GetEventName(&grp, idx);
+            const int b0 = std::clamp(
+                static_cast<int>((std::max(data_start, s) - data_start) /
+                                 bin_width),
+                0, kNumMinimapBins - 1);
+            const int b1 = std::clamp(
+                static_cast<int>((std::min(data_end, e) - data_start - 1e-9) /
+                                 bin_width),
+                0, kNumMinimapBins - 1);
+            for (int b = b0; b <= b1; ++b) {
+              if (prefer_innermost || bin_names[b].empty()) {
+                bin_names[b] = evt_name;
+              }
             }
-            return;
-          }
-        }
-        ScopeTile tile{.event_index = idx,
-                       .dominant_duration = d,
-                       .start_us = s,
-                       .end_us = e,
-                       .depth = depth,
-                       .count = 1};
-        tile.color.Add(event_color, d);
-        tiles.push_back(tile);
-        has_open_tile = is_narrow;
-      });
+            if (depth >= max_rows) return;
+            const ImU32 event_color = GetEventColor(&grp, idx);
+            const bool is_narrow = d < scope_resolution;
+            const int sample_count = is_narrow ? static_cast<int>(stride) : 1;
+            const double sample_weight =
+                is_narrow ? d * static_cast<double>(stride) : d;
+            if (is_narrow && has_open_tile) {
+              ScopeTile& open = tiles.back();
+              if (s - open.end_us <= scope_resolution &&
+                  e - open.start_us <= max_scope_tile_span) {
+                open.end_us = std::max(open.end_us, e);
+                open.count += sample_count;
+                open.color.Add(event_color, sample_weight);
+                if (d > open.dominant_duration) {
+                  open.dominant_duration = d;
+                  open.event_index = idx;
+                }
+                return;
+              }
+            }
+            ScopeTile tile{.event_index = idx,
+                           .dominant_duration = d,
+                           .start_us = s,
+                           .end_us = e,
+                           .depth = depth,
+                           .count = sample_count};
+            tile.color.Add(event_color, sample_weight);
+            tiles.push_back(tile);
+            has_open_tile = is_narrow;
+          });
       // Bound the DOM cost of pathological rows by keeping the widest shapes.
       if (tiles.size() - row_begin > kMaxMinimapMarkersPerRow) {
         const auto row_start = tiles.begin() + row_begin;

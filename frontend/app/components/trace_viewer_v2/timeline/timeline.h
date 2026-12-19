@@ -1501,6 +1501,30 @@ class Timeline {
   }
   bool minimap_enabled() const { return minimap_enabled_; }
 
+  // Suppresses incremental refetch requests while the user is actively
+  // dragging the minimap viewport lens or handles.
+  void set_minimap_dragging(bool dragging) { minimap_dragging_ = dragging; }
+  bool minimap_dragging() const { return minimap_dragging_; }
+
+  // RAII guard that defers `SyncMinimapState()` until a batch update has
+  // committed both timeline data and its updated fetched/data time ranges.
+  class ScopedMinimapSyncDefer {
+   public:
+    explicit ScopedMinimapSyncDefer(Timeline& timeline) : timeline_(timeline) {
+      ++timeline_.minimap_sync_defer_depth_;
+    }
+    ~ScopedMinimapSyncDefer() {
+      if (--timeline_.minimap_sync_defer_depth_ == 0) {
+        timeline_.SyncMinimapState();
+      }
+    }
+    ScopedMinimapSyncDefer(const ScopedMinimapSyncDefer&) = delete;
+    ScopedMinimapSyncDefer& operator=(const ScopedMinimapSyncDefer&) = delete;
+
+   private:
+    Timeline& timeline_;
+  };
+
   // Whether hovering a flame-chart event, counter track, or process utilization
   // chart shows the built-in ImGui tooltip. Hosts that draw their own tooltip
   // turn it off. Hover highlighting, the `eventhovered` callback and click
@@ -1619,7 +1643,12 @@ class Timeline {
       UpdateViewHistory();
       is_refetch_in_flight_ = false;
     }
+    const bool was_streaming = is_incremental_loading_;
     is_incremental_loading_ = is_incremental_loading;
+    minimap_streaming_active_ = is_incremental_loading;
+    if (was_streaming && !is_incremental_loading && minimap_schedule_dirty_) {
+      SyncMinimapState();
+    }
     ReportViewHistoryChanges();
   }
   bool is_incremental_loading() const { return is_incremental_loading_; }
@@ -3666,6 +3695,9 @@ class Timeline {
 
   bool minimap_schedule_dirty_ = true;
   bool has_minimap_schedule_ = false;
+  bool minimap_streaming_active_ = false;
+  bool minimap_dragging_ = false;
+  int minimap_sync_defer_depth_ = 0;
   Microseconds last_minimap_data_start_ = -1.0;
   Microseconds last_minimap_data_end_ = -1.0;
   Microseconds last_minimap_visible_start_ = -1.0;

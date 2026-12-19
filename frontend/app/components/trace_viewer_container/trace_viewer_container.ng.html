@@ -272,8 +272,9 @@
         <div class="canvas-container" #canvasContainer>
           <ng-content select="[canvasTopBar]"></ng-content>
           <kernel-minimap
-            *ngIf="enableMinimap && !projectedMinimap"
+            *ngIf="enableMinimap && !disableMinimap && !projectedMinimap"
             (visibleRangeChange)="onMinimapVisibleRangeChange($event)"
+            (draggingChange)="onMinimapDraggingChange($event)"
             (selectEvent)="onMinimapSelectEvent($event)">
           </kernel-minimap>
           <canvas class="emscripten" id="canvas" oncontextmenu="event.preventDefault()" (mousedown)="blurActiveElement($event)"></canvas>

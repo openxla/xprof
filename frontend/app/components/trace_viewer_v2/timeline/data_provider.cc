@@ -5150,6 +5150,7 @@ void DataProvider::IncrementalState::FlushTimeline(Timeline& timeline,
       trace_info, provider.known_threads_, provider.known_counters_,
       provider.known_async_tracks_);
 
+  Timeline::ScopedMinimapSyncDefer minimap_defer(timeline);
   timeline.UpdateTimelineData([&]() {
     trace_info.consume_cached_tracks = is_finishing;
     FlameChartTimelineData new_timeline_data = CreateTimelineData(
@@ -5603,6 +5604,7 @@ void DataProvider::FinalizeTimelineUpdate(
   const bool was_initial_overview_load =
       (timeline.visible_range() == TimeRange::Zero() &&
        !visible_range_from_url.has_value());
+  Timeline::ScopedMinimapSyncDefer minimap_defer(timeline);
   internal::PrepareTimelineDataForCommit(data);
   timeline.SetTimelineData(std::move(data));
 

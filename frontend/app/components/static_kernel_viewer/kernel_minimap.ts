@@ -1,5 +1,6 @@
 import {CommonModule} from '@angular/common';
 import {
+  AfterViewChecked,
   AfterViewInit,
   ChangeDetectionStrategy,
   ChangeDetectorRef,
@@ -1141,7 +1142,12 @@ function parseMinimapRegions(
   const rowHeightPercent = 100 / rows;
   const palette =
     theme.traceColors.length > 0 ? theme.traceColors : TRACE_VIEWER_PALETTE;
-  const kind = sectionKey === 'pallas' ? 'Pallas primitive' : 'region';
+  const kind =
+    sectionKey !== 'pallas'
+      ? 'region'
+      : isTimeAxis
+        ? 'scope'
+        : 'Pallas primitive';
   const regions: MinimapRegionMarker[] = [];
   for (let i = 0; i < candidates.length; i++) {
     const c = candidates[i];
@@ -1257,7 +1263,9 @@ function buildMinimapLayout(
   changeDetection: ChangeDetectionStrategy.OnPush,
   imports: [CommonModule, MatButtonModule, MatIconModule, MatTooltipModule],
 })
-export class KernelMinimap implements AfterViewInit, OnDestroy {
+export class KernelMinimap
+  implements AfterViewChecked, AfterViewInit, OnDestroy
+{
   /** Emits when the user pans, resizes, or zooms the visible bundle range. */
   @Output()
   readonly visibleRangeChange = new EventEmitter<{
@@ -1267,6 +1275,9 @@ export class KernelMinimap implements AfterViewInit, OnDestroy {
 
   /** Emits when the user clicks a region marker to select that region. */
   @Output() readonly selectEvent = new EventEmitter<number>();
+
+  /** Emits when the user starts or finishes dragging the minimap lens/handles. */
+  @Output() readonly draggingChange = new EventEmitter<boolean>();
 
   @ViewChild('trackElement') trackElement?: ElementRef<HTMLElement>;
 
@@ -1297,6 +1308,7 @@ export class KernelMinimap implements AfterViewInit, OnDestroy {
   private cachedRegionsTrackName = 'Regions';
   private cachedPallasTrackName = 'Pallas Primitives';
   private cachedTicks: readonly MinimapRulerTick[] = [];
+  private lastRenderedZoomed = false;
 
   private dragStartClientX = 0;
   private dragTrackLeftPx = 0;
@@ -1317,6 +1329,17 @@ export class KernelMinimap implements AfterViewInit, OnDestroy {
   private readonly windowMouseUpListener = (event: MouseEvent) => {
     this.onWindowMouseUp(event);
   };
+  private readonly windowBlurListener = () => {
+    if (!this.isDragging) return;
+    this.ngZone.run(() => {
+      this.stopDragging();
+      this.changeDetectorRef.markForCheck();
+    });
+  };
+
+  ngAfterViewChecked(): void {
+    this.lastRenderedZoomed = this.state?.isZoomed ?? false;
+  }
 
   ngAfterViewInit(): void {
     this.ngZone.runOutsideAngular(() => {
@@ -1500,6 +1523,13 @@ export class KernelMinimap implements AfterViewInit, OnDestroy {
   onRegionMarkerClick(marker: MinimapRegionMarker, event: MouseEvent): void {
     event.preventDefault();
     event.stopPropagation();
+    if (this.isTimeAxis && marker.durationUs > 0) {
+      this.applyAndEmitVisibleRange(
+        marker.startUs,
+        marker.startUs + marker.durationUs,
+      );
+      return;
+    }
     this.selectEvent.emit(marker.eventIndex);
   }
 
@@ -1546,10 +1576,33 @@ export class KernelMinimap implements AfterViewInit, OnDestroy {
       !Number.isFinite(visibleStartUs) ||
       !Number.isFinite(visibleEndUs)
     ) {
-      if (this.state !== undefined) {
+      const needsReset =
+        this.state !== undefined ||
+        this.isDragging ||
+        this.dataStartUs !== 0 ||
+        this.dataEndUs !== 0 ||
+        this.cachedBins.length > 0 ||
+        this.cachedLaneData.length > 0 ||
+        this.hasExplicitLanes ||
+        this.cachedRegions.length > 0 ||
+        this.cachedPallasPrimitives.length > 0 ||
+        this.cachedTicks.length > 0;
+      if (needsReset) {
         this.ngZone.run(() => {
+          this.stopDragging();
+          this.dataStartUs = 0;
+          this.dataEndUs = 0;
+          this.visibleStartUs = 0;
+          this.visibleEndUs = 0;
+          this.cachedBins = [];
+          this.cachedLaneData = [];
+          this.hasExplicitLanes = false;
+          this.cachedRegions = [];
+          this.cachedPallasPrimitives = [];
+          this.cachedTicks = [];
           this.state = undefined;
           this.hoverInfo = undefined;
+          this.lastRenderedZoomed = false;
           this.changeDetectorRef.markForCheck();
         });
       }
@@ -1651,10 +1704,27 @@ export class KernelMinimap implements AfterViewInit, OnDestroy {
       );
     }
 
-    this.ngZone.run(() => {
-      this.rebuildViewModel();
-      this.changeDetectorRef.markForCheck();
-    });
+    // Run structural mounts (initial render, new bins/markers, or Fit button
+    // appearance) inside NgZone so Angular wires template event listeners and
+    // child Material icons inside the zone; run steady-state 60fps range-only
+    // updates outside NgZone via local detectChanges().
+    const hadState = this.state !== undefined;
+    const wasZoomed = this.lastRenderedZoomed;
+    const isLightweightRangeUpdate =
+      hadState &&
+      !Array.isArray(detail['bins']) &&
+      !Array.isArray(detail['regions']) &&
+      !Array.isArray(detail['pallasPrimitives']);
+    this.rebuildViewModel();
+    const isZoomed = this.state?.isZoomed ?? false;
+    if (isLightweightRangeUpdate && wasZoomed === isZoomed) {
+      this.lastRenderedZoomed = isZoomed;
+      this.changeDetectorRef.detectChanges();
+    } else {
+      this.ngZone.run(() => {
+        this.changeDetectorRef.markForCheck();
+      });
+    }
   }
 
   private startDragging(mode: DragMode, event: MouseEvent): void {
@@ -1664,19 +1734,31 @@ export class KernelMinimap implements AfterViewInit, OnDestroy {
     this.dragStartClientX = event.clientX;
     this.dragInitialStartUs = this.visibleStartUs;
     this.dragInitialEndUs = this.visibleEndUs;
+    const wasDragging = this.isDragging;
     this.isDragging = true;
     this.dragMode = mode;
     this.hoverInfo = undefined;
+    if (!wasDragging) {
+      this.draggingChange.emit(true);
+    }
 
     this.ngZone.runOutsideAngular(() => {
       window.addEventListener('mousemove', this.windowMouseMoveListener);
       window.addEventListener('mouseup', this.windowMouseUpListener);
+      window.addEventListener('blur', this.windowBlurListener);
     });
     this.changeDetectorRef.markForCheck();
   }
 
   private onWindowMouseMove(event: MouseEvent): void {
     if (!this.isDragging || !this.dragMode) {
+      return;
+    }
+    if (event.isTrusted && (event.buttons & 1) === 0) {
+      this.ngZone.run(() => {
+        this.stopDragging();
+        this.changeDetectorRef.markForCheck();
+      });
       return;
     }
     const totalDuration = this.dataEndUs - this.dataStartUs;
@@ -1770,10 +1852,15 @@ export class KernelMinimap implements AfterViewInit, OnDestroy {
   }
 
   private stopDragging(): void {
+    const wasDragging = this.isDragging;
     this.isDragging = false;
     this.dragMode = undefined;
     window.removeEventListener('mousemove', this.windowMouseMoveListener);
     window.removeEventListener('mouseup', this.windowMouseUpListener);
+    window.removeEventListener('blur', this.windowBlurListener);
+    if (wasDragging) {
+      this.draggingChange.emit(false);
+    }
   }
 
   private clientXToBundle(clientX: number): number {
@@ -2004,13 +2091,13 @@ export class KernelMinimap implements AfterViewInit, OnDestroy {
     const visibleRangeLabel = this.isTimeAxis
       ? `${formatMinimapTimeUs(
           this.visibleStartUs - this.dataStartUs,
-          false,
-        )}–${formatMinimapTimeUs(this.visibleEndUs - this.dataStartUs, false)}`
+          true,
+        )}–${formatMinimapTimeUs(this.visibleEndUs - this.dataStartUs, true)}`
       : `${BUNDLE_FORMAT.format(
           Math.round(this.visibleStartUs),
         )}–${BUNDLE_FORMAT.format(Math.round(this.visibleEndUs))}`;
     const totalBundlesLabel = this.isTimeAxis
-      ? formatMinimapTimeUs(totalDuration, false)
+      ? formatMinimapTimeUs(totalDuration, true)
       : BUNDLE_FORMAT.format(Math.round(totalDuration));
 
     const showStandaloneUnitLabel =

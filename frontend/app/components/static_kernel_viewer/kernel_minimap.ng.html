@@ -30,7 +30,7 @@
   [style.--minimap-pill-ink-muted]="s.tokens.pillInkMuted"
   [style.--minimap-pill-border]="s.tokens.pillBorder"
   role="region"
-  aria-label="Schedule overview minimap"
+  [attr.aria-label]="s.isTimeAxis ? 'Timeline overview minimap' : 'Schedule overview minimap'"
 >
   <div class="minimap-header" [style.width.px]="s.labelWidthPx">
     <div class="header-top">
@@ -40,9 +40,9 @@
           type="button"
           class="fit-button"
           (click)="resetZoom($event)"
-          matTooltip="Reset zoom to full schedule (Double-click minimap)"
+          [matTooltip]="s.isTimeAxis ? 'Reset zoom to full timeline (Double-click minimap)' : 'Reset zoom to full schedule (Double-click minimap)'"
           matTooltipPosition="below"
-          aria-label="Reset zoom to full schedule"
+          [attr.aria-label]="s.isTimeAxis ? 'Reset zoom to full timeline' : 'Reset zoom to full schedule'"
         >
           <mat-icon aria-hidden="true">fit_screen</mat-icon>
           <span>Fit</span>
@@ -183,7 +183,7 @@
         [style.width.%]="s.lensWidthPercent"
         (mousedown)="onLensMouseDown($event)"
         role="slider"
-        aria-label="Visible schedule window"
+        [attr.aria-label]="s.isTimeAxis ? 'Visible timeline window' : 'Visible schedule window'"
         [attr.aria-valuemin]="s.dataStartUs"
         [attr.aria-valuemax]="s.dataEndUs"
         [attr.aria-valuenow]="s.visibleStartUs"
@@ -193,7 +193,7 @@
           class="lens-handle left-handle"
           [class.active]="isDragging && dragMode === 'resize-left'"
           (mousedown)="onLeftHandleMouseDown($event)"
-          title="Drag to resize start bundle"
+          [title]="s.isTimeAxis ? 'Drag to resize start time' : 'Drag to resize start bundle'"
           aria-hidden="true"
         >
           <span class="handle-grip">
@@ -204,7 +204,7 @@
           class="lens-handle right-handle"
           [class.active]="isDragging && dragMode === 'resize-right'"
           (mousedown)="onRightHandleMouseDown($event)"
-          title="Drag to resize end bundle"
+          [title]="s.isTimeAxis ? 'Drag to resize end time' : 'Drag to resize end bundle'"
           aria-hidden="true"
         >
           <span class="handle-grip">

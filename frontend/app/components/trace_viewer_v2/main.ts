@@ -361,6 +361,13 @@ declare global {
   SetTrackReorderingEnabled?(enabled: boolean): void;
   /** Enables or disables adding and rendering timeline bookmarks. */
   SetBookmarksEnabled?(enabled: boolean): void;
+  /** Enables or disables timeline overview minimap updates. */
+  SetMinimapEnabled?(enabled: boolean): void;
+  /**
+   * Notifies the timeline whether the user is actively dragging the minimap
+   * lens or resize handles, suppressing intermediate refetch requests.
+   */
+  SetMinimapDragging?(dragging: boolean): void;
   /**
    * Sets the `localStorage` key used for saving and restoring the track order
    * (`xprof_trace_viewer_track_order` by default), and immediately restores

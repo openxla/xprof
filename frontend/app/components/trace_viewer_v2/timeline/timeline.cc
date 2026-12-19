@@ -4224,6 +4224,7 @@ void Timeline::MarkCurrentDataAsFullOverview(
               entry_budget, OverviewCompactionMode::kMarkFullOverview,
               budget.retained_bytes)) {
         UploadGpuFlameInstances();
+        minimap_schedule_dirty_ = true;
       }
     }
   }
@@ -4232,6 +4233,9 @@ void Timeline::MarkCurrentDataAsFullOverview(
   overview_full_trace_loaded_ = full_trace_loaded_;
   overview_is_compacted_ = is_compacted_;
   overview_window_at_full_resolution_ = window_at_full_resolution_;
+  if (minimap_schedule_dirty_) {
+    SyncMinimapState();
+  }
 }
 
 void Timeline::RemapSavedOverviewPyramids(absl::Span<const int> level_shift) {
@@ -4375,43 +4379,47 @@ bool Timeline::RestoreSavedFullOverview() {
   saved_full_overview_.reset();
   is_full_overview_data_ = true;
   stash_full_overview_on_next_update_ = false;
-  set_is_incremental_loading(false);
-  if (had_in_flight_refetch || was_loading_non_overview) {
-    last_refetch_cancelled_by_overview_restore_ = true;
-  }
-  should_restore_scroll_ = true;
-  const bool had_dependencies =
-      dependencies_.event_index >= 0 ||
-      (saved_selection_state_.has_value() &&
-       saved_selection_state_->has_dependencies);
-  dependencies_ = {};
-  SetSelectedEventIndex(-1);
-  event_index_to_scroll_to_ = -1;
-  selected_event_indices_.clear();
-  matching_event_indices_.clear();
-  if (had_dependencies) {
-    EmitSelectedEventDependencies();
-  }
-  if (!search_query_lower_.empty()) {
-    if (search_results_.empty()) {
-      RecomputeSearchResults();
-    } else {
-      ReconcileSearchResultsAndSelection(
-          /*saved_selection=*/std::nullopt, /*update_result_levels=*/true);
+  {
+    ScopedMinimapSyncDefer minimap_defer(*this);
+    set_is_incremental_loading(false);
+    if (had_in_flight_refetch || was_loading_non_overview) {
+      last_refetch_cancelled_by_overview_restore_ = true;
     }
-  }
-  if (data_time_range_.duration() > 0) {
-    InitializeLastFetchRequestRange(data_time_range_);
-  } else {
-    ClearRefetchTrackingState();
-  }
-  if (cached_trace_colors_version_ != palette_.GetTraceVersion()) {
-    RefreshMipAndEntryColorsOnPaletteChange();
-  } else {
-    UploadGpuFlameInstances();
-  }
-  if (had_in_flight_refetch && event_callback_) {
-    event_callback_(kCancelFetchData, EventData{});
+    should_restore_scroll_ = true;
+    const bool had_dependencies =
+        dependencies_.event_index >= 0 ||
+        (saved_selection_state_.has_value() &&
+         saved_selection_state_->has_dependencies);
+    dependencies_ = {};
+    SetSelectedEventIndex(-1);
+    event_index_to_scroll_to_ = -1;
+    selected_event_indices_.clear();
+    matching_event_indices_.clear();
+    if (had_dependencies) {
+      EmitSelectedEventDependencies();
+    }
+    if (!search_query_lower_.empty()) {
+      if (search_results_.empty()) {
+        RecomputeSearchResults();
+      } else {
+        ReconcileSearchResultsAndSelection(
+            /*saved_selection=*/std::nullopt, /*update_result_levels=*/true);
+      }
+    }
+    if (data_time_range_.duration() > 0) {
+      InitializeLastFetchRequestRange(data_time_range_);
+    } else {
+      ClearRefetchTrackingState();
+    }
+    if (cached_trace_colors_version_ != palette_.GetTraceVersion()) {
+      RefreshMipAndEntryColorsOnPaletteChange();
+    } else {
+      UploadGpuFlameInstances();
+    }
+    if (had_in_flight_refetch && event_callback_) {
+      event_callback_(kCancelFetchData, EventData{});
+    }
+    minimap_schedule_dirty_ = true;
   }
   if (redraw_callback_) redraw_callback_();
   return true;
@@ -4526,6 +4534,24 @@ void Timeline::ResetForNewDataset() {
   ReleaseContainer(mip_local_color_lut_);
   mip_local_color_lut_group_ = nullptr;
   ClearSavedFullOverview();
+  // Zero data ranges and reset minimap tracking before SetTimelineData({}) so
+  // the reset does not emit a stale minimap update using the prior dataset's
+  // bounds.
+  fetched_data_time_range_ = TimeRange::Zero();
+  data_time_range_ = TimeRange::Zero();
+  last_fetch_request_range_ = TimeRange::Zero();
+  initial_auto_visible_range_.reset();
+  minimap_dragging_ = false;
+  minimap_streaming_active_ = false;
+  has_minimap_schedule_ = false;
+  minimap_schedule_dirty_ = true;
+  last_minimap_data_start_ = -1.0;
+  last_minimap_data_end_ = -1.0;
+  last_minimap_visible_start_ = -1.0;
+  last_minimap_visible_end_ = -1.0;
+  last_minimap_label_width_ = -1.0f;
+  last_minimap_palette_version_ = std::numeric_limits<uint64_t>::max();
+  last_minimap_trace_version_ = std::numeric_limits<uint64_t>::max();
   SetTimelineData({});
   ReleaseContainer(dynamic_raw_scratch_);
   ReleaseContainer(dynamic_instant_scratch_);
@@ -4546,12 +4572,6 @@ void Timeline::ResetForNewDataset() {
   counter_metadata_.clear();
   observed_track_levels_.Clear();
 
-  // A zero visible range makes the next ProcessTraceEvents fit the new
-  // dataset to width.
-  fetched_data_time_range_ = TimeRange::Zero();
-  data_time_range_ = TimeRange::Zero();
-  last_fetch_request_range_ = TimeRange::Zero();
-  initial_auto_visible_range_.reset();
   view_history_.Clear();
   observed_view_ = TimeRange::Zero();
   observed_view_since_ = absl::InfinitePast();
@@ -4559,6 +4579,14 @@ void Timeline::ResetForNewDataset() {
   observed_view_flushed_ = false;
   pending_history_scroll_view_.reset();
   SetVisibleRange(TimeRange::Zero());
+  if ((!event_tooltip_enabled_ || minimap_enabled_) && event_callback_) {
+    EventData clear_payload;
+    clear_payload.try_emplace("dataStartUs", 0.0);
+    clear_payload.try_emplace("dataEndUs", 0.0);
+    clear_payload.try_emplace("visibleStartUs", 0.0);
+    clear_payload.try_emplace("visibleEndUs", 0.0);
+    event_callback_(kMinimapUpdated, clear_payload);
+  }
   ReportViewHistoryChanges();
 }
 
@@ -4851,7 +4879,8 @@ void Timeline::Draw() {
   // The performance impact is fine because HandleKeyboard/HandleWheel() only
   // performs lightweight checks and calculations.
   std::optional<Pixel> pending_press_origin_x;
-  bool is_interacting = is_resizing_label_column_ || is_dragging_track();
+  bool is_interacting =
+      is_resizing_label_column_ || is_dragging_track() || minimap_dragging_;
   if (!is_resizing_label_column_) {
     is_interacting |= HandleKeyboard();
     is_interacting |= HandleWheel();

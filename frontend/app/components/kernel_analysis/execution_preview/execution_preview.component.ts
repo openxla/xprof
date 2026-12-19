@@ -21,6 +21,7 @@ import {
   DEFAULT_SAMPLING_INTERVAL_US,
   DEFAULT_SAMPLING_SCALING,
   filterValidCounterIndices,
+  MIN_SAMPLING_INTERVAL_US,
   type PeriodicCounterSamplingOptions,
 } from '../data/data_sampling_info';
 import type {TpuGeneration} from '../data/data_tpu_generations';
@@ -94,7 +95,7 @@ export class ExecutionPreviewComponent implements OnDestroy {
       const intervalUs = Math.min(
         MAX_INT32,
         Math.max(
-          0,
+          MIN_SAMPLING_INTERVAL_US,
           Math.trunc(
             parseFiniteNumber(options.interval_us, DEFAULT_SAMPLING_INTERVAL_US),
           ),

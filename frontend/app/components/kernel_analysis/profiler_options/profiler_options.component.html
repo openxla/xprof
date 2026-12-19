@@ -53,7 +53,7 @@
               matInput
               type="number"
               formControlName="interval_us"
-              min="0"
+              [attr.min]="minSamplingIntervalUs"
               max="2147483647"
               step="1"
               [errorStateMatcher]="invalidErrorStateMatcher">

@@ -29,7 +29,10 @@ import {
   COMPONENT_TO_SEARCH_KEYWORD,
   ComponentType,
 } from '../data/data_component_keywords';
-import {filterValidCounterIndices} from '../data/data_sampling_info';
+import {
+  filterValidCounterIndices,
+  MIN_SAMPLING_INTERVAL_US,
+} from '../data/data_sampling_info';
 import {TPU_GENERATIONS, TpuGeneration} from '../data/data_tpu_generations';
 import {CounterSelectionComponent} from '../shared/components/counter_selection/counter_selection.component';
 import {
@@ -84,6 +87,8 @@ export class ProfilerOptionsComponent implements OnInit, OnDestroy {
   readonly invalidErrorStateMatcher: MatInput['errorStateMatcher'] = {
     isErrorState: (control) => Boolean(control?.invalid),
   };
+
+  protected readonly minSamplingIntervalUs = MIN_SAMPLING_INTERVAL_US;
 
   selectedComponent: ComponentType = ComponentType.TC;
   tpuGenerations = TPU_GENERATIONS;
@@ -206,7 +211,7 @@ export class ProfilerOptionsComponent implements OnInit, OnDestroy {
   getIntervalError(groupName: string): string {
     const control = this.formGroup?.get(`${groupName}.interval_us`);
     if (control?.hasError('min') || control?.hasError('max')) {
-      return 'Must be between 0 and 2147483647';
+      return `Must be between ${MIN_SAMPLING_INTERVAL_US} and 2147483647`;
     }
     if (control?.hasError('integer')) {
       return 'Must be a whole number';

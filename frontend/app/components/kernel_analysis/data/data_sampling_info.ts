@@ -6,6 +6,8 @@ export const DEFAULT_SAMPLING_IS_EXTERNAL_TRIGGER = false;
 export const DEFAULT_SAMPLING_SCALING = 0;
 /** Shared defaults for performance counter sampling per xprof_service.proto. */
 export const DEFAULT_SAMPLING_COUNTER_SIZE_BITS = 3;
+/** Minimum periodic sampling interval in microseconds. */
+export const MIN_SAMPLING_INTERVAL_US = 1;
 
 /** Mimics the PeriodicCounterSamplingOptions proto class from xprof_service.proto. */
 // tslint:disable:enforce-name-casing

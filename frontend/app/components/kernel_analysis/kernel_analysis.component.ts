@@ -27,6 +27,7 @@ import {
   DEFAULT_SAMPLING_INTERVAL_US,
   DEFAULT_SAMPLING_IS_EXTERNAL_TRIGGER,
   DEFAULT_SAMPLING_SCALING,
+  MIN_SAMPLING_INTERVAL_US,
   PeriodicCounterSamplingOptions,
 } from './data/data_sampling_info';
 
@@ -62,7 +63,11 @@ function createSamplingGroup(fb: FormBuilder) {
   return fb.group({
     'interval_us': [
       DEFAULT_SAMPLING_INTERVAL_US,
-      [Validators.min(0), Validators.max(MAX_INT32), integerValidator],
+      [
+        Validators.min(MIN_SAMPLING_INTERVAL_US),
+        Validators.max(MAX_INT32),
+        integerValidator,
+      ],
     ],
     'is_external_trigger': [DEFAULT_SAMPLING_IS_EXTERNAL_TRIGGER],
     'scaling': [

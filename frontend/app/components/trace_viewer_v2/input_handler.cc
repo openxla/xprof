@@ -238,22 +238,13 @@ int HasDOMSelectionOrActiveInput() {
   return (has_selection || HasActiveEditableInput()) ? 1 : 0;
 }
 
-// Returns true if a modal dialog (help, preferences, or Angular CDK dialog) is
-// currently open so keyboard shortcuts do not act on the timeline behind it.
+// Returns true if a modal dialog (help or Angular CDK dialog) is currently open
+// so keyboard shortcuts do not act on the timeline behind it.
 int HasOpenModalDialog() {
   return EM_ASM_INT({
     const helpDialog = document.querySelector('trace-viewer-help-dialog');
     if (helpDialog && helpDialog.open === true) {
       return 1;
-    }
-    const customPanel =
-        document.querySelector('trace-viewer-customization-panel');
-    if (customPanel && customPanel.shadowRoot) {
-      const mdDialog = customPanel.shadowRoot.querySelector('md-dialog');
-      if (mdDialog &&
-          (mdDialog.open === true || mdDialog.hasAttribute('open'))) {
-        return 1;
-      }
     }
     if (document.querySelector('.cdk-overlay-container [role="dialog"]')) {
       return 1;

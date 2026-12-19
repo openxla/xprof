@@ -1,5 +1,4 @@
 import 'org_xprof/frontend/app/common/interfaces/window';
-import 'org_xprof/frontend/app/components/trace_viewer_v2/customization_panel';
 import 'org_xprof/frontend/app/components/trace_viewer_v2/help_dialog';
 
 import {CommonModule} from '@angular/common';
@@ -125,7 +124,10 @@ export type {
   ValidatedMiniGraphAdjacentNodes,
 };
 
-const DEPRECATED_STORAGE_KEYS = ['trace_viewer_timing_prompted'];
+const DEPRECATED_STORAGE_KEYS = [
+  'trace_viewer_timing_prompted',
+  'xprof_ff_enable_customization',
+];
 
 /** Default height percentage for the drawer (bottom panel). */
 export const DEFAULT_DRAWER_SIZE_PERCENT = 30;
@@ -2000,13 +2002,6 @@ export class TraceViewerContainer
     this.searchResultCountText = formatSearchResultCount(index, count);
   }
 
-  openCustomizationPanel(): void {
-    const panel = this.el.nativeElement.querySelector(
-      'trace-viewer-customization-panel',
-    ) as {openDialog?: () => void} | null;
-    panel?.openDialog?.();
-  }
-
   /** Whether the user is on macOS, where Cmd is the primary modifier and Alt is Option. */
   isMacPlatform = detectMacPlatform();
 
@@ -2026,16 +2021,6 @@ export class TraceViewerContainer
 
   private hasOpenModalDialog(): boolean {
     if (this.isHelpDialogOpen()) return true;
-    const panel = this.el.nativeElement.querySelector(
-      'trace-viewer-customization-panel',
-    );
-    const panelDialog = panel?.shadowRoot?.querySelector('md-dialog') as
-      | (HTMLElement & {open?: boolean})
-      | null
-      | undefined;
-    if (panelDialog?.open === true || panelDialog?.hasAttribute('open')) {
-      return true;
-    }
     return (
       document.querySelector('.cdk-overlay-container [role="dialog"]') !== null
     );

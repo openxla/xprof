@@ -35,13 +35,6 @@ const FEATURE_FLAG_CONFIGS = [
     default: false,
   },
   {
-    id: 'enable_customization',
-    name: 'Enable User Customization',
-    description:
-      'Enable user customization of timeline settings, including zooming/panning speed, color palettes, and shortcuts, etc.',
-    default: false,
-  },
-  {
     id: 'enable_gm3',
     name: 'Enable Google Material 3 (GM3) Update',
     description:

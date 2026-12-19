@@ -57,6 +57,7 @@ class _FakePage:
     self._evaluate_results = list(evaluate_results or [])
     self._default_result = default_result
     self.waits: list[int] = []
+    self.evaluate_calls: list[tuple[str, object]] = []
 
   def on(self, event: str, handler: object) -> None:
     self.handlers.setdefault(event, []).append(handler)
@@ -67,7 +68,7 @@ class _FakePage:
         handler(payload)
 
   def evaluate(self, script: str, arg: object = None) -> object:
-    del script, arg
+    self.evaluate_calls.append((script, arg))
     if not self._evaluate_results:
       if self._default_result == "drift":
         return f"<html>drift-{len(self.waits)}</html>"
@@ -251,6 +252,19 @@ class JourneyCaptureTest(unittest.TestCase):
     # 1. Instant settle after two consecutive True samples.
     instant_page = _FakePage([True, True])
     self.assertTrue(journey_capture._wait_for_angular_stable(instant_page))
+    self.assertEqual(
+        instant_page.evaluate_calls,
+        [
+            (
+                journey_capture._ANGULAR_IS_STABLE_JS,
+                journey_capture._HOST_SPINNER_SELECTOR,
+            ),
+            (
+                journey_capture._ANGULAR_IS_STABLE_JS,
+                journey_capture._HOST_SPINNER_SELECTOR,
+            ),
+        ],
+    )
 
     # 2. Unbootstrapped <app> host page (False -> False -> True -> True) polls
     # under the main stability deadline until Angular testabilities settle.
@@ -298,6 +312,27 @@ class JourneyCaptureTest(unittest.TestCase):
 
     # 6. Placeholder about:blank iframes are excluded from iframe bypass.
     self.assertIn("about:blank", journey_capture._ANGULAR_IS_STABLE_JS)
+    # 7. Hidden spinners (e.g., a visibility: hidden mat-spinner kept mounted
+    # in the header) must not keep Angular stability polling until timeout.
+    self.assertTrue(
+        journey_capture._ANGULAR_IS_STABLE_JS.startswith("(spinnerSelector) =>")
+    )
+    self.assertIn(
+        "window.getComputedStyle", journey_capture._ANGULAR_IS_STABLE_JS
+    )
+    self.assertIn(
+        "cs.visibility === 'hidden'", journey_capture._ANGULAR_IS_STABLE_JS
+    )
+    self.assertIn(
+        "cs.visibility === 'collapse'", journey_capture._ANGULAR_IS_STABLE_JS
+    )
+    self.assertIn(
+        "cs.display === 'none'", journey_capture._ANGULAR_IS_STABLE_JS
+    )
+    self.assertIn(
+        "const hasActiveSpinner = hasVisibleMatch(spinnerSelector);",
+        journey_capture._ANGULAR_IS_STABLE_JS,
+    )
 
   def test_nested_doc_is_painted_rejects_empty_body_and_about_blank(self):
     """Verifies empty body children and about:blank are rejected."""

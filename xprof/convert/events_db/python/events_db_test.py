@@ -33,6 +33,9 @@ _TEST_DATA_PATH = (
 _HLO_OPS_TEST_DATA_PATH = (
     "org_xprof/xprof/convert/events_db/python/test_data/hlo_ops.xplane.pb"
 )
+_HLO_OPS_GPU_TEST_DATA_PATH = (
+    "org_xprof/xprof/convert/events_db/python/test_data/hlo_ops_gpu.xplane.pb"
+)
 _PERF_COUNTERS_TEST_DATA_PATH = (
     "org_xprof/xprof/convert/events_db/python/test_data/"
     "perf_counters.xplane.pb"
@@ -1332,6 +1335,19 @@ def _hlo_ops_xspace_bytes() -> bytes:
 
 
 @functools.cache
+def _hlo_ops_gpu_xspace_path() -> str:
+  path = runfiles.Create().Rlocation(_HLO_OPS_GPU_TEST_DATA_PATH)
+  assert path is not None
+  return path
+
+
+@functools.cache
+def _hlo_ops_gpu_xspace_bytes() -> bytes:
+  with open(_hlo_ops_gpu_xspace_path(), "rb") as f:
+    return f.read()
+
+
+@functools.cache
 def _perf_counters_xspace_path() -> str:
   path = runfiles.Create().Rlocation(_PERF_COUNTERS_TEST_DATA_PATH)
   assert path is not None
@@ -1914,6 +1930,13 @@ _EXPECTED_HLO_OP_META_COLUMNS = (
     ("input_bitwidths", events_db.FieldType.UINT32_SEQUENCE),
 )
 
+_HLO_OP_META_NON_GPU_MEMORY_COLUMNS = frozenset({
+    "cmem_bytes_read",
+    "cmem_bytes_write",
+    "vmem_bytes_read",
+    "vmem_bytes_write",
+})
+
 _HLO_OP_META_COST_COLUMNS = frozenset({
     "flops",
     "bytes_accessed",
@@ -2268,6 +2291,109 @@ class HloOpMetaBindingsTest(parameterized.TestCase):
       events_db.parse_hlo_op_metas_bytes(
           _hlo_ops_xspace_bytes(), schema, _noop_consumer, False
       )
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="file",
+          parse_fn=lambda schema, consumer: events_db.parse_hlo_op_metas_file(
+              _hlo_ops_gpu_xspace_path(), schema, consumer
+          ),
+      ),
+      dict(
+          testcase_name="bytes",
+          parse_fn=lambda schema, consumer: events_db.parse_hlo_op_metas_bytes(
+              _hlo_ops_gpu_xspace_bytes(), schema, consumer
+          ),
+      ),
+  )
+  def test_parse_hlo_op_metas_gpu_populates_cost_columns(
+      self,
+      parse_fn: Callable[
+          [events_db.Schema, _HloOpMetaCollector], events_db.ParseStatus
+      ],
+  ):
+    schema = events_db.Schema()
+    collector = _HloOpMetaCollector(events_db.hlo_op_meta_columns(schema))
+
+    status = parse_fn(schema, collector)
+
+    self.assertEqual(status, events_db.ParseStatus.COMPLETE)
+    self.assertEqual(
+        collector.finalize_statuses, [events_db.ParseStatus.COMPLETE]
+    )
+    self.assertLen(collector.rows, 4)
+    self.assertEmpty(
+        _HLO_OP_META_NON_GPU_MEMORY_COLUMNS.intersection(
+            set().union(*(row.keys() for row in collector.rows))
+        )
+    )
+    rows_by_op = {row["op_name"]: row for row in collector.rows}
+    self.assertEqual(
+        {
+            "flops": rows_by_op["sum"].get("flops"),
+            "bytes_accessed": rows_by_op["sum"].get("bytes_accessed"),
+            "device_flops": rows_by_op["sum"].get("device_flops"),
+            "computational_primitive_bitwidth": (
+                rows_by_op["sum"].get("computational_primitive_bitwidth")
+            ),
+            "input_bitwidths": rows_by_op["sum"].get("input_bitwidths"),
+            "hbm_bytes_read": rows_by_op["sum"].get("hbm_bytes_read"),
+            "hbm_bytes_write": rows_by_op["sum"].get("hbm_bytes_write"),
+        },
+        {
+            # GpuHloCostAnalysis defaults to 3 FLOPs/element (4 elements -> 12).
+            "flops": 12,
+            "bytes_accessed": 48,
+            "device_flops": 12,
+            "computational_primitive_bitwidth": 0,
+            "input_bitwidths": (32, 32),
+            "hbm_bytes_read": 32,
+            "hbm_bytes_write": 16,
+        },
+    )
+    prod = rows_by_op["prod"]
+    prod_flops = prod.get("flops")
+    prod_device_flops = prod.get("device_flops")
+    self.assertIsInstance(prod_flops, int)
+    self.assertIsInstance(prod_device_flops, int)
+    self.assertGreater(prod_flops, 0)
+    self.assertGreater(prod_device_flops, 0)
+    self.assertEqual(
+        {
+            "bytes_accessed": prod.get("bytes_accessed"),
+            "computational_primitive_bitwidth": prod.get(
+                "computational_primitive_bitwidth"
+            ),
+            "input_bitwidths": prod.get("input_bitwidths"),
+            "hbm_bytes_read": prod.get("hbm_bytes_read"),
+            "hbm_bytes_write": prod.get("hbm_bytes_write"),
+        },
+        {
+            "bytes_accessed": 48,
+            "computational_primitive_bitwidth": 0,
+            "input_bitwidths": (32, 32),
+            "hbm_bytes_read": 32,
+            "hbm_bytes_write": 16,
+        },
+    )
+    self.assertEmpty(
+        {"input_bitwidths", "hbm_bytes_read", "hbm_bytes_write"}.intersection(
+            rows_by_op["lhs"]
+        )
+    )
+
+  def test_parse_hlo_op_metas_corrupt_file_raises_without_finalizing(self):
+    corrupt_path = self.create_tempfile(
+        "corrupt.xplane.pb", content=b"corrupt"
+    ).full_path
+    schema = events_db.Schema()
+    collector = _HloOpMetaCollector(events_db.hlo_op_meta_columns(schema))
+
+    with self.assertRaisesRegex(RuntimeError, r"corrupt\.xplane\.pb"):
+      events_db.parse_hlo_op_metas_file(corrupt_path, schema, collector)
+
+    self.assertEmpty(collector.rows)
+    self.assertEmpty(collector.finalize_statuses)
 
 
 if __name__ == "__main__":

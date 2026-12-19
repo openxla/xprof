@@ -1,0 +1,97 @@
+# proto-file: third_party/tensorflow/tsl/profiler/protobuf/xplane.proto
+# proto-message: XSpace
+#
+# Text proto representation of `hlo_ops_gpu.xplane.pb`.
+# Please keep these two files in sync.
+#
+# Matches `hlo_ops.xplane.pbtxt` with a `/device:GPU:0` plane appended carrying
+# `compute_cap_major=9`, `compute_cap_minor=0`, and `device_vendor="Nvidia"`.
+
+planes {
+  name: "/host:CPU"
+  lines {
+    id: 1
+    name: "Thread1"
+    events {
+      metadata_id: 1
+      offset_ps: 1000000
+      duration_ps: 5000000
+    }
+  }
+  event_metadata {
+    key: 1
+    value {
+      id: 1
+      name: "host_step"
+    }
+  }
+}
+planes {
+  name: "/host:metadata"
+  event_metadata {
+    key: 1
+    value {
+      id: 1
+      name: "sample_module(42)"
+      display_name: "sample_module(42)"
+      stats {
+        metadata_id: 1
+        bytes_value: "\n\340\003\232\001\000\222\001\000B\000\"G\n\023\020\013\032\002\002\002*\007\n\002\001\000\200\001\0012\002\000\000\n\023\020\013\032\002\002\002*\007\n\002\001\000\200\001\0012\002\000\000\022\023\020\013\032\002\002\002*\007\n\002\001\000\200\001\0012\002\000\000\032\002p0\032\002p1\032\367\0020\003\"I\n\023\020\013\032\002\002\002*\007\n\002\001\000\200\001\0012\002\000\000\n\023\020\013\032\002\002\002*\007\n\002\001\000\200\001\0012\002\000\000\022\023\020\013\032\002\002\002*\007\n\002\001\000\200\001\0012\002\000\000\032\003lhs\032\003rhs\022-\222\005\000\242\004\000:\000\032\023\020\013\032\002\002\002*\007\n\002\001\000\200\001\0012\002\000\000\022\tparameter\n\003lhs\0222\222\005\000\242\004\000\230\002\001H\001:\000\032\023\020\013\032\002\002\002*\007\n\002\001\000\200\001\0012\002\000\000\022\tparameter\n\003rhs\022X\222\005\000\242\004\000\242\002\002\000\001\230\002\002:)b\tsum_dedup \014\032\010model.py\022\tlayer/add\n\005AddV2\032\023\020\013\032\002\002\002*\007\n\002\001\000\200\001\0012\002\000\000\022\003add\n\003sum\022e\252\006\000\222\006\000\222\005\000\242\004\000\232\003\004\n\002\000\000\242\002\002\002\001\230\002\003\362\001\006\022\001\000\n\001\001:\037 \r\032\010model.py\022\tlayer/dot\n\006MatMul\032\023\020\013\032\002\002\002*\007\n\002\001\000\200\001\0012\002\000\000\022\003dot\n\004prod\n\004main\022\004main\n\rsample_module"
+      }
+      stats {
+        metadata_id: 2
+        uint64_value: 42
+      }
+    }
+  }
+  stat_metadata {
+    key: 1
+    value {
+      id: 1
+      name: "Hlo Proto"
+    }
+  }
+  stat_metadata {
+    key: 2
+    value {
+      id: 2
+      name: "program_id"
+    }
+  }
+}
+planes {
+  name: "/device:GPU:0"
+  stat_metadata {
+    key: 1
+    value {
+      id: 1
+      name: "compute_cap_major"
+    }
+  }
+  stat_metadata {
+    key: 2
+    value {
+      id: 2
+      name: "compute_cap_minor"
+    }
+  }
+  stat_metadata {
+    key: 3
+    value {
+      id: 3
+      name: "device_vendor"
+    }
+  }
+  stats {
+    metadata_id: 1
+    int64_value: 9
+  }
+  stats {
+    metadata_id: 2
+    int64_value: 0
+  }
+  stats {
+    metadata_id: 3
+    str_value: "Nvidia"
+  }
+}

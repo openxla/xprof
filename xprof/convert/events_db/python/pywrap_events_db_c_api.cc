@@ -42,6 +42,7 @@ limitations under the License.
 #include "xprof/convert/events_db/hlo_op_meta_parser.h"
 #include "xprof/convert/events_db/parquet_record_consumer.h"
 #include "xprof/convert/events_db/perf_counter_parser.h"
+#include "xprof/convert/events_db/python/gpu_cost_analysis_factory.h"
 #include "xprof/convert/events_db/record_consumer.h"
 #include "xprof/convert/events_db/schema.h"
 #include "xprof/convert/events_db/xspace_parser.h"
@@ -221,8 +222,12 @@ absl::StatusOr<uint64_t> ExportHloOpsTable(
         xprof::events_db::ParquetRecordConsumer::Build(
             columns, absl::string_view(output_path.data(), output_path.size()),
             hlo_options));
-    TF_RETURN_IF_ERROR(
-        xprof::events_db::ParseHloOpMetas(xspace, schema, consumer).status());
+    xprof::events_db::HloOpMetaParseOptions parse_options;
+    parse_options.cost_analysis_factory =
+        xprof::events_db::CreateGpuHloCostAnalysisFactory(xspace);
+    TF_RETURN_IF_ERROR(xprof::events_db::ParseHloOpMetas(
+                           xspace, schema, consumer, parse_options)
+                           .status());
     record_count = consumer.record_count();
   }
   if (skip_if_empty && record_count == 0) {
@@ -295,6 +300,8 @@ absl::Status AppendHloOpsToWriter(XProfEventsDbHloOpsWriter& writer,
   TF_RETURN_IF_ERROR(OpenWriterConsumerIfNeeded(writer));
   xprof::events_db::HloOpMetaParseOptions parse_options;
   parse_options.seen_program_ids = &writer.seen_program_ids;
+  parse_options.cost_analysis_factory =
+      xprof::events_db::CreateGpuHloCostAnalysisFactory(xspace);
   TF_ASSIGN_OR_RETURN(const xprof::events_db::ParseStatus parse_status,
                       xprof::events_db::ParseHloOpMetas(
                           xspace, writer.schema,

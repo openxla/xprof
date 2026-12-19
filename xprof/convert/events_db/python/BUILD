@@ -12,12 +12,30 @@ package(
 )
 
 cc_library(
+    name = "gpu_cost_analysis_factory",
+    srcs = ["gpu_cost_analysis_factory.cc"],
+    hdrs = ["gpu_cost_analysis_factory.h"],
+    deps = [
+        "//plugin/xprof/protobuf:hardware_types_proto_cc",
+        "@org_xprof//xprof/convert/events_db:hlo_op_meta_parser",
+        "@org_xprof//xprof/utils:device_caps_utils",
+        "@org_xprof//xprof/utils:hlo_cost_analysis_wrapper",
+        "@org_xprof//xprof/utils:xprof_gpu_cost_analysis",
+        "@tsl//tsl/profiler/protobuf:xplane_proto_cc",
+        "@xla//xla/service:hlo_cost_analysis",
+        "@xla//xla/tsl/profiler/utils:xplane_schema",
+        "@xla//xla/tsl/profiler/utils:xplane_utils",
+    ],
+)
+
+cc_library(
     name = "pywrap_events_db_c_api",
     srcs = ["pywrap_events_db_c_api.cc"],
     hdrs = ["pywrap_events_db_c_api.h"],
     copts = ["-fvisibility=hidden"],
     linkstatic = 1,
     deps = [
+        ":gpu_cost_analysis_factory",
         "@arrow//:arrow_core",
         "@arrow//:util_hdrs",
         "@com_google_absl//absl/container:flat_hash_set",
@@ -78,6 +96,7 @@ cc_test(
     srcs = ["pywrap_events_db_c_api_test.cc"],
     deps = [
         ":pywrap_events_db_c_api",
+        "//plugin/xprof/protobuf:hardware_types_proto_cc",
         "@arrow",
         "@arrow//:parquet_cpp2",
         "@arrow//:util_hdrs",
@@ -90,6 +109,7 @@ cc_test(
         "@com_google_googletest//:gtest_main",
         "@org_xprof//xprof/convert/events_db:arrow_utils",
         "@org_xprof//xprof/convert/events_db:parquet_record_consumer",
+        "@org_xprof//xprof/utils:device_caps_utils",
         "@tsl//tsl/platform:path",
         "@tsl//tsl/platform:protobuf",
         "@tsl//tsl/profiler/protobuf:xplane_proto_cc",

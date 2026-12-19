@@ -26,7 +26,6 @@ limitations under the License.
 #include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
 #include "google/protobuf/arena.h"
-#include "xla/tsl/platform/errors.h"
 #include "xla/tsl/platform/statusor.h"
 #include "xla/tsl/profiler/utils/xplane_builder.h"
 #include "xla/tsl/profiler/utils/xplane_schema.h"
@@ -154,8 +153,9 @@ absl::StatusOr<XPlane> GetLloXPlaneByHostName(
   if (session_snapshot.XSpaceSize() == 0) {
     return absl::NotFoundError("The session has no XSpace.");
   }
-  const std::string host = host_name.empty() ? session_snapshot.GetHostname(0)
-                                             : std::string(host_name);
+  const std::string host = host_name.empty()
+                               ? session_snapshot.GetHostname(0)
+                               : session_snapshot.ResolveHostName(host_name);
   if (!session_snapshot.HasHost(host)) {
     return absl::InvalidArgumentError(
         absl::StrCat("Host not found in session: ", host));

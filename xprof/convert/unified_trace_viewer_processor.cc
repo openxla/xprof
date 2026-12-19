@@ -27,6 +27,7 @@ limitations under the License.
 #include "xla/tsl/platform/statusor.h"
 #include "tsl/profiler/protobuf/xplane.pb.h"
 #include "xprof/convert/preprocess_single_host_xplane.h"
+#include "xprof/convert/repository.h"
 #include "xprof/convert/tool_options.h"
 #include "xprof/convert/trace_viewer/delta_series/trace_data_to_compressed_delta_series_proto.h"
 #include "xprof/convert/trace_viewer/trace_events_to_json.h"
@@ -52,7 +53,8 @@ absl::Status UnifiedTraceViewerProcessor::ProcessSession(
 
   google::protobuf::Arena arena;
   TF_ASSIGN_OR_RETURN(tensorflow::profiler::XSpace * xspace,
-                      session_snapshot.GetXSpace(0, &arena));
+                      tensorflow::profiler::GetSanitizedXSpace(
+                          session_snapshot, /*index=*/0, &arena));
   PreprocessSingleHostXSpace(xspace, /*step_grouping=*/true,
                              /*derived_timeline=*/true);
   LOG(INFO) << "PreprocessSingleHostXSpace done. Duration: "

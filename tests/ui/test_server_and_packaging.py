@@ -539,6 +539,40 @@ class ServerAndPackagingContractTest(unittest.TestCase):
           ["host-0.events.parquet", "host-0.perf_counters.parquet"],
       )
 
+  def test_events_db_exports_hlo_ops_of_synthesized_trace(self) -> None:
+    """Verifies the synthesized HLO trace yields events and HLO ops tables."""
+    with tempfile.TemporaryDirectory() as tmp_dir:
+      run_dir = pathlib.Path(tmp_dir) / "hlo-ops"
+      ui_helpers.write_hlo_ops_trace(run_dir / "host-0.xplane.pb")
+
+      session = self._fetch_json(
+          "data",
+          run=run_dir.name,
+          tag="events_db",
+          session_path=str(run_dir),
+      )
+
+      self.assertEqual(
+          (session["session_path"], session["hlo_ops_session_path"]),
+          (
+              os.path.join(session["session_root"], "*.events.parquet"),
+              os.path.join(
+                  session["session_root"], "all-hosts.hlo_ops.parquet"
+              ),
+          ),
+      )
+      self.assertNotIn("perf_counter_session_path", session)
+      self.assertEqual(
+          sorted(
+              parquet_file.name for parquet_file in run_dir.glob("*.parquet")
+          ),
+          ["all-hosts.hlo_ops.parquet", "host-0.events.parquet"],
+      )
+      metadata_path = run_dir / "all-hosts.hlo_ops.meta.json"
+      self.assertTrue(metadata_path.is_file())
+      metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+      self.assertGreater(metadata["record_count"], 0)
+
   def test_no_server_cache_files_checked_into_demo_traces(self) -> None:
     """Verifies no server cache artifact is checked into the demo corpus.
 

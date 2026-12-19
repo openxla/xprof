@@ -1050,9 +1050,9 @@ def test_events_db_shows_query_instructions(
   # The page shows the steps once the backend has written the Parquet files.
   ready = page.locator("events-db [data-test-id='events-db-ready']")
   expect(ready).to_be_visible(timeout=60000)
-  expect(ready.locator("h3")).to_have_text(
-      ["1. Run the example queries", "2. Write your own queries"]
-  )
+  expect(
+      ready.locator("[data-test-id='trace-events-section'] h3")
+  ).to_have_text(["1. Run the example queries", "2. Write your own queries"])
   expect(ready.locator("[data-test-id='events-db-status']")).to_contain_text(
       re.compile(r"(\d+)/\1 hosts? exported to Apache Parquet")
   )
@@ -1107,7 +1107,50 @@ def test_events_db_shows_perf_counters_when_present(
   expect(
       section.locator("[data-test-id='perf-counter-duckdb-command']")
   ).to_contain_text(f"read_parquet('{perf_path}'")
+  expect(ready.locator("[data-test-id='hlo-ops-section']")).to_have_count(0)
   assert_healthy(page, browser_errors, "events_db_perf_counters")
+
+
+def test_events_db_shows_hlo_ops_when_present(
+    page: Page,
+    server_url: str,
+    tmp_path: pathlib.Path,
+    browser_errors: BrowserErrors,
+) -> None:
+  """Verifies Events DB shows HLO ops metadata queries when HLO ops exist."""
+  # A synthesized trace keeps this test independent of the staged demo runs.
+  run_dir = tmp_path / "hlo-ops"
+  ui_helpers.write_hlo_ops_trace(run_dir / "host-0.xplane.pb")
+  page.goto(
+      build_tool_url(server_url, str(run_dir), run_dir.name, "events_db"),
+      wait_until="domcontentloaded",
+  )
+
+  ready = page.locator("events-db [data-test-id='events-db-ready']")
+  expect(ready).to_be_visible(timeout=60000)
+  events_path = ready.locator("[data-test-id='parquet-path']").inner_text()
+
+  section = ready.locator("[data-test-id='hlo-ops-section']")
+  expect(section).to_be_visible(timeout=10000)
+  expect(section.locator("mat-panel-title")).to_have_text("HLO Ops Metadata")
+  header = section.locator("mat-expansion-panel-header")
+  expect(header).to_have_attribute("aria-expanded", "false")
+  header.click()
+  expect(header).to_have_attribute("aria-expanded", "true")
+  expect(section.locator("h3")).to_have_text(
+      ["1. Run the example queries", "2. Write your own queries"]
+  )
+  hlo_path_el = section.locator("[data-test-id='hlo-ops-parquet-path']")
+  expect(hlo_path_el).to_be_visible(timeout=10000)
+  hlo_path = hlo_path_el.inner_text()
+  assert hlo_path.endswith("all-hosts.hlo_ops.parquet"), hlo_path
+  command = section.locator("[data-test-id='hlo-ops-duckdb-command']")
+  expect(command).to_contain_text(f"read_parquet('{hlo_path}')")
+  expect(command).to_contain_text(f"read_parquet('{events_path}'")
+  expect(ready.locator("[data-test-id='perf-counter-section']")).to_have_count(
+      0
+  )
+  assert_healthy(page, browser_errors, "events_db_hlo_ops")
 
 
 def test_static_kernel_viewer_rail_and_empty_state(

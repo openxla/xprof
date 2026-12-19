@@ -1310,6 +1310,101 @@ hlo_module {
 }
 """
 
+_HLO_OPS_XSPACE_TEXTPROTO = """
+planes {
+  id: 1
+  name: "/device:TPU:0"
+  lines {
+    id: 2
+    name: "XLA Modules"
+    events { metadata_id: 1 offset_ps: 1000 duration_ps: 5000 }
+  }
+  lines {
+    id: 3
+    name: "XLA Ops"
+    events { metadata_id: 2 offset_ps: 2000 duration_ps: 3000 }
+  }
+  event_metadata { key: 1 value { id: 1 name: "sample_hlo_module(42)" } }
+  event_metadata { key: 2 value { id: 2 name: "neg.1" } }
+  stat_metadata { key: 1 value { id: 1 name: "device_id" } }
+  stat_metadata { key: 2 value { id: 2 name: "device_type_string" } }
+  stats { metadata_id: 1 int64_value: 0 }
+  stats { metadata_id: 2 str_value: "TPU v6 Lite" }
+}
+planes {
+  id: 2
+  name: "/host:CPU"
+  lines {
+    id: 1
+    name: "MainThread"
+    events { metadata_id: 1 offset_ps: 0 duration_ps: 5000 }
+  }
+  event_metadata { key: 1 value { id: 1 name: "TrainStep" } }
+}
+"""
+
+_HLO_OPS_HLO_TEXTPROTO = """
+hlo_module {
+  name: "sample_hlo_module"
+  entry_computation_name: "main"
+  entry_computation_id: 1
+  id: 42
+  host_program_shape {
+    parameters {
+      element_type: 11
+      dimensions: 4
+      layout { minor_to_major: 0 }
+    }
+    parameter_names: "p0"
+    result {
+      element_type: 11
+      dimensions: 4
+      layout { minor_to_major: 0 }
+    }
+  }
+  computations {
+    name: "main"
+    id: 1
+    root_id: 2
+    program_shape {
+      parameters {
+        element_type: 11
+        dimensions: 4
+        layout { minor_to_major: 0 }
+      }
+      parameter_names: "p0"
+      result {
+        element_type: 11
+        dimensions: 4
+        layout { minor_to_major: 0 }
+      }
+    }
+    instructions {
+      id: 1
+      name: "p0"
+      opcode: "parameter"
+      parameter_number: 0
+      shape {
+        element_type: 11
+        dimensions: 4
+        layout { minor_to_major: 0 }
+      }
+    }
+    instructions {
+      id: 2
+      name: "neg.1"
+      opcode: "negate"
+      operand_ids: 1
+      shape {
+        element_type: 11
+        dimensions: 4
+        layout { minor_to_major: 0 }
+      }
+    }
+  }
+}
+"""
+
 SYNTHESIZED_RUNS: frozenset[str] = frozenset({
     "empty-memory",
     "gpu-training",
@@ -1414,6 +1509,42 @@ def write_perf_counters_trace(path: pathlib.Path) -> None:
     path: Destination `.xplane.pb` file path.
   """
   _write_xspace_textproto(path, _PERF_COUNTERS_XSPACE_TEXTPROTO)
+
+
+@functools.cache
+def _serialize_hlo_ops_proto() -> bytes:
+  """Serializes the cached minimal `HloProto` payload for HLO ops tests."""
+  hlo_cls, text_format = _build_proto_parser(
+      _MINIMAL_HLO_FILE_DESCRIPTOR_TEXTPROTO, "xla.HloProto"
+  )
+  return text_format.Parse(
+      _HLO_OPS_HLO_TEXTPROTO, hlo_cls()
+  ).SerializeToString()
+
+
+def write_hlo_ops_trace(path: pathlib.Path) -> None:
+  """Writes a minimal TPU trace with an embedded `HloProto` to `path`.
+
+  Args:
+    path: Destination `.xplane.pb` file path.
+  """
+  xspace_cls, text_format = _build_xspace_parser()
+  xspace = text_format.Parse(_HLO_OPS_XSPACE_TEXTPROTO, xspace_cls())
+  metadata_plane = xspace.planes.add(id=3, name="/host:metadata")
+  hlo_stat_id = _get_or_create_stat_metadata_id(metadata_plane, "Hlo Proto")
+  program_stat_id = _get_or_create_stat_metadata_id(
+      metadata_plane, "program_id"
+  )
+  hlo_metadata = metadata_plane.event_metadata[1]
+  hlo_metadata.id = 1
+  hlo_metadata.name = "sample_hlo_module(42)"
+  hlo_metadata.display_name = "sample_hlo_module(42)"
+  hlo_metadata.stats.add(
+      metadata_id=hlo_stat_id, bytes_value=_serialize_hlo_ops_proto()
+  )
+  hlo_metadata.stats.add(metadata_id=program_stat_id, uint64_value=42)
+  path.parent.mkdir(parents=True, exist_ok=True)
+  path.write_bytes(xspace.SerializeToString())
 
 
 @functools.cache

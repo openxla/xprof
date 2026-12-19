@@ -168,6 +168,80 @@
               </svg>
             </div>
           </div>
+        } @else if (step.illustration === 'color_palette') {
+          <div class="tour-visual visual-color-palette" aria-hidden="true">
+            <div class="mini-palette-split">
+              <div class="mini-palette-layer light-side">
+                <div class="mini-palette-ruler">
+                  <span class="mini-palette-tick"></span>
+                  <span class="mini-palette-tick"></span>
+                  <span class="mini-palette-tick"></span>
+                  <span class="mini-palette-tick"></span>
+                </div>
+                <div class="mini-palette-lane">
+                  <span class="mini-palette-slice p1 c-a"></span>
+                  <span class="mini-palette-slice p2 c-b"></span>
+                  <span class="mini-palette-slice p3 c-c"></span>
+                </div>
+                <div class="mini-palette-lane">
+                  <span class="mini-palette-slice p4 c-b"></span>
+                  <span class="mini-palette-slice p5 c-a"></span>
+                  <span class="mini-palette-slice p6 c-c"></span>
+                </div>
+                <div class="mini-palette-lane">
+                  <span class="mini-palette-slice p7 c-c"></span>
+                  <span class="mini-palette-slice p8 c-a"></span>
+                  <span class="mini-palette-slice p9 c-b"></span>
+                </div>
+              </div>
+              <div class="mini-palette-layer dark-side">
+                <div class="mini-palette-ruler">
+                  <span class="mini-palette-tick"></span>
+                  <span class="mini-palette-tick"></span>
+                  <span class="mini-palette-tick"></span>
+                  <span class="mini-palette-tick"></span>
+                </div>
+                <div class="mini-palette-lane">
+                  <span class="mini-palette-slice p1 c-a"></span>
+                  <span class="mini-palette-slice p2 c-b"></span>
+                  <span class="mini-palette-slice p3 c-c"></span>
+                </div>
+                <div class="mini-palette-lane">
+                  <span class="mini-palette-slice p4 c-b"></span>
+                  <span class="mini-palette-slice p5 c-a"></span>
+                  <span class="mini-palette-slice p6 c-c"></span>
+                </div>
+                <div class="mini-palette-lane">
+                  <span class="mini-palette-slice p7 c-c"></span>
+                  <span class="mini-palette-slice p8 c-a"></span>
+                  <span class="mini-palette-slice p9 c-b"></span>
+                </div>
+              </div>
+              <div class="mini-palette-divider"></div>
+            </div>
+            <div class="mini-palette-swatches">
+              <span class="mini-palette-pill catapult">
+                <span class="mini-palette-dot d1"></span>
+                <span class="mini-palette-dot d2"></span>
+                <span class="mini-palette-dot d3"></span>
+              </span>
+              <span class="mini-palette-pill default-theme">
+                <span class="mini-palette-dot d1"></span>
+                <span class="mini-palette-dot d2"></span>
+                <span class="mini-palette-dot d3"></span>
+              </span>
+              <span class="mini-palette-pill dracula">
+                <span class="mini-palette-dot d1"></span>
+                <span class="mini-palette-dot d2"></span>
+                <span class="mini-palette-dot d3"></span>
+              </span>
+              <span class="mini-palette-pill monokai">
+                <span class="mini-palette-dot d1"></span>
+                <span class="mini-palette-dot d2"></span>
+                <span class="mini-palette-dot d3"></span>
+              </span>
+            </div>
+          </div>
         } @else if (step.illustration === 'annotations') {
           <div class="tour-visual visual-annotations" aria-hidden="true">
             <div class="mini-annotations-frame">

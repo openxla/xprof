@@ -72,6 +72,7 @@ export type OnboardingIllustration =
   | 'time_range'
   | 'bookmarks'
   | 'hlo_arrows'
+  | 'color_palette'
   | 'annotations';
 
 /** One step of the multi-step "New in Trace Viewer" onboarding tour. */
@@ -753,10 +754,7 @@ export class FeatureOnboardingTour implements OnChanges, OnDestroy {
   triggerAction(): void {
     const step = this.currentStep;
     if (!step) return;
-    markOnboardingStepSeen(step.id, step.legacySeenKey, step.version);
-    this.previousFocus = null;
-    this.hideTourInternal();
-    this.closed.emit();
+    this.dismissCurrentStep();
     this.actionClick.emit(step);
   }
 
@@ -767,6 +765,23 @@ export class FeatureOnboardingTour implements OnChanges, OnDestroy {
     this.close();
   }
 
+  /**
+   * Dismisses the tour immediately (without restoring focus to the background)
+   * when an external surface such as the Settings dialog is opening, marking
+   * the active step seen and returning its step id.
+   */
+  dismissCurrentStep(): string | null {
+    if (!this.visible) return null;
+    const step = this.currentStep;
+    if (step) {
+      markOnboardingStepSeen(step.id, step.legacySeenKey, step.version);
+    }
+    this.previousFocus = null;
+    this.hideTourInternal();
+    this.cdRef.markForCheck();
+    this.closed.emit();
+    return step?.id ?? null;
+  }
   private close(): void {
     if (!this.visible) return;
     this.hideTourInternal();

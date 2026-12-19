@@ -154,6 +154,9 @@ export const MIN_DRAWER_SIZE_PERCENT = 10;
 /** ID of the Comments tab, which is built into the right side panel. */
 export const COMMENTS_TAB_ID = 'comments';
 
+/** ID of the Trace Colors onboarding tour step shared with host components. */
+export const COLOR_PALETTE_ONBOARDING_STEP_ID = 'color_palette';
+
 const COMMENTS_TAB: RightSidePanelTab = {
   id: COMMENTS_TAB_ID,
   icon: 'chat_bubble_outline',
@@ -1045,6 +1048,8 @@ export class TraceViewerContainer
   @Input() enableFeatureOnboarding = false;
   /** Whether the host can resolve HLO operands and consumers via Graph Viewer. */
   @Input() hloDependencyArrowsAvailable = true;
+  /** Whether the host provides a trace-colors settings dialog step in the tour. */
+  @Input() includeColorPaletteOnboarding = false;
   /** Emits the step id when the user clicks an onboarding step's action button. */
   @Output() readonly onboardingAction = new EventEmitter<string>();
   /** Tabs of the host. They are shown after the built-in Comments tab. */
@@ -1231,13 +1236,14 @@ export class TraceViewerContainer
     return getMouseModeStatusConfig(this.currentMouseMode);
   }
 
-  showTimingOnboarding = false;
   showFeatureOnboarding = false;
   onboardingSteps: readonly FeatureOnboardingStep[] = [];
   private hasTriggeredFeatureOnboarding = false;
   private hasReachedIdle = false;
   private readonly TIMING_PROMPTED_STORAGE_KEY =
     'trace_viewer_timing_prompted_v2';
+  private readonly COLOR_PALETTE_PROMPTED_STORAGE_KEY =
+    'trace_viewer_palette_prompted';
   searchQuery = '';
   hoveredEventRequest$ = new Subject<SelectedEvent>();
   search$ = new Subject<string>();
@@ -1582,8 +1588,20 @@ export class TraceViewerContainer
   };
 
   private handleV2KeyDown(event: KeyboardEvent): void {
-    if (this.showFeatureOnboarding) return;
     if (isEditableKeyboardEventTarget(event)) return;
+    if (this.showFeatureOnboarding) {
+      if (
+        event.key === ';' &&
+        !event.ctrlKey &&
+        !event.metaKey &&
+        !event.altKey &&
+        !this.hasOpenModalDialog()
+      ) {
+        this.toggleSettings.emit();
+        event.preventDefault();
+      }
+      return;
+    }
 
     // The browser's own find cannot see what is drawn on the canvas, so its
     // shortcut goes to the search box when focus is on the timeline. Text
@@ -1647,6 +1665,8 @@ export class TraceViewerContainer
     }
   }
   @ViewChild(TimelinePlayer) timelinePlayer?: TimelinePlayer;
+  @ViewChild(FeatureOnboardingTour)
+  featureOnboardingTour?: FeatureOnboardingTour;
 
   onPlay() {
     if (!this.traceViewerModule || !this.timelinePlayer) return;
@@ -1911,17 +1931,27 @@ export class TraceViewerContainer
     this.onSearchEvent('');
   }
 
-  dismissTimingOnboarding(): void {
-    this.showTimingOnboarding = false;
-    window.localStorage.setItem(this.TIMING_PROMPTED_STORAGE_KEY, 'true');
-  }
-
   onFeatureOnboardingClosed(): void {
     this.showFeatureOnboarding = false;
   }
 
   onFeatureOnboardingAction(step: FeatureOnboardingStep): void {
     this.onboardingAction.emit(step.id);
+  }
+
+  /**
+   * Dismisses an active onboarding tour immediately (marking the current step
+   * seen) before opening a modal dialog such as Settings, and returns the
+   * active step id if one was visible.
+   */
+  dismissFeatureOnboarding(): string | null {
+    const activeStepId =
+      this.featureOnboardingTour?.dismissCurrentStep() ?? null;
+    if (this.showFeatureOnboarding) {
+      this.showFeatureOnboarding = false;
+      this.cdRef.markForCheck();
+    }
+    return activeStepId;
   }
 
   private maybeTriggerFeatureOnboarding(): void {
@@ -1954,6 +1984,7 @@ export class TraceViewerContainer
       steps.push({
         id: 'minimap',
         eyebrow: 'Overview Minimap',
+        isNew: true,
         title: 'Overview Minimap',
         body: 'Drag the lens to pan, drag its edges to zoom, or click Fit to reset to the full timeline.',
         placement: 'bottom',
@@ -1961,37 +1992,16 @@ export class TraceViewerContainer
         illustration: 'minimap',
       });
     }
-    if (this.readFeatureFlag('enable_track_management')) {
-      steps.push({
-        id: 'track_management',
-        eyebrow: 'Track Management',
-        title: 'Track Management',
-        body: 'Hover over any process track to pin, hide, or drag to reorder it. Use the All header to expand or collapse all processes.',
-        placement: 'right',
-        targetSelector: '.canvas-container canvas, canvas',
-        spotlightRegion: 'left-labels',
-      });
-    }
     if (this.rightSidePanelEnabled && Boolean(this.commentsSessionId)) {
       steps.push({
         id: 'right_side_panel',
         eyebrow: 'Right Side Panel',
+        isNew: true,
         title: 'Right Side Panel & Comments',
         body: 'Use the companion rail on the right to open the Comments panel and pin local notes (saved in this browser) to trace events.',
         placement: 'left',
         targetSelector: `.rsp-rail-btn[data-tab-id="${COMMENTS_TAB_ID}"]`,
         spotlightPadding: 8,
-      });
-    }
-    if (this.readFeatureFlag('bookmarks')) {
-      steps.push({
-        id: 'bookmarks',
-        eyebrow: 'Bookmarks',
-        title: 'Bookmarks',
-        body: 'Hover over the timeline and press B to drop a vertical bookmark at that timestamp. Click its × button to remove it.',
-        shortcut: 'B',
-        placement: 'bottom',
-        illustration: 'bookmarks',
       });
     }
     if (
@@ -2001,10 +2011,66 @@ export class TraceViewerContainer
       steps.push({
         id: 'hlo_dependency_arrows',
         eyebrow: 'HLO Dependencies',
+        isNew: true,
         title: 'HLO Dependency Arrows',
-        body: 'Click an XLA op to see arrows pointing from its operands and to its consumers on the timeline.',
+        body: 'Click an XLA op to see teal arrows from its operands above and orange arrows to its consumers below.',
         placement: 'bottom',
         illustration: 'hlo_arrows',
+      });
+    }
+    if (this.readFeatureFlag('enable_track_management')) {
+      steps.push({
+        id: 'track_management',
+        eyebrow: 'Track Controls',
+        isNew: true,
+        title: 'Expand/Collapse All & Track Controls',
+        body: 'Use the ALL header at the top to expand or collapse all processes, and drag the column divider to resize track names. Hover any process row to pin, hide, or drag to reorder it.',
+        placement: 'right',
+        targetSelector: '.canvas-container canvas, canvas',
+        spotlightRegion: 'left-labels',
+      });
+    }
+    if (this.readFeatureFlag('bookmarks')) {
+      steps.push({
+        id: 'bookmarks',
+        eyebrow: 'Bookmarks',
+        isNew: true,
+        title: 'Bookmarks',
+        body: 'Hover over the timeline and press B to drop a vertical bookmark at that timestamp. Click its × button to remove it.',
+        shortcut: 'B',
+        placement: 'bottom',
+        illustration: 'bookmarks',
+      });
+    }
+    steps.push({
+      id: 'timing_measure',
+      eyebrow: 'Measure Mode',
+      title: 'Measure Multi Time Ranges',
+      body: 'Click and drag on the timeline to measure multiple time ranges, and drag any edge to resize.',
+      shortcuts: [
+        {label: 'Measure', keys: ['4']},
+        {label: 'Measure in Pan/Zoom', keys: ['Shift', 'Drag']},
+        {label: 'Undo', keys: ['Ctrl/Cmd', 'Z']},
+        {label: 'Redo', keys: ['Ctrl/Cmd', 'Shift', 'Z']},
+      ],
+      placement: 'bottom',
+      targetSelector: 'button[aria-label="Measure mode"]',
+      spotlightPadding: 8,
+      illustration: 'time_range',
+      legacySeenKey: this.TIMING_PROMPTED_STORAGE_KEY,
+    });
+    if (this.includeColorPaletteOnboarding) {
+      steps.push({
+        id: COLOR_PALETTE_ONBOARDING_STEP_ID,
+        eyebrow: 'Trace Colors',
+        title: 'Customize Trace Colors',
+        body: 'Switch between light & dark preset palettes (Catapult, Dracula, Monokai, and more) or define custom colors anytime in Settings.',
+        placement: 'bottom',
+        targetSelector: 'button[aria-label="Settings"]',
+        spotlightPadding: 8,
+        illustration: 'color_palette',
+        actionLabel: 'Open Settings',
+        legacySeenKey: this.COLOR_PALETTE_PROMPTED_STORAGE_KEY,
       });
     }
     return steps;
@@ -2034,14 +2100,6 @@ export class TraceViewerContainer
     if (this.useTraceViewerV2) {
       this.traceViewerModule?.application.instance().setMouseMode(mode);
       saveMouseMode(mode);
-    }
-    if (mode === MouseMode.TIMING) {
-      const prompted = window.localStorage.getItem(
-        this.TIMING_PROMPTED_STORAGE_KEY,
-      );
-      if (!prompted) {
-        this.showTimingOnboarding = true;
-      }
     }
     // Sync focus to the corresponding button
     switch (mode) {

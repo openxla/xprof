@@ -98,35 +98,19 @@
         aria-label="Zoom mode">
         <mat-icon fontSet="material-symbols-outlined" aria-hidden="true">height</mat-icon>
       </button>
-      <div class="timing-button-wrapper">
-        <button
-          #timingBtn
-          type="button"
-          mat-icon-button
-          role="radio"
-          class="mode-btn"
-          [class.active]="currentMouseMode === MouseMode.TIMING"
-          [attr.aria-checked]="currentMouseMode === MouseMode.TIMING"
-          (click)="setMouseMode(MouseMode.TIMING)"
-          matTooltip="Measure (4)"
-          [matTooltipDisabled]="showTimingOnboarding"
-          aria-label="Measure mode">
-          <mat-icon fontSet="material-symbols-outlined" aria-hidden="true">fit_width</mat-icon>
-        </button>
-        <!-- Coach Mark Bubble -->
-        <div *ngIf="showTimingOnboarding" class="coach-mark-bubble" role="dialog" aria-labelledby="coach-mark-title">
-          <div class="coach-mark-title" id="coach-mark-title">Measure mode</div>
-          <div class="coach-mark-content">
-            Click and drag on the timeline to measure a time range. In other modes, hold <kbd>Shift</kbd> while you drag or click to measure.
-            <br><br>Tip: Press <kbd>4</kbd> to switch to this mode.
-          </div>
-          <div class="coach-mark-actions">
-            <button type="button" mat-button class="coach-mark-button" (click)="dismissTimingOnboarding()">Got it</button>
-          </div>
-          <!-- Arrow -->
-          <div class="coach-mark-arrow"></div>
-        </div>
-      </div>
+      <button
+        #timingBtn
+        type="button"
+        mat-icon-button
+        role="radio"
+        class="mode-btn"
+        [class.active]="currentMouseMode === MouseMode.TIMING"
+        [attr.aria-checked]="currentMouseMode === MouseMode.TIMING"
+        (click)="setMouseMode(MouseMode.TIMING)"
+        matTooltip="Measure (4)"
+        aria-label="Measure mode">
+        <mat-icon fontSet="material-symbols-outlined" aria-hidden="true">fit_width</mat-icon>
+      </button>
     </div>
 
     <span class="toolbar-divider" aria-hidden="true"></span>

@@ -760,6 +760,224 @@ $card-radius: 18px;
   }
 }
 
+// Trace Colors split light/dark timeline preview illustration.
+.mini-palette-split {
+  position: relative;
+  z-index: 1;
+  height: 74px;
+  border-radius: 8px;
+  overflow: hidden;
+  box-shadow:
+    0 2px 6px color-mix(in srgb, var(--mat-sys-shadow) 12%, transparent),
+    inset 0 0 0 1px
+      color-mix(in srgb, var(--mat-sys-outline-variant) 65%, transparent);
+}
+
+.mini-palette-layer {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  padding: 7px 9px;
+  box-sizing: border-box;
+
+  &.light-side {
+    background: #fff;
+
+    .mini-palette-tick {
+      background: #dadce0;
+    }
+
+    .c-a {
+      background: #ffa1a1;
+    }
+
+    .c-b {
+      background: #96c1ff;
+    }
+
+    .c-c {
+      background: #b1d284;
+    }
+  }
+
+  &.dark-side {
+    background: #282a36;
+    clip-path: inset(0 0 0 50%);
+
+    @include motion {
+      animation: paletteSplitClip 5.2s ease-in-out infinite;
+    }
+
+    .mini-palette-tick {
+      background: #44475a;
+    }
+
+    .c-a {
+      background: #bd93f9;
+    }
+
+    .c-b {
+      background: #268bd2;
+    }
+
+    .c-c {
+      background: #50fa7b;
+    }
+  }
+}
+
+.mini-palette-ruler {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  height: 8px;
+  padding-bottom: 3px;
+  border-bottom: 1px solid rgba(128, 128, 128, 0.22);
+}
+
+.mini-palette-tick {
+  width: 14px;
+  height: 3px;
+  border-radius: 2px;
+}
+
+.mini-palette-lane {
+  position: relative;
+  height: 11px;
+}
+
+.mini-palette-slice {
+  position: absolute;
+  top: 0;
+  height: 100%;
+  border-radius: 3px;
+
+  &.p1 { left: 2%; width: 28%; }
+  &.p2 { left: 33%; width: 32%; }
+  &.p3 { left: 68%; width: 28%; }
+  &.p4 { left: 8%; width: 38%; }
+  &.p5 { left: 49%; width: 22%; }
+  &.p6 { left: 74%; width: 20%; }
+  &.p7 { left: 14%; width: 24%; }
+  &.p8 { left: 42%; width: 34%; }
+  &.p9 { left: 79%; width: 17%; }
+}
+
+.mini-palette-divider {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 50%;
+  width: 2px;
+  background: linear-gradient(
+    180deg,
+    rgba(138, 180, 248, 0.95),
+    rgba(189, 147, 249, 0.95)
+  );
+  box-shadow: 0 0 6px rgba(0, 0, 0, 0.35);
+  pointer-events: none;
+
+  @include motion {
+    animation: paletteSplitDivider 5.2s ease-in-out infinite;
+  }
+
+  &::after {
+    content: '';
+    position: absolute;
+    top: 50%;
+    left: 50%;
+    width: 10px;
+    height: 18px;
+    border: 1.5px solid #5f6368;
+    border-radius: 999px;
+    background: #fff;
+    box-shadow: 0 1px 3px rgba(0, 0, 0, 0.28);
+    transform: translate(-50%, -50%);
+  }
+}
+
+@keyframes paletteSplitClip {
+  0%,
+  100% {
+    clip-path: inset(0 0 0 56%);
+  }
+
+  50% {
+    clip-path: inset(0 0 0 38%);
+  }
+}
+
+@keyframes paletteSplitDivider {
+  0%,
+  100% {
+    left: 56%;
+  }
+
+  50% {
+    left: 38%;
+  }
+}
+
+.mini-palette-swatches {
+  position: relative;
+  z-index: 1;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  margin-top: 8px;
+}
+
+.mini-palette-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 3px 6px;
+  border-radius: 999px;
+  box-shadow: inset 0 0 0 1px rgba(128, 128, 128, 0.3);
+
+  &.catapult {
+    background: #fff;
+
+    .d1 { background: #ffa1a1; }
+    .d2 { background: #96c1ff; }
+    .d3 { background: #b1d284; }
+  }
+
+  &.default-theme {
+    background: #fff;
+
+    .d1 { background: #c597ff; }
+    .d2 { background: #80da88; }
+    .d3 { background: #a1c9ff; }
+  }
+
+  &.dracula {
+    background: #282a36;
+
+    .d1 { background: #268bd2; }
+    .d2 { background: #50fa7b; }
+    .d3 { background: #bd93f9; }
+  }
+
+  &.monokai {
+    background: #272822;
+
+    .d1 { background: #66d9ef; }
+    .d2 { background: #a6e22e; }
+    .d3 { background: #ff4689; }
+  }
+}
+
+.mini-palette-dot {
+  display: inline-block;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+}
+
 // Unified Annotations preview illustration.
 .mini-annotations-frame {
   position: relative;

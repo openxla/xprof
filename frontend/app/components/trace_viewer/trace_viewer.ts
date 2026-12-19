@@ -5,7 +5,6 @@ import {
   AfterViewInit,
   ChangeDetectionStrategy,
   Component,
-  ElementRef,
   inject,
   Injector,
   OnDestroy,
@@ -48,6 +47,7 @@ import {
   getKernelViewerLink,
 } from 'org_xprof/frontend/app/common/utils/utils';
 import {
+  COLOR_PALETTE_ONBOARDING_STEP_ID,
   type EntrySelectedEventDetail,
   type EventsSelectedEventDetail,
   type SelectedEvent,
@@ -91,7 +91,6 @@ import {
   getTagsState,
 } from 'org_xprof/frontend/app/store/selectors';
 import {
-  COLOR_PALETTE_PROMPTED_STORAGE_KEY,
   COLOR_PALETTE_STORAGE_KEY,
   COLOR_PALETTES,
   CUSTOM_CALL_HLO_CATEGORY,
@@ -409,8 +408,6 @@ export class TraceViewer implements OnInit, AfterViewInit, OnDestroy {
   @ViewChild('featureFlagsDialog', {static: false})
   featureFlagsDialog!: TemplateRef<{}>;
 
-  @ViewChild('settingsButton') settingsButton!: ElementRef<HTMLButtonElement>;
-
   @ViewChild('filterInput', {static: false})
   filterInput?: FilterInput;
 
@@ -491,7 +488,6 @@ export class TraceViewer implements OnInit, AfterViewInit, OnDestroy {
   flowCategories: FlowCategory[] = [];
   allFlowCategories: FlowCategory[] = [];
   selectedFlowCategoryIds = new Set<number>();
-  showColorOnboarding = false;
 
   featureFlags: FeatureFlagWithValue[] = loadFeatureFlagsFromStorage();
 
@@ -914,7 +910,6 @@ export class TraceViewer implements OnInit, AfterViewInit, OnDestroy {
       }
       this.currentJsonUrl = '';
       this.update(this.navigationEvent);
-      this.setupColorOnboarding();
     } finally {
       this.isInitializing = false;
     }
@@ -2275,7 +2270,7 @@ export class TraceViewer implements OnInit, AfterViewInit, OnDestroy {
     }
   }
 
-  toggleSettings(tab: SettingsTab = SettingsTab.GENERAL): void {
+  toggleSettings(tab?: SettingsTab): void {
     // The settings dialog is modal and is only dismissed via Cancel or Save.
     if (this.settingsDialogRef) {
       return;
@@ -2308,13 +2303,19 @@ export class TraceViewer implements OnInit, AfterViewInit, OnDestroy {
     }
   }
 
-  openSettings(tab: SettingsTab = SettingsTab.GENERAL): void {
+  openSettings(tab?: SettingsTab): void {
+    const activeTourStep = this.container?.dismissFeatureOnboarding() ?? null;
+    const resolvedTab =
+      tab ??
+      (activeTourStep === COLOR_PALETTE_ONBOARDING_STEP_ID
+        ? SettingsTab.COLOR
+        : SettingsTab.GENERAL);
     if (this.settingsDialogRef) {
-      this.setSettingsTab(tab);
+      this.setSettingsTab(resolvedTab);
       return;
     }
 
-    this.activeSettingsTab = tab;
+    this.activeSettingsTab = resolvedTab;
     this.loadPresetPalettes();
     this.loadGeneralSettings();
     this.initialPanningSpeed = this.panningSpeed;
@@ -2453,54 +2454,10 @@ export class TraceViewer implements OnInit, AfterViewInit, OnDestroy {
 
   // END Support of color palettes selection
 
-  setupColorOnboarding() {
-    // Show onboarding coach mark for new color palette if not prompted yet
-    let prompted: string | null = null;
-    try {
-      prompted = window.localStorage.getItem(
-        COLOR_PALETTE_PROMPTED_STORAGE_KEY,
-      );
-    } catch {}
-    if (!prompted) {
-      const loadingStatusListener = (event: Event) => {
-        const customEvent = event as CustomEvent;
-        if (
-          customEvent.detail &&
-          customEvent.detail.status === TraceViewerV2LoadingStatus.IDLE
-        ) {
-          setTimeout(() => {
-            if (
-              !this.destroyed.isStopped &&
-              !this.container?.showFeatureOnboarding
-            ) {
-              this.showColorOnboarding = true;
-            }
-          }, 2000); // Delay 2 seconds after load complete
-          window.removeEventListener(
-            LOADING_STATUS_UPDATE_EVENT_NAME,
-            loadingStatusListener,
-          );
-        }
-      };
-      window.addEventListener(
-        LOADING_STATUS_UPDATE_EVENT_NAME,
-        loadingStatusListener,
-      );
+  onOnboardingAction(stepId: string): void {
+    if (stepId === COLOR_PALETTE_ONBOARDING_STEP_ID) {
+      this.openSettings(SettingsTab.COLOR);
     }
-  }
-  /**
-   * Whether the multi-step feature onboarding tour may appear. Suppresses the
-   * tour while the legacy color palette notice or the Settings dialog is open.
-   */
-  get canShowFeatureOnboarding(): boolean {
-    return !this.showColorOnboarding && !this.settingsDialogRef;
-  }
-
-  dismissColorOnboarding() {
-    this.showColorOnboarding = false;
-    try {
-      window.localStorage.setItem(COLOR_PALETTE_PROMPTED_STORAGE_KEY, 'true');
-    } catch {}
   }
 }
 function getHloNameAndModule(properties: SelectedEventProperty[]): {

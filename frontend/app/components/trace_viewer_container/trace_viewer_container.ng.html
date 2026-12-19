@@ -187,6 +187,9 @@
         <mat-icon fontSet="material-symbols-outlined" aria-hidden="true">help</mat-icon>
       </button>
       <trace-viewer-help-dialog></trace-viewer-help-dialog>
+      <button *ngIf="useTraceViewerV2 && enableFeatureOnboarding" type="button" mat-icon-button xprofButtonKeyboardActivation class="toolbar-action-btn trace-tour-button" [class.pulsing]="isTourButtonPulsing" [disabled]="showLoadingOverlay" (click)="replayFeatureOnboarding()" matTooltip="Take the tour" aria-label="Take the tour">
+        <mat-icon fontSet="material-symbols-outlined" aria-hidden="true">tour</mat-icon>
+      </button>
       <button *ngIf="useTraceViewerV2" type="button" mat-icon-button class="toolbar-action-btn shortcuts-guide-btn" (click)="openHelpDialog()" matTooltip="Keyboard shortcuts (?)" aria-label="Keyboard shortcuts">
         <mat-icon fontSet="material-symbols-outlined" aria-hidden="true">keyboard</mat-icon>
       </button>
@@ -554,7 +557,9 @@
   <feature-onboarding-tour
     [steps]="onboardingSteps"
     [open]="useTraceViewerV2 && enableFeatureOnboarding && showFeatureOnboarding"
-    (closed)="onFeatureOnboardingClosed()"
+    [replayAll]="isReplayOnboarding"
+    closeTargetSelector=".trace-tour-button"
+    (closed)="onFeatureOnboardingClosed($event)"
     (actionClick)="onFeatureOnboardingAction($event)">
   </feature-onboarding-tour>
 </div>

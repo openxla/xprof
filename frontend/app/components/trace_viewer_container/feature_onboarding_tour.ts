@@ -137,6 +137,8 @@ const SPOTLIGHT_RADIUS_PX = 12;
 const DEFAULT_SPOTLIGHT_PADDING_PX = 6;
 // Default track label column width (250px) plus divider margin.
 const DEFAULT_LABEL_COLUMN_WIDTH_PX = 258;
+/** Duration of the shrink-into-button closing animation in milliseconds. */
+export const ONBOARDING_CLOSE_DURATION_MS = 320;
 
 let nextTourInstanceId = 0;
 
@@ -459,7 +461,17 @@ export class FeatureOnboardingTour implements OnChanges, OnDestroy {
 
   @Input() steps: readonly FeatureOnboardingStep[] = [];
   @Input() open = false;
-  @Output() readonly closed = new EventEmitter<void>();
+  /** When true, replays all provided steps regardless of seen state. */
+  @Input() replayAll = false;
+  /** Selector of the host toolbar button the closing card shrinks into. */
+  @Input() closeTargetSelector = '';
+  /**
+   * Fires when closing starts (immediately for instant/reduced-motion closes,
+   * or at the start of the `ONBOARDING_CLOSE_DURATION_MS` shrink animation).
+   * Emits `true` for normal user dismissal (so the host can pulse its replay
+   * button) and `false` for instant action/dialog-triggered dismissal.
+   */
+  @Output() readonly closed = new EventEmitter<boolean>();
   @Output() readonly actionClick = new EventEmitter<FeatureOnboardingStep>();
 
   @ViewChild('tourRoot') tourRoot?: ElementRef<HTMLElement>;
@@ -469,6 +481,9 @@ export class FeatureOnboardingTour implements OnChanges, OnDestroy {
   currentIndex = 0;
   visible = false;
   hasMeasuredLayout = false;
+  closing = false;
+  closeTranslateX = 0;
+  closeTranslateY = 0;
 
   spotlightRect: SpotlightRect | null = null;
   backdropClipPath = '';
@@ -484,6 +499,7 @@ export class FeatureOnboardingTour implements OnChanges, OnDestroy {
   private openListenersAttached = false;
   private previousFocus: HTMLElement | null = null;
   private spotlightTargetEl: Element | null = null;
+  private closeTimer: ReturnType<typeof setTimeout> | null = null;
 
   get currentStep(): FeatureOnboardingStep | null {
     if (!this.visible || this.currentIndex >= this.activeSteps.length) {
@@ -509,12 +525,23 @@ export class FeatureOnboardingTour implements OnChanges, OnDestroy {
     return step.illustration ? [step.illustration] : [];
   }
 
+  /** Steps following the current index in the active session (used to resume replays). */
+  get remainingStepsAfterCurrent(): readonly FeatureOnboardingStep[] {
+    return this.activeSteps.slice(this.currentIndex + 1);
+  }
+
   ngOnChanges(changes: SimpleChanges): void {
-    if (changes['open'] || changes['steps']) {
+    if (changes['open'] || changes['steps'] || changes['replayAll']) {
       if (this.open) {
-        const unseen = filterUnseenOnboardingSteps(this.steps);
-        if (unseen.length > 0) {
-          const wasVisible = this.visible;
+        this.clearCloseTimer();
+        const wasVisible = this.visible && !this.closing;
+        this.closing = false;
+        this.closeTranslateX = 0;
+        this.closeTranslateY = 0;
+        const stepsToShow = this.replayAll
+          ? [...this.steps]
+          : filterUnseenOnboardingSteps(this.steps);
+        if (stepsToShow.length > 0) {
           if (!wasVisible) {
             this.previousFocus =
               document.activeElement instanceof HTMLElement
@@ -522,7 +549,7 @@ export class FeatureOnboardingTour implements OnChanges, OnDestroy {
                 : null;
             this.hasMeasuredLayout = false;
           }
-          this.activeSteps = unseen;
+          this.activeSteps = stepsToShow;
           this.currentIndex = 0;
           this.visible = true;
           this.cdRef.detectChanges();
@@ -540,7 +567,11 @@ export class FeatureOnboardingTour implements OnChanges, OnDestroy {
           this.activeSteps = [];
           this.hideFromExternalChange();
         }
-      } else {
+      } else if (!this.closing) {
+        // Deliberately defer hiding while `closing` is true: `closed` fires at
+        // the start of the shrink animation so the parent sets `open=false`
+        // immediately, and the close timer hides the card once the animation
+        // completes.
         this.hideFromExternalChange();
       }
     }
@@ -551,7 +582,14 @@ export class FeatureOnboardingTour implements OnChanges, OnDestroy {
   }
 
   private readonly onKeydown = (event: KeyboardEvent): void => {
-    if (!this.visible || event.defaultPrevented || event.isComposing) return;
+    if (
+      !this.visible ||
+      this.closing ||
+      event.defaultPrevented ||
+      event.isComposing
+    ) {
+      return;
+    }
     if (isEditableKeyboardEventTarget(event) || this.hasOtherOpenOverlay()) {
       return;
     }
@@ -590,7 +628,7 @@ export class FeatureOnboardingTour implements OnChanges, OnDestroy {
 
   private readonly onFocusIn = (event: FocusEvent): void => {
     const target = event.target;
-    if (!this.visible || !(target instanceof Node)) return;
+    if (!this.visible || this.closing || !(target instanceof Node)) return;
     if (
       this.hostEl.nativeElement.contains(target) ||
       this.spotlightTargetEl?.contains(target) ||
@@ -602,7 +640,7 @@ export class FeatureOnboardingTour implements OnChanges, OnDestroy {
   };
 
   private readonly onViewportMutated = (event?: Event): void => {
-    if (!this.visible) return;
+    if (!this.visible || this.closing) return;
     if (
       event &&
       (event.type === 'transitionend' || event.type === 'scroll') &&
@@ -676,6 +714,7 @@ export class FeatureOnboardingTour implements OnChanges, OnDestroy {
         passive: true,
       });
       window.addEventListener('transitionend', this.onViewportMutated);
+      document.addEventListener('fullscreenchange', this.onViewportMutated);
       if (typeof ResizeObserver !== 'undefined') {
         this.resizeObserver = new ResizeObserver(() => {
           this.onViewportMutated();
@@ -709,6 +748,7 @@ export class FeatureOnboardingTour implements OnChanges, OnDestroy {
       capture: true,
     });
     window.removeEventListener('transitionend', this.onViewportMutated);
+    document.removeEventListener('fullscreenchange', this.onViewportMutated);
     this.resizeObserver?.disconnect();
     this.resizeObserver = null;
   }
@@ -726,15 +766,20 @@ export class FeatureOnboardingTour implements OnChanges, OnDestroy {
   }
 
   private hideTourInternal(): void {
+    this.clearCloseTimer();
     this.hideTopLayerPopover();
     this.visible = false;
     this.hasMeasuredLayout = false;
     this.spotlightTargetEl = null;
+    this.closing = false;
+    this.closeTranslateX = 0;
+    this.closeTranslateY = 0;
     this.cancelLayoutPass();
     this.detachOpenListeners();
   }
 
   next(): void {
+    if (this.closing) return;
     const step = this.currentStep;
     if (!step) return;
     markOnboardingStepSeen(step.id, step.legacySeenKey, step.version);
@@ -751,7 +796,7 @@ export class FeatureOnboardingTour implements OnChanges, OnDestroy {
   }
 
   previous(): void {
-    if (!this.visible || this.isFirst) return;
+    if (!this.visible || this.closing || this.isFirst) return;
     this.currentIndex -= 1;
     this.cdRef.detectChanges();
     this.updateSpotlightAndLayout();
@@ -764,6 +809,7 @@ export class FeatureOnboardingTour implements OnChanges, OnDestroy {
   }
 
   triggerAction(): void {
+    if (this.closing) return;
     const step = this.currentStep;
     if (!step) return;
     this.dismissCurrentStep();
@@ -771,6 +817,7 @@ export class FeatureOnboardingTour implements OnChanges, OnDestroy {
   }
 
   skip(): void {
+    if (this.closing) return;
     for (const step of this.activeSteps) {
       markOnboardingStepSeen(step.id, step.legacySeenKey, step.version);
     }
@@ -784,6 +831,12 @@ export class FeatureOnboardingTour implements OnChanges, OnDestroy {
    */
   dismissCurrentStep(): string | null {
     if (!this.visible) return null;
+    if (this.closing) {
+      this.previousFocus = null;
+      this.hideTourInternal();
+      this.cdRef.markForCheck();
+      return null;
+    }
     const step = this.currentStep;
     if (step) {
       markOnboardingStepSeen(step.id, step.legacySeenKey, step.version);
@@ -791,14 +844,100 @@ export class FeatureOnboardingTour implements OnChanges, OnDestroy {
     this.previousFocus = null;
     this.hideTourInternal();
     this.cdRef.markForCheck();
-    this.closed.emit();
+    this.closed.emit(false);
     return step?.id ?? null;
   }
+
   private close(): void {
-    if (!this.visible) return;
-    this.hideTourInternal();
+    if (!this.visible || this.closing) return;
+    this.cancelLayoutPass();
+    const closeTarget = this.resolveCloseTarget();
+    const card = this.cardEl?.nativeElement;
+    const cardWidth = card?.offsetWidth ?? 0;
+    const cardHeight = card?.offsetHeight ?? 0;
+    const shouldAnimate =
+      !this.prefersReducedMotion() &&
+      closeTarget !== null &&
+      cardWidth > 0 &&
+      cardHeight > 0;
+
+    if (!shouldAnimate) {
+      this.hideTourInternal();
+      this.restoreFocusAfterClose(closeTarget?.element ?? null);
+      this.closed.emit(true);
+      this.cdRef.markForCheck();
+      return;
+    }
+
+    // Compute the shrink vector from the settled `cardLayout` coordinates and
+    // layout dimensions (not an in-flight `getBoundingClientRect()` during a
+    // 220 ms `left`/`top` transition) so the card lands accurately on the Tour
+    // button.
+    const targetRect = closeTarget.rect;
+    this.closeTranslateX = Math.round(
+      targetRect.left +
+        targetRect.width / 2 -
+        (this.cardLayout.left + cardWidth / 2),
+    );
+    this.closeTranslateY = Math.round(
+      targetRect.top +
+        targetRect.height / 2 -
+        (this.cardLayout.top + cardHeight / 2),
+    );
+    this.closing = true;
+    this.closed.emit(true);
+    this.cdRef.markForCheck();
+
+    const focusTarget = closeTarget.element;
+    this.clearCloseTimer();
+    this.closeTimer = setTimeout(() => {
+      this.closeTimer = null;
+      const active = document.activeElement;
+      const shouldRestoreFocus =
+        active === null ||
+        active === document.body ||
+        this.hostEl.nativeElement.contains(active);
+      this.hideTourInternal();
+      if (shouldRestoreFocus) {
+        this.restoreFocusAfterClose(focusTarget);
+      } else {
+        this.previousFocus = null;
+      }
+      this.cdRef.markForCheck();
+    }, ONBOARDING_CLOSE_DURATION_MS);
+  }
+
+  private restoreFocusAfterClose(closeTargetEl: HTMLElement | null): void {
+    if (closeTargetEl && closeTargetEl.isConnected) {
+      this.previousFocus = null;
+      closeTargetEl.focus({preventScroll: true});
+      return;
+    }
     this.restorePreviousFocus();
-    this.closed.emit();
+  }
+
+  private prefersReducedMotion(): boolean {
+    return (
+      typeof window.matchMedia === 'function' &&
+      window.matchMedia('(prefers-reduced-motion: reduce)').matches
+    );
+  }
+
+  private resolveCloseTarget(): {element: HTMLElement; rect: DOMRect} | null {
+    if (!this.closeTargetSelector) return null;
+    const root: ParentNode =
+      this.hostEl.nativeElement.closest('trace-viewer') ?? document;
+    const el = root.querySelector(this.closeTargetSelector);
+    if (!(el instanceof HTMLElement)) return null;
+    const rect = el.getBoundingClientRect();
+    return rect.width > 0 && rect.height > 0 ? {element: el, rect} : null;
+  }
+
+  private clearCloseTimer(): void {
+    if (this.closeTimer !== null) {
+      clearTimeout(this.closeTimer);
+      this.closeTimer = null;
+    }
   }
 
   private scheduleLayoutPass(): void {
@@ -806,7 +945,7 @@ export class FeatureOnboardingTour implements OnChanges, OnDestroy {
     this.ngZone.runOutsideAngular(() => {
       this.layoutRafId = window.requestAnimationFrame(() => {
         this.layoutRafId = null;
-        if (!this.visible) return;
+        if (!this.visible || this.closing) return;
         if (this.updateSpotlightAndLayout()) {
           this.ngZone.run(() => {
             this.cdRef.markForCheck();

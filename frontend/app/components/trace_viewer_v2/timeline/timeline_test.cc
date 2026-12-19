@@ -21412,6 +21412,34 @@ TEST(TimelineTest, MinimapKeepsOverviewOnEmptyZoomedRefetch) {
   EXPECT_EQ(restore_schedule_updates, 1);
 }
 
+TEST(TimelineTest, ShowTimeRangeEmitsViewportChangedWithoutPadding) {
+  ColorPalette palette = ColorPalette::Default();
+  Timeline timeline(palette);
+  timeline.set_data_time_range({0.0, 1000.0});
+  timeline.SetVisibleRange({0.0, 1000.0});
+
+  std::vector<EventData> viewport_events;
+  timeline.set_event_callback(
+      [&](absl::string_view type, const EventData& detail) {
+        if (type == kViewportChanged) {
+          viewport_events.push_back(detail);
+        }
+      });
+
+  timeline.ShowTimeRange({100.0, 400.0});
+  EXPECT_DOUBLE_EQ(timeline.visible_range_target().start(), 100.0);
+  EXPECT_DOUBLE_EQ(timeline.visible_range_target().end(), 400.0);
+  ASSERT_EQ(viewport_events.size(), 1);
+  const auto& range_obj = std::any_cast<const EventData&>(
+      viewport_events[0].at(std::string(kViewportChangedRange)));
+  EXPECT_DOUBLE_EQ(
+      std::any_cast<double>(range_obj.at(std::string(kViewportChangedMin))),
+      100.0);
+  EXPECT_DOUBLE_EQ(
+      std::any_cast<double>(range_obj.at(std::string(kViewportChangedMax))),
+      400.0);
+}
+
 TEST_F(RealTimelineImGuiFixture, MinimapDraggingSuppressesRefetchInDraw) {
   FlameChartTimelineData data;
   data.groups.push_back({.type = Group::Type::kFlame,

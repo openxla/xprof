@@ -546,6 +546,11 @@ declare global {
        * the history stack.
        */
       setViewHistoryEnabled?(enabled: boolean): void;
+      /**
+       * Smoothly navigates to `[startUs, endUs]` without extra padding and
+       * emits a viewport-changed event so host URL state stays in sync.
+       */
+      showTimeRange?(startUs: number, endUs: number): void;
     };
   };
 }

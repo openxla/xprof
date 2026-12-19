@@ -566,8 +566,8 @@ export class CommentsPanel {
   readonly sessionId = input('');
   /** What a new comment is anchored to, or null for the trace view itself. */
   readonly anchor = input<CommentAnchor | null>(null);
-  /** Emits the event a comment is anchored to when the user locates it. */
-  readonly locateEvent = output<CommentAnchorEvent>();
+  /** Emits the typed anchor of an annotation when the user locates it. */
+  readonly locateAnnotation = output<AnnotationAnchor>();
   readonly openCountChange = output<number>();
   readonly closePanel = output<void>();
 
@@ -689,8 +689,23 @@ export class CommentsPanel {
     ]);
   }
 
+  protected readonly visibleCommentItems = computed(() =>
+    this.visibleComments().map((thread) => {
+      const anchor = getThreadAnchor(thread);
+      return {
+        thread,
+        anchor,
+        chipLabel:
+          thread.anchorOp || (anchor ? formatAnnotationLabel(anchor) : ''),
+        chipIcon: anchor ? annotationAnchorIcon(anchor.kind) : undefined,
+      };
+    }),
+  );
+
   protected locate(thread: CommentThread): void {
-    if (thread.anchorEvent) this.locateEvent.emit(thread.anchorEvent);
+    const anchor = getThreadAnchor(thread);
+    if (!anchor) return;
+    this.locateAnnotation.emit(anchor);
   }
 
   protected toggleResolve(thread: CommentThread, event: Event): void {

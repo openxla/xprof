@@ -1,6 +1,6 @@
 <div class="comments-header">
   <div>
-    <div class="comments-title">Comments</div>
+    <div class="comments-title">Annotations</div>
     <div class="comments-sub">{{openCount()}} open</div>
   </div>
   <button
@@ -8,8 +8,8 @@
     class="comments-icon-btn"
     type="button"
     (click)="closePanel.emit()"
-    matTooltip="Close comments"
-    aria-label="Close comments">
+    matTooltip="Close annotations"
+    aria-label="Close annotations">
     <mat-icon aria-hidden="true">close</mat-icon>
   </button>
 </div>
@@ -18,8 +18,8 @@
   @if (!sessionId()) {
     <div class="comments-empty">
       <mat-icon class="comments-empty-icon" aria-hidden="true">chat_bubble_outline</mat-icon>
-      <div class="comments-empty-title">Comments are not available</div>
-      <div class="comments-muted">Comments are saved only in this browser. This trace has no session.</div>
+      <div class="comments-empty-title">Annotations are not available</div>
+      <div class="comments-muted">Annotations are saved only in this browser. This trace has no session.</div>
     </div>
   } @else {
     <div class="comments-composer">
@@ -27,11 +27,11 @@
       <textarea
         class="comments-input"
         rows="2"
-        placeholder="Add a comment on this event..."
+        placeholder="Add an annotation..."
         [ngModel]="draftText()"
         (ngModelChange)="draftText.set($event)"
         (keydown.enter)="onComposerEnter($event)"
-        aria-label="Add a comment"></textarea>
+        aria-label="Add an annotation"></textarea>
       <div class="comments-composer-foot">
         <span class="comments-muted">Enter to post · saved in this browser</span>
         <button
@@ -40,13 +40,13 @@
           type="button"
           [disabled]="!draftText().trim()"
           (click)="addComment()">
-          Comment
+          Add
         </button>
       </div>
     </div>
     @if (saveFailed()) {
       <div class="comments-warning" role="alert">
-        The comments could not be saved in this browser.
+        The annotations could not be saved in this browser.
       </div>
     }
 
@@ -61,7 +61,7 @@
           class="comments-filter-btn"
           type="button"
           [matMenuTriggerFor]="filterMenu"
-          [attr.aria-label]="'Filter comments: ' + (filter() === 'resolved' ? 'Resolved' : 'Open')">
+          [attr.aria-label]="'Filter annotations: ' + (filter() === 'resolved' ? 'Resolved' : 'Open')">
           <span>{{filter() === 'resolved' ? 'Resolved' : 'Open'}}</span>
           <mat-icon iconPositionEnd aria-hidden="true">arrow_drop_down</mat-icon>
         </button>
@@ -85,7 +85,8 @@
         </mat-menu>
       </div>
 
-      @for (thread of visibleComments(); track thread.id) {
+      @for (item of visibleCommentItems(); track item.thread.id) {
+        @let thread = item.thread;
         <div class="comments-card" [class.resolved]="thread.resolved">
           <div class="comments-card-head">
             <span class="comments-avatar" aria-hidden="true">{{thread.initials}}</span>
@@ -93,7 +94,7 @@
               <div class="comments-author">{{thread.author}}</div>
               <div class="comments-muted">{{timeAgo(thread.createdAtMs)}}</div>
             </div>
-            @if (thread.anchorEvent) {
+            @if (item.anchor) {
               <button
                 mat-icon-button
                 class="comments-icon-btn"
@@ -110,7 +111,7 @@
               type="button"
               (click)="toggleResolve(thread, $event)"
               [matTooltip]="thread.resolved ? 'Reopen' : 'Resolve'"
-              [attr.aria-label]="thread.resolved ? 'Reopen comment' : 'Resolve comment'">
+              [attr.aria-label]="thread.resolved ? 'Reopen annotation' : 'Resolve annotation'">
               <mat-icon aria-hidden="true">{{thread.resolved ? 'replay' : 'check_circle'}}</mat-icon>
             </button>
             <button
@@ -119,7 +120,7 @@
               type="button"
               (click)="deletingId.set(thread.id)"
               matTooltip="Delete"
-              aria-label="Delete comment">
+              aria-label="Delete annotation">
               <mat-icon aria-hidden="true">delete_outline</mat-icon>
             </button>
           </div>
@@ -127,7 +128,7 @@
           @if (deletingId() === thread.id) {
             <div class="comments-confirm" role="alert">
               <span class="comments-confirm-text">
-                Delete this comment{{thread.replies.length > 0 ? ' and its replies' : ''}}?
+                Delete this annotation{{thread.replies.length > 0 ? ' and its replies' : ''}}?
               </span>
               <button
                 mat-button
@@ -146,22 +147,28 @@
             </div>
           }
 
-          @if (thread.anchorOp) {
-            @if (thread.anchorEvent) {
+          @if (item.chipLabel) {
+            @if (item.anchor) {
               <button
                 class="comments-op-chip"
                 type="button"
                 matTooltip="Locate in trace"
-                [attr.aria-label]="'Locate ' + thread.anchorOp + ' in trace'"
+                [attr.aria-label]="'Locate ' + item.chipLabel + ' in trace'"
                 (click)="locate(thread)">
-                {{thread.anchorOp}}
+                <mat-icon
+                  class="comments-anchor-icon"
+                  fontSet="material-symbols-outlined"
+                  aria-hidden="true">{{item.chipIcon}}</mat-icon>
+                <span>{{item.chipLabel}}</span>
               </button>
             } @else {
-              <span class="comments-op-tag">{{thread.anchorOp}}</span>
+              <span class="comments-op-tag">{{item.chipLabel}}</span>
             }
           }
 
-          <div class="comments-text">{{thread.text}}</div>
+          @if (thread.text) {
+            <div class="comments-text">{{thread.text}}</div>
+          }
 
           @for (reply of thread.replies; track reply.id) {
             <div class="comments-reply">
@@ -211,13 +218,13 @@
         </div>
       } @empty {
         <div class="comments-empty">
-          {{filter() === 'resolved' ? 'No resolved comments.' : 'No open comments.'}}
+          {{filter() === 'resolved' ? 'No resolved annotations.' : 'No open annotations.'}}
         </div>
       }
     } @else {
       <div class="comments-empty">
         <mat-icon class="comments-empty-icon" aria-hidden="true">chat_bubble_outline</mat-icon>
-        <div class="comments-empty-title">No comments yet</div>
+        <div class="comments-empty-title">No annotations yet</div>
         <div class="comments-muted">Select an event on the trace and add a note above.</div>
       </div>
     }

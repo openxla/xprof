@@ -2819,6 +2819,13 @@ void Timeline::SetVisibleRange(const TimeRange& range, bool animate) {
   if (redraw_callback_) redraw_callback_();
 }
 
+void Timeline::ShowTimeRange(TimeRange range) {
+  if (data_time_range_.duration() <= 0.0) return;
+  ConstrainTimeRange(range);
+  SetVisibleRange(range, /*animate=*/true);
+  EmitViewportChanged(range);
+}
+
 bool Timeline::IsValidViewRange(const TimeRange& range) {
   return std::isfinite(range.start()) && std::isfinite(range.end()) &&
          range.duration() > 0.0;

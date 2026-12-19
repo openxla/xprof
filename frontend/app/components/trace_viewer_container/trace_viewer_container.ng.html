@@ -244,7 +244,7 @@
             <comments-panel
               [sessionId]="commentsSessionId"
               [anchor]="commentAnchor"
-              (locateEvent)="revealEvent($event)"
+              (locateAnnotation)="locateAnnotation($event)"
               (openCountChange)="setOpenCommentCount($event)"
               (closePanel)="activeRightSidePanelTabChange.emit(null)">
             </comments-panel>

@@ -51,6 +51,7 @@ import {
   MouseModeStatusConfig,
 } from 'org_xprof/frontend/app/components/trace_viewer_v2/shortcuts';
 import {
+  type AnnotationAnchor,
   type CommentAnchor,
   CommentsPanel,
   loadOpenCommentCount,
@@ -163,7 +164,7 @@ const SETTINGS_BUTTON_SELECTOR = 'button[aria-label="Settings"]';
 const COMMENTS_TAB: RightSidePanelTab = {
   id: COMMENTS_TAB_ID,
   icon: 'chat_bubble_outline',
-  label: 'Comments',
+  label: 'Annotations',
   badgeCount: 0,
   badgeTone: 'info',
 };
@@ -1046,6 +1047,59 @@ export class TraceViewerContainer
     this.traceViewerModule?.application
       ?.instance()
       ?.revealEvent?.(-1, event.name, event.startUs, event.durationUs);
+  }
+
+  /** Navigates the timeline to the target described by `anchor`. */
+  locateAnnotation(anchor: AnnotationAnchor): void {
+    switch (anchor.kind) {
+      case 'event':
+        this.revealEvent(anchor.event);
+        return;
+      case 'flow':
+        this.revealEvent(
+          anchor.direction === 'incoming' ? anchor.fromEvent : anchor.toEvent,
+        );
+        return;
+      case 'detail_field':
+        this.revealEvent(anchor.event);
+        return;
+      case 'view': {
+        const start = Math.min(anchor.startUs, anchor.endUs);
+        const end = Math.max(anchor.startUs, anchor.endUs);
+        const app = this.traceViewerModule?.application?.instance?.();
+        if (app?.showTimeRange) {
+          app.showTimeRange(start, end);
+        } else {
+          app?.setVisibleRange?.(start, end);
+        }
+        return;
+      }
+      case 'time_range':
+      case 'region': {
+        const start = Math.min(anchor.startUs, anchor.endUs);
+        const end = Math.max(anchor.startUs, anchor.endUs);
+        const pad = Math.max((end - start) * 0.15, 1);
+        this.traceViewerModule?.application
+          ?.instance()
+          ?.setVisibleRange?.(start - pad, end + pad);
+        return;
+      }
+      case 'bookmark':
+      case 'counter': {
+        const halfWindow = 500;
+        this.traceViewerModule?.application
+          ?.instance()
+          ?.setVisibleRange?.(
+            anchor.timeUs - halfWindow,
+            anchor.timeUs + halfWindow,
+          );
+        return;
+      }
+      default: {
+        const exhaustive: never = anchor;
+        return exhaustive;
+      }
+    }
   }
 
   @Input() set rawEvents(data: RawEventItem[] | null | undefined) {
@@ -2105,10 +2159,11 @@ export class TraceViewerContainer
     if (this.rightSidePanelEnabled && Boolean(this.commentsSessionId)) {
       steps.push({
         id: 'right_side_panel',
-        eyebrow: 'Right Side Panel',
+        version: 2,
+        eyebrow: 'Annotations',
         isNew: true,
-        title: 'Right Side Panel & Comments',
-        body: 'Use the companion rail on the right to open the Comments panel and pin local notes (saved in this browser) to trace events.',
+        title: 'Right Side Panel & Annotations',
+        body: 'Use the companion rail on the right to open the Annotations panel and pin local notes (saved in this browser) to trace events.',
         placement: 'left',
         targetSelector: `.rsp-rail-btn[data-tab-id="${COMMENTS_TAB_ID}"]`,
         spotlightPadding: 8,

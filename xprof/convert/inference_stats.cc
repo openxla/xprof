@@ -134,6 +134,12 @@ void MaxOfOptional(std::optional<int64_t>& max, std::optional<int64_t> value) {
     max = std::max(max, value);
 }
 
+// Clamps to 0 when `start_ps < reference_ps` so unsigned picosecond subtraction
+// cannot underflow.
+uint64_t NonNegativeDelayPs(uint64_t start_ps, uint64_t reference_ps) {
+  return start_ps >= reference_ps ? start_ps - reference_ps : 0;
+}
+
 // Helper functions to set timestamps in RequestEvents.
 void UpdateTsBatchSchedule(int64_t group_id, int64_t value,
                            RequestEvents* events) {
@@ -956,19 +962,21 @@ void GenerateRequestAndBatchDelay(RequestEventsMap* request_events_map,
       if (!batch_events) continue;
       const tensorflow::profiler::BatchDetail* batch_detail =
           &batch_events->batch_detail_proto;
-      if (!first_batch_detail || (first_batch_detail->has_start_time_ps() >
-                                  batch_detail->has_start_time_ps())) {
+      if (batch_detail->has_start_time_ps() &&
+          (!first_batch_detail || first_batch_detail->start_time_ps() >
+                                      batch_detail->start_time_ps())) {
         first_batch_detail = batch_detail;
       }
-      if (!last_batch_detail || (last_batch_detail->has_end_time_ps() <
-                                 batch_detail->has_end_time_ps())) {
+      if (batch_detail->has_end_time_ps() &&
+          (!last_batch_detail ||
+           last_batch_detail->end_time_ps() < batch_detail->end_time_ps())) {
         last_batch_detail = batch_detail;
       }
     }
     if (first_batch_detail) {
       request_event.batching_request_delay_ps =
-          first_batch_detail->start_time_ps() -
-          request_event.request_timespan.begin_ps();
+          NonNegativeDelayPs(first_batch_detail->start_time_ps(),
+                             request_event.request_timespan.begin_ps());
     }
     if (last_batch_detail && request_event.request_timespan.end_ps() <
                                  last_batch_detail->end_time_ps()) {
@@ -994,9 +1002,9 @@ void GenerateRequestAndBatchDelay(RequestEventsMap* request_events_map,
       }
     }
     if (first_request_events) {
-      batch_detail.set_batch_delay_ps(
-          batch_detail.start_time_ps() -
-          first_request_events->request_timespan.begin_ps());
+      batch_detail.set_batch_delay_ps(NonNegativeDelayPs(
+          batch_detail.start_time_ps(),
+          first_request_events->request_timespan.begin_ps()));
     }
   }
 }

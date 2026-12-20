@@ -682,12 +682,18 @@ function syncCanvasAnchors<
   const transformed = options?.transformCurrent
     ? options.transformCurrent(current)
     : current;
-  const kept = transformed.filter((thread) => {
-    if (thread.resolved) return true;
+  const kept = transformed.flatMap((thread) => {
+    if (thread.resolved) return [thread];
     const anchor = getThreadAnchor(thread);
-    if (!isAnchor(anchor)) return true;
-    if (thread.text || thread.replies.length > 0) return true;
-    return normalizedAnchors.some((item) => anchorsMatch(anchor, item));
+    if (!isAnchor(anchor)) return [thread];
+    if (normalizedAnchors.some((item) => anchorsMatch(anchor, item))) {
+      return [thread];
+    }
+    // Closing a noted canvas mark resolves its thread so a reload does not
+    // resurrect it; Reopen restores the mark onto the canvas.
+    return thread.text || thread.replies.length > 0
+      ? [{...thread, resolved: true}]
+      : [];
   });
   const added: CommentThread[] = [];
   for (const anchor of normalizedAnchors) {
@@ -810,7 +816,9 @@ export function syncCanvasTimeRanges(
 export function syncCanvasBookmarksWithResult(
   sessionId: string,
   bookmarks: readonly CanvasBookmarkInput[],
-  options?: {readonly beforeThreads?: readonly CommentThread[]},
+  options?: {
+    readonly beforeThreads?: readonly CommentThread[];
+  },
 ): CanvasSyncResult {
   const normalized: BookmarkAnnotationAnchor[] = bookmarks
     .filter((b) => Number.isFinite(b.timeUs))
@@ -823,7 +831,9 @@ export function syncCanvasBookmarksWithResult(
     normalized,
     (a): a is BookmarkAnnotationAnchor => a?.kind === 'bookmark',
     bookmarksMatch,
-    {beforeThreads: options?.beforeThreads},
+    {
+      beforeThreads: options?.beforeThreads,
+    },
   );
 }
 

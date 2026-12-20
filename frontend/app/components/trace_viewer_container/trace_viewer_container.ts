@@ -54,7 +54,9 @@ import {
   type AnnotationAnchor,
   type CommentAnchor,
   CommentsPanel,
+  getThreadAnchor,
   loadOpenCommentCount,
+  loadStoredComments,
   type ResizedCanvasRange,
   syncCanvasBookmarksWithResult,
   syncCanvasTimeRangesWithResult,
@@ -1211,6 +1213,33 @@ export class TraceViewerContainer
     }
   }
 
+  /**
+   * Restores open time-range and bookmark annotations for the active session
+   * onto the WASM canvas once per dataset load (on first `STREAMING_DATA` or
+   * `IDLE`).
+   */
+  private restoreCanvasAnnotations(): void {
+    if (
+      !this.rightSidePanelEnabled ||
+      !this.commentsSessionId ||
+      !this.datasetReadyForAnnotationRestore
+    ) {
+      return;
+    }
+    const app = this.traceViewerModule?.application?.instance();
+    if (!app) return;
+    if (this.restoredAnnotationsSessionId === this.commentsSessionId) return;
+    this.restoredAnnotationsSessionId = this.commentsSessionId;
+    for (const thread of loadStoredComments(this.commentsSessionId)) {
+      if (thread.resolved) continue;
+      const anchor = getThreadAnchor(thread);
+      if (anchor?.kind === 'time_range') {
+        app.restoreSelectedTimeRange?.(anchor.startUs, anchor.endUs);
+      } else if (anchor?.kind === 'bookmark') {
+        app.restoreBookmark?.(anchor.timeUs);
+      }
+    }
+  }
   @Input() set rawEvents(data: RawEventItem[] | null | undefined) {
     this.rawEventsDataSource.data = data ?? [];
   }
@@ -1243,6 +1272,8 @@ export class TraceViewerContainer
   protected commentAnchor: CommentAnchor | null = null;
   /** Bumped when canvas edits update stored annotations outside the panel. */
   protected annotationsRevision = 0;
+  private restoredAnnotationsSessionId = '';
+  private datasetReadyForAnnotationRestore = false;
   private openCommentCount = 0;
 
   get isRightSidePanelOpen(): boolean {
@@ -1618,6 +1649,10 @@ export class TraceViewerContainer
       // `currentMouseMode`.
       this.currentMouseMode = loadSavedMouseMode();
     }
+    if (changes['traceViewerModule']) {
+      this.restoredAnnotationsSessionId = '';
+      this.datasetReadyForAnnotationRestore = false;
+    }
     if (
       this.useTraceViewerV2 &&
       (isEnteringV2 || changes['traceViewerModule'])
@@ -1705,12 +1740,21 @@ export class TraceViewerContainer
       // which includes comments that it could not store.
       changes['activeRightSidePanelTab']?.previousValue === COMMENTS_TAB_ID
     ) {
+      if (changes['commentsSessionId']) {
+        this.restoredAnnotationsSessionId = '';
+        // Wait for the new session's dataset load to reach STREAMING_DATA or
+        // IDLE before painting its annotations onto the canvas.
+        this.datasetReadyForAnnotationRestore = false;
+      }
       // Comments are only read from storage while the panel is enabled.
       this.setOpenCommentCount(
         this.rightSidePanelEnabled
           ? loadOpenCommentCount(this.commentsSessionId)
           : 0,
       );
+      if (changes['rightSidePanelEnabled'] && this.rightSidePanelEnabled) {
+        this.restoreCanvasAnnotations();
+      }
     }
     if (changes['selectedEvent']) {
       this.commentAnchor = toCommentAnchor(this.selectedEvent);
@@ -1943,20 +1987,36 @@ export class TraceViewerContainer
     if (event.detail.status === TraceViewerV2LoadingStatus.IDLE) {
       this.canvasShowsPreviousSession = false;
       const app = this.traceViewerModule?.application?.instance?.();
-      const hasLoadedDataset =
+      this.hasReachedIdle =
         typeof app?.getDataTimeRange !== 'function' ||
         app.getDataTimeRange() !== undefined;
-      this.hasReachedIdle = hasLoadedDataset;
+      const hasLoadedDataset =
+        app != null &&
+        (typeof app.getDataTimeRange !== 'function' ||
+          app.getDataTimeRange() !== undefined);
+      if (hasLoadedDataset) {
+        this.datasetReadyForAnnotationRestore = true;
+        this.restoreCanvasAnnotations();
+      } else {
+        this.datasetReadyForAnnotationRestore = false;
+        this.restoredAnnotationsSessionId = '';
+      }
       this.maybeTriggerFeatureOnboarding();
     } else if (
       event.detail.status === TraceViewerV2LoadingStatus.STREAMING_DATA
     ) {
+      // Restore as soon as the first frame becomes interactive so edits made
+      // during progressive streaming cannot wipe saved unnoted annotations.
       this.canvasShowsPreviousSession = false;
+      this.datasetReadyForAnnotationRestore = true;
+      this.restoreCanvasAnnotations();
     } else {
       if (this.showFeatureOnboarding) {
         this.hasTriggeredFeatureOnboarding = false;
       }
       this.hasReachedIdle = false;
+      this.datasetReadyForAnnotationRestore = false;
+      this.restoredAnnotationsSessionId = '';
       this.showFeatureOnboarding = false;
       this.isReplayOnboarding = false;
       this.resumeTourAfterSettings = false;
@@ -1980,6 +2040,7 @@ export class TraceViewerContainer
     ) {
       return;
     }
+    if (this.restoredAnnotationsSessionId !== this.commentsSessionId) return;
     const result = syncCanvasTimeRangesWithResult(
       this.commentsSessionId,
       e.detail.ranges,
@@ -2000,6 +2061,7 @@ export class TraceViewerContainer
     ) {
       return;
     }
+    if (this.restoredAnnotationsSessionId !== this.commentsSessionId) return;
     const result = syncCanvasBookmarksWithResult(
       this.commentsSessionId,
       e.detail.bookmarks,

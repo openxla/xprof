@@ -55,6 +55,7 @@ import {
   type CommentAnchor,
   type CommentAnchorEvent,
   CommentsPanel,
+  type CounterAnnotationAnchor,
   formatAnnotationLabel,
   getThreadAnchor,
   loadOpenCommentCount,
@@ -185,6 +186,32 @@ const COMMENTS_TAB: RightSidePanelTab = {
 function toCommentAnchor(
   event: SelectedEvent | null | undefined,
 ): CommentAnchor | null {
+  if (event?.isCounter) {
+    const startUs = event.startUs;
+    const counterValue = event.counterValue;
+    if (
+      typeof startUs !== 'number' ||
+      !Number.isFinite(startUs) ||
+      typeof counterValue !== 'number' ||
+      !Number.isFinite(counterValue)
+    ) {
+      return null;
+    }
+    const anchor: CounterAnnotationAnchor = {
+      kind: 'counter',
+      name: event.name,
+      timeUs: startUs,
+      value: counterValue,
+      valueFormatted: event.counterValueFormatted ?? String(counterValue),
+      ...(typeof event.pid === 'number' && Number.isFinite(event.pid)
+        ? {pid: event.pid}
+        : {}),
+    };
+    return {
+      label: formatAnnotationLabel(anchor),
+      annotation: anchor,
+    };
+  }
   // Only a single timeline event has a time. A selection of several events
   // does not, and a comment on it is anchored to the trace view instead.
   if (
@@ -1399,13 +1426,26 @@ export class TraceViewerContainer
         return;
       }
       case 'counter': {
-        const halfWindow = 500;
-        this.traceViewerModule?.application
-          ?.instance()
-          ?.setVisibleRange?.(
-            anchor.timeUs - halfWindow,
-            anchor.timeUs + halfWindow,
-          );
+        const app = this.traceViewerModule?.application?.instance();
+        const revealed =
+          app?.revealCounterSample !== undefined
+            ? app.revealCounterSample(
+                anchor.name,
+                anchor.timeUs,
+                anchor.pid ?? -1,
+              )
+            : false;
+        if (!revealed) {
+          if (app?.focusTimeRange !== undefined) {
+            app.focusTimeRange(anchor.timeUs, anchor.timeUs);
+          } else {
+            const halfWindow = 500;
+            app?.setVisibleRange?.(
+              anchor.timeUs - halfWindow,
+              anchor.timeUs + halfWindow,
+            );
+          }
+        }
         return;
       }
       default: {
@@ -2753,9 +2793,15 @@ export class TraceViewerContainer
         eyebrow: 'Annotations',
         isNew: true,
         title: 'Right Side Panel & Annotations',
-        body: bookmarksEnabled
-          ? 'Use the companion rail on the right to open the Annotations panel and keep local notes (saved in this browser) on events, time ranges, and bookmarks.'
-          : 'Use the companion rail on the right to open the Annotations panel and keep local notes (saved in this browser) on events and time ranges.',
+        body: 'Open the Annotations panel to keep local notes (saved in this browser) and jump back to any spot in the trace:',
+        details: [
+          bookmarksEnabled
+            ? 'Time ranges and bookmarks appear automatically, stay two-way synced, and restore on reload.'
+            : 'Time ranges appear automatically, stay two-way synced, and restore on reload.',
+          'Anchor notes to events, box-selected regions, counter samples, or the current view.',
+          'Hover flow/details rows or highlight JSON text in Event details to annotate them.',
+        ],
+        illustration: 'annotations',
         placement: 'left',
         targetSelector: `.rsp-rail-btn[data-tab-id="${COMMENTS_TAB_ID}"]`,
         spotlightPadding: 8,

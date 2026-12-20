@@ -299,7 +299,7 @@
                           [class.is-sticky]="isJsonTitleStuck">
                           <span>Event details</span>
                           <button
-                            *ngIf="selectedJsonSnippet && rightSidePanelEnabled && commentsSessionId"
+                            *ngIf="selectedJsonSnippet && rightSidePanelEnabled && commentsSessionId && !selectedEvent?.isCounter"
                             type="button"
                             xprofButtonKeyboardActivation
                             class="annotate-json-selection-btn"
@@ -426,7 +426,7 @@
                             <mat-icon>{{isStackTraceCollapsed ? 'keyboard_arrow_down' : 'keyboard_arrow_up'}}</mat-icon>
                           </button>
                           <button
-                            *ngIf="rightSidePanelEnabled && commentsSessionId"
+                            *ngIf="rightSidePanelEnabled && commentsSessionId && !selectedEvent?.isCounter"
                             type="button"
                             xprofButtonKeyboardActivation
                             class="annotate-row-btn"
@@ -457,7 +457,7 @@
                           {{flow.name}}<span *ngIf="flow.startUsFormatted" class="flow-event-timestamp"> ({{flow.startUsFormatted}})</span>
                         </span>
                         <button
-                          *ngIf="rightSidePanelEnabled && commentsSessionId"
+                          *ngIf="rightSidePanelEnabled && commentsSessionId && !selectedEvent?.isCounter"
                           type="button"
                           xprofButtonKeyboardActivation
                           class="annotate-row-btn"
@@ -484,7 +484,7 @@
                           {{flow.name}}<span *ngIf="flow.startUsFormatted" class="flow-event-timestamp"> ({{flow.startUsFormatted}})</span>
                         </span>
                         <button
-                          *ngIf="rightSidePanelEnabled && commentsSessionId"
+                          *ngIf="rightSidePanelEnabled && commentsSessionId && !selectedEvent?.isCounter"
                           type="button"
                           xprofButtonKeyboardActivation
                           class="annotate-row-btn"

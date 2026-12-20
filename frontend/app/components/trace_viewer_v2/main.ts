@@ -573,6 +573,13 @@ declare global {
        * without emitting change events.
        */
       removeBookmark?(timeUs: number): boolean;
+      /**
+       * Reveals and selects the nearest counter sample on the matching track.
+       * Pass a negative integer `pid` (e.g. `-1`) to match any process;
+       * non-finite or fractional `pid` values return `false`. Returns `true`
+       * when either selected immediately or deferred during incremental loading.
+       */
+      revealCounterSample?(name: string, timeUs: number, pid: number): boolean;
     };
   };
 }

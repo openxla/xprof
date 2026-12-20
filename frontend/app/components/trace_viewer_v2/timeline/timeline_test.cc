@@ -6253,6 +6253,653 @@ TEST_F(RealTimelineImGuiFixture,
       std::any_cast<double>(received.at(std::string(kEventSelectedPid))), 3.0);
 }
 
+TEST_F(RealTimelineImGuiFixture,
+       RevealCounterSampleExpandsParentSelectsNearestSampleAndMatchesPid) {
+  EventData received;
+  int received_count = 0;
+  timeline_.set_event_callback(
+      [&](absl::string_view type, const EventData& data) {
+        if (type == kEventSelected) {
+          received = data;
+          ++received_count;
+        }
+      });
+
+  FlameChartTimelineData data;
+  data.groups.push_back({.type = Group::Type::kFlame,
+                         .name = "TPU:0",
+                         .start_level = 0,
+                         .nesting_level = 1,
+                         .expanded = false,
+                         .pid = 1});
+  data.groups.push_back({.type = Group::Type::kCounter,
+                         .name = "HBM Usage",
+                         .start_level = 1,
+                         .nesting_level = 2,
+                         .expanded = true,
+                         .pid = 1});
+  data.groups.push_back({.type = Group::Type::kFlame,
+                         .name = "TPU:1",
+                         .start_level = 2,
+                         .nesting_level = 1,
+                         .expanded = false,
+                         .pid = 2});
+  data.groups.push_back({.type = Group::Type::kCounter,
+                         .name = "HBM Usage",
+                         .start_level = 3,
+                         .nesting_level = 2,
+                         .expanded = true,
+                         .pid = 2});
+  data.level_offsets = {0, 0, 0, 0, 0};
+  CounterData c1;
+  c1.timestamps = {10.0, 100.0};
+  c1.values = {1.0, 2.0};
+  c1.min_value = 0.0;
+  c1.max_value = 2.0;
+  data.counter_data_by_group_index[1] = std::move(c1);
+  CounterData c2;
+  c2.timestamps = {500.0, 1000.0, 1000.0, 1500.0};
+  c2.values = {10.0, 20.0, 25.0, 30.0};
+  c2.min_value = 0.0;
+  c2.max_value = 30.0;
+  data.counter_data_by_group_index[3] = std::move(c2);
+
+  timeline_.set_incremental_fetch_enabled(false);
+  timeline_.set_is_incremental_loading(false);
+  timeline_.SetTimelineData(std::move(data));
+  timeline_.set_data_time_range({0.0, 2000.0});
+  timeline_.SetVisibleRange({0.0, 400.0});
+  SimulateFrame();
+
+  EXPECT_FALSE(timeline_.RevealCounterSample("Missing", 500.0));
+  EXPECT_FALSE(timeline_.RevealCounterSample(
+      "HBM Usage", std::numeric_limits<double>::quiet_NaN()));
+  // Exact pid mismatch does not silently fall back to another process's track.
+  EXPECT_FALSE(timeline_.RevealCounterSample("HBM Usage", 500.0,
+                                             /*pid=*/ProcessId{99}));
+  EXPECT_TRUE(timeline_.RevealCounterSample("HBM Usage", 1000.0,
+                                            /*pid=*/ProcessId{2}));
+
+  EXPECT_EQ(timeline_.selected_group_index(), 3);
+  // Picks the last sample on duplicate timestamps, matching DrawCounterTooltip.
+  EXPECT_EQ(timeline_.selected_counter_index(), 2);
+  EXPECT_TRUE(timeline_.timeline_data().groups[2].expanded);
+  EXPECT_FALSE(timeline_.timeline_data().groups[0].expanded);
+  EXPECT_EQ(received_count, 1);
+  EXPECT_DOUBLE_EQ(
+      std::any_cast<double>(received.at(std::string(kEventSelectedStart))),
+      1000.0);
+  EXPECT_DOUBLE_EQ(std::any_cast<double>(
+                       received.at(std::string(kEventSelectedCounterValue))),
+                   25.0);
+  // Viewport centers around the revealed sample (keeping 400 us width).
+  EXPECT_DOUBLE_EQ(timeline_.visible_range_target().start(), 800.0);
+  EXPECT_DOUBLE_EQ(timeline_.visible_range_target().end(), 1200.0);
+
+  // Run frames so ProcessPendingScroll runs without crashing or clipping.
+  SimulateFrame();
+  SimulateFrame();
+  EXPECT_GE(timeline_.last_scroll_y_for_test(), 0.0f);
+}
+
+// Builds a collapsed process whose Usage counter has two samples. The sample
+// at 800 us has value `late_value`.
+FlameChartTimelineData MakeCounterRevealData(double late_value) {
+  FlameChartTimelineData data;
+  data.groups.push_back({.type = Group::Type::kFlame,
+                         .name = "Device",
+                         .nesting_level = kProcessNestingLevel,
+                         .expanded = false,
+                         .has_children = true});
+  data.groups.push_back({.type = Group::Type::kCounter,
+                         .name = "Usage",
+                         .nesting_level = kThreadNestingLevel,
+                         .expanded = true});
+  CounterData& counter = data.counter_data_by_group_index[1];
+  counter.timestamps = {100.0, 800.0};
+  counter.values = {1.0, late_value};
+  return data;
+}
+
+TEST_F(RealTimelineImGuiFixture,
+       RevealCounterSampleKeepsNewerSelectionFromViewportCallback) {
+  timeline_.set_incremental_fetch_enabled(false);
+  timeline_.SetTimelineData(MakeCounterRevealData(/*late_value=*/2.0));
+  timeline_.set_data_time_range({0.0, 1000.0});
+  timeline_.SetVisibleRange({0.0, 200.0});
+  std::vector<double> selected_times;
+  bool redirected = false;
+  timeline_.set_event_callback(
+      [this, &redirected, &selected_times](absl::string_view type,
+                                           const EventData& event) {
+        if (type == kViewportChanged && !redirected) {
+          redirected = true;
+          timeline_.RevealCounterSample("Usage", 100.0);
+        } else if (type == kEventSelected) {
+          selected_times.push_back(std::any_cast<double>(
+              event.at(std::string(kEventSelectedStart))));
+        }
+      });
+
+  EXPECT_TRUE(timeline_.RevealCounterSample("Usage", 800.0));
+
+  EXPECT_EQ(timeline_.selected_counter_index(), 0);
+  EXPECT_THAT(selected_times, ElementsAre(100.0));
+}
+
+TEST_F(RealTimelineImGuiFixture,
+       RevealCounterSampleEmitsOnceForNestedRevealOfSameSample) {
+  timeline_.set_incremental_fetch_enabled(false);
+  timeline_.SetTimelineData(MakeCounterRevealData(/*late_value=*/2.0));
+  timeline_.set_data_time_range({0.0, 1000.0});
+  int selections = 0;
+  bool repeated = false;
+  timeline_.set_event_callback(
+      [this, &selections, &repeated](absl::string_view type, const EventData&) {
+        if (type == kViewportChanged && !repeated) {
+          repeated = true;
+          timeline_.RevealCounterSample("Usage", 800.0);
+        } else if (type == kEventSelected) {
+          ++selections;
+        }
+      });
+
+  EXPECT_TRUE(timeline_.RevealCounterSample("Usage", 800.0));
+
+  EXPECT_TRUE(repeated);
+  EXPECT_EQ(selections, 1);
+}
+
+TEST_F(RealTimelineImGuiFixture,
+       RevealCounterSampleUsesRestoredSampleAfterViewportReload) {
+  timeline_.set_incremental_fetch_enabled(false);
+  timeline_.SetTimelineData(MakeCounterRevealData(/*late_value=*/2.0));
+  timeline_.set_data_time_range({0.0, 1000.0});
+  timeline_.SetVisibleRange({0.0, 200.0});
+  std::vector<double> selected_values;
+  bool reloaded = false;
+  timeline_.set_event_callback(
+      [this, &reloaded, &selected_values](absl::string_view type,
+                                          const EventData& event) {
+        if (type == kViewportChanged && !reloaded) {
+          reloaded = true;
+          // A narrower window keeps the selected sample at a new index.
+          FlameChartTimelineData slice =
+              MakeCounterRevealData(/*late_value=*/9.0);
+          CounterData& counter = slice.counter_data_by_group_index[1];
+          counter.timestamps.erase(counter.timestamps.begin());
+          counter.values.erase(counter.values.begin());
+          timeline_.SetTimelineData(std::move(slice));
+        } else if (type == kEventSelected) {
+          selected_values.push_back(std::any_cast<double>(
+              event.at(std::string(kEventSelectedCounterValue))));
+        }
+      });
+
+  EXPECT_TRUE(timeline_.RevealCounterSample("Usage", 800.0));
+
+  EXPECT_EQ(timeline_.selected_counter_index(), 0);
+  EXPECT_THAT(selected_values, ElementsAre(9.0));
+}
+
+TEST_F(RealTimelineImGuiFixture,
+       RevealCounterSampleKeepsSelectionWhenNestedFetchIsCancelled) {
+  timeline_.set_incremental_fetch_enabled(true);
+  timeline_.set_full_trace_loaded(false);
+  timeline_.set_is_incremental_loading(false);
+  timeline_.SetTimelineData(MakeCounterRevealData(/*late_value=*/2.0));
+  timeline_.set_data_time_range({0.0, 1000.0});
+  timeline_.SetVisibleRange({0.0, 200.0});
+  timeline_.set_last_fetch_request_range({0.0, 300.0});
+  timeline_.set_expanded_states_changed_callback(
+      [this](const ExpandedStateMap&) {
+        timeline_.RevealCounterSample("Usage", 800.0);
+      });
+  std::vector<double> selected_times;
+  timeline_.set_event_callback(
+      [&selected_times](absl::string_view type, const EventData& event) {
+        if (type == kEventSelected) {
+          selected_times.push_back(std::any_cast<double>(
+              event.at(std::string(kEventSelectedStart))));
+        }
+      });
+
+  EXPECT_TRUE(timeline_.RevealCounterSample("Usage", 100.0));
+  EXPECT_DOUBLE_EQ(timeline_.visible_range_target().center(), 800.0);
+  timeline_.CancelPendingRefetch();
+
+  EXPECT_EQ(timeline_.selected_counter_index(), 0);
+  EXPECT_THAT(selected_times, ElementsAre(100.0));
+}
+
+TEST_F(RealTimelineImGuiFixture,
+       RevealCounterSampleStopsWhenExpansionResetsDataset) {
+  timeline_.set_incremental_fetch_enabled(false);
+  timeline_.SetTimelineData(MakeCounterRevealData(/*late_value=*/2.0));
+  timeline_.set_data_time_range({0.0, 1000.0});
+  timeline_.set_expanded_states_changed_callback(
+      [this](const ExpandedStateMap&) { timeline_.ResetForNewDataset(); });
+  int selections = 0;
+  timeline_.set_event_callback(
+      [&selections](absl::string_view type, const EventData&) {
+        if (type == kEventSelected) ++selections;
+      });
+
+  EXPECT_TRUE(timeline_.RevealCounterSample("Usage", 800.0));
+
+  EXPECT_THAT(timeline_.timeline_data().groups, IsEmpty());
+  EXPECT_EQ(timeline_.selected_counter_index(), -1);
+  EXPECT_EQ(selections, 0);
+}
+
+TEST_F(RealTimelineImGuiFixture,
+       RevealCounterSampleScrollsTallCounterListAndExpandsHiddenSection) {
+  timeline_.set_track_management_enabled(true);
+  FlameChartTimelineData data;
+  // Create enough expanded filler processes to push the target counter track
+  // below the test viewport so ProcessPendingScroll must scroll down.
+  for (int i = 0; i < 30; ++i) {
+    data.groups.push_back({.type = Group::Type::kFlame,
+                           .name = absl::StrCat("Proc ", i),
+                           .start_level = i,
+                           .nesting_level = 1,
+                           .expanded = true,
+                           .pid = static_cast<ProcessId>(i + 1)});
+  }
+  data.groups.push_back({.type = Group::Type::kFlame,
+                         .name = "HiddenTPU",
+                         .start_level = 30,
+                         .nesting_level = 1,
+                         .expanded = false,
+                         .pid = 100});
+  data.groups.push_back({.type = Group::Type::kCounter,
+                         .name = "HBM Usage",
+                         .start_level = 31,
+                         .nesting_level = 2,
+                         .expanded = true,
+                         .pid = 100});
+  data.groups.push_back({.type = Group::Type::kFlame,
+                         .name = "BottomTPU",
+                         .start_level = 32,
+                         .nesting_level = 1,
+                         .expanded = false,
+                         .pid = 101});
+  data.groups.push_back({.type = Group::Type::kCounter,
+                         .name = "Bottom Counter",
+                         .start_level = 33,
+                         .nesting_level = 2,
+                         .expanded = true,
+                         .pid = 101});
+  CounterData c;
+  c.timestamps = {100.0, 500.0};
+  c.values = {10.0, 20.0};
+  c.min_value = 0.0;
+  c.max_value = 20.0;
+  data.counter_data_by_group_index[31] = c;
+  data.counter_data_by_group_index[33] = std::move(c);
+
+  timeline_.set_incremental_fetch_enabled(false);
+  timeline_.set_is_incremental_loading(false);
+  timeline_.SetTimelineData(std::move(data));
+  timeline_.set_data_time_range({0.0, 1000.0});
+  timeline_.SetVisibleRange({0.0, 1000.0});
+  timeline_.HideTrack("HiddenTPU");
+  SimulateFrame();
+  ASSERT_GT(timeline_.group_visible().size(), 31u);
+  EXPECT_FALSE(timeline_.group_visible()[31]);
+
+  // Revealing a counter under a hidden process expands the Hidden section and
+  // its parent process even when level_offsets is empty.
+  EXPECT_TRUE(timeline_.RevealCounterSample("HBM Usage", 500.0,
+                                            /*pid=*/ProcessId{100}));
+  EXPECT_TRUE(timeline_.timeline_data().groups[30].expanded);
+  SimulateFrame();
+  EXPECT_EQ(timeline_.selected_group_index(), 31);
+  ASSERT_GT(timeline_.group_visible().size(), 31u);
+  EXPECT_TRUE(timeline_.group_visible()[30]);
+  EXPECT_TRUE(timeline_.group_visible()[31]);
+
+  // Revealing a counter far below the viewport scrolls vertically using
+  // group_offsets_ / group_heights_ even when level_offsets is empty.
+  EXPECT_TRUE(timeline_.RevealCounterSample("Bottom Counter", 500.0,
+                                            /*pid=*/ProcessId{101}));
+  SimulateFrame();
+  SimulateFrame();
+  EXPECT_EQ(timeline_.selected_group_index(), 33);
+  EXPECT_GT(timeline_.last_scroll_y_for_test(), 0.0f);
+}
+
+TEST_F(RealTimelineImGuiFixture,
+       RevealCounterSampleResolvesWhenIncrementalInitialLoadCompletes) {
+  auto make_data = [](bool include_late_sample) {
+    FlameChartTimelineData data;
+    data.groups.push_back({.type = Group::Type::kFlame,
+                           .name = "TPU:0",
+                           .start_level = 0,
+                           .nesting_level = kProcessNestingLevel,
+                           .expanded = true,
+                           .has_children = true,
+                           .pid = ProcessId{10}});
+    data.groups.push_back({.type = Group::Type::kCounter,
+                           .name = "HBM Usage",
+                           .start_level = 0,
+                           .nesting_level = kThreadNestingLevel,
+                           .expanded = true,
+                           .pid = ProcessId{10}});
+    CounterData c;
+    c.timestamps = {100.0};
+    c.values = {1.0};
+    if (include_late_sample) {
+      c.timestamps.push_back(800.0);
+      c.values.push_back(9.0);
+    }
+    data.counter_data_by_group_index[1] = std::move(c);
+    return data;
+  };
+
+  timeline_.set_incremental_fetch_enabled(true);
+  timeline_.set_is_incremental_loading(true);
+  timeline_.set_full_trace_loaded(false);
+  timeline_.set_data_time_range({0.0, 1000.0});
+  timeline_.set_fetched_data_time_range({0.0, 300.0});
+  timeline_.UpdateTimelineData([&] { return make_data(false); });
+  timeline_.SetVisibleRange({0.0, 1000.0});
+  SimulateFrame();
+
+  // Target timestamp 800.0 is outside Frame 1's partial fetched range [0, 300],
+  // so RevealCounterSample defers selection until the load completes.
+  EXPECT_TRUE(timeline_.RevealCounterSample("HBM Usage", 800.0,
+                                            /*pid=*/ProcessId{10}));
+  EXPECT_EQ(timeline_.selected_group_index(), -1);
+  EXPECT_EQ(timeline_.selected_counter_index(), -1);
+
+  // Mirror FinishIncrementalTraceEvents(): UpdateTimelineData() runs before
+  // InitializeLastFetchRequestRange(), set_full_trace_loaded(),
+  // MarkCurrentDataAsFullOverview(), and set_is_incremental_loading(false).
+  timeline_.UpdateTimelineData([&] { return make_data(true); });
+  EXPECT_EQ(timeline_.selected_counter_index(), -1);
+  timeline_.InitializeLastFetchRequestRange({0.0, 1000.0});
+  timeline_.set_full_trace_loaded(true);
+  timeline_.MarkCurrentDataAsFullOverview();
+  timeline_.set_is_incremental_loading(false);
+
+  EXPECT_EQ(timeline_.selected_group_index(), 1);
+  EXPECT_EQ(timeline_.selected_counter_index(), 1);
+}
+
+TEST_F(RealTimelineImGuiFixture,
+       RevealCounterSampleRefetchesAfterWindowedInitialLoad) {
+  timeline_.set_incremental_fetch_enabled(true);
+  timeline_.set_full_trace_loaded(false);
+  timeline_.set_is_incremental_loading(true);
+  timeline_.set_data_time_range(TimeRange::Zero());
+  EXPECT_TRUE(timeline_.RevealCounterSample("Usage", 800.0));
+
+  // The initial window only covers the beginning of the trace.
+  timeline_.set_data_time_range({0.0, 1000.0});
+  timeline_.SetVisibleRange({0.0, 100.0});
+  timeline_.set_last_fetch_request_range({0.0, 300.0});
+  timeline_.set_is_incremental_loading(false);
+  EXPECT_DOUBLE_EQ(timeline_.visible_range_target().center(), 800.0);
+  EXPECT_EQ(timeline_.selected_counter_index(), -1);
+
+  timeline_.MaybeRequestData();
+  EXPECT_TRUE(timeline_.last_fetch_request_range().Contains({800.0, 800.0}));
+  timeline_.SetTimelineData(MakeCounterRevealData(/*late_value=*/9.0));
+  timeline_.set_is_incremental_loading(false);
+  EXPECT_EQ(timeline_.selected_counter_index(), 1);
+}
+
+TEST_F(RealTimelineImGuiFixture,
+       RevealCounterSampleDoesNotRefocusAfterManualPan) {
+  timeline_.set_incremental_fetch_enabled(true);
+  timeline_.set_full_trace_loaded(false);
+  timeline_.set_is_incremental_loading(true);
+  timeline_.set_data_time_range({0.0, 300.0});
+  timeline_.SetVisibleRange({0.0, 100.0});
+  EXPECT_TRUE(timeline_.RevealCounterSample("Usage", 800.0));
+  timeline_.set_data_time_range({0.0, 1000.0});
+  timeline_.set_last_fetch_request_range({0.0, 300.0});
+  timeline_.set_is_incremental_loading(false);
+  EXPECT_DOUBLE_EQ(timeline_.visible_range_target().center(), 800.0);
+
+  timeline_.SetVisibleRange({100.0, 200.0});
+  timeline_.SetTimelineData({});
+
+  EXPECT_DOUBLE_EQ(timeline_.visible_range_target().center(), 150.0);
+}
+
+TEST_F(RealTimelineImGuiFixture,
+       RevealCounterSampleRefocusesOnceAfterInitialUrlWindowIsApplied) {
+  timeline_.set_incremental_fetch_enabled(true);
+  timeline_.set_full_trace_loaded(false);
+  timeline_.set_is_incremental_loading(true);
+  timeline_.set_data_time_range({0.0, 1000.0});
+  timeline_.SetVisibleRange({0.0, 100.0});
+  EXPECT_TRUE(timeline_.RevealCounterSample("Usage", 800.0));
+  EXPECT_DOUBLE_EQ(timeline_.visible_range_target().center(), 800.0);
+
+  // The last initial frame applies the URL window over the earlier focus.
+  timeline_.SetVisibleRange({0.0, 100.0});
+  timeline_.set_last_fetch_request_range({0.0, 300.0});
+  timeline_.set_is_incremental_loading(false);
+
+  EXPECT_DOUBLE_EQ(timeline_.visible_range_target().center(), 800.0);
+  timeline_.MaybeRequestData();
+  EXPECT_TRUE(timeline_.last_fetch_request_range().Contains({800.0, 800.0}));
+}
+
+TEST_F(RealTimelineImGuiFixture,
+       RevealCounterSampleDropsPendingRequestWhenFetchingIsDisabled) {
+  timeline_.set_incremental_fetch_enabled(true);
+  timeline_.set_full_trace_loaded(false);
+  timeline_.set_is_incremental_loading(true);
+  timeline_.set_data_time_range({0.0, 1000.0});
+  timeline_.set_last_fetch_request_range({0.0, 300.0});
+  EXPECT_TRUE(timeline_.RevealCounterSample("Usage", 800.0));
+  timeline_.set_incremental_fetch_enabled(false);
+  timeline_.set_is_incremental_loading(false);
+
+  // A later, unrelated load must not revive the request.
+  timeline_.set_last_fetch_request_range({0.0, 1000.0});
+  timeline_.SetTimelineData(MakeCounterRevealData(/*late_value=*/9.0));
+
+  EXPECT_EQ(timeline_.selected_counter_index(), -1);
+}
+
+TEST_F(RealTimelineImGuiFixture,
+       RevealCounterSampleDropsPendingRequestAfterEmptyLoad) {
+  timeline_.set_incremental_fetch_enabled(true);
+  timeline_.set_full_trace_loaded(false);
+  timeline_.set_is_incremental_loading(true);
+  timeline_.set_data_time_range({0.0, 1000.0});
+  timeline_.set_last_fetch_request_range({0.0, 300.0});
+  EXPECT_TRUE(timeline_.RevealCounterSample("Usage", 800.0));
+  timeline_.set_data_time_range(TimeRange::Zero());
+  timeline_.set_is_incremental_loading(false);
+
+  timeline_.set_data_time_range({0.0, 1000.0});
+  timeline_.set_last_fetch_request_range({0.0, 1000.0});
+  timeline_.SetTimelineData(MakeCounterRevealData(/*late_value=*/9.0));
+
+  EXPECT_EQ(timeline_.selected_counter_index(), -1);
+}
+
+TEST_F(RealTimelineImGuiFixture,
+       RevealCounterSamplePendingCancelledByRefetchCancelAndFail) {
+  auto make_data = [](bool include_late_sample) {
+    FlameChartTimelineData data;
+    data.groups.push_back({.type = Group::Type::kFlame,
+                           .name = "TPU:0",
+                           .start_level = 0,
+                           .nesting_level = kProcessNestingLevel,
+                           .expanded = true,
+                           .has_children = true,
+                           .pid = ProcessId{10}});
+    data.groups.push_back({.type = Group::Type::kCounter,
+                           .name = "HBM Usage",
+                           .start_level = 0,
+                           .nesting_level = kThreadNestingLevel,
+                           .expanded = true,
+                           .pid = ProcessId{10}});
+    CounterData counter;
+    counter.timestamps.push_back(100.0);
+    counter.values.push_back(1.0);
+    if (include_late_sample) {
+      counter.timestamps.push_back(800.0);
+      counter.values.push_back(9.0);
+    }
+    data.counter_data_by_group_index[1] = std::move(counter);
+    return data;
+  };
+
+  timeline_.set_incremental_fetch_enabled(true);
+  timeline_.set_full_trace_loaded(false);
+  timeline_.set_data_time_range({0.0, 1000.0});
+  timeline_.set_is_incremental_loading(false);
+  timeline_.set_fetched_data_time_range({0.0, 300.0});
+  timeline_.set_last_fetch_request_range({0.0, 300.0});
+  timeline_.SetTimelineData(make_data(false));
+  timeline_.SetVisibleRange({0.0, 100.0});
+
+  // Reveal outside fetched range defers, then CancelPendingRefetch drops it.
+  EXPECT_TRUE(timeline_.RevealCounterSample("HBM Usage", 800.0,
+                                            /*pid=*/ProcessId{10}));
+  EXPECT_EQ(timeline_.selected_counter_index(), -1);
+  timeline_.CancelPendingRefetch();
+  timeline_.set_fetched_data_time_range({0.0, 1000.0});
+  timeline_.set_last_fetch_request_range({0.0, 1000.0});
+  timeline_.UpdateTimelineData([&] { return make_data(true); });
+  EXPECT_EQ(timeline_.selected_counter_index(), -1);
+
+  // FailPendingRefetch drops the pending reveal so a later covering update does
+  // not jump to the newly loaded sample at index 1.
+  timeline_.set_is_incremental_loading(false);
+  timeline_.set_fetched_data_time_range({0.0, 300.0});
+  timeline_.set_last_fetch_request_range({0.0, 300.0});
+  timeline_.SetTimelineData(make_data(false));
+  EXPECT_TRUE(timeline_.RevealCounterSample("HBM Usage", 800.0,
+                                            /*pid=*/ProcessId{10}));
+  EXPECT_EQ(timeline_.selected_counter_index(), -1);
+  timeline_.FailPendingRefetch();
+  timeline_.set_fetched_data_time_range({0.0, 1000.0});
+  timeline_.set_last_fetch_request_range({0.0, 1000.0});
+  timeline_.UpdateTimelineData([&] { return make_data(true); });
+  EXPECT_EQ(timeline_.selected_counter_index(), -1);
+}
+
+TEST_F(RealTimelineImGuiFixture,
+       RevealCounterSampleSurvivesUnloadedTrackRefetchAfterExpandingProcess) {
+  auto make_data = [](bool include_thread_event) {
+    FlameChartTimelineData data;
+    data.groups.push_back({.type = Group::Type::kFlame,
+                           .name = "TPU:0",
+                           .start_level = 0,
+                           .nesting_level = kProcessNestingLevel,
+                           .expanded = false,
+                           .has_children = true,
+                           .pid = ProcessId{10}});
+    data.groups.push_back({.type = Group::Type::kFlame,
+                           .name = "XLA Ops",
+                           .start_level = 0,
+                           .nesting_level = kThreadNestingLevel,
+                           .expanded = true,
+                           .pid = ProcessId{10},
+                           .tid = ThreadId{1}});
+    data.groups.push_back({.type = Group::Type::kCounter,
+                           .name = "HBM Usage",
+                           .start_level = 0,
+                           .nesting_level = kThreadNestingLevel,
+                           .expanded = true,
+                           .pid = ProcessId{10}});
+    if (include_thread_event) {
+      data.level_offsets = {0, 1};
+      data.level_event_indices = {0};
+      data.entry_names = {"op"};
+      data.entry_levels = {0};
+      data.entry_start_times = {100.0};
+      data.entry_total_times = {50.0};
+    }
+    CounterData c;
+    c.timestamps = {100.0, 500.0};
+    c.values = {1.0, 4.0};
+    data.counter_data_by_group_index[2] = std::move(c);
+    return data;
+  };
+
+  timeline_.set_incremental_fetch_enabled(true);
+  timeline_.set_is_incremental_loading(false);
+  timeline_.set_full_trace_loaded(false);
+  timeline_.set_data_time_range({0.0, 1000.0});
+  timeline_.InitializeLastFetchRequestRange({0.0, 1000.0});
+  timeline_.SetLoadedActiveTracks({});
+  timeline_.SetTimelineData(make_data(/*include_thread_event=*/false));
+  timeline_.SetVisibleRange({0.0, 1000.0});
+  SimulateFrame();
+
+  // Reveal expands the collapsed process and selects sample 1 (500.0).
+  EXPECT_TRUE(timeline_.RevealCounterSample("HBM Usage", 500.0,
+                                            /*pid=*/ProcessId{10}));
+  ASSERT_EQ(timeline_.selected_group_index(), 2);
+  ASSERT_EQ(timeline_.selected_counter_index(), 1);
+
+  // Committing the unloaded-track refetch via UpdateTimelineData() preserves
+  // the selected counter sample.
+  timeline_.UpdateTimelineData(
+      [&] { return make_data(/*include_thread_event=*/true); });
+  EXPECT_EQ(timeline_.selected_group_index(), 2);
+  EXPECT_EQ(timeline_.selected_counter_index(), 1);
+}
+
+TEST_F(RealTimelineImGuiFixture,
+       RevealCounterSampleDefersMissingTrackAndCoveringRangeDuringStreaming) {
+  auto make_full_data = [] {
+    FlameChartTimelineData data;
+    data.groups.push_back({.type = Group::Type::kFlame,
+                           .name = "TPU:0",
+                           .start_level = 0,
+                           .nesting_level = kProcessNestingLevel,
+                           .expanded = true,
+                           .has_children = true,
+                           .pid = ProcessId{10}});
+    data.groups.push_back({.type = Group::Type::kCounter,
+                           .name = "HBM Usage",
+                           .start_level = 0,
+                           .nesting_level = kThreadNestingLevel,
+                           .expanded = true,
+                           .pid = ProcessId{10}});
+    CounterData c;
+    c.timestamps = {100.0, 500.0};
+    c.values = {1.0, 8.0};
+    data.counter_data_by_group_index[1] = std::move(c);
+    return data;
+  };
+
+  // Case 1: Counter track not yet present on Frame 1 during incremental load.
+  timeline_.set_incremental_fetch_enabled(true);
+  timeline_.set_is_incremental_loading(true);
+  timeline_.set_full_trace_loaded(false);
+  timeline_.set_data_time_range({0.0, 1000.0});
+  timeline_.set_fetched_data_time_range({0.0, 1000.0});
+  timeline_.UpdateTimelineData([] { return FlameChartTimelineData{}; });
+  timeline_.SetVisibleRange({0.0, 1000.0});
+
+  EXPECT_TRUE(timeline_.RevealCounterSample("HBM Usage", 500.0,
+                                            /*pid=*/ProcessId{10}));
+  EXPECT_EQ(timeline_.selected_group_index(), -1);
+  EXPECT_EQ(timeline_.selected_counter_index(), -1);
+
+  // Intermediate flush while still streaming does not prematurely resolve even
+  // though last_fetch_request_range_ already covers 500.0.
+  timeline_.UpdateTimelineData(make_full_data);
+  EXPECT_EQ(timeline_.selected_counter_index(), -1);
+
+  // Completing incremental load resolves the deferred counter reveal.
+  timeline_.set_is_incremental_loading(false);
+  EXPECT_EQ(timeline_.selected_group_index(), 1);
+  EXPECT_EQ(timeline_.selected_counter_index(), 1);
+}
+
 TEST_F(RealTimelineImGuiFixture, ClickEmptyAreaClearsSelectionIndices) {
   FlameChartTimelineData data;
   data.groups.push_back({.name = "Group 1",

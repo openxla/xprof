@@ -1672,8 +1672,11 @@ class Timeline {
     const bool was_streaming = is_incremental_loading_;
     is_incremental_loading_ = is_incremental_loading;
     minimap_streaming_active_ = is_incremental_loading;
-    if (was_streaming && !is_incremental_loading && minimap_schedule_dirty_) {
-      SyncMinimapState();
+    if (!is_incremental_loading) {
+      if (was_streaming && minimap_schedule_dirty_) {
+        SyncMinimapState();
+      }
+      MaybeResolvePendingCounterReveal();
     }
     ReportViewHistoryChanges();
   }
@@ -1755,6 +1758,16 @@ class Timeline {
 
   // Expands the minimum necessary tracks to make the event visible.
   void ExpandRelatedTracks(int event_index);
+  // Selects the counter sample nearest to `time_us` on the counter track
+  // matching `name` (and exact `pid` when given), expands its parent tracks
+  // (and owning section header when track management is enabled), scrolls to
+  // it, centers the viewport, and emits `kEventSelected`. Under incremental
+  // loading, when `time_us` falls outside the loaded slice, pans to `time_us`
+  // and defers selection until the fetched slice arrives. Returns `true` when
+  // either selected immediately or deferred for incremental loading; `false`
+  // when `time_us` is non-finite or no matching counter track/sample exists.
+  bool RevealCounterSample(absl::string_view name, Microseconds time_us,
+                           std::optional<ProcessId> pid = std::nullopt);
 
   // Calculates the screen coordinates of the rectangle for an event.
   EventRect CalculateEventRect(Microseconds start, Microseconds end,
@@ -2338,10 +2351,14 @@ class Timeline {
     selected_event_index_ = index;
     saved_selection_state_.reset();
   }
-  void ClearCounterSelection() {
+  void ClearCounterSelection(bool clear_saved = true) {
     selected_group_index_ = -1;
     selected_counter_index_ = -1;
     selected_counter_bundle_ = -1;
+    if (clear_saved) {
+      ++counter_selection_generation_;
+      saved_counter_selection_.reset();
+    }
   }
   void CaptureSelectionStateIfNeeded();
 
@@ -2845,6 +2862,18 @@ class Timeline {
   bool RemoveSelectedTimeRange(const TimeRange& range);
   void ToggleSelectedTimeRange(const TimeRange& range);
   void ClearSelectedTimeRanges();
+  void ExpandGroupAndAncestors(int group_index);
+  void EmitCounterSampleSelected(
+      int group_index, size_t sample_index, const CounterData& data, double val,
+      std::optional<int64_t> bundle = std::nullopt) const;
+  bool RevealCounterSampleInternal(absl::string_view name, Microseconds time_us,
+                                   std::optional<ProcessId> pid,
+                                   bool allow_defer);
+  int FindCounterGroupIndex(absl::string_view name,
+                            std::optional<ProcessId> pid) const;
+  struct PendingCounterReveal;
+  void RestoreSavedCounterSelection(const PendingCounterReveal& saved);
+  void MaybeResolvePendingCounterReveal();
 
   // Notifies JS hosts (such as the Annotations panel) of user-driven edits to
   // `selected_time_ranges_` or `bookmarks_` (add, remove, clear, undo, redo,
@@ -3569,6 +3598,9 @@ class Timeline {
   // -1 if no counter event is selected.
   int selected_counter_index_ = -1;
   int64_t selected_counter_bundle_ = -1;
+  // A new selection supersedes an in-progress reveal. Restoring the same
+  // selection after a reload keeps its generation even if its indices change.
+  uint64_t counter_selection_generation_ = 0;
   bool should_restore_scroll_ = false;
   float last_scroll_y_ = 0.0f;
 
@@ -3648,6 +3680,8 @@ class Timeline {
 
   // The index of the event to scroll to in the next Draw call.
   int event_index_to_scroll_to_ = -1;
+  // The index of the group (e.g. a counter track) to scroll to in Draw().
+  int group_index_to_scroll_to_ = -1;
 
   // The maximum number of edits to `selected_time_ranges_` that can be undone.
   static constexpr size_t kMaxTimeRangeUndoSteps = 50;
@@ -3709,6 +3743,15 @@ class Timeline {
   std::vector<SearchResult> search_results_;
   int current_search_result_index_ = -1;
   std::optional<EventId> pending_navigation_event_id_;
+  struct PendingCounterReveal {
+    std::string name;
+    Microseconds time_us = 0.0;
+    std::optional<ProcessId> pid;
+    bool pending_scroll = false;
+    bool needs_focus = false;
+  };
+  std::optional<PendingCounterReveal> pending_counter_reveal_;
+  std::optional<PendingCounterReveal> saved_counter_selection_;
 
   // Stores the remaining time (in seconds) to display the bounds
   // notification toast.

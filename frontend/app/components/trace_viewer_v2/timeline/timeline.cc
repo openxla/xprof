@@ -2926,7 +2926,9 @@ void Timeline::ShowVisitedView(VisitedView view) {
   observed_view_during_drag_ = false;
   observed_view_flushed_ = false;
   pending_navigation_event_id_.reset();
+  pending_counter_reveal_.reset();
   event_index_to_scroll_to_ = -1;
+  group_index_to_scroll_to_ = -1;
   if (smooth_navigation_enabled_) {
     visible_range_ = view.range;
   } else {
@@ -3367,6 +3369,22 @@ void Timeline::RestoreScrollAnchor(const std::optional<ScrollAnchor>& anchor) {
 }
 
 void Timeline::CaptureSelectionStateIfNeeded() {
+  if (!saved_counter_selection_.has_value() && selected_group_index_ >= 0 &&
+      selected_group_index_ < static_cast<int>(timeline_data_.groups.size()) &&
+      selected_counter_index_ >= 0) {
+    const Group& group = timeline_data_.groups[selected_group_index_];
+    if (group.type == Group::Type::kCounter) {
+      const auto it =
+          timeline_data_.counter_data_by_group_index.find(selected_group_index_);
+      if (it != timeline_data_.counter_data_by_group_index.end() &&
+          static_cast<size_t>(selected_counter_index_) <
+              it->second.timestamps.size()) {
+        saved_counter_selection_ = PendingCounterReveal{
+            group.name, it->second.timestamps[selected_counter_index_],
+            group.pid, group_index_to_scroll_to_ == selected_group_index_};
+      }
+    }
+  }
   if (saved_selection_state_.has_value()) {
     return;
   }
@@ -3503,9 +3521,10 @@ void Timeline::ReleaseTimelineEntriesPreservingStateInternal(
   // `saved_selection_state_`, which holds the identity captured above for the
   // next `UpdateTimelineData()`.
   selected_event_index_ = -1;
-  ClearCounterSelection();
+  ClearCounterSelection(/*clear_saved=*/false);
   hovered_event_index_ = -1;
   event_index_to_scroll_to_ = -1;
+  group_index_to_scroll_to_ = -1;
   dependencies_ = {};
   for (SearchResult& result : search_results_) {
     result.loaded_index = -1;
@@ -3656,6 +3675,9 @@ void Timeline::UpdateTimelineData(
   std::optional<SavedSelectionState> saved_selection =
       std::move(saved_selection_state_);
   saved_selection_state_.reset();
+  std::optional<PendingCounterReveal> saved_counter =
+      std::move(saved_counter_selection_);
+  saved_counter_selection_.reset();
   const bool had_selected_event = saved_selection.has_value();
   const bool had_selected_event_dependencies =
       had_selected_event && saved_selection->has_dependencies;
@@ -3751,6 +3773,13 @@ void Timeline::UpdateTimelineData(
   CompactTimelineDataToMipOverview(precomputed_retained_bytes);
   UploadGpuFlameInstances();
 
+  if (!pending_counter_reveal_.has_value() &&
+      !pending_navigation_event_id_.has_value() &&
+      selected_event_index_ == -1 && saved_counter.has_value()) {
+    RestoreSavedCounterSelection(*saved_counter);
+  }
+  MaybeResolvePendingCounterReveal();
+
   // Resolves the dependencies again if the same op is still selected, unless a
   // selection handler already set them for the new selection during
   // `ZoomEvent`. This runs after the compaction above, so the resolved event
@@ -3765,7 +3794,7 @@ void Timeline::UpdateTimelineData(
     EmitSelectedEventDependencies();
   }
 
-  if (is_incremental_loading_) {
+  if (is_incremental_loading_ && group_index_to_scroll_to_ == -1) {
     should_restore_scroll_ = true;
   }
 
@@ -4244,6 +4273,7 @@ void Timeline::MarkCurrentDataAsFullOverview(
   if (minimap_schedule_dirty_) {
     SyncMinimapState();
   }
+  MaybeResolvePendingCounterReveal();
 }
 
 void Timeline::RemapSavedOverviewPyramids(absl::Span<const int> level_shift) {
@@ -4306,6 +4336,13 @@ bool Timeline::RestoreSavedFullOverview() {
       window_at_full_resolution_ = overview_window_at_full_resolution_;
       promote_full_fidelity_flags();
       ClearLoadedActiveTracks();
+      // Park `pending_counter_reveal_` across restore so
+      // `InitializeLastFetchRequestRange` / `set_is_incremental_loading(false)`
+      // do not resolve prematurely and synchronous `kCancelFetchData` cannot
+      // clear it via `CancelPendingRefetch()`.
+      std::optional<PendingCounterReveal> deferred_counter_reveal =
+          std::move(pending_counter_reveal_);
+      pending_counter_reveal_.reset();
       InitializeLastFetchRequestRange(data_time_range_);
       set_is_incremental_loading(false);
       if (had_in_flight_refetch) {
@@ -4314,6 +4351,8 @@ bool Timeline::RestoreSavedFullOverview() {
       if (had_in_flight_refetch && event_callback_) {
         event_callback_(kCancelFetchData, EventData{});
       }
+      pending_counter_reveal_ = std::move(deferred_counter_reveal);
+      MaybeResolvePendingCounterReveal();
       if (redraw_callback_) redraw_callback_();
       return true;
     }
@@ -4387,6 +4426,13 @@ bool Timeline::RestoreSavedFullOverview() {
   saved_full_overview_.reset();
   is_full_overview_data_ = true;
   stash_full_overview_on_next_update_ = false;
+  // Park `pending_counter_reveal_` across the restore body so intermediate
+  // state resets (ClearCounterSelection, group_index_to_scroll_to_ = -1,
+  // InitializeLastFetchRequestRange) finish first and synchronous
+  // kCancelFetchData callbacks cannot clear it via CancelPendingRefetch().
+  std::optional<PendingCounterReveal> deferred_counter_reveal =
+      std::move(pending_counter_reveal_);
+  pending_counter_reveal_.reset();
   {
     ScopedMinimapSyncDefer minimap_defer(*this);
     set_is_incremental_loading(false);
@@ -4402,6 +4448,7 @@ bool Timeline::RestoreSavedFullOverview() {
     SetSelectedEventIndex(-1);
     ClearCounterSelection();
     event_index_to_scroll_to_ = -1;
+    group_index_to_scroll_to_ = -1;
     selected_event_indices_.clear();
     matching_event_indices_.clear();
     if (had_dependencies) {
@@ -4430,17 +4477,21 @@ bool Timeline::RestoreSavedFullOverview() {
     }
     minimap_schedule_dirty_ = true;
   }
+  pending_counter_reveal_ = std::move(deferred_counter_reveal);
+  MaybeResolvePendingCounterReveal();
   if (redraw_callback_) redraw_callback_();
   return true;
 }
 
 void Timeline::CancelPendingRefetch() {
+  pending_counter_reveal_.reset();
   RestorePreRefetchState();
   last_failed_fetch_.reset();
   set_is_incremental_loading(false);
 }
 
 void Timeline::FailPendingRefetch() {
+  pending_counter_reveal_.reset();
   const bool had_pending_refetch =
       is_refetch_in_flight_ || pending_refetch_state_.has_value();
   const TimeRange failed_range = last_fetch_request_range_;
@@ -4513,6 +4564,7 @@ void Timeline::ResetForNewDataset() {
   hovered_event_index_ = -1;
   last_reported_hovered_event_index_ = -1;
   event_index_to_scroll_to_ = -1;
+  group_index_to_scroll_to_ = -1;
 
   // Search.
   search_query_lower_.clear();
@@ -4520,6 +4572,7 @@ void Timeline::ResetForNewDataset() {
   matching_event_indices_.clear();
   current_search_result_index_ = -1;
   pending_navigation_event_id_.reset();
+  pending_counter_reveal_.reset();
 
   // Time-range selection, bookmarks and in-progress interaction.
   selected_time_ranges_.clear();
@@ -6123,6 +6176,7 @@ void Timeline::RevealEvent(int event_index) {
       !AreViewRangesClose(*target_range, observed_view_)) {
     FlushObservedViewIfSettled();
   }
+  pending_counter_reveal_.reset();
   SetSelectedEventIndex(event_index);
   ClearCounterSelection();
   event_index_to_scroll_to_ = event_index;
@@ -6202,6 +6256,7 @@ void Timeline::ZoomEvent(int event_index) {
   if (!AreViewRangesClose(new_range, observed_view_)) {
     FlushObservedViewIfSettled();
   }
+  pending_counter_reveal_.reset();
   SetSelectedEventIndex(event_index);
   ClearCounterSelection();
   event_index_to_scroll_to_ = event_index;
@@ -6307,6 +6362,63 @@ std::optional<TimeRange> Timeline::GetSelectionTimeRange() const {
   return std::nullopt;
 }
 
+void Timeline::ExpandGroupAndAncestors(int group_index) {
+  if (group_index < 0 ||
+      static_cast<size_t>(group_index) >= timeline_data_.groups.size()) {
+    return;
+  }
+  bool changed = false;
+  std::vector<int> groups_to_save;
+  if (!timeline_data_.groups[group_index].expanded) {
+    timeline_data_.groups[group_index].expanded = true;
+    changed = true;
+    // A track that cannot be collapsed looks the same in both states, so its
+    // new state is not saved: it would replace a state that the user chose.
+    if (IsGroupExpandable(group_index, timeline_data_)) {
+      groups_to_save.push_back(group_index);
+    }
+  }
+  int current_nesting = timeline_data_.groups[group_index].nesting_level;
+  int process_group_index =
+      current_nesting == kProcessNestingLevel ? group_index : -1;
+  for (int i = group_index - 1; i >= 0 && current_nesting > 0; --i) {
+    if (timeline_data_.groups[i].nesting_level < current_nesting) {
+      if (!timeline_data_.groups[i].expanded) {
+        timeline_data_.groups[i].expanded = true;
+        changed = true;
+        groups_to_save.push_back(i);
+      }
+      current_nesting = timeline_data_.groups[i].nesting_level;
+      if (process_group_index == -1 &&
+          current_nesting == kProcessNestingLevel) {
+        process_group_index = i;
+      }
+    }
+  }
+  if (track_management_enabled_) {
+    bool* header_expanded = &header_all_expanded_;
+    if (process_group_index != -1) {
+      const std::string& process_name =
+          timeline_data_.groups[process_group_index].name;
+      if (hidden_track_names_.contains(process_name)) {
+        header_expanded = &header_hidden_expanded_;
+      } else if (pinned_track_names_.contains(process_name)) {
+        header_expanded = &header_pinned_expanded_;
+      }
+    }
+    if (!*header_expanded) {
+      *header_expanded = true;
+      changed = true;
+    }
+  }
+  if (changed) {
+    pending_history_scroll_view_.reset();
+    SaveExpandedStates(groups_to_save);
+    UpdateLevelPositions(timeline_data_);
+    if (redraw_callback_) redraw_callback_();
+  }
+}
+
 void Timeline::ExpandRelatedTracks(int event_index) {
   if (event_index < 0) return;
   const int level =
@@ -6321,37 +6433,249 @@ void Timeline::ExpandRelatedTracks(int event_index) {
       break;
     }
   }
+  ExpandGroupAndAncestors(group_index);
+}
 
-  if (group_index != -1) {
-    bool changed = false;
-    std::vector<int> groups_to_save;
-    if (!timeline_data_.groups[group_index].expanded) {
-      timeline_data_.groups[group_index].expanded = true;
-      changed = true;
-      // A track that cannot be collapsed looks the same in both states, so its
-      // new state is not saved: it would replace a state that the user chose.
-      if (IsGroupExpandable(group_index, timeline_data_)) {
-        groups_to_save.push_back(group_index);
-      }
+void Timeline::EmitCounterSampleSelected(int group_index, size_t sample_index,
+                                         const CounterData& data, double val,
+                                         std::optional<int64_t> bundle) const {
+  if (!event_callback_) return;
+  const std::string& name = timeline_data_.groups[group_index].name;
+  const Microseconds sample_ts = data.timestamps[sample_index];
+  EventData event_data;
+  event_data.try_emplace(kEventSelectedIndex, -1);
+  event_data.try_emplace(kEventSelectedName, name);
+  if (!event_tooltip_enabled_) {
+    const int64_t resolved_bundle = bundle.value_or(
+        static_cast<int64_t>(std::floor(std::max(0.0, sample_ts))));
+    PopulateCounterSelectedScheduleDetails(
+        group_index, sample_index, static_cast<Microseconds>(resolved_bundle),
+        event_data);
+  } else {
+    event_data.try_emplace(kEventSelectedIsCounter, true);
+    event_data.try_emplace(kEventSelectedStart, sample_ts);
+    event_data.try_emplace(kEventSelectedStartFormatted,
+                           FormatRulerLabel(sample_ts, /*tick_interval=*/0.0));
+    event_data.try_emplace(kEventSelectedDuration, 0.0);
+    event_data.try_emplace(kEventSelectedDurationFormatted,
+                           FormatDuration(0.0, time_axis_unit_));
+    event_data.try_emplace(
+        kEventSelectedPid,
+        static_cast<double>(timeline_data_.groups[group_index].pid));
+    event_data.try_emplace(kEventSelectedCounterValue, val);
+    event_data.try_emplace(kEventSelectedCounterValueFormatted,
+                           FormatCounterValue(val, data.unit));
+  }
+  event_callback_(kEventSelected, event_data);
+}
+
+bool Timeline::RevealCounterSample(absl::string_view name, Microseconds time_us,
+                                   std::optional<ProcessId> pid) {
+  return RevealCounterSampleInternal(name, time_us, pid, /*allow_defer=*/true);
+}
+
+int Timeline::FindCounterGroupIndex(absl::string_view name,
+                                    std::optional<ProcessId> pid) const {
+  int fallback_empty_group = -1;
+  for (size_t i = 0; i < timeline_data_.groups.size(); ++i) {
+    const Group& group = timeline_data_.groups[i];
+    if (group.type != Group::Type::kCounter || group.name != name) continue;
+    if (pid.has_value()) {
+      if (group.pid != *pid) continue;
+      return static_cast<int>(i);
     }
-    int current_nesting = timeline_data_.groups[group_index].nesting_level;
-    for (int i = group_index - 1; i >= 0 && current_nesting > 0; --i) {
-      if (timeline_data_.groups[i].nesting_level < current_nesting) {
-        if (!timeline_data_.groups[i].expanded) {
-          timeline_data_.groups[i].expanded = true;
-          changed = true;
-          groups_to_save.push_back(i);
-        }
-        current_nesting = timeline_data_.groups[i].nesting_level;
-      }
+    const auto it =
+        timeline_data_.counter_data_by_group_index.find(static_cast<int>(i));
+    if (it != timeline_data_.counter_data_by_group_index.end() &&
+        !it->second.timestamps.empty() && !it->second.values.empty()) {
+      return static_cast<int>(i);
     }
-    if (changed) {
-      pending_history_scroll_view_.reset();
-      SaveExpandedStates(groups_to_save);
-      UpdateLevelPositions(timeline_data_);
-      if (redraw_callback_) redraw_callback_();
+    if (fallback_empty_group == -1) {
+      fallback_empty_group = static_cast<int>(i);
     }
   }
+  return fallback_empty_group;
+}
+
+namespace {
+
+constexpr Microseconds kCounterTimestampToleranceUs = 1.0;
+
+std::optional<size_t> FindNearestCounterSampleIndex(const CounterData& data,
+                                                    Microseconds time_us) {
+  if (data.timestamps.empty() || data.values.empty()) return std::nullopt;
+  // Use upper_bound so exact matches on duplicate timestamps pick the last
+  // sample at `time_us`, matching DrawCounterTooltip's sample-and-hold lookup.
+  const auto upper = absl::c_upper_bound(data.timestamps, time_us);
+  size_t best_idx = 0;
+  if (upper == data.timestamps.end()) {
+    best_idx = data.timestamps.size() - 1;
+  } else if (upper == data.timestamps.begin()) {
+    best_idx = 0;
+  } else {
+    const auto prev = std::prev(upper);
+    best_idx = (std::abs(*upper - time_us) < std::abs(*prev - time_us))
+                   ? static_cast<size_t>(upper - data.timestamps.begin())
+                   : static_cast<size_t>(prev - data.timestamps.begin());
+  }
+  if (best_idx >= data.values.size()) return std::nullopt;
+  return best_idx;
+}
+
+}  // namespace
+
+void Timeline::RestoreSavedCounterSelection(const PendingCounterReveal& saved) {
+  const int matched_group = FindCounterGroupIndex(saved.name, saved.pid);
+  if (matched_group == -1) return;
+  const auto it =
+      timeline_data_.counter_data_by_group_index.find(matched_group);
+  if (it == timeline_data_.counter_data_by_group_index.end()) return;
+  const std::optional<size_t> best_idx =
+      FindNearestCounterSampleIndex(it->second, saved.time_us);
+  if (!best_idx.has_value()) return;
+  const Microseconds sample_ts = it->second.timestamps[*best_idx];
+  if (std::abs(sample_ts - saved.time_us) >= kCounterTimestampToleranceUs) {
+    return;
+  }
+  selected_group_index_ = matched_group;
+  selected_counter_index_ = static_cast<int>(*best_idx);
+  selected_counter_bundle_ =
+      static_cast<int64_t>(std::floor(std::max(0.0, sample_ts)));
+  if (saved.pending_scroll) {
+    group_index_to_scroll_to_ = matched_group;
+  }
+}
+
+bool Timeline::RevealCounterSampleInternal(absl::string_view name,
+                                           Microseconds time_us,
+                                           std::optional<ProcessId> pid,
+                                           bool allow_defer) {
+  if (!std::isfinite(time_us)) return false;
+
+  const int matched_group = FindCounterGroupIndex(name, pid);
+  const bool in_data_range =
+      data_time_range_.duration() > 0.0 &&
+      data_time_range_.Contains(TimeRange{time_us, time_us});
+  const bool defer_for_incremental_load =
+      is_incremental_loading_ &&
+      (!is_refetch_in_flight_ || data_time_range_.duration() <= 0.0 ||
+       in_data_range);
+  const bool needs_fetch_or_inflight =
+      is_refetch_in_flight_ ||
+      (last_fetch_request_range_.duration() > 0.0 &&
+       !last_fetch_request_range_.Contains(TimeRange{time_us, time_us}));
+  if (allow_defer && incremental_fetch_enabled_ && !full_trace_loaded_ &&
+      (defer_for_incremental_load ||
+       (matched_group != -1 && in_data_range && needs_fetch_or_inflight))) {
+    pending_counter_reveal_ = PendingCounterReveal{
+        .name = std::string(name),
+        .time_us = time_us,
+        .pid = pid,
+        .needs_focus = !in_data_range ||
+                       (is_incremental_loading_ && !is_refetch_in_flight_),
+    };
+    pending_navigation_event_id_.reset();
+    if (in_data_range) {
+      FocusTimeRange({time_us, time_us});
+    }
+    if (redraw_callback_) redraw_callback_();
+    return true;
+  }
+  if (matched_group == -1) return false;
+
+  const auto it =
+      timeline_data_.counter_data_by_group_index.find(matched_group);
+  if (it == timeline_data_.counter_data_by_group_index.end()) {
+    return false;
+  }
+  const std::optional<size_t> best_idx =
+      FindNearestCounterSampleIndex(it->second, time_us);
+  if (!best_idx.has_value()) return false;
+  const Microseconds sample_ts = it->second.timestamps[*best_idx];
+
+  pending_counter_reveal_.reset();
+  pending_navigation_event_id_.reset();
+  FlushObservedViewIfSettled();
+  const uint64_t generation = ++counter_selection_generation_;
+  selected_group_index_ = matched_group;
+  selected_counter_index_ = static_cast<int>(*best_idx);
+  selected_counter_bundle_ =
+      static_cast<int64_t>(std::floor(std::max(0.0, sample_ts)));
+  SetSelectedEventIndex(-1);
+  selected_event_indices_.clear();
+  selected_counter_points_.clear();
+
+  // Expanding and focusing can synchronously change the selection or reload
+  // the data. Only continue the original reveal while its sample is selected.
+  const auto still_selected = [this, generation] {
+    return generation == counter_selection_generation_ &&
+           selected_event_index_ == -1 && selected_group_index_ >= 0 &&
+           selected_counter_index_ >= 0;
+  };
+  ExpandGroupAndAncestors(matched_group);
+  if (!still_selected()) return true;
+  // A deferred reveal moves the viewport but keeps the current selection
+  // until its data arrives. Report that selection without moving back.
+  if (!pending_counter_reveal_.has_value()) {
+    event_index_to_scroll_to_ = -1;
+    group_index_to_scroll_to_ = selected_group_index_;
+    FocusTimeRange({sample_ts, sample_ts});
+  }
+  const int group_index = selected_group_index_;
+  if (!still_selected() ||
+      static_cast<size_t>(group_index) >= timeline_data_.groups.size()) {
+    return true;
+  }
+  const auto current =
+      timeline_data_.counter_data_by_group_index.find(group_index);
+  const size_t sample_index = static_cast<size_t>(selected_counter_index_);
+  if (current == timeline_data_.counter_data_by_group_index.end() ||
+      sample_index >= current->second.timestamps.size() ||
+      sample_index >= current->second.values.size()) {
+    return true;
+  }
+  EmitCounterSampleSelected(group_index, sample_index, current->second,
+                            current->second.values[sample_index]);
+  if (redraw_callback_) redraw_callback_();
+  return true;
+}
+
+void Timeline::MaybeResolvePendingCounterReveal() {
+  if (!pending_counter_reveal_.has_value() || is_incremental_loading_) return;
+  const Microseconds target_time = pending_counter_reveal_->time_us;
+  const TimeRange target{target_time, target_time};
+  const bool target_in_loaded_window =
+      full_trace_loaded_ || last_fetch_request_range_.duration() <= 0.0 ||
+      last_fetch_request_range_.Contains(target);
+  if (!target_in_loaded_window) {
+    if (!incremental_fetch_enabled_ || data_time_range_.duration() <= 0.0) {
+      pending_counter_reveal_.reset();
+      return;
+    }
+    if (!data_time_range_.Contains(target)) {
+      if (!last_fetch_request_range_.Contains(data_time_range_)) {
+        pending_counter_reveal_.reset();
+        return;
+      }
+      // Fall through to resolve to the nearest sample when the entire data
+      // range is already covered.
+    } else {
+      // The initial load may have started before the trace bounds were known.
+      // Its final URL window can also replace an earlier focus.
+      // Focus once to request the missing window without undoing later pans.
+      if (pending_counter_reveal_->needs_focus) {
+        pending_counter_reveal_->needs_focus = false;
+        if (!visible_range_target().Contains(target)) {
+          FocusTimeRange(target);
+        }
+      }
+      return;
+    }
+  }
+  const PendingCounterReveal pending = std::move(*pending_counter_reveal_);
+  pending_counter_reveal_.reset();
+  RevealCounterSampleInternal(pending.name, pending.time_us, pending.pid,
+                              /*allow_defer=*/false);
 }
 
 ExpandedStateMap Timeline::GetExpandedStatesToRestore() const {
@@ -7095,6 +7419,7 @@ void Timeline::DrawEvent(int group_index, int event_index,
         const bool is_click = IsReleaseAClick();
         if (is_click) {
           event_clicked_this_frame_ = true;
+          pending_counter_reveal_.reset();
 
           // If shift is held down, select/deselect the time range of the event.
           if (ImGui::GetIO().KeyShift) {
@@ -7433,6 +7758,7 @@ void Timeline::DrawCounterTooltip(int group_index, const CounterData& data,
       const bool is_click = IsReleaseAClick();
       if (is_click) {
         event_clicked_this_frame_ = true;
+        pending_counter_reveal_.reset();
         const int64_t clicked_bundle =
             static_cast<int64_t>(std::floor(std::max(0.0, mouse_time)));
         const bool had_multi_selection = !selected_event_indices_.empty() ||
@@ -7445,6 +7771,7 @@ void Timeline::DrawCounterTooltip(int group_index, const CounterData& data,
             (!event_tooltip_enabled_ &&
              selected_counter_bundle_ != clicked_bundle) ||
             had_multi_selection) {
+          ++counter_selection_generation_;
           selected_group_index_ = group_index;
           selected_counter_index_ = index;
           selected_counter_bundle_ = clicked_bundle;
@@ -7453,35 +7780,8 @@ void Timeline::DrawCounterTooltip(int group_index, const CounterData& data,
 
           // Emit an event to notify the application that a counter event was
           // selected.
-          const std::string& name = timeline_data_.groups[group_index].name;
-          EventData event_data;
-          // We pass -1 for the event index to indicate that no flame event is
-          // selected.
-          event_data.try_emplace(kEventSelectedIndex, -1);
-          event_data.try_emplace(kEventSelectedName, name);
-          if (!event_tooltip_enabled_) {
-            PopulateCounterSelectedScheduleDetails(
-                group_index, index, static_cast<Microseconds>(clicked_bundle),
-                event_data);
-          } else {
-            const Microseconds sample_ts = data.timestamps[index];
-            event_data.try_emplace(kEventSelectedIsCounter, true);
-            event_data.try_emplace(kEventSelectedStart, sample_ts);
-            event_data.try_emplace(
-                kEventSelectedStartFormatted,
-                FormatRulerLabel(sample_ts, /*tick_interval=*/0.0));
-            event_data.try_emplace(kEventSelectedDuration, 0.0);
-            event_data.try_emplace(kEventSelectedDurationFormatted,
-                                   FormatDuration(0.0, time_axis_unit_));
-            event_data.try_emplace(
-                kEventSelectedPid,
-                static_cast<double>(timeline_data_.groups[group_index].pid));
-            event_data.try_emplace(kEventSelectedCounterValue, val);
-            event_data.try_emplace(kEventSelectedCounterValueFormatted,
-                                   FormatCounterValue(val, data.unit));
-          }
-
-          event_callback_(kEventSelected, event_data);
+          EmitCounterSampleSelected(group_index, index, data, val,
+                                    clicked_bundle);
         }
       }
     }
@@ -9117,25 +9417,39 @@ bool Timeline::HandleWheel() {
 }
 
 // Checks if there is a pending request to vertically scroll to a specific
-// event, and sets next window scroll to make it visible if it's out of view.
+// event or group, and sets next window scroll to make it visible if it's out of
+// view.
 void Timeline::ProcessPendingScroll() {
-  // Check if there is a pending request to scroll to an event.
-  if (event_index_to_scroll_to_ < 0 ||
-      static_cast<size_t>(event_index_to_scroll_to_) >=
+  Pixel y_top = 0.0f;
+  Pixel y_bottom = 0.0f;
+  if (event_index_to_scroll_to_ >= 0 &&
+      static_cast<size_t>(event_index_to_scroll_to_) <
           timeline_data_.total_events()) {
+    const int level =
+        timeline_data_.GetEntryLevelSafe(event_index_to_scroll_to_);
+    if (level < 0 ||
+        static_cast<size_t>(level) >= visible_level_offsets_.size()) {
+      return;
+    }
+    const Pixel y_center = visible_level_offsets_[level];
+    y_top = y_center - kEventHeight * 0.5f;
+    y_bottom = y_center + kEventHeight * 0.5f;
+  } else if (group_index_to_scroll_to_ >= 0 &&
+             static_cast<size_t>(group_index_to_scroll_to_) <
+                 timeline_data_.groups.size()) {
+    const size_t group_idx = static_cast<size_t>(group_index_to_scroll_to_);
+    if (group_idx >= group_offsets_.size() ||
+        group_idx >= group_heights_.size()) {
+      return;
+    }
+    y_top = group_offsets_[group_idx];
+    y_bottom = y_top + group_heights_[group_idx];
+  } else {
     event_index_to_scroll_to_ = -1;
+    group_index_to_scroll_to_ = -1;
     return;
   }
 
-  const int level = timeline_data_.GetEntryLevelSafe(event_index_to_scroll_to_);
-  if (level < 0 ||
-      static_cast<size_t>(level) >= visible_level_offsets_.size()) {
-    return;
-  }
-
-  Pixel y_center = visible_level_offsets_[level];
-  Pixel y_top = y_center - kEventHeight * 0.5f;
-  Pixel y_bottom = y_center + kEventHeight * 0.5f;
   Pixel window_height = ImGui::GetWindowHeight();
   Pixel current_scroll_y = ImGui::GetScrollY();
 
@@ -9171,6 +9485,7 @@ void Timeline::ProcessPendingScroll() {
 
   // Reset request flag to prevent repeated scrolling.
   event_index_to_scroll_to_ = -1;
+  group_index_to_scroll_to_ = -1;
 }
 
 void Timeline::HandleEventDeselection() {
@@ -9179,14 +9494,16 @@ void Timeline::HandleEventDeselection() {
   const bool has_rectangle_selection =
       (!selected_event_indices_.empty() || !selected_counter_points_.empty());
 
-  // If an event was selected, and the user clicks on an empty area
-  // (i.e., not on any event), deselect the event.
-  if ((has_single_selection || has_rectangle_selection) &&
+  // If an event was selected (or a deferred counter reveal is pending), and the
+  // user clicks on an empty area (i.e., not on any event), clear it.
+  if ((has_single_selection || has_rectangle_selection ||
+       pending_counter_reveal_.has_value()) &&
       ImGui::IsMouseReleased(0) &&
       ImGui::IsWindowHovered(ImGuiHoveredFlags_ChildWindows) &&
       !event_clicked_this_frame_) {
     const bool is_click = IsReleaseAClick();
     if (is_click) {
+      pending_counter_reveal_.reset();
       if (has_single_selection) {
         SetSelectedEventIndex(-1);
         ClearCounterSelection();
@@ -9824,6 +10141,7 @@ TimeRange Timeline::ComputeFetchRange(const TimeRange& visible_range) const {
 void Timeline::InitializeLastFetchRequestRange(const TimeRange& visible_range) {
   last_fetch_request_range_ = ComputeFetchRange(visible_range);
   ClearRefetchTrackingState();
+  MaybeResolvePendingCounterReveal();
 }
 
 void Timeline::ForEachActiveTrackForFetch(
@@ -10401,8 +10719,10 @@ void Timeline::SetSearchResults(const ParsedTraceEvents& search_results) {
 
 void Timeline::NavigateToSearchResult(const SearchResult& result) {
   if (result.loaded_index != -1) {
+    pending_counter_reveal_.reset();
     ZoomEvent(result.loaded_index);
   } else {
+    pending_counter_reveal_.reset();
     pending_navigation_event_id_ = result.event_id;
     const Microseconds start = result.start_time;
     const Microseconds event_duration = result.duration;
@@ -10442,6 +10762,7 @@ void Timeline::FindSelectedEvents(const ImRect& selection_rect) {
   selected_event_indices_.clear();
   selected_event_indices_.reserve(total_events);
   selected_counter_points_.clear();
+  pending_counter_reveal_.reset();
   SetSelectedEventIndex(-1);
   ClearCounterSelection();
 

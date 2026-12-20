@@ -175,6 +175,7 @@ class Application {
       timeline_->SetTrackManagementEnabled(enabled);
     }
   }
+
   // Expands every process track by default instead of only the first process.
   void SetExpandAllProcessesByDefault(bool enabled) {
     data_provider_.set_expand_all_processes_by_default(enabled);

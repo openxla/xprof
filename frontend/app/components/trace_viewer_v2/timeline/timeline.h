@@ -1436,6 +1436,17 @@ class Timeline {
 
   void set_bookmarks_enabled(bool enabled) { bookmarks_enabled_ = enabled; }
   bool bookmarks_enabled() const { return bookmarks_enabled_; }
+  // Enables or disables clicking canvas time-range and bookmark pills to edit
+  // their annotation notes (default false; enabled by hosts with an editor).
+  void set_annotation_label_editing_enabled(bool enabled) {
+    annotation_label_editing_enabled_ = enabled;
+    if (!enabled) {
+      pressed_overlay_pill_.reset();
+    }
+  }
+  bool annotation_label_editing_enabled() const {
+    return annotation_label_editing_enabled_;
+  }
 
   void set_view_history_enabled(bool enabled) {
     view_history_enabled_ = enabled;
@@ -2856,8 +2867,6 @@ class Timeline {
                              double px_per_time_unit_val,
                              bool show_delete_button = true,
                              std::optional<size_t> range_index = std::nullopt);
-  void DrawDeleteButton(ImDrawList* draw_list, const ImVec2& button_pos,
-                        const ImRect& hover_rect, const TimeRange& range);
 
   // Draws all the selected time ranges, including the current selected range.
   void DrawSelectedTimeRanges(Pixel timeline_width,
@@ -3022,11 +3031,37 @@ class Timeline {
   // Draws all the bookmarks as vertical lines.
   void DrawBookmarks(Pixel timeline_width, double px_per_time_unit_val);
 
-  // Draws a generic close (x) button. Returns true if the button was clicked.
-  bool DrawCloseButton(ImDrawList* draw_list, const ImVec2& button_pos,
-                       const ImRect& hover_rect,
-                       ImU32 bg_color = kCloseButtonColor,
-                       ImU32 hover_color = kCloseButtonHoverColor);
+  // Draws a close (x) button visual without side effects.
+  void DrawCloseButtonVisual(ImDrawList* draw_list, const ImVec2& button_pos,
+                             ImU32 bg_color, ImU32 hover_color,
+                             bool hovered) const;
+
+  // Resolves hover cursor, unified pill+close-button drawing, and
+  // press-then-release pill label clicks in reverse draw order across all
+  // rendered overlay pills.
+  void ProcessOverlayPillInteractions();
+  // Returns whether the mouse currently hovers any rendered overlay pill from
+  // the previous frame (used to suppress underlying track hover/tooltips).
+  bool IsPointerOverOverlayPill() const;
+  ImRect GetInteractiveOverlayArea() const;
+  struct OverlayPillHitTarget;
+  struct OverlayPillHoverState {
+    int close_idx = -1;
+    int label_idx = -1;
+    int pill_idx = -1;
+    bool any_hovered = false;
+  };
+  OverlayPillHitTarget BuildOverlayPillTarget(
+      const OverlayPillLayout& layout, const ImRect& interactive_area,
+      std::string text, ImU32 fill_color, ImU32 text_color,
+      std::optional<ImU32> border_color, ImU32 close_bg_color,
+      ImU32 close_hover_color) const;
+  OverlayPillHoverState HitTestOverlayPills(bool clip = true) const;
+  void DrawOverlayPills(int hovered_close_idx) const;
+  void DispatchOverlayPillAction(
+      const std::optional<OverlayPillHitTarget>& delete_target,
+      const std::optional<OverlayPillHitTarget>& edit_target);
+  void EmitEditAnnotationLabel(const OverlayPillHitTarget& target) const;
 
   // Helper to calculate the timeline area.
   ImRect GetTimelineArea() const;
@@ -3360,8 +3395,8 @@ class Timeline {
     bool row_hovered_y = false;
   };
 
-  static MipRowGeometry ComputeMipRowGeometry(
-      const MipTileDrawRequest& request);
+  MipRowGeometry ComputeMipRowGeometry(
+      const MipTileDrawRequest& request) const;
   void UpdateHoveredMipTile(const LevelMipTile& tile,
                             const MipTileDrawRequest& request, Pixel mouse_x,
                             HoveredTileState& hovered) const;
@@ -3779,6 +3814,7 @@ class Timeline {
   int64_t last_reported_hovered_bundle_ = -1;
   double hovered_counter_value_ = 0.0;
   bool bookmarks_enabled_ = false;
+  bool annotation_label_editing_enabled_ = false;
   bool canvas_undo_redo_enabled_ = true;
   bool track_management_enabled_ = false;
   bool timeline_player_enabled_ = false;
@@ -3820,6 +3856,38 @@ class Timeline {
   std::vector<StoredLabeledBookmark> bookmark_labels_;
   // Pill bounding boxes placed during the current frame to stagger collisions.
   std::vector<ImRect> occupied_overlay_pill_rects_;
+  struct OverlayPillHitTarget {
+    enum class Kind { kTimeRange, kBookmark };
+    Kind kind = Kind::kTimeRange;
+    TimeRange range;
+    Microseconds bookmark_time = 0.0;
+    OverlayPillLayout visual_layout;
+    std::string pill_text;
+    ImU32 fill_color = kWhiteColor;
+    ImU32 text_color = kBlackColor;
+    std::optional<ImU32> border_color;
+    bool has_pill_box = false;
+    ImVec2 button_pos = ImVec2(0.0f, 0.0f);
+    ImU32 close_bg_color = kCloseButtonColor;
+    ImU32 close_hover_color = kCloseButtonHoverColor;
+    ImRect pill_rect;
+    ImRect label_rect;
+    ImRect close_rect;
+    ImVec2 anchor_pos = ImVec2(0.0f, 0.0f);
+    bool has_label_rect = false;
+  };
+  struct PressedOverlayPill {
+    OverlayPillHitTarget::Kind kind = OverlayPillHitTarget::Kind::kTimeRange;
+    TimeRange range;
+    Microseconds bookmark_time = 0.0;
+  };
+  // Rendered pill/close-button hit targets in back-to-front draw order. Kept
+  // across frames so `Tracks` can suppress underlying hover/tooltips.
+  std::vector<OverlayPillHitTarget> overlay_pill_hit_targets_;
+  std::optional<PressedOverlayPill> pressed_overlay_pill_;
+  bool overlay_pill_pressed_ = false;
+  bool overlay_pill_hovered_this_frame_ = false;
+  bool pointer_over_overlay_pill_ = false;
 
   std::optional<ImVec2> selection_start_pos_;
   std::optional<ImVec2> selection_end_pos_;

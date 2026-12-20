@@ -206,6 +206,14 @@ EMSCRIPTEN_KEEPALIVE void SetBookmarksEnabled(bool enabled) {
   }
 }
 
+EMSCRIPTEN_KEEPALIVE void SetAnnotationLabelEditingEnabled(bool enabled) {
+  auto& app = Application::Instance();
+  if (app.IsInitialized()) {
+    app.timeline().set_annotation_label_editing_enabled(enabled);
+    app.RequestRedraw();
+  }
+}
+
 EMSCRIPTEN_KEEPALIVE void SetMinimapEnabled(bool enabled) {
   auto& app = Application::Instance();
   if (app.IsInitialized()) {
@@ -372,6 +380,8 @@ EMSCRIPTEN_BINDINGS(traceviewer) {
   emscripten::function("SetTrackReorderingEnabled", &SetTrackReorderingEnabled);
   emscripten::function("SetTrackManagementEnabled", &SetTrackManagementEnabled);
   emscripten::function("SetBookmarksEnabled", &SetBookmarksEnabled);
+  emscripten::function("SetAnnotationLabelEditingEnabled",
+                       &SetAnnotationLabelEditingEnabled);
   emscripten::function("SetMinimapEnabled", &SetMinimapEnabled);
   emscripten::function("SetMinimapDragging", &SetMinimapDragging);
   emscripten::function("SetTrackOrderStorageKey", &SetTrackOrderStorageKey);

@@ -96,6 +96,25 @@ ImVec2 ComputeOverlayPillSize(const ImVec2& text_size, bool has_close_button) {
   const Pixel pill_h = content_h + 2.0f * kOverlayPillPaddingY;
   return ImVec2(pill_w, pill_h);
 }
+
+bool IsNonEmptyRect(const ImRect& r) {
+  return r.Max.x > r.Min.x && r.Max.y > r.Min.y;
+}
+
+ImRect ClampRectToArea(const ImRect& r, const ImRect& area) {
+  return ImRect(ImVec2(std::max(r.Min.x, area.Min.x),
+                       std::max(r.Min.y, area.Min.y)),
+                ImVec2(std::min(r.Max.x, area.Max.x),
+                       std::min(r.Max.y, area.Max.y)));
+}
+
+ImRect ClampedCloseButtonRect(const ImVec2& button_pos,
+                              const ImRect& interactive_area) {
+  return ClampRectToArea(
+      ImRect(button_pos, ImVec2(button_pos.x + kCloseButtonSize,
+                                button_pos.y + kCloseButtonSize)),
+      interactive_area);
+}
 // Space reserved for "..." plus the trailing NUL terminator.
 constexpr size_t kEllipsisAndNulSize = kEllipsis.size() + 1;
 
@@ -4599,6 +4618,12 @@ void Timeline::ResetForNewDataset() {
   time_range_resizing_state_.reset();
   bookmarks_.clear();
   bookmark_labels_.clear();
+  occupied_overlay_pill_rects_.clear();
+  overlay_pill_hit_targets_.clear();
+  pressed_overlay_pill_.reset();
+  overlay_pill_pressed_ = false;
+  overlay_pill_hovered_this_frame_ = false;
+  pointer_over_overlay_pill_ = false;
   selection_start_pos_.reset();
   selection_end_pos_.reset();
   is_dragging_ = false;
@@ -4706,12 +4731,16 @@ void Timeline::Draw() {
   hovered_bundle_ = -1;
   hovered_counter_value_ = 0.0;
   event_clicked_this_frame_ = false;
+  overlay_pill_hovered_this_frame_ = false;
   if (ImGui::IsMouseClicked(0)) {
     close_button_pressed_ = false;
+    overlay_pill_pressed_ = false;
+    pressed_overlay_pill_.reset();
     // If a blur-and-refocus click arrives before a frame without the button
     // held, cancel the stale interaction before pre-draw panning runs.
     if (is_dragging_) CancelActiveMouseInteraction();
   }
+  pointer_over_overlay_pill_ = IsPointerOverOverlayPill();
   bool is_resizer_hovered = false;
   bool needs_layout_update = false;
   motion_in_progress_ = false;
@@ -5027,12 +5056,16 @@ void Timeline::Draw() {
   DrawFlows(current_timeline_width_, tracks_start_screen_pos.y);
   DrawDependencyArrows(current_timeline_width_, tracks_start_screen_pos.y);
   occupied_overlay_pill_rects_.clear();
+  overlay_pill_hit_targets_.clear();
   DrawSelectedTimeRanges(current_timeline_width_, px_per_time_unit_val);
   DrawBookmarks(current_timeline_width_, px_per_time_unit_val);
-  // A press on a close button of the overlay only closes: it does not start a
-  // pan, a selection or a resize as well.
+  ProcessOverlayPillInteractions();
+  // A press on a close button or editable overlay pill does not start a pan,
+  // a selection or a resize as well.
   if (pending_press_origin_x.has_value()) {
-    if (!close_button_pressed_) HandleMouseDown(*pending_press_origin_x);
+    if (!close_button_pressed_ && !overlay_pill_pressed_) {
+      HandleMouseDown(*pending_press_origin_x);
+    }
   }
   DrawSelectionRectangle();
 
@@ -5087,6 +5120,11 @@ void Timeline::Draw() {
   DrawToast(bounds_notification_message_, bounds_notification_timer_,
             bounds_toast_offset);
 
+  if (overlay_pill_hovered_this_frame_) {
+    hovered_event_index_ = -1;
+    hovered_group_index_ = -1;
+    hovered_bundle_ = -1;
+  }
   if (hovered_event_index_ != -1) {
     hovered_group_index_ = -1;
     hovered_bundle_ = -1;
@@ -5116,8 +5154,11 @@ void Timeline::Draw() {
     pending_history_scroll_view_.reset();
     UpdateLevelPositions(timeline_data_);
     if (redraw_callback_) redraw_callback_();
-  } else if (motion_in_progress_ && redraw_callback_) {
-    // Keep rendering frames until all motion has settled.
+  } else if ((motion_in_progress_ ||
+              IsPointerOverOverlayPill() != pointer_over_overlay_pill_) &&
+             redraw_callback_) {
+    // Keep rendering frames until all motion settles and pill hover state
+    // matches the freshly rebuilt overlay hit targets.
     redraw_callback_();
   }
 }
@@ -7350,19 +7391,21 @@ void Timeline::DrawEvent(int group_index, int event_index,
     bool is_hovered = false;
     // As the shapes for instant events are triangles, we need to check for
     // hover in a different way than regular events.
-    if (is_instant) {
-      // Even if the instant event is triangular, to solve the "fat finger"
-      // problem, we still want to check for hover in a rectangle around the
-      // triangle.
-      is_hovered = ImGui::IsMouseHoveringRect(
-          ImVec2(rect.left - kInstantEventChevronHalfWidth, rect.top),
-          ImVec2(rect.left + kInstantEventChevronHalfWidth,
-                 rect.top + kInstantEventChevronHeight));
-    } else {
-      is_hovered =
-          ImGui::IsMouseHoveringRect(ImVec2(rect.left, rect.top),
-                                     ImVec2(rect.right + kEventPaddingRight,
-                                            rect.bottom + kEventPaddingBottom));
+    if (!pointer_over_overlay_pill_) {
+      if (is_instant) {
+        // Even if the instant event is triangular, to solve the "fat finger"
+        // problem, we still want to check for hover in a rectangle around the
+        // triangle.
+        is_hovered = ImGui::IsMouseHoveringRect(
+            ImVec2(rect.left - kInstantEventChevronHalfWidth, rect.top),
+            ImVec2(rect.left + kInstantEventChevronHalfWidth,
+                   rect.top + kInstantEventChevronHeight));
+      } else {
+        is_hovered = ImGui::IsMouseHoveringRect(
+            ImVec2(rect.left, rect.top),
+            ImVec2(rect.right + kEventPaddingRight,
+                   rect.bottom + kEventPaddingBottom));
+      }
     }
 
     const Pixel corner_rounding =
@@ -7978,7 +8021,7 @@ void Timeline::DrawCounterTrack(int group_index, const CounterData& data,
                          /*thickness=*/kSelectedBorderThickness);
   }
 
-  if (ImGui::IsWindowHovered()) {
+  if (ImGui::IsWindowHovered() && !pointer_over_overlay_pill_) {
     DrawCounterTooltip(group_index, data, px_per_time_unit_val, pos, height,
                        y_ratio, draw_list);
   }
@@ -8504,7 +8547,7 @@ void Timeline::DrawUtilizationAreaChart(int group_index, int start_level,
   }
 
   // Draw tooltips when hovering over the chart.
-  if (ImGui::IsWindowHovered()) {
+  if (ImGui::IsWindowHovered() && !pointer_over_overlay_pill_) {
     const ImVec2 mouse_pos = ImGui::GetMousePos();
     if (mouse_pos.x >= pos.x && mouse_pos.x < pos.x + timeline_width &&
         mouse_pos.y >= pos.y && mouse_pos.y < pos.y + group_height) {
@@ -8803,6 +8846,7 @@ void Timeline::DrawSelectedTimeRange(const TimeRange& range,
     if (time_range_x_start >= timeline_x_start) {
       bool is_hovering_start = false;
       if (range_index.has_value() && !is_dragging_ &&
+          !pointer_over_overlay_pill_ &&
           std::abs(ImGui::GetMousePos().x - time_range_x_start) <=
               kSelectionEdgeThreshold &&
           ImGui::IsMouseHoveringRect(
@@ -8841,6 +8885,7 @@ void Timeline::DrawSelectedTimeRange(const TimeRange& range,
     if (time_range_x_end <= timeline_x_start + timeline_width) {
       bool is_hovering_end = false;
       if (range_index.has_value() && !is_dragging_ &&
+          !pointer_over_overlay_pill_ &&
           std::abs(ImGui::GetMousePos().x - time_range_x_end) <=
               kSelectionEdgeThreshold &&
           ImGui::IsMouseHoveringRect(
@@ -8898,7 +8943,7 @@ void Timeline::DrawSelectedTimeRangePill(
   const Pixel width = visible_range_rect.GetWidth();
   const Pixel max_text_width =
       std::max(0.0f, width - OverlayPillChromeWidth(show_delete_button));
-  const std::string text = FitOverlayPillText(
+  std::string text = FitOverlayPillText(
       display_label, FormatDuration(range.duration(), time_axis_unit_),
       max_text_width);
   const ImVec2 text_size = ImGui::CalcTextSize(text.c_str());
@@ -8906,7 +8951,6 @@ void Timeline::DrawSelectedTimeRangePill(
   const Pixel base_y = visible_range_rect.Min.y +
                        kSelectedTimeRangeTextTopPadding - kOverlayPillPaddingY;
   const Pixel left = visible_range_rect.Min.x + (width - size.x) * 0.5f;
-  ImDrawList* const draw_list = ImGui::GetWindowDrawList();
   if (width >= size.x) {
     const Pixel y = ResolveOverlayPillY(base_y, left, size.x, size.y);
     const OverlayPillLayout layout =
@@ -8918,11 +8962,16 @@ void Timeline::DrawSelectedTimeRangePill(
     const ImU32 fill = (background & 0x00FFFFFF) | (0xEB << 24);
     const ImU32 border = palette_.GetColor(ColorPalette::Key::kRulerLine)
                              .value_or(kOutlineVariantColor);
-    DrawOverlayPillBox(draw_list, layout, text, fill, text_color, border);
     if (show_delete_button) {
-      ImRect hover_rect = layout.pill_rect;
-      hover_rect.Expand(kHoverPadding);
-      DrawDeleteButton(draw_list, layout.close_button_pos, hover_rect, range);
+      OverlayPillHitTarget target = BuildOverlayPillTarget(
+          layout, GetInteractiveOverlayArea(), std::move(text), fill,
+          text_color, border, kCloseButtonColor, kCloseButtonHoverColor);
+      target.kind = OverlayPillHitTarget::Kind::kTimeRange;
+      target.range = range;
+      overlay_pill_hit_targets_.push_back(std::move(target));
+    } else {
+      DrawOverlayPillBox(ImGui::GetWindowDrawList(), layout, text, fill,
+                         text_color, border);
     }
   } else if (show_delete_button) {
     const Pixel y = ResolveOverlayPillY(
@@ -8932,7 +8981,18 @@ void Timeline::DrawSelectedTimeRangePill(
                           y + kOverlayPillPaddingY);
     const DeleteButtonLayout layout = GetDeleteButtonLayout(
         text_size, text_pos, visible_range_rect, full_range_rect);
-    DrawDeleteButton(draw_list, layout.button_pos, layout.hover_rect, range);
+    OverlayPillHitTarget target;
+    target.kind = OverlayPillHitTarget::Kind::kTimeRange;
+    target.range = range;
+    target.button_pos = layout.button_pos;
+    target.close_bg_color = kCloseButtonColor;
+    target.close_hover_color = kCloseButtonHoverColor;
+    target.close_rect =
+        ClampedCloseButtonRect(layout.button_pos, GetInteractiveOverlayArea());
+    target.pill_rect = target.close_rect;
+    target.has_label_rect = false;
+    target.has_pill_box = false;
+    overlay_pill_hit_targets_.push_back(std::move(target));
   }
 }
 
@@ -8984,40 +9044,13 @@ DeleteButtonLayout Timeline::GetDeleteButtonLayout(
   return {button_pos, hover_rect, text_fits};
 }
 
-void Timeline::DrawDeleteButton(ImDrawList* draw_list, const ImVec2& button_pos,
-                                const ImRect& hover_rect,
-                                const TimeRange& range) {
-  if (DrawCloseButton(draw_list, button_pos, hover_rect)) {
-    RemoveSelectedTimeRange(range);
-    if (current_selected_time_range_ &&
-        *current_selected_time_range_ == range) {
-      current_selected_time_range_.reset();
-    }
-  }
-}
-
-bool Timeline::DrawCloseButton(ImDrawList* draw_list, const ImVec2& button_pos,
-                               const ImRect& hover_rect, ImU32 bg_color,
-                               ImU32 hover_color) {
+void Timeline::DrawCloseButtonVisual(ImDrawList* draw_list,
+                                     const ImVec2& button_pos, ImU32 bg_color,
+                                     ImU32 hover_color, bool hovered) const {
   const Pixel button_size = kCloseButtonSize;
-  const ImVec2 button_min = button_pos;
-  const ImVec2 button_max(button_pos.x + button_size,
-                          button_pos.y + button_size);
-
-  bool clicked = false;
-  ImU32 button_color = bg_color;
-
-  if (ImGui::IsMouseHoveringRect(button_min, button_max)) {
-    button_color = hover_color;
-    ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
-    if (ImGui::IsMouseClicked(0)) {
-      clicked = true;
-      close_button_pressed_ = true;
-    }
-  }
-
-  const ImVec2 center(button_min.x + button_size / 2.0f,
-                      button_min.y + button_size / 2.0f);
+  const ImU32 button_color = hovered ? hover_color : bg_color;
+  const ImVec2 center(button_pos.x + button_size / 2.0f,
+                      button_pos.y + button_size / 2.0f);
   draw_list->AddCircleFilled(center, button_size / 2.0f, button_color);
 
   const Pixel x_radius = button_size * 0.25f;
@@ -9027,7 +9060,223 @@ bool Timeline::DrawCloseButton(ImDrawList* draw_list, const ImVec2& button_pos,
   draw_list->AddLine(ImVec2(center.x - x_radius, center.y + x_radius),
                      ImVec2(center.x + x_radius, center.y - x_radius),
                      kWhiteColor);
-  return clicked;
+}
+
+ImRect Timeline::GetInteractiveOverlayArea() const {
+  ImRect area = GetTimelineArea();
+  const Pixel splitter_overlap = std::max(0.0f, kSplitterWidth - kSplitterOffset);
+  area.Min.x = std::min(area.Max.x, area.Min.x + splitter_overlap);
+  return area;
+}
+
+Timeline::OverlayPillHitTarget Timeline::BuildOverlayPillTarget(
+    const OverlayPillLayout& layout, const ImRect& interactive_area,
+    std::string text, ImU32 fill_color, ImU32 text_color,
+    std::optional<ImU32> border_color, ImU32 close_bg_color,
+    ImU32 close_hover_color) const {
+  OverlayPillHitTarget target;
+  target.visual_layout = layout;
+  target.pill_text = std::move(text);
+  target.fill_color = fill_color;
+  target.text_color = text_color;
+  target.border_color = border_color;
+  target.has_pill_box = true;
+  target.button_pos = layout.close_button_pos;
+  target.close_bg_color = close_bg_color;
+  target.close_hover_color = close_hover_color;
+  target.pill_rect = ClampRectToArea(layout.pill_rect, interactive_area);
+  target.label_rect = ClampRectToArea(
+      ImRect(layout.pill_rect.Min,
+             ImVec2(layout.close_button_pos.x, layout.pill_rect.Max.y)),
+      interactive_area);
+  target.close_rect =
+      ClampedCloseButtonRect(layout.close_button_pos, interactive_area);
+  target.anchor_pos = layout.pill_rect.Min;
+  target.has_label_rect = true;
+  return target;
+}
+
+void Timeline::EmitEditAnnotationLabel(
+    const OverlayPillHitTarget& target) const {
+  if (!event_callback_) return;
+  EventData payload;
+  if (target.kind == OverlayPillHitTarget::Kind::kTimeRange) {
+    payload.try_emplace(std::string(kEditAnnotationKind),
+                        std::string(kEditAnnotationKindTimeRange));
+    payload.try_emplace(std::string(kSelectedTimeRangeStart),
+                        target.range.start());
+    payload.try_emplace(std::string(kSelectedTimeRangeEnd), target.range.end());
+    payload.try_emplace(std::string(kEditAnnotationLabelText),
+                        std::string(GetSelectedTimeRangeLabel(target.range)));
+  } else {
+    payload.try_emplace(std::string(kEditAnnotationKind),
+                        std::string(kEditAnnotationKindBookmark));
+    payload.try_emplace(std::string(kBookmarkTime), target.bookmark_time);
+    payload.try_emplace(std::string(kEditAnnotationLabelText),
+                        std::string(GetBookmarkLabel(target.bookmark_time)));
+  }
+  payload.try_emplace(std::string(kEditAnnotationScreenX),
+                      static_cast<double>(target.anchor_pos.x));
+  payload.try_emplace(std::string(kEditAnnotationScreenY),
+                      static_cast<double>(target.anchor_pos.y));
+  event_callback_(kEditAnnotationLabel, payload);
+}
+
+bool Timeline::IsPointerOverOverlayPill() const {
+  return HitTestOverlayPills(/*clip=*/false).any_hovered;
+}
+
+Timeline::OverlayPillHoverState Timeline::HitTestOverlayPills(bool clip) const {
+  OverlayPillHoverState state;
+  if (is_dragging_ || is_resizing_label_column_ || is_dragging_track()) {
+    return state;
+  }
+  // Walk front-to-back (reverse draw order) so only the topmost rendered pill
+  // handles hover and clicks; opaque pills occlude anything behind them.
+  for (int i = static_cast<int>(overlay_pill_hit_targets_.size()) - 1; i >= 0;
+       --i) {
+    const OverlayPillHitTarget& target = overlay_pill_hit_targets_[i];
+    if (IsNonEmptyRect(target.close_rect) &&
+        ImGui::IsMouseHoveringRect(target.close_rect.Min,
+                                   target.close_rect.Max, clip)) {
+      state.close_idx = i;
+      state.any_hovered = true;
+      break;
+    }
+    if (annotation_label_editing_enabled_ && target.has_label_rect &&
+        IsNonEmptyRect(target.label_rect) &&
+        ImGui::IsMouseHoveringRect(target.label_rect.Min,
+                                   target.label_rect.Max, clip)) {
+      state.label_idx = i;
+      state.pill_idx = i;
+      state.any_hovered = true;
+      break;
+    }
+    if (IsNonEmptyRect(target.pill_rect) &&
+        ImGui::IsMouseHoveringRect(target.pill_rect.Min,
+                                   target.pill_rect.Max, clip)) {
+      if (annotation_label_editing_enabled_) {
+        state.pill_idx = i;
+        state.any_hovered = true;
+        break;
+      }
+      if (target.has_pill_box) {
+        // Keep opaque front pills occluding hidden back close buttons while
+        // allowing underlying track clicks to pass through.
+        break;
+      }
+    }
+  }
+  return state;
+}
+
+void Timeline::DrawOverlayPills(int hovered_close_idx) const {
+  // Draw each pill's box, text, and close button together in forward order
+  // clipped to `timeline_area` so front pills cleanly occlude back close
+  // buttons.
+  const ImRect timeline_area = GetTimelineArea();
+  ImDrawList* const draw_list = ImGui::GetWindowDrawList();
+  draw_list->PushClipRect(timeline_area.Min, timeline_area.Max,
+                          /*intersect_with_current_clip_rect=*/true);
+  for (int i = 0; i < static_cast<int>(overlay_pill_hit_targets_.size()); ++i) {
+    const OverlayPillHitTarget& target = overlay_pill_hit_targets_[i];
+    if (target.has_pill_box) {
+      DrawOverlayPillBox(draw_list, target.visual_layout, target.pill_text,
+                         target.fill_color, target.text_color,
+                         target.border_color);
+    }
+    DrawCloseButtonVisual(draw_list, target.button_pos, target.close_bg_color,
+                          target.close_hover_color, i == hovered_close_idx);
+  }
+  draw_list->PopClipRect();
+}
+
+void Timeline::DispatchOverlayPillAction(
+    const std::optional<OverlayPillHitTarget>& delete_target,
+    const std::optional<OverlayPillHitTarget>& edit_target) {
+  if (delete_target.has_value()) {
+    if (delete_target->kind == OverlayPillHitTarget::Kind::kTimeRange) {
+      RemoveSelectedTimeRange(delete_target->range);
+      if (current_selected_time_range_ &&
+          *current_selected_time_range_ == delete_target->range) {
+        current_selected_time_range_.reset();
+      }
+    } else {
+      RemoveBookmark(delete_target->bookmark_time);
+    }
+  } else if (edit_target.has_value()) {
+    EmitEditAnnotationLabel(*edit_target);
+  }
+}
+
+void Timeline::ProcessOverlayPillInteractions() {
+  if (overlay_pill_hit_targets_.empty()) {
+    if (!ImGui::IsMouseDown(0)) {
+      pressed_overlay_pill_.reset();
+    }
+    return;
+  }
+
+  const OverlayPillHoverState hover = HitTestOverlayPills();
+  if (hover.any_hovered) {
+    overlay_pill_hovered_this_frame_ = true;
+  }
+  DrawOverlayPills(hover.close_idx);
+
+  const ImGuiIO& io = ImGui::GetIO();
+  const bool unmodified =
+      !io.KeyShift && !io.KeyCtrl && !io.KeySuper && !io.KeyAlt;
+
+  std::optional<OverlayPillHitTarget> delete_target;
+  std::optional<OverlayPillHitTarget> edit_target;
+
+  if (hover.close_idx != -1) {
+    ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+    if (ImGui::IsMouseClicked(0)) {
+      close_button_pressed_ = true;
+      delete_target = overlay_pill_hit_targets_[hover.close_idx];
+    }
+  } else if (hover.label_idx != -1 && unmodified) {
+    ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+    if (ImGui::IsMouseClicked(0)) {
+      const OverlayPillHitTarget& target =
+          overlay_pill_hit_targets_[hover.label_idx];
+      overlay_pill_pressed_ = true;
+      pressed_overlay_pill_ = PressedOverlayPill{
+          .kind = target.kind,
+          .range = target.range,
+          .bookmark_time = target.bookmark_time,
+      };
+    }
+  } else if (hover.pill_idx != -1) {
+    // Consume clicks in pill chrome/padding or modifier-clicks on the pill so
+    // they do not leak into underlying track clicks or drags.
+    if (ImGui::IsMouseClicked(0)) {
+      overlay_pill_pressed_ = true;
+    }
+  }
+
+  if (ImGui::IsMouseReleased(0) && pressed_overlay_pill_.has_value()) {
+    const PressedOverlayPill pressed = *pressed_overlay_pill_;
+    pressed_overlay_pill_.reset();
+    if (unmodified && !HasMovedBeyondClickDistance() && hover.label_idx != -1) {
+      const OverlayPillHitTarget& hovered =
+          overlay_pill_hit_targets_[hover.label_idx];
+      const bool same_target =
+          hovered.kind == pressed.kind &&
+          (pressed.kind == OverlayPillHitTarget::Kind::kTimeRange
+               ? AreOverlayRangesClose(hovered.range, pressed.range)
+               : AreOverlayTimesClose(hovered.bookmark_time,
+                                      pressed.bookmark_time));
+      if (same_target) {
+        edit_target = hovered;
+      }
+    }
+  } else if (!ImGui::IsMouseDown(0) && !ImGui::IsMouseReleased(0)) {
+    pressed_overlay_pill_.reset();
+  }
+
+  DispatchOverlayPillAction(delete_target, edit_target);
 }
 
 bool Timeline::DrawTrackManagementButtons(int group_index, const Group& group,
@@ -9798,9 +10047,9 @@ bool Timeline::HasMovedBeyondClickDistance() const {
 }
 
 bool Timeline::IsReleaseAClick() const {
-  // Releasing a press that a close button took is not a click on what is
-  // under the button.
-  if (close_button_pressed_) return false;
+  // Releasing a press that a close button or overlay pill took is not a click
+  // on what is under the overlay.
+  if (close_button_pressed_ || overlay_pill_pressed_) return false;
   // Neither is the end of a drag, even when the pointer is back near where the
   // drag started.
   if (HasMovedBeyondClickDistance()) return false;
@@ -11468,9 +11717,8 @@ void Timeline::DrawBookmarks(Pixel timeline_width,
   ImDrawList* draw_list = ImGui::GetWindowDrawList();
   // Clip bookmark lines and pills to `timeline_area` (clear of ##LabelResizer
   // and scrollbars) without painting over ImGui foreground tooltips.
-  ImGui::PushClipRect(timeline_area.Min, timeline_area.Max,
-                      /*intersect_with_current_clip_rect=*/true);
-  std::optional<Microseconds> bookmark_to_delete;
+  draw_list->PushClipRect(timeline_area.Min, timeline_area.Max,
+                          /*intersect_with_current_clip_rect=*/true);
   const Microseconds tick_interval =
       CalculateTickInfo(px_per_time_unit_val).tick_interval;
 
@@ -11481,6 +11729,7 @@ void Timeline::DrawBookmarks(Pixel timeline_width,
   const Pixel available_w =
       std::max(0.0f, timeline_area.GetWidth() - 4.0f);
   const Pixel pill_chrome_w = OverlayPillChromeWidth(/*has_close_button=*/true);
+  const ImRect interactive_area = GetInteractiveOverlayArea();
 
   for (const Microseconds time : bookmarks_) {
     const Pixel x = TimeToScreenX(time, screen_x_offset, px_per_time_unit_val);
@@ -11517,20 +11766,15 @@ void Timeline::DrawBookmarks(Pixel timeline_width,
         ResolveOverlayPillY(base_pill_y, pill_left, pill_w, pill_h);
     const OverlayPillLayout pill_layout = ComputeOverlayPillLayout(
         pill_left, pill_y, label_size, /*has_close_button=*/true);
-    DrawOverlayPillBox(draw_list, pill_layout, label, kBookmarkColor,
-                       kWhiteColor);
-
-    if (DrawCloseButton(draw_list, pill_layout.close_button_pos,
-                        pill_layout.pill_rect, kBookmarkCloseBgColor,
-                        kBookmarkCloseHoverColor)) {
-      bookmark_to_delete = time;
-    }
+    OverlayPillHitTarget target = BuildOverlayPillTarget(
+        pill_layout, interactive_area, label, kBookmarkColor, kWhiteColor,
+        /*border_color=*/std::nullopt, kBookmarkCloseBgColor,
+        kBookmarkCloseHoverColor);
+    target.kind = OverlayPillHitTarget::Kind::kBookmark;
+    target.bookmark_time = time;
+    overlay_pill_hit_targets_.push_back(std::move(target));
   }
-  ImGui::PopClipRect();
-
-  if (bookmark_to_delete) {
-    RemoveBookmark(*bookmark_to_delete);
-  }
+  draw_list->PopClipRect();
 }
 
 void Timeline::AddBookmark(Microseconds time) {

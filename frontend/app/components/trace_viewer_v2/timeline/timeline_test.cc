@@ -15526,6 +15526,128 @@ TEST_F(TimelineTimeRangeUndoTest,
 }
 
 TEST_F(TimelineTimeRangeUndoTest,
+       ClickingCanvasTimeRangeOrBookmarkPillEmitsEditAnnotationLabel) {
+  SetThreadWithEvent(/*start=*/0.0, /*duration=*/165.5);
+  timeline_.SetVisibleRange({0.0, 165.5});
+  timeline_.set_data_time_range({0.0, 165.5});
+  timeline_.AddSelectedTimeRange({20.0, 60.0});
+  timeline_.SetSelectedTimeRangeLabels({{{20.0, 60.0}, "Stall"}});
+  timeline_.set_bookmarks_enabled(true);
+  timeline_.AddBookmark(80.0);
+  timeline_.SetBookmarkLabels({{80.0, "Peak"}});
+
+  std::vector<EventData> edit_events;
+  int selected_events = 0;
+  timeline_.set_event_callback(
+      [&](absl::string_view type, const EventData& payload) {
+        if (type == kEditAnnotationLabel) {
+          edit_events.push_back(payload);
+        } else if (type == kEventSelected) {
+          ++selected_events;
+        }
+      });
+
+  SimulateFrame();
+  const float pill_y = kRulerHeight + kSelectedTimeRangeTextTopPadding + 6.0f;
+  ImGuiIO& io = ImGui::GetIO();
+
+  // Disabled by default: clicking the pill does not emit edit_annotation_label.
+  io.AddMousePosEvent(TimeToX(40.0), pill_y);
+  SimulateFrame();
+  io.AddMouseButtonEvent(0, true);
+  SimulateFrame();
+  io.AddMouseButtonEvent(0, false);
+  SimulateFrame();
+  EXPECT_TRUE(edit_events.empty());
+
+  // Enable annotation label editing, clear prior selection by clicking empty
+  // canvas, and reset selection count so Ctrl+Click click-through is caught.
+  timeline_.set_annotation_label_editing_enabled(true);
+  io.AddMousePosEvent(TimeToX(95.0), kRulerHeight + 120.0f);
+  SimulateFrame();
+  io.AddMouseButtonEvent(0, true);
+  SimulateFrame();
+  io.AddMouseButtonEvent(0, false);
+  SimulateFrame();
+  ASSERT_EQ(timeline_.selected_event_index(), -1);
+  selected_events = 0;
+
+  // Modifier-click (Ctrl+Click) must NOT emit edit_annotation_label or select
+  // the underlying event.
+  io.AddKeyEvent(ImGuiMod_Ctrl, true);
+  io.AddMousePosEvent(TimeToX(40.0), pill_y);
+  SimulateFrame();
+  io.AddMouseButtonEvent(0, true);
+  SimulateFrame();
+  io.AddMouseButtonEvent(0, false);
+  SimulateFrame();
+  io.AddKeyEvent(ImGuiMod_Ctrl, false);
+  SimulateFrame();
+  EXPECT_TRUE(edit_events.empty());
+  EXPECT_EQ(selected_events, 0);
+  EXPECT_EQ(timeline_.selected_event_index(), -1);
+
+  // Unmodified click emits edit_annotation_label on release (not press) and
+  // suppresses underlying event selection.
+  io.AddMousePosEvent(TimeToX(40.0), pill_y);
+  SimulateFrame();
+  io.AddMouseButtonEvent(0, true);
+  SimulateFrame();
+  EXPECT_TRUE(edit_events.empty());
+  io.AddMouseButtonEvent(0, false);
+  SimulateFrame();
+
+  ASSERT_EQ(edit_events.size(), 1);
+  EXPECT_EQ(std::any_cast<std::string>(
+                edit_events[0].at(std::string(kEditAnnotationKind))),
+            "time_range");
+  EXPECT_DOUBLE_EQ(std::any_cast<double>(edit_events[0].at(
+                       std::string(kSelectedTimeRangeStart))),
+                   20.0);
+  EXPECT_DOUBLE_EQ(std::any_cast<double>(edit_events[0].at(
+                       std::string(kSelectedTimeRangeEnd))),
+                   60.0);
+  EXPECT_EQ(std::any_cast<std::string>(
+                edit_events[0].at(std::string(kEditAnnotationLabelText))),
+            "Stall");
+  EXPECT_GT(std::any_cast<double>(
+                edit_events[0].at(std::string(kEditAnnotationScreenX))),
+            0.0);
+  EXPECT_GE(std::any_cast<double>(
+                edit_events[0].at(std::string(kEditAnnotationScreenY))),
+            kRulerHeight);
+  EXPECT_EQ(selected_events, 0);
+  // Clicking the label must not delete the time range.
+  EXPECT_EQ(timeline_.selected_time_ranges().size(), 1);
+
+  // Click the Bookmark pill text just right of 80.0 below the ruler.
+  io.AddMousePosEvent(TimeToX(80.0) + 18.0f, pill_y);
+  SimulateFrame();
+  io.AddMouseButtonEvent(0, true);
+  SimulateFrame();
+  io.AddMouseButtonEvent(0, false);
+  SimulateFrame();
+
+  ASSERT_EQ(edit_events.size(), 2);
+  EXPECT_EQ(std::any_cast<std::string>(
+                edit_events[1].at(std::string(kEditAnnotationKind))),
+            "bookmark");
+  EXPECT_DOUBLE_EQ(
+      std::any_cast<double>(edit_events[1].at(std::string(kBookmarkTime))),
+      80.0);
+  EXPECT_EQ(std::any_cast<std::string>(
+                edit_events[1].at(std::string(kEditAnnotationLabelText))),
+            "Peak");
+  EXPECT_GT(std::any_cast<double>(
+                edit_events[1].at(std::string(kEditAnnotationScreenX))),
+            0.0);
+  EXPECT_GE(std::any_cast<double>(
+                edit_events[1].at(std::string(kEditAnnotationScreenY))),
+            kRulerHeight);
+  EXPECT_EQ(timeline_.bookmarks().size(), 1);
+}
+
+TEST_F(TimelineTimeRangeUndoTest,
        CommittedEdgeResizeClearsRedoWhileEscapeCancelledResizePreservesIt) {
   SetThreadWithEvent(/*start=*/0.0, /*duration=*/100.0);
   const float row_y = SelectTimeRangeAndGetFirstRowY();

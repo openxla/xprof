@@ -363,6 +363,8 @@ declare global {
   SetTrackManagementEnabled?(enabled: boolean): void;
   /** Enables or disables adding and rendering timeline bookmarks. */
   SetBookmarksEnabled?(enabled: boolean): void;
+  /** Enables or disables clicking canvas pills to edit annotation labels. */
+  SetAnnotationLabelEditingEnabled?(enabled: boolean): void;
   /** Enables or disables timeline overview minimap updates. */
   SetMinimapEnabled?(enabled: boolean): void;
   /**

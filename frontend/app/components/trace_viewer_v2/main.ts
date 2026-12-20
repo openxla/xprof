@@ -551,6 +551,26 @@ declare global {
        * emits a viewport-changed event so host URL state stays in sync.
        */
       showTimeRange?(startUs: number, endUs: number): void;
+      /** Smoothly frames a time range (or centers a point timestamp when start == end). */
+      focusTimeRange?(startUs: number, endUs: number): void;
+      /**
+       * Restores a saved selected time range without recording undo or emitting
+       * change events. Clears existing undo/redo history when a range is added.
+       */
+      restoreSelectedTimeRange?(startUs: number, endUs: number): boolean;
+      /**
+       * Removes all selected time ranges matching [startUs, endUs] within
+       * tolerance (1e-6 us) without emitting change events. Clears existing
+       * undo/redo history when any range is removed.
+       */
+      removeSelectedTimeRange?(startUs: number, endUs: number): boolean;
+      /** Restores a saved bookmark without emitting change events. */
+      restoreBookmark?(timeUs: number): boolean;
+      /**
+       * Removes all bookmarks matching `timeUs` within tolerance (1e-6 us)
+       * without emitting change events.
+       */
+      removeBookmark?(timeUs: number): boolean;
     };
   };
 }

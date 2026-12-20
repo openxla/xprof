@@ -1155,6 +1155,17 @@ class Timeline {
   void AddSelectedTimeRange(const TimeRange& range) {
     selected_time_ranges_.push_back(range);
   }
+  // Smoothly frames `range` in the viewport (with padding for spans, or
+  // centering the current zoom level for point timestamps such as bookmarks).
+  void FocusTimeRange(const TimeRange& range);
+  // Silently restores a saved selected time range without emitting a change
+  // event, clearing existing undo/redo history when a range is added. Returns
+  // false if an equivalent range already exists.
+  bool RestoreSelectedTimeRange(const TimeRange& range);
+  // Silently removes all selected time ranges matching `range` within
+  // floating-point tolerance without emitting a change event, clearing existing
+  // undo/redo history when any range is removed.
+  bool RemoveSelectedTimeRangeByBounds(const TimeRange& range);
   // Undoes the last user edit to `selected_time_ranges_` (adding, closing, or
   // clearing ranges). Returns false if there is no edit to undo.
   bool UndoSelectedTimeRangeEdit();
@@ -1414,6 +1425,12 @@ class Timeline {
 
   // Removes the specified bookmark.
   void RemoveBookmark(Microseconds time);
+  // Restores a saved bookmark without pixel-threshold deduplication or emitting
+  // a change event. Returns false if an equivalent bookmark already exists.
+  bool RestoreBookmark(Microseconds time);
+  // Silently removes all bookmarks matching `time` within floating-point
+  // tolerance without emitting a change event.
+  bool RemoveBookmarkByTime(Microseconds time);
 
   const std::vector<Microseconds>& bookmarks() const { return bookmarks_; }
   // Enables motion in the track sidebar: expand / collapse transitions that
@@ -3629,6 +3646,8 @@ class Timeline {
 
   // The maximum number of edits to `selected_time_ranges_` that can be undone.
   static constexpr size_t kMaxTimeRangeUndoSteps = 50;
+  // Tolerance in microseconds when matching stored overlay ranges/bookmarks.
+  static constexpr Microseconds kOverlayMatchTolerance = 1e-6;
   std::vector<TimeRange> selected_time_ranges_;
   // Snapshots of `selected_time_ranges_` taken before each user edit, oldest
   // first.

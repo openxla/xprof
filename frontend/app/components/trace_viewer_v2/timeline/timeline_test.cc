@@ -13864,6 +13864,55 @@ TEST_F(TimelineTimeRangeUndoTest, ResetForNewDatasetClearsUndoHistory) {
   EXPECT_THAT(timeline_.selected_time_ranges(), IsEmpty());
 }
 
+TEST_F(TimelineTimeRangeUndoTest,
+       RestoreAndRemoveClearUndoRedoOnlyWhenMutating) {
+  timeline_.SetVisibleRange({0.0, 165.5});
+  timeline_.set_data_time_range({0.0, 165.5});
+  SimulateFrame();
+
+  DragTimeRange(10.0, 30.0);
+  DragTimeRange(50.0, 70.0);
+  ASSERT_EQ(timeline_.selected_time_ranges().size(), 2);
+  ASSERT_TRUE(timeline_.UndoSelectedTimeRangeEdit());
+  const TimeRange first = timeline_.selected_time_ranges()[0];
+
+  // Duplicate restore and non-matching remove preserve undo/redo history.
+  EXPECT_FALSE(timeline_.RestoreSelectedTimeRange(first));
+  EXPECT_FALSE(timeline_.RemoveSelectedTimeRangeByBounds({90.0, 100.0}));
+  EXPECT_TRUE(timeline_.RedoSelectedTimeRangeEdit());
+  ASSERT_TRUE(timeline_.UndoSelectedTimeRangeEdit());
+
+  // Mutating restore clears both undo and redo stacks.
+  EXPECT_TRUE(timeline_.RestoreSelectedTimeRange({80.0, 100.0}));
+  EXPECT_FALSE(timeline_.UndoSelectedTimeRangeEdit());
+  EXPECT_FALSE(timeline_.RedoSelectedTimeRangeEdit());
+
+  // Re-seed undo/redo and verify mutating remove clears both stacks.
+  DragTimeRange(110.0, 120.0);
+  DragTimeRange(130.0, 140.0);
+  ASSERT_TRUE(timeline_.UndoSelectedTimeRangeEdit());
+  EXPECT_TRUE(timeline_.RemoveSelectedTimeRangeByBounds({80.0, 100.0}));
+  EXPECT_FALSE(timeline_.UndoSelectedTimeRangeEdit());
+  EXPECT_FALSE(timeline_.RedoSelectedTimeRangeEdit());
+
+  // Active edge resize: matches original_range, ignores transient drag preview.
+  const float row_y = kRulerHeight + 10.0f;
+  ImGuiIO& io = ImGui::GetIO();
+  io.AddMousePosEvent(TimeToX(first.end()), row_y);
+  SimulateFrame();
+  io.AddMouseButtonEvent(0, true);
+  SimulateFrame();
+  io.AddMousePosEvent(TimeToX(first.end() + 10.0), row_y);
+  SimulateFrame();
+  const TimeRange transient = timeline_.selected_time_ranges()[0];
+  ASSERT_GT(std::abs(transient.end() - first.end()), 1.0);
+  EXPECT_FALSE(timeline_.RemoveSelectedTimeRangeByBounds(transient));
+  EXPECT_FALSE(timeline_.RestoreSelectedTimeRange(first));
+  EXPECT_TRUE(timeline_.RemoveSelectedTimeRangeByBounds(first));
+  io.AddMouseButtonEvent(0, false);
+  SimulateFrame();
+}
+
 TEST_F(TimelineTimeRangeUndoTest, CtrlAndCmdZUndoLastTimeRangeEdit) {
   timeline_.SetVisibleRange({0.0, 165.5});
   timeline_.set_data_time_range({0.0, 165.5});
@@ -33900,6 +33949,106 @@ TEST_F(RealTimelineImGuiFixture, EmitsBookmarksChangedOnAddAndRemove) {
   // ResetForNewDataset does not emit a user deletion.
   timeline_.ResetForNewDataset();
   EXPECT_EQ(emitted.size(), 3);
+}
+
+TEST_F(RealTimelineImGuiFixture, FocusTimeRangeFramesSpanAndCentersPoint) {
+  int viewport_changed_count = 0;
+  timeline_.set_event_callback([&](absl::string_view type, const EventData&) {
+    if (type == kViewportChanged) ++viewport_changed_count;
+  });
+
+  // No-op when data_time_range_ is empty or bounds are non-finite.
+  timeline_.FocusTimeRange({100.0, 200.0});
+  EXPECT_EQ(timeline_.visible_range_target(), TimeRange::Zero());
+  EXPECT_EQ(viewport_changed_count, 0);
+
+  timeline_.SetVisibleRange({0.0, 2000.0});
+  timeline_.set_data_time_range({0.0, 10000.0});
+  SimulateFrame();
+
+  timeline_.FocusTimeRange({1000.0, 2000.0});
+  EXPECT_DOUBLE_EQ(timeline_.visible_range_target().start(), 850.0);
+  EXPECT_DOUBLE_EQ(timeline_.visible_range_target().end(), 2150.0);
+  EXPECT_EQ(viewport_changed_count, 1);
+
+  // Point timestamp centers while preserving current target zoom width.
+  timeline_.SetVisibleRange({0.0, 2000.0});
+  timeline_.FocusTimeRange({5000.0, 5000.0});
+  EXPECT_DOUBLE_EQ(timeline_.visible_range_target().start(), 4000.0);
+  EXPECT_DOUBLE_EQ(timeline_.visible_range_target().end(), 6000.0);
+  EXPECT_EQ(viewport_changed_count, 2);
+
+  // Focusing near the end shifts inside data_time_range_ without shrinking.
+  timeline_.FocusTimeRange({9800.0, 9800.0});
+  EXPECT_DOUBLE_EQ(timeline_.visible_range_target().start(), 8000.0);
+  EXPECT_DOUBLE_EQ(timeline_.visible_range_target().end(), 10000.0);
+
+  // Non-finite inputs are ignored.
+  timeline_.FocusTimeRange({std::numeric_limits<double>::quiet_NaN(), 5000.0});
+  EXPECT_DOUBLE_EQ(timeline_.visible_range_target().start(), 8000.0);
+
+  // Far-out-of-range point timestamps clamp before offsetting by `half` so
+  // ULP rounding cannot collapse the visible range to zero width.
+  timeline_.FocusTimeRange({1e20, 1e20});
+  EXPECT_DOUBLE_EQ(timeline_.visible_range_target().start(), 8000.0);
+  EXPECT_DOUBLE_EQ(timeline_.visible_range_target().end(), 10000.0);
+}
+
+TEST_F(RealTimelineImGuiFixture,
+       RestoreAndRemoveSelectedTimeRangeHandlesToleranceAndDeduplication) {
+  int emitted_count = 0;
+  timeline_.set_event_callback([&](absl::string_view type, const EventData&) {
+    if (type == kSelectedTimeRangesChanged) ++emitted_count;
+  });
+
+  EXPECT_FALSE(timeline_.RestoreSelectedTimeRange(
+      {std::numeric_limits<double>::quiet_NaN(), 200.0}));
+  EXPECT_FALSE(timeline_.RestoreSelectedTimeRange(
+      {100.0, std::numeric_limits<double>::infinity()}));
+  EXPECT_TRUE(timeline_.RestoreSelectedTimeRange({100.0, 200.0}));
+  // Duplicate within tolerance is ignored; restore neither emits nor records
+  // undo.
+  EXPECT_FALSE(timeline_.RestoreSelectedTimeRange({100.0 + 1e-7, 200.0}));
+  EXPECT_FALSE(timeline_.RestoreSelectedTimeRange({100.0, 100.0}));
+  EXPECT_EQ(emitted_count, 0);
+  EXPECT_FALSE(timeline_.UndoSelectedTimeRangeEdit());
+  ASSERT_THAT(timeline_.selected_time_ranges(),
+              ElementsAre(TimeRange{100.0, 200.0}));
+
+  // Duplicate copies on the canvas are all removed silently without echo.
+  timeline_.AddSelectedTimeRange({100.0, 200.0});
+  ASSERT_EQ(timeline_.selected_time_ranges().size(), 2);
+  EXPECT_TRUE(timeline_.RemoveSelectedTimeRangeByBounds({100.0 + 5e-7, 200.0}));
+  EXPECT_FALSE(timeline_.RemoveSelectedTimeRangeByBounds({100.0, 200.0}));
+  EXPECT_EQ(emitted_count, 0);
+  EXPECT_THAT(timeline_.selected_time_ranges(), IsEmpty());
+  EXPECT_FALSE(timeline_.UndoSelectedTimeRangeEdit());
+}
+
+TEST_F(RealTimelineImGuiFixture,
+       RestoreAndRemoveBookmarkHandlesToleranceAndDeduplication) {
+  timeline_.set_bookmarks_enabled(true);
+  int emitted_count = 0;
+  timeline_.set_event_callback([&](absl::string_view type, const EventData&) {
+    if (type == kBookmarksChanged) ++emitted_count;
+  });
+
+  EXPECT_FALSE(
+      timeline_.RestoreBookmark(std::numeric_limits<double>::quiet_NaN()));
+  EXPECT_FALSE(
+      timeline_.RestoreBookmark(std::numeric_limits<double>::infinity()));
+  EXPECT_TRUE(timeline_.RestoreBookmark(50.0));
+  // Very close distinct bookmarks both survive zoomed-out reload.
+  EXPECT_TRUE(timeline_.RestoreBookmark(50.01));
+  EXPECT_FALSE(timeline_.RestoreBookmark(50.0 + 1e-7));
+  EXPECT_EQ(emitted_count, 0);
+  EXPECT_THAT(timeline_.bookmarks(), ElementsAre(50.0, 50.01));
+
+  // Host-driven removal is silent (does not echo bookmarks_changed).
+  EXPECT_TRUE(timeline_.RemoveBookmarkByTime(50.0 + 5e-7));
+  EXPECT_FALSE(timeline_.RemoveBookmarkByTime(999.0));
+  EXPECT_EQ(emitted_count, 0);
+  EXPECT_THAT(timeline_.bookmarks(), ElementsAre(50.01));
 }
 }  // namespace
 }  // namespace testing

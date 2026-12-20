@@ -297,10 +297,22 @@
                         <div
                           class="json-event-details-title"
                           [class.is-sticky]="isJsonTitleStuck">
-                          Event details
+                          <span>Event details</span>
+                          <button
+                            *ngIf="selectedJsonSnippet && rightSidePanelEnabled && commentsSessionId"
+                            type="button"
+                            xprofButtonKeyboardActivation
+                            class="annotate-json-selection-btn"
+                            (mousedown)="$event.preventDefault()"
+                            (click)="annotateJsonSelection($event)">
+                            <mat-icon aria-hidden="true">add_comment</mat-icon>
+                            <span>Annotate selection</span>
+                          </button>
                         </div>
-                        <ngx-json-viewer [json]="selectedEventJson" [depth]="3">
-                        </ngx-json-viewer>
+                        <div #jsonViewerContent class="json-viewer-content">
+                          <ngx-json-viewer [json]="selectedEventJson" [depth]="3">
+                          </ngx-json-viewer>
+                        </div>
                       </div>
                     </ng-container>
                     <ng-template #flatLeftDetails>

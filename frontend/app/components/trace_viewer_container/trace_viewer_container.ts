@@ -1194,6 +1194,63 @@ export class TraceViewerContainer
     });
   }
 
+  /** Tracks highlighted text inside the JSON details tree for annotation. */
+  private updateJsonSelectionSnippet(): void {
+    const container = this.jsonViewerContent?.nativeElement;
+    if (
+      !container ||
+      !this.rightSidePanelEnabled ||
+      !this.commentsSessionId ||
+      !toCommentAnchor(this.selectedEvent)?.event
+    ) {
+      this.setSelectedJsonSnippet('');
+      return;
+    }
+    const selection = window.getSelection();
+    let nextSnippet = '';
+    if (
+      selection &&
+      !selection.isCollapsed &&
+      selection.anchorNode &&
+      selection.focusNode &&
+      container.contains(selection.anchorNode) &&
+      container.contains(selection.focusNode)
+    ) {
+      nextSnippet = truncateAnnotationSnippet(
+        selection.toString().replace(/\s+/g, ' '),
+      );
+    }
+    this.setSelectedJsonSnippet(nextSnippet);
+  }
+
+  private setSelectedJsonSnippet(nextSnippet: string): void {
+    const visibilityChanged =
+      Boolean(nextSnippet) !== Boolean(this.selectedJsonSnippet);
+    this.selectedJsonSnippet = nextSnippet;
+    if (visibilityChanged) {
+      this.ngZone.run(() => {
+        this.cdRef.markForCheck();
+      });
+    }
+  }
+
+  /** Opens the Annotations panel anchored to the selected JSON snippet. */
+  annotateJsonSelection(event?: Event): void {
+    event?.preventDefault();
+    event?.stopPropagation();
+    const snippet = this.selectedJsonSnippet.trim();
+    const current = toCommentAnchor(this.selectedEvent)?.event;
+    if (!current || !snippet) return;
+    this.selectedJsonSnippet = '';
+    window.getSelection()?.removeAllRanges();
+    this.openAnnotationsWithAnchor({
+      kind: 'detail_field',
+      event: current,
+      field: 'JSON',
+      snippet,
+    });
+  }
+
   /**
    * Selects the timeline event with the given name and time and brings it into
    * view. The event is identified by name and time, not by index, because its
@@ -1368,6 +1425,10 @@ export class TraceViewerContainer
   };
   /** Bumped when canvas edits update stored annotations outside the panel. */
   protected annotationsRevision = 0;
+  @ViewChild('jsonViewerContent')
+  jsonViewerContent?: ElementRef<HTMLElement>;
+  /** Currently highlighted text snippet inside the JSON details tree. */
+  protected selectedJsonSnippet = '';
   private restoredAnnotationsSessionId = '';
   private datasetReadyForAnnotationRestore = false;
   private openCommentCount = 0;
@@ -1660,6 +1721,13 @@ export class TraceViewerContainer
       'fullscreenchange',
       this.fullscreenChangeEventListener,
     );
+    this.ngZone.runOutsideAngular(() => {
+      fromEvent(document, 'selectionchange')
+        .pipe(takeUntil(this.destroyed))
+        .subscribe(() => {
+          this.updateJsonSelectionSnippet();
+        });
+    });
     window.addEventListener(
       EVENT_HOVERED_EVENT_NAME,
       this.eventHoveredEventListener,
@@ -1863,6 +1931,7 @@ export class TraceViewerContainer
       }
     }
     if (changes['selectedEvent']) {
+      this.selectedJsonSnippet = '';
       const prevId = getSelectedEventId(changes['selectedEvent'].previousValue);
       const currId = getSelectedEventId(changes['selectedEvent'].currentValue);
       if (currId === undefined || currId !== prevId) {

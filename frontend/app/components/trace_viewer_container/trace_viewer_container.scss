@@ -1491,6 +1491,10 @@ button.overflow-menu-btn.mat-mdc-icon-button {
         position: sticky;
         top: 0;
         z-index: 1;
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
         // Full-bleed opaque header: the scroll container drops its top padding
         // (see .split-area-left .split-area-inner) so the pinned title sits
         // flush at the very top, while the negative side margins cancel the
@@ -1517,6 +1521,31 @@ button.overflow-menu-btn.mat-mdc-icon-button {
         &.is-sticky {
           border-bottom-color: var(--mat-sys-outline-variant);
           box-shadow: 0 4px 8px rgba(0, 0, 0, 0.15);
+        }
+
+        .annotate-json-selection-btn {
+          display: inline-flex;
+          align-items: center;
+          flex-shrink: 0;
+          gap: 4px;
+          margin: -3px 0;
+          padding: 2px 8px;
+          border: 1px solid var(--mat-sys-outline-variant);
+          border-radius: 12px;
+          background: var(--mat-sys-primary-container);
+          color: var(--mat-sys-on-primary-container);
+          font-size: 11px;
+          font-weight: 500;
+          line-height: 16px;
+          white-space: nowrap;
+          cursor: pointer;
+
+          mat-icon {
+            width: 14px;
+            height: 14px;
+            font-size: 14px;
+            line-height: 14px;
+          }
         }
       }
 

@@ -59,6 +59,7 @@ import {
   getThreadAnchor,
   loadOpenCommentCount,
   loadStoredComments,
+  type RegionAnnotationAnchor,
   type ResizedCanvasRange,
   syncCanvasBookmarksWithResult,
   syncCanvasTimeRangesWithResult,
@@ -211,6 +212,81 @@ function detectMacPlatform(): boolean {
   const platform =
     nav.userAgentData?.platform || nav.platform || nav.userAgent || '';
   return /mac|iphone|ipad|ipod/i.test(platform);
+}
+
+interface ParsedBoxSelectionPayload {
+  isBoxSelection: boolean;
+  anchor: RegionAnnotationAnchor | null;
+}
+
+/**
+ * Parses an `events_selected_data` JSON payload once, identifying whether it
+ * came from a Select-mode box selection (carrying `metrics`, `rawEvents`, or
+ * `counters` rather than a StaticKernelViewer Timing-mode range summary) and
+ * extracting its `RegionAnnotationAnchor` when available.
+ */
+function parseSelectModeBoxSelection(
+  dataString?: string,
+): ParsedBoxSelectionPayload {
+  if (!dataString) return {isBoxSelection: false, anchor: null};
+  try {
+    const parsed: unknown = JSON.parse(dataString);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return {isBoxSelection: false, anchor: null};
+    }
+    const obj = parsed as Record<string, unknown>;
+    const isBoxSelection =
+      'metrics' in obj || 'rawEvents' in obj || 'counters' in obj;
+    if (!isBoxSelection) {
+      return {isBoxSelection: false, anchor: null};
+    }
+    const startUs = obj['selectionStartUs'];
+    const extentUs = obj['selectionExtentUs'];
+    if (
+      typeof startUs !== 'number' ||
+      !Number.isFinite(startUs) ||
+      typeof extentUs !== 'number' ||
+      !Number.isFinite(extentUs) ||
+      extentUs < 0
+    ) {
+      return {isBoxSelection: true, anchor: null};
+    }
+    let eventCount = 0;
+    const metrics = obj['metrics'];
+    if (Array.isArray(metrics)) {
+      for (const item of metrics) {
+        if (item && typeof item === 'object') {
+          const count = (item as Record<string, unknown>)['count'];
+          if (
+            typeof count === 'number' &&
+            Number.isFinite(count) &&
+            Number.isInteger(count) &&
+            count > 0
+          ) {
+            eventCount += count;
+          }
+        }
+      }
+    }
+    const counters = obj['counters'];
+    if (Array.isArray(counters)) {
+      eventCount += counters.length;
+    }
+    if (extentUs === 0 && eventCount === 0) {
+      return {isBoxSelection: true, anchor: null};
+    }
+    return {
+      isBoxSelection: true,
+      anchor: {
+        kind: 'region',
+        startUs,
+        endUs: startUs + extentUs,
+        eventCount,
+      },
+    };
+  } catch {
+    return {isBoxSelection: false, anchor: null};
+  }
 }
 
 /**
@@ -1135,8 +1211,22 @@ export class TraceViewerContainer
   protected clearCommentAnchorOverride(): void {
     if (!this.commentAnchorOverride) return;
     this.commentAnchorOverride = null;
-    this.commentAnchor = toCommentAnchor(this.selectedEvent);
+    this.commentAnchor = this.resolveSelectionCommentAnchor();
     this.cdRef.markForCheck();
+  }
+
+  private resolveSelectionCommentAnchor(
+    eventAnchor: CommentAnchor | null = toCommentAnchor(this.selectedEvent),
+  ): CommentAnchor | null {
+    return (
+      eventAnchor ??
+      (this.selectedEvent && this.selectedRegionAnchor
+        ? {
+            label: formatAnnotationLabel(this.selectedRegionAnchor),
+            annotation: this.selectedRegionAnchor,
+          }
+        : null)
+    );
   }
 
   /**
@@ -1429,6 +1519,7 @@ export class TraceViewerContainer
   jsonViewerContent?: ElementRef<HTMLElement>;
   /** Currently highlighted text snippet inside the JSON details tree. */
   protected selectedJsonSnippet = '';
+  private selectedRegionAnchor: RegionAnnotationAnchor | null = null;
   private restoredAnnotationsSessionId = '';
   private datasetReadyForAnnotationRestore = false;
   private openCommentCount = 0;
@@ -1909,6 +2000,7 @@ export class TraceViewerContainer
         // Wait for the new session's dataset load to reach STREAMING_DATA or
         // IDLE before painting its annotations onto the canvas.
         this.datasetReadyForAnnotationRestore = false;
+        this.selectedRegionAnchor = null;
       }
       if (
         changes['commentsSessionId'] ||
@@ -1918,7 +2010,11 @@ export class TraceViewerContainer
           this.activeRightSidePanelTab !== COMMENTS_TAB_ID)
       ) {
         this.composerFocusRequest = 0;
+        if (!this.rightSidePanelEnabled) {
+          this.selectedRegionAnchor = null;
+        }
         this.clearCommentAnchorOverride();
+        this.commentAnchor = this.resolveSelectionCommentAnchor();
       }
       // Comments are only read from storage while the panel is enabled.
       this.setOpenCommentCount(
@@ -1932,13 +2028,18 @@ export class TraceViewerContainer
     }
     if (changes['selectedEvent']) {
       this.selectedJsonSnippet = '';
+      const eventAnchor = toCommentAnchor(this.selectedEvent);
+      if (!this.selectedEvent || eventAnchor) {
+        this.selectedRegionAnchor = null;
+      }
       const prevId = getSelectedEventId(changes['selectedEvent'].previousValue);
       const currId = getSelectedEventId(changes['selectedEvent'].currentValue);
       if (currId === undefined || currId !== prevId) {
         this.commentAnchorOverride = null;
       }
       this.commentAnchor =
-        this.commentAnchorOverride ?? toCommentAnchor(this.selectedEvent);
+        this.commentAnchorOverride ??
+        this.resolveSelectionCommentAnchor(eventAnchor);
       if (currId !== undefined && currId !== prevId) {
         this.isHloTextCollapsed = true;
         this.isStackTraceCollapsed = true;
@@ -2281,6 +2382,11 @@ export class TraceViewerContainer
     if (!isEntrySelectedEvent(e)) {
       return;
     }
+    this.selectedRegionAnchor = null;
+    if (this.commentAnchor?.annotation?.kind === 'region') {
+      this.commentAnchor = null;
+      this.cdRef.markForCheck();
+    }
     this.selectedEventIndex = e.detail.eventIndex;
     this.selectedEventPresentInTimeline = e.detail.eventIndex !== -1;
     this.resolvedOperandNames = undefined;
@@ -2315,7 +2421,39 @@ export class TraceViewerContainer
 
   private readonly eventsSelectedEventListener = (e: Event) => {
     if (isEventsSelectedEvent(e)) {
+      const boxSelection = parseSelectModeBoxSelection(
+        e.detail.events_selected_data,
+      );
+      if (boxSelection.isBoxSelection) {
+        this.hasSelectedEvent = false;
+      }
+      if (this.rightSidePanelEnabled && this.commentsSessionId) {
+        this.selectedRegionAnchor = boxSelection.anchor;
+        if (this.selectedRegionAnchor) {
+          this.commentAnchor = {
+            label: formatAnnotationLabel(this.selectedRegionAnchor),
+            annotation: this.selectedRegionAnchor,
+          };
+        } else if (this.commentAnchor?.annotation?.kind === 'region') {
+          this.commentAnchor = toCommentAnchor(this.selectedEvent);
+        }
+      }
       this.eventsSelected.emit(e.detail);
+      this.cdRef.markForCheck();
+    } else if (
+      e instanceof CustomEvent &&
+      e.detail &&
+      typeof e.detail === 'object' &&
+      !Array.isArray(e.detail) &&
+      Object.keys(e.detail as Record<string, unknown>).length === 0
+    ) {
+      // WASM emits an empty `{}` detail when a box selection is cleared (including
+      // dragging an empty selection box while a single event was selected).
+      this.selectedRegionAnchor = null;
+      this.hasSelectedEvent = false;
+      this.commentAnchor = null;
+      this.eventsSelected.emit(null);
+      this.cdRef.markForCheck();
     } else {
       console.warn(
         'TraceViewerContainer: Received event but failed type guard',

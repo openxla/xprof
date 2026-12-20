@@ -416,6 +416,16 @@ function formatDistinctRangeEndpoints(
 /** Maximum displayed character length of an inline detail/JSON snippet. */
 export const MAX_SNIPPET_LENGTH = 48;
 
+/**
+ * Truncates an annotation snippet to `MAX_SNIPPET_LENGTH` characters, appending
+ * `'...'` when trimmed so persisted `localStorage` entries stay bounded.
+ */
+export function truncateAnnotationSnippet(text: string): string {
+  const trimmed = text.trim();
+  if (trimmed.length <= MAX_SNIPPET_LENGTH) return trimmed;
+  return `${trimmed.slice(0, MAX_SNIPPET_LENGTH - 3)}...`;
+}
+
 /** Returns a concise automatic label describing `anchor`. */
 export function formatAnnotationLabel(anchor: AnnotationAnchor): string {
   switch (anchor.kind) {
@@ -440,13 +450,8 @@ export function formatAnnotationLabel(anchor: AnnotationAnchor): string {
     case 'detail_field': {
       const base = `${anchor.event.name} · ${anchor.field}`;
       if (!anchor.snippet) return base;
-      const trimmed = anchor.snippet.trim();
-      if (!trimmed) return base;
-      const snippet =
-        trimmed.length > MAX_SNIPPET_LENGTH
-          ? `${trimmed.slice(0, MAX_SNIPPET_LENGTH - 3)}...`
-          : trimmed;
-      return `${base}: ${snippet}`;
+      const snippet = truncateAnnotationSnippet(anchor.snippet);
+      return snippet ? `${base}: ${snippet}` : base;
     }
     case 'region': {
       const start = Math.min(anchor.startUs, anchor.endUs);

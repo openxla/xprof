@@ -1629,7 +1629,8 @@ button.overflow-menu-btn.mat-mdc-icon-button {
       }
 
       &:hover .annotate-row-btn,
-      &:focus-within .annotate-row-btn {
+      &.flow-event-row:focus-within .annotate-row-btn,
+      .annotate-row-btn:focus-visible {
         opacity: 1;
         pointer-events: auto;
       }
@@ -1643,6 +1644,22 @@ button.overflow-menu-btn.mat-mdc-icon-button {
         width: 150px;
         flex-shrink: 0;
         color: var(--mat-sys-on-surface-variant);
+
+        &:has(> .annotate-row-btn) {
+          position: sticky;
+          top: 0;
+          display: inline-flex;
+          align-items: center;
+          gap: 4px;
+          padding-right: 6px;
+          box-sizing: border-box;
+
+          > .annotate-row-btn {
+            position: static;
+            margin-left: auto;
+            flex-shrink: 0;
+          }
+        }
       }
 
       .detail-value {

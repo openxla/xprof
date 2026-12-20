@@ -62,6 +62,7 @@ import {
   type ResizedCanvasRange,
   syncCanvasBookmarksWithResult,
   syncCanvasTimeRangesWithResult,
+  truncateAnnotationSnippet,
 } from './comments_panel';
 import {
   type FeatureOnboardingStep,
@@ -1162,6 +1163,35 @@ export class TraceViewerContainer
         ? {kind: 'flow', direction, fromEvent: peer, toEvent: current}
         : {kind: 'flow', direction, fromEvent: current, toEvent: peer};
     this.openAnnotationsWithAnchor(anchor);
+  }
+
+  /**
+   * Opens the Annotations panel anchored to a property row in the details view.
+   */
+  annotateDetailField(
+    field: string | undefined,
+    value: unknown,
+    event?: Event,
+  ): void {
+    event?.preventDefault();
+    event?.stopPropagation();
+    const current = toCommentAnchor(this.selectedEvent)?.event;
+    if (!current || !field) return;
+    const rawSnippet =
+      typeof value === 'string' || typeof value === 'number'
+        ? String(value).trim()
+        : '';
+    const singleLine =
+      field === 'Stack Trace'
+        ? rawSnippet.split('\n', 1)[0].trim()
+        : rawSnippet.replace(/\s+/g, ' ').trim();
+    const snippet = truncateAnnotationSnippet(singleLine);
+    this.openAnnotationsWithAnchor({
+      kind: 'detail_field',
+      event: current,
+      field,
+      ...(snippet ? {snippet} : {}),
+    });
   }
 
   /**

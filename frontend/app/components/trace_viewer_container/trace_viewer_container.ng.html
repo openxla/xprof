@@ -413,6 +413,16 @@
                             [title]="isStackTraceCollapsed ? 'Expand stack trace' : 'Collapse stack trace'">
                             <mat-icon>{{isStackTraceCollapsed ? 'keyboard_arrow_down' : 'keyboard_arrow_up'}}</mat-icon>
                           </button>
+                          <button
+                            *ngIf="rightSidePanelEnabled && commentsSessionId"
+                            type="button"
+                            xprofButtonKeyboardActivation
+                            class="annotate-row-btn"
+                            matTooltip="Annotate this field"
+                            [attr.aria-label]="'Annotate field ' + prop.property"
+                            (click)="annotateDetailField(prop.property, prop.value, $event)">
+                            <mat-icon aria-hidden="true">add_comment</mat-icon>
+                          </button>
                         </span>
                         <span class="detail-value hlo-preview" *ngIf="isPropCollapsed(prop)">{{getPropPreview(prop)}}</span>
                         <span class="detail-value" *ngIf="!isPropCollapsed(prop)">{{prop.value}}</span>

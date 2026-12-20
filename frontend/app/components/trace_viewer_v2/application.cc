@@ -468,6 +468,8 @@ void Application::Initialize() {
   timeline_->set_timeline_player_enabled(
       IsFeatureEnabled("enable_timeline_player"));
   timeline_->set_bookmarks_enabled(IsFeatureEnabled("bookmarks"));
+  timeline_->set_canvas_undo_redo_enabled(
+      traceviewer::IsCanvasUndoRedoEnabled());
   timeline_->set_minimap_enabled(IsFeatureEnabled("enable_minimap"));
   timeline_->set_hlo_dependency_arrows_enabled(
       IsFeatureEnabled("enable_hlo_dependency_arrows"));
@@ -570,6 +572,7 @@ void Application::Shutdown() {
     EventManager::Instance().DispatchEvent(kViewHistoryChanged, event_data);
   }
   feature_flags_cache_.clear();
+  traceviewer::SetCanvasUndoRedoEnabled(true);
   track_order_storage_key_ = std::string(kDefaultTrackOrderStorageKey);
   data_provider_.Reset();
   data_provider_.set_expand_all_processes_by_default(false);
@@ -705,6 +708,13 @@ void Application::SetVisibleFlowCategories(
     const emscripten::val& category_ids) {
   timeline_->SetVisibleFlowCategories(
       emscripten::vecFromJSArray<int>(category_ids));
+}
+
+void Application::SetCanvasUndoRedoEnabled(bool enabled) {
+  traceviewer::SetCanvasUndoRedoEnabled(enabled);
+  if (timeline_) {
+    timeline_->set_canvas_undo_redo_enabled(enabled);
+  }
 }
 
 bool Application::IsFeatureEnabled(const std::string& name) {

@@ -9312,19 +9312,21 @@ bool Timeline::HandleKeyboard() {
 
   // Undo / redo edits to selected time ranges ('Ctrl/Cmd+Z',
   // 'Ctrl/Cmd+Shift+Z', or non-macOS 'Ctrl+Y').
-  const bool has_primary_mod = io.KeyCtrl != io.KeySuper;
-  if (has_primary_mod && !io.KeyShift && !io.KeyAlt &&
-      ImGui::IsKeyPressed(ImGuiKey_Z, /*repeat=*/false)) {
-    if (UndoSelectedTimeRangeEdit()) {
-      is_interacting = true;
-    }
-  } else if (!io.KeyAlt &&
-             ((has_primary_mod && io.KeyShift &&
-               ImGui::IsKeyPressed(ImGuiKey_Z, /*repeat=*/false)) ||
-              (io.KeyCtrl && !io.KeySuper && !io.KeyShift &&
-               ImGui::IsKeyPressed(ImGuiKey_Y, /*repeat=*/false)))) {
-    if (RedoSelectedTimeRangeEdit()) {
-      is_interacting = true;
+  if (canvas_undo_redo_enabled_) {
+    const bool has_primary_mod = io.KeyCtrl != io.KeySuper;
+    if (has_primary_mod && !io.KeyShift && !io.KeyAlt &&
+        ImGui::IsKeyPressed(ImGuiKey_Z, /*repeat=*/false)) {
+      if (UndoSelectedTimeRangeEdit()) {
+        is_interacting = true;
+      }
+    } else if (!io.KeyAlt &&
+               ((has_primary_mod && io.KeyShift &&
+                 ImGui::IsKeyPressed(ImGuiKey_Z, /*repeat=*/false)) ||
+                (io.KeyCtrl && !io.KeySuper && !io.KeyShift &&
+                 ImGui::IsKeyPressed(ImGuiKey_Y, /*repeat=*/false)))) {
+      if (RedoSelectedTimeRangeEdit()) {
+        is_interacting = true;
+      }
     }
   }
 
@@ -9875,11 +9877,13 @@ bool Timeline::HandleSelectionOrTimeRangeAddition() {
 }
 
 void Timeline::RecordTimeRangeUndoState() {
+  if (!canvas_undo_redo_enabled_) return;
   RecordTimeRangeUndoState(selected_time_ranges_);
 }
 
 void Timeline::RecordTimeRangeUndoState(
     std::vector<TimeRange> previous_ranges) {
+  if (!canvas_undo_redo_enabled_) return;
   if (time_range_undo_stack_.size() == kMaxTimeRangeUndoSteps) {
     time_range_undo_stack_.pop_front();
   }
@@ -9970,6 +9974,26 @@ bool HasCommittedRangeMatching(
 
 }  // namespace
 
+void Timeline::SetSelectedTimeRangesSilent(std::vector<TimeRange> ranges) {
+  if (time_range_resizing_state_.has_value() ||
+      current_selected_time_range_.has_value() ||
+      (is_selecting_ && mouse_mode_ != MouseMode::kSelect)) {
+    CancelActiveMouseInteraction();
+  }
+  selected_time_ranges_.clear();
+  selected_time_ranges_.reserve(ranges.size());
+  for (const TimeRange& r : ranges) {
+    if (!std::isfinite(r.start()) || !std::isfinite(r.end())) continue;
+    const TimeRange normalized(std::min(r.start(), r.end()),
+                               std::max(r.start(), r.end()));
+    if (normalized.duration() > 0.0) {
+      selected_time_ranges_.push_back(normalized);
+    }
+  }
+  time_range_undo_stack_.clear();
+  time_range_redo_stack_.clear();
+  if (redraw_callback_) redraw_callback_();
+}
 bool Timeline::RestoreSelectedTimeRange(const TimeRange& range) {
   if (!std::isfinite(range.start()) || !std::isfinite(range.end())) {
     return false;
@@ -10025,11 +10049,14 @@ bool Timeline::RemoveSelectedTimeRangeByBounds(const TimeRange& range) {
   return true;
 }
 
+bool Timeline::CancelActiveTimeRangeResize() {
+  if (!CancelTimeRangeResize()) return false;
+  if (redraw_callback_) redraw_callback_();
+  return true;
+}
+
 bool Timeline::UndoSelectedTimeRangeEdit() {
-  if (CancelTimeRangeResize()) {
-    if (redraw_callback_) redraw_callback_();
-    return true;
-  }
+  if (CancelActiveTimeRangeResize()) return true;
   return StepTimeRangeHistory(time_range_undo_stack_, time_range_redo_stack_);
 }
 
@@ -11124,6 +11151,28 @@ void Timeline::RemoveBookmark(Microseconds time) {
     EmitBookmarksChanged();
     if (redraw_callback_) redraw_callback_();
   }
+}
+
+void Timeline::SetBookmarksSilent(std::vector<Microseconds> bookmarks) {
+  if (!bookmarks_enabled_) return;
+  bookmarks_.clear();
+  bookmarks_.reserve(bookmarks.size());
+  for (const Microseconds t : bookmarks) {
+    if (std::isfinite(t)) {
+      bookmarks_.push_back(t);
+    }
+  }
+  absl::c_sort(bookmarks_);
+  std::vector<Microseconds> deduped;
+  deduped.reserve(bookmarks_.size());
+  for (const Microseconds t : bookmarks_) {
+    if (deduped.empty() ||
+        std::abs(t - deduped.back()) > kOverlayMatchTolerance) {
+      deduped.push_back(t);
+    }
+  }
+  bookmarks_ = std::move(deduped);
+  if (redraw_callback_) redraw_callback_();
 }
 
 bool Timeline::RestoreBookmark(Microseconds time) {

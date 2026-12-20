@@ -693,6 +693,46 @@ EMSCRIPTEN_BINDINGS(trace_event_parser) {
                       return app.timeline().RemoveBookmarkByTime(time_us);
                     }))
       .function(
+          "setSelectedTimeRanges",
+          emscripten::optional_override([](traceviewer::Application& app,
+                                           const emscripten::val& flat_bounds) {
+            if (!app.IsInitialized() || !flat_bounds.isArray()) return;
+            const std::vector<double> values =
+                emscripten::vecFromJSArray<double>(flat_bounds);
+            std::vector<traceviewer::TimeRange> ranges;
+            ranges.reserve(values.size() / 2);
+            for (size_t i = 0; i + 1 < values.size(); i += 2) {
+              const double start = values[i];
+              const double end = values[i + 1];
+              if (std::isfinite(start) && std::isfinite(end)) {
+                ranges.emplace_back(std::min(start, end), std::max(start, end));
+              }
+            }
+            app.timeline().SetSelectedTimeRangesSilent(std::move(ranges));
+          }))
+      .function(
+          "setBookmarks",
+          emscripten::optional_override([](traceviewer::Application& app,
+                                           const emscripten::val& times_val) {
+            if (!app.IsInitialized() || !times_val.isArray()) return;
+            const std::vector<double> raw =
+                emscripten::vecFromJSArray<double>(times_val);
+            std::vector<Microseconds> times;
+            times.reserve(raw.size());
+            for (const double t : raw) {
+              if (std::isfinite(t)) times.push_back(t);
+            }
+            app.timeline().SetBookmarksSilent(std::move(times));
+          }))
+      .function("setCanvasUndoRedoEnabled",
+                &traceviewer::Application::SetCanvasUndoRedoEnabled)
+      .function(
+          "cancelActiveTimeRangeResize",
+          emscripten::optional_override([](traceviewer::Application& app) {
+            if (!app.IsInitialized()) return false;
+            return app.timeline().CancelActiveTimeRangeResize();
+          }))
+      .function(
           "revealCounterSample",
           emscripten::optional_override([](traceviewer::Application& app,
                                            const std::string& name,

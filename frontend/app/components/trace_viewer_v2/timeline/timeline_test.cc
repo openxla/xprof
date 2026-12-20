@@ -15100,6 +15100,172 @@ TEST_F(TimelineTimeRangeUndoTest, CtrlShiftZAndCtrlYRedoTimeRangeEdit) {
 }
 
 TEST_F(TimelineTimeRangeUndoTest,
+       SilentRangeAndBookmarkSettersReplaceWithoutEmittingEvents) {
+  SetThreadWithEvent(/*start=*/0.0, /*duration=*/100.0);
+  timeline_.set_bookmarks_enabled(false);
+  timeline_.SetBookmarksSilent({20.0});
+  EXPECT_TRUE(timeline_.bookmarks().empty());
+
+  timeline_.set_bookmarks_enabled(true);
+  // Seed prior ranges via user drag actions so both undo and redo stacks are
+  // non-empty before verifying replacement and stack clearing.
+  timeline_.SetVisibleRange({0.0, 100.0});
+  timeline_.set_data_time_range({0.0, 100.0});
+  SimulateFrame();
+  DragTimeRange(10.0, 20.0);
+  DragTimeRange(30.0, 40.0);
+  ASSERT_TRUE(timeline_.UndoSelectedTimeRangeEdit());
+  ASSERT_EQ(timeline_.selected_time_ranges().size(), 1);
+  timeline_.AddBookmark(5.0);
+  ASSERT_THAT(timeline_.bookmarks(), ElementsAre(5.0));
+
+  int emitted_events = 0;
+  int redraw_calls = 0;
+  timeline_.set_event_callback([&](absl::string_view type, const EventData&) {
+    if (type == kSelectedTimeRangesChanged || type == kBookmarksChanged) {
+      ++emitted_events;
+    }
+  });
+  timeline_.set_redraw_callback([&]() { ++redraw_calls; });
+
+  timeline_.SetSelectedTimeRangesSilent(
+      {{10.0, 30.0},
+       {50.0, 70.0},
+       {5.0, 5.0},
+       {0.0, std::numeric_limits<double>::infinity()},
+       {std::numeric_limits<double>::quiet_NaN(), 20.0}});
+  EXPECT_THAT(timeline_.selected_time_ranges(),
+              ElementsAre(TimeRange{10.0, 30.0}, TimeRange{50.0, 70.0}));
+  EXPECT_FALSE(timeline_.UndoSelectedTimeRangeEdit());
+  EXPECT_FALSE(timeline_.RedoSelectedTimeRangeEdit());
+  EXPECT_GT(redraw_calls, 0);
+
+  const int redraws_before_bookmarks = redraw_calls;
+  timeline_.SetBookmarksSilent({90.0, 20.0, 20.0 + 1e-7,
+                                std::numeric_limits<double>::quiet_NaN(),
+                                std::numeric_limits<double>::infinity()});
+  EXPECT_THAT(timeline_.bookmarks(), ElementsAre(20.0, 90.0));
+  EXPECT_GT(redraw_calls, redraws_before_bookmarks);
+  EXPECT_EQ(emitted_events, 0);
+
+  // Disabling canvas undo/redo clears existing history and stops
+  // Timeline::HandleKeyboard from cancelling an active edge resize via Ctrl+Z
+  // or recording time-range undo history.
+  timeline_.SetSelectedTimeRangesSilent({});
+  DragTimeRange(10.0, 20.0);
+  DragTimeRange(30.0, 40.0);
+  ASSERT_TRUE(timeline_.UndoSelectedTimeRangeEdit());
+  timeline_.set_canvas_undo_redo_enabled(false);
+  EXPECT_FALSE(timeline_.UndoSelectedTimeRangeEdit());
+  EXPECT_FALSE(timeline_.RedoSelectedTimeRangeEdit());
+  timeline_.SetBookmarksSilent({});
+  SetThreadWithEvent(/*start=*/0.0, /*duration=*/100.0);
+  const float row_y = SelectTimeRangeAndGetFirstRowY();
+  timeline_.SetSelectedTimeRangesSilent({{5.0, 25.0}});
+  SimulateFrame();
+  ImGuiIO& io = ImGui::GetIO();
+  io.AddMousePosEvent(TimeToX(25.0), row_y);
+  SimulateFrame();
+  io.AddMouseButtonEvent(0, true);
+  SimulateFrame();
+  io.AddMousePosEvent(TimeToX(60.0), row_y);
+  SimulateFrame();
+  ASSERT_NEAR(timeline_.selected_time_ranges()[0].end(), 60.0, 1e-3);
+  io.AddKeyEvent(ImGuiMod_Ctrl, true);
+  io.AddKeyEvent(ImGuiKey_Z, true);
+  SimulateFrame();
+  io.AddKeyEvent(ImGuiKey_Z, false);
+  io.AddKeyEvent(ImGuiMod_Ctrl, false);
+  SimulateFrame();
+  EXPECT_NEAR(timeline_.selected_time_ranges()[0].end(), 60.0, 1e-3);
+  io.AddMouseButtonEvent(0, false);
+  SimulateFrame();
+  EXPECT_NEAR(timeline_.selected_time_ranges()[0].end(), 60.0, 1e-3);
+  EXPECT_FALSE(timeline_.UndoSelectedTimeRangeEdit());
+
+  // SetSelectedTimeRangesSilent during an active edge resize cancels the drag.
+  timeline_.SetSelectedTimeRangesSilent({{5.0, 25.0}});
+  SimulateFrame();
+  io.AddMousePosEvent(TimeToX(25.0), row_y);
+  SimulateFrame();
+  io.AddMouseButtonEvent(0, true);
+  SimulateFrame();
+  io.AddMousePosEvent(TimeToX(45.0), row_y);
+  SimulateFrame();
+  timeline_.SetSelectedTimeRangesSilent({{10.0, 30.0}});
+  io.AddMousePosEvent(TimeToX(80.0), row_y);
+  SimulateFrame();
+  io.AddMouseButtonEvent(0, false);
+  SimulateFrame();
+  EXPECT_THAT(timeline_.selected_time_ranges(),
+              ElementsAre(TimeRange{10.0, 30.0}));
+
+  // SetSelectedTimeRangesSilent during an in-progress range draw cancels it.
+  timeline_.set_mouse_mode(MouseMode::kTiming);
+  io.AddMousePosEvent(TimeToX(15.0), row_y);
+  SimulateFrame();
+  io.AddMouseButtonEvent(0, true);
+  SimulateFrame();
+  io.AddMousePosEvent(TimeToX(35.0), row_y);
+  SimulateFrame();
+  timeline_.SetSelectedTimeRangesSilent({{50.0, 70.0}});
+  io.AddMousePosEvent(TimeToX(85.0), row_y);
+  SimulateFrame();
+  io.AddMouseButtonEvent(0, false);
+  SimulateFrame();
+  EXPECT_THAT(timeline_.selected_time_ranges(),
+              ElementsAre(TimeRange{50.0, 70.0}));
+}
+TEST_F(TimelineTimeRangeUndoTest,
+       CancelActiveTimeRangeResizeRevertsChangedResizeAndEndsDrag) {
+  SetThreadWithEvent(/*start=*/0.0, /*duration=*/100.0);
+  const float row_y = SelectTimeRangeAndGetFirstRowY();
+  int redraw_calls = 0;
+  timeline_.set_redraw_callback([&]() { ++redraw_calls; });
+
+  // Returns false when no resize is active.
+  EXPECT_FALSE(timeline_.CancelActiveTimeRangeResize());
+  EXPECT_EQ(redraw_calls, 0);
+
+  // Active resize with changed bounds reverts range, ends drag, and redraws.
+  ImGuiIO& io = ImGui::GetIO();
+  io.AddMousePosEvent(TimeToX(25.0), row_y);
+  SimulateFrame();
+  io.AddMouseButtonEvent(0, true);
+  SimulateFrame();
+  io.AddMousePosEvent(TimeToX(60.0), row_y);
+  SimulateFrame();
+  ASSERT_NEAR(timeline_.selected_time_ranges()[0].end(), 60.0, 1e-3);
+
+  const int redraws_before_cancel = redraw_calls;
+  EXPECT_TRUE(timeline_.CancelActiveTimeRangeResize());
+  EXPECT_GT(redraw_calls, redraws_before_cancel);
+  EXPECT_THAT(timeline_.selected_time_ranges(),
+              ElementsAre(TimeRange{5.0, 25.0}));
+  // Drag is ended: moving the mouse while button stays down no longer resizes.
+  io.AddMousePosEvent(TimeToX(70.0), row_y);
+  SimulateFrame();
+  io.AddMouseButtonEvent(0, false);
+  SimulateFrame();
+  EXPECT_THAT(timeline_.selected_time_ranges(),
+              ElementsAre(TimeRange{5.0, 25.0}));
+
+  // Active resize whose bounds still match the original returns false yet ends
+  // the drag.
+  io.AddMousePosEvent(TimeToX(25.0), row_y);
+  SimulateFrame();
+  io.AddMouseButtonEvent(0, true);
+  SimulateFrame();
+  EXPECT_FALSE(timeline_.CancelActiveTimeRangeResize());
+  io.AddMousePosEvent(TimeToX(75.0), row_y);
+  SimulateFrame();
+  io.AddMouseButtonEvent(0, false);
+  SimulateFrame();
+  EXPECT_THAT(timeline_.selected_time_ranges(),
+              ElementsAre(TimeRange{5.0, 25.0}));
+}
+
+TEST_F(TimelineTimeRangeUndoTest,
        CommittedEdgeResizeClearsRedoWhileEscapeCancelledResizePreservesIt) {
   SetThreadWithEvent(/*start=*/0.0, /*duration=*/100.0);
   const float row_y = SelectTimeRangeAndGetFirstRowY();

@@ -573,6 +573,14 @@ declare global {
        * without emitting change events.
        */
       removeBookmark?(timeUs: number): boolean;
+      /** Replaces all selected time ranges silently using flat [start, end, ...] pairs. */
+      setSelectedTimeRanges?(flatBounds: readonly number[]): void;
+      /** Replaces all bookmarks silently without emitting change events. */
+      setBookmarks?(times: readonly number[]): void;
+      /** Enables or disables native canvas Ctrl/Cmd+Z and Redo interception. */
+      setCanvasUndoRedoEnabled?(enabled: boolean): void;
+      /** Cancels an in-progress time-range edge resize, returning true if reverted. */
+      cancelActiveTimeRangeResize?(): boolean;
       /**
        * Reveals and selects the nearest counter sample on the matching track.
        * Pass a negative integer `pid` (e.g. `-1`) to match any process;

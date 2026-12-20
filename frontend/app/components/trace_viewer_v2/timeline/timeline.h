@@ -1158,6 +1158,23 @@ class Timeline {
   // Smoothly frames `range` in the viewport (with padding for spans, or
   // centering the current zoom level for point timestamps such as bookmarks).
   void FocusTimeRange(const TimeRange& range);
+  // Enables or disables native canvas undo/redo keyboard handling and recording
+  // on this Timeline (disabled when a host owns unified undo/redo).
+  void set_canvas_undo_redo_enabled(bool enabled) {
+    canvas_undo_redo_enabled_ = enabled;
+    if (!enabled) {
+      time_range_undo_stack_.clear();
+      time_range_redo_stack_.clear();
+    }
+  }
+  bool canvas_undo_redo_enabled() const { return canvas_undo_redo_enabled_; }
+  // Cancels an in-progress selected time range edge resize (restoring its
+  // original bounds and ending the active drag). Returns true if a resize
+  // changed the range and was reverted.
+  bool CancelActiveTimeRangeResize();
+  // Replaces `selected_time_ranges_` without recording an undo step or emitting
+  // a change event (used by host-coordinated unified undo/redo).
+  void SetSelectedTimeRangesSilent(std::vector<TimeRange> ranges);
   // Silently restores a saved selected time range without emitting a change
   // event, clearing existing undo/redo history when a range is added. Returns
   // false if an equivalent range already exists.
@@ -1425,6 +1442,9 @@ class Timeline {
 
   // Removes the specified bookmark.
   void RemoveBookmark(Microseconds time);
+  // Replaces `bookmarks_` without emitting a change event (used by
+  // host-coordinated unified undo/redo).
+  void SetBookmarksSilent(std::vector<Microseconds> bookmarks);
   // Restores a saved bookmark without pixel-threshold deduplication or emitting
   // a change event. Returns false if an equivalent bookmark already exists.
   bool RestoreBookmark(Microseconds time);
@@ -3658,6 +3678,7 @@ class Timeline {
   int64_t last_reported_hovered_bundle_ = -1;
   double hovered_counter_value_ = 0.0;
   bool bookmarks_enabled_ = false;
+  bool canvas_undo_redo_enabled_ = true;
   bool track_management_enabled_ = false;
   bool timeline_player_enabled_ = false;
   bool minimap_enabled_ = false;

@@ -55,6 +55,14 @@ EM_BOOL HandleWheel(int eventType, const EmscriptenWheelEvent* wheelEvent,
 EM_BOOL HandleWindowBlur(int eventType, const EmscriptenFocusEvent* focusEvent,
                          void* userData);
 
+// Enables or disables intercepting Undo/Redo keyboard shortcuts (Ctrl/Cmd+Z,
+// Ctrl/Cmd+Shift+Z, Ctrl/Cmd+Y) inside the canvas input handler. Enabled by
+// default for standalone WASM hosts; hosts that coordinate a unified global
+// undo/redo stack across canvas and DOM panels disable it so shortcuts are
+// handled once.
+void SetCanvasUndoRedoEnabled(bool enabled);
+bool IsCanvasUndoRedoEnabled();
+
 }  // namespace traceviewer
 
 #endif  // THIRD_PARTY_XPROF_FRONTEND_APP_COMPONENTS_TRACE_VIEWER_V2_INPUT_HANDLER_H_

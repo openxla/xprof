@@ -88,7 +88,10 @@ class InputHandlerTest : public ::testing::Test {
     io.Fonts->GetTexDataAsRGBA32(&pixels, &width, &height);
   }
 
-  void TearDown() override { ImGui::DestroyContext(); }
+  void TearDown() override {
+    SetCanvasUndoRedoEnabled(true);
+    ImGui::DestroyContext();
+  }
 
   // Runs one ImGui frame, so that queued input events are applied.
   void RunFrame() {
@@ -636,6 +639,46 @@ TEST_F(InputHandlerTest, HandleKeyDownLeavesInvalidRedoModifiersToBrowser) {
     EXPECT_FALSE(HandleKeyDown(0, &event, nullptr))
         << "code=" << c.code << " key=" << c.key;
   }
+}
+
+TEST_F(InputHandlerTest,
+       HandleKeyDownLeavesUndoAndRedoToHostWhenCanvasUndoRedoDisabled) {
+  SetCanvasUndoRedoEnabled(false);
+  ImGuiIO& io = ImGui::GetIO();
+  const bool is_mac = IsMacPlatformForTest() != 0;
+
+  EmscriptenKeyboardEvent undo_event;
+  memset(&undo_event, 0, sizeof(undo_event));
+  undo_event.ctrlKey = !is_mac;
+  undo_event.metaKey = is_mac;
+  strncpy(undo_event.code, "KeyZ", sizeof(undo_event.code) - 1);
+  strncpy(undo_event.key, "z", sizeof(undo_event.key) - 1);
+  EXPECT_FALSE(HandleKeyDown(0, &undo_event, nullptr));
+
+  EmscriptenKeyboardEvent redo_shift_z;
+  memset(&redo_shift_z, 0, sizeof(redo_shift_z));
+  redo_shift_z.ctrlKey = !is_mac;
+  redo_shift_z.metaKey = is_mac;
+  redo_shift_z.shiftKey = true;
+  strncpy(redo_shift_z.code, "KeyZ", sizeof(redo_shift_z.code) - 1);
+  strncpy(redo_shift_z.key, "Z", sizeof(redo_shift_z.key) - 1);
+  EXPECT_FALSE(HandleKeyDown(0, &redo_shift_z, nullptr));
+
+  EmscriptenKeyboardEvent redo_ctrl_y;
+  memset(&redo_ctrl_y, 0, sizeof(redo_ctrl_y));
+  redo_ctrl_y.ctrlKey = true;
+  strncpy(redo_ctrl_y.code, "KeyY", sizeof(redo_ctrl_y.code) - 1);
+  strncpy(redo_ctrl_y.key, "y", sizeof(redo_ctrl_y.key) - 1);
+  EXPECT_FALSE(HandleKeyDown(0, &redo_ctrl_y, nullptr));
+
+  io.DeltaTime = 1.0f / 60.0f;
+  ImGui::NewFrame();
+  EXPECT_FALSE(ImGui::IsKeyPressed(ImGuiKey_Z, /*repeat=*/false));
+  EXPECT_FALSE(ImGui::IsKeyPressed(ImGuiKey_Y, /*repeat=*/false));
+  ImGui::EndFrame();
+
+  SetCanvasUndoRedoEnabled(true);
+  EXPECT_TRUE(IsCanvasUndoRedoEnabled());
 }
 
 TEST_F(InputHandlerTest, HandleKeyDownIgnoresRepeatCtrlZ) {

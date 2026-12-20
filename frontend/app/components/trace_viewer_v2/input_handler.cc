@@ -17,6 +17,8 @@ namespace traceviewer {
 
 namespace {
 
+bool g_canvas_undo_redo_enabled = true;
+
 ImGuiKey TranslateKey(absl::string_view code) {
   if (code == "KeyA") return ImGuiKey_A;
   if (code == "KeyB") return ImGuiKey_B;
@@ -281,10 +283,11 @@ EM_BOOL HandleKeyDown(int, const EmscriptenKeyboardEvent* event, void*) {
   UpdateModifierKeys(event);
 
   // Ctrl/Cmd+Z undoes and Ctrl/Cmd+Shift+Z or Ctrl+Y (non-macOS) redoes
-  // time-range edits on the timeline, unless an editable field has focus or a
-  // modal dialog is open.
+  // time-range edits on the timeline, unless disabled (when the host owns
+  // unified undo/redo), an editable field has focus, or a modal dialog is open.
   if (IsUndoShortcut(event) || IsRedoShortcut(event)) {
-    if (HasActiveEditableInput() || HasOpenModalDialog()) {
+    if (!g_canvas_undo_redo_enabled || HasActiveEditableInput() ||
+        HasOpenModalDialog()) {
       return false;
     }
     if (!event->repeat) {
@@ -468,5 +471,11 @@ EM_BOOL HandleWindowBlur(int, const EmscriptenFocusEvent* event, void*) {
   io.ClearInputMouse();
   return EM_FALSE;
 }
+
+void SetCanvasUndoRedoEnabled(bool enabled) {
+  g_canvas_undo_redo_enabled = enabled;
+}
+
+bool IsCanvasUndoRedoEnabled() { return g_canvas_undo_redo_enabled; }
 
 }  // namespace traceviewer

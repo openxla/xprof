@@ -225,7 +225,7 @@
       <div class="comments-empty">
         <mat-icon class="comments-empty-icon" aria-hidden="true">chat_bubble_outline</mat-icon>
         <div class="comments-empty-title">No annotations yet</div>
-        <div class="comments-muted">Select an event on the trace and add a note above.</div>
+        <div class="comments-muted">{{bookmarksEnabled() ? 'Select an event, draw a time range, or press B to bookmark.' : 'Select an event or draw a time range.'}}</div>
       </div>
     }
   }

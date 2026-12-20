@@ -502,6 +502,7 @@ export function loadStoredComments(sessionId: string): CommentThread[] {
       const thread = parseStoredCommentThread(item);
       if (thread) threads.push(thread);
     }
+    observeThreadIds(threads);
     return threads;
   } catch {
     return [];
@@ -524,6 +525,321 @@ function saveStoredComments(
   return writeStorageItem(key, JSON.stringify(comments));
 }
 
+/** Microsecond tolerance when matching canvas time ranges and bookmarks. */
+export const CANVAS_MATCH_TOLERANCE_US = 1e-6;
+
+/** Canvas-originated time range payload emitted from WASM. */
+export declare interface CanvasTimeRangeInput {
+  readonly startUs: number;
+  readonly endUs: number;
+}
+
+/** Canvas-originated bookmark payload emitted from WASM. */
+export declare interface CanvasBookmarkInput {
+  readonly timeUs: number;
+}
+
+/** Explicit old -> new bounds from a canvas time-range edge resize commit. */
+export declare interface ResizedCanvasRange {
+  readonly fromStartUs: number;
+  readonly fromEndUs: number;
+  readonly toStartUs: number;
+  readonly toEndUs: number;
+}
+
+/** Result of syncing canvas-originated overlays into persisted annotations. */
+export interface CanvasSyncResult {
+  readonly saved: boolean;
+  readonly previous: CommentThread[];
+  readonly threads: CommentThread[];
+}
+
+/** Returns whether two time ranges match within canvas floating-point tolerance. */
+export function rangesMatch(
+  a: {readonly startUs: number; readonly endUs: number},
+  b: {readonly startUs: number; readonly endUs: number},
+): boolean {
+  const aStart = Math.min(a.startUs, a.endUs);
+  const aEnd = Math.max(a.startUs, a.endUs);
+  const bStart = Math.min(b.startUs, b.endUs);
+  const bEnd = Math.max(b.startUs, b.endUs);
+  return (
+    Math.abs(aStart - bStart) <= CANVAS_MATCH_TOLERANCE_US &&
+    Math.abs(aEnd - bEnd) <= CANVAS_MATCH_TOLERANCE_US
+  );
+}
+
+/** Returns whether two bookmarks match within canvas floating-point tolerance. */
+export function bookmarksMatch(
+  a: {readonly timeUs: number},
+  b: {readonly timeUs: number},
+): boolean {
+  return Math.abs(a.timeUs - b.timeUs) <= CANVAS_MATCH_TOLERANCE_US;
+}
+
+/** Returns whether two canvas-backed anchors refer to the same overlay. */
+function isCanvasAnchor(
+  anchor: AnnotationAnchor | undefined,
+): anchor is TimeRangeAnnotationAnchor | BookmarkAnnotationAnchor {
+  return anchor?.kind === 'time_range' || anchor?.kind === 'bookmark';
+}
+
+/** Returns whether two canvas annotation anchors refer to the same overlay. */
+export function canvasAnchorsMatch(
+  a: TimeRangeAnnotationAnchor | BookmarkAnnotationAnchor,
+  b: TimeRangeAnnotationAnchor | BookmarkAnnotationAnchor,
+): boolean {
+  if (a.kind === 'time_range' && b.kind === 'time_range') {
+    return rangesMatch(a, b);
+  }
+  if (a.kind === 'bookmark' && b.kind === 'bookmark') {
+    return bookmarksMatch(a, b);
+  }
+  return false;
+}
+
+function applyResizedCanvasRange(
+  threads: readonly CommentThread[],
+  resizeInfo: ResizedCanvasRange | undefined,
+  normalizedRanges: readonly TimeRangeAnnotationAnchor[],
+): CommentThread[] {
+  if (
+    !resizeInfo ||
+    !Number.isFinite(resizeInfo.fromStartUs) ||
+    !Number.isFinite(resizeInfo.fromEndUs) ||
+    !Number.isFinite(resizeInfo.toStartUs) ||
+    !Number.isFinite(resizeInfo.toEndUs)
+  ) {
+    return [...threads];
+  }
+  const fromBounds = {
+    startUs: Math.min(resizeInfo.fromStartUs, resizeInfo.fromEndUs),
+    endUs: Math.max(resizeInfo.fromStartUs, resizeInfo.fromEndUs),
+  };
+  const toBounds = {
+    startUs: Math.min(resizeInfo.toStartUs, resizeInfo.toEndUs),
+    endUs: Math.max(resizeInfo.toStartUs, resizeInfo.toEndUs),
+  };
+  if (toBounds.endUs <= toBounds.startUs) return [...threads];
+  const fromStillPresent = normalizedRanges.some((r) =>
+    rangesMatch(r, fromBounds),
+  );
+  const hasNotedMatch = threads.some((thread) => {
+    if (thread.resolved) return false;
+    const anchor = getThreadAnchor(thread);
+    return (
+      anchor?.kind === 'time_range' &&
+      rangesMatch(anchor, fromBounds) &&
+      (Boolean(thread.text) || thread.replies.length > 0)
+    );
+  });
+  let updatedResize = false;
+  return threads.map((thread) => {
+    if (thread.resolved) return thread;
+    const anchor = getThreadAnchor(thread);
+    if (anchor?.kind !== 'time_range' || !rangesMatch(anchor, fromBounds)) {
+      return thread;
+    }
+    if (fromStillPresent) {
+      if (updatedResize) return thread;
+      if (hasNotedMatch && !thread.text && thread.replies.length === 0) {
+        return thread;
+      }
+      updatedResize = true;
+    }
+    const nextAnchor: TimeRangeAnnotationAnchor = {
+      kind: 'time_range',
+      startUs: toBounds.startUs,
+      endUs: toBounds.endUs,
+    };
+    return {
+      ...thread,
+      anchor: nextAnchor,
+      anchorOp: formatAnnotationLabel(nextAnchor),
+    };
+  });
+}
+
+function syncCanvasAnchors<
+  T extends TimeRangeAnnotationAnchor | BookmarkAnnotationAnchor,
+>(
+  sessionId: string,
+  normalizedAnchors: readonly T[],
+  isAnchor: (a: AnnotationAnchor | undefined) => a is T,
+  anchorsMatch: (a: T, b: T) => boolean,
+  options?: {
+    readonly beforeThreads?: readonly CommentThread[];
+    readonly transformCurrent?: (
+      threads: readonly CommentThread[],
+    ) => CommentThread[];
+  },
+): CanvasSyncResult {
+  if (!sessionId) return {saved: false, previous: [], threads: []};
+  const current = options?.beforeThreads
+    ? [...options.beforeThreads]
+    : loadStoredComments(sessionId);
+  observeThreadIds(current);
+  const transformed = options?.transformCurrent
+    ? options.transformCurrent(current)
+    : current;
+  const kept = transformed.filter((thread) => {
+    if (thread.resolved) return true;
+    const anchor = getThreadAnchor(thread);
+    if (!isAnchor(anchor)) return true;
+    if (thread.text || thread.replies.length > 0) return true;
+    return normalizedAnchors.some((item) => anchorsMatch(anchor, item));
+  });
+  const added: CommentThread[] = [];
+  for (const anchor of normalizedAnchors) {
+    const matchesOpen = (thread: CommentThread): boolean => {
+      if (thread.resolved) return false;
+      const existing = getThreadAnchor(thread);
+      return isAnchor(existing) && anchorsMatch(existing, anchor);
+    };
+    if (!kept.some(matchesOpen) && !added.some(matchesOpen)) {
+      added.push({
+        id: allocateThreadId(current),
+        author: 'You',
+        initials: 'ME',
+        createdAtMs: Date.now(),
+        anchorOp: formatAnnotationLabel(anchor),
+        anchor,
+        text: '',
+        resolved: false,
+        replies: [],
+      });
+    }
+  }
+  const updated = trimStoredThreads([...added.reverse(), ...kept]);
+  const saved = saveStoredComments(sessionId, updated);
+  return {
+    saved,
+    previous: current,
+    threads: saved
+      ? updated
+      : options?.beforeThreads
+        ? current
+        : loadStoredComments(sessionId),
+  };
+}
+
+function isAutoListedCanvasThread(thread: CommentThread): boolean {
+  if (thread.text || thread.replies.length > 0) return false;
+  const anchor = getThreadAnchor(thread);
+  return anchor?.kind === 'time_range' || anchor?.kind === 'bookmark';
+}
+
+/**
+ * Enforces `MAX_STORED_THREADS` while retaining user-authored threads (with
+ * text or replies) ahead of unmodified auto-listed canvas entries.
+ */
+function trimStoredThreads(threads: readonly CommentThread[]): CommentThread[] {
+  if (threads.length <= MAX_STORED_THREADS) return [...threads];
+  let excess = threads.length - MAX_STORED_THREADS;
+  const dropIndices = new Set<number>();
+  // First drop oldest unmodified auto-listed canvas entries (from the end).
+  for (let i = threads.length - 1; i >= 0 && excess > 0; i--) {
+    if (isAutoListedCanvasThread(threads[i])) {
+      dropIndices.add(i);
+      excess -= 1;
+    }
+  }
+  // If still over the cap, drop oldest remaining entries.
+  for (let i = threads.length - 1; i >= 0 && excess > 0; i--) {
+    if (!dropIndices.has(i)) {
+      dropIndices.add(i);
+      excess -= 1;
+    }
+  }
+  return threads.filter((_, idx) => !dropIndices.has(idx));
+}
+
+/**
+ * Syncs canvas-originated selected time ranges into the session's stored
+ * annotations, returning save status alongside pre- and post-sync snapshots.
+ */
+export function syncCanvasTimeRangesWithResult(
+  sessionId: string,
+  ranges: readonly CanvasTimeRangeInput[],
+  options?: {
+    readonly resizedRange?: ResizedCanvasRange;
+    readonly beforeThreads?: readonly CommentThread[];
+  },
+): CanvasSyncResult {
+  const normalized: TimeRangeAnnotationAnchor[] = ranges
+    .filter((r) => Number.isFinite(r.startUs) && Number.isFinite(r.endUs))
+    .map((r): TimeRangeAnnotationAnchor => ({
+      kind: 'time_range',
+      startUs: Math.min(r.startUs, r.endUs),
+      endUs: Math.max(r.startUs, r.endUs),
+    }))
+    .filter((r) => r.endUs > r.startUs);
+  return syncCanvasAnchors<TimeRangeAnnotationAnchor>(
+    sessionId,
+    normalized,
+    (a): a is TimeRangeAnnotationAnchor => a?.kind === 'time_range',
+    rangesMatch,
+    {
+      beforeThreads: options?.beforeThreads,
+      transformCurrent: (threads) =>
+        applyResizedCanvasRange(threads, options?.resizedRange, normalized),
+    },
+  );
+}
+
+/**
+ * Syncs canvas-originated selected time ranges into the session's stored
+ * annotations. Adds auto-named entries for new ranges and removes unmodified
+ * auto-listed entries whose ranges were closed on the canvas.
+ */
+export function syncCanvasTimeRanges(
+  sessionId: string,
+  ranges: readonly CanvasTimeRangeInput[],
+  options?: {
+    readonly resizedRange?: ResizedCanvasRange;
+    readonly beforeThreads?: readonly CommentThread[];
+  },
+): CommentThread[] {
+  return syncCanvasTimeRangesWithResult(sessionId, ranges, options).threads;
+}
+
+/**
+ * Syncs canvas-originated bookmarks into the session's stored annotations,
+ * returning save status alongside pre- and post-sync snapshots.
+ */
+export function syncCanvasBookmarksWithResult(
+  sessionId: string,
+  bookmarks: readonly CanvasBookmarkInput[],
+  options?: {readonly beforeThreads?: readonly CommentThread[]},
+): CanvasSyncResult {
+  const normalized: BookmarkAnnotationAnchor[] = bookmarks
+    .filter((b) => Number.isFinite(b.timeUs))
+    .map((b): BookmarkAnnotationAnchor => ({
+      kind: 'bookmark',
+      timeUs: b.timeUs,
+    }));
+  return syncCanvasAnchors<BookmarkAnnotationAnchor>(
+    sessionId,
+    normalized,
+    (a): a is BookmarkAnnotationAnchor => a?.kind === 'bookmark',
+    bookmarksMatch,
+    {beforeThreads: options?.beforeThreads},
+  );
+}
+
+/**
+ * Syncs canvas-originated bookmarks into the session's stored annotations.
+ * Adds auto-named entries for new bookmarks and removes unmodified auto-listed
+ * entries whose bookmarks were deleted on the canvas.
+ */
+export function syncCanvasBookmarks(
+  sessionId: string,
+  bookmarks: readonly CanvasBookmarkInput[],
+  options?: {readonly beforeThreads?: readonly CommentThread[]},
+): CommentThread[] {
+  return syncCanvasBookmarksWithResult(sessionId, bookmarks, options).threads;
+}
+
 /** Formats how long before `nowMs` the time `timeMs` was, e.g. '5m ago'. */
 export function formatTimeAgo(timeMs: number, nowMs: number): string {
   const elapsedMs = nowMs - timeMs;
@@ -533,15 +849,31 @@ export function formatTimeAgo(timeMs: number, nowMs: number): string {
   return `${Math.floor(elapsedMs / DAY_MS)}d ago`;
 }
 
-function maxThreadId(comments: readonly CommentThread[]): number {
-  let max = 0;
+let lastAllocatedThreadId = 0;
+
+function observeThreadIds(comments: readonly CommentThread[]): void {
+  for (const thread of comments) {
+    if (thread.id > lastAllocatedThreadId) {
+      lastAllocatedThreadId = thread.id;
+    }
+    for (const reply of thread.replies) {
+      if (reply.id > lastAllocatedThreadId) {
+        lastAllocatedThreadId = reply.id;
+      }
+    }
+  }
+}
+
+function allocateThreadId(comments: readonly CommentThread[]): number {
+  let max = lastAllocatedThreadId;
   for (const thread of comments) {
     if (thread.id > max) max = thread.id;
     for (const reply of thread.replies) {
       if (reply.id > max) max = reply.id;
     }
   }
-  return max;
+  lastAllocatedThreadId = max + 1;
+  return lastAllocatedThreadId;
 }
 
 /** Comments tab of the right side panel of `TraceViewerContainer`. */
@@ -564,16 +896,31 @@ function maxThreadId(comments: readonly CommentThread[]): number {
 export class CommentsPanel {
   /** ID of the trace session. A trace without one cannot have comments. */
   readonly sessionId = input('');
+  /** Monotonic revision counter bumped when storage changes outside the panel. */
+  readonly revision = input(0);
+  /** Whether the bookmarks feature flag is enabled (controls empty-state hint). */
+  readonly bookmarksEnabled = input(false);
   /** What a new comment is anchored to, or null for the trace view itself. */
   readonly anchor = input<CommentAnchor | null>(null);
   /** Emits the typed anchor of an annotation when the user locates it. */
   readonly locateAnnotation = output<AnnotationAnchor>();
+  /** Emits the typed anchor of an annotation deleted from the panel. */
+  readonly deleteAnnotation = output<AnnotationAnchor>();
+  /**
+   * Emits when a canvas-backed annotation (`time_range` or `bookmark`) is
+   * resolved or reopened so the host can hide/restore its canvas overlay.
+   */
+  readonly resolveAnnotation = output<{
+    readonly anchor: AnnotationAnchor;
+    readonly resolved: boolean;
+  }>();
   readonly openCountChange = output<number>();
   readonly closePanel = output<void>();
 
-  protected readonly comments = linkedSignal<readonly CommentThread[]>(() =>
-    loadStoredComments(this.sessionId()),
-  );
+  protected readonly comments = linkedSignal<readonly CommentThread[]>(() => {
+    this.revision();
+    return loadStoredComments(this.sessionId());
+  });
   protected readonly filterOptions = FILTER_OPTIONS;
   protected readonly filter = linkedSignal<string, CommentFilter>({
     source: this.sessionId,
@@ -586,9 +933,10 @@ export class CommentsPanel {
     computation: () => '',
   });
   /** Whether the last change could not be stored. */
-  protected readonly saveFailed = linkedSignal<string, boolean>({
-    source: this.sessionId,
-    computation: () => false,
+  protected readonly saveFailed = linkedSignal<boolean>(() => {
+    this.sessionId();
+    this.revision();
+    return false;
   });
   /** ID of the thread that asks to confirm its deletion. */
   protected readonly deletingId = linkedSignal<string, number | undefined>({
@@ -632,6 +980,20 @@ export class CommentsPanel {
     effect(() => {
       this.replyInput()?.nativeElement.focus();
     });
+    // Clear open delete/reply prompts if an external revision removed their
+    // thread (preventing stale prompts from attaching to a reused thread ID).
+    effect(() => {
+      const current = this.comments();
+      const delId = this.deletingId();
+      if (delId !== undefined && !current.some((c) => c.id === delId)) {
+        this.deletingId.set(undefined);
+      }
+      const repId = this.replyingId();
+      if (repId !== undefined && !current.some((c) => c.id === repId)) {
+        this.replyingId.set(undefined);
+        this.replyText.set('');
+      }
+    });
   }
 
   /** Formats how long ago a comment or reply was written. */
@@ -674,7 +1036,7 @@ export class CommentsPanel {
       typedAnchor?.kind === 'event' ? typedAnchor.event : undefined;
     this.commitComments([
       {
-        id: maxThreadId(current) + 1,
+        id: allocateThreadId(current),
         author: 'You',
         initials: 'ME',
         createdAtMs: Date.now(),
@@ -708,6 +1070,21 @@ export class CommentsPanel {
     this.locateAnnotation.emit(anchor);
   }
 
+  private hasOtherOpenThreadWithSameCanvasAnchor(
+    thread: CommentThread,
+    anchor: AnnotationAnchor,
+    threads: readonly CommentThread[],
+  ): boolean {
+    if (!isCanvasAnchor(anchor)) {
+      return false;
+    }
+    return threads.some((other) => {
+      if (other.id === thread.id || other.resolved) return false;
+      const otherAnchor = getThreadAnchor(other);
+      return isCanvasAnchor(otherAnchor) && canvasAnchorsMatch(anchor, otherAnchor);
+    });
+  }
+
   protected toggleResolve(thread: CommentThread, event: Event): void {
     // Resolving or reopening moves the thread out of the current view.
     if (this.replyingId() === thread.id) this.closeReplyBox();
@@ -720,18 +1097,36 @@ export class CommentsPanel {
     const card =
       button instanceof HTMLElement ? button.closest('.comments-card') : null;
     const hadFocus = card?.contains(document.activeElement) ?? false;
-    this.commitComments(
-      this.comments().map((c) =>
-        c.id === thread.id ? {...c, resolved: !c.resolved} : c,
-      ),
+    const nextResolved = !thread.resolved;
+    const updated = this.comments().map((c) =>
+      c.id === thread.id ? {...c, resolved: nextResolved} : c,
     );
+    this.commitComments(updated);
+    const anchor = getThreadAnchor(thread);
+    if (
+      anchor &&
+      (anchor.kind === 'time_range' || anchor.kind === 'bookmark') &&
+      (!nextResolved ||
+        !this.hasOtherOpenThreadWithSameCanvasAnchor(thread, anchor, updated))
+    ) {
+      this.resolveAnnotation.emit({anchor, resolved: nextResolved});
+    }
     if (hadFocus) this.focusAfterThreadLeft(index);
   }
 
   protected deleteThread(thread: CommentThread): void {
     this.deletingId.set(undefined);
     if (this.replyingId() === thread.id) this.closeReplyBox();
-    this.commitComments(this.comments().filter((c) => c.id !== thread.id));
+    const remaining = this.comments().filter((c) => c.id !== thread.id);
+    this.commitComments(remaining);
+    const anchor = getThreadAnchor(thread);
+    if (
+      anchor &&
+      !thread.resolved &&
+      !this.hasOtherOpenThreadWithSameCanvasAnchor(thread, anchor, remaining)
+    ) {
+      this.deleteAnnotation.emit(anchor);
+    }
   }
 
   protected startReply(threadId: number): void {
@@ -761,7 +1156,7 @@ export class CommentsPanel {
     const text = this.replyText().trim();
     if (!text) return;
     const reply: CommentReply = {
-      id: maxThreadId(this.comments()) + 1,
+      id: allocateThreadId(this.comments()),
       author: 'You',
       createdAtMs: Date.now(),
       text,
@@ -822,7 +1217,7 @@ export class CommentsPanel {
   private commitComments(updated: readonly CommentThread[]): void {
     // Threads beyond the limit are dropped here, not only from storage, so
     // that the panel never shows a thread that is not stored.
-    const kept = updated.slice(0, MAX_STORED_THREADS);
+    const kept = trimStoredThreads(updated);
     this.comments.set(kept);
     this.saveFailed.set(!saveStoredComments(this.sessionId(), kept));
     this.openCountChange.emit(this.openCount());

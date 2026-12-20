@@ -243,8 +243,12 @@
           @if (rightSidePanelEnabled && activeRightSidePanelTab === commentsTabId) {
             <comments-panel
               [sessionId]="commentsSessionId"
+              [revision]="annotationsRevision"
+              [bookmarksEnabled]="bookmarksEnabled"
               [anchor]="commentAnchor"
               (locateAnnotation)="locateAnnotation($event)"
+              (deleteAnnotation)="onDeleteAnnotation($event)"
+              (resolveAnnotation)="onResolveAnnotation($event)"
               (openCountChange)="setOpenCommentCount($event)"
               (closePanel)="activeRightSidePanelTabChange.emit(null)">
             </comments-panel>

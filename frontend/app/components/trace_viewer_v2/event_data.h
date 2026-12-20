@@ -107,6 +107,10 @@ inline constexpr absl::string_view kBookmarksChanged = "bookmarks_changed";
 inline constexpr absl::string_view kBookmarksList = "bookmarks";
 inline constexpr absl::string_view kBookmarkTime = "timeUs";
 
+// Event dispatched whenever Application::ResetDataset() clears per-dataset
+// timeline state so hosts can clear dataset-scoped undo/overlay mirrors.
+inline constexpr absl::string_view kDatasetReset = "dataset_reset";
+
 }  // namespace traceviewer
 
 #endif  // THIRD_PARTY_XPROF_FRONTEND_APP_COMPONENTS_TRACE_VIEWER_V2_EVENT_DATA_H_

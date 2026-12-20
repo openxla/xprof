@@ -173,7 +173,8 @@ function repliesEqual(
   return true;
 }
 
-function threadsEqual(
+/** Returns whether two annotation thread lists have identical contents. */
+export function threadsEqual(
   a: readonly CommentThread[],
   b: readonly CommentThread[],
 ): boolean {

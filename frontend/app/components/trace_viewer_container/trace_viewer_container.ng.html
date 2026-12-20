@@ -251,6 +251,7 @@
               (locateAnnotation)="locateAnnotation($event)"
               (deleteAnnotation)="onDeleteAnnotation($event)"
               (resolveAnnotation)="onResolveAnnotation($event)"
+              (commentsChanged)="onCommentsChanged($event)"
               (commentPosted)="clearCommentAnchorOverride()"
               (openCountChange)="setOpenCommentCount($event)"
               (closePanel)="activeRightSidePanelTabChange.emit(null)">

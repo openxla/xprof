@@ -152,12 +152,7 @@ class Application {
 
   // Clears all per-dataset state so a different dataset can be loaded into
   // this instance. Call before loadTraceData() when switching datasets.
-  void ResetDataset() {
-    if (!timeline_) return;
-    data_provider_.Reset();
-    timeline_->ResetForNewDataset();
-    RequestRedraw();
-  }
+  void ResetDataset();
 
   // Default `localStorage` key of the saved track order (used by the Trace
   // Viewer). Hosts such as the Kernel Viewer override it with

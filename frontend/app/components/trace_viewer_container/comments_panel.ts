@@ -521,7 +521,7 @@ export function loadOpenCommentCount(sessionId: string): number {
 }
 
 /** Stores the comments of a trace session. Returns whether they were stored. */
-function saveStoredComments(
+export function saveStoredComments(
   sessionId: string,
   comments: readonly CommentThread[],
 ): boolean {
@@ -892,6 +892,20 @@ function allocateThreadId(comments: readonly CommentThread[]): number {
   return lastAllocatedThreadId;
 }
 
+/** Payload emitted when a canvas-backed annotation is resolved or reopened. */
+export interface ResolveAnnotationEvent {
+  readonly anchor: AnnotationAnchor;
+  readonly resolved: boolean;
+}
+
+/** Payload emitted whenever a user action mutates the session's annotations. */
+export interface CommentsChangeEvent {
+  readonly previous: readonly CommentThread[];
+  readonly current: readonly CommentThread[];
+  readonly deletedAnchor?: AnnotationAnchor;
+  readonly resolvedAnchor?: ResolveAnnotationEvent;
+}
+
 /** Comments tab of the right side panel of `TraceViewerContainer`. */
 @Component({
   standalone: true,
@@ -933,10 +947,9 @@ export class CommentsPanel {
    * Emits when a canvas-backed annotation (`time_range` or `bookmark`) is
    * resolved or reopened so the host can hide/restore its canvas overlay.
    */
-  readonly resolveAnnotation = output<{
-    readonly anchor: AnnotationAnchor;
-    readonly resolved: boolean;
-  }>();
+  readonly resolveAnnotation = output<ResolveAnnotationEvent>();
+  /** Emits before/after threads whenever a user action edits annotations. */
+  readonly commentsChanged = output<CommentsChangeEvent>();
   readonly openCountChange = output<number>();
   /** Emits right after a new annotation is posted from the composer. */
   readonly commentPosted = output<void>();
@@ -1052,6 +1065,23 @@ export class CommentsPanel {
   /** Formats how long ago a comment or reply was written. */
   protected timeAgo(createdAtMs: number): string {
     return formatTimeAgo(createdAtMs, Date.now());
+  }
+
+  /** Returns the current in-memory threads displayed by the panel. */
+  currentThreads(): readonly CommentThread[] {
+    return this.comments();
+  }
+
+  /**
+   * Applies externally restored threads (for example from unified undo/redo)
+   * directly without round-tripping through `localStorage`.
+   */
+  applyExternalThreads(
+    threads: readonly CommentThread[],
+    saveFailed: boolean,
+  ): void {
+    this.comments.set(threads);
+    this.saveFailed.set(saveFailed);
   }
 
   protected setFilter(filter: CommentFilter): void {
@@ -1172,15 +1202,22 @@ export class CommentsPanel {
     const updated = this.comments().map((c) =>
       c.id === thread.id ? {...c, resolved: nextResolved} : c,
     );
-    this.commitComments(updated);
     const anchor = getThreadAnchor(thread);
-    if (
+    const shouldSyncCanvas = Boolean(
       anchor &&
-      (anchor.kind === 'time_range' || anchor.kind === 'bookmark') &&
-      (!nextResolved ||
-        !this.hasOtherOpenThreadWithSameCanvasAnchor(thread, anchor, updated))
-    ) {
-      this.resolveAnnotation.emit({anchor, resolved: nextResolved});
+        (anchor.kind === 'time_range' || anchor.kind === 'bookmark') &&
+        (!nextResolved ||
+          !this.hasOtherOpenThreadWithSameCanvasAnchor(
+            thread,
+            anchor,
+            updated,
+          )),
+    );
+    const resolvedAnchor =
+      shouldSyncCanvas && anchor ? {anchor, resolved: nextResolved} : undefined;
+    this.commitComments(updated, {resolvedAnchor});
+    if (resolvedAnchor) {
+      this.resolveAnnotation.emit(resolvedAnchor);
     }
     if (hadFocus) this.focusAfterThreadLeft(index);
   }
@@ -1189,13 +1226,16 @@ export class CommentsPanel {
     this.deletingId.set(undefined);
     if (this.replyingId() === thread.id) this.closeReplyBox();
     const remaining = this.comments().filter((c) => c.id !== thread.id);
-    this.commitComments(remaining);
     const anchor = getThreadAnchor(thread);
-    if (
+    const shouldDeleteCanvas = Boolean(
       anchor &&
-      !thread.resolved &&
-      !this.hasOtherOpenThreadWithSameCanvasAnchor(thread, anchor, remaining)
-    ) {
+        !thread.resolved &&
+        !this.hasOtherOpenThreadWithSameCanvasAnchor(thread, anchor, remaining),
+    );
+    this.commitComments(remaining, {
+      deletedAnchor: shouldDeleteCanvas && anchor ? anchor : undefined,
+    });
+    if (shouldDeleteCanvas && anchor) {
       this.deleteAnnotation.emit(anchor);
     }
   }
@@ -1285,12 +1325,21 @@ export class CommentsPanel {
     );
   }
 
-  private commitComments(updated: readonly CommentThread[]): void {
+  private commitComments(
+    updated: readonly CommentThread[],
+    meta?: Pick<CommentsChangeEvent, 'deletedAnchor' | 'resolvedAnchor'>,
+  ): void {
+    const previous = this.comments();
     // Threads beyond the limit are dropped here, not only from storage, so
     // that the panel never shows a thread that is not stored.
     const kept = trimStoredThreads(updated);
     this.comments.set(kept);
     this.saveFailed.set(!saveStoredComments(this.sessionId(), kept));
     this.openCountChange.emit(this.openCount());
+    this.commentsChanged.emit({
+      previous,
+      current: kept,
+      ...meta,
+    });
   }
 }

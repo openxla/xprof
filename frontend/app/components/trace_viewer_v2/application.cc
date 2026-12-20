@@ -710,6 +710,14 @@ void Application::SetVisibleFlowCategories(
       emscripten::vecFromJSArray<int>(category_ids));
 }
 
+void Application::ResetDataset() {
+  if (!timeline_) return;
+  data_provider_.Reset();
+  timeline_->ResetForNewDataset();
+  EventManager::Instance().DispatchEvent(kDatasetReset, EventData{});
+  RequestRedraw();
+}
+
 void Application::SetCanvasUndoRedoEnabled(bool enabled) {
   traceviewer::SetCanvasUndoRedoEnabled(enabled);
   if (timeline_) {

@@ -55,9 +55,11 @@ export function hasOpenOverlayDialog(
     'trace-viewer-help-dialog',
   ) as (HTMLElement & {open?: boolean}) | null;
   if (helpDialog?.open === true) return true;
+  const dialogSelector =
+    'mat-dialog-container, .cdk-overlay-pane [role="dialog"], .cdk-overlay-container [role="dialog"]';
   const selector = includeMenus
-    ? '.cdk-overlay-container [role="dialog"], .cdk-overlay-container [role="menu"]'
-    : '.cdk-overlay-container [role="dialog"]';
+    ? `${dialogSelector}, .cdk-overlay-container [role="menu"]`
+    : dialogSelector;
   return document.querySelector(selector) !== null;
 }
 

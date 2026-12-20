@@ -52,16 +52,22 @@ import {
 } from 'org_xprof/frontend/app/components/trace_viewer_v2/shortcuts';
 import {
   type AnnotationAnchor,
+  bookmarksMatch,
+  type CanvasSyncResult,
   type CommentAnchor,
   type CommentAnchorEvent,
+  type CommentsChangeEvent,
   CommentsPanel,
+  type CommentThread,
   type CounterAnnotationAnchor,
   formatAnnotationLabel,
   getThreadAnchor,
   loadOpenCommentCount,
   loadStoredComments,
+  rangesMatch,
   type RegionAnnotationAnchor,
   type ResizedCanvasRange,
+  saveStoredComments,
   syncCanvasBookmarksWithResult,
   syncCanvasTimeRangesWithResult,
   truncateAnnotationSnippet,
@@ -94,6 +100,15 @@ import {
   RightSidePanelRail,
   type RightSidePanelTab,
 } from './right_side_panel_rail';
+import {
+  flattenUndoTimeRanges,
+  threadsEqual,
+  type TraceUndoSnapshot,
+  TraceUndoStack,
+  undoBookmarksEqual,
+  type UndoTimeRange,
+  undoTimeRangesEqual,
+} from './trace_undo_stack';
 // Imported outside copybara strip block so shared helpers are available in OSS builds.
 import {
   formatTimeUs,
@@ -332,6 +347,28 @@ function isFindInPageShortcut(event: KeyboardEvent, isMac: boolean): boolean {
   );
 }
 
+/**
+ * Classifies a keyboard event as unified Undo (`Ctrl/Cmd+Z`), Redo
+ * (`Ctrl/Cmd+Shift+Z` or non-macOS `Ctrl+Y`), or neither.
+ */
+function getUndoRedoShortcut(
+  event: KeyboardEvent,
+  isMac: boolean,
+): 'undo' | 'redo' | null {
+  if (event.altKey || (!event.ctrlKey && !event.metaKey)) return null;
+  const hasPrimaryMod = isMac
+    ? event.metaKey && !event.ctrlKey
+    : event.ctrlKey && !event.metaKey;
+  const key = event.key.toLowerCase();
+  if (hasPrimaryMod && !event.shiftKey && key === 'z') return 'undo';
+  if (
+    (hasPrimaryMod && event.shiftKey && key === 'z') ||
+    (!isMac && event.ctrlKey && !event.metaKey && !event.shiftKey && key === 'y')
+  ) {
+    return 'redo';
+  }
+  return null;
+}
 /** Returns whether the user currently has a non-empty DOM text selection. */
 function hasNonEmptyDomSelection(): boolean {
   const selection = window.getSelection();
@@ -662,6 +699,9 @@ export function isSelectedTimeRangesChangedEvent(
 
 /** Event emitted by WASM when the user adds or removes a bookmark on canvas. */
 export const BOOKMARKS_CHANGED_EVENT_NAME = 'bookmarks_changed';
+
+/** Event emitted by WASM when `Application::ResetDataset()` clears dataset state. */
+export const DATASET_RESET_EVENT_NAME = 'dataset_reset';
 
 /** Detail for `bookmarks_changed`. */
 export declare interface BookmarksChangedEventDetail {
@@ -1455,14 +1495,225 @@ export class TraceViewerContainer
     }
   }
 
+  private readonly traceUndoStack = new TraceUndoStack();
+  private currentCanvasRanges: readonly UndoTimeRange[] = [];
+  private currentCanvasBookmarks: readonly number[] = [];
+  private suppressCanvasSyncEvent = false;
+
+  private get isAnnotationsStorageActive(): boolean {
+    return this.rightSidePanelEnabled && Boolean(this.commentsSessionId);
+  }
+
+  private resetTraceUndoState(): void {
+    this.traceUndoStack.clear();
+    this.currentCanvasRanges = [];
+    this.currentCanvasBookmarks = [];
+  }
+
+  private applySavedAnnotationThreads(
+    threads: readonly CommentThread[],
+    saveFailed = false,
+  ): void {
+    if (this.commentsPanel) {
+      this.commentsPanel.applyExternalThreads(threads, saveFailed);
+    } else {
+      this.annotationsRevision += 1;
+    }
+    this.setOpenCommentCount(threads.filter((c) => !c.resolved).length);
+    this.cdRef.markForCheck();
+  }
+
+  private syncCanvasUndoRedoMode(): void {
+    // TraceViewerContainer owns v2 undo/redo and keeps native canvas undo off.
+    this.traceViewerModule?.application
+      ?.instance()
+      ?.setCanvasUndoRedoEnabled?.(false);
+  }
+
   /** Removes the matching canvas primitive when deleted from the Annotations panel. */
   onDeleteAnnotation(anchor: AnnotationAnchor): void {
     const app = this.traceViewerModule?.application?.instance();
     if (!app) return;
-    if (anchor.kind === 'time_range') {
-      app.removeSelectedTimeRange?.(anchor.startUs, anchor.endUs);
-    } else if (anchor.kind === 'bookmark') {
-      app.removeBookmark?.(anchor.timeUs);
+    this.suppressCanvasSyncEvent = true;
+    try {
+      if (anchor.kind === 'time_range') {
+        app.removeSelectedTimeRange?.(anchor.startUs, anchor.endUs);
+      } else if (anchor.kind === 'bookmark') {
+        app.removeBookmark?.(anchor.timeUs);
+      }
+    } finally {
+      this.suppressCanvasSyncEvent = false;
+    }
+  }
+
+  private removeCanvasRangeFromMirror(
+    ranges: readonly UndoTimeRange[],
+    startUs: number,
+    endUs: number,
+  ): readonly UndoTimeRange[] {
+    const target = {startUs, endUs};
+    return ranges.filter((r) => !rangesMatch(r, target));
+  }
+
+  private addCanvasRangeToMirror(
+    ranges: readonly UndoTimeRange[],
+    startUs: number,
+    endUs: number,
+  ): readonly UndoTimeRange[] {
+    const targetStart = Math.min(startUs, endUs);
+    const targetEnd = Math.max(startUs, endUs);
+    if (targetEnd <= targetStart) return ranges;
+    const target = {startUs: targetStart, endUs: targetEnd};
+    return ranges.some((r) => rangesMatch(r, target))
+      ? ranges
+      : [...ranges, target];
+  }
+
+  private removeCanvasBookmarkFromMirror(
+    bookmarks: readonly number[],
+    timeUs: number,
+  ): readonly number[] {
+    const target = {timeUs};
+    return bookmarks.filter((b) => !bookmarksMatch({timeUs: b}, target));
+  }
+
+  private addCanvasBookmarkToMirror(
+    bookmarks: readonly number[],
+    timeUs: number,
+  ): readonly number[] {
+    if (!Number.isFinite(timeUs)) return bookmarks;
+    const target = {timeUs};
+    if (bookmarks.some((b) => bookmarksMatch({timeUs: b}, target))) {
+      return bookmarks;
+    }
+    return [...bookmarks, timeUs].sort((a, b) => a - b);
+  }
+
+  /** Records user-initiated Annotations panel edits in the unified undo stack. */
+  onCommentsChanged(event: CommentsChangeEvent): void {
+    if (!this.useTraceViewerV2 || !this.isAnnotationsStorageActive) {
+      return;
+    }
+    const beforeRanges = this.currentCanvasRanges;
+    const beforeBookmarks = this.currentCanvasBookmarks;
+    let nextRanges = beforeRanges;
+    let nextBookmarks = beforeBookmarks;
+    if (event.deletedAnchor?.kind === 'time_range') {
+      nextRanges = this.removeCanvasRangeFromMirror(
+        beforeRanges,
+        event.deletedAnchor.startUs,
+        event.deletedAnchor.endUs,
+      );
+    } else if (event.deletedAnchor?.kind === 'bookmark') {
+      nextBookmarks = this.removeCanvasBookmarkFromMirror(
+        beforeBookmarks,
+        event.deletedAnchor.timeUs,
+      );
+    } else if (event.resolvedAnchor) {
+      const {anchor, resolved} = event.resolvedAnchor;
+      if (anchor.kind === 'time_range') {
+        nextRanges = resolved
+          ? this.removeCanvasRangeFromMirror(
+              beforeRanges,
+              anchor.startUs,
+              anchor.endUs,
+            )
+          : this.addCanvasRangeToMirror(
+              beforeRanges,
+              anchor.startUs,
+              anchor.endUs,
+            );
+      } else if (anchor.kind === 'bookmark') {
+        nextBookmarks = resolved
+          ? this.removeCanvasBookmarkFromMirror(beforeBookmarks, anchor.timeUs)
+          : this.addCanvasBookmarkToMirror(beforeBookmarks, anchor.timeUs);
+      }
+    }
+    this.currentCanvasRanges = nextRanges;
+    this.currentCanvasBookmarks = nextBookmarks;
+    this.traceUndoStack.record(
+      {
+        ranges: beforeRanges,
+        bookmarks: beforeBookmarks,
+        threads: event.previous,
+      },
+      {
+        ranges: nextRanges,
+        bookmarks: nextBookmarks,
+        threads: event.current,
+      },
+    );
+  }
+
+  private applyTraceUndoRedo(isRedo: boolean): void {
+    if (
+      !isRedo &&
+      this.traceViewerModule?.application
+        ?.instance()
+        ?.cancelActiveTimeRangeResize?.()
+    ) {
+      return;
+    }
+    if (isRedo ? !this.traceUndoStack.canRedo : !this.traceUndoStack.canUndo) {
+      return;
+    }
+    const currentThreads = this.isAnnotationsStorageActive
+      ? (this.commentsPanel?.currentThreads() ??
+        loadStoredComments(this.commentsSessionId))
+      : [];
+    const currentSnapshot: TraceUndoSnapshot = {
+      ranges: this.currentCanvasRanges,
+      bookmarks: this.currentCanvasBookmarks,
+      threads: currentThreads,
+    };
+    const snapshot = isRedo
+      ? this.traceUndoStack.redo(currentSnapshot)
+      : this.traceUndoStack.undo(currentSnapshot);
+    if (!snapshot) return;
+    let saved = true;
+    const threadsChanged =
+      this.isAnnotationsStorageActive &&
+      !threadsEqual(currentThreads, snapshot.threads);
+    if (threadsChanged) {
+      saved = saveStoredComments(this.commentsSessionId, snapshot.threads);
+      if (!saved && !this.commentsPanel) {
+        if (isRedo) {
+          this.traceUndoStack.undo(snapshot);
+        } else {
+          this.traceUndoStack.redo(snapshot);
+        }
+        return;
+      }
+    }
+    const rangesChanged = !undoTimeRangesEqual(
+      this.currentCanvasRanges,
+      snapshot.ranges,
+    );
+    const bookmarksChanged = !undoBookmarksEqual(
+      this.currentCanvasBookmarks,
+      snapshot.bookmarks,
+    );
+    this.currentCanvasRanges = snapshot.ranges;
+    this.currentCanvasBookmarks = snapshot.bookmarks;
+    if (rangesChanged || bookmarksChanged) {
+      const app = this.traceViewerModule?.application?.instance();
+      this.suppressCanvasSyncEvent = true;
+      try {
+        if (rangesChanged) {
+          app?.setSelectedTimeRanges?.(flattenUndoTimeRanges(snapshot.ranges));
+        }
+        if (bookmarksChanged) {
+          app?.setBookmarks?.(snapshot.bookmarks);
+        }
+      } finally {
+        this.suppressCanvasSyncEvent = false;
+      }
+    }
+    if (threadsChanged) {
+      this.applySavedAnnotationThreads(
+        snapshot.threads,
+        /* saveFailed= */ !saved,
+      );
     }
   }
 
@@ -1477,18 +1728,23 @@ export class TraceViewerContainer
     const app = this.traceViewerModule?.application?.instance();
     if (!app) return;
     const {anchor, resolved} = event;
-    if (anchor.kind === 'time_range') {
-      if (resolved) {
-        app.removeSelectedTimeRange?.(anchor.startUs, anchor.endUs);
-      } else {
-        app.restoreSelectedTimeRange?.(anchor.startUs, anchor.endUs);
+    this.suppressCanvasSyncEvent = true;
+    try {
+      if (anchor.kind === 'time_range') {
+        if (resolved) {
+          app.removeSelectedTimeRange?.(anchor.startUs, anchor.endUs);
+        } else {
+          app.restoreSelectedTimeRange?.(anchor.startUs, anchor.endUs);
+        }
+      } else if (anchor.kind === 'bookmark') {
+        if (resolved) {
+          app.removeBookmark?.(anchor.timeUs);
+        } else {
+          app.restoreBookmark?.(anchor.timeUs);
+        }
       }
-    } else if (anchor.kind === 'bookmark') {
-      if (resolved) {
-        app.removeBookmark?.(anchor.timeUs);
-      } else {
-        app.restoreBookmark?.(anchor.timeUs);
-      }
+    } finally {
+      this.suppressCanvasSyncEvent = false;
     }
   }
 
@@ -1509,15 +1765,28 @@ export class TraceViewerContainer
     if (!app) return;
     if (this.restoredAnnotationsSessionId === this.commentsSessionId) return;
     this.restoredAnnotationsSessionId = this.commentsSessionId;
+    const restoredRanges: UndoTimeRange[] = [...this.currentCanvasRanges];
+    const restoredBookmarks: number[] = [...this.currentCanvasBookmarks];
     for (const thread of loadStoredComments(this.commentsSessionId)) {
       if (thread.resolved) continue;
       const anchor = getThreadAnchor(thread);
       if (anchor?.kind === 'time_range') {
-        app.restoreSelectedTimeRange?.(anchor.startUs, anchor.endUs);
+        if (app.restoreSelectedTimeRange?.(anchor.startUs, anchor.endUs)) {
+          restoredRanges.push({
+            startUs: Math.min(anchor.startUs, anchor.endUs),
+            endUs: Math.max(anchor.startUs, anchor.endUs),
+          });
+        }
       } else if (anchor?.kind === 'bookmark') {
-        app.restoreBookmark?.(anchor.timeUs);
+        if (app.restoreBookmark?.(anchor.timeUs)) {
+          restoredBookmarks.push(anchor.timeUs);
+        }
       }
     }
+    restoredBookmarks.sort((a, b) => a - b);
+    this.currentCanvasRanges = restoredRanges;
+    this.currentCanvasBookmarks = restoredBookmarks;
+    this.traceUndoStack.clear();
   }
   @Input() set rawEvents(data: RawEventItem[] | null | undefined) {
     this.rawEventsDataSource.data = data ?? [];
@@ -1854,6 +2123,10 @@ export class TraceViewerContainer
       BOOKMARKS_CHANGED_EVENT_NAME,
       this.bookmarksChangedEventListener,
     );
+    window.addEventListener(
+      DATASET_RESET_EVENT_NAME,
+      this.datasetResetEventListener,
+    );
     document.addEventListener(
       'fullscreenchange',
       this.fullscreenChangeEventListener,
@@ -1920,6 +2193,10 @@ export class TraceViewerContainer
       BOOKMARKS_CHANGED_EVENT_NAME,
       this.bookmarksChangedEventListener,
     );
+    window.removeEventListener(
+      DATASET_RESET_EVENT_NAME,
+      this.datasetResetEventListener,
+    );
     document.removeEventListener(
       'fullscreenchange',
       this.fullscreenChangeEventListener,
@@ -1951,8 +2228,16 @@ export class TraceViewerContainer
       this.currentMouseMode = loadSavedMouseMode();
     }
     if (changes['traceViewerModule']) {
+      this.awaitingLoadAfterDatasetReset = false;
       this.restoredAnnotationsSessionId = '';
       this.datasetReadyForAnnotationRestore = false;
+      this.resetTraceUndoState();
+    }
+    if (changes['rightSidePanelEnabled']) {
+      this.traceUndoStack.clear();
+    }
+    if (changes['useTraceViewerV2'] || changes['traceViewerModule']) {
+      this.syncCanvasUndoRedoMode();
     }
     if (
       this.useTraceViewerV2 &&
@@ -2031,9 +2316,6 @@ export class TraceViewerContainer
     if (changes['rightSidePanelTabs']) {
       this.updateRailTabs();
     }
-    if (changes['commentsSessionId']?.previousValue) {
-      this.canvasShowsPreviousSession = true;
-    }
     if (
       changes['commentsSessionId'] ||
       changes['rightSidePanelEnabled'] ||
@@ -2042,11 +2324,18 @@ export class TraceViewerContainer
       changes['activeRightSidePanelTab']?.previousValue === COMMENTS_TAB_ID
     ) {
       if (changes['commentsSessionId']) {
+        // Local uploads clear the session after replacing the canvas and may
+        // not send another loading status to enable canvas edits.
+        this.canvasShowsPreviousSession =
+          Boolean(changes['commentsSessionId'].previousValue) &&
+          Boolean(this.commentsSessionId);
         this.restoredAnnotationsSessionId = '';
         // Wait for the new session's dataset load to reach STREAMING_DATA or
         // IDLE before painting its annotations onto the canvas.
         this.datasetReadyForAnnotationRestore = false;
+        this.awaitingLoadAfterDatasetReset = false;
         this.selectedRegionAnchor = null;
+        this.resetTraceUndoState();
       }
       if (
         changes['commentsSessionId'] ||
@@ -2215,6 +2504,23 @@ export class TraceViewerContainer
       return;
     }
 
+    const undoRedoAction = getUndoRedoShortcut(event, this.isMacPlatform);
+    if (
+      undoRedoAction &&
+      !event.defaultPrevented &&
+      !event.isComposing &&
+      !this.showLoadingOverlay &&
+      this.traceViewerV2LoadingStatus !== TraceViewerV2LoadingStatus.ERROR &&
+      !this.hasOpenModalDialog() &&
+      !this.isContainerHidden()
+    ) {
+      if (!event.repeat) {
+        this.applyTraceUndoRedo(undoRedoAction === 'redo');
+      }
+      event.preventDefault();
+      return;
+    }
+
     // The browser's own find cannot see what is drawn on the canvas, so its
     // shortcut goes to the search box when focus is on the timeline. Text
     // panels, open dialogs, and active DOM selections keep browser find.
@@ -2277,6 +2583,7 @@ export class TraceViewerContainer
     }
   }
   @ViewChild(TimelinePlayer) timelinePlayer?: TimelinePlayer;
+  @ViewChild(CommentsPanel) commentsPanel?: CommentsPanel;
   @ViewChild(FeatureOnboardingTour)
   featureOnboardingTour?: FeatureOnboardingTour;
 
@@ -2346,8 +2653,11 @@ export class TraceViewerContainer
         app != null &&
         (typeof app.getDataTimeRange !== 'function' ||
           app.getDataTimeRange() !== undefined);
-      if (hasLoadedDataset) {
+      this.hasReachedIdle =
+        this.hasReachedIdle && !this.awaitingLoadAfterDatasetReset;
+      if (hasLoadedDataset && !this.awaitingLoadAfterDatasetReset) {
         this.datasetReadyForAnnotationRestore = true;
+        this.syncCanvasUndoRedoMode();
         this.restoreCanvasAnnotations();
       } else {
         this.datasetReadyForAnnotationRestore = false;
@@ -2360,11 +2670,19 @@ export class TraceViewerContainer
       // Restore as soon as the first frame becomes interactive so edits made
       // during progressive streaming cannot wipe saved unnoted annotations.
       this.canvasShowsPreviousSession = false;
+      this.awaitingLoadAfterDatasetReset = false;
       this.datasetReadyForAnnotationRestore = true;
+      this.syncCanvasUndoRedoMode();
       this.restoreCanvasAnnotations();
     } else {
       if (this.showFeatureOnboarding) {
         this.hasTriggeredFeatureOnboarding = false;
+      }
+      if (
+        event.detail.status === TraceViewerV2LoadingStatus.LOADING_DATA ||
+        event.detail.status === TraceViewerV2LoadingStatus.PROCESSING_DATA
+      ) {
+        this.awaitingLoadAfterDatasetReset = false;
       }
       this.hasReachedIdle = false;
       this.datasetReadyForAnnotationRestore = false;
@@ -2383,45 +2701,100 @@ export class TraceViewerContainer
     }
   };
 
+  private awaitingLoadAfterDatasetReset = false;
+
+  private readonly datasetResetEventListener = () => {
+    this.resetTraceUndoState();
+    this.restoredAnnotationsSessionId = '';
+    this.datasetReadyForAnnotationRestore = false;
+    this.awaitingLoadAfterDatasetReset = true;
+  };
+
+  private recordCanvasOverlaySync(
+    before: {
+      readonly ranges: readonly UndoTimeRange[];
+      readonly bookmarks: readonly number[];
+    },
+    after: {
+      readonly ranges: readonly UndoTimeRange[];
+      readonly bookmarks: readonly number[];
+    },
+    syncAnnotations: (
+      beforeThreads: readonly CommentThread[] | undefined,
+    ) => CanvasSyncResult,
+  ): void {
+    if (!this.isAnnotationsStorageActive) {
+      this.traceUndoStack.record(
+        {...before, threads: []},
+        {...after, threads: []},
+      );
+      return;
+    }
+    if (this.restoredAnnotationsSessionId !== this.commentsSessionId) return;
+    const result = syncAnnotations(this.commentsPanel?.currentThreads());
+    this.traceUndoStack.record(
+      {...before, threads: result.previous},
+      {...after, threads: result.threads},
+    );
+    if (!result.saved) return;
+    this.applySavedAnnotationThreads(result.threads);
+  }
+
   private readonly selectedTimeRangesChangedEventListener = (e: Event) => {
     if (
-      !this.rightSidePanelEnabled ||
-      !this.commentsSessionId ||
+      this.suppressCanvasSyncEvent ||
+      !this.useTraceViewerV2 ||
       this.canvasShowsPreviousSession ||
       !isSelectedTimeRangesChangedEvent(e)
     ) {
       return;
     }
-    if (this.restoredAnnotationsSessionId !== this.commentsSessionId) return;
-    const result = syncCanvasTimeRangesWithResult(
-      this.commentsSessionId,
-      e.detail.ranges,
-      {resizedRange: e.detail.resizedRange},
+    const beforeRanges = this.currentCanvasRanges;
+    const beforeBookmarks = this.currentCanvasBookmarks;
+    const nextRanges: UndoTimeRange[] = e.detail.ranges.map((r) => ({
+      startUs: Math.min(r.startUs, r.endUs),
+      endUs: Math.max(r.startUs, r.endUs),
+    }));
+    this.currentCanvasRanges = nextRanges;
+
+    this.recordCanvasOverlaySync(
+      {ranges: beforeRanges, bookmarks: beforeBookmarks},
+      {ranges: nextRanges, bookmarks: beforeBookmarks},
+      (beforeThreads) =>
+        syncCanvasTimeRangesWithResult(this.commentsSessionId, e.detail.ranges, {
+          resizedRange: e.detail.resizedRange,
+          beforeThreads,
+        }),
     );
-    if (!result.saved) return;
-    this.annotationsRevision += 1;
-    this.setOpenCommentCount(result.threads.filter((c) => !c.resolved).length);
-    this.cdRef.markForCheck();
   };
 
   private readonly bookmarksChangedEventListener = (e: Event) => {
     if (
-      !this.rightSidePanelEnabled ||
-      !this.commentsSessionId ||
+      this.suppressCanvasSyncEvent ||
+      !this.useTraceViewerV2 ||
       this.canvasShowsPreviousSession ||
       !isBookmarksChangedEvent(e)
     ) {
       return;
     }
-    if (this.restoredAnnotationsSessionId !== this.commentsSessionId) return;
-    const result = syncCanvasBookmarksWithResult(
-      this.commentsSessionId,
-      e.detail.bookmarks,
+    const beforeRanges = this.currentCanvasRanges;
+    const beforeBookmarks = this.currentCanvasBookmarks;
+    const nextBookmarks = e.detail.bookmarks
+      .map((b) => b.timeUs)
+      .filter((t) => Number.isFinite(t))
+      .sort((a, b) => a - b);
+    this.currentCanvasBookmarks = nextBookmarks;
+
+    this.recordCanvasOverlaySync(
+      {ranges: beforeRanges, bookmarks: beforeBookmarks},
+      {ranges: beforeRanges, bookmarks: nextBookmarks},
+      (beforeThreads) =>
+        syncCanvasBookmarksWithResult(
+          this.commentsSessionId,
+          e.detail.bookmarks,
+          {beforeThreads},
+        ),
     );
-    if (!result.saved) return;
-    this.annotationsRevision += 1;
-    this.setOpenCommentCount(result.threads.filter((c) => !c.resolved).length);
-    this.cdRef.markForCheck();
   };
 
   private readonly fullscreenChangeEventListener = () => {
@@ -2801,6 +3174,10 @@ export class TraceViewerContainer
           'Anchor notes to events, box-selected regions, counter samples, or the current view.',
           'Hover flow/details rows or highlight JSON text in Event details to annotate them.',
         ],
+        shortcuts: [
+          {label: 'Undo', keys: ['Ctrl/Cmd', 'Z']},
+          {label: 'Redo', keys: ['Ctrl/Cmd', 'Shift', 'Z']},
+        ],
         illustration: 'annotations',
         placement: 'left',
         targetSelector: `.rsp-rail-btn[data-tab-id="${COMMENTS_TAB_ID}"]`,
@@ -2840,7 +3217,11 @@ export class TraceViewerContainer
         isNew: true,
         title: 'Bookmarks',
         body: 'Hover over the timeline and press B to drop a vertical bookmark at that timestamp. Click its × button to remove it.',
-        shortcut: 'B',
+        shortcuts: [
+          {label: 'Bookmark', keys: ['B']},
+          {label: 'Undo', keys: ['Ctrl/Cmd', 'Z']},
+          {label: 'Redo', keys: ['Ctrl/Cmd', 'Shift', 'Z']},
+        ],
         placement: 'bottom',
         illustration: 'bookmarks',
       });
@@ -3038,6 +3419,10 @@ export class TraceViewerContainer
 
   private hasOpenModalDialog(): boolean {
     return hasOpenOverlayDialog(this.el.nativeElement);
+  }
+
+  private isContainerHidden(): boolean {
+    return this.el.nativeElement.closest('.hidden-content') !== null;
   }
 
   private isFocusInFindableTextPanel(): boolean {

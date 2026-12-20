@@ -662,6 +662,27 @@ export function isMouseModeChangedEvent(
   );
 }
 
+/** Event emitted when the timeline's view back/forward availability changes. */
+export const VIEW_HISTORY_CHANGED_EVENT_NAME = 'view_history_changed';
+
+/** Detail for view history changed event. */
+export declare interface ViewHistoryChangedEventDetail {
+  canGoBack: boolean;
+  canGoForward: boolean;
+}
+
+/** Type guard for ViewHistoryChangedEvent. */
+export function isViewHistoryChangedEvent(
+  event: Event,
+): event is CustomEvent<ViewHistoryChangedEventDetail> {
+  return !!(
+    event instanceof CustomEvent &&
+    event.detail &&
+    typeof event.detail.canGoBack === 'boolean' &&
+    typeof event.detail.canGoForward === 'boolean'
+  );
+}
+
 /** Event emitted by WASM when the user edits selected time ranges on canvas. */
 export const SELECTED_TIME_RANGES_CHANGED_EVENT_NAME =
   'selected_time_ranges_changed';
@@ -2178,6 +2199,8 @@ export class TraceViewerContainer
 
   readonly MouseMode = MouseMode;
   currentMouseMode: MouseMode = loadSavedMouseMode();
+  canGoToPreviousView = false;
+  canGoToNextView = false;
 
   get currentMouseModeConfig(): MouseModeStatusConfig | undefined {
     return getMouseModeStatusConfig(this.currentMouseMode);
@@ -2292,6 +2315,10 @@ export class TraceViewerContainer
     window.addEventListener(
       MOUSE_MODE_CHANGED_EVENT_NAME,
       this.mouseModeChangedEventListener,
+    );
+    window.addEventListener(
+      VIEW_HISTORY_CHANGED_EVENT_NAME,
+      this.viewHistoryChangedEventListener,
     );
     window.addEventListener(
       SELECTED_TIME_RANGES_CHANGED_EVENT_NAME,
@@ -2409,6 +2436,10 @@ export class TraceViewerContainer
       this.mouseModeChangedEventListener,
     );
     window.removeEventListener(
+      VIEW_HISTORY_CHANGED_EVENT_NAME,
+      this.viewHistoryChangedEventListener,
+    );
+    window.removeEventListener(
       SELECTED_TIME_RANGES_CHANGED_EVENT_NAME,
       this.selectedTimeRangesChangedEventListener,
     );
@@ -2456,6 +2487,9 @@ export class TraceViewerContainer
     }
     if (changes['traceViewerModule']) {
       this.awaitingLoadAfterDatasetReset = false;
+      // A new WASM module starts with an empty view history.
+      this.canGoToPreviousView = false;
+      this.canGoToNextView = false;
       this.restoredAnnotationsSessionId = '';
       this.datasetReadyForAnnotationRestore = false;
       this.resetTraceUndoState();
@@ -2964,6 +2998,14 @@ export class TraceViewerContainer
     this.awaitingLoadAfterDatasetReset = true;
   };
 
+  private readonly viewHistoryChangedEventListener = (e: Event) => {
+    if (isViewHistoryChangedEvent(e)) {
+      this.canGoToPreviousView = e.detail.canGoBack;
+      this.canGoToNextView = e.detail.canGoForward;
+      this.cdRef.markForCheck();
+    }
+  };
+
   private recordCanvasOverlaySync(
     before: {
       readonly ranges: readonly UndoTimeRange[];
@@ -2993,7 +3035,6 @@ export class TraceViewerContainer
     if (!result.saved) return;
     this.applySavedAnnotationThreads(result.threads);
   }
-
   private readonly selectedTimeRangesChangedEventListener = (e: Event) => {
     if (
       this.suppressCanvasSyncEvent ||
@@ -3628,6 +3669,23 @@ export class TraceViewerContainer
   zoomToSelection(): void {
     if (!this.hasSelectedEvent) return;
     this.traceViewerModule?.application?.instance().zoomToSelection?.();
+  }
+
+  /** Modifier key label shown in Previous/Next view tooltips and menu. */
+  get viewHistoryModifierLabel(): string {
+    return this.isMacPlatform ? 'Option' : 'Alt';
+  }
+
+  /** Shows the view that the user visited before the current one. */
+  goToPreviousView(): void {
+    if (!this.canGoToPreviousView) return;
+    this.traceViewerModule?.application?.instance().goToPreviousView?.();
+  }
+
+  /** Shows the view that the user visited after the current one. */
+  goToNextView(): void {
+    if (!this.canGoToNextView) return;
+    this.traceViewerModule?.application?.instance().goToNextView?.();
   }
 
   /**

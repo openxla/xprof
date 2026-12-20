@@ -115,7 +115,7 @@
 
     <span class="toolbar-divider" aria-hidden="true"></span>
 
-    <div class="navigation-actions-container" role="group" aria-label="Zoom">
+    <div class="navigation-actions-container" role="group" aria-label="Navigation">
       <button
         #zoomOutBtn
         type="button"
@@ -157,6 +157,29 @@
         [matTooltip]="hasSelectedEvent ? 'Zoom to selection (F)' : 'Select an event to zoom to it (F)'"
         aria-label="Zoom to selection">
         <mat-icon fontSet="material-symbols-outlined" aria-hidden="true">center_focus_strong</mat-icon>
+      </button>
+      <span class="toolbar-divider" aria-hidden="true"></span>
+      <button
+        type="button"
+        mat-icon-button
+        class="toolbar-action-btn secondary-action"
+        [disabled]="!canGoToPreviousView"
+        [disabledInteractive]="true"
+        (click)="goToPreviousView()"
+        [matTooltip]="canGoToPreviousView ? 'Previous view (' + viewHistoryModifierLabel + '+←)' : 'No earlier view (' + viewHistoryModifierLabel + '+←)'"
+        aria-label="Previous view">
+        <mat-icon fontSet="material-symbols-outlined" aria-hidden="true">arrow_back</mat-icon>
+      </button>
+      <button
+        type="button"
+        mat-icon-button
+        class="toolbar-action-btn secondary-action"
+        [disabled]="!canGoToNextView"
+        [disabledInteractive]="true"
+        (click)="goToNextView()"
+        [matTooltip]="canGoToNextView ? 'Next view (' + viewHistoryModifierLabel + '+→)' : 'No later view (' + viewHistoryModifierLabel + '+→)'"
+        aria-label="Next view">
+        <mat-icon fontSet="material-symbols-outlined" aria-hidden="true">arrow_forward</mat-icon>
       </button>
     </div>
 
@@ -221,6 +244,16 @@
         <mat-icon fontSet="material-symbols-outlined">center_focus_strong</mat-icon>
         <span>Zoom to selection</span>
         <kbd class="menu-shortcut">F</kbd>
+      </button>
+      <button mat-menu-item type="button" [disabled]="!canGoToPreviousView" (click)="goToPreviousView()">
+        <mat-icon fontSet="material-symbols-outlined">arrow_back</mat-icon>
+        <span>Previous view</span>
+        <kbd class="menu-shortcut">{{viewHistoryModifierLabel}}+←</kbd>
+      </button>
+      <button mat-menu-item type="button" [disabled]="!canGoToNextView" (click)="goToNextView()">
+        <mat-icon fontSet="material-symbols-outlined">arrow_forward</mat-icon>
+        <span>Next view</span>
+        <kbd class="menu-shortcut">{{viewHistoryModifierLabel}}+→</kbd>
       </button>
     </mat-menu>
   </div>

@@ -1299,7 +1299,17 @@ button.overflow-menu-btn.mat-mdc-icon-button {
   display: none;
 }
 
-@container tv-toolbar (max-width: 760px) {
+@container tv-toolbar (max-width: 880px) {
+  .incremental-loading .loading-status {
+    display: none;
+  }
+
+  .incremental-loading {
+    padding: 0 7px;
+  }
+}
+
+@container tv-toolbar (max-width: 840px) {
   .navigation-actions-container,
   .navigation-actions-container + .toolbar-divider,
   .mouse-mode-container + .toolbar-divider {
@@ -1308,14 +1318,6 @@ button.overflow-menu-btn.mat-mdc-icon-button {
 
   button.overflow-menu-btn.mat-mdc-icon-button {
     display: inline-flex;
-  }
-
-  .incremental-loading .loading-status {
-    display: none;
-  }
-
-  .incremental-loading {
-    padding: 0 7px;
   }
 }
 

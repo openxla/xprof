@@ -581,6 +581,16 @@ declare global {
       setCanvasUndoRedoEnabled?(enabled: boolean): void;
       /** Cancels an in-progress time-range edge resize, returning true if reverted. */
       cancelActiveTimeRangeResize?(): boolean;
+      /** Sets optional user note labels displayed on selected time range pills. */
+      setSelectedTimeRangeLabels?(
+        flatBounds: readonly number[],
+        labels: readonly string[],
+      ): void;
+      /** Sets optional user note labels displayed on bookmark pills. */
+      setBookmarkLabels?(
+        times: readonly number[],
+        labels: readonly string[],
+      ): void;
       /**
        * Reveals and selects the nearest counter sample on the matching track.
        * Pass a negative integer `pid` (e.g. `-1`) to match any process;

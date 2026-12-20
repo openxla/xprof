@@ -733,6 +733,54 @@ EMSCRIPTEN_BINDINGS(trace_event_parser) {
             return app.timeline().CancelActiveTimeRangeResize();
           }))
       .function(
+          "setSelectedTimeRangeLabels",
+          emscripten::optional_override([](traceviewer::Application& app,
+                                           const emscripten::val& flat_bounds,
+                                           const emscripten::val& labels_val) {
+            if (!app.IsInitialized() || !flat_bounds.isArray() ||
+                !labels_val.isArray()) {
+              return;
+            }
+            const std::vector<double> bounds =
+                emscripten::vecFromJSArray<double>(flat_bounds);
+            const std::vector<std::string> texts =
+                emscripten::vecFromJSArray<std::string>(labels_val);
+            const size_t count = std::min(bounds.size() / 2, texts.size());
+            std::vector<traceviewer::Timeline::LabeledTimeRange> entries;
+            entries.reserve(count);
+            for (size_t i = 0; i < count; ++i) {
+              const double s = bounds[i * 2];
+              const double e = bounds[i * 2 + 1];
+              if (std::isfinite(s) && std::isfinite(e) && !texts[i].empty()) {
+                entries.push_back({{std::min(s, e), std::max(s, e)}, texts[i]});
+              }
+            }
+            app.timeline().SetSelectedTimeRangeLabels(std::move(entries));
+          }))
+      .function(
+          "setBookmarkLabels",
+          emscripten::optional_override([](traceviewer::Application& app,
+                                           const emscripten::val& times_val,
+                                           const emscripten::val& labels_val) {
+            if (!app.IsInitialized() || !times_val.isArray() ||
+                !labels_val.isArray()) {
+              return;
+            }
+            const std::vector<double> times =
+                emscripten::vecFromJSArray<double>(times_val);
+            const std::vector<std::string> texts =
+                emscripten::vecFromJSArray<std::string>(labels_val);
+            const size_t count = std::min(times.size(), texts.size());
+            std::vector<traceviewer::Timeline::LabeledBookmark> entries;
+            entries.reserve(count);
+            for (size_t i = 0; i < count; ++i) {
+              if (std::isfinite(times[i]) && !texts[i].empty()) {
+                entries.push_back({times[i], texts[i]});
+              }
+            }
+            app.timeline().SetBookmarkLabels(std::move(entries));
+          }))
+      .function(
           "revealCounterSample",
           emscripten::optional_override([](traceviewer::Application& app,
                                            const std::string& name,

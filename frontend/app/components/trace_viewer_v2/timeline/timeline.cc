@@ -79,7 +79,23 @@ void StripLeadingPercent(std::string& name) {
 }
 
 constexpr absl::string_view kEllipsis = "...";
+constexpr absl::string_view kOverlayPillSeparator = " \xC2\xB7 ";
 constexpr size_t kEventTextStackBufferSize = 512;
+
+Pixel OverlayPillChromeWidth(bool has_close_button) {
+  return has_close_button
+             ? (2.0f * kOverlayPillPaddingX + kCloseButtonPadding +
+                kCloseButtonSize)
+             : (2.0f * kOverlayPillPaddingX);
+}
+
+ImVec2 ComputeOverlayPillSize(const ImVec2& text_size, bool has_close_button) {
+  const Pixel pill_w = text_size.x + OverlayPillChromeWidth(has_close_button);
+  const Pixel content_h =
+      std::max(text_size.y, has_close_button ? kCloseButtonSize : 0.0f);
+  const Pixel pill_h = content_h + 2.0f * kOverlayPillPaddingY;
+  return ImVec2(pill_w, pill_h);
+}
 // Space reserved for "..." plus the trailing NUL terminator.
 constexpr size_t kEllipsisAndNulSize = kEllipsis.size() + 1;
 
@@ -4576,11 +4592,13 @@ void Timeline::ResetForNewDataset() {
 
   // Time-range selection, bookmarks and in-progress interaction.
   selected_time_ranges_.clear();
+  selected_time_range_labels_.clear();
   time_range_undo_stack_.clear();
   time_range_redo_stack_.clear();
   current_selected_time_range_.reset();
   time_range_resizing_state_.reset();
   bookmarks_.clear();
+  bookmark_labels_.clear();
   selection_start_pos_.reset();
   selection_end_pos_.reset();
   is_dragging_ = false;
@@ -5008,6 +5026,7 @@ void Timeline::Draw() {
   // elements like tooltips.
   DrawFlows(current_timeline_width_, tracks_start_screen_pos.y);
   DrawDependencyArrows(current_timeline_width_, tracks_start_screen_pos.y);
+  occupied_overlay_pill_rects_.clear();
   DrawSelectedTimeRanges(current_timeline_width_, px_per_time_unit_val);
   DrawBookmarks(current_timeline_width_, px_per_time_unit_val);
   // A press on a close button of the overlay only closes: it does not start a
@@ -8855,37 +8874,65 @@ void Timeline::DrawSelectedTimeRange(const TimeRange& range,
       }
     }
 
-    const std::string text = FormatDuration(range.duration(), time_axis_unit_);
-    const ImVec2 text_size = ImGui::CalcTextSize(text.c_str());
-    const ImU32 kTextColor =
-        palette_.GetColor(ColorPalette::Key::kForeground).value_or(kBlackColor);
-
-    // Move the text to the top, below the ruler.
-    const Pixel text_y = rect_y_min + kSelectedTimeRangeTextTopPadding;
-    const Pixel text_x = clipped_x_start +
-                         (clipped_x_end - clipped_x_start - text_size.x) / 2.0f;
-    const ImVec2 text_pos(text_x, text_y);
-
     const ImRect visible_range_rect(ImVec2(clipped_x_start, rect_y_min),
                                     ImVec2(clipped_x_end, rect_y_max));
     const ImRect full_range_rect(ImVec2(time_range_x_start, rect_y_min),
                                  ImVec2(time_range_x_end, rect_y_max));
+    DrawSelectedTimeRangePill(range, visible_range_rect, full_range_rect,
+                              show_delete_button, range_index);
+  }
+}
 
+void Timeline::DrawSelectedTimeRangePill(
+    const TimeRange& range, const ImRect& visible_range_rect,
+    const ImRect& full_range_rect, bool show_delete_button,
+    std::optional<size_t> range_index) {
+  absl::string_view display_label;
+  if (show_delete_button) {
+    const bool resizing =
+        time_range_resizing_state_.has_value() && range_index.has_value() &&
+        time_range_resizing_state_->range_index == *range_index;
+    display_label = GetSelectedTimeRangeDisplayLabel(
+        resizing ? time_range_resizing_state_->original_range : range);
+  }
+  const Pixel width = visible_range_rect.GetWidth();
+  const Pixel max_text_width =
+      std::max(0.0f, width - OverlayPillChromeWidth(show_delete_button));
+  const std::string text = FitOverlayPillText(
+      display_label, FormatDuration(range.duration(), time_axis_unit_),
+      max_text_width);
+  const ImVec2 text_size = ImGui::CalcTextSize(text.c_str());
+  const ImVec2 size = ComputeOverlayPillSize(text_size, show_delete_button);
+  const Pixel base_y = visible_range_rect.Min.y +
+                       kSelectedTimeRangeTextTopPadding - kOverlayPillPaddingY;
+  const Pixel left = visible_range_rect.Min.x + (width - size.x) * 0.5f;
+  ImDrawList* const draw_list = ImGui::GetWindowDrawList();
+  if (width >= size.x) {
+    const Pixel y = ResolveOverlayPillY(base_y, left, size.x, size.y);
+    const OverlayPillLayout layout =
+        ComputeOverlayPillLayout(left, y, text_size, show_delete_button);
+    const ImU32 text_color =
+        palette_.GetColor(ColorPalette::Key::kForeground).value_or(kBlackColor);
+    const ImU32 background =
+        palette_.GetColor(ColorPalette::Key::kBackground).value_or(kWhiteColor);
+    const ImU32 fill = (background & 0x00FFFFFF) | (0xEB << 24);
+    const ImU32 border = palette_.GetColor(ColorPalette::Key::kRulerLine)
+                             .value_or(kOutlineVariantColor);
+    DrawOverlayPillBox(draw_list, layout, text, fill, text_color, border);
     if (show_delete_button) {
-      const DeleteButtonLayout layout = GetDeleteButtonLayout(
-          text_size, text_pos, visible_range_rect, full_range_rect);
-
-      if (layout.text_fits) {
-        draw_list->AddText(text_pos, kTextColor, text.c_str());
-      }
-
-      DrawDeleteButton(draw_list, layout.button_pos, layout.hover_rect, range);
-    } else {
-      bool text_fits = visible_range_rect.GetWidth() > text_size.x;
-      if (text_fits) {
-        draw_list->AddText(text_pos, kTextColor, text.c_str());
-      }
+      ImRect hover_rect = layout.pill_rect;
+      hover_rect.Expand(kHoverPadding);
+      DrawDeleteButton(draw_list, layout.close_button_pos, hover_rect, range);
     }
+  } else if (show_delete_button) {
+    const Pixel y = ResolveOverlayPillY(
+        base_y, visible_range_rect.GetCenter().x - kCloseButtonSize * 0.5f,
+        kCloseButtonSize, size.y);
+    const ImVec2 text_pos(left + kOverlayPillPaddingX,
+                          y + kOverlayPillPaddingY);
+    const DeleteButtonLayout layout = GetDeleteButtonLayout(
+        text_size, text_pos, visible_range_rect, full_range_rect);
+    DrawDeleteButton(draw_list, layout.button_pos, layout.hover_rect, range);
   }
 }
 
@@ -8896,8 +8943,11 @@ DeleteButtonLayout Timeline::GetDeleteButtonLayout(
   ImRect hover_rect;
   bool text_fits = false;
 
-  // Check if text fits in the visible range.
-  if (visible_range_rect.GetWidth() > text_size.x) {
+  // Check if the full pill (text + close button + horizontal padding) fits in
+  // the visible range.
+  const Pixel pill_width =
+      ComputeOverlayPillSize(text_size, /*has_close_button=*/true).x;
+  if (visible_range_rect.GetWidth() >= pill_width) {
     text_fits = true;
     // Position the button to the right of the text.
     button_pos = ImVec2(text_pos.x + text_size.x + kCloseButtonPadding,
@@ -8947,17 +8997,18 @@ void Timeline::DrawDeleteButton(ImDrawList* draw_list, const ImVec2& button_pos,
 }
 
 bool Timeline::DrawCloseButton(ImDrawList* draw_list, const ImVec2& button_pos,
-                               const ImRect& hover_rect) {
+                               const ImRect& hover_rect, ImU32 bg_color,
+                               ImU32 hover_color) {
   const Pixel button_size = kCloseButtonSize;
   const ImVec2 button_min = button_pos;
   const ImVec2 button_max(button_pos.x + button_size,
                           button_pos.y + button_size);
 
   bool clicked = false;
-  ImU32 button_color = kCloseButtonColor;
+  ImU32 button_color = bg_color;
 
   if (ImGui::IsMouseHoveringRect(button_min, button_max)) {
-    button_color = kCloseButtonHoverColor;
+    button_color = hover_color;
     ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
     if (ImGui::IsMouseClicked(0)) {
       clicked = true;
@@ -9768,10 +9819,19 @@ void Timeline::HandleMouseRelease() {
       if (selected_time_ranges_[idx] !=
           time_range_resizing_state_->original_range) {
         std::vector<TimeRange> previous = selected_time_ranges_;
+        std::vector<StoredLabeledTimeRange> previous_labels =
+            selected_time_range_labels_;
         const TimeRange original_range =
             time_range_resizing_state_->original_range;
+        for (StoredLabeledTimeRange& entry : selected_time_range_labels_) {
+          if (AreOverlayRangesClose(entry.range, original_range)) {
+            entry.range = selected_time_ranges_[idx];
+            break;
+          }
+        }
         previous[idx] = original_range;
-        RecordTimeRangeUndoState(std::move(previous));
+        RecordTimeRangeUndoState(std::move(previous),
+                                 std::move(previous_labels));
         resized_range =
             std::make_pair(original_range, selected_time_ranges_[idx]);
       }
@@ -9878,35 +9938,34 @@ bool Timeline::HandleSelectionOrTimeRangeAddition() {
 
 void Timeline::RecordTimeRangeUndoState() {
   if (!canvas_undo_redo_enabled_) return;
-  RecordTimeRangeUndoState(selected_time_ranges_);
+  RecordTimeRangeUndoState(selected_time_ranges_, selected_time_range_labels_);
 }
 
 void Timeline::RecordTimeRangeUndoState(
-    std::vector<TimeRange> previous_ranges) {
+    std::vector<TimeRange> previous_ranges,
+    std::vector<StoredLabeledTimeRange> previous_labels) {
   if (!canvas_undo_redo_enabled_) return;
   if (time_range_undo_stack_.size() == kMaxTimeRangeUndoSteps) {
     time_range_undo_stack_.pop_front();
   }
-  time_range_undo_stack_.push_back(std::move(previous_ranges));
+  time_range_undo_stack_.push_back(
+      {std::move(previous_ranges), std::move(previous_labels)});
   time_range_redo_stack_.clear();
 }
 
-bool Timeline::StepTimeRangeHistory(
-    std::deque<std::vector<TimeRange>>& from_stack,
-    std::deque<std::vector<TimeRange>>& to_stack) {
+bool Timeline::StepTimeRangeHistory(std::deque<TimeRangeUndoState>& from_stack,
+                                    std::deque<TimeRangeUndoState>& to_stack) {
   if (from_stack.empty()) return false;
   // `RecordTimeRangeUndoState()` caps `undo` at `kMaxTimeRangeUndoSteps` and
   // clears `redo`, so `undo.size() + redo.size() <= kMaxTimeRangeUndoSteps`
   // holds across every undo/redo swap.
-  to_stack.push_back(std::move(selected_time_ranges_));
-  selected_time_ranges_ = std::move(from_stack.back());
+  to_stack.push_back({std::move(selected_time_ranges_),
+                      std::move(selected_time_range_labels_)});
+  TimeRangeUndoState restored = std::move(from_stack.back());
   from_stack.pop_back();
-  if (current_selected_time_range_.has_value() ||
-      (is_selecting_ && mouse_mode_ != MouseMode::kSelect)) {
-    CancelActiveMouseInteraction();
-  }
+  selected_time_ranges_ = std::move(restored.ranges);
   std::optional<std::pair<TimeRange, TimeRange>> resized_range;
-  const std::vector<TimeRange>& previous = to_stack.back();
+  const std::vector<TimeRange>& previous = to_stack.back().ranges;
   if (previous.size() == selected_time_ranges_.size()) {
     size_t diff_count = 0;
     size_t diff_idx = 0;
@@ -9921,9 +9980,63 @@ bool Timeline::StepTimeRangeHistory(
           std::make_pair(previous[diff_idx], selected_time_ranges_[diff_idx]);
     }
   }
+  ReconcileTimeRangeLabels(to_stack.back(), std::move(restored.labels),
+                           resized_range);
+  // Finish restoring the labels before cancellation can notify listeners.
+  if (current_selected_time_range_.has_value() ||
+      (is_selecting_ && mouse_mode_ != MouseMode::kSelect)) {
+    CancelActiveMouseInteraction();
+  }
   EmitSelectedTimeRangesChanged(resized_range);
   if (redraw_callback_) redraw_callback_();
   return true;
+}
+
+void Timeline::ReconcileTimeRangeLabels(
+    const TimeRangeUndoState& previous,
+    std::vector<StoredLabeledTimeRange> restored_labels,
+    const std::optional<std::pair<TimeRange, TimeRange>>& resized_range) {
+  const auto contains = [](absl::Span<const TimeRange> ranges,
+                           const TimeRange& target) {
+    return absl::c_any_of(ranges, [&](const TimeRange& range) {
+      return AreOverlayRangesClose(range, target);
+    });
+  };
+  const bool resize_source_survives =
+      resized_range.has_value() &&
+      !AreOverlayRangesClose(resized_range->first, resized_range->second) &&
+      contains(selected_time_ranges_, resized_range->first);
+  selected_time_range_labels_.clear();
+  selected_time_range_labels_.reserve(previous.labels.size() +
+                                      restored_labels.size());
+  for (const StoredLabeledTimeRange& entry : previous.labels) {
+    if (resized_range.has_value() &&
+        AreOverlayRangesClose(entry.range, resized_range->first)) {
+      if (!resize_source_survives) {
+        selected_time_range_labels_.push_back(entry);
+        selected_time_range_labels_.back().range = resized_range->second;
+      }
+    } else if (contains(selected_time_ranges_, entry.range)) {
+      selected_time_range_labels_.push_back(entry);
+    }
+  }
+  for (StoredLabeledTimeRange& entry : restored_labels) {
+    if (!contains(selected_time_ranges_, entry.range) ||
+        FindLabeledTimeRange(entry.range) != nullptr) {
+      continue;
+    }
+    const bool is_colliding_endpoint =
+        resize_source_survives && resized_range.has_value() &&
+        (AreOverlayRangesClose(resized_range->first, entry.range) ||
+         AreOverlayRangesClose(resized_range->second, entry.range));
+    const bool existed_before =
+        contains(previous.ranges, entry.range) ||
+        (resized_range.has_value() &&
+         AreOverlayRangesClose(resized_range->second, entry.range));
+    if (is_colliding_endpoint || !existed_before) {
+      selected_time_range_labels_.push_back(std::move(entry));
+    }
+  }
 }
 
 void Timeline::FocusTimeRange(const TimeRange& range) {
@@ -9974,6 +10087,266 @@ bool HasCommittedRangeMatching(
 
 }  // namespace
 
+std::string Timeline::NormalizeOverlayLabelPrefix(absl::string_view label) {
+  // Collapse whitespace/newlines, trim ends, and stop scanning once one
+  // non-whitespace code point appears past `kMaxOverlayCanvasLabelChars`.
+  std::string cleaned;
+  cleaned.reserve(
+      std::min<size_t>(label.size(), kMaxOverlayCanvasLabelChars * 4 + 3));
+  bool prev_space = true;
+  bool truncated = false;
+  size_t code_points = 0;
+  size_t i = 0;
+  while (i < label.size()) {
+    const char ch = label[i];
+    if (ch == '\r' || ch == '\n' || ch == '\t' || ch == ' ') {
+      if (!prev_space && code_points < kMaxOverlayCanvasLabelChars) {
+        cleaned.push_back(' ');
+        ++code_points;
+        prev_space = true;
+      }
+      ++i;
+      continue;
+    }
+    if (code_points >= kMaxOverlayCanvasLabelChars) {
+      truncated = true;
+      break;
+    }
+    const size_t start = i;
+    ++i;
+    while (i < label.size() &&
+           (static_cast<unsigned char>(label[i]) & 0xC0) == 0x80) {
+      ++i;
+    }
+    cleaned.append(label.data() + start, i - start);
+    ++code_points;
+    prev_space = false;
+  }
+  while (!cleaned.empty() && cleaned.back() == ' ') {
+    cleaned.pop_back();
+  }
+  if (truncated && !cleaned.empty()) {
+    cleaned.append(kEllipsis.data(), kEllipsis.size());
+  }
+  return cleaned;
+}
+
+std::string Timeline::FitOverlayPillText(absl::string_view display_label,
+                                         absl::string_view time_text,
+                                         Pixel max_text_width) const {
+  if (display_label.empty() || max_text_width <= 0.0f ||
+      GetTextSize(time_text).x > max_text_width) {
+    return std::string(time_text);
+  }
+  std::string candidate;
+  candidate.reserve(display_label.size() + kEllipsis.size() +
+                    kOverlayPillSeparator.size() + time_text.size());
+  candidate.assign(display_label.data(), display_label.size());
+  candidate.append(kOverlayPillSeparator.data(), kOverlayPillSeparator.size());
+  candidate.append(time_text.data(), time_text.size());
+  if (GetTextSize(candidate).x <= max_text_width) {
+    return candidate;
+  }
+  // If even "... · <time>" cannot fit, no truncated prefix can fit either.
+  candidate.assign(kEllipsis.data(), kEllipsis.size());
+  candidate.append(kOverlayPillSeparator.data(), kOverlayPillSeparator.size());
+  candidate.append(time_text.data(), time_text.size());
+  if (GetTextSize(candidate).x > max_text_width) {
+    return std::string(time_text);
+  }
+  // Shrink the label prefix by UTF-8 code points until it fits alongside
+  // `time_text`, falling back to `time_text` alone before hiding the pill.
+  absl::string_view base = display_label;
+  if (absl::EndsWith(base, kEllipsis)) {
+    base.remove_suffix(kEllipsis.size());
+  }
+  size_t len = base.size();
+  while (len > 0) {
+    --len;
+    while (len > 0 &&
+           (static_cast<unsigned char>(base[len]) & 0xC0) == 0x80) {
+      --len;
+    }
+    absl::string_view prefix = base.substr(0, len);
+    while (!prefix.empty() && prefix.back() == ' ') {
+      prefix.remove_suffix(1);
+    }
+    if (prefix.empty()) break;
+    candidate.assign(prefix.data(), prefix.size());
+    candidate.append(kEllipsis.data(), kEllipsis.size());
+    candidate.append(kOverlayPillSeparator.data(),
+                     kOverlayPillSeparator.size());
+    candidate.append(time_text.data(), time_text.size());
+    if (GetTextSize(candidate).x <= max_text_width) {
+      return candidate;
+    }
+  }
+  return std::string(time_text);
+}
+
+Pixel Timeline::ResolveOverlayPillY(Pixel base_y, Pixel pill_left, Pixel pill_w,
+                                    Pixel pill_h) {
+  constexpr int kMaxPillRows = 4;
+  constexpr Pixel kRowGap = 2.0f;
+  Pixel y = base_y;
+  for (int row = 0; row < kMaxPillRows - 1; ++row) {
+    const bool collides = absl::c_any_of(
+        occupied_overlay_pill_rects_, [&](const ImRect& existing) {
+          return pill_left < existing.Max.x &&
+                 pill_left + pill_w > existing.Min.x &&
+                 y < existing.Max.y && y + pill_h > existing.Min.y;
+        });
+    if (!collides) break;
+    y += pill_h + kRowGap;
+  }
+  occupied_overlay_pill_rects_.emplace_back(
+      ImVec2(pill_left, y), ImVec2(pill_left + pill_w, y + pill_h));
+  return y;
+}
+
+Timeline::OverlayPillLayout Timeline::ComputeOverlayPillLayout(
+    Pixel pill_left, Pixel pill_y, const ImVec2& text_size,
+    bool has_close_button) const {
+  const ImVec2 pill_size = ComputeOverlayPillSize(text_size, has_close_button);
+  const Pixel pill_w = pill_size.x;
+  const Pixel pill_h = pill_size.y;
+  const ImRect pill_rect(ImVec2(pill_left, pill_y),
+                         ImVec2(pill_left + pill_w, pill_y + pill_h));
+  const ImVec2 text_pos(pill_left + kOverlayPillPaddingX,
+                        pill_y + (pill_h - text_size.y) * 0.5f);
+  const ImVec2 close_button_pos(
+      text_pos.x + text_size.x + kCloseButtonPadding,
+      pill_y + (pill_h - kCloseButtonSize) * 0.5f);
+  return {pill_rect, text_pos, close_button_pos};
+}
+
+void Timeline::DrawOverlayPillBox(ImDrawList* draw_list,
+                                  const OverlayPillLayout& layout,
+                                  absl::string_view text, ImU32 fill_color,
+                                  ImU32 text_color,
+                                  std::optional<ImU32> border_color) const {
+  draw_list->AddRectFilled(layout.pill_rect.Min, layout.pill_rect.Max,
+                           fill_color, kOverlayPillRounding);
+  if (border_color.has_value()) {
+    draw_list->AddRect(layout.pill_rect.Min, layout.pill_rect.Max,
+                       *border_color, kOverlayPillRounding);
+  }
+  draw_list->AddText(layout.text_pos, text_color, text.data(),
+                     text.data() + text.size());
+}
+
+bool Timeline::AreOverlayRangesClose(const TimeRange& a, const TimeRange& b) {
+  return MatchesOverlayRange(a, b, kOverlayMatchTolerance);
+}
+
+bool Timeline::AreOverlayTimesClose(Microseconds a, Microseconds b) {
+  return std::abs(a - b) <= kOverlayMatchTolerance;
+}
+
+const Timeline::StoredLabeledTimeRange* Timeline::FindLabeledTimeRange(
+    const TimeRange& range) const {
+  for (const StoredLabeledTimeRange& entry : selected_time_range_labels_) {
+    if (AreOverlayRangesClose(entry.range, range)) {
+      return &entry;
+    }
+  }
+  return nullptr;
+}
+
+const Timeline::StoredLabeledBookmark* Timeline::FindLabeledBookmark(
+    Microseconds time) const {
+  for (const StoredLabeledBookmark& entry : bookmark_labels_) {
+    if (AreOverlayTimesClose(entry.time, time)) {
+      return &entry;
+    }
+  }
+  return nullptr;
+}
+
+void Timeline::SetSelectedTimeRangeLabels(
+    std::vector<LabeledTimeRange> labels) {
+  selected_time_range_labels_.clear();
+  selected_time_range_labels_.reserve(labels.size());
+  for (LabeledTimeRange& entry : labels) {
+    if (entry.label.empty() || !std::isfinite(entry.range.start()) ||
+        !std::isfinite(entry.range.end())) {
+      continue;
+    }
+    const TimeRange normalized(
+        std::min(entry.range.start(), entry.range.end()),
+        std::max(entry.range.start(), entry.range.end()));
+    if (normalized.duration() <= 0.0) continue;
+    std::string display_label = NormalizeOverlayLabelPrefix(entry.label);
+    if (display_label.empty()) continue;
+    selected_time_range_labels_.push_back(
+        {normalized, std::move(entry.label), std::move(display_label)});
+  }
+  if (redraw_callback_) redraw_callback_();
+}
+
+absl::string_view Timeline::GetSelectedTimeRangeLabel(
+    const TimeRange& range) const {
+  const StoredLabeledTimeRange* entry = FindLabeledTimeRange(range);
+  return entry ? absl::string_view(entry->label) : absl::string_view();
+}
+
+absl::string_view Timeline::GetSelectedTimeRangeDisplayLabel(
+    const TimeRange& range) const {
+  const StoredLabeledTimeRange* entry = FindLabeledTimeRange(range);
+  return entry ? absl::string_view(entry->display_label) : absl::string_view();
+}
+
+void Timeline::SetBookmarkLabels(std::vector<LabeledBookmark> labels) {
+  bookmark_labels_.clear();
+  bookmark_labels_.reserve(labels.size());
+  for (LabeledBookmark& entry : labels) {
+    if (entry.label.empty() || !std::isfinite(entry.time)) continue;
+    std::string display_label = NormalizeOverlayLabelPrefix(entry.label);
+    if (display_label.empty()) continue;
+    bookmark_labels_.push_back(
+        {entry.time, std::move(entry.label), std::move(display_label)});
+  }
+  if (redraw_callback_) redraw_callback_();
+}
+
+absl::string_view Timeline::GetBookmarkLabel(Microseconds time) const {
+  const StoredLabeledBookmark* entry = FindLabeledBookmark(time);
+  return entry ? absl::string_view(entry->label) : absl::string_view();
+}
+
+absl::string_view Timeline::GetBookmarkDisplayLabel(Microseconds time) const {
+  const StoredLabeledBookmark* entry = FindLabeledBookmark(time);
+  return entry ? absl::string_view(entry->display_label) : absl::string_view();
+}
+
+void Timeline::PruneSelectedTimeRangeLabelsFor(const TimeRange& removed_range) {
+  const bool still_present =
+      absl::c_any_of(selected_time_ranges_, [&](const TimeRange& r) {
+        return AreOverlayRangesClose(r, removed_range);
+      });
+  if (still_present) return;
+  selected_time_range_labels_.erase(
+      std::remove_if(selected_time_range_labels_.begin(),
+                     selected_time_range_labels_.end(),
+                     [&](const StoredLabeledTimeRange& e) {
+                       return AreOverlayRangesClose(e.range, removed_range);
+                     }),
+      selected_time_range_labels_.end());
+}
+
+void Timeline::PruneBookmarkLabelsFor(Microseconds removed_time) {
+  const bool still_present = absl::c_any_of(bookmarks_, [&](Microseconds b) {
+    return AreOverlayTimesClose(b, removed_time);
+  });
+  if (still_present) return;
+  bookmark_labels_.erase(
+      std::remove_if(bookmark_labels_.begin(), bookmark_labels_.end(),
+                     [&](const StoredLabeledBookmark& e) {
+                       return AreOverlayTimesClose(e.time, removed_time);
+                     }),
+      bookmark_labels_.end());
+}
+
 void Timeline::SetSelectedTimeRangesSilent(std::vector<TimeRange> ranges) {
   if (time_range_resizing_state_.has_value() ||
       current_selected_time_range_.has_value() ||
@@ -9990,6 +10363,18 @@ void Timeline::SetSelectedTimeRangesSilent(std::vector<TimeRange> ranges) {
       selected_time_ranges_.push_back(normalized);
     }
   }
+  selected_time_range_labels_.erase(
+      std::remove_if(
+          selected_time_range_labels_.begin(),
+          selected_time_range_labels_.end(),
+          [&](const StoredLabeledTimeRange& entry) {
+            return !absl::c_any_of(selected_time_ranges_,
+                                   [&](const TimeRange& r) {
+                                     return AreOverlayRangesClose(r,
+                                                                  entry.range);
+                                   });
+          }),
+      selected_time_range_labels_.end());
   time_range_undo_stack_.clear();
   time_range_redo_stack_.clear();
   if (redraw_callback_) redraw_callback_();
@@ -10045,6 +10430,7 @@ bool Timeline::RemoveSelectedTimeRangeByBounds(const TimeRange& range) {
   selected_time_ranges_.erase(new_end, selected_time_ranges_.end());
   time_range_undo_stack_.clear();
   time_range_redo_stack_.clear();
+  PruneSelectedTimeRangeLabelsFor(range);
   if (redraw_callback_) redraw_callback_();
   return true;
 }
@@ -10081,6 +10467,7 @@ bool Timeline::RemoveSelectedTimeRange(const TimeRange& range) {
   if (it == selected_time_ranges_.end()) return false;
   RecordTimeRangeUndoState();
   selected_time_ranges_.erase(it);
+  PruneSelectedTimeRangeLabelsFor(range);
   EmitSelectedTimeRangesChanged();
   return true;
 }
@@ -10096,6 +10483,7 @@ void Timeline::ClearSelectedTimeRanges() {
   if (selected_time_ranges_.empty()) return;
   RecordTimeRangeUndoState();
   selected_time_ranges_.clear();
+  selected_time_range_labels_.clear();
   EmitSelectedTimeRangesChanged();
 }
 
@@ -11077,49 +11465,68 @@ void Timeline::DrawBookmarks(Pixel timeline_width,
 
   const ImRect timeline_area = GetTimelineArea();
   const Pixel screen_x_offset = timeline_area.Min.x;
-  ImDrawList* draw_list = ImGui::GetForegroundDrawList();
+  ImDrawList* draw_list = ImGui::GetWindowDrawList();
+  // Clip bookmark lines and pills to `timeline_area` (clear of ##LabelResizer
+  // and scrollbars) without painting over ImGui foreground tooltips.
+  ImGui::PushClipRect(timeline_area.Min, timeline_area.Max,
+                      /*intersect_with_current_clip_rect=*/true);
   std::optional<Microseconds> bookmark_to_delete;
   const Microseconds tick_interval =
       CalculateTickInfo(px_per_time_unit_val).tick_interval;
+
+  const Pixel line_top_y =
+      std::max(timeline_area.Min.y, ruler_screen_y_ + kRulerHeight);
+  const Pixel base_pill_y =
+      line_top_y + kSelectedTimeRangeTextTopPadding - kOverlayPillPaddingY;
+  const Pixel available_w =
+      std::max(0.0f, timeline_area.GetWidth() - 4.0f);
+  const Pixel pill_chrome_w = OverlayPillChromeWidth(/*has_close_button=*/true);
 
   for (const Microseconds time : bookmarks_) {
     const Pixel x = TimeToScreenX(time, screen_x_offset, px_per_time_unit_val);
 
     if (x < timeline_area.Min.x || x > timeline_area.Max.x) continue;
 
-    // Draw vertical line
-    draw_list->AddLine(ImVec2(x, timeline_area.Min.y),
-                       ImVec2(x, timeline_area.Max.y), kBookmarkColor,
-                       kBookmarkThickness);
+    // Draw vertical bookmark line starting right below the ruler, with a subtle
+    // 3px tick touching the bottom edge of the ruler.
+    draw_list->AddLine(
+        ImVec2(x, std::max(timeline_area.Min.y, line_top_y - 3.0f)),
+        ImVec2(x, timeline_area.Max.y), kBookmarkColor, kBookmarkThickness);
 
-    // Draw label (timestamp)
-    const std::string label =
+    // Draw rounded rose pill with timestamp (plus optional user note) below the
+    // ruler, matching Selected Time Range font and vertical alignment.
+    const std::string time_text =
         time_axis_unit_ == TimeAxisUnit::kUnitless
             ? absl::StrCat("Bundle ",
                            FormatRulerLabel(std::floor(time), tick_interval))
             : FormatRulerLabel(time, tick_interval);
-    ImGui::PushFont(fonts::label_small);
+    const std::string label = FitOverlayPillText(
+        GetBookmarkDisplayLabel(time), time_text,
+        std::max(0.0f, available_w - pill_chrome_w));
     const ImVec2 label_size = ImGui::CalcTextSize(label.c_str());
-    const ImVec2 label_pos = ImVec2(
-        x + kBookmarkLabelPadding, timeline_area.Min.y + kBookmarkLabelPadding);
-    draw_list->AddText(label_pos, kBookmarkColor, label.c_str());
+    const ImVec2 pill_size =
+        ComputeOverlayPillSize(label_size, /*has_close_button=*/true);
+    const Pixel pill_w = pill_size.x;
+    const Pixel pill_h = pill_size.y;
+    Pixel pill_left = x + kBookmarkLabelPadding;
+    if (pill_left + pill_w > timeline_area.Max.x) {
+      pill_left = std::max(timeline_area.Min.x + 2.0f,
+                           x - kBookmarkLabelPadding - pill_w);
+    }
+    const Pixel pill_y =
+        ResolveOverlayPillY(base_pill_y, pill_left, pill_w, pill_h);
+    const OverlayPillLayout pill_layout = ComputeOverlayPillLayout(
+        pill_left, pill_y, label_size, /*has_close_button=*/true);
+    DrawOverlayPillBox(draw_list, pill_layout, label, kBookmarkColor,
+                       kWhiteColor);
 
-    // Unified Delete Button logic (matches TimeRange selection behavior)
-    const ImVec2 button_pos =
-        ImVec2(label_pos.x + label_size.x + kBookmarkLabelPadding, label_pos.y);
-    const ImRect button_rect(button_pos,
-                             ImVec2(button_pos.x + kCloseButtonSize,
-                                    button_pos.y + kCloseButtonSize));
-
-    // Hover area includes label and button
-    const ImRect hover_rect(label_pos, button_rect.Max);
-
-    if (DrawCloseButton(draw_list, button_pos, hover_rect)) {
+    if (DrawCloseButton(draw_list, pill_layout.close_button_pos,
+                        pill_layout.pill_rect, kBookmarkCloseBgColor,
+                        kBookmarkCloseHoverColor)) {
       bookmark_to_delete = time;
     }
-
-    ImGui::PopFont();
   }
+  ImGui::PopClipRect();
 
   if (bookmark_to_delete) {
     RemoveBookmark(*bookmark_to_delete);
@@ -11148,6 +11555,7 @@ void Timeline::RemoveBookmark(Microseconds time) {
   auto it = absl::c_find(bookmarks_, time);
   if (it != bookmarks_.end()) {
     bookmarks_.erase(it);
+    PruneBookmarkLabelsFor(time);
     EmitBookmarksChanged();
     if (redraw_callback_) redraw_callback_();
   }
@@ -11172,6 +11580,14 @@ void Timeline::SetBookmarksSilent(std::vector<Microseconds> bookmarks) {
     }
   }
   bookmarks_ = std::move(deduped);
+  bookmark_labels_.erase(
+      std::remove_if(bookmark_labels_.begin(), bookmark_labels_.end(),
+                     [&](const StoredLabeledBookmark& entry) {
+                       return !absl::c_any_of(bookmarks_, [&](Microseconds t) {
+                         return AreOverlayTimesClose(t, entry.time);
+                       });
+                     }),
+      bookmark_labels_.end());
   if (redraw_callback_) redraw_callback_();
 }
 
@@ -11195,6 +11611,7 @@ bool Timeline::RemoveBookmarkByTime(Microseconds time) {
       });
   if (new_end == bookmarks_.end()) return false;
   bookmarks_.erase(new_end, bookmarks_.end());
+  PruneBookmarkLabelsFor(time);
   if (redraw_callback_) redraw_callback_();
   return true;
 }

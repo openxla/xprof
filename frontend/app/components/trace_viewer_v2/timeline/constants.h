@@ -341,10 +341,18 @@ inline constexpr Pixel kSelectionEdgeThreshold = 5.0f;
 
 // Bookmark Constants
 // go/keep-sorted start
-inline constexpr ImU32 kBookmarkColor = kPink80;
+inline constexpr ImU32 kBookmarkCloseBgColor = IM_COL32(0, 0, 0, 56);
+inline constexpr ImU32 kBookmarkCloseHoverColor = IM_COL32(0, 0, 0, 110);
+inline constexpr ImU32 kBookmarkColor = kBookmarkRoseColor;
 inline constexpr Pixel kBookmarkLabelPadding = 4.0f;
 inline constexpr Pixel kBookmarkThickness = 2.0f;
 // go/keep-sorted end
+
+// Shared pill styling for time-range and bookmark canvas labels.
+inline constexpr Pixel kOverlayPillPaddingX = 6.0f;
+inline constexpr Pixel kOverlayPillPaddingY = 2.0f;
+inline constexpr Pixel kOverlayPillRounding = 5.0f;
+inline constexpr size_t kMaxOverlayCanvasLabelChars = 24;
 
 // Close Button Constants
 // go/keep-sorted start

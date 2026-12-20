@@ -1175,6 +1175,20 @@ class Timeline {
   // Replaces `selected_time_ranges_` without recording an undo step or emitting
   // a change event (used by host-coordinated unified undo/redo).
   void SetSelectedTimeRangesSilent(std::vector<TimeRange> ranges);
+  // Optional user note/label attached to a selected time range on the canvas.
+  struct LabeledTimeRange {
+    TimeRange range;
+    std::string label;
+  };
+  // Replaces all canvas labels for selected time ranges and requests a redraw.
+  void SetSelectedTimeRangeLabels(std::vector<LabeledTimeRange> labels);
+  // Returns the raw, unnormalized label for the first selected time range
+  // matching `range` within `kOverlayMatchTolerance` (or empty when unmatched).
+  // Invalidated when `Timeline` is destroyed or `selected_time_range_labels_`
+  // is mutated (e.g. `SetSelectedTimeRangeLabels`, removing/clearing ranges,
+  // undo/redo, or `ResetForNewDataset`).
+  absl::string_view GetSelectedTimeRangeLabel(
+      const TimeRange& range) const ABSL_ATTRIBUTE_LIFETIME_BOUND;
   // Silently restores a saved selected time range without emitting a change
   // event, clearing existing undo/redo history when a range is added. Returns
   // false if an equivalent range already exists.
@@ -1445,6 +1459,18 @@ class Timeline {
   // Replaces `bookmarks_` without emitting a change event (used by
   // host-coordinated unified undo/redo).
   void SetBookmarksSilent(std::vector<Microseconds> bookmarks);
+  // Optional user note/label attached to a bookmark on the canvas.
+  struct LabeledBookmark {
+    Microseconds time = 0.0;
+    std::string label;
+  };
+  // Replaces all canvas labels for bookmarks and requests a redraw.
+  void SetBookmarkLabels(std::vector<LabeledBookmark> labels);
+  // Returns the raw, unnormalized label for the first bookmark matching `time`
+  // within `kOverlayMatchTolerance` (or empty when unmatched). Invalidated when
+  // `Timeline` is destroyed or `bookmark_labels_` is mutated.
+  absl::string_view GetBookmarkLabel(Microseconds time) const
+      ABSL_ATTRIBUTE_LIFETIME_BOUND;
   // Restores a saved bookmark without pixel-threshold deduplication or emitting
   // a change event. Returns false if an equivalent bookmark already exists.
   bool RestoreBookmark(Microseconds time);
@@ -2224,6 +2250,17 @@ class Timeline {
     return ImGui::CalcTextSize(text.data(), text.data() + text.size());
   }
 
+  // Prepares the display prefix once when a label is stored, collapsing
+  // whitespace and truncating to `kMaxOverlayCanvasLabelChars`.
+  static std::string NormalizeOverlayLabelPrefix(absl::string_view label);
+
+  // Fits `display_label` + `time_text` within `max_text_width` pixels by
+  // shrinking the label on UTF-8 code-point boundaries, falling back to bare
+  // `time_text`.
+  std::string FitOverlayPillText(absl::string_view display_label,
+                                 absl::string_view time_text,
+                                 Pixel max_text_width) const;
+
   // Pans the visible time range by the given pixel amount.
   // When `warn_at_boundary` is true (e.g. keyboard navigation and mouse drag),
   // a boundary toast notification is displayed if panning attempts to move
@@ -2806,6 +2843,12 @@ class Timeline {
   // At most kMaxHloDependencyArrowsPerSide are drawn on each side.
   void DrawDependencyArrows(Pixel timeline_width, Pixel timeline_y_start);
 
+  // Draws a range's label and duration, or just its close button if too narrow.
+  void DrawSelectedTimeRangePill(const TimeRange& range,
+                                 const ImRect& visible_range_rect,
+                                 const ImRect& full_range_rect,
+                                 bool show_delete_button,
+                                 std::optional<size_t> range_index);
   // Draws a single selected time range.
   // The `show_delete_button` will be false for the currently selected time
   // time range.
@@ -2872,16 +2915,72 @@ class Timeline {
   // Returns true if a selection was made or a time range was added.
   bool HandleSelectionOrTimeRangeAddition();
 
+  // Internal storage for canvas overlay labels, pairing each caller-provided
+  // label with its pre-normalized display prefix.
+  struct StoredLabeledTimeRange {
+    TimeRange range;
+    std::string label;
+    std::string display_label;
+  };
+  struct StoredLabeledBookmark {
+    Microseconds time = 0.0;
+    std::string label;
+    std::string display_label;
+  };
+
+  // Layout geometry for an overlay pill (time range or bookmark) anchored at
+  // `[pill_rect.Min.y, pill_rect.Max.y]`.
+  struct OverlayPillLayout {
+    ImRect pill_rect;
+    ImVec2 text_pos;
+    ImVec2 close_button_pos;
+  };
+
+  // Snapshot of selected time ranges and their canvas labels for undo/redo.
+  struct TimeRangeUndoState {
+    std::vector<TimeRange> ranges;
+    std::vector<StoredLabeledTimeRange> labels;
+  };
+
   // Helpers that mutate `selected_time_ranges_` in response to user actions.
   bool CancelTimeRangeResize();
-  bool StepTimeRangeHistory(std::deque<std::vector<TimeRange>>& from_stack,
-                            std::deque<std::vector<TimeRange>>& to_stack);
+  bool StepTimeRangeHistory(std::deque<TimeRangeUndoState>& from_stack,
+                            std::deque<TimeRangeUndoState>& to_stack);
+  // Reconcile labels per range so newer label edits on unrelated ranges are
+  // preserved while resized ranges migrate and restored ranges recover labels.
+  void ReconcileTimeRangeLabels(
+      const TimeRangeUndoState& previous,
+      std::vector<StoredLabeledTimeRange> restored_labels,
+      const std::optional<std::pair<TimeRange, TimeRange>>& resized_range);
   void RecordTimeRangeUndoState();
-  void RecordTimeRangeUndoState(std::vector<TimeRange> previous_ranges);
+  void RecordTimeRangeUndoState(
+      std::vector<TimeRange> previous_ranges,
+      std::vector<StoredLabeledTimeRange> previous_labels);
   void AppendSelectedTimeRange(const TimeRange& range);
   bool RemoveSelectedTimeRange(const TimeRange& range);
   void ToggleSelectedTimeRange(const TimeRange& range);
   void ClearSelectedTimeRanges();
+  static bool AreOverlayRangesClose(const TimeRange& a, const TimeRange& b);
+  static bool AreOverlayTimesClose(Microseconds a, Microseconds b);
+  const StoredLabeledTimeRange* FindLabeledTimeRange(
+      const TimeRange& range) const;
+  const StoredLabeledBookmark* FindLabeledBookmark(Microseconds time) const;
+  void PruneSelectedTimeRangeLabelsFor(const TimeRange& removed_range);
+  void PruneBookmarkLabelsFor(Microseconds removed_time);
+  absl::string_view GetSelectedTimeRangeDisplayLabel(
+      const TimeRange& range) const;
+  absl::string_view GetBookmarkDisplayLabel(Microseconds time) const;
+  OverlayPillLayout ComputeOverlayPillLayout(Pixel pill_left, Pixel pill_y,
+                                             const ImVec2& text_size,
+                                             bool has_close_button) const;
+  void DrawOverlayPillBox(
+      ImDrawList* draw_list, const OverlayPillLayout& layout,
+      absl::string_view text, ImU32 fill_color, ImU32 text_color,
+      std::optional<ImU32> border_color = std::nullopt) const;
+  // Returns the first non-overlapping row's Y, falling back to the fourth row.
+  // Reserves the pill's rectangle until Draw clears the list next frame.
+  Pixel ResolveOverlayPillY(Pixel base_y, Pixel pill_left, Pixel pill_w,
+                            Pixel pill_h);
   void ExpandGroupAndAncestors(int group_index);
   void EmitCounterSampleSelected(
       int group_index, size_t sample_index, const CounterData& data, double val,
@@ -2925,7 +3024,9 @@ class Timeline {
 
   // Draws a generic close (x) button. Returns true if the button was clicked.
   bool DrawCloseButton(ImDrawList* draw_list, const ImVec2& button_pos,
-                       const ImRect& hover_rect);
+                       const ImRect& hover_rect,
+                       ImU32 bg_color = kCloseButtonColor,
+                       ImU32 hover_color = kCloseButtonHoverColor);
 
   // Helper to calculate the timeline area.
   ImRect GetTimelineArea() const;
@@ -3709,12 +3810,16 @@ class Timeline {
   // Tolerance in microseconds when matching stored overlay ranges/bookmarks.
   static constexpr Microseconds kOverlayMatchTolerance = 1e-6;
   std::vector<TimeRange> selected_time_ranges_;
-  // Snapshots of `selected_time_ranges_` taken before each user edit, oldest
-  // first.
-  std::deque<std::vector<TimeRange>> time_range_undo_stack_;
+  // Snapshots of `selected_time_ranges_` and their labels taken before each
+  // user edit, oldest first.
+  std::deque<TimeRangeUndoState> time_range_undo_stack_;
   // Snapshots pushed on undo so `RedoSelectedTimeRangeEdit()` can reapply them.
-  std::deque<std::vector<TimeRange>> time_range_redo_stack_;
+  std::deque<TimeRangeUndoState> time_range_redo_stack_;
   std::vector<Microseconds> bookmarks_;
+  std::vector<StoredLabeledTimeRange> selected_time_range_labels_;
+  std::vector<StoredLabeledBookmark> bookmark_labels_;
+  // Pill bounding boxes placed during the current frame to stagger collisions.
+  std::vector<ImRect> occupied_overlay_pill_rects_;
 
   std::optional<ImVec2> selection_start_pos_;
   std::optional<ImVec2> selection_end_pos_;

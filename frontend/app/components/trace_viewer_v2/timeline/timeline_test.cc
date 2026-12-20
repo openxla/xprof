@@ -10351,7 +10351,10 @@ TEST_F(TimelineDragSelectionTest, ClickCloseButtonRemovesSelectedTimeRange) {
   // text_y = ruler_screen_y_ + kRulerHeight + kSelectedTimeRangeTextTopPadding
   // In this test setup, ruler_screen_y_ seems to be 0.
   const float range_start_x = GetTimelineStartX() + kSelectionStartOffset;
-  const float text_x = range_start_x + (200.0f - text_size.x) / 2.0f;
+  const float pill_w = text_size.x + kCloseButtonPadding + kCloseButtonSize +
+                       2.0f * kOverlayPillPaddingX;
+  const float text_x =
+      range_start_x + (200.0f - pill_w) / 2.0f + kOverlayPillPaddingX;
   const float text_y = kRulerHeight + kSelectedTimeRangeTextTopPadding;
 
   const float button_x = text_x + text_size.x + kCloseButtonPadding;
@@ -14042,11 +14045,13 @@ class TimeRangeDeleteButtonTest : public RealTimelineImGuiFixture {
     timeline_.set_data_time_range({0.0, 165.5});
     timeline_.AddSelectedTimeRange({5.0, 25.0});
     SimulateFrame();
-    // The range starts 50 px into the timeline and is 200 px wide. Its duration
-    // label is centered in it, and the button follows the label.
+    // The range starts 50 px into the timeline and is 200 px wide. Its full
+    // pill (duration label + close button + padding) is centered in it.
     const ImVec2 label_size = ImGui::CalcTextSize("20\xc2\xa0us");
-    const float label_x =
-        GetTimelineStartX() + 50.0f + (200.0f - label_size.x) / 2.0f;
+    const float pill_w = label_size.x + kCloseButtonPadding + kCloseButtonSize +
+                         2.0f * kOverlayPillPaddingX;
+    const float label_x = GetTimelineStartX() + 50.0f +
+                          (200.0f - pill_w) / 2.0f + kOverlayPillPaddingX;
     return ImVec2(
         label_x + label_size.x + kCloseButtonPadding + kCloseButtonSize / 2.0f,
         kRulerHeight + kSelectedTimeRangeTextTopPadding + label_size.y / 2.0f);
@@ -14459,6 +14464,27 @@ TEST_F(TimelineTimeRangeUndoTest, UndoRemovesRangeAddedByDrag) {
   EXPECT_TRUE(timeline_.UndoSelectedTimeRangeEdit());
   EXPECT_THAT(timeline_.selected_time_ranges(), IsEmpty());
   EXPECT_FALSE(timeline_.UndoSelectedTimeRangeEdit());
+}
+
+TEST_F(TimelineTimeRangeUndoTest, RedoRestoresOnlyTheRemovedRangeLabel) {
+  timeline_.SetVisibleRange({0.0, 165.5});
+  timeline_.set_data_time_range({0.0, 165.5});
+  SimulateFrame();
+  DragTimeRange(10.0, 30.0);
+  DragTimeRange(50.0, 70.0);
+  ASSERT_EQ(timeline_.selected_time_ranges().size(), 2);
+  const TimeRange first = timeline_.selected_time_ranges()[0];
+  const TimeRange second = timeline_.selected_time_ranges()[1];
+  timeline_.SetSelectedTimeRangeLabels({{first, "Keep"}, {second, "Restore"}});
+
+  EXPECT_TRUE(timeline_.UndoSelectedTimeRangeEdit());
+  EXPECT_EQ(timeline_.GetSelectedTimeRangeLabel(first), "Keep");
+  EXPECT_TRUE(timeline_.GetSelectedTimeRangeLabel(second).empty());
+  timeline_.SetSelectedTimeRangeLabels({{first, "Edited after undo"}});
+
+  EXPECT_TRUE(timeline_.RedoSelectedTimeRangeEdit());
+  EXPECT_EQ(timeline_.GetSelectedTimeRangeLabel(first), "Edited after undo");
+  EXPECT_EQ(timeline_.GetSelectedTimeRangeLabel(second), "Restore");
 }
 
 TEST_F(TimelineTimeRangeUndoTest, UndoRequestsRedrawOnlyWhenItRestoresRanges) {
@@ -15263,6 +15289,240 @@ TEST_F(TimelineTimeRangeUndoTest,
   SimulateFrame();
   EXPECT_THAT(timeline_.selected_time_ranges(),
               ElementsAre(TimeRange{5.0, 25.0}));
+}
+
+class FixedWidthPillTimeline : public Timeline {
+ public:
+  using Timeline::FitOverlayPillText;
+  using Timeline::NormalizeOverlayLabelPrefix;
+  using Timeline::Timeline;
+
+ protected:
+  // Each UTF-8 code point renders as 10 px wide for deterministic fitting.
+  ImVec2 GetTextSize(absl::string_view text) const override {
+    int code_points = 0;
+    for (unsigned char c : text) {
+      if ((c & 0xC0) != 0x80) ++code_points;
+    }
+    return ImVec2(static_cast<float>(code_points) * 10.0f, 12.0f);
+  }
+};
+
+TEST(TimelineTest, OverlayPillTextNormalizesWhitespaceAndTruncatesUtf8) {
+  ColorPalette palette = ColorPalette::Default();
+  FixedWidthPillTimeline timeline(palette);
+  // Formats an optional canvas pill label alongside its formatted time text,
+  // collapsing whitespace and truncating to `kMaxOverlayCanvasLabelChars`.
+  const auto format = [&timeline](absl::string_view label,
+                                  absl::string_view time_text) {
+    return timeline.FitOverlayPillText(
+        FixedWidthPillTimeline::NormalizeOverlayLabelPrefix(label), time_text,
+        /*max_text_width=*/500.0f);
+  };
+  EXPECT_EQ(format("", "10 ms"), "10 ms");
+  EXPECT_EQ(format("  \t\r\n  ", "10 ms"), "10 ms");
+  EXPECT_EQ(format("  AllReduce\n\t stall  ", "10 ms"),
+            "AllReduce stall \xC2\xB7 10 ms");
+  // Truncates at kMaxOverlayCanvasLabelChars (24) UTF-8 code points cleanly.
+  EXPECT_EQ(format("123456789012345678901234567890", "5 ms"),
+            "123456789012345678901234... \xC2\xB7 5 ms");
+  // Multi-byte UTF-8 characters (25 two-byte chars) are not split mid-sequence.
+  const std::string twenty_five_e_acute =
+      "\xC3\xA9\xC3\xA9\xC3\xA9\xC3\xA9\xC3\xA9"
+      "\xC3\xA9\xC3\xA9\xC3\xA9\xC3\xA9\xC3\xA9"
+      "\xC3\xA9\xC3\xA9\xC3\xA9\xC3\xA9\xC3\xA9"
+      "\xC3\xA9\xC3\xA9\xC3\xA9\xC3\xA9\xC3\xA9"
+      "\xC3\xA9\xC3\xA9\xC3\xA9\xC3\xA9\xC3\xA9";
+  const std::string twenty_four_e_acute = twenty_five_e_acute.substr(0, 48);
+  EXPECT_EQ(format(twenty_five_e_acute, "2 ms"),
+            absl::StrCat(twenty_four_e_acute, "... \xC2\xB7 2 ms"));
+}
+
+TEST(TimelineTest, FitOverlayPillTextShrinksOnUtf8BoundariesAndFallsBack) {
+  ColorPalette palette = ColorPalette::Default();
+  FixedWidthPillTimeline timeline(palette);
+
+  // Full label + separator + time fits easily when max_text_width is generous.
+  EXPECT_EQ(timeline.FitOverlayPillText("Warmup", "5 ms", 200.0f),
+            "Warmup \xC2\xB7 5 ms");
+
+  // Constraining width shrinks on UTF-8 code-point boundaries and strips
+  // trailing spaces / prior ellipsis. "caf\xC3\xA9... \xC2\xB7 5 ms" = 14 cp = 140 px.
+  EXPECT_EQ(timeline.FitOverlayPillText("caf\xC3\xA9 stall...", "5 ms", 145.0f),
+            "caf\xC3\xA9... \xC2\xB7 5 ms");
+
+  // When even a 1-char prefix + "... \xC2\xB7 5 ms" (11 cp = 110 px) cannot fit,
+  // falls back to bare time_text.
+  EXPECT_EQ(timeline.FitOverlayPillText("Warmup", "5 ms", 80.0f), "5 ms");
+}
+
+TEST_F(TimeRangeDeleteButtonTest, OnlyVisibleHalfOfBookmarkCloseButtonResponds) {
+  timeline_.set_bookmarks_enabled(true);
+  timeline_.set_time_axis_unit(TimeAxisUnit::kUnitless);
+  timeline_.set_data_time_range({0.0, 10.0});
+  timeline_.SetVisibleRange({0.0, 10.0});
+  timeline_.SetBookmarksSilent({5.0});
+  SimulateFrame();
+
+  // The oversized pill starts 2 px inside the timeline. Place the scrollbar
+  // gutter across the right half of its close button.
+  const float timeline_end = GetTimelineStartX() + 2.0f + kOverlayPillPaddingX +
+                             ImGui::CalcTextSize("Bundle 5").x +
+                             kCloseButtonPadding + kCloseButtonSize / 2.0f;
+  ImGui::GetIO().DisplaySize.x =
+      timeline_end + kTimelinePaddingRight + ImGui::GetStyle().ScrollbarSize;
+  const float y = kRulerHeight + kSelectedTimeRangeTextTopPadding +
+                  kCloseButtonSize / 2.0f;
+
+  Click(ImVec2(timeline_end + 3.0f, y));
+  EXPECT_THAT(timeline_.bookmarks(), ElementsAre(5.0));
+  Click(ImVec2(timeline_end - 3.0f, y));
+  EXPECT_THAT(timeline_.bookmarks(), IsEmpty());
+}
+
+TEST_F(RealTimelineImGuiFixture,
+       DrawBookmarksRendersBelowRulerFlipsNearRightEdgeStaggersAndCloses) {
+  timeline_.set_bookmarks_enabled(true);
+  timeline_.set_data_time_range({0.0, 100.0});
+  timeline_.SetVisibleRange({0.0, 100.0});
+  timeline_.SetBookmarksSilent({20.0, 21.0, 98.0});
+  timeline_.SetBookmarkLabels(
+      {{20.0, "First"}, {21.0, "Second"}, {98.0, "Edge"}});
+
+  ImGui::NewFrame();
+  timeline_.Draw();
+  ImDrawList* overlay = GetSelectionOverlayDrawList();
+  ASSERT_NE(overlay, nullptr);
+
+  // Collect all bookmark-colored pill bounding rects rendered below the ruler.
+  // Exclude the tall vertical bookmark lines (height > 60 px) by grouping
+  // contiguous short bookmark-colored triangles from IdxBuffer.
+  std::vector<ImRect> pill_rects;
+  const ImU32 bookmark_rgb = kBookmarkColor & 0x00FFFFFF;
+  std::optional<ImRect> current_pill;
+  auto flush_pill = [&]() {
+    if (current_pill.has_value() && current_pill->GetWidth() > 10.0f &&
+        current_pill->GetHeight() > 10.0f) {
+      pill_rects.push_back(*current_pill);
+    }
+    current_pill.reset();
+  };
+  for (int t = 0; t + 2 < overlay->IdxBuffer.Size; t += 3) {
+    const ImDrawVert& v0 = overlay->VtxBuffer[overlay->IdxBuffer[t]];
+    const ImDrawVert& v1 = overlay->VtxBuffer[overlay->IdxBuffer[t + 1]];
+    const ImDrawVert& v2 = overlay->VtxBuffer[overlay->IdxBuffer[t + 2]];
+    const bool is_bm = (v0.col & 0x00FFFFFF) == bookmark_rgb &&
+                       (v1.col & 0x00FFFFFF) == bookmark_rgb &&
+                       (v2.col & 0x00FFFFFF) == bookmark_rgb;
+    if (!is_bm) {
+      flush_pill();
+      continue;
+    }
+    const float tri_min_x = std::min({v0.pos.x, v1.pos.x, v2.pos.x});
+    const float tri_max_x = std::max({v0.pos.x, v1.pos.x, v2.pos.x});
+    const float tri_min_y = std::min({v0.pos.y, v1.pos.y, v2.pos.y});
+    const float tri_max_y = std::max({v0.pos.y, v1.pos.y, v2.pos.y});
+    // Skip tall vertical bookmark line triangles.
+    if (tri_max_y - tri_min_y > 60.0f) {
+      flush_pill();
+      continue;
+    }
+    const ImRect tri_rect(ImVec2(tri_min_x, tri_min_y),
+                          ImVec2(tri_max_x, tri_max_y));
+    if (current_pill.has_value()) {
+      current_pill->Add(tri_rect);
+    } else {
+      current_pill = tri_rect;
+    }
+  }
+  flush_pill();
+  ImGui::EndFrame();
+
+  ASSERT_GE(pill_rects.size(), 3);
+  for (const ImRect& r : pill_rects) {
+    EXPECT_GE(r.Min.y, kRulerHeight - 1.0f);
+  }
+  // Overlapping pills at 20.0 and 21.0 stagger onto distinct vertical rows.
+  EXPECT_GT(pill_rects[1].Min.y, pill_rects[0].Min.y + 5.0f);
+  // Bookmark near the right edge (98.0) flips its pill to the left of its line.
+  const float edge_x =
+      GetTimelineStartX() +
+      98.0f * static_cast<float>(timeline_.px_per_time_unit());
+  EXPECT_LT(pill_rects.back().Max.x, edge_x + 2.0f);
+
+  // Clicking the first bookmark pill's close button deletes it without panning.
+  const TimeRange range_before = timeline_.visible_range_target();
+  const ImVec2 close_center(
+      pill_rects[0].Max.x - kOverlayPillPaddingX - kCloseButtonSize * 0.5f,
+      pill_rects[0].GetCenter().y);
+  ImGui::GetIO().MousePos = close_center;
+  SimulateFrame();
+  ImGui::GetIO().MouseDown[0] = true;
+  SimulateFrame();
+  ImGui::GetIO().MouseDown[0] = false;
+  SimulateFrame();
+
+  EXPECT_THAT(timeline_.bookmarks(), ElementsAre(21.0, 98.0));
+  EXPECT_EQ(timeline_.visible_range_target(), range_before);
+}
+
+TEST(TimelineTest, GetDeleteButtonLayoutRequiresFullPillWidth) {
+  ColorPalette palette = ColorPalette::Default();
+  Timeline timeline(palette);
+  const ImVec2 text_size(50.0f, 14.0f);
+  const ImVec2 text_pos(100.0f, 200.0f);
+  // Width 60 > text_size.x (50) but < full pill width (50 + pad + close + 2*padX).
+  const ImRect narrow_rect(100.0f, 0.0f, 160.0f, 300.0f);
+  const ImRect full_rect(0.0f, 0.0f, 300.0f, 300.0f);
+
+  auto layout = timeline.GetDeleteButtonLayout(text_size, text_pos, narrow_rect,
+                                               full_rect);
+  EXPECT_FALSE(layout.text_fits);
+  EXPECT_FLOAT_EQ(layout.button_pos.x,
+                  narrow_rect.GetCenter().x - kCloseButtonSize / 2.0f);
+}
+
+TEST_F(TimelineTimeRangeUndoTest,
+       TimeRangeAndBookmarkLabelsMatchAndSurviveEdgeResize) {
+  SetThreadWithEvent(/*start=*/0.0, /*duration=*/100.0);
+  const float row_y = SelectTimeRangeAndGetFirstRowY();
+  timeline_.set_bookmarks_enabled(true);
+  timeline_.AddBookmark(40.0);
+
+  timeline_.SetSelectedTimeRangeLabels({{{5.0, 25.0}, "AllReduce stall"}});
+  timeline_.SetBookmarkLabels({{40.0, "Step start"}});
+  EXPECT_EQ(timeline_.GetSelectedTimeRangeLabel({5.0, 25.0}),
+            "AllReduce stall");
+  EXPECT_EQ(timeline_.GetBookmarkLabel(40.0), "Step start");
+
+  // Resizing the end edge actually moves the range and preserves its label.
+  PressMoveRelease(
+      {ImVec2(TimeToX(25.0), row_y), ImVec2(TimeToX(60.0), row_y)});
+  ASSERT_EQ(timeline_.selected_time_ranges().size(), 1);
+  const TimeRange resized = timeline_.selected_time_ranges()[0];
+  EXPECT_GT(resized.end(), 50.0);
+  EXPECT_EQ(timeline_.GetSelectedTimeRangeLabel({5.0, 25.0}), "");
+  EXPECT_EQ(timeline_.GetSelectedTimeRangeLabel(resized), "AllReduce stall");
+
+  // Undoing and redoing the resize restores the label with the range bounds.
+  EXPECT_TRUE(timeline_.UndoSelectedTimeRangeEdit());
+  ASSERT_EQ(timeline_.selected_time_ranges().size(), 1);
+  EXPECT_EQ(timeline_.GetSelectedTimeRangeLabel({5.0, 25.0}),
+            "AllReduce stall");
+  EXPECT_TRUE(timeline_.RedoSelectedTimeRangeEdit());
+  EXPECT_EQ(timeline_.GetSelectedTimeRangeLabel(resized), "AllReduce stall");
+
+  // Removing a bookmark prunes its label.
+  timeline_.RemoveBookmark(40.0);
+  EXPECT_EQ(timeline_.GetBookmarkLabel(40.0), "");
+
+  // ResetForNewDataset clears canvas labels for both ranges and bookmarks.
+  timeline_.AddBookmark(55.0);
+  timeline_.SetBookmarkLabels({{55.0, "Before reset"}});
+  ASSERT_EQ(timeline_.GetBookmarkLabel(55.0), "Before reset");
+  timeline_.ResetForNewDataset();
+  EXPECT_EQ(timeline_.GetSelectedTimeRangeLabel(resized), "");
+  EXPECT_EQ(timeline_.GetBookmarkLabel(55.0), "");
 }
 
 TEST_F(TimelineTimeRangeUndoTest,

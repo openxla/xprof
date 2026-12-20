@@ -110,6 +110,13 @@ mat-progress-bar {
   mat-chip-option {
     max-width: 100%;
   }
+
+  mat-chip-option:first-of-type {
+    --mat-chip-outline-width: 1px;
+    --mat-chip-outline-color: #d93025;
+    --mdc-chip-outline-width: 1px;
+    --mdc-chip-outline-color: #d93025;
+  }
 }
 
 .progress-container-graphviz,

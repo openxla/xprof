@@ -17,6 +17,7 @@
 import contextlib
 import dataclasses
 import enum
+import hashlib
 import io
 import json
 import os
@@ -28,6 +29,7 @@ import unittest
 from unittest import mock
 
 from PIL import Image
+from PIL import ImageDraw
 
 # pylint: disable=g-import-not-at-top
 if __package__ in (None, ""):
@@ -47,11 +49,34 @@ get_default_manifest_path = sxs_diff_engine.get_default_manifest_path
 sxs_main = sxs_diff_engine.main
 DomDiff = sxs_diff_engine.DomDiff
 NetworkDiff = sxs_diff_engine.NetworkDiff
+StyleTokenDiff = sxs_diff_engine.StyleTokenDiff
 SxsDiffEngine = sxs_diff_engine.SxsDiffEngine
 VisualDiff = sxs_diff_engine.VisualDiff
 WaypointDiff = sxs_diff_engine.WaypointDiff
 generate_sxs_html_report = sxs_report_generator.generate_sxs_html_report
 publish_report_artifact = sxs_report_generator.publish_report_artifact
+
+
+@dataclasses.dataclass(frozen=True)
+class _FakeStep:
+  action: str
+  target: str
+  expected_selector: str
+
+
+@dataclasses.dataclass(frozen=True)
+class _FakeScenario:
+  id: str
+  fixture: str
+  initial_tool: str
+  steps: tuple[_FakeStep, ...]
+
+
+def _encode_png(img: Image.Image) -> bytes:
+  """Encodes a PIL Image into in-memory PNG bytes."""
+  buf = io.BytesIO()
+  img.save(buf, format="PNG")
+  return buf.getvalue()
 
 
 def _create_test_image(
@@ -60,9 +85,7 @@ def _create_test_image(
 ) -> bytes:
   """Creates in-memory PNG bytes of a solid color, RGBA when alpha is given."""
   img = Image.new("RGBA" if len(color) == 4 else "RGB", size, color=color)
-  buf = io.BytesIO()
-  img.save(buf, format="PNG")
-  return buf.getvalue()
+  return _encode_png(img)
 
 
 def _evaluate(
@@ -387,6 +410,11 @@ class SxsDiffEngineTest(unittest.TestCase):
         "<div><span>Deeply nested hidden</span></div>\n"
         "</div>\n"
         "<div style='display: none' aria-hidden='true' />\n"
+        '<div ARIA-HIDDEN="TRUE"'
+        ' STYLE="display: none; font-family: \'Roboto\', sans-serif;">'
+        "Quoted font hidden</div>\n"
+        '<div style="display: none; position: absolute;">'
+        "Chart hidden helper</div>\n"
         "<div><svg><rect></rect></svg>"
         '<div aria-label="A tabular representation of the data in the chart."'
         ' style="position: absolute; left: -10000px;">'
@@ -395,6 +423,8 @@ class SxsDiffEngineTest(unittest.TestCase):
     )
     clean = engine.sanitize_dom(dom)
     self.assertNotIn("Deeply nested hidden", clean)
+    self.assertNotIn("Quoted font hidden", clean)
+    self.assertNotIn("Chart hidden helper", clean)
     self.assertNotIn("display: none", clean)
     self.assertNotIn("tabular representation", clean)
     self.assertNotIn("Nested a11y", clean)
@@ -404,16 +434,263 @@ class SxsDiffEngineTest(unittest.TestCase):
     self.assertIn("<svg><rect></rect></svg>", clean)
 
   def test_sanitize_dom_keeps_partially_hidden_divs(self):
-    """Verifies one hiding signal alone keeps a div, but cdk overlays go."""
+    """Verifies one hiding signal keeps a div while empty CDK overlays go."""
     engine = SxsDiffEngine()
     clean = engine.sanitize_dom(
-        '<div aria-hidden="true">aria-only</div>'
-        '<div style="position: absolute">chart-wrapper</div>'
+        '<div aria-hidden="true">aria-only</div>\n'
+        '<div style="display: none">style-only</div>\n'
+        '<div style="position: absolute">chart-wrapper</div>\n'
+        '<div class="cdk-overlay-pane" style="left: 5px;">outside-pane</div>\n'
+        '<div class="cdk-focused">outside-focused</div>\n'
+        "<div hidden />\n"
         '<div class="cdk-overlay-container">overlay</div>'
     )
     self.assertIn("aria-only", clean)
+    self.assertIn("style-only", clean)
     self.assertIn("chart-wrapper", clean)
-    self.assertNotIn("overlay", clean)
+    self.assertIn('<div class="cdk-overlay-pane" style="left: 5px;">', clean)
+    self.assertIn('<div class="cdk-focused">outside-focused</div>', clean)
+    self.assertIn("<div hidden />", clean)
+    self.assertNotIn(">overlay<", clean)
+    self.assertNotIn("cdk-overlay-container", clean)
+
+  def test_sanitize_dom_handles_unclosed_and_orphan_div_tags(self):
+    """Verifies malformed orphan closing and unclosed div tails stay safe."""
+    engine = SxsDiffEngine()
+    clean = engine.sanitize_dom(
+        "</div>\n"
+        "<div><span>Unclosed visible tail</span>\n"
+        '<div aria-hidden="true" style="display: none;">Unclosed hidden tail'
+    )
+    self.assertEqual(clean, "</div>\n<div><span>Unclosed visible tail</span>")
+
+  def test_sanitize_dom_strips_inactive_cdk_overlays_without_churn(self):
+    """Verifies empty, hidden, and tooltip CDK overlays produce zero diff."""
+    engine = SxsDiffEngine()
+    base = "<body>\n<main>Overview Page</main>\n</body>"
+    inactive_overlays = (
+        f'{base}\n<div class="cdk-overlay-container"></div>',
+        f'{base}\n<div class="cdk-overlay-container" />',
+        (
+            f'{base}\n<div class="cdk-overlay-container">\n'
+            '<div class="cdk-overlay-backdrop cdk-overlay-dark-backdrop"></div>'
+            '\n<div class="cdk-global-overlay-wrapper" style="top: 0px;">\n'
+            '<div id="cdk-overlay-0" class="cdk-overlay-pane">'
+            " <!--container--> "
+            '<div class="cdk-visually-hidden cdk-focus-trap-anchor"'
+            ' aria-hidden="true"></div></div>\n</div>\n</div>'
+        ),
+        (
+            f'{base}\n<div class="cdk-overlay-container">\n'
+            '<div id="cdk-overlay-1" class="cdk-overlay-pane"'
+            ' style="display: none;"><mat-dialog-container>Hidden'
+            "</mat-dialog-container></div>\n"
+            '<div id="cdk-overlay-2" class="cdk-overlay-pane"'
+            ' style="visibility: hidden;"><div>Invisible</div></div>\n'
+            '<div id="cdk-overlay-3" class="cdk-overlay-pane"'
+            ' style="opacity: 0;"><div>Transparent</div></div>\n'
+            '<div id="cdk-overlay-4" class="cdk-overlay-pane" hidden>'
+            "<div>Hidden attr</div></div>\n"
+            '<div id="cdk-overlay-5" class="cdk-overlay-pane"'
+            ' aria-hidden="true"><div>Aria hidden</div></div>\n</div>'
+        ),
+        (
+            f'{base}\n<div class="cdk-overlay-container">\n'
+            '<div class="cdk-overlay-connected-position-bounding-box"'
+            ' style="top: 32px; left: 64px;">\n'
+            '<div id="cdk-overlay-6" class="cdk-overlay-pane'
+            ' mat-mdc-tooltip-panel"><mat-tooltip-component>Tooltip text'
+            "</mat-tooltip-component></div>\n"
+            '<div id="cdk-overlay-7" class="cdk-overlay-pane">'
+            "<mat-tooltip-component>Standalone tooltip</mat-tooltip-component>"
+            "</div>\n"
+            '<div id="cdk-overlay-8" class="cdk-overlay-pane"'
+            ' style="display: none; font-family: \'Roboto\', sans-serif;">'
+            "<div>Font-quoted hidden pane</div></div>\n"
+            "</div>\n"
+            '<div class="cdk-global-overlay-wrapper">'
+            '<span data-class="cdk-overlay-pane"></span></div>\n</div>'
+        ),
+    )
+    for cand in inactive_overlays:
+      self.assertNotIn("cdk-overlay-container", engine.sanitize_dom(cand))
+      self.assertFalse(engine.compute_dom_diff(base, cand).has_changes)
+
+  def test_sanitize_dom_preserves_active_dialog_and_normalizes_cdk_ids(self):
+    """Verifies active dialogs inside .cdk-overlay-pane normalize cleanly."""
+    engine = SxsDiffEngine()
+    dialog_a = (
+        "<body>\n<main>Trace Viewer</main>\n"
+        '<div class="cdk-overlay-container">\n'
+        '<div class="cdk-overlay-backdrop cdk-overlay-dark-backdrop"></div>\n'
+        '<div class="cdk-overlay-connected-position-bounding-box"'
+        ' style="top: 12px;">\n'
+        '<div id="cdk-overlay-9" class="cdk-overlay-pane'
+        ' mat-mdc-tooltip-panel"><mat-tooltip-component>Hover tip'
+        "</mat-tooltip-component></div>\n</div>\n"
+        '<div class="cdk-global-overlay-wrapper"'
+        ' style="justify-content: center; align-items: center;">\n'
+        '<div data-style="compact" data-aria-hidden="true" id="cdk-overlay-0"'
+        ' class="cdk-overlay-pane mat-mdc-dialog-panel"'
+        ' style="width: 760px; top: 40.5px; overflow: hidden auto;'
+        " font-family: 'Roboto', sans-serif;\">\n"
+        '<div class="cdk-visually-hidden cdk-focus-trap-anchor"'
+        ' aria-hidden="true"></div>\n'
+        '<mat-dialog-container data-test-id="cdk-overlay-0"'
+        ' id="mat-mdc-dialog-0"'
+        ' aria-labelledby="mat-mdc-dialog-title-0"'
+        ' aria-describedby="mat-mdc-dialog-content-0" role="dialog">\n'
+        '<h2 id="mat-mdc-dialog-title-0">Trace Viewer Settings</h2>\n'
+        '<div id="mat-mdc-dialog-content-0"'
+        ' aria-label="Show hidden threads" title="Hidden columns"'
+        ' style="color: blue;">\n'
+        '<div role="tab">Color Palette</div>\n'
+        '<div class="divider" />\n'
+        "<div hidden />\n"
+        "<div hidden>Hidden dialog banner</div>\n"
+        '<span class=mdc-chip>Tag</span>\n'
+        '<span class="cdk-focused">Icon</span>\n'
+        "<span class=cdk-mouse-focused>Badge</span>\n"
+        '<span class="">EmptyClass</span>\n'
+        '<input type="radio" name="mat-radio-group-0">\n'
+        "</div>\n"
+        '<div style="display: none;">Hidden dialog footer</div>\n'
+        '<button data-class="cdk-focused"'
+        ' class="mdc-button mat-mdc-button cdk-focused cdk-program-focused">'
+        "Close</button>\n"
+        '<button id="cancel-btn"'
+        "class='mdc-button cdk-keyboard-focused'>Cancel</button>\n"
+        "</mat-dialog-container>\n</div>\n</div>\n</div>\n"
+        '<div style="display: none;">Post-overlay style-only</div>\n</body>'
+    )
+    dialog_b = (
+        "<body>\n<main>Trace Viewer</main>\n"
+        '<div class="cdk-overlay-container">\n'
+        '<div class="cdk-global-overlay-wrapper"'
+        ' style="justify-content: center;">\n'
+        '<div data-style="compact" data-aria-hidden="true" id="cdk-overlay-4"'
+        ' class="cdk-overlay-pane mat-mdc-dialog-panel"'
+        " style='width: 760px; top: 41.0px; overflow: hidden;'>\n"
+        '<mat-dialog-container data-test-id="cdk-overlay-0"'
+        ' id="mat-mdc-dialog-2"'
+        ' aria-labelledby="mat-mdc-dialog-title-2"'
+        ' aria-describedby="mat-mdc-dialog-content-2" role="dialog">\n'
+        '<h2 id="mat-mdc-dialog-title-2">Trace Viewer Settings</h2>\n'
+        '<div id="mat-mdc-dialog-content-2"'
+        ' aria-label="Show hidden threads" title="Hidden columns"'
+        ' style="color: blue;">\n'
+        '<div role="tab">Color Palette</div>\n'
+        '<div class="divider" />\n'
+        "<span class=mdc-chip>Tag</span>\n"
+        "<span>Icon</span>\n"
+        "<span>Badge</span>\n"
+        "<span>EmptyClass</span>\n"
+        '<input type="radio" name="mat-radio-group-3">\n'
+        "</div>\n"
+        '<button data-class="cdk-focused" class="mdc-button mat-mdc-button">'
+        "Close</button>\n"
+        '<button id="cancel-btn"'
+        "class='mdc-button'>Cancel</button>\n"
+        "</mat-dialog-container>\n</div>\n</div>\n</div>\n"
+        '<div style="display: none;">Post-overlay style-only</div>\n</body>'
+    )
+    clean_a = engine.sanitize_dom(dialog_a)
+    clean_b = engine.sanitize_dom(dialog_b)
+    self.assertEqual(clean_a, clean_b)
+    self.assertFalse(engine.compute_dom_diff(dialog_a, dialog_b).has_changes)
+    self.assertIn('<div class="cdk-overlay-container">', clean_a)
+    self.assertIn('data-style="compact"', clean_a)
+    self.assertIn('data-aria-hidden="true"', clean_a)
+    self.assertIn('data-test-id="cdk-overlay-0"', clean_a)
+    self.assertIn('data-class="cdk-focused"', clean_a)
+    self.assertIn('aria-label="Show hidden threads"', clean_a)
+    self.assertIn('style="color: blue;"', clean_a)
+    self.assertIn('<div class="divider" />', clean_a)
+    self.assertIn("<span class=mdc-chip>Tag</span>", clean_a)
+    self.assertIn("<span>Icon</span>", clean_a)
+    self.assertIn("<span>Badge</span>", clean_a)
+    self.assertIn('id="cancel-btn"class=\'mdc-button\'', clean_a)
+    self.assertIn('id="cdk-overlay-N"', clean_a)
+    self.assertIn('id="mat-mdc-dialog-N"', clean_a)
+    self.assertIn('aria-labelledby="mat-mdc-dialog-title-N"', clean_a)
+    self.assertIn('aria-describedby="mat-mdc-dialog-content-N"', clean_a)
+    self.assertIn('name="mat-radio-group-N"', clean_a)
+    self.assertIn("Trace Viewer Settings", clean_a)
+    self.assertIn("Post-overlay style-only", clean_a)
+    self.assertNotIn("cdk-overlay-backdrop", clean_a)
+    self.assertNotIn("cdk-overlay-connected-position-bounding-box", clean_a)
+    self.assertNotIn("cdk-focus-trap-anchor", clean_a)
+    self.assertNotIn("Hidden dialog banner", clean_a)
+    self.assertNotIn("Hidden dialog footer", clean_a)
+    self.assertNotIn("cdk-program-focused", clean_a)
+    self.assertNotIn("40.5px", clean_a)
+    self.assertNotIn("overflow: hidden", clean_a)
+    self.assertNotIn("Roboto", clean_a)
+
+  def test_compute_dom_diff_detects_dialog_title_and_tab_changes(self):
+    """Verifies dialog title or tab mutations inside active overlays diff."""
+    engine = SxsDiffEngine()
+    base_dialog = (
+        "<body>\n"
+        '<div class="cdk-overlay-container">\n'
+        '<div class="cdk-global-overlay-wrapper">\n'
+        '<div id="cdk-overlay-0" class="cdk-overlay-pane">\n'
+        '<mat-dialog-container id="mat-mdc-dialog-0"'
+        ' aria-labelledby="mat-mdc-dialog-title-0">\n'
+        '<h2 id="mat-mdc-dialog-title-0">Trace Viewer Help</h2>\n'
+        '<div role="tab">Navigation Shortcuts</div>\n'
+        "</mat-dialog-container>\n</div>\n</div>\n</div>\n</body>"
+    )
+    changed_title = base_dialog.replace(
+        "Trace Viewer Help", "Profiler Help Dialog"
+    )
+    changed_tab = base_dialog.replace(
+        "Navigation Shortcuts", "Mouse Mode Controls"
+    )
+
+    title_diff = engine.compute_dom_diff(base_dialog, changed_title)
+    self.assertTrue(title_diff.has_changes)
+    self.assertIn("Trace Viewer Help", title_diff.unified_diff)
+    self.assertIn("Profiler Help Dialog", title_diff.unified_diff)
+
+    tab_diff = engine.compute_dom_diff(base_dialog, changed_tab)
+    self.assertTrue(tab_diff.has_changes)
+    self.assertIn("Navigation Shortcuts", tab_diff.unified_diff)
+    self.assertIn("Mouse Mode Controls", tab_diff.unified_diff)
+
+  def test_normalize_generated_attr_ids_handles_dialogs_and_tab_indices(self):
+    """Verifies exported normalize_generated_attr_ids is idempotent."""
+    cases = {
+        "cdk-overlay-4": "cdk-overlay-N",
+        "mat-mdc-dialog-2": "mat-mdc-dialog-N",
+        "mat-mdc-dialog-title-2": "mat-mdc-dialog-title-N",
+        "mat-mdc-dialog-title-2 custom-subtitle": (
+            "mat-mdc-dialog-title-N custom-subtitle"
+        ),
+        "mat-radio-group-3": "mat-radio-group-N",
+        "mat-mdc-checkbox-5-input": "mat-mdc-checkbox-N-input",
+        "mat-select-4": "mat-select-N",
+        "mat-select-4-panel": "mat-select-N-panel",
+        "mat-tab-label-0-1": "mat-tab-label-N-1",
+        "mat-tab-label-0-2": "mat-tab-label-N-2",
+        "mat-mdc-tab-label-0-1": "mat-mdc-tab-label-N-1",
+        "mat-tab-content-0-1": "mat-tab-content-N-1",
+        "mat-tab-group-0-label-1": "mat-tab-group-N-label-1",
+        "mat-tab-group-2-content-0": "mat-tab-group-N-content-0",
+        "cdk-stepper-0-label-2": "cdk-stepper-N-label-2",
+        "cdk-stepper-0-content-1": "cdk-stepper-N-content-1",
+        "cdk-describedby-message-ng-1-14": "cdk-describedby-message-ng-N",
+        "cdk-describedby-message-ng-5-999": "cdk-describedby-message-ng-N",
+        "google-visualization-errors-all-7": (
+            "google-visualization-errors-all-N"
+        ),
+    }
+    for raw, expected in cases.items():
+      once = sxs_diff_engine.normalize_generated_attr_ids(raw)
+      self.assertEqual(once, expected)
+      self.assertEqual(
+          sxs_diff_engine.normalize_generated_attr_ids(once), expected
+      )
 
   def test_compute_dom_diff_separates_changed_final_line(self):
     """Verifies a changed final DOM line renders as separate -/+ lines."""
@@ -1441,22 +1718,121 @@ class SxsDiffEngineTest(unittest.TestCase):
     self.assertEqual(verdict_over.visual.diff_ratio, 0.002)
     self.assertEqual(verdict_over.verdict, "CHANGED")
 
+  def test_evaluate_waypoint_enforces_absolute_pixel_budget_on_1280x900(self):
+    """Verifies >50px diffs fail on 1280x900 even when ratio stays <=0.1%."""
+    self.assertEqual(sxs_diff_engine.MAX_VISUAL_DIFF_PIXELS, 50)
+    self.assertEqual(sxs_diff_engine.MAX_VISUAL_DIFF_RATIO, 0.001)
+
+    engine = SxsDiffEngine(approved_manifest_path="")
+    base_img = Image.new("RGB", (1280, 900), (255, 255, 255))
+    base_bytes = _encode_png(base_img)
+
+    # 50 differing pixels on 1280x900 (ratio ~0.000043 <= 0.001) -> SAME.
+    at_cap_img = base_img.copy()
+    ImageDraw.Draw(at_cap_img).line([(0, 0), (49, 0)], fill=(0, 0, 0))
+    at_cap_bytes = _encode_png(at_cap_img)
+
+    verdict_at_cap = _evaluate(engine, base_bytes, at_cap_bytes)
+    self.assertEqual(verdict_at_cap.visual.diff_pixels, 50)
+    self.assertLess(
+        verdict_at_cap.visual.diff_ratio, sxs_diff_engine.MAX_VISUAL_DIFF_RATIO
+    )
+    self.assertEqual(verdict_at_cap.verdict, "SAME")
+
+    # Sub-budget (50px) noise must not perturb diff_hash for a DOM-only diff.
+    dom_only = _evaluate(
+        engine, base_bytes, html_a="<div>A</div>", html_b="<div>B</div>"
+    )
+    dom_with_50px = _evaluate(
+        engine,
+        base_bytes,
+        at_cap_bytes,
+        html_a="<div>A</div>",
+        html_b="<div>B</div>",
+    )
+    self.assertEqual(dom_only.diff_hash, dom_with_50px.diff_hash)
+
+    # 51 differing pixels on 1280x900 (ratio ~0.000044 < 0.001) -> CHANGED.
+    over_cap_img = base_img.copy()
+    ImageDraw.Draw(over_cap_img).line([(0, 0), (50, 0)], fill=(0, 0, 0))
+    over_cap_bytes = _encode_png(over_cap_img)
+
+    verdict_over_cap = _evaluate(engine, base_bytes, over_cap_bytes)
+    self.assertEqual(verdict_over_cap.visual.diff_pixels, 51)
+    self.assertLess(
+        verdict_over_cap.visual.diff_ratio,
+        sxs_diff_engine.MAX_VISUAL_DIFF_RATIO,
+    )
+    self.assertEqual(verdict_over_cap.verdict, "CHANGED")
+
+    # Distinct 51px regressions must hash differently so approving one never
+    # covers another, and the HTML report must render the slider and heatmap.
+    shifted_img = base_img.copy()
+    ImageDraw.Draw(shifted_img).line([(0, 10), (50, 10)], fill=(0, 0, 0))
+    verdict_shifted = _evaluate(engine, base_bytes, _encode_png(shifted_img))
+    self.assertEqual(verdict_shifted.visual.diff_pixels, 51)
+    self.assertNotEqual(verdict_over_cap.diff_hash, verdict_shifted.diff_hash)
+
+    report_html = _render_report([verdict_over_cap])
+    self.assertIn('id="view-slider-wp_0"', report_html)
+    self.assertIn('id="view-heatmap-wp_0"', report_html)
+    self.assertNotIn('id="context-sec-wp_0"', report_html)
+
+  def test_mat_chip_1px_border_color_regression_detected_on_1280x900(self):
+    """Verifies a 1px <mat-chip> border shift fails while AA noise passes."""
+    engine = SxsDiffEngine(approved_manifest_path="")
+    # 64x28 <mat-chip> bounding box has perimeter 2*64 + 2*(28-2) = 180 px,
+    # which is 0.0156% of 1280x900 (well below 0.1% ratio, above 50px cap).
+    chip_box = (100, 100, 163, 127)
+    chip_fill = (248, 249, 250)
+    base_border = (116, 119, 117)  # GM3 --mat-sys-outline (#747775)
+
+    base_img = Image.new("RGB", (1280, 900), (255, 255, 255))
+    ImageDraw.Draw(base_img).rectangle(
+        chip_box, fill=chip_fill, outline=base_border, width=1
+    )
+    base_bytes = _encode_png(base_img)
+
+    # Anti-aliasing jitter within _MIN_CHANNEL_DELTA (delta 9 and delta 10)
+    # across all 180 perimeter pixels stays ignored.
+    for delta in (9, 10):
+      aa_border = (
+          base_border[0] + delta,
+          base_border[1] + delta,
+          base_border[2] + delta,
+      )
+      aa_img = base_img.copy()
+      ImageDraw.Draw(aa_img).rectangle(
+          chip_box, fill=chip_fill, outline=aa_border, width=1
+      )
+      with self.subTest(channel_delta=delta):
+        aa_diff = _evaluate(engine, base_bytes, _encode_png(aa_img))
+        self.assertEqual(aa_diff.visual.diff_pixels, 0)
+        self.assertEqual(aa_diff.verdict, "SAME")
+
+    # Minimal above-floor delta (11 > _MIN_CHANNEL_DELTA) and a realistic GM3
+    # outline-variant shift (#c4c7c5, delta 80) both flag CHANGED.
+    for label, cand_border in (
+        ("above_floor_delta_11", (127, 119, 117)),
+        ("gm3_outline_variant", (196, 199, 197)),
+    ):
+      regressed_img = base_img.copy()
+      ImageDraw.Draw(regressed_img).rectangle(
+          chip_box, fill=chip_fill, outline=cand_border, width=1
+      )
+      with self.subTest(case=label):
+        regressed_diff = _evaluate(
+            engine, base_bytes, _encode_png(regressed_img)
+        )
+        self.assertEqual(regressed_diff.visual.diff_pixels, 180)
+        self.assertLess(
+            regressed_diff.visual.diff_ratio,
+            sxs_diff_engine.MAX_VISUAL_DIFF_RATIO,
+        )
+        self.assertEqual(regressed_diff.verdict, "CHANGED")
+
   def test_resolve_scenario_runs_maps_fixture_goto_and_hosts(self):
     """Verifies run and host resolution across logdir layouts."""
-
-    @dataclasses.dataclass(frozen=True)
-    class _Step:
-      action: str
-      target: str
-      expected_selector: str
-
-    @dataclasses.dataclass(frozen=True)
-    class _Scenario:
-      id: str
-      fixture: str
-      initial_tool: str
-      steps: tuple[_Step, ...]
-
     with tempfile.TemporaryDirectory() as tmp:
       run_dir = pathlib.Path(tmp) / "plugins" / "profile" / "tpu_training"
       run_dir.mkdir(parents=True)
@@ -1466,22 +1842,22 @@ class SxsDiffEngineTest(unittest.TestCase):
       self.assertEqual(resolver("tpu-training"), "tpu_training")
       self.assertEqual(resolver("v6e-4-training"), "tpu_training")
 
-      scenario = _Scenario(
+      scenario = _FakeScenario(
           id="compiler",
           fixture="tpu-training",
           initial_tool="overview_page",
           steps=(
-              _Step(
+              _FakeStep(
                   action="switch_tool",
                   target="overview_page",
                   expected_selector="overview-page",
               ),
-              _Step(
+              _FakeStep(
                   action="goto",
                   target="v6e-4-training/hlo_stats",
                   expected_selector="hlo-stats",
               ),
-              _Step(
+              _FakeStep(
                   action="select_host",
                   target="t1v-n-9bfa07b4-w-0",
                   expected_selector="overview-page",
@@ -1514,12 +1890,12 @@ class SxsDiffEngineTest(unittest.TestCase):
       self.assertEqual(multi_resolver("gpu_profile"), "gpu-profile")
       self.assertEqual(multi_resolver("tpu-training"), "tpu_training")
 
-      slashless = _Scenario(
+      slashless = _FakeScenario(
           id="slashless",
           fixture="gpu_profile",
           initial_tool="overview_page",
           steps=(
-              _Step(
+              _FakeStep(
                   action="goto",
                   target="overview_page",
                   expected_selector="overview-page",
@@ -1531,6 +1907,121 @@ class SxsDiffEngineTest(unittest.TestCase):
       )
       self.assertEqual(resolved_slashless.fixture, "gpu-profile")
       self.assertEqual(resolved_slashless.steps[0].target, "overview_page")
+
+      # Verify `<run>?<query>` targets (with or without `/<tag>`, and with `/`
+      # inside query values) resolve the run and update current_run for hosts.
+      (hyphen_dir / "gpu-host-0.xplane.pb").write_bytes(b"")
+      query_goto = _FakeScenario(
+          id="query_goto",
+          fixture="gpu_profile",
+          initial_tool="overview_page",
+          steps=(
+              _FakeStep(
+                  action="goto",
+                  target="tpu-training?use_trace_viewer_v2=true",
+                  expected_selector="overview-page",
+              ),
+              _FakeStep(
+                  action="select_host",
+                  target="missing-host",
+                  expected_selector="overview-page",
+              ),
+              _FakeStep(
+                  action="goto",
+                  target="gpu_profile?path=a/b",
+                  expected_selector="overview-page",
+              ),
+              _FakeStep(
+                  action="select_host",
+                  target="missing-host",
+                  expected_selector="overview-page",
+              ),
+              _FakeStep(
+                  action="goto",
+                  target=(
+                      "tpu-training/trace_viewer?use_trace_viewer_v2=true"
+                      "&path=a/b"
+                  ),
+                  expected_selector="trace-viewer",
+              ),
+          ),
+      )
+      resolved_query = sxs_diff_engine.resolve_scenario_runs(
+          query_goto, multi_resolver, logdir=tmp
+      )
+      self.assertEqual(
+          resolved_query.steps[0].target,
+          "tpu_training?use_trace_viewer_v2=true",
+      )
+      self.assertEqual(resolved_query.steps[1].target, "t1v-n-0000-w-0")
+      self.assertEqual(resolved_query.steps[2].target, "gpu-profile?path=a/b")
+      self.assertEqual(resolved_query.steps[3].target, "gpu-host-0")
+      self.assertEqual(
+          resolved_query.steps[4].target,
+          "tpu_training/trace_viewer?use_trace_viewer_v2=true&path=a/b",
+      )
+
+  def test_resolve_scenario_runs_supports_kernel_viewer_alongside_tpu_runs(
+      self,
+  ):
+    """Verifies kernel-viewer resolves cleanly alongside TPU training runs."""
+    with tempfile.TemporaryDirectory() as tmp:
+      profile_root = pathlib.Path(tmp) / "plugins" / "profile"
+      for run_name, host_name in (
+          ("tpu-training", "tpu-worker-0"),
+          ("v6e-4-training", "v6e-worker-0"),
+          ("kernel-viewer", "kernel-node-0"),
+      ):
+        run_dir = profile_root / run_name
+        run_dir.mkdir(parents=True)
+        (run_dir / f"{host_name}.xplane.pb").write_bytes(b"")
+
+      resolver = sxs_diff_engine.make_run_resolver(tmp)
+      self.assertEqual(resolver("kernel-viewer"), "kernel-viewer")
+      self.assertEqual(resolver("kernel_viewer"), "kernel-viewer")
+      self.assertEqual(resolver("tpu-training"), "tpu-training")
+      self.assertEqual(resolver("v6e-4-training"), "v6e-4-training")
+
+      scenario = _FakeScenario(
+          id="kernel.static_kernel_viewer_workflow",
+          fixture="kernel_viewer",
+          initial_tool="kernel_viewer",
+          steps=(
+              _FakeStep(
+                  action="select_host",
+                  target="fallback-host",
+                  expected_selector="static-kernel-viewer",
+              ),
+              _FakeStep(
+                  action="goto",
+                  target="tpu-training/overview_page",
+                  expected_selector="overview-page",
+              ),
+              _FakeStep(
+                  action="goto",
+                  target="kernel-viewer/kernel_viewer",
+                  expected_selector="static-kernel-viewer",
+              ),
+              _FakeStep(
+                  action="select_host",
+                  target="kernel-node-0",
+                  expected_selector="static-kernel-viewer",
+              ),
+          ),
+      )
+      resolved = sxs_diff_engine.resolve_scenario_runs(
+          scenario, resolver, logdir=tmp
+      )
+      self.assertEqual(resolved.fixture, "kernel-viewer")
+      self.assertEqual(
+          [step.target for step in resolved.steps],
+          [
+              "kernel-node-0",
+              "tpu-training/overview_page",
+              "kernel-viewer/kernel_viewer",
+              "kernel-node-0",
+          ],
+      )
 
   def test_waypoint_names_are_identical_across_environments(self):
     """Waypoint names must not vary with the runs present in the logdir."""
@@ -1608,6 +2099,282 @@ class SxsDiffEngineTest(unittest.TestCase):
     self.assertEqual(
         sxs_diff_engine.waypoint_names(workstation_resolved)[2],
         "02_goto_v6e-4-training/overview_page",
+    )
+
+  def test_waypoint_names_and_resolve_runs_for_trace_viewer_actions(self):
+    """Verifies Trace Viewer actions, GOTO query params, and empty targets."""
+
+    class _Action(enum.Enum):
+      GOTO = "goto"
+      SEARCH_TRACE_VIEWER = "search_trace_viewer"
+      ADD_TRACE_VIEWER_FILTER = "add_trace_viewer_filter"
+      SELECT_TRACE_VIEWER_EVENT = "select_trace_viewer_event"
+      OPEN_TRACE_VIEWER_SETTINGS_TAB = "open_trace_viewer_settings_tab"
+      OPEN_TRACE_VIEWER_V2_DIALOG = "open_trace_viewer_v2_dialog"
+      CLOSE_TRACE_VIEWER_DIALOG = "close_trace_viewer_dialog"
+
+    @dataclasses.dataclass(frozen=True)
+    class _Step:
+      action: _Action
+      target: str
+
+    @dataclasses.dataclass(frozen=True)
+    class _Scenario:
+      id: str
+      fixture: str
+      initial_tool: str
+      steps: tuple[_Step, ...]
+
+    scenario = _Scenario(
+        id="trace_viewer.chrome_and_dialogs",
+        fixture="tpu-training",
+        initial_tool="overview_page",
+        steps=(
+            _Step(
+                action=_Action.GOTO,
+                target="tpu-training/trace_viewer?use_trace_viewer_v2=true",
+            ),
+            _Step(action=_Action.SEARCH_TRACE_VIEWER, target="fusion"),
+            _Step(
+                action=_Action.ADD_TRACE_VIEWER_FILTER,
+                target="event_name:~fusion",
+            ),
+            _Step(action=_Action.SELECT_TRACE_VIEWER_EVENT, target="fusion"),
+            _Step(
+                action=_Action.OPEN_TRACE_VIEWER_SETTINGS_TAB, target="Color"
+            ),
+            _Step(action=_Action.CLOSE_TRACE_VIEWER_DIALOG, target="settings"),
+            _Step(action=_Action.OPEN_TRACE_VIEWER_V2_DIALOG, target="help"),
+            _Step(action=_Action.CLOSE_TRACE_VIEWER_DIALOG, target=""),
+        ),
+    )
+
+    self.assertEqual(
+        sxs_diff_engine.waypoint_names(scenario),
+        [
+            "00_overview_page",
+            "01_goto_tpu-training/trace_viewer?use_trace_viewer_v2=true",
+            "02_search_trace_viewer_fusion",
+            "03_add_trace_viewer_filter_event_name:~fusion",
+            "04_select_trace_viewer_event_fusion",
+            "05_open_trace_viewer_settings_tab_Color",
+            "06_close_trace_viewer_dialog_settings",
+            "07_open_trace_viewer_v2_dialog_help",
+            "08_close_trace_viewer_dialog",
+        ],
+    )
+
+    resolved = sxs_diff_engine.resolve_scenario_runs(
+        scenario, lambda run: run.replace("-", "_")
+    )
+    self.assertEqual(resolved.fixture, "tpu_training")
+    self.assertEqual(
+        resolved.steps[0].target,
+        "tpu_training/trace_viewer?use_trace_viewer_v2=true",
+    )
+    self.assertEqual(
+        [step.target for step in resolved.steps[1:]],
+        [step.target for step in scenario.steps[1:]],
+    )
+
+  def test_empty_session_fixture_and_query_param_resolution(self):
+    """Verifies empty-session fixtures bypass run errors and keep queries."""
+
+    @dataclasses.dataclass(frozen=True)
+    class _Step:
+      action: str
+      target: str
+      expected_selector: str
+
+    @dataclasses.dataclass(frozen=True)
+    class _Scenario:
+      id: str
+      fixture: str
+      initial_tool: str
+      steps: tuple[_Step, ...]
+
+    for alias in ("empty-session", "empty_session", " EMPTY-SESSION "):
+      self.assertTrue(sxs_diff_engine.is_empty_session_fixture(alias))
+    for non_alias in (
+        "",
+        " ",
+        "empty",
+        " EMPTY ",
+        "tpu-training",
+        "empty-memory",
+        "multi-host",
+    ):
+      self.assertFalse(sxs_diff_engine.is_empty_session_fixture(non_alias))
+
+    self.assertEqual(
+        sxs_diff_engine.split_goto_target(
+            "tpu-training/overview_page?host=worker-0"
+        ),
+        ("tpu-training", "overview_page", "host=worker-0"),
+    )
+    self.assertEqual(
+        sxs_diff_engine.split_goto_target("empty-session/overview_page"),
+        ("empty-session", "overview_page", ""),
+    )
+    self.assertEqual(
+        sxs_diff_engine.split_goto_target("empty-session?new_nav=true"),
+        ("empty-session", None, "new_nav=true"),
+    )
+    self.assertEqual(
+        sxs_diff_engine.split_goto_target("tpu-training/"),
+        ("tpu-training", "", ""),
+    )
+    self.assertEqual(
+        sxs_diff_engine.split_goto_target("tpu-training"),
+        ("tpu-training", None, ""),
+    )
+
+    with tempfile.TemporaryDirectory() as tmp:
+      single_root = pathlib.Path(tmp) / "single"
+      single_run = single_root / "plugins" / "profile" / "tpu_training"
+      single_run.mkdir(parents=True)
+      (single_run / "worker-0.xplane.pb").write_bytes(b"")
+      single_resolver = sxs_diff_engine.make_run_resolver(str(single_root))
+      # Single-run fallback must not rewrite empty-session onto tpu_training.
+      self.assertEqual(single_resolver("empty-session"), "empty-session")
+      self.assertEqual(single_resolver("empty_session"), "empty_session")
+
+      multi_root = pathlib.Path(tmp) / "multi"
+      for run in ("tpu_training", "gpu_profile", "empty"):
+        (multi_root / "plugins" / "profile" / run).mkdir(parents=True)
+      multi_resolver = sxs_diff_engine.make_run_resolver(str(multi_root))
+      self.assertEqual(multi_resolver("empty-session"), "empty-session")
+      # A real run directory named "empty" must stay reachable, while blank
+      # fixtures fail rather than turning into an empty-session sentinel.
+      self.assertEqual(multi_resolver("empty"), "empty")
+      with self.assertRaisesRegex(FileNotFoundError, "Run ''"):
+        multi_resolver("")
+      with self.assertRaisesRegex(FileNotFoundError, "missing_run"):
+        multi_resolver("missing_run")
+
+      empty_root = pathlib.Path(tmp) / "empty_logdir"
+      empty_root.mkdir()
+      empty_resolver = sxs_diff_engine.make_run_resolver(str(empty_root))
+      self.assertEqual(empty_resolver("empty-session"), "empty-session")
+      for missing in ("", "empty", "tpu-training"):
+        with self.assertRaises(FileNotFoundError):
+          empty_resolver(missing)
+
+      missing_root = pathlib.Path(tmp) / "does_not_exist"
+      missing_resolver = sxs_diff_engine.make_run_resolver(str(missing_root))
+      self.assertEqual(missing_resolver("empty-session"), "empty-session")
+      with self.assertRaisesRegex(FileNotFoundError, "tpu-training"):
+        missing_resolver("tpu-training")
+
+      empty_scenario = _Scenario(
+          id="empty.shell",
+          fixture="empty-session",
+          initial_tool="overview_page",
+          steps=(
+              _Step(
+                  action="open_new_nav",
+                  target="tpu-training/overview_page?host=worker-0",
+                  expected_selector="overview-page",
+              ),
+              _Step(
+                  action="goto",
+                  target="tpu-training/hlo_stats?new_nav=true",
+                  expected_selector="hlo-stats",
+              ),
+              _Step(
+                  action="goto",
+                  target="empty-session/overview_page?new_nav=true",
+                  expected_selector="empty-page",
+              ),
+              _Step(
+                  action="open_empty_session",
+                  target="",
+                  expected_selector="empty-page",
+              ),
+              _Step(
+                  action="select_host",
+                  target="declared-host",
+                  expected_selector="empty-page",
+              ),
+              _Step(
+                  action="open_new_nav",
+                  target="tpu-training?host=worker-0",
+                  expected_selector="overview-page",
+              ),
+              _Step(
+                  action="select_host",
+                  target="stale-host",
+                  expected_selector="overview-page",
+              ),
+              _Step(
+                  action="goto",
+                  target="empty-session?new_nav=true",
+                  expected_selector="empty-page",
+              ),
+              _Step(
+                  action="select_host",
+                  target="declared-host",
+                  expected_selector="empty-page",
+              ),
+          ),
+      )
+      resolved = sxs_diff_engine.resolve_scenario_runs(
+          empty_scenario, single_resolver, logdir=str(single_root)
+      )
+      self.assertEqual(resolved.fixture, "empty-session")
+      self.assertEqual(
+          resolved.steps[0].target, "tpu_training/overview_page?host=worker-0"
+      )
+      self.assertEqual(
+          resolved.steps[1].target, "tpu_training/hlo_stats?new_nav=true"
+      )
+      self.assertEqual(
+          resolved.steps[2].target, "empty-session/overview_page?new_nav=true"
+      )
+      self.assertEqual(resolved.steps[3].target, "")
+      self.assertEqual(resolved.steps[4].target, "declared-host")
+      self.assertEqual(resolved.steps[5].target, "tpu_training?host=worker-0")
+      self.assertEqual(resolved.steps[6].target, "worker-0")
+      self.assertEqual(resolved.steps[7].target, "empty-session?new_nav=true")
+      self.assertEqual(resolved.steps[8].target, "declared-host")
+
+  def test_waypoint_names_omits_trailing_underscore_for_empty_target(self):
+    """Verifies steps with empty targets omit a trailing underscore."""
+
+    class _Action(enum.Enum):
+      OPEN_EMPTY_SESSION = "open_empty_session"
+      TOGGLE_NEW_NAV_DRAWER = "toggle_new_nav_drawer"
+
+    @dataclasses.dataclass(frozen=True)
+    class _Step:
+      action: _Action
+      target: str
+
+    @dataclasses.dataclass(frozen=True)
+    class _Scenario:
+      id: str
+      fixture: str
+      initial_tool: str
+      steps: tuple[_Step, ...]
+
+    scenario = _Scenario(
+        id="nav_and_empty",
+        fixture="empty-session",
+        initial_tool="overview_page",
+        steps=(
+            _Step(action=_Action.OPEN_EMPTY_SESSION, target=""),
+            _Step(action=_Action.TOGGLE_NEW_NAV_DRAWER, target="collapsed"),
+            _Step(action=_Action.TOGGLE_NEW_NAV_DRAWER, target=""),
+        ),
+    )
+    self.assertEqual(
+        sxs_diff_engine.waypoint_names(scenario),
+        [
+            "00_overview_page",
+            "01_open_empty_session",
+            "02_toggle_new_nav_drawer_collapsed",
+            "03_toggle_new_nav_drawer",
+        ],
     )
 
   def test_sanitize_dom_drops_external_scripts_but_keeps_app_bundles(self):
@@ -1862,6 +2629,750 @@ class SxsDiffEngineTest(unittest.TestCase):
       empty_html = pathlib.Path(empty_path).read_text(encoding="utf-8")
       self.assertIn("NO WAYPOINTS EVALUATED", empty_html)
       self.assertIn("badge badge-fail", empty_html)
+
+  def test_include_report_images_false_fast_path_and_edge_cases(self):
+    """Verifies opt-in fast-path skips unused PNGs while preserving edge cases."""
+    engine = SxsDiffEngine(approved_manifest_path="")
+    img_grey = _create_test_image((128, 128, 128), size=(40, 40))
+    img_red = _create_test_image((250, 0, 0), size=(40, 40))
+
+    # Byte-identical valid PNGs skip heatmap encoding while keeping metrics.
+    fast_same = engine.compute_visual_diff(
+        img_grey, img_grey, include_report_images=False
+    )
+    full_same = engine.compute_visual_diff(
+        img_grey, img_grey, include_report_images=True
+    )
+    self.assertEqual(fast_same.diff_ratio, 0.0)
+    self.assertEqual(fast_same.total_pixels, full_same.total_pixels)
+    self.assertIsNone(fast_same.heatmap_png_bytes)
+    self.assertEqual(fast_same.base_png_bytes, img_grey)
+    self.assertEqual(fast_same.candidate_png_bytes, img_grey)
+    self.assertIsNotNone(full_same.heatmap_png_bytes)
+
+    # Empty-bytes guard must remain ahead of byte-identical handling.
+    fast_empty = engine.compute_visual_diff(
+        b"", b"", include_report_images=False
+    )
+    self.assertEqual(fast_empty.total_pixels, 0)
+    self.assertEqual(fast_empty.diff_ratio, 0.0)
+    self.assertIsNone(fast_empty.dimension_mismatch)
+    self.assertIsNone(fast_empty.decode_error)
+
+    # Identical corrupt bytes must still report decode_error.
+    fast_corrupt = engine.compute_visual_diff(
+        b"not_a_png", b"not_a_png", include_report_images=False
+    )
+    self.assertIsNotNone(fast_corrupt.decode_error)
+    self.assertEqual(fast_corrupt.diff_ratio, 1.0)
+
+    # Real visual divergence falls through and renders heatmap + exact hash.
+    wp_fast_diff = engine.evaluate_waypoint(
+        journey_name="j",
+        waypoint_name="w",
+        img_a=img_grey,
+        img_b=img_red,
+        html_a="<div>A</div>",
+        html_b="<div>A</div>",
+        requests_a=[],
+        requests_b=[],
+        include_report_images=False,
+    )
+    wp_full_diff = engine.evaluate_waypoint(
+        journey_name="j",
+        waypoint_name="w",
+        img_a=img_grey,
+        img_b=img_red,
+        html_a="<div>A</div>",
+        html_b="<div>A</div>",
+        requests_a=[],
+        requests_b=[],
+        include_report_images=True,
+    )
+    self.assertEqual(wp_fast_diff.diff_hash, wp_full_diff.diff_hash)
+    self.assertIsNotNone(wp_fast_diff.visual.heatmap_png_bytes)
+
+    # mask_error (>50% masked) must fall through and render heatmap even when
+    # baseline and candidate PNG bytes are identical.
+    fast_mask_err = engine.compute_visual_diff(
+        img_grey,
+        img_grey,
+        mask_boxes_a=((0, 0, 40, 30),),
+        include_report_images=False,
+    )
+    self.assertIn("Mask covers >50% of page", fast_mask_err.mask_error or "")
+    self.assertIsNotNone(fast_mask_err.heatmap_png_bytes)
+
+    # DOM-only divergence with masks produces annotated screenshots in one pass.
+    with mock.patch.object(
+        engine, "compute_visual_diff", wraps=engine.compute_visual_diff
+    ) as spy_visual:
+      wp_dom_masked = engine.evaluate_waypoint(
+          journey_name="j",
+          waypoint_name="w",
+          img_a=img_grey,
+          img_b=img_grey,
+          html_a="<div>before</div>",
+          html_b="<div>after</div>",
+          requests_a=[],
+          requests_b=[],
+          mask_boxes_a=((5, 5, 15, 15),),
+          include_report_images=False,
+      )
+    spy_visual.assert_called_once()
+    self.assertEqual(wp_dom_masked.verdict, "CHANGED")
+    self.assertNotEqual(wp_dom_masked.visual.base_png_bytes, img_grey)
+
+    # Identical HTML fast-path matches empty SHA-256 without sanitize_dom.
+    with mock.patch.object(
+        engine, "sanitize_dom", side_effect=AssertionError("should skip")
+    ):
+      dom_fast = engine.compute_dom_diff("<div>same</div>", "<div>same</div>")
+    self.assertFalse(dom_fast.has_changes)
+    self.assertEqual(
+        dom_fast.diff_digest, hashlib.sha256(b"").hexdigest()
+    )
+
+  def test_shard_merge_orders_canonically_drops_same_pngs_and_fails_closed(
+      self,
+  ):
+    """Verifies shard serialization, canonical merge, skips, and INCOMPLETE."""
+    engine = SxsDiffEngine(approved_manifest_path="")
+    img_a = _create_test_image((20, 20, 20), size=(30, 30))
+    img_b = _create_test_image((240, 10, 10), size=(30, 30))
+    wp_same = engine.evaluate_waypoint(
+        journey_name="j_same",
+        waypoint_name="00_overview",
+        img_a=img_a,
+        img_b=img_a,
+        html_a="<div>same</div>",
+        html_b="<div>same</div>",
+        requests_a=[],
+        requests_b=[],
+    )
+    wp_diff = engine.evaluate_waypoint(
+        journey_name="j_diff",
+        waypoint_name="00_overview",
+        img_a=img_a,
+        img_b=img_b,
+        html_a="<div>a</div>",
+        html_b="<div>b</div>",
+        requests_a=[],
+        requests_b=[],
+    )
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+      shard_dir = pathlib.Path(tmpdir) / "shards"
+      sxs_report_generator.write_expected_journeys(
+          shard_dir, ["j_same", "j_skip", "j_diff"]
+      )
+      # Write out of order to verify canonical ordering in merged HTML.
+      diff_shard = sxs_report_generator.write_journey_shard(
+          shard_dir, "j_diff", [wp_diff], is_ab_comparison=True
+      )
+      same_shard = sxs_report_generator.write_journey_shard(
+          shard_dir, "j_same", [wp_same], is_ab_comparison=True
+      )
+      sxs_report_generator.write_journey_shard(
+          shard_dir,
+          "j_skip",
+          (),
+          is_ab_comparison=True,
+          status="skipped",
+          skip_reason="fixture absent",
+      )
+
+      same_json = json.loads(same_shard.read_text(encoding="utf-8"))
+      self.assertIsNone(same_json["waypoints"][0]["visual"]["base_png_bytes"])
+      self.assertIsNone(
+          same_json["waypoints"][0]["visual"]["heatmap_png_bytes"]
+      )
+      diff_json = json.loads(diff_shard.read_text(encoding="utf-8"))
+      self.assertIsInstance(
+          diff_json["waypoints"][0]["visual"]["base_png_bytes"], str
+      )
+      self.assertIsInstance(
+          diff_json["waypoints"][0]["visual"]["heatmap_png_bytes"], str
+      )
+
+      out_html = str(pathlib.Path(tmpdir) / "merged.html")
+      rc = sxs_report_generator.main(
+          ["--merge-shards", str(shard_dir), "--output", out_html]
+      )
+      self.assertEqual(rc, 0)
+      rendered = pathlib.Path(out_html).read_text(encoding="utf-8")
+      self.assertIn("DIFF DETECTED", rendered)
+      self.assertLess(rendered.index("j_same:"), rendered.index("j_diff:"))
+      self.assertNotIn("INCOMPLETE", rendered)
+
+      # Delete one expected shard (simulating a worker crash) -> fail closed.
+      diff_shard.unlink()
+      incomplete_html = str(pathlib.Path(tmpdir) / "incomplete.html")
+      with mock.patch.object(sys, "stderr", new_callable=io.StringIO) as err:
+        rc_fail = sxs_report_generator.main(
+            ["--merge-shards", str(shard_dir), "--output", incomplete_html]
+        )
+      self.assertEqual(rc_fail, 1)
+      self.assertIn("j_diff", err.getvalue())
+      incomplete_rendered = pathlib.Path(incomplete_html).read_text(
+          encoding="utf-8"
+      )
+      self.assertIn("badge badge-fail", incomplete_rendered)
+      self.assertIn("INCOMPLETE", incomplete_rendered)
+      self.assertIn("j_diff", incomplete_rendered)
+
+      # Completed shard with empty waypoints -> fail closed as INCOMPLETE.
+      sxs_report_generator.write_journey_shard(
+          shard_dir, "j_diff", (), is_ab_comparison=True, status="completed"
+      )
+      empty_wp_html = str(pathlib.Path(tmpdir) / "empty_wp.html")
+      with mock.patch.object(sys, "stderr", new_callable=io.StringIO) as err:
+        rc_empty_wp = sxs_report_generator.main(
+            ["--merge-shards", str(shard_dir), "--output", empty_wp_html]
+        )
+      self.assertEqual(rc_empty_wp, 1)
+      self.assertIn("j_diff (empty shard)", err.getvalue())
+
+      # Corrupt non-base64 PNG payload -> fail closed as INCOMPLETE.
+      diff_json["waypoints"][0]["visual"]["base_png_bytes"] = "!!!!"
+      diff_shard.write_text(json.dumps(diff_json), encoding="utf-8")
+      corrupt_b64_html = str(pathlib.Path(tmpdir) / "corrupt_b64.html")
+      with mock.patch.object(sys, "stderr", new_callable=io.StringIO) as err:
+        rc_corrupt_b64 = sxs_report_generator.main(
+            ["--merge-shards", str(shard_dir), "--output", corrupt_b64_html]
+        )
+      self.assertEqual(rc_corrupt_b64, 1)
+      self.assertIn("j_diff (corrupt shard)", err.getvalue())
+
+      # Missing expected_journeys.json -> fail closed even if shards exist.
+      (shard_dir / sxs_report_generator.EXPECTED_JOURNEYS_FILENAME).unlink()
+      missing_exp_html = str(pathlib.Path(tmpdir) / "missing_expected.html")
+      with mock.patch.object(sys, "stderr", new_callable=io.StringIO):
+        rc_missing = sxs_report_generator.main(
+            ["--merge-shards", str(shard_dir), "--output", missing_exp_html]
+        )
+      self.assertEqual(rc_missing, 1)
+      self.assertIn(
+          "INCOMPLETE",
+          pathlib.Path(missing_exp_html).read_text(encoding="utf-8"),
+      )
+
+  def test_shard_merge_missing_is_approved_defaults_false_and_publishes(self):
+    """Verifies omitted is_approved defaults False and artifact publishes."""
+    engine = SxsDiffEngine(approved_manifest_path="")
+    img_a = _create_test_image((20, 20, 20), size=(30, 30))
+    img_b = _create_test_image((240, 10, 10), size=(30, 30))
+    wp_diff = engine.evaluate_waypoint(
+        journey_name="j_diff",
+        waypoint_name="00_overview",
+        img_a=img_a,
+        img_b=img_b,
+        html_a="<div>a</div>",
+        html_b="<div>b</div>",
+        requests_a=[],
+        requests_b=[],
+    )
+    with tempfile.TemporaryDirectory() as tmpdir:
+      shard_dir = pathlib.Path(tmpdir) / "shards"
+      artifacts_dir = pathlib.Path(tmpdir) / "undeclared_outputs"
+      artifacts_dir.mkdir()
+      sxs_report_generator.write_expected_journeys(shard_dir, ["j_diff"])
+      diff_shard = sxs_report_generator.write_journey_shard(
+          shard_dir, "j_diff", [wp_diff], is_ab_comparison=True
+      )
+      payload = json.loads(diff_shard.read_text(encoding="utf-8"))
+      payload["waypoints"][0].pop("is_approved")
+      diff_shard.write_text(json.dumps(payload), encoding="utf-8")
+
+      # pylint: disable=protected-access
+      restored = sxs_report_generator._waypoint_from_dict(
+          payload["waypoints"][0]
+      )
+      # pylint: enable=protected-access
+      self.assertIs(restored.is_approved, False)
+
+      out_html = str(pathlib.Path(tmpdir) / "merged_out.html")
+      with mock.patch.dict(
+          os.environ, {"TEST_UNDECLARED_OUTPUTS_DIR": str(artifacts_dir)}
+      ):
+        report_path, failures = sxs_report_generator.merge_sxs_shards(
+            shard_dir, out_html
+        )
+      self.assertEqual(failures, [])
+      rendered = pathlib.Path(report_path).read_text(encoding="utf-8")
+      self.assertIn("DIFF DETECTED", rendered)
+      self.assertNotIn("AUTHOR APPROVED", rendered)
+      published = artifacts_dir / "merged_out.html"
+      self.assertTrue(published.is_file())
+      self.assertEqual(published.read_text(encoding="utf-8"), rendered)
+
+  def test_shard_merge_cleans_stale_shards_and_rejects_mismatched_run_id(self):
+    """Verifies stale shard cleanup and run_id nonce enforcement on merge."""
+    engine = SxsDiffEngine(approved_manifest_path="")
+    img_a = _create_test_image((20, 20, 20), size=(30, 30))
+    wp_same = engine.evaluate_waypoint(
+        journey_name="j_same",
+        waypoint_name="00_overview",
+        img_a=img_a,
+        img_b=img_a,
+        html_a="<div>same</div>",
+        html_b="<div>same</div>",
+        requests_a=[],
+        requests_b=[],
+    )
+    with tempfile.TemporaryDirectory() as tmpdir:
+      shard_dir = pathlib.Path(tmpdir) / "shards"
+      stale_path = sxs_report_generator.write_journey_shard(
+          shard_dir, "j_same", [wp_same], is_ab_comparison=True, run_id="old-1"
+      )
+      self.assertTrue(stale_path.is_file())
+
+      # Writing expected journeys removes pre-existing shard_*.json files.
+      sxs_report_generator.write_expected_journeys(
+          shard_dir, ["j_same"], run_id="run-new"
+      )
+      self.assertFalse(stale_path.exists())
+      cleaned_html = str(pathlib.Path(tmpdir) / "cleaned.html")
+      with mock.patch.object(sys, "stderr", new_callable=io.StringIO) as err:
+        rc_cleaned = sxs_report_generator.main(
+            ["--merge-shards", str(shard_dir), "--output", cleaned_html]
+        )
+      self.assertEqual(rc_cleaned, 1)
+      self.assertIn("j_same", err.getvalue())
+      self.assertIn(
+          "INCOMPLETE", pathlib.Path(cleaned_html).read_text(encoding="utf-8")
+      )
+
+      # Stale shard with mismatched run_id planted after collection is rejected.
+      sxs_report_generator.write_journey_shard(
+          shard_dir, "j_same", [wp_same], is_ab_comparison=True, run_id="old-2"
+      )
+      mismatch_html = str(pathlib.Path(tmpdir) / "mismatch.html")
+      with mock.patch.object(sys, "stderr", new_callable=io.StringIO):
+        rc_mismatch = sxs_report_generator.main(
+            ["--merge-shards", str(shard_dir), "--output", mismatch_html]
+        )
+      self.assertEqual(rc_mismatch, 1)
+      self.assertIn(
+          "INCOMPLETE", pathlib.Path(mismatch_html).read_text(encoding="utf-8")
+      )
+
+      # Shard omitting run_id entirely is also rejected when run_id is expected.
+      shard_file = next(shard_dir.glob("shard_*.json"))
+      data = json.loads(shard_file.read_text(encoding="utf-8"))
+      data.pop("run_id", None)
+      shard_file.write_text(json.dumps(data), encoding="utf-8")
+      missing_nonce_html = str(pathlib.Path(tmpdir) / "missing_nonce.html")
+      with mock.patch.object(sys, "stderr", new_callable=io.StringIO):
+        rc_missing_nonce = sxs_report_generator.main(
+            ["--merge-shards", str(shard_dir), "--output", missing_nonce_html]
+        )
+      self.assertEqual(rc_missing_nonce, 1)
+      self.assertIn(
+          "INCOMPLETE",
+          pathlib.Path(missing_nonce_html).read_text(encoding="utf-8"),
+      )
+
+  def test_shard_merge_fails_closed_on_duplicate_journey_ids_and_shards(self):
+    """Verifies duplicate expected journey IDs and duplicate shards fail."""
+    engine = SxsDiffEngine(approved_manifest_path="")
+    img_a = _create_test_image((20, 20, 20), size=(30, 30))
+    wp_same = engine.evaluate_waypoint(
+        journey_name="j_same",
+        waypoint_name="00_overview",
+        img_a=img_a,
+        img_b=img_a,
+        html_a="<div>same</div>",
+        html_b="<div>same</div>",
+        requests_a=[],
+        requests_b=[],
+    )
+    with tempfile.TemporaryDirectory() as tmpdir:
+      shard_dir = pathlib.Path(tmpdir) / "shards"
+      sxs_report_generator.write_expected_journeys(
+          shard_dir, ["j_same", "j_same"], run_id="dup-run"
+      )
+      shard_file = sxs_report_generator.write_journey_shard(
+          shard_dir, "j_same", [wp_same], is_ab_comparison=True
+      )
+      dup_id_html = str(pathlib.Path(tmpdir) / "dup_id.html")
+      with mock.patch.object(sys, "stderr", new_callable=io.StringIO) as err:
+        rc_dup_id = sxs_report_generator.main(
+            ["--merge-shards", str(shard_dir), "--output", dup_id_html]
+        )
+      self.assertEqual(rc_dup_id, 1)
+      self.assertIn("j_same (duplicate journey id)", err.getvalue())
+      dup_rendered = pathlib.Path(dup_id_html).read_text(encoding="utf-8")
+      self.assertIn("INCOMPLETE", dup_rendered)
+      self.assertIn("1 Waypoints Evaluated", dup_rendered)
+
+      # Two distinct shard files claiming the same journey_id fail closed.
+      sxs_report_generator.write_expected_journeys(
+          shard_dir, ["j_same"], run_id="dup-shard-run"
+      )
+      shard_file = sxs_report_generator.write_journey_shard(
+          shard_dir, "j_same", [wp_same], is_ab_comparison=True
+      )
+      (shard_dir / "shard_extra_copy.json").write_text(
+          shard_file.read_text(encoding="utf-8"), encoding="utf-8"
+      )
+      dup_shard_html = str(pathlib.Path(tmpdir) / "dup_shard.html")
+      with mock.patch.object(sys, "stderr", new_callable=io.StringIO) as err:
+        rc_dup_shard = sxs_report_generator.main(
+            ["--merge-shards", str(shard_dir), "--output", dup_shard_html]
+        )
+      self.assertEqual(rc_dup_shard, 1)
+      self.assertIn("j_same (duplicate shard)", err.getvalue())
+      self.assertIn(
+          "INCOMPLETE", pathlib.Path(dup_shard_html).read_text(encoding="utf-8")
+      )
+
+  def test_shard_merge_all_skipped_exits_nonzero_with_no_waypoints_badge(self):
+    """Verifies all-skipped runs render NO WAYPOINTS EVALUATED and exit 1."""
+    with tempfile.TemporaryDirectory() as tmpdir:
+      shard_dir = pathlib.Path(tmpdir) / "shards"
+      sxs_report_generator.write_expected_journeys(
+          shard_dir, ["j_skip_1", "j_skip_2"]
+      )
+      for jid in ("j_skip_1", "j_skip_2"):
+        sxs_report_generator.write_journey_shard(
+            shard_dir,
+            jid,
+            (),
+            is_ab_comparison=True,
+            status="skipped",
+            skip_reason="fixture absent",
+        )
+      skipped_html = str(pathlib.Path(tmpdir) / "all_skipped.html")
+      with mock.patch.object(sys, "stderr", new_callable=io.StringIO) as err:
+        rc = sxs_report_generator.main(
+            ["--merge-shards", str(shard_dir), "--output", skipped_html]
+        )
+      self.assertEqual(rc, 1)
+      self.assertIn("ERROR: SxS shard merge failed:", err.getvalue())
+      self.assertIn("0 waypoints evaluated", err.getvalue())
+      rendered = pathlib.Path(skipped_html).read_text(encoding="utf-8")
+      self.assertIn("badge badge-fail", rendered)
+      self.assertIn("NO WAYPOINTS EVALUATED", rendered)
+
+  def test_style_tokens_identical_is_same_and_preserves_diff_hash(self):
+    """Verifies identical tokens report SAME and keep existing diff_hash."""
+    engine = SxsDiffEngine(approved_manifest_path="")
+    img = _create_test_image((120, 120, 120))
+    wp_omitted = engine.evaluate_waypoint(
+        journey_name="triage",
+        waypoint_name="00_overview",
+        img_a=img,
+        img_b=img,
+        html_a="<div>A</div>",
+        html_b="<div>A</div>",
+        requests_a=[],
+        requests_b=[],
+    )
+    wp_same = engine.evaluate_waypoint(
+        journey_name="triage",
+        waypoint_name="00_overview",
+        img_a=img,
+        img_b=img,
+        html_a="<div>A</div>",
+        html_b="<div>A</div>",
+        requests_a=[],
+        requests_b=[],
+        style_tokens_a={
+            "--mat-sys-primary": "#0b57d0",
+            "--mat-sys-surface": "#fff",
+            "--mat-sys-empty": "  ",
+        },
+        style_tokens_b={
+            "--mat-sys-surface": " #fff ",
+            "--mat-sys-primary": "#0b57d0",
+        },
+    )
+
+    self.assertEqual(wp_same.verdict, "SAME")
+    self.assertEqual(wp_same.style_tokens, StyleTokenDiff())
+    self.assertEqual(wp_same.diff_hash, wp_omitted.diff_hash)
+    self.assertNotIn("GM3 Style Token Divergence", _render_report([wp_same]))
+
+  def test_style_tokens_hex_shift_marks_changed_and_invalidates_approval(self):
+    """Verifies a single --mat-sys-* hex shift updates diff_hash and verdict."""
+    img = _create_test_image((120, 120, 120))
+    base_tokens = {
+        "--mat-sys-primary": "#0b57d0",
+        "--mat-sys-surface": "#fff",
+    }
+    shifted_tokens = {
+        "--mat-sys-primary": "#1a73e8",
+        "--mat-sys-surface": "#fff",
+    }
+    shifted_again_tokens = {
+        "--mat-sys-primary": "#174ea6",
+        "--mat-sys-surface": "#fff",
+    }
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+      manifest_path = os.path.join(tmpdir, "approved_manifest.json")
+      unapproved_engine = SxsDiffEngine(approved_manifest_path="")
+
+      # Approve a DOM-only diff minted when style tokens matched.
+      prior_wp = unapproved_engine.evaluate_waypoint(
+          journey_name="triage",
+          waypoint_name="00_overview",
+          img_a=img,
+          img_b=img,
+          html_a="<div>A</div>",
+          html_b="<div>B</div>",
+          requests_a=[],
+          requests_b=[],
+          style_tokens_a=base_tokens,
+          style_tokens_b=base_tokens,
+      )
+      approve_waypoint(
+          "triage",
+          "00_overview",
+          prior_wp.diff_hash,
+          manifest_path=manifest_path,
+      )
+
+      # A single --mat-sys-* hex shift changes diff_hash and invalidates the
+      # prior approval even when pixels, DOM, and network stay identical.
+      engine = SxsDiffEngine(approved_manifest_path=manifest_path)
+      shifted_wp = engine.evaluate_waypoint(
+          journey_name="triage",
+          waypoint_name="00_overview",
+          img_a=img,
+          img_b=img,
+          html_a="<div>A</div>",
+          html_b="<div>B</div>",
+          requests_a=[],
+          requests_b=[],
+          style_tokens_a=base_tokens,
+          style_tokens_b=shifted_tokens,
+      )
+      self.assertEqual(shifted_wp.verdict, "CHANGED")
+      self.assertFalse(shifted_wp.is_approved)
+      self.assertTrue(shifted_wp.style_tokens.has_changes)
+      self.assertEqual(
+          shifted_wp.style_tokens.changed,
+          {"--mat-sys-primary": ("#0b57d0", "#1a73e8")},
+      )
+      self.assertNotEqual(shifted_wp.style_tokens.diff_digest, "")
+      self.assertNotEqual(shifted_wp.diff_hash, prior_wp.diff_hash)
+
+      # Approving the shifted diff_hash marks that exact token shift APPROVED,
+      # while a further hex shift invalidates it again.
+      approve_waypoint(
+          "triage",
+          "00_overview",
+          shifted_wp.diff_hash,
+          manifest_path=manifest_path,
+      )
+      approved_engine = SxsDiffEngine(approved_manifest_path=manifest_path)
+      approved_wp = approved_engine.evaluate_waypoint(
+          journey_name="triage",
+          waypoint_name="00_overview",
+          img_a=img,
+          img_b=img,
+          html_a="<div>A</div>",
+          html_b="<div>B</div>",
+          requests_a=[],
+          requests_b=[],
+          style_tokens_a=base_tokens,
+          style_tokens_b=shifted_tokens,
+      )
+      self.assertEqual(approved_wp.verdict, "APPROVED")
+      self.assertTrue(approved_wp.is_approved)
+
+      regressed_wp = approved_engine.evaluate_waypoint(
+          journey_name="triage",
+          waypoint_name="00_overview",
+          img_a=img,
+          img_b=img,
+          html_a="<div>A</div>",
+          html_b="<div>B</div>",
+          requests_a=[],
+          requests_b=[],
+          style_tokens_a=base_tokens,
+          style_tokens_b=shifted_again_tokens,
+      )
+      self.assertEqual(regressed_wp.verdict, "CHANGED")
+      self.assertNotEqual(regressed_wp.diff_hash, shifted_wp.diff_hash)
+
+  def test_style_tokens_added_and_removed_detected_deterministically(self):
+    """Verifies added and removed tokens produce deterministic diffs/hashes."""
+    engine = SxsDiffEngine(approved_manifest_path="")
+    img = _create_test_image((120, 120, 120))
+    wp_first = engine.evaluate_waypoint(
+        journey_name="triage",
+        waypoint_name="00_overview",
+        img_a=img,
+        img_b=img,
+        html_a="<div>A</div>",
+        html_b="<div>A</div>",
+        requests_a=[],
+        requests_b=[],
+        style_tokens_a={
+            "--mat-sys-outline": "#747775",
+            "--mat-sys-surface": "#fff",
+        },
+        style_tokens_b={
+            "--mat-sys-surface": "#fff",
+            "--mat-sys-outline": "",
+            "--mat-sys-tertiary": "#146c2e",
+        },
+    )
+    wp_repeat = engine.evaluate_waypoint(
+        journey_name="triage",
+        waypoint_name="00_overview",
+        img_a=img,
+        img_b=img,
+        html_a="<div>A</div>",
+        html_b="<div>A</div>",
+        requests_a=[],
+        requests_b=[],
+        style_tokens_a={
+            "--mat-sys-surface": "#fff",
+            "--mat-sys-outline": "#747775",
+        },
+        style_tokens_b={
+            "--mat-sys-tertiary": "#146c2e",
+            "--mat-sys-surface": "#fff",
+        },
+    )
+
+    self.assertEqual(wp_first.verdict, "CHANGED")
+    self.assertEqual(
+        wp_first.style_tokens.added, {"--mat-sys-tertiary": "#146c2e"}
+    )
+    self.assertEqual(
+        wp_first.style_tokens.removed, {"--mat-sys-outline": "#747775"}
+    )
+    self.assertEqual(wp_first.style_tokens.changed, {})
+    self.assertEqual(wp_first.diff_hash, wp_repeat.diff_hash)
+    self.assertEqual(
+        wp_first.style_tokens.diff_digest, wp_repeat.style_tokens.diff_digest
+    )
+
+  def test_sxs_report_renders_style_token_diff_table_and_escapes_html(self):
+    """Verifies changed, added, and removed tokens render safely in HTML."""
+    engine = SxsDiffEngine(approved_manifest_path="")
+    img = _create_test_image((120, 120, 120))
+    wp = engine.evaluate_waypoint(
+        journey_name="triage",
+        waypoint_name="00_overview",
+        img_a=img,
+        img_b=img,
+        html_a="<div>Same</div>",
+        html_b="<div>Same</div>",
+        requests_a=[],
+        requests_b=[],
+        style_tokens_a={
+            "--mat-sys-primary": "#0b57d0",
+            "--mat-sys-outline": "#747775",
+            "--mat-sys-plain-font": "Roboto, sans-serif",
+            "--mat-sys-scrim": "rgba(0, 0, 0, 0.32)",
+            "--mat-sys-accent": "rgb(11 87 208 / 50%)",
+        },
+        style_tokens_b={
+            "--mat-sys-primary": "#1a73e8",
+            "--mat-sys-plain-font": "<script>alert(1)</script>",
+            "--mat-sys-scrim": "rgba(0, 0, 0, 0.5); background: url(x)",
+            "--mat-sys-accent": "rgb(26, 115, 232)",
+            "--mat-sys-tertiary": "#146c2e",
+        },
+    )
+    rendered = _render_report([wp])
+
+    self.assertIn(
+        "GM3 Style Token Divergence (4 changed, 1 added, 1 removed)", rendered
+    )
+    self.assertIn("<code>--mat-sys-primary</code>", rendered)
+    self.assertIn(
+        '<span class="token-swatch" style="background-color: #0b57d0;"></span>'
+        "<code>#0b57d0</code>",
+        rendered,
+    )
+    self.assertIn(
+        '<span class="token-swatch" style="background-color: #1a73e8;"></span>'
+        "<code>#1a73e8</code>",
+        rendered,
+    )
+    self.assertIn(
+        '<span class="token-swatch"'
+        ' style="background-color: rgba(0, 0, 0, 0.32);"></span>'
+        "<code>rgba(0, 0, 0, 0.32)</code>",
+        rendered,
+    )
+    self.assertIn(
+        '<span class="token-swatch"'
+        ' style="background-color: rgb(11 87 208 / 50%);"></span>'
+        "<code>rgb(11 87 208 / 50%)</code>",
+        rendered,
+    )
+    self.assertIn(
+        '<span class="token-swatch"'
+        ' style="background-color: rgb(26, 115, 232);"></span>'
+        "<code>rgb(26, 115, 232)</code>",
+        rendered,
+    )
+    # Malformed or injectable CSS color strings must never receive a swatch.
+    self.assertIn(
+        "<td><code>rgba(0, 0, 0, 0.5); background: url(x)</code></td>",
+        rendered,
+    )
+    self.assertIn("<code>--mat-sys-tertiary</code>", rendered)
+    self.assertIn("<code>--mat-sys-outline</code>", rendered)
+    self.assertIn("&lt;script&gt;alert(1)&lt;/script&gt;", rendered)
+    self.assertNotIn("<script>alert(1)</script>", rendered)
+    self.assertEqual(
+        wp.style_tokens.summary, "4 changed, 1 added, 1 removed"
+    )
+    self.assertEqual(StyleTokenDiff().summary, "")
+    self.assertEqual(
+        StyleTokenDiff(
+            has_changes=True,
+            changed={"--mat-sys-primary": ("#0b57d0", "#1a73e8")},
+            diff_digest="d",
+        ).summary,
+        "1 changed",
+    )
+    self.assertEqual(
+        StyleTokenDiff(
+            has_changes=True,
+            added={"--mat-sys-tertiary": "#146c2e"},
+            removed={"--mat-sys-outline": "#747775"},
+            diff_digest="d",
+        ).summary,
+        "1 added, 1 removed",
+    )
+    self.assertIn(
+        '<span class="token-badge token-badge-changed">Changed</span>',
+        rendered,
+    )
+    self.assertIn(
+        '<span class="token-badge token-badge-added">Added</span>',
+        rendered,
+    )
+    self.assertIn(
+        '<span class="token-badge token-badge-removed">Removed</span>',
+        rendered,
+    )
+    self.assertIn(
+        "Rendered Pages (style tokens changed; pixels within noise budget)",
+        rendered,
+    )
+    self.assertIn(
+        "visual, DOM, style token, or network deltas",
+        rendered,
+    )
+
+  def test_render_token_row_rejects_invalid_kind(self):
+    """Verifies _render_token_row rejects unknown token change kinds."""
+    bad_kind: Any = 'changed"><script>alert(1)</script>'
+    with self.assertRaisesRegex(ValueError, "Unsupported style token kind"):
+      sxs_report_generator._render_token_row(  # pylint: disable=protected-access
+          "--mat-sys-primary", bad_kind, "#000000", "#ffffff"
+      )
 
 
 if __name__ == "__main__":

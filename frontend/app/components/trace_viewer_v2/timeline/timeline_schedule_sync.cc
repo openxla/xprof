@@ -393,7 +393,7 @@ void Timeline::PopulateCounterSelectedScheduleDetails(
                          FormatCssHexColor(GetGroupAccentColor(group_index)));
   event_data.try_emplace(kEventSelectedStart, bundle);
   event_data.try_emplace(kEventSelectedDuration, 1.0);
-  event_data.try_emplace("counterValue", data.values[counter_index]);
+  event_data.try_emplace(kEventSelectedCounterValue, data.values[counter_index]);
   event_data.try_emplace("stepStartBundle", step_start_bundle);
   event_data.try_emplace("stepEndBundle",
                          std::max(step_start_bundle + 1.0, step_end_bundle));

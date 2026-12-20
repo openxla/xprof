@@ -3503,6 +3503,7 @@ void Timeline::ReleaseTimelineEntriesPreservingStateInternal(
   // `saved_selection_state_`, which holds the identity captured above for the
   // next `UpdateTimelineData()`.
   selected_event_index_ = -1;
+  ClearCounterSelection();
   hovered_event_index_ = -1;
   event_index_to_scroll_to_ = -1;
   dependencies_ = {};
@@ -4399,6 +4400,7 @@ bool Timeline::RestoreSavedFullOverview() {
          saved_selection_state_->has_dependencies);
     dependencies_ = {};
     SetSelectedEventIndex(-1);
+    ClearCounterSelection();
     event_index_to_scroll_to_ = -1;
     selected_event_indices_.clear();
     matching_event_indices_.clear();
@@ -4505,8 +4507,7 @@ void Timeline::ResetForNewDataset() {
 
   // Selection and hover.
   SetSelectedEventIndex(-1);
-  selected_group_index_ = -1;
-  selected_counter_index_ = -1;
+  ClearCounterSelection();
   selected_event_indices_.clear();
   selected_counter_points_.clear();
   hovered_event_index_ = -1;
@@ -6123,6 +6124,7 @@ void Timeline::RevealEvent(int event_index) {
     FlushObservedViewIfSettled();
   }
   SetSelectedEventIndex(event_index);
+  ClearCounterSelection();
   event_index_to_scroll_to_ = event_index;
   ExpandRelatedTracks(event_index);
 
@@ -6201,6 +6203,7 @@ void Timeline::ZoomEvent(int event_index) {
     FlushObservedViewIfSettled();
   }
   SetSelectedEventIndex(event_index);
+  ClearCounterSelection();
   event_index_to_scroll_to_ = event_index;
   ExpandRelatedTracks(event_index);
 
@@ -7108,11 +7111,9 @@ void Timeline::DrawEvent(int group_index, int event_index,
           selected_counter_points_.clear();
 
           if (selected_event_index_ != event_index || had_multi_selection) {
+            ClearCounterSelection();
             selected_group_index_ = group_index;
             SetSelectedEventIndex(event_index);
-            // Deselect any selected counter event.
-            selected_counter_index_ = -1;
-            selected_counter_bundle_ = -1;
 
             EmitEventSelected(event_index);
           }
@@ -7438,7 +7439,8 @@ void Timeline::DrawCounterTooltip(int group_index, const CounterData& data,
                                          !selected_counter_points_.empty();
         selected_event_indices_.clear();
         selected_counter_points_.clear();
-        if (selected_group_index_ != group_index ||
+        if (selected_event_index_ != -1 ||
+            selected_group_index_ != group_index ||
             selected_counter_index_ != static_cast<int>(index) ||
             (!event_tooltip_enabled_ &&
              selected_counter_bundle_ != clicked_bundle) ||
@@ -7461,6 +7463,22 @@ void Timeline::DrawCounterTooltip(int group_index, const CounterData& data,
             PopulateCounterSelectedScheduleDetails(
                 group_index, index, static_cast<Microseconds>(clicked_bundle),
                 event_data);
+          } else {
+            const Microseconds sample_ts = data.timestamps[index];
+            event_data.try_emplace(kEventSelectedIsCounter, true);
+            event_data.try_emplace(kEventSelectedStart, sample_ts);
+            event_data.try_emplace(
+                kEventSelectedStartFormatted,
+                FormatRulerLabel(sample_ts, /*tick_interval=*/0.0));
+            event_data.try_emplace(kEventSelectedDuration, 0.0);
+            event_data.try_emplace(kEventSelectedDurationFormatted,
+                                   FormatDuration(0.0, time_axis_unit_));
+            event_data.try_emplace(
+                kEventSelectedPid,
+                static_cast<double>(timeline_data_.groups[group_index].pid));
+            event_data.try_emplace(kEventSelectedCounterValue, val);
+            event_data.try_emplace(kEventSelectedCounterValueFormatted,
+                                   FormatCounterValue(val, data.unit));
           }
 
           event_callback_(kEventSelected, event_data);
@@ -7498,8 +7516,10 @@ void Timeline::DrawCounterTrack(int group_index, const CounterData& data,
   // draw solid bars in the default counter color.
   const CounterTrackColors* const colors = GetCounterTrackColors(group_index);
 
-  // If all counter values are the same, draw a 1px thin rectangle
-  // at the base to avoid division by zero.
+  const float y_ratio = value_range > 0.0 ? (height / value_range) : 0.0f;
+
+  // If all counter values are the same, draw a 1px thin rectangle at the base
+  // instead of bars, while still allowing selection dots and tooltip clicks.
   if (value_range == 0) {
     const Pixel y = y_base - 1.0f;
     const Pixel x_start =
@@ -7509,82 +7529,79 @@ void Timeline::DrawCounterTrack(int group_index, const CounterData& data,
     draw_list->AddRectFilled(
         ImVec2(x_start, y), ImVec2(x_end, y_base),
         colors != nullptr ? colors->stroke : kCounterTrackColor);
-    return;
-  }
+  } else {
+    CounterBarPainter painter(draw_list, colors, y_base, height);
 
-  const float y_ratio = height / value_range;
+    // Bars outside of the clip rect are not visible, so they are skipped.
+    const Pixel clip_left = draw_list->GetClipRectMin().x;
+    const Pixel clip_right = draw_list->GetClipRectMax().x;
 
-  CounterBarPainter painter(draw_list, colors, y_base, height);
+    const Microseconds vis_start = visible_range().start();
+    const Microseconds vis_end = visible_range().end();
 
-  // Bars outside of the clip rect are not visible, so they are skipped.
-  const Pixel clip_left = draw_list->GetClipRectMin().x;
-  const Pixel clip_right = draw_list->GetClipRectMax().x;
+    const std::vector<Microseconds>::const_iterator it_start =
+        absl::c_lower_bound(data.timestamps, vis_start);
+    const size_t start_idx =
+        (it_start == data.timestamps.begin())
+            ? 0
+            : static_cast<size_t>(it_start - data.timestamps.begin() - 1);
 
-  const Microseconds vis_start = visible_range().start();
-  const Microseconds vis_end = visible_range().end();
+    const std::vector<Microseconds>::const_iterator it_end =
+        absl::c_upper_bound(data.timestamps, vis_end);
+    const size_t end_idx =
+        std::min(static_cast<size_t>(it_end - data.timestamps.begin()) + 1,
+                 data.timestamps.size() - 1);
 
-  const std::vector<Microseconds>::const_iterator it_start =
-      absl::c_lower_bound(data.timestamps, vis_start);
-  const size_t start_idx =
-      (it_start == data.timestamps.begin())
-          ? 0
-          : static_cast<size_t>(it_start - data.timestamps.begin() - 1);
+    constexpr Pixel kCounterMinBarWidthPx = 1.0f;
+    Pixel pending_x1 = 0.0f;
+    Pixel pending_x2 = 0.0f;
+    Pixel pending_min_y = y_base;
+    bool has_pending = false;
 
-  const std::vector<Microseconds>::const_iterator it_end =
-      absl::c_upper_bound(data.timestamps, vis_end);
-  const size_t end_idx =
-      std::min(static_cast<size_t>(it_end - data.timestamps.begin()) + 1,
-               data.timestamps.size() - 1);
+    for (size_t i = start_idx; i < end_idx; ++i) {
+      Pixel x1 = TimeToScreenX(data.timestamps[i], pos.x, px_per_time_unit_val);
+      Pixel x2 =
+          TimeToScreenX(data.timestamps[i + 1], pos.x, px_per_time_unit_val);
+      if (x2 < clip_left) continue;
+      if (x1 > clip_right) break;
+      const Pixel y = ComputeCounterValueY(data.values[i], data.min_value,
+                                           pos.y, height, y_ratio);
 
-  constexpr Pixel kCounterMinBarWidthPx = 1.0f;
-  Pixel pending_x1 = 0.0f;
-  Pixel pending_x2 = 0.0f;
-  Pixel pending_min_y = y_base;
-  bool has_pending = false;
-
-  for (size_t i = start_idx; i < end_idx; ++i) {
-    Pixel x1 = TimeToScreenX(data.timestamps[i], pos.x, px_per_time_unit_val);
-    Pixel x2 =
-        TimeToScreenX(data.timestamps[i + 1], pos.x, px_per_time_unit_val);
-    if (x2 < clip_left) continue;
-    if (x1 > clip_right) break;
-    const Pixel y = ComputeCounterValueY(data.values[i], data.min_value, pos.y,
-                                         height, y_ratio);
-
-    if (x2 - x1 < kCounterMinBarWidthPx) {
-      if (has_pending && x1 < pending_x1 + kCounterMinBarWidthPx) {
-        pending_x2 = std::max(pending_x2, x2);
-        pending_min_y = std::min(pending_min_y, y);
-      } else {
-        if (has_pending) {
-          painter.DrawBar(pending_x1, pending_x2, pending_min_y);
+      if (x2 - x1 < kCounterMinBarWidthPx) {
+        if (has_pending && x1 < pending_x1 + kCounterMinBarWidthPx) {
+          pending_x2 = std::max(pending_x2, x2);
+          pending_min_y = std::min(pending_min_y, y);
+        } else {
+          if (has_pending) {
+            painter.DrawBar(pending_x1, pending_x2, pending_min_y);
+          }
+          pending_x1 = x1;
+          pending_x2 = x1 + kCounterMinBarWidthPx;
+          pending_min_y = y;
+          has_pending = true;
         }
-        pending_x1 = x1;
-        pending_x2 = x1 + kCounterMinBarWidthPx;
-        pending_min_y = y;
-        has_pending = true;
+        continue;
       }
-      continue;
-    }
 
+      if (has_pending) {
+        painter.DrawBar(pending_x1, pending_x2, pending_min_y);
+        has_pending = false;
+      }
+
+      painter.DrawBar(x1, x2, y);
+    }
     if (has_pending) {
       painter.DrawBar(pending_x1, pending_x2, pending_min_y);
-      has_pending = false;
     }
 
-    painter.DrawBar(x1, x2, y);
-  }
-  if (has_pending) {
-    painter.DrawBar(pending_x1, pending_x2, pending_min_y);
-  }
-
-  // For the last point, draw a 1px wide bar to show its value.
-  if (!data.timestamps.empty()) {
-    Pixel x =
-        TimeToScreenX(data.timestamps.back(), pos.x, px_per_time_unit_val);
-    const Pixel y = ComputeCounterValueY(data.values.back(), data.min_value,
-                                         pos.y, height, y_ratio);
-    painter.DrawBar(x, x + 1.0f, y);
+    // For the last point, draw a 1px wide bar to show its value.
+    if (!data.timestamps.empty()) {
+      Pixel x =
+          TimeToScreenX(data.timestamps.back(), pos.x, px_per_time_unit_val);
+      const Pixel y = ComputeCounterValueY(data.values.back(), data.min_value,
+                                           pos.y, height, y_ratio);
+      painter.DrawBar(x, x + 1.0f, y);
+    }
   }
 
   // Draw selected points from rectangle selection.
@@ -9172,9 +9189,7 @@ void Timeline::HandleEventDeselection() {
     if (is_click) {
       if (has_single_selection) {
         SetSelectedEventIndex(-1);
-        selected_group_index_ = -1;
-        selected_counter_index_ = -1;
-        selected_counter_bundle_ = -1;
+        ClearCounterSelection();
 
         EventData event_data;
         event_data.try_emplace(kEventSelectedIndex, -1);
@@ -10428,9 +10443,7 @@ void Timeline::FindSelectedEvents(const ImRect& selection_rect) {
   selected_event_indices_.reserve(total_events);
   selected_counter_points_.clear();
   SetSelectedEventIndex(-1);
-  selected_group_index_ = -1;
-  selected_counter_index_ = -1;
-  selected_counter_bundle_ = -1;
+  ClearCounterSelection();
 
   const ImRect timeline_area = GetTimelineArea();
   const Pixel screen_x_offset = timeline_area.Min.x;

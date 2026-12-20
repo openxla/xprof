@@ -2338,6 +2338,11 @@ class Timeline {
     selected_event_index_ = index;
     saved_selection_state_.reset();
   }
+  void ClearCounterSelection() {
+    selected_group_index_ = -1;
+    selected_counter_index_ = -1;
+    selected_counter_bundle_ = -1;
+  }
   void CaptureSelectionStateIfNeeded();
 
   void NavigateToSearchResult(const SearchResult& result);

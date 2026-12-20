@@ -404,6 +404,9 @@ export declare interface EntrySelectedEventDetail {
   trackName?: string;
   inboundFlows?: FlowEventDetail[];
   outboundFlows?: FlowEventDetail[];
+  isCounter?: boolean;
+  counterValue?: number;
+  counterValueFormatted?: string;
 }
 
 // Type guard for the 'EntrySelected' custom event.
@@ -451,6 +454,9 @@ export interface SelectedEvent {
   source?: string;
   inboundFlows?: FlowEventDetail[];
   outboundFlows?: FlowEventDetail[];
+  isCounter?: boolean;
+  counterValue?: number;
+  counterValueFormatted?: string;
   /**
    * The event as returned by the backend event details response, rendered as
    * is in the details panel.
@@ -2099,11 +2105,37 @@ export class TraceViewerContainer
     } else if (event.ts !== undefined) {
       fields.push(['ts', event.ts]);
     }
-    if (typeof event.dur === 'number') {
+    if (typeof event.dur === 'number' && !event.isCounter) {
       const {value, unit} = splitTimeUs(event.dur);
       fields.push([`dur (${unit})`, value]);
-    } else if (event.dur !== undefined) {
+    } else if (event.dur !== undefined && !event.isCounter) {
       fields.push(['dur', event.dur]);
+    }
+    if (event.counterValueFormatted !== undefined) {
+      const match = event.counterValueFormatted.match(
+        /^\s*([+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?)\s*(.*?)\s*$/,
+      );
+      const parsedNum = match ? Number(match[1]) : Number.NaN;
+      if (match && Number.isFinite(parsedNum)) {
+        const unit = match[2];
+        if (unit) {
+          fields.push([`value (${unit})`, parsedNum]);
+        } else {
+          const numericValue =
+            typeof event.counterValue === 'number' &&
+            Number.isFinite(event.counterValue)
+              ? event.counterValue
+              : parsedNum;
+          fields.push(['value', numericValue]);
+        }
+      } else {
+        fields.push(['value', event.counterValueFormatted]);
+      }
+    } else if (
+      typeof event.counterValue === 'number' &&
+      Number.isFinite(event.counterValue)
+    ) {
+      fields.push(['value', event.counterValue]);
     }
     fields.push(['ph', event.ph]);
 
@@ -2392,8 +2424,10 @@ export class TraceViewerContainer
     this.resolvedOperandNames = undefined;
     this.resolvedConsumerNames = undefined;
     this.updateSearchResultCountText();
+    const isCounterSelection = e.detail.isCounter === true;
+    const isValidSelection = e.detail.eventIndex !== -1 || isCounterSelection;
     this.hasSelectedEvent = e.detail.eventIndex !== -1;
-    if (e.detail.eventIndex === -1) {
+    if (!isValidSelection) {
       this.eventSelected.emit(null);
     } else {
       this.eventSelected.emit(e.detail);

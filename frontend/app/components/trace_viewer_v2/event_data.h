@@ -43,6 +43,10 @@ inline constexpr absl::string_view kEventSelectedTrackName = "trackName";
 inline constexpr absl::string_view kEventSelectedInboundFlows = "inboundFlows";
 inline constexpr absl::string_view kEventSelectedOutboundFlows =
     "outboundFlows";
+inline constexpr absl::string_view kEventSelectedIsCounter = "isCounter";
+inline constexpr absl::string_view kEventSelectedCounterValue = "counterValue";
+inline constexpr absl::string_view kEventSelectedCounterValueFormatted =
+    "counterValueFormatted";
 
 // Constants for fetch data event.
 inline constexpr absl::string_view kFetchData = "fetch_data";

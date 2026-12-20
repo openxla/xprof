@@ -1254,7 +1254,11 @@ export class TraceViewer implements OnInit, AfterViewInit, OnDestroy {
 
   // START Trace Viewer V2 WASM App Methods
 
+  /** Monotonic token incremented on every selection change to drop stale args RPCs. */
+  private selectionToken = 0;
+
   onEventSelected(event: EntrySelectedEventDetail | null) {
+    this.selectionToken += 1;
     if (!event) {
       this.selectedEvent = null;
       this.selectedEventProperties = [];
@@ -1283,22 +1287,37 @@ export class TraceViewer implements OnInit, AfterViewInit, OnDestroy {
     this.selectedEvent = {
       eventIndex: event.eventIndex,
       name,
+      ...(event.isCounter ? {ph: 'C'} : {}),
       pid,
       ts: startUs,
-      dur: durationUs,
+      dur: event.isCounter ? undefined : durationUs,
       startUs,
-      durationUs,
+      durationUs: event.isCounter ? undefined : durationUs,
       startUsFormatted,
-      durationUsFormatted,
+      durationUsFormatted: event.isCounter ? undefined : durationUsFormatted,
       trackName,
       inboundFlows: event.inboundFlows,
       outboundFlows: event.outboundFlows,
       hloModule: hloModuleName,
       hloOpName,
+      isCounter: event.isCounter,
+      counterValue: event.counterValue,
+      counterValueFormatted: event.counterValueFormatted,
     };
 
     const properties: SelectedEventProperty[] = [];
     properties.push({property: 'Name', value: name});
+    if (event.isCounter) {
+      properties.push({property: 'Timestamp', value: startUsFormatted});
+      if (event.counterValueFormatted !== undefined) {
+        properties.push({
+          property: 'Value',
+          value: event.counterValueFormatted,
+        });
+      }
+      this.selectedEventProperties = properties;
+      return;
+    }
     properties.push({property: 'Start Time', value: startUsFormatted});
     properties.push({property: 'Duration', value: durationUsFormatted});
     if (hloModuleName) {
@@ -1352,6 +1371,7 @@ export class TraceViewer implements OnInit, AfterViewInit, OnDestroy {
   }
 
   onEventsSelected(event: EventsSelectedEventDetail | null) {
+    this.selectionToken += 1;
     if (!event) {
       this.selectedEvent = null;
       this.selectedEventProperties = [];
@@ -1490,6 +1510,7 @@ export class TraceViewer implements OnInit, AfterViewInit, OnDestroy {
       host = this.getCurrentHost();
     }
 
+    const requestToken = this.selectionToken;
     this.dataService
       .getData(
         this.navigationEvent.run ?? '',
@@ -1502,7 +1523,9 @@ export class TraceViewer implements OnInit, AfterViewInit, OnDestroy {
         const details = parseEventDetails(data as TraceData | null);
         if (details) {
           this.eventArgsCache.set(cacheKey, details);
-          this.applyEventDetails(details);
+          if (requestToken === this.selectionToken) {
+            this.applyEventDetails(details);
+          }
         }
       });
   }

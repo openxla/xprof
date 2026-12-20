@@ -6121,6 +6121,138 @@ TEST_F(RealTimelineImGuiFixture, ClickCounterEventSetsSelectionIndices) {
   EXPECT_EQ(timeline_.selected_counter_index(), 1);
 }
 
+TEST_F(RealTimelineImGuiFixture, ClickCounterEventEmitsCounterSampleDetails) {
+  EventData received;
+  int received_count = 0;
+  timeline_.set_event_callback(
+      [&](absl::string_view type, const EventData& data) {
+        if (type == kEventSelected) {
+          received = data;
+          ++received_count;
+        }
+      });
+
+  FlameChartTimelineData data;
+  data.groups.push_back({.type = Group::Type::kCounter,
+                         .name = "HBM Usage",
+                         .start_level = 0,
+                         .nesting_level = 0,
+                         .expanded = true,
+                         .pid = 7});
+  CounterData counter_data;
+  counter_data.timestamps = {10.0, 20.0, 30.0};
+  counter_data.values = {0.0, 1024.0, 512.0};
+  counter_data.min_value = 0.0;
+  counter_data.max_value = 1024.0;
+  counter_data.unit = CounterUnit::kBytes;
+  data.counter_data_by_group_index[0] = std::move(counter_data);
+
+  timeline_.SetTimelineData(std::move(data));
+  timeline_.SetVisibleRange({0.0, 100.0});
+
+  ImGui::NewFrame();
+  timeline_.Draw();
+  ImGuiWindow* counter_window = nullptr;
+  for (ImGuiWindow* w : ImGui::GetCurrentContext()->Windows) {
+    if (absl::StrContains(w->Name, "TimelineChild_HBM Usage_0")) {
+      counter_window = w;
+      break;
+    }
+  }
+  ASSERT_NE(counter_window, nullptr);
+  ImVec2 target_pos = counter_window->Pos;
+  target_pos.x += counter_window->Size.x * 0.25f;
+  target_pos.y += counter_window->Size.y * 0.5f;
+  ImGui::EndFrame();
+
+  ImGui::GetIO().MousePos = target_pos;
+  ImGui::GetIO().MouseDown[0] = true;
+  SimulateFrame();
+  ImGui::GetIO().MouseDown[0] = false;
+  SimulateFrame();
+
+  ASSERT_EQ(received_count, 1);
+  EXPECT_EQ(std::any_cast<int>(received.at(std::string(kEventSelectedIndex))),
+            -1);
+  EXPECT_TRUE(
+      std::any_cast<bool>(received.at(std::string(kEventSelectedIsCounter))));
+  EXPECT_DOUBLE_EQ(
+      std::any_cast<double>(received.at(std::string(kEventSelectedStart))),
+      20.0);
+  EXPECT_DOUBLE_EQ(std::any_cast<double>(
+                       received.at(std::string(kEventSelectedCounterValue))),
+                   1024.0);
+  EXPECT_EQ(std::any_cast<std::string>(
+                received.at(std::string(kEventSelectedCounterValueFormatted))),
+            "1.0\xC2\xA0KiB");
+  EXPECT_DOUBLE_EQ(
+      std::any_cast<double>(received.at(std::string(kEventSelectedPid))), 7.0);
+}
+
+TEST_F(RealTimelineImGuiFixture,
+       ClickConstantValueCounterEventEmitsCounterSampleDetails) {
+  EventData received;
+  int received_count = 0;
+  timeline_.set_event_callback(
+      [&](absl::string_view type, const EventData& data) {
+        if (type == kEventSelected) {
+          received = data;
+          ++received_count;
+        }
+      });
+
+  FlameChartTimelineData data;
+  data.groups.push_back({.type = Group::Type::kCounter,
+                         .name = "Flat Counter",
+                         .start_level = 0,
+                         .nesting_level = 0,
+                         .expanded = true,
+                         .pid = 3});
+  CounterData counter_data;
+  counter_data.timestamps = {10.0, 20.0, 30.0};
+  counter_data.values = {5.0, 5.0, 5.0};
+  counter_data.min_value = 5.0;
+  counter_data.max_value = 5.0;
+  data.counter_data_by_group_index[0] = std::move(counter_data);
+
+  timeline_.SetTimelineData(std::move(data));
+  timeline_.SetVisibleRange({0.0, 100.0});
+
+  ImGui::NewFrame();
+  timeline_.Draw();
+  ImGuiWindow* counter_window = nullptr;
+  for (ImGuiWindow* w : ImGui::GetCurrentContext()->Windows) {
+    if (absl::StrContains(w->Name, "TimelineChild_Flat Counter_0")) {
+      counter_window = w;
+      break;
+    }
+  }
+  ASSERT_NE(counter_window, nullptr);
+  ImVec2 target_pos = counter_window->Pos;
+  target_pos.x += counter_window->Size.x * 0.25f;
+  target_pos.y += counter_window->Size.y * 0.5f;
+  ImGui::EndFrame();
+
+  ImGui::GetIO().MousePos = target_pos;
+  ImGui::GetIO().MouseDown[0] = true;
+  SimulateFrame();
+  ImGui::GetIO().MouseDown[0] = false;
+  SimulateFrame();
+
+  ASSERT_EQ(received_count, 1);
+  EXPECT_EQ(timeline_.selected_counter_index(), 1);
+  EXPECT_TRUE(
+      std::any_cast<bool>(received.at(std::string(kEventSelectedIsCounter))));
+  EXPECT_DOUBLE_EQ(
+      std::any_cast<double>(received.at(std::string(kEventSelectedStart))),
+      20.0);
+  EXPECT_DOUBLE_EQ(std::any_cast<double>(
+                       received.at(std::string(kEventSelectedCounterValue))),
+                   5.0);
+  EXPECT_DOUBLE_EQ(
+      std::any_cast<double>(received.at(std::string(kEventSelectedPid))), 3.0);
+}
+
 TEST_F(RealTimelineImGuiFixture, ClickEmptyAreaClearsSelectionIndices) {
   FlameChartTimelineData data;
   data.groups.push_back({.name = "Group 1",

@@ -248,6 +248,7 @@
               [focusComposerRequest]="composerFocusRequest"
               [anchor]="commentAnchor"
               [getCurrentViewRange]="getCurrentViewRangeFn"
+              [isCanvasAnchorActive]="isCanvasAnchorActiveFn"
               (locateAnnotation)="locateAnnotation($event)"
               (deleteAnnotation)="onDeleteAnnotation($event)"
               (resolveAnnotation)="onResolveAnnotation($event)"
@@ -273,6 +274,28 @@
             (selectEvent)="onMinimapSelectEvent($event)">
           </kernel-minimap>
           <canvas class="emscripten" id="canvas" oncontextmenu="event.preventDefault()" (mousedown)="blurActiveElement($event)"></canvas>
+          <div
+            *ngIf="canvasLabelEditor as editor"
+            class="canvas-label-editor"
+            [class.bookmark]="editor.anchor.kind === 'bookmark'"
+            [style.left.px]="editor.leftPx"
+            [style.top.px]="editor.topPx"
+            (mousedown)="$event.stopPropagation()">
+            <textarea
+              class="canvas-label-editor-input"
+              rows="1"
+              placeholder="Add note..."
+              aria-label="Edit annotation note"
+              [(ngModel)]="editor.text"
+              (keydown)="onCanvasLabelEditorKeydown($event)"
+              (blur)="commitCanvasLabelEdit()"></textarea>
+            <span
+              *ngIf="editor.saveFailed"
+              class="canvas-label-editor-error"
+              role="alert">
+              Could not save note in this browser.
+            </span>
+          </div>
           <!-- The host can overlay the timeline, e.g. with a tooltip. -->
           <ng-content select="[canvasOverlay]"></ng-content>
           <timeline-player *ngIf="enableTimelinePlayer" (play)="onPlay()" (pause)="onPause()" (seek)="onSeek($event)" (speedChange)="onSpeedChange($event)" style="flex-shrink: 0;"></timeline-player>

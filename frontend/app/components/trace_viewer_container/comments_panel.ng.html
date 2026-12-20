@@ -119,7 +119,7 @@
               mat-icon-button
               class="comments-icon-btn"
               type="button"
-              (click)="deletingId.set(thread.id)"
+              (click)="startDelete(thread)"
               matTooltip="Delete"
               aria-label="Delete annotation">
               <mat-icon aria-hidden="true">delete_outline</mat-icon>
@@ -167,8 +167,55 @@
             }
           }
 
-          @if (thread.text) {
-            <div class="comments-text">{{thread.text}}</div>
+          @if (editingId() === thread.id) {
+            <div class="comments-reply-box">
+              <textarea
+                class="comments-reply-input comments-edit-note-input"
+                rows="2"
+                placeholder="Add a note..."
+                aria-label="Edit note"
+                [ngModel]="editText()"
+                (ngModelChange)="editText.set($event)"
+                (keydown.enter)="onEditNoteEnter($event, thread)"
+                (keydown.escape)="onEditNoteEscape($event, thread)"></textarea>
+              <button
+                mat-button
+                class="comments-cancel-btn"
+                type="button"
+                (click)="cancelEditNote(thread.id)">
+                Cancel
+              </button>
+              <button
+                mat-flat-button
+                class="comments-send-btn"
+                type="button"
+                [disabled]="!canSaveEditNote(thread)"
+                (click)="saveEditNote(thread)">
+                Save
+              </button>
+            </div>
+          } @else if (thread.text) {
+            <div class="comments-text-row">
+              <div class="comments-text">{{thread.text}}</div>
+              <button
+                mat-icon-button
+                class="comments-edit-note-btn"
+                [attr.data-thread-id]="thread.id"
+                type="button"
+                matTooltip="Edit note"
+                aria-label="Edit note"
+                (click)="startEditNote(thread)">
+                <mat-icon aria-hidden="true">edit_note</mat-icon>
+              </button>
+            </div>
+          } @else {
+            <button
+              class="comments-add-note-btn"
+              [attr.data-thread-id]="thread.id"
+              type="button"
+              (click)="startEditNote(thread)">
+              + Add note...
+            </button>
           }
 
           @for (reply of thread.replies; track reply.id) {

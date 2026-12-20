@@ -245,11 +245,13 @@
               [sessionId]="commentsSessionId"
               [revision]="annotationsRevision"
               [bookmarksEnabled]="bookmarksEnabled"
+              [focusComposerRequest]="composerFocusRequest"
               [anchor]="commentAnchor"
               [getCurrentViewRange]="getCurrentViewRangeFn"
               (locateAnnotation)="locateAnnotation($event)"
               (deleteAnnotation)="onDeleteAnnotation($event)"
               (resolveAnnotation)="onResolveAnnotation($event)"
+              (commentPosted)="clearCommentAnchorOverride()"
               (openCountChange)="setOpenCommentCount($event)"
               (closePanel)="activeRightSidePanelTabChange.emit(null)">
             </comments-panel>
@@ -432,6 +434,16 @@
                           (keydown.space)="navigateToFlowEvent(flow, $event)">
                           {{flow.name}}<span *ngIf="flow.startUsFormatted" class="flow-event-timestamp"> ({{flow.startUsFormatted}})</span>
                         </span>
+                        <button
+                          *ngIf="rightSidePanelEnabled && commentsSessionId"
+                          type="button"
+                          xprofButtonKeyboardActivation
+                          class="annotate-row-btn"
+                          matTooltip="Annotate this flow"
+                          [attr.aria-label]="'Annotate incoming flow ' + flow.name"
+                          (click)="annotateFlow(flow, 'incoming', $event)">
+                          <mat-icon aria-hidden="true">add_comment</mat-icon>
+                        </button>
                       </div>
                       <div class="detail-row flow-event-row flow-event-overflow" *ngIf="inboundOverflowCount > 0">
                         <span class="detail-label"></span>
@@ -449,6 +461,16 @@
                           (keydown.space)="navigateToFlowEvent(flow, $event)">
                           {{flow.name}}<span *ngIf="flow.startUsFormatted" class="flow-event-timestamp"> ({{flow.startUsFormatted}})</span>
                         </span>
+                        <button
+                          *ngIf="rightSidePanelEnabled && commentsSessionId"
+                          type="button"
+                          xprofButtonKeyboardActivation
+                          class="annotate-row-btn"
+                          matTooltip="Annotate this flow"
+                          [attr.aria-label]="'Annotate outgoing flow ' + flow.name"
+                          (click)="annotateFlow(flow, 'outgoing', $event)">
+                          <mat-icon aria-hidden="true">add_comment</mat-icon>
+                        </button>
                       </div>
                       <div class="detail-row flow-event-row flow-event-overflow" *ngIf="outboundOverflowCount > 0">
                         <span class="detail-label"></span>

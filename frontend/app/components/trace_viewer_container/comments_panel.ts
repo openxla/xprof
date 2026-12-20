@@ -27,6 +27,7 @@ import {
   input,
   linkedSignal,
   output,
+  untracked,
   viewChild,
 } from '@angular/core';
 import {FormsModule} from '@angular/forms';
@@ -910,6 +911,8 @@ export class CommentsPanel {
   readonly revision = input(0);
   /** Whether the bookmarks feature flag is enabled (controls empty-state hint). */
   readonly bookmarksEnabled = input(false);
+  /** Monotonic counter bumped when the host wants to focus the composer. */
+  readonly focusComposerRequest = input(0);
   /** What a new comment is anchored to, or null for the trace view itself. */
   readonly anchor = input<CommentAnchor | null>(null);
   /** Returns the current visible time range when posting with no selection. */
@@ -930,6 +933,8 @@ export class CommentsPanel {
     readonly resolved: boolean;
   }>();
   readonly openCountChange = output<number>();
+  /** Emits right after a new annotation is posted from the composer. */
+  readonly commentPosted = output<void>();
   readonly closePanel = output<void>();
 
   protected readonly comments = linkedSignal<readonly CommentThread[]>(() => {
@@ -984,6 +989,8 @@ export class CommentsPanel {
     },
   );
 
+  private readonly composerInput =
+    viewChild<ElementRef<HTMLTextAreaElement>>('composerInput');
   private readonly replyInput =
     viewChild<ElementRef<HTMLInputElement>>('replyInput');
   private readonly host = inject<ElementRef<HTMLElement>>(ElementRef);
@@ -994,6 +1001,32 @@ export class CommentsPanel {
     // timeline keyboard shortcuts.
     effect(() => {
       this.replyInput()?.nativeElement.focus();
+    });
+    // Move focus into the composer whenever the host opens Annotations for a
+    // specific anchor (flow, detail field, or JSON selection).
+    effect(() => {
+      const req = this.focusComposerRequest();
+      if (req <= 0) return;
+      const focusComposer = (el: HTMLTextAreaElement | undefined) => {
+        if (!el) return;
+        // Avoid horizontal scroll while MatDrawer is still translated off-screen.
+        el.focus({preventScroll: true});
+        const body = this.host.nativeElement.querySelector(
+          '.comments-body',
+        ) as HTMLElement | null;
+        if (body) body.scrollTop = 0;
+      };
+      const existing = untracked(() => this.composerInput()?.nativeElement);
+      if (existing) {
+        focusComposer(existing);
+        return;
+      }
+      afterNextRender(
+        () => {
+          focusComposer(this.composerInput()?.nativeElement);
+        },
+        {injector: this.injector},
+      );
     });
     // Clear open delete/reply prompts if an external revision removed their
     // thread (preventing stale prompts from attaching to a reused thread ID).
@@ -1081,6 +1114,7 @@ export class CommentsPanel {
       },
       ...current,
     ]);
+    this.commentPosted.emit();
   }
 
   protected readonly visibleCommentItems = computed(() =>

@@ -53,7 +53,9 @@ import {
 import {
   type AnnotationAnchor,
   type CommentAnchor,
+  type CommentAnchorEvent,
   CommentsPanel,
+  formatAnnotationLabel,
   getThreadAnchor,
   loadOpenCommentCount,
   loadStoredComments,
@@ -1108,6 +1110,60 @@ export class TraceViewerContainer
       );
   }
 
+  protected composerFocusRequest = 0;
+  private commentAnchorOverride: CommentAnchor | null = null;
+
+  /**
+   * Opens the Annotations tab pre-anchored to `anchor` and requests composer
+   * focus.
+   */
+  protected openAnnotationsWithAnchor(anchor: AnnotationAnchor): void {
+    this.commentAnchorOverride = {
+      label: formatAnnotationLabel(anchor),
+      annotation: anchor,
+    };
+    this.commentAnchor = this.commentAnchorOverride;
+    this.composerFocusRequest += 1;
+    if (this.activeRightSidePanelTab !== COMMENTS_TAB_ID) {
+      this.activeRightSidePanelTabChange.emit(COMMENTS_TAB_ID);
+    }
+    this.cdRef.markForCheck();
+  }
+
+  /** Resets any explicit sub-event anchor override back to the selected event. */
+  protected clearCommentAnchorOverride(): void {
+    if (!this.commentAnchorOverride) return;
+    this.commentAnchorOverride = null;
+    this.commentAnchor = toCommentAnchor(this.selectedEvent);
+    this.cdRef.markForCheck();
+  }
+
+  /**
+   * Opens the Annotations panel anchored to an incoming or outgoing flow row
+   * of the currently selected event.
+   */
+  annotateFlow(
+    flow: FlowEventDetail,
+    direction: 'incoming' | 'outgoing',
+    event?: Event,
+  ): void {
+    event?.preventDefault();
+    event?.stopPropagation();
+    const current = toCommentAnchor(this.selectedEvent)?.event;
+    if (!current) return;
+    const peer: CommentAnchorEvent = {
+      name: flow.name,
+      startUs: flow.startUs,
+      durationUs: flow.durationUs,
+      ...(flow.pid !== undefined ? {pid: flow.pid} : {}),
+    };
+    const anchor: AnnotationAnchor =
+      direction === 'incoming'
+        ? {kind: 'flow', direction, fromEvent: peer, toEvent: current}
+        : {kind: 'flow', direction, fromEvent: current, toEvent: peer};
+    this.openAnnotationsWithAnchor(anchor);
+  }
+
   /**
    * Selects the timeline event with the given name and time and brings it into
    * view. The event is identified by name and time, not by index, because its
@@ -1756,6 +1812,16 @@ export class TraceViewerContainer
         // IDLE before painting its annotations onto the canvas.
         this.datasetReadyForAnnotationRestore = false;
       }
+      if (
+        changes['commentsSessionId'] ||
+        !this.rightSidePanelEnabled ||
+        (changes['activeRightSidePanelTab']?.previousValue ===
+          COMMENTS_TAB_ID &&
+          this.activeRightSidePanelTab !== COMMENTS_TAB_ID)
+      ) {
+        this.composerFocusRequest = 0;
+        this.clearCommentAnchorOverride();
+      }
       // Comments are only read from storage while the panel is enabled.
       this.setOpenCommentCount(
         this.rightSidePanelEnabled
@@ -1767,9 +1833,13 @@ export class TraceViewerContainer
       }
     }
     if (changes['selectedEvent']) {
-      this.commentAnchor = toCommentAnchor(this.selectedEvent);
       const prevId = getSelectedEventId(changes['selectedEvent'].previousValue);
       const currId = getSelectedEventId(changes['selectedEvent'].currentValue);
+      if (currId === undefined || currId !== prevId) {
+        this.commentAnchorOverride = null;
+      }
+      this.commentAnchor =
+        this.commentAnchorOverride ?? toCommentAnchor(this.selectedEvent);
       if (currId !== undefined && currId !== prevId) {
         this.isHloTextCollapsed = true;
         this.isStackTraceCollapsed = true;

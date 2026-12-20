@@ -47,10 +47,12 @@ import pytest
 
 from tests.ui.conftest import BrowserErrors
 from tests.ui.conftest import dump_failure_artifacts_for_page
+from tests.ui.journey_capture import block_external_fonts
 from tests.ui.journey_capture import capture_waypoint
 from tests.ui.journey_capture import NetworkRecorder
 from tests.ui.journey_capture import settled_tool_url_pattern
 from tests.ui.journey_capture import WaypointCapture
+from tests.ui.sxs_diff_engine import is_empty_session_fixture
 from tests.ui.sxs_diff_engine import make_run_resolver
 from tests.ui.sxs_diff_engine import resolve_profile_logdir
 from tests.ui.sxs_diff_engine import resolve_scenario_runs
@@ -59,11 +61,22 @@ from tests.ui.sxs_diff_engine import waypoint_names
 from tests.ui.sxs_diff_engine import WaypointDiff
 from tests.ui.sxs_report_generator import generate_sxs_html_report
 from tests.ui.sxs_report_generator import publish_report_artifact
+from tests.ui.sxs_report_generator import SHARD_DIR_ENV
+from tests.ui.sxs_report_generator import write_journey_shard
+from tests.ui.test_user_journeys import ActionType
 from tests.ui.test_user_journeys import dispatch_action
 from tests.ui.test_user_journeys import JOURNEY_SCENARIOS
 from tests.ui.test_user_journeys import JourneyScenario
+from tests.ui.test_user_journeys import KERNEL_VIEWER_TOOL_NAMES
+from tests.ui.test_user_journeys import scenario_requires_trace_viewer_v2
+from tests.ui.test_user_journeys import skip_if_kernel_viewer_unavailable
 from tests.ui.ui_helpers import build_tool_url
+from tests.ui.ui_helpers import open_empty_session
+from tests.ui.ui_helpers import probe_trace_viewer_v2_unavailable_reason
+from tests.ui.ui_helpers import server_serves_trace_viewer_v2
+from tests.ui.ui_helpers import TRACE_VIEWER_SUPPRESS_ONBOARDING_JS
 from tests.ui.ui_helpers import URL_SETTLE_TIMEOUT_MS
+from tests.ui.ui_helpers import wait_for_kernel_trace_loaded
 
 pytestmark = pytest.mark.xdist_group("sxs")
 
@@ -135,13 +148,40 @@ def _clear_tools_cache(logdir: str) -> None:
         pass
 
 
+_SINGLE_WORKER_XDIST_MODES = frozenset({"loadgroup", "loadfile", "loadscope"})
+
+
+def _is_unsafe_xdist_without_shards(dist_mode: str) -> bool:
+  """Returns True if xdist can split SxS tests across workers without shards."""
+  return (
+      bool(os.environ.get("PYTEST_XDIST_WORKER"))
+      and not os.environ.get(SHARD_DIR_ENV)
+      and dist_mode not in _SINGLE_WORKER_XDIST_MODES
+  )
+
+
+def _should_write_monolithic_report(dist_mode: str) -> bool:
+  """Returns True when one process owns the full monolithic SxS report."""
+  return not os.environ.get(
+      SHARD_DIR_ENV
+  ) and not _is_unsafe_xdist_without_shards(dist_mode)
+
+
 @pytest.fixture(scope="session")
 def sxs_collector(
+    pytestconfig: pytest.Config,
     synthesized_logdir: str,
     server_url: str,
     baseline_server_url: str,
 ) -> Iterator[list[WaypointDiff]]:
   """Collects waypoint diffs across journeys and renders one report."""
+  dist_mode = str(pytestconfig.getoption("dist", default="no") or "no")
+  if _is_unsafe_xdist_without_shards(dist_mode):
+    raise RuntimeError(
+        "Running test_journey_sxs.py under pytest-xdist with"
+        f" --dist={dist_mode} requires {SHARD_DIR_ENV} so per-journey"
+        " shards merge without overwriting sxs_report.html."
+    )
   _clear_tools_cache(synthesized_logdir)
   collected: list[WaypointDiff] = []
   is_ab_comparison = baseline_server_url.rstrip("/") != server_url.rstrip("/")
@@ -149,18 +189,19 @@ def sxs_collector(
     yield collected
   finally:
     _clear_tools_cache(synthesized_logdir)
-    report_dir = _get_report_dir()
-    report_path = generate_sxs_html_report(
-        collected,
-        str(pathlib.Path(report_dir) / _REPORT_FILENAME),
-        is_ab_comparison=is_ab_comparison,
-    )
-    publish_report_artifact(
-        report_path,
-        os.environ.get("TEST_UNDECLARED_OUTPUTS_DIR"),
-        artifact_name=_REPORT_FILENAME,
-    )
-    print(f"\nSxS report: {report_path}")
+    if _should_write_monolithic_report(dist_mode):
+      report_dir = _get_report_dir()
+      report_path = generate_sxs_html_report(
+          collected,
+          str(pathlib.Path(report_dir) / _REPORT_FILENAME),
+          is_ab_comparison=is_ab_comparison,
+      )
+      publish_report_artifact(
+          report_path,
+          os.environ.get("TEST_UNDECLARED_OUTPUTS_DIR"),
+          artifact_name=_REPORT_FILENAME,
+      )
+      print(f"\nSxS report: {report_path}")
 
 
 def _walk_journey(
@@ -195,17 +236,20 @@ def _walk_journey(
   Returns:
     One capture per waypoint, in visit order.
   """
-  context = browser.new_context(viewport=_VIEWPORT)
+  # Emulate reduced motion so Trace Viewer v2 C++ and Angular disable smooth
+  # pan/zoom, guided-tour, and track-expand animations rather than capturing
+  # mid-transition frames.
+  context = browser.new_context(viewport=_VIEWPORT, reduced_motion="reduce")
   # External webfonts resolve asynchronously and depend on external network
   # egress, introducing font metric differences that cause chart width flapping.
-  # Abort external font requests so rendering uses deterministic local fonts.
-  context.route(
-      re.compile(r"https://fonts\.(?:googleapis|gstatic)\.com/.*"),
-      lambda route: route.abort(),
-  )
-  # Disable transitions/animations and stabilize scrollbars so container layout
-  # is instantaneous and deterministic, eliminating width flapping.
+  # Fulfill external font requests locally with an empty 200 CSS response so
+  # rendering uses deterministic local fonts without console errors.
+  block_external_fonts(context)
+  # Disable transitions/animations, stabilize scrollbars, and suppress delayed
+  # first-run Trace Viewer onboarding bubbles so layout and DOM stay
+  # deterministic across baseline and candidate walks.
   context.add_init_script(
+      f"{TRACE_VIEWER_SUPPRESS_ONBOARDING_JS}\n"
       "(() => {\n"
       "  const inject = () => {\n"
       "    const style = document.createElement('style');\n"
@@ -236,8 +280,9 @@ def _walk_journey(
     recorder = NetworkRecorder(page)
     captures: list[WaypointCapture] = []
 
-    # Font requests aborted above fail with net::ERR_FAILED console errors.
-    with tracker.ignoring("net::ERR_FAILED", url_pattern="fonts.g"):
+    if is_empty_session_fixture(scenario.fixture):
+      open_empty_session(page, server_url)
+    else:
       session_path = os.path.join(logdir, scenario.fixture)
       url = build_tool_url(
           server_url, session_path, scenario.fixture, scenario.initial_tool
@@ -247,25 +292,34 @@ def _walk_journey(
           settled_tool_url_pattern(scenario.initial_tool),
           timeout=URL_SETTLE_TIMEOUT_MS,
       )
-      init_name = names[0]
-      captures.append(capture_waypoint(page, recorder, init_name))
-      print(f"  [{scenario.id}] Captured {init_name}", flush=True)
+      if scenario.initial_tool in KERNEL_VIEWER_TOOL_NAMES:
+        wait_for_kernel_trace_loaded(page, timeout_ms=URL_SETTLE_TIMEOUT_MS)
+    init_name = names[0]
+    captures.append(capture_waypoint(page, recorder, init_name))
+    print(f"  [{scenario.id}] Captured {init_name}", flush=True)
 
-      for idx, step in enumerate(scenario.steps, start=1):
-        dispatch_action(page, server_url, logdir, step)
-        if step.expected_url_substring:
-          expect(page).to_have_url(
-              re.compile(re.escape(step.expected_url_substring)),
-              timeout=URL_SETTLE_TIMEOUT_MS,
+    for idx, step in enumerate(scenario.steps, start=1):
+      dispatch_action(page, server_url, logdir, step)
+      if step.expected_url_substring:
+        expect(page).to_have_url(
+            re.compile(re.escape(step.expected_url_substring)),
+            timeout=URL_SETTLE_TIMEOUT_MS,
+        )
+      # Without this the capture can fire while the component is still
+      # mounting, so the same waypoint renders differently on each walk.
+      expect(
+          page.locator(f":is({step.expected_selector}):visible").first
+      ).to_be_visible(timeout=20000)
+      step_name = names[idx]
+      captures.append(
+          capture_waypoint(
+              page,
+              recorder,
+              step_name,
+              reset_pointer=step.action != ActionType.HOVER_KERNEL_EVENT,
           )
-        # Without this the capture can fire while the component is still
-        # mounting, so the same waypoint renders differently on each walk.
-        expect(
-            page.locator(f":is({step.expected_selector}):visible").first
-        ).to_be_visible(timeout=20000)
-        step_name = names[idx]
-        captures.append(capture_waypoint(page, recorder, step_name))
-        print(f"  [{scenario.id}] Captured {step_name}", flush=True)
+      )
+      print(f"  [{scenario.id}] Captured {step_name}", flush=True)
 
     if assert_browser_clean:
       tracker.assert_clean(f"{scenario.id} ({artifact_label})")
@@ -310,6 +364,16 @@ def _describe_divergence(
     )
   if diff.network.has_changes:
     parts.append(f"network: {'; '.join(diff.network.status_mismatches[:3])}")
+  if diff.style_tokens.has_changes:
+    sample_keys = sorted(
+        diff.style_tokens.changed.keys()
+        | diff.style_tokens.added.keys()
+        | diff.style_tokens.removed.keys()
+    )[:3]
+    parts.append(
+        f"style_tokens: {diff.style_tokens.summary}"
+        f" ({', '.join(sample_keys)})"
+    )
   return f"{diff.waypoint_name} -> " + " | ".join(parts)
 
 
@@ -325,7 +389,7 @@ def _format_failure_banner(
   lines = [
       "",
       "=" * 80,
-      "                    VISUAL / DOM / NETWORK DIFF DETECTED",
+      "              VISUAL / DOM / STYLE TOKEN / NETWORK DIFF DETECTED",
       "=" * 80,
       f"Journey: {scenario_id}",
       "",
@@ -350,7 +414,7 @@ def _format_failure_banner(
         "",
         "How to Review and Take Action (A/B Certification Gate):",
         f"  1. Open '{filename}' in your browser to inspect the swipe slider,",
-        "     DOM unified diff, and network waterfall.",
+        "     DOM unified diff, style token table, and network waterfall.",
         "  2. If the diff is an unintended regression, fix the UI/backend code",
         "     and re-run the test.",
         "  3. If the diff is an intentional UI update, the change author must",
@@ -364,7 +428,8 @@ def _format_failure_banner(
         "",
         "How to Review and Take Action (Single-Server Reproducibility Gate):",
         f"  1. Open '{filename}' after the test session finishes to inspect",
-        "     the swipe slider, DOM unified diff, and network waterfall.",
+        "     the swipe slider, DOM unified diff, style token table, and",
+        "     network waterfall.",
         "  2. Because both walks targeted the same build, any diff indicates",
         "     non-determinism or an unsettled capture:",
         "     - Mask dynamic regions in journey_capture.MASK_SELECTORS.",
@@ -373,6 +438,43 @@ def _format_failure_banner(
         "=" * 80,
     ])
   return "\n".join(lines)
+
+
+def _skip_exception_types() -> tuple[type[BaseException], ...]:
+  """Returns pytest's skip exception type when available."""
+  skip_exc = getattr(pytest.skip, "Exception", None)
+  if isinstance(skip_exc, type) and issubclass(skip_exc, BaseException):
+    return (skip_exc,)
+  return ()
+
+
+def _ensure_trace_viewer_v2_available(
+    browser: Browser,
+    baseline_server_url: str,
+    candidate_server_url: str,
+) -> None:
+  """Skips if baseline/browser lacks v2; fails if candidate regressed v2."""
+  is_ab = (
+      baseline_server_url.strip().rstrip("/")
+      != candidate_server_url.strip().rstrip("/")
+  )
+  probe_context = browser.new_context(viewport=_VIEWPORT)
+  try:
+    probe_page = probe_context.new_page()
+    baseline_reason = probe_trace_viewer_v2_unavailable_reason(
+        probe_page, (baseline_server_url,)
+    )
+    if baseline_reason:
+      pytest.skip(baseline_reason)
+    if is_ab and not server_serves_trace_viewer_v2(
+        probe_page, candidate_server_url
+    ):
+      pytest.fail(
+          f"Candidate server {candidate_server_url} does not serve Trace Viewer"
+          f" V2, while baseline server {baseline_server_url} does."
+      )
+  finally:
+    probe_context.close()
 
 
 # pylint: disable=redefined-outer-name
@@ -394,13 +496,62 @@ def test_journey_capture_is_reproducible(
       make_run_resolver(synthesized_logdir),
       logdir=synthesized_logdir,
   )
-  session_path = os.path.join(synthesized_logdir, scenario.fixture)
-  if not os.path.exists(session_path):
-    pytest.skip(
-        f"Fixture '{scenario.fixture}' not present in {synthesized_logdir}"
-    )
-
   is_ab_comparison = baseline_server_url.rstrip("/") != server_url.rstrip("/")
+  shard_dir = os.environ.get(SHARD_DIR_ENV)
+  if not is_empty_session_fixture(scenario.fixture):
+    session_path = os.path.join(synthesized_logdir, scenario.fixture)
+    if not os.path.exists(session_path):
+      skip_reason = (
+          f"Fixture '{scenario.fixture}' not present in {synthesized_logdir}"
+      )
+      if shard_dir:
+        write_journey_shard(
+            shard_dir,
+            scenario.id,
+            (),
+            is_ab_comparison=is_ab_comparison,
+            status="skipped",
+            skip_reason=skip_reason,
+        )
+      pytest.skip(skip_reason)
+  if scenario_requires_trace_viewer_v2(scenario):
+    try:
+      _ensure_trace_viewer_v2_available(
+          browser, baseline_server_url, server_url
+      )
+    except _skip_exception_types() as exc:
+      if shard_dir:
+        write_journey_shard(
+            shard_dir,
+            scenario.id,
+            (),
+            is_ab_comparison=is_ab_comparison,
+            status="skipped",
+            skip_reason=str(exc),
+        )
+      raise
+
+  try:
+    skip_if_kernel_viewer_unavailable(
+        (baseline_server_url, server_url),
+        scenario,
+        synthesized_logdir,
+        browser=browser,
+        viewport=_VIEWPORT,
+        webgpu_server_url=server_url,
+        before_probe=lambda: _clear_tools_cache(synthesized_logdir),
+    )
+  except _skip_exception_types() as exc:
+    if shard_dir:
+      write_journey_shard(
+          shard_dir,
+          scenario.id,
+          (),
+          is_ab_comparison=is_ab_comparison,
+          status="skipped",
+          skip_reason=str(exc),
+      )
+    raise
   _clear_tools_cache(synthesized_logdir)
   baseline = _walk_journey(
       browser,
@@ -445,10 +596,20 @@ def test_journey_capture_is_reproducible(
           requests_b=after.requests,
           mask_boxes_a=before.mask_boxes,
           mask_boxes_b=after.mask_boxes,
+          style_tokens_a=before.style_tokens,
+          style_tokens_b=after.style_tokens,
+          include_report_images=False,
       )
       for before, after in zip(baseline, candidate, strict=True)
   ]
   sxs_collector.extend(diffs)
+  if shard_dir:
+    write_journey_shard(
+        shard_dir,
+        scenario.id,
+        diffs,
+        is_ab_comparison=is_ab_comparison,
+    )
 
   diverged = [
       _describe_divergence(d, before, after)

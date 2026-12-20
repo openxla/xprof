@@ -79,6 +79,9 @@ int StartGrpcServerImpl(int port, int max_concurrent_requests,
   int selected_port = 0;
   builder.AddListeningPort(server_address, ::grpc::InsecureServerCredentials(),
                            &selected_port);
+  // Disallow SO_REUSEPORT so concurrent worker processes on the same host fail
+  // fast on port collision instead of silently sharing a listening port.
+  builder.AddChannelArgument(GRPC_ARG_ALLOW_REUSEPORT, 0);
   // The period in milliseconds after which a keepalive ping is sent on the
   // transport.
   // For more details, see:

@@ -22,6 +22,7 @@ normalized before it reaches the engine.
 
 from __future__ import annotations
 
+from collections.abc import Callable, Mapping
 import dataclasses
 import importlib
 import logging
@@ -60,16 +61,24 @@ _API_POLL_MS: int = 50
 _QUIESCENCE_POLL_MS: int = 250
 _QUIESCENCE_TIMEOUT_MS: int = 8000
 
+# Bounded hang guard for awaiting `document.fonts.ready` before screenshots.
+# Local container fonts and bundled WOFF2 icon fonts normally resolve in a few
+# milliseconds; this cap prevents a stalled FontFace from blocking capture.
+_FONTS_READY_POLL_MS: int = 100
+_FONTS_READY_TIMEOUT_MS: int = 5000
+
 # Angular reports itself stable once change detection, timers, and zone-tracked
 # requests have all drained. Host Angular components reach this state well
 # within the timeout (Roofline Model is slowest at ~4.7s). Tools hosted inside
-# an iframe (Trace Viewer, Graph Viewer) or running a background tutorial timer
-# (Trace Viewer's interval(3000)) are short-circuited once the host shell and
-# iframe mount, while unbootstrapped XProf pages (<app> present before
+# an iframe (Trace Viewer v1, Graph Viewer) or running periodic timers (Trace
+# Viewer's interval(3000) tutorial rotation and customization panel's 500ms
+# feature-flag poll) are short-circuited once their iframe or Trace Viewer v2
+# WASM trace load completes and no loading indicators remain, while
+# unbootstrapped XProf pages (<app> present before
 # window.getAllAngularTestabilities() is registered) return false and continue
 # polling under _ANGULAR_STABLE_TIMEOUT_MS.
 _ANGULAR_STABLE_POLL_MS: int = 100
-_ANGULAR_STABLE_TIMEOUT_MS: int = 15000
+_ANGULAR_STABLE_TIMEOUT_MS: int = 30000
 
 # Trace Viewer runs in a nested document that neither Angular's testability
 # registry nor the serialized DOM can observe, yet the screenshot renders it.
@@ -120,6 +129,42 @@ MASK_SELECTORS: tuple[str, ...] = (
 _SESSION_PATH_RE = re.compile(r"(?<=\bsession_path=)[^&\"'\s<>]*")
 _LOCALHOST_ORIGIN_RE = re.compile(r"https?://(?:localhost|127\.0\.0\.1):[0-9]+")
 
+# External Google Fonts hosts intercepted in Playwright tests so screenshots
+# use deterministic local container fonts without public network egress.
+EXTERNAL_FONTS_ROUTE_RE = re.compile(
+    r"^https?://fonts\.(?:googleapis|gstatic)\.com(?::[0-9]+)?(?:/|$)",
+    re.IGNORECASE,
+)
+
+
+def _fulfill_external_font_route(route: Any) -> None:
+  """Fulfills external Google Fonts requests locally with an empty 200 CSS."""
+  route.fulfill(
+      status=200,
+      content_type="text/css; charset=utf-8",
+      headers={"Access-Control-Allow-Origin": "*"},
+      body="",
+  )
+
+
+def block_external_fonts(target: Any) -> Callable[[Any], None]:
+  """Intercepts external Google Fonts egress on a Playwright context or page.
+
+  External webfonts resolve asynchronously over the public network and introduce
+  latency or CDN font-metric drift between baseline and candidate captures.
+  Fulfilling matched requests locally with an empty 200 CSS response prevents
+  network stalls and `net::ERR_FAILED` console errors while letting Chromium
+  resolve local fonts.
+
+  Args:
+    target: Playwright `BrowserContext` or `Page` exposing `.route()`.
+
+  Returns:
+    The registered route handler callable (suitable for `target.unroute()`).
+  """
+  target.route(EXTERNAL_FONTS_ROUTE_RE, _fulfill_external_font_route)
+  return _fulfill_external_font_route
+
 
 @dataclasses.dataclass(frozen=True)
 class WaypointCapture:
@@ -132,6 +177,7 @@ class WaypointCapture:
   stabilized: bool = True
   unsettled_reasons: tuple[str, ...] = ()
   mask_boxes: tuple[tuple[int, int, int, int], ...] = ()
+  style_tokens: dict[str, str] = dataclasses.field(default_factory=dict)
 
 
 def _relative_url(url: str) -> str:
@@ -238,19 +284,107 @@ class NetworkRecorder:
 #
 # The reordering runs on a detached clone. Rewriting attributes on the live
 # document would invalidate layout and could trigger a chart redraw between the
-# DOM snapshot and the screenshot.
+# DOM snapshot and the screenshot. Visible `.cdk-overlay-pane` subtrees are
+# kept; panes that are hidden in the live document (`hidden` / `aria-hidden` /
+# `display:none` / `visibility:hidden` / `opacity:0` / zero-size rect) are
+# removed from the detached clone, because detached clones report zero-sized
+# bounds. Panes are matched by index in document order between the live
+# document and the clone (pruning is skipped if counts differ). Active visible
+# `<md-dialog open>` subtrees inside Trace Viewer v2's LitElement dialog shadow
+# roots (`trace-viewer-help-dialog`, `trace-viewer-customization-panel`) are
+# serialized into `<template shadowrootmode="open">` with `<style>`, hidden
+# nodes, and random Lit comment markers stripped so DOM diffs cover both CDK
+# overlays and v2 shadow dialogs without leaving closed-dialog artifacts.
+# Structural overlay pruning, wrapper style stripping, and focus-class
+# stripping are handled downstream by `SxsDiffEngine.sanitize_dom`.
 _NORMALIZED_HTML_JS = """(maskSelectors) => {
   const clone = document.documentElement.cloneNode(true);
-  for (const s of clone.querySelectorAll('style, link[rel="stylesheet"]')) {
-    s.remove();
-  }
-  for (const el of clone.querySelectorAll(
+  const IGNORED_NODE_SELECTOR =
+      'style, link[rel="stylesheet"], ' +
       '.cdk-live-announcer-element, .cdk-describedby-message-container, ' +
-      '.cdk-overlay-container, div[style*="display: none"], ' +
-      'div[style*="display:none"], [hidden]'
-  )) {
-    el.remove();
+      'div[style*="display: none"], div[style*="display:none"], [hidden]';
+  const SHADOW_DIALOG_HOST_SELECTOR =
+      'trace-viewer-help-dialog, trace-viewer-customization-panel';
+
+  const isElementVisible = (el) => {
+    const cs = window.getComputedStyle(el);
+    const rect = el.getBoundingClientRect();
+    return !el.hidden &&
+        el.getAttribute('aria-hidden') !== 'true' &&
+        cs.display !== 'none' &&
+        cs.visibility !== 'hidden' &&
+        parseFloat(cs.opacity) !== 0 &&
+        rect.width > 0 &&
+        rect.height > 0;
+  };
+
+  const stripIgnoredNodes = (root) => {
+    for (const el of root.querySelectorAll(IGNORED_NODE_SELECTOR)) {
+      el.remove();
+    }
+  };
+
+  const serializeShadowDialogs = () => {
+    const liveShadowDialogs = document.querySelectorAll(
+        SHADOW_DIALOG_HOST_SELECTOR
+    );
+    const cloneShadowDialogs = clone.querySelectorAll(
+        SHADOW_DIALOG_HOST_SELECTOR
+    );
+    if (liveShadowDialogs.length !== cloneShadowDialogs.length) return;
+    for (let i = 0; i < cloneShadowDialogs.length; i++) {
+      const sr = liveShadowDialogs[i].shadowRoot;
+      if (!sr) continue;
+      const openDialogs = Array.from(
+          sr.querySelectorAll('md-dialog[open]')
+      ).filter(dlg => {
+        if (dlg.hidden || dlg.getAttribute('aria-hidden') === 'true') {
+          return false;
+        }
+        const innerDialog =
+            dlg.shadowRoot && dlg.shadowRoot.querySelector('dialog');
+        if (innerDialog && !innerDialog.hasAttribute('open')) {
+          return false;
+        }
+        return isElementVisible(innerDialog || dlg);
+      });
+      if (!openDialogs.length) continue;
+      const tpl = document.createElement('template');
+      tpl.setAttribute('shadowrootmode', 'open');
+      for (const dlg of openDialogs) {
+        const dlgClone = dlg.cloneNode(true);
+        stripIgnoredNodes(dlgClone);
+        const commentWalker = document.createTreeWalker(
+            dlgClone, NodeFilter.SHOW_COMMENT
+        );
+        const comments = [];
+        let commentNode = commentWalker.nextNode();
+        while (commentNode) {
+          comments.push(commentNode);
+          commentNode = commentWalker.nextNode();
+        }
+        for (const c of comments) c.remove();
+        tpl.content.appendChild(dlgClone);
+      }
+      cloneShadowDialogs[i].appendChild(tpl);
+    }
+  };
+
+  const livePanes = document.querySelectorAll(
+      '.cdk-overlay-container .cdk-overlay-pane'
+  );
+  const clonePanes = clone.querySelectorAll(
+      '.cdk-overlay-container .cdk-overlay-pane'
+  );
+  if (livePanes.length === clonePanes.length) {
+    for (let i = 0; i < clonePanes.length; i++) {
+      if (!isElementVisible(livePanes[i])) {
+        clonePanes[i].remove();
+      }
+    }
   }
+  serializeShadowDialogs();
+  stripIgnoredNodes(clone);
   if (Array.isArray(maskSelectors) && maskSelectors.length) {
     for (const sel of maskSelectors) {
       for (const el of clone.querySelectorAll(sel)) {
@@ -266,9 +400,13 @@ _NORMALIZED_HTML_JS = """(maskSelectors) => {
         .sort((x, y) => x[0] < y[0] ? -1 : x[0] > y[0] ? 1 : 0);
     for (const [name] of attrs) el.removeAttribute(name);
     for (const [name, value] of attrs) {
-      const cleanedVal = value
+      let cleanedVal = value
           .replace(/https?:\\/\\/(?:localhost|127\\.0\\.0\\.1):[0-9]+/g, '')
           .replace(/(?<=\\bsession_path=)[^&"'\\s<>]*/g, '<masked>');
+      if (name === 'class') {
+        cleanedVal = cleanedVal.trim().replace(/\\s+/g, ' ');
+        if (!cleanedVal) continue;
+      }
       el.setAttribute(name, cleanedVal);
     }
     // Google Charts and Angular Material number generated elements from
@@ -277,8 +415,8 @@ _NORMALIZED_HTML_JS = """(maskSelectors) => {
     // two-counter tokens like mat-tab-label-<groupId>-<tabIndex>, normalize
     // only the page-global group counter while preserving the semantic index.
     for (const attr of [
-      'id', 'for', 'aria-labelledby', 'aria-controls', 'aria-owns',
-      'aria-describedby',
+      'id', 'for', 'name', 'aria-labelledby', 'aria-controls', 'aria-owns',
+      'aria-describedby', 'aria-activedescendant',
     ]) {
       const val = el.getAttribute(attr);
       if (!val) continue;
@@ -297,25 +435,12 @@ _NORMALIZED_HTML_JS = """(maskSelectors) => {
       if (norm !== val) el.setAttribute(attr, norm);
     }
     for (const child of el.children) stack.push(child);
+    if (el.tagName === 'TEMPLATE' && el.content) {
+      for (const child of el.content.children) stack.push(child);
+    }
   }
   return clone.outerHTML;
 }"""
-
-_GVIS_ID_RE = re.compile(r"\b(google-visualization-errors(?:-all)?-)[0-9]+\b")
-_MAT_TWO_COUNTER_ID_RE = re.compile(
-    r"\b((?:mat-(?:mdc-)?tab-(?:label|content)|mat-tab-group|cdk-stepper)-)"
-    r"[0-9]+(-(?:(?:label|content)-)?[0-9]+)\b"
-)
-_MAT_SINGLE_COUNTER_ID_RE = re.compile(
-    r"\b((?:mat|cdk)-[a-z0-9-]+?)(?:-[0-9]+)+\b"
-)
-
-
-def normalize_generated_attr_ids(value: str) -> str:
-  """Normalizes page-global counters in Material/CDK and Google Charts IDs."""
-  norm = _GVIS_ID_RE.sub(r"\1N", value)
-  norm = _MAT_TWO_COUNTER_ID_RE.sub(r"\1N\2", norm)
-  return _MAT_SINGLE_COUNTER_ID_RE.sub(r"\1-N", norm)
 
 
 def _normalized_html(page: Any) -> str:
@@ -324,44 +449,86 @@ def _normalized_html(page: Any) -> str:
   return _SESSION_PATH_RE.sub("<masked>", _LOCALHOST_ORIGIN_RE.sub("", raw))
 
 
+# Shared Trace Viewer v2 readiness selectors and WASM-load predicate used by
+# both SxS waypoint capture and Trace Viewer interaction helpers.
+TRACE_VIEWER_V2_CANVAS_SELECTOR = "trace-viewer-container canvas#canvas"
+TRACE_VIEWER_V2_LOADING_SELECTOR = (
+    "trace-viewer-container .loading-overlay,"
+    " trace-viewer-container .incremental-loading"
+)
+TRACE_VIEWER_V2_LOADED_JS_EXPR = (
+    "(typeof window.wasmMemoryBytes === 'number' ||"
+    " (typeof performance !== 'undefined' &&"
+    " typeof performance.getEntriesByName === 'function' &&"
+    " performance.getEntriesByName('traceProcessEnd').length > 0))"
+)
+_HOST_SPINNER_SELECTOR = (
+    ".mat-mdc-progress-spinner, mat-spinner, .loading-spinner,"
+    " mat-progress-bar, .mat-mdc-progress-bar, .loading-message"
+)
+
 # Reports whether every Angular testability on the page has drained its pending
 # work, false when an XProf <app> host element is present but Angular has not
-# yet finished bootstrapping, or null on non-Angular pages. When an
-# iframe-hosted tool (Trace Viewer, Graph Viewer) has mounted its visible
-# iframe and no host loading indicator is active, host stability is treated as
-# reached so Trace Viewer's in-zone interval(3000) tutorial rotation does not
-# block until the 15s timeout.
+# yet finished bootstrapping, or null on non-Angular pages. When Trace Viewer v2
+# has mounted its visible canvas, stability requires completed trace processing
+# (wasmMemoryBytes or traceProcessEnd mark) with no active loading overlays,
+# avoiding hangs on the customization panel's periodic 500ms feature-flag poll.
+# When an iframe-hosted tool (Trace Viewer v1, Graph Viewer) has mounted its
+# visible iframe and no host loading indicator is active, host stability is
+# treated as reached so Trace Viewer's in-zone interval(3000) tutorial rotation
+# does not block until timeout.
 #
 # Sampling is driven from Python rather than from a timer inside this snippet,
 # because a timer scheduled here would itself be a pending task in whichever
 # zone it lands in and could keep the page from ever reporting stable.
-_ANGULAR_IS_STABLE_JS = """() => {
-  if (typeof window.getAllAngularTestabilities !== 'function') {
+_ANGULAR_IS_STABLE_JS = f"""() => {{
+  if (typeof window.getAllAngularTestabilities !== 'function') {{
     return document.querySelector('app') !== null ? false : null;
-  }
+  }}
   const testabilities = window.getAllAngularTestabilities();
-  if (testabilities.length === 0) {
+  if (testabilities.length === 0) {{
     return document.querySelector('app') !== null ? false : null;
-  }
+  }}
+  const isVisible = el => {{
+    const cs = window.getComputedStyle(el);
+    if (cs.display === 'none' || cs.visibility === 'hidden' ||
+        cs.visibility === 'collapse') {{
+      return false;
+    }}
+    if (el.offsetParent === null && cs.position !== 'fixed') {{
+      return false;
+    }}
+    const r = el.getBoundingClientRect();
+    return r.width > 0 && r.height > 0;
+  }};
+  const hasVisibleMatch = selector =>
+      Array.from(document.querySelectorAll(selector)).some(isVisible);
+  const hasVisibleTraceViewerV2Canvas = hasVisibleMatch(
+      '{TRACE_VIEWER_V2_CANVAS_SELECTOR}'
+  );
+  if (hasVisibleTraceViewerV2Canvas) {{
+    const hasActiveSpinner = hasVisibleMatch(
+        '{_HOST_SPINNER_SELECTOR}, {TRACE_VIEWER_V2_LOADING_SELECTOR}'
+    );
+    const traceLoaded = {TRACE_VIEWER_V2_LOADED_JS_EXPR};
+    return Boolean(traceLoaded && !hasActiveSpinner);
+  }}
   if (testabilities.every(t => t.isStable())) return true;
   const hasVisibleSourcedIframe = Array.from(document.querySelectorAll('iframe')).some(
-      f => {
+      f => {{
         const src = (f.getAttribute('src') || '').trim();
         return f.offsetParent !== null &&
                f.getBoundingClientRect().width > 0 &&
                Boolean(src) &&
                src.toLowerCase() !== 'about:blank';
-      }
+      }}
   );
-  if (hasVisibleSourcedIframe) {
-    const hasActiveSpinner = document.querySelector(
-        '.mat-mdc-progress-spinner, mat-spinner, .loading-spinner, ' +
-        'mat-progress-bar, .mat-mdc-progress-bar, .loading-message'
-    );
+  if (hasVisibleSourcedIframe) {{
+    const hasActiveSpinner = hasVisibleMatch('{_HOST_SPINNER_SELECTOR}');
     if (!hasActiveSpinner) return true;
-  }
+  }}
   return false;
-}"""
+}}"""
 
 
 def _wait_for_angular_stable(page: Any) -> bool:
@@ -700,6 +867,60 @@ def _wait_for_charts_to_render(page: Any) -> bool:
   return False
 
 
+_FONTS_READY_JS = """(timeoutMs) => {
+  if (!document.fonts || !document.fonts.ready) {
+    return Promise.resolve(true);
+  }
+  return new Promise(resolve => {
+    let timerId = null;
+    const finish = (ok) => {
+      clearTimeout(timerId);
+      resolve(ok);
+    };
+    timerId = setTimeout(() => finish(false), timeoutMs);
+    Promise.resolve(document.fonts.ready).then(
+        () => finish(true), () => finish(false));
+  });
+}"""
+
+
+def _wait_for_fonts_ready(
+    page: Any, timeout_ms: int = _FONTS_READY_TIMEOUT_MS
+) -> bool:
+  """Awaits `document.fonts.ready` with a bounded timeout guard.
+
+  Args:
+    page: Playwright page to wait on.
+    timeout_ms: Maximum milliseconds to wait for fonts to finish loading.
+
+  Returns:
+    True if `document.fonts.ready` settled within `timeout_ms`, False if the
+    timeout expired or evaluation failed before settling.
+  """
+  deadline = time.monotonic() + timeout_ms / 1000
+  last_err: Exception | None = None
+  while time.monotonic() < deadline:
+    remaining_ms = max(1, int((deadline - time.monotonic()) * 1000))
+    try:
+      ready = page.evaluate(_FONTS_READY_JS, remaining_ms)
+    except _PlaywrightError as err:
+      last_err = err
+      page.wait_for_timeout(_FONTS_READY_POLL_MS)
+      continue
+    if isinstance(ready, bool) and not ready:
+      logging.warning(
+          "document.fonts.ready did not settle within %dms.", timeout_ms
+      )
+      return False
+    return True
+  logging.warning(
+      "Failed while waiting for document.fonts.ready within %dms: %s",
+      timeout_ms,
+      last_err or "deadline expired",
+  )
+  return False
+
+
 def _wait_for_dom_quiescence(page: Any) -> tuple[str, bool]:
   """Polls until the serialized DOM stops changing, returning (html, settled).
 
@@ -709,10 +930,6 @@ def _wait_for_dom_quiescence(page: Any) -> tuple[str, bool]:
   Returns:
     A tuple of (last_serialized_html, is_settled).
   """
-  try:
-    page.evaluate("document.fonts.ready")
-  except _PlaywrightError:
-    pass
   deadline = time.monotonic() + _QUIESCENCE_TIMEOUT_MS / 1000
   try:
     previous = _normalized_html(page)
@@ -800,17 +1017,159 @@ _MASK_BOXES_JS = """(selectors) => {
 }"""
 
 
+_STYLE_TOKEN_PREFIX = "--mat-sys-"
+_STYLE_TOKEN_MAX_ATTEMPTS: int = 3
+_STYLE_TOKEN_RETRY_DELAY_MS: int = 100
+
+# Reads resolved CSS custom properties matching `prefix` from the document body
+# (or documentElement when body is absent). Discovers property names via CSS
+# Typed OM (computedStyleMap), inline and computed style declarations, and live
+# stylesheets so custom properties are found reliably across Chromium versions,
+# then resolves each via getComputedStyle() so `var(...)` aliases resolve to
+# concrete values while honoring `body` overrides and `initial` resets.
+_STYLE_TOKENS_JS = """(prefix) => {
+  const names = new Set();
+  const root = document.documentElement;
+  const body = document.body;
+  const targets = [root, body].filter(Boolean);
+
+  const collectFromStyle = (style) => {
+    if (!style) return;
+    for (let i = 0; i < style.length; i++) {
+      const prop = style[i];
+      if (typeof prop === 'string' && prop.startsWith(prefix)) {
+        names.add(prop);
+      }
+    }
+  };
+
+  for (const el of targets) {
+    if (typeof el.computedStyleMap === 'function') {
+      try {
+        for (const [prop] of el.computedStyleMap()) {
+          if (typeof prop === 'string' && prop.startsWith(prefix)) {
+            names.add(prop);
+          }
+        }
+      } catch (e) {}
+    }
+    collectFromStyle(el.style);
+    collectFromStyle(getComputedStyle(el));
+  }
+
+  const visitedSheets = new Set();
+  const walkRules = (rules) => {
+    if (!rules) return;
+    for (const rule of rules) {
+      if (rule.style) collectFromStyle(rule.style);
+      if (rule.cssRules) walkRules(rule.cssRules);
+      if (rule.styleSheet && !visitedSheets.has(rule.styleSheet)) {
+        visitedSheets.add(rule.styleSheet);
+        try {
+          walkRules(rule.styleSheet.cssRules);
+        } catch (e) {}
+      }
+    }
+  };
+
+  const sheets = [
+    ...Array.from(document.styleSheets || []),
+    ...Array.from(document.adoptedStyleSheets || []),
+  ];
+  for (const sheet of sheets) {
+    if (visitedSheets.has(sheet)) continue;
+    visitedSheets.add(sheet);
+    try {
+      walkRules(sheet.cssRules);
+    } catch (e) {}
+  }
+
+  const activeStyle = body
+      ? getComputedStyle(body)
+      : (root ? getComputedStyle(root) : null);
+  const tokens = {};
+  for (const name of Array.from(names).sort()) {
+    const val = activeStyle ? activeStyle.getPropertyValue(name).trim() : '';
+    if (val) {
+      tokens[name] = val;
+    }
+  }
+  return tokens;
+}"""
+
+
+def _capture_style_tokens_with_status(
+    page: Any,
+) -> tuple[dict[str, str], bool]:
+  """Captures resolved `--mat-sys-*` CSS custom properties with capture status.
+
+  Retries transient Playwright evaluation errors before logging a warning and
+  signaling failure so `capture_waypoint` marks the waypoint unsettled.
+
+  Args:
+    page: Playwright page positioned at the waypoint.
+
+  Returns:
+    A tuple of `(tokens, ok)` where `tokens` maps sorted `--mat-sys-*` keys to
+    trimmed non-empty values, and `ok` is False when evaluation failed or
+    returned a non-mapping payload.
+  """
+  raw: object = None
+  for attempt in range(_STYLE_TOKEN_MAX_ATTEMPTS):
+    try:
+      raw = page.evaluate(_STYLE_TOKENS_JS, _STYLE_TOKEN_PREFIX)
+      break
+    except _PlaywrightError as err:
+      if attempt + 1 < _STYLE_TOKEN_MAX_ATTEMPTS:
+        page.wait_for_timeout(_STYLE_TOKEN_RETRY_DELAY_MS)
+        continue
+      logging.warning(
+          "Could not capture GM3 style tokens after %d attempts: %r",
+          _STYLE_TOKEN_MAX_ATTEMPTS,
+          err,
+      )
+      return {}, False
+
+  if not isinstance(raw, Mapping):
+    logging.warning(
+        "Unexpected GM3 style tokens payload type %s; expected Mapping.",
+        type(raw).__name__,
+    )
+    return {}, False
+
+  tokens: dict[str, str] = {}
+  for key, value in raw.items():
+    if not isinstance(key, str) or not isinstance(value, str):
+      continue
+    name = key.strip()
+    cleaned = value.strip()
+    if name.startswith(_STYLE_TOKEN_PREFIX) and cleaned:
+      tokens[name] = cleaned
+  return dict(sorted(tokens.items())), True
+
+
+def capture_style_tokens(page: Any) -> dict[str, str]:
+  """Captures resolved `--mat-sys-*` CSS custom properties sorted by key."""
+  tokens, _ = _capture_style_tokens_with_status(page)
+  return tokens
+
+
 def capture_waypoint(
     page: Any,
     recorder: NetworkRecorder,
     name: str,
+    *,
+    reset_pointer: bool = True,
 ) -> WaypointCapture:
-  """Captures a settled waypoint's visual, DOM, geometry, and network state.
+  """Captures a settled waypoint's visual, DOM, style, and network state.
 
   Args:
     page: Playwright page positioned at the waypoint.
     recorder: Recorder attached to the same page.
     name: Waypoint identifier used in the report.
+    reset_pointer: Whether to park the pointer at (0, 0) and blur focus before
+      capturing. Set to False for hover waypoints whose tooltip or hover card
+      should stay visible in the capture.
 
   Returns:
     The captured waypoint state.
@@ -825,25 +1184,23 @@ def capture_waypoint(
     pass
 
   # 2. Move mouse away and clear focus so transient tooltips and focus outlines
-  # do not produce visual or DOM divergences between runs.
-  try:
-    page.mouse.move(0, 0)
-    page.evaluate(
-        "() => { if (document.activeElement && document.activeElement.blur)"
-        " document.activeElement.blur(); }"
-    )
-  except _PlaywrightError:
-    pass
+  # do not produce visual or DOM divergences between runs. Hover waypoints opt
+  # out so their intentional tooltip/card stays visible in the capture.
+  if reset_pointer:
+    try:
+      page.mouse.move(0, 0)
+      page.evaluate(
+          "() => { if (document.activeElement && document.activeElement.blur)"
+          " document.activeElement.blur(); }"
+      )
+    except _PlaywrightError:
+      pass
 
   # 3. Wait for all visible progress bars, spinners, and loading banners.
   if sync_api is not None:
     try:
       sync_api.expect(
-          page.locator(
-              ":is(.mat-mdc-progress-spinner, mat-spinner, .loading-spinner,"
-              " mat-progress-bar, .mat-mdc-progress-bar,"
-              " .loading-message):visible"
-          )
+          page.locator(f":is({_HOST_SPINNER_SELECTOR}):visible")
       ).to_have_count(0, timeout=15000)
     except (_PlaywrightError, AssertionError):
       logging.warning(
@@ -898,7 +1255,8 @@ def capture_waypoint(
   # hover tooltips/rings, and settle across animation frames before sampling
   # DOM and screenshot.
   try:
-    page.mouse.move(0, 0)
+    if reset_pointer:
+      page.mouse.move(0, 0)
     page.evaluate("""() => new Promise(resolve => {
       let timerId = null;
       let rafId = null;
@@ -952,13 +1310,22 @@ def capture_waypoint(
   except _PlaywrightError:
     pass
 
-  # 8. Stabilize serialized DOM across consecutive quiescence polls.
+  # 8. Wait for in-flight XProf API requests (including chained event-details
+  # and HLO adjacent-node fetches) to complete before sampling the DOM so late
+  # responses render into both the serialized HTML and the screenshot.
+  if not recorder.wait_for_quiescence(page):
+    unsettled.append("network_quiescence_timeout")
+
+  # 9. Wait for webfont loading (`document.fonts.ready`) to settle within a
+  # bounded timeout so text metrics and icon ligatures finish painting before
+  # DOM sampling, mask bounding boxes, and screenshot capture.
+  if not _wait_for_fonts_ready(page):
+    unsettled.append("fonts_ready_timeout")
+
+  # 10. Stabilize serialized DOM across consecutive quiescence polls.
   html, dom_settled = _wait_for_dom_quiescence(page)
   if not dom_settled:
     unsettled.append("dom_quiescence_timeout")
-
-  if not recorder.wait_for_quiescence(page):
-    unsettled.append("network_quiescence_timeout")
 
   mask_boxes: tuple[tuple[int, int, int, int], ...] = ()
   try:
@@ -970,6 +1337,10 @@ def capture_waypoint(
     )
   except _PlaywrightError:
     pass
+
+  style_tokens, style_tokens_ok = _capture_style_tokens_with_status(page)
+  if not style_tokens_ok:
+    unsettled.append("style_tokens_capture_failed")
 
   png_bytes = page.screenshot(
       full_page=True,
@@ -985,4 +1356,5 @@ def capture_waypoint(
       stabilized=not unsettled,
       unsettled_reasons=tuple(unsettled),
       mask_boxes=mask_boxes,
+      style_tokens=style_tokens,
   )

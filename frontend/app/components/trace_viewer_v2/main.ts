@@ -551,6 +551,8 @@ declare global {
        * emits a viewport-changed event so host URL state stays in sync.
        */
       showTimeRange?(startUs: number, endUs: number): void;
+      /** Returns the current target visible timeline range in microseconds. */
+      getVisibleRange?(): {startUs: number; endUs: number} | undefined;
       /** Smoothly frames a time range (or centers a point timestamp when start == end). */
       focusTimeRange?(startUs: number, endUs: number): void;
       /**

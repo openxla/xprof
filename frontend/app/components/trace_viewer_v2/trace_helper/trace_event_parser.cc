@@ -630,6 +630,19 @@ EMSCRIPTEN_BINDINGS(trace_event_parser) {
                   app.timeline().ShowTimeRange(
                       {std::min(start_us, end_us), std::max(start_us, end_us)});
                 }))
+      .function(
+          "getVisibleRange",
+          emscripten::optional_override([](traceviewer::Application& app) {
+            if (!app.IsInitialized()) {
+              return emscripten::val::undefined();
+            }
+            const traceviewer::TimeRange range =
+                app.timeline().visible_range_target();
+            emscripten::val obj = emscripten::val::object();
+            obj.set("startUs", range.start());
+            obj.set("endUs", range.end());
+            return obj;
+          }))
       .function("focusTimeRange",
                 emscripten::optional_override([](traceviewer::Application& app,
                                                  Microseconds start_us,

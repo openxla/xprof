@@ -912,6 +912,11 @@ export class CommentsPanel {
   readonly bookmarksEnabled = input(false);
   /** What a new comment is anchored to, or null for the trace view itself. */
   readonly anchor = input<CommentAnchor | null>(null);
+  /** Returns the current visible time range when posting with no selection. */
+  readonly getCurrentViewRange = input<
+    | (() => {readonly startUs: number; readonly endUs: number} | undefined)
+    | undefined
+  >(undefined);
   /** Emits the typed anchor of an annotation when the user locates it. */
   readonly locateAnnotation = output<AnnotationAnchor>();
   /** Emits the typed anchor of an annotation deleted from the panel. */
@@ -1039,9 +1044,26 @@ export class CommentsPanel {
       (anchorInput?.event
         ? {kind: 'event', event: anchorInput.event}
         : undefined);
-    const typedAnchor = rawAnchor
+    let typedAnchor = rawAnchor
       ? normalizeAnnotationAnchor(rawAnchor)
       : undefined;
+    let anchorOp = this.anchorLabel();
+    if (!anchorInput && !typedAnchor) {
+      const viewRange = this.getCurrentViewRange()?.();
+      if (
+        viewRange &&
+        Number.isFinite(viewRange.startUs) &&
+        Number.isFinite(viewRange.endUs) &&
+        viewRange.endUs > viewRange.startUs
+      ) {
+        typedAnchor = {
+          kind: 'view',
+          startUs: viewRange.startUs,
+          endUs: viewRange.endUs,
+        };
+        anchorOp = formatAnnotationLabel(typedAnchor);
+      }
+    }
     const anchorEvent =
       typedAnchor?.kind === 'event' ? typedAnchor.event : undefined;
     this.commitComments([
@@ -1050,7 +1072,7 @@ export class CommentsPanel {
         author: 'You',
         initials: 'ME',
         createdAtMs: Date.now(),
-        anchorOp: this.anchorLabel(),
+        anchorOp,
         ...(anchorEvent ? {anchorEvent} : {}),
         ...(typedAnchor ? {anchor: typedAnchor} : {}),
         text,

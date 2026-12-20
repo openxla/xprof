@@ -1270,6 +1270,16 @@ export class TraceViewerContainer
   protected railTabs: readonly RightSidePanelTab[] = [COMMENTS_TAB];
   /** What a new comment is anchored to: the selected event, if there is one. */
   protected commentAnchor: CommentAnchor | null = null;
+  /** Supplies the visible viewport range when annotating the current view. */
+  protected readonly getCurrentViewRangeFn = ():
+    | {readonly startUs: number; readonly endUs: number}
+    | undefined => {
+    if (!this.datasetReadyForAnnotationRestore) return undefined;
+    const range = this.traceViewerModule?.application
+      ?.instance()
+      ?.getVisibleRange?.();
+    return range && range.endUs > range.startUs ? range : undefined;
+  };
   /** Bumped when canvas edits update stored annotations outside the panel. */
   protected annotationsRevision = 0;
   private restoredAnnotationsSessionId = '';

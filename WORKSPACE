@@ -531,7 +531,7 @@ load("@rules_nodejs//nodejs:repositories.bzl", "nodejs_register_toolchains")
 
 nodejs_register_toolchains(
     name = "nodejs",
-    node_version = "20.20.2",
+    node_version = "22.23.4",
 )
 
 load("@aspect_rules_js//npm:repositories.bzl", "npm_translate_lock")

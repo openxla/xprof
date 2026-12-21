@@ -14606,6 +14606,116 @@ TEST_F(TimelineClickOrDragTest, UpwardClickJitterDoesNotZoomIn) {
   EXPECT_EQ(timeline_.selected_event_index(), 0);
 }
 
+class TimelineSelectionReloadTest : public TimelineClickOrDragTest {
+ protected:
+  void SetUp() override {
+    TimelineClickOrDragTest::SetUp();
+    timeline_.set_data_time_range({0.0, 1000.0});
+    timeline_.SetVisibleRange({0.0, 165.5});  // 10 px per microsecond.
+    timeline_.set_event_callback(
+        [this](absl::string_view type, const EventData& data) {
+          if (type == kEventSelected) {
+            selections_.emplace_back(
+                std::any_cast<int>(data.at(std::string(kEventSelectedIndex))),
+                data.contains(kEventSelectedIsCounter));
+          }
+        });
+  }
+
+  void SetCounterStartingAt(Microseconds start) {
+    FlameChartTimelineData data;
+    data.groups.push_back(
+        {.type = Group::Type::kCounter, .name = "Usage", .expanded = true});
+    CounterData& counter = data.counter_data_by_group_index[0];
+    counter.timestamps = {start, start + 10.0};
+    counter.values = {1.0, 2.0};
+    counter.min_value = 1.0;
+    counter.max_value = 2.0;
+    timeline_.SetTimelineData(std::move(data));
+  }
+
+  // Both counter selections and dismissals use index -1; only the former
+  // carry the isCounter flag.
+  std::vector<std::pair<int, bool>> selections_;
+};
+
+TEST_F(TimelineSelectionReloadTest, EmptyClickDismissesUnloadedCounterOnce) {
+  SetCounterStartingAt(10.0);
+  Click({TimeToX(15.0), kFirstEventY});
+  SetCounterStartingAt(80.0);
+  ASSERT_THAT(selections_, ElementsAre(Pair(-1, true)));
+
+  Click({TimeToX(15.0), 300.0f});
+  EXPECT_THAT(selections_, ElementsAre(Pair(-1, true), Pair(-1, false)));
+  Click({TimeToX(15.0), 300.0f});
+  EXPECT_EQ(selections_.size(), 2);
+}
+
+TEST_F(TimelineSelectionReloadTest, EmptyClickDismissesUnloadedFlameEvent) {
+  SetThreadWithEvent(/*start=*/10.0, /*duration=*/10.0);
+  Click({TimeToX(15.0), kFirstEventY});
+  SetThreadWithEvent(/*start=*/80.0, /*duration=*/10.0);
+  ASSERT_THAT(selections_, ElementsAre(Pair(0, false)));
+
+  Click({TimeToX(15.0), 300.0f});
+
+  EXPECT_THAT(selections_, ElementsAre(Pair(0, false), Pair(-1, false)));
+}
+
+TEST_F(TimelineSelectionReloadTest, EmptyClickDismissesAfterOverviewRestore) {
+  SetThreadWithEvent(/*start=*/80.0, /*duration=*/10.0);
+  timeline_.MarkCurrentDataAsFullOverview();
+  timeline_.PrepareForFilteredRefetch();
+  SetThreadWithEvent(/*start=*/10.0, /*duration=*/10.0);
+  Click({TimeToX(15.0), kFirstEventY});
+  ASSERT_TRUE(timeline_.RestoreSavedFullOverview());
+  ASSERT_THAT(selections_, ElementsAre(Pair(0, false)));
+
+  Click({TimeToX(15.0), 300.0f});
+
+  EXPECT_THAT(selections_, ElementsAre(Pair(0, false), Pair(-1, false)));
+}
+
+TEST_F(TimelineSelectionReloadTest, EmptyClickDismissesCounterAfterRestore) {
+  SetThreadWithEvent(/*start=*/80.0, /*duration=*/10.0);
+  timeline_.MarkCurrentDataAsFullOverview();
+  timeline_.PrepareForFilteredRefetch();
+  SetCounterStartingAt(10.0);
+  Click({TimeToX(15.0), kFirstEventY});
+  ASSERT_TRUE(timeline_.RestoreSavedFullOverview());
+  ASSERT_THAT(selections_, ElementsAre(Pair(-1, true)));
+
+  Click({TimeToX(15.0), 300.0f});
+
+  EXPECT_THAT(selections_, ElementsAre(Pair(-1, true), Pair(-1, false)));
+}
+
+TEST_F(TimelineSelectionReloadTest, BoxSelectionSupersedesUnloadedSelection) {
+  SetThreadWithEvent(/*start=*/10.0, /*duration=*/10.0);
+  Click({TimeToX(15.0), kFirstEventY});
+  SetThreadWithEvent(/*start=*/80.0, /*duration=*/10.0);
+  timeline_.set_mouse_mode(MouseMode::kSelect);
+  PressMoveRelease({{TimeToX(75.0), kFirstEventY - 5.0f},
+                    {TimeToX(95.0), kFirstEventY + 5.0f}});
+  ASSERT_FALSE(timeline_.selected_event_indices_for_test().empty());
+  timeline_.set_mouse_mode(MouseMode::kPan);
+
+  Click({TimeToX(15.0), 300.0f});
+
+  EXPECT_THAT(selections_, ElementsAre(Pair(0, false)));
+}
+
+TEST_F(TimelineSelectionReloadTest, EmptyClickDoesNotDismissPreviousDataset) {
+  SetCounterStartingAt(10.0);
+  Click({TimeToX(15.0), kFirstEventY});
+  timeline_.ResetForNewDataset();
+  SetCounterStartingAt(80.0);
+
+  Click({TimeToX(15.0), 300.0f});
+
+  EXPECT_THAT(selections_, ElementsAre(Pair(-1, true)));
+}
+
 // Fixture for undoing user edits to selected time ranges.
 class TimelineTimeRangeUndoTest : public TimelineClickOrDragTest {
  protected:

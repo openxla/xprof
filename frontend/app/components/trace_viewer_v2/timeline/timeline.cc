@@ -4607,6 +4607,7 @@ void Timeline::ResetForNewDataset() {
   is_refetch_in_flight_ = false;
 
   // Selection and hover.
+  has_reported_single_selection_ = false;
   SetSelectedEventIndex(-1);
   ClearCounterSelection();
   selected_event_indices_.clear();
@@ -6127,6 +6128,7 @@ void Timeline::EmitEventSelected(int event_index) {
   if (!event_tooltip_enabled_) {
     PopulateEventSelectedScheduleDetails(event_index, event_data);
   }
+  has_reported_single_selection_ = true;
   event_callback_(kEventSelected, event_data);
 }
 
@@ -6525,7 +6527,7 @@ void Timeline::ExpandRelatedTracks(int event_index) {
 
 void Timeline::EmitCounterSampleSelected(int group_index, size_t sample_index,
                                          const CounterData& data, double val,
-                                         std::optional<int64_t> bundle) const {
+                                         std::optional<int64_t> bundle) {
   if (!event_callback_) return;
   const std::string& name = timeline_data_.groups[group_index].name;
   const Microseconds sample_ts = data.timestamps[sample_index];
@@ -6553,6 +6555,7 @@ void Timeline::EmitCounterSampleSelected(int group_index, size_t sample_index,
     event_data.try_emplace(kEventSelectedCounterValueFormatted,
                            FormatCounterValue(val, data.unit));
   }
+  has_reported_single_selection_ = true;
   event_callback_(kEventSelected, event_data);
 }
 
@@ -9952,8 +9955,9 @@ void Timeline::ProcessPendingScroll() {
 }
 
 void Timeline::HandleEventDeselection() {
-  const bool has_single_selection =
-      (selected_event_index_ != -1 || selected_group_index_ != -1);
+  const bool has_single_selection = has_reported_single_selection_ ||
+                                    selected_event_index_ != -1 ||
+                                    selected_group_index_ != -1;
   const bool has_rectangle_selection =
       (!selected_event_indices_.empty() || !selected_counter_points_.empty());
 
@@ -9968,6 +9972,7 @@ void Timeline::HandleEventDeselection() {
     if (is_click) {
       pending_counter_reveal_.reset();
       if (has_single_selection) {
+        has_reported_single_selection_ = false;
         SetSelectedEventIndex(-1);
         ClearCounterSelection();
 
@@ -11634,6 +11639,7 @@ void Timeline::FindSelectedEvents(const ImRect& selection_rect) {
   selected_event_indices_.reserve(total_events);
   selected_counter_points_.clear();
   pending_counter_reveal_.reset();
+  has_reported_single_selection_ = false;
   SetSelectedEventIndex(-1);
   ClearCounterSelection();
 

@@ -196,6 +196,7 @@ export declare interface SelectedEvent {
   hloModule?: string;
   hloOpName?: string;
   adjacentNodes?: AdjacentNodesResponse;
+  pendingGraphKey?: string;
   graphViewerLinkHtml?: string;
   hloOpStatsLinkHtml?: string;
   kernelViewerLinkHtml?: string;

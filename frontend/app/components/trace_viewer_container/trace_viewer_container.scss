@@ -1848,6 +1848,7 @@ button.overflow-menu-btn.mat-mdc-icon-button {
     }
 
     .hlo-mini-graph-section {
+      position: relative;
       margin-bottom: 10px;
       border: 1px solid var(--mat-sys-outline-variant, #e0e0e0);
       border-radius: 6px;
@@ -1859,6 +1860,48 @@ button.overflow-menu-btn.mat-mdc-icon-button {
       overflow: hidden auto;
       max-height: 280px;
       padding: 5px;
+
+      .hlo-mini-graph-loading {
+        position: absolute;
+        inset: 0;
+        margin: auto;
+        width: 18px;
+        height: 18px;
+        pointer-events: none;
+        border-radius: 50%;
+        background: inherit;
+
+        @media (prefers-reduced-motion: no-preference) {
+          animation: fadeIn 100ms ease 150ms backwards;
+        }
+
+        @media (prefers-reduced-motion: reduce) {
+          box-sizing: border-box;
+          border: 2px solid var(--mat-sys-primary);
+          border-inline-end-color: transparent;
+
+          mat-progress-spinner {
+            display: none;
+          }
+        }
+      }
+
+      // Center a cold lookup. On a preview, favor the empty neighbor column.
+      &:has(.hlo-mini-graph-loading:only-child) {
+        min-height: 48px;
+      }
+
+      &:has(.diagram-operand) .hlo-mini-graph-loading {
+        left: 66.67%;
+      }
+
+      &:has(.diagram-consumer) .hlo-mini-graph-loading {
+        right: 66.67%;
+      }
+
+      &:has(.diagram-operand):has(.diagram-consumer) .hlo-mini-graph-loading {
+        inset: 4px 4px auto auto;
+      }
 
       .hlo-mini-graph-svg {
         display: block;

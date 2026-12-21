@@ -6153,7 +6153,7 @@ void Timeline::SelectAdjacentEvent(std::string op_name, bool is_operand) {
     ShowNavigationWarningNotification("Event not found");
     return;
   }
-  ZoomEvent(indices.front());
+  RevealEvent(indices.front());
 }
 
 void Timeline::EmitEventHovered(int event_index, float mouse_x, float mouse_y) {

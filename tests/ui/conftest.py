@@ -20,17 +20,21 @@
 from collections.abc import Callable
 from collections.abc import Generator
 from collections.abc import Iterator
+from collections.abc import Mapping
+from collections.abc import Sequence
 import contextlib
 import dataclasses
 import http
 import os
 import pathlib
+import re
 import shutil
 import socket
 import subprocess
 import sys
 import tempfile
 import time
+import types
 from typing import Any
 from playwright.sync_api import expect
 from playwright.sync_api import Page
@@ -38,6 +42,7 @@ import pytest
 
 from tests.ui import journey_capture
 from tests.ui import sxs_diff_engine
+from tests.ui import sxs_report_generator
 from tests.ui import ui_helpers
 
 # Server configuration
@@ -72,6 +77,31 @@ CHROMIUM_WEBGPU_ARGS: tuple[str, ...] = (
     "--ignore-gpu-blocklist",
     "--disable-vulkan-surface",
     "--disable-gpu-watchdog",
+)
+
+# Minimum /dev/shm capacity before Chromium needs --disable-dev-shm-usage.
+_MIN_DEV_SHM_BYTES = 512 * 1024 * 1024
+
+# Measured per-journey relative durations (seconds) used for deterministic LPT
+# bin-packing of parallel SxS runs. Unknown journeys use a default weight.
+_SXS_JOURNEY_WEIGHTS: Mapping[str, float] = types.MappingProxyType({
+    "full_spectrum.multimodal_endurance": 150.3,
+    "triage.pipeline_and_hardware_bounds": 148.3,
+    "compute.op_profile_and_stats": 136.6,
+    "memory.cross_hardware_tpu_to_v6e": 96.3,
+    "compiler.graph_and_multihost_scale": 84.3,
+    "distributed.host_retention_and_trace": 69.2,
+    "routing.popstate_resilience_loop": 56.3,
+    "trace_viewer.dialogs_and_overlays": 50.0,
+    "trace_viewer.angular_chrome_workflow": 45.0,
+    "navigation.new_nav_drawer_states": 26.0,
+    "resilience.empty_session_shell": 4.5,
+    "kernel.static_kernel_viewer_workflow": 0.1,
+})
+_DEFAULT_JOURNEY_WEIGHT = 90.0
+_SXS_NODEID_RE = re.compile(
+    r"(?:^|/)test_journey_sxs\.py::[^\[]+\["
+    r"(?:(?:chromium|firefox|webkit)-)?([^\]]+)\](?:@[^@\s]+)?$"
 )
 
 
@@ -129,11 +159,131 @@ def _source_logdir() -> str:
   )
 
 
-def _symlink_traces(src_dir: str | pathlib.Path, dst_dir: pathlib.Path) -> None:
-  """Symlinks `run/*.xplane.pb` trace files from `src_dir` into `dst_dir`."""
+def _stage_traces(src_dir: str | pathlib.Path, dst_dir: pathlib.Path) -> None:
+  """Stages `run/*.xplane.pb` trace files from `src_dir` into `dst_dir`."""
   for trace in pathlib.Path(src_dir).glob("*/*.xplane.pb"):
     (dst_dir / trace.parent.name).mkdir(exist_ok=True)
-    (dst_dir / trace.parent.name / trace.name).symlink_to(trace.resolve())
+    dst = dst_dir / trace.parent.name / trace.name
+    ui_helpers.link_or_copy(trace.resolve(), dst)
+
+
+def _needs_disable_dev_shm_usage() -> bool:
+  """Returns True on Linux when /dev/shm has less than 512 MiB total size."""
+  if not sys.platform.startswith("linux") or not hasattr(os, "statvfs"):
+    return False
+  try:
+    stats = os.statvfs("/dev/shm")
+  except OSError:
+    # Only opt into --disable-dev-shm-usage when /dev/shm is actually readable
+    # and measured below the threshold.
+    return False
+  return stats.f_frsize * stats.f_blocks < _MIN_DEV_SHM_BYTES
+
+
+def _extract_sxs_journey_id(nodeid: str) -> str | None:
+  """Extracts the journey ID from a `test_journey_sxs.py` pytest nodeid."""
+  match = _SXS_NODEID_RE.search(nodeid)
+  return match.group(1) if match else None
+
+
+def _pack_lpt_buckets(
+    nodeids: Sequence[str],
+    num_workers: int,
+    weights: Mapping[str, float] = _SXS_JOURNEY_WEIGHTS,
+) -> list[list[int]]:
+  """Packs collected test indices onto `num_workers` buckets via greedy LPT."""
+  if num_workers <= 0:
+    return []
+  weighted: list[tuple[float, int]] = []
+  for idx, nodeid in enumerate(nodeids):
+    journey_id = _extract_sxs_journey_id(nodeid)
+    weight = (
+        weights.get(journey_id, _DEFAULT_JOURNEY_WEIGHT)
+        if journey_id is not None
+        else _DEFAULT_JOURNEY_WEIGHT
+    )
+    weighted.append((weight, idx))
+  weighted.sort(key=lambda pair: (-pair[0], pair[1]))
+
+  buckets: list[list[int]] = [[] for _ in range(num_workers)]
+  loads = [0.0] * num_workers
+  for weight, idx in weighted:
+    target = min(range(num_workers), key=lambda w: (loads[w], w))
+    buckets[target].append(idx)
+    loads[target] += weight
+  return buckets
+
+
+def _record_expected_sxs_journeys(nodeids: Sequence[str]) -> bool:
+  """Persists collected SxS journey IDs to `XPROF_SXS_SHARD_DIR` when active."""
+  shard_dir = os.environ.get(sxs_report_generator.SHARD_DIR_ENV)
+  if not shard_dir:
+    return False
+  journeys = [
+      jid
+      for nodeid in nodeids
+      if (jid := _extract_sxs_journey_id(nodeid)) is not None
+  ]
+  if not journeys:
+    return False
+  sxs_report_generator.write_expected_journeys(shard_dir, journeys)
+  return True
+
+
+@pytest.hookimpl(optionalhook=True)
+def pytest_xdist_make_scheduler(config: Any, log: Any) -> Any:
+  """Installs deterministic LPT scheduling for parallel SxS shard runs."""
+  if not os.environ.get(sxs_report_generator.SHARD_DIR_ENV):
+    return None
+  # pylint: disable=g-import-not-at-top
+  from xdist.scheduler.load import LoadScheduling  # pyrefly: ignore[missing-import]
+  # pylint: enable=g-import-not-at-top
+
+  class _LptSxsScheduler(LoadScheduling):
+    """Distributes SxS journeys across workers using greedy LPT packing."""
+
+    def schedule(self) -> None:
+      assert self.collection_is_completed
+      if self.collection is not None:
+        super().schedule()
+        return
+      if not self._check_nodes_have_same_collection():
+        self.log("**Different tests collected, aborting run**")
+        return
+      if not self.nodes or not self.node2collection:
+        return
+      self.collection = next(iter(self.node2collection.values()))
+      buckets = _pack_lpt_buckets(self.collection, len(self.nodes))
+      self.pending = []
+      for node, indices in zip(self.nodes, buckets, strict=True):
+        if indices:
+          self.node2pending[node].extend(indices)
+          node.send_runtest_some(indices)
+        node.shutdown()
+
+  return _LptSxsScheduler(config, log)
+
+
+@pytest.hookimpl(optionalhook=True)
+def pytest_xdist_node_collection_finished(
+    node: Any, ids: Sequence[str]
+) -> None:
+  """Records expected SxS journeys once on the xdist controller."""
+  if os.environ.get("PYTEST_XDIST_WORKER"):
+    return
+  config = getattr(node, "config", None)
+  if config is not None and getattr(
+      config, "_xprof_sxs_expected_recorded", False
+  ):
+    return
+  if _record_expected_sxs_journeys(ids) and config is not None:
+    setattr(config, "_xprof_sxs_expected_recorded", True)
+
+
+def pytest_collection_finish(session: Any) -> None:
+  """Records expected SxS journeys during non-xdist (`-n 0`) runs."""
+  if not os.environ.get("PYTEST_XDIST_WORKER"):
+    _record_expected_sxs_journeys([item.nodeid for item in session.items])
 
 
 @pytest.fixture(scope="session")
@@ -147,8 +297,8 @@ def logdir() -> Iterator[str]:
     Path to the profile log directory for the session.
 
   Raises:
-    RuntimeError: If `XPROF_STAGE_SYNTHETIC_RUNS=1` and `gpu-training` is
-      absent.
+    RuntimeError: If `XPROF_STAGE_SYNTHETIC_RUNS=1` and `gpu-training` or
+      `kernel-viewer` is absent.
   """
   source_dir = _source_logdir()
   if (
@@ -163,20 +313,23 @@ def logdir() -> Iterator[str]:
   with tempfile.TemporaryDirectory(prefix="xprof_logdir_") as staged_root:
     staged = pathlib.Path(staged_root, "demo", "plugins", "profile")
     staged.mkdir(parents=True)
-    _symlink_traces(source_dir, staged)
+    _stage_traces(source_dir, staged)
     if (
         not os.environ.get("XPROF_LOGDIR")
         or os.environ.get("XPROF_STAGE_SYNTHETIC_RUNS") == "1"
     ):
       ui_helpers.stage_synthesized_runs(staged, _find_repo_root())
-      if (
-          os.environ.get("XPROF_STAGE_SYNTHETIC_RUNS") == "1"
-          and not (staged / "gpu-training").is_dir()
-      ):
-        raise RuntimeError(
-            "XPROF_STAGE_SYNTHETIC_RUNS=1 requires gpu-training fixture"
-            " (convert/test_xplanes/gpu_training_2.xplane.pb)."
-        )
+      if os.environ.get("XPROF_STAGE_SYNTHETIC_RUNS") == "1":
+        if not (staged / "gpu-training").is_dir():
+          raise RuntimeError(
+              "XPROF_STAGE_SYNTHETIC_RUNS=1 requires gpu-training fixture"
+              " (convert/test_xplanes/gpu_training_2.xplane.pb)."
+          )
+        if not list((staged / "kernel-viewer").glob("*.xplane.pb")):
+          raise RuntimeError(
+              "XPROF_STAGE_SYNTHETIC_RUNS=1 requires kernel-viewer fixture"
+              " (*.xplane.pb)."
+          )
     yield str(staged)
 
 
@@ -190,7 +343,7 @@ def synthesized_logdir(logdir: str) -> Iterator[str]:
   with tempfile.TemporaryDirectory(prefix="xprof_synth_") as synth_root:
     staged = pathlib.Path(synth_root, "demo", "plugins", "profile")
     staged.mkdir(parents=True)
-    _symlink_traces(logdir, staged)
+    _stage_traces(logdir, staged)
     ui_helpers.stage_synthesized_runs(staged, _find_repo_root())
     yield str(staged)
 
@@ -246,7 +399,19 @@ def browser_type_launch_args(
   for flag in CHROMIUM_WEBGPU_ARGS:
     if flag not in existing_args:
       existing_args.append(flag)
+  if (
+      _needs_disable_dev_shm_usage()
+      and "--disable-dev-shm-usage" not in existing_args
+  ):
+    existing_args.append("--disable-dev-shm-usage")
   return {**browser_type_launch_args, "args": existing_args}
+
+
+@pytest.fixture
+def context(context: Any) -> Any:
+  """Blocks external Google Fonts egress across all Playwright tests."""
+  journey_capture.block_external_fonts(context)
+  return context
 
 
 @pytest.fixture(scope="session")
@@ -568,3 +733,5 @@ def browser_errors(request: pytest.FixtureRequest) -> Iterator[BrowserErrors]:
   except AssertionError:
     _dump_failure_artifacts(request.node, tracker)
     raise
+
+# Temporary burn-in snapshot marker: run 20.

@@ -28,8 +28,10 @@ if __package__ in (None, ""):
 
 try:
   from tests.ui import journey_capture
+  from tests.ui import sxs_diff_engine
 except ImportError:
   import journey_capture
+  import sxs_diff_engine
 
 
 @dataclasses.dataclass(frozen=True)
@@ -57,6 +59,7 @@ class _FakePage:
     self._evaluate_results = list(evaluate_results or [])
     self._default_result = default_result
     self.waits: list[int] = []
+    self.evaluate_calls: list[tuple[str, object]] = []
 
   def on(self, event: str, handler: object) -> None:
     self.handlers.setdefault(event, []).append(handler)
@@ -67,7 +70,7 @@ class _FakePage:
         handler(payload)
 
   def evaluate(self, script: str, arg: object = None) -> object:
-    del script, arg
+    self.evaluate_calls.append((script, arg))
     if not self._evaluate_results:
       if self._default_result == "drift":
         return f"<html>drift-{len(self.waits)}</html>"
@@ -79,6 +82,69 @@ class _FakePage:
 
   def wait_for_timeout(self, ms: int) -> None:
     self.waits.append(ms)
+
+
+class _FakeLocator:
+  """Minimal Playwright Locator double returning no matching charts."""
+
+  def all(self) -> list[object]:
+    return []
+
+
+class _CapturePage(_FakePage):
+  """Page double recording screenshot kwargs, font wait order, and boxes."""
+
+  def __init__(
+      self,
+      mask_boxes: Sequence[Sequence[int]] = (),
+      style_results: Sequence[object] | None = None,
+      *,
+      fonts_result: bool = True,
+      include_blur: bool = True,
+  ):
+    results: list[object] = [
+        True,
+        True,  # angular stable
+        [0, True],
+        [0, True],
+        [0, True],  # chart loader
+        [1, 0],  # charts render
+        None,  # raf SVG settle
+        fonts_result,  # fonts.ready
+        "<html>settled</html>",
+        "<html>settled</html>",
+        "<html>settled</html>",  # dom quiescence
+        list(mask_boxes),  # mask_boxes
+        *([{}] if style_results is None else style_results),
+    ]
+    if include_blur:
+      results.insert(0, None)  # blur
+    super().__init__(
+        evaluate_results=results,
+        default_result="<html>settled</html>",
+    )
+    self.mouse = mock.MagicMock()
+    self.screenshot_calls: list[dict[str, object]] = []
+    self.events: list[str] = []
+    self.scripts: list[str] = []
+
+  def evaluate(self, script: str, arg: object = None) -> object:
+    self.scripts.append(script)
+    if script == journey_capture._FONTS_READY_JS:  # pylint: disable=protected-access
+      self.events.append("fonts_ready")
+    return super().evaluate(script, arg)
+
+  def wait_for_load_state(self, state: str, timeout: int) -> None:
+    del state, timeout
+
+  def locator(self, selector: str) -> _FakeLocator:
+    del selector
+    return _FakeLocator()
+
+  def screenshot(self, **kwargs: object) -> bytes:
+    self.screenshot_calls.append(kwargs)
+    self.events.append("screenshot")
+    return b"\x89PNG\r\n\x1a\nfake"
 
 
 # pylint: disable=protected-access
@@ -137,7 +203,6 @@ class JourneyCaptureTest(unittest.TestCase):
   def test_wait_for_dom_quiescence_reports_settled_and_timeout(self):
     """Verifies (html, True) on matching polls and (html, False) on drift."""
     settled_page = _FakePage([
-        "ready",
         journey_capture._PlaywrightError("Execution context destroyed"),
         "<html>A</html>",
         journey_capture._PlaywrightError("Frame navigated mid-poll"),
@@ -149,7 +214,7 @@ class JourneyCaptureTest(unittest.TestCase):
     self.assertTrue(settled)
     self.assertEqual(html, "<html>B</html>")
 
-    drifting_samples = ["ready"] + [f"<html>{i}</html>" for i in range(100)]
+    drifting_samples = [f"<html>{i}</html>" for i in range(100)]
     drifting_page = _FakePage(drifting_samples)
     orig_timeout = journey_capture._QUIESCENCE_TIMEOUT_MS
     journey_capture._QUIESCENCE_TIMEOUT_MS = 10
@@ -161,89 +226,42 @@ class JourneyCaptureTest(unittest.TestCase):
     finally:
       journey_capture._QUIESCENCE_TIMEOUT_MS = orig_timeout
 
-  def test_normalize_generated_attr_ids_preserves_semantic_tab_index(self):
-    """Verifies Material tab IDs keep tab index while CDK IDs collapse."""
-    self.assertEqual(
-        journey_capture.normalize_generated_attr_ids("mat-tab-label-0-1"),
-        "mat-tab-label-N-1",
-    )
-    self.assertEqual(
-        journey_capture.normalize_generated_attr_ids("mat-tab-label-0-2"),
-        "mat-tab-label-N-2",
-    )
-    self.assertEqual(
-        journey_capture.normalize_generated_attr_ids(
-            "mat-tab-group-0-label-1"
-        ),
-        "mat-tab-group-N-label-1",
-    )
-    self.assertEqual(
-        journey_capture.normalize_generated_attr_ids(
-            "mat-tab-group-2-content-0"
-        ),
-        "mat-tab-group-N-content-0",
-    )
-    self.assertEqual(
-        journey_capture.normalize_generated_attr_ids("cdk-stepper-0-label-2"),
-        "cdk-stepper-N-label-2",
-    )
-    self.assertEqual(
-        journey_capture.normalize_generated_attr_ids(
-            "cdk-describedby-message-ng-1-14"
-        ),
-        "cdk-describedby-message-ng-N",
-    )
-    self.assertEqual(
-        journey_capture.normalize_generated_attr_ids(
-            "mat-mdc-tab-label-0-1"
-        ),
-        "mat-mdc-tab-label-N-1",
-    )
-    self.assertEqual(
-        journey_capture.normalize_generated_attr_ids(
-            "mat-tab-content-0-1"
-        ),
-        "mat-tab-content-N-1",
-    )
-    self.assertEqual(
-        journey_capture.normalize_generated_attr_ids(
-            "cdk-stepper-0-content-1"
-        ),
-        "cdk-stepper-N-content-1",
-    )
-    self.assertEqual(
-        journey_capture.normalize_generated_attr_ids(
-            "cdk-describedby-message-ng-5-999"
-        ),
-        "cdk-describedby-message-ng-N",
-    )
-    self.assertEqual(
-        journey_capture.normalize_generated_attr_ids("mat-select-4"),
-        "mat-select-N",
-    )
-    self.assertEqual(
-        journey_capture.normalize_generated_attr_ids("mat-select-4-panel"),
-        "mat-select-N-panel",
-    )
-    self.assertEqual(
-        journey_capture.normalize_generated_attr_ids(
-            "google-visualization-errors-all-7"
-        ),
-        "google-visualization-errors-all-N",
-    )
-
   def test_normalized_html_js_id_regexes_match_python(self):
-    """Verifies the in-page ID regexes mirror normalize_generated_attr_ids."""
+    """Verifies in-page JS regexes mirror sxs_diff_engine canonical rules."""
     js = journey_capture._NORMALIZED_HTML_JS
-    self.assertIn("[hidden]", js)
+    # .cdk-overlay-container must never be removed unconditionally inside the
+    # shared ignored-node pruning selector.
+    ignored_block = js[
+        js.index("const IGNORED_NODE_SELECTOR =") : js.index(
+            "const SHADOW_DIALOG_HOST_SELECTOR ="
+        )
+    ]
+    self.assertIn("[hidden]", ignored_block)
+    self.assertNotIn(".cdk-overlay-container", ignored_block)
+    attr_block = js[js.index("for (const attr of [") : js.index("const val =")]
+    self.assertEqual(
+        tuple(re.findall(r"'([a-z-]+)'", attr_block)),
+        sxs_diff_engine.GENERATED_ID_ATTRS,
+    )
     block = js[js.index("const norm = val") : js.index("if (norm !== val)")]
     self.assertEqual(
         re.findall(r"\.replace\(\s*/(.+?)/g,", block, re.DOTALL),
         [
-            journey_capture._GVIS_ID_RE.pattern,
-            journey_capture._MAT_TWO_COUNTER_ID_RE.pattern,
-            journey_capture._MAT_SINGLE_COUNTER_ID_RE.pattern,
+            sxs_diff_engine.GVIS_ID_RE.pattern,
+            sxs_diff_engine.MAT_TWO_COUNTER_ID_RE.pattern,
+            sxs_diff_engine.MAT_SINGLE_COUNTER_ID_RE.pattern,
         ],
+    )
+
+  def test_normalized_html_masks_origin_and_session_path(self):
+    """Verifies _normalized_html masks localhost origin and session_path."""
+    raw = (
+        '<a href="http://127.0.0.1:8791/?run=tpu&session_path=/tmp/abc&tag=op">'
+        "Link</a>"
+    )
+    self.assertEqual(
+        journey_capture._normalized_html(_FakePage([raw])),
+        '<a href="/?run=tpu&session_path=<masked>&tag=op">Link</a>',
     )
 
   def test_wait_for_angular_stable_handles_bootstrap_errors_and_timeouts(self):
@@ -298,6 +316,38 @@ class JourneyCaptureTest(unittest.TestCase):
 
     # 6. Placeholder about:blank iframes are excluded from iframe bypass.
     self.assertIn("about:blank", journey_capture._ANGULAR_IS_STABLE_JS)
+    # 7. Trace Viewer v2 waits for WASM trace ingestion and clear overlays
+    # rather than hanging on periodic component timers.
+    self.assertIn(
+        journey_capture.TRACE_VIEWER_V2_CANVAS_SELECTOR,
+        journey_capture._ANGULAR_IS_STABLE_JS,
+    )
+    self.assertIn(
+        journey_capture.TRACE_VIEWER_V2_LOADING_SELECTOR,
+        journey_capture._ANGULAR_IS_STABLE_JS,
+    )
+    self.assertIn(
+        journey_capture.TRACE_VIEWER_V2_LOADED_JS_EXPR,
+        journey_capture._ANGULAR_IS_STABLE_JS,
+    )
+    # 8. Hidden spinners (e.g., CAPTURE PROFILE's visibility: hidden
+    # mat-spinner) must not keep Angular stability polling until timeout.
+    self.assertIn(
+        "window.getComputedStyle", journey_capture._ANGULAR_IS_STABLE_JS
+    )
+    self.assertIn(
+        "cs.visibility === 'hidden'", journey_capture._ANGULAR_IS_STABLE_JS
+    )
+    self.assertIn(
+        "cs.visibility === 'collapse'", journey_capture._ANGULAR_IS_STABLE_JS
+    )
+    self.assertIn(
+        "cs.display === 'none'", journey_capture._ANGULAR_IS_STABLE_JS
+    )
+    self.assertNotIn(
+        f"document.querySelector('{journey_capture._HOST_SPINNER_SELECTOR}')",
+        journey_capture._ANGULAR_IS_STABLE_JS,
+    )
 
   def test_nested_doc_is_painted_rejects_empty_body_and_about_blank(self):
     """Verifies empty body children and about:blank are rejected."""
@@ -625,56 +675,375 @@ class JourneyCaptureTest(unittest.TestCase):
   def test_capture_waypoint_records_mask_boxes_and_single_unmasked_screenshot(
       self,
   ):
-    """Verifies capture_waypoint takes one unmasked PNG and records boxes."""
-    screenshot_calls: list[dict[str, object]] = []
-
-    class _CapturePage(_FakePage):
-      """Page double recording screenshot kwargs and mask-box evaluation."""
-
-      def __init__(self):
-        super().__init__(
-            evaluate_results=[
-                None,  # blur
-                True,
-                True,  # angular stable
-                [0, True],
-                [0, True],
-                [0, True],  # chart loader
-                [1, 0],  # charts render
-                None,  # raf SVG settle
-                "ready",  # fonts.ready
-                "<html>settled</html>",
-                "<html>settled</html>",
-                "<html>settled</html>",  # dom quiescence
-                [[10, 20, 110, 44], [0, 860, 120, 890]],  # mask_boxes
-            ],
-            default_result="<html>settled</html>",
-        )
-        self.mouse = mock.MagicMock()
-
-      def wait_for_load_state(self, state: str, timeout: int) -> None:
-        del state, timeout
-
-      def locator(self, selector: str) -> object:
-        del selector
-        loc = mock.MagicMock()
-        loc.all.return_value = []
-        return loc
-
-      def screenshot(self, **kwargs: object) -> bytes:
-        screenshot_calls.append(kwargs)
-        return b"\x89PNG\r\n\x1a\nfake"
-
-    page = _CapturePage()
+    """Verifies capture_waypoint takes one unmasked PNG and respects hover."""
+    page = _CapturePage(
+        mask_boxes=[[10, 20, 110, 44], [0, 860, 120, 890]],
+        style_results=[{
+            "--mat-sys-surface": " #ffffff ",
+            "--mat-sys-primary": "#0b57d0",
+            "--mdc-unrelated": "#000000",
+        }],
+        include_blur=True,
+    )
     recorder = journey_capture.NetworkRecorder(page)
-    with mock.patch.object(journey_capture, "sync_api", None):
+    order: list[str] = []
+    orig_network_wait = recorder.wait_for_quiescence
+    orig_dom_wait = journey_capture._wait_for_dom_quiescence
+
+    def _track_network(p: object) -> bool:
+      order.append("network")
+      return orig_network_wait(p)
+
+    def _track_dom(p: object) -> tuple[str, bool]:
+      order.append("dom")
+      return orig_dom_wait(p)
+
+    with (
+        mock.patch.object(journey_capture, "sync_api", None),
+        mock.patch.object(
+            recorder, "wait_for_quiescence", side_effect=_track_network
+        ),
+        mock.patch.object(
+            journey_capture, "_wait_for_dom_quiescence", side_effect=_track_dom
+        ),
+    ):
       wp = journey_capture.capture_waypoint(page, recorder, "00_overview_page")
 
-    self.assertEqual(len(screenshot_calls), 1)
-    self.assertNotIn("mask", screenshot_calls[0])
-    self.assertNotIn("mask_color", screenshot_calls[0])
+    self.assertEqual(order, ["network", "dom"])
+    self.assertEqual(len(page.screenshot_calls), 1)
+    self.assertNotIn("mask", page.screenshot_calls[0])
+    self.assertNotIn("mask_color", page.screenshot_calls[0])
     self.assertTrue(wp.stabilized)
     self.assertEqual(wp.mask_boxes, ((10, 20, 110, 44), (0, 860, 120, 890)))
+    self.assertEqual(
+        wp.style_tokens,
+        {
+            "--mat-sys-primary": "#0b57d0",
+            "--mat-sys-surface": "#ffffff",
+        },
+    )
+    self.assertEqual(
+        list(wp.style_tokens.keys()),
+        ["--mat-sys-primary", "--mat-sys-surface"],
+    )
+    self.assertEqual(
+        page.mouse.move.call_args_list, [mock.call(0, 0), mock.call(0, 0)]
+    )
+    self.assertTrue(any("blur()" in script for script in page.scripts))
+
+    hover_page = _CapturePage(
+        mask_boxes=[[10, 20, 110, 44], [0, 860, 120, 890]],
+        include_blur=False,
+    )
+    hover_recorder = journey_capture.NetworkRecorder(hover_page)
+    with mock.patch.object(journey_capture, "sync_api", None):
+      hover_wp = journey_capture.capture_waypoint(
+          hover_page,
+          hover_recorder,
+          "01_hover_kernel_event_auto",
+          reset_pointer=False,
+      )
+
+    self.assertTrue(hover_wp.stabilized)
+    self.assertEqual(
+        hover_wp.mask_boxes, ((10, 20, 110, 44), (0, 860, 120, 890))
+    )
+    hover_page.mouse.move.assert_not_called()
+    self.assertFalse(any("blur()" in script for script in hover_page.scripts))
+    self.assertTrue(
+        any("requestAnimationFrame" in script for script in hover_page.scripts)
+    )
+
+  def test_capture_waypoint_records_network_quiescence_timeout(self):
+    """Verifies capture_waypoint marks unsettled when API quiescence times out."""
+    page = _CapturePage()
+    recorder = journey_capture.NetworkRecorder(page)
+    with (
+        mock.patch.object(journey_capture, "sync_api", None),
+        mock.patch.object(recorder, "wait_for_quiescence", return_value=False),
+    ):
+      wp = journey_capture.capture_waypoint(page, recorder, "01_event_details")
+
+    self.assertFalse(wp.stabilized)
+    self.assertIn("network_quiescence_timeout", wp.unsettled_reasons)
+
+  def test_waypoint_capture_defaults_style_tokens_to_empty_dict(self):
+    """Verifies WaypointCapture remains backward-compatible without tokens."""
+    wp = journey_capture.WaypointCapture(
+        name="00_overview_page",
+        png_bytes=b"",
+        html="<html/>",
+        requests=[],
+    )
+    self.assertEqual(wp.style_tokens, {})
+
+  def test_capture_style_tokens_filters_sorts_and_passes_prefix(self):
+    """Verifies capture_style_tokens passes prefix, trims, filters, and sorts."""
+    page = _FakePage(
+        evaluate_results=[
+            {
+                " --mat-sys-surface ": "  #fff  ",
+                "--mat-sys-outline": "#747775",
+                "--mat-sys-empty": "   ",
+                "--other-token": "#123456",
+                "--mat-sys-non-str": 42,
+            },
+        ]
+    )
+
+    tokens = journey_capture.capture_style_tokens(page)
+    self.assertEqual(
+        tokens,
+        {
+            "--mat-sys-outline": "#747775",
+            "--mat-sys-surface": "#fff",
+        },
+    )
+    self.assertEqual(
+        list(tokens.keys()),
+        ["--mat-sys-outline", "--mat-sys-surface"],
+    )
+    self.assertEqual(
+        page.evaluate_calls,
+        [(
+            journey_capture._STYLE_TOKENS_JS,
+            journey_capture._STYLE_TOKEN_PREFIX,
+        )],
+    )
+    self.assertEqual(page.waits, [])
+
+  def test_capture_style_tokens_retries_transient_playwright_error(self):
+    """Verifies transient _PlaywrightError retries before succeeding."""
+    page = _FakePage(
+        evaluate_results=[
+            journey_capture._PlaywrightError("context destroyed"),
+            journey_capture._PlaywrightError("navigating"),
+            {"--mat-sys-primary": "#0b57d0"},
+        ]
+    )
+
+    tokens, ok = journey_capture._capture_style_tokens_with_status(page)
+    self.assertTrue(ok)
+    self.assertEqual(tokens, {"--mat-sys-primary": "#0b57d0"})
+    self.assertEqual(
+        page.waits,
+        [
+            journey_capture._STYLE_TOKEN_RETRY_DELAY_MS,
+            journey_capture._STYLE_TOKEN_RETRY_DELAY_MS,
+        ],
+    )
+
+  def test_capture_style_tokens_warns_and_signals_failure(self):
+    """Verifies exhausted retries and non-mapping payloads warn and fail."""
+    failing_page = _FakePage(
+        evaluate_results=[
+            journey_capture._PlaywrightError("context destroyed"),
+            journey_capture._PlaywrightError("context destroyed"),
+            journey_capture._PlaywrightError("context destroyed"),
+        ]
+    )
+    with self.assertLogs(level="WARNING") as err_logs:
+      tokens, ok = journey_capture._capture_style_tokens_with_status(
+          failing_page
+      )
+    self.assertFalse(ok)
+    self.assertEqual(tokens, {})
+    self.assertEqual(
+        failing_page.waits,
+        [
+            journey_capture._STYLE_TOKEN_RETRY_DELAY_MS,
+            journey_capture._STYLE_TOKEN_RETRY_DELAY_MS,
+        ],
+    )
+    self.assertIn("after 3 attempts", "\n".join(err_logs.output))
+
+    non_mapping_page = _FakePage(evaluate_results=["not-a-mapping"])
+    with self.assertLogs(level="WARNING") as type_logs:
+      tokens, ok = journey_capture._capture_style_tokens_with_status(
+          non_mapping_page
+      )
+    self.assertFalse(ok)
+    self.assertEqual(tokens, {})
+    self.assertEqual(non_mapping_page.waits, [])
+    self.assertIn("expected Mapping", "\n".join(type_logs.output))
+
+  def test_capture_waypoint_marks_unsettled_when_style_tokens_fail(self):
+    """Verifies capture_waypoint marks unsettled when token capture fails."""
+    err_page = _CapturePage(
+        style_results=[
+            journey_capture._PlaywrightError("boom"),
+            journey_capture._PlaywrightError("boom"),
+            journey_capture._PlaywrightError("boom"),
+        ]
+    )
+    with mock.patch.object(journey_capture, "sync_api", None):
+      with self.assertLogs(level="WARNING"):
+        wp_err = journey_capture.capture_waypoint(
+            err_page, journey_capture.NetworkRecorder(err_page), "00_overview"
+        )
+    self.assertFalse(wp_err.stabilized)
+    self.assertEqual(wp_err.unsettled_reasons, ("style_tokens_capture_failed",))
+    self.assertEqual(wp_err.style_tokens, {})
+
+    bad_type_page = _CapturePage(style_results=["not-a-mapping"])
+    with mock.patch.object(journey_capture, "sync_api", None):
+      with self.assertLogs(level="WARNING"):
+        wp_bad_type = journey_capture.capture_waypoint(
+            bad_type_page,
+            journey_capture.NetworkRecorder(bad_type_page),
+            "00_overview",
+        )
+    self.assertFalse(wp_bad_type.stabilized)
+    self.assertEqual(
+        wp_bad_type.unsettled_reasons, ("style_tokens_capture_failed",)
+    )
+    self.assertEqual(wp_bad_type.style_tokens, {})
+
+  def test_wait_for_fonts_ready_handles_settle_timeout_and_errors(self):
+    """Verifies bounded document.fonts.ready settle, timeout, and retry."""
+    self.assertIn("document.fonts.ready", journey_capture._FONTS_READY_JS)
+    self.assertIn("setTimeout", journey_capture._FONTS_READY_JS)
+    self.assertIn("clearTimeout", journey_capture._FONTS_READY_JS)
+
+    settled_page = _FakePage([True])
+    self.assertTrue(
+        journey_capture._wait_for_fonts_ready(settled_page, timeout_ms=2500)
+    )
+    self.assertEqual(len(settled_page.evaluate_calls), 1)
+    script, arg = settled_page.evaluate_calls[0]
+    self.assertEqual(script, journey_capture._FONTS_READY_JS)
+    self.assertIsInstance(arg, int)
+    self.assertGreater(arg, 0)
+    self.assertLessEqual(arg, 2500)
+
+    timed_out_page = _FakePage([False])
+    with self.assertLogs(level="WARNING") as timeout_logs:
+      self.assertFalse(
+          journey_capture._wait_for_fonts_ready(timed_out_page, timeout_ms=1500)
+      )
+    self.assertEqual(len(timed_out_page.evaluate_calls), 1)
+    self.assertIn(
+        "document.fonts.ready did not settle within 1500ms",
+        "\n".join(timeout_logs.output),
+    )
+
+    retry_page = _FakePage([
+        journey_capture._PlaywrightError("Execution context destroyed"),
+        True,
+    ])
+    self.assertTrue(journey_capture._wait_for_fonts_ready(retry_page))
+    self.assertEqual(len(retry_page.evaluate_calls), 2)
+    self.assertEqual(retry_page.waits, [journey_capture._FONTS_READY_POLL_MS])
+
+    always_failing_page = _FakePage(
+        [journey_capture._PlaywrightError("context closed")] * 20
+    )
+    with (
+        mock.patch.object(
+            journey_capture.time,
+            "monotonic",
+            lambda: sum(always_failing_page.waits) / 1000,
+        ),
+        mock.patch.object(journey_capture, "_FONTS_READY_POLL_MS", 100),
+        self.assertLogs(level="WARNING") as failing_logs,
+    ):
+      self.assertFalse(
+          journey_capture._wait_for_fonts_ready(
+              always_failing_page, timeout_ms=300
+          )
+      )
+    self.assertEqual(always_failing_page.waits, [100, 100, 100])
+    self.assertIn("context closed", "\n".join(failing_logs.output))
+
+  def test_capture_waypoint_awaits_fonts_ready_before_screenshot(self):
+    """Verifies capture_waypoint awaits fonts before screenshot and logs cap."""
+    for fonts_ready_result, expected_stabilized, expected_reasons in (
+        (True, True, ()),
+        (False, False, ("fonts_ready_timeout",)),
+    ):
+      with self.subTest(fonts_ready_result=fonts_ready_result):
+        page = _CapturePage(fonts_result=fonts_ready_result)
+        recorder = journey_capture.NetworkRecorder(page)
+        with mock.patch.object(journey_capture, "sync_api", None):
+          if not fonts_ready_result:
+            with self.assertLogs(level="WARNING"):
+              wp = journey_capture.capture_waypoint(
+                  page, recorder, "00_overview_page"
+              )
+          else:
+            wp = journey_capture.capture_waypoint(
+                page, recorder, "00_overview_page"
+            )
+
+        self.assertEqual(page.events, ["fonts_ready", "screenshot"])
+        self.assertEqual(wp.stabilized, expected_stabilized)
+        self.assertEqual(wp.unsettled_reasons, expected_reasons)
+
+  def test_block_external_fonts_matches_google_fonts_and_fulfills_cleanly(self):
+    """Verifies external Google Fonts URLs are fulfilled with empty 200 CSS."""
+    matched_urls = (
+        "https://fonts.googleapis.com/css2?family=Roboto",
+        "http://fonts.googleapis.com/icon?family=Material+Icons",
+        "https://fonts.gstatic.com/s/roboto/v30/font.woff2",
+        "http://fonts.gstatic.com/s/googlesans/v1/font.woff2",
+        "HTTPS://FONTS.GOOGLEAPIS.COM:443/css?family=Roboto",
+        "https://fonts.googleapis.com",
+    )
+    unmatched_urls = (
+        "https://www.gstatic.com/charts/loader.js",
+        "http://127.0.0.1:8000/data/plugin/profile/index.html",
+        "https://fonts.googleapis.com.example.com/css2?family=Roboto",
+        "http://127.0.0.1:8000/api?next=https://fonts.googleapis.com/css2",
+    )
+    for url in matched_urls:
+      with self.subTest(matched_url=url):
+        self.assertIsNotNone(
+            journey_capture.EXTERNAL_FONTS_ROUTE_RE.search(url)
+        )
+    for url in unmatched_urls:
+      with self.subTest(unmatched_url=url):
+        self.assertIsNone(journey_capture.EXTERNAL_FONTS_ROUTE_RE.search(url))
+
+    class _FakeRouteTarget:
+      """Minimal Playwright context/page double recording route calls."""
+
+      def __init__(self):
+        self.routes: list[tuple[object, object]] = []
+
+      def route(self, pattern: object, handler: object) -> None:
+        self.routes.append((pattern, handler))
+
+    class _FakeRoute:
+      """Minimal Playwright Route double recording fulfill/abort calls."""
+
+      def __init__(self):
+        self.fulfilled: list[dict[str, object]] = []
+        self.aborted = False
+
+      def fulfill(self, **kwargs: object) -> None:
+        self.fulfilled.append(kwargs)
+
+      def abort(self) -> None:
+        self.aborted = True
+
+    target = _FakeRouteTarget()
+    handler = journey_capture.block_external_fonts(target)
+    self.assertEqual(
+        target.routes, [(journey_capture.EXTERNAL_FONTS_ROUTE_RE, handler)]
+    )
+
+    fake_route = _FakeRoute()
+    handler(fake_route)
+    self.assertFalse(fake_route.aborted)
+    self.assertEqual(
+        fake_route.fulfilled,
+        [{
+            "status": 200,
+            "content_type": "text/css; charset=utf-8",
+            "headers": {"Access-Control-Allow-Origin": "*"},
+            "body": "",
+        }],
+    )
 
 
 if __name__ == "__main__":

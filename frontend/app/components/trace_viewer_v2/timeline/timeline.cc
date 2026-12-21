@@ -50,6 +50,7 @@
 #include "frontend/app/components/trace_viewer_v2/timeline/motion.h"
 #include "frontend/app/components/trace_viewer_v2/timeline/packed_timeline_storage.h"
 #include "frontend/app/components/trace_viewer_v2/timeline/time_range.h"
+#include "frontend/app/components/trace_viewer_v2/timeline/timeline_event_lookup.h"
 #include "frontend/app/components/trace_viewer_v2/timeline/timeline_hlo_dependencies.h"
 #include "frontend/app/components/trace_viewer_v2/timeline/timeline_internal.h"
 #include "frontend/app/components/trace_viewer_v2/timeline/track_order.h"
@@ -6528,31 +6529,68 @@ void Timeline::RevealEvent(int index, absl::string_view name,
   // Tolerance in microseconds to accommodate floating-point conversion jitter
   // across the JavaScript/WASM boundary (e.g. double precision differences).
   constexpr Microseconds kTimestampToleranceUs = 1.0;
+  // Per-level candidate cap for the second look at levels where the default cap
+  // of `FindEventByIdentity` hid a match.
+  constexpr size_t kMaxFallbackCandidatesPerLevel = 4096;
 
-  const size_t n = timeline_data_.TimedEventCount();
-
-  auto matches_identity = [&](size_t i) {
-    if (std::abs(timeline_data_.EntryStartUs(i) - start_us) >=
-        kTimestampToleranceUs) {
-      return false;
-    }
-    const Microseconds entry_dur = timeline_data_.EntryTotalUs(i);
-    const bool durations_match =
-        (std::isnan(entry_dur) && std::isnan(duration_us)) ||
-        (entry_dur <= 0.0 && duration_us <= 0.0) ||
-        std::abs(entry_dur - duration_us) < kTimestampToleranceUs;
-    return durations_match && GetEventName(static_cast<int>(i)) == name;
-  };
+  const EventIdentity identity = {
+      .name = name, .start_us = start_us, .duration_us = duration_us};
 
   int target_index = -1;
-  if (index >= 0 && static_cast<size_t>(index) < n &&
-      matches_identity(static_cast<size_t>(index))) {
+  if (MatchesEventIdentity(timeline_data_, index, identity,
+                           kTimestampToleranceUs)) {
     target_index = index;
   } else {
-    for (size_t i = 0; i < n; ++i) {
-      if (matches_identity(i)) {
-        target_index = static_cast<int>(i);
-        break;
+    // Try tight tolerance first so busy unrelated levels do not overflow the
+    // per-level candidate cap over a wide 1 us window.
+    EventLookupResult result = FindEventByIdentity(timeline_data_, identity);
+    if (result.status == EventLookupStatus::kNotFound) {
+      result =
+          FindEventByIdentity(timeline_data_, identity, kTimestampToleranceUs);
+    }
+    // Look for an exact match first, so that a burst of earlier near events
+    // cannot use up the cap before the events at `start_us` are inspected.
+    if (result.exact_candidates_truncated &&
+        !MatchesEventIdentity(timeline_data_, result.first_match_index,
+                              identity, /*tolerance_us=*/0.0)) {
+      const EventLookupResult exact_result =
+          FindEventByIdentity(timeline_data_, identity, /*tolerance_us=*/0.0,
+                              kMaxFallbackCandidatesPerLevel);
+      if (exact_result.first_match_index != -1) result = exact_result;
+    }
+    if (result.first_match_index == -1 && result.near_candidates_truncated) {
+      result =
+          FindEventByIdentity(timeline_data_, identity, kTimestampToleranceUs,
+                              kMaxFallbackCandidatesPerLevel);
+    }
+    // Preserve first-match tie-breaking for legacy 4-arg callers (e.g. flow
+    // navigation on integer-us traces that omit pid/track).
+    target_index = result.first_match_index;
+
+    const bool has_level_index =
+        timeline_data_.total_levels() > 0 &&
+        (timeline_data_.HasContiguousLevelOrder() ||
+         (timeline_data_.level_event_indices.size() ==
+              timeline_data_.total_events() &&
+          timeline_data_.level_offsets.back() ==
+              timeline_data_.total_events()));
+    if (target_index == -1 &&
+        !(timeline_data_.all_levels_start_sorted && has_level_index)) {
+      // Fallback for unsorted or unindexed data that FindEventByIdentity
+      // skips. Prefers an exact match over an earlier near match.
+      const int timed_event_count =
+          static_cast<int>(timeline_data_.TimedEventCount());
+      for (int i = 0; i < timed_event_count; ++i) {
+        if (!MatchesEventIdentity(timeline_data_, i, identity,
+                                  kTimestampToleranceUs)) {
+          continue;
+        }
+        if (MatchesEventIdentity(timeline_data_, i, identity,
+                                 /*tolerance_us=*/0.0)) {
+          target_index = i;
+          break;
+        }
+        if (target_index == -1) target_index = i;
       }
     }
   }
@@ -6562,6 +6600,16 @@ void Timeline::RevealEvent(int index, absl::string_view name,
   } else {
     ShowNavigationWarningNotification("Event not found");
   }
+}
+
+EventLookupStatus Timeline::RevealEventByIdentity(
+    const EventIdentity& identity) {
+  const EventLookupResult result =
+      FindEventByIdentity(timeline_data_, identity);
+  if (result.status == EventLookupStatus::kFound) {
+    RevealEvent(result.event_index);
+  }
+  return result.status;
 }
 
 void Timeline::ZoomEvent(int event_index) {

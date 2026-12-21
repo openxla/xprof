@@ -27,6 +27,19 @@ import {Table} from 'org_xprof/frontend/app/components/chart/table/table';
 
 type ColumnIdxArr = Array<number | google.visualization.ColumnSpec>;
 
+const CATEGORY_PIE_CHART_OPTIONS: google.visualization.PieChartOptions = {
+  ...PIE_CHART_OPTIONS,
+  width: 400,
+  height: 400,
+  chartArea: {
+    width: '70%',
+    height: '70%',
+  },
+  title: 'Percentage of self time per HLO op category',
+  colors: PIE_CHART_PALETTE,
+  sliceVisibilityThreshold: 0.01,
+};
+
 /**
  * An operation level analysis table view component (step appregation: total).
  */
@@ -42,6 +55,7 @@ export class OperationLevelAnalysis
   implements OnInit, OnChanges
 {
   private readonly zone = inject(NgZone);
+  private readonly hostElementRef: ElementRef<HTMLElement> = inject(ElementRef);
   /** The roofline model data, original dataset */
   // used for table chart and pie chart
   @Input() rooflineModelData?: google.visualization.DataTable | null = null;
@@ -49,6 +63,7 @@ export class OperationLevelAnalysis
   // data for scatter chart, heavey data preprocessing handled in parent
   @Input() rooflineSeriesData?: google.visualization.DataTable | null = null;
   @Input() scatterChartOptions: google.visualization.ScatterChartOptions = {};
+  @Input() darkTheme = false;
   // Op name prepopulated from url
   @Input() selectedOp = '';
   // Whether the source code service is available.
@@ -64,18 +79,7 @@ export class OperationLevelAnalysis
   dataInfoCategoryPieChart: ChartDataInfo = {
     data: null,
     dataProvider: this.pieChartDataProvider,
-    options: {
-      ...PIE_CHART_OPTIONS,
-      width: 400,
-      height: 400,
-      chartArea: {
-        width: '70%',
-        height: '70%',
-      },
-      title: 'Percentage of self time per HLO op category',
-      colors: PIE_CHART_PALETTE,
-      sliceVisibilityThreshold: 0.01,
-    },
+    options: {...CATEGORY_PIE_CHART_OPTIONS},
   };
   dataInfoRooflineScatterChart: ChartDataInfo = {
     data: null,
@@ -98,6 +102,32 @@ export class OperationLevelAnalysis
 
   ngOnInit() {
     this.update();
+  }
+
+  private applyPieChartTheme() {
+    if (!this.darkTheme) {
+      this.dataInfoCategoryPieChart.options = {...CATEGORY_PIE_CHART_OPTIONS};
+      return;
+    }
+    const style = getComputedStyle(this.hostElementRef.nativeElement);
+    const onSurface =
+      style.getPropertyValue('--mat-sys-on-surface').trim() || '#e6e1e5';
+    const surface =
+      style.getPropertyValue('--mat-sys-surface').trim() || '#141218';
+    const baseLegend =
+      typeof CATEGORY_PIE_CHART_OPTIONS.legend === 'object'
+        ? CATEGORY_PIE_CHART_OPTIONS.legend
+        : undefined;
+    const darkOptions: google.visualization.PieChartOptions = {
+      ...CATEGORY_PIE_CHART_OPTIONS,
+      titleTextStyle: {color: onSurface},
+      pieSliceBorderColor: surface,
+      legend: {
+        ...baseLegend,
+        textStyle: {...baseLegend?.textStyle, color: onSurface},
+      },
+    };
+    this.dataInfoCategoryPieChart.options = darkOptions;
   }
 
   private addSourceInfoClickListener() {
@@ -135,6 +165,18 @@ export class OperationLevelAnalysis
       this.sourceCodeServiceIsAvailable
     ) {
       this.addSourceInfoClickListener();
+    }
+    const onlyThemeChanges = Object.keys(changes).every(
+      (key) => key === 'scatterChartOptions' || key === 'darkTheme',
+    );
+    if (onlyThemeChanges) {
+      if (changes['scatterChartOptions']) {
+        this.updateAndDrawScatterChart();
+      }
+      if (changes['darkTheme']) {
+        this.updateAndDrawPieCharts();
+      }
+      return;
     }
     this.update();
   }
@@ -195,6 +237,7 @@ export class OperationLevelAnalysis
     const opCategoryIndex = this.dataTable.getColumnIndex('category');
     const opTotalSelfTimeIndex =
       this.dataTable.getColumnIndex('total_self_time');
+    this.applyPieChartTheme();
     this.dataInfoCategoryPieChart.customChartDataProcessor =
       new CategoryTableDataProcessor(
         this.getFilters(),
@@ -206,11 +249,10 @@ export class OperationLevelAnalysis
 
   updateAndDrawScatterChart() {
     if (!this.rooflineSeriesData) return;
-    this.dataInfoRooflineScatterChart.options = Object.assign(
-      {},
-      this.dataInfoRooflineScatterChart.options,
-      this.scatterChartOptions,
-    );
+    this.dataInfoRooflineScatterChart.options = {
+      ...SCATTER_CHART_OPTIONS,
+      ...this.scatterChartOptions,
+    };
     this.dataInfoRooflineScatterChart.dataProvider.notifyCharts();
   }
 }

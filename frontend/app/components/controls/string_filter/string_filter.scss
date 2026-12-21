@@ -1,6 +1,7 @@
 /** CSS for string filter component. */
 
 @use 'frontend/app/styles/common';
+@use '../dark_form_field';
 
 :host {
   display: block;
@@ -16,4 +17,19 @@ mat-icon {
 .control {
   width: 240px;
   margin-right: 8px;
+}
+
+@include dark_form_field.root-dark-outlined-form-field {
+  mat-icon {
+    color: var(--mat-sys-on-surface-variant);
+  }
+
+  button[mat-icon-button] {
+    color: var(--mat-sys-on-surface);
+  }
+
+  button[mat-icon-button][aria-label='Switch from Exact Match to Contains'] {
+    // stylelint-disable-next-line declaration-no-important -- Overrides inline background-color without altering Light-mode DOM.
+    background-color: var(--mat-sys-surface-container-highest) !important;
+  }
 }

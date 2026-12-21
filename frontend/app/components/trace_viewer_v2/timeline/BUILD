@@ -304,8 +304,10 @@ cc_test(
     name = "timeline_event_lookup_test",
     srcs = ["timeline_event_lookup_test.cc"],
     deps = [
+        ":constants",
         ":timeline",
         "@com_google_googletest//:gtest_main",
+        "@org_xprof//frontend/app/components/trace_viewer_v2/color:colors",
         "@org_xprof//frontend/app/components/trace_viewer_v2/trace_helper:trace_event",
     ],
 )

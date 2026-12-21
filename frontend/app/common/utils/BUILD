@@ -14,6 +14,13 @@ ts_library(
 )
 
 ts_library(
+    name = "gm3_flag",
+    srcs = [
+        "gm3_flag.ts",
+    ],
+)
+
+ts_library(
     name = "utils",
     srcs = [
         "diff_utils.ts",

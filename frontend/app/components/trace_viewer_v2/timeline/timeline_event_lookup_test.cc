@@ -6,9 +6,12 @@
 #include <cstdint>
 #include <limits>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include <gtest/gtest.h>
+#include "frontend/app/components/trace_viewer_v2/color/colors.h"
+#include "frontend/app/components/trace_viewer_v2/timeline/constants.h"
 #include "frontend/app/components/trace_viewer_v2/timeline/timeline.h"
 #include "frontend/app/components/trace_viewer_v2/trace_helper/trace_event.h"
 
@@ -22,15 +25,24 @@ struct TestEvent {
   uint16_t level = 0;
 };
 
+// Returns an expanded track of one level.
+Group MakeTrack(std::string name, int level, ProcessId pid) {
+  return {.name = std::move(name),
+          .start_level = level,
+          .nesting_level = kThreadNestingLevel,
+          .expanded = true,
+          .level_count = 1,
+          .pid = pid};
+}
+
 // Builds data with three tracks of one level each: "XLA Ops" of process 1 on
 // level 0, "XLA Ops" of process 2 on level 1 and "Steps" of process 2 on level
 // 2. `events` must be sorted by level, then by start time.
 FlameChartTimelineData MakeData(const std::vector<TestEvent>& events) {
   FlameChartTimelineData data;
-  data.groups = {
-      {.name = "XLA Ops", .start_level = 0, .level_count = 1, .pid = 1},
-      {.name = "XLA Ops", .start_level = 1, .level_count = 1, .pid = 2},
-      {.name = "Steps", .start_level = 2, .level_count = 1, .pid = 2}};
+  data.groups = {MakeTrack("XLA Ops", /*level=*/0, /*pid=*/1),
+                 MakeTrack("XLA Ops", /*level=*/1, /*pid=*/2),
+                 MakeTrack("Steps", /*level=*/2, /*pid=*/2)};
   data.level_offsets.assign(/*total_levels=*/3 + 1, 0);
   for (const TestEvent& event : events) {
     data.level_event_indices.push_back(
@@ -479,6 +491,273 @@ TEST(MatchesEventIdentityTest, DoesNotMatchEventOfOtherProcessOrTrack) {
                                      .start_us = 10.0,
                                      .duration_us = 2.0,
                                      .track_name = "Steps"}));
+}
+
+class RevealEventTest : public ::testing::Test {
+ protected:
+  // Loads `events`, see MakeData(), and shows the time range [0, 100].
+  void LoadEvents(const std::vector<TestEvent>& events) {
+    timeline_.SetTimelineData(MakeData(events));
+    timeline_.set_data_time_range({0.0, 100.0});
+    timeline_.SetVisibleRange({0.0, 100.0});
+  }
+
+  ColorPalette palette_ = ColorPalette::Default();
+  Timeline timeline_{palette_};
+};
+
+TEST_F(RevealEventTest, SelectsEventWithIdentity) {
+  LoadEvents({{"fusion.1", 10.0, 2.0}, {"fusion.2", 20.0, 2.0}});
+  const EventIdentity identity = {
+      .name = "fusion.2", .start_us = 20.0, .duration_us = 2.0};
+
+  const EventLookupStatus status = timeline_.RevealEventByIdentity(identity);
+
+  EXPECT_EQ(status, EventLookupStatus::kFound);
+  EXPECT_EQ(timeline_.selected_event_index(), 1);
+}
+
+TEST_F(RevealEventTest, KeepsSelectionWithoutWarningIfNoEventHasIdentity) {
+  LoadEvents({{"fusion.1", 10.0, 2.0}});
+  timeline_.set_selected_event_index_for_test(0);
+  const EventIdentity identity = {
+      .name = "fusion.2", .start_us = 20.0, .duration_us = 2.0};
+
+  const EventLookupStatus status = timeline_.RevealEventByIdentity(identity);
+
+  EXPECT_EQ(status, EventLookupStatus::kNotFound);
+  EXPECT_EQ(timeline_.selected_event_index(), 0);
+  EXPECT_EQ(timeline_.get_bounds_notification_message_for_test(), "");
+}
+
+TEST_F(RevealEventTest, SelectsNoneOfSeveralEventsWithIdentity) {
+  LoadEvents(
+      {{"fusion.1", 10.0, 2.0, /*level=*/0}, {"fusion.1", 10.0, 2.0, 1}});
+  const EventIdentity identity = {
+      .name = "fusion.1", .start_us = 10.0, .duration_us = 2.0};
+
+  const EventLookupStatus status = timeline_.RevealEventByIdentity(identity);
+
+  EXPECT_EQ(status, EventLookupStatus::kAmbiguous);
+  EXPECT_EQ(timeline_.selected_event_index(), -1);
+  EXPECT_EQ(timeline_.get_bounds_notification_message_for_test(), "");
+}
+
+TEST_F(RevealEventTest, SelectsEventOfProcessAmongEventsWithIdentity) {
+  LoadEvents(
+      {{"fusion.1", 10.0, 2.0, /*level=*/0}, {"fusion.1", 10.0, 2.0, 1}});
+  const EventIdentity identity = {
+      .name = "fusion.1", .start_us = 10.0, .duration_us = 2.0, .pid = 2};
+
+  const EventLookupStatus status = timeline_.RevealEventByIdentity(identity);
+
+  EXPECT_EQ(status, EventLookupStatus::kFound);
+  EXPECT_EQ(timeline_.selected_event_index(), 1);
+}
+
+TEST_F(RevealEventTest, WithStaleIndexSelectsExactMatchOfTwoCloseEvents) {
+  // Two runs of the same op that are closer than a microsecond.
+  LoadEvents({{"fusion.1", 10.0, 0.2}, {"fusion.1", 10.5, 0.2}});
+
+  timeline_.RevealEvent(/*index=*/-1, "fusion.1", /*start_us=*/10.5,
+                        /*duration_us=*/0.2);
+
+  EXPECT_EQ(timeline_.selected_event_index(), 1);
+  EXPECT_EQ(timeline_.get_bounds_notification_message_for_test(), "");
+}
+
+TEST_F(RevealEventTest, WithStaleIndexSelectsFirstMatchOnLegacyTie) {
+  LoadEvents(
+      {{"fusion.1", 10.0, 2.0, /*level=*/0}, {"fusion.1", 10.0, 2.0, 1}});
+
+  timeline_.RevealEvent(/*index=*/-1, "fusion.1", /*start_us=*/10.0,
+                        /*duration_us=*/2.0);
+
+  EXPECT_EQ(timeline_.selected_event_index(), 0);
+  EXPECT_EQ(timeline_.get_bounds_notification_message_for_test(), "");
+}
+
+TEST_F(RevealEventTest, WithIndexSelectsThatOneOfSeveralEventsWithIdentity) {
+  LoadEvents(
+      {{"fusion.1", 10.0, 2.0, /*level=*/0}, {"fusion.1", 10.0, 2.0, 1}});
+
+  timeline_.RevealEvent(/*index=*/1, "fusion.1", /*start_us=*/10.0,
+                        /*duration_us=*/2.0);
+
+  EXPECT_EQ(timeline_.selected_event_index(), 1);
+  EXPECT_EQ(timeline_.get_bounds_notification_message_for_test(), "");
+}
+
+TEST_F(RevealEventTest, WithStaleIndexFindsEventAlongsideDenseBurstLevel) {
+  // 70 short events within 1 us on level 0 (exceeding kMaxCandidatesPerLevel),
+  // plus the unique target event on level 1 and another target on level 0 that
+  // starts before the burst.
+  std::vector<TestEvent> events;
+  events.reserve(72);
+  events.push_back({"same_level_op", 10.0, 0.01, /*level=*/0});
+  for (int i = 1; i <= 70; ++i) {
+    events.push_back({"tick", 10.0 + i * 0.01, 0.005, /*level=*/0});
+  }
+  events.push_back({"other_level_op", 10.2, 2.0, /*level=*/1});
+  LoadEvents(events);
+
+  timeline_.RevealEvent(/*index=*/-1, "other_level_op", /*start_us=*/10.2,
+                        /*duration_us=*/2.0);
+  EXPECT_EQ(timeline_.selected_event_index(), 71);
+  EXPECT_EQ(timeline_.get_bounds_notification_message_for_test(), "");
+
+  // No event starts at 10.7505, and the 64 events closest to it leave out the
+  // target at 10.0, so only the wide-window fallback finds this near match.
+  timeline_.RevealEvent(/*index=*/-1, "same_level_op", /*start_us=*/10.7505,
+                        /*duration_us=*/0.01);
+  EXPECT_EQ(timeline_.selected_event_index(), 0);
+  EXPECT_EQ(timeline_.get_bounds_notification_message_for_test(), "");
+}
+
+TEST_F(RevealEventTest,
+       WithStaleIndexFallbackFindsExactMatchAfterDenseEarlierEvents) {
+  // 5000 earlier events within 1 us (exceeding the fallback cap) and 65 "tick"
+  // events at 10.5 (exceeding kMaxCandidatesPerLevel) precede the exact match.
+  std::vector<TestEvent> events;
+  events.reserve(5066);
+  for (int i = 0; i < 5000; ++i) {
+    events.push_back({"earlier", 9.6 + i * 0.0001, 0.0, /*level=*/0});
+  }
+  for (int i = 0; i < 65; ++i) {
+    events.push_back({"tick", 10.5, 0.0, /*level=*/0});
+  }
+  events.push_back({"target.op", 10.5, 0.2, /*level=*/0});
+  LoadEvents(events);
+
+  timeline_.RevealEvent(/*index=*/-1, "target.op", /*start_us=*/10.5,
+                        /*duration_us=*/0.2);
+  EXPECT_EQ(timeline_.selected_event_index(), 5065);
+  EXPECT_EQ(timeline_.get_bounds_notification_message_for_test(), "");
+}
+
+TEST_F(RevealEventTest, WithStaleIndexFallbackCentersNearMatchesOnStart) {
+  // 5000 earlier events within 1 us would use up the fallback cap if it were
+  // aligned with the start of the window. The near match follows 100 later
+  // events, so it is not among the 64 closest events either.
+  std::vector<TestEvent> events;
+  events.reserve(5101);
+  for (int i = 0; i < 5000; ++i) {
+    events.push_back({"earlier", 9.6 + i * 0.0001, 0.0, /*level=*/0});
+  }
+  for (int i = 0; i < 100; ++i) {
+    events.push_back({"tick", 10.6 + i * 0.001, 0.0, /*level=*/0});
+  }
+  events.push_back({"target.op", 10.8, 0.2, /*level=*/0});
+  LoadEvents(events);
+
+  timeline_.RevealEvent(/*index=*/-1, "target.op", /*start_us=*/10.5,
+                        /*duration_us=*/0.2);
+  EXPECT_EQ(timeline_.selected_event_index(), 5100);
+  EXPECT_EQ(timeline_.get_bounds_notification_message_for_test(), "");
+}
+
+TEST_F(RevealEventTest,
+       WithStaleIndexFallbackFindsTruncatedExactMatchOverEarlierNearMatch) {
+  // Index 0 is a near match at 10.0; indices 1..65 are 65 "tick" events at
+  // 10.5 (exceeding kMaxCandidatesPerLevel); index 66 is the exact match at
+  // 10.5 (outside the first 64 inspected candidates at 10.5).
+  std::vector<TestEvent> events;
+  events.reserve(67);
+  events.push_back({"target.op", 10.0, 0.2, /*level=*/0});
+  for (int i = 0; i < 65; ++i) {
+    events.push_back({"tick", 10.5, 0.0, /*level=*/0});
+  }
+  events.push_back({"target.op", 10.5, 0.2, /*level=*/0});
+  LoadEvents(events);
+
+  timeline_.RevealEvent(/*index=*/-1, "target.op", /*start_us=*/10.5,
+                        /*duration_us=*/0.2);
+  EXPECT_EQ(timeline_.selected_event_index(), 66);
+  EXPECT_EQ(timeline_.get_bounds_notification_message_for_test(), "");
+}
+
+TEST_F(RevealEventTest,
+       WithStaleIndexFallbackPrefersTruncatedExactMatchOverOtherLevelNearMatch) {
+  // Level 0 has 65 "tick" events at 10.5 before the exact match at index 65
+  // (truncated by kMaxCandidatesPerLevel). Level 1 has a near match within
+  // kEventIdentityToleranceUs so FindEventByIdentity returns kAmbiguous with
+  // first_match_index pointing to the near match on level 1.
+  std::vector<TestEvent> events;
+  events.reserve(67);
+  for (int i = 0; i < 65; ++i) {
+    events.push_back({"tick", 10.5, 0.0, /*level=*/0});
+  }
+  events.push_back({"target.op", 10.5, 0.2, /*level=*/0});
+  events.push_back({"target.op", 10.5 + 5e-7, 0.2, /*level=*/1});
+  LoadEvents(events);
+
+  timeline_.RevealEvent(/*index=*/-1, "target.op", /*start_us=*/10.5,
+                        /*duration_us=*/0.2);
+  EXPECT_EQ(timeline_.selected_event_index(), 65);
+  EXPECT_EQ(timeline_.get_bounds_notification_message_for_test(), "");
+}
+
+TEST_F(RevealEventTest, WithStaleIndexFallbackHandlesUnsortedAndUnindexedData) {
+  // Unsorted levels: near match before exact match still prefers exact match.
+  FlameChartTimelineData unsorted =
+      MakeData({{"fusion.1", 10.0, 0.2}, {"fusion.1", 10.5, 0.2}});
+  unsorted.all_levels_start_sorted = false;
+  timeline_.SetTimelineData(std::move(unsorted));
+  timeline_.set_data_time_range({0.0, 100.0});
+  timeline_.SetVisibleRange({0.0, 100.0});
+
+  timeline_.RevealEvent(/*index=*/-1, "fusion.1", /*start_us=*/10.5,
+                        /*duration_us=*/0.2);
+  EXPECT_EQ(timeline_.selected_event_index(), 1);
+  EXPECT_EQ(timeline_.get_bounds_notification_message_for_test(), "");
+
+  // An event without a valid start time is not a near match.
+  FlameChartTimelineData invalid_start =
+      MakeData({{"fusion.1", std::numeric_limits<double>::quiet_NaN(), 0.2},
+                {"fusion.1", 10.0, 0.2}});
+  invalid_start.all_levels_start_sorted = false;
+  timeline_.SetTimelineData(std::move(invalid_start));
+
+  timeline_.RevealEvent(/*index=*/-1, "fusion.1", /*start_us=*/10.5,
+                        /*duration_us=*/0.2);
+  EXPECT_EQ(timeline_.selected_event_index(), 1);
+  EXPECT_EQ(timeline_.get_bounds_notification_message_for_test(), "");
+
+  // Grouped data without CSR level_offsets / level_event_indices still falls
+  // back cleanly instead of showing "Event not found".
+  FlameChartTimelineData unindexed = MakeData({{"fusion.2", 20.0, 2.0}});
+  unindexed.level_offsets.clear();
+  unindexed.level_event_indices.clear();
+  timeline_.SetTimelineData(std::move(unindexed));
+
+  timeline_.RevealEvent(/*index=*/-1, "fusion.2", /*start_us=*/20.0,
+                        /*duration_us=*/2.0);
+  EXPECT_EQ(timeline_.selected_event_index(), 0);
+  EXPECT_EQ(timeline_.get_bounds_notification_message_for_test(), "");
+}
+
+TEST_F(RevealEventTest,
+       WithStaleIndexFallbackSkipsOutOfRangeIndexAtNegativeTimestamp) {
+  // 65 events at -5.0 us trigger exact-candidate truncation; a corrupt negative
+  // index before the target must be skipped instead of terminating the level
+  // scan via EntryStartUs(-1) == 0.0 >= -5.0 + 1.0.
+  std::vector<TestEvent> events;
+  events.reserve(67);
+  for (int i = 0; i < 65; ++i) {
+    events.push_back({"tick", -5.0, 0.0, /*level=*/0});
+  }
+  events.push_back({"bad_slot", -5.0, 0.0, /*level=*/0});
+  events.push_back({"target.op", -5.0, 0.2, /*level=*/0});
+  FlameChartTimelineData data = MakeData(events);
+  data.level_event_indices[65] = -1;
+  timeline_.SetTimelineData(std::move(data));
+  timeline_.set_data_time_range({-10.0, 10.0});
+  timeline_.SetVisibleRange({-10.0, 10.0});
+
+  timeline_.RevealEvent(/*index=*/-1, "target.op", /*start_us=*/-5.0,
+                        /*duration_us=*/0.2);
+  EXPECT_EQ(timeline_.selected_event_index(), 66);
+  EXPECT_EQ(timeline_.get_bounds_notification_message_for_test(), "");
 }
 
 }  // namespace

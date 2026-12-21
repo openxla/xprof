@@ -1,6 +1,7 @@
 #ifndef THIRD_PARTY_XPROF_FRONTEND_APP_COMPONENTS_TRACE_VIEWER_V2_TIMELINE_TIMELINE_EVENT_LOOKUP_H_
 #define THIRD_PARTY_XPROF_FRONTEND_APP_COMPONENTS_TRACE_VIEWER_V2_TIMELINE_TIMELINE_EVENT_LOOKUP_H_
 
+#include <cstddef>
 #include <optional>
 
 #include "absl/strings/string_view.h"
@@ -14,6 +15,11 @@ struct FlameChartTimelineData;
 // `EventIdentity` to still match it. An identity that the timeline emitted
 // keeps its values exactly, so this only absorbs rounding.
 inline constexpr Microseconds kEventIdentityToleranceUs = 1e-6;
+
+// Default per-level cap on candidates that `FindEventByIdentity` inspects event
+// by event, so lookups stay O(log N + kMaxCandidatesPerLevel) per level even on
+// wide tolerances or dense bursts of overlapping/instant events.
+inline constexpr size_t kMaxCandidatesPerLevel = 64;
 
 // Identifies a timeline event by what stays the same when trace data is
 // fetched again or compacted, unlike its index. Does not own the strings, so
@@ -76,18 +82,19 @@ struct EventLookupResult {
 //
 // Per-level candidate cap:
 // - Events on a level are sorted by start time, so binary searches find the
-//   candidate subrange. Per-level inspection is capped at 64 candidates to
-//   bound lookup cost on huge traces.
-// - If a level has more than 64 events within `tolerance_us`, lookup narrows
-//   to events starting at `identity.start_us` so a unique exact match still
-//   succeeds when at most 64 events share `identity.start_us`. If more than 64
-//   events share `identity.start_us` (or no exact match exists after a dense
-//   near-range truncation), only up to 64 candidates are inspected on that
-//   level and `kAmbiguous` is returned; uninspected candidates may hide a
-//   match or mask a unique match on another level.
+//   candidate subrange. Per-level inspection is capped at
+//   `max_candidates_per_level` to bound lookup cost on huge traces.
+// - If a level has more events than the cap within `tolerance_us`, lookup
+//   narrows to events around `identity.start_us` so a unique exact match still
+//   succeeds when the events that share `identity.start_us` fit within the cap.
+//   If they do not fit (or no exact match exists after a dense near-range
+//   truncation), only the events within the cap are inspected on that level and
+//   `kAmbiguous` is returned; uninspected candidates may hide a match or mask a
+//   unique match on another level.
 EventLookupResult FindEventByIdentity(
     const FlameChartTimelineData& data, const EventIdentity& identity,
-    Microseconds tolerance_us = kEventIdentityToleranceUs);
+    Microseconds tolerance_us = kEventIdentityToleranceUs,
+    size_t max_candidates_per_level = kMaxCandidatesPerLevel);
 
 // Returns whether the loaded event at `event_index` matches `identity`, using
 // the same timing, `tolerance_us`, and duration rules as `FindEventByIdentity`

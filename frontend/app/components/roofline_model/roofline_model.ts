@@ -1,9 +1,11 @@
 import {
   ChangeDetectionStrategy,
   Component,
+  ElementRef,
   inject,
   NgZone,
   OnDestroy,
+  OnInit,
   ViewChild,
 } from '@angular/core';
 import {ActivatedRoute, Params} from '@angular/router';
@@ -59,18 +61,22 @@ const GPU_TYPE_SUBSTRING = 'GPU';
   templateUrl: './roofline_model.ng.html',
   styleUrls: ['./roofline_model.scss'],
 })
-export class RooflineModel implements OnDestroy {
+export class RooflineModel implements OnInit, OnDestroy {
   sessionId = '';
   tool = 'roofline_model';
 
   private readonly dataService: DataServiceV2Interface =
       inject(DATA_SERVICE_INTERFACE_TOKEN);
+  private readonly elementRef: ElementRef<HTMLElement> = inject(ElementRef);
   private readonly sourceCodeService =
       inject(SOURCE_CODE_SERVICE_INTERFACE_TOKEN, {optional: true});
   private readonly store: Store<{}> = inject(Store);
   private readonly zone = inject(NgZone);
   /** Cancels chart package loading for data that arrived too early. */
   private cancelChartLoad?: () => void;
+  private themeObserver?: MutationObserver;
+  private lastOpSeries: string[] = [];
+  isDarkTheme = false;
 
   /** Handles on-destroy Subject, used to unsubscribe. */
   private readonly destroyed = new ReplaySubject<void>(1);
@@ -106,8 +112,7 @@ export class RooflineModel implements OnDestroy {
   columnsIdxProgram: ColumnIdxArr = [];
   // preprocessed data for underlying roofline scatter chart
   scatterDataProgram: google.visualization.DataTable | null = null;
-  readonly scatterChartOptionsProgram:
-      google.visualization.ScatterChartOptions = {
+  scatterChartOptionsProgram: google.visualization.ScatterChartOptions = {
     ...SCATTER_CHART_OPTIONS,
     tooltip: {
       ...(SCATTER_CHART_OPTIONS.tooltip || {}),
@@ -121,7 +126,7 @@ export class RooflineModel implements OnDestroy {
   dataTableOp?: google.visualization.DataTable | null = null;
   columnsIdxOp: ColumnIdxArr = [];
   scatterDataOp?: google.visualization.DataTable | null = null;
-  readonly scatterChartOptionsOp: google.visualization.ScatterChartOptions = {
+  scatterChartOptionsOp: google.visualization.ScatterChartOptions = {
     ...SCATTER_CHART_OPTIONS,
     tooltip: {
       ...(SCATTER_CHART_OPTIONS.tooltip || {}),
@@ -158,6 +163,101 @@ export class RooflineModel implements OnDestroy {
         .subscribe((isAvailable) => {
           this.sourceCodeServiceIsAvailable = isAvailable;
         });
+  }
+
+  ngOnInit() {
+    this.syncChartTheme(true);
+    this.observeThemeChanges();
+  }
+
+  private detectDarkTheme(): boolean {
+    const docEl = document.documentElement;
+    return (
+      docEl.matches('.dark-theme, .dark, [data-theme="dark"]') ||
+      Boolean(document.body?.matches('.dark-theme, [data-theme="dark"]')) ||
+      Boolean(this.elementRef.nativeElement.closest('[data-theme="dark"]'))
+    );
+  }
+
+  private getThemeToken(tokenName: string, fallback: string): string {
+    const target = this.elementRef.nativeElement || document.documentElement;
+    return getComputedStyle(target).getPropertyValue(tokenName).trim() || fallback;
+  }
+
+  private createScatterChartOptions(
+    series: google.visualization.ScatterChartOptions[],
+  ): google.visualization.ScatterChartOptions {
+    const baseOptions: google.visualization.ScatterChartOptions = {
+      ...SCATTER_CHART_OPTIONS,
+      tooltip: {...(SCATTER_CHART_OPTIONS.tooltip || {}), trigger: 'selection'},
+      series,
+    };
+    if (!this.isDarkTheme) return baseOptions;
+    const onSurface = this.getThemeToken('--mat-sys-on-surface', '#e6e1e5');
+    const outlineVariant = this.getThemeToken('--mat-sys-outline-variant', '#44474e');
+    const axisTheme = {
+      textStyle: {color: this.getThemeToken('--mat-sys-on-surface-variant', '#cac4d0')},
+      titleTextStyle: {color: onSurface},
+      gridlines: {color: outlineVariant},
+      minorGridlines: {color: outlineVariant},
+      baselineColor: this.getThemeToken('--mat-sys-outline', '#8e918f'),
+    };
+    return {
+      ...baseOptions,
+      backgroundColor: 'transparent',
+      titleTextStyle: {color: onSurface},
+      hAxis: {...SCATTER_CHART_OPTIONS.hAxis, ...axisTheme},
+      vAxis: {...SCATTER_CHART_OPTIONS.vAxis, ...axisTheme},
+      legend: {...SCATTER_CHART_OPTIONS.legend, textStyle: {color: onSurface}},
+    };
+  }
+
+  private observeThemeChanges() {
+    if (typeof MutationObserver === 'undefined') return;
+    this.zone.runOutsideAngular(() => {
+      this.themeObserver = new MutationObserver(() => {
+        if (this.detectDarkTheme() !== this.isDarkTheme) {
+          this.zone.run(() => {
+            this.syncChartTheme();
+          });
+        }
+      });
+      const rootConfig: MutationObserverInit = {
+        attributes: true,
+        attributeFilter: ['class', 'data-theme'],
+      };
+      this.themeObserver.observe(document.documentElement, rootConfig);
+      if (document.body) {
+        this.themeObserver.observe(document.body, rootConfig);
+      }
+      const ancestorConfig: MutationObserverInit = {
+        attributes: true,
+        attributeFilter: ['data-theme'],
+      };
+      let current: Element | null = this.elementRef.nativeElement;
+      while (current) {
+        if (current !== document.documentElement && current !== document.body) {
+          this.themeObserver.observe(current, ancestorConfig);
+        }
+        current = current.parentElement;
+      }
+    });
+  }
+
+  syncChartTheme(force = false) {
+    const nextDark = this.detectDarkTheme();
+    if (!force && nextDark === this.isDarkTheme) return;
+    this.isDarkTheme = nextDark;
+    if (this.dataTableProgram) {
+      this.updateProgramScatterStyles();
+    } else {
+      this.scatterChartOptionsProgram = this.createScatterChartOptions([]);
+    }
+    if (this.lastOpSeries.length > 0) {
+      this.updateOpScatterStyles(this.lastOpSeries);
+    } else {
+      this.scatterChartOptionsOp = this.createScatterChartOptions([]);
+    }
   }
 
   /**
@@ -1219,17 +1319,24 @@ export class RooflineModel implements OnDestroy {
   getRooflineSeriesStyles() {
     const styles:
         {[key: string]: google.visualization.ScatterChartOptions} = {};
-    styles[ROOFLINE_SERIES_NAMES.HBM] = ROOFLINE_STYLES.hbm;
+    const rooflineStyles = this.isDarkTheme
+      ? {
+          hbm: {...ROOFLINE_STYLES.hbm, color: this.getThemeToken('--mat-sys-on-surface', '#e6e1e5')},
+          read: {...ROOFLINE_STYLES.read, color: this.getThemeToken('--mat-sys-error', '#f2b8b5')},
+          write: {...ROOFLINE_STYLES.write, color: this.getThemeToken('--mat-sys-success', '#6ddb7d')},
+        }
+      : ROOFLINE_STYLES;
+    styles[ROOFLINE_SERIES_NAMES.HBM] = rooflineStyles.hbm;
     if (this.deviceIndicators.isGpu) {
-      styles[ROOFLINE_SERIES_NAMES.SHARED_MEM_L1] = ROOFLINE_STYLES.write;
+      styles[ROOFLINE_SERIES_NAMES.SHARED_MEM_L1] = rooflineStyles.write;
     } else {
       if (this.deviceIndicators.hasMergedVmem) {
-        styles[ROOFLINE_SERIES_NAMES.VMEM_READ] = ROOFLINE_STYLES.read;
-        styles[ROOFLINE_SERIES_NAMES.VMEM_WRITE] = ROOFLINE_STYLES.write;
+        styles[ROOFLINE_SERIES_NAMES.VMEM_READ] = rooflineStyles.read;
+        styles[ROOFLINE_SERIES_NAMES.VMEM_WRITE] = rooflineStyles.write;
       }
       if (this.deviceIndicators.hasCmem) {
-        styles[ROOFLINE_SERIES_NAMES.CMEM_READ] = ROOFLINE_STYLES.read;
-        styles[ROOFLINE_SERIES_NAMES.CMEM_WRITE] = ROOFLINE_STYLES.write;
+        styles[ROOFLINE_SERIES_NAMES.CMEM_READ] = rooflineStyles.read;
+        styles[ROOFLINE_SERIES_NAMES.CMEM_WRITE] = rooflineStyles.write;
       }
     }
     return styles;
@@ -1238,6 +1345,7 @@ export class RooflineModel implements OnDestroy {
   updateProgramScatterStyles() {
     const styles = this.getRooflineSeriesStyles();
     const programSeries = this.getProgramSeries();
+    this.scatterChartOptionsProgram = this.createScatterChartOptions([]);
     for (let i = 0; i < programSeries.length; i++) {
       const seriesName = programSeries[i] || '';
       if (seriesName in styles) {
@@ -1249,8 +1357,10 @@ export class RooflineModel implements OnDestroy {
   }
 
   updateOpScatterStyles(opSeries: string[]) {
+    this.lastOpSeries = opSeries;
     const styles = this.getRooflineSeriesStyles();
     const numRooflineSeries = Object.keys(styles).length;
+    this.scatterChartOptionsOp = this.createScatterChartOptions([]);
     for (let i = 0; i < opSeries.length; i++) {
       const seriesName = opSeries[i] || '';
       if (seriesName === 'Program') {
@@ -1283,6 +1393,7 @@ export class RooflineModel implements OnDestroy {
   }
 
   ngOnDestroy() {
+    this.themeObserver?.disconnect();
     this.cancelChartLoad?.();
     setLoadingState(false, this.store);
     this.destroyed.next();

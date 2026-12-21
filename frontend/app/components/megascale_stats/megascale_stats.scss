@@ -80,3 +80,122 @@
 chart {
   margin: 0 16px;
 }
+
+.all-hosts-label {
+  font-size: 0.85em;
+  margin-left: 8px;
+  color: #5f6368;
+}
+
+:host-context(html.dark-theme),
+:host-context(body.dark-theme),
+:host-context(html.dark),
+:host-context(html[data-theme='dark']),
+:host-context(body[data-theme='dark']),
+:host-context([data-theme='dark']) {
+  display: block;
+  background-color: var(--mat-sys-surface);
+  color: var(--mat-sys-on-surface);
+
+  .all-hosts-label,
+  .description {
+    color: var(--mat-sys-on-surface-variant);
+  }
+
+  .perfetto-button {
+    background-color: var(--mat-sys-primary);
+    color: var(--mat-sys-on-primary);
+
+    &:hover {
+      background-color: var(--mat-sys-primary-container);
+      color: var(--mat-sys-on-primary-container);
+    }
+
+    &:disabled {
+      background-color: var(--mat-sys-surface-container-highest);
+      color: var(--mat-sys-on-surface-variant);
+    }
+  }
+
+  mat-expansion-panel {
+    background-color: var(--mat-sys-surface-container-low);
+    color: var(--mat-sys-on-surface);
+    border: 1px solid var(--mat-sys-outline-variant);
+  }
+
+  mat-expansion-panel-header {
+    background-color: var(--mat-sys-surface-container);
+  }
+
+  mat-panel-title {
+    color: var(--mat-sys-on-surface);
+  }
+
+  .host-selector {
+    // stylelint-disable ng-components/use-material-overrides -- Dark-mode token bindings without Sass theme dep
+    --mat-form-field-outlined-outline-color: var(--mat-sys-outline);
+    --mat-form-field-outlined-hover-outline-color: var(--mat-sys-on-surface);
+    --mat-form-field-outlined-focus-outline-color: var(--mat-sys-primary);
+    --mat-form-field-outlined-disabled-outline-color: var(--mat-sys-outline-variant);
+    // stylelint-enable ng-components/use-material-overrides
+  }
+
+  ::ng-deep {
+    mat-label {
+      color: var(--mat-sys-on-surface-variant);
+    }
+
+    mat-select > .mat-mdc-select-trigger span,
+    mat-select > .mat-mdc-select-trigger svg {
+      color: var(--mat-sys-on-surface);
+      fill: currentColor;
+    }
+
+    [class*='mat-expansion-indicator']::after {
+      color: var(--mat-sys-on-surface-variant);
+    }
+
+    .google-visualization-table-table {
+      background-color: var(--mat-sys-surface-container-low);
+      color: var(--mat-sys-on-surface);
+      border-color: var(--mat-sys-outline-variant);
+    }
+
+    .google-visualization-table-tr-head,
+    .google-chart-table-header-cell {
+      background-color: var(--mat-sys-surface-container-high);
+      background-image: none;
+      color: var(--mat-sys-on-surface);
+      border-color: var(--mat-sys-outline-variant);
+    }
+
+    .google-visualization-table-tr-even,
+    .google-visualization-table-tr-odd {
+      background-color: var(--mat-sys-surface-container-low);
+    }
+
+    .google-visualization-table-tr-over {
+      background-color: var(--mat-sys-surface-container-highest);
+    }
+
+    .google-chart-table-table-cell,
+    .google-visualization-table-td {
+      color: var(--mat-sys-on-surface);
+      border-color: var(--mat-sys-outline-variant);
+    }
+
+    .google-visualization-table-tr-sel,
+    .google-visualization-table-tr-sel .google-chart-table-table-cell,
+    .google-visualization-table-tr-sel .google-visualization-table-td {
+      background-color: var(--mat-sys-secondary-container);
+      color: var(--mat-sys-on-secondary-container);
+    }
+
+    .google-visualization-table-div-page {
+      background-color: var(--mat-sys-surface-container);
+      background-image: none;
+      color: var(--mat-sys-on-surface);
+      border-color: var(--mat-sys-outline-variant);
+    }
+  }
+}

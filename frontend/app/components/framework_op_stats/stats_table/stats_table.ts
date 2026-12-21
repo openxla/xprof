@@ -52,53 +52,61 @@ export class StatsTable implements OnChanges, OnInit {
 
   ngOnChanges(changes: SimpleChanges) {
     this.dataProvider.hasDiff = this.hasDiff;
-    if (this.hasDiff && this.diffData) {
-      this.dataProvider.setDiffData(this.diffData);
-    }
+    this.dataProvider.setDiffData(this.hasDiff ? this.diffData : null);
     this.dataInfo = {
       ...this.dataInfo,
       data: this.tensorflowStatsData,
+      filters: this.buildFilters(),
     };
   }
 
   // Use label to choose the index due to lack of id
-  getTableColumnIndex(columnLabel: string) {
+  getTableColumnIndex(columnLabel: string): number {
+    const isDiff = this.dataProvider.isDiffMode();
     switch (columnLabel) {
       case TABLE_COLUMN_LABEL_EXECUTOR:
-        return this.hasDiff && this.diffData ? 0 : 2;
+        return isDiff ? 0 : 2;
       case TABLE_COLUMN_LABEL_TYPE:
-        return this.hasDiff && this.diffData ? 1 : 3;
+        return isDiff ? 1 : 3;
       case TABLE_COLUMN_LABEL_OPERATION:
-        return this.hasDiff && this.diffData ? 2 : 4;
+        return isDiff ? 2 : 4;
       default:
         return -1;
     }
   }
 
   updateFilters() {
-    const filters: google.visualization.DataTableCellFilter[] = [];
-    if (this.filterExecutor.trim()) {
-      const filter = this.filterExecutor.trim().toLowerCase();
-      filters.push({
-        'column': this.getTableColumnIndex(TABLE_COLUMN_LABEL_EXECUTOR),
-        'test': (value: string) => value.toLowerCase().indexOf(filter) >= 0,
-      });
-    }
-    if (this.filterType.trim()) {
-      const filter = this.filterType.trim().toLowerCase();
-      filters.push({
-        'column': this.getTableColumnIndex(TABLE_COLUMN_LABEL_TYPE),
-        'test': (value: string) => value.toLowerCase().indexOf(filter) >= 0,
-      });
-    }
-    if (this.filterOperation.trim()) {
-      const filter = this.filterOperation.trim().toLowerCase();
-      filters.push({
-        'column': this.getTableColumnIndex(TABLE_COLUMN_LABEL_OPERATION),
-        'test': (value: string) => value.toLowerCase().indexOf(filter) >= 0,
-      });
-    }
-
+    const filters = this.buildFilters();
+    this.dataInfo.filters = filters;
     this.dataProvider.setFilters(filters);
+  }
+
+  private buildSubstringFilter(
+    query: string,
+    columnLabel: string,
+  ): google.visualization.DataTableCellFilter | null {
+    const filter = query.trim().toLowerCase();
+    if (!filter) {
+      return null;
+    }
+    return {
+      'column': this.getTableColumnIndex(columnLabel),
+      'test': (value: unknown) =>
+        value != null && String(value).toLowerCase().includes(filter),
+    };
+  }
+
+  private buildFilters(): google.visualization.DataTableCellFilter[] {
+    const filterSpecs: Array<[string, string]> = [
+      [this.filterExecutor, TABLE_COLUMN_LABEL_EXECUTOR],
+      [this.filterType, TABLE_COLUMN_LABEL_TYPE],
+      [this.filterOperation, TABLE_COLUMN_LABEL_OPERATION],
+    ];
+    return filterSpecs
+      .map(([query, label]) => this.buildSubstringFilter(query, label))
+      .filter(
+        (filter): filter is google.visualization.DataTableCellFilter =>
+          filter !== null,
+      );
   }
 }

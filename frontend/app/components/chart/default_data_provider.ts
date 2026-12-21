@@ -122,8 +122,11 @@ export class DefaultDataProvider implements ChartDataProvider {
     return null;
   }
 
-  setUpdateEventListener(callback: Function) {
-    this.update.subscribe(callback);
+  setUpdateEventListener(callback: Function): () => void {
+    const subscription = this.update.subscribe(callback);
+    return () => {
+      subscription.unsubscribe();
+    };
   }
 
   notifyCharts() {

@@ -625,32 +625,39 @@ class JourneyCaptureTest(unittest.TestCase):
   def test_capture_waypoint_records_mask_boxes_and_single_unmasked_screenshot(
       self,
   ):
-    """Verifies capture_waypoint takes one unmasked PNG and records boxes."""
+    """Verifies capture_waypoint takes one unmasked PNG and respects hover."""
     screenshot_calls: list[dict[str, object]] = []
 
     class _CapturePage(_FakePage):
       """Page double recording screenshot kwargs and mask-box evaluation."""
 
-      def __init__(self):
+      def __init__(self, *, include_blur: bool = True):
+        results: list[object] = [
+            True,
+            True,  # angular stable
+            [0, True],
+            [0, True],
+            [0, True],  # chart loader
+            [1, 0],  # charts render
+            None,  # raf SVG settle
+            "ready",  # fonts.ready
+            "<html>settled</html>",
+            "<html>settled</html>",
+            "<html>settled</html>",  # dom quiescence
+            [[10, 20, 110, 44], [0, 860, 120, 890]],  # mask_boxes
+        ]
+        if include_blur:
+          results.insert(0, None)  # blur
         super().__init__(
-            evaluate_results=[
-                None,  # blur
-                True,
-                True,  # angular stable
-                [0, True],
-                [0, True],
-                [0, True],  # chart loader
-                [1, 0],  # charts render
-                None,  # raf SVG settle
-                "ready",  # fonts.ready
-                "<html>settled</html>",
-                "<html>settled</html>",
-                "<html>settled</html>",  # dom quiescence
-                [[10, 20, 110, 44], [0, 860, 120, 890]],  # mask_boxes
-            ],
+            evaluate_results=results,
             default_result="<html>settled</html>",
         )
         self.mouse = mock.MagicMock()
+        self.scripts: list[str] = []
+
+      def evaluate(self, script: str, arg: object = None) -> object:
+        self.scripts.append(script)
+        return super().evaluate(script, arg)
 
       def wait_for_load_state(self, state: str, timeout: int) -> None:
         del state, timeout
@@ -665,7 +672,7 @@ class JourneyCaptureTest(unittest.TestCase):
         screenshot_calls.append(kwargs)
         return b"\x89PNG\r\n\x1a\nfake"
 
-    page = _CapturePage()
+    page = _CapturePage(include_blur=True)
     recorder = journey_capture.NetworkRecorder(page)
     with mock.patch.object(journey_capture, "sync_api", None):
       wp = journey_capture.capture_waypoint(page, recorder, "00_overview_page")
@@ -675,6 +682,30 @@ class JourneyCaptureTest(unittest.TestCase):
     self.assertNotIn("mask_color", screenshot_calls[0])
     self.assertTrue(wp.stabilized)
     self.assertEqual(wp.mask_boxes, ((10, 20, 110, 44), (0, 860, 120, 890)))
+    self.assertEqual(
+        page.mouse.move.call_args_list, [mock.call(0, 0), mock.call(0, 0)]
+    )
+    self.assertTrue(any("blur()" in script for script in page.scripts))
+
+    hover_page = _CapturePage(include_blur=False)
+    hover_recorder = journey_capture.NetworkRecorder(hover_page)
+    with mock.patch.object(journey_capture, "sync_api", None):
+      hover_wp = journey_capture.capture_waypoint(
+          hover_page,
+          hover_recorder,
+          "01_hover_kernel_event_auto",
+          reset_pointer=False,
+      )
+
+    self.assertTrue(hover_wp.stabilized)
+    self.assertEqual(
+        hover_wp.mask_boxes, ((10, 20, 110, 44), (0, 860, 120, 890))
+    )
+    hover_page.mouse.move.assert_not_called()
+    self.assertFalse(any("blur()" in script for script in hover_page.scripts))
+    self.assertTrue(
+        any("requestAnimationFrame" in script for script in hover_page.scripts)
+    )
 
 
 if __name__ == "__main__":

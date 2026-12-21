@@ -12129,6 +12129,58 @@ TEST_F(TimelineDragSelectionTest,
   EXPECT_EQ(total_instructions, 1);
 }
 
+TEST_F(TimelineDragSelectionTest, SelectModeEmitsFullPrecisionSelectionBounds) {
+  timeline_.set_data_time_range({0.0, 100.0});
+  // Narrow window so pixel drags span sub-100 ns intervals.
+  timeline_.SetVisibleRange({10.0, 10.1});
+  SimulateFrame();
+  timeline_.set_mouse_mode(MouseMode::kSelect);
+
+  FlameChartTimelineData data;
+  data.groups = {{.type = Group::Type::kFlame,
+                  .name = "Work",
+                  .start_level = 0,
+                  .nesting_level = kThreadNestingLevel,
+                  .expanded = true}};
+  AddEvents(data, {{.start = 10.0, .dur = 0.1, .level = 0}});
+  data.level_offsets = {0, 1};
+  data.level_event_indices = {0};
+  timeline_.SetTimelineData(std::move(data));
+  SimulateFrame();
+
+  std::optional<double> emitted_start;
+  std::optional<double> emitted_extent;
+  timeline_.set_event_callback(
+      [&](absl::string_view event_type, const EventData& ev_data) {
+        if (event_type != kEventsSelected) return;
+        if (auto it = ev_data.find(std::string(kEventsSelectedStartUs));
+            it != ev_data.end()) {
+          emitted_start = std::any_cast<double>(it->second);
+        }
+        if (auto it = ev_data.find(std::string(kEventsSelectedExtentUs));
+            it != ev_data.end()) {
+          emitted_extent = std::any_cast<double>(it->second);
+        }
+      });
+
+  ImGuiIO& io = ImGui::GetIO();
+  io.MousePos = ImVec2(GetTimelineStartX() + 10.0f, kFirstEventY);
+  SimulateFrame();
+  io.AddMouseButtonEvent(0, true);
+  SimulateFrame();
+  io.MousePos = ImVec2(GetTimelineStartX() + 40.0f, kFirstEventY);
+  SimulateFrame();
+  io.AddMouseButtonEvent(0, false);
+  SimulateFrame();
+
+  ASSERT_TRUE(emitted_start.has_value());
+  ASSERT_TRUE(emitted_extent.has_value());
+  EXPECT_GT(*emitted_start, 10.0);
+  EXPECT_LT(*emitted_start, 10.1);
+  EXPECT_GT(*emitted_extent, 0.0);
+  EXPECT_LT(*emitted_extent, 0.05);
+}
+
 // =============================================================================
 // Fixture: TimelineImGuiFixture
 // =============================================================================
@@ -14604,6 +14656,116 @@ TEST_F(TimelineClickOrDragTest, UpwardClickJitterDoesNotZoomIn) {
 
   EXPECT_EQ(timeline_.visible_range_target(), before);
   EXPECT_EQ(timeline_.selected_event_index(), 0);
+}
+
+class TimelineSelectionReloadTest : public TimelineClickOrDragTest {
+ protected:
+  void SetUp() override {
+    TimelineClickOrDragTest::SetUp();
+    timeline_.set_data_time_range({0.0, 1000.0});
+    timeline_.SetVisibleRange({0.0, 165.5});  // 10 px per microsecond.
+    timeline_.set_event_callback(
+        [this](absl::string_view type, const EventData& data) {
+          if (type == kEventSelected) {
+            selections_.emplace_back(
+                std::any_cast<int>(data.at(std::string(kEventSelectedIndex))),
+                data.contains(kEventSelectedIsCounter));
+          }
+        });
+  }
+
+  void SetCounterStartingAt(Microseconds start) {
+    FlameChartTimelineData data;
+    data.groups.push_back(
+        {.type = Group::Type::kCounter, .name = "Usage", .expanded = true});
+    CounterData& counter = data.counter_data_by_group_index[0];
+    counter.timestamps = {start, start + 10.0};
+    counter.values = {1.0, 2.0};
+    counter.min_value = 1.0;
+    counter.max_value = 2.0;
+    timeline_.SetTimelineData(std::move(data));
+  }
+
+  // Both counter selections and dismissals use index -1; only the former
+  // carry the isCounter flag.
+  std::vector<std::pair<int, bool>> selections_;
+};
+
+TEST_F(TimelineSelectionReloadTest, EmptyClickDismissesUnloadedCounterOnce) {
+  SetCounterStartingAt(10.0);
+  Click({TimeToX(15.0), kFirstEventY});
+  SetCounterStartingAt(80.0);
+  ASSERT_THAT(selections_, ElementsAre(Pair(-1, true)));
+
+  Click({TimeToX(15.0), 300.0f});
+  EXPECT_THAT(selections_, ElementsAre(Pair(-1, true), Pair(-1, false)));
+  Click({TimeToX(15.0), 300.0f});
+  EXPECT_EQ(selections_.size(), 2);
+}
+
+TEST_F(TimelineSelectionReloadTest, EmptyClickDismissesUnloadedFlameEvent) {
+  SetThreadWithEvent(/*start=*/10.0, /*duration=*/10.0);
+  Click({TimeToX(15.0), kFirstEventY});
+  SetThreadWithEvent(/*start=*/80.0, /*duration=*/10.0);
+  ASSERT_THAT(selections_, ElementsAre(Pair(0, false)));
+
+  Click({TimeToX(15.0), 300.0f});
+
+  EXPECT_THAT(selections_, ElementsAre(Pair(0, false), Pair(-1, false)));
+}
+
+TEST_F(TimelineSelectionReloadTest, EmptyClickDismissesAfterOverviewRestore) {
+  SetThreadWithEvent(/*start=*/80.0, /*duration=*/10.0);
+  timeline_.MarkCurrentDataAsFullOverview();
+  timeline_.PrepareForFilteredRefetch();
+  SetThreadWithEvent(/*start=*/10.0, /*duration=*/10.0);
+  Click({TimeToX(15.0), kFirstEventY});
+  ASSERT_TRUE(timeline_.RestoreSavedFullOverview());
+  ASSERT_THAT(selections_, ElementsAre(Pair(0, false)));
+
+  Click({TimeToX(15.0), 300.0f});
+
+  EXPECT_THAT(selections_, ElementsAre(Pair(0, false), Pair(-1, false)));
+}
+
+TEST_F(TimelineSelectionReloadTest, EmptyClickDismissesCounterAfterRestore) {
+  SetThreadWithEvent(/*start=*/80.0, /*duration=*/10.0);
+  timeline_.MarkCurrentDataAsFullOverview();
+  timeline_.PrepareForFilteredRefetch();
+  SetCounterStartingAt(10.0);
+  Click({TimeToX(15.0), kFirstEventY});
+  ASSERT_TRUE(timeline_.RestoreSavedFullOverview());
+  ASSERT_THAT(selections_, ElementsAre(Pair(-1, true)));
+
+  Click({TimeToX(15.0), 300.0f});
+
+  EXPECT_THAT(selections_, ElementsAre(Pair(-1, true), Pair(-1, false)));
+}
+
+TEST_F(TimelineSelectionReloadTest, BoxSelectionSupersedesUnloadedSelection) {
+  SetThreadWithEvent(/*start=*/10.0, /*duration=*/10.0);
+  Click({TimeToX(15.0), kFirstEventY});
+  SetThreadWithEvent(/*start=*/80.0, /*duration=*/10.0);
+  timeline_.set_mouse_mode(MouseMode::kSelect);
+  PressMoveRelease({{TimeToX(75.0), kFirstEventY - 5.0f},
+                    {TimeToX(95.0), kFirstEventY + 5.0f}});
+  ASSERT_FALSE(timeline_.selected_event_indices_for_test().empty());
+  timeline_.set_mouse_mode(MouseMode::kPan);
+
+  Click({TimeToX(15.0), 300.0f});
+
+  EXPECT_THAT(selections_, ElementsAre(Pair(0, false)));
+}
+
+TEST_F(TimelineSelectionReloadTest, EmptyClickDoesNotDismissPreviousDataset) {
+  SetCounterStartingAt(10.0);
+  Click({TimeToX(15.0), kFirstEventY});
+  timeline_.ResetForNewDataset();
+  SetCounterStartingAt(80.0);
+
+  Click({TimeToX(15.0), 300.0f});
+
+  EXPECT_THAT(selections_, ElementsAre(Pair(-1, true)));
 }
 
 // Fixture for undoing user edits to selected time ranges.

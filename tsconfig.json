@@ -3,18 +3,20 @@
     "lib": ["dom", "es2022"],
     "module": "es2022",
     "target": "es2022",
-    "moduleResolution": "node",
+    "moduleResolution": "bundler",
     "strict": false,
     "inlineSourceMap": true,
     "experimentalDecorators": true,
-    "baseUrl": "./",
     "skipLibCheck": true,
     "paths": {
-      "org_xprof/*": ["*"],
-      "@angular/*": ["node_modules/@angular/*"]
+      "org_xprof/*": ["./*"],
+      "@angular/*": ["./node_modules/@angular/*"]
     },
     "types": [
       "node"
     ]
+  },
+  "angularCompilerOptions": {
+    "strictTemplates": false
   }
 }

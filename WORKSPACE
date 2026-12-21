@@ -254,10 +254,10 @@ http_archive(
 # Details: https://github.com/google-ml-infra/rules_ml_toolchain
 http_archive(
     name = "rules_ml_toolchain",
-    sha256 = "c9d0b6fd6fbd3e2a548e320890ae886198778c697186cee9956eba29fcb1d552",
-    strip_prefix = "rules_ml_toolchain-f9ab31989af8be3b729eb37bf9e4833eb62ddda7",
+    sha256 = "9af386c59ea124a3375a7598a6b000e9c5f26e9705aa5c3816ec20ee415e0b04",
+    strip_prefix = "rules_ml_toolchain-fa6c84e46e47b7eb5cf2d922ae1aeced9bf29702",
     urls = [
-        "https://github.com/google-ml-infra/rules_ml_toolchain/archive/f9ab31989af8be3b729eb37bf9e4833eb62ddda7.tar.gz",
+        "https://github.com/google-ml-infra/rules_ml_toolchain/archive/fa6c84e46e47b7eb5cf2d922ae1aeced9bf29702.tar.gz",
     ],
 )
 

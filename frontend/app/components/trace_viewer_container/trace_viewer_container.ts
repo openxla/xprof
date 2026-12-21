@@ -279,6 +279,10 @@ interface ParsedBoxSelectionPayload {
  */
 function parseSelectModeBoxSelection(
   dataString?: string,
+  bounds?: {
+    readonly selectionStartUs?: number;
+    readonly selectionExtentUs?: number;
+  },
 ): ParsedBoxSelectionPayload {
   if (!dataString) return {isBoxSelection: false, anchor: null};
   try {
@@ -292,8 +296,16 @@ function parseSelectModeBoxSelection(
     if (!isBoxSelection) {
       return {isBoxSelection: false, anchor: null};
     }
-    const startUs = obj['selectionStartUs'];
-    const extentUs = obj['selectionExtentUs'];
+    const startUs =
+      typeof bounds?.selectionStartUs === 'number' &&
+      Number.isFinite(bounds.selectionStartUs)
+        ? bounds.selectionStartUs
+        : obj['selectionStartUs'];
+    const extentUs =
+      typeof bounds?.selectionExtentUs === 'number' &&
+      Number.isFinite(bounds.selectionExtentUs)
+        ? bounds.selectionExtentUs
+        : obj['selectionExtentUs'];
     if (
       typeof startUs !== 'number' ||
       !Number.isFinite(startUs) ||
@@ -425,6 +437,8 @@ export const EVENTS_SELECTED_EVENT_NAME = 'events_selected';
 export declare interface EventsSelectedEventDetail {
   // tslint:disable-next-line:enforce-name-casing
   events_selected_data: string;
+  selectionStartUs?: number;
+  selectionExtentUs?: number;
 }
 
 // Type guard for the 'EventsSelected' custom event.
@@ -968,7 +982,7 @@ export class TraceViewerContainer
   @ContentChild(KernelMinimap) projectedMinimap?: KernelMinimap;
 
   onMinimapVisibleRangeChange(range: {startUs: number; endUs: number}): void {
-    this.commitCanvasLabelEdit();
+    this.commitCanvasLabelEdit(/* dismissOnFailure= */ true);
     this.traceViewerModule?.application
       ?.instance()
       ?.setVisibleRange?.(range.startUs, range.endUs);
@@ -1620,12 +1634,16 @@ export class TraceViewerContainer
     app.setBookmarkLabels?.(bookmarkTimes, bookmarkLabels);
   }
 
-  protected commitCanvasLabelEdit(): void {
+  protected commitCanvasLabelEdit(dismissOnFailure = false): void {
     this.clearCanvasLabelEditorFocusTimer();
     const editor = this.canvasLabelEditor;
     if (!editor) return;
     this.canvasLabelEditor = null;
-    if (this.rightSidePanelEnabled && this.commentsSessionId) {
+    if (
+      this.rightSidePanelEnabled &&
+      this.commentsSessionId &&
+      this.isCanvasAnchorActiveFn(editor.anchor)
+    ) {
       const result = updateCanvasAnnotationNoteWithResult(
         this.commentsSessionId,
         editor.anchor,
@@ -1643,7 +1661,9 @@ export class TraceViewerContainer
             /* saveFailed= */ true,
           );
         }
-        this.canvasLabelEditor = {...editor, saveFailed: true};
+        if (!dismissOnFailure) {
+          this.canvasLabelEditor = {...editor, saveFailed: true};
+        }
         this.cdRef.markForCheck();
         return;
       }
@@ -1929,6 +1949,11 @@ export class TraceViewerContainer
   @Input() rightSidePanelEnabled = false;
   /** Whether to show the one-time onboarding tour for newly enabled features. */
   @Input() enableFeatureOnboarding = false;
+  /**
+   * Temporarily suppresses the onboarding tour overlay (for example, while a
+   * host Settings dialog is open) without unmounting the toolbar tour button.
+   */
+  @Input() suppressFeatureOnboarding = false;
   /** Whether the host can resolve HLO operands and consumers via Graph Viewer. */
   @Input() hloDependencyArrowsAvailable = true;
   /** Whether the host provides a settings dialog step in the tour. */
@@ -2294,7 +2319,7 @@ export class TraceViewerContainer
       const commitOnViewportEvent = () => {
         if (this.canvasLabelEditor !== null) {
           this.ngZone.run(() => {
-            this.commitCanvasLabelEdit();
+            this.commitCanvasLabelEdit(/* dismissOnFailure= */ true);
           });
         }
       };
@@ -2334,7 +2359,7 @@ export class TraceViewerContainer
           lastHeight = height;
           if (resized && this.canvasLabelEditor !== null) {
             this.ngZone.run(() => {
-              this.commitCanvasLabelEdit();
+              this.commitCanvasLabelEdit(/* dismissOnFailure= */ true);
             });
           }
         });
@@ -2489,17 +2514,32 @@ export class TraceViewerContainer
       changes['enableFeatureOnboarding'] &&
       !this.enableFeatureOnboarding
     ) {
-      // Hosts bind `[enableFeatureOnboarding]="!settingsDialogRef"` while
-      // Settings is open, so keep `resumeTourAfterSettings` intact.
+      if (this.showFeatureOnboarding) {
+        this.hasTriggeredFeatureOnboarding = false;
+      }
+      this.showFeatureOnboarding = false;
+      this.isReplayOnboarding = false;
+      this.resumeTourAfterSettings = false;
+      this.pendingReplayResumeSteps = null;
+    } else if (
+      changes['suppressFeatureOnboarding'] &&
+      this.suppressFeatureOnboarding
+    ) {
+      // Keep `resumeTourAfterSettings` and `pendingReplayResumeSteps` intact
+      // during transient suppression (e.g. while Settings is open).
       if (this.showFeatureOnboarding) {
         this.hasTriggeredFeatureOnboarding = false;
       }
       this.showFeatureOnboarding = false;
       this.isReplayOnboarding = false;
     } else if (
-      (changes['enableFeatureOnboarding'] && this.enableFeatureOnboarding) ||
-      isEnteringV2 ||
-      (arrowsChanged && this.hloDependencyArrowsAvailable)
+      this.enableFeatureOnboarding &&
+      !this.suppressFeatureOnboarding &&
+      ((changes['enableFeatureOnboarding'] && this.enableFeatureOnboarding) ||
+        (changes['suppressFeatureOnboarding'] &&
+          !this.suppressFeatureOnboarding) ||
+        isEnteringV2 ||
+        (arrowsChanged && this.hloDependencyArrowsAvailable))
     ) {
       this.maybeTriggerFeatureOnboarding();
     }
@@ -3002,6 +3042,15 @@ export class TraceViewerContainer
     if (!result.saved) return;
     this.applySavedAnnotationThreads(result.threads);
   }
+  private cancelCanvasLabelEditIfAnchorInactive(): void {
+    if (
+      this.canvasLabelEditor &&
+      !this.isCanvasAnchorActiveFn(this.canvasLabelEditor.anchor)
+    ) {
+      this.cancelCanvasLabelEdit();
+    }
+  }
+
   private readonly selectedTimeRangesChangedEventListener = (e: Event) => {
     if (
       this.suppressCanvasSyncEvent ||
@@ -3015,6 +3064,7 @@ export class TraceViewerContainer
     const beforeBookmarks = this.currentCanvasBookmarks;
     const nextRanges = e.detail.ranges.map(normalizeCanvasTimeRange);
     this.currentCanvasRanges = nextRanges;
+    this.cancelCanvasLabelEditIfAnchorInactive();
 
     this.recordCanvasOverlaySync(
       {ranges: beforeRanges, bookmarks: beforeBookmarks},
@@ -3046,6 +3096,7 @@ export class TraceViewerContainer
       e.detail.bookmarks.map((b) => b.timeUs),
     );
     this.currentCanvasBookmarks = nextBookmarks;
+    this.cancelCanvasLabelEditIfAnchorInactive();
 
     this.recordCanvasOverlaySync(
       {ranges: beforeRanges, bookmarks: beforeBookmarks},
@@ -3107,7 +3158,7 @@ export class TraceViewerContainer
 
   private readonly fullscreenChangeEventListener = () => {
     this.isFullscreen = !!document.fullscreenElement;
-    this.commitCanvasLabelEdit();
+    this.commitCanvasLabelEdit(/* dismissOnFailure= */ true);
   };
 
   private readonly eventHoveredEventListener = (e: Event) => {
@@ -3179,6 +3230,7 @@ export class TraceViewerContainer
     if (isEventsSelectedEvent(e)) {
       const boxSelection = parseSelectModeBoxSelection(
         e.detail.events_selected_data,
+        e.detail,
       );
       if (boxSelection.isBoxSelection) {
         this.hasSelectedEvent = false;
@@ -3336,6 +3388,7 @@ export class TraceViewerContainer
   }
 
   replayFeatureOnboarding(): void {
+    if (!this.enableFeatureOnboarding || this.suppressFeatureOnboarding) return;
     this.onboardingSteps = this.buildEnabledOnboardingSteps();
     if (this.onboardingSteps.length === 0) return;
     // Exit fullscreen first so sibling header targets (e.g. Settings button)
@@ -3460,7 +3513,8 @@ export class TraceViewerContainer
     if (
       !this.showFeatureOnboarding ||
       !this.useTraceViewerV2 ||
-      !this.enableFeatureOnboarding
+      !this.enableFeatureOnboarding ||
+      this.suppressFeatureOnboarding
     ) {
       // Rebuild from live inputs once the tour starts (e.g. after switching
       // from v1 to v2 or populating `commentsSessionId`).
@@ -3485,6 +3539,7 @@ export class TraceViewerContainer
       this.traceViewerV2LoadingStatus !== TraceViewerV2LoadingStatus.IDLE ||
       !this.useTraceViewerV2 ||
       !this.enableFeatureOnboarding ||
+      this.suppressFeatureOnboarding ||
       this.hasTriggeredFeatureOnboarding ||
       hasOpenOverlayDialog(this.el.nativeElement, /* includeMenus= */ true)
     ) {

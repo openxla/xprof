@@ -23,7 +23,11 @@ inline constexpr absl::string_view kEventSelected = "eventselected";
 inline constexpr absl::string_view kEventHovered = "eventhovered";
 
 inline constexpr absl::string_view kEventsSelected = "events_selected";
+
 inline constexpr absl::string_view kEventsSelectedData = "events_selected_data";
+inline constexpr absl::string_view kEventsSelectedStartUs = "selectionStartUs";
+inline constexpr absl::string_view kEventsSelectedExtentUs =
+    "selectionExtentUs";
 
 inline constexpr absl::string_view kEventSelectedIndex = "eventIndex";
 inline constexpr absl::string_view kEventSelectedName = "name";

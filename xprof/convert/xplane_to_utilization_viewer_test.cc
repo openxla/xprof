@@ -141,6 +141,67 @@ TEST(ConvertXSpaceToUtilizationViewerTest, VpuUtilTpuV7x) {
                               HasSubstr("4000")));
 }
 
+TEST(ConvertXSpaceToUtilizationViewerTest, XluUtilTpuV7x) {
+  XSpace space;
+  XPlane* plane = space.add_planes();
+  plane->set_name("/device:TPU:0");
+  XPlaneBuilder builder(plane);
+
+  builder.AddStatValue(
+      *builder.GetOrCreateStatMetadata(GetStatTypeStr(StatType::kDeviceId)), 0);
+  builder.AddStatValue(*builder.GetOrCreateStatMetadata(
+                           GetStatTypeStr(StatType::kDeviceTypeString)),
+                       "TPU v7x");
+
+  auto line_builder = builder.GetOrCreateLine(0);  // Sample 0
+
+  using Tpu7x = TpuCounterIdsTpu7x;
+  uint64_t cycles_id = Tpu7x::
+      VF_CHIP_DIE0_PWRMGR_PWRMGR_TC_THROTTLE_CORE_DEBUG_STATS_UNPRIVILEGED_CYCLE_COUNT;  // NOLINT
+  uint64_t transpose_xlu_0_id = Tpu7x::
+      VF_CHIP_DIE0_TC_TCS_TC_MISC_TCS_STATS_TCS_STATS_COUNTERS_UNPRIVILEGED_COUNT_TRANSPOSE_XLU_0;  // NOLINT
+
+  {
+    auto event_builder =
+        line_builder.AddEvent(*builder.GetOrCreateEventMetadata("CYCLES"));
+    event_builder.AddStatValue(*builder.GetOrCreateStatMetadata(GetStatTypeStr(
+                                   StatType::kPerformanceCounterId)),
+                               cycles_id);
+    event_builder.AddStatValue(*builder.GetOrCreateStatMetadata(
+                                   GetStatTypeStr(StatType::kCounterValue)),
+                               1600.0);
+  }
+
+  {
+    auto event_builder = line_builder.AddEvent(
+        *builder.GetOrCreateEventMetadata("TRANSPOSE_XLU_0"));
+    event_builder.AddStatValue(*builder.GetOrCreateStatMetadata(GetStatTypeStr(
+                                   StatType::kPerformanceCounterId)),
+                               transpose_xlu_0_id);
+    event_builder.AddStatValue(*builder.GetOrCreateStatMetadata(
+                                   GetStatTypeStr(StatType::kCounterValue)),
+                               400.0);
+  }
+
+  ASSERT_OK_AND_ASSIGN(std::string json_str,
+                       ConvertXSpaceToUtilizationViewer(space));
+  json result = json::parse(json_str);
+
+  // Each XLU instruction occupies the XLU for 4 cycles, so 400 instructions
+  // keep XLU0 busy for all 1600 cycles of core 0.
+  // Cells: host, device, sample, node, name, achieved, peak, unit.
+  int xlu0_rows = 0;
+  for (const auto& row : result["rows"]) {
+    const auto& cells = row["c"];
+    if (cells[3]["v"] != 0 || cells[4]["v"] != "XLU0") continue;
+    ++xlu0_rows;
+    EXPECT_THAT(cells[5]["v"].get<double>(), Eq(400.0));
+    EXPECT_THAT(cells[6]["v"].get<double>(), Eq(400.0));
+    EXPECT_THAT(cells[7]["v"], Eq("instructions"));
+  }
+  EXPECT_THAT(xlu0_rows, Eq(1));
+}
+
 TEST(ConvertXSpaceToUtilizationViewerTest, VpuUtilTpuV6E) {
   XSpace space;
   XPlane* plane = space.add_planes();

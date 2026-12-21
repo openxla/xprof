@@ -107,7 +107,7 @@ int GetCyclesPerXlu(ViewerDeviceType device_type) {
     case ViewerDeviceType::TPU_V6E:
       return 4;
     case ViewerDeviceType::TPU_V7X:
-      return 1;
+      return 4;
     default:
       return 1;
   }

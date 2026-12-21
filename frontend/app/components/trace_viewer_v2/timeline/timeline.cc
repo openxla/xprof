@@ -4607,6 +4607,7 @@ void Timeline::ResetForNewDataset() {
   is_refetch_in_flight_ = false;
 
   // Selection and hover.
+  has_reported_single_selection_ = false;
   SetSelectedEventIndex(-1);
   ClearCounterSelection();
   selected_event_indices_.clear();
@@ -6127,6 +6128,7 @@ void Timeline::EmitEventSelected(int event_index) {
   if (!event_tooltip_enabled_) {
     PopulateEventSelectedScheduleDetails(event_index, event_data);
   }
+  has_reported_single_selection_ = true;
   event_callback_(kEventSelected, event_data);
 }
 
@@ -6525,7 +6527,7 @@ void Timeline::ExpandRelatedTracks(int event_index) {
 
 void Timeline::EmitCounterSampleSelected(int group_index, size_t sample_index,
                                          const CounterData& data, double val,
-                                         std::optional<int64_t> bundle) const {
+                                         std::optional<int64_t> bundle) {
   if (!event_callback_) return;
   const std::string& name = timeline_data_.groups[group_index].name;
   const Microseconds sample_ts = data.timestamps[sample_index];
@@ -6553,6 +6555,7 @@ void Timeline::EmitCounterSampleSelected(int group_index, size_t sample_index,
     event_data.try_emplace(kEventSelectedCounterValueFormatted,
                            FormatCounterValue(val, data.unit));
   }
+  has_reported_single_selection_ = true;
   event_callback_(kEventSelected, event_data);
 }
 
@@ -6662,6 +6665,7 @@ bool Timeline::RevealCounterSampleInternal(absl::string_view name,
                        (is_incremental_loading_ && !is_refetch_in_flight_),
     };
     pending_navigation_event_id_.reset();
+    last_failed_fetch_.reset();
     if (in_data_range) {
       FocusTimeRange({time_us, time_us});
     }
@@ -6881,6 +6885,7 @@ void Timeline::Pan(Pixel pixel_amount, bool warn_at_boundary) {
 
   // Snap mouse drags directly so the timeline tracks the cursor without lag;
   // animate keyboard and wheel pans when smooth navigation is on.
+  pending_counter_reveal_.reset();
   SetVisibleRange(new_range, /*animate=*/!is_mouse_drag_panning_);
   EmitViewportChanged(new_range);
 }
@@ -6985,6 +6990,7 @@ void Timeline::Zoom(float zoom_factor, Microseconds pivot) {
 
   // Update the target of the animated visible range. The timeline will animate
   // towards this new zoom level.
+  pending_counter_reveal_.reset();
   SetVisibleRange(new_range, /*animate=*/true);
   EmitViewportChanged(new_range);
 }
@@ -9952,8 +9958,9 @@ void Timeline::ProcessPendingScroll() {
 }
 
 void Timeline::HandleEventDeselection() {
-  const bool has_single_selection =
-      (selected_event_index_ != -1 || selected_group_index_ != -1);
+  const bool has_single_selection = has_reported_single_selection_ ||
+                                    selected_event_index_ != -1 ||
+                                    selected_group_index_ != -1;
   const bool has_rectangle_selection =
       (!selected_event_indices_.empty() || !selected_counter_points_.empty());
 
@@ -9968,6 +9975,7 @@ void Timeline::HandleEventDeselection() {
     if (is_click) {
       pending_counter_reveal_.reset();
       if (has_single_selection) {
+        has_reported_single_selection_ = false;
         SetSelectedEventIndex(-1);
         ClearCounterSelection();
 
@@ -10344,6 +10352,8 @@ bool Timeline::HandleSelectionOrTimeRangeAddition(
           dur_us);
       EventData event_data;
       event_data.try_emplace(kEventsSelectedData, json);
+      event_data.try_emplace(kEventsSelectedStartUs, start_us);
+      event_data.try_emplace(kEventsSelectedExtentUs, dur_us);
       PopulateMultiSelectionScheduleDetails(start_us, dur_us, event_data);
       event_callback_(kEventsSelected, event_data);
     }
@@ -11634,6 +11644,7 @@ void Timeline::FindSelectedEvents(const ImRect& selection_rect) {
   selected_event_indices_.reserve(total_events);
   selected_counter_points_.clear();
   pending_counter_reveal_.reset();
+  has_reported_single_selection_ = false;
   SetSelectedEventIndex(-1);
   ClearCounterSelection();
 
@@ -11885,6 +11896,8 @@ void Timeline::CalculateAndEmitMetrics() {
 
   EventData event_data;
   event_data.try_emplace(kEventsSelectedData, json);
+  event_data.try_emplace(kEventsSelectedStartUs, selection_start_us);
+  event_data.try_emplace(kEventsSelectedExtentUs, selection_extent_us);
 
   if (!event_tooltip_enabled_) {
     PopulateMultiSelectionScheduleDetails(selection_start_us,

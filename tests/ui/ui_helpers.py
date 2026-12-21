@@ -1310,6 +1310,40 @@ hlo_module {
 }
 """
 
+_KERNEL_VIEWER_XSPACE_TEXTPROTO = """
+planes {
+  id: 1 name: "/host:CPU"
+  lines {
+    id: 1 name: "MainThread" timestamp_ns: 1000
+    events { metadata_id: 1 offset_ps: 0 duration_ps: 2000000 }
+  }
+  event_metadata { key: 1 value { id: 1 name: "TrainStep" } }
+}
+planes {
+  id: 2 name: "/device:TPU:0"
+  lines {
+    id: 1 name: "XLA Modules" timestamp_ns: 1000
+    events { metadata_id: 1 offset_ps: 1000 duration_ps: 1000000 }
+    events { metadata_id: 2 offset_ps: 1100000 duration_ps: 600000 }
+  }
+  lines {
+    id: 2 name: "XLA Ops" timestamp_ns: 1000
+    events { metadata_id: 3 offset_ps: 2000 duration_ps: 600000 }
+    events { metadata_id: 4 offset_ps: 650000 duration_ps: 300000 }
+    events { metadata_id: 5 offset_ps: 1150000 duration_ps: 500000 }
+  }
+  event_metadata { key: 1 value { id: 1 name: "jit_train_step(101)" } }
+  event_metadata { key: 2 value { id: 2 name: "jit_eval_step(102)" } }
+  event_metadata { key: 3 value { id: 3 name: "flash_attention_fwd" } }
+  event_metadata { key: 4 value { id: 4 name: "layernorm_fusion.1" } }
+  event_metadata { key: 5 value { id: 5 name: "ragged_dot_kernel" } }
+  stat_metadata { key: 1 value { id: 1 name: "device_id" } }
+  stat_metadata { key: 2 value { id: 2 name: "device_type_string" } }
+  stats { metadata_id: 1 int64_value: 0 }
+  stats { metadata_id: 2 str_value: "TPU v6 Lite" }
+}
+"""
+
 SYNTHESIZED_RUNS: frozenset[str] = frozenset({
     "empty-memory",
     "gpu-training",
@@ -1596,6 +1630,20 @@ def write_megascale_trace(
 
   path.parent.mkdir(parents=True, exist_ok=True)
   path.write_bytes(mega_space.SerializeToString())
+
+
+def write_kernel_viewer_trace(path: pathlib.Path) -> None:
+  """Writes a compact TPU `.xplane.pb` trace for Kernel Viewer fixtures.
+
+  Args:
+    path: Destination `.xplane.pb` file path.
+  """
+  xspace_cls, text_format = _build_xspace_parser()
+  kernel_space = text_format.Parse(
+      _KERNEL_VIEWER_XSPACE_TEXTPROTO, xspace_cls()
+  )
+  path.parent.mkdir(parents=True, exist_ok=True)
+  path.write_bytes(kernel_space.SerializeToString())
 
 
 def stage_synthesized_runs(

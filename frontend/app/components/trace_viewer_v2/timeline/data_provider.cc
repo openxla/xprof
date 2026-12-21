@@ -3124,21 +3124,229 @@ void RemoveMatchedRetiredOpenSpans(
 // Restores `cached` entries from `split_idx` onward, merges them with
 // `new_events`, and repacks the suffix while preserving compacted self-times
 // and active/retired `OpenSpan` `unapplied_children_dur` metadata.
-void RepackCachedTrackSuffix(CachedThreadTrack& cached, bool is_async,
-                             size_t split_idx,
-                             absl::Span<const TraceEvent* const> new_events,
-                             TraceInformation<TraceEvent>& trace_info,
-                             absl::string_view thread_group_name) {
-  const bool was_compacted = cached.was_compacted;
+struct PreStitchHiddenChildren {
+  size_t base_idx = 0;
+  std::vector<Microseconds> hidden_child_dur;
+  // Entries in `[base_idx, cached.size())` that sit below a compacted-away
+  // ancestor gap or a previously-retired zero-duration open span, and thus
+  // still need `restored_meta` level pinning when repacking a compacted track.
+  std::vector<uint8_t> needs_level_pin;
+};
+
+// Computes the sum of direct child durations for each entry in
+// `[base_idx, base_idx + count)`, matching `PopulateThreadTrackEvents`'s parent
+// attribution (including capping zero-duration active/retired open spans'
+// `effective_end` by enclosing non-open ancestors on the stack). When
+// `needs_level_pin_out` is non-null, marks entries that sit below a
+// compacted-away ancestor gap (`lvl > parent_lvl + 1`) or a previously-retired
+// zero-duration open span.
+std::vector<Microseconds> ComputeDirectChildDurations(
+    const FlameChartTimelineData& e, size_t base_idx, size_t count,
+    absl::Span<const CachedThreadTrack::OpenSpan> open_spans,
+    absl::Span<const CachedThreadTrack::OpenSpan> retired_open_spans = {},
+    std::vector<uint8_t>* needs_level_pin_out = nullptr) {
+  std::vector<uint8_t> is_open(count, 0);
+  std::vector<uint8_t> is_zero_dur_proxy(count, 0);
+  std::vector<uint8_t> is_zero_dur_retired(count, 0);
+  const size_t end_idx = base_idx + count;
+  for (const CachedThreadTrack::OpenSpan& os : open_spans) {
+    if (os.entry_idx >= base_idx && os.entry_idx < end_idx) {
+      const size_t rel = os.entry_idx - base_idx;
+      is_open[rel] = 1;
+      if (e.entry_total_times[os.entry_idx] == 0.0) {
+        is_zero_dur_proxy[rel] = 1;
+      }
+    }
+  }
+  for (const CachedThreadTrack::OpenSpan& ros : retired_open_spans) {
+    if (ros.entry_idx >= base_idx && ros.entry_idx < end_idx &&
+        e.entry_total_times[ros.entry_idx] == 0.0) {
+      const size_t rel = ros.entry_idx - base_idx;
+      is_zero_dur_proxy[rel] = 1;
+      is_zero_dur_retired[rel] = 1;
+    }
+  }
+  if (needs_level_pin_out != nullptr) {
+    needs_level_pin_out->assign(count, 0);
+  }
+  struct StackEntry {
+    size_t rel_idx;
+    Microseconds effective_end;
+  };
+  std::vector<Microseconds> direct_children(count, 0.0);
+  std::vector<StackEntry> stack;
+  stack.reserve(16);
+  for (size_t k = 0; k < count; ++k) {
+    const size_t idx = base_idx + k;
+    const Microseconds start = e.entry_start_times[idx];
+    const Microseconds end = start + e.entry_total_times[idx];
+    const uint16_t lvl = e.entry_levels[idx];
+    int parent_lvl = -1;
+    bool parent_is_retired_zero_dur = false;
+    while (!stack.empty()) {
+      const StackEntry& parent = stack.back();
+      const size_t p_idx = base_idx + parent.rel_idx;
+      const Microseconds p_start = e.entry_start_times[p_idx];
+      if (e.entry_levels[p_idx] < lvl &&
+          p_start <= start + kPicosecondRoundingToleranceUs &&
+          (parent.effective_end == std::numeric_limits<Microseconds>::max() ||
+           end <= parent.effective_end + kPicosecondRoundingToleranceUs)) {
+        direct_children[parent.rel_idx] += e.entry_total_times[idx];
+        parent_lvl = static_cast<int>(e.entry_levels[p_idx]);
+        parent_is_retired_zero_dur = is_zero_dur_retired[parent.rel_idx] != 0;
+        break;
+      }
+      stack.pop_back();
+    }
+    if (needs_level_pin_out != nullptr &&
+        (static_cast<int>(lvl) > parent_lvl + 1 ||
+         parent_is_retired_zero_dur)) {
+      (*needs_level_pin_out)[k] = 1;
+    }
+    Microseconds effective_end = end;
+    if (is_zero_dur_proxy[k]) {
+      effective_end = std::numeric_limits<Microseconds>::max();
+      for (const StackEntry& anc : stack) {
+        if (!is_open[anc.rel_idx]) {
+          effective_end = std::min(effective_end, anc.effective_end);
+        }
+      }
+    }
+    stack.push_back({k, effective_end});
+  }
+  return direct_children;
+}
+
+// Re-attributes self times and open-span `unapplied_children_dur` across the
+// repacked suffix `[append_base, append_base + merged_events.size())` of a
+// compacted track, preserving each restored entry's pre-stitch hidden
+// (compacted-away) child duration while deducting its post-repack surviving
+// direct children.
+void ReattributeCompactedSuffixSelfTimes(
+    CachedThreadTrack& cached, size_t append_base, size_t open_spans_base,
+    size_t retired_spans_base,
+    absl::Span<const TraceEvent* const> merged_events,
+    const absl::flat_hash_map<const TraceEvent*, Microseconds>&
+        restored_hidden_children,
+    const absl::flat_hash_map<size_t, size_t>& new_open_span_by_entry,
+    const absl::flat_hash_map<size_t, size_t>& new_retired_span_by_entry) {
+  const size_t suffix_n = merged_events.size();
+  FlameChartTimelineData& e = cached.entries;
+  const std::vector<Microseconds> new_children_sum =
+      ComputeDirectChildDurations(
+          e, append_base, suffix_n,
+          absl::MakeConstSpan(cached.open_spans).subspan(open_spans_base),
+          absl::MakeConstSpan(cached.retired_open_spans)
+              .subspan(retired_spans_base));
+  for (size_t j = 0; j < suffix_n; ++j) {
+    const auto it_hidden = restored_hidden_children.find(merged_events[j]);
+    if (it_hidden == restored_hidden_children.end()) continue;
+    const size_t new_idx = append_base + j;
+    const Microseconds signed_self =
+        e.entry_total_times[new_idx] - new_children_sum[j] - it_hidden->second;
+    const Microseconds unapplied = signed_self >= 0.0 ? 0.0 : -signed_self;
+    e.entry_self_times[new_idx] = std::max<Microseconds>(0.0, signed_self);
+    if (const auto it_os = new_open_span_by_entry.find(new_idx);
+        it_os != new_open_span_by_entry.end()) {
+      cached.open_spans[it_os->second].unapplied_children_dur = unapplied;
+    }
+    if (const auto it_ros = new_retired_span_by_entry.find(new_idx);
+        it_ros != new_retired_span_by_entry.end()) {
+      cached.retired_open_spans[it_ros->second].unapplied_children_dur =
+          unapplied;
+    }
+  }
+}
+
+// Computes each entry's hidden (compacted-away) child duration over
+// `[base_idx, cached.size())` before `StitchOpenSpansInCachedTrack` mutates
+// open-span durations, so `RepackCachedTrackSuffix` can re-attribute surviving
+// children accurately when `cached.was_compacted` is true.
+PreStitchHiddenChildren ComputePreStitchHiddenChildren(
+    const CachedThreadTrack& cached, size_t base_idx) {
+  PreStitchHiddenChildren result;
+  const size_t n = cached.size();
+  if (base_idx >= n) return result;
+  result.base_idx = base_idx;
+  const size_t count = n - base_idx;
+  const FlameChartTimelineData& e = cached.entries;
+  std::vector<Microseconds> unapplied(count, 0.0);
+  for (const CachedThreadTrack::OpenSpan& os : cached.open_spans) {
+    if (os.entry_idx >= base_idx && os.entry_idx < n) {
+      unapplied[os.entry_idx - base_idx] = os.unapplied_children_dur;
+    }
+  }
+  for (const CachedThreadTrack::OpenSpan& ros : cached.retired_open_spans) {
+    if (ros.entry_idx >= base_idx && ros.entry_idx < n) {
+      unapplied[ros.entry_idx - base_idx] = ros.unapplied_children_dur;
+    }
+  }
+  const std::vector<Microseconds> surviving_children =
+      ComputeDirectChildDurations(e, base_idx, count, cached.open_spans,
+                                  cached.retired_open_spans,
+                                  &result.needs_level_pin);
+  result.hidden_child_dur.resize(count, 0.0);
+  for (size_t k = 0; k < count; ++k) {
+    const size_t idx = base_idx + k;
+    const Microseconds total_children =
+        e.entry_total_times[idx] - e.entry_self_times[idx] + unapplied[k];
+    // Preserve signed adjustments: compacted-away children make this positive,
+    // while coalesced child bars (whose durations span inter-event gaps) can
+    // make `surviving_children[k] > total_children` so the adjustment is
+    // negative and cancels the coalesced gap excess on post-repack subtraction.
+    result.hidden_child_dur[k] = total_children - surviving_children[k];
+  }
+  return result;
+}
+
+struct SuffixRepackInputs {
+  absl::Span<const size_t> newly_closed_entry_indices = {};
+  absl::Span<const size_t> newly_retired_entry_indices = {};
+  const PreStitchHiddenChildren* pre_stitch_hidden = nullptr;
+};
+
+// Self-referential suffix snapshot captured before repacking a cached track:
+// `restored_meta`, `open_unapplied`, `retired_unapplied`, `closed_ptrs`, and
+// `hidden_children` are keyed by element addresses inside `restored_events`.
+// Move-only so copies cannot dangle on the original buffer, and
+// `restored_events` must not be resized once the pointer-keyed maps are filled.
+struct RestoredSuffixState {
+  RestoredSuffixState() = default;
+  RestoredSuffixState(RestoredSuffixState&&) = default;
+  RestoredSuffixState& operator=(RestoredSuffixState&&) = default;
+  RestoredSuffixState(const RestoredSuffixState&) = delete;
+  RestoredSuffixState& operator=(const RestoredSuffixState&) = delete;
+
+  bool was_compacted = false;
+  bool reattribute_compacted_self_times = false;
+  std::vector<TraceEvent> restored_events;
   RestoredMetaMap restored_meta;
+  absl::flat_hash_map<const TraceEvent*, Microseconds> open_unapplied;
+  absl::flat_hash_map<const TraceEvent*, Microseconds> retired_unapplied;
+  absl::flat_hash_set<const TraceEvent*> closed_ptrs;
+  absl::flat_hash_map<const TraceEvent*, Microseconds> hidden_children;
+  std::vector<ClosedSpanBounds> post_repack_closed_ancestors;
+};
+
+// Captures per-entry metadata for `[split_idx, cached.size())`, truncates
+// `cached` at `split_idx`, and builds the pointer-keyed lookup tables used to
+// reattach metadata after `AppendToCachedThreadTrack` repacks the suffix.
+RestoredSuffixState CaptureAndTruncateSuffixForRepack(
+    CachedThreadTrack& cached, bool is_async, size_t split_idx,
+    const SuffixRepackInputs& inputs) {
+  RestoredSuffixState state;
+  state.was_compacted = cached.was_compacted;
   std::vector<RestoredEntryMeta> saved_meta;
-  if (was_compacted) {
+  if (state.was_compacted) {
     saved_meta.reserve(cached.size() - split_idx);
     for (size_t i = split_idx; i < cached.size(); ++i) {
       saved_meta.push_back({cached.entries.entry_self_times[i],
                             static_cast<int>(cached.entries.entry_levels[i])});
     }
   }
+  absl::flat_hash_set<size_t> newly_retired_set(
+      inputs.newly_retired_entry_indices.begin(),
+      inputs.newly_retired_entry_indices.end());
   std::vector<std::pair<size_t, Microseconds>> restored_open_rel_indices;
   for (const CachedThreadTrack::OpenSpan& os : cached.open_spans) {
     if (os.entry_idx >= split_idx && os.entry_idx < cached.size()) {
@@ -3149,63 +3357,111 @@ void RepackCachedTrackSuffix(CachedThreadTrack& cached, bool is_async,
   std::vector<std::pair<size_t, Microseconds>> restored_retired_rel_indices;
   for (const CachedThreadTrack::OpenSpan& ros : cached.retired_open_spans) {
     if (ros.entry_idx >= split_idx && ros.entry_idx < cached.size()) {
-      restored_retired_rel_indices.emplace_back(ros.entry_idx - split_idx,
-                                                ros.unapplied_children_dur);
+      if (newly_retired_set.contains(ros.entry_idx)) {
+        // Spans retired during pre-repack stitching used pre-repack levels;
+        // restore them as active `kDurationBegin` spans and re-evaluate
+        // `IsRetiredByClosingAncestor` on their post-repack levels below.
+        restored_open_rel_indices.emplace_back(ros.entry_idx - split_idx,
+                                               ros.unapplied_children_dur);
+      } else {
+        restored_retired_rel_indices.emplace_back(ros.entry_idx - split_idx,
+                                                  ros.unapplied_children_dur);
+      }
     }
   }
-  std::vector<TraceEvent> restored =
+  std::vector<size_t> restored_closed_rel_indices;
+  for (const size_t closed_idx : inputs.newly_closed_entry_indices) {
+    if (closed_idx >= cached.size()) continue;
+    if (closed_idx >= split_idx) {
+      restored_closed_rel_indices.push_back(closed_idx - split_idx);
+    } else {
+      const Microseconds start = cached.entries.entry_start_times[closed_idx];
+      state.post_repack_closed_ancestors.push_back(
+          {static_cast<int>(cached.entries.entry_levels[closed_idx]), start,
+           start + cached.entries.entry_total_times[closed_idx]});
+    }
+  }
+  state.reattribute_compacted_self_times =
+      state.was_compacted && inputs.pre_stitch_hidden != nullptr &&
+      !inputs.pre_stitch_hidden->hidden_child_dur.empty() &&
+      split_idx >= inputs.pre_stitch_hidden->base_idx &&
+      cached.size() - inputs.pre_stitch_hidden->base_idx ==
+          inputs.pre_stitch_hidden->hidden_child_dur.size();
+  state.restored_events =
       RestoreAndTruncateCachedTrackFrom(cached, split_idx, is_async);
-  cached.was_compacted = was_compacted;
-  absl::flat_hash_map<const TraceEvent*, Microseconds> restored_open_unapplied;
+  cached.was_compacted = state.was_compacted;
   for (const auto& [rel_idx, unapplied] : restored_open_rel_indices) {
-    restored[rel_idx].ph = Phase::kDurationBegin;
-    if (was_compacted && unapplied > 0.0) {
-      restored_open_unapplied[&restored[rel_idx]] = unapplied;
+    state.restored_events[rel_idx].ph = Phase::kDurationBegin;
+    if (state.was_compacted && !state.reattribute_compacted_self_times &&
+        unapplied > 0.0) {
+      state.open_unapplied[&state.restored_events[rel_idx]] = unapplied;
     }
   }
-  absl::flat_hash_map<const TraceEvent*, Microseconds> restored_retired_ptrs;
   for (const auto& [rel_idx, unapplied] : restored_retired_rel_indices) {
-    restored_retired_ptrs[&restored[rel_idx]] =
-        was_compacted ? unapplied : 0.0;
+    state.retired_unapplied[&state.restored_events[rel_idx]] =
+        (state.was_compacted && !state.reattribute_compacted_self_times)
+            ? unapplied
+            : 0.0;
   }
-  if (was_compacted) {
-    restored_meta.reserve(restored.size());
-    for (size_t k = 0; k < restored.size(); ++k) {
-      restored_meta.try_emplace(&restored[k], saved_meta[k]);
+  for (const size_t rel_idx : restored_closed_rel_indices) {
+    state.closed_ptrs.insert(&state.restored_events[rel_idx]);
+  }
+  if (state.reattribute_compacted_self_times) {
+    state.hidden_children.reserve(state.restored_events.size());
+    const size_t offset = split_idx - inputs.pre_stitch_hidden->base_idx;
+    for (size_t k = 0; k < state.restored_events.size(); ++k) {
+      state.hidden_children.try_emplace(
+          &state.restored_events[k],
+          inputs.pre_stitch_hidden->hidden_child_dur[offset + k]);
     }
   }
-  std::vector<const TraceEvent*> merged_events;
-  merged_events.reserve(restored.size() + new_events.size());
-  for (const TraceEvent& ev : restored) merged_events.push_back(&ev);
-  merged_events.insert(merged_events.end(), new_events.begin(),
-                       new_events.end());
-  const auto restored_end =
-      merged_events.begin() + static_cast<ptrdiff_t>(restored.size());
-  if (!std::is_sorted(merged_events.begin(), restored_end,
-                      CompareTraceEventsForLayout)) {
-    std::stable_sort(merged_events.begin(), restored_end,
-                     CompareTraceEventsForLayout);
+  if (state.was_compacted) {
+    state.restored_meta.reserve(state.restored_events.size());
+    const size_t offset = state.reattribute_compacted_self_times
+                              ? (split_idx - inputs.pre_stitch_hidden->base_idx)
+                              : 0;
+    for (size_t k = 0; k < state.restored_events.size(); ++k) {
+      // When `reattribute_compacted_self_times` is true, self times are
+      // recomputed after repacking; only pin pre-repack levels for entries
+      // sitting below a compacted-away ancestor gap or a retired zero-duration
+      // proxy so unpinned entries can lift onto shallower rows when repacked.
+      if (!state.reattribute_compacted_self_times ||
+          inputs.pre_stitch_hidden->needs_level_pin[offset + k]) {
+        state.restored_meta.try_emplace(&state.restored_events[k],
+                                        saved_meta[k]);
+      }
+    }
   }
-  std::inplace_merge(merged_events.begin(), restored_end, merged_events.end(),
-                     CompareTraceEventsForLayout);
-  const size_t append_base = cached.size();
-  const size_t open_spans_base = cached.open_spans.size();
-  AppendToCachedThreadTrack(
-      cached, merged_events, trace_info, thread_group_name,
-      /*proxy_fixed_levels=*/{}, /*proxy_self_times_out=*/nullptr,
-      was_compacted ? &restored_meta : nullptr);
-  if ((!restored_retired_ptrs.empty() || !restored_open_unapplied.empty()) &&
+  return state;
+}
+
+// Reattaches restored open/retired span metadata, re-attributes compacted self
+// times, and retires any active open spans newly enclosed by closing ancestors
+// using their post-repack levels.
+void ReattachRestoredSuffixMetadataAndRetire(
+    CachedThreadTrack& cached, size_t append_base, size_t open_spans_base,
+    size_t retired_spans_base,
+    absl::Span<const TraceEvent* const> merged_events,
+    RestoredSuffixState& state) {
+  if ((!state.retired_unapplied.empty() || !state.open_unapplied.empty() ||
+       !state.closed_ptrs.empty() || state.reattribute_compacted_self_times) &&
       cached.size() == append_base + merged_events.size()) {
     absl::flat_hash_map<size_t, size_t> new_open_span_by_entry;
-    if (!restored_open_unapplied.empty()) {
+    absl::flat_hash_map<size_t, size_t> new_retired_span_by_entry;
+    if (!state.open_unapplied.empty() ||
+        state.reattribute_compacted_self_times) {
       for (size_t s = open_spans_base; s < cached.open_spans.size(); ++s) {
         new_open_span_by_entry[cached.open_spans[s].entry_idx] = s;
       }
     }
     for (size_t j = 0; j < merged_events.size(); ++j) {
       const size_t new_idx = append_base + j;
-      if (const auto it_retired = restored_retired_ptrs.find(merged_events[j]);
-          it_retired != restored_retired_ptrs.end()) {
+      if (const auto it_retired =
+              state.retired_unapplied.find(merged_events[j]);
+          it_retired != state.retired_unapplied.end()) {
+        if (state.reattribute_compacted_self_times) {
+          new_retired_span_by_entry[new_idx] = cached.retired_open_spans.size();
+        }
         cached.retired_open_spans.push_back(CachedThreadTrack::OpenSpan{
             .entry_idx = new_idx,
             .name_id = cached.entry_name_ids[new_idx],
@@ -3217,16 +3473,46 @@ void RepackCachedTrackSuffix(CachedThreadTrack& cached, bool is_async,
                 static_cast<int>(cached.entries.entry_levels[new_idx]),
         });
       }
-      if (const auto it_unapplied =
-              restored_open_unapplied.find(merged_events[j]);
-          it_unapplied != restored_open_unapplied.end()) {
+      if (const auto it_unapplied = state.open_unapplied.find(merged_events[j]);
+          it_unapplied != state.open_unapplied.end()) {
         if (const auto it_os = new_open_span_by_entry.find(new_idx);
             it_os != new_open_span_by_entry.end()) {
           cached.open_spans[it_os->second].unapplied_children_dur +=
               it_unapplied->second;
         }
       }
+      if (state.closed_ptrs.contains(merged_events[j])) {
+        const Microseconds start = cached.entries.entry_start_times[new_idx];
+        state.post_repack_closed_ancestors.push_back(
+            {static_cast<int>(cached.entries.entry_levels[new_idx]), start,
+             start + cached.entries.entry_total_times[new_idx]});
+      }
     }
+    if (state.reattribute_compacted_self_times) {
+      ReattributeCompactedSuffixSelfTimes(
+          cached, append_base, open_spans_base, retired_spans_base,
+          merged_events, state.hidden_children, new_open_span_by_entry,
+          new_retired_span_by_entry);
+    }
+  }
+  if (!state.post_repack_closed_ancestors.empty() &&
+      !cached.open_spans.empty()) {
+    size_t write = 0;
+    for (size_t s = 0; s < cached.open_spans.size(); ++s) {
+      const CachedThreadTrack::OpenSpan& os = cached.open_spans[s];
+      const Microseconds full_dur =
+          os.entry_idx < cached.size()
+              ? cached.entries.entry_total_times[os.entry_idx]
+              : 0.0;
+      if (IsRetiredByClosingAncestor(state.post_repack_closed_ancestors, os,
+                                     full_dur)) {
+        cached.retired_open_spans.push_back(os);
+      } else {
+        if (write != s) cached.open_spans[write] = cached.open_spans[s];
+        ++write;
+      }
+    }
+    cached.open_spans.resize(write);
   }
   if (cached.open_spans.size() > 1) {
     absl::c_sort(cached.open_spans, [](const CachedThreadTrack::OpenSpan& a,
@@ -3234,6 +3520,43 @@ void RepackCachedTrackSuffix(CachedThreadTrack& cached, bool is_async,
       return a.relative_level < b.relative_level;
     });
   }
+}
+
+void RepackCachedTrackSuffix(CachedThreadTrack& cached, bool is_async,
+                             size_t split_idx,
+                             absl::Span<const TraceEvent* const> new_events,
+                             TraceInformation<TraceEvent>& trace_info,
+                             absl::string_view thread_group_name,
+                             const SuffixRepackInputs& inputs = {}) {
+  RestoredSuffixState state =
+      CaptureAndTruncateSuffixForRepack(cached, is_async, split_idx, inputs);
+  std::vector<const TraceEvent*> merged_events;
+  merged_events.reserve(state.restored_events.size() + new_events.size());
+  for (const TraceEvent& ev : state.restored_events) {
+    merged_events.push_back(&ev);
+  }
+  merged_events.insert(merged_events.end(), new_events.begin(),
+                       new_events.end());
+  const auto restored_end =
+      merged_events.begin() +
+      static_cast<ptrdiff_t>(state.restored_events.size());
+  if (!std::is_sorted(merged_events.begin(), restored_end,
+                      CompareTraceEventsForLayout)) {
+    std::stable_sort(merged_events.begin(), restored_end,
+                     CompareTraceEventsForLayout);
+  }
+  std::inplace_merge(merged_events.begin(), restored_end, merged_events.end(),
+                     CompareTraceEventsForLayout);
+  const size_t append_base = cached.size();
+  const size_t open_spans_base = cached.open_spans.size();
+  const size_t retired_spans_base = cached.retired_open_spans.size();
+  AppendToCachedThreadTrack(
+      cached, merged_events, trace_info, thread_group_name,
+      /*proxy_fixed_levels=*/{}, /*proxy_self_times_out=*/nullptr,
+      !state.restored_meta.empty() ? &state.restored_meta : nullptr);
+  ReattachRestoredSuffixMetadataAndRetire(cached, append_base, open_spans_base,
+                                          retired_spans_base, merged_events,
+                                          state);
 }
 
 // Deduplicates split pieces in `new_events` in arrival order before sorting:
@@ -3372,6 +3695,394 @@ bool NeedsOutOfOrderRepack(const CachedThreadTrack& cached,
   return true;
 }
 
+void RebuildPrefixMaxEndTimes(CachedThreadTrack& cached) {
+  Microseconds running_max = std::numeric_limits<Microseconds>::lowest();
+  for (size_t i = 0; i < cached.size(); ++i) {
+    running_max =
+        std::max(running_max, cached.entries.entry_start_times[i] +
+                                  cached.entries.entry_total_times[i]);
+    cached.prefix_max_end_times[i] = running_max;
+  }
+}
+
+// Returns the post-stitch duration of `cached.open_spans[s]` after applying
+// `matched_ev[s]`, matching `StitchOpenSpansInCachedTrack`.
+Microseconds PostMatchOpenSpanDuration(
+    const CachedThreadTrack& cached,
+    absl::Span<const TraceEvent* const> matched_ev, size_t s) {
+  const size_t entry_idx = cached.open_spans[s].entry_idx;
+  const Microseconds old_dur = entry_idx < cached.size()
+                                   ? cached.entries.entry_total_times[entry_idx]
+                                   : 0.0;
+  return (s < matched_ev.size() && matched_ev[s] != nullptr)
+             ? std::max(old_dur, matched_ev[s]->dur)
+             : old_dur;
+}
+
+struct OpenSpanGrowthContext {
+  CachedThreadTrack& cached;
+  const MatchedOpenSpanEvents& matched;
+  std::vector<Microseconds> updated_durs;
+  std::vector<Microseconds> updated_ends;
+  absl::flat_hash_map<size_t, size_t> open_span_by_entry;
+  std::vector<uint8_t> seen_level;
+  bool prefix_max_refreshed = false;
+
+  OpenSpanGrowthContext(CachedThreadTrack& cached_in,
+                        const MatchedOpenSpanEvents& matched_in)
+      : cached(cached_in),
+        matched(matched_in),
+        updated_durs(cached_in.open_spans.size(), 0.0),
+        updated_ends(cached_in.open_spans.size(), 0.0) {
+    const size_t num_open = cached.open_spans.size();
+    open_span_by_entry.reserve(num_open);
+    for (size_t s = 0; s < num_open; ++s) {
+      const CachedThreadTrack::OpenSpan& os = cached.open_spans[s];
+      open_span_by_entry.try_emplace(os.entry_idx, s);
+      const Microseconds full_dur =
+          PostMatchOpenSpanDuration(cached, matched.matched_ev, s);
+      updated_durs[s] = full_dur;
+      updated_ends[s] = os.start_ts + full_dur;
+    }
+  }
+
+  Microseconds UpdatedDurOfEntry(size_t idx) const {
+    if (const auto it = open_span_by_entry.find(idx);
+        it != open_span_by_entry.end()) {
+      return updated_durs[it->second];
+    }
+    return cached.entries.entry_total_times[idx];
+  }
+
+  bool IsOpenEntry(size_t idx) const {
+    return open_span_by_entry.contains(idx);
+  }
+
+  bool IsStillOpenEntry(size_t idx) const {
+    const auto it = open_span_by_entry.find(idx);
+    if (it == open_span_by_entry.end()) return false;
+    const TraceEvent* ev = matched.matched_ev[it->second];
+    return ev == nullptr || ev->ph != Phase::kDurationEnd;
+  }
+};
+
+// Rewinds `split_idx` across all contiguous preceding entries at `start_ts`
+// overtaken by an open span growing to `full_dur`.
+size_t RewindOvertakenSameStartSplitIndex(const OpenSpanGrowthContext& ctx,
+                                          size_t entry_idx,
+                                          Microseconds start_ts,
+                                          Microseconds full_dur,
+                                          size_t split_idx) {
+  const FlameChartTimelineData& e = ctx.cached.entries;
+  for (size_t pred = std::min(entry_idx, split_idx);
+       pred > 0 && e.entry_start_times[pred - 1] == start_ts; --pred) {
+    if (ctx.UpdatedDurOfEntry(pred - 1) < full_dur) {
+      split_idx = pred - 1;
+    }
+  }
+  return split_idx;
+}
+
+// Lowers `split_idx` if a growing open span `os` escapes an earlier enclosing
+// active open span or an earlier already-closed ancestor.
+size_t EscapedAncestorSplitIndex(OpenSpanGrowthContext& ctx,
+                                 const CachedThreadTrack::OpenSpan& os,
+                                 Microseconds old_end, Microseconds new_end,
+                                 size_t split_idx) {
+  const FlameChartTimelineData& e = ctx.cached.entries;
+  const size_t n = ctx.cached.size();
+  const size_t num_open = ctx.cached.open_spans.size();
+  for (size_t a = 0; a < num_open; ++a) {
+    const CachedThreadTrack::OpenSpan& anc = ctx.cached.open_spans[a];
+    if (anc.entry_idx >= os.entry_idx || anc.entry_idx >= split_idx) continue;
+    if (anc.start_ts > os.start_ts + kPicosecondRoundingToleranceUs) continue;
+    const Microseconds a_old_dur = e.entry_total_times[anc.entry_idx];
+    const Microseconds a_old_end = anc.start_ts + a_old_dur;
+    const bool a_closing = ctx.matched.matched_ev[a] != nullptr &&
+                           ctx.matched.matched_ev[a]->ph == Phase::kDurationEnd;
+    const bool a_was_enclosing =
+        (a_old_dur > 0.0 &&
+         a_old_end + kPicosecondRoundingToleranceUs >= old_end) ||
+        (a_old_dur == 0.0 && (ctx.updated_durs[a] > 0.0 || a_closing));
+    if (a_was_enclosing &&
+        new_end > ctx.updated_ends[a] + kPicosecondRoundingToleranceUs) {
+      split_idx = std::min(split_idx, anc.entry_idx);
+    }
+  }
+  const uint16_t os_level = e.entry_levels[os.entry_idx];
+  if (os_level == 0) return split_idx;
+  auto check_closed_ancestor = [&](size_t j) {
+    if (j >= split_idx || ctx.IsOpenEntry(j)) return;
+    const Microseconds j_start = e.entry_start_times[j];
+    const Microseconds j_end = j_start + e.entry_total_times[j];
+    if (j_start <= os.start_ts + kPicosecondRoundingToleranceUs &&
+        old_end <= j_end + kPicosecondRoundingToleranceUs &&
+        new_end > j_end + kPicosecondRoundingToleranceUs) {
+      split_idx = j;
+    }
+  };
+  ctx.seen_level.assign(os_level, 0);
+  size_t remaining_levels = os_level;
+  for (uint16_t lvl = 0; lvl < os_level; ++lvl) {
+    if (lvl >= ctx.cached.rightmost_entry_by_row.size() ||
+        ctx.cached.rightmost_entry_by_row[lvl] >= n) {
+      ctx.seen_level[lvl] = 1;
+      --remaining_levels;
+    } else if (ctx.cached.rightmost_entry_by_row[lvl] < os.entry_idx) {
+      check_closed_ancestor(ctx.cached.rightmost_entry_by_row[lvl]);
+      ctx.seen_level[lvl] = 1;
+      --remaining_levels;
+    }
+  }
+  if (remaining_levels == 0) return split_idx;
+  // Refresh `prefix_max_end_times` at most once per batch so the backward scan
+  // stops as soon as no earlier entry can possibly reach `old_end`, avoiding
+  // full-prefix scans when a shallower row has a compacted-away ancestor gap.
+  if (!ctx.prefix_max_refreshed) {
+    RebuildPrefixMaxEndTimes(ctx.cached);
+    ctx.prefix_max_refreshed = true;
+  }
+  for (size_t j = os.entry_idx; j-- > 0 && remaining_levels > 0;) {
+    if (ctx.cached.prefix_max_end_times[j] + kPicosecondRoundingToleranceUs <
+        old_end) {
+      break;
+    }
+    const uint16_t j_lvl = e.entry_levels[j];
+    if (j_lvl >= os_level || ctx.seen_level[j_lvl]) continue;
+    ctx.seen_level[j_lvl] = 1;
+    --remaining_levels;
+    check_closed_ancestor(j);
+  }
+  return split_idx;
+}
+
+// Returns true if a non-growing closing positive-duration open span has a
+// closed zero-duration entry nested on a deeper row at its close boundary
+// `new_end` (which must lift to a sibling row to match single-pass layout).
+bool HasClosedZeroDurBoundaryChild(const OpenSpanGrowthContext& ctx,
+                                   const CachedThreadTrack::OpenSpan& os,
+                                   Microseconds new_end) {
+  const FlameChartTimelineData& e = ctx.cached.entries;
+  const uint16_t os_level = e.entry_levels[os.entry_idx];
+  const auto lower_it = std::lower_bound(
+      e.entry_start_times.begin() + static_cast<ptrdiff_t>(os.entry_idx + 1),
+      e.entry_start_times.end(), new_end - kPicosecondRoundingToleranceUs);
+  const size_t n = ctx.cached.size();
+  for (size_t j = static_cast<size_t>(lower_it - e.entry_start_times.begin());
+       j < n; ++j) {
+    if (e.entry_start_times[j] > new_end + kPicosecondRoundingToleranceUs) {
+      break;
+    }
+    if (e.entry_levels[j] > os_level && e.entry_total_times[j] == 0.0 &&
+        !ctx.IsStillOpenEntry(j)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// Returns true if a zero-duration open span (which previously reserved
+// `effective_end = max()`) resolves to `new_end` short of a later cached entry
+// or closes at/before a later closed zero-duration entry on a deeper row.
+bool ZeroDurOpenSpanNeedsRepack(const OpenSpanGrowthContext& ctx,
+                                const CachedThreadTrack::OpenSpan& os,
+                                bool is_closing, Microseconds new_end) {
+  const FlameChartTimelineData& e = ctx.cached.entries;
+  const size_t n = ctx.cached.size();
+  for (size_t row = 0; row < ctx.cached.rightmost_entry_by_row.size(); ++row) {
+    const size_t r_idx = ctx.cached.rightmost_entry_by_row[row];
+    if (r_idx <= os.entry_idx || r_idx >= n) continue;
+    const Microseconds r_start = e.entry_start_times[r_idx];
+    const Microseconds r_dur = e.entry_total_times[r_idx];
+    if (r_start + r_dur > new_end + kPicosecondRoundingToleranceUs) {
+      return true;
+    }
+    if (!is_closing || r_dur != 0.0 ||
+        r_start + kPicosecondRoundingToleranceUs < new_end) {
+      continue;
+    }
+    if (!ctx.IsStillOpenEntry(r_idx)) return true;
+    // The row ends in a still-open zero-duration span at `>= new_end`; scan
+    // back while entries still start at `>= new_end` to catch any closed
+    // zero-duration entry stranded behind it on `row`.
+    for (size_t j = r_idx; j > os.entry_idx + 1;) {
+      --j;
+      if (e.entry_start_times[j] + kPicosecondRoundingToleranceUs < new_end) {
+        break;
+      }
+      if (e.entry_levels[j] == row && e.entry_total_times[j] == 0.0 &&
+          !ctx.IsStillOpenEntry(j)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+// Returns true if a positive-duration open span growing from `old_end` to
+// `new_end` crosses any later cached entry whose end time exceeded `old_end`.
+bool PositiveDurOpenSpanCrossesLaterEntry(const OpenSpanGrowthContext& ctx,
+                                          const CachedThreadTrack::OpenSpan& os,
+                                          Microseconds old_end,
+                                          Microseconds new_end) {
+  const FlameChartTimelineData& e = ctx.cached.entries;
+  const size_t n = ctx.cached.size();
+  bool has_later_entry_past_old_end = false;
+  for (size_t row = 0; row < ctx.cached.rightmost_entry_by_row.size(); ++row) {
+    const size_t r_idx = ctx.cached.rightmost_entry_by_row[row];
+    if (r_idx > os.entry_idx && r_idx < n &&
+        e.entry_start_times[r_idx] + e.entry_total_times[r_idx] >
+            old_end + kPicosecondRoundingToleranceUs) {
+      if (e.entry_start_times[r_idx] <=
+          new_end + kPicosecondRoundingToleranceUs) {
+        return true;
+      }
+      has_later_entry_past_old_end = true;
+    }
+  }
+  if (!has_later_entry_past_old_end) return false;
+  const auto upper_it = std::upper_bound(
+      e.entry_start_times.begin() + static_cast<ptrdiff_t>(os.entry_idx + 1),
+      e.entry_start_times.end(), new_end + kPicosecondRoundingToleranceUs);
+  const size_t upper_idx =
+      static_cast<size_t>(upper_it - e.entry_start_times.begin());
+  for (size_t j = os.entry_idx + 1; j < upper_idx; ++j) {
+    if (e.entry_start_times[j] + e.entry_total_times[j] >
+        old_end + kPicosecondRoundingToleranceUs) {
+      return true;
+    }
+  }
+  return false;
+}
+
+struct OpenSpanGrowthRepackResult {
+  size_t split_idx = 0;
+  bool prefix_max_refreshed = false;
+};
+
+// Returns the smallest cached entry index that must be repacked when an active
+// open span grows past a later cached entry whose end time exceeded its
+// previous end time, overtakes earlier same-start entries, escapes an earlier
+// enclosing ancestor whose post-update end time is smaller, resolves a
+// zero-duration unbounded proxy short of later entries, or closes with a
+// closed zero-duration boundary child nested beneath it. Returns
+// `split_idx == cached.size()` if in-place stitching preserves layout and self
+// times. May lazily refresh `cached.prefix_max_end_times` when a backward
+// closed-ancestor scan is needed; sets `prefix_max_refreshed` when it does so
+// callers can avoid repeating the O(N) rebuild.
+OpenSpanGrowthRepackResult OpenSpanGrowthRepackSplitIndex(
+    CachedThreadTrack& cached, const MatchedOpenSpanEvents& matched) {
+  const size_t n = cached.size();
+  if (n == 0) return {.split_idx = 0, .prefix_max_refreshed = false};
+  OpenSpanGrowthContext ctx(cached, matched);
+  const FlameChartTimelineData& e = cached.entries;
+  const size_t num_open = cached.open_spans.size();
+  size_t split_idx = n;
+  for (size_t s = 0; s < num_open; ++s) {
+    const TraceEvent* ev = matched.matched_ev[s];
+    if (ev == nullptr) continue;
+    const CachedThreadTrack::OpenSpan& os = cached.open_spans[s];
+    if (os.entry_idx >= n) continue;
+    const Microseconds old_dur = e.entry_total_times[os.entry_idx];
+    const Microseconds full_dur = ctx.updated_durs[s];
+    const Microseconds old_end = os.start_ts + old_dur;
+    const Microseconds new_end = ctx.updated_ends[s];
+    const bool grew = new_end > old_end + kPicosecondRoundingToleranceUs;
+    const bool is_closing = ev->ph == Phase::kDurationEnd;
+    if (!grew && !is_closing) continue;
+
+    if (grew) {
+      split_idx = RewindOvertakenSameStartSplitIndex(
+          ctx, os.entry_idx, os.start_ts, full_dur, split_idx);
+      split_idx =
+          EscapedAncestorSplitIndex(ctx, os, old_end, new_end, split_idx);
+    }
+    if (os.entry_idx >= split_idx) continue;
+    if (old_dur <= 0.0) {
+      if (ZeroDurOpenSpanNeedsRepack(ctx, os, is_closing, new_end)) {
+        split_idx = std::min(split_idx, os.entry_idx);
+      }
+    } else if (!grew) {
+      if (HasClosedZeroDurBoundaryChild(ctx, os, new_end)) {
+        split_idx = std::min(split_idx, os.entry_idx);
+      }
+    } else if (PositiveDurOpenSpanCrossesLaterEntry(ctx, os, old_end,
+                                                    new_end)) {
+      split_idx = std::min(split_idx, os.entry_idx);
+    }
+  }
+  return {.split_idx = split_idx,
+          .prefix_max_refreshed = ctx.prefix_max_refreshed};
+}
+
+// Expands an initial repack `split_idx` backward so the retained prefix
+// `[0, split_idx)` does not overlap `[split_idx, cached.size())` or
+// `remaining_new_events`, includes equal-start predecessors of `split_idx` and
+// `remaining_new_events.front()`, and pulls in any zero-duration or
+// boundary-touching active open spans. When `matched_ev` is non-empty
+// (pre-stitch), open-span end times use their post-stitch durations.
+size_t ExpandRepackSplitIndex(
+    const CachedThreadTrack& cached, size_t initial_split_idx,
+    absl::Span<const TraceEvent* const> remaining_new_events,
+    absl::Span<const TraceEvent* const> matched_ev = {}) {
+  size_t split_idx = initial_split_idx;
+  if (split_idx < cached.size()) {
+    split_idx = std::min(
+        split_idx, FindNonOverlappingPrefixSplitIndex(
+                       cached, cached.entries.entry_start_times[split_idx],
+                       std::numeric_limits<Microseconds>::max()));
+  }
+  if (!remaining_new_events.empty()) {
+    split_idx =
+        std::min(split_idx, FindNonOverlappingPrefixSplitIndex(
+                                cached, remaining_new_events.front()->ts,
+                                remaining_new_events.front()->dur));
+  }
+  for (const CachedThreadTrack::OpenSpan& os : cached.open_spans) {
+    if (os.entry_idx < cached.size() &&
+        cached.entries.entry_total_times[os.entry_idx] == 0.0) {
+      split_idx = std::min(split_idx, os.entry_idx);
+    }
+  }
+  if (split_idx >= cached.size()) return split_idx;
+  // Restore the non-overlapping prefix invariant after pulling in any
+  // zero-duration open spans, and include enclosing or boundary-touching
+  // active open spans so repacked suffix entries cannot drop onto their rows.
+  while (split_idx > 0) {
+    const size_t prev_split = split_idx;
+    while (split_idx > 0 && cached.prefix_max_end_times[split_idx - 1] >
+                                cached.entries.entry_start_times[split_idx]) {
+      --split_idx;
+    }
+    const Microseconds suffix_start =
+        remaining_new_events.empty()
+            ? cached.entries.entry_start_times[split_idx]
+            : std::min(cached.entries.entry_start_times[split_idx],
+                       remaining_new_events.front()->ts);
+    for (size_t s = 0; s < cached.open_spans.size(); ++s) {
+      const CachedThreadTrack::OpenSpan& os = cached.open_spans[s];
+      if (os.entry_idx >= split_idx) continue;
+      Microseconds span_end;
+      bool is_zero_dur;
+      if (s < matched_ev.size()) {
+        const Microseconds post_dur =
+            PostMatchOpenSpanDuration(cached, matched_ev, s);
+        span_end = os.start_ts + post_dur;
+        is_zero_dur = (post_dur == 0.0);
+      } else {
+        span_end = os.current_end_ts;
+        is_zero_dur = (cached.entries.entry_total_times[os.entry_idx] == 0.0);
+      }
+      if (is_zero_dur ||
+          span_end + kPicosecondRoundingToleranceUs >= suffix_start) {
+        split_idx = std::min(split_idx, os.entry_idx);
+      }
+    }
+    if (split_idx == prev_split) break;
+  }
+  return split_idx;
+}
+
 // Merges `new_events` into `cached` and, when `allow_compaction` is true,
 // compacts `cached` if it exceeds the per-track budget. Returns true if
 // compaction dropped any entries.
@@ -3391,13 +4102,21 @@ bool UpdateCachedTrackIncremental(
   const bool has_split_piece = DeduplicateSplitPiecesInArrivalOrder(new_events);
   SortNewEventsPreservingSameKeySplitOrder(new_events, has_split_piece);
   RemoveMatchedRetiredOpenSpans(cached, new_events);
+  size_t open_span_repack_split_idx = cached.size();
+  std::vector<size_t> newly_closed_entry_indices;
+  std::vector<size_t> newly_retired_entry_indices;
+  PreStitchHiddenChildren pre_stitch_hidden;
   if (!cached.open_spans.empty()) {
     MatchedOpenSpanEvents matched = MatchOpenSpanEvents(cached, new_events);
     // Matching needed the arrival order of same-key split pieces, which can
     // break the layout order of the remaining events (e.g. `[Child(10, 30),
     // Begin(10, 50)]` once `End(10, 0)` of the same key as `Begin` matched).
     SortTraceEventsForLayout(matched.remaining_new_events);
+    const OpenSpanGrowthRepackResult growth_repack =
+        OpenSpanGrowthRepackSplitIndex(cached, matched);
+    open_span_repack_split_idx = growth_repack.split_idx;
     const bool needs_out_of_order_repack =
+        open_span_repack_split_idx < cached.size() ||
         NeedsOutOfOrderRepack(cached, matched);
     if (!needs_out_of_order_repack) {
       StitchOpenSpansInCachedTrack(cached, matched.matched_ev,
@@ -3408,59 +4127,54 @@ bool UpdateCachedTrackIncremental(
                  cached, kDefaultMaxTrackEvents, kDefaultTargetTrackEvents,
                  kDefaultTailKeepEvents, pinned_event_ids);
     }
+    for (size_t s = 0; s < cached.open_spans.size(); ++s) {
+      if (matched.matched_ev[s] != nullptr &&
+          matched.matched_ev[s]->ph == Phase::kDurationEnd) {
+        newly_closed_entry_indices.push_back(cached.open_spans[s].entry_idx);
+      }
+    }
+    if (cached.was_compacted && open_span_repack_split_idx < cached.size()) {
+      // Earlier in-place stitches only raise `prefix_max_end_times.back()`;
+      // refresh the full prefix-max array before computing `pre_split_idx` so
+      // `pre_split_idx <= split_idx` always holds after post-stitch refresh.
+      if (!growth_repack.prefix_max_refreshed) {
+        RebuildPrefixMaxEndTimes(cached);
+      }
+      const size_t pre_split_idx = ExpandRepackSplitIndex(
+          cached, open_span_repack_split_idx, matched.remaining_new_events,
+          matched.matched_ev);
+      pre_stitch_hidden = ComputePreStitchHiddenChildren(cached, pre_split_idx);
+    }
     // Apply matched open-span updates/closes in place first, then fall through
     // to suffix repacking so `entry_start_times` stays sorted without overlaps.
+    const size_t retired_before_stitch = cached.retired_open_spans.size();
     StitchOpenSpansInCachedTrack(cached, matched.matched_ev,
                                  /*remaining_new_events=*/{}, trace_info,
                                  thread_group_name);
-    Microseconds running_max = std::numeric_limits<Microseconds>::lowest();
-    for (size_t i = 0; i < cached.size(); ++i) {
-      running_max = std::max(running_max,
-                             cached.entries.entry_start_times[i] +
-                                 cached.entries.entry_total_times[i]);
-      cached.prefix_max_end_times[i] = running_max;
+    for (size_t r = retired_before_stitch; r < cached.retired_open_spans.size();
+         ++r) {
+      newly_retired_entry_indices.push_back(
+          cached.retired_open_spans[r].entry_idx);
     }
+    RebuildPrefixMaxEndTimes(cached);
     new_events = std::move(matched.remaining_new_events);
   }
   SortTraceEventsForLayout(new_events);
-  size_t split_idx = FindNonOverlappingPrefixSplitIndex(
-      cached, new_events.front()->ts, new_events.front()->dur);
-  for (const CachedThreadTrack::OpenSpan& os : cached.open_spans) {
-    if (os.entry_idx < cached.size() &&
-        cached.entries.entry_total_times[os.entry_idx] == 0.0) {
-      split_idx = std::min(split_idx, os.entry_idx);
-    }
-  }
-  // Restore the non-overlapping prefix invariant after pulling in any
-  // zero-duration open spans, and include enclosing or boundary-touching
-  // active open spans so repacked suffix entries cannot drop onto their rows.
-  if (split_idx < cached.size()) {
-    while (split_idx > 0) {
-      const size_t prev_split = split_idx;
-      while (split_idx > 0 &&
-             cached.prefix_max_end_times[split_idx - 1] >
-                 cached.entries.entry_start_times[split_idx]) {
-        --split_idx;
-      }
-      const Microseconds suffix_start = std::min(
-          cached.entries.entry_start_times[split_idx], new_events.front()->ts);
-      for (const CachedThreadTrack::OpenSpan& os : cached.open_spans) {
-        if (os.entry_idx < split_idx &&
-            (cached.entries.entry_total_times[os.entry_idx] == 0.0 ||
-             os.current_end_ts + kPicosecondRoundingToleranceUs >=
-                 suffix_start)) {
-          split_idx = std::min(split_idx, os.entry_idx);
-        }
-      }
-      if (split_idx == prev_split) break;
-    }
-  }
+  const size_t split_idx =
+      ExpandRepackSplitIndex(cached, open_span_repack_split_idx, new_events);
   if (split_idx == cached.size()) {
     AppendToCachedThreadTrack(cached, new_events, trace_info,
                               thread_group_name);
   } else {
-    RepackCachedTrackSuffix(cached, is_async, split_idx, new_events, trace_info,
-                            thread_group_name);
+    RepackCachedTrackSuffix(
+        cached, is_async, split_idx, new_events, trace_info, thread_group_name,
+        SuffixRepackInputs{
+            .newly_closed_entry_indices = newly_closed_entry_indices,
+            .newly_retired_entry_indices = newly_retired_entry_indices,
+            .pre_stitch_hidden = pre_stitch_hidden.hidden_child_dur.empty()
+                                     ? nullptr
+                                     : &pre_stitch_hidden,
+        });
   }
   return allow_compaction &&
          CompactCachedThreadTrackIfNeeded(

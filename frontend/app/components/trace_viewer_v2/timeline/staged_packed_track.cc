@@ -1319,16 +1319,29 @@ bool StagedPackedTrack::TryExtendOrCloseOpenSpan(const TrackEvent& event,
     size_t parent_idx = 0;
     ActiveParent* parent = FindActiveParent(
         open_span.rel_row, open_span.row_local_idx, parent_idx);
-    // An open span unpinned by a closing enclosing ancestor that has already
-    // been popped from `parent_stack_` (and may have had its row reused) or
-    // that now extends past its closed parent cannot be extended in place
-    // without overlapping later spans or leaving parent self-times stale.
-    // Remove the old slot and let Seal() repack cleanly.
+    // An open span that now extends past a closed or unpinned enclosing parent
+    // (pinned parents have `end_ps == max()`), or an unpinned open span already
+    // popped from `parent_stack_` (whose row may have been reused), cannot be
+    // extended in place without overlapping later spans or leaving parent
+    // self-times stale. Remove the old slot and let Seal() repack cleanly.
     const bool exceeds_closed_parent =
         parent != nullptr && parent_idx > 0 &&
         new_end_ps > parent_stack_[parent_idx - 1].end_ps;
-    if (open_span.pin_state == OpenSpanPinState::kUnpinned && duration_grew &&
-        (parent == nullptr || exceeds_closed_parent)) {
+    if (duration_grew && (exceeds_closed_parent ||
+                          (open_span.pin_state == OpenSpanPinState::kUnpinned &&
+                           parent == nullptr))) {
+      RemoveOpenSpan(i);
+      return false;
+    }
+    // Closing an open span whose already-nested child extends past or starts
+    // at/after `new_end_ps` (e.g. after a capped ancestor preview) invalidates
+    // row placement and parent self-time attribution; remove it so Seal()
+    // repacks cleanly.
+    const bool child_escapes_close =
+        phase == StreamedEventPhase::kDurationEnd &&
+        (parent != nullptr ? parent->child_bounds : open_span.child_bounds)
+            .EscapesClose(new_end_ps);
+    if (child_escapes_close) {
       RemoveOpenSpan(i);
       return false;
     }
@@ -1364,7 +1377,9 @@ bool StagedPackedTrack::TryExtendOrCloseOpenSpan(const TrackEvent& event,
     if (parent != nullptr) {
       parent->total_ps = new_dur_ps;
       if (parent_idx > 0) {
-        parent_stack_[parent_idx - 1].child_dur_sum_ps += delta_dur_ps;
+        ActiveParent& enclosing = parent_stack_[parent_idx - 1];
+        enclosing.child_dur_sum_ps += delta_dur_ps;
+        enclosing.child_bounds.Record(open_span.start_ps, new_end_ps);
       }
       if (phase == StreamedEventPhase::kDurationEnd) {
         parent->end_ps = new_end_ps;
@@ -1415,6 +1430,7 @@ void StagedPackedTrack::UnpinOrRetireDeeperOpenSpans(size_t parent_idx) {
                                                  child.SelfTimePs());
         parent_stack_[k - 2].child_dur_sum_ps += child.child_dur_sum_ps;
       }
+      parent_stack_[k - 2].child_bounds.Merge(child.child_bounds);
       if (child_open != nullptr) {
         child_open->pin_state = OpenSpanPinState::kRetired;
         if (child.row_local_idx + 1 == rows_[child.rel_row].total_count) {
@@ -1425,6 +1441,7 @@ void StagedPackedTrack::UnpinOrRetireDeeperOpenSpans(size_t parent_idx) {
                           static_cast<ptrdiff_t>(k - 1));
     } else if (child_open != nullptr) {
       child_open->pin_state = OpenSpanPinState::kUnpinned;
+      child_open->child_bounds = child.child_bounds;
       child.end_ps = child_open->current_end_ps;
       UpdateRowEndTime(
           child.rel_row,
@@ -1508,6 +1525,7 @@ void StagedPackedTrack::RemoveOpenSpan(size_t open_span_idx) {
           enclosing.child_dur_sum_ps -
           std::min(enclosing.child_dur_sum_ps, span_entry->total_ps) +
           span_entry->child_dur_sum_ps;
+      enclosing.child_bounds.Merge(span_entry->child_bounds);
     }
     parent_stack_.erase(parent_stack_.begin() +
                         static_cast<ptrdiff_t>(parent_idx));
@@ -1799,7 +1817,9 @@ void StagedPackedTrack::PackSingleSortedEvent(
     rows_.resize(row_idx + 1);
   }
   if (!parent_stack_.empty()) {
-    parent_stack_.back().child_dur_sum_ps += dur_ps;
+    ActiveParent& enclosing = parent_stack_.back();
+    enclosing.child_dur_sum_ps += dur_ps;
+    enclosing.child_bounds.Record(start_ps, end_ps);
   }
 
   const uint16_t local_name_id =

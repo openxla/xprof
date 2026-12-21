@@ -2044,6 +2044,109 @@ TEST(StagedPackedTrackTest,
                          Pair(200ULL, 10ULL)));
 }
 
+TEST(StagedPackedTrackTest,
+     ClosingOpenSpanWhoseNestedChildEscapesTriggersSealRepack) {
+  // 1. `layer_0` closes at [1000, 4500] while already-nested `leaf` is
+  //    [4500, 5000]; Seal() must repack so `leaf` shares row 1 with `layer_0`
+  //    and self times match single-pass (`train` 500, `layer_0` 3500, `leaf`
+  //    500).
+  {
+    StagedPackedTrack track(1, 1);
+    PushBegin(track, 1000, 4000, 1);  // train [1000, 5000]
+    PushBegin(track, 1000, 3000, 2);  // layer_0 [1000, 4000]
+    PushBegin(track, 4500, 500, 3);   // leaf [4500, 5000]
+    PushEnd(track, 4500, 500, 3);     // leaf [4500, 5000]
+    PushEnd(track, 1000, 4500, 1);    // train [1000, 5500]
+    PushEnd(track, 1000, 3500, 2);    // layer_0 [1000, 4500]
+
+    StagedTrackTestHarness h({"", "train", "layer_0", "leaf"});
+    h.SpliceGrouped(track, "T");
+    ASSERT_EQ(h.data.total_events(), 3u);
+    // Row 0: train; Row 1: layer_0, leaf.
+    EXPECT_THAT(h.data.level_offsets, ElementsAre(0u, 1u, 3u));
+    EXPECT_EQ(h.data.EntryTotalPs(0), 4500ULL);
+    EXPECT_THAT(h.data.GetEntrySelfTime(0),
+                ::testing::DoubleNear(500e-6, 1e-9));
+    EXPECT_EQ(h.data.EntryTotalPs(1), 3500ULL);
+    EXPECT_THAT(h.data.GetEntrySelfTime(1),
+                ::testing::DoubleNear(3500e-6, 1e-9));
+    EXPECT_EQ(h.data.EntryStartPs(2), 4500ULL);
+    EXPECT_EQ(h.data.EntryTotalPs(2), 500ULL);
+    EXPECT_THAT(h.data.GetEntrySelfTime(2),
+                ::testing::DoubleNear(500e-6, 1e-9));
+  }
+
+  // 2. Equal-start `jit` closes at [0, 1000] with `duration_grew == false`
+  //    after nested `shard` grew to [0, 1500]; Seal() must repack so `shard`
+  //    moves above `jit` (`top` 500, `shard` 500, `jit` 1000).
+  {
+    StagedPackedTrack track(1, 1);
+    PushBegin(track, 0, 1500, 1);  // top [0, 1500]
+    PushBegin(track, 0, 1000, 2);  // jit [0, 1000]
+    PushBegin(track, 0, 1000, 3);  // shard [0, 1000]
+    PushEnd(track, 0, 1500, 3);    // shard [0, 1500]
+    PushEnd(track, 0, 2000, 1);    // top [0, 2000]
+    PushEnd(track, 0, 1000, 2);    // jit [0, 1000] (duration_grew == false)
+
+    StagedTrackTestHarness h({"", "top", "jit", "shard"});
+    h.SpliceGrouped(track, "T");
+    ASSERT_EQ(h.data.total_events(), 3u);
+    EXPECT_THAT(h.data.level_offsets, ElementsAre(0u, 1u, 2u, 3u));
+    EXPECT_EQ(h.data.EntryTotalPs(0), 2000ULL);
+    EXPECT_THAT(h.data.GetEntrySelfTime(0),
+                ::testing::DoubleNear(500e-6, 1e-9));
+    EXPECT_EQ(h.data.EntryTotalPs(1), 1500ULL);
+    EXPECT_THAT(h.data.GetEntrySelfTime(1),
+                ::testing::DoubleNear(500e-6, 1e-9));
+    EXPECT_EQ(h.data.EntryTotalPs(2), 1000ULL);
+    EXPECT_THAT(h.data.GetEntrySelfTime(2),
+                ::testing::DoubleNear(1000e-6, 1e-9));
+  }
+
+  // 3. Pinned open child `leaf` nested under an already-unpinned parent `mid`
+  //    [0, 5000] extends past `mid`'s end to [2000, 6000]; `exceeds_closed_
+  //    parent` triggers Seal() repacking even when `mid` later closes without
+  //    growing (`top` 500, `mid` 5000, `leaf` 4000, `after` 500).
+  {
+    StagedPackedTrack track(1, 1);
+    PushBegin(track, 0, 10000, 1);      // top [0, 10000]
+    PushBegin(track, 0, 5000, 2);       // mid [0, 5000]
+    PushEnd(track, 0, 10000, 1);        // top closes -> unpins mid [0, 5000]
+    PushBegin(track, 2000, 1000, 3);    // leaf [2000, 3000] (pinned under mid)
+    PushEnd(track, 2000, 4000, 3);      // leaf [2000, 6000] > mid end 5000
+    PushComplete(track, 7000, 500, 4);  // after [7000, 7500]
+    PushEnd(track, 0, 5000, 2);         // mid closes without growing
+
+    StagedTrackTestHarness h({"", "top", "mid", "leaf", "after"});
+    h.SpliceGrouped(track, "T");
+    ASSERT_EQ(h.data.total_events(), 4u);
+    // Single-pass: Row 0: top [0, 10000]; Row 1: mid [0, 5000], after
+    // [7000, 7500]; Row 2: leaf [2000, 6000] (child of top, not mid).
+    const auto find_idx = [&](absl::string_view name) -> size_t {
+      for (size_t i = 0; i < h.data.total_events(); ++i) {
+        if (h.data.GetEntryName(i) == name) return i;
+      }
+      return h.data.total_events();
+    };
+    const size_t top_i = find_idx("top");
+    const size_t mid_i = find_idx("mid");
+    const size_t leaf_i = find_idx("leaf");
+    const size_t after_i = find_idx("after");
+    ASSERT_LT(top_i, h.data.total_events());
+    ASSERT_LT(mid_i, h.data.total_events());
+    ASSERT_LT(leaf_i, h.data.total_events());
+    ASSERT_LT(after_i, h.data.total_events());
+    EXPECT_THAT(h.data.GetEntrySelfTime(top_i),
+                ::testing::DoubleNear(500e-6, 1e-9));
+    EXPECT_THAT(h.data.GetEntrySelfTime(mid_i),
+                ::testing::DoubleNear(5000e-6, 1e-9));
+    EXPECT_THAT(h.data.GetEntrySelfTime(leaf_i),
+                ::testing::DoubleNear(4000e-6, 1e-9));
+    EXPECT_THAT(h.data.GetEntrySelfTime(after_i),
+                ::testing::DoubleNear(500e-6, 1e-9));
+  }
+}
+
 #ifndef NDEBUG
 TEST(StagedPackedTrackDeathTest, AppendingAfterSealWithoutReleaseFailsDcheck) {
   StagedPackedTrack sealed(1, 1);

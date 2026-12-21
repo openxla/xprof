@@ -558,10 +558,36 @@ class StagedPackedTrack {
     kSplice,
   };
 
+  struct ChildBounds {
+    bool has_child = false;
+    uint64_t max_start_ps = 0;
+    uint64_t max_end_ps = 0;
+
+    void Record(uint64_t start_ps, uint64_t end_ps) {
+      if (has_child) {
+        max_start_ps = std::max(max_start_ps, start_ps);
+        max_end_ps = std::max(max_end_ps, end_ps);
+      } else {
+        max_start_ps = start_ps;
+        max_end_ps = end_ps;
+        has_child = true;
+      }
+    }
+
+    void Merge(const ChildBounds& other) {
+      if (other.has_child) Record(other.max_start_ps, other.max_end_ps);
+    }
+
+    bool EscapesClose(uint64_t end_ps) const {
+      return has_child && (max_end_ps > end_ps || max_start_ps >= end_ps);
+    }
+  };
+
   struct ActiveParent {
     uint64_t end_ps = 0;
     uint64_t total_ps = 0;
     uint64_t child_dur_sum_ps = 0;
+    ChildBounds child_bounds;
     uint16_t rel_row = 0;
     uint32_t row_local_idx = 0;
 
@@ -588,6 +614,7 @@ class StagedPackedTrack {
     uint32_t name_id = 0;
     uint64_t start_ps = 0;
     uint64_t current_end_ps = 0;
+    ChildBounds child_bounds;
   };
 
   // A removed span still held in `rows_` until Seal() repacks them.

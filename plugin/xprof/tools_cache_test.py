@@ -152,6 +152,28 @@ class ToolsCacheTest(absltest.TestCase):
     # Load should work now.
     self.assertEqual(cache.load(), list(_TOOLS_1))
 
+  def test_hostless_xplane_file_invalidates_cache_on_modify_and_delete(self):
+    for filename in ('xplane.pb', '.xplane.pb'):
+      with self.subTest(filename=filename):
+        run_dir = epath.Path(self.create_tempdir().full_path)
+        cache = profile_plugin.ToolsCache(
+            run_dir, profile_io.get_file_system(str(run_dir))
+        )
+        file_path = run_dir / filename
+        file_path.write_text('v1')
+        cache.save(_TOOLS_1)
+        self.assertEqual(cache.load(), list(_TOOLS_1))
+
+        # Modifying the hostless file must invalidate the cache.
+        file_path.write_text('v2_longer_content')
+        self.assertIsNone(cache.load())
+
+        # Deleting the hostless file must invalidate the cache.
+        cache.save(_TOOLS_1)
+        self.assertEqual(cache.load(), list(_TOOLS_1))
+        file_path.unlink()
+        self.assertIsNone(cache.load())
+
 
 class MockGCSPath:
 

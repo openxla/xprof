@@ -14,6 +14,7 @@ limitations under the License.
 #define THIRD_PARTY_XPROF_CONVERT_EVENTS_DB_PARQUET_RECORD_CONSUMER_H_
 
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <utility>
@@ -56,7 +57,43 @@ struct ParquetExportOptions {
   // If unset (`std::nullopt`), no compression level is explicitly configured
   // on the underlying writer, leaving it to the compressor's default behavior.
   std::optional<int> compression_level = std::nullopt;
+
+  // Per-column dictionary page size limit in bytes before falling back to
+  // PLAIN encoding. Must be in `[1, 1 GiB]` if set. When unset, uses Parquet's
+  // default (1 MiB). Because Parquet checks the limit after each write chunk,
+  // an emitted dictionary page can exceed this limit by up to one chunk (or
+  // one oversized single record).
+  std::optional<uint64_t> dictionary_page_size_limit = std::nullopt;
+
+  // When `true`, disables column and page min-max statistics, page indexes,
+  // and size statistics across all columns. When `false` (default), keeps
+  // Parquet's default settings.
+  bool disable_statistics = false;
 };
+
+class ParquetRecordConsumer;
+
+namespace internal {
+
+// Internal byte limits used by `ParquetRecordConsumer` to keep Parquet's
+// 32-bit dictionary encoder counters in range. Exposed so tests can exercise
+// overflow guards with small inputs without pulling Arrow headers into this
+// public header.
+struct ParquetWriteLimits {
+  uint64_t max_dictionary_page_size_limit = 1ULL << 30;
+  uint64_t dict_slack_bytes = 1024;
+  uint64_t max_dict_encoded_bytes =
+      static_cast<uint64_t>(std::numeric_limits<int32_t>::max());
+};
+
+// Same as `ParquetRecordConsumer::Build(columns, ...)`, using caller-supplied
+// internal `limits`.
+absl::StatusOr<ParquetRecordConsumer> BuildParquetRecordConsumerWithLimits(
+    absl::Span<const ColumnSpec> columns, absl::string_view file_path,
+    tensorflow::profiler::ExecutorFactoryRef executor_factory,
+    ParquetExportOptions options, const ParquetWriteLimits& limits);
+
+}  // namespace internal
 
 // Thread-safe consumer that streams and writes `Record` instances to an Apache
 // Parquet file in batches.
@@ -115,12 +152,18 @@ class ParquetRecordConsumer {
   ParquetRecordConsumer& operator=(ParquetRecordConsumer&&);
 
   // Appends a record to the in-memory batch. Flushes to Parquet when
-  // `batch_size` is reached. Returns `StepControl::kStop` if `max_record_count`
-  // is specified and reached. If `max_record_count` is not specified, returns
-  // failure if called more than 2^64 times.
+  // `batch_size` is reached. If a batch's total (non-deduplicated) encoded
+  // bytes for any string or list column exceed about 2 GiB (including 4-byte
+  // string length prefixes), writing fails asynchronously with
+  // `ResourceExhaustedError` (surfaced by a later `Consume` or `Finalize`);
+  // use a smaller `batch_size`. Returns `StepControl::kStop` if
+  // `max_record_count` is specified and reached. If `max_record_count` is not
+  // specified, returns failure if called more than 2^64 times.
   absl::StatusOr<StepControl> Consume(Record& record);
 
   // Flushes any remaining buffered records and closes the Parquet file.
+  // Returns `result.status()` if non-OK, or any write or close error
+  // (including `ResourceExhaustedError` for oversized batches).
   absl::Status Finalize(const absl::StatusOr<ParseStatus>& result);
 
   // Returns the number of records accepted by `Consume` so far. Once `Finalize`
@@ -129,6 +172,12 @@ class ParquetRecordConsumer {
   uint64_t record_count() const;
 
  private:
+  friend absl::StatusOr<ParquetRecordConsumer>
+  internal::BuildParquetRecordConsumerWithLimits(
+      absl::Span<const ColumnSpec> columns, absl::string_view file_path,
+      tensorflow::profiler::ExecutorFactoryRef executor_factory,
+      ParquetExportOptions options, const internal::ParquetWriteLimits& limits);
+
   struct Impl;
 
   explicit ParquetRecordConsumer(std::unique_ptr<Impl> impl);

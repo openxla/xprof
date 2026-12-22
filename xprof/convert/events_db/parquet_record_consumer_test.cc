@@ -16,7 +16,9 @@ limitations under the License.
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <limits>
 #include <memory>
+#include <optional>
 #include <string>
 #include <thread>  // NOLINT(build/c++11)
 #include <utility>
@@ -34,6 +36,7 @@ limitations under the License.
 #include "arrow/api.h"  // from @arrow
 #include "arrow/io/api.h"  // from @arrow  // IWYU pragma: keep
 #include "arrow/util/type_fwd.h"  // from @arrow
+#include "parquet/api/reader.h"  // from @arrow  // IWYU pragma: keep
 #include "parquet/arrow/reader.h"  // from @arrow
 #include "xla/tsl/platform/env.h"
 #include "xla/tsl/platform/errors.h"
@@ -52,20 +55,25 @@ using ::absl_testing::StatusIs;
 using ::testing::Eq;
 using ::xprof::events_db::internal::FieldIndices;
 
-absl::StatusOr<std::shared_ptr<arrow::Table>> ReadParquetFile(
+absl::StatusOr<std::unique_ptr<parquet::arrow::FileReader>> OpenParquetReader(
     absl::string_view file_path) {
   // `arrow::io::ReadableFile` is defined in `arrow/io/file.h` and provided
   // transitively via `arrow/io/api.h`; suppress `misc-include-cleaner` since
   // `file.h` is not exported for direct inclusion.
   TF_ASSIGN_OR_RETURN(
       std::shared_ptr<arrow::io::ReadableFile>  // NOLINT(misc-include-cleaner)
-          infile_res,
+          infile,
       internal::ToAbslStatusOr(
           arrow::io::ReadableFile::Open(  // NOLINT(misc-include-cleaner)
               std::string(file_path))));
+  return internal::ToAbslStatusOr(
+      parquet::arrow::OpenFile(infile, arrow::default_memory_pool()));
+}
+
+absl::StatusOr<std::shared_ptr<arrow::Table>> ReadParquetFile(
+    absl::string_view file_path) {
   TF_ASSIGN_OR_RETURN(std::unique_ptr<parquet::arrow::FileReader> reader,
-                      internal::ToAbslStatusOr(parquet::arrow::OpenFile(
-                          infile_res, arrow::default_memory_pool())));
+                      OpenParquetReader(file_path));
   std::shared_ptr<arrow::Table> table;
   TF_RETURN_IF_ERROR(internal::ToAbslStatus(reader->ReadTable(&table)));
   return table;
@@ -77,6 +85,8 @@ TEST(ParquetExportOptionsTest, DefaultValues) {
   EXPECT_FALSE(options.max_record_count.has_value());
   EXPECT_FALSE(options.compression_type.has_value());
   EXPECT_FALSE(options.compression_level.has_value());
+  EXPECT_FALSE(options.dictionary_page_size_limit.has_value());
+  EXPECT_FALSE(options.disable_statistics);
 }
 
 TEST(ParquetRecordConsumerTest, DefaultBatchSizeNulloptUses2ToThe16) {
@@ -836,6 +846,343 @@ TEST(ParquetRecordConsumerTest, RecordCountTracksAcceptedRecords) {
   ASSERT_OK_AND_ASSIGN(std::shared_ptr<arrow::Table> table,
                        ReadParquetFile(file_path));
   EXPECT_EQ(table->num_rows(), 2);
+}
+
+TEST(ParquetRecordConsumerTest,
+     DictionaryPageSizeLimitValidationRejectsBeforeOpening) {
+  Schema schema;
+  const TypedFieldIndex<std::string> text_field =
+      schema.RegisterFieldName<std::string>("text");
+  const std::vector<ColumnSpec> columns = {ColumnSpec(text_field, "text")};
+  const std::string file_path =
+      absl::StrCat(testing::TempDir(), "/invalid_dict_limit.parquet");
+
+  ParquetExportOptions zero_limit;
+  zero_limit.dictionary_page_size_limit = 0;
+  EXPECT_THAT(ParquetRecordConsumer::Build(schema, file_path, zero_limit),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+  EXPECT_THAT(ParquetRecordConsumer::Build(columns, file_path, zero_limit),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+
+  ParquetExportOptions above_max;
+  above_max.dictionary_page_size_limit = (1ULL << 30) + 1;
+  EXPECT_THAT(ParquetRecordConsumer::Build(columns, file_path, above_max),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+
+  // Unset dictionary_page_size_limit uses Parquet's 1 MiB default, which must
+  // also be checked against `limits.max_dictionary_page_size_limit`.
+  internal::ParquetWriteLimits small_limits;
+  small_limits.max_dictionary_page_size_limit = 64;
+  small_limits.dict_slack_bytes = 8;
+  small_limits.max_dict_encoded_bytes = 256;
+  EXPECT_THAT(internal::BuildParquetRecordConsumerWithLimits(
+                  columns, file_path, DefaultParquetWriterExecutorFactory,
+                  ParquetExportOptions{}, small_limits),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+
+  internal::ParquetWriteLimits bad_sum_limits;
+  bad_sum_limits.max_dictionary_page_size_limit = 100;
+  bad_sum_limits.dict_slack_bytes = 28;
+  bad_sum_limits.max_dict_encoded_bytes = 128;
+  ParquetExportOptions small_opt;
+  small_opt.dictionary_page_size_limit = 16;
+  EXPECT_THAT(internal::BuildParquetRecordConsumerWithLimits(
+                  columns, file_path, DefaultParquetWriterExecutorFactory,
+                  small_opt, bad_sum_limits),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+
+  internal::ParquetWriteLimits overflow_limits;
+  overflow_limits.max_dict_encoded_bytes =
+      static_cast<uint64_t>(std::numeric_limits<int32_t>::max()) + 1;
+  EXPECT_THAT(internal::BuildParquetRecordConsumerWithLimits(
+                  columns, file_path, DefaultParquetWriterExecutorFactory,
+                  small_opt, overflow_limits),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+
+  EXPECT_THAT(tsl::Env::Default()->FileExists(file_path),
+              StatusIs(absl::StatusCode::kNotFound));
+}
+
+TEST(ParquetRecordConsumerTest,
+     DictionaryPageSizeLimitRetainsDictionaryEncoding) {
+  Schema schema;
+  const TypedFieldIndex<std::string> text_field =
+      schema.RegisterFieldName<std::string>("text");
+  const std::vector<ColumnSpec> columns = {ColumnSpec(text_field, "text")};
+
+  // Write > DEFAULT_WRITE_BATCH_SIZE (1024) rows so Parquet checks the
+  // dictionary page size limit between write chunks and falls back to PLAIN
+  // on subsequent chunks when the 1 MiB default is exceeded.
+  constexpr int kDistinct = 256;
+  constexpr int kRepeats = 8;
+  constexpr int kTotalRows = kDistinct * kRepeats;
+  std::vector<std::string> distinct;
+  distinct.reserve(kDistinct);
+  for (int i = 0; i < kDistinct; ++i) {
+    const std::string prefix = absl::StrCat("val_", i, "_");
+    distinct.push_back(
+        absl::StrCat(prefix, std::string(8192 - prefix.size(), 'x')));
+  }
+
+  auto write_with_limit = [&](absl::string_view name,
+                              std::optional<uint64_t> limit) {
+    const std::string path = absl::StrCat(testing::TempDir(), "/", name);
+    ParquetExportOptions options;
+    options.batch_size = kTotalRows;
+    options.dictionary_page_size_limit = limit;
+    absl::StatusOr<ParquetRecordConsumer> consumer =
+        ParquetRecordConsumer::Build(columns, path, options);
+    EXPECT_OK(consumer);
+    if (!consumer.ok()) return path;
+    for (int r = 0; r < kRepeats; ++r) {
+      for (int i = 0; i < kDistinct; ++i) {
+        Record record;
+        record[text_field] = distinct[i];
+        EXPECT_THAT(consumer->Consume(record),
+                    IsOkAndHolds(Eq(StepControl::kContinue)));
+      }
+    }
+    EXPECT_OK(consumer->Finalize(ParseStatus::kComplete));
+    return path;
+  };
+
+  // `parquet::ColumnChunkMetaData`, `parquet::Encoding`,
+  // `parquet::PageEncodingStats`, and `parquet::PageType` are defined in
+  // `parquet/metadata.h` and `parquet/types.h` and provided transitively via
+  // `parquet/api/reader.h`; suppress `misc-include-cleaner` since those headers
+  // are not exported for direct inclusion.
+  // NOLINTBEGIN(misc-include-cleaner)
+  auto has_data_page_encoding = [](const parquet::ColumnChunkMetaData& chunk,
+                                   parquet::Encoding::type encoding) {
+    for (const parquet::PageEncodingStats& stat : chunk.encoding_stats()) {
+      if (stat.page_type == parquet::PageType::DATA_PAGE &&
+          stat.encoding == encoding && stat.count > 0) {
+        return true;
+      }
+    }
+    return false;
+  };
+  // NOLINTEND(misc-include-cleaner)
+
+  // Default 1 MiB limit falls back to PLAIN data pages for 2 MiB of distinct
+  // strings.
+  const std::string default_path =
+      write_with_limit("dict_default.parquet", std::nullopt);
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<parquet::arrow::FileReader> default_rdr,
+                       OpenParquetReader(default_path));
+  ASSERT_EQ(default_rdr->num_row_groups(), 1);
+  const auto default_chunk =
+      default_rdr->parquet_reader()->metadata()->RowGroup(0)->ColumnChunk(0);
+  EXPECT_TRUE(has_data_page_encoding(*default_chunk, parquet::Encoding::PLAIN));
+
+  // 4 MiB limit keeps all data pages dictionary-encoded without PLAIN fallback.
+  const std::string large_path =
+      write_with_limit("dict_4mib.parquet", 4ULL << 20);
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<parquet::arrow::FileReader> large_rdr,
+                       OpenParquetReader(large_path));
+  ASSERT_EQ(large_rdr->num_row_groups(), 1);
+  const auto chunk =
+      large_rdr->parquet_reader()->metadata()->RowGroup(0)->ColumnChunk(0);
+  EXPECT_TRUE(chunk->has_dictionary_page());
+  EXPECT_TRUE(
+      has_data_page_encoding(*chunk, parquet::Encoding::RLE_DICTIONARY));
+  EXPECT_FALSE(has_data_page_encoding(*chunk, parquet::Encoding::PLAIN));
+  EXPECT_LT(chunk->total_uncompressed_size(),
+            default_chunk->total_uncompressed_size());
+
+  std::shared_ptr<arrow::Table> table;
+  ASSERT_OK(internal::ToAbslStatus(large_rdr->ReadTable(&table)));
+  ASSERT_EQ(table->num_rows(), kTotalRows);
+  const auto arr =
+      std::static_pointer_cast<arrow::StringArray>(table->column(0)->chunk(0));
+  EXPECT_EQ(arr->GetString(0), distinct[0]);
+  EXPECT_EQ(arr->GetString(kTotalRows - 1), distinct[kDistinct - 1]);
+}
+
+TEST(ParquetRecordConsumerTest, DisableStatisticsOmitsStatsAndPageIndexes) {
+  Schema schema;
+  const TypedFieldIndex<std::string> text_field =
+      schema.RegisterFieldName<std::string>("text");
+  const TypedFieldIndex<int64_t> id_field =
+      schema.RegisterFieldName<int64_t>("id");
+  const std::vector<ColumnSpec> columns = {ColumnSpec(text_field, "text"),
+                                           ColumnSpec(id_field, "id")};
+
+  auto write_file = [&](absl::string_view name, bool disable_stats) {
+    const std::string path = absl::StrCat(testing::TempDir(), "/", name);
+    ParquetExportOptions options;
+    options.batch_size = 4;
+    options.disable_statistics = disable_stats;
+    absl::StatusOr<ParquetRecordConsumer> consumer =
+        ParquetRecordConsumer::Build(columns, path, options);
+    EXPECT_OK(consumer);
+    if (!consumer.ok()) return path;
+    for (int i = 0; i < 4; ++i) {
+      Record record;
+      record[text_field] = absl::StrCat("row_", i);
+      record[id_field] = int64_t{i};
+      EXPECT_THAT(consumer->Consume(record),
+                  IsOkAndHolds(Eq(StepControl::kContinue)));
+    }
+    EXPECT_OK(consumer->Finalize(ParseStatus::kComplete));
+    return path;
+  };
+
+  const std::string enabled_path = write_file("stats_enabled.parquet", false);
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<parquet::arrow::FileReader> enabled_rdr,
+                       OpenParquetReader(enabled_path));
+  const auto enabled_chunk =
+      enabled_rdr->parquet_reader()->metadata()->RowGroup(0)->ColumnChunk(0);
+  EXPECT_TRUE(enabled_chunk->is_stats_set());
+  EXPECT_NE(enabled_chunk->size_statistics(), nullptr);
+  EXPECT_TRUE(enabled_chunk->GetColumnIndexLocation().has_value());
+  EXPECT_TRUE(enabled_chunk->GetOffsetIndexLocation().has_value());
+
+  const std::string disabled_path = write_file("stats_disabled.parquet", true);
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<parquet::arrow::FileReader> disabled_rdr,
+                       OpenParquetReader(disabled_path));
+  ASSERT_EQ(disabled_rdr->num_row_groups(), 1);
+  const auto rg = disabled_rdr->parquet_reader()->metadata()->RowGroup(0);
+  // `parquet::RowGroupReader`, `parquet::PageReader`, and
+  // `parquet::DataPageStats` are likewise provided transitively via
+  // `parquet/api/reader.h` (from `parquet/file_reader.h` and
+  // `parquet/column_reader.h`).
+  // NOLINTNEXTLINE(misc-include-cleaner)
+  const std::shared_ptr<parquet::RowGroupReader> rg_reader =
+      disabled_rdr->parquet_reader()->RowGroup(0);
+  for (int c = 0; c < rg->num_columns(); ++c) {
+    const auto chunk = rg->ColumnChunk(c);
+    EXPECT_FALSE(chunk->is_stats_set());
+    EXPECT_EQ(chunk->size_statistics(), nullptr);
+    // A row group has no page index when neither location is present.
+    EXPECT_FALSE(chunk->GetColumnIndexLocation().has_value());
+    EXPECT_FALSE(chunk->GetOffsetIndexLocation().has_value());
+    // Also confirm page statistics were not relocated into data page headers.
+    // NOLINTNEXTLINE(misc-include-cleaner)
+    const std::unique_ptr<parquet::PageReader> pager =
+        rg_reader->GetColumnPageReader(c);
+    int data_pages_seen = 0;
+    // NOLINTNEXTLINE(misc-include-cleaner)
+    pager->set_data_page_filter([&](const parquet::DataPageStats& stats) {
+      ++data_pages_seen;
+      EXPECT_EQ(stats.encoded_statistics, nullptr);
+      return false;
+    });
+    while (pager->NextPage() != nullptr) {
+    }
+    EXPECT_GT(data_pages_seen, 0);
+  }
+  ASSERT_OK_AND_ASSIGN(std::shared_ptr<arrow::Table> table,
+                       ReadParquetFile(disabled_path));
+  EXPECT_EQ(table->num_rows(), 4);
+}
+
+TEST(ParquetRecordConsumerTest, DefaultBatchDictEncoderLimitRejectsOversized) {
+  Schema schema;
+  const TypedFieldIndex<std::string> str_field =
+      schema.RegisterFieldName<std::string>("s");
+  const TypedFieldIndex<std::vector<std::string>> vstr_field =
+      schema.RegisterFieldName<std::vector<std::string>>("vs");
+  const TypedFieldIndex<std::vector<int32_t>> vi32_field =
+      schema.RegisterFieldName<std::vector<int32_t>>("vi32");
+  const TypedFieldIndex<std::vector<uint32_t>> vu32_field =
+      schema.RegisterFieldName<std::vector<uint32_t>>("vu32");
+  const TypedFieldIndex<std::vector<int64_t>> vi64_field =
+      schema.RegisterFieldName<std::vector<int64_t>>("vi64");
+  const TypedFieldIndex<std::vector<uint64_t>> vu64_field =
+      schema.RegisterFieldName<std::vector<uint64_t>>("vu64");
+  const TypedFieldIndex<std::vector<double>> vdbl_field =
+      schema.RegisterFieldName<std::vector<double>>("vdbl");
+
+  // max_default_dict_bytes = 24 - 4 = 20 (above dictionary_page_size_limit = 8,
+  // since each default-mode batch starts a fresh row group dictionary).
+  internal::ParquetWriteLimits limits;
+  limits.max_dictionary_page_size_limit = 8;
+  limits.dict_slack_bytes = 4;
+  limits.max_dict_encoded_bytes = 24;
+  ParquetExportOptions options;
+  options.batch_size = 2;
+  options.dictionary_page_size_limit = 8;
+
+  auto run = [&](absl::string_view name, const ColumnSpec& col,
+                 std::vector<Record> records) -> absl::Status {
+    const std::string path = absl::StrCat(testing::TempDir(), "/", name);
+    TF_ASSIGN_OR_RETURN(
+        ParquetRecordConsumer consumer,
+        internal::BuildParquetRecordConsumerWithLimits(
+            {col}, path, DefaultParquetWriterExecutorFactory, options, limits));
+    for (Record& record : records) {
+      TF_RETURN_IF_ERROR(consumer.Consume(record).status());
+    }
+    return consumer.Finalize(ParseStatus::kComplete);
+  };
+
+  auto make_str = [&](std::string a, std::string b) {
+    std::vector<Record> rows(2);
+    rows[0][str_field] = std::move(a);
+    rows[1][str_field] = std::move(b);
+    return rows;
+  };
+  // 2 * (6 + 4) = 20 fits; 2 * (7 + 4) = 22 exceeds 20.
+  EXPECT_OK(run("dict_str_ok.parquet", ColumnSpec(str_field, "s"),
+                make_str("abcdef", "123456")));
+  EXPECT_THAT(run("dict_str_bad.parquet", ColumnSpec(str_field, "s"),
+                  make_str("abcdefg", "1234567")),
+              StatusIs(absl::StatusCode::kResourceExhausted));
+
+  // list<utf8>: (7 + 4) * 2 = 22 exceeds 20.
+  {
+    std::vector<Record> rows(1);
+    rows[0][vstr_field] = std::vector<std::string>{"abcdefg", "1234567"};
+    EXPECT_THAT(run("dict_vstr_bad.parquet", ColumnSpec(vstr_field, "vs"),
+                    std::move(rows)),
+                StatusIs(absl::StatusCode::kResourceExhausted));
+  }
+
+  // list<uint32_t>: 5 * 4 = 20 fits; 6 * 4 = 24 exceeds 20.
+  {
+    std::vector<Record> ok_rows(1);
+    ok_rows[0][vu32_field] = std::vector<uint32_t>{1, 2, 3, 4, 5};
+    EXPECT_OK(run("dict_vu32_ok.parquet", ColumnSpec(vu32_field, "vu32"),
+                  std::move(ok_rows)));
+    std::vector<Record> bad_rows(1);
+    bad_rows[0][vu32_field] = std::vector<uint32_t>{1, 2, 3, 4, 5, 6};
+    EXPECT_THAT(run("dict_vu32_bad.parquet", ColumnSpec(vu32_field, "vu32"),
+                    std::move(bad_rows)),
+                StatusIs(absl::StatusCode::kResourceExhausted));
+  }
+
+  // list<int32_t>: 6 * 4 = 24 exceeds 20.
+  {
+    std::vector<Record> rows(1);
+    rows[0][vi32_field] = std::vector<int32_t>{1, 2, 3, 4, 5, 6};
+    EXPECT_THAT(run("dict_vi32_bad.parquet", ColumnSpec(vi32_field, "vi32"),
+                    std::move(rows)),
+                StatusIs(absl::StatusCode::kResourceExhausted));
+  }
+
+  // list<int64_t>, list<uint64_t>, and list<double>: 3 * 8 = 24 exceeds 20.
+  {
+    std::vector<Record> rows(1);
+    rows[0][vi64_field] = std::vector<int64_t>{1, 2, 3};
+    EXPECT_THAT(run("dict_vi64_bad.parquet", ColumnSpec(vi64_field, "vi64"),
+                    std::move(rows)),
+                StatusIs(absl::StatusCode::kResourceExhausted));
+  }
+  {
+    std::vector<Record> rows(1);
+    rows[0][vu64_field] = std::vector<uint64_t>{1, 2, 3};
+    EXPECT_THAT(run("dict_vu64_bad.parquet", ColumnSpec(vu64_field, "vu64"),
+                    std::move(rows)),
+                StatusIs(absl::StatusCode::kResourceExhausted));
+  }
+  {
+    std::vector<Record> rows(1);
+    rows[0][vdbl_field] = std::vector<double>{1.0, 2.0, 3.0};
+    EXPECT_THAT(run("dict_vdbl_bad.parquet", ColumnSpec(vdbl_field, "vdbl"),
+                    std::move(rows)),
+                StatusIs(absl::StatusCode::kResourceExhausted));
+  }
 }
 
 }  // namespace

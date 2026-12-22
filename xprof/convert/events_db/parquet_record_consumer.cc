@@ -36,6 +36,7 @@ limitations under the License.
 #include "arrow/api.h"  // from @arrow
 #include "arrow/io/api.h"  // from @arrow  // IWYU pragma: keep
 #include "parquet/arrow/writer.h"  // from @arrow
+#include "parquet/properties.h"  // from @arrow
 #include "xla/tsl/platform/errors.h"
 #include "xla/tsl/platform/statusor.h"
 #include "xprof/convert/events_db/arrow_utils.h"
@@ -91,7 +92,32 @@ bool DispatchFieldType(FieldType type, Fn&& fn) {
       std::make_index_sequence<std::variant_size_v<FieldValue> - 1>{});
 }
 
-absl::Status ValidateOptions(const ParquetExportOptions& options) {
+static_assert(parquet::DEFAULT_DICTIONARY_PAGE_SIZE_LIMIT > 0);
+
+absl::Status ValidateLimits(const internal::ParquetWriteLimits& limits) {
+  if (limits.max_dict_encoded_bytes >
+      static_cast<uint64_t>(std::numeric_limits<int32_t>::max())) {
+    return absl::InvalidArgumentError(
+        "max_dict_encoded_bytes must not exceed int32_t::max.");
+  }
+  if (limits.dict_slack_bytes >= limits.max_dict_encoded_bytes ||
+      limits.max_dictionary_page_size_limit >=
+          limits.max_dict_encoded_bytes - limits.dict_slack_bytes) {
+    return absl::InvalidArgumentError(
+        "max_dictionary_page_size_limit + dict_slack_bytes must be less than "
+        "max_dict_encoded_bytes.");
+  }
+  return absl::OkStatus();
+}
+
+uint64_t EffectiveDictionaryPageSizeLimit(const ParquetExportOptions& options) {
+  return options.dictionary_page_size_limit.value_or(
+      static_cast<uint64_t>(parquet::DEFAULT_DICTIONARY_PAGE_SIZE_LIMIT));
+}
+
+absl::Status ValidateOptions(const ParquetExportOptions& options,
+                             const internal::ParquetWriteLimits& limits) {
+  TF_RETURN_IF_ERROR(ValidateLimits(limits));
   if (options.batch_size.has_value() && *options.batch_size == 0) {
     return absl::InvalidArgumentError("batch_size must be positive.");
   }
@@ -99,6 +125,54 @@ absl::Status ValidateOptions(const ParquetExportOptions& options) {
       !options.compression_type.has_value()) {
     return absl::InvalidArgumentError(
         "compression_level requires compression_type to be set.");
+  }
+  if (options.dictionary_page_size_limit.has_value() &&
+      *options.dictionary_page_size_limit == 0) {
+    return absl::InvalidArgumentError(
+        "dictionary_page_size_limit must be positive.");
+  }
+  const uint64_t effective_dict_limit =
+      EffectiveDictionaryPageSizeLimit(options);
+  if (effective_dict_limit > limits.max_dictionary_page_size_limit) {
+    return absl::InvalidArgumentError(absl::StrCat(
+        "dictionary_page_size_limit (", effective_dict_limit,
+        ") exceeds maximum (", limits.max_dictionary_page_size_limit, ")."));
+  }
+  return absl::OkStatus();
+}
+
+uint64_t EncodedStringArrayBytes(const arrow::StringArray& array) {
+  return static_cast<uint64_t>(array.total_values_length()) +
+         static_cast<uint64_t>(array.length()) * sizeof(uint32_t);
+}
+
+// Rejects batches whose encoded variable-length or list column bytes exceed
+// `max_encoded_bytes`, preventing signed 32-bit overflow in Parquet's
+// dictionary encoder when writing a single batch per row group.
+absl::Status ValidateDefaultBatchForDictEncoder(
+    absl::Span<const std::shared_ptr<arrow::Array>> arrays,
+    uint64_t max_encoded_bytes) {
+  for (const std::shared_ptr<arrow::Array>& array : arrays) {
+    const arrow::Array* values = array.get();
+    if (array->type_id() == arrow::Type::LIST) {
+      values = static_cast<const arrow::ListArray&>(*array).values().get();
+    }
+    uint64_t encoded_bytes = 0;
+    if (values->type_id() == arrow::Type::STRING) {
+      encoded_bytes = EncodedStringArrayBytes(
+          static_cast<const arrow::StringArray&>(*values));
+    } else if (array->type_id() == arrow::Type::LIST) {
+      if (const int32_t width = values->type()->byte_width(); width > 0) {
+        encoded_bytes = static_cast<uint64_t>(values->length()) *
+                        static_cast<uint64_t>(width);
+      }
+    }
+    if (encoded_bytes > max_encoded_bytes) {
+      return absl::ResourceExhaustedError(absl::StrCat(
+          "Batch column encoded size (", encoded_bytes,
+          " bytes) exceeds Parquet dictionary encoder limit (",
+          max_encoded_bytes, " bytes); use a smaller batch_size."));
+    }
   }
   return absl::OkStatus();
 }
@@ -239,13 +313,14 @@ DefaultParquetWriterExecutorFactory() {
 struct ParquetRecordConsumer::Impl {
   Impl(absl::Span<const ColumnSpec> columns, absl::string_view file_path,
        std::unique_ptr<tensorflow::profiler::Executor> executor,
-       ParquetExportOptions options,
+       ParquetExportOptions options, uint64_t max_default_dict_bytes,
        std::shared_ptr<arrow::Schema> arrow_schema,
        std::shared_ptr<internal::TslArrowOutputStream> outfile,
        std::unique_ptr<parquet::arrow::FileWriter> file_writer)
       : file_path(file_path),
         options(std::move(options)),
         batch_size(this->options.batch_size.value_or(1 << 16)),
+        max_default_dict_bytes(max_default_dict_bytes),
         executor(std::move(executor)),
         arrow_schema(std::move(arrow_schema)),
         outfile(std::move(outfile)),
@@ -357,10 +432,14 @@ struct ParquetRecordConsumer::Impl {
       absl::StatusOr<std::vector<std::shared_ptr<arrow::Array>>> arrays =
           batch.ToArrowArrays(ready_count);
       if (arrays.ok()) {
-        const std::shared_ptr<arrow::Table> table =
-            arrow::Table::Make(arrow_schema, std::move(*arrays), ready_count);
-        write_status = internal::ToAbslStatus(
-            file_writer->WriteTable(*table, ready_count));
+        write_status =
+            ValidateDefaultBatchForDictEncoder(*arrays, max_default_dict_bytes);
+        if (write_status.ok()) {
+          const std::shared_ptr<arrow::Table> table =
+              arrow::Table::Make(arrow_schema, std::move(*arrays), ready_count);
+          write_status = internal::ToAbslStatus(
+              file_writer->WriteTable(*table, ready_count));
+        }
         if (!write_status.ok()) failed.store(true, std::memory_order_release);
       } else {
         write_status = arrays.status();
@@ -378,6 +457,7 @@ struct ParquetRecordConsumer::Impl {
   const std::string file_path;
   const ParquetExportOptions options;
   const uint32_t batch_size;
+  const uint64_t max_default_dict_bytes;
   const std::unique_ptr<tensorflow::profiler::Executor> executor;
   const std::shared_ptr<arrow::Schema> arrow_schema;
   const std::shared_ptr<internal::TslArrowOutputStream> outfile;
@@ -401,7 +481,7 @@ absl::StatusOr<ParquetRecordConsumer> ParquetRecordConsumer::Build(
     Schema& schema, absl::string_view file_path,
     tensorflow::profiler::ExecutorFactoryRef executor_factory,
     ParquetExportOptions options) {
-  TF_RETURN_IF_ERROR(ValidateOptions(options));
+  TF_RETURN_IF_ERROR(ValidateOptions(options, internal::ParquetWriteLimits{}));
   const internal::FieldIndices indices(schema);
   return Build(internal::TraceEventColumns(indices), file_path,
                executor_factory, std::move(options));
@@ -411,36 +491,58 @@ absl::StatusOr<ParquetRecordConsumer> ParquetRecordConsumer::Build(
     absl::Span<const ColumnSpec> columns, absl::string_view file_path,
     tensorflow::profiler::ExecutorFactoryRef executor_factory,
     ParquetExportOptions options) {
-  TF_RETURN_IF_ERROR(ValidateOptions(options));
+  return internal::BuildParquetRecordConsumerWithLimits(
+      columns, file_path, executor_factory, std::move(options),
+      internal::ParquetWriteLimits{});
+}
+
+namespace internal {
+
+absl::StatusOr<ParquetRecordConsumer> BuildParquetRecordConsumerWithLimits(
+    absl::Span<const ColumnSpec> columns, absl::string_view file_path,
+    tensorflow::profiler::ExecutorFactoryRef executor_factory,
+    ParquetExportOptions options, const ParquetWriteLimits& limits) {
+  TF_RETURN_IF_ERROR(ValidateOptions(options, limits));
   TF_ASSIGN_OR_RETURN(std::shared_ptr<arrow::Schema> arrow_schema,
                       ValidateAndCreateArrowSchema(columns));
   std::unique_ptr<tensorflow::profiler::Executor> executor = executor_factory();
   if (executor == nullptr) {
     return absl::InvalidArgumentError("executor_factory returned nullptr.");
   }
-  TF_ASSIGN_OR_RETURN(std::shared_ptr<internal::TslArrowOutputStream> outfile,
-                      internal::TslArrowOutputStream::Open(file_path));
-  // `parquet::WriterProperties` is defined in `parquet/properties.h` and
-  // provided transitively via `parquet/arrow/writer.h`; suppress
-  // `misc-include-cleaner` since `properties.h` is not exported for direct
-  // inclusion.
-  parquet::WriterProperties::Builder builder;  // NOLINT(misc-include-cleaner)
+  TF_ASSIGN_OR_RETURN(std::shared_ptr<TslArrowOutputStream> outfile,
+                      TslArrowOutputStream::Open(file_path));
+  parquet::WriterProperties::Builder builder;
   if (options.compression_type.has_value()) {
     builder.compression(*options.compression_type);
     if (options.compression_level.has_value())
       builder.compression_level(*options.compression_level);
   }
-  // NOLINTNEXTLINE(misc-include-cleaner)
+  if (options.dictionary_page_size_limit.has_value()) {
+    builder.dictionary_pagesize_limit(
+        static_cast<int64_t>(*options.dictionary_page_size_limit));
+  }
+  if (options.disable_statistics) {
+    // Disabling page indexes alone causes Parquet to write page statistics
+    // back into each data page header, so all three must be disabled together.
+    builder.disable_statistics();
+    builder.disable_write_page_index();
+    builder.set_size_statistics_level(parquet::SizeStatisticsLevel::None);
+  }
   std::shared_ptr<parquet::WriterProperties> writer_properties =
       builder.build();
   TF_ASSIGN_OR_RETURN(std::unique_ptr<parquet::arrow::FileWriter> file_writer,
-                      internal::ToAbslStatusOr(parquet::arrow::FileWriter::Open(
+                      ToAbslStatusOr(parquet::arrow::FileWriter::Open(
                           *arrow_schema, arrow::default_memory_pool(), outfile,
                           std::move(writer_properties))));
-  return ParquetRecordConsumer(std::make_unique<Impl>(
+  const uint64_t max_default_dict_bytes =
+      limits.max_dict_encoded_bytes - limits.dict_slack_bytes;
+  return ParquetRecordConsumer(std::make_unique<ParquetRecordConsumer::Impl>(
       columns, file_path, std::move(executor), std::move(options),
-      std::move(arrow_schema), std::move(outfile), std::move(file_writer)));
+      max_default_dict_bytes, std::move(arrow_schema), std::move(outfile),
+      std::move(file_writer)));
 }
+
+}  // namespace internal
 
 ParquetRecordConsumer::ParquetRecordConsumer(std::unique_ptr<Impl> impl)
     : impl_(std::move(impl)) {}

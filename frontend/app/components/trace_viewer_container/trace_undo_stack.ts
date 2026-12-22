@@ -42,6 +42,17 @@ export interface TraceUndoSnapshot {
   readonly threads: readonly CommentThread[];
 }
 
+function compareNumbers(a: number, b: number): number {
+  return a - b;
+}
+
+/** Returns the finite bookmark timestamps in ascending order. */
+export function normalizeUndoBookmarks(
+  bookmarks: readonly number[],
+): readonly number[] {
+  return bookmarks.filter(Number.isFinite).sort(compareNumbers);
+}
+
 /** Default maximum number of chronological edits retained for undo/redo. */
 export const DEFAULT_MAX_TRACE_UNDO_STEPS = 50;
 
@@ -60,7 +71,7 @@ function numbersEqual(a: number | undefined, b: number | undefined): boolean {
 function sortedBookmarks(bookmarks: readonly number[]): readonly number[] {
   for (let i = 1; i < bookmarks.length; i++) {
     if (bookmarks[i] < bookmarks[i - 1]) {
-      return [...bookmarks].sort((a, b) => a - b);
+      return [...bookmarks].sort(compareNumbers);
     }
   }
   return bookmarks;
@@ -69,7 +80,7 @@ function sortedBookmarks(bookmarks: readonly number[]): readonly number[] {
 function cloneSnapshot(snapshot: TraceUndoSnapshot): TraceUndoSnapshot {
   return {
     ranges: structuredClone(snapshot.ranges),
-    bookmarks: [...snapshot.bookmarks].sort((a, b) => a - b),
+    bookmarks: [...snapshot.bookmarks].sort(compareNumbers),
     threads: structuredClone(snapshot.threads),
   };
 }

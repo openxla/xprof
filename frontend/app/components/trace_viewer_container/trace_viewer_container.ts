@@ -50,6 +50,7 @@ import {
   MouseMode,
   MouseModeStatusConfig,
 } from 'org_xprof/frontend/app/components/trace_viewer_v2/shortcuts';
+import {ButtonKeyboardActivationDirective} from './button_keyboard_activation';
 import {
   type AnnotationAnchor,
   type BookmarkAnnotationAnchor,
@@ -66,6 +67,7 @@ import {
   getThreadAnchor,
   loadOpenCommentCount,
   loadStoredComments,
+  normalizeCanvasTimeRange,
   rangesMatch,
   type RegionAnnotationAnchor,
   type ResizedCanvasRange,
@@ -99,13 +101,13 @@ import {
   formatHloArgsForJsonTree,
   prettyPrintHloStackTrace,
 } from './hlo_pretty_printer';
-import {ButtonKeyboardActivationDirective} from './button_keyboard_activation';
 import {
   RightSidePanelRail,
   type RightSidePanelTab,
 } from './right_side_panel_rail';
 import {
   flattenUndoTimeRanges,
+  normalizeUndoBookmarks,
   threadsEqual,
   type TraceUndoSnapshot,
   TraceUndoStack,
@@ -1739,10 +1741,8 @@ export class TraceViewerContainer
     startUs: number,
     endUs: number,
   ): readonly UndoTimeRange[] {
-    const targetStart = Math.min(startUs, endUs);
-    const targetEnd = Math.max(startUs, endUs);
-    if (targetEnd <= targetStart) return ranges;
-    const target = {startUs: targetStart, endUs: targetEnd};
+    const target = normalizeCanvasTimeRange({startUs, endUs});
+    if (target.endUs <= target.startUs) return ranges;
     return ranges.some((r) => rangesMatch(r, target))
       ? ranges
       : [...ranges, target];
@@ -1765,7 +1765,7 @@ export class TraceViewerContainer
     if (bookmarks.some((b) => bookmarksMatch({timeUs: b}, target))) {
       return bookmarks;
     }
-    return [...bookmarks, timeUs].sort((a, b) => a - b);
+    return normalizeUndoBookmarks([...bookmarks, timeUs]);
   }
 
   /** Records user-initiated Annotations panel edits in the unified undo stack. */
@@ -1971,10 +1971,7 @@ export class TraceViewerContainer
       const anchor = getThreadAnchor(thread);
       if (anchor?.kind === 'time_range') {
         if (app.restoreSelectedTimeRange?.(anchor.startUs, anchor.endUs)) {
-          restoredRanges.push({
-            startUs: Math.min(anchor.startUs, anchor.endUs),
-            endUs: Math.max(anchor.startUs, anchor.endUs),
-          });
+          restoredRanges.push(normalizeCanvasTimeRange(anchor));
         }
       } else if (anchor?.kind === 'bookmark') {
         if (app.restoreBookmark?.(anchor.timeUs)) {
@@ -1982,9 +1979,8 @@ export class TraceViewerContainer
         }
       }
     }
-    restoredBookmarks.sort((a, b) => a - b);
     this.currentCanvasRanges = restoredRanges;
-    this.currentCanvasBookmarks = restoredBookmarks;
+    this.currentCanvasBookmarks = normalizeUndoBookmarks(restoredBookmarks);
     this.traceUndoStack.clear();
     this.syncCanvasAnnotationLabels(stored);
     return true;
@@ -3059,20 +3055,21 @@ export class TraceViewerContainer
     }
     const beforeRanges = this.currentCanvasRanges;
     const beforeBookmarks = this.currentCanvasBookmarks;
-    const nextRanges: UndoTimeRange[] = e.detail.ranges.map((r) => ({
-      startUs: Math.min(r.startUs, r.endUs),
-      endUs: Math.max(r.startUs, r.endUs),
-    }));
+    const nextRanges = e.detail.ranges.map(normalizeCanvasTimeRange);
     this.currentCanvasRanges = nextRanges;
 
     this.recordCanvasOverlaySync(
       {ranges: beforeRanges, bookmarks: beforeBookmarks},
       {ranges: nextRanges, bookmarks: beforeBookmarks},
       (beforeThreads) =>
-        syncCanvasTimeRangesWithResult(this.commentsSessionId, e.detail.ranges, {
-          resizedRange: e.detail.resizedRange,
-          beforeThreads,
-        }),
+        syncCanvasTimeRangesWithResult(
+          this.commentsSessionId,
+          e.detail.ranges,
+          {
+            resizedRange: e.detail.resizedRange,
+            beforeThreads,
+          },
+        ),
     );
   };
 
@@ -3087,10 +3084,9 @@ export class TraceViewerContainer
     }
     const beforeRanges = this.currentCanvasRanges;
     const beforeBookmarks = this.currentCanvasBookmarks;
-    const nextBookmarks = e.detail.bookmarks
-      .map((b) => b.timeUs)
-      .filter((t) => Number.isFinite(t))
-      .sort((a, b) => a - b);
+    const nextBookmarks = normalizeUndoBookmarks(
+      e.detail.bookmarks.map((b) => b.timeUs),
+    );
     this.currentCanvasBookmarks = nextBookmarks;
 
     this.recordCanvasOverlaySync(
@@ -3119,11 +3115,7 @@ export class TraceViewerContainer
     const d = e.detail;
     const anchor: TimeRangeAnnotationAnchor | BookmarkAnnotationAnchor =
       d.kind === 'time_range'
-        ? {
-            kind: 'time_range',
-            startUs: Math.min(d.startUs, d.endUs),
-            endUs: Math.max(d.startUs, d.endUs),
-          }
+        ? {kind: 'time_range', ...normalizeCanvasTimeRange(d)}
         : {kind: 'bookmark', timeUs: d.timeUs};
     const containerEl = this.el.nativeElement.querySelector(
       '.canvas-container',
@@ -3390,7 +3382,10 @@ export class TraceViewerContainer
     if (this.onboardingSteps.length === 0) return;
     // Exit fullscreen first so sibling header targets (e.g. Settings button)
     // and modal dialogs remain reachable and visible above the tour.
-    if (document.fullscreenElement && typeof document.exitFullscreen === 'function') {
+    if (
+      document.fullscreenElement &&
+      typeof document.exitFullscreen === 'function'
+    ) {
       void document.exitFullscreen().catch(() => {});
     }
     this.hasTriggeredFeatureOnboarding = true;

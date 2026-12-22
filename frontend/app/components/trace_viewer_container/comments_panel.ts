@@ -397,7 +397,8 @@ function formatDistinctRangeEndpoints(
   let minDigits = 2;
   if (spanUs > 0) {
     const maxAbs = Math.max(Math.abs(startUs), Math.abs(endUs));
-    const unitScale = maxAbs >= 1_000_000 ? 1_000_000 : maxAbs >= 1_000 ? 1_000 : 1;
+    const unitScale =
+      maxAbs >= 1_000_000 ? 1_000_000 : maxAbs >= 1_000 ? 1_000 : 1;
     const needed = Math.ceil(-Math.log10(spanUs / unitScale));
     if (Number.isFinite(needed)) {
       minDigits = Math.min(6, Math.max(2, needed));
@@ -560,18 +561,26 @@ export interface CanvasSyncResult {
   readonly threads: CommentThread[];
 }
 
+/** Orders the endpoints of a canvas selection regardless of drag direction. */
+export function normalizeCanvasTimeRange(
+  range: CanvasTimeRangeInput,
+): CanvasTimeRangeInput {
+  return {
+    startUs: Math.min(range.startUs, range.endUs),
+    endUs: Math.max(range.startUs, range.endUs),
+  };
+}
+
 /** Returns whether two time ranges match within canvas floating-point tolerance. */
 export function rangesMatch(
   a: {readonly startUs: number; readonly endUs: number},
   b: {readonly startUs: number; readonly endUs: number},
 ): boolean {
-  const aStart = Math.min(a.startUs, a.endUs);
-  const aEnd = Math.max(a.startUs, a.endUs);
-  const bStart = Math.min(b.startUs, b.endUs);
-  const bEnd = Math.max(b.startUs, b.endUs);
+  const normA = normalizeCanvasTimeRange(a);
+  const normB = normalizeCanvasTimeRange(b);
   return (
-    Math.abs(aStart - bStart) <= CANVAS_MATCH_TOLERANCE_US &&
-    Math.abs(aEnd - bEnd) <= CANVAS_MATCH_TOLERANCE_US
+    Math.abs(normA.startUs - normB.startUs) <= CANVAS_MATCH_TOLERANCE_US &&
+    Math.abs(normA.endUs - normB.endUs) <= CANVAS_MATCH_TOLERANCE_US
   );
 }
 
@@ -635,14 +644,14 @@ function applyResizedCanvasRange(
   ) {
     return [...threads];
   }
-  const fromBounds = {
-    startUs: Math.min(resizeInfo.fromStartUs, resizeInfo.fromEndUs),
-    endUs: Math.max(resizeInfo.fromStartUs, resizeInfo.fromEndUs),
-  };
-  const toBounds = {
-    startUs: Math.min(resizeInfo.toStartUs, resizeInfo.toEndUs),
-    endUs: Math.max(resizeInfo.toStartUs, resizeInfo.toEndUs),
-  };
+  const fromBounds = normalizeCanvasTimeRange({
+    startUs: resizeInfo.fromStartUs,
+    endUs: resizeInfo.fromEndUs,
+  });
+  const toBounds = normalizeCanvasTimeRange({
+    startUs: resizeInfo.toStartUs,
+    endUs: resizeInfo.toEndUs,
+  });
   if (toBounds.endUs <= toBounds.startUs) return [...threads];
   const fromStillPresent = normalizedRanges.some((r) =>
     rangesMatch(r, fromBounds),
@@ -803,11 +812,12 @@ export function syncCanvasTimeRangesWithResult(
 ): CanvasSyncResult {
   const normalized: TimeRangeAnnotationAnchor[] = ranges
     .filter((r) => Number.isFinite(r.startUs) && Number.isFinite(r.endUs))
-    .map((r): TimeRangeAnnotationAnchor => ({
-      kind: 'time_range',
-      startUs: Math.min(r.startUs, r.endUs),
-      endUs: Math.max(r.startUs, r.endUs),
-    }))
+    .map(
+      (r): TimeRangeAnnotationAnchor => ({
+        kind: 'time_range',
+        ...normalizeCanvasTimeRange(r),
+      }),
+    )
     .filter((r) => r.endUs > r.startUs);
   return syncCanvasAnchors<TimeRangeAnnotationAnchor>(
     sessionId,
@@ -851,10 +861,12 @@ export function syncCanvasBookmarksWithResult(
 ): CanvasSyncResult {
   const normalized: BookmarkAnnotationAnchor[] = bookmarks
     .filter((b) => Number.isFinite(b.timeUs))
-    .map((b): BookmarkAnnotationAnchor => ({
-      kind: 'bookmark',
-      timeUs: b.timeUs,
-    }));
+    .map(
+      (b): BookmarkAnnotationAnchor => ({
+        kind: 'bookmark',
+        timeUs: b.timeUs,
+      }),
+    );
   return syncCanvasAnchors<BookmarkAnnotationAnchor>(
     sessionId,
     normalized,
@@ -901,10 +913,8 @@ export function extractCanvasAnnotationLabels(
     if (!label) continue;
     const anchor = getThreadAnchor(thread);
     if (anchor?.kind === 'time_range') {
-      rangeBounds.push(
-        Math.min(anchor.startUs, anchor.endUs),
-        Math.max(anchor.startUs, anchor.endUs),
-      );
+      const {startUs, endUs} = normalizeCanvasTimeRange(anchor);
+      rangeBounds.push(startUs, endUs);
       rangeLabels.push(label);
     } else if (anchor?.kind === 'bookmark') {
       bookmarkTimes.push(anchor.timeUs);
@@ -1327,7 +1337,9 @@ export class CommentsPanel {
     return threads.some((other) => {
       if (other.id === thread.id || other.resolved) return false;
       const otherAnchor = getThreadAnchor(other);
-      return isCanvasAnchor(otherAnchor) && canvasAnchorsMatch(anchor, otherAnchor);
+      return (
+        isCanvasAnchor(otherAnchor) && canvasAnchorsMatch(anchor, otherAnchor)
+      );
     });
   }
 

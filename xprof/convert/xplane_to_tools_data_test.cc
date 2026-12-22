@@ -210,6 +210,57 @@ TEST(XplaneToToolsDataTest, ToolNamesSucceedsWhenXSpaceHasUnsafeHloModuleName) {
                                                      "NO_MODULE.hlo_proto.pb"));
 }
 
+TEST(XplaneToToolsDataTest,
+     MegascaleStatsResolvesHostlessAndRejectsUnknownDefault) {
+  std::string dir =
+      file::JoinPath(::testing::TempDir(), "megascale_default_host_test");
+  ASSERT_OK(file::RecursivelyCreateDir(dir, file::Defaults()));
+  absl::Cleanup cleanup = [&dir] {
+    file::RecursivelyDelete(dir, file::Defaults()).IgnoreError();
+  };
+
+  XSpace space;
+  XPlane* plane = space.add_planes();
+  plane->set_name(kHostThreadsPlaneName);
+  tsl::profiler::XPlaneBuilder builder(plane);
+  tsl::profiler::XLineBuilder line = builder.GetOrCreateLine(0);
+  line.AddEvent(*builder.GetOrCreateEventMetadata("MegaScale:test"));
+
+  std::string named_path = file::JoinPath(dir, "host0.xplane.pb");
+  std::string dot_path = file::JoinPath(dir, ".xplane.pb");
+  ASSERT_OK(xprof::WriteBinaryProto(named_path, space));
+  ASSERT_OK(xprof::WriteBinaryProto(dot_path, space));
+
+  ToolOptions default_opts;
+  default_opts["host_name"] = std::string("default");
+
+  // Named-only session must reject "default" rather than silently serving
+  // host0.
+  ASSERT_OK_AND_ASSIGN(
+      SessionSnapshot named_only,
+      SessionSnapshot::Create({named_path}, /*xspaces=*/std::nullopt));
+  EXPECT_THAT(ConvertMultiXSpacesToToolData(named_only, "megascale_stats",
+                                            default_opts),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+
+  ToolOptions perfetto_default_opts = default_opts;
+  perfetto_default_opts["perfetto"] = true;
+  EXPECT_THAT(ConvertMultiXSpacesToToolData(named_only, "megascale_stats",
+                                            perfetto_default_opts),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+
+  // Mixed session resolves "default" to the hostless ".xplane.pb" file.
+  ASSERT_OK_AND_ASSIGN(SessionSnapshot mixed,
+                       SessionSnapshot::Create({named_path, dot_path},
+                                               /*xspaces=*/std::nullopt));
+  EXPECT_THAT(
+      ConvertMultiXSpacesToToolData(mixed, "megascale_stats", default_opts),
+      IsOkAndHolds(Not(IsEmpty())));
+  EXPECT_THAT(ConvertMultiXSpacesToToolData(mixed, "megascale_stats",
+                                            perfetto_default_opts),
+              IsOkAndHolds(Not(IsEmpty())));
+}
+
 }  // namespace
 }  // namespace profiler
 }  // namespace tensorflow

@@ -335,16 +335,19 @@ function parseSelectModeBoxSelection(
   }
 }
 
+function hasPrimaryModifier(event: KeyboardEvent, isMac: boolean): boolean {
+  return isMac
+    ? event.metaKey && !event.ctrlKey
+    : event.ctrlKey && !event.metaKey;
+}
+
 /**
  * Returns whether `event` is the browser shortcut for "find in page": Cmd+F on
  * macOS, or Ctrl+F on other platforms.
  */
 function isFindInPageShortcut(event: KeyboardEvent, isMac: boolean): boolean {
-  const hasPrimaryModifier = isMac
-    ? event.metaKey && !event.ctrlKey
-    : event.ctrlKey && !event.metaKey;
   return (
-    hasPrimaryModifier &&
+    hasPrimaryModifier(event, isMac) &&
     !event.altKey &&
     !event.shiftKey &&
     event.key.toLowerCase() === 'f'
@@ -359,20 +362,13 @@ function getUndoRedoShortcut(
   event: KeyboardEvent,
   isMac: boolean,
 ): 'undo' | 'redo' | null {
-  if (event.altKey || (!event.ctrlKey && !event.metaKey)) return null;
-  const hasPrimaryMod = isMac
-    ? event.metaKey && !event.ctrlKey
-    : event.ctrlKey && !event.metaKey;
+  if (event.altKey || !hasPrimaryModifier(event, isMac)) return null;
   const key = event.key.toLowerCase();
-  if (hasPrimaryMod && !event.shiftKey && key === 'z') return 'undo';
-  if (
-    (hasPrimaryMod && event.shiftKey && key === 'z') ||
-    (!isMac && event.ctrlKey && !event.metaKey && !event.shiftKey && key === 'y')
-  ) {
-    return 'redo';
-  }
+  if (key === 'z') return event.shiftKey ? 'redo' : 'undo';
+  if (!isMac && !event.shiftKey && key === 'y') return 'redo';
   return null;
 }
+
 /** Returns whether the user currently has a non-empty DOM text selection. */
 function hasNonEmptyDomSelection(): boolean {
   const selection = window.getSelection();

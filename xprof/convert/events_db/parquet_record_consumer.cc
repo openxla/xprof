@@ -35,6 +35,7 @@ limitations under the License.
 #include "absl/synchronization/mutex.h"
 #include "absl/types/span.h"
 #include "arrow/api.h"  // from @arrow
+#include "arrow/array/builder_base.h"  // from @arrow
 #include "arrow/io/api.h"  // from @arrow  // IWYU pragma: keep
 #include "parquet/arrow/writer.h"  // from @arrow
 #include "parquet/properties.h"  // from @arrow
@@ -94,19 +95,72 @@ bool DispatchFieldType(FieldType type, Fn&& fn) {
 }
 
 static_assert(parquet::DEFAULT_DICTIONARY_PAGE_SIZE_LIMIT > 0);
+constexpr internal::ParquetWriteLimits kDefaultWriteLimits{};
+static_assert(kDefaultWriteLimits.max_single_string_bytes ==
+              internal::kMaxSingleStringBytes);
+static_assert(kDefaultWriteLimits.max_binary_bytes ==
+              static_cast<uint64_t>(arrow::kBinaryMemoryLimit));
+static_assert(kDefaultWriteLimits.max_list_elements ==
+              static_cast<uint64_t>(arrow::kListMaximumElements));
+static_assert(kDefaultWriteLimits.max_single_row_list_encoded_limit ==
+              internal::kMaxSingleRowListEncodedLimit);
+static_assert(kDefaultWriteLimits.max_single_row_numeric_list_bytes ==
+              internal::kMaxSingleRowNumericListBytes);
+
+internal::ArrowArrayLimits ToArrowArrayLimits(
+    const internal::ParquetWriteLimits& limits) {
+  internal::ArrowArrayLimits array_limits;
+  array_limits.max_single_string_bytes = limits.max_single_string_bytes;
+  array_limits.max_binary_bytes = limits.max_binary_bytes;
+  array_limits.max_list_elements = limits.max_list_elements;
+  array_limits.max_single_row_list_encoded_limit =
+      limits.max_single_row_list_encoded_limit;
+  array_limits.max_single_row_numeric_list_bytes =
+      limits.max_single_row_numeric_list_bytes;
+  return array_limits;
+}
+
+template <typename T>
+constexpr bool kIsNumericVector = false;
+
+template <typename U>
+constexpr bool kIsNumericVector<std::vector<U>> =
+    std::is_arithmetic_v<U> && !std::is_same_v<U, bool>;
 
 absl::Status ValidateLimits(const internal::ParquetWriteLimits& limits) {
+  if (limits.max_single_string_bytes > internal::kMaxSingleStringBytes ||
+      limits.max_binary_bytes >
+          static_cast<uint64_t>(arrow::kBinaryMemoryLimit) ||
+      limits.max_list_elements == 0 ||
+      limits.max_list_elements >
+          static_cast<uint64_t>(arrow::kListMaximumElements) ||
+      limits.max_single_row_list_encoded_limit >
+          internal::kMaxSingleRowListEncodedLimit ||
+      limits.max_single_row_numeric_list_bytes >
+          internal::kMaxSingleRowNumericListBytes) {
+    return absl::InvalidArgumentError(
+        "ParquetWriteLimits array/row bounds are out of supported range.");
+  }
   if (limits.max_dict_encoded_bytes >
       static_cast<uint64_t>(std::numeric_limits<int32_t>::max())) {
     return absl::InvalidArgumentError(
         "max_dict_encoded_bytes must not exceed int32_t::max.");
   }
-  if (limits.dict_slack_bytes >= limits.max_dict_encoded_bytes ||
-      limits.max_dictionary_page_size_limit >=
-          limits.max_dict_encoded_bytes - limits.dict_slack_bytes) {
+  if (limits.max_arrow_slice_encoded_bytes == 0 ||
+      limits.max_arrow_slice_encoded_bytes >
+          std::numeric_limits<uint64_t>::max() / 2) {
     return absl::InvalidArgumentError(
-        "max_dictionary_page_size_limit + dict_slack_bytes must be less than "
-        "max_dict_encoded_bytes.");
+        "max_arrow_slice_encoded_bytes must be positive and not overflow.");
+  }
+  const uint64_t two_slices = 2 * limits.max_arrow_slice_encoded_bytes;
+  if (limits.dict_slack_bytes >= limits.max_dict_encoded_bytes ||
+      two_slices >= limits.max_dict_encoded_bytes - limits.dict_slack_bytes ||
+      limits.max_dictionary_page_size_limit >= limits.max_dict_encoded_bytes -
+                                                   limits.dict_slack_bytes -
+                                                   two_slices) {
+    return absl::InvalidArgumentError(
+        "max_dictionary_page_size_limit + 2 * max_arrow_slice_encoded_bytes + "
+        "dict_slack_bytes must be less than max_dict_encoded_bytes.");
   }
   if (limits.max_row_group_buffered_bytes == 0 ||
       limits.max_row_group_buffered_bytes >
@@ -193,10 +247,10 @@ absl::Status ValidateDefaultBatchForDictEncoder(
     uint64_t max_encoded_bytes) {
   const uint64_t encoded_bytes = MaxEncodedColumnBytes(arrays);
   if (encoded_bytes > max_encoded_bytes) {
-    return absl::ResourceExhaustedError(
-        absl::StrCat("Batch column encoded size (", encoded_bytes,
-                     " bytes) exceeds Parquet dictionary encoder limit (",
-                     max_encoded_bytes, " bytes); use a smaller batch_size."));
+    return absl::ResourceExhaustedError(absl::StrCat(
+        "Batch column encoded size (", encoded_bytes,
+        " bytes) exceeds Parquet dictionary encoder limit (", max_encoded_bytes,
+        " bytes); use a smaller batch_size or set max_row_group_rows."));
   }
   return absl::OkStatus();
 }
@@ -284,6 +338,100 @@ ColumnBuckets CreateColumnBuckets(absl::Span<const ColumnSpec> columns,
   return buckets;
 }
 
+struct SliceScratch {
+  void Reset(size_t num_str, size_t num_vstr, size_t num_vnum) {
+    str_encoded.assign(num_str, 0);
+    str_raw.assign(num_str, 0);
+    vstr_encoded.assign(num_vstr, 0);
+    vstr_raw.assign(num_vstr, 0);
+    vnum_encoded.assign(num_vnum, 0);
+    list_levels.assign(num_vstr + num_vnum, 0);
+    row_str_encoded.resize(num_str);
+    row_str_raw.resize(num_str);
+    row_vstr_encoded.resize(num_vstr);
+    row_vstr_raw.resize(num_vstr);
+    row_vnum_encoded.resize(num_vnum);
+    row_list_levels.resize(num_vstr + num_vnum);
+  }
+
+  // Returns whether adding the currently measured `row_*` entry keeps every
+  // column within `limits` and `limits.max_arrow_slice_encoded_bytes`.
+  // Precondition: running encoded-byte totals are at most
+  // `limits.max_arrow_slice_encoded_bytes`, and running raw-byte and level
+  // totals are at most `limits.max_binary_bytes` and
+  // `limits.max_list_elements`. `ComputeSlice` preserves this by breaking
+  // immediately after an oversized first row so `max_slice - total` cannot
+  // underflow.
+  bool RowFits(const internal::ParquetWriteLimits& limits) const {
+    const uint64_t max_slice = limits.max_arrow_slice_encoded_bytes;
+    for (size_t c = 0; c < str_encoded.size(); ++c) {
+      if (row_str_encoded[c] > max_slice - str_encoded[c] ||
+          row_str_raw[c] > limits.max_binary_bytes - str_raw[c]) {
+        return false;
+      }
+    }
+    for (size_t c = 0; c < vstr_encoded.size(); ++c) {
+      if (row_vstr_encoded[c] > max_slice - vstr_encoded[c] ||
+          row_vstr_raw[c] > limits.max_binary_bytes - vstr_raw[c]) {
+        return false;
+      }
+    }
+    for (size_t c = 0; c < vnum_encoded.size(); ++c) {
+      if (row_vnum_encoded[c] > max_slice - vnum_encoded[c]) {
+        return false;
+      }
+    }
+    for (size_t c = 0; c < list_levels.size(); ++c) {
+      if (row_list_levels[c] > limits.max_list_elements - list_levels[c]) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  // Adds the currently measured `row_*` entry into the running slice totals
+  // and returns the maximum cumulative encoded byte count across all columns.
+  uint64_t AccumulateRow() {
+    uint64_t max_encoded = 0;
+    for (size_t c = 0; c < str_encoded.size(); ++c) {
+      str_raw[c] += row_str_raw[c];
+      str_encoded[c] += row_str_encoded[c];
+      max_encoded = std::max(max_encoded, str_encoded[c]);
+    }
+    for (size_t c = 0; c < vstr_encoded.size(); ++c) {
+      vstr_raw[c] += row_vstr_raw[c];
+      vstr_encoded[c] += row_vstr_encoded[c];
+      max_encoded = std::max(max_encoded, vstr_encoded[c]);
+    }
+    for (size_t c = 0; c < vnum_encoded.size(); ++c) {
+      vnum_encoded[c] += row_vnum_encoded[c];
+      max_encoded = std::max(max_encoded, vnum_encoded[c]);
+    }
+    for (size_t c = 0; c < list_levels.size(); ++c) {
+      list_levels[c] += row_list_levels[c];
+    }
+    return max_encoded;
+  }
+
+  std::vector<uint64_t> str_encoded;
+  std::vector<uint64_t> str_raw;
+  std::vector<uint64_t> vstr_encoded;
+  std::vector<uint64_t> vstr_raw;
+  std::vector<uint64_t> vnum_encoded;
+  std::vector<uint64_t> list_levels;
+  std::vector<uint64_t> row_str_encoded;
+  std::vector<uint64_t> row_str_raw;
+  std::vector<uint64_t> row_vstr_encoded;
+  std::vector<uint64_t> row_vstr_raw;
+  std::vector<uint64_t> row_vnum_encoded;
+  std::vector<uint64_t> row_list_levels;
+};
+
+struct ComputedSlice {
+  uint32_t end = 0;
+  uint64_t max_col_encoded_bytes = 0;
+};
+
 struct Batch {
   Batch(absl::Span<const ColumnSpec> columns, uint32_t batch_size)
       : buckets(CreateColumnBuckets(columns, batch_size)),
@@ -300,18 +448,20 @@ struct Batch {
 
   absl::StatusOr<std::vector<std::shared_ptr<arrow::Array>>> ToArrowArrays(
       uint32_t count) const {
-    return ToArrowArrays(0, count);
+    return ToArrowArrays(0, count, internal::ArrowArrayLimits{});
   }
 
   absl::StatusOr<std::vector<std::shared_ptr<arrow::Array>>> ToArrowArrays(
-      uint32_t offset, uint32_t count) const {
+      uint32_t offset, uint32_t count,
+      const internal::ArrowArrayLimits& limits) const {
     std::vector<std::shared_ptr<arrow::Array>> arrays(num_columns);
     absl::Status status = absl::OkStatus();
     auto convert_bucket = [&](const auto& cols) {
       for (const auto& entry : cols) {
         if (!status.ok()) return;
         absl::StatusOr<std::shared_ptr<arrow::Array>> array =
-            entry.column.ToArrowArraySlice(offset, count);
+            entry.column.ToArrowArraySlice(
+                offset, count, arrow::default_memory_pool(), limits);
         if (array.ok()) {
           arrays[entry.output_pos] = std::move(*array);
         } else {
@@ -342,25 +492,54 @@ DefaultParquetWriterExecutorFactory() {
 struct ParquetRecordConsumer::Impl {
   Impl(absl::Span<const ColumnSpec> columns, absl::string_view file_path,
        std::unique_ptr<tensorflow::profiler::Executor> executor,
-       ParquetExportOptions options, uint64_t max_default_dict_bytes,
-       uint64_t max_row_group_buffered_bytes,
+       ParquetExportOptions options, internal::ParquetWriteLimits limits,
+       uint64_t effective_dict_limit,
        std::shared_ptr<arrow::Schema> arrow_schema,
        std::shared_ptr<internal::TslArrowOutputStream> outfile,
        std::unique_ptr<arrow::ProxyMemoryPool> writer_pool,
        std::unique_ptr<parquet::arrow::FileWriter> file_writer)
       : file_path(file_path),
         options(std::move(options)),
+        limits(limits),
+        array_limits(ToArrowArrayLimits(limits)),
         batch_size(this->options.batch_size.value_or(1 << 16)),
         use_buffered_row_groups(this->options.max_row_group_rows.has_value()),
         effective_max_rg_rows(this->options.max_row_group_rows.value_or(0)),
-        max_default_dict_bytes(max_default_dict_bytes),
-        max_row_group_buffered_bytes(max_row_group_buffered_bytes),
+        max_default_dict_bytes(limits.max_dict_encoded_bytes -
+                               limits.dict_slack_bytes),
+        // See the open-row-group entry invariant on `max_append_to_open_rg`.
+        max_append_to_open_rg(
+            limits.max_dict_encoded_bytes - effective_dict_limit -
+            limits.max_arrow_slice_encoded_bytes - limits.dict_slack_bytes),
         executor(std::move(executor)),
         arrow_schema(std::move(arrow_schema)),
         outfile(std::move(outfile)),
         writer_pool(std::move(writer_pool)),
         file_writer(std::move(file_writer)),
-        batches{Batch(columns, batch_size), Batch(columns, batch_size)} {}
+        batches{Batch(columns, batch_size), Batch(columns, batch_size)} {
+    if (use_buffered_row_groups) {
+      const ColumnBuckets& b = batches[0].buckets;
+      num_str_cols =
+          std::get<std::vector<PositionedColumn<std::string>>>(b).size();
+      num_vstr_cols =
+          std::get<std::vector<PositionedColumn<std::vector<std::string>>>>(b)
+              .size();
+      std::apply(
+          [&](const auto&... bucket) {
+            auto add = [&](const auto& cols) {
+              using ValueT =
+                  typename std::decay_t<decltype(cols)>::value_type::ValueType;
+              if constexpr (kIsNumericVector<ValueT>) {
+                num_vnum_cols += cols.size();
+              }
+            };
+            (add(bucket), ...);
+          },
+          b);
+      rg_vstr_raw_bytes.assign(num_vstr_cols, 0);
+      rg_list_levels.assign(num_vstr_cols + num_vnum_cols, 0);
+    }
+  }
 
   ~Impl() { executor->JoinAll(); }
 
@@ -455,6 +634,114 @@ struct ParquetRecordConsumer::Impl {
     }
   }
 
+  // Validates `batch` row `row` against per-row limits and populates
+  // `slice_scratch.row_*` with its per-column raw byte, encoded byte, and list
+  // level counts.
+  absl::Status MeasureRow(const Batch& batch, uint32_t row) {
+    const auto& str_cols =
+        std::get<std::vector<PositionedColumn<std::string>>>(batch.buckets);
+    for (size_t c = 0; c < num_str_cols; ++c) {
+      const auto& col = str_cols[c].column;
+      if (col.IsValid(row)) {
+        const uint64_t len = col.ValueAt(row).size();
+        TF_RETURN_IF_ERROR(
+            internal::ValidateSingleStringSize(len, array_limits));
+        slice_scratch.row_str_raw[c] = len;
+        slice_scratch.row_str_encoded[c] = len + sizeof(uint32_t);
+      } else {
+        slice_scratch.row_str_raw[c] = 0;
+        slice_scratch.row_str_encoded[c] = 0;
+      }
+    }
+    const auto& vstr_cols =
+        std::get<std::vector<PositionedColumn<std::vector<std::string>>>>(
+            batch.buckets);
+    for (size_t c = 0; c < num_vstr_cols; ++c) {
+      const auto& col = vstr_cols[c].column;
+      if (col.IsValid(row)) {
+        const std::vector<std::string>& values = col.ValueAt(row);
+        TF_ASSIGN_OR_RETURN(
+            const uint64_t encoded,
+            internal::ValidateStringListSize(values, array_limits));
+        slice_scratch.row_vstr_encoded[c] = encoded;
+        slice_scratch.row_vstr_raw[c] =
+            encoded - static_cast<uint64_t>(values.size()) * sizeof(uint32_t);
+        slice_scratch.row_list_levels[c] = std::max<uint64_t>(1, values.size());
+      } else {
+        slice_scratch.row_vstr_encoded[c] = 0;
+        slice_scratch.row_vstr_raw[c] = 0;
+        slice_scratch.row_list_levels[c] = 1;
+      }
+    }
+    absl::Status vnum_status = absl::OkStatus();
+    size_t vnum_idx = 0;
+    std::apply(
+        [&](const auto&... bucket) {
+          auto scan = [&](const auto& cols) {
+            using ValueT =
+                typename std::decay_t<decltype(cols)>::value_type::ValueType;
+            if constexpr (kIsNumericVector<ValueT>) {
+              using ElemT = typename ValueT::value_type;
+              for (const auto& entry : cols) {
+                if (!vnum_status.ok()) return;
+                const size_t list_idx = num_vstr_cols + vnum_idx;
+                if (entry.column.IsValid(row)) {
+                  const uint64_t n = entry.column.ValueAt(row).size();
+                  if (n > limits.max_list_elements) {
+                    vnum_status = absl::ResourceExhaustedError(absl::StrCat(
+                        "Numeric list element count (", n, ") exceeds limit (",
+                        limits.max_list_elements, ")."));
+                    return;
+                  }
+                  vnum_status =
+                      internal::ValidateNumericListSize<ElemT>(n, array_limits);
+                  if (!vnum_status.ok()) return;
+                  slice_scratch.row_vnum_encoded[vnum_idx] = n * sizeof(ElemT);
+                  slice_scratch.row_list_levels[list_idx] =
+                      std::max<uint64_t>(1, n);
+                } else {
+                  slice_scratch.row_vnum_encoded[vnum_idx] = 0;
+                  slice_scratch.row_list_levels[list_idx] = 1;
+                }
+                ++vnum_idx;
+              }
+            }
+          };
+          (scan(bucket), ...);
+        },
+        batch.buckets);
+    return vnum_status;
+  }
+
+  // Chooses the largest non-empty slice `[start, end)` within `[start,
+  // limit_end)` that stays within `limits.max_arrow_slice_encoded_bytes`,
+  // `limits.max_binary_bytes`, and `limits.max_list_elements`, returning an
+  // error if any inspected row violates per-row limits. A single row exceeding
+  // `limits.max_arrow_slice_encoded_bytes` is returned alone as `[start,
+  // start + 1)` so the caller can rotate before and after it.
+  //
+  // On OK return, `slice_scratch` holds the winning slice's per-column totals
+  // (`vstr_raw`, `list_levels`, etc.) for the caller's row-group accounting.
+  absl::StatusOr<ComputedSlice> ComputeSlice(const Batch& batch, uint32_t start,
+                                             uint32_t limit_end) {
+    slice_scratch.Reset(num_str_cols, num_vstr_cols, num_vnum_cols);
+    ComputedSlice result;
+    for (uint32_t row = start; row < limit_end; ++row) {
+      TF_RETURN_IF_ERROR(MeasureRow(batch, row));
+      if (row > start && !slice_scratch.RowFits(limits)) break;
+      result.max_col_encoded_bytes = slice_scratch.AccumulateRow();
+      result.end = row + 1;
+      // Keep an oversized single row (> max_arrow_slice_encoded_bytes) isolated
+      // in its own slice so the caller can rotate before and after it (and so
+      // `RowFits` can subtract running totals safely).
+      if (row == start &&
+          result.max_col_encoded_bytes > limits.max_arrow_slice_encoded_bytes) {
+        break;
+      }
+    }
+    return result;
+  }
+
   void WriteBatchBuffered(Batch& batch, uint32_t ready_count) {
     if (failed.load(std::memory_order_relaxed)) return;
     // After any failure, never call `file_writer` again except `Close()` in
@@ -464,46 +751,56 @@ struct ParquetRecordConsumer::Impl {
       write_status = std::move(status);
       failed.store(true, std::memory_order_release);
     };
-    auto open_new_row_group = [&]() -> bool {
-      if (absl::Status status =
-              internal::ToAbslStatus(file_writer->NewBufferedRowGroup());
-          !status.ok()) {
-        record_failure(std::move(status));
-        return false;
-      }
-      has_open_buffered_rg = true;
-      pending_new_row_group = false;
-      rg_rows = 0;
-      rg_encoded_bytes = 0;
-      rg_baseline_bytes = writer_pool->bytes_allocated();
-      return true;
-    };
     uint32_t start = 0;
     while (start < ready_count) {
       if (!has_open_buffered_rg || (pending_new_row_group && rg_rows > 0)) {
-        if (!open_new_row_group()) break;
+        if (absl::Status status =
+                internal::ToAbslStatus(file_writer->NewBufferedRowGroup());
+            !status.ok()) {
+          record_failure(std::move(status));
+          break;
+        }
+        has_open_buffered_rg = true;
+        pending_new_row_group = false;
+        rg_rows = 0;
+        std::fill(rg_vstr_raw_bytes.begin(), rg_vstr_raw_bytes.end(), 0);
+        std::fill(rg_list_levels.begin(), rg_list_levels.end(), 0);
+        rg_baseline_bytes = writer_pool->bytes_allocated();
       }
-      const uint32_t slice_rows =
+      const uint32_t max_rows =
           std::min(ready_count - start, effective_max_rg_rows - rg_rows);
+      absl::StatusOr<ComputedSlice> slice =
+          ComputeSlice(batch, start, start + max_rows);
+      if (!slice.ok()) {
+        record_failure(slice.status());
+        break;
+      }
+      if (rg_rows > 0) {
+        bool must_rotate = slice->max_col_encoded_bytes > max_append_to_open_rg;
+        for (size_t c = 0; !must_rotate && c < num_vstr_cols; ++c) {
+          if (slice_scratch.vstr_raw[c] >
+              limits.max_binary_bytes - rg_vstr_raw_bytes[c]) {
+            must_rotate = true;
+          }
+        }
+        for (size_t c = 0; !must_rotate && c < num_vstr_cols + num_vnum_cols;
+             ++c) {
+          if (slice_scratch.list_levels[c] >
+              limits.max_list_elements - rg_list_levels[c]) {
+            must_rotate = true;
+          }
+        }
+        if (must_rotate) {
+          pending_new_row_group = true;
+          continue;
+        }
+      }
+      const uint32_t slice_rows = slice->end - start;
       absl::StatusOr<std::vector<std::shared_ptr<arrow::Array>>> arrays =
-          batch.ToArrowArrays(start, slice_rows);
+          batch.ToArrowArrays(start, slice_rows, array_limits);
       if (!arrays.ok()) {
         record_failure(arrays.status());
         break;
-      }
-      if (absl::Status status = ValidateDefaultBatchForDictEncoder(
-              *arrays, max_default_dict_bytes);
-          !status.ok()) {
-        record_failure(std::move(status));
-        break;
-      }
-      const uint64_t slice_encoded_bytes = MaxEncodedColumnBytes(*arrays);
-      // Conservatively rotate before writing when cumulative encoded bytes
-      // would exceed `max_default_dict_bytes`, keeping dictionary-encoded byte
-      // counts within Parquet's 32-bit `int32_t` limit across slices.
-      if (rg_rows > 0 &&
-          slice_encoded_bytes > max_default_dict_bytes - rg_encoded_bytes) {
-        if (!open_new_row_group()) break;
       }
       const std::shared_ptr<arrow::RecordBatch> record_batch =
           arrow::RecordBatch::Make(arrow_schema, slice_rows,
@@ -515,16 +812,29 @@ struct ParquetRecordConsumer::Impl {
         break;
       }
       rg_rows += slice_rows;
-      rg_encoded_bytes += slice_encoded_bytes;
+      for (size_t c = 0; c < num_vstr_cols; ++c) {
+        rg_vstr_raw_bytes[c] += slice_scratch.vstr_raw[c];
+      }
+      for (size_t c = 0; c < num_vstr_cols + num_vnum_cols; ++c) {
+        rg_list_levels[c] += slice_scratch.list_levels[c];
+      }
       const int64_t rg_delta = std::max<int64_t>(
           0, writer_pool->bytes_allocated() - rg_baseline_bytes);
+      // Post-write rotation when `max_col_encoded_bytes >
+      // max_arrow_slice_encoded_bytes` is mandatory: an oversized isolated
+      // single-row slice can leave the dictionary above
+      // `effective_dict_limit + max_arrow_slice_encoded_bytes`, so the next
+      // slice must start a fresh row group to restore the
+      // `max_append_to_open_rg` entry invariant.
       if (rg_rows >= effective_max_rg_rows ||
-          static_cast<uint64_t>(rg_delta) >= max_row_group_buffered_bytes) {
+          static_cast<uint64_t>(rg_delta) >=
+              limits.max_row_group_buffered_bytes ||
+          slice->max_col_encoded_bytes > limits.max_arrow_slice_encoded_bytes) {
         // Defer `NewBufferedRowGroup()` until the next slice so closing after
         // the last batch never emits a trailing zero-row group.
         pending_new_row_group = true;
       }
-      start += slice_rows;
+      start = slice->end;
     }
   }
 
@@ -566,11 +876,25 @@ struct ParquetRecordConsumer::Impl {
 
   const std::string file_path;
   const ParquetExportOptions options;
+  const internal::ParquetWriteLimits limits;
+  const internal::ArrowArrayLimits array_limits;
   const uint32_t batch_size;
   const bool use_buffered_row_groups;
   const uint32_t effective_max_rg_rows;
   const uint64_t max_default_dict_bytes;
-  const uint64_t max_row_group_buffered_bytes;
+  // Maximum encoded bytes for a slice appended to a non-empty buffered row
+  // group (`max_dict_encoded_bytes - effective_dict_limit -
+  // max_arrow_slice_encoded_bytes - dict_slack_bytes`). When Parquet writes
+  // repeated columns with pages changing on record boundaries, the trailing
+  // record of a slice is written without re-checking the dictionary page size
+  // limit, so an open row group enters each slice with a dictionary of less
+  // than `effective_dict_limit + max_arrow_slice_encoded_bytes`. (For regular
+  // slices bounded by `max_arrow_slice_encoded_bytes`, `ValidateLimits`
+  // enforces `effective_dict_limit + 2 * max_arrow_slice_encoded_bytes +
+  // dict_slack_bytes < max_dict_encoded_bytes`.) An isolated single-row slice
+  // above `max_arrow_slice_encoded_bytes` may append only up to this bound, and
+  // forces post-write rotation to restore the entry invariant.
+  const uint64_t max_append_to_open_rg;
   const std::unique_ptr<tensorflow::profiler::Executor> executor;
   const std::shared_ptr<arrow::Schema> arrow_schema;
   const std::shared_ptr<internal::TslArrowOutputStream> outfile;
@@ -580,11 +904,16 @@ struct ParquetRecordConsumer::Impl {
   const std::unique_ptr<parquet::arrow::FileWriter> file_writer;
 
   // Writer-thread-only buffered row-group state.
+  size_t num_str_cols = 0;
+  size_t num_vstr_cols = 0;
+  size_t num_vnum_cols = 0;
   bool has_open_buffered_rg = false;
   bool pending_new_row_group = false;
   uint32_t rg_rows = 0;
-  uint64_t rg_encoded_bytes = 0;
   int64_t rg_baseline_bytes = 0;
+  std::vector<uint64_t> rg_vstr_raw_bytes;
+  std::vector<uint64_t> rg_list_levels;
+  SliceScratch slice_scratch;
 
   std::array<Batch, 2> batches;
   std::atomic<uint64_t> record_count{0};
@@ -669,13 +998,12 @@ absl::StatusOr<ParquetRecordConsumer> BuildParquetRecordConsumerWithLimits(
                       ToAbslStatusOr(parquet::arrow::FileWriter::Open(
                           *arrow_schema, arrow::default_memory_pool(), outfile,
                           std::move(writer_properties))));
-  const uint64_t max_default_dict_bytes =
-      limits.max_dict_encoded_bytes - limits.dict_slack_bytes;
+  const uint64_t effective_dict_limit =
+      EffectiveDictionaryPageSizeLimit(options);
   return ParquetRecordConsumer(std::make_unique<ParquetRecordConsumer::Impl>(
-      columns, file_path, std::move(executor), std::move(options),
-      max_default_dict_bytes, limits.max_row_group_buffered_bytes,
-      std::move(arrow_schema), std::move(outfile), std::move(writer_pool),
-      std::move(file_writer)));
+      columns, file_path, std::move(executor), std::move(options), limits,
+      effective_dict_limit, std::move(arrow_schema), std::move(outfile),
+      std::move(writer_pool), std::move(file_writer)));
 }
 
 }  // namespace internal

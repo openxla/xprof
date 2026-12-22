@@ -72,15 +72,10 @@ struct ParquetExportOptions {
 
   // Maximum rows per Parquet row group. When set, batches are written into
   // buffered row groups that can span multiple batches and rotate when either
-  // this row count or the internal buffered-memory threshold is reached. When
-  // unset, each batch is written as its own unbuffered row group. Must be in
-  // `[1, INT32_MAX]` if set.
-  //
-  // Note: buffered row groups conservatively rotate whenever cumulative
-  // encoded bytes for string or list columns would exceed the per-batch
-  // dictionary-encoder limit, keeping dictionary-encoded byte counts within
-  // Parquet's 32-bit `int32_t` limit across slices. Fine-grained slicing and
-  // cross-batch list guards are added in a follow-up change.
+  // this row count, the internal buffered-memory threshold, or a 32-bit
+  // slice/row-group encoding guard is reached. When unset, each batch is
+  // written as its own unbuffered row group. Must be in `[1, INT32_MAX]` if
+  // set.
   std::optional<uint32_t> max_row_group_rows = std::nullopt;
 };
 
@@ -88,16 +83,27 @@ class ParquetRecordConsumer;
 
 namespace internal {
 
-// Internal byte limits used by `ParquetRecordConsumer` to keep Parquet's
-// 32-bit dictionary encoder counters in range. Exposed so tests can exercise
-// overflow guards with small inputs without pulling Arrow headers into this
-// public header.
+// Internal byte and element limits used by `ParquetRecordConsumer` to keep
+// Arrow and Parquet 32-bit counters in range. The first five array/row fields
+// apply in buffered/streaming mode only (default mode uses the compiled
+// defaults). Exposed so tests can exercise overflow guards with small inputs
+// without pulling Arrow headers into this public header.
 struct ParquetWriteLimits {
+  uint64_t max_single_string_bytes =
+      static_cast<uint64_t>(std::numeric_limits<int32_t>::max()) - 1024;
+  uint64_t max_binary_bytes =
+      static_cast<uint64_t>(std::numeric_limits<int32_t>::max()) - 1;
+  uint64_t max_list_elements =
+      static_cast<uint64_t>(std::numeric_limits<int32_t>::max()) - 1;
+  uint64_t max_single_row_list_encoded_limit =
+      static_cast<uint64_t>(std::numeric_limits<int32_t>::max()) - 1024;
+  uint64_t max_single_row_numeric_list_bytes = 1ULL << 30;
+  uint64_t max_row_group_buffered_bytes = 256ULL << 20;
+  uint64_t max_arrow_slice_encoded_bytes = 128ULL << 20;
   uint64_t max_dictionary_page_size_limit = 1ULL << 30;
   uint64_t dict_slack_bytes = 1024;
   uint64_t max_dict_encoded_bytes =
       static_cast<uint64_t>(std::numeric_limits<int32_t>::max());
-  uint64_t max_row_group_buffered_bytes = 256ULL << 20;
 };
 
 // Same as `ParquetRecordConsumer::Build(columns, ...)`, using caller-supplied

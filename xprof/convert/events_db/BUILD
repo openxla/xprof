@@ -532,6 +532,7 @@ cc_library(
         ":schema",
         ":tsl_arrow_output_stream",
         "@arrow",
+        "@arrow//:array_hdrs",
         "@arrow//:parquet_cpp2",
         "@arrow//:util_hdrs",
         "@com_google_absl//absl/container:flat_hash_set",

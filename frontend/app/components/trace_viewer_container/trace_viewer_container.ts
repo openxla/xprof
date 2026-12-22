@@ -1702,20 +1702,27 @@ export class TraceViewerContainer
     );
   }
 
+  private withCanvasSyncSuppressed(mutate: () => void): void {
+    const wasSuppressed = this.suppressCanvasSyncEvent;
+    this.suppressCanvasSyncEvent = true;
+    try {
+      mutate();
+    } finally {
+      this.suppressCanvasSyncEvent = wasSuppressed;
+    }
+  }
+
   /** Removes the matching canvas primitive when deleted from the Annotations panel. */
   onDeleteAnnotation(anchor: AnnotationAnchor): void {
     const app = this.traceViewerModule?.application?.instance();
     if (!app) return;
-    this.suppressCanvasSyncEvent = true;
-    try {
+    this.withCanvasSyncSuppressed(() => {
       if (anchor.kind === 'time_range') {
         app.removeSelectedTimeRange?.(anchor.startUs, anchor.endUs);
       } else if (anchor.kind === 'bookmark') {
         app.removeBookmark?.(anchor.timeUs);
       }
-    } finally {
-      this.suppressCanvasSyncEvent = false;
-    }
+    });
   }
 
   private removeCanvasRangeFromMirror(
@@ -1844,22 +1851,48 @@ export class TraceViewerContainer
       ? this.traceUndoStack.redo(currentSnapshot)
       : this.traceUndoStack.undo(currentSnapshot);
     if (!snapshot) return;
-    let saved = true;
-    const threadsChanged =
-      this.isAnnotationsStorageActive &&
-      !threadsEqual(currentThreads, snapshot.threads);
-    if (threadsChanged) {
-      saved = saveStoredComments(this.commentsSessionId, snapshot.threads);
-      if (!saved && !this.commentsPanel) {
-        if (isRedo) {
-          this.traceUndoStack.undo(snapshot);
-        } else {
-          this.traceUndoStack.redo(snapshot);
-        }
-        return;
-      }
-    }
+    const result = this.persistUndoThreads(currentThreads, snapshot, isRedo);
+    if (result === 'rolledBack') return;
+
     this.cancelCanvasLabelEdit();
+    this.applyCanvasSnapshot(snapshot);
+    if (result === 'unchanged') {
+      // Restoring canvas primitives can reset their labels without changing
+      // any annotation threads or the panel's unsaved state.
+      this.syncCanvasAnnotationLabels(currentThreads);
+    } else {
+      this.applySavedAnnotationThreads(
+        snapshot.threads,
+        /* saveFailed= */ result === 'unsaved',
+      );
+    }
+  }
+
+  private persistUndoThreads(
+    currentThreads: readonly CommentThread[],
+    snapshot: TraceUndoSnapshot,
+    isRedo: boolean,
+  ): 'unchanged' | 'saved' | 'unsaved' | 'rolledBack' {
+    if (
+      !this.isAnnotationsStorageActive ||
+      threadsEqual(currentThreads, snapshot.threads)
+    ) {
+      return 'unchanged';
+    }
+    if (saveStoredComments(this.commentsSessionId, snapshot.threads)) {
+      return 'saved';
+    }
+    // Only an open panel can retain unsaved threads for the next edit.
+    if (this.commentsPanel) return 'unsaved';
+    if (isRedo) {
+      this.traceUndoStack.undo(snapshot);
+    } else {
+      this.traceUndoStack.redo(snapshot);
+    }
+    return 'rolledBack';
+  }
+
+  private applyCanvasSnapshot(snapshot: TraceUndoSnapshot): void {
     const rangesChanged = !undoTimeRangesEqual(
       this.currentCanvasRanges,
       snapshot.ranges,
@@ -1870,30 +1903,17 @@ export class TraceViewerContainer
     );
     this.currentCanvasRanges = snapshot.ranges;
     this.currentCanvasBookmarks = snapshot.bookmarks;
-    if (rangesChanged || bookmarksChanged) {
-      const app = this.traceViewerModule?.application?.instance();
-      this.suppressCanvasSyncEvent = true;
-      try {
-        if (rangesChanged) {
-          app?.setSelectedTimeRanges?.(flattenUndoTimeRanges(snapshot.ranges));
-        }
-        if (bookmarksChanged) {
-          app?.setBookmarks?.(snapshot.bookmarks);
-        }
-      } finally {
-        this.suppressCanvasSyncEvent = false;
+    if (!rangesChanged && !bookmarksChanged) return;
+    const app = this.traceViewerModule?.application?.instance();
+    if (!app) return;
+    this.withCanvasSyncSuppressed(() => {
+      if (rangesChanged) {
+        app.setSelectedTimeRanges?.(flattenUndoTimeRanges(snapshot.ranges));
       }
-    }
-    if (threadsChanged) {
-      this.applySavedAnnotationThreads(
-        snapshot.threads,
-        /* saveFailed= */ !saved,
-      );
-    } else {
-      // Restoring canvas primitives can reset their labels without changing
-      // any annotation threads or the panel's unsaved state.
-      this.syncCanvasAnnotationLabels(currentThreads);
-    }
+      if (bookmarksChanged) {
+        app.setBookmarks?.(snapshot.bookmarks);
+      }
+    });
   }
 
   /**
@@ -1907,8 +1927,7 @@ export class TraceViewerContainer
     const app = this.traceViewerModule?.application?.instance();
     if (!app) return;
     const {anchor, resolved} = event;
-    this.suppressCanvasSyncEvent = true;
-    try {
+    this.withCanvasSyncSuppressed(() => {
       if (anchor.kind === 'time_range') {
         if (resolved) {
           app.removeSelectedTimeRange?.(anchor.startUs, anchor.endUs);
@@ -1922,9 +1941,7 @@ export class TraceViewerContainer
           app.restoreBookmark?.(anchor.timeUs);
         }
       }
-    } finally {
-      this.suppressCanvasSyncEvent = false;
-    }
+    });
   }
 
   /**

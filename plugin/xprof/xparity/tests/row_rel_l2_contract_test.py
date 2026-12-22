@@ -170,7 +170,7 @@ class RowRelL2ContractTest(parameterized.TestCase):
     )
 
   def test_nan_candidate_fails(self):
-    report = _validate(_nan_kernel, rel_l2_tol=1.0)
+    report = _validate(_nan_kernel, rel_l2_tol=0.5)
     self.assertFalse(report.is_numerically_equivalent)
     self.assertEqual(
         _row(report.batch_results[0]).reason, "non_finite_candidate"

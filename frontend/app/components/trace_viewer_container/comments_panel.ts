@@ -1349,18 +1349,12 @@ export class CommentsPanel {
       c.id === thread.id ? {...c, resolved: nextResolved} : c,
     );
     const anchor = getThreadAnchor(thread);
-    const shouldSyncCanvas = Boolean(
-      anchor &&
-        (anchor.kind === 'time_range' || anchor.kind === 'bookmark') &&
-        (!nextResolved ||
-          !this.hasOtherOpenThreadWithSameCanvasAnchor(
-            thread,
-            anchor,
-            updated,
-          )),
-    );
     const resolvedAnchor =
-      shouldSyncCanvas && anchor ? {anchor, resolved: nextResolved} : undefined;
+      isCanvasAnchor(anchor) &&
+      (!nextResolved ||
+        !this.hasOtherOpenThreadWithSameCanvasAnchor(thread, anchor, updated))
+        ? {anchor, resolved: nextResolved}
+        : undefined;
     this.commitComments(updated, {resolvedAnchor});
     if (resolvedAnchor) {
       this.resolveAnnotation.emit(resolvedAnchor);
@@ -1379,16 +1373,15 @@ export class CommentsPanel {
     if (this.editingId() === thread.id) this.cancelEditNote();
     const remaining = this.comments().filter((c) => c.id !== thread.id);
     const anchor = getThreadAnchor(thread);
-    const shouldDeleteCanvas = Boolean(
+    const deletedAnchor =
       anchor &&
-        !thread.resolved &&
-        !this.hasOtherOpenThreadWithSameCanvasAnchor(thread, anchor, remaining),
-    );
-    this.commitComments(remaining, {
-      deletedAnchor: shouldDeleteCanvas && anchor ? anchor : undefined,
-    });
-    if (shouldDeleteCanvas && anchor) {
-      this.deleteAnnotation.emit(anchor);
+      !thread.resolved &&
+      !this.hasOtherOpenThreadWithSameCanvasAnchor(thread, anchor, remaining)
+        ? anchor
+        : undefined;
+    this.commitComments(remaining, {deletedAnchor});
+    if (deletedAnchor) {
+      this.deleteAnnotation.emit(deletedAnchor);
     }
   }
 

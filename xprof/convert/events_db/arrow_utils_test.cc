@@ -573,5 +573,265 @@ TEST(ColumnTest, SetTreatsMismatchedFieldTypeAsNull) {
   EXPECT_TRUE(int_array->IsNull(1));
 }
 
+TEST(ColumnTest, ToArrowArraySliceAllTypes) {
+  // Non-byte-aligned bool slice (offset 5, count 6 crosses byte boundary).
+  Column<bool> bool_col(TypedFieldIndex<bool>{}, "b", 16);
+  bool_col.SetValue(5, true);
+  bool_col.SetNull(6);
+  bool_col.SetValue(7, false);
+  bool_col.SetValue(8, true);
+  bool_col.SetValue(9, false);
+  bool_col.SetValue(10, true);
+  ASSERT_OK_AND_ASSIGN(std::shared_ptr<arrow::Array> bool_arr,
+                       bool_col.ToArrowArraySlice(5, 6));
+  const auto bools = std::static_pointer_cast<arrow::BooleanArray>(bool_arr);
+  ASSERT_EQ(bools->length(), 6);
+  EXPECT_TRUE(bools->IsValid(0));
+  EXPECT_TRUE(bools->Value(0));
+  EXPECT_TRUE(bools->IsNull(1));
+  EXPECT_FALSE(bools->Value(2));
+  EXPECT_TRUE(bools->Value(3));
+  EXPECT_FALSE(bools->Value(4));
+  EXPECT_TRUE(bools->Value(5));
+
+  // Arithmetic slice.
+  Column<int64_t> int_col(TypedFieldIndex<int64_t>{}, "i", 5);
+  int_col.SetValue(1, 100);
+  int_col.SetNull(2);
+  int_col.SetValue(3, 300);
+  ASSERT_OK_AND_ASSIGN(std::shared_ptr<arrow::Array> int_arr,
+                       int_col.ToArrowArraySlice(1, 3));
+  const auto ints = std::static_pointer_cast<arrow::Int64Array>(int_arr);
+  ASSERT_EQ(ints->length(), 3);
+  EXPECT_EQ(ints->Value(0), 100);
+  EXPECT_TRUE(ints->IsNull(1));
+  EXPECT_EQ(ints->Value(2), 300);
+
+  // String slice including all-empty strings and nulls.
+  Column<std::string> str_col(TypedFieldIndex<std::string>{}, "s", 5);
+  str_col.SetValue(0, "skip");
+  str_col.SetValue(1, "");
+  str_col.SetNull(2);
+  str_col.SetValue(3, "");
+  ASSERT_OK_AND_ASSIGN(std::shared_ptr<arrow::Array> str_arr,
+                       str_col.ToArrowArraySlice(1, 3));
+  const auto strs = std::static_pointer_cast<arrow::StringArray>(str_arr);
+  ASSERT_EQ(strs->length(), 3);
+  EXPECT_EQ(strs->GetString(0), "");
+  EXPECT_TRUE(strs->IsNull(1));
+  EXPECT_EQ(strs->GetString(2), "");
+
+  // Numeric list slice.
+  Column<std::vector<uint32_t>> vu32_col(
+      TypedFieldIndex<std::vector<uint32_t>>{}, "vu", 4);
+  vu32_col.SetValue(0, {99});
+  vu32_col.SetValue(1, {1, 2});
+  vu32_col.SetNull(2);
+  vu32_col.SetValue(3, {});
+  ASSERT_OK_AND_ASSIGN(std::shared_ptr<arrow::Array> vu_arr,
+                       vu32_col.ToArrowArraySlice(1, 3));
+  const auto vu = std::static_pointer_cast<arrow::ListArray>(vu_arr);
+  ASSERT_EQ(vu->length(), 3);
+  EXPECT_EQ(vu->value_length(0), 2);
+  EXPECT_TRUE(vu->IsNull(1));
+  EXPECT_EQ(vu->value_length(2), 0);
+
+  // String list slice (including empty string elements) and bool list slice.
+  Column<std::vector<std::string>> vs_col(
+      TypedFieldIndex<std::vector<std::string>>{}, "vs", 4);
+  vs_col.SetValue(0, {"skip"});
+  vs_col.SetValue(1, {"", "a"});
+  vs_col.SetNull(2);
+  vs_col.SetValue(3, {""});
+  ASSERT_OK_AND_ASSIGN(std::shared_ptr<arrow::Array> vs_arr,
+                       vs_col.ToArrowArraySlice(1, 3));
+  const auto vs = std::static_pointer_cast<arrow::ListArray>(vs_arr);
+  ASSERT_EQ(vs->length(), 3);
+  const auto vs_vals =
+      std::static_pointer_cast<arrow::StringArray>(vs->values());
+  ASSERT_EQ(vs_vals->length(), 3);
+  EXPECT_EQ(vs_vals->GetString(0), "");
+  EXPECT_EQ(vs_vals->GetString(1), "a");
+  EXPECT_EQ(vs_vals->GetString(2), "");
+
+  Column<std::vector<bool>> vb_col(TypedFieldIndex<std::vector<bool>>{}, "vb",
+                                   3);
+  vb_col.SetValue(1, {true, false});
+  ASSERT_OK_AND_ASSIGN(std::shared_ptr<arrow::Array> vb_arr,
+                       vb_col.ToArrowArraySlice(1, 1));
+  const auto vb = std::static_pointer_cast<arrow::ListArray>(vb_arr);
+  ASSERT_EQ(vb->length(), 1);
+  EXPECT_EQ(vb->value_length(0), 2);
+
+  // Valid empty slice at end of column, and invalid slice bounds (including
+  // offset + count overflow).
+  ASSERT_OK_AND_ASSIGN(std::shared_ptr<arrow::Array> empty_end,
+                       int_col.ToArrowArraySlice(5, 0));
+  EXPECT_EQ(empty_end->length(), 0);
+  EXPECT_THAT(int_col.ToArrowArraySlice(6, 0),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+  EXPECT_THAT(int_col.ToArrowArraySlice(4, 2),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+  EXPECT_THAT(
+      int_col.ToArrowArraySlice(3, std::numeric_limits<uint64_t>::max()),
+      StatusIs(absl::StatusCode::kInvalidArgument));
+}
+
+TEST(ColumnTest, ToArrowArrayAndValidateStringListEnforceLimits) {
+  ArrowArrayLimits limits;
+  limits.max_single_string_bytes = 5;
+  limits.max_binary_bytes = 8;
+  limits.max_list_elements = 4;
+  limits.max_single_row_list_encoded_limit = 14;
+  limits.max_single_row_numeric_list_bytes = 8;
+
+  // Single string and cumulative string limits.
+  Column<std::string> str_col(TypedFieldIndex<std::string>{}, "s", 3);
+  str_col.SetValue(0, "12345");
+  str_col.SetValue(1, "678");
+  EXPECT_THAT(
+      str_col.ToArrowArraySlice(0, 2, arrow::default_memory_pool(), limits),
+      IsOk());
+  str_col.SetValue(2, "9");
+  EXPECT_THAT(
+      str_col.ToArrowArraySlice(0, 3, arrow::default_memory_pool(), limits),
+      StatusIs(absl::StatusCode::kResourceExhausted));
+  str_col.SetValue(0, "123456");
+  EXPECT_THAT(
+      str_col.ToArrowArraySlice(0, 1, arrow::default_memory_pool(), limits),
+      StatusIs(absl::StatusCode::kResourceExhausted));
+
+  // Numeric list single-row byte limit (8 bytes = 2 uint32s) and cumulative
+  // element limit (4 elements).
+  Column<std::vector<uint32_t>> vu_col(TypedFieldIndex<std::vector<uint32_t>>{},
+                                       "vu", 3);
+  vu_col.SetValue(0, {1, 2});
+  vu_col.SetValue(1, {3, 4});
+  EXPECT_THAT(
+      vu_col.ToArrowArraySlice(0, 2, arrow::default_memory_pool(), limits),
+      IsOk());
+  vu_col.SetValue(2, {5});
+  EXPECT_THAT(
+      vu_col.ToArrowArraySlice(0, 3, arrow::default_memory_pool(), limits),
+      StatusIs(absl::StatusCode::kResourceExhausted));
+  vu_col.SetValue(0, {1, 2, 3});
+  EXPECT_THAT(
+      vu_col.ToArrowArraySlice(0, 1, arrow::default_memory_pool(), limits),
+      StatusIs(absl::StatusCode::kResourceExhausted));
+
+  // Boolean list single-row limit (1 byte/element).
+  Column<std::vector<bool>> vb_col(TypedFieldIndex<std::vector<bool>>{}, "vb",
+                                   1);
+  ArrowArrayLimits bool_limits = limits;
+  bool_limits.max_list_elements = 10;
+  bool_limits.max_single_row_numeric_list_bytes = 2;
+  vb_col.SetValue(0, {true, false, true});
+  EXPECT_THAT(
+      vb_col.ToArrowArraySlice(0, 1, arrow::default_memory_pool(), bool_limits),
+      StatusIs(absl::StatusCode::kResourceExhausted));
+
+  // String list single-row encoded limit: 2 elements of len 2 ->
+  // count=2, encoded_budget=12, encoded_sum=2*(2+4)=12 (fits).
+  // Adding 1 char -> 13 > 12 (fails).
+  Column<std::vector<std::string>> vs_col(
+      TypedFieldIndex<std::vector<std::string>>{}, "vs", 2);
+  vs_col.SetValue(0, {"ab", "cd"});
+  EXPECT_THAT(ValidateStringListSize({"ab", "cd"}, limits), IsOkAndHolds(12));
+  EXPECT_THAT(
+      vs_col.ToArrowArraySlice(0, 1, arrow::default_memory_pool(), limits),
+      IsOk());
+  vs_col.SetValue(0, {"abc", "cd"});
+  EXPECT_THAT(ValidateStringListSize({"abc", "cd"}, limits),
+              StatusIs(absl::StatusCode::kResourceExhausted));
+  EXPECT_THAT(
+      vs_col.ToArrowArraySlice(0, 1, arrow::default_memory_pool(), limits),
+      StatusIs(absl::StatusCode::kResourceExhausted));
+
+  // String list raw binary limit (across rows and single row).
+  ArrowArrayLimits raw_limits = limits;
+  raw_limits.max_single_row_list_encoded_limit = 100;
+  vs_col.SetValue(0, {"12345"});
+  vs_col.SetValue(1, {"6789"});
+  EXPECT_THAT(ValidateStringListSize({"12345", "6789"}, raw_limits),
+              StatusIs(absl::StatusCode::kResourceExhausted));
+  EXPECT_THAT(
+      vs_col.ToArrowArraySlice(0, 2, arrow::default_memory_pool(), raw_limits),
+      StatusIs(absl::StatusCode::kResourceExhausted));
+  // Single-element string limit inside list.
+  EXPECT_THAT(ValidateStringListSize({"123456"}, raw_limits),
+              StatusIs(absl::StatusCode::kResourceExhausted));
+  // Element count exceeding max_list_elements.
+  raw_limits.max_binary_bytes = 100;
+  EXPECT_THAT(ValidateStringListSize({"", "", "", "", ""}, raw_limits),
+              StatusIs(absl::StatusCode::kResourceExhausted));
+  // Element count exceeding max_single_row_list_encoded_limit (and remaining <
+  // 4).
+  ArrowArrayLimits tiny_encoded = raw_limits;
+  tiny_encoded.max_single_row_list_encoded_limit = 2;
+  EXPECT_THAT(ValidateStringListSize({"", "", ""}, tiny_encoded),
+              StatusIs(absl::StatusCode::kResourceExhausted));
+  EXPECT_THAT(ValidateStringListSize({""}, tiny_encoded),
+              StatusIs(absl::StatusCode::kResourceExhausted));
+}
+
+TEST(ColumnTest, IsValidValueAtReleaseBuffersAndOwnsNoHeapBuffer) {
+  Column<std::string> str_col(TypedFieldIndex<std::string>{}, "s", 4);
+  for (uint64_t i = 0; i < 4; ++i) {
+    EXPECT_TRUE(str_col.OwnsNoHeapBuffer(i));
+  }
+  const std::string heap_str(1024, 'a');
+  str_col.SetValue(0, "Add");     // SSO
+  str_col.SetValue(1, heap_str);  // Heap
+  str_col.SetValue(2, heap_str);  // Heap, then overwritten with null
+  str_col.SetNull(2);
+  str_col.SetValue(3, heap_str);  // Outside release range
+
+  EXPECT_TRUE(str_col.IsValid(0));
+  EXPECT_EQ(str_col.ValueAt(0), "Add");
+  EXPECT_FALSE(str_col.IsValid(2));
+  EXPECT_TRUE(str_col.OwnsNoHeapBuffer(0));
+  EXPECT_FALSE(str_col.OwnsNoHeapBuffer(1));
+  EXPECT_FALSE(str_col.OwnsNoHeapBuffer(2));
+
+  str_col.ReleaseBuffers(0, 3);
+  EXPECT_TRUE(str_col.OwnsNoHeapBuffer(0));
+  EXPECT_EQ(str_col.ValueAt(0), "Add");
+  EXPECT_TRUE(str_col.OwnsNoHeapBuffer(1));
+  EXPECT_TRUE(str_col.OwnsNoHeapBuffer(2));
+  EXPECT_FALSE(str_col.OwnsNoHeapBuffer(3));
+
+  Column<std::vector<uint32_t>> vec_col(
+      TypedFieldIndex<std::vector<uint32_t>>{}, "v", 2);
+  EXPECT_TRUE(vec_col.OwnsNoHeapBuffer(0));
+  vec_col.SetValue(0, {1, 2, 3, 4});
+  vec_col.SetNull(0);
+  EXPECT_FALSE(vec_col.OwnsNoHeapBuffer(0));
+  vec_col.ReleaseBuffers(0, 2);
+  EXPECT_TRUE(vec_col.OwnsNoHeapBuffer(0));
+
+  Column<std::vector<std::string>> vstr_col(
+      TypedFieldIndex<std::vector<std::string>>{}, "vs", 1);
+  vstr_col.SetValue(0, {heap_str, "x"});
+  vstr_col.SetNull(0);
+  EXPECT_FALSE(vstr_col.OwnsNoHeapBuffer(0));
+  vstr_col.ReleaseBuffers(0, 1);
+  EXPECT_TRUE(vstr_col.OwnsNoHeapBuffer(0));
+
+  // Arithmetic and bool columns keep zero-copy arrays intact after release.
+  Column<int64_t> int_col(TypedFieldIndex<int64_t>{}, "i", 2);
+  int_col.SetValue(0, 42);
+  ASSERT_OK_AND_ASSIGN(std::shared_ptr<arrow::Array> int_arr,
+                       int_col.ToArrowArray(1));
+  int_col.ReleaseBuffers(0, 2);
+  EXPECT_TRUE(int_col.OwnsNoHeapBuffer(0));
+  EXPECT_EQ(std::static_pointer_cast<arrow::Int64Array>(int_arr)->Value(0), 42);
+
+  Column<bool> bool_col(TypedFieldIndex<bool>{}, "b", 1);
+  bool_col.SetValue(0, true);
+  bool_col.ReleaseBuffers(0, 1);
+  EXPECT_TRUE(bool_col.OwnsNoHeapBuffer(0));
+  EXPECT_TRUE(bool_col.IsValid(0));
+}
+
 }  // namespace
 }  // namespace xprof::events_db::internal

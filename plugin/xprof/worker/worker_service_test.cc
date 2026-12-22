@@ -45,6 +45,8 @@ limitations under the License.
 #include "grpcpp/security/credentials.h"
 #include "grpcpp/server_context.h"
 #include "grpcpp/support/status.h"
+#include "riegeli/bytes/string_writer.h"
+#include "riegeli/records/record_writer.h"
 #include "xla/tsl/platform/env.h"
 #include "tsl/platform/path.h"
 #include "tsl/profiler/protobuf/xplane.pb.h"
@@ -417,15 +419,35 @@ TEST_F(ProfileWorkerServiceSecurityTest,
   std::string non_xplane_path = tsl::io::JoinPath(base_dir_, "passwd");
   ASSERT_THAT(tsl::WriteStringToFile(tsl::Env::Default(), non_xplane_path, "x"),
               IsOk());
-  std::string hidden_host_path = tsl::io::JoinPath(base_dir_, ".xplane.pb");
-  ASSERT_THAT(
-      tsl::WriteStringToFile(tsl::Env::Default(), hidden_host_path, "x"),
-      IsOk());
   std::string dot_prefixed_host_path =
       tsl::io::JoinPath(base_dir_, ".hidden.xplane.pb");
   ASSERT_THAT(
       tsl::WriteStringToFile(tsl::Env::Default(), dot_prefixed_host_path, "x"),
       IsOk());
+  std::string dot_prefixed_riegeli_path =
+      tsl::io::JoinPath(base_dir_, ".hidden.xplane.riegeli");
+  ASSERT_THAT(tsl::WriteStringToFile(tsl::Env::Default(),
+                                     dot_prefixed_riegeli_path, "x"),
+              IsOk());
+  std::string double_dot_pb_path = tsl::io::JoinPath(base_dir_, "..xplane.pb");
+  ASSERT_THAT(
+      tsl::WriteStringToFile(tsl::Env::Default(), double_dot_pb_path, "x"),
+      IsOk());
+  std::string double_dot_riegeli_path =
+      tsl::io::JoinPath(base_dir_, "..xplane.riegeli");
+  ASSERT_THAT(
+      tsl::WriteStringToFile(tsl::Env::Default(), double_dot_riegeli_path, "x"),
+      IsOk());
+  std::string prefix_no_dot_pb_path =
+      tsl::io::JoinPath(base_dir_, "prefix_xplane.pb");
+  ASSERT_THAT(
+      tsl::WriteStringToFile(tsl::Env::Default(), prefix_no_dot_pb_path, "x"),
+      IsOk());
+  std::string prefix_no_dot_riegeli_path =
+      tsl::io::JoinPath(base_dir_, "prefix_xplane.riegeli");
+  ASSERT_THAT(tsl::WriteStringToFile(tsl::Env::Default(),
+                                     prefix_no_dot_riegeli_path, "x"),
+              IsOk());
   std::string empty_xplane_path =
       tsl::io::JoinPath(base_dir_, "empty.xplane.pb");
   ASSERT_THAT(
@@ -446,6 +468,14 @@ TEST_F(ProfileWorkerServiceSecurityTest,
       tsl::io::JoinPath(base_dir_, "nonexistent_dir/host.xplane.pb");
   std::string traversal_path =
       absl::StrCat(base_dir_, "/../other/host.xplane.pb");
+  std::string hostless_traversal_pb_path =
+      absl::StrCat(base_dir_, "/../other/xplane.pb");
+  std::string hostless_traversal_dot_pb_path =
+      absl::StrCat(base_dir_, "/../other/.xplane.pb");
+  std::string hostless_traversal_riegeli_path =
+      absl::StrCat(base_dir_, "/../other/xplane.riegeli");
+  std::string hostless_traversal_dot_riegeli_path =
+      absl::StrCat(base_dir_, "/../other/.xplane.riegeli");
   std::string nul_byte_path = absl::StrCat(
       base_dir_, "/host", absl::string_view("\0", 1), "evil.xplane.pb");
 
@@ -462,12 +492,24 @@ TEST_F(ProfileWorkerServiceSecurityTest,
   for (absl::string_view invalid_session_id : {
            absl::string_view(""),
            absl::string_view(traversal_path),
+           absl::string_view(hostless_traversal_pb_path),
+           absl::string_view(hostless_traversal_dot_pb_path),
+           absl::string_view(hostless_traversal_riegeli_path),
+           absl::string_view(hostless_traversal_dot_riegeli_path),
            absl::string_view(non_xplane_path),
            absl::string_view("gs://allowed-bucket/profiles/run1/secret.txt"),
-           absl::string_view(hidden_host_path),
            absl::string_view(dot_prefixed_host_path),
+           absl::string_view(dot_prefixed_riegeli_path),
+           absl::string_view(double_dot_pb_path),
+           absl::string_view(double_dot_riegeli_path),
+           absl::string_view(prefix_no_dot_pb_path),
+           absl::string_view(prefix_no_dot_riegeli_path),
            absl::string_view("relative/host.xplane.pb"),
+           absl::string_view("xplane.pb"),
+           absl::string_view(".xplane.pb"),
            absl::string_view("/host.xplane.pb"),
+           absl::string_view("/xplane.pb"),
+           absl::string_view("/.xplane.pb"),
            absl::string_view("\\\\attacker.example\\share\\host.xplane.pb"),
            absl::string_view("//attacker.example/share/host.xplane.pb"),
            absl::string_view(uncleaned_path),
@@ -510,6 +552,136 @@ TEST_F(ProfileWorkerServiceSecurityTest,
                                      "overview_page", &response)
                 .error_code(),
             ::grpc::StatusCode::PERMISSION_DENIED);
+}
+
+TEST_F(ProfileWorkerServiceSecurityTest,
+       AcceptsHostlessXplaneFilesAndRejectsDotPrefixedNamedFiles) {
+  struct HostlessCase {
+    absl::string_view subdir;
+    absl::string_view filename;
+    bool is_riegeli;
+    absl::string_view expected_cache_filename;
+  };
+  const HostlessCase kHostlessCases[] = {
+      {"bare_pb", "xplane.pb", false, "xplane.pb.op_stats_v2.pb"},
+      {"dot_pb", ".xplane.pb", false, ".op_stats_v2.pb"},
+      {"bare_riegeli", "xplane.riegeli", true, "xplane.riegeli.op_stats_v2.pb"},
+      {"dot_riegeli", ".xplane.riegeli", true, ".op_stats_v2.pb"},
+  };
+
+  XSpace space;
+  space.add_planes()->set_name("test_plane");
+
+  std::string allowed_dir = tsl::io::JoinPath(base_dir_, "allowed");
+  ASSERT_THAT(tsl::Env::Default()->RecursivelyCreateDir(allowed_dir), IsOk());
+  ProfileWorkerServiceImpl local_service(1, allowed_dir);
+  ::xprof::pywrap::WorkerProfileDataResponse response;
+
+  for (const HostlessCase& tc : kHostlessCases) {
+    std::string run_dir = tsl::io::JoinPath(allowed_dir, tc.subdir);
+    ASSERT_THAT(tsl::Env::Default()->RecursivelyCreateDir(run_dir), IsOk());
+    std::string file_path = tsl::io::JoinPath(run_dir, tc.filename);
+    if (tc.is_riegeli) {
+      std::string contents;
+      {
+        riegeli::RecordWriter<riegeli::StringWriter<>> writer{
+            riegeli::StringWriter<>(&contents)};
+        ASSERT_TRUE(writer.WriteRecord(space));
+        ASSERT_TRUE(writer.Close()) << writer.status();
+      }
+      ASSERT_THAT(
+          tsl::WriteStringToFile(tsl::Env::Default(), file_path, contents),
+          IsOk());
+    } else {
+      ASSERT_THAT(xprof::WriteBinaryProto(file_path, space), IsOk());
+    }
+
+    ::grpc::Status status = CallWorkerGetProfileData(
+        local_service, file_path, "overview_page", &response);
+    EXPECT_TRUE(status.ok())
+        << "filename=" << tc.filename << " error=" << status.error_message();
+    EXPECT_THAT(response.output(), Not(IsEmpty()));
+    EXPECT_THAT(tsl::Env::Default()->FileExists(
+                    tsl::io::JoinPath(run_dir, tc.expected_cache_filename)),
+                IsOk())
+        << "filename=" << tc.filename;
+  }
+
+#if !defined(_WIN32)
+  std::string outside_dir = tsl::io::JoinPath(base_dir_, "outside");
+  ASSERT_THAT(tsl::Env::Default()->RecursivelyCreateDir(outside_dir), IsOk());
+  std::string outside_hostless = tsl::io::JoinPath(outside_dir, "xplane.pb");
+  ASSERT_THAT(xprof::WriteBinaryProto(outside_hostless, space), IsOk());
+  std::string escape_hostless_link =
+      tsl::io::JoinPath(allowed_dir, "xplane.pb");
+  ASSERT_EQ(::symlink(outside_hostless.c_str(), escape_hostless_link.c_str()),
+            0);
+  EXPECT_EQ(CallWorkerGetProfileData(local_service, escape_hostless_link,
+                                     "overview_page", &response)
+                .error_code(),
+            ::grpc::StatusCode::PERMISSION_DENIED);
+
+  std::string hidden_target =
+      tsl::io::JoinPath(allowed_dir, ".hidden.xplane.pb");
+  ASSERT_THAT(xprof::WriteBinaryProto(hidden_target, space), IsOk());
+  std::string hidden_target_link =
+      tsl::io::JoinPath(allowed_dir, "alias_hidden.xplane.pb");
+  ASSERT_EQ(::symlink(hidden_target.c_str(), hidden_target_link.c_str()), 0);
+  ::grpc::Status hidden_link_status = CallWorkerGetProfileData(
+      local_service, hidden_target_link, "overview_page", &response);
+  EXPECT_EQ(hidden_link_status.error_code(),
+            ::grpc::StatusCode::INVALID_ARGUMENT);
+  EXPECT_THAT(hidden_link_status.error_message(),
+              HasSubstr("Session file target must be"));
+#endif
+
+  ProfileWorkerServiceImpl remote_service(1, "gs://allowed-bucket/profiles");
+  for (absl::string_view allowed_remote_hostless : {
+           "gs://allowed-bucket/profiles/run1/xplane.pb",
+           "gs://allowed-bucket/profiles/run1/.xplane.pb",
+           "gs://allowed-bucket/profiles/run1/xplane.riegeli",
+           "gs://allowed-bucket/profiles/run1/.xplane.riegeli",
+       }) {
+    ::grpc::Status status = CallWorkerGetProfileData(
+        remote_service, allowed_remote_hostless, "unknown_tool", &response);
+    EXPECT_EQ(status.error_code(), ::grpc::StatusCode::INVALID_ARGUMENT)
+        << "path=" << allowed_remote_hostless;
+    EXPECT_THAT(status.error_message(),
+                HasSubstr("Can not find tool: unknown_tool"))
+        << "path=" << allowed_remote_hostless;
+  }
+
+  for (absl::string_view rejected_remote : {
+           "gs://allowed-bucket/profiles/run1/.hidden.xplane.pb",
+           "gs://allowed-bucket/profiles/run1/.hidden.xplane.riegeli",
+           "gs://allowed-bucket/profiles/run1/..xplane.pb",
+           "gs://allowed-bucket/profiles/run1/..xplane.riegeli",
+           "gs://allowed-bucket/profiles/run1/prefix_xplane.pb",
+           "gs://allowed-bucket/profiles/run1/prefix_xplane.riegeli",
+           "gs://xplane.pb",
+           "gs://.xplane.pb",
+       }) {
+    ::grpc::Status status = CallWorkerGetProfileData(
+        remote_service, rejected_remote, "unknown_tool", &response);
+    EXPECT_EQ(status.error_code(), ::grpc::StatusCode::INVALID_ARGUMENT)
+        << "path=" << rejected_remote;
+    EXPECT_THAT(status.error_message(), HasSubstr(".xplane.pb"))
+        << "path=" << rejected_remote;
+  }
+
+  for (absl::string_view traversal_remote : {
+           "gs://allowed-bucket/profiles/../other/xplane.pb",
+           "gs://allowed-bucket/profiles/../other/.xplane.pb",
+           "gs://allowed-bucket/profiles/../other/xplane.riegeli",
+           "gs://allowed-bucket/profiles/../other/.xplane.riegeli",
+       }) {
+    ::grpc::Status status = CallWorkerGetProfileData(
+        remote_service, traversal_remote, "unknown_tool", &response);
+    EXPECT_EQ(status.error_code(), ::grpc::StatusCode::INVALID_ARGUMENT)
+        << "path=" << traversal_remote;
+    EXPECT_THAT(status.error_message(), HasSubstr("Path traversal"))
+        << "path=" << traversal_remote;
+  }
 }
 
 TEST_F(ProfileWorkerServiceSecurityTest, RejectsSymlinkDirectoryAndFileEscape) {

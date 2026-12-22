@@ -14427,6 +14427,22 @@ TEST_F(TimelineClickOrDragTest,
 
   EXPECT_EQ(timeline_.visible_range_target(), before);
   EXPECT_EQ(timeline_.selected_event_index(), 0);
+  EXPECT_EQ(timeline_.get_bounds_notification_timer_for_test(), 0.0f);
+  EXPECT_THAT(timeline_.get_bounds_notification_message_for_test(), IsEmpty());
+}
+
+TEST_F(TimelineClickOrDragTest, UpwardClickJitterDoesNotZoomIn) {
+  SetThreadWithEvent(/*start=*/0.0, /*duration=*/100.0);
+  timeline_.set_mouse_mode(MouseMode::kZoom);
+  const float row_y = SelectTimeRangeAndGetFirstRowY();
+  const TimeRange before = timeline_.visible_range_target();
+  const ImVec2 pos(TimeToX(50.0), row_y);
+
+  // Unlike zooming out at full extent, zooming in would change the range.
+  PressMoveRelease({pos, ImVec2(pos.x, pos.y - 3.0f)});
+
+  EXPECT_EQ(timeline_.visible_range_target(), before);
+  EXPECT_EQ(timeline_.selected_event_index(), 0);
 }
 
 // Fixture for undoing user edits to selected time ranges.

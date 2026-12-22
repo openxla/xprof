@@ -91,6 +91,28 @@ struct ParquetExportOptions {
   std::optional<uint64_t> max_batch_bytes = std::nullopt;
 };
 
+// Returns `ParquetExportOptions` tuned for HLO op metadata tables (wide text
+// columns with repeated values), starting from `base` and preserving
+// caller-supplied `max_record_count`, `compression_type`, `compression_level`,
+// and explicit values of `max_batch_bytes`, `dictionary_page_size_limit`, and
+// `max_row_group_rows`.
+//
+// `batch_size` and `max_row_group_rows` mapping:
+// - Neither set: `batch_size = 1024`, `max_row_group_rows = 262144`.
+// - `batch_size > 0` only: `max_row_group_rows = batch_size`,
+//   `batch_size = min(batch_size, 1024)`.
+// - `batch_size == 0` only: left as `0` so `ParquetRecordConsumer::Build`
+//   rejects it.
+// - `max_row_group_rows > 0` only: `batch_size = min(max_row_group_rows, 1024)`
+//   (if `0`, left unset so `Build` rejects `max_row_group_rows`).
+// - Both set: both preserved unchanged.
+//
+// Defaults unset `max_batch_bytes` and `dictionary_page_size_limit` to 64 MiB
+// each, and sets `disable_statistics = true` unconditionally (clear it on the
+// returned struct if statistics are needed).
+ParquetExportOptions HloOpMetaParquetExportOptions(
+    ParquetExportOptions base = {});
+
 class ParquetRecordConsumer;
 
 namespace internal {

@@ -587,6 +587,37 @@ DefaultParquetWriterExecutorFactory() {
                                                              1);
 }
 
+ParquetExportOptions HloOpMetaParquetExportOptions(ParquetExportOptions base) {
+  constexpr uint32_t kDefaultHloOpsBatchSize = 1024;
+  constexpr uint32_t kDefaultHloOpsRowGroupRows = 262144;
+  constexpr uint64_t kDefaultHloOpsDictionaryPageSizeLimit = 64ULL << 20;
+
+  if (!base.batch_size.has_value() && !base.max_row_group_rows.has_value()) {
+    base.batch_size = kDefaultHloOpsBatchSize;
+    base.max_row_group_rows = kDefaultHloOpsRowGroupRows;
+  } else if (base.batch_size.has_value() &&
+             !base.max_row_group_rows.has_value()) {
+    if (*base.batch_size > 0) {
+      base.max_row_group_rows = *base.batch_size;
+      base.batch_size = std::min(*base.batch_size, kDefaultHloOpsBatchSize);
+    }
+  } else if (!base.batch_size.has_value() &&
+             base.max_row_group_rows.has_value() &&
+             *base.max_row_group_rows > 0) {
+    base.batch_size =
+        std::min(*base.max_row_group_rows, kDefaultHloOpsBatchSize);
+  }
+  if (!base.max_batch_bytes.has_value()) {
+    base.max_batch_bytes =
+        kDefaultWriteLimits.default_streaming_max_batch_bytes;
+  }
+  if (!base.dictionary_page_size_limit.has_value()) {
+    base.dictionary_page_size_limit = kDefaultHloOpsDictionaryPageSizeLimit;
+  }
+  base.disable_statistics = true;
+  return base;
+}
+
 struct ParquetRecordConsumer::Impl {
   Impl(absl::Span<const ColumnSpec> columns, absl::string_view file_path,
        std::unique_ptr<tensorflow::profiler::Executor> executor,

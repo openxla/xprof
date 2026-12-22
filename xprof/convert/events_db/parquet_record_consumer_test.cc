@@ -1984,5 +1984,161 @@ TEST(ParquetRecordConsumerTest, StreamingMaxRecordCountAndConcurrentConsume) {
   }
 }
 
+TEST(HloOpMetaParquetExportOptionsTest, Defaults) {
+  constexpr uint64_t k64MiB = 64ULL << 20;
+
+  const ParquetExportOptions defaults = HloOpMetaParquetExportOptions();
+  EXPECT_EQ(defaults.batch_size, 1024u);
+  EXPECT_EQ(defaults.max_row_group_rows, 262144u);
+  EXPECT_EQ(defaults.max_batch_bytes, k64MiB);
+  EXPECT_EQ(defaults.dictionary_page_size_limit, k64MiB);
+  EXPECT_TRUE(defaults.disable_statistics);
+  EXPECT_EQ(defaults.max_record_count, std::nullopt);
+  EXPECT_EQ(defaults.compression_type, std::nullopt);
+  EXPECT_EQ(defaults.compression_level, std::nullopt);
+}
+
+TEST(HloOpMetaParquetExportOptionsTest, BatchSizeAndRowGroupMapping) {
+  struct Case {
+    std::optional<uint32_t> in_batch;
+    std::optional<uint32_t> in_rg;
+    std::optional<uint32_t> out_batch;
+    std::optional<uint32_t> out_rg;
+  };
+  const std::vector<Case> cases = {
+      {std::nullopt, std::nullopt, 1024u, 262144u},
+      {0u, std::nullopt, 0u, std::nullopt},
+      {1u, std::nullopt, 1u, 1u},
+      {128u, std::nullopt, 128u, 128u},
+      {1024u, std::nullopt, 1024u, 1024u},
+      {2000u, std::nullopt, 1024u, 2000u},
+      {65536u, std::nullopt, 1024u, 65536u},
+      {std::nullopt, 0u, std::nullopt, 0u},
+      {std::nullopt, 50u, 50u, 50u},
+      {std::nullopt, 5000u, 1024u, 5000u},
+      {256u, 8192u, 256u, 8192u},
+      {4096u, 512u, 4096u, 512u},
+  };
+  auto format_opt = [](std::optional<uint32_t> value) {
+    return value.has_value() ? absl::StrCat(*value) : std::string("nullopt");
+  };
+  for (const Case& c : cases) {
+    SCOPED_TRACE(absl::StrCat("in_batch=", format_opt(c.in_batch),
+                              ", in_rg=", format_opt(c.in_rg)));
+    ParquetExportOptions base;
+    base.batch_size = c.in_batch;
+    base.max_row_group_rows = c.in_rg;
+    const ParquetExportOptions got = HloOpMetaParquetExportOptions(base);
+    EXPECT_EQ(got.batch_size, c.out_batch);
+    EXPECT_EQ(got.max_row_group_rows, c.out_rg);
+  }
+}
+
+TEST(HloOpMetaParquetExportOptionsTest, PreservesOverrides) {
+  ParquetExportOptions custom;
+  custom.max_record_count = 42;
+  custom.compression_type = arrow::Compression::ZSTD;
+  custom.compression_level = 3;
+  custom.max_batch_bytes = 16ULL << 20;
+  custom.dictionary_page_size_limit = 32ULL << 20;
+  custom.disable_statistics = false;
+  const ParquetExportOptions got = HloOpMetaParquetExportOptions(custom);
+  EXPECT_EQ(got.max_record_count, 42u);
+  EXPECT_EQ(got.compression_type, arrow::Compression::ZSTD);
+  EXPECT_EQ(got.compression_level, 3);
+  EXPECT_EQ(got.max_batch_bytes, 16ULL << 20);
+  EXPECT_EQ(got.dictionary_page_size_limit, 32ULL << 20);
+  EXPECT_TRUE(got.disable_statistics);
+}
+
+TEST(HloOpMetaParquetExportOptionsTest, RejectsZeroValues) {
+  // Zero batch_size or zero max_row_group_rows stays invalid and is rejected.
+  Schema schema;
+  const TypedFieldIndex<std::string> str_field =
+      schema.RegisterFieldName<std::string>("s");
+  const std::vector<ColumnSpec> columns = {ColumnSpec(str_field, "s")};
+  const std::string path =
+      absl::StrCat(testing::TempDir(), "/hlo_preset_invalid.parquet");
+  ParquetExportOptions zero_batch;
+  zero_batch.batch_size = 0;
+  EXPECT_THAT(ParquetRecordConsumer::Build(
+                  columns, path, HloOpMetaParquetExportOptions(zero_batch)),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+  ParquetExportOptions zero_rg;
+  zero_rg.max_row_group_rows = 0;
+  EXPECT_THAT(ParquetRecordConsumer::Build(
+                  columns, path, HloOpMetaParquetExportOptions(zero_rg)),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+  EXPECT_THAT(tsl::Env::Default()->FileExists(path),
+              StatusIs(absl::StatusCode::kNotFound));
+}
+
+TEST(HloOpMetaParquetExportOptionsTest,
+     BuildRoundTripDefaultAndReenabledStats) {
+  Schema schema;
+  const TypedFieldIndex<std::string> str_field =
+      schema.RegisterFieldName<std::string>("s");
+  const std::vector<ColumnSpec> columns = {ColumnSpec(str_field, "s")};
+
+  // Unmodified preset merges 1,025 rows across the 1,024-row batch boundary
+  // into a single row group with statistics disabled.
+  {
+    constexpr int kRows = 1025;
+    const std::string path =
+        absl::StrCat(testing::TempDir(), "/hlo_preset_default.parquet");
+    ASSERT_OK_AND_ASSIGN(ParquetRecordConsumer consumer,
+                         ParquetRecordConsumer::Build(
+                             columns, path, HloOpMetaParquetExportOptions()));
+    std::vector<std::optional<std::string>> expected;
+    expected.reserve(kRows);
+    for (int i = 0; i < kRows; ++i) {
+      std::string value = absl::StrCat("op_", i);
+      expected.push_back(value);
+      Record r;
+      r[str_field] = std::move(value);
+      EXPECT_THAT(consumer.Consume(r),
+                  IsOkAndHolds(Eq(StepControl::kContinue)));
+    }
+    ASSERT_OK(consumer.Finalize(ParseStatus::kComplete));
+    EXPECT_THAT(ReadRowGroupSizes(path), ElementsAre(kRows));
+
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<parquet::arrow::FileReader> reader,
+                         OpenParquetReader(path));
+    EXPECT_FALSE(reader->parquet_reader()
+                     ->metadata()
+                     ->RowGroup(0)
+                     ->ColumnChunk(0)
+                     ->is_stats_set());
+    ASSERT_OK_AND_ASSIGN(std::shared_ptr<arrow::Table> table,
+                         ReadParquetFile(path));
+    EXPECT_EQ(ReadOptionalStringColumn(*table, 0), expected);
+  }
+
+  // Clearing `disable_statistics` on the returned options writes statistics.
+  {
+    const std::string path =
+        absl::StrCat(testing::TempDir(), "/hlo_preset_stats.parquet");
+    ParquetExportOptions opts = HloOpMetaParquetExportOptions();
+    opts.disable_statistics = false;
+    ASSERT_OK_AND_ASSIGN(ParquetRecordConsumer consumer,
+                         ParquetRecordConsumer::Build(columns, path, opts));
+    for (absl::string_view value : {"a", "b"}) {
+      Record r;
+      r[str_field] = std::string(value);
+      EXPECT_THAT(consumer.Consume(r),
+                  IsOkAndHolds(Eq(StepControl::kContinue)));
+    }
+    ASSERT_OK(consumer.Finalize(ParseStatus::kComplete));
+
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<parquet::arrow::FileReader> reader,
+                         OpenParquetReader(path));
+    EXPECT_TRUE(reader->parquet_reader()
+                    ->metadata()
+                    ->RowGroup(0)
+                    ->ColumnChunk(0)
+                    ->is_stats_set());
+  }
+}
+
 }  // namespace
 }  // namespace xprof::events_db

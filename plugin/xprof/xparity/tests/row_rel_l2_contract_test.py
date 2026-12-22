@@ -93,6 +93,27 @@ def _cand_tree(inputs: Any) -> dict[str, np.ndarray]:
   }
 
 
+def _swap_two(values: np.ndarray) -> np.ndarray:
+  """Returns `values` with elements 9 and 10 swapped."""
+  out = values.copy()
+  out[[9, 10]] = out[[10, 9]]
+  return out
+
+
+def _ref_index_tree(inputs: Any) -> dict[str, np.ndarray]:
+  return {
+      "idx": np.arange(1000, dtype=np.int32),
+      "out": _ref_kernel(inputs),
+  }
+
+
+def _swapped_index_tree(inputs: Any) -> dict[str, np.ndarray]:
+  return {
+      "idx": _swap_two(np.arange(1000, dtype=np.int32)),
+      "out": _fp8_row_scaled_kernel(inputs),
+  }
+
+
 def _validate(
     candidate: Callable[..., Any],
     *,
@@ -243,6 +264,76 @@ class RowRelL2ContractTest(parameterized.TestCase):
             report.rel_l2_summary["worst_row_leaf"],
         ),
         (None, True, "['out']"),
+    )
+
+  def test_discrete_leaf_must_match_while_float_leaf_uses_rel_l2(self):
+    report = numerical_validator.validate_kernels(
+        _ref_index_tree,
+        _swapped_index_tree,
+        shapes=(256, 128),
+        dtype_str="float32",
+        regimes="normal",
+        contract=_ROW,
+        rel_l2_tol=5e-2,
+    )
+    leaves = _leaves(report.batch_results[0])
+    idx_row = _row(leaves["['idx']"])
+    self.assertEqual(
+        (
+            report.is_numerically_equivalent,
+            leaves["['idx']"].passed,
+            idx_row.reason,
+            leaves["['out']"].passed,
+            _row(leaves["['out']"]).passed,
+        ),
+        (
+            False,
+            False,
+            rel_l2.REASON_DISCRETE_MISMATCH,
+            True,
+            True,
+        ),
+    )
+    # The swap is far inside the relative L2 bounds, so only the exact-match
+    # rule fails it.
+    self.assertLess(idx_row.rel_l2, 1e-3)
+    self.assertIn("2 of 1000 elements", report.summary_message)
+
+  @parameterized.named_parameters(
+      ("int32", np.arange(1000, dtype=np.int32)),
+      ("bool", np.arange(1000) % 10 != 0),
+  )
+  def test_validate_arrays_discrete_mismatch_fails(self, ref: np.ndarray):
+    res = numerical_validator.validate_arrays(
+        _swap_two(ref), ref, dtype_str="float32", contract=_ROW, rel_l2_tol=0.1
+    )
+    row = _row(res)
+    self.assertLess(row.rel_l2, 0.1)
+    self.assertEqual(
+        (res.passed, row.passed, row.reason),
+        (False, False, rel_l2.REASON_DISCRETE_MISMATCH),
+    )
+
+  def test_validate_arrays_equal_discrete_output_passes(self):
+    ref = np.arange(1000, dtype=np.int32)
+    res = numerical_validator.validate_arrays(
+        ref.copy(), ref, dtype_str="int32", contract=_ROW, rel_l2_tol=5e-2
+    )
+    self.assertTrue(res.passed)
+    self.assertIsNone(_row(res).reason)
+
+  def test_validate_arrays_discrete_dtype_mismatch_fails(self):
+    ref = np.arange(1000, dtype=np.int32)
+    res = numerical_validator.validate_arrays(
+        ref.astype(np.int64),
+        ref,
+        dtype_str="int32",
+        contract=_ROW,
+        rel_l2_tol=5e-2,
+    )
+    self.assertEqual(
+        (res.passed, _row(res).reason),
+        (False, rel_l2.REASON_DTYPE_MISMATCH),
     )
 
   def test_validate_arrays(self):

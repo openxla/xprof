@@ -404,3 +404,146 @@ py_test(
         "@absl_py//absl/testing:parameterized",
     ],
 )
+
+py_test(
+    name = "formal_checks_test",
+    srcs = ["formal_checks_test.py"],
+    # type_checking = True,
+    deps = [
+        "//plugin/xprof/xparity/formal:api",
+        "//plugin/xprof/xparity/formal:findings",
+        "@absl_py//absl/testing:absltest",
+        "@absl_py//absl/testing:parameterized",
+    ],
+)
+
+py_test(
+    name = "formal_static_edge_test",
+    srcs = ["formal_static_edge_test.py"],
+    # type_checking = True,
+    deps = [
+        "//plugin/xprof/xparity/formal:api",
+        "//plugin/xprof/xparity/formal:findings",
+        "//plugin/xprof/xparity/formal:jaxpr_util",
+        "//plugin/xprof/xparity/formal:output_collision",
+        "//plugin/xprof/xparity/formal:precision_lint",
+        "//plugin/xprof/xparity/formal:precision_sources",
+        "@absl_py//absl/testing:absltest",
+        "@absl_py//absl/testing:parameterized",
+    ],
+)
+
+py_test(
+    name = "formal_precision_sources_test",
+    srcs = ["formal_precision_sources_test.py"],
+    # type_checking = True,
+    deps = [
+        "//plugin/xprof/xparity/formal:jaxpr_util",
+        "//plugin/xprof/xparity/formal:precision_sources",
+        "@absl_py//absl/testing:absltest",
+    ],
+)
+
+py_test(
+    name = "formal_interpret_sweep_rules_test",
+    size = "medium",
+    srcs = ["formal_interpret_sweep_rules_test.py"],
+    # type_checking = True,
+    deps = [
+        "//plugin/xprof/xparity/formal:api",
+        "//plugin/xprof/xparity/formal:findings",
+        "//plugin/xprof/xparity/formal:interpret_sweep",
+        "@absl_py//absl/testing:absltest",
+    ],
+)
+
+py_test(
+    name = "formal_interpret_sweep_test",
+    size = "medium",
+    srcs = ["formal_interpret_sweep_test.py"],
+    shard_count = 4,
+    # type_checking = True,
+    deps = [
+        "//plugin/xprof/xparity:xparity_cli_lib",
+        "//plugin/xprof/xparity/formal:api",
+        "//plugin/xprof/xparity/formal:findings",
+        "//plugin/xprof/xparity/formal:interpret_sweep",
+        "//plugin/xprof/xparity/formal:jaxpr_util",
+        "@absl_py//absl/testing:absltest",
+        "@absl_py//absl/testing:parameterized",
+    ],
+)
+
+py_test(
+    name = "formal_rounding_metamorphic_test",
+    size = "medium",
+    srcs = ["formal_rounding_metamorphic_test.py"],
+    # type_checking = True,
+    deps = [
+        "//plugin/xprof/xparity/formal:api",
+        "//plugin/xprof/xparity/formal:findings",
+        "//plugin/xprof/xparity/formal:kernel_run",
+        "//plugin/xprof/xparity/formal:metamorphic",
+        "//plugin/xprof/xparity/formal:rounding_bound",
+        "@absl_py//absl/testing:absltest",
+        "@absl_py//absl/testing:parameterized",
+    ],
+)
+
+py_test(
+    name = "formal_cli_test",
+    srcs = ["formal_cli_test.py"],
+    # type_checking = True,
+    deps = [
+        "//plugin/xprof/xparity:xparity_cli_lib",
+        "//plugin/xprof/xparity/formal:api",
+        "//plugin/xprof/xparity/formal:findings",
+        "//plugin/xprof/xparity/formal:formal_cli",
+        "@absl_py//absl/testing:absltest",
+    ],
+)
+
+py_test(
+    name = "formal_framework_test",
+    srcs = ["formal_framework_test.py"],
+    # type_checking = True,
+    deps = [
+        "//plugin/xprof/xparity/formal:api",
+        "//plugin/xprof/xparity/formal:findings",
+        "//plugin/xprof/xparity/formal:jaxpr_util",
+        "//plugin/xprof/xparity/formal:kernel_loader",
+        "@absl_py//absl/testing:absltest",
+        "@absl_py//absl/testing:parameterized",
+    ],
+)
+
+py_test(
+    name = "formal_rounding_bound_edge_test",
+    size = "medium",
+    srcs = ["formal_rounding_bound_edge_test.py"],
+    # type_checking = True,
+    deps = [
+        "//plugin/xprof/xparity/formal:findings",
+        "//plugin/xprof/xparity/formal:jaxpr_eval",
+        "//plugin/xprof/xparity/formal:jaxpr_util",
+        "//plugin/xprof/xparity/formal:kernel_run",
+        "//plugin/xprof/xparity/formal:rounding_bound",
+        "@absl_py//absl/testing:absltest",
+        "@absl_py//absl/testing:parameterized",
+    ],
+)
+
+py_test(
+    name = "formal_metamorphic_edge_test",
+    size = "medium",
+    srcs = ["formal_metamorphic_edge_test.py"],
+    # type_checking = True,
+    deps = [
+        "//plugin/xprof/xparity/formal:findings",
+        "//plugin/xprof/xparity/formal:jaxpr_eval",
+        "//plugin/xprof/xparity/formal:kernel_run",
+        "//plugin/xprof/xparity/formal:metamorphic",
+        "@absl_py//absl/testing:absltest",
+        "@absl_py//absl/testing:parameterized",
+    ],
+)

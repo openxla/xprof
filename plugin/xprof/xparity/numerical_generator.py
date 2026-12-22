@@ -372,8 +372,33 @@ def generate_cancellation_tensor(
     dtype_str: str = "bfloat16",
     reduction_axis: int = -1,
     epsilon: float = 0.1,
+    seed: int | None = None,
 ) -> np.ndarray:
-  """Generates structured cancellation pairs scaled safely for dtype."""
+  """Generates structured cancellation pairs scaled safely for dtype.
+
+  Adjacent elements along `reduction_axis` form pairs (a, -a + eps), so each
+  pair sums to a small residual eps of at least 2 ULP of the largest value.
+
+  Args:
+    shape: Output shape. The `reduction_axis` dimension must be even.
+    dtype_str: Any dtype spelling accepted by `resolve_dtype`.
+    reduction_axis: Axis along which the pairs alternate.
+    epsilon: Requested pair residual, raised to at least 2 ULP.
+    seed: If None, every pair is (L, -L + eps) for one large value L. If set,
+      each pair draws its own magnitude m in [max(L / 2, 2 * eps), L] (L when 2
+      * eps > L) and its order, as (m, -(m - eps)) or (-(m - eps), m). So
+      tensors with different seeds differ, and the two elements of every pair
+      have opposite signs and sum to eps.
+
+  Returns:
+    The tensor in the dtype of `dtype_str`.
+
+  Raises:
+    IndexError: If `reduction_axis` is out of bounds for `shape`.
+    ValueError: If the `reduction_axis` dimension is odd, or if `seed` is set
+      and `epsilon` is so large that a pair would not have opposite signs.
+    KeyError: If `dtype_str` is not a supported float dtype.
+  """
   if reduction_axis < -len(shape) or reduction_axis >= len(shape):
     raise IndexError(
         f"reduction_axis {reduction_axis} out of bounds for shape {shape}"
@@ -411,6 +436,33 @@ def generate_cancellation_tensor(
 
   arr[tuple(slices_even)] = large_val
   arr[tuple(slices_odd)] = -large_val + effective_eps
+  if seed is not None:
+    rng = np.random.default_rng(seed)
+    pair_shape = arr[tuple(slices_even)].shape
+    # m >= 2 * eps keeps m - eps >= eps > 0, so both elements of a pair have
+    # opposite signs. Rounding m to the target dtype first makes m - eps exact
+    # when eps is the 2-ULP floor (the 8- and 16-bit dtypes); for float32 the
+    # residual is eps up to float32 rounding.
+    low = min(1.0, max(0.5, 2.0 * effective_eps / large_val))
+    large = (
+        (rng.uniform(low, 1.0, size=pair_shape) * large_val)
+        .astype(profile.numpy_dtype)
+        .astype(np.float32)
+    )
+    small = (
+        (large - effective_eps).astype(profile.numpy_dtype).astype(np.float32)
+    )
+    if not np.isfinite(effective_eps) or (
+        small.size and not np.all(small > 0.0)
+    ):
+      raise ValueError(
+          f"epsilon {epsilon} gives a pair residual {effective_eps} that is"
+          f" not below the pair magnitude {large_val} in {dtype_str}."
+      )
+    # A pair is (m, -(m - eps)) or (-(m - eps), m); both sum to +eps.
+    flip = rng.uniform(size=pair_shape) < 0.5
+    arr[tuple(slices_even)] = np.where(flip, -small, large)
+    arr[tuple(slices_odd)] = np.where(flip, large, -small)
   return arr.astype(profile.numpy_dtype)
 
 
@@ -418,8 +470,28 @@ def generate_boundary_probe_tensor(
     shape: _Sequence[int],
     dtype_str: str = "bfloat16",
     tile_stride: int = 128,
+    rotation: int = 0,
 ) -> np.ndarray:
-  """Generates boundary probes distributed across TPU VMEM tile strides."""
+  """Generates boundary probes distributed across TPU VMEM tile strides.
+
+  Probe k sits at flat offset k of every block of `num_probes * tile_stride`
+  elements; every other element is zero.
+
+  Args:
+    shape: Output shape.
+    dtype_str: Any dtype spelling accepted by `resolve_dtype`.
+    tile_stride: Tile stride in elements.
+    rotation: Rotates which probe value sits at each offset, and negates the
+      probes on every odd full turn. 0 keeps the default layout. Different
+      rotations below `2 * num_probes` give different tensors with the same
+      probe positions.
+
+  Returns:
+    The tensor in the dtype of `dtype_str`.
+
+  Raises:
+    KeyError: If `dtype_str` is not a supported float dtype.
+  """
   dtype_str = resolve_dtype(dtype_str)
   if dtype_str not in PROFILES:
     raise KeyError(
@@ -441,6 +513,10 @@ def generate_boundary_probe_tensor(
     probes = [1e4, -1e4, profile.min_normal, profile.min_subnormal, 0.0]
 
   total_size = int(np.prod(shape))
+  turns, shift = divmod(rotation, len(probes))
+  probes = probes[shift:] + probes[:shift]
+  if turns % 2:
+    probes = [-p for p in probes]
   arr = np.zeros(total_size, dtype=np.float32)
   for idx, p in enumerate(probes):
     arr[idx :: (len(probes) * tile_stride)] = p
@@ -1015,7 +1091,7 @@ def _generate_procedural_suite(
     suite = []
     # 1. Causal mask batch (default / normal regime)
     causal_tensors = []
-    for s in shapes:
+    for i, s in enumerate(shapes):
       if len(s) >= 2:
         causal_tensors.append(
             _convert(
@@ -1032,7 +1108,7 @@ def _generate_procedural_suite(
                     mask_type="bernoulli",
                     density=0.5,
                     dtype_str="bool",
-                    seed=seed,
+                    seed=seed + i,
                 )
             )
         )
@@ -1246,16 +1322,24 @@ def _generate_procedural_suite(
   })
 
   cancellation_tensors = []
-  for s in shapes:
+  for i, s in enumerate(shapes):
     if not s or s[-1] % 2 != 0:
       cancellation_tensors.append(
           _convert(
-              generate_student_t_tensor(s, dtype_str, df=2.5, seed=seed + 999)
+              generate_student_t_tensor(
+                  s, dtype_str, df=2.5, seed=seed + 999 + i
+              )
           )
       )
     else:
+      # The first argument keeps the fixed pattern; later arguments draw their
+      # own pairs, so a kernel such as x - y does not see x == y.
       cancellation_tensors.append(
-          _convert(generate_cancellation_tensor(s, dtype_str))
+          _convert(
+              generate_cancellation_tensor(
+                  s, dtype_str, seed=None if i == 0 else seed + 900 + i
+              )
+          )
       )
   suite.append({
       "name": "cancellation_pairs",
@@ -1265,7 +1349,8 @@ def _generate_procedural_suite(
   })
 
   boundary_tensors = [
-      _convert(generate_boundary_probe_tensor(s, dtype_str)) for s in shapes
+      _convert(generate_boundary_probe_tensor(s, dtype_str, rotation=i))
+      for i, s in enumerate(shapes)
   ]
   suite.append({
       "name": "boundary_probes",

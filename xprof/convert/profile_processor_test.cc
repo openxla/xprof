@@ -28,6 +28,7 @@ limitations under the License.
 #include "testing/base/public/benchmark.h"
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
+#include "absl/base/thread_annotations.h"
 #include "absl/cleanup/cleanup.h"
 #include "absl/flags/declare.h"
 #include "absl/flags/flag.h"
@@ -35,12 +36,16 @@ limitations under the License.
 #include "absl/log/check.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
+#include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
+#include "absl/synchronization/mutex.h"
 #include "grpcpp/security/server_credentials.h"
 #include "grpcpp/server.h"
 #include "grpcpp/server_builder.h"
 #include "grpcpp/server_context.h"
 #include "grpcpp/support/status.h"
+#include "riegeli/bytes/string_writer.h"
+#include "riegeli/records/record_writer.h"
 #include "xla/tsl/platform/env.h"
 #include "xla/tsl/profiler/utils/xplane_schema.h"
 #include "tsl/profiler/protobuf/xplane.pb.h"
@@ -54,6 +59,7 @@ limitations under the License.
 #include "plugin/xprof/protobuf/trace_events_old.pb.h"
 #include "plugin/xprof/protobuf/worker_service.grpc.pb.h"
 #include "plugin/xprof/worker/stub_factory.h"
+#include "plugin/xprof/worker/worker_service.h"
 
 ABSL_DECLARE_FLAG(bool, enable_unified_xprof);
 
@@ -66,8 +72,10 @@ using ::tensorflow::profiler::SessionSnapshot;
 using ::tensorflow::profiler::StoredDataType;
 using ::tensorflow::profiler::ToolOptions;
 using ::tensorflow::profiler::XSpace;
+using ::testing::HasSubstr;
 using ::testing::IsEmpty;
 using ::testing::Not;
+using ::testing::UnorderedElementsAre;
 using ::testing::status::StatusIs;
 
 using GetDummySerializedProtoFn = std::function<std::string()>;
@@ -385,6 +393,146 @@ TEST(WorkerFallbackTest, FallsBackToLocalProcessingWhenWorkerUnavailable) {
                      .ok());
     expected_calls += 2;
     EXPECT_EQ(service.calls.load(std::memory_order_relaxed), expected_calls);
+  }
+}
+
+class RecordingWorkerService final
+    : public ::xprof::pywrap::grpc::XprofAnalysisWorkerService::Service {
+ public:
+  RecordingWorkerService(int max_concurrent_requests,
+                         absl::string_view allowed_root_dir)
+      : delegate_(max_concurrent_requests, allowed_root_dir) {}
+
+  ::grpc::Status GetProfileData(
+      ::grpc::ServerContext* context,
+      const ::xprof::pywrap::WorkerProfileDataRequest* request,
+      ::xprof::pywrap::WorkerProfileDataResponse* response) override {
+    if (request != nullptr) {
+      absl::MutexLock lock(mu_);
+      requested_session_ids_.push_back(request->origin_request().session_id());
+    }
+    return delegate_.GetProfileData(context, request, response);
+  }
+
+  std::vector<std::string> TakeRequestedSessionIds() {
+    absl::MutexLock lock(mu_);
+    std::vector<std::string> ids;
+    ids.swap(requested_session_ids_);
+    return ids;
+  }
+
+ private:
+  ::xprof::profiler::ProfileWorkerServiceImpl delegate_;
+  absl::Mutex mu_;
+  std::vector<std::string> requested_session_ids_ ABSL_GUARDED_BY(mu_);
+};
+
+XSpace CreateTraceEventXSpace(absl::string_view event_name) {
+  XSpace space;
+  tensorflow::profiler::XPlane* plane = space.add_planes();
+  plane->set_name(tsl::profiler::kHostThreadsPlaneName);
+  tensorflow::profiler::XEventMetadata& metadata =
+      (*plane->mutable_event_metadata())[1];
+  metadata.set_id(1);
+  metadata.set_name(std::string(event_name));
+  tensorflow::profiler::XLine* line = plane->add_lines();
+  line->set_id(1);
+  line->set_name("worker_test_thread");
+  tensorflow::profiler::XEvent* event = line->add_events();
+  event->set_metadata_id(1);
+  event->set_offset_ps(1000000000);
+  event->set_duration_ps(100000000);
+  return space;
+}
+
+TEST(WorkerHostlessXplaneTest,
+     ProcessesMixedNamedAndHostlessSessionsWithWorkerService) {
+  std::string base_dir =
+      file::JoinPath(testing::TempDir(), "worker_mixed_hostless_test");
+  ASSERT_OK(file::RecursivelyCreateDir(base_dir, file::Defaults()));
+  auto dir_cleanup = absl::MakeCleanup([&base_dir] {
+    file::RecursivelyDelete(base_dir, file::Defaults()).IgnoreError();
+  });
+
+  RecordingWorkerService service(/*max_concurrent_requests=*/2, base_dir);
+  ::grpc::ServerBuilder builder;
+  int port = 0;
+  builder.AddListeningPort("localhost:0", ::grpc::InsecureServerCredentials(),
+                           &port);
+  builder.RegisterService(&service);
+  std::unique_ptr<::grpc::Server> server = builder.BuildAndStart();
+  ASSERT_NE(server, nullptr);
+  auto server_cleanup = absl::MakeCleanup([&server] {
+    server->Shutdown();
+    server->Wait();
+  });
+
+  ::xprof::profiler::internal::ResetStubsForTesting();
+  ::xprof::profiler::InitializeStubs("localhost:" + std::to_string(port));
+  auto stub_cleanup = absl::MakeCleanup(
+      [] { ::xprof::profiler::internal::ResetStubsForTesting(); });
+
+  struct HostlessVariant {
+    absl::string_view subdir;
+    absl::string_view filename;
+    bool is_riegeli;
+  };
+  const HostlessVariant kVariants[] = {
+      {"bare_pb", "xplane.pb", false},
+      {"dot_pb", ".xplane.pb", false},
+      {"bare_riegeli", "xplane.riegeli", true},
+      {"dot_riegeli", ".xplane.riegeli", true},
+  };
+
+  for (const HostlessVariant& variant : kVariants) {
+    SCOPED_TRACE(absl::StrCat("hostless=", variant.filename));
+    std::string run_dir = file::JoinPath(base_dir, variant.subdir);
+    ASSERT_OK(file::RecursivelyCreateDir(run_dir, file::Defaults()));
+
+    std::string named_path = file::JoinPath(run_dir, "host0.xplane.pb");
+    std::string hostless_path = file::JoinPath(run_dir, variant.filename);
+
+    ASSERT_OK(xprof::WriteBinaryProto(
+        named_path, CreateTraceEventXSpace("NamedHostWorkerEvent")));
+    XSpace hostless_space = CreateTraceEventXSpace("HostlessWorkerEvent");
+    if (variant.is_riegeli) {
+      std::string contents;
+      {
+        riegeli::RecordWriter<riegeli::StringWriter<>> writer{
+            riegeli::StringWriter<>(&contents)};
+        ASSERT_TRUE(writer.WriteRecord(hostless_space));
+        ASSERT_TRUE(writer.Close()) << writer.status();
+      }
+      ASSERT_OK(
+          tsl::WriteStringToFile(tsl::Env::Default(), hostless_path, contents));
+    } else {
+      ASSERT_OK(xprof::WriteBinaryProto(hostless_path, hostless_space));
+    }
+
+    ASSERT_OK_AND_ASSIGN(
+        SessionSnapshot session_snapshot,
+        SessionSnapshot::Create({named_path, hostless_path}, std::nullopt));
+
+    ASSERT_OK_AND_ASSIGN(std::string trace_data,
+                         ConvertMultiXSpacesToToolDataWithProfileProcessor(
+                             session_snapshot, "trace_viewer@", ToolOptions()));
+    EXPECT_THAT(service.TakeRequestedSessionIds(),
+                UnorderedElementsAre(named_path, hostless_path));
+    EXPECT_THAT(trace_data, HasSubstr("NamedHostWorkerEvent"));
+    EXPECT_THAT(trace_data, HasSubstr("HostlessWorkerEvent"));
+
+    for (bool enable_unified : {false, true}) {
+      absl::FlagSaver flag_saver;
+      absl::SetFlag(&FLAGS_enable_unified_xprof, enable_unified);
+      ASSERT_OK(session_snapshot.ClearCacheFiles());
+      ASSERT_OK_AND_ASSIGN(
+          std::string overview_data,
+          ConvertMultiXSpacesToToolDataWithProfileProcessor(
+              session_snapshot, "overview_page", ToolOptions()));
+      EXPECT_THAT(service.TakeRequestedSessionIds(),
+                  UnorderedElementsAre(named_path, hostless_path));
+      EXPECT_THAT(overview_data, Not(IsEmpty()));
+    }
   }
 }
 

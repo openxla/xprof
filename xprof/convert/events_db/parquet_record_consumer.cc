@@ -12,6 +12,7 @@ limitations under the License.
 
 #include "xprof/convert/events_db/parquet_record_consumer.h"
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cstddef>
@@ -107,6 +108,12 @@ absl::Status ValidateLimits(const internal::ParquetWriteLimits& limits) {
         "max_dictionary_page_size_limit + dict_slack_bytes must be less than "
         "max_dict_encoded_bytes.");
   }
+  if (limits.max_row_group_buffered_bytes == 0 ||
+      limits.max_row_group_buffered_bytes >
+          static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
+    return absl::InvalidArgumentError(
+        "max_row_group_buffered_bytes must be in [1, int64_t::max].");
+  }
   return absl::OkStatus();
 }
 
@@ -138,6 +145,13 @@ absl::Status ValidateOptions(const ParquetExportOptions& options,
         "dictionary_page_size_limit (", effective_dict_limit,
         ") exceeds maximum (", limits.max_dictionary_page_size_limit, ")."));
   }
+  if (options.max_row_group_rows.has_value() &&
+      (*options.max_row_group_rows == 0 ||
+       *options.max_row_group_rows >
+           static_cast<uint32_t>(std::numeric_limits<int32_t>::max()))) {
+    return absl::InvalidArgumentError(
+        "max_row_group_rows must be in [1, int32_t::max].");
+  }
   return absl::OkStatus();
 }
 
@@ -146,12 +160,11 @@ uint64_t EncodedStringArrayBytes(const arrow::StringArray& array) {
          static_cast<uint64_t>(array.length()) * sizeof(uint32_t);
 }
 
-// Rejects batches whose encoded variable-length or list column bytes exceed
-// `max_encoded_bytes`, preventing signed 32-bit overflow in Parquet's
-// dictionary encoder when writing a single batch per row group.
-absl::Status ValidateDefaultBatchForDictEncoder(
-    absl::Span<const std::shared_ptr<arrow::Array>> arrays,
-    uint64_t max_encoded_bytes) {
+// Returns the maximum total (non-deduplicated) Parquet-encoded byte count
+// across variable-length and fixed-width list columns in `arrays`.
+uint64_t MaxEncodedColumnBytes(
+    absl::Span<const std::shared_ptr<arrow::Array>> arrays) {
+  uint64_t max_bytes = 0;
   for (const std::shared_ptr<arrow::Array>& array : arrays) {
     const arrow::Array* values = array.get();
     if (array->type_id() == arrow::Type::LIST) {
@@ -167,12 +180,23 @@ absl::Status ValidateDefaultBatchForDictEncoder(
                         static_cast<uint64_t>(width);
       }
     }
-    if (encoded_bytes > max_encoded_bytes) {
-      return absl::ResourceExhaustedError(absl::StrCat(
-          "Batch column encoded size (", encoded_bytes,
-          " bytes) exceeds Parquet dictionary encoder limit (",
-          max_encoded_bytes, " bytes); use a smaller batch_size."));
-    }
+    max_bytes = std::max(max_bytes, encoded_bytes);
+  }
+  return max_bytes;
+}
+
+// Rejects batches whose encoded variable-length or list column bytes exceed
+// `max_encoded_bytes`, keeping Parquet's 32-bit dictionary encoder counter in
+// range when writing a single batch per row group.
+absl::Status ValidateDefaultBatchForDictEncoder(
+    absl::Span<const std::shared_ptr<arrow::Array>> arrays,
+    uint64_t max_encoded_bytes) {
+  const uint64_t encoded_bytes = MaxEncodedColumnBytes(arrays);
+  if (encoded_bytes > max_encoded_bytes) {
+    return absl::ResourceExhaustedError(
+        absl::StrCat("Batch column encoded size (", encoded_bytes,
+                     " bytes) exceeds Parquet dictionary encoder limit (",
+                     max_encoded_bytes, " bytes); use a smaller batch_size."));
   }
   return absl::OkStatus();
 }
@@ -276,13 +300,18 @@ struct Batch {
 
   absl::StatusOr<std::vector<std::shared_ptr<arrow::Array>>> ToArrowArrays(
       uint32_t count) const {
+    return ToArrowArrays(0, count);
+  }
+
+  absl::StatusOr<std::vector<std::shared_ptr<arrow::Array>>> ToArrowArrays(
+      uint32_t offset, uint32_t count) const {
     std::vector<std::shared_ptr<arrow::Array>> arrays(num_columns);
     absl::Status status = absl::OkStatus();
     auto convert_bucket = [&](const auto& cols) {
       for (const auto& entry : cols) {
         if (!status.ok()) return;
         absl::StatusOr<std::shared_ptr<arrow::Array>> array =
-            entry.column.ToArrowArray(count);
+            entry.column.ToArrowArraySlice(offset, count);
         if (array.ok()) {
           arrays[entry.output_pos] = std::move(*array);
         } else {
@@ -314,16 +343,22 @@ struct ParquetRecordConsumer::Impl {
   Impl(absl::Span<const ColumnSpec> columns, absl::string_view file_path,
        std::unique_ptr<tensorflow::profiler::Executor> executor,
        ParquetExportOptions options, uint64_t max_default_dict_bytes,
+       uint64_t max_row_group_buffered_bytes,
        std::shared_ptr<arrow::Schema> arrow_schema,
        std::shared_ptr<internal::TslArrowOutputStream> outfile,
+       std::unique_ptr<arrow::ProxyMemoryPool> writer_pool,
        std::unique_ptr<parquet::arrow::FileWriter> file_writer)
       : file_path(file_path),
         options(std::move(options)),
         batch_size(this->options.batch_size.value_or(1 << 16)),
+        use_buffered_row_groups(this->options.max_row_group_rows.has_value()),
+        effective_max_rg_rows(this->options.max_row_group_rows.value_or(0)),
         max_default_dict_bytes(max_default_dict_bytes),
+        max_row_group_buffered_bytes(max_row_group_buffered_bytes),
         executor(std::move(executor)),
         arrow_schema(std::move(arrow_schema)),
         outfile(std::move(outfile)),
+        writer_pool(std::move(writer_pool)),
         file_writer(std::move(file_writer)),
         batches{Batch(columns, batch_size), Batch(columns, batch_size)} {}
 
@@ -420,6 +455,79 @@ struct ParquetRecordConsumer::Impl {
     }
   }
 
+  void WriteBatchBuffered(Batch& batch, uint32_t ready_count) {
+    if (failed.load(std::memory_order_relaxed)) return;
+    // After any failure, never call `file_writer` again except `Close()` in
+    // `Finalize`, because `WriteRecordBatch` calls `num_rows()` outside Arrow's
+    // exception wrapper and throws on mismatched column row counts.
+    auto record_failure = [&](absl::Status status) {
+      write_status = std::move(status);
+      failed.store(true, std::memory_order_release);
+    };
+    auto open_new_row_group = [&]() -> bool {
+      if (absl::Status status =
+              internal::ToAbslStatus(file_writer->NewBufferedRowGroup());
+          !status.ok()) {
+        record_failure(std::move(status));
+        return false;
+      }
+      has_open_buffered_rg = true;
+      pending_new_row_group = false;
+      rg_rows = 0;
+      rg_encoded_bytes = 0;
+      rg_baseline_bytes = writer_pool->bytes_allocated();
+      return true;
+    };
+    uint32_t start = 0;
+    while (start < ready_count) {
+      if (!has_open_buffered_rg || (pending_new_row_group && rg_rows > 0)) {
+        if (!open_new_row_group()) break;
+      }
+      const uint32_t slice_rows =
+          std::min(ready_count - start, effective_max_rg_rows - rg_rows);
+      absl::StatusOr<std::vector<std::shared_ptr<arrow::Array>>> arrays =
+          batch.ToArrowArrays(start, slice_rows);
+      if (!arrays.ok()) {
+        record_failure(arrays.status());
+        break;
+      }
+      if (absl::Status status = ValidateDefaultBatchForDictEncoder(
+              *arrays, max_default_dict_bytes);
+          !status.ok()) {
+        record_failure(std::move(status));
+        break;
+      }
+      const uint64_t slice_encoded_bytes = MaxEncodedColumnBytes(*arrays);
+      // Conservatively rotate before writing when cumulative encoded bytes
+      // would exceed `max_default_dict_bytes`, keeping dictionary-encoded byte
+      // counts within Parquet's 32-bit `int32_t` limit across slices.
+      if (rg_rows > 0 &&
+          slice_encoded_bytes > max_default_dict_bytes - rg_encoded_bytes) {
+        if (!open_new_row_group()) break;
+      }
+      const std::shared_ptr<arrow::RecordBatch> record_batch =
+          arrow::RecordBatch::Make(arrow_schema, slice_rows,
+                                   std::move(*arrays));
+      if (absl::Status status = internal::ToAbslStatus(
+              file_writer->WriteRecordBatch(*record_batch));
+          !status.ok()) {
+        record_failure(std::move(status));
+        break;
+      }
+      rg_rows += slice_rows;
+      rg_encoded_bytes += slice_encoded_bytes;
+      const int64_t rg_delta = std::max<int64_t>(
+          0, writer_pool->bytes_allocated() - rg_baseline_bytes);
+      if (rg_rows >= effective_max_rg_rows ||
+          static_cast<uint64_t>(rg_delta) >= max_row_group_buffered_bytes) {
+        // Defer `NewBufferedRowGroup()` until the next slice so closing after
+        // the last batch never emits a trailing zero-row group.
+        pending_new_row_group = true;
+      }
+      start += slice_rows;
+    }
+  }
+
   void WriteBatch(Batch& batch) {
     // At most one thread is executing this code at a time.
     //
@@ -428,7 +536,9 @@ struct ParquetRecordConsumer::Impl {
     // previous writes to the batch columns.
     const uint32_t ready_count =
         batch.ready_count.load(std::memory_order_acquire);
-    if (!failed.load(std::memory_order_relaxed)) {
+    if (use_buffered_row_groups) {
+      WriteBatchBuffered(batch, ready_count);
+    } else if (!failed.load(std::memory_order_relaxed)) {
       absl::StatusOr<std::vector<std::shared_ptr<arrow::Array>>> arrays =
           batch.ToArrowArrays(ready_count);
       if (arrays.ok()) {
@@ -457,11 +567,24 @@ struct ParquetRecordConsumer::Impl {
   const std::string file_path;
   const ParquetExportOptions options;
   const uint32_t batch_size;
+  const bool use_buffered_row_groups;
+  const uint32_t effective_max_rg_rows;
   const uint64_t max_default_dict_bytes;
+  const uint64_t max_row_group_buffered_bytes;
   const std::unique_ptr<tensorflow::profiler::Executor> executor;
   const std::shared_ptr<arrow::Schema> arrow_schema;
   const std::shared_ptr<internal::TslArrowOutputStream> outfile;
+  // Declared before `file_writer` so `file_writer` releases all row-group
+  // allocations before `writer_pool` is destroyed.
+  const std::unique_ptr<arrow::ProxyMemoryPool> writer_pool;
   const std::unique_ptr<parquet::arrow::FileWriter> file_writer;
+
+  // Writer-thread-only buffered row-group state.
+  bool has_open_buffered_rg = false;
+  bool pending_new_row_group = false;
+  uint32_t rg_rows = 0;
+  uint64_t rg_encoded_bytes = 0;
+  int64_t rg_baseline_bytes = 0;
 
   std::array<Batch, 2> batches;
   std::atomic<uint64_t> record_count{0};
@@ -511,6 +634,11 @@ absl::StatusOr<ParquetRecordConsumer> BuildParquetRecordConsumerWithLimits(
   }
   TF_ASSIGN_OR_RETURN(std::shared_ptr<TslArrowOutputStream> outfile,
                       TslArrowOutputStream::Open(file_path));
+  // Declare `writer_pool` before `builder`, `writer_properties`, and
+  // `file_writer` so any early return destroys the writer before its pool.
+  // Attach `writer_pool` only to `builder` (not `FileWriter::Open`) so
+  // persistent Arrow write-context scratch buffers do not skew row-group size.
+  std::unique_ptr<arrow::ProxyMemoryPool> writer_pool;
   parquet::WriterProperties::Builder builder;
   if (options.compression_type.has_value()) {
     builder.compression(*options.compression_type);
@@ -528,6 +656,13 @@ absl::StatusOr<ParquetRecordConsumer> BuildParquetRecordConsumerWithLimits(
     builder.disable_write_page_index();
     builder.set_size_statistics_level(parquet::SizeStatisticsLevel::None);
   }
+  if (options.max_row_group_rows.has_value()) {
+    writer_pool =
+        std::make_unique<arrow::ProxyMemoryPool>(arrow::default_memory_pool());
+    builder.memory_pool(writer_pool.get());
+    builder.max_row_group_length(
+        static_cast<int64_t>(*options.max_row_group_rows));
+  }
   std::shared_ptr<parquet::WriterProperties> writer_properties =
       builder.build();
   TF_ASSIGN_OR_RETURN(std::unique_ptr<parquet::arrow::FileWriter> file_writer,
@@ -538,7 +673,8 @@ absl::StatusOr<ParquetRecordConsumer> BuildParquetRecordConsumerWithLimits(
       limits.max_dict_encoded_bytes - limits.dict_slack_bytes;
   return ParquetRecordConsumer(std::make_unique<ParquetRecordConsumer::Impl>(
       columns, file_path, std::move(executor), std::move(options),
-      max_default_dict_bytes, std::move(arrow_schema), std::move(outfile),
+      max_default_dict_bytes, limits.max_row_group_buffered_bytes,
+      std::move(arrow_schema), std::move(outfile), std::move(writer_pool),
       std::move(file_writer)));
 }
 

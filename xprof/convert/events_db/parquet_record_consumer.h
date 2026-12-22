@@ -69,6 +69,19 @@ struct ParquetExportOptions {
   // and size statistics across all columns. When `false` (default), keeps
   // Parquet's default settings.
   bool disable_statistics = false;
+
+  // Maximum rows per Parquet row group. When set, batches are written into
+  // buffered row groups that can span multiple batches and rotate when either
+  // this row count or the internal buffered-memory threshold is reached. When
+  // unset, each batch is written as its own unbuffered row group. Must be in
+  // `[1, INT32_MAX]` if set.
+  //
+  // Note: buffered row groups conservatively rotate whenever cumulative
+  // encoded bytes for string or list columns would exceed the per-batch
+  // dictionary-encoder limit, keeping dictionary-encoded byte counts within
+  // Parquet's 32-bit `int32_t` limit across slices. Fine-grained slicing and
+  // cross-batch list guards are added in a follow-up change.
+  std::optional<uint32_t> max_row_group_rows = std::nullopt;
 };
 
 class ParquetRecordConsumer;
@@ -84,6 +97,7 @@ struct ParquetWriteLimits {
   uint64_t dict_slack_bytes = 1024;
   uint64_t max_dict_encoded_bytes =
       static_cast<uint64_t>(std::numeric_limits<int32_t>::max());
+  uint64_t max_row_group_buffered_bytes = 256ULL << 20;
 };
 
 // Same as `ParquetRecordConsumer::Build(columns, ...)`, using caller-supplied

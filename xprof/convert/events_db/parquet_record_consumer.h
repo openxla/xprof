@@ -70,13 +70,25 @@ struct ParquetExportOptions {
   // Parquet's default settings.
   bool disable_statistics = false;
 
-  // Maximum rows per Parquet row group. When set, batches are written into
-  // buffered row groups that can span multiple batches and rotate when either
-  // this row count, the internal buffered-memory threshold, or a 32-bit
-  // slice/row-group encoding guard is reached. When unset, each batch is
-  // written as its own unbuffered row group. Must be in `[1, INT32_MAX]` if
-  // set.
+  // Maximum rows per Parquet row group. Setting this or `max_batch_bytes`
+  // enables streaming mode (buffered row groups spanning multiple batches,
+  // rotating when this row count, the internal buffered-memory threshold, or a
+  // 32-bit slice/row-group encoding guard is reached). When both are unset,
+  // default mode writes each batch as its own unbuffered row group via the
+  // lock-free ingestion path. Must be in `[1, INT32_MAX]` if set; defaults to
+  // Parquet's `DEFAULT_MAX_ROW_GROUP_LENGTH` (1,048,576) in streaming mode when
+  // only `max_batch_bytes` is set.
   std::optional<uint32_t> max_row_group_rows = std::nullopt;
+
+  // Approximate cap (in bytes) on variable-length payload (strings and vector
+  // elements, including 4-byte Parquet byte-array length prefixes) buffered in
+  // an active batch. Setting this or `max_row_group_rows` enables streaming
+  // mode (post-seal byte-budgeted ingestion, buffered row groups, slice and
+  // row-group encoding guards, and per-batch buffer release). A batch is sealed
+  // after adding the record that reaches or exceeds the limit, so it may exceed
+  // `max_batch_bytes` by at most one record. Must be positive if set; defaults
+  // to 64 MiB in streaming mode when only `max_row_group_rows` is set.
+  std::optional<uint64_t> max_batch_bytes = std::nullopt;
 };
 
 class ParquetRecordConsumer;
@@ -104,6 +116,7 @@ struct ParquetWriteLimits {
   uint64_t dict_slack_bytes = 1024;
   uint64_t max_dict_encoded_bytes =
       static_cast<uint64_t>(std::numeric_limits<int32_t>::max());
+  uint64_t default_streaming_max_batch_bytes = 64ULL << 20;
 };
 
 // Same as `ParquetRecordConsumer::Build(columns, ...)`, using caller-supplied
@@ -172,13 +185,17 @@ class ParquetRecordConsumer {
   ParquetRecordConsumer& operator=(ParquetRecordConsumer&&);
 
   // Appends a record to the in-memory batch. Flushes to Parquet when
-  // `batch_size` is reached. If a batch's total (non-deduplicated) encoded
-  // bytes for any string or list column exceed about 2 GiB (including 4-byte
-  // string length prefixes), writing fails asynchronously with
-  // `ResourceExhaustedError` (surfaced by a later `Consume` or `Finalize`);
-  // use a smaller `batch_size`. Returns `StepControl::kStop` if
-  // `max_record_count` is specified and reached. If `max_record_count` is not
-  // specified, returns failure if called more than 2^64 times.
+  // `batch_size` (or `max_batch_bytes` in streaming mode) is reached. Returns
+  // `StepControl::kStop` if `max_record_count` is specified and reached. In
+  // default mode, if a batch's total (non-deduplicated) encoded bytes for any
+  // string or list column exceed about 2 GiB (including 4-byte string length
+  // prefixes), writing fails asynchronously with `ResourceExhaustedError`
+  // (surfaced by a later `Consume` or `Finalize`); use a smaller `batch_size`
+  // or enable streaming mode. In streaming mode, returns
+  // `ResourceExhaustedError` directly if a single record exceeds the per-record
+  // string or list limits, without incrementing `record_count` or poisoning the
+  // consumer. If `max_record_count` is not specified, returns failure if called
+  // more than 2^64 times.
   absl::StatusOr<StepControl> Consume(Record& record);
 
   // Flushes any remaining buffered records and closes the Parquet file.

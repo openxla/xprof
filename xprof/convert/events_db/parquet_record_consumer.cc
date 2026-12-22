@@ -27,7 +27,9 @@ limitations under the License.
 #include <variant>
 #include <vector>
 
+#include "absl/base/thread_annotations.h"
 #include "absl/container/flat_hash_set.h"
+#include "absl/log/check.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/str_cat.h"
@@ -95,6 +97,9 @@ bool DispatchFieldType(FieldType type, Fn&& fn) {
 }
 
 static_assert(parquet::DEFAULT_DICTIONARY_PAGE_SIZE_LIMIT > 0);
+static_assert(parquet::DEFAULT_MAX_ROW_GROUP_LENGTH > 0);
+static_assert(parquet::DEFAULT_MAX_ROW_GROUP_LENGTH <=
+              std::numeric_limits<int32_t>::max());
 constexpr internal::ParquetWriteLimits kDefaultWriteLimits{};
 static_assert(kDefaultWriteLimits.max_single_string_bytes ==
               internal::kMaxSingleStringBytes);
@@ -126,6 +131,16 @@ constexpr bool kIsNumericVector = false;
 template <typename U>
 constexpr bool kIsNumericVector<std::vector<U>> =
     std::is_arithmetic_v<U> && !std::is_same_v<U, bool>;
+
+uint64_t SaturatingAdd(uint64_t a, uint64_t b) {
+  constexpr uint64_t kMax = std::numeric_limits<uint64_t>::max();
+  return b > kMax - a ? kMax : a + b;
+}
+
+bool IsStreamingOptions(const ParquetExportOptions& options) {
+  return options.max_batch_bytes.has_value() ||
+         options.max_row_group_rows.has_value();
+}
 
 absl::Status ValidateLimits(const internal::ParquetWriteLimits& limits) {
   if (limits.max_single_string_bytes > internal::kMaxSingleStringBytes ||
@@ -168,12 +183,21 @@ absl::Status ValidateLimits(const internal::ParquetWriteLimits& limits) {
     return absl::InvalidArgumentError(
         "max_row_group_buffered_bytes must be in [1, int64_t::max].");
   }
+  if (limits.default_streaming_max_batch_bytes == 0) {
+    return absl::InvalidArgumentError(
+        "default_streaming_max_batch_bytes must be positive.");
+  }
   return absl::OkStatus();
 }
 
 uint64_t EffectiveDictionaryPageSizeLimit(const ParquetExportOptions& options) {
   return options.dictionary_page_size_limit.value_or(
       static_cast<uint64_t>(parquet::DEFAULT_DICTIONARY_PAGE_SIZE_LIMIT));
+}
+
+uint32_t EffectiveMaxRowGroupRows(const ParquetExportOptions& options) {
+  return options.max_row_group_rows.value_or(
+      static_cast<uint32_t>(parquet::DEFAULT_MAX_ROW_GROUP_LENGTH));
 }
 
 absl::Status ValidateOptions(const ParquetExportOptions& options,
@@ -205,6 +229,9 @@ absl::Status ValidateOptions(const ParquetExportOptions& options,
            static_cast<uint32_t>(std::numeric_limits<int32_t>::max()))) {
     return absl::InvalidArgumentError(
         "max_row_group_rows must be in [1, int32_t::max].");
+  }
+  if (options.max_batch_bytes.has_value() && *options.max_batch_bytes == 0) {
+    return absl::InvalidArgumentError("max_batch_bytes must be positive.");
   }
   return absl::OkStatus();
 }
@@ -250,7 +277,8 @@ absl::Status ValidateDefaultBatchForDictEncoder(
     return absl::ResourceExhaustedError(absl::StrCat(
         "Batch column encoded size (", encoded_bytes,
         " bytes) exceeds Parquet dictionary encoder limit (", max_encoded_bytes,
-        " bytes); use a smaller batch_size or set max_row_group_rows."));
+        " bytes); use a smaller batch_size or configure max_batch_bytes or "
+        "max_row_group_rows for streaming export."));
   }
   return absl::OkStatus();
 }
@@ -432,6 +460,47 @@ struct ComputedSlice {
   uint64_t max_col_encoded_bytes = 0;
 };
 
+struct VariableFieldIndices {
+  std::vector<TypedFieldIndex<std::string>> str_fields;
+  std::vector<TypedFieldIndex<std::vector<std::string>>> vstr_fields;
+  std::tuple<std::vector<TypedFieldIndex<std::vector<int32_t>>>,
+             std::vector<TypedFieldIndex<std::vector<uint32_t>>>,
+             std::vector<TypedFieldIndex<std::vector<int64_t>>>,
+             std::vector<TypedFieldIndex<std::vector<uint64_t>>>,
+             std::vector<TypedFieldIndex<std::vector<double>>>>
+      vnum_fields;
+};
+
+VariableFieldIndices CollectVariableFieldIndices(const ColumnBuckets& buckets) {
+  VariableFieldIndices out;
+  for (const auto& entry :
+       std::get<std::vector<PositionedColumn<std::string>>>(buckets)) {
+    out.str_fields.push_back(entry.column.field_index());
+  }
+  for (const auto& entry :
+       std::get<std::vector<PositionedColumn<std::vector<std::string>>>>(
+           buckets)) {
+    out.vstr_fields.push_back(entry.column.field_index());
+  }
+  std::apply(
+      [&](const auto&... bucket) {
+        auto collect = [&](const auto& cols) {
+          using ValueT =
+              typename std::decay_t<decltype(cols)>::value_type::ValueType;
+          if constexpr (kIsNumericVector<ValueT>) {
+            auto& dst =
+                std::get<std::vector<TypedFieldIndex<ValueT>>>(out.vnum_fields);
+            for (const auto& entry : cols) {
+              dst.push_back(entry.column.field_index());
+            }
+          }
+        };
+        (collect(bucket), ...);
+      },
+      buckets);
+  return out;
+}
+
 struct Batch {
   Batch(absl::Span<const ColumnSpec> columns, uint32_t batch_size)
       : buckets(CreateColumnBuckets(columns, batch_size)),
@@ -476,9 +545,38 @@ struct Batch {
     return arrays;
   }
 
+  void ReleaseBuffers(uint32_t offset, uint32_t count) {
+    auto release_bucket = [&](auto& cols) {
+      for (auto& entry : cols) {
+        entry.column.ReleaseBuffers(offset, count);
+      }
+    };
+    std::apply([&](auto&... bucket) { (release_bucket(bucket), ...); },
+               buckets);
+  }
+
+  bool OwnsNoHeapBuffer(uint32_t index) const {
+    bool all_clear = true;
+    auto check_bucket = [&](const auto& cols) {
+      for (const auto& entry : cols) {
+        if (!all_clear) return;
+        all_clear = entry.column.OwnsNoHeapBuffer(index);
+      }
+    };
+    std::apply([&](const auto&... bucket) { (check_bucket(bucket), ...); },
+               buckets);
+    return all_clear;
+  }
+
   ColumnBuckets buckets;
   size_t num_columns;
   std::atomic<uint32_t> ready_count{0};
+};
+
+struct PendingFlush {
+  uint64_t epoch_num;
+  Batch* batch;
+  uint32_t count;
 };
 
 }  // namespace
@@ -503,8 +601,13 @@ struct ParquetRecordConsumer::Impl {
         limits(limits),
         array_limits(ToArrowArrayLimits(limits)),
         batch_size(this->options.batch_size.value_or(1 << 16)),
-        use_buffered_row_groups(this->options.max_row_group_rows.has_value()),
-        effective_max_rg_rows(this->options.max_row_group_rows.value_or(0)),
+        is_streaming(IsStreamingOptions(this->options)),
+        effective_max_rg_rows(
+            is_streaming ? EffectiveMaxRowGroupRows(this->options) : 0),
+        effective_max_batch_bytes(
+            is_streaming ? this->options.max_batch_bytes.value_or(
+                               limits.default_streaming_max_batch_bytes)
+                         : 0),
         max_default_dict_bytes(limits.max_dict_encoded_bytes -
                                limits.dict_slack_bytes),
         // See the open-row-group entry invariant on `max_append_to_open_rg`.
@@ -517,8 +620,9 @@ struct ParquetRecordConsumer::Impl {
         writer_pool(std::move(writer_pool)),
         file_writer(std::move(file_writer)),
         batches{Batch(columns, batch_size), Batch(columns, batch_size)} {
-    if (use_buffered_row_groups) {
+    if (is_streaming) {
       const ColumnBuckets& b = batches[0].buckets;
+      variable_fields = CollectVariableFieldIndices(b);
       num_str_cols =
           std::get<std::vector<PositionedColumn<std::string>>>(b).size();
       num_vstr_cols =
@@ -543,7 +647,126 @@ struct ParquetRecordConsumer::Impl {
 
   ~Impl() { executor->JoinAll(); }
 
+  absl::StatusOr<uint64_t> ComputeAndValidateRecordBytes(
+      const Record& record) const {
+    uint64_t total = 0;
+    for (const TypedFieldIndex<std::string>& field :
+         variable_fields.str_fields) {
+      if (const std::string* s = record.TryGet(field); s != nullptr) {
+        const uint64_t len = s->size();
+        TF_RETURN_IF_ERROR(
+            internal::ValidateSingleStringSize(len, array_limits));
+        total = SaturatingAdd(total, len + sizeof(uint32_t));
+      }
+    }
+    for (const TypedFieldIndex<std::vector<std::string>>& field :
+         variable_fields.vstr_fields) {
+      if (const std::vector<std::string>* values = record.TryGet(field);
+          values != nullptr) {
+        TF_ASSIGN_OR_RETURN(
+            const uint64_t encoded,
+            internal::ValidateStringListSize(*values, array_limits));
+        total = SaturatingAdd(total, encoded);
+      }
+    }
+    absl::Status status = absl::OkStatus();
+    std::apply(
+        [&](const auto&... field_vecs) {
+          auto scan = [&](const auto& field_vec) {
+            for (const auto& field : field_vec) {
+              if (!status.ok()) return;
+              if (const auto* values = record.TryGet(field);
+                  values != nullptr) {
+                using ElemT =
+                    typename std::decay_t<decltype(*values)>::value_type;
+                const uint64_t n = values->size();
+                if (n > limits.max_list_elements) {
+                  status = absl::ResourceExhaustedError(absl::StrCat(
+                      "Numeric list element count (", n, ") exceeds limit (",
+                      limits.max_list_elements, ")."));
+                  return;
+                }
+                status =
+                    internal::ValidateNumericListSize<ElemT>(n, array_limits);
+                if (!status.ok()) return;
+                total = SaturatingAdd(total, n * sizeof(ElemT));
+              }
+            }
+          };
+          (scan(field_vecs), ...);
+        },
+        variable_fields.vnum_fields);
+    TF_RETURN_IF_ERROR(status);
+    return total;
+  }
+
+  PendingFlush SealActiveBatchLocked()
+      ABSL_EXCLUSIVE_LOCKS_REQUIRED(epoch_mu_) {
+    PendingFlush flush{active_epoch_, &batches[active_epoch_ % 2],
+                       active_count_};
+    ++active_epoch_;
+    active_count_ = 0;
+    active_bytes_ = 0;
+    return flush;
+  }
+
+  void SubmitBatch(const PendingFlush& flush) {
+    flush.batch->ready_count.store(flush.count, std::memory_order_release);
+    WaitIfEpochIsTooFarBehind(flush.epoch_num);
+    Batch* batch = flush.batch;
+    executor->Execute([this, batch] { WriteBatch(*batch); });
+  }
+
+  absl::StatusOr<StepControl> ConsumeByteBudgeted(Record& record) {
+    if (options.max_record_count.has_value() &&
+        record_count.load(std::memory_order_acquire) >=
+            *options.max_record_count) {
+      return StepControl::kStop;
+    }
+    TF_ASSIGN_OR_RETURN(const uint64_t record_bytes,
+                        ComputeAndValidateRecordBytes(record));
+    std::optional<PendingFlush> to_submit;
+    bool failed_before = false;
+    {
+      absl::MutexLock lock(epoch_mu_);
+      while (active_epoch_ >= 2 &&
+             epoch.load(std::memory_order_acquire) <= active_epoch_ - 2) {
+        epoch_cv_.Wait(&epoch_mu_);
+      }
+      const uint64_t seq = record_count.load(std::memory_order_relaxed);
+      if (options.max_record_count.has_value() &&
+          seq >= *options.max_record_count) {
+        return StepControl::kStop;
+      }
+      if (seq == std::numeric_limits<uint64_t>::max()) {
+        return absl::InternalError(
+            "At most uint64_t::max records can be exported to Parquet.");
+      }
+      Batch& active_batch = batches[active_epoch_ % 2];
+      failed_before = failed.load(std::memory_order_acquire);
+      if (!failed_before) {
+        DCHECK(active_batch.OwnsNoHeapBuffer(active_count_));
+        active_batch.Fill(record, active_count_);
+      }
+      ++active_count_;
+      active_bytes_ = SaturatingAdd(active_bytes_, record_bytes);
+      record_count.store(seq + 1, std::memory_order_release);
+      if (active_count_ == batch_size ||
+          active_bytes_ >= effective_max_batch_bytes) {
+        to_submit = SealActiveBatchLocked();
+      }
+    }
+    if (to_submit.has_value()) {
+      SubmitBatch(*to_submit);
+    }
+    if (failed_before) {
+      return write_status;
+    }
+    return StepControl::kContinue;
+  }
+
   absl::StatusOr<StepControl> Consume(Record& record) {
+    if (is_streaming) return ConsumeByteBudgeted(record);
     // If enough records have been consumed, stop the consumer.
     uint64_t seq = record_count.load(std::memory_order_relaxed);
     while (seq != options.max_record_count.value_or(
@@ -599,12 +822,26 @@ struct ParquetRecordConsumer::Impl {
 
   absl::Status Finalize(const absl::StatusOr<ParseStatus>& result) {
     // No other threads are running `Consume` at this point.
-    const uint64_t seq = record_count.load(std::memory_order_relaxed);
-    if (result.ok() && seq % batch_size != 0) {
-      const uint64_t epoch_num = seq / batch_size;
-      Batch& batch = batches[epoch_num % 2];
-      WaitIfEpochIsTooFarBehind(epoch_num);
-      executor->Execute([this, &batch] { WriteBatch(batch); });
+    if (result.ok()) {
+      if (is_streaming) {
+        std::optional<PendingFlush> pending;
+        {
+          absl::MutexLock lock(epoch_mu_);
+          if (active_count_ > 0) {
+            pending = SealActiveBatchLocked();
+          }
+        }
+        if (pending.has_value()) {
+          SubmitBatch(*pending);
+        }
+      } else if (const uint64_t seq =
+                     record_count.load(std::memory_order_relaxed);
+                 seq % batch_size != 0) {
+        const uint64_t epoch_num = seq / batch_size;
+        Batch& batch = batches[epoch_num % 2];
+        WaitIfEpochIsTooFarBehind(epoch_num);
+        executor->Execute([this, &batch] { WriteBatch(batch); });
+      }
     }
     executor->JoinAll();
     TF_RETURN_IF_ERROR(result.status());
@@ -742,7 +979,7 @@ struct ParquetRecordConsumer::Impl {
     return result;
   }
 
-  void WriteBatchBuffered(Batch& batch, uint32_t ready_count) {
+  void WriteBatchStreaming(Batch& batch, uint32_t ready_count) {
     if (failed.load(std::memory_order_relaxed)) return;
     // After any failure, never call `file_writer` again except `Close()` in
     // `Finalize`, because `WriteRecordBatch` calls `num_rows()` outside Arrow's
@@ -802,6 +1039,9 @@ struct ParquetRecordConsumer::Impl {
         record_failure(arrays.status());
         break;
       }
+      // Free raw string/vector heap buffers before compression; scalar columns
+      // are no-ops so zero-copy Arrow arrays stay valid.
+      batch.ReleaseBuffers(start, slice_rows);
       const std::shared_ptr<arrow::RecordBatch> record_batch =
           arrow::RecordBatch::Make(arrow_schema, slice_rows,
                                    std::move(*arrays));
@@ -846,8 +1086,11 @@ struct ParquetRecordConsumer::Impl {
     // previous writes to the batch columns.
     const uint32_t ready_count =
         batch.ready_count.load(std::memory_order_acquire);
-    if (use_buffered_row_groups) {
-      WriteBatchBuffered(batch, ready_count);
+    if (is_streaming) {
+      WriteBatchStreaming(batch, ready_count);
+      // Release unconditionally (including on failure) so reused slots always
+      // satisfy `OwnsNoHeapBuffer` before `Fill` under `epoch_mu_`.
+      batch.ReleaseBuffers(0, ready_count);
     } else if (!failed.load(std::memory_order_relaxed)) {
       absl::StatusOr<std::vector<std::shared_ptr<arrow::Array>>> arrays =
           batch.ToArrowArrays(ready_count);
@@ -879,8 +1122,9 @@ struct ParquetRecordConsumer::Impl {
   const internal::ParquetWriteLimits limits;
   const internal::ArrowArrayLimits array_limits;
   const uint32_t batch_size;
-  const bool use_buffered_row_groups;
+  const bool is_streaming;
   const uint32_t effective_max_rg_rows;
+  const uint64_t effective_max_batch_bytes;
   const uint64_t max_default_dict_bytes;
   // Maximum encoded bytes for a slice appended to a non-empty buffered row
   // group (`max_dict_encoded_bytes - effective_dict_limit -
@@ -903,7 +1147,11 @@ struct ParquetRecordConsumer::Impl {
   const std::unique_ptr<arrow::ProxyMemoryPool> writer_pool;
   const std::unique_ptr<parquet::arrow::FileWriter> file_writer;
 
-  // Writer-thread-only buffered row-group state.
+  // Immutable after construction in streaming mode; read concurrently by
+  // `ConsumeByteBudgeted`.
+  VariableFieldIndices variable_fields;
+
+  // Writer-thread-only streaming row-group state.
   size_t num_str_cols = 0;
   size_t num_vstr_cols = 0;
   size_t num_vnum_cols = 0;
@@ -924,6 +1172,9 @@ struct ParquetRecordConsumer::Impl {
   // condition variable.
   absl::Mutex epoch_mu_;
   absl::CondVar epoch_cv_;
+  uint64_t active_epoch_ ABSL_GUARDED_BY(epoch_mu_) = 0;
+  uint32_t active_count_ ABSL_GUARDED_BY(epoch_mu_) = 0;
+  uint64_t active_bytes_ ABSL_GUARDED_BY(epoch_mu_) = 0;
   std::atomic<uint64_t> epoch{0};
   std::atomic<bool> failed{false};
   absl::Status write_status = absl::OkStatus();
@@ -985,12 +1236,12 @@ absl::StatusOr<ParquetRecordConsumer> BuildParquetRecordConsumerWithLimits(
     builder.disable_write_page_index();
     builder.set_size_statistics_level(parquet::SizeStatisticsLevel::None);
   }
-  if (options.max_row_group_rows.has_value()) {
+  if (IsStreamingOptions(options)) {
+    const uint32_t effective_max_rg_rows = EffectiveMaxRowGroupRows(options);
     writer_pool =
         std::make_unique<arrow::ProxyMemoryPool>(arrow::default_memory_pool());
     builder.memory_pool(writer_pool.get());
-    builder.max_row_group_length(
-        static_cast<int64_t>(*options.max_row_group_rows));
+    builder.max_row_group_length(static_cast<int64_t>(effective_max_rg_rows));
   }
   std::shared_ptr<parquet::WriterProperties> writer_properties =
       builder.build();

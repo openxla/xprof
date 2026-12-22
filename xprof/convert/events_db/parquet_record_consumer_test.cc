@@ -89,6 +89,7 @@ TEST(ParquetExportOptionsTest, DefaultValues) {
   EXPECT_FALSE(options.dictionary_page_size_limit.has_value());
   EXPECT_FALSE(options.disable_statistics);
   EXPECT_FALSE(options.max_row_group_rows.has_value());
+  EXPECT_FALSE(options.max_batch_bytes.has_value());
 }
 
 TEST(ParquetRecordConsumerTest, DefaultBatchSizeNulloptUses2ToThe16) {
@@ -1614,56 +1615,93 @@ TEST(ParquetRecordConsumerTest, BufferedSliceAndRotationGuards) {
   }
 }
 
-TEST(ParquetRecordConsumerTest, BufferedFailurePreservesOriginalError) {
+TEST(ParquetRecordConsumerTest,
+     StreamingRejectsOversizedRecordAndHandlesWriterFailure) {
   Schema schema;
   const TypedFieldIndex<std::string> str_field =
       schema.RegisterFieldName<std::string>("s");
-  const std::vector<ColumnSpec> columns = {ColumnSpec(str_field, "s")};
+  const TypedFieldIndex<std::vector<std::string>> vstr_field =
+      schema.RegisterFieldName<std::vector<std::string>>("vs");
+  const TypedFieldIndex<std::vector<uint32_t>> vnum_field =
+      schema.RegisterFieldName<std::vector<uint32_t>>("vn");
+  const std::vector<ColumnSpec> columns = {ColumnSpec(str_field, "s"),
+                                           ColumnSpec(vstr_field, "vs"),
+                                           ColumnSpec(vnum_field, "vn")};
 
-  // ComputeSlice rejection on a later slice (after slice 0 succeeds and marks
-  // rotation) keeps subsequent batches from calling file_writer and preserves
-  // the exact kResourceExhausted status across Consume and Finalize.
+  // In streaming mode, invalid oversized records are rejected directly inside
+  // `Consume` without incrementing `record_count` or poisoning the consumer.
+  auto expect_rejected = [&](absl::string_view name,
+                             const internal::ParquetWriteLimits& limits,
+                             Record bad, Record ok) {
+    SCOPED_TRACE(name);
+    ParquetExportOptions options;
+    options.batch_size = 1;
+    options.max_row_group_rows = 10;
+    const std::string path =
+        absl::StrCat(testing::TempDir(), "/stream_reject_", name, ".parquet");
+    ASSERT_OK_AND_ASSIGN(ParquetRecordConsumer consumer,
+                         internal::BuildParquetRecordConsumerWithLimits(
+                             columns, path, DefaultParquetWriterExecutorFactory,
+                             options, limits));
+    EXPECT_THAT(consumer.Consume(bad),
+                StatusIs(absl::StatusCode::kResourceExhausted));
+    EXPECT_EQ(consumer.record_count(), 0);
+    EXPECT_THAT(consumer.Consume(ok), IsOkAndHolds(Eq(StepControl::kContinue)));
+    EXPECT_EQ(consumer.record_count(), 1);
+    EXPECT_OK(consumer.Finalize(ParseStatus::kComplete));
+    EXPECT_THAT(ReadRowGroupSizes(path), ElementsAre(1));
+  };
   {
-    std::atomic<int> flushes{0};
     internal::ParquetWriteLimits limits;
     limits.max_single_string_bytes = 5;
-    ParquetExportOptions options;
-    options.batch_size = 4;
-    options.max_row_group_rows = 2;
-    const std::string path =
-        absl::StrCat(testing::TempDir(), "/buf_fail_slice.parquet");
-    ASSERT_OK_AND_ASSIGN(
-        ParquetRecordConsumer consumer,
-        internal::BuildParquetRecordConsumerWithLimits(
-            columns, path,
-            [&] { return std::make_unique<CountingInlineExecutor>(flushes); },
-            options, limits));
-    for (absl::string_view value : {"a", "b", "toolong", "ok"}) {
-      Record r;
-      r[str_field] = std::string(value);
-      EXPECT_THAT(consumer.Consume(r),
-                  IsOkAndHolds(Eq(StepControl::kContinue)));
-    }
-    EXPECT_EQ(flushes.load(), 1);
-    absl::Status first_err;
-    for (int i = 0; i < 4; ++i) {
-      Record ok;
-      ok[str_field] = "x";
-      absl::StatusOr<StepControl> res = consumer.Consume(ok);
-      ASSERT_THAT(res.status(), StatusIs(absl::StatusCode::kResourceExhausted));
-      if (i == 0) {
-        first_err = res.status();
-      } else {
-        EXPECT_EQ(res.status(), first_err);
-      }
-    }
-    EXPECT_EQ(flushes.load(), 2);
-    EXPECT_EQ(consumer.Finalize(ParseStatus::kComplete), first_err);
+    Record bad;
+    bad[str_field] = "toolong";
+    Record ok;
+    ok[str_field] = "ok";
+    expect_rejected("single_string", limits, std::move(bad), std::move(ok));
+  }
+  {
+    internal::ParquetWriteLimits limits;
+    limits.max_single_string_bytes = 10;
+    limits.max_binary_bytes = 5;
+    Record bad;
+    bad[str_field] = "123456";
+    Record ok;
+    ok[str_field] = "ok";
+    expect_rejected("binary_bytes", limits, std::move(bad), std::move(ok));
+  }
+  {
+    internal::ParquetWriteLimits limits;
+    limits.max_single_row_list_encoded_limit = 10;
+    Record bad;
+    bad[vstr_field] = std::vector<std::string>{"abcd", "efgh"};
+    Record ok;
+    ok[vstr_field] = std::vector<std::string>{"a"};
+    expect_rejected("string_list", limits, std::move(bad), std::move(ok));
+  }
+  {
+    internal::ParquetWriteLimits limits;
+    limits.max_list_elements = 2;
+    Record bad;
+    bad[vnum_field] = std::vector<uint32_t>{1, 2, 3};
+    Record ok;
+    ok[vnum_field] = std::vector<uint32_t>{1, 2};
+    expect_rejected("list_elements", limits, std::move(bad), std::move(ok));
+  }
+  {
+    internal::ParquetWriteLimits limits;
+    limits.max_single_row_numeric_list_bytes = 8;
+    Record bad;
+    bad[vnum_field] = std::vector<uint32_t>{1, 2, 3};
+    Record ok;
+    ok[vnum_field] = std::vector<uint32_t>{1, 2};
+    expect_rejected("numeric_list_bytes", limits, std::move(bad),
+                    std::move(ok));
   }
 
   // NewBufferedRowGroup codec error (SNAPPY rejects explicit compression level)
   // preserves the exact original error across subsequent Consume calls and
-  // Close without crashing.
+  // Close without crashing, and releases buffered heap strings unconditionally.
   {
     std::atomic<int> flushes{0};
     ParquetExportOptions options;
@@ -1681,22 +1719,268 @@ TEST(ParquetRecordConsumerTest, BufferedFailurePreservesOriginalError) {
             options));
     for (int i = 0; i < 2; ++i) {
       Record r;
-      r[str_field] = "a";
+      r[str_field] = std::string(128, 'x');
       EXPECT_THAT(consumer.Consume(r),
                   IsOkAndHolds(Eq(StepControl::kContinue)));
     }
     EXPECT_EQ(flushes.load(), 1);
     Record trigger;
-    trigger[str_field] = "c";
+    trigger[str_field] = std::string(128, 'x');
     absl::Status first_err = consumer.Consume(trigger).status();
     ASSERT_FALSE(first_err.ok());
     for (int i = 3; i < 6; ++i) {
       Record r;
-      r[str_field] = "d";
+      r[str_field] = std::string(128, 'x');
       EXPECT_EQ(consumer.Consume(r).status(), first_err);
     }
     EXPECT_EQ(flushes.load(), 3);
     EXPECT_EQ(consumer.Finalize(ParseStatus::kComplete), first_err);
+  }
+}
+
+TEST(ParquetRecordConsumerTest, RejectsInvalidStreamingOptionsAndLimits) {
+  Schema schema;
+  const TypedFieldIndex<std::string> str_field =
+      schema.RegisterFieldName<std::string>("s");
+  const std::vector<ColumnSpec> columns = {ColumnSpec(str_field, "s")};
+  const std::string path =
+      absl::StrCat(testing::TempDir(), "/invalid_streaming.parquet");
+
+  ParquetExportOptions zero_bytes;
+  zero_bytes.max_batch_bytes = 0;
+  EXPECT_THAT(ParquetRecordConsumer::Build(columns, path, zero_bytes),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+
+  ParquetExportOptions rg_only;
+  rg_only.max_row_group_rows = 4;
+  internal::ParquetWriteLimits zero_default_bytes;
+  zero_default_bytes.default_streaming_max_batch_bytes = 0;
+  EXPECT_THAT(internal::BuildParquetRecordConsumerWithLimits(
+                  columns, path, DefaultParquetWriterExecutorFactory, rg_only,
+                  zero_default_bytes),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+
+  EXPECT_THAT(tsl::Env::Default()->FileExists(path),
+              StatusIs(absl::StatusCode::kNotFound));
+}
+
+TEST(ParquetRecordConsumerTest, StreamingPostSealAndSingleOptionActivation) {
+  Schema schema;
+  const TypedFieldIndex<std::string> str_field =
+      schema.RegisterFieldName<std::string>("s");
+  const std::vector<ColumnSpec> columns = {ColumnSpec(str_field, "s")};
+
+  // Setting only `max_batch_bytes` enables streaming mode with post-seal
+  // overshoot of at most 1 record: each 4-byte string has 8 encoded bytes, so
+  // `max_batch_bytes = 10` flushes every 2 rows (16 >= 10) while buffering all
+  // 4 rows into one default-sized row group. Also tests inline execution and
+  // `Finalize` with `active_count == 0` (when `record_count % batch_size !=
+  // 0`).
+  {
+    std::atomic<int> flushes{0};
+    ParquetExportOptions options;
+    options.batch_size = 10;
+    options.max_batch_bytes = 10;
+    const std::string path =
+        absl::StrCat(testing::TempDir(), "/stream_post_seal.parquet");
+    ASSERT_OK_AND_ASSIGN(
+        ParquetRecordConsumer consumer,
+        ParquetRecordConsumer::Build(
+            columns, path,
+            [&] { return std::make_unique<CountingInlineExecutor>(flushes); },
+            options));
+    for (int i = 0; i < 4; ++i) {
+      Record r;
+      r[str_field] = "abcd";
+      EXPECT_THAT(consumer.Consume(r),
+                  IsOkAndHolds(Eq(StepControl::kContinue)));
+    }
+    EXPECT_EQ(flushes.load(), 2);
+    EXPECT_OK(consumer.Finalize(ParseStatus::kComplete));
+    EXPECT_EQ(flushes.load(), 2);
+    EXPECT_THAT(ReadRowGroupSizes(path), ElementsAre(4));
+  }
+
+  // Setting only `max_row_group_rows` activates streaming mode using
+  // `default_streaming_max_batch_bytes` (10 bytes here -> 2 flushes of 2 rows,
+  // 1 row group of 4 rows).
+  {
+    std::atomic<int> flushes{0};
+    internal::ParquetWriteLimits limits;
+    limits.default_streaming_max_batch_bytes = 10;
+    ParquetExportOptions options;
+    options.batch_size = 10;
+    options.max_row_group_rows = 100;
+    const std::string path =
+        absl::StrCat(testing::TempDir(), "/stream_rg_only.parquet");
+    ASSERT_OK_AND_ASSIGN(
+        ParquetRecordConsumer consumer,
+        internal::BuildParquetRecordConsumerWithLimits(
+            columns, path,
+            [&] { return std::make_unique<CountingInlineExecutor>(flushes); },
+            options, limits));
+    for (int i = 0; i < 4; ++i) {
+      Record r;
+      r[str_field] = "abcd";
+      EXPECT_THAT(consumer.Consume(r),
+                  IsOkAndHolds(Eq(StepControl::kContinue)));
+    }
+    EXPECT_EQ(flushes.load(), 2);
+    EXPECT_OK(consumer.Finalize(ParseStatus::kComplete));
+    EXPECT_THAT(ReadRowGroupSizes(path), ElementsAre(4));
+  }
+
+  // InlineExecutor with batch_size = 1 does not deadlock and reuses slots
+  // across multiple epochs containing both non-empty SSO and heap strings.
+  {
+    std::atomic<int> flushes{0};
+    ParquetExportOptions options;
+    options.batch_size = 1;
+    options.max_batch_bytes = 1024;
+    const std::string path =
+        absl::StrCat(testing::TempDir(), "/stream_inline_bs1.parquet");
+    ASSERT_OK_AND_ASSIGN(
+        ParquetRecordConsumer consumer,
+        ParquetRecordConsumer::Build(
+            columns, path,
+            [&] { return std::make_unique<CountingInlineExecutor>(flushes); },
+            options));
+    for (int i = 0; i < 6; ++i) {
+      Record r;
+      r[str_field] = (i % 3 == 0)   ? "Add"
+                     : (i % 3 == 1) ? std::string(128, 'z')
+                                    : std::string();
+      EXPECT_THAT(consumer.Consume(r),
+                  IsOkAndHolds(Eq(StepControl::kContinue)));
+    }
+    EXPECT_EQ(flushes.load(), 6);
+    EXPECT_OK(consumer.Finalize(ParseStatus::kComplete));
+    EXPECT_THAT(ReadRowGroupSizes(path), ElementsAre(6));
+    ASSERT_OK_AND_ASSIGN(std::shared_ptr<arrow::Table> table,
+                         ReadParquetFile(path));
+    std::vector<std::string> got_values;
+    const auto& col = table->column(0);
+    for (int c = 0; c < col->num_chunks(); ++c) {
+      const auto& arr = static_cast<const arrow::StringArray&>(*col->chunk(c));
+      for (int64_t j = 0; j < arr.length(); ++j) {
+        got_values.push_back(arr.GetString(j));
+      }
+    }
+    const std::string kHeap(128, 'z');
+    EXPECT_THAT(got_values, ElementsAre("Add", kHeap, "", "Add", kHeap, ""));
+  }
+}
+
+TEST(ParquetRecordConsumerTest, StreamingMaxRecordCountAndConcurrentConsume) {
+  Schema schema;
+  const TypedFieldIndex<int64_t> id_field =
+      schema.RegisterFieldName<int64_t>("id");
+  const TypedFieldIndex<std::string> str_field =
+      schema.RegisterFieldName<std::string>("s");
+  const TypedFieldIndex<std::vector<uint32_t>> list_field =
+      schema.RegisterFieldName<std::vector<uint32_t>>("v");
+  const std::vector<ColumnSpec> columns = {ColumnSpec(id_field, "id"),
+                                           ColumnSpec(str_field, "s"),
+                                           ColumnSpec(list_field, "v")};
+
+  // `max_record_count == 0` returns kStop without inspecting the record.
+  {
+    internal::ParquetWriteLimits limits;
+    limits.max_single_string_bytes = 2;
+    ParquetExportOptions options;
+    options.max_record_count = 0;
+    options.max_batch_bytes = 16;
+    const std::string path =
+        absl::StrCat(testing::TempDir(), "/stream_max_zero.parquet");
+    ASSERT_OK_AND_ASSIGN(ParquetRecordConsumer consumer,
+                         internal::BuildParquetRecordConsumerWithLimits(
+                             columns, path, DefaultParquetWriterExecutorFactory,
+                             options, limits));
+    Record oversized;
+    oversized[str_field] = "oversized";
+    EXPECT_THAT(consumer.Consume(oversized),
+                IsOkAndHolds(Eq(StepControl::kStop)));
+    EXPECT_EQ(consumer.record_count(), 0);
+    EXPECT_OK(consumer.Finalize(ParseStatus::kComplete));
+    EXPECT_THAT(ReadRowGroupSizes(path), testing::IsEmpty());
+  }
+
+  // `max_record_count` mid-row-group flushes the exact trailing count.
+  {
+    ParquetExportOptions options;
+    options.batch_size = 8;
+    options.max_batch_bytes = 1024;
+    options.max_row_group_rows = 10;
+    options.max_record_count = 5;
+    const std::string path =
+        absl::StrCat(testing::TempDir(), "/stream_max_mid.parquet");
+    ASSERT_OK_AND_ASSIGN(ParquetRecordConsumer consumer,
+                         ParquetRecordConsumer::Build(columns, path, options));
+    for (int i = 0; i < 5; ++i) {
+      Record r;
+      r[id_field] = static_cast<int64_t>(i);
+      r[str_field] = "Add";
+      EXPECT_THAT(consumer.Consume(r),
+                  IsOkAndHolds(Eq(StepControl::kContinue)));
+    }
+    Record extra;
+    extra[id_field] = int64_t{99};
+    EXPECT_THAT(consumer.Consume(extra), IsOkAndHolds(Eq(StepControl::kStop)));
+    EXPECT_OK(consumer.Finalize(ParseStatus::kComplete));
+    EXPECT_THAT(ReadRowGroupSizes(path), ElementsAre(5));
+  }
+
+  // 8-thread concurrent `Consume` without and with `max_record_count`.
+  for (const std::optional<uint64_t> cap :
+       {std::optional<uint64_t>(std::nullopt), std::optional<uint64_t>(123)}) {
+    constexpr int kThreads = 8;
+    constexpr int kPerThread = 50;
+    const uint64_t expected_rows = cap.value_or(kThreads * kPerThread);
+    ParquetExportOptions options;
+    options.batch_size = 4;
+    options.max_batch_bytes = 64;
+    options.max_row_group_rows = 100;
+    options.max_record_count = cap;
+    const std::string path = absl::StrCat(
+        testing::TempDir(), "/stream_concurrent_", expected_rows, ".parquet");
+    ASSERT_OK_AND_ASSIGN(ParquetRecordConsumer consumer,
+                         ParquetRecordConsumer::Build(columns, path, options));
+    std::vector<std::thread> threads;
+    threads.reserve(kThreads);
+    for (int t = 0; t < kThreads; ++t) {
+      threads.emplace_back([&, t] {
+        for (int i = 0; i < kPerThread; ++i) {
+          Record r;
+          r[id_field] = static_cast<int64_t>(t * kPerThread + i);
+          if (i % 3 == 0) {
+            r[str_field] = "Add";
+          } else if (i % 3 == 1) {
+            r[str_field] = std::string(40, 'a');
+          }
+          if (i % 2 == 0) {
+            r[list_field] = std::vector<uint32_t>{1, 2, 3};
+          }
+          absl::StatusOr<StepControl> ctrl = consumer.Consume(r);
+          EXPECT_OK(ctrl.status());
+          if (!ctrl.ok() || *ctrl == StepControl::kStop) break;
+        }
+      });
+    }
+    for (std::thread& thread : threads) thread.join();
+    EXPECT_EQ(consumer.record_count(), expected_rows);
+    EXPECT_OK(consumer.Finalize(ParseStatus::kComplete));
+    ASSERT_OK_AND_ASSIGN(std::shared_ptr<arrow::Table> table,
+                         ReadParquetFile(path));
+    EXPECT_EQ(static_cast<uint64_t>(table->num_rows()), expected_rows);
+    if (!cap.has_value()) {
+      absl::flat_hash_set<int64_t> ids;
+      const auto& col = table->column(0);
+      for (int c = 0; c < col->num_chunks(); ++c) {
+        const auto& arr = static_cast<const arrow::Int64Array&>(*col->chunk(c));
+        for (int64_t j = 0; j < arr.length(); ++j) ids.insert(arr.Value(j));
+      }
+      EXPECT_EQ(ids.size(), expected_rows);
+    }
   }
 }
 

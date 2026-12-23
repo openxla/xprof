@@ -78,7 +78,7 @@ const ALL_HOSTS_SUPPORTED_TOOLS: ReadonlySet<string> = new Set([
 
 /** A main page component. */
 @Component({
-  changeDetection: ChangeDetectionStrategy.Default,
+  changeDetection: ChangeDetectionStrategy.Eager,
   standalone: false,
   selector: 'main-page',
   templateUrl: './main_page.ng.html',

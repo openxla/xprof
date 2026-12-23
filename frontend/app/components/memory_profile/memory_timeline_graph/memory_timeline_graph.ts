@@ -26,7 +26,7 @@ const MAX_CHART_WIDTH = 1500;
 
 /** A Memory Timeline Graph view component. */
 @Component({
-  changeDetection: ChangeDetectionStrategy.Default,
+  changeDetection: ChangeDetectionStrategy.Eager,
   standalone: false,
   selector: 'memory-timeline-graph',
   templateUrl: './memory_timeline_graph.ng.html',

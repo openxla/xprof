@@ -24,7 +24,7 @@ import {loadGoogleChartPackages} from 'org_xprof/frontend/app/common/utils/utils
 
 /** A common chart component. */
 @Component({
-  changeDetection: ChangeDetectionStrategy.Default,
+  changeDetection: ChangeDetectionStrategy.Eager,
   standalone: false,
   selector: 'chart',
   template: '',

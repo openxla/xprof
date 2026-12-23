@@ -38,7 +38,7 @@ declare interface SortEvent {
 
 /** A kernel stats table view component. */
 @Component({
-  changeDetection: ChangeDetectionStrategy.Default,
+  changeDetection: ChangeDetectionStrategy.Eager,
   standalone: false,
   selector: 'kernel-stats-table',
   templateUrl: './kernel_stats_table.ng.html',

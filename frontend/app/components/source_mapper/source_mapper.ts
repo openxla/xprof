@@ -42,7 +42,7 @@ const CUSTOM_CALL_CATEGORY = 'custom-call';
  * TPU operations can be HLO or LLO.
  */
 @Component({
-  changeDetection: ChangeDetectionStrategy.Default,
+  changeDetection: ChangeDetectionStrategy.Eager,
   standalone: false,
   selector: 'source-mapper',
   templateUrl: './source_mapper.ng.html',

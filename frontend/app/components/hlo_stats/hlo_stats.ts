@@ -65,7 +65,7 @@ const VDD_ENERGY_ID = 'vdd_energy';
 
 /** A Hlo Stats component. */
 @Component({
-  changeDetection: ChangeDetectionStrategy.Default,
+  changeDetection: ChangeDetectionStrategy.Eager,
   standalone: false,
   selector: 'hlo-stats',
   templateUrl: './hlo_stats.ng.html',

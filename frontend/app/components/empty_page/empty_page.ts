@@ -7,7 +7,7 @@ import {defaultIfEmpty, takeUntil} from 'rxjs/operators';
 
 /** An empty page component. */
 @Component({
-  changeDetection: ChangeDetectionStrategy.Default,standalone: false,
+  changeDetection: ChangeDetectionStrategy.Eager,standalone: false,
   selector: 'empty-page',
   templateUrl: './empty_page.ng.html',
   styleUrls: ['./empty_page.scss']

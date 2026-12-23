@@ -3,7 +3,7 @@ import {type RunEnvironment} from 'org_xprof/frontend/app/common/interfaces/data
 
 /** A run environment view component. */
 @Component({
-  changeDetection: ChangeDetectionStrategy.Default,standalone: false,
+  changeDetection: ChangeDetectionStrategy.Eager,standalone: false,
   selector: 'run-environment-view',
   templateUrl: './run_environment_view.ng.html',
   styleUrls: ['./run_environment_view.scss']

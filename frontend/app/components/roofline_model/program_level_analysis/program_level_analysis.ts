@@ -17,7 +17,7 @@ type ColumnIdxArr = Array<number | google.visualization.ColumnSpec>;
 
 /** An program level analysis table view component. */
 @Component({
-  changeDetection: ChangeDetectionStrategy.Default,standalone: false,
+  changeDetection: ChangeDetectionStrategy.Eager,standalone: false,
   selector: 'program-level-analysis',
   templateUrl: './program_level_analysis.ng.html',
   styleUrls: ['./program_level_analysis.scss'],

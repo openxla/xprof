@@ -50,7 +50,7 @@ export function cleanCellToken(
 
 /** A memory breakdown table view component. */
 @Component({
-  changeDetection: ChangeDetectionStrategy.Default,
+  changeDetection: ChangeDetectionStrategy.Eager,
   standalone: false,
   selector: 'memory-breakdown-table',
   templateUrl: './memory_breakdown_table.ng.html',

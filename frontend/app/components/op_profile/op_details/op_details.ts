@@ -36,7 +36,7 @@ import {takeUntil} from 'rxjs/operators';
 
 /** An op details view component. */
 @Component({
-  changeDetection: ChangeDetectionStrategy.Default,
+  changeDetection: ChangeDetectionStrategy.Eager,
   standalone: false,
   selector: 'op-details',
   templateUrl: './op_details.ng.html',

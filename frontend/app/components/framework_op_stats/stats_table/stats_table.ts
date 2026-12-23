@@ -15,7 +15,7 @@ const TABLE_COLUMN_LABEL_OPERATION = 'Operation';
 
 /** A stats table view component. */
 @Component({
-  changeDetection: ChangeDetectionStrategy.Default,standalone: false,
+  changeDetection: ChangeDetectionStrategy.Eager,standalone: false,
   selector: 'stats-table',
   templateUrl: './stats_table.ng.html',
   styleUrls: ['./stats_table.scss']

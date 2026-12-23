@@ -28,7 +28,7 @@ const STEPTIME_COLUMN_IDS_FOR_TPU_INTERNAL = [
 
 /** An input pipeline component. */
 @Component({
-  changeDetection: ChangeDetectionStrategy.Default,standalone: false,
+  changeDetection: ChangeDetectionStrategy.Eager,standalone: false,
   selector: 'input-pipeline',
   templateUrl: './input_pipeline.ng.html',
   styleUrls: ['./input_pipeline.scss']

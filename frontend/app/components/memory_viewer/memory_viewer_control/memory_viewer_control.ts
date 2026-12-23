@@ -3,7 +3,7 @@ import {NavigationEvent} from 'org_xprof/frontend/app/common/interfaces/navigati
 
 /** A side navigation component. */
 @Component({
-  changeDetection: ChangeDetectionStrategy.Default,standalone: false,
+  changeDetection: ChangeDetectionStrategy.Eager,standalone: false,
   selector: 'memory-viewer-control',
   templateUrl: './memory_viewer_control.ng.html',
   styleUrls: ['./memory_viewer_control.scss'],

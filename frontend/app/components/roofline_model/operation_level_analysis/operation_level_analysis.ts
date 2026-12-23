@@ -31,7 +31,7 @@ type ColumnIdxArr = Array<number | google.visualization.ColumnSpec>;
  * An operation level analysis table view component (step appregation: total).
  */
 @Component({
-  changeDetection: ChangeDetectionStrategy.Default,
+  changeDetection: ChangeDetectionStrategy.Eager,
   standalone: false,
   selector: 'operation-level-analysis',
   templateUrl: './operation_level_analysis.ng.html',

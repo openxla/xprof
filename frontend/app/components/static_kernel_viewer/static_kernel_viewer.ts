@@ -1227,7 +1227,7 @@ function readSourceWidth(): number {
  * spills, and can sort and group them differently.
  */
 @Component({
-  changeDetection: ChangeDetectionStrategy.Default,
+  changeDetection: ChangeDetectionStrategy.Eager,
   standalone: false,
   selector: 'static-kernel-viewer',
   templateUrl: './static_kernel_viewer.ng.html',

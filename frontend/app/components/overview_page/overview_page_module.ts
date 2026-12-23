@@ -46,7 +46,7 @@ const DISAGGREGATED_SERVING_LATENCY_INDEX = 8;
 
 /** An overview page component. */
 @Component({
-  changeDetection: ChangeDetectionStrategy.Default,
+  changeDetection: ChangeDetectionStrategy.Eager,
   standalone: false,
   selector: 'overview-page',
   templateUrl: './overview_page.ng.html',

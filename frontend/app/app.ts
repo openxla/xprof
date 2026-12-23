@@ -8,7 +8,7 @@ import {firstValueFrom} from 'rxjs';
 
 /** The root component. */
 @Component({
-  changeDetection: ChangeDetectionStrategy.Default,standalone: false,
+  changeDetection: ChangeDetectionStrategy.Eager,standalone: false,
   selector: 'app',
   templateUrl: './app.ng.html',
   styleUrls: ['./app.scss'],

@@ -89,7 +89,7 @@ function createDefaultGraphTypes(): GraphTypeObject[] {
 
 /** A graph viewer component. */
 @Component({
-  changeDetection: ChangeDetectionStrategy.Default,
+  changeDetection: ChangeDetectionStrategy.Eager,
   standalone: false,
   selector: 'graph-viewer',
   templateUrl: './graph_viewer.ng.html',

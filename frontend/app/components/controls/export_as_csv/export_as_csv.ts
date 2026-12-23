@@ -8,7 +8,7 @@ import {
  * A 'Export as CSV' button component.
  */
 @Component({
-  changeDetection: ChangeDetectionStrategy.Default,
+  changeDetection: ChangeDetectionStrategy.Eager,
   standalone: false,
   selector: 'export-as-csv',
   templateUrl: './export_as_csv.ng.html',

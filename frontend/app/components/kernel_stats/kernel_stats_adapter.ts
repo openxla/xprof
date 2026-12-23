@@ -19,7 +19,7 @@ import {KernelStatsModule} from './kernel_stats_module';
 
 /** A kernel stats adapter component. */
 @Component({
-  changeDetection: ChangeDetectionStrategy.Default,
+  changeDetection: ChangeDetectionStrategy.Eager,
   standalone: false,
   selector: 'kernel-stats-adapter',
   template:

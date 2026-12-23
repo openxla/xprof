@@ -33,7 +33,7 @@ import {filterFieldKey, lookupFilterOperator} from './utils';
  * Component to display input field for adding a new filter.
  */
 @Component({
-  changeDetection: ChangeDetectionStrategy.Default,
+  changeDetection: ChangeDetectionStrategy.Eager,
   standalone: false,
   selector: 'filter-input',
   viewProviders: [

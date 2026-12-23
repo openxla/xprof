@@ -25,7 +25,7 @@ import {takeUntil} from 'rxjs/operators';
 
 /** A perf counters component. */
 @Component({
-  changeDetection: ChangeDetectionStrategy.Default,
+  changeDetection: ChangeDetectionStrategy.Eager,
   standalone: false,
   selector: 'perf-counters',
   templateUrl: './perf_counters.ng.html',

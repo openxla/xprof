@@ -16,7 +16,7 @@ import {takeUntil} from 'rxjs/operators';
 
 /** An op table view component. */
 @Component({
-  changeDetection: ChangeDetectionStrategy.Default,
+  changeDetection: ChangeDetectionStrategy.Eager,
   standalone: false,
   selector: 'op-table',
   templateUrl: './op_table.ng.html',

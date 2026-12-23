@@ -35,7 +35,7 @@ const TOGGLE_BUTTON_ITEMS: ToggleButtonItems[] = [
 
 /** An Hlo text view component. */
 @Component({
-  changeDetection: ChangeDetectionStrategy.Default,standalone: false,
+  changeDetection: ChangeDetectionStrategy.Eager,standalone: false,
   selector: 'hlo-text-view',
   templateUrl: './hlo_text_view.ng.html',
   styleUrls: ['./hlo_text_view.scss'],

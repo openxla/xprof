@@ -29,7 +29,7 @@ const ROUTE_SESSION_PARAM_KEYS = new Set(['sessionId', 'run', 'session_id']);
 
 /** A memory viewer component. */
 @Component({
-  changeDetection: ChangeDetectionStrategy.Default,
+  changeDetection: ChangeDetectionStrategy.Eager,
   standalone: false,
   selector: 'memory-viewer',
   templateUrl: './memory_viewer.ng.html',

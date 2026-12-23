@@ -81,7 +81,7 @@ function measurableWastedTimes(
 
 /** An op table entry view component. */
 @Component({
-  changeDetection: ChangeDetectionStrategy.Default,
+  changeDetection: ChangeDetectionStrategy.Eager,
   standalone: false,
   selector: 'op-table-entry',
   templateUrl: './op_table_entry.ng.html',

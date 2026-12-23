@@ -3,7 +3,7 @@ import {loadGoogleChartPackages} from 'org_xprof/frontend/app/common/utils/utils
 
 /** A organization chart view component. */
 @Component({
-  changeDetection: ChangeDetectionStrategy.Default,standalone: false,
+  changeDetection: ChangeDetectionStrategy.Eager,standalone: false,
   selector: 'org-chart',
   templateUrl: './org_chart.ng.html',
   styleUrls: ['./org_chart.scss']

@@ -34,7 +34,7 @@ const CHIP_TEXT_MAX_LENGTH = 15;
  * Component to display a list of selected filter chips
  */
 @Component({
-  changeDetection: ChangeDetectionStrategy.Default,
+  changeDetection: ChangeDetectionStrategy.Eager,
   standalone: false,
   selector: 'filter-chips',
   template: `

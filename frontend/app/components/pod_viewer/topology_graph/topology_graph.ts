@@ -46,7 +46,7 @@ const NODE_COLORS = [
 
 /** A topology graph view component. */
 @Component({
-  changeDetection: ChangeDetectionStrategy.Default,standalone: false,
+  changeDetection: ChangeDetectionStrategy.Eager,standalone: false,
   selector: 'topology-graph',
   templateUrl: './topology_graph.ng.html',
   styleUrls: ['./topology_graph.scss']

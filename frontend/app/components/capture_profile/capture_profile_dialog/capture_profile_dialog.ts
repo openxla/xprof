@@ -4,7 +4,7 @@ import {parseFiniteNumber} from 'org_xprof/frontend/app/common/utils/utils';
 
 /** A capture profile dialog component. */
 @Component({
-  changeDetection: ChangeDetectionStrategy.Default,standalone: false,
+  changeDetection: ChangeDetectionStrategy.Eager,standalone: false,
   selector: 'capture-profile-dialog',
   templateUrl: './capture_profile_dialog.ng.html',
   styleUrls: ['./capture_profile_dialog.scss']

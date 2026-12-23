@@ -11,7 +11,7 @@ import {takeUntil} from 'rxjs/operators';
 
 /** An overview adapter component. */
 @Component({
-  changeDetection: ChangeDetectionStrategy.Default,standalone: false,
+  changeDetection: ChangeDetectionStrategy.Eager,standalone: false,
   selector: 'framework-op-stats-adapter',
   template:
       '<framework-op-stats [sessionId]="sessionId" [tool]="tool" [host]="host"></framework-op-stats>',

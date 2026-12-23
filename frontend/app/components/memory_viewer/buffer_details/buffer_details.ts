@@ -10,7 +10,7 @@ import {takeUntil} from 'rxjs/operators';
 
 /** A buffer details view component. */
 @Component({
-  changeDetection: ChangeDetectionStrategy.Default,standalone: false,
+  changeDetection: ChangeDetectionStrategy.Eager,standalone: false,
   selector: 'buffer-details',
   templateUrl: './buffer_details.ng.html',
   styleUrls: ['./buffer_details.scss']

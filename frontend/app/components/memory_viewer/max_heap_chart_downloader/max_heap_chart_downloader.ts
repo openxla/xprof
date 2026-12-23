@@ -5,7 +5,7 @@ import {MemoryUsage} from 'org_xprof/frontend/app/components/memory_viewer/memor
 
 /** A component to download hlo module in proto, text or json formats. */
 @Component({
-  changeDetection: ChangeDetectionStrategy.Default,standalone: false,
+  changeDetection: ChangeDetectionStrategy.Eager,standalone: false,
   selector: 'max-heap-chart-downloader',
   templateUrl: './max_heap_chart_downloader.ng.html',
   styleUrls: ['./max_heap_chart_downloader.scss'],

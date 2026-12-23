@@ -14,7 +14,7 @@ import {loadGoogleChartPackages} from 'org_xprof/frontend/app/common/utils/utils
 
 /** A max-infeed-detail view component. */
 @Component({
-  changeDetection: ChangeDetectionStrategy.Default,standalone: false,
+  changeDetection: ChangeDetectionStrategy.Eager,standalone: false,
   selector: 'max-infeed-detail',
   templateUrl: './max_infeed_detail.ng.html',
   styleUrls: ['./max_infeed_detail.scss'],

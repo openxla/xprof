@@ -21,7 +21,7 @@ import {takeUntil} from 'rxjs/operators';
 
 /** A Memory Profile component. */
 @Component({
-  changeDetection: ChangeDetectionStrategy.Default,
+  changeDetection: ChangeDetectionStrategy.Eager,
   standalone: false,
   selector: 'memory-profile',
   templateUrl: './memory_profile.ng.html',

@@ -21,7 +21,7 @@ import {DefaultDataProvider} from 'org_xprof/frontend/app/components/chart/defau
 
 /** A program order chart view component. */
 @Component({
-  changeDetection: ChangeDetectionStrategy.Default,
+  changeDetection: ChangeDetectionStrategy.Eager,
   standalone: false,
   selector: 'program-order-chart',
   templateUrl: './program_order_chart.ng.html',

@@ -3,7 +3,7 @@ import {type Diagnostics} from 'org_xprof/frontend/app/common/interfaces/diagnos
 
 /** An diagnostics view component. */
 @Component({
-  changeDetection: ChangeDetectionStrategy.Default,
+  changeDetection: ChangeDetectionStrategy.Eager,
   standalone: false,
   selector: 'diagnostics-view',
   templateUrl: './diagnostics_view.ng.html',

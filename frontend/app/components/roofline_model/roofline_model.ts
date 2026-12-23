@@ -54,7 +54,7 @@ const GPU_TYPE_SUBSTRING = 'GPU';
 
 /** A roofline model component. */
 @Component({
-  changeDetection: ChangeDetectionStrategy.Default,standalone: false,
+  changeDetection: ChangeDetectionStrategy.Eager,standalone: false,
   selector: 'roofline-model',
   templateUrl: './roofline_model.ng.html',
   styleUrls: ['./roofline_model.scss'],

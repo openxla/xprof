@@ -4,7 +4,7 @@ import * as utils from 'org_xprof/frontend/app/common/utils/utils';
 
 /** A max heap chart view component. */
 @Component({
-  changeDetection: ChangeDetectionStrategy.Default,standalone: false,
+  changeDetection: ChangeDetectionStrategy.Eager,standalone: false,
   selector: 'max-heap-chart',
   templateUrl: './max_heap_chart.ng.html',
   styleUrls: ['./max_heap_chart.scss']

@@ -12,7 +12,7 @@ import {PodViewerCommon} from './pod_viewer_common';
 
 /** A pod viewer component. */
 @Component({
-  changeDetection: ChangeDetectionStrategy.Default,standalone: false,
+  changeDetection: ChangeDetectionStrategy.Eager,standalone: false,
   selector: 'pod-viewer',
   templateUrl: './pod_viewer.ng.html',
   styleUrls: ['./pod_viewer.scss']

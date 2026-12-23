@@ -23,7 +23,7 @@ import {takeUntil} from 'rxjs/operators';
 
 /** An inference profile component. */
 @Component({
-  changeDetection: ChangeDetectionStrategy.Default,
+  changeDetection: ChangeDetectionStrategy.Eager,
   standalone: false,
   selector: 'inference-profile',
   templateUrl: './inference_profile.ng.html',

@@ -14,7 +14,7 @@ import {
  * If the value is empty, selects all the rows.
  */
 @Component({
-  changeDetection: ChangeDetectionStrategy.Default,
+  changeDetection: ChangeDetectionStrategy.Eager,
   standalone: false,
   selector: 'string-filter',
   templateUrl: './string_filter.ng.html',

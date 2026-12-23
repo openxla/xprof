@@ -231,7 +231,7 @@ export function resolveKernelViewerParams(
 
 /** A side navigation component. */
 @Component({
-  changeDetection: ChangeDetectionStrategy.Default,
+  changeDetection: ChangeDetectionStrategy.Eager,
   standalone: false,
   selector: 'sidenav',
   templateUrl: './sidenav.ng.html',

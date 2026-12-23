@@ -3,7 +3,7 @@ import {loadGoogleChartPackages} from 'org_xprof/frontend/app/common/utils/utils
 
 /** A table view component. */
 @Component({
-  changeDetection: ChangeDetectionStrategy.Default,standalone: false,
+  changeDetection: ChangeDetectionStrategy.Eager,standalone: false,
   selector: 'table',
   templateUrl: './table.ng.html',
   styleUrls: ['./table.scss']

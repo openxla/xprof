@@ -11,7 +11,7 @@ import {takeUntil} from 'rxjs/operators';
  * stack frame address.
  */
 @Component({
-  changeDetection: ChangeDetectionStrategy.Default,standalone: false,
+  changeDetection: ChangeDetectionStrategy.Eager,standalone: false,
   selector: 'stack-frame-snippet',
   templateUrl: './stack_frame_snippet.ng.html',
   styleUrls: ['./stack_frame_snippet.scss'],

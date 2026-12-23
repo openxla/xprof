@@ -14,7 +14,7 @@ interface DetailInfo {
 
 /** A pod viewer details view component. */
 @Component({
-  changeDetection: ChangeDetectionStrategy.Default,standalone: false,
+  changeDetection: ChangeDetectionStrategy.Eager,standalone: false,
   selector: 'pod-viewer-details',
   templateUrl: './pod_viewer_details.ng.html',
   styleUrls: ['./pod_viewer_details.scss']

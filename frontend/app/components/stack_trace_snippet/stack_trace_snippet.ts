@@ -6,7 +6,7 @@ import {Address} from 'org_xprof/frontend/app/services/source_code_service/sourc
  * stack trace.
  */
 @Component({
-  changeDetection: ChangeDetectionStrategy.Default,standalone: false,
+  changeDetection: ChangeDetectionStrategy.Eager,standalone: false,
   selector: 'stack-trace-snippet',
   templateUrl: './stack_trace_snippet.ng.html',
   styleUrls: ['./stack_trace_snippet.scss'],

@@ -9,7 +9,7 @@ import {takeUntil} from 'rxjs/operators';
  * architecture in the program code.
  */
 @Component({
-  changeDetection: ChangeDetectionStrategy.Default,standalone: false,
+  changeDetection: ChangeDetectionStrategy.Eager,standalone: false,
   selector: 'view-architecture',
   templateUrl: './view_architecture.ng.html',
   styleUrls: ['./view_architecture.scss'],

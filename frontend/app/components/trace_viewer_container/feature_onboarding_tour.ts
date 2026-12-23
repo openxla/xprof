@@ -15,6 +15,7 @@
  * limitations under the License.
  */
 
+import {NgTemplateOutlet} from '@angular/common';
 import {
   ChangeDetectionStrategy,
   ChangeDetectorRef,
@@ -69,6 +70,7 @@ export interface OnboardingShortcutHint {
 /** Optional looping micro-illustration rendered at the top of the card. */
 export type OnboardingIllustration =
   | 'minimap'
+  | 'view_history'
   | 'time_range'
   | 'bookmarks'
   | 'hlo_arrows'
@@ -448,7 +450,7 @@ export function computeTourCardLayout(
   changeDetection: ChangeDetectionStrategy.OnPush,
   templateUrl: './feature_onboarding_tour.ng.html',
   styleUrls: ['./feature_onboarding_tour.scss'],
-  imports: [MatButtonModule, MatIconModule],
+  imports: [MatButtonModule, MatIconModule, NgTemplateOutlet],
 })
 export class FeatureOnboardingTour implements OnChanges, OnDestroy {
   private readonly cdRef = inject(ChangeDetectorRef);

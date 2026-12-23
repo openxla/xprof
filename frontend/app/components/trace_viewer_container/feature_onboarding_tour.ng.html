@@ -72,28 +72,31 @@
           </button>
         </div>
 
+        <ng-template #miniMinimapLanes>
+          <div class="mini-lane">
+            <span class="mini-bar b1"></span>
+            <span class="mini-bar b2"></span>
+            <span class="mini-bar b3"></span>
+          </div>
+          <div class="mini-lane">
+            <span class="mini-bar b4"></span>
+            <span class="mini-bar b5"></span>
+          </div>
+          <div class="mini-lane">
+            <span class="mini-bar b6"></span>
+            <span class="mini-bar b7"></span>
+            <span class="mini-bar b8"></span>
+          </div>
+        </ng-template>
         @for (visual of stepIllustrations(step); track visual) {
-          @if (visual === 'minimap') {
+        @if (visual === 'minimap') {
           <div class="tour-visual visual-minimap" aria-hidden="true">
             <div class="mini-minimap-frame">
               <div class="mini-minimap-ruler">
                 <span>0 s</span><span>2 s</span><span>4 s</span><span>6 s</span>
               </div>
               <div class="mini-minimap-lanes">
-                <div class="mini-lane">
-                  <span class="mini-bar b1"></span>
-                  <span class="mini-bar b2"></span>
-                  <span class="mini-bar b3"></span>
-                </div>
-                <div class="mini-lane">
-                  <span class="mini-bar b4"></span>
-                  <span class="mini-bar b5"></span>
-                </div>
-                <div class="mini-lane">
-                  <span class="mini-bar b6"></span>
-                  <span class="mini-bar b7"></span>
-                  <span class="mini-bar b8"></span>
-                </div>
+                <ng-container *ngTemplateOutlet="miniMinimapLanes"></ng-container>
                 <div class="mini-lens">
                   <span class="mini-lens-handle left"></span>
                   <span class="mini-lens-handle right"></span>
@@ -102,6 +105,21 @@
               <div class="mini-minimap-footer">
                 <span class="mini-fit-pill">Fit</span>
                 <span class="mini-hint-pill">Drag lens to pan · drag edges to zoom</span>
+              </div>
+            </div>
+          </div>
+        } @else if (visual === 'view_history') {
+          <div class="tour-visual visual-view-history" aria-hidden="true">
+            <div class="mini-minimap-frame">
+              <div class="mini-minimap-lanes">
+                <ng-container *ngTemplateOutlet="miniMinimapLanes"></ng-container>
+                <div class="mini-history-bookmark">
+                  <span class="mini-bookmark-badge">50 ms</span>
+                </div>
+              </div>
+              <div class="mini-minimap-footer">
+                <span class="mini-kbd-chip">← Previous view</span>
+                <span class="mini-kbd-chip">Next view →</span>
               </div>
             </div>
           </div>

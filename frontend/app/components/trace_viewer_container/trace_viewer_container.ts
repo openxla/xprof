@@ -193,6 +193,7 @@ export const COMMENTS_TAB_ID = 'comments';
 export const COLOR_PALETTE_ONBOARDING_STEP_ID = 'color_palette';
 
 const HLO_DEPENDENCY_ARROWS_STEP_ID = 'hlo_dependency_arrows';
+const VIEW_HISTORY_STEP_ID = 'view_history';
 const SETTINGS_BUTTON_SELECTOR = 'button[aria-label="Settings"]';
 
 const COMMENTS_TAB: RightSidePanelTab = {
@@ -371,6 +372,17 @@ function getUndoRedoShortcut(
   const key = event.key.toLowerCase();
   if (key === 'z') return event.shiftKey ? 'redo' : 'undo';
   if (!isMac && !event.shiftKey && key === 'y') return 'redo';
+  return null;
+}
+
+function getViewHistoryShortcut(
+  event: KeyboardEvent,
+): 'back' | 'forward' | null {
+  if (!event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) {
+    return null;
+  }
+  if (event.key === 'ArrowLeft') return 'back';
+  if (event.key === 'ArrowRight') return 'forward';
   return null;
 }
 
@@ -2709,6 +2721,30 @@ export class TraceViewerContainer
     }
   };
 
+  // WASM defers keyboard input while the tour is open. Let users try the
+  // history shortcuts on the card that teaches them.
+  private handleTourViewHistoryShortcut(event: KeyboardEvent): void {
+    const direction = getViewHistoryShortcut(event);
+    if (
+      !direction ||
+      this.featureOnboardingTour?.currentStep?.id !== VIEW_HISTORY_STEP_ID ||
+      event.defaultPrevented ||
+      event.isComposing ||
+      hasNonEmptyDomSelection() ||
+      this.isContainerHidden() ||
+      hasOpenOverlayDialog(this.el.nativeElement, /* includeMenus= */ true)
+    ) {
+      return;
+    }
+    event.preventDefault();
+    if (event.repeat) return;
+    if (direction === 'back') {
+      this.goToPreviousView();
+    } else {
+      this.goToNextView();
+    }
+  }
+
   private handleV2KeyDown(event: KeyboardEvent): void {
     if (isEditableKeyboardEventTarget(event)) return;
     if (this.showFeatureOnboarding) {
@@ -2721,6 +2757,8 @@ export class TraceViewerContainer
       ) {
         this.toggleSettings.emit();
         event.preventDefault();
+      } else {
+        this.handleTourViewHistoryShortcut(event);
       }
       return;
     }
@@ -3368,16 +3406,31 @@ export class TraceViewerContainer
 
   /**
    * Dismisses an active onboarding tour immediately (marking the current step
-   * seen) before opening a modal dialog such as Settings, and returns the
-   * active step id if one was visible.
+   * seen) before opening Settings, and returns the active step id if one was
+   * visible. Resume any remaining steps when Settings closes.
    */
   dismissFeatureOnboarding(): string | null {
     const hasRemainingSteps = this.hasRemainingOnboardingSteps();
-    const activeStepId =
-      this.featureOnboardingTour?.dismissCurrentStep() ?? null;
+    const activeStepId = this.dismissCurrentTourStep();
     if (activeStepId !== null && hasRemainingSteps) {
       this.resumeTourAfterSettings = true;
     }
+    return activeStepId;
+  }
+
+  /**
+   * Cancels replay after dismissal because opening the menu does not trigger
+   * `onSettingsDialogClosed()`.
+   */
+  protected dismissFeatureOnboardingForMenu(): void {
+    this.dismissCurrentTourStep();
+    this.resumeTourAfterSettings = false;
+    this.pendingReplayResumeSteps = null;
+  }
+
+  private dismissCurrentTourStep(): string | null {
+    const activeStepId =
+      this.featureOnboardingTour?.dismissCurrentStep() ?? null;
     if (this.showFeatureOnboarding) {
       this.showFeatureOnboarding = false;
       this.isReplayOnboarding = false;
@@ -3472,6 +3525,21 @@ export class TraceViewerContainer
         illustration: 'minimap',
       });
     }
+    const modifier = this.viewHistoryModifierLabel;
+    steps.push({
+      id: VIEW_HISTORY_STEP_ID,
+      eyebrow: 'View History',
+      isNew: true,
+      title: 'Back & Forward',
+      body: 'Zoomed in? Use Previous view to go back and Next view to return. Your bookmarks and notes stay put.',
+      shortcuts: [
+        {label: 'Back', keys: [modifier, '←']},
+        {label: 'Forward', keys: [modifier, '→']},
+      ],
+      placement: 'bottom',
+      targetSelector: '.view-history-actions, .overflow-menu-btn',
+      illustration: 'view_history',
+    });
     if (this.rightSidePanelEnabled && Boolean(this.commentsSessionId)) {
       const bookmarksEnabled = this.readFeatureFlag('bookmarks');
       steps.push({

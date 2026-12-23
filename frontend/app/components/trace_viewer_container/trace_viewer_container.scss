@@ -1258,6 +1258,7 @@ button.toolbar-action-btn.trace-tour-button.mat-mdc-icon-button.pulsing {
 }
 
 .navigation-actions-container,
+.view-history-actions,
 .toolbar-trailing-actions,
 .fullscreen-container {
   display: flex;
@@ -1265,7 +1266,8 @@ button.toolbar-action-btn.trace-tour-button.mat-mdc-icon-button.pulsing {
   flex-shrink: 0;
 }
 
-.navigation-actions-container {
+.navigation-actions-container,
+.view-history-actions {
   gap: 2px;
 }
 

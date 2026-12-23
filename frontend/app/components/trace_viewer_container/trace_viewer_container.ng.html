@@ -159,28 +159,30 @@
         <mat-icon fontSet="material-symbols-outlined" aria-hidden="true">center_focus_strong</mat-icon>
       </button>
       <span class="toolbar-divider" aria-hidden="true"></span>
-      <button
-        type="button"
-        mat-icon-button
-        class="toolbar-action-btn secondary-action"
-        [disabled]="!canGoToPreviousView"
-        [disabledInteractive]="true"
-        (click)="goToPreviousView()"
-        [matTooltip]="canGoToPreviousView ? 'Previous view (' + viewHistoryModifierLabel + '+←)' : 'No earlier view (' + viewHistoryModifierLabel + '+←)'"
-        aria-label="Previous view">
-        <mat-icon fontSet="material-symbols-outlined" aria-hidden="true">arrow_back</mat-icon>
-      </button>
-      <button
-        type="button"
-        mat-icon-button
-        class="toolbar-action-btn secondary-action"
-        [disabled]="!canGoToNextView"
-        [disabledInteractive]="true"
-        (click)="goToNextView()"
-        [matTooltip]="canGoToNextView ? 'Next view (' + viewHistoryModifierLabel + '+→)' : 'No later view (' + viewHistoryModifierLabel + '+→)'"
-        aria-label="Next view">
-        <mat-icon fontSet="material-symbols-outlined" aria-hidden="true">arrow_forward</mat-icon>
-      </button>
+      <div class="view-history-actions">
+        <button
+          type="button"
+          mat-icon-button
+          class="toolbar-action-btn secondary-action"
+          [disabled]="!canGoToPreviousView"
+          [disabledInteractive]="true"
+          (click)="goToPreviousView()"
+          [matTooltip]="canGoToPreviousView ? 'Previous view (' + viewHistoryModifierLabel + '+←)' : 'No earlier view (' + viewHistoryModifierLabel + '+←)'"
+          aria-label="Previous view">
+          <mat-icon fontSet="material-symbols-outlined" aria-hidden="true">arrow_back</mat-icon>
+        </button>
+        <button
+          type="button"
+          mat-icon-button
+          class="toolbar-action-btn secondary-action"
+          [disabled]="!canGoToNextView"
+          [disabledInteractive]="true"
+          (click)="goToNextView()"
+          [matTooltip]="canGoToNextView ? 'Next view (' + viewHistoryModifierLabel + '+→)' : 'No later view (' + viewHistoryModifierLabel + '+→)'"
+          aria-label="Next view">
+          <mat-icon fontSet="material-symbols-outlined" aria-hidden="true">arrow_forward</mat-icon>
+        </button>
+      </div>
     </div>
 
     <div class="spacer"></div>
@@ -202,6 +204,7 @@
         mat-icon-button
         class="toolbar-action-btn overflow-menu-btn"
         [matMenuTriggerFor]="toolbarOverflowMenu"
+        (menuOpened)="dismissFeatureOnboardingForMenu()"
         matTooltip="More options"
         aria-label="More options">
         <mat-icon aria-hidden="true">more_vert</mat-icon>

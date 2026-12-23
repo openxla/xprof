@@ -705,6 +705,70 @@ $card-radius: 18px;
   }
 }
 
+// Zoom around the same bookmark, then revisit the wide and close-up views.
+.visual-view-history {
+  .mini-minimap-lanes {
+    overflow: hidden;
+    padding-top: 20px;
+  }
+
+  .mini-history-bookmark {
+    background: #e91e63;
+    inset: 4px auto 4px 50%;
+    pointer-events: none;
+    position: absolute;
+    width: 2px;
+  }
+
+  .mini-minimap-footer {
+    justify-content: center;
+  }
+
+  @include motion {
+    .mini-lane {
+      animation: miniHistoryZoom 8s ease-in-out infinite;
+    }
+
+    .mini-kbd-chip {
+      animation: miniHistoryPress 8s ease infinite;
+
+      &:last-child {
+        animation-delay: 2s;
+      }
+    }
+  }
+}
+
+@keyframes miniHistoryZoom {
+  0%,
+  12%,
+  50%,
+  65%,
+  100% {
+    transform: scaleX(1);
+  }
+  22%,
+  40%,
+  75%,
+  90% {
+    transform: scaleX(2.5);
+  }
+}
+
+@keyframes miniHistoryPress {
+  38%,
+  47% {
+    background: var(--mat-sys-primary);
+    color: var(--mat-sys-on-primary);
+  }
+
+  34%,
+  51% {
+    background: var(--mat-sys-surface-container);
+    color: var(--mat-sys-on-surface-variant);
+  }
+}
+
 // HLO dependency arrows operand -> selected op -> consumer illustration.
 .mini-hlo-frame {
   position: relative;

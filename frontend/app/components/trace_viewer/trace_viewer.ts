@@ -5,10 +5,12 @@ import {
   AfterViewInit,
   ChangeDetectionStrategy,
   Component,
+  computed,
   inject,
   Injector,
   OnDestroy,
   OnInit,
+  signal,
   TemplateRef,
   ViewChild,
 } from '@angular/core';
@@ -329,10 +331,18 @@ export class TraceViewer implements OnInit, AfterViewInit, OnDestroy {
   sourceCodeServiceIsAvailable = false;
   hostList: string[] = [];
   private tags: string[] = [];
-  private hasGraphViewerTool = false;
+  private readonly routeRun = signal('');
+  private readonly currentRun = this.store.selectSignal(getCurrentRun);
+  private readonly runToolsMap = this.store.selectSignal(getRunToolsMap);
+  private readonly hasGraphViewerTool = computed(() => {
+    const run: string = this.routeRun() || this.currentRun();
+    const tools: readonly string[] | undefined = this.runToolsMap()?.[run];
+    if (!Array.isArray(tools)) return false;
+    return tools.some((tool: string) => tool.startsWith('graph_viewer'));
+  });
 
   get hloDependencyArrowsAvailable(): boolean {
-    return !this.isUploadMode && this.hasGraphViewerTool;
+    return !this.isUploadMode && this.hasGraphViewerTool();
   }
   enableFastMode = extractFastModeFromQueryParams({
     searchParams: this.dataService.getSearchParams?.(),
@@ -697,18 +707,6 @@ export class TraceViewer implements OnInit, AfterViewInit, OnDestroy {
         this.update(this.navigationEvent);
       });
 
-    combineLatest([
-      this.store.select(getRunToolsMap),
-      this.store.select(getCurrentRun),
-    ])
-      .pipe(takeUntil(this.destroyed))
-      .subscribe(([runToolsMap, currentRun]) => {
-        const run = currentRun || this.navigationEvent.run || '';
-        const tools: readonly string[] = runToolsMap?.[run] ?? [];
-        this.hasGraphViewerTool = tools.some((tool: string) =>
-          tool.startsWith('graph_viewer'),
-        );
-      });
     this.store
       .select(getTagsState)
       .pipe(
@@ -916,6 +914,7 @@ export class TraceViewer implements OnInit, AfterViewInit, OnDestroy {
   }
 
   update(event: NavigationEvent): void {
+    this.routeRun.set(event.run ?? '');
     this.isUploadMode = false;
     if (event.run) {
       this.sessionId = event.run;

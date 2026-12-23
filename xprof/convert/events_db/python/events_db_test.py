@@ -14,7 +14,7 @@
 # ==============================================================================
 """Tests for events_db Python bindings."""
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 import copy
 import functools
 import operator
@@ -29,6 +29,9 @@ from xprof.convert.events_db.python import events_db
 
 _TEST_DATA_PATH = (
     "org_xprof/xprof/convert/events_db/python/test_data/test.xplane.pb"
+)
+_HLO_OPS_TEST_DATA_PATH = (
+    "org_xprof/xprof/convert/events_db/python/test_data/hlo_ops.xplane.pb"
 )
 _PERF_COUNTERS_TEST_DATA_PATH = (
     "org_xprof/xprof/convert/events_db/python/test_data/"
@@ -1316,6 +1319,19 @@ def _test_xspace_bytes() -> bytes:
 
 
 @functools.cache
+def _hlo_ops_xspace_path() -> str:
+  path = runfiles.Create().Rlocation(_HLO_OPS_TEST_DATA_PATH)
+  assert path is not None
+  return path
+
+
+@functools.cache
+def _hlo_ops_xspace_bytes() -> bytes:
+  with open(_hlo_ops_xspace_path(), "rb") as f:
+    return f.read()
+
+
+@functools.cache
 def _perf_counters_xspace_path() -> str:
   path = runfiles.Create().Rlocation(_PERF_COUNTERS_TEST_DATA_PATH)
   assert path is not None
@@ -1858,6 +1874,399 @@ class PerfCounterBindingsTest(parameterized.TestCase):
     with self.assertRaises(TypeError):
       events_db.parse_perf_counters_bytes(
           _perf_counters_xspace_bytes(), schema, noop, False
+      )
+
+
+_SEQUENCE_FIELD_TYPES = frozenset({
+    events_db.FieldType.INT32_SEQUENCE,
+    events_db.FieldType.UINT32_SEQUENCE,
+    events_db.FieldType.INT64_SEQUENCE,
+    events_db.FieldType.UINT64_SEQUENCE,
+    events_db.FieldType.DOUBLE_SEQUENCE,
+    events_db.FieldType.STRING_SEQUENCE,
+})
+
+_EXPECTED_HLO_OP_META_COLUMNS = (
+    ("module_name", events_db.FieldType.STRING),
+    ("module_id", events_db.FieldType.UINT64),
+    ("op_fingerprint", events_db.FieldType.UINT64),
+    ("op_name", events_db.FieldType.STRING),
+    ("dedup_op_name", events_db.FieldType.STRING),
+    ("op_fulltext", events_db.FieldType.STRING),
+    ("tf_op_name", events_db.FieldType.STRING),
+    ("tf_op_type", events_db.FieldType.STRING),
+    ("source_line", events_db.FieldType.STRING),
+    ("op_category", events_db.FieldType.STRING),
+    ("flops", events_db.FieldType.UINT64),
+    ("bytes_accessed", events_db.FieldType.UINT64),
+    ("hbm_bytes_read", events_db.FieldType.UINT64),
+    ("hbm_bytes_write", events_db.FieldType.UINT64),
+    ("cmem_bytes_read", events_db.FieldType.UINT64),
+    ("cmem_bytes_write", events_db.FieldType.UINT64),
+    ("vmem_bytes_read", events_db.FieldType.UINT64),
+    ("vmem_bytes_write", events_db.FieldType.UINT64),
+    ("precision_bits", events_db.FieldType.UINT32),
+    ("input_shapes", events_db.FieldType.STRING_SEQUENCE),
+    ("output_shapes", events_db.FieldType.STRING_SEQUENCE),
+    ("backend_config", events_db.FieldType.STRING),
+    ("device_flops", events_db.FieldType.UINT64),
+    ("computational_primitive_bitwidth", events_db.FieldType.UINT32),
+    ("input_bitwidths", events_db.FieldType.UINT32_SEQUENCE),
+)
+
+_HLO_OP_META_COST_COLUMNS = frozenset({
+    "flops",
+    "bytes_accessed",
+    "hbm_bytes_read",
+    "hbm_bytes_write",
+    "cmem_bytes_read",
+    "cmem_bytes_write",
+    "vmem_bytes_read",
+    "vmem_bytes_write",
+    "device_flops",
+    "computational_primitive_bitwidth",
+    "input_bitwidths",
+})
+
+
+class _HloOpMetaCollector:
+  """Copies present HLO op metadata fields and records finalize calls."""
+
+  def __init__(self, columns: Sequence[events_db.ColumnSpec]) -> None:
+    self._columns = tuple(columns)
+    self.rows: list[dict[str, object]] = []
+    self.finalize_statuses: list[events_db.ParseStatus] = []
+
+  def consume(self, record: events_db.Record) -> events_db.StepControl:
+    row: dict[str, object] = {}
+    for col in self._columns:
+      if not record.has_field(col.field):
+        continue
+      field_value = record[col.field]
+      if col.type in _SEQUENCE_FIELD_TYPES:
+        field_value = tuple(field_value)
+      row[col.name] = field_value
+    self.rows.append(row)
+    return events_db.StepControl.CONTINUE
+
+  def finalize(self, status: events_db.ParseStatus) -> None:
+    self.finalize_statuses.append(status)
+
+
+def _noop_consumer(record: events_db.Record) -> events_db.StepControl:
+  del record
+  return events_db.StepControl.CONTINUE
+
+
+class HloOpMetaBindingsTest(parameterized.TestCase):
+
+  def test_hlo_op_meta_columns_registers_twenty_five_standard_columns(self):
+    schema = events_db.Schema()
+    columns = events_db.hlo_op_meta_columns(schema)
+    self.assertIsInstance(columns, list)
+    self.assertLen(columns, 25)
+    self.assertEqual(schema.size, 25)
+    self.assertEqual(
+        [(col.name, col.type) for col in columns],
+        list(_EXPECTED_HLO_OP_META_COLUMNS),
+    )
+    self.assertEmpty([col for col in columns if not col.field.is_valid()])
+    self.assertEqual(
+        [schema.get_field_name(col.field) for col in columns],
+        [col.name for col in columns],
+    )
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="file_default",
+          parse_fn=lambda schema, consumer: events_db.parse_hlo_op_metas_file(
+              file_path=_hlo_ops_xspace_path(),
+              schema=schema,
+              consumer=consumer,
+          ),
+          expected_finalizes=(events_db.ParseStatus.COMPLETE,),
+      ),
+      dict(
+          testcase_name="file_finalize_true",
+          parse_fn=lambda schema, consumer: events_db.parse_hlo_op_metas_file(
+              file_path=_hlo_ops_xspace_path(),
+              schema=schema,
+              consumer=consumer,
+              finalize=True,
+          ),
+          expected_finalizes=(events_db.ParseStatus.COMPLETE,),
+      ),
+      dict(
+          testcase_name="file_finalize_false",
+          parse_fn=lambda schema, consumer: events_db.parse_hlo_op_metas_file(
+              file_path=_hlo_ops_xspace_path(),
+              schema=schema,
+              consumer=consumer,
+              finalize=False,
+          ),
+          expected_finalizes=(),
+      ),
+      dict(
+          testcase_name="bytes_default",
+          parse_fn=lambda schema, consumer: events_db.parse_hlo_op_metas_bytes(
+              bytes=_hlo_ops_xspace_bytes(),
+              schema=schema,
+              consumer=consumer,
+          ),
+          expected_finalizes=(events_db.ParseStatus.COMPLETE,),
+      ),
+      dict(
+          testcase_name="bytes_finalize_true",
+          parse_fn=lambda schema, consumer: events_db.parse_hlo_op_metas_bytes(
+              bytes=_hlo_ops_xspace_bytes(),
+              schema=schema,
+              consumer=consumer,
+              finalize=True,
+          ),
+          expected_finalizes=(events_db.ParseStatus.COMPLETE,),
+      ),
+      dict(
+          testcase_name="bytes_finalize_false",
+          parse_fn=lambda schema, consumer: events_db.parse_hlo_op_metas_bytes(
+              bytes=_hlo_ops_xspace_bytes(),
+              schema=schema,
+              consumer=consumer,
+              finalize=False,
+          ),
+          expected_finalizes=(),
+      ),
+  )
+  def test_parse_hlo_op_metas_file_and_bytes(
+      self,
+      parse_fn: Callable[
+          [events_db.Schema, _HloOpMetaCollector], events_db.ParseStatus
+      ],
+      expected_finalizes: tuple[events_db.ParseStatus, ...],
+  ):
+    schema = events_db.Schema()
+    collector = _HloOpMetaCollector(events_db.hlo_op_meta_columns(schema))
+
+    status = parse_fn(schema, collector)
+
+    self.assertEqual(status, events_db.ParseStatus.COMPLETE)
+    self.assertEqual(collector.finalize_statuses, list(expected_finalizes))
+    self.assertLen(collector.rows, 4)
+
+    common = {
+        "module_name": "sample_module(42)",
+        "module_id": 42,
+        "precision_bits": 32,
+        "output_shapes": ("f32[2,2]",),
+        "backend_config": "",
+    }
+    expected_rows = {
+        "lhs": {
+            **common,
+            "op_name": "lhs",
+            "dedup_op_name": "",
+            "tf_op_name": "",
+            "tf_op_type": "",
+            "source_line": "",
+            "op_category": "parameter",
+        },
+        "rhs": {
+            **common,
+            "op_name": "rhs",
+            "dedup_op_name": "",
+            "tf_op_name": "",
+            "tf_op_type": "",
+            "source_line": "",
+            "op_category": "parameter",
+        },
+        "sum": {
+            **common,
+            "op_name": "sum",
+            "dedup_op_name": "sum_dedup",
+            "tf_op_name": "layer/add",
+            "tf_op_type": "AddV2",
+            "source_line": "model.py:12",
+            "op_category": "non-fusion elementwise",
+            "input_shapes": ("f32[2,2]", "f32[2,2]"),
+        },
+        "prod": {
+            **common,
+            "op_name": "prod",
+            "dedup_op_name": "",
+            "tf_op_name": "layer/dot",
+            "tf_op_type": "MatMul",
+            "source_line": "model.py:13",
+            "op_category": "dot",
+            "input_shapes": ("f32[2,2]", "f32[2,2]"),
+        },
+    }
+    self.assertLen(collector.rows, len(expected_rows))
+    rows_by_op = {row["op_name"]: row for row in collector.rows}
+    self.assertEmpty(
+        _HLO_OP_META_COST_COLUMNS.intersection(
+            set().union(*(row.keys() for row in collector.rows))
+        )
+    )
+    self.assertEmpty([
+        op_name
+        for op_name, row in rows_by_op.items()
+        if not (
+            isinstance(row.get("op_fingerprint"), int)
+            and not isinstance(row.get("op_fingerprint"), bool)
+            and row["op_fingerprint"] > 0
+            and isinstance(row.get("op_fulltext"), str)
+            and row["op_fulltext"]
+        )
+    ])
+    self.assertEqual(
+        {
+            op_name: {
+                name: value
+                for name, value in row.items()
+                if name not in ("op_fingerprint", "op_fulltext")
+            }
+            for op_name, row in rows_by_op.items()
+        },
+        expected_rows,
+    )
+
+  def test_parse_hlo_op_metas_bytes_empty_returns_zero_rows(self):
+    schema = events_db.Schema()
+    collector = _HloOpMetaCollector(events_db.hlo_op_meta_columns(schema))
+
+    status = events_db.parse_hlo_op_metas_bytes(b"", schema, collector)
+
+    self.assertEqual(status, events_db.ParseStatus.COMPLETE)
+    self.assertEmpty(collector.rows)
+    self.assertEqual(
+        collector.finalize_statuses, [events_db.ParseStatus.COMPLETE]
+    )
+
+  def test_parse_hlo_op_metas_bytes_streaming_does_not_dedup(self):
+    schema = events_db.Schema()
+    collector = _HloOpMetaCollector(events_db.hlo_op_meta_columns(schema))
+
+    first_status = events_db.parse_hlo_op_metas_bytes(
+        _hlo_ops_xspace_bytes(), schema, collector, finalize=False
+    )
+    second_status = events_db.parse_hlo_op_metas_bytes(
+        _hlo_ops_xspace_bytes(), schema, collector, finalize=False
+    )
+
+    self.assertEqual(first_status, events_db.ParseStatus.COMPLETE)
+    self.assertEqual(second_status, events_db.ParseStatus.COMPLETE)
+    self.assertLen(collector.rows, 8)
+    self.assertEmpty(collector.finalize_statuses)
+
+  def test_parse_hlo_op_metas_zero_gil_parquet_and_deferred_finalize(self):
+    schema = events_db.Schema()
+    columns = events_db.hlo_op_meta_columns(schema)
+    output_path = os.path.join(
+        self.create_tempdir().full_path, "hlo_ops.parquet"
+    )
+    consumer = events_db.ParquetRecordConsumer(
+        columns,
+        output_path,
+        events_db.ParquetExportOptions(
+            batch_size=128,
+            compression_type=events_db.ArrowCompressionType.UNCOMPRESSED,
+        ),
+    )
+
+    self.assertEqual(
+        events_db.parse_hlo_op_metas_file(
+            _hlo_ops_xspace_path(), schema, consumer, finalize=False
+        ),
+        events_db.ParseStatus.COMPLETE,
+    )
+    self.assertEqual(consumer.record_count, 4)
+
+    self.assertEqual(
+        events_db.parse_hlo_op_metas_bytes(
+            _hlo_ops_xspace_bytes(), schema, consumer, finalize=False
+        ),
+        events_db.ParseStatus.COMPLETE,
+    )
+    self.assertEqual(consumer.record_count, 8)
+    consumer.finalize(events_db.ParseStatus.COMPLETE)
+
+    with open(output_path, "rb") as f:
+      content = f.read()
+    self.assertStartsWith(content, b"PAR1")
+    self.assertEndsWith(content, b"PAR1")
+    self.assertIn(b"sample_module(42)", content)
+    self.assertIn(b"sum_dedup", content)
+    self.assertIn(b"layer/add", content)
+    self.assertIn(b"layer/dot", content)
+    self.assertEmpty([
+        name
+        for name, _ in _EXPECTED_HLO_OP_META_COLUMNS
+        if name.encode() not in content
+    ])
+
+  def test_parse_hlo_op_metas_missing_file_raises_without_finalizing(self):
+    schema = events_db.Schema()
+    collector = _HloOpMetaCollector(events_db.hlo_op_meta_columns(schema))
+
+    with self.assertRaisesRegex(RuntimeError, r"missing\.xplane\.pb"):
+      events_db.parse_hlo_op_metas_file(
+          "/nonexistent/missing.xplane.pb", schema, collector
+      )
+
+    self.assertEmpty(collector.rows)
+    self.assertEmpty(collector.finalize_statuses)
+
+  def test_parse_hlo_op_metas_errors_early_stop_and_empty_file(self):
+    schema = events_db.Schema()
+    collector = _HloOpMetaCollector(events_db.hlo_op_meta_columns(schema))
+    with self.assertRaisesRegex(
+        RuntimeError, "Failed to parse binary XSpace protobuf"
+    ):
+      events_db.parse_hlo_op_metas_bytes(b"corrupt", schema, collector)
+    self.assertEmpty(collector.finalize_statuses)
+
+    self.assertEqual(
+        events_db.parse_hlo_op_metas_bytes(
+            _hlo_ops_xspace_bytes(),
+            schema,
+            lambda r: events_db.StepControl.STOP,
+        ),
+        events_db.ParseStatus.STOPPED_EARLY,
+    )
+    self.assertEqual(
+        events_db.parse_hlo_op_metas_file(
+            _test_xspace_path(), schema, collector
+        ),
+        events_db.ParseStatus.COMPLETE,
+    )
+    self.assertEmpty(collector.rows)
+    self.assertEqual(
+        collector.finalize_statuses, [events_db.ParseStatus.COMPLETE]
+    )
+
+  def test_parse_hlo_op_metas_raises_when_schema_full(self):
+    small_schema = events_db.Schema(max_field_count=2)
+    collector = _HloOpMetaCollector(())
+
+    with self.assertRaisesRegex(RuntimeError, "max_field_count"):
+      events_db.parse_hlo_op_metas_file(
+          _hlo_ops_xspace_path(), small_schema, collector
+      )
+    with self.assertRaisesRegex(RuntimeError, "max_field_count"):
+      events_db.parse_hlo_op_metas_bytes(
+          _hlo_ops_xspace_bytes(), small_schema, collector
+      )
+    self.assertEmpty(collector.finalize_statuses)
+
+  def test_finalize_is_keyword_only(self):
+    schema = events_db.Schema()
+
+    with self.assertRaisesRegex(TypeError, "incompatible function arguments"):
+      events_db.parse_hlo_op_metas_file(
+          _hlo_ops_xspace_path(), schema, _noop_consumer, False
+      )
+    with self.assertRaisesRegex(TypeError, "incompatible function arguments"):
+      events_db.parse_hlo_op_metas_bytes(
+          _hlo_ops_xspace_bytes(), schema, _noop_consumer, False
       )
 
 

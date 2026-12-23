@@ -60,7 +60,8 @@ Parquet Exporting & Streaming:
 
   - Direct Zero-GIL C++ Streaming:
     When passed to `parse_xspace_file`, `parse_xspace_bytes`,
-    `parse_perf_counters_file`, or `parse_perf_counters_bytes`, the C++ parser
+    `parse_perf_counters_file`, `parse_perf_counters_bytes`,
+    `parse_hlo_op_metas_file`, or `parse_hlo_op_metas_bytes`, the C++ parser
     detects `ParquetRecordConsumer` and streams records directly into batched
     Parquet row groups across multiple worker threads without acquiring the
     Python GIL.
@@ -81,8 +82,9 @@ Parquet Exporting & Streaming:
   - Choosing Columns:
     `ParquetRecordConsumer(schema, ...)` always writes the standard trace-event
     columns, so use it only with `parse_xspace_file` and `parse_xspace_bytes`.
-    Performance counter records use different fields: to export them, pass
-    `perf_counter_columns(schema)` instead of `schema`. Otherwise parsing
+    Performance counter and HLO operation metadata records use different
+    fields: to export them, pass `perf_counter_columns(schema)` or
+    `hlo_op_meta_columns(schema)` instead of `schema`. Otherwise parsing
     succeeds but the file has the trace-event columns, almost all of them null.
 
     ```py
@@ -92,6 +94,30 @@ Parquet Exporting & Streaming:
         schema,
         events_db.ParquetRecordConsumer(
             events_db.perf_counter_columns(schema), "perf_counters.parquet"))
+    ```
+
+    For HLO operation metadata, prefer
+    `pywrap_events_db_c_api.xspace_to_parquet_tables` or
+    `pywrap_events_db_c_api.HloOpsParquetWriter` (or C++
+    `HloOpMetaParquetExportOptions`), which configure streaming buffered row
+    groups, a 64 MiB dictionary limit, and disabled statistics. Calling
+    `ParquetRecordConsumer(hlo_op_meta_columns(schema), ...)` directly uses
+    default unbuffered settings (1 MiB dictionary limit, statistics enabled,
+    one row group per batch), which produces substantially larger files on wide
+    profiles and fails with an error if a single batch exceeds 2 GiB per column;
+    if you construct it directly, pass a small
+    `batch_size` such as `128`. Streaming multiple hosts with `finalize=False`
+    does not perform cross-file `program_id` deduplication.
+
+    ```py
+    schema = events_db.Schema()
+    events_db.parse_hlo_op_metas_file(
+        "trace.xplane.pb",
+        schema,
+        events_db.ParquetRecordConsumer(
+            events_db.hlo_op_meta_columns(schema),
+            "hlo_ops.parquet",
+            events_db.ParquetExportOptions(batch_size=128)))
     ```
 """
 
@@ -116,6 +142,9 @@ Record = pywrap_events_db.Record
 RecordConsumerRef = pywrap_events_db.RecordConsumerRef
 Schema = pywrap_events_db.Schema
 StepControl = pywrap_events_db.StepControl
+hlo_op_meta_columns = pywrap_events_db.hlo_op_meta_columns
+parse_hlo_op_metas_bytes = pywrap_events_db.parse_hlo_op_metas_bytes
+parse_hlo_op_metas_file = pywrap_events_db.parse_hlo_op_metas_file
 parse_perf_counters_bytes = pywrap_events_db.parse_perf_counters_bytes
 parse_perf_counters_file = pywrap_events_db.parse_perf_counters_file
 parse_xspace_bytes = pywrap_events_db.parse_xspace_bytes
@@ -219,6 +248,9 @@ __all__ = [
     "RecordConsumerRef",
     "Schema",
     "StepControl",
+    "hlo_op_meta_columns",
+    "parse_hlo_op_metas_bytes",
+    "parse_hlo_op_metas_file",
     "parse_perf_counters_bytes",
     "parse_perf_counters_file",
     "parse_xspace_bytes",

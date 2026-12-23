@@ -39,6 +39,7 @@ limitations under the License.
 #include "third_party/nanobind/include/nanobind/stl/string_view.h"
 #include "third_party/nanobind/include/nanobind/stl/variant.h"
 #include "tsl/profiler/protobuf/xplane.pb.h"
+#include "xprof/convert/events_db/hlo_op_meta_parser.h"
 #include "xprof/convert/events_db/parquet_record_consumer.h"
 #include "xprof/convert/events_db/perf_counter_parser.h"
 #include "xprof/convert/events_db/record_consumer.h"
@@ -104,6 +105,14 @@ std::vector<ColumnSpec> PyToColumnSpecs(nb::sequence seq) {
     columns.push_back(nb::cast<const ColumnSpec&>(item));
   }
   return columns;
+}
+
+nb::list ColumnSpecsToList(const std::vector<ColumnSpec>& columns) {
+  nb::list result;
+  for (const ColumnSpec& col : columns) {
+    result.append(col);
+  }
+  return result;
 }
 
 // Binds `std::vector<T>` as a read-only `Sequence` view to avoid copies on
@@ -735,12 +744,7 @@ NB_MODULE(pywrap_events_db, m) {
   m.def(
       "trace_event_columns",
       [](Schema& schema) -> nb::list {
-        const std::vector<ColumnSpec> columns = TraceEventColumns(schema);
-        nb::list result;
-        for (const ColumnSpec& col : columns) {
-          result.append(col);
-        }
-        return result;
+        return ColumnSpecsToList(TraceEventColumns(schema));
       },
       "schema"_a,
       "Registers the standard trace-event fields in `schema` and returns their "
@@ -749,15 +753,19 @@ NB_MODULE(pywrap_events_db, m) {
   m.def(
       "perf_counter_columns",
       [](Schema& schema) -> nb::list {
-        const std::vector<ColumnSpec> columns = PerfCounterColumns(schema);
-        nb::list result;
-        for (const ColumnSpec& col : columns) {
-          result.append(col);
-        }
-        return result;
+        return ColumnSpecsToList(PerfCounterColumns(schema));
       },
       "schema"_a,
       "Registers the standard performance counter fields in `schema` and "
+      "returns their ordered list of `ColumnSpec` entries.");
+
+  m.def(
+      "hlo_op_meta_columns",
+      [](Schema& schema) -> nb::list {
+        return ColumnSpecsToList(HloOpMetaColumns(schema));
+      },
+      "schema"_a,
+      "Registers the standard HLO operation metadata fields in `schema` and "
       "returns their ordered list of `ColumnSpec` entries.");
 
   // Bind Schema
@@ -1030,7 +1038,7 @@ NB_MODULE(pywrap_events_db, m) {
         return oss.str();
       });
 
-  // Expose the XSpace and performance counter parsers.
+  // Expose the XSpace, performance counter, and HLO operation metadata parsers.
   m.def(
       "parse_xspace_file",
       [](std::string_view file_path, Schema& schema, RecordConsumerRef consumer,
@@ -1094,6 +1102,47 @@ NB_MODULE(pywrap_events_db, m) {
       "consumer unfinalized so multiple parses can stream into it. To stream "
       "into a `ParquetRecordConsumer`, construct it with "
       "`perf_counter_columns(schema)`.");
+
+  m.def(
+      "parse_hlo_op_metas_file",
+      [](std::string_view file_path, Schema& schema, RecordConsumerRef consumer,
+         bool finalize) -> ParseStatus {
+        return RunParse(consumer, finalize, [&](RecordConsumerRef ref) {
+          return ParseHloOpMetas(
+              absl::string_view(file_path.data(), file_path.size()), schema,
+              ref);
+        });
+      },
+      "file_path"_a, "schema"_a, "consumer"_a, nb::kw_only(),
+      "finalize"_a = true,
+      "Parses HLO operation metadata from an XSpace binary protobuf file into "
+      "the record consumer. If finalize is False, leaves consumer unfinalized "
+      "so multiple parses can stream into it; streaming multiple hosts does "
+      "not perform cross-file `program_id` deduplication. For Parquet export, "
+      "prefer `pywrap_events_db_c_api`; if constructing "
+      "`ParquetRecordConsumer` directly with `hlo_op_meta_columns(schema)`, "
+      "see the `events_db` module docstring for buffering and batch-size "
+      "limits.");
+
+  m.def(
+      "parse_hlo_op_metas_bytes",
+      [](nb::bytes bytes, Schema& schema, RecordConsumerRef consumer,
+         bool finalize) -> ParseStatus {
+        return RunParseBytes(bytes, consumer, finalize,
+                             [&](const tensorflow::profiler::XSpace& xspace,
+                                 RecordConsumerRef ref) {
+                               return ParseHloOpMetas(xspace, schema, ref);
+                             });
+      },
+      "bytes"_a, "schema"_a, "consumer"_a, nb::kw_only(), "finalize"_a = true,
+      "Parses HLO operation metadata from an in-memory binary XSpace protobuf "
+      "buffer into the record consumer. If finalize is False, leaves consumer "
+      "unfinalized so multiple parses can stream into it; streaming multiple "
+      "hosts does not perform cross-file `program_id` deduplication. For "
+      "Parquet export, prefer `pywrap_events_db_c_api`; if constructing "
+      "`ParquetRecordConsumer` directly with `hlo_op_meta_columns(schema)`, "
+      "see the `events_db` module docstring for buffering and batch-size "
+      "limits.");
 
   // Test helper for `arrow::Compression::type` `type_caster`.
   m.def("_test_roundtrip_arrow_compression",

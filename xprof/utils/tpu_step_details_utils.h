@@ -28,19 +28,19 @@ inline double InfeedTimeMs(const PerTpuStepDetails& details) {
   return details.tc_infeed_time_ms() + details.scv0_infeed_time_ms();
 }
 
-inline double AllReduceTimeMs(const PerTpuStepDetails& details) {
-  return details.all_reduce_compute_time_ms() +
-         details.all_reduce_sync_time_ms();
-}
-
-inline double NonIdleTimeMs(const PerTpuStepDetails& details) {
+// Sum of non-idle step-time components that are mutually exclusive with
+// TC idle time (all-reduce overlaps TC compute and is excluded).
+inline double NonIdleStepComponentsMs(const PerTpuStepDetails& details) {
   return ComputeTimeMs(details) + InfeedTimeMs(details) +
-         AllReduceTimeMs(details) + details.tc_outfeed_time_ms();
+         details.tc_outfeed_time_ms() + details.host_transfer_ms();
 }
 
-// Time spent by a training step on TPU.
-inline double StepTimeMs(const PerTpuStepDetails& details) {
-  return NonIdleTimeMs(details) + details.tc_idle_time_ms();
+// Returns the sum of mutually exclusive stacked TPU step-time components
+// (excluding overlapping all-reduce and including host transfer). Matches the
+// slowest non-SparseCore core's step duration unless its non-idle components
+// exceed that duration and tc_idle_time_ms clamps to 0.
+inline double TpuStepDurationMs(const PerTpuStepDetails& details) {
+  return NonIdleStepComponentsMs(details) + details.tc_idle_time_ms();
 }
 
 }  // namespace profiler

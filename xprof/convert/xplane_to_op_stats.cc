@@ -1144,8 +1144,7 @@ absl::StatusOr<OpStats> ConvertXSpaceToOpStats(const XSpace& space,
       if (host_plane != nullptr) {
         auto run_step_analysis = [&](const auto& db) {
           MayFixTpuStepAnalysis(host_step_events, db,
-                                *op_stats.mutable_step_db(),
-                                op_stats.core_id_to_details());
+                                *op_stats.mutable_step_db());
         };
         if (use_flat_op_metrics_db) {
           run_step_analysis(op_stats.flat_device_op_metrics_db());

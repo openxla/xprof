@@ -251,6 +251,7 @@ py_test(
     visibility = ["//visibility:public"],
     deps = [
         "//plugin/xprof/cli/internal:decorators",
+        "//plugin/xprof/cli/internal:trace_selection",
         "//plugin/xprof/cli/internal/oss:xprof_client",
         "//plugin/xprof/cli/tools:get_overview_tool",
         "//plugin/xprof/protobuf:op_stats_proto_py",

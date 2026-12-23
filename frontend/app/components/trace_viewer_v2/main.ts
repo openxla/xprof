@@ -1201,7 +1201,7 @@ async function processUploadedFile(
     if (uploadHandle.isCancelled()) {
       return;
     }
-    let uint8Array = new Uint8Array(arrayBuffer);
+    let uint8Array: Uint8Array = new Uint8Array(arrayBuffer);
 
     if (hasGzipMagicNumber(uint8Array)) {
       let decompressed: Uint8Array;

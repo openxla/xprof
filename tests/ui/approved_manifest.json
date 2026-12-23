@@ -2,393 +2,393 @@
   "approved_diffs": {
     "compiler.graph_and_multihost_scale:00_overview_page": {
       "decision": "INTENTIONAL",
-      "diff_hash": "139016a6dd2fbb68",
-      "rationale": "Intentional rewording of one inline script comment in static/index.html (runtime.js fallback note); comment text only, 0 pixel or network diff.",
-      "timestamp": "2026-12-13T02:52:11.869761+00:00"
+      "diff_hash": "c964e5df1e97df43",
+      "rationale": "Intentional Angular 22.3.4 and Angular Material 22.3.4 upgrade diff: additional empty template comment anchors (<!---->) in DOM structure (+1/-1 lines); 0 pixel or network diff.",
+      "timestamp": "2026-12-22T08:15:26.117693+00:00"
     },
     "compiler.graph_and_multihost_scale:01_switch_tool_HLO Op Stats": {
       "decision": "INTENTIONAL",
-      "diff_hash": "4f743e1fcd1f6b2c",
-      "rationale": "Intentional rewording of one inline script comment in static/index.html (runtime.js fallback note); comment text only, 0 pixel or network diff.",
-      "timestamp": "2026-12-13T02:52:11.869761+00:00"
+      "diff_hash": "718b7fc82e52d6de",
+      "rationale": "Intentional Angular 22.3.4 and Angular Material 22.3.4 upgrade diff: additional empty template comment anchors (<!---->) in DOM structure (+1/-1 lines); 0 pixel or network diff.",
+      "timestamp": "2026-12-22T08:15:26.119125+00:00"
     },
     "compiler.graph_and_multihost_scale:02_switch_tool_Graph Viewer": {
       "decision": "INTENTIONAL",
-      "diff_hash": "99de8192dc14affc",
-      "rationale": "Intentional non-blocking op_profile serving-metadata request (program_serving_metadata=true, op_profile_limit=1, group_by=program) on Graph Viewer load; network-only diff, 0 pixel or DOM diff.",
-      "timestamp": "2026-12-18T12:39:00+00:00"
+      "diff_hash": "05a50ee7b3ef7ca6",
+      "rationale": "Intentional Angular 22.3.4 and Angular Material 22.3.4 upgrade diff: additional empty template comment anchors (<!---->) and updated <mat-checkbox> <label>/<span> markup with aria-hidden=\"true\" on decorative elements (+1/-1 lines); 0 pixel or network diff.",
+      "timestamp": "2026-12-22T08:15:26.120636+00:00"
     },
     "compiler.graph_and_multihost_scale:03_select_module_jit_train_step": {
       "decision": "INTENTIONAL",
-      "diff_hash": "9354582602d50c2e",
-      "rationale": "Intentional SearchableDropdown trigger markup (<mat-select-trigger> wrapper for optional secondary badges/tooltips) and bound [panelClass] attribute in Memory Viewer and Graph Viewer; DOM structure only (+1/-1 lines), 0 pixel or network diff.",
-      "timestamp": "2026-12-17T16:33:00+00:00"
+      "diff_hash": "4ebbb047008f3bdf",
+      "rationale": "Intentional Angular 22.3.4 and Angular Material 22.3.4 upgrade diff: additional empty template comment anchors (<!---->), updated <mat-checkbox> <label>/<span> markup with aria-hidden=\"true\" on decorative elements, and updated <mat-chip-option> markup (<span class=\"mat-mdc-chip-touch-target\"></span>, role=\"presentation\" on the primary chip cell, and reordered classes mdc-evolution-chip--with-primary-graphic and mat-mdc-chip-action) across 170 chips (+1/-1 lines), causing expected block touch-target vertical spacing between Graph Viewer chip rows at 1280x900 (268,867 px, 23.3391% of 1,152,000 px); 0 network diff.",
+      "timestamp": "2026-12-22T08:15:26.122161+00:00"
     },
     "compiler.graph_and_multihost_scale:04_plot_graph_node_fusion.": {
       "decision": "INTENTIONAL",
-      "diff_hash": "fb4e51bbad5538ad",
-      "rationale": "Intentional SearchableDropdown trigger markup (<mat-select-trigger> wrapper for optional secondary badges/tooltips) and bound [panelClass] attribute in Memory Viewer and Graph Viewer; DOM structure only (+1/-1 lines), 0 pixel or network diff.",
-      "timestamp": "2026-12-17T16:33:00+00:00"
+      "diff_hash": "d664528e97113dcc",
+      "rationale": "Intentional Angular 22.3.4 and Angular Material 22.3.4 upgrade diff: additional empty template comment anchors (<!---->) and updated <mat-checkbox> <label>/<span> markup with aria-hidden=\"true\" on decorative elements (+1/-1 lines); 0 pixel or network diff.",
+      "timestamp": "2026-12-22T08:15:26.123473+00:00"
     },
     "compiler.graph_and_multihost_scale:05_goto_v6e-4-training/overview_page": {
       "decision": "INTENTIONAL",
-      "diff_hash": "91032e9de5d3b7e8",
-      "rationale": "Intentional rewording of one inline script comment in static/index.html (runtime.js fallback note); comment text only, 0 pixel or network diff.",
-      "timestamp": "2026-12-13T02:52:11.869761+00:00"
+      "diff_hash": "799672662dfd5d0f",
+      "rationale": "Intentional Angular 22.3.4 and Angular Material 22.3.4 upgrade diff: additional empty template comment anchors (<!---->) in DOM structure (+1/-1 lines); 0 pixel or network diff.",
+      "timestamp": "2026-12-22T08:15:26.124759+00:00"
     },
     "compiler.graph_and_multihost_scale:06_select_host_t1v-n-9bfa07b4-w-0": {
       "decision": "INTENTIONAL",
-      "diff_hash": "23dfa7d78c63446e",
-      "rationale": "Intentional rewording of one inline script comment in static/index.html (runtime.js fallback note); comment text only, 0 pixel or network diff.",
-      "timestamp": "2026-12-13T02:52:11.869761+00:00"
+      "diff_hash": "bb7f612f35a5ca33",
+      "rationale": "Intentional Angular 22.3.4 and Angular Material 22.3.4 upgrade diff: additional empty template comment anchors (<!---->) in DOM structure (+1/-1 lines); 0 pixel or network diff.",
+      "timestamp": "2026-12-22T08:15:26.126174+00:00"
     },
     "compiler.graph_and_multihost_scale:07_switch_tool_Trace Viewer": {
       "decision": "INTENTIONAL",
-      "diff_hash": "464cee028386efe4",
-      "rationale": "Intentional rewording of one inline script comment in static/index.html (runtime.js fallback note); comment text only, 0 pixel or network diff.",
-      "timestamp": "2026-12-13T02:52:11.869761+00:00"
+      "diff_hash": "ab638a35e62b07cd",
+      "rationale": "Intentional Angular 22.3.4 and Angular Material 22.3.4 upgrade diff: additional empty template comment anchors (<!---->) in DOM structure (+1/-1 lines); 0 pixel or network diff.",
+      "timestamp": "2026-12-22T17:18:09.033328+00:00"
     },
     "compiler.graph_and_multihost_scale:08_switch_tool_Overview Page": {
       "decision": "INTENTIONAL",
-      "diff_hash": "12273b7e3ec654aa",
-      "rationale": "Intentional rewording of one inline script comment in static/index.html (runtime.js fallback note); comment text only, 0 pixel or network diff.",
-      "timestamp": "2026-12-13T02:52:11.869761+00:00"
+      "diff_hash": "7ef10423b83ba536",
+      "rationale": "Intentional Angular 22.3.4 and Angular Material 22.3.4 upgrade diff: additional empty template comment anchors (<!---->) in DOM structure (+1/-1 lines); 0 pixel or network diff.",
+      "timestamp": "2026-12-22T08:15:26.128983+00:00"
     },
     "compute.op_profile_and_stats:00_overview_page": {
       "decision": "INTENTIONAL",
-      "diff_hash": "ffbeb7a7847fb645",
-      "rationale": "Intentional rewording of one inline script comment in static/index.html (runtime.js fallback note); comment text only, 0 pixel or network diff.",
-      "timestamp": "2026-12-13T02:52:11.869761+00:00"
+      "diff_hash": "fa49cc4ce5f87123",
+      "rationale": "Intentional Angular 22.3.4 and Angular Material 22.3.4 upgrade diff: additional empty template comment anchors (<!---->) in DOM structure (+1/-1 lines); 0 pixel or network diff.",
+      "timestamp": "2026-12-22T08:15:26.130552+00:00"
     },
     "compute.op_profile_and_stats:01_switch_tool_HLO Op Profile": {
       "decision": "INTENTIONAL",
-      "diff_hash": "7adbaea3a31f2906",
-      "rationale": "Intentional rewording of one inline script comment in static/index.html (runtime.js fallback note); comment text only, 0 pixel or network diff.",
-      "timestamp": "2026-12-13T02:52:11.869761+00:00"
+      "diff_hash": "c5f01abe2a5dbce5",
+      "rationale": "Intentional Angular 22.3.4 and Angular Material 22.3.4 upgrade diff: additional empty template comment anchors (<!---->) in DOM structure (+1/-1 lines), plus a 4 px leftward horizontal shift of the Op Profile toolbar Exclude Idle toggle and Ops Limit input at 1280x900 (1,529 px, 0.1327% of 1,152,000 px); 0 network diff.",
+      "timestamp": "2026-12-22T08:15:26.131966+00:00"
     },
     "compute.op_profile_and_stats:02_select_op_profile_group_by_Provenance": {
       "decision": "INTENTIONAL",
-      "diff_hash": "95098ff0cd39c5f7",
-      "rationale": "Intentional rewording of one inline script comment in static/index.html (runtime.js fallback note); comment text only, 0 pixel or network diff.",
-      "timestamp": "2026-12-13T02:52:11.869761+00:00"
+      "diff_hash": "7b7a6d5adf93a818",
+      "rationale": "Intentional Angular 22.3.4 and Angular Material 22.3.4 upgrade diff: additional empty template comment anchors (<!---->) in DOM structure (+1/-1 lines), plus a 4 px leftward horizontal shift of the Op Profile toolbar Exclude Idle toggle and Ops Limit input at 1280x900 (1,526 px, 0.1325% of 1,152,000 px); 0 network diff.",
+      "timestamp": "2026-12-22T08:15:26.133449+00:00"
     },
     "compute.op_profile_and_stats:03_select_op_profile_group_by_Category": {
       "decision": "INTENTIONAL",
-      "diff_hash": "11d7b7c0dcf5bfc9",
-      "rationale": "Intentional rewording of one inline script comment in static/index.html (runtime.js fallback note); comment text only, 0 pixel or network diff.",
-      "timestamp": "2026-12-13T02:52:11.869761+00:00"
+      "diff_hash": "23a51f259ca8ae38",
+      "rationale": "Intentional Angular 22.3.4 and Angular Material 22.3.4 upgrade diff: additional empty template comment anchors (<!---->) in DOM structure (+1/-1 lines), plus a 4 px leftward horizontal shift of the Op Profile toolbar Exclude Idle toggle and Ops Limit input at 1280x900 (1,526 px, 0.1325% of 1,152,000 px); 0 network diff.",
+      "timestamp": "2026-12-22T08:15:26.134795+00:00"
     },
     "compute.op_profile_and_stats:04_expand_op_profile_row_convolution fusion": {
       "decision": "INTENTIONAL",
-      "diff_hash": "824125c1a8d36e7d",
-      "rationale": "Intentional rewording of one inline script comment in static/index.html (runtime.js fallback note); comment text only, 0 pixel or network diff.",
-      "timestamp": "2026-12-13T02:52:11.869761+00:00"
+      "diff_hash": "26d395dd5200c427",
+      "rationale": "Intentional Angular 22.3.4 and Angular Material 22.3.4 upgrade diff: additional empty template comment anchors (<!---->) in DOM structure (+1/-1 lines), plus a 4 px leftward horizontal shift of the Op Profile toolbar Exclude Idle toggle and Ops Limit input at 1280x900 (1,529 px, 0.1327% of 1,152,000 px); 0 network diff.",
+      "timestamp": "2026-12-22T08:15:26.136180+00:00"
     },
     "compute.op_profile_and_stats:05_switch_tool_Framework Op Stats": {
       "decision": "INTENTIONAL",
-      "diff_hash": "027cac490852f404",
-      "rationale": "Intentional rewording of one inline script comment in static/index.html (runtime.js fallback note); comment text only, 0 pixel or network diff.",
-      "timestamp": "2026-12-13T02:52:11.869761+00:00"
+      "diff_hash": "eff159ac592ad99e",
+      "rationale": "Intentional Angular 22.3.4 and Angular Material 22.3.4 upgrade diff: additional empty template comment anchors (<!---->) in DOM structure (+1/-1 lines); 0 pixel or network diff.",
+      "timestamp": "2026-12-22T08:15:26.137558+00:00"
     },
     "compute.op_profile_and_stats:06_filter_table_rows_dot_general": {
       "decision": "INTENTIONAL",
-      "diff_hash": "34f7f9d516138b41",
-      "rationale": "Intentional rewording of one inline script comment in static/index.html (runtime.js fallback note); comment text only, 0 pixel or network diff.",
-      "timestamp": "2026-12-13T02:52:11.869761+00:00"
+      "diff_hash": "580a0e98a8264995",
+      "rationale": "Intentional Angular 22.3.4 and Angular Material 22.3.4 upgrade diff: additional empty template comment anchors (<!---->) in DOM structure (+1/-1 lines); 0 pixel or network diff.",
+      "timestamp": "2026-12-22T08:15:26.139032+00:00"
     },
     "compute.op_profile_and_stats:07_sort_table_column_#Occurrences": {
       "decision": "INTENTIONAL",
-      "diff_hash": "fb69ab4524ad6b3e",
-      "rationale": "Intentional rewording of one inline script comment in static/index.html (runtime.js fallback note); comment text only, 0 pixel or network diff.",
-      "timestamp": "2026-12-13T02:52:11.869761+00:00"
+      "diff_hash": "bd21cb8dc9a1f5c2",
+      "rationale": "Intentional Angular 22.3.4 and Angular Material 22.3.4 upgrade diff: additional empty template comment anchors (<!---->) in DOM structure (+1/-1 lines); 0 pixel or network diff.",
+      "timestamp": "2026-12-22T08:15:26.140805+00:00"
     },
     "compute.op_profile_and_stats:08_switch_tool_HLO Op Stats": {
       "decision": "INTENTIONAL",
-      "diff_hash": "8e19f8e5a8def451",
-      "rationale": "Intentional rewording of one inline script comment in static/index.html (runtime.js fallback note); comment text only, 0 pixel or network diff.",
-      "timestamp": "2026-12-13T02:52:11.869761+00:00"
+      "diff_hash": "7386dc76c079c776",
+      "rationale": "Intentional Angular 22.3.4 and Angular Material 22.3.4 upgrade diff: additional empty template comment anchors (<!---->) in DOM structure (+1/-1 lines); 0 pixel or network diff.",
+      "timestamp": "2026-12-22T08:15:26.142434+00:00"
     },
     "compute.op_profile_and_stats:09_filter_table_rows_all-gather": {
       "decision": "INTENTIONAL",
-      "diff_hash": "c524e5079d789b85",
-      "rationale": "Intentional rewording of one inline script comment in static/index.html (runtime.js fallback note); comment text only, 0 pixel or network diff.",
-      "timestamp": "2026-12-13T02:52:11.869761+00:00"
+      "diff_hash": "8cdd26b31e722e8b",
+      "rationale": "Intentional Angular 22.3.4 and Angular Material 22.3.4 upgrade diff: additional empty template comment anchors (<!---->) in DOM structure (+1/-1 lines); 0 pixel or network diff.",
+      "timestamp": "2026-12-22T08:15:26.144072+00:00"
     },
     "compute.op_profile_and_stats:10_switch_tool_Roofline Model": {
       "decision": "INTENTIONAL",
-      "diff_hash": "ae02029f9d3cca49",
-      "rationale": "Intentional rewording of one inline script comment in static/index.html (runtime.js fallback note); comment text only, 0 pixel or network diff.",
-      "timestamp": "2026-12-13T02:52:11.869761+00:00"
+      "diff_hash": "12e6f63374003119",
+      "rationale": "Intentional Angular 22.3.4 and Angular Material 22.3.4 upgrade diff: additional empty template comment anchors (<!---->) in DOM structure (+1/-1 lines); 0 pixel or network diff.",
+      "timestamp": "2026-12-22T08:15:26.145911+00:00"
     },
     "distributed.host_retention_and_trace:00_hlo_stats": {
       "decision": "INTENTIONAL",
-      "diff_hash": "c49e6a95c77622e9",
-      "rationale": "Intentional rewording of one inline script comment in static/index.html (runtime.js fallback note); comment text only, 0 pixel or network diff.",
-      "timestamp": "2026-12-13T02:52:11.869761+00:00"
+      "diff_hash": "4bb1ad7acea6ce5a",
+      "rationale": "Intentional Angular 22.3.4 and Angular Material 22.3.4 upgrade diff: additional empty template comment anchors (<!---->) in DOM structure (+1/-1 lines); 0 pixel or network diff.",
+      "timestamp": "2026-12-22T08:15:26.158019+00:00"
     },
     "distributed.host_retention_and_trace:01_select_host_worker-1": {
       "decision": "INTENTIONAL",
-      "diff_hash": "c833e0a9c7023685",
-      "rationale": "Intentional rewording of one inline script comment in static/index.html (runtime.js fallback note); comment text only, 0 pixel or network diff.",
-      "timestamp": "2026-12-13T02:52:11.869761+00:00"
+      "diff_hash": "44e22b95905bb75e",
+      "rationale": "Intentional Angular 22.3.4 and Angular Material 22.3.4 upgrade diff: additional empty template comment anchors (<!---->) in DOM structure (+1/-1 lines); 0 pixel or network diff.",
+      "timestamp": "2026-12-22T08:15:26.159487+00:00"
     },
     "distributed.host_retention_and_trace:02_sort_table_column_#Occurrences": {
       "decision": "INTENTIONAL",
-      "diff_hash": "1f06bcad5bf98385",
-      "rationale": "Intentional rewording of one inline script comment in static/index.html (runtime.js fallback note); comment text only, 0 pixel or network diff.",
-      "timestamp": "2026-12-13T02:52:11.869761+00:00"
+      "diff_hash": "eaaffc6921ef807d",
+      "rationale": "Intentional Angular 22.3.4 and Angular Material 22.3.4 upgrade diff: additional empty template comment anchors (<!---->) in DOM structure (+1/-1 lines); 0 pixel or network diff.",
+      "timestamp": "2026-12-22T08:15:26.161179+00:00"
     },
     "distributed.host_retention_and_trace:03_switch_tool_Trace Viewer": {
       "decision": "INTENTIONAL",
-      "diff_hash": "586b2e9e5460890f",
-      "rationale": "Intentional rewording of one inline script comment in static/index.html (runtime.js fallback note); comment text only, 0 pixel or network diff.",
-      "timestamp": "2026-12-13T02:52:11.869761+00:00"
+      "diff_hash": "925893665316798b",
+      "rationale": "Intentional Angular 22.3.4 and Angular Material 22.3.4 upgrade diff: additional empty template comment anchors (<!---->) in DOM structure (+1/-1 lines); 0 pixel or network diff.",
+      "timestamp": "2026-12-22T17:18:09.035098+00:00"
     },
     "distributed.host_retention_and_trace:04_go_back_HLO Op Stats": {
       "decision": "INTENTIONAL",
-      "diff_hash": "81d573dc01b02c7e",
-      "rationale": "Intentional rewording of one inline script comment in static/index.html (runtime.js fallback note); comment text only, 0 pixel or network diff.",
-      "timestamp": "2026-12-13T02:52:11.869761+00:00"
+      "diff_hash": "1a7f9b70ff61144f",
+      "rationale": "Intentional Angular 22.3.4 and Angular Material 22.3.4 upgrade diff: additional empty template comment anchors (<!---->) and absent transient mat-drawer-animating class on the candidate sidenav (+1/-1 lines); 0 pixel or network diff.",
+      "timestamp": "2026-12-22T08:15:26.164331+00:00"
     },
     "full_spectrum.multimodal_endurance:00_overview_page": {
       "decision": "INTENTIONAL",
-      "diff_hash": "cc52f762184e80c7",
-      "rationale": "Intentional rewording of one inline script comment in static/index.html (runtime.js fallback note); comment text only, 0 pixel or network diff.",
-      "timestamp": "2026-12-13T02:52:11.869761+00:00"
+      "diff_hash": "20da58289d32b08a",
+      "rationale": "Intentional Angular 22.3.4 and Angular Material 22.3.4 upgrade diff: additional empty template comment anchors (<!---->) in DOM structure (+1/-1 lines); 0 pixel or network diff.",
+      "timestamp": "2026-12-22T08:15:26.165854+00:00"
     },
     "full_spectrum.multimodal_endurance:01_switch_tool_Roofline Model": {
       "decision": "INTENTIONAL",
-      "diff_hash": "2654dcf5c24bda16",
-      "rationale": "Intentional rewording of one inline script comment in static/index.html (runtime.js fallback note); comment text only, 0 pixel or network diff.",
-      "timestamp": "2026-12-13T02:52:11.869761+00:00"
+      "diff_hash": "8e150446d3100138",
+      "rationale": "Intentional Angular 22.3.4 and Angular Material 22.3.4 upgrade diff: additional empty template comment anchors (<!---->) in DOM structure (+1/-1 lines); 0 pixel or network diff.",
+      "timestamp": "2026-12-22T08:15:26.167405+00:00"
     },
     "full_spectrum.multimodal_endurance:02_switch_tool_Memory Viewer": {
       "decision": "INTENTIONAL",
-      "diff_hash": "be2b2386a18d691d",
-      "rationale": "Intentional SearchableDropdown trigger markup (<mat-select-trigger> wrapper for optional secondary badges/tooltips) and bound [panelClass] attribute in Memory Viewer and Graph Viewer; DOM structure only (+1/-1 lines), 0 pixel or network diff.",
-      "timestamp": "2026-12-17T16:33:00+00:00"
+      "diff_hash": "9f3fd15264c0f3b5",
+      "rationale": "Intentional Angular 22.3.4 and Angular Material 22.3.4 upgrade diff: additional empty template comment anchors (<!---->) and absent transient mat-drawer-animating class on the candidate sidenav (+1/-1 lines); 0 pixel or network diff.",
+      "timestamp": "2026-12-22T08:15:26.169133+00:00"
     },
     "full_spectrum.multimodal_endurance:03_switch_tool_Trace Viewer": {
       "decision": "INTENTIONAL",
-      "diff_hash": "994b42ff5b54f8bb",
-      "rationale": "Intentional rewording of one inline script comment in static/index.html (runtime.js fallback note); comment text only, 0 pixel or network diff.",
-      "timestamp": "2026-12-13T02:52:11.869761+00:00"
+      "diff_hash": "63765a857b5fcd5b",
+      "rationale": "Intentional Angular 22.3.4 and Angular Material 22.3.4 upgrade diff: additional empty template comment anchors (<!---->) in DOM structure (+1/-1 lines); 0 pixel or network diff.",
+      "timestamp": "2026-12-22T17:18:09.036747+00:00"
     },
     "full_spectrum.multimodal_endurance:04_switch_tool_HLO Op Stats": {
       "decision": "INTENTIONAL",
-      "diff_hash": "47e323ff45721276",
-      "rationale": "Intentional rewording of one inline script comment in static/index.html (runtime.js fallback note); comment text only, 0 pixel or network diff.",
-      "timestamp": "2026-12-13T02:52:11.869761+00:00"
+      "diff_hash": "25f243e11c538fa6",
+      "rationale": "Intentional Angular 22.3.4 and Angular Material 22.3.4 upgrade diff: additional empty template comment anchors (<!---->) in DOM structure (+1/-1 lines); 0 pixel or network diff.",
+      "timestamp": "2026-12-22T08:15:26.172658+00:00"
     },
     "full_spectrum.multimodal_endurance:05_goto_v6e-4-training/hlo_stats": {
       "decision": "INTENTIONAL",
-      "diff_hash": "478a18094f03d58d",
-      "rationale": "Intentional rewording of one inline script comment in static/index.html (runtime.js fallback note); comment text only, 0 pixel or network diff.",
-      "timestamp": "2026-12-13T02:52:11.869761+00:00"
+      "diff_hash": "e124d2a99aeb3e0a",
+      "rationale": "Intentional Angular 22.3.4 and Angular Material 22.3.4 upgrade diff: additional empty template comment anchors (<!---->) in DOM structure (+1/-1 lines); 0 pixel or network diff.",
+      "timestamp": "2026-12-22T08:15:26.174456+00:00"
     },
     "full_spectrum.multimodal_endurance:06_switch_tool_Graph Viewer": {
       "decision": "INTENTIONAL",
-      "diff_hash": "eaa3c9a0e5fbd40c",
-      "rationale": "Intentional non-blocking op_profile serving-metadata request (program_serving_metadata=true, op_profile_limit=1, group_by=program) on Graph Viewer load; network-only diff, 0 pixel or DOM diff.",
-      "timestamp": "2026-12-18T12:39:00+00:00"
+      "diff_hash": "027cff747080b48a",
+      "rationale": "Intentional Angular 22.3.4 and Angular Material 22.3.4 upgrade diff: additional empty template comment anchors (<!---->) and updated <mat-checkbox> <label>/<span> markup with aria-hidden=\"true\" on decorative elements (+1/-1 lines); 0 pixel or network diff.",
+      "timestamp": "2026-12-22T08:15:26.175901+00:00"
     },
     "full_spectrum.multimodal_endurance:07_select_module_jit_train_step": {
       "decision": "INTENTIONAL",
-      "diff_hash": "5c682b96e074ea71",
-      "rationale": "Intentional SearchableDropdown trigger markup (<mat-select-trigger> wrapper for optional secondary badges/tooltips) and bound [panelClass] attribute in Memory Viewer and Graph Viewer; DOM structure only (+1/-1 lines), 0 pixel or network diff.",
-      "timestamp": "2026-12-17T16:33:00+00:00"
+      "diff_hash": "2cc86eb1f8ecdbb4",
+      "rationale": "Intentional Angular 22.3.4 and Angular Material 22.3.4 upgrade diff: additional empty template comment anchors (<!---->), updated <mat-checkbox> <label>/<span> markup with aria-hidden=\"true\" on decorative elements, and updated <mat-chip-option> markup (<span class=\"mat-mdc-chip-touch-target\"></span>, role=\"presentation\" on the primary chip cell, and reordered classes mdc-evolution-chip--with-primary-graphic and mat-mdc-chip-action) across 132 chips (+1/-1 lines), causing expected block touch-target vertical spacing between Graph Viewer chip rows at 1280x900 (282,105 px, 24.4883% of 1,152,000 px); 0 network diff.",
+      "timestamp": "2026-12-22T08:15:26.177611+00:00"
     },
     "full_spectrum.multimodal_endurance:08_plot_graph_node_fusion.": {
       "decision": "INTENTIONAL",
-      "diff_hash": "7acbccabcc0217d7",
-      "rationale": "Intentional SearchableDropdown trigger markup (<mat-select-trigger> wrapper for optional secondary badges/tooltips) and bound [panelClass] attribute in Memory Viewer and Graph Viewer; DOM structure only (+1/-1 lines), 0 pixel or network diff.",
-      "timestamp": "2026-12-17T16:33:00+00:00"
+      "diff_hash": "550ad4e33c22f1a0",
+      "rationale": "Intentional Angular 22.3.4 and Angular Material 22.3.4 upgrade diff: additional empty template comment anchors (<!---->) and updated <mat-checkbox> <label>/<span> markup with aria-hidden=\"true\" on decorative elements (+1/-1 lines); 0 pixel or network diff.",
+      "timestamp": "2026-12-22T08:15:26.179285+00:00"
     },
     "full_spectrum.multimodal_endurance:09_switch_tool_Input Pipeline Analysis": {
       "decision": "INTENTIONAL",
-      "diff_hash": "f274631e0a5ac034",
-      "rationale": "Intentional rewording of one inline script comment in static/index.html (runtime.js fallback note); comment text only, 0 pixel or network diff.",
-      "timestamp": "2026-12-13T02:52:11.869761+00:00"
+      "diff_hash": "bc1aafccb13ef340",
+      "rationale": "Intentional Angular 22.3.4 and Angular Material 22.3.4 upgrade diff: additional empty template comment anchors (<!---->) in DOM structure (+1/-1 lines); 0 pixel or network diff.",
+      "timestamp": "2026-12-22T08:15:26.181003+00:00"
     },
     "full_spectrum.multimodal_endurance:10_goto_v6e-4-training/overview_page": {
       "decision": "INTENTIONAL",
-      "diff_hash": "087a7497fdf22f68",
-      "rationale": "Intentional rewording of one inline script comment in static/index.html (runtime.js fallback note); comment text only, 0 pixel or network diff.",
-      "timestamp": "2026-12-13T02:52:11.869761+00:00"
+      "diff_hash": "a38a9ef0f42907a5",
+      "rationale": "Intentional Angular 22.3.4 and Angular Material 22.3.4 upgrade diff: additional empty template comment anchors (<!---->) in DOM structure (+1/-1 lines); 0 pixel or network diff.",
+      "timestamp": "2026-12-22T08:15:26.182626+00:00"
     },
     "memory.cross_hardware_tpu_to_v6e:00_overview_page": {
       "decision": "INTENTIONAL",
-      "diff_hash": "5e526a57e9e12b13",
-      "rationale": "Intentional rewording of one inline script comment in static/index.html (runtime.js fallback note); comment text only, 0 pixel or network diff.",
-      "timestamp": "2026-12-13T02:52:11.869761+00:00"
+      "diff_hash": "6e116f89850ae385",
+      "rationale": "Intentional Angular 22.3.4 and Angular Material 22.3.4 upgrade diff: additional empty template comment anchors (<!---->) in DOM structure (+1/-1 lines); 0 pixel or network diff.",
+      "timestamp": "2026-12-22T08:15:26.102856+00:00"
     },
     "memory.cross_hardware_tpu_to_v6e:01_switch_tool_Memory Profile": {
       "decision": "INTENTIONAL",
-      "diff_hash": "eb1503a22db9cc67",
-      "rationale": "Intentional rewording of one inline script comment in static/index.html (runtime.js fallback note); comment text only, 0 pixel or network diff.",
-      "timestamp": "2026-12-13T02:52:11.869761+00:00"
+      "diff_hash": "e056bb0b06393286",
+      "rationale": "Intentional Angular 22.3.4 and Angular Material 22.3.4 upgrade diff: additional empty template comment anchors (<!---->) in DOM structure (+1/-1 lines); 0 pixel or network diff.",
+      "timestamp": "2026-12-22T08:15:26.104147+00:00"
     },
     "memory.cross_hardware_tpu_to_v6e:02_select_memory_id_1": {
       "decision": "INTENTIONAL",
-      "diff_hash": "3bc647ac225b0772",
-      "rationale": "Intentional rewording of one inline script comment in static/index.html (runtime.js fallback note); comment text only, 0 pixel or network diff.",
-      "timestamp": "2026-12-13T02:52:11.869761+00:00"
+      "diff_hash": "15c388013bd26ecf",
+      "rationale": "Intentional Angular 22.3.4 and Angular Material 22.3.4 upgrade diff: additional empty template comment anchors (<!---->) in DOM structure (+1/-1 lines); 0 pixel or network diff.",
+      "timestamp": "2026-12-22T08:15:26.105740+00:00"
     },
     "memory.cross_hardware_tpu_to_v6e:03_filter_table_rows_stack": {
       "decision": "INTENTIONAL",
-      "diff_hash": "19c2455e9331c71d",
-      "rationale": "Intentional rewording of one inline script comment in static/index.html (runtime.js fallback note); comment text only, 0 pixel or network diff.",
-      "timestamp": "2026-12-13T02:52:11.869761+00:00"
+      "diff_hash": "4758a55ee9b34169",
+      "rationale": "Intentional Angular 22.3.4 and Angular Material 22.3.4 upgrade diff: additional empty template comment anchors (<!---->) in DOM structure (+1/-1 lines); 0 pixel or network diff.",
+      "timestamp": "2026-12-22T08:15:26.107256+00:00"
     },
     "memory.cross_hardware_tpu_to_v6e:04_switch_tool_Memory Viewer": {
       "decision": "INTENTIONAL",
-      "diff_hash": "39271709d68afe55",
-      "rationale": "Intentional SearchableDropdown trigger markup (<mat-select-trigger> wrapper for optional secondary badges/tooltips) and bound [panelClass] attribute in Memory Viewer and Graph Viewer; DOM structure only (+1/-1 lines), 0 pixel or network diff.",
-      "timestamp": "2026-12-17T16:33:00+00:00"
+      "diff_hash": "439f07f0fd0a7174",
+      "rationale": "Intentional Angular 22.3.4 and Angular Material 22.3.4 upgrade diff: additional empty template comment anchors (<!---->) and absent transient mat-drawer-animating class on the candidate sidenav (+1/-1 lines); 0 pixel or network diff.",
+      "timestamp": "2026-12-22T08:15:26.108799+00:00"
     },
     "memory.cross_hardware_tpu_to_v6e:05_goto_v6e-4-training/overview_page": {
       "decision": "INTENTIONAL",
-      "diff_hash": "7216b87a552356d6",
-      "rationale": "Intentional rewording of one inline script comment in static/index.html (runtime.js fallback note); comment text only, 0 pixel or network diff.",
-      "timestamp": "2026-12-13T02:52:11.869761+00:00"
+      "diff_hash": "de89348f3a6536e3",
+      "rationale": "Intentional Angular 22.3.4 and Angular Material 22.3.4 upgrade diff: additional empty template comment anchors (<!---->) in DOM structure (+1/-1 lines); 0 pixel or network diff.",
+      "timestamp": "2026-12-22T08:15:26.110276+00:00"
     },
     "memory.cross_hardware_tpu_to_v6e:06_switch_tool_Memory Profile": {
       "decision": "INTENTIONAL",
-      "diff_hash": "1131851298d57706",
-      "rationale": "Intentional rewording of one inline script comment in static/index.html (runtime.js fallback note); comment text only, 0 pixel or network diff.",
-      "timestamp": "2026-12-13T02:52:11.869761+00:00"
+      "diff_hash": "36a46d31bb4af25c",
+      "rationale": "Intentional Angular 22.3.4 and Angular Material 22.3.4 upgrade diff: additional empty template comment anchors (<!---->) in DOM structure (+1/-1 lines); 0 pixel or network diff.",
+      "timestamp": "2026-12-22T08:15:26.111908+00:00"
     },
     "memory.cross_hardware_tpu_to_v6e:07_select_memory_id_1": {
       "decision": "INTENTIONAL",
-      "diff_hash": "a0ae6ec5d36405fd",
-      "rationale": "Intentional rewording of one inline script comment in static/index.html (runtime.js fallback note); comment text only, 0 pixel or network diff.",
-      "timestamp": "2026-12-13T02:52:11.869761+00:00"
+      "diff_hash": "7164eaad558fcf5d",
+      "rationale": "Intentional Angular 22.3.4 and Angular Material 22.3.4 upgrade diff: additional empty template comment anchors (<!---->) in DOM structure (+1/-1 lines); 0 pixel or network diff.",
+      "timestamp": "2026-12-22T08:15:26.113408+00:00"
     },
     "memory.cross_hardware_tpu_to_v6e:08_switch_tool_Roofline Model": {
       "decision": "INTENTIONAL",
-      "diff_hash": "953c672bb7261509",
-      "rationale": "Intentional rewording of one inline script comment in static/index.html (runtime.js fallback note); comment text only, 0 pixel or network diff.",
-      "timestamp": "2026-12-13T02:52:11.869761+00:00"
+      "diff_hash": "bc2567488f4df4d2",
+      "rationale": "Intentional Angular 22.3.4 and Angular Material 22.3.4 upgrade diff: additional empty template comment anchors (<!---->) in DOM structure (+1/-1 lines); 0 pixel or network diff.",
+      "timestamp": "2026-12-22T08:15:26.114872+00:00"
     },
     "memory.cross_hardware_tpu_to_v6e:09_goto_v6e-4-training/overview_page": {
       "decision": "INTENTIONAL",
-      "diff_hash": "d565e4a218d4524a",
-      "rationale": "Intentional rewording of one inline script comment in static/index.html (runtime.js fallback note); comment text only, 0 pixel or network diff.",
-      "timestamp": "2026-12-13T02:52:11.869761+00:00"
+      "diff_hash": "8ef6604c0b2de364",
+      "rationale": "Intentional Angular 22.3.4 and Angular Material 22.3.4 upgrade diff: additional empty template comment anchors (<!---->) in DOM structure (+1/-1 lines); 0 pixel or network diff.",
+      "timestamp": "2026-12-22T08:15:26.116274+00:00"
     },
     "routing.popstate_resilience_loop:00_overview_page": {
       "decision": "INTENTIONAL",
-      "diff_hash": "72d0d34f4b71a2d5",
-      "rationale": "Intentional rewording of one inline script comment in static/index.html (runtime.js fallback note); comment text only, 0 pixel or network diff.",
-      "timestamp": "2026-12-13T02:52:11.869761+00:00"
+      "diff_hash": "5d2a20852cf3cb25",
+      "rationale": "Intentional Angular 22.3.4 and Angular Material 22.3.4 upgrade diff: additional empty template comment anchors (<!---->) in DOM structure (+1/-1 lines); 0 pixel or network diff.",
+      "timestamp": "2026-12-22T08:15:26.147451+00:00"
     },
     "routing.popstate_resilience_loop:01_switch_tool_Memory Profile": {
       "decision": "INTENTIONAL",
-      "diff_hash": "b96cfc3f5408e3ee",
-      "rationale": "Intentional rewording of one inline script comment in static/index.html (runtime.js fallback note); comment text only, 0 pixel or network diff.",
-      "timestamp": "2026-12-13T02:52:11.869761+00:00"
+      "diff_hash": "6a9ab20ffe7fdcab",
+      "rationale": "Intentional Angular 22.3.4 and Angular Material 22.3.4 upgrade diff: additional empty template comment anchors (<!---->) in DOM structure (+1/-1 lines); 0 pixel or network diff.",
+      "timestamp": "2026-12-22T08:15:26.148966+00:00"
     },
     "routing.popstate_resilience_loop:02_go_back_Overview Page": {
       "decision": "INTENTIONAL",
-      "diff_hash": "dae97bb0a2252fcf",
-      "rationale": "Intentional rewording of one inline script comment in static/index.html (runtime.js fallback note); comment text only, 0 pixel or network diff.",
-      "timestamp": "2026-12-13T02:52:11.869761+00:00"
+      "diff_hash": "ab6abf338862622d",
+      "rationale": "Intentional Angular 22.3.4 and Angular Material 22.3.4 upgrade diff: additional empty template comment anchors (<!---->) and absent transient mat-drawer-animating class on the candidate sidenav (+1/-1 lines); 0 pixel or network diff.",
+      "timestamp": "2026-12-22T08:15:26.150418+00:00"
     },
     "routing.popstate_resilience_loop:03_go_forward_Memory Profile": {
       "decision": "INTENTIONAL",
-      "diff_hash": "e7f2613b6e7b5c3d",
-      "rationale": "Intentional rewording of one inline script comment in static/index.html (runtime.js fallback note); comment text only, 0 pixel or network diff.",
-      "timestamp": "2026-12-13T02:52:11.869761+00:00"
+      "diff_hash": "5b8ebd189f0dc5cf",
+      "rationale": "Intentional Angular 22.3.4 and Angular Material 22.3.4 upgrade diff: additional empty template comment anchors (<!---->) and absent transient mat-drawer-animating class on the candidate sidenav (+1/-1 lines); 0 pixel or network diff.",
+      "timestamp": "2026-12-22T08:15:26.151947+00:00"
     },
     "routing.popstate_resilience_loop:04_switch_tool_Input Pipeline Analysis": {
       "decision": "INTENTIONAL",
-      "diff_hash": "8121d90fdcc48d11",
-      "rationale": "Intentional rewording of one inline script comment in static/index.html (runtime.js fallback note); comment text only, 0 pixel or network diff.",
-      "timestamp": "2026-12-13T02:52:11.869761+00:00"
+      "diff_hash": "68f02e190bbf38b2",
+      "rationale": "Intentional Angular 22.3.4 and Angular Material 22.3.4 upgrade diff: additional empty template comment anchors (<!---->) in DOM structure (+1/-1 lines); 0 pixel or network diff.",
+      "timestamp": "2026-12-22T08:15:26.153424+00:00"
     },
     "routing.popstate_resilience_loop:05_go_back_Memory Profile": {
       "decision": "INTENTIONAL",
-      "diff_hash": "c232795cd992d420",
-      "rationale": "Intentional rewording of one inline script comment in static/index.html (runtime.js fallback note); comment text only, 0 pixel or network diff.",
-      "timestamp": "2026-12-13T02:52:11.869761+00:00"
+      "diff_hash": "dc89af3b23b9c794",
+      "rationale": "Intentional Angular 22.3.4 and Angular Material 22.3.4 upgrade diff: additional empty template comment anchors (<!---->) and absent transient mat-drawer-animating class on the candidate sidenav (+1/-1 lines); 0 pixel or network diff.",
+      "timestamp": "2026-12-22T08:15:26.154828+00:00"
     },
     "routing.popstate_resilience_loop:06_switch_tool_Op Profile": {
       "decision": "INTENTIONAL",
-      "diff_hash": "dc39b4e979b71335",
-      "rationale": "Intentional rewording of one inline script comment in static/index.html (runtime.js fallback note); comment text only, 0 pixel or network diff.",
-      "timestamp": "2026-12-13T02:52:11.869761+00:00"
+      "diff_hash": "b95b5a715b369ae1",
+      "rationale": "Intentional Angular 22.3.4 and Angular Material 22.3.4 upgrade diff: additional empty template comment anchors (<!---->) and absent transient mat-drawer-animating class on the candidate sidenav (+1/-1 lines), plus a 4 px leftward horizontal shift of the Op Profile toolbar Exclude Idle toggle and Ops Limit input at 1280x900 (1,529 px, 0.1327% of 1,152,000 px); 0 network diff.",
+      "timestamp": "2026-12-22T08:15:26.156399+00:00"
     },
     "triage.pipeline_and_hardware_bounds:00_overview_page": {
       "decision": "INTENTIONAL",
-      "diff_hash": "9453f1f21f3e9abb",
-      "rationale": "Intentional rewording of one inline script comment in static/index.html (runtime.js fallback note); comment text only, 0 pixel or network diff.",
-      "timestamp": "2026-12-13T02:52:11.869761+00:00"
+      "diff_hash": "bce668e0b647971f",
+      "rationale": "Intentional Angular 22.3.4 and Angular Material 22.3.4 upgrade diff: additional empty template comment anchors (<!---->) in DOM structure (+1/-1 lines); 0 pixel or network diff.",
+      "timestamp": "2026-12-22T08:15:26.082813+00:00"
     },
     "triage.pipeline_and_hardware_bounds:01_switch_tool_Input Pipeline Analysis": {
       "decision": "INTENTIONAL",
-      "diff_hash": "33f85e15dc206e54",
-      "rationale": "Intentional rewording of one inline script comment in static/index.html (runtime.js fallback note); comment text only, 0 pixel or network diff.",
-      "timestamp": "2026-12-13T02:52:11.869761+00:00"
+      "diff_hash": "39fd41aed9495daf",
+      "rationale": "Intentional Angular 22.3.4 and Angular Material 22.3.4 upgrade diff: additional empty template comment anchors (<!---->) in DOM structure (+1/-1 lines); 0 pixel or network diff.",
+      "timestamp": "2026-12-22T08:15:26.084785+00:00"
     },
     "triage.pipeline_and_hardware_bounds:02_switch_tool_HLO Op Stats": {
       "decision": "INTENTIONAL",
-      "diff_hash": "5fdb40606a44f40a",
-      "rationale": "Intentional rewording of one inline script comment in static/index.html (runtime.js fallback note); comment text only, 0 pixel or network diff.",
-      "timestamp": "2026-12-13T02:52:11.869761+00:00"
+      "diff_hash": "96792ac4f3e48322",
+      "rationale": "Intentional Angular 22.3.4 and Angular Material 22.3.4 upgrade diff: additional empty template comment anchors (<!---->) in DOM structure (+1/-1 lines); 0 pixel or network diff.",
+      "timestamp": "2026-12-22T08:15:26.086285+00:00"
     },
     "triage.pipeline_and_hardware_bounds:03_select_category_filter_convolution fusion": {
       "decision": "INTENTIONAL",
-      "diff_hash": "cf9d77d1278950e1",
-      "rationale": "Intentional rewording of one inline script comment in static/index.html (runtime.js fallback note); comment text only, 0 pixel or network diff.",
-      "timestamp": "2026-12-13T02:52:11.869761+00:00"
+      "diff_hash": "c40ee6b524e73335",
+      "rationale": "Intentional Angular 22.3.4 and Angular Material 22.3.4 upgrade diff: additional empty template comment anchors (<!---->) in DOM structure (+1/-1 lines); 0 pixel or network diff.",
+      "timestamp": "2026-12-22T08:15:26.087605+00:00"
     },
     "triage.pipeline_and_hardware_bounds:04_sort_table_column_#Occurrences": {
       "decision": "INTENTIONAL",
-      "diff_hash": "071853c8ada3f095",
-      "rationale": "Intentional rewording of one inline script comment in static/index.html (runtime.js fallback note); comment text only, 0 pixel or network diff.",
-      "timestamp": "2026-12-13T02:52:11.869761+00:00"
+      "diff_hash": "36b62a76e195d53b",
+      "rationale": "Intentional Angular 22.3.4 and Angular Material 22.3.4 upgrade diff: additional empty template comment anchors (<!---->) in DOM structure (+1/-1 lines); 0 pixel or network diff.",
+      "timestamp": "2026-12-22T08:15:26.089122+00:00"
     },
     "triage.pipeline_and_hardware_bounds:05_switch_tool_Op Profile": {
       "decision": "INTENTIONAL",
-      "diff_hash": "15b8708880d68b75",
-      "rationale": "Intentional rewording of one inline script comment in static/index.html (runtime.js fallback note); comment text only, 0 pixel or network diff.",
-      "timestamp": "2026-12-13T02:52:11.869761+00:00"
+      "diff_hash": "941eb7ddb286be69",
+      "rationale": "Intentional Angular 22.3.4 and Angular Material 22.3.4 upgrade diff: additional empty template comment anchors (<!---->) and absent transient mat-drawer-animating class on the candidate sidenav (+1/-1 lines), plus a 4 px leftward horizontal shift of the Op Profile toolbar Exclude Idle toggle and Ops Limit input at 1280x900 (1,529 px, 0.1327% of 1,152,000 px); 0 network diff.",
+      "timestamp": "2026-12-22T08:15:26.091318+00:00"
     },
     "triage.pipeline_and_hardware_bounds:06_select_op_profile_group_by_Category": {
       "decision": "INTENTIONAL",
-      "diff_hash": "d314054aa8064056",
-      "rationale": "Intentional rewording of one inline script comment in static/index.html (runtime.js fallback note); comment text only, 0 pixel or network diff.",
-      "timestamp": "2026-12-13T02:52:11.869761+00:00"
+      "diff_hash": "eae1d690c0b10098",
+      "rationale": "Intentional Angular 22.3.4 and Angular Material 22.3.4 upgrade diff: additional empty template comment anchors (<!---->) and absent transient mat-drawer-animating class on the candidate sidenav (+1/-1 lines), plus a 4 px leftward horizontal shift of the Op Profile toolbar Exclude Idle toggle and Ops Limit input at 1280x900 (1,526 px, 0.1325% of 1,152,000 px); 0 network diff.",
+      "timestamp": "2026-12-22T08:15:26.092832+00:00"
     },
     "triage.pipeline_and_hardware_bounds:07_expand_op_profile_row_convolution fusion": {
       "decision": "INTENTIONAL",
-      "diff_hash": "1420ecd955951904",
-      "rationale": "Intentional rewording of one inline script comment in static/index.html (runtime.js fallback note); comment text only, 0 pixel or network diff.",
-      "timestamp": "2026-12-13T02:52:11.869761+00:00"
+      "diff_hash": "410fa44c0783c292",
+      "rationale": "Intentional Angular 22.3.4 and Angular Material 22.3.4 upgrade diff: additional empty template comment anchors (<!---->) and absent transient mat-drawer-animating class on the candidate sidenav (+1/-1 lines), plus a 4 px leftward horizontal shift of the Op Profile toolbar Exclude Idle toggle and Ops Limit input at 1280x900 (1,529 px, 0.1327% of 1,152,000 px); 0 network diff.",
+      "timestamp": "2026-12-22T08:15:26.094373+00:00"
     },
     "triage.pipeline_and_hardware_bounds:08_expand_op_profile_row_custom fusion": {
       "decision": "INTENTIONAL",
-      "diff_hash": "b919125047fdda45",
-      "rationale": "Intentional rewording of one inline script comment in static/index.html (runtime.js fallback note); comment text only, 0 pixel or network diff.",
-      "timestamp": "2026-12-13T02:52:11.869761+00:00"
+      "diff_hash": "b2dd68725355d4f9",
+      "rationale": "Intentional Angular 22.3.4 and Angular Material 22.3.4 upgrade diff: additional empty template comment anchors (<!---->) and absent transient mat-drawer-animating class on the candidate sidenav (+1/-1 lines); 0 pixel or network diff.",
+      "timestamp": "2026-12-22T08:15:26.095849+00:00"
     },
     "triage.pipeline_and_hardware_bounds:09_switch_tool_Roofline Model": {
       "decision": "INTENTIONAL",
-      "diff_hash": "5c93f8b207388356",
-      "rationale": "Intentional rewording of one inline script comment in static/index.html (runtime.js fallback note); comment text only, 0 pixel or network diff.",
-      "timestamp": "2026-12-13T02:52:11.869761+00:00"
+      "diff_hash": "2092dbc5e65fd881",
+      "rationale": "Intentional Angular 22.3.4 and Angular Material 22.3.4 upgrade diff: additional empty template comment anchors (<!---->) in DOM structure (+1/-1 lines); 0 pixel or network diff.",
+      "timestamp": "2026-12-22T08:15:26.097552+00:00"
     },
     "triage.pipeline_and_hardware_bounds:10_select_category_filter_convolution fusion": {
       "decision": "INTENTIONAL",
-      "diff_hash": "8dc0888ccd845741",
-      "rationale": "Intentional rewording of one inline script comment in static/index.html (runtime.js fallback note); comment text only, 0 pixel or network diff.",
-      "timestamp": "2026-12-13T02:52:11.869761+00:00"
+      "diff_hash": "8ff24ca0362298c9",
+      "rationale": "Intentional Angular 22.3.4 and Angular Material 22.3.4 upgrade diff: additional empty template comment anchors (<!---->) in DOM structure (+1/-1 lines); 0 pixel or network diff.",
+      "timestamp": "2026-12-22T08:15:26.099066+00:00"
     },
     "triage.pipeline_and_hardware_bounds:11_switch_tool_Trace Viewer": {
       "decision": "INTENTIONAL",
-      "diff_hash": "f38353b101d36f58",
-      "rationale": "Intentional rewording of one inline script comment in static/index.html (runtime.js fallback note); comment text only, 0 pixel or network diff.",
-      "timestamp": "2026-12-13T02:52:11.869761+00:00"
+      "diff_hash": "6951fc6cf91ec35a",
+      "rationale": "Intentional Angular 22.3.4 and Angular Material 22.3.4 upgrade diff: additional empty template comment anchors (<!---->) in DOM structure (+1/-1 lines); 0 pixel or network diff.",
+      "timestamp": "2026-12-22T17:18:09.031308+00:00"
     }
   }
 }

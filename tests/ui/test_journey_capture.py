@@ -97,6 +97,102 @@ class JourneyCaptureTest(unittest.TestCase):
         "?run=tpu_training&session_path=<masked>&tag=overview_page",
     )
 
+  def test_relative_url_masks_encoded_session_path(self):
+    """Verifies percent-encoded session_path query values are masked."""
+    base = "http://localhost:40397/data/plugin/profile/trace_viewer_index.html"
+    cases = (
+        (
+            "after_encoded_question_stops_at_encoded_amp",
+            (
+                f"{base}?trace_data_url=%2Fdata%3Fsession_path%3D"
+                "%2Ftmp%2Fxprof_logdir_abc12345%26run%3Dr1&llo_debug=false"
+            ),
+            (
+                "/data/plugin/profile/trace_viewer_index.html"
+                "?trace_data_url=%2Fdata%3Fsession_path%3D"
+                "%3Cmasked%3E%26run%3Dr1&llo_debug=false"
+            ),
+        ),
+        (
+            "after_encoded_amp_stops_at_outer_amp",
+            (
+                f"{base}?trace_data_url=%2Fdata%3Frun%3Dr1%26session_path%3D"
+                "%2Ftmp%2Fxprof_logdir_abc12345&llo_debug=false"
+            ),
+            (
+                "/data/plugin/profile/trace_viewer_index.html"
+                "?trace_data_url=%2Fdata%3Frun%3Dr1%26session_path%3D"
+                "%3Cmasked%3E&llo_debug=false"
+            ),
+        ),
+        (
+            "lowercase_percent_encoding",
+            (
+                f"{base}?trace_data_url=%2Fdata%3fsession_path%3d"
+                "%2Ftmp%2Frun_1%26tag%3Dt"
+            ),
+            (
+                "/data/plugin/profile/trace_viewer_index.html"
+                "?trace_data_url=%2Fdata%3fsession_path%3d"
+                "%3Cmasked%3E%26tag%3Dt"
+            ),
+        ),
+        (
+            "unencoded_kept_literal_alongside_encoded",
+            (
+                f"{base}?session_path=%2Ftmp%2Fa&next=%2Fdata%3Fsession_path%3D"
+                "%2Ftmp%2Fb%26run%3Dr1"
+            ),
+            (
+                "/data/plugin/profile/trace_viewer_index.html"
+                "?session_path=<masked>&next=%2Fdata%3Fsession_path%3D"
+                "%3Cmasked%3E%26run%3Dr1"
+            ),
+        ),
+        (
+            "non_matching_prefix_untouched",
+            f"{base}?trace_data_url=%2Fdata%3Fmy_session_path%3D%2Ftmp%2Fa",
+            (
+                "/data/plugin/profile/trace_viewer_index.html"
+                "?trace_data_url=%2Fdata%3Fmy_session_path%3D%2Ftmp%2Fa"
+            ),
+        ),
+        (
+            "already_masked_idempotent",
+            (
+                f"{base}?trace_data_url=%2Fdata%3Fsession_path%3D%3Cmasked%3E"
+                "%26run%3Dr1"
+            ),
+            (
+                "/data/plugin/profile/trace_viewer_index.html"
+                "?trace_data_url=%2Fdata%3Fsession_path%3D"
+                "%3Cmasked%3E%26run%3Dr1"
+            ),
+        ),
+    )
+    for name, raw, expected in cases:
+      with self.subTest(name=name):
+        self.assertEqual(journey_capture._relative_url(raw), expected)
+
+  def test_normalized_html_masks_encoded_session_path_in_iframe_src(self):
+    """Verifies iframe src encoded session_path masking is idempotent."""
+    raw_html = (
+        '<iframe src="http://127.0.0.1:41234/data/plugin/profile/'
+        "trace_viewer_index.html?is_oss=true&amp;trace_data_url=%2Fdata"
+        "%3Fsession_path%3D%2Ftmp%2Fxprof_logdir_6tt86uoo%2Fdemo%26run%3Dr1"
+        '&amp;llo_debug=false"></iframe>'
+    )
+    expected = (
+        '<iframe src="/data/plugin/profile/'
+        "trace_viewer_index.html?is_oss=true&amp;trace_data_url=%2Fdata"
+        "%3Fsession_path%3D%3Cmasked%3E%26run%3Dr1"
+        '&amp;llo_debug=false"></iframe>'
+    )
+    first = journey_capture._normalized_html(_FakePage([raw_html]))
+    self.assertEqual(first, expected)
+    second = journey_capture._normalized_html(_FakePage([first]))
+    self.assertEqual(second, expected)
+
   def test_network_recorder_filters_non_api_and_deduplicates_gets(self):
     """Verifies static assets are ignored and duplicate GET polls collapse."""
     page = _FakePage()
@@ -245,6 +341,35 @@ class JourneyCaptureTest(unittest.TestCase):
             journey_capture._MAT_SINGLE_COUNTER_ID_RE.pattern,
         ],
     )
+
+  def test_normalized_html_js_attr_cleaning_regexes_match_python(self):
+    """Verifies in-page attribute cleaning regexes mirror Python constants."""
+    js = journey_capture._NORMALIZED_HTML_JS
+    block = js[
+        js.index("const cleanedVal = value") : js.index(
+            "el.setAttribute(name, cleanedVal)"
+        )
+    ]
+    extracted = [
+        (pattern.replace(r"\/", "/"), replacement)
+        for pattern, replacement in re.findall(
+            r"\.replace\(\s*/(.+?)/g,\s*'([^']*)'\s*\)", block, re.DOTALL
+        )
+    ]
+    expected = [
+        (journey_capture._LOCALHOST_ORIGIN_RE.pattern, ""),
+        (
+            journey_capture._SESSION_PATH_RE.pattern.replace(r"\"", '"'),
+            "<masked>",
+        ),
+        (
+            journey_capture._ENCODED_SESSION_PATH_RE.pattern.replace(
+                r"\"", '"'
+            ),
+            "$1%3Cmasked%3E",
+        ),
+    ]
+    self.assertEqual(extracted, expected)
 
   def test_wait_for_angular_stable_handles_bootstrap_errors_and_timeouts(self):
     """Verifies <app> bootstrap polling, non-Angular exit, and timeout."""

@@ -118,6 +118,13 @@ MASK_SELECTORS: tuple[str, ...] = (
 )
 
 _SESSION_PATH_RE = re.compile(r"(?<=\bsession_path=)[^&\"'\s<>]*")
+# Percent-encoded session_path inside nested URL parameters (such as Trace
+# Viewer's trace_data_url iframe query param) cannot use \b because %3F and %26
+# end with word characters. Replace with %3Cmasked%3E instead of <masked> so
+# outerHTML does not entity-escape angle brackets across JS and Python passes.
+_ENCODED_SESSION_PATH_RE = re.compile(
+    r"((?:%3[fF]|%26)session_path%3[dD])(?:(?!%26)[^&\"'\s<>])*"
+)
 _LOCALHOST_ORIGIN_RE = re.compile(r"https?://(?:localhost|127\.0\.0\.1):[0-9]+")
 
 
@@ -149,6 +156,7 @@ def _relative_url(url: str) -> str:
   """
   parts = urllib.parse.urlsplit(url)
   query = _SESSION_PATH_RE.sub("<masked>", parts.query)
+  query = _ENCODED_SESSION_PATH_RE.sub(r"\1%3Cmasked%3E", query)
   return urllib.parse.urlunsplit(("", "", parts.path, query, ""))
 
 
@@ -268,7 +276,11 @@ _NORMALIZED_HTML_JS = """(maskSelectors) => {
     for (const [name, value] of attrs) {
       const cleanedVal = value
           .replace(/https?:\\/\\/(?:localhost|127\\.0\\.0\\.1):[0-9]+/g, '')
-          .replace(/(?<=\\bsession_path=)[^&"'\\s<>]*/g, '<masked>');
+          .replace(/(?<=\\bsession_path=)[^&"'\\s<>]*/g, '<masked>')
+          .replace(
+              /((?:%3[fF]|%26)session_path%3[dD])(?:(?!%26)[^&"'\\s<>])*/g,
+              '$1%3Cmasked%3E'
+          );
       el.setAttribute(name, cleanedVal);
     }
     // Google Charts and Angular Material number generated elements from
@@ -321,7 +333,8 @@ def normalize_generated_attr_ids(value: str) -> str:
 def _normalized_html(page: Any) -> str:
   """Returns the document serialized with attributes in a stable order."""
   raw = page.evaluate(_NORMALIZED_HTML_JS, list(MASK_SELECTORS))
-  return _SESSION_PATH_RE.sub("<masked>", _LOCALHOST_ORIGIN_RE.sub("", raw))
+  cleaned = _SESSION_PATH_RE.sub("<masked>", _LOCALHOST_ORIGIN_RE.sub("", raw))
+  return _ENCODED_SESSION_PATH_RE.sub(r"\1%3Cmasked%3E", cleaned)
 
 
 # Reports whether every Angular testability on the page has drained its pending

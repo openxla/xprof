@@ -374,6 +374,7 @@ class RawToToolDataTest(absltest.TestCase):
         {
             "host_name": "host0",
             "perfetto": True,
+            "use_saved_result": True,
             "group_tiny_events": False,
         },
     )
@@ -402,6 +403,7 @@ class RawToToolDataTest(absltest.TestCase):
         {
             "host_name": "host0",
             "perfetto": True,
+            "use_saved_result": True,
         },
     )
 
@@ -421,7 +423,59 @@ class RawToToolDataTest(absltest.TestCase):
     wrapper_func.assert_called_once_with(
         ["/path/to/xspace"],
         "megascale_stats",
-        {"host_name": "missing_host", "perfetto": True},
+        {
+            "host_name": "missing_host",
+            "perfetto": True,
+            "use_saved_result": True,
+        },
+    )
+
+  def test_xspace_to_tool_data_memory_viewer_forwards_use_saved_result(self):
+    wrapper_func = mock.create_autospec(
+        _pywrap_profiler_plugin.xspace_to_tools_data,
+        return_value=(b"{}", True),
+    )
+
+    raw_to_tool_data.xspace_to_tool_data(
+        xspace_paths=["/path/to/xspace"],
+        tool="memory_viewer",
+        params={"module_name": "m0", "use_saved_result": False},
+        xspace_wrapper_func=wrapper_func,
+    )
+
+    wrapper_func.assert_called_once_with(
+        ["/path/to/xspace"],
+        "memory_viewer",
+        {
+            "module_name": "m0",
+            "program_id": None,
+            "view_memory_allocation_timeline": False,
+            "memory_space": "",
+            "use_saved_result": False,
+        },
+    )
+
+  def test_xspace_to_tool_data_megascale_stats_forwards_use_saved_result(self):
+    wrapper_func = mock.create_autospec(
+        _pywrap_profiler_plugin.xspace_to_tools_data,
+        return_value=(b"{}", True),
+    )
+
+    raw_to_tool_data.xspace_to_tool_data(
+        xspace_paths=["/path/to/xspace"],
+        tool="megascale_stats",
+        params={"host": "host0", "use_saved_result": False},
+        xspace_wrapper_func=wrapper_func,
+    )
+
+    wrapper_func.assert_called_once_with(
+        ["/path/to/xspace"],
+        "megascale_stats",
+        {
+            "host_name": "host0",
+            "perfetto": False,
+            "use_saved_result": False,
+        },
     )
 
   def test_xspace_to_tool_data_kernel_viewer_forwards_request_params(self):

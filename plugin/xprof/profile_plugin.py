@@ -20,6 +20,7 @@ from __future__ import print_function
 
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 import concurrent.futures
+import contextlib
 import dataclasses
 import getpass
 import gzip
@@ -104,6 +105,13 @@ EVENTS_DB_CACHE_VERSION_FILE = 'events_db_cache_version.txt'
 _EVENTS_DB_CACHE_VERSION = 2
 _EVENTS_PARQUET_SUFFIX = '.events.parquet'
 _PERF_COUNTERS_PARQUET_SUFFIX = '.perf_counters.parquet'
+_HLO_OPS_PARQUET_FILE = 'all-hosts.hlo_ops.parquet'
+_HLO_OPS_META_FILE = 'all-hosts.hlo_ops.meta.json'
+_HLO_OPS_META_VERSION = 1
+_EVENTS_DB_PARQUET_OPTIONS = pywrap_events_db_c_api.ParquetExportOptions(
+    compression_type=pywrap_events_db_c_api.ArrowCompressionType.ZSTD,
+    compression_level=3,
+)
 GENERATE_CACHE_ROUTE = '/generate_cache'
 CROSS_ORIGIN_VARY_HEADER = (
     'Origin, Sec-Fetch-Site, Sec-Fetch-Mode, Sec-Fetch-Dest'
@@ -885,40 +893,227 @@ def _get_bool_arg(
   return arg_str.lower() == 'true'
 
 
+def _read_text_nofollow(path: str) -> str | None:
+  """Reads UTF-8 text from `path`, or returns `None` if `path` is a symlink."""
+  if os.path.islink(path):
+    return None
+  nofollow = getattr(os, 'O_NOFOLLOW', 0)
+  # `open` owns the descriptor returned by `opener` and closes it even when
+  # `path` cannot be read as a file (e.g., it is a directory).
+  with open(
+      path,
+      'r',
+      encoding='utf-8',
+      opener=lambda target, flags: os.open(target, flags | nofollow),
+  ) as f:
+    return f.read()
+
+
+def _atomic_write_text(path: str, content: str) -> None:
+  """Atomically writes UTF-8 text to `path` via a dot-prefixed temp file."""
+  directory = os.path.dirname(path) or '.'
+  basename = os.path.basename(path)
+  tmp_path: str | None = None
+  try:
+    with tempfile.NamedTemporaryFile(
+        mode='w',
+        encoding='utf-8',
+        dir=directory,
+        prefix=f'.{basename}.',
+        suffix='.tmp',
+        delete=False,
+    ) as f:
+      tmp_path = f.name
+      f.write(content)
+    os.replace(tmp_path, path)
+    tmp_path = None
+  finally:
+    if tmp_path is not None:
+      # Best-effort cleanup so a secondary unlink failure never masks an error.
+      with contextlib.suppress(OSError):
+        os.unlink(tmp_path)
+
+
+def _read_hlo_ops_meta(
+    marker_path: str, sorted_hosts: Sequence[str]
+) -> int | None:
+  """Returns the cached HLO ops record count, or `None` if invalid.
+
+  Args:
+    marker_path: Path to the HLO ops completion marker JSON file.
+    sorted_hosts: Expected sorted host names for the run.
+
+  Returns:
+    The non-negative integer record count from `marker_path`, or `None` if the
+    marker is missing, unreadable, a symlink, or fails schema validation.
+  """
+  try:
+    content = _read_text_nofollow(marker_path)
+    if content is None:
+      logger.warning(
+          'Refusing to read symlink HLO ops marker file: %s', marker_path
+      )
+      return None
+    metadata = json.loads(content)
+  except (OSError, ValueError):
+    return None
+  if not isinstance(metadata, dict):
+    return None
+  meta_version = metadata.get('version')
+  hosts = metadata.get('hosts')
+  record_count = metadata.get('record_count')
+  if (
+      not isinstance(meta_version, int)
+      or isinstance(meta_version, bool)
+      or meta_version != _HLO_OPS_META_VERSION
+  ):
+    return None
+  if not isinstance(hosts, list) or hosts != list(sorted_hosts):
+    return None
+  if (
+      not isinstance(record_count, int)
+      or isinstance(record_count, bool)
+      or record_count < 0
+  ):
+    return None
+  return record_count
+
+
+def _write_hlo_ops_meta(
+    marker_path: str, sorted_hosts: Sequence[str], record_count: int
+) -> None:
+  """Atomically writes the HLO ops completion marker JSON file."""
+  payload = json.dumps({
+      'version': _HLO_OPS_META_VERSION,
+      'hosts': list(sorted_hosts),
+      'record_count': record_count,
+  })
+  _atomic_write_text(marker_path, payload)
+
+
+def _is_hlo_ops_aggregate_valid(
+    marker_path: str, hlo_ops_path: str, sorted_hosts: Sequence[str]
+) -> bool:
+  """Returns whether the cached HLO ops aggregate matches `marker_path`."""
+  record_count = _read_hlo_ops_meta(marker_path, sorted_hosts)
+  return (
+      record_count is not None
+      and not os.path.islink(hlo_ops_path)
+      and (os.path.exists(hlo_ops_path) == (record_count > 0))
+  )
+
+
+@contextlib.contextmanager
+def _staged_xplane_path(
+    xplane_path: epath.PathLike, staging_dir: str | None = None
+) -> Iterator[str]:
+  """Yields a local or `gs://` path readable by the Events DB converter.
+
+  The converter reads local and `gs://` files directly, so only files on other
+  remote file systems are copied to a local temporary file that is removed when
+  the context exits.
+
+  Args:
+    xplane_path: The host's `.xplane.pb` file.
+    staging_dir: Optional local directory in which to create the temporary
+      staging directory. When `None`, uses the system default temp directory.
+
+  Yields:
+    A local or `gs://` path pointing to the `.xplane.pb` file.
+  """
+  input_path = str(xplane_path)
+  if '://' not in input_path or input_path.startswith('gs://'):
+    yield input_path
+    return
+  remote_path = (
+      xplane_path
+      if isinstance(xplane_path, epath.Path)
+      else epath.Path(xplane_path)
+  )
+  with tempfile.TemporaryDirectory(
+      dir=staging_dir, prefix='.xplane_stage.'
+  ) as stage_dir:
+    staged_input_path = os.path.join(stage_dir, 'input.xplane.pb')
+    with (
+        remote_path.open('rb') as remote_file,
+        open(staged_input_path, 'wb') as staged_file,
+    ):
+      shutil.copyfileobj(remote_file, staged_file)
+    yield staged_input_path
+
+
+def _open_hlo_ops_writer(
+    output_path: str,
+) -> pywrap_events_db_c_api.HloOpsParquetWriter:
+  """Opens a ZSTD-compressed multi-host HLO ops Parquet writer."""
+  return pywrap_events_db_c_api.HloOpsParquetWriter(
+      output_path=output_path,
+      skip_if_empty=True,
+      options=_EVENTS_DB_PARQUET_OPTIONS,
+  )
+
+
+def _append_hlo_ops_to_writer(
+    input_path: epath.PathLike,
+    writer: pywrap_events_db_c_api.HloOpsParquetWriter,
+    *,
+    staging_dir: str | None = None,
+) -> None:
+  """Appends deduplicated HLO ops metadata from one XSpace file to `writer`.
+
+  Args:
+    input_path: Path to the input `.xplane.pb` file.
+    writer: Open multi-host HLO ops Parquet writer to append into.
+    staging_dir: Optional local directory for staging non-`gs://` remote files.
+      When `None`, uses the system default temp directory.
+  """
+  with _staged_xplane_path(input_path, staging_dir=staging_dir) as staged_path:
+    pywrap_events_db_c_api.xspace_to_parquet_tables(
+        input_path=staged_path,
+        tables=(),
+        hlo_ops_writer=writer,
+    )
+
+
 def _convert_xspace_to_parquet(
-    input_path: str, events_path: str, perf_counters_path: str
+    input_path: str,
+    events_path: str,
+    perf_counters_path: str,
+    hlo_ops_writer: pywrap_events_db_c_api.HloOpsParquetWriter | None = None,
 ) -> int:
   """Converts a single XSpace file to ZSTD-compressed Parquet tables.
 
-  Reads `input_path` once and exports the trace events table and (when
-  non-empty) the performance counters table.
+  Reads `input_path` once and exports the trace events table, the performance
+  counters table (when non-empty), and optionally appends HLO ops metadata into
+  `hlo_ops_writer`.
 
   Args:
     input_path: Path to the input `.xplane.pb` file.
     events_path: Destination path for the trace events Parquet file.
     perf_counters_path: Destination path for the performance counters Parquet
       file (skipped when empty).
+    hlo_ops_writer: Optional open multi-host HLO ops writer. When `None`, only
+      events and performance counters are exported.
 
   Returns:
     The number of performance counter records written.
   """
+  tables = (
+      pywrap_events_db_c_api.TableExport(
+          table_name=pywrap_events_db_c_api.EVENTS_TABLE,
+          output_path=events_path,
+      ),
+      pywrap_events_db_c_api.TableExport(
+          table_name=pywrap_events_db_c_api.PERF_COUNTERS_TABLE,
+          output_path=perf_counters_path,
+          skip_if_empty=True,
+      ),
+  )
   _, perf_counter_count = pywrap_events_db_c_api.xspace_to_parquet_tables(
       input_path=input_path,
-      tables=(
-          pywrap_events_db_c_api.TableExport(
-              table_name=pywrap_events_db_c_api.EVENTS_TABLE,
-              output_path=events_path,
-          ),
-          pywrap_events_db_c_api.TableExport(
-              table_name=pywrap_events_db_c_api.PERF_COUNTERS_TABLE,
-              output_path=perf_counters_path,
-              skip_if_empty=True,
-          ),
-      ),
-      options=pywrap_events_db_c_api.ParquetExportOptions(
-          compression_type=pywrap_events_db_c_api.ArrowCompressionType.ZSTD,
-          compression_level=3,
-      ),
+      tables=tables,
+      options=_EVENTS_DB_PARQUET_OPTIONS,
+      hlo_ops_writer=hlo_ops_writer,
   )
   return perf_counter_count
 
@@ -928,6 +1123,7 @@ def _write_events_parquet(
     xplane_path: epath.Path,
     parquet_path: str,
     perf_counters_parquet_path: str,
+    hlo_ops_writer: pywrap_events_db_c_api.HloOpsParquetWriter | None = None,
 ) -> None:
   """Converts one host's XSpace file to Events DB Parquet files.
 
@@ -945,6 +1141,8 @@ def _write_events_parquet(
     parquet_path: The local path of the events Parquet file to write.
     perf_counters_parquet_path: The local path of the performance counters
       Parquet file to write when counters are present.
+    hlo_ops_writer: Optional open multi-host HLO ops writer to feed during the
+      same XSpace read. When `None`, HLO ops metadata is not written.
 
   Raises:
     OSError: If a file cannot be read or written.
@@ -957,33 +1155,124 @@ def _write_events_parquet(
     events_tmp_path = os.path.join(tmp_dir, 'events.parquet')
     perf_counters_tmp_path = os.path.join(tmp_dir, 'perf_counters.parquet')
 
-    input_path = str(xplane_path)
-    if '://' in input_path and not input_path.startswith('gs://'):
-      staged_input_path = os.path.join(tmp_dir, 'input.xplane.pb')
-      with (
-          xplane_path.open('rb') as remote_file,
-          open(staged_input_path, 'wb') as staged_file,
-      ):
-        shutil.copyfileobj(remote_file, staged_file)
-      input_path = staged_input_path
-
-    try:
-      perf_counter_count = _convert_xspace_to_parquet(
-          input_path, events_tmp_path, perf_counters_tmp_path
-      )
-    except RuntimeError as e:
-      raise ValueError(
-          f'Failed to convert host {host_name} to Events DB Parquet: {e}'
-      ) from e
+    with _staged_xplane_path(xplane_path, staging_dir=tmp_dir) as input_path:
+      try:
+        perf_counter_count = _convert_xspace_to_parquet(
+            input_path,
+            events_tmp_path,
+            perf_counters_tmp_path,
+            hlo_ops_writer=hlo_ops_writer,
+        )
+      except RuntimeError as e:
+        raise ValueError(
+            f'Failed to convert host {host_name} to Events DB Parquet: {e}'
+        ) from e
 
     if perf_counter_count > 0:
       os.replace(perf_counters_tmp_path, perf_counters_parquet_path)
     else:
-      try:
+      with contextlib.suppress(FileNotFoundError):
         os.unlink(perf_counters_parquet_path)
-      except FileNotFoundError:
-        pass
     os.replace(events_tmp_path, parquet_path)
+
+
+@dataclasses.dataclass(frozen=True)
+class _HostEventsDbPaths:
+  """Input XSpace path and per-host Events DB Parquet output paths."""
+
+  host_name: str
+  xplane_path: epath.Path
+  events_path: str
+  perf_counters_path: str
+
+
+def _build_host_events_db_paths(
+    xplane_paths: Mapping[str, epath.Path], output_dir: str
+) -> list[_HostEventsDbPaths]:
+  """Validates host names and returns sorted per-host Events DB path entries."""
+  host_entries: list[_HostEventsDbPaths] = []
+  for host_name in sorted(xplane_paths):
+    if not _is_safe_filename_component(host_name):
+      raise ValueError(f'Invalid host name for Events DB output: {host_name}')
+    host_entries.append(
+        _HostEventsDbPaths(
+            host_name=host_name,
+            xplane_path=xplane_paths[host_name],
+            events_path=os.path.join(
+                output_dir, f'{host_name}{_EVENTS_PARQUET_SUFFIX}'
+            ),
+            perf_counters_path=os.path.join(
+                output_dir, f'{host_name}{_PERF_COUNTERS_PARQUET_SUFFIX}'
+            ),
+        )
+    )
+  return host_entries
+
+
+def _rebuild_hlo_ops_aggregate(
+    *,
+    output_dir: str,
+    sorted_hosts: Sequence[str],
+    uncached_hosts: Sequence[_HostEventsDbPaths],
+    cached_hosts: Sequence[_HostEventsDbPaths],
+    hlo_ops_path: str,
+    marker_path: str,
+) -> None:
+  """Rebuilds the HLO ops Parquet file and converts uncached hosts.
+
+  Unlinks `marker_path` before starting so a mid-run failure cannot leave a
+  stale matching marker behind, converts `uncached_hosts` first in a single
+  read each, then feeds `cached_hosts` for HLO ops only. Writes `marker_path`
+  only after `hlo_ops_path` is atomically replaced or removed.
+
+  Args:
+    output_dir: Writable local directory holding the Events DB Parquet files.
+    sorted_hosts: Sorted list of all host names in the run.
+    uncached_hosts: Hosts whose per-host Parquet files must be written.
+    cached_hosts: Hosts whose per-host Parquet files are already cached.
+    hlo_ops_path: Destination path for `all-hosts.hlo_ops.parquet`.
+    marker_path: Destination path for `all-hosts.hlo_ops.meta.json`.
+
+  Raises:
+    OSError: If a file cannot be read, written, replaced, or unlinked.
+    ValueError: If opening, appending to, or finalizing conversion fails.
+  """
+  with contextlib.suppress(FileNotFoundError):
+    os.unlink(marker_path)
+  with tempfile.TemporaryDirectory(
+      dir=output_dir, prefix='.all-hosts.events_db.'
+  ) as tmp_dir:
+    tmp_hlo_ops_path = os.path.join(tmp_dir, _HLO_OPS_PARQUET_FILE)
+    try:
+      with _open_hlo_ops_writer(tmp_hlo_ops_path) as writer:
+        for entry in uncached_hosts:
+          _write_events_parquet(
+              entry.host_name,
+              entry.xplane_path,
+              entry.events_path,
+              entry.perf_counters_path,
+              hlo_ops_writer=writer,
+          )
+        for entry in cached_hosts:
+          try:
+            _append_hlo_ops_to_writer(
+                entry.xplane_path, writer, staging_dir=tmp_dir
+            )
+          except RuntimeError as e:
+            raise ValueError(
+                f'Failed to extract HLO ops for host {entry.host_name} to'
+                f' Events DB Parquet: {e}'
+            ) from e
+        record_count = writer.finalize()
+    except RuntimeError as e:
+      raise ValueError(f'Failed to write HLO ops Events DB Parquet: {e}') from e
+
+    if record_count > 0:
+      os.replace(tmp_hlo_ops_path, hlo_ops_path)
+    else:
+      with contextlib.suppress(FileNotFoundError):
+        os.unlink(hlo_ops_path)
+  _write_hlo_ops_meta(marker_path, sorted_hosts, record_count)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -1000,12 +1289,16 @@ class _EventsDbSession:
     perf_counter_session_path: A glob matching performance counter Parquet files
       when at least one host has counters, or None otherwise (omitted from the
       JSON response).
+    hlo_ops_session_path: Path to the deduplicated all-hosts HLO ops Parquet
+      file when at least one host has HLO ops metadata, or None otherwise
+      (omitted from the JSON response).
   """
 
   session_path: str
   session_root: str
   total_hosts: int
   perf_counter_session_path: str | None = None
+  hlo_ops_session_path: str | None = None
 
 
 def _generate_csv_filename(request: wrappers.Request) -> str:
@@ -1614,6 +1907,11 @@ class ProfilePlugin(base_plugin.TBPlugin):  # pyrefly: ignore[invalid-inheritanc
     self._run_dir_cache_lock = threading.Lock()
     # Cache to map profile run name to corresponding tensorboard dir name
     self._run_to_profile_run_dir = {}
+    # Guards `_events_db_locks`, which maps a canonical local output directory
+    # to `(lock, users)`. `users` counts callers holding or waiting for `lock`,
+    # so an entry is removed as soon as the last caller leaves.
+    self._events_db_locks_guard = threading.Lock()
+    self._events_db_locks: dict[str, tuple[threading.Lock, int]] = {}
     self._tf_profiler = _TfProfiler(tf) if tf else None
     # Limit to 1 worker to prevent potential Out-of-Memory (OOM) errors.
     # Cache generation, especially for tools like trace viewer, can be
@@ -2176,23 +2474,15 @@ class ProfilePlugin(base_plugin.TBPlugin):  # pyrefly: ignore[invalid-inheritanc
   def _has_valid_events_db_cache_version(self, directory: str) -> bool:
     """Returns True if `directory` has an up-to-date Events DB cache stamp."""
     version_path = os.path.join(directory, EVENTS_DB_CACHE_VERSION_FILE)
-    if os.path.islink(version_path):
-      logger.warning(
-          'Refusing to read symlink Events DB cache version file: %s',
-          version_path,
-      )
-      return False
-    nofollow = getattr(os, 'O_NOFOLLOW', 0)
     try:
-      # `open` owns the descriptor returned by `opener` and closes it even when
-      # `version_path` cannot be read as a file (e.g., it is a directory).
-      with open(
-          version_path,
-          'r',
-          encoding='utf-8',
-          opener=lambda path, flags: os.open(path, flags | nofollow),
-      ) as f:
-        return int(f.read().strip()) >= _EVENTS_DB_CACHE_VERSION
+      content = _read_text_nofollow(version_path)
+      if content is None:
+        logger.warning(
+            'Refusing to read symlink Events DB cache version file: %s',
+            version_path,
+        )
+        return False
+      return int(content.strip()) >= _EVENTS_DB_CACHE_VERSION
     except (FileNotFoundError, ValueError):
       logger.info(
           'Events DB cache version file missing or invalid, invalidating'
@@ -2208,44 +2498,49 @@ class ProfilePlugin(base_plugin.TBPlugin):  # pyrefly: ignore[invalid-inheritanc
   def _write_events_db_cache_version_file(self, directory: str) -> None:
     """Writes the current Events DB cache version stamp to `directory`."""
     version_path = os.path.join(directory, EVENTS_DB_CACHE_VERSION_FILE)
-    tmp_path: str | None = None
     try:
-      with tempfile.NamedTemporaryFile(
-          mode='w',
-          encoding='utf-8',
-          dir=directory,
-          prefix=f'.{EVENTS_DB_CACHE_VERSION_FILE}.',
-          suffix='.tmp',
-          delete=False,
-      ) as f:
-        tmp_path = f.name
-        f.write(str(_EVENTS_DB_CACHE_VERSION))
-      os.replace(tmp_path, version_path)
-      tmp_path = None
+      _atomic_write_text(version_path, str(_EVENTS_DB_CACHE_VERSION))
     except OSError:
       logger.warning(
           'Cannot write Events DB cache version file to %s',
           directory,
           exc_info=True,
       )
+
+  @contextlib.contextmanager
+  def _events_db_dir_lock(self, output_dir: str) -> Iterator[None]:
+    """Serializes in-process Events DB cache work for `output_dir`."""
+    # Resolve symlinks so aliases of the same local directory share one lock.
+    key = os.path.normcase(os.path.realpath(output_dir))
+    with self._events_db_locks_guard:
+      entry = self._events_db_locks.get(key)
+      lock, users = entry if entry is not None else (threading.Lock(), 0)
+      self._events_db_locks[key] = (lock, users + 1)
+    try:
+      with lock:
+        yield
     finally:
-      if tmp_path is not None:
-        try:
-          os.unlink(tmp_path)
-        except OSError:
-          pass
+      with self._events_db_locks_guard:
+        _, remaining = self._events_db_locks[key]
+        if remaining == 1:
+          del self._events_db_locks[key]
+        else:
+          self._events_db_locks[key] = (lock, remaining - 1)
 
   def _events_db_data_impl(
       self, *, run_dir: str, run: str, use_saved_result: bool
   ) -> _EventsDbSession:
-    """Generates or reuses per-host Events DB Parquet files for a run.
+    """Generates or reuses Events DB Parquet files for a run.
 
     Converts every host's `.xplane.pb` file in `run_dir` to
     `<host>.events.parquet` and (when counters are present)
-    `<host>.perf_counters.parquet`, skipping `.xplane.riegeli` files because the
+    `<host>.perf_counters.parquet`, plus a single deduplicated
+    `all-hosts.hlo_ops.parquet` (tracked by `all-hosts.hlo_ops.meta.json`) when
+    HLO ops metadata is present. Skips `.xplane.riegeli` files because the
     converter reads binary protos only. The files go to `run_dir` when it is a
     local, writable, non-demo directory, and to a per-user temporary directory
-    otherwise.
+    otherwise. Calls for the same output directory are serialized within this
+    process.
 
     Args:
       run_dir: The profile run directory containing the `.xplane.pb` files.
@@ -2263,6 +2558,10 @@ class ProfilePlugin(base_plugin.TBPlugin):  # pyrefly: ignore[invalid-inheritanc
       ValueError: If converting a host's XSpace to Parquet fails, or a host
         name is not a single safe filename component.
     """
+    # The host list is read before waiting for the lock: listing can be a slow
+    # remote call, and an empty run must fail before the output directory is
+    # created. A caller that waited may rebuild from an older list; the marker's
+    # `hosts` let the next request detect and repair that.
     xplane_paths = {}
     for basename in self._get_xplane_basenames(run_dir):
       host_name, _ = _parse_filename(basename)
@@ -2274,47 +2573,76 @@ class ProfilePlugin(base_plugin.TBPlugin):  # pyrefly: ignore[invalid-inheritanc
       raise FileNotFoundError(f'No .xplane.pb file found for run: {run}')
 
     output_dir = self._resolve_events_db_output_dir(run_dir)
-    plugin_cache_valid = self._has_valid_cache_version(output_dir)
-    events_db_cache_valid = self._has_valid_events_db_cache_version(output_dir)
-    use_saved_result = (
-        use_saved_result and plugin_cache_valid and events_db_cache_valid
-    )
+    with self._events_db_dir_lock(output_dir):
+      plugin_cache_valid = self._has_valid_cache_version(output_dir)
+      events_db_cache_valid = self._has_valid_events_db_cache_version(
+          output_dir
+      )
+      use_saved_result = (
+          use_saved_result and plugin_cache_valid and events_db_cache_valid
+      )
 
-    wrote_any = False
-    has_perf_counters = False
-    for host_name, xplane_path in sorted(xplane_paths.items()):
-      if not _is_safe_filename_component(host_name):
-        raise ValueError(f'Invalid host name for Events DB output: {host_name}')
-      parquet_path = os.path.join(
-          output_dir, f'{host_name}{_EVENTS_PARQUET_SUFFIX}'
+      host_entries = _build_host_events_db_paths(xplane_paths, output_dir)
+      sorted_hosts = [entry.host_name for entry in host_entries]
+
+      hlo_ops_path = os.path.join(output_dir, _HLO_OPS_PARQUET_FILE)
+      marker_path = os.path.join(output_dir, _HLO_OPS_META_FILE)
+      aggregate_ok = use_saved_result and _is_hlo_ops_aggregate_valid(
+          marker_path, hlo_ops_path, sorted_hosts
       )
-      perf_counters_parquet_path = os.path.join(
-          output_dir, f'{host_name}{_PERF_COUNTERS_PARQUET_SUFFIX}'
-      )
-      if not (use_saved_result and os.path.exists(parquet_path)):
-        _write_events_parquet(
-            host_name, xplane_path, parquet_path, perf_counters_parquet_path
+
+      uncached_hosts: list[_HostEventsDbPaths] = []
+      cached_hosts: list[_HostEventsDbPaths] = []
+      for entry in host_entries:
+        if use_saved_result and os.path.exists(entry.events_path):
+          cached_hosts.append(entry)
+        else:
+          uncached_hosts.append(entry)
+
+      wrote_any = False
+      if aggregate_ok:
+        for entry in uncached_hosts:
+          _write_events_parquet(
+              entry.host_name,
+              entry.xplane_path,
+              entry.events_path,
+              entry.perf_counters_path,
+          )
+          wrote_any = True
+      else:
+        _rebuild_hlo_ops_aggregate(
+            output_dir=output_dir,
+            sorted_hosts=sorted_hosts,
+            uncached_hosts=uncached_hosts,
+            cached_hosts=cached_hosts,
+            hlo_ops_path=hlo_ops_path,
+            marker_path=marker_path,
         )
         wrote_any = True
-      if os.path.exists(perf_counters_parquet_path):
-        has_perf_counters = True
 
-    if wrote_any or not plugin_cache_valid:
-      self._write_cache_version_file(output_dir)
-    if wrote_any or not events_db_cache_valid:
-      self._write_events_db_cache_version_file(output_dir)
+      if wrote_any or not plugin_cache_valid:
+        self._write_cache_version_file(output_dir)
+      if wrote_any or not events_db_cache_valid:
+        self._write_events_db_cache_version_file(output_dir)
 
-    perf_counter_session_path = (
-        os.path.join(output_dir, f'*{_PERF_COUNTERS_PARQUET_SUFFIX}')
-        if has_perf_counters
-        else None
-    )
-    return _EventsDbSession(
-        session_path=os.path.join(output_dir, f'*{_EVENTS_PARQUET_SUFFIX}'),
-        session_root=output_dir,
-        total_hosts=len(xplane_paths),
-        perf_counter_session_path=perf_counter_session_path,
-    )
+      has_perf_counters = any(
+          os.path.exists(entry.perf_counters_path) for entry in host_entries
+      )
+      perf_counter_session_path = (
+          os.path.join(output_dir, f'*{_PERF_COUNTERS_PARQUET_SUFFIX}')
+          if has_perf_counters
+          else None
+      )
+      hlo_ops_session_path = (
+          hlo_ops_path if os.path.exists(hlo_ops_path) else None
+      )
+      return _EventsDbSession(
+          session_path=os.path.join(output_dir, f'*{_EVENTS_PARQUET_SUFFIX}'),
+          session_root=output_dir,
+          total_hosts=len(xplane_paths),
+          perf_counter_session_path=perf_counter_session_path,
+          hlo_ops_session_path=hlo_ops_session_path,
+      )
 
   def data_impl(
       self, request: wrappers.Request

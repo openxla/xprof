@@ -26,6 +26,7 @@ import concurrent.futures
 import dataclasses
 import gzip
 import inspect
+import io
 import json
 import logging
 import ntpath
@@ -33,6 +34,8 @@ import os
 import shutil
 import stat
 import tempfile
+import threading
+import time
 from unittest import mock
 
 from absl.testing import absltest
@@ -92,6 +95,10 @@ EXPECTED_TRACE_DATA = dict(
 #   tensorflow/core/profiler/rpc/client/capture_profile.cc.
 EVENT_FILE_SUFFIX = '.profile-empty'
 
+# Generous timeout for synchronization primitives in concurrency tests so slow
+# test runners do not flake while deadlocks still fail promptly.
+_LOCK_TEST_TIMEOUT_S = 30.0
+
 
 @dataclasses.dataclass
 class MockBlob:
@@ -139,18 +146,60 @@ def write_empty_event_file(logdir):
   open(os.path.join(logdir, 'events.out.tfevents.profile-empty'), 'a').close()
 
 
+class _FakeHloOpsWriter:
+  """In-memory fake for `pywrap_events_db_c_api.HloOpsParquetWriter`."""
+
+  def __init__(
+      self,
+      output_path: str,
+      *,
+      record_count: int = 0,
+      fail_on_finalize: Exception | None = None,
+      events: list[tuple[str, ...]] | None = None,
+  ) -> None:
+    self.output_path = output_path
+    self.record_count = record_count
+    self.fail_on_finalize = fail_on_finalize
+    self.events = events
+    self.closed = False
+
+  def __enter__(self) -> '_FakeHloOpsWriter':
+    return self
+
+  def __exit__(self, exc_type, exc_val, exc_tb) -> None:
+    del exc_type, exc_val, exc_tb  # Unused.
+    self.closed = True
+    if self.events is not None:
+      self.events.append(('close', self.output_path))
+
+  def finalize(self) -> int:
+    if self.events is not None:
+      self.events.append(('finalize', self.output_path))
+    if self.fail_on_finalize is not None:
+      raise self.fail_on_finalize
+    if self.record_count > 0:
+      epath.Path(self.output_path).write_bytes(b'hlo-ops-parquet')
+    return self.record_count
+
+
 def _write_fake_parquet(
-    input_path: str, events_path: str, perf_counters_path: str
+    input_path: str,
+    events_path: str,
+    perf_counters_path: str,
+    hlo_ops_writer: _FakeHloOpsWriter | None = None,
 ) -> int:
-  del input_path, perf_counters_path  # Unused.
+  del input_path, perf_counters_path, hlo_ops_writer  # Unused.
   epath.Path(events_path).write_bytes(b'parquet')
   return 0
 
 
 def _write_fake_parquet_with_counters(
-    input_path: str, events_path: str, perf_counters_path: str
+    input_path: str,
+    events_path: str,
+    perf_counters_path: str,
+    hlo_ops_writer: _FakeHloOpsWriter | None = None,
 ) -> int:
-  del input_path  # Unused.
+  del input_path, hlo_ops_writer  # Unused.
   epath.Path(events_path).write_bytes(b'events-parquet')
   epath.Path(perf_counters_path).write_bytes(b'counters-parquet')
   return 3
@@ -188,6 +237,31 @@ class EventsDbPluginTest(parameterized.TestCase):
             side_effect=_write_fake_parquet,
         )
     )
+    self.opened_hlo_writers: list[_FakeHloOpsWriter] = []
+    self.hlo_ops_record_count = 0
+
+    def open_fake_hlo_writer(output_path: str) -> _FakeHloOpsWriter:
+      writer = _FakeHloOpsWriter(
+          output_path, record_count=self.hlo_ops_record_count
+      )
+      self.opened_hlo_writers.append(writer)
+      return writer
+
+    self.mock_open_hlo_writer = self.enter_context(
+        mock.patch.object(
+            profile_plugin,
+            '_open_hlo_ops_writer',
+            autospec=True,
+            side_effect=open_fake_hlo_writer,
+        )
+    )
+    self.mock_append_hlo_ops = self.enter_context(
+        mock.patch.object(
+            profile_plugin,
+            '_append_hlo_ops_to_writer',
+            autospec=True,
+        )
+    )
 
   def _make_request(self, path: str, query_string: str) -> wrappers.Request:
     builder = werkzeug_test.EnvironBuilder(
@@ -221,6 +295,43 @@ class EventsDbPluginTest(parameterized.TestCase):
   def _perf_counter_parquet_files(self, directory: str) -> list[str]:
     pattern = f'*{profile_plugin._PERF_COUNTERS_PARQUET_SUFFIX}'
     return sorted(p.name for p in epath.Path(directory).glob(pattern))
+
+  def _hlo_ops_path(self) -> str:
+    return os.path.join(self.run_dir, profile_plugin._HLO_OPS_PARQUET_FILE)
+
+  def _hlo_ops_meta_path(self) -> str:
+    return os.path.join(self.run_dir, profile_plugin._HLO_OPS_META_FILE)
+
+  def _seed_cached_events(
+      self,
+      *,
+      hosts: tuple[str, ...] = ('host0', 'host1'),
+      marker_bytes: bytes | None = None,
+      has_hlo_ops_parquet: bool = False,
+  ) -> None:
+    epath.Path(self.run_dir, profile_plugin.CACHE_VERSION_FILE).write_text(
+        profile_plugin.version.__version__
+    )
+    epath.Path(
+        self.run_dir, profile_plugin.EVENTS_DB_CACHE_VERSION_FILE
+    ).write_text(str(profile_plugin._EVENTS_DB_CACHE_VERSION))
+    for host in hosts:
+      epath.Path(self.run_dir, f'{host}.events.parquet').write_bytes(b'cached')
+    if marker_bytes is not None:
+      epath.Path(self._hlo_ops_meta_path()).write_bytes(marker_bytes)
+    if has_hlo_ops_parquet:
+      epath.Path(self._hlo_ops_path()).write_bytes(b'existing-hlo-ops')
+
+  def _wait_for_events_db_lock_users(self, users: int) -> None:
+    key = os.path.normcase(os.path.realpath(self.run_dir))
+    deadline = time.monotonic() + _LOCK_TEST_TIMEOUT_S
+    while time.monotonic() < deadline:
+      with self.plugin._events_db_locks_guard:
+        entry = self.plugin._events_db_locks.get(key)
+      if entry is not None and entry[1] == users:
+        return
+      time.sleep(0.01)
+    self.fail(f'Timed out waiting for {users} users of the Events DB lock')
 
   def testRunTools_includesEventsDb(self):
     tools = self.plugin.run_tools_imp(
@@ -379,7 +490,7 @@ class EventsDbPluginTest(parameterized.TestCase):
     )
 
     self.mock_convert.assert_called_once_with(
-        str(xplane_path), mock.ANY, mock.ANY
+        str(xplane_path), mock.ANY, mock.ANY, hlo_ops_writer=None
     )
 
   def testDataImpl_writesPerfCounterFilesAndReturnsGlobWhenPresent(self):
@@ -407,8 +518,12 @@ class EventsDbPluginTest(parameterized.TestCase):
 
   def testDataImpl_returnsPerfCounterGlobWhenOnlySomeHostsHaveCounters(self):
     def write_counters_for_host0_only(
-        input_path: str, events_path: str, perf_counters_path: str
+        input_path: str,
+        events_path: str,
+        perf_counters_path: str,
+        hlo_ops_writer: _FakeHloOpsWriter | None = None,
     ) -> int:
+      del hlo_ops_writer  # Unused.
       epath.Path(events_path).write_bytes(b'events-parquet')
       if os.path.basename(input_path) != 'host0.xplane.pb':
         return 0
@@ -442,9 +557,12 @@ class EventsDbPluginTest(parameterized.TestCase):
     preexisting_paths = []
 
     def write_empty_counters(
-        input_path: str, events_path: str, perf_counters_path: str
+        input_path: str,
+        events_path: str,
+        perf_counters_path: str,
+        hlo_ops_writer: _FakeHloOpsWriter | None = None,
     ) -> int:
-      del input_path
+      del input_path, hlo_ops_writer  # Unused.
       preexisting_paths.append(
           (os.path.exists(events_path), os.path.exists(perf_counters_path))
       )
@@ -513,9 +631,12 @@ class EventsDbPluginTest(parameterized.TestCase):
 
   def testDataImpl_failedConversionLeavesNoPartialOrTempFiles(self):
     def fail_after_writing(
-        input_path: str, events_path: str, perf_counters_path: str
+        input_path: str,
+        events_path: str,
+        perf_counters_path: str,
+        hlo_ops_writer: _FakeHloOpsWriter | None = None,
     ) -> int:
-      del input_path
+      del input_path, hlo_ops_writer  # Unused.
       epath.Path(events_path).write_bytes(b'partial-events')
       epath.Path(perf_counters_path).write_bytes(b'partial-counters')
       raise RuntimeError('corrupt XSpace')
@@ -572,6 +693,663 @@ class EventsDbPluginTest(parameterized.TestCase):
       self.plugin.data_impl(self._events_db_request())
 
     self.mock_convert.assert_not_called()
+    self.mock_open_hlo_writer.assert_not_called()
+
+  def testDataImpl_rejectsUnsafeLaterHostWithoutModifyingHloMarker(self):
+    marker_bytes = json.dumps({
+        'version': 1,
+        'hosts': ['host0', 'host1'],
+        'record_count': 2,
+    }).encode('utf-8')
+    self._seed_cached_events(
+        marker_bytes=marker_bytes, has_hlo_ops_parquet=True
+    )
+
+    def parse_with_unsafe_host1(basename: str) -> tuple[str, str]:
+      if basename == 'host1.xplane.pb':
+        return 'host1/escape', 'xplane.pb'
+      return 'host0', 'xplane.pb'
+
+    self.enter_context(
+        mock.patch.object(
+            profile_plugin,
+            '_parse_filename',
+            autospec=True,
+            spec_set=True,
+            side_effect=parse_with_unsafe_host1,
+        )
+    )
+    with self.assertRaisesRegex(ValueError, 'Invalid host name'):
+      self.plugin.data_impl(self._events_db_request('use_saved_result=false'))
+
+    self.mock_convert.assert_not_called()
+    self.mock_open_hlo_writer.assert_not_called()
+    self.assertEqual(
+        epath.Path(self._hlo_ops_meta_path()).read_bytes(), marker_bytes
+    )
+
+  def testDataImpl_writesHloOpsParquetAndMarkerOnColdCache(self):
+    lifecycle: list[tuple[str, ...]] = []
+
+    def open_recording_writer(output_path: str) -> _FakeHloOpsWriter:
+      writer = _FakeHloOpsWriter(output_path, record_count=7, events=lifecycle)
+      self.opened_hlo_writers.append(writer)
+      return writer
+
+    real_replace = os.replace
+
+    tracked_paths = frozenset((
+        os.path.abspath(self._hlo_ops_path()),
+        os.path.abspath(self._hlo_ops_meta_path()),
+    ))
+
+    def recording_replace(src: str, dst: str) -> None:
+      if os.path.abspath(dst) in tracked_paths:
+        lifecycle.append(('replace', os.path.basename(dst)))
+      real_replace(src, dst)
+
+    self.mock_open_hlo_writer.side_effect = open_recording_writer
+    self.enter_context(
+        mock.patch.object(
+            os, 'replace', autospec=True, side_effect=recording_replace
+        )
+    )
+
+    data, _, _ = self.plugin.data_impl(self._events_db_request())
+    run_dir = os.path.abspath(self.run_dir)
+    expected_path = os.path.join(run_dir, 'all-hosts.hlo_ops.parquet')
+
+    self.assertLen(self.opened_hlo_writers, 1)
+    writer = self.opened_hlo_writers[0]
+    self.assertTrue(writer.closed)
+    self.assertEqual(
+        os.path.dirname(os.path.dirname(os.path.abspath(writer.output_path))),
+        run_dir,
+    )
+    self.assertEqual(
+        lifecycle,
+        [
+            ('finalize', writer.output_path),
+            ('close', writer.output_path),
+            ('replace', 'all-hosts.hlo_ops.parquet'),
+            ('replace', 'all-hosts.hlo_ops.meta.json'),
+        ],
+    )
+    self.assertEqual(
+        [
+            (convert_call.args[0], convert_call.kwargs)
+            for convert_call in self.mock_convert.call_args_list
+        ],
+        [
+            (
+                os.path.join(self.run_dir, 'host0.xplane.pb'),
+                {
+                    'hlo_ops_writer': writer,
+                },
+            ),
+            (
+                os.path.join(self.run_dir, 'host1.xplane.pb'),
+                {
+                    'hlo_ops_writer': writer,
+                },
+            ),
+        ],
+    )
+    self.mock_append_hlo_ops.assert_not_called()
+    self.assertEqual(json.loads(data)['hlo_ops_session_path'], expected_path)
+    self.assertEqual(
+        epath.Path(self._hlo_ops_path()).read_bytes(), b'hlo-ops-parquet'
+    )
+    self.assertEqual(
+        json.loads(epath.Path(self._hlo_ops_meta_path()).read_text()),
+        {'version': 1, 'hosts': ['host0', 'host1'], 'record_count': 7},
+    )
+    self.assertEmpty(list(epath.Path(self.run_dir).glob('.*')))
+
+  @parameterized.named_parameters(
+      ('NonEmpty', 5, True),
+      ('Empty', 0, False),
+  )
+  def testDataImpl_reusesWarmHloOpsCache(
+      self, record_count: int, expect_path: bool
+  ):
+    self.hlo_ops_record_count = record_count
+    self.plugin.data_impl(self._events_db_request())
+    self.mock_convert.reset_mock()
+    self.mock_open_hlo_writer.reset_mock()
+    self.mock_append_hlo_ops.reset_mock()
+
+    data, _, _ = self.plugin.data_impl(self._events_db_request())
+    payload = json.loads(data)
+    expected_path = (
+        os.path.join(os.path.abspath(self.run_dir), 'all-hosts.hlo_ops.parquet')
+        if expect_path
+        else None
+    )
+
+    self.mock_convert.assert_not_called()
+    self.mock_open_hlo_writer.assert_not_called()
+    self.mock_append_hlo_ops.assert_not_called()
+    self.assertEqual('hlo_ops_session_path' in payload, expect_path)
+    self.assertEqual(payload.get('hlo_ops_session_path'), expected_path)
+
+  @parameterized.named_parameters(
+      ('MissingMarker', None, False),
+      ('CorruptJson', b'{not-json', False),
+      ('InvalidUtf8', b'\xff\xfe', False),
+      ('NonDictJson', b'[]', False),
+      (
+          'WrongVersion',
+          b'{"version": 2, "hosts": ["host0", "host1"], "record_count": 0}',
+          False,
+      ),
+      (
+          'BoolVersion',
+          b'{"version": true, "hosts": ["host0", "host1"], "record_count": 0}',
+          False,
+      ),
+      (
+          'WrongHosts',
+          b'{"version": 1, "hosts": ["host0"], "record_count": 0}',
+          False,
+      ),
+      (
+          'UnsortedHosts',
+          b'{"version": 1, "hosts": ["host1", "host0"], "record_count": 0}',
+          False,
+      ),
+      (
+          'BoolRecordCount',
+          b'{"version": 1, "hosts": ["host0", "host1"], "record_count": true}',
+          True,
+      ),
+      (
+          'NegativeRecordCount',
+          b'{"version": 1, "hosts": ["host0", "host1"], "record_count": -1}',
+          False,
+      ),
+      (
+          'MissingParquetWhenPositive',
+          b'{"version": 1, "hosts": ["host0", "host1"], "record_count": 3}',
+          False,
+      ),
+      (
+          'StrayParquetWhenZero',
+          b'{"version": 1, "hosts": ["host0", "host1"], "record_count": 0}',
+          True,
+      ),
+  )
+  def testDataImpl_rebuildsHloOpsWhenMarkerOrFileInvalid(
+      self, marker_bytes: bytes | None, has_parquet: bool
+  ):
+    self._seed_cached_events(
+        marker_bytes=marker_bytes, has_hlo_ops_parquet=has_parquet
+    )
+    self.hlo_ops_record_count = 4
+
+    data, _, _ = self.plugin.data_impl(self._events_db_request())
+
+    self.mock_convert.assert_not_called()
+    self.assertEqual(self.mock_open_hlo_writer.call_count, 1)
+    self.assertEqual(self.mock_append_hlo_ops.call_count, 2)
+    self.assertEqual(
+        epath.Path(self._hlo_ops_path()).read_bytes(), b'hlo-ops-parquet'
+    )
+    self.assertEqual(
+        json.loads(epath.Path(self._hlo_ops_meta_path()).read_text()),
+        {'version': 1, 'hosts': ['host0', 'host1'], 'record_count': 4},
+    )
+    self.assertEqual(
+        json.loads(data)['hlo_ops_session_path'],
+        os.path.join(
+            os.path.abspath(self.run_dir), 'all-hosts.hlo_ops.parquet'
+        ),
+    )
+
+  @absltest.skipUnless(hasattr(os, 'symlink'), 'Requires symlink support.')
+  def testDataImpl_rebuildsHloOpsWhenMarkerIsSymlink(self):
+    target_path = os.path.join(self.create_tempdir().full_path, 'marker.json')
+    original = '{"version": 1, "hosts": ["host0", "host1"], "record_count": 2}'
+    epath.Path(target_path).write_text(original)
+    self._seed_cached_events(has_hlo_ops_parquet=True)
+    os.symlink(target_path, self._hlo_ops_meta_path())
+    self.hlo_ops_record_count = 6
+
+    self.plugin.data_impl(self._events_db_request())
+
+    self.assertEqual(self.mock_open_hlo_writer.call_count, 1)
+    self.assertEqual(epath.Path(target_path).read_text(), original)
+    self.assertFalse(os.path.islink(self._hlo_ops_meta_path()))
+    self.assertEqual(
+        json.loads(epath.Path(self._hlo_ops_meta_path()).read_text())[
+            'record_count'
+        ],
+        6,
+    )
+    self.assertEmpty(list(epath.Path(self.run_dir).glob('.*')))
+
+  @absltest.skipUnless(
+      hasattr(os, 'symlink') and hasattr(os, 'O_NOFOLLOW'),
+      'Requires symlink and O_NOFOLLOW support.',
+  )
+  def testReadHloOpsMeta_rejectsSymlinkViaONofollow(self):
+    target_path = os.path.join(self.create_tempdir().full_path, 'marker.json')
+    epath.Path(target_path).write_text(
+        '{"version": 1, "hosts": ["host0"], "record_count": 1}'
+    )
+    link_path = self._hlo_ops_meta_path()
+    os.symlink(target_path, link_path)
+    self.enter_context(
+        mock.patch.object(os.path, 'islink', autospec=True, return_value=False)
+    )
+
+    self.assertIsNone(profile_plugin._read_hlo_ops_meta(link_path, ['host0']))
+
+  @absltest.skipUnless(hasattr(os, 'symlink'), 'Requires symlink support.')
+  def testDataImpl_rebuildsHloOpsWhenParquetIsSymlink(self):
+    target_path = os.path.join(self.create_tempdir().full_path, 'hlo.parquet')
+    epath.Path(target_path).write_bytes(b'external')
+    marker_bytes = json.dumps({
+        'version': 1,
+        'hosts': ['host0', 'host1'],
+        'record_count': 3,
+    }).encode('utf-8')
+    self._seed_cached_events(marker_bytes=marker_bytes)
+    os.symlink(target_path, self._hlo_ops_path())
+    self.hlo_ops_record_count = 8
+
+    self.plugin.data_impl(self._events_db_request())
+
+    self.assertEqual(self.mock_open_hlo_writer.call_count, 1)
+    self.assertEqual(epath.Path(target_path).read_bytes(), b'external')
+    self.assertFalse(os.path.islink(self._hlo_ops_path()))
+    self.assertEqual(
+        epath.Path(self._hlo_ops_path()).read_bytes(), b'hlo-ops-parquet'
+    )
+    self.assertEmpty(list(epath.Path(self.run_dir).glob('.*')))
+
+  @absltest.skipUnless(hasattr(os, 'symlink'), 'Requires symlink support.')
+  def testDataImpl_removesBrokenHloOpsParquetSymlinkWhenEmpty(self):
+    marker_bytes = json.dumps({
+        'version': 1,
+        'hosts': ['host0', 'host1'],
+        'record_count': 0,
+    }).encode('utf-8')
+    self._seed_cached_events(marker_bytes=marker_bytes)
+    os.symlink(
+        os.path.join(self.create_tempdir().full_path, 'missing.parquet'),
+        self._hlo_ops_path(),
+    )
+    self.hlo_ops_record_count = 0
+
+    data, _, _ = self.plugin.data_impl(self._events_db_request())
+
+    self.assertEqual(self.mock_open_hlo_writer.call_count, 1)
+    self.assertFalse(os.path.lexists(self._hlo_ops_path()))
+    self.assertNotIn('hlo_ops_session_path', json.loads(data))
+
+  def testDataImpl_partialCacheRebuildsUncachedBeforeCached(self):
+    self._seed_cached_events(hosts=('host0',))
+    call_order: list[tuple[str, ...]] = []
+
+    def open_writer(output_path: str) -> _FakeHloOpsWriter:
+      writer = _FakeHloOpsWriter(output_path, record_count=3, events=call_order)
+      self.opened_hlo_writers.append(writer)
+      return writer
+
+    def record_convert(
+        input_path: str,
+        events_path: str,
+        perf_counters_path: str,
+        hlo_ops_writer: _FakeHloOpsWriter | None = None,
+    ) -> int:
+      del perf_counters_path  # Unused.
+      call_order.append(('convert', os.path.basename(input_path)))
+      epath.Path(events_path).write_bytes(b'events')
+      self.assertIs(hlo_ops_writer, self.opened_hlo_writers[0])
+      return 0
+
+    def record_append(
+        input_path: epath.PathLike,
+        writer: _FakeHloOpsWriter,
+        *,
+        staging_dir: str | None = None,
+    ) -> None:
+      del staging_dir  # Unused.
+      call_order.append(('append', os.path.basename(str(input_path))))
+      self.assertIs(writer, self.opened_hlo_writers[0])
+
+    self.mock_open_hlo_writer.side_effect = open_writer
+    self.mock_convert.side_effect = record_convert
+    self.mock_append_hlo_ops.side_effect = record_append
+
+    self.plugin.data_impl(self._events_db_request())
+
+    writer = self.opened_hlo_writers[0]
+    self.assertEqual(
+        call_order,
+        [
+            ('convert', 'host1.xplane.pb'),
+            ('append', 'host0.xplane.pb'),
+            ('finalize', writer.output_path),
+            ('close', writer.output_path),
+        ],
+    )
+
+  def testDataImpl_partialCacheWithValidAggregateOmitsHloWriter(self):
+    marker_bytes = json.dumps({
+        'version': 1,
+        'hosts': ['host0', 'host1'],
+        'record_count': 2,
+    }).encode('utf-8')
+    self._seed_cached_events(
+        hosts=('host0',), marker_bytes=marker_bytes, has_hlo_ops_parquet=True
+    )
+
+    data, _, _ = self.plugin.data_impl(self._events_db_request())
+
+    self.mock_open_hlo_writer.assert_not_called()
+    self.mock_append_hlo_ops.assert_not_called()
+    self.mock_convert.assert_called_once_with(
+        os.path.join(self.run_dir, 'host1.xplane.pb'),
+        mock.ANY,
+        mock.ANY,
+        hlo_ops_writer=None,
+    )
+    self.assertEqual(
+        json.loads(data)['hlo_ops_session_path'],
+        os.path.join(
+            os.path.abspath(self.run_dir), 'all-hosts.hlo_ops.parquet'
+        ),
+    )
+
+  def testDataImpl_useSavedResultFalseUnlinksMarkerBeforeRebuildAndRecovers(
+      self,
+  ):
+    self.hlo_ops_record_count = 5
+    self.plugin.data_impl(self._events_db_request())
+    marker_existed_during_convert: list[bool] = []
+
+    def fail_on_convert(
+        input_path: str,
+        events_path: str,
+        perf_counters_path: str,
+        hlo_ops_writer: _FakeHloOpsWriter | None = None,
+    ) -> int:
+      del input_path, events_path, perf_counters_path, hlo_ops_writer
+      marker_existed_during_convert.append(
+          os.path.exists(self._hlo_ops_meta_path())
+      )
+      raise RuntimeError('boom')
+
+    self.mock_convert.side_effect = fail_on_convert
+    with self.assertRaisesRegex(ValueError, 'host0.*boom'):
+      self.plugin.data_impl(self._events_db_request('use_saved_result=false'))
+
+    self.assertEqual(marker_existed_during_convert, [False])
+    self.assertFalse(os.path.exists(self._hlo_ops_meta_path()))
+    self.assertEmpty(list(epath.Path(self.run_dir).glob('.*')))
+    self.assertTrue(self.opened_hlo_writers[-1].closed)
+
+    self.mock_convert.side_effect = _write_fake_parquet
+    self.hlo_ops_record_count = 9
+    data, _, _ = self.plugin.data_impl(self._events_db_request())
+
+    self.assertEqual(
+        json.loads(epath.Path(self._hlo_ops_meta_path()).read_text())[
+            'record_count'
+        ],
+        9,
+    )
+    self.assertEqual(
+        json.loads(data)['hlo_ops_session_path'],
+        os.path.join(
+            os.path.abspath(self.run_dir), 'all-hosts.hlo_ops.parquet'
+        ),
+    )
+
+  def testDataImpl_removesStaleHloOpsFileOnRebuildWhenCountZero(self):
+    self.hlo_ops_record_count = 5
+    self.plugin.data_impl(self._events_db_request())
+    self.assertTrue(os.path.exists(self._hlo_ops_path()))
+
+    self.hlo_ops_record_count = 0
+    data, _, _ = self.plugin.data_impl(
+        self._events_db_request('use_saved_result=false')
+    )
+
+    self.assertFalse(os.path.exists(self._hlo_ops_path()))
+    self.assertEqual(
+        json.loads(epath.Path(self._hlo_ops_meta_path()).read_text())[
+            'record_count'
+        ],
+        0,
+    )
+    self.assertNotIn('hlo_ops_session_path', json.loads(data))
+
+  def testDataImpl_raisesValueErrorWhenHloOpsAppendFails(self):
+    self._seed_cached_events()
+    self.mock_append_hlo_ops.side_effect = RuntimeError('bad hlo')
+
+    with self.assertRaisesRegex(ValueError, 'host0.*bad hlo'):
+      self.plugin.data_impl(self._events_db_request())
+
+    self.assertFalse(os.path.exists(self._hlo_ops_meta_path()))
+    self.assertEmpty(list(epath.Path(self.run_dir).glob('.*')))
+    self.assertTrue(self.opened_hlo_writers[0].closed)
+
+  def testDataImpl_raisesValueErrorWhenHloOpsFinalizeFails(self):
+    def open_failing_writer(output_path: str) -> _FakeHloOpsWriter:
+      writer = _FakeHloOpsWriter(
+          output_path, fail_on_finalize=RuntimeError('disk full')
+      )
+      self.opened_hlo_writers.append(writer)
+      return writer
+
+    self.mock_open_hlo_writer.side_effect = open_failing_writer
+    with self.assertRaisesRegex(ValueError, 'disk full'):
+      self.plugin.data_impl(self._events_db_request())
+
+    self.assertFalse(os.path.exists(self._hlo_ops_path()))
+    self.assertFalse(os.path.exists(self._hlo_ops_meta_path()))
+    self.assertEmpty(list(epath.Path(self.run_dir).glob('.*')))
+    self.assertTrue(self.opened_hlo_writers[0].closed)
+
+  def testDataImpl_serializesConcurrentColdRequestsForSameOutputDir(self):
+    self.hlo_ops_record_count = 5
+    first_entered = threading.Event()
+    release_first = threading.Event()
+    state_lock = threading.Lock()
+    active = 0
+    max_active = 0
+    blocked_first = False
+
+    def convert_with_gate(
+        input_path: str,
+        events_path: str,
+        perf_counters_path: str,
+        hlo_ops_writer: _FakeHloOpsWriter | None = None,
+    ) -> int:
+      nonlocal active, max_active, blocked_first
+      with state_lock:
+        active += 1
+        max_active = max(max_active, active)
+        should_block = not blocked_first
+        blocked_first = True
+      try:
+        if should_block:
+          first_entered.set()
+          if not release_first.wait(timeout=_LOCK_TEST_TIMEOUT_S):
+            raise TimeoutError('Timed out waiting to release first conversion')
+        return _write_fake_parquet(
+            input_path, events_path, perf_counters_path, hlo_ops_writer
+        )
+      finally:
+        with state_lock:
+          active -= 1
+
+    self.mock_convert.side_effect = convert_with_gate
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+      first = pool.submit(self.plugin.data_impl, self._events_db_request())
+      second = pool.submit(self.plugin.data_impl, self._events_db_request())
+      try:
+        self.assertTrue(first_entered.wait(timeout=_LOCK_TEST_TIMEOUT_S))
+        self._wait_for_events_db_lock_users(2)
+        self.assertFalse(first.done())
+        self.assertFalse(second.done())
+        self.assertEqual(self.mock_open_hlo_writer.call_count, 1)
+      finally:
+        release_first.set()
+      first_data, _, _ = first.result(timeout=_LOCK_TEST_TIMEOUT_S)
+      second_data, _, _ = second.result(timeout=_LOCK_TEST_TIMEOUT_S)
+
+    self.assertEqual(max_active, 1)
+    self.assertEqual(self.mock_convert.call_count, 2)
+    self.assertEqual(self.mock_open_hlo_writer.call_count, 1)
+    self.mock_append_hlo_ops.assert_not_called()
+    first_payload = json.loads(first_data)
+    self.assertEqual(first_payload, json.loads(second_data))
+    self.assertEqual(
+        first_payload['hlo_ops_session_path'],
+        os.path.abspath(self._hlo_ops_path()),
+    )
+    self.assertEmpty(self.plugin._events_db_locks)
+
+  def testDataImpl_releasesLockOnFailureSoWaiterRebuildsCleanly(self):
+    marker_bytes = json.dumps({
+        'version': 1,
+        'hosts': ['host0', 'host1'],
+        'record_count': 2,
+    }).encode('utf-8')
+    self._seed_cached_events(
+        marker_bytes=marker_bytes, has_hlo_ops_parquet=True
+    )
+    self.hlo_ops_record_count = 9
+    first_entered = threading.Event()
+    release_first = threading.Event()
+    state_lock = threading.Lock()
+    call_count = 0
+
+    def convert_then_fail(
+        input_path: str,
+        events_path: str,
+        perf_counters_path: str,
+        hlo_ops_writer: _FakeHloOpsWriter | None = None,
+    ) -> int:
+      nonlocal call_count
+      with state_lock:
+        call_count += 1
+        call_index = call_count
+      if call_index == 1:
+        first_entered.set()
+        if not release_first.wait(timeout=_LOCK_TEST_TIMEOUT_S):
+          raise TimeoutError('Timed out waiting to release first conversion')
+      elif call_index == 2:
+        raise RuntimeError('boom')
+      return _write_fake_parquet(
+          input_path, events_path, perf_counters_path, hlo_ops_writer
+      )
+
+    self.mock_convert.side_effect = convert_then_fail
+    waiter_entry_present: list[bool] = []
+
+    def record_entry_present(
+        input_path: epath.PathLike,
+        writer: _FakeHloOpsWriter,
+        *,
+        staging_dir: str | None = None,
+    ) -> None:
+      del input_path, writer, staging_dir  # Unused.
+      with self.plugin._events_db_locks_guard:
+        waiter_entry_present.append(bool(self.plugin._events_db_locks))
+
+    self.mock_append_hlo_ops.side_effect = record_entry_present
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+      first = pool.submit(
+          self.plugin.data_impl,
+          self._events_db_request('use_saved_result=false'),
+      )
+      second = None
+      try:
+        self.assertTrue(first_entered.wait(timeout=_LOCK_TEST_TIMEOUT_S))
+        second = pool.submit(
+            self.plugin.data_impl,
+            self._events_db_request('use_saved_result=true'),
+        )
+        self._wait_for_events_db_lock_users(2)
+        self.assertFalse(os.path.exists(self._hlo_ops_meta_path()))
+      finally:
+        release_first.set()
+      with self.assertRaisesRegex(ValueError, 'boom'):
+        first.result(timeout=_LOCK_TEST_TIMEOUT_S)
+      self.assertIsNotNone(second)
+      second_data, _, _ = second.result(timeout=_LOCK_TEST_TIMEOUT_S)
+
+    self.assertEqual(
+        json.loads(second_data)['hlo_ops_session_path'],
+        os.path.abspath(self._hlo_ops_path()),
+    )
+    self.assertEqual(
+        json.loads(epath.Path(self._hlo_ops_meta_path()).read_text())[
+            'record_count'
+        ],
+        9,
+    )
+    # The failed caller's exit must keep the waiter's entry registered.
+    self.assertEqual(waiter_entry_present, [True, True])
+    self.assertEmpty(self.plugin._events_db_locks)
+
+  def testDataImpl_allowsConcurrentRequestsForDifferentOutputDirs(self):
+    plugin_logdir = plugin_asset_util.PluginDirectory(
+        self.logdir, profile_plugin.ProfilePlugin.plugin_name
+    )
+    other_run_dir = os.path.join(plugin_logdir, 'other_run')
+    os.makedirs(other_run_dir, exist_ok=True)
+    epath.Path(other_run_dir, 'host0.xplane.pb').write_bytes(b'xplane-bytes')
+
+    entered_both = threading.Barrier(2, timeout=_LOCK_TEST_TIMEOUT_S)
+    seen_runs: set[str] = set()
+    seen_lock = threading.Lock()
+
+    def convert_with_barrier(
+        input_path: str,
+        events_path: str,
+        perf_counters_path: str,
+        hlo_ops_writer: _FakeHloOpsWriter | None = None,
+    ) -> int:
+      run_dir = os.path.dirname(input_path)
+      with seen_lock:
+        should_wait = run_dir not in seen_runs
+        seen_runs.add(run_dir)
+      if should_wait:
+        entered_both.wait()
+      return _write_fake_parquet(
+          input_path, events_path, perf_counters_path, hlo_ops_writer
+      )
+
+    self.mock_convert.side_effect = convert_with_barrier
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+      first = pool.submit(self.plugin.data_impl, self._events_db_request())
+      second = pool.submit(
+          self.plugin.data_impl,
+          self._make_request('/data', 'run=other_run&tag=events_db'),
+      )
+      first.result()
+      second.result()
+
+    self.assertEqual(seen_runs, {self.run_dir, other_run_dir})
+    self.assertEmpty(self.plugin._events_db_locks)
+
+  def testEventsDbDirLock_sharesEntryAcrossSymlinkAliases(self):
+    alias_dir = os.path.join(self.create_tempdir().full_path, 'alias')
+    os.symlink(self.run_dir, alias_dir)
+
+    with self.plugin._events_db_dir_lock(alias_dir):
+      with self.plugin._events_db_locks_guard:
+        keys = list(self.plugin._events_db_locks)
+
+    self.assertEqual(keys, [os.path.normcase(os.path.realpath(self.run_dir))])
+    self.assertEmpty(self.plugin._events_db_locks)
 
 
 class ConvertXSpaceToParquetTest(absltest.TestCase):
@@ -612,7 +1390,135 @@ class ConvertXSpaceToParquetTest(absltest.TestCase):
             compression_type=events_db_api.ArrowCompressionType.ZSTD,
             compression_level=3,
         ),
+        hlo_ops_writer=None,
     )
+
+  def test_forwards_hlo_ops_writer_when_provided(self):
+    events_db_api = profile_plugin.pywrap_events_db_c_api
+    mock_xspace_to_parquet_tables = self.enter_context(
+        mock.patch.object(
+            events_db_api,
+            'xspace_to_parquet_tables',
+            autospec=True,
+            spec_set=True,
+            return_value=(10, 4),
+        )
+    )
+    writer = mock.create_autospec(
+        events_db_api.HloOpsParquetWriter, instance=True, spec_set=True
+    )
+
+    perf_count = profile_plugin._convert_xspace_to_parquet(
+        'host0.xplane.pb',
+        'host0.events.parquet',
+        'host0.perf_counters.parquet',
+        hlo_ops_writer=writer,
+    )
+
+    self.assertEqual(perf_count, 4)
+    mock_xspace_to_parquet_tables.assert_called_once_with(
+        input_path='host0.xplane.pb',
+        tables=(
+            events_db_api.TableExport(
+                table_name=events_db_api.EVENTS_TABLE,
+                output_path='host0.events.parquet',
+            ),
+            events_db_api.TableExport(
+                table_name=events_db_api.PERF_COUNTERS_TABLE,
+                output_path='host0.perf_counters.parquet',
+                skip_if_empty=True,
+            ),
+        ),
+        options=events_db_api.ParquetExportOptions(
+            compression_type=events_db_api.ArrowCompressionType.ZSTD,
+            compression_level=3,
+        ),
+        hlo_ops_writer=writer,
+    )
+
+  def test_open_hlo_ops_writer_uses_zstd_level_3_and_skip_if_empty(self):
+    events_db_api = profile_plugin.pywrap_events_db_c_api
+    mock_writer_cls = self.enter_context(
+        mock.patch.object(
+            events_db_api, 'HloOpsParquetWriter', autospec=True, spec_set=True
+        )
+    )
+
+    writer = profile_plugin._open_hlo_ops_writer('all-hosts.hlo_ops.parquet')
+
+    self.assertIs(writer, mock_writer_cls.return_value)
+    mock_writer_cls.assert_called_once_with(
+        output_path='all-hosts.hlo_ops.parquet',
+        skip_if_empty=True,
+        options=events_db_api.ParquetExportOptions(
+            compression_type=events_db_api.ArrowCompressionType.ZSTD,
+            compression_level=3,
+        ),
+    )
+
+  def test_append_hlo_ops_to_writer_passes_gcs_path_directly(self):
+    events_db_api = profile_plugin.pywrap_events_db_c_api
+    mock_xspace_to_parquet_tables = self.enter_context(
+        mock.patch.object(
+            events_db_api,
+            'xspace_to_parquet_tables',
+            autospec=True,
+            spec_set=True,
+            return_value=(),
+        )
+    )
+    writer = mock.create_autospec(
+        events_db_api.HloOpsParquetWriter, instance=True, spec_set=True
+    )
+
+    profile_plugin._append_hlo_ops_to_writer(
+        'gs://bucket/run1/host0.xplane.pb', writer
+    )
+
+    mock_xspace_to_parquet_tables.assert_called_once_with(
+        input_path='gs://bucket/run1/host0.xplane.pb',
+        tables=(),
+        hlo_ops_writer=writer,
+    )
+
+  def test_append_hlo_ops_to_writer_stages_non_gcs_remote_path(self):
+    events_db_api = profile_plugin.pywrap_events_db_c_api
+    staging_dir = self.create_tempdir().full_path
+    remote_path = mock.create_autospec(epath.Path, instance=True)
+    remote_path.__str__.return_value = 's3://bucket/run1/host0.xplane.pb'
+    remote_path.open.return_value = io.BytesIO(b'remote-xplane')
+    writer = mock.create_autospec(
+        events_db_api.HloOpsParquetWriter, instance=True, spec_set=True
+    )
+    observed: list[tuple[str, bytes]] = []
+
+    def capture_staged(*, input_path, tables, hlo_ops_writer):
+      self.assertEqual(tables, ())
+      self.assertIs(hlo_ops_writer, writer)
+      observed.append((str(input_path), epath.Path(input_path).read_bytes()))
+      return ()
+
+    self.enter_context(
+        mock.patch.object(
+            events_db_api,
+            'xspace_to_parquet_tables',
+            autospec=True,
+            spec_set=True,
+            side_effect=capture_staged,
+        )
+    )
+
+    profile_plugin._append_hlo_ops_to_writer(
+        remote_path, writer, staging_dir=staging_dir
+    )
+
+    self.assertLen(observed, 1)
+    staged_path, staged_bytes = observed[0]
+    self.assertEqual(
+        os.path.commonpath([staging_dir, staged_path]), staging_dir
+    )
+    self.assertEqual(staged_bytes, b'remote-xplane')
+    self.assertEmpty(list(epath.Path(staging_dir).iterdir()))
 
 
 class IsDemoRunDirTest(parameterized.TestCase):
@@ -2777,11 +3683,24 @@ class GenerateCacheTaskTest(absltest.TestCase):
     for asset_path in asset_paths:
       epath.Path(asset_path).touch()
 
-    with mock.patch.object(
-        profile_plugin,
-        '_convert_xspace_to_parquet',
-        autospec=True,
-        side_effect=_write_fake_parquet,
+    with (
+        mock.patch.object(
+            profile_plugin,
+            '_convert_xspace_to_parquet',
+            autospec=True,
+            side_effect=_write_fake_parquet,
+        ),
+        mock.patch.object(
+            profile_plugin,
+            '_open_hlo_ops_writer',
+            autospec=True,
+            side_effect=_FakeHloOpsWriter,
+        ),
+        mock.patch.object(
+            profile_plugin,
+            '_append_hlo_ops_to_writer',
+            autospec=True,
+        ),
     ):
       self.plugin._generate_cache_task(
           asset_paths=asset_paths,

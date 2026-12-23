@@ -2753,9 +2753,15 @@ class Timeline {
   bool IsTrackDragSource(int group_index) const {
     return track_drag_.has_value() && track_drag_->source == group_index;
   }
-  // Returns true if the group has a drag handle: track reordering is enabled
+  // Returns true if the group's drag handle is enabled: track reordering is on
   // and the group has a sibling in its section that it can be moved around.
   bool IsGroupReorderable(int group_index) const;
+  // Returns whether this row shows Pin and Hide.
+  bool HasTrackManagementButtons(int group_index) const;
+  // Returns true if the group reserves and draws a drag handle: either it is
+  // reorderable, or it is a process row while track management is enabled (so
+  // Pin and Hide stay aligned when a section contains a single process).
+  bool ShouldShowTrackReorderHandle(int group_index) const;
   // Returns the number of icon buttons at the right of a group's label: the
   // pin and hide buttons of processes, and the drag handle.
   int TrailingButtonCount(int group_index) const;
@@ -3928,8 +3934,8 @@ class Timeline {
   ExpandedStateMap saved_expanded_states_;
   // See set_expanded_states_changed_callback().
   ExpandedStatesChangedCallback expanded_states_changed_callback_;
-  // Whether each group has a drag handle (see IsGroupReorderable). Precomputed
-  // in UpdateLevelPositions.
+  // Whether each group's drag handle is enabled (see IsGroupReorderable).
+  // Precomputed in UpdateLevelPositions.
   std::vector<bool> group_reorderable_;
   // The in-progress track drag, if any.
   std::optional<TrackDrag> track_drag_;

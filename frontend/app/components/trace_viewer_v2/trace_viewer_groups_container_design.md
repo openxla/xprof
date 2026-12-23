@@ -107,9 +107,11 @@ When track reordering is enabled (`Timeline::set_track_reordering_enabled`:
 behind the `enable_track_management` feature flag in the Trace Viewer, and
 always in the Kernel Viewer), hovering a track row reveals a drag handle (three
 stacked lines) at the right edge of the label column. Dragging the handle moves
-the track, together with its subtree, among its siblings. The handle only
-appears on tracks that have a sibling in their section to move around. This
-replaces the earlier drag-and-drop prototype, which rebuilt the groups array.
+the track, together with its subtree, among its siblings. On lone process tracks
+when track management is enabled, the handle still appears dimmed and disabled
+so Pin and Hide buttons stay aligned; lone child tracks and viewers without
+track management (such as Kernel Viewer) omit it. This replaces the earlier
+drag-and-drop prototype, which rebuilt the groups array.
 
 ### Data structure: a display permutation, not a data rebuild
 

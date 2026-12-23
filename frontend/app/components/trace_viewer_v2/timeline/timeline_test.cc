@@ -24046,16 +24046,81 @@ TEST_F(TrackReorderTest, NoHandleWhenReorderingIsDisabled) {
               ElementsAre("P1", "t1", "t2", "P2", "u1", "u2"));
 }
 
-TEST_F(TrackReorderTest, NoHandleWithoutSiblingToMoveAround) {
+TEST_F(TrackReorderTest, ShowsDisabledHandleWithoutSiblingToMoveAround) {
   FlameChartTimelineData data;
   data.groups = {CreateProcessGroup("P", 0, {1}), CreateThreadGroup("only", 0)};
   data.level_offsets.assign(2, 0);
+  timeline_.set_track_management_enabled(true);
   Load(data);
+  const ImU32 foreground =
+      color_palette_.GetColor(ColorPalette::Key::kForeground)
+          .value_or(kBlackColor);
+  const ImU32 disabled = WithOpacityForTest(foreground, 0.38f);
+  ImGuiWindow* const tracks = FindTracksWindow();
+  ASSERT_NE(tracks, nullptr);
 
+  MovePointer(500.0f, 500.0f);
+  EXPECT_FALSE(HasVertexWithColor(*tracks, disabled));
+
+  // A lone process with Pin/Hide buttons shows a dimmed, disabled handle.
   MovePointer(HandleX(), RowCenterY(0));
+  EXPECT_TRUE(HasVertexWithColor(*tracks, disabled));
   EXPECT_NE(ImGui::GetMouseCursor(), ImGuiMouseCursor_ResizeNS);
+  PressHandleAndDragTo(0, HandleX(), RowCenterY(1));
+  EXPECT_FALSE(timeline_.is_dragging_track());
+  ReleaseMouse();
+
+  // A lone child track has no Pin/Hide buttons and omits the disabled handle.
   MovePointer(HandleX(), RowCenterY(1));
-  EXPECT_NE(ImGui::GetMouseCursor(), ImGuiMouseCursor_ResizeNS);
+  EXPECT_FALSE(HasVertexWithColor(*tracks, disabled));
+
+  // Without track management (e.g. Kernel Viewer), lone rows omit the handle.
+  timeline_.set_track_management_enabled(false);
+  SimulateFrame();
+  MovePointer(HandleX(), RowCenterY(0));
+  EXPECT_FALSE(HasVertexWithColor(*tracks, disabled));
+  MovePointer(HandleX(), RowCenterY(1));
+  EXPECT_FALSE(HasVertexWithColor(*tracks, disabled));
+}
+
+TEST_F(TrackReorderTest, LastProcessKeepsHideButtonLeftOfDisabledHandle) {
+  timeline_.set_track_management_enabled(true);
+  timeline_.pinned_track_names_ = {"P1"};
+  Load(TwoProcessesDataWithEvent());
+  timeline_.set_selected_event_index_for_test(0);
+
+  MovePointer(HandleX(), RowCenterY(3));
+  ImGui::GetIO().AddMouseButtonEvent(ImGuiMouseButton_Left, true);
+  SimulateFrame();
+  ReleaseMouse();
+  EXPECT_FALSE(timeline_.hidden_track_names_.contains("P2"));
+  EXPECT_TRUE(timeline_.timeline_data().groups[3].expanded);
+  EXPECT_EQ(timeline_.selected_event_index(), 0);
+
+  MovePointer(HandleX() - kTrackIconButtonSize - kTrackIconButtonGap,
+              RowCenterY(3));
+  ImGui::GetIO().AddMouseButtonEvent(ImGuiMouseButton_Left, true);
+  SimulateFrame();
+  ReleaseMouse();
+  EXPECT_TRUE(timeline_.hidden_track_names_.contains("P2"));
+}
+
+TEST_F(TrackReorderTest, DisabledHandleReleaseOffRowKeepsSelection) {
+  timeline_.set_track_management_enabled(true);
+  timeline_.pinned_track_names_ = {"P1"};
+  Load(TwoProcessesDataWithEvent());
+  timeline_.set_selected_event_index_for_test(0);
+
+  // Press near the top edge of P2's process row and drift slightly above it
+  // (within click distance) before releasing.
+  const float top_edge = RowCenterY(3) - kProcessTrackHeight * 0.5f;
+  MovePointer(HandleX(), top_edge + 1.0f);
+  ImGui::GetIO().AddMouseButtonEvent(ImGuiMouseButton_Left, true);
+  SimulateFrame();
+  MovePointer(HandleX(), top_edge - 2.0f);
+  ReleaseMouse();
+
+  EXPECT_EQ(timeline_.selected_event_index(), 0);
 }
 
 TEST_F(TrackReorderTest, DragProcessAboveAnotherMovesItWithItsThreads) {

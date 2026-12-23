@@ -5775,7 +5775,7 @@ bool Timeline::DrawTrackRow(int group_index, const ImVec2& tracks_start_pos,
                                  first_line_height)) {
     needs_layout_update = true;
   }
-  if (IsGroupReorderable(group_index)) {
+  if (ShouldShowTrackReorderHandle(group_index)) {
     // The drag handle is the rightmost icon button of the label column.
     ImGui::SetCursorPos(
         ImVec2(tracks_start_pos.x + label_width_ - kSplitterOffset -
@@ -9284,18 +9284,18 @@ void Timeline::ProcessOverlayPillInteractions() {
 bool Timeline::DrawTrackManagementButtons(int group_index, const Group& group,
                                           const ImVec2& tracks_start_pos,
                                           Pixel centereable_height) {
-  if (!track_management_enabled_) return false;
-  if (group.nesting_level != kProcessNestingLevel) return false;
+  if (!HasTrackManagementButtons(group_index)) return false;
 
   bool needs_layout_update = false;
 
   // The buttons are right-aligned in the label column with a small margin
   // before the splitter: [pin] spacing [hide] margin | splitter, or
-  // [pin] spacing [hide] gap [drag handle] margin | splitter for reorderable
-  // processes. The pin and hide buttons share an overlapping hit layout where
-  // glyph centers sit `kTrackManagementButtonSpacing` apart.
+  // [pin] spacing [hide] gap [drag handle] margin | splitter when reordering
+  // is on, even for a disabled handle. The pin and hide buttons share an
+  // overlapping hit layout with glyph centers `kTrackManagementButtonSpacing`
+  // apart.
   const Pixel drag_handle_width =
-      IsGroupReorderable(group_index)
+      ShouldShowTrackReorderHandle(group_index)
           ? kTrackIconButtonSize + kTrackIconButtonGap
           : 0.0f;
   const Pixel row_y = tracks_start_pos.y + group_offsets_[group_index];
@@ -12001,16 +12001,26 @@ bool Timeline::IsGroupReorderable(int group_index) const {
          group_reorderable_[group_index];
 }
 
+bool Timeline::HasTrackManagementButtons(int group_index) const {
+  return track_management_enabled_ && group_index >= 0 &&
+         static_cast<size_t>(group_index) < timeline_data_.groups.size() &&
+         timeline_data_.groups[group_index].nesting_level ==
+             kProcessNestingLevel;
+}
+
+bool Timeline::ShouldShowTrackReorderHandle(int group_index) const {
+  return IsGroupReorderable(group_index) ||
+         (track_reordering_enabled_ && HasTrackManagementButtons(group_index));
+}
+
 int Timeline::TrailingButtonCount(int group_index) const {
-  const bool has_management_buttons =
-      track_management_enabled_ &&
-      timeline_data_.groups[group_index].nesting_level == kProcessNestingLevel;
-  return (has_management_buttons ? 2 : 0) +
-         (IsGroupReorderable(group_index) ? 1 : 0);
+  return (HasTrackManagementButtons(group_index) ? 2 : 0) +
+         (ShouldShowTrackReorderHandle(group_index) ? 1 : 0);
 }
 
 void Timeline::DrawTrackReorderHandle(int group_index, Pixel row_height) {
   if (row_height <= 0.0f) return;
+  const bool enabled = IsGroupReorderable(group_index);
   const ImVec2 cursor = ImGui::GetCursorScreenPos();
   const ImVec2 min(std::floor(cursor.x), std::floor(cursor.y));
   ImGui::SetCursorScreenPos(min);
@@ -12026,16 +12036,20 @@ void Timeline::DrawTrackReorderHandle(int group_index, Pixel row_height) {
     // Pressing or releasing the handle must not clear the event selection.
     event_clicked_this_frame_ = true;
   }
-  if (pressed && !is_dragging_track() &&
+  if (enabled && pressed && !is_dragging_track() &&
       ImGui::IsMouseDragging(ImGuiMouseButton_Left)) {
     BeginTrackDrag(group_index, handle_id);
   }
   const bool is_drag_source = IsTrackDragSource(group_index);
-  const float emphasis = HoverFade(handle_id, hovered || is_drag_source);
+  const float emphasis =
+      enabled ? HoverFade(handle_id, hovered || is_drag_source) : 0.0f;
   if (hovered && !is_dragging_track()) {
-    ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeNS);
+    if (enabled) {
+      ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeNS);
+    }
     if (ImGui::IsItemHovered(ImGuiHoveredFlags_ForTooltip)) {
-      ShowCardTooltip(kDragToReorderTooltip);
+      ShowCardTooltip(enabled ? kDragToReorderTooltip
+                              : kNoSiblingToReorderTooltip);
     }
   }
 
@@ -12047,6 +12061,12 @@ void Timeline::DrawTrackReorderHandle(int group_index, Pixel row_height) {
       palette_.GetColor(ColorPalette::Key::kForeground).value_or(kBlackColor);
   const ImVec2 center(min.x + kTrackIconButtonSize * 0.5f,
                       min.y + row_height * 0.5f);
+  if (!enabled) {
+    DrawDragHandleIcon(
+        draw_list, center.x, center.y,
+        WithOpacity(foreground_color, kTrackDisabledIconOpacity));
+    return;
+  }
   const Pixel radius = std::min(kTrackIconButtonSize, row_height) * 0.5f;
   if (is_drag_source) {
     draw_list->AddCircleFilled(

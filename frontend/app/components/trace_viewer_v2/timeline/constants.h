@@ -233,6 +233,8 @@ inline constexpr float kTrackCollapsedStackOpacity = 0.85f;
 inline constexpr float kTrackCopyFlashOpacity = 0.16f;
 // The opacity of the count chip background drawn on collapsed tracks.
 inline constexpr float kTrackCountChipOpacity = 0.10f;
+// The opacity of the drag handle when a track has no siblings.
+inline constexpr float kTrackDisabledIconOpacity = 0.38f;
 // How far the process header gradient's top color moves towards the
 // foreground color.
 inline constexpr float kTrackHeaderGradientStrength = 0.05f;
@@ -463,6 +465,8 @@ inline constexpr char kHiddenHeaderName[] = "Hidden";
 inline constexpr char kHiddenProcessNotificationPrefix[] = "Hidden process: ";
 inline constexpr char kHideTrackTooltip[] = "Hide track";
 inline constexpr char kMovingTrackNotificationPrefix[] = "Moving track ";
+inline constexpr char kNoSiblingToReorderTooltip[] =
+    "No sibling track to reorder";
 inline constexpr char kPinTrackTooltip[] = "Pin track";
 inline constexpr char kPinnedHeaderName[] = "Pinned";
 inline constexpr char kPinnedProcessNotificationPrefix[] = "Pinned process: ";

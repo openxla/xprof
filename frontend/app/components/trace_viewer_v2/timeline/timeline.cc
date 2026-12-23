@@ -10087,6 +10087,10 @@ void Timeline::HandleMouseRelease() {
     }
     is_dragging_ = false;
     is_selecting_ = false;
+    // A callback can switch modes synchronously. It must not cancel this
+    // completed gesture and emit the same selection a second time.
+    const bool cleared_multi_selection =
+        std::exchange(cleared_multi_selection_on_press_, false);
     time_range_resizing_state_.reset();
     // Observe the landed view immediately on drag end so its post-release dwell
     // starts even if no follow-up Draw() runs before the next navigation.
@@ -10097,13 +10101,12 @@ void Timeline::HandleMouseRelease() {
       EmitSelectedTimeRangesChanged(resized_range);
     }
 
-    HandleSelectionOrTimeRangeAddition();
+    HandleSelectionOrTimeRangeAddition(cleared_multi_selection);
     if (redraw_callback_) redraw_callback_();  // Trigger redraw to show points
 
     selection_start_pos_.reset();
     selection_end_pos_.reset();
     current_selected_time_range_.reset();
-    cleared_multi_selection_on_press_ = false;
   } else if (!ImGui::IsMouseDown(0)) {
     // Only called while is_dragging_, so a button that is up without a release
     // transition means the mouse state was cleared (e.g. on window blur):
@@ -10114,7 +10117,9 @@ void Timeline::HandleMouseRelease() {
 }
 
 void Timeline::CancelActiveMouseInteraction() {
-  const bool emit_cleared_selection = cleared_multi_selection_on_press_;
+  // The release may already have selected an event or counter this frame.
+  const bool emit_cleared_selection =
+      cleared_multi_selection_on_press_ && !event_clicked_this_frame_;
   CancelTimeRangeResize();
   is_dragging_ = false;
   is_selecting_ = false;
@@ -10146,7 +10151,8 @@ bool Timeline::CancelTimeRangeResize() {
   return reverted;
 }
 
-bool Timeline::HandleSelectionOrTimeRangeAddition() {
+bool Timeline::HandleSelectionOrTimeRangeAddition(
+    bool cleared_multi_selection) {
   if (mouse_mode_ == MouseMode::kSelect && selection_start_pos_ &&
       selection_end_pos_) {
     if (IsBeyondClickDistance(*selection_end_pos_, *selection_start_pos_)) {
@@ -10161,7 +10167,7 @@ bool Timeline::HandleSelectionOrTimeRangeAddition() {
         redraw_callback_();  // Trigger redraw to show points
       return true;
     } else if (!event_clicked_this_frame_ &&
-               (IsReleaseAClick() || cleared_multi_selection_on_press_)) {
+               (IsReleaseAClick() || cleared_multi_selection)) {
       // Simple click in Select mode (or a drag back within click distance that
       // already cleared a prior multi-selection on press) clears UI metrics.
       CalculateAndEmitMetrics();

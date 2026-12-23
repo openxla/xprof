@@ -14414,6 +14414,167 @@ TEST_F(TimelineClickOrDragTest,
   EXPECT_EQ(empty_events_selected_emits, 1);
 }
 
+// Records the selection notifications sent to the details panel when a new
+// gesture replaces an existing box selection.
+class TimelineBoxSelectionTest : public TimelineClickOrDragTest {
+ protected:
+  void SetUp() override {
+    TimelineClickOrDragTest::SetUp();
+    timeline_.set_mouse_mode(MouseMode::kSelect);
+    timeline_.set_event_callback(
+        [this](absl::string_view type, const EventData& data) {
+          if (type == kEventSelected) {
+            ++single_selections_;
+          } else if (type == kEventsSelected) {
+            box_selections_.push_back(data);
+            if (switch_to_pan_on_selection_) {
+              timeline_.set_mouse_mode(MouseMode::kPan);
+            }
+          }
+        });
+  }
+
+  // Returns a point on the event inside the box selection.
+  ImVec2 SetBoxSelectedEvent() {
+    SetThreadWithEvent(/*start=*/0.0, /*duration=*/100.0);
+    const float row_y = SelectTimeRangeAndGetFirstRowY();
+    SetSelectedEventIndices(timeline_, {0});
+    return ImVec2(TimeToX(60.0), row_y);
+  }
+
+  void Press(const ImVec2& pos) {
+    ImGuiIO& io = ImGui::GetIO();
+    io.AddMousePosEvent(pos.x, pos.y);
+    SimulateFrame();
+    io.AddMouseButtonEvent(0, true);
+    SimulateFrame();
+  }
+
+  void StartBoxDrag() {
+    const ImVec2 pos = SetBoxSelectedEvent();
+    Press(pos);
+    ImGuiIO& io = ImGui::GetIO();
+    io.AddMousePosEvent(pos.x + 100.0f, pos.y + 4.0f);
+    SimulateFrame();
+  }
+
+  void ReleaseWithKey(ImGuiKey key) {
+    ImGuiIO& io = ImGui::GetIO();
+    // Queue the key first so ImGui delivers both inputs in the same frame.
+    io.AddKeyEvent(key, true);
+    io.AddMouseButtonEvent(0, false);
+    SimulateFrame();
+  }
+
+  int single_selections_ = 0;
+  std::vector<EventData> box_selections_;
+  bool switch_to_pan_on_selection_ = false;
+};
+
+TEST_F(TimelineBoxSelectionTest, EscapeCancelsDragAndClearsMetricsOnce) {
+  StartBoxDrag();
+  ImGuiIO& io = ImGui::GetIO();
+
+  io.AddKeyEvent(ImGuiKey_Escape, true);
+  SimulateFrame();
+  io.AddMouseButtonEvent(0, false);
+  SimulateFrame();
+
+  EXPECT_TRUE(timeline_.selected_event_indices_for_test().empty());
+  EXPECT_THAT(box_selections_, ElementsAre(IsEmpty()));
+}
+
+TEST_F(TimelineBoxSelectionTest, ModeSwitchCancelsDragAndClearsMetricsOnce) {
+  StartBoxDrag();
+  ImGuiIO& io = ImGui::GetIO();
+
+  io.AddKeyEvent(ImGuiKey_2, true);
+  SimulateFrame();
+  io.AddMouseButtonEvent(0, false);
+  SimulateFrame();
+
+  EXPECT_EQ(timeline_.mouse_mode(), MouseMode::kPan);
+  EXPECT_THAT(box_selections_, ElementsAre(IsEmpty()));
+}
+
+TEST_F(TimelineBoxSelectionTest, ProcessHeaderClickClearsMetricsOnce) {
+  SetExpandedProcess();
+  const float row_y = SelectTimeRangeAndGetFirstRowY();
+  SetSelectedEventIndices(timeline_, {0});
+
+  Click(ImVec2(TimeToX(60.0), row_y));
+
+  EXPECT_FALSE(timeline_.timeline_data().groups[0].expanded);
+  EXPECT_THAT(box_selections_, ElementsAre(IsEmpty()));
+}
+
+TEST_F(TimelineBoxSelectionTest, CtrlClickOnEmptySpaceClearsMetricsOnce) {
+  timeline_.set_bookmarks_enabled(true);
+  const ImVec2 pos = SetBoxSelectedEvent();
+
+  ImGui::GetIO().AddKeyEvent(ImGuiMod_Ctrl, true);
+  Click(ImVec2(TimeToX(120.0), pos.y));
+
+  EXPECT_THAT(timeline_.bookmarks(), IsEmpty());
+  EXPECT_THAT(box_selections_, ElementsAre(IsEmpty()));
+}
+
+TEST_F(TimelineBoxSelectionTest, EscapeOnReleaseKeepsClickedEvent) {
+  Press(SetBoxSelectedEvent());
+
+  ReleaseWithKey(ImGuiKey_Escape);
+
+  EXPECT_EQ(timeline_.selected_event_index(), 0);
+  EXPECT_EQ(single_selections_, 1);
+  EXPECT_THAT(box_selections_, IsEmpty());
+}
+
+TEST_F(TimelineBoxSelectionTest, ModeSwitchOnReleaseKeepsClickedCounter) {
+  FlameChartTimelineData data;
+  data.groups.push_back({.type = Group::Type::kCounter,
+                         .name = "Counter",
+                         .start_level = 0,
+                         .nesting_level = kThreadNestingLevel,
+                         .expanded = true});
+  CounterData& counter = data.counter_data_by_group_index[0];
+  counter.timestamps = {0.0, 50.0, 100.0};
+  counter.values = {0.0, 10.0, 5.0};
+  counter.min_value = 0.0;
+  counter.max_value = 10.0;
+  timeline_.SetTimelineData(std::move(data));
+  const float row_y = SelectTimeRangeAndGetFirstRowY();
+  timeline_.selected_counter_points_for_test() = {{0, 0}};
+  Press(ImVec2(TimeToX(60.0), row_y));
+
+  ReleaseWithKey(ImGuiKey_2);
+
+  EXPECT_EQ(timeline_.mouse_mode(), MouseMode::kPan);
+  EXPECT_EQ(timeline_.selected_counter_index(), 1);
+  EXPECT_EQ(single_selections_, 1);
+  EXPECT_THAT(box_selections_, IsEmpty());
+}
+
+TEST_F(TimelineBoxSelectionTest,
+       SwitchingModeInCallbackDoesNotRepeatSelection) {
+  const ImVec2 pos = SetBoxSelectedEvent();
+  switch_to_pan_on_selection_ = true;
+
+  PressMoveRelease({pos, ImVec2(pos.x + 100.0f, pos.y + 4.0f)});
+
+  EXPECT_EQ(timeline_.mouse_mode(), MouseMode::kPan);
+  EXPECT_THAT(box_selections_, ElementsAre(Not(IsEmpty())));
+}
+
+TEST_F(TimelineBoxSelectionTest, SwitchingModeInCallbackDoesNotRepeatClear) {
+  const ImVec2 pos = SetBoxSelectedEvent();
+  switch_to_pan_on_selection_ = true;
+
+  PressMoveRelease({pos, ImVec2(pos.x + 100.0f, pos.y), pos});
+
+  EXPECT_EQ(timeline_.mouse_mode(), MouseMode::kPan);
+  EXPECT_THAT(box_selections_, ElementsAre(IsEmpty()));
+}
+
 TEST_F(TimelineClickOrDragTest,
        ZoomModeClickJitterDoesNotZoomOrShowBoundaryToast) {
   SetThreadWithEvent(/*start=*/0.0, /*duration=*/100.0);

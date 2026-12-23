@@ -2922,7 +2922,7 @@ class Timeline {
 
   // Helper to handle selection or time range addition upon mouse release.
   // Returns true if a selection was made or a time range was added.
-  bool HandleSelectionOrTimeRangeAddition();
+  bool HandleSelectionOrTimeRangeAddition(bool cleared_multi_selection);
 
   // Internal storage for canvas overlay labels, pairing each caller-provided
   // label with its pre-normalized display prefix.

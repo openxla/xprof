@@ -54,13 +54,17 @@ limitations under the License.
 #include "tsl/profiler/protobuf/xplane.pb.h"
 #include "xprof/convert/events_db/arrow_utils.h"
 #include "xprof/convert/events_db/parquet_record_consumer.h"
+#include "plugin/xprof/protobuf/hardware_types.pb.h"
+#include "xprof/utils/device_caps_utils.h"
 
 namespace {
 
 using ::testing::ElementsAre;
 using ::testing::EndsWith;
+using ::testing::Gt;
 using ::testing::HasSubstr;
 using ::testing::NotNull;
+using ::testing::Optional;
 using ::testing::StartsWith;
 using ::testing::UnorderedElementsAre;
 using ::xprof::events_db::ParquetExportOptions;
@@ -2471,6 +2475,436 @@ TEST(HloOpsWriterTest, OpenFailurePoisonsWriterAndPreservesExistingDirectory) {
     XProfEventsDbFreeString(err);
   }
   EXPECT_TRUE(tsl::Env::Default()->IsDirectory(existing_dir).ok());
+}
+
+constexpr std::array<std::string_view, 4> kNonGpuMemoryCostColumns = {{
+    "cmem_bytes_read",
+    "cmem_bytes_write",
+    "vmem_bytes_read",
+    "vmem_bytes_write",
+}};
+
+constexpr absl::string_view kGpuSampleHloModuleText = R"hlo(
+HloModule gpu_sample
+ENTRY main {
+  lhs = f32[2,2]{1,0} parameter(0)
+  rhs = f32[2,2]{1,0} parameter(1)
+  sum = f32[2,2]{1,0} add(lhs, rhs)
+  prod = f32[2,2]{1,0} dot(sum, rhs), lhs_contracting_dims={1}, rhs_contracting_dims={0}
+  c_lhs = bf16[1,2,4]{2,1,0} parameter(2)
+  c_rhs = s4[1,4,4]{2,1,0} parameter(3)
+  conv = f32[1,2,4]{2,1,0} convolution(c_lhs, c_rhs), window={size=1}, dim_labels=b0f_0io->b0f
+  q_lhs = s4[4]{0} parameter(4)
+  q_rhs = s4[4]{0} parameter(5)
+  q_sum = s4[4]{0} add(q_lhs, q_rhs)
+  ROOT out = (f32[2,2]{1,0}, f32[1,2,4]{2,1,0}, s4[4]{0}) tuple(prod, conv, q_sum)
+}
+)hlo";
+
+std::optional<uint64_t> GetOptionalUInt64Value(const arrow::Table& table,
+                                               const std::string& column,
+                                               int64_t row) {
+  const std::shared_ptr<arrow::ChunkedArray> col =
+      table.GetColumnByName(column);
+  if (col == nullptr || col->num_chunks() == 0) return std::nullopt;
+  const auto& array = static_cast<const arrow::UInt64Array&>(*col->chunk(0));
+  if (array.IsNull(row)) return std::nullopt;
+  return array.Value(row);
+}
+
+std::optional<uint32_t> GetOptionalUInt32Value(const arrow::Table& table,
+                                               const std::string& column,
+                                               int64_t row) {
+  const std::shared_ptr<arrow::ChunkedArray> col =
+      table.GetColumnByName(column);
+  if (col == nullptr || col->num_chunks() == 0) return std::nullopt;
+  const auto& array = static_cast<const arrow::UInt32Array&>(*col->chunk(0));
+  if (array.IsNull(row)) return std::nullopt;
+  return array.Value(row);
+}
+
+std::optional<std::vector<uint32_t>> GetUInt32ListValue(
+    const arrow::Table& table, const std::string& column, int64_t row) {
+  const std::shared_ptr<arrow::ChunkedArray> col =
+      table.GetColumnByName(column);
+  if (col == nullptr || col->num_chunks() == 0) return std::nullopt;
+  const auto& list_array = static_cast<const arrow::ListArray&>(*col->chunk(0));
+  if (list_array.IsNull(row)) return std::nullopt;
+  const auto& values =
+      static_cast<const arrow::UInt32Array&>(*list_array.values());
+  const int32_t start = list_array.value_offset(row);
+  const int32_t length = list_array.value_length(row);
+  std::vector<uint32_t> result;
+  result.reserve(static_cast<size_t>(length));
+  for (int32_t i = 0; i < length; ++i) {
+    result.push_back(values.Value(static_cast<int64_t>(start) + i));
+  }
+  return result;
+}
+
+tensorflow::profiler::DeviceCapabilities MakeNvidiaCc90Caps() {
+  tensorflow::profiler::DeviceCapabilities caps;
+  caps.set_clock_rate_in_ghz(1.98);
+  caps.set_num_cores(132);
+  caps.set_memory_bandwidth(3350000000000ULL);
+  caps.set_memory_size_in_bytes(80000000000ULL);
+  caps.mutable_compute_capability()->set_major(9);
+  caps.mutable_compute_capability()->set_minor(0);
+  caps.set_device_vendor(std::string(tsl::profiler::kDeviceVendorNvidia));
+  return caps;
+}
+
+tensorflow::profiler::XPlane* AddDevicePlane(
+    tensorflow::profiler::XSpace& xspace, absl::string_view name) {
+  tensorflow::profiler::XPlane* plane = xspace.add_planes();
+  plane->set_name(std::string(name));
+  return plane;
+}
+
+absl::flat_hash_map<std::string, int64_t> IndexRowsByOpName(
+    const arrow::Table& table) {
+  absl::flat_hash_map<std::string, int64_t> rows;
+  for (int64_t i = 0; i < table.num_rows(); ++i) {
+    rows.emplace(GetStringValue(table, "op_name", i), i);
+  }
+  return rows;
+}
+
+void ExpectRowHasAllCostColumnsNull(const arrow::Table& table, int64_t row) {
+  for (std::string_view col_name : kHloOpsCostColumns) {
+    const std::shared_ptr<arrow::ChunkedArray> col =
+        table.GetColumnByName(std::string(col_name));
+    ASSERT_THAT(col, NotNull()) << col_name;
+    EXPECT_TRUE(col->chunk(0)->IsNull(row)) << col_name << " row=" << row;
+  }
+}
+
+void ExpectGpuSampleCosts(const arrow::Table& table,
+                          uint64_t expected_q_sum_device_flops) {
+  const absl::flat_hash_map<std::string, int64_t> by_op =
+      IndexRowsByOpName(table);
+  for (std::string_view col_name : kNonGpuMemoryCostColumns) {
+    const std::shared_ptr<arrow::ChunkedArray> col =
+        table.GetColumnByName(std::string(col_name));
+    ASSERT_THAT(col, NotNull()) << col_name;
+    EXPECT_EQ(col->null_count(), table.num_rows()) << col_name;
+  }
+
+  ASSERT_TRUE(by_op.contains("sum"));
+  const int64_t sum_row = by_op.at("sum");
+  // GpuHloCostAnalysis defaults to 3 FLOPs/element (4 elements -> 12).
+  EXPECT_THAT(GetOptionalUInt64Value(table, "flops", sum_row), Optional(12));
+  EXPECT_THAT(GetOptionalUInt64Value(table, "bytes_accessed", sum_row),
+              Optional(48));
+  EXPECT_THAT(GetOptionalUInt64Value(table, "device_flops", sum_row),
+              Optional(12));
+  EXPECT_THAT(GetOptionalUInt32Value(table, "computational_primitive_bitwidth",
+                                     sum_row),
+              Optional(0));
+  EXPECT_THAT(GetUInt32ListValue(table, "input_bitwidths", sum_row),
+              Optional(ElementsAre(32, 32)));
+  EXPECT_THAT(GetOptionalUInt64Value(table, "hbm_bytes_read", sum_row),
+              Optional(32));
+  EXPECT_THAT(GetOptionalUInt64Value(table, "hbm_bytes_write", sum_row),
+              Optional(16));
+
+  ASSERT_TRUE(by_op.contains("prod"));
+  const int64_t prod_row = by_op.at("prod");
+  EXPECT_THAT(GetOptionalUInt64Value(table, "flops", prod_row),
+              Optional(Gt(0)));
+  EXPECT_THAT(GetOptionalUInt64Value(table, "bytes_accessed", prod_row),
+              Optional(48));
+  EXPECT_THAT(GetOptionalUInt64Value(table, "device_flops", prod_row),
+              Optional(Gt(0)));
+  EXPECT_THAT(GetOptionalUInt32Value(table, "computational_primitive_bitwidth",
+                                     prod_row),
+              Optional(0));
+  EXPECT_THAT(GetUInt32ListValue(table, "input_bitwidths", prod_row),
+              Optional(ElementsAre(32, 32)));
+  EXPECT_THAT(GetOptionalUInt64Value(table, "hbm_bytes_read", prod_row),
+              Optional(32));
+  EXPECT_THAT(GetOptionalUInt64Value(table, "hbm_bytes_write", prod_row),
+              Optional(16));
+
+  ASSERT_TRUE(by_op.contains("conv"));
+  const int64_t conv_row = by_op.at("conv");
+  EXPECT_THAT(GetOptionalUInt64Value(table, "flops", conv_row),
+              Optional(Gt(0)));
+  EXPECT_THAT(GetOptionalUInt64Value(table, "bytes_accessed", conv_row),
+              Optional(Gt(0)));
+  EXPECT_THAT(GetOptionalUInt64Value(table, "device_flops", conv_row),
+              Optional(Gt(0)));
+  EXPECT_THAT(GetOptionalUInt32Value(table, "computational_primitive_bitwidth",
+                                     conv_row),
+              Optional(16));
+  EXPECT_THAT(GetUInt32ListValue(table, "input_bitwidths", conv_row),
+              Optional(ElementsAre(16, 4)));
+  EXPECT_THAT(GetOptionalUInt64Value(table, "hbm_bytes_read", conv_row),
+              Optional(Gt(0)));
+  EXPECT_THAT(GetOptionalUInt64Value(table, "hbm_bytes_write", conv_row),
+              Optional(Gt(0)));
+
+  ASSERT_TRUE(by_op.contains("q_sum"));
+  const int64_t q_sum_row = by_op.at("q_sum");
+  EXPECT_THAT(GetOptionalUInt64Value(table, "flops", q_sum_row), Optional(12));
+  EXPECT_THAT(GetOptionalUInt64Value(table, "device_flops", q_sum_row),
+              Optional(expected_q_sum_device_flops));
+}
+
+TEST(HloOpsGpuCostAnalysisTest, PopulatesGpuCostsViaTablesAndWriter) {
+  tensorflow::profiler::XSpace xspace;
+  tensorflow::profiler::XPlane* gpu_plane =
+      AddDevicePlane(xspace, "/device:GPU:0");
+  tensorflow::profiler::SetDeviceCaps(MakeNvidiaCc90Caps(), gpu_plane);
+  ASSERT_NO_FATAL_FAILURE(AddHloModuleToXSpace(xspace, kSampleHloProgramId,
+                                               kGpuSampleHloModuleText));
+  const std::string input_path =
+      CreateTempParquetPath("gpu_cost_with_caps.xplane.pb");
+  ASSERT_NO_FATAL_FAILURE(WriteXSpaceFile(input_path, xspace));
+
+  // Via XProfEventsDbXSpaceToParquetTables.
+  const std::string tables_out =
+      CreateTempParquetPath("gpu_cost_tables.parquet");
+  XProfEventsDbTableExport table{/*table_name=*/"hlo_ops",
+                                 /*output_path=*/tables_out.c_str(),
+                                 /*skip_if_empty=*/false,
+                                 /*record_count=*/0};
+  char* err = nullptr;
+  ASSERT_TRUE(XProfEventsDbXSpaceToParquetTables(
+      input_path.c_str(), &table, /*num_tables=*/1, /*batch_size=*/0,
+      /*compression_type=*/nullptr, /*compression_level=*/-1,
+      /*max_record_count=*/0, &err))
+      << (err ? err : "");
+  XProfEventsDbFreeString(err);
+  EXPECT_EQ(table.record_count, 11);
+
+  const absl::StatusOr<ParquetFileData> tables_parquet =
+      ReadParquetFile(tables_out);
+  ASSERT_TRUE(tables_parquet.ok()) << tables_parquet.status();
+  // CC 9.0 has no native 4-bit FLOP scaling, so q_sum keeps device_flops == 12.
+  ASSERT_NO_FATAL_FAILURE(ExpectGpuSampleCosts(
+      *tables_parquet->table, /*expected_q_sum_device_flops=*/12));
+
+  // Via XProfEventsDbHloOpsWriter.
+  const std::string writer_out =
+      CreateTempParquetPath("gpu_cost_writer.parquet");
+  ScopedHloOpsWriter writer(XProfEventsDbCreateHloOpsWriter(
+      writer_out.c_str(), /*skip_if_empty=*/false, /*batch_size=*/0,
+      /*compression_type=*/nullptr, /*compression_level=*/-1,
+      /*max_record_count=*/0, &err));
+  ASSERT_NE(writer, nullptr) << (err ? err : "");
+  ASSERT_TRUE(XProfEventsDbXSpaceToParquetTablesWithHloOpsWriter(
+      input_path.c_str(), /*tables=*/nullptr, /*num_tables=*/0, writer.get(),
+      /*batch_size=*/0, /*compression_type=*/nullptr, /*compression_level=*/-1,
+      /*max_record_count=*/0, &err))
+      << (err ? err : "");
+  uint64_t writer_count = 0;
+  ASSERT_TRUE(
+      XProfEventsDbFinalizeHloOpsWriter(writer.get(), &writer_count, &err))
+      << (err ? err : "");
+  XProfEventsDbFreeString(err);
+  EXPECT_EQ(writer_count, 11);
+
+  const absl::StatusOr<ParquetFileData> writer_parquet =
+      ReadParquetFile(writer_out);
+  ASSERT_TRUE(writer_parquet.ok()) << writer_parquet.status();
+  ASSERT_NO_FATAL_FAILURE(ExpectGpuSampleCosts(
+      *writer_parquet->table, /*expected_q_sum_device_flops=*/12));
+}
+
+TEST(HloOpsGpuCostAnalysisTest, GpuPlaneWithoutDeviceCapsFallsBackCleanly) {
+  tensorflow::profiler::XSpace xspace;
+  AddDevicePlane(xspace, "/device:GPU:0");
+  ASSERT_NO_FATAL_FAILURE(AddHloModuleToXSpace(xspace, kSampleHloProgramId,
+                                               kGpuSampleHloModuleText));
+  const std::string input_path =
+      CreateTempParquetPath("gpu_cost_no_caps.xplane.pb");
+  ASSERT_NO_FATAL_FAILURE(WriteXSpaceFile(input_path, xspace));
+
+  const std::string output_path =
+      CreateTempParquetPath("gpu_cost_no_caps.parquet");
+  XProfEventsDbTableExport table{/*table_name=*/"hlo_ops",
+                                 /*output_path=*/output_path.c_str(),
+                                 /*skip_if_empty=*/false,
+                                 /*record_count=*/0};
+  char* err = nullptr;
+  ASSERT_TRUE(XProfEventsDbXSpaceToParquetTables(
+      input_path.c_str(), &table, /*num_tables=*/1, /*batch_size=*/0,
+      /*compression_type=*/nullptr, /*compression_level=*/-1,
+      /*max_record_count=*/0, &err))
+      << (err ? err : "");
+  XProfEventsDbFreeString(err);
+
+  const absl::StatusOr<ParquetFileData> parquet = ReadParquetFile(output_path);
+  ASSERT_TRUE(parquet.ok()) << parquet.status();
+  // Without device caps, 4-bit ops fall back to a 4x FLOP ratio (12 -> 3).
+  ASSERT_NO_FATAL_FAILURE(
+      ExpectGpuSampleCosts(*parquet->table, /*expected_q_sum_device_flops=*/3));
+}
+
+TEST(HloOpsGpuCostAnalysisTest, NonGpuPlanesLeaveCostColumnsUnset) {
+  for (absl::string_view plane_name : {"/host:CPU", "/device:TPU:0"}) {
+    SCOPED_TRACE(plane_name);
+    tensorflow::profiler::XSpace xspace;
+    AddDevicePlane(xspace, plane_name);
+    ASSERT_NO_FATAL_FAILURE(AddHloModuleToXSpace(xspace, kSampleHloProgramId,
+                                                 kSampleHloModuleText));
+    const std::string tag = (plane_name == "/host:CPU") ? "cpu" : "tpu";
+    const std::string input_path =
+        CreateTempParquetPath(absl::StrCat("non_gpu_", tag, ".xplane.pb"));
+    const std::string output_path =
+        CreateTempParquetPath(absl::StrCat("non_gpu_", tag, ".parquet"));
+    ASSERT_NO_FATAL_FAILURE(WriteXSpaceFile(input_path, xspace));
+
+    XProfEventsDbTableExport table{/*table_name=*/"hlo_ops",
+                                   /*output_path=*/output_path.c_str(),
+                                   /*skip_if_empty=*/false,
+                                   /*record_count=*/0};
+    char* err = nullptr;
+    ASSERT_TRUE(XProfEventsDbXSpaceToParquetTables(
+        input_path.c_str(), &table, /*num_tables=*/1, /*batch_size=*/0,
+        /*compression_type=*/nullptr, /*compression_level=*/-1,
+        /*max_record_count=*/0, &err))
+        << (err ? err : "");
+    XProfEventsDbFreeString(err);
+    EXPECT_EQ(table.record_count, 4);
+
+    const absl::StatusOr<ParquetFileData> parquet =
+        ReadParquetFile(output_path);
+    ASSERT_TRUE(parquet.ok()) << parquet.status();
+    for (int64_t row = 0; row < parquet->table->num_rows(); ++row) {
+      ASSERT_NO_FATAL_FAILURE(
+          ExpectRowHasAllCostColumnsNull(*parquet->table, row));
+    }
+  }
+}
+
+TEST(HloOpsGpuCostAnalysisTest, MixedMultiHostWriterEvaluatesPerXSpace) {
+  tensorflow::profiler::XSpace cpu_xspace;
+  AddDevicePlane(cpu_xspace, "/host:CPU");
+  ASSERT_NO_FATAL_FAILURE(
+      AddHloModuleToXSpace(cpu_xspace, /*program_id=*/1, kSampleHloModuleText));
+  const std::string cpu_path =
+      CreateTempParquetPath("mixed_host_cpu.xplane.pb");
+  ASSERT_NO_FATAL_FAILURE(WriteXSpaceFile(cpu_path, cpu_xspace));
+
+  tensorflow::profiler::XSpace gpu_xspace;
+  tensorflow::profiler::SetDeviceCaps(
+      MakeNvidiaCc90Caps(), AddDevicePlane(gpu_xspace, "/device:GPU:0"));
+  ASSERT_NO_FATAL_FAILURE(
+      AddHloModuleToXSpace(gpu_xspace, /*program_id=*/2, kSampleHloModuleText));
+  const std::string gpu_path =
+      CreateTempParquetPath("mixed_host_gpu.xplane.pb");
+  ASSERT_NO_FATAL_FAILURE(WriteXSpaceFile(gpu_path, gpu_xspace));
+
+  const std::string output_path =
+      CreateTempParquetPath("mixed_host_writer.parquet");
+  char* err = nullptr;
+  ScopedHloOpsWriter writer(XProfEventsDbCreateHloOpsWriter(
+      output_path.c_str(), /*skip_if_empty=*/false, /*batch_size=*/0,
+      /*compression_type=*/nullptr, /*compression_level=*/-1,
+      /*max_record_count=*/0, &err));
+  ASSERT_NE(writer, nullptr) << (err ? err : "");
+  ASSERT_TRUE(XProfEventsDbXSpaceToParquetTablesWithHloOpsWriter(
+      cpu_path.c_str(), /*tables=*/nullptr, /*num_tables=*/0, writer.get(),
+      /*batch_size=*/0, /*compression_type=*/nullptr, /*compression_level=*/-1,
+      /*max_record_count=*/0, &err))
+      << (err ? err : "");
+  ASSERT_TRUE(XProfEventsDbXSpaceToParquetTablesWithHloOpsWriter(
+      gpu_path.c_str(), /*tables=*/nullptr, /*num_tables=*/0, writer.get(),
+      /*batch_size=*/0, /*compression_type=*/nullptr, /*compression_level=*/-1,
+      /*max_record_count=*/0, &err))
+      << (err ? err : "");
+  uint64_t count = 0;
+  ASSERT_TRUE(XProfEventsDbFinalizeHloOpsWriter(writer.get(), &count, &err))
+      << (err ? err : "");
+  XProfEventsDbFreeString(err);
+  EXPECT_EQ(count, 8);
+
+  const absl::StatusOr<ParquetFileData> parquet = ReadParquetFile(output_path);
+  ASSERT_TRUE(parquet.ok()) << parquet.status();
+  const arrow::Table& table = *parquet->table;
+  int cpu_rows = 0;
+  int gpu_rows = 0;
+  for (int64_t row = 0; row < table.num_rows(); ++row) {
+    const uint64_t module_id = GetUInt64Value(table, "module_id", row);
+    if (module_id == 1) {
+      ++cpu_rows;
+      ASSERT_NO_FATAL_FAILURE(ExpectRowHasAllCostColumnsNull(table, row));
+    } else {
+      ASSERT_EQ(module_id, 2);
+      ++gpu_rows;
+      if (GetStringValue(table, "op_name", row) == "sum") {
+        EXPECT_THAT(GetOptionalUInt64Value(table, "flops", row), Optional(12));
+        EXPECT_THAT(GetOptionalUInt64Value(table, "bytes_accessed", row),
+                    Optional(48));
+      }
+      for (std::string_view col_name : kNonGpuMemoryCostColumns) {
+        EXPECT_EQ(GetOptionalUInt64Value(table, std::string(col_name), row),
+                  std::nullopt);
+      }
+    }
+  }
+  EXPECT_EQ(cpu_rows, 4);
+  EXPECT_EQ(gpu_rows, 4);
+}
+
+TEST(HloOpsGpuCostAnalysisTest, CombinedGpuExportLeavesEventsByteIdentical) {
+  tensorflow::profiler::XSpace xspace;
+  tensorflow::profiler::XPlane* gpu_plane =
+      AddDevicePlane(xspace, "/device:GPU:0");
+  tensorflow::profiler::SetDeviceCaps(MakeNvidiaCc90Caps(), gpu_plane);
+  tsl::profiler::XPlaneBuilder gpu_builder(gpu_plane);
+  tsl::profiler::XLineBuilder stream = gpu_builder.GetOrCreateLine(1);
+  stream.SetName("Stream #1");
+  tsl::profiler::XEventBuilder kernel =
+      stream.AddEvent(*gpu_builder.GetOrCreateEventMetadata("kernel_add"));
+  kernel.SetOffsetPs(2000000);
+  kernel.SetDurationPs(1000000);
+  ASSERT_NO_FATAL_FAILURE(
+      AddHloModuleToXSpace(xspace, kSampleHloProgramId, kSampleHloModuleText));
+
+  const std::string input_path =
+      CreateTempParquetPath("gpu_events_indep.xplane.pb");
+  ASSERT_NO_FATAL_FAILURE(WriteXSpaceFile(input_path, xspace));
+
+  const std::string solo_events_path =
+      CreateTempParquetPath("gpu_events_solo.parquet");
+  XProfEventsDbTableExport solo_events{/*table_name=*/"events",
+                                       /*output_path=*/solo_events_path.c_str(),
+                                       /*skip_if_empty=*/false,
+                                       /*record_count=*/0};
+  char* err = nullptr;
+  ASSERT_TRUE(XProfEventsDbXSpaceToParquetTables(
+      input_path.c_str(), &solo_events, /*num_tables=*/1, /*batch_size=*/0,
+      /*compression_type=*/"UNCOMPRESSED", /*compression_level=*/-1,
+      /*max_record_count=*/0, &err))
+      << (err ? err : "");
+  XProfEventsDbFreeString(err);
+  EXPECT_GT(solo_events.record_count, 0);
+
+  const std::string combined_events_path =
+      CreateTempParquetPath("gpu_events_combined.parquet");
+  const std::string combined_hlo_path =
+      CreateTempParquetPath("gpu_hlo_combined.parquet");
+  std::array<XProfEventsDbTableExport, 2> combined = {{
+      {/*table_name=*/"events", /*output_path=*/combined_events_path.c_str(),
+       /*skip_if_empty=*/false, /*record_count=*/0},
+      {/*table_name=*/"hlo_ops", /*output_path=*/combined_hlo_path.c_str(),
+       /*skip_if_empty=*/false, /*record_count=*/0},
+  }};
+  ASSERT_TRUE(XProfEventsDbXSpaceToParquetTables(
+      input_path.c_str(), combined.data(),
+      static_cast<uint32_t>(combined.size()), /*batch_size=*/0,
+      /*compression_type=*/"UNCOMPRESSED", /*compression_level=*/-1,
+      /*max_record_count=*/0, &err))
+      << (err ? err : "");
+  XProfEventsDbFreeString(err);
+
+  EXPECT_EQ(combined[0].record_count, solo_events.record_count);
+  EXPECT_EQ(combined[1].record_count, 4);
+  EXPECT_EQ(ReadBinaryFile(combined_events_path),
+            ReadBinaryFile(solo_events_path));
 }
 
 }  // namespace

@@ -42,9 +42,11 @@ limitations under the License.
 #include "xprof/convert/events_db/hlo_op_meta_parser.h"
 #include "xprof/convert/events_db/parquet_record_consumer.h"
 #include "xprof/convert/events_db/perf_counter_parser.h"
+#include "xprof/convert/events_db/python/gpu_cost_analysis_factory.h"
 #include "xprof/convert/events_db/record_consumer.h"
 #include "xprof/convert/events_db/schema.h"
 #include "xprof/convert/events_db/xspace_parser.h"
+#include "xprof/convert/file_utils.h"
 
 namespace nb = nanobind;
 using nanobind::literals::operator""_a;
@@ -1107,11 +1109,19 @@ NB_MODULE(pywrap_events_db, m) {
       "parse_hlo_op_metas_file",
       [](std::string_view file_path, Schema& schema, RecordConsumerRef consumer,
          bool finalize) -> ParseStatus {
-        return RunParse(consumer, finalize, [&](RecordConsumerRef ref) {
-          return ParseHloOpMetas(
-              absl::string_view(file_path.data(), file_path.size()), schema,
-              ref);
-        });
+        return RunParse(
+            consumer, finalize,
+            [&](RecordConsumerRef ref) -> absl::StatusOr<ParseStatus> {
+              tensorflow::profiler::XSpace xspace;
+              const absl::Status read_status = xprof::ReadBinaryProto(
+                  absl::string_view(file_path.data(), file_path.size()),
+                  &xspace);
+              if (!read_status.ok()) return read_status;
+              HloOpMetaParseOptions options;
+              options.cost_analysis_factory =
+                  CreateGpuHloCostAnalysisFactory(xspace);
+              return ParseHloOpMetas(xspace, schema, ref, options);
+            });
       },
       "file_path"_a, "schema"_a, "consumer"_a, nb::kw_only(),
       "finalize"_a = true,
@@ -1131,7 +1141,11 @@ NB_MODULE(pywrap_events_db, m) {
         return RunParseBytes(bytes, consumer, finalize,
                              [&](const tensorflow::profiler::XSpace& xspace,
                                  RecordConsumerRef ref) {
-                               return ParseHloOpMetas(xspace, schema, ref);
+                               HloOpMetaParseOptions options;
+                               options.cost_analysis_factory =
+                                   CreateGpuHloCostAnalysisFactory(xspace);
+                               return ParseHloOpMetas(xspace, schema, ref,
+                                                      options);
                              });
       },
       "bytes"_a, "schema"_a, "consumer"_a, nb::kw_only(), "finalize"_a = true,

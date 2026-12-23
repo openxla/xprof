@@ -2201,6 +2201,9 @@ Pixel Timeline::GetGroupBottom(const Group* group) const {
 }
 
 Pixel Timeline::HeaderRowHeight(const Group* header) const {
+  if (pending_track_moves_ && pending_track_moves_->new_header == header) {
+    return 0.0f;
+  }
   const bool is_empty_section =
       (header == &header_hidden_ && hidden_processes_count_ == 0) ||
       (header == &header_pinned_ && pinned_processes_count_ == 0);
@@ -2347,11 +2350,13 @@ void Timeline::UpdateLevelPositions(const FlameChartTimelineData& data) {
 
   // Track collapsed status of headers
   bool section_collapsed = false;
+  bool deferred_process = false;
   header_section_states_.fill(HeaderAggregateState{});
   std::optional<HeaderSection> current_section;
 
   for (const Group* group_ptr : flattened_groups_) {
     if (group_ptr->nesting_level == kHeaderNestingLevel) {
+      deferred_process = false;
       if (group_ptr->name == kAllHeaderName) {
         current_section = HeaderSection::kAll;
         header_all_offset_ = current_offset;
@@ -2388,13 +2393,20 @@ void Timeline::UpdateLevelPositions(const FlameChartTimelineData& data) {
         GetNextGroupStartLevel(data, group_index);
     const bool expandable =
         IsGroupExpandable(group_index, data, next_group_start_level);
-    if (group.nesting_level == kProcessNestingLevel && expandable &&
-        current_section.has_value()) {
-      HeaderAggregateState& state =
-          header_section_states_[static_cast<size_t>(*current_section)];
-      state.any_expandable = true;
-      if (!group.expanded) {
-        state.all_expanded = false;
+    if (group.nesting_level == kProcessNestingLevel && current_section) {
+      // Defer the whole subtree, not just the process label.
+      deferred_process = pending_track_moves_ &&
+                         pending_track_moves_->processes.contains(group.name);
+      if (!deferred_process) {
+        HeaderAggregateState& state =
+            header_section_states_[static_cast<size_t>(*current_section)];
+        ++state.process_count;
+        if (expandable) {
+          state.any_expandable = true;
+          if (!group.expanded) {
+            state.all_expanded = false;
+          }
+        }
       }
     }
     for (int level = group.start_level; level < next_group_start_level;
@@ -2405,7 +2417,7 @@ void Timeline::UpdateLevelPositions(const FlameChartTimelineData& data) {
     }
 
     // If the whole header section is collapsed, this group disappears.
-    if (section_collapsed) {
+    if (section_collapsed || deferred_process) {
       new_group_offsets[group_index] = current_offset;
       new_group_visible[group_index] = false;
       for (int level = group.start_level; level < next_group_start_level;
@@ -2972,6 +2984,7 @@ void Timeline::ShowVisitedView(VisitedView view) {
   // Finish any active accordion transition before restoring the anchor so
   // group offsets are settled and monotonic.
   FinishLayoutTransition();
+  ClearPendingTrackMoves();
   // `RestoreScrollAnchor()` keeps this offset if the view has no anchor or the
   // track of its anchor is gone.
   last_scroll_y_ = view.scroll_y;
@@ -3702,6 +3715,7 @@ void Timeline::UpdateTimelineData(
   // The scroll anchor was already captured above, so groups can be moved
   // directly into `saved_full_overview_` without copying.
   ReleaseTimelineEntriesPreservingStateInternal(/*preserve_groups=*/false);
+  pending_track_moves_.reset();
   flattened_groups_.clear();
   ReleaseContainer(timeline_data_.groups);
   last_refetch_cancelled_by_overview_restore_ = false;
@@ -4427,6 +4441,7 @@ bool Timeline::RestoreSavedFullOverview() {
 
   // A track drag refers to tracks by their indices in the current data.
   CancelTrackDrag();
+  pending_track_moves_.reset();
   mip_local_color_lut_group_ = nullptr;
   ClearZoomMipCache();
   UpdateLevelPositions(saved_full_overview_->data);
@@ -4700,6 +4715,7 @@ void Timeline::ResetForNewDataset() {
 }
 
 void Timeline::Draw() {
+  MaybeRevealPendingTrackMoves();
   emitted_gpu_flame_batches_.clear();
   dynamic_flame_test_offset_ = 0;
   const size_t expected_colors_size =
@@ -4832,8 +4848,13 @@ void Timeline::Draw() {
   // Keep the NoScrollWithMouse flag to disable the default scroll behavior
   // of ImGui, and use the custom scroll handler defined in `HandleWheel`
   // instead.
-  const Pixel total_tracks_height =
+  Pixel total_tracks_height =
       group_offsets_.empty() ? 0.0f : group_offsets_.back();
+  if (pending_track_moves_) {
+    // Preserve scroll space at the bottom until the pointer leaves the button.
+    total_tracks_height =
+        std::max(total_tracks_height, pending_track_moves_->content_height);
+  }
   const bool restored_scroll_this_frame = should_restore_scroll_;
   if (should_restore_scroll_) {
     // Pass the updated content height and target scroll offset *before*
@@ -4992,8 +5013,8 @@ void Timeline::Draw() {
   // The performance impact is fine because HandleKeyboard/HandleWheel() only
   // performs lightweight checks and calculations.
   std::optional<Pixel> pending_press_origin_x;
-  bool is_interacting =
-      is_resizing_label_column_ || is_dragging_track() || minimap_dragging_;
+  bool is_interacting = is_resizing_label_column_ || is_dragging_track() ||
+                        minimap_dragging_ || pending_track_moves_.has_value();
   if (!is_resizing_label_column_) {
     is_interacting |= HandleKeyboard();
     is_interacting |= HandleWheel();
@@ -5024,8 +5045,13 @@ void Timeline::Draw() {
   // position first.
   if (!should_restore_scroll_) {
     ProcessPendingScroll();
-    last_scroll_y_ = ImGui::GetScrollY();
-    ClearPendingHistoryScrollIfScrolled();
+    // Revealing deferred tracks in ProcessPendingScroll() can also set
+    // should_restore_scroll_. Keep its new target in last_scroll_y_ instead
+    // of overwriting it with ImGui's stale scroll position.
+    if (!should_restore_scroll_) {
+      last_scroll_y_ = ImGui::GetScrollY();
+      ClearPendingHistoryScrollIfScrolled();
+    }
   }
   ImGui::EndChild();
 
@@ -5168,17 +5194,14 @@ bool Timeline::DrawHeaderRow(const Group* group_ptr,
                              Pixel group_top, Pixel group_bottom) {
   int header_id = kAllHeaderId;
   bool* expanded = &header_all_expanded_;
-  int process_count = all_processes_count_;
   HeaderSection section = HeaderSection::kAll;
   if (group_ptr->name == kHiddenHeaderName) {
     header_id = kHiddenHeaderId;
     expanded = &header_hidden_expanded_;
-    process_count = hidden_processes_count_;
     section = HeaderSection::kHidden;
   } else if (group_ptr->name == kPinnedHeaderName) {
     header_id = kPinnedHeaderId;
     expanded = &header_pinned_expanded_;
-    process_count = pinned_processes_count_;
     section = HeaderSection::kPinned;
   }
   ImGui::PushID(header_id);
@@ -5193,6 +5216,7 @@ bool Timeline::DrawHeaderRow(const Group* group_ptr,
 
   const HeaderAggregateState& state =
       header_section_states_[static_cast<size_t>(section)];
+  const int process_count = state.process_count;
 
   // The header row is a single hit target that toggles the section. It stops
   // short of the label resizer (and the Collapse/Expand All button when
@@ -6473,6 +6497,7 @@ void Timeline::ExpandGroupAndAncestors(int group_index) {
       changed = true;
     }
   }
+  changed |= DiscardPendingTrackMoves();
   if (changed) {
     pending_history_scroll_view_.reset();
     SaveExpandedStates(groups_to_save);
@@ -6865,6 +6890,11 @@ void Timeline::Scroll(Pixel pixel_amount) {
   if (pixel_amount == 0.0) return;
 
   pending_history_scroll_view_.reset();
+  if (ClearPendingTrackMovesPreservingScroll(ImGui::GetScrollY())) {
+    last_scroll_y_ = std::max(0.0f, last_scroll_y_ + pixel_amount);
+    if (redraw_callback_) redraw_callback_();
+    return;
+  }
   ImGui::SetScrollY(ImGui::GetScrollY() + pixel_amount);
 }
 
@@ -9281,6 +9311,120 @@ void Timeline::ProcessOverlayPillInteractions() {
   DispatchOverlayPillAction(delete_target, edit_target);
 }
 
+void Timeline::MaybeRevealPendingTrackMoves() {
+  if (!pending_track_moves_) return;
+  const ImGuiIO& io = ImGui::GetIO();
+  // Keyboard navigation can change the viewport without moving the pointer.
+  // Reveal the batch before checking whether the new view needs more data.
+  const bool should_reveal =
+      pending_track_moves_->target_range != visible_range_.target() ||
+      !pending_track_moves_->button.Contains(io.MousePos) || io.AppFocusLost ||
+      io.MouseWheel != 0.0f || io.MouseWheelH != 0.0f ||
+      should_restore_scroll_ || !track_management_enabled_ ||
+      ImGui::IsKeyPressed(ImGuiKey_Escape);
+  if (!should_reveal) return;
+  if (should_restore_scroll_) {
+    ClearPendingTrackMoves();
+  } else {
+    ClearPendingTrackMovesPreservingScroll(last_scroll_y_);
+  }
+}
+
+bool Timeline::DiscardPendingTrackMoves() {
+  if (!pending_track_moves_) return false;
+  pending_track_moves_.reset();
+  should_restore_scroll_ = true;
+  return true;
+}
+
+bool Timeline::ClearPendingTrackMoves() {
+  if (!DiscardPendingTrackMoves()) return false;
+  UpdateLevelPositions(timeline_data_);
+  return true;
+}
+
+bool Timeline::ClearPendingTrackMovesPreservingScroll(Pixel scroll_y) {
+  if (!pending_track_moves_) return false;
+  // `ClearPendingTrackMoves()` keeps `timeline_data_.groups` intact, so anchor
+  // by the first visible concrete group index at `scroll_y` when scrolled past
+  // the top track (avoiding ambiguous key matches and preserving the
+  // top-of-list view when `scroll_y < top`).
+  int anchor_group_index = -1;
+  Pixel anchor_local_offset = 0.0f;
+  bool saw_first_visible = false;
+  for (const Group* group : flattened_groups_) {
+    const int idx = VisibleGroupIndex(group);
+    if (idx < 0) continue;
+    const Pixel top = GetGroupTop(group);
+    if (!saw_first_visible) {
+      saw_first_visible = true;
+      if (scroll_y < top) break;
+    }
+    if (GetGroupBottom(group) > scroll_y) {
+      anchor_group_index = idx;
+      anchor_local_offset = scroll_y - top;
+      break;
+    }
+  }
+  ClearPendingTrackMoves();
+  if (anchor_group_index >= 0 &&
+      anchor_group_index < static_cast<int>(group_offsets_.size())) {
+    last_scroll_y_ = std::max(
+        0.0f, group_offsets_[anchor_group_index] + anchor_local_offset);
+  } else {
+    last_scroll_y_ = std::max(0.0f, scroll_y);
+  }
+  return true;
+}
+
+void Timeline::DeferTrackPlacement(int group_index,
+                                   const Group* absl_nonnull destination) {
+  const HeaderSection source =
+      IsGroupPinned(group_index) ? HeaderSection::kPinned : HeaderSection::kAll;
+  const size_t section_begin = source == HeaderSection::kPinned
+                                   ? header_pinned_index_ + 1
+                                   : header_all_index_ + 1;
+  const size_t section_end = source == HeaderSection::kPinned
+                                 ? header_all_index_
+                                 : flattened_groups_.size();
+  const Group* const clicked = &timeline_data_.groups[group_index];
+  // Defer only when a differently named process remains after `group_index` in
+  // the source section and no same-named duplicate sits above it (membership is
+  // keyed by name, so removing an earlier duplicate shifts rows up).
+  bool seen_clicked = false;
+  bool duplicate_above = false;
+  bool other_below = false;
+  for (size_t i = section_begin; i < section_end; ++i) {
+    const Group* const candidate = flattened_groups_[i];
+    if (candidate->nesting_level != kProcessNestingLevel) continue;
+    if (candidate == clicked) {
+      seen_clicked = true;
+    } else if (!seen_clicked) {
+      if (candidate->name == clicked->name) duplicate_above = true;
+    } else if (candidate->name != clicked->name) {
+      other_below = true;
+      break;
+    }
+  }
+  if (!seen_clicked || duplicate_above || !other_below) {
+    DiscardPendingTrackMoves();
+    return;
+  }
+  if (!pending_track_moves_) {
+    PendingTrackMoves& moves = pending_track_moves_.emplace();
+    moves.target_range = visible_range_.target();
+    const ImVec2 win_pos = ImGui::GetWindowPos();
+    const ImVec2 win_size = ImGui::GetWindowSize();
+    moves.button = ClampRectToArea(
+        ImRect(ImGui::GetItemRectMin(), ImGui::GetItemRectMax()),
+        ImRect(win_pos,
+               ImVec2(win_pos.x + win_size.x, win_pos.y + win_size.y)));
+    moves.content_height = group_offsets_.back();
+    if (HeaderRowHeight(destination) == 0.0f) moves.new_header = destination;
+  }
+  pending_track_moves_->processes.insert(clicked->name);
+}
+
 bool Timeline::DrawTrackManagementButtons(int group_index, const Group& group,
                                           const ImVec2& tracks_start_pos,
                                           Pixel centereable_height) {
@@ -9313,8 +9457,12 @@ bool Timeline::DrawTrackManagementButtons(int group_index, const Group& group,
   // Position and draw Pin button
   ImGui::SetCursorPos(ImVec2(pin_x, row_y));
   const bool is_pinned = pinned_track_names_.contains(group.name);
+  const bool is_track_hidden = hidden_track_names_.contains(group.name);
   if (DrawPinButton(group_index, centereable_height, is_pinned,
                     /*hit_offset_x=*/0.0f, effective_hit_width)) {
+    if (!is_pinned && !is_track_hidden) {
+      DeferTrackPlacement(group_index, &header_pinned_);
+    }
     needs_layout_update = true;
     minimap_schedule_dirty_ = true;
     ShowNavigationWarningNotification(
@@ -9325,9 +9473,9 @@ bool Timeline::DrawTrackManagementButtons(int group_index, const Group& group,
 
   // Position and draw Hide button
   ImGui::SetCursorPos(ImVec2(hide_x, row_y));
-  const bool is_track_hidden = hidden_track_names_.contains(group.name);
   if (DrawHideButton(group_index, centereable_height, is_track_hidden,
                      /*hit_offset_x=*/half_overlap, effective_hit_width)) {
+    if (!is_track_hidden) DeferTrackPlacement(group_index, &header_hidden_);
     needs_layout_update = true;
     minimap_schedule_dirty_ = true;
     // The state was toggled inside DrawHideButton, so we should check the
@@ -9724,6 +9872,9 @@ bool Timeline::HandleWheel() {
 // event or group, and sets next window scroll to make it visible if it's out of
 // view.
 void Timeline::ProcessPendingScroll() {
+  const bool revealed_deferred =
+      (event_index_to_scroll_to_ >= 0 || group_index_to_scroll_to_ >= 0) &&
+      ClearPendingTrackMoves();
   Pixel y_top = 0.0f;
   Pixel y_bottom = 0.0f;
   if (event_index_to_scroll_to_ >= 0 &&
@@ -9782,9 +9933,17 @@ void Timeline::ProcessPendingScroll() {
   // Trigger scroll if target position changed.
   if (target_scroll_y != current_scroll_y) {
     pending_history_scroll_view_.reset();
-    ImGui::SetScrollY(target_scroll_y);
+    if (revealed_deferred) {
+      // `ClearPendingTrackMoves()` armed `should_restore_scroll_`, so write
+      // `last_scroll_y_` for the next frame's `SetNextWindowScroll()`.
+      last_scroll_y_ = target_scroll_y;
+    } else {
+      ImGui::SetScrollY(target_scroll_y);
+    }
     // Request a redraw to ensure the UI updates immediately after scrolling.
     if (redraw_callback_) redraw_callback_();
+  } else if (revealed_deferred && redraw_callback_) {
+    redraw_callback_();
   }
 
   // Reset request flag to prevent repeated scrolling.
@@ -10816,6 +10975,34 @@ void Timeline::InitializeLastFetchRequestRange(const TimeRange& visible_range) {
   MaybeResolvePendingCounterReveal();
 }
 
+std::optional<size_t> Timeline::VisitDeferredProcessSubtree(
+    size_t process_index, absl::FunctionRef<bool(size_t)> visit_group) const {
+  const auto& groups = timeline_data_.groups;
+  const Group& process = groups[process_index];
+  const bool section_expanded =
+      hidden_track_names_.contains(process.name)
+          ? header_hidden_expanded_
+          : header_pinned_expanded_ &&
+                pinned_track_names_.contains(process.name);
+  const bool show_children = section_expanded && process.expanded;
+  size_t i = process_index + 1;
+  while (i < groups.size() && groups[i].nesting_level > kProcessNestingLevel) {
+    const Group& group = groups[i];
+    if (show_children && !visit_group(i)) {
+      return std::nullopt;
+    }
+    ++i;
+    // The visitor already includes the leaf tracks of a collapsed preview.
+    if (group.has_children && !group.expanded) {
+      while (i < groups.size() &&
+             groups[i].nesting_level > group.nesting_level) {
+        ++i;
+      }
+    }
+  }
+  return i;
+}
+
 void Timeline::ForEachActiveTrackForFetch(
     bool include_vertical_margin,
     absl::FunctionRef<bool(std::pair<ProcessId, ThreadId>)> on_track) const {
@@ -10862,11 +11049,23 @@ void Timeline::ForEachActiveTrackForFetch(
     return true;
   };
 
-  for (size_t i = 0; i < timeline_data_.groups.size(); ++i) {
+  for (size_t next = 0; next < timeline_data_.groups.size();) {
+    const size_t i = next++;
+    const Group& g = timeline_data_.groups[i];
+    if (pending_track_moves_ && g.nesting_level == kProcessNestingLevel &&
+        pending_track_moves_->processes.contains(g.name)) {
+      // Fetch deferred rows before their final viewport positions are known.
+      const std::optional<size_t> end =
+          VisitDeferredProcessSubtree(i, visit_group_tracks);
+      if (!end.has_value()) {
+        return;
+      }
+      next = *end;
+      continue;
+    }
     if (i < group_visible_.size() && !group_visible_[i]) {
       continue;
     }
-    const Group& g = timeline_data_.groups[i];
     const Pixel top = GetGroupTop(&g);
     const Pixel bottom = GetGroupBottom(&g);
     if (bottom < min_y || top > max_y) {
@@ -11897,6 +12096,7 @@ void Timeline::SetTrackManagementEnabled(bool enabled) {
 void Timeline::ApplyTrackOrderChange(bool animate) {
   // A track drag refers to the tracks by their display positions.
   CancelTrackDrag();
+  DiscardPendingTrackMoves();
   pending_history_scroll_view_.reset();
   if (timeline_data_.groups.empty()) {
     UpdateReorderableGroups(timeline_data_);

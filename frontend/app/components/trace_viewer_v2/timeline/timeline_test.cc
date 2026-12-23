@@ -16697,6 +16697,10 @@ TEST_F(RealTimelineImGuiFixture, ClickHideButtonOnCollapsedTrackHidesIt) {
   SimulateFrame();
   io.AddMouseButtonEvent(0, false);
   SimulateFrame();
+  // Move off the Hide button so deferred placement reveals the collapsed
+  // Hidden section rather than hiding Process A via `pending_track_moves_`.
+  io.MousePos = ImVec2(15.0f, 15.0f);
+  SimulateFrame();
 
   // Verify Process A became hidden
   EXPECT_FALSE(timeline_.group_visible()[0]);
@@ -16977,6 +16981,8 @@ TEST_F(RealTimelineImGuiFixture, EmptyHiddenSectionStartsCollapsed) {
   SimulateFrame();
   io.AddMouseButtonEvent(0, false);
   SimulateFrame();
+  io.MousePos = ImVec2(15.0f, 15.0f);
+  SimulateFrame();
 
   ASSERT_TRUE(timeline_.hidden_track_names_.contains("Process A"));
   EXPECT_FALSE(timeline_.group_visible()[0]);
@@ -17024,6 +17030,9 @@ TEST_F(RealTimelineImGuiFixture, EmptyPinnedSectionStartsExpanded) {
   SimulateFrame();
 
   ASSERT_TRUE(timeline_.pinned_track_names_.contains("Process A"));
+  // Moving off the button reveals the newly pinned section.
+  io.AddMousePosEvent(15.0f, 39.0f);
+  SimulateFrame();
   EXPECT_TRUE(timeline_.group_visible()[0]);
 }
 
@@ -24024,6 +24033,535 @@ class TrackReorderTest : public RealTimelineImGuiFixture {
     ReleaseMouse();
   }
 };
+
+class RepeatTrackActionTest : public TrackReorderTest {
+ protected:
+  static FlameChartTimelineData MakeProcessesData(bool expanded = true,
+                                                  int count = 4) {
+    FlameChartTimelineData data;
+    for (int i = 0; i < count; ++i) {
+      data.groups.push_back(
+          CreateProcessGroup(absl::StrCat("P", i), i, {2 * i + 1}));
+      data.groups.back().expanded = expanded;
+      data.groups.push_back(CreateThreadGroup("work", i));
+    }
+    data.level_offsets.assign(count + 1, 0);
+    return data;
+  }
+
+  void LoadProcesses(bool expanded = true, int count = 4) {
+    timeline_.set_track_management_enabled(true);
+    Load(MakeProcessesData(expanded, count));
+  }
+
+  float HideX() const {
+    return HandleX() - kTrackIconButtonSize - kTrackIconButtonGap;
+  }
+  float PinX() const { return HideX() - kTrackManagementButtonSpacing; }
+
+  void ClickWithoutMoving() {
+    ImGui::GetIO().AddMouseButtonEvent(ImGuiMouseButton_Left, true);
+    SimulateFrame();
+    ReleaseMouse();
+  }
+};
+
+TEST_F(RepeatTrackActionTest, HideKeepsNextButtonInPlaceOnShortList) {
+  LoadProcesses(/*expanded=*/false);
+  const float y = RowCenterY(0);
+  MovePointer(HideX(), y);
+
+  ClickWithoutMoving();
+  EXPECT_FALSE(timeline_.group_visible()[0]);
+  EXPECT_FLOAT_EQ(RowCenterY(2), y);
+  ClickWithoutMoving();
+  EXPECT_THAT(timeline_.hidden_track_names_, UnorderedElementsAre("P0", "P1"));
+  EXPECT_FLOAT_EQ(RowCenterY(4), y);
+
+  MovePointer(15.0f, y);
+  EXPECT_FLOAT_EQ(RowCenterY(4), y + kVirtualHeaderHeight);
+  EXPECT_FALSE(timeline_.group_visible()[0]);
+  EXPECT_TRUE(timeline_.group_visible()[4]);
+}
+
+TEST_F(RepeatTrackActionTest, PinDefersExpandedSubtreesUntilPointerLeaves) {
+  LoadProcesses();
+  const float y = RowCenterY(0);
+  MovePointer(PinX(), y);
+
+  ClickWithoutMoving();
+  EXPECT_FALSE(timeline_.group_visible()[0]);
+  EXPECT_FALSE(timeline_.group_visible()[1]);
+  EXPECT_FLOAT_EQ(RowCenterY(2), y);
+  ClickWithoutMoving();
+  EXPECT_THAT(timeline_.pinned_track_names_, UnorderedElementsAre("P0", "P1"));
+  EXPECT_FLOAT_EQ(RowCenterY(4), y);
+
+  MovePointer(HideX(), y);
+  EXPECT_TRUE(timeline_.group_visible()[0]);
+  EXPECT_TRUE(timeline_.group_visible()[1]);
+  EXPECT_TRUE(timeline_.group_visible()[2]);
+  EXPECT_LT(RowCenterY(2), RowCenterY(4));
+}
+
+TEST_F(RepeatTrackActionTest, ExistingPinsStayVisibleAndFollowDisplayOrder) {
+  timeline_.pinned_track_names_.insert("P0");
+  LoadProcesses();
+  ASSERT_TRUE(timeline_.RestoreTrackOrder(
+      R"({"orders":[{"parent":[],"order":[["P0",0],["P3",0],["P1",0],["P2",0]]}]})"));
+  SimulateFrame();
+  const float y = RowCenterY(6);
+  MovePointer(PinX(), y);
+
+  ClickWithoutMoving();
+  EXPECT_TRUE(timeline_.group_visible()[0]);
+  EXPECT_FLOAT_EQ(RowCenterY(2), y);
+  ClickWithoutMoving();
+  EXPECT_THAT(timeline_.pinned_track_names_,
+              UnorderedElementsAre("P0", "P3", "P1"));
+  EXPECT_FLOAT_EQ(RowCenterY(4), y);
+}
+
+TEST_F(RepeatTrackActionTest, KeepsBottomScrollUntilPointerLeaves) {
+  ImGui::GetIO().DisplaySize = ImVec2(800.0f, 320.0f);
+  LoadProcesses(/*expanded=*/true, /*count=*/20);
+  SimulateFrame();
+  ImGuiWindow* const tracks = FindTracksWindow();
+  ASSERT_NE(tracks, nullptr);
+  const float bottom = tracks->ScrollMax.y;
+  ASSERT_GT(bottom, 0.0f);
+  tracks->Scroll.y = bottom;
+  const float y = RowCenterY(34) - bottom;
+  MovePointer(HideX(), y);
+
+  ClickWithoutMoving();
+  SimulateFrame();
+  EXPECT_FLOAT_EQ(tracks->Scroll.y, bottom);
+  ClickWithoutMoving();
+  EXPECT_THAT(timeline_.hidden_track_names_,
+              UnorderedElementsAre("P17", "P18"));
+
+  MovePointer(15.0f, y);
+  EXPECT_LT(tracks->Scroll.y, bottom);
+  EXPECT_FLOAT_EQ(tracks->Scroll.y, tracks->ScrollMax.y);
+  SimulateFrame();
+  EXPECT_LT(tracks->Scroll.y, bottom);
+}
+
+TEST_F(RepeatTrackActionTest, PinningLastProcessRevealsTheWholeBatch) {
+  LoadProcesses(/*expanded=*/true, /*count=*/2);
+  MovePointer(PinX(), RowCenterY(0));
+  ClickWithoutMoving();
+  ASSERT_FALSE(timeline_.group_visible()[0]);
+
+  ClickWithoutMoving();
+
+  EXPECT_THAT(timeline_.pinned_track_names_, UnorderedElementsAre("P0", "P1"));
+  EXPECT_TRUE(timeline_.group_visible()[0]);
+  EXPECT_TRUE(timeline_.group_visible()[2]);
+}
+
+TEST_F(RepeatTrackActionTest, EscapeRevealsPinsWithoutUndoingThem) {
+  LoadProcesses();
+  MovePointer(PinX(), RowCenterY(0));
+  ClickWithoutMoving();
+  ASSERT_FALSE(timeline_.group_visible()[0]);
+
+  ImGui::GetIO().AddKeyEvent(ImGuiKey_Escape, true);
+  SimulateFrame();
+  ImGui::GetIO().AddKeyEvent(ImGuiKey_Escape, false);
+  SimulateFrame();
+
+  EXPECT_THAT(timeline_.pinned_track_names_, ElementsAre("P0"));
+  EXPECT_TRUE(timeline_.group_visible()[0]);
+}
+
+TEST_F(RepeatTrackActionTest, ReloadDoesNotHideAnUnrelatedProcess) {
+  LoadProcesses();
+  MovePointer(PinX(), RowCenterY(0));
+  ClickWithoutMoving();
+  ASSERT_TRUE(timeline_.pinned_track_names_.contains("P0"));
+
+  timeline_.set_is_incremental_loading(false);
+  timeline_.SetTimelineData(MakeProcessesData(/*expanded=*/true, /*count=*/2));
+  EXPECT_TRUE(timeline_.group_visible()[0]);
+  EXPECT_TRUE(timeline_.group_visible()[1]);
+  EXPECT_TRUE(timeline_.group_visible()[2]);
+  SimulateFrame();
+  EXPECT_TRUE(timeline_.group_visible()[0]);
+  EXPECT_TRUE(timeline_.group_visible()[1]);
+  EXPECT_TRUE(timeline_.group_visible()[2]);
+}
+
+TEST_F(RepeatTrackActionTest, KeyboardScrollRevealsDeferredPins) {
+  LoadProcesses(/*expanded=*/true, /*count=*/20);
+  MovePointer(PinX(), RowCenterY(0));
+  ClickWithoutMoving();
+  ASSERT_FALSE(timeline_.group_visible()[0]);
+
+  ImGui::GetIO().DeltaTime = 0.016f;
+  ImGui::GetIO().AddKeyEvent(ImGuiKey_DownArrow, true);
+  SimulateFrame();
+  ImGui::GetIO().AddKeyEvent(ImGuiKey_DownArrow, false);
+
+  EXPECT_TRUE(timeline_.group_visible()[0]);
+}
+
+TEST_F(RepeatTrackActionTest, KeyboardZoomRevealsDeferredPinAndFetchesData) {
+  LoadProcesses();
+  int fetch_requests = 0;
+  timeline_.set_event_callback([&](absl::string_view type, const EventData&) {
+    if (type == kFetchData) ++fetch_requests;
+  });
+  // Start at the refetch threshold: one zoom step needs finer data.
+  timeline_.set_incremental_fetch_enabled(true);
+  timeline_.set_is_incremental_loading(false);
+  timeline_.set_full_trace_loaded(false);
+  timeline_.set_smooth_navigation_enabled(false);
+  timeline_.set_data_time_range({0.0, 100000.0});
+  timeline_.set_last_fetch_request_range({0.0, 24000.0});
+  timeline_.SetVisibleRange({11500.0, 12500.0});
+  MovePointer(PinX(), RowCenterY(0));
+  ClickWithoutMoving();
+  ASSERT_FALSE(timeline_.group_visible()[0]);
+  ASSERT_EQ(fetch_requests, 0);
+
+  ImGui::GetIO().DeltaTime = 0.016f;
+  ImGui::GetIO().AddKeyEvent(ImGuiKey_W, true);
+  SimulateFrame();
+  EXPECT_LT(timeline_.visible_range().duration(), 1000.0);
+  EXPECT_EQ(fetch_requests, 0);
+  ImGui::GetIO().AddKeyEvent(ImGuiKey_W, false);
+  SimulateFrame();
+
+  EXPECT_TRUE(timeline_.group_visible()[0]);
+  EXPECT_EQ(fetch_requests, 1);
+}
+
+TEST_F(RepeatTrackActionTest,
+       KeyboardScrollWhileScrolledDownPreservesAnchorOnReveal) {
+  ImGui::GetIO().DisplaySize = ImVec2(800.0f, 320.0f);
+  LoadProcesses(/*expanded=*/true, /*count=*/20);
+  SimulateFrame();
+  ImGuiWindow* const tracks = FindTracksWindow();
+  ASSERT_NE(tracks, nullptr);
+  const int pinned_idx = 16;  // P8
+  const float initial_scroll =
+      std::min(tracks->ScrollMax.y, RowCenterY(pinned_idx) - 120.0f);
+  ASSERT_GT(initial_scroll, 0.0f);
+  tracks->Scroll.y = initial_scroll;
+  SimulateFrame();
+
+  const float y = RowCenterY(pinned_idx) - tracks->Scroll.y;
+  MovePointer(PinX(), y);
+  ClickWithoutMoving();
+  ASSERT_FALSE(timeline_.group_visible()[pinned_idx]);
+  const float next_offset_before =
+      timeline_.GetGroupTop(&timeline_.timeline_data().groups[pinned_idx + 2]);
+
+  ImGui::GetIO().DeltaTime = 0.016f;
+  ImGui::GetIO().AddKeyEvent(ImGuiKey_DownArrow, true);
+  SimulateFrame();
+  ImGui::GetIO().AddKeyEvent(ImGuiKey_DownArrow, false);
+  SimulateFrame();
+  EXPECT_TRUE(timeline_.group_visible()[pinned_idx]);
+  const float next_offset_after =
+      timeline_.GetGroupTop(&timeline_.timeline_data().groups[pinned_idx + 2]);
+  const float inserted = next_offset_after - next_offset_before;
+  ASSERT_GT(inserted, 0.0f);
+  EXPECT_GT(tracks->Scroll.y, initial_scroll + inserted);
+}
+
+TEST_F(RepeatTrackActionTest, PendingScrollRevealingDeferredPinsLandsOnTarget) {
+  ImGui::GetIO().DisplaySize = ImVec2(800.0f, 320.0f);
+  LoadProcesses(/*expanded=*/true, /*count=*/20);
+  SimulateFrame();
+  ImGuiWindow* const tracks = FindTracksWindow();
+  ASSERT_NE(tracks, nullptr);
+  ASSERT_FLOAT_EQ(tracks->Scroll.y, 0.0f);
+
+  MovePointer(PinX(), RowCenterY(0));
+  ClickWithoutMoving();
+  ASSERT_FALSE(timeline_.group_visible()[0]);
+
+  const int target_idx = 38;  // P19
+  timeline_.set_group_index_to_scroll_to_for_test(target_idx);
+  SimulateFrame();
+  SimulateFrame();
+  EXPECT_TRUE(timeline_.group_visible()[0]);
+  EXPECT_GT(tracks->Scroll.y, 0.0f);
+  EXPECT_LE(RowBottomY(target_idx) - tracks->Scroll.y, 321.0f);
+}
+
+TEST_F(RepeatTrackActionTest, HeaderAggregateExcludesDeferredProcesses) {
+  FlameChartTimelineData data;
+  data.groups = {CreateProcessGroup("P0", 0, {1}), CreateThreadGroup("t0", 0),
+                 CreateProcessGroup("P1", 1, {3}), CreateThreadGroup("t1", 1),
+                 CreateProcessGroup("P2", 2, {5}), CreateThreadGroup("t2", 2)};
+  data.groups[0].expanded = true;
+  data.groups[2].expanded = false;
+  data.groups[4].expanded = true;
+  data.level_offsets.assign(4, 0);
+  timeline_.set_track_management_enabled(true);
+  timeline_.pinned_track_names_ = {"P0"};
+  Load(data);
+  ASSERT_EQ(timeline_.pinned_header_process_count_for_test(), 1);
+  ASSERT_TRUE(timeline_.pinned_header_all_expanded_for_test());
+
+  MovePointer(PinX(), RowCenterY(2));
+  ClickWithoutMoving();
+  ASSERT_FALSE(timeline_.group_visible()[2]);
+  EXPECT_EQ(timeline_.pinned_header_process_count_for_test(), 1);
+  EXPECT_TRUE(timeline_.pinned_header_all_expanded_for_test());
+
+  MovePointer(15.0f, 15.0f);
+  EXPECT_TRUE(timeline_.group_visible()[2]);
+  EXPECT_EQ(timeline_.pinned_header_process_count_for_test(), 2);
+  EXPECT_FALSE(timeline_.pinned_header_all_expanded_for_test());
+}
+
+TEST_F(RepeatTrackActionTest, RevealEventRevealsDeferredProcess) {
+  timeline_.set_track_management_enabled(true);
+  Load(TwoProcessesDataWithEvent());
+  MovePointer(PinX(), RowCenterY(0));
+  ClickWithoutMoving();
+  ASSERT_FALSE(timeline_.group_visible()[0]);
+
+  // P1 is already expanded, so clearing the deferral alone must refresh layout
+  // before ProcessPendingScroll computes its scroll offset.
+  timeline_.RevealEvent(0);
+  EXPECT_TRUE(timeline_.group_visible()[0]);
+
+  SimulateFrame();
+  EXPECT_TRUE(timeline_.group_visible()[0]);
+}
+
+TEST_F(RepeatTrackActionTest, GoToPreviousViewRevealsDeferredPinsBeforeAnchor) {
+  absl::Time now = absl::UnixEpoch();
+  timeline_.set_is_incremental_loading(false);
+  timeline_.set_clock_for_test([&] { return now; });
+  timeline_.set_data_time_range({0.0, 100.0});
+  LoadProcesses(/*expanded=*/true);
+  timeline_.SetVisibleRange({0.0, 100.0});
+  SimulateFrame();
+  now += absl::Seconds(1);
+  timeline_.SetVisibleRange({20.0, 40.0});
+  SimulateFrame();
+  now += absl::Seconds(1);
+
+  MovePointer(PinX(), RowCenterY(0));
+  ClickWithoutMoving();
+  ASSERT_FALSE(timeline_.group_visible()[0]);
+
+  ASSERT_TRUE(timeline_.GoToPreviousView());
+  EXPECT_TRUE(timeline_.group_visible()[0]);
+  SimulateFrame();
+  EXPECT_TRUE(timeline_.group_visible()[0]);
+}
+
+TEST_F(RepeatTrackActionTest, IncrementalReloadClearsDeferralBeforeNextFrame) {
+  LoadProcesses();
+  MovePointer(PinX(), RowCenterY(0));
+  ClickWithoutMoving();
+  ASSERT_FALSE(timeline_.group_visible()[0]);
+
+  // Reload data that still contains pinned "P0" so the test fails if
+  // `pending_track_moves_` is not reset by `UpdateTimelineData()`.
+  timeline_.SetTimelineData(MakeProcessesData(/*expanded=*/true, /*count=*/2));
+  EXPECT_TRUE(timeline_.group_visible()[0]);
+  EXPECT_TRUE(timeline_.group_visible()[1]);
+  EXPECT_TRUE(timeline_.group_visible()[2]);
+  SimulateFrame();
+  EXPECT_TRUE(timeline_.group_visible()[0]);
+  EXPECT_TRUE(timeline_.group_visible()[1]);
+  EXPECT_TRUE(timeline_.group_visible()[2]);
+}
+
+TEST_F(RepeatTrackActionTest, UnpinningNonLastPinnedDoesNotDefer) {
+  timeline_.pinned_track_names_ = {"P0", "P1"};
+  LoadProcesses(/*expanded=*/false, /*count=*/3);
+  MovePointer(PinX(), RowCenterY(0));
+  ClickWithoutMoving();
+
+  EXPECT_THAT(timeline_.pinned_track_names_, ElementsAre("P1"));
+  EXPECT_TRUE(timeline_.group_visible()[0]);
+}
+
+TEST_F(RepeatTrackActionTest, PinningNonLastInExpandedHiddenDoesNotDefer) {
+  timeline_.hidden_track_names_ = {"P0", "P1"};
+  timeline_.set_header_hidden_expanded_for_test(true);
+  LoadProcesses(/*expanded=*/false, /*count=*/3);
+  MovePointer(PinX(), RowCenterY(0));
+  ClickWithoutMoving();
+
+  EXPECT_THAT(timeline_.pinned_track_names_, ElementsAre("P0"));
+  EXPECT_TRUE(timeline_.group_visible()[0]);
+}
+
+TEST_F(RepeatTrackActionTest,
+       HidingConsecutiveProcessesFromPinnedDefersUntilPointerLeaves) {
+  timeline_.pinned_track_names_ = {"P0", "P1", "P2"};
+  LoadProcesses(/*expanded=*/false, /*count=*/4);
+  const float y = RowCenterY(0);
+  MovePointer(HideX(), y);
+
+  ClickWithoutMoving();
+  EXPECT_FALSE(timeline_.group_visible()[0]);
+  EXPECT_FLOAT_EQ(RowCenterY(2), y);
+  ClickWithoutMoving();
+  EXPECT_THAT(timeline_.hidden_track_names_, UnorderedElementsAre("P0", "P1"));
+  EXPECT_FLOAT_EQ(RowCenterY(4), y);
+
+  MovePointer(15.0f, y);
+  EXPECT_GT(RowCenterY(4), y);
+}
+
+TEST_F(RepeatTrackActionTest, WheelScrollRevealsDeferredPins) {
+  LoadProcesses();
+  MovePointer(PinX(), RowCenterY(0));
+  ClickWithoutMoving();
+  ASSERT_FALSE(timeline_.group_visible()[0]);
+
+  ImGui::GetIO().AddMouseWheelEvent(0.0f, -1.0f);
+  SimulateFrame();
+  EXPECT_TRUE(timeline_.group_visible()[0]);
+}
+
+TEST_F(RepeatTrackActionTest, ClearingMouseInputRevealsDeferredPins) {
+  LoadProcesses();
+  MovePointer(PinX(), RowCenterY(0));
+  ClickWithoutMoving();
+  ASSERT_FALSE(timeline_.group_visible()[0]);
+
+  ImGui::GetIO().ClearInputMouse();
+  SimulateFrame();
+  EXPECT_TRUE(timeline_.group_visible()[0]);
+}
+
+TEST_F(RepeatTrackActionTest,
+       DuplicateProcessNamesDeferTogetherOnlyWithoutEarlierDuplicate) {
+  FlameChartTimelineData data;
+  data.groups = {
+      CreateProcessGroup("Dup", 0, {1}),   CreateThreadGroup("t0", 0),
+      CreateProcessGroup("Dup", 1, {3}),   CreateThreadGroup("t1", 1),
+      CreateProcessGroup("Other", 2, {5}), CreateThreadGroup("t2", 2)};
+  data.groups[0].pid = 1;
+  data.groups[2].pid = 2;
+  data.groups[4].pid = 3;
+  data.groups[0].expanded = false;
+  data.groups[2].expanded = false;
+  data.groups[4].expanded = false;
+  data.level_offsets.assign(4, 0);
+  timeline_.set_track_management_enabled(true);
+  Load(data);
+
+  const float first_y = RowCenterY(0);
+  MovePointer(PinX(), first_y);
+  ClickWithoutMoving();
+  EXPECT_FALSE(timeline_.group_visible()[0]);
+  EXPECT_FALSE(timeline_.group_visible()[2]);
+  EXPECT_FLOAT_EQ(RowCenterY(4), first_y);
+
+  // Clicking the second duplicate does not defer because removing the first
+  // shifts rows upward.
+  MovePointer(15.0f, 15.0f);
+  timeline_.pinned_track_names_.clear();
+  Load(data);
+  MovePointer(PinX(), RowCenterY(2));
+  ClickWithoutMoving();
+  EXPECT_TRUE(timeline_.group_visible()[0]);
+  EXPECT_TRUE(timeline_.group_visible()[2]);
+}
+
+TEST_F(RepeatTrackActionTest, DeferredPinnedTrackStaysInActiveTracksForFetch) {
+  FlameChartTimelineData data;
+  for (int i = 0; i < 3; ++i) {
+    Group proc = CreateProcessGroup(absl::StrCat("P", i), i, {2 * i + 1});
+    proc.pid = i + 1;
+    proc.expanded = true;
+    Group thread = CreateThreadGroup("work", i);
+    thread.pid = i + 1;
+    thread.tid = 100 + i;
+    data.groups.push_back(std::move(proc));
+    data.groups.push_back(std::move(thread));
+  }
+  data.level_offsets.assign(4, 0);
+  timeline_.set_track_management_enabled(true);
+  Load(data);
+
+  MovePointer(PinX(), RowCenterY(0));
+  ClickWithoutMoving();
+  ASSERT_FALSE(timeline_.group_visible()[0]);
+
+  const auto active =
+      timeline_.ComputeActiveTracksForFetch(/*include_vertical_margin=*/true);
+  EXPECT_TRUE(active.contains({1, 100}));
+  EXPECT_TRUE(active.contains({2, 101}));
+}
+
+TEST_F(RepeatTrackActionTest, DeferredHideSkipsOnlyTheCollapsedSection) {
+  FlameChartTimelineData data =
+      MakeProcessesData(/*expanded=*/true, /*count=*/2);
+  data.groups[1].tid = 10;
+  data.groups[3].tid = 20;
+  timeline_.set_track_management_enabled(true);
+  Load(data);
+
+  MovePointer(HideX(), RowCenterY(0));
+  ClickWithoutMoving();
+  ASSERT_TRUE(timeline_.hidden_track_names_.contains("P0"));
+
+  const auto active =
+      timeline_.ComputeActiveTracksForFetch(/*include_vertical_margin=*/true);
+  EXPECT_THAT(active, UnorderedElementsAre(Pair(0, 20)));
+}
+
+TEST_F(RepeatTrackActionTest,
+       RevealingDeferredPinsWhileScrolledDownPreservesHoveredRow) {
+  ImGui::GetIO().DisplaySize = ImVec2(800.0f, 320.0f);
+  LoadProcesses(/*expanded=*/true, /*count=*/20);
+  SimulateFrame();
+  ImGuiWindow* const tracks = FindTracksWindow();
+  ASSERT_NE(tracks, nullptr);
+  const int pinned_idx = 16;  // P8
+  const int next_idx = 18;    // P9
+  const float initial_scroll =
+      std::min(tracks->ScrollMax.y, RowCenterY(pinned_idx) - 120.0f);
+  ASSERT_GT(initial_scroll, 0.0f);
+  tracks->Scroll.y = initial_scroll;
+  SimulateFrame();
+
+  const float y = RowCenterY(pinned_idx) - tracks->Scroll.y;
+  MovePointer(PinX(), y);
+  ClickWithoutMoving();
+  ASSERT_FALSE(timeline_.group_visible()[pinned_idx]);
+  const float next_screen_y_before = RowCenterY(next_idx) - tracks->Scroll.y;
+
+  MovePointer(15.0f, y);
+  EXPECT_TRUE(timeline_.group_visible()[pinned_idx]);
+  EXPECT_GT(tracks->Scroll.y, initial_scroll);
+  EXPECT_NEAR(RowCenterY(next_idx) - tracks->Scroll.y, next_screen_y_before,
+              1.0f);
+}
+
+TEST_F(RepeatTrackActionTest, ApplyTrackOrderChangeReclampsBottomScroll) {
+  ImGui::GetIO().DisplaySize = ImVec2(800.0f, 320.0f);
+  LoadProcesses(/*expanded=*/true, /*count=*/20);
+  SimulateFrame();
+  ImGuiWindow* const tracks = FindTracksWindow();
+  ASSERT_NE(tracks, nullptr);
+  const float bottom = tracks->ScrollMax.y;
+  ASSERT_GT(bottom, 0.0f);
+  tracks->Scroll.y = bottom;
+  const float y = RowCenterY(34) - bottom;
+  MovePointer(HideX(), y);
+  ClickWithoutMoving();
+  ASSERT_FALSE(timeline_.group_visible()[34]);
+
+  timeline_.SetTrackManagementEnabled(false);
+  SimulateFrame();
+  EXPECT_LE(tracks->Scroll.y, tracks->ScrollMax.y);
+}
 
 TEST_F(TrackReorderTest, HoveringHandleShowsMoveCursor) {
   Load(TwoProcessesData());

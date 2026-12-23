@@ -2226,6 +2226,17 @@ class Timeline {
   void set_header_hidden_expanded_for_test(bool expanded) {
     header_hidden_expanded_ = expanded;
   }
+  int pinned_header_process_count_for_test() const {
+    return header_section_states_[static_cast<size_t>(HeaderSection::kPinned)]
+        .process_count;
+  }
+  bool pinned_header_all_expanded_for_test() const {
+    return header_section_states_[static_cast<size_t>(HeaderSection::kPinned)]
+        .all_expanded;
+  }
+  void set_group_index_to_scroll_to_for_test(int index) {
+    group_index_to_scroll_to_ = index;
+  }
   uint32_t gpu_flame_instance_color_for_test(size_t index) const {
     return gpu_flame_instances_.at(index).color;
   }
@@ -2380,11 +2391,53 @@ class Timeline {
   enum class HeaderSection { kHidden = 0, kPinned = 1, kAll = 2 };
   static constexpr size_t kNumHeaderSections = 3;
 
+  // Keep the next process under the same button during consecutive clicks.
+  // Membership changes immediately; only placement above the pointer waits.
+  struct PendingTrackMoves {
+    ImRect button;  // Visible button bounds in screen coordinates.
+    // Compare targets so an animation settling on its own doesn't end a batch.
+    TimeRange target_range = TimeRange::Zero();
+    // Minimum content height that keeps the bottom scroll position stable.
+    Pixel content_height = 0.0f;
+    // A newly added section header stays at zero height until reveal.
+    const Group* new_header = nullptr;
+    // Names of processes already moved but not yet drawn at the destination.
+    absl::flat_hash_set<std::string> processes;
+  };
+  // Call immediately after DrawPinButton or DrawHideButton changes membership,
+  // while ImGui still has the button bounds and the cached layout identifies
+  // the pre-click source section. The destination header must outlive the
+  // batch. If the clicked row is missing, a duplicate above it also moves, or
+  // no other process follows it, discard the batch and restore scroll on
+  // redraw.
+  void DeferTrackPlacement(int group_index,
+                           const Group* absl_nonnull destination);
+  // Reveals deferred moves when navigation or input ends a repeated click
+  // sequence, preserving any scroll target already queued for this frame.
+  void MaybeRevealPendingTrackMoves();
+  // Drops pending moves and requests scroll restoration without rebuilding the
+  // layout. Returns true if the caller needs to refresh the layout.
+  bool DiscardPendingTrackMoves();
+  // Reveals deferred pinned/hidden tracks, refreshes layout, and marks scroll
+  // state to be restored so the next frame re-clamps `ContentSize.y`. Returns
+  // true if any pending moves were cleared.
+  bool ClearPendingTrackMoves();
+  // Like `ClearPendingTrackMoves()`, but when `scroll_y` is at or below the
+  // first visible concrete track, anchors that track's index and shifts
+  // `last_scroll_y_` by its new offset so revealing deferred rows above does
+  // not jump the viewport. Otherwise sets `last_scroll_y_ = scroll_y`.
+  bool ClearPendingTrackMovesPreservingScroll(Pixel scroll_y);
+
   // Aggregate process expansion state for a track-management section header.
   struct HeaderAggregateState {
-    // True if the section contains at least one expandable process track.
+    // Non-deferred process tracks in this section (still counted when the
+    // section header itself is collapsed).
+    int process_count = 0;
+    // True if the section contains at least one expandable non-deferred
+    // process track.
     bool any_expandable = false;
-    // True if all expandable process tracks in the section are expanded.
+    // True if all expandable non-deferred process tracks in the section are
+    // expanded.
     bool all_expanded = true;
   };
 
@@ -3171,6 +3224,7 @@ class Timeline {
   int all_processes_count_ = 0;
   int hidden_processes_count_ = 0;
   int pinned_processes_count_ = 0;
+  std::optional<PendingTrackMoves> pending_track_moves_;
   // Cached process expansion state for each track-management section (Hidden,
   // Pinned, and All), including folded sections. Recomputed in
   // `UpdateLevelPositions`.
@@ -3580,6 +3634,11 @@ class Timeline {
     pending_refetch_state_.reset();
     last_failed_fetch_.reset();
   }
+  // Visits the groups a deferred process will show at its destination, without
+  // viewport clipping: their final offsets are not available yet. Returns the
+  // first index after the subtree, or nullopt if the visitor stopped early.
+  std::optional<size_t> VisitDeferredProcessSubtree(
+      size_t process_index, absl::FunctionRef<bool(size_t)> visit_group) const;
   void ForEachActiveTrackForFetch(
       bool include_vertical_margin,
       absl::FunctionRef<bool(std::pair<ProcessId, ThreadId>)> on_track) const;

@@ -34,6 +34,7 @@ Execution:
 """
 
 from collections.abc import Iterator
+from collections.abc import Sequence
 import getpass
 import hashlib
 import os
@@ -59,13 +60,51 @@ from tests.ui.sxs_diff_engine import waypoint_names
 from tests.ui.sxs_diff_engine import WaypointDiff
 from tests.ui.sxs_report_generator import generate_sxs_html_report
 from tests.ui.sxs_report_generator import publish_report_artifact
+from tests.ui.sxs_report_generator import SXS_SHARD_DIR_ENV
+from tests.ui.sxs_report_generator import write_waypoint_diffs_shard
 from tests.ui.test_user_journeys import dispatch_action
 from tests.ui.test_user_journeys import JOURNEY_SCENARIOS
 from tests.ui.test_user_journeys import JourneyScenario
 from tests.ui.ui_helpers import build_tool_url
 from tests.ui.ui_helpers import URL_SETTLE_TIMEOUT_MS
 
-pytestmark = pytest.mark.xdist_group("sxs")
+
+def _interleave_by_step_count(
+    scenarios: Sequence[JourneyScenario],
+) -> list[JourneyScenario]:
+  """Folds longest and shortest journeys together for balanced xdist slices.
+
+  `pytest-xdist` `--dist=worksteal` assigns contiguous slices of the collected
+  list to each worker and retains one buffered item per worker. Pure descending
+  ordering places the two heaviest journeys onto `gw0`, whereas high-low folding
+  pairs each heavy journey with a short one so per-worker makespans stay
+  balanced. The merged HTML report restores canonical catalog ordering during
+  controller teardown.
+
+  Args:
+    scenarios: Journey scenarios declared in the catalog.
+
+  Returns:
+    Scenarios ordered by alternating heaviest and lightest step counts.
+  """
+  by_steps = sorted(
+      scenarios, key=lambda scenario: len(scenario.steps), reverse=True
+  )
+  folded: list[JourneyScenario] = []
+  lo = 0
+  hi = len(by_steps) - 1
+  while lo <= hi:
+    folded.append(by_steps[lo])
+    if lo != hi:
+      folded.append(by_steps[hi])
+    lo += 1
+    hi -= 1
+  return folded
+
+
+_SCHEDULED_JOURNEY_SCENARIOS: list[JourneyScenario] = _interleave_by_step_count(
+    JOURNEY_SCENARIOS
+)
 
 # Directory the combined HTML report is written to. Kokoro points this at
 # KOKORO_ARTIFACTS_DIR; under Bazel the report additionally lands in
@@ -82,9 +121,8 @@ _VIEWPORT = {"width": 1280, "height": 900}
 _session_report_dir: str | None = None
 
 
-def _get_report_dir() -> str:
-  """Returns a stable directory for the HTML report across the test session."""
-  global _session_report_dir
+def _configured_report_dir() -> str:
+  """Returns the report directory configured via environment, or empty."""
   for env_var in (
       _REPORT_DIR_ENV,
       "KOKORO_ARTIFACTS_DIR",
@@ -92,6 +130,14 @@ def _get_report_dir() -> str:
   ):
     if env_dir := os.environ.get(env_var):
       return env_dir
+  return ""
+
+
+def _get_report_dir() -> str:
+  """Returns a stable directory for the HTML report across the test session."""
+  global _session_report_dir
+  if env_dir := _configured_report_dir():
+    return env_dir
   if _session_report_dir is None:
     _session_report_dir = tempfile.mkdtemp(prefix="xprof_sxs_")
   return _session_report_dir
@@ -141,7 +187,13 @@ def sxs_collector(
     server_url: str,
     baseline_server_url: str,
 ) -> Iterator[list[WaypointDiff]]:
-  """Collects waypoint diffs across journeys and renders one report."""
+  """Collects waypoint diffs across journeys and renders or shards the report.
+
+  Under parallel `pytest-xdist` execution, each worker writes its evaluated
+  diffs to an atomic JSON shard in `XPROF_SXS_SHARDS_DIR` and the controller's
+  `pytest_sessionfinish` hook merges all shards into one `sxs_report.html`. In
+  serial runs (`-n 0`), this fixture renders the HTML report directly.
+  """
   _clear_tools_cache(synthesized_logdir)
   collected: list[WaypointDiff] = []
   is_ab_comparison = baseline_server_url.rstrip("/") != server_url.rstrip("/")
@@ -149,18 +201,29 @@ def sxs_collector(
     yield collected
   finally:
     _clear_tools_cache(synthesized_logdir)
-    report_dir = _get_report_dir()
-    report_path = generate_sxs_html_report(
-        collected,
-        str(pathlib.Path(report_dir) / _REPORT_FILENAME),
-        is_ab_comparison=is_ab_comparison,
-    )
-    publish_report_artifact(
-        report_path,
-        os.environ.get("TEST_UNDECLARED_OUTPUTS_DIR"),
-        artifact_name=_REPORT_FILENAME,
-    )
-    print(f"\nSxS report: {report_path}")
+    worker_id = os.environ.get("PYTEST_XDIST_WORKER")
+    shards_dir = os.environ.get(SXS_SHARD_DIR_ENV)
+    if worker_id and shards_dir:
+      write_waypoint_diffs_shard(
+          collected,
+          shards_dir,
+          worker_id,
+          is_ab_comparison=is_ab_comparison,
+          report_dir=_configured_report_dir(),
+      )
+    else:
+      report_dir = _get_report_dir()
+      report_path = generate_sxs_html_report(
+          collected,
+          str(pathlib.Path(report_dir) / _REPORT_FILENAME),
+          is_ab_comparison=is_ab_comparison,
+      )
+      publish_report_artifact(
+          report_path,
+          os.environ.get("TEST_UNDECLARED_OUTPUTS_DIR"),
+          artifact_name=_REPORT_FILENAME,
+      )
+      print(f"\nSxS report: {report_path}")
 
 
 def _walk_journey(
@@ -320,7 +383,6 @@ def _format_failure_banner(
 ) -> str:
   """Builds a structured failure banner referencing the session HTML report."""
   filename = _REPORT_FILENAME
-  report_path = str(pathlib.Path(_get_report_dir()) / filename)
 
   lines = [
       "",
@@ -341,8 +403,21 @@ def _format_failure_banner(
   ])
   if undeclared := os.environ.get("TEST_UNDECLARED_OUTPUTS_DIR"):
     lines.append(f"  • Test Outputs Artifact: {undeclared}/{filename}")
-  abs_report = os.path.abspath(report_path)
-  report_link = os.environ.get(_REPORT_URL_ENV) or f"file://{abs_report}"
+  configured_dir = _configured_report_dir()
+  if report_url := os.environ.get(_REPORT_URL_ENV):
+    report_link = report_url
+  elif configured_dir:
+    abs_report = os.path.abspath(str(pathlib.Path(configured_dir) / filename))
+    report_link = f"file://{abs_report}"
+  elif os.environ.get("PYTEST_XDIST_WORKER") and os.environ.get(
+      SXS_SHARD_DIR_ENV
+  ):
+    report_link = "printed as 'SxS report: <path>' at session teardown"
+  else:
+    abs_report = os.path.abspath(
+        str(pathlib.Path(_get_report_dir()) / filename)
+    )
+    report_link = f"file://{abs_report}"
   lines.append(f"  • Report:                {report_link}")
 
   if is_ab_comparison:
@@ -376,7 +451,9 @@ def _format_failure_banner(
 
 
 # pylint: disable=redefined-outer-name
-@pytest.mark.parametrize("scenario", JOURNEY_SCENARIOS, ids=lambda s: s.id)
+@pytest.mark.parametrize(
+    "scenario", _SCHEDULED_JOURNEY_SCENARIOS, ids=lambda s: s.id
+)
 def test_journey_capture_is_reproducible(
     browser: Browser,
     server_url: str,

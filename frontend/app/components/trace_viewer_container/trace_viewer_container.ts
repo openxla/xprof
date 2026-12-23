@@ -271,6 +271,13 @@ interface ParsedBoxSelectionPayload {
   anchor: RegionAnnotationAnchor | null;
 }
 
+function preferFinite(
+  preferred: number | undefined,
+  fallback: unknown,
+): unknown {
+  return Number.isFinite(preferred) ? preferred : fallback;
+}
+
 /**
  * Parses an `events_selected_data` JSON payload once, identifying whether it
  * came from a Select-mode box selection (carrying `metrics`, `rawEvents`, or
@@ -279,6 +286,9 @@ interface ParsedBoxSelectionPayload {
  */
 function parseSelectModeBoxSelection(
   dataString?: string,
+  bounds?: Readonly<
+    Pick<EventsSelectedEventDetail, 'selectionStartUs' | 'selectionExtentUs'>
+  >,
 ): ParsedBoxSelectionPayload {
   if (!dataString) return {isBoxSelection: false, anchor: null};
   try {
@@ -292,8 +302,14 @@ function parseSelectModeBoxSelection(
     if (!isBoxSelection) {
       return {isBoxSelection: false, anchor: null};
     }
-    const startUs = obj['selectionStartUs'];
-    const extentUs = obj['selectionExtentUs'];
+    const startUs = preferFinite(
+      bounds?.selectionStartUs,
+      obj['selectionStartUs'],
+    );
+    const extentUs = preferFinite(
+      bounds?.selectionExtentUs,
+      obj['selectionExtentUs'],
+    );
     if (
       typeof startUs !== 'number' ||
       !Number.isFinite(startUs) ||
@@ -425,6 +441,8 @@ export const EVENTS_SELECTED_EVENT_NAME = 'events_selected';
 export declare interface EventsSelectedEventDetail {
   // tslint:disable-next-line:enforce-name-casing
   events_selected_data: string;
+  selectionStartUs?: number;
+  selectionExtentUs?: number;
 }
 
 // Type guard for the 'EventsSelected' custom event.
@@ -1620,12 +1638,19 @@ export class TraceViewerContainer
     app.setBookmarkLabels?.(bookmarkTimes, bookmarkLabels);
   }
 
-  protected commitCanvasLabelEdit(): void {
+  protected commitCanvasLabelEdit(options?: {
+    readonly keepOpenOnFailure?: boolean;
+  }): void {
+    const keepOpenOnFailure = options?.keepOpenOnFailure ?? false;
     this.clearCanvasLabelEditorFocusTimer();
     const editor = this.canvasLabelEditor;
     if (!editor) return;
     this.canvasLabelEditor = null;
-    if (this.rightSidePanelEnabled && this.commentsSessionId) {
+    if (
+      this.rightSidePanelEnabled &&
+      this.commentsSessionId &&
+      this.isCanvasAnchorActiveFn(editor.anchor)
+    ) {
       const result = updateCanvasAnnotationNoteWithResult(
         this.commentsSessionId,
         editor.anchor,
@@ -1643,7 +1668,9 @@ export class TraceViewerContainer
             /* saveFailed= */ true,
           );
         }
-        this.canvasLabelEditor = {...editor, saveFailed: true};
+        if (keepOpenOnFailure) {
+          this.canvasLabelEditor = {...editor, saveFailed: true};
+        }
         this.cdRef.markForCheck();
         return;
       }
@@ -1677,7 +1704,7 @@ export class TraceViewerContainer
     if (event.key === 'Enter' && !event.shiftKey) {
       event.preventDefault();
       event.stopPropagation();
-      this.commitCanvasLabelEdit();
+      this.commitCanvasLabelEdit({keepOpenOnFailure: true});
     } else if (event.key === 'Escape') {
       event.preventDefault();
       event.stopPropagation();
@@ -1687,6 +1714,31 @@ export class TraceViewerContainer
 
   private get isAnnotationsStorageActive(): boolean {
     return this.rightSidePanelEnabled && Boolean(this.commentsSessionId);
+  }
+
+  /**
+   * Returns whether Annotations panel mutations may synchronize with the v2
+   * canvas and unified undo stack.
+   *
+   * After `commentsSessionId` changes, `ngOnChanges` clears
+   * `restoredAnnotationsSessionId` while the canvas still displays the outgoing
+   * session's overlays until `restoreCanvasAnnotations()` runs on the next
+   * `IDLE`/`STREAMING_DATA` update. Both guards are required:
+   * `!canvasShowsPreviousSession` blocks writes while an outgoing trace canvas
+   * is still mounted, and `restoredAnnotationsSessionId === commentsSessionId`
+   * blocks writes until overlays for the active session have been restored.
+   * Canvas-side listeners (`selectedTimeRangesChangedEventListener`,
+   * `bookmarksChangedEventListener`) intentionally check only
+   * `!canvasShowsPreviousSession` (and gate persistence in
+   * `recordCanvasOverlaySync`) so canvas-only undo keeps working when the right
+   * side panel is disabled.
+   */
+  private get canSyncAnnotationsWithCanvas(): boolean {
+    return (
+      this.isAnnotationsStorageActive &&
+      !this.canvasShowsPreviousSession &&
+      this.restoredAnnotationsSessionId === this.commentsSessionId
+    );
   }
 
   private resetTraceUndoState(): void {
@@ -1731,6 +1783,7 @@ export class TraceViewerContainer
 
   /** Removes the matching canvas primitive when deleted from the Annotations panel. */
   onDeleteAnnotation(anchor: AnnotationAnchor): void {
+    if (!this.canSyncAnnotationsWithCanvas) return;
     const app = this.traceViewerModule?.application?.instance();
     if (!app) return;
     this.withCanvasSyncSuppressed(() => {
@@ -1744,9 +1797,8 @@ export class TraceViewerContainer
 
   /** Records user-initiated Annotations panel edits in the unified undo stack. */
   onCommentsChanged(event: CommentsChangeEvent): void {
-    if (!this.useTraceViewerV2 || !this.isAnnotationsStorageActive) {
-      return;
-    }
+    this.cancelCanvasLabelEdit();
+    if (!this.useTraceViewerV2 || !this.canSyncAnnotationsWithCanvas) return;
     const before = {
       ranges: this.currentCanvasRanges,
       bookmarks: this.currentCanvasBookmarks,
@@ -1758,7 +1810,6 @@ export class TraceViewerContainer
       {...before, threads: event.previous},
       {...after, threads: event.current},
     );
-    this.cancelCanvasLabelEdit();
     this.syncCanvasAnnotationLabels(event.current);
   }
 
@@ -1860,6 +1911,7 @@ export class TraceViewerContainer
     readonly anchor: AnnotationAnchor;
     readonly resolved: boolean;
   }): void {
+    if (!this.canSyncAnnotationsWithCanvas) return;
     const app = this.traceViewerModule?.application?.instance();
     if (!app) return;
     const {anchor, resolved} = event;
@@ -1929,6 +1981,11 @@ export class TraceViewerContainer
   @Input() rightSidePanelEnabled = false;
   /** Whether to show the one-time onboarding tour for newly enabled features. */
   @Input() enableFeatureOnboarding = false;
+  /**
+   * Temporarily suppresses the onboarding tour overlay (for example, while a
+   * host Settings dialog is open) without unmounting the toolbar tour button.
+   */
+  @Input() suppressFeatureOnboarding = false;
   /** Whether the host can resolve HLO operands and consumers via Graph Viewer. */
   @Input() hloDependencyArrowsAvailable = true;
   /** Whether the host provides a settings dialog step in the tour. */
@@ -2476,11 +2533,7 @@ export class TraceViewerContainer
       }
     }
     if (changes['useTraceViewerV2'] && !this.useTraceViewerV2) {
-      if (this.showFeatureOnboarding) {
-        this.hasTriggeredFeatureOnboarding = false;
-      }
-      this.showFeatureOnboarding = false;
-      this.isReplayOnboarding = false;
+      this.pauseFeatureOnboarding();
       this.hasReachedIdle = false;
       this.cancelCanvasLabelEdit();
       this.resumeTourAfterSettings = false;
@@ -2489,15 +2542,19 @@ export class TraceViewerContainer
       changes['enableFeatureOnboarding'] &&
       !this.enableFeatureOnboarding
     ) {
-      // Hosts bind `[enableFeatureOnboarding]="!settingsDialogRef"` while
-      // Settings is open, so keep `resumeTourAfterSettings` intact.
-      if (this.showFeatureOnboarding) {
-        this.hasTriggeredFeatureOnboarding = false;
-      }
-      this.showFeatureOnboarding = false;
-      this.isReplayOnboarding = false;
+      this.pauseFeatureOnboarding();
+      this.resumeTourAfterSettings = false;
+      this.pendingReplayResumeSteps = null;
     } else if (
-      (changes['enableFeatureOnboarding'] && this.enableFeatureOnboarding) ||
+      changes['suppressFeatureOnboarding'] &&
+      this.suppressFeatureOnboarding
+    ) {
+      // Keep `resumeTourAfterSettings` and `pendingReplayResumeSteps` intact
+      // during transient suppression (e.g. while Settings is open).
+      this.pauseFeatureOnboarding();
+    } else if (
+      changes['enableFeatureOnboarding'] ||
+      changes['suppressFeatureOnboarding'] ||
       isEnteringV2 ||
       (arrowsChanged && this.hloDependencyArrowsAvailable)
     ) {
@@ -2747,14 +2804,10 @@ export class TraceViewerContainer
 
   private handleV2KeyDown(event: KeyboardEvent): void {
     if (isEditableKeyboardEventTarget(event)) return;
+    const isSettingsShortcut =
+      event.key === ';' && !event.ctrlKey && !event.metaKey && !event.altKey;
     if (this.showFeatureOnboarding) {
-      if (
-        event.key === ';' &&
-        !event.ctrlKey &&
-        !event.metaKey &&
-        !event.altKey &&
-        !this.hasOpenModalDialog()
-      ) {
+      if (isSettingsShortcut && !this.hasOpenModalDialog()) {
         this.toggleSettings.emit();
         event.preventDefault();
       } else {
@@ -2808,7 +2861,7 @@ export class TraceViewerContainer
     ) {
       this.timelinePlayer.togglePlay();
       event.preventDefault();
-    } else if (event.key === ';') {
+    } else if (isSettingsShortcut) {
       this.toggleSettings.emit();
       event.preventDefault();
     }
@@ -3002,6 +3055,15 @@ export class TraceViewerContainer
     if (!result.saved) return;
     this.applySavedAnnotationThreads(result.threads);
   }
+  private cancelCanvasLabelEditIfAnchorInactive(): void {
+    if (
+      this.canvasLabelEditor &&
+      !this.isCanvasAnchorActiveFn(this.canvasLabelEditor.anchor)
+    ) {
+      this.cancelCanvasLabelEdit();
+    }
+  }
+
   private readonly selectedTimeRangesChangedEventListener = (e: Event) => {
     if (
       this.suppressCanvasSyncEvent ||
@@ -3015,6 +3077,7 @@ export class TraceViewerContainer
     const beforeBookmarks = this.currentCanvasBookmarks;
     const nextRanges = e.detail.ranges.map(normalizeCanvasTimeRange);
     this.currentCanvasRanges = nextRanges;
+    this.cancelCanvasLabelEditIfAnchorInactive();
 
     this.recordCanvasOverlaySync(
       {ranges: beforeRanges, bookmarks: beforeBookmarks},
@@ -3046,6 +3109,7 @@ export class TraceViewerContainer
       e.detail.bookmarks.map((b) => b.timeUs),
     );
     this.currentCanvasBookmarks = nextBookmarks;
+    this.cancelCanvasLabelEditIfAnchorInactive();
 
     this.recordCanvasOverlaySync(
       {ranges: beforeRanges, bookmarks: beforeBookmarks},
@@ -3062,10 +3126,7 @@ export class TraceViewerContainer
   private readonly editAnnotationLabelEventListener = (e: Event) => {
     if (
       !this.useTraceViewerV2 ||
-      !this.rightSidePanelEnabled ||
-      !this.commentsSessionId ||
-      this.canvasShowsPreviousSession ||
-      this.restoredAnnotationsSessionId !== this.commentsSessionId ||
+      !this.canSyncAnnotationsWithCanvas ||
       !isEditAnnotationLabelEvent(e)
     ) {
       return;
@@ -3179,6 +3240,7 @@ export class TraceViewerContainer
     if (isEventsSelectedEvent(e)) {
       const boxSelection = parseSelectModeBoxSelection(
         e.detail.events_selected_data,
+        e.detail,
       );
       if (boxSelection.isBoxSelection) {
         this.hasSelectedEvent = false;
@@ -3329,6 +3391,19 @@ export class TraceViewerContainer
     this.onSearchEvent('');
   }
 
+  /** Returns whether the onboarding overlay is allowed to display. */
+  protected get isFeatureOnboardingActive(): boolean {
+    return this.enableFeatureOnboarding && !this.suppressFeatureOnboarding;
+  }
+
+  private pauseFeatureOnboarding(): void {
+    if (this.showFeatureOnboarding) {
+      this.hasTriggeredFeatureOnboarding = false;
+    }
+    this.showFeatureOnboarding = false;
+    this.isReplayOnboarding = false;
+  }
+
   private hasRemainingOnboardingSteps(): boolean {
     return Boolean(
       this.featureOnboardingTour && !this.featureOnboardingTour.isLast,
@@ -3336,6 +3411,7 @@ export class TraceViewerContainer
   }
 
   replayFeatureOnboarding(): void {
+    if (!this.isFeatureOnboardingActive) return;
     this.onboardingSteps = this.buildEnabledOnboardingSteps();
     if (this.onboardingSteps.length === 0) return;
     // Exit fullscreen first so sibling header targets (e.g. Settings button)
@@ -3460,7 +3536,7 @@ export class TraceViewerContainer
     if (
       !this.showFeatureOnboarding ||
       !this.useTraceViewerV2 ||
-      !this.enableFeatureOnboarding
+      !this.isFeatureOnboardingActive
     ) {
       // Rebuild from live inputs once the tour starts (e.g. after switching
       // from v1 to v2 or populating `commentsSessionId`).
@@ -3484,7 +3560,7 @@ export class TraceViewerContainer
       !this.hasReachedIdle ||
       this.traceViewerV2LoadingStatus !== TraceViewerV2LoadingStatus.IDLE ||
       !this.useTraceViewerV2 ||
-      !this.enableFeatureOnboarding ||
+      !this.isFeatureOnboardingActive ||
       this.hasTriggeredFeatureOnboarding ||
       hasOpenOverlayDialog(this.el.nativeElement, /* includeMenus= */ true)
     ) {
@@ -3583,10 +3659,16 @@ export class TraceViewerContainer
     if (this.readFeatureFlag('enable_track_management')) {
       steps.push({
         id: 'track_management',
+        version: 2,
         eyebrow: 'Track Controls',
         isNew: true,
-        title: 'Expand/Collapse All & Track Controls',
-        body: 'Use the ALL header at the top to expand or collapse all processes, and drag the column divider to resize track names. Hover any process row to pin, hide, or drag to reorder it.',
+        title: 'Track Column & Controls',
+        body: 'Inspect and organize tracks directly from the left track-name column:',
+        details: [
+          'Drag the column divider to resize track names.',
+          'Click a track label (or right-click an expandable track) to copy its name.',
+          'Use the ALL header to expand or collapse all processes, and hover a process row to pin, hide, or drag to reorder it.',
+        ],
         placement: 'right',
         targetSelector: '.canvas-container canvas, canvas',
         spotlightRegion: 'left-labels',
@@ -3644,6 +3726,7 @@ export class TraceViewerContainer
   }
 
   blurActiveElement(event?: MouseEvent): void {
+    const dismissFailedEditor = this.canvasLabelEditor?.saveFailed === true;
     const el = document.activeElement;
     if (
       (el instanceof HTMLElement || el instanceof SVGElement) &&
@@ -3657,6 +3740,9 @@ export class TraceViewerContainer
       if (selection && !selection.isCollapsed) {
         selection.removeAllRanges();
       }
+    }
+    if (dismissFailedEditor) {
+      this.cancelCanvasLabelEdit();
     }
   }
 

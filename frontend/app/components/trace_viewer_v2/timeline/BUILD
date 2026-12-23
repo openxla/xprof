@@ -224,6 +224,7 @@ cc_test(
         ":timeline",
         ":timeline_test_fixture",
         "@com_github_nlohmann_json//:json",
+        "@com_google_absl//absl/algorithm:container",
         "@com_google_absl//absl/container:flat_hash_map",
         "@com_google_absl//absl/strings",
         "@com_google_absl//absl/time",

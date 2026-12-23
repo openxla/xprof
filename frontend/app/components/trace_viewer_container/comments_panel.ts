@@ -1135,6 +1135,7 @@ export class CommentsPanel {
     computation: () => '',
   });
   private editOriginalText = '';
+  private editOriginalResolved = false;
 
   protected readonly openCount = computed(
     () => this.comments().filter((c) => !c.resolved).length,
@@ -1208,10 +1209,12 @@ export class CommentsPanel {
       const editId = this.editingId();
       if (editId !== undefined) {
         const edited = current.find((c) => c.id === editId);
-        if (!edited || edited.text !== this.editOriginalText) {
-          this.editingId.set(undefined);
-          this.editText.set('');
-          this.editOriginalText = '';
+        if (
+          !edited ||
+          edited.text !== this.editOriginalText ||
+          edited.resolved !== this.editOriginalResolved
+        ) {
+          this.cancelEditNote();
         }
       }
     });
@@ -1422,6 +1425,7 @@ export class CommentsPanel {
     this.editingId.set(thread.id);
     this.editText.set(thread.text);
     this.editOriginalText = thread.text;
+    this.editOriginalResolved = thread.resolved;
     afterNextRender(
       () => {
         const inputEl =
@@ -1439,6 +1443,7 @@ export class CommentsPanel {
     this.editingId.set(undefined);
     this.editText.set('');
     this.editOriginalText = '';
+    this.editOriginalResolved = false;
     if (restoreFocusThreadId !== undefined) {
       this.focusEditButton(restoreFocusThreadId);
     }

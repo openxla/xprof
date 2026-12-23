@@ -21,6 +21,7 @@
 
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
+#include "absl/algorithm/container.h"
 #include "absl/container/flat_hash_map.h"
 #include "absl/strings/match.h"
 #include "absl/strings/str_cat.h"
@@ -6669,6 +6670,210 @@ TEST_F(RealTimelineImGuiFixture,
   EXPECT_DOUBLE_EQ(timeline_.visible_range_target().center(), 150.0);
 }
 
+void ConfigureWindowedCounterRevealState(Timeline& timeline) {
+  timeline.set_incremental_fetch_enabled(true);
+  timeline.set_full_trace_loaded(false);
+  timeline.set_is_incremental_loading(false);
+  timeline.set_data_time_range({0.0, 1000.0});
+  timeline.SetVisibleRange({0.0, 100.0});
+  timeline.set_last_fetch_request_range({0.0, 300.0});
+  timeline.SetTimelineData(MakeCounterRevealData(/*late_value=*/1.0));
+}
+
+TEST_F(RealTimelineImGuiFixture, RevealCounterSampleRetriesAfterFailedFetch) {
+  ConfigureWindowedCounterRevealState(timeline_);
+  int fetch_count = 0;
+  timeline_.set_event_callback([&](absl::string_view type, const EventData&) {
+    if (type == kFetchData) ++fetch_count;
+  });
+
+  ASSERT_TRUE(timeline_.RevealCounterSample("Usage", 800.0));
+  timeline_.MaybeRequestData();
+  ASSERT_EQ(fetch_count, 1);
+  timeline_.FailPendingRefetch();
+  // Still suppressed before an explicit retry.
+  timeline_.MaybeRequestData();
+  EXPECT_EQ(fetch_count, 1);
+
+  ASSERT_TRUE(timeline_.RevealCounterSample("Usage", 800.0));
+  timeline_.MaybeRequestData();
+  EXPECT_EQ(fetch_count, 2);
+}
+
+TEST_F(RealTimelineImGuiFixture, ManualPanCancelsPendingCounterReveal) {
+  ConfigureWindowedCounterRevealState(timeline_);
+  SimulateFrame();
+  int select_count = 0;
+  timeline_.set_event_callback([&](absl::string_view type, const EventData&) {
+    if (type == kEventSelected) ++select_count;
+  });
+
+  ASSERT_TRUE(timeline_.RevealCounterSample("Usage", 800.0));
+  timeline_.Pan(-50.0f, /*warn_at_boundary=*/false);
+  const TimeRange panned_range = timeline_.visible_range_target();
+
+  timeline_.set_last_fetch_request_range({700.0, 900.0});
+  timeline_.SetTimelineData(MakeCounterRevealData(/*late_value=*/5.0));
+  EXPECT_EQ(select_count, 0);
+  EXPECT_EQ(timeline_.visible_range_target(), panned_range);
+}
+
+TEST_F(RealTimelineImGuiFixture, ManualZoomCancelsPendingCounterReveal) {
+  ConfigureWindowedCounterRevealState(timeline_);
+  SimulateFrame();
+  int select_count = 0;
+  timeline_.set_event_callback([&](absl::string_view type, const EventData&) {
+    if (type == kEventSelected) ++select_count;
+  });
+
+  ASSERT_TRUE(timeline_.RevealCounterSample("Usage", 800.0));
+  timeline_.zoom_for_test(2.0f, 750.0);
+  const TimeRange zoomed_range = timeline_.visible_range_target();
+
+  timeline_.set_last_fetch_request_range({700.0, 900.0});
+  timeline_.SetTimelineData(MakeCounterRevealData(/*late_value=*/5.0));
+  EXPECT_EQ(select_count, 0);
+  EXPECT_EQ(timeline_.visible_range_target(), zoomed_range);
+}
+
+TEST_F(RealTimelineImGuiFixture, ResetViewCancelsPendingCounterReveal) {
+  ConfigureWindowedCounterRevealState(timeline_);
+  SimulateFrame();
+  int select_count = 0;
+  timeline_.set_event_callback([&](absl::string_view type, const EventData&) {
+    if (type == kEventSelected) ++select_count;
+  });
+
+  ASSERT_TRUE(timeline_.RevealCounterSample("Usage", 800.0));
+  ImGui::GetIO().AddKeyEvent(ImGuiKey_0, true);
+  SimulateFrame();
+  ImGui::GetIO().AddKeyEvent(ImGuiKey_0, false);
+  const TimeRange reset_range = timeline_.visible_range_target();
+  ASSERT_EQ(reset_range, (TimeRange{0.0, 1000.0}));
+
+  timeline_.set_last_fetch_request_range({700.0, 900.0});
+  timeline_.SetTimelineData(MakeCounterRevealData(/*late_value=*/5.0));
+  EXPECT_EQ(select_count, 0);
+  EXPECT_EQ(timeline_.visible_range_target(), reset_range);
+}
+
+TEST_F(RealTimelineImGuiFixture,
+       ResetViewWithEmptyDataRangeDoesNotEmitViewportChanged) {
+  timeline_.set_data_time_range(TimeRange::Zero());
+  int viewport_changed_count = 0;
+  timeline_.set_event_callback([&](absl::string_view type, const EventData&) {
+    if (type == kViewportChanged) ++viewport_changed_count;
+  });
+
+  timeline_.ResetView();
+  EXPECT_EQ(viewport_changed_count, 0);
+}
+
+TEST_F(RealTimelineImGuiFixture, ShowTimeRangeCancelsPendingCounterReveal) {
+  ConfigureWindowedCounterRevealState(timeline_);
+  SimulateFrame();
+  int select_count = 0;
+  timeline_.set_event_callback([&](absl::string_view type, const EventData&) {
+    if (type == kEventSelected) ++select_count;
+  });
+
+  ASSERT_TRUE(timeline_.RevealCounterSample("Usage", 800.0));
+  timeline_.ShowTimeRange({100.0, 200.0});
+  const TimeRange shown_range = timeline_.visible_range_target();
+
+  timeline_.set_last_fetch_request_range({700.0, 900.0});
+  timeline_.SetTimelineData(MakeCounterRevealData(/*late_value=*/5.0));
+  EXPECT_EQ(select_count, 0);
+  EXPECT_EQ(timeline_.visible_range_target(), shown_range);
+}
+
+TEST_F(RealTimelineImGuiFixture,
+       FocusUserTimeRangeCancelsPendingCounterReveal) {
+  ConfigureWindowedCounterRevealState(timeline_);
+  SimulateFrame();
+  int select_count = 0;
+  timeline_.set_event_callback([&](absl::string_view type, const EventData&) {
+    if (type == kEventSelected) ++select_count;
+  });
+
+  ASSERT_TRUE(timeline_.RevealCounterSample("Usage", 800.0));
+  timeline_.FocusUserTimeRange({100.0, 200.0});
+  const TimeRange focused_range = timeline_.visible_range_target();
+
+  timeline_.set_last_fetch_request_range({700.0, 900.0});
+  timeline_.SetTimelineData(MakeCounterRevealData(/*late_value=*/5.0));
+  EXPECT_EQ(select_count, 0);
+  EXPECT_EQ(timeline_.visible_range_target(), focused_range);
+}
+
+TEST_F(RealTimelineImGuiFixture, SmallWheelDriftKeepsPendingCounterReveal) {
+  ConfigureWindowedCounterRevealState(timeline_);
+  SimulateFrame();
+  int select_count = 0;
+  timeline_.set_event_callback([&](absl::string_view type, const EventData&) {
+    if (type == kEventSelected) ++select_count;
+  });
+
+  ASSERT_TRUE(timeline_.RevealCounterSample("Usage", 800.0));
+  const TimeRange before_wheel = timeline_.visible_range_target();
+  // Tiny horizontal drift during vertical scrolling keeps 800.0 in view, so
+  // the deferred reveal still resolves once data arrives.
+  ImGui::GetIO().AddMouseWheelEvent(0.5f, 2.0f);
+  SimulateFrame();
+  ASSERT_NE(timeline_.visible_range_target(), before_wheel);
+  ASSERT_TRUE(timeline_.visible_range_target().Contains({800.0, 800.0}));
+
+  timeline_.set_last_fetch_request_range({700.0, 900.0});
+  timeline_.SetTimelineData(MakeCounterRevealData(/*late_value=*/5.0));
+  EXPECT_EQ(select_count, 1);
+}
+
+TEST_F(RealTimelineImGuiFixture,
+       LargeWheelPanMovingTargetOutOfViewCancelsPendingCounterReveal) {
+  ConfigureWindowedCounterRevealState(timeline_);
+  SimulateFrame();
+  int select_count = 0;
+  timeline_.set_event_callback([&](absl::string_view type, const EventData&) {
+    if (type == kEventSelected) ++select_count;
+  });
+
+  ASSERT_TRUE(timeline_.RevealCounterSample("Usage", 800.0));
+  ImGui::GetIO().AddMouseWheelEvent(-1500.0f, 0.0f);
+  SimulateFrame();
+  const TimeRange panned_range = timeline_.visible_range_target();
+  ASSERT_FALSE(panned_range.Contains({800.0, 800.0}));
+
+  timeline_.set_last_fetch_request_range({700.0, 900.0});
+  timeline_.SetTimelineData(MakeCounterRevealData(/*late_value=*/5.0));
+  EXPECT_EQ(select_count, 0);
+  EXPECT_EQ(timeline_.visible_range_target(), panned_range);
+}
+
+TEST_F(RealTimelineImGuiFixture, ShiftWheelPanCancelsPendingCounterReveal) {
+  ConfigureWindowedCounterRevealState(timeline_);
+  SimulateFrame();
+  int select_count = 0;
+  timeline_.set_event_callback([&](absl::string_view type, const EventData&) {
+    if (type == kEventSelected) ++select_count;
+  });
+
+  ASSERT_TRUE(timeline_.RevealCounterSample("Usage", 800.0));
+  const TimeRange before_wheel = timeline_.visible_range_target();
+  ImGuiIO& io = ImGui::GetIO();
+  io.AddKeyEvent(ImGuiMod_Shift, true);
+  io.AddMouseWheelEvent(0.0f, 1.0f);
+  SimulateFrame();
+  io.AddKeyEvent(ImGuiMod_Shift, false);
+  const TimeRange panned_range = timeline_.visible_range_target();
+  ASSERT_NE(panned_range, before_wheel);
+  ASSERT_TRUE(panned_range.Contains({800.0, 800.0}));
+
+  timeline_.set_last_fetch_request_range({700.0, 900.0});
+  timeline_.SetTimelineData(MakeCounterRevealData(/*late_value=*/5.0));
+  EXPECT_EQ(select_count, 0);
+  EXPECT_EQ(timeline_.visible_range_target(), panned_range);
+}
+
 TEST_F(RealTimelineImGuiFixture,
        RevealCounterSampleRefocusesOnceAfterInitialUrlWindowIsApplied) {
   timeline_.set_incremental_fetch_enabled(true);
@@ -12129,6 +12334,58 @@ TEST_F(TimelineDragSelectionTest,
   EXPECT_EQ(total_instructions, 1);
 }
 
+TEST_F(TimelineDragSelectionTest, SelectModeEmitsFullPrecisionSelectionBounds) {
+  timeline_.set_data_time_range({0.0, 100.0});
+  // Narrow window so pixel drags span sub-100 ns intervals.
+  timeline_.SetVisibleRange({10.0, 10.1});
+  SimulateFrame();
+  timeline_.set_mouse_mode(MouseMode::kSelect);
+
+  FlameChartTimelineData data;
+  data.groups = {{.type = Group::Type::kFlame,
+                  .name = "Work",
+                  .start_level = 0,
+                  .nesting_level = kThreadNestingLevel,
+                  .expanded = true}};
+  AddEvents(data, {{.start = 10.0, .dur = 0.1, .level = 0}});
+  data.level_offsets = {0, 1};
+  data.level_event_indices = {0};
+  timeline_.SetTimelineData(std::move(data));
+  SimulateFrame();
+
+  std::optional<double> emitted_start;
+  std::optional<double> emitted_extent;
+  timeline_.set_event_callback(
+      [&](absl::string_view event_type, const EventData& ev_data) {
+        if (event_type != kEventsSelected) return;
+        if (auto it = ev_data.find(std::string(kEventsSelectedStartUs));
+            it != ev_data.end()) {
+          emitted_start = std::any_cast<double>(it->second);
+        }
+        if (auto it = ev_data.find(std::string(kEventsSelectedExtentUs));
+            it != ev_data.end()) {
+          emitted_extent = std::any_cast<double>(it->second);
+        }
+      });
+
+  ImGuiIO& io = ImGui::GetIO();
+  io.MousePos = ImVec2(GetTimelineStartX() + 10.0f, kFirstEventY);
+  SimulateFrame();
+  io.AddMouseButtonEvent(0, true);
+  SimulateFrame();
+  io.MousePos = ImVec2(GetTimelineStartX() + 40.0f, kFirstEventY);
+  SimulateFrame();
+  io.AddMouseButtonEvent(0, false);
+  SimulateFrame();
+
+  ASSERT_TRUE(emitted_start.has_value());
+  ASSERT_TRUE(emitted_extent.has_value());
+  EXPECT_GT(*emitted_start, 10.0);
+  EXPECT_LT(*emitted_start, 10.1);
+  EXPECT_GT(*emitted_extent, 0.0);
+  EXPECT_LT(*emitted_extent, 0.05);
+}
+
 // =============================================================================
 // Fixture: TimelineImGuiFixture
 // =============================================================================
@@ -14606,6 +14863,116 @@ TEST_F(TimelineClickOrDragTest, UpwardClickJitterDoesNotZoomIn) {
   EXPECT_EQ(timeline_.selected_event_index(), 0);
 }
 
+class TimelineSelectionReloadTest : public TimelineClickOrDragTest {
+ protected:
+  void SetUp() override {
+    TimelineClickOrDragTest::SetUp();
+    timeline_.set_data_time_range({0.0, 1000.0});
+    timeline_.SetVisibleRange({0.0, 165.5});  // 10 px per microsecond.
+    timeline_.set_event_callback(
+        [this](absl::string_view type, const EventData& data) {
+          if (type == kEventSelected) {
+            selections_.emplace_back(
+                std::any_cast<int>(data.at(std::string(kEventSelectedIndex))),
+                data.contains(kEventSelectedIsCounter));
+          }
+        });
+  }
+
+  void SetCounterStartingAt(Microseconds start) {
+    FlameChartTimelineData data;
+    data.groups.push_back(
+        {.type = Group::Type::kCounter, .name = "Usage", .expanded = true});
+    CounterData& counter = data.counter_data_by_group_index[0];
+    counter.timestamps = {start, start + 10.0};
+    counter.values = {1.0, 2.0};
+    counter.min_value = 1.0;
+    counter.max_value = 2.0;
+    timeline_.SetTimelineData(std::move(data));
+  }
+
+  // Both counter selections and dismissals use index -1; only the former
+  // carry the isCounter flag.
+  std::vector<std::pair<int, bool>> selections_;
+};
+
+TEST_F(TimelineSelectionReloadTest, EmptyClickDismissesUnloadedCounterOnce) {
+  SetCounterStartingAt(10.0);
+  Click({TimeToX(15.0), kFirstEventY});
+  SetCounterStartingAt(80.0);
+  ASSERT_THAT(selections_, ElementsAre(Pair(-1, true)));
+
+  Click({TimeToX(15.0), 300.0f});
+  EXPECT_THAT(selections_, ElementsAre(Pair(-1, true), Pair(-1, false)));
+  Click({TimeToX(15.0), 300.0f});
+  EXPECT_EQ(selections_.size(), 2);
+}
+
+TEST_F(TimelineSelectionReloadTest, EmptyClickDismissesUnloadedFlameEvent) {
+  SetThreadWithEvent(/*start=*/10.0, /*duration=*/10.0);
+  Click({TimeToX(15.0), kFirstEventY});
+  SetThreadWithEvent(/*start=*/80.0, /*duration=*/10.0);
+  ASSERT_THAT(selections_, ElementsAre(Pair(0, false)));
+
+  Click({TimeToX(15.0), 300.0f});
+
+  EXPECT_THAT(selections_, ElementsAre(Pair(0, false), Pair(-1, false)));
+}
+
+TEST_F(TimelineSelectionReloadTest, EmptyClickDismissesAfterOverviewRestore) {
+  SetThreadWithEvent(/*start=*/80.0, /*duration=*/10.0);
+  timeline_.MarkCurrentDataAsFullOverview();
+  timeline_.PrepareForFilteredRefetch();
+  SetThreadWithEvent(/*start=*/10.0, /*duration=*/10.0);
+  Click({TimeToX(15.0), kFirstEventY});
+  ASSERT_TRUE(timeline_.RestoreSavedFullOverview());
+  ASSERT_THAT(selections_, ElementsAre(Pair(0, false)));
+
+  Click({TimeToX(15.0), 300.0f});
+
+  EXPECT_THAT(selections_, ElementsAre(Pair(0, false), Pair(-1, false)));
+}
+
+TEST_F(TimelineSelectionReloadTest, EmptyClickDismissesCounterAfterRestore) {
+  SetThreadWithEvent(/*start=*/80.0, /*duration=*/10.0);
+  timeline_.MarkCurrentDataAsFullOverview();
+  timeline_.PrepareForFilteredRefetch();
+  SetCounterStartingAt(10.0);
+  Click({TimeToX(15.0), kFirstEventY});
+  ASSERT_TRUE(timeline_.RestoreSavedFullOverview());
+  ASSERT_THAT(selections_, ElementsAre(Pair(-1, true)));
+
+  Click({TimeToX(15.0), 300.0f});
+
+  EXPECT_THAT(selections_, ElementsAre(Pair(-1, true), Pair(-1, false)));
+}
+
+TEST_F(TimelineSelectionReloadTest, BoxSelectionSupersedesUnloadedSelection) {
+  SetThreadWithEvent(/*start=*/10.0, /*duration=*/10.0);
+  Click({TimeToX(15.0), kFirstEventY});
+  SetThreadWithEvent(/*start=*/80.0, /*duration=*/10.0);
+  timeline_.set_mouse_mode(MouseMode::kSelect);
+  PressMoveRelease({{TimeToX(75.0), kFirstEventY - 5.0f},
+                    {TimeToX(95.0), kFirstEventY + 5.0f}});
+  ASSERT_FALSE(timeline_.selected_event_indices_for_test().empty());
+  timeline_.set_mouse_mode(MouseMode::kPan);
+
+  Click({TimeToX(15.0), 300.0f});
+
+  EXPECT_THAT(selections_, ElementsAre(Pair(0, false)));
+}
+
+TEST_F(TimelineSelectionReloadTest, EmptyClickDoesNotDismissPreviousDataset) {
+  SetCounterStartingAt(10.0);
+  Click({TimeToX(15.0), kFirstEventY});
+  timeline_.ResetForNewDataset();
+  SetCounterStartingAt(80.0);
+
+  Click({TimeToX(15.0), 300.0f});
+
+  EXPECT_THAT(selections_, ElementsAre(Pair(-1, true)));
+}
+
 // Fixture for undoing user edits to selected time ranges.
 class TimelineTimeRangeUndoTest : public TimelineClickOrDragTest {
  protected:
@@ -15922,6 +16289,102 @@ class TimelineViewHistoryTest : public RealTimelineImGuiFixture {
   // "can go back" and "can go forward".
   std::vector<std::pair<bool, bool>> view_history_changes_;
 };
+
+TEST_F(TimelineViewHistoryTest, TreatsOneUlpDriftAtLargeOffsetAsSameView) {
+  constexpr double kBase = 1e15;
+  const double start = kBase;
+  const double end = kBase + 10.0;
+  timeline_.set_data_time_range({0.0, kBase + 100.0});
+  MoveToAndStay({start, end});
+  MoveToAndStay(
+      {std::nextafter(start, start + 1.0), std::nextafter(end, end + 1.0)});
+
+  EXPECT_FALSE(timeline_.GoToPreviousView());
+}
+
+TEST_F(TimelineViewHistoryTest,
+       TreatsOneUlpDriftAtMinZoomAndLargeOffsetAsSameView) {
+  constexpr double kBase = 1073741824.0;  // 2^30 us (~1074 s)
+  const double start = kBase;
+  const double end = kBase + kMinDurationMicros;
+  timeline_.set_data_time_range({0.0, kBase + 100.0});
+  MoveToAndStay({start, end});
+  MoveToAndStay(
+      {std::nextafter(start, start + 1.0), std::nextafter(end, end + 1.0)});
+
+  EXPECT_FALSE(timeline_.GoToPreviousView());
+}
+
+TEST_F(TimelineViewHistoryTest, RecordsPanBeyondFourUlpsAtLargeOffset) {
+  constexpr double kBase = 1e15;
+  // Adjacent doubles here are 0.125 us apart. A five-ULP pan is a new view.
+  timeline_.set_data_time_range({0.0, kBase + 100.0});
+  MoveToAndStay({kBase, kBase + 20.0});
+  MoveToAndStay({kBase + 0.625, kBase + 20.625});
+
+  ASSERT_TRUE(timeline_.GoToPreviousView());
+  ExpectViewTarget(kBase, kBase + 20.0);
+}
+
+TEST_F(TimelineViewHistoryTest, KeepsDisjointNarrowViewsAtLargeOffset) {
+  constexpr double kBase = 1e15;
+  timeline_.set_data_time_range({0.0, kBase + 100.0});
+  MoveToAndStay({kBase, kBase + 0.25});
+  MoveToAndStay({kBase + 0.375, kBase + 0.625});
+
+  ASSERT_TRUE(timeline_.GoToPreviousView());
+  EXPECT_EQ(timeline_.visible_range_target().start(), kBase);
+}
+
+TEST_F(TimelineViewHistoryTest, IgnoresBackAndForwardWhileDragging) {
+  timeline_.set_data_time_range({0.0, 100.0});
+  MoveToAndStay({0.0, 100.0});
+  MoveToAndStay({20.0, 40.0});
+  MoveToAndStay({60.0, 80.0});
+  ASSERT_TRUE(timeline_.GoToPreviousView());
+  SimulateFrame();
+  ASSERT_TRUE(timeline_.CanGoToPreviousView());
+  ASSERT_TRUE(timeline_.CanGoToNextView());
+
+  // Use Select mode so dragging does not pan `visible_range_target()` away
+  // from `{20.0, 40.0}`; `GoToNextView()` is blocked solely by the drag guard.
+  timeline_.set_mouse_mode(MouseMode::kSelect);
+  ImGuiIO& io = ImGui::GetIO();
+  io.MousePos = ImVec2(GetTimelineStartX() + 50.0f, kFirstEventY);
+  SimulateFrame();
+  io.AddMouseButtonEvent(0, true);
+  SimulateFrame();
+  io.MousePos = ImVec2(GetTimelineStartX() + 70.0f, kFirstEventY);
+  SimulateFrame();
+
+  EXPECT_FALSE(timeline_.GoToPreviousView());
+  EXPECT_FALSE(timeline_.GoToNextView());
+  PressWithAlt(ImGuiKey_LeftArrow);
+  PressWithAlt(ImGuiKey_RightArrow);
+  ExpectViewTarget(20.0, 40.0);
+  EXPECT_EQ(timeline_.get_bounds_notification_timer_for_test(), 0.0f);
+
+  io.AddKeyEvent(ImGuiKey_LeftArrow, false);
+  io.AddKeyEvent(ImGuiKey_RightArrow, false);
+  io.AddKeyEvent(ImGuiMod_Alt, false);
+  io.AddMouseButtonEvent(0, false);
+  SimulateFrame();
+
+  // Minimap drags must also ignore history navigation without showing a
+  // misleading "no earlier/later view" toast.
+  timeline_.set_minimap_dragging(true);
+  EXPECT_FALSE(timeline_.GoToPreviousView());
+  EXPECT_FALSE(timeline_.GoToNextView());
+  PressWithAlt(ImGuiKey_LeftArrow);
+  PressWithAlt(ImGuiKey_RightArrow);
+  ExpectViewTarget(20.0, 40.0);
+  EXPECT_EQ(timeline_.get_bounds_notification_timer_for_test(), 0.0f);
+  io.AddKeyEvent(ImGuiKey_LeftArrow, false);
+  io.AddKeyEvent(ImGuiKey_RightArrow, false);
+  io.AddKeyEvent(ImGuiMod_Alt, false);
+  timeline_.set_minimap_dragging(false);
+  SimulateFrame();
+}
 
 TEST_F(TimelineViewHistoryTest, GoToPreviousViewShowsViewUserStayedOn) {
   MoveToAndStay({0.0, 100.0});
@@ -22770,6 +23233,20 @@ std::vector<EventData> CaptureMinimapUpdates(Timeline& timeline,
   return updates;
 }
 
+// Returns a pointer into `updates` for the first lane's cell colors from the
+// first lanes+bins minimap update, or nullptr if no such update or lane exists.
+const std::vector<std::string>* FindFirstLaneCells(
+    const std::vector<EventData>& updates) {
+  const auto it = absl::c_find_if(updates, [](const EventData& u) {
+    return u.contains("lanes") && u.contains("bins");
+  });
+  if (it == updates.end()) return nullptr;
+  const auto& lanes =
+      std::any_cast<const std::vector<EventData>&>(it->at("lanes"));
+  if (lanes.empty()) return nullptr;
+  return &std::any_cast<const std::vector<std::string>&>(lanes[0].at("cells"));
+}
+
 // Formats an ImU32 color as the CSS `#rrggbb` string sent to the minimap.
 std::string CssHex(ImU32 color) {
   return absl::StrCat("#", absl::Hex(color & 0xFF, absl::kZeroPad2),
@@ -22906,19 +23383,106 @@ TEST(TimelineTest, MinimapStridedSamplingCoversOver4096EventsPerLevel) {
 
   const std::vector<EventData> updates =
       CaptureMinimapUpdates(timeline, std::move(data), {0.0, 205000.0});
-  ASSERT_FALSE(updates.empty());
-  const auto it = absl::c_find_if(updates, [](const EventData& u) {
-    return u.contains("lanes") && u.contains("bins");
-  });
-  ASSERT_NE(it, updates.end());
-  const auto& lanes =
-      std::any_cast<const std::vector<EventData>&>(it->at("lanes"));
-  ASSERT_FALSE(lanes.empty());
-  const auto& cells =
-      std::any_cast<const std::vector<std::string>&>(lanes[0].at("cells"));
-  ASSERT_FALSE(cells.empty());
+  const std::vector<std::string>* cells = FindFirstLaneCells(updates);
+  ASSERT_NE(cells, nullptr);
+  ASSERT_FALSE(cells->empty());
   // The last cell sits well inside the 200 ms tail span and must be non-empty.
-  EXPECT_FALSE(cells.back().empty());
+  EXPECT_FALSE(cells->back().empty());
+}
+
+TEST(TimelineTest, MinimapStridedSamplingClampsLevelWeightPerCell) {
+  // 320 lane cells over 102400 us => each cell is 320 us wide and each
+  // sampling bucket (> 4096 events) is 25 us wide.
+  constexpr double kCellWidth = 320.0;
+  constexpr double kTotalSpan = kCellWidth * 320.0;
+  ColorPalette palette = ColorPalette::Default();
+  ASSERT_TRUE(palette.SetTraceColors({0xff000000u, 0xffffffffu}).ok());
+  auto capture_with_level0 =
+      [&](std::vector<std::tuple<std::string, double, double>> level0) {
+        Timeline timeline(palette);
+        timeline.set_minimap_enabled(true);
+        FlameChartTimelineData data = BuildMinimapTestData(
+            {{.type = Group::Type::kFlame,
+              .name = "TPU:0",
+              .start_level = 0,
+              .nesting_level = 0,
+              .expanded = true}},
+            {std::move(level0), {{"full_b", 0.0, kCellWidth}}});
+        return CaptureMinimapUpdates(timeline, std::move(data),
+                                     {0.0, kTotalSpan});
+      };
+
+  // Bucket 0 samples 4096 events with weight 4096 * (1/16) = 256 us, and a
+  // second event adds 128 us in the same cell (384 us total). Clamping caps
+  // level 0 cumulatively at kCellWidth (320 us) to match full_b's 320 us.
+  std::vector<std::tuple<std::string, double, double>> dense;
+  dense.reserve(4097);
+  dense.push_back({"dense_a", 0.0, 1.0 / 16.0});
+  for (int i = 0; i < 4095; ++i) {
+    dense.push_back(
+        {"dense_a", 1.0 + static_cast<double>(i) / 256.0, 1.0 / 256.0});
+  }
+  dense.push_back({"dense_a", 25.0, 128.0});
+  const std::vector<EventData> strided_updates =
+      capture_with_level0(std::move(dense));
+  const std::vector<std::string>* strided_cells =
+      FindFirstLaneCells(strided_updates);
+  ASSERT_NE(strided_cells, nullptr);
+  ASSERT_FALSE(strided_cells->empty());
+
+  const std::vector<EventData> reference_updates =
+      capture_with_level0({{"dense_a", 0.0, kCellWidth}});
+  const std::vector<std::string>* reference_cells =
+      FindFirstLaneCells(reference_updates);
+  ASSERT_NE(reference_cells, nullptr);
+  ASSERT_FALSE(reference_cells->empty());
+
+  EXPECT_EQ(reference_cells->front(), "#808080ff");
+  EXPECT_EQ(strided_cells->front(), reference_cells->front());
+}
+
+TEST(TimelineTest, MinimapStridedSamplingScalesNarrowButNotWideScopeTiles) {
+  ColorPalette palette = ColorPalette::Default();
+  ASSERT_TRUE(palette.SetTraceColors({0xff000000u, 0xffffffffu}).ok());
+  Timeline timeline(palette);
+  timeline.set_minimap_enabled(true);
+  // 4099 events over 220000 us => ~53.71 us sampling bucket and 343.75 us
+  // scope resolution. The 4096 narrow_step events collapse into one sample
+  // (count 4096, weight 32 us) that merges with other_step (count 1, weight
+  // 32 us) into an equal black/white blend.
+  std::vector<std::tuple<std::string, double, double>> steps;
+  steps.reserve(4099);
+  for (int i = 0; i < 4096; ++i) {
+    steps.push_back(
+        {"narrow_step", static_cast<double>(i) / 128.0, 1.0 / 128.0});
+  }
+  steps.push_back({"other_step", 64.0, 32.0});
+  // Pair wide_step with a shorter event in the same sampling bucket so the
+  // sampler visits wide_step with stride 2; because wide_step exceeds
+  // scope_resolution, it stays unscaled (count == 1, omitted key).
+  steps.push_back({"wide_step", 10000.0, 200000.0});
+  steps.push_back({"inner_step", 10010.0, 10.0});
+  FlameChartTimelineData data =
+      BuildMinimapTestData({{.type = Group::Type::kFlame,
+                             .name = "Steps",
+                             .start_level = 0,
+                             .nesting_level = 0,
+                             .expanded = true}},
+                           {std::move(steps)});
+
+  const auto updates =
+      CaptureMinimapUpdates(timeline, std::move(data), {0.0, 220000.0});
+  const auto it = absl::c_find_if(
+      updates, [](const EventData& u) { return u.contains("regions"); });
+  ASSERT_NE(it, updates.end());
+  const auto& regions =
+      std::any_cast<const std::vector<EventData>&>(it->at("regions"));
+  ASSERT_EQ(regions.size(), 2u);
+  ASSERT_TRUE(regions[0].contains("count"));
+  EXPECT_EQ(std::any_cast<int>(regions[0].at("count")), 4097);
+  EXPECT_EQ(std::any_cast<std::string>(regions[0].at("color")), "#808080");
+  EXPECT_EQ(std::any_cast<std::string>(regions[1].at("name")), "wide_step");
+  EXPECT_FALSE(regions[1].contains("count"));
 }
 
 TEST(TimelineTest, MinimapKeepsOverviewOnEmptyZoomedRefetch) {
@@ -24679,6 +25243,40 @@ TEST_F(TrackReorderTest, DragProcessAboveAnotherMovesItWithItsThreads) {
   // The rows are laid out in the new order.
   EXPECT_LT(RowCenterY(3), RowCenterY(0));
   EXPECT_LT(RowCenterY(5), RowCenterY(0));
+}
+
+TEST_F(TrackReorderTest, IgnoresViewHistoryNavigationWhileDraggingTrack) {
+  absl::Time now = absl::UnixEpoch() + absl::Seconds(100);
+  timeline_.set_is_incremental_loading(false);
+  timeline_.set_clock_for_test([&]() { return now; });
+  timeline_.set_view_history_enabled(true);
+  Load(TwoProcessesData());
+  timeline_.set_data_time_range({0.0, 100.0});
+  auto visit = [&](TimeRange range) {
+    timeline_.SetVisibleRange(range, /*animate=*/false);
+    SimulateFrame();
+    now += absl::Seconds(1);
+    SimulateFrame();
+  };
+  visit({0.0, 100.0});
+  visit({20.0, 40.0});
+  visit({60.0, 80.0});
+  ASSERT_TRUE(timeline_.GoToPreviousView());
+  SimulateFrame();
+
+  PressHandleAndDragTo(3, HandleX(), RowCenterY(0) - 10.0f);
+  ASSERT_TRUE(timeline_.is_dragging_track());
+  EXPECT_FALSE(timeline_.GoToPreviousView());
+  EXPECT_FALSE(timeline_.GoToNextView());
+  ImGuiIO& io = ImGui::GetIO();
+  io.AddKeyEvent(ImGuiMod_Alt, true);
+  io.AddKeyEvent(ImGuiKey_LeftArrow, true);
+  SimulateFrame();
+  io.AddKeyEvent(ImGuiKey_LeftArrow, false);
+  io.AddKeyEvent(ImGuiMod_Alt, false);
+  EXPECT_EQ(timeline_.get_bounds_notification_timer_for_test(), 0.0f);
+
+  ReleaseMouse();
 }
 
 TEST_F(TrackReorderTest, DragThreadBelowItsSibling) {

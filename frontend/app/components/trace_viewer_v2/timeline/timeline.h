@@ -1128,6 +1128,12 @@ class Timeline {
   // Animates to `range` (clamped to the loaded data range, without extra
   // padding) and emits `kViewportChanged` so the host URL/state stays in sync.
   void ShowTimeRange(TimeRange range);
+  // Animates the visible range back to the full loaded data range and cancels
+  // any pending deferred counter reveal when data is loaded.
+  void ResetView();
+  // Cancels any pending deferred counter reveal and focuses `range` as a
+  // user-initiated navigation (such as locating an annotation).
+  void FocusUserTimeRange(const TimeRange& range);
   const TimeRange& visible_range() const { return *visible_range_; }
   const TimeRange& visible_range_target() const {
     return visible_range_.target();
@@ -2539,6 +2545,22 @@ class Timeline {
   void RestoreScrollAnchorForReload(
       const std::optional<ScrollAnchor>& fallback_anchor);
 
+  // Returns whether any canvas, minimap, or track-reorder drag is active.
+  bool IsAnyDragActive() const {
+    return is_dragging_ || minimap_dragging_ || is_dragging_track();
+  }
+
+  enum class PendingRevealCancelMode {
+    kAlways,
+    kIfTargetLeavesRange,
+  };
+  // Applies a user-initiated viewport change, canceling any pending deferred
+  // counter reveal according to `cancel_mode` so a later fetch does not jump
+  // back to it.
+  void ApplyUserVisibleRange(
+      const TimeRange& range, bool animate,
+      PendingRevealCancelMode cancel_mode = PendingRevealCancelMode::kAlways);
+
   // Applies snapping to selected time ranges for the given range.
   void ApplySnapping(TimeRange& range);
 
@@ -3051,9 +3073,9 @@ class Timeline {
   Pixel ResolveOverlayPillY(Pixel base_y, Pixel pill_left, Pixel pill_w,
                             Pixel pill_h);
   void ExpandGroupAndAncestors(int group_index);
-  void EmitCounterSampleSelected(
-      int group_index, size_t sample_index, const CounterData& data, double val,
-      std::optional<int64_t> bundle = std::nullopt) const;
+  void EmitCounterSampleSelected(int group_index, size_t sample_index,
+                                 const CounterData& data, double val,
+                                 std::optional<int64_t> bundle = std::nullopt);
   bool RevealCounterSampleInternal(absl::string_view name, Microseconds time_us,
                                    std::optional<ProcessId> pid,
                                    bool allow_defer);
@@ -3811,6 +3833,9 @@ class Timeline {
   // Tells the time for `observed_view_since_`.
   absl::AnyInvocable<absl::Time()> clock_ = [] { return absl::Now(); };
 
+  // The host keeps the last single selection even when a viewport reload
+  // drops its indices. An empty click must still dismiss those details.
+  bool has_reported_single_selection_ = false;
   // The index of the group of the currently selected event (flame or counter),
   // or -1 if no event is selected.
   int selected_group_index_ = -1;
@@ -3839,6 +3864,10 @@ class Timeline {
   bool is_dragging_ = false;
   // True only while applying a direct mouse-drag pan via Pan().
   bool is_mouse_drag_panning_ = false;
+  // True only while applying an unmodified wheel/trackpad horizontal pan via
+  // Pan(), so incidental horizontal drift during vertical scrolling does not
+  // cancel a pending counter reveal while its target stays in view.
+  bool is_wheel_panning_ = false;
   // True when Timeline::Draw() already applied this frame's ongoing pan drag
   // before drawing so HandleMouseDrag() does not apply it twice.
   bool pan_drag_applied_this_frame_ = false;

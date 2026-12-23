@@ -38,6 +38,7 @@ export interface EventsDbResponse {
   readonly sessionPath: string;
   readonly totalHosts: number;
   readonly perfCounterSessionPath?: string;
+  readonly hloOpsSessionPath?: string;
 }
 
 const COPY_FEEDBACK_MS = 1500;
@@ -104,9 +105,13 @@ export function parseEventsDbResponse(
   const perfCounterSessionPath = parseParquetPath(
     candidate['perf_counter_session_path'],
   );
-  return perfCounterSessionPath !== undefined
-    ? {sessionPath, totalHosts, perfCounterSessionPath}
-    : {sessionPath, totalHosts};
+  const hloOpsSessionPath = parseParquetPath(candidate['hlo_ops_session_path']);
+  return {
+    sessionPath,
+    totalHosts,
+    ...(perfCounterSessionPath !== undefined ? {perfCounterSessionPath} : {}),
+    ...(hloOpsSessionPath !== undefined ? {hloOpsSessionPath} : {}),
+  };
 }
 
 function escapeSqlLiteral(value: string): string {
@@ -198,14 +203,64 @@ function buildPerfCounterDuckDbSqlExamples(parquetGlob: string): string {
   ].join('\n');
 }
 
-function wrapDuckDbCommand(sql: string): string {
+/**
+ * Returns example DuckDB queries over the HLO ops metadata Parquet file at
+ * `hloOpsParquetPath`, joined with trace events at `eventsParquetGlob`.
+ */
+function buildHloOpsDuckDbSqlExamples(
+  eventsParquetGlob: string,
+  hloOpsParquetPath: string,
+): string {
+  const events = escapeSqlLiteral(eventsParquetGlob);
+  const hloOps = escapeSqlLiteral(hloOpsParquetPath);
   return [
-    "python3 -c '",
-    RUN_SQL_PYTHON_SCRIPT,
-    "' <<'SQL'",
-    sql,
-    'SQL',
+    '-- Inspect the HLO Ops Metadata Parquet schema:',
+    `DESCRIBE SELECT * FROM read_parquet('${hloOps}');`,
+    '',
+    '-- Top 10 HLO ops by self time on one device and timeline line, joined',
+    '-- with deduplicated HLO metadata (change device and category to match',
+    "-- your trace, such as 'gpu:0' and 'device' on GPUs). For an exact TPU",
+    '-- join, group meta by module_name, op_name and join on',
+    '-- e.hlo_module = m.module_name AND e.hlo_op = m.op_name (GPU',
+    '-- events.hlo_module omits (program_id)):',
+    'WITH meta AS (',
+    '  SELECT',
+    '    op_fingerprint,',
+    '    op_name,',
+    '    ANY_VALUE(op_category) AS op_category,',
+    '    ANY_VALUE(dedup_op_name) AS dedup_op_name,',
+    '    ANY_VALUE(source_line) AS source_line',
+    `  FROM read_parquet('${hloOps}')`,
+    '  GROUP BY op_fingerprint, op_name',
+    ')',
+    'SELECT',
+    '  e.filename,',
+    '  m.op_name,',
+    '  m.op_category,',
+    '  m.dedup_op_name,',
+    '  m.source_line,',
+    '  SUM(e.self_time_ns) / 1e6 AS self_time_ms,',
+    '  SUM(e.end_ns - e.start_ns) / 1e6 AS inclusive_time_ms,',
+    '  COUNT(*) AS invocations',
+    `FROM read_parquet('${events}', union_by_name=true, filename=true) AS e`,
+    'JOIN meta AS m',
+    '  ON e.hlo_fingerprint = m.op_fingerprint AND e.hlo_op = m.op_name',
+    "WHERE e.device = 'TPU:0' AND e.category = 'XLA Ops'",
+    'GROUP BY',
+    '  e.filename,',
+    '  m.op_name,',
+    '  m.op_category,',
+    '  m.dedup_op_name,',
+    '  m.source_line',
+    'ORDER BY self_time_ms DESC',
+    'LIMIT 10;',
   ].join('\n');
+}
+
+function wrapDuckDbCommand(sql: string): string {
+  return ["python3 -c '", RUN_SQL_PYTHON_SCRIPT, "' <<'SQL'", sql, 'SQL'].join(
+    '\n',
+  );
 }
 
 /** Returns a bash command that runs the example queries, read from a heredoc. */
@@ -219,6 +274,19 @@ function buildDuckDbCommand(parquetGlob: string): string {
  */
 function buildPerfCounterDuckDbCommand(parquetGlob: string): string {
   return wrapDuckDbCommand(buildPerfCounterDuckDbSqlExamples(parquetGlob));
+}
+
+/**
+ * Returns a bash command that runs the HLO ops metadata example queries, read
+ * from a heredoc.
+ */
+function buildHloOpsDuckDbCommand(
+  eventsParquetGlob: string,
+  hloOpsParquetPath: string,
+): string {
+  return wrapDuckDbCommand(
+    buildHloOpsDuckDbSqlExamples(eventsParquetGlob, hloOpsParquetPath),
+  );
 }
 
 /** Component explaining how to query the Events DB Parquet files of a run. */
@@ -253,6 +321,8 @@ export class EventsDb implements OnDestroy {
   protected duckDbCommand = '';
   protected perfCounterSessionPath = '';
   protected perfCounterDuckDbCommand = '';
+  protected hloOpsSessionPath = '';
+  protected hloOpsDuckDbCommand = '';
   protected totalHosts = 0;
   protected hasError = false;
   /** The Clipboard API is only available in secure contexts. */
@@ -295,6 +365,14 @@ export class EventsDb implements OnDestroy {
         this.perfCounterDuckDbCommand =
           parsed?.perfCounterSessionPath !== undefined
             ? buildPerfCounterDuckDbCommand(parsed.perfCounterSessionPath)
+            : '';
+        this.hloOpsSessionPath = parsed?.hloOpsSessionPath ?? '';
+        this.hloOpsDuckDbCommand =
+          parsed?.hloOpsSessionPath !== undefined
+            ? buildHloOpsDuckDbCommand(
+                parsed.sessionPath,
+                parsed.hloOpsSessionPath,
+              )
             : '';
         this.totalHosts = parsed?.totalHosts ?? 0;
         this.hasError = !parsed;

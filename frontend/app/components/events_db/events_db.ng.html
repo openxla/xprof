@@ -108,6 +108,53 @@
             </section>
           </mat-expansion-panel>
         }
+
+        @if (hloOpsSessionPath) {
+          <mat-expansion-panel [expanded]="false" data-test-id="hlo-ops-section">
+            <mat-expansion-panel-header>
+              <mat-panel-title>HLO Ops Metadata</mat-panel-title>
+              <mat-panel-description>
+                Query this profile's HLO op metadata with SQL
+              </mat-panel-description>
+            </mat-expansion-panel-header>
+
+            <section class="snippet-section">
+              <h3>1. Run the example queries</h3>
+              <p class="step-text">
+                Run this command like the Trace Events one (in a terminal on the machine that runs
+                XProf, in the Python environment with DuckDB) to inspect the HLO ops metadata
+                schema and join top HLO ops with their metadata:
+              </p>
+              <ng-container
+                [ngTemplateOutlet]="codeSnippet"
+                [ngTemplateOutletContext]="{
+                  $implicit: hloOpsDuckDbCommand,
+                  copyKey: 'hlo-ops-command',
+                  copyLabel: 'Copy HLO ops metadata command',
+                  codeTestId: 'hlo-ops-duckdb-command',
+                  copyButtonTestId: 'copy-hlo-ops-command-button'
+                }"></ng-container>
+            </section>
+
+            <section class="snippet-section">
+              <h3>2. Write your own queries</h3>
+              <p class="step-text">
+                Edit the SQL between <code>&lt;&lt;'SQL'</code> and the final <code>SQL</code> line,
+                then run the command again. Other DuckDB clients can read the deduplicated HLO ops
+                metadata Parquet file at this path:
+              </p>
+              <ng-container
+                [ngTemplateOutlet]="codeSnippet"
+                [ngTemplateOutletContext]="{
+                  $implicit: hloOpsSessionPath,
+                  copyKey: 'hlo-ops-path',
+                  copyLabel: 'Copy HLO ops metadata Parquet path',
+                  codeTestId: 'hlo-ops-parquet-path',
+                  copyButtonTestId: 'copy-hlo-ops-path-button'
+                }"></ng-container>
+            </section>
+          </mat-expansion-panel>
+        }
       </mat-accordion>
 
       <footer class="docs-footer">

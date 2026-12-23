@@ -480,7 +480,6 @@ export class FeatureOnboardingTour implements OnChanges, OnDestroy {
   activeSteps: FeatureOnboardingStep[] = [];
   currentIndex = 0;
   visible = false;
-  hasMeasuredLayout = false;
   closing = false;
   closeTranslateX = 0;
   closeTranslateY = 0;
@@ -551,7 +550,6 @@ export class FeatureOnboardingTour implements OnChanges, OnDestroy {
               document.activeElement instanceof HTMLElement
                 ? document.activeElement
                 : null;
-            this.hasMeasuredLayout = false;
           }
           if (wasVisible && changes['steps'] && !changes['replayAll']) {
             this.refreshActiveSteps(stepsToShow);
@@ -566,7 +564,6 @@ export class FeatureOnboardingTour implements OnChanges, OnDestroy {
           this.attachOpenListeners();
           this.refreshObservedElements();
           this.cdRef.detectChanges();
-          this.hasMeasuredLayout = true;
           if (!wasVisible) {
             this.focusCardPrimaryControl();
           } else if (focusedControl) {
@@ -818,7 +815,6 @@ export class FeatureOnboardingTour implements OnChanges, OnDestroy {
     this.clearCloseTimer();
     this.hideTopLayerPopover();
     this.visible = false;
-    this.hasMeasuredLayout = false;
     this.spotlightTargetEl = null;
     this.closing = false;
     this.closeTranslateX = 0;
@@ -837,23 +833,23 @@ export class FeatureOnboardingTour implements OnChanges, OnDestroy {
       return;
     }
     this.currentIndex += 1;
-    this.cdRef.detectChanges();
-    this.updateSpotlightAndLayout();
-    this.refreshObservedElements();
-    this.cdRef.markForCheck();
-    this.scheduleLayoutPass();
+    this.syncStepLayout();
   }
 
   previous(): void {
     if (!this.visible || this.closing || this.isFirst) return;
     this.currentIndex -= 1;
-    this.cdRef.detectChanges();
-    this.updateSpotlightAndLayout();
-    this.refreshObservedElements();
-    this.cdRef.markForCheck();
+    this.syncStepLayout();
     if (this.isFirst) {
       this.focusCardPrimaryControl();
     }
+  }
+
+  private syncStepLayout(): void {
+    this.cdRef.detectChanges();
+    this.updateSpotlightAndLayout();
+    this.refreshObservedElements();
+    this.cdRef.detectChanges();
     this.scheduleLayoutPass();
   }
 
@@ -918,10 +914,8 @@ export class FeatureOnboardingTour implements OnChanges, OnDestroy {
       return;
     }
 
-    // Compute the shrink vector from the settled `cardLayout` coordinates and
-    // layout dimensions (not an in-flight `getBoundingClientRect()` during a
-    // 220 ms `left`/`top` transition) so the card lands accurately on the Tour
-    // button.
+    // Use `cardLayout` and the untransformed dimensions as the source of
+    // truth for the shrink vector so the card lands on the Tour button.
     const targetRect = closeTarget.rect;
     this.closeTranslateX = Math.round(
       targetRect.left +

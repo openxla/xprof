@@ -123,18 +123,11 @@ $card-radius: 18px;
   will-change: transform;
 
   @include motion {
-    transition:
-      left 220ms cubic-bezier(0.2, 0, 0, 1),
-      top 220ms cubic-bezier(0.2, 0, 0, 1),
-      transform $close-duration cubic-bezier(0.2, 0, 0, 1);
+    transition: transform $close-duration cubic-bezier(0.2, 0, 0, 1);
   }
 
   .closing & {
     transform: translate(var(--close-tx, 0px), var(--close-ty, 0px)) scale(0.1);
-  }
-
-  &.no-transition {
-    transition: none;
   }
 }
 

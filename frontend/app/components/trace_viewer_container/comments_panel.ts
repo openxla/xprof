@@ -592,7 +592,8 @@ export function bookmarksMatch(
   return Math.abs(a.timeUs - b.timeUs) <= CANVAS_MATCH_TOLERANCE_US;
 }
 
-function isCanvasAnchor(
+/** Returns whether an annotation corresponds to a canvas overlay. */
+export function isCanvasAnchor(
   anchor: AnnotationAnchor | undefined,
 ): anchor is TimeRangeAnnotationAnchor | BookmarkAnnotationAnchor {
   return anchor?.kind === 'time_range' || anchor?.kind === 'bookmark';

@@ -17,16 +17,28 @@
 
 import {
   type AnnotationAnchor,
+  bookmarksMatch,
   CANVAS_MATCH_TOLERANCE_US,
+  type CanvasBookmarkInput,
   type CommentAnchorEvent,
   type CommentReply,
+  type CommentsChangeEvent,
   type CommentThread,
+  isCanvasAnchor,
+  normalizeCanvasTimeRange,
+  rangesMatch,
 } from './comments_panel';
 
 /** Bounds of one selected time range on the timeline canvas, in microseconds. */
 export interface UndoTimeRange {
   readonly startUs: number;
   readonly endUs: number;
+}
+
+/** Canvas overlays mirrored by the host between user edits. */
+export interface CanvasMirror {
+  readonly ranges: readonly UndoTimeRange[];
+  readonly bookmarks: readonly number[];
 }
 
 /**
@@ -36,9 +48,7 @@ export interface UndoTimeRange {
  * `bookmarks` are normalized to ascending timestamp order when cloned or
  * compared, matching `Timeline::SetBookmarksSilent`.
  */
-export interface TraceUndoSnapshot {
-  readonly ranges: readonly UndoTimeRange[];
-  readonly bookmarks: readonly number[];
+export interface TraceUndoSnapshot extends CanvasMirror {
   readonly threads: readonly CommentThread[];
 }
 
@@ -55,6 +65,59 @@ export function normalizeUndoBookmarks(
 
 /** Default maximum number of chronological edits retained for undo/redo. */
 export const DEFAULT_MAX_TRACE_UNDO_STEPS = 50;
+
+/** Applies a panel edit without mutating overlays from the previous snapshot. */
+export function canvasAfterCommentsChange(
+  before: CanvasMirror,
+  {deletedAnchor, resolvedAnchor}: CommentsChangeEvent,
+): CanvasMirror {
+  const deleted = isCanvasAnchor(deletedAnchor);
+  const anchor = deleted ? deletedAnchor : resolvedAnchor?.anchor;
+  const remove = deleted || resolvedAnchor?.resolved;
+  const {ranges, bookmarks} = before;
+  if (anchor?.kind === 'time_range') {
+    return {
+      ranges: remove
+        ? ranges.filter((range) => !rangesMatch(range, anchor))
+        : addCanvasRangeToMirror(ranges, anchor),
+      bookmarks,
+    };
+  }
+  if (anchor?.kind === 'bookmark') {
+    return {
+      ranges,
+      bookmarks: remove
+        ? bookmarks.filter((timeUs) => !bookmarksMatch({timeUs}, anchor))
+        : addCanvasBookmarkToMirror(bookmarks, anchor),
+    };
+  }
+  return before;
+}
+
+function addCanvasRangeToMirror(
+  ranges: readonly UndoTimeRange[],
+  range: UndoTimeRange,
+): readonly UndoTimeRange[] {
+  if (!Number.isFinite(range.startUs) || !Number.isFinite(range.endUs)) {
+    return ranges;
+  }
+  const target = normalizeCanvasTimeRange(range);
+  if (target.endUs <= target.startUs) return ranges;
+  return ranges.some((existing) => rangesMatch(existing, target))
+    ? ranges
+    : [...ranges, target];
+}
+
+function addCanvasBookmarkToMirror(
+  bookmarks: readonly number[],
+  target: CanvasBookmarkInput,
+): readonly number[] {
+  if (!Number.isFinite(target.timeUs)) return bookmarks;
+  if (bookmarks.some((timeUs) => bookmarksMatch({timeUs}, target))) {
+    return bookmarks;
+  }
+  return normalizeUndoBookmarks([...bookmarks, target.timeUs]);
+}
 
 function timesClose(a: number, b: number): boolean {
   return (

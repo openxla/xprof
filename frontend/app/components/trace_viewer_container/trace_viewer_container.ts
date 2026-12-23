@@ -106,6 +106,8 @@ import {
   type RightSidePanelTab,
 } from './right_side_panel_rail';
 import {
+  canvasAfterCommentsChange,
+  type CanvasMirror,
   flattenUndoTimeRanges,
   normalizeUndoBookmarks,
   threadsEqual,
@@ -1727,100 +1729,21 @@ export class TraceViewerContainer
     });
   }
 
-  private removeCanvasRangeFromMirror(
-    ranges: readonly UndoTimeRange[],
-    startUs: number,
-    endUs: number,
-  ): readonly UndoTimeRange[] {
-    const target = {startUs, endUs};
-    return ranges.filter((r) => !rangesMatch(r, target));
-  }
-
-  private addCanvasRangeToMirror(
-    ranges: readonly UndoTimeRange[],
-    startUs: number,
-    endUs: number,
-  ): readonly UndoTimeRange[] {
-    const target = normalizeCanvasTimeRange({startUs, endUs});
-    if (target.endUs <= target.startUs) return ranges;
-    return ranges.some((r) => rangesMatch(r, target))
-      ? ranges
-      : [...ranges, target];
-  }
-
-  private removeCanvasBookmarkFromMirror(
-    bookmarks: readonly number[],
-    timeUs: number,
-  ): readonly number[] {
-    const target = {timeUs};
-    return bookmarks.filter((b) => !bookmarksMatch({timeUs: b}, target));
-  }
-
-  private addCanvasBookmarkToMirror(
-    bookmarks: readonly number[],
-    timeUs: number,
-  ): readonly number[] {
-    if (!Number.isFinite(timeUs)) return bookmarks;
-    const target = {timeUs};
-    if (bookmarks.some((b) => bookmarksMatch({timeUs: b}, target))) {
-      return bookmarks;
-    }
-    return normalizeUndoBookmarks([...bookmarks, timeUs]);
-  }
-
   /** Records user-initiated Annotations panel edits in the unified undo stack. */
   onCommentsChanged(event: CommentsChangeEvent): void {
     if (!this.useTraceViewerV2 || !this.isAnnotationsStorageActive) {
       return;
     }
-    const beforeRanges = this.currentCanvasRanges;
-    const beforeBookmarks = this.currentCanvasBookmarks;
-    let nextRanges = beforeRanges;
-    let nextBookmarks = beforeBookmarks;
-    if (event.deletedAnchor?.kind === 'time_range') {
-      nextRanges = this.removeCanvasRangeFromMirror(
-        beforeRanges,
-        event.deletedAnchor.startUs,
-        event.deletedAnchor.endUs,
-      );
-    } else if (event.deletedAnchor?.kind === 'bookmark') {
-      nextBookmarks = this.removeCanvasBookmarkFromMirror(
-        beforeBookmarks,
-        event.deletedAnchor.timeUs,
-      );
-    } else if (event.resolvedAnchor) {
-      const {anchor, resolved} = event.resolvedAnchor;
-      if (anchor.kind === 'time_range') {
-        nextRanges = resolved
-          ? this.removeCanvasRangeFromMirror(
-              beforeRanges,
-              anchor.startUs,
-              anchor.endUs,
-            )
-          : this.addCanvasRangeToMirror(
-              beforeRanges,
-              anchor.startUs,
-              anchor.endUs,
-            );
-      } else if (anchor.kind === 'bookmark') {
-        nextBookmarks = resolved
-          ? this.removeCanvasBookmarkFromMirror(beforeBookmarks, anchor.timeUs)
-          : this.addCanvasBookmarkToMirror(beforeBookmarks, anchor.timeUs);
-      }
-    }
-    this.currentCanvasRanges = nextRanges;
-    this.currentCanvasBookmarks = nextBookmarks;
+    const before = {
+      ranges: this.currentCanvasRanges,
+      bookmarks: this.currentCanvasBookmarks,
+    };
+    const after = canvasAfterCommentsChange(before, event);
+    this.currentCanvasRanges = after.ranges;
+    this.currentCanvasBookmarks = after.bookmarks;
     this.traceUndoStack.record(
-      {
-        ranges: beforeRanges,
-        bookmarks: beforeBookmarks,
-        threads: event.previous,
-      },
-      {
-        ranges: nextRanges,
-        bookmarks: nextBookmarks,
-        threads: event.current,
-      },
+      {...before, threads: event.previous},
+      {...after, threads: event.current},
     );
     this.cancelCanvasLabelEdit();
     this.syncCanvasAnnotationLabels(event.current);
@@ -3016,14 +2939,8 @@ export class TraceViewerContainer
   };
 
   private recordCanvasOverlaySync(
-    before: {
-      readonly ranges: readonly UndoTimeRange[];
-      readonly bookmarks: readonly number[];
-    },
-    after: {
-      readonly ranges: readonly UndoTimeRange[];
-      readonly bookmarks: readonly number[];
-    },
+    before: CanvasMirror,
+    after: CanvasMirror,
     syncAnnotations: (
       beforeThreads: readonly CommentThread[] | undefined,
     ) => CanvasSyncResult,

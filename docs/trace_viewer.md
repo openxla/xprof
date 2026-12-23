@@ -7,7 +7,21 @@ accelerators (GPUs or TPUs). This enables you to understand how your model
 utilizes hardware resources, identify performance bottlenecks, and optimize your
 model for faster execution.
 
-![Trace Viewer](images/trace_viewer.png)
+### Which viewer am I using?
+
+Open-source XProf starts in the legacy viewer (v1) on your first visit unless
+the link selects v2 or enables fast mode. Check the button above the timeline:
+
+*   **Switch to the new frontend (experimental)** means you're in
+    [v1](#interacting-with-the-timeline). Click it to try [v2](#trace-viewer-v2).
+*   **Switch to the old frontend** means you're in [v2](#trace-viewer-v2).
+    Click it to return to v1.
+
+The browser remembers your choice. A link with `use_trace_viewer_v2=true` or
+`use_trace_viewer_v2=false` overrides that choice.
+
+![Trace Viewer v1 showing TPU tracks](images/trace_viewer.png)
+*The timeline screenshots in this guide show v1.*
 
 ### Supported Platforms
 
@@ -22,8 +36,8 @@ per-thread for the host CPU that the accelerators are connected to.
 
 ### Interacting with the Timeline
 
-Trace Viewer provides several tools and methods for navigating and examining the
-timeline:
+These controls are for **v1**. For the minimap, view history, and annotations,
+see [Trace Viewer v2](#trace-viewer-v2).
 
 *   Navigation: After clicking an event in the timeline, you can use the
     following keyboard shortcuts:
@@ -58,7 +72,7 @@ finishes loading.
 
 ### Trace Viewer Interface Components
 
-Here are the main UI components in Trace Viewer:
+The following examples show the v1 layout:
 
 *   The time axis runs horizontally at the top, showing time relative to the
     start of the trace.
@@ -89,8 +103,95 @@ For very large profiles (hundreds of MBs or GBs), you can use Trace Viewer v2
 for a smoother experience navigating through millions of events. It uses
 WebGPU/Canvas for high-performance rendering.
 
-To switch to Trace Viewer v2, click the "Switch to V2" button in the Trace
-Viewer UI. This is currently the only way to switch to the v2 frontend.
+[Switch to v2](#which-viewer-am-i-using) or set `use_trace_viewer_v2=true` in
+the URL. Once the trace loads, click **Take the tour** for tips or press `?`
+for keyboard shortcuts.
+
+#### Find an event and return to your view
+
+*   Press `/` or `Ctrl+F` (`Cmd+F` on macOS) to focus **Search events**.
+    Matches can include events outside the visible window. The viewer searches
+    loaded data and can request more results for the current host. Press `Enter`
+    for the next result or `Shift+Enter` for the previous one. `Esc` clears the
+    search; press it again to leave the empty search box.
+*   Use the filter bar to choose a **host** or set a time window with
+    **start(ms)** and **end(ms)**. In fast mode, the viewer can load the full
+    trace and use the time window as the initial view. **Reset to default**
+    clears the filters. The viewer uses the hosts specified in the URL or, if
+    none are specified, the first available host.
+*   The open-source backend doesn't apply the **event**, **event_duration(ms)**,
+    **process**, or **thread** filters. To find an event by name, use **Search
+    events** instead.
+*   Click an event and press `F` to zoom to it. Use the left and right arrow
+    keys to select neighboring events. Press `0` to reset the view.
+*   Use **Previous view** and **Next view** or `Alt+Left` and `Alt+Right`
+    (`Option` on macOS) to revisit time windows without undoing edits. On a
+    narrow toolbar, look under **More options**. The viewer remembers up to 50
+    views. Pause for half a second to record a view. Scrolling vertically
+    updates the position within a view without adding another view.
+
+#### Navigate and organize tracks
+
+*   Pan with `A` and `D`, and zoom with `W` and `S`. Scroll to move vertically,
+    hold `Shift` while scrolling to pan, or hold `Ctrl` (`Cmd` on macOS) while
+    scrolling to zoom. In the minimap, drag the highlighted window to pan,
+    drag its edges to zoom, or click **Fit** to see the whole trace.
+*   Choose what dragging does: `1` selects a box of events, `2` pans, `3` zooms
+    as you drag vertically, and `4` measures time. The browser remembers your
+    last mode. In a box selection summary, click a linked name to jump to a
+    single occurrence.
+*   Click an expandable label to collapse or expand its track. Right-click to
+    copy its name. Drag the divider to resize the label column. Hover over a
+    top-level process to pin or hide it. Drag a handle to reorder sibling tracks
+    within their section. The browser saves track order and expansion choices,
+    but not pins or hidden processes, across reloads.
+*   Press `;` for **Settings**. Use **General** for navigation speed and smooth
+    motion, **Color settings** for palettes, and **Feature flags** to turn
+    features such as the minimap or bookmarks on or off.
+
+#### Measure time and keep notes
+
+*   Drag in Measure mode, or hold `Shift` and drag in Pan or Zoom mode. Drag a
+    range edge to resize it. `M` toggles a range spanning the selected events;
+    without a selection, it clears the marked ranges. Press `B` over a track or
+    the ruler to bookmark the time under the pointer.
+*   Open **Annotations** on the right to find ranges and bookmarks. Click a
+    range or bookmark label to edit its note. Select an event, a box of events
+    or a counter sample to write a note about it. With nothing selected, a new
+    note captures the current time window. Use **Locate in trace** to return.
+*   In **Event details**, hover over a flow or property row and click its
+    annotation icon. To quote part of an event, highlight text in the JSON tree
+    and click **Annotate selection**.
+*   Click **×** to remove a range or bookmark. If it has a note or replies,
+    the thread moves to **Resolved**. Choose **Reopen** to restore the mark.
+    In the panel, resolving or deleting the last open thread on a mark removes
+    that mark. **Delete** also removes the thread and its replies.
+*   This browser saves annotations for the current run or session. Sharing a
+    link doesn't share your notes. The viewer doesn't save annotations for
+    traces without a run or session, such as files you upload directly.
+*   Turn on **Enable Right Side Panel** to restore open ranges when you reload
+    the trace. To restore bookmarks as well, turn on **Enable Bookmarks**.
+*   The panel keeps up to 200 threads. It drops old unedited marks first.
+*   Ranges, bookmarks and annotations share a history of up to 50 edits,
+    separate from view navigation. On macOS, use `Cmd+Z` to undo and
+    `Cmd+Shift+Z` to redo. `Cmd+Y` stays with the browser. On other platforms,
+    use `Ctrl+Z` to undo and `Ctrl+Shift+Z` or `Ctrl+Y` to redo.
+
+#### Follow related events
+
+Choose categories in **Flow Events**. Click **Incoming flow** or **Outgoing
+flow** links in **Event details** to jump to the other end of a connection.
+
+For an XLA operation with graph data, the one-hop graph shows its inputs on
+the left and consumers on the right. Click an available neighbor to select its
+matching event. The graph recenters on the new selection. A dimmed node has no
+matching event in the loaded timeline. To explore farther, open
+[Graph Viewer](graph_viewer.md).
+
+On the timeline, teal arrows show inputs and orange arrows show consumers by
+default. Up to eight arrows appear on each side. Only loaded events on the
+same track can be linked. If an arrow is missing, try zooming in or panning
+toward the related event.
 
 ### Typical Sections and Tracks
 
@@ -165,9 +266,9 @@ lines may or may not appear in certain profiles.
 
 ### Other Features
 
-*   You can search for specific event names using the “Find events..” search
-    bar. Currently, this only searches within the visible time-window on screen,
-    rather than the full trace.
+*   In v1, the **Find Events...** search bar searches event names
+    in the visible time window. For v2, see
+    [Search events](#find-an-event-and-return-to-your-view).
 
     ![Trace Viewer Find events search bar](images/trace_viewer_find.png)
 
@@ -188,8 +289,9 @@ tool. This allows you to understand the context of the op within the HLO graph,
 and see how it relates to other ops in the graph.
 
 ![Trace Viewer to Graph Viewer](images/trace_viewer_to_hlo_graph_1.png)
-*Clicking on an XLA operation in the Trace Viewer shows information, including a
-link to the corresponding operation in the HLO Graph Viewer tool.*
+*In v1, the details pane links to the selected operation in Graph Viewer. In
+v2, you can also [follow related events](#follow-related-events) without
+leaving the timeline.*
 
 ![Graph Viewer](images/trace_viewer_to_hlo_graph_2.png) *Note the same XLA
 operation highlighted in the Graph Viewer, with its connections to other

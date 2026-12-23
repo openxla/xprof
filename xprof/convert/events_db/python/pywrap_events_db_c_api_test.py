@@ -28,9 +28,40 @@ from xprof.convert.events_db.python import pywrap_events_db_c_api as events_db
 _TEST_DATA_PATH = (
     "org_xprof/xprof/convert/events_db/python/test_data/test.xplane.pb"
 )
+_HLO_OPS_TEST_DATA_PATH = (
+    "org_xprof/xprof/convert/events_db/python/test_data/hlo_ops.xplane.pb"
+)
 _PERF_COUNTERS_TEST_DATA_PATH = (
     "org_xprof/xprof/convert/events_db/python/test_data/"
     "perf_counters.xplane.pb"
+)
+
+_EXPECTED_HLO_OPS_COLUMNS = (
+    b"module_name",
+    b"module_id",
+    b"op_fingerprint",
+    b"op_name",
+    b"dedup_op_name",
+    b"op_fulltext",
+    b"tf_op_name",
+    b"tf_op_type",
+    b"source_line",
+    b"op_category",
+    b"flops",
+    b"bytes_accessed",
+    b"hbm_bytes_read",
+    b"hbm_bytes_write",
+    b"cmem_bytes_read",
+    b"cmem_bytes_write",
+    b"vmem_bytes_read",
+    b"vmem_bytes_write",
+    b"precision_bits",
+    b"input_shapes",
+    b"output_shapes",
+    b"backend_config",
+    b"device_flops",
+    b"computational_primitive_bitwidth",
+    b"input_bitwidths",
 )
 
 
@@ -247,6 +278,13 @@ class XSpaceToParquetTest(parameterized.TestCase):
 @functools.cache
 def _test_xspace_path() -> str:
   path = runfiles.Create().Rlocation(_TEST_DATA_PATH)
+  assert path is not None
+  return path
+
+
+@functools.cache
+def _hlo_ops_xspace_path() -> str:
+  path = runfiles.Create().Rlocation(_HLO_OPS_TEST_DATA_PATH)
   assert path is not None
   return path
 
@@ -533,6 +571,161 @@ class XSpaceToParquetTablesTest(parameterized.TestCase):
     self.assertEqual(counts[1], 0)
     self.assertTrue(os.path.exists(events_path))
     self.assertFalse(os.path.exists(counters_path))
+
+  def test_hlo_ops_table_export_and_combined_with_events(self):
+    self.assertEqual(events_db.HLO_OPS_TABLE, "hlo_ops")
+    tmpdir = self.create_tempdir().full_path
+    events_solo = os.path.join(tmpdir, "events_solo.parquet")
+    hlo_solo = os.path.join(tmpdir, "hlo_solo.parquet")
+    events_both = os.path.join(tmpdir, "events_both.parquet")
+    hlo_both = os.path.join(tmpdir, "hlo_both.parquet")
+    opts = events_db.ParquetExportOptions(
+        compression_type=events_db.ArrowCompressionType.UNCOMPRESSED
+    )
+
+    (solo_events_count,) = events_db.xspace_to_parquet_tables(
+        input_path=_hlo_ops_xspace_path(),
+        tables=(
+            events_db.TableExport(
+                table_name=events_db.EVENTS_TABLE,
+                output_path=events_solo,
+            ),
+        ),
+        options=opts,
+    )
+    (solo_hlo_count,) = events_db.xspace_to_parquet_tables(
+        input_path=_hlo_ops_xspace_path(),
+        tables=(
+            events_db.TableExport(
+                table_name=events_db.HLO_OPS_TABLE,
+                output_path=hlo_solo,
+                skip_if_empty=True,
+            ),
+        ),
+        options=opts,
+    )
+    combined_counts = events_db.xspace_to_parquet_tables(
+        input_path=_hlo_ops_xspace_path(),
+        tables=(
+            events_db.TableExport(
+                table_name=events_db.EVENTS_TABLE,
+                output_path=events_both,
+            ),
+            events_db.TableExport(
+                table_name=events_db.HLO_OPS_TABLE,
+                output_path=hlo_both,
+                skip_if_empty=True,
+            ),
+        ),
+        options=opts,
+    )
+
+    self.assertEqual(solo_events_count, 1)
+    self.assertEqual(solo_hlo_count, 4)
+    self.assertEqual(combined_counts, (solo_events_count, solo_hlo_count))
+    with open(hlo_both, "rb") as f:
+      content = f.read()
+    self.assertStartsWith(content, b"PAR1")
+    self.assertEndsWith(content, b"PAR1")
+    missing_columns = [
+        col for col in _EXPECTED_HLO_OPS_COLUMNS if col not in content
+    ]
+    self.assertEmpty(missing_columns)
+    expected_values = (
+        b"sample_module(42)",
+        b"sum_dedup",
+        b"AddV2",
+        b"layer/add",
+        b"MatMul",
+        b"layer/dot",
+        b"model.py:12",
+        b"model.py:13",
+    )
+    missing_values = [
+        value for value in expected_values if value not in content
+    ]
+    self.assertEmpty(missing_values)
+
+  @parameterized.named_parameters(
+      dict(testcase_name="non_hlo_fixture", use_empty_file=False),
+      dict(testcase_name="empty_file", use_empty_file=True),
+  )
+  def test_hlo_ops_skip_if_empty_omits_output_file(self, use_empty_file: bool):
+    input_path = (
+        self.create_tempfile("empty.xplane.pb").full_path
+        if use_empty_file
+        else _test_xspace_path()
+    )
+    output_path = os.path.join(self.create_tempdir().full_path, "hlo.parquet")
+    counts = events_db.xspace_to_parquet_tables(
+        input_path=input_path,
+        tables=(
+            events_db.TableExport(
+                table_name=events_db.HLO_OPS_TABLE,
+                output_path=output_path,
+                skip_if_empty=True,
+            ),
+        ),
+    )
+    self.assertEqual(counts, (0,))
+    self.assertFalse(os.path.exists(output_path))
+
+  @parameterized.named_parameters(
+      dict(testcase_name="non_hlo_fixture", use_empty_file=False),
+      dict(testcase_name="empty_file", use_empty_file=True),
+  )
+  def test_hlo_ops_without_skip_if_empty_writes_valid_parquet(
+      self, use_empty_file: bool
+  ):
+    input_path = (
+        self.create_tempfile("empty.xplane.pb").full_path
+        if use_empty_file
+        else _test_xspace_path()
+    )
+    output_path = os.path.join(self.create_tempdir().full_path, "hlo.parquet")
+    counts = events_db.xspace_to_parquet_tables(
+        input_path=input_path,
+        tables=(
+            events_db.TableExport(
+                table_name=events_db.HLO_OPS_TABLE,
+                output_path=output_path,
+                skip_if_empty=False,
+            ),
+        ),
+    )
+    self.assertEqual(counts, (0,))
+    self.assertTrue(os.path.exists(output_path))
+    with open(output_path, "rb") as f:
+      content = f.read()
+    self.assertStartsWith(content, b"PAR1")
+    self.assertEndsWith(content, b"PAR1")
+    missing_columns = [
+        col for col in _EXPECTED_HLO_OPS_COLUMNS if col not in content
+    ]
+    self.assertEmpty(missing_columns)
+
+  def test_rejects_duplicate_hlo_ops_table_name(self):
+    tmpdir = self.create_tempdir().full_path
+    out_a = os.path.join(tmpdir, "a.parquet")
+    out_b = os.path.join(tmpdir, "b.parquet")
+    with self.assertRaisesRegex(
+        RuntimeError, "Duplicate table_name: 'hlo_ops'"
+    ):
+      events_db.xspace_to_parquet_tables(
+          input_path=_hlo_ops_xspace_path(),
+          tables=(
+              events_db.TableExport(
+                  table_name=events_db.HLO_OPS_TABLE,
+                  output_path=out_a,
+              ),
+              events_db.TableExport(
+                  table_name=events_db.HLO_OPS_TABLE,
+                  output_path=out_b,
+              ),
+          ),
+      )
+    self.assertFalse(os.path.exists(out_a))
+    self.assertFalse(os.path.exists(out_b))
 
   def test_rejects_duplicate_output_path_across_tables(self):
     shared_out = os.path.join(self.create_tempdir().full_path, "same.parquet")

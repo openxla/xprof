@@ -35,6 +35,7 @@ limitations under the License.
 #include "xla/tsl/platform/errors.h"
 #include "xla/tsl/platform/statusor.h"
 #include "tsl/profiler/protobuf/xplane.pb.h"
+#include "xprof/convert/events_db/hlo_op_meta_parser.h"
 #include "xprof/convert/events_db/parquet_record_consumer.h"
 #include "xprof/convert/events_db/perf_counter_parser.h"
 #include "xprof/convert/events_db/record_consumer.h"  // IWYU pragma: keep
@@ -45,10 +46,12 @@ limitations under the License.
 namespace {
 
 constexpr char kEventsTableName[] = "events";
+constexpr char kHloOpsTableName[] = "hlo_ops";
 constexpr char kPerfCountersTableName[] = "perf_counters";
 
 enum class TableKind {
   kEvents,
+  kHloOps,
   kPerfCounters,
 };
 
@@ -62,6 +65,7 @@ struct TableRequest {
 absl::StatusOr<TableKind> ParseTableName(absl::string_view table_name) {
   if (table_name == kEventsTableName) return TableKind::kEvents;
   if (table_name == kPerfCountersTableName) return TableKind::kPerfCounters;
+  if (table_name == kHloOpsTableName) return TableKind::kHloOps;
   return absl::InvalidArgumentError(
       absl::StrCat("Unknown table_name: '", table_name, "'."));
 }
@@ -71,6 +75,7 @@ absl::StatusOr<TableKind> ParseTableName(absl::string_view table_name) {
 bool MutatesXSpace(TableKind kind) {
   switch (kind) {
     case TableKind::kPerfCounters:
+    case TableKind::kHloOps:
       return false;
     case TableKind::kEvents:
       return true;
@@ -169,6 +174,35 @@ absl::StatusOr<uint64_t> ExportPerfCountersTable(
   return record_count;
 }
 
+absl::StatusOr<uint64_t> ExportHloOpsTable(
+    const tensorflow::profiler::XSpace& xspace, std::string_view output_path,
+    const xprof::events_db::ParquetExportOptions& options, bool skip_if_empty) {
+  if (skip_if_empty && !xprof::events_db::HasHloOpMetas(xspace)) {
+    return 0;
+  }
+  const xprof::events_db::ParquetExportOptions hlo_options =
+      xprof::events_db::HloOpMetaParquetExportOptions(options);
+  uint64_t record_count = 0;
+  {
+    xprof::events_db::Schema schema;
+    const std::vector<xprof::events_db::ColumnSpec> columns =
+        xprof::events_db::HloOpMetaColumns(schema);
+    TF_ASSIGN_OR_RETURN(
+        xprof::events_db::ParquetRecordConsumer consumer,
+        xprof::events_db::ParquetRecordConsumer::Build(
+            columns, absl::string_view(output_path.data(), output_path.size()),
+            hlo_options));
+    TF_RETURN_IF_ERROR(
+        xprof::events_db::ParseHloOpMetas(xspace, schema, consumer).status());
+    record_count = consumer.record_count();
+  }
+  if (skip_if_empty && record_count == 0) {
+    TF_RETURN_IF_ERROR(
+        tsl::Env::Default()->DeleteFile(std::string(output_path)));
+  }
+  return record_count;
+}
+
 absl::Status XProfEventsDbXSpaceToParquetTablesImpl(
     const char* input_path, XProfEventsDbTableExport* tables,
     uint32_t num_tables, uint32_t batch_size, const char* compression_type,
@@ -243,6 +277,12 @@ absl::Status XProfEventsDbXSpaceToParquetTablesImpl(
             record_count,
             ExportPerfCountersTable(xspace, req.output_path, options,
                                     req.skip_if_empty));
+        break;
+      }
+      case TableKind::kHloOps: {
+        TF_ASSIGN_OR_RETURN(record_count,
+                            ExportHloOpsTable(xspace, req.output_path, options,
+                                              req.skip_if_empty));
         break;
       }
     }

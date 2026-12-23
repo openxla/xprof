@@ -31,6 +31,7 @@ from etils import epath
 
 
 EVENTS_TABLE: Final[str] = "events"
+HLO_OPS_TABLE: Final[str] = "hlo_ops"
 PERF_COUNTERS_TABLE: Final[str] = "perf_counters"
 
 
@@ -78,8 +79,8 @@ class TableExport:
   """Description of a single table to export from an XSpace trace file.
 
   Attributes:
-    table_name: Name of the table to export (e.g. `EVENTS_TABLE` or
-      `PERF_COUNTERS_TABLE`).
+    table_name: Name of the table to export (e.g. `EVENTS_TABLE`,
+      `PERF_COUNTERS_TABLE`, or `HLO_OPS_TABLE`).
     output_path: Destination path for the generated `.parquet` file.
     skip_if_empty: If True, omit writing a Parquet file when the table has zero
       records. A pre-existing file at `output_path` may still be overwritten and
@@ -311,7 +312,14 @@ def xspace_to_parquet_tables(
     tables: Non-empty sequence of `TableExport` descriptors specifying the
       tables to export.
     options: Optional `ParquetExportOptions` configuring batch size, compression
-      codec, compression level, and maximum record count per table.
+      codec, compression level, and maximum record count per table. `batch_size`
+      is shared across all `tables`: for `HLO_OPS_TABLE`, an explicit positive
+      value sets `max_row_group_rows` (`None` uses the 262,144 preset default,
+      so passing `65536` for `EVENTS_TABLE` in the same call yields 4x smaller
+      `HLO_OPS_TABLE` row groups), while keeping the in-memory batch buffer
+      capped at 1,024 rows and allowing earlier splits for memory or 32-bit
+      encoding limits. Omit `batch_size` to use each table's independent
+      default.
 
   Returns:
     A tuple of record counts written for each table, in the same order as
@@ -373,6 +381,7 @@ __all__ = [
     # go/keep-sorted start
     "ArrowCompressionType",
     "EVENTS_TABLE",
+    "HLO_OPS_TABLE",
     "PERF_COUNTERS_TABLE",
     "ParquetExportOptions",
     "TableExport",

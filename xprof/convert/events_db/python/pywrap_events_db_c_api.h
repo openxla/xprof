@@ -34,7 +34,7 @@ EXPORT_C void XProfEventsDbFreeString(char* str);
 
 // Describes a single table to export from an XSpace trace file.
 typedef struct XProfEventsDbTableExport {
-  const char* table_name;   // in: table identifier ("events", "perf_counters")
+  const char* table_name;   // in: "events", "perf_counters", or "hlo_ops"
   const char* output_path;  // in: destination path for the `.parquet` file
   bool skip_if_empty;       // in: omit output if zero records are written
   uint64_t record_count;    // out: number of records written to this table
@@ -55,7 +55,16 @@ typedef struct XProfEventsDbTableExport {
 //     untouched. Callers should inspect `record_count` rather than checking
 //     file existence.
 //   num_tables: Number of entries in `tables` (must be >= 1).
-//   batch_size: Number of records per Parquet batch (`0` for unspecified).
+//   batch_size: Shared across all `tables` (`0` for unspecified).
+//     For `"events"` and `"perf_counters"`, sets the number of records per
+//     Parquet batch (and row group). For `"hlo_ops"`, an explicit positive
+//     value sets `max_row_group_rows` (e.g., passing `65536` for `"events"` in
+//     the same call gives `"hlo_ops"` 65,536-row groups, whereas `0` uses the
+//     262,144 preset default), while keeping the in-memory batch buffer capped
+//     at 1,024 rows and allowing earlier splits for memory or 32-bit encoding
+//     limits.
+//     `"hlo_ops"` also uses a 64 MiB dictionary limit and disabled statistics
+//     without affecting other tables in the same call.
 //   compression_type: Codec name (`"SNAPPY"` or `"ZSTD"`), or `NULL` for
 //     unspecified.
 //   compression_level: Compression level (`-1` for unspecified).

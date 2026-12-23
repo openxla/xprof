@@ -13,33 +13,55 @@ limitations under the License.
 #include "xprof/convert/events_db/python/pywrap_events_db_c_api.h"
 
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <fstream>
 #include <ios>
 #include <iterator>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
+#include <vector>
 
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 #include "absl/algorithm/container.h"
+#include "absl/container/flat_hash_map.h"
 #include "absl/status/status.h"
+#include "absl/status/statusor.h"
 #include "absl/strings/str_cat.h"
+#include "absl/strings/string_view.h"
+#include "arrow/api.h"  // from @arrow
+#include "arrow/io/api.h"  // from @arrow  // IWYU pragma: keep
 #include "arrow/util/compression.h"  // from @arrow
 #include "arrow/util/type_fwd.h"  // from @arrow
+#include "parquet/arrow/reader.h"  // from @arrow
+#include "xla/backends/profiler/cpu/metadata_utils.h"
+#include "xla/hlo/ir/hlo_module.h"
+#include "xla/hlo/parser/hlo_parser.h"
+#include "xla/service/hlo.pb.h"
 #include "xla/tsl/platform/env.h"
+#include "xla/tsl/platform/errors.h"
+#include "xla/tsl/platform/statusor.h"
+#include "xla/tsl/profiler/utils/xplane_builder.h"
+#include "xla/tsl/profiler/utils/xplane_schema.h"
+#include "xla/tsl/profiler/utils/xplane_utils.h"
 #include "tsl/platform/path.h"
 #include "tsl/platform/protobuf.h"
 #include "tsl/profiler/protobuf/xplane.pb.h"
+#include "xprof/convert/events_db/arrow_utils.h"
 #include "xprof/convert/events_db/parquet_record_consumer.h"
 
 namespace {
 
+using ::testing::ElementsAre;
 using ::testing::EndsWith;
 using ::testing::HasSubstr;
 using ::testing::NotNull;
 using ::testing::StartsWith;
+using ::testing::UnorderedElementsAre;
 using ::xprof::events_db::ParquetExportOptions;
 
 std::string CreateTempParquetPath(std::string_view filename) {
@@ -1098,6 +1120,698 @@ TEST(XSpaceToParquetTablesTest,
   EXPECT_THAT(error, HasSubstr("Duplicate output_path"));
   EXPECT_TRUE(absl::IsNotFound(tsl::Env::Default()->FileExists(shared_out)));
   XProfEventsDbFreeString(error);
+}
+
+constexpr uint64_t kSampleHloProgramId = 42;
+
+constexpr absl::string_view kSampleHloModuleText = R"hlo(
+HloModule sample_module
+ENTRY main {
+  lhs = f32[2,2]{1,0} parameter(0)
+  rhs = f32[2,2]{1,0} parameter(1)
+  sum = f32[2,2]{1,0} add(lhs, rhs), metadata={op_type="AddV2" op_name="layer/add" source_file="model.py" source_line=12 deduplicated_name="sum_dedup"}
+  ROOT prod = f32[2,2]{1,0} dot(sum, rhs), lhs_contracting_dims={1}, rhs_contracting_dims={0}, metadata={op_type="MatMul" op_name="layer/dot" source_file="model.py" source_line=13}
+}
+)hlo";
+
+constexpr std::array<std::string_view, 25> kExpectedHloOpsColumns = {{
+    "module_name",      "module_id",       "op_fingerprint",
+    "op_name",          "dedup_op_name",   "op_fulltext",
+    "tf_op_name",       "tf_op_type",      "source_line",
+    "op_category",      "flops",           "bytes_accessed",
+    "hbm_bytes_read",   "hbm_bytes_write", "cmem_bytes_read",
+    "cmem_bytes_write", "vmem_bytes_read", "vmem_bytes_write",
+    "precision_bits",   "input_shapes",    "output_shapes",
+    "backend_config",   "device_flops",    "computational_primitive_bitwidth",
+    "input_bitwidths",
+}};
+
+constexpr std::array<std::string_view, 11> kHloOpsCostColumns = {{
+    "flops",
+    "bytes_accessed",
+    "hbm_bytes_read",
+    "hbm_bytes_write",
+    "cmem_bytes_read",
+    "cmem_bytes_write",
+    "vmem_bytes_read",
+    "vmem_bytes_write",
+    "device_flops",
+    "computational_primitive_bitwidth",
+    "input_bitwidths",
+}};
+
+struct ParquetFileData {
+  std::shared_ptr<arrow::Table> table;
+  std::vector<int64_t> row_group_sizes;
+  bool has_any_statistics = false;
+};
+
+absl::StatusOr<ParquetFileData> ReadParquetFile(absl::string_view file_path) {
+  // `arrow::io::ReadableFile` is defined in `arrow/io/file.h` and provided
+  // transitively via `arrow/io/api.h`; suppress `misc-include-cleaner` since
+  // `file.h` is not exported for direct inclusion.
+  TF_ASSIGN_OR_RETURN(
+      std::shared_ptr<arrow::io::ReadableFile>  // NOLINT(misc-include-cleaner)
+          infile,
+      xprof::events_db::internal::ToAbslStatusOr(
+          arrow::io::ReadableFile::Open(  // NOLINT(misc-include-cleaner)
+              std::string(file_path))));
+  TF_ASSIGN_OR_RETURN(
+      std::unique_ptr<parquet::arrow::FileReader> reader,
+      xprof::events_db::internal::ToAbslStatusOr(
+          parquet::arrow::OpenFile(infile, arrow::default_memory_pool())));
+  const int num_row_groups = reader->num_row_groups();
+  std::vector<int64_t> row_group_sizes;
+  row_group_sizes.reserve(static_cast<size_t>(num_row_groups));
+  bool has_any_statistics = false;
+  for (int i = 0; i < num_row_groups; ++i) {
+    // `parquet::FileMetaData`, `parquet::RowGroupMetaData`, and
+    // `parquet::ColumnChunkMetaData` are transitive via
+    // `parquet/arrow/reader.h`.
+    auto rg = reader->parquet_reader()
+                  ->metadata()  // NOLINT(misc-include-cleaner)
+                  ->RowGroup(i);
+    row_group_sizes.push_back(rg->num_rows());
+    for (int c = 0; c < rg->num_columns(); ++c) {
+      if (rg->ColumnChunk(c)->is_stats_set()) has_any_statistics = true;
+    }
+  }
+  std::shared_ptr<arrow::Table> raw_table;
+  TF_RETURN_IF_ERROR(
+      xprof::events_db::internal::ToAbslStatus(reader->ReadTable(&raw_table)));
+  TF_ASSIGN_OR_RETURN(
+      std::shared_ptr<arrow::Table> table,
+      xprof::events_db::internal::ToAbslStatusOr(raw_table->CombineChunks()));
+  return ParquetFileData{std::move(table), std::move(row_group_sizes),
+                         has_any_statistics};
+}
+
+std::string GetStringValue(const arrow::Table& table, const std::string& column,
+                           int64_t row) {
+  const std::shared_ptr<arrow::ChunkedArray> col =
+      table.GetColumnByName(column);
+  if (col == nullptr || col->num_chunks() == 0) return "";
+  const auto& array = static_cast<const arrow::StringArray&>(*col->chunk(0));
+  return array.GetString(row);
+}
+
+uint64_t GetUInt64Value(const arrow::Table& table, const std::string& column,
+                        int64_t row) {
+  const std::shared_ptr<arrow::ChunkedArray> col =
+      table.GetColumnByName(column);
+  if (col == nullptr || col->num_chunks() == 0) return 0;
+  const auto& array = static_cast<const arrow::UInt64Array&>(*col->chunk(0));
+  return array.Value(row);
+}
+
+uint32_t GetUInt32Value(const arrow::Table& table, const std::string& column,
+                        int64_t row) {
+  const std::shared_ptr<arrow::ChunkedArray> col =
+      table.GetColumnByName(column);
+  if (col == nullptr || col->num_chunks() == 0) return 0;
+  const auto& array = static_cast<const arrow::UInt32Array&>(*col->chunk(0));
+  return array.Value(row);
+}
+
+std::optional<std::vector<std::string>> GetStringListValue(
+    const arrow::Table& table, const std::string& column, int64_t row) {
+  const std::shared_ptr<arrow::ChunkedArray> col =
+      table.GetColumnByName(column);
+  if (col == nullptr || col->num_chunks() == 0) return std::nullopt;
+  const auto& list_array = static_cast<const arrow::ListArray&>(*col->chunk(0));
+  if (list_array.IsNull(row)) return std::nullopt;
+  const auto& values =
+      static_cast<const arrow::StringArray&>(*list_array.values());
+  const int32_t start = list_array.value_offset(row);
+  const int32_t length = list_array.value_length(row);
+  std::vector<std::string> result;
+  result.reserve(static_cast<size_t>(length));
+  for (int32_t i = 0; i < length; ++i) {
+    result.push_back(values.GetString(static_cast<int64_t>(start) + i));
+  }
+  return result;
+}
+
+void WriteXSpaceFile(std::string_view path,
+                     const tensorflow::profiler::XSpace& xspace) {
+  std::ofstream ofs(std::string(path), std::ios::binary);
+  ASSERT_TRUE(xspace.SerializeToOstream(&ofs));
+}
+
+void AddHloModuleToXSpace(tensorflow::profiler::XSpace& xspace,
+                          uint64_t program_id, absl::string_view hlo_text) {
+  absl::StatusOr<std::unique_ptr<xla::HloModule>> module =
+      xla::ParseAndReturnUnverifiedModule(hlo_text);
+  ASSERT_TRUE(module.ok()) << module.status();
+  xla::HloProto hlo_proto;
+  *hlo_proto.mutable_hlo_module() = (*module)->ToProto();
+  tensorflow::profiler::XPlane* metadata_plane =
+      tsl::profiler::FindOrAddMutablePlaneWithName(
+          &xspace, tsl::profiler::kMetadataPlaneName);
+  xla::profiler::MetadataXPlaneBuilder builder(metadata_plane);
+  builder.AddHloProto(program_id, hlo_proto);
+}
+
+void CreateXSpaceFileWithHloOps(std::string_view path) {
+  tensorflow::profiler::XSpace xspace;
+  tensorflow::profiler::XPlane* host_plane = xspace.add_planes();
+  tsl::profiler::XPlaneBuilder host_builder(host_plane);
+  host_builder.SetName(tsl::profiler::kHostThreadsPlaneName);
+  tsl::profiler::XLineBuilder line = host_builder.GetOrCreateLine(1);
+  line.SetName("Thread1");
+  const tensorflow::profiler::XEventMetadata* event_metadata =
+      host_builder.GetOrCreateEventMetadata("host_step");
+  tsl::profiler::XEventBuilder event = line.AddEvent(*event_metadata);
+  event.SetOffsetPs(1000000);
+  event.SetDurationPs(5000000);
+  ASSERT_NO_FATAL_FAILURE(
+      AddHloModuleToXSpace(xspace, kSampleHloProgramId, kSampleHloModuleText));
+  ASSERT_NO_FATAL_FAILURE(WriteXSpaceFile(path, xspace));
+}
+
+void CreateXSpaceFileWithCorruptHloProto(std::string_view path) {
+  tensorflow::profiler::XSpace xspace;
+  tensorflow::profiler::XPlane* metadata_plane = xspace.add_planes();
+  tsl::profiler::XPlaneBuilder builder(metadata_plane);
+  builder.SetName(tsl::profiler::kMetadataPlaneName);
+  const tensorflow::profiler::XStatMetadata* hlo_proto_stat =
+      builder.GetOrCreateStatMetadata(
+          tsl::profiler::GetStatTypeStr(tsl::profiler::StatType::kHloProto));
+  tensorflow::profiler::XEventMetadata* event_meta =
+      builder.GetOrCreateEventMetadata(1);
+  event_meta->set_name("corrupt_module(1)");
+  tensorflow::profiler::XStat* stat = event_meta->add_stats();
+  stat->set_metadata_id(hlo_proto_stat->id());
+  stat->set_bytes_value("\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\x01", 11);
+  ASSERT_NO_FATAL_FAILURE(WriteXSpaceFile(path, xspace));
+}
+
+void CreateXSpaceFileWithManyHloOps(std::string_view path,
+                                    int instruction_count,
+                                    int host_event_count) {
+  tensorflow::profiler::XSpace xspace;
+  tensorflow::profiler::XPlane* host_plane = xspace.add_planes();
+  tsl::profiler::XPlaneBuilder host_builder(host_plane);
+  host_builder.SetName(tsl::profiler::kHostThreadsPlaneName);
+  tsl::profiler::XLineBuilder line = host_builder.GetOrCreateLine(1);
+  line.SetName("Thread1");
+  const tensorflow::profiler::XEventMetadata* event_metadata =
+      host_builder.GetOrCreateEventMetadata("step");
+  for (int i = 0; i < host_event_count; ++i) {
+    tsl::profiler::XEventBuilder event = line.AddEvent(*event_metadata);
+    event.SetOffsetPs(static_cast<int64_t>(i) * 1000);
+    event.SetDurationPs(500);
+  }
+
+  std::string hlo_text =
+      "HloModule many_ops\nENTRY main {\n  n0 = f32[2]{0} parameter(0)\n";
+  for (int i = 1; i < instruction_count; ++i) {
+    const absl::string_view prefix =
+        (i == instruction_count - 1) ? "  ROOT n" : "  n";
+    absl::StrAppend(&hlo_text, prefix, i, " = f32[2]{0} negate(n", i - 1,
+                    ")\n");
+  }
+  absl::StrAppend(&hlo_text, "}\n");
+  ASSERT_NO_FATAL_FAILURE(
+      AddHloModuleToXSpace(xspace, /*program_id=*/7, hlo_text));
+  ASSERT_NO_FATAL_FAILURE(WriteXSpaceFile(path, xspace));
+}
+
+void ExpectHloOpsSchema(const arrow::Schema& schema) {
+  ASSERT_EQ(schema.num_fields(),
+            static_cast<int>(kExpectedHloOpsColumns.size()));
+  for (size_t i = 0; i < kExpectedHloOpsColumns.size(); ++i) {
+    EXPECT_EQ(schema.field(static_cast<int>(i))->name(),
+              kExpectedHloOpsColumns[i])
+        << "column index " << i;
+  }
+}
+
+TEST(XSpaceToParquetTablesTest, ExportsHloOpsTableWithExpectedSchemaAndValues) {
+  const std::string input_path = CreateTempParquetPath("hlo_ops.xplane.pb");
+  ASSERT_NO_FATAL_FAILURE(CreateXSpaceFileWithHloOps(input_path));
+  const std::string output_path =
+      CreateTempParquetPath("tables_hlo_ops_solo.parquet");
+
+  XProfEventsDbTableExport table{/*table_name=*/"hlo_ops",
+                                 /*output_path=*/output_path.c_str(),
+                                 /*skip_if_empty=*/false,
+                                 /*record_count=*/999};
+  char* error = nullptr;
+  const bool success = XProfEventsDbXSpaceToParquetTables(
+      input_path.c_str(), &table, /*num_tables=*/1, /*batch_size=*/0,
+      /*compression_type=*/nullptr, /*compression_level=*/-1,
+      /*max_record_count=*/0, &error);
+  EXPECT_TRUE(success);
+  EXPECT_EQ(error, nullptr) << (error ? error : "");
+  XProfEventsDbFreeString(error);
+  EXPECT_EQ(table.record_count, 4);
+
+  const absl::StatusOr<ParquetFileData> parquet = ReadParquetFile(output_path);
+  ASSERT_TRUE(parquet.ok()) << parquet.status();
+  const arrow::Table& arrow_table = *parquet->table;
+  EXPECT_EQ(arrow_table.num_rows(), 4);
+  ASSERT_NO_FATAL_FAILURE(ExpectHloOpsSchema(*arrow_table.schema()));
+
+  absl::flat_hash_map<std::string, int64_t> row_by_op;
+  std::vector<std::string> op_names;
+  for (int64_t row = 0; row < arrow_table.num_rows(); ++row) {
+    const std::string op_name = GetStringValue(arrow_table, "op_name", row);
+    row_by_op.emplace(op_name, row);
+    op_names.push_back(op_name);
+    EXPECT_EQ(GetStringValue(arrow_table, "module_name", row),
+              "sample_module(42)");
+    EXPECT_EQ(GetUInt64Value(arrow_table, "module_id", row),
+              kSampleHloProgramId);
+    EXPECT_NE(GetUInt64Value(arrow_table, "op_fingerprint", row), 0);
+    EXPECT_FALSE(GetStringValue(arrow_table, "op_fulltext", row).empty());
+    EXPECT_EQ(GetUInt32Value(arrow_table, "precision_bits", row), 32);
+    EXPECT_THAT(GetStringListValue(arrow_table, "output_shapes", row),
+                testing::Optional(ElementsAre("f32[2,2]")));
+    EXPECT_EQ(GetStringValue(arrow_table, "backend_config", row), "");
+  }
+  ASSERT_THAT(op_names, UnorderedElementsAre("lhs", "rhs", "sum", "prod"));
+
+  const int64_t lhs_row = row_by_op.at("lhs");
+  EXPECT_EQ(GetStringValue(arrow_table, "op_category", lhs_row), "parameter");
+  EXPECT_EQ(GetStringListValue(arrow_table, "input_shapes", lhs_row),
+            std::nullopt);
+  EXPECT_EQ(GetStringValue(arrow_table, "dedup_op_name", lhs_row), "");
+
+  const int64_t sum_row = row_by_op.at("sum");
+  EXPECT_EQ(GetStringValue(arrow_table, "dedup_op_name", sum_row), "sum_dedup");
+  EXPECT_EQ(GetStringValue(arrow_table, "tf_op_type", sum_row), "AddV2");
+  EXPECT_EQ(GetStringValue(arrow_table, "tf_op_name", sum_row), "layer/add");
+  EXPECT_EQ(GetStringValue(arrow_table, "source_line", sum_row), "model.py:12");
+  EXPECT_EQ(GetStringValue(arrow_table, "op_category", sum_row),
+            "non-fusion elementwise");
+  EXPECT_THAT(GetStringListValue(arrow_table, "input_shapes", sum_row),
+              testing::Optional(ElementsAre("f32[2,2]", "f32[2,2]")));
+
+  const int64_t prod_row = row_by_op.at("prod");
+  EXPECT_EQ(GetStringValue(arrow_table, "dedup_op_name", prod_row), "");
+  EXPECT_EQ(GetStringValue(arrow_table, "tf_op_type", prod_row), "MatMul");
+  EXPECT_EQ(GetStringValue(arrow_table, "tf_op_name", prod_row), "layer/dot");
+  EXPECT_EQ(GetStringValue(arrow_table, "source_line", prod_row),
+            "model.py:13");
+  EXPECT_EQ(GetStringValue(arrow_table, "op_category", prod_row), "dot");
+  EXPECT_THAT(GetStringListValue(arrow_table, "input_shapes", prod_row),
+              testing::Optional(ElementsAre("f32[2,2]", "f32[2,2]")));
+
+  for (std::string_view cost_col : kHloOpsCostColumns) {
+    const std::shared_ptr<arrow::ChunkedArray> col =
+        arrow_table.GetColumnByName(std::string(cost_col));
+    ASSERT_THAT(col, NotNull()) << cost_col;
+    EXPECT_EQ(col->null_count(), 4) << cost_col;
+  }
+}
+
+TEST(XSpaceToParquetTablesTest,
+     ExportsHloOpsCombinedEqualsSoloAndRunsBeforeEvents) {
+  const std::string input_path =
+      CreateTempParquetPath("tables_hlo_ops_combined_input.xplane.pb");
+  ASSERT_NO_FATAL_FAILURE(CreateXSpaceFileWithHloOps(input_path));
+
+  const std::string events_solo_path =
+      CreateTempParquetPath("tables_hlo_events_solo.parquet");
+  XProfEventsDbTableExport events_solo{/*table_name=*/"events",
+                                       /*output_path=*/events_solo_path.c_str(),
+                                       /*skip_if_empty=*/false,
+                                       /*record_count=*/0};
+  char* err1 = nullptr;
+  ASSERT_TRUE(XProfEventsDbXSpaceToParquetTables(
+      input_path.c_str(), &events_solo, /*num_tables=*/1, /*batch_size=*/0,
+      /*compression_type=*/"UNCOMPRESSED", /*compression_level=*/-1,
+      /*max_record_count=*/0, &err1));
+  EXPECT_EQ(err1, nullptr);
+  XProfEventsDbFreeString(err1);
+
+  const std::string hlo_solo_path =
+      CreateTempParquetPath("tables_hlo_only_solo.parquet");
+  XProfEventsDbTableExport hlo_solo{/*table_name=*/"hlo_ops",
+                                    /*output_path=*/hlo_solo_path.c_str(),
+                                    /*skip_if_empty=*/true,
+                                    /*record_count=*/0};
+  char* err2 = nullptr;
+  ASSERT_TRUE(XProfEventsDbXSpaceToParquetTables(
+      input_path.c_str(), &hlo_solo, /*num_tables=*/1, /*batch_size=*/0,
+      /*compression_type=*/"UNCOMPRESSED", /*compression_level=*/-1,
+      /*max_record_count=*/0, &err2));
+  EXPECT_EQ(err2, nullptr);
+  XProfEventsDbFreeString(err2);
+  EXPECT_EQ(hlo_solo.record_count, 4);
+
+  const std::string events_combined_path =
+      CreateTempParquetPath("tables_hlo_events_combined.parquet");
+  const std::string hlo_combined_path =
+      CreateTempParquetPath("tables_hlo_only_combined.parquet");
+  std::array<XProfEventsDbTableExport, 2> combined = {{
+      {/*table_name=*/"events", /*output_path=*/events_combined_path.c_str(),
+       /*skip_if_empty=*/false, /*record_count=*/0},
+      {/*table_name=*/"hlo_ops", /*output_path=*/hlo_combined_path.c_str(),
+       /*skip_if_empty=*/true, /*record_count=*/0},
+  }};
+  char* err3 = nullptr;
+  ASSERT_TRUE(XProfEventsDbXSpaceToParquetTables(
+      input_path.c_str(), combined.data(),
+      static_cast<uint32_t>(combined.size()), /*batch_size=*/0,
+      /*compression_type=*/"UNCOMPRESSED", /*compression_level=*/-1,
+      /*max_record_count=*/0, &err3));
+  EXPECT_EQ(err3, nullptr);
+  XProfEventsDbFreeString(err3);
+
+  EXPECT_EQ(combined[0].record_count, events_solo.record_count);
+  EXPECT_EQ(combined[1].record_count, hlo_solo.record_count);
+  const std::string events_solo_bytes = ReadBinaryFile(events_solo_path);
+  const std::string events_combined_bytes =
+      ReadBinaryFile(events_combined_path);
+  const std::string hlo_solo_bytes = ReadBinaryFile(hlo_solo_path);
+  const std::string hlo_combined_bytes = ReadBinaryFile(hlo_combined_path);
+  EXPECT_EQ(events_combined_bytes, events_solo_bytes);
+  EXPECT_EQ(hlo_combined_bytes, hlo_solo_bytes);
+
+  // Verify `hlo_ops` executes before `events` even when listed second: failing
+  // to open the `events` output still leaves the completed `hlo_ops` output.
+  const std::string hlo_before_events_path =
+      CreateTempParquetPath("tables_hlo_before_events.parquet");
+  const std::string missing_dir_events_path = tsl::io::JoinPath(
+      testing::TempDir(), "missing_hlo_events_dir/events.parquet");
+  std::array<XProfEventsDbTableExport, 2> ordered = {{
+      {/*table_name=*/"events",
+       /*output_path=*/missing_dir_events_path.c_str(),
+       /*skip_if_empty=*/false, /*record_count=*/0},
+      {/*table_name=*/"hlo_ops",
+       /*output_path=*/hlo_before_events_path.c_str(),
+       /*skip_if_empty=*/false, /*record_count=*/0},
+  }};
+  char* err4 = nullptr;
+  EXPECT_FALSE(XProfEventsDbXSpaceToParquetTables(
+      input_path.c_str(), ordered.data(), static_cast<uint32_t>(ordered.size()),
+      /*batch_size=*/0, /*compression_type=*/nullptr, /*compression_level=*/-1,
+      /*max_record_count=*/0, &err4));
+  ASSERT_THAT(err4, NotNull());
+  XProfEventsDbFreeString(err4);
+  EXPECT_EQ(ordered[0].record_count, 0);
+  EXPECT_EQ(ordered[1].record_count, 4);
+  EXPECT_TRUE(tsl::Env::Default()->FileExists(hlo_before_events_path).ok());
+}
+
+struct HloOpsSmallBatchCase {
+  uint32_t batch_size;
+  std::vector<int64_t> expected_row_groups;
+  std::string test_name;
+};
+
+class HloOpsSmallBatchSizeTest
+    : public testing::TestWithParam<HloOpsSmallBatchCase> {};
+
+TEST_P(HloOpsSmallBatchSizeTest, ProducesExpectedRowGroups) {
+  const HloOpsSmallBatchCase& params = GetParam();
+  const std::string input_path = CreateTempParquetPath(
+      absl::StrCat("tables_hlo_batch_in_", params.test_name, ".xplane.pb"));
+  ASSERT_NO_FATAL_FAILURE(CreateXSpaceFileWithHloOps(input_path));
+  const std::string output_path = CreateTempParquetPath(
+      absl::StrCat("tables_hlo_batch_out_", params.test_name, ".parquet"));
+
+  XProfEventsDbTableExport table{/*table_name=*/"hlo_ops",
+                                 /*output_path=*/output_path.c_str(),
+                                 /*skip_if_empty=*/false,
+                                 /*record_count=*/0};
+  char* error = nullptr;
+  ASSERT_TRUE(XProfEventsDbXSpaceToParquetTables(
+      input_path.c_str(), &table, /*num_tables=*/1, params.batch_size,
+      /*compression_type=*/nullptr, /*compression_level=*/-1,
+      /*max_record_count=*/0, &error));
+  EXPECT_EQ(error, nullptr);
+  XProfEventsDbFreeString(error);
+  EXPECT_EQ(table.record_count, 4);
+
+  const absl::StatusOr<ParquetFileData> parquet = ReadParquetFile(output_path);
+  ASSERT_TRUE(parquet.ok()) << parquet.status();
+  EXPECT_EQ(parquet->row_group_sizes, params.expected_row_groups);
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    BatchSizes, HloOpsSmallBatchSizeTest,
+    testing::Values(
+        HloOpsSmallBatchCase{/*batch_size=*/0, /*expected_row_groups=*/{4},
+                             /*test_name=*/"Zero"},
+        HloOpsSmallBatchCase{/*batch_size=*/1,
+                             /*expected_row_groups=*/{1, 1, 1, 1},
+                             /*test_name=*/"One"},
+        HloOpsSmallBatchCase{/*batch_size=*/2, /*expected_row_groups=*/{2, 2},
+                             /*test_name=*/"Two"},
+        HloOpsSmallBatchCase{/*batch_size=*/65536, /*expected_row_groups=*/{4},
+                             /*test_name=*/"Large"}),
+    [](const testing::TestParamInfo<HloOpsSmallBatchCase>& info) {
+      return info.param.test_name;
+    });
+
+class HloOpsBatchSizePresetTest : public testing::TestWithParam<uint32_t> {};
+
+TEST_P(HloOpsBatchSizePresetTest, UsesPresetWithoutAffectingEvents) {
+  const uint32_t batch_size = GetParam();
+  constexpr int kRecordCount = 1025;
+  const std::string input_path = CreateTempParquetPath(
+      absl::StrCat("tables_hlo_clamp_in_", batch_size, ".xplane.pb"));
+  ASSERT_NO_FATAL_FAILURE(
+      CreateXSpaceFileWithManyHloOps(input_path, kRecordCount, kRecordCount));
+
+  const std::string events_path = CreateTempParquetPath(
+      absl::StrCat("tables_hlo_clamp_events_", batch_size, ".parquet"));
+  const std::string hlo_path = CreateTempParquetPath(
+      absl::StrCat("tables_hlo_clamp_hlo_", batch_size, ".parquet"));
+  std::array<XProfEventsDbTableExport, 2> tables = {{
+      {/*table_name=*/"events", /*output_path=*/events_path.c_str(),
+       /*skip_if_empty=*/false, /*record_count=*/0},
+      {/*table_name=*/"hlo_ops", /*output_path=*/hlo_path.c_str(),
+       /*skip_if_empty=*/false, /*record_count=*/0},
+  }};
+  char* error = nullptr;
+  ASSERT_TRUE(XProfEventsDbXSpaceToParquetTables(
+      input_path.c_str(), tables.data(), static_cast<uint32_t>(tables.size()),
+      batch_size, /*compression_type=*/nullptr, /*compression_level=*/-1,
+      /*max_record_count=*/0, &error));
+  EXPECT_EQ(error, nullptr);
+  XProfEventsDbFreeString(error);
+  EXPECT_EQ(tables[0].record_count, kRecordCount);
+  EXPECT_EQ(tables[1].record_count, kRecordCount);
+
+  const absl::StatusOr<ParquetFileData> events_parquet =
+      ReadParquetFile(events_path);
+  ASSERT_TRUE(events_parquet.ok()) << events_parquet.status();
+  EXPECT_THAT(events_parquet->row_group_sizes, ElementsAre(kRecordCount));
+  EXPECT_TRUE(events_parquet->has_any_statistics);
+
+  const absl::StatusOr<ParquetFileData> hlo_parquet = ReadParquetFile(hlo_path);
+  ASSERT_TRUE(hlo_parquet.ok()) << hlo_parquet.status();
+  EXPECT_THAT(hlo_parquet->row_group_sizes, ElementsAre(kRecordCount));
+  EXPECT_FALSE(hlo_parquet->has_any_statistics);
+}
+
+INSTANTIATE_TEST_SUITE_P(PresetValues, HloOpsBatchSizePresetTest,
+                         testing::Values(0u, 2000u, 65536u),
+                         [](const testing::TestParamInfo<uint32_t>& info) {
+                           return absl::StrCat("Batch", info.param);
+                         });
+
+TEST(XSpaceToParquetTablesTest,
+     HloOpsWithoutMetadataRespectsSkipIfEmptyContract) {
+  const std::string input_path =
+      CreateTempParquetPath("tables_no_hlo.xplane.pb");
+  CreateTestXSpaceFile(input_path);
+
+  const std::string skipped_path =
+      CreateTempParquetPath("tables_no_hlo_skipped.parquet");
+  XProfEventsDbTableExport skipped{/*table_name=*/"hlo_ops",
+                                   /*output_path=*/skipped_path.c_str(),
+                                   /*skip_if_empty=*/true,
+                                   /*record_count=*/77};
+  char* err1 = nullptr;
+  ASSERT_TRUE(XProfEventsDbXSpaceToParquetTables(
+      input_path.c_str(), &skipped, /*num_tables=*/1, /*batch_size=*/0,
+      /*compression_type=*/nullptr, /*compression_level=*/-1,
+      /*max_record_count=*/0, &err1));
+  EXPECT_EQ(err1, nullptr);
+  XProfEventsDbFreeString(err1);
+  EXPECT_EQ(skipped.record_count, 0);
+  EXPECT_TRUE(absl::IsNotFound(tsl::Env::Default()->FileExists(skipped_path)));
+
+  // Fast-path skip via `HasHloOpMetas` leaves a pre-existing file untouched.
+  const std::string preexisting_path =
+      CreateTempParquetPath("tables_no_hlo_preexisting.parquet");
+  {
+    std::ofstream ofs(preexisting_path, std::ios::binary);
+    ofs << "sentinel";
+  }
+  XProfEventsDbTableExport preexisting{/*table_name=*/"hlo_ops",
+                                       /*output_path=*/preexisting_path.c_str(),
+                                       /*skip_if_empty=*/true,
+                                       /*record_count=*/99};
+  char* err2 = nullptr;
+  ASSERT_TRUE(XProfEventsDbXSpaceToParquetTables(
+      input_path.c_str(), &preexisting, /*num_tables=*/1, /*batch_size=*/0,
+      /*compression_type=*/nullptr, /*compression_level=*/-1,
+      /*max_record_count=*/0, &err2));
+  EXPECT_EQ(err2, nullptr);
+  XProfEventsDbFreeString(err2);
+  EXPECT_EQ(preexisting.record_count, 0);
+  EXPECT_EQ(ReadBinaryFile(preexisting_path), "sentinel");
+
+  const std::string kept_path =
+      CreateTempParquetPath("tables_no_hlo_kept.parquet");
+  XProfEventsDbTableExport kept{/*table_name=*/"hlo_ops",
+                                /*output_path=*/kept_path.c_str(),
+                                /*skip_if_empty=*/false,
+                                /*record_count=*/55};
+  char* err3 = nullptr;
+  ASSERT_TRUE(XProfEventsDbXSpaceToParquetTables(
+      input_path.c_str(), &kept, /*num_tables=*/1, /*batch_size=*/0,
+      /*compression_type=*/nullptr, /*compression_level=*/-1,
+      /*max_record_count=*/0, &err3));
+  EXPECT_EQ(err3, nullptr);
+  XProfEventsDbFreeString(err3);
+  EXPECT_EQ(kept.record_count, 0);
+
+  const absl::StatusOr<ParquetFileData> parquet = ReadParquetFile(kept_path);
+  ASSERT_TRUE(parquet.ok()) << parquet.status();
+  EXPECT_EQ(parquet->table->num_rows(), 0);
+  ASSERT_NO_FATAL_FAILURE(ExpectHloOpsSchema(*parquet->table->schema()));
+}
+
+TEST(XSpaceToParquetTablesTest,
+     HloOpsCorruptMetadataRespectsSkipIfEmptyContract) {
+  const std::string input_path =
+      CreateTempParquetPath("tables_corrupt_hlo.xplane.pb");
+  ASSERT_NO_FATAL_FAILURE(CreateXSpaceFileWithCorruptHloProto(input_path));
+
+  const std::string skipped_path =
+      CreateTempParquetPath("tables_corrupt_hlo_skipped.parquet");
+  XProfEventsDbTableExport skipped{/*table_name=*/"hlo_ops",
+                                   /*output_path=*/skipped_path.c_str(),
+                                   /*skip_if_empty=*/true,
+                                   /*record_count=*/13};
+  char* err1 = nullptr;
+  ASSERT_TRUE(XProfEventsDbXSpaceToParquetTables(
+      input_path.c_str(), &skipped, /*num_tables=*/1, /*batch_size=*/0,
+      /*compression_type=*/nullptr, /*compression_level=*/-1,
+      /*max_record_count=*/0, &err1));
+  EXPECT_EQ(err1, nullptr);
+  XProfEventsDbFreeString(err1);
+  EXPECT_EQ(skipped.record_count, 0);
+  EXPECT_TRUE(absl::IsNotFound(tsl::Env::Default()->FileExists(skipped_path)));
+
+  // When metadata exists, the output file is opened and deleted after writing
+  // zero records, so a pre-existing file is removed.
+  const std::string preexisting_path =
+      CreateTempParquetPath("tables_corrupt_hlo_preexisting.parquet");
+  {
+    std::ofstream ofs(preexisting_path, std::ios::binary);
+    ofs << "sentinel";
+  }
+  XProfEventsDbTableExport preexisting{/*table_name=*/"hlo_ops",
+                                       /*output_path=*/preexisting_path.c_str(),
+                                       /*skip_if_empty=*/true,
+                                       /*record_count=*/17};
+  char* err2 = nullptr;
+  ASSERT_TRUE(XProfEventsDbXSpaceToParquetTables(
+      input_path.c_str(), &preexisting, /*num_tables=*/1, /*batch_size=*/0,
+      /*compression_type=*/nullptr, /*compression_level=*/-1,
+      /*max_record_count=*/0, &err2));
+  EXPECT_EQ(err2, nullptr);
+  XProfEventsDbFreeString(err2);
+  EXPECT_EQ(preexisting.record_count, 0);
+  EXPECT_TRUE(
+      absl::IsNotFound(tsl::Env::Default()->FileExists(preexisting_path)));
+
+  const std::string kept_path =
+      CreateTempParquetPath("tables_corrupt_hlo_kept.parquet");
+  XProfEventsDbTableExport kept{/*table_name=*/"hlo_ops",
+                                /*output_path=*/kept_path.c_str(),
+                                /*skip_if_empty=*/false,
+                                /*record_count=*/19};
+  char* err3 = nullptr;
+  ASSERT_TRUE(XProfEventsDbXSpaceToParquetTables(
+      input_path.c_str(), &kept, /*num_tables=*/1, /*batch_size=*/0,
+      /*compression_type=*/nullptr, /*compression_level=*/-1,
+      /*max_record_count=*/0, &err3));
+  EXPECT_EQ(err3, nullptr);
+  XProfEventsDbFreeString(err3);
+  EXPECT_EQ(kept.record_count, 0);
+
+  const absl::StatusOr<ParquetFileData> parquet = ReadParquetFile(kept_path);
+  ASSERT_TRUE(parquet.ok()) << parquet.status();
+  EXPECT_EQ(parquet->table->num_rows(), 0);
+  ASSERT_NO_FATAL_FAILURE(ExpectHloOpsSchema(*parquet->table->schema()));
+}
+
+TEST(XSpaceToParquetTablesTest, HloOpsMaxRecordCountTruncatesOutput) {
+  const std::string input_path =
+      CreateTempParquetPath("tables_hlo_max_records.xplane.pb");
+  ASSERT_NO_FATAL_FAILURE(CreateXSpaceFileWithHloOps(input_path));
+  const std::string output_path =
+      CreateTempParquetPath("tables_hlo_max_records.parquet");
+
+  XProfEventsDbTableExport table{/*table_name=*/"hlo_ops",
+                                 /*output_path=*/output_path.c_str(),
+                                 /*skip_if_empty=*/false,
+                                 /*record_count=*/0};
+  char* error = nullptr;
+  ASSERT_TRUE(XProfEventsDbXSpaceToParquetTables(
+      input_path.c_str(), &table, /*num_tables=*/1, /*batch_size=*/0,
+      /*compression_type=*/nullptr, /*compression_level=*/-1,
+      /*max_record_count=*/2, &error));
+  EXPECT_EQ(error, nullptr);
+  XProfEventsDbFreeString(error);
+  EXPECT_EQ(table.record_count, 2);
+
+  const absl::StatusOr<ParquetFileData> parquet = ReadParquetFile(output_path);
+  ASSERT_TRUE(parquet.ok()) << parquet.status();
+  EXPECT_EQ(parquet->table->num_rows(), 2);
+  ASSERT_NO_FATAL_FAILURE(ExpectHloOpsSchema(*parquet->table->schema()));
+}
+
+TEST(XSpaceToParquetTablesTest, RejectsDuplicateHloOpsTableAndSharedPath) {
+  const std::string out_a = CreateTempParquetPath("tables_dup_hlo_a.parquet");
+  const std::string out_b = CreateTempParquetPath("tables_dup_hlo_b.parquet");
+  std::array<XProfEventsDbTableExport, 2> dup_tables = {{
+      {/*table_name=*/"hlo_ops", /*output_path=*/out_a.c_str(),
+       /*skip_if_empty=*/false, /*record_count=*/5},
+      {/*table_name=*/"hlo_ops", /*output_path=*/out_b.c_str(),
+       /*skip_if_empty=*/false, /*record_count=*/6},
+  }};
+  char* dup_err = nullptr;
+  EXPECT_FALSE(XProfEventsDbXSpaceToParquetTables(
+      "/path/does/not/exist/should_not_be_read.xplane.pb", dup_tables.data(),
+      static_cast<uint32_t>(dup_tables.size()), /*batch_size=*/0,
+      /*compression_type=*/nullptr, /*compression_level=*/-1,
+      /*max_record_count=*/0, &dup_err));
+  ASSERT_THAT(dup_err, NotNull());
+  EXPECT_THAT(dup_err, HasSubstr("Duplicate table_name: 'hlo_ops'"));
+  EXPECT_EQ(dup_tables[0].record_count, 0);
+  EXPECT_EQ(dup_tables[1].record_count, 0);
+  EXPECT_TRUE(absl::IsNotFound(tsl::Env::Default()->FileExists(out_a)));
+  EXPECT_TRUE(absl::IsNotFound(tsl::Env::Default()->FileExists(out_b)));
+  XProfEventsDbFreeString(dup_err);
+
+  const std::string shared_out =
+      CreateTempParquetPath("tables_dup_hlo_shared.parquet");
+  std::array<XProfEventsDbTableExport, 2> shared_tables = {{
+      {/*table_name=*/"events", /*output_path=*/shared_out.c_str(),
+       /*skip_if_empty=*/false, /*record_count=*/0},
+      {/*table_name=*/"hlo_ops", /*output_path=*/shared_out.c_str(),
+       /*skip_if_empty=*/true, /*record_count=*/0},
+  }};
+  char* shared_err = nullptr;
+  EXPECT_FALSE(XProfEventsDbXSpaceToParquetTables(
+      "/path/does/not/exist/should_not_be_read.xplane.pb", shared_tables.data(),
+      static_cast<uint32_t>(shared_tables.size()), /*batch_size=*/0,
+      /*compression_type=*/nullptr, /*compression_level=*/-1,
+      /*max_record_count=*/0, &shared_err));
+  ASSERT_THAT(shared_err, NotNull());
+  EXPECT_THAT(shared_err, HasSubstr("Duplicate output_path"));
+  EXPECT_TRUE(absl::IsNotFound(tsl::Env::Default()->FileExists(shared_out)));
+  XProfEventsDbFreeString(shared_err);
 }
 
 }  // namespace

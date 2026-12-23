@@ -42,6 +42,33 @@ cc_library(
 
 cc_binary(
     name = "libpywrap_events_db_c_api.so",
+    additional_linker_inputs = select({
+        "@xla//xla/tsl:macos": [],
+        "@xla//xla/tsl:windows": [],
+        "//conditions:default": [":pywrap_events_db_c_api.lds"],
+    }),
+    linkopts = select({
+        "@xla//xla/tsl:windows": [
+            "/OPT:REF",
+            "/OPT:ICF",
+            "/DEBUG:NONE",
+        ],
+        "@xla//xla/tsl:macos": [
+            "-Wl,-dead_strip",
+            "-Wl,-S",
+        ],
+        "//conditions:default": [
+            "-Wl,-Bsymbolic-functions",
+            # Omit -Wl,--exclude-libs,ALL: pywrap_events_db_c_api is an
+            # alwayslink cc_library, so excluding archives overrides the version
+            # script and hides the C API symbols; `local: *;` in the script
+            # already hides everything else.
+            "-Wl,--version-script=$(execpath :pywrap_events_db_c_api.lds)",
+            "-Wl,--gc-sections",
+            "-Wl,--icf=all",
+            "-Wl,--strip-all",
+        ],
+    }),
     linkshared = True,
     deps = [":pywrap_events_db_c_api"],
 )

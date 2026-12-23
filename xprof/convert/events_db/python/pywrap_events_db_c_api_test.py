@@ -14,10 +14,12 @@
 # ==============================================================================
 """Tests for Events DB C API Python bindings."""
 
+import ctypes
 import dataclasses
 import functools
 import gc
 import os
+from unittest import mock
 import weakref
 
 from absl.testing import absltest
@@ -961,6 +963,25 @@ class HloOpsParquetWriterTest(parameterized.TestCase):
     gc.collect()
     self.assertIsNone(ref())
     self.assertFalse(os.path.exists(output_path))
+
+
+class DlopenModeTest(absltest.TestCase):
+
+  def test_uses_rtld_local_without_global_or_deepbind(self):
+    self.assertEqual(
+        events_db._get_dlopen_mode(),
+        getattr(os, "RTLD_LAZY", 1) | ctypes.RTLD_LOCAL,
+    )
+    with (
+        mock.patch.object(os, "RTLD_LAZY", 0x1, create=True),
+        mock.patch.object(os, "RTLD_DEEPBIND", 0x8, create=True),
+        mock.patch.object(ctypes, "RTLD_GLOBAL", 0x2, create=True),
+        mock.patch.object(ctypes, "RTLD_LOCAL", 0x4, create=True),
+    ):
+      mode = events_db._get_dlopen_mode()
+      self.assertEqual(mode, 0x1 | 0x4)
+      self.assertEqual(mode & 0x2, 0)
+      self.assertEqual(mode & 0x8, 0)
 
 
 if __name__ == "__main__":

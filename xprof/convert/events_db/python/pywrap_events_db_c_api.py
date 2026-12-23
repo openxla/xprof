@@ -162,8 +162,14 @@ def _find_lib_paths() -> tuple[str, ...]:
 
 
 def _get_dlopen_mode() -> int:
-  """Returns dlopen flags for loading the C API library."""
-  return getattr(os, "RTLD_LAZY", 1) | getattr(ctypes, "RTLD_GLOBAL", 0)
+  """Returns dlopen flags for loading the C API library with local visibility.
+
+  Uses `RTLD_LOCAL` (without `RTLD_DEEPBIND`) so internal symbols stay isolated
+  from the process symbol table, including on platforms without a linker version
+  script (such as macOS), while preserving allocator and sanitizer
+  interposition.
+  """
+  return getattr(os, "RTLD_LAZY", 1) | ctypes.RTLD_LOCAL
 
 
 @functools.cache

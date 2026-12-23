@@ -28276,6 +28276,8 @@ TEST_F(RealTimelineImGuiFixture, CollapseExpandAllProcessesInAllSection) {
 
   EXPECT_FALSE(timeline_.timeline_data().groups[0].expanded);
   EXPECT_FALSE(timeline_.timeline_data().groups[2].expanded);
+  EXPECT_TRUE(timeline_.group_visible()[0]);
+  EXPECT_TRUE(timeline_.group_visible()[2]);
   // Child thread tracks keep their individual expansion state untouched.
   EXPECT_FALSE(timeline_.timeline_data().groups[1].expanded);
   EXPECT_TRUE(timeline_.timeline_data().groups[3].expanded);
@@ -28501,6 +28503,8 @@ TEST_F(RealTimelineImGuiFixture, SectionIsolationBetweenPinnedHiddenAndAll) {
   EXPECT_TRUE(timeline_.timeline_data().groups[0].expanded);
   EXPECT_FALSE(timeline_.timeline_data().groups[2].expanded);
   EXPECT_TRUE(timeline_.timeline_data().groups[4].expanded);
+  EXPECT_FALSE(timeline_.group_visible()[2]);
+  EXPECT_TRUE(timeline_.group_visible()[4]);
 }
 
 TEST_F(RealTimelineImGuiFixture, CollapseAllOnFoldedSection) {
@@ -28651,6 +28655,18 @@ TEST_F(RealTimelineImGuiFixture, ExpandAllOnFoldedSectionUnfoldsSection) {
   EXPECT_TRUE(timeline_.group_visible()[0]);
   EXPECT_FALSE(timeline_.timeline_data().groups[2].expanded);
   EXPECT_TRUE(timeline_.timeline_data().groups[4].expanded);
+
+  // Collapse All folds Hidden again, without folding Pinned or All.
+  io.AddMouseButtonEvent(0, true);
+  SimulateFrame();
+  io.AddMouseButtonEvent(0, false);
+  SimulateFrame();
+
+  EXPECT_FALSE(timeline_.timeline_data().groups[0].expanded);
+  EXPECT_TRUE(timeline_.timeline_data().groups[1].expanded);
+  EXPECT_FALSE(timeline_.group_visible()[0]);
+  EXPECT_TRUE(timeline_.group_visible()[2]);
+  EXPECT_TRUE(timeline_.group_visible()[4]);
 }
 
 TEST_F(RealTimelineImGuiFixture, ButtonNotRenderedWhenNoProcessIsExpandable) {

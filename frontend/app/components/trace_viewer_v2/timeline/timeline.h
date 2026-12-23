@@ -2595,8 +2595,9 @@ class Timeline {
                      Pixel group_bottom);
 
   // Applies a Collapse/Expand All click on `header_group`, setting all
-  // expandable process tracks in the section to `target_expanded` and
-  // expanding the section header if `target_expanded` is true.
+  // expandable process tracks in the section to `target_expanded`. Expands the
+  // section header when `target_expanded` is true, and folds the Pinned and
+  // Hidden section headers on collapse while keeping All visible.
   void HandleCollapseExpandAllClick(const Group* header_group, int header_id,
                                     bool target_expanded,
                                     bool& section_expanded);

@@ -5328,9 +5328,11 @@ void Timeline::HandleCollapseExpandAllClick(const Group* header_group,
     }
   }
   SaveExpandedStates(section_processes);
-  if (target_expanded && !section_expanded) {
-    BeginExpandToggleMotion(header_id, false);
-    section_expanded = true;
+  // Keep the collapsed process list visible in All, but fold Pinned and Hidden.
+  if (section_expanded != target_expanded &&
+      (target_expanded || header_id != kAllHeaderId)) {
+    BeginExpandToggleMotion(header_id, section_expanded);
+    section_expanded = target_expanded;
   }
   event_clicked_this_frame_ = true;
 }

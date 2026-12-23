@@ -18,6 +18,7 @@ limitations under the License.
 #include <fstream>
 #include <ios>
 #include <iterator>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <string>
@@ -1812,6 +1813,664 @@ TEST(XSpaceToParquetTablesTest, RejectsDuplicateHloOpsTableAndSharedPath) {
   EXPECT_THAT(shared_err, HasSubstr("Duplicate output_path"));
   EXPECT_TRUE(absl::IsNotFound(tsl::Env::Default()->FileExists(shared_out)));
   XProfEventsDbFreeString(shared_err);
+}
+
+// ---------------------------------------------------------------------------
+// Tests for XProfEventsDbHloOpsWriter
+// ---------------------------------------------------------------------------
+
+struct HloOpsWriterDeleter {
+  void operator()(XProfEventsDbHloOpsWriter* writer) const {
+    XProfEventsDbDestroyHloOpsWriter(writer);
+  }
+};
+
+using ScopedHloOpsWriter =
+    std::unique_ptr<XProfEventsDbHloOpsWriter, HloOpsWriterDeleter>;
+
+struct ProgramSpec {
+  uint64_t program_id;
+  std::string_view module_name;
+  std::string_view op_prefix;
+  int instruction_count;
+};
+
+void CreateHostXSpaceFile(std::string_view path,
+                          const std::vector<ProgramSpec>& programs,
+                          int host_event_count) {
+  tensorflow::profiler::XSpace xspace;
+  if (host_event_count > 0) {
+    tensorflow::profiler::XPlane* host_plane = xspace.add_planes();
+    tsl::profiler::XPlaneBuilder host_builder(host_plane);
+    host_builder.SetName(tsl::profiler::kHostThreadsPlaneName);
+    tsl::profiler::XLineBuilder line = host_builder.GetOrCreateLine(1);
+    line.SetName("Thread1");
+    const tensorflow::profiler::XEventMetadata* event_meta =
+        host_builder.GetOrCreateEventMetadata("step");
+    for (int i = 0; i < host_event_count; ++i) {
+      tsl::profiler::XEventBuilder event = line.AddEvent(*event_meta);
+      event.SetOffsetPs(static_cast<int64_t>(i) * 1000);
+      event.SetDurationPs(500);
+    }
+  }
+  for (const ProgramSpec& spec : programs) {
+    std::string hlo =
+        absl::StrCat("HloModule ", spec.module_name, "\nENTRY main {\n  ",
+                     spec.op_prefix, "0 = f32[2]{0} parameter(0)\n");
+    for (int i = 1; i < spec.instruction_count; ++i) {
+      const absl::string_view root =
+          (i == spec.instruction_count - 1) ? "  ROOT " : "  ";
+      absl::StrAppend(&hlo, root, spec.op_prefix, i, " = f32[2]{0} negate(",
+                      spec.op_prefix, i - 1, ")\n");
+    }
+    absl::StrAppend(&hlo, "}\n");
+    ASSERT_NO_FATAL_FAILURE(AddHloModuleToXSpace(xspace, spec.program_id, hlo));
+  }
+  ASSERT_NO_FATAL_FAILURE(WriteXSpaceFile(path, xspace));
+}
+
+absl::StatusOr<arrow::Compression::type> ReadFirstColumnCompression(
+    absl::string_view file_path) {
+  TF_ASSIGN_OR_RETURN(
+      std::shared_ptr<arrow::io::ReadableFile>  // NOLINT(misc-include-cleaner)
+          infile,
+      xprof::events_db::internal::ToAbslStatusOr(
+          arrow::io::ReadableFile::Open(  // NOLINT(misc-include-cleaner)
+              std::string(file_path))));
+  TF_ASSIGN_OR_RETURN(
+      std::unique_ptr<parquet::arrow::FileReader> reader,
+      xprof::events_db::internal::ToAbslStatusOr(
+          parquet::arrow::OpenFile(infile, arrow::default_memory_pool())));
+  // `parquet::FileMetaData`, `parquet::RowGroupMetaData`, and
+  // `parquet::ColumnChunkMetaData` are transitive via `parquet/arrow/reader.h`.
+  return reader->parquet_reader()
+      ->metadata()  // NOLINT(misc-include-cleaner)
+      ->RowGroup(0)
+      ->ColumnChunk(0)
+      ->compression();
+}
+
+void WriteSentinelFile(const std::string& path) {
+  std::ofstream ofs(path, std::ios::binary);
+  ASSERT_TRUE(ofs.is_open());
+  ofs << "sentinel";
+}
+
+TEST(HloOpsWriterTest, CreateValidationLazyOpenAndNullHandles) {
+  const std::string out = CreateTempParquetPath("writer_valid_lazy.parquet");
+  char* err = nullptr;
+  EXPECT_EQ(
+      XProfEventsDbCreateHloOpsWriter(nullptr, false, 0, nullptr, -1, 0, &err),
+      nullptr);
+  ASSERT_THAT(err, NotNull());
+  EXPECT_THAT(err, HasSubstr("output_path"));
+  XProfEventsDbFreeString(err);
+
+  EXPECT_EQ(XProfEventsDbCreateHloOpsWriter("", false, 0, nullptr, -1, 0, &err),
+            nullptr);
+  ASSERT_THAT(err, NotNull());
+  XProfEventsDbFreeString(err);
+
+  EXPECT_EQ(XProfEventsDbCreateHloOpsWriter(out.c_str(), false, 0, "BOGUS", -1,
+                                            0, &err),
+            nullptr);
+  ASSERT_THAT(err, NotNull());
+  EXPECT_THAT(err, HasSubstr("Invalid compression type"));
+  XProfEventsDbFreeString(err);
+
+  EXPECT_EQ(XProfEventsDbCreateHloOpsWriter(out.c_str(), false, 0, nullptr, 3,
+                                            0, nullptr),
+            nullptr);
+
+  constexpr uint32_t kMaxBatchSize =
+      static_cast<uint32_t>(std::numeric_limits<int32_t>::max());
+  EXPECT_EQ(XProfEventsDbCreateHloOpsWriter(out.c_str(), /*skip_if_empty=*/true,
+                                            kMaxBatchSize + 1, nullptr, -1, 0,
+                                            &err),
+            nullptr);
+  ASSERT_THAT(err, NotNull());
+  EXPECT_THAT(err, HasSubstr("batch_size"));
+  XProfEventsDbFreeString(err);
+  EXPECT_TRUE(absl::IsNotFound(tsl::Env::Default()->FileExists(out)));
+
+  ScopedHloOpsWriter max_batch_writer(XProfEventsDbCreateHloOpsWriter(
+      out.c_str(), /*skip_if_empty=*/true, kMaxBatchSize, nullptr, -1, 0,
+      &err));
+  ASSERT_NE(max_batch_writer, nullptr);
+  EXPECT_EQ(err, nullptr);
+  EXPECT_TRUE(absl::IsNotFound(tsl::Env::Default()->FileExists(out)));
+
+  // Valid creation clears a pre-populated error pointer and stays lazy.
+  char sentinel_char = 'x';
+  err = &sentinel_char;
+  ScopedHloOpsWriter writer(XProfEventsDbCreateHloOpsWriter(
+      out.c_str(), /*skip_if_empty=*/true, /*batch_size=*/0,
+      /*compression_type=*/nullptr, /*compression_level=*/-1,
+      /*max_record_count=*/0, &err));
+  ASSERT_NE(writer, nullptr);
+  EXPECT_EQ(err, nullptr);
+  EXPECT_TRUE(absl::IsNotFound(tsl::Env::Default()->FileExists(out)));
+
+  // Null destroy is a no-op; null finalize zeroes count and returns false.
+  XProfEventsDbDestroyHloOpsWriter(nullptr);
+  uint64_t count = 99;
+  EXPECT_FALSE(XProfEventsDbFinalizeHloOpsWriter(nullptr, &count, &err));
+  EXPECT_EQ(count, 0);
+  ASSERT_THAT(err, NotNull());
+  XProfEventsDbFreeString(err);
+}
+
+TEST(HloOpsWriterTest, NullWriterDelegatesAndRejectsInvalidArguments) {
+  const std::string input = CreateTempParquetPath("writer_null_in.xplane.pb");
+  ASSERT_NO_FATAL_FAILURE(CreateTestXSpaceFile(input));
+  const std::string events_out =
+      CreateTempParquetPath("writer_null_events.parquet");
+
+  XProfEventsDbTableExport ev{/*table_name=*/"events",
+                              /*output_path=*/events_out.c_str(),
+                              /*skip_if_empty=*/false, /*record_count=*/9};
+  char* err = nullptr;
+  EXPECT_TRUE(XProfEventsDbXSpaceToParquetTablesWithHloOpsWriter(
+      input.c_str(), &ev, /*num_tables=*/1, /*hlo_ops_writer=*/nullptr, 0,
+      nullptr, -1, 0, &err));
+  EXPECT_EQ(err, nullptr);
+  EXPECT_EQ(ev.record_count, 2);
+
+  // num_tables == 0 and hlo_ops_writer == nullptr.
+  EXPECT_FALSE(XProfEventsDbXSpaceToParquetTablesWithHloOpsWriter(
+      input.c_str(), nullptr, 0, nullptr, 0, nullptr, -1, 0, &err));
+  ASSERT_THAT(err, NotNull());
+  XProfEventsDbFreeString(err);
+
+  // (num_tables > 0) != (tables != nullptr) fails and poisons writer.
+  const std::string w1_out = CreateTempParquetPath("writer_bad_arg1.parquet");
+  ScopedHloOpsWriter w1(XProfEventsDbCreateHloOpsWriter(
+      w1_out.c_str(), true, 0, nullptr, -1, 0, nullptr));
+  ASSERT_NE(w1, nullptr);
+  EXPECT_FALSE(XProfEventsDbXSpaceToParquetTablesWithHloOpsWriter(
+      input.c_str(), nullptr, /*num_tables=*/1, w1.get(), 0, nullptr, -1, 0,
+      &err));
+  ASSERT_THAT(err, NotNull());
+  EXPECT_THAT(err, HasSubstr("tables must not be null"));
+  XProfEventsDbFreeString(err);
+  uint64_t count = 7;
+  EXPECT_FALSE(XProfEventsDbFinalizeHloOpsWriter(w1.get(), &count, &err));
+  EXPECT_EQ(count, 0);
+  XProfEventsDbFreeString(err);
+
+  const std::string w2_out = CreateTempParquetPath("writer_bad_arg2.parquet");
+  ScopedHloOpsWriter w2(XProfEventsDbCreateHloOpsWriter(
+      w2_out.c_str(), true, 0, nullptr, -1, 0, nullptr));
+  ASSERT_NE(w2, nullptr);
+  EXPECT_FALSE(XProfEventsDbXSpaceToParquetTablesWithHloOpsWriter(
+      input.c_str(), &ev, /*num_tables=*/0, w2.get(), 0, nullptr, -1, 0, &err));
+  ASSERT_THAT(err, NotNull());
+  EXPECT_THAT(err, HasSubstr("tables must be null"));
+  XProfEventsDbFreeString(err);
+
+  // Rejects "hlo_ops" in tables when hlo_ops_writer is provided.
+  const std::string w3_out = CreateTempParquetPath("writer_dup_hlo.parquet");
+  const std::string other_out = CreateTempParquetPath("writer_other.parquet");
+  ScopedHloOpsWriter w3(XProfEventsDbCreateHloOpsWriter(
+      w3_out.c_str(), true, 0, nullptr, -1, 0, nullptr));
+  ASSERT_NE(w3, nullptr);
+  XProfEventsDbTableExport hlo_entry{/*table_name=*/"hlo_ops",
+                                     /*output_path=*/other_out.c_str(),
+                                     /*skip_if_empty=*/false,
+                                     /*record_count=*/11};
+  EXPECT_FALSE(XProfEventsDbXSpaceToParquetTablesWithHloOpsWriter(
+      input.c_str(), &hlo_entry, 1, w3.get(), 0, nullptr, -1, 0, &err));
+  EXPECT_EQ(hlo_entry.record_count, 0);
+  ASSERT_THAT(err, NotNull());
+  EXPECT_THAT(err, HasSubstr("Cannot include 'hlo_ops' in tables"));
+  XProfEventsDbFreeString(err);
+
+  // Rejects output_path colliding with writer's output_path.
+  const std::string w4_out = CreateTempParquetPath("writer_collide.parquet");
+  ScopedHloOpsWriter w4(XProfEventsDbCreateHloOpsWriter(
+      w4_out.c_str(), true, 0, nullptr, -1, 0, nullptr));
+  ASSERT_NE(w4, nullptr);
+  XProfEventsDbTableExport colliding{/*table_name=*/"events",
+                                     /*output_path=*/w4_out.c_str(),
+                                     /*skip_if_empty=*/false,
+                                     /*record_count=*/12};
+  EXPECT_FALSE(XProfEventsDbXSpaceToParquetTablesWithHloOpsWriter(
+      input.c_str(), &colliding, 1, w4.get(), 0, nullptr, -1, 0, &err));
+  EXPECT_EQ(colliding.record_count, 0);
+  ASSERT_THAT(err, NotNull());
+  EXPECT_THAT(err, HasSubstr("colliding with hlo_ops_writer"));
+  XProfEventsDbFreeString(err);
+  EXPECT_TRUE(absl::IsNotFound(tsl::Env::Default()->FileExists(w4_out)));
+}
+
+TEST(HloOpsWriterTest, CrossHostDedupAndNumTablesZeroIgnoresPerCallOptions) {
+  const std::string host1 = CreateTempParquetPath("writer_dedup_h1.xplane.pb");
+  const std::string host2 = CreateTempParquetPath("writer_dedup_h2.xplane.pb");
+  const std::string host3 = CreateTempParquetPath("writer_dedup_h3.xplane.pb");
+  ASSERT_NO_FATAL_FAILURE(
+      CreateHostXSpaceFile(host1, {{1, "mod_a", "a", 2}}, 0));
+  ASSERT_NO_FATAL_FAILURE(CreateHostXSpaceFile(
+      host2, {{1, "mod_a", "a", 2}, {2, "mod_b", "b", 3}}, 0));
+  ASSERT_NO_FATAL_FAILURE(CreateTestXSpaceFile(host3));
+
+  const std::string out = CreateTempParquetPath("writer_dedup_out.parquet");
+  ScopedHloOpsWriter writer(XProfEventsDbCreateHloOpsWriter(
+      out.c_str(), /*skip_if_empty=*/true, /*batch_size=*/0,
+      /*compression_type=*/nullptr, /*compression_level=*/-1,
+      /*max_record_count=*/0, nullptr));
+  ASSERT_NE(writer, nullptr);
+
+  // Per-call compression/batch/cap are ignored when num_tables == 0.
+  for (const std::string* host : {&host1, &host2, &host3}) {
+    char* err = nullptr;
+    ASSERT_TRUE(XProfEventsDbXSpaceToParquetTablesWithHloOpsWriter(
+        host->c_str(), nullptr, 0, writer.get(), /*batch_size=*/1,
+        /*compression_type=*/"BOGUS", /*compression_level=*/99,
+        /*max_record_count=*/1, &err))
+        << (err ? err : "");
+    EXPECT_EQ(err, nullptr);
+  }
+
+  uint64_t count = 0;
+  char* err = nullptr;
+  ASSERT_TRUE(XProfEventsDbFinalizeHloOpsWriter(writer.get(), &count, &err))
+      << (err ? err : "");
+  EXPECT_EQ(err, nullptr);
+  EXPECT_EQ(count, 5);
+  writer.reset();
+
+  const absl::StatusOr<ParquetFileData> parquet = ReadParquetFile(out);
+  ASSERT_TRUE(parquet.ok()) << parquet.status();
+  EXPECT_THAT(parquet->row_group_sizes, ElementsAre(5));
+  ASSERT_NO_FATAL_FAILURE(ExpectHloOpsSchema(*parquet->table->schema()));
+  std::vector<std::string> op_names;
+  for (int64_t row = 0; row < parquet->table->num_rows(); ++row) {
+    op_names.push_back(GetStringValue(*parquet->table, "op_name", row));
+  }
+  EXPECT_THAT(op_names, UnorderedElementsAre("a0", "a1", "b0", "b1", "b2"));
+}
+
+TEST(HloOpsWriterTest, CombinedWithEventsIndependentOptionsAndOrdering) {
+  const std::string input = CreateTempParquetPath("writer_combo_in.xplane.pb");
+  ASSERT_NO_FATAL_FAILURE(
+      CreateHostXSpaceFile(input, {{10, "mod_c", "c", 4}}, 5));
+  const std::string events_out =
+      CreateTempParquetPath("writer_combo_events.parquet");
+  const std::string writer_out =
+      CreateTempParquetPath("writer_combo_hlo.parquet");
+
+  ScopedHloOpsWriter writer(XProfEventsDbCreateHloOpsWriter(
+      writer_out.c_str(), /*skip_if_empty=*/true, /*batch_size=*/2,
+      /*compression_type=*/"ZSTD", /*compression_level=*/3,
+      /*max_record_count=*/0, nullptr));
+  ASSERT_NE(writer, nullptr);
+
+  XProfEventsDbTableExport ev{/*table_name=*/"events",
+                              /*output_path=*/events_out.c_str(),
+                              /*skip_if_empty=*/false, /*record_count=*/0};
+  char* err = nullptr;
+  ASSERT_TRUE(XProfEventsDbXSpaceToParquetTablesWithHloOpsWriter(
+      input.c_str(), &ev, 1, writer.get(), /*batch_size=*/200,
+      /*compression_type=*/"UNCOMPRESSED", /*compression_level=*/-1,
+      /*max_record_count=*/3, &err))
+      << (err ? err : "");
+  EXPECT_EQ(ev.record_count, 3);
+
+  uint64_t hlo_count = 0;
+  ASSERT_TRUE(XProfEventsDbFinalizeHloOpsWriter(writer.get(), &hlo_count, &err))
+      << (err ? err : "");
+  EXPECT_EQ(hlo_count, 4);
+  writer.reset();
+
+  const absl::StatusOr<ParquetFileData> ev_pq = ReadParquetFile(events_out);
+  ASSERT_TRUE(ev_pq.ok()) << ev_pq.status();
+  EXPECT_THAT(ev_pq->row_group_sizes, ElementsAre(3));
+  const absl::StatusOr<arrow::Compression::type> ev_codec =
+      ReadFirstColumnCompression(events_out);
+  ASSERT_TRUE(ev_codec.ok()) << ev_codec.status();
+  EXPECT_EQ(*ev_codec, arrow::Compression::UNCOMPRESSED);
+
+  const absl::StatusOr<ParquetFileData> hlo_pq = ReadParquetFile(writer_out);
+  ASSERT_TRUE(hlo_pq.ok()) << hlo_pq.status();
+  EXPECT_THAT(hlo_pq->row_group_sizes, ElementsAre(2, 2));
+  const absl::StatusOr<arrow::Compression::type> hlo_codec =
+      ReadFirstColumnCompression(writer_out);
+  ASSERT_TRUE(hlo_codec.ok()) << hlo_codec.status();
+  EXPECT_EQ(*hlo_codec, arrow::Compression::ZSTD);
+
+  // Writer batch_size=200 sets max_row_group_rows via the preset and disables
+  // statistics, while events keeps per-call 200 and default stats.
+  const std::string many_in = CreateTempParquetPath("writer_many_in.xplane.pb");
+  ASSERT_NO_FATAL_FAILURE(CreateXSpaceFileWithManyHloOps(many_in, 130, 130));
+  const std::string many_ev = CreateTempParquetPath("writer_many_ev.parquet");
+  const std::string many_hlo = CreateTempParquetPath("writer_many_hlo.parquet");
+  ScopedHloOpsWriter preset_writer(XProfEventsDbCreateHloOpsWriter(
+      many_hlo.c_str(), true, /*batch_size=*/200, nullptr, -1, 0, nullptr));
+  ASSERT_NE(preset_writer, nullptr);
+  XProfEventsDbTableExport ev2{/*table_name=*/"events",
+                               /*output_path=*/many_ev.c_str(),
+                               /*skip_if_empty=*/false, /*record_count=*/0};
+  ASSERT_TRUE(XProfEventsDbXSpaceToParquetTablesWithHloOpsWriter(
+      many_in.c_str(), &ev2, 1, preset_writer.get(), /*batch_size=*/200,
+      nullptr, -1, 0, &err));
+  uint64_t many_count = 0;
+  ASSERT_TRUE(XProfEventsDbFinalizeHloOpsWriter(preset_writer.get(),
+                                                &many_count, &err));
+  EXPECT_EQ(many_count, 130);
+  preset_writer.reset();
+  const absl::StatusOr<ParquetFileData> many_ev_pq = ReadParquetFile(many_ev);
+  ASSERT_TRUE(many_ev_pq.ok()) << many_ev_pq.status();
+  EXPECT_THAT(many_ev_pq->row_group_sizes, ElementsAre(130));
+  EXPECT_TRUE(many_ev_pq->has_any_statistics);
+  const absl::StatusOr<ParquetFileData> many_hlo_pq = ReadParquetFile(many_hlo);
+  ASSERT_TRUE(many_hlo_pq.ok()) << many_hlo_pq.status();
+  EXPECT_THAT(many_hlo_pq->row_group_sizes, ElementsAre(130));
+  EXPECT_FALSE(many_hlo_pq->has_any_statistics);
+
+  // Writer executes before `events`: a failing events output path leaves the
+  // writer's file opened and poisons the writer; destroy deletes it.
+  const std::string ord_hlo = CreateTempParquetPath("writer_ord_hlo.parquet");
+  const std::string missing_ev = tsl::io::JoinPath(
+      testing::TempDir(), "missing_writer_ev_dir/events.parquet");
+  ScopedHloOpsWriter ord(XProfEventsDbCreateHloOpsWriter(
+      ord_hlo.c_str(), true, 0, nullptr, -1, 0, nullptr));
+  ASSERT_NE(ord, nullptr);
+  XProfEventsDbTableExport bad_ev{/*table_name=*/"events",
+                                  /*output_path=*/missing_ev.c_str(),
+                                  /*skip_if_empty=*/false, /*record_count=*/0};
+  EXPECT_FALSE(XProfEventsDbXSpaceToParquetTablesWithHloOpsWriter(
+      input.c_str(), &bad_ev, 1, ord.get(), 0, nullptr, -1, 0, &err));
+  ASSERT_THAT(err, NotNull());
+  XProfEventsDbFreeString(err);
+  EXPECT_TRUE(tsl::Env::Default()->FileExists(ord_hlo).ok());
+  EXPECT_FALSE(XProfEventsDbFinalizeHloOpsWriter(ord.get(), &hlo_count, &err));
+  XProfEventsDbFreeString(err);
+  ord.reset();
+  EXPECT_TRUE(absl::IsNotFound(tsl::Env::Default()->FileExists(ord_hlo)));
+}
+
+TEST(HloOpsWriterTest, RowCapSkipsSubsequentHloParsingAndReads) {
+  const std::string h1 = CreateTempParquetPath("writer_cap_h1.xplane.pb");
+  const std::string h2 = CreateTempParquetPath("writer_cap_h2.xplane.pb");
+  const std::string h3 = CreateTempParquetPath("writer_cap_h3.xplane.pb");
+  ASSERT_NO_FATAL_FAILURE(CreateHostXSpaceFile(h1, {{1, "m1", "a", 4}}, 0));
+  ASSERT_NO_FATAL_FAILURE(CreateHostXSpaceFile(h2, {{2, "m2", "b", 4}}, 0));
+  ASSERT_NO_FATAL_FAILURE(CreateHostXSpaceFile(h3, {{3, "m3", "c", 2}}, 1));
+
+  // Cap of 5 reached mid-way through host 2 (4 + 4 -> 5).
+  const std::string out = CreateTempParquetPath("writer_cap_out.parquet");
+  const std::string ev_out = CreateTempParquetPath("writer_cap_ev.parquet");
+  ScopedHloOpsWriter writer(XProfEventsDbCreateHloOpsWriter(
+      out.c_str(), true, 0, nullptr, -1, /*max_record_count=*/5, nullptr));
+  ASSERT_NE(writer, nullptr);
+  char* err = nullptr;
+  ASSERT_TRUE(XProfEventsDbXSpaceToParquetTablesWithHloOpsWriter(
+      h1.c_str(), nullptr, 0, writer.get(), 0, nullptr, -1, 0, &err));
+  ASSERT_TRUE(XProfEventsDbXSpaceToParquetTablesWithHloOpsWriter(
+      h2.c_str(), nullptr, 0, writer.get(), 0, nullptr, -1, 0, &err));
+  // With num_tables == 0 and cap reached, input_path is not read.
+  EXPECT_TRUE(XProfEventsDbXSpaceToParquetTablesWithHloOpsWriter(
+      "/path/does/not/exist/skipped.xplane.pb", nullptr, 0, writer.get(), 0,
+      nullptr, -1, 0, &err))
+      << (err ? err : "");
+  // With events requested and cap reached, events still exports.
+  XProfEventsDbTableExport ev{/*table_name=*/"events",
+                              /*output_path=*/ev_out.c_str(),
+                              /*skip_if_empty=*/false, /*record_count=*/0};
+  ASSERT_TRUE(XProfEventsDbXSpaceToParquetTablesWithHloOpsWriter(
+      h3.c_str(), &ev, 1, writer.get(), 0, nullptr, -1, 0, &err));
+  EXPECT_EQ(ev.record_count, 1);
+  uint64_t count = 0;
+  ASSERT_TRUE(XProfEventsDbFinalizeHloOpsWriter(writer.get(), &count, &err));
+  EXPECT_EQ(count, 5);
+  writer.reset();
+  const absl::StatusOr<ParquetFileData> pq = ReadParquetFile(out);
+  ASSERT_TRUE(pq.ok()) << pq.status();
+  EXPECT_EQ(pq->table->num_rows(), 5);
+
+  // Exact-boundary cap (4 on 4-op host 1) also sets cap_reached.
+  const std::string exact_out = CreateTempParquetPath("writer_cap_eq.parquet");
+  ScopedHloOpsWriter exact(
+      XProfEventsDbCreateHloOpsWriter(exact_out.c_str(), true, 0, nullptr, -1,
+                                      /*max_record_count=*/4, nullptr));
+  ASSERT_NE(exact, nullptr);
+  ASSERT_TRUE(XProfEventsDbXSpaceToParquetTablesWithHloOpsWriter(
+      h1.c_str(), nullptr, 0, exact.get(), 0, nullptr, -1, 0, &err));
+  EXPECT_TRUE(XProfEventsDbXSpaceToParquetTablesWithHloOpsWriter(
+      "/path/does/not/exist/skipped_exact.xplane.pb", nullptr, 0, exact.get(),
+      0, nullptr, -1, 0, &err));
+  ASSERT_TRUE(XProfEventsDbFinalizeHloOpsWriter(exact.get(), &count, &err));
+  EXPECT_EQ(count, 4);
+}
+
+TEST(HloOpsWriterTest, SkipIfEmptyContractForZeroRows) {
+  const std::string no_hlo = CreateTempParquetPath("writer_no_hlo.xplane.pb");
+  const std::string corrupt = CreateTempParquetPath("writer_corrupt.xplane.pb");
+  ASSERT_NO_FATAL_FAILURE(CreateTestXSpaceFile(no_hlo));
+  ASSERT_NO_FATAL_FAILURE(CreateXSpaceFileWithCorruptHloProto(corrupt));
+  char* err = nullptr;
+  uint64_t count = 0;
+
+  // skip_if_empty=true, never opened -> leaves sentinel untouched.
+  const std::string skip_unopened =
+      CreateTempParquetPath("writer_skip_unopened.parquet");
+  ASSERT_NO_FATAL_FAILURE(WriteSentinelFile(skip_unopened));
+  {
+    ScopedHloOpsWriter w(XProfEventsDbCreateHloOpsWriter(
+        skip_unopened.c_str(), true, 0, nullptr, -1, 0, nullptr));
+    ASSERT_TRUE(XProfEventsDbXSpaceToParquetTablesWithHloOpsWriter(
+        no_hlo.c_str(), nullptr, 0, w.get(), 0, nullptr, -1, 0, &err));
+    count = 5;
+    ASSERT_TRUE(XProfEventsDbFinalizeHloOpsWriter(w.get(), &count, &err));
+    EXPECT_EQ(count, 0);
+  }
+  EXPECT_EQ(ReadBinaryFile(skip_unopened), "sentinel");
+
+  // skip_if_empty=true, opened via corrupt HloProto -> deletes file.
+  const std::string skip_opened =
+      CreateTempParquetPath("writer_skip_opened.parquet");
+  ASSERT_NO_FATAL_FAILURE(WriteSentinelFile(skip_opened));
+  {
+    ScopedHloOpsWriter w(XProfEventsDbCreateHloOpsWriter(
+        skip_opened.c_str(), true, 0, nullptr, -1, 0, nullptr));
+    ASSERT_TRUE(XProfEventsDbXSpaceToParquetTablesWithHloOpsWriter(
+        corrupt.c_str(), nullptr, 0, w.get(), 0, nullptr, -1, 0, &err));
+    count = 5;
+    ASSERT_TRUE(XProfEventsDbFinalizeHloOpsWriter(w.get(), &count, &err));
+    EXPECT_EQ(count, 0);
+  }
+  EXPECT_TRUE(absl::IsNotFound(tsl::Env::Default()->FileExists(skip_opened)));
+
+  // skip_if_empty=false, never opened and opened-corrupt -> 0-row 25-col file.
+  for (bool feed_corrupt : {false, true}) {
+    const std::string kept =
+        CreateTempParquetPath(feed_corrupt ? "writer_keep_corrupt.parquet"
+                                           : "writer_keep_unopened.parquet");
+    ScopedHloOpsWriter w(XProfEventsDbCreateHloOpsWriter(
+        kept.c_str(), /*skip_if_empty=*/false, 0, nullptr, -1, 0, nullptr));
+    if (feed_corrupt) {
+      ASSERT_TRUE(XProfEventsDbXSpaceToParquetTablesWithHloOpsWriter(
+          corrupt.c_str(), nullptr, 0, w.get(), 0, nullptr, -1, 0, &err));
+    }
+    count = 5;
+    ASSERT_TRUE(XProfEventsDbFinalizeHloOpsWriter(w.get(), &count, &err));
+    EXPECT_EQ(count, 0);
+    w.reset();
+    const absl::StatusOr<ParquetFileData> pq = ReadParquetFile(kept);
+    ASSERT_TRUE(pq.ok()) << pq.status();
+    EXPECT_EQ(pq->table->num_rows(), 0);
+    ASSERT_NO_FATAL_FAILURE(ExpectHloOpsSchema(*pq->table->schema()));
+  }
+}
+
+TEST(HloOpsWriterTest, PoisoningDoubleFinalizeAndPostFinalizeWrite) {
+  const std::string input = CreateTempParquetPath("writer_life_in.xplane.pb");
+  ASSERT_NO_FATAL_FAILURE(CreateXSpaceFileWithHloOps(input));
+  char* err = nullptr;
+  uint64_t count = 0;
+
+  // Failed write poisons subsequent write and finalize; destroy deletes file.
+  const std::string poisoned = CreateTempParquetPath("writer_poisoned.parquet");
+  {
+    ScopedHloOpsWriter w(XProfEventsDbCreateHloOpsWriter(
+        poisoned.c_str(), false, 0, nullptr, -1, 0, nullptr));
+    ASSERT_TRUE(XProfEventsDbXSpaceToParquetTablesWithHloOpsWriter(
+        input.c_str(), nullptr, 0, w.get(), 0, nullptr, -1, 0, &err));
+    EXPECT_TRUE(tsl::Env::Default()->FileExists(poisoned).ok());
+    EXPECT_FALSE(XProfEventsDbXSpaceToParquetTablesWithHloOpsWriter(
+        "/path/does/not/exist/missing.xplane.pb", nullptr, 0, w.get(), 0,
+        nullptr, -1, 0, &err));
+    ASSERT_THAT(err, NotNull());
+    XProfEventsDbFreeString(err);
+    EXPECT_FALSE(XProfEventsDbXSpaceToParquetTablesWithHloOpsWriter(
+        input.c_str(), nullptr, 0, w.get(), 0, nullptr, -1, 0, &err));
+    ASSERT_THAT(err, NotNull());
+    EXPECT_THAT(err, HasSubstr("poisoned"));
+    XProfEventsDbFreeString(err);
+    count = 77;
+    EXPECT_FALSE(XProfEventsDbFinalizeHloOpsWriter(w.get(), &count, &err));
+    EXPECT_EQ(count, 0);
+    ASSERT_THAT(err, NotNull());
+    EXPECT_THAT(err, HasSubstr("poisoned"));
+    XProfEventsDbFreeString(err);
+  }
+  EXPECT_TRUE(absl::IsNotFound(tsl::Env::Default()->FileExists(poisoned)));
+
+  // Double finalize and post-finalize write fail without deleting output.
+  const std::string finalized = CreateTempParquetPath("writer_final.parquet");
+  std::string expected_bytes;
+  {
+    ScopedHloOpsWriter w(XProfEventsDbCreateHloOpsWriter(
+        finalized.c_str(), true, 0, nullptr, -1, 0, nullptr));
+    ASSERT_TRUE(XProfEventsDbXSpaceToParquetTablesWithHloOpsWriter(
+        input.c_str(), nullptr, 0, w.get(), 0, nullptr, -1, 0, &err));
+    ASSERT_TRUE(XProfEventsDbFinalizeHloOpsWriter(w.get(), &count, &err));
+    EXPECT_EQ(count, 4);
+    expected_bytes = ReadBinaryFile(finalized);
+
+    count = 88;
+    EXPECT_FALSE(XProfEventsDbFinalizeHloOpsWriter(w.get(), &count, &err));
+    EXPECT_EQ(count, 0);
+    ASSERT_THAT(err, NotNull());
+    EXPECT_THAT(err, HasSubstr("already been finalized"));
+    XProfEventsDbFreeString(err);
+
+    EXPECT_FALSE(XProfEventsDbXSpaceToParquetTablesWithHloOpsWriter(
+        input.c_str(), nullptr, 0, w.get(), 0, nullptr, -1, 0, &err));
+    ASSERT_THAT(err, NotNull());
+    EXPECT_THAT(err, HasSubstr("already been finalized"));
+    XProfEventsDbFreeString(err);
+  }
+  EXPECT_EQ(ReadBinaryFile(finalized), expected_bytes);
+}
+
+TEST(HloOpsWriterTest, DestroyDeletesUnfinalizedAndFailedFinalizeOutputs) {
+  const std::string input = CreateTempParquetPath("writer_dest_in.xplane.pb");
+  ASSERT_NO_FATAL_FAILURE(CreateXSpaceFileWithHloOps(input));
+  char* err = nullptr;
+
+  // Destroy without finalize when never opened keeps sentinel intact.
+  const std::string unopened = CreateTempParquetPath("writer_unopened.parquet");
+  ASSERT_NO_FATAL_FAILURE(WriteSentinelFile(unopened));
+  {
+    ScopedHloOpsWriter w(XProfEventsDbCreateHloOpsWriter(
+        unopened.c_str(), true, 0, nullptr, -1, 0, nullptr));
+    ASSERT_NE(w, nullptr);
+  }
+  EXPECT_EQ(ReadBinaryFile(unopened), "sentinel");
+
+  // Destroy without finalize after opening deletes the file.
+  const std::string opened = CreateTempParquetPath("writer_opened.parquet");
+  {
+    ScopedHloOpsWriter w(XProfEventsDbCreateHloOpsWriter(
+        opened.c_str(), false, 0, nullptr, -1, 0, nullptr));
+    ASSERT_TRUE(XProfEventsDbXSpaceToParquetTablesWithHloOpsWriter(
+        input.c_str(), nullptr, 0, w.get(), 0, nullptr, -1, 0, &err));
+    EXPECT_TRUE(tsl::Env::Default()->FileExists(opened).ok());
+  }
+  EXPECT_TRUE(absl::IsNotFound(tsl::Env::Default()->FileExists(opened)));
+
+  // Destroy after failed finalize (SNAPPY rejects custom compression_level
+  // when flushing the buffered batch in Finalize) deletes the opened file.
+  const std::string failed = CreateTempParquetPath("writer_fail_fin.parquet");
+  {
+    ScopedHloOpsWriter w(XProfEventsDbCreateHloOpsWriter(
+        failed.c_str(), /*skip_if_empty=*/false, /*batch_size=*/128,
+        /*compression_type=*/"SNAPPY", /*compression_level=*/3,
+        /*max_record_count=*/0, &err));
+    ASSERT_NE(w, nullptr) << (err ? err : "");
+    ASSERT_TRUE(XProfEventsDbXSpaceToParquetTablesWithHloOpsWriter(
+        input.c_str(), nullptr, 0, w.get(), 0, nullptr, -1, 0, &err))
+        << (err ? err : "");
+    EXPECT_TRUE(tsl::Env::Default()->FileExists(failed).ok());
+    uint64_t count = 19;
+    EXPECT_FALSE(XProfEventsDbFinalizeHloOpsWriter(w.get(), &count, &err));
+    EXPECT_EQ(count, 0);
+    ASSERT_THAT(err, NotNull());
+    XProfEventsDbFreeString(err);
+  }
+  EXPECT_TRUE(absl::IsNotFound(tsl::Env::Default()->FileExists(failed)));
+}
+
+TEST(HloOpsWriterTest, OpenFailurePoisonsWriterAndPreservesExistingDirectory) {
+  const std::string input = CreateTempParquetPath("writer_open_in.xplane.pb");
+  ASSERT_NO_FATAL_FAILURE(CreateXSpaceFileWithHloOps(input));
+  const std::string missing_parent = tsl::io::JoinPath(
+      testing::TempDir(), "writer_missing_parent_dir/out.parquet");
+  char* err = nullptr;
+
+  // Missing parent directory fails on first write with unseen HLO and poisons.
+  {
+    ScopedHloOpsWriter w(XProfEventsDbCreateHloOpsWriter(
+        missing_parent.c_str(), /*skip_if_empty=*/true, 0, nullptr, -1, 0,
+        nullptr));
+    ASSERT_NE(w, nullptr);
+    EXPECT_FALSE(XProfEventsDbXSpaceToParquetTablesWithHloOpsWriter(
+        input.c_str(), nullptr, 0, w.get(), 0, nullptr, -1, 0, &err));
+    ASSERT_THAT(err, NotNull());
+    XProfEventsDbFreeString(err);
+    uint64_t count = 3;
+    EXPECT_FALSE(XProfEventsDbFinalizeHloOpsWriter(w.get(), &count, &err));
+    EXPECT_EQ(count, 0);
+    ASSERT_THAT(err, NotNull());
+    EXPECT_THAT(err, HasSubstr("poisoned"));
+    XProfEventsDbFreeString(err);
+  }
+  EXPECT_TRUE(
+      absl::IsNotFound(tsl::Env::Default()->FileExists(missing_parent)));
+
+  // Missing parent directory with skip_if_empty=false and no writes fails in
+  // Finalize.
+  {
+    ScopedHloOpsWriter w(XProfEventsDbCreateHloOpsWriter(
+        missing_parent.c_str(), /*skip_if_empty=*/false, 0, nullptr, -1, 0,
+        nullptr));
+    ASSERT_NE(w, nullptr);
+    uint64_t count = 5;
+    EXPECT_FALSE(XProfEventsDbFinalizeHloOpsWriter(w.get(), &count, &err));
+    EXPECT_EQ(count, 0);
+    ASSERT_THAT(err, NotNull());
+    XProfEventsDbFreeString(err);
+  }
+  EXPECT_TRUE(
+      absl::IsNotFound(tsl::Env::Default()->FileExists(missing_parent)));
+
+  // Existing directory as output_path fails to open and is preserved on
+  // Destroy.
+  const std::string existing_dir =
+      CreateTempParquetPath("writer_existing_output_dir");
+  ASSERT_TRUE(tsl::Env::Default()->CreateDir(existing_dir).ok());
+  {
+    ScopedHloOpsWriter w(XProfEventsDbCreateHloOpsWriter(
+        existing_dir.c_str(), /*skip_if_empty=*/true, 0, nullptr, -1, 0,
+        nullptr));
+    ASSERT_NE(w, nullptr);
+    EXPECT_FALSE(XProfEventsDbXSpaceToParquetTablesWithHloOpsWriter(
+        input.c_str(), nullptr, 0, w.get(), 0, nullptr, -1, 0, &err));
+    ASSERT_THAT(err, NotNull());
+    XProfEventsDbFreeString(err);
+  }
+  EXPECT_TRUE(tsl::Env::Default()->IsDirectory(existing_dir).ok());
 }
 
 }  // namespace

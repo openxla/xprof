@@ -25,7 +25,9 @@ import functools
 import glob
 import itertools
 import os
+import types
 from typing import Final
+import weakref
 
 from etils import epath
 
@@ -191,6 +193,7 @@ def _get_lib() -> ctypes.CDLL:
   ]
   lib.XProfEventsDbXSpaceToParquet.restype = ctypes.c_bool
 
+  # Kept so the symbol is verified present at library load time.
   lib.XProfEventsDbXSpaceToParquetTables.argtypes = [
       ctypes.c_char_p,
       ctypes.POINTER(_XProfEventsDbTableExport),
@@ -202,6 +205,40 @@ def _get_lib() -> ctypes.CDLL:
       ctypes.POINTER(ctypes.c_void_p),
   ]
   lib.XProfEventsDbXSpaceToParquetTables.restype = ctypes.c_bool
+
+  lib.XProfEventsDbCreateHloOpsWriter.argtypes = [
+      ctypes.c_char_p,
+      ctypes.c_bool,
+      ctypes.c_uint32,
+      ctypes.c_char_p,
+      ctypes.c_int,
+      ctypes.c_uint64,
+      ctypes.POINTER(ctypes.c_void_p),
+  ]
+  lib.XProfEventsDbCreateHloOpsWriter.restype = ctypes.c_void_p
+
+  lib.XProfEventsDbFinalizeHloOpsWriter.argtypes = [
+      ctypes.c_void_p,
+      ctypes.POINTER(ctypes.c_uint64),
+      ctypes.POINTER(ctypes.c_void_p),
+  ]
+  lib.XProfEventsDbFinalizeHloOpsWriter.restype = ctypes.c_bool
+
+  lib.XProfEventsDbDestroyHloOpsWriter.argtypes = [ctypes.c_void_p]
+  lib.XProfEventsDbDestroyHloOpsWriter.restype = None
+
+  lib.XProfEventsDbXSpaceToParquetTablesWithHloOpsWriter.argtypes = [
+      ctypes.c_char_p,
+      ctypes.POINTER(_XProfEventsDbTableExport),
+      ctypes.c_uint32,
+      ctypes.c_void_p,
+      ctypes.c_uint32,
+      ctypes.c_char_p,
+      ctypes.c_int,
+      ctypes.c_uint64,
+      ctypes.POINTER(ctypes.c_void_p),
+  ]
+  lib.XProfEventsDbXSpaceToParquetTablesWithHloOpsWriter.restype = ctypes.c_bool
   return lib
 
 
@@ -214,6 +251,18 @@ def _get_and_free_error(
   msg = ctypes.string_at(error_ptr.value).decode("utf-8")
   lib.XProfEventsDbFreeString(error_ptr)
   return msg
+
+
+def _raise_if_failed(
+    lib: ctypes.CDLL,
+    success: bool,
+    error_ptr: ctypes.c_void_p,
+    fn_name: str,
+) -> None:
+  """Frees any C error message and raises `RuntimeError` on failure."""
+  err_msg = _get_and_free_error(lib, error_ptr)
+  if not success:
+    raise RuntimeError(err_msg or f"{fn_name} failed.")
 
 
 def _marshal_export_options(
@@ -283,11 +332,143 @@ def xspace_to_parquet(
       ctypes.byref(error_ptr),
   )
 
-  err_msg = _get_and_free_error(lib, error_ptr)
-  if not success:
-    if err_msg:
-      raise RuntimeError(err_msg)
-    raise RuntimeError("XProfEventsDbXSpaceToParquet failed.")
+  _raise_if_failed(lib, success, error_ptr, "XProfEventsDbXSpaceToParquet")
+
+
+class HloOpsParquetWriter:
+  """Writer for streaming deduplicated HLO ops into one Parquet file.
+
+  Use as a context manager with `xspace_to_parquet_tables(...,
+  hlo_ops_writer=writer)` across multiple input XSpace files, then call
+  `finalize()` before exiting. Exiting (or calling `close()`) without a
+  successful `finalize()` deletes the output file if it was opened.
+
+  Not thread-safe: `ctypes` releases the GIL during C calls, so do not share a
+  writer instance concurrently across threads.
+  """
+
+  def __init__(
+      self,
+      *,
+      output_path: epath.PathLike,
+      skip_if_empty: bool = False,
+      options: ParquetExportOptions | None = None,
+  ) -> None:
+    """Initializes a lazy multi-host HLO ops Parquet writer.
+
+    Args:
+      output_path: Destination path for the generated `.parquet` file.
+      skip_if_empty: If True and zero records are written, omit output on
+        finalize (deleting `output_path` if opened; leaving any pre-existing
+        file untouched if never opened).
+      options: Optional `ParquetExportOptions` configuring batch size,
+        compression codec, compression level, and cumulative maximum record
+        count. Explicit positive `batch_size` sets `max_row_group_rows` (`None`
+        uses the 262,144 preset default), while keeping the in-memory batch
+        buffer capped at 1,024 rows and allowing earlier splits for memory or
+        32-bit encoding limits.
+
+    Raises:
+      ValueError: If `output_path` is empty.
+      RuntimeError: If the C API fails to create the writer.
+    """
+    if not output_path or not os.fspath(output_path):
+      raise ValueError("output_path must not be null or empty.")
+    self._lib: ctypes.CDLL | None = None
+    self._handle: int | None = None
+
+    c_output_path = os.fspath(output_path).encode("utf-8")
+    (
+        c_batch_size,
+        c_compression_type,
+        c_compression_level,
+        c_max_record_count,
+    ) = _marshal_export_options(options)
+
+    lib = _get_lib()
+    error_ptr = ctypes.c_void_p()
+    handle = lib.XProfEventsDbCreateHloOpsWriter(
+        c_output_path,
+        skip_if_empty,
+        c_batch_size,
+        c_compression_type,
+        c_compression_level,
+        c_max_record_count,
+        ctypes.byref(error_ptr),
+    )
+    _raise_if_failed(
+        lib, bool(handle), error_ptr, "XProfEventsDbCreateHloOpsWriter"
+    )
+    self._lib = lib
+    self._handle = handle
+    self._finalizer = weakref.finalize(
+        self, lib.XProfEventsDbDestroyHloOpsWriter, ctypes.c_void_p(handle)
+    )
+    # Avoid destroying a writer still in use on a daemon thread at exit.
+    # Pyrefly rejects setting `atexit` because the stub declares `__slots__=()`.
+    self._finalizer.atexit = False  # pyrefly: ignore[missing-attribute]
+
+  def __enter__(self) -> HloOpsParquetWriter:
+    """Returns this writer if it has not been closed."""
+    self._require_open()
+    return self
+
+  def __exit__(
+      self,
+      exc_type: type[BaseException] | None,
+      exc_val: BaseException | None,
+      exc_tb: types.TracebackType | None,
+  ) -> None:
+    """Closes the writer and releases its underlying handle."""
+    del exc_type, exc_val, exc_tb
+    self.close()
+
+  @property
+  def closed(self) -> bool:
+    """Whether the underlying writer handle has been closed."""
+    return self._lib is None or self._handle is None
+
+  def finalize(self) -> int:
+    """Flushes buffered records and finalizes the output Parquet file.
+
+    Returns:
+      Total number of HLO op records written across all inputs.
+
+    Raises:
+      ValueError: If the writer has already been closed.
+      RuntimeError: If finalizing fails (including after a prior finalize or
+        after the writer was poisoned by an earlier error).
+    """
+    lib, handle = self._require_open()
+    record_count = ctypes.c_uint64(0)
+    error_ptr = ctypes.c_void_p()
+    success = lib.XProfEventsDbFinalizeHloOpsWriter(
+        ctypes.c_void_p(handle),
+        ctypes.byref(record_count),
+        ctypes.byref(error_ptr),
+    )
+    _raise_if_failed(
+        lib, success, error_ptr, "XProfEventsDbFinalizeHloOpsWriter"
+    )
+    return int(record_count.value)
+
+  def close(self) -> None:
+    """Releases the underlying writer handle; safe to call multiple times."""
+    self._lib = None
+    self._handle = None
+    self._finalizer()
+
+  @property
+  def _as_parameter_(self) -> ctypes.c_void_p:
+    """Native handle passed directly to `ctypes` `c_void_p` parameters."""
+    _, handle = self._require_open()
+    return ctypes.c_void_p(handle)
+
+  def _require_open(self) -> tuple[ctypes.CDLL, int]:
+    """Returns `(lib, handle)` or raises `ValueError` if already closed."""
+    if self._lib is None or self._handle is None:
+      raise ValueError("HloOpsParquetWriter is closed.")
+    return self._lib, self._handle
 
 
 def xspace_to_parquet_tables(
@@ -295,10 +476,13 @@ def xspace_to_parquet_tables(
     input_path: epath.PathLike,
     tables: Sequence[TableExport],
     options: ParquetExportOptions | None = None,
+    hlo_ops_writer: HloOpsParquetWriter | None = None,
 ) -> tuple[int, ...]:
   """Converts an XSpace trace file into one or more Parquet tables.
 
-  Reads the input XSpace protobuf once and exports all requested tables.
+  Reads the input XSpace protobuf once and exports all requested tables (and,
+  when `hlo_ops_writer` is provided, appends deduplicated HLO ops metadata into
+  it).
 
   If a `TableExport` sets `skip_if_empty=True` and produces zero records, no
   Parquet table is written: if the exporter opened `output_path` (overwriting
@@ -309,8 +493,8 @@ def xspace_to_parquet_tables(
 
   Args:
     input_path: Path to the input XSpace/trace file (e.g. `.xplane.pb`).
-    tables: Non-empty sequence of `TableExport` descriptors specifying the
-      tables to export.
+    tables: Sequence of `TableExport` descriptors specifying the tables to
+      export. Must be non-empty when `hlo_ops_writer` is `None`.
     options: Optional `ParquetExportOptions` configuring batch size, compression
       codec, compression level, and maximum record count per table. `batch_size`
       is shared across all `tables`: for `HLO_OPS_TABLE`, an explicit positive
@@ -318,8 +502,11 @@ def xspace_to_parquet_tables(
       so passing `65536` for `EVENTS_TABLE` in the same call yields 4x smaller
       `HLO_OPS_TABLE` row groups), while keeping the in-memory batch buffer
       capped at 1,024 rows and allowing earlier splits for memory or 32-bit
-      encoding limits. Omit `batch_size` to use each table's independent
-      default.
+      encoding limits. Omit `batch_size` or pass a separate
+      `HloOpsParquetWriter` with `batch_size=None` for independent defaults.
+      Ignored for `hlo_ops_writer`, which uses its own options.
+    hlo_ops_writer: Optional open `HloOpsParquetWriter` to append deduplicated
+      HLO ops into. When `None`, only `tables` are exported. Not thread-safe.
 
   Returns:
     A tuple of record counts written for each table, in the same order as
@@ -327,12 +514,15 @@ def xspace_to_parquet_tables(
 
   Raises:
     RuntimeError: If the C API conversion fails.
-    ValueError: If argument values are invalid.
+    ValueError: If argument values are invalid or `hlo_ops_writer` is closed.
   """
   if not input_path or not os.fspath(input_path):
     raise ValueError("input_path must not be null or empty.")
-  if not tables:
+  if not tables and hlo_ops_writer is None:
     raise ValueError("tables must not be empty.")
+
+  if hlo_ops_writer is not None and hlo_ops_writer.closed:
+    raise ValueError("HloOpsParquetWriter is closed.")
 
   c_input_path = os.fspath(input_path).encode("utf-8")
   (
@@ -342,38 +532,43 @@ def xspace_to_parquet_tables(
       c_max_record_count,
   ) = _marshal_export_options(options)
 
-  table_array_type = _XProfEventsDbTableExport * len(tables)
-  c_tables = table_array_type()
   encoded_strings: list[bytes] = []
-  for i, table in enumerate(tables):
-    c_table_name = table.table_name.encode("utf-8")
-    c_output_path = os.fspath(table.output_path).encode("utf-8")
-    encoded_strings.append(c_table_name)
-    encoded_strings.append(c_output_path)
-    c_tables[i].table_name = c_table_name
-    c_tables[i].output_path = c_output_path
-    c_tables[i].skip_if_empty = table.skip_if_empty
-    c_tables[i].record_count = 0
+  c_tables: ctypes.Array[_XProfEventsDbTableExport] | None = None
+  if tables:
+    table_array_type = _XProfEventsDbTableExport * len(tables)
+    c_tables = table_array_type()
+    for i, table in enumerate(tables):
+      c_table_name = table.table_name.encode("utf-8")
+      c_output_path = os.fspath(table.output_path).encode("utf-8")
+      encoded_strings.append(c_table_name)
+      encoded_strings.append(c_output_path)
+      c_tables[i].table_name = c_table_name
+      c_tables[i].output_path = c_output_path
+      c_tables[i].skip_if_empty = table.skip_if_empty
+      c_tables[i].record_count = 0
 
   lib = _get_lib()
   error_ptr = ctypes.c_void_p()
-  success = lib.XProfEventsDbXSpaceToParquetTables(
+  success = lib.XProfEventsDbXSpaceToParquetTablesWithHloOpsWriter(
       c_input_path,
       c_tables,
       len(tables),
+      hlo_ops_writer,
       c_batch_size,
       c_compression_type,
       c_compression_level,
       c_max_record_count,
       ctypes.byref(error_ptr),
   )
+  _raise_if_failed(
+      lib,
+      success,
+      error_ptr,
+      "XProfEventsDbXSpaceToParquetTablesWithHloOpsWriter",
+  )
 
-  err_msg = _get_and_free_error(lib, error_ptr)
-  if not success:
-    if err_msg:
-      raise RuntimeError(err_msg)
-    raise RuntimeError("XProfEventsDbXSpaceToParquetTables failed.")
-
+  if c_tables is None:
+    return ()
   return tuple(int(c_tables[i].record_count) for i in range(len(tables)))
 
 
@@ -382,6 +577,7 @@ __all__ = [
     "ArrowCompressionType",
     "EVENTS_TABLE",
     "HLO_OPS_TABLE",
+    "HloOpsParquetWriter",
     "PERF_COUNTERS_TABLE",
     "ParquetExportOptions",
     "TableExport",

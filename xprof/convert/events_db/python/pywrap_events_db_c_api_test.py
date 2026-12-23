@@ -16,7 +16,9 @@
 
 import dataclasses
 import functools
+import gc
 import os
+import weakref
 
 from absl.testing import absltest
 from absl.testing import parameterized
@@ -745,6 +747,220 @@ class XSpaceToParquetTablesTest(parameterized.TestCase):
           ),
       )
     self.assertFalse(os.path.exists(shared_out))
+
+
+class HloOpsParquetWriterTest(parameterized.TestCase):
+
+  def test_cross_host_dedup_with_empty_tables(self):
+    output_path = os.path.join(self.create_tempdir().full_path, "hlo.parquet")
+    opts = events_db.ParquetExportOptions(
+        compression_type=events_db.ArrowCompressionType.UNCOMPRESSED
+    )
+    with events_db.HloOpsParquetWriter(
+        output_path=output_path, skip_if_empty=True, options=opts
+    ) as writer:
+      self.assertEqual(
+          events_db.xspace_to_parquet_tables(
+              input_path=_hlo_ops_xspace_path(),
+              tables=(),
+              hlo_ops_writer=writer,
+          ),
+          (),
+      )
+      self.assertEqual(
+          events_db.xspace_to_parquet_tables(
+              input_path=_hlo_ops_xspace_path(),
+              tables=(),
+              hlo_ops_writer=writer,
+          ),
+          (),
+      )
+      self.assertEqual(writer.finalize(), 4)
+
+    with open(output_path, "rb") as f:
+      content = f.read()
+    self.assertStartsWith(content, b"PAR1")
+    self.assertEndsWith(content, b"PAR1")
+    self.assertEmpty(
+        [col for col in _EXPECTED_HLO_OPS_COLUMNS if col not in content]
+    )
+    self.assertIn(b"sample_module(42)", content)
+    self.assertIn(b"sum_dedup", content)
+
+  def test_combined_with_events_and_max_record_count(self):
+    tmpdir = self.create_tempdir().full_path
+    events_path = os.path.join(tmpdir, "events.parquet")
+    hlo_path = os.path.join(tmpdir, "hlo.parquet")
+    with events_db.HloOpsParquetWriter(
+        output_path=hlo_path,
+        skip_if_empty=True,
+        options=events_db.ParquetExportOptions(
+            max_record_count=3,
+            batch_size=2,
+            compression_type=events_db.ArrowCompressionType.ZSTD,
+            compression_level=3,
+        ),
+    ) as writer:
+      counts = events_db.xspace_to_parquet_tables(
+          input_path=_hlo_ops_xspace_path(),
+          tables=(
+              events_db.TableExport(
+                  table_name=events_db.EVENTS_TABLE,
+                  output_path=events_path,
+              ),
+          ),
+          options=events_db.ParquetExportOptions(max_record_count=1),
+          hlo_ops_writer=writer,
+      )
+      self.assertEqual(counts, (1,))
+      self.assertEqual(writer.finalize(), 3)
+    self.assertTrue(os.path.exists(events_path))
+    self.assertTrue(os.path.exists(hlo_path))
+
+  @parameterized.named_parameters(
+      dict(testcase_name="no_writes", write_non_hlo=False),
+      dict(testcase_name="non_hlo_fixture", write_non_hlo=True),
+  )
+  def test_skip_if_empty_omits_output_file(self, write_non_hlo: bool):
+    output_path = os.path.join(self.create_tempdir().full_path, "hlo.parquet")
+    with events_db.HloOpsParquetWriter(
+        output_path=output_path, skip_if_empty=True
+    ) as writer:
+      if write_non_hlo:
+        events_db.xspace_to_parquet_tables(
+            input_path=_test_xspace_path(),
+            tables=(),
+            hlo_ops_writer=writer,
+        )
+      self.assertEqual(writer.finalize(), 0)
+    self.assertFalse(os.path.exists(output_path))
+
+  def test_without_skip_if_empty_writes_valid_empty_parquet(self):
+    output_path = os.path.join(self.create_tempdir().full_path, "hlo.parquet")
+    with events_db.HloOpsParquetWriter(
+        output_path=output_path, skip_if_empty=False
+    ) as writer:
+      self.assertEqual(writer.finalize(), 0)
+    self.assertTrue(os.path.exists(output_path))
+    with open(output_path, "rb") as f:
+      content = f.read()
+    self.assertStartsWith(content, b"PAR1")
+    self.assertEndsWith(content, b"PAR1")
+    self.assertEmpty(
+        [col for col in _EXPECTED_HLO_OPS_COLUMNS if col not in content]
+    )
+
+  def test_double_finalize_and_write_after_finalize_preserve_file(self):
+    output_path = os.path.join(self.create_tempdir().full_path, "hlo.parquet")
+    with events_db.HloOpsParquetWriter(
+        output_path=output_path, skip_if_empty=True
+    ) as writer:
+      events_db.xspace_to_parquet_tables(
+          input_path=_hlo_ops_xspace_path(),
+          tables=(),
+          hlo_ops_writer=writer,
+      )
+      self.assertEqual(writer.finalize(), 4)
+      with self.assertRaisesRegex(RuntimeError, "already been finalized"):
+        writer.finalize()
+      with self.assertRaisesRegex(RuntimeError, "already been finalized"):
+        events_db.xspace_to_parquet_tables(
+            input_path=_hlo_ops_xspace_path(),
+            tables=(),
+            hlo_ops_writer=writer,
+        )
+    self.assertTrue(os.path.exists(output_path))
+    self.assertGreater(os.path.getsize(output_path), 0)
+
+  def test_exit_without_finalize_deletes_opened_file(self):
+    output_path = os.path.join(self.create_tempdir().full_path, "hlo.parquet")
+    with events_db.HloOpsParquetWriter(
+        output_path=output_path, skip_if_empty=False
+    ) as writer:
+      events_db.xspace_to_parquet_tables(
+          input_path=_hlo_ops_xspace_path(),
+          tables=(),
+          hlo_ops_writer=writer,
+      )
+      self.assertTrue(os.path.exists(output_path))
+    self.assertFalse(os.path.exists(output_path))
+
+  def test_rejects_empty_output_path_and_use_after_close(self):
+    with self.assertRaisesRegex(
+        ValueError, "output_path must not be null or empty."
+    ):
+      events_db.HloOpsParquetWriter(output_path="")
+
+    output_path = os.path.join(self.create_tempdir().full_path, "hlo.parquet")
+    writer = events_db.HloOpsParquetWriter(output_path=output_path)
+    self.assertFalse(writer.closed)
+    writer.close()
+    self.assertTrue(writer.closed)
+    writer.close()  # Idempotent.
+    with self.assertRaisesRegex(ValueError, "closed"):
+      with writer:
+        pass
+    with self.assertRaisesRegex(ValueError, "closed"):
+      writer.finalize()
+    with self.assertRaisesRegex(ValueError, "closed"):
+      events_db.xspace_to_parquet_tables(
+          input_path=_hlo_ops_xspace_path(),
+          tables=(),
+          hlo_ops_writer=writer,
+      )
+
+  def test_rejects_hlo_ops_table_and_colliding_path_and_poisons(self):
+    tmpdir = self.create_tempdir().full_path
+    hlo_path = os.path.join(tmpdir, "hlo.parquet")
+    other_path = os.path.join(tmpdir, "other.parquet")
+    with events_db.HloOpsParquetWriter(output_path=hlo_path) as writer:
+      with self.assertRaisesRegex(
+          RuntimeError, "Cannot include 'hlo_ops' in tables"
+      ):
+        events_db.xspace_to_parquet_tables(
+            input_path=_hlo_ops_xspace_path(),
+            tables=(
+                events_db.TableExport(
+                    table_name=events_db.HLO_OPS_TABLE,
+                    output_path=other_path,
+                ),
+            ),
+            hlo_ops_writer=writer,
+        )
+      with self.assertRaisesRegex(RuntimeError, "poisoned"):
+        writer.finalize()
+
+    with events_db.HloOpsParquetWriter(output_path=hlo_path) as writer:
+      with self.assertRaisesRegex(
+          RuntimeError, "colliding with hlo_ops_writer"
+      ):
+        events_db.xspace_to_parquet_tables(
+            input_path=_hlo_ops_xspace_path(),
+            tables=(
+                events_db.TableExport(
+                    table_name=events_db.EVENTS_TABLE,
+                    output_path=hlo_path,
+                ),
+            ),
+            hlo_ops_writer=writer,
+        )
+
+  def test_gc_without_close_deletes_unfinalized_opened_file(self):
+    output_path = os.path.join(self.create_tempdir().full_path, "hlo.parquet")
+    writer = events_db.HloOpsParquetWriter(
+        output_path=output_path, skip_if_empty=False
+    )
+    events_db.xspace_to_parquet_tables(
+        input_path=_hlo_ops_xspace_path(),
+        tables=(),
+        hlo_ops_writer=writer,
+    )
+    self.assertTrue(os.path.exists(output_path))
+    ref = weakref.ref(writer)
+    del writer
+    gc.collect()
+    self.assertIsNone(ref())
+    self.assertFalse(os.path.exists(output_path))
 
 
 if __name__ == "__main__":

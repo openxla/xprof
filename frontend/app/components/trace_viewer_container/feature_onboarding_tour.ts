@@ -542,6 +542,10 @@ export class FeatureOnboardingTour implements OnChanges, OnDestroy {
           ? [...this.steps]
           : filterUnseenOnboardingSteps(this.steps);
         if (stepsToShow.length > 0) {
+          const focused = document.activeElement;
+          const focusedControl = this.cardEl?.nativeElement.contains(focused)
+            ? focused
+            : null;
           if (!wasVisible) {
             this.previousFocus =
               document.activeElement instanceof HTMLElement
@@ -549,8 +553,12 @@ export class FeatureOnboardingTour implements OnChanges, OnDestroy {
                 : null;
             this.hasMeasuredLayout = false;
           }
-          this.activeSteps = stepsToShow;
-          this.currentIndex = 0;
+          if (wasVisible && changes['steps'] && !changes['replayAll']) {
+            this.refreshActiveSteps(stepsToShow);
+          } else {
+            this.activeSteps = stepsToShow;
+            this.currentIndex = 0;
+          }
           this.visible = true;
           this.cdRef.detectChanges();
           this.showTopLayerPopover();
@@ -561,6 +569,8 @@ export class FeatureOnboardingTour implements OnChanges, OnDestroy {
           this.hasMeasuredLayout = true;
           if (!wasVisible) {
             this.focusCardPrimaryControl();
+          } else if (focusedControl) {
+            this.restoreFocusAfterStepRefresh(focusedControl);
           }
           this.scheduleLayoutPass();
         } else {
@@ -579,6 +589,45 @@ export class FeatureOnboardingTour implements OnChanges, OnDestroy {
 
   ngOnDestroy(): void {
     this.hideTourInternal();
+  }
+
+  private restoreFocusAfterStepRefresh(control: Element): void {
+    // Angular may detach an embedded `@if` control (e.g. Back/Skip) in
+    // a follow-up view check after `ngOnChanges` returns. Only restore
+    // focus if that control actually disappeared and nothing took its place.
+    queueMicrotask(() => {
+      const active = document.activeElement;
+      if (
+        !control.isConnected &&
+        (active === null || active === document.body) &&
+        this.visible &&
+        !this.closing &&
+        !this.hasOtherOpenOverlay()
+      ) {
+        this.focusCardPrimaryControl();
+      }
+    });
+  }
+
+  private refreshActiveSteps(
+    stepsToShow: readonly FeatureOnboardingStep[],
+  ): void {
+    // Keep this tour's order, including visited cards ahead of the user after
+    // Back. Refresh their content and append only newly eligible cards.
+    const enabled = new Map(this.steps.map((step) => [step.id, step]));
+    const active: FeatureOnboardingStep[] = [];
+    let keptBefore = 0;
+    for (let i = 0; i < this.activeSteps.length; i++) {
+      const step = enabled.get(this.activeSteps[i].id);
+      if (step) {
+        if (i < this.currentIndex) keptBefore++;
+        active.push(step);
+        enabled.delete(step.id);
+      }
+    }
+    active.push(...stepsToShow.filter(({id}) => enabled.has(id)));
+    this.activeSteps = active;
+    this.currentIndex = Math.min(keptBefore, active.length - 1);
   }
 
   private readonly onKeydown = (event: KeyboardEvent): void => {

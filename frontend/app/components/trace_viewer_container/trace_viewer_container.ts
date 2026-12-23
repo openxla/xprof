@@ -192,6 +192,7 @@ export const COMMENTS_TAB_ID = 'comments';
 /** ID of the Trace Colors onboarding tour step shared with host components. */
 export const COLOR_PALETTE_ONBOARDING_STEP_ID = 'color_palette';
 
+const HLO_DEPENDENCY_ARROWS_STEP_ID = 'hlo_dependency_arrows';
 const SETTINGS_BUTTON_SELECTOR = 'button[aria-label="Settings"]';
 
 const COMMENTS_TAB: RightSidePanelTab = {
@@ -2448,6 +2449,20 @@ export class TraceViewerContainer
         ?.instance()
         ?.setMouseMode?.(this.currentMouseMode);
     }
+    // Settings and viewer changes can arrive in the same cycle as tool data.
+    // Refresh the cached steps before deciding whether to start or resume.
+    const availability = changes['hloDependencyArrowsAvailable'];
+    const arrowsChanged = availability && !availability.firstChange;
+    if (arrowsChanged) {
+      this.refreshOnboardingSteps(
+        this.hloDependencyArrowsAvailable
+          ? new Set([HLO_DEPENDENCY_ARROWS_STEP_ID])
+          : new Set(),
+      );
+      if (this.hloDependencyArrowsAvailable && !this.showFeatureOnboarding) {
+        this.hasTriggeredFeatureOnboarding = false;
+      }
+    }
     if (changes['useTraceViewerV2'] && !this.useTraceViewerV2) {
       if (this.showFeatureOnboarding) {
         this.hasTriggeredFeatureOnboarding = false;
@@ -2471,22 +2486,10 @@ export class TraceViewerContainer
       this.isReplayOnboarding = false;
     } else if (
       (changes['enableFeatureOnboarding'] && this.enableFeatureOnboarding) ||
-      isEnteringV2
+      isEnteringV2 ||
+      (arrowsChanged && this.hloDependencyArrowsAvailable)
     ) {
       this.maybeTriggerFeatureOnboarding();
-    } else if (changes['hloDependencyArrowsAvailable']) {
-      if (this.hloDependencyArrowsAvailable && !this.showFeatureOnboarding) {
-        this.hasTriggeredFeatureOnboarding = false;
-        this.maybeTriggerFeatureOnboarding();
-      } else if (!this.hloDependencyArrowsAvailable) {
-        this.onboardingSteps = this.buildEnabledOnboardingSteps();
-        if (
-          this.showFeatureOnboarding &&
-          filterUnseenOnboardingSteps(this.onboardingSteps).length === 0
-        ) {
-          this.showFeatureOnboarding = false;
-        }
-      }
     }
     const hasRightSidePanel =
       this.rightSidePanelEnabled &&
@@ -3384,6 +3387,45 @@ export class TraceViewerContainer
     return activeStepId;
   }
 
+  /**
+   * Rebuilds onboarding steps after input changes. During an active or paused
+   * replay, keeps only remaining steps plus any IDs in `newlyEligibleIds`.
+   */
+  private refreshOnboardingSteps(newlyEligibleIds: ReadonlySet<string>): void {
+    const enabled = this.buildEnabledOnboardingSteps();
+    // A replay resumed after Settings contains only its remaining steps.
+    const refreshReplay = (remaining: readonly FeatureOnboardingStep[]) =>
+      enabled.filter(
+        ({id}) =>
+          newlyEligibleIds.has(id) || remaining.some((step) => step.id === id),
+      );
+    if (this.pendingReplayResumeSteps) {
+      this.pendingReplayResumeSteps = refreshReplay(
+        this.pendingReplayResumeSteps,
+      );
+    }
+    if (
+      !this.showFeatureOnboarding ||
+      !this.useTraceViewerV2 ||
+      !this.enableFeatureOnboarding
+    ) {
+      // Rebuild from live inputs once the tour starts (e.g. after switching
+      // from v1 to v2 or populating `commentsSessionId`).
+      this.onboardingSteps = [];
+      return;
+    }
+    this.onboardingSteps = this.isReplayOnboarding
+      ? refreshReplay(this.onboardingSteps)
+      : enabled;
+    const steps = this.isReplayOnboarding
+      ? this.onboardingSteps
+      : filterUnseenOnboardingSteps(this.onboardingSteps);
+    if (steps.length === 0) {
+      this.showFeatureOnboarding = false;
+      this.isReplayOnboarding = false;
+    }
+  }
+
   private maybeTriggerFeatureOnboarding(): void {
     if (
       !this.hasReachedIdle ||
@@ -3461,7 +3503,7 @@ export class TraceViewerContainer
       this.hloDependencyArrowsAvailable
     ) {
       steps.push({
-        id: 'hlo_dependency_arrows',
+        id: HLO_DEPENDENCY_ARROWS_STEP_ID,
         eyebrow: 'HLO Dependencies',
         isNew: true,
         title: 'HLO Dependency Arrows',

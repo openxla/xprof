@@ -59,6 +59,8 @@ from tests.ui.sxs_diff_engine import waypoint_names
 from tests.ui.sxs_diff_engine import WaypointDiff
 from tests.ui.sxs_report_generator import generate_sxs_html_report
 from tests.ui.sxs_report_generator import publish_report_artifact
+from tests.ui.sxs_report_generator import SHARD_DIR_ENV
+from tests.ui.sxs_report_generator import write_journey_shard
 from tests.ui.test_user_journeys import dispatch_action
 from tests.ui.test_user_journeys import JOURNEY_SCENARIOS
 from tests.ui.test_user_journeys import JourneyScenario
@@ -149,18 +151,22 @@ def sxs_collector(
     yield collected
   finally:
     _clear_tools_cache(synthesized_logdir)
-    report_dir = _get_report_dir()
-    report_path = generate_sxs_html_report(
-        collected,
-        str(pathlib.Path(report_dir) / _REPORT_FILENAME),
-        is_ab_comparison=is_ab_comparison,
+    should_write_report = not os.environ.get(SHARD_DIR_ENV) and not (
+        os.environ.get("PYTEST_XDIST_WORKER") and not collected
     )
-    publish_report_artifact(
-        report_path,
-        os.environ.get("TEST_UNDECLARED_OUTPUTS_DIR"),
-        artifact_name=_REPORT_FILENAME,
-    )
-    print(f"\nSxS report: {report_path}")
+    if should_write_report:
+      report_dir = _get_report_dir()
+      report_path = generate_sxs_html_report(
+          collected,
+          str(pathlib.Path(report_dir) / _REPORT_FILENAME),
+          is_ab_comparison=is_ab_comparison,
+      )
+      publish_report_artifact(
+          report_path,
+          os.environ.get("TEST_UNDECLARED_OUTPUTS_DIR"),
+          artifact_name=_REPORT_FILENAME,
+      )
+      print(f"\nSxS report: {report_path}")
 
 
 def _walk_journey(
@@ -395,12 +401,23 @@ def test_journey_capture_is_reproducible(
       logdir=synthesized_logdir,
   )
   session_path = os.path.join(synthesized_logdir, scenario.fixture)
+  is_ab_comparison = baseline_server_url.rstrip("/") != server_url.rstrip("/")
+  shard_dir = os.environ.get(SHARD_DIR_ENV)
   if not os.path.exists(session_path):
-    pytest.skip(
+    skip_reason = (
         f"Fixture '{scenario.fixture}' not present in {synthesized_logdir}"
     )
+    if shard_dir:
+      write_journey_shard(
+          shard_dir,
+          scenario.id,
+          (),
+          is_ab_comparison=is_ab_comparison,
+          status="skipped",
+          skip_reason=skip_reason,
+      )
+    pytest.skip(skip_reason)
 
-  is_ab_comparison = baseline_server_url.rstrip("/") != server_url.rstrip("/")
   _clear_tools_cache(synthesized_logdir)
   baseline = _walk_journey(
       browser,
@@ -445,10 +462,18 @@ def test_journey_capture_is_reproducible(
           requests_b=after.requests,
           mask_boxes_a=before.mask_boxes,
           mask_boxes_b=after.mask_boxes,
+          include_report_images=False,
       )
       for before, after in zip(baseline, candidate, strict=True)
   ]
   sxs_collector.extend(diffs)
+  if shard_dir:
+    write_journey_shard(
+        shard_dir,
+        scenario.id,
+        diffs,
+        is_ab_comparison=is_ab_comparison,
+    )
 
   diverged = [
       _describe_divergence(d, before, after)

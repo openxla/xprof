@@ -19,10 +19,12 @@
 
 @forward 'colors_light';
 @forward 'colors_dark';
+@forward 'dark_theme_surfaces';
 @forward 'typography';
 @forward 'spacing';
 @forward 'shape';
 @forward 'elevation';
+@forward 'gm3_bridge';
 @forward 'motion';
 @forward 'icons';
 
@@ -44,7 +46,7 @@
   @include icons.icon-tokens;
 }
 
-/// Emits all baseline Material 3 design tokens (including full 48-token color palette) for Component Rack hosts.
+/// Emits all baseline Material 3 design tokens (including full 76-token color palette) for Component Rack hosts.
 @mixin all-theme-tokens {
   @include colors_light.light-theme-colors;
   @include rack-design-tokens;

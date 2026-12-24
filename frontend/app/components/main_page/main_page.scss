@@ -68,3 +68,26 @@ mat-progress-bar {
   border: none;
   background: transparent;
 }
+
+:host(.xprof-gm3) {
+  .profiler-toolbar {
+    background-color: var(--mat-sys-surface);
+    border-bottom-color: var(--mat-sys-outline-variant);
+    color: var(--mat-sys-on-surface);
+  }
+
+  .sidenav-toggle-button {
+    color: inherit;
+  }
+
+  mat-sidenav-container {
+    background-color: var(--mat-sys-surface);
+    color: var(--mat-sys-on-surface);
+  }
+
+  mat-sidenav {
+    background-color: var(--mat-sys-surface);
+    border-right-color: var(--mat-sys-outline-variant);
+    color: var(--mat-sys-on-surface);
+  }
+}

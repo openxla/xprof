@@ -20,8 +20,8 @@
 // Zero hex fallbacks in var() to prevent dark mode poisoning.
 
 /// Emits the canonical Material 3 light theme color palette.
-/// Defines 48 system color tokens across brand accents, surface container tiers, outlines,
-/// and semantic status 4-token sets (error, info, warning, success).
+/// Defines 76 system color tokens across brand accents, surface container tiers, outlines,
+/// semantic status 4-token sets (error, info, warning, success), and hardware unit bottleneck tokens.
 @mixin light-theme-colors {
   // stylelint-disable ng-components/use-material-overrides -- Application-level Material 3 design tokens
   // 1. Primary, Secondary & Tertiary Accents (Light)
@@ -86,9 +86,44 @@
   --mat-sys-on-success: #fff;
   --mat-sys-success-container: #c4eed0;
   --mat-sys-on-success-container: #072711;
+
+  // 5. Semantic Hardware Unit Bottleneck Tokens (Light)
+  // Generated as HCT tonal palettes: one hue per unit, base & on-container
+  // chroma 48, container 16, chart 32. Tones (base/container/chart/on-container):
+  // light 40/90/80/30, dark 70/25/35/85.
+  // Text on a container uses on-unit-*-container (~7.2:1 light, ~7.5:1 dark);
+  // base is for fills, dots, and bars.
+  --mat-sys-unit-matrix: #734c9e;
+  --mat-sys-unit-matrix-container: #ecddf6;
+  --mat-sys-unit-matrix-chart: #d7bbf3;
+  --mat-sys-on-unit-matrix-container: #5a3384;
+  --mat-sys-unit-xlu: #4858a9;
+  --mat-sys-unit-xlu-container: #dfe1f9;
+  --mat-sys-unit-xlu-chart: #bbc3fa;
+  --mat-sys-on-unit-xlu-container: #2f4090;
+  --mat-sys-unit-vector: #006972;
+  --mat-sys-unit-vector-container: #cde7eb;
+  --mat-sys-unit-vector-chart: #8dd2db;
+  --mat-sys-on-unit-vector-container: #004f56;
+  --mat-sys-unit-memory: #944170;
+  --mat-sys-unit-memory-container: #fdd9e8;
+  --mat-sys-unit-memory-chart: #f7b3d3;
+  --mat-sys-on-unit-memory-container: #772957;
+  --mat-sys-unit-scalar: #745b00;
+  --mat-sys-unit-scalar-container: #f1e1bb;
+  --mat-sys-unit-scalar-chart: #e0c477;
+  --mat-sys-on-unit-scalar-container: #574400;
+  --mat-sys-unit-sparse: #506601;
+  --mat-sys-unit-sparse-container: #dfe6c4;
+  --mat-sys-unit-sparse-chart: #bdce8a;
+  --mat-sys-on-unit-sparse-container: #3c4d00;
+  --mat-sys-unit-other: #5b5f63;
+  --mat-sys-unit-other-container: #dfe3e7;
+  --mat-sys-unit-other-chart: #c3c7cb;
+  --mat-sys-on-unit-other-container: #43474b;
   // stylelint-enable ng-components/use-material-overrides
 
-  // 5. Backward-Compatibility Aliases for Material Web & Trace Viewer V2
+  // 6. Backward-Compatibility Aliases for Material Web & Trace Viewer V2
   --md-sys-color-on-primary: var(--mat-sys-on-primary);
   --md-sys-color-on-secondary-container: var(--mat-sys-on-secondary-container);
   --md-sys-color-on-surface-variant: var(--mat-sys-on-surface-variant);

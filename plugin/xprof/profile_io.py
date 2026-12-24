@@ -99,7 +99,9 @@ class ProfileFileSystem(abc.ABC):
     """Checks if the directory contains any .xplane.pb files."""
 
   @abc.abstractmethod
-  def get_all_basenames(self, dir_path: str) -> Sequence[str]:
+  def get_all_basenames(
+      self, dir_path: str, *, raise_on_error: bool = False
+  ) -> Sequence[str]:
     """Returns a list of all base filenames in the given path."""
 
   @abc.abstractmethod
@@ -198,7 +200,9 @@ class GcsFileSystem(ProfileFileSystem):
       )
       return False
 
-  def get_all_basenames(self, dir_path: str) -> list[str]:
+  def get_all_basenames(
+      self, dir_path: str, *, raise_on_error: bool = False
+  ) -> list[str]:
     try:
       blobs, _, _ = _list_gcs_dir(self._storage_client, dir_path)
       return [os.path.basename(blob.name) for blob in blobs]
@@ -206,6 +210,8 @@ class GcsFileSystem(ProfileFileSystem):
       logger.warning(
           'Error listing GCS directory %s: %r', dir_path, e, exc_info=True
       )
+      if raise_on_error:
+        raise
       return []
 
   def get_session_paths(self, dir_path: str) -> dict[str, str]:
@@ -364,7 +370,9 @@ class LocalFileSystem(ProfileFileSystem):
     except OSError:
       return False
 
-  def get_all_basenames(self, dir_path: str) -> list[str]:
+  def get_all_basenames(
+      self, dir_path: str, *, raise_on_error: bool = False
+  ) -> list[str]:
     path = self._epath.Path(dir_path)
     try:
       return [f.name for f in path.iterdir()]
@@ -375,6 +383,8 @@ class LocalFileSystem(ProfileFileSystem):
           e,
           exc_info=True,
       )
+      if raise_on_error:
+        raise
       return []
 
   def get_session_paths(self, dir_path: str) -> dict[str, str]:

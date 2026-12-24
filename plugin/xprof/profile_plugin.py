@@ -108,6 +108,36 @@ _PERF_COUNTERS_PARQUET_SUFFIX = '.perf_counters.parquet'
 _HLO_OPS_PARQUET_FILE = 'all-hosts.hlo_ops.parquet'
 _HLO_OPS_META_FILE = 'all-hosts.hlo_ops.meta.json'
 _HLO_OPS_META_VERSION = 1
+# Cache artifacts cleared by C++ `SessionSnapshot::ClearCacheFiles()`
+# (`convert/repository.cc`, excluding `.xplane.riegeli`) plus Events DB Parquet
+# caches and cache version/metadata files. `.hlo_proto.pb` is excluded because
+# `ClearCacheFiles()` does not delete it and `run_tools_imp()` writes it during
+# tool discovery.
+_CACHE_ARTIFACT_SUFFIXES = (
+    '.dcn_collective_stats.pb',
+    '.op_stats_v2.pb',
+    '.flat_op_stats_v2.pb',
+    '.smart_suggestion.pb',
+    '.SSTABLE',
+    '.llo_xplane.pb',
+    _EVENTS_PARQUET_SUFFIX,
+    _PERF_COUNTERS_PARQUET_SUFFIX,
+)
+_CACHE_ARTIFACT_NAMES = frozenset({
+    CACHE_VERSION_FILE,
+    EVENTS_DB_CACHE_VERSION_FILE,
+    _HLO_OPS_PARQUET_FILE,
+    _HLO_OPS_META_FILE,
+})
+
+
+def _is_cache_artifact(basename: str) -> bool:
+  """Returns True if `basename` is a known XProf or Events DB cache artifact."""
+  return basename in _CACHE_ARTIFACT_NAMES or basename.endswith(
+      _CACHE_ARTIFACT_SUFFIXES
+  )
+
+
 _EVENTS_DB_PARQUET_OPTIONS = pywrap_events_db_c_api.ParquetExportOptions(
     compression_type=pywrap_events_db_c_api.ArrowCompressionType.ZSTD,
     compression_level=3,
@@ -891,6 +921,14 @@ def _get_bool_arg(
   if arg_str is None:
     return default
   return arg_str.lower() == 'true'
+
+
+def _events_db_session_key(session_path: str) -> str:
+  """Returns a canonical key matching `_events_db_dir_lock` for local dirs."""
+  local_dir = _to_local_path(session_path)
+  if local_dir is not None:
+    return os.path.normcase(os.path.realpath(local_dir))
+  return session_path.rstrip('/')
 
 
 def _read_text_nofollow(path: str) -> str | None:
@@ -1912,6 +1950,7 @@ class ProfilePlugin(base_plugin.TBPlugin):  # pyrefly: ignore[invalid-inheritanc
     # so an entry is removed as soon as the last caller leaves.
     self._events_db_locks_guard = threading.Lock()
     self._events_db_locks: dict[str, tuple[threading.Lock, int]] = {}
+    self._pending_events_db_sessions: dict[str, int] = {}
     self._tf_profiler = _TfProfiler(tf) if tf else None
     # Limit to 1 worker to prevent potential Out-of-Memory (OOM) errors.
     # Cache generation, especially for tools like trace viewer, can be
@@ -1934,10 +1973,12 @@ class ProfilePlugin(base_plugin.TBPlugin):  # pyrefly: ignore[invalid-inheritanc
     fs = profile_io.get_file_system(path_str, self._epath)
     return fs.dir_has_xplane_files(path_str)
 
-  def _get_all_basenames(self, path_str: str) -> Sequence[str]:
+  def _get_all_basenames(
+      self, path_str: str, *, raise_on_error: bool = False
+  ) -> Sequence[str]:
     """Returns a list of all base filenames in the given path."""
     fs = profile_io.get_file_system(path_str, self._epath)
-    return fs.get_all_basenames(path_str)
+    return fs.get_all_basenames(path_str, raise_on_error=raise_on_error)
 
   def is_active(self) -> bool:
     """Whether this plugin is active and has any profile data to show.
@@ -2423,11 +2464,18 @@ class ProfilePlugin(base_plugin.TBPlugin):  # pyrefly: ignore[invalid-inheritanc
   def _write_cache_version_file(self, run_dir: str) -> None:
     """Writes the current version to the cache version file."""
     try:
-      with self._epath.Path(os.path.join(run_dir, CACHE_VERSION_FILE)).open(
-          'w'
-      ) as f:
-        f.write(self._version.__version__)
-    except OSError:
+      local_dir = _to_local_path(run_dir)
+      if local_dir is not None and self._epath is epath:
+        _atomic_write_text(
+            os.path.join(local_dir, CACHE_VERSION_FILE),
+            self._version.__version__,
+        )
+      else:
+        with self._epath.Path(
+            _join_logdir_path(run_dir, CACHE_VERSION_FILE)
+        ).open('w') as f:
+          f.write(self._version.__version__)
+    except Exception:  # pylint: disable=broad-except
       logger.warning(
           'Cannot write cache version file to %s', run_dir, exc_info=True
       )
@@ -2460,16 +2508,57 @@ class ProfilePlugin(base_plugin.TBPlugin):  # pyrefly: ignore[invalid-inheritanc
   def _has_valid_cache_version(self, directory: str) -> bool:
     """Returns True if `directory` contains an up-to-date cache version file."""
     try:
-      with self._epath.Path(os.path.join(directory, CACHE_VERSION_FILE)).open(
-          'r'
-      ) as f:
-        return f.read().strip() >= self._version.__version__
+      local_dir = _to_local_path(directory)
+      if local_dir is not None and self._epath is epath:
+        version_path = os.path.join(local_dir, CACHE_VERSION_FILE)
+        content = _read_text_nofollow(version_path)
+        if content is None:
+          logger.warning(
+              'Refusing to read symlink cache version file: %s', version_path
+          )
+          return False
+      else:
+        with self._epath.Path(
+            _join_logdir_path(directory, CACHE_VERSION_FILE)
+        ).open('r') as f:
+          content = f.read()
+      return content.strip() >= self._version.__version__
     except FileNotFoundError:
       logger.info('Cache version file not found, invalidating cache.')
       return False
     except OSError:
       logger.warning('Cannot read cache version file', exc_info=True)
       return False
+
+  def _needs_cache_invalidation(self, session_path: str) -> bool:
+    """Returns True if `session_path` may contain stale cache artifacts."""
+    if self._has_valid_cache_version(session_path):
+      return False
+    try:
+      all_basenames = self._get_all_basenames(
+          session_path, raise_on_error=True
+      )
+    except Exception:  # pylint: disable=broad-except
+      return True
+    return any(_is_cache_artifact(name) for name in all_basenames)
+
+  def _has_active_or_pending_events_db(self, session_path: str) -> bool:
+    """Returns True if Events DB work is active or queued for `session_path`."""
+    key = _events_db_session_key(session_path)
+    with self._events_db_locks_guard:
+      return (
+          key in self._events_db_locks
+          or self._pending_events_db_sessions.get(key, 0) > 0
+      )
+
+  def _release_pending_events_db(self, key: str) -> None:
+    """Decrements the queued Events DB counter for `key`."""
+    with self._events_db_locks_guard:
+      remaining = self._pending_events_db_sessions.get(key, 0)
+      if remaining <= 1:
+        self._pending_events_db_sessions.pop(key, None)
+      else:
+        self._pending_events_db_sessions[key] = remaining - 1
 
   def _has_valid_events_db_cache_version(self, directory: str) -> bool:
     """Returns True if `directory` has an up-to-date Events DB cache stamp."""
@@ -3434,6 +3523,10 @@ class ProfilePlugin(base_plugin.TBPlugin):  # pyrefly: ignore[invalid-inheritanc
           f'Error listing files in session_path: {e!r}', 'text/plain', code=500
       )
 
+    # Evaluate before `run_tools_imp` because tool discovery may write fresh
+    # `.hlo_proto.pb` and `.llo_xplane.pb` files into `session_path`.
+    needs_cache_invalidation = self._needs_cache_invalidation(session_path)
+
     runs = self.runs_imp(request)
     if len(runs) != 1:
       # When 'session_path' is provided, runs_imp should return exactly one run
@@ -3509,6 +3602,40 @@ class ProfilePlugin(base_plugin.TBPlugin):  # pyrefly: ignore[invalid-inheritanc
         session_path,
     )
 
+    tool_list = sorted(list(filtered_tools))
+    has_events_db = 'events_db' in filtered_tools
+    use_saved_result = _get_bool_arg(params, 'use_saved_result', True)
+    pre_write_cache_version = (
+        not has_events_db
+        and use_saved_result
+        and not self._has_active_or_pending_events_db(session_path)
+        and not needs_cache_invalidation
+    )
+
+    stamp_cache_version: Callable[[], None] | None = None
+    if pre_write_cache_version:
+      stamp_lock = threading.Lock()
+      stamped = False
+
+      def _stamp_once() -> None:
+        nonlocal stamped
+        with stamp_lock:
+          if stamped:
+            return
+          logger.info('Writing cache version file to %s', session_path)
+          self._write_cache_version_file(session_path)
+          stamped = True
+
+      stamp_cache_version = _stamp_once
+
+    events_db_pending_key: str | None = None
+    if has_events_db:
+      events_db_pending_key = _events_db_session_key(session_path)
+      with self._events_db_locks_guard:
+        self._pending_events_db_sessions[events_db_pending_key] = (
+            self._pending_events_db_sessions.get(events_db_pending_key, 0) + 1
+        )
+
     try:
       logger.info(
           'Submitting cache generation task to thread pool for session %s...',
@@ -3517,17 +3644,25 @@ class ProfilePlugin(base_plugin.TBPlugin):  # pyrefly: ignore[invalid-inheritanc
       self._cache_generation_pool.submit(
           self._generate_cache_task,
           asset_paths=asset_paths,
-          tool_list=sorted(list(filtered_tools)),
+          tool_list=tool_list,
           params=params,
           session_path=session_path,
+          write_cache_version=True,
+          write_cache_version_fn=stamp_cache_version,
+          events_db_pending_key=events_db_pending_key,
+          needs_cache_invalidation=needs_cache_invalidation,
       )
     except RuntimeError as e:
+      if events_db_pending_key is not None:
+        self._release_pending_events_db(events_db_pending_key)
       logger.exception(
           'Failed to schedule cache generation task for session_path: %s',
           session_path,
       )
       return respond(f'Failed to schedule task: {e!r}', 'text/plain', code=500)
     else:
+      if stamp_cache_version is not None:
+        stamp_cache_version()
       return respond(
           {'status': 'ACCEPTED', 'message': 'Cache generation started'},
           'application/json',
@@ -3541,6 +3676,10 @@ class ProfilePlugin(base_plugin.TBPlugin):  # pyrefly: ignore[invalid-inheritanc
       tool_list: Sequence[str],
       params: Mapping[str, Any],
       session_path: str,
+      write_cache_version: bool = True,
+      write_cache_version_fn: Callable[[], None] | None = None,
+      events_db_pending_key: str | None = None,
+      needs_cache_invalidation: bool | None = None,
   ) -> None:
     """Generates and caches tool data from XPlane files in a background thread.
 
@@ -3549,6 +3688,16 @@ class ProfilePlugin(base_plugin.TBPlugin):  # pyrefly: ignore[invalid-inheritanc
       tool_list: A list of tool names for which to generate cache.
       params: Additional parameters from the request.
       session_path: The path to the session directory.
+      write_cache_version: Whether this task should write `cache_version.txt`
+        for non-Events-DB tools.
+      write_cache_version_fn: Optional single-shot thread-safe stamper shared
+        with `_generate_cache_impl` so `cache_version.txt` is written exactly
+        once before either non-Events-DB tools start or 202 Accepted returns.
+      events_db_pending_key: Optional canonical key in
+        `_pending_events_db_sessions` to release after Events DB finishes.
+      needs_cache_invalidation: Optional pre-computed invalidation check from
+        `_generate_cache_impl` taken before tool discovery mutates
+        `session_path`.
     """
     start_time = time.time()
     logger.info(
@@ -3558,19 +3707,35 @@ class ProfilePlugin(base_plugin.TBPlugin):  # pyrefly: ignore[invalid-inheritanc
     filenames = [os.path.basename(p) for p in asset_paths]
 
     base_tool_params = dict(params)
+    use_saved_result = _get_bool_arg(params, 'use_saved_result', True)
+    events_db_tools = [tool for tool in tool_list if tool == 'events_db']
+    other_tools = [tool for tool in tool_list if tool != 'events_db']
 
-    for tool in tool_list:
+    def _stamp_version() -> None:
+      if not write_cache_version:
+        return
+      if write_cache_version_fn is not None:
+        write_cache_version_fn()
+      else:
+        logger.info('Writing cache version file to %s', session_path)
+        self._write_cache_version_file(session_path)
+
+    def _run_tool(
+        tool: str, *, use_saved_result_override: bool | None = None
+    ) -> bool:
       try:
         logger.info('Generating cache for tool %s...', tool)
         if tool == 'events_db':
           self._events_db_data_impl(
               run_dir=session_path,
               run=session_path,
-              use_saved_result=_get_bool_arg(params, 'use_saved_result', True),
+              use_saved_result=use_saved_result,
           )
         else:
           tool_params = base_tool_params.copy()
           tool_params['hosts'] = hosts_from_xplane_filenames(filenames, tool)
+          if use_saved_result_override is not None:
+            tool_params['use_saved_result'] = use_saved_result_override
           self._xspace_to_tool_data(
               [self._epath.Path(p) for p in asset_paths], tool, tool_params
           )
@@ -3579,6 +3744,7 @@ class ProfilePlugin(base_plugin.TBPlugin):  # pyrefly: ignore[invalid-inheritanc
             tool,
             len(asset_paths),
         )
+        return True
       # Catch all exceptions to prevent the background thread from crashing.
       # This ensures that even if one tool fails to generate, other tools
       # can still be processed. The error is logged for debugging.
@@ -3595,15 +3761,58 @@ class ProfilePlugin(base_plugin.TBPlugin):  # pyrefly: ignore[invalid-inheritanc
             tool,
             session_path,
         )
+      return False
 
-    # Write the cache version file only after the tools ran, so Events DB
-    # checks the previous version and regenerates stale Parquet files.
-    # `_events_db_data_impl` stamps its output directory itself, which is
-    # `session_path` for local writable runs, so skip the write when Events DB
-    # is the only tool.
-    if any(tool != 'events_db' for tool in tool_list):
-      logger.info('Writing cache version file to %s', session_path)
-      self._write_cache_version_file(session_path)
+    # Check whether stale cache artifacts must be cleared before stamping (do
+    # this before Events DB potentially updates a local `cache_version.txt`).
+    # When `write_cache_version_fn` is provided, `_generate_cache_impl` already
+    # verified the directory is clean/valid and no Events DB work is pending.
+    if write_cache_version_fn is not None:
+      needs_invalidation = False
+    elif needs_cache_invalidation is not None:
+      needs_invalidation = not use_saved_result or needs_cache_invalidation
+    else:
+      needs_invalidation = (
+          not use_saved_result
+          or self._needs_cache_invalidation(session_path)
+      )
+
+    # Run Events DB first so it checks any previous cache version file and
+    # regenerates stale Parquet files before the current version is stamped.
+    events_db_ok = True
+    try:
+      for tool in events_db_tools:
+        if not _run_tool(tool):
+          events_db_ok = False
+    finally:
+      if events_db_pending_key is not None:
+        self._release_pending_events_db(events_db_pending_key)
+
+    if other_tools:
+      if needs_invalidation:
+        # Clear stale cache on the first succeeding non-Events-DB tool before
+        # stamping `cache_version.txt`, then reuse the fresh cache for any
+        # subsequent tools (e.g., `trace_viewer@`).
+        invalidation_pending = True
+        for tool in other_tools:
+          succeeded = _run_tool(
+              tool, use_saved_result_override=not invalidation_pending
+          )
+          if succeeded and invalidation_pending:
+            invalidation_pending = False
+            if events_db_ok:
+              _stamp_version()
+      else:
+        # Write the cache version file before non-Events-DB tools run so
+        # concurrent `/data` requests arriving while cache generation is in
+        # progress do not treat the missing file as a cache miss and wipe newly
+        # written cache files via `ClearCacheFiles()`. `_events_db_data_impl`
+        # stamps its output directory itself, so skip the write when Events DB
+        # is the only tool or failed.
+        if events_db_ok:
+          _stamp_version()
+        for tool in other_tools:
+          _run_tool(tool)
 
     total_duration_s = time.time() - start_time
     logger.info(

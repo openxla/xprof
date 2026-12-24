@@ -473,6 +473,42 @@ class EventsDbPluginTest(parameterized.TestCase):
 
     self.assertEqual(self.mock_convert.call_count, 2)
 
+  def testGenerateCacheTask_mixedToolsRegenerateStaleEventsDbBeforeStamping(
+      self,
+  ):
+    self.plugin.data_impl(self._events_db_request())
+    version_path = epath.Path(self.run_dir, profile_plugin.CACHE_VERSION_FILE)
+    version_path.write_text('0.0.0')
+    self.mock_convert.reset_mock()
+
+    observed_version_during_overview: list[str] = []
+
+    def fake_xspace_to_tool_data(asset_paths, tool, params):
+      del asset_paths, tool, params
+      observed_version_during_overview.append(version_path.read_text().strip())
+      return ('{}', 'application/json')
+
+    with mock.patch.object(
+        self.plugin,
+        '_xspace_to_tool_data',
+        side_effect=fake_xspace_to_tool_data,
+        autospec=True,
+    ):
+      self.plugin._generate_cache_task(
+          asset_paths=[
+              os.path.join(self.run_dir, f'{host}.xplane.pb')
+              for host in ('host0', 'host1')
+          ],
+          tool_list=['overview_page', 'events_db'],
+          params={},
+          session_path=self.run_dir,
+      )
+
+    self.assertEqual(self.mock_convert.call_count, 2)
+    self.assertEqual(
+        observed_version_during_overview, [version.__version__]
+    )
+
   def testResolveEventsDbOutputDir_ignoresTrailingSlashOfRemoteRunDir(self):
     self.assertEqual(
         self.plugin._resolve_events_db_output_dir('gs://bucket/run1/'),
@@ -2015,6 +2051,167 @@ class ProfilePluginTest(absltest.TestCase):
     self.assertTrue(os.path.exists(cache_version_file_path))
     with open(cache_version_file_path, 'r') as f:
       self.assertEqual(f.read(), version.__version__)
+
+  def testGenerateCacheConcurrentDataRequestDoesNotWipeCache(self):
+    """Verifies /data during trace_viewer@ does not trigger ClearCacheFiles."""
+    session_path = self.create_tempdir().full_path
+    epath.Path(session_path, 'host1.xplane.pb').write_bytes(b'')
+    version_path = os.path.join(session_path, profile_plugin.CACHE_VERSION_FILE)
+
+    trace_viewer_started = threading.Event()
+    allow_trace_viewer_finish = threading.Event()
+    data_call_use_saved_result: list[bool] = []
+    real_convert = convert.xspace_to_tool_data
+
+    def hooked_xspace_to_tool_data(asset_paths, tool, params):
+      if tool == 'trace_viewer@':
+        trace_viewer_started.set()
+        self.assertTrue(
+            allow_trace_viewer_finish.wait(timeout=_LOCK_TEST_TIMEOUT_S),
+            'Timed out waiting to release trace_viewer@',
+        )
+      if 'use_saved_result' in params:
+        data_call_use_saved_result.append(bool(params['use_saved_result']))
+      return real_convert(asset_paths, tool, params)
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+      plugin = utils.create_profile_plugin(
+          self.logdir,
+          self.multiplexer,
+          xspace_to_tool_data_fn=hooked_xspace_to_tool_data,
+          cache_generation_executor=pool,
+      )
+      run_name = os.path.basename(session_path)
+      try:
+        post_req = wrappers.Request.from_values(
+            method='POST', query_string=f'session_path={session_path}'
+        )
+        # Keep `run_tools_imp` unmocked so real C++ `xspace_to_tool_names`
+        # runs (writing `NO_MODULE.hlo_proto.pb` into `session_path`) and
+        # verifies clean sessions still pre-write `cache_version.txt`.
+        resp = plugin._generate_cache_impl(post_req)
+        self.assertEqual(resp.status_code, 202)
+        version_exists_after_202 = os.path.exists(version_path)
+        self.assertNotEmpty(
+            list(epath.Path(session_path).glob('*.hlo_proto.pb')),
+            'Expected unmocked run_tools_imp to write HLO proto marker.',
+        )
+
+        # Wait until overview_page finished writing OpStats and trace_viewer@
+        # is in flight.
+        self.assertTrue(
+            trace_viewer_started.wait(timeout=_LOCK_TEST_TIMEOUT_S),
+            'Timed out waiting for trace_viewer@ to start',
+        )
+        op_stats_before = list(epath.Path(session_path).glob('*op_stats*.pb'))
+        self.assertNotEmpty(
+            op_stats_before,
+            'Expected overview_page cache generation to create OpStats file.',
+        )
+        op_stats_inodes_before = {
+            p.name: (os.stat(p).st_ino, os.stat(p).st_mtime_ns)
+            for p in op_stats_before
+        }
+
+        # Simulate a concurrent /data request arriving while trace_viewer@ is
+        # still running.
+        data_req = wrappers.Request.from_values(
+            method='GET',
+            query_string=(
+                f'run={run_name}&tag=overview_page'
+                f'&session_path={session_path}'
+            ),
+        )
+        plugin.data_impl(data_req)
+      finally:
+        allow_trace_viewer_finish.set()
+
+      pool.shutdown(wait=True)
+
+      self.assertTrue(
+          version_exists_after_202,
+          'cache_version.txt must exist before POST /generate_cache returns'
+          ' 202 so concurrent /data calls do not trigger ClearCacheFiles().',
+      )
+      self.assertEqual(
+          data_call_use_saved_result,
+          [True],
+          'Concurrent /data call must keep use_saved_result=True instead of'
+          ' triggering ClearCacheFiles().',
+      )
+      op_stats_after = {
+          p.name: (os.stat(p).st_ino, os.stat(p).st_mtime_ns)
+          for p in epath.Path(session_path).glob('*op_stats*.pb')
+      }
+      self.assertEqual(
+          op_stats_after,
+          op_stats_inodes_before,
+          'Existing OpStats cache file was wiped and recreated by'
+          ' ClearCacheFiles().',
+      )
+
+  def testWriteCacheVersionFileDoesNotFollowSymlink(self):
+    run_dir = self.create_tempdir().full_path
+    victim_dir = self.create_tempdir().full_path
+    victim_path = os.path.join(victim_dir, 'victim.txt')
+    epath.Path(victim_path).write_text('keep-me')
+    version_path = os.path.join(run_dir, profile_plugin.CACHE_VERSION_FILE)
+    os.symlink(victim_path, version_path)
+
+    plugin = utils.create_profile_plugin(self.logdir, self.multiplexer)
+    plugin._write_cache_version_file(run_dir)
+
+    self.assertEqual(epath.Path(victim_path).read_text(), 'keep-me')
+    self.assertFalse(os.path.islink(version_path))
+    self.assertEqual(epath.Path(version_path).read_text(), version.__version__)
+
+  def testHasValidCacheVersionRefusesSymlink(self):
+    run_dir = self.create_tempdir().full_path
+    external_dir = self.create_tempdir().full_path
+    external_path = os.path.join(external_dir, 'fake_version.txt')
+    epath.Path(external_path).write_text('999.0.0')
+    version_path = os.path.join(run_dir, profile_plugin.CACHE_VERSION_FILE)
+    os.symlink(external_path, version_path)
+
+    plugin = utils.create_profile_plugin(self.logdir, self.multiplexer)
+    self.assertFalse(plugin._has_valid_cache_version(run_dir))
+
+  def testWriteAndReadCacheVersionFileRemoteEpath(self):
+    storage: dict[str, str] = {}
+
+    class _FakePath:
+
+      def __init__(self, path_str: str):
+        self._path_str = path_str
+
+      def open(self, mode: str):
+        if mode == 'w':
+          buf = io.StringIO()
+          orig_close = buf.close
+
+          def _close():
+            storage[self._path_str] = buf.getvalue()
+            orig_close()
+
+          buf.close = _close
+          return buf
+        if self._path_str not in storage:
+          raise FileNotFoundError(self._path_str)
+        return io.StringIO(storage[self._path_str])
+
+    fake_epath = mock.MagicMock()
+    fake_epath.Path.side_effect = _FakePath
+    plugin = utils.create_profile_plugin(
+        self.logdir, self.multiplexer, epath_module=fake_epath
+    )
+    remote_dir = 'gs://bucket/session'
+    self.assertFalse(plugin._has_valid_cache_version(remote_dir))
+    plugin._write_cache_version_file(remote_dir)
+    self.assertEqual(
+        storage[f'{remote_dir}/{profile_plugin.CACHE_VERSION_FILE}'],
+        version.__version__,
+    )
+    self.assertTrue(plugin._has_valid_cache_version(remote_dir))
 
   @mock.patch.object(convert, 'xspace_to_tool_data', autospec=True)
   def testDataImplTraceViewerOptions(self, mock_xspace_to_tool_data):
@@ -3715,6 +3912,163 @@ class GenerateCacheTaskTest(absltest.TestCase):
         ['host1.events.parquet', 'host2.events.parquet'],
     )
 
+  def test_generate_cache_task_writes_cache_version_before_non_events_db_tools(
+      self,
+  ):
+    session_path = self.create_tempdir().full_path
+    asset_paths = [os.path.join(session_path, 'host1.xplane.pb')]
+    epath.Path(asset_paths[0]).touch()
+    call_order: list[str] = []
+    self.mock_write_cache_version_file.side_effect = (
+        lambda _self, _dir: call_order.append('write_cache_version')
+    )
+    self.mock_xspace_to_tool_data.side_effect = lambda _paths, tool, _params: (
+        call_order.append(tool),
+        ('data', 'application/json'),
+    )[1]
+
+    self.plugin._generate_cache_task(
+        asset_paths=asset_paths,
+        tool_list=['overview_page', 'trace_viewer@'],
+        params={'session_path': session_path},
+        session_path=session_path,
+    )
+
+    self.assertEqual(
+        call_order,
+        ['write_cache_version', 'overview_page', 'trace_viewer@'],
+    )
+
+  def test_generate_cache_task_runs_events_db_before_writing_cache_version(
+      self,
+  ):
+    session_path = self.create_tempdir().full_path
+    asset_paths = [os.path.join(session_path, 'host1.xplane.pb')]
+    epath.Path(asset_paths[0]).touch()
+    call_order: list[str] = []
+
+    def fake_events_db(**kwargs):
+      del kwargs
+      call_order.append('events_db')
+
+    self.mock_write_cache_version_file.side_effect = (
+        lambda _self, _dir: call_order.append('write_cache_version')
+    )
+    self.mock_xspace_to_tool_data.side_effect = lambda _paths, tool, _params: (
+        call_order.append(tool),
+        ('data', 'application/json'),
+    )[1]
+
+    with mock.patch.object(
+        self.plugin,
+        '_events_db_data_impl',
+        side_effect=fake_events_db,
+        autospec=True,
+    ):
+      self.plugin._generate_cache_task(
+          asset_paths=asset_paths,
+          tool_list=['overview_page', 'events_db', 'trace_viewer@'],
+          params={'session_path': session_path},
+          session_path=session_path,
+      )
+
+    self.assertEqual(
+        call_order,
+        ['events_db', 'write_cache_version', 'overview_page', 'trace_viewer@'],
+    )
+
+  def test_generate_cache_task_events_db_only_skips_direct_version_write(self):
+    session_path = self.create_tempdir().full_path
+    asset_paths = [os.path.join(session_path, 'host1.xplane.pb')]
+    epath.Path(asset_paths[0]).touch()
+
+    with mock.patch.object(
+        self.plugin,
+        '_events_db_data_impl',
+        autospec=True,
+    ) as mock_events_db:
+      self.plugin._generate_cache_task(
+          asset_paths=asset_paths,
+          tool_list=['events_db'],
+          params={'session_path': session_path},
+          session_path=session_path,
+      )
+
+    mock_events_db.assert_called_once()
+    self.mock_write_cache_version_file.assert_not_called()
+
+  def test_generate_cache_task_skips_version_write_when_disabled(self):
+    session_path = self.create_tempdir().full_path
+    asset_paths = [os.path.join(session_path, 'host1.xplane.pb')]
+    epath.Path(asset_paths[0]).touch()
+    self.mock_xspace_to_tool_data.return_value = ('data', 'application/json')
+
+    self.plugin._generate_cache_task(
+        asset_paths=asset_paths,
+        tool_list=['overview_page'],
+        params={'session_path': session_path},
+        session_path=session_path,
+        write_cache_version=False,
+    )
+
+    self.mock_write_cache_version_file.assert_not_called()
+
+  def test_generate_cache_task_clears_stale_cache_before_stamping(self):
+    session_path = self.create_tempdir().full_path
+    asset_paths = [os.path.join(session_path, 'host1.xplane.pb')]
+    epath.Path(asset_paths[0]).touch()
+    epath.Path(session_path, profile_plugin.CACHE_VERSION_FILE).write_text(
+        '0.0.0'
+    )
+    events: list[tuple[str, bool | None]] = []
+    self.mock_write_cache_version_file.side_effect = (
+        lambda _self, _dir: events.append(('write_cache_version', None))
+    )
+
+    def fake_convert(asset_paths, tool, params):
+      del asset_paths
+      events.append((tool, params.get('use_saved_result')))
+      return ('data', 'application/json')
+
+    self.mock_xspace_to_tool_data.side_effect = fake_convert
+
+    self.plugin._generate_cache_task(
+        asset_paths=asset_paths,
+        tool_list=['overview_page', 'trace_viewer@'],
+        params={'session_path': session_path},
+        session_path=session_path,
+    )
+
+    self.assertEqual(
+        events,
+        [
+            ('overview_page', False),
+            ('write_cache_version', None),
+            ('trace_viewer@', True),
+        ],
+    )
+
+  def test_generate_cache_task_skips_version_write_when_events_db_fails(self):
+    session_path = self.create_tempdir().full_path
+    asset_paths = [os.path.join(session_path, 'host1.xplane.pb')]
+    epath.Path(asset_paths[0]).touch()
+    self.mock_xspace_to_tool_data.return_value = ('data', 'application/json')
+
+    with mock.patch.object(
+        self.plugin,
+        '_events_db_data_impl',
+        side_effect=OSError('parquet write failed'),
+        autospec=True,
+    ):
+      self.plugin._generate_cache_task(
+          asset_paths=asset_paths,
+          tool_list=['events_db', 'overview_page'],
+          params={'session_path': session_path},
+          session_path=session_path,
+      )
+
+    self.mock_write_cache_version_file.assert_not_called()
+
 
 def _get_response_data(response: wrappers.Response) -> bytes:
   try:
@@ -4102,6 +4456,203 @@ class GenerateCacheImplTest(parameterized.TestCase):
           r'Completed cache generation for session .* in [0-9]+\.[0-9]+s for'
           r' tools:.*overview_page.*trace_viewer@',
       )
+      self.mock_write_cache_version_file.assert_called_once_with(
+          self.plugin, session_path
+      )
+
+  def test_generate_cache_impl_writes_cache_version_before_returning_202(self):
+    session_path = self.create_tempdir().full_path
+    epath.Path(session_path, 'host1.xplane.pb').touch()
+    self.mock_run_tools_imp.return_value = ['overview_page', 'trace_viewer@']
+    request = wrappers.Request.from_values(
+        method='POST', query_string=f'session_path={session_path}'
+    )
+
+    response = self.plugin._generate_cache_impl(request)
+
+    self.assertEqual(response.status_code, 202)
+    self.mock_write_cache_version_file.assert_called_once_with(
+        self.plugin, session_path
+    )
+    _, kwargs = self.mock_submit.call_args
+    self.assertTrue(kwargs['write_cache_version'])
+    self.assertIsNotNone(kwargs['write_cache_version_fn'])
+    # Invoking the shared stamper from the worker is a no-op once stamped.
+    kwargs['write_cache_version_fn']()
+    self.mock_write_cache_version_file.assert_called_once_with(
+        self.plugin, session_path
+    )
+
+  def test_generate_cache_impl_defers_cache_version_when_events_db_included(
+      self,
+  ):
+    session_path = self.create_tempdir().full_path
+    epath.Path(session_path, 'host1.xplane.pb').touch()
+    self.mock_run_tools_imp.return_value = [
+        'events_db',
+        'overview_page',
+        'trace_viewer@',
+    ]
+    request = wrappers.Request.from_values(
+        method='POST',
+        query_string=(
+            f'session_path={session_path}&tools=events_db,overview_page'
+        ),
+    )
+
+    response = self.plugin._generate_cache_impl(request)
+
+    self.assertEqual(response.status_code, 202)
+    self.mock_write_cache_version_file.assert_not_called()
+    _, kwargs = self.mock_submit.call_args
+    self.assertTrue(kwargs['write_cache_version'])
+    self.assertIsNone(kwargs['write_cache_version_fn'])
+    self.assertIsNotNone(kwargs['events_db_pending_key'])
+
+  def test_generate_cache_impl_defers_when_use_saved_result_false(self):
+    session_path = self.create_tempdir().full_path
+    epath.Path(session_path, 'host1.xplane.pb').touch()
+    self.mock_run_tools_imp.return_value = ['overview_page', 'trace_viewer@']
+    request = wrappers.Request.from_values(
+        method='POST',
+        query_string=f'session_path={session_path}&use_saved_result=false',
+    )
+
+    response = self.plugin._generate_cache_impl(request)
+
+    self.assertEqual(response.status_code, 202)
+    self.mock_write_cache_version_file.assert_not_called()
+    _, kwargs = self.mock_submit.call_args
+    self.assertIsNone(kwargs['write_cache_version_fn'])
+
+  @parameterized.named_parameters(
+      ('outdated_version_file', profile_plugin.CACHE_VERSION_FILE, '0.0.0'),
+      ('unversioned_op_stats', 'ALL_HOSTS.op_stats_v2.pb', 'stale'),
+      ('unversioned_sstable', 'host1.SSTABLE', 'stale'),
+      ('unversioned_llo_xplane', 'host1.llo_xplane.pb', 'stale'),
+  )
+  def test_generate_cache_impl_defers_when_stale_artifacts_exist(
+      self, stale_filename, content
+  ):
+    session_path = self.create_tempdir().full_path
+    epath.Path(session_path, 'host1.xplane.pb').touch()
+    epath.Path(session_path, stale_filename).write_text(content)
+    self.mock_run_tools_imp.return_value = ['overview_page', 'trace_viewer@']
+    request = wrappers.Request.from_values(
+        method='POST', query_string=f'session_path={session_path}'
+    )
+
+    response = self.plugin._generate_cache_impl(request)
+
+    self.assertEqual(response.status_code, 202)
+    self.mock_write_cache_version_file.assert_not_called()
+    _, kwargs = self.mock_submit.call_args
+    self.assertIsNone(kwargs['write_cache_version_fn'])
+    self.assertTrue(kwargs['needs_cache_invalidation'])
+
+  def test_generate_cache_impl_prewrites_when_run_tools_writes_hlo_and_llo(
+      self,
+  ):
+    session_path = self.create_tempdir().full_path
+    epath.Path(session_path, 'host1.xplane.pb').touch()
+
+    def _run_tools_writing_discovery_files(plugin, run, request):
+      del plugin, run, request
+      epath.Path(session_path, 'NO_MODULE.hlo_proto.pb').write_bytes(b'')
+      epath.Path(session_path, 'host1.llo_xplane.pb').write_bytes(b'')
+      return ['overview_page', 'trace_viewer@']
+
+    self.mock_run_tools_imp.side_effect = _run_tools_writing_discovery_files
+    request = wrappers.Request.from_values(
+        method='POST', query_string=f'session_path={session_path}'
+    )
+
+    response = self.plugin._generate_cache_impl(request)
+
+    self.assertEqual(response.status_code, 202)
+    self.mock_write_cache_version_file.assert_called_once_with(
+        self.plugin, session_path
+    )
+    _, kwargs = self.mock_submit.call_args
+    self.assertIsNotNone(kwargs['write_cache_version_fn'])
+    self.assertFalse(kwargs['needs_cache_invalidation'])
+
+  def test_generate_cache_impl_defers_when_directory_listing_fails(self):
+    session_path = self.create_tempdir().full_path
+    epath.Path(session_path, 'host1.xplane.pb').touch()
+    self.mock_run_tools_imp.return_value = ['overview_page', 'trace_viewer@']
+    request = wrappers.Request.from_values(
+        method='POST', query_string=f'session_path={session_path}'
+    )
+
+    with mock.patch.object(
+        self.plugin,
+        '_get_all_basenames',
+        side_effect=OSError('permission denied'),
+        autospec=True,
+    ):
+      response = self.plugin._generate_cache_impl(request)
+
+    self.assertEqual(response.status_code, 202)
+    self.mock_write_cache_version_file.assert_not_called()
+    _, kwargs = self.mock_submit.call_args
+    self.assertIsNone(kwargs['write_cache_version_fn'])
+    self.assertTrue(kwargs['needs_cache_invalidation'])
+
+  def test_needs_cache_invalidation_fails_closed_on_listing_error(self):
+    session_path = self.create_tempdir().full_path
+    mock_fs = mock.create_autospec(
+        profile_io.LocalFileSystem, instance=True, spec_set=True
+    )
+    mock_fs.get_all_basenames.side_effect = OSError('unreadable dir')
+    with mock.patch.object(
+        profile_io, 'get_file_system', return_value=mock_fs, autospec=True
+    ):
+      self.assertTrue(self.plugin._needs_cache_invalidation(session_path))
+    mock_fs.get_all_basenames.assert_called_once_with(
+        session_path, raise_on_error=True
+    )
+
+  def test_generate_cache_impl_defers_when_events_db_pending(self):
+    session_path = self.create_tempdir().full_path
+    epath.Path(session_path, 'host1.xplane.pb').touch()
+    self.mock_run_tools_imp.return_value = [
+        'events_db',
+        'overview_page',
+        'trace_viewer@',
+    ]
+    events_db_req = wrappers.Request.from_values(
+        method='POST',
+        query_string=f'session_path={session_path}&tools=events_db',
+    )
+    self.assertEqual(
+        self.plugin._generate_cache_impl(events_db_req).status_code, 202
+    )
+
+    default_req = wrappers.Request.from_values(
+        method='POST', query_string=f'session_path={session_path}'
+    )
+    self.assertEqual(
+        self.plugin._generate_cache_impl(default_req).status_code, 202
+    )
+    self.mock_write_cache_version_file.assert_not_called()
+    _, kwargs = self.mock_submit.call_args
+    self.assertIsNone(kwargs['write_cache_version_fn'])
+
+  def test_generate_cache_impl_does_not_write_cache_version_on_submit_error(
+      self,
+  ):
+    session_path = self.create_tempdir().full_path
+    epath.Path(session_path, 'host1.xplane.pb').touch()
+    self.mock_submit.side_effect = RuntimeError('Pool closed')
+    request = wrappers.Request.from_values(
+        method='POST', query_string=f'session_path={session_path}'
+    )
+
+    response = self.plugin._generate_cache_impl(request)
+
+    self.assertEqual(response.status_code, 500)
+    self.mock_write_cache_version_file.assert_not_called()
 
 
 class HloModuleListImplTest(absltest.TestCase):

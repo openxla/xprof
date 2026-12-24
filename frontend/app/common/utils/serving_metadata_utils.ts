@@ -161,3 +161,38 @@ export function formatServingTooltip(
   }
   return `Model: ${metadata.modelId}`;
 }
+
+/**
+ * Formatted serving metadata keyed by raw HLO module name for module-selector
+ * dropdowns. Only modules whose program id has matching metadata are included.
+ */
+export interface ModuleServingDisplayMaps {
+  readonly secondaryLabels: ReadonlyMap<string, string>;
+  readonly tooltips: ReadonlyMap<string, string>;
+}
+
+/**
+ * Builds module-selector badge and tooltip maps for the given HLO module names
+ * from normalized serving metadata keyed by program id. Modules without a
+ * program id suffix or without matching metadata are omitted.
+ */
+export function buildModuleServingDisplayMaps(
+  moduleNames: readonly string[],
+  metadataByProgramId: ReadonlyMap<string, NormalizedServingMetadata>,
+): ModuleServingDisplayMaps {
+  const secondaryLabels = new Map<string, string>();
+  const tooltips = new Map<string, string>();
+  if (metadataByProgramId.size === 0) {
+    return {secondaryLabels, tooltips};
+  }
+  for (const moduleName of moduleNames) {
+    const programId = extractProgramIdFromHloModuleName(moduleName);
+    const metadata = programId ? metadataByProgramId.get(programId) : undefined;
+    if (!metadata) {
+      continue;
+    }
+    secondaryLabels.set(moduleName, formatServingBadge(metadata));
+    tooltips.set(moduleName, formatServingTooltip(metadata));
+  }
+  return {secondaryLabels, tooltips};
+}

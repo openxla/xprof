@@ -37,3 +37,18 @@ xprof_ng_module(
         "@org_xprof//frontend/app/components/op_profile:op_profile_data",
     ],
 )
+
+xprof_ng_module(
+    name = "program_serving_metadata_service",
+    srcs = [
+        "program_serving_metadata_service.ts",
+    ],
+    deps = [
+        ":data_service_v2_interface",
+        "//:node_modules/@angular/core",
+        "//:node_modules/rxjs",
+        "@org_xprof//frontend/app/common/constants",
+        "@org_xprof//frontend/app/common/interfaces",
+        "@org_xprof//frontend/app/common/utils",
+    ],
+)

@@ -425,9 +425,10 @@ export class DataServiceV2 implements DataServiceV2Interface {
     sessionId: string,
     host: string,
     params: Map<string, string>,
+    options?: {ignoreError?: boolean},
   ): Observable<DataTable | null> {
     return this.getData(sessionId, 'op_profile', host, params, {
-      ignoreError: false,
+      ignoreError: options?.ignoreError ?? false,
       updateSearchParams: false,
     }) as Observable<DataTable>;
   }
@@ -638,6 +639,11 @@ export class DataServiceV2 implements DataServiceV2Interface {
         ['memory_space', memorySpace.toString()],
       ]),
     ) as Observable<DataTable>;
+  }
+
+  isCacheBypassEnabled(): boolean {
+    const value = this.getSearchParams().get(USE_SAVED_RESULT)?.toLowerCase();
+    return value === '0' || value === 'false';
   }
 
   disableCacheRegeneration() {

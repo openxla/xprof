@@ -16,9 +16,11 @@
 
 # pylint: disable=g-doc-args,g-doc-return-or-yield,g-short-docstring-punctuation
 
+from collections.abc import Mapping
 from collections.abc import Sequence
 import importlib
 import re
+import types
 
 try:
   sync_api = importlib.import_module("playwright.sync_api")
@@ -92,6 +94,141 @@ _DURATION_RE = re.compile(
     r"(?<![a-zA-Z0-9_.+-])(-\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)\s*"
     r"(?:ms|us|µs|ns|s)\b"
 )
+
+# Canonical GM3 Light Mode `--mat-sys-*` color tokens emitted on `:root` by
+# `frontend/app/styles/rack_theme/_colors_light.scss`. Values are normalized
+# lowercase 6-digit hex strings (`#rrggbb`).
+GM3_LIGHT_MODE_TOKENS: Mapping[str, str] = types.MappingProxyType({
+    # Primary, secondary, and tertiary accents.
+    "--mat-sys-primary": "#0b57d0",
+    "--mat-sys-on-primary": "#ffffff",
+    "--mat-sys-primary-container": "#d3e3fd",
+    "--mat-sys-on-primary-container": "#041e49",
+    "--mat-sys-inverse-primary": "#a8c7fa",
+    "--mat-sys-secondary": "#00639b",
+    "--mat-sys-on-secondary": "#ffffff",
+    "--mat-sys-secondary-container": "#c2e7ff",
+    "--mat-sys-on-secondary-container": "#004a77",
+    "--mat-sys-tertiary": "#146c2e",
+    "--mat-sys-on-tertiary": "#ffffff",
+    "--mat-sys-tertiary-container": "#c4eed0",
+    "--mat-sys-on-tertiary-container": "#072711",
+    # Surfaces, backgrounds, and containers.
+    "--mat-sys-surface": "#ffffff",
+    "--mat-sys-on-surface": "#1f1f1f",
+    "--mat-sys-surface-variant": "#e1e3e1",
+    "--mat-sys-on-surface-variant": "#444746",
+    "--mat-sys-background": "#ffffff",
+    "--mat-sys-on-background": "#1f1f1f",
+    "--mat-sys-surface-dim": "#d8dbe0",
+    "--mat-sys-surface-bright": "#ffffff",
+    "--mat-sys-inverse-surface": "#2f3033",
+    "--mat-sys-inverse-on-surface": "#f1f0f4",
+    "--mat-sys-surface-container-lowest": "#ffffff",
+    "--mat-sys-surface-container-low": "#f8fafd",
+    "--mat-sys-surface-container": "#f0f4f9",
+    "--mat-sys-surface-container-high": "#e9eef6",
+    "--mat-sys-surface-container-highest": "#dde3ea",
+    # Outlines, shadows, and scrim.
+    "--mat-sys-outline": "#747775",
+    "--mat-sys-outline-variant": "#c4c7c5",
+    "--mat-sys-shadow": "#000000",
+    "--mat-sys-scrim": "#000000",
+    # Semantic status 4-token sets.
+    "--mat-sys-error": "#b3261e",
+    "--mat-sys-on-error": "#ffffff",
+    "--mat-sys-error-container": "#f9dedc",
+    "--mat-sys-on-error-container": "#410e0b",
+    "--mat-sys-info": "#0b57d0",
+    "--mat-sys-on-info": "#ffffff",
+    "--mat-sys-info-container": "#c2e7ff",
+    "--mat-sys-on-info-container": "#001d35",
+    "--mat-sys-warning": "#b06000",
+    "--mat-sys-on-warning": "#ffffff",
+    "--mat-sys-warning-container": "#ffdf9e",
+    "--mat-sys-on-warning-container": "#2f1400",
+    "--mat-sys-success": "#146c2e",
+    "--mat-sys-on-success": "#ffffff",
+    "--mat-sys-success-container": "#c4eed0",
+    "--mat-sys-on-success-container": "#072711",
+})
+
+_HEX_COLOR_RE = re.compile(
+    r"^#([0-9a-fA-F]{3}|[0-9a-fA-F]{4}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$"
+)
+_RGB_COLOR_RE = re.compile(
+    r"^rgba?\(\s*(?:"
+    r"(\d{1,3})\s*,\s*(\d{1,3})\s*,\s*(\d{1,3})"
+    r"(?:\s*,\s*([0-9]*\.?[0-9]+%?))?"
+    r"|"
+    r"(\d{1,3})\s+(\d{1,3})\s+(\d{1,3})"
+    r"(?:\s*/\s*([0-9]*\.?[0-9]+%?))?"
+    r")\s*\)$",
+    re.IGNORECASE,
+)
+_CSS_WIDE_KEYWORDS: frozenset[str] = frozenset({
+    "initial",
+    "inherit",
+    "unset",
+    "revert",
+    "revert-layer",
+})
+
+# Reads raw and browser-resolved values for CSS custom color tokens from
+# `getComputedStyle(document.body)` (falling back to `document.documentElement`
+# when `body` is absent). Dual contrasting parent sentinels detect inherited
+# defaults and invalid-at-computed-value-time `var(...)` references.
+_READ_GM3_LIGHT_TOKENS_JS = """
+(tokens) => {
+  const docEl = document.documentElement;
+  const body = document.body;
+  const targetStyle = getComputedStyle(body || docEl);
+  const host = body || docEl;
+
+  const wrapper = document.createElement('div');
+  wrapper.setAttribute('aria-hidden', 'true');
+  wrapper.style.cssText =
+    'position:fixed;left:-9999px;top:-9999px;width:0;height:0;' +
+    'overflow:hidden;visibility:hidden;pointer-events:none;';
+
+  const parentA = document.createElement('div');
+  parentA.style.color = 'rgb(1, 2, 3)';
+  const probeA = document.createElement('div');
+  parentA.appendChild(probeA);
+
+  const parentB = document.createElement('div');
+  parentB.style.color = 'rgb(254, 253, 252)';
+  const probeB = document.createElement('div');
+  parentB.appendChild(probeB);
+
+  wrapper.appendChild(parentA);
+  wrapper.appendChild(parentB);
+  host.appendChild(wrapper);
+
+  const result = {};
+  try {
+    for (const token of tokens) {
+      const raw = targetStyle.getPropertyValue(token).trim();
+      if (!raw) {
+        result[token] = {raw: '', resolved: '', valid: false};
+        continue;
+      }
+      probeA.style.color = '';
+      probeB.style.color = '';
+      const expr = `var(${token})`;
+      probeA.style.color = expr;
+      probeB.style.color = expr;
+      const colorA = getComputedStyle(probeA).color;
+      const colorB = getComputedStyle(probeB).color;
+      const valid = Boolean(colorA) && colorA === colorB;
+      result[token] = {raw, resolved: valid ? colorA : '', valid};
+    }
+  } finally {
+    wrapper.remove();
+  }
+  return result;
+}
+"""
 
 
 def check_poison_tokens(text: str) -> list[str]:
@@ -612,3 +749,137 @@ def assert_page_invariants(
   violations.extend(check_svg_geometry_deep(page))
   violations.extend(run_cell_invariants(page, max_cells))
   assert not violations, format_violations(page.url, violations)
+
+
+def normalize_css_color_to_hex(value: str) -> str | None:
+  """Normalizes an opaque CSS hex or rgb()/rgba() color to `#rrggbb`.
+
+  Returns None when `value` is empty, translucent, out of channel bounds, or
+  not a recognized opaque hex/RGB color syntax.
+  """
+  cleaned = value.strip()
+  if not cleaned:
+    return None
+
+  hex_match = _HEX_COLOR_RE.match(cleaned)
+  if hex_match:
+    digits = hex_match.group(1).lower()
+    if len(digits) == 3:
+      return f"#{digits[0] * 2}{digits[1] * 2}{digits[2] * 2}"
+    if len(digits) == 4:
+      if digits[3] != "f":
+        return None
+      return f"#{digits[0] * 2}{digits[1] * 2}{digits[2] * 2}"
+    if len(digits) == 6:
+      return f"#{digits}"
+    if digits[6:] != "ff":
+      return None
+    return f"#{digits[:6]}"
+
+  rgb_match = _RGB_COLOR_RE.match(cleaned)
+  if not rgb_match:
+    return None
+
+  if rgb_match.group(1) is not None:
+    r_str, g_str, b_str, alpha_str = rgb_match.group(1, 2, 3, 4)
+  else:
+    r_str, g_str, b_str, alpha_str = rgb_match.group(5, 6, 7, 8)
+
+  red, green, blue = int(r_str), int(g_str), int(b_str)
+  if not (0 <= red <= 255 and 0 <= green <= 255 and 0 <= blue <= 255):
+    return None
+
+  if alpha_str is not None:
+    try:
+      if alpha_str.endswith("%"):
+        if float(alpha_str[:-1]) != 100.0:
+          return None
+      elif float(alpha_str) != 1.0:
+        return None
+    except ValueError:
+      return None
+
+  return f"#{red:02x}{green:02x}{blue:02x}"
+
+
+def check_gm3_light_tokens(
+    page: Page,
+    expected_tokens: Mapping[str, str] | None = None,
+) -> list[str]:
+  """Verifies core GM3 Light Mode `--mat-sys-*` CSS tokens resolve accurately.
+
+  Reads each expected custom property via `getComputedStyle()` on the page and
+  resolves its effective color, flagging any missing/empty declaration,
+  CSS-wide keyword fallback, invalid/unresolved `var(...)` reference, or hex
+  mismatch against the canonical Light Mode palette.
+  """
+  tokens = (
+      GM3_LIGHT_MODE_TOKENS if expected_tokens is None else expected_tokens
+  )
+  normalized_expected: dict[str, str] = {}
+  for token, expected_color in tokens.items():
+    expected_hex = normalize_css_color_to_hex(expected_color)
+    if expected_hex is None:
+      raise ValueError(
+          f"Invalid expected hex/RGB color for {token!r}: {expected_color!r}"
+      )
+    normalized_expected[token] = expected_hex
+
+  observed = page.evaluate(_READ_GM3_LIGHT_TOKENS_JS, list(normalized_expected))
+  if not isinstance(observed, Mapping):
+    raise TypeError(
+        "Expected mapping from GM3 token evaluation, got"
+        f" {type(observed).__name__}"
+    )
+
+  violations: list[str] = []
+  for token, expected_hex in normalized_expected.items():
+    entry = observed.get(token)
+    if isinstance(entry, str):
+      raw = entry.strip()
+      resolved = raw
+      valid = bool(raw)
+    elif isinstance(entry, Mapping):
+      raw = str(entry.get("raw", "")).strip()
+      resolved = str(entry.get("resolved", "")).strip()
+      valid = bool(entry.get("valid", False))
+    else:
+      raw = ""
+      resolved = ""
+      valid = False
+
+    if not raw or raw.lower() in _CSS_WIDE_KEYWORDS:
+      violations.append(
+          f"GM3 Light Mode token {token} is missing, unresolved, or uses a CSS"
+          f" keyword fallback (raw={raw!r}, expected {expected_hex})"
+      )
+      continue
+
+    actual_hex = normalize_css_color_to_hex(resolved) if valid else None
+    if actual_hex is None:
+      violations.append(
+          f"GM3 Light Mode token {token} failed to resolve to a valid hex"
+          f" color (raw={raw!r}, resolved={resolved!r}, expected"
+          f" {expected_hex})"
+      )
+      continue
+
+    if actual_hex != expected_hex:
+      violations.append(
+          f"GM3 Light Mode token {token} resolved to {actual_hex}"
+          f" (raw={raw!r}), expected {expected_hex}"
+      )
+  return violations
+
+
+def assert_gm3_light_tokens(
+    page: Page,
+    expected_tokens: Mapping[str, str] | None = None,
+) -> None:
+  """Asserts all GM3 Light Mode `--mat-sys-*` CSS tokens match expected hex."""
+  violations = check_gm3_light_tokens(page, expected_tokens=expected_tokens)
+  if violations:
+    url = getattr(page, "url", "<page>")
+    raise AssertionError(
+        format_violations(url, violations, limit=max(25, len(violations)))
+    )

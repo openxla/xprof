@@ -127,6 +127,7 @@ def assert_healthy(
     browser_errors: object = None,
     context: str = "",
     allowed_overflow_selectors: Sequence[str] | None = None,
+    check_light_theme_tokens: bool = True,
 ) -> None:
   """Asserts a non-empty body, clean page invariants and clean browser logs."""
   ctx = f" at {context}" if context else ""
@@ -145,6 +146,8 @@ def assert_healthy(
   invariants.assert_page_invariants(
       page, allowed_overflow_selectors=allowed_overflow_selectors
   )
+  if check_light_theme_tokens:
+    invariants.assert_gm3_light_tokens(page)
   if browser_errors is not None and hasattr(browser_errors, "assert_clean"):
     browser_errors.assert_clean(context)
 

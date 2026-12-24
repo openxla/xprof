@@ -348,6 +348,7 @@ wasm_cc_test(
         ":trace_event",
         ":trace_event_parser",
         "@com_google_googletest//:gtest_main",
+        "@org_xprof//frontend/app/components/trace_viewer_v2:application",
         "@org_xprof//frontend/app/components/trace_viewer_v2/color:colors",
         "@org_xprof//frontend/app/components/trace_viewer_v2/timeline",
         "@org_xprof//frontend/app/components/trace_viewer_v2/timeline:data_provider",

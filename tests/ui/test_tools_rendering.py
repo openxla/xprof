@@ -473,6 +473,9 @@ def test_trace_viewer_mounts_canvas(
   )
   _wait_for_webgpu_frames_settled(page)
   _assert_matches_golden(page, "trace_viewer_v2_default.png")
+  initial_canvas_height = page.evaluate(
+      "() => document.getElementById('canvas').height"
+  )
 
   search_input = page.locator("input[placeholder='Search events']")
   expect(search_input).to_be_visible(timeout=10000)
@@ -495,6 +498,25 @@ def test_trace_viewer_mounts_canvas(
   expect(
       page.locator(".drawer .cross-tool-links a").first
   ).to_be_visible(timeout=15000)
+  page.wait_for_function(
+      "prevHeight => { const c = document.getElementById('canvas');"
+      " return !!c && c.height > 0 && c.height < prevHeight; }",
+      arg=initial_canvas_height,
+      timeout=15000,
+  )
+  _wait_for_webgpu_frames_settled(page)
+  # Opening the details drawer shrinks the canvas via ResizeObserver, which
+  # calls Application::Resize -> MainLoop() once. Dear ImGui computes
+  # child-window ScrollbarY from the previous frame's height, so trigger
+  # Emscripten's OnResize -> RequestRedraw() to render the second post-resize
+  # frame deterministically.
+  page.evaluate(
+      "() => { window.__traceViewerV2FrameRendered = false;"
+      " window.dispatchEvent(new UIEvent('resize')); }"
+  )
+  page.wait_for_function(
+      "() => window.__traceViewerV2FrameRendered === true", timeout=15000
+  )
   _wait_for_webgpu_frames_settled(page)
   _assert_matches_golden(page, "trace_viewer_v2_search.png")
   assert_healthy(page, browser_errors, "trace_viewer_v2")

@@ -35,6 +35,7 @@ limitations under the License.
 #include "xla/service/hlo.pb.h"
 #include "xla/tsl/lib/core/status_test_util.h"
 #include "xla/tsl/platform/env.h"
+#include "xla/tsl/platform/errors.h"
 #include "xla/tsl/platform/file_system.h"
 #include "xla/tsl/platform/status.h"
 #include "xla/tsl/platform/statusor.h"
@@ -43,11 +44,14 @@ limitations under the License.
 #include "xla/tsl/profiler/utils/xplane_schema.h"
 #include "xla/tsl/profiler/utils/xplane_utils.h"
 #include "tsl/platform/path.h"
+#include "tsl/platform/protobuf.h"
 #include "tsl/profiler/protobuf/xplane.pb.h"
 #include "xprof/convert/file_utils.h"
+#include "xprof/convert/grpc_metrics/xplane_to_grpc_metrics.h"
 #include "xprof/convert/repository.h"
 #include "xprof/convert/unified_session_snapshot.h"
 #include "plugin/xprof/protobuf/dcn_slack_analysis.pb.h"
+#include "plugin/xprof/protobuf/grpc_metrics.pb.h"
 #include "plugin/xprof/protobuf/topology.pb.h"
 
 namespace tensorflow {
@@ -838,6 +842,74 @@ TEST(ConvertXplaneToDcnCollectiveStats,
   EXPECT_EQ(all_hosts.dcn_slack_summary_size(), 1);
 }
 
+// Writes a profile with dcn collective stats to `run_dir` and opens it. The
+// stats are not cached yet.
+absl::StatusOr<SessionSnapshot> CreateSnapshotOnDisk(
+    absl::string_view run_dir) {
+  XSpace xspace;
+  tsl::profiler::XPlaneBuilder(
+      tsl::profiler::FindOrAddMutablePlaneWithName(&xspace, "/host:CPU"))
+      .GetOrCreateEventMetadata("MegaScale:");
+  const std::string path = absl::StrCat(run_dir, "/hostname.xplane.pb");
+  TF_RETURN_IF_ERROR(tsl::WriteBinaryProto(tsl::Env::Default(), path, xspace));
+  return SessionSnapshot::Create({path}, /*xspaces=*/std::nullopt);
+}
+
+// Why: callers that only want to reuse the cache must not start the conversion
+// of all hosts.
+// What: verifies that a missing cache is reported as such and stays missing,
+// and that a cache which says that no host has stats does not count as a cache
+// with the stats of the hosts.
+TEST(ConvertXplaneToDcnCollectiveStats, ReportsMissingCacheWithoutFillingIt) {
+  TF_ASSERT_OK_AND_ASSIGN(
+      const SessionSnapshot snapshot,
+      CreateSnapshotOnDisk("ram://ReportsMissingCacheWithoutFillingIt"));
+
+  EXPECT_FALSE(HasCachedDcnSlackAnalysis(snapshot));
+  EXPECT_FALSE(ReadCachedDcnSlackAnalysis(snapshot, "hostname").has_value());
+  for (const char* hostname :
+       {"hostname", kAllHostsIdentifier, kNoHostIdentifier}) {
+    TF_ASSERT_OK_AND_ASSIGN(
+        const std::optional<std::string> cache_file,
+        snapshot.GetHostDataFilePath(StoredDataType::DCN_COLLECTIVE_STATS,
+                                     hostname));
+    EXPECT_FALSE(cache_file.has_value()) << hostname;
+  }
+
+  DcnSlackAnalysis empty_analysis;
+  TF_ASSERT_OK(WriteBinaryProto(snapshot, StoredDataType::DCN_COLLECTIVE_STATS,
+                                kNoHostIdentifier, empty_analysis));
+  EXPECT_FALSE(HasCachedDcnSlackAnalysis(snapshot));
+}
+
+// Why: the entries of all hosts and of no host must not be read as the entry of
+// one host, and a host name must not lead to a file outside of the run
+// directory.
+// What: verifies that only the entry of a real host is returned.
+TEST(ConvertXplaneToDcnCollectiveStats, ReadsCachedStatsOfOneHostOnly) {
+  TF_ASSERT_OK_AND_ASSIGN(
+      const SessionSnapshot snapshot,
+      CreateSnapshotOnDisk("ram://ReadsCachedStatsOfOneHostOnly"));
+  DcnSlackAnalysis stats = CreateDcnSlackAnalysisProto();
+  for (const char* hostname :
+       {"hostname", kAllHostsIdentifier, kNoHostIdentifier}) {
+    TF_ASSERT_OK(WriteBinaryProto(
+        snapshot, StoredDataType::DCN_COLLECTIVE_STATS, hostname, stats));
+  }
+
+  EXPECT_TRUE(HasCachedDcnSlackAnalysis(snapshot));
+  const std::optional<DcnSlackAnalysis> host_stats =
+      ReadCachedDcnSlackAnalysis(snapshot, "hostname");
+  ASSERT_TRUE(host_stats.has_value());
+  EXPECT_EQ(host_stats->dcn_slack_summary_size(), 1);
+  for (const absl::string_view hostname :
+       {kAllHostsIdentifier, kNoHostIdentifier, "other_host", "../hostname",
+        ""}) {
+    EXPECT_FALSE(ReadCachedDcnSlackAnalysis(snapshot, hostname).has_value())
+        << hostname;
+  }
+}
+
 TEST(ConvertXplaneToDcnCollectiveStats,
      RejectsInvalidAndReservedHostnamesBeforeWriting) {
   using ::absl_testing::StatusIs;
@@ -1045,7 +1117,9 @@ INSTANTIATE_TEST_SUITE_P(
         TopologyDeviceMappingCase{"NegativeYBound", 2, -2, -1, 4, 8, 4,
                                   std::nullopt, false},
         TopologyDeviceMappingCase{"NegativeZBound", 2, 2, -1, 4, 8, 4,
-                                  std::nullopt, false}),
+                                  std::nullopt, false},
+        TopologyDeviceMappingCase{"HugeOverflowingBounds", 10000000, 10000000,
+                                  10000000, 4, 8, 4, false, true}),
     [](const ::testing::TestParamInfo<TopologyDeviceMappingCase>& info) {
       return info.param.test_name;
     });
@@ -1224,6 +1298,183 @@ TEST(ConvertXplaneToDcnCollectiveStats, MissingTopologyDefaultsToMegacore) {
                           GetDcnSlackAnalysisByHostName(snapshot, "host0"));
   ASSERT_EQ(host0.dcn_slack_summary_size(), 1);
   EXPECT_EQ(host0.dcn_slack_summary(0).host_events_count(), 1);
+}
+
+// Adds a CPU SendRpc/SendRpcDone flow whose key matches "all-reduce-1".
+void AddSendRpcFlow(XSpace* xspace) {
+  XPlane* host_plane = tsl::profiler::FindOrAddMutablePlaneWithName(
+      xspace, tsl::profiler::kHostThreadsPlaneName);
+  tsl::profiler::XPlaneBuilder host_builder(host_plane);
+  auto host_line = host_builder.GetOrCreateLine(0);
+  host_line.SetTimestampNs(0);
+  const auto& flow_stat = *host_builder.GetOrCreateStatMetadata("flow");
+  const auto& key_stat = *host_builder.GetOrCreateStatMetadata("key");
+  auto send = host_line.AddEvent(
+      *host_builder.GetOrCreateEventMetadata("Megascale_gRPC:SendRpc"));
+  send.SetOffsetPs(1000000000LL);
+  send.AddStatValue(flow_stat, uint64_t{9});
+  send.AddStatValue(key_stat, "all-reduce-1");
+  auto done = host_line.AddEvent(
+      *host_builder.GetOrCreateEventMetadata("Megascale_gRPC:SendRpcDone"));
+  done.SetOffsetPs(2000000000LL);
+  done.AddStatValue(flow_stat, uint64_t{9});
+}
+
+// Why: cold DCN Analyzer slack computation and warm cache reads written by
+// ConvertMultiXSpaceToDcnCollectiveStats must produce identical positive slack
+// and stall metrics across missing, invalid, overflowing, and valid dual-core
+// topology bounds.
+// What: exercises cold conversion, cache generation, host_events_count == 1
+// verification, and warm conversion for all four topology cases.
+TEST(ConvertXplaneToDcnCollectiveStats,
+     ColdAndWarmGrpcMetricsMatchAcrossTopologyBounds) {
+  struct TopologyCase {
+    std::string name;
+    bool clear_topology;
+    int x;
+    int y;
+    int z;
+    int dcn_device_id;
+  };
+  const std::vector<TopologyCase> cases = {
+      {"missing", true, 0, 0, 0, 0},
+      {"negative", false, -1, 1, 1, 1},
+      {"huge", false, 10000000, 10000000, 10000000, 1},
+      {"valid_dual", false, 1, 1, 1, 2},
+  };
+
+  for (const TopologyCase& c : cases) {
+    SCOPED_TRACE(c.name);
+    const Topology topology =
+        c.clear_topology ? Topology() : BuildTwoHostTopology(c.x, c.y, c.z, 1);
+    std::unique_ptr<XSpace> xspace = CreateActiveMegascaleXSpace(
+        /*num_tpu_planes=*/2, c.dcn_device_id, topology,
+        /*uses_megacore=*/false, /*dev_has_megacore=*/true);
+    if (c.clear_topology) {
+      XPlane* task_env = tsl::profiler::FindMutablePlaneWithName(
+          xspace.get(), tsl::profiler::kTaskEnvPlaneName);
+      ASSERT_NE(task_env, nullptr);
+      task_env->clear_stats();
+    }
+
+    AddSendRpcFlow(xspace.get());
+
+    const std::string host_path = absl::StrCat(
+        "ram://ColdAndWarmGrpcMetrics_", c.name, "/host1.xplane.pb");
+    ASSERT_TRUE(
+        tsl::WriteBinaryProto(tsl::Env::Default(), host_path, *xspace).ok());
+    TF_ASSERT_OK_AND_ASSIGN(
+        SessionSnapshot snapshot,
+        SessionSnapshot::Create({host_path}, /*xspaces=*/std::nullopt));
+
+    // Convert cold before generating the DCN collective stats cache.
+    TF_ASSERT_OK_AND_ASSIGN(
+        std::string cold_json,
+        xprof::grpc_metrics::ConvertMultiXSpacesToGrpcMetricsJson(snapshot));
+
+    // Populate the cache and verify real host-event mapping occurred.
+    TF_ASSERT_OK_AND_ASSIGN(bool has_stats,
+                            ConvertMultiXSpaceToDcnCollectiveStats(snapshot));
+    ASSERT_TRUE(has_stats);
+    TF_ASSERT_OK_AND_ASSIGN(DcnSlackAnalysis host1,
+                            GetDcnSlackAnalysisByHostName(snapshot, "host1"));
+    ASSERT_EQ(host1.dcn_slack_summary_size(), 1);
+    EXPECT_EQ(host1.dcn_slack_summary(0).rendezvous(), "all-reduce-1");
+    EXPECT_EQ(host1.dcn_slack_summary(0).host_events_count(), 1);
+
+    // Convert warm (reading cached DCN collective stats) and compare decoded DBs.
+    TF_ASSERT_OK_AND_ASSIGN(
+        std::string warm_json,
+        xprof::grpc_metrics::ConvertMultiXSpacesToGrpcMetricsJson(snapshot));
+
+    xprof::GrpcMetricsDatabase cold_db;
+    xprof::GrpcMetricsDatabase warm_db;
+    ASSERT_TRUE(
+        tsl::protobuf::util::JsonStringToMessage(cold_json, &cold_db).ok());
+    ASSERT_TRUE(
+        tsl::protobuf::util::JsonStringToMessage(warm_json, &warm_db).ok());
+
+    ASSERT_EQ(cold_db.top_stragglers_size(), 1);
+    ASSERT_EQ(warm_db.top_stragglers_size(), 1);
+    EXPECT_EQ(cold_db.top_stragglers(0).chunk_id(), "9");
+    EXPECT_EQ(warm_db.top_stragglers(0).chunk_id(), "9");
+    EXPECT_EQ(cold_db.top_stragglers(0).dcn_collective_label(), "all-reduce-1");
+    EXPECT_EQ(warm_db.top_stragglers(0).dcn_collective_label(), "all-reduce-1");
+    EXPECT_EQ(cold_db.top_stragglers(0).hlo_collective_name(), "recv-done.1");
+    EXPECT_EQ(warm_db.top_stragglers(0).hlo_collective_name(), "recv-done.1");
+    EXPECT_GT(cold_db.top_stragglers(0).slack_time_ms(), 0.0);
+    EXPECT_GT(cold_db.top_stragglers(0).tpu_stall_time_ms(), 0.0);
+    EXPECT_DOUBLE_EQ(cold_db.top_stragglers(0).slack_time_ms(),
+                     warm_db.top_stragglers(0).slack_time_ms());
+    EXPECT_DOUBLE_EQ(cold_db.top_stragglers(0).tpu_stall_time_ms(),
+                     warm_db.top_stragglers(0).tpu_stall_time_ms());
+    EXPECT_NEAR(cold_db.top_stragglers(0).slack_time_ms(), 0.005, 1e-6);
+    EXPECT_NEAR(cold_db.top_stragglers(0).tpu_stall_time_ms(), 0.004, 1e-6);
+  }
+}
+
+// Why: the cache writer decides from more planes than the DCN Analyzer whether
+// a host has DCN events, so opening the Megascale Stats tool first must not
+// change what the DCN Analyzer shows.
+// What: converts before and after writing the cache, for a host without the
+// MegaScale trace plane (the cache has slack) and for one whose plane is empty
+// (the cache says that there is none).
+TEST(ConvertXplaneToDcnCollectiveStats,
+     CacheDoesNotChangeGrpcMetricsWithoutMegascaleTraceEvents) {
+  for (const bool has_empty_plane : {false, true}) {
+    SCOPED_TRACE(has_empty_plane ? "empty_plane" : "no_plane");
+    std::unique_ptr<XSpace> xspace = CreateActiveMegascaleXSpace(
+        /*num_tpu_planes=*/2, /*dcn_device_id=*/2,
+        BuildTwoHostTopology(1, 1, 1, 1),
+        /*uses_megacore=*/false, /*dev_has_megacore=*/true);
+    AddSendRpcFlow(xspace.get());
+    XPlane* megascale_plane = tsl::profiler::FindMutablePlaneWithName(
+        xspace.get(), "/device:CUSTOM:Megascale Trace");
+    ASSERT_NE(megascale_plane, nullptr);
+    if (has_empty_plane) {
+      megascale_plane->clear_lines();
+    } else {
+      tsl::profiler::RemovePlane(xspace.get(), megascale_plane);
+      tsl::profiler::XPlaneBuilder(
+          tsl::profiler::FindOrAddMutablePlaneWithName(
+              xspace.get(), tsl::profiler::kHostThreadsPlaneName))
+          .GetOrCreateEventMetadata("MegaScale: Send");
+    }
+    const std::string host_path =
+        absl::StrCat("ram://CacheWithoutMegascaleEvents_", has_empty_plane,
+                     "/host1.xplane.pb");
+    ASSERT_TRUE(
+        tsl::WriteBinaryProto(tsl::Env::Default(), host_path, *xspace).ok());
+    TF_ASSERT_OK_AND_ASSIGN(
+        SessionSnapshot snapshot,
+        SessionSnapshot::Create({host_path}, /*xspaces=*/std::nullopt));
+
+    TF_ASSERT_OK_AND_ASSIGN(
+        std::string cold_json,
+        xprof::grpc_metrics::ConvertMultiXSpacesToGrpcMetricsJson(snapshot));
+    TF_ASSERT_OK_AND_ASSIGN(bool has_stats,
+                            ConvertMultiXSpaceToDcnCollectiveStats(snapshot));
+    TF_ASSERT_OK_AND_ASSIGN(
+        std::string warm_json,
+        xprof::grpc_metrics::ConvertMultiXSpacesToGrpcMetricsJson(snapshot));
+
+    xprof::GrpcMetricsDatabase cold_db;
+    xprof::GrpcMetricsDatabase warm_db;
+    ASSERT_TRUE(
+        tsl::protobuf::util::JsonStringToMessage(cold_json, &cold_db).ok());
+    ASSERT_TRUE(
+        tsl::protobuf::util::JsonStringToMessage(warm_json, &warm_db).ok());
+    ASSERT_EQ(cold_db.top_stragglers_size(), 1);
+    ASSERT_EQ(warm_db.top_stragglers_size(), 1);
+    // The cache and the DCN Analyzer disagree about this host.
+    EXPECT_EQ(has_stats, !has_empty_plane);
+    EXPECT_EQ(cold_db.top_stragglers(0).has_slack_time_ms(), has_empty_plane);
+    EXPECT_EQ(warm_db.top_stragglers(0).has_slack_time_ms(), has_empty_plane);
+    EXPECT_DOUBLE_EQ(cold_db.top_stragglers(0).slack_time_ms(),
+                     warm_db.top_stragglers(0).slack_time_ms());
+    EXPECT_DOUBLE_EQ(cold_db.total_network_stall_ms(),
+                     warm_db.total_network_stall_ms());
+  }
 }
 
 }  // namespace

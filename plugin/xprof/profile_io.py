@@ -399,6 +399,9 @@ class LocalFileSystem(ProfileFileSystem):
       with path.open('r') as f:
         return json.load(f)
     except (OSError, json.JSONDecodeError) as e:
+      if isinstance(e, OSError) and self._is_missing(path):
+        logger.info('File not found: %s', file_path)
+        return None
       logger.exception(
           'Error reading or decoding file %s: %r, invalidating.',
           file_path,
@@ -406,6 +409,23 @@ class LocalFileSystem(ProfileFileSystem):
       )
       self.delete_file(file_path)
       return None
+
+  def _is_missing(self, path: Any) -> bool:
+    """Returns whether `path` does not exist, or False if that is unknown.
+
+    Not all file systems report a missing file with FileNotFoundError, and the
+    check itself can fail, e.g. without access to the directory.
+
+    Args:
+      path: The epath path to check.
+
+    Returns:
+      True if the file system says that `path` does not exist.
+    """
+    try:
+      return not path.exists()
+    except OSError:
+      return False
 
   def write_json(self, file_path: str, data: Mapping[str, Any]) -> None:
     path = self._epath.Path(file_path)

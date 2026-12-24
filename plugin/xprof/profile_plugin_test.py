@@ -5491,5 +5491,357 @@ class RunAndModulePathValidationTest(parameterized.TestCase):
     self.assertEqual(_get_response_data(resp), error_message.encode('utf-8'))
 
 
+class DcnAnalyzerToolListTest(absltest.TestCase):
+  """Tests that the DCN Analyzer (grpc_metrics) is listed only when enabled."""
+
+  def setUp(self):
+    super().setUp()
+    self.enter_context(mock.patch.dict(os.environ))
+    os.environ.pop(convert.DCN_ANALYZER_ENV_VAR, None)
+
+  def test_get_tools_without_run_dir_lists_grpc_metrics_only_when_enabled(
+      self,
+  ):
+    # Without a run directory every xplane tool is listed without asking the
+    # converter, so the switch is applied here.
+    filenames = ['host1.xplane.pb']
+
+    tools_when_disabled = profile_plugin._get_tools(filenames, '')
+    os.environ[convert.DCN_ANALYZER_ENV_VAR] = 'true'
+    tools_when_enabled = profile_plugin._get_tools(filenames, '')
+
+    self.assertNotIn('grpc_metrics', tools_when_disabled)
+    self.assertIn('overview_page', tools_when_disabled)
+    self.assertIn('grpc_metrics', tools_when_enabled)
+
+  def test_grpc_metrics_is_an_all_hosts_only_xplane_tool(self):
+    # The page merges all hosts, so the host list only offers ALL_HOSTS.
+    self.assertIn('grpc_metrics', profile_plugin.XPLANE_TOOLS_SET)
+    self.assertIn('grpc_metrics', profile_plugin.XPLANE_TOOLS_ALL_HOSTS_ONLY)
+
+  def test_get_tools_without_run_dir_respects_per_request_override(self):
+    filenames = ['host1.xplane.pb']
+
+    self.assertIn(
+        'grpc_metrics',
+        profile_plugin._get_tools(filenames, '', enable_dcn_analyzer=True),
+    )
+    os.environ[convert.DCN_ANALYZER_ENV_VAR] = '1'
+    self.assertNotIn(
+        'grpc_metrics',
+        profile_plugin._get_tools(filenames, '', enable_dcn_analyzer=False),
+    )
+
+  def test_run_tools_imp_query_param_overrides_without_poisoning_cache(self):
+    logdir = self.create_tempdir().full_path
+    run_dir = os.path.join(logdir, 'plugins', 'profile', 'run1')
+    os.makedirs(run_dir)
+    xplane_path = os.path.join(run_dir, 'host1.xplane.pb')
+    with open(xplane_path, 'wb') as f:
+      f.write(b'fake-xplane')
+
+    plugin = utils.create_profile_plugin(logdir=logdir)
+
+    def fake_xspace_to_tool_names(paths, *, enable_dcn_analyzer=None):
+      del paths
+      if convert.is_dcn_analyzer_enabled(enable_dcn_analyzer):
+        return ['overview_page', 'grpc_metrics']
+      return ['overview_page']
+
+    mock_tool_names = self.enter_context(
+        mock.patch.object(
+            convert,
+            'xspace_to_tool_names',
+            autospec=True,
+            side_effect=fake_xspace_to_tool_names,
+        )
+    )
+
+    # First default request populates the shared cache with DCN Analyzer off.
+    default_req = wrappers.Request.from_values('/run_tools?run=run1')
+    default_tools = plugin.run_tools_imp('run1', default_req)
+    self.assertNotIn('grpc_metrics', default_tools)
+    self.assertEqual(mock_tool_names.call_count, 1)
+
+    # Per-request query override enables DCN Analyzer and caches it separately
+    # without mutating the default cache entry.
+    override_req = wrappers.Request.from_values(
+        '/run_tools?run=run1&enable_dcn_analyzer=true'
+    )
+    override_tools = plugin.run_tools_imp('run1', override_req)
+    self.assertIn('grpc_metrics', override_tools)
+    self.assertEqual(mock_tool_names.call_count, 2)
+
+    # Repeat opt-in requests hit the keyed override cache (no cache-bypass DoS).
+    cached_override_tools = plugin.run_tools_imp('run1', override_req)
+    self.assertIn('grpc_metrics', cached_override_tools)
+    self.assertEqual(mock_tool_names.call_count, 2)
+
+    # Subsequent default request still hits the untouched default cache.
+    cached_default_tools = plugin.run_tools_imp('run1', default_req)
+    self.assertNotIn('grpc_metrics', cached_default_tools)
+    self.assertEqual(mock_tool_names.call_count, 2)
+
+  def test_run_tools_imp_query_param_can_disable_when_env_enabled(self):
+    os.environ[convert.DCN_ANALYZER_ENV_VAR] = '1'
+    logdir = self.create_tempdir().full_path
+    run_dir = os.path.join(logdir, 'plugins', 'profile', 'run1')
+    os.makedirs(run_dir)
+    with open(os.path.join(run_dir, 'host1.xplane.pb'), 'wb') as f:
+      f.write(b'fake-xplane')
+
+    plugin = utils.create_profile_plugin(logdir=logdir)
+
+    def fake_xspace_to_tool_names(paths, *, enable_dcn_analyzer=None):
+      del paths
+      if convert.is_dcn_analyzer_enabled(enable_dcn_analyzer):
+        return ['overview_page', 'grpc_metrics']
+      return ['overview_page']
+
+    mock_tool_names = self.enter_context(
+        mock.patch.object(
+            convert,
+            'xspace_to_tool_names',
+            autospec=True,
+            side_effect=fake_xspace_to_tool_names,
+        )
+    )
+
+    disable_req = wrappers.Request.from_values(
+        '/run_tools?run=run1&enable_dcn_analyzer=false'
+    )
+    self.assertNotIn('grpc_metrics', plugin.run_tools_imp('run1', disable_req))
+    default_req = wrappers.Request.from_values('/run_tools?run=run1')
+    self.assertIn('grpc_metrics', plugin.run_tools_imp('run1', default_req))
+    self.assertEqual(mock_tool_names.call_count, 2)
+    # Each kind of request has its own cached list from now on.
+    self.assertNotIn('grpc_metrics', plugin.run_tools_imp('run1', disable_req))
+    self.assertIn('grpc_metrics', plugin.run_tools_imp('run1', default_req))
+    self.assertEqual(mock_tool_names.call_count, 2)
+
+  def test_hard_kill_switch_blocks_override_and_data_route(self):
+    logdir = self.create_tempdir().full_path
+    run_dir = os.path.join(logdir, 'plugins', 'profile', 'run1')
+    os.makedirs(run_dir)
+    with open(os.path.join(run_dir, 'host1.xplane.pb'), 'wb') as f:
+      f.write(b'fake-xplane')
+
+    mock_tool_data = mock.create_autospec(
+        convert.xspace_to_tool_data,
+        return_value=('{"top_stragglers":[]}', 'application/json'),
+    )
+    plugin = utils.create_profile_plugin(
+        logdir=logdir, xspace_to_tool_data_fn=mock_tool_data
+    )
+
+    def fake_xspace_to_tool_names(paths, *, enable_dcn_analyzer=None):
+      del paths
+      if convert.is_dcn_analyzer_enabled(enable_dcn_analyzer):
+        return ['overview_page', 'grpc_metrics']
+      return ['overview_page']
+
+    self.enter_context(
+        mock.patch.object(
+            convert,
+            'xspace_to_tool_names',
+            autospec=True,
+            side_effect=fake_xspace_to_tool_names,
+        )
+    )
+
+    data_client = werkzeug_test.Client(plugin.data_route, wrappers.Response)
+    csv_client = werkzeug_test.Client(plugin.data_csv_route, wrappers.Response)
+    for off_value in ('0', 'false', 'False', 'no', 'NO', 'off', 'OFF'):
+      os.environ[convert.DCN_ANALYZER_ENV_VAR] = off_value
+      override_req = wrappers.Request.from_values(
+          '/run_tools?run=run1&enable_dcn_analyzer=true'
+      )
+      self.assertNotIn(
+          'grpc_metrics', plugin.run_tools_imp('run1', override_req), off_value
+      )
+
+      for route_client in (data_client, csv_client):
+        resp = route_client.get(
+            '/',
+            query_string={
+                'run': 'run1',
+                'tag': 'grpc_metrics',
+                'enable_dcn_analyzer': 'true',
+            },
+        )
+        self.assertEqual(resp.status_code, 403, off_value)
+        self.assertIn(
+            convert.DCN_ANALYZER_ENV_VAR.encode('utf-8'),
+            _get_response_data(resp),
+            off_value,
+        )
+    mock_tool_data.assert_not_called()
+
+  def _create_subclass_plugin(self, subclass, logdir):
+    return subclass(
+        utils.base_plugin.TBContext(
+            logdir=logdir,
+            multiplexer=None,
+            data_provider=None,
+            flags=utils._FakeFlags(logdir),
+        )
+    )
+
+  def test_hard_kill_switch_blocks_data_routes_of_overriding_subclass(self):
+    # Why: hosted versions of the plugin replace `data_impl`, and the switch has
+    # to turn off the tool there too.
+    # What: both routes answer 403 without calling the replacement, which still
+    # serves the other tools.
+    mock_data_impl = mock.create_autospec(
+        lambda self, request: None,
+        return_value=('{}', 'application/json', None),
+    )
+
+    class SubclassPlugin(profile_plugin.ProfilePlugin):
+
+      def data_impl(self, request):
+        return mock_data_impl(self, request)
+
+    plugin = self._create_subclass_plugin(
+        SubclassPlugin, self.create_tempdir().full_path
+    )
+    os.environ[convert.DCN_ANALYZER_ENV_VAR] = '0'
+
+    for route in (plugin.data_route, plugin.data_csv_route):
+      client = werkzeug_test.Client(route, wrappers.Response)
+      resp = client.get(
+          '/', query_string={'run': 'run1', 'tag': 'grpc_metrics'}
+      )
+      self.assertEqual(resp.status_code, 403)
+      mock_data_impl.assert_not_called()
+
+    client = werkzeug_test.Client(plugin.data_route, wrappers.Response)
+    resp = client.get('/', query_string={'run': 'run1', 'tag': 'overview_page'})
+    self.assertEqual(resp.status_code, 200)
+    mock_data_impl.assert_called_once()
+
+  def test_run_tools_uses_active_tools_of_overriding_subclass(self):
+    # Why: hosted versions of the plugin override `_get_active_tools` with its
+    # two original arguments, so the base class must not pass more to it.
+    # What: listing the tools of a run works with such a subclass and returns
+    # its filtered list.
+    logdir = self.create_tempdir().full_path
+    run_dir = os.path.join(logdir, 'plugins', 'profile', 'run1')
+    os.makedirs(run_dir)
+    with open(os.path.join(run_dir, 'host1.xplane.pb'), 'wb') as f:
+      f.write(b'fake-xplane')
+
+    class SubclassPlugin(profile_plugin.ProfilePlugin):
+
+      def _get_active_tools(self, filenames, profile_run_dir=''):
+        tools = super()._get_active_tools(filenames, profile_run_dir)
+        return [tool for tool in tools if tool != 'events_db']
+
+    plugin = self._create_subclass_plugin(SubclassPlugin, logdir)
+    self.enter_context(
+        mock.patch.object(
+            convert,
+            'xspace_to_tool_names',
+            autospec=True,
+            return_value=['overview_page'],
+        )
+    )
+
+    self.assertEqual(
+        list(plugin.generate_tools_of_run('run1', run_dir)), ['overview_page']
+    )
+
+  def test_data_route_returns_500_with_limit_detail_from_real_converter(self):
+    # Why: oversized or failed grpc_metrics conversions must surface HTTP 500
+    # with the converter detail instead of returning None / HTTP 404.
+    # What: injects (error_bytes, False) only at the C++ wrapper seam and drives
+    # the real raw_to_tool_data.xspace_to_tool_data through data_route.
+    logdir = self.create_tempdir().full_path
+    run_dir = os.path.join(logdir, 'plugins', 'profile', 'run1')
+    os.makedirs(run_dir)
+    with open(os.path.join(run_dir, 'host1.xplane.pb'), 'wb') as f:
+      f.write(b'fake-xplane')
+
+    plugin = utils.create_profile_plugin(logdir=logdir)
+    limit_msg = (
+        b'DCN Analyzer payload exceeds the 268435456 bytes (256 MiB) limit.'
+    )
+    self.enter_context(
+        mock.patch.object(
+            convert._pywrap_profiler_plugin,
+            'xspace_to_tools_data',
+            autospec=True,
+            return_value=(limit_msg, False),
+        )
+    )
+
+    client = werkzeug_test.Client(plugin.data_route, wrappers.Response)
+    resp = client.get('/', query_string={'run': 'run1', 'tag': 'grpc_metrics'})
+    self.assertEqual(resp.status_code, 500)
+    self.assertIn(b'256 MiB', _get_response_data(resp))
+
+  def test_get_valid_hosts_sorts_grpc_metrics_regardless_of_dir_order(self):
+    # Why: host ordering affects deterministic multi-host processing for
+    # grpc_metrics while unrelated tools keep existing directory order.
+    # What: enumerates hosts in forward and reverse order and asserts identical
+    # sorted (hosts, paths) pairs for grpc_metrics.
+    logdir = self.create_tempdir().full_path
+    run_dir = os.path.join(logdir, 'plugins', 'profile', 'run1')
+    os.makedirs(run_dir)
+    plugin = utils.create_profile_plugin(logdir=logdir)
+
+    forward = ['host_a.xplane.pb', 'host_b.xplane.pb', 'host_c.xplane.pb']
+    reverse = list(reversed(forward))
+
+    with mock.patch.object(
+        plugin, '_get_xplane_basenames', autospec=True, return_value=forward
+    ):
+      hosts_fwd, paths_fwd = plugin._get_valid_hosts(
+          run_dir, 'run1', 'grpc_metrics', None, None, perfetto=False
+      )
+      other_fwd, _ = plugin._get_valid_hosts(
+          run_dir, 'run1', 'overview_page', None, 'ALL_HOSTS', perfetto=False
+      )
+    with mock.patch.object(
+        plugin, '_get_xplane_basenames', autospec=True, return_value=reverse
+    ):
+      hosts_rev, paths_rev = plugin._get_valid_hosts(
+          run_dir, 'run1', 'grpc_metrics', None, None, perfetto=False
+      )
+      other_rev, _ = plugin._get_valid_hosts(
+          run_dir, 'run1', 'overview_page', None, 'ALL_HOSTS', perfetto=False
+      )
+
+    self.assertEqual(hosts_fwd, ['host_a', 'host_b', 'host_c'])
+    self.assertEqual(hosts_rev, hosts_fwd)
+    self.assertEqual([str(p) for p in paths_rev], [str(p) for p in paths_fwd])
+    self.assertEqual(
+        [os.path.basename(str(p)) for p in paths_rev],
+        ['host_a.xplane.pb', 'host_b.xplane.pb', 'host_c.xplane.pb'],
+    )
+    self.assertEqual(other_fwd, ['host_a', 'host_b', 'host_c'])
+    self.assertEqual(other_rev, ['host_c', 'host_b', 'host_a'])
+
+  def test_direct_data_link_works_when_env_unset(self):
+    logdir = self.create_tempdir().full_path
+    run_dir = os.path.join(logdir, 'plugins', 'profile', 'run1')
+    os.makedirs(run_dir)
+    with open(os.path.join(run_dir, 'host1.xplane.pb'), 'wb') as f:
+      f.write(b'fake-xplane')
+
+    mock_tool_data = mock.create_autospec(
+        convert.xspace_to_tool_data,
+        return_value=('{"top_stragglers":[]}', 'application/json'),
+    )
+    plugin = utils.create_profile_plugin(
+        logdir=logdir, xspace_to_tool_data_fn=mock_tool_data
+    )
+
+    client = werkzeug_test.Client(plugin.data_route, wrappers.Response)
+    resp = client.get('/', query_string={'run': 'run1', 'tag': 'grpc_metrics'})
+    self.assertEqual(resp.status_code, 200)
+    self.assertEqual(_get_response_data(resp), b'{"top_stragglers":[]}')
+
+
 if __name__ == '__main__':
   absltest.main()

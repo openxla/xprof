@@ -42,6 +42,85 @@ logger = logging.getLogger('tensorboard')
 
 _ALL_HOSTS = 'ALL_HOSTS'
 
+# Environment variable that turns the DCN Analyzer tool (grpc_metrics) on or
+# off: 1/true/yes/on or 0/false/no/off, in any case.
+DCN_ANALYZER_ENV_VAR = 'XPROF_ENABLE_DCN_ANALYZER'
+
+# Whether the DCN Analyzer is listed when DCN_ANALYZER_ENV_VAR is not set.
+# Launching the tool means setting this to True.
+_DCN_ANALYZER_ENABLED_BY_DEFAULT = False
+
+_TRUE_VALUES = frozenset(['1', 'true', 'yes', 'on'])
+_FALSE_VALUES = frozenset(['0', 'false', 'no', 'off'])
+
+
+def parse_dcn_analyzer_flag(value: str | None) -> bool | None:
+  """Parses a boolean DCN Analyzer switch value, or returns None if invalid."""
+  if value is None:
+    return None
+  normalized_value = value.strip().lower()
+  if normalized_value in _TRUE_VALUES:
+    return True
+  if normalized_value in _FALSE_VALUES:
+    return False
+  return None
+
+
+def is_dcn_analyzer_hard_disabled() -> bool:
+  """Returns True when XPROF_ENABLE_DCN_ANALYZER is explicitly falsy.
+
+  An explicit falsy value (0/false/no/off) acts as an operator hard kill-switch
+  that blocks both per-request `?enable_dcn_analyzer=true` menu overrides and
+  direct `/data?tag=grpc_metrics` requests.
+  """
+  parsed_value = parse_dcn_analyzer_flag(os.environ.get(DCN_ANALYZER_ENV_VAR))
+  return parsed_value is not None and not parsed_value
+
+
+def get_tool_disabled_reason(tool: str | None) -> str | None:
+  """Returns why the server refuses to serve `tool`, or None if it serves it."""
+  if tool != 'grpc_metrics' or not is_dcn_analyzer_hard_disabled():
+    return None
+  return (
+      'DCN Analyzer (grpc_metrics) is disabled by server configuration'
+      f' ({DCN_ANALYZER_ENV_VAR} is explicitly set to off).'
+  )
+
+
+def is_dcn_analyzer_enabled(override: bool | None = None) -> bool:
+  """Returns whether the DCN Analyzer tool (grpc_metrics) is listed.
+
+  Three-state behavior for DCN_ANALYZER_ENV_VAR:
+    - Explicitly falsy (0/false/no/off): hard kill-switch. Returns False even
+      when `override=True` is passed, and `/data?tag=grpc_metrics` is rejected.
+    - Explicitly truthy (1/true/yes/on): listed by default, overridable via
+      `override=False` (`?enable_dcn_analyzer=false`).
+    - Unset (default): hidden from default Tools menu, opt-in via
+      `override=True` (`?enable_dcn_analyzer=true`), while direct links to
+      `/grpc_metrics` and `/data?tag=grpc_metrics` still work.
+
+  Args:
+    override: Optional per-request boolean override (e.g. from a URL query
+      parameter). Ignored if DCN_ANALYZER_ENV_VAR is explicitly falsy.
+  """
+  value = os.environ.get(DCN_ANALYZER_ENV_VAR)
+  parsed_value = parse_dcn_analyzer_flag(value)
+  if parsed_value is not None and not parsed_value:
+    return False
+  if override is not None:
+    return override
+  if parsed_value:
+    return True
+  if value is not None:
+    logger.warning(
+        'Ignoring %s=%r: expected one of %s or %s.',
+        DCN_ANALYZER_ENV_VAR,
+        value,
+        sorted(_TRUE_VALUES),
+        sorted(_FALSE_VALUES),
+    )
+  return _DCN_ANALYZER_ENABLED_BY_DEFAULT
+
 
 def process_raw_trace(raw_trace: bytes) -> str:
   """Processes raw trace data and returns the UI data."""
@@ -135,11 +214,17 @@ def profile_data_to_tool_data(
     return xspace_to_tool_data(xplane_files, tool, params)
 
 
-def profile_data_to_tool_names(profile_data: Any) -> list[str]:
+def profile_data_to_tool_names(
+    profile_data: Any,
+    *,
+    enable_dcn_analyzer: bool | None = None,
+) -> list[str]:
   """Converts ProfileData or ProfileSession to all the available tool names.
 
   Args:
     profile_data: A ProfileData or ProfileSession object, or a sequence of them.
+    enable_dcn_analyzer: Optional per-request override for listing the DCN
+      Analyzer tool.
 
   Returns:
     Returns a list of tool names.
@@ -165,23 +250,35 @@ def profile_data_to_tool_names(profile_data: Any) -> list[str]:
     ) + glob.glob(
         os.path.join(temp_dir, 'plugins', 'profile', '*', '*.xplane.riegeli')
     )
-    return xspace_to_tool_names(xplane_files)
+    return xspace_to_tool_names(
+        xplane_files, enable_dcn_analyzer=enable_dcn_analyzer
+    )
 
 
-def xspace_to_tool_names(xspace_paths: Sequence[Any] | Any) -> list[str]:
+def xspace_to_tool_names(
+    xspace_paths: Sequence[Any] | Any,
+    *,
+    enable_dcn_analyzer: bool | None = None,
+) -> list[str]:
   """Converts XSpace to all the available tool names.
 
   Args:
     xspace_paths: A list of XSpace paths, or ProfileData/ProfileSession objects.
+    enable_dcn_analyzer: Optional per-request override for listing the DCN
+      Analyzer tool.
 
   Returns:
     Returns a list of tool names.
   """
   if _is_profile_data_or_session(xspace_paths):
-    return profile_data_to_tool_names(xspace_paths)
+    return profile_data_to_tool_names(
+        xspace_paths, enable_dcn_analyzer=enable_dcn_analyzer
+    )
 
   raw_data, success = _pywrap_profiler_plugin.xspace_to_tools_data(
-      xspace_paths, 'tool_names'
+      xspace_paths,
+      'tool_names',
+      {'enable_dcn_analyzer': is_dcn_analyzer_enabled(enable_dcn_analyzer)},
   )
   if success:
     return raw_data.decode().split(',')
@@ -373,6 +470,17 @@ def xspace_to_tool_data(
     json_data, success = xspace_wrapper_func(xspace_paths, tool, options)
     if success:
       data = json_data
+  elif tool == 'grpc_metrics':
+    disabled_reason = get_tool_disabled_reason(tool)
+    if disabled_reason is not None:
+      raise ValueError(disabled_reason)
+    json_data, success = xspace_wrapper_func(xspace_paths, tool, options)
+    if success:
+      data = json_data
+    else:
+      if isinstance(json_data, bytes):
+        json_data = json_data.decode('utf-8', errors='replace')
+      raise ValueError(json_data)
   else:
     logger.warning('%s is not a known xplane tool', tool)
   return data, content_type

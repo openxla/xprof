@@ -324,7 +324,7 @@
               aria-label="Edit annotation note"
               [(ngModel)]="editor.text"
               (keydown)="onCanvasLabelEditorKeydown($event)"
-              (blur)="commitCanvasLabelEdit()"></textarea>
+              (blur)="commitCanvasLabelEdit(true)"></textarea>
             <span
               *ngIf="editor.saveFailed"
               class="canvas-label-editor-error"
@@ -665,7 +665,7 @@
   </div>
   <feature-onboarding-tour
     [steps]="onboardingSteps"
-    [open]="useTraceViewerV2 && enableFeatureOnboarding && showFeatureOnboarding"
+    [open]="useTraceViewerV2 && enableFeatureOnboarding && !suppressFeatureOnboarding && showFeatureOnboarding"
     [replayAll]="isReplayOnboarding"
     closeTargetSelector=".trace-tour-button"
     (closed)="onFeatureOnboardingClosed($event)"

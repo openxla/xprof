@@ -13,8 +13,11 @@
 #include <stdlib.h>
 
 #include <algorithm>
+#include <cmath>
 #include <memory>
+#include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "absl/log/log.h"
@@ -37,6 +40,8 @@
 #include "frontend/app/components/trace_viewer_v2/scheduler.h"
 #include "frontend/app/components/trace_viewer_v2/timeline/saved_expanded_states.h"
 #include "frontend/app/components/trace_viewer_v2/timeline/timeline.h"
+#include "frontend/app/components/trace_viewer_v2/timeline/timeline_event_lookup.h"
+#include "frontend/app/components/trace_viewer_v2/trace_helper/trace_event.h"
 #include "frontend/app/components/trace_viewer_v2/webgpu_render_platform.h"
 
 namespace traceviewer {
@@ -362,6 +367,157 @@ EMSCRIPTEN_KEEPALIVE void SelectAdjacentEvent(const std::string& op_name,
   Application::Instance().SelectAdjacentEvent(op_name, is_operand);
 }
 
+// Returns the number that the JS object `object` has as `key`, if it has one.
+std::optional<double> NumberProperty(const emscripten::val& object,
+                                     const char* key) {
+  const emscripten::val value = object[key];
+  if (!value.isNumber()) return std::nullopt;
+  return value.as<double>();
+}
+
+// Returns the string that the JS object `object` has as `key`, if it has one.
+std::optional<std::string> StringProperty(const emscripten::val& object,
+                                          const char* key) {
+  const emscripten::val value = object[key];
+  if (!value.isString()) return std::nullopt;
+  return value.as<std::string>();
+}
+
+// Converts a JS highlight target object (`time_range`, `event`, or `counter`)
+// into a `TemporaryHighlightTarget`. Returns std::nullopt for invalid shapes,
+// non-finite timestamps, reversed time ranges, or invalid process IDs.
+std::optional<TemporaryHighlightTarget> ParseTemporaryHighlightTarget(
+    const emscripten::val& object) {
+  if (object.isNull() || object.typeOf().as<std::string>() != "object") {
+    return std::nullopt;
+  }
+  const std::optional<std::string> kind = StringProperty(object, "kind");
+  const std::optional<std::string> name = StringProperty(object, "name");
+  const std::optional<double> start_us = NumberProperty(object, "startUs");
+  // Without a process, the target is for any process.
+  std::optional<ProcessId> pid;
+  const emscripten::val raw_pid = object["pid"];
+  if (!raw_pid.isUndefined() && !raw_pid.isNull()) {
+    if (!raw_pid.isNumber() || !ParseProcessId(raw_pid.as<double>(), pid)) {
+      return std::nullopt;
+    }
+  }
+  if (kind == "time_range") {
+    const std::optional<double> end_us = NumberProperty(object, "endUs");
+    if (!start_us.has_value() || !end_us.has_value() ||
+        !std::isfinite(*start_us) || !std::isfinite(*end_us) ||
+        *end_us < *start_us) {
+      return std::nullopt;
+    }
+    const double duration_us = *end_us - *start_us;
+    if (!std::isfinite(duration_us)) return std::nullopt;
+    return TemporaryHighlightTarget{
+        .kind = TemporaryHighlightTarget::Kind::kTimeRange,
+        .start_us = *start_us,
+        .duration_us = duration_us};
+  }
+  if (kind == "event") {
+    const std::optional<double> duration_us =
+        NumberProperty(object, "durationUs");
+    if (!name.has_value() || !start_us.has_value() ||
+        !duration_us.has_value() || !std::isfinite(*start_us) ||
+        std::isinf(*duration_us)) {
+      return std::nullopt;
+    }
+    std::string track_name;
+    const emscripten::val raw_track_name = object["trackName"];
+    if (!raw_track_name.isUndefined() && !raw_track_name.isNull()) {
+      if (!raw_track_name.isString()) {
+        return std::nullopt;
+      }
+      track_name = raw_track_name.as<std::string>();
+    }
+    return TemporaryHighlightTarget{
+        .kind = TemporaryHighlightTarget::Kind::kEvent,
+        .start_us = *start_us,
+        .duration_us = *duration_us,
+        .name = *name,
+        .pid = pid,
+        .track_name = std::move(track_name)};
+  }
+  if (kind == "counter") {
+    const std::optional<double> time_us = NumberProperty(object, "timeUs");
+    if (!name.has_value() || !time_us.has_value() || !std::isfinite(*time_us)) {
+      return std::nullopt;
+    }
+    return TemporaryHighlightTarget{
+        .kind = TemporaryHighlightTarget::Kind::kCounter,
+        .start_us = *time_us,
+        .name = *name,
+        .pid = pid};
+  }
+  return std::nullopt;
+}
+
+// Highlights the given targets on the timeline until they are replaced or
+// cleared (see `Timeline::SetTemporaryHighlight`). `targets` is a JS array of
+// highlight target objects (see `ParseTemporaryHighlightTargets`).
+EMSCRIPTEN_KEEPALIVE void SetTemporaryHighlight(
+    const emscripten::val& targets) {
+  auto& app = Application::Instance();
+  if (app.IsInitialized()) {
+    app.timeline().SetTemporaryHighlight(
+        ParseTemporaryHighlightTargets(targets));
+  }
+}
+
+// Highlights the event that `SelectAdjacentEvent` would focus the timeline on.
+// Returns whether there is one, and clears the highlight if not.
+EMSCRIPTEN_KEEPALIVE bool SetTemporaryHighlightAdjacentEvent(
+    const std::string& op_name, bool is_operand) {
+  auto& app = Application::Instance();
+  if (!app.IsInitialized()) return false;
+  return app.timeline().SetTemporaryHighlightAdjacentEvent(
+      op_name, is_operand ? Timeline::HloNeighborKind::kOperand
+                          : Timeline::HloNeighborKind::kConsumer);
+}
+
+// Highlights the selected event. Returns whether there is one, and clears the
+// highlight if not.
+EMSCRIPTEN_KEEPALIVE bool SetTemporaryHighlightSelectedEvent() {
+  auto& app = Application::Instance();
+  return app.IsInitialized() &&
+         app.timeline().SetTemporaryHighlightSelectedEvent();
+}
+
+EMSCRIPTEN_KEEPALIVE void ClearTemporaryHighlight() {
+  auto& app = Application::Instance();
+  if (app.IsInitialized()) {
+    app.timeline().ClearTemporaryHighlight();
+  }
+}
+// Selects the event with this name, start and duration and brings it into
+// view (see `Timeline::RevealEventByIdentity`). A negative `pid` and an empty
+// `track_name` match any process and any track. Returns "found", or
+// "not_found" or "ambiguous" if no event or several events match, in which
+// case none is selected.
+EMSCRIPTEN_KEEPALIVE std::string RevealEventByIdentity(
+    const std::string& name, double start_us, double duration_us, double pid,
+    const std::string& track_name) {
+  auto& app = Application::Instance();
+  std::optional<ProcessId> parsed_pid;
+  if (!app.IsInitialized() || !ParseProcessId(pid, parsed_pid)) {
+    return "not_found";
+  }
+  const EventIdentity identity = {.name = name,
+                                  .start_us = start_us,
+                                  .duration_us = duration_us,
+                                  .pid = parsed_pid,
+                                  .track_name = track_name};
+  const EventLookupStatus status =
+      app.timeline().RevealEventByIdentity(identity);
+  if (status == EventLookupStatus::kFound) {
+    app.RequestRedraw();
+    return "found";
+  }
+  return status == EventLookupStatus::kAmbiguous ? "ambiguous" : "not_found";
+}
+
 EMSCRIPTEN_BINDINGS(traceviewer) {
   emscripten::function("SetPalette", &SetPalette);
   emscripten::function("SetColor", &SetColor);
@@ -399,6 +555,13 @@ EMSCRIPTEN_BINDINGS(traceviewer) {
   emscripten::function("SetSelectedEventDependencies",
                        &SetSelectedEventDependencies);
   emscripten::function("SelectAdjacentEvent", &SelectAdjacentEvent);
+  emscripten::function("SetTemporaryHighlight", &SetTemporaryHighlight);
+  emscripten::function("SetTemporaryHighlightAdjacentEvent",
+                       &SetTemporaryHighlightAdjacentEvent);
+  emscripten::function("SetTemporaryHighlightSelectedEvent",
+                       &SetTemporaryHighlightSelectedEvent);
+  emscripten::function("ClearTemporaryHighlight", &ClearTemporaryHighlight);
+  emscripten::function("RevealEventByIdentity", &RevealEventByIdentity);
 }
 
 EMSCRIPTEN_BINDINGS(colors) {
@@ -418,6 +581,27 @@ EMSCRIPTEN_BINDINGS(colors) {
 }
 
 }  // namespace
+
+std::vector<TemporaryHighlightTarget> ParseTemporaryHighlightTargets(
+    const emscripten::val& targets) {
+  std::vector<TemporaryHighlightTarget> parsed;
+  if (!targets.isArray()) {
+    LOG(ERROR) << "Failed to parse the temporary highlight targets: input is "
+                  "not an array";
+    return parsed;
+  }
+  const unsigned int length =
+      std::min<unsigned int>(targets["length"].as<unsigned int>(),
+                             Timeline::kMaxTemporaryHighlightTargets);
+  for (unsigned int i = 0; i < length; ++i) {
+    if (std::optional<TemporaryHighlightTarget> target =
+            ParseTemporaryHighlightTarget(targets[i]);
+        target.has_value()) {
+      parsed.push_back(std::move(*target));
+    }
+  }
+  return parsed;
+}
 
 // This function initializes the application, setting up the ImGui context,
 // the WebGPU rendering platform, and the timeline component. This follows a

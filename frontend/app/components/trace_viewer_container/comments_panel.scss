@@ -14,6 +14,18 @@
   border-bottom: 1px solid var(--mat-sys-outline-variant, #f1f3f4);
 }
 
+.comments-header-actions {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+}
+
+.comments-export-status {
+  margin-right: 4px;
+  font-size: 11px;
+  color: var(--mat-sys-primary, #1a73e8);
+}
+
 .comments-title {
   font-size: 14px;
   font-weight: 500;
@@ -35,6 +47,12 @@ button.comments-icon-btn.mat-mdc-icon-button {
   height: 28px;
   padding: 0;
   color: var(--mat-sys-on-surface-variant, #444746);
+
+  // Prevent the default 48px touch target from overlapping adjacent 28px
+  // header icon buttons (e.g. Close overlapping Export).
+  ::ng-deep .mat-mdc-button-touch-target {
+    display: none;
+  }
 
   mat-icon {
     width: 16px;
@@ -74,6 +92,7 @@ button.comments-icon-btn.mat-mdc-icon-button {
 }
 
 .comments-input,
+.comments-search-input,
 .comments-reply-input {
   box-sizing: border-box;
   width: 100%;
@@ -110,6 +129,23 @@ button.comments-send-btn.mat-mdc-unelevated-button {
   font-size: 11px;
 }
 
+.comments-locate-message {
+  padding: 6px 8px;
+  border-radius: 6px;
+  background: var(--mat-sys-surface-container, #f1f3f4);
+  color: var(--mat-sys-on-surface, #202124);
+  font-size: 11px;
+}
+
+button.comments-filter-btn.mat-mdc-button {
+  margin-left: auto;
+}
+
+button.comments-sort-btn.mat-mdc-button {
+  margin-left: 4px;
+}
+
+button.comments-sort-btn.mat-mdc-button,
 button.comments-filter-btn.mat-mdc-button {
   min-width: 0;
   height: 28px;
@@ -194,6 +230,10 @@ button.comments-filter-btn.mat-mdc-button {
   min-width: 0;
 }
 
+button.comments-reanchor-btn.mat-mdc-button {
+  align-self: flex-start;
+}
+
 button.comments-cancel-btn.mat-mdc-button {
   min-width: 0;
   height: 26px;
@@ -264,8 +304,7 @@ button.comments-edit-note-btn.mat-mdc-icon-button {
   height: 24px;
   padding: 0;
   color: var(--mat-sys-on-surface-variant, #5f6368);
-  opacity: 0;
-  pointer-events: none;
+  opacity: 0.6;
   transition: opacity 120ms ease;
 
   ::ng-deep .mat-mdc-button-touch-target {
@@ -283,7 +322,12 @@ button.comments-edit-note-btn.mat-mdc-icon-button {
 .comments-card:hover .comments-edit-note-btn,
 .comments-card:focus-within .comments-edit-note-btn {
   opacity: 1;
-  pointer-events: auto;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  button.comments-edit-note-btn.mat-mdc-icon-button {
+    transition: none;
+  }
 }
 
 .comments-add-note-btn {
@@ -360,4 +404,55 @@ button.comments-edit-note-btn.mat-mdc-icon-button {
   color: var(--mat-sys-on-surface, #1f1f1f);
   font-size: 12.5px;
   font-weight: 500;
+}
+
+:host-context(.dark-theme),
+:host-context([data-theme='dark']) {
+  background: var(--mat-sys-surface);
+  color: var(--mat-sys-on-surface);
+
+  .comments-composer,
+  .comments-card:not(.resolved) {
+    background: var(--mat-sys-surface-container);
+  }
+
+  .comments-input,
+  .comments-search-input,
+  .comments-reply-input {
+    background: var(--mat-sys-surface-container-lowest);
+
+    &::placeholder {
+      color: var(--mat-sys-on-surface-variant);
+      opacity: 0.78;
+    }
+
+    &:focus {
+      border-color: var(--mat-sys-primary);
+    }
+
+    &:focus-visible {
+      outline: 2px solid var(--mat-sys-primary);
+      outline-offset: -1px;
+    }
+  }
+
+  .comments-confirm,
+  .comments-locate-message {
+    background: var(--mat-sys-surface-container-high);
+  }
+
+  button.comments-send-btn.mat-mdc-unelevated-button {
+    background-color: var(--mat-sys-primary);
+    color: var(--mat-sys-on-primary);
+
+    &:disabled {
+      background-color: var(--mat-sys-surface-container-highest);
+      color: var(--mat-sys-on-surface-variant);
+      opacity: 0.65;
+    }
+  }
+
+  button.comments-cancel-btn.mat-mdc-button {
+    color: var(--mat-sys-primary);
+  }
 }

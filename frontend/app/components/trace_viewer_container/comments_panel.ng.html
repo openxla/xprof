@@ -3,15 +3,51 @@
     <div class="comments-title">Annotations</div>
     <div class="comments-sub">{{openCount()}} open</div>
   </div>
-  <button
-    mat-icon-button
-    class="comments-icon-btn"
-    type="button"
-    (click)="closePanel.emit()"
-    matTooltip="Close annotations"
-    aria-label="Close annotations">
-    <mat-icon aria-hidden="true">close</mat-icon>
-  </button>
+  <div class="comments-header-actions">
+    @if (exportStatus()) {
+      <span class="comments-export-status" role="status">{{exportStatus()}}</span>
+    }
+    @if (sessionId() && comments().length > 0) {
+      <button
+        mat-icon-button
+        class="comments-icon-btn comments-export-btn"
+        type="button"
+        [matMenuTriggerFor]="exportMenu"
+        matTooltip="Export annotations"
+        aria-label="Export annotations">
+        <mat-icon aria-hidden="true">download</mat-icon>
+      </button>
+      <mat-menu #exportMenu="matMenu" [class]="darkTheme() ? 'dark-theme' : ''">
+        @if (canCopy) {
+          <button
+            mat-menu-item
+            xprofButtonKeyboardActivation
+            type="button"
+            (click)="copyAsMarkdown()">
+            <mat-icon aria-hidden="true">content_copy</mat-icon>
+            <span>Copy as Markdown</span>
+          </button>
+        }
+        <button
+          mat-menu-item
+          xprofButtonKeyboardActivation
+          type="button"
+          (click)="downloadMarkdown()">
+          <mat-icon aria-hidden="true">description</mat-icon>
+          <span>Download .md</span>
+        </button>
+      </mat-menu>
+    }
+    <button
+      mat-icon-button
+      class="comments-icon-btn"
+      type="button"
+      (click)="closePanel.emit()"
+      matTooltip="Close annotations"
+      aria-label="Close annotations">
+      <mat-icon aria-hidden="true">close</mat-icon>
+    </button>
+  </div>
 </div>
 
 <div class="comments-body">
@@ -24,14 +60,25 @@
   } @else {
     <div class="comments-composer">
       <div class="comments-anchor">Anchor: <code>{{anchorLabel()}}</code></div>
+      @if (canReanchorDraft()) {
+        <button
+          mat-button
+          class="comments-cancel-btn comments-reanchor-btn"
+          type="button"
+          [matTooltip]="anchor()?.label ?? ''"
+          (click)="reanchorDraft()">
+          {{anchor() ? 'Use current selection' : 'Use current view'}}
+        </button>
+      }
       <textarea
         #composerInput
         class="comments-input"
         rows="2"
         placeholder="Add an annotation..."
         [ngModel]="draftText()"
-        (ngModelChange)="draftText.set($event)"
+        (ngModelChange)="onDraftTextChange($event)"
         (keydown.enter)="onComposerEnter($event)"
+        (keydown.escape)="onComposerEscape($event)"
         aria-label="Add an annotation"></textarea>
       <div class="comments-composer-foot">
         <span class="comments-muted">Enter to post · saved in this browser</span>
@@ -52,6 +99,17 @@
     }
 
     @if (comments().length > 0) {
+      @if (showSearch()) {
+        <input
+          class="comments-search-input"
+          type="search"
+          placeholder="Search notes and event names"
+          aria-label="Search annotations"
+          [ngModel]="searchText()"
+          (ngModelChange)="onSearchTextChange($event)"
+          (focus)="onSearchFocus()"
+          (keydown.escape)="onSearchEscape($event)" />
+      }
       <div class="comments-filter-row">
         <span class="comments-muted">
           {{visibleComments().length}}
@@ -66,7 +124,7 @@
           <span>{{filter() === 'resolved' ? 'Resolved' : 'Open'}}</span>
           <mat-icon iconPositionEnd aria-hidden="true">arrow_drop_down</mat-icon>
         </button>
-        <mat-menu #filterMenu="matMenu">
+        <mat-menu #filterMenu="matMenu" [class]="darkTheme() ? 'dark-theme' : ''">
           <!--
             The menu is rendered outside of this component, so its items need
             the key handlers of the host element themselves.
@@ -84,11 +142,53 @@
             </button>
           }
         </mat-menu>
+        <button
+          mat-button
+          class="comments-sort-btn"
+          type="button"
+          [matMenuTriggerFor]="sortMenu"
+          [attr.aria-label]="'Sort annotations: ' + sortLabel()">
+          <span>{{sortLabel()}}</span>
+          <mat-icon iconPositionEnd aria-hidden="true">sort</mat-icon>
+        </button>
+        <mat-menu #sortMenu="matMenu" [class]="darkTheme() ? 'dark-theme' : ''">
+          @for (option of sortOptions; track option.sort) {
+            <button
+              mat-menu-item
+              xprofButtonKeyboardActivation
+              type="button"
+              role="menuitemradio"
+              [attr.aria-checked]="sort() === option.sort"
+              (click)="sort.set(option.sort)">
+              <mat-icon aria-hidden="true">{{sort() === option.sort ? 'check' : ''}}</mat-icon>
+              <span>{{option.label}}</span>
+            </button>
+          }
+        </mat-menu>
       </div>
+
+      @if (justResolved(); as thread) {
+        <div class="comments-confirm" role="status">
+          <span class="comments-confirm-text">Annotation resolved.</span>
+          <button
+            mat-button
+            class="comments-cancel-btn comments-undo-resolve-btn"
+            type="button"
+            (click)="undoResolve(thread, $event)">
+            Undo
+          </button>
+        </div>
+      }
 
       @for (item of visibleCommentItems(); track item.thread.id) {
         @let thread = item.thread;
-        <div class="comments-card" [class.resolved]="thread.resolved">
+        <div
+          class="comments-card"
+          [class.resolved]="thread.resolved"
+          (mouseenter)="hoveredId.set(thread.id)"
+          (mouseleave)="hoveredId.set(undefined)"
+          (focusin)="onCardFocusIn(thread.id, $event)"
+          (focusout)="focusedId.set(undefined)">
           <div class="comments-card-head">
             <span class="comments-avatar" aria-hidden="true">{{thread.initials}}</span>
             <div class="comments-meta">
@@ -135,7 +235,7 @@
                 mat-button
                 class="comments-cancel-btn"
                 type="button"
-                (click)="deletingId.set(undefined)">
+                (click)="cancelDelete()">
                 Cancel
               </button>
               <button
@@ -165,6 +265,10 @@
             } @else {
               <span class="comments-op-tag">{{item.chipLabel}}</span>
             }
+          }
+
+          @if (locatedId() === thread.id && locateMessage()) {
+            <div class="comments-locate-message" role="status">{{locateMessage()}}</div>
           }
 
           @if (editingId() === thread.id) {
@@ -266,7 +370,11 @@
         </div>
       } @empty {
         <div class="comments-empty">
-          {{filter() === 'resolved' ? 'No resolved annotations.' : 'No open annotations.'}}
+          @if (searchText().trim()) {
+            {{filter() === 'resolved' ? 'No matching resolved annotations.' : 'No matching open annotations.'}}
+          } @else {
+            {{filter() === 'resolved' ? 'No resolved annotations.' : 'No open annotations.'}}
+          }
         </div>
       }
     } @else {
@@ -274,6 +382,13 @@
         <mat-icon class="comments-empty-icon" aria-hidden="true">chat_bubble_outline</mat-icon>
         <div class="comments-empty-title">No annotations yet</div>
         <div class="comments-muted">{{bookmarksEnabled() ? 'Select an event, draw a time range, or press B to bookmark.' : 'Select an event or draw a time range.'}}</div>
+        <button
+          mat-button
+          class="comments-cancel-btn comments-start-btn"
+          type="button"
+          (click)="focusComposer()">
+          {{anchor() ? 'Annotate current selection' : 'Annotate current view'}}
+        </button>
       </div>
     }
   }

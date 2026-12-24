@@ -233,6 +233,11 @@
   &.dragging-scrub {
     cursor: col-resize;
   }
+
+  &.overlay-hovered,
+  &.overlay-hovered .minimap-lens {
+    cursor: pointer;
+  }
 }
 
 .minimap-grid {
@@ -365,6 +370,15 @@
   }
 }
 
+.minimap-overlay-canvas {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+  z-index: 4;
+}
+
 // The lens and its handles use the canvas foreground (guaranteed 3:1 against
 // the canvas background) instead of a fixed accent, so they stay crisp on
 // every palette and never blend into same-hue event colors. A background
@@ -392,6 +406,10 @@
     background: color-mix(in srgb, var(--minimap-lens, #222) 9%, transparent);
   }
 
+  &.overlay-hovered {
+    cursor: pointer;
+  }
+
   &.dragging {
     cursor: grabbing;
     background: color-mix(in srgb, var(--minimap-lens, #222) 13%, transparent);
@@ -403,6 +421,11 @@
 
   &.at-end .right-handle {
     right: -3px;
+  }
+
+  &:focus-visible {
+    outline: 2px solid var(--minimap-lens, #222);
+    outline-offset: 1px;
   }
 }
 
@@ -473,29 +496,16 @@
   z-index: 5;
 }
 
-// Text colors inside the pill are computed per theme (and per chip) to meet
-// WCAG AA 4.5:1 contrast; nothing here relies on opacity for de-emphasis.
-.minimap-hover-pill {
+// Shared positioning, theme surface, and edge-alignment rules for floating
+// overlays anchored below the minimap track.
+%minimap-floating-surface {
   position: absolute;
   top: calc(100% + 6px);
   transform: translateX(-50%);
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  height: 24px;
-  padding: 0 8px;
   border-radius: 6px;
   background: var(--minimap-surface-raised, #fff);
   border: 1px solid var(--minimap-pill-border, #ccc);
-  box-shadow:
-    0 4px 12px rgba(0, 0, 0, 0.22),
-    0 1px 3px rgba(0, 0, 0, 0.18);
   color: var(--minimap-pill-ink, #222);
-  font-size: 11px;
-  line-height: 1;
-  white-space: nowrap;
-  pointer-events: none;
-  z-index: 10;
 
   &.align-left {
     transform: translateX(0);
@@ -506,7 +516,33 @@
   }
 }
 
+// Text colors inside the pill are computed per theme (and per chip) to meet
+// WCAG AA 4.5:1 contrast; nothing here relies on opacity for de-emphasis.
+.minimap-hover-pill {
+  @extend %minimap-floating-surface;
+
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 24px;
+  padding: 0 8px;
+  box-shadow:
+    0 4px 12px rgba(0, 0, 0, 0.22),
+    0 1px 3px rgba(0, 0, 0, 0.18);
+  font-size: 11px;
+  line-height: 1;
+  white-space: nowrap;
+  pointer-events: none;
+  z-index: 10;
+
+  &.has-overlay-preview {
+    max-width: min(420px, calc(100% - 12px));
+    overflow: hidden;
+  }
+}
+
 .hover-bundle {
+  flex-shrink: 0;
   font-family: 'Roboto Mono', 'Google Sans Mono', monospace;
   font-weight: 600;
   color: var(--minimap-pill-ink, #222);
@@ -577,4 +613,140 @@
   text-overflow: ellipsis;
   border-left: 1px solid var(--minimap-pill-border, #ccc);
   padding-left: 6px;
+}
+
+.hover-overlay-chip {
+  flex-shrink: 0;
+}
+
+.hover-overlay-title {
+  min-width: 0;
+  font-size: 10.5px;
+  font-weight: 600;
+  color: var(--minimap-pill-ink, #222);
+  max-width: 180px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.hover-overlay-snippet {
+  min-width: 0;
+}
+
+.hover-overlay-hint {
+  flex-shrink: 0;
+  font-size: 10px;
+  color: var(--minimap-pill-ink-muted, #555);
+  border-left: 1px solid var(--minimap-pill-border, #ccc);
+  padding-left: 6px;
+}
+
+.minimap-cluster-popover {
+  @extend %minimap-floating-surface;
+
+  box-sizing: border-box;
+  width: 260px;
+  max-width: 100%;
+  max-height: 220px;
+  display: flex;
+  flex-direction: column;
+  box-shadow:
+    0 6px 18px rgba(0, 0, 0, 0.24),
+    0 1px 4px rgba(0, 0, 0, 0.16);
+  z-index: 12;
+  overflow: hidden;
+}
+
+.cluster-popover-header,
+.cluster-popover-overflow {
+  padding: 6px 10px;
+  font-size: 10px;
+  font-weight: 600;
+  color: var(--minimap-pill-ink-muted, #555);
+  border-bottom: 1px solid var(--minimap-pill-border, #ccc);
+}
+
+.cluster-popover-overflow {
+  font-weight: 400;
+  border-bottom: none;
+  border-top: 1px solid var(--minimap-pill-border, #ccc);
+}
+
+.cluster-popover-list {
+  display: flex;
+  flex-direction: column;
+  overflow-y: auto;
+  max-height: 170px;
+}
+
+.cluster-popover-item {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  width: 100%;
+  padding: 6px 10px;
+  border: none;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  box-sizing: border-box;
+
+  &:hover,
+  &:focus-visible {
+    background: color-mix(
+      in srgb,
+      var(--minimap-pill-ink, #222) 10%,
+      transparent
+    );
+  }
+
+  &:focus-visible {
+    outline: 2px solid var(--minimap-pill-ink, #222);
+    outline-offset: -2px;
+  }
+}
+
+.cluster-item-badge {
+  flex-shrink: 0;
+  margin-top: 1px;
+}
+
+.cluster-item-text {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.cluster-item-label,
+.cluster-item-snippet {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.cluster-item-label {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--minimap-pill-ink, #222);
+}
+
+.cluster-item-snippet {
+  font-size: 10px;
+  color: var(--minimap-pill-ink-muted, #555);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .fit-button,
+  .minimap-lens,
+  .lens-handle .handle-grip {
+    transition: none;
+  }
+
+  .lens-handle:hover .handle-grip,
+  .lens-handle.active .handle-grip {
+    transform: none;
+  }
 }

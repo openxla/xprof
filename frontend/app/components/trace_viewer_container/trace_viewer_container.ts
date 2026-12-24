@@ -41,7 +41,14 @@ import {ActivatedRoute} from '@angular/router';
 import {AngularSplitModule} from 'angular-split';
 
 import {NgxJsonViewerModule} from 'ngx-json-viewer';
-import {KernelMinimap} from 'org_xprof/frontend/app/components/static_kernel_viewer/kernel_minimap';
+import {
+  KernelMinimap,
+  combineMinimapAnnotationMarkers,
+  isDarkThemeBackground,
+  MINIMAP_UPDATED_EVENT_NAME,
+  type MinimapAnnotationMarker,
+  type MinimapSelectedIndicator,
+} from 'org_xprof/frontend/app/components/static_kernel_viewer/kernel_minimap';
 import {TimelinePlayer} from 'org_xprof/frontend/app/components/timeline_player/timeline_player';
 import {getDefaultFeatureFlag} from 'org_xprof/frontend/app/components/trace_viewer_v2/feature_flags';
 import {
@@ -58,6 +65,7 @@ import {
   type CanvasSyncResult,
   type CommentAnchor,
   type CommentAnchorEvent,
+  CommentDraftStore,
   type CommentsChangeEvent,
   CommentsPanel,
   type CommentThread,
@@ -67,6 +75,7 @@ import {
   getThreadAnchor,
   loadOpenCommentCount,
   loadStoredComments,
+  type LocateOutcome,
   normalizeCanvasTimeRange,
   rangesMatch,
   type RegionAnnotationAnchor,
@@ -88,11 +97,14 @@ import {
   type AdjacentNodeInfo,
   type AdjacentNodesResponse,
   buildHloMiniGraph,
+  DEFAULT_MINI_GRAPH_MAX_NEIGHBORS,
+  EXPANDED_MINI_GRAPH_MAX_NEIGHBORS,
   type HloMiniGraph,
   type HloMiniGraphEdge,
   type HloMiniGraphInput,
   type HloMiniGraphNode,
   type HloMiniGraphNodeRole,
+  HloNeighborPreviews,
   parseAdjacentNodeInfo,
   parseMiniGraphAdjacentNodes,
   type ValidatedMiniGraphAdjacentNodes,
@@ -135,6 +147,7 @@ import {
   SearchEventsEventDetail,
   SELECTED_EVENT_DEPENDENCIES_EVENT_NAME,
   type SelectedEventDependenciesDetail,
+  type TemporaryHighlightTarget,
   TraceViewerV2LoadingStatus,
   type TraceViewerV2Module,
 } from 'org_xprof/frontend/app/components/trace_viewer_v2/main';
@@ -152,6 +165,7 @@ import {debounceTime, distinctUntilChanged, takeUntil} from 'rxjs/operators';
 
 export {
   buildHloMiniGraph,
+  HloNeighborPreviews,
   ONBOARDING_DISABLED_STORAGE_KEY,
   parseAdjacentNodeInfo,
   parseMiniGraphAdjacentNodes,
@@ -172,10 +186,86 @@ export type {
   ValidatedMiniGraphAdjacentNodes,
 };
 
+/**
+ * A feature that highlights targets on the timeline while one of its items is
+ * hovered, see `TraceViewerContainer.setTemporaryHighlight`.
+ */
+export type TemporaryHighlightSource = 'mini_graph' | 'annotation';
+
+function miniGraphNodeKey(
+  node: Pick<HloMiniGraphNode, 'role' | 'name'>,
+): string {
+  return `${node.role}:${node.name}`;
+}
+
+interface MiniGraphEventIdentity {
+  readonly name: string;
+  readonly startUs: number;
+  readonly durationUs: number;
+  /** Process ID, or `-1` when unknown (matches `RevealEventByIdentity`). */
+  readonly pid: number;
+  /** Track name, or `''` when unknown (matches `RevealEventByIdentity`). */
+  readonly trackName: string;
+}
+
+interface MiniGraphNavHistoryEntry extends MiniGraphEventIdentity {
+  /** Normalized center node name for restoring focus after Back navigation. */
+  readonly focusOpName?: string;
+}
+
+function sameMiniGraphEventIdentity(
+  a: MiniGraphEventIdentity | undefined,
+  b: MiniGraphEventIdentity | undefined,
+): boolean {
+  return (
+    a !== undefined &&
+    b !== undefined &&
+    a.name === b.name &&
+    a.startUs === b.startUs &&
+    a.durationUs === b.durationUs &&
+    a.pid === b.pid &&
+    a.trackName === b.trackName
+  );
+}
+
+/**
+ * Extracts a `MiniGraphEventIdentity` from a selected timeline event payload,
+ * returning `undefined` for counter selections or invalid/missing fields.
+ */
+function toMiniGraphEventIdentity(
+  detail: EntrySelectedEventDetail,
+): MiniGraphEventIdentity | undefined {
+  if (
+    detail.eventIndex === -1 ||
+    detail.isCounter === true ||
+    typeof detail.name !== 'string' ||
+    !Number.isFinite(detail.startUs) ||
+    !Number.isFinite(detail.durationUs)
+  ) {
+    return undefined;
+  }
+  return {
+    name: detail.name,
+    startUs: detail.startUs,
+    durationUs: detail.durationUs,
+    pid:
+      typeof detail.pid === 'number' && Number.isFinite(detail.pid)
+        ? detail.pid
+        : -1,
+    trackName: typeof detail.trackName === 'string' ? detail.trackName : '',
+  };
+}
 const DEPRECATED_STORAGE_KEYS = [
   'trace_viewer_timing_prompted',
   'xprof_ff_enable_customization',
 ];
+
+const DARK_CANVAS_PALETTES: ReadonlySet<string> = new Set([
+  'Dracula',
+  'Monokai',
+  'Solarized Dark',
+  'Material',
+]);
 
 /** Default height percentage for the drawer (bottom panel). */
 export const DEFAULT_DRAWER_SIZE_PERCENT = 30;
@@ -203,6 +293,93 @@ const COMMENTS_TAB: RightSidePanelTab = {
   badgeCount: 0,
   badgeTone: 'info',
 };
+
+/** Returns a lightweight selected-event indicator for the overview minimap. */
+function toMinimapSelectedIndicator(
+  event: SelectedEvent | null | undefined,
+): MinimapSelectedIndicator | undefined {
+  if (
+    !event ||
+    typeof event.startUs !== 'number' ||
+    !Number.isFinite(event.startUs)
+  ) {
+    return undefined;
+  }
+  const durationUs =
+    typeof event.durationUs === 'number' && Number.isFinite(event.durationUs)
+      ? Math.max(0, event.durationUs)
+      : 0;
+  return {
+    startUs: event.startUs,
+    endUs: event.startUs + durationUs,
+  };
+}
+
+/** Projects an open `CommentThread` onto a minimap marker, or `undefined`. */
+function toMinimapAnnotationMarker(thread: CommentThread):
+  | {
+      readonly marker: MinimapAnnotationMarker;
+      readonly anchor: AnnotationAnchor;
+    }
+  | undefined {
+  if (thread.resolved) return undefined;
+  const anchor = getThreadAnchor(thread);
+  if (!anchor) return undefined;
+  let startUs: number;
+  let endUs: number;
+  let isRange = false;
+  switch (anchor.kind) {
+    case 'bookmark':
+      startUs = anchor.timeUs;
+      endUs = anchor.timeUs;
+      break;
+    case 'time_range':
+    case 'region':
+    case 'view':
+      startUs = Math.min(anchor.startUs, anchor.endUs);
+      endUs = Math.max(anchor.startUs, anchor.endUs);
+      isRange = true;
+      break;
+    case 'event':
+    case 'detail_field':
+      startUs = anchor.event.startUs;
+      endUs = anchor.event.startUs + Math.max(0, anchor.event.durationUs);
+      break;
+    case 'flow': {
+      const target =
+        anchor.direction === 'incoming' ? anchor.fromEvent : anchor.toEvent;
+      startUs = target.startUs;
+      endUs = target.startUs + Math.max(0, target.durationUs);
+      break;
+    }
+    case 'counter':
+      startUs = anchor.timeUs;
+      endUs = anchor.timeUs;
+      break;
+    default: {
+      const exhaustive: never = anchor;
+      return exhaustive;
+    }
+  }
+  if (!Number.isFinite(startUs) || !Number.isFinite(endUs)) {
+    return undefined;
+  }
+  const rawPreview = thread.text.trim() || thread.replies[0]?.text.trim() || '';
+  return {
+    anchor,
+    marker: {
+      id: `thread:${thread.id}`,
+      kind: anchor.kind,
+      isRange,
+      startUs,
+      endUs,
+      label: thread.anchorOp || formatAnnotationLabel(anchor),
+      previewText: rawPreview ? truncateAnnotationSnippet(rawPreview) : '',
+      replyCount: thread.replies.length,
+      threadId: thread.id,
+    },
+  };
+}
 
 /**
  * Returns what a comment on the selected event is anchored to, or null if no
@@ -245,8 +422,13 @@ function toCommentAnchor(
   ) {
     return null;
   }
+  const selectionId =
+    event.eventIndex !== undefined || Boolean(event.uid)
+      ? getSelectedEventId(event)
+      : undefined;
   return {
     label: event.hloOpName || event.name,
+    ...(selectionId !== undefined ? {selectionId} : {}),
     event: {
       name: event.name,
       startUs: event.startUs,
@@ -255,6 +437,45 @@ function toCommentAnchor(
       trackName: event.trackName,
     },
   };
+}
+
+/** Returns what to highlight on the timeline for an annotation. */
+function toHighlightTargets(
+  anchor: AnnotationAnchor,
+): readonly TemporaryHighlightTarget[] {
+  switch (anchor.kind) {
+    case 'event':
+    case 'detail_field':
+      return [{kind: 'event', ...anchor.event}];
+    case 'flow':
+      return [
+        {kind: 'event', ...anchor.fromEvent},
+        {kind: 'event', ...anchor.toEvent},
+      ];
+    case 'time_range':
+    case 'region':
+    case 'view':
+      return [
+        {kind: 'time_range', startUs: anchor.startUs, endUs: anchor.endUs},
+      ];
+    case 'bookmark':
+      return [
+        {kind: 'time_range', startUs: anchor.timeUs, endUs: anchor.timeUs},
+      ];
+    case 'counter':
+      return [
+        {
+          kind: 'counter',
+          name: anchor.name,
+          timeUs: anchor.timeUs,
+          pid: anchor.pid,
+        },
+      ];
+    default: {
+      const exhaustive: never = anchor;
+      return exhaustive;
+    }
+  }
 }
 
 /** Returns whether the current browser platform is macOS or iOS. */
@@ -271,6 +492,13 @@ interface ParsedBoxSelectionPayload {
   anchor: RegionAnnotationAnchor | null;
 }
 
+function preferFinite(
+  preferred: number | undefined,
+  fallback: unknown,
+): unknown {
+  return Number.isFinite(preferred) ? preferred : fallback;
+}
+
 /**
  * Parses an `events_selected_data` JSON payload once, identifying whether it
  * came from a Select-mode box selection (carrying `metrics`, `rawEvents`, or
@@ -279,6 +507,9 @@ interface ParsedBoxSelectionPayload {
  */
 function parseSelectModeBoxSelection(
   dataString?: string,
+  bounds?: Readonly<
+    Pick<EventsSelectedEventDetail, 'selectionStartUs' | 'selectionExtentUs'>
+  >,
 ): ParsedBoxSelectionPayload {
   if (!dataString) return {isBoxSelection: false, anchor: null};
   try {
@@ -292,8 +523,14 @@ function parseSelectModeBoxSelection(
     if (!isBoxSelection) {
       return {isBoxSelection: false, anchor: null};
     }
-    const startUs = obj['selectionStartUs'];
-    const extentUs = obj['selectionExtentUs'];
+    const startUs = preferFinite(
+      bounds?.selectionStartUs,
+      obj['selectionStartUs'],
+    );
+    const extentUs = preferFinite(
+      bounds?.selectionExtentUs,
+      obj['selectionExtentUs'],
+    );
     if (
       typeof startUs !== 'number' ||
       !Number.isFinite(startUs) ||
@@ -425,6 +662,8 @@ export const EVENTS_SELECTED_EVENT_NAME = 'events_selected';
 export declare interface EventsSelectedEventDetail {
   // tslint:disable-next-line:enforce-name-casing
   events_selected_data: string;
+  selectionStartUs?: number;
+  selectionExtentUs?: number;
 }
 
 // Type guard for the 'EventsSelected' custom event.
@@ -524,6 +763,8 @@ export interface SelectedEvent {
   hloModule?: string;
   hloOpName?: string;
   adjacentNodes?: AdjacentNodesResponse;
+  /** Set while the selected operation's full graph is loading. */
+  pendingGraphKey?: string;
   args?: Record<string, unknown>;
   pid?: number;
   tid?: number;
@@ -884,7 +1125,12 @@ declare interface TfTraceViewer {
   selector: 'trace-viewer-container',
   templateUrl: './trace_viewer_container.ng.html',
   styleUrls: ['./trace_viewer_container.scss'],
+  host: {
+    '[class.dark-theme]': 'useTraceViewerV2 && isDarkTheme',
+    '[attr.data-theme]': 'useTraceViewerV2 && isDarkTheme ? "dark" : null',
+  },
   providers: [
+    CommentDraftStore,
     {
       // Let the pointer pass through Material tooltips. Otherwise moving onto
       // a tooltip shown from inside the pinned source code tooltip counts as
@@ -967,11 +1213,36 @@ export class TraceViewerContainer
   /** Projected minimap from hosts like StaticKernelViewer (avoids rendering a duplicate). */
   @ContentChild(KernelMinimap) projectedMinimap?: KernelMinimap;
 
+  /** Cached annotation/bookmark markers bound to the overview minimap. */
+  protected minimapAnnotationMarkers: readonly MinimapAnnotationMarker[] = [];
+
+  /** Cached selected-event indicator bound to the overview minimap. */
+  protected minimapSelectedIndicator?: MinimapSelectedIndicator;
+
+  private readonly minimapMarkerAnchorById = new Map<
+    string,
+    AnnotationAnchor
+  >();
+
+  private cachedStoredThreads?: readonly CommentThread[];
+
+  private get isBuiltInMinimapActive(): boolean {
+    return (
+      this.useTraceViewerV2 &&
+      this.enableMinimap &&
+      !this.disableMinimap &&
+      !this.projectedMinimap
+    );
+  }
+
   onMinimapVisibleRangeChange(range: {startUs: number; endUs: number}): void {
     this.commitCanvasLabelEdit();
-    this.traceViewerModule?.application
-      ?.instance()
-      ?.setVisibleRange?.(range.startUs, range.endUs);
+    const app = this.traceViewerModule?.application?.instance();
+    if (app?.setUserVisibleRange) {
+      app.setUserVisibleRange(range.startUs, range.endUs);
+    } else {
+      app?.setVisibleRange?.(range.startUs, range.endUs);
+    }
   }
 
   onMinimapDraggingChange(dragging: boolean): void {
@@ -980,6 +1251,73 @@ export class TraceViewerContainer
 
   onMinimapSelectEvent(eventIndex: number): void {
     this.traceViewerModule?.application?.instance()?.selectEvent?.(eventIndex);
+  }
+
+  onMinimapAnnotationMarkerClick(marker: MinimapAnnotationMarker): void {
+    this.commitCanvasLabelEdit();
+    const anchor = this.minimapMarkerAnchorById.get(marker.id);
+    if (anchor) {
+      this.locateAnnotation(anchor);
+      return;
+    }
+    if (marker.kind === 'bookmark') {
+      this.locateAnnotation({kind: 'bookmark', timeUs: marker.startUs});
+    } else if (marker.kind === 'time_range') {
+      this.locateAnnotation({
+        kind: 'time_range',
+        startUs: marker.startUs,
+        endUs: marker.endUs,
+      });
+    }
+  }
+
+  private syncMinimapSelectedIndicator(): void {
+    this.minimapSelectedIndicator = this.isBuiltInMinimapActive
+      ? toMinimapSelectedIndicator(this.selectedEvent)
+      : undefined;
+  }
+
+  private getCurrentAnnotationThreads(): readonly CommentThread[] {
+    if (!this.isAnnotationsStorageActive) return [];
+    if (this.commentsPanel?.sessionId() === this.commentsSessionId) {
+      return this.commentsPanel.currentThreads();
+    }
+    return (this.cachedStoredThreads ??= loadStoredComments(
+      this.commentsSessionId,
+    ));
+  }
+
+  private refreshMinimapAnnotationMarkers(
+    threads?: readonly CommentThread[],
+    persisted = true,
+  ): void {
+    if (threads !== undefined && persisted && this.isAnnotationsStorageActive) {
+      this.cachedStoredThreads = threads;
+    }
+    if (!this.isBuiltInMinimapActive) {
+      if (this.minimapAnnotationMarkers.length > 0) {
+        this.minimapAnnotationMarkers = [];
+      }
+      this.minimapMarkerAnchorById.clear();
+      return;
+    }
+    const activeThreads = threads ?? this.getCurrentAnnotationThreads();
+    this.minimapMarkerAnchorById.clear();
+    const openMarkers: MinimapAnnotationMarker[] = [];
+    for (const thread of activeThreads) {
+      const projected = toMinimapAnnotationMarker(thread);
+      if (!projected) continue;
+      openMarkers.push(projected.marker);
+      this.minimapMarkerAnchorById.set(projected.marker.id, projected.anchor);
+    }
+    this.minimapAnnotationMarkers = combineMinimapAnnotationMarkers(
+      openMarkers,
+      this.currentCanvasBookmarks,
+      this.currentCanvasRanges,
+      (timeUs) => formatAnnotationLabel({kind: 'bookmark', timeUs}),
+      (startUs, endUs) =>
+        formatAnnotationLabel({kind: 'time_range', startUs, endUs}),
+    );
   }
 
   private handleTimelineRedrawRequest = () => {
@@ -1186,6 +1524,11 @@ export class TraceViewerContainer
   counterColumns = ['counter', 'series', 'time', 'value'];
 
   @Input() set selectedEventProperties(data: SelectedEventProperty[]) {
+    const prevHloTextProp = this.rightSideProperties.find(
+      (p) => p.property === 'HLO Text',
+    );
+    const hadFocusInMiniGraph = this.isFocusInsideMiniGraph();
+    const hadFocusOnBackBtn = this.isFocusOnMiniGraphBackButton();
     this.selectedEventPropertiesDataSource.data = data;
 
     const metrics = data.filter((prop) => prop.hasOwnProperty('occurrences'));
@@ -1232,11 +1575,44 @@ export class TraceViewerContainer
       return orderA - orderB;
     });
     this.rightSideProperties = rightProps;
+    const nextHloTextProp = this.rightSideProperties.find(
+      (p) => p.property === 'HLO Text',
+    );
+    if (
+      Boolean(prevHloTextProp) !== Boolean(nextHloTextProp) ||
+      prevHloTextProp?.value !== nextHloTextProp?.value
+    ) {
+      // Switching or remounting the mini graph outlet destroys the `<svg>`
+      // without firing `mouseleave` or `blur`.
+      this.clearMiniGraphHighlight();
+      if (hadFocusInMiniGraph && this.miniGraph) {
+        if (this.pendingMiniGraphFocusBackButton) {
+          // Let `ngOnChanges` -> `updateMiniGraph()` ->
+          // `syncMiniGraphKeyboardFocus()` consume the pending Back-button
+          // focus restore after `miniGraphFocusRestoreSeq` is bumped.
+        } else if (hadFocusOnBackBtn && this.canGoBackMiniGraph) {
+          this.scheduleMiniGraphBackButtonFocusRestore();
+        } else {
+          const prevCenterName = this.miniGraph.nodes.find(
+            (n) => n.role === 'selected',
+          )?.name;
+          const expectedEventId = this.lastMiniGraphSelectedEventId;
+          this.scheduleMiniGraphFocusRestore(
+            prevCenterName,
+            expectedEventId,
+            (graph) =>
+              graph.nodes.find((n) => this.isActiveMiniGraphNode(n)) ??
+              graph.nodes.find((n) => n.role === 'selected'),
+          );
+        }
+      }
+    }
   }
 
   isHloTextCollapsed = true;
   isStackTraceCollapsed = true;
   miniGraph?: HloMiniGraph;
+  isDarkTheme = false;
   selectedEventIndex = -1;
   private selectedEventPresentInTimeline = true;
   private resolvedOperandNames?: ReadonlySet<string>;
@@ -1264,35 +1640,606 @@ export class TraceViewerContainer
     return this.rightSideProperties.some((p) => p.property === 'HLO Text');
   }
 
-  onMiniGraphNodeClick(node: HloMiniGraphNode): void {
+  /** The feature whose highlight the timeline shows, if it shows one. */
+  private temporaryHighlightSource?: TemporaryHighlightSource;
+
+  /**
+   * Highlights `targets` on the timeline for `source`, in place of what any
+   * feature highlighted before, until `source` clears them. This only draws:
+   * it does not select or navigate, and a target that is out of view stays out
+   * of view. To be called when an item is entered or focused, not on every
+   * mouse move.
+   */
+  setTemporaryHighlight(
+    source: TemporaryHighlightSource,
+    targets: readonly TemporaryHighlightTarget[],
+  ): void {
+    if (targets.length === 0) {
+      this.clearTemporaryHighlight(source);
+      return;
+    }
+    this.temporaryHighlightSource = source;
+    this.traceViewerModule?.SetTemporaryHighlight?.(targets);
+  }
+
+  /**
+   * Removes the highlight that `source` set. Does nothing if another feature
+   * has replaced it since, so that leaving an item of one feature late does
+   * not remove the highlight of another. A removed element gets no
+   * `mouseleave`, so a feature also has to call this when its hovered item
+   * goes away.
+   */
+  clearTemporaryHighlight(source: TemporaryHighlightSource): void {
+    if (this.temporaryHighlightSource === source) {
+      this.resetTemporaryHighlight();
+    }
+  }
+
+  /** Removes the highlight of whichever feature set it. */
+  private resetTemporaryHighlight(): void {
+    this.temporaryHighlightSource = undefined;
+    this.traceViewerModule?.ClearTemporaryHighlight?.();
+  }
+
+  private static readonly MAX_MINI_GRAPH_NAV_HISTORY = 50;
+  private readonly miniGraphNavHistory: MiniGraphNavHistoryEntry[] = [];
+  private lastSelectedEventIdentity?: MiniGraphEventIdentity;
+  private miniGraphHopInFlight = false;
+  miniGraphHistoryStatus = '';
+
+  get canGoBackMiniGraph(): boolean {
+    return this.miniGraphNavHistory.length > 0;
+  }
+
+  private clearMiniGraphNavHistory(): void {
+    this.miniGraphNavHistory.length = 0;
+    this.miniGraphHopInFlight = false;
+    this.miniGraphHistoryStatus = '';
+    this.pendingMiniGraphFocusTargetName = undefined;
+    this.pendingMiniGraphFocusBackButton = false;
+    ++this.miniGraphFocusRestoreSeq;
+  }
+
+  private pushMiniGraphNavHistory(entry: MiniGraphNavHistoryEntry): void {
+    this.miniGraphNavHistory.push(entry);
+    if (
+      this.miniGraphNavHistory.length >
+      TraceViewerContainer.MAX_MINI_GRAPH_NAV_HISTORY
+    ) {
+      this.miniGraphNavHistory.shift();
+    }
+  }
+
+  /**
+   * Runs a synchronous mini-graph navigation call while guarding
+   * `miniGraphNavHistory` from being cleared by the resulting `eventselected`
+   * callback.
+   */
+  private runMiniGraphHop<T>(navigate: () => T): T {
+    this.miniGraphHopInFlight = true;
+    try {
+      return navigate();
+    } finally {
+      this.miniGraphHopInFlight = false;
+    }
+  }
+
+  onMiniGraphBackClick(): void {
+    const restoreFocus = this.isFocusInsideMiniGraph();
+    const prev = this.miniGraphNavHistory.pop();
+    if (!prev) {
+      return;
+    }
+    this.miniGraphHistoryStatus = '';
+    const revealByIdentity = this.traceViewerModule?.RevealEventByIdentity;
+    if (!revealByIdentity) {
+      this.miniGraphHistoryStatus = 'Previous event unavailable';
+      this.restoreMiniGraphFocusAfterBackFailure(restoreFocus);
+      return;
+    }
+    const status = this.runMiniGraphHop(() =>
+      revealByIdentity(
+        prev.name,
+        prev.startUs,
+        prev.durationUs,
+        prev.pid,
+        prev.trackName,
+      ),
+    );
+    if (status === 'found') {
+      // Only move focus to the hopped center node when the Back button is
+      // disappearing (`!canGoBackMiniGraph`); when more history remains,
+      // preserve or restore focus on the Back button so repeated Enter presses
+      // keep stepping back even if `HLO Text` or `miniGraph` remounts it.
+      if (restoreFocus && !this.canGoBackMiniGraph) {
+        this.pendingMiniGraphFocusTargetName = prev.focusOpName;
+        this.pendingMiniGraphFocusBackButton = false;
+      } else if (restoreFocus && this.canGoBackMiniGraph) {
+        this.pendingMiniGraphFocusTargetName = undefined;
+        this.pendingMiniGraphFocusBackButton = true;
+      } else {
+        this.pendingMiniGraphFocusTargetName = undefined;
+        this.pendingMiniGraphFocusBackButton = false;
+      }
+      return;
+    }
+    this.pendingMiniGraphFocusTargetName = undefined;
+    this.pendingMiniGraphFocusBackButton = false;
+    this.miniGraphHistoryStatus =
+      status === 'ambiguous'
+        ? 'Previous event is ambiguous in loaded trace'
+        : 'Previous event not in loaded trace';
+    this.restoreMiniGraphFocusAfterBackFailure(restoreFocus);
+  }
+
+  private restoreMiniGraphFocusAfterBackFailure(restoreFocus: boolean): void {
+    if (restoreFocus && !this.canGoBackMiniGraph && this.miniGraph) {
+      const center = this.miniGraph.nodes.find((n) => n.role === 'selected');
+      if (center) {
+        this.setActiveMiniGraphNode(center);
+        this.cdRef.detectChanges();
+        this.focusMiniGraphNode(center);
+        return;
+      }
+    }
+    this.cdRef.markForCheck();
+  }
+
+  onMiniGraphNodeClick(node: HloMiniGraphNode, fromKeyboard = false): void {
     if (!node.clickable) {
       return;
     }
-    if (node.role === 'operand') {
-      this.traceViewerModule?.SelectAdjacentEvent?.(node.name, true);
-    } else if (node.role === 'consumer') {
-      this.traceViewerModule?.SelectAdjacentEvent?.(node.name, false);
+    this.setActiveMiniGraphNode(node);
+    this.miniGraphHistoryStatus = '';
+    if (node.role === 'overflow') {
+      const side = node.overflowSide;
+      if (side) {
+        const restoreFocus = fromKeyboard && this.isFocusInsideMiniGraph();
+        this.expandedMiniGraphSides.add(side);
+        this.updateMiniGraph();
+        if (restoreFocus && this.miniGraph) {
+          const sideNodes = this.miniGraph.nodes.filter((n) => n.role === side);
+          const focusTarget =
+            sideNodes[DEFAULT_MINI_GRAPH_MAX_NEIGHBORS] ??
+            this.miniGraph.nodes.find(
+              (n) => n.role === 'overflow' && n.overflowSide === side,
+            ) ??
+            this.miniGraph.nodes.find((n) => n.role === 'selected');
+          if (focusTarget) {
+            this.setActiveMiniGraphNode(focusTarget);
+            this.cdRef.detectChanges();
+            this.focusMiniGraphNode(focusTarget);
+          } else {
+            this.cdRef.markForCheck();
+          }
+        } else {
+          this.cdRef.markForCheck();
+        }
+      }
+      return;
+    }
+    if (node.role === 'operand' || node.role === 'consumer') {
+      this.pendingMiniGraphFocusBackButton = false;
+      if (fromKeyboard && this.isFocusInsideMiniGraph()) {
+        this.pendingMiniGraphFocusTargetName = node.name;
+      } else {
+        this.pendingMiniGraphFocusTargetName = undefined;
+      }
+      const prevIdentity = this.lastSelectedEventIdentity;
+      const centerName = this.miniGraph?.nodes.find(
+        (n) => n.role === 'selected',
+      )?.name;
+      const selected = this.runMiniGraphHop(() =>
+        this.captureSelection(() => {
+          this.traceViewerModule?.SelectAdjacentEvent?.(
+            node.name,
+            node.role === 'operand',
+          );
+        }),
+      );
+      if (
+        selected !== undefined &&
+        selected.eventIndex !== -1 &&
+        selected.isCounter !== true
+      ) {
+        if (prevIdentity) {
+          this.pushMiniGraphNavHistory({
+            ...prevIdentity,
+            focusOpName: centerName,
+          });
+        }
+      } else {
+        // SelectAdjacentEvent did not synchronously select a new event (e.g.
+        // op not found); do not push or evict existing history entries.
+        this.pendingMiniGraphFocusTargetName = undefined;
+      }
     } else if (node.role === 'selected' && this.selectedEventIndex >= 0) {
-      this.traceViewerModule?.application
-        ?.instance()
-        ?.selectEvent?.(this.selectedEventIndex);
+      this.pendingMiniGraphFocusTargetName = undefined;
+      this.pendingMiniGraphFocusBackButton = false;
+      this.runMiniGraphHop(() => {
+        this.traceViewerModule?.application
+          ?.instance()
+          ?.revealEvent?.(this.selectedEventIndex);
+      });
     }
   }
 
   onMiniGraphNodeKeydown(event: Event, node: HloMiniGraphNode): void {
-    if (!node.clickable) {
+    if (
+      !(event instanceof KeyboardEvent) ||
+      event.isComposing ||
+      event.altKey ||
+      event.ctrlKey ||
+      event.metaKey ||
+      event.shiftKey
+    ) {
       return;
     }
-    event.preventDefault();
-    this.onMiniGraphNodeClick(node);
+    const key = event.key;
+    if (key === 'Enter' || key === ' ' || key === 'Spacebar') {
+      event.preventDefault();
+      event.stopPropagation();
+      if (event.repeat || !node.clickable) {
+        return;
+      }
+      this.onMiniGraphNodeClick(node, /*fromKeyboard=*/ true);
+      return;
+    }
+    if (
+      key === 'ArrowUp' ||
+      key === 'ArrowDown' ||
+      key === 'ArrowLeft' ||
+      key === 'ArrowRight' ||
+      key === 'Home' ||
+      key === 'End'
+    ) {
+      // Align with `HasFocusedArrowKeyWidget()` in `input_handler.cc`:
+      // mouse-focused nodes without `:focus-visible` leave arrow keys to the
+      // timeline so panning continues to work after clicking a persistent node.
+      if (
+        key !== 'Home' &&
+        key !== 'End' &&
+        event.target instanceof Element &&
+        !event.target.matches(':focus-visible')
+      ) {
+        return;
+      }
+      event.preventDefault();
+      event.stopPropagation();
+      const target = this.findAdjacentMiniGraphNode(node, key);
+      if (target) {
+        this.focusMiniGraphNode(target);
+      }
+    }
+  }
+
+  /** Active node holding the roving tabindex in the graph (avoid per-CD string allocs). */
+  private activeMiniGraphNodeRole?: HloMiniGraphNodeRole;
+  private activeMiniGraphNodeName?: string;
+  /**
+   * Target op name awaiting focus restore after activating an operand/consumer
+   * node or pressing Back while focus is inside the mini graph.
+   */
+  private pendingMiniGraphFocusTargetName?: string;
+  /** Last `getSelectedEventId(selectedEvent)` committed to `miniGraph`. */
+  private lastMiniGraphSelectedEventId?: string;
+  /** Monotonic generation counter that invalidates stale queued focus restores. */
+  private miniGraphFocusRestoreSeq = 0;
+  /**
+   * True after a Back hop with remaining history so focus returns to the Back
+   * button if `HLO Text` or a transient `undefined` `miniGraph` remounts it.
+   */
+  private pendingMiniGraphFocusBackButton = false;
+  /** Mini graph columns whose `+N more` overflow node has been expanded. */
+  private readonly expandedMiniGraphSides = new Set<'operand' | 'consumer'>();
+
+  getMiniGraphNodeTabIndex(node: HloMiniGraphNode): number {
+    if (!this.miniGraph) {
+      return -1;
+    }
+    if (this.activeMiniGraphNodeRole !== undefined) {
+      return this.isActiveMiniGraphNode(node) ? 0 : -1;
+    }
+    return node.role === 'selected' ? 0 : -1;
+  }
+
+  private isActiveMiniGraphNode(
+    node: Pick<HloMiniGraphNode, 'role' | 'name'>,
+  ): boolean {
+    return (
+      this.activeMiniGraphNodeRole === node.role &&
+      this.activeMiniGraphNodeName === node.name
+    );
+  }
+
+  private setActiveMiniGraphNode(
+    node: Pick<HloMiniGraphNode, 'role' | 'name'> | undefined,
+  ): void {
+    this.activeMiniGraphNodeRole = node?.role;
+    this.activeMiniGraphNodeName = node?.name;
+  }
+  private getMiniGraphElement(): HTMLElement | null {
+    // Keep the `.hlo-mini-graph-section` selector in sync with
+    // `HasFocusedArrowKeyWidget()` in `trace_viewer_v2/input_handler.cc`.
+    return this.el.nativeElement.querySelector(
+      '.hlo-mini-graph-section',
+    ) as HTMLElement | null;
+  }
+
+  private isFocusInsideMiniGraph(): boolean {
+    const active = document.activeElement;
+    const graphEl = this.getMiniGraphElement();
+    return active !== null && graphEl !== null && graphEl.contains(active);
+  }
+
+  private isFocusOnMiniGraphBackButton(): boolean {
+    const active = document.activeElement;
+    const graphEl = this.getMiniGraphElement();
+    return (
+      active instanceof HTMLElement &&
+      graphEl !== null &&
+      graphEl.contains(active) &&
+      active.classList.contains('hlo-mini-graph-back-btn')
+    );
+  }
+
+  private focusMiniGraphBackButton(): boolean {
+    const btn = this.getMiniGraphElement()?.querySelector(
+      '.hlo-mini-graph-back-btn',
+    );
+    if (btn instanceof HTMLElement) {
+      btn.focus();
+      return true;
+    }
+    return false;
+  }
+
+  /**
+   * Returns true if focus is inside the mini graph or fell back to
+   * `document.body` (which happens when Angular destroys the focused `<g>`
+   * element while re-rendering a hopped graph).
+   */
+  private isFocusInsideMiniGraphOrBody(): boolean {
+    const active = document.activeElement;
+    return (
+      active === null ||
+      active === document.body ||
+      this.isFocusInsideMiniGraph()
+    );
+  }
+
+  private findAdjacentMiniGraphNode(
+    current: HloMiniGraphNode,
+    key: string,
+  ): HloMiniGraphNode | undefined {
+    const nodes = this.miniGraph?.nodes;
+    if (!nodes?.length) return undefined;
+    const currentKey = miniGraphNodeKey(current);
+    const columns = [
+      nodes.filter(
+        (n) =>
+          n.role === 'operand' ||
+          (n.role === 'overflow' && n.overflowSide === 'operand'),
+      ),
+      nodes.filter((n) => n.role === 'selected'),
+      nodes.filter(
+        (n) =>
+          n.role === 'consumer' ||
+          (n.role === 'overflow' && n.overflowSide === 'consumer'),
+      ),
+    ].filter((col) => col.length > 0);
+    const colIdx = columns.findIndex((col) =>
+      col.some((n) => miniGraphNodeKey(n) === currentKey),
+    );
+    if (colIdx === -1) return undefined;
+    const col = columns[colIdx];
+    const rowIdx = col.findIndex((n) => miniGraphNodeKey(n) === currentKey);
+    if (key === 'ArrowUp') return col[Math.max(0, rowIdx - 1)];
+    if (key === 'ArrowDown') return col[Math.min(col.length - 1, rowIdx + 1)];
+    if (key === 'Home') return col[0];
+    if (key === 'End') return col[col.length - 1];
+    const nextCol = columns[key === 'ArrowLeft' ? colIdx - 1 : colIdx + 1];
+    if (!nextCol) return undefined;
+    return nextCol.reduce((best, item) =>
+      Math.abs(item.y - current.y) < Math.abs(best.y - current.y) ? item : best,
+    );
+  }
+
+  private focusMiniGraphNode(node: HloMiniGraphNode): void {
+    const graphEl = this.getMiniGraphElement();
+    if (!graphEl) return;
+    const els = graphEl.querySelectorAll(
+      '.mini-graph-node-group',
+    ) as NodeListOf<SVGGElement>;
+    for (const el of Array.from(els)) {
+      if (
+        el.getAttribute('data-role') === node.role &&
+        el.getAttribute('data-name') === node.name
+      ) {
+        this.setActiveMiniGraphNode(node);
+        this.cdRef.markForCheck();
+        el.focus();
+        break;
+      }
+    }
+  }
+
+  private scheduleMiniGraphBackButtonFocusRestore(): void {
+    const seq = ++this.miniGraphFocusRestoreSeq;
+    queueMicrotask(() => {
+      if (
+        seq === this.miniGraphFocusRestoreSeq &&
+        this.miniGraph &&
+        this.canGoBackMiniGraph &&
+        this.isFocusInsideMiniGraphOrBody()
+      ) {
+        this.focusMiniGraphBackButton();
+      }
+    });
+  }
+
+  private scheduleMiniGraphFocusRestore(
+    expectedCenterName: string | undefined,
+    expectedEventId: string | undefined,
+    resolveTarget: (graph: HloMiniGraph) => HloMiniGraphNode | undefined,
+  ): void {
+    const seq = ++this.miniGraphFocusRestoreSeq;
+    queueMicrotask(() => {
+      if (
+        seq !== this.miniGraphFocusRestoreSeq ||
+        !this.miniGraph ||
+        !this.isFocusInsideMiniGraphOrBody() ||
+        this.lastMiniGraphSelectedEventId !== expectedEventId ||
+        this.miniGraph.nodes.find((n) => n.role === 'selected')?.name !==
+          expectedCenterName
+      ) {
+        return;
+      }
+      const target = resolveTarget(this.miniGraph);
+      if (target) {
+        this.focusMiniGraphNode(target);
+      }
+    });
+  }
+
+  /**
+   * The mini graph nodes under the pointer and with the keyboard focus. The
+   * timeline highlights the event of the hovered one, or else of the focused
+   * one.
+   */
+  private hoveredMiniGraphNode?: HloMiniGraphNode;
+  private focusedMiniGraphNode?: HloMiniGraphNode;
+
+  /** Called without a node when the pointer leaves the node it was over. */
+  onMiniGraphNodeHover(node?: HloMiniGraphNode): void {
+    this.hoveredMiniGraphNode = node;
+    if (
+      node === undefined &&
+      this.temporaryHighlightSource !== undefined &&
+      this.temporaryHighlightSource !== 'mini_graph'
+    ) {
+      return;
+    }
+    this.highlightMiniGraphNodeEvent();
+  }
+
+  /** Called without a node when the focused node loses the focus. */
+  onMiniGraphNodeFocus(node?: HloMiniGraphNode, event?: FocusEvent): void {
+    if (node) {
+      this.setActiveMiniGraphNode(node);
+    }
+    const isFocusVisible =
+      node !== undefined &&
+      (!(event?.target instanceof Element) ||
+        event.target.matches(':focus-visible'));
+    this.focusedMiniGraphNode = isFocusVisible ? node : undefined;
+    if (
+      node === undefined &&
+      this.temporaryHighlightSource !== undefined &&
+      this.temporaryHighlightSource !== 'mini_graph'
+    ) {
+      return;
+    }
+    this.highlightMiniGraphNodeEvent();
+  }
+
+  /**
+   * Clears mini graph hover/focus tracking and removes any `'mini_graph'`
+   * timeline highlight (used when the graph is hidden, remounted, or reset
+   * without firing `mouseleave` or `blur`).
+   */
+  private clearMiniGraphHighlight(): void {
+    ++this.miniGraphFocusRestoreSeq;
+    this.hoveredMiniGraphNode = undefined;
+    this.focusedMiniGraphNode = undefined;
+    this.clearTemporaryHighlight('mini_graph');
+  }
+
+  /**
+   * Highlights on the timeline the event that a click on the hovered or
+   * focused mini graph node would select, so that the user can see where it is
+   * before going there.
+   */
+  private highlightMiniGraphNodeEvent(): void {
+    const node = this.hoveredMiniGraphNode ?? this.focusedMiniGraphNode;
+    if (!node?.clickable || node.role === 'overflow') {
+      this.clearTemporaryHighlight('mini_graph');
+      return;
+    }
+    const highlighted =
+      node.role === 'selected'
+        ? this.traceViewerModule?.SetTemporaryHighlightSelectedEvent?.()
+        : this.traceViewerModule?.SetTemporaryHighlightAdjacentEvent?.(
+            node.name,
+            node.role === 'operand',
+          );
+    // Either call replaces the highlight of any feature, and removes it if
+    // the node has no event after all.
+    this.temporaryHighlightSource = highlighted ? 'mini_graph' : undefined;
+  }
+
+  /** Returns the node of the current mini graph that stands for `node`. */
+  private findMiniGraphNode(
+    node: HloMiniGraphNode | undefined,
+  ): HloMiniGraphNode | undefined {
+    return this.miniGraph?.nodes.find(
+      (other) => other.role === node?.role && other.name === node?.name,
+    );
   }
 
   trackByMiniGraphNode(index: number, node: HloMiniGraphNode): string {
-    return `${node.role}:${node.name}`;
+    return miniGraphNodeKey(node);
   }
 
   trackByMiniGraphEdge(index: number, edge: HloMiniGraphEdge): string {
     return edge.id;
+  }
+
+  /**
+   * Maintains the roving tabindex and restores focus to the hopped center node
+   * once Angular finishes rendering the updated `<g>` elements.
+   */
+  private syncMiniGraphKeyboardFocus(): void {
+    const center = this.miniGraph?.nodes.find((n) => n.role === 'selected');
+    const hasActiveNode =
+      this.activeMiniGraphNodeRole !== undefined &&
+      this.miniGraph?.nodes.some((n) => this.isActiveMiniGraphNode(n)) === true;
+    if (!hasActiveNode) {
+      this.setActiveMiniGraphNode(center);
+    }
+    if (this.pendingMiniGraphFocusBackButton) {
+      if (!this.canGoBackMiniGraph || !this.isFocusInsideMiniGraphOrBody()) {
+        this.pendingMiniGraphFocusBackButton = false;
+      } else if (this.miniGraph) {
+        this.pendingMiniGraphFocusBackButton = false;
+        this.scheduleMiniGraphBackButtonFocusRestore();
+        return;
+      }
+    }
+    if (this.pendingMiniGraphFocusTargetName === undefined) {
+      return;
+    }
+    if (!this.isFocusInsideMiniGraphOrBody()) {
+      this.pendingMiniGraphFocusTargetName = undefined;
+      return;
+    }
+    if (!center || center.name !== this.pendingMiniGraphFocusTargetName) {
+      return;
+    }
+    this.pendingMiniGraphFocusTargetName = undefined;
+    this.setActiveMiniGraphNode(center);
+    // Defer focusing until Angular commits the new SVG `<g>` elements.
+    this.scheduleMiniGraphFocusRestore(
+      center.name,
+      this.lastMiniGraphSelectedEventId,
+      (graph) => graph.nodes.find((n) => n.role === 'selected'),
+    );
+  }
+
+  private miniGraphMaxNeighbors(side: 'operand' | 'consumer'): number {
+    return this.expandedMiniGraphSides.has(side)
+      ? EXPANDED_MINI_GRAPH_MAX_NEIGHBORS
+      : DEFAULT_MINI_GRAPH_MAX_NEIGHBORS;
   }
 
   private updateMiniGraph(): void {
@@ -1305,8 +2252,30 @@ export class TraceViewerContainer
           selectedClickable: this.selectedEventPresentInTimeline,
           clickableOperandNames: this.resolvedOperandNames,
           clickableConsumerNames: this.resolvedConsumerNames,
+          maxOperands: this.miniGraphMaxNeighbors('operand'),
+          maxConsumers: this.miniGraphMaxNeighbors('consumer'),
         })
       : undefined;
+    const hadMiniGraphTarget =
+      this.hoveredMiniGraphNode !== undefined ||
+      this.focusedMiniGraphNode !== undefined;
+    // A node that the new graph no longer has got no `mouseleave` or `blur`.
+    // One that it still has may now stand for another event.
+    this.hoveredMiniGraphNode = this.findMiniGraphNode(
+      this.hoveredMiniGraphNode,
+    );
+    const focused = this.findMiniGraphNode(this.focusedMiniGraphNode);
+    this.focusedMiniGraphNode = focused?.clickable ? focused : undefined;
+    this.syncMiniGraphKeyboardFocus();
+    if (
+      (hadMiniGraphTarget ||
+        this.hoveredMiniGraphNode !== undefined ||
+        this.focusedMiniGraphNode !== undefined) &&
+      (this.temporaryHighlightSource === undefined ||
+        this.temporaryHighlightSource === 'mini_graph')
+    ) {
+      this.highlightMiniGraphNodeEvent();
+    }
   }
 
   getPropPreview(prop: SelectedEventProperty): string {
@@ -1512,76 +2481,151 @@ export class TraceViewerContainer
   /**
    * Selects the timeline event with the given name and time and brings it into
    * view. The event is identified by name and time, not by index, because its
-   * index changes when trace data is reloaded.
+   * index changes when trace data is reloaded. Returns whether it was found.
    */
   revealEvent(
     event: Pick<FlowEventDetail, 'name' | 'startUs' | 'durationUs'>,
-  ): void {
-    this.traceViewerModule?.application
-      ?.instance()
-      ?.revealEvent?.(-1, event.name, event.startUs, event.durationUs);
+  ): boolean {
+    const selected = this.captureSelection(() => {
+      this.traceViewerModule?.application
+        ?.instance()
+        ?.revealEvent?.(-1, event.name, event.startUs, event.durationUs);
+    });
+    return selected !== undefined && selected.eventIndex !== -1;
+  }
+
+  /**
+   * Runs `navigate` and returns the selection that it made, if any. The
+   * timeline reports a selection before `navigate` returns.
+   */
+  private captureSelection(
+    navigate: () => void,
+  ): EntrySelectedEventDetail | undefined {
+    let selected: EntrySelectedEventDetail | undefined;
+    const listener = (e: Event) => {
+      if (isEntrySelectedEvent(e)) selected = e.detail;
+    };
+    window.addEventListener(EVENT_SELECTED_EVENT_NAME, listener);
+    try {
+      navigate();
+    } finally {
+      window.removeEventListener(EVENT_SELECTED_EVENT_NAME, listener);
+    }
+    return selected;
+  }
+
+  /** Highlights an annotation without moving the timeline to it. */
+  protected onPreviewAnnotation(anchor: AnnotationAnchor | undefined): void {
+    if (anchor) {
+      this.setTemporaryHighlight('annotation', toHighlightTargets(anchor));
+    } else {
+      this.clearTemporaryHighlight('annotation');
+    }
+  }
+
+  /** How the last annotation located from the Annotations panel was handled. */
+  protected locateOutcome?: LocateOutcome;
+
+  private locateEvent(event: CommentAnchorEvent): LocateOutcome {
+    // The process and track tell apart events with the same name and time.
+    const status = this.traceViewerModule?.RevealEventByIdentity?.(
+      event.name,
+      event.startUs,
+      event.durationUs,
+      event.pid ?? -1,
+      event.trackName ?? '',
+    );
+    // Fall back to the legacy 4-arg reveal only when an older or stubbed module
+    // omits `RevealEventByIdentity`; live WASM always binds it and never falls
+    // back to name/time-only matching on `'ambiguous'` or `'not_found'`.
+    const found =
+      status === undefined ? this.revealEvent(event) : status === 'found';
+    if (found) return 'exact';
+    return this.locateTime(event.startUs, event.startUs + event.durationUs);
+  }
+
+  /** Returns whether `[startUs, endUs]` overlaps the loaded trace bounds. */
+  private isInDataTimeRange(startUs: number, endUs: number): boolean {
+    const app = this.traceViewerModule?.application?.instance?.();
+    if (!app) return false;
+    if (!app.getDataTimeRange) return true;
+    const range = app.getDataTimeRange();
+    return range !== undefined && endUs >= range[0] && startUs <= range[1];
+  }
+
+  /** Shows the time of an anchor that is not in the loaded trace data. */
+  private locateTime(startUs: number, endUs: number): LocateOutcome {
+    const app = this.traceViewerModule?.application?.instance();
+    if (!app || !this.isInDataTimeRange(startUs, endUs)) return 'not_found';
+    if (app.focusTimeRange) {
+      app.focusTimeRange(startUs, endUs);
+    } else {
+      const halfWindow = 500;
+      app.setVisibleRange?.(startUs - halfWindow, endUs + halfWindow);
+    }
+    return 'time_fallback';
   }
 
   /** Navigates the timeline to the target described by `anchor`. */
-  locateAnnotation(anchor: AnnotationAnchor): void {
+  locateAnnotation(anchor: AnnotationAnchor): LocateOutcome {
     switch (anchor.kind) {
       case 'event':
-        this.revealEvent(anchor.event);
-        return;
+        return this.locateEvent(anchor.event);
       case 'flow':
-        this.revealEvent(
+        return this.locateEvent(
           anchor.direction === 'incoming' ? anchor.fromEvent : anchor.toEvent,
         );
-        return;
       case 'detail_field':
-        this.revealEvent(anchor.event);
-        return;
+        return this.locateEvent(anchor.event);
       case 'view': {
         const start = Math.min(anchor.startUs, anchor.endUs);
         const end = Math.max(anchor.startUs, anchor.endUs);
+        if (!this.isInDataTimeRange(start, end)) return 'not_found';
         const app = this.traceViewerModule?.application?.instance?.();
         if (app?.showTimeRange) {
           app.showTimeRange(start, end);
         } else {
           app?.setVisibleRange?.(start, end);
         }
-        return;
+        return 'exact';
       }
       case 'time_range':
       case 'region': {
+        const start = Math.min(anchor.startUs, anchor.endUs);
+        const end = Math.max(anchor.startUs, anchor.endUs);
+        if (!this.isInDataTimeRange(start, end)) return 'not_found';
         this.traceViewerModule?.application
           ?.instance()
           ?.focusTimeRange?.(anchor.startUs, anchor.endUs);
-        return;
+        return 'exact';
       }
       case 'bookmark': {
+        if (!this.isInDataTimeRange(anchor.timeUs, anchor.timeUs)) {
+          return 'not_found';
+        }
         this.traceViewerModule?.application
           ?.instance()
           ?.focusTimeRange?.(anchor.timeUs, anchor.timeUs);
-        return;
+        return 'exact';
       }
       case 'counter': {
-        const app = this.traceViewerModule?.application?.instance();
-        const revealed =
-          app?.revealCounterSample !== undefined
-            ? app.revealCounterSample(
+        let revealed = false;
+        const selected = this.captureSelection(() => {
+          revealed =
+            this.traceViewerModule?.application
+              ?.instance()
+              ?.revealCounterSample?.(
                 anchor.name,
                 anchor.timeUs,
                 anchor.pid ?? -1,
-              )
-            : false;
-        if (!revealed) {
-          if (app?.focusTimeRange !== undefined) {
-            app.focusTimeRange(anchor.timeUs, anchor.timeUs);
-          } else {
-            const halfWindow = 500;
-            app?.setVisibleRange?.(
-              anchor.timeUs - halfWindow,
-              anchor.timeUs + halfWindow,
-            );
-          }
-        }
-        return;
+              ) ?? false;
+        });
+        if (!revealed) return this.locateTime(anchor.timeUs, anchor.timeUs);
+        // The timeline selects the nearest sample when the original one is not
+        // loaded. It selects nothing yet if it has to load the sample first.
+        const isOriginalSample =
+          !selected || Math.abs(selected.startUs - anchor.timeUs) < 1;
+        return isOriginalSample ? 'exact' : 'time_fallback';
       }
       default: {
         const exhaustive: never = anchor;
@@ -1620,12 +2664,19 @@ export class TraceViewerContainer
     app.setBookmarkLabels?.(bookmarkTimes, bookmarkLabels);
   }
 
-  protected commitCanvasLabelEdit(): void {
+  protected commitCanvasLabelEdit(options?: {
+    readonly keepOpenOnFailure?: boolean;
+  }): void {
+    const keepOpenOnFailure = options?.keepOpenOnFailure ?? false;
     this.clearCanvasLabelEditorFocusTimer();
     const editor = this.canvasLabelEditor;
     if (!editor) return;
     this.canvasLabelEditor = null;
-    if (this.rightSidePanelEnabled && this.commentsSessionId) {
+    if (
+      this.rightSidePanelEnabled &&
+      this.commentsSessionId &&
+      this.isCanvasAnchorActiveFn(editor.anchor)
+    ) {
       const result = updateCanvasAnnotationNoteWithResult(
         this.commentsSessionId,
         editor.anchor,
@@ -1643,7 +2694,9 @@ export class TraceViewerContainer
             /* saveFailed= */ true,
           );
         }
-        this.canvasLabelEditor = {...editor, saveFailed: true};
+        if (keepOpenOnFailure) {
+          this.canvasLabelEditor = {...editor, saveFailed: true};
+        }
         this.cdRef.markForCheck();
         return;
       }
@@ -1677,7 +2730,7 @@ export class TraceViewerContainer
     if (event.key === 'Enter' && !event.shiftKey) {
       event.preventDefault();
       event.stopPropagation();
-      this.commitCanvasLabelEdit();
+      this.commitCanvasLabelEdit({keepOpenOnFailure: true});
     } else if (event.key === 'Escape') {
       event.preventDefault();
       event.stopPropagation();
@@ -1689,10 +2742,36 @@ export class TraceViewerContainer
     return this.rightSidePanelEnabled && Boolean(this.commentsSessionId);
   }
 
+  /**
+   * Returns whether Annotations panel mutations may synchronize with the v2
+   * canvas and unified undo stack.
+   *
+   * After `commentsSessionId` changes, `ngOnChanges` clears
+   * `restoredAnnotationsSessionId` while the canvas still displays the outgoing
+   * session's overlays until `restoreCanvasAnnotations()` runs on the next
+   * `IDLE`/`STREAMING_DATA` update. Both guards are required:
+   * `!canvasShowsPreviousSession` blocks writes while an outgoing trace canvas
+   * is still mounted, and `restoredAnnotationsSessionId === commentsSessionId`
+   * blocks writes until overlays for the active session have been restored.
+   * Canvas-side listeners (`selectedTimeRangesChangedEventListener`,
+   * `bookmarksChangedEventListener`) intentionally check only
+   * `!canvasShowsPreviousSession` (and gate persistence in
+   * `recordCanvasOverlaySync`) so canvas-only undo keeps working when the right
+   * side panel is disabled.
+   */
+  private get canSyncAnnotationsWithCanvas(): boolean {
+    return (
+      this.isAnnotationsStorageActive &&
+      !this.canvasShowsPreviousSession &&
+      this.restoredAnnotationsSessionId === this.commentsSessionId
+    );
+  }
+
   private resetTraceUndoState(): void {
     this.traceUndoStack.clear();
     this.currentCanvasRanges = [];
     this.currentCanvasBookmarks = [];
+    this.refreshMinimapAnnotationMarkers();
   }
 
   private applySavedAnnotationThreads(
@@ -1706,6 +2785,7 @@ export class TraceViewerContainer
     }
     this.setOpenCommentCount(threads.filter((c) => !c.resolved).length);
     this.syncCanvasAnnotationLabels(threads);
+    this.refreshMinimapAnnotationMarkers(threads, /* persisted= */ !saveFailed);
     this.cdRef.markForCheck();
   }
 
@@ -1731,6 +2811,7 @@ export class TraceViewerContainer
 
   /** Removes the matching canvas primitive when deleted from the Annotations panel. */
   onDeleteAnnotation(anchor: AnnotationAnchor): void {
+    if (!this.canSyncAnnotationsWithCanvas) return;
     const app = this.traceViewerModule?.application?.instance();
     if (!app) return;
     this.withCanvasSyncSuppressed(() => {
@@ -1744,7 +2825,12 @@ export class TraceViewerContainer
 
   /** Records user-initiated Annotations panel edits in the unified undo stack. */
   onCommentsChanged(event: CommentsChangeEvent): void {
-    if (!this.useTraceViewerV2 || !this.isAnnotationsStorageActive) {
+    this.cancelCanvasLabelEdit();
+    if (!this.useTraceViewerV2) return;
+    if (!this.canSyncAnnotationsWithCanvas) {
+      if (this.isAnnotationsStorageActive && !this.canvasShowsPreviousSession) {
+        this.refreshMinimapAnnotationMarkers(event.current, !event.saveFailed);
+      }
       return;
     }
     const before = {
@@ -1758,8 +2844,8 @@ export class TraceViewerContainer
       {...before, threads: event.previous},
       {...after, threads: event.current},
     );
-    this.cancelCanvasLabelEdit();
     this.syncCanvasAnnotationLabels(event.current);
+    this.refreshMinimapAnnotationMarkers(event.current, !event.saveFailed);
   }
 
   private applyTraceUndoRedo(isRedo: boolean): void {
@@ -1774,10 +2860,7 @@ export class TraceViewerContainer
     if (isRedo ? !this.traceUndoStack.canRedo : !this.traceUndoStack.canUndo) {
       return;
     }
-    const currentThreads = this.isAnnotationsStorageActive
-      ? (this.commentsPanel?.currentThreads() ??
-        loadStoredComments(this.commentsSessionId))
-      : [];
+    const currentThreads = this.getCurrentAnnotationThreads();
     const currentSnapshot: TraceUndoSnapshot = {
       ranges: this.currentCanvasRanges,
       bookmarks: this.currentCanvasBookmarks,
@@ -1796,6 +2879,10 @@ export class TraceViewerContainer
       // Restoring canvas primitives can reset their labels without changing
       // any annotation threads or the panel's unsaved state.
       this.syncCanvasAnnotationLabels(currentThreads);
+      this.refreshMinimapAnnotationMarkers(
+        currentThreads,
+        /* persisted= */ false,
+      );
     } else {
       this.applySavedAnnotationThreads(
         snapshot.threads,
@@ -1860,6 +2947,7 @@ export class TraceViewerContainer
     readonly anchor: AnnotationAnchor;
     readonly resolved: boolean;
   }): void {
+    if (!this.canSyncAnnotationsWithCanvas) return;
     const app = this.traceViewerModule?.application?.instance();
     if (!app) return;
     const {anchor, resolved} = event;
@@ -1919,6 +3007,7 @@ export class TraceViewerContainer
     this.currentCanvasBookmarks = normalizeUndoBookmarks(restoredBookmarks);
     this.traceUndoStack.clear();
     this.syncCanvasAnnotationLabels(stored);
+    this.refreshMinimapAnnotationMarkers(stored);
     return true;
   }
   @Input() set rawEvents(data: RawEventItem[] | null | undefined) {
@@ -1929,6 +3018,11 @@ export class TraceViewerContainer
   @Input() rightSidePanelEnabled = false;
   /** Whether to show the one-time onboarding tour for newly enabled features. */
   @Input() enableFeatureOnboarding = false;
+  /**
+   * Temporarily suppresses the onboarding tour overlay (for example, while a
+   * host Settings dialog is open) without unmounting the toolbar tour button.
+   */
+  @Input() suppressFeatureOnboarding = false;
   /** Whether the host can resolve HLO operands and consumers via Graph Viewer. */
   @Input() hloDependencyArrowsAvailable = true;
   /** Whether the host provides a settings dialog step in the tour. */
@@ -2194,6 +3288,7 @@ export class TraceViewerContainer
   private readonly destroyed = new ReplaySubject<void>(1);
   private readonly ngZone = inject(NgZone);
   private readonly el: ElementRef = inject(ElementRef);
+  private readonly commentDraftStore = inject(CommentDraftStore);
 
   constructor() {
     this.search$
@@ -2234,6 +3329,11 @@ export class TraceViewerContainer
     this.enableTimelinePlayer = this.readFeatureFlag('enable_timeline_player');
     this.enableMinimap = this.readFeatureFlag('enable_minimap');
     this.bookmarksEnabled = this.readFeatureFlag('bookmarks');
+    this.syncDarkThemeFromStorage();
+    if (this.isBuiltInMinimapActive) {
+      this.refreshMinimapAnnotationMarkers();
+      this.syncMinimapSelectedIndicator();
+    }
 
     this.handleTimelineRedrawRequest =
       this.handleTimelineRedrawRequest.bind(this);
@@ -2286,6 +3386,10 @@ export class TraceViewerContainer
       this.fullscreenChangeEventListener,
     );
     this.ngZone.runOutsideAngular(() => {
+      window.addEventListener(
+        MINIMAP_UPDATED_EVENT_NAME,
+        this.minimapThemeEventListener,
+      );
       fromEvent(document, 'selectionchange')
         .pipe(takeUntil(this.destroyed))
         .subscribe(() => {
@@ -2345,9 +3449,8 @@ export class TraceViewerContainer
     window.addEventListener('keydown', this.keyDownEventListener);
     if (this.useTraceViewerV2) {
       this.initializeWasm.emit();
-    } else {
-      window.addEventListener('mouseup', this.mouseUpEventListener);
     }
+    this.syncMouseUpListener();
   }
 
   ngOnDestroy() {
@@ -2397,6 +3500,10 @@ export class TraceViewerContainer
       this.datasetResetEventListener,
     );
     window.removeEventListener(
+      MINIMAP_UPDATED_EVENT_NAME,
+      this.minimapThemeEventListener,
+    );
+    window.removeEventListener(
       EDIT_ANNOTATION_LABEL_EVENT_NAME,
       this.editAnnotationLabelEventListener,
     );
@@ -2413,9 +3520,10 @@ export class TraceViewerContainer
       this.selectedEventDependenciesEventListener,
     );
     window.removeEventListener('keydown', this.keyDownEventListener);
-    if (!this.useTraceViewerV2) {
-      window.removeEventListener('mouseup', this.mouseUpEventListener);
-    }
+    window.removeEventListener('mouseup', this.mouseUpEventListener);
+    this.isMouseUpListenerAttached = false;
+    ++this.miniGraphFocusRestoreSeq;
+    this.resetTemporaryHighlight();
     // Unsubscribes all pending subscriptions.
     this.destroyed.next();
     this.destroyed.complete();
@@ -2430,8 +3538,18 @@ export class TraceViewerContainer
       // `currentMouseMode`.
       this.currentMouseMode = loadSavedMouseMode();
     }
+    if (changes['useTraceViewerV2']) {
+      this.syncMouseUpListener();
+    }
     if (changes['traceViewerModule']) {
       this.awaitingLoadAfterDatasetReset = false;
+      // A new WASM module starts without a highlight.
+      this.temporaryHighlightSource = undefined;
+      this.hoveredMiniGraphNode = undefined;
+      this.focusedMiniGraphNode = undefined;
+      this.lastMiniGraphSelectedEventId = undefined;
+      this.lastSelectedEventIdentity = undefined;
+      this.clearMiniGraphNavHistory();
       // A new WASM module starts with an empty view history.
       this.canGoToPreviousView = false;
       this.canGoToNextView = false;
@@ -2476,32 +3594,40 @@ export class TraceViewerContainer
       }
     }
     if (changes['useTraceViewerV2'] && !this.useTraceViewerV2) {
-      if (this.showFeatureOnboarding) {
-        this.hasTriggeredFeatureOnboarding = false;
-      }
-      this.showFeatureOnboarding = false;
-      this.isReplayOnboarding = false;
+      this.pauseFeatureOnboarding();
       this.hasReachedIdle = false;
       this.cancelCanvasLabelEdit();
+      this.clearMiniGraphHighlight();
+      this.resetTemporaryHighlight();
       this.resumeTourAfterSettings = false;
       this.pendingReplayResumeSteps = null;
     } else if (
       changes['enableFeatureOnboarding'] &&
       !this.enableFeatureOnboarding
     ) {
-      // Hosts bind `[enableFeatureOnboarding]="!settingsDialogRef"` while
-      // Settings is open, so keep `resumeTourAfterSettings` intact.
-      if (this.showFeatureOnboarding) {
-        this.hasTriggeredFeatureOnboarding = false;
-      }
-      this.showFeatureOnboarding = false;
-      this.isReplayOnboarding = false;
+      this.pauseFeatureOnboarding();
+      this.resumeTourAfterSettings = false;
+      this.pendingReplayResumeSteps = null;
     } else if (
-      (changes['enableFeatureOnboarding'] && this.enableFeatureOnboarding) ||
+      changes['suppressFeatureOnboarding'] &&
+      this.suppressFeatureOnboarding
+    ) {
+      // Keep `resumeTourAfterSettings` and `pendingReplayResumeSteps` intact
+      // during transient suppression (e.g. while Settings is open).
+      this.pauseFeatureOnboarding();
+    } else if (
+      changes['enableFeatureOnboarding'] ||
+      changes['suppressFeatureOnboarding'] ||
       isEnteringV2 ||
       (arrowsChanged && this.hloDependencyArrowsAvailable)
     ) {
       this.maybeTriggerFeatureOnboarding();
+    }
+    if (
+      (changes['customDrawerOpen'] && this.customDrawerOpen) ||
+      (changes['eventDetailColumns'] && !this.isSingleEventTable())
+    ) {
+      this.clearMiniGraphHighlight();
     }
     const hasRightSidePanel =
       this.rightSidePanelEnabled &&
@@ -2534,6 +3660,18 @@ export class TraceViewerContainer
     if (
       changes['commentsSessionId'] ||
       changes['rightSidePanelEnabled'] ||
+      (changes['activeRightSidePanelTab']?.previousValue === COMMENTS_TAB_ID &&
+        this.activeRightSidePanelTab !== COMMENTS_TAB_ID)
+    ) {
+      this.cachedStoredThreads = undefined;
+    }
+    if (changes['useTraceViewerV2'] || changes['disableMinimap']) {
+      this.refreshMinimapAnnotationMarkers();
+      this.syncMinimapSelectedIndicator();
+    }
+    if (
+      changes['commentsSessionId'] ||
+      changes['rightSidePanelEnabled'] ||
       // While the Comments tab is open, CommentsPanel reports the count,
       // which includes comments that it could not store.
       changes['activeRightSidePanelTab']?.previousValue === COMMENTS_TAB_ID
@@ -2551,6 +3689,7 @@ export class TraceViewerContainer
         this.awaitingLoadAfterDatasetReset = false;
         this.selectedRegionAnchor = null;
         this.resetTraceUndoState();
+        this.commentDraftStore.clear();
       }
       if (
         changes['commentsSessionId'] ||
@@ -2560,6 +3699,8 @@ export class TraceViewerContainer
           this.activeRightSidePanelTab !== COMMENTS_TAB_ID)
       ) {
         this.composerFocusRequest = 0;
+        this.locateOutcome = undefined;
+        this.clearTemporaryHighlight('annotation');
         if (!this.rightSidePanelEnabled) {
           this.selectedRegionAnchor = null;
         }
@@ -2577,6 +3718,10 @@ export class TraceViewerContainer
         changes['commentsSessionId']
       ) {
         this.syncCanvasAnnotationLabels([]);
+        // `changes['commentsSessionId']` already refreshed via resetTraceUndoState().
+        if (!changes['commentsSessionId']) {
+          this.refreshMinimapAnnotationMarkers();
+        }
       } else if (
         changes['rightSidePanelEnabled'] &&
         this.rightSidePanelEnabled
@@ -2585,16 +3730,25 @@ export class TraceViewerContainer
         if (!restored && this.datasetReadyForAnnotationRestore) {
           this.syncCanvasAnnotationLabels();
         }
+        if (!restored) {
+          this.refreshMinimapAnnotationMarkers();
+        }
       } else if (
         changes['activeRightSidePanelTab']?.previousValue === COMMENTS_TAB_ID &&
         this.activeRightSidePanelTab !== COMMENTS_TAB_ID &&
-        this.rightSidePanelEnabled &&
-        this.datasetReadyForAnnotationRestore
+        this.rightSidePanelEnabled
       ) {
-        this.syncCanvasAnnotationLabels();
+        // Reload storage explicitly because `commentsPanel` is still mounted
+        // during `ngOnChanges` until Angular destroys the `@if` branch.
+        const storedThreads = loadStoredComments(this.commentsSessionId);
+        if (this.datasetReadyForAnnotationRestore) {
+          this.syncCanvasAnnotationLabels(storedThreads);
+        }
+        this.refreshMinimapAnnotationMarkers(storedThreads);
       }
     }
     if (changes['selectedEvent']) {
+      this.syncMinimapSelectedIndicator();
       this.selectedJsonSnippet = '';
       const eventAnchor = toCommentAnchor(this.selectedEvent);
       if (!this.selectedEvent || eventAnchor) {
@@ -2604,7 +3758,11 @@ export class TraceViewerContainer
       const currId = getSelectedEventId(changes['selectedEvent'].currentValue);
       if (currId === undefined || currId !== prevId) {
         this.commentAnchorOverride = null;
+        this.setActiveMiniGraphNode(undefined);
+        ++this.miniGraphFocusRestoreSeq;
+        this.expandedMiniGraphSides.clear();
       }
+      this.lastMiniGraphSelectedEventId = currId;
       this.commentAnchor =
         this.commentAnchorOverride ??
         this.resolveSelectionCommentAnchor(eventAnchor);
@@ -2617,6 +3775,8 @@ export class TraceViewerContainer
         this.selectedEventPresentInTimeline = true;
         this.resolvedOperandNames = undefined;
         this.resolvedConsumerNames = undefined;
+        this.lastSelectedEventIdentity = undefined;
+        this.clearMiniGraphNavHistory();
       }
       this.selectedEventJson = this.buildSelectedEventJson();
       this.updateMiniGraph();
@@ -2747,14 +3907,10 @@ export class TraceViewerContainer
 
   private handleV2KeyDown(event: KeyboardEvent): void {
     if (isEditableKeyboardEventTarget(event)) return;
+    const isSettingsShortcut =
+      event.key === ';' && !event.ctrlKey && !event.metaKey && !event.altKey;
     if (this.showFeatureOnboarding) {
-      if (
-        event.key === ';' &&
-        !event.ctrlKey &&
-        !event.metaKey &&
-        !event.altKey &&
-        !this.hasOpenModalDialog()
-      ) {
+      if (isSettingsShortcut && !this.hasOpenModalDialog()) {
         this.toggleSettings.emit();
         event.preventDefault();
       } else {
@@ -2808,7 +3964,7 @@ export class TraceViewerContainer
     ) {
       this.timelinePlayer.togglePlay();
       event.preventDefault();
-    } else if (event.key === ';') {
+    } else if (isSettingsShortcut) {
       this.toggleSettings.emit();
       event.preventDefault();
     }
@@ -2880,6 +4036,20 @@ export class TraceViewerContainer
       this.timelinePlayer.currentTime(),
       speed,
     );
+  }
+
+  private isMouseUpListenerAttached = false;
+
+  private syncMouseUpListener(): void {
+    if (this.useTraceViewerV2) {
+      if (this.isMouseUpListenerAttached) {
+        window.removeEventListener('mouseup', this.mouseUpEventListener);
+        this.isMouseUpListenerAttached = false;
+      }
+    } else if (!this.isMouseUpListenerAttached) {
+      window.addEventListener('mouseup', this.mouseUpEventListener);
+      this.isMouseUpListenerAttached = true;
+    }
   }
 
   private readonly mouseUpEventListener = (event: Event) => {
@@ -2962,13 +4132,96 @@ export class TraceViewerContainer
   };
 
   private awaitingLoadAfterDatasetReset = false;
+  private hasSelectedEvents = false;
+
+  private syncDarkThemeFromStorage(): void {
+    try {
+      const saved = window.localStorage?.getItem('trace_viewer_palette') ?? '';
+      if (saved === 'Custom') return;
+      this.applyCanvasTheme(saved, undefined);
+    } catch {
+      // Ignore storage access failures.
+    }
+  }
+
+  private applyCanvasTheme(
+    paletteName: string,
+    background: string | undefined,
+  ): void {
+    const isDark = background
+      ? isDarkThemeBackground(background)
+      : DARK_CANVAS_PALETTES.has(paletteName);
+    if (this.isDarkTheme !== isDark) {
+      this.ngZone.run(() => {
+        this.isDarkTheme = isDark;
+        this.cdRef.markForCheck();
+      });
+    }
+  }
+
+  private readonly minimapThemeEventListener = (e: Event) => {
+    if (!(e instanceof CustomEvent)) return;
+    const detail = e.detail;
+    if (
+      typeof detail !== 'object' ||
+      detail === null ||
+      Array.isArray(detail)
+    ) {
+      return;
+    }
+    const theme = (detail as Record<string, unknown>)['theme'];
+    if (typeof theme !== 'object' || theme === null || Array.isArray(theme)) {
+      return;
+    }
+    const themeObj = theme as Record<string, unknown>;
+    const paletteName =
+      typeof themeObj['paletteName'] === 'string'
+        ? themeObj['paletteName']
+        : '';
+    const background =
+      typeof themeObj['background'] === 'string'
+        ? themeObj['background']
+        : undefined;
+    if (paletteName || background) {
+      this.applyCanvasTheme(paletteName, background);
+    }
+  };
 
   private readonly datasetResetEventListener = () => {
     this.cancelCanvasLabelEdit();
     this.resetTraceUndoState();
+    this.hoveredMiniGraphNode = undefined;
+    this.focusedMiniGraphNode = undefined;
+    this.resetTemporaryHighlight();
+    this.locateOutcome = undefined;
+    this.selectedEventIndex = -1;
+    this.selectedEventPresentInTimeline = false;
+    this.resolvedOperandNames = new Set();
+    this.resolvedConsumerNames = new Set();
+    this.hasSelectedEvent = false;
+    this.selectedRegionAnchor = null;
+    this.commentAnchorOverride = null;
+    this.commentAnchor = null;
+    this.selectedJsonSnippet = '';
+    this.setActiveMiniGraphNode(undefined);
+    this.pendingMiniGraphFocusTargetName = undefined;
+    this.lastMiniGraphSelectedEventId = undefined;
+    ++this.miniGraphFocusRestoreSeq;
+    this.expandedMiniGraphSides.clear();
+    this.lastSelectedEventIdentity = undefined;
+    this.clearMiniGraphNavHistory();
+    this.hoveredEvent = null;
+    this.minimapSelectedIndicator = undefined;
+    this.updateMiniGraph();
+    this.eventSelected.emit(null);
+    if (this.hasSelectedEvents) {
+      this.hasSelectedEvents = false;
+      this.eventsSelected.emit(null);
+    }
     this.restoredAnnotationsSessionId = '';
     this.datasetReadyForAnnotationRestore = false;
     this.awaitingLoadAfterDatasetReset = true;
+    this.cdRef.markForCheck();
   };
 
   private readonly viewHistoryChangedEventListener = (e: Event) => {
@@ -2991,17 +4244,39 @@ export class TraceViewerContainer
         {...before, threads: []},
         {...after, threads: []},
       );
+      this.refreshMinimapAnnotationMarkers([]);
+      this.cdRef.markForCheck();
       return;
     }
-    if (this.restoredAnnotationsSessionId !== this.commentsSessionId) return;
+    if (this.restoredAnnotationsSessionId !== this.commentsSessionId) {
+      this.refreshMinimapAnnotationMarkers();
+      this.cdRef.markForCheck();
+      return;
+    }
     const result = syncAnnotations(this.commentsPanel?.currentThreads());
     this.traceUndoStack.record(
       {...before, threads: result.previous},
       {...after, threads: result.threads},
     );
-    if (!result.saved) return;
+    if (!result.saved) {
+      this.refreshMinimapAnnotationMarkers(
+        result.threads,
+        /* persisted= */ false,
+      );
+      this.cdRef.markForCheck();
+      return;
+    }
     this.applySavedAnnotationThreads(result.threads);
   }
+  private cancelCanvasLabelEditIfAnchorInactive(): void {
+    if (
+      this.canvasLabelEditor &&
+      !this.isCanvasAnchorActiveFn(this.canvasLabelEditor.anchor)
+    ) {
+      this.cancelCanvasLabelEdit();
+    }
+  }
+
   private readonly selectedTimeRangesChangedEventListener = (e: Event) => {
     if (
       this.suppressCanvasSyncEvent ||
@@ -3015,6 +4290,7 @@ export class TraceViewerContainer
     const beforeBookmarks = this.currentCanvasBookmarks;
     const nextRanges = e.detail.ranges.map(normalizeCanvasTimeRange);
     this.currentCanvasRanges = nextRanges;
+    this.cancelCanvasLabelEditIfAnchorInactive();
 
     this.recordCanvasOverlaySync(
       {ranges: beforeRanges, bookmarks: beforeBookmarks},
@@ -3046,6 +4322,7 @@ export class TraceViewerContainer
       e.detail.bookmarks.map((b) => b.timeUs),
     );
     this.currentCanvasBookmarks = nextBookmarks;
+    this.cancelCanvasLabelEditIfAnchorInactive();
 
     this.recordCanvasOverlaySync(
       {ranges: beforeRanges, bookmarks: beforeBookmarks},
@@ -3062,10 +4339,7 @@ export class TraceViewerContainer
   private readonly editAnnotationLabelEventListener = (e: Event) => {
     if (
       !this.useTraceViewerV2 ||
-      !this.rightSidePanelEnabled ||
-      !this.commentsSessionId ||
-      this.canvasShowsPreviousSession ||
-      this.restoredAnnotationsSessionId !== this.commentsSessionId ||
+      !this.canSyncAnnotationsWithCanvas ||
       !isEditAnnotationLabelEvent(e)
     ) {
       return;
@@ -3136,6 +4410,10 @@ export class TraceViewerContainer
     if (!isEntrySelectedEvent(e)) {
       return;
     }
+    if (this.locateOutcome !== undefined) {
+      this.locateOutcome = undefined;
+      this.cdRef.markForCheck();
+    }
     this.selectedRegionAnchor = null;
     if (this.commentAnchor?.annotation?.kind === 'region') {
       this.commentAnchor = null;
@@ -3148,7 +4426,21 @@ export class TraceViewerContainer
     this.updateSearchResultCountText();
     const isCounterSelection = e.detail.isCounter === true;
     const isValidSelection = e.detail.eventIndex !== -1 || isCounterSelection;
+    const hadSelectedEvent = this.hasSelectedEvent;
+    const nextIdentity = toMiniGraphEventIdentity(e.detail);
     this.hasSelectedEvent = e.detail.eventIndex !== -1;
+    if (this.miniGraphHopInFlight) {
+      if (e.detail.eventIndex === -1 || isCounterSelection) {
+        this.clearMiniGraphNavHistory();
+      }
+    } else if (
+      !hadSelectedEvent ||
+      !nextIdentity ||
+      !sameMiniGraphEventIdentity(nextIdentity, this.lastSelectedEventIdentity)
+    ) {
+      this.clearMiniGraphNavHistory();
+    }
+    this.lastSelectedEventIdentity = nextIdentity;
     if (!isValidSelection) {
       this.eventSelected.emit(null);
     } else {
@@ -3177,11 +4469,15 @@ export class TraceViewerContainer
 
   private readonly eventsSelectedEventListener = (e: Event) => {
     if (isEventsSelectedEvent(e)) {
+      this.locateOutcome = undefined;
       const boxSelection = parseSelectModeBoxSelection(
         e.detail.events_selected_data,
+        e.detail,
       );
       if (boxSelection.isBoxSelection) {
         this.hasSelectedEvent = false;
+        this.lastSelectedEventIdentity = undefined;
+        this.clearMiniGraphNavHistory();
       }
       if (this.rightSidePanelEnabled && this.commentsSessionId) {
         this.selectedRegionAnchor = boxSelection.anchor;
@@ -3194,6 +4490,7 @@ export class TraceViewerContainer
           this.commentAnchor = toCommentAnchor(this.selectedEvent);
         }
       }
+      this.hasSelectedEvents = true;
       this.eventsSelected.emit(e.detail);
       this.cdRef.markForCheck();
     } else if (
@@ -3205,8 +4502,12 @@ export class TraceViewerContainer
     ) {
       // WASM emits an empty `{}` detail when a box selection is cleared (including
       // dragging an empty selection box while a single event was selected).
+      this.locateOutcome = undefined;
       this.selectedRegionAnchor = null;
       this.hasSelectedEvent = false;
+      this.hasSelectedEvents = false;
+      this.lastSelectedEventIdentity = undefined;
+      this.clearMiniGraphNavHistory();
       this.commentAnchor = null;
       this.eventsSelected.emit(null);
       this.cdRef.markForCheck();
@@ -3329,6 +4630,19 @@ export class TraceViewerContainer
     this.onSearchEvent('');
   }
 
+  /** Returns whether the onboarding overlay is allowed to display. */
+  protected get isFeatureOnboardingActive(): boolean {
+    return this.enableFeatureOnboarding && !this.suppressFeatureOnboarding;
+  }
+
+  private pauseFeatureOnboarding(): void {
+    if (this.showFeatureOnboarding) {
+      this.hasTriggeredFeatureOnboarding = false;
+    }
+    this.showFeatureOnboarding = false;
+    this.isReplayOnboarding = false;
+  }
+
   private hasRemainingOnboardingSteps(): boolean {
     return Boolean(
       this.featureOnboardingTour && !this.featureOnboardingTour.isLast,
@@ -3336,6 +4650,7 @@ export class TraceViewerContainer
   }
 
   replayFeatureOnboarding(): void {
+    if (!this.isFeatureOnboardingActive) return;
     this.onboardingSteps = this.buildEnabledOnboardingSteps();
     if (this.onboardingSteps.length === 0) return;
     // Exit fullscreen first so sibling header targets (e.g. Settings button)
@@ -3390,6 +4705,7 @@ export class TraceViewerContainer
    * replayed tours whose steps were already marked seen.
    */
   onSettingsDialogClosed(): void {
+    this.syncDarkThemeFromStorage();
     const shouldResume = this.resumeTourAfterSettings;
     this.resumeTourAfterSettings = false;
     // Re-arm when resuming mid-tour (including replayed tours); otherwise still
@@ -3460,7 +4776,7 @@ export class TraceViewerContainer
     if (
       !this.showFeatureOnboarding ||
       !this.useTraceViewerV2 ||
-      !this.enableFeatureOnboarding
+      !this.isFeatureOnboardingActive
     ) {
       // Rebuild from live inputs once the tour starts (e.g. after switching
       // from v1 to v2 or populating `commentsSessionId`).
@@ -3484,7 +4800,7 @@ export class TraceViewerContainer
       !this.hasReachedIdle ||
       this.traceViewerV2LoadingStatus !== TraceViewerV2LoadingStatus.IDLE ||
       !this.useTraceViewerV2 ||
-      !this.enableFeatureOnboarding ||
+      !this.isFeatureOnboardingActive ||
       this.hasTriggeredFeatureOnboarding ||
       hasOpenOverlayDialog(this.el.nativeElement, /* includeMenus= */ true)
     ) {
@@ -3519,7 +4835,7 @@ export class TraceViewerContainer
         eyebrow: 'Overview Minimap',
         isNew: true,
         title: 'Overview Minimap',
-        body: 'Drag the lens to pan, drag its edges to zoom, or click Fit to reset to the full timeline.',
+        body: 'Drag the lens to pan, drag its edges to zoom, or double-click the minimap (or press 0 when focused) to reset to the full timeline.',
         placement: 'bottom',
         targetSelector: 'kernel-minimap',
         illustration: 'minimap',
@@ -3583,10 +4899,16 @@ export class TraceViewerContainer
     if (this.readFeatureFlag('enable_track_management')) {
       steps.push({
         id: 'track_management',
+        version: 2,
         eyebrow: 'Track Controls',
         isNew: true,
-        title: 'Expand/Collapse All & Track Controls',
-        body: 'Use the ALL header at the top to expand or collapse all processes, and drag the column divider to resize track names. Hover any process row to pin, hide, or drag to reorder it.',
+        title: 'Track Column & Controls',
+        body: 'Inspect and organize tracks directly from the left track-name column:',
+        details: [
+          'Drag the column divider to resize track names.',
+          'Click a track label (or right-click an expandable track) to copy its name.',
+          'Use the ALL header to expand or collapse all processes, and hover a process row to pin, hide, or drag to reorder it.',
+        ],
         placement: 'right',
         targetSelector: '.canvas-container canvas, canvas',
         spotlightRegion: 'left-labels',
@@ -3644,6 +4966,10 @@ export class TraceViewerContainer
   }
 
   blurActiveElement(event?: MouseEvent): void {
+    this.pendingMiniGraphFocusTargetName = undefined;
+    this.pendingMiniGraphFocusBackButton = false;
+    ++this.miniGraphFocusRestoreSeq;
+    const dismissFailedEditor = this.canvasLabelEditor?.saveFailed === true;
     const el = document.activeElement;
     if (
       (el instanceof HTMLElement || el instanceof SVGElement) &&
@@ -3657,6 +4983,9 @@ export class TraceViewerContainer
       if (selection && !selection.isCollapsed) {
         selection.removeAllRanges();
       }
+    }
+    if (dismissFailedEditor) {
+      this.cancelCanvasLabelEdit();
     }
   }
 

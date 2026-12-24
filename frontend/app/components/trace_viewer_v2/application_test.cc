@@ -7,6 +7,9 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
+#include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -25,8 +28,10 @@
 namespace traceviewer {
 namespace {
 
+using ::testing::ElementsAre;
 using ::testing::IsEmpty;
 using ::testing::Pair;
+using ::testing::SizeIs;
 using ::testing::UnorderedElementsAre;
 
 class ApplicationTest : public ::testing::Test {
@@ -37,6 +42,7 @@ class ApplicationTest : public ::testing::Test {
   }
 
   void TearDown() override {
+    Application::Instance().Shutdown();
     ImGui_ImplWGPU_SetHeadlessFlameBatchMode(false);
     EM_ASM({ window.localStorage.clear(); });
     // Ensure we don't leave ImGui context behind if a test fails.
@@ -128,6 +134,352 @@ TEST_F(ApplicationTest, NavigationMethodsSafeWhenUninitialized) {
   app.SelectAdjacentEvent("operand", /*is_operand=*/true);
 }
 
+TEST_F(ApplicationTest, RevealEventByIdentityFindsNoEventWhenUninitialized) {
+  Application& app = Application::Instance();
+  app.Shutdown();
+
+  // The page gets the outcome as a string.
+  EXPECT_TRUE(EM_ASM_INT({
+    const outcome = Module.RevealEventByIdentity("fusion.1", 10, 2, -1, "");
+    return outcome == "not_found";
+  }));
+}
+
+TEST_F(ApplicationTest, RevealEventByIdentityDelegatesAndValidatesPid) {
+  Application& app = Application::Instance();
+  auto timeline = std::make_unique<Timeline>(app.GetPalette());
+  FlameChartTimelineData data;
+  data.groups = {
+      {.name = "XLA Ops",
+       .start_level = 0,
+       .nesting_level = kThreadNestingLevel,
+       .expanded = true,
+       .level_count = 1,
+       .pid = 0},
+      {.name = "XLA Ops",
+       .start_level = 1,
+       .nesting_level = kThreadNestingLevel,
+       .expanded = true,
+       .level_count = 1,
+       .pid = 2},
+      {.name = "Steps",
+       .start_level = 2,
+       .nesting_level = kThreadNestingLevel,
+       .expanded = true,
+       .level_count = 1,
+       .pid = 2},
+  };
+  data.level_offsets = {0, 1, 2, 3};
+  data.level_event_indices = {0, 1, 2};
+  data.entry_names = {"fusion.1", "fusion.1", "fusion.1"};
+  data.entry_start_times = {10.0, 10.0, 10.0};
+  data.entry_total_times = {2.0, 2.0, 2.0};
+  data.entry_levels = {0, 1, 2};
+  timeline->SetTimelineData(std::move(data));
+  timeline->set_data_time_range({0.0, 100.0});
+  app.set_timeline_for_test(std::move(timeline));
+
+  // Negative wildcard pid + empty track_name matches all 3 -> "ambiguous".
+  EXPECT_TRUE(EM_ASM_INT({
+    return Module.RevealEventByIdentity("fusion.1", 10, 2, -1, "") ===
+           "ambiguous";
+  }));
+  // Explicit pid 0 finds the unique event on process 0.
+  EXPECT_TRUE(EM_ASM_INT({
+    return Module.RevealEventByIdentity("fusion.1", 10, 2, 0, "") === "found";
+  }));
+  EXPECT_EQ(app.timeline().selected_event_index(), 0);
+  // Explicit pid 2 + track_name "Steps" disambiguates between the two pid 2
+  // tracks.
+  EXPECT_TRUE(EM_ASM_INT({
+    return Module.RevealEventByIdentity("fusion.1", 10, 2, 2, "Steps") ===
+           "found";
+  }));
+  EXPECT_EQ(app.timeline().selected_event_index(), 2);
+  // Missing event returns "not_found".
+  EXPECT_TRUE(EM_ASM_INT({
+    return Module.RevealEventByIdentity("missing", 10, 2, -1, "") ===
+           "not_found";
+  }));
+  // Non-finite, fractional (positive and negative), and out-of-range pids are
+  // rejected as "not_found" rather than treated as wildcards or truncated.
+  EXPECT_TRUE(EM_ASM_INT({
+    return Module.RevealEventByIdentity("fusion.1", 10, 2, NaN, "") ===
+               "not_found" &&
+           Module.RevealEventByIdentity("fusion.1", 10, 2, Infinity, "") ===
+               "not_found" &&
+           Module.RevealEventByIdentity("fusion.1", 10, 2, -Infinity, "") ===
+               "not_found" &&
+           Module.RevealEventByIdentity("fusion.1", 10, 2, 0.5, "") ===
+               "not_found" &&
+           Module.RevealEventByIdentity("fusion.1", 10, 2, 2.5, "") ===
+               "not_found" &&
+           Module.RevealEventByIdentity("fusion.1", 10, 2, -0.5, "") ===
+               "not_found" &&
+           Module.RevealEventByIdentity("fusion.1", 10, 2, 1e30, "") ===
+               "not_found";
+  }));
+}
+
+// Returns the JS value that the JSON text `json` describes.
+emscripten::val ParseJson(const std::string& json) {
+  return emscripten::val::global("JSON").call<emscripten::val>("parse", json);
+}
+
+TEST_F(ApplicationTest, ParsesTimeRangeHighlightTarget) {
+  const std::vector<TemporaryHighlightTarget> targets =
+      ParseTemporaryHighlightTargets(
+          ParseJson(R"([{"kind": "time_range", "startUs": 10, "endUs": 25}])"));
+
+  ASSERT_THAT(targets, SizeIs(1));
+  EXPECT_EQ(targets[0].kind, TemporaryHighlightTarget::Kind::kTimeRange);
+  EXPECT_EQ(targets[0].start_us, 10.0);
+  EXPECT_EQ(targets[0].duration_us, 15.0);
+}
+
+TEST_F(ApplicationTest, ParsesEventHighlightTarget) {
+  const std::vector<TemporaryHighlightTarget> targets =
+      ParseTemporaryHighlightTargets(ParseJson(R"([{
+        "kind": "event",
+        "name": "fusion.1",
+        "startUs": 10,
+        "durationUs": 2,
+        "pid": 3,
+        "trackName": "XLA Ops"
+      }])"));
+
+  ASSERT_THAT(targets, SizeIs(1));
+  EXPECT_EQ(targets[0].kind, TemporaryHighlightTarget::Kind::kEvent);
+  EXPECT_EQ(targets[0].name, "fusion.1");
+  EXPECT_EQ(targets[0].start_us, 10.0);
+  EXPECT_EQ(targets[0].duration_us, 2.0);
+  EXPECT_EQ(targets[0].pid, ProcessId{3});
+  EXPECT_EQ(targets[0].track_name, "XLA Ops");
+}
+
+TEST_F(ApplicationTest, ParsesEventHighlightTargetOfAnyProcessAndTrack) {
+  const std::vector<TemporaryHighlightTarget> targets =
+      ParseTemporaryHighlightTargets(ParseJson(R"([
+        {"kind": "event", "name": "fusion.1", "startUs": 10, "durationUs": 2},
+        {"kind": "event", "name": "fusion.2", "startUs": 20, "durationUs": 2,
+         "pid": -1, "trackName": ""},
+        {"kind": "event", "name": "fusion.null", "startUs": 25, "durationUs": 2,
+         "pid": null, "trackName": null},
+        {"kind": "event", "name": "fusion.3", "startUs": 30, "durationUs": 2,
+         "pid": 1e30, "trackName": ""},
+        {"kind": "event", "name": "fusion.bad_pid", "startUs": 35,
+         "durationUs": 2, "pid": "3"},
+        {"kind": "event", "name": "fusion.bad_track", "startUs": 40,
+         "durationUs": 2, "trackName": 123},
+        {"kind": "counter", "name": "Memory", "timeUs": 45, "pid": "3"}
+      ])"));
+
+  ASSERT_THAT(targets, SizeIs(3));
+  EXPECT_EQ(targets[0].name, "fusion.1");
+  EXPECT_EQ(targets[0].pid, std::nullopt);
+  EXPECT_EQ(targets[0].track_name, "");
+  EXPECT_EQ(targets[1].name, "fusion.2");
+  EXPECT_EQ(targets[1].pid, std::nullopt);
+  EXPECT_EQ(targets[1].track_name, "");
+  EXPECT_EQ(targets[2].name, "fusion.null");
+  EXPECT_EQ(targets[2].pid, std::nullopt);
+  EXPECT_EQ(targets[2].track_name, "");
+}
+
+TEST_F(ApplicationTest, SkipsNonFiniteAndReversedHighlightTargets) {
+  emscripten::val targets = emscripten::val::array();
+  auto push_obj = [&](const emscripten::val& obj) {
+    targets.call<void>("push", obj);
+  };
+  // Reversed time_range (endUs < startUs).
+  push_obj(ParseJson(R"({"kind": "time_range", "startUs": 25, "endUs": 10})"));
+  // Non-finite time_range bounds.
+  emscripten::val nan_end = emscripten::val::object();
+  nan_end.set("kind", "time_range");
+  nan_end.set("startUs", 10.0);
+  nan_end.set("endUs", std::numeric_limits<double>::quiet_NaN());
+  push_obj(nan_end);
+
+  emscripten::val inf_end = emscripten::val::object();
+  inf_end.set("kind", "time_range");
+  inf_end.set("startUs", 10.0);
+  inf_end.set("endUs", std::numeric_limits<double>::infinity());
+  push_obj(inf_end);
+
+  // Non-finite event startUs or infinite durationUs.
+  emscripten::val nan_event = emscripten::val::object();
+  nan_event.set("kind", "event");
+  nan_event.set("name", "fusion.1");
+  nan_event.set("startUs", std::numeric_limits<double>::quiet_NaN());
+  nan_event.set("durationUs", 2.0);
+  push_obj(nan_event);
+
+  emscripten::val inf_dur = emscripten::val::object();
+  inf_dur.set("kind", "event");
+  inf_dur.set("name", "fusion.1");
+  inf_dur.set("startUs", 10.0);
+  inf_dur.set("durationUs", std::numeric_limits<double>::infinity());
+  push_obj(inf_dur);
+
+  // Non-finite counter timeUs.
+  emscripten::val nan_counter = emscripten::val::object();
+  nan_counter.set("kind", "counter");
+  nan_counter.set("name", "Memory");
+  nan_counter.set("timeUs", std::numeric_limits<double>::quiet_NaN());
+  push_obj(nan_counter);
+
+  // Valid marker event (NaN durationUs is allowed for markers).
+  emscripten::val marker_event = emscripten::val::object();
+  marker_event.set("kind", "event");
+  marker_event.set("name", "marker");
+  marker_event.set("startUs", 42.0);
+  marker_event.set("durationUs", std::numeric_limits<double>::quiet_NaN());
+  push_obj(marker_event);
+
+  const std::vector<TemporaryHighlightTarget> parsed =
+      ParseTemporaryHighlightTargets(targets);
+  ASSERT_THAT(parsed, SizeIs(1));
+  EXPECT_EQ(parsed[0].name, "marker");
+  EXPECT_EQ(parsed[0].start_us, 42.0);
+}
+
+TEST_F(ApplicationTest, ParsesCounterHighlightTarget) {
+  const std::vector<TemporaryHighlightTarget> targets =
+      ParseTemporaryHighlightTargets(ParseJson(
+          R"([{"kind": "counter", "name": "Memory", "timeUs": 30, "pid": 3}])"));
+
+  ASSERT_THAT(targets, SizeIs(1));
+  EXPECT_EQ(targets[0].kind, TemporaryHighlightTarget::Kind::kCounter);
+  EXPECT_EQ(targets[0].name, "Memory");
+  EXPECT_EQ(targets[0].start_us, 30.0);
+  EXPECT_EQ(targets[0].duration_us, 0.0);
+  EXPECT_EQ(targets[0].pid, ProcessId{3});
+}
+
+TEST_F(ApplicationTest, SkipsHighlightTargetsOfOtherShapes) {
+  // Only the last one is a target with all that its kind needs.
+  const std::vector<TemporaryHighlightTarget> targets =
+      ParseTemporaryHighlightTargets(ParseJson(R"([
+        null,
+        7,
+        "event",
+        {"kind": "flow", "startUs": 10, "endUs": 25},
+        {"kind": "time_range", "startUs": 10},
+        {"kind": "time_range", "startUs": "10", "endUs": "25"},
+        {"kind": "event", "startUs": 10, "durationUs": 2},
+        {"kind": "counter", "name": "Memory"},
+        {"kind": "time_range", "startUs": 40, "endUs": 50}
+      ])"));
+
+  ASSERT_THAT(targets, SizeIs(1));
+  EXPECT_EQ(targets[0].start_us, 40.0);
+}
+
+TEST_F(ApplicationTest, ParsesNoHighlightTargetsFromWhatIsNotAnArray) {
+  EXPECT_THAT(ParseTemporaryHighlightTargets(ParseJson(
+                  R"({"kind": "time_range", "startUs": 10, "endUs": 25})")),
+              IsEmpty());
+}
+
+TEST_F(ApplicationTest, ParsesAtMostMaxHighlightTargets) {
+  emscripten::val targets = emscripten::val::array();
+  for (size_t i = 0; i < Timeline::kMaxTemporaryHighlightTargets + 4; ++i) {
+    targets.call<void>(
+        "push",
+        ParseJson(R"({"kind": "time_range", "startUs": 10, "endUs": 25})"));
+  }
+
+  EXPECT_THAT(ParseTemporaryHighlightTargets(targets),
+              SizeIs(Timeline::kMaxTemporaryHighlightTargets));
+}
+
+TEST_F(ApplicationTest, TemporaryHighlightIsSafeWhenUninitialized) {
+  Application& app = Application::Instance();
+  app.Shutdown();
+
+  // The page calls these via Embind bindings.
+  EM_ASM({
+    const target = {};
+    target.kind = "time_range";
+    target.startUs = 10;
+    target.endUs = 25;
+    Module.SetTemporaryHighlight([target]);
+    Module.ClearTemporaryHighlight();
+  });
+  EXPECT_FALSE(EM_ASM_INT(
+      { return Module.SetTemporaryHighlightAdjacentEvent("operand", true); }));
+  EXPECT_FALSE(
+      EM_ASM_INT({ return Module.SetTemporaryHighlightSelectedEvent(); }));
+}
+
+TEST_F(ApplicationTest, TemporaryHighlightEmbindWrappersDelegateWhenInitialized) {
+  Application& app = Application::Instance();
+  auto timeline = std::make_unique<Timeline>(app.GetPalette());
+  FlameChartTimelineData data;
+  data.groups = {
+      {.name = "XLA Ops",
+       .start_level = 0,
+       .nesting_level = kThreadNestingLevel,
+       .expanded = true,
+       .level_count = 1,
+       .pid = 0},
+  };
+  data.level_offsets = {0, 3};
+  data.level_event_indices = {0, 1, 2};
+  data.entry_names = {"operand.1", "fusion.1", "consumer.1"};
+  data.entry_start_times = {0.0, 10.0, 20.0};
+  data.entry_total_times = {2.0, 2.0, 2.0};
+  data.entry_levels = {0, 0, 0};
+  timeline->SetTimelineData(std::move(data));
+  timeline->set_data_time_range({0.0, 100.0});
+  app.set_timeline_for_test(std::move(timeline));
+
+  EM_ASM({
+    Module.SetTemporaryHighlight([
+      {kind: "event", name: "fusion.1", startUs: 10, durationUs: 2},
+    ]);
+  });
+  EXPECT_THAT(app.timeline().temporary_highlight_event_indices_for_test(),
+              ElementsAre(1));
+
+  EM_ASM({ Module.ClearTemporaryHighlight(); });
+  EXPECT_THAT(app.timeline().temporary_highlight_event_indices_for_test(),
+              IsEmpty());
+
+  // No event selected yet.
+  EXPECT_FALSE(
+      EM_ASM_INT({ return Module.SetTemporaryHighlightSelectedEvent(); }));
+
+  // Select fusion.1 and wire its operand/consumer dependencies.
+  ASSERT_TRUE(EM_ASM_INT({
+    return Module.RevealEventByIdentity("fusion.1", 10, 2, 0, "XLA Ops") ===
+           "found";
+  }));
+  EM_ASM({
+    Module.SetSelectedEventDependencies(["operand.1"], ["consumer.1"]);
+  });
+
+  EXPECT_TRUE(
+      EM_ASM_INT({ return Module.SetTemporaryHighlightSelectedEvent(); }));
+  EXPECT_THAT(app.timeline().temporary_highlight_event_indices_for_test(),
+              ElementsAre(1));
+
+  EXPECT_TRUE(EM_ASM_INT(
+      { return Module.SetTemporaryHighlightAdjacentEvent("operand.1", true); }));
+  EXPECT_THAT(app.timeline().temporary_highlight_event_indices_for_test(),
+              ElementsAre(0));
+
+  EXPECT_TRUE(EM_ASM_INT({
+    return Module.SetTemporaryHighlightAdjacentEvent("consumer.1", false);
+  }));
+  EXPECT_THAT(app.timeline().temporary_highlight_event_indices_for_test(),
+              ElementsAre(2));
+
+  EXPECT_FALSE(EM_ASM_INT(
+      { return Module.SetTemporaryHighlightAdjacentEvent("missing", true); }));
+  EXPECT_THAT(app.timeline().temporary_highlight_event_indices_for_test(),
+              IsEmpty());
+}
 TEST_F(ApplicationTest, SaveAndLoadTrackOrderUseSeparateKeysPerViewer) {
   Application& app = Application::Instance();
   app.Shutdown();

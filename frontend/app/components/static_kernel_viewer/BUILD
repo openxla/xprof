@@ -54,6 +54,8 @@ xprof_ng_module(
     name = "kernel_minimap",
     srcs = [
         "kernel_minimap.ts",
+        "kernel_minimap_markers.ts",
+        "kernel_minimap_overlay_renderer.ts",
     ],
     assets = [
         ":kernel_minimap_css",

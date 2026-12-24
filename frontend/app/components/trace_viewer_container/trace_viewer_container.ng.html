@@ -227,7 +227,10 @@
       </div>
     </div>
 
-    <mat-menu #toolbarOverflowMenu="matMenu" xPosition="before" class="trace-viewer-toolbar-menu">
+    <mat-menu
+      #toolbarOverflowMenu="matMenu"
+      xPosition="before"
+      [class]="isDarkTheme ? 'trace-viewer-toolbar-menu dark-theme' : 'trace-viewer-toolbar-menu'">
       <button mat-menu-item type="button" (click)="zoomIn()">
         <mat-icon fontSet="material-symbols-outlined">zoom_in</mat-icon>
         <span>Zoom in</span>
@@ -278,6 +281,7 @@
           tabindex="-1">
           @if (rightSidePanelEnabled && activeRightSidePanelTab === commentsTabId) {
             <comments-panel
+            [darkTheme]="isDarkTheme"
               [sessionId]="commentsSessionId"
               [revision]="annotationsRevision"
               [bookmarksEnabled]="bookmarksEnabled"
@@ -285,7 +289,9 @@
               [anchor]="commentAnchor"
               [getCurrentViewRange]="getCurrentViewRangeFn"
               [isCanvasAnchorActive]="isCanvasAnchorActiveFn"
-              (locateAnnotation)="locateAnnotation($event)"
+              [locateOutcome]="locateOutcome"
+              (locateAnnotation)="locateOutcome = locateAnnotation($event)"
+              (previewAnnotation)="onPreviewAnnotation($event)"
               (deleteAnnotation)="onDeleteAnnotation($event)"
               (resolveAnnotation)="onResolveAnnotation($event)"
               (commentsChanged)="onCommentsChanged($event)"
@@ -305,9 +311,13 @@
           <ng-content select="[canvasTopBar]"></ng-content>
           <kernel-minimap
             *ngIf="enableMinimap && !disableMinimap && !projectedMinimap"
+            [showFitButton]="false"
+            [annotationMarkers]="minimapAnnotationMarkers"
+            [selectedIndicator]="minimapSelectedIndicator"
             (visibleRangeChange)="onMinimapVisibleRangeChange($event)"
             (draggingChange)="onMinimapDraggingChange($event)"
-            (selectEvent)="onMinimapSelectEvent($event)">
+            (selectEvent)="onMinimapSelectEvent($event)"
+            (annotationMarkerClick)="onMinimapAnnotationMarkerClick($event)">
           </kernel-minimap>
           <canvas class="emscripten" id="canvas" oncontextmenu="event.preventDefault()" (mousedown)="blurActiveElement($event)"></canvas>
           <div
@@ -324,7 +334,7 @@
               aria-label="Edit annotation note"
               [(ngModel)]="editor.text"
               (keydown)="onCanvasLabelEditorKeydown($event)"
-              (blur)="commitCanvasLabelEdit()"></textarea>
+              (blur)="commitCanvasLabelEdit({keepOpenOnFailure: true})"></textarea>
             <span
               *ngIf="editor.saveFailed"
               class="canvas-label-editor-error"
@@ -387,11 +397,39 @@
                 <as-split-area [size]="40" class="split-area-right">
                   <div class="split-area-inner">
                     <ng-template #hloMiniGraphTemplate>
-                      <div *ngIf="miniGraph" class="hlo-mini-graph-section" data-test-id="hlo-mini-graph">
+                      <div
+                        class="hlo-mini-graph-section"
+                        [class.dark-theme]="isDarkTheme"
+                        data-test-id="hlo-mini-graph">
+                        @if (miniGraph) {
+                          <div
+                            class="hlo-mini-graph-nav-bar"
+                            [class.empty]="!canGoBackMiniGraph && !miniGraphHistoryStatus">
+                            @if (canGoBackMiniGraph) {
+                              <button
+                                type="button"
+                                xprofButtonKeyboardActivation
+                                class="hlo-mini-graph-back-btn"
+                                (click)="onMiniGraphBackClick()"
+                                matTooltip="Return to previous HLO mini graph op"
+                                aria-label="Back to previous mini graph op">
+                                <mat-icon aria-hidden="true">arrow_back</mat-icon>
+                                <span>Back</span>
+                              </button>
+                            }
+                            <span class="hlo-mini-graph-nav-status" role="status">{{miniGraphHistoryStatus}}</span>
+                          </div>
+                        }
+                        <div *ngIf="miniGraph" class="hlo-mini-graph-header" aria-hidden="true">
+                          <span class="hlo-mini-graph-col-label">Operands</span>
+                          <span class="hlo-mini-graph-col-label">Selected</span>
+                          <span class="hlo-mini-graph-col-label">Consumers</span>
+                        </div>
                         <svg
+                          *ngIf="miniGraph"
                           class="hlo-mini-graph-svg"
                           [attr.viewBox]="'0 0 ' + miniGraph.width + ' ' + miniGraph.height"
-                          role="img"
+                          role="group"
                           aria-label="One-hop HLO dataflow graph">
                           <defs>
                             <marker
@@ -402,7 +440,7 @@
                               markerWidth="6"
                               markerHeight="6"
                               orient="auto-start-reverse">
-                              <path d="M 0 0 L 10 5 L 0 10 z" fill="#999" />
+                              <path class="mini-graph-arrow-head" d="M 0 0 L 10 5 L 0 10 z" />
                             </marker>
                             <marker
                               id="hlo-mini-graph-arrow-muted"
@@ -412,7 +450,7 @@
                               markerWidth="6"
                               markerHeight="6"
                               orient="auto-start-reverse">
-                              <path d="M 0 0 L 10 5 L 0 10 z" fill="#b8bec4" />
+                              <path class="mini-graph-arrow-head-muted" d="M 0 0 L 10 5 L 0 10 z" />
                             </marker>
                           </defs>
                           <line
@@ -432,12 +470,17 @@
                             [class.diagram-operand]="node.role === 'operand'"
                             [class.selected-node]="node.role === 'selected'"
                             [class.diagram-consumer]="node.role === 'consumer'"
+                            [class.diagram-overflow]="node.role === 'overflow'"
                             (click)="onMiniGraphNodeClick(node)"
-                            (keydown.enter)="onMiniGraphNodeKeydown($event, node)"
-                            (keydown.space)="onMiniGraphNodeKeydown($event, node)"
+                            (keydown)="onMiniGraphNodeKeydown($event, node)"
+                            (mouseenter)="onMiniGraphNodeHover(node)"
+                            (mouseleave)="onMiniGraphNodeHover()"
+                            (focus)="onMiniGraphNodeFocus(node, $event)"
+                            (blur)="onMiniGraphNodeFocus()"
                             [matTooltip]="node.tooltip"
-                            [attr.role]="node.clickable ? 'button' : null"
-                            [attr.tabindex]="node.clickable ? 0 : null"
+                            role="button"
+                            [attr.aria-disabled]="node.clickable ? null : 'true'"
+                            [attr.tabindex]="getMiniGraphNodeTabIndex(node)"
                             [attr.aria-label]="node.tooltip"
                             [attr.data-name]="node.name"
                             [attr.data-role]="node.role">
@@ -458,9 +501,14 @@
                               [attr.y]="node.y + 30">{{node.displaySubtitle}}</text>
                           </g>
                         </svg>
+                        @if (selectedEvent?.pendingGraphKey) {
+                          <div class="hlo-mini-graph-loading" role="status" aria-label="Loading HLO dependencies">
+                            <mat-progress-spinner mode="indeterminate" diameter="18" strokeWidth="2" aria-hidden="true"></mat-progress-spinner>
+                          </div>
+                        }
                       </div>
                     </ng-template>
-                    <ng-container *ngIf="!hasHloTextProperty() && miniGraph">
+                    <ng-container *ngIf="!hasHloTextProperty() && (miniGraph || selectedEvent.pendingGraphKey)">
                       <ng-container *ngTemplateOutlet="hloMiniGraphTemplate"></ng-container>
                     </ng-container>
                     <ng-container *ngFor="let prop of rightSideProperties; trackBy: trackByProperty">
@@ -499,7 +547,7 @@
                         <span class="detail-value hlo-preview" *ngIf="isPropCollapsed(prop)">{{getPropPreview(prop)}}</span>
                         <span class="detail-value" *ngIf="!isPropCollapsed(prop)">{{prop.value}}</span>
                       </div>
-                      <ng-container *ngIf="prop.property === 'HLO Text' && miniGraph">
+                      <ng-container *ngIf="prop.property === 'HLO Text' && (miniGraph || selectedEvent.pendingGraphKey)">
                         <ng-container *ngTemplateOutlet="hloMiniGraphTemplate"></ng-container>
                       </ng-container>
                     </ng-container>
@@ -665,7 +713,7 @@
   </div>
   <feature-onboarding-tour
     [steps]="onboardingSteps"
-    [open]="useTraceViewerV2 && enableFeatureOnboarding && showFeatureOnboarding"
+    [open]="useTraceViewerV2 && isFeatureOnboardingActive && showFeatureOnboarding"
     [replayAll]="isReplayOnboarding"
     closeTargetSelector=".trace-tour-button"
     (closed)="onFeatureOnboardingClosed($event)"

@@ -20,8 +20,10 @@ import {
 export interface SourceLinesRow {
   /** 1-based line number. */
   readonly line: number;
-  /** Code of the line as HTML, or '' when only the line's stats are known. */
-  readonly html: string;
+  /** Syntax-highlighted HTML of the line, when available. */
+  readonly html?: string;
+  /** Plain-text code of the line, rendered safely without `[innerHTML]`. */
+  readonly text?: string;
   /** Share of the schedule of the line, if it has instructions. */
   readonly gutter?: LineGutter;
   /** Pallas primitives of the line, listed instead of missing code. */

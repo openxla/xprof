@@ -22142,6 +22142,64 @@ TEST(TimelineTest, CalculateAndEmitMetricsEscapesSpecialAndNonAsciiNames) {
   EXPECT_DOUBLE_EQ(parsed["counters"][0]["value"].get<double>(), 42.5);
 }
 
+TEST(TimelineTest, CalculateAndEmitMetricsOmitsNonFiniteCounterPoints) {
+  ColorPalette palette = ColorPalette::Default();
+  Timeline timeline(palette);
+  FlameChartTimelineData data;
+  data.entry_names = {"op_a"};
+  data.entry_start_times = {10.0};
+  data.entry_total_times = {5.0};
+  data.entry_self_times = {5.0};
+  data.groups.push_back({.type = Group::Type::kCounter,
+                         .name = "Power \"PL4\"\\n",
+                         .start_level = 0,
+                         .nesting_level = 0,
+                         .expanded = true});
+  constexpr double kNan = std::numeric_limits<double>::quiet_NaN();
+  constexpr double kInf = std::numeric_limits<double>::infinity();
+  CounterData counter_data;
+  counter_data.timestamps = {10.0, 20.0, 30.0, kNan, kInf, 40.0};
+  counter_data.values = {kNan, kInf, -kInf, 50.0, 60.0, 42.5};
+  counter_data.min_value = 0.0;
+  counter_data.max_value = 100.0;
+  counter_data.event_stats = "series\t\"w\"";
+  data.counter_data_by_group_index[0] = std::move(counter_data);
+  timeline.SetTimelineData(std::move(data));
+
+  std::string json;
+  timeline.set_event_callback([&](absl::string_view, const EventData& d) {
+    if (auto it = d.find(kEventsSelectedData); it != d.end()) {
+      json = std::any_cast<std::string>(it->second);
+    }
+  });
+  SetSelectedEventIndices(timeline, {0});
+  timeline.selected_counter_points_for_test() = {
+      {-1, 0}, {99, 0}, {0, -1}, {0, 99}, {0, 0},
+      {0, 1},  {0, 2},  {0, 3},  {0, 4},  {0, 5},
+  };
+  timeline.CalculateAndEmitMetrics_for_test();
+  nlohmann::json parsed =
+      nlohmann::json::parse(json, /*cb=*/nullptr, /*allow_exceptions=*/false);
+  ASSERT_FALSE(parsed.is_discarded()) << "Invalid JSON: " << json;
+  ASSERT_EQ(parsed["metrics"].size(), 1);
+  ASSERT_EQ(parsed["counters"].size(), 1);
+  EXPECT_EQ(parsed["counters"][0]["counter"].get<std::string>(),
+            "Power \"PL4\"\\n");
+  EXPECT_EQ(parsed["counters"][0]["series"].get<std::string>(),
+            "series\t\"w\"");
+  EXPECT_DOUBLE_EQ(parsed["counters"][0]["time"].get<double>(), 40.0);
+  EXPECT_DOUBLE_EQ(parsed["counters"][0]["value"].get<double>(), 42.5);
+
+  json.clear();
+  timeline.selected_event_indices_for_test().clear();
+  timeline.selected_counter_points_for_test() = {{0, 0}, {0, 1}, {0, 3}};
+  timeline.CalculateAndEmitMetrics_for_test();
+  nlohmann::json all_non_finite =
+      nlohmann::json::parse(json, /*cb=*/nullptr, /*allow_exceptions=*/false);
+  ASSERT_FALSE(all_non_finite.is_discarded()) << "Invalid JSON: " << json;
+  EXPECT_TRUE(all_non_finite["counters"].empty());
+}
+
 TEST_F(MockTimelineImGuiFixture, GetEventSelected_EmptyGroups) {
   FlameChartTimelineData data;
   data.entry_names.push_back("Event A");

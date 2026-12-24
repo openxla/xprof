@@ -42,25 +42,24 @@ absl::Status RooflineModelProcessor::ProcessSession(
   OpStats combined_op_stats;
   TF_RETURN_IF_ERROR(ConvertMultiXSpaceToCombinedOpStatsWithCache(
       session_snapshot, &combined_op_stats));
-  RooflineModelDatabase result = ConvertOpStatsToRooflineModel(
-      combined_op_stats, {.include_infeed_outfeed = true});
-  RooflineModelDatabase result_without_infeed_outfeed =
-      ConvertOpStatsToRooflineModel(combined_op_stats,
-                                    {.include_infeed_outfeed = false});
-  result.mutable_roofline_model_record()->MergeFrom(
-      result_without_infeed_outfeed.roofline_model_record());
-  SetOutput(RooflineModelToDataTableJson(result), "application/json");
-  return absl::OkStatus();
+  return ProcessCombinedOpStats(session_snapshot, combined_op_stats, options);
 }
 
 absl::Status RooflineModelProcessor::ProcessCombinedOpStats(
     const SessionSnapshot& session_snapshot, const OpStats& combined_op_stats,
     const tensorflow::profiler::ToolOptions& options) {
+  bool apply_time_scale_multiplier =
+      tensorflow::profiler::GetParamWithDefault<bool>(
+          options, "apply_time_scale_multiplier", false);
   RooflineModelDatabase result = ConvertOpStatsToRooflineModel(
-      combined_op_stats, {.include_infeed_outfeed = true});
+      combined_op_stats,
+      {.include_infeed_outfeed = true,
+       .apply_time_scale_multiplier = apply_time_scale_multiplier});
   RooflineModelDatabase result_without_infeed_outfeed =
-      ConvertOpStatsToRooflineModel(combined_op_stats,
-                                    {.include_infeed_outfeed = false});
+      ConvertOpStatsToRooflineModel(
+          combined_op_stats,
+          {.include_infeed_outfeed = false,
+           .apply_time_scale_multiplier = apply_time_scale_multiplier});
 
   result.mutable_roofline_model_record()->MergeFrom(
       result_without_infeed_outfeed.roofline_model_record());

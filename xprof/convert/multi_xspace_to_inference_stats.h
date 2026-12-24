@@ -58,8 +58,8 @@ DataTable CreateTensorPatternDataTable(
     const tensorflow::profiler::PerModelInferenceStats& per_model_stats,
     const tensorflow::profiler::TensorPatternDatabase& tensor_pattern_db);
 
-std::string InferenceStatsToDataTableJson(
-    const InferenceStats& inference_stats);
+std::string InferenceStatsToDataTableJson(const InferenceStats& inference_stats,
+                                          absl::string_view session_id);
 
 }  // namespace tensorflow::profiler
 

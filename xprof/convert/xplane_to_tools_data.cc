@@ -40,10 +40,10 @@ limitations under the License.
 #include "xprof/convert/framework_op_stats_processor.h"
 #include "xprof/convert/hlo_stats_processor.h"
 #include "xprof/convert/hlo_to_tools_data.h"
+#include "xprof/convert/inference_stats_processor.h"
 #include "xprof/convert/input_pipeline_processor.h"
 #include "xprof/convert/kernel_stats_processor.h"
 #include "xprof/convert/kernel_viewer_registry.h"
-#include "xprof/convert/multi_xspace_to_inference_stats.h"
 #include "xprof/convert/op_profile_processor.h"
 #include "xprof/convert/overview_page_processor.h"
 #include "xprof/convert/pod_viewer_processor.h"
@@ -237,9 +237,9 @@ absl::StatusOr<std::string> ConvertMultiXSpacesToHloStats(
 }
 
 absl::StatusOr<std::string> ConvertMultiXSpacesToRooflineModel(
-    const SessionSnapshot& session_snapshot) {
-  xprof::RooflineModelProcessor processor({});
-  TF_RETURN_IF_ERROR(processor.ProcessSession(session_snapshot, {}));
+    const SessionSnapshot& session_snapshot, const ToolOptions& options) {
+  xprof::RooflineModelProcessor processor(options);
+  TF_RETURN_IF_ERROR(processor.ProcessSession(session_snapshot, options));
   return processor.GetData();
 }
 
@@ -285,14 +285,9 @@ absl::StatusOr<std::string> ConvertDcnCollectiveStatsToToolData(
 
 absl::StatusOr<std::string> ConvertMultiXSpacesToInferenceStats(
     const SessionSnapshot& session_snapshot, const ToolOptions& options) {
-  InferenceStats inference_stats;
-  std::string request_column =
-      GetParamWithDefault<std::string>(options, "request_column", "");
-  std::string batch_column =
-      GetParamWithDefault<std::string>(options, "batch_column", "");
-  TF_RETURN_IF_ERROR(ConvertMultiXSpaceToInferenceStats(
-      session_snapshot, request_column, batch_column, &inference_stats));
-  return InferenceStatsToDataTableJson(inference_stats);
+  xprof::InferenceStatsProcessor processor(options);
+  TF_RETURN_IF_ERROR(processor.ProcessSession(session_snapshot, options));
+  return processor.GetData();
 }
 
 absl::StatusOr<std::string> ConvertMultiXSpacesToSmartSuggestion(
@@ -334,7 +329,7 @@ absl::StatusOr<std::string> ConvertMultiXSpacesToToolData(
   } else if (tool_name == "hlo_stats") {
     tool_data = ConvertMultiXSpacesToHloStats(session_snapshot);
   } else if (tool_name == "roofline_model") {
-    tool_data = ConvertMultiXSpacesToRooflineModel(session_snapshot);
+    tool_data = ConvertMultiXSpacesToRooflineModel(session_snapshot, options);
   } else if (tool_name == "memory_viewer" || tool_name == "graph_viewer") {
     tool_data = ConvertHloProtoToToolData(session_snapshot, tool_name, options);
   } else if (tool_name == "megascale_stats") {

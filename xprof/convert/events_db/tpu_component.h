@@ -39,6 +39,10 @@ enum TpuComponent {
   kSparseCoreTec15 = 100,
   kSparseCoreStepCounter = 118,
   kSparseCoreOverlay = 143,
+  // Per-bundle SparseCore LLO lines: the SCS, then one line per TEC.
+  kSparseCoreScsLlo = 155,
+  kSparseCoreTecLloBase = 156,
+  kSparseCoreTecLloLast = 171,
 };
 
 }  // namespace xprof::events_db::internal

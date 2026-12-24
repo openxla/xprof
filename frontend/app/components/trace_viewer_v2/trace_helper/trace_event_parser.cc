@@ -587,9 +587,7 @@ EMSCRIPTEN_BINDINGS(trace_event_parser) {
       .function(
           "resetView",
           emscripten::optional_override([](traceviewer::Application& app) {
-            traceviewer::Timeline& timeline = app.timeline();
-            timeline.SetVisibleRange(timeline.data_time_range(),
-                                     /*animate=*/true);
+            app.timeline().ResetView();
           }))
       // Same as the 'f' key: zooms to the selected event, if any.
       .function(
@@ -651,7 +649,7 @@ EMSCRIPTEN_BINDINGS(trace_event_parser) {
                       !std::isfinite(end_us)) {
                     return;
                   }
-                  app.timeline().FocusTimeRange(
+                  app.timeline().FocusUserTimeRange(
                       {std::min(start_us, end_us), std::max(start_us, end_us)});
                 }))
       .function("restoreSelectedTimeRange",

@@ -575,12 +575,7 @@ void Application::Shutdown() {
                                  /*use_capture=*/true, nullptr);
 
   // Clean up and release memory.
-  if (timeline_ != nullptr) {
-    EventData event_data;
-    event_data.try_emplace(kViewHistoryCanGoBack, false);
-    event_data.try_emplace(kViewHistoryCanGoForward, false);
-    EventManager::Instance().DispatchEvent(kViewHistoryChanged, event_data);
-  }
+  const bool had_timeline = timeline_ != nullptr;
   feature_flags_cache_.clear();
   traceviewer::SetCanvasUndoRedoEnabled(true);
   track_order_storage_key_ = std::string(kDefaultTrackOrderStorageKey);
@@ -593,6 +588,15 @@ void Application::Shutdown() {
 
   if (ImGui::GetCurrentContext()) {
     ImGui::DestroyContext();
+  }
+  // Dispatch after tearing down `timeline_`, `platform_`, and ImGui so
+  // listeners cannot re-enter a partially destroyed `Application`; `had_timeline`
+  // is captured beforehand so this still fires only when a timeline existed.
+  if (had_timeline) {
+    EventData event_data;
+    event_data.try_emplace(kViewHistoryCanGoBack, false);
+    event_data.try_emplace(kViewHistoryCanGoForward, false);
+    EventManager::Instance().DispatchEvent(kViewHistoryChanged, event_data);
   }
 }
 

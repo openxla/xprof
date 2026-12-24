@@ -21,7 +21,8 @@ The browser remembers your choice. A link with `use_trace_viewer_v2=true` or
 `use_trace_viewer_v2=false` overrides that choice.
 
 ![Trace Viewer v1 showing TPU tracks](images/trace_viewer.png)
-*The timeline screenshots in this guide show v1.*
+*The v1 timeline has a Find Events box. For the minimap and Search events box,
+see [Trace Viewer v2](#trace-viewer-v2).*
 
 ### Supported Platforms
 
@@ -107,6 +108,13 @@ WebGPU/Canvas for high-performance rendering.
 the URL. Once the trace loads, click **Take the tour** for tips or press `?`
 for keyboard shortcuts.
 
+The following screenshots use a synthetic training trace. In this example,
+select **Step 3** on the **Training steps** track and press `F`. The minimap
+above the timeline shows which part of the trace you're viewing. Drag either
+handle to compare Step 3 with its neighbors.
+
+![Trace Viewer v2 with Step 3 selected and the visible time window outlined in the minimap](images/trace_viewer_v2_timeline.png)
+
 #### Find an event and return to your view
 
 *   Press `/` or `Ctrl+F` (`Cmd+F` on macOS) to focus **Search events**.
@@ -129,6 +137,12 @@ for keyboard shortcuts.
     narrow toolbar, look under **More options**. The viewer remembers up to 50
     views. Pause for half a second to record a view. Scrolling vertically
     updates the position within a view without adding another view.
+
+For example, searching for `MatMul` finds five matches in the sample trace.
+Press `Enter` to move between matches. For the third match, **Event details**
+shows a start time of 29.5 ms and a duration of 2.65 ms.
+
+![The third MatMul result selected on the Compute track with Event details below](images/trace_viewer_v2_search.png)
 
 #### Navigate and organize tracks
 
@@ -176,6 +190,13 @@ for keyboard shortcuts.
     separate from view navigation. On macOS, use `Cmd+Z` to undo and
     `Cmd+Shift+Z` to redo. `Cmd+Y` stays with the browser. On other platforms,
     use `Ctrl+Z` to undo and `Ctrl+Shift+Z` or `Ctrl+Y` to redo.
+
+To flag the longer **Get batch** event in Step 3, clear the search and drag
+across the event in Measure mode. Click the range label and add a note, such
+as `Check input wait`. The note appears both on the timeline and in
+**Annotations**.
+
+![A measured range over Get batch with Check input wait on the timeline and in the Annotations panel](images/trace_viewer_v2_annotations.png)
 
 #### Follow related events
 

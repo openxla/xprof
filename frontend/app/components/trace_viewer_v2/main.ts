@@ -528,6 +528,7 @@ declare global {
        * have is infinite.
        */
       setLoadedRequestRange?(startUs: number, endUs: number): void;
+      setUserVisibleRange?(startUs: number, endUs: number): void;
       getDataTimeRange?(): [number, number] | undefined;
       setVisibleFlowCategory(categoryId: number): void;
       setVisibleFlowCategories(categoryIds: number[]): void;

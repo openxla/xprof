@@ -3014,11 +3014,42 @@ void Timeline::SetVisibleRange(const TimeRange& range, bool animate) {
   if (redraw_callback_) redraw_callback_();
 }
 
+void Timeline::ApplyUserVisibleRange(const TimeRange& range, bool animate,
+                                     PendingRevealCancelMode cancel_mode) {
+  const bool keep_pending_reveal =
+      cancel_mode == PendingRevealCancelMode::kIfTargetLeavesRange &&
+      pending_counter_reveal_.has_value() &&
+      range.Contains({pending_counter_reveal_->time_us,
+                      pending_counter_reveal_->time_us});
+  if (!keep_pending_reveal) {
+    pending_counter_reveal_.reset();
+  }
+  SetVisibleRange(range, animate);
+  EmitViewportChanged(range);
+}
+
+void Timeline::SetUserVisibleRange(TimeRange range) {
+  ConstrainTimeRange(range);
+  ApplyUserVisibleRange(range, /*animate=*/false);
+}
+
 void Timeline::ShowTimeRange(TimeRange range) {
   if (data_time_range_.duration() <= 0.0) return;
   ConstrainTimeRange(range);
-  SetVisibleRange(range, /*animate=*/true);
-  EmitViewportChanged(range);
+  ApplyUserVisibleRange(range, /*animate=*/true);
+}
+
+void Timeline::ResetView() {
+  if (data_time_range_.duration() <= 0.0) {
+    SetVisibleRange(data_time_range_, /*animate=*/true);
+    return;
+  }
+  ApplyUserVisibleRange(data_time_range_, /*animate=*/true);
+}
+
+void Timeline::FocusUserTimeRange(const TimeRange& range) {
+  pending_counter_reveal_.reset();
+  FocusTimeRange(range);
 }
 
 bool Timeline::IsValidViewRange(const TimeRange& range) {
@@ -4762,6 +4793,7 @@ void Timeline::ResetForNewDataset() {
   is_refetch_in_flight_ = false;
 
   // Selection and hover.
+  has_reported_single_selection_ = false;
   SetSelectedEventIndex(-1);
   ClearCounterSelection();
   selected_event_indices_.clear();
@@ -6373,6 +6405,7 @@ void Timeline::EmitEventSelected(int event_index) {
   if (!event_tooltip_enabled_) {
     PopulateEventSelectedScheduleDetails(event_index, event_data);
   }
+  has_reported_single_selection_ = true;
   event_callback_(kEventSelected, event_data);
 }
 
@@ -6425,7 +6458,7 @@ void Timeline::SelectAdjacentEvent(std::string op_name, bool is_operand) {
     ShowNavigationWarningNotification("Event not found");
     return;
   }
-  ZoomEvent(indices.front());
+  RevealEvent(indices.front());
 }
 
 void Timeline::EmitEventHovered(int event_index, float mouse_x, float mouse_y) {
@@ -6782,7 +6815,7 @@ void Timeline::ExpandRelatedTracks(int event_index) {
 
 void Timeline::EmitCounterSampleSelected(int group_index, size_t sample_index,
                                          const CounterData& data, double val,
-                                         std::optional<int64_t> bundle) const {
+                                         std::optional<int64_t> bundle) {
   if (!event_callback_) return;
   const std::string& name = timeline_data_.groups[group_index].name;
   const Microseconds sample_ts = data.timestamps[sample_index];
@@ -6810,6 +6843,7 @@ void Timeline::EmitCounterSampleSelected(int group_index, size_t sample_index,
     event_data.try_emplace(kEventSelectedCounterValueFormatted,
                            FormatCounterValue(val, data.unit));
   }
+  has_reported_single_selection_ = true;
   event_callback_(kEventSelected, event_data);
 }
 
@@ -6919,6 +6953,9 @@ bool Timeline::RevealCounterSampleInternal(absl::string_view name,
                        (is_incremental_loading_ && !is_refetch_in_flight_),
     };
     pending_navigation_event_id_.reset();
+    // Only the public RevealCounterSample() passes allow_defer=true; automatic
+    // resolution passes allow_defer=false, so clearing this cannot retry-loop.
+    last_failed_fetch_.reset();
     if (in_data_range) {
       FocusTimeRange({time_us, time_us});
     }
@@ -7138,8 +7175,10 @@ void Timeline::Pan(Pixel pixel_amount, bool warn_at_boundary) {
 
   // Snap mouse drags directly so the timeline tracks the cursor without lag;
   // animate keyboard and wheel pans when smooth navigation is on.
-  SetVisibleRange(new_range, /*animate=*/!is_mouse_drag_panning_);
-  EmitViewportChanged(new_range);
+  ApplyUserVisibleRange(
+      new_range, /*animate=*/!is_mouse_drag_panning_,
+      is_wheel_panning_ ? PendingRevealCancelMode::kIfTargetLeavesRange
+                        : PendingRevealCancelMode::kAlways);
 }
 
 void Timeline::Scroll(Pixel pixel_amount) {
@@ -7242,8 +7281,7 @@ void Timeline::Zoom(float zoom_factor, Microseconds pivot) {
 
   // Update the target of the animated visible range. The timeline will animate
   // towards this new zoom level.
-  SetVisibleRange(new_range, /*animate=*/true);
-  EmitViewportChanged(new_range);
+  ApplyUserVisibleRange(new_range, /*animate=*/true);
 }
 
 void Timeline::ApplySnapping(TimeRange& range) {
@@ -10024,7 +10062,7 @@ bool Timeline::HandleKeyboard() {
 
   // Reset viewport zoom ('0')
   if (ImGui::IsKeyPressed(ImGuiKey_0)) {
-    SetVisibleRange(data_time_range_, /*animate=*/true);
+    ResetView();
     is_interacting = true;
   }
 
@@ -10148,7 +10186,9 @@ bool Timeline::HandleWheel() {
     // Pass warn_at_boundary = false to suppress warning toast notifications
     // caused by unintentional horizontal drift during trackpad or wheel
     // scrolling.
+    is_wheel_panning_ = !io.KeyShift;
     Pan(horizontal_pan_delta, /*warn_at_boundary=*/false);
+    is_wheel_panning_ = false;
   }
   if (vertical_scroll_delta != 0.0f) Scroll(vertical_scroll_delta);
 
@@ -10239,8 +10279,9 @@ void Timeline::ProcessPendingScroll() {
 }
 
 void Timeline::HandleEventDeselection() {
-  const bool has_single_selection =
-      (selected_event_index_ != -1 || selected_group_index_ != -1);
+  const bool has_single_selection = has_reported_single_selection_ ||
+                                    selected_event_index_ != -1 ||
+                                    selected_group_index_ != -1;
   const bool has_rectangle_selection =
       (!selected_event_indices_.empty() || !selected_counter_points_.empty());
 
@@ -10255,6 +10296,7 @@ void Timeline::HandleEventDeselection() {
     if (is_click) {
       pending_counter_reveal_.reset();
       if (has_single_selection) {
+        has_reported_single_selection_ = false;
         SetSelectedEventIndex(-1);
         ClearCounterSelection();
 
@@ -10633,6 +10675,8 @@ bool Timeline::HandleSelectionOrTimeRangeAddition(
           dur_us);
       EventData event_data;
       event_data.try_emplace(kEventsSelectedData, json);
+      event_data.try_emplace(kEventsSelectedStartUs, start_us);
+      event_data.try_emplace(kEventsSelectedExtentUs, dur_us);
       PopulateMultiSelectionScheduleDetails(start_us, dur_us, event_data);
       event_callback_(kEventsSelected, event_data);
     }
@@ -11981,6 +12025,7 @@ void Timeline::FindSelectedEvents(const ImRect& selection_rect) {
   selected_event_indices_.reserve(total_events);
   selected_counter_points_.clear();
   pending_counter_reveal_.reset();
+  has_reported_single_selection_ = false;
   SetSelectedEventIndex(-1);
   ClearCounterSelection();
 
@@ -12232,6 +12277,8 @@ void Timeline::CalculateAndEmitMetrics() {
 
   EventData event_data;
   event_data.try_emplace(kEventsSelectedData, json);
+  event_data.try_emplace(kEventsSelectedStartUs, selection_start_us);
+  event_data.try_emplace(kEventsSelectedExtentUs, selection_extent_us);
 
   if (!event_tooltip_enabled_) {
     PopulateMultiSelectionScheduleDetails(selection_start_us,

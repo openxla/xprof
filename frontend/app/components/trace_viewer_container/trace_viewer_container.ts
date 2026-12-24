@@ -30,7 +30,7 @@ import {MatMenuModule} from '@angular/material/menu';
 import {MatProgressBarModule} from '@angular/material/progress-bar';
 import {MatProgressSpinnerModule} from '@angular/material/progress-spinner';
 import {MatSidenavModule} from '@angular/material/sidenav';
-import {MatSort, MatSortModule} from '@angular/material/sort';
+import {MatSort, MatSortModule, Sort} from '@angular/material/sort';
 import {MatTableDataSource, MatTableModule} from '@angular/material/table';
 import {MatTabsModule} from '@angular/material/tabs';
 import {
@@ -120,6 +120,7 @@ import {
 // Imported outside copybara strip block so shared helpers are available in OSS builds.
 import {
   formatTimeUs,
+  hasCommandModifier,
   hasOpenOverlayDialog,
   isEditableKeyboardEventTarget,
   splitTimeUs,
@@ -171,6 +172,8 @@ export type {
   SelectedEventDependenciesDetail,
   ValidatedMiniGraphAdjacentNodes,
 };
+
+const UNSORTED: Readonly<Sort> = {active: '', direction: ''};
 
 const DEPRECATED_STORAGE_KEYS = [
   'trace_viewer_timing_prompted',
@@ -2054,13 +2057,35 @@ export class TraceViewerContainer
   @ViewChild('resetViewBtn') resetViewBtn?: ElementRef<HTMLButtonElement>;
   @ViewChild('zoomToSelectionBtn')
   zoomToSelectionBtn?: ElementRef<HTMLButtonElement>;
-  @ViewChild(MatSort) set sort(matSort: MatSort | undefined) {
-    if (matSort) {
-      this.selectedEventPropertiesDataSource.sort = matSort;
-      this.metricsDataSource.sort = matSort;
-      this.countersDataSource.sort = matSort;
-      this.rawEventsDataSource.sort = matSort;
+  metricsSortState: Readonly<Sort> = UNSORTED;
+  countersSortState: Readonly<Sort> = UNSORTED;
+
+  onMetricsSortChange(sort: Sort): void {
+    this.metricsSortState = sort;
+  }
+
+  onCountersSortChange(sort: Sort): void {
+    this.countersSortState = sort;
+  }
+
+  private bindSort<T>(
+    dataSource: MatTableDataSource<T>,
+    matSort?: MatSort,
+  ): void {
+    const nextSort = matSort ?? null;
+    if (dataSource.sort !== nextSort) {
+      dataSource.sort = nextSort;
     }
+  }
+
+  @ViewChild('metricsSort')
+  set metricsSort(matSort: MatSort | undefined) {
+    this.bindSort(this.metricsDataSource, matSort);
+  }
+
+  @ViewChild('countersSort')
+  set countersSort(matSort: MatSort | undefined) {
+    this.bindSort(this.countersDataSource, matSort);
   }
 
   /**
@@ -2345,6 +2370,13 @@ export class TraceViewerContainer
     window.addEventListener('keydown', this.keyDownEventListener);
     if (this.useTraceViewerV2) {
       this.initializeWasm.emit();
+    }
+    this.syncV1MouseUpListener();
+  }
+
+  private syncV1MouseUpListener(): void {
+    if (this.useTraceViewerV2) {
+      window.removeEventListener('mouseup', this.mouseUpEventListener);
     } else {
       window.addEventListener('mouseup', this.mouseUpEventListener);
     }
@@ -2413,9 +2445,7 @@ export class TraceViewerContainer
       this.selectedEventDependenciesEventListener,
     );
     window.removeEventListener('keydown', this.keyDownEventListener);
-    if (!this.useTraceViewerV2) {
-      window.removeEventListener('mouseup', this.mouseUpEventListener);
-    }
+    window.removeEventListener('mouseup', this.mouseUpEventListener);
     // Unsubscribes all pending subscriptions.
     this.destroyed.next();
     this.destroyed.complete();
@@ -2426,8 +2456,6 @@ export class TraceViewerContainer
     const isEnteringV2 =
       changes['useTraceViewerV2'] !== undefined && this.useTraceViewerV2;
     if (isEnteringV2) {
-      // While Trace Viewer v1 is shown, its mode keys also set
-      // `currentMouseMode`.
       this.currentMouseMode = loadSavedMouseMode();
     }
     if (changes['traceViewerModule']) {
@@ -2594,6 +2622,9 @@ export class TraceViewerContainer
         this.syncCanvasAnnotationLabels();
       }
     }
+    if (changes['useTraceViewerV2']) {
+      this.syncV1MouseUpListener();
+    }
     if (changes['selectedEvent']) {
       this.selectedJsonSnippet = '';
       const eventAnchor = toCommentAnchor(this.selectedEvent);
@@ -2617,6 +2648,8 @@ export class TraceViewerContainer
         this.selectedEventPresentInTimeline = true;
         this.resolvedOperandNames = undefined;
         this.resolvedConsumerNames = undefined;
+        this.metricsSortState = UNSORTED;
+        this.countersSortState = UNSORTED;
       }
       this.selectedEventJson = this.buildSelectedEventJson();
       this.updateMiniGraph();
@@ -2714,6 +2747,7 @@ export class TraceViewerContainer
   }
 
   private readonly keyDownEventListener = (event: KeyboardEvent) => {
+    if (isEditableKeyboardEventTarget(event)) return;
     if (this.useTraceViewerV2) {
       this.handleV2KeyDown(event);
     } else {
@@ -2746,13 +2780,10 @@ export class TraceViewerContainer
   }
 
   private handleV2KeyDown(event: KeyboardEvent): void {
-    if (isEditableKeyboardEventTarget(event)) return;
     if (this.showFeatureOnboarding) {
       if (
         event.key === ';' &&
-        !event.ctrlKey &&
-        !event.metaKey &&
-        !event.altKey &&
+        !hasCommandModifier(event) &&
         !this.hasOpenModalDialog()
       ) {
         this.toggleSettings.emit();
@@ -2790,14 +2821,19 @@ export class TraceViewerContainer
       !this.hasOpenModalDialog() &&
       !hasNonEmptyDomSelection() &&
       !this.isFocusInFindableTextPanel();
+    if (isFind) {
+      if (this.focusSearchBox()) {
+        event.preventDefault();
+      }
+      return;
+    }
+
+    if (hasCommandModifier(event)) return;
+
     if (event.key === '/') {
       this.searchBox?.nativeElement?.focus();
       this.searchBox?.nativeElement?.select();
       event.preventDefault();
-    } else if (isFind) {
-      if (this.focusSearchBox()) {
-        event.preventDefault();
-      }
     } else if (event.key === '?') {
       this.openHelpDialog();
       event.preventDefault();
@@ -2815,27 +2851,19 @@ export class TraceViewerContainer
   }
 
   private handleV1KeyDown(event: KeyboardEvent): void {
-    // Disable hotkey listening when typing in the input box
-    const el = event.target as HTMLInputElement;
-    if (el.type === 'text') return;
+    if (hasCommandModifier(event)) {
+      return;
+    }
     switch (event.key) {
       case 'a':
       case 'd':
       case 's':
       case 'w':
-        this.tvIframe?.nativeElement?.contentWindow?.focus();
-        break;
       case '1':
-        this.setMouseMode(MouseMode.SELECT);
-        break;
       case '2':
-        this.setMouseMode(MouseMode.PAN);
-        break;
       case '3':
-        this.setMouseMode(MouseMode.ZOOM);
-        break;
       case '4':
-        this.setMouseMode(MouseMode.TIMING);
+        this.tvIframe?.nativeElement?.contentWindow?.focus();
         break;
       default:
         break;

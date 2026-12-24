@@ -19,6 +19,7 @@ limitations under the License.
 #include <cstddef>
 #include <cstdint>
 #include <string>
+#include <tuple>
 #include <vector>
 
 #include "absl/base/nullability.h"
@@ -147,18 +148,23 @@ void SortAndPruneChildren(int k, int level, Node* root) {
   k = level > 0 ? root->children_size() : k;
 
   if (root->children_size() > 1) {
-    if (root->has_xla() && IsFusion(root->xla().category())) {
-      // Sort the children under fusion node by raw flops.
-      *root->mutable_children() =
-          TopKChildren(root, k, [](const Node* a, const Node* b) {
-            return a->metrics().raw_flops() > b->metrics().raw_flops();
-          }).children();
-    } else {
-      *root->mutable_children() =
-          TopKChildren(root, k, [](const Node* a, const Node* b) {
-            return a->metrics().raw_time() > b->metrics().raw_time();
-          }).children();
-    }
+    // Sort the children under fusion node by raw flops, others by raw time.
+    const bool by_flops = root->has_xla() && IsFusion(root->xla().category());
+    auto metric = [by_flops](const Node* node) {
+      return by_flops ? node->metrics().raw_flops()
+                      : node->metrics().raw_time();
+    };
+    *root->mutable_children() =
+        TopKChildren(root, k, [&metric](const Node* a, const Node* b) {
+          if (metric(a) != metric(b)) {
+            return metric(a) > metric(b);
+          }
+          // Break ties to make the order deterministic.
+          return std::forward_as_tuple(a->name(), a->xla().expression(),
+                                       a->xla().program_id()) <
+                 std::forward_as_tuple(b->name(), b->xla().expression(),
+                                       b->xla().program_id());
+        }).children();
   }
 }
 

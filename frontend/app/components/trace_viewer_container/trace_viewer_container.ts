@@ -93,6 +93,7 @@ import {
   type HloMiniGraphInput,
   type HloMiniGraphNode,
   type HloMiniGraphNodeRole,
+  HloNeighborPreviews,
   parseAdjacentNodeInfo,
   parseMiniGraphAdjacentNodes,
   type ValidatedMiniGraphAdjacentNodes,
@@ -152,6 +153,7 @@ import {debounceTime, distinctUntilChanged, takeUntil} from 'rxjs/operators';
 
 export {
   buildHloMiniGraph,
+  HloNeighborPreviews,
   ONBOARDING_DISABLED_STORAGE_KEY,
   parseAdjacentNodeInfo,
   parseMiniGraphAdjacentNodes,
@@ -1275,7 +1277,7 @@ export class TraceViewerContainer
     } else if (node.role === 'selected' && this.selectedEventIndex >= 0) {
       this.traceViewerModule?.application
         ?.instance()
-        ?.selectEvent?.(this.selectedEventIndex);
+        ?.revealEvent?.(this.selectedEventIndex);
     }
   }
 

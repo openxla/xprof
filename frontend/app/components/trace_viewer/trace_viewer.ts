@@ -52,6 +52,7 @@ import {
   COLOR_PALETTE_ONBOARDING_STEP_ID,
   type EntrySelectedEventDetail,
   type EventsSelectedEventDetail,
+  HloNeighborPreviews,
   type SelectedEvent,
   type SelectedEventProperty,
   TraceViewerContainer,
@@ -373,6 +374,7 @@ export class TraceViewer implements OnInit, AfterViewInit, OnDestroy {
     string,
     AdjacentNodesResponse
   >();
+  private readonly neighborPreviews = new HloNeighborPreviews();
   private readonly pendingAdjacentNodesFetches = new Set<string>();
   private queryString = '';
   private traceLoadToken = 0;
@@ -1175,6 +1177,7 @@ export class TraceViewer implements OnInit, AfterViewInit, OnDestroy {
     this.processes.clear();
     this.eventArgsCache.clear();
     this.hloAdjacentNodesCache.clear();
+    this.neighborPreviews.clear();
   }
 
   private clearActiveViewer(): void {
@@ -1549,6 +1552,11 @@ export class TraceViewer implements OnInit, AfterViewInit, OnDestroy {
     }
     const nextHlo = getHloNameAndModule(properties);
     if (prevHlo.name !== nextHlo.name || prevHlo.module !== nextHlo.module) {
+      if (event.adjacentNodes) {
+        this.traceViewerModule?.SetSelectedEventDependencies?.([], []);
+        event.adjacentNodes = undefined;
+      }
+      event.pendingGraphKey = undefined;
       properties = properties.filter(
         (prop) => prop.property !== 'Operands' && prop.property !== 'Consumers',
       );
@@ -1856,7 +1864,7 @@ export class TraceViewer implements OnInit, AfterViewInit, OnDestroy {
       return;
     }
 
-    const key = `${name}-${module}`;
+    const key = JSON.stringify([module, name]);
     const cachedAdjNodes = this.hloAdjacentNodesCache.get(key);
     if (cachedAdjNodes) {
       this.injectAdjacentNodes({
@@ -1865,6 +1873,21 @@ export class TraceViewer implements OnInit, AfterViewInit, OnDestroy {
         targetModuleName: module,
       });
       return;
+    }
+    if (!this.selectedEvent || this.selectedEvent.pendingGraphKey === key) {
+      return;
+    }
+    const preview = this.neighborPreviews.get(module, name);
+    this.selectedEvent = {
+      ...this.selectedEvent,
+      pendingGraphKey: key,
+      adjacentNodes: preview,
+    };
+    if (preview) {
+      this.traceViewerModule?.SetSelectedEventDependencies?.(
+        preview.operand_names,
+        preview.consumer_names,
+      );
     }
     if (this.pendingAdjacentNodesFetches.has(key)) return;
 
@@ -1885,8 +1908,23 @@ export class TraceViewer implements OnInit, AfterViewInit, OnDestroy {
       .pipe(
         takeUntil(this.datasetReset),
         takeUntil(this.destroyed),
+        catchError((error: unknown) => {
+          console.warn('Failed to fetch adjacent nodes:', error);
+          return of(null);
+        }),
         finalize(() => {
           this.pendingAdjacentNodesFetches.delete(key);
+          // A failed or canceled lookup must not leave a preview looking final.
+          if (this.selectedEvent?.pendingGraphKey === key) {
+            if (this.selectedEvent.adjacentNodes) {
+              this.traceViewerModule?.SetSelectedEventDependencies?.([], []);
+            }
+            this.selectedEvent = {
+              ...this.selectedEvent,
+              pendingGraphKey: undefined,
+              adjacentNodes: undefined,
+            };
+          }
         }),
       )
       .subscribe((data) => {
@@ -1918,6 +1956,11 @@ export class TraceViewer implements OnInit, AfterViewInit, OnDestroy {
       return;
     }
 
+    this.neighborPreviews.remember(
+      targetModuleName,
+      targetNodeName,
+      adjacentNodes,
+    );
     const properties = [...this.selectedEventProperties];
     properties.push({
       property: 'Operands',
@@ -1928,7 +1971,11 @@ export class TraceViewer implements OnInit, AfterViewInit, OnDestroy {
       value: adjacentNodes.consumer_names.join(', '),
     });
     this.selectedEventProperties = properties;
-    this.selectedEvent = {...this.selectedEvent, adjacentNodes};
+    this.selectedEvent = {
+      ...this.selectedEvent,
+      pendingGraphKey: undefined,
+      adjacentNodes,
+    };
 
     // The timeline resolves the names to events and draws the HLO dependency
     // arrows (behind the `enable_hlo_dependency_arrows` flag).

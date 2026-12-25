@@ -34,11 +34,13 @@ from tests.ui.sxs_diff_engine import resolve_scenario_runs
 from tests.ui.ui_helpers import assert_component_geometry
 from tests.ui.ui_helpers import assert_healthy
 from tests.ui.ui_helpers import build_tool_url
+from tests.ui.ui_helpers import control_kernel_viewer_tour
 from tests.ui.ui_helpers import expand_op_profile_row
 from tests.ui.ui_helpers import filter_table_rows
 from tests.ui.ui_helpers import plot_graph_node
 from tests.ui.ui_helpers import select_category_filter
 from tests.ui.ui_helpers import select_host
+from tests.ui.ui_helpers import select_kernel_rail_item
 from tests.ui.ui_helpers import select_memory_id
 from tests.ui.ui_helpers import select_module
 from tests.ui.ui_helpers import select_op_profile_group_by
@@ -46,6 +48,7 @@ from tests.ui.ui_helpers import select_session
 from tests.ui.ui_helpers import sort_table_column
 from tests.ui.ui_helpers import step_history
 from tests.ui.ui_helpers import switch_tool
+from tests.ui.ui_helpers import toggle_kernel_rail
 from tests.ui.ui_helpers import URL_SETTLE_TIMEOUT_MS
 
 
@@ -64,6 +67,9 @@ class ActionType(str, enum.Enum):
   SELECT_CATEGORY_FILTER = "select_category_filter"
   FILTER_TABLE_ROWS = "filter_table_rows"
   SORT_TABLE_COLUMN = "sort_table_column"
+  TOGGLE_KERNEL_RAIL = "toggle_kernel_rail"
+  SELECT_KERNEL_RAIL_ITEM = "select_kernel_rail_item"
+  CONTROL_KERNEL_VIEWER_TOUR = "control_kernel_viewer_tour"
   GO_BACK = "go_back"
   GO_FORWARD = "go_forward"
 
@@ -208,6 +214,12 @@ def dispatch_action(
       filter_table_rows(page, step.target)
     case ActionType.SORT_TABLE_COLUMN:
       sort_table_column(page, step.target)
+    case ActionType.TOGGLE_KERNEL_RAIL:
+      toggle_kernel_rail(page, step.target)
+    case ActionType.SELECT_KERNEL_RAIL_ITEM:
+      select_kernel_rail_item(page, step.target)
+    case ActionType.CONTROL_KERNEL_VIEWER_TOUR:
+      control_kernel_viewer_tour(page, step.target)
     case ActionType.GO_BACK | ActionType.GO_FORWARD:
       step_history(page, step.target, step.action == ActionType.GO_FORWARD)
       _wait_for_tool_data(page, step.target)

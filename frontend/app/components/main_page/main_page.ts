@@ -27,6 +27,7 @@ import {
   DATA_SERVICE_INTERFACE_TOKEN,
   DataServiceV2Interface,
 } from 'org_xprof/frontend/app/services/data_service_v2/data_service_v2_interface';
+import {registerXprofNavigationTools} from 'org_xprof/frontend/app/services/webmcp/navigation_tools';
 import {
   getCurrentRun,
   getErrorMessage,
@@ -229,6 +230,26 @@ export class MainPage implements OnDestroy {
       .subscribe((version: string | null) => {
         this.pluginVersion = version || '';
       });
+    registerXprofNavigationTools({
+      getSnapshot: () => ({
+        sessionId: this.currentRun,
+        activeTool: this.currentTag === 'empty' ? '' : this.currentTag,
+        toolsReady: this.navigationReady,
+        loading: this.loading,
+        availableTools: filterUiTools(this.availableTools)
+          .filter((tag) => tag !== 'empty')
+          .map((tag) => ({key: tag, label: this.getToolLabel(tag)})),
+      }),
+      navigateToTool: async (toolKey: string) => {
+        const navigated = await this.router.navigate([toolKey], {
+          queryParams: this.getToolQueryParams(toolKey),
+        });
+        if (navigated) {
+          this.currentTag = toolKey;
+        }
+        return navigated;
+      },
+    });
   }
 
   get activeTool(): string {

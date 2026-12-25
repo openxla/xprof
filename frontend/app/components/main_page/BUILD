@@ -51,6 +51,7 @@ xprof_ng_module(
         "@org_xprof//frontend/app/services/communication_service",
         "@org_xprof//frontend/app/services/data_service_v2",
         "@org_xprof//frontend/app/services/data_service_v2:data_service_v2_interface",
+        "@org_xprof//frontend/app/services/webmcp",
         "@org_xprof//frontend/app/store",
     ],
 )

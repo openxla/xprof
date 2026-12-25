@@ -1275,7 +1275,7 @@ export class TraceViewerContainer
     } else if (node.role === 'selected' && this.selectedEventIndex >= 0) {
       this.traceViewerModule?.application
         ?.instance()
-        ?.selectEvent?.(this.selectedEventIndex);
+        ?.revealEvent?.(this.selectedEventIndex);
     }
   }
 

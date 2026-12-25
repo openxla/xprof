@@ -61,9 +61,11 @@
       <diagnostics-view [diagnostics]="diagnostics"></diagnostics-view>
 
       <div>
-        <chart chartType="Table"
-               [dataInfo]="dataInfo">
-        </chart>
+        @if (dataInfo.data) {
+          <chart chartType="Table"
+                 [dataInfo]="dataInfo">
+          </chart>
+        }
       </div>
     </mat-expansion-panel>
   </mat-accordion>

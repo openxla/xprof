@@ -433,10 +433,15 @@ void AppendCompleteSeriesSliceToBlockCache(
   if (!session.can_build_trace_store || slice_count == 0) {
     return;
   }
+  const size_t total_deltas = static_cast<size_t>(series.deltas_size());
+  if (slice_start_idx >= total_deltas) {
+    return;
+  }
   const ProcessId pid = series.metadata().process_id();
   const ThreadId tid = series.metadata().thread_id();
   const uint32_t default_name_ref = series.metadata().name_ref();
-  const size_t slice_end_idx = slice_start_idx + slice_count;
+  const size_t slice_end_idx =
+      slice_start_idx + std::min(slice_count, total_deltas - slice_start_idx);
   SeriesEventMetadataCursor meta_cursor(series);
 
   for (size_t b_start = slice_start_idx; b_start < slice_end_idx;

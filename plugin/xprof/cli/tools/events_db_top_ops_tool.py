@@ -6,6 +6,7 @@ from typing import Any, Literal
 
 from xprof.cli.internal import decorators
 from xprof.cli.internal import events_db_queries
+
 from xprof.cli.internal.oss import events_db_sql
 
 
@@ -75,8 +76,8 @@ def events_db_top_ops(
   meta_table = events_db_sql.HLO_META_TABLE
   if with_hlo_meta and not meta_table:
     raise ValueError(
-        "with_hlo_meta needs an HloOpMeta table, which local Events DB files"
-        " do not have."
+        "with_hlo_meta requires an HloOpMeta table, which this Events DB"
+        " backend does not provide."
     )
   host_column = events_db_sql.HOST_COLUMN
   filter_host = bool(host and host_column)

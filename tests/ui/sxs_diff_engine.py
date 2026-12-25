@@ -186,6 +186,36 @@ class WaypointDiff:
     return "CHANGED"
 
 
+EMPTY_SESSION_FIXTURE = "empty-session"
+_EMPTY_SESSION_FIXTURES = frozenset({
+    "empty-session",
+    "empty_session",
+})
+
+
+def is_empty_session_fixture(fixture: str) -> bool:
+  """Returns whether `fixture` denotes an empty-session fixture."""
+  return fixture.strip().lower() in _EMPTY_SESSION_FIXTURES
+
+
+def split_goto_target(target: str) -> tuple[str, str | None, str]:
+  """Splits a `<run>[/<tool>][?<query>]` target into `(run, tool, query)`.
+
+  Args:
+    target: Declarative `goto` or `open_new_nav` target string.
+
+  Returns:
+    A 3-tuple `(run, tool, query)` where `tool` is `None` when no `/`
+    separator is present (otherwise the substring after the first `/`) and
+    `query` is the substring after `?` (empty string when absent).
+  """
+  path_part, _, query_part = target.partition("?")
+  if "/" in path_part:
+    run_part, _, tool_part = path_part.partition("/")
+    return run_part, tool_part, query_part
+  return path_part, None, query_part
+
+
 def resolve_profile_logdir(logdir: str) -> str:
   """Unwraps a `<logdir>/plugins/profile` subdirectory when present."""
   profile_subdir = pathlib.Path(logdir) / "plugins" / "profile"
@@ -197,14 +227,18 @@ def resolve_profile_logdir(logdir: str) -> str:
 def make_run_resolver(logdir: str) -> Callable[[str], str]:
   """Returns a resolver mapping a declared run name onto one in the logdir."""
   resolved_dir = pathlib.Path(resolve_profile_logdir(logdir))
-  available = sorted(
-      entry.name for entry in resolved_dir.iterdir() if entry.is_dir()
+  available = (
+      sorted(entry.name for entry in resolved_dir.iterdir() if entry.is_dir())
+      if resolved_dir.is_dir()
+      else []
   )
   # Run directories are named by the capture tooling, which is inconsistent
   # about separators (e.g. "tpu-training" versus "tpu_training").
   by_normalized = {name.replace("-", "_"): name for name in available}
 
   def _resolve(declared: str) -> str:
+    if is_empty_session_fixture(declared):
+      return declared
     if declared in available:
       return declared
     normalized = declared.replace("-", "_")
@@ -226,13 +260,19 @@ def resolve_scenario_runs(
     logdir: str | None = None,
 ) -> Any:
   """Maps declared runs and hosts onto ones present in the logdir."""
-  current_run = resolve_run(getattr(scenario, "fixture"))
+  declared_fixture = getattr(scenario, "fixture")
+  resolved_fixture = (
+      declared_fixture
+      if is_empty_session_fixture(declared_fixture)
+      else resolve_run(declared_fixture)
+  )
+  current_run = resolved_fixture
   resolved_root = (
       pathlib.Path(resolve_profile_logdir(logdir)) if logdir else None
   )
 
   def _resolve_host(run_name: str, declared_host: str) -> str:
-    if resolved_root is None:
+    if resolved_root is None or is_empty_session_fixture(run_name):
       return declared_host
     run_dir = resolved_root / run_name
     if not run_dir.is_dir():
@@ -247,12 +287,26 @@ def resolve_scenario_runs(
   steps = []
   for step in getattr(scenario, "steps"):
     action_val = getattr(step.action, "value", str(step.action))
-    if action_val == "goto" and "/" in step.target:
-      declared, separator, tool = step.target.partition("/")
-      current_run = resolve_run(declared)
-      steps.append(
-          dataclasses.replace(step, target=f"{current_run}{separator}{tool}")
-      )
+    if action_val in ("goto", "open_new_nav"):
+      declared, tool, query_part = split_goto_target(step.target)
+      if tool is not None:
+        current_run = (
+            declared
+            if is_empty_session_fixture(declared)
+            else resolve_run(declared)
+        )
+        query_suffix = f"?{query_part}" if query_part else ""
+        steps.append(
+            dataclasses.replace(
+                step,
+                target=f"{current_run}/{tool}{query_suffix}",
+            )
+        )
+      else:
+        steps.append(step)
+    elif action_val == "open_empty_session":
+      current_run = EMPTY_SESSION_FIXTURE
+      steps.append(step)
     elif action_val == "select_host":
       steps.append(
           dataclasses.replace(
@@ -263,7 +317,7 @@ def resolve_scenario_runs(
       steps.append(step)
   return dataclasses.replace(
       scenario,
-      fixture=resolve_run(getattr(scenario, "fixture")),
+      fixture=resolved_fixture,
       steps=tuple(steps),
   )
 
@@ -288,7 +342,8 @@ def waypoint_names(scenario: Any) -> list[str]:
   names = [f"00_{getattr(scenario, 'initial_tool')}"]
   for idx, step in enumerate(getattr(scenario, "steps"), start=1):
     action_val = getattr(step.action, "value", str(step.action))
-    names.append(f"{idx:02d}_{action_val}_{step.target}")
+    suffix = f"_{step.target}" if step.target else ""
+    names.append(f"{idx:02d}_{action_val}{suffix}")
   return names
 
 

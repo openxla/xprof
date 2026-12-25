@@ -340,6 +340,12 @@
         "expected_selector": "overview-page, overview-viewer"
       }
     ]
+  },
+  {
+    "id": "resilience.empty_session_shell",
+    "fixture": "empty-session",
+    "initial_tool": "overview_page",
+    "steps": []
   }
 ]
 

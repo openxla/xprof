@@ -15,12 +15,14 @@
 """Declarative User Journey State Machine Test Engine for OpenXLA XProf."""
 
 from collections.abc import Callable
+from collections.abc import Mapping
 import dataclasses
 import enum
 import json
 import os
 import pathlib
 import re
+import urllib.parse
 
 from playwright.sync_api import expect
 from playwright.sync_api import Page
@@ -29,13 +31,19 @@ import pytest
 from tests.ui.conftest import BrowserErrors
 from tests.ui.invariants import KNOWN_UNWRAPPED_ROW_SELECTORS
 from tests.ui.journey_capture import settled_tool_url_pattern
+from tests.ui.sxs_diff_engine import is_empty_session_fixture
 from tests.ui.sxs_diff_engine import make_run_resolver
 from tests.ui.sxs_diff_engine import resolve_scenario_runs
+from tests.ui.sxs_diff_engine import split_goto_target
 from tests.ui.ui_helpers import assert_component_geometry
 from tests.ui.ui_helpers import assert_healthy
+from tests.ui.ui_helpers import assert_new_nav_drawer_state
 from tests.ui.ui_helpers import build_tool_url
 from tests.ui.ui_helpers import expand_op_profile_row
 from tests.ui.ui_helpers import filter_table_rows
+from tests.ui.ui_helpers import NEW_NAV_TRUTHY_VALUES
+from tests.ui.ui_helpers import open_empty_session
+from tests.ui.ui_helpers import open_tool_with_new_nav
 from tests.ui.ui_helpers import plot_graph_node
 from tests.ui.ui_helpers import select_category_filter
 from tests.ui.ui_helpers import select_host
@@ -46,6 +54,7 @@ from tests.ui.ui_helpers import select_session
 from tests.ui.ui_helpers import sort_table_column
 from tests.ui.ui_helpers import step_history
 from tests.ui.ui_helpers import switch_tool
+from tests.ui.ui_helpers import toggle_new_nav_drawer
 from tests.ui.ui_helpers import URL_SETTLE_TIMEOUT_MS
 
 
@@ -53,6 +62,9 @@ class ActionType(str, enum.Enum):
   """Permitted declarative state transition action types."""
 
   GOTO = "goto"
+  OPEN_NEW_NAV = "open_new_nav"
+  TOGGLE_NEW_NAV_DRAWER = "toggle_new_nav_drawer"
+  OPEN_EMPTY_SESSION = "open_empty_session"
   SWITCH_TOOL = "switch_tool"
   SELECT_SESSION = "select_session"
   SELECT_HOST = "select_host"
@@ -68,8 +80,17 @@ class ActionType(str, enum.Enum):
   GO_FORWARD = "go_forward"
 
 
-DEFAULT_CATALOG_DIR = pathlib.Path(__file__).resolve().parent / "journeys"
+def _default_catalog_dir() -> pathlib.Path:
+  """Resolves the journeys catalog directory, preserving runfiles symlinks."""
+  local_dir = pathlib.Path(__file__).absolute().parent / "journeys"
+  if local_dir.is_dir():
+    return local_dir
+  return pathlib.Path(__file__).resolve().parent / "journeys"
+
+
+DEFAULT_CATALOG_DIR = _default_catalog_dir()
 DEFAULT_CATALOG_FILE = "diagnostic_journeys.json"
+_RESERVED_TOOL_QUERY_PARAMS = frozenset({"session_path", "run", "tag"})
 
 
 @dataclasses.dataclass(frozen=True)
@@ -179,6 +200,92 @@ def _wait_for_tool_data(page: Page, tool: str) -> None:
   ).to_be_attached(timeout=URL_SETTLE_TIMEOUT_MS)
 
 
+def _parse_query_params(query: str) -> dict[str, str]:
+  """Parses a query string into a mapping, rejecting reserved tool keys."""
+  params = dict(urllib.parse.parse_qsl(query, keep_blank_values=True))
+  reserved = sorted(_RESERVED_TOOL_QUERY_PARAMS.intersection(params))
+  if reserved:
+    raise ValueError(
+        f"Reserved query parameter(s) not allowed in target: {reserved}"
+    )
+  return params
+
+
+def _is_new_nav_enabled(params: Mapping[str, str]) -> bool:
+  """Returns whether `params` enables the new navigation drawer."""
+  return params.get("new_nav") in NEW_NAV_TRUTHY_VALUES
+
+
+def _validate_empty_session_params(
+    tag: str,
+    params: Mapping[str, str],
+    *,
+    action_name: str,
+    require_new_nav: bool = False,
+) -> bool:
+  """Validates empty-session tool/params and returns whether `new_nav` is on."""
+  if tag != "overview_page":
+    raise ValueError(
+        f"Unsupported tool for empty-session {action_name}: {tag!r}."
+        " Only 'overview_page' is supported."
+    )
+  unknown = sorted(set(params) - {"new_nav"})
+  if unknown:
+    raise ValueError(
+        f"Unsupported query parameter(s) for {action_name}: {unknown}"
+    )
+  if require_new_nav:
+    if "new_nav" in params and not _is_new_nav_enabled(params):
+      raise ValueError(
+          f"Contradictory new_nav={params['new_nav']!r} for empty-session"
+          f" {action_name}"
+      )
+    return True
+  return _is_new_nav_enabled(params)
+
+
+def _parse_goto_target(
+    logdir: str, target: str
+) -> tuple[str, str, dict[str, str]]:
+  """Parses a `goto` / `open_new_nav` target into `(run, tag, extra_params)`."""
+  raw_run, raw_tool, query_part = split_goto_target(target)
+  extra_params = _parse_query_params(query_part) if query_part else {}
+  run_name = _resolve_run_name(logdir, raw_run)
+  tag = raw_tool or "overview_page"
+  return run_name, tag, extra_params
+
+
+def _parse_empty_session_target(target: str) -> bool:
+  """Returns whether an `open_empty_session` target enables `new_nav`."""
+  stripped = target.strip()
+  if not stripped:
+    return False
+  if "?" in stripped:
+    prefix, _, query_part = stripped.partition("?")
+    if prefix and not is_empty_session_fixture(prefix):
+      raise ValueError(f"Unsupported empty-session target: {target!r}")
+  elif "=" in stripped:
+    query_part = stripped
+  elif is_empty_session_fixture(stripped):
+    return False
+  else:
+    raise ValueError(f"Unsupported empty-session target: {target!r}")
+  params = _parse_query_params(query_part)
+  return _validate_empty_session_params(
+      "overview_page", params, action_name="open_empty_session"
+  )
+
+
+def _is_empty_session_step(step: JourneyStep) -> bool:
+  """Returns whether `step` navigates to an empty-session view."""
+  if step.action == ActionType.OPEN_EMPTY_SESSION:
+    return True
+  if step.action in (ActionType.GOTO, ActionType.OPEN_NEW_NAV):
+    run_part, _, _ = split_goto_target(step.target)
+    return is_empty_session_fixture(run_part)
+  return False
+
+
 def dispatch_action(
     page: Page, server_url: str, logdir: str, step: JourneyStep
 ) -> None:
@@ -211,14 +318,41 @@ def dispatch_action(
     case ActionType.GO_BACK | ActionType.GO_FORWARD:
       step_history(page, step.target, step.action == ActionType.GO_FORWARD)
       _wait_for_tool_data(page, step.target)
+    case ActionType.OPEN_NEW_NAV:
+      run_name, tag, extra_params = _parse_goto_target(logdir, step.target)
+      if is_empty_session_fixture(run_name):
+        new_nav = _validate_empty_session_params(
+            tag, extra_params, action_name="open_new_nav", require_new_nav=True
+        )
+        open_empty_session(page, server_url, new_nav=new_nav)
+      else:
+        dest_path = os.path.join(logdir, run_name)
+        open_tool_with_new_nav(
+            page, server_url, dest_path, run_name, tag, **extra_params
+        )
+        _wait_for_tool_data(page, tag)
+    case ActionType.TOGGLE_NEW_NAV_DRAWER:
+      toggle_new_nav_drawer(page, step.target or "toggle")
+    case ActionType.OPEN_EMPTY_SESSION:
+      open_empty_session(
+          page, server_url, new_nav=_parse_empty_session_target(step.target)
+      )
     case ActionType.GOTO:
-      parts = step.target.split("/", 1)
-      run_name = _resolve_run_name(logdir, parts[0])
-      tag = parts[1] if len(parts) > 1 else "overview_page"
-      dest_path = os.path.join(logdir, run_name)
-      dest_url = build_tool_url(server_url, dest_path, run_name, tag)
-      page.goto(dest_url, wait_until="domcontentloaded")
-      _wait_for_tool_data(page, tag)
+      run_name, tag, extra_params = _parse_goto_target(logdir, step.target)
+      if is_empty_session_fixture(run_name):
+        new_nav = _validate_empty_session_params(
+            tag, extra_params, action_name="goto"
+        )
+        open_empty_session(page, server_url, new_nav=new_nav)
+      else:
+        dest_path = os.path.join(logdir, run_name)
+        dest_url = build_tool_url(
+            server_url, dest_path, run_name, tag, **extra_params
+        )
+        page.goto(dest_url, wait_until="domcontentloaded")
+        _wait_for_tool_data(page, tag)
+        if _is_new_nav_enabled(extra_params):
+          assert_new_nav_drawer_state(page, collapsed=False)
     case _:
       raise ValueError(f"Unsupported journey action type: {step.action}")
 
@@ -239,8 +373,11 @@ def test_user_journey_state_machine(
       make_run_resolver(synthesized_logdir),
       logdir=synthesized_logdir,
   )
-  open_tool(scenario.fixture, scenario.initial_tool)
-  _wait_for_tool_data(page, scenario.initial_tool)
+  if is_empty_session_fixture(scenario.fixture):
+    open_empty_session(page, server_url)
+  else:
+    open_tool(scenario.fixture, scenario.initial_tool)
+    _wait_for_tool_data(page, scenario.initial_tool)
   expect(page.locator("body")).to_be_visible()
   assert_healthy(page, context=f"initial load of {scenario.id}")
 
@@ -255,7 +392,12 @@ def test_user_journey_state_machine(
           re.compile(re.escape(step.expected_url_substring)),
           timeout=URL_SETTLE_TIMEOUT_MS,
       )
-    assert_component_geometry(page, step.expected_selector, f"step {step}")
+    if _is_empty_session_step(step):
+      expect(
+          page.locator(f":is({step.expected_selector}):visible").first
+      ).to_be_visible(timeout=20000)
+    else:
+      assert_component_geometry(page, step.expected_selector, f"step {step}")
     overflow_allow = None
     if step.action == ActionType.GO_BACK and step.target == "Overview Page":
       # Upstream race: after popstate from a tool that closed the sidenav,

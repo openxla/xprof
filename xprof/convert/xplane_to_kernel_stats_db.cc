@@ -55,7 +55,9 @@ void ConvertDeviceTraceXPlaneToKernelReports(
       return;
     }
     line.ForEachEvent([&](const tsl::profiler::XEventVisitor& event) {
-      if (event.DurationNs() == 0) return;
+      const int64_t duration_ps = event.DurationPs();
+      if (duration_ps <= 0) return;
+      const uint64_t duration_ns = static_cast<uint64_t>(duration_ps) / 1000;
       KernelReport kernel;
       GpuEventStats stats(&event);
       if (!stats.IsKernel()) return;
@@ -63,9 +65,9 @@ void ConvertDeviceTraceXPlaneToKernelReports(
       kernel.set_name(std::string(event.Name()));
       kernel.set_is_kernel_using_tensor_core(
           IsKernelUsingTensorCore(event.Name(), device_vendor));
-      kernel.set_total_duration_ns(event.DurationNs());
-      kernel.set_min_duration_ns(event.DurationNs());
-      kernel.set_max_duration_ns(event.DurationNs());
+      kernel.set_total_duration_ns(duration_ns);
+      kernel.set_min_duration_ns(duration_ns);
+      kernel.set_max_duration_ns(duration_ns);
       ParseKernelLaunchParams(stats.kernel_details, &kernel);
 
       if (stats.IsTfOp()) {
@@ -88,9 +90,9 @@ void ConvertDeviceTraceXPlaneToKernelReports(
       }
 
       KernelReportValue value;
-      value.total_duration_ns = event.DurationNs();
-      value.min_duration_ns = event.DurationNs();
-      value.max_duration_ns = event.DurationNs();
+      value.total_duration_ns = duration_ns;
+      value.min_duration_ns = duration_ns;
+      value.max_duration_ns = duration_ns;
       value.occurrences = 1;
       InsertOrUpdateKernelReport(kernel, value, reports);
     });
@@ -141,8 +143,11 @@ std::unique_ptr<DataTable> GenerateKernelStatsDataTable(
     row->AddTextCell(report.op_name());
     row->AddNumberCell(report.occurrences());
     row->AddNumberCell(tsl::profiler::NanoToMicro(report.total_duration_ns()));
-    row->AddNumberCell(tsl::profiler::NanoToMicro(report.total_duration_ns() /
-                                                  report.occurrences()));
+    const uint64_t avg_duration_ns =
+        report.occurrences() > 0
+            ? report.total_duration_ns() / report.occurrences()
+            : 0;
+    row->AddNumberCell(tsl::profiler::NanoToMicro(avg_duration_ns));
     row->AddNumberCell(tsl::profiler::NanoToMicro(report.min_duration_ns()))
         .AddNumberCell(tsl::profiler::NanoToMicro(report.max_duration_ns()));
     // Check that rows are sorted by total_duration descendingly.

@@ -256,10 +256,6 @@ void CombineOpStats(
   // Combine diagnostics.
   CombineDiagnostics(src.diagnostics(), dst->mutable_diagnostics());
 
-  // Combine kernel stats.
-  dst->mutable_kernel_stats_db()->mutable_reports()->MergeFrom(
-      src.kernel_stats_db().reports());
-
   // Combine the mapping from program ID to name.
   dst->mutable_program_id_to_name_map()->insert(
       src.program_id_to_name_map().begin(), src.program_id_to_name_map().end());
@@ -323,6 +319,22 @@ void CombinePerformanceCounterResults(
   if (hbm_host_count > 0) {
     dst->set_hbm_utilization_percent(hbm_sum / hbm_host_count);
   }
+}
+
+// Deduplicates and aggregates kernel stats across all hosts, keeping only the
+// top kernel reports by total duration.
+void CombineKernelStats(const std::vector<OpStatsInfo>& all_op_stats_info,
+                        KernelStatsDb* dst) {
+  KernelReportMap kernel_reports;
+  for (const OpStatsInfo& op_stats_info : all_op_stats_info) {
+    for (const KernelReport& report :
+         op_stats_info.op_stats->kernel_stats_db().reports()) {
+      if (report.occurrences() == 0) continue;
+      InsertOrUpdateKernelReport(report, KernelReportValueFromReport(report),
+                                 &kernel_reports);
+    }
+  }
+  CopyTopKDurationKernelReportsToDb(kernel_reports, dst);
 }
 
 }  // namespace
@@ -417,10 +429,8 @@ void CombineAllOpStats(const std::vector<OpStatsInfo>& all_op_stats_info,
                    &hlo_metrics_db_per_step_combiners);
   }
 
-  // Sorts all the kernel reports that have been merged by CombineTfOpStats and
-  // keeps only the top kernel reports with long kernel duration.
-  SortAndKeepTopKDurationKernelReportsInDb(
-      combined_op_stats->mutable_kernel_stats_db());
+  CombineKernelStats(all_op_stats_info,
+                     combined_op_stats->mutable_kernel_stats_db());
 
   CombinePowerMetrics(all_op_stats_info,
                       combined_op_stats->mutable_run_environment());

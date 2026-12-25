@@ -42,8 +42,13 @@
   white-space: nowrap;
 }
 
-// Target the custom panel class defined in sidenav.ng.html
-.multi-host-select-panel {
+// Target the custom panel class defined in sidenav.ng.html inside the CDK
+// overlay container.
+::ng-deep .multi-host-select-panel {
+  &.mat-mdc-select-panel {
+    padding: 0;
+  }
+
   .full-width {
     width: 100%;
   }

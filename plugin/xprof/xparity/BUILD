@@ -112,6 +112,8 @@ py_library(
         "@pypi//absl_py",
         "@absl_py//absl/flags",
         "@pypi//fire",
+        "//plugin/xprof/xparity/formal:api",
+        "//plugin/xprof/xparity/formal:formal_cli",
     ],
 )
 

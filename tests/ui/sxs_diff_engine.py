@@ -741,7 +741,7 @@ class SxsDiffEngine:
         network=network,
         diff_hash=diff_hash,
         is_approved=is_approved,
-        approval_rationale=entry.get("rationale"),
+        approval_rationale=entry.get("rationale") if is_approved else None,
     )
 
 

@@ -404,3 +404,25 @@ py_test(
         "@absl_py//absl/testing:parameterized",
     ],
 )
+
+py_test(
+    name = "formal_checks_test",
+    srcs = ["formal_checks_test.py"],
+    # type_checking = True,
+    deps = [
+        "//plugin/xprof/xparity/formal:api",
+        "//plugin/xprof/xparity/formal:findings",
+        "@absl_py//absl/testing:absltest",
+        "@absl_py//absl/testing:parameterized",
+    ],
+)
+
+py_test(
+    name = "formal_cli_test",
+    srcs = ["formal_cli_test.py"],
+    # type_checking = True,
+    deps = [
+        "//plugin/xprof/xparity:xparity_cli_lib",
+        "@absl_py//absl/testing:absltest",
+    ],
+)

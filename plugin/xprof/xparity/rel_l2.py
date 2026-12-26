@@ -49,6 +49,10 @@ REASON_NON_FINITE_CANDIDATE = "non_finite_candidate"
 REASON_NON_FINITE_REFERENCE = "non_finite_reference"
 REASON_WHOLE_OUTPUT = "whole_output_rel_l2"
 REASON_ROW = "row_rel_l2"
+# `compare_row_rel_l2` never returns this reason. The row_rel_l2 contract of
+# `numerical_validator` sets it for an integer or boolean output that is within
+# the relative L2 bounds but not equal to the reference.
+REASON_DISCRETE_MISMATCH = "discrete_mismatch"
 
 
 @dataclasses.dataclass(frozen=True)

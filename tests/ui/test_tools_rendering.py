@@ -487,6 +487,7 @@ def test_trace_viewer_mounts_canvas(
       "() => window.__traceViewerV2FrameRendered === true", timeout=30000
   )
   result_count = page.locator(".search-result-count")
+  expect(result_count).to_be_visible(timeout=10000)
   expect(result_count).to_have_text(
       re.compile(r"\d+\s+of\s+\d+"), timeout=10000
   )

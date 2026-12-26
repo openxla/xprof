@@ -6,7 +6,7 @@ namespace tensorflow {
 namespace profiler {
 namespace {
 
-TEST(TraceOptionsTest, IsTpuCoreDeviceNameTest) {
+TEST(TraceUtilsTest, IsTpuCoreDeviceNameTest) {
   EXPECT_TRUE(IsTpuCoreDeviceName("/device:TPU:0"));
   EXPECT_TRUE(IsTpuCoreDeviceName("TensorNode"));
   EXPECT_TRUE(IsTpuCoreDeviceName("TPU Core"));
@@ -14,27 +14,50 @@ TEST(TraceOptionsTest, IsTpuCoreDeviceNameTest) {
   EXPECT_FALSE(IsTpuCoreDeviceName("Host Interface"));
 }
 
-TEST(TraceOptionsTest, MaybeTpuHostInterfaceDeviceNameTest) {
+TEST(TraceUtilsTest, MaybeTpuHostInterfaceDeviceNameTest) {
   EXPECT_TRUE(MaybeTpuHostInterfaceDeviceName("TPU v2 Host Interface"));
   EXPECT_FALSE(MaybeTpuHostInterfaceDeviceName("TPU v2"));
 }
 
-TEST(TraceOptionsTest, IsTpuHbmDeviceNameTest) {
+TEST(TraceUtilsTest, IsTpuHbmDeviceNameTest) {
   EXPECT_TRUE(IsTpuHbmDeviceName("TPU v2 HBM"));
   EXPECT_FALSE(IsTpuHbmDeviceName("TPU v2"));
 }
 
-TEST(TraceOptionsTest, IsTpuIciRouterDeviceNameTest) {
+TEST(TraceUtilsTest, IsTpuIciRouterDeviceNameTest) {
   EXPECT_TRUE(IsTpuIciRouterDeviceName("TPU v2 ICI Router"));
   EXPECT_FALSE(IsTpuIciRouterDeviceName("TPU v2"));
 }
 
-TEST(TraceOptionsTest, MaybeTpuNonCoreDeviceNameTest) {
+TEST(TraceUtilsTest, MaybeTpuNonCoreDeviceNameTest) {
   EXPECT_TRUE(MaybeTpuNonCoreDeviceName("#Chip TPU Non-Core HBM"));
   EXPECT_TRUE(MaybeTpuNonCoreDeviceName("#Chip TPU Non-Core Host Interface"));
   EXPECT_TRUE(MaybeTpuNonCoreDeviceName("#Chip TPU Non-Core ICI Router"));
   EXPECT_FALSE(MaybeTpuNonCoreDeviceName("TPU v2"));
   EXPECT_FALSE(MaybeTpuNonCoreDeviceName("TPU Non-Core Other"));
+}
+
+TEST(TraceUtilsTest, IsHostThreadsDeviceNameTest) {
+  EXPECT_TRUE(IsHostThreadsDeviceName("host0 /host:CPU"));
+  EXPECT_TRUE(IsHostThreadsDeviceName("host0 /host:CPU [1234]"));
+  EXPECT_TRUE(IsHostThreadsDeviceName("/host:CPU"));
+  EXPECT_TRUE(IsHostThreadsDeviceName("host0 Host Threads"));
+  EXPECT_FALSE(IsHostThreadsDeviceName("host0 /device:GPU:0"));
+  EXPECT_FALSE(IsHostThreadsDeviceName("host0 Host CPUs"));
+}
+
+TEST(TraceUtilsTest, IsHostCpusDeviceNameTest) {
+  EXPECT_TRUE(IsHostCpusDeviceName("host0 Host CPUs"));
+  EXPECT_FALSE(IsHostCpusDeviceName("host0 /host:CPU"));
+}
+
+TEST(TraceUtilsTest, IsGpuDeviceNameTest) {
+  EXPECT_TRUE(IsGpuDeviceName("host0 /device:GPU:0"));
+  EXPECT_TRUE(IsGpuDeviceName("Nvidia GPU (Hopper)"));
+  EXPECT_TRUE(IsGpuDeviceName("NVIDIA GPU"));
+  EXPECT_TRUE(IsGpuDeviceName("nvidia gpu"));
+  EXPECT_FALSE(IsGpuDeviceName("host0 /device:TPU:0"));
+  EXPECT_FALSE(IsGpuDeviceName("host0 /host:CPU"));
 }
 
 }  // namespace

@@ -399,10 +399,14 @@ class SxsDiffEngine:
 
     # Alpha-blend red highlight over candidate render where pixels diverged,
     # preserving candidate RGB details underneath and full 255 alpha opacity.
-    overlay = Image.new("RGBA", target_size, (0, 0, 0, 0))
-    red_highlight = Image.new("RGBA", target_size, (255, 40, 40, 210))
-    overlay.paste(red_highlight, (0, 0), mask=mask)
-    heatmap = Image.alpha_composite(flat_b, overlay)
+    # Skip allocating and compositing overlay images when zero pixels differ.
+    if diff_pixels > 0:
+      overlay = Image.new("RGBA", target_size, (0, 0, 0, 0))
+      red_highlight = Image.new("RGBA", target_size, (255, 40, 40, 210))
+      overlay.paste(red_highlight, (0, 0), mask=mask)
+      heatmap = Image.alpha_composite(flat_b, overlay)
+    else:
+      heatmap = flat_b
     buf = io.BytesIO()
     heatmap.save(buf, format="PNG")
 

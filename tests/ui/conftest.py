@@ -74,6 +74,10 @@ CHROMIUM_WEBGPU_ARGS: tuple[str, ...] = (
     "--disable-gpu-watchdog",
 )
 
+# Avoids Chromium crashes in Linux containers with small /dev/shm mounts when
+# rendering large multi-host profile payloads.
+CHROMIUM_MEMORY_ARGS: tuple[str, ...] = ("--disable-dev-shm-usage",)
+
 
 def _iter_repo_root_candidates() -> Iterator[pathlib.Path]:
   """Yields resolved candidate repository roots in priority order."""
@@ -243,7 +247,7 @@ def browser_type_launch_args(
   if browser_name != "chromium" or not sys.platform.startswith("linux"):
     return browser_type_launch_args
   existing_args = list(browser_type_launch_args.get("args", ()))
-  for flag in CHROMIUM_WEBGPU_ARGS:
+  for flag in (*CHROMIUM_WEBGPU_ARGS, *CHROMIUM_MEMORY_ARGS):
     if flag not in existing_args:
       existing_args.append(flag)
   return {**browser_type_launch_args, "args": existing_args}

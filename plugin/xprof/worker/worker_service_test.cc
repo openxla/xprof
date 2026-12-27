@@ -43,6 +43,9 @@ limitations under the License.
 #include "grpcpp/client_context.h"
 #include "grpcpp/create_channel.h"
 #include "grpcpp/security/credentials.h"
+#include "grpcpp/security/server_credentials.h"
+#include "grpcpp/server.h"
+#include "grpcpp/server_builder.h"
 #include "grpcpp/server_context.h"
 #include "grpcpp/support/status.h"
 #include "xla/tsl/platform/env.h"
@@ -1040,6 +1043,24 @@ TEST_F(GrpcServerLoopbackTest,
                                    &response)
                 .error_code(),
             ::grpc::StatusCode::UNAVAILABLE);
+}
+
+TEST_F(GrpcServerLoopbackTest, DisallowsPortReuseOnBoundPort) {
+  const int bound_port =
+      internal::InitializeGrpcServerForTesting(0, 1, allowed_dir_, "127.0.0.1");
+  ASSERT_GT(bound_port, 0);
+
+  // Attempting to bind a second gRPC server to the same host:port must fail
+  // because StartGrpcServerImpl sets GRPC_ARG_ALLOW_REUSEPORT=0.
+  ::grpc::ServerBuilder competing_builder;
+  int competing_port = 0;
+  competing_builder.AddListeningPort(absl::StrCat("127.0.0.1:", bound_port),
+                                     ::grpc::InsecureServerCredentials(),
+                                     &competing_port);
+  std::unique_ptr<::grpc::Server> competing_server =
+      competing_builder.BuildAndStart();
+  EXPECT_EQ(competing_server, nullptr);
+  EXPECT_EQ(competing_port, 0);
 }
 
 }  // namespace

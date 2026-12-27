@@ -28,6 +28,7 @@ from tests.ui.invariants import check_no_horizontal_overflow
 from tests.ui.invariants import check_no_sidenav_overlap
 from tests.ui.invariants import run_cell_invariants
 from tests.ui.invariants import run_dom_invariants
+from tests.ui.journey_capture import capture_style_tokens
 from tests.ui.sxs_diff_engine import SxsDiffEngine
 from tests.ui.sxs_report_generator import generate_sxs_html_report
 
@@ -195,3 +196,45 @@ def test_sxs_report_interactive_tabs_modes_slider_and_approval(
       == wp_diff.diff_hash
   )
   browser_errors.assert_clean("sxs_report_interactive")
+
+
+def test_capture_style_tokens_in_chromium(
+    page: Page, browser_errors: BrowserErrors
+) -> None:
+  """Verifies capture_style_tokens resolves active --mat-sys-* vars in DOM."""
+  page.set_content("""
+    <html>
+      <head>
+        <style>
+          :root {
+            --brand-blue: #0b57d0;
+            --mat-sys-surface: #ffffff;
+            --mat-sys-primary: var(--brand-blue);
+            --mat-sys-outline: #747775;
+            --mat-sys-cleared: #123456;
+            --mdc-unrelated: #000000;
+          }
+          body {
+            --mat-sys-outline: #5f6368;
+            --mat-sys-cleared: initial;
+          }
+          .inactive-dark {
+            --mat-sys-only-dark: #131314;
+          }
+        </style>
+      </head>
+      <body><div>GM3 surface</div></body>
+    </html>
+  """)
+  tokens = capture_style_tokens(page)
+  assert tokens == {
+      "--mat-sys-outline": "#5f6368",
+      "--mat-sys-primary": "#0b57d0",
+      "--mat-sys-surface": "#ffffff",
+  }
+  assert list(tokens.keys()) == [
+      "--mat-sys-outline",
+      "--mat-sys-primary",
+      "--mat-sys-surface",
+  ]
+  browser_errors.assert_clean("capture_style_tokens")

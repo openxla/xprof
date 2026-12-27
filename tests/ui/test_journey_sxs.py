@@ -310,6 +310,22 @@ def _describe_divergence(
     )
   if diff.network.has_changes:
     parts.append(f"network: {'; '.join(diff.network.status_mismatches[:3])}")
+  if diff.style_tokens.has_changes:
+    token_parts: list[str] = []
+    if diff.style_tokens.changed:
+      token_parts.append(f"{len(diff.style_tokens.changed)} changed")
+    if diff.style_tokens.added:
+      token_parts.append(f"{len(diff.style_tokens.added)} added")
+    if diff.style_tokens.removed:
+      token_parts.append(f"{len(diff.style_tokens.removed)} removed")
+    sample_keys = sorted(
+        diff.style_tokens.changed.keys()
+        | diff.style_tokens.added.keys()
+        | diff.style_tokens.removed.keys()
+    )[:3]
+    parts.append(
+        f"style_tokens: {', '.join(token_parts)} ({', '.join(sample_keys)})"
+    )
   return f"{diff.waypoint_name} -> " + " | ".join(parts)
 
 
@@ -325,7 +341,7 @@ def _format_failure_banner(
   lines = [
       "",
       "=" * 80,
-      "                    VISUAL / DOM / NETWORK DIFF DETECTED",
+      "              VISUAL / DOM / STYLE TOKEN / NETWORK DIFF DETECTED",
       "=" * 80,
       f"Journey: {scenario_id}",
       "",
@@ -350,7 +366,7 @@ def _format_failure_banner(
         "",
         "How to Review and Take Action (A/B Certification Gate):",
         f"  1. Open '{filename}' in your browser to inspect the swipe slider,",
-        "     DOM unified diff, and network waterfall.",
+        "     DOM unified diff, style token table, and network waterfall.",
         "  2. If the diff is an unintended regression, fix the UI/backend code",
         "     and re-run the test.",
         "  3. If the diff is an intentional UI update, the change author must",
@@ -364,7 +380,8 @@ def _format_failure_banner(
         "",
         "How to Review and Take Action (Single-Server Reproducibility Gate):",
         f"  1. Open '{filename}' after the test session finishes to inspect",
-        "     the swipe slider, DOM unified diff, and network waterfall.",
+        "     the swipe slider, DOM unified diff, style token table, and",
+        "     network waterfall.",
         "  2. Because both walks targeted the same build, any diff indicates",
         "     non-determinism or an unsettled capture:",
         "     - Mask dynamic regions in journey_capture.MASK_SELECTORS.",
@@ -445,6 +462,8 @@ def test_journey_capture_is_reproducible(
           requests_b=after.requests,
           mask_boxes_a=before.mask_boxes,
           mask_boxes_b=after.mask_boxes,
+          style_tokens_a=before.style_tokens,
+          style_tokens_b=after.style_tokens,
       )
       for before, after in zip(baseline, candidate, strict=True)
   ]

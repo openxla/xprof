@@ -16,7 +16,7 @@
 
 import argparse
 import collections
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 import dataclasses
 import datetime
 import difflib
@@ -45,13 +45,17 @@ from PIL import ImageDraw
 # otherwise identical renders, so smaller deltas are noise rather than signal.
 _MIN_CHANNEL_DELTA = 10
 
-# Share of pixels allowed to differ before a waypoint is called changed.
-# Requiring a byte-identical bitmap makes the verdict depend on the GPU and
-# font rasterisation of whichever machine happens to run the suite, which says
-# nothing about the build. A real rendering regression, such as a chart that
-# fails to draw, moves whole percentage points and is still caught.
+# Dual visual diff budget: a waypoint is called changed when differing pixels
+# exceed either the relative share of the canvas OR the absolute pixel count.
+# Requiring a byte-identical bitmap makes verdicts depend on minor GPU/font
+# rasterisation jitter, while a ratio-only cap (0.1% on 1280x900 = 1,152 px)
+# lets localized styling regressions (e.g. a 1px <mat-chip> border shift) slip
+# past silently. Capping both ratio and absolute pixels catches small localized
+# regressions while tolerating sparse anti-aliasing noise.
 _MAX_VISUAL_DIFF_RATIO = 0.001
 MAX_VISUAL_DIFF_RATIO = _MAX_VISUAL_DIFF_RATIO
+_MAX_VISUAL_DIFF_PIXELS = 50
+MAX_VISUAL_DIFF_PIXELS = _MAX_VISUAL_DIFF_PIXELS
 _IMAGE_DECODE_ERRORS = (
     OSError,
     ValueError,
@@ -134,6 +138,14 @@ class VisualDiff:
   decode_error: str | None = None
   mask_error: str | None = None
 
+  @property
+  def exceeds_pixel_budget(self) -> bool:
+    """Whether pixel divergence exceeds the absolute count or ratio budget."""
+    return (
+        self.diff_pixels > _MAX_VISUAL_DIFF_PIXELS
+        or self.diff_ratio > _MAX_VISUAL_DIFF_RATIO
+    )
+
 
 @dataclasses.dataclass
 class DomDiff:
@@ -157,6 +169,42 @@ class NetworkDiff:
 
 
 @dataclasses.dataclass
+class StyleTokenDiff:
+  """Computed GM3 CSS custom property (`--mat-sys-*`) delta result.
+
+  Attributes:
+    has_changes: Whether any token was added, removed, or changed in value.
+    added: Tokens present only in candidate, mapping token name to value.
+    removed: Tokens present only in baseline, mapping token name to value.
+    changed: Tokens present in both builds whose value changed, mapping token
+      name to `(baseline_value, candidate_value)`.
+    diff_digest: Deterministic SHA-256 hex digest of the canonical token diff,
+      or empty string when there are no changes.
+  """
+
+  has_changes: bool = False
+  added: dict[str, str] = dataclasses.field(default_factory=dict)
+  removed: dict[str, str] = dataclasses.field(default_factory=dict)
+  changed: dict[str, tuple[str, str]] = dataclasses.field(default_factory=dict)
+  diff_digest: str = ""
+
+
+def _normalize_style_tokens(
+    tokens: Mapping[str, str] | None,
+) -> dict[str, str]:
+  """Returns a key-sorted copy of style tokens with trimmed non-empty values."""
+  if not tokens:
+    return {}
+  normalized: dict[str, str] = {}
+  for raw_key in sorted(tokens):
+    key = raw_key.strip()
+    value = tokens[raw_key].strip()
+    if key and value:
+      normalized[key] = value
+  return normalized
+
+
+@dataclasses.dataclass
 class WaypointDiff:
   """Combined multi-modal delta for a single journey waypoint."""
 
@@ -168,17 +216,27 @@ class WaypointDiff:
   diff_hash: str
   is_approved: bool = False
   approval_rationale: str | None = None
+  style_tokens: StyleTokenDiff = dataclasses.field(
+      default_factory=StyleTokenDiff
+  )
 
   @property
   def verdict(self) -> str:
-    """Determines top-level A/B certification verdict."""
+    """Determines top-level A/B certification verdict.
+
+    A waypoint is SAME only when pixel divergence stays within both the
+    absolute pixel cap (_MAX_VISUAL_DIFF_PIXELS) and relative ratio cap
+    (_MAX_VISUAL_DIFF_RATIO), with no geometry, decode, mask, DOM, network, or
+    style token divergence.
+    """
     if (
-        self.visual.diff_ratio <= _MAX_VISUAL_DIFF_RATIO
+        not self.visual.exceeds_pixel_budget
         and not self.visual.dimension_mismatch
         and not self.visual.decode_error
         and not self.visual.mask_error
         and not self.dom.has_changes
         and not self.network.has_changes
+        and not self.style_tokens.has_changes
     ):
       return "SAME"
     if self.is_approved:
@@ -686,6 +744,59 @@ class SxsDiffEngine:
         status_mismatches=mismatches,
     )
 
+  def compute_style_token_diff(
+      self,
+      tokens_a: Mapping[str, str] | None,
+      tokens_b: Mapping[str, str] | None,
+  ) -> StyleTokenDiff:
+    """Computes deterministic delta between baseline and candidate CSS tokens.
+
+    Args:
+      tokens_a: Baseline `--mat-sys-*` token mapping, or None when unavailable.
+      tokens_b: Candidate `--mat-sys-*` token mapping, or None when unavailable.
+
+    Returns:
+      A `StyleTokenDiff` capturing added, removed, and changed tokens along
+      with a deterministic SHA-256 digest of any divergences.
+    """
+    norm_a = _normalize_style_tokens(tokens_a)
+    norm_b = _normalize_style_tokens(tokens_b)
+
+    added: dict[str, str] = {}
+    removed: dict[str, str] = {}
+    changed: dict[str, tuple[str, str]] = {}
+
+    for key in sorted(norm_a.keys() | norm_b.keys()):
+      val_a = norm_a.get(key)
+      val_b = norm_b.get(key)
+      if val_a is None and val_b is not None:
+        added[key] = val_b
+      elif val_a is not None and val_b is None:
+        removed[key] = val_a
+      elif val_a is not None and val_b is not None and val_a != val_b:
+        changed[key] = (val_a, val_b)
+
+    if not (added or removed or changed):
+      return StyleTokenDiff()
+
+    canonical_payload = json.dumps(
+        {
+            "added": added,
+            "removed": removed,
+            "changed": {k: [v[0], v[1]] for k, v in changed.items()},
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    diff_digest = hashlib.sha256(canonical_payload.encode("utf-8")).hexdigest()
+    return StyleTokenDiff(
+        has_changes=True,
+        added=added,
+        removed=removed,
+        changed=changed,
+        diff_digest=diff_digest,
+    )
+
   def evaluate_waypoint(
       self,
       journey_name: str,
@@ -698,6 +809,8 @@ class SxsDiffEngine:
       requests_b: list[dict[str, object]],
       mask_boxes_a: tuple[tuple[int, int, int, int], ...] = (),
       mask_boxes_b: tuple[tuple[int, int, int, int], ...] = (),
+      style_tokens_a: Mapping[str, str] | None = None,
+      style_tokens_b: Mapping[str, str] | None = None,
   ) -> WaypointDiff:
     """Evaluates multi-modal waypoint deltas with diff hashing."""
     visual = self.compute_visual_diff(
@@ -705,11 +818,12 @@ class SxsDiffEngine:
     )
     dom = self.compute_dom_diff(html_a, html_b)
     network = self.compute_network_diff(requests_a, requests_b)
+    style_tokens = self.compute_style_token_diff(style_tokens_a, style_tokens_b)
 
     hasher = hashlib.sha256()
     hasher.update(f"{journey_name}:{waypoint_name}:".encode("utf-8"))
     hasher.update(dom.diff_digest.encode("utf-8"))
-    if visual.diff_ratio > _MAX_VISUAL_DIFF_RATIO:
+    if visual.exceeds_pixel_budget:
       spatial_sig = visual.spatial_digest or hashlib.sha256(
           visual.heatmap_png_bytes or b""
       ).hexdigest()
@@ -729,6 +843,8 @@ class SxsDiffEngine:
       hasher.update(visual.mask_error.encode("utf-8"))
     for mismatch in network.status_mismatches:
       hasher.update(mismatch.encode("utf-8"))
+    if style_tokens.has_changes:
+      hasher.update(f"style_tokens:{style_tokens.diff_digest}".encode("utf-8"))
     diff_hash = hasher.hexdigest()[:16]
 
     entry = self.approved_manifest.get(f"{journey_name}:{waypoint_name}", {})
@@ -742,6 +858,7 @@ class SxsDiffEngine:
         diff_hash=diff_hash,
         is_approved=is_approved,
         approval_rationale=entry.get("rationale"),
+        style_tokens=style_tokens,
     )
 
 

@@ -518,6 +518,80 @@ body {
   color: var(--fail);
 }
 
+/* GM3 Style Token Diffs */
+.style-token-table-wrapper {
+  overflow-x: auto;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+}
+
+.style-token-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12px;
+}
+
+.style-token-table th,
+.style-token-table td {
+  padding: 8px 12px;
+  text-align: left;
+  border-bottom: 1px solid var(--border);
+  vertical-align: middle;
+}
+
+.style-token-table th {
+  background: #f1f3f4;
+  color: var(--text-muted);
+  font-size: 11px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.4px;
+}
+
+.style-token-table tbody tr:last-child td {
+  border-bottom: none;
+}
+
+.style-token-table code {
+  font-family: var(--mono-family);
+  font-size: 12px;
+  color: var(--text-main);
+}
+
+.token-badge {
+  display: inline-block;
+  padding: 2px 8px;
+  border-radius: 10px;
+  font-size: 11px;
+  font-weight: 600;
+  text-transform: uppercase;
+}
+
+.token-badge-changed {
+  background: var(--warn-bg);
+  color: #b06000;
+}
+
+.token-badge-added {
+  background: var(--pass-bg);
+  color: var(--pass);
+}
+
+.token-badge-removed {
+  background: var(--fail-bg);
+  color: var(--fail);
+}
+
+.token-swatch {
+  display: inline-block;
+  width: 12px;
+  height: 12px;
+  border-radius: 2px;
+  border: 1px solid rgba(0, 0, 0, 0.2);
+  vertical-align: middle;
+  margin-right: 6px;
+}
+
 /* Author Diff Approval Portal & Reviewer Guidance */
 .approval-card {
   background: #fdfdfe;

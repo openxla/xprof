@@ -14,13 +14,22 @@
 # ==============================================================================
 """Generates standalone visual HTML certification reports for A/B diff runs."""
 
+import argparse
 import base64
+from collections.abc import Sequence
+import dataclasses
+import hashlib
 import html
 import json
 import os
 import pathlib
+import re
 import shutil
 import string
+import sys
+import tempfile
+from typing import Any
+import uuid
 
 # pylint: disable=g-import-not-at-top
 try:
@@ -31,6 +40,9 @@ except ModuleNotFoundError as sub_err:
   import sxs_diff_engine
 
 _NETWORK_ITEM_HTML = '<li class="network-item network-item-mismatch">{}</li>'
+SHARD_DIR_ENV = "XPROF_SXS_SHARD_DIR"
+EXPECTED_JOURNEYS_FILENAME = "expected_journeys.json"
+_PNG_FIELDS = ("heatmap_png_bytes", "base_png_bytes", "candidate_png_bytes")
 
 
 def _get_default_template_dir() -> pathlib.Path:
@@ -321,11 +333,12 @@ def _script_json(value: object) -> str:
 
 
 def generate_sxs_html_report(
-    waypoint_diffs: list[sxs_diff_engine.WaypointDiff],
+    waypoint_diffs: Sequence[sxs_diff_engine.WaypointDiff],
     output_html_path: str,
     template_dir: pathlib.Path | None = None,
     manifest_path: str | None = None,
     is_ab_comparison: bool = True,
+    missing_journeys: Sequence[str] = (),
 ) -> str:
   """Renders and writes standalone HTML diff report.
 
@@ -339,6 +352,9 @@ def generate_sxs_html_report(
       False (single-server reproducibility mode), the manifest approval portal
       is omitted because drift on a single build cannot be approved via
       manifest.
+    missing_journeys: Journey IDs expected from test collection that did not
+      produce a shard (e.g. due to a worker crash). When non-empty, forces a
+      red INCOMPLETE verdict.
 
   Returns:
     The path the report was written to.
@@ -349,7 +365,15 @@ def generate_sxs_html_report(
   has_unapproved_diffs = any(w.verdict == "CHANGED" for w in waypoint_diffs)
   has_approved_diffs = any(w.verdict == "APPROVED" for w in waypoint_diffs)
 
-  if not waypoint_diffs:
+  if missing_journeys:
+    badge_class = "badge-fail"
+    badge_text = "INCOMPLETE"
+    missing_summary = ", ".join(html.escape(j) for j in missing_journeys)
+    summary_text = (
+        f"INCOMPLETE: missing {len(missing_journeys)} journey shard(s)"
+        f" ({missing_summary}); {len(waypoint_diffs)} Waypoints Evaluated"
+    )
+  elif not waypoint_diffs:
     badge_class = "badge-fail"
     badge_text = "NO WAYPOINTS EVALUATED"
     summary_text = "0 Waypoints Evaluated (Check fixture/logdir configuration)"
@@ -375,7 +399,7 @@ def generate_sxs_html_report(
     badge_text = "ALL WAYPOINTS IDENTICAL"
     summary_text = "100% Identical to Baseline"
 
-  tabs_html = _render_journey_tabs(templates, waypoint_diffs)
+  tabs_html = _render_journey_tabs(templates, list(waypoint_diffs))
   cards_html = "\n".join(
       _render_waypoint_card(templates, w, card_index=idx)
       for idx, w in enumerate(waypoint_diffs)
@@ -450,3 +474,333 @@ def publish_report_artifact(
   if os.path.abspath(report_path) != os.path.abspath(destination):
     shutil.copyfile(report_path, destination)
   return destination
+
+
+def _atomic_write_json(path: pathlib.Path, payload: object) -> pathlib.Path:
+  """Atomically serializes `payload` as UTF-8 JSON to `path`."""
+  path.parent.mkdir(parents=True, exist_ok=True)
+  tmp_path: pathlib.Path | None = None
+  try:
+    with tempfile.NamedTemporaryFile(
+        "w",
+        dir=path.parent,
+        prefix=f".{path.name}.tmp.",
+        delete=False,
+        encoding="utf-8",
+    ) as tmp_file:
+      tmp_path = pathlib.Path(tmp_file.name)
+      json.dump(payload, tmp_file)
+    os.replace(tmp_path, path)
+  finally:
+    if tmp_path is not None and tmp_path.exists():
+      try:
+        tmp_path.unlink()
+      except OSError:
+        # Best-effort cleanup of orphaned temp file on failure.
+        pass
+  return path
+
+
+def _shard_path(shard_dir: pathlib.Path, journey_id: str) -> pathlib.Path:
+  """Returns a collision-free shard filename for `journey_id`."""
+  safe_id = re.sub(r"[^A-Za-z0-9_.-]+", "_", journey_id)[:80]
+  digest = hashlib.sha256(journey_id.encode("utf-8")).hexdigest()[:8]
+  return shard_dir / f"shard_{safe_id}_{digest}.json"
+
+
+def _waypoint_to_dict(diff: sxs_diff_engine.WaypointDiff) -> dict[str, Any]:
+  """Serializes a WaypointDiff, omitting PNG bytes only on SAME waypoints."""
+  raw = dataclasses.asdict(diff)
+  visual = raw["visual"]
+  drop_images = diff.verdict == "SAME"
+  for field_name in _PNG_FIELDS:
+    value = visual[field_name]
+    if drop_images or value is None:
+      visual[field_name] = None
+    else:
+      visual[field_name] = base64.b64encode(value).decode("ascii")
+  return raw
+
+
+def _waypoint_from_dict(raw: dict[str, Any]) -> sxs_diff_engine.WaypointDiff:
+  """Reconstructs a WaypointDiff from a serialized shard record."""
+  visual_raw = dict(raw["visual"])
+  for field_name in _PNG_FIELDS:
+    encoded = visual_raw.get(field_name)
+    if encoded is None:
+      visual_raw[field_name] = None
+    elif isinstance(encoded, str):
+      visual_raw[field_name] = base64.b64decode(encoded, validate=True)
+    else:
+      raise TypeError(f"Expected base64 string or None for {field_name}")
+  return sxs_diff_engine.WaypointDiff(
+      journey_name=raw["journey_name"],
+      waypoint_name=raw["waypoint_name"],
+      visual=sxs_diff_engine.VisualDiff(**visual_raw),
+      dom=sxs_diff_engine.DomDiff(**raw["dom"]),
+      network=sxs_diff_engine.NetworkDiff(**raw["network"]),
+      diff_hash=raw["diff_hash"],
+      is_approved=raw.get("is_approved", False),
+      approval_rationale=raw.get("approval_rationale"),
+  )
+
+
+def _read_expected_run_id(root: pathlib.Path) -> str | None:
+  """Reads the active `run_id` nonce from `expected_journeys.json` if set."""
+  try:
+    payload = json.loads(
+        (root / EXPECTED_JOURNEYS_FILENAME).read_text(encoding="utf-8")
+    )
+  except (OSError, json.JSONDecodeError):
+    return None
+  if isinstance(payload, dict) and isinstance(payload.get("run_id"), str):
+    return payload["run_id"] or None
+  return None
+
+
+def write_expected_journeys(
+    shard_dir: str | pathlib.Path,
+    journey_ids: Sequence[str],
+    *,
+    run_id: str | None = None,
+) -> pathlib.Path:
+  """Records expected journeys in `shard_dir`, clearing any stale shards."""
+  root = pathlib.Path(shard_dir)
+  root.mkdir(parents=True, exist_ok=True)
+  for stale_shard in root.glob("shard_*.json"):
+    try:
+      stale_shard.unlink()
+    except FileNotFoundError:
+      pass
+  return _atomic_write_json(
+      root / EXPECTED_JOURNEYS_FILENAME,
+      {
+          "run_id": run_id or uuid.uuid4().hex,
+          "expected_journeys": list(journey_ids),
+      },
+  )
+
+
+def write_journey_shard(
+    shard_dir: str | pathlib.Path,
+    journey_id: str,
+    waypoint_diffs: Sequence[sxs_diff_engine.WaypointDiff],
+    *,
+    is_ab_comparison: bool = True,
+    status: str = "completed",
+    skip_reason: str = "",
+    run_id: str | None = None,
+) -> pathlib.Path:
+  """Atomically persists one journey's diff results (or skip marker) as JSON."""
+  root = pathlib.Path(shard_dir)
+  effective_run_id = (
+      run_id if run_id is not None else _read_expected_run_id(root)
+  )
+  payload: dict[str, Any] = {
+      "journey_id": journey_id,
+      "status": status,
+      "skip_reason": skip_reason,
+      "is_ab_comparison": is_ab_comparison,
+      "waypoints": [_waypoint_to_dict(diff) for diff in waypoint_diffs],
+  }
+  if effective_run_id:
+    payload["run_id"] = effective_run_id
+  return _atomic_write_json(_shard_path(root, journey_id), payload)
+
+
+def _load_expected_journeys(
+    root: pathlib.Path,
+) -> tuple[list[str], str | None, list[str]]:
+  """Loads expected journey IDs and run nonce from `expected_journeys.json`."""
+  expected_path = root / EXPECTED_JOURNEYS_FILENAME
+  errors: list[str] = []
+  try:
+    expected_payload = json.loads(expected_path.read_text(encoding="utf-8"))
+  except (OSError, json.JSONDecodeError):
+    return [], None, ["<expected_journeys.json missing>"]
+  if not isinstance(expected_payload, dict):
+    return [], None, ["<expected_journeys.json missing>"]
+
+  raw_run_id = expected_payload.get("run_id")
+  expected_run_id = (
+      raw_run_id if isinstance(raw_run_id, str) and raw_run_id else None
+  )
+  raw_expected = expected_payload.get("expected_journeys", [])
+  if not isinstance(raw_expected, list) or not raw_expected:
+    return [], expected_run_id, ["<no expected journeys recorded>"]
+
+  all_ids = [str(jid) for jid in raw_expected]
+  seen: set[str] = set()
+  flagged_dups: set[str] = set()
+  for jid in all_ids:
+    if jid in seen and jid not in flagged_dups:
+      errors.append(f"{jid} (duplicate journey id)")
+      flagged_dups.add(jid)
+    seen.add(jid)
+  return list(dict.fromkeys(all_ids)), expected_run_id, errors
+
+
+def _load_shards_by_journey(
+    root: pathlib.Path,
+    *,
+    expected_run_id: str | None,
+) -> tuple[dict[str, dict[str, Any]], set[str]]:
+  """Loads shard files matching `expected_run_id`, flagging colliding IDs."""
+  shards_by_journey: dict[str, dict[str, Any]] = {}
+  duplicate_shard_ids: set[str] = set()
+  if not root.is_dir():
+    return shards_by_journey, duplicate_shard_ids
+  for shard_file in sorted(root.glob("shard_*.json")):
+    try:
+      shard_data = json.loads(shard_file.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+      continue
+    if not isinstance(shard_data, dict):
+      continue
+    journey_id = shard_data.get("journey_id")
+    if not isinstance(journey_id, str):
+      continue
+    if (
+        expected_run_id is not None
+        and shard_data.get("run_id") != expected_run_id
+    ):
+      continue
+    if journey_id in shards_by_journey:
+      duplicate_shard_ids.add(journey_id)
+      continue
+    shards_by_journey[journey_id] = shard_data
+  return shards_by_journey, duplicate_shard_ids
+
+
+def _merge_journey_shard(
+    journey_id: str,
+    shard: dict[str, Any] | None,
+) -> tuple[list[sxs_diff_engine.WaypointDiff], bool | None, str | None]:
+  """Validates and deserializes one journey shard."""
+  if shard is None:
+    return [], None, journey_id
+  is_ab = bool(shard.get("is_ab_comparison", True))
+  if shard.get("status") == "skipped":
+    return [], is_ab, None
+  raw_waypoints = shard.get("waypoints")
+  if not isinstance(raw_waypoints, list):
+    return [], is_ab, f"{journey_id} (corrupt shard)"
+  if not raw_waypoints:
+    return [], is_ab, f"{journey_id} (empty shard)"
+  journey_diffs: list[sxs_diff_engine.WaypointDiff] = []
+  for wp_raw in raw_waypoints:
+    try:
+      journey_diffs.append(_waypoint_from_dict(wp_raw))
+    except (KeyError, TypeError, ValueError):
+      return [], is_ab, f"{journey_id} (corrupt shard)"
+  return journey_diffs, is_ab, None
+
+
+def merge_sxs_shards(
+    shard_dir: str | pathlib.Path,
+    output_html_path: str,
+    *,
+    template_dir: pathlib.Path | None = None,
+    manifest_path: str | None = None,
+) -> tuple[str, list[str]]:
+  """Merges per-journey JSON shards into one canonically ordered HTML report.
+
+  Fails closed whenever `expected_journeys.json` is missing or empty, any
+  expected journey has a missing, stale, corrupt, empty, or duplicate shard, or
+  zero waypoints were evaluated across all expected journeys.
+
+  Args:
+    shard_dir: Directory holding `expected_journeys.json` and `shard_*.json`.
+    output_html_path: Destination path for the merged HTML report.
+    template_dir: Optional HTML template directory override.
+    manifest_path: Optional approved manifest override.
+
+  Returns:
+    Tuple of `(report_path, failure_reasons)` where `failure_reasons` lists any
+    missing, corrupt, duplicate, or 0-waypoint errors.
+  """
+  root = pathlib.Path(shard_dir)
+  expected_journeys, expected_run_id, failure_reasons = _load_expected_journeys(
+      root
+  )
+  shards_by_journey, duplicate_shard_ids = _load_shards_by_journey(
+      root, expected_run_id=expected_run_id
+  )
+
+  merged_diffs: list[sxs_diff_engine.WaypointDiff] = []
+  ab_flags: list[bool] = []
+  for journey_id in expected_journeys:
+    if journey_id in duplicate_shard_ids:
+      failure_reasons.append(f"{journey_id} (duplicate shard)")
+      continue
+    journey_diffs, is_ab, error = _merge_journey_shard(
+        journey_id, shards_by_journey.get(journey_id)
+    )
+    if is_ab is not None:
+      ab_flags.append(is_ab)
+    if error is not None:
+      failure_reasons.append(error)
+    else:
+      merged_diffs.extend(journey_diffs)
+
+  is_ab_comparison = any(ab_flags) if ab_flags else bool(
+      os.environ.get("XPROF_BASELINE_SERVER_URL", "").strip()
+  )
+  report_path = generate_sxs_html_report(
+      merged_diffs,
+      output_html_path,
+      template_dir=template_dir,
+      manifest_path=manifest_path,
+      is_ab_comparison=is_ab_comparison,
+      missing_journeys=failure_reasons,
+  )
+  publish_report_artifact(
+      report_path,
+      os.environ.get("TEST_UNDECLARED_OUTPUTS_DIR"),
+      artifact_name=os.path.basename(output_html_path),
+  )
+  if not failure_reasons and not merged_diffs:
+    failure_reasons.append(
+        "<0 waypoints evaluated (all expected journeys skipped)>"
+    )
+  return report_path, failure_reasons
+
+
+def main(argv: list[str] | None = None) -> int:
+  """CLI entry point for merging parallel SxS diff shards into an HTML report."""
+  parser = argparse.ArgumentParser(
+      description="Merge per-journey SxS diff shards into one HTML report."
+  )
+  parser.add_argument(
+      "--merge-shards",
+      required=True,
+      help="Directory containing expected_journeys.json and shard_*.json.",
+  )
+  parser.add_argument(
+      "--output",
+      required=True,
+      help="Destination path for the merged HTML report.",
+  )
+  parser.add_argument(
+      "--manifest",
+      default=None,
+      help="Optional path to approved_manifest.json.",
+  )
+  args = parser.parse_args(argv)
+  report_path, failure_reasons = merge_sxs_shards(
+      args.merge_shards,
+      args.output,
+      manifest_path=args.manifest,
+  )
+  print(f"Merged SxS report: {report_path}")
+  if failure_reasons:
+    print(
+        "ERROR: SxS shard merge failed: " + ", ".join(failure_reasons),
+        file=sys.stderr,
+    )
+    return 1
+  return 0
+
+
+if __name__ == "__main__":
+  sys.exit(main())

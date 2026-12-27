@@ -15,12 +15,16 @@
 """Generates standalone visual HTML certification reports for A/B diff runs."""
 
 import base64
+from collections.abc import Mapping
+from collections.abc import Sequence
 import html
 import json
 import os
 import pathlib
+import re
 import shutil
 import string
+import tempfile
 
 # pylint: disable=g-import-not-at-top
 try:
@@ -31,6 +35,11 @@ except ModuleNotFoundError as sub_err:
   import sxs_diff_engine
 
 _NETWORK_ITEM_HTML = '<li class="network-item network-item-mismatch">{}</li>'
+
+# Environment variable carrying the shared per-session shard directory when
+# Playwright SxS tests run across multiple pytest-xdist workers.
+SXS_SHARD_DIR_ENV = "XPROF_SXS_SHARDS_DIR"
+_SAFE_SHARD_NAME_RE = re.compile(r"[^A-Za-z0-9_-]+")
 
 
 def _get_default_template_dir() -> pathlib.Path:
@@ -450,3 +459,328 @@ def publish_report_artifact(
   if os.path.abspath(report_path) != os.path.abspath(destination):
     shutil.copyfile(report_path, destination)
   return destination
+
+
+def _encode_optional_bytes(payload: bytes | None) -> str | None:
+  """Encodes optional binary image bytes as ASCII base64, or returns None."""
+  if payload is None:
+    return None
+  return base64.b64encode(payload).decode("ascii")
+
+
+def _decode_optional_bytes(payload: str | None) -> bytes | None:
+  """Decodes optional ASCII base64 back to bytes, or returns None."""
+  if payload is None:
+    return None
+  return base64.b64decode(payload.encode("ascii"))
+
+
+def _serialize_waypoint_diff(
+    diff: sxs_diff_engine.WaypointDiff,
+    *,
+    preserve_same_images: bool = False,
+) -> dict[str, object]:
+  """Converts a `WaypointDiff` into a JSON-serializable dictionary."""
+  include_images = preserve_same_images or diff.verdict != "SAME"
+  include_heatmap = preserve_same_images or (
+      diff.verdict != "SAME" and _has_pixel_delta_view(diff)
+  )
+  return {
+      "journey_name": diff.journey_name,
+      "waypoint_name": diff.waypoint_name,
+      "diff_hash": diff.diff_hash,
+      "is_approved": diff.is_approved,
+      "approval_rationale": diff.approval_rationale,
+      "visual": {
+          "diff_ratio": diff.visual.diff_ratio,
+          "total_pixels": diff.visual.total_pixels,
+          "diff_pixels": diff.visual.diff_pixels,
+          "heatmap_png_b64": (
+              _encode_optional_bytes(diff.visual.heatmap_png_bytes)
+              if include_heatmap
+              else None
+          ),
+          "dimension_mismatch": diff.visual.dimension_mismatch,
+          "base_png_b64": (
+              _encode_optional_bytes(diff.visual.base_png_bytes)
+              if include_images
+              else None
+          ),
+          "candidate_png_b64": (
+              _encode_optional_bytes(diff.visual.candidate_png_bytes)
+              if include_images
+              else None
+          ),
+          "spatial_digest": diff.visual.spatial_digest,
+          "decode_error": diff.visual.decode_error,
+          "mask_error": diff.visual.mask_error,
+      },
+      "dom": {
+          "has_changes": diff.dom.has_changes,
+          "unified_diff": diff.dom.unified_diff,
+          "added_lines": diff.dom.added_lines,
+          "deleted_lines": diff.dom.deleted_lines,
+          "diff_digest": diff.dom.diff_digest,
+      },
+      "network": {
+          "has_changes": diff.network.has_changes,
+          "request_count_a": diff.network.request_count_a,
+          "request_count_b": diff.network.request_count_b,
+          "status_mismatches": list(diff.network.status_mismatches),
+      },
+  }
+
+
+def _as_optional_str(value: object, field_name: str) -> str | None:
+  """Validates that `value` is a string or None."""
+  if value is None or isinstance(value, str):
+    return value
+  raise ValueError(f"Expected string or None for {field_name!r} in SxS shard.")
+
+
+def _as_float(value: object, field_name: str) -> float:
+  """Validates that `value` is a numeric float/int (not bool)."""
+  if isinstance(value, bool) or not isinstance(value, (int, float)):
+    raise ValueError(f"Expected number for {field_name!r} in SxS shard.")
+  return float(value)
+
+
+def _as_int(value: object, field_name: str) -> int:
+  """Validates that `value` is an int (not bool)."""
+  if isinstance(value, bool) or not isinstance(value, int):
+    raise ValueError(f"Expected int for {field_name!r} in SxS shard.")
+  return value
+
+
+def _deserialize_waypoint_diff(
+    record: Mapping[str, object],
+) -> sxs_diff_engine.WaypointDiff:
+  """Reconstructs a `WaypointDiff` from a serialized shard dictionary."""
+  visual_data = record["visual"]
+  dom_data = record["dom"]
+  network_data = record["network"]
+  if (
+      not isinstance(visual_data, Mapping)
+      or not isinstance(dom_data, Mapping)
+      or not isinstance(network_data, Mapping)
+  ):
+    raise ValueError("Malformed waypoint diff shard record.")
+  status_mismatches = network_data.get("status_mismatches", [])
+  if not isinstance(status_mismatches, list):
+    raise ValueError("Malformed network status_mismatches in shard record.")
+  return sxs_diff_engine.WaypointDiff(
+      journey_name=str(record["journey_name"]),
+      waypoint_name=str(record["waypoint_name"]),
+      visual=sxs_diff_engine.VisualDiff(
+          diff_ratio=_as_float(visual_data["diff_ratio"], "diff_ratio"),
+          total_pixels=_as_int(visual_data["total_pixels"], "total_pixels"),
+          diff_pixels=_as_int(visual_data["diff_pixels"], "diff_pixels"),
+          heatmap_png_bytes=_decode_optional_bytes(
+              _as_optional_str(
+                  visual_data.get("heatmap_png_b64"), "heatmap_png_b64"
+              )
+          ),
+          dimension_mismatch=_as_optional_str(
+              visual_data.get("dimension_mismatch"), "dimension_mismatch"
+          ),
+          base_png_bytes=_decode_optional_bytes(
+              _as_optional_str(visual_data.get("base_png_b64"), "base_png_b64")
+          ),
+          candidate_png_bytes=_decode_optional_bytes(
+              _as_optional_str(
+                  visual_data.get("candidate_png_b64"), "candidate_png_b64"
+              )
+          ),
+          spatial_digest=str(visual_data.get("spatial_digest", "")),
+          decode_error=_as_optional_str(
+              visual_data.get("decode_error"), "decode_error"
+          ),
+          mask_error=_as_optional_str(
+              visual_data.get("mask_error"), "mask_error"
+          ),
+      ),
+      dom=sxs_diff_engine.DomDiff(
+          has_changes=bool(dom_data["has_changes"]),
+          unified_diff=str(dom_data["unified_diff"]),
+          added_lines=_as_int(dom_data["added_lines"], "added_lines"),
+          deleted_lines=_as_int(dom_data["deleted_lines"], "deleted_lines"),
+          diff_digest=str(dom_data.get("diff_digest", "")),
+      ),
+      network=sxs_diff_engine.NetworkDiff(
+          has_changes=bool(network_data["has_changes"]),
+          request_count_a=_as_int(
+              network_data["request_count_a"], "request_count_a"
+          ),
+          request_count_b=_as_int(
+              network_data["request_count_b"], "request_count_b"
+          ),
+          status_mismatches=[str(item) for item in status_mismatches],
+      ),
+      diff_hash=str(record["diff_hash"]),
+      is_approved=bool(record.get("is_approved", False)),
+      approval_rationale=_as_optional_str(
+          record.get("approval_rationale"), "approval_rationale"
+      ),
+  )
+
+
+def write_waypoint_diffs_shard(
+    waypoint_diffs: Sequence[sxs_diff_engine.WaypointDiff],
+    shards_dir: str | pathlib.Path,
+    worker_id: str,
+    *,
+    is_ab_comparison: bool = True,
+    report_dir: str = "",
+    preserve_same_images: bool = False,
+) -> str:
+  """Persists one worker's evaluated waypoints to a JSON shard atomically.
+
+  Args:
+    waypoint_diffs: Waypoints evaluated by this worker.
+    shards_dir: Shared directory holding per-worker shard files.
+    worker_id: Identifier of the parallel worker (for example, `gw0`).
+    is_ab_comparison: Whether baseline and candidate were distinct servers.
+    report_dir: Optional report output directory configured on the worker.
+    preserve_same_images: When False (default), skips encoding screenshot bytes
+      for `SAME` waypoints that are never rendered in the HTML report.
+
+  Returns:
+    Path to the written shard file.
+  """
+  target_dir = pathlib.Path(shards_dir)
+  target_dir.mkdir(parents=True, exist_ok=True)
+  safe_worker = _SAFE_SHARD_NAME_RE.sub("_", worker_id.strip() or "worker")
+  shard_path = target_dir / f"{safe_worker}.json"
+  payload = {
+      "worker_id": worker_id,
+      "is_ab_comparison": is_ab_comparison,
+      "report_dir": report_dir,
+      "diffs": [
+          _serialize_waypoint_diff(
+              diff, preserve_same_images=preserve_same_images
+          )
+          for diff in waypoint_diffs
+      ],
+  }
+  fd, tmp_name = tempfile.mkstemp(
+      dir=str(target_dir), prefix=f".{safe_worker}_", suffix=".tmp"
+  )
+  try:
+    with os.fdopen(fd, "w", encoding="utf-8") as tmp_file:
+      json.dump(payload, tmp_file)
+    os.replace(tmp_name, shard_path)
+  except Exception:
+    try:
+      os.unlink(tmp_name)
+    except OSError:
+      pass
+    raise
+  return str(shard_path)
+
+
+def load_waypoint_diff_shards(
+    shards_dir: str | pathlib.Path,
+    *,
+    journey_order: Sequence[str] | None = None,
+) -> tuple[list[sxs_diff_engine.WaypointDiff], bool, str] | None:
+  """Loads and deterministically orders all worker diff shards in `shards_dir`.
+
+  Args:
+    shards_dir: Directory containing `*.json` shard files written by workers.
+    journey_order: Optional canonical journey ID sequence used to sort merged
+      waypoints independently of parallel worker completion order.
+
+  Returns:
+    A tuple of `(waypoint_diffs, is_ab_comparison, report_dir)`, or None when
+    `shards_dir` does not exist or contains no shard files.
+  """
+  target_dir = pathlib.Path(shards_dir)
+  if not target_dir.is_dir():
+    return None
+  shard_files = sorted(target_dir.glob("*.json"))
+  if not shard_files:
+    return None
+
+  merged: list[sxs_diff_engine.WaypointDiff] = []
+  ab_flags: list[bool] = []
+  report_dir = ""
+  for shard_file in shard_files:
+    data = json.loads(shard_file.read_text(encoding="utf-8"))
+    if not isinstance(data, Mapping):
+      raise ValueError(f"Malformed SxS shard file: {shard_file}")
+    ab_flags.append(bool(data.get("is_ab_comparison", True)))
+    if not report_dir and isinstance(data.get("report_dir"), str):
+      report_dir = data["report_dir"]
+    raw_diffs = data.get("diffs", [])
+    if not isinstance(raw_diffs, list):
+      raise ValueError(f"Malformed diffs list in SxS shard file: {shard_file}")
+    for record in raw_diffs:
+      if not isinstance(record, Mapping):
+        raise ValueError(f"Malformed diff entry in SxS shard: {shard_file}")
+      merged.append(_deserialize_waypoint_diff(record))
+
+  rank_by_journey = (
+      {journey_id: idx for idx, journey_id in enumerate(journey_order)}
+      if journey_order
+      else {}
+  )
+  fallback_rank = len(rank_by_journey)
+  merged.sort(
+      key=lambda diff: (
+          rank_by_journey.get(diff.journey_name, fallback_rank),
+          diff.journey_name,
+          diff.waypoint_name,
+      )
+  )
+  is_ab_comparison = all(ab_flags) if ab_flags else True
+  return merged, is_ab_comparison, report_dir
+
+
+def merge_sxs_report_shards(
+    shards_dir: str | pathlib.Path,
+    output_html_path: str | None = None,
+    *,
+    template_dir: pathlib.Path | None = None,
+    manifest_path: str | None = None,
+    journey_order: Sequence[str] | None = None,
+    outputs_dir: str | None = None,
+    artifact_name: str = "sxs_report.html",
+) -> str | None:
+  """Merges worker shards in `shards_dir` into one combined HTML report.
+
+  Args:
+    shards_dir: Directory containing per-worker shard files.
+    output_html_path: Destination path for the merged HTML report. When None,
+      uses the `report_dir` recorded by a worker shard or creates a fresh
+      temporary directory.
+    template_dir: Optional template directory override for tests.
+    manifest_path: Optional approved manifest override for tests.
+    journey_order: Optional canonical journey ID sequence for deterministic tab
+      ordering.
+    outputs_dir: Optional Bazel undeclared outputs directory.
+    artifact_name: Destination filename inside `outputs_dir` (and default report
+      filename when `output_html_path` is None).
+
+  Returns:
+    The path to the generated HTML report, or None if no shard files were found.
+  """
+  loaded = load_waypoint_diff_shards(shards_dir, journey_order=journey_order)
+  if loaded is None:
+    return None
+  merged_diffs, is_ab_comparison, shard_report_dir = loaded
+  if output_html_path is None:
+    report_dir = shard_report_dir or tempfile.mkdtemp(prefix="xprof_sxs_")
+    output_html_path = str(pathlib.Path(report_dir) / artifact_name)
+  report_path = generate_sxs_html_report(
+      merged_diffs,
+      output_html_path,
+      template_dir=template_dir,
+      manifest_path=manifest_path,
+      is_ab_comparison=is_ab_comparison,
+  )
+  publish_report_artifact(
+      report_path,
+      outputs_dir,
+      artifact_name=artifact_name,
+  )
+  return report_path

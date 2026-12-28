@@ -27,6 +27,7 @@ import {
   DATA_SERVICE_INTERFACE_TOKEN,
   DataServiceV2Interface,
 } from 'org_xprof/frontend/app/services/data_service_v2/data_service_v2_interface';
+import {registerXprofNavigationTools} from 'org_xprof/frontend/app/services/webmcp/navigation_tools';
 import {
   getCurrentRun,
   getErrorMessage,
@@ -100,6 +101,8 @@ export class MainPage implements OnDestroy {
   isSideNavOpen = true;
   isSmallScreen = window.innerWidth < 960;
   navigationReady = false;
+  /** Run from the most recent settled `navigationReady` event. */
+  private readyRun: string | undefined = undefined;
   errorMessages: string[] = [];
   /** The version string of the XProf plugin. */
   pluginVersion = '';
@@ -196,7 +199,11 @@ export class MainPage implements OnDestroy {
       .select(getCurrentRun)
       .pipe(takeUntil(this.destroyed))
       .subscribe((run: string) => {
+        const previousRun = this.currentRun;
         this.currentRun = run || '';
+        if (this.currentRun !== previousRun) {
+          this.readyRun = undefined;
+        }
       });
     this.communicationService.navigationReady
       .pipe(takeUntil(this.destroyed))
@@ -204,6 +211,7 @@ export class MainPage implements OnDestroy {
         this.navigationReady = true;
         this.isSmallScreen = window.innerWidth < 960;
         this.currentRun = navigationEvent.run || this.currentRun;
+        this.readyRun = this.currentRun;
         this.currentTag = navigationEvent.tag || '';
         if (!this.isNewNavEnabled) {
           const hasSideNavControls = this.isToolWithSideNav(
@@ -229,6 +237,29 @@ export class MainPage implements OnDestroy {
       .subscribe((version: string | null) => {
         this.pluginVersion = version || '';
       });
+    registerXprofNavigationTools({
+      getSnapshot: () => ({
+        sessionId: this.currentRun,
+        activeTool: this.currentTag === 'empty' ? '' : this.currentTag,
+        // Standalone routes (e.g. megascale_perfetto, stack_trace_page) emit
+        // navigationReady before their background tool-list fetch settles, so
+        // toolsReady can be true with an empty tool list during that fetch.
+        toolsReady: this.readyRun === this.currentRun,
+        loading: this.loading,
+        availableTools: filterUiTools(this.availableTools)
+          .filter((tag) => tag !== 'empty')
+          .map((tag) => ({key: tag, label: this.getToolLabel(tag)})),
+      }),
+      navigateToTool: async (toolKey: string) => {
+        const navigated = await this.router.navigate([toolKey], {
+          queryParams: this.getToolQueryParams(toolKey),
+        });
+        if (navigated) {
+          this.currentTag = toolKey;
+        }
+        return navigated;
+      },
+    });
   }
 
   get activeTool(): string {

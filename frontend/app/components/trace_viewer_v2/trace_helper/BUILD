@@ -220,6 +220,10 @@ wasm_cc_library(
         ":trace_event",
         ":trace_event_parser",
         ":trace_lite_cc_proto",
+        "@com_google_absl//absl/functional:function_ref",
+        "@com_google_absl//absl/strings:string_view",
+        "@org_xprof//frontend/app/components/trace_viewer_v2/timeline",
+        "@org_xprof//frontend/app/components/trace_viewer_v2/timeline:data_provider",
     ],
     alwayslink = True,
 )
@@ -232,6 +236,10 @@ wasm_cc_test(
         ":trace_event",
         ":trace_lite_cc_proto",
         "@com_google_googletest//:gtest_main",
+        "@org_xprof//frontend/app/components/trace_viewer_v2/color:colors",
+        "@org_xprof//frontend/app/components/trace_viewer_v2/timeline",
+        "@org_xprof//frontend/app/components/trace_viewer_v2/timeline:data_provider",
+        "@org_xprof//frontend/app/components/trace_viewer_v2/timeline:time_range",
     ],
 )
 

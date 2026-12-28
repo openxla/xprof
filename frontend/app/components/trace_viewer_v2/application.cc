@@ -139,8 +139,10 @@ EMSCRIPTEN_KEEPALIVE void SetPalette(const std::string& palette_name) {
   ColorPalette& palette = Application::Instance().GetPalette();
 
   // If the new palette is the same as the current palette is, do not update it
-  // again.
-  if (palette.GetCurrentPresetName() == palette_name) {
+  // again. Custom trace colors keep the preset name, so a preset whose trace
+  // colors were replaced still has to be reapplied.
+  if (palette.GetCurrentPresetName() == palette_name &&
+      !palette.HasCustomTraceColors()) {
     return;
   }
 

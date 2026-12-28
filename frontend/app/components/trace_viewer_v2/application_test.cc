@@ -29,6 +29,7 @@ namespace traceviewer {
 namespace {
 
 using ::testing::ElementsAre;
+using ::testing::ElementsAreArray;
 using ::testing::IsEmpty;
 using ::testing::Pair;
 using ::testing::SizeIs;
@@ -607,6 +608,24 @@ TEST_F(ApplicationTest, NavigationPreferenceSettersSafeWhenUninitialized) {
   app.SetSmoothNavigationEnabled(false);
   app.SetNavigationAccelerationEnabled(false);
   app.SetMouseWheelZoomSpeed(0.01f);
+}
+
+TEST_F(ApplicationTest, SetPaletteReappliesActivePresetAfterCustomTraceColors) {
+  ColorPalette& palette = Application::Instance().GetPalette();
+  ASSERT_TRUE(palette.FromPreset("Dracula").ok());
+  const std::vector<ImU32> preset_trace_colors(palette.GetTraceColors().begin(),
+                                               palette.GetTraceColors().end());
+
+  // The page calls these.
+  EM_ASM({
+    Module.SetCustomTraceColors([0xff030201]);
+    Module.SetPalette("Dracula");
+  });
+
+  EXPECT_FALSE(palette.HasCustomTraceColors());
+  EXPECT_THAT(palette.GetTraceColors(), ElementsAreArray(preset_trace_colors));
+  // Restores the palette the application starts with for the tests that follow.
+  ASSERT_TRUE(palette.FromPreset("Default").ok());
 }
 
 TEST_F(ApplicationTest, ZoomMipMultiSliceOverflowDoesNotLeakDynamicGpuSlots) {

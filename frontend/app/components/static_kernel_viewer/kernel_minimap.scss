@@ -407,6 +407,10 @@
     background: color-mix(in srgb, var(--minimap-lens, #222) 9%, transparent);
   }
 
+  &.overlay-hovered {
+    cursor: pointer;
+  }
+
   &.dragging {
     cursor: grabbing;
     background: color-mix(in srgb, var(--minimap-lens, #222) 13%, transparent);
@@ -418,6 +422,11 @@
 
   &.at-end .right-handle {
     right: -3px;
+  }
+
+  &:focus-visible {
+    outline: 2px solid var(--minimap-lens, #222);
+    outline-offset: 1px;
   }
 }
 
@@ -775,4 +784,17 @@
 .cluster-item-snippet {
   font-size: 10px;
   color: var(--minimap-pill-ink-muted, #555);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .fit-button,
+  .minimap-lens,
+  .lens-handle .handle-grip {
+    transition: none;
+  }
+
+  .lens-handle:hover .handle-grip,
+  .lens-handle.active .handle-grip {
+    transform: none;
+  }
 }

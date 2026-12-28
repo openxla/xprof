@@ -36,7 +36,7 @@
     <div class="header-top">
       <div class="header-actions">
         <button
-          *ngIf="s.isZoomed"
+          *ngIf="showFitButton && s.isZoomed"
           type="button"
           class="fit-button"
           (click)="resetZoom($event)"
@@ -183,11 +183,14 @@
       <div
         class="minimap-lens"
         [class.dragging]="isDragging && dragMode === 'pan'"
+        [class.overlay-hovered]="isOverlayHovered && !isDragging"
         [class.at-start]="s.lensLeftPercent <= 0.5"
         [class.at-end]="s.lensLeftPercent + s.lensWidthPercent >= 99.5"
         [style.left.%]="s.lensLeftPercent"
         [style.width.%]="s.lensWidthPercent"
+        tabindex="0"
         (mousedown)="onLensMouseDown($event)"
+        (keydown)="onLensKeyDown($event)"
         role="slider"
         [attr.aria-label]="s.isTimeAxis ? 'Visible timeline window' : 'Visible schedule window'"
         [attr.aria-valuemin]="s.dataStartUs"

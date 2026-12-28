@@ -77,37 +77,56 @@ std::vector<ColumnSpec> TraceEventColumns(Schema& schema);
 // `hlo_module_map` (optional) provides pre-computed HLO module definitions. If
 // omitted (std::nullopt), it is parsed and constructed from `xspace`.
 //
-// Concurrency is managed via `executor_factory`, which defaults to
-// `DefaultExecutorFactory` (multi-threaded thread pool).
-//
 // Thread-safety & Early Termination:
-// When a multi-threaded executor is used, planes are parsed concurrently across
-// multiple worker threads. `consumer` must be thread-safe. If `consumer`
-// returns `StepControl::kStop` or an error status, in-flight worker threads
-// will immediately terminate upon their next consumer invocation.
+// When at most one plane is selected for parsing, parses inline without
+// spawning a thread pool; otherwise parses selected planes concurrently across
+// a thread pool sized to `min(num_planes, MaxParallelism())`, so `consumer`
+// must be thread-safe whenever more than one plane is selected (or when a
+// multi-threaded `executor_factory` is supplied). If `consumer` returns
+// `StepControl::kStop` or an error status, in-flight worker threads will
+// immediately terminate upon their next consumer invocation.
+//
+// Pre-parse errors:
+// `consumer.Finalize` is not invoked if this function returns early before task
+// execution begins (for example, when `executor_factory` returns `nullptr` or
+// reading the binary protobuf fails in the `file_path` overloads).
 absl::StatusOr<ParseStatus> ParseXSpace(
     const tensorflow::profiler::XSpace& xspace,
     const tsl::profiler::GroupMetadataMap& group_metadata_map, Schema& schema,
     RecordConsumerRef consumer,
     absl::optional_ref<const tensorflow::profiler::HloModuleMap>
-        hlo_module_map = std::nullopt,
-    tensorflow::profiler::ExecutorFactoryRef executor_factory =
-        tensorflow::profiler::DefaultExecutorFactory);
+        hlo_module_map = std::nullopt);
 
-// Same as the overload above, but applies `options` when classifying planes in
-// `xspace` (see `XSpaceParseOptions`).
+// Same as above, but always creates an executor via `executor_factory` to run
+// the plane parsing tasks.
+absl::StatusOr<ParseStatus> ParseXSpace(
+    const tensorflow::profiler::XSpace& xspace,
+    const tsl::profiler::GroupMetadataMap& group_metadata_map, Schema& schema,
+    RecordConsumerRef consumer,
+    absl::optional_ref<const tensorflow::profiler::HloModuleMap> hlo_module_map,
+    tensorflow::profiler::ExecutorFactoryRef executor_factory);
+
+// Same as the default-executor overload above, but applies `options` when
+// classifying planes in `xspace` (see `XSpaceParseOptions`).
 //
 // `hlo_module_map` is required when calling this overload (pass `std::nullopt`
-// to construct it from `xspace`). `executor_factory` defaults to
-// `DefaultExecutorFactory`.
+// to construct it from `xspace`).
+absl::StatusOr<ParseStatus> ParseXSpace(
+    const tensorflow::profiler::XSpace& xspace,
+    const tsl::profiler::GroupMetadataMap& group_metadata_map, Schema& schema,
+    RecordConsumerRef consumer,
+    absl::optional_ref<const tensorflow::profiler::HloModuleMap> hlo_module_map,
+    const XSpaceParseOptions& options);
+
+// Same as above, but always creates an executor via `executor_factory` to run
+// the plane parsing tasks.
 absl::StatusOr<ParseStatus> ParseXSpace(
     const tensorflow::profiler::XSpace& xspace,
     const tsl::profiler::GroupMetadataMap& group_metadata_map, Schema& schema,
     RecordConsumerRef consumer,
     absl::optional_ref<const tensorflow::profiler::HloModuleMap> hlo_module_map,
     const XSpaceParseOptions& options,
-    tensorflow::profiler::ExecutorFactoryRef executor_factory =
-        tensorflow::profiler::DefaultExecutorFactory);
+    tensorflow::profiler::ExecutorFactoryRef executor_factory);
 
 // Ingests profiler trace events from `xspace` and streams each parsed `Record`
 // to `consumer`.
@@ -124,33 +143,48 @@ absl::StatusOr<ParseStatus> ParseXSpace(
 // which both skips a redundant grouping pass over the whole XSpace and lets
 // them use the `const`-reference overload above.
 //
-// See the overload above for details on the preprocessing precondition,
-// `hlo_module_map`, concurrency, thread-safety, early termination, and return
-// values.
+// See the `const` `XSpace` overloads above for details on the preprocessing
+// precondition, `hlo_module_map`, concurrency, thread-safety, early
+// termination, pre-parse errors, and return values.
 absl::StatusOr<ParseStatus> ParseXSpace(
     tensorflow::profiler::XSpace& xspace, Schema& schema,
     RecordConsumerRef consumer,
     absl::optional_ref<const tensorflow::profiler::HloModuleMap>
         hlo_module_map = std::nullopt,
     absl::optional_ref<const tsl::profiler::GroupMetadataMap>
-        group_metadata_map = std::nullopt,
-    tensorflow::profiler::ExecutorFactoryRef executor_factory =
-        tensorflow::profiler::DefaultExecutorFactory);
+        group_metadata_map = std::nullopt);
+
+// Same as above, but always creates an executor via `executor_factory` to run
+// the plane parsing tasks.
+absl::StatusOr<ParseStatus> ParseXSpace(
+    tensorflow::profiler::XSpace& xspace, Schema& schema,
+    RecordConsumerRef consumer,
+    absl::optional_ref<const tensorflow::profiler::HloModuleMap> hlo_module_map,
+    absl::optional_ref<const tsl::profiler::GroupMetadataMap>
+        group_metadata_map,
+    tensorflow::profiler::ExecutorFactoryRef executor_factory);
 
 // Ingests profiler trace events from the binary XSpace protobuf file at
 // `file_path` and streams each parsed `Record` to `consumer`.
 //
 // See the overloads above for details on `hlo_module_map`,
-// `group_metadata_map`, concurrency, thread-safety, early termination, and
-// return values.
+// `group_metadata_map`, concurrency, thread-safety, early termination,
+// pre-parse errors, and return values.
 absl::StatusOr<ParseStatus> ParseXSpace(
     absl::string_view file_path, Schema& schema, RecordConsumerRef consumer,
     absl::optional_ref<const tensorflow::profiler::HloModuleMap>
         hlo_module_map = std::nullopt,
     absl::optional_ref<const tsl::profiler::GroupMetadataMap>
-        group_metadata_map = std::nullopt,
-    tensorflow::profiler::ExecutorFactoryRef executor_factory =
-        tensorflow::profiler::DefaultExecutorFactory);
+        group_metadata_map = std::nullopt);
+
+// Same as above, but always creates an executor via `executor_factory` to run
+// the plane parsing tasks.
+absl::StatusOr<ParseStatus> ParseXSpace(
+    absl::string_view file_path, Schema& schema, RecordConsumerRef consumer,
+    absl::optional_ref<const tensorflow::profiler::HloModuleMap> hlo_module_map,
+    absl::optional_ref<const tsl::profiler::GroupMetadataMap>
+        group_metadata_map,
+    tensorflow::profiler::ExecutorFactoryRef executor_factory);
 
 }  // namespace xprof::events_db
 

@@ -12,6 +12,8 @@ limitations under the License.
 
 #include "xprof/convert/events_db/xspace_parser.h"
 
+#include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -28,6 +30,7 @@ limitations under the License.
 #include "xla/service/hlo.pb.h"
 #include "xla/tsl/platform/errors.h"
 #include "xla/tsl/profiler/utils/group_events.h"
+#include "tsl/platform/cpu_info.h"
 #include "tsl/profiler/protobuf/xplane.pb.h"
 #include "xprof/convert/events_db/custom_trace_parser.h"
 #include "xprof/convert/events_db/event_utils.h"
@@ -45,6 +48,8 @@ limitations under the License.
 
 namespace xprof::events_db {
 namespace {
+
+constexpr absl::string_view kExecutorName = "xprof_xspace_executor";
 
 struct DevicePlane {
   internal::PlaneKind kind;
@@ -137,29 +142,36 @@ absl::StatusOr<ParseStatus> ParseDeviceTrace(
       device_plane.plane->name()));
 }
 
-}  // namespace
-
-std::vector<ColumnSpec> TraceEventColumns(Schema& schema) {
-  return internal::TraceEventColumns(internal::FieldIndices(schema));
+// Returns the executor for `task_count` plane tasks, preferring
+// `custom_executor_factory` when provided and running inline for `<= 1` task.
+absl::StatusOr<std::unique_ptr<tensorflow::profiler::Executor>> CreateExecutor(
+    size_t task_count,
+    const tensorflow::profiler::ExecutorFactoryRef* custom_executor_factory) {
+  if (custom_executor_factory != nullptr) {
+    std::unique_ptr<tensorflow::profiler::Executor> executor =
+        (*custom_executor_factory)();
+    if (executor == nullptr) {
+      return absl::InvalidArgumentError("executor_factory returned nullptr.");
+    }
+    return executor;
+  }
+  if (task_count <= 1) {
+    return tensorflow::profiler::InlineExecutorFactory();
+  }
+  const int max_threads = std::max(1, tsl::port::MaxParallelism());
+  const int num_threads = static_cast<int>(
+      std::min<size_t>(task_count, static_cast<size_t>(max_threads)));
+  return tensorflow::profiler::CreateXprofThreadPoolExecutor(kExecutorName,
+                                                             num_threads);
 }
 
-absl::StatusOr<ParseStatus> ParseXSpace(
-    const tensorflow::profiler::XSpace& xspace,
-    const tsl::profiler::GroupMetadataMap& group_metadata_map, Schema& schema,
-    RecordConsumerRef consumer,
-    absl::optional_ref<const tensorflow::profiler::HloModuleMap> hlo_module_map,
-    tensorflow::profiler::ExecutorFactoryRef executor_factory) {
-  return ParseXSpace(xspace, group_metadata_map, schema, consumer,
-                     hlo_module_map, XSpaceParseOptions{}, executor_factory);
-}
-
-absl::StatusOr<ParseStatus> ParseXSpace(
+absl::StatusOr<ParseStatus> ParseXSpaceImpl(
     const tensorflow::profiler::XSpace& xspace,
     const tsl::profiler::GroupMetadataMap& group_metadata_map, Schema& schema,
     RecordConsumerRef consumer,
     absl::optional_ref<const tensorflow::profiler::HloModuleMap> hlo_module_map,
     const XSpaceParseOptions& options,
-    tensorflow::profiler::ExecutorFactoryRef executor_factory) {
+    const tensorflow::profiler::ExecutorFactoryRef* custom_executor_factory) {
   const internal::FieldIndices indices(schema);
   const ClassifiedPlanes planes = ClassifyPlanes(xspace, options);
 
@@ -168,11 +180,6 @@ absl::StatusOr<ParseStatus> ParseXSpace(
                                  : BuildHloModuleMap(xspace);
   const tensorflow::profiler::HloModuleMap& active_hlo_map =
       hlo_module_map.has_value() ? *hlo_module_map : local_hlo_map;
-
-  std::unique_ptr<tensorflow::profiler::Executor> executor = executor_factory();
-  if (executor == nullptr) {
-    return absl::InvalidArgumentError("executor_factory returned nullptr.");
-  }
 
   std::vector<internal::ParseTask> tasks;
   tasks.reserve((planes.host_trace != nullptr ? 1 : 0) +
@@ -198,10 +205,82 @@ absl::StatusOr<ParseStatus> ParseXSpace(
     });
   }
 
+  absl::StatusOr<std::unique_ptr<tensorflow::profiler::Executor>> executor =
+      CreateExecutor(tasks.size(), custom_executor_factory);
+  if (!executor.ok()) {
+    return executor.status();
+  }
+
   absl::StatusOr<ParseStatus> result =
-      internal::RunParseTasks(*executor, consumer, tasks);
+      internal::RunParseTasks(**executor, consumer, tasks);
   TF_RETURN_IF_ERROR(consumer.Finalize(result));
   return result;
+}
+
+}  // namespace
+
+std::vector<ColumnSpec> TraceEventColumns(Schema& schema) {
+  return internal::TraceEventColumns(internal::FieldIndices(schema));
+}
+
+absl::StatusOr<ParseStatus> ParseXSpace(
+    const tensorflow::profiler::XSpace& xspace,
+    const tsl::profiler::GroupMetadataMap& group_metadata_map, Schema& schema,
+    RecordConsumerRef consumer,
+    absl::optional_ref<const tensorflow::profiler::HloModuleMap>
+        hlo_module_map) {
+  return ParseXSpaceImpl(xspace, group_metadata_map, schema, consumer,
+                         hlo_module_map, XSpaceParseOptions{},
+                         /*custom_executor_factory=*/nullptr);
+}
+
+absl::StatusOr<ParseStatus> ParseXSpace(
+    const tensorflow::profiler::XSpace& xspace,
+    const tsl::profiler::GroupMetadataMap& group_metadata_map, Schema& schema,
+    RecordConsumerRef consumer,
+    absl::optional_ref<const tensorflow::profiler::HloModuleMap> hlo_module_map,
+    tensorflow::profiler::ExecutorFactoryRef executor_factory) {
+  return ParseXSpaceImpl(xspace, group_metadata_map, schema, consumer,
+                         hlo_module_map, XSpaceParseOptions{},
+                         &executor_factory);
+}
+
+absl::StatusOr<ParseStatus> ParseXSpace(
+    const tensorflow::profiler::XSpace& xspace,
+    const tsl::profiler::GroupMetadataMap& group_metadata_map, Schema& schema,
+    RecordConsumerRef consumer,
+    absl::optional_ref<const tensorflow::profiler::HloModuleMap> hlo_module_map,
+    const XSpaceParseOptions& options) {
+  return ParseXSpaceImpl(xspace, group_metadata_map, schema, consumer,
+                         hlo_module_map, options,
+                         /*custom_executor_factory=*/nullptr);
+}
+
+absl::StatusOr<ParseStatus> ParseXSpace(
+    const tensorflow::profiler::XSpace& xspace,
+    const tsl::profiler::GroupMetadataMap& group_metadata_map, Schema& schema,
+    RecordConsumerRef consumer,
+    absl::optional_ref<const tensorflow::profiler::HloModuleMap> hlo_module_map,
+    const XSpaceParseOptions& options,
+    tensorflow::profiler::ExecutorFactoryRef executor_factory) {
+  return ParseXSpaceImpl(xspace, group_metadata_map, schema, consumer,
+                         hlo_module_map, options, &executor_factory);
+}
+
+absl::StatusOr<ParseStatus> ParseXSpace(
+    tensorflow::profiler::XSpace& xspace, Schema& schema,
+    RecordConsumerRef consumer,
+    absl::optional_ref<const tensorflow::profiler::HloModuleMap> hlo_module_map,
+    absl::optional_ref<const tsl::profiler::GroupMetadataMap>
+        group_metadata_map) {
+  if (group_metadata_map.has_value()) {
+    return ParseXSpaceImpl(xspace, *group_metadata_map, schema, consumer,
+                           hlo_module_map, XSpaceParseOptions{},
+                           /*custom_executor_factory=*/nullptr);
+  }
+  return ParseXSpaceImpl(xspace, BuildGroupMetadataMap(xspace), schema,
+                         consumer, hlo_module_map, XSpaceParseOptions{},
+                         /*custom_executor_factory=*/nullptr);
 }
 
 absl::StatusOr<ParseStatus> ParseXSpace(
@@ -212,11 +291,24 @@ absl::StatusOr<ParseStatus> ParseXSpace(
         group_metadata_map,
     tensorflow::profiler::ExecutorFactoryRef executor_factory) {
   if (group_metadata_map.has_value()) {
-    return ParseXSpace(xspace, *group_metadata_map, schema, consumer,
-                       hlo_module_map, executor_factory);
+    return ParseXSpaceImpl(xspace, *group_metadata_map, schema, consumer,
+                           hlo_module_map, XSpaceParseOptions{},
+                           &executor_factory);
   }
-  return ParseXSpace(xspace, BuildGroupMetadataMap(xspace), schema, consumer,
-                     hlo_module_map, executor_factory);
+  return ParseXSpaceImpl(xspace, BuildGroupMetadataMap(xspace), schema,
+                         consumer, hlo_module_map, XSpaceParseOptions{},
+                         &executor_factory);
+}
+
+absl::StatusOr<ParseStatus> ParseXSpace(
+    absl::string_view file_path, Schema& schema, RecordConsumerRef consumer,
+    absl::optional_ref<const tensorflow::profiler::HloModuleMap> hlo_module_map,
+    absl::optional_ref<const tsl::profiler::GroupMetadataMap>
+        group_metadata_map) {
+  tensorflow::profiler::XSpace xspace;
+  TF_RETURN_IF_ERROR(xprof::ReadBinaryProto(file_path, &xspace));
+  return ParseXSpace(xspace, schema, consumer, hlo_module_map,
+                     group_metadata_map);
 }
 
 absl::StatusOr<ParseStatus> ParseXSpace(

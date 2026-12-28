@@ -32,6 +32,7 @@ limitations under the License.
 #include "xla/hlo/ir/hlo_module.h"
 #include "xla/hlo/parser/hlo_parser.h"
 #include "xla/service/hlo.pb.h"
+#include "xla/tsl/platform/env.h"
 #include "xla/tsl/profiler/utils/group_events.h"
 #include "xla/tsl/profiler/utils/xplane_builder.h"
 #include "xla/tsl/profiler/utils/xplane_schema.h"
@@ -54,6 +55,7 @@ using ::testing::ElementsAre;
 using ::testing::Eq;
 using ::testing::FieldsAre;
 using ::testing::IsEmpty;
+using ::testing::Ne;
 using ::testing::Optional;
 using ::testing::UnorderedElementsAre;
 
@@ -813,20 +815,48 @@ TEST(XSpaceParserTest, HandlesEmptyXSpaceGracefully) {
 }
 
 TEST(XSpaceParserTest, ReturnsErrorWhenExecutorFactoryReturnsNull) {
-  tensorflow::profiler::XSpace xspace;
-  Schema schema;
+  struct TrackingConsumer {
+    bool finalized = false;
 
-  const absl::StatusOr<ParseStatus> status_or = ParseXSpace(
-      xspace, {}, schema,
-      [](Record&) -> absl::StatusOr<StepControl> {
-        return StepControl::kContinue;
-      },
-      /*hlo_module_map=*/std::nullopt,
-      []() -> std::unique_ptr<tensorflow::profiler::Executor> {
-        return nullptr;
-      });
+    absl::StatusOr<StepControl> Consume(Record&) {
+      return StepControl::kContinue;
+    }
 
-  EXPECT_THAT(status_or.status(), StatusIs(absl::StatusCode::kInvalidArgument));
+    absl::Status Finalize(const absl::StatusOr<ParseStatus>&) {
+      finalized = true;
+      return absl::OkStatus();
+    }
+  };
+  auto null_factory = []() -> std::unique_ptr<tensorflow::profiler::Executor> {
+    return nullptr;
+  };
+
+  tensorflow::profiler::XSpace empty_xspace;
+  Schema empty_schema;
+  TrackingConsumer empty_consumer;
+  EXPECT_THAT(ParseXSpace(empty_xspace, {}, empty_schema, empty_consumer,
+                          /*hlo_module_map=*/std::nullopt, null_factory),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+  EXPECT_FALSE(empty_consumer.finalized);
+
+  tensorflow::profiler::XSpace single_plane_xspace;
+  tensorflow::profiler::XPlane* host_plane = single_plane_xspace.add_planes();
+  host_plane->set_name(tsl::profiler::kHostThreadsPlaneName);
+  tsl::profiler::XPlaneBuilder host_builder(host_plane);
+  tsl::profiler::XLineBuilder host_line = host_builder.GetOrCreateLine(1);
+  host_line.SetName("MainThread");
+  tsl::profiler::XEventBuilder host_event =
+      host_line.AddEvent(*host_builder.GetOrCreateEventMetadata("host_op"));
+  host_event.SetTimestampNs(100);
+  host_event.SetDurationNs(50);
+
+  Schema single_schema;
+  TrackingConsumer single_consumer;
+  EXPECT_THAT(
+      ParseXSpace(single_plane_xspace, {}, single_schema, single_consumer,
+                  /*hlo_module_map=*/std::nullopt, null_factory),
+      StatusIs(absl::StatusCode::kInvalidArgument));
+  EXPECT_FALSE(single_consumer.finalized);
 }
 
 TEST(XSpaceParserTest, CallsFinalizeOnStatefulConsumer) {
@@ -1534,6 +1564,253 @@ TEST(XSpaceParserTest, ExtraCustomPlaneNamesOrderingAndDefaultExecutor) {
       default_devices,
       UnorderedElementsAre("/device:CUSTOM:First", "/device:CUSTOM:Second",
                            "Custom Device A", "/other:device_b"));
+}
+
+TEST(XSpaceParserTest, DefaultExecutorRunsInlineForAtMostOneSelectedPlane) {
+  struct ThreadCapturingConsumer {
+    int record_count = 0;
+    bool finalized = false;
+    std::optional<int64_t> last_thread_id;
+
+    absl::StatusOr<StepControl> Consume(Record&) {
+      ++record_count;
+      last_thread_id = tsl::Env::Default()->GetCurrentThreadId();
+      return StepControl::kContinue;
+    }
+
+    absl::Status Finalize(const absl::StatusOr<ParseStatus>&) {
+      finalized = true;
+      return absl::OkStatus();
+    }
+  };
+
+  tensorflow::profiler::XSpace empty_xspace;
+  Schema empty_schema;
+  ThreadCapturingConsumer empty_consumer;
+  EXPECT_THAT(ParseXSpace(empty_xspace, {}, empty_schema, empty_consumer),
+              IsOkAndHolds(Eq(ParseStatus::kComplete)));
+  EXPECT_EQ(empty_consumer.record_count, 0);
+  EXPECT_TRUE(empty_consumer.finalized);
+
+  tensorflow::profiler::XSpace single_selected_xspace;
+  AddSingleEventPlane(single_selected_xspace,
+                      tsl::profiler::kHostThreadsPlaneName, 1, "MainThread",
+                      "host_op", 100, 50);
+  AddSingleEventPlane(single_selected_xspace, tsl::profiler::kMetadataPlaneName,
+                      2, "Metadata", "meta_op", 200, 50);
+  AddSingleEventPlane(single_selected_xspace, "/other:ignored", 3, "Ignored",
+                      "skip_op", 300, 50);
+
+  const int64_t caller_thread = tsl::Env::Default()->GetCurrentThreadId();
+  Schema single_schema;
+  ThreadCapturingConsumer single_consumer;
+  EXPECT_THAT(
+      ParseXSpace(single_selected_xspace, {}, single_schema, single_consumer),
+      IsOkAndHolds(Eq(ParseStatus::kComplete)));
+  EXPECT_EQ(single_consumer.record_count, 1);
+  EXPECT_TRUE(single_consumer.finalized);
+  EXPECT_THAT(single_consumer.last_thread_id, Optional(Eq(caller_thread)));
+}
+
+TEST(XSpaceParserTest, DefaultExecutorOverloadsAllCompileAndRun) {
+  const int64_t caller_thread = tsl::Env::Default()->GetCurrentThreadId();
+
+  tensorflow::profiler::XSpace host_xspace;
+  AddSingleEventPlane(host_xspace, tsl::profiler::kHostThreadsPlaneName, 1,
+                      "MainThread", "host_op", 100, 50);
+  const tensorflow::profiler::XSpace& const_host_xspace = host_xspace;
+
+  // 1. const XSpace& overload without options.
+  Schema const_schema;
+  std::optional<int64_t> const_thread;
+  int const_count = 0;
+  EXPECT_THAT(ParseXSpace(const_host_xspace, {}, const_schema,
+                          [&](Record&) -> absl::StatusOr<StepControl> {
+                            ++const_count;
+                            const_thread =
+                                tsl::Env::Default()->GetCurrentThreadId();
+                            return StepControl::kContinue;
+                          }),
+              IsOkAndHolds(Eq(ParseStatus::kComplete)));
+  EXPECT_EQ(const_count, 1);
+  EXPECT_THAT(const_thread, Optional(Eq(caller_thread)));
+
+  // 2. const XSpace& overload with options.
+  tensorflow::profiler::XSpace extra_xspace;
+  AddSingleEventPlane(extra_xspace, "/other:extra", 1, "Lane", "extra_op", 100,
+                      50);
+  AddSingleEventPlane(extra_xspace, "/other:ignored", 2, "Lane", "skip_op", 200,
+                      50);
+  XSpaceParseOptions options;
+  options.extra_custom_plane_names = {"/other:extra"};
+  Schema options_schema;
+  std::optional<int64_t> options_thread;
+  int options_count = 0;
+  EXPECT_THAT(ParseXSpace(
+                  extra_xspace, {}, options_schema,
+                  [&](Record&) -> absl::StatusOr<StepControl> {
+                    ++options_count;
+                    options_thread = tsl::Env::Default()->GetCurrentThreadId();
+                    return StepControl::kContinue;
+                  },
+                  /*hlo_module_map=*/std::nullopt, options),
+              IsOkAndHolds(Eq(ParseStatus::kComplete)));
+  EXPECT_EQ(options_count, 1);
+  EXPECT_THAT(options_thread, Optional(Eq(caller_thread)));
+
+  // 3. Mutable XSpace& overload (omitted and explicit group_metadata_map).
+  tensorflow::profiler::XSpace mutable_grouped_xspace = host_xspace;
+  Schema mutable_grouped_schema;
+  std::optional<int64_t> mutable_grouped_thread;
+  int mutable_grouped_count = 0;
+  EXPECT_THAT(ParseXSpace(mutable_grouped_xspace, mutable_grouped_schema,
+                          [&](Record&) -> absl::StatusOr<StepControl> {
+                            ++mutable_grouped_count;
+                            mutable_grouped_thread =
+                                tsl::Env::Default()->GetCurrentThreadId();
+                            return StepControl::kContinue;
+                          }),
+              IsOkAndHolds(Eq(ParseStatus::kComplete)));
+  EXPECT_EQ(mutable_grouped_count, 1);
+  EXPECT_THAT(mutable_grouped_thread, Optional(Eq(caller_thread)));
+
+  tensorflow::profiler::XSpace mutable_with_map_xspace = host_xspace;
+  const tsl::profiler::GroupMetadataMap empty_group_map;
+  Schema mutable_with_map_schema;
+  std::optional<int64_t> mutable_with_map_thread;
+  int mutable_with_map_count = 0;
+  EXPECT_THAT(ParseXSpace(
+                  mutable_with_map_xspace, mutable_with_map_schema,
+                  [&](Record&) -> absl::StatusOr<StepControl> {
+                    ++mutable_with_map_count;
+                    mutable_with_map_thread =
+                        tsl::Env::Default()->GetCurrentThreadId();
+                    return StepControl::kContinue;
+                  },
+                  /*hlo_module_map=*/std::nullopt, empty_group_map),
+              IsOkAndHolds(Eq(ParseStatus::kComplete)));
+  EXPECT_EQ(mutable_with_map_count, 1);
+  EXPECT_THAT(mutable_with_map_thread, Optional(Eq(caller_thread)));
+
+  // 4. File path overload.
+  const std::string file_path =
+      absl::StrCat(testing::TempDir(), "/default_executor_test.xplane.pb");
+  ASSERT_OK(xprof::WriteBinaryProto(file_path, host_xspace));
+  Schema file_schema;
+  std::optional<int64_t> file_thread;
+  int file_count = 0;
+  EXPECT_THAT(ParseXSpace(file_path, file_schema,
+                          [&](Record&) -> absl::StatusOr<StepControl> {
+                            ++file_count;
+                            file_thread =
+                                tsl::Env::Default()->GetCurrentThreadId();
+                            return StepControl::kContinue;
+                          }),
+              IsOkAndHolds(Eq(ParseStatus::kComplete)));
+  EXPECT_EQ(file_count, 1);
+  EXPECT_THAT(file_thread, Optional(Eq(caller_thread)));
+}
+
+TEST(XSpaceParserTest, ExplicitExecutorFactoryIsInvokedForAtMostOnePlane) {
+  int factory_calls = 0;
+  auto counting_factory =
+      [&]() -> std::unique_ptr<tensorflow::profiler::Executor> {
+    ++factory_calls;
+    return tensorflow::profiler::InlineExecutorFactory();
+  };
+  auto noop = [](Record&) -> absl::StatusOr<StepControl> {
+    return StepControl::kContinue;
+  };
+
+  Schema schema;
+  tensorflow::profiler::XSpace empty_xspace;
+  EXPECT_THAT(ParseXSpace(empty_xspace, {}, schema, noop,
+                          /*hlo_module_map=*/std::nullopt, counting_factory),
+              IsOkAndHolds(Eq(ParseStatus::kComplete)));
+  EXPECT_EQ(factory_calls, 1);
+
+  tensorflow::profiler::XSpace single_xspace;
+  AddSingleEventPlane(single_xspace, tsl::profiler::kHostThreadsPlaneName, 1,
+                      "MainThread", "host_op", 100, 50);
+  AddSingleEventPlane(single_xspace, "/other:ignored", 2, "Ignored", "skip_op",
+                      200, 50);
+  const tensorflow::profiler::XSpace& const_single_xspace = single_xspace;
+
+  EXPECT_THAT(ParseXSpace(const_single_xspace, {}, schema, noop,
+                          /*hlo_module_map=*/std::nullopt, counting_factory),
+              IsOkAndHolds(Eq(ParseStatus::kComplete)));
+  EXPECT_EQ(factory_calls, 2);
+
+  const XSpaceParseOptions empty_options;
+  EXPECT_THAT(ParseXSpace(const_single_xspace, {}, schema, noop,
+                          /*hlo_module_map=*/std::nullopt, empty_options,
+                          counting_factory),
+              IsOkAndHolds(Eq(ParseStatus::kComplete)));
+  EXPECT_EQ(factory_calls, 3);
+
+  const tsl::profiler::GroupMetadataMap empty_group_map;
+  EXPECT_THAT(ParseXSpace(single_xspace, schema, noop,
+                          /*hlo_module_map=*/std::nullopt, empty_group_map,
+                          counting_factory),
+              IsOkAndHolds(Eq(ParseStatus::kComplete)));
+  EXPECT_EQ(factory_calls, 4);
+
+  const std::string file_path =
+      absl::StrCat(testing::TempDir(), "/explicit_executor_test.xplane.pb");
+  ASSERT_OK(xprof::WriteBinaryProto(file_path, single_xspace));
+  EXPECT_THAT(
+      ParseXSpace(file_path, schema, noop,
+                  /*hlo_module_map=*/std::nullopt,
+                  /*group_metadata_map=*/std::nullopt, counting_factory),
+      IsOkAndHolds(Eq(ParseStatus::kComplete)));
+  EXPECT_EQ(factory_calls, 5);
+}
+
+TEST(XSpaceParserTest, DefaultExecutorParsesMultiplePlanes) {
+  struct ParseResult {
+    std::vector<std::string> devices;
+    std::vector<int64_t> threads;
+  };
+  const auto parse_devices_and_threads =
+      [](const tensorflow::profiler::XSpace& xspace) {
+        Schema schema;
+        const internal::FieldIndices indices(schema);
+        absl::Mutex mu;
+        ParseResult result;
+        EXPECT_THAT(
+            ParseXSpace(xspace, {}, schema,
+                        [&](Record& record) -> absl::StatusOr<StepControl> {
+                          absl::MutexLock lock(mu);
+                          result.devices.push_back(record[indices.device]);
+                          result.threads.push_back(
+                              tsl::Env::Default()->GetCurrentThreadId());
+                          return StepControl::kContinue;
+                        }),
+            IsOkAndHolds(Eq(ParseStatus::kComplete)));
+        return result;
+      };
+
+  const int64_t caller_thread = tsl::Env::Default()->GetCurrentThreadId();
+  tensorflow::profiler::XSpace xspace;
+  AddSingleEventPlane(xspace, tsl::profiler::kHostThreadsPlaneName, 1,
+                      "MainThread", "host_op", 100, 50);
+  AddSingleEventPlane(xspace, "/device:TPU:0",
+                      internal::TpuComponent::kTensorCore, "Tensor Core",
+                      "tpu_op_0", 200, 50);
+  const ParseResult two_plane = parse_devices_and_threads(xspace);
+  EXPECT_THAT(two_plane.devices, UnorderedElementsAre("cpu:0", "TPU:0"));
+  EXPECT_THAT(two_plane.threads,
+              ElementsAre(Ne(caller_thread), Ne(caller_thread)));
+
+  AddSingleEventPlane(xspace, "/device:TPU:1",
+                      internal::TpuComponent::kTensorCore, "Tensor Core",
+                      "tpu_op_1", 300, 50);
+  const ParseResult three_plane = parse_devices_and_threads(xspace);
+  EXPECT_THAT(three_plane.devices,
+              UnorderedElementsAre("cpu:0", "TPU:0", "TPU:1"));
+  EXPECT_THAT(
+      three_plane.threads,
+      ElementsAre(Ne(caller_thread), Ne(caller_thread), Ne(caller_thread)));
 }
 
 TEST(XSpaceParserTest, TraceEventColumnsRegistersAndMatchesInternalColumns) {

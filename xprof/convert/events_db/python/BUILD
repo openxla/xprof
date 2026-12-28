@@ -11,6 +11,18 @@ package(
     licenses = ["notice"],
 )
 
+exports_files(
+    [
+        "test_data/hlo_ops.xplane.pb",
+        "test_data/hlo_ops_gpu.xplane.pb",
+        "test_data/perf_counters.xplane.pb",
+        "test_data/test.xplane.pb",
+    ],
+    visibility = [
+        "//plugin/xprof/cli/tests:__pkg__",
+    ],
+)
+
 cc_library(
     name = "gpu_cost_analysis_factory",
     srcs = ["gpu_cost_analysis_factory.cc"],

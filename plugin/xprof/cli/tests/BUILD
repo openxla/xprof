@@ -419,6 +419,10 @@ py_test(
     srcs = ["oss_events_db_tool_test.py"],
     data = [
         "//xprof:demo_traces",
+        "@org_xprof//xprof/convert/events_db/python:test_data/hlo_ops.xplane.pb",
+        "@org_xprof//xprof/convert/events_db/python:test_data/hlo_ops_gpu.xplane.pb",
+        "@org_xprof//xprof/convert/events_db/python:test_data/perf_counters.xplane.pb",
+        "@org_xprof//xprof/convert/events_db/python:test_data/test.xplane.pb",
     ],
     # type_checking = True,
     deps = [

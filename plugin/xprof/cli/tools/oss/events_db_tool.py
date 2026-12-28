@@ -1,6 +1,7 @@
 """Tool to create and query an events DB."""
 
 from collections.abc import Sequence
+import dataclasses
 import hashlib
 import json
 import pathlib
@@ -17,10 +18,95 @@ from xprof.cli.internal.oss import xprof_client
 
 _CACHE_SUBDIR = "events_db"
 _DB_FILENAME = "events.parquet"
+_PERF_COUNTERS_FILENAME = "perf_counters.parquet"
+_HLO_OPS_FILENAME = "hlo_ops.parquet"
 _KEY_PATH = "path"
 _KEY_SKIPPED = "skipped"
 _MAX_DISPLAY_FILES = 10
-_VERSION = "1"
+_VERSION = "2"
+
+# DuckDB SQL view names registered by `configure_readonly_connection`
+# (distinct from the lowercase Parquet export keys on `events_db`).
+_EVENTS_TABLE = "Events"
+HLO_META_TABLE = "HloOpMeta"
+PERF_COUNTER_TABLE = "PerfCounter"
+
+# Leave `batch_size` unset (`None`) so the exporter applies the HLO op metadata
+# streaming preset; `ParquetExportOptions` rejects `0`.
+_PARQUET_OPTIONS = events_db.ParquetExportOptions(
+    compression_type=events_db.ArrowCompressionType.ZSTD,
+    compression_level=3,
+)
+
+
+@dataclasses.dataclass(frozen=True, kw_only=True, slots=True)
+class _EventsDbTablePaths:
+  """Parquet file paths for the tables of a cached Events DB.
+
+  Attributes:
+    events: Path to the `Events` table Parquet file.
+    perf_counters: Path to the `PerfCounter` table Parquet file.
+    hlo_ops: Path to the `HloOpMeta` table Parquet file.
+  """
+
+  events: pathlib.Path
+  perf_counters: pathlib.Path
+  hlo_ops: pathlib.Path
+
+
+def _table_paths_for(events_path: pathlib.Path) -> _EventsDbTablePaths:
+  """Returns the Events DB Parquet paths rooted next to `events_path`."""
+  cache_dir = events_path.parent
+  return _EventsDbTablePaths(
+      events=events_path,
+      perf_counters=cache_dir / _PERF_COUNTERS_FILENAME,
+      hlo_ops=cache_dir / _HLO_OPS_FILENAME,
+  )
+
+
+def _views(paths: _EventsDbTablePaths) -> tuple[tuple[str, pathlib.Path], ...]:
+  return (
+      (_EVENTS_TABLE, paths.events),
+      (HLO_META_TABLE, paths.hlo_ops),
+      (PERF_COUNTER_TABLE, paths.perf_counters),
+  )
+
+
+def _escape_sql_path(path: pathlib.Path) -> str:
+  return str(path.resolve()).replace("'", "''")
+
+
+def configure_readonly_connection(
+    con: duckdb.DuckDBPyConnection,
+    events_path: pathlib.Path,
+    *,
+    extra_allowed_paths: Sequence[pathlib.Path] = (),
+) -> None:
+  """Registers Events DB views on `con` and locks external filesystem access.
+
+  Registers `Events`, `HloOpMeta`, and `PerfCounter` views over the Parquet
+  files rooted next to `events_path`, restricts `allowed_paths` to those files
+  plus `extra_allowed_paths`, disables external access, and locks configuration.
+
+  Args:
+    con: Open DuckDB connection to configure.
+    events_path: Path to the cached `events.parquet` file.
+    extra_allowed_paths: Additional paths to allow (for example, a temporary
+      output file written by `COPY`).
+  """
+  allowed_paths: list[str] = []
+  for view_name, table_path in _views(_table_paths_for(events_path)):
+    escaped = _escape_sql_path(table_path)
+    con.execute(
+        f"CREATE VIEW {view_name} AS SELECT * FROM read_parquet('{escaped}')"
+    )
+    allowed_paths.append(escaped)
+  allowed_paths.extend(_escape_sql_path(path) for path in extra_allowed_paths)
+  allowed_sql = ", ".join(f"'{path}'" for path in allowed_paths)
+  con.execute(textwrap.dedent(f"""\
+      SET allowed_paths = [{allowed_sql}];
+      SET enable_external_access = false;
+      SET lock_configuration = true;"""))
 
 
 def _digest(*parts: str) -> str:
@@ -95,30 +181,46 @@ def _create_events_db_impl(
   client = xprof_client.get_client()
   source_path = _resolve_input_path(client, session_id)
   target_path = _cache_path_for_create(source_path)
-  if target_path.exists() and not bypass_cache:
+  target_paths = _table_paths_for(target_path)
+  if not bypass_cache and all(
+      path.is_file() for _, path in _views(target_paths)
+  ):
     return (target_path, True)
 
   target_path.parent.mkdir(parents=True, exist_ok=True)
-  with tempfile.NamedTemporaryFile(
+  with tempfile.TemporaryDirectory(
       dir=target_path.parent,
-      prefix=f".{target_path.name}.",
-      suffix=".tmp",
-      delete=False,
-  ) as tmp_file:
-    tmp_path = pathlib.Path(tmp_file.name)
-
-  try:
-    events_db.xspace_to_parquet(
+      prefix=".events_db_build.",
+  ) as tmp_dir:
+    tmp_dir_path = pathlib.Path(tmp_dir)
+    staged_events = tmp_dir_path / _DB_FILENAME
+    staged_perf_counters = tmp_dir_path / _PERF_COUNTERS_FILENAME
+    staged_hlo_ops = tmp_dir_path / _HLO_OPS_FILENAME
+    events_db.xspace_to_parquet_tables(
         input_path=source_path,
-        output_path=tmp_path,
-        options=events_db.ParquetExportOptions(
-            compression_type=events_db.ArrowCompressionType.ZSTD,
-            compression_level=3,
+        tables=(
+            events_db.TableExport(
+                table_name=events_db.EVENTS_TABLE,
+                output_path=staged_events,
+                skip_if_empty=False,
+            ),
+            events_db.TableExport(
+                table_name=events_db.PERF_COUNTERS_TABLE,
+                output_path=staged_perf_counters,
+                skip_if_empty=False,
+            ),
+            events_db.TableExport(
+                table_name=events_db.HLO_OPS_TABLE,
+                output_path=staged_hlo_ops,
+                skip_if_empty=False,
+            ),
         ),
+        options=_PARQUET_OPTIONS,
     )
-    tmp_path.replace(target_path)
-  finally:
-    tmp_path.unlink(missing_ok=True)
+    # Rename `events.parquet` last so it marks a completed three-table build.
+    staged_perf_counters.replace(target_paths.perf_counters)
+    staged_hlo_ops.replace(target_paths.hlo_ops)
+    staged_events.replace(target_paths.events)
 
   return (target_path, False)
 
@@ -128,22 +230,25 @@ def create_events_db(
     *,
     bypass_cache: bool = False,
 ) -> str:
-  """Converts an XProf XSpace to an Events DB Parquet file.
+  """Converts an XProf XSpace to Events DB Parquet files.
 
-  Destination path is determined using the input session ID. If it already
-  exists and `bypass_cache` is `False`, it is returned immediately with
-  `skipped=True`.
+  Exports the `Events`, `PerfCounter`, and `HloOpMeta` tables into a cached
+  directory keyed by the input trace. Tables with zero rows are still written as
+  empty Parquet files preserving their full schema. If all three files already
+  exist and `bypass_cache` is `False`, creation is skipped and `skipped=True` is
+  returned.
 
   Args:
     session_id: Session ID, logdir path, run directory, or direct `.xplane.pb` /
-      `.xspace.pb` trace file.
-    bypass_cache: Whether to bypass cache and overwrite an existing Parquet
-      file.
+      `.xspace.pb` trace file. When `None`, resolves the default run from the
+      configured logdir.
+    bypass_cache: Whether to bypass cache and overwrite existing Parquet files.
 
   Returns:
     A JSON-formatted string containing:
-      - path: Path to the generated or existing Parquet file.
-      - skipped: True if creation was skipped because the file already exists.
+      - path: Path to the generated or existing `events.parquet` file.
+      - skipped: True if creation was skipped because all cached files already
+        exist.
   """
   output_path, skipped = _create_events_db_impl(
       session_id, bypass_cache=bypass_cache
@@ -215,19 +320,13 @@ def _query_events_db_impl(
   ) as tmp_file:
     tmp_path = pathlib.Path(tmp_file.name)
 
-  db_path_escaped = str(db_path.resolve()).replace("'", "''")
-  tmp_path_escaped = str(tmp_path.resolve()).replace("'", "''")
+  tmp_path_escaped = _escape_sql_path(tmp_path)
 
   try:
     with duckdb.connect(":memory:") as con:
-      con.execute(
-          "CREATE VIEW Events AS SELECT * FROM"
-          f" read_parquet('{db_path_escaped}')"
+      configure_readonly_connection(
+          con, db_path, extra_allowed_paths=(tmp_path,)
       )
-      con.execute(textwrap.dedent(f"""\
-          SET allowed_paths = ['{db_path_escaped}', '{tmp_path_escaped}'];
-          SET enable_external_access = false;
-          SET lock_configuration = true;"""))
       # Define a temporary view first rather than interpolating `clean_query`
       # inside `COPY (...)`. `stmt.query` from `extract_statements()` retains
       # trailing semicolons and single-line `--` comments: inside `COPY (...)`,
@@ -256,25 +355,28 @@ def query_events_db(
 ) -> str:
   """Executes a SQL query against an XProf Events DB and saves results to JSON.
 
-  Registers the Events DB Parquet file as a SQL view named `Events` so queries
-  can reference `FROM Events` directly. If the Parquet file does not exist yet,
-  it is generated automatically. Example query:
+  Registers the cached Events DB Parquet files as SQL views named `Events`,
+  `HloOpMeta`, and `PerfCounter` so queries can reference them directly. If the
+  Parquet files do not exist yet, they are generated automatically. Example
+  query:
   ```sql
-  SELECT name, COUNT(*) FROM Events GROUP BY name
+  SELECT kernel_name, COUNT(*) FROM Events GROUP BY kernel_name
   ```
 
   Query results are cached in the events DB directory. If the query result
   already exists and `bypass_cache` is `False`, it is returned immediately
   with `skipped=True`. Note that `bypass_cache` only applies to the query
-  result cache; it does not regenerate the underlying Events DB Parquet file.
-  To force regeneration of the Parquet file itself, use `create_events_db` with
-  `bypass_cache=True`.
+  result cache; it does not regenerate the underlying Events DB Parquet files.
+  To force regeneration of the Parquet files themselves, use `create_events_db`
+  with `bypass_cache=True`.
 
   Args:
     session_id: Session ID, logdir path, run directory, or direct `.xplane.pb` /
-      `.xspace.pb` trace file. If omitted and a single SQL SELECT query is
-      passed as the first argument, it is treated as `query`.
-    query: SQL query to execute against the `Events` view.
+      `.xspace.pb` trace file. When `None`, the default run of the configured
+      logdir is used. If `query` is empty and this argument is a single SQL
+      `SELECT` statement, it is used as the query.
+    query: SQL query to execute against the `Events`, `HloOpMeta`, or
+      `PerfCounter` views. Must be non-empty unless supplied in `session_id`.
     bypass_cache: Whether to bypass the query result cache and re-execute the
       SQL query. Note that this does not regenerate the underlying Parquet
       database (use `create_events_db` with `bypass_cache=True` for that).

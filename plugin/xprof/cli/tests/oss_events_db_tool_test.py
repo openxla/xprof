@@ -14,11 +14,13 @@
 # ==============================================================================
 
 from collections.abc import Mapping, Sequence
+import dataclasses
 import functools
 import json
 import os
 import pathlib
 import tempfile
+from typing import Any, NoReturn
 from unittest import mock
 
 from absl.testing import absltest
@@ -35,35 +37,225 @@ _DEMO_TRACE_REL_PATH = (
     "org_xprof/xprof/demo/plugins/profile/v6e-4-training/"
     "t1v-n-9bfa07b4-w-0.xplane.pb"
 )
+_TEST_DATA_DIR = "org_xprof/xprof/convert/events_db/python/test_data"
+_EVENTS_ONLY_TRACE_REL_PATH = f"{_TEST_DATA_DIR}/test.xplane.pb"
+_PERF_COUNTERS_TRACE_REL_PATH = f"{_TEST_DATA_DIR}/perf_counters.xplane.pb"
+_HLO_OPS_TRACE_REL_PATH = f"{_TEST_DATA_DIR}/hlo_ops.xplane.pb"
+_HLO_OPS_GPU_TRACE_REL_PATH = f"{_TEST_DATA_DIR}/hlo_ops_gpu.xplane.pb"
+
+_EXPECTED_TABLE_FILENAMES = (
+    "events.parquet",
+    "hlo_ops.parquet",
+    "perf_counters.parquet",
+)
+
+_EXPECTED_PERF_COUNTER_SCHEMA = (
+    ("device", "VARCHAR"),
+    ("counter_name", "VARCHAR"),
+    ("timestamp_ns", "BIGINT"),
+    ("self_time_ns", "DOUBLE"),
+    ("double_value", "DOUBLE"),
+    ("uint64_value", "UBIGINT"),
+    ("int64_value", "BIGINT"),
+    ("unit", "VARCHAR"),
+)
+
+_EXPECTED_HLO_OP_META_SCHEMA = (
+    ("module_name", "VARCHAR"),
+    ("module_id", "UBIGINT"),
+    ("op_fingerprint", "UBIGINT"),
+    ("op_name", "VARCHAR"),
+    ("dedup_op_name", "VARCHAR"),
+    ("op_fulltext", "VARCHAR"),
+    ("tf_op_name", "VARCHAR"),
+    ("tf_op_type", "VARCHAR"),
+    ("source_line", "VARCHAR"),
+    ("op_category", "VARCHAR"),
+    ("flops", "UBIGINT"),
+    ("bytes_accessed", "UBIGINT"),
+    ("hbm_bytes_read", "UBIGINT"),
+    ("hbm_bytes_write", "UBIGINT"),
+    ("cmem_bytes_read", "UBIGINT"),
+    ("cmem_bytes_write", "UBIGINT"),
+    ("vmem_bytes_read", "UBIGINT"),
+    ("vmem_bytes_write", "UBIGINT"),
+    ("precision_bits", "UINTEGER"),
+    ("input_shapes", "VARCHAR[]"),
+    ("output_shapes", "VARCHAR[]"),
+    ("backend_config", "VARCHAR"),
+    ("device_flops", "UBIGINT"),
+    ("computational_primitive_bitwidth", "UINTEGER"),
+    ("input_bitwidths", "UINTEGER[]"),
+)
+
+_HLO_OP_META_NON_GPU_MEMORY_COLUMNS = (
+    "cmem_bytes_read",
+    "cmem_bytes_write",
+    "vmem_bytes_read",
+    "vmem_bytes_write",
+)
+
+_HLO_OP_META_COST_COLUMNS = (
+    "flops",
+    "bytes_accessed",
+    "hbm_bytes_read",
+    "hbm_bytes_write",
+    *_HLO_OP_META_NON_GPU_MEMORY_COLUMNS,
+    "device_flops",
+    "computational_primitive_bitwidth",
+    "input_bitwidths",
+)
+
+
+@dataclasses.dataclass(frozen=True, kw_only=True, slots=True)
+class _CachedParquetBytes:
+  events: bytes
+  perf_counters: bytes
+  hlo_ops: bytes
+
+
+_PARQUET_MAGIC = b"PAR1"
+
+
+_STALE_SENTINELS = _CachedParquetBytes(
+    events=b"PAR1_STALE_EVENTS_PAR1",
+    perf_counters=b"PAR1_STALE_PERF_COUNTERS_PAR1",
+    hlo_ops=b"PAR1_STALE_HLO_OPS_PAR1",
+)
+
+_PREEXISTING_SENTINELS = _CachedParquetBytes(
+    events=b"PAR1_PREEXISTING_EVENTS_PAR1",
+    perf_counters=b"PAR1_PREEXISTING_PERF_COUNTERS_PAR1",
+    hlo_ops=b"PAR1_PREEXISTING_HLO_OPS_PAR1",
+)
 
 
 @functools.cache
-def _trace_bytes() -> bytes:
-  r = runfiles.Create()
-  trace_file = r.Rlocation(_DEMO_TRACE_REL_PATH)
+def _load_runfile_bytes(rel_path: str) -> bytes:
+  runfiles_resolver = runfiles.Create()
+  trace_file = runfiles_resolver.Rlocation(rel_path)
   if not trace_file or not os.path.exists(trace_file):
     raise FileNotFoundError(
-        f"Test fixture not found via runfiles: {_DEMO_TRACE_REL_PATH!r}"
+        f"Test fixture not found via runfiles: {rel_path!r}"
     )
   return pathlib.Path(trace_file).read_bytes()
 
 
+def _trace_bytes() -> bytes:
+  return _load_runfile_bytes(_DEMO_TRACE_REL_PATH)
+
+
 @functools.cache
-def _parquet_bytes() -> bytes:
+def _parquet_table_bytes() -> _CachedParquetBytes:
   with tempfile.TemporaryDirectory() as tmp_dir:
     tmp_path = pathlib.Path(tmp_dir)
     trace_path = tmp_path / "trace.xplane.pb"
-    parquet_path = tmp_path / "events.parquet"
-    trace_path.write_bytes(_trace_bytes())
-    events_db.xspace_to_parquet(
-        input_path=trace_path,
-        output_path=parquet_path,
-        options=events_db.ParquetExportOptions(
-            compression_type=events_db.ArrowCompressionType.ZSTD,
-            compression_level=3,
-        ),
+    staged = events_db_tool._table_paths_for(
+        tmp_path / events_db_tool._DB_FILENAME
     )
-    return parquet_path.read_bytes()
+    trace_path.write_bytes(_trace_bytes())
+    events_db.xspace_to_parquet_tables(
+        input_path=trace_path,
+        tables=(
+            events_db.TableExport(
+                table_name=events_db.EVENTS_TABLE,
+                output_path=staged.events,
+                skip_if_empty=False,
+            ),
+            events_db.TableExport(
+                table_name=events_db.PERF_COUNTERS_TABLE,
+                output_path=staged.perf_counters,
+                skip_if_empty=False,
+            ),
+            events_db.TableExport(
+                table_name=events_db.HLO_OPS_TABLE,
+                output_path=staged.hlo_ops,
+                skip_if_empty=False,
+            ),
+        ),
+        options=events_db_tool._PARQUET_OPTIONS,
+    )
+    return _CachedParquetBytes(
+        events=staged.events.read_bytes(),
+        perf_counters=staged.perf_counters.read_bytes(),
+        hlo_ops=staged.hlo_ops.read_bytes(),
+    )
+
+
+def _seed_cached_tables(
+    events_path: pathlib.Path, blobs: _CachedParquetBytes
+) -> None:
+  table_paths = events_db_tool._table_paths_for(events_path)
+  events_path.parent.mkdir(parents=True, exist_ok=True)
+  table_paths.events.write_bytes(blobs.events)
+  table_paths.perf_counters.write_bytes(blobs.perf_counters)
+  table_paths.hlo_ops.write_bytes(blobs.hlo_ops)
+
+
+def _read_cached_tables(
+    events_path: pathlib.Path,
+) -> _CachedParquetBytes:
+  table_paths = events_db_tool._table_paths_for(events_path)
+  return _CachedParquetBytes(
+      events=table_paths.events.read_bytes(),
+      perf_counters=table_paths.perf_counters.read_bytes(),
+      hlo_ops=table_paths.hlo_ops.read_bytes(),
+  )
+
+
+def _parquet_freshness_error(*, blob: bytes, stale: bytes) -> str | None:
+  if blob == stale:
+    return "matched stale sentinel"
+  if not (blob.startswith(_PARQUET_MAGIC) and blob.endswith(_PARQUET_MAGIC)):
+    return "missing PAR1 magic bytes"
+  return None
+
+
+def _freshness_errors(
+    *, blobs: _CachedParquetBytes, stale: _CachedParquetBytes
+) -> Mapping[str, str]:
+  checks = (
+      ("events", blobs.events, stale.events),
+      ("perf_counters", blobs.perf_counters, stale.perf_counters),
+      ("hlo_ops", blobs.hlo_ops, stale.hlo_ops),
+  )
+  errors: dict[str, str] = {}
+  for name, blob, stale_blob in checks:
+    error = _parquet_freshness_error(blob=blob, stale=stale_blob)
+    if error is not None:
+      errors[name] = error
+  return errors
+
+
+def _failing_export(
+    *,
+    input_path: object,
+    tables: Sequence[events_db.TableExport],
+    options: object = None,
+    hlo_ops_writer: object = None,
+) -> NoReturn:
+  del input_path, options, hlo_ops_writer
+  pathlib.Path(os.fspath(tables[0].output_path)).write_bytes(b"PARTIAL")
+  pathlib.Path(os.fspath(tables[1].output_path)).write_bytes(b"PARTIAL")
+  raise RuntimeError("export failed")
+
+
+def _run_query(source: str | pathlib.Path, query: str) -> list[dict[str, Any]]:
+  response = json.loads(
+      events_db_tool.query_events_db(session_id=str(source), query=query)
+  )
+  return json.loads(
+      pathlib.Path(response[events_db_tool._KEY_PATH]).read_text(
+          encoding="utf-8"
+      )
+  )
+
+
+def _non_null_counts(
+    source: pathlib.Path, view_name: str, columns: Sequence[str]
+) -> dict[str, int]:
+  select_list = ", ".join(f"COUNT({col}) AS {col}" for col in columns)
+  return _run_query(source, f"SELECT {select_list} FROM {view_name}")[0]
 
 
 class OssCreateEventsDbToolTest(parameterized.TestCase):
@@ -230,8 +422,7 @@ class OssCreateEventsDbToolTest(parameterized.TestCase):
     expected_source = self._expected_sources[source_key]
     expected_path = events_db_tool._cache_path_for_create(expected_source)
     if prepopulate:
-      expected_path.parent.mkdir(parents=True, exist_ok=True)
-      expected_path.write_bytes(b"PAR1_STALE_CACHED_DATA_PAR1")
+      _seed_cached_tables(expected_path, _STALE_SENTINELS)
 
     raw_res = events_db_tool.create_events_db(
         session_id=session_id,
@@ -239,12 +430,23 @@ class OssCreateEventsDbToolTest(parameterized.TestCase):
     )
     res = json.loads(raw_res)
 
-    self.assertEqual(res[events_db_tool._KEY_PATH], str(expected_path))
-    self.assertFalse(res[events_db_tool._KEY_SKIPPED])
-    content = expected_path.read_bytes()
-    self.assertNotEqual(content, b"PAR1_STALE_CACHED_DATA_PAR1")
-    self.assertTrue(content.startswith(b"PAR1"))
-    self.assertTrue(content.endswith(b"PAR1"))
+    self.assertEqual(
+        res,
+        {
+            events_db_tool._KEY_PATH: str(expected_path),
+            events_db_tool._KEY_SKIPPED: False,
+        },
+    )
+    self.assertEmpty(
+        _freshness_errors(
+            blobs=_read_cached_tables(expected_path),
+            stale=_STALE_SENTINELS,
+        )
+    )
+    self.assertCountEqual(
+        [path.name for path in expected_path.parent.iterdir()],
+        _EXPECTED_TABLE_FILENAMES,
+    )
 
   @parameterized.named_parameters(
       dict(
@@ -274,9 +476,7 @@ class OssCreateEventsDbToolTest(parameterized.TestCase):
     session_id = self._sources[source_key]
     expected_source = self._expected_sources[source_key]
     expected_path = events_db_tool._cache_path_for_create(expected_source)
-    sentinel = b"PAR1_PREEXISTING_SENTINEL_PAR1"
-    expected_path.parent.mkdir(parents=True, exist_ok=True)
-    expected_path.write_bytes(sentinel)
+    _seed_cached_tables(expected_path, _PREEXISTING_SENTINELS)
 
     raw_res = events_db_tool.create_events_db(
         session_id=session_id,
@@ -284,9 +484,90 @@ class OssCreateEventsDbToolTest(parameterized.TestCase):
     )
     res = json.loads(raw_res)
 
-    self.assertEqual(res[events_db_tool._KEY_PATH], str(expected_path))
-    self.assertTrue(res[events_db_tool._KEY_SKIPPED])
-    self.assertEqual(expected_path.read_bytes(), sentinel)
+    self.assertEqual(
+        res,
+        {
+            events_db_tool._KEY_PATH: str(expected_path),
+            events_db_tool._KEY_SKIPPED: True,
+        },
+    )
+    self.assertEqual(_read_cached_tables(expected_path), _PREEXISTING_SENTINELS)
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="missing_events",
+          missing_filename=events_db_tool._DB_FILENAME,
+      ),
+      dict(
+          testcase_name="missing_perf_counters",
+          missing_filename=events_db_tool._PERF_COUNTERS_FILENAME,
+      ),
+      dict(
+          testcase_name="missing_hlo_ops",
+          missing_filename=events_db_tool._HLO_OPS_FILENAME,
+      ),
+  )
+  def test_create_events_db_rebuilds_when_table_missing(
+      self, missing_filename: str
+  ) -> None:
+    expected_path = events_db_tool._cache_path_for_create(self._single_trace)
+    _seed_cached_tables(expected_path, _STALE_SENTINELS)
+    (expected_path.parent / missing_filename).unlink()
+
+    res = json.loads(
+        events_db_tool.create_events_db(
+            session_id=str(self._single_trace),
+            bypass_cache=False,
+        )
+    )
+
+    self.assertFalse(res[events_db_tool._KEY_SKIPPED])
+    self.assertEmpty(
+        _freshness_errors(
+            blobs=_read_cached_tables(expected_path),
+            stale=_STALE_SENTINELS,
+        )
+    )
+
+  def test_cache_path_changes_when_version_changes(self) -> None:
+    path_v2 = events_db_tool._cache_path_for_create(self._single_trace)
+    with mock.patch.object(events_db_tool, "_VERSION", "1"):
+      path_v1 = events_db_tool._cache_path_for_create(self._single_trace)
+
+    self.assertNotEqual(path_v2, path_v1)
+
+  def test_create_events_db_failure_leaves_cold_cache_empty(self) -> None:
+    expected_path = events_db_tool._cache_path_for_create(self._single_trace)
+    with mock.patch.object(
+        events_db,
+        "xspace_to_parquet_tables",
+        autospec=True,
+        side_effect=_failing_export,
+    ):
+      with self.assertRaisesRegex(RuntimeError, "export failed"):
+        events_db_tool.create_events_db(session_id=str(self._single_trace))
+
+    self.assertEmpty(list(expected_path.parent.iterdir()))
+
+  def test_create_events_db_failure_preserves_existing_cache(self) -> None:
+    expected_path = events_db_tool._cache_path_for_create(self._single_trace)
+    _seed_cached_tables(expected_path, _PREEXISTING_SENTINELS)
+    with mock.patch.object(
+        events_db,
+        "xspace_to_parquet_tables",
+        autospec=True,
+        side_effect=_failing_export,
+    ):
+      with self.assertRaisesRegex(RuntimeError, "export failed"):
+        events_db_tool.create_events_db(
+            session_id=str(self._single_trace), bypass_cache=True
+        )
+
+    self.assertEqual(_read_cached_tables(expected_path), _PREEXISTING_SENTINELS)
+    self.assertCountEqual(
+        [path.name for path in expected_path.parent.iterdir()],
+        _EXPECTED_TABLE_FILENAMES,
+    )
 
   @parameterized.named_parameters(
       dict(
@@ -367,10 +648,12 @@ class OssQueryEventsDbToolTest(parameterized.TestCase):
     # conversions across query test cases.
     for trace_path in (self._single_trace, self._session_trace):
       cache_path = events_db_tool._cache_path_for_create(trace_path)
-      cache_path.parent.mkdir(parents=True, exist_ok=True)
-      cache_path.write_bytes(_parquet_bytes())
+      _seed_cached_tables(cache_path, _parquet_table_bytes())
     self._single_db_path = events_db_tool._cache_path_for_create(
         self._single_trace
+    )
+    self._single_table_paths = events_db_tool._table_paths_for(
+        self._single_db_path
     )
 
     # 3. Unauthorized files for security sandbox tests
@@ -381,6 +664,11 @@ class OssQueryEventsDbToolTest(parameterized.TestCase):
   def tearDown(self) -> None:
     xprof_client.get_client().set_logdir(None)
     super().tearDown()
+
+  def _write_fixture(self, rel_path: str) -> pathlib.Path:
+    trace_path = self._root / pathlib.PurePosixPath(rel_path).name
+    trace_path.write_bytes(_load_runfile_bytes(rel_path))
+    return trace_path
 
   @parameterized.named_parameters(
       dict(testcase_name="empty", query=""),
@@ -447,21 +735,188 @@ class OssQueryEventsDbToolTest(parameterized.TestCase):
   def test_query_events_db_generates_missing_parquet_automatically(
       self,
   ) -> None:
-    self._single_db_path.unlink()
-    self.assertFalse(self._single_db_path.exists())
+    self._single_table_paths.events.unlink()
+    self._single_table_paths.perf_counters.unlink()
+    self._single_table_paths.hlo_ops.unlink()
 
-    raw_res = events_db_tool.query_events_db(
-        session_id=str(self._single_trace),
-        query="SELECT category FROM Events LIMIT 3",
+    data = _run_query(self._single_trace, "SELECT category FROM Events LIMIT 3")
+    self.assertEqual(
+        (
+            self._single_table_paths.events.is_file(),
+            self._single_table_paths.perf_counters.is_file(),
+            self._single_table_paths.hlo_ops.is_file(),
+        ),
+        (True, True, True),
     )
-    res = json.loads(raw_res)
-    self.assertTrue(self._single_db_path.is_file())
-    res_file = pathlib.Path(res[events_db_tool._KEY_PATH])
-    self.assertTrue(res_file.is_file())
-
-    data = json.loads(res_file.read_text(encoding="utf-8"))
     self.assertNotEmpty(data)
     self.assertIn("category", data[0])
+
+  def test_query_events_db_reads_perf_counters(self) -> None:
+    trace_path = self._write_fixture(_PERF_COUNTERS_TRACE_REL_PATH)
+
+    rows = _run_query(
+        trace_path,
+        "SELECT device, counter_name, timestamp_ns, self_time_ns,"
+        " double_value, uint64_value, int64_value, unit"
+        " FROM PerfCounter ORDER BY device, counter_name",
+    )
+
+    self.assertEqual(
+        rows,
+        [
+            {
+                "device": "cpu",
+                "counter_name": "cpu_utilization",
+                "timestamp_ns": 2000,
+                "self_time_ns": 1000.0,
+                "double_value": 42.5,
+                "uint64_value": None,
+                "int64_value": None,
+                "unit": "pct",
+            },
+            {
+                "device": "gpu:0",
+                "counter_name": "sm_cycles",
+                "timestamp_ns": 3000,
+                "self_time_ns": 0.0,
+                "double_value": None,
+                "uint64_value": 1000,
+                "int64_value": None,
+                "unit": "count",
+            },
+        ],
+    )
+
+  def test_query_events_db_reads_hlo_ops_without_gpu_cost_columns(self) -> None:
+    trace_path = self._write_fixture(_HLO_OPS_TRACE_REL_PATH)
+
+    rows = _run_query(
+        trace_path,
+        "SELECT module_name, op_name, dedup_op_name, tf_op_type, tf_op_name,"
+        " source_line, input_shapes, output_shapes"
+        " FROM HloOpMeta ORDER BY op_name",
+    )
+    rows_by_op = {row["op_name"]: row for row in rows}
+
+    self.assertEqual(
+        {
+            "op_names": [row["op_name"] for row in rows],
+            "module_names": {row["module_name"] for row in rows},
+            "lhs_input_shapes": rows_by_op["lhs"]["input_shapes"],
+        },
+        {
+            "op_names": ["lhs", "prod", "rhs", "sum"],
+            "module_names": {"sample_module(42)"},
+            "lhs_input_shapes": None,
+        },
+    )
+    self.assertEqual(
+        rows_by_op["sum"],
+        {
+            "module_name": "sample_module(42)",
+            "op_name": "sum",
+            "dedup_op_name": "sum_dedup",
+            "tf_op_type": "AddV2",
+            "tf_op_name": "layer/add",
+            "source_line": "model.py:12",
+            "input_shapes": ["f32[2,2]", "f32[2,2]"],
+            "output_shapes": ["f32[2,2]"],
+        },
+    )
+    self.assertEqual(
+        _non_null_counts(trace_path, "HloOpMeta", _HLO_OP_META_COST_COLUMNS),
+        dict.fromkeys(_HLO_OP_META_COST_COLUMNS, 0),
+    )
+
+  def test_query_events_db_reads_hlo_ops_gpu_cost_columns(self) -> None:
+    trace_path = self._write_fixture(_HLO_OPS_GPU_TRACE_REL_PATH)
+
+    rows = _run_query(
+        trace_path,
+        "SELECT op_name, flops, bytes_accessed, device_flops,"
+        " computational_primitive_bitwidth, input_bitwidths,"
+        " hbm_bytes_read, hbm_bytes_write"
+        " FROM HloOpMeta ORDER BY op_name",
+    )
+    rows_by_op = {row["op_name"]: row for row in rows}
+
+    self.assertLen(rows, 4)
+    self.assertEqual(
+        _non_null_counts(
+            trace_path, "HloOpMeta", _HLO_OP_META_NON_GPU_MEMORY_COLUMNS
+        ),
+        dict.fromkeys(_HLO_OP_META_NON_GPU_MEMORY_COLUMNS, 0),
+    )
+    self.assertEqual(
+        rows_by_op["sum"],
+        {
+            "op_name": "sum",
+            "flops": 12,
+            "bytes_accessed": 48,
+            "device_flops": 12,
+            "computational_primitive_bitwidth": 0,
+            "input_bitwidths": [32, 32],
+            "hbm_bytes_read": 32,
+            "hbm_bytes_write": 16,
+        },
+    )
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="perf_counter",
+          view_name="PerfCounter",
+          expected_schema=_EXPECTED_PERF_COUNTER_SCHEMA,
+      ),
+      dict(
+          testcase_name="hlo_op_meta",
+          view_name="HloOpMeta",
+          expected_schema=_EXPECTED_HLO_OP_META_SCHEMA,
+      ),
+  )
+  def test_query_events_db_empty_table_preserves_schema(
+      self,
+      view_name: str,
+      expected_schema: Sequence[tuple[str, str]],
+  ) -> None:
+    trace_path = self._write_fixture(_EVENTS_ONLY_TRACE_REL_PATH)
+
+    count_rows = _run_query(
+        trace_path, f"SELECT COUNT(*) AS row_count FROM {view_name}"
+    )
+    schema_rows = _run_query(
+        trace_path,
+        "SELECT column_name, data_type FROM information_schema.columns"
+        f" WHERE table_name = '{view_name}' ORDER BY ordinal_position",
+    )
+
+    self.assertEqual(count_rows, [{"row_count": 0}])
+    self.assertEqual(
+        [(row["column_name"], row["data_type"]) for row in schema_rows],
+        list(expected_schema),
+    )
+
+  def test_query_events_db_joins_events_and_hlo_op_meta_on_demo_trace(
+      self,
+  ) -> None:
+    rows = _run_query(
+        self._single_trace,
+        "SELECT COUNT(*) AS matched"
+        " FROM Events AS E"
+        " INNER JOIN (SELECT DISTINCT module_name, op_name FROM HloOpMeta)"
+        " AS HOM"
+        " ON E.hlo_module = HOM.module_name AND E.hlo_op = HOM.op_name"
+        " WHERE E.category = 'XLA Ops'",
+    )
+
+    self.assertGreater(rows[0]["matched"], 0)
+
+  def test_query_events_db_reads_perf_counters_on_demo_trace(self) -> None:
+    rows = _run_query(
+        self._single_trace,
+        "SELECT COUNT(*) AS row_count FROM PerfCounter",
+    )
+
+    self.assertGreater(rows[0]["row_count"], 0)
 
   @parameterized.named_parameters(
       dict(
@@ -570,6 +1025,21 @@ class OssQueryEventsDbToolTest(parameterized.TestCase):
           error_regex="Invalid SQL query",
       ),
       dict(
+          testcase_name="copy_breakout_to_cached_perf_counters_db",
+          query_template=(
+              "SELECT 1) TO '{perf_counters_path}'"
+              " (FORMAT JSON, ARRAY true); --"
+          ),
+          error_regex="Invalid SQL query",
+      ),
+      dict(
+          testcase_name="copy_breakout_to_cached_hlo_ops_db",
+          query_template=(
+              "SELECT 1) TO '{hlo_ops_path}' (FORMAT JSON, ARRAY true); --"
+          ),
+          error_regex="Invalid SQL query",
+      ),
+      dict(
           testcase_name="multi_statement_override_allowed_paths",
           query_template="SELECT 1; SET allowed_paths = ['{secret}']; --",
           error_regex="Expected a single SQL statement",
@@ -602,6 +1072,8 @@ class OssQueryEventsDbToolTest(parameterized.TestCase):
         secret=self._secret_file,
         exfil=self._exfil_file,
         db_path=self._single_db_path,
+        perf_counters_path=self._single_table_paths.perf_counters,
+        hlo_ops_path=self._single_table_paths.hlo_ops,
     )
     with self.assertRaisesRegex(Exception, error_regex):
       events_db_tool.query_events_db(
@@ -609,7 +1081,9 @@ class OssQueryEventsDbToolTest(parameterized.TestCase):
           query=query,
       )
     self.assertFalse(self._exfil_file.exists())
-    self.assertEqual(self._single_db_path.read_bytes(), _parquet_bytes())
+    self.assertEqual(
+        _read_cached_tables(self._single_db_path), _parquet_table_bytes()
+    )
 
 
 if __name__ == "__main__":

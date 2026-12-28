@@ -211,6 +211,12 @@ class DataProvider {
     return expand_all_processes_by_default_;
   }
 
+  // Opens the initial load fitted to the whole trace, as Reset view does,
+  // instead of to its first seconds. Preserved across `Reset()`.
+  void set_fit_initial_viewport_to_trace(bool enabled) {
+    fit_initial_viewport_to_trace_ = enabled;
+  }
+
   // Configures thread-level tracks that start collapsed to a single line when
   // they span multiple levels. Preserved across `Reset()`.
   void SetDefaultCollapsedTrackNames(absl::Span<const std::string> track_names);
@@ -336,6 +342,7 @@ class DataProvider {
       thread_sort_indices_;
   absl::flat_hash_map<ProcessId, ThreadId> xla_modules_tids_;
   absl::flat_hash_map<ProcessId, ThreadId> xla_ops_tids_;
+  HtvTrackHints htv_hints_;
   absl::btree_set<std::pair<ProcessId, ThreadId>> known_threads_;
   absl::btree_map<ProcessId, absl::btree_set<std::string>> known_async_tracks_;
   absl::flat_hash_set<ProcessId> known_async_processes_;
@@ -344,6 +351,7 @@ class DataProvider {
   bool was_compacted_ = false;
   bool last_load_was_refetch_ = false;
   bool expand_all_processes_by_default_ = false;
+  bool fit_initial_viewport_to_trace_ = false;
   DefaultCollapsedTracks default_collapsed_tracks_;
   NowFn now_fn_;
 };

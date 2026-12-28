@@ -4328,6 +4328,9 @@ void PopulateThreadTrack(TimelineBuildContext& ctx, ProcessId pid, ThreadId tid,
                              .is_async = is_async,
                              .pid = pid,
                              .tid = tid});
+  if (!is_async) {
+    ctx.trace_info.htv_hints.ApplyTo(ctx.data.groups[child_index]);
+  }
 
   if (options.parent_index != -1) {
     ctx.data.groups[options.parent_index].child_indices.push_back(child_index);
@@ -5808,7 +5811,9 @@ void DataProvider::IncrementalState::UpdateTimeRanges(
       timeline.set_data_time_range(full_range);
     }
     const TimeRange target_visible_range =
-        CapInitialIncrementalViewport(full_range);
+        fit_initial_viewport_to_trace
+            ? full_range
+            : CapInitialIncrementalViewport(full_range);
     const bool is_capped =
         target_visible_range.duration() < full_range.duration();
     has_deferred_auto_viewport_update = false;
@@ -5911,6 +5916,7 @@ void DataProvider::Reset() {
   thread_sort_indices_.clear();
   xla_modules_tids_.clear();
   xla_ops_tids_.clear();
+  htv_hints_ = HtvTrackHints();
   known_threads_.clear();
   known_async_tracks_.clear();
   known_async_processes_.clear();
@@ -5936,6 +5942,8 @@ void DataProvider::BeginIncrementalLoad(Timeline& timeline) {
   incremental_state_->is_refetch =
       HasKnownTracks() && timeline.visible_range() != TimeRange::Zero();
   incremental_state_->allow_compaction = timeline.incremental_fetch_enabled();
+  incremental_state_->fit_initial_viewport_to_trace =
+      fit_initial_viewport_to_trace_;
   if (!incremental_state_->is_refetch) {
     timeline.ClearSavedFullOverview();
     timeline.set_initial_auto_visible_range(std::nullopt);

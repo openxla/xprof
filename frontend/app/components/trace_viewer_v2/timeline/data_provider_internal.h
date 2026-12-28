@@ -76,6 +76,8 @@ struct DataProvider::IncrementalState {
   bool has_deferred_auto_viewport_update = false;
   bool was_compacted = false;
   bool allow_compaction = true;
+  // Fits the initial auto viewport to the whole trace instead of capping it.
+  bool fit_initial_viewport_to_trace = false;
   TraceInformation<TraceEvent> trace_info;
   absl::btree_map<int, int> flow_category_counts;
   absl::flat_hash_map<std::pair<ProcessId, ThreadId>, CachedThreadTrack>
@@ -676,6 +678,7 @@ ProcessHeaderGroup EmitProcessHeaderGroup(
                          .expanded = process_expanded,
                          .parent_index = -1,
                          .pid = pid});
+  trace_info.htv_hints.ApplyTo(data.groups.back());
   return ProcessHeaderGroup{.group_name = std::move(process_group_name),
                             .start_level = current_level,
                             .group_index = process_index};
@@ -883,6 +886,7 @@ void DataProvider::CopyMetadataToTraceInfo(
   trace_info.thread_sort_indices = thread_sort_indices_;
   trace_info.xla_modules_tids = xla_modules_tids_;
   trace_info.xla_ops_tids = xla_ops_tids_;
+  trace_info.htv_hints = htv_hints_;
   trace_info.async_processes_by_events = known_async_processes_;
 }
 
@@ -895,6 +899,7 @@ void DataProvider::SyncMetadataFromTraceInfo(
   thread_sort_indices_ = trace_info.thread_sort_indices;
   xla_modules_tids_ = trace_info.xla_modules_tids;
   xla_ops_tids_ = trace_info.xla_ops_tids;
+  htv_hints_ = trace_info.htv_hints;
   known_async_processes_ = trace_info.async_processes_by_events;
 }
 

@@ -23,6 +23,7 @@
 #include "frontend/app/components/trace_viewer_v2/timeline/timeline.h"
 #include "frontend/app/components/trace_viewer_v2/trace_helper/proto_event_ref.h"
 #include "frontend/app/components/trace_viewer_v2/trace_helper/trace_event.h"
+#include "plugin/xprof/protobuf/trace_data_response.pb.h"
 
 namespace traceviewer {
 
@@ -285,6 +286,17 @@ struct DefaultCollapsedTracks {
   int max_expanded_levels = 1;
 };
 
+// Hierarchical trace viewer layout hints, read from the `htv_hints` of the
+// process and thread metadata of a trace.
+struct HtvTrackHints {
+  absl::flat_hash_map<ProcessId, xprof::HtvProcessHints> processes;
+  absl::flat_hash_map<std::pair<ProcessId, ThreadId>, xprof::HtvThreadHints>
+      threads;
+
+  // Copies the hints of the process (or sync thread) track `group` onto it.
+  void ApplyTo(Group& group) const;
+};
+
 // Holds per-trace metadata, interners, and grouped event structures
 // parameterized by the event representation.
 template <typename EventT>
@@ -316,6 +328,7 @@ struct TraceInformation {
   TableInterner name_interner;
   TableInterner module_interner;
   TableInterner op_interner;
+  HtvTrackHints htv_hints;
   bool is_mpmd = false;
   bool consume_cached_tracks = false;
   bool expand_all_processes_by_default = false;

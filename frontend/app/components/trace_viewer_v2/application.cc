@@ -471,10 +471,15 @@ void Application::Initialize() {
   platform_->Init(initial_canvas_state);
   timeline_ = std::make_unique<Timeline>(palette_);
   // Track reordering is part of track management, next to pinning and hiding.
+  // The hierarchical trace viewer pins tracks and groups them in sections, so
+  // it needs track management too.
   const bool track_management_enabled =
-      IsFeatureEnabled("enable_track_management");
+      IsFeatureEnabled("enable_track_management") ||
+      IsFeatureEnabled("enable_hierarchical_trace_viewer");
   timeline_->set_track_management_enabled(track_management_enabled);
   timeline_->set_track_reordering_enabled(track_management_enabled);
+  data_provider_.set_fit_initial_viewport_to_trace(
+      IsFeatureEnabled("enable_hierarchical_trace_viewer"));
   timeline_->set_timeline_player_enabled(
       IsFeatureEnabled("enable_timeline_player"));
   timeline_->set_bookmarks_enabled(IsFeatureEnabled("bookmarks"));
@@ -586,6 +591,7 @@ void Application::Shutdown() {
   track_order_storage_key_ = std::string(kDefaultTrackOrderStorageKey);
   data_provider_.Reset();
   data_provider_.set_expand_all_processes_by_default(false);
+  data_provider_.set_fit_initial_viewport_to_trace(false);
   data_provider_.SetDefaultCollapsedTrackNames({});
   data_provider_.SetDefaultCollapsedTrackMaxExpandedLevels(1);
   timeline_.reset();

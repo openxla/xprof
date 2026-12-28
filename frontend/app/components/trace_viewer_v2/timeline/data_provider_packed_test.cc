@@ -633,6 +633,97 @@ TEST_F(DataProviderPackedTest, ProcessTraceEventsProtoIgnoresOverflowLevel) {
   EXPECT_TRUE(data.entry_levels.empty());
 }
 
+TEST_F(DataProviderPackedTest, ProcessTraceEventsProtoCopiesHtvHintsToGroups) {
+  xprof::TraceDataResponse response;
+  response.add_interned_strings("");
+  response.add_interned_strings("Step");
+
+  // Process 1: a "Trainer" process with three thread shapes:
+  //   - tid=10 ("Steps"): regular loaded thread (no hints)
+  //   - tid=11 ("+3 tracks"): deferred placeholder row (click to load)
+  //   - tid=12 ("main"): pinned thread whose events are also deferred
+  xprof::Process* proc = response.mutable_metadata()->add_processes();
+  proc->set_id(1);
+  proc->set_name("host0 /device:TPU:0");
+  proc->mutable_htv_hints()->set_role("Trainer");
+  xprof::Thread* steps = proc->add_threads();
+  steps->set_id(10);
+  steps->set_name("Steps");
+  xprof::Thread* placeholder = proc->add_threads();
+  placeholder->set_id(11);
+  placeholder->set_name("+3 tracks");
+  placeholder->mutable_htv_hints()->set_events_deferred(true);
+  xprof::Thread* pinned = proc->add_threads();
+  pinned->set_id(12);
+  pinned->set_name("main");
+  pinned->mutable_htv_hints()->set_pinned(true);
+  pinned->mutable_htv_hints()->set_events_deferred(true);
+
+  // Process 2: an overview process pinned by the backend (no role header).
+  xprof::Process* overview = response.mutable_metadata()->add_processes();
+  overview->set_id(2);
+  overview->set_name("host0 /device:CUSTOM:Macro Stages");
+  overview->mutable_htv_hints()->set_pinned(true);
+  overview->add_threads()->set_id(20);
+
+  // Emit one event on each loaded thread so both processes are materialized.
+  for (const auto [pid, tid] : {std::pair(1, 10), std::pair(2, 20)}) {
+    xprof::TraceEventSeries* series = response.add_complete_events();
+    series->mutable_metadata()->set_process_id(pid);
+    series->mutable_metadata()->set_thread_id(tid);
+    series->add_deltas(1'000'000ULL);
+    series->add_durations(500'000ULL);
+    series->add_name_refs(1);
+  }
+
+  data_provider_.ProcessTraceEvents(response, timeline_);
+
+  const std::vector<Group>& groups = timeline_.timeline_data().groups;
+  const auto find_group = [&](int nesting_level, ProcessId pid, ThreadId tid) {
+    const auto it = absl::c_find_if(groups, [&](const Group& g) {
+      return g.nesting_level == nesting_level && g.pid == pid &&
+             (nesting_level == kProcessNestingLevel || g.tid == tid);
+    });
+    return it == groups.end() ? nullptr : &*it;
+  };
+
+  // Process-level hints: role vs. backend auto-pin.
+  const Group* trainer = find_group(kProcessNestingLevel, 1, 0);
+  ASSERT_NE(trainer, nullptr);
+  EXPECT_EQ(trainer->role, "Trainer");
+  EXPECT_FALSE(trainer->htv_pinned);
+
+  const Group* macro_stages = find_group(kProcessNestingLevel, 2, 0);
+  ASSERT_NE(macro_stages, nullptr);
+  EXPECT_EQ(macro_stages->role, "");
+  EXPECT_TRUE(macro_stages->htv_pinned);
+
+  // Thread-level hints: loaded vs. deferred placeholder vs. pinned + deferred.
+  const Group* steps_group = find_group(kThreadNestingLevel, 1, 10);
+  ASSERT_NE(steps_group, nullptr);
+  EXPECT_FALSE(steps_group->htv_pinned);
+  EXPECT_FALSE(steps_group->events_deferred);
+
+  const Group* placeholder_group = find_group(kThreadNestingLevel, 1, 11);
+  ASSERT_NE(placeholder_group, nullptr);
+  EXPECT_FALSE(placeholder_group->htv_pinned);
+  EXPECT_TRUE(placeholder_group->events_deferred);
+
+  const Group* pinned_group = find_group(kThreadNestingLevel, 1, 12);
+  ASSERT_NE(pinned_group, nullptr);
+  EXPECT_TRUE(pinned_group->htv_pinned);
+  EXPECT_TRUE(pinned_group->events_deferred);
+
+  // Resetting the provider clears cached hints so later traces do not inherit
+  // stale roles.
+  data_provider_.Reset();
+  response.mutable_metadata()->mutable_processes(0)->clear_htv_hints();
+  data_provider_.ProcessTraceEvents(response, timeline_);
+  const Group* reset_trainer = find_group(kProcessNestingLevel, 1, 0);
+  ASSERT_NE(reset_trainer, nullptr);
+  EXPECT_EQ(reset_trainer->role, "");
+}
+
 TEST_F(DataProviderPackedTest, BuildDisjointModuleSegmentsNestedAndBoundary) {
   xprof::TraceDataResponse resp;
   AddInternedStrings(

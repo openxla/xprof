@@ -1268,6 +1268,9 @@ void EmitThreadTrackShell(
                                .pid = ctx.pid,
                                .tid = tid});
   build.data.groups[parent_group_index].child_indices.push_back(child_index);
+  if (!is_async) {
+    build.trace_info.htv_hints.ApplyTo(build.data.groups[child_index]);
+  }
 
   const int start_level = build.current_level;
   int max_level = start_level;
@@ -2346,6 +2349,9 @@ void DataProvider::InitProtoTraceInfo(
       trace_info.incoming_process_sort_indices[process.id()] =
           process.sort_index();
     }
+    if (process.has_htv_hints()) {
+      trace_info.htv_hints.processes[process.id()] = process.htv_hints();
+    }
     for (const xprof::Thread& thread : process.threads()) {
       if (!thread.name().empty()) {
         internal::RecordThreadNameMetadata(
@@ -2355,6 +2361,10 @@ void DataProvider::InitProtoTraceInfo(
       if (thread.has_sort_index()) {
         trace_info.thread_sort_indices[{process.id(), thread.id()}] =
             thread.sort_index();
+      }
+      if (thread.has_htv_hints()) {
+        trace_info.htv_hints.threads[{process.id(), thread.id()}] =
+            thread.htv_hints();
       }
     }
   }

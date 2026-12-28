@@ -27,6 +27,7 @@
 #include "absl/strings/string_view.h"
 #include "absl/types/span.h"
 #include "tsl/profiler/lib/context_types.h"
+#include "frontend/app/components/trace_viewer_v2/timeline/constants.h"
 #include "frontend/app/components/trace_viewer_v2/timeline/timeline.h"
 #include "frontend/app/components/trace_viewer_v2/trace_helper/proto_event_ref.h"
 #include "frontend/app/components/trace_viewer_v2/trace_helper/trace_event.h"
@@ -2282,6 +2283,21 @@ std::vector<ModuleInterval> ExtractModuleIntervalsFromStagedTrack(
   }
 
   return BuildDisjointModuleSegments(std::move(raw_intervals));
+}
+
+void HtvTrackHints::ApplyTo(Group& group) const {
+  if (group.nesting_level == kProcessNestingLevel) {
+    if (const auto it = processes.find(group.pid); it != processes.end()) {
+      group.role = it->second.role();
+      group.htv_pinned = it->second.pinned();
+    }
+    return;
+  }
+  if (const auto it = threads.find({group.pid, group.tid});
+      it != threads.end()) {
+    group.htv_pinned = it->second.pinned();
+    group.events_deferred = it->second.events_deferred();
+  }
 }
 
 }  // namespace traceviewer

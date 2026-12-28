@@ -141,6 +141,17 @@ struct Group {
   std::vector<uint32_t> local_name_ids;
   size_t name_offset = 0;
   bool wide_name_ids = false;
+
+  // Hierarchical trace viewer hints from the trace metadata. `role` is the
+  // workload role of a process track, or the role of a synthetic role section
+  // header (at `kHeaderNestingLevel`).
+  std::string role;
+  // True for a process the backend asks to pin, or a thread drawn with a
+  // "Pinned" badge.
+  bool htv_pinned = false;
+  // True for a thread whose events were not loaded yet. Clicking its row asks
+  // the host to load them.
+  bool events_deferred = false;
 };
 
 // Maximum cumulative flame-chart level count supported by `uint16_t`

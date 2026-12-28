@@ -251,6 +251,9 @@ void PackedXchnIngestor::MergeFrameHeaderMetadata(
         dst_proc->set_sort_index(sort_index);
       }
     }
+    if (proc.has_htv_hints()) {
+      *dst_proc->mutable_htv_hints() = proc.htv_hints();
+    }
     for (const xprof::Thread& th : proc.threads()) {
       const ThreadId tid = th.id();
       auto [th_it, th_inserted] =
@@ -267,6 +270,9 @@ void PackedXchnIngestor::MergeFrameHeaderMetadata(
       }
       if (th.has_sort_index()) {
         dst_th->set_sort_index(th.sort_index());
+      }
+      if (th.has_htv_hints()) {
+        *dst_th->mutable_htv_hints() = th.htv_hints();
       }
     }
   }

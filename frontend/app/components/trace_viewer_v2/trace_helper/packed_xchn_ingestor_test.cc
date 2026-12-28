@@ -20,6 +20,7 @@
 #include "tsl/profiler/lib/context_types.h"
 #include "xprof/convert/trace_viewer/delta_series/zstd_compression.h"
 #include "frontend/app/components/trace_viewer_v2/color/colors.h"
+#include "frontend/app/components/trace_viewer_v2/timeline/constants.h"
 #include "frontend/app/components/trace_viewer_v2/timeline/data_provider.h"
 #include "frontend/app/components/trace_viewer_v2/timeline/staged_packed_track.h"
 #include "frontend/app/components/trace_viewer_v2/timeline/time_range.h"
@@ -2607,6 +2608,138 @@ TEST(PackedXchnIngestorTest,
     ingestor.Finish(clock_fn, on_details, dp, timeline);
     dp.FinishIncrementalLoad();
     EXPECT_EQ(timeline.data_time_range(), TimeRange(1.0, 1.5));
+  }
+}
+
+TEST(PackedXchnIngestorTest, MergesHtvHintsAcrossFrames) {
+  xprof::TraceDataResponse f0 = MakeBasicXchnFrame(1, "op");
+  xprof::Process* proc = f0.mutable_metadata()->mutable_processes(0);
+  proc->mutable_htv_hints()->set_role("Trainer");
+  proc->mutable_htv_hints()->set_pinned(true);
+  xprof::Thread* deferred = proc->add_threads();
+  deferred->set_id(11);
+  deferred->set_name("+3 tracks");
+  deferred->mutable_htv_hints()->set_events_deferred(true);
+  // A later frame repeats the process and threads without hints.
+  xprof::TraceDataResponse f1 = MakeBasicXchnFrame(1, "op");
+  f1.mutable_metadata()->mutable_processes(0)->add_threads()->set_id(11);
+  std::string payload(tensorflow::profiler::kXChunkMagic);
+  ASSERT_TRUE(AppendCompressedXChunkFrame(f0, payload).ok());
+  ASSERT_TRUE(AppendCompressedXChunkFrame(f1, payload).ok());
+
+  ColorPalette palette = ColorPalette::Default();
+  Timeline timeline(palette);
+  DataProvider dp;
+  RunPackedXchnDirect(payload, dp, timeline);
+
+  const std::vector<Group>& groups = timeline.timeline_data().groups;
+  const auto process = absl::c_find_if(groups, [](const Group& g) {
+    return g.nesting_level == kProcessNestingLevel;
+  });
+  ASSERT_NE(process, groups.end());
+  EXPECT_EQ(process->role, "Trainer");
+  EXPECT_TRUE(process->htv_pinned);
+  const auto placeholder = absl::c_find_if(groups, [](const Group& g) {
+    return g.nesting_level == kThreadNestingLevel && g.tid == 11;
+  });
+  ASSERT_NE(placeholder, groups.end());
+  EXPECT_TRUE(placeholder->events_deferred);
+  EXPECT_FALSE(placeholder->htv_pinned);
+}
+
+TEST(PackedXchnIngestorTest, HtvReloadReplacesPlaceholderWithLoadedTracks) {
+  IncrementalCacheCleanup cleanup;
+  constexpr uint32_t kPlaceholderTid = 0x7fff'fff0;
+  // T0: a Trainer process with one track and a deferred placeholder row.
+  xprof::TraceDataResponse t0 = MakeBasicXchnFrame(1, "step", 1'000'000'000ULL,
+                                                   /*pid=*/5, /*tid=*/10);
+  xprof::Process* t0_proc = t0.mutable_metadata()->mutable_processes(0);
+  t0_proc->mutable_htv_hints()->set_role("Trainer");
+  xprof::Thread* placeholder = t0_proc->add_threads();
+  placeholder->set_id(kPlaceholderTid);
+  placeholder->set_name("+6 tracks");
+  placeholder->mutable_htv_hints()->set_events_deferred(true);
+  // The reload: the same process with its loaded track and no placeholder.
+  xprof::TraceDataResponse loaded =
+      MakeBasicXchnFrame(3, "step", 1'000'000'000ULL, /*pid=*/5, /*tid=*/10);
+  xprof::Process* loaded_proc = loaded.mutable_metadata()->mutable_processes(0);
+  loaded_proc->mutable_htv_hints()->set_role("Trainer");
+  xprof::Thread* op_thread = loaded_proc->add_threads();
+  op_thread->set_id(11);
+  op_thread->set_name("Thread 11");
+  xprof::TraceEventSeries* series = loaded.add_complete_events();
+  series->mutable_metadata()->set_process_id(5);
+  series->mutable_metadata()->set_thread_id(11);
+  series->add_deltas(1'000'000ULL);
+  series->add_durations(500'000ULL);
+  series->add_name_refs(1);
+  std::string t0_payload(tensorflow::profiler::kXChunkMagic);
+  ASSERT_TRUE(AppendCompressedXChunkFrame(t0, t0_payload).ok());
+  std::string loaded_payload(tensorflow::profiler::kXChunkMagic);
+  ASSERT_TRUE(AppendCompressedXChunkFrame(loaded, loaded_payload).ok());
+
+  ColorPalette palette = ColorPalette::Default();
+  Timeline timeline(palette);
+  timeline.set_track_management_enabled(true);
+  DataProvider dp;
+  RunIncrementalXchn(t0_payload, dp, timeline);
+  const auto find_thread = [&](ThreadId tid) {
+    return absl::c_find_if(timeline.timeline_data().groups,
+                           [tid](const Group& g) {
+                             return g.nesting_level == kThreadNestingLevel &&
+                                    g.pid == 5 && g.tid == tid;
+                           });
+  };
+  ASSERT_NE(find_thread(kPlaceholderTid),
+            timeline.timeline_data().groups.end());
+  EXPECT_TRUE(find_thread(kPlaceholderTid)->events_deferred);
+
+  // Reloads like the host does for click-to-load.
+  ResetIncrementalTraceEvents(dp);
+  dp.Reset();
+  timeline.ResetForNewDataset();
+  RunIncrementalXchn(loaded_payload, dp, timeline);
+
+  const std::vector<Group>& groups = timeline.timeline_data().groups;
+  EXPECT_EQ(find_thread(kPlaceholderTid), groups.end());
+  ASSERT_NE(find_thread(11), groups.end());
+  EXPECT_FALSE(find_thread(11)->events_deferred);
+  EXPECT_FALSE(find_thread(11)->is_empty);
+  EXPECT_EQ(timeline.timeline_data().total_events(), 4u);
+  const auto process = absl::c_find_if(groups, [](const Group& g) {
+    return g.nesting_level == kProcessNestingLevel && g.pid == 5;
+  });
+  ASSERT_NE(process, groups.end());
+  EXPECT_EQ(process->role, "Trainer");
+}
+
+TEST(PackedXchnIngestorTest, InitialViewportFitsWholeTraceWhenEnabled) {
+  // A 10 s trace with events at its start and near its end.
+  xprof::TraceDataResponse frame =
+      MakeBasicXchnFrame(1, "op", /*end_ps=*/10'000'000'000'000ULL);
+  xprof::TraceEventSeries* series = frame.mutable_complete_events(0);
+  series->add_deltas(9'000'000'000'000ULL);
+  series->add_durations(500'000ULL);
+  series->add_name_refs(1);
+  std::string payload(tensorflow::profiler::kXChunkMagic);
+  ASSERT_TRUE(AppendCompressedXChunkFrame(frame, payload).ok());
+
+  for (const bool fit : {false, true}) {
+    IncrementalCacheCleanup cleanup;
+    ColorPalette palette = ColorPalette::Default();
+    Timeline timeline(palette);
+    DataProvider dp;
+    dp.set_fit_initial_viewport_to_trace(fit);
+    RunIncrementalXchn(payload, dp, timeline);
+
+    const TimeRange& data_range = timeline.data_time_range();
+    EXPECT_DOUBLE_EQ(data_range.end(), 10'000'000.0);
+    // Without fitting, the first load opens on its first 3 s.
+    EXPECT_EQ(
+        timeline.visible_range(),
+        fit ? data_range
+            : TimeRange(data_range.start(), data_range.start() + 3'000'000.0))
+        << "fit=" << fit;
   }
 }
 

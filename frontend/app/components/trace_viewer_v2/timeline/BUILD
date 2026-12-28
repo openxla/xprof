@@ -339,7 +339,9 @@ wasm_cc_library(
     srcs = ["staged_packed_track.cc"],
     hdrs = ["staged_packed_track.h"],
     deps = [
+        ":constants",
         ":timeline",
+        "//plugin/xprof/protobuf:trace_data_response_proto_cc",
         "@com_google_absl//absl/algorithm:container",
         "@com_google_absl//absl/base:core_headers",
         "@com_google_absl//absl/base:nullability",

@@ -41,6 +41,7 @@ limitations under the License.
 #include "xla/tsl/profiler/utils/xplane_visitor.h"
 #include "plugin/xprof/protobuf/flat_op_metrics.pb.h"
 #include "plugin/xprof/protobuf/source_info.pb.h"
+#include "xprof/utils/cost_utils.h"
 #include "xprof/utils/op_metrics_db_utils.h"
 
 namespace tensorflow {
@@ -136,23 +137,26 @@ void SetOpMetadataFromHloEventMetadata(
           op_metrics->set_provenance(std::string(stat.StrOrRefValue()));
           break;
 
-        case StatType::kFlops:
+        case StatType::kFlops: {
           // Fill Performance Metrics.
           // We populate both deprecated and v2 fields for compatibility.
-          op_metrics->set_flops(stat.IntOrUintValue());
-          op_metrics->set_flops_v2(static_cast<double>(stat.IntOrUintValue()));
+          const uint64_t flops = NonNegativeIntOrUintValue(stat);
+          op_metrics->set_flops(flops);
+          op_metrics->set_flops_v2(static_cast<double>(flops));
           break;
+        }
 
-        case StatType::kModelFlops:
+        case StatType::kModelFlops: {
           // Fill Performance Metrics.
-          op_metrics->set_model_flops(stat.IntOrUintValue());
-          op_metrics->set_model_flops_v2(
-              static_cast<double>(stat.IntOrUintValue()));
+          const uint64_t model_flops = NonNegativeIntOrUintValue(stat);
+          op_metrics->set_model_flops(model_flops);
+          op_metrics->set_model_flops_v2(static_cast<double>(model_flops));
           break;
+        }
 
         case StatType::kBytesAccessed:
           // Fill Performance Metrics.
-          op_metrics->set_bytes_accessed(stat.IntOrUintValue());
+          op_metrics->set_bytes_accessed(NonNegativeIntOrUintValue(stat));
           break;
 
         case StatType::kDeduplicatedName:
@@ -228,10 +232,11 @@ void SetOpMetricsFromHloEvent(const tsl::profiler::XEventVisitor& hlo_event,
         dma_stall_ps = stat.IntValue();
         break;
       case StatType::kEstimatedFlops:
-        estimated_flops += static_cast<double>(stat.IntOrUintValue());
+        estimated_flops += static_cast<double>(NonNegativeIntOrUintValue(stat));
         break;
       case StatType::kEstimatedBytesAccessed:
-        estimated_bytes_accessed += static_cast<double>(stat.IntOrUintValue());
+        estimated_bytes_accessed +=
+            static_cast<double>(NonNegativeIntOrUintValue(stat));
         break;
       default:
         break;

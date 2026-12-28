@@ -500,10 +500,9 @@ TEST(HloOpMetaParserTest, NegativeOneCostsMapToZero) {
   ASSERT_EQ(rows.size(), 2);
   EXPECT_THAT(rows[0].flops, Optional(Eq(uint64_t{0})));
   EXPECT_THAT(rows[0].bytes_accessed, Optional(Eq(uint64_t{0})));
-  // The proto-backed wrapper stores raw `flops()` as device flops without
-  // applying `ValidHloCost`, so -1 casts to `UINT64_MAX`.
-  EXPECT_THAT(rows[0].device_flops,
-              Optional(Eq(std::numeric_limits<uint64_t>::max())));
+  // The proto-backed wrapper clamps negative `flops()` via `ValidHloCost`,
+  // so -1 maps to 0.
+  EXPECT_THAT(rows[0].device_flops, Optional(Eq(uint64_t{0})));
   EXPECT_THAT(rows[1].flops, Optional(Eq(uint64_t{0})));
   EXPECT_THAT(rows[1].bytes_accessed, Optional(Eq(uint64_t{0})));
   EXPECT_THAT(rows[1].device_flops, Optional(Eq(uint64_t{0})));

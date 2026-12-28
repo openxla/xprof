@@ -137,6 +137,7 @@ cc_library(
     srcs = ["op_metrics_db_utils.cc"],
     hdrs = ["op_metrics_db_utils.h"],
     deps = [
+        ":cost_utils",
         "//plugin/xprof/protobuf:op_metrics_proto_cc",
         "//plugin/xprof/protobuf:source_info_proto_cc",
         "@com_google_absl//absl/base:core_headers",
@@ -162,6 +163,7 @@ cc_library(
     srcs = ["flat_op_metrics_db_utils.cc"],
     hdrs = ["flat_op_metrics_db_utils.h"],
     deps = [
+        ":cost_utils",
         ":op_metrics_db_utils",
         "//plugin/xprof/protobuf:flat_op_metrics_proto_cc",
         "//plugin/xprof/protobuf:op_metrics_proto_cc",
@@ -170,7 +172,6 @@ cc_library(
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/strings",
-        "@xla//xla/hlo/ir:hlo",
         "@xla//xla/tsl/platform:logging",
         "@xla//xla/tsl/platform:macros",
         "@xla//xla/tsl/profiler/utils:math_utils",
@@ -258,6 +259,19 @@ cc_library(
     name = "cost_utils",
     hdrs = ["cost_utils.h"],
     deps = [
+        "@tsl//tsl/profiler/protobuf:xplane_proto_cc",
+        "@xla//xla/tsl/profiler/utils:xplane_visitor",
+    ],
+)
+
+cc_test(
+    name = "cost_utils_test",
+    srcs = ["cost_utils_test.cc"],
+    deps = [
+        ":cost_utils",
+        "@com_google_googletest//:gtest_main",
+        "@tsl//tsl/profiler/protobuf:xplane_proto_cc",
+        "@xla//xla/tsl/profiler/utils:xplane_builder",
         "@xla//xla/tsl/profiler/utils:xplane_visitor",
     ],
 )
@@ -673,6 +687,8 @@ cc_test(
     deps = [
         ":hlo_cost_analysis_wrapper",
         "//plugin/xprof/protobuf:op_metrics_proto_cc",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/strings:string_view",
         "@com_google_googletest//:gtest_main",
         "@xla//xla/hlo/ir:hlo",
@@ -705,6 +721,7 @@ cc_test(
         ":hlo_module_map",
         ":performance_info_wrapper",
         ":xprof_gpu_cost_analysis",
+        "//plugin/xprof/protobuf:op_metrics_proto_cc",
         "@com_google_absl//absl/strings:string_view",
         "@com_google_googletest//:gtest_main",
         "@tsl//tsl/platform:protobuf",

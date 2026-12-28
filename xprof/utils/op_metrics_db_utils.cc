@@ -41,6 +41,7 @@ limitations under the License.
 #include "xla/tsl/profiler/utils/xplane_visitor.h"
 #include "plugin/xprof/protobuf/op_metrics.pb.h"
 #include "plugin/xprof/protobuf/source_info.pb.h"
+#include "xprof/utils/cost_utils.h"
 
 namespace tensorflow {
 namespace profiler {
@@ -162,17 +163,20 @@ void SetOpMetadataFromHloEventMetadata(
         case StatType::kTfOp:
           op_metrics->set_provenance(std::string(stat.StrOrRefValue()));
           break;
-        case StatType::kFlops:
-          op_metrics->set_flops(stat.IntOrUintValue());
-          op_metrics->set_flops_v2(static_cast<double>(stat.IntOrUintValue()));
+        case StatType::kFlops: {
+          const uint64_t flops = NonNegativeIntOrUintValue(stat);
+          op_metrics->set_flops(flops);
+          op_metrics->set_flops_v2(static_cast<double>(flops));
           break;
-        case StatType::kModelFlops:
-          op_metrics->set_model_flops(stat.IntOrUintValue());
-          op_metrics->set_model_flops_v2(
-              static_cast<double>(stat.IntOrUintValue()));
+        }
+        case StatType::kModelFlops: {
+          const uint64_t model_flops = NonNegativeIntOrUintValue(stat);
+          op_metrics->set_model_flops(model_flops);
+          op_metrics->set_model_flops_v2(static_cast<double>(model_flops));
           break;
+        }
         case StatType::kBytesAccessed:
-          op_metrics->set_bytes_accessed(stat.IntOrUintValue());
+          op_metrics->set_bytes_accessed(NonNegativeIntOrUintValue(stat));
           break;
         case StatType::kMemoryAccessBreakdown: {
           tensorflow::profiler::MemoryAccessBreakdown breakdown;
@@ -262,11 +266,12 @@ HloEventCosts GetHloEventCosts(const tsl::profiler::XEventVisitor& hlo_event) {
         costs.normalized_time_ps = duration_ps * stat.DoubleValue();
         break;
       case StatType::kEstimatedFlops:
-        costs.estimated_flops += static_cast<double>(stat.IntOrUintValue());
+        costs.estimated_flops +=
+            static_cast<double>(NonNegativeIntOrUintValue(stat));
         break;
       case StatType::kEstimatedBytesAccessed:
         costs.estimated_bytes_accessed +=
-            static_cast<double>(stat.IntOrUintValue());
+            static_cast<double>(NonNegativeIntOrUintValue(stat));
         break;
       default:
         break;

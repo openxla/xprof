@@ -759,6 +759,155 @@ TEST(OpMetricsDbTest, AddIdleOpUpdatesExistingIdleToZeroWhenTotalEqualsOpTime) {
   EXPECT_EQ(idle_op.time_ps(), 0);
   EXPECT_EQ(idle_op.self_time_ps(), 0);
 }
+
+template <typename ValueT>
+void AddMetadataStat(XPlaneBuilder& plane, XEventMetadata* metadata,
+                     StatType stat_type, ValueT value) {
+  XStatsBuilder<XEventMetadata> stats(metadata, &plane);
+  stats.AddStatValue(
+      *plane.GetOrCreateStatMetadata(tsl::profiler::GetStatTypeStr(stat_type)),
+      value);
+}
+
+template <typename ValueT>
+void AddEventStat(XPlaneBuilder& plane, XEventBuilder& event,
+                  StatType stat_type, ValueT value) {
+  event.AddStatValue(
+      *plane.GetOrCreateStatMetadata(tsl::profiler::GetStatTypeStr(stat_type)),
+      value);
+}
+
+TEST(OpMetricsDbTest, FromXEventAndFinalizeClampNegativeCostStats) {
+  XPlane raw_plane;
+  XPlaneBuilder plane(&raw_plane);
+  XLineBuilder line = plane.GetOrCreateLine(0);
+
+  XEventMetadata* child_metadata = plane.CreateEventMetadata();
+  child_metadata->set_name("child_op");
+  AddMetadataStat(plane, child_metadata, StatType::kFlops, int64_t{-1});
+  AddMetadataStat(plane, child_metadata, StatType::kModelFlops, int64_t{-5});
+  AddMetadataStat(plane, child_metadata, StatType::kBytesAccessed, int64_t{-7});
+
+  XEventMetadata* event_metadata = plane.CreateEventMetadata();
+  event_metadata->set_name("conditional.13");
+  event_metadata->add_child_id(child_metadata->id());
+  AddMetadataStat(plane, event_metadata, StatType::kProgramId, 1);
+  AddMetadataStat(plane, event_metadata, StatType::kSymbolId, 2);
+  AddMetadataStat(plane, event_metadata, StatType::kFlops, int64_t{-19});
+  AddMetadataStat(plane, event_metadata, StatType::kModelFlops, int64_t{-19});
+  AddMetadataStat(plane, event_metadata, StatType::kBytesAccessed,
+                  int64_t{-19});
+
+  XEventBuilder event = line.AddEvent(*event_metadata);
+  event.SetOffsetPs(0);
+  event.SetDurationPs(1000);
+  event.SetNumOccurrences(204);
+  AddEventStat(plane, event, StatType::kEstimatedFlops, int64_t{-19});
+  AddEventStat(plane, event, StatType::kEstimatedBytesAccessed, int64_t{-10});
+
+  tsl::profiler::XPlaneVisitor plane_visitor =
+      tsl::profiler::CreateTfXPlaneVisitor(&raw_plane);
+  tsl::profiler::XEventVisitor event_visitor(
+      &plane_visitor, &raw_plane.lines(0), &raw_plane.lines(0).events(0));
+
+  XEventsOpMetricsDbBuilder builder;
+  builder.AddOpMetric(FromXEvent(event_visitor),
+                      GetOpKeyFromXEvent(event_visitor));
+  OpMetricsDb db = builder.Finalize();
+
+  ASSERT_EQ(db.metrics_db_size(), 1);
+  const OpMetrics& metric = db.metrics_db(0);
+  EXPECT_EQ(metric.occurrences(), 204);
+  EXPECT_EQ(metric.flops(), 0);
+  EXPECT_DOUBLE_EQ(metric.flops_v2(), 0.0);
+  EXPECT_EQ(metric.model_flops(), 0);
+  EXPECT_DOUBLE_EQ(metric.model_flops_v2(), 0.0);
+  EXPECT_EQ(metric.bytes_accessed(), 0);
+  EXPECT_DOUBLE_EQ(metric.estimated_flops(), 0.0);
+  EXPECT_DOUBLE_EQ(metric.estimated_bytes_accessed(), 0.0);
+
+  ASSERT_EQ(metric.children().metrics_db_size(), 1);
+  const OpMetrics& child = metric.children().metrics_db(0);
+  EXPECT_EQ(child.flops(), 0);
+  EXPECT_DOUBLE_EQ(child.flops_v2(), 0.0);
+  EXPECT_EQ(child.model_flops(), 0);
+  EXPECT_DOUBLE_EQ(child.model_flops_v2(), 0.0);
+  EXPECT_EQ(child.bytes_accessed(), 0);
+}
+
+TEST(OpMetricsDbTest, NegativeModelFlopsFallsBackToPositiveFlopsOnFinalize) {
+  XPlane raw_plane;
+  XPlaneBuilder plane(&raw_plane);
+  XLineBuilder line = plane.GetOrCreateLine(0);
+
+  XEventMetadata* event_metadata = plane.GetOrCreateEventMetadata("op_a");
+  AddMetadataStat(plane, event_metadata, StatType::kProgramId, 1);
+  AddMetadataStat(plane, event_metadata, StatType::kSymbolId, 2);
+  AddMetadataStat(plane, event_metadata, StatType::kFlops, int64_t{100});
+  AddMetadataStat(plane, event_metadata, StatType::kModelFlops, int64_t{-19});
+  AddMetadataStat(plane, event_metadata, StatType::kBytesAccessed, int64_t{64});
+
+  XEventBuilder event = line.AddEvent(*event_metadata);
+  event.SetOffsetPs(0);
+  event.SetDurationPs(100);
+  event.SetNumOccurrences(3);
+
+  tsl::profiler::XPlaneVisitor plane_visitor =
+      tsl::profiler::CreateTfXPlaneVisitor(&raw_plane);
+  tsl::profiler::XEventVisitor event_visitor(
+      &plane_visitor, &raw_plane.lines(0), &raw_plane.lines(0).events(0));
+
+  XEventsOpMetricsDbBuilder builder;
+  builder.AddOpMetric(FromXEvent(event_visitor),
+                      GetOpKeyFromXEvent(event_visitor));
+  OpMetricsDb db = builder.Finalize();
+
+  ASSERT_EQ(db.metrics_db_size(), 1);
+  const OpMetrics& metric = db.metrics_db(0);
+  EXPECT_EQ(metric.flops(), 300);
+  EXPECT_DOUBLE_EQ(metric.flops_v2(), 300.0);
+  EXPECT_EQ(metric.model_flops(), 300);
+  EXPECT_DOUBLE_EQ(metric.model_flops_v2(), 300.0);
+  EXPECT_EQ(metric.bytes_accessed(), 192);
+}
+
+TEST(OpMetricsDbTest, Uint64CostStatsAboveInt64MaxArePreserved) {
+  // Exact in IEEE 754 double (1.5 * 2^63) and strictly above INT64_MAX.
+  constexpr uint64_t kLargeCost = uint64_t{3} << 62;
+
+  XPlane raw_plane;
+  XPlaneBuilder plane(&raw_plane);
+  XLineBuilder line = plane.GetOrCreateLine(0);
+
+  XEventMetadata* event_metadata = plane.GetOrCreateEventMetadata("large_op");
+  AddMetadataStat(plane, event_metadata, StatType::kProgramId, uint64_t{1});
+  AddMetadataStat(plane, event_metadata, StatType::kSymbolId, uint64_t{2});
+  AddMetadataStat(plane, event_metadata, StatType::kFlops, kLargeCost);
+  AddMetadataStat(plane, event_metadata, StatType::kModelFlops, kLargeCost);
+  AddMetadataStat(plane, event_metadata, StatType::kBytesAccessed, kLargeCost);
+
+  XEventBuilder event = line.AddEvent(*event_metadata);
+  event.SetOffsetPs(0);
+  event.SetDurationPs(100);
+  AddEventStat(plane, event, StatType::kEstimatedFlops, kLargeCost);
+  AddEventStat(plane, event, StatType::kEstimatedBytesAccessed, kLargeCost);
+
+  tsl::profiler::XPlaneVisitor plane_visitor =
+      tsl::profiler::CreateTfXPlaneVisitor(&raw_plane);
+  tsl::profiler::XEventVisitor event_visitor(
+      &plane_visitor, &raw_plane.lines(0), &raw_plane.lines(0).events(0));
+
+  OpMetrics metric = FromXEvent(event_visitor);
+  EXPECT_EQ(metric.hlo_module_id(), 1);
+  EXPECT_EQ(metric.flops(), kLargeCost);
+  EXPECT_DOUBLE_EQ(metric.flops_v2(), static_cast<double>(kLargeCost));
+  EXPECT_EQ(metric.model_flops(), kLargeCost);
+  EXPECT_DOUBLE_EQ(metric.model_flops_v2(), static_cast<double>(kLargeCost));
+  EXPECT_EQ(metric.bytes_accessed(), kLargeCost);
+  EXPECT_DOUBLE_EQ(metric.estimated_flops(), static_cast<double>(kLargeCost));
+  EXPECT_DOUBLE_EQ(metric.estimated_bytes_accessed(),
+                   static_cast<double>(kLargeCost));
+}
 }  // namespace
 }  // namespace profiler
 }  // namespace tensorflow

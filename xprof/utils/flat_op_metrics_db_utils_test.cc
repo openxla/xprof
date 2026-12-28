@@ -1310,6 +1310,141 @@ TEST(FlatOpMetricsDbUtilsTest,
   EXPECT_EQ(idle_op.time_ps(), 0);
   EXPECT_EQ(idle_op.self_time_ps(), 0);
 }
+
+template <typename ValueT>
+void AddMetadataStat(XPlaneBuilder& plane_builder, XEventMetadata* metadata,
+                     tsl::profiler::StatType stat_type, ValueT value) {
+  tsl::profiler::XStatsBuilder<XEventMetadata> stats(metadata, &plane_builder);
+  stats.AddStatValue(*plane_builder.GetOrCreateStatMetadata(
+                         tsl::profiler::GetStatTypeStr(stat_type)),
+                     value);
+}
+
+template <typename ValueT>
+void AddEventStat(XPlaneBuilder& plane_builder, XEventBuilder& event,
+                  tsl::profiler::StatType stat_type, ValueT value) {
+  event.AddStatValue(*plane_builder.GetOrCreateStatMetadata(
+                         tsl::profiler::GetStatTypeStr(stat_type)),
+                     value);
+}
+
+TEST_F(XEventsFlatOpMetricsDbBuilderTest,
+       AddOpMetricAndFinalizeClampNegativeCostStats) {
+  XPlane plane = CreateTestXPlane();
+  XPlaneBuilder plane_builder(&plane);
+  XLineBuilder line_builder = plane_builder.GetOrCreateLine(0);
+
+  XEventBuilder ev = CreateXEvent(plane_builder, line_builder, "conditional.13",
+                                  1000, 500, 1, 1);
+  ev.SetNumOccurrences(204);
+  AddEventStat(plane_builder, ev, tsl::profiler::StatType::kEstimatedFlops,
+               int64_t{-19});
+  AddEventStat(plane_builder, ev,
+               tsl::profiler::StatType::kEstimatedBytesAccessed, int64_t{-10});
+
+  XEventMetadata* meta =
+      plane_builder.GetOrCreateEventMetadata("conditional.13");
+  AddMetadataStat(plane_builder, meta, tsl::profiler::StatType::kFlops,
+                  int64_t{-19});
+  AddMetadataStat(plane_builder, meta, tsl::profiler::StatType::kModelFlops,
+                  int64_t{-19});
+  AddMetadataStat(plane_builder, meta, tsl::profiler::StatType::kBytesAccessed,
+                  int64_t{-19});
+
+  XPlaneVisitor plane_visitor(&plane, {}, {tsl::profiler::FindStatType});
+  XEventVisitor event_visitor(&plane_visitor, &plane.lines(0),
+                              &plane.lines(0).events(0));
+
+  builder_->AddOpMetric(event_visitor);
+  FlatOpMetricsDb db = builder_->Finalize();
+
+  ASSERT_EQ(db.op_instances_size(), 1);
+  const FlatOpMetrics& metric = db.op_instances(0);
+  EXPECT_EQ(metric.occurrences(), 204);
+  EXPECT_EQ(metric.flops(), 0);
+  EXPECT_DOUBLE_EQ(metric.flops_v2(), 0.0);
+  EXPECT_EQ(metric.model_flops(), 0);
+  EXPECT_DOUBLE_EQ(metric.model_flops_v2(), 0.0);
+  EXPECT_DOUBLE_EQ(metric.bytes_accessed(), 0.0);
+  EXPECT_DOUBLE_EQ(metric.estimated_flops(), 0.0);
+  EXPECT_DOUBLE_EQ(metric.estimated_bytes_accessed(), 0.0);
+}
+
+TEST_F(XEventsFlatOpMetricsDbBuilderTest,
+       NegativeModelFlopsFallsBackToPositiveFlopsOnFinalize) {
+  XPlane plane = CreateTestXPlane();
+  XPlaneBuilder plane_builder(&plane);
+  XLineBuilder line_builder = plane_builder.GetOrCreateLine(0);
+
+  XEventBuilder ev =
+      CreateXEvent(plane_builder, line_builder, "op_a", 1000, 500, 1, 1);
+  ev.SetNumOccurrences(3);
+
+  XEventMetadata* meta = plane_builder.GetOrCreateEventMetadata("op_a");
+  AddMetadataStat(plane_builder, meta, tsl::profiler::StatType::kFlops,
+                  int64_t{100});
+  AddMetadataStat(plane_builder, meta, tsl::profiler::StatType::kModelFlops,
+                  int64_t{-19});
+  AddMetadataStat(plane_builder, meta, tsl::profiler::StatType::kBytesAccessed,
+                  int64_t{64});
+
+  XPlaneVisitor plane_visitor(&plane, {}, {tsl::profiler::FindStatType});
+  XEventVisitor event_visitor(&plane_visitor, &plane.lines(0),
+                              &plane.lines(0).events(0));
+
+  builder_->AddOpMetric(event_visitor);
+  FlatOpMetricsDb db = builder_->Finalize();
+
+  ASSERT_EQ(db.op_instances_size(), 1);
+  const FlatOpMetrics& metric = db.op_instances(0);
+  EXPECT_EQ(metric.flops(), 300);
+  EXPECT_DOUBLE_EQ(metric.flops_v2(), 300.0);
+  EXPECT_EQ(metric.model_flops(), 300);
+  EXPECT_DOUBLE_EQ(metric.model_flops_v2(), 300.0);
+  EXPECT_DOUBLE_EQ(metric.bytes_accessed(), 192.0);
+}
+
+TEST_F(XEventsFlatOpMetricsDbBuilderTest,
+       FromXEventPreservesUint64CostStatsAboveInt64Max) {
+  // Exact in IEEE 754 double (1.5 * 2^63) and strictly above INT64_MAX.
+  constexpr uint64_t kLargeCost = uint64_t{3} << 62;
+
+  XPlane plane = CreateTestXPlane();
+  XPlaneBuilder plane_builder(&plane);
+  XLineBuilder line_builder = plane_builder.GetOrCreateLine(0);
+
+  XEventBuilder ev =
+      CreateXEvent(plane_builder, line_builder, "large_op", 1000, 500, 1, 2);
+  AddEventStat(plane_builder, ev, tsl::profiler::StatType::kEstimatedFlops,
+               kLargeCost);
+  AddEventStat(plane_builder, ev,
+               tsl::profiler::StatType::kEstimatedBytesAccessed, kLargeCost);
+
+  XEventMetadata* meta = plane_builder.GetOrCreateEventMetadata("large_op");
+  AddMetadataStat(plane_builder, meta, tsl::profiler::StatType::kFlops,
+                  kLargeCost);
+  AddMetadataStat(plane_builder, meta, tsl::profiler::StatType::kModelFlops,
+                  kLargeCost);
+  AddMetadataStat(plane_builder, meta, tsl::profiler::StatType::kBytesAccessed,
+                  kLargeCost);
+
+  XPlaneVisitor plane_visitor(&plane, {}, {tsl::profiler::FindStatType});
+  XEventVisitor event_visitor(&plane_visitor, &plane.lines(0),
+                              &plane.lines(0).events(0));
+
+  FlatOpMetrics metric =
+      XEventsFlatOpMetricsDbBuilder::FromXEvent(event_visitor);
+  EXPECT_EQ(metric.hlo_module_id(), 1);
+  EXPECT_EQ(metric.symbol_id(), 2);
+  EXPECT_EQ(metric.flops(), kLargeCost);
+  EXPECT_DOUBLE_EQ(metric.flops_v2(), static_cast<double>(kLargeCost));
+  EXPECT_EQ(metric.model_flops(), kLargeCost);
+  EXPECT_DOUBLE_EQ(metric.model_flops_v2(), static_cast<double>(kLargeCost));
+  EXPECT_DOUBLE_EQ(metric.bytes_accessed(), static_cast<double>(kLargeCost));
+  EXPECT_DOUBLE_EQ(metric.estimated_flops(), static_cast<double>(kLargeCost));
+  EXPECT_DOUBLE_EQ(metric.estimated_bytes_accessed(),
+                   static_cast<double>(kLargeCost));
+}
 }  // namespace
 }  // namespace profiler
 }  // namespace tensorflow

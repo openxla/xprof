@@ -17,17 +17,38 @@ limitations under the License.
 
 #include <algorithm>
 #include <cstdint>
+
 #include "xla/tsl/profiler/utils/xplane_visitor.h"
+#include "tsl/profiler/protobuf/xplane.pb.h"
 
 namespace tensorflow {
 namespace profiler {
 
 using ::tsl::profiler::XEventVisitor;
 
-// Returns 0 in case a cost returned by HloCostAnalysis is -1.
-// HloCostAnalysis returns -1 if the instruction does not have a cost.
-// Other negative costs could be adjustment for higher precision cost analysis.
-inline int64_t ValidHloCost(int64_t cost) { return cost == -1 ? 0 : cost; }
+// Clamps negative costs returned by HloCostAnalysis to 0.
+// HloCostAnalysis returns -1 when an instruction has no cost, and composite
+// instructions (such as conditional or call) can sum multiple uncosted
+// instructions into negative values smaller than -1. Callers that apply signed
+// precision adjustments (such as GetDeviceFlopsAdjustment) should apply those
+// adjustments only to non-negative raw costs before clamping the final cost
+// with ValidHloCost.
+inline int64_t ValidHloCost(int64_t cost) { return std::max<int64_t>(0, cost); }
+
+// Returns the value of `stat` as an unsigned 64-bit integer, clamping negative
+// signed integer values to 0. Unsigned integer stats are returned as-is;
+// non-integer or unset stats return 0.
+inline uint64_t NonNegativeIntOrUintValue(
+    const tsl::profiler::XStatVisitor& stat) {
+  switch (stat.ValueCase()) {
+    case XStat::kUint64Value:
+      return stat.UintValue();
+    case XStat::kInt64Value:
+      return static_cast<uint64_t>(std::max<int64_t>(0, stat.IntValue()));
+    default:
+      return 0;
+  }
+}
 
 }  // namespace profiler
 }  // namespace tensorflow

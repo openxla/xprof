@@ -67,7 +67,9 @@ class HloCostAnalysisWrapper {
   // Returns the number of operations required to compute the HLO.
   int64_t GetModelFlops(const xla::HloInstruction& hlo) const;
 
-  // Returns the normalized model flops against the peak bandwidth.
+  // Returns the normalized model flops against the peak bandwidth. Returns 0
+  // immediately without calling GetDeviceFlopsAdjustment or
+  // GetCostAdjustmentFunction when the underlying flop count is negative.
   int64_t GetDeviceFlops(const xla::HloInstruction& hlo) const;
 
   // Returns the underlying xla::HloCostAnalysis object. This wrapper still
@@ -78,7 +80,9 @@ class HloCostAnalysisWrapper {
 
  protected:
   // Returns a function that can be used to adjust the associated costs for the
-  // given HLO instruction.
+  // given HLO instruction. Overrides should clamp negative costs to 0 (e.g.,
+  // via ValidHloCost) and return 0 for an input of 0. GetDeviceFlops bypasses
+  // this hook when raw flops are negative.
   virtual CostAdjustmentFn GetCostAdjustmentFunction(
       const xla::HloInstruction& hlo) const {
     return ValidHloCost;
@@ -87,8 +91,10 @@ class HloCostAnalysisWrapper {
   // Returns a mapping from XProf memory space to XLA memory space.
   virtual MemorySpaceMap GetMemorySpaceMapping() const = 0;
 
-  // Returns the flops adjustment for the given HLO instruction. (e.g. when
-  // quantization is used)
+  // Returns the flops adjustment for the given HLO instruction (e.g., when
+  // quantization is used). GetDeviceFlops subtracts this value from
+  // non-negative raw flop counts (so negative values increase device flops)
+  // and does not call this method when raw flops are negative.
   virtual int64_t GetDeviceFlopsAdjustment(
       const xla::HloInstruction& hlo) const = 0;
 };

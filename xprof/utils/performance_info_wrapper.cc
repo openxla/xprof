@@ -27,10 +27,28 @@ limitations under the License.
 #include "xla/hlo/ir/hlo_opcode.h"
 #include "xla/xla_data.pb.h"
 #include "plugin/xprof/protobuf/op_metrics.pb.h"
+#include "xprof/utils/cost_utils.h"
 #include "xprof/utils/hlo_cost_analysis_wrapper.h"
 
 namespace tensorflow {
 namespace profiler {
+namespace {
+
+// Clamps negative cost fields in `performance_info` to 0 so all
+// PerformanceInfoWrapper accessors observe non-negative values.
+void SanitizePerformanceInfo(
+    PerformanceInfoWrapper::PerfInfoType& performance_info) {
+  performance_info.set_flops(ValidHloCost(performance_info.flops()));
+  performance_info.set_bytes_accessed(
+      ValidHloCost(performance_info.bytes_accessed()));
+  for (PerformanceInfoWrapper::PerfInfoType::MemoryAccessed& memory_access :
+       *performance_info.mutable_memory_accessed_breakdown()) {
+    memory_access.set_bytes_accessed(
+        ValidHloCost(memory_access.bytes_accessed()));
+  }
+}
+
+}  // namespace
 
 MemoryAccessBreakdown PerformanceInfoWrapper::GetMemmoryAccessBreakdown()
     const {
@@ -92,8 +110,11 @@ PerformanceInfoWrapper::PerformanceInfoWrapper(
     std::vector<uint32_t> input_bitwidths)
     : performance_info_(std::move(performance_info)),
       opcode_(opcode),
-      device_flops_(device_flops),
-      input_bitwidths_(input_bitwidths) {}
+      device_flops_(ValidHloCost(device_flops)),
+      input_bitwidths_(input_bitwidths) {
+  // Both Create() factory overloads enforce non-null `performance_info`.
+  SanitizePerformanceInfo(*performance_info_);
+}
 
 }  // namespace profiler
 }  // namespace tensorflow

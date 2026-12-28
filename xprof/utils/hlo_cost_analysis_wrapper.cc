@@ -48,10 +48,18 @@ int64_t HloCostAnalysisWrapper::GetDeviceFlops(
     const xla::HloInstruction& hlo) const {
   const xla::HloCostAnalysis* cost_analysis = GetXlaCostAnalysis();
   DCHECK(cost_analysis != nullptr) << "Unexpected nullptr cost_analysis";
-  int64_t adjusted_flops =
-      cost_analysis->flop_count(hlo) - GetDeviceFlopsAdjustment(hlo);
-  LOG_IF_EVERY_N(WARNING, adjusted_flops < -1, 1000)
-      << "Adjusted flops should be non-negative or -1";
+  const int64_t raw_flops = cost_analysis->flop_count(hlo);
+  // Return 0 without calling GetDeviceFlopsAdjustment or
+  // GetCostAdjustmentFunction when raw flops are negative (uncosted -1
+  // sentinels or summed values < -1); subtracting a negative adjustment (even
+  // after clamping to 0) could otherwise produce a positive flop count.
+  if (raw_flops < 0) {
+    return 0;
+  }
+  const int64_t adjusted_flops = raw_flops - GetDeviceFlopsAdjustment(hlo);
+  LOG_IF_EVERY_N(WARNING, adjusted_flops < 0, 1000)
+      << "Adjusted flops should be non-negative when raw flops are "
+         "non-negative";
   auto cost_adjustment_fn = GetCostAdjustmentFunction(hlo);
   return cost_adjustment_fn(adjusted_flops);
 }

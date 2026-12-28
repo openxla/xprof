@@ -1,10 +1,18 @@
 #include "frontend/app/components/trace_viewer_v2/trace_helper/perfetto_proto_parser.h"
 
+#include <emscripten/val.h>
+
+#include <cstddef>
 #include <cstdint>
 #include <string>
 #include <vector>
 
+#include <gmock/gmock.h>
 #include <gtest/gtest.h>
+#include "frontend/app/components/trace_viewer_v2/color/colors.h"
+#include "frontend/app/components/trace_viewer_v2/timeline/data_provider.h"
+#include "frontend/app/components/trace_viewer_v2/timeline/time_range.h"
+#include "frontend/app/components/trace_viewer_v2/timeline/timeline.h"
 #include "frontend/app/components/trace_viewer_v2/trace_helper/trace_event.h"
 #include "frontend/app/components/trace_viewer_v2/trace_helper/trace_lite.pb.h"
 
@@ -456,6 +464,236 @@ TEST(PerfettoEventParserTest, TimestampNormalization) {
   ASSERT_NE(slice_event_small_ts, nullptr);
   EXPECT_EQ(slice_event_small_ts->ts, 1.0);  // Not normalized
   EXPECT_EQ(slice_event_small_ts->dur, 2.0);
+}
+
+class ScopedParsingErrorCapture {
+ public:
+  ScopedParsingErrorCapture() : window_(emscripten::val::global("window")) {
+    window_.call<void>("eval", std::string(R"(
+      window.testParsingErrors = [];
+      window.testParsingErrorListener = (e) => {
+        window.testParsingErrors.push(e.detail && e.detail.message);
+      };
+      window.addEventListener('trace_parsing_error',
+                              window.testParsingErrorListener);
+    )"));
+  }
+
+  ~ScopedParsingErrorCapture() {
+    window_.call<void>("eval", std::string(R"(
+      window.removeEventListener('trace_parsing_error',
+                                 window.testParsingErrorListener);
+      delete window.testParsingErrorListener;
+      delete window.testParsingErrors;
+    )"));
+  }
+
+  emscripten::val errors() const { return window_["testParsingErrors"]; }
+
+ private:
+  emscripten::val window_;
+};
+
+TEST(PerfettoEventParserTest,
+     ParseAndProcessReturnsFalseAndDispatchesErrorOnInvalidTrace) {
+  ScopedParsingErrorCapture capture;
+
+  std::string invalid_trace = "invalid trace";
+  EXPECT_FALSE(ParseAndProcessPerfettoTraceEvents(
+      reinterpret_cast<uintptr_t>(invalid_trace.data()), invalid_trace.size(),
+      emscripten::val::undefined(), /*normalize_timestamps=*/true));
+
+  emscripten::val errors = capture.errors();
+  ASSERT_EQ(errors["length"].as<int>(), 1);
+  EXPECT_EQ(errors[0].as<std::string>(), "Failed to parse Perfetto trace");
+}
+
+TEST(PerfettoEventParserTest,
+     ParseAndProcessReturnsFalseWhenApplicationUninitialized) {
+  ScopedParsingErrorCapture capture;
+
+  xprof::traceviewer::protos::Trace trace;
+  BuildTraceWithTimestamp(trace, 1000, 3000);
+  std::string serialized_trace;
+  ASSERT_TRUE(trace.SerializeToString(&serialized_trace));
+
+  EXPECT_FALSE(ParseAndProcessPerfettoTraceEvents(
+      reinterpret_cast<uintptr_t>(serialized_trace.data()),
+      serialized_trace.size(), emscripten::val::undefined(),
+      /*normalize_timestamps=*/true));
+
+  emscripten::val errors = capture.errors();
+  ASSERT_EQ(errors["length"].as<int>(), 1);
+  EXPECT_EQ(errors[0].as<std::string>(),
+            "Application is not initialized when parsing Perfetto trace");
+}
+
+std::vector<std::string> GetEntryNames(const FlameChartTimelineData& data) {
+  std::vector<std::string> names;
+  names.reserve(data.total_events());
+  for (size_t i = 0; i < data.total_events(); ++i) {
+    names.emplace_back(data.GetEntryName(i));
+  }
+  return names;
+}
+
+std::vector<std::string> GetGroupNames(const FlameChartTimelineData& data) {
+  std::vector<std::string> names;
+  names.reserve(data.groups.size());
+  for (const auto& group : data.groups) {
+    names.push_back(group.name);
+  }
+  return names;
+}
+
+void PopulatePriorDataset(DataProvider& data_provider, Timeline& timeline) {
+  xprof::traceviewer::protos::Trace prior_trace;
+  {
+    auto* packet = prior_trace.add_packet();
+    packet->set_timestamp(0);
+    auto* desc = packet->mutable_track_descriptor();
+    desc->set_uuid(98);
+    auto* process = desc->mutable_process();
+    process->set_pid(1);
+    process->set_process_name("OldProcess");
+  }
+  {
+    auto* packet = prior_trace.add_packet();
+    packet->set_timestamp(0);
+    auto* desc = packet->mutable_track_descriptor();
+    desc->set_uuid(99);
+    auto* thread = desc->mutable_thread();
+    thread->set_pid(1);
+    thread->set_tid(99);
+    thread->set_thread_name("OldThread");
+  }
+  {
+    auto* packet = prior_trace.add_packet();
+    packet->set_trusted_packet_sequence_id(1);
+    packet->set_timestamp(100'000'000);
+    auto* event = packet->mutable_track_event();
+    event->set_track_uuid(99);
+    event->set_type(xprof::traceviewer::protos::TrackEvent::TYPE_SLICE_BEGIN);
+    event->set_name("OldSlice");
+  }
+  {
+    auto* packet = prior_trace.add_packet();
+    packet->set_trusted_packet_sequence_id(1);
+    packet->set_timestamp(200'000'000);
+    auto* event = packet->mutable_track_event();
+    event->set_track_uuid(99);
+    event->set_type(xprof::traceviewer::protos::TrackEvent::TYPE_SLICE_END);
+  }
+  std::string serialized_prior;
+  ASSERT_TRUE(prior_trace.SerializeToString(&serialized_prior));
+  ParsedTraceEvents parsed_prior =
+      ParsePerfettoTraceEvents(serialized_prior.data(), serialized_prior.size(),
+                               /*normalize_timestamps=*/true);
+  ASSERT_EQ(parsed_prior.parsing_status, ParsingStatus::kSuccess);
+  data_provider.ProcessTraceEvents(parsed_prior, timeline);
+  timeline.set_full_trace_loaded(false);
+  timeline.set_is_compacted(true);
+  timeline.set_window_at_full_resolution(false);
+  timeline.set_is_incremental_loading(true);
+}
+
+TEST(PerfettoEventParserTest,
+     ParseAndProcessResetsPriorDatasetAndSetsFullTraceFlags) {
+  ScopedParsingErrorCapture capture;
+  ColorPalette palette = ColorPalette::Default();
+  Timeline timeline(palette);
+  DataProvider data_provider;
+  ASSERT_NO_FATAL_FAILURE(PopulatePriorDataset(data_provider, timeline));
+
+  int redraw_count = 0;
+  timeline.set_redraw_callback([&redraw_count] { ++redraw_count; });
+
+  xprof::traceviewer::protos::Trace trace;
+  BuildTraceWithTimestamp(trace, 1000, 3000);
+  std::string serialized_trace;
+  ASSERT_TRUE(trace.SerializeToString(&serialized_trace));
+
+  EXPECT_TRUE(ParseAndProcessPerfettoTraceEvents(
+      reinterpret_cast<uintptr_t>(serialized_trace.data()),
+      serialized_trace.size(), emscripten::val::undefined(), data_provider,
+      timeline, /*normalize_timestamps=*/true));
+
+  EXPECT_EQ(capture.errors()["length"].as<int>(), 0);
+  EXPECT_TRUE(timeline.full_trace_loaded());
+  EXPECT_FALSE(timeline.is_compacted());
+  EXPECT_TRUE(timeline.window_at_full_resolution());
+  EXPECT_FALSE(timeline.is_incremental_loading());
+  EXPECT_GE(redraw_count, 1);
+  EXPECT_THAT(GetEntryNames(timeline.timeline_data()),
+              ::testing::ElementsAre("TestSlice"));
+  EXPECT_THAT(GetGroupNames(timeline.timeline_data()),
+              ::testing::Not(::testing::Contains("OldProcess")));
+  EXPECT_THAT(GetGroupNames(timeline.timeline_data()),
+              ::testing::Not(::testing::Contains("OldThread")));
+  EXPECT_EQ(timeline.last_fetch_request_range(), timeline.data_time_range());
+}
+
+TEST(PerfettoEventParserTest,
+     ParseAndProcessInitializesLastFetchRequestRangeFromUrlRange) {
+  ColorPalette palette = ColorPalette::Default();
+  Timeline timeline(palette);
+  DataProvider data_provider;
+
+  xprof::traceviewer::protos::Trace trace;
+  // 1 ms (1,000 us) to 100 ms (100,000 us), below normalization threshold.
+  BuildTraceWithTimestamp(trace, 1'000'000, 100'000'000);
+  std::string serialized_trace;
+  ASSERT_TRUE(trace.SerializeToString(&serialized_trace));
+
+  emscripten::val url_range = emscripten::val::array();
+  url_range.set(0, 40.0);
+  url_range.set(1, 50.0);
+
+  EXPECT_TRUE(ParseAndProcessPerfettoTraceEvents(
+      reinterpret_cast<uintptr_t>(serialized_trace.data()),
+      serialized_trace.size(), url_range, data_provider, timeline,
+      /*normalize_timestamps=*/true));
+
+  EXPECT_TRUE(timeline.full_trace_loaded());
+  EXPECT_FALSE(timeline.is_compacted());
+  EXPECT_TRUE(timeline.window_at_full_resolution());
+  EXPECT_FALSE(timeline.is_incremental_loading());
+  // [40 ms, 50 ms] = [40,000 us, 50,000 us], scaled by kFetchRatio (3.0).
+  EXPECT_EQ(timeline.last_fetch_request_range(), TimeRange(30000.0, 60000.0));
+}
+
+TEST(PerfettoEventParserTest,
+     ParseAndProcessInvalidTracePreservesPopulatedDataset) {
+  ScopedParsingErrorCapture capture;
+  ColorPalette palette = ColorPalette::Default();
+  Timeline timeline(palette);
+  DataProvider data_provider;
+  ASSERT_NO_FATAL_FAILURE(PopulatePriorDataset(data_provider, timeline));
+  const TimeRange initial_fetch_range = timeline.last_fetch_request_range();
+  int redraw_count = 0;
+  timeline.set_redraw_callback([&redraw_count] { ++redraw_count; });
+
+  std::string invalid_trace = "invalid trace";
+  EXPECT_FALSE(ParseAndProcessPerfettoTraceEvents(
+      reinterpret_cast<uintptr_t>(invalid_trace.data()), invalid_trace.size(),
+      emscripten::val::undefined(), data_provider, timeline,
+      /*normalize_timestamps=*/true));
+
+  emscripten::val errors = capture.errors();
+  ASSERT_EQ(errors["length"].as<int>(), 1);
+  EXPECT_EQ(errors[0].as<std::string>(), "Failed to parse Perfetto trace");
+  EXPECT_FALSE(timeline.full_trace_loaded());
+  EXPECT_TRUE(timeline.is_compacted());
+  EXPECT_FALSE(timeline.window_at_full_resolution());
+  EXPECT_TRUE(timeline.is_incremental_loading());
+  EXPECT_EQ(redraw_count, 0);
+  EXPECT_EQ(timeline.last_fetch_request_range(), initial_fetch_range);
+  EXPECT_THAT(GetEntryNames(timeline.timeline_data()),
+              ::testing::ElementsAre("OldSlice"));
+  EXPECT_THAT(GetGroupNames(timeline.timeline_data()),
+              ::testing::Contains("OldProcess"));
+  EXPECT_THAT(GetGroupNames(timeline.timeline_data()),
+              ::testing::Contains("OldThread"));
 }
 
 }  // namespace

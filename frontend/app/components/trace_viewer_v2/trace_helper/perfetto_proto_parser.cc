@@ -11,6 +11,8 @@
 #include <string>
 #include <vector>
 
+#include "absl/functional/function_ref.h"
+#include "absl/strings/string_view.h"
 #include "tsl/profiler/lib/context_types.h"
 #include "frontend/app/components/trace_viewer_v2/application.h"
 #include "frontend/app/components/trace_viewer_v2/event_data.h"
@@ -51,6 +53,40 @@ void ResolvePidTid(
   if (event.tid == 0) {
     event.tid = kPerfettoFallbackTidOffset + seq_id;
   }
+}
+
+void DispatchParsingError(absl::string_view message) {
+  EventData event_data;
+  event_data.try_emplace("message", std::string(message));
+  EventManager::Instance().DispatchEvent("trace_parsing_error", event_data);
+}
+
+void ApplyParsedPerfettoTraceEvents(
+    const ParsedTraceEvents& parsed_events,
+    const emscripten::val& visible_range_from_url,
+    absl::FunctionRef<void()> reset_dataset, DataProvider& data_provider,
+    Timeline& timeline, absl::FunctionRef<void()> request_redraw) {
+  reset_dataset();
+
+  timeline.set_full_trace_loaded(true);
+  timeline.set_is_compacted(false);
+  timeline.set_window_at_full_resolution(true);
+  data_provider.ProcessTraceEvents(parsed_events, timeline);
+
+  if (!visible_range_from_url.isNull() &&
+      !visible_range_from_url.isUndefined() &&
+      visible_range_from_url["length"].as<int>() == 2) {
+    Milliseconds start = visible_range_from_url[0].as<Milliseconds>();
+    Milliseconds end = visible_range_from_url[1].as<Milliseconds>();
+
+    timeline.InitializeLastFetchRequestRange(
+        {MillisToMicros(start), MillisToMicros(end)});
+  } else {
+    timeline.InitializeLastFetchRequestRange(timeline.data_time_range());
+  }
+
+  timeline.set_is_incremental_loading(false);
+  request_redraw();
 }
 
 }  // namespace
@@ -262,53 +298,56 @@ ParsedTraceEvents ParsePerfettoTraceEvents(const void* data, size_t size,
   return parsed_events;
 }
 
-void ParseAndProcessPerfettoTraceEvents(
+bool ParseAndProcessPerfettoTraceEvents(
     uintptr_t data_ptr, size_t data_size,
     const emscripten::val& visible_range_from_url, bool normalize_timestamps) {
   ParsedTraceEvents parsed_events = ParsePerfettoTraceEvents(
       reinterpret_cast<const void*>(data_ptr), data_size, normalize_timestamps);
 
   if (parsed_events.parsing_status == ParsingStatus::kFailed) {
-    EventData event_data;
-    event_data.try_emplace("message",
-                           std::string("Failed to parse Perfetto trace"));
-    EventManager::Instance().DispatchEvent("trace_parsing_error", event_data);
-    return;
+    DispatchParsingError("Failed to parse Perfetto trace");
+    return false;
   }
   if (!Application::Instance().IsInitialized()) {
-    EventData event_data;
-    event_data.try_emplace(
-        "message",
-        std::string("Application is not initialized when parsing Perfetto "
-                    "trace"));
-    EventManager::Instance().DispatchEvent("trace_parsing_error", event_data);
-    return;
+    DispatchParsingError(
+        "Application is not initialized when parsing Perfetto trace");
+    return false;
   }
 
-  Application::Instance().data_provider().ProcessTraceEvents(
-      parsed_events, Application::Instance().timeline());
+  Application& app = Application::Instance();
+  ApplyParsedPerfettoTraceEvents(
+      parsed_events, visible_range_from_url, [&app] { app.ResetDataset(); },
+      app.data_provider(), app.timeline(), [&app] { app.RequestRedraw(); });
+  return true;
+}
 
-  Timeline& timeline = Application::Instance().timeline();
-  if (!visible_range_from_url.isNull() &&
-      !visible_range_from_url.isUndefined() &&
-      visible_range_from_url["length"].as<int>() == 2) {
-    Milliseconds start = visible_range_from_url[0].as<Milliseconds>();
-    Milliseconds end = visible_range_from_url[1].as<Milliseconds>();
+bool ParseAndProcessPerfettoTraceEvents(
+    uintptr_t data_ptr, size_t data_size,
+    const emscripten::val& visible_range_from_url, DataProvider& data_provider,
+    Timeline& timeline, bool normalize_timestamps) {
+  ParsedTraceEvents parsed_events = ParsePerfettoTraceEvents(
+      reinterpret_cast<const void*>(data_ptr), data_size, normalize_timestamps);
 
-    timeline.InitializeLastFetchRequestRange(
-        {MillisToMicros(start), MillisToMicros(end)});
-  } else {
-    timeline.InitializeLastFetchRequestRange(timeline.data_time_range());
+  if (parsed_events.parsing_status == ParsingStatus::kFailed) {
+    DispatchParsingError("Failed to parse Perfetto trace");
+    return false;
   }
 
-  timeline.set_is_incremental_loading(false);
-  Application::Instance().RequestRedraw();
+  ApplyParsedPerfettoTraceEvents(
+      parsed_events, visible_range_from_url,
+      [&data_provider, &timeline] {
+        data_provider.Reset();
+        timeline.ResetForNewDataset();
+      },
+      data_provider, timeline, [&timeline] { timeline.RequestRedraw(); });
+  return true;
 }
 
 EMSCRIPTEN_BINDINGS(perfetto_proto_parser) {
-  emscripten::function<void, uintptr_t, size_t, const emscripten::val&, bool>(
+  emscripten::function(
       "processPerfettoTraceEvents",
-      &traceviewer::ParseAndProcessPerfettoTraceEvents);
+      static_cast<bool (*)(uintptr_t, size_t, const emscripten::val&, bool)>(
+          &traceviewer::ParseAndProcessPerfettoTraceEvents));
 }
 
 }  // namespace traceviewer

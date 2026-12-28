@@ -116,9 +116,9 @@
     },
     "compute.op_profile_and_stats:10_switch_tool_Roofline Model": {
       "decision": "INTENTIONAL",
-      "diff_hash": "12e6f63374003119",
-      "rationale": "Intentional Angular 22.3.4 and Angular Material 22.3.4 upgrade diff: additional empty template comment anchors (<!---->) in DOM structure (+1/-1 lines); 0 pixel or network diff.",
-      "timestamp": "2026-12-22T08:15:26.145911+00:00"
+      "diff_hash": "5a03558873d5c5e0",
+      "rationale": "Intentional Table wrapper height removal: dropped fixed inline height styles (150px and 780px) from the two Roofline Model table wrapper divs (+1/-1 DOM lines); 0 pixel or network diff.",
+      "timestamp": "2026-12-28T07:48:02+00:00"
     },
     "distributed.host_retention_and_trace:00_hlo_stats": {
       "decision": "INTENTIONAL",
@@ -158,9 +158,9 @@
     },
     "full_spectrum.multimodal_endurance:01_switch_tool_Roofline Model": {
       "decision": "INTENTIONAL",
-      "diff_hash": "8e150446d3100138",
-      "rationale": "Intentional Angular 22.3.4 and Angular Material 22.3.4 upgrade diff: additional empty template comment anchors (<!---->) in DOM structure (+1/-1 lines); 0 pixel or network diff.",
-      "timestamp": "2026-12-22T08:15:26.167405+00:00"
+      "diff_hash": "07fbbf14ad4b9bdd",
+      "rationale": "Intentional Table wrapper height removal: dropped fixed inline height styles (210px and 585px) from the two Roofline Model table wrapper divs (+1/-1 DOM lines); 0 pixel or network diff.",
+      "timestamp": "2026-12-28T07:48:02+00:00"
     },
     "full_spectrum.multimodal_endurance:02_switch_tool_Memory Viewer": {
       "decision": "INTENTIONAL",
@@ -266,9 +266,9 @@
     },
     "memory.cross_hardware_tpu_to_v6e:08_switch_tool_Roofline Model": {
       "decision": "INTENTIONAL",
-      "diff_hash": "bc2567488f4df4d2",
-      "rationale": "Intentional Angular 22.3.4 and Angular Material 22.3.4 upgrade diff: additional empty template comment anchors (<!---->) in DOM structure (+1/-1 lines); 0 pixel or network diff.",
-      "timestamp": "2026-12-22T08:15:26.114872+00:00"
+      "diff_hash": "4565af665cb4d700",
+      "rationale": "Intentional Table wrapper height removal: dropped fixed inline height styles (150px and 780px) from the two Roofline Model table wrapper divs (+1/-1 DOM lines); 0 pixel or network diff.",
+      "timestamp": "2026-12-28T07:48:02+00:00"
     },
     "memory.cross_hardware_tpu_to_v6e:09_goto_v6e-4-training/overview_page": {
       "decision": "INTENTIONAL",
@@ -374,15 +374,15 @@
     },
     "triage.pipeline_and_hardware_bounds:09_switch_tool_Roofline Model": {
       "decision": "INTENTIONAL",
-      "diff_hash": "2092dbc5e65fd881",
-      "rationale": "Intentional Angular 22.3.4 and Angular Material 22.3.4 upgrade diff: additional empty template comment anchors (<!---->) in DOM structure (+1/-1 lines); 0 pixel or network diff.",
-      "timestamp": "2026-12-22T08:15:26.097552+00:00"
+      "diff_hash": "6446a19891acc209",
+      "rationale": "Intentional Table wrapper height removal: dropped fixed inline height styles (210px and 585px) from the two Roofline Model table wrapper divs (+1/-1 DOM lines); 0 pixel or network diff.",
+      "timestamp": "2026-12-28T07:48:02+00:00"
     },
     "triage.pipeline_and_hardware_bounds:10_select_category_filter_convolution fusion": {
       "decision": "INTENTIONAL",
-      "diff_hash": "8ff24ca0362298c9",
-      "rationale": "Intentional Angular 22.3.4 and Angular Material 22.3.4 upgrade diff: additional empty template comment anchors (<!---->) in DOM structure (+1/-1 lines); 0 pixel or network diff.",
-      "timestamp": "2026-12-22T08:15:26.099066+00:00"
+      "diff_hash": "d0de64139d9cbf4e",
+      "rationale": "Intentional Table wrapper height removal: dropped fixed inline height styles (210px and 585px) from the two Roofline Model table wrapper divs (+1/-1 DOM lines), with a 1 px upward shift of the Section2 heading at 1280x900 (845 px, 0.0734% of 1,152,000 px, within noise budget); 0 network diff.",
+      "timestamp": "2026-12-28T07:48:02+00:00"
     },
     "triage.pipeline_and_hardware_bounds:11_switch_tool_Trace Viewer": {
       "decision": "INTENTIONAL",

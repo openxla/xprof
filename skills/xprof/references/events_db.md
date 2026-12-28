@@ -1,16 +1,18 @@
 # `create_events_db` & `query_events_db` Reference
 
-The XProf Events Database provides a queryable record of individual operations
-and timeline events recorded during an XProf session, exposed as a SQL view
-named `Events` using DuckDB SQL.
+The XProf Events Database stores timeline events, HLO op metadata, and
+performance counters from a local trace as three DuckDB SQL views: `Events`,
+`HloOpMeta`, and `PerfCounter`.
 
 This reference covers:
 
 1.  [Pre-warming / Materializing the Events DB (`create_events_db`)](#1-pre-warming-materializing-the-events-db-create_events_db)
 2.  [Querying the Events DB via SQL (`query_events_db`)](#2-querying-the-events-db-via-sql-query_events_db)
 3.  [`Events` Table Schema Reference](#3-events-table-schema-reference)
-4.  [SQL Query Examples](#4-sql-query-examples)
-5.  [Analytical Advice](#5-analytical-advice)
+4.  [`HloOpMeta` Table Schema](#4-hloopmeta-table-schema)
+5.  [`PerfCounter` Table Schema](#5-perfcounter-table-schema)
+6.  [SQL Query Examples](#6-sql-query-examples)
+7.  [Analytical Advice](#7-analytical-advice)
 
 ## Prerequisites
 
@@ -46,16 +48,19 @@ xprof create_events_db <logdir_or_trace_path> [--bypass_cache]
 
 Returns a JSON object with:
 
--   `"path"`: Absolute path to the cached database file.
--   `"skipped"`: `true` if a cached database already existed and generation was
-    skipped; `false` if it was freshly generated.
+-   `"path"`: Absolute path to the cached `events.parquet` file. The sibling
+    `hlo_ops.parquet` (`HloOpMeta`) and `perf_counters.parquet` (`PerfCounter`)
+    files are written beside it in the same cache directory. Empty tables are
+    still written as 0-row Parquet files that keep their full schema.
+-   `"skipped"`: `true` if all three cached files already existed and generation
+    was skipped; `false` if they were freshly generated.
 
 --------------------------------------------------------------------------------
 
 ## 2. Querying the Events DB via SQL (`query_events_db`)
 
-Run a single read-only `SELECT` query (DuckDB SQL dialect) against the `Events`
-view using `--query`:
+Run a single read-only `SELECT` query (DuckDB SQL dialect) against the `Events`,
+`HloOpMeta`, and `PerfCounter` views using `--query`:
 
 ```bash
 xprof query_events_db <logdir_or_trace_path> \
@@ -74,9 +79,10 @@ xprof query_events_db \
 
 ### Execution & Caching Behavior
 
-1.  **Pre-registered `Events` View**: `query_events_db` automatically resolves
-    (or materializes, if not yet cached) the Events DB for the session and
-    exposes it as a SQL view named `Events` (`FROM Events`).
+1.  **Pre-registered Views**: `query_events_db` resolves (or materializes, if
+    not yet cached) the Events DB for the trace and registers three SQL views:
+    `Events`, `HloOpMeta`, and `PerfCounter`. If a query reports that
+    `HloOpMeta` or `PerfCounter` does not exist, upgrade `xprof`.
 2.  **Sandboxed Read-Only SQL**: Only a single DuckDB `SELECT` statement is
     allowed (CTEs via `WITH ... SELECT ...` and `FROM Events SELECT ...` syntax
     are supported). DDL/DML statements (`COPY`, `SET`, `ATTACH`, etc.) and
@@ -143,10 +149,11 @@ populated for a given event, its value in that row is `NULL`.
 -   `hlo_op` (`VARCHAR`): XLA HLO operation name (`DisplayName`, falling back to
     the raw `XEvent` `Name` when no display name is set, on TPU `"XLA Ops"`,
     `"Sparse Core Ops"`, and `"TEC 0"`..`"TEC 15"`, or innermost HLO op on GPU).
--   `hlo_module` (`VARCHAR`): HLO module name (formatted as
-    `<module_name>(<program_id>)`).
+-   `hlo_module` (`VARCHAR`): HLO module name. TPU traces use
+    `<module_name>(<program_id>)`. GPU traces use the bare module name without
+    `(<program_id>)`.
 -   `hlo_fingerprint` (`UBIGINT`): 64-bit fingerprint of the HLO instruction's
-    canonical text representation.
+    canonical text representation. Matches `HloOpMeta.op_fingerprint`.
 -   `tf_op_name` (`VARCHAR`): Framework-level operation name (for example, JAX
     or TensorFlow op scope).
 -   `tf_op_type` (`VARCHAR`): Framework-level operation type.
@@ -183,17 +190,113 @@ populated for a given event, its value in that row is `NULL`.
 
 --------------------------------------------------------------------------------
 
-## 4. SQL Query Examples
+## 4. `HloOpMeta` Table Schema
+
+Each row in `HloOpMeta` describes one HLO instruction from the trace's HLO
+metadata. All 25 columns below are always present and nullable (run example 8
+for exact column order).
+
+### Identity & Text Columns
+
+-   `module_name` (`VARCHAR`): HLO module name formatted as
+    `<module_name>(<program_id>)`.
+-   `module_id` (`UBIGINT`): Numeric program ID.
+-   `op_fingerprint` (`UBIGINT`): 64-bit instruction fingerprint (matches
+    `Events.hlo_fingerprint`). Not unique per op; never join on it alone.
+-   `op_name` (`VARCHAR`): HLO instruction name.
+-   `dedup_op_name` (`VARCHAR`): Deduplicated HLO instruction name.
+-   `op_fulltext` (`VARCHAR`): Full HLO instruction text, truncated at
+    10,000,000 bytes with `" [...]"`.
+
+### Framework & Category Columns
+
+-   `tf_op_name` (`VARCHAR`): Framework-level operation name.
+-   `tf_op_type` (`VARCHAR`): Framework-level operation type.
+-   `source_line` (`VARCHAR`): Source file and line number (`file.py:line`).
+-   `op_category` (`VARCHAR`): HLO operation category (for example,
+    `loop fusion`, `convolution`, `all-reduce`, or `non-fusion elementwise`).
+
+### Cost Columns
+
+All 11 cost columns are `NULL` on TPU and CPU traces. On GPU traces, the first 7
+below can be set; the 4 `cmem_*` and `vmem_*` columns stay `NULL`.
+
+-   `flops` (`UBIGINT`): Estimated FLOPs.
+-   `device_flops` (`UBIGINT`): Estimated device FLOPs.
+-   `bytes_accessed` (`UBIGINT`): Estimated bytes accessed.
+-   `hbm_bytes_read` / `hbm_bytes_write` (`UBIGINT`): Estimated HBM bytes read
+    and written (`NULL` when 0 or when the cost analysis does not report them).
+-   `computational_primitive_bitwidth` (`UINTEGER`): Bitwidth of the
+    computational primitive.
+-   `input_bitwidths` (`UINTEGER[]`): Input operand bitwidths (`NULL` when
+    empty).
+-   `cmem_bytes_read` / `cmem_bytes_write` / `vmem_bytes_read` /
+    `vmem_bytes_write` (`UBIGINT`): Always `NULL`.
+
+### Shape & Backend Columns
+
+-   `precision_bits` (`UINTEGER`): Bit width of the output element type (for
+    example, 32 for `f32`), rounded up to 8 for sub-byte types (such as `s4`,
+    `u4`, and `pred`); `0` when the output is not an array.
+-   `input_shapes` (`VARCHAR[]`): Input operand shapes (`NULL` when the op has
+    no operands).
+-   `output_shapes` (`VARCHAR[]`): Output tensor shape as a 1-element list.
+-   `backend_config` (`VARCHAR`): Serialized compiler backend configuration.
+
+--------------------------------------------------------------------------------
+
+## 5. `PerfCounter` Table Schema
+
+Each row in `PerfCounter` is one raw timestamped counter sample. All 8 columns
+below are always present and nullable (listed in export order).
+
+-   **Different from `xprof get_perf_counters`**: `PerfCounter` holds counters
+    sampled over time, such as power and temperature. `xprof get_perf_counters`
+    reads hardware performance counters, which are a different data source, so
+    it does not summarize this view. For a summary, use example 7 below.
+-   **No `value` column**: At most one of `double_value`, `uint64_value`, or
+    `int64_value` is set per row. Example 7 below combines them. Integers
+    outside [-2^53, 2^53] can lose precision as `DOUBLE`, so read `uint64_value`
+    or `int64_value` directly when exact values matter.
+
+### `PerfCounter` Columns (Export Order)
+
+-   `device` (`VARCHAR`): Device identifier: `"cpu"` for the host (note that
+    `Events.device` uses `"cpu:0"`), `"gpu:<id>"`, or the TPU plane name without
+    `"/device:"` (for example, `"TPU:0"`).
+-   `counter_name` (`VARCHAR`): Counter name.
+-   `timestamp_ns` (`BIGINT`): Signed interval start timestamp in nanoseconds
+    (unlike `Events.start_ns`, which is `UBIGINT`).
+-   `self_time_ns` (`DOUBLE`): Interval duration in nanoseconds (`0.0` for
+    instant samples).
+-   `double_value` (`DOUBLE`): Floating-point counter value (`NULL` if another
+    value type is used).
+-   `uint64_value` (`UBIGINT`): Unsigned 64-bit counter value (`NULL` if another
+    value type is used).
+-   `int64_value` (`BIGINT`): Signed 64-bit counter value (`NULL` if another
+    value type is used).
+-   `unit` (`VARCHAR`): Counter unit or metric name (for example, `power` or
+    `temperature`; may be `""`). Populated on CPU, GPU, and TPU traces.
+
+--------------------------------------------------------------------------------
+
+## 6. SQL Query Examples
 
 Before writing SQL, try the ready-made subcommands. They sum the right column
 for one device and category:
 
 -   `xprof events_db_info <trace>` lists the devices and categories of the
-    trace, with event counts, self time and time ranges. Copy `device` and
-    `category` values from it.
+    trace, with event counts, self time, and time ranges. Copy `device` and
+    `category` values from it. On local traces, `tables` always lists
+    `["Events", "HloOpMeta", "PerfCounter"]`; run `SELECT COUNT(*)` to check
+    whether a view has rows.
 -   `xprof events_db_top_ops <trace> [--device=TPU:0] [--category="XLA Ops"]
-    [--order_by=self|inclusive] [--limit=20]` lists the ops with the most self
-    time on one device and category.
+    [--order_by=self|inclusive] [--limit=20] [--with_hlo_meta]` lists the ops
+    with the most self time on one device and category. Pass `--with_hlo_meta`
+    to add `op_category` from `HloOpMeta`.
+-   On GPU traces, pass `--device=gpu:0 --category=device`. `--with_hlo_meta`
+    then returns `op_category: ""`, because GPU `hlo_module` values have no
+    `(<program_id>)`. Use example 6 below instead.
 
 ### 1. Top 10 HLO Operations by Device Time per Core
 
@@ -275,9 +378,154 @@ xprof query_events_db <logdir> --query="
 "
 ```
 
+### 5. Join `Events` with `HloOpMeta` (TPU)
+
+Aggregate `Events` first and deduplicate `HloOpMeta` by
+`(module_name, op_name)`:
+
+```bash
+xprof query_events_db <logdir> --query="
+  WITH Ops AS (
+    SELECT
+      hlo_module,
+      hlo_op,
+      COUNT(*) AS occurrences,
+      SUM(self_time_ns) / 1000.0 AS total_time_us
+    FROM Events
+    WHERE device = 'TPU:0'
+      AND category = 'XLA Ops'
+      AND hlo_op != ''
+    GROUP BY hlo_module, hlo_op
+  ),
+  Meta AS (
+    SELECT
+      module_name,
+      op_name,
+      op_category,
+      tf_op_type
+    FROM HloOpMeta
+    QUALIFY
+      ROW_NUMBER() OVER (
+        PARTITION BY module_name, op_name
+        ORDER BY module_id, op_fingerprint
+      ) = 1
+  )
+  SELECT
+    Ops.hlo_module,
+    Ops.hlo_op,
+    Meta.op_category,
+    Meta.tf_op_type,
+    Ops.occurrences,
+    Ops.total_time_us
+  FROM Ops
+  LEFT JOIN Meta
+    ON Meta.module_name = Ops.hlo_module
+    AND Meta.op_name = Ops.hlo_op
+  ORDER BY Ops.total_time_us DESC
+  LIMIT 10
+"
+```
+
+### 6. Join `Events` with `HloOpMeta` (GPU)
+
+On GPU traces, `Events.hlo_module` omits `(<program_id>)`. Join deduplicated
+`HloOpMeta` on `(op_fingerprint, op_name)` instead, and skip rows where
+`hlo_fingerprint` is `NULL` or `0`. Never join on `op_fingerprint` alone:
+
+```bash
+xprof query_events_db <logdir> --query="
+  WITH Ops AS (
+    SELECT
+      hlo_fingerprint,
+      hlo_op,
+      COUNT(*) AS occurrences,
+      SUM(self_time_ns) / 1000.0 AS total_time_us
+    FROM Events
+    WHERE device = 'gpu:0'
+      AND category = 'device'
+      AND hlo_fingerprint != 0
+      AND hlo_op != ''
+    GROUP BY hlo_fingerprint, hlo_op
+  ),
+  Meta AS (
+    SELECT
+      op_fingerprint,
+      op_name,
+      op_category,
+      flops,
+      bytes_accessed
+    FROM HloOpMeta
+    QUALIFY
+      ROW_NUMBER() OVER (
+        PARTITION BY op_fingerprint, op_name
+        ORDER BY module_id, module_name
+      ) = 1
+  )
+  SELECT
+    CAST(Ops.hlo_fingerprint AS VARCHAR) AS hlo_fingerprint,
+    Ops.hlo_op,
+    Meta.op_category,
+    Meta.flops,
+    Meta.bytes_accessed,
+    Ops.occurrences,
+    Ops.total_time_us
+  FROM Ops
+  LEFT JOIN Meta
+    ON Meta.op_fingerprint = Ops.hlo_fingerprint
+    AND Meta.op_name = Ops.hlo_op
+  ORDER BY Ops.total_time_us DESC
+  LIMIT 10
+"
+```
+
+### 7. Summarize `PerfCounter` Samples
+
+```bash
+xprof query_events_db <logdir> --query="
+  WITH CounterSamples AS (
+    SELECT
+      device,
+      counter_name,
+      unit,
+      COALESCE(
+        double_value,
+        CAST(uint64_value AS DOUBLE),
+        CAST(int64_value AS DOUBLE)
+      ) AS val
+    FROM PerfCounter
+  )
+  SELECT
+    device,
+    counter_name,
+    unit,
+    COUNT(val) AS samples,
+    MIN(val) AS min_val,
+    AVG(val) AS avg_val,
+    MAX(val) AS max_val
+  FROM CounterSamples
+  GROUP BY device, counter_name, unit
+  ORDER BY device, counter_name, unit
+  LIMIT 20
+"
+```
+
+### 8. Inspect Columns and Types Dynamically
+
+```bash
+xprof query_events_db <logdir> --query="
+  SELECT column_name, data_type
+  FROM information_schema.columns
+  WHERE table_name = 'HloOpMeta'
+  ORDER BY ordinal_position
+"
+```
+
+Replace `'HloOpMeta'` with `'Events'` or `'PerfCounter'` to inspect the other
+views.
+
 --------------------------------------------------------------------------------
 
-## 5. Analytical Advice
+## 7. Analytical Advice
 
 1.  **Filter `category = 'XLA Ops'` for Low-Level Device Ops**: TPU device
     planes contain multiple timeline lines (`"Steps"`, `"XLA Modules"`,
@@ -320,3 +568,14 @@ xprof query_events_db <logdir> --query="
     `xprof analyze_async_overlap <trace> --backend=events_db`, which pairs
     `<op>-start.N` with `<op>-done.N` first-in, first-out per device and
     measures compute coverage in one query.
+8.  **64-Bit `UBIGINT` IDs and `jq`**: `HloOpMeta.module_id`,
+    `HloOpMeta.op_fingerprint`, and `Events.hlo_fingerprint` can exceed 2^53
+    (and 2^63). `jq` can round large JSON integers when reading query output. Do
+    joins on these columns in SQL, not on values read back from JSON, and
+    `CAST(... AS VARCHAR)` when selecting them.
+9.  **Never `SELECT *` from `HloOpMeta`**: `op_fulltext` can be up to 10,000,000
+    bytes per row. Always select the specific columns you need, or truncate with
+    `LEFT(op_fulltext, 200)`.
+10. **Empty Views Return `[]` for Row Queries**: Row queries against an empty
+    view return an empty array (`[]`), not a missing-table error. Aggregate
+    queries such as `SELECT COUNT(*)` still return one row.

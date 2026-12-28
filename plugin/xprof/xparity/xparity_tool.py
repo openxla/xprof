@@ -294,9 +294,12 @@ def verify_numerical_parity(
       output element to match the reference bit for bit; "row_rel_l2" requires
       whole-output relative L2 error <= `rel_l2_tol` and every row (last
       dimension) within `row_factor * rel_l2_tol`, for intentionally lossy
-      kernels such as FP8/FP4 dequantization; "sqnr" requires the
-      signal-to-quantization-noise ratio of every floating-point output to meet
-      `min_sqnr_db` and, with `sqnr_strict`, the anti-cheat checks.
+      kernels such as FP8/FP4 dequantization, and integer or boolean outputs to
+      equal the reference exactly, with the same dtype (an output that is within
+      the relative L2 bounds but has different values fails with reason
+      "discrete_mismatch"); "sqnr" requires the signal-to-quantization-noise
+      ratio of every floating-point output to meet `min_sqnr_db` and, with
+      `sqnr_strict`, the anti-cheat checks.
     contract_by_leaf: Per-leaf contract overrides for pytree outputs, keyed by
       JAX key path, as a mapping or a dict literal string (e.g. "{'[1]':
       'ulp'}").

@@ -1627,6 +1627,51 @@ def _sqnr_passed(
   return bool(report["passed"])
 
 
+def _compare_row_rel_l2_leaf(
+    actual: Any,
+    expected: Any,
+    act_np: np.ndarray,
+    exp_np: np.ndarray,
+    row_l2_gate: tuple[float, float, float],
+) -> rel_l2.RowRelL2Comparison:
+  """Returns the CONTRACT_ROW_REL_L2 verdict of one output.
+
+  A float output passes on relative L2 error alone. An integer or boolean
+  output must also equal the reference, as under CONTRACT_SQNR: a small
+  relative L2 error does not make a wrong index or a flipped mask correct.
+  `compare_row_rel_l2` already fails a dtype mismatch.
+
+  Args:
+    actual: The candidate output as returned by the kernel. Its dtype name
+      decides the dtype check, so a PyTorch bfloat16 tensor stays bfloat16.
+    expected: The reference output as returned by the kernel.
+    act_np: `actual` as a host array.
+    exp_np: `expected` as a host array.
+    row_l2_gate: (rel_l2_tol, row_factor, row_norm_floor).
+  """
+  tol, factor, floor = row_l2_gate
+  comparison = rel_l2.compare_row_rel_l2(
+      actual, expected, tol=tol, row_factor=factor, row_norm_floor=floor
+  )
+  discrete = _is_discrete_array(act_np) or _is_discrete_array(exp_np)
+  if not comparison.passed or not discrete:
+    return comparison
+  mismatches = int(np.count_nonzero(act_np != exp_np))
+  if not mismatches:
+    return comparison
+  return dataclasses.replace(
+      comparison,
+      passed=False,
+      reason=rel_l2.REASON_DISCRETE_MISMATCH,
+      message=(
+          "FAILED: discrete output differs from the reference in"
+          f" {mismatches} of {exp_np.size} elements (relative L2 error"
+          f" {comparison.rel_l2:.3e}); integer and boolean outputs must"
+          " match exactly."
+      ),
+  )
+
+
 class _SqnrInputs:
   """The kernel inputs of one batch call, copied to the host on demand.
 
@@ -2233,13 +2278,8 @@ def _execute_single_batch(
   if contract == CONTRACT_ROW_REL_L2:
     if row_l2_gate is None:
       raise ValueError(f"Contract {CONTRACT_ROW_REL_L2!r} needs rel_l2_tol.")
-    tol, factor, floor = row_l2_gate
-    row_cmp = rel_l2.compare_row_rel_l2(
-        raw_cand,
-        raw_ref,
-        tol=tol,
-        row_factor=factor,
-        row_norm_floor=floor,
+    row_cmp = _compare_row_rel_l2_leaf(
+        raw_cand, raw_ref, out_cand, out_ref, row_l2_gate
     )
     passed = row_cmp.passed
 
@@ -2812,18 +2852,19 @@ def validate_kernels(
       L2 error is at most `rel_l2_tol` and every row (last dimension) is within
       `row_factor * rel_l2_tol`, rows being measured against max(row norm,
       `row_norm_floor` * mean row norm); NaN or Inf, or a dtype mismatch, fails.
-      Complex outputs use |z| norms, so both parts count. Use it for kernels
-      whose arithmetic is intentionally lossy (FP8/FP4 dequantization, different
-      accumulation order), where a few-ULP gate is too strict. ULP statistics
-      are still reported but do not decide the verdict. CONTRACT_SQNR ("sqnr")
-      passes when every floating-point output meets the SQNR floor of
-      `sqnr_config` and, under a strict policy, the anti-cheat checks; see
-      `sqnr_config`. A discrete output must equal the reference, with the same
-      dtype. Use it for lossy kernels whose error is best stated as a noise
-      ratio in dB. Under CONTRACT_SQNR, the NaN and Inf counts and the ULP
-      figures of a float output of an integer or boolean run use the output
-      dtype. If the ULP code does not support that dtype (for example
-      float8_e8m0fnu), the ULP figures are in float32 units. Under every
+      A discrete (integer or boolean) output must equal the reference, with the
+      same dtype, as under CONTRACT_SQNR. Complex outputs use |z| norms, so both
+      parts count. Use it for kernels whose arithmetic is intentionally lossy
+      (FP8/FP4 dequantization, different accumulation order), where a few-ULP
+      gate is too strict. ULP statistics are still reported but do not decide
+      the verdict. CONTRACT_SQNR ("sqnr") passes when every floating-point
+      output meets the SQNR floor of `sqnr_config` and, under a strict policy,
+      the anti-cheat checks; see `sqnr_config`. A discrete output must equal the
+      reference, with the same dtype. Use it for lossy kernels whose error is
+      best stated as a noise ratio in dB. Under CONTRACT_SQNR, the NaN and Inf
+      counts and the ULP figures of a float output of an integer or boolean run
+      use the output dtype. If the ULP code does not support that dtype (for
+      example float8_e8m0fnu), the ULP figures are in float32 units. Under every
       contract, complex outputs are read as (real, imag) pairs along a new
       trailing axis of size 2, so the ULP gates compare both parts and the
       diagnostic indexes have one more axis. The NaN and Inf counts of a complex
@@ -3499,7 +3540,8 @@ def validate_arrays(
     contract: CONTRACT_ULP (default) or CONTRACT_BITWISE. Under CONTRACT_BITWISE
       `passed` is True only when both arrays have the same dtype and every
       element has the same bit pattern. Under CONTRACT_ROW_REL_L2 `passed` comes
-      from `rel_l2.compare_row_rel_l2`, reported in `row_rel_l2`. Under
+      from `rel_l2.compare_row_rel_l2`, reported in `row_rel_l2`, and integer or
+      boolean arrays must also be equal, with the same dtype. Under
       CONTRACT_SQNR `passed` comes from the SQNR report in `sqnr`. Under
       CONTRACT_SQNR, the NaN and Inf counts and the ULP figures of float arrays
       with an integer or boolean `dtype_str` use the array dtype. If the ULP
@@ -3525,19 +3567,19 @@ def validate_arrays(
     finite subset, rather than a sentinel magnitude.
   """
   _check_contract(contract)
+  act_np, act_dtype_name = rel_l2.as_host_array(actual)
+  exp_np, exp_dtype_name = rel_l2.as_host_array(expected)
   row_cmp = None
   if contract == CONTRACT_ROW_REL_L2:
     if rel_l2_tol is None:
       raise ValueError(f"Contract {CONTRACT_ROW_REL_L2!r} requires rel_l2_tol.")
-    row_cmp = rel_l2.compare_row_rel_l2(
+    row_cmp = _compare_row_rel_l2_leaf(
         actual,
         expected,
-        tol=rel_l2_tol,
-        row_factor=row_factor,
-        row_norm_floor=row_norm_floor,
+        act_np,
+        exp_np,
+        (rel_l2_tol, row_factor, row_norm_floor),
     )
-  act_np, act_dtype_name = rel_l2.as_host_array(actual)
-  exp_np, exp_dtype_name = rel_l2.as_host_array(expected)
   canonical = resolve_canonical_dtype(dtype_str)
   recommended_ulp, hard_ceiling = get_contract(canonical)
 

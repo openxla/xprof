@@ -20,8 +20,11 @@ _RULES = (
         " same wall time again."
     ),
     (
-        "Join HloOpMeta on hlo_module = module_name AND hlo_op = op_name;"
-        " op_fingerprint is not unique per op."
+        "Join HloOpMeta on hlo_module = module_name AND hlo_op = op_name. If"
+        " hlo_module has no (<program_id>) suffix, as on GPU, join"
+        " deduplicated HloOpMeta on hlo_fingerprint = op_fingerprint AND"
+        " hlo_op = op_name, skipping 0 or NULL hlo_fingerprint."
+        " op_fingerprint alone is not unique per op."
     ),
 )
 
@@ -57,6 +60,8 @@ def events_db_info(
   tables = ["Events"]
   if events_db_sql.HLO_META_TABLE:
     tables.append(events_db_sql.HLO_META_TABLE)
+  if events_db_sql.PERF_COUNTER_TABLE:
+    tables.append(events_db_sql.PERF_COUNTER_TABLE)
   result: dict[str, Any] = {"session_id": str(session_id)}
   result.update(source)
   result.update(

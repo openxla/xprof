@@ -437,6 +437,28 @@ py_test(
 )
 
 py_test(
+    name = "oss_events_db_sql_test",
+    srcs = ["oss_events_db_sql_test.py"],
+    data = [
+        "//xprof:demo_traces",
+        "@org_xprof//xprof/convert/events_db/python:test_data/hlo_ops.xplane.pb",
+        "@org_xprof//xprof/convert/events_db/python:test_data/perf_counters.xplane.pb",
+        "@org_xprof//xprof/convert/events_db/python:test_data/test.xplane.pb",
+    ],
+    # type_checking = True,
+    deps = [
+        "//plugin/xprof/cli/internal:decorators",
+        "//plugin/xprof/cli/internal/oss:events_db_sql",
+        "//plugin/xprof/cli/tools:events_db_info_tool",
+        "//plugin/xprof/cli/tools:events_db_top_ops_tool",
+        "@absl_py//absl/testing:absltest",
+        "@absl_py//absl/testing:parameterized",
+        "@pypi//duckdb",
+        "@rules_python//python/runfiles",
+    ],
+)
+
+py_test(
     name = "kernel_utilization_utils_test",
     srcs = ["kernel_utilization_utils_test.py"],
     # type_checking = True,

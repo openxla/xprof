@@ -932,6 +932,125 @@ class NumericalGeneratorTest(parameterized.TestCase):
           ),
       )
 
+  @parameterized.parameters(
+      ("float32", (8, 256)),
+      ("bfloat16", (8, 256)),
+      ("fp8_e4m3", (8, 256)),
+      ("float32", (8, 255)),
+      ("int32", (8, 256)),
+  )
+  def test_same_shape_args_differ_in_every_regime(
+      self, dtype_str: str, shape: tuple[int, ...]
+  ):
+    suite = numerical_generator.generate_test_suite(
+        [shape, shape, shape], dtype_str=dtype_str, tier="deep_fuzzing"
+    )
+    for batch in suite:
+      x, y, z = (np.asarray(a) for a in batch["args"])
+      with self.subTest(batch=batch["name"]):
+        self.assertFalse(np.array_equal(x, y))
+        self.assertFalse(np.array_equal(y, z))
+        self.assertFalse(np.array_equal(x, z))
+
+  @parameterized.parameters("float32", "bfloat16", "int32", "bool")
+  def test_first_arg_matches_single_arg_suite(self, dtype_str: str):
+    shape = (256,) if dtype_str == "bool" else (8, 256)
+    single = numerical_generator.generate_test_suite(
+        shape, dtype_str=dtype_str, tier="presubmit"
+    )
+    multi = numerical_generator.generate_test_suite(
+        [shape, shape], dtype_str=dtype_str, tier="presubmit"
+    )
+    self.assertEqual([b["name"] for b in single], [b["name"] for b in multi])
+    for one, two in zip(single, multi, strict=True):
+      with self.subTest(batch=one["name"]):
+        np.testing.assert_array_equal(one["args"][0], two["args"][0])
+
+  @parameterized.parameters(
+      "float32", "bfloat16", "float16", "fp8_e4m3", "fp8_e5m2"
+  )
+  def test_seeded_cancellation_pairs_still_cancel(self, dtype_str: str):
+    default = np.asarray(
+        numerical_generator.generate_cancellation_tensor((8, 256), dtype_str),
+        dtype=np.float32,
+    )
+    seeded = np.asarray(
+        numerical_generator.generate_cancellation_tensor(
+            (8, 256), dtype_str, seed=7
+        ),
+        dtype=np.float32,
+    )
+    default_residual = default[:, 0::2] + default[:, 1::2]
+    seeded_residual = seeded[:, 0::2] + seeded[:, 1::2]
+    self.assertFalse(np.array_equal(default, seeded))
+    # Every pair keeps one small positive residual, as in the default pattern.
+    self.assertTrue(np.all(default_residual > 0))
+    self.assertTrue(np.all(seeded_residual > 0))
+    np.testing.assert_allclose(
+        seeded_residual, seeded_residual[0, 0], rtol=1e-3
+    )
+    # Both orders occur, the two elements of every pair have opposite signs,
+    # and every magnitude stays within the default one.
+    self.assertTrue(np.all(seeded[:, 0::2] * seeded[:, 1::2] < 0))
+    self.assertTrue(np.any(seeded[:, 0::2] < 0) and np.any(seeded[:, 0::2] > 0))
+    self.assertLessEqual(
+        float(np.max(np.abs(seeded[:, 0::2]))), float(default[0, 0])
+    )
+
+  @parameterized.named_parameters(
+      ("above_magnitude", "float32", 2000.0),
+      ("nan", "float32", float("nan")),
+      ("underflows_to_zero", "fp8_e4m3", 43.9995),
+  )
+  def test_seeded_cancellation_rejects_bad_epsilon(
+      self, dtype_str: str, epsilon: float
+  ):
+    with self.assertRaisesRegex(ValueError, "not below the pair magnitude"):
+      numerical_generator.generate_cancellation_tensor(
+          (8, 256), dtype_str, epsilon=epsilon, seed=7
+      )
+
+  def test_bool_suite_random_masks_differ_and_structured_masks_match(self):
+    suite_1d = numerical_generator.generate_test_suite(
+        [(256,), (256,)], dtype_str="bool", tier="presubmit"
+    )
+    differs_1d = {
+        b["name"]: not np.array_equal(b["args"][0], b["args"][1])
+        for b in suite_1d
+    }
+    suite_2d = numerical_generator.generate_test_suite(
+        [(16, 16), (16, 16)], dtype_str="bool", tier="presubmit"
+    )
+    causal_2d = next(b for b in suite_2d if b["name"] == "causal_masks")
+    self.assertEqual(
+        {
+            "causal_masks": True,
+            "bernoulli_density_10pct": True,
+            "bernoulli_density_50pct": True,
+            "bernoulli_density_90pct": True,
+            "padding_masks": False,
+        },
+        differs_1d,
+    )
+    np.testing.assert_array_equal(causal_2d["args"][0], causal_2d["args"][1])
+
+  @parameterized.parameters(1, 4, 5, 9)
+  def test_rotated_boundary_probes_keep_positions(self, rotation: int):
+    default = np.asarray(
+        numerical_generator.generate_boundary_probe_tensor((16, 256), "float32")
+    ).ravel()
+    rotated = np.asarray(
+        numerical_generator.generate_boundary_probe_tensor(
+            (16, 256), "float32", rotation=rotation
+        )
+    ).ravel()
+    probe_offsets = np.arange(default.size) % (5 * 128) < 5
+    self.assertFalse(np.array_equal(default, rotated))
+    np.testing.assert_array_equal(rotated[~probe_offsets], 0.0)
+    self.assertCountEqual(
+        np.abs(default[:5]).tolist(), np.abs(rotated[:5]).tolist()
+    )
+
   def test_cancellation_dynamic_ulp_floor(self):
     """Verifies cancellation generator raises sub-ULP epsilon to at least 2 ULP."""
     # In bfloat16, at magnitude 1000.0, 1 ULP is 4.0.

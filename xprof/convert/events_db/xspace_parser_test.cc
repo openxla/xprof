@@ -18,6 +18,7 @@ limitations under the License.
 #include <memory>
 #include <optional>
 #include <string>
+#include <tuple>
 #include <vector>
 
 #include <gmock/gmock.h>
@@ -49,7 +50,9 @@ namespace {
 
 using ::absl_testing::IsOkAndHolds;
 using ::absl_testing::StatusIs;
+using ::testing::ElementsAre;
 using ::testing::Eq;
+using ::testing::FieldsAre;
 using ::testing::IsEmpty;
 using ::testing::Optional;
 using ::testing::UnorderedElementsAre;
@@ -1337,6 +1340,200 @@ TEST(XSpaceParserTest, ParsesTpuNonCoreChipPlanesWithParallelExecutor) {
   EXPECT_THAT(devices,
               UnorderedElementsAre("TPU:0", "#Chip0 HBM 0", "#Chip1 HBM 0",
                                    "#Chip2 HBM 0", "#Chip3 HBM 0"));
+}
+
+void AddSingleEventPlane(tensorflow::profiler::XSpace& xspace,
+                         absl::string_view plane_name, int64_t line_id,
+                         absl::string_view line_name,
+                         absl::string_view event_name, int64_t timestamp_ns,
+                         int64_t duration_ns) {
+  tensorflow::profiler::XPlane* plane = xspace.add_planes();
+  plane->set_name(plane_name);
+  tsl::profiler::XPlaneBuilder builder(plane);
+  tsl::profiler::XLineBuilder line = builder.GetOrCreateLine(line_id);
+  line.SetName(line_name);
+  tsl::profiler::XEventBuilder event =
+      line.AddEvent(*builder.GetOrCreateEventMetadata(event_name));
+  event.SetTimestampNs(timestamp_ns);
+  event.SetDurationNs(duration_ns);
+}
+
+TEST(XSpaceParserTest, ParsesExtraCustomPlaneNames) {
+  tensorflow::profiler::XSpace xspace;
+  AddSingleEventPlane(xspace, tsl::profiler::kHostThreadsPlaneName, 1,
+                      "MainThread", "host_op", 100, 50);
+  AddSingleEventPlane(xspace, "/device:TPU:0",
+                      internal::TpuComponent::kTensorCore, "Tensor Core",
+                      "tpu_op", 200, 100);
+
+  tensorflow::profiler::XPlane* extra_plane = xspace.add_planes();
+  extra_plane->set_name("/other:device0");
+  tsl::profiler::XPlaneBuilder extra_builder(extra_plane);
+  tsl::profiler::XLineBuilder extra_line = extra_builder.GetOrCreateLine(7);
+  extra_line.SetName("Worker Queue");
+  tsl::profiler::XEventBuilder extra_event =
+      extra_line.AddEvent(*extra_builder.GetOrCreateEventMetadata("run_layer"));
+  extra_event.SetTimestampNs(300);
+  extra_event.SetDurationNs(150);
+  extra_event.AddStatValue(
+      *extra_builder.GetOrCreateStatMetadata(
+          tsl::profiler::GetStatTypeStr(tsl::profiler::StatType::kFlops)),
+      int64_t{4096});
+  extra_event.AddStatValue(*extra_builder.GetOrCreateStatMetadata("bytes"),
+                           int64_t{256});
+
+  AddSingleEventPlane(xspace, "/other:ignored", 2, "Unused", "skip_op", 500,
+                      10);
+
+  Schema empty_schema;
+  const internal::FieldIndices empty_indices(empty_schema);
+  std::vector<Record> default_records;
+  const XSpaceParseOptions empty_options{};
+  EXPECT_THAT(ParseXSpace(
+                  xspace, {}, empty_schema,
+                  [&](Record& record) -> absl::StatusOr<StepControl> {
+                    default_records.push_back(record);
+                    return StepControl::kContinue;
+                  },
+                  /*hlo_module_map=*/std::nullopt, empty_options,
+                  tensorflow::profiler::InlineExecutorFactory),
+              IsOkAndHolds(Eq(ParseStatus::kComplete)));
+  ASSERT_EQ(default_records.size(), 2);
+  EXPECT_EQ(default_records[0][empty_indices.device], "cpu:0");
+  EXPECT_EQ(default_records[0][empty_indices.kernel_name], "host_op");
+  EXPECT_EQ(default_records[1][empty_indices.device], "TPU:0");
+  EXPECT_EQ(default_records[1][empty_indices.kernel_name], "tpu_op");
+
+  Schema schema;
+  const internal::FieldIndices indices(schema);
+  std::vector<Record> records;
+  XSpaceParseOptions options;
+  options.extra_custom_plane_names = {"/other:device0", "/other:missing"};
+  EXPECT_THAT(ParseXSpace(
+                  xspace, {}, schema,
+                  [&](Record& record) -> absl::StatusOr<StepControl> {
+                    records.push_back(record);
+                    return StepControl::kContinue;
+                  },
+                  /*hlo_module_map=*/std::nullopt, options,
+                  tensorflow::profiler::InlineExecutorFactory),
+              IsOkAndHolds(Eq(ParseStatus::kComplete)));
+  ASSERT_EQ(records.size(), 3);
+
+  EXPECT_EQ(records[0][indices.device], "cpu:0");
+  EXPECT_EQ(records[0][indices.kernel_name], "host_op");
+
+  EXPECT_EQ(records[1][indices.device], "/other:device0");
+  EXPECT_EQ(records[1][indices.category], "Worker Queue");
+  EXPECT_EQ(records[1][indices.kernel_name], "run_layer");
+  EXPECT_EQ(records[1][indices.stream_id], 7);
+  EXPECT_EQ(records[1][indices.start_ns], 300);
+  EXPECT_EQ(records[1][indices.end_ns], 450);
+  EXPECT_EQ(records[1][indices.self_time_ns], 150);
+  EXPECT_EQ(records[1][indices.flops], 4096);
+  EXPECT_EQ(records[1][indices.trace_args], "bytes=256");
+
+  EXPECT_EQ(records[2][indices.device], "TPU:0");
+  EXPECT_EQ(records[2][indices.kernel_name], "tpu_op");
+}
+
+TEST(XSpaceParserTest, ExtraCustomPlaneNamesDeduplicatesAndOverridesBuiltin) {
+  tensorflow::profiler::XSpace xspace;
+  AddSingleEventPlane(xspace, "/other:device0", 1, "Lane", "extra_op", 100, 50);
+  AddSingleEventPlane(xspace, "/device:CUSTOM:User Trace", 2, "Ring",
+                      "custom_op", 200, 50);
+  AddSingleEventPlane(xspace, "/device:TPU:0",
+                      internal::TpuComponent::kTensorCore, "Tensor Core",
+                      "tpu_op", 300, 50);
+  AddSingleEventPlane(xspace, tsl::profiler::kHostThreadsPlaneName, 4,
+                      "MainThread", "host_op", 400, 50);
+  AddSingleEventPlane(xspace, "/other:shared", 5, "Lane A", "shared_first", 500,
+                      50);
+  AddSingleEventPlane(xspace, "/other:shared", 6, "Lane B", "shared_second",
+                      600, 50);
+
+  XSpaceParseOptions options;
+  options.extra_custom_plane_names = {
+      "/other:device0",
+      "/other:device0",
+      "/device:CUSTOM:User Trace",
+      "/device:TPU:0",
+      std::string(tsl::profiler::kHostThreadsPlaneName),
+      "/other:shared",
+  };
+
+  Schema schema;
+  const internal::FieldIndices indices(schema);
+  std::vector<std::tuple<std::string, std::string, std::string>> events;
+  EXPECT_THAT(ParseXSpace(
+                  xspace, {}, schema,
+                  [&](Record& record) -> absl::StatusOr<StepControl> {
+                    events.emplace_back(record[indices.device],
+                                        record[indices.category],
+                                        record[indices.kernel_name]);
+                    return StepControl::kContinue;
+                  },
+                  /*hlo_module_map=*/std::nullopt, options,
+                  tensorflow::profiler::InlineExecutorFactory),
+              IsOkAndHolds(Eq(ParseStatus::kComplete)));
+  EXPECT_THAT(
+      events,
+      ElementsAre(FieldsAre("/other:device0", "Lane", "extra_op"),
+                  FieldsAre("/device:CUSTOM:User Trace", "Ring", "custom_op"),
+                  FieldsAre("/device:TPU:0", "Tensor Core", "tpu_op"),
+                  FieldsAre(std::string(tsl::profiler::kHostThreadsPlaneName),
+                            "MainThread", "host_op"),
+                  FieldsAre("/other:shared", "Lane A", "shared_first"),
+                  FieldsAre("/other:shared", "Lane B", "shared_second")));
+}
+
+TEST(XSpaceParserTest, ExtraCustomPlaneNamesOrderingAndDefaultExecutor) {
+  tensorflow::profiler::XSpace xspace;
+  AddSingleEventPlane(xspace, "Custom Device A", 1, "Lane", "extra_a", 100, 50);
+  AddSingleEventPlane(xspace, "/device:CUSTOM:First", 2, "Lane", "builtin_1",
+                      200, 50);
+  AddSingleEventPlane(xspace, "/other:device_b", 3, "Lane", "extra_b", 300, 50);
+  AddSingleEventPlane(xspace, "/device:CUSTOM:Second", 4, "Lane", "builtin_2",
+                      400, 50);
+
+  // Reverse the order relative to `xspace.planes()` to confirm emission follows
+  // `xspace.planes()` order rather than `extra_custom_plane_names` order.
+  XSpaceParseOptions options;
+  options.extra_custom_plane_names = {"/other:device_b", "Custom Device A"};
+
+  Schema inline_schema;
+  const internal::FieldIndices inline_indices(inline_schema);
+  std::vector<std::string> inline_devices;
+  EXPECT_THAT(ParseXSpace(
+                  xspace, {}, inline_schema,
+                  [&](Record& record) -> absl::StatusOr<StepControl> {
+                    inline_devices.push_back(record[inline_indices.device]);
+                    return StepControl::kContinue;
+                  },
+                  /*hlo_module_map=*/std::nullopt, options,
+                  tensorflow::profiler::InlineExecutorFactory),
+              IsOkAndHolds(Eq(ParseStatus::kComplete)));
+  EXPECT_THAT(inline_devices,
+              ElementsAre("/device:CUSTOM:First", "/device:CUSTOM:Second",
+                          "Custom Device A", "/other:device_b"));
+
+  Schema default_schema;
+  const internal::FieldIndices default_indices(default_schema);
+  absl::Mutex mu;
+  std::vector<std::string> default_devices;
+  EXPECT_THAT(ParseXSpace(
+                  xspace, {}, default_schema,
+                  [&](Record& record) -> absl::StatusOr<StepControl> {
+                    absl::MutexLock lock(mu);
+                    default_devices.push_back(record[default_indices.device]);
+                    return StepControl::kContinue;
+                  },
+                  /*hlo_module_map=*/std::nullopt, options),
+              IsOkAndHolds(Eq(ParseStatus::kComplete)));
+  EXPECT_THAT(
+      default_devices,
+      UnorderedElementsAre("/device:CUSTOM:First", "/device:CUSTOM:Second",
+                           "Custom Device A", "/other:device_b"));
 }
 
 TEST(XSpaceParserTest, TraceEventColumnsRegistersAndMatchesInternalColumns) {

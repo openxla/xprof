@@ -14,6 +14,7 @@ limitations under the License.
 #define THIRD_PARTY_XPROF_CONVERT_EVENTS_DB_XSPACE_PARSER_H_
 
 #include <optional>
+#include <string>
 #include <vector>
 
 #include "absl/status/statusor.h"
@@ -27,6 +28,17 @@ limitations under the License.
 #include "xprof/utils/hlo_module_map.h"
 
 namespace xprof::events_db {
+
+// Options configuring how `ParseXSpace` classifies planes in an `XSpace`.
+struct XSpaceParseOptions {
+  // Names of planes to parse with the generic custom-trace parser instead of
+  // built-in plane classification (including planes that would otherwise be
+  // ignored or sent to a built-in host, GPU, or TPU parser). Names must match
+  // exactly; duplicate names and names that match no plane are ignored, and
+  // every plane with a listed name is parsed. Matching planes are appended
+  // after built-in custom planes, in the order they appear in the `XSpace`.
+  std::vector<std::string> extra_custom_plane_names;
+};
 
 // Registers the standard trace-event fields in `schema` and returns their
 // ordered column specifications for export.
@@ -79,6 +91,21 @@ absl::StatusOr<ParseStatus> ParseXSpace(
     RecordConsumerRef consumer,
     absl::optional_ref<const tensorflow::profiler::HloModuleMap>
         hlo_module_map = std::nullopt,
+    tensorflow::profiler::ExecutorFactoryRef executor_factory =
+        tensorflow::profiler::DefaultExecutorFactory);
+
+// Same as the overload above, but applies `options` when classifying planes in
+// `xspace` (see `XSpaceParseOptions`).
+//
+// `hlo_module_map` is required when calling this overload (pass `std::nullopt`
+// to construct it from `xspace`). `executor_factory` defaults to
+// `DefaultExecutorFactory`.
+absl::StatusOr<ParseStatus> ParseXSpace(
+    const tensorflow::profiler::XSpace& xspace,
+    const tsl::profiler::GroupMetadataMap& group_metadata_map, Schema& schema,
+    RecordConsumerRef consumer,
+    absl::optional_ref<const tensorflow::profiler::HloModuleMap> hlo_module_map,
+    const XSpaceParseOptions& options,
     tensorflow::profiler::ExecutorFactoryRef executor_factory =
         tensorflow::profiler::DefaultExecutorFactory);
 

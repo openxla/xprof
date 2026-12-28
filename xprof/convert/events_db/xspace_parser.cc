@@ -14,10 +14,12 @@ limitations under the License.
 
 #include <cstdint>
 #include <memory>
+#include <string>
 #include <utility>
 #include <vector>
 
 #include "absl/container/flat_hash_map.h"
+#include "absl/container/flat_hash_set.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/str_cat.h"
@@ -55,9 +57,23 @@ struct ClassifiedPlanes {
   std::vector<const tensorflow::profiler::XPlane*> custom_traces;
 };
 
-ClassifiedPlanes ClassifyPlanes(const tensorflow::profiler::XSpace& space) {
+ClassifiedPlanes ClassifyPlanes(const tensorflow::profiler::XSpace& space,
+                                const XSpaceParseOptions& options) {
+  absl::flat_hash_set<absl::string_view> extra_names;
+  if (!options.extra_custom_plane_names.empty()) {
+    extra_names.reserve(options.extra_custom_plane_names.size());
+    for (const std::string& name : options.extra_custom_plane_names) {
+      extra_names.insert(name);
+    }
+  }
+
   ClassifiedPlanes result;
+  std::vector<const tensorflow::profiler::XPlane*> extra_custom_traces;
   for (const tensorflow::profiler::XPlane& plane : space.planes()) {
+    if (!extra_names.empty() && extra_names.contains(plane.name())) {
+      extra_custom_traces.push_back(&plane);
+      continue;
+    }
     const internal::PlaneKind kind = internal::ClassifyPlane(plane.name());
     switch (kind) {
       case internal::PlaneKind::kHost:
@@ -74,6 +90,9 @@ ClassifiedPlanes ClassifyPlanes(const tensorflow::profiler::XSpace& space) {
         break;
     }
   }
+  result.custom_traces.insert(result.custom_traces.end(),
+                              extra_custom_traces.begin(),
+                              extra_custom_traces.end());
   return result;
 }
 
@@ -130,8 +149,19 @@ absl::StatusOr<ParseStatus> ParseXSpace(
     RecordConsumerRef consumer,
     absl::optional_ref<const tensorflow::profiler::HloModuleMap> hlo_module_map,
     tensorflow::profiler::ExecutorFactoryRef executor_factory) {
+  return ParseXSpace(xspace, group_metadata_map, schema, consumer,
+                     hlo_module_map, XSpaceParseOptions{}, executor_factory);
+}
+
+absl::StatusOr<ParseStatus> ParseXSpace(
+    const tensorflow::profiler::XSpace& xspace,
+    const tsl::profiler::GroupMetadataMap& group_metadata_map, Schema& schema,
+    RecordConsumerRef consumer,
+    absl::optional_ref<const tensorflow::profiler::HloModuleMap> hlo_module_map,
+    const XSpaceParseOptions& options,
+    tensorflow::profiler::ExecutorFactoryRef executor_factory) {
   const internal::FieldIndices indices(schema);
-  const ClassifiedPlanes planes = ClassifyPlanes(xspace);
+  const ClassifiedPlanes planes = ClassifyPlanes(xspace, options);
 
   const tensorflow::profiler::HloModuleMap local_hlo_map =
       hlo_module_map.has_value() ? tensorflow::profiler::HloModuleMap()

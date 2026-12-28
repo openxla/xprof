@@ -44,8 +44,9 @@ export class Address {
  * Content of a source code around a stack frame.
  *
  * @param address An address of the source code.
- * @param lines The lines of the source code snippet. There must be at least
- *     `address.lineNumber - address.firstLine + 1` lines in the array.
+ * @param lines The raw plain-text lines of the source code snippet (not HTML;
+ *     callers must escape them before any `[innerHTML]` binding). There must be
+ *     at least `address.lineNumber - address.firstLine + 1` lines in the array.
  * @param metrics The available metrics for the source code snippet.
  *
  * @throws {Error} If the input `lines` does not contain the line requested in

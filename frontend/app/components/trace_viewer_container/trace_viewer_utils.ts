@@ -31,16 +31,31 @@ export function isEditableKeyboardEventTarget(event: KeyboardEvent): boolean {
     typeof event.composedPath === 'function' ? event.composedPath() : [];
   const targets = path.length > 0 ? path : [event.target];
   for (const node of targets) {
-    if (!(node instanceof HTMLElement)) continue;
-    if (
-      node.tagName === 'INPUT' ||
-      node.tagName === 'TEXTAREA' ||
-      node.isContentEditable
-    ) {
+    const element =
+      node instanceof Element
+        ? node
+        : node instanceof Node
+          ? node.parentElement
+          : null;
+    if (!element) continue;
+    const tagName = element.tagName.toUpperCase();
+    if (tagName === 'INPUT' || tagName === 'TEXTAREA' || tagName === 'SELECT') {
+      return true;
+    }
+    if (element instanceof HTMLElement && element.isContentEditable) {
       return true;
     }
   }
   return false;
+}
+
+/**
+ * Returns whether a command modifier key (Ctrl, Meta, or Alt) is held on the
+ * keyboard event. Excludes Shift so shifted single-key shortcuts such as `?`
+ * remain enabled.
+ */
+export function hasCommandModifier(event: KeyboardEvent): boolean {
+  return event.ctrlKey || event.metaKey || event.altKey;
 }
 
 /**

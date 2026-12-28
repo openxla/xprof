@@ -11,7 +11,9 @@ import type {
   SetActiveToolError,
   SetActiveToolResult,
   WebMcpJsonSchema,
+  WebMcpToolWithOutputSchema,
   XprofNavigationHost,
+  XprofNavigationStateResult,
   XprofNavigationTool,
   XprofWebMcpNavErrorCode,
   XprofWebMcpToolEntry,
@@ -19,6 +21,9 @@ import type {
 
 /** WebMCP tool name for switching the active XProf tool page. */
 export const XPROF_SET_ACTIVE_TOOL_NAME = 'xprof_set_active_tool';
+
+/** WebMCP tool name for reading the active XProf navigation state. */
+export const XPROF_GET_NAVIGATION_STATE_NAME = 'xprof_get_navigation_state';
 
 const SET_ACTIVE_TOOL_DESCRIPTION =
   'Switches the active XProf tool page for the current profile session. ' +
@@ -40,6 +45,58 @@ const SET_ACTIVE_TOOL_INPUT_SCHEMA: WebMcpJsonSchema = {
   required: ['tool'],
   additionalProperties: false,
 };
+
+const GET_NAVIGATION_STATE_DESCRIPTION =
+  'Returns the active XProf session identifier, current tool key and label, ' +
+  'switch readiness, loading status, and available tools (label omitted when ' +
+  'obvious from key). Use before switching pages or to check what is open.';
+
+const GET_NAVIGATION_STATE_INPUT_SCHEMA: WebMcpJsonSchema = {
+  type: 'object',
+  properties: {},
+  additionalProperties: false,
+};
+
+const GET_NAVIGATION_STATE_OUTPUT_SCHEMA: WebMcpJsonSchema = {
+  type: 'object',
+  properties: {
+    'ok': {type: 'boolean', enum: [true]},
+    'sessionId': {type: 'string'},
+    'activeTool': {type: 'string'},
+    'activeToolLabel': {type: 'string'},
+    'toolsReady': {type: 'boolean'},
+    'loading': {type: 'boolean'},
+    'availableTools': {
+      type: 'array',
+      items: {
+        type: 'object',
+        properties: {
+          'key': {type: 'string'},
+          'label': {type: 'string'},
+        },
+        required: ['key'],
+        additionalProperties: false,
+      },
+    },
+  },
+  required: [
+    'ok',
+    'sessionId',
+    'activeTool',
+    'activeToolLabel',
+    'toolsReady',
+    'loading',
+    'availableTools',
+  ],
+  additionalProperties: false,
+};
+
+interface OutputSchemaToolDescriptor
+  extends
+    WebMcpToolDescriptor<WebMcpJsonSchema, WebMcpJsonSchema>,
+    WebMcpToolWithOutputSchema {
+  readonly outputSchema: WebMcpJsonSchema;
+}
 
 const ERROR_MESSAGES: Record<XprofWebMcpNavErrorCode, string> = {
   'INVALID_INPUT': 'The "tool" parameter must be a non-empty string.',
@@ -76,9 +133,21 @@ export function registerXprofNavigationTools(host: XprofNavigationHost): void {
       executeSetActiveTool(host, ngZone, args, client),
   };
 
-  // Log unexpected registration rejections (SSR, missing/clobbered
-  // modelContext, and teardown AbortError resolve cleanly) while swallowing
-  // them so they never become unhandled promise rejections.
+  const getNavigationStateDescriptor: OutputSchemaToolDescriptor = {
+    name: XPROF_GET_NAVIGATION_STATE_NAME,
+    description: GET_NAVIGATION_STATE_DESCRIPTION,
+    inputSchema: GET_NAVIGATION_STATE_INPUT_SCHEMA,
+    outputSchema: GET_NAVIGATION_STATE_OUTPUT_SCHEMA,
+    annotations: {
+      readOnlyHint: true,
+      untrustedContentHint: true,
+      consequentialHint: false,
+    },
+    execute: async () => executeGetNavigationState(host),
+  };
+
+  // Register each tool independently so an unexpected rejection on one tool
+  // neither blocks the other nor surfaces as an unhandled promise rejection.
   void declareExperimentalWebMcpTool(descriptor, injector).catch(
     (error: unknown) => {
       console.warn(
@@ -87,6 +156,35 @@ export function registerXprofNavigationTools(host: XprofNavigationHost): void {
       );
     },
   );
+  void declareExperimentalWebMcpTool(
+    getNavigationStateDescriptor,
+    injector,
+  ).catch((error: unknown) => {
+    console.warn(
+      `Failed to register WebMCP tool ${XPROF_GET_NAVIGATION_STATE_NAME}:`,
+      error,
+    );
+  });
+}
+
+function executeGetNavigationState(
+  host: XprofNavigationHost,
+): XprofNavigationStateResult {
+  const snapshot = host.getSnapshot();
+  const activeEntry = snapshot.availableTools.find(
+    (tool) => tool.key === snapshot.activeTool,
+  );
+  return {
+    ok: true,
+    sessionId: snapshot.sessionId,
+    activeTool: snapshot.activeTool,
+    activeToolLabel: activeEntry?.label ?? '',
+    toolsReady: snapshot.toolsReady,
+    loading: snapshot.loading,
+    availableTools: snapshot.toolsReady
+      ? snapshot.availableTools.map(toWireToolEntry)
+      : [],
+  };
 }
 
 async function executeSetActiveTool(

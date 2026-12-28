@@ -8,9 +8,22 @@
 export declare interface WebMcpJsonSchema {
   readonly type?: string;
   readonly properties?: Readonly<Record<string, WebMcpJsonSchema>>;
+  readonly items?: WebMcpJsonSchema;
   readonly required?: readonly string[];
+  readonly enum?: ReadonlyArray<string | number | boolean>;
   readonly additionalProperties?: boolean;
   readonly description?: string;
+}
+
+/**
+ * Declaration for `outputSchema` on WebMCP tool descriptors.
+ *
+ * Declared with `declare` so property-renaming compilers preserve the
+ * `outputSchema` key alongside `WebMcpToolDescriptor` metadata read by the
+ * browser and agents.
+ */
+export declare interface WebMcpToolWithOutputSchema {
+  readonly outputSchema?: WebMcpJsonSchema;
 }
 
 /**
@@ -66,6 +79,22 @@ export declare interface SetActiveToolError {
 
 /** Result payload returned by `xprof_set_active_tool`. */
 export type SetActiveToolResult = SetActiveToolSuccess | SetActiveToolError;
+
+/**
+ * Plain-JSON navigation state payload returned by `xprof_get_navigation_state`.
+ *
+ * Declared with `declare` because the browser WebMCP API returns it as plain
+ * JSON rather than a generated protocol buffer, preserving property names.
+ */
+export declare interface XprofNavigationStateResult {
+  readonly ok: true;
+  readonly sessionId: string;
+  readonly activeTool: string;
+  readonly activeToolLabel: string;
+  readonly toolsReady: boolean;
+  readonly loading: boolean;
+  readonly availableTools: readonly XprofWebMcpToolEntry[];
+}
 
 /** Internal tool descriptor exposed by a navigation host. */
 export interface XprofNavigationTool {

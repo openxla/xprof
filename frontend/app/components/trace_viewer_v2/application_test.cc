@@ -4,6 +4,7 @@
 #include <emscripten/em_asm.h>
 #include <emscripten/emscripten.h>
 
+#include <any>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -17,6 +18,7 @@
 #include "absl/strings/string_view.h"
 #include "imgui.h"
 #include "frontend/app/components/trace_viewer_v2/color/colors.h"
+#include "frontend/app/components/trace_viewer_v2/event_data.h"
 #include "frontend/app/components/trace_viewer_v2/imgui_webgpu_backend.h"
 #include "frontend/app/components/trace_viewer_v2/timeline/constants.h"
 #include "frontend/app/components/trace_viewer_v2/timeline/timeline.h"
@@ -525,6 +527,160 @@ TEST_F(ApplicationTest, SaveExpandedStatesReplacesMalformedSavedStates) {
 
   EXPECT_THAT(app.LoadExpandedStatesFromLocalStorage().ToMap(),
               UnorderedElementsAre(Pair(tpu, false)));
+}
+
+FlameChartTimelineData MakeSingleEventTimelineData(uint64_t start_ps,
+                                                   uint64_t duration_ps) {
+  FlameChartTimelineData data;
+  data.all_levels_start_sorted = true;
+  data.interned_string_pool = {"", "op"};
+  data.groups = {
+      Group{.type = Group::Type::kFlame,
+            .name = "Process 1",
+            .start_level = 0,
+            .nesting_level = kProcessNestingLevel,
+            .expanded = true,
+            .child_indices = {1},
+            .level_count = 1,
+            .has_children = true,
+            .pid = 1},
+      Group{.type = Group::Type::kFlame,
+            .name = "Thread 1",
+            .start_level = 0,
+            .nesting_level = kThreadNestingLevel,
+            .expanded = true,
+            .parent_index = 0,
+            .level_count = 1,
+            .pid = 1,
+            .tid = 1,
+            .local_name_ids = {1u},
+            .name_offset = 0},
+  };
+  data.ReservePacked(1);
+  data.packed_start_ps_.PushBack(start_ps);
+  data.packed_total_ps_.PushBack(duration_ps);
+  data.compact_name_u16_.push_back(0u);
+  data.level_offsets = {0, 1};
+  return data;
+}
+
+TEST_F(ApplicationTest,
+       TimelinePlayerSyncBroadcastsReachedEndOnTightRightEdgeLoop) {
+  ImGui::CreateContext();
+  ImGuiIO& io = ImGui::GetIO();
+  io.DisplaySize = ImVec2(1000.0f, 800.0f);
+  io.DeltaTime = 0.1f;
+  io.Fonts->Build();
+  ImGui_ImplWGPU_SetHeadlessFlameBatchMode(true);
+
+  ColorPalette palette = ColorPalette::Default();
+  std::vector<EventData> sync_events;
+  Timeline timeline(palette);
+  timeline.set_data_time_range({0.0, 100.0});
+  timeline.SetTimelineData(MakeSingleEventTimelineData(0ULL, 10'000'000ULL));
+  timeline.SetVisibleRange({0.0, 100.0}, /*animate=*/false);
+  timeline.set_timeline_player_enabled(true);
+  timeline.set_event_callback(
+      [&sync_events](absl::string_view type, const EventData& payload) {
+        if (type == "timeline-player-sync-backend") {
+          sync_events.push_back(payload);
+        }
+      });
+
+  auto draw_frame = [&]() {
+    ImGui::NewFrame();
+    timeline.Draw();
+    ImGui::Render();
+  };
+
+  // First pass advances 99.9 + 1.0 (0.1 * 1.0 * 100 * 0.1) and clamps to 100.0.
+  timeline.SetPlaybackState(/*is_playing=*/true, /*current_progress_us=*/99.9,
+                            /*play_speed=*/1.0);
+  draw_frame();
+  ASSERT_EQ(sync_events.size(), 1u);
+  EXPECT_DOUBLE_EQ(std::any_cast<double>(sync_events[0].at("time")), 100.0);
+  EXPECT_DOUBLE_EQ(std::any_cast<double>(sync_events[0].at("currentTime")),
+                   100.0);
+  EXPECT_DOUBLE_EQ(std::any_cast<double>(sync_events[0].at("visibleStart")),
+                   0.0);
+  EXPECT_DOUBLE_EQ(std::any_cast<double>(sync_events[0].at("duration")), 100.0);
+  EXPECT_FALSE(std::any_cast<bool>(sync_events[0].at("isPlaying")));
+  EXPECT_TRUE(std::any_cast<bool>(sync_events[0].at("reachedEnd")));
+
+  // Re-entering just before the end clamps back to 100.0 (unchanged from the
+  // previous frame's play time) and must still broadcast the stop event.
+  sync_events.clear();
+  timeline.SetPlaybackState(/*is_playing=*/true, /*current_progress_us=*/99.9,
+                            /*play_speed=*/1.0);
+  draw_frame();
+  ASSERT_EQ(sync_events.size(), 1u);
+  EXPECT_DOUBLE_EQ(std::any_cast<double>(sync_events[0].at("currentTime")),
+                   100.0);
+  EXPECT_FALSE(std::any_cast<bool>(sync_events[0].at("isPlaying")));
+  EXPECT_TRUE(std::any_cast<bool>(sync_events[0].at("reachedEnd")));
+
+  // Subsequent idle frames must not keep broadcasting.
+  sync_events.clear();
+  draw_frame();
+  EXPECT_THAT(sync_events, IsEmpty());
+}
+
+TEST_F(ApplicationTest,
+       TimelinePlayerSyncBroadcastsReachedEndOnZeroDurationRange) {
+  ImGui::CreateContext();
+  ImGuiIO& io = ImGui::GetIO();
+  io.DisplaySize = ImVec2(1000.0f, 800.0f);
+  io.DeltaTime = 0.1f;
+  io.Fonts->Build();
+  ImGui_ImplWGPU_SetHeadlessFlameBatchMode(true);
+
+  ColorPalette palette = ColorPalette::Default();
+  std::vector<EventData> sync_events;
+  Timeline timeline(palette);
+  timeline.set_data_time_range({50.0, 50.0});
+  timeline.SetTimelineData(MakeSingleEventTimelineData(50'000'000ULL, 0ULL));
+  timeline.SetVisibleRange({50.0, 50.0}, /*animate=*/false);
+  timeline.set_timeline_player_enabled(true);
+  timeline.set_event_callback(
+      [&sync_events](absl::string_view type, const EventData& payload) {
+        if (type == "timeline-player-sync-backend") {
+          sync_events.push_back(payload);
+        }
+      });
+
+  auto draw_frame = [&]() {
+    ImGui::NewFrame();
+    timeline.Draw();
+    ImGui::Render();
+  };
+
+  // Seed the previous play time at 50.0 with duration 0.0 while paused.
+  draw_frame();
+  ASSERT_EQ(sync_events.size(), 1u);
+  EXPECT_DOUBLE_EQ(std::any_cast<double>(sync_events[0].at("time")), 50.0);
+  EXPECT_DOUBLE_EQ(std::any_cast<double>(sync_events[0].at("duration")), 0.0);
+  EXPECT_FALSE(std::any_cast<bool>(sync_events[0].at("isPlaying")));
+  EXPECT_FALSE(std::any_cast<bool>(sync_events[0].at("reachedEnd")));
+
+  // Starting playback on a zero-duration range stops immediately at 50.0 and
+  // must still broadcast reachedEnd even though the play time did not change.
+  sync_events.clear();
+  timeline.SetPlaybackState(/*is_playing=*/true, /*current_progress_us=*/0.0,
+                            /*play_speed=*/1.0);
+  draw_frame();
+  ASSERT_EQ(sync_events.size(), 1u);
+  EXPECT_DOUBLE_EQ(std::any_cast<double>(sync_events[0].at("currentTime")),
+                   0.0);
+  EXPECT_DOUBLE_EQ(std::any_cast<double>(sync_events[0].at("visibleStart")),
+                   50.0);
+  EXPECT_DOUBLE_EQ(std::any_cast<double>(sync_events[0].at("duration")), 0.0);
+  EXPECT_FALSE(std::any_cast<bool>(sync_events[0].at("isPlaying")));
+  EXPECT_TRUE(std::any_cast<bool>(sync_events[0].at("reachedEnd")));
+
+  // Subsequent idle frames must not keep broadcasting.
+  sync_events.clear();
+  draw_frame();
+  EXPECT_THAT(sync_events, IsEmpty());
 }
 
 }  // namespace

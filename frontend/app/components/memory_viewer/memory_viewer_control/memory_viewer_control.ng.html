@@ -9,6 +9,8 @@
   <app-searchable-dropdown
     [itemList]="moduleList"
     [selectedItem]="selectedModule"
+    [itemSecondaryLabels]="moduleSecondaryLabels"
+    [itemTooltips]="moduleTooltips"
     (selectionChange)="selectedModule = $event; emitUpdateEvent()"
     [label]="'Select Module'"
   >

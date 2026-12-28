@@ -82,10 +82,18 @@ export interface DataServiceV2Interface {
   // host is needed to fetch the corresponding <host>.xplane.pb data
   // params: op_profile_limit to control the numbe of op displayed in each layer
   // of the op tree on UI
+  /**
+   * Fetches Op Profile data for the given session and host.
+   *
+   * Setting `options.ignoreError` suppresses global error notifications only;
+   * implementations may still emit `null` or error the returned observable, so
+   * callers should handle both.
+   */
   getOpProfileData(
     sessionId: string,
     host: string,
     params: Map<string, string>,
+    options?: {ignoreError?: boolean},
   ): Observable<DataTable | null>;
 
   getTraceBufferDropAnalysis(
@@ -162,6 +170,14 @@ export interface DataServiceV2Interface {
     memorySpace: number,
   ): Observable<DataTable>;
 
+  /**
+   * Returns whether a cache-bypass query flag is currently active for the next
+   * tool request.
+   *
+   * Call this before dispatching a primary tool request, because primary tool
+   * requests may consume one-shot cache-bypass flags.
+   */
+  isCacheBypassEnabled(): boolean;
   disableCacheRegeneration(): void;
 
   openUtilizationGraphviz(sessionId: string): void;

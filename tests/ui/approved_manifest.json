@@ -164,9 +164,9 @@
     },
     "full_spectrum.multimodal_endurance:02_switch_tool_Memory Viewer": {
       "decision": "INTENTIONAL",
-      "diff_hash": "9f3fd15264c0f3b5",
-      "rationale": "Intentional Angular 22.3.4 and Angular Material 22.3.4 upgrade diff: additional empty template comment anchors (<!---->) and absent transient mat-drawer-animating class on the candidate sidenav (+1/-1 lines); 0 pixel or network diff.",
-      "timestamp": "2026-12-22T08:15:26.169133+00:00"
+      "diff_hash": "591306202a434cff",
+      "rationale": "Intentional non-blocking op_profile serving-metadata request (program_serving_metadata=true, op_profile_limit=1, group_by=program) on Memory Viewer load; network-only diff, 0 pixel or DOM diff.",
+      "timestamp": "2026-12-22T20:39:00+00:00"
     },
     "full_spectrum.multimodal_endurance:03_switch_tool_Trace Viewer": {
       "decision": "INTENTIONAL",
@@ -242,9 +242,9 @@
     },
     "memory.cross_hardware_tpu_to_v6e:04_switch_tool_Memory Viewer": {
       "decision": "INTENTIONAL",
-      "diff_hash": "439f07f0fd0a7174",
-      "rationale": "Intentional Angular 22.3.4 and Angular Material 22.3.4 upgrade diff: additional empty template comment anchors (<!---->) and absent transient mat-drawer-animating class on the candidate sidenav (+1/-1 lines); 0 pixel or network diff.",
-      "timestamp": "2026-12-22T08:15:26.108799+00:00"
+      "diff_hash": "a62dacda0879ebef",
+      "rationale": "Intentional non-blocking op_profile serving-metadata request (program_serving_metadata=true, op_profile_limit=1, group_by=program) on Memory Viewer load; network-only diff, 0 pixel or DOM diff.",
+      "timestamp": "2026-12-22T20:39:00+00:00"
     },
     "memory.cross_hardware_tpu_to_v6e:05_goto_v6e-4-training/overview_page": {
       "decision": "INTENTIONAL",

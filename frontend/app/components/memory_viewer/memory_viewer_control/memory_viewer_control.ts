@@ -32,6 +32,12 @@ export class MemoryViewerControl {
     this.selectedMemorySpaceColor = value;
   }
 
+  /** Optional secondary badge text keyed by module name. */
+  @Input() moduleSecondaryLabels: ReadonlyMap<string, string> | null | undefined;
+
+  /** Optional hover tooltip text keyed by module name. */
+  @Input() moduleTooltips: ReadonlyMap<string, string> | null | undefined;
+
   /** The event when the controls are changed. */
   @Output() readonly changed = new EventEmitter<NavigationEvent>();
 

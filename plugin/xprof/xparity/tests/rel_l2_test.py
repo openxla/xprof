@@ -131,7 +131,7 @@ class CompareRowRelL2Test(parameterized.TestCase):
     ref = _ref()
     cand = ref.copy()
     cand[5, 7] = bad
-    res = rel_l2.compare_row_rel_l2(cand, ref, tol=1.0)
+    res = rel_l2.compare_row_rel_l2(cand, ref, tol=0.5)
     self.assertFalse(res.passed)
     self.assertEqual(res.reason, rel_l2.REASON_NON_FINITE_CANDIDATE)
     self.assertEqual(res.first_non_finite_index, (5, 7))
@@ -140,7 +140,7 @@ class CompareRowRelL2Test(parameterized.TestCase):
     ref = _ref()
     cand = ref.copy()
     ref[0, 0] = np.nan
-    res = rel_l2.compare_row_rel_l2(cand, ref, tol=1.0)
+    res = rel_l2.compare_row_rel_l2(cand, ref, tol=0.5)
     self.assertFalse(res.passed)
     self.assertEqual(res.reason, rel_l2.REASON_NON_FINITE_REFERENCE)
 
@@ -154,7 +154,7 @@ class CompareRowRelL2Test(parameterized.TestCase):
       warnings.simplefilter("error", np.exceptions.ComplexWarning)
       same = rel_l2.compare_row_rel_l2(ref, ref.copy(), tol=1e-3)
       wrong = rel_l2.compare_row_rel_l2(cand, ref, tol=1e-3)
-      bad = rel_l2.compare_row_rel_l2(nan_imag, ref, tol=1.0)
+      bad = rel_l2.compare_row_rel_l2(nan_imag, ref, tol=0.5)
     self.assertTrue(same.passed)
     self.assertEqual(wrong.reason, rel_l2.REASON_WHOLE_OUTPUT)
     self.assertEqual(
@@ -239,6 +239,8 @@ class CompareRowRelL2Test(parameterized.TestCase):
   @parameterized.named_parameters(
       ("zero_tol", 0.0, 5.0, 0.1, "tol must be finite and positive"),
       ("nan_tol", float("nan"), 5.0, 0.1, "tol must be finite and positive"),
+      ("tol_one", 1.0, 5.0, 0.1, "tol must be less than 1"),
+      ("tol_two", 2.0, 5.0, 0.1, "tol must be less than 1"),
       (
           "negative_row_factor",
           1e-3,
@@ -270,6 +272,18 @@ class CompareRowRelL2Test(parameterized.TestCase):
           row_factor=row_factor,
           row_norm_floor=row_norm_floor,
       )
+
+  def test_tol_below_one_is_accepted(self):
+    rel_l2.check_parameters(0.5)
+    ref = _ref()
+    res = rel_l2.compare_row_rel_l2(ref * 1.1, ref, tol=0.5)
+    self.assertTrue(res.passed, res.message)
+
+  def test_zero_candidate_is_rejected_at_largest_valid_tol(self):
+    ref = _ref()
+    res = rel_l2.compare_row_rel_l2(np.zeros_like(ref), ref, tol=0.99)
+    self.assertFalse(res.passed)
+    self.assertEqual(rel_l2.REASON_WHOLE_OUTPUT, res.reason)
 
 
 if __name__ == "__main__":

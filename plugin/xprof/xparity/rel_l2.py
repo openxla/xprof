@@ -148,11 +148,17 @@ def check_parameters(
   """Raises ValueError unless the `compare_row_rel_l2` parameters are valid.
 
   Args:
-    tol: Must be finite and positive.
+    tol: Must be finite, positive and less than 1. At 1 or above the gate is
+      vacuous: a candidate of all zeros has a relative L2 error of exactly 1.
     row_factor: Must be finite and positive.
     row_norm_floor: Must be finite and non-negative.
   """
   _check_positive("tol", tol)
+  if tol >= 1:
+    raise ValueError(
+        f"tol must be less than 1, got {tol}. A relative L2 tolerance of 1 or"
+        " more accepts an all-zero candidate."
+    )
   _check_positive("row_factor", row_factor)
   _check_positive("row_norm_floor", row_norm_floor, allow_zero=True)
 
@@ -190,7 +196,7 @@ def compare_row_rel_l2(
   Args:
     actual: Candidate output (NumPy, JAX or PyTorch).
     expected: Reference output with the same shape.
-    tol: Whole-output relative L2 tolerance. Must be positive.
+    tol: Whole-output relative L2 tolerance. Must be positive and less than 1.
     row_factor: Row bound as a multiple of `tol`. Must be positive.
     row_norm_floor: Floor on each row's norm as a fraction of the mean row norm.
       Must be non-negative; 0 measures every row against its own norm.

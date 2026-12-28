@@ -2846,7 +2846,7 @@ def validate_kernels(
     rtol: Optional relative tolerance; see `atol`. Defaults to 0 when only
       `atol` is set.
     rel_l2_tol: Whole-output relative L2 tolerance for CONTRACT_ROW_REL_L2.
-      Required when that contract is used for any output.
+      Required when that contract is used for any output. Must be in (0, 1).
     row_factor: Per-row bound as a multiple of `rel_l2_tol`.
     row_norm_floor: Floor on each row's norm as a fraction of the mean row norm,
       so that near-zero rows do not inflate the per-row error.
@@ -3510,7 +3510,7 @@ def validate_arrays(
       The NaN and Inf counts of a complex array count each part, so complex(nan,
       nan) counts as 2.
     rel_l2_tol: Whole-output relative L2 tolerance; required by
-      CONTRACT_ROW_REL_L2.
+      CONTRACT_ROW_REL_L2. Must be in (0, 1).
     row_factor: Per-row bound as a multiple of `rel_l2_tol`.
     row_norm_floor: Row-norm floor as a fraction of the mean row norm.
     sqnr_config: SQNR policy. None uses the contract default: the AUTO floor,

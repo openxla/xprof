@@ -315,6 +315,7 @@ def verify_numerical_parity(
       carries its relative L2 figures and worst row, and `rel_l2` holds the
       worst figures of the run.
     rel_l2_tol: Whole-output relative L2 tolerance, required by "row_rel_l2".
+      Must be in (0, 1).
     row_factor: Per-row bound as a multiple of `rel_l2_tol` (default 5).
     row_norm_floor: Floor on each row's norm as a fraction of the mean row norm
       (default 0.1), so that near-zero rows do not inflate the ratio.

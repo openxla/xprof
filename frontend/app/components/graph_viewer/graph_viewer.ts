@@ -33,9 +33,7 @@ import {
   GraphViewerQueryParams,
 } from 'org_xprof/frontend/app/common/interfaces/graph_viewer';
 import {
-  buildServingMetadataByProgramId,
-  formatServingBadge,
-  formatServingTooltip,
+  buildModuleServingDisplayMaps,
   type NormalizedServingMetadata,
 } from 'org_xprof/frontend/app/common/utils/serving_metadata_utils';
 import * as utils from 'org_xprof/frontend/app/common/utils/utils';
@@ -44,6 +42,10 @@ import {
   DATA_SERVICE_INTERFACE_TOKEN,
   DataServiceV2Interface,
 } from 'org_xprof/frontend/app/services/data_service_v2/data_service_v2_interface';
+import {
+  buildServingMetadataKey,
+  ProgramServingMetadataService,
+} from 'org_xprof/frontend/app/services/data_service_v2/program_serving_metadata_service';
 import {SOURCE_CODE_SERVICE_INTERFACE_TOKEN} from 'org_xprof/frontend/app/services/source_code_service/source_code_service_interface';
 import {
   setActiveOpProfileNodeAction,
@@ -58,12 +60,17 @@ import {
   EMPTY,
   firstValueFrom,
   merge,
-  of,
   ReplaySubject,
   Subject,
   Subscription,
 } from 'rxjs';
-import {catchError, defaultIfEmpty, switchMap, takeUntil} from 'rxjs/operators';
+import {
+  catchError,
+  defaultIfEmpty,
+  finalize,
+  switchMap,
+  takeUntil,
+} from 'rxjs/operators';
 import {locationReplace} from 'safevalues/dom';
 
 const GRAPH_HTML_THRESHOLD = 1000000; // bytes
@@ -78,9 +85,10 @@ interface DefaultGraphOption {
 }
 
 interface ServingMetadataRequest {
+  readonly key: string;
   readonly sessionId: string;
   readonly host: string;
-  readonly params: Map<string, string>;
+  readonly bypassCache: boolean;
 }
 
 function createDefaultGraphTypes(): GraphTypeObject[] {
@@ -101,12 +109,16 @@ export class GraphViewer implements OnDestroy {
   private readonly dataService: DataServiceV2Interface = inject(
     DATA_SERVICE_INTERFACE_TOKEN,
   );
+  private readonly programServingMetadataService = inject(
+    ProgramServingMetadataService,
+  );
   /** Handles on-destroy Subject, used to unsubscribe. */
   private readonly destroyed = new ReplaySubject<void>(1);
   private readonly routeChanged$ = new Subject<void>();
   private readonly graphTypeChanged$ = new Subject<void>();
-  private readonly servingMetadataRequest$ =
-    new Subject<ServingMetadataRequest | null>();
+  private readonly servingMetadataRequest$ = new Subject<
+    ServingMetadataRequest | undefined
+  >();
   private readonly routeOrDestroy$ = merge(this.routeChanged$, this.destroyed);
   private readonly graphTypeOrDestroy$ = merge(
     this.graphTypeChanged$,
@@ -117,6 +129,7 @@ export class GraphViewer implements OnDestroy {
   private routeLoadToken = 0;
   private graphTypeLoadToken = 0;
   private servingMetadataKey?: string;
+  private activeServingMetadataRequest?: ServingMetadataRequest;
   private defaultGraphOptionsSubscription?: Subscription;
   private tryRenderTimerId?: ReturnType<typeof setTimeout>;
   private checkHtmlLoadedTimerId?: ReturnType<typeof setTimeout>;
@@ -139,26 +152,12 @@ export class GraphViewer implements OnDestroy {
     const selected = this.selectedModuleSignal();
     return selected ? [selected] : [];
   });
-  private readonly moduleServingDisplayMaps = computed(() => {
-    const secondaryLabels = new Map<string, string>();
-    const tooltips = new Map<string, string>();
-    const metadataByProgramId = this.servingMetadataByProgramId();
-    if (metadataByProgramId.size === 0) {
-      return {secondaryLabels, tooltips};
-    }
-    for (const moduleName of this.moduleListOptionsSignal()) {
-      const programId = utils.extractProgramIdFromHloModuleName(moduleName);
-      const metadata = programId
-        ? metadataByProgramId.get(programId)
-        : undefined;
-      if (!metadata) {
-        continue;
-      }
-      secondaryLabels.set(moduleName, formatServingBadge(metadata));
-      tooltips.set(moduleName, formatServingTooltip(metadata));
-    }
-    return {secondaryLabels, tooltips};
-  });
+  private readonly moduleServingDisplayMaps = computed(() =>
+    buildModuleServingDisplayMaps(
+      this.moduleListOptionsSignal(),
+      this.servingMetadataByProgramId(),
+    ),
+  );
   opName = '';
   programId = '';
   graphWidth = 1;
@@ -229,29 +228,28 @@ export class GraphViewer implements OnDestroy {
           if (!request) {
             return EMPTY;
           }
-          return this.dataService
-            .getOpProfileData(request.sessionId, request.host, request.params)
+          return this.programServingMetadataService
+            .getServingMetadata(request.sessionId, request.host, {
+              bypassCache: request.bypassCache,
+            })
             .pipe(
-              catchError((error) => {
+              catchError((error: unknown) => {
                 console.error('Error loading program serving metadata:', error);
-                return of(null);
+                return EMPTY;
+              }),
+              finalize(() => {
+                // Compare by identity so teardown of a superseded request
+                // (e.g., same-key bypassCache) does not clear its replacement.
+                if (this.activeServingMetadataRequest === request) {
+                  this.activeServingMetadataRequest = undefined;
+                }
               }),
             );
         }),
         takeUntil(this.destroyed),
       )
-      .subscribe((data) => {
-        const opProfile = data as OpProfileProto | null;
-        if (!opProfile) {
-          // DataServiceV2 maps HTTP errors to null, so clear the cache key to
-          // allow retries while keeping empty objects ({}) cached.
-          this.servingMetadataKey = undefined;
-        }
-        this.servingMetadataByProgramId.set(
-          buildServingMetadataByProgramId(
-            opProfile?.byProgramExcludeIdle ?? opProfile?.byProgram,
-          ),
-        );
+      .subscribe((metadata) => {
+        this.servingMetadataByProgramId.set(metadata);
       });
     const resolveSessionId = utils.createSessionIdResolver();
     combineLatest([this.route.params, this.route.queryParams])
@@ -277,11 +275,13 @@ export class GraphViewer implements OnDestroy {
           this.throbber.setActive(false);
           return;
         }
+        // Capture cache-bypass flag before primary tool calls consume it.
+        const bypassCache = this.dataService.isCacheBypassEnabled();
         this.loadDefaultGraphOptionsFromOpProfile(graphTypeToken);
         // Start initData first so deep-linked op-profile loads consume cache
         // bypass params before serving metadata while keeping both in flight.
         const initDataPromise = this.initData(routeToken, graphTypeToken);
-        this.loadProgramServingMetadata();
+        this.loadProgramServingMetadata(bypassCache);
         await initDataPromise;
         if (
           this.isStaleRouteLoad(routeToken) ||
@@ -594,32 +594,38 @@ export class GraphViewer implements OnDestroy {
     this.loadingOpProfile = false;
   }
 
-  private resetServingMetadataState(): void {
+  private resetServingMetadataState(cancelInFlight = true): void {
     this.servingMetadataKey = undefined;
+    this.activeServingMetadataRequest = undefined;
     this.servingMetadataByProgramId.set(new Map());
-    this.servingMetadataRequest$.next(null);
+    if (cancelInFlight) {
+      this.servingMetadataRequest$.next(undefined);
+    }
   }
 
-  private loadProgramServingMetadata(): void {
-    const key = `${this.sessionId}\0${this.host}`;
-    if (key === this.servingMetadataKey) {
+  private loadProgramServingMetadata(bypassCache: boolean): void {
+    const key = buildServingMetadataKey(this.sessionId, this.host);
+    // Skip active same-key non-bypass requests so switchMap does not
+    // unsubscribe and drop the service's shareReplay({refCount: true}) to 0.
+    // Settled keys still flow through so uncached null, error, or sync-throw
+    // failures retry (cache hits synchronously emit the same Map reference).
+    if (!bypassCache && this.activeServingMetadataRequest?.key === key) {
       return;
     }
-    this.resetServingMetadataState();
-    this.servingMetadataKey = key;
-    const params = new Map<string, string>();
-    // Prune child op subtrees to keep the response lightweight; the backend
-    // still includes all top-level program nodes carrying serving metadata.
-    params.set('op_profile_limit', '1');
-    params.set('use_xplane', '1');
-    // Pin program grouping so forwarded query params cannot drop program trees.
-    params.set('group_by', 'program');
-    params.set('program_serving_metadata', 'true');
-    this.servingMetadataRequest$.next({
+    if (bypassCache || key !== this.servingMetadataKey) {
+      this.resetServingMetadataState(/* cancelInFlight= */ false);
+    }
+    const request: ServingMetadataRequest = {
+      key,
       sessionId: this.sessionId,
       host: this.host,
-      params,
-    });
+      bypassCache,
+    };
+    this.servingMetadataKey = key;
+    // Assign before next() so synchronous teardown and synchronous cache-hit
+    // completion match this request.
+    this.activeServingMetadataRequest = request;
+    this.servingMetadataRequest$.next(request);
   }
 
   async loadHloOpProfileData(loadToken = this.routeLoadToken) {

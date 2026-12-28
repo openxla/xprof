@@ -1,0 +1,193 @@
+/**
+ * @license
+ * Copyright 2026 The OpenXLA Authors.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+// Scoped Material 3 bridge for Angular Material components under `.xprof-gm3`.
+// Emits zero rules outside `.xprof-gm3` so legacy views remain unaffected when
+// the Material 3 flag is disabled.
+
+@use '@angular/material' as mat;
+
+$gm3-primary-palette: mat.$azure-palette;
+$gm3-tertiary-palette: mat.$blue-palette;
+
+/// Returns a Material 3 theme at `$density-scale` whose colors and typography
+/// reference the `--mat-sys-*` system variables.
+@function _gm3-theme($density-scale) {
+  @return mat.define-theme(
+    (
+      color: (
+        theme-type: light,
+        primary: $gm3-primary-palette,
+        tertiary: $gm3-tertiary-palette,
+        use-system-variables: true,
+        system-variables-prefix: mat-sys,
+      ),
+      typography: (
+        use-system-variables: true,
+        system-variables-prefix: mat-sys,
+      ),
+      density: (
+        scale: $density-scale,
+      ),
+    )
+  );
+}
+
+$gm3-theme: _gm3-theme(-2);
+
+// Density -2 hides the floating label of filled form fields, so form fields
+// and the select arrow offset that follows the label stay at density -1.
+$gm3-form-field-theme: _gm3-theme(-1);
+
+// Keep toolbar density at 0 so toolbar height stays 64px, matching the top
+// offset of `mat-sidenav-container` in `main_page.ng.html`.
+$gm3-toolbar-theme: _gm3-theme(0);
+
+/// Component color themes re-emitted onto nested dark containers so
+/// `var(--mat-sys-*)` re-resolves against dark tokens even when dark mode is
+/// toggled on `body` or a `[data-theme='dark']` subtree below `html`.
+@mixin _gm3-component-colors {
+  @include mat.autocomplete-color($gm3-theme);
+  @include mat.select-color($gm3-form-field-theme);
+  @include mat.option-color($gm3-theme);
+  @include mat.dialog-color($gm3-theme);
+  @include mat.card-color($gm3-theme);
+  @include mat.expansion-color($gm3-theme);
+  @include mat.table-color($gm3-theme);
+  @include mat.paginator-color($gm3-theme);
+  @include mat.form-field-color($gm3-form-field-theme);
+  @include mat.input-color($gm3-theme);
+  @include mat.menu-color($gm3-theme);
+  @include mat.sidenav-color($gm3-theme);
+  @include mat.toolbar-color($gm3-toolbar-theme);
+  @include mat.tooltip-color($gm3-theme);
+}
+
+/// Emits Material 3 component themes (compact -2 density, system-variable color
+/// bindings) scoped strictly under `.xprof-gm3` for Light and Dark modes.
+/// Include it after the legacy component themes so that it wins where both
+/// target the same element with equal specificity.
+@mixin gm3-bridge {
+  .xprof-gm3 {
+    @include mat.autocomplete-theme($gm3-theme);
+    @include mat.select-theme($gm3-form-field-theme);
+    @include mat.option-theme($gm3-theme);
+    @include mat.dialog-theme($gm3-theme);
+    @include mat.card-theme($gm3-theme);
+    @include mat.expansion-theme($gm3-theme);
+    @include mat.table-theme($gm3-theme);
+    @include mat.paginator-theme($gm3-theme);
+    @include mat.form-field-theme($gm3-form-field-theme);
+    // M3 leaves outlined-label-text-populated-size null so the legacy M2 16px
+    // token would otherwise inherit from html; bind it to the M3 body scale.
+    @include mat.form-field-overrides(
+      (
+        outlined-label-text-populated-size: var(--mat-sys-body-large-size),
+      )
+    );
+    @include mat.input-theme($gm3-theme);
+    @include mat.menu-theme($gm3-theme);
+    @include mat.sidenav-theme($gm3-theme);
+    @include mat.toolbar-theme($gm3-toolbar-theme);
+    @include mat.tooltip-theme($gm3-theme);
+
+    background-color: var(--mat-sys-surface);
+    color: var(--mat-sys-on-surface);
+  }
+
+  // Re-emit component color tokens and surface colors on dark `body` and
+  // `[data-theme='dark']` subtrees inside `.xprof-gm3` (avoiding bare
+  // `.dark-theme` so legacy Overview cards remain Light) so overlays and dark
+  // subtrees re-resolve `var(--mat-sys-*)` against dark tokens.
+  html.xprof-gm3 body.dark-theme,
+  .xprof-gm3 [data-theme='dark'] {
+    @include _gm3-component-colors;
+
+    background-color: var(--mat-sys-surface);
+    color: var(--mat-sys-on-surface);
+  }
+
+  // The legacy theme sets checkbox, pseudo-checkbox, slide toggle and tab
+  // tokens on the component elements, which beats values inherited from
+  // `.xprof-gm3`, so these components are themed on their own elements.
+  .xprof-gm3 .mat-mdc-checkbox {
+    @include mat.checkbox-theme($gm3-theme);
+  }
+
+  .xprof-gm3 .mat-mdc-select-panel,
+  .xprof-gm3 .mat-pseudo-checkbox {
+    @include mat.pseudo-checkbox-theme($gm3-theme);
+  }
+
+  .xprof-gm3 .mat-mdc-slide-toggle {
+    @include mat.slide-toggle-theme($gm3-theme);
+    // M3 leaves these five tokens null, so clear the inherited M2 values with
+    // `initial` (`unset` would keep inheriting M2) so the selected handle stays
+    // inside the track and does not retain M2 surface color or elevation.
+    @include mat.slide-toggle-overrides(
+      (
+        handle-width: initial,
+        handle-height: initial,
+        handle-surface-color: initial,
+        handle-elevation-shadow: initial,
+        disabled-handle-elevation-shadow: initial,
+      )
+    );
+  }
+
+  .xprof-gm3 .mat-mdc-tab-group,
+  .xprof-gm3 .mat-mdc-tab-nav-bar,
+  .xprof-gm3 .mat-mdc-tab-header {
+    @include mat.tabs-theme($gm3-theme);
+  }
+
+  .xprof-gm3 .mat-mdc-slider {
+    @include mat.slider-theme($gm3-theme);
+  }
+
+  .xprof-gm3 .mat-mdc-progress-bar {
+    @include mat.progress-bar-theme($gm3-theme);
+  }
+
+  // Switch built-in browser UI (scrollbars, native controls) to dark under all
+  // active dark-mode scopes paired with `.xprof-gm3`, and bind filled form
+  // fields to the neutral high-contrast tonal surface container.
+  html.dark-theme.xprof-gm3,
+  html.dark-theme .xprof-gm3,
+  html.xprof-gm3 body.dark-theme,
+  body.dark-theme.xprof-gm3,
+  body.dark-theme .xprof-gm3,
+  html.dark.xprof-gm3,
+  html.dark .xprof-gm3,
+  .xprof-gm3[data-theme='dark'],
+  .xprof-gm3 [data-theme='dark'],
+  [data-theme='dark'] .xprof-gm3 {
+    color-scheme: dark;
+
+    @include mat.form-field-overrides(
+      (
+        filled-container-color: var(--mat-sys-surface-container-highest),
+        select-option-text-color: var(--mat-sys-on-surface),
+        select-disabled-option-text-color: color-mix(
+          in srgb,
+          var(--mat-sys-on-surface) 38%,
+          transparent
+        ),
+      )
+    );
+  }
+}

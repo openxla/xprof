@@ -39,6 +39,7 @@ xprof_ng_module(
         "@org_xprof//frontend/app/common/constants",
         "@org_xprof//frontend/app/common/interfaces",
         "@org_xprof//frontend/app/common/utils",
+        "@org_xprof//frontend/app/common/utils:gm3_flag",
         "@org_xprof//frontend/app/components/diagnostics_view",
         "@org_xprof//frontend/app/components/trace_viewer_container",
         "@org_xprof//frontend/app/components/trace_viewer_v2:app_bundle_ts",

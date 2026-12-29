@@ -6,6 +6,8 @@
 #include <memory>
 #include <string>
 #include <unordered_map>
+#include <utility>
+#include <vector>
 
 #include "emscripten/val.h"
 #include "absl/base/no_destructor.h"
@@ -275,6 +277,9 @@ class Application {
       RequestRedraw();
     }
   }
+  void set_timeline_for_test(std::unique_ptr<Timeline> timeline) {
+    timeline_ = std::move(timeline);
+  }
 
  private:
   friend class absl::NoDestructor<Application>;
@@ -315,6 +320,15 @@ class Application {
   ImGuiMouseCursor last_cursor_ = ImGuiMouseCursor_Arrow;
   bool frame_active_ = false;
 };
+
+// Converts a JS array of highlight target objects passed from the page:
+//   - `{kind: "time_range", startUs, endUs}` (finite, `endUs >= startUs`)
+//   - `{kind: "event", name, startUs, durationUs, pid?, trackName?}`
+//   - `{kind: "counter", name, timeUs, pid?}`
+// Reads at most `Timeline::kMaxTemporaryHighlightTargets` elements, and skips
+// invalid or unrecognized entries.
+std::vector<TemporaryHighlightTarget> ParseTemporaryHighlightTargets(
+    const emscripten::val& targets);
 
 }  // namespace traceviewer
 

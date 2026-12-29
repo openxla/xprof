@@ -108,6 +108,17 @@ inline constexpr float kRoleHeaderTintOpacity = 0.12f;
 inline constexpr ImU32 kCounterHoverColor = kBlue80;
 inline constexpr ImU32 kHoverMaskColor = kTransparentWhiteColor;
 inline constexpr ImU32 kSelectedBorderColor = kBlueColor;
+// The temporary highlight (see Timeline::SetTemporaryHighlight()) is amber,
+// which nothing else on the timeline uses: a ring around a visible event, and
+// a subtle translucent column with soft edges over time-range, counter, or
+// off-track/unmatched targets.
+inline constexpr ImU32 kTemporaryHighlightColor = IM_COL32(255, 193, 7, 255);
+inline constexpr ImU32 kTemporaryHighlightColumnColor =
+    IM_COL32(255, 193, 7, 24);
+inline constexpr ImU32 kTemporaryHighlightColumnEdgeColor =
+    IM_COL32(255, 193, 7, 110);
+// A dark line around the ring keeps it visible on a light background.
+inline constexpr ImU32 kTemporaryHighlightOutlineColor = IM_COL32(0, 0, 0, 140);
 inline constexpr Pixel kCounterHoverThickness = 3.5f;
 // The arrows between the selected HLO op and its operands and consumers run
 // up or down from a bar, along a lane outside the rows involved, and up or

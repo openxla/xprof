@@ -36,7 +36,7 @@
     <div class="header-top">
       <div class="header-actions">
         <button
-          *ngIf="s.isZoomed"
+          *ngIf="showFitButton && s.isZoomed"
           type="button"
           class="fit-button"
           (click)="resetZoom($event)"
@@ -82,11 +82,10 @@
       [class.dragging-pan]="isDragging && dragMode === 'pan'"
       [class.dragging-resize]="isDragging && (dragMode === 'resize-left' || dragMode === 'resize-right')"
       [class.dragging-scrub]="isDragging && dragMode === 'scrub'"
+      [class.overlay-hovered]="isOverlayHovered && !isDragging"
       (mousedown)="onTrackMouseDown($event)"
       (dblclick)="onTrackDoubleClick($event)"
       (wheel)="onTrackWheel($event)"
-      (mousemove)="onTrackMouseMove($event)"
-      (mouseleave)="onTrackMouseLeave()"
     >
       <div class="minimap-grid" aria-hidden="true">
         <div
@@ -174,14 +173,24 @@
         aria-hidden="true"
       ></div>
 
+      <canvas
+        *ngIf="hasOverlayCanvas"
+        #overlayCanvas
+        class="minimap-overlay-canvas"
+        aria-hidden="true"
+      ></canvas>
+
       <div
         class="minimap-lens"
         [class.dragging]="isDragging && dragMode === 'pan'"
+        [class.overlay-hovered]="isOverlayHovered && !isDragging"
         [class.at-start]="s.lensLeftPercent <= 0.5"
         [class.at-end]="s.lensLeftPercent + s.lensWidthPercent >= 99.5"
         [style.left.%]="s.lensLeftPercent"
         [style.width.%]="s.lensWidthPercent"
+        tabindex="0"
         (mousedown)="onLensMouseDown($event)"
+        (keydown)="onLensKeyDown($event)"
         role="slider"
         [attr.aria-label]="s.isTimeAxis ? 'Visible timeline window' : 'Visible schedule window'"
         [attr.aria-valuemin]="s.dataStartUs"
@@ -223,12 +232,26 @@
       <div
         *ngIf="hoverInfo as h"
         class="minimap-hover-pill"
+        [class.has-overlay-preview]="!!h.overlayPreview"
         [class.align-left]="h.align === 'left'"
         [class.align-right]="h.align === 'right'"
         [style.left.%]="h.leftPercent"
         aria-hidden="true"
       >
-        <span class="hover-bundle">{{ s.isTimeAxis ? h.bundleLabel : 'Bundle ' + h.bundleLabel }}</span>
+        <span *ngIf="!s.isTimeAxis || !h.overlayPreview" class="hover-bundle">{{ s.isTimeAxis ? h.bundleLabel : 'Bundle ' + h.bundleLabel }}</span>
+        <ng-container *ngIf="h.overlayPreview as op">
+          <span
+            class="hover-chip hover-overlay-chip"
+            [style.--chip-bg]="op.badgeColor"
+            [style.--chip-fg]="op.badgeTextColor"
+          >
+            {{ op.badgeLabel }}
+          </span>
+          <span class="hover-overlay-title">{{ op.title }}</span>
+          <span *ngIf="op.snippet" class="hover-detail hover-overlay-snippet">{{ op.snippet }}</span>
+          <span class="hover-overlay-hint">{{ op.hint }}</span>
+        </ng-container>
+        <ng-container *ngIf="!h.overlayPreview">
         <ng-container *ngIf="h.target || h.trackName; else binSummary">
           <span *ngIf="h.trackName" class="hover-track">{{ h.trackName }}</span>
           <span
@@ -270,6 +293,51 @@
           </span>
           <span *ngIf="h.region" class="hover-region">{{ h.region }}</span>
         </ng-template>
+        </ng-container>
+      </div>
+
+      <div
+        *ngIf="clusterPopover as pop"
+        #clusterPopover
+        class="minimap-cluster-popover"
+        [class.align-left]="pop.align === 'left'"
+        [class.align-right]="pop.align === 'right'"
+        [style.left.%]="pop.leftPercent"
+        [style.max-height.px]="pop.maxHeightPx"
+        role="group"
+        aria-label="Clustered annotations and bookmarks"
+        (mousedown)="$event.stopPropagation()"
+        (dblclick)="$event.stopPropagation()"
+        (wheel)="$event.stopPropagation()"
+      >
+        <div class="cluster-popover-header">
+          <span>{{ pop.totalCount }} markers at this position</span>
+        </div>
+        <div class="cluster-popover-list">
+          <button
+            *ngFor="let item of pop.items; trackBy: trackByClusterPopoverItem"
+            type="button"
+            class="cluster-popover-item"
+            (click)="onClusterPopoverItemClick(item.marker, $event)"
+            (keydown.enter)="onClusterPopoverItemClick(item.marker, $event)"
+            (keydown.space)="onClusterPopoverItemClick(item.marker, $event)"
+          >
+            <span
+              class="hover-chip cluster-item-badge"
+              [style.--chip-bg]="item.badgeColor"
+              [style.--chip-fg]="item.badgeTextColor"
+            >
+              {{ item.kindLabel }}
+            </span>
+            <span class="cluster-item-text">
+              <span class="cluster-item-label">{{ item.marker.label }}</span>
+              <span *ngIf="item.marker.previewText" class="cluster-item-snippet">{{ item.marker.previewText }}</span>
+            </span>
+          </button>
+        </div>
+        <div *ngIf="pop.overflowCount > 0" class="cluster-popover-overflow">
+          and {{ pop.overflowCount }} more in Annotations panel
+        </div>
       </div>
     </div>
   </div>

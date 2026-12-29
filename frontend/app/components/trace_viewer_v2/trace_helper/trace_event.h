@@ -39,6 +39,11 @@ EventId GenerateEventId(absl::string_view name, Microseconds ts,
 // 64-bit fingerprint hash. Empty strings return 0.
 uint64_t ParseFlowIdString(absl::string_view id_str);
 
+// Parses a JS-supplied `double` process ID into an optional `ProcessId`.
+// Finite negative integers map to `std::nullopt` (wildcard / any process).
+// Non-finite, fractional, or out-of-range (`>= 2^64`) values return false.
+bool ParseProcessId(double pid, std::optional<ProcessId>& out);
+
 // The phase of the event.
 // More phases are defined in:
 // https://source.chromium.org/chromium/chromium/src/+/main:base/trace_event/common/trace_event_common.h;l=1070-1093;drc=3874c9832e2de7ebf55eb4cad2bf9683556fb5e9

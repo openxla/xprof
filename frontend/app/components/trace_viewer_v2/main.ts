@@ -305,6 +305,57 @@ declare function loadWasmTraceViewerModule(
   options?: object,
 ): Promise<TraceViewerV2Module>;
 
+/**
+ * Whether `RevealEventByIdentity` found the event: exactly one loaded event
+ * matched, none did, or several did and none of them could be preferred.
+ */
+export type EventLookupStatus = 'found' | 'not_found' | 'ambiguous';
+
+/**
+ * A time range that `SetTemporaryHighlight` highlights on the timeline, or a
+ * timestamp if `endUs` equals `startUs`. Times are in microseconds.
+ *
+ * WASM reads the properties of a target by name, so the targets are `declare
+ * interface`s to keep their property names from being renamed by the compiler.
+ */
+export declare interface TemporaryHighlightTimeRange {
+  kind: 'time_range';
+  startUs: number;
+  endUs: number;
+}
+
+/**
+ * An event that `SetTemporaryHighlight` highlights on the timeline. Its name,
+ * start and duration identify it, because its index changes when trace data
+ * is reloaded. `pid` and `trackName` tell it apart from an event with the
+ * same name and time on another track; without them, any track matches.
+ */
+export declare interface TemporaryHighlightEvent {
+  kind: 'event';
+  name: string;
+  startUs: number;
+  durationUs: number;
+  pid?: number;
+  trackName?: string;
+}
+
+/**
+ * A sample of the counter track `name` that `SetTemporaryHighlight` highlights
+ * on the timeline.
+ */
+export declare interface TemporaryHighlightCounter {
+  kind: 'counter';
+  name: string;
+  timeUs: number;
+  pid?: number;
+}
+
+/** What `SetTemporaryHighlight` highlights on the timeline. */
+export type TemporaryHighlightTarget =
+  | TemporaryHighlightTimeRange
+  | TemporaryHighlightEvent
+  | TemporaryHighlightCounter;
+
 declare global {
   interface Window {
     wasmMemoryBytes: number;
@@ -419,6 +470,47 @@ declare global {
    * `SelectAdjacentEvent` in application.cc).
    */
   SelectAdjacentEvent?(opName: string, isOperand: boolean): void;
+  /**
+   * Selects the loaded event with this name, start and duration and brings it
+   * into view without changing the zoom level. A negative `pid` and an empty
+   * `trackName` match any process and any track. Selects nothing if no event
+   * or several events match, and shows no notification then, so the caller is
+   * to tell the user. Registered as a module-level Emscripten function (see
+   * `RevealEventByIdentity` in application.cc).
+   */
+  RevealEventByIdentity?(
+    name: string,
+    startUs: number,
+    durationUs: number,
+    pid: number,
+    trackName: string,
+  ): EventLookupStatus;
+  /**
+   * Highlights `targets` on the timeline until they are replaced or cleared,
+   * for example while a related item is hovered: a translucent column marks
+   * the time of each target, and a ring the event of an event target if
+   * exactly one loaded event matches it. This only draws. It does not select,
+   * scroll, zoom or pan, so a target that is out of view stays out of view.
+   * Registered as a module-level Emscripten function, like the three below
+   * (see `SetTemporaryHighlight` in application.cc).
+   */
+  SetTemporaryHighlight?(targets: readonly TemporaryHighlightTarget[]): void;
+  /**
+   * Highlights the event that `SelectAdjacentEvent(opName, isOperand)` would
+   * focus the timeline on. Returns whether there is one, and clears the
+   * highlight if not.
+   */
+  SetTemporaryHighlightAdjacentEvent?(
+    opName: string,
+    isOperand: boolean,
+  ): boolean;
+  /**
+   * Highlights the selected event. Returns whether there is one, and clears
+   * the highlight if not.
+   */
+  SetTemporaryHighlightSelectedEvent?(): boolean;
+  /** Removes the highlight that the three functions above set. */
+  ClearTemporaryHighlight?(): void;
   canvas: HTMLCanvasElement;
   callMain(args: string[]): void;
   preinitializedWebGPUDevice: GPUDevice | null;
@@ -528,6 +620,7 @@ declare global {
        * have is infinite.
        */
       setLoadedRequestRange?(startUs: number, endUs: number): void;
+      setUserVisibleRange?(startUs: number, endUs: number): void;
       getDataTimeRange?(): [number, number] | undefined;
       setVisibleFlowCategory(categoryId: number): void;
       setVisibleFlowCategories(categoryIds: number[]): void;

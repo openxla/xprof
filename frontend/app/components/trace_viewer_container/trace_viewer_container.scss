@@ -14,6 +14,75 @@ $search-bar-height: 56px;
   background: var(--mat-sys-surface-container-low);
 }
 
+:host.dark-theme {
+  color: var(--mat-sys-on-surface);
+  color-scheme: dark;
+  // Re-bind legacy Material Web color aliases inside the dark host so child
+  // widgets like `timeline-player` inherit dark M3 tokens instead of `:root`.
+  --md-sys-color-on-primary: var(--mat-sys-on-primary);
+  --md-sys-color-on-secondary-container: var(--mat-sys-on-secondary-container);
+  --md-sys-color-on-surface-variant: var(--mat-sys-on-surface-variant);
+  --md-sys-color-on-surface: var(--mat-sys-on-surface);
+  --md-sys-color-outline-variant: var(--mat-sys-outline-variant);
+  --md-sys-color-primary-container: var(--mat-sys-primary-container);
+  --md-sys-color-primary: var(--mat-sys-primary);
+  --md-sys-color-secondary-container: var(--mat-sys-secondary-container);
+  --md-sys-color-surface-container-highest: var(--mat-sys-surface-container-highest);
+  --md-sys-color-surface-container-low: var(--mat-sys-surface-container-low);
+  --md-sys-color-surface-container: var(--mat-sys-surface-container);
+  --md-sys-color-surface: var(--mat-sys-surface);
+
+  .search-container {
+    border: 1px solid var(--mat-sys-outline-variant);
+  }
+
+  .search-container mat-form-field.search-form-field
+    ::ng-deep
+    [class*='mat-mdc-text-field-wrapper'],
+  .mouse-mode-container {
+    background-color: var(--mat-sys-surface-container-high);
+  }
+
+  .canvas-label-editor {
+    background: var(--mat-sys-surface-container-high);
+    border-color: var(--mat-sys-primary);
+    color: var(--mat-sys-on-surface);
+
+    &.bookmark {
+      border-color: #ff79c6;
+    }
+  }
+
+  .canvas-label-editor-input::placeholder {
+    color: var(--mat-sys-on-surface-variant);
+  }
+
+  ::ng-deep as-split > .as-split-gutter .as-split-gutter-icon {
+    filter: invert(0.82);
+  }
+
+  .drawer {
+    border: 1px solid var(--mat-sys-outline-variant);
+
+    table.mat-mdc-table {
+      th.mat-mdc-header-cell,
+      td.mat-mdc-cell,
+      td.mat-mdc-footer-cell {
+        border-bottom: 1px solid var(--mat-sys-outline-variant);
+      }
+
+      tr.mat-mdc-row:hover {
+        background-color: var(--mat-sys-surface-container-high);
+      }
+    }
+
+    .single-event-details .json-event-details {
+      --ngx-json-string: var(--mat-sys-tertiary);
+      --ngx-json-boolean: var(--mat-sys-warning);
+    }
+  }
+}
+
 :host:fullscreen {
   background: var(--mat-sys-surface-container-low);
   padding: 16px;
@@ -933,7 +1002,9 @@ canvas.emscripten {
   max-width: 480px;
   margin: 0;
   padding: 0;
-  transition: flex-basis 200ms cubic-bezier(0.2, 0, 0, 1);
+  @media (prefers-reduced-motion: no-preference) {
+    transition: flex-basis 200ms cubic-bezier(0.2, 0, 0, 1);
+  }
 
   &:focus-within,
   &.has-query {
@@ -1853,24 +1924,134 @@ button.overflow-menu-btn.mat-mdc-icon-button {
     }
 
     .hlo-mini-graph-section {
+      position: relative;
       margin-bottom: 10px;
       border: 1px solid var(--mat-sys-outline-variant, #e0e0e0);
       border-radius: 6px;
       background-color: #fafafa;
-      contain: inline-size;
       width: 100%;
-      max-width: min(100%, calc(40cqw - 26px), 760px);
+      max-width: min(100%, 760px);
       box-sizing: border-box;
-      overflow: hidden auto;
+      overflow: auto;
       max-height: 280px;
       padding: 5px;
 
+      .hlo-mini-graph-loading {
+        position: absolute;
+        inset: 0;
+        margin: auto;
+        width: 18px;
+        height: 18px;
+        pointer-events: none;
+        border-radius: 50%;
+        background: inherit;
+
+        @media (prefers-reduced-motion: no-preference) {
+          animation: fadeIn 100ms ease 150ms backwards;
+        }
+
+        @media (prefers-reduced-motion: reduce) {
+          box-sizing: border-box;
+          border: 2px solid var(--mat-sys-primary);
+          border-inline-end-color: transparent;
+
+          mat-progress-spinner {
+            display: none;
+          }
+        }
+      }
+
+      // Center a cold lookup. On a preview, favor the empty neighbor column.
+      &:has(.hlo-mini-graph-loading:only-child) {
+        min-height: 48px;
+      }
+
+      &:has(.diagram-operand) .hlo-mini-graph-loading {
+        left: 66.67%;
+      }
+
+      &:has(.diagram-consumer) .hlo-mini-graph-loading {
+        right: 66.67%;
+      }
+
+      &:has(.diagram-operand):has(.diagram-consumer) .hlo-mini-graph-loading {
+        inset: 4px 4px auto auto;
+      }
+
+      .hlo-mini-graph-nav-bar {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        margin-bottom: 4px;
+        font-size: 11px;
+
+        &.empty {
+          position: absolute;
+          width: 1px;
+          height: 1px;
+          margin: 0;
+          overflow: hidden;
+          clip-path: inset(50%);
+          pointer-events: none;
+        }
+      }
+
+      .hlo-mini-graph-back-btn {
+        display: inline-flex;
+        align-items: center;
+        gap: 3px;
+        padding: 1px 6px;
+        border: 1px solid var(--mat-sys-outline-variant, #dadce0);
+        border-radius: 4px;
+        background: #fff;
+        color: #3c4043;
+        font-size: 11px;
+        cursor: pointer;
+
+        mat-icon {
+          font-size: 14px;
+          width: 14px;
+          height: 14px;
+        }
+      }
+
+      .hlo-mini-graph-nav-status {
+        color: #b06000;
+        font-size: 11px;
+      }
+
+      // Shared minimum width keeps the 3-column HTML header aligned with the
+      // 3-column SVG viewBox layout in `hlo_mini_graph.ts` and enables
+      // horizontal scrolling inside narrow drawers.
+      $mini-graph-min-width: 340px;
+      .hlo-mini-graph-header {
+        display: grid;
+        grid-template-columns: repeat(3, 1fr);
+        gap: 10px;
+        min-width: $mini-graph-min-width;
+        padding: 0 2px 3px;
+        font-size: 9.5px;
+        font-weight: 600;
+        letter-spacing: 0.03em;
+        text-transform: uppercase;
+        color: #5f6368;
+      }
       .hlo-mini-graph-svg {
         display: block;
         width: 100%;
+        min-width: $mini-graph-min-width;
         height: auto;
+        overflow: visible;
         font-family: 'Roboto Mono', monospace;
         user-select: none;
+      }
+
+      .mini-graph-arrow-head {
+        fill: #999;
+      }
+
+      .mini-graph-arrow-head-muted {
+        fill: #b8bec4;
       }
 
       .mini-graph-edge {
@@ -1885,19 +2066,28 @@ button.overflow-menu-btn.mat-mdc-icon-button {
 
       .mini-graph-node-group {
         cursor: default;
+        outline: none;
 
         .diagram-node {
           fill: #fff;
           stroke: #ccc;
           stroke-width: 1.5;
-          transition:
-            fill 100ms ease,
-            stroke 100ms ease;
+
+          @media (prefers-reduced-motion: no-preference) {
+            transition:
+              fill 100ms ease,
+              stroke 100ms ease,
+              stroke-width 100ms ease;
+          }
+        }
+
+        &:focus-visible .diagram-node {
+          outline: 2px solid #1a73e8;
+          outline-offset: 2px;
         }
 
         &.clickable {
           cursor: pointer;
-          outline: none;
         }
 
         &.selected-node .diagram-node {
@@ -1918,21 +2108,22 @@ button.overflow-menu-btn.mat-mdc-icon-button {
           stroke-width: 1.5;
         }
 
-        &.clickable:hover .diagram-node,
-        &.clickable:focus-visible .diagram-node {
-          fill: #ffe066;
-          stroke: #ffc107;
-          stroke-width: 2;
+        &.diagram-overflow .diagram-node {
+          fill: #f1f3f4;
+          stroke: #80868b;
+          stroke-dasharray: 3 2;
+          stroke-width: 1.5;
         }
 
-        &.selected-node.clickable:hover .diagram-node,
-        &.selected-node.clickable:focus-visible .diagram-node {
-          fill: #ffe066;
-          stroke: #007bff;
-          stroke-width: 2;
+        &.clickable:hover .diagram-node,
+        &.clickable:focus-visible .diagram-node {
+          stroke: #ffc107;
+          stroke-width: 2.5;
         }
 
         &.non-clickable {
+          cursor: not-allowed;
+
           .diagram-node {
             stroke-dasharray: 4 2;
           }
@@ -1973,6 +2164,61 @@ button.overflow-menu-btn.mat-mdc-icon-button {
           pointer-events: none;
           font-size: 9.6px;
           fill: #555;
+        }
+      }
+
+      // Dark canvas palette tokens (e.g. Dracula, Monokai, Solarized Dark);
+      // text/fill pairs maintain WCAG AA (>= 4.5:1) contrast.
+      &.dark-theme {
+        --mg-bg: #282a36;
+        --mg-border: #44475a;
+        --mg-header: #bd93f9;
+        --mg-edge: #9aa7d4;
+        --mg-edge-muted: #6272a4;
+        --mg-title: #f8f8f2;
+        --mg-subtitle: #d0d5e8;
+        --mg-disabled-title: #cdd3ea;
+        --mg-disabled-subtitle: #a6b0d6;
+
+        background-color: var(--mg-bg);
+        border-color: var(--mg-border);
+
+        .hlo-mini-graph-header { color: var(--mg-header); }
+        .hlo-mini-graph-nav-status { color: #ffb86c; }
+        .mini-graph-arrow-head { fill: var(--mg-edge); }
+        .mini-graph-arrow-head-muted { fill: var(--mg-edge-muted); }
+        .mini-graph-edge {
+          stroke: var(--mg-edge);
+          &.non-clickable-edge { stroke: var(--mg-edge-muted); }
+        }
+        .hlo-mini-graph-back-btn {
+          background: #343746;
+          border-color: var(--mg-edge-muted);
+          color: var(--mg-title);
+          &:hover { background: var(--mg-border); }
+        }
+
+        .mini-graph-node-group {
+          .diagram-node { fill: #343746; stroke: var(--mg-edge-muted); }
+          &:focus-visible .diagram-node { outline-color: #8be9fd; }
+          &.selected-node .diagram-node { fill: #1f3347; stroke: #8be9fd; }
+          &.diagram-operand .diagram-node { fill: #1f382d; stroke: #50fa7b; }
+          &.diagram-consumer .diagram-node { fill: #3d2230; stroke: #ff79c6; }
+          &.diagram-overflow .diagram-node { fill: #343746; stroke: var(--mg-edge); }
+          &.clickable:hover .diagram-node,
+          &.clickable:focus-visible .diagram-node {
+            stroke: #ffc107;
+          }
+          &.non-clickable {
+            .diagram-node { fill: #2d3240; stroke: var(--mg-edge-muted); }
+            &.selected-node .diagram-node { fill: #253342; stroke: #6a9fb5; }
+            &.diagram-operand .diagram-node { fill: #273332; stroke: #5a7a6e; }
+            &.diagram-consumer .diagram-node { fill: #352734; stroke: #8c6478; }
+            .mini-graph-node-title { fill: var(--mg-disabled-title); }
+            .mini-graph-node-subtitle { fill: var(--mg-disabled-subtitle); }
+          }
+          .mini-graph-node-title { fill: var(--mg-title); }
+          .mini-graph-node-subtitle { fill: var(--mg-subtitle); }
         }
       }
     }
@@ -2118,6 +2364,6 @@ button.overflow-menu-btn.mat-mdc-icon-button {
   font-size: 18px;
   width: 18px;
   height: 18px;
-  color: var(--md-sys-color-primary, #0b57d0);
+  color: var(--mat-sys-primary, #0b57d0);
   margin-right: 2px;
 }

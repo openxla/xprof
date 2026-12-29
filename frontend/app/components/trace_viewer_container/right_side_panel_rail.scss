@@ -32,8 +32,8 @@ button.rsp-rail-collapse.mat-mdc-icon-button {
 }
 
 button.rsp-rail-btn.mat-mdc-icon-button.active {
-  background: #d3e3fd;
-  color: #041e49;
+  background: var(--mat-sys-primary-container);
+  color: var(--mat-sys-on-primary-container);
 
   &::before {
     content: '';
@@ -43,7 +43,7 @@ button.rsp-rail-btn.mat-mdc-icon-button.active {
     bottom: 7px;
     width: 3px;
     border-radius: 3px 0 0 3px;
-    background: #0b57d0;
+    background: var(--mat-sys-primary);
   }
 }
 
@@ -84,4 +84,25 @@ button.rsp-rail-btn.mat-mdc-icon-button.active {
 
 .rsp-rail-collapse mat-icon.collapsed {
   transform: rotate(180deg);
+}
+
+:host-context(.dark-theme),
+:host-context([data-theme='dark']) {
+  .rsp-rail-badge {
+    border-color: var(--mat-sys-surface-container-low);
+
+    &.tone-warn {
+      background: var(--mat-sys-error);
+      color: var(--mat-sys-on-error);
+    }
+
+    &.tone-info {
+      background: var(--mat-sys-primary);
+      color: var(--mat-sys-on-primary);
+    }
+  }
+
+  .rsp-rail-divider {
+    background: var(--mat-sys-outline-variant);
+  }
 }

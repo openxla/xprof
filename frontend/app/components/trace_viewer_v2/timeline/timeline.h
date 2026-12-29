@@ -40,6 +40,7 @@
 #include "frontend/app/components/trace_viewer_v2/timeline/expanded_state_key.h"  // IWYU pragma: export
 #include "frontend/app/components/trace_viewer_v2/timeline/packed_timeline_storage.h"  // IWYU pragma: export
 #include "frontend/app/components/trace_viewer_v2/timeline/time_range.h"
+#include "frontend/app/components/trace_viewer_v2/timeline/timeline_event_lookup.h"
 #include "frontend/app/components/trace_viewer_v2/timeline/timeline_hlo_dependencies.h"
 #include "frontend/app/components/trace_viewer_v2/timeline/track_order.h"
 #include "frontend/app/components/trace_viewer_v2/timeline/view_history.h"
@@ -938,6 +939,28 @@ struct FlameChartTimelineData {
   }
 };
 
+// What Timeline::SetTemporaryHighlight() highlights.
+struct TemporaryHighlightTarget {
+  enum class Kind {
+    // The time range that starts at `start_us` and lasts `duration_us`, or the
+    // timestamp `start_us` if the duration is zero.
+    kTimeRange,
+    // The event with this name, start and duration, see EventIdentity.
+    kEvent,
+    // The sample at `start_us` of the counter track `name`.
+    kCounter,
+  };
+  Kind kind = Kind::kTimeRange;
+  Microseconds start_us = 0.0;
+  Microseconds duration_us = 0.0;
+  // The name of the event or of the counter track.
+  std::string name;
+  // The process of the event or of the counter track, if known.
+  std::optional<ProcessId> pid;
+  // The name of the track of the event, if known.
+  std::string track_name;
+};
+
 // Renders an interactive timeline visualization for trace events, handling
 // zooming, panning, and rendering of events grouped into lanes.
 class Timeline {
@@ -1136,9 +1159,19 @@ class Timeline {
   // Animation is useful for smoothing out transitions caused by user actions
   // like zooming to a selection.
   void SetVisibleRange(const TimeRange& range, bool animate = false);
+  // Cancels any pending deferred counter reveal, constrains `range`, snaps the
+  // visible range without animation, and emits `kViewportChanged`. Used for
+  // direct user-driven viewport updates such as minimap gestures.
+  void SetUserVisibleRange(TimeRange range);
   // Animates to `range` (clamped to the loaded data range, without extra
   // padding) and emits `kViewportChanged` so the host URL/state stays in sync.
   void ShowTimeRange(TimeRange range);
+  // Animates the visible range back to the full loaded data range and cancels
+  // any pending deferred counter reveal when data is loaded.
+  void ResetView();
+  // Cancels any pending deferred counter reveal and focuses `range` as a
+  // user-initiated navigation (such as locating an annotation).
+  void FocusUserTimeRange(const TimeRange& range);
   const TimeRange& visible_range() const { return *visible_range_; }
   const TimeRange& visible_range_target() const {
     return visible_range_.target();
@@ -1624,7 +1657,12 @@ class Timeline {
 
   // Suppresses incremental refetch requests while the user is actively
   // dragging the minimap viewport lens or handles.
-  void set_minimap_dragging(bool dragging) { minimap_dragging_ = dragging; }
+  void set_minimap_dragging(bool dragging) {
+    minimap_dragging_ = dragging;
+    if (dragging) {
+      pending_counter_reveal_.reset();
+    }
+  }
   bool minimap_dragging() const { return minimap_dragging_; }
 
   // RAII guard that defers `SyncMinimapState()` until a batch update has
@@ -1908,12 +1946,63 @@ class Timeline {
   // without altering the zoom level.
   void RevealEvent(int event_index);
 
-  // Selects the event matching the given identity (name, start_us, duration_us)
-  // and ensures it is visible. If the given index matches, it is used directly;
-  // otherwise, the event is relocated via a linear scan. If the event cannot be
-  // found, a navigation warning toast is displayed.
+  // Legacy overload that selects the event matching the given identity (name,
+  // start_us, duration_us) on any track within 1 us and ensures it is visible.
+  // If `index` matches, it is used directly; otherwise the event is looked up
+  // by identity, breaking ties with the first match (preferring exact over
+  // near) without showing a warning toast. Displays a navigation warning toast
+  // only if no loaded event matches. Unlike this overload,
+  // RevealEventByIdentity() rejects ambiguous matches.
   void RevealEvent(int index, absl::string_view name, Microseconds start_us,
                    Microseconds duration_us);
+
+  // Selects the event that `identity` identifies and ensures it is visible,
+  // like RevealEvent(int). Does nothing unless exactly one loaded event
+  // matches, see FindEventByIdentity(). Returns whether one did, so that the
+  // caller can tell the user.
+  EventLookupStatus RevealEventByIdentity(const EventIdentity& identity);
+
+  // At most this many targets are highlighted at a time.
+  static constexpr size_t kMaxTemporaryHighlightTargets = 16;
+
+  // Highlights `targets` until they are replaced or cleared, for example while
+  // the user hovers an annotation or an HLO mini graph node. For an event
+  // target that uniquely matches a loaded event on a visible track within the
+  // vertical viewport, draws only an amber ring around that event. Otherwise
+  // (for time ranges, counter samples, unmatched/ambiguous events, or events on
+  // hidden or off-screen tracks), falls back to a translucent vertical column
+  // marking the target's time span. Highlighting only draws: it does not change
+  // the selection, the visible time range, the scroll position, the view
+  // history or the search, and a target that is out of view stays out of view.
+  // Targets beyond `kMaxTemporaryHighlightTargets` are dropped.
+  void SetTemporaryHighlight(std::vector<TemporaryHighlightTarget> targets);
+
+  enum class HloNeighborKind {
+    kOperand,
+    kConsumer,
+  };
+
+  // Highlights the event that the HLO operand or consumer `op_name` of the
+  // selected event resolved to, see SetSelectedEventDependencies(). Clears the
+  // highlight and returns false if it resolved to no loaded event.
+  bool SetTemporaryHighlightAdjacentEvent(absl::string_view op_name,
+                                          HloNeighborKind kind);
+
+  // Highlights the selected event. Clears the highlight and returns false if
+  // no event is selected.
+  bool SetTemporaryHighlightSelectedEvent();
+
+  void ClearTemporaryHighlight();
+
+  // The events of the targets of the temporary highlight, in the order of the
+  // targets: -1 for a target without an event.
+  std::vector<int> temporary_highlight_event_indices_for_test() {
+    std::vector<int> indices;
+    for (TemporaryHighlight& highlight : temporary_highlights_) {
+      indices.push_back(FindTemporaryHighlightEvent(highlight));
+    }
+    return indices;
+  }
 
   // Navigates to and selects the event with the given index, zooming to it.
   void ZoomEvent(int event_index);
@@ -2587,6 +2676,18 @@ class Timeline {
   void RestoreScrollAnchorForReload(
       const std::optional<ScrollAnchor>& fallback_anchor);
 
+  enum class PendingRevealCancelMode {
+    kAlways,
+    kIfTargetLeavesRange,
+  };
+
+  // Applies a user-initiated viewport change, canceling any pending deferred
+  // counter reveal according to `cancel_mode` so a later fetch does not jump
+  // back to it.
+  void ApplyUserVisibleRange(
+      const TimeRange& range, bool animate,
+      PendingRevealCancelMode cancel_mode = PendingRevealCancelMode::kAlways);
+
   // Applies snapping to selected time ranges for the given range.
   void ApplySnapping(TimeRange& range);
 
@@ -3139,9 +3240,9 @@ class Timeline {
   Pixel ResolveOverlayPillY(Pixel base_y, Pixel pill_left, Pixel pill_w,
                             Pixel pill_h);
   void ExpandGroupAndAncestors(int group_index);
-  void EmitCounterSampleSelected(
-      int group_index, size_t sample_index, const CounterData& data, double val,
-      std::optional<int64_t> bundle = std::nullopt) const;
+  void EmitCounterSampleSelected(int group_index, size_t sample_index,
+                                 const CounterData& data, double val,
+                                 std::optional<int64_t> bundle = std::nullopt);
   bool RevealCounterSampleInternal(absl::string_view name, Microseconds time_us,
                                    std::optional<ProcessId> pid,
                                    bool allow_defer);
@@ -3178,6 +3279,26 @@ class Timeline {
 
   // Draws all the bookmarks as vertical lines.
   void DrawBookmarks(Pixel timeline_width, double px_per_time_unit_val);
+
+  // A target of the temporary highlight and the event that it identifies.
+  struct TemporaryHighlight {
+    TemporaryHighlightTarget target;
+    // The index of the event, or -1 if `target` is not an event target or if
+    // not exactly one loaded event matched it.
+    int event_index = -1;
+    // The value of `data_epoch_` when `event_index` was looked up, if it was.
+    std::optional<uint64_t> data_epoch;
+  };
+
+  // Replaces the temporary highlight by the event at `event_index`. Clears it
+  // and returns false if there is no such event.
+  bool SetTemporaryHighlightEvent(int event_index);
+  // Returns the index of the event of `highlight`, or -1 if it has none. Looks
+  // the event up again if the timeline data changed since it was last looked
+  // up, and only then.
+  int FindTemporaryHighlightEvent(TemporaryHighlight& highlight);
+  // Draws the temporary highlight over the tracks.
+  void DrawTemporaryHighlight(Pixel timeline_width, Pixel timeline_y_start);
 
   // Draws a close (x) button visual without side effects.
   void DrawCloseButtonVisual(ImDrawList* draw_list, const ImVec2& button_pos,
@@ -3948,6 +4069,9 @@ class Timeline {
   // Tells the time for `observed_view_since_`.
   absl::AnyInvocable<absl::Time()> clock_ = [] { return absl::Now(); };
 
+  // The host keeps the last single selection even when a viewport reload
+  // drops its indices. An empty click must still dismiss those details.
+  bool has_reported_single_selection_ = false;
   // The index of the group of the currently selected event (flame or counter),
   // or -1 if no event is selected.
   int selected_group_index_ = -1;
@@ -3976,6 +4100,10 @@ class Timeline {
   bool is_dragging_ = false;
   // True only while applying a direct mouse-drag pan via Pan().
   bool is_mouse_drag_panning_ = false;
+  // True only while applying an unmodified wheel/trackpad horizontal pan via
+  // Pan(), so incidental horizontal drift during vertical scrolling does not
+  // cancel a pending counter reveal while its target stays in view.
+  bool is_wheel_panning_ = false;
   // True when Timeline::Draw() already applied this frame's ongoing pan drag
   // before drawing so HandleMouseDrag() does not apply it twice.
   bool pan_drag_applied_this_frame_ = false;
@@ -4205,6 +4333,12 @@ class Timeline {
   // non-empty leaf non-process flame tracks across incremental trace tile
   // reloads, preventing vertical track collapse and layout shifts.
   ObservedTrackLevels observed_track_levels_;
+
+  // See SetTemporaryHighlight().
+  std::vector<TemporaryHighlight> temporary_highlights_;
+  // Incremented whenever the events of `timeline_data_` are replaced, released
+  // or compacted, after which an event index may refer to another event.
+  uint64_t data_epoch_ = 0;
 
  protected:
   absl::flat_hash_set<std::string> hidden_track_names_;

@@ -635,6 +635,7 @@ _CLI_SUBCOMMANDS = frozenset({
     "get_hlo_stats",
     "get_hlo_text",
     "get_hosts",
+    "get_idle_gaps",
     "get_kernel_stats",
     "get_kernel_utilization",
     "get_kpi_metrics",

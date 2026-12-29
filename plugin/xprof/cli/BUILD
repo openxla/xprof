@@ -29,6 +29,7 @@ py_library(
         "//plugin/xprof/cli/tools:events_db_info_tool",
         "//plugin/xprof/cli/tools:events_db_top_ops_tool",
         "//plugin/xprof/cli/tools:get_hlo_stats_tool",
+        "//plugin/xprof/cli/tools:get_idle_gaps_tool",
         "//plugin/xprof/cli/tools:get_kernel_stats_tool",
         "//plugin/xprof/cli/tools:get_kpi_metrics_tool",
         "//plugin/xprof/cli/tools:get_llo_analysis_tool",

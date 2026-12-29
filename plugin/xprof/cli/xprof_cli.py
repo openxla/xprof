@@ -133,6 +133,7 @@ events_db_top_ops_tool = _LazyModuleProxy(
     "xprof.cli.tools.events_db_top_ops_tool"
 )
 get_hlo_stats_tool = _LazyModuleProxy("xprof.cli.tools.get_hlo_stats_tool")
+get_idle_gaps_tool = _LazyModuleProxy("xprof.cli.tools.get_idle_gaps_tool")
 get_kernel_stats_tool = _LazyModuleProxy(
     "xprof.cli.tools.get_kernel_stats_tool"
 )
@@ -224,7 +225,7 @@ def cli_main() -> dict[str, Any]:
     A dictionary of tool names to functions.
   """
   return {
-      # 48 Core Tools (Available in every build):
+      # 49 Core Tools (Available in every build):
       # keep-sorted start
       "aggregate_xplane_events": xplane_tools.aggregate_xplane_events,
       "analyze_async_overlap": analyze_async_overlap_tool.analyze_async_overlap,
@@ -259,6 +260,7 @@ def cli_main() -> dict[str, Any]:
       "get_hlo_stats": get_hlo_stats_tool.get_hlo_stats,
       "get_hlo_text": hlo_tools.get_hlo_text,
       "get_hosts": xprof_data.get_hosts,
+      "get_idle_gaps": get_idle_gaps_tool.get_idle_gaps,
       "get_kernel_stats": get_kernel_stats_tool.get_kernel_stats,
       "get_kernel_utilization": (
           get_kernel_utilization_tool.get_kernel_utilization

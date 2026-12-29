@@ -1113,6 +1113,10 @@ class XProfCliTest(parameterized.TestCase):
     registered_tools = set(xprof_cli.cli_main().keys())
     self.assertContainsSubset(server._CLI_SUBCOMMANDS, registered_tools)
 
+  def test_get_idle_gaps_is_registered(self):
+    self.assertIn('get_idle_gaps', xprof_cli.cli_main())
+    self.assertIn('get_idle_gaps', server._CLI_SUBCOMMANDS)
+
   def test_get_avg_step_time_is_removed(self):
     self.assertNotIn('get_avg_step_time', xprof_cli.cli_main())
     self.assertNotIn('get_avg_step_time', server._CLI_SUBCOMMANDS)

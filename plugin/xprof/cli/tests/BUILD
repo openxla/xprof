@@ -140,6 +140,50 @@ py_test(
     ],
 )
 
+py_library(
+    name = "gap_labels_test_utils",
+    testonly = True,
+    srcs = ["gap_labels_test_utils.py"],
+    # type_checking = True,
+    deps = ["//plugin/xprof/cli/internal/oss:xplane_proto"],
+)
+
+py_test(
+    name = "gap_labels_test",
+    srcs = ["gap_labels_test.py"],
+    # type_checking = True,
+    deps = [
+        ":gap_labels_test_utils",
+        "//plugin/xprof/cli/internal:gap_labels",
+        "@absl_py//absl/testing:absltest",
+    ],
+)
+
+py_test(
+    name = "gap_labels_xspace_test",
+    srcs = ["gap_labels_xspace_test.py"],
+    # type_checking = True,
+    deps = [
+        ":gap_labels_test_utils",
+        "//plugin/xprof/cli/internal:gap_labels_xspace",
+        "@absl_py//absl/testing:absltest",
+    ],
+)
+
+py_test(
+    name = "get_idle_gaps_tool_test",
+    srcs = ["get_idle_gaps_tool_test.py"],
+    # type_checking = True,
+    deps = [
+        ":gap_labels_test_utils",
+        "//plugin/xprof/cli/internal:decorators",
+        "//plugin/xprof/cli/internal:trace_selection",
+        "//plugin/xprof/cli/internal/oss:xprof_client",
+        "//plugin/xprof/cli/tools:get_idle_gaps_tool",
+        "@absl_py//absl/testing:absltest",
+    ],
+)
+
 py_test(
     name = "get_memory_profile_tool_test",
     srcs = ["get_memory_profile_tool_test.py"],

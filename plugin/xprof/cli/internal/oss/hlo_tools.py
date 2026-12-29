@@ -5,16 +5,12 @@ from collections.abc import Sequence
 import dataclasses
 import functools
 import hashlib
-import importlib.resources
 import json
 import logging
 import pathlib
 from typing import Any
 
-from google.protobuf import descriptor_pb2
-from google.protobuf import descriptor_pool
 from google.protobuf import message
-from google.protobuf import message_factory
 
 # pylint: disable=g-import-not-at-top,g-direct-tensorflow-import
 try:
@@ -25,6 +21,7 @@ except ImportError:
 from xprof.cli.internal import decorators
 from xprof.cli.internal import hlo_graph_db
 
+from . import descriptor_sets
 from . import xprof_client
 
 
@@ -79,25 +76,15 @@ _HLO_DESCRIPTOR_SET_FILENAME = "hlo_descriptor_set.pb"
 def _read_hlo_descriptor_set() -> bytes:
   """Reads the HLO descriptor set shipped with this package.
 
-  Uses importlib.resources so that it also works when the package is loaded
-  from a zip archive rather than from the filesystem.
-
   Returns:
     The serialized FileDescriptorSet of xla/service/hlo.proto and its imports.
 
   Raises:
     FileNotFoundError: If the HLO descriptor set is missing.
   """
-  try:
-    return (
-        importlib.resources.files(__package__)
-        .joinpath(_HLO_DESCRIPTOR_SET_FILENAME)
-        .read_bytes()
-    )
-  except (OSError, ModuleNotFoundError, TypeError) as e:
-    raise FileNotFoundError(
-        f"Missing {_HLO_DESCRIPTOR_SET_FILENAME} in package {__package__}."
-    ) from e
+  return descriptor_sets.read_descriptor_set(
+      __package__, _HLO_DESCRIPTOR_SET_FILENAME
+  )
 
 
 @dataclasses.dataclass
@@ -123,29 +110,9 @@ def _hlo_proto_class() -> type[Any]:
   Raises:
     FileNotFoundError: If the HLO descriptor set is missing.
   """
-  fds = descriptor_pb2.FileDescriptorSet.FromString(  # pyrefly: ignore[missing-attribute]
-      _read_hlo_descriptor_set()
+  return descriptor_sets.message_class(
+      _read_hlo_descriptor_set(), "xla.HloProto"
   )
-  pool = descriptor_pool.DescriptorPool()
-  pending = {fd.name: fd for fd in fds.file}
-
-  def _add(name: str) -> None:
-    # Add each file after its imports, independent of the order in the set.
-    fd = pending.pop(name, None)
-    if fd is None:
-      return
-    for dep in fd.dependency:
-      _add(dep)
-    pool.AddSerializedFile(fd.SerializeToString())
-
-  for name in list(pending):
-    _add(name)
-  desc = pool.FindMessageTypeByName("xla.HloProto")
-  get_message_class = getattr(message_factory, "GetMessageClass", None)
-  if get_message_class is not None:  # protobuf >= 4.22
-    return get_message_class(desc)
-  # Older protobuf releases only provide MessageFactory.GetPrototype.
-  return message_factory.MessageFactory(pool).GetPrototype(desc)  # pyrefly: ignore[missing-attribute]
 
 
 def _parse_program_id(path: pathlib.Path) -> int | None:
